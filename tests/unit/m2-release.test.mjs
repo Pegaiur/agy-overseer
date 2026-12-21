@@ -40,6 +40,37 @@ function buildCleanEnv(fakeHome) {
   return env;
 }
 
+// 改用 PowerShell Expand-Archive（UTF-16 原生 .NET ZipFile），避开 Windows System32\tar.exe 在英文 CP1252 Runner 下将中文路径退化为 ?? 的缺陷
+function extractZipUnicodeSafe(zipPath, destDir) {
+  const psExe = path.win32.join(
+    resolveWindowsSystemRoot(process.env),
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  const res = spawnSync(
+    psExe,
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      'Expand-Archive -LiteralPath $env:OVSR_ZIP -DestinationPath $env:OVSR_DEST -Force',
+    ],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        OVSR_ZIP: zipPath,
+        OVSR_DEST: destDir,
+      },
+    },
+  );
+  assert.equal(res.error, undefined, `Expand-Archive 启动失败：${res.error?.message}`);
+  assert.equal(res.status, 0, `Expand-Archive 解包失败：${res.stderr || res.stdout}`);
+}
+
 const TEST_CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
@@ -347,12 +378,7 @@ test('S1: 同构纯静态单层 ZIP 装配、.sha256 校验、严格白名单与
 
     const inspectDir = path.join(tmpDir, 'inspect');
     fs.mkdirSync(inspectDir, { recursive: true });
-    const tarExe = path.win32.join(resolveWindowsSystemRoot(process.env), 'System32', 'tar.exe');
-    const tarRes = spawnSync(tarExe, ['-xf', release.zipPath, '-C', inspectDir], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    assert.equal(tarRes.status, 0, `tar 解包失败：${tarRes.stderr}`);
+    extractZipUnicodeSafe(release.zipPath, inspectDir);
 
     // 严格单层根 agy-overseer/ 十一文件清单（含 skills/overseer/workers-config.md；无 payload/、无 INSTALL.md、无 src/、无 release-manifest.json、无 sidecars/）
     assert.deepEqual(fs.readdirSync(inspectDir), ['agy-overseer']);
@@ -611,12 +637,7 @@ test('S1-sqlite: 打包后 run-sidecar.mjs 在 --no-experimental-sqlite 下先�
     const release = await assembleRelease({ repoRoot: REPO_ROOT, outDir });
     const extractDir = path.join(tmpDir, 'extract');
     fs.mkdirSync(extractDir, { recursive: true });
-    const tarExe = path.win32.join(resolveWindowsSystemRoot(process.env), 'System32', 'tar.exe');
-    const tarRes = spawnSync(tarExe, ['-xf', release.zipPath, '-C', extractDir], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    assert.equal(tarRes.status, 0, `tar 解包失败：${tarRes.stderr}`);
+    extractZipUnicodeSafe(release.zipPath, extractDir);
 
     const runSidecarPath = path.join(extractDir, 'agy-overseer', 'runtime', 'run-sidecar.mjs');
     const baseEnv = buildCleanEnv(path.join(tmpDir, 'home'));
@@ -701,12 +722,7 @@ test('S2: 真实脱仓纯静态 ZIP 端到端回归（中文空格路径：10 �
     const release = await assembleRelease({ repoRoot: REPO_ROOT, outDir });
     const pkgExtractDir = path.join(baseTmp, '发布 测试包');
     fs.mkdirSync(pkgExtractDir, { recursive: true });
-    const tarExe = path.win32.join(resolveWindowsSystemRoot(process.env), 'System32', 'tar.exe');
-    const tarRes = spawnSync(tarExe, ['-xf', release.zipPath, '-C', pkgExtractDir], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    assert.equal(tarRes.status, 0, `tar 解包失败：${tarRes.stderr}`);
+    extractZipUnicodeSafe(release.zipPath, pkgExtractDir);
 
     const extractRoot = path.join(pkgExtractDir, 'agy-overseer');
     assert.equal(fs.existsSync(path.join(extractRoot, 'src')), false);
