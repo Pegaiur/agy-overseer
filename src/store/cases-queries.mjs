@@ -2,6 +2,7 @@
 import { projectCompactCase, projectCompactRun } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES, RUN_STATUSES } from '../shared/contract.mjs';
 import { CASE_STATES, isActiveRunStatus, isPlainObject, isTerminalRunStatus } from '../shared/primitives.mjs';
+import { projectExitEnvelope, projectLegacyExitEnvelope } from '../shared/protocol.mjs';
 import { decodeWorkspaceInputPath, foldPathForCompare } from '../shared/workspace.mjs';
 import {
   computeFilterHash,
@@ -17,6 +18,8 @@ import { JOINED_WORKSPACE_COLUMNS_SQL, hydrateJoinedWorkspace } from './cases-wo
 import {
   loadBlindVisibilityContext,
   loadBlindVisibilityContextMap,
+  loadCaseVisibilityContext,
+  loadCaseVisibilityContextMap,
   makeBlindArtifactBlockedResult,
   projectPostForVisibility,
   projectRunForVisibility,
@@ -304,8 +307,15 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
      WHERE r.id = ?`,
   );
   const stmtRunsByCase = db.prepare('SELECT * FROM runs WHERE case_id = ? ORDER BY created_at ASC, id ASC');
-  const stmtCountActiveRunsByCase = db.prepare(
-    "SELECT COUNT(*) AS cnt FROM runs WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')",
+  const stmtLatestExitControlByCaseAndSegment = db.prepare(
+    `SELECT id, segment, payload_json
+     FROM posts
+     WHERE case_id = ?
+       AND segment = ?
+       AND kind = 'control'
+       AND json_extract(payload_json, '$.exit') IS NOT NULL
+     ORDER BY id DESC
+     LIMIT 1`,
   );
   const stmtAggregateCasesByProject = db.prepare(
     `SELECT project_id, project_root,
@@ -393,29 +403,76 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
     return stmt;
   }
 
-  function loadActiveRunCounts(caseIds) {
-    const counts = new Map();
-    if (caseIds.length === 0) return counts;
+  function loadExitControlsByCase(caseIds) {
+    const out = new Map();
+    if (caseIds.length === 0) return out;
     for (let i = 0; i < caseIds.length; i += ACTIVE_COUNT_CHUNK_SIZE) {
       const chunk = caseIds.slice(i, i + ACTIVE_COUNT_CHUNK_SIZE);
       const placeholders = Array(chunk.length).fill('?').join(',');
-      const sql = `SELECT case_id, COUNT(*) AS cnt
-                   FROM runs
-                   WHERE case_id IN (${placeholders}) AND status IN ('starting','running','stopping')
-                   GROUP BY case_id`;
+      const sql = `SELECT p.case_id, p.id, p.segment, p.payload_json
+                   FROM posts p
+                   JOIN cases c ON c.id = p.case_id
+                   WHERE p.case_id IN (${placeholders})
+                     AND p.segment = c.segment
+                     AND p.kind = 'control'
+                     AND json_extract(p.payload_json, '$.exit') IS NOT NULL
+                   ORDER BY p.id DESC`;
       const rows = getCachedQueryStmt(sql).all(...chunk);
       for (const row of rows) {
-        counts.set(row.case_id, Number(row.cnt || 0));
+        if (!out.has(row.case_id)) {
+          out.set(row.case_id, row);
+        }
       }
     }
-    return counts;
+    return out;
+  }
+
+  function buildCaseExitEnvelope({
+    summary,
+    exitControlRow = null,
+    activeRunCount = 0,
+    unresolvedRunIds = [],
+    blindCtx,
+    blockingBlind,
+    broadcastReplies = null,
+  }) {
+    if (summary.state === 'running') {
+      return null;
+    }
+    const runtimeState = {
+      segment: summary.segment,
+      revision: summary.revision,
+      activeRunCount,
+      unresolvedRunIds,
+      template: summary.template,
+      blindReviewPending: blindCtx.hasActiveBlindReview,
+      readyToPublish: blockingBlind.state === 'ready_to_publish',
+      blindGatherPending: blockingBlind.blocked,
+      ...(typeof summary.config?.independentReview === 'boolean'
+        ? { blind: summary.config.independentReview }
+        : {}),
+    };
+    if (exitControlRow) {
+      const payload = parseStoredJson(exitControlRow.payload_json, 'posts.payload_json');
+      if (isPlainObject(payload?.exit)) {
+        return projectExitEnvelope(payload.exit, runtimeState);
+      }
+    }
+    return projectLegacyExitEnvelope({
+      ...summary,
+      activeRunCount,
+      unresolvedRunIds,
+      blindReviewPending: blindCtx.hasActiveBlindReview,
+      ...(Array.isArray(broadcastReplies) ? { broadcastReplies } : {}),
+    });
   }
 
   function getCaseImpl(caseId, { afterPostId = 0, limit = 100, viewer = 'external', includeRuns = true } = {}) {
     const row = stmtCaseById.get(caseId);
     if (!row) return null;
     const summary = hydrateCaseSummary(row, { viewer });
-    const blindCtx = loadBlindVisibilityContext(db, caseId);
+    const vis = loadCaseVisibilityContext(db, caseId);
+    const { blindCtx, blockingBlind, activeRunCount, unresolvedRunIds } = vis;
     const rawPosts = postsDomain.internal.listPostsByCaseRaw(caseId, { afterPostId, limit });
     const posts = viewer === 'internal_gather'
       ? rawPosts
@@ -424,13 +481,35 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
       ? stmtRunsByCase.all(caseId).map((r) => projectRunForVisibility(hydrateRunRaw(r), blindCtx, { viewer }))
       : [];
     const workspaces = workspacesDomain.internal.listWorkspacesByOwner(caseId);
+    const exitControlRow = summary.state === 'running'
+      ? null
+      : stmtLatestExitControlByCaseAndSegment.get(caseId, summary.segment) ?? null;
+    let broadcastReplies = null;
+    if (summary.state !== 'running' && !exitControlRow && summary.reason === 'review_completed' && summary.currentQ) {
+      const bc = postsDomain.methods.getGatherBroadcastForSolicit(summary.currentQ);
+      if (Array.isArray(bc?.payload?.replies)) {
+        broadcastReplies = bc.payload.replies;
+      }
+    }
+    const exit = buildCaseExitEnvelope({
+      summary,
+      exitControlRow,
+      activeRunCount,
+      unresolvedRunIds,
+      blindCtx,
+      blockingBlind,
+      broadcastReplies,
+    });
     return {
       ...summary,
       posts,
       runs,
       workspaces,
       blindReviewPending: blindCtx.hasActiveBlindReview,
-      activeRunCount: Number(stmtCountActiveRunsByCase.get(caseId)?.cnt || 0),
+      blockingBlind,
+      unresolvedRunIds,
+      exit,
+      activeRunCount,
     };
   }
 
@@ -483,13 +562,25 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
     return { pageRows, hasMore };
   }
 
-  function hydrateCasePage(pageRows, { viewer, blindCtxMap, activeRunCounts }) {
+  function hydrateCasePage(pageRows, { viewer, visCtxMap, exitControlMap }) {
     return pageRows.map((row) => {
       const summary = hydrateCaseSummary(row, { viewer });
+      const vis = visCtxMap.get(row.id);
+      const exit = buildCaseExitEnvelope({
+        summary,
+        exitControlRow: exitControlMap.get(row.id) ?? null,
+        activeRunCount: vis.activeRunCount,
+        unresolvedRunIds: vis.unresolvedRunIds,
+        blindCtx: vis.blindCtx,
+        blockingBlind: vis.blockingBlind,
+      });
       return {
         ...summary,
-        blindReviewPending: blindCtxMap.get(row.id).hasActiveBlindReview,
-        activeRunCount: activeRunCounts.get(row.id) ?? 0,
+        blindReviewPending: vis.blindCtx.hasActiveBlindReview,
+        blockingBlind: vis.blockingBlind,
+        unresolvedRunIds: vis.unresolvedRunIds,
+        exit,
+        activeRunCount: vis.activeRunCount,
       };
     });
   }
@@ -681,9 +772,10 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
           getRowRoot: (row) => row.project_root,
         });
         const caseIds = pageRows.map((row) => row.id);
-        const blindCtxMap = loadBlindVisibilityContextMap(db, caseIds);
-        const activeRunCounts = loadActiveRunCounts(caseIds);
-        const cases = hydrateCasePage(pageRows, { viewer, blindCtxMap, activeRunCounts });
+        const visCtxMap = loadCaseVisibilityContextMap(db, caseIds);
+        const nonRunningCaseIds = pageRows.filter((row) => row.state !== 'running').map((row) => row.id);
+        const exitControlMap = loadExitControlsByCase(nonRunningCaseIds);
+        const cases = hydrateCasePage(pageRows, { viewer, visCtxMap, exitControlMap });
         if (projection === 'compact') {
           return packCompactRows({
             asOf: ctx.clock(),
@@ -888,16 +980,17 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
           getRowRoot: (row) => row.project_root,
         });
 
-        // 页级一次性批量加载 runs + cases 合并的盲审上下文与活跃 Run 聚合计数
+        // 页级一次性批量加载 runs + cases 合并的可见性快照（含盲审屏蔽、blockingBlind、activeRunCount 与 unresolvedRunIds）
         const pageCaseIds = casesRes.pageRows.map((row) => row.id);
-        const blindCtxMap = loadBlindVisibilityContextMap(
+        const visCtxMap = loadCaseVisibilityContextMap(
           db,
           runsRes.pageRows.map((row) => row.case_id).concat(pageCaseIds),
         );
-        const activeRunCounts = loadActiveRunCounts(pageCaseIds);
+        const nonRunningCaseIds = casesRes.pageRows.filter((row) => row.state !== 'running').map((row) => row.id);
+        const exitControlMap = loadExitControlsByCase(nonRunningCaseIds);
 
         const runs = runsRes.pageRows.map((row) => {
-          const projected = projectRunForVisibility(hydrateRunRaw(row), blindCtxMap.get(row.case_id), { viewer });
+          const projected = projectRunForVisibility(hydrateRunRaw(row), visCtxMap.get(row.case_id).blindCtx, { viewer });
           const ws = hydrateJoinedWorkspace(row);
           return decorateBoardRun(projected, {
             caseMeta: {
@@ -912,7 +1005,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
         });
         const runTail = runsRes.pageRows.at(-1);
 
-        const cases = hydrateCasePage(casesRes.pageRows, { viewer, blindCtxMap, activeRunCounts });
+        const cases = hydrateCasePage(casesRes.pageRows, { viewer, visCtxMap, exitControlMap });
         const caseTail = casesRes.pageRows.at(-1);
 
         return {

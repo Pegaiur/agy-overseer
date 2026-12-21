@@ -188,10 +188,10 @@ test('盲审一问多答：同 Run ask+delivery 共存、重复 reply/broadcast 
   assert.match(visibleArt.content, /绝密盲审意见 R1/);
 
   const closed = env.store.controlCase({
-    input: { action: 'close', requestId: 'rq-ok-close', caseId, expectedRevision: 1, acceptVersion: b1.post.id, reviewId: runR1.id },
+    input: { action: 'close', requestId: 'rq-ok-close', caseId, expectedRevision: 1, acceptVersion: delivRes.post.id, reviewId: runR1.id },
   });
   assert.equal(closed.receipt.state, 'closed');
-  assert.equal(closed.case.currentV, b1.post.id);
+  assert.equal(closed.case.currentV, delivRes.post.id);
 });
 
 test('盲审传递闭包：ask 子 Run、子 reply 与返航 Run 在未公开前由 store.posts 默认 viewer 屏蔽', (t) => {

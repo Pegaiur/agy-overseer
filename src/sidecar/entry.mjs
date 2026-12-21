@@ -124,7 +124,12 @@ export async function startSidecarEntry({
       runsDir,
       instanceId,
     });
-    store.recover({ instanceId });
+    const recovered = store.recover({ instanceId });
+    if (recovered.recoveredRunCount > 0 || recovered.recoveredCaseCount > 0) {
+      stderr.write(
+        `[sidecar] info stage=recover runs=${recovered.recoveredRunCount} cases=${recovered.recoveredCaseCount} waits=${recovered.recoveredWaitIds?.length ?? 0}。\n`,
+      );
+    }
 
     stage = 'workers';
     const workersState = loadSidecarWorkersState({ dataDir });
@@ -206,6 +211,7 @@ export async function startSidecarEntry({
     });
     peerServerConfig.port = ipc.port;
 
+    // 同步补发恢复期登记的 Run 级与段级（<caseId>.s<segment>）待补发 .done 唤醒信号，避免等待中的 Coordinator 挂起
     for (const wake of store.listPendingWakes()) {
       const task = signals.emitSettled({
         runId: wake.waitId,

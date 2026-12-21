@@ -1,6 +1,7 @@
 // v4 posts 只追加写入与查询子域：request_id 跨端幂等、同 Run (source_run_id, kind) 唯一、答卷去重与齐卷广播唯一。
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import { POST_KINDS, isPlainObject } from '../shared/primitives.mjs';
+import { createExitFact } from '../shared/protocol.mjs';
 import { decodeWorkspaceInputPath, foldPathForCompare } from '../shared/workspace.mjs';
 import { parseStoredJson } from './common.mjs';
 import {
@@ -190,6 +191,10 @@ export function createPostsDomain(ctx) {
     if (existing) {
       throw new ContractError(ERROR_CODES.REQUEST_CONFLICT, `requestId 已被占用：${requestId}`);
     }
+    const safePayload = isPlainObject(payload) ? { ...payload } : {};
+    if (Object.hasOwn(safePayload, 'exit') && safePayload.exit !== undefined) {
+      safePayload.exit = createExitFact(safePayload.exit);
+    }
     return insertPostRowInTx({
       caseId,
       segment,
@@ -199,7 +204,7 @@ export function createPostsDomain(ctx) {
       refPostId,
       sourceRunId,
       requestId,
-      payload,
+      payload: safePayload,
       receipt,
       createdAt,
     });

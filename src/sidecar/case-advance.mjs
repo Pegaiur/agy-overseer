@@ -766,6 +766,19 @@ export function createCaseAdvancer({
     }
 
     if (fresh.template === 'consult') {
+      const existingRuns = Array.isArray(fresh.runs) ? fresh.runs : [];
+      if (existingRuns.length > 0) {
+        scheduleLaunchBatch(
+          existingRuns.map((r) => ({
+            caseRecord: fresh,
+            run: r,
+            member: findCaseMember(fresh, r.memberId),
+            triggerPost: getPostByIdInternal(fresh, r.triggerPostId) ?? getLatestControlPost(fresh),
+            dispatcher: d,
+          })),
+        );
+        return { action: 'launched', runs: existingRuns };
+      }
       const members = fresh.members;
       const solicitSpec = {
         kind: 'solicit',
@@ -800,6 +813,25 @@ export function createCaseAdvancer({
     }
 
     if (fresh.template === 'review_loop') {
+      const existingRuns = Array.isArray(fresh.runs) ? fresh.runs : [];
+      if (existingRuns.length > 0) {
+        scheduleLaunchBatch(
+          existingRuns.map((r) => {
+            const rawMember = findCaseMember(fresh, r.memberId);
+            const effectiveMember = r.access === 'write'
+              ? { ...rawMember, purpose: r.purpose || 'implement', access: 'write' }
+              : rawMember;
+            return {
+              caseRecord: fresh,
+              run: r,
+              member: effectiveMember,
+              triggerPost: getPostByIdInternal(fresh, r.triggerPostId) ?? getLatestControlPost(fresh),
+              dispatcher: d,
+            };
+          }),
+        );
+        return { action: 'launched', runs: existingRuns };
+      }
       const author = pickWritableAuthorMember(fresh) ?? pickAuthorMember(fresh);
       if (!author) {
         transitionCaseWaiting(fresh, 'author_missing', { expectedSegment: fresh.segment });
@@ -870,6 +902,19 @@ export function createCaseAdvancer({
     }
 
     if (fresh.template === 'salon') {
+      const existingRuns = Array.isArray(fresh.runs) ? fresh.runs : [];
+      if (existingRuns.length > 0) {
+        scheduleLaunchBatch(
+          existingRuns.map((r) => ({
+            caseRecord: fresh,
+            run: r,
+            member: findCaseMember(fresh, r.memberId),
+            triggerPost: getPostByIdInternal(fresh, r.triggerPostId) ?? getLatestControlPost(fresh),
+            dispatcher: d,
+          })),
+        );
+        return { action: 'launched', runs: existingRuns };
+      }
       const startMode = fresh.config?.startMode || 'blind_parallel';
       if (startMode === 'blind_parallel') {
         const members = fresh.members;

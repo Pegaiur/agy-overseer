@@ -758,8 +758,13 @@ test('pause→resume(segment=2) 期间旧段异步建树失败绝不把新段打
   assert.equal(resumed.receipt.segment, 2);
   assert.equal(resumed.case.state, 'running');
 
+  const started = await startP;
+  assert.equal(started.runs.length, 1);
   oldPrepGate.fail(new Error('old_segment_git_worktree_failed'));
-  await assert.rejects(() => startP);
+  await waitFor(() => {
+    const r1 = h.store.getRun(started.runs[0].id);
+    return r1?.status === 'failed';
+  }, { label: 'old segment I1 settled failed' });
   const seg2After = h.store.getCase(paused.receipt.caseId);
   assert.equal(seg2After.segment, 2);
   assert.equal(seg2After.state, 'running', '旧段建树失败绝不得把新段打回 waiting');

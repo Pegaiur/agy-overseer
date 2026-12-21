@@ -16,10 +16,14 @@ import { safeEqualUtf8 } from '../platform/fs-security.mjs';
 const DEFAULT_INLINE_PEER_TIMEOUT_MS = 90_000;
 
 /**
- * 盲审阻断判定：以 Store 全量计算的 caseRecord.blindReviewPending 为唯一真相源。
+ * 盲审直连阻断判定：优先读取实时阻断态 caseRecord.blockingBlind.blocked（仅 in_flight / ready_to_publish 阻断，
+ * 已 failed_incomplete 永久封存的旧盲审不再禁言直连），向下兼容旧 mock 的 blindReviewPending。
  */
 export function isBlindReviewPairBlocked({ caseRecord, independentReviewActive = null }) {
   if (typeof independentReviewActive === 'boolean') return independentReviewActive;
+  if (typeof caseRecord?.blockingBlind?.blocked === 'boolean') {
+    return caseRecord.blockingBlind.blocked;
+  }
   return Boolean(caseRecord?.blindReviewPending);
 }
 

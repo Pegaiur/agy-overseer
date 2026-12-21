@@ -29,20 +29,34 @@ test('失联 recover 保留写占位与释放标记，拒绝旧实例迟到回�
   const rec = env.recover({ instanceId: 'inst-new' });
   assert.equal(rec.recoveredRunCount, 1);
   assert.deepEqual(rec.recoveredRunIds, [run1Id]);
+  assert.equal(rec.recoveredCaseCount, 1);
+  assert.deepEqual(rec.recoveredCaseIds, [case1Id]);
+  assert.deepEqual(rec.recoveredWaitIds, [`${case1Id}.s1`]);
 
   const afterRecCase = env.store.getCase(case1Id);
+  assert.equal(afterRecCase.state, 'waiting');
+  assert.equal(afterRecCase.reason, 'handle_lost');
+  assert.equal(afterRecCase.revision, 2);
+  assert.equal(afterRecCase.segment, 1);
+  assert.equal(afterRecCase.exit.class, 'fault');
+  assert.equal(afterRecCase.exit.reason, 'handle_lost');
+  assert.deepEqual(afterRecCase.unresolvedRunIds, [run1Id]);
   assert.equal(afterRecCase.runs[0].status, 'unknown');
   assert.equal(afterRecCase.runs[0].reason, 'handle_lost');
   assert.equal(afterRecCase.runs[0].releasedAt, null, 'recover 绝不能清空 released_at');
   assert.equal(afterRecCase.workspaces[0].writerRunId, run1Id, 'recover 绝不能清空 writer_run_id');
 
-  // recover 同步持久化 pendingWakes 并支持显式清理
+  // recover 同步持久化 Run 级与段级 pendingWakes 并支持显式清理
   const wakes = env.store.listPendingWakes();
-  assert.equal(wakes.length, 1);
-  assert.equal(wakes[0].caseId, case1Id);
-  assert.equal(wakes[0].waitId, run1Id);
-  assert.equal(wakes[0].status, 'unknown');
+  assert.equal(wakes.length, 2);
+  const runWake = wakes.find((w) => w.waitId === run1Id);
+  const segWake = wakes.find((w) => w.waitId === `${case1Id}.s1`);
+  assert.equal(runWake?.caseId, case1Id);
+  assert.equal(runWake?.status, 'unknown');
+  assert.equal(segWake?.caseId, case1Id);
+  assert.equal(segWake?.status, 'awaiting_human');
   assert.equal(env.store.clearPendingWake({ caseId: case1Id, waitId: run1Id }), true);
+  assert.equal(env.store.clearPendingWake({ caseId: case1Id, waitId: `${case1Id}.s1` }), true);
   assert.equal(env.store.listPendingWakes().length, 0);
 
   // 旧实例迟到事件与结算一律 STALE_CONTROL
@@ -66,7 +80,7 @@ test('失联 recover 保留写占位与释放标记，拒绝旧实例迟到回�
   const otherWs = env.store.bindWorkspace({ checkoutRoot: otherWsDir, kind: 'worktree', gitState: 'git' });
   throwsContractError(
     () => env.store.controlCase({
-      input: { action: 'release', requestId: 'rq-rel-deny', caseId: case1Id, expectedRevision: 1, runId: run1Id, confirmedStopped: false },
+      input: { action: 'release', requestId: 'rq-rel-deny', caseId: case1Id, expectedRevision: 2, runId: run1Id, confirmedStopped: false },
     }),
     ERROR_CODES.INVALID_INPUT,
   );
@@ -76,7 +90,7 @@ test('失联 recover 保留写占位与释放标记，拒绝旧实例迟到回�
         action: 'release',
         requestId: 'rq-rel-wrong-ws',
         caseId: case1Id,
-        expectedRevision: 1,
+        expectedRevision: 2,
         runId: run1Id,
         workspaceId: otherWs.id,
         confirmedStopped: true,
@@ -92,7 +106,7 @@ test('失联 recover 保留写占位与释放标记，拒绝旧实例迟到回�
       action: 'release',
       requestId: 'rq-rel-ok',
       caseId: case1Id,
-      expectedRevision: 1,
+      expectedRevision: 2,
       runId: run1Id,
       workspaceId: wsId,
       confirmedStopped: true,
@@ -104,7 +118,7 @@ test('失联 recover 保留写占位与释放标记，拒绝旧实例迟到回�
   assert.notEqual(rel.case.runs[0].releasedAt, null);
 
   env.store.controlCase({
-    input: { action: 'close', requestId: 'rq-close-old', caseId: case1Id, expectedRevision: 2 },
+    input: { action: 'close', requestId: 'rq-close-old', caseId: case1Id, expectedRevision: 3 },
   });
   const c2 = env.store.startCase({
     input: {

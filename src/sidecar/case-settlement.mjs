@@ -476,7 +476,9 @@ export function createCaseSettlement({
               triggerPost,
               posts: caseBefore.posts,
               requireBlock: false,
-              independentReviewActive: caseBefore.blindReviewPending,
+              independentReviewActive: typeof caseBefore.blockingBlind?.blocked === 'boolean'
+                ? caseBefore.blockingBlind.blocked
+                : caseBefore.blindReviewPending,
             });
           } else if (caseBefore.template !== 'single') {
             actionEval = makeIncompleteEval(
@@ -490,7 +492,9 @@ export function createCaseSettlement({
               triggerPost,
               posts: caseBefore.posts,
               requireBlock: false,
-              independentReviewActive: caseBefore.blindReviewPending,
+              independentReviewActive: typeof caseBefore.blockingBlind?.blocked === 'boolean'
+                ? caseBefore.blockingBlind.blocked
+                : caseBefore.blindReviewPending,
             });
           }
         } else {
@@ -501,7 +505,9 @@ export function createCaseSettlement({
             triggerPost,
             posts: caseBefore.posts,
             requireBlock: false,
-            independentReviewActive: caseBefore.blindReviewPending,
+            independentReviewActive: typeof caseBefore.blockingBlind?.blocked === 'boolean'
+              ? caseBefore.blockingBlind.blocked
+              : caseBefore.blindReviewPending,
           });
         }
       }

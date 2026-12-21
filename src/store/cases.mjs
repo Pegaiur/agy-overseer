@@ -10,10 +10,13 @@ import {
   isActiveRunStatus,
   isEquivalentSessionKey,
   isPlainObject,
+  isProtocolStage,
   isTerminalRunStatus,
   normalizeCodexThreadKey,
 } from '../shared/primitives.mjs';
 import { parseExecutionSnapshot } from '../shared/workers.mjs';
+import { PROTOCOL_VERSION, createExitFact } from '../shared/protocol.mjs';
+import { CONTROL_CHAR_RE } from '../shared/validation.mjs';
 import { foldPathForCompare } from '../shared/workspace.mjs';
 import {
   assertActiveInstanceId,
@@ -94,6 +97,106 @@ function upsertPendingWakeInConfig(configObj, wake) {
   else list.push(entry);
   base.pendingWakes = list;
   return base;
+}
+
+const FAULT_EXIT_REASON_SET = new Set([
+  'handle_lost',
+  'sidecar_crashed_mid_transition',
+  'workspace_busy',
+  'session_key_busy',
+  'memory_key_busy',
+  'reserve_failed',
+  'resource_busy',
+  'BUSY',
+]);
+
+const CONVERGED_EXIT_REASON_SET = new Set([
+  'consult_completed',
+  'salon_completed',
+  'single_completed',
+  'review_approved',
+  'closed',
+]);
+
+function sanitizeReasonToken(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128 || CONTROL_CHAR_RE.test(trimmed) || /\s/.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+function inferStageForExit(caseRow, reason) {
+  if (caseRow.template === 'single') return 'single';
+  if (caseRow.template === 'consult') return 'consult';
+  if (caseRow.template === 'salon') {
+    return reason === 'salon_completed' || reason === 'salon_turn_ready' || reason === 'salon_continue' || reason === 'salon_round_incomplete'
+      ? 'salon_turn'
+      : 'salon_blind';
+  }
+  if (reason.startsWith('rework_')) return 'rework';
+  if (reason.startsWith('implement_')) return 'implement';
+  return 'review';
+}
+
+function inferExitClassForControl(action, reason) {
+  if (action === 'close') return 'converged';
+  if (
+    reason === 'paused' ||
+    reason === 'cancelled' ||
+    reason === 'stopped_during_settlement' ||
+    reason.endsWith('_cancelled')
+  ) {
+    return 'interrupted';
+  }
+  if (
+    FAULT_EXIT_REASON_SET.has(reason) ||
+    reason.endsWith('_failed') ||
+    reason.endsWith('_blocked') ||
+    reason.endsWith('_unknown')
+  ) {
+    return 'fault';
+  }
+  if (CONVERGED_EXIT_REASON_SET.has(reason)) {
+    return 'converged';
+  }
+  return 'needs_ruling';
+}
+
+function deriveControlExitFact({
+  caseRow,
+  action,
+  reason,
+  stageOverride = null,
+  currentV = null,
+  currentQ = null,
+  sourceRunId = null,
+  broadcastPostId = null,
+  exitFact = null,
+}) {
+  if (exitFact !== undefined && exitFact !== null) {
+    return createExitFact(exitFact);
+  }
+  const safeReason = sanitizeReasonToken(reason, action === 'close' ? 'closed' : 'paused');
+  const anchor = { stage: stageOverride ?? inferStageForExit(caseRow, safeReason) };
+  if (typeof sourceRunId === 'string' && sourceRunId.trim()) {
+    anchor.sourceRunId = sourceRunId.trim();
+  }
+  if (Number.isSafeInteger(currentV) && currentV >= 1) {
+    anchor.deliveryPostId = currentV;
+  }
+  if (Number.isSafeInteger(currentQ) && currentQ >= 1) {
+    anchor.solicitPostId = currentQ;
+  }
+  if (Number.isSafeInteger(broadcastPostId) && broadcastPostId >= 1) {
+    anchor.broadcastPostId = broadcastPostId;
+  }
+  return createExitFact({
+    class: inferExitClassForControl(action, safeReason),
+    reason: safeReason,
+    anchor,
+  });
 }
 
 function buildStopCanonicalIntent(input) {
@@ -252,10 +355,25 @@ export function createCasesDomain(ctx, postsDomain) {
      WHERE id = ?`,
   );
   const stmtOrphanedRuns = db.prepare(
-    `SELECT id, case_id FROM runs
+    `SELECT id, case_id, segment, trigger_post_id, purpose, input_json FROM runs
      WHERE instance_id <> ?
        AND status IN ('starting','running','stopping')`,
   );
+  const stmtLatestRunByCase = db.prepare(
+    `SELECT id, case_id, segment, trigger_post_id, purpose, input_json
+     FROM runs
+     WHERE case_id = ?
+     ORDER BY created_at DESC, rowid DESC
+     LIMIT 1`,
+  );
+  const stmtLatestSolicitByCase = db.prepare(
+    `SELECT id, case_id, segment, kind, payload_json
+     FROM posts
+     WHERE case_id = ? AND kind = 'solicit'
+     ORDER BY id DESC
+     LIMIT 1`,
+  );
+  const stmtRunningCases = db.prepare("SELECT * FROM cases WHERE state = 'running'");
   const stmtMarkRunLost = db.prepare(
     `UPDATE runs
      SET status = 'unknown',
@@ -578,12 +696,138 @@ export function createCasesDomain(ctx, postsDomain) {
     };
   }
 
+  function pickProtocolStageToken(candidates) {
+    for (const cand of candidates) {
+      if (isProtocolStage(cand)) return cand;
+    }
+    return null;
+  }
+
+  function inferStageFromPost(template, post) {
+    if (!post) return null;
+    const payload = isPlainObject(post.payload)
+      ? post.payload
+      : (post.payload_json ? parseStoredJson(post.payload_json, 'posts.payload_json') : null);
+    if (!isPlainObject(payload)) return null;
+    const hit = pickProtocolStageToken([
+      payload.turnContext?.stage,
+      payload.stage,
+      payload.phase,
+      payload.origPhase,
+      payload.returnPhase,
+    ]);
+    if (hit) return hit;
+    if (template === 'salon' && post.kind === 'solicit' && typeof payload.independentReview === 'boolean') {
+      return payload.independentReview ? 'salon_blind' : 'salon_turn';
+    }
+    return null;
+  }
+
+  function inferStageFromRunRow(template, runRow) {
+    if (!runRow) return null;
+    const input = runRow.input_json ? parseStoredJson(runRow.input_json, 'runs.input_json') : {};
+    const hit = pickProtocolStageToken([
+      input?.turnContext?.stage,
+      input?.stage,
+      input?.phase,
+      input?.origPhase,
+      input?.returnPhase,
+    ]);
+    if (hit) return hit;
+    if (runRow.trigger_post_id) {
+      const trig = postsDomain.internal.getPostRawById(runRow.trigger_post_id);
+      const fromTrig = inferStageFromPost(template, trig);
+      if (fromTrig) return fromTrig;
+    }
+    if (template === 'review_loop') {
+      if (runRow.purpose === 'implement') return 'implement';
+      if (runRow.purpose === 'review') return 'review';
+    }
+    return null;
+  }
+
+  function resolveControlExitStage(caseRow, reason, { sourceRunId = null, candidateRuns = null } = {}) {
+    const template = caseRow.template;
+    if (template === 'single') return 'single';
+
+    const runsToCheck = [];
+    if (Array.isArray(candidateRuns) && candidateRuns.length > 0) {
+      const sameSeg = candidateRuns.filter((r) => r.segment === caseRow.segment);
+      const otherSeg = candidateRuns.filter((r) => r.segment !== caseRow.segment);
+      runsToCheck.push(...sameSeg, ...otherSeg);
+    } else if (typeof sourceRunId === 'string' && sourceRunId.trim()) {
+      const runRow = stmtRunById.get(sourceRunId.trim());
+      if (runRow && runRow.case_id === caseRow.id) runsToCheck.push(runRow);
+    }
+    for (const runRow of runsToCheck) {
+      const stage = inferStageFromRunRow(template, runRow);
+      if (stage) return stage;
+    }
+
+    const safeReason = typeof reason === 'string' ? reason : '';
+    if (safeReason.startsWith('rework_') || safeReason.startsWith('implement_')) {
+      return inferStageForExit(caseRow, safeReason);
+    }
+
+    // 无孤儿/源 Run 明确阶段线索时，优先按较新的 current_q / 最新 Run / 最新 solicit 推导真实阶段
+    const latestRun = stmtLatestRunByCase.get(caseRow.id) ?? null;
+    const currentQPost = Number.isSafeInteger(caseRow.current_q) && caseRow.current_q >= 1
+      ? postsDomain.internal.getPostRawById(caseRow.current_q)
+      : null;
+    if (currentQPost && (!latestRun || currentQPost.id > (latestRun.trigger_post_id ?? 0))) {
+      const fromQ = inferStageFromPost(template, currentQPost);
+      if (fromQ) return fromQ;
+      const fromLatest = inferStageFromRunRow(template, latestRun);
+      if (fromLatest) return fromLatest;
+    } else {
+      const fromLatest = inferStageFromRunRow(template, latestRun);
+      if (fromLatest) return fromLatest;
+      const fromQ = inferStageFromPost(template, currentQPost);
+      if (fromQ) return fromQ;
+    }
+
+    const latestSolicit = stmtLatestSolicitByCase.get(caseRow.id) ?? null;
+    const fromSolicit = inferStageFromPost(template, latestSolicit);
+    if (fromSolicit) return fromSolicit;
+
+    return inferStageForExit(caseRow, safeReason);
+  }
+
   function validateCloseRefInTx(caseId, kindLabel, refValue, blindCtx) {
     if (refValue === undefined || refValue === null) return null;
     if (Number.isSafeInteger(refValue) && refValue >= 1) {
       const post = postsDomain.internal.getPostRawById(refValue);
       if (!post || post.caseId !== caseId) {
         throw new ContractError(ERROR_CODES.NOT_FOUND, `${kindLabel} 引用的帖 #${refValue} 不存在或不属于本委托。`);
+      }
+      if (kindLabel === 'acceptVersion') {
+        if (post.kind !== 'delivery') {
+          throw new ContractError(
+            ERROR_CODES.INVALID_INPUT,
+            `acceptVersion 引用的帖 #${refValue} 类型为 ${post.kind}，仅接受有效 delivery 帖。`,
+          );
+        }
+        if (post.payload?.isValidDelivery === false) {
+          throw new ContractError(
+            ERROR_CODES.INVALID_INPUT,
+            `acceptVersion 引用的交付帖 #${refValue} 标记为无效交付，拒绝更新 current_v。`,
+          );
+        }
+        if (post.sourceRunId) {
+          const srcRun = stmtRunById.get(post.sourceRunId);
+          if (srcRun && srcRun.status !== 'completed') {
+            throw new ContractError(
+              ERROR_CODES.INVALID_INPUT,
+              `acceptVersion 引用的交付帖 #${refValue} 关联运行 ${post.sourceRunId} 终态为 ${srcRun.status}，非 completed，拒绝更新 current_v。`,
+            );
+          }
+          if (blindCtx.hiddenRunIds.has(post.sourceRunId)) {
+            throw new ContractError(
+              ERROR_CODES.INVALID_INPUT,
+              'acceptVersion 指向尚未齐卷公开的盲审产物，拒绝作为结案版本。',
+            );
+          }
+        }
       }
       if (kindLabel === 'reviewId' && blindCtx.unpublishedBlindSolicitIds.has(post.refPostId)) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reviewId 指向尚未齐卷公开的盲审答卷，拒绝作为结案依据。');
@@ -611,6 +855,434 @@ export function createCasesDomain(ctx, postsDomain) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `${kindLabel} 格式非法。`);
   }
 
+  function transitionCaseWaitingInTx({
+    caseRow,
+    reason = 'paused',
+    exitFact = null,
+    sourceRunId = null,
+    broadcastPostId = null,
+    actorSubject = 'system',
+    requestId = null,
+    intent = null,
+    canonicalIntent = null,
+    payloadExtra = {},
+    ts,
+  }) {
+    const nextReason = reason || 'paused';
+    const nextRevision = caseRow.revision + 1;
+    const effectiveReqId = requestId || `auto.wait.${caseRow.id}.s${caseRow.segment}.r${nextRevision}.${ctx.idGenerator()}`;
+    const stageOverride = exitFact !== undefined && exitFact !== null
+      ? null
+      : resolveControlExitStage(caseRow, nextReason, { sourceRunId });
+    const validatedExit = deriveControlExitFact({
+      caseRow,
+      action: 'pause',
+      reason: nextReason,
+      stageOverride,
+      currentV: caseRow.current_v,
+      currentQ: caseRow.current_q,
+      sourceRunId,
+      broadcastPostId,
+      exitFact,
+    });
+    const persistedReason = validatedExit.reason;
+    stmtUpdateCaseControl.run(
+      'waiting',
+      persistedReason,
+      nextRevision,
+      caseRow.segment,
+      caseRow.remaining_runs,
+      caseRow.current_v,
+      ts,
+      caseRow.closed_at,
+      caseRow.id,
+    );
+    const receipt = {
+      accepted: true,
+      action: 'pause',
+      requestId: effectiveReqId,
+      caseId: caseRow.id,
+      state: 'waiting',
+      segment: caseRow.segment,
+      revision: nextRevision,
+      waitId: `${caseRow.id}.s${caseRow.segment}`,
+      ...(payloadExtra.recovered === true ? { recovered: true, reason: persistedReason } : {}),
+    };
+    const controlPost = postsDomain.internal.appendControlPostInTx({
+      caseId: caseRow.id,
+      segment: caseRow.segment,
+      requestId: effectiveReqId,
+      payload: {
+        action: 'pause',
+        ...(intent ? { intent } : {}),
+        ...(canonicalIntent ? { canonicalIntent } : {}),
+        ...(actorSubject ? { actorSubject } : {}),
+        ...payloadExtra,
+        exit: validatedExit,
+      },
+      receipt,
+      createdAt: ts,
+    });
+    return { receipt, controlPost, exitFact: validatedExit };
+  }
+
+  function closeCaseInTx({
+    caseRow,
+    acceptVersion = undefined,
+    reviewId = undefined,
+    summary = undefined,
+    exitFact = null,
+    sourceRunId = null,
+    broadcastPostId = null,
+    actorSubject = 'system',
+    requestId = null,
+    intent = null,
+    canonicalIntent = null,
+    ts,
+  }) {
+    if (caseRow.state === 'closed') {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseRow.id} 已处于 closed 状态。`);
+    }
+    const blindCtx = loadBlindVisibilityContext(db, caseRow.id);
+    const acceptRef = validateCloseRefInTx(caseRow.id, 'acceptVersion', acceptVersion, blindCtx);
+    validateCloseRefInTx(caseRow.id, 'reviewId', reviewId, blindCtx);
+    const nextCurrentV = acceptRef?.kind === 'post' ? acceptRef.id : caseRow.current_v;
+    const nextRevision = caseRow.revision + 1;
+    const effectiveReqId = requestId || `auto.close.${caseRow.id}.s${caseRow.segment}.r${nextRevision}.${ctx.idGenerator()}`;
+    const stageOverride = exitFact !== undefined && exitFact !== null
+      ? null
+      : resolveControlExitStage(caseRow, 'closed', { sourceRunId });
+    const validatedExit = deriveControlExitFact({
+      caseRow,
+      action: 'close',
+      reason: 'closed',
+      stageOverride,
+      currentV: nextCurrentV,
+      currentQ: caseRow.current_q,
+      sourceRunId,
+      broadcastPostId,
+      exitFact,
+    });
+    const persistedReason = validatedExit.reason;
+    // 仅释放无活跃/未核实写占位的工作树归属；若 writer_run_id 非空，保留待 release
+    workspacesDomain.internal.releaseWorkspaceOwnerIfIdleInTx(caseRow.id, ts);
+    stmtUpdateCaseControl.run(
+      'closed',
+      persistedReason,
+      nextRevision,
+      caseRow.segment,
+      caseRow.remaining_runs,
+      nextCurrentV,
+      ts,
+      ts,
+      caseRow.id,
+    );
+    const extraReceipt = {
+      ...(acceptVersion !== undefined ? { acceptVersion } : {}),
+      ...(reviewId !== undefined ? { reviewId } : {}),
+    };
+    const receipt = {
+      accepted: true,
+      action: 'close',
+      requestId: effectiveReqId,
+      caseId: caseRow.id,
+      state: 'closed',
+      segment: caseRow.segment,
+      revision: nextRevision,
+      waitId: `${caseRow.id}.s${caseRow.segment}`,
+      ...extraReceipt,
+    };
+    const controlPost = postsDomain.internal.appendControlPostInTx({
+      caseId: caseRow.id,
+      segment: caseRow.segment,
+      requestId: effectiveReqId,
+      payload: {
+        action: 'close',
+        ...(intent ? { intent } : {}),
+        ...(canonicalIntent ? { canonicalIntent } : {}),
+        ...(actorSubject ? { actorSubject } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        exit: validatedExit,
+      },
+      receipt,
+      createdAt: ts,
+    });
+    return { receipt, controlPost, exitFact: validatedExit };
+  }
+
+  function appendTriggerPostInTx({ caseId, segment, triggerPost, ts }) {
+    const postKind = triggerPost.kind;
+    if (postKind === 'solicit') {
+      return postsDomain.internal.appendSolicitPostInTx({
+        caseId,
+        segment,
+        fromMember: triggerPost.fromMember ?? null,
+        toMembers: triggerPost.toMembers ?? [],
+        refPostId: triggerPost.refPostId ?? null,
+        sourceRunId: triggerPost.sourceRunId ?? null,
+        payload: triggerPost.payload ?? {},
+        createdAt: triggerPost.createdAt ?? ts,
+      });
+    }
+    const postRes = postsDomain.internal.appendRunPostInTx({
+      caseId,
+      segment,
+      kind: postKind,
+      fromMember: triggerPost.fromMember ?? null,
+      toMembers: triggerPost.toMembers ?? [],
+      refPostId: triggerPost.refPostId ?? null,
+      sourceRunId: triggerPost.sourceRunId ?? null,
+      payload: triggerPost.payload ?? {},
+      createdAt: triggerPost.createdAt ?? ts,
+    });
+    if (!postRes.created) {
+      throw new ContractError(
+        ERROR_CODES.REQUEST_CONFLICT,
+        `运行 ${triggerPost.sourceRunId ?? ''} 已落账过 ${postKind} 帖（#${postRes.post?.id}），跳过重复执行。`,
+        { reason: 'duplicate_action', postId: postRes.post?.id ?? null },
+      );
+    }
+    return postRes.post;
+  }
+
+  function reserveTriggerPostAndRunsInTx({
+    caseRow,
+    segment,
+    triggerPostId = null,
+    triggerPost = null,
+    runs = [],
+    instanceId,
+    ts,
+    returnHoldForPostId = null,
+    returnHoldCount = 0,
+    useReturnHoldPostId = null,
+  }) {
+    const hasTriggerPostId = triggerPostId !== null && triggerPostId !== undefined;
+    const hasTriggerPost = triggerPost !== null && triggerPost !== undefined;
+    if (hasTriggerPostId === hasTriggerPost) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns 必须且仅能指定 triggerPostId 或 triggerPost 其一。');
+    }
+    if (hasTriggerPost && !isPlainObject(triggerPost)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns.triggerPost 必须是 JSON 对象。');
+    }
+    let createdTriggerPost = null;
+    let effectiveTriggerPostId = triggerPostId;
+    let effectiveRuns = runs;
+    if (hasTriggerPost) {
+      createdTriggerPost = appendTriggerPostInTx({
+        caseId: caseRow.id,
+        segment,
+        triggerPost,
+        ts,
+      });
+      effectiveTriggerPostId = createdTriggerPost.id;
+      if (triggerPost.inputPostIdField) {
+        effectiveRuns = runs.map((spec) => ({
+          ...spec,
+          input: { ...spec.input, [triggerPost.inputPostIdField]: createdTriggerPost.id },
+        }));
+      }
+    }
+    const effectiveReturnHoldForPostId =
+      returnHoldForPostId !== null && returnHoldForPostId !== undefined
+        ? returnHoldForPostId
+        : (createdTriggerPost && returnHoldCount > 0 ? createdTriggerPost.id : null);
+    const reserved = reserveAndInsertRunsInTx({
+      caseRow,
+      segment,
+      triggerPostId: effectiveTriggerPostId,
+      runSpecs: effectiveRuns,
+      instanceId,
+      ts,
+      returnHoldForPostId: effectiveReturnHoldForPostId,
+      returnHoldCount,
+      useReturnHoldPostId,
+    });
+    return createdTriggerPost ? { ...reserved, triggerPost: createdTriggerPost } : reserved;
+  }
+
+  function settleRunInTx({
+    runId,
+    instanceId = null,
+    status,
+    reason = null,
+    result = null,
+    stopEvidence = undefined,
+    stopVerified = undefined,
+    activityText = null,
+    releaseWrite = true,
+    releaseSession = null,
+    refundBudget = false,
+    preStartBlocked = false,
+    returnHoldPostId = null,
+    deliveryPost = null,
+    replyPost = null,
+    updateCurrentV = undefined,
+    requireExplicitValidDelivery = false,
+    ts,
+  }) {
+    if (!isTerminalRunStatus(status)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `settleRun 仅接受终态状态：${String(status)}`);
+    }
+    assertActiveInstanceId(ctx, instanceId);
+    const runRow = stmtRunById.get(runId);
+    if (!runRow) {
+      throw new ContractError(ERROR_CODES.NOT_FOUND, `运行不存在：${runId}`);
+    }
+    // 严格防旧实例/失联回调篡改状态或释放新写者
+    if (instanceId !== null && instanceId !== runRow.instance_id) {
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        `旧实例回调（actual=${instanceId}, owner=${runRow.instance_id}）被拒绝，未修改状态或释放写占位。`,
+      );
+    }
+    // 严禁将完整 reportText 写回 runs.result_json；合并顶层 stopEvidence/stopVerified 以便统一核验停稳证据
+    let sanitizedResult = isPlainObject(result) ? { ...result } : result;
+    if (stopEvidence !== undefined || stopVerified !== undefined) {
+      sanitizedResult = isPlainObject(sanitizedResult) ? { ...sanitizedResult } : {};
+      if (stopEvidence !== undefined && sanitizedResult.stopEvidence === undefined) {
+        sanitizedResult.stopEvidence = stopEvidence;
+      }
+      if (stopVerified !== undefined && sanitizedResult.stopVerified === undefined) {
+        sanitizedResult.stopVerified = stopVerified;
+      }
+    }
+    const unverifiedStop = detectUnverifiedStop(
+      { result: sanitizedResult, stopEvidence, stopVerified },
+      status,
+      reason,
+    );
+    const effectiveStatus = unverifiedStop.unverified ? 'unknown' : status;
+    const effectiveReason = unverifiedStop.unverified && status !== 'unknown'
+      ? unverifiedStop.reason
+      : reason;
+    if (isPlainObject(sanitizedResult) && Object.hasOwn(sanitizedResult, 'reportText')) {
+      if (typeof sanitizedResult.reportText === 'string' && sanitizedResult.reportText.trim()) {
+        if (!sanitizedResult.preview) {
+          sanitizedResult.preview = extractTextPreview(sanitizedResult.reportText);
+        }
+        if (!sanitizedResult.reportPreview) {
+          sanitizedResult.reportPreview = extractTextPreview(sanitizedResult.reportText, 400);
+        }
+      }
+      delete sanitizedResult.reportText;
+    }
+    const effectiveResult = unverifiedStop.unverified && status !== 'unknown' && isPlainObject(sanitizedResult)
+      ? { ...sanitizedResult, originalStatus: status, ...(reason ? { originalReason: reason } : {}) }
+      : sanitizedResult;
+
+    if (isTerminalRunStatus(runRow.status)) {
+      if (runRow.status === effectiveStatus) {
+        return {
+          run: hydrateRunRaw(runRow),
+          alreadySettled: true,
+          releasedWorkspaceWrite: false,
+          currentVUpdated: false,
+        };
+      }
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        `运行 ${runId} 已以 ${runRow.status} 终结，拒绝覆盖为 ${effectiveStatus}。`,
+      );
+    }
+
+    const isUnknown = effectiveStatus === 'unknown';
+    // unknown 状态诚实保留未核实写占位与会话/记忆占位；其余终态仅按原 runId 条件清 writer_run_id，保留 owner_case_id
+    let releasedWorkspaceWrite = false;
+    if (!isUnknown && releaseWrite !== false) {
+      releasedWorkspaceWrite = workspacesDomain.internal.releaseWorkspaceWriteByRunInTx(runRow.id, ts) > 0;
+      const ownerCase = stmtCaseById.get(runRow.case_id);
+      if (ownerCase && ownerCase.state === 'closed') {
+        workspacesDomain.internal.releaseWorkspaceOwnerIfIdleInTx(ownerCase.id, ts);
+      }
+    }
+    const shouldReleaseSession = !isUnknown && releaseSession !== false;
+    const nextReleasedAt = shouldReleaseSession ? ts : runRow.released_at;
+
+    stmtSettleRun.run(
+      effectiveStatus,
+      effectiveReason,
+      activityText,
+      effectiveResult !== null ? JSON.stringify(effectiveResult) : null,
+      ts,
+      ts,
+      nextReleasedAt,
+      runRow.id,
+    );
+
+    let appendedPost = null;
+    let currentVUpdated = false;
+    if (replyPost && !isUnknown) {
+      appendedPost = postsDomain.internal.appendReplyPostInTx({
+        caseId: runRow.case_id,
+        segment: runRow.segment,
+        fromMember: replyPost.fromMember ?? runRow.member_id,
+        refPostId: replyPost.refPostId ?? runRow.trigger_post_id,
+        sourceRunId: runRow.id,
+        payload: replyPost.payload ?? {},
+        createdAt: ts,
+      });
+    } else if (deliveryPost) {
+      const rawPayload = isPlainObject(deliveryPost.payload) ? deliveryPost.payload : {};
+      let requestedValid;
+      if (updateCurrentV !== undefined) {
+        requestedValid = updateCurrentV === true;
+      } else if (deliveryPost.isValidDelivery !== undefined) {
+        requestedValid = deliveryPost.isValidDelivery === true;
+      } else if (deliveryPost.updateCurrentV !== undefined) {
+        requestedValid = deliveryPost.updateCurrentV === true;
+      } else if (Object.hasOwn(rawPayload, 'isValidDelivery')) {
+        requestedValid = rawPayload.isValidDelivery === true;
+      } else {
+        // 新单事务推进入口默认严格要求显式标记有效交付；旧 settleRun 维持兼容默认有效
+        requestedValid = !requireExplicitValidDelivery;
+      }
+      const isEffectiveValidDelivery = effectiveStatus === 'completed' && requestedValid === true;
+      const persistedPayload = isEffectiveValidDelivery
+        ? rawPayload
+        : { ...rawPayload, isValidDelivery: false };
+      appendedPost = postsDomain.internal.appendRunPostInTx({
+        caseId: runRow.case_id,
+        segment: runRow.segment,
+        kind: 'delivery',
+        fromMember: deliveryPost.fromMember ?? runRow.member_id,
+        toMembers: deliveryPost.toMembers ?? [],
+        refPostId: deliveryPost.refPostId ?? null,
+        sourceRunId: runRow.id,
+        payload: persistedPayload,
+        createdAt: ts,
+      });
+      // 仅当最终终态为 completed、有效交付标志成立且 Case 仍在同段 running 时更新 current_v
+      if (isEffectiveValidDelivery && appendedPost?.created && appendedPost.post?.id) {
+        const currentCaseRow = stmtCaseById.get(runRow.case_id);
+        if (currentCaseRow && currentCaseRow.state === 'running' && runRow.segment === currentCaseRow.segment) {
+          stmtUpdateCaseCurrentV.run(appendedPost.post.id, ts, runRow.case_id);
+          currentVUpdated = true;
+        }
+      }
+    }
+
+    // 明确 refundBudget 或驱动标记 preStartBlocked（未投递）时退回预算；unknown 绝不退款
+    if ((refundBudget || preStartBlocked === true) && !isUnknown) {
+      const caseRow = stmtCaseById.get(runRow.case_id);
+      refundBudgetInTx({
+        caseRow,
+        amount: 1,
+        holdPostId: returnHoldPostId,
+        refundHold: true,
+        ts,
+      });
+    }
+
+    return {
+      run: hydrateRunRaw(stmtRunById.get(runRow.id)),
+      alreadySettled: false,
+      releasedWorkspaceWrite,
+      currentVUpdated,
+      ...(appendedPost ? { post: appendedPost.post, postCreated: appendedPost.created } : {}),
+    };
+  }
+
   return {
     startCase({
       actor = null,
@@ -621,6 +1293,7 @@ export function createCasesDomain(ctx, postsDomain) {
       instanceId = null,
       executionSnapshots = null,
       preStartKeysByMemberId = null,
+      initialTriggerPost = null,
       initialRuns = undefined,
       hasExplicitTarget = null,
       precomputedIntent = null,
@@ -738,12 +1411,15 @@ export function createCasesDomain(ctx, postsDomain) {
             }
           : normalized.workspace;
         const config = {
+          protocolVersion: PROTOCOL_VERSION,
           workspace: configWorkspace,
           maxRuns: normalized.maxRuns,
           maxReworks: normalized.maxReworks,
           startMode: normalized.startMode,
           independentReview: normalized.independentReview,
           peerMode: normalized.peerMode,
+          ...(normalized.salonEnd !== undefined ? { salonEnd: normalized.salonEnd } : {}),
+          ...(normalized.maxRounds !== undefined ? { maxRounds: normalized.maxRounds } : {}),
           ...(normalized.entryPaths ? { entryPaths: normalized.entryPaths } : {}),
           ...(normalized.sourceRunId ? { sourceRunId: normalized.sourceRunId } : {}),
           ...(normalized.sourceMode ? { sourceMode: normalized.sourceMode } : {}),
@@ -814,8 +1490,30 @@ export function createCasesDomain(ctx, postsDomain) {
           ];
         }
 
-        // 0b) 校验同委托重复键，并仅对不会立即进入 reserveAndInsertRunsInTx 的成员做跨库互斥检查（避免同事务双检）
-        const reservedMemberIds = new Set(runSpecs.map((s) => s?.memberId).filter(Boolean));
+        // 0b) 校验同委托重复键，并检查未被同键 initialRuns 覆盖的所有成员排他键（盲审首轮 run 域置 null 也不得跳过原始成员键跨案校验）
+        const specKeysByMember = new Map();
+        for (const s of runSpecs) {
+          if (!s?.memberId) continue;
+          let entry = specKeysByMember.get(s.memberId);
+          if (!entry) {
+            entry = { inheritSess: false, sessionKeys: [], inheritMem: false, memoryKeys: new Set() };
+            specKeysByMember.set(s.memberId, entry);
+          }
+          if (Object.hasOwn(s, 'sessionKey')) {
+            if (typeof s.sessionKey === 'string' && s.sessionKey.trim()) {
+              entry.sessionKeys.push(s.sessionKey.trim());
+            }
+          } else {
+            entry.inheritSess = true;
+          }
+          if (Object.hasOwn(s, 'memoryKey')) {
+            if (typeof s.memoryKey === 'string' && s.memoryKey.trim()) {
+              entry.memoryKeys.add(s.memoryKey.trim());
+            }
+          } else {
+            entry.inheritMem = true;
+          }
+        }
         const startSessionKeys = new Set();
         const startMemoryKeys = new Set();
         for (const m of members) {
@@ -831,11 +1529,20 @@ export function createCasesDomain(ctx, postsDomain) {
             }
             startMemoryKeys.add(m.memoryKey);
           }
-          if (!reservedMemberIds.has(m.id)) {
+          const covered = specKeysByMember.get(m.id);
+          const needCheckSess = Boolean(
+            m.sessionKey &&
+            !(covered && (covered.inheritSess || covered.sessionKeys.some((k) => isEquivalentSessionKey(k, m.sessionKey)))),
+          );
+          const needCheckMem = Boolean(
+            m.memoryKey &&
+            !(covered && (covered.inheritMem || covered.memoryKeys.has(m.memoryKey))),
+          );
+          if (needCheckSess || needCheckMem) {
             checkExclusiveKeysInTx({
               caseId,
-              sessionKey: m.sessionKey ?? null,
-              memoryKey: m.memoryKey ?? null,
+              sessionKey: needCheckSess ? m.sessionKey : null,
+              memoryKey: needCheckMem ? m.memoryKey : null,
             });
           }
         }
@@ -867,8 +1574,9 @@ export function createCasesDomain(ctx, postsDomain) {
           workspacesDomain.internal.claimWorkspaceForNewCaseInTx(normalized.workspace.workspaceId, caseId, ts);
         }
 
-        const primaryRunId = runSpecs.length === 1 ? (runSpecs[0].runId || `run-${ctx.idGenerator()}`) : null;
-        if (runSpecs.length === 1 && !runSpecs[0].runId) {
+        const isSinglePrimaryRun = !initialTriggerPost && normalized.template === 'single' && runSpecs.length === 1;
+        const primaryRunId = isSinglePrimaryRun ? (runSpecs[0].runId || `run-${ctx.idGenerator()}`) : null;
+        if (isSinglePrimaryRun && !runSpecs[0].runId) {
           runSpecs[0] = { ...runSpecs[0], runId: primaryRunId };
         }
 
@@ -898,15 +1606,37 @@ export function createCasesDomain(ctx, postsDomain) {
           createdAt: ts,
         });
 
-        // 4) 创建初始 Runs 并按需条件更新 workspaces 写锁
+        // 4) 按需在同一短事务内插入首轮触发帖（如 consult/salon 的 solicit）并预留初始 Runs
+        let createdInitialTrigger = null;
+        let effectiveTriggerPostId = controlPost.id;
+        let effectiveRunSpecs = runSpecs;
+        if (initialTriggerPost !== null && initialTriggerPost !== undefined) {
+          if (!isPlainObject(initialTriggerPost)) {
+            throw new ContractError(ERROR_CODES.INVALID_INPUT, 'startCase.initialTriggerPost 必须是 JSON 对象。');
+          }
+          createdInitialTrigger = appendTriggerPostInTx({
+            caseId,
+            segment: 1,
+            triggerPost: initialTriggerPost,
+            ts,
+          });
+          effectiveTriggerPostId = createdInitialTrigger.id;
+          if (initialTriggerPost.inputPostIdField) {
+            effectiveRunSpecs = runSpecs.map((spec) => ({
+              ...spec,
+              input: { ...spec.input, [initialTriggerPost.inputPostIdField]: createdInitialTrigger.id },
+            }));
+          }
+        }
+
         let createdRuns = [];
-        if (runSpecs.length > 0) {
+        if (effectiveRunSpecs.length > 0) {
           const caseRow = stmtCaseById.get(caseId);
           const reserved = reserveAndInsertRunsInTx({
             caseRow,
             segment: 1,
-            triggerPostId: controlPost.id,
-            runSpecs,
+            triggerPostId: effectiveTriggerPostId,
+            runSpecs: effectiveRunSpecs,
             instanceId: effectiveInstanceId,
             ts,
           });
@@ -917,6 +1647,7 @@ export function createCasesDomain(ctx, postsDomain) {
           receipt,
           case: queriesDomain.internal.getCaseImpl(caseId),
           runs: createdRuns,
+          ...(createdInitialTrigger ? { triggerPost: createdInitialTrigger } : {}),
           replayed: false,
         };
       });
@@ -959,22 +1690,57 @@ export function createCasesDomain(ctx, postsDomain) {
           );
         }
 
+        if (normalized.action === 'pause') {
+          if (caseRow.state === 'closed') {
+            throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseRow.id} 已关闭，不可暂停。`);
+          }
+          const paused = transitionCaseWaitingInTx({
+            caseRow,
+            reason: normalized.reason || 'paused',
+            actorSubject: actor?.subject ?? null,
+            requestId: normalized.requestId,
+            intent,
+            canonicalIntent: canonical,
+            ts,
+          });
+          return {
+            receipt: paused.receipt,
+            case: queriesDomain.internal.getCaseImpl(caseRow.id),
+            controlPost: paused.controlPost,
+            replayed: false,
+          };
+        }
+
+        if (normalized.action === 'close') {
+          const closed = closeCaseInTx({
+            caseRow,
+            acceptVersion: normalized.acceptVersion,
+            reviewId: normalized.reviewId,
+            summary: normalized.summary,
+            actorSubject: actor?.subject ?? null,
+            requestId: normalized.requestId,
+            intent,
+            canonicalIntent: canonical,
+            ts,
+          });
+          return {
+            receipt: closed.receipt,
+            case: queriesDomain.internal.getCaseImpl(caseRow.id),
+            controlPost: closed.controlPost,
+            replayed: false,
+          };
+        }
+
         let nextState = caseRow.state;
         let nextReason = caseRow.reason;
         let nextSegment = caseRow.segment;
         const nextRevision = caseRow.revision + 1;
         let nextRemaining = caseRow.remaining_runs;
-        let nextCurrentV = caseRow.current_v;
-        let nextClosedAt = caseRow.closed_at;
+        const nextCurrentV = caseRow.current_v;
+        const nextClosedAt = caseRow.closed_at;
         let extraReceipt = {};
 
-        if (normalized.action === 'pause') {
-          if (caseRow.state === 'closed') {
-            throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseRow.id} 已关闭，不可暂停。`);
-          }
-          nextState = 'waiting';
-          nextReason = normalized.reason || 'paused';
-        } else if (normalized.action === 'resume') {
+        if (normalized.action === 'resume') {
           if (caseRow.state !== 'waiting') {
             throw new ContractError(
               ERROR_CODES.STALE_CONTROL,
@@ -1005,25 +1771,6 @@ export function createCasesDomain(ctx, postsDomain) {
             previousSegment: caseRow.segment,
             extraRuns: normalized.extraRuns || 0,
             next: nextReason,
-          };
-        } else if (normalized.action === 'close') {
-          if (caseRow.state === 'closed') {
-            throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseRow.id} 已处于 closed 状态。`);
-          }
-          const blindCtx = loadBlindVisibilityContext(db, caseRow.id);
-          const acceptRef = validateCloseRefInTx(caseRow.id, 'acceptVersion', normalized.acceptVersion, blindCtx);
-          validateCloseRefInTx(caseRow.id, 'reviewId', normalized.reviewId, blindCtx);
-          if (acceptRef?.kind === 'post') {
-            nextCurrentV = acceptRef.id;
-          }
-          nextState = 'closed';
-          nextReason = 'closed';
-          nextClosedAt = ts;
-          // 仅释放无活跃/未核实写占位的工作树归属；若 writer_run_id 非空，保留待 release
-          workspacesDomain.internal.releaseWorkspaceOwnerIfIdleInTx(caseRow.id, ts);
-          extraReceipt = {
-            ...(normalized.acceptVersion !== undefined ? { acceptVersion: normalized.acceptVersion } : {}),
-            ...(normalized.reviewId !== undefined ? { reviewId: normalized.reviewId } : {}),
           };
         } else if (normalized.action === 'release') {
           const runRow = stmtRunById.get(normalized.runId);
@@ -1323,67 +2070,71 @@ export function createCasesDomain(ctx, postsDomain) {
           );
         }
         const effectiveSegment = Number.isSafeInteger(segment) && segment >= 1 ? segment : caseRow.segment;
-        let createdTriggerPost = null;
-        let effectiveTriggerPostId = triggerPostId;
-        let effectiveRuns = runs;
-        if (hasTriggerPost) {
-          const postKind = triggerPost.kind;
-          if (postKind === 'solicit') {
-            createdTriggerPost = postsDomain.internal.appendSolicitPostInTx({
-              caseId,
-              segment: effectiveSegment,
-              fromMember: triggerPost.fromMember ?? null,
-              toMembers: triggerPost.toMembers ?? [],
-              refPostId: triggerPost.refPostId ?? null,
-              sourceRunId: triggerPost.sourceRunId ?? null,
-              payload: triggerPost.payload ?? {},
-              createdAt: triggerPost.createdAt ?? ts,
-            });
-          } else {
-            const postRes = postsDomain.internal.appendRunPostInTx({
-              caseId,
-              segment: effectiveSegment,
-              kind: postKind,
-              fromMember: triggerPost.fromMember ?? null,
-              toMembers: triggerPost.toMembers ?? [],
-              refPostId: triggerPost.refPostId ?? null,
-              sourceRunId: triggerPost.sourceRunId ?? null,
-              payload: triggerPost.payload ?? {},
-              createdAt: triggerPost.createdAt ?? ts,
-            });
-            if (!postRes.created) {
-              throw new ContractError(
-                ERROR_CODES.REQUEST_CONFLICT,
-                `运行 ${triggerPost.sourceRunId ?? ''} 已落账过 ${postKind} 帖（#${postRes.post?.id}），跳过重复执行。`,
-                { reason: 'duplicate_action', postId: postRes.post?.id ?? null },
-              );
-            }
-            createdTriggerPost = postRes.post;
-          }
-          effectiveTriggerPostId = createdTriggerPost.id;
-          if (triggerPost.inputPostIdField) {
-            effectiveRuns = runs.map((spec) => ({
-              ...spec,
-              input: { ...spec.input, [triggerPost.inputPostIdField]: createdTriggerPost.id },
-            }));
-          }
-        }
-        const effectiveReturnHoldForPostId =
-          returnHoldForPostId !== null && returnHoldForPostId !== undefined
-            ? returnHoldForPostId
-            : (createdTriggerPost && returnHoldCount > 0 ? createdTriggerPost.id : null);
-        const reserved = reserveAndInsertRunsInTx({
+        return reserveTriggerPostAndRunsInTx({
           caseRow,
           segment: effectiveSegment,
-          triggerPostId: effectiveTriggerPostId,
-          runSpecs: effectiveRuns,
+          triggerPostId,
+          triggerPost,
+          runs,
           instanceId: effectiveInstanceId,
           ts,
-          returnHoldForPostId: effectiveReturnHoldForPostId,
+          returnHoldForPostId,
           returnHoldCount,
           useReturnHoldPostId,
         });
-        return createdTriggerPost ? { ...reserved, triggerPost: createdTriggerPost } : reserved;
+      });
+    },
+
+    publishBroadcast(params = {}) {
+      ctx.assertOpen();
+      return ctx.withTx(() => postsDomain.internal.appendBroadcastPostInTx(params));
+    },
+
+    transitionCaseWaiting({
+      caseId,
+      expectedSegment = null,
+      expectedRevision = null,
+      reason = 'waiting',
+      exitFact = null,
+      sourceRunId = null,
+      broadcastPostId = null,
+      actorSubject = 'system',
+    } = {}) {
+      ctx.assertOpen();
+      if (typeof caseId !== 'string' || !caseId.trim()) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'transitionCaseWaiting 缺少有效 caseId。');
+      }
+      const ts = ctx.clock();
+      return ctx.withTx(() => {
+        const caseRow = stmtCaseById.get(caseId.trim());
+        if (!caseRow || caseRow.state !== 'running') {
+          return { transitioned: false, case: caseRow ? queriesDomain.internal.getCaseImpl(caseRow.id) : null, controlPost: null, receipt: null };
+        }
+        if (expectedSegment !== null && caseRow.segment !== expectedSegment) {
+          return { transitioned: false, case: queriesDomain.internal.getCaseImpl(caseRow.id), controlPost: null, receipt: null };
+        }
+        if (expectedRevision !== null && caseRow.revision !== expectedRevision) {
+          throw new ContractError(
+            ERROR_CODES.STALE_CONTROL,
+            `委托版本不匹配（期望 revision=${expectedRevision}，当前 revision=${caseRow.revision}）。`,
+          );
+        }
+        const transitioned = transitionCaseWaitingInTx({
+          caseRow,
+          reason,
+          exitFact,
+          sourceRunId,
+          broadcastPostId,
+          actorSubject,
+          ts,
+        });
+        return {
+          transitioned: true,
+          receipt: transitioned.receipt,
+          controlPost: transitioned.controlPost,
+          exitFact: transitioned.exitFact,
+          case: queriesDomain.internal.getCaseImpl(caseRow.id),
+        };
       });
     },
 
@@ -1508,6 +2259,8 @@ export function createCasesDomain(ctx, postsDomain) {
       status,
       reason = null,
       result = null,
+      stopEvidence = undefined,
+      stopVerified = undefined,
       activityText = null,
       releaseWrite = true,
       releaseSession = null,
@@ -1516,134 +2269,369 @@ export function createCasesDomain(ctx, postsDomain) {
       returnHoldPostId = null,
       deliveryPost = null,
       replyPost = null,
+      updateCurrentV = undefined,
     } = {}) {
       ctx.assertOpen();
-      if (!isTerminalRunStatus(status)) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, `settleRun 仅接受终态状态：${String(status)}`);
-      }
+      const ts = ctx.clock();
+      return ctx.withTx(() =>
+        settleRunInTx({
+          runId,
+          instanceId,
+          status,
+          reason,
+          result,
+          stopEvidence,
+          stopVerified,
+          activityText,
+          releaseWrite,
+          releaseSession,
+          refundBudget,
+          preStartBlocked,
+          returnHoldPostId,
+          deliveryPost,
+          replyPost,
+          updateCurrentV,
+          ts,
+        }),
+      );
+    },
+
+    /**
+     * 单事务原子结算与推进：
+     * 1) 结算 Run（unknown 严禁释锁或退款）；
+     * 2) 追加 reply 或真实有效 delivery（仅显式有效交付更新 current_v）；
+     * 3) 复核 running / expectedSegment / 未停止态；
+     * 4) 写入唯一 broadcast(ref_post_id = Q)；
+     * 5) 在 SAVEPOINT 内执行后继触发帖与 Run 预留；可恢复业务失败仅回滚该 SAVEPOINT、保留结算/交付/广播并落 ExitFact 转 waiting。
+     * 严禁在事务或 planAdvance 回调内执行外部 I/O。
+     */
+    commitRunSettlementAndAdvance({
+      runId,
+      instanceId = null,
+      status,
+      reason = null,
+      result = null,
+      stopEvidence = undefined,
+      stopVerified = undefined,
+      activityText = null,
+      releaseWrite = true,
+      releaseSession = null,
+      refundBudget = false,
+      preStartBlocked = false,
+      returnHoldPostId = null,
+      deliveryPost = null,
+      replyPost = null,
+      updateCurrentV = undefined,
+      expectedSegment = null,
+      stoppedDuringSettlement = false,
+      broadcast = null,
+      planAdvance = null,
+      advance = null,
+      onReserveFailureExitFact = null,
+    } = {}) {
+      ctx.assertOpen();
       const ts = ctx.clock();
       return ctx.withTx(() => {
-        assertActiveInstanceId(ctx, instanceId);
-        const runRow = stmtRunById.get(runId);
-        if (!runRow) {
-          throw new ContractError(ERROR_CODES.NOT_FOUND, `运行不存在：${runId}`);
-        }
-        // 严格防旧实例/失联回调篡改状态或释放新写者
-        if (instanceId !== null && instanceId !== runRow.instance_id) {
-          throw new ContractError(
-            ERROR_CODES.STALE_CONTROL,
-            `旧实例回调（actual=${instanceId}, owner=${runRow.instance_id}）被拒绝，未修改状态或释放写占位。`,
-          );
-        }
-        const unverifiedStop = detectUnverifiedStop({ result }, status, reason);
-        const effectiveStatus = unverifiedStop.unverified ? 'unknown' : status;
-        const effectiveReason = unverifiedStop.unverified && status !== 'unknown'
-          ? unverifiedStop.reason
-          : reason;
-        // 严禁将完整 reportText 写回 runs.result_json
-        let sanitizedResult = isPlainObject(result) ? { ...result } : result;
-        if (isPlainObject(sanitizedResult) && Object.hasOwn(sanitizedResult, 'reportText')) {
-          if (typeof sanitizedResult.reportText === 'string' && sanitizedResult.reportText.trim()) {
-            if (!sanitizedResult.preview) {
-              sanitizedResult.preview = extractTextPreview(sanitizedResult.reportText);
-            }
-            if (!sanitizedResult.reportPreview) {
-              sanitizedResult.reportPreview = extractTextPreview(sanitizedResult.reportText, 400);
-            }
-          }
-          delete sanitizedResult.reportText;
-        }
-        const effectiveResult = unverifiedStop.unverified && status !== 'unknown' && isPlainObject(sanitizedResult)
-          ? { ...sanitizedResult, originalStatus: status, ...(reason ? { originalReason: reason } : {}) }
-          : sanitizedResult;
-
-        if (isTerminalRunStatus(runRow.status)) {
-          if (runRow.status === effectiveStatus) {
-            return {
-              run: hydrateRunRaw(runRow),
-              alreadySettled: true,
-              releasedWorkspaceWrite: false,
-            };
-          }
-          throw new ContractError(
-            ERROR_CODES.STALE_CONTROL,
-            `运行 ${runId} 已以 ${runRow.status} 终结，拒绝覆盖为 ${effectiveStatus}。`,
-          );
-        }
-
-        const isUnknown = effectiveStatus === 'unknown';
-        // unknown 状态诚实保留未核实写占位与会话/记忆占位；其余终态仅按原 runId 条件清 writer_run_id，保留 owner_case_id
-        let releasedWorkspaceWrite = false;
-        if (!isUnknown && releaseWrite !== false) {
-          releasedWorkspaceWrite = workspacesDomain.internal.releaseWorkspaceWriteByRunInTx(runRow.id, ts) > 0;
-          const ownerCase = stmtCaseById.get(runRow.case_id);
-          if (ownerCase && ownerCase.state === 'closed') {
-            workspacesDomain.internal.releaseWorkspaceOwnerIfIdleInTx(ownerCase.id, ts);
-          }
-        }
-        const shouldReleaseSession = !isUnknown && releaseSession !== false;
-        const nextReleasedAt = shouldReleaseSession ? ts : runRow.released_at;
-
-        stmtSettleRun.run(
-          effectiveStatus,
-          effectiveReason,
+        const settleRes = settleRunInTx({
+          runId,
+          instanceId,
+          status,
+          reason,
+          result,
+          stopEvidence,
+          stopVerified,
           activityText,
-          effectiveResult !== null ? JSON.stringify(effectiveResult) : null,
+          releaseWrite,
+          releaseSession,
+          refundBudget,
+          preStartBlocked,
+          returnHoldPostId,
+          deliveryPost,
+          replyPost,
+          updateCurrentV,
+          requireExplicitValidDelivery: true,
           ts,
-          ts,
-          nextReleasedAt,
-          runRow.id,
-        );
+        });
 
-        let appendedPost = null;
-        if (replyPost && !isUnknown) {
-          appendedPost = postsDomain.internal.appendReplyPostInTx({
-            caseId: runRow.case_id,
-            segment: runRow.segment,
-            fromMember: replyPost.fromMember ?? runRow.member_id,
-            refPostId: replyPost.refPostId ?? runRow.trigger_post_id,
-            sourceRunId: runRow.id,
-            payload: replyPost.payload ?? {},
-            createdAt: ts,
-          });
-        } else if (deliveryPost) {
-          appendedPost = postsDomain.internal.appendRunPostInTx({
-            caseId: runRow.case_id,
-            segment: runRow.segment,
-            kind: 'delivery',
-            fromMember: deliveryPost.fromMember ?? runRow.member_id,
-            toMembers: deliveryPost.toMembers ?? [],
-            refPostId: deliveryPost.refPostId ?? null,
-            sourceRunId: runRow.id,
-            payload: deliveryPost.payload ?? {},
-            createdAt: ts,
-          });
-          // 仅当运行已核实终结（非 unknown）且 Case 仍在同段 running 时更新 current_v
-          if (!isUnknown && appendedPost?.created && appendedPost.post?.id) {
-            const currentCaseRow = stmtCaseById.get(runRow.case_id);
-            if (currentCaseRow && currentCaseRow.state === 'running' && runRow.segment === currentCaseRow.segment) {
-              stmtUpdateCaseCurrentV.run(appendedPost.post.id, ts, runRow.case_id);
-            }
-          }
+        const caseId = settleRes.run.caseId;
+        if (settleRes.alreadySettled) {
+          const curCaseRow = stmtCaseById.get(caseId);
+          return {
+            ...settleRes,
+            case: queriesDomain.internal.getCaseImpl(caseId),
+            advanced: false,
+            guardFailedReason: 'already_settled',
+            broadcastPost: null,
+            broadcastCreated: false,
+            triggerPost: null,
+            reservedRuns: [],
+            remainingRuns: curCaseRow ? curCaseRow.remaining_runs : 0,
+            returnHolds: curCaseRow ? parseStoredJson(curCaseRow.return_holds_json, 'cases.return_holds_json') : {},
+            transition: null,
+            savepointRolledBack: false,
+          };
         }
 
-        // 明确 refundBudget 或驱动标记 preStartBlocked（未投递）时退回预算；unknown 绝不退款
-        if ((refundBudget || preStartBlocked === true) && !isUnknown) {
-          const caseRow = stmtCaseById.get(runRow.case_id);
-          refundBudgetInTx({
-            caseRow,
-            amount: 1,
-            holdPostId: returnHoldPostId,
-            refundHold: true,
+        const freshCaseRow = stmtCaseById.get(caseId);
+        const requiredSegment = expectedSegment !== null ? expectedSegment : settleRes.run.segment;
+        if (!freshCaseRow || freshCaseRow.state !== 'running' || freshCaseRow.segment !== requiredSegment) {
+          const guardFailedReason = !freshCaseRow
+            ? 'case_missing'
+            : (freshCaseRow.state !== 'running' ? 'case_not_running' : 'segment_mismatch');
+          return {
+            ...settleRes,
+            case: freshCaseRow ? queriesDomain.internal.getCaseImpl(caseId) : null,
+            advanced: false,
+            guardFailedReason,
+            broadcastPost: null,
+            broadcastCreated: false,
+            triggerPost: null,
+            reservedRuns: [],
+            remainingRuns: freshCaseRow ? freshCaseRow.remaining_runs : 0,
+            returnHolds: freshCaseRow ? parseStoredJson(freshCaseRow.return_holds_json, 'cases.return_holds_json') : {},
+            transition: null,
+            savepointRolledBack: false,
+          };
+        }
+
+        // 先复核未停止态，再允许写任何盲审广播或执行后继预留，确保盲审答卷继续封存零泄漏
+        if (stoppedDuringSettlement) {
+          if (
+            isPlainObject(advance) &&
+            (
+              (advance.refundHoldPostId !== undefined && advance.refundHoldPostId !== null) ||
+              (Number.isSafeInteger(advance.refundAmount) && advance.refundAmount > 0)
+            )
+          ) {
+            refundBudgetInTx({
+              caseRow: stmtCaseById.get(caseId),
+              amount: Number.isSafeInteger(advance.refundAmount) && advance.refundAmount > 0 ? advance.refundAmount : 0,
+              holdPostId: advance.refundHoldPostId ?? null,
+              refundHold: advance.refundHold !== false,
+              ts,
+            });
+          }
+          const transitionResult = transitionCaseWaitingInTx({
+            caseRow: stmtCaseById.get(caseId),
+            reason: 'stopped_during_settlement',
+            sourceRunId: settleRes.run.id,
+            broadcastPostId: null,
+            actorSubject: isPlainObject(advance?.transition) ? (advance.transition.actorSubject ?? 'system') : 'system',
             ts,
           });
+          const finalCaseRow = stmtCaseById.get(caseId);
+          return {
+            ...settleRes,
+            case: queriesDomain.internal.getCaseImpl(caseId),
+            advanced: false,
+            guardFailedReason: 'stopped_during_settlement',
+            broadcastPost: null,
+            broadcastCreated: false,
+            triggerPost: null,
+            reservedRuns: [],
+            remainingRuns: finalCaseRow.remaining_runs,
+            returnHolds: parseStoredJson(finalCaseRow.return_holds_json, 'cases.return_holds_json'),
+            transition: transitionResult,
+            savepointRolledBack: false,
+          };
         }
 
+        const effectiveInstanceId = resolveInstanceId(instanceId ?? settleRes.run.instanceId);
+        let broadcastPost = null;
+        let broadcastCreated = false;
+        let createdTriggerPost = null;
+        let reservedRuns = [];
+        let transitionResult = null;
+        let savepointRolledBack = false;
+        let reserveError = null;
+
+        const writeBroadcastOnce = (bcSpec) => {
+          if (!bcSpec || broadcastPost) return;
+          const bcRes = postsDomain.internal.appendBroadcastPostInTx({
+            caseId,
+            segment: freshCaseRow.segment,
+            refPostId: bcSpec.refPostId ?? null,
+            fromMember: bcSpec.fromMember ?? null,
+            toMembers: bcSpec.toMembers ?? [],
+            sourceRunId: bcSpec.sourceRunId ?? null,
+            payload: bcSpec.payload ?? {},
+            createdAt: bcSpec.createdAt ?? ts,
+          });
+          broadcastPost = bcRes.post;
+          broadcastCreated = bcRes.created;
+        };
+
+        if (isPlainObject(broadcast)) {
+          writeBroadcastOnce(broadcast);
+        }
+
+        const makeTxState = () => {
+          const latestRow = stmtCaseById.get(caseId);
+          return {
+            caseRow: latestRow,
+            caseRecord: queriesDomain.internal.getCaseImpl(caseId, { viewer: 'internal_gather' }),
+            settledRun: settleRes.run,
+            settledPost: settleRes.post ?? null,
+            broadcastPost,
+            broadcastCreated,
+            stoppedDuringSettlement: Boolean(stoppedDuringSettlement),
+            ts,
+          };
+        };
+
+        const transitionWaitingOnError = (err, directive = null) => {
+          savepointRolledBack = true;
+          const fallbackReason = sanitizeReasonToken(
+            err?.details?.reason || (err.code === ERROR_CODES.BUSY ? 'workspace_busy' : err.code),
+            'reserve_failed',
+          );
+          reserveError = {
+            code: err.code,
+            reason: fallbackReason,
+            message: err.message,
+          };
+          const refundHoldId =
+            directive?.reserve?.useReturnHoldPostId !== undefined &&
+            directive?.reserve?.useReturnHoldPostId !== null &&
+            directive?.refundHoldOnReserveFailure !== false
+              ? directive.reserve.useReturnHoldPostId
+              : (directive?.refundHoldPostId ?? null);
+          if (refundHoldId !== null) {
+            const rowForRefund = stmtCaseById.get(caseId);
+            refundBudgetInTx({
+              caseRow: rowForRefund,
+              amount: 0,
+              holdPostId: refundHoldId,
+              refundHold: true,
+              ts,
+            });
+          }
+          const curCaseRow = stmtCaseById.get(caseId);
+          const failureFactFn = directive?.onReserveFailureExitFact ?? onReserveFailureExitFact;
+          const exitFact = typeof failureFactFn === 'function'
+            ? failureFactFn(reserveError, makeTxState())
+            : null;
+          transitionResult = transitionCaseWaitingInTx({
+            caseRow: curCaseRow,
+            reason: fallbackReason,
+            exitFact,
+            sourceRunId: settleRes.run.id,
+            broadcastPostId: broadcastPost?.id ?? null,
+            ts,
+          });
+        };
+
+        let directive = isPlainObject(advance) ? advance : null;
+        if (typeof planAdvance === 'function') {
+          try {
+            const planned = planAdvance(makeTxState());
+            directive = isPlainObject(planned) ? planned : null;
+          } catch (err) {
+            if (err instanceof ContractError && err.code !== ERROR_CODES.STALE_CONTROL) {
+              transitionWaitingOnError(err, directive);
+              directive = null;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (!savepointRolledBack && directive?.broadcast) {
+          writeBroadcastOnce(directive.broadcast);
+        }
+
+        if (!savepointRolledBack && directive) {
+          if (directive.reserve) {
+            try {
+              const rsv = ctx.withSavepoint('ovsr_advance_sp', () => {
+                const latestRow = stmtCaseById.get(caseId);
+                if (!latestRow || latestRow.state !== 'running' || latestRow.segment !== requiredSegment) {
+                  throw new ContractError(
+                    ERROR_CODES.STALE_CONTROL,
+                    `委托 ${caseId} 状态或段号在预留前已变更，取消后继推进。`,
+                    { reason: 'state_changed_before_reserve' },
+                  );
+                }
+                const targetSeg = Number.isSafeInteger(directive.reserve.segment) && directive.reserve.segment >= 1
+                  ? directive.reserve.segment
+                  : latestRow.segment;
+                return reserveTriggerPostAndRunsInTx({
+                  caseRow: latestRow,
+                  segment: targetSeg,
+                  triggerPostId: directive.reserve.triggerPostId ?? null,
+                  triggerPost: directive.reserve.triggerPost ?? null,
+                  runs: directive.reserve.runs ?? [],
+                  instanceId: effectiveInstanceId,
+                  ts,
+                  returnHoldForPostId: directive.reserve.returnHoldForPostId ?? null,
+                  returnHoldCount: directive.reserve.returnHoldCount ?? 0,
+                  useReturnHoldPostId: directive.reserve.useReturnHoldPostId ?? null,
+                });
+              });
+              createdTriggerPost = rsv.triggerPost ?? null;
+              reservedRuns = rsv.runs;
+            } catch (err) {
+              if (err instanceof ContractError && err.code !== ERROR_CODES.STALE_CONTROL) {
+                transitionWaitingOnError(err, directive);
+              } else {
+                throw err;
+              }
+            }
+          }
+
+          if (!savepointRolledBack) {
+            if (
+              (directive.refundHoldPostId !== undefined && directive.refundHoldPostId !== null) ||
+              (Number.isSafeInteger(directive.refundAmount) && directive.refundAmount > 0)
+            ) {
+              refundBudgetInTx({
+                caseRow: stmtCaseById.get(caseId),
+                amount: Number.isSafeInteger(directive.refundAmount) && directive.refundAmount > 0 ? directive.refundAmount : 0,
+                holdPostId: directive.refundHoldPostId ?? null,
+                refundHold: directive.refundHold !== false,
+                ts,
+              });
+            }
+            if (directive.transition?.state === 'waiting') {
+              transitionResult = transitionCaseWaitingInTx({
+                caseRow: stmtCaseById.get(caseId),
+                reason: directive.transition.reason || 'waiting',
+                exitFact: directive.transition.exitFact ?? null,
+                sourceRunId: settleRes.run.id,
+                broadcastPostId: broadcastPost?.id ?? null,
+                actorSubject: directive.transition.actorSubject ?? 'system',
+                ts,
+              });
+            } else if (directive.transition?.state === 'closed') {
+              transitionResult = closeCaseInTx({
+                caseRow: stmtCaseById.get(caseId),
+                acceptVersion: directive.transition.acceptVersion,
+                reviewId: directive.transition.reviewId,
+                summary: directive.transition.summary,
+                exitFact: directive.transition.exitFact ?? null,
+                sourceRunId: settleRes.run.id,
+                broadcastPostId: broadcastPost?.id ?? null,
+                actorSubject: directive.transition.actorSubject ?? 'system',
+                ts,
+              });
+            }
+          }
+        }
+
+        const finalCaseRow = stmtCaseById.get(caseId);
         return {
-          run: hydrateRunRaw(stmtRunById.get(runRow.id)),
-          alreadySettled: false,
-          releasedWorkspaceWrite,
-          ...(appendedPost ? { post: appendedPost.post, postCreated: appendedPost.created } : {}),
+          ...settleRes,
+          case: queriesDomain.internal.getCaseImpl(caseId),
+          advanced: true,
+          broadcastPost,
+          broadcastCreated,
+          triggerPost: createdTriggerPost,
+          reservedRuns,
+          remainingRuns: finalCaseRow.remaining_runs,
+          returnHolds: parseStoredJson(finalCaseRow.return_holds_json, 'cases.return_holds_json'),
+          transition: transitionResult,
+          savepointRolledBack,
+          ...(reserveError ? { reserveError } : {}),
         };
       });
     },
@@ -1657,19 +2645,77 @@ export function createCasesDomain(ctx, postsDomain) {
       const ts = ctx.clock();
 
       const result = ctx.withTx(() => {
-        // 仅把旧实例在途 Run 置 unknown/handle_lost 并登记 pendingWakes；绝不释放 writer_run_id / owner_case_id / session_key / memory_key / released_at
+        // 1) 将旧实例在途 Run 置 unknown/handle_lost 并登记 Run 级 pendingWakes；绝不释放 writer_run_id / owner_case_id / session_key / memory_key / released_at
         const orphaned = stmtOrphanedRuns.all(nextInstanceId);
         const wakesByCase = new Map();
+        const orphanedIdsByCase = new Map();
+        const orphanedRowsByCase = new Map();
+        const pendingWakes = [];
         for (const r of orphaned) {
           stmtMarkRunLost.run(ts, ts, r.id);
           if (!wakesByCase.has(r.case_id)) wakesByCase.set(r.case_id, []);
-          wakesByCase.get(r.case_id).push({
+          const runWake = {
             waitId: r.id,
             runId: r.id,
             status: 'unknown',
             endedAt: ts,
-          });
+          };
+          wakesByCase.get(r.case_id).push(runWake);
+          pendingWakes.push({ caseId: r.case_id, ...runWake });
+          if (!orphanedIdsByCase.has(r.case_id)) orphanedIdsByCase.set(r.case_id, []);
+          orphanedIdsByCase.get(r.case_id).push(r.id);
+          if (!orphanedRowsByCase.has(r.case_id)) orphanedRowsByCase.set(r.case_id, []);
+          orphanedRowsByCase.get(r.case_id).push(r);
         }
+
+        // 2) 扫描全部仍处于 state = 'running' 的 Case（含 0 孤儿 Run 的跨事务微窗口空悬 Case）：统一转 waiting（revision += 1，segment 不变），原子落账 control(pause) 与 ExitFact，并补录段级唤醒
+        const runningCases = stmtRunningCases.all();
+        const recoveredCaseIds = [];
+        const recoveredWaitIds = [];
+        for (const caseRow of runningCases) {
+          const orphanIds = orphanedIdsByCase.get(caseRow.id) ?? [];
+          const hasOrphanedRuns = orphanIds.length > 0;
+          const exitReason = hasOrphanedRuns ? 'handle_lost' : 'sidecar_crashed_mid_transition';
+          const anchor = {
+            stage: resolveControlExitStage(caseRow, exitReason, {
+              candidateRuns: orphanedRowsByCase.get(caseRow.id) ?? [],
+            }),
+          };
+          if (orphanIds.length === 1) anchor.sourceRunId = orphanIds[0];
+          if (Number.isSafeInteger(caseRow.current_v) && caseRow.current_v >= 1) {
+            anchor.deliveryPostId = caseRow.current_v;
+          }
+          if (Number.isSafeInteger(caseRow.current_q) && caseRow.current_q >= 1) {
+            anchor.solicitPostId = caseRow.current_q;
+          }
+          const exitFact = createExitFact({
+            class: 'fault',
+            reason: exitReason,
+            anchor,
+          });
+          transitionCaseWaitingInTx({
+            caseRow,
+            reason: exitReason,
+            exitFact,
+            actorSubject: 'system',
+            requestId: `auto.recover.${caseRow.id}.s${caseRow.segment}.r${caseRow.revision + 1}.${ctx.idGenerator()}`,
+            payloadExtra: { recovered: true },
+            ts,
+          });
+          recoveredCaseIds.push(caseRow.id);
+          const waitId = `${caseRow.id}.s${caseRow.segment}`;
+          recoveredWaitIds.push(waitId);
+          if (!wakesByCase.has(caseRow.id)) wakesByCase.set(caseRow.id, []);
+          const segWake = {
+            waitId,
+            runId: waitId,
+            status: 'awaiting_human',
+            endedAt: ts,
+          };
+          wakesByCase.get(caseRow.id).push(segWake);
+          pendingWakes.push({ caseId: caseRow.id, ...segWake });
+        }
+
         for (const [cid, wakes] of wakesByCase.entries()) {
           const caseRow = stmtCaseById.get(cid);
           if (!caseRow) continue;
@@ -1679,7 +2725,7 @@ export function createCasesDomain(ctx, postsDomain) {
           }
           stmtUpdateCaseConfig.run(JSON.stringify(cfg), ts, cid);
         }
-        // 扫描旧实例遗留的 pending === true 停止预占控制帖，原地收口为诚实终态 unknown 回执（绝不重执行停止）
+        // 3) 扫描旧实例遗留的 pending === true 停止预占控制帖，原地收口为诚实终态 unknown 回执（绝不重执行停止）
         const pendingStopRows = stmtPendingStopControls.all();
         const recoveredStopRequestIds = [];
         for (const row of pendingStopRows) {
@@ -1711,6 +2757,10 @@ export function createCasesDomain(ctx, postsDomain) {
           instanceId: nextInstanceId,
           recoveredRunCount: orphaned.length,
           recoveredRunIds: orphaned.map((r) => r.id),
+          recoveredCaseCount: recoveredCaseIds.length,
+          recoveredCaseIds,
+          recoveredWaitIds,
+          pendingWakes,
           recoveredStopCount: recoveredStopRequestIds.length,
           recoveredStopRequestIds,
         };

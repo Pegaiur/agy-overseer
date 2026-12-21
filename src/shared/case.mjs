@@ -89,6 +89,15 @@ export function projectCompactCase(caseRecord) {
     waitId: caseRecord.waitId ?? `${caseRecord.id}.s${caseRecord.segment}`,
     remainingRuns: caseRecord.remainingRuns,
     blindReviewPending: caseRecord.blindReviewPending === true,
+    blockingBlind: isPlainObject(caseRecord.blockingBlind)
+      ? {
+          blocked: caseRecord.blockingBlind.blocked === true,
+          state: caseRecord.blockingBlind.state ?? null,
+          solicitPostId: caseRecord.blockingBlind.solicitPostId ?? null,
+        }
+      : null,
+    unresolvedRunIds: Array.isArray(caseRecord.unresolvedRunIds) ? [...caseRecord.unresolvedRunIds] : [],
+    exit: isPlainObject(caseRecord.exit) ? caseRecord.exit : null,
     activeRunCount: Number.isSafeInteger(caseRecord.activeRunCount) ? caseRecord.activeRunCount : 0,
     conversationId: caseRecord.conversationId ?? null,
     createdAt: caseRecord.createdAt,

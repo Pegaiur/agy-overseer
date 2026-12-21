@@ -97,7 +97,7 @@ export function createCaseEngine({
     return `auto.${prefix}.${caseId}.${crypto.randomBytes(6).toString('hex')}`;
   }
 
-  function transitionCaseWaiting(caseRecord, reason, { expectedSegment = undefined } = {}) {
+  function transitionCaseWaiting(caseRecord, reason, { expectedSegment = undefined, exitFact = null, sourceRunId = null } = {}) {
     const requiredSegment = expectedSegment !== undefined
       ? expectedSegment
       : (Number.isSafeInteger(caseRecord?.segment) ? caseRecord.segment : undefined);
@@ -106,6 +106,24 @@ export function createCaseEngine({
         ERROR_CODES.INVALID_INPUT,
         'transitionCaseWaiting 必须提供有效的 expectedSegment。',
       );
+    }
+    if (typeof store.transitionCaseWaiting === 'function') {
+      try {
+        const res = store.transitionCaseWaiting({
+          caseId: caseRecord.id,
+          expectedSegment: requiredSegment,
+          reason: String(reason || 'waiting').slice(0, 128),
+          exitFact,
+          sourceRunId,
+          actorSubject: 'system',
+        });
+        return res.transitioned ? res.case : null;
+      } catch (err) {
+        if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+          return null;
+        }
+        throw err;
+      }
     }
     const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
     if (!fresh || fresh.state !== 'running' || fresh.segment !== requiredSegment) return null;
@@ -536,12 +554,14 @@ export function createCaseEngine({
 
     let effectiveWorkspaceInfo = workspaceInfo;
     if (!effectiveWorkspaceInfo) {
+      const freshCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+      const wsMode = freshCase?.config?.workspace?.mode || 'direct';
+      const isReattachAttempt =
+        requireExistingWorkspace ||
+        (run.access === 'write' && (wsMode === 'reuse' || (freshCase?.workspaces || []).some((w) => w.kind === 'worktree')));
+      const isNewWorktreeAttempt =
+        run.access === 'write' && wsMode === 'worktree' && !isReattachAttempt;
       try {
-        const freshCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
-        const wsMode = freshCase?.config?.workspace?.mode || 'direct';
-        const isReattachAttempt =
-          requireExistingWorkspace ||
-          (run.access === 'write' && (wsMode === 'reuse' || (freshCase?.workspaces || []).some((w) => w.kind === 'worktree')));
         effectiveWorkspaceInfo = await activeDispatcher.prepareWorkspaceBeforeReserve({
           caseRecord: freshCase || caseRecord,
           member: { ...member, access: run.access },
@@ -557,12 +577,7 @@ export function createCaseEngine({
           });
           return;
         }
-        // P1-5 & P1-11：事务外建树失败落 failed、原树重挂失败落 blocked，确认未启动一律退回预算
-        const freshCaseForMode = store.getCase(run.caseId, { viewer: 'internal_gather' });
-        const isNewWorktreeAttempt =
-          run.access === 'write' &&
-          (freshCaseForMode?.config?.workspace?.mode === 'worktree') &&
-          !(freshCaseForMode?.workspaces || []).some((w) => w.kind === 'worktree' && w.ownerCaseId === run.caseId);
+        // P1-5 & P1-11：事务外建树失败落 failed、原树重挂失败落 blocked，确认未启动一律退回预算（以发起时的尝试类型为准，不被后续新段创建的 worktree 混淆）
         const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
         await settlement.settleRunAndAdvance({
           runId: run.id,
@@ -591,7 +606,9 @@ export function createCaseEngine({
     }
 
     const latestCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
-    const blindReviewActive = latestCase.blindReviewPending;
+    const blindReviewActive = typeof latestCase.blockingBlind?.blocked === 'boolean'
+      ? latestCase.blockingBlind.blocked
+      : latestCase.blindReviewPending;
 
     // P1-2：调用 driver.start() 前始终核对并登记本轮真实排他资源键（单一真相源）
     const preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
@@ -954,8 +971,140 @@ export function createCaseEngine({
         }
       }
 
-      // P1-5：全部 single 模板（含 isolation='worktree' / 'reuse'）均在同一短事务预分配稳定 runId 并持久化至 receipt_json
+      // 全部模板统一在建案单事务内原子预留首轮触发帖与初始 Run（消灭多成员 running + 0 active runs 空悬窗口）
       const useMinimalSingleWrite = normalized.template === 'single';
+      let initialTriggerPost = null;
+      let initialRuns = undefined;
+
+      if (!useMinimalSingleWrite) {
+        const draftCaseRecord = {
+          id: null,
+          projectId: project?.projectId ?? normalized.projectId ?? null,
+          projectRoot: project?.root ?? normalized.projectPath ?? null,
+          config: {
+            ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
+            workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
+          },
+        };
+        const buildInitialRunSpec = ({
+          member,
+          phase,
+          accessOverride = null,
+          purposeOverride = null,
+          triggerPost = null,
+          workspaceId = null,
+          deferWorkspaceLock = false,
+        }) => {
+          const adapter = scopedDispatcher.resolveAdapterForMember(member);
+          const effectiveAccess = accessOverride ?? member.access;
+          const effectivePurpose = purposeOverride ?? member.purpose;
+          const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
+            caseRecord: draftCaseRecord,
+            member: { ...member, access: effectiveAccess, purpose: effectivePurpose },
+            triggerPost,
+            adapter,
+            workspaceInfo: workspace ? { workspace } : null,
+          });
+          return {
+            memberId: member.id,
+            purpose: effectivePurpose,
+            access: effectiveAccess,
+            adapter,
+            workspaceId,
+            deferWorkspaceLock,
+            sessionKey: preKeys.sessionKey,
+            memoryKey: preKeys.memoryKey,
+            executionSnapshot: executionSnapshots[member.id],
+            input: { phase },
+          };
+        };
+
+        if (normalized.template === 'consult') {
+          const members = normalized.members;
+          initialTriggerPost = {
+            kind: 'solicit',
+            fromMember: null,
+            toMembers: members.map((m) => m.id),
+            payload: {
+              independentReview: normalized.independentReview === true,
+              phase: 'consult',
+            },
+          };
+          initialRuns = members.map((m) =>
+            buildInitialRunSpec({
+              member: m,
+              phase: 'consult',
+              accessOverride: 'read',
+              triggerPost: initialTriggerPost,
+            }),
+          );
+        } else if (normalized.template === 'salon') {
+          const startMode = normalized.startMode || 'blind_parallel';
+          if (startMode === 'sequential') {
+            const firstMember = normalized.members[0];
+            initialTriggerPost = {
+              kind: 'solicit',
+              fromMember: null,
+              toMembers: [firstMember.id],
+              payload: {
+                independentReview: false,
+                phase: 'salon_turn',
+                round: 1,
+              },
+            };
+            initialRuns = [
+              buildInitialRunSpec({
+                member: firstMember,
+                phase: 'salon_turn',
+                accessOverride: 'read',
+                triggerPost: initialTriggerPost,
+              }),
+            ];
+          } else {
+            const members = normalized.members;
+            initialTriggerPost = {
+              kind: 'solicit',
+              fromMember: null,
+              toMembers: members.map((m) => m.id),
+              payload: {
+                independentReview: true,
+                phase: 'salon_blind',
+                round: 1,
+              },
+            };
+            initialRuns = members.map((m) =>
+              buildInitialRunSpec({
+                member: m,
+                phase: 'salon_blind',
+                accessOverride: 'read',
+                triggerPost: initialTriggerPost,
+              }),
+            );
+          }
+        } else if (normalized.template === 'review_loop') {
+          const rawAuthor =
+            normalized.members.find((m) => m && m.role === 'author' && (m.purpose === 'implement' || m.access === 'write')) ??
+            normalized.members.find((m) => m && (m.purpose === 'implement' || m.access === 'write')) ??
+            normalized.members.find((m) => m.role === 'author') ??
+            normalized.members.find((m) => m.purpose === 'implement') ??
+            normalized.members[0];
+          const effectiveAuthor = { ...rawAuthor, purpose: 'implement', access: 'write' };
+          const wsMode = normalized.workspace?.mode || 'direct';
+          initialRuns = [
+            buildInitialRunSpec({
+              member: effectiveAuthor,
+              phase: 'implement',
+              accessOverride: 'write',
+              purposeOverride: 'implement',
+              triggerPost: null,
+              workspaceId: wsMode === 'reuse' ? normalized.workspace.workspaceId : null,
+              deferWorkspaceLock: wsMode === 'worktree',
+            }),
+          ];
+        } else {
+          initialRuns = [];
+        }
+      }
 
       const created = store.startCase({
         actor,
@@ -966,7 +1115,8 @@ export function createCaseEngine({
         instanceId: activeInstanceId,
         executionSnapshots,
         ...(Object.keys(preStartKeysByMemberId).length > 0 ? { preStartKeysByMemberId } : {}),
-        ...(useMinimalSingleWrite ? {} : { initialRuns: [] }),
+        ...(initialTriggerPost !== null ? { initialTriggerPost } : {}),
+        ...(initialRuns !== undefined ? { initialRuns } : {}),
         hasExplicitTarget,
         precomputedIntent: computedIntent,
       });
