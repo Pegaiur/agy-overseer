@@ -142,6 +142,7 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
       projectPath: env.projRoot,
       brief: '盲审成员键剥离',
       members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
         { id: 'r1', role: 'reviewer', profile: 'gpt-expert' },
         { id: 'r2', role: 'reviewer', profile: 'worker' },
       ],
@@ -167,7 +168,9 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
     event: { type: 'bound', binding: { threadId: 'thr-blind-secret-xyz' }, memoryKey: 'hermes:case:secret-xyz' },
   });
 
-  const internalMember = env.store.getCase(c.receipt.caseId, { viewer: 'internal_gather' }).members[0];
+  const internalMember = env.store
+    .getCase(c.receipt.caseId, { viewer: 'internal_gather' })
+    .members.find((m) => m.id === 'r1');
   assert.equal(internalMember.sessionKey, 'codex-thread:thr-blind-secret-xyz');
   assert.equal(internalMember.memoryKey, 'hermes:case:secret-xyz');
 
@@ -178,8 +181,9 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
     env.store.getBoardDetail({ caseId: c.receipt.caseId }),
   ]) {
     assertNoLeaks(viewObj, ['thr-blind-secret-xyz', 'hermes:case:secret-xyz'], '外部投影');
-    assert.equal(viewObj.members[0].sessionKey, undefined);
-    assert.equal(viewObj.members[0].memoryKey, undefined);
+    const viewMember = viewObj.members.find((m) => m.id === 'r1');
+    assert.equal(viewMember.sessionKey, undefined);
+    assert.equal(viewMember.memoryKey, undefined);
   }
 });
 

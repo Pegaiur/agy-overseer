@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { buildCanonicalIntentForIdempotency } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import { isActiveRunStatus, isEquivalentSessionKey, isTerminalRunStatus } from '../shared/primitives.mjs';
+import { compileCasePlan, createExitFact, normalizeTurnContext } from '../shared/protocol.mjs';
 import { createCaseAdvancer } from './case-advance.mjs';
 import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
 import { createCaseSettlement } from './case-settlement.mjs';
@@ -417,7 +418,7 @@ export function createCaseEngine({
       const cur = store.getRun(run.id, { viewer: 'internal_gather' });
       if (!cur || isTerminalRunStatus(cur.status)) return null;
       const returnHoldPostId = refund ? computeAskReplyReturnHoldToRefund(cur) : null;
-      const settled = store.settleRun({
+      const settleBaseArgs = {
         runId: run.id,
         instanceId: activeInstanceId,
         status: 'cancelled',
@@ -428,40 +429,53 @@ export function createCaseEngine({
           : {}),
         refundBudget: refund,
         ...(returnHoldPostId !== null ? { returnHoldPostId } : {}),
-      });
-      peerCoordinator.revokeToken(run.id);
-      stoppingRunIds.delete(run.id);
+      };
       if (isInline) {
+        const settled = store.settleRun(settleBaseArgs);
+        peerCoordinator.revokeToken(run.id);
+        stoppingRunIds.delete(run.id);
         peerCoordinator.notifyPeerChildSettled(run.id, settled.run, null);
         return { settledRun: settled.run, launchItems: [], caseSignal: null };
       }
-      // R3：发送前取消后若所属 Case 仍处于 running 且段号未变，必须进入正常终态推进并发射段级 .done 信号
-      const freshCase = store.getCase(cur.caseId, { viewer: 'internal_gather' });
-      let launchItems = [];
+      // 单事务原子完成发送前取消结算与后继推进/收口，并统一发射段级 .done 信号
+      const triggerPost = store.posts.getPostById(cur.triggerPostId, { viewer: 'internal_gather' });
+      let launchMeta = null;
+      const commitRes = store.commitRunSettlementAndAdvance({
+        ...settleBaseArgs,
+        expectedSegment: cur.segment,
+        planAdvance: (txState) => {
+          const planned = advancer.planAdvanceAfterRunSettled({
+            caseRecord: txState.caseRecord,
+            settledRun: txState.settledRun,
+            settledPost: null,
+            triggerPost,
+            actionEval: null,
+          });
+          launchMeta = planned?.launchMeta ?? null;
+          return planned?.directive ?? null;
+        },
+      });
+      peerCoordinator.revokeToken(run.id);
+      stoppingRunIds.delete(run.id);
+      const launchItems =
+        !commitRes.savepointRolledBack && launchMeta && commitRes.reservedRuns?.length > 0
+          ? advancer.materializeLaunchItems({
+              caseRecord: commitRes.case,
+              advanceResult: commitRes,
+              launchMeta,
+            })
+          : [];
       let caseSignal = null;
-      if (freshCase && freshCase.state === 'running' && freshCase.segment === cur.segment) {
-        const triggerPost = store.posts.getPostById(cur.triggerPostId, { viewer: 'internal_gather' });
-        const adv = advancer.advanceAfterRunSettledSync({
-          caseRecord: freshCase,
-          settledRun: settled.run,
-          settledPost: null,
-          triggerPost,
-          actionEval: null,
-        });
-        if (Array.isArray(adv?.launchItems) && adv.launchItems.length > 0) {
-          launchItems = adv.launchItems;
-        }
-        const latestCase = store.getCase(cur.caseId, { viewer: 'internal_gather' });
-        if (latestCase) {
-          const endedAt = settled.run.endedAt ?? clock();
-          if (latestCase.state === 'waiting') {
-            caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'awaiting_human', endedAt };
-          } else if (latestCase.state === 'closed') {
-            caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'completed', endedAt };
-          }
+      const latestCase = commitRes.case;
+      if (latestCase) {
+        const endedAt = commitRes.run.endedAt ?? clock();
+        if (latestCase.state === 'waiting') {
+          caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'awaiting_human', endedAt };
+        } else if (latestCase.state === 'closed') {
+          caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'completed', endedAt };
         }
       }
-      return { settledRun: settled.run, launchItems, caseSignal };
+      return { settledRun: commitRes.run, launchItems, caseSignal };
     }).then((res) => {
       if (!res?.settledRun) return;
       if (res.launchItems?.length > 0) {
@@ -610,31 +624,53 @@ export function createCaseEngine({
       ? latestCase.blockingBlind.blocked
       : latestCase.blindReviewPending;
 
-    // P1-2：调用 driver.start() 前始终核对并登记本轮真实排他资源键（单一真相源）
-    const preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
-      caseRecord: latestCase,
-      member: { ...member, access: run.access, purpose: run.purpose },
-      run,
-      triggerPost,
-      adapter: run.adapter,
-      workspaceInfo: effectiveWorkspaceInfo,
-    });
+    // P1-2：调用 driver.start() 前核对并登记本轮真实排他资源键，全包进容错边界防热删预设抛穿事件循环
+    let preKeys;
+    let spec;
+    let mcpServers;
+    try {
+      preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
+        caseRecord: latestCase,
+        member: { ...member, access: run.access, purpose: run.purpose },
+        run,
+        triggerPost,
+        adapter: run.adapter,
+        workspaceInfo: effectiveWorkspaceInfo,
+      });
 
-    const { spec, mcpServers } = activeDispatcher.prepareRunSpec({
-      caseRecord: latestCase,
-      run,
-      member: { ...member, access: run.access, purpose: run.purpose },
-      triggerPost,
-      deliveryPost,
-      replies,
-      workspaceInfo: effectiveWorkspaceInfo,
-      driverEffectiveCaps: capRes.effective,
-      blindReviewActive,
-      // 仅在确实注入 ovsr-peer MCP 时才按需签发临时 peerToken
-      issuePeerToken: () => peerCoordinator.issueToken(run.id),
-      effectiveInstanceId: activeInstanceId,
-      effectiveMemoryScope: preKeys.effectiveMemoryScope,
-    });
+      const preparedSpec = activeDispatcher.prepareRunSpec({
+        caseRecord: latestCase,
+        run,
+        member: { ...member, access: run.access, purpose: run.purpose },
+        triggerPost,
+        deliveryPost,
+        replies,
+        workspaceInfo: effectiveWorkspaceInfo,
+        driverEffectiveCaps: capRes.effective,
+        blindReviewActive,
+        // 仅在确实注入 ovsr-peer MCP 时才按需签发临时 peerToken
+        issuePeerToken: () => peerCoordinator.issueToken(run.id),
+        effectiveInstanceId: activeInstanceId,
+        effectiveMemoryScope: preKeys.effectiveMemoryScope,
+      });
+      spec = preparedSpec.spec;
+      mcpServers = preparedSpec.mcpServers;
+    } catch (err) {
+      peerCoordinator.revokeToken(run.id);
+      const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+      await settlement.settleRunAndAdvance({
+        runId: run.id,
+        rawOutcome: {
+          status: 'blocked',
+          reason: err?.details?.reason || 'worker_preset_missing',
+          message: err?.message || '装配运行规格失败。',
+        },
+        refundBudget: true,
+        returnHoldPostId,
+        enqueueRunLifecycle,
+      });
+      return;
+    }
     const inlinePeerActive = Array.isArray(mcpServers) && mcpServers.length > 0;
     deadlineByRunId.set(run.id, spec.deadlineAt);
 
@@ -927,10 +963,27 @@ export function createCaseEngine({
         }
       }
 
+      // 新 Case（protocolVersion >= 1）在 start 边界经 compileCasePlan 强制角色无冲突
+      const casePlan = compileCasePlan(
+        {
+          template: normalized.template,
+          members: normalized.members,
+          config: {
+            protocolVersion: 1,
+            maxReworks: normalized.maxReworks,
+            startMode: normalized.startMode,
+            independentReview: normalized.independentReview,
+            ...(normalized.salonEnd !== undefined ? { salonEnd: normalized.salonEnd } : {}),
+            ...(normalized.maxRounds !== undefined ? { maxRounds: normalized.maxRounds } : {}),
+          },
+        },
+        { strict: true },
+      );
+
       // 事前核对初始关键成员驱动可用性（避免建 Case 后立即空挂；透传结果避免后续阶段重复探测）
       const initialMembers =
-        normalized.template === 'review_loop'
-          ? [normalized.members.find((m) => m.role === 'author') ?? normalized.members[0]]
+        casePlan.kind === 'review_loop'
+          ? [casePlan.lead]
           : normalized.members;
       const hasImages = Array.isArray(normalized.imagePaths) && normalized.imagePaths.length > 0;
       const precheckedCapsByMemberId = {};
@@ -989,11 +1042,13 @@ export function createCaseEngine({
         const buildInitialRunSpec = ({
           member,
           phase,
+          turnContext,
           accessOverride = null,
           purposeOverride = null,
           triggerPost = null,
           workspaceId = null,
           deferWorkspaceLock = false,
+          inputExtra = {},
         }) => {
           const adapter = scopedDispatcher.resolveAdapterForMember(member);
           const effectiveAccess = accessOverride ?? member.access;
@@ -1015,33 +1070,41 @@ export function createCaseEngine({
             sessionKey: preKeys.sessionKey,
             memoryKey: preKeys.memoryKey,
             executionSnapshot: executionSnapshots[member.id],
-            input: { phase },
+            input: {
+              phase,
+              turnContext: normalizeTurnContext(turnContext),
+              ...inputExtra,
+            },
           };
         };
 
-        if (normalized.template === 'consult') {
-          const members = normalized.members;
+        if (casePlan.kind === 'consult') {
+          const members = casePlan.participants;
+          const tc = { stage: 'consult', round: 1 };
           initialTriggerPost = {
             kind: 'solicit',
             fromMember: null,
             toMembers: members.map((m) => m.id),
             payload: {
-              independentReview: normalized.independentReview === true,
+              independentReview: casePlan.blind,
               phase: 'consult',
+              turnContext: tc,
             },
           };
           initialRuns = members.map((m) =>
             buildInitialRunSpec({
               member: m,
               phase: 'consult',
+              turnContext: tc,
               accessOverride: 'read',
               triggerPost: initialTriggerPost,
             }),
           );
-        } else if (normalized.template === 'salon') {
-          const startMode = normalized.startMode || 'blind_parallel';
-          if (startMode === 'sequential') {
-            const firstMember = normalized.members[0];
+        } else if (casePlan.kind === 'salon') {
+          const participants = casePlan.participants;
+          if (!casePlan.blindFirst) {
+            const firstMember = participants[0];
+            const tc = { stage: 'salon_turn', round: 1 };
             initialTriggerPost = {
               kind: 'solicit',
               fromMember: null,
@@ -1050,50 +1113,52 @@ export function createCaseEngine({
                 independentReview: false,
                 phase: 'salon_turn',
                 round: 1,
+                seatIndex: 0,
+                unanimousMembers: [],
+                turnContext: tc,
               },
             };
             initialRuns = [
               buildInitialRunSpec({
                 member: firstMember,
                 phase: 'salon_turn',
+                turnContext: tc,
                 accessOverride: 'read',
                 triggerPost: initialTriggerPost,
+                inputExtra: { seatIndex: 0, unanimousMembers: [] },
               }),
             ];
           } else {
-            const members = normalized.members;
+            const tc = { stage: 'salon_blind', round: 1 };
             initialTriggerPost = {
               kind: 'solicit',
               fromMember: null,
-              toMembers: members.map((m) => m.id),
+              toMembers: participants.map((m) => m.id),
               payload: {
                 independentReview: true,
                 phase: 'salon_blind',
                 round: 1,
+                turnContext: tc,
               },
             };
-            initialRuns = members.map((m) =>
+            initialRuns = participants.map((m) =>
               buildInitialRunSpec({
                 member: m,
                 phase: 'salon_blind',
+                turnContext: tc,
                 accessOverride: 'read',
                 triggerPost: initialTriggerPost,
               }),
             );
           }
-        } else if (normalized.template === 'review_loop') {
-          const rawAuthor =
-            normalized.members.find((m) => m && m.role === 'author' && (m.purpose === 'implement' || m.access === 'write')) ??
-            normalized.members.find((m) => m && (m.purpose === 'implement' || m.access === 'write')) ??
-            normalized.members.find((m) => m.role === 'author') ??
-            normalized.members.find((m) => m.purpose === 'implement') ??
-            normalized.members[0];
-          const effectiveAuthor = { ...rawAuthor, purpose: 'implement', access: 'write' };
+        } else if (casePlan.kind === 'review_loop') {
+          const effectiveAuthor = { ...casePlan.lead, purpose: 'implement', access: 'write' };
           const wsMode = normalized.workspace?.mode || 'direct';
           initialRuns = [
             buildInitialRunSpec({
               member: effectiveAuthor,
               phase: 'implement',
+              turnContext: { stage: 'implement', cycle: 0, round: 1 },
               accessOverride: 'write',
               purposeOverride: 'implement',
               triggerPost: null,
@@ -1169,19 +1234,32 @@ export function createCaseEngine({
             caseRecord: res.case,
             resumeInput: input,
             controlPost: res.controlPost ?? null,
+            resumePlan: res.resumePlan ?? res.controlPost?.payload?.resumePlan ?? null,
           });
         } catch (err) {
-          // P1-6 & P1-8：resume 后续 Run 预留失败时，仅在原段仍为 running 时收口 waiting
+          // P1-6 & P1-8：resume 后续 Run 预留失败时，仅在原段仍为 running 时收口 waiting 并补发新段 .done
           if (!(err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL)) {
             transitionCaseWaiting(res.case, err?.details?.reason || err?.code || 'resume_advance_failed', {
               expectedSegment: res.case.segment,
             });
+            const failedCase = store.getCase(res.case.id, { viewer: 'internal_gather' });
+            if (failedCase && failedCase.segment === res.case.segment && failedCase.state === 'waiting') {
+              settlement.emitSignalSafe(`${failedCase.id}.s${failedCase.segment}`, 'awaiting_human', clock());
+            }
           }
           throw err;
         }
+        const afterCase = store.getCase(res.case.id, { viewer: 'external' });
+        if (afterCase && afterCase.segment === res.case.segment) {
+          if (afterCase.state === 'waiting') {
+            settlement.emitSignalSafe(`${afterCase.id}.s${afterCase.segment}`, 'awaiting_human', clock());
+          } else if (afterCase.state === 'closed') {
+            settlement.emitSignalSafe(`${afterCase.id}.s${afterCase.segment}`, 'completed', clock());
+          }
+        }
         return {
           ...res,
-          case: store.getCase(res.case.id, { viewer: 'external' }),
+          case: afterCase,
         };
       }
       if (input?.action === 'close') {

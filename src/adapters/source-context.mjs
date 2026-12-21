@@ -1213,6 +1213,42 @@ function buildDeliveryContextSections(delivery, runsDir) {
   const headerParts = [];
   if (d.postId !== undefined && d.postId !== null) headerParts.push(`postId=${d.postId}`);
   if (pickNonEmptyString(d.runId)) headerParts.push(`runId=${d.runId.trim()}`);
+  const basis = isPlainObject(d.reviewBasis) ? d.reviewBasis : null;
+  const basisKind = basis?.kind === 'frozen' || basis?.kind === 'live' || basis?.kind === 'unavailable'
+    ? basis.kind
+    : null;
+
+  if (basisKind === 'live') {
+    sections.push(headerParts.length > 0 ? `[实时交付] ${headerParts.join(' · ')}` : '[实时交付]');
+    const meta = [];
+    if (pickNonEmptyString(basis.workspaceId)) meta.push(`workspaceId=${basis.workspaceId.trim()}`);
+    if (Array.isArray(basis.scope) && basis.scope.length > 0) meta.push(`scope=${basis.scope.join(', ')}`);
+    sections.push(
+      `[交付依据] 主工作区实时现场交付（未冻结），请结合工作区现状与 scope 核实，严禁假定无文件变更${meta.length > 0 ? `（${meta.join(' · ')}）` : ''}。`,
+    );
+    return { sections, gaps, incomplete };
+  }
+
+  if (basisKind === 'unavailable') {
+    const reason = pickNonEmptyString(basis.reason) || 'material_unavailable';
+    sections.push(headerParts.length > 0 ? `[交付依据不可用] ${headerParts.join(' · ')}` : '[交付依据不可用]');
+    gaps.push(`交付材料不可用（${reason}），严禁假定无文件变更或签收通过`);
+    return { sections, gaps, incomplete: true };
+  }
+
+  const isFrozenBasis = basisKind === 'frozen' || Boolean(d.filesPath || d.diffPath);
+  if (!basisKind && !isFrozenBasis) {
+    const hasLegacyNonEmpty =
+      (Array.isArray(d.changed) && d.changed.length > 0) ||
+      (Array.isArray(d.added) && d.added.length > 0) ||
+      (Array.isArray(d.deleted) && d.deleted.length > 0);
+    if (!hasLegacyNonEmpty) {
+      sections.push(headerParts.length > 0 ? `[实时交付] ${headerParts.join(' · ')}` : '[实时交付]');
+      sections.push('[交付依据] 主工作区实时现场交付（未冻结），请结合工作区现状与 scope 核实，严禁假定无文件变更。');
+      return { sections, gaps, incomplete };
+    }
+  }
+
   sections.push(
     headerParts.length > 0
       ? `[冻结交版] ${headerParts.join(' · ')}`
@@ -1284,9 +1320,9 @@ function buildDeliveryContextSections(delivery, runsDir) {
 
   if (files) {
     const isZero = files.changed.length === 0 && files.added.length === 0 && files.deleted.length === 0;
-    if (isZero) {
+    if (isZero && isFrozenBasis) {
       sections.push('[变更清单] 范围内无文件变更（0/0/0）');
-    } else {
+    } else if (!isZero) {
       if (files.changed.length > 0) sections.push(`[改动文件] ${files.changed.join(', ')}`);
       if (files.added.length > 0) sections.push(`[新增文件] ${files.added.join(', ')}`);
       if (files.deleted.length > 0) sections.push(`[删除文件] ${files.deleted.join(', ')}`);

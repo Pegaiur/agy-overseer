@@ -569,7 +569,7 @@ test('5. workers.json 单飞热读、坏预设隔离、Codex 缓存失效、历�
   const resumed = await h.call({
     actor,
     op: 'case',
-    input: { action: 'resume', requestId: 'req-hot-resume', caseId: c1.data.caseId, expectedRevision: 2, message: '继续推演' },
+    input: { action: 'resume', requestId: 'req-hot-resume', caseId: c1.data.caseId, expectedRevision: 2, next: 'continue', message: '继续推演' },
   });
   assert.equal(resumed.ok, true);
   assert.equal(h.service.getWorkersState().revision, 3, 'case(resume) 必须先热读刷新 workers.json');

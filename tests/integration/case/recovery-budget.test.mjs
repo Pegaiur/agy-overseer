@@ -27,7 +27,10 @@ test('review_loop 末答恰好耗尽预算（remainingRuns===0）仍写入齐卷
             finish({ status: 'completed', reportText: '交付 V1' });
             return;
           }
-          finish({ status: 'completed', reportText: `来自 ${spec.memberId} 的阻断意见：需要修改` });
+          finish({
+            status: 'completed',
+            reportText: `来自 ${spec.memberId} 的阻断意见：需要修改\n\n\`\`\`ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n\`\`\``,
+          });
         },
       }),
     ],
@@ -333,10 +336,18 @@ test('盲审 solicit 在 budget_exhausted 下单事务回滚，零孤儿 solicit
     scheduleLaunchBatch: () => {},
   });
 
+  const deliveryRes = storeHarness.store.posts.appendRunPost({
+    caseId: cReview.receipt.caseId,
+    segment: 1,
+    kind: 'delivery',
+    fromMember: 'author',
+    sourceRunId: null,
+    payload: { isValidDelivery: true },
+  });
   const advOutcome = adv.advanceAfterRunSettledSync({
     caseRecord: storeHarness.store.getCase(cReview.receipt.caseId, { viewer: 'internal_gather' }),
-    settledRun: { id: 'run-i1', segment: 1, status: 'completed', memberId: 'author', input: { phase: 'implement' } },
-    settledPost: null,
+    settledRun: { id: 'run-i1', segment: 1, status: 'completed', memberId: 'author', access: 'write', input: { phase: 'implement' } },
+    settledPost: deliveryRes.post,
     triggerPost: null,
     actionEval: null,
   });

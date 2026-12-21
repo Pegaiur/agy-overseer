@@ -702,6 +702,8 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
     internal: {
       getCaseImpl,
       readArtifactImpl,
+      buildCaseExitEnvelope,
+      getLatestExitControlRow: (caseId, segment) => stmtLatestExitControlByCaseAndSegment.get(caseId, segment) ?? null,
     },
 
     methods: {

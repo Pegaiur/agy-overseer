@@ -1031,6 +1031,14 @@ function isWritableMember(member) {
   );
 }
 
+function areAllTargetsWritableProducers(plan, targetIds) {
+  if (plan?.kind !== 'review_loop' || !Array.isArray(targetIds) || targetIds.length === 0) {
+    return false;
+  }
+  const producerIds = new Set((plan.producers || []).map((m) => m.id));
+  return targetIds.every((id) => producerIds.has(id));
+}
+
 function findWritableAuthor(plan) {
   if (plan.kind === 'review_loop') {
     return plan.lead ?? null;
@@ -1075,6 +1083,8 @@ export function resolveResumePlan({
   extraRuns = 0,
   targetMembers = undefined,
   blockingBlind = null,
+  sourceRunAccess = undefined,
+  sourceMemberId = undefined,
 } = {}) {
   if (!isPlainObject(plan) || !CASE_TEMPLATES.includes(plan.kind)) {
     fail(ERROR_CODES.INVALID_INPUT, 'resolveResumePlan.plan 非法。');
@@ -1100,6 +1110,11 @@ export function resolveResumePlan({
   const safeMessage = message === undefined ? undefined : String(message);
   const safeTargets = targetMembers === undefined ? undefined : parseUniqueMemberIdList(targetMembers, 'case.targetMembers');
   const unresolvedRunIds = Array.isArray(exitEnvelope.unresolvedRunIds) ? exitEnvelope.unresolvedRunIds : [];
+  if (unresolvedRunIds.length > 0) {
+    fail(ERROR_CODES.STALE_CONTROL, '存在未释放的 unknown 运行占位，请先执行 release。', {
+      reason: 'unresolved_runs',
+    });
+  }
   const blindBlocked = blockingBlind === true || blockingBlind?.blocked === true;
   const blindState = isPlainObject(blockingBlind) ? (blockingBlind.state ?? null) : null;
   const suggestedActions = Array.isArray(exitEnvelope.suggestedActions)
@@ -1163,6 +1178,7 @@ export function resolveResumePlan({
       kind: 'review',
       next: 'review',
       stage,
+      ...(exitEnvelope.anchor.cycle !== undefined ? { cycle: exitEnvelope.anchor.cycle } : {}),
       writesWorkspace: false,
       autoDerived: false,
       deliveryPostId: exitEnvelope.anchor.deliveryPostId ?? null,
@@ -1170,8 +1186,13 @@ export function resolveResumePlan({
     });
   }
 
-  // 显式 rework：所有模板统一校验存在可写作者成员，绝不将只读成员升格为写者
+  // 显式 rework：所有模板统一校验存在可写作者成员，且禁止 no_gather_broadcast 绕过齐卷广播直接返工
   if (next === 'rework') {
+    if (exitEnvelope.reason === 'no_gather_broadcast') {
+      fail(ERROR_CODES.STALE_CONTROL, '评审尚未齐卷并写入广播，禁止跳过盲审直接发起返工。', {
+        reason: 'no_gather_broadcast',
+      });
+    }
     if (!findWritableAuthor(plan)) {
       fail(ERROR_CODES.INVALID_INPUT, `${plan.kind} 缺少可写作者成员，无法发起返工。`, {
         reason: 'writable_author_missing',
@@ -1193,6 +1214,11 @@ export function resolveResumePlan({
 
   // 省略 next：仅在唯一合法后继上自动解析；歧义出点 Fail-Closed
   if (next === undefined) {
+    if (reason === 'no_gather_broadcast') {
+      fail(ERROR_CODES.STALE_CONTROL, '评审尚未齐卷并写入广播，禁止自动重试无广播绑定的返工。', {
+        reason: 'no_gather_broadcast',
+      });
+    }
     if (isAmbiguousWhenNextOmitted(plan, exitEnvelope)) {
       fail(
         ERROR_CODES.INVALID_INPUT,
@@ -1207,12 +1233,17 @@ export function resolveResumePlan({
 
     if (reason === 'ask_human') {
       const resolvedTargets = safeTargets ?? anchor.askerMemberIds;
+      const writableAnswer =
+        (anchor.stage === 'implement' || anchor.stage === 'rework') &&
+        areAllTargetsWritableProducers(plan, resolvedTargets);
       return Object.freeze({
         kind: 'answer_human',
         next: 'continue',
         stage: anchor.stage,
         ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-        writesWorkspace: false,
+        ...(anchor.deliveryPostId !== undefined ? { deliveryPostId: anchor.deliveryPostId } : {}),
+        ...(anchor.broadcastPostId !== undefined ? { broadcastPostId: anchor.broadcastPostId } : {}),
+        writesWorkspace: writableAnswer,
         autoDerived: true,
         extraRuns: safeExtraRuns,
         ...(safeMessage !== undefined ? { message: safeMessage } : {}),
@@ -1233,12 +1264,40 @@ export function resolveResumePlan({
           ...baseFields,
         });
       }
+      if (plan.kind === 'review_loop' && anchor.stage === 'review' && anchor.broadcastPostId === undefined) {
+        if (blindBlocked) {
+          fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
+            reason: 'blind_review_pending',
+          });
+        }
+        return Object.freeze({
+          kind: 'review',
+          next: 'review',
+          stage: 'review',
+          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+          writesWorkspace: false,
+          autoDerived: true,
+          deliveryPostId: anchor.deliveryPostId ?? null,
+          ...baseFields,
+        });
+      }
+      const sourceIsWritableProducer =
+        sourceRunAccess !== 'read' &&
+        (sourceMemberId === undefined ||
+          (Array.isArray(plan.producers) && plan.producers.some((m) => m.id === sourceMemberId)));
+      const isProducerBudgetResume =
+        plan.kind === 'review_loop' &&
+        (anchor.stage === 'implement' || anchor.stage === 'rework') &&
+        sourceIsWritableProducer;
       return Object.freeze({
         kind: 'continue',
         next: 'continue',
         stage: anchor.stage,
         ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-        writesWorkspace: false,
+        ...(anchor.sourceRunId !== undefined ? { sourceRunId: anchor.sourceRunId } : {}),
+        ...(anchor.deliveryPostId !== undefined ? { deliveryPostId: anchor.deliveryPostId } : {}),
+        ...(anchor.broadcastPostId !== undefined ? { broadcastPostId: anchor.broadcastPostId } : {}),
+        writesWorkspace: isProducerBudgetResume,
         autoDerived: true,
         ...baseFields,
       });
@@ -1254,6 +1313,7 @@ export function resolveResumePlan({
         kind: 'review',
         next: 'review',
         stage: 'review',
+        ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
         writesWorkspace: false,
         autoDerived: true,
         deliveryPostId: anchor.deliveryPostId ?? null,
@@ -1262,9 +1322,21 @@ export function resolveResumePlan({
     }
 
     if (exitEnvelope.class === 'fault' || exitEnvelope.class === 'interrupted') {
-      if (unresolvedRunIds.length > 0) {
-        fail(ERROR_CODES.STALE_CONTROL, '存在未释放的 unknown 运行占位，请先执行 release。', {
-          reason: 'unresolved_runs',
+      if (plan.kind === 'review_loop' && anchor.stage === 'review') {
+        if (blindBlocked) {
+          fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
+            reason: 'blind_review_pending',
+          });
+        }
+        return Object.freeze({
+          kind: 'review',
+          next: 'review',
+          stage: 'review',
+          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+          writesWorkspace: false,
+          autoDerived: true,
+          deliveryPostId: anchor.deliveryPostId ?? null,
+          ...baseFields,
         });
       }
       if (plan.kind === 'salon' && anchor.stage === 'salon_turn') {
@@ -1278,13 +1350,18 @@ export function resolveResumePlan({
           ...baseFields,
         });
       }
+      const retrySourceIsWritableProducer =
+        reason === 'peer_ask_incomplete' ||
+        (sourceRunAccess !== 'read' &&
+          (sourceMemberId === undefined ||
+            (plan.kind === 'review_loop' && Array.isArray(plan.producers) && plan.producers.some((m) => m.id === sourceMemberId))));
       return Object.freeze({
         kind: 'retry',
         next: 'continue',
         stage: anchor.stage,
         ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
         sourceRunId: anchor.sourceRunId ?? null,
-        writesWorkspace: anchor.stage === 'implement' || anchor.stage === 'rework',
+        writesWorkspace: (anchor.stage === 'implement' || anchor.stage === 'rework') && retrySourceIsWritableProducer,
         autoDerived: true,
         ...baseFields,
       });
@@ -1316,12 +1393,17 @@ export function resolveResumePlan({
   // 显式 next === 'continue'：兼容映射到同一组受控后继，绝不绕过裁决启动未授权写盘
   if (reason === 'ask_human' && !isBlindGatherAskHuman(exitEnvelope, { template: plan.kind })) {
     const resolvedTargets = safeTargets ?? anchor.askerMemberIds;
+    const writableAnswer =
+      (anchor.stage === 'implement' || anchor.stage === 'rework') &&
+      areAllTargetsWritableProducers(plan, resolvedTargets);
     return Object.freeze({
       kind: 'answer_human',
       next: 'continue',
       stage: anchor.stage,
       ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-      writesWorkspace: false,
+      ...(anchor.deliveryPostId !== undefined ? { deliveryPostId: anchor.deliveryPostId } : {}),
+      ...(anchor.broadcastPostId !== undefined ? { broadcastPostId: anchor.broadcastPostId } : {}),
+      writesWorkspace: writableAnswer,
       autoDerived: false,
       extraRuns: safeExtraRuns,
       ...(safeMessage !== undefined ? { message: safeMessage } : {}),
@@ -1340,9 +1422,32 @@ export function resolveResumePlan({
     });
   }
   if (exitEnvelope.class === 'fault' || exitEnvelope.class === 'interrupted') {
-    if (unresolvedRunIds.length > 0) {
-      fail(ERROR_CODES.STALE_CONTROL, '存在未释放的 unknown 运行占位，请先执行 release。', {
-        reason: 'unresolved_runs',
+    if (reason === 'no_gather_broadcast') {
+      fail(ERROR_CODES.STALE_CONTROL, '评审尚未齐卷并写入广播，禁止重试无广播绑定的返工。', {
+        reason: 'no_gather_broadcast',
+      });
+    }
+    if (plan.kind === 'review_loop' && anchor.stage === 'review') {
+      if (!blindBlocked) {
+        return Object.freeze({
+          kind: 'review',
+          next: 'review',
+          stage: 'review',
+          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+          writesWorkspace: false,
+          autoDerived: false,
+          deliveryPostId: anchor.deliveryPostId ?? null,
+          ...baseFields,
+        });
+      }
+      return Object.freeze({
+        kind: 'continue',
+        next: 'continue',
+        stage: anchor.stage,
+        ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+        writesWorkspace: false,
+        autoDerived: false,
+        ...baseFields,
       });
     }
     return Object.freeze({
@@ -1356,7 +1461,11 @@ export function resolveResumePlan({
       ...baseFields,
     });
   }
-  if (reason === 'review_incomplete' || reason === 'review_unverified') {
+  if (
+    reason === 'review_incomplete' ||
+    reason === 'review_unverified' ||
+    (!blindBlocked && plan.kind === 'review_loop' && anchor.stage === 'review' && anchor.broadcastPostId === undefined)
+  ) {
     if (blindBlocked) {
       fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
         reason: 'blind_review_pending',
@@ -1366,6 +1475,7 @@ export function resolveResumePlan({
       kind: 'review',
       next: 'review',
       stage: 'review',
+      ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
       writesWorkspace: false,
       autoDerived: false,
       deliveryPostId: anchor.deliveryPostId ?? null,

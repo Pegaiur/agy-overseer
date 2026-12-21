@@ -375,6 +375,7 @@ test('4. 显式无效或歧义 projectId/projectPath 绝不跳过目录比对重
       projectPath: projA,
       brief: '盲审脱敏',
       members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
         { id: 'r1', role: 'reviewer', profile: 'gpt-expert' },
         { id: 'r2', role: 'reviewer', profile: 'worker' },
       ],

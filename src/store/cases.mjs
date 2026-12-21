@@ -15,7 +15,7 @@ import {
   normalizeCodexThreadKey,
 } from '../shared/primitives.mjs';
 import { parseExecutionSnapshot } from '../shared/workers.mjs';
-import { PROTOCOL_VERSION, createExitFact } from '../shared/protocol.mjs';
+import { PROTOCOL_VERSION, compileCasePlan, createExitFact, resolveResumePlan } from '../shared/protocol.mjs';
 import { CONTROL_CHAR_RE } from '../shared/validation.mjs';
 import { foldPathForCompare } from '../shared/workspace.mjs';
 import {
@@ -25,6 +25,7 @@ import {
 } from './common.mjs';
 import {
   createCasesQueriesDomain,
+  hydrateCaseSummary,
   hydrateRunRaw,
   normalizePendingWakesArray,
 } from './cases-queries.mjs';
@@ -37,7 +38,7 @@ import { hydratePost, verifyControlReplay } from './posts.mjs';
 import {
   initVisibilityStatements,
   loadBlindVisibilityContext,
-  loadBlockingBlindSolicit,
+  loadCaseVisibilityContext,
 } from './visibility.mjs';
 
 function normalizeMemberSessionKey(rawKey, adapter = null) {
@@ -131,9 +132,20 @@ function inferStageForExit(caseRow, reason) {
   if (caseRow.template === 'single') return 'single';
   if (caseRow.template === 'consult') return 'consult';
   if (caseRow.template === 'salon') {
-    return reason === 'salon_completed' || reason === 'salon_turn_ready' || reason === 'salon_continue' || reason === 'salon_round_incomplete'
-      ? 'salon_turn'
-      : 'salon_blind';
+    if (
+      reason === 'salon_completed' ||
+      reason === 'salon_converged' ||
+      reason === 'salon_turn_ready' ||
+      reason === 'salon_continue' ||
+      reason === 'salon_round_incomplete'
+    ) {
+      return 'salon_turn';
+    }
+    try {
+      const cfg = typeof caseRow.config_json === 'string' ? JSON.parse(caseRow.config_json) : null;
+      if (cfg?.startMode === 'sequential') return 'salon_turn';
+    } catch {}
+    return 'salon_blind';
   }
   if (reason.startsWith('rework_')) return 'rework';
   if (reason.startsWith('implement_')) return 'implement';
@@ -1076,11 +1088,22 @@ export function createCasesDomain(ctx, postsDomain) {
         ts,
       });
       effectiveTriggerPostId = createdTriggerPost.id;
-      if (triggerPost.inputPostIdField) {
-        effectiveRuns = runs.map((spec) => ({
-          ...spec,
-          input: { ...spec.input, [triggerPost.inputPostIdField]: createdTriggerPost.id },
-        }));
+      const postIdField = triggerPost.inputPostIdField || null;
+      const patchSolicitCtx = createdTriggerPost.kind === 'solicit';
+      if (postIdField || patchSolicitCtx) {
+        effectiveRuns = runs.map((spec) => {
+          const baseInput = isPlainObject(spec.input) ? { ...spec.input } : {};
+          if (postIdField) {
+            baseInput[postIdField] = createdTriggerPost.id;
+          }
+          if (patchSolicitCtx && isPlainObject(baseInput.turnContext)) {
+            baseInput.turnContext = {
+              ...baseInput.turnContext,
+              solicitPostId: createdTriggerPost.id,
+            };
+          }
+          return { ...spec, input: baseInput };
+        });
       }
     }
     const effectiveReturnHoldForPostId =
@@ -1428,6 +1451,9 @@ export function createCasesDomain(ctx, postsDomain) {
           ...(normalized.imagePaths ? { imagePaths: normalized.imagePaths } : {}),
         };
 
+        // 新建 Case（protocolVersion >= 1）在 start 边界强制校验角色与访问级别无冲突
+        compileCasePlan({ template: normalized.template, members, config }, { strict: true });
+
         // 0) 确定初始 Run 列表（single 模板默认最小 3 行写入：cases + control post + runs）
         let runSpecs = [];
         if (initialRuns !== undefined) {
@@ -1483,6 +1509,7 @@ export function createCasesDomain(ctx, postsDomain) {
               executionSnapshot: snap,
               input: {
                 brief: normalized.brief,
+                turnContext: { stage: 'single', round: 1 },
                 ...(normalized.workspace.scope ? { scope: normalized.workspace.scope } : {}),
                 ...(normalized.imagePaths ? { imagePaths: normalized.imagePaths } : {}),
               },
@@ -1694,9 +1721,27 @@ export function createCasesDomain(ctx, postsDomain) {
           if (caseRow.state === 'closed') {
             throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseRow.id} 已关闭，不可暂停。`);
           }
+          const rawPauseReason = typeof normalized.reason === 'string' && normalized.reason.trim()
+            ? normalized.reason.trim()
+            : 'paused';
+          const isTokenReason = !/[\r\n\t\s\u0000-\u001f\u007f]/.test(rawPauseReason) && rawPauseReason.length <= 64;
+          const pauseExitReason = isTokenReason ? rawPauseReason : 'paused';
+          const pauseStage = resolveControlExitStage(caseRow, 'paused');
+          const latestPauseRun = stmtLatestRunByCase.get(caseRow.id) ?? null;
           const paused = transitionCaseWaitingInTx({
             caseRow,
-            reason: normalized.reason || 'paused',
+            reason: pauseExitReason,
+            exitFact: {
+              class: 'interrupted',
+              reason: pauseExitReason,
+              anchor: {
+                stage: pauseStage,
+                ...(latestPauseRun?.id ? { sourceRunId: latestPauseRun.id } : {}),
+                ...(Number.isSafeInteger(caseRow.current_v) && caseRow.current_v >= 1 ? { deliveryPostId: caseRow.current_v } : {}),
+                ...(Number.isSafeInteger(caseRow.current_q) && caseRow.current_q >= 1 ? { solicitPostId: caseRow.current_q } : {}),
+              },
+            },
+            ...(rawPauseReason !== pauseExitReason ? { payloadExtra: { pauseNote: rawPauseReason } } : {}),
             actorSubject: actor?.subject ?? null,
             requestId: normalized.requestId,
             intent,
@@ -1739,6 +1784,7 @@ export function createCasesDomain(ctx, postsDomain) {
         const nextCurrentV = caseRow.current_v;
         const nextClosedAt = caseRow.closed_at;
         let extraReceipt = {};
+        let resumePlan = null;
 
         if (normalized.action === 'resume') {
           if (caseRow.state !== 'waiting') {
@@ -1747,30 +1793,131 @@ export function createCasesDomain(ctx, postsDomain) {
               `仅 waiting 状态委托可恢复（当前 state=${caseRow.state}）。`,
             );
           }
-          // 仅当未公开盲审仍有在途评审或已齐卷待公开时阻止 resume(next='review')；
-          // 所有评审 Run 均已终态且缺必答卷时允许显式开立新 Q 重审（旧 Q 答卷仍永久封存）。
-          if ((normalized.next ?? 'continue') === 'review') {
-            const blocker = loadBlockingBlindSolicit(db, caseRow.id);
-            if (blocker.blocked) {
+          // 在递增 segment / revision 前统一拦截未释放 unknown 占位，并经 resolveResumePlan 校验唯一合法后继或显式 next
+          const vis = loadCaseVisibilityContext(db, caseRow.id);
+          if (Array.isArray(vis.unresolvedRunIds) && vis.unresolvedRunIds.length > 0) {
+            throw new ContractError(
+              ERROR_CODES.STALE_CONTROL,
+              '存在未释放的 unknown 运行占位，请先执行 release。',
+              { reason: 'unresolved_runs', unresolvedRunIds: [...vis.unresolvedRunIds] },
+            );
+          }
+          const summary = hydrateCaseSummary(caseRow, { viewer: 'internal_gather' });
+          const exitControlRow = queriesDomain.internal.getLatestExitControlRow(caseRow.id, caseRow.segment);
+          let broadcastReplies = null;
+          if (!exitControlRow && summary.reason === 'review_completed' && summary.currentQ) {
+            const bc = postsDomain.methods.getGatherBroadcastForSolicit(summary.currentQ);
+            if (Array.isArray(bc?.payload?.replies)) {
+              broadcastReplies = bc.payload.replies;
+            }
+          }
+          const exitEnvelope = queriesDomain.internal.buildCaseExitEnvelope({
+            summary,
+            exitControlRow,
+            activeRunCount: vis.activeRunCount,
+            unresolvedRunIds: vis.unresolvedRunIds,
+            blindCtx: vis.blindCtx,
+            blockingBlind: vis.blockingBlind,
+            broadcastReplies,
+          });
+          const plan = compileCasePlan(summary, { strict: false });
+          const anchorSourceRunId = typeof exitEnvelope?.anchor?.sourceRunId === 'string'
+            ? exitEnvelope.anchor.sourceRunId
+            : null;
+          const anchorSourceRun = anchorSourceRunId ? stmtRunById.get(anchorSourceRunId) ?? null : null;
+          const resolvedPlan = resolveResumePlan({
+            plan,
+            caseState: caseRow.state,
+            exitEnvelope,
+            next: normalized.next,
+            message: normalized.message,
+            extraRuns: normalized.extraRuns,
+            targetMembers: normalized.targetMembers,
+            blockingBlind: vis.blockingBlind,
+            ...(anchorSourceRun && anchorSourceRun.case_id === caseRow.id
+              ? { sourceRunAccess: anchorSourceRun.access, sourceMemberId: anchorSourceRun.member_id }
+              : {}),
+          });
+          // review_loop 发起评审在递增 segment / revision 前必须已存在真实有效交付（严禁对 currentV=null 空审伪通过或自动返工）
+          if (caseRow.template === 'review_loop' && resolvedPlan.kind === 'review') {
+            const targetDelivId = Number.isSafeInteger(resolvedPlan.deliveryPostId) && resolvedPlan.deliveryPostId >= 1
+              ? resolvedPlan.deliveryPostId
+              : (Number.isSafeInteger(caseRow.current_v) && caseRow.current_v >= 1 ? caseRow.current_v : null);
+            const targetDelivPost = targetDelivId !== null
+              ? postsDomain.internal.getPostRawById(targetDelivId)
+              : null;
+            const hasValidDelivery =
+              Boolean(targetDelivPost) &&
+              targetDelivPost.caseId === caseRow.id &&
+              targetDelivPost.kind === 'delivery' &&
+              targetDelivPost.payload?.isValidDelivery !== false;
+            if (!hasValidDelivery) {
               throw new ContractError(
                 ERROR_CODES.STALE_CONTROL,
-                `委托 ${caseRow.id} 存在尚未结清的独立盲审（Q=#${blocker.pendingSolicitId ?? caseRow.current_q ?? '?'}，状态=${blocker.state}），禁止 resume(next='review') 隐式覆盖；请先显式 publish 或等待旧盲审结清。`,
-                {
-                  reason: 'blind_review_pending',
-                  pendingSolicitId: blocker.pendingSolicitId ?? caseRow.current_q ?? null,
-                  blindState: blocker.state,
-                },
+                '尚未产出有效交付版本，禁止启动盲审。',
+                { reason: 'delivery_missing' },
               );
             }
           }
+          // review_loop 返工在递增 segment / revision 前强制要求已存在匹配当前有效交付的真实评审齐卷广播（禁止绕过盲审、null===null 或复用旧版/非评审广播返工）
+          if (
+            caseRow.template === 'review_loop' &&
+            (resolvedPlan.kind === 'rework' || (resolvedPlan.writesWorkspace === true && resolvedPlan.stage === 'rework'))
+          ) {
+            const anchorBcId = Number.isSafeInteger(resolvedPlan.broadcastPostId) ? resolvedPlan.broadcastPostId : null;
+            const gatherPost =
+              (anchorBcId !== null ? postsDomain.internal.getPostRawById(anchorBcId) : null) ??
+              (caseRow.current_q ? postsDomain.methods.getGatherBroadcastForSolicit(caseRow.current_q) : null) ??
+              null;
+            const hasCurrentV = Number.isSafeInteger(caseRow.current_v) && caseRow.current_v >= 1;
+            const hasPlanDeliv = Number.isSafeInteger(resolvedPlan.deliveryPostId) && resolvedPlan.deliveryPostId >= 1;
+            const solicitId = gatherPost?.refPostId ?? gatherPost?.payload?.solicitPostId ?? null;
+            const solicitPost =
+              Number.isSafeInteger(solicitId) && solicitId >= 1
+                ? postsDomain.internal.getPostRawById(solicitId)
+                : null;
+            const validGather =
+              hasCurrentV &&
+              (!hasPlanDeliv || resolvedPlan.deliveryPostId === caseRow.current_v) &&
+              gatherPost &&
+              gatherPost.caseId === caseRow.id &&
+              gatherPost.kind === 'broadcast' &&
+              gatherPost.payload?.kind !== 'ask_gather' &&
+              gatherPost.payload?.deliveryPostId === caseRow.current_v &&
+              solicitPost &&
+              solicitPost.caseId === caseRow.id &&
+              solicitPost.kind === 'solicit' &&
+              solicitPost.payload?.phase === 'review' &&
+              solicitPost.payload?.deliveryPostId === caseRow.current_v;
+            if (!validGather) {
+              throw new ContractError(
+                ERROR_CODES.STALE_CONTROL,
+                '评审尚未齐卷并写入匹配当前有效交付的广播，禁止跳过盲审或复用旧版广播发起返工。',
+                { reason: 'no_gather_broadcast' },
+              );
+            }
+          }
+          resumePlan = {
+            kind: resolvedPlan.kind,
+            next: resolvedPlan.next,
+            stage: resolvedPlan.stage,
+            writesWorkspace: resolvedPlan.writesWorkspace,
+            autoDerived: resolvedPlan.autoDerived,
+            ...(resolvedPlan.cycle !== undefined ? { cycle: resolvedPlan.cycle } : {}),
+            ...(resolvedPlan.sourceRunId !== undefined ? { sourceRunId: resolvedPlan.sourceRunId } : {}),
+            ...(resolvedPlan.deliveryPostId !== undefined ? { deliveryPostId: resolvedPlan.deliveryPostId } : {}),
+            ...(resolvedPlan.broadcastPostId !== undefined ? { broadcastPostId: resolvedPlan.broadcastPostId } : {}),
+            ...(resolvedPlan.solicitPostId !== undefined ? { solicitPostId: resolvedPlan.solicitPostId } : {}),
+            ...(resolvedPlan.targetMembers !== undefined ? { targetMembers: [...resolvedPlan.targetMembers] } : {}),
+          };
           nextState = 'running';
-          nextReason = normalized.next ?? 'continue';
+          nextReason = resolvedPlan.next;
           nextSegment = caseRow.segment + 1;
           nextRemaining += normalized.extraRuns || 0;
           extraReceipt = {
             previousSegment: caseRow.segment,
             extraRuns: normalized.extraRuns || 0,
-            next: nextReason,
+            next: resolvedPlan.next,
           };
         } else if (normalized.action === 'release') {
           const runRow = stmtRunById.get(normalized.runId);
@@ -1865,6 +2012,7 @@ export function createCasesDomain(ctx, postsDomain) {
             action: normalized.action,
             intent,
             canonicalIntent: canonical,
+            ...(resumePlan ? { resumePlan } : {}),
             ...(actor?.subject ? { actorSubject: actor.subject } : {}),
           },
           receipt,
@@ -1875,6 +2023,7 @@ export function createCasesDomain(ctx, postsDomain) {
           receipt,
           case: queriesDomain.internal.getCaseImpl(caseRow.id),
           controlPost,
+          ...(resumePlan ? { resumePlan } : {}),
           replayed: false,
         };
       });
@@ -2508,9 +2657,15 @@ export function createCasesDomain(ctx, postsDomain) {
           }
           const curCaseRow = stmtCaseById.get(caseId);
           const failureFactFn = directive?.onReserveFailureExitFact ?? onReserveFailureExitFact;
-          const exitFact = typeof failureFactFn === 'function'
+          let exitFact = typeof failureFactFn === 'function'
             ? failureFactFn(reserveError, makeTxState())
             : null;
+          if (exitFact && broadcastPost?.id && exitFact.anchor?.broadcastPostId === undefined) {
+            exitFact = createExitFact({
+              ...exitFact,
+              anchor: { ...exitFact.anchor, broadcastPostId: broadcastPost.id },
+            });
+          }
           transitionResult = transitionCaseWaitingInTx({
             caseRow: curCaseRow,
             reason: fallbackReason,
@@ -2555,12 +2710,44 @@ export function createCasesDomain(ctx, postsDomain) {
                 const targetSeg = Number.isSafeInteger(directive.reserve.segment) && directive.reserve.segment >= 1
                   ? directive.reserve.segment
                   : latestRow.segment;
+                const bcId = broadcastPost?.id ?? null;
+                const replaceBroadcastSentinel = (val) => (val === '$broadcast' && bcId !== null ? bcId : val);
+                const resolvedTriggerPostId = directive.reserve.useBroadcastPostId === true && bcId !== null
+                  ? bcId
+                  : replaceBroadcastSentinel(directive.reserve.triggerPostId ?? null);
+                let resolvedTriggerPost = directive.reserve.triggerPost ?? null;
+                if (resolvedTriggerPost && bcId !== null) {
+                  const tpPayload = isPlainObject(resolvedTriggerPost.payload) ? { ...resolvedTriggerPost.payload } : {};
+                  if (tpPayload.gatherPostId === '$broadcast') tpPayload.gatherPostId = bcId;
+                  if (isPlainObject(tpPayload.turnContext) && tpPayload.turnContext.broadcastPostId === '$broadcast') {
+                    tpPayload.turnContext = { ...tpPayload.turnContext, broadcastPostId: bcId };
+                  }
+                  resolvedTriggerPost = {
+                    ...resolvedTriggerPost,
+                    refPostId: replaceBroadcastSentinel(resolvedTriggerPost.refPostId ?? null),
+                    payload: tpPayload,
+                  };
+                }
+                const resolvedRuns = (directive.reserve.runs ?? []).map((spec) => {
+                  if (!bcId || !isPlainObject(spec?.input)) return spec;
+                  const nextInput = { ...spec.input };
+                  let changed = false;
+                  if (nextInput.gatherPostId === '$broadcast') {
+                    nextInput.gatherPostId = bcId;
+                    changed = true;
+                  }
+                  if (isPlainObject(nextInput.turnContext) && nextInput.turnContext.broadcastPostId === '$broadcast') {
+                    nextInput.turnContext = { ...nextInput.turnContext, broadcastPostId: bcId };
+                    changed = true;
+                  }
+                  return changed ? { ...spec, input: nextInput } : spec;
+                });
                 return reserveTriggerPostAndRunsInTx({
                   caseRow: latestRow,
                   segment: targetSeg,
-                  triggerPostId: directive.reserve.triggerPostId ?? null,
-                  triggerPost: directive.reserve.triggerPost ?? null,
-                  runs: directive.reserve.runs ?? [],
+                  triggerPostId: resolvedTriggerPost ? null : resolvedTriggerPostId,
+                  triggerPost: resolvedTriggerPost,
+                  runs: resolvedRuns,
                   instanceId: effectiveInstanceId,
                   ts,
                   returnHoldForPostId: directive.reserve.returnHoldForPostId ?? null,
@@ -2592,11 +2779,20 @@ export function createCasesDomain(ctx, postsDomain) {
                 ts,
               });
             }
+            const attachBroadcastAnchor = (rawFact) => {
+              if (!rawFact || !broadcastPost?.id || rawFact.anchor?.broadcastPostId !== undefined) {
+                return rawFact ?? null;
+              }
+              return createExitFact({
+                ...rawFact,
+                anchor: { ...rawFact.anchor, broadcastPostId: broadcastPost.id },
+              });
+            };
             if (directive.transition?.state === 'waiting') {
               transitionResult = transitionCaseWaitingInTx({
                 caseRow: stmtCaseById.get(caseId),
                 reason: directive.transition.reason || 'waiting',
-                exitFact: directive.transition.exitFact ?? null,
+                exitFact: attachBroadcastAnchor(directive.transition.exitFact),
                 sourceRunId: settleRes.run.id,
                 broadcastPostId: broadcastPost?.id ?? null,
                 actorSubject: directive.transition.actorSubject ?? 'system',
@@ -2608,7 +2804,7 @@ export function createCasesDomain(ctx, postsDomain) {
                 acceptVersion: directive.transition.acceptVersion,
                 reviewId: directive.transition.reviewId,
                 summary: directive.transition.summary,
-                exitFact: directive.transition.exitFact ?? null,
+                exitFact: attachBroadcastAnchor(directive.transition.exitFact),
                 sourceRunId: settleRes.run.id,
                 broadcastPostId: broadcastPost?.id ?? null,
                 actorSubject: directive.transition.actorSubject ?? 'system',

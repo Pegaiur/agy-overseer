@@ -109,16 +109,19 @@ test('同步 reserveRuns 拦截窗口：返工预留后发送前 pause，保留�
             finish({ status: 'completed', reportText: 'V1' });
             return;
           }
-          finish({ status: 'completed', reportText: `CASE_B_${spec.memberId} 需要修改` });
+          finish({
+            status: 'completed',
+            reportText: `CASE_B_${spec.memberId} 需要修改\n\n\`\`\`ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n\`\`\``,
+          });
         },
       }),
     ],
   });
 
-  const origReserve = h.store.reserveRuns.bind(h.store);
+  const origCommit = h.store.commitRunSettlementAndAdvance.bind(h.store);
   let pausedOnI2Reserve = false;
   t.after(() => {
-    h.store.reserveRuns = origReserve;
+    h.store.commitRunSettlementAndAdvance = origCommit;
   });
 
   const caseBStart = await h.startCase({
@@ -128,7 +131,7 @@ test('同步 reserveRuns 拦截窗口：返工预留后发送前 pause，保留�
       template: 'review_loop',
       brief: '汇合先于 pause 测试',
       projectPath: projectDir,
-      maxRuns: 4,
+      maxRuns: 6,
       maxReworks: 1,
       members: [
         { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
@@ -139,10 +142,10 @@ test('同步 reserveRuns 拦截窗口：返工预留后发送前 pause，保留�
   });
   const caseBId = caseBStart.receipt.caseId;
 
-  // 在 I2 刚被 reserveRuns 预留、尚未微任务启动前立即模拟并发 pause 抵达
-  h.store.reserveRuns = (args) => {
-    const result = origReserve(args);
-    if (args.caseId === caseBId && args.runs?.some((r) => r.input?.phase === 'rework') && !pausedOnI2Reserve) {
+  // 在单事务原子提交 I2 预留后、异步启动微任务前立即模拟并发 pause 抵达
+  h.store.commitRunSettlementAndAdvance = (args) => {
+    const result = origCommit(args);
+    if (result?.case?.id === caseBId && result.reservedRuns?.some((r) => r.input?.phase === 'rework') && !pausedOnI2Reserve) {
       pausedOnI2Reserve = true;
       const snap = h.store.getCase(caseBId, { viewer: 'internal_gather' });
       h.store.controlCase({
@@ -152,7 +155,7 @@ test('同步 reserveRuns 拦截窗口：返工预留后发送前 pause，保留�
     return result;
   };
   await h.assertIdle();
-  h.store.reserveRuns = origReserve;
+  h.store.commitRunSettlementAndAdvance = origCommit;
 
   assert.equal(pausedOnI2Reserve, true);
   assert.equal(i2Launched, false);
@@ -164,7 +167,7 @@ test('同步 reserveRuns 拦截窗口：返工预留后发送前 pause，保留�
   assert.ok(cancelledI2);
   assert.equal(cancelledI2.status, 'cancelled');
   assert.equal(cancelledI2.reason, 'cancelled_before_send');
-  assert.equal(afterB.remainingRuns, 1);
+  assert.equal(afterB.remainingRuns, 3);
 });
 
 test('close(acceptVersion) 与 resume(next=rework) 同 revision 竞争互拒 STALE_CONTROL @race', async (t) => {
@@ -672,7 +675,8 @@ test('父 Run 已 completed，交棒在异步重挂期间被 stopRun(parent) 拦
       projectPath: projectDir,
       members: [
         { id: 'm1', role: 'author', profile: 'worker', purpose: 'implement', access: 'write', canHandover: ['m2'] },
-        { id: 'm2', role: 'reviewer', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'm2', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
       ],
     },
   });

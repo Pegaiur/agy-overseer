@@ -45,12 +45,19 @@ function defaultPrepareCaseContext({
   }
   if (isPlainObject(delivery)) {
     const dp = isPlainObject(delivery.payload) ? delivery.payload : delivery;
+    const basisKind = isPlainObject(dp.reviewBasis) ? dp.reviewBasis.kind : null;
     const parts = [];
-    if (Array.isArray(dp.changed) && dp.changed.length > 0) parts.push(`[改动文件] ${dp.changed.join(', ')}`);
-    if (Array.isArray(dp.added) && dp.added.length > 0) parts.push(`[新增文件] ${dp.added.join(', ')}`);
-    if (Array.isArray(dp.deleted) && dp.deleted.length > 0) parts.push(`[删除文件] ${dp.deleted.join(', ')}`);
-    if (Array.isArray(dp.outOfScope) && dp.outOfScope.length > 0) {
-      parts.push(`[范围外改动清单] ${dp.outOfScope.join(', ')}`);
+    if (basisKind === 'live') {
+      parts.push('[交付依据] 主工作区实时现场交付（未冻结），请结合工作区现状与 scope 核实，严禁假定无文件变更。');
+    } else if (basisKind === 'unavailable') {
+      parts.push(`[交付依据不可用] ${dp.reviewBasis.reason || 'material_unavailable'}，严禁假定无文件变更或签收通过。`);
+    } else {
+      if (Array.isArray(dp.changed) && dp.changed.length > 0) parts.push(`[改动文件] ${dp.changed.join(', ')}`);
+      if (Array.isArray(dp.added) && dp.added.length > 0) parts.push(`[新增文件] ${dp.added.join(', ')}`);
+      if (Array.isArray(dp.deleted) && dp.deleted.length > 0) parts.push(`[删除文件] ${dp.deleted.join(', ')}`);
+      if (Array.isArray(dp.outOfScope) && dp.outOfScope.length > 0) {
+        parts.push(`[范围外改动清单] ${dp.outOfScope.join(', ')}`);
+      }
     }
     if (parts.length > 0) sections.push(parts.join('\n'));
   }
@@ -284,8 +291,12 @@ export function buildPeerCapabilityHint({
     actionExamples.push(`{"action":"handover","to":"${canHandoverTargets[0].id}","nextStep":"..."}`);
   }
   if (actionExamples.length > 0) {
+    const effectiveStage = run?.input?.turnContext?.stage ?? phase;
+    const tailNote = effectiveStage === 'rework' || phase === 'salon_turn' || effectiveStage === 'salon_turn'
+      ? '无须直连时请按本轮任务要求附完成控制块'
+      : '无须直连时可省略';
     lines.push(
-      `如需通过回合末动作直连，请在回复末尾附唯一独立围栏块（首行仅 \`\`\`ovsr-action，换行写单行 JSON：${actionExamples.join(' 或 ')}，末行 \`\`\`，闭合围栏后不得再有字符；无须直连时可省略）。`,
+      `如需通过回合末动作直连，请在回复末尾附唯一独立围栏块（首行仅 \`\`\`ovsr-action，换行写单行 JSON：${actionExamples.join(' 或 ')}，末行 \`\`\`，闭合围栏后不得再有字符；${tailNote}）。`,
     );
   }
   return lines.join('\n');
@@ -293,6 +304,18 @@ export function buildPeerCapabilityHint({
 
 const SALON_CONVERGE_HINT =
   '若认为已收敛，请在回复末尾附唯一独立围栏块（首行仅 ```ovsr-action，换行写 {"action":"complete"}，末行 ```，闭合围栏后不得再输出任何字符）；如需人工裁决则将 JSON 改为 {"action":"ask_human","question":"..."}。';
+
+const SALON_UNANIMOUS_HINT =
+  '若认为已收敛，请在回复末尾附唯一独立围栏块（首行仅 ```ovsr-action，换行写 {"action":"complete"}，末行 ```，闭合围栏后不得再输出任何字符；全部活跃参与席在同一完整公开轮显式 complete 后收敛）；如需人工裁决则将 JSON 改为 {"action":"ask_human","question":"..."}。';
+
+const REVIEW_OUTCOME_INSTRUCTION =
+  '仅据中性需求、交付依据和所给指南独立审查。按项目的信任边界判断。阻塞须定位变更，指出违反的明确要求或给出可达路径与重大后果。同因合报，高优先级须说明严重影响。请在回复末尾附唯一独立围栏块（首行仅 ```ovsr-action，换行写单行 JSON：{"action":"complete","outcome":"approve"}、{"action":"complete","outcome":"changes_requested"}、{"action":"complete","outcome":"unverified"} 或 {"action":"ask_human","question":"..."}，末行 ```，闭合围栏后不得再有字符）。';
+
+const REWORK_OUTCOME_INSTRUCTION =
+  '在原工作树按契约核实公开意见。按职责同因合修，清理本次替代的代码与失效测试，按受影响行为验证。意见不成立或防御过度则说明依据。请在回复末尾附唯一独立围栏块（首行仅 ```ovsr-action，换行写单行 JSON：{"action":"complete","outcome":"changed"}、{"action":"complete","outcome":"disputed"}、{"action":"complete","outcome":"no_change"} 或 {"action":"ask_human","question":"..."}，末行 ```，闭合围栏后不得再有字符）。';
+
+const REWORK_OUTCOME_TAIL_HINT =
+  '结束本轮返工时，请在回复末尾附唯一独立围栏块（首行仅 ```ovsr-action，换行写单行 JSON：{"action":"complete","outcome":"changed"}、{"action":"complete","outcome":"disputed"}、{"action":"complete","outcome":"no_change"} 或 {"action":"ask_human","question":"..."}，末行 ```，闭合围栏后不得再有字符）。';
 
 function resolveTaskInstruction({
   caseRecord,
@@ -302,7 +325,12 @@ function resolveTaskInstruction({
   blindReviewActive = false,
   hasInlinePeerMcp = false,
 }) {
+  const isNewProtocol = Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
   const phase = run?.input?.phase ?? triggerPost?.payload?.phase ?? null;
+  const effectiveStage = run?.input?.turnContext?.stage ?? phase;
+  const salonHint = isNewProtocol && (caseRecord?.config?.salonEnd ?? 'unanimous') === 'unanimous'
+    ? SALON_UNANIMOUS_HINT
+    : SALON_CONVERGE_HINT;
   const extraMsg = pickNonEmptyString(run?.input?.message, triggerPost?.payload?.message);
   const isAskReply = phase === 'ask_reply' || triggerPost?.kind === 'ask';
   let body;
@@ -315,18 +343,25 @@ function resolveTaskInstruction({
     ].join('\n\n');
   } else if (phase === 'ask_return') {
     const q = triggerPost?.payload?.question || '';
+    const msg = extraMsg ? `主持者补充指令：${extraMsg}` : '';
     body = [
       '同伴已答复你此前的求助，请参考上方已公开的同伴答卷继续完成原任务。',
       q ? `原求助问题：${q}` : '',
       `原委托目标：${caseRecord.brief}`,
-      caseRecord.template === 'salon' ? SALON_CONVERGE_HINT : '',
+      msg,
+      caseRecord.template === 'salon' ? salonHint : '',
+      isNewProtocol && effectiveStage === 'rework' ? REWORK_OUTCOME_TAIL_HINT : '',
     ].filter(Boolean).join('\n\n');
   } else if (phase === 'handover' || triggerPost?.kind === 'handover') {
     const nextStep = triggerPost?.payload?.nextStep || run?.input?.nextStep || '';
+    const msg = extraMsg ? `主持者补充指令：${extraMsg}` : '';
     body = [
       `你已接棒成员 ${triggerPost?.fromMember || run?.input?.fromMember || '前任'} 的工作。`,
       nextStep ? `交棒说明：${nextStep}` : '',
       `委托目标：${caseRecord.brief}`,
+      msg,
+      caseRecord.template === 'salon' ? salonHint : '',
+      isNewProtocol && effectiveStage === 'rework' ? REWORK_OUTCOME_TAIL_HINT : '',
     ].filter(Boolean).join('\n\n');
   } else if (triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true) {
     const msg = extraMsg ? `\n\n主持者补充指令：${extraMsg}` : '';
@@ -335,15 +370,21 @@ function resolveTaskInstruction({
         `这是研讨（${caseRecord.title}）的独立盲写回合。请基于委托简报独立给出你的分析、方案与关键取舍。`,
         `委托目标：${caseRecord.brief}`,
       ].join('\n\n') + msg;
+    } else if (caseRecord.template === 'consult') {
+      body = `请围绕委托简报独立提供你的专业意见与论据（如需人工裁决请在回复末尾附唯一 \`\`\`ovsr-action 块写 {"action":"ask_human","question":"..."}；正常完成无需附 outcome）。\n\n委托目标：${caseRecord.brief}${msg}`;
+    } else if (isNewProtocol) {
+      body = `${REVIEW_OUTCOME_INSTRUCTION}${msg}`;
     } else {
       body = `仅据中性需求、冻结变更和所给指南独立审查。按项目的信任边界判断。阻塞须定位变更，指出违反的明确要求或给出可达路径与重大后果。同因合报，高优先级须说明严重影响。有阻塞写「需要返工」，其余若缺关键材料写「待核实」及缺口，否则写「通过，无需修改」。${msg}`;
     }
   } else if (phase === 'rework') {
     const msg = extraMsg ? `\n\n主持者补充指令：${extraMsg}` : '';
-    body = `在原工作树按契约核实公开意见。按职责同因合修，清理本次替代的代码与失效测试，按受影响行为验证。意见不成立或防御过度则说明依据，无须改动可直接结束。${msg}`;
+    body = isNewProtocol
+      ? `${REWORK_OUTCOME_INSTRUCTION}${msg}`
+      : `在原工作树按契约核实公开意见。按职责同因合修，清理本次替代的代码与失效测试，按受影响行为验证。意见不成立或防御过度则说明依据，无须改动可直接结束。${msg}`;
   } else if (phase === 'salon_turn') {
     const msg = extraMsg ? `\n\n主持者补充：${extraMsg}` : '';
-    body = `请结合上方已公开的同伴发言推进本轮研讨；${SALON_CONVERGE_HINT}${msg}`;
+    body = `请结合上方已公开的同伴发言推进本轮研讨；${salonHint}${msg}`;
   } else if (caseRecord.template === 'consult') {
     const msg = extraMsg ? `\n\n主持者补充指令：${extraMsg}` : '';
     body = `请围绕委托简报提供你的专业意见与论据。\n\n委托目标：${caseRecord.brief}${msg}`;
@@ -1043,14 +1084,20 @@ export function createCaseDispatcher({
       });
     }
 
-    if (phase === 'rework') {
-      const gatherPost = run?.input?.gatherPostId
-        ? getPostByIdInternal(run.input.gatherPostId)
-        : (triggerPost?.kind === 'broadcast' ? triggerPost : null);
+    const effectiveStage = run?.input?.turnContext?.stage ?? phase;
+    if (phase === 'rework' || (phase === 'handover' && effectiveStage === 'rework')) {
+      const gatherPostId =
+        run?.input?.gatherPostId ??
+        run?.input?.turnContext?.broadcastPostId ??
+        (triggerPost?.kind === 'broadcast' ? triggerPost.id : null);
+      const gatherPost = gatherPostId
+        ? getPostByIdInternal(gatherPostId)
+        : null;
       const validGather = gatherPost?.kind === 'broadcast' ? gatherPost : null;
+      const delivRefId = run?.input?.deliveryPostId ?? run?.input?.turnContext?.deliveryPostId ?? null;
       const effectiveDelivery = deliveryPost ??
-        (run?.input?.deliveryPostId
-          ? getPostByIdInternal(run.input.deliveryPostId)
+        (delivRefId
+          ? getPostByIdInternal(delivRefId)
           : (validGather?.payload?.deliveryPostId
               ? getPostByIdInternal(validGather.payload.deliveryPostId)
               : (caseRecord.currentV ? getPostByIdInternal(caseRecord.currentV) : null)));
@@ -1088,10 +1135,12 @@ export function createCaseDispatcher({
           resolvedReplies = [prevReply];
         }
       }
+      const delivRefId = run?.input?.deliveryPostId ?? run?.input?.turnContext?.deliveryPostId ?? null;
+      const effectiveDelivery = deliveryPost ?? (delivRefId ? getPostByIdInternal(delivRefId) : null);
       return prepareCaseContextFn({
         caseRecord,
         neutralBrief: caseRecord.brief,
-        delivery: deliveryPost,
+        delivery: effectiveDelivery,
         replies: resolvedReplies,
         staticGuides,
         scope,
