@@ -250,10 +250,24 @@ test('overseer_query / overseer_case / overseer_stop / board_* Schema 结构与�
   const caseTool = TOOL_DEFS.find((t) => t.name === 'overseer_case');
   assert.equal(caseTool.inputSchema.oneOf.length, 5);
   const caseStartBranch = caseTool.inputSchema.oneOf.find((b) => b.properties.action?.const === 'start');
+  const caseResumeBranch = caseTool.inputSchema.oneOf.find((b) => b.properties.action?.const === 'resume');
   assert.equal(typeof caseStartBranch.properties.members.items.properties.profile.pattern, 'string');
   assert.equal(caseStartBranch.properties.peerMode.default, undefined);
+  assert.deepEqual(caseStartBranch.properties.salonEnd.enum, ['unanimous', 'explicit']);
+  assert.equal(caseStartBranch.properties.maxRounds.minimum, 1);
+  assert.equal(caseStartBranch.properties.maxRounds.maximum, 32);
+  assert.equal(caseResumeBranch.properties.next.default, undefined, 'case.resume.next 不得保留 default continue');
   assert.ok(caseStartBranch.properties.peerMode.description.includes('inline'));
   assert.ok(caseStartBranch.properties.peerMode.description.includes('single'));
+
+  // overseer_submit_wait 与 overseer_case 同步暴露 salonEnd / maxRounds 与省略 default 的 next
+  const submitWait = TOOL_DEFS.find((t) => t.name === 'overseer_submit_wait');
+  const swStart = submitWait.inputSchema.oneOf.find((b) => b.properties.action?.const === 'start');
+  const swResume = submitWait.inputSchema.oneOf.find((b) => b.properties.action?.const === 'resume');
+  assert.deepEqual(swStart.properties.salonEnd.enum, ['unanimous', 'explicit']);
+  assert.equal(swStart.properties.maxRounds.minimum, 1);
+  assert.equal(swStart.properties.maxRounds.maximum, 32);
+  assert.equal(swResume.properties.next.default, undefined);
   for (const sample of [
     {
       action: 'start',

@@ -340,6 +340,75 @@ test('case.mjs：四模板默认额度、成员名册权限归一化与五动作
   const resume = parseCaseInput({ action: 'resume', requestId: 'rq-r', caseId: 'c1', expectedRevision: 2, next: 'rework', extraRuns: 2, message: '按 R1 返工' });
   assert.equal(resume.next, 'rework');
   assert.equal(resume.extraRuns, 2);
+
+  // case.resume 保留 next === undefined 省略语义，canonicalIntent 区分省略与显式 'continue'
+  const resumeOmitted = parseCaseInput({ action: 'resume', requestId: 'rq-r-omit', caseId: 'c1', expectedRevision: 2, message: '继续' });
+  assert.equal(Object.hasOwn(resumeOmitted, 'next'), false);
+  assert.equal(resumeOmitted.next, undefined);
+  assert.deepEqual(parseCaseInput(resumeOmitted), resumeOmitted);
+
+  const intentResumeOmitted = buildCanonicalIntentForIdempotency({ action: 'resume', requestId: 'rq-r-diff', caseId: 'c1', expectedRevision: 2, message: '继续' });
+  const intentResumeContinue = buildCanonicalIntentForIdempotency({ action: 'resume', requestId: 'rq-r-diff', caseId: 'c1', expectedRevision: 2, message: '继续', next: 'continue' });
+  assert.equal(Object.hasOwn(intentResumeOmitted.intent, 'next'), false);
+  assert.equal(intentResumeContinue.intent.next, 'continue');
+  assert.notEqual(intentResumeOmitted.canonical, intentResumeContinue.canonical);
+
+  // salonEnd 与 maxRounds 仅在 template='salon' 下接受，且进入 canonicalIntent
+  const salonCfg = parseCaseInput({
+    action: 'start',
+    requestId: 'rq-salon-cfg',
+    template: 'salon',
+    projectId: 'dev',
+    brief: '圆桌配置',
+    salonEnd: 'unanimous',
+    maxRounds: 4,
+    members: [{ id: 'a', profile: 'worker' }, { id: 'b', profile: 'gpt-expert' }],
+  });
+  assert.equal(salonCfg.salonEnd, 'unanimous');
+  assert.equal(salonCfg.maxRounds, 4);
+  const salonIntentA = buildCanonicalIntentForIdempotency({
+    action: 'start',
+    requestId: 'rq-salon-cfg',
+    template: 'salon',
+    projectId: 'dev',
+    brief: '圆桌配置',
+    salonEnd: 'unanimous',
+    maxRounds: 4,
+    members: [{ id: 'a', profile: 'worker' }, { id: 'b', profile: 'gpt-expert' }],
+  });
+  const salonIntentB = buildCanonicalIntentForIdempotency({
+    action: 'start',
+    requestId: 'rq-salon-cfg',
+    template: 'salon',
+    projectId: 'dev',
+    brief: '圆桌配置',
+    salonEnd: 'explicit',
+    maxRounds: 4,
+    members: [{ id: 'a', profile: 'worker' }, { id: 'b', profile: 'gpt-expert' }],
+  });
+  assert.notEqual(salonIntentA.canonical, salonIntentB.canonical);
+  throwsContractError(
+    () => parseCaseInput({
+      action: 'start',
+      requestId: 'rq-non-salon',
+      template: 'consult',
+      brief: '非圆桌禁止 salonEnd',
+      salonEnd: 'explicit',
+      members: [{ id: 'a', profile: 'gpt-expert' }],
+    }),
+    ERROR_CODES.INVALID_INPUT,
+  );
+  throwsContractError(
+    () => parseCaseInput({
+      action: 'start',
+      requestId: 'rq-salon-max-bad',
+      template: 'salon',
+      brief: '越界 maxRounds',
+      maxRounds: 33,
+      members: [{ id: 'a', profile: 'worker' }, { id: 'b', profile: 'gpt-expert' }],
+    }),
+    ERROR_CODES.INVALID_INPUT,
+  );
   const close = parseCaseInput({ action: 'close', requestId: 'rq-c', caseId: 'c1', expectedRevision: 3, acceptVersion: 12, reviewId: 'run-r1', summary: '盲审通过' });
   assert.equal(close.acceptVersion, 12);
   assert.equal(close.reviewId, 'run-r1');

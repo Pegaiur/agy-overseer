@@ -10,6 +10,7 @@ import {
   CASE_TEMPLATES,
   CASE_WORKSPACE_MODES,
   MEMORY_SCOPES,
+  SALON_END_MODES,
   isPlainObject,
 } from './primitives.mjs';
 import {
@@ -465,6 +466,8 @@ export function parseCaseInput(raw) {
         'startMode',
         'independentReview',
         'peerMode',
+        'salonEnd',
+        'maxRounds',
         'scope',
         'entryPaths',
         'sourceRunId',
@@ -549,6 +552,18 @@ export function parseCaseInput(raw) {
       }
       out.imagePaths = raw.imagePaths.map((p, idx) => parseImagePath(p, `case.imagePaths[${idx}]`));
     }
+    if (raw.salonEnd !== undefined) {
+      if (template !== 'salon') {
+        fail(ERROR_CODES.INVALID_INPUT, 'case.salonEnd 仅适用于 template="salon"。');
+      }
+      out.salonEnd = parseEnum(raw.salonEnd, SALON_END_MODES, 'case.salonEnd');
+    }
+    if (raw.maxRounds !== undefined) {
+      if (template !== 'salon') {
+        fail(ERROR_CODES.INVALID_INPUT, 'case.maxRounds 仅适用于 template="salon"。');
+      }
+      out.maxRounds = parseIntRange(raw.maxRounds, 'case.maxRounds', 1, 32);
+    }
     return out;
   }
 
@@ -577,9 +592,11 @@ export function parseCaseInput(raw) {
       requestId: parseExternalRequestId(raw.requestId, 'case.requestId'),
       caseId: parseNonEmptyId(raw.caseId, 'case.caseId'),
       expectedRevision: parseIntRange(raw.expectedRevision, 'case.expectedRevision', 1, Number.MAX_SAFE_INTEGER),
-      next: raw.next === undefined ? 'continue' : parseEnum(raw.next, CASE_RESUME_NEXT, 'case.next'),
       extraRuns: raw.extraRuns === undefined ? 0 : parseIntRange(raw.extraRuns, 'case.extraRuns', 0, 32),
     };
+    if (raw.next !== undefined) {
+      out.next = parseEnum(raw.next, CASE_RESUME_NEXT, 'case.next');
+    }
     if (raw.message !== undefined) {
       out.message = parseBoundedText(raw.message, 'case.message', 1, MAX_CASE_MESSAGE_LEN);
     }
@@ -798,6 +815,8 @@ export function buildCanonicalIntentForIdempotency(rawInput, { kind = null, regi
       startMode: normalized.startMode,
       independentReview: normalized.independentReview,
       peerMode: normalized.peerMode,
+      ...(normalized.salonEnd !== undefined ? { salonEnd: normalized.salonEnd } : {}),
+      ...(normalized.maxRounds !== undefined ? { maxRounds: normalized.maxRounds } : {}),
       ...(normalized.entryPaths ? { entryPaths: [...normalized.entryPaths] } : {}),
       ...(normalized.sourceRunId ? { sourceRunId: normalized.sourceRunId } : {}),
       ...(normalized.sourceMode ? { sourceMode: normalized.sourceMode } : {}),
@@ -819,7 +838,7 @@ export function buildCanonicalIntentForIdempotency(rawInput, { kind = null, regi
       requestId: normalized.requestId,
       caseId: normalized.caseId,
       expectedRevision: normalized.expectedRevision,
-      next: normalized.next,
+      ...(normalized.next !== undefined ? { next: normalized.next } : {}),
       extraRuns: normalized.extraRuns,
       ...(normalized.message !== undefined ? { message: normalized.message } : {}),
       ...(normalized.targetMembers ? { targetMembers: [...normalized.targetMembers] } : {}),

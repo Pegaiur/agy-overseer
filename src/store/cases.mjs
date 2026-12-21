@@ -983,7 +983,7 @@ export function createCasesDomain(ctx, postsDomain) {
           }
           // 仅当未公开盲审仍有在途评审或已齐卷待公开时阻止 resume(next='review')；
           // 所有评审 Run 均已终态且缺必答卷时允许显式开立新 Q 重审（旧 Q 答卷仍永久封存）。
-          if (normalized.next === 'review') {
+          if ((normalized.next ?? 'continue') === 'review') {
             const blocker = loadBlockingBlindSolicit(db, caseRow.id);
             if (blocker.blocked) {
               throw new ContractError(
@@ -998,7 +998,7 @@ export function createCasesDomain(ctx, postsDomain) {
             }
           }
           nextState = 'running';
-          nextReason = normalized.next || 'continue';
+          nextReason = normalized.next ?? 'continue';
           nextSegment = caseRow.segment + 1;
           nextRemaining += normalized.extraRuns || 0;
           extraReceipt = {

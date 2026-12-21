@@ -13,6 +13,7 @@ import {
   CASE_WORKSPACE_MODES,
   MEMORY_SCOPES,
   OVERSEER_VERSION,
+  SALON_END_MODES,
   TERMINAL_RUN_STATUSES,
   isPlainObject,
 } from './primitives.mjs';
@@ -829,6 +830,7 @@ const BASE_TOOL_DEFS = buildBaseToolDefs({
   caseWorkspaceModes: CASE_WORKSPACE_MODES,
   caseResumeNext: CASE_RESUME_NEXT,
   casePeerModes: CASE_PEER_MODES,
+  salonEndModes: SALON_END_MODES,
   caseMemberRoles: CASE_MEMBER_ROLES,
   casePurposes: CASE_PURPOSES,
   caseAccessLevels: CASE_ACCESS_LEVELS,

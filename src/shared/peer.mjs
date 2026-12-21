@@ -1,5 +1,12 @@
 // Worker 直连纯协议模块：零 node:* 依赖，负责回合末 ovsr-action 尾块解析校验、名册权限与深度 1 判定。
-import { isPlainObject } from './primitives.mjs';
+import {
+  COMPLETE_OUTCOMES,
+  isCompleteOutcome,
+  isPlainObject,
+  isProtocolStage,
+  isReviewOutcome,
+  isReworkOutcome,
+} from './primitives.mjs';
 
 export const PEER_ACTION_FENCE_INFO = 'ovsr-action';
 export const PEER_ACTION_TYPES = Object.freeze(['ask_peer', 'handover', 'ask_human', 'complete']);
@@ -88,7 +95,7 @@ function validateOvsrActionPayload(parsed) {
     ask_peer: ['action', 'to', 'question', 'refs'],
     handover: ['action', 'to', 'nextStep', 'refs'],
     ask_human: ['action', 'question', 'options'],
-    complete: ['action', 'message'],
+    complete: ['action', 'message', 'outcome'],
   };
   const allowed = new Set(allowedKeysByAction[parsed.action]);
   for (const key of Object.keys(parsed)) {
@@ -181,12 +188,147 @@ function validateOvsrActionPayload(parsed) {
 
   const message = parseTextField(parsed.message, 'complete.message', { required: false });
   if (!message.ok) return { ok: false, code: 'invalid_action_schema', message: message.message };
+  if (parsed.outcome !== undefined && !isCompleteOutcome(parsed.outcome)) {
+    return {
+      ok: false,
+      code: 'invalid_action',
+      message: `complete.outcome 取值非法：${String(parsed.outcome)}（仅允许 ${COMPLETE_OUTCOMES.join(' / ')}）。`,
+    };
+  }
   return {
     ok: true,
     action: {
       action: 'complete',
       ...(message.value !== undefined ? { message: message.value } : {}),
+      ...(parsed.outcome !== undefined ? { outcome: parsed.outcome } : {}),
     },
+  };
+}
+
+/**
+ * 按协议阶段校验 parseOvsrAction 结果：
+ * - review 仅允许 REVIEW_OUTCOMES，rework 仅允许 REWORK_OUTCOMES，跨阶段错写判 invalid_action；
+ * - 显式区分缺失信号（status: 'missing'）与合法显式完成（status: 'complete'）及畸形拒绝（status: 'invalid'）。
+ */
+export function validateStageAction(evalResult, stage) {
+  if (!isProtocolStage(stage)) {
+    return {
+      ok: false,
+      status: 'invalid',
+      code: 'invalid_action',
+      implicit: false,
+      hasAction: Boolean(evalResult?.hasAction),
+      outcome: null,
+      message: `未知协议阶段：${String(stage)}`,
+    };
+  }
+
+  if (!evalResult || evalResult.ok === false) {
+    const code = typeof evalResult?.code === 'string' ? evalResult.code : 'invalid_action';
+    if (code === 'missing_action') {
+      return {
+        ok: false,
+        status: 'missing',
+        code: 'missing_action',
+        implicit: true,
+        hasAction: false,
+        outcome: null,
+        message: evalResult?.message || '回复末尾缺少控制块。',
+      };
+    }
+    return {
+      ok: false,
+      status: 'invalid',
+      code,
+      implicit: false,
+      hasAction: Boolean(evalResult?.hasAction),
+      outcome: null,
+      message: evalResult?.message || '控制块校验失败。',
+    };
+  }
+
+  const action = evalResult.action;
+  if (!action || typeof action !== 'object') {
+    return {
+      ok: false,
+      status: 'invalid',
+      code: 'invalid_action',
+      implicit: false,
+      hasAction: Boolean(evalResult.hasAction),
+      outcome: null,
+      message: '控制块动作对象缺失。',
+    };
+  }
+
+  if (action.action !== 'complete') {
+    return {
+      ok: true,
+      status: 'non_complete',
+      code: null,
+      implicit: false,
+      hasAction: true,
+      outcome: null,
+      action,
+    };
+  }
+
+  const isImplicit = action.implicit === true || evalResult.hasAction === false;
+  if (stage === 'review' || stage === 'rework') {
+    if (isImplicit || action.outcome === undefined) {
+      return {
+        ok: false,
+        status: 'missing',
+        code: 'missing_outcome',
+        implicit: isImplicit,
+        hasAction: !isImplicit,
+        outcome: null,
+        message: `${stage} 阶段缺少显式 outcome。`,
+      };
+    }
+    const allowed = stage === 'review' ? isReviewOutcome(action.outcome) : isReworkOutcome(action.outcome);
+    if (!allowed) {
+      return {
+        ok: false,
+        status: 'invalid',
+        code: 'invalid_action',
+        implicit: false,
+        hasAction: true,
+        outcome: action.outcome,
+        message: `${stage} 阶段不允许 outcome="${String(action.outcome)}"。`,
+      };
+    }
+    return {
+      ok: true,
+      status: 'complete',
+      code: null,
+      implicit: false,
+      hasAction: true,
+      outcome: action.outcome,
+      action,
+    };
+  }
+
+  // 非 review / rework 阶段携带 outcome 属于跨阶段错写
+  if (!isImplicit && action.outcome !== undefined) {
+    return {
+      ok: false,
+      status: 'invalid',
+      code: 'invalid_action',
+      implicit: false,
+      hasAction: true,
+      outcome: action.outcome,
+      message: `${stage} 阶段不允许携带 outcome="${String(action.outcome)}"。`,
+    };
+  }
+
+  return {
+    ok: true,
+    status: isImplicit ? 'implicit_complete' : 'complete',
+    code: null,
+    implicit: isImplicit,
+    hasAction: !isImplicit,
+    outcome: null,
+    action,
   };
 }
 

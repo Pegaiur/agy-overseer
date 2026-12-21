@@ -942,7 +942,7 @@ export function createCaseAdvancer({
   async function advanceOnResume({ caseRecord, resumeInput, controlPost = null }) {
     let fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
     if (!fresh || fresh.state !== 'running') return { action: 'noop' };
-    const next = resumeInput?.next || 'continue';
+    const next = resumeInput?.next ?? 'continue';
 
     // P1-11：恢复时显式结算暂停期间答齐/失联的 return_holds_json
     const holdOutcome = settlePendingReturnHoldsOnResume({ fresh, next });
