@@ -13,7 +13,8 @@ import { createHermesAcp } from '../../../src/adapters/hermes-acp.mjs';
 import { prepareCaseContext } from '../../../src/adapters/source-context.mjs';
 import { withTempDir } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
-import { createAcpRecorder, createFakeAcpProcess, createFakeCodexConn } from '../../support/fakes/acp-proc.mjs';
+import { createAcpRecorder, createFakeAcpProcess } from '../../support/fakes/acp-proc.mjs';
+import { createFakeCodexConn } from '../../support/fakes/codex-rpc.mjs';
 
 test('1. driver-registry：默认三驱动平级注册、静态×探测×请求交集计算、不可用绝不静默替换驱动或模型', async () => {
   const defaultReg = createDriverRegistry({

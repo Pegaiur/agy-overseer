@@ -14,15 +14,12 @@ const LEGACY_UNIT_HEAVY_IMPORTS = new Set([
 const LEGACY_PREFIXED_FILES = new Set([]);
 
 const LEGACY_OVERSIZED_FILES = new Set([
-  'tests/unit/codex-exe.test.mjs',
   'tests/unit/wait.test.mjs',
   'tests/unit/sidecar-ipc.test.mjs',
   'tests/unit/workers-config.test.mjs',
   'tests/unit/live-script.test.mjs',
   'tests/unit/ui-board.test.mjs',
-  'tests/unit/source-context.test.mjs',
   'tests/unit/mcp-server.test.mjs',
-  'tests/unit/codex-gpt.test.mjs',
   'tests/integration/wait-orchestrator.test.mjs',
   'tests/integration/sidecar-service.test.mjs',
   'tests/integration/service.test.mjs',
