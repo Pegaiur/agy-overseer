@@ -218,8 +218,26 @@ function resolveArchiveTargetLexical({ realArchiveDir, rawTargetPath, expectedRe
     if (realTarget.ok && realTarget.normalized.toLowerCase() === expectedPath.toLowerCase()) {
       return { ok: true, path: expectedPath };
     }
-  } catch {
-    return { ok: false, reason: 'missing' };
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      // 目标文件尚不存在时，校验其对应归档目录祖先经 realpathSafe 是否精确落在 realArchiveDir 内（兼容 Windows 8.3 短路径）
+      let ancestor = normRaw;
+      for (let i = 0; i < expectedRelParts.length; i += 1) {
+        ancestor = path.win32.dirname(ancestor);
+      }
+      try {
+        const rawRealAncestor = realpathSafe(ancestor);
+        if (!isNetworkPath(rawRealAncestor)) {
+          const realAncestor = normalizeArchiveRawPath(rawRealAncestor);
+          if (realAncestor.ok && realAncestor.normalized.toLowerCase() === normalizeWinPath(realArchiveDir).toLowerCase()) {
+            return { ok: true, path: expectedPath };
+          }
+        }
+      } catch {
+        // 归档祖先同样不存在或不可解析，按 outside 处理
+      }
+    }
+    return { ok: false, reason: 'outside' };
   }
   return { ok: false, reason: 'outside' };
 }

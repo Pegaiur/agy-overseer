@@ -11,6 +11,7 @@ import {
   isLocalAbsolutePath,
   readBoundedTextFileStrict,
   readJsonFileSafe,
+  realpathSafe,
   resolveRealLocalDir,
   withConfigWriteLock,
   writeJsonAtomic,
@@ -139,7 +140,7 @@ test('2. fs-security.mjs 新增 isLocalAbsolutePath 与 isLocalAbsoluteExePath �
 });
 
 test('3. readJsonFileSafe 与 readBoundedTextFileStrict 常规有界读取（区分 missing/invalid_file/corrupt_json/too_large/binary/invalid_utf8）', () => {
-  const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ovsr-b0-json-'));
+  const tmpDir = fs.mkdtempSync(path.join(realpathSafe(os.tmpdir()), 'ovsr-b0-json-'));
   try {
     const okFile = path.join(tmpDir, 'ok.json');
     const badJsonFile = path.join(tmpDir, 'bad.json');
@@ -186,7 +187,7 @@ test('3. readJsonFileSafe 与 readBoundedTextFileStrict 常规有界读取（区
 });
 
 test('4. assertRelativeSafePath、resolveRealLocalDir、writeJsonAtomic 与 withConfigWriteLock 常规边界', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ovsr-b0-chain-'));
+  const tmpDir = fs.mkdtempSync(path.join(realpathSafe(os.tmpdir()), 'ovsr-b0-chain-'));
   try {
     const subDir = path.join(tmpDir, 'scratch', 'a');
     fs.mkdirSync(subDir, { recursive: true });
@@ -226,7 +227,7 @@ test('4. assertRelativeSafePath、resolveRealLocalDir、writeJsonAtomic 与 with
 });
 
 test('5. src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefaultCurrentDirectoryInExePath 与选项解析', async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ovsr-b0-agy-'));
+  const tmpDir = fs.mkdtempSync(path.join(realpathSafe(os.tmpdir()), 'ovsr-b0-agy-'));
   const prevAgyExe = process.env.AGY_EXE;
   const prevLocalAppData = process.env.LOCALAPPDATA;
   const prevSystemRoot = process.env.SystemRoot;

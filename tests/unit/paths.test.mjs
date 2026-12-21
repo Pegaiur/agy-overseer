@@ -8,6 +8,7 @@ import * as sharedPaths from '../../src/shared/paths.mjs';
 import {
   normalizeLocalDataDir,
   normalizeLocalWinPathLexical,
+  realpathSafe,
   resolveRealLocalDir,
   resolveWindowsSystemRoot,
 } from '../../src/platform/fs-security.mjs';
@@ -26,7 +27,7 @@ test('1. src/shared/paths.mjs 保持纯路径词法计算，精确导出 3 个�
 });
 
 test('2. resolveRealLocalDir 规范化本地目录、拦截 UNC/设备路径/空字节/文件，允许 symlink/8.3 短名解析', () => {
-  const realTmpBase = fs.realpathSync(os.tmpdir());
+  const realTmpBase = realpathSafe(os.tmpdir());
   const tmpDir = fs.mkdtempSync(path.join(realTmpBase, 'agy-overseer-real-dir-'));
   try {
     const validDir = path.join(tmpDir, 'repo');
@@ -66,7 +67,7 @@ test('2. resolveRealLocalDir 规范化本地目录、拦截 UNC/设备路径/空
 
     const okRes = resolveRealLocalDir(`  ${validDir}  `);
     assert.equal(okRes.ok, true);
-    assert.equal(okRes.path.toLowerCase(), fs.realpathSync(validDir).toLowerCase());
+    assert.equal(okRes.path.toLowerCase(), realpathSafe(validDir).toLowerCase());
 
     // 模拟 realpath 返回不同物理路径（如 8.3 短名或本地 Junction），v3.0 放行并返回 realpath
     const linkDir = path.join(tmpDir, 'short~1');
@@ -102,7 +103,7 @@ test('3. normalizeLocalWinPathLexical、resolveWindowsSystemRoot 与 normalizeLo
   assert.equal(resolveWindowsSystemRoot({ SystemRoot: '\\\\evil\\share\\win' }), 'C:\\Windows');
   assert.equal(resolveWindowsSystemRoot({ SystemRoot: 'd:\\win\\' }), 'D:\\win');
 
-  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-datadir-')));
+  const tmpDir = realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-datadir-')));
   try {
     const dataDir = path.join(tmpDir, 'plugin-data');
     const created = normalizeLocalDataDir(dataDir, { ensureDir: true });
@@ -115,7 +116,7 @@ test('3. normalizeLocalWinPathLexical、resolveWindowsSystemRoot 与 normalizeLo
 });
 
 test('4. resolveGitExe 统一按 discovery.mjs 探测（允许 .cmd shim/symlink，拦截 UNC 与目录）', () => {
-  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-git-exe-')));
+  const tmpDir = realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-git-exe-')));
   try {
     const dirAsExe = path.join(tmpDir, 'git.exe');
     const cmdFile = path.join(tmpDir, 'git.cmd');

@@ -30,6 +30,7 @@ import { resolveGitExecutable, resolveRealExistingDir } from '../platform/worksp
 import {
   readBoundedFileSync,
   readBoundedTextFileStrict,
+  realpathSafe,
   resolveRealLocalDir,
   trimIncompleteUtf8Tail,
 } from '../platform/fs-security.mjs';
@@ -861,7 +862,43 @@ export function createWorktreeManager({
     return normalizeWinPath(path.join(resolvedBaseDir, `gemini-salon-${salonId}-${seat}`));
   }
 
+  function getCanonicalBaseChild(baseRealPath, targetChildPath) {
+    return normalizeWinPath(path.win32.join(baseRealPath, path.win32.basename(targetChildPath)));
+  }
+
+  function matchesExpectedBaseChild(normStored, expected, baseRealPath) {
+    const expectedName = path.win32.basename(expected).toLowerCase();
+    if (path.win32.basename(normStored).toLowerCase() !== expectedName) {
+      return false;
+    }
+    const storedLower = normStored.toLowerCase();
+    if (storedLower === expected.toLowerCase()) return true;
+    if (!baseRealPath) return false;
+    const canonicalExpected = getCanonicalBaseChild(baseRealPath, expected);
+    if (storedLower === canonicalExpected.toLowerCase()) return true;
+    const storedCheck = resolveRealLocalDir(normStored);
+    return storedCheck.ok && storedCheck.path.toLowerCase() === canonicalExpected.toLowerCase();
+  }
+
+  function assertResolvedChildMatchesExpected(resolvedPath, canonicalExpected, label, { requireExisting = false, action = '操作' } = {}) {
+    if (resolvedPath.toLowerCase() !== canonicalExpected.toLowerCase()) {
+      const msg = `${label}真实目录与预期子目录不一致（预期 ${canonicalExpected}，实际 ${resolvedPath}），拒绝${action}。`;
+      if (requireExisting) {
+        const err = new Error(msg);
+        err.code = 'resume_failed';
+        throw err;
+      }
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, msg);
+    }
+  }
+
   function ensurePersistentGeminiDir(expected, label, { requireExisting = false, expectedPath = null } = {}) {
+    if (!requireExisting) {
+      fs.mkdirSync(resolvedBaseDir, { recursive: true });
+    }
+    const baseCheck = resolveRealLocalDir(resolvedBaseDir);
+    const baseRealPath = baseCheck.ok ? baseCheck.path : null;
+
     if (expectedPath !== null && expectedPath !== undefined && String(expectedPath).trim().length > 0) {
       let normStored;
       try {
@@ -871,7 +908,7 @@ export function createWorktreeManager({
         if (requireExisting) err.code = 'resume_failed';
         throw err;
       }
-      if (normStored.toLowerCase() !== expected.toLowerCase()) {
+      if (!matchesExpectedBaseChild(normStored, expected, baseRealPath)) {
         const err = new Error(
           `${label}归属不匹配（期望 ${expected}，记录 ${normStored}），拒绝复用。`,
         );
@@ -880,16 +917,13 @@ export function createWorktreeManager({
       }
     }
 
-    if (!requireExisting) {
-      fs.mkdirSync(resolvedBaseDir, { recursive: true });
-    }
-    const baseCheck = resolveRealLocalDir(resolvedBaseDir);
     if (!baseCheck.ok) {
       const err = new Error(`隔离基目录不可用（${baseCheck.reason}）：${resolvedBaseDir}`);
       err.code = requireExisting ? 'resume_failed' : ERROR_CODES.INVALID_INPUT;
       throw err;
     }
 
+    const canonicalExpected = getCanonicalBaseChild(baseCheck.path, expected);
     let dirCheck = resolveRealLocalDir(expected);
     if (requireExisting) {
       if (!dirCheck.ok) {
@@ -917,10 +951,17 @@ export function createWorktreeManager({
         );
       }
     }
+    assertResolvedChildMatchesExpected(dirCheck.path, canonicalExpected, label, {
+      requireExisting,
+      action: '复用',
+    });
     return dirCheck.path;
   }
 
   function cleanupPersistentGeminiDir(expected, label, storedDir = null) {
+    const baseCheck = resolveRealLocalDir(resolvedBaseDir);
+    const baseRealPath = baseCheck.ok ? baseCheck.path : null;
+
     if (storedDir !== null && storedDir !== undefined && String(storedDir).trim().length > 0) {
       let normStored;
       try {
@@ -928,7 +969,7 @@ export function createWorktreeManager({
       } catch {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, `拒绝清理格式非法的${label}。`);
       }
-      if (normStored.toLowerCase() !== expected.toLowerCase()) {
+      if (!matchesExpectedBaseChild(normStored, expected, baseRealPath)) {
         throw new ContractError(
           ERROR_CODES.INVALID_INPUT,
           `拒绝清理归属不匹配的${label}（期望 ${expected}，记录 ${normStored}）。`,
@@ -936,11 +977,11 @@ export function createWorktreeManager({
       }
     }
 
-    const baseCheck = resolveRealLocalDir(resolvedBaseDir);
     if (!baseCheck.ok) {
       if (baseCheck.reason === 'missing') return;
       throw new ContractError(ERROR_CODES.INVALID_INPUT, `隔离基目录异常（${baseCheck.reason}），拒绝清理${label}。`);
     }
+    const canonicalExpected = getCanonicalBaseChild(baseCheck.path, expected);
     const dirCheck = resolveRealLocalDir(expected);
     if (!dirCheck.ok) {
       if (dirCheck.reason === 'missing') return;
@@ -949,6 +990,10 @@ export function createWorktreeManager({
         `${label}不可用（${dirCheck.reason}），拒绝清理：${expected}`,
       );
     }
+    assertResolvedChildMatchesExpected(dirCheck.path, canonicalExpected, label, {
+      requireExisting: false,
+      action: '清理',
+    });
     fs.rmSync(dirCheck.path, { recursive: true, force: true });
   }
 
@@ -1024,7 +1069,7 @@ export function createWorktreeManager({
 
     let realTop;
     try {
-      realTop = normalizeWinPath(fs.realpathSync(normalizeWinPath(rawTop)));
+      realTop = normalizeWinPath(realpathSafe(normalizeWinPath(rawTop)));
     } catch {
       return {
         ok: false,
@@ -1767,15 +1812,19 @@ export function createWorktreeManager({
       throw new ContractError(ERROR_CODES.INVALID_INPUT, '拒绝清理非法隔离目录。');
     }
     const name = path.win32.basename(normDir);
-    const isDirectChild = path.win32.dirname(normDir).toLowerCase() === resolvedBaseDir.toLowerCase();
+    const baseCheck = resolveRealLocalDir(resolvedBaseDir);
+    const parentLower = path.win32.dirname(normDir).toLowerCase();
+    const isDirectChild =
+      parentLower === resolvedBaseDir.toLowerCase() ||
+      (baseCheck.ok && parentLower === baseCheck.path.toLowerCase());
     if (!isDirectChild || !name.startsWith('gemini-') || name.length <= 'gemini-'.length) {
       throw new ContractError(ERROR_CODES.INVALID_INPUT, '仅允许清理隔离基目录下的 gemini-* 直接子目录。');
     }
-    const baseCheck = resolveRealLocalDir(resolvedBaseDir);
     if (!baseCheck.ok) {
       if (baseCheck.reason === 'missing') return;
       throw new ContractError(ERROR_CODES.INVALID_INPUT, `隔离基目录异常（${baseCheck.reason}），拒绝清理。`);
     }
+    const canonicalTarget = getCanonicalBaseChild(baseCheck.path, normDir);
     const dirCheck = resolveRealLocalDir(normDir);
     if (!dirCheck.ok) {
       if (dirCheck.reason === 'missing') return;
@@ -1784,6 +1833,10 @@ export function createWorktreeManager({
         `目标隔离目录不可用（${dirCheck.reason}），拒绝清理：${normDir}`,
       );
     }
+    assertResolvedChildMatchesExpected(dirCheck.path, canonicalTarget, '目标隔离目录', {
+      requireExisting: false,
+      action: '清理',
+    });
     fs.rmSync(dirCheck.path, { recursive: true, force: true });
   }
 
@@ -1903,7 +1956,7 @@ export function createWorktreeManager({
       kind = 'direct';
       if (realExpectedRoot && foldPathForCompare(realWt) !== foldPathForCompare(realExpectedRoot)) {
         throw failWorktreePrepare(
-          `[worktrees] 原树重挂失败：主检出路径（${realWt}）与 expectedCheckoutRoot（${realExpectedRoot}）不一致。`,
+          `[worktrees] 原树重挂失败：主检出路径与 expectedCheckoutRoot 不一致（${realWt} !== ${realExpectedRoot}）。`,
         );
       }
       if (!repoKey) {

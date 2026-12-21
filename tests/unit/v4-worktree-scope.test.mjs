@@ -350,6 +350,32 @@ test('4. ensureMemberSessionDir / cleanupMemberSessionDir：按 caseId+memberId 
       (err) => err.code === 'resume_failed',
     );
     assert.equal(fs.existsSync(dirA), false);
+
+    // 若 m1 目录被 Junction 重定向到 m2，复用与两类清理均须拒绝且绝不误删 m2
+    fs.writeFileSync(path.join(dirB, 'state-b.json'), '{"member":"m2"}', 'utf8');
+    let junctionCreated = false;
+    try {
+      fs.symlinkSync(dirB, dirA, 'junction');
+      junctionCreated = true;
+    } catch (err) {
+      if (err?.code !== 'EPERM') throw err;
+    }
+    if (junctionCreated) {
+      assert.throws(
+        () => manager.ensureMemberSessionDir('case-42', 'm1', { requireExisting: true, expectedPath: dirA }),
+        (err) => err.code === 'resume_failed' && /真实目录与预期子目录不一致/.test(err.message),
+      );
+      assert.throws(
+        () => manager.cleanupMemberSessionDir('case-42', 'm1', dirA),
+        /真实目录与预期子目录不一致/,
+      );
+      assert.throws(
+        () => manager.cleanupIsolatedGeminiDir(dirA),
+        /真实目录与预期子目录不一致/,
+      );
+      assert.equal(fs.existsSync(path.join(dirB, 'state-b.json')), true, '不得跨成员误删 m2 目录');
+      fs.unlinkSync(dirA);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

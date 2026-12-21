@@ -9,6 +9,7 @@ import readline from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createDriverRegistry } from '../../src/adapters/driver-registry.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { ERROR_CODES, parseInput } from '../../src/shared/contract.mjs';
 import { createMcpServer } from '../../src/mcp/server.mjs';
 import { createWaitHub } from '../../src/mcp/wait-hub.mjs';
@@ -21,7 +22,7 @@ import { createRunSignalEmitter } from '../../src/sidecar/signals.mjs';
 import { openStore } from '../../src/store/index.mjs';
 
 function mkTmp(prefix) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function makeInitReq(id = 1) {

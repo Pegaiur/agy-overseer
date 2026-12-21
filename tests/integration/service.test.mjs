@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createDriverRegistry } from '../../src/adapters/driver-registry.mjs';
 import { createIpcClient } from '../../src/mcp/ipc-client.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { ERROR_CODES, parseInput } from '../../src/shared/contract.mjs';
 import { buildEffectiveWorkerRegistry, parseWorkersConfig } from '../../src/shared/workers.mjs';
 import { createCaseEngine } from '../../src/sidecar/case-engine.mjs';
@@ -91,7 +92,7 @@ function createServiceTestEnv({
   disposeTimeoutMs = 1000,
 } = {}) {
   const ownsTmpDir = !providedTmpDir;
-  const tmpDir = providedTmpDir || fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const tmpDir = providedTmpDir || realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   const runsDir = path.join(tmpDir, 'runs');
   const dbPath = path.join(tmpDir, dbName);
   const projRoot = path.join(tmpDir, 'proj-1');
@@ -628,7 +629,7 @@ test('5. 幂等重放只启动一次适配器、跨主体允许回查 request、
 });
 
 test('6. v4 active_case_overlap 活跃委托同根/双向父子根软告警（兄弟/waiting 豁免、幂等重放不带 advisories）', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-advisory-'));
+  const tmpDir = realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-advisory-')));
   const parentRoot = path.join(tmpDir, 'repo');
   const childRoot = path.join(parentRoot, 'packages', 'sub');
   const siblingRoot = path.join(tmpDir, 'repo-2');
@@ -911,7 +912,7 @@ test('8. 驱动不可用与禁用槽位拒报：disabled 优先 INVALID_INPUT、
 });
 
 test('9. Fix Pass 1 回归（P0-1/P1-4）：同 Git 检出不同子目录 direct 写互斥返 BUSY、同号重放校验业务意图与冻结目录', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-fp1-svc-'));
+  const tmpDir = realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-fp1-svc-')));
   const repoRoot = path.join(tmpDir, 'shared-repo');
   const subA = path.join(repoRoot, 'a');
   const subB = path.join(repoRoot, 'b');

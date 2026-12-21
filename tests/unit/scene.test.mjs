@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { resolveWindowsSystemRoot } from '../../src/platform/fs-security.mjs';
+import { realpathSafe, resolveWindowsSystemRoot } from '../../src/platform/fs-security.mjs';
 import { createSceneOpener, formatExplorerFolderArg } from '../../src/sidecar/scene.mjs';
 
 function makeFakeSpawn({ failSync = false, emitError = false } = {}) {
@@ -67,7 +67,7 @@ test('2. Case 现场默认启动器：优先打开 owned worktree，否则打开
 
     assert.equal(resWt.kind, 'worktree');
     assert.equal(resWt.opened, true);
-    assert.equal(resWt.copyId.toLowerCase(), fs.realpathSync(wtRoot).toLowerCase());
+    assert.equal(resWt.copyId.toLowerCase(), realpathSafe(wtRoot).toLowerCase());
     assert.equal(calls.length, 1);
     assert.equal(
       calls[0].exe.toLowerCase(),
@@ -92,7 +92,7 @@ test('2. Case 现场默认启动器：优先打开 owned worktree，否则打开
     });
     assert.equal(resProj.kind, 'project');
     assert.equal(resProj.opened, true);
-    assert.equal(resProj.copyId.toLowerCase(), fs.realpathSync(projRoot).toLowerCase());
+    assert.equal(resProj.copyId.toLowerCase(), realpathSafe(projRoot).toLowerCase());
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

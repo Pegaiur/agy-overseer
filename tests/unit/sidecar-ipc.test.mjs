@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES, IPC_FEATURES, IPC_MAJOR, OVERSEER_VERSION } from '../../src/shared/contract.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { startIpc } from '../../src/sidecar/ipc.mjs';
 import { acquireSidecarLock } from '../../src/sidecar/lock.mjs';
 import { createProjectRegistry } from '../../src/sidecar/projects.mjs';
@@ -386,7 +387,7 @@ test('3. /v1/admin/reload 忙时拒 409 BUSY，空闲返回 202 并仅清理归�
 });
 
 test('4. projects.mjs 与 scene.mjs 校验项目隔离、资产越界与原生现场打开回退', async (t) => {
-  const realTmpBase = fs.realpathSync(os.tmpdir());
+  const realTmpBase = realpathSafe(os.tmpdir());
   const tmpDir = fs.mkdtempSync(path.join(realTmpBase, 'agy-overseer-proj-'));
   try {
     const projRoot = path.join(tmpDir, 'proj-a');
@@ -526,7 +527,7 @@ test('4. projects.mjs 与 scene.mjs 校验项目隔离、资产越界与原生�
     });
     assert.equal(directScene.opened, true);
     assert.ok(directScene.label.includes('（项目根目录）'));
-    assert.equal(directScene.copyId.toLowerCase(), fs.realpathSync(projRoot).toLowerCase());
+    assert.equal(directScene.copyId.toLowerCase(), realpathSafe(projRoot).toLowerCase());
 
     const profileOnlyCountBefore = launched.length;
     const profileOnlyScene = await openScene({
@@ -578,7 +579,7 @@ test('4. projects.mjs 与 scene.mjs 校验项目隔离、资产越界与原生�
 });
 
 test('6. B1-04 & P2-05: startIpc 兜底异常日志脱敏，绝不泄漏原始异常或凭据到 stderr', async (t) => {
-  const realTmpBase = fs.realpathSync(os.tmpdir());
+  const realTmpBase = realpathSafe(os.tmpdir());
   const tmpDir = fs.mkdtempSync(path.join(realTmpBase, 'agy-overseer-ipc-b104-'));
   try {
     const stderrChunks = [];

@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { createRunSignalEmitter, isValidSignalFile } from '../../src/sidecar/signals.mjs';
 import { waitForRuns } from '../helpers/wait-runs.mjs';
 
 function makeTmpDir(prefix = 'agy-overseer-signals-test-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 test('1. emitSettled 写入无敏 4 字段 JSON、防路径/参数越界、覆盖损坏 0 字节文件与 flush()', async () => {

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createDriverRegistry } from '../../src/adapters/driver-registry.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { ERROR_CODES } from '../../src/shared/contract.mjs';
 import { createCaseEngine } from '../../src/sidecar/case-engine.mjs';
 import { createProjectRegistry, createWorkspaceEngine } from '../../src/sidecar/projects.mjs';
@@ -451,7 +452,7 @@ test('3. driver.start 同步抛错或返回非法句柄时兜底 unknown/adapter
 });
 
 test('4. query(view=reconcile) 单飞去重、只读不改 SQLite 终态及类型校验', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-reconcile-int-'));
+  const tmpDir = realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-overseer-reconcile-int-')));
   const reconcileCalls = [];
   let releaseReconcile = null;
   let releaseImpl = null;
