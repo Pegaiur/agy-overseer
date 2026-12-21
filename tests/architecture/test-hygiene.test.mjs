@@ -15,15 +15,11 @@ const LEGACY_PREFIXED_FILES = new Set([]);
 
 const LEGACY_OVERSIZED_FILES = new Set([
   'tests/unit/wait.test.mjs',
-  'tests/unit/sidecar-ipc.test.mjs',
   'tests/unit/workers-config.test.mjs',
   'tests/unit/live-script.test.mjs',
   'tests/unit/ui-board.test.mjs',
   'tests/unit/mcp-server.test.mjs',
   'tests/integration/wait-orchestrator.test.mjs',
-  'tests/integration/sidecar-service.test.mjs',
-  'tests/integration/service.test.mjs',
-  'tests/integration/sidecar-lifecycle.test.mjs',
 ]);
 
 const MAX_NEW_TEST_LINES = 800;
@@ -182,9 +178,13 @@ test('5. 新测试文件宽松硬上限 800 行（窄白名单仅豁免存量超
   }
 });
 
-test('6. tests/integration/case/ 禁直接导入 createDriverRegistry（统一经 tests/support/harness 或 fakes/driver 入口）', () => {
-  const caseFiles = walkFiles(path.join(REPO_ROOT, 'tests', 'integration', 'case'), (f) => f.endsWith('.mjs'));
-  for (const file of caseFiles) {
+test('6. tests/integration/{case,service}/ 禁直接导入 createDriverRegistry（统一经 tests/support/harness 或 fakes/driver 入口）', () => {
+  const guardedFiles = [
+    ...walkFiles(path.join(REPO_ROOT, 'tests', 'integration', 'case'), (f) => f.endsWith('.mjs')),
+    ...walkFiles(path.join(REPO_ROOT, 'tests', 'integration', 'service'), (f) => f.endsWith('.mjs')),
+  ];
+  assert.ok(guardedFiles.length > 0, '未找到任何 case/service 集成测试文件');
+  for (const file of guardedFiles) {
     const rel = toPosixRel(file);
     const source = fs.readFileSync(file, 'utf8');
     const registrySpecs = extractImportSpecs(source).filter(
@@ -193,7 +193,7 @@ test('6. tests/integration/case/ 禁直接导入 createDriverRegistry（统一�
     assert.deepEqual(
       registrySpecs,
       [],
-      `${rel} 严禁直接导入 driver-registry.mjs，请改用 tests/support/harness/engine.mjs 或 tests/support/fakes/driver.mjs`,
+      `${rel} 严禁直接导入 driver-registry.mjs，请改用 tests/support/harness/{engine,service}.mjs 或 tests/support/fakes/driver.mjs`,
     );
     const stripped = source
       .replace(/\/\*[\s\S]*?\*\//g, '')
