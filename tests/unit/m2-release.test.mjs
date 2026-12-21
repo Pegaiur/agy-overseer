@@ -40,8 +40,10 @@ function buildCleanEnv(fakeHome) {
   return env;
 }
 
-// 改用 PowerShell Expand-Archive（UTF-16 原生 .NET ZipFile），避开 Windows System32\tar.exe 在英文 CP1252 Runner 下将中文路径退化为 ?? 的缺陷；
-// 先经 realpathSafe 展开 8.3 短路径并设 $ErrorActionPreference='Stop'，避开 PowerShell 5.1 内部 Zip-Slip Ordinal 比对因 RUNNER~1 短名静默跳过全部条目。
+// 直接调用 .NET System.IO.Compression.ZipFile::ExtractToDirectory（UTF-16 原生 2 参数签名）：
+// 1) 避开 Windows System32\tar.exe 在英文 CP1252 Runner 下将中文路径退化为 ??；
+// 2) 避开 GitHub Actions pwsh(PS7) 污染 PSModulePath 导致 powershell.exe(PS5.1) 加载 PS7 版 Expand-Archive 报 3 参数重载缺失；
+// 3) 先经 realpathSafe 展开 8.3 短路径并设 $ErrorActionPreference='Stop'。
 function extractZipUnicodeSafe(zipPath, destDir) {
   const psExe = path.win32.join(
     resolveWindowsSystemRoot(process.env),
@@ -52,26 +54,30 @@ function extractZipUnicodeSafe(zipPath, destDir) {
   );
   const resolvedZip = realpathSafe(zipPath);
   const resolvedDest = realpathSafe(destDir);
+  const psEnv = {
+    ...process.env,
+    OVSR_ZIP: resolvedZip,
+    OVSR_DEST: resolvedDest,
+  };
+  for (const key of Object.keys(psEnv)) {
+    if (key.toLowerCase() === 'psmodulepath') delete psEnv[key];
+  }
   const res = spawnSync(
     psExe,
     [
       '-NoProfile',
       '-NonInteractive',
       '-Command',
-      "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:OVSR_ZIP -DestinationPath $env:OVSR_DEST -Force",
+      "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:OVSR_ZIP, $env:OVSR_DEST)",
     ],
     {
       encoding: 'utf8',
       windowsHide: true,
-      env: {
-        ...process.env,
-        OVSR_ZIP: resolvedZip,
-        OVSR_DEST: resolvedDest,
-      },
+      env: psEnv,
     },
   );
-  assert.equal(res.error, undefined, `Expand-Archive 启动失败：${res.error?.message}`);
-  assert.equal(res.status, 0, `Expand-Archive 解包失败：${res.stderr || res.stdout}`);
+  assert.equal(res.error, undefined, `ZipFile.ExtractToDirectory 启动失败：${res.error?.message}`);
+  assert.equal(res.status, 0, `ZipFile.ExtractToDirectory 解包失败：${res.stderr || res.stdout}`);
 }
 
 const TEST_CRC32_TABLE = (() => {
