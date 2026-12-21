@@ -100,12 +100,16 @@ function createSingleflightProbeCache({
 
   function startOrReuseRawProbe(startEpoch) {
     if (rawInFlight && rawInFlight.epoch === startEpoch) {
-      return rawInFlight.promise;
+      return rawInFlight;
     }
-    const entry = { epoch: startEpoch, promise: null };
+    const controller = effectiveTimeoutMs !== null ? new AbortController() : null;
+    const entry = { epoch: startEpoch, promise: null, controller };
     let rawCall;
     try {
-      rawCall = Promise.resolve(probeFn({ env }));
+      const probeOpts = effectiveTimeoutMs !== null
+        ? { env, totalTimeoutMs: effectiveTimeoutMs, signal: controller.signal }
+        : { env };
+      rawCall = Promise.resolve(probeFn(probeOpts));
     } catch (err) {
       rawCall = Promise.reject(err);
     }
@@ -120,16 +124,18 @@ function createSingleflightProbeCache({
         rawInFlight = null;
       }
     });
-    return promise;
+    return entry;
   }
 
-  function awaitWithTimeout(rawPromise) {
+  function awaitWithTimeout(entry) {
+    const rawPromise = entry.promise;
     if (effectiveTimeoutMs === null) {
       return rawPromise.then((outcome) => outcome.value);
     }
     let timer = null;
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => {
+        entry.controller?.abort();
         const err = new Error('probe_timeout');
         err.code = 'ETIMEDOUT';
         resolve(normalizeError(err));
@@ -146,6 +152,7 @@ function createSingleflightProbeCache({
   return {
     invalidate() {
       epoch += 1;
+      rawInFlight?.controller?.abort();
       cached = null;
       inFlight = null;
       rawInFlight = null;
@@ -163,8 +170,8 @@ function createSingleflightProbeCache({
       }
 
       const startEpoch = epoch;
-      const rawPromise = startOrReuseRawProbe(startEpoch);
-      const task = awaitWithTimeout(rawPromise)
+      const entry = startOrReuseRawProbe(startEpoch);
+      const task = awaitWithTimeout(entry)
         .then((value) => {
           if (epoch === startEpoch) {
             cached = { at: probeNow(), value };

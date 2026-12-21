@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isWithinRootWin, normalizeWinPath } from '../../src/shared/paths.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { resolveConfiguredAgyExe } from '../../src/ctl/workers.mjs';
 import {
   ALLOWED_REMOTE_CODES,
@@ -201,7 +202,7 @@ export function normalizeForPlatformCompare(p, platform = process.platform) {
 export function isDirectCliExecution(
   argv1,
   moduleUrl = LIVE_ENTRY_URL,
-  { platform = process.platform, realpathSync = fs.realpathSync } = {},
+  { platform = process.platform, realpathSync = realpathSafe } = {},
 ) {
   if (typeof argv1 !== 'string' || argv1.trim().length === 0 || typeof moduleUrl !== 'string' || moduleUrl.length === 0) {
     return false;

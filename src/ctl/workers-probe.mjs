@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { OVERSEER_VERSION } from '../shared/contract.mjs';
-import { pickNonEmptyString, redactSensitiveText } from '../shared/primitives.mjs';
+import { pickNonEmptyString, redactSensitiveText, truncateHeadTail } from '../shared/primitives.mjs';
 import {
   getDriverCapabilities,
   isValidGptWorkerEffort,
@@ -27,7 +27,7 @@ function sanitizeProbeErrorText(raw, maxLen = 240) {
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return 'unknown';
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  return truncateHeadTail(cleaned, maxLen);
 }
 
 export function resolveConfiguredAgyExe(env = process.env, fsImpl = fs) {

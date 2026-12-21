@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { OVERSEER_VERSION } from '../../src/shared/contract.mjs';
 import { isNetworkPath } from '../../src/shared/paths.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import {
   FORBIDDEN_BUNDLE_PATHS,
   LiveStageError,
@@ -513,7 +514,7 @@ export function verifyInstall({
     if (!st.isDirectory()) {
       throw new LiveStageError('INSTALLED_INVALID', '固定用户插件安装路径不是目录。', { artifact: 'plugin.json' });
     }
-    realInstalledDir = fsImpl.realpathSync(installedDirCandidate);
+    realInstalledDir = realpathSafe(installedDirCandidate, { fsImpl });
   } catch (err) {
     if (err instanceof LiveStageError) throw err;
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {

@@ -1098,3 +1098,18 @@ test('8. sidecar-logs 输出经 redactSensitiveText 脱敏并将用户主目录�
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('cmdPreflight 使用 resolveSpawnSpec 且 isDirectCliExecution/verifyInstall/probeInstalledMcp 复用 realpathSafe', async () => {
+  const liveSrc = fs.readFileSync(LIVE_SCRIPT_PATH, 'utf8');
+  assert.match(liveSrc, /resolveSpawnSpec\(agyPath,\s*\['--version'\]\)/);
+  assert.match(liveSrc, /windowsVerbatimArguments/);
+
+  // isDirectCliExecution 默认不注入 realpathSync 时正常工作
+  assert.equal(isDirectCliExecution(LIVE_SCRIPT_PATH, pathToFileURL(LIVE_SCRIPT_PATH).href), true);
+
+  // verifyInstall / probeInstalledMcp 当 realpathSync.native 抛 EPERM 时回落 realpathSync
+  const installSrc = fs.readFileSync(path.join(path.dirname(LIVE_SCRIPT_PATH), 'lib', 'plugin-install.mjs'), 'utf8');
+  const lsSrc = fs.readFileSync(path.join(path.dirname(LIVE_SCRIPT_PATH), 'lib', 'ls-and-mcp.mjs'), 'utf8');
+  assert.match(installSrc, /realpathSafe\(installedDirCandidate,\s*\{\s*fsImpl\s*\}\)/);
+  assert.match(lsSrc, /realpathSafe\(tmpBaseDir,\s*\{\s*fsImpl\s*\}\)/);
+});

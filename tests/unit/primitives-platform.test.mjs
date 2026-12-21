@@ -402,3 +402,29 @@ test('5. src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoD
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('truncateHeadTail 保留头部上下文与尾部诊断关键字且不超长度上限/不切半代理对', () => {
+  const { truncateHeadTail } = sharedPrimitives;
+  assert.equal(truncateHeadTail('short', 20), 'short');
+  const longErr = `[worktrees] 创建隔离 worktree 失败: ${'a/very/long/segment/'.repeat(20)}already exists (EPERM)`;
+  const truncated = truncateHeadTail(longErr, 120);
+  assert.ok(truncated.length <= 120);
+  assert.ok(truncated.startsWith('[worktrees] 创建隔离 worktree 失败:'));
+  assert.ok(truncated.includes('…'));
+  assert.ok(truncated.endsWith('already exists (EPERM)'));
+
+  const emoji = 'prefix-' + '😀'.repeat(30) + '-ENOENT';
+  const emojiCut = truncateHeadTail(emoji, 30);
+  assert.ok(emojiCut.length <= 30);
+  assert.ok(emojiCut.endsWith('-ENOENT'));
+  for (let i = 0; i < emojiCut.length; i += 1) {
+    const code = emojiCut.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = emojiCut.charCodeAt(i + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, '不应产生孤立高代理项');
+      i += 1;
+    } else {
+      assert.ok(!(code >= 0xdc00 && code <= 0xdfff), '不应产生孤立低代理项');
+    }
+  }
+});

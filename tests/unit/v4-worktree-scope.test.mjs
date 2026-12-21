@@ -764,3 +764,72 @@ test('8. Batch 6 (P1-7)：超长路径(>512)与首尾空格路径在 inspectChan
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('worktrees 回归：超长 stderr 中段 already exists 原文重试、尾部关键字保留与已拒绝退回直写前置', async (t) => {
+  if (!hasGit()) {
+    t.skip('当前环境未检测到 git');
+    return;
+  }
+  const gitExe = resolveGitExe();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-wt-err-'));
+  const baseTempDir = path.join(tmpDir, 'wt-base');
+  const runsDir = path.join(tmpDir, 'runs');
+  fs.mkdirSync(baseTempDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+
+  try {
+    const { repoDir } = initTempGitRepo(tmpDir, gitExe);
+    const addCalls = [];
+    const manager = createWorktreeManager({
+      baseTempDir,
+      runsDir,
+      execGit: async (args, cwd) => {
+        if (args[0] === 'worktree' && args[1] === 'add') {
+          addCalls.push(args[3]);
+          if (addCalls.length === 1) {
+            return {
+              exitCode: 128,
+              stdout: '',
+              stderr: `${'x'.repeat(220)} already exists ${'y'.repeat(220)} tail-reason-EPERM`,
+            };
+          }
+          return {
+            exitCode: 128,
+            stdout: '',
+            stderr: `fatal: ${'p'.repeat(300)} final-cause-ENOENT`,
+          };
+        }
+        const out = runGitSync(gitExe, cwd, args);
+        return { exitCode: 0, stdout: out, stderr: '' };
+      },
+    });
+
+    await assert.rejects(
+      () => manager.prepareWorktree({ projectRoot: repoDir, runId: 'retry-long-err' }),
+      (err) => {
+        assert.equal(addCalls.length, 2, '应基于未截断原始错误中的 already exists 重试一次');
+        assert.ok(err.message.endsWith('final-cause-ENOENT'), `应保留尾部原因词：${err.message}`);
+        return true;
+      },
+    );
+
+    // 基线缺失子目录：核心结论「已拒绝退回直写」置于超长路径之前（控制 cwd < 260 避开 Windows CreateProcess MAX_PATH）
+    const missingSub = path.join(repoDir, 'untracked-long-' + 'seg'.repeat(25));
+    const longPlannedPath = path.join(baseTempDir, 'wt-planned-' + 'p'.repeat(120));
+    fs.mkdirSync(missingSub, { recursive: true });
+    await assert.rejects(
+      () => manager.prepareWorktree({
+        projectRoot: repoDir,
+        cwd: missingSub,
+        runId: 'missing-sub-long',
+        plannedWorktreePath: longPlannedPath,
+      }),
+      (err) => {
+        assert.ok(err.message.startsWith('[worktrees] 已拒绝退回直写：'), err.message);
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

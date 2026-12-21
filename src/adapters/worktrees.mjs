@@ -24,6 +24,7 @@ import {
 import {
   MAX_FROZEN_ADDED_FILE_BYTES,
   redactSensitiveText,
+  truncateHeadTail,
 } from '../shared/primitives.mjs';
 import { resolveSpawnSpec } from '../platform/discovery.mjs';
 import { resolveGitExecutable, resolveRealExistingDir } from '../platform/workspace.mjs';
@@ -464,6 +465,9 @@ function inspectWorktreeMetadataLinks({ worktreePath, commonDir = null, commonId
       return { ok: false, reason: `admin_dir_${adminCheck.reason || adminCheck.status}` };
     }
     realAdminDir = adminCheck.path;
+    if (normalizeWinPath(path.win32.dirname(realAdminDir)).toLowerCase() !== expectedWorktreesParent.toLowerCase()) {
+      return { ok: false, reason: 'admin_outside_common_worktrees' };
+    }
     adminIdentity = adminCheck.identity;
   } else {
     const adminParentCandidate = normalizeWinPath(path.win32.dirname(adminCandidate));
@@ -547,15 +551,20 @@ function inspectWorktreeMetadataLinks({ worktreePath, commonDir = null, commonId
   };
 }
 
+const rawPrepareErrorText = new WeakMap();
+
 function sanitizeErrorMessage(raw, maxLen = 240) {
   const cleaned = redactSensitiveText(raw || '').replace(/\s+/g, ' ').trim();
   if (!cleaned) return 'worktree 准备失败';
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  return truncateHeadTail(cleaned, maxLen);
 }
 
-function failWorktreePrepare(message) {
+function failWorktreePrepare(message, rawDetail = null) {
   const err = new Error(sanitizeErrorMessage(message, 240));
   err.code = 'worktree_prepare_failed';
+  if (typeof rawDetail === 'string' && rawDetail.length > 0) {
+    rawPrepareErrorText.set(err, rawDetail);
+  }
   return err;
 }
 
@@ -1186,11 +1195,12 @@ export function createWorktreeManager({
     try {
       res = await runGit(args, cwd);
     } catch (err) {
-      throw failWorktreePrepare(`[worktrees] ${stageLabel}失败: ${err?.message || err}`);
+      const rawErr = String(err?.message || err);
+      throw failWorktreePrepare(`[worktrees] ${stageLabel}失败: ${rawErr}`, rawErr);
     }
     if (!res || res.exitCode !== 0) {
       const detail = (res?.stderr || res?.stdout || `exitCode=${res?.exitCode ?? 'unknown'}`).trim();
-      throw failWorktreePrepare(`[worktrees] ${stageLabel}失败: ${detail}`);
+      throw failWorktreePrepare(`[worktrees] ${stageLabel}失败: ${detail}`, detail);
     }
     return res;
   }
@@ -1271,7 +1281,7 @@ export function createWorktreeManager({
             ? normalizeWinPath(plannedWorktreePath.trim())
             : normalizeWinPath(path.win32.join(resolvedBaseDir, `wt-${runId}`));
         const subErr = failWorktreePrepare(
-          `[worktrees] 子目录 ${cwdRel} 在基线提交 ${commitRef.slice(0, 12)} 中不存在（计划工作树：${prePlanned}），已拒绝退回直写。`,
+          `[worktrees] 已拒绝退回直写：子目录 ${cwdRel} 在基线提交 ${commitRef.slice(0, 12)} 中不存在（计划工作树：${prePlanned}）。`,
         );
         subErr.plannedWorktreePath = prePlanned;
         subErr.baselineCommit = commitRef;
@@ -1359,7 +1369,8 @@ export function createWorktreeManager({
           return { worktreePath: candidatePath, childName: candidateName };
         } catch (err) {
           lastErr = err;
-          if (/already exists|already checked out|is already registered/i.test(String(err?.message || '')) && attempt < maxAttempts - 1) {
+          const retryCheckText = rawPrepareErrorText.get(err) ?? String(err?.message || '');
+          if (/already exists|already checked out|is already registered/i.test(retryCheckText) && attempt < maxAttempts - 1) {
             continue;
           }
           err.plannedWorktreePath = candidatePath;
@@ -1388,7 +1399,7 @@ export function createWorktreeManager({
       }
       if (!subExists) {
         const subErr = failWorktreePrepare(
-          `[worktrees] 子目录 ${cwdRel} 在基线提交 ${commitRef.slice(0, 12)} 中不存在（计划工作树：${worktreePath}），已拒绝退回直写。`,
+          `[worktrees] 已拒绝退回直写：子目录 ${cwdRel} 在基线提交 ${commitRef.slice(0, 12)} 中不存在（计划工作树：${worktreePath}）。`,
         );
         subErr.plannedWorktreePath = worktreePath;
         subErr.baselineCommit = commitRef;

@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { OVERSEER_VERSION, TOOL_DEFS } from '../../src/shared/contract.mjs';
 import { isNetworkPath } from '../../src/shared/paths.mjs';
+import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import {
   DEFAULT_MCP_SERVER,
   EXPECTED_MCP_TOOLS,
@@ -372,7 +373,7 @@ export async function probeInstalledMcp({
 
   let realTmpBase;
   try {
-    realTmpBase = fsImpl.realpathSync(tmpBaseDir);
+    realTmpBase = realpathSafe(tmpBaseDir, { fsImpl });
   } catch (err) {
     throw new LiveStageError('MCP_PROBE_FAILED', '无法解析探针临时目录真实路径。', {
       errno: sanitizeErrno(err?.code),

@@ -12,7 +12,14 @@ import { createCodexGpt } from '../../src/adapters/codex-gpt.mjs';
 import { createWorktreeManager, resolveGitExe } from '../../src/adapters/worktrees.mjs';
 import { probeCodexExe } from '../../src/platform/codex-exe.mjs';
 import { buildCodexEnv, connectCodexStdio, rejectHeadlessServerRequest } from '../../src/platform/codex-stdio.mjs';
-import { discoverExecutableSync, isRunnableCandidateSync, resolveSpawnSpec } from '../../src/platform/discovery.mjs';
+import {
+  discoverExecutableAsync,
+  discoverExecutableSync,
+  isProtectedWindowsAppsPath,
+  isRunnableCandidateAsync,
+  isRunnableCandidateSync,
+  resolveSpawnSpec,
+} from '../../src/platform/discovery.mjs';
 import { buildWorkerEnv } from '../../src/platform/fs-security.mjs';
 import {
   DEFAULT_CLEANUP_BUDGET_MS,
@@ -892,4 +899,329 @@ test('12. 盲审回归 P0-3 & P1-3：Codex 显式目标投递前 thread/read 报
   assert.equal(seenWarnings[0].detail?.method, 'item/fileChange/requestApproval');
   assert.equal(seenWarnings[0].detail?.params?.threadId, 'thr-fallback');
   await conn.close();
+});
+
+test('13. discovery 共享层 MSIX WindowsApps 过滤（explicit/extra/PATH/where/realpath）与 async 预算终止挂起 where.exe', async () => {
+  const aliasExe = 'C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps\\tool.exe';
+  const protectedPaths = [
+    'C:\\Program Files\\WindowsApps\\Demo.Pkg_1.0_x64__abc\\tool.exe',
+    '\\\\?\\C:\\Program Files\\WindowsApps\\Demo.Pkg_1.0_x64__abc\\tool.exe',
+    'C:\\Program Files (x86)\\WindowsApps\\Demo.Pkg_1.0_x86__abc\\tool.exe',
+    'D:\\WindowsApps\\Demo.Pkg_1.0_x64__abc\\tool.exe',
+  ];
+  for (const p of protectedPaths) {
+    assert.equal(isProtectedWindowsAppsPath(p, 'win32'), true, p);
+  }
+  assert.equal(isProtectedWindowsAppsPath(aliasExe, 'win32'), false);
+  assert.equal(isProtectedWindowsAppsPath(protectedPaths[0], 'linux'), false);
+
+  const junctionExe = 'C:\\Tools\\junction\\tool.exe';
+  const goodExe = 'C:\\Tools\\safe\\tool.exe';
+  const whereExe = 'C:\\Windows\\System32\\where.exe';
+  const norm = (p) => path.win32.normalize(p).toLowerCase();
+  const files = new Set([protectedPaths[0], junctionExe, goodExe, whereExe].map(norm));
+  const aliasSet = new Set([norm(aliasExe)]);
+  const realMap = new Map([
+    [norm(junctionExe), '\\\\?\\C:\\Program Files\\WindowsApps\\Demo.Pkg_1.0_x64__abc\\tool.exe'],
+    [norm(goodExe), goodExe],
+  ]);
+
+  const fakeFs = {
+    statSync(p) {
+      const k = norm(p);
+      if (aliasSet.has(k)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      if (files.has(k)) return { isFile: () => true, isDirectory: () => false };
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    lstatSync(p) {
+      const k = norm(p);
+      if (aliasSet.has(k)) return { isFile: () => false, isDirectory: () => false };
+      return fakeFs.statSync(p);
+    },
+    realpathSync: Object.assign(
+      (p) => {
+        const k = norm(p);
+        if (aliasSet.has(k)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return realMap.get(k) ?? p;
+      },
+      {
+        native(p) {
+          const k = norm(p);
+          if (aliasSet.has(k)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+          if (k === norm(goodExe)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+          return realMap.get(k) ?? p;
+        },
+      },
+    ),
+    realpath: {
+      native(p, cb) {
+        const k = norm(p);
+        if (aliasSet.has(k)) return queueMicrotask(() => cb(Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+        if (k === norm(goodExe)) return queueMicrotask(() => cb(Object.assign(new Error('EPERM'), { code: 'EPERM' })));
+        queueMicrotask(() => cb(null, realMap.get(k) ?? p));
+      },
+    },
+    promises: {
+      stat: async (p) => fakeFs.statSync(p),
+      lstat: async (p) => fakeFs.lstatSync(p),
+      realpath: async (p) => {
+        const k = norm(p);
+        if (aliasSet.has(k)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return realMap.get(k) ?? p;
+      },
+    },
+  };
+
+  assert.equal(isRunnableCandidateSync(protectedPaths[0], { fsImpl: fakeFs, platform: 'win32' }), false);
+  assert.equal(isRunnableCandidateSync(junctionExe, { fsImpl: fakeFs, platform: 'win32' }), false);
+  assert.equal(isRunnableCandidateSync(aliasExe, { fsImpl: fakeFs, platform: 'win32' }), true);
+  assert.equal(isRunnableCandidateSync(goodExe, { fsImpl: fakeFs, platform: 'win32' }), true);
+  assert.equal(await isRunnableCandidateAsync(junctionExe, { fsImpl: fakeFs, platform: 'win32' }), false);
+  assert.equal(await isRunnableCandidateAsync(aliasExe, { fsImpl: fakeFs, platform: 'win32' }), true);
+  assert.equal(await isRunnableCandidateAsync(goodExe, { fsImpl: fakeFs, platform: 'win32' }), true);
+
+  // explicit / extra / PATH / where 全路径跳过受保护路径，命中安全候选
+  const syncHit = discoverExecutableSync({
+    names: ['tool'],
+    explicitPath: protectedPaths[0],
+    extraCandidates: [junctionExe],
+    env: { PATH: path.win32.dirname(protectedPaths[0]), SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    spawnSyncFn: () => ({ status: 0, stdout: `${protectedPaths[0]}\r\n${junctionExe}\r\n${goodExe}\r\n` }),
+  });
+  assert.equal(syncHit, goodExe);
+
+  const asyncHit = await discoverExecutableAsync({
+    names: ['tool'],
+    explicitPath: junctionExe,
+    extraCandidates: [protectedPaths[0]],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    execFileFn: (_exe, _args, _opts, cb) => {
+      queueMicrotask(() => cb(null, `${protectedPaths[0]}\r\n${aliasExe}\r\n`));
+      return { kill() {} };
+    },
+  });
+  assert.equal(asyncHit, aliasExe);
+
+  // totalTimeoutMs 耗尽及时终止挂起 where.exe 子进程
+  let killCalls = 0;
+  const startedAt = Date.now();
+  const timedOutHit = await discoverExecutableAsync({
+    names: ['missing-tool'],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    totalTimeoutMs: 60,
+    execFileFn: () => ({
+      kill() {
+        killCalls += 1;
+        return true;
+      },
+    }),
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(timedOutHit, null);
+  assert.equal(killCalls, 1, '预算耗尽应立即终止 where.exe 子进程');
+  assert.ok(elapsed < 2_000, `超时退出过慢：${elapsed}ms`);
+
+  // AbortSignal 立即中止挂起 where.exe 子进程
+  let abortKills = 0;
+  const ac = new AbortController();
+  const abortTask = discoverExecutableAsync({
+    names: ['missing-tool'],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    signal: ac.signal,
+    execFileFn: () => {
+      queueMicrotask(() => ac.abort());
+      return {
+        kill() {
+          abortKills += 1;
+          return true;
+        },
+      };
+    },
+  });
+  assert.equal(await abortTask, null);
+  assert.equal(abortKills, 1);
+
+  // Node 22 行为仿真：realpath.native / promises.realpath / realpathSync.native 全报 EACCES，仅普通异步 fs.realpath 能解开 Junction
+  let promiseRealpathCalls = 0;
+  let callbackRealpathCalls = 0;
+  const node22Fs = {
+    statSync: fakeFs.statSync,
+    lstatSync: fakeFs.lstatSync,
+    realpathSync: Object.assign(
+      (p) => {
+        const k = norm(p);
+        if (aliasSet.has(k)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return realMap.get(k) ?? p;
+      },
+      {
+        native() {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        },
+      },
+    ),
+    realpath: Object.assign(
+      (p, cb) => {
+        callbackRealpathCalls += 1;
+        const k = norm(p);
+        if (aliasSet.has(k)) return queueMicrotask(() => cb(Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+        queueMicrotask(() => cb(null, realMap.get(k) ?? p));
+      },
+      {
+        native(_p, cb) {
+          queueMicrotask(() => cb(Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+        },
+      },
+    ),
+    promises: {
+      stat: async (p) => fakeFs.statSync(p),
+      lstat: async (p) => fakeFs.lstatSync(p),
+      realpath: async () => {
+        promiseRealpathCalls += 1;
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      },
+    },
+  };
+  assert.equal(await isRunnableCandidateAsync(junctionExe, { fsImpl: node22Fs, platform: 'win32' }), false);
+  assert.equal(promiseRealpathCalls, 0, '存在 realpath.native 时不应重复调用同源 promises.realpath');
+  assert.ok(callbackRealpathCalls >= 1, 'native realpath 报 EACCES 后应回落普通异步 fs.realpath');
+  assert.equal(await isRunnableCandidateAsync(aliasExe, { fsImpl: node22Fs, platform: 'win32' }), true);
+  assert.equal(
+    await discoverExecutableAsync({
+      names: ['tool'],
+      explicitPath: junctionExe,
+      extraCandidates: [goodExe],
+      env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+      fsImpl: node22Fs,
+      platform: 'win32',
+    }),
+    goodExe,
+  );
+
+  // 普通异步 fs.realpath 挂起仍受 totalTimeoutMs 预算约束
+  let hangRealpathStop = null;
+  const hangRealpathFs = {
+    promises: {
+      stat: async () => ({ isFile: () => true, isDirectory: () => false }),
+      lstat: async () => ({ isFile: () => true, isDirectory: () => false }),
+    },
+    realpath: Object.assign(
+      () => {},
+      {
+        native(_p, cb) {
+          queueMicrotask(() => cb(Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+        },
+      },
+    ),
+  };
+  const hangRealpathStart = Date.now();
+  assert.equal(
+    await isRunnableCandidateAsync(junctionExe, {
+      fsImpl: hangRealpathFs,
+      platform: 'win32',
+      timeoutMs: 30,
+      onTimeout: (info) => { hangRealpathStop = info; },
+    }),
+    false,
+  );
+  assert.equal(hangRealpathStop?.timedOut, true);
+  assert.ok(Date.now() - hangRealpathStart < 500);
+
+  // 慢 stat / lstat / access 均严格受预算与 AbortSignal 约束（不退化为无界等待或 Infinity 溢出）
+  const slowStatFs = {
+    promises: {
+      stat: () => new Promise((resolve) => setTimeout(() => resolve({ isFile: () => true }), 250)),
+      lstat: () => new Promise((resolve) => setTimeout(() => resolve({ isFile: () => true }), 250)),
+      access: () => new Promise((resolve) => setTimeout(resolve, 250)),
+      realpath: async (p) => p,
+    },
+  };
+  let statStop = null;
+  const slowStatStart = Date.now();
+  const slowStatHit = await discoverExecutableAsync({
+    names: ['tool'],
+    extraCandidates: [goodExe],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: slowStatFs,
+    platform: 'win32',
+    totalTimeoutMs: 25,
+    onTimeout: (info) => { statStop = info; },
+  });
+  const slowStatElapsed = Date.now() - slowStatStart;
+  assert.equal(slowStatHit, null);
+  assert.deepEqual(statStop, { timedOut: true, aborted: false });
+  assert.ok(slowStatElapsed < 150, `慢 stat 未按预算及时返回：${slowStatElapsed}ms`);
+
+  // 仅传 AbortSignal 不传 totalTimeoutMs 时不应因 Infinity 误触发 1ms 超时
+  const quickLinuxFs = {
+    promises: {
+      stat: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { isFile: () => true };
+      },
+      access: async () => {},
+    },
+  };
+  let signalOnlyStop = null;
+  const sigOnlyAc = new AbortController();
+  const sigOnlyHit = await isRunnableCandidateAsync('/usr/local/bin/tool', {
+    fsImpl: quickLinuxFs,
+    platform: 'linux',
+    signal: sigOnlyAc.signal,
+    onTimeout: (info) => { signalOnlyStop = info; },
+  });
+  assert.equal(sigOnlyHit, true);
+  assert.equal(signalOnlyStop, null);
+
+  // where.exe 正常未命中（exit 1）不触发 onTimeout；超时与外部中止准确区分
+  let missStop = null;
+  const missHit = await discoverExecutableAsync({
+    names: ['missing-tool'],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    totalTimeoutMs: 500,
+    onTimeout: (info) => { missStop = info; },
+    execFileFn: (_exe, _args, _opts, cb) => {
+      queueMicrotask(() => cb(Object.assign(new Error('not found'), { code: 1 }), ''));
+      return { kill() {} };
+    },
+  });
+  assert.equal(missHit, null);
+  assert.equal(missStop, null);
+
+  let timeoutStop = null;
+  await discoverExecutableAsync({
+    names: ['missing-tool'],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    totalTimeoutMs: 30,
+    onTimeout: (info) => { timeoutStop = info; },
+    execFileFn: () => ({ kill() { return true; } }),
+  });
+  assert.deepEqual(timeoutStop, { timedOut: true, aborted: false });
+
+  let abortStop = null;
+  const abortOnlyAc = new AbortController();
+  await discoverExecutableAsync({
+    names: ['missing-tool'],
+    env: { PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    fsImpl: fakeFs,
+    platform: 'win32',
+    signal: abortOnlyAc.signal,
+    onTimeout: (info) => { abortStop = info; },
+    execFileFn: () => {
+      queueMicrotask(() => abortOnlyAc.abort());
+      return { kill() { return true; } };
+    },
+  });
+  assert.deepEqual(abortStop, { timedOut: false, aborted: true });
 });

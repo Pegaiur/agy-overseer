@@ -8,7 +8,7 @@ import {
   extractTextPreview,
 } from '../shared/contract.mjs';
 import { normalizeWinPath } from '../shared/paths.mjs';
-import { redactSensitiveText } from '../shared/primitives.mjs';
+import { redactSensitiveText, truncateHeadTail } from '../shared/primitives.mjs';
 import { makeStopEvidence } from '../platform/process-tree.mjs';
 import {
   attachAcpLineReader,
@@ -27,7 +27,7 @@ import { resolveUnifiedContext } from './source-context.mjs';
 export function sanitizeShortText(raw, maxLen = 240) {
   const cleaned = redactSensitiveText(raw || '').replace(/\s+/g, ' ').trim();
   if (!cleaned) return '';
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  return truncateHeadTail(cleaned, maxLen);
 }
 
 export function sanitizeErrorCode(raw, fallback = 'acp_start_failed') {
@@ -630,7 +630,7 @@ export async function runAcpFinalizeAndStop({
         ...(safeMsg
           ? {
               message: safeMsg,
-              ...(preStartMessageInActivity ? { activityText: safeMsg.slice(0, 120) } : {}),
+              ...(preStartMessageInActivity ? { activityText: truncateHeadTail(safeMsg, 120) } : {}),
             }
           : (preStartMessageInActivity ? { activityText: `执行已阻断（${blockedReason}）` } : {})),
         binding: buildBaseBinding(),
@@ -645,7 +645,7 @@ export async function runAcpFinalizeAndStop({
         ...(safeMsg
           ? {
               message: safeMsg,
-              ...(preStartMessageInActivity ? { activityText: safeMsg.slice(0, 120) } : {}),
+              ...(preStartMessageInActivity ? { activityText: truncateHeadTail(safeMsg, 120) } : {}),
             }
           : {}),
         binding: buildBaseBinding(),

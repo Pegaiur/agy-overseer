@@ -273,6 +273,23 @@ test('3b. createHermesProbeCache 有界超时：单飞合并、超时诚实报�
   const freshRes = await freshAfterInv;
   assert.equal(freshRes.hermesAvailable, true);
   assert.equal(calls, 3);
+
+  // 5) 下传 totalTimeoutMs 与 signal，并在超时时触发 abort
+  let receivedTimeout = null;
+  let receivedSignal = null;
+  const abortCache = createHermesProbeCache({
+    now: () => now,
+    probeTimeoutMs: 40,
+    probeHermes: (opts) => {
+      receivedTimeout = opts.totalTimeoutMs;
+      receivedSignal = opts.signal;
+      return new Promise(() => {});
+    },
+  });
+  const abortRes = await abortCache.probe();
+  assert.equal(abortRes.hermesReason, 'ETIMEDOUT');
+  assert.equal(receivedTimeout, 40);
+  assert.equal(receivedSignal?.aborted, true);
 });
 
 test('4. ctl/doctor：探测 overseer-v4.sqlite、hermes 缺失披露、v4 健康与旧代 v3 识别', async () => {

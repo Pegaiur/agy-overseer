@@ -1849,3 +1849,116 @@ test('11. 回归 H4：Hermes edit_approval_policy 与 reasoning_effort 五场景
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('hermes-exe：大小写不敏感读取 APPDATA/HOME 并下传 totalTimeoutMs/signal 中止 where.exe', async () => {
+  const { buildHermesExtraCandidates } = await import('../../src/platform/hermes-exe.mjs');
+  const winCands = buildHermesExtraCandidates({ appdata: 'D:\\RoamingDemo', userprofile: 'D:\\UserDemo' }, { platform: 'win32' });
+  assert.ok(winCands.some((p) => p.toLowerCase() === 'd:\\roamingdemo\\npm\\hermes.cmd'));
+
+  const posixCands = buildHermesExtraCandidates({ home: '/opt/demo-home' }, { platform: 'linux' });
+  assert.ok(posixCands.includes(path.join('/opt/demo-home', '.hermes', 'bin', 'hermes')));
+  assert.ok(posixCands.includes(path.join('/opt/demo-home', '.local', 'bin', 'hermes')));
+
+  let killed = 0;
+  const fakeWinFs = {
+    promises: {
+      stat: async (p) => {
+        if (String(p).toLowerCase().endsWith('\\system32\\where.exe')) {
+          return { isFile: () => true, isDirectory: () => false };
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      lstat: async (p) => fakeWinFs.promises.stat(p),
+      realpath: async (p) => p,
+    },
+  };
+  const res = await probeHermesExe({
+    env: { PATH: '', USERPROFILE: '', LOCALAPPDATA: '', SYSTEMROOT: 'C:\\Windows' },
+    platform: 'win32',
+    fsImpl: fakeWinFs,
+    totalTimeoutMs: 50,
+    execFileFn: () => ({
+      kill() {
+        killed += 1;
+        return true;
+      },
+    }),
+  });
+  assert.deepEqual(res, {
+    available: false,
+    exe: null,
+    reason: 'ETIMEDOUT',
+    warnings: ['hermes_probe_failed'],
+  });
+  assert.equal(killed, 1);
+
+  // 正常未命中（exit 1）仍返回 executable_not_found / hermes_not_installed
+  const missRes = await probeHermesExe({
+    env: { PATH: '', USERPROFILE: '', LOCALAPPDATA: '', SYSTEMROOT: 'C:\\Windows' },
+    platform: 'win32',
+    fsImpl: fakeWinFs,
+    totalTimeoutMs: 500,
+    execFileFn: (_exe, _args, _opts, cb) => {
+      queueMicrotask(() => cb(Object.assign(new Error('not found'), { code: 1 }), ''));
+      return { kill() {} };
+    },
+  });
+  assert.deepEqual(missRes, {
+    available: false,
+    exe: null,
+    reason: 'executable_not_found',
+    warnings: ['hermes_not_installed'],
+  });
+
+  // 慢 stat 遇到 25ms 预算时及时返回 ETIMEDOUT，不等待 250ms 也不误报未安装
+  const slowStatFs = {
+    promises: {
+      stat: () => new Promise((resolve) => setTimeout(() => resolve({ isFile: () => true }), 250)),
+      lstat: () => new Promise((resolve) => setTimeout(() => resolve({ isFile: () => true }), 250)),
+      realpath: async (p) => p,
+    },
+  };
+  const slowStart = Date.now();
+  const slowStatRes = await probeHermesExe({
+    env: { PATH: 'C:\\SlowBin', USERPROFILE: '', LOCALAPPDATA: '', SYSTEMROOT: 'C:\\Windows' },
+    platform: 'win32',
+    fsImpl: slowStatFs,
+    totalTimeoutMs: 25,
+  });
+  const slowElapsed = Date.now() - slowStart;
+  assert.deepEqual(slowStatRes, {
+    available: false,
+    exe: null,
+    reason: 'ETIMEDOUT',
+    warnings: ['hermes_probe_failed'],
+  });
+  assert.ok(slowElapsed < 150, `probeHermesExe 慢 stat 超出预算：${slowElapsed}ms`);
+
+  // 经真实 createHermesProbeCache 反复注入挂起 where.exe：绝不把超时误判为 executable_not_found
+  const { createHermesProbeCache } = await import('../../src/sidecar/workers.mjs');
+  for (let i = 0; i < 12; i += 1) {
+    let runKills = 0;
+    const cache = createHermesProbeCache({
+      env: { PATH: '', USERPROFILE: '', LOCALAPPDATA: '', SYSTEMROOT: 'C:\\Windows' },
+      probeTimeoutMs: 20,
+      probeHermes: (opts) => probeHermesExe({
+        ...opts,
+        platform: 'win32',
+        fsImpl: fakeWinFs,
+        execFileFn: () => ({
+          kill() {
+            runKills += 1;
+            return true;
+          },
+        }),
+      }),
+    });
+    const cachedRes = await cache.probe();
+    assert.deepEqual(cachedRes, {
+      hermesAvailable: false,
+      hermesReason: 'ETIMEDOUT',
+      hermesWarnings: ['hermes_probe_failed'],
+    });
+    assert.equal(runKills, 1);
+  }
+});

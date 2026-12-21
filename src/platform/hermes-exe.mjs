@@ -11,6 +11,7 @@ import { decodeWorkspaceInputPath } from '../shared/workspace.mjs';
 import {
   discoverExecutableAsync,
   discoverExecutableSync,
+  readEnvValueCaseInsensitive,
   resolveLocalAppDataDir,
   resolveUserProfileDir,
 } from './discovery.mjs';
@@ -18,6 +19,7 @@ import { buildWorkerEnv } from './fs-security.mjs';
 
 export const HERMES_NOT_FOUND_REASON = 'executable_not_found';
 export const HERMES_NOT_INSTALLED_WARNING = 'hermes_not_installed';
+export const HERMES_PROBE_FAILED_WARNING = 'hermes_probe_failed';
 
 /**
  * 构造常见包管理器与安装目录下的 hermes 候选路径（绝不读取或复制 ~/.hermes 凭据）。
@@ -35,9 +37,8 @@ export function buildHermesExtraCandidates(env = process.env, { platform = proce
     const userProfile = resolveUserProfileDir(safeEnv, {
       fallbackToHomedir: safeEnv === process.env,
     });
-    const appData = typeof safeEnv.APPDATA === 'string' && safeEnv.APPDATA.trim()
-      ? safeEnv.APPDATA.trim()
-      : (userProfile ? pathJoin(userProfile, 'AppData', 'Roaming') : '');
+    const appData = readEnvValueCaseInsensitive(safeEnv, 'APPDATA')
+      || (userProfile ? pathJoin(userProfile, 'AppData', 'Roaming') : '');
     if (localAppData) {
       candidates.push(
         pathJoin(localAppData, 'hermes', 'hermes.exe'),
@@ -55,7 +56,7 @@ export function buildHermesExtraCandidates(env = process.env, { platform = proce
       );
     }
   } else {
-    const home = (typeof safeEnv.HOME === 'string' && safeEnv.HOME.trim()) || os.homedir();
+    const home = readEnvValueCaseInsensitive(safeEnv, 'HOME') || os.homedir();
     if (home) {
       candidates.push(
         pathJoin(home, '.hermes', 'bin', 'hermes'),
@@ -99,6 +100,9 @@ export async function resolveHermesExe({
   execFileFn = defaultExecFile,
   platform = process.platform,
   explicitPath = null,
+  totalTimeoutMs = null,
+  signal = null,
+  onTimeout = null,
 } = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   const exe = await discoverExecutableAsync({
@@ -111,16 +115,37 @@ export async function resolveHermesExe({
     spawnSyncFn,
     execFileFn,
     platform,
+    totalTimeoutMs,
+    signal,
+    onTimeout,
   });
   return exe || null;
 }
 
 /**
- * 异步探测 hermes CLI 可用性；未安装时诚实返回 { available: false, reason: 'executable_not_found', warnings: ['hermes_not_installed'] }。
+ * 异步探测 hermes CLI 可用性；预算耗尽/中止与未安装严格区分，绝不将超时误报为未安装。
  */
 export async function probeHermesExe(opts = {}) {
-  const exe = await resolveHermesExe(opts);
+  let timedOut = false;
+  let aborted = false;
+  const callerOnTimeout = typeof opts?.onTimeout === 'function' ? opts.onTimeout : null;
+  const exe = await resolveHermesExe({
+    ...opts,
+    onTimeout: (info) => {
+      if (info?.aborted) aborted = true;
+      else timedOut = true;
+      callerOnTimeout?.(info);
+    },
+  });
   if (!exe) {
+    if (timedOut || aborted) {
+      return {
+        available: false,
+        exe: null,
+        reason: timedOut ? 'ETIMEDOUT' : 'ABORTED',
+        warnings: [HERMES_PROBE_FAILED_WARNING],
+      };
+    }
     return {
       available: false,
       exe: null,

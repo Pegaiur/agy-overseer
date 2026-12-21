@@ -159,6 +159,35 @@ export function isHighSurrogate(codeUnit) {
 }
 
 /**
+ * 头尾保留截断：超长时保留头部上下文、省略号 `…` 与尾端关键原因词，总长度不超过 maxLen。
+ */
+export function truncateHeadTail(text, maxLen = 240) {
+  const str = String(text ?? '');
+  if (maxLen <= 0) return '';
+  if (str.length <= maxLen) return str;
+  if (maxLen === 1) return '…';
+  const bodyBudget = maxLen - 1;
+  // 约保留 60% 头部上下文 + 40%（最多 96 字符）尾部关键诊断词（如 already exists / EPERM / ENOENT）
+  let tailLen = Math.max(1, Math.min(Math.floor(bodyBudget * 0.4), 96));
+  let headLen = bodyBudget - tailLen;
+  if (headLen < 1) {
+    headLen = 1;
+    tailLen = bodyBudget - 1;
+  }
+  if (headLen > 0 && isHighSurrogate(str.charCodeAt(headLen - 1))) {
+    headLen -= 1;
+    tailLen += 1;
+  }
+  const tailStart = str.length - tailLen;
+  if (tailStart > 0 && isHighSurrogate(str.charCodeAt(tailStart - 1))) {
+    tailLen -= 1;
+  }
+  return tailLen > 0
+    ? `${str.slice(0, headLen)}…${str.slice(str.length - tailLen)}`
+    : `${str.slice(0, headLen)}…`;
+}
+
+/**
  * 从候选值列表中按顺序返回首个非空（trim 后长度 > 0）字符串；否则返回 null。
  */
 export function pickNonEmptyString(...values) {

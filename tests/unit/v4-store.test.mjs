@@ -2473,7 +2473,7 @@ test('15. Batch 5：30 Case + 30 Run 零 N+1/零重复预编译、LEFT JOIN 列�
     assert.deepEqual(afterUnknown.returnHolds, { [String(p3.id)]: 1 });
 
     // 6) 子域单向无环依赖守卫
-    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
     const wsSrc = fs.readFileSync(path.join(repoRoot, 'src/store/cases-workspaces.mjs'), 'utf8');
     const qSrc = fs.readFileSync(path.join(repoRoot, 'src/store/cases-queries.mjs'), 'utf8');
     assert.equal(/from '\.\/(?:cases|cases-queries|posts|visibility)\.mjs'/.test(wsSrc), false);

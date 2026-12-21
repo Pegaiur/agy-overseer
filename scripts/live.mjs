@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redactSensitiveText } from '../src/shared/primitives.mjs';
+import { resolveSpawnSpec } from '../src/platform/discovery.mjs';
 import {
   DEFAULT_MCP_SERVER,
   EXIT_CODES,
@@ -84,11 +85,13 @@ async function cmdLsPlugins() {
 
 async function cmdPreflight() {
   const agyPath = getAgyExePath();
-  const agyVer = agyPath
-    ? spawnSync(agyPath, ['--version'], {
+  const agySpec = agyPath ? resolveSpawnSpec(agyPath, ['--version']) : null;
+  const agyVer = agySpec
+    ? spawnSync(agySpec.exe, agySpec.args, {
       encoding: 'utf8',
       timeout: 15_000,
       windowsHide: true,
+      ...(agySpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     })
     : null;
   const pluginsRoot = getPluginsDir();
