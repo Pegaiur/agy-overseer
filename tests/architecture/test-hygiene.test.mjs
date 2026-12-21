@@ -9,12 +9,9 @@ import { extractModuleSpecifiers, stripComments } from '../support/source-scan.m
 const LEGACY_UNIT_HEAVY_IMPORTS = new Set([
   'tests/unit/live-script.test.mjs',
   'tests/unit/mcp-server.test.mjs',
-  'tests/unit/process-tree.test.mjs',
 ]);
 
-const LEGACY_PREFIXED_FILES = new Set([
-  'tests/unit/v4-drivers.test.mjs',
-]);
+const LEGACY_PREFIXED_FILES = new Set([]);
 
 const LEGACY_OVERSIZED_FILES = new Set([
   'tests/unit/codex-exe.test.mjs',
@@ -22,12 +19,9 @@ const LEGACY_OVERSIZED_FILES = new Set([
   'tests/unit/sidecar-ipc.test.mjs',
   'tests/unit/workers-config.test.mjs',
   'tests/unit/live-script.test.mjs',
-  'tests/unit/process-tree.test.mjs',
   'tests/unit/ui-board.test.mjs',
   'tests/unit/source-context.test.mjs',
-  'tests/unit/v4-drivers.test.mjs',
   'tests/unit/mcp-server.test.mjs',
-  'tests/unit/agy-acp.test.mjs',
   'tests/unit/codex-gpt.test.mjs',
   'tests/integration/wait-orchestrator.test.mjs',
   'tests/integration/sidecar-service.test.mjs',
