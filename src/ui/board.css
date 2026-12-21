@@ -263,6 +263,7 @@ html, body {
 .ov-badge--info { background: var(--ov-info-bg); color: var(--ov-info-text); border-color: transparent; }
 .ov-badge--warn { background: var(--ov-warning-bg); color: var(--ov-warning-text); border-color: transparent; }
 .ov-badge--danger { background: var(--ov-danger-bg); color: var(--ov-danger-text); border-color: transparent; }
+.ov-badge--neutral { background: var(--ov-surface-muted); color: var(--ov-text-muted); border-color: var(--ov-border); }
 
 /* Worker 身份徽章（所有宽度均允许自然断行，按 GPT / ACP / 损坏态区分样式） */
 .ov-worker-badge {
@@ -1096,6 +1097,22 @@ html, body {
   min-width: 0;
 }
 
+.ov-case-item--exit-converged {
+  border-left-color: var(--ov-success-text);
+}
+
+.ov-case-item--exit-needs-ruling {
+  border-left-color: var(--ov-warning-text);
+}
+
+.ov-case-item--exit-fault {
+  border-left-color: var(--ov-danger-text);
+}
+
+.ov-case-item--exit-interrupted {
+  border-left-color: var(--ov-border);
+}
+
 .ov-case-waiting {
   padding: 10px;
   border: 1px solid var(--ov-border);
@@ -1103,6 +1120,52 @@ html, body {
   border-radius: 6px;
   background: var(--ov-surface-muted);
   gap: 8px;
+}
+
+.ov-case-waiting--converged {
+  border-left-color: var(--ov-success-text);
+}
+
+.ov-case-waiting--needs-ruling {
+  border-left-color: var(--ov-warning-text);
+}
+
+.ov-case-waiting--fault {
+  border-left-color: var(--ov-danger-text);
+}
+
+.ov-case-waiting--interrupted {
+  border-left-color: var(--ov-border);
+}
+
+.ov-exit-badge {
+  white-space: nowrap;
+}
+
+.ov-exit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.ov-exit-action-badge {
+  background: var(--ov-surface);
+  color: var(--ov-text);
+  border-color: var(--ov-border);
+}
+
+.ov-exit-unresolved {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--ov-danger-bg);
+  color: var(--ov-danger-text);
+  font-size: 12px;
+  font-weight: 500;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .ov-case-occupancy {

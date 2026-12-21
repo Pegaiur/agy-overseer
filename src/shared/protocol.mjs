@@ -8,12 +8,14 @@ import {
   PROTOCOL_STAGES,
   REVIEW_OUTCOMES,
   SALON_END_MODES,
+  SUGGESTED_ACTIONS,
   isExitClass,
   isPlainObject,
   isProtocolStage,
   isReviewOutcome,
   isReworkOutcome,
   isSalonEndMode,
+  isSuggestedAction,
 } from './primitives.mjs';
 import {
   CONTROL_CHAR_RE,
@@ -28,14 +30,7 @@ import {
 
 export const PROTOCOL_VERSION = 1;
 
-export const SUGGESTED_ACTIONS = Object.freeze([
-  'close',
-  'resume',
-  'resume:rework',
-  'resume:review',
-  'resume:publish',
-  'release',
-]);
+export { SUGGESTED_ACTIONS };
 
 export const TURN_CONTEXT_VIAS = Object.freeze([
   'ask_reply',
@@ -49,7 +44,6 @@ export const REVIEW_BASIS_KINDS = Object.freeze([
   'unavailable',
 ]);
 
-const SUGGESTED_ACTION_SET = new Set(SUGGESTED_ACTIONS);
 const MAX_SUGGESTED_ACTIONS = 3;
 const MAX_EXIT_REASON_LEN = 128;
 
@@ -144,7 +138,9 @@ const LEGACY_FAULT_REASONS = Object.freeze(new Set([
 ]));
 
 const LEGACY_CONVERGED_REASONS = Object.freeze(new Set([
+  'consult_gathered',
   'consult_completed',
+  'salon_converged',
   'salon_completed',
   'single_completed',
   'review_approved',
@@ -327,7 +323,7 @@ function finalizeSuggestedActions(candidates) {
   const out = [];
   const seen = new Set();
   for (const action of candidates) {
-    if (typeof action !== 'string' || !SUGGESTED_ACTION_SET.has(action) || seen.has(action)) {
+    if (!isSuggestedAction(action) || seen.has(action)) {
       continue;
     }
     seen.add(action);
@@ -1765,6 +1761,168 @@ export function evaluateReworkSettlement({
     implicitOutcome: declaredOutcome !== 'changed',
     exitFact: null,
   });
+}
+
+/**
+ * 边界白名单清洗 blockingBlind 实时阻断摘要（仅保留 blocked / state / solicitPostId）。
+ */
+export function sanitizeBlockingBlind(raw) {
+  if (!isPlainObject(raw)) return null;
+  const state =
+    raw.state === 'in_flight' || raw.state === 'ready_to_publish' || raw.state === 'failed_incomplete'
+      ? raw.state
+      : null;
+  const solicitPostId = Number.isSafeInteger(raw.solicitPostId) && raw.solicitPostId >= 1
+    ? raw.solicitPostId
+    : null;
+  return {
+    blocked: raw.blocked === true,
+    state,
+    solicitPostId,
+  };
+}
+
+/**
+ * 边界白名单清洗安全 ID 数组（去重，排除空白/控制字符与超长串）。
+ */
+export function sanitizeSafeRunIdList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (
+      typeof item === 'string' &&
+      item.length >= 1 &&
+      item.length <= 256 &&
+      !CONTROL_CHAR_RE.test(item) &&
+      !/\s/.test(item) &&
+      !seen.has(item)
+    ) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function pickSafeAnchorForBoundary(rawAnchor) {
+  if (!isPlainObject(rawAnchor) || !isProtocolStage(rawAnchor.stage)) return null;
+  const anchor = { stage: rawAnchor.stage };
+  if (Number.isSafeInteger(rawAnchor.cycle) && rawAnchor.cycle >= 0) {
+    anchor.cycle = rawAnchor.cycle;
+  }
+  if (
+    typeof rawAnchor.sourceRunId === 'string' &&
+    rawAnchor.sourceRunId.length >= 1 &&
+    rawAnchor.sourceRunId.length <= 256 &&
+    !CONTROL_CHAR_RE.test(rawAnchor.sourceRunId) &&
+    !/\s/.test(rawAnchor.sourceRunId)
+  ) {
+    anchor.sourceRunId = rawAnchor.sourceRunId;
+  }
+  for (const key of ['deliveryPostId', 'solicitPostId', 'broadcastPostId']) {
+    const val = rawAnchor[key];
+    if (Number.isSafeInteger(val) && val >= 1) {
+      anchor[key] = val;
+    } else if (
+      typeof val === 'string' &&
+      val.length >= 1 &&
+      val.length <= 256 &&
+      !CONTROL_CHAR_RE.test(val) &&
+      !/\s/.test(val)
+    ) {
+      anchor[key] = val;
+    }
+  }
+  if (Array.isArray(rawAnchor.questionPostIds)) {
+    const qIds = [];
+    const seen = new Set();
+    for (const val of rawAnchor.questionPostIds) {
+      let norm = null;
+      if (Number.isSafeInteger(val) && val >= 1) norm = val;
+      else if (
+        typeof val === 'string' &&
+        val.length >= 1 &&
+        val.length <= 256 &&
+        !CONTROL_CHAR_RE.test(val) &&
+        !/\s/.test(val)
+      ) {
+        norm = val;
+      }
+      if (norm === null) continue;
+      const key = typeof norm === 'number' ? `n:${norm}` : `s:${norm}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        qIds.push(norm);
+      }
+    }
+    if (qIds.length > 0) anchor.questionPostIds = qIds;
+  }
+  if (Array.isArray(rawAnchor.askerMemberIds)) {
+    const mIds = [];
+    const seen = new Set();
+    for (const val of rawAnchor.askerMemberIds) {
+      if (
+        typeof val === 'string' &&
+        val.length >= 1 &&
+        val.length <= 64 &&
+        !CONTROL_CHAR_RE.test(val) &&
+        !/\s/.test(val) &&
+        !seen.has(val)
+      ) {
+        seen.add(val);
+        mIds.push(val);
+      }
+    }
+    if (mIds.length > 0) anchor.askerMemberIds = mIds;
+  }
+  return anchor;
+}
+
+/**
+ * 边界白名单清洗精简 Exit 对象（供 Sidecar case_status 与 MCP wait items[] 共用）。
+ * - 若传入 expectedSegment 且 rawExit.segment 存在但不相等，返回 null（防新段出点串台到旧段）；
+ * - 严格剥离一切正文/预览/路径/question 等非白名单字段。
+ */
+export function sanitizeCompactExit(rawExit, { expectedSegment = null } = {}) {
+  if (!isPlainObject(rawExit) || !isExitClass(rawExit.class)) return null;
+  if (expectedSegment !== null && rawExit.segment !== undefined && rawExit.segment !== null) {
+    if (!Number.isSafeInteger(rawExit.segment) || rawExit.segment !== expectedSegment) {
+      return null;
+    }
+  }
+  if (
+    typeof rawExit.reason !== 'string' ||
+    rawExit.reason.length < 1 ||
+    rawExit.reason.length > MAX_EXIT_REASON_LEN ||
+    CONTROL_CHAR_RE.test(rawExit.reason) ||
+    /\s/.test(rawExit.reason)
+  ) {
+    return null;
+  }
+  const anchor = pickSafeAnchorForBoundary(rawExit.anchor);
+  if (!anchor) return null;
+
+  const out = {
+    class: rawExit.class,
+    reason: rawExit.reason,
+    anchor,
+  };
+  if (Array.isArray(rawExit.suggestedActions)) {
+    const actions = [];
+    const seen = new Set();
+    for (const item of rawExit.suggestedActions) {
+      if (isSuggestedAction(item) && !seen.has(item)) {
+        seen.add(item);
+        actions.push(item);
+        if (actions.length >= MAX_SUGGESTED_ACTIONS) break;
+      }
+    }
+    if (actions.length > 0) {
+      out.suggestedActions = actions;
+    }
+  }
+  return out;
 }
 
 export { REVIEW_OUTCOMES };

@@ -438,7 +438,7 @@ test('resolveResumePlan：阶段化 ask_human、严格 publish 门禁、全模�
     [consultBlindPlan, projectExitEnvelope(createExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'consult', questionPostIds: [2], askerMemberIds: ['m1'] } }), { blind: true })],
     [salonPlan, legacySalonBlindAsk],
     [rlPlan, projectExitEnvelope(createExitFact({ class: 'converged', reason: 'review_approved', anchor: { stage: 'review', broadcastPostId: 9 } }))],
-    [consultRoPlan, projectExitEnvelope(createExitFact({ class: 'needs_ruling', reason: 'consult_gathered', anchor: { stage: 'consult', broadcastPostId: 5 } }))],
+    [consultRoPlan, projectExitEnvelope(createExitFact({ class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult', broadcastPostId: 5 } }))],
     [rlPlan, projectExitEnvelope(createExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'rework', questionPostIds: [12, 13], askerMemberIds: ['author', 'rev1'] } }))],
   ];
   for (const [planForEnv, env] of ambiguousEntries) {
@@ -616,7 +616,7 @@ test('resolveResumePlan：阶段化 ask_human、严格 publish 门禁、全模�
         plan: roPlan,
         caseState: 'waiting',
         exitEnvelope: projectExitEnvelope(createExitFact({
-          class: 'needs_ruling',
+          class: 'converged',
           reason: 'consult_gathered',
           anchor: { stage: roPlan.kind === 'single' ? 'single' : (roPlan.kind === 'salon' ? 'salon_turn' : 'consult') },
         })),
@@ -631,7 +631,7 @@ test('resolveResumePlan：阶段化 ask_human、严格 publish 门禁、全模�
     plan: consultWritablePlan,
     caseState: 'waiting',
     exitEnvelope: projectExitEnvelope(createExitFact({
-      class: 'needs_ruling',
+      class: 'converged',
       reason: 'consult_gathered',
       anchor: { stage: 'consult' },
     })),

@@ -80,6 +80,16 @@ test('1. src/shared/primitives.mjs 原语、常量与脱敏口径完整', () => 
 
   assert.equal(Object.isFrozen(sharedPrimitives.EXIT_CLASSES), true);
   assert.deepEqual(sharedPrimitives.EXIT_CLASSES, ['converged', 'needs_ruling', 'fault', 'interrupted']);
+  assert.deepEqual(sharedPrimitives.SUGGESTED_ACTIONS, [
+    'close',
+    'resume',
+    'resume:rework',
+    'resume:review',
+    'resume:publish',
+    'release',
+  ]);
+  assert.equal(sharedPrimitives.isSuggestedAction('resume:rework'), true);
+  assert.equal(sharedPrimitives.isSuggestedAction('merge'), false);
   assert.deepEqual(sharedPrimitives.SALON_END_MODES, ['unanimous', 'explicit']);
   assert.deepEqual(sharedPrimitives.PROTOCOL_STAGES, [
     'single',

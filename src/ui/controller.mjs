@@ -905,15 +905,30 @@ export function createBoardController({ app, state, win, render }) {
         state.selectedCaseDetail = data;
         state.caseDetailError = null;
         state.failedCaseDetailVersion = null;
+        const exitChanged =
+          curRow &&
+          JSON.stringify(curRow.exit ?? null) !== JSON.stringify(data.state === 'running' ? null : (data.exit ?? null));
+        const unresolvedChanged =
+          curRow &&
+          JSON.stringify(Array.isArray(curRow.unresolvedRunIds) ? curRow.unresolvedRunIds : []) !==
+            JSON.stringify(Array.isArray(data.unresolvedRunIds) ? data.unresolvedRunIds : []);
+        const blockingBlindChanged =
+          curRow &&
+          JSON.stringify(curRow.blockingBlind ?? null) !== JSON.stringify(data.blockingBlind ?? null);
         if (
           idx >= 0 &&
           curRow &&
           (curRow.updatedAt !== data.updatedAt ||
             curRow.state !== data.state ||
+            (curRow.reason ?? null) !== (data.reason ?? null) ||
             curRow.revision !== data.revision ||
             curRow.segment !== data.segment ||
             curRow.remainingRuns !== data.remainingRuns ||
-            Boolean(curRow.blindReviewPending) !== Boolean(data.blindReviewPending))
+            Boolean(curRow.blindReviewPending) !== Boolean(data.blindReviewPending) ||
+            (Number.isSafeInteger(data.activeRunCount) && curRow.activeRunCount !== data.activeRunCount) ||
+            exitChanged ||
+            unresolvedChanged ||
+            blockingBlindChanged)
         ) {
           const updatedCases = [...state.snapshot.cases];
           updatedCases[idx] = {
@@ -925,10 +940,16 @@ export function createBoardController({ app, state, win, render }) {
             waitId: data.waitId ?? curRow.waitId,
             remainingRuns: data.remainingRuns,
             blindReviewPending: data.blindReviewPending === true,
+            blockingBlind: data.blockingBlind ?? null,
+            unresolvedRunIds: Array.isArray(data.unresolvedRunIds) ? [...data.unresolvedRunIds] : [],
+            exit: data.state === 'running' ? null : (data.exit ?? null),
+            activeRunCount: Number.isSafeInteger(data.activeRunCount)
+              ? data.activeRunCount
+              : (curRow.activeRunCount ?? 0),
             updatedAt: data.updatedAt,
             closedAt: data.closedAt ?? null,
-            currentV: data.currentV ?? curRow.currentV ?? null,
-            currentQ: data.currentQ ?? curRow.currentQ ?? null,
+            currentV: Object.hasOwn(data, 'currentV') ? (data.currentV ?? null) : (curRow.currentV ?? null),
+            currentQ: Object.hasOwn(data, 'currentQ') ? (data.currentQ ?? null) : (curRow.currentQ ?? null),
           };
           state.snapshot = { ...state.snapshot, cases: updatedCases };
           state.snapshotSignature = snapshotSignature(state.snapshot);

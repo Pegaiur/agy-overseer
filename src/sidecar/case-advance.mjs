@@ -1093,7 +1093,7 @@ export function createCaseAdvancer({
         };
       }
       return {
-        directive: makeWaitDirective('needs_ruling', 'consult_gathered', consultAnchor, { broadcast: bcDirective }),
+        directive: makeWaitDirective('converged', 'consult_gathered', consultAnchor, { broadcast: bcDirective }),
         launchMeta: null,
         summary: { action: 'waiting', reason: 'consult_gathered' },
       };

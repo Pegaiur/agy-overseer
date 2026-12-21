@@ -3,6 +3,7 @@ import {
   CASE_PURPOSES,
   RESERVED_WIN_NAMES,
   isPlainObject,
+  isSuggestedAction,
 } from './primitives.mjs';
 import {
   DEFAULT_WORKERS_BY_ID,
@@ -60,7 +61,7 @@ export function fail(code, message, details = undefined) {
  */
 export function extractContractErrorDetails(details) {
   if (!isPlainObject(details)) return {};
-  return {
+  const out = {
     ...(typeof details.reason === 'string' ? { reason: details.reason } : {}),
     ...(typeof details.projectId === 'string' ? { projectId: details.projectId } : {}),
     ...(typeof details.checkoutRoot === 'string' ? { checkoutRoot: details.checkoutRoot } : {}),
@@ -69,6 +70,41 @@ export function extractContractErrorDetails(details) {
     ...(Array.isArray(details.conflictingRunIds) ? { conflictingRunIds: details.conflictingRunIds } : {}),
     ...(Array.isArray(details.alternatives) ? { alternatives: details.alternatives } : {}),
   };
+  if (Array.isArray(details.suggestedActions)) {
+    const actions = [];
+    const seen = new Set();
+    for (const item of details.suggestedActions) {
+      if (isSuggestedAction(item) && !seen.has(item)) {
+        seen.add(item);
+        actions.push(item);
+        if (actions.length >= 3) break;
+      }
+    }
+    if (actions.length > 0) {
+      out.suggestedActions = actions;
+    }
+  }
+  if (Array.isArray(details.unresolvedRunIds)) {
+    const runIds = [];
+    const seen = new Set();
+    for (const item of details.unresolvedRunIds) {
+      if (
+        typeof item === 'string' &&
+        item.length >= 1 &&
+        item.length <= 256 &&
+        !CONTROL_CHAR_RE.test(item) &&
+        !/\s/.test(item) &&
+        !seen.has(item)
+      ) {
+        seen.add(item);
+        runIds.push(item);
+      }
+    }
+    if (runIds.length > 0) {
+      out.unresolvedRunIds = runIds;
+    }
+  }
+  return out;
 }
 
 export function assertClosedObject(value, allowedKeys, label) {

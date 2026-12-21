@@ -27,6 +27,7 @@ import {
   DRIVER_STOP_MODES,
   MEMORY_SCOPES,
   POST_KINDS,
+  SUGGESTED_ACTIONS,
   SUPPORTED_PROTOCOL_VERSIONS,
   TERMINAL_RUN_STATUSES,
   isActiveRunStatus,
@@ -37,7 +38,7 @@ import { buildMcpErrorResultBranch } from '../../../src/shared/wait-schema.mjs';
 import { REGISTERED_DRIVERS, isValidMemoryScope } from '../../../src/shared/workers.mjs';
 import { matchesObjectSchema, matchingBranchIndexes } from './_schema.mjs';
 
-test('TOOL_DEFS 暴露 10 个工具，通过 ListToolsResultSchema 且共享 11 字段 MCP 错误分支 Schema', () => {
+test('TOOL_DEFS 暴露 10 个工具，通过 ListToolsResultSchema 且共享 13 字段 MCP 错误分支 Schema', () => {
   assert.deepEqual(
     TOOL_DEFS.map((t) => t.name),
     [
@@ -62,7 +63,12 @@ test('TOOL_DEFS 暴露 10 个工具，通过 ListToolsResultSchema 且共享 11 
   assert.deepEqual(caseTool._meta.ui.visibility, ['model']);
 
   const expectedErrBranch = buildMcpErrorResultBranch(NEXT_HINTS);
-  assert.equal(Object.keys(expectedErrBranch.properties.error.properties).length, 11);
+  const errProps = expectedErrBranch.properties.error.properties;
+  assert.equal(Object.keys(errProps).length, 13);
+  assert.deepEqual(errProps.suggestedActions.items.enum, [...SUGGESTED_ACTIONS]);
+  assert.equal(errProps.suggestedActions.maxItems, 3);
+  assert.equal(errProps.unresolvedRunIds.type, 'array');
+  assert.equal(errProps.unresolvedRunIds.items.type, 'string');
   assert.deepEqual(WAIT_RESULT_SCHEMA.oneOf[1], expectedErrBranch);
   assert.deepEqual(SUBMIT_WAIT_RESULT_SCHEMA.oneOf[1], expectedErrBranch);
   for (const def of TOOL_DEFS) {

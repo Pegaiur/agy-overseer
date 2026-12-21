@@ -72,6 +72,15 @@ export const EXIT_CLASSES = Object.freeze([
   'interrupted',
 ]);
 
+export const SUGGESTED_ACTIONS = Object.freeze([
+  'close',
+  'resume',
+  'resume:rework',
+  'resume:review',
+  'resume:publish',
+  'release',
+]);
+
 export const SALON_END_MODES = Object.freeze([
   'unanimous',
   'explicit',
@@ -105,6 +114,7 @@ export const COMPLETE_OUTCOMES = Object.freeze([
 ]);
 
 const EXIT_CLASS_SET = new Set(EXIT_CLASSES);
+const SUGGESTED_ACTION_SET = new Set(SUGGESTED_ACTIONS);
 const SALON_END_MODE_SET = new Set(SALON_END_MODES);
 const PROTOCOL_STAGE_SET = new Set(PROTOCOL_STAGES);
 const REVIEW_OUTCOME_SET = new Set(REVIEW_OUTCOMES);
@@ -116,6 +126,13 @@ const COMPLETE_OUTCOME_SET = new Set(COMPLETE_OUTCOMES);
  */
 export function isExitClass(value) {
   return typeof value === 'string' && EXIT_CLASS_SET.has(value);
+}
+
+/**
+ * 判断退出建议动作是否属于协议有限枚举。
+ */
+export function isSuggestedAction(value) {
+  return typeof value === 'string' && SUGGESTED_ACTION_SET.has(value);
 }
 
 /**

@@ -382,6 +382,7 @@ function makeAliasEntry(entry, canonicalKey, info) {
 }
 
 function buildWaitItem(entry, info, futureSegmentError) {
+  const hasUnresolved = Array.isArray(info.unresolvedRunIds) && info.unresolvedRunIds.length > 0;
   if (futureSegmentError) {
     return {
       ref: entry.ref,
@@ -393,6 +394,7 @@ function buildWaitItem(entry, info, futureSegmentError) {
       waitId: `${info.caseId}.s${info.targetSegment}`,
       errorCode: ERROR_CODES.INVALID_INPUT,
       reason: FUTURE_SEGMENT_ERROR_REASON,
+      ...(hasUnresolved ? { unresolvedRunIds: info.unresolvedRunIds } : {}),
     };
   }
 
@@ -406,8 +408,16 @@ function buildWaitItem(entry, info, futureSegmentError) {
       currentSegment: info.currentSegment,
       waitId: `${info.caseId}.s${info.targetSegment}`,
       ...(info.reason ? { reason: info.reason } : {}),
+      ...(hasUnresolved ? { unresolvedRunIds: info.unresolvedRunIds } : {}),
     };
   }
+
+  const canAttachExit =
+    info.kind === 'case' &&
+    info.state !== 'pending' &&
+    info.state !== 'superseded' &&
+    info.state !== 'error' &&
+    isPlainObject(info.exit);
 
   return {
     ref: entry.ref,
@@ -421,6 +431,8 @@ function buildWaitItem(entry, info, futureSegmentError) {
     ...(info.summary ? { summary: info.summary } : {}),
     ...(info.reason ? { reason: info.reason } : {}),
     ...(info.errorCode ? { errorCode: info.errorCode } : {}),
+    ...(canAttachExit ? { exit: info.exit } : {}),
+    ...(hasUnresolved ? { unresolvedRunIds: info.unresolvedRunIds } : {}),
   };
 }
 
@@ -487,6 +499,17 @@ function buildAuthoritativeSubmitReceipt(freshReceipt, verifiedInfo) {
     }
     if (Array.isArray(verifiedInfo.unresolvedRunIds)) {
       cleanReceipt.unresolvedRunIds = verifiedInfo.unresolvedRunIds;
+    }
+    if (
+      verifiedInfo.state === 'superseded' ||
+      verifiedInfo.state === 'pending' ||
+      verifiedInfo.state === 'error' ||
+      verifiedInfo.caseState === 'running' ||
+      !isPlainObject(verifiedInfo.exit)
+    ) {
+      delete cleanReceipt.exit;
+    } else {
+      cleanReceipt.exit = verifiedInfo.exit;
     }
   }
 

@@ -722,10 +722,14 @@ export function needsCaseDetailRefresh(state) {
     (!prevCase ||
       curCase.updatedAt !== prevCase.updatedAt ||
       curCase.state !== prevCase.state ||
+      (curCase.reason ?? null) !== (prevCase.reason ?? null) ||
       curCase.revision !== prevCase.revision ||
       curCase.segment !== prevCase.segment ||
       curCase.remainingRuns !== prevCase.remainingRuns ||
-      Boolean(curCase.blindReviewPending) !== Boolean(prevCase.blindReviewPending))
+      Boolean(curCase.blindReviewPending) !== Boolean(prevCase.blindReviewPending) ||
+      JSON.stringify(curCase.exit ?? null) !== JSON.stringify(prevCase.exit ?? null) ||
+      JSON.stringify(Array.isArray(curCase.unresolvedRunIds) ? curCase.unresolvedRunIds : []) !==
+        JSON.stringify(Array.isArray(prevCase.unresolvedRunIds) ? prevCase.unresolvedRunIds : []))
   ) {
     return getCaseId(curCase);
   }

@@ -16,7 +16,8 @@ A local, heterogeneous multi-agent collaboration plugin for **Antigravity Deskto
 Standard single-engine subagents or ad-hoc agent swarms mix orchestration with host permissions, share biased conversation context during reviews, or silently clobber concurrent workspace edits. AGY Overseer focuses strictly on the hard concurrency and cross-engine collaboration problems:
 
 - **Heterogeneous First-Class Drivers (`agy-acp`, `codex-gpt`, `hermes-acp`)**: Coordinate Antigravity ACP workers, OpenAI Codex threads, and Hermes Agent ACP workers on equal footing. Starting in **v4.2.0**, all 4 built-in slots (`worker`, `heavy-worker`, `agy-expert`, `gpt-expert`) can be rebound to any registered `adapter` via `workers.json` v2 alongside top-level `driverPriority` ordering — strictly for deterministic catalog sorting and `alternatives` recommendations, never silent driver fallback or model downgrading.
-- **Independent Blind Review & In-Place Rework (`review_loop` / `consult`)**: Reviewers start in clean sessions with neutral source context. Every read path (`list`, `detail`, `artifact`, board views) masks unpublished blind-review replies, previews, and reports until all assigned reviewers finish and a single `broadcast` post reveals the full set. Rework rounds re-attach existing Git worktrees in place via `reuse`.
+- **Independent Blind Review & Autonomous Rework (`review_loop` / `consult` / `salon`)**: Reviewers start in clean sessions with neutral source context (`ReviewBasis`: `frozen` for worktrees, `live` for `direct`, `unavailable` when evidence is missing — never fake `0/0/0`). Every read path (`list`, `detail`, `artifact`, `case_status`, board views) masks unpublished blind-review replies, previews, and reports until all assigned reviewers finish and a single `broadcast` post reveals the full set. New `review_loop` cases run autonomous `I1→R1→I2→R2` loops driven by explicit `complete.outcome` signals (`approve` / `changes_requested` / `unverified` for review; `changed` / `disputed` / `no_change` for rework — `direct` requires explicit `changed`, while `worktree`/`reuse` tolerates implicit `changed` only when objective diffs exist). New `salon` cases default to `salonEnd: "unanimous"` (all active participants explicitly `complete` in the same public round; advisors don't vote), with `salonEnd: "explicit"` and `maxRounds` still available.
+- **Structured 4-Class Exit Protocol & Fail-Closed Resumption**: Every `running → waiting` / `closed` transition persists a blind-safe `ExitFact` in the same SQLite transaction (`SAVEPOINT`-protected reservation), projected into `ExitEnvelope` with 4 exhaustive classes: `converged`, `needs_ruling`, `fault`, and `interrupted` (plus `suggestedActions`, `unresolvedRunIds`, and `blockingBlind`). `overseer_wait` / `overseer_submit_wait` keep their 5 states (`waiting` including `fault` maps to `awaiting_human`, never transport `error`) and attach compact `exit` on the current non-running segment without cross-segment leaks. Omitting `next` in `overseer_case(resume)` auto-routes only unambiguous exits and fails closed with `ruling_direction_required` + `suggestedActions` otherwise. Legacy `review_completed` without structured approval evidence conservatively maps to `needs_ruling / review_unverified`.
 - **Pure Concurrency Governance — Zero Permission Duplication**: All directory access, file edits, and tool/command approvals stay in your host harness (Antigravity Desktop / Codex / Hermes). OVSR guards only concurrency and state truthfulness:
   - Single-writer `overseer-v4.sqlite` ledger (`SCHEMA_VERSION = 5`) with cross-client `requestId` idempotency;
   - Checkout-level active write conflict detection returning `BUSY` — **new Git worktrees are never created silently** and always require explicit user authorization;
@@ -57,7 +58,7 @@ flowchart TB
   Hermes --> WT
 ```
 
-### `review_loop` Blind Review & Rework Cycle
+### `review_loop` Autonomous Blind Review & Rework Cycle
 
 ```mermaid
 sequenceDiagram
@@ -66,20 +67,22 @@ sequenceDiagram
   participant A as Author Worker
   participant R as Blind Reviewer(s)
 
-  H->>S: overseer_case(start, template="review_loop")
-  S->>A: Dispatch implementation (direct or authorized worktree)
-  A-->>S: Complete & freeze diff / scoped files
-  S->>R: Dispatch fresh blind session(s) with neutral context
+  H->>S: overseer_case(start, template="review_loop", maxReworks=N)
+  S->>A: Implement (I1, direct live or authorized worktree)
+  A-->>S: Deliver V1 (ReviewBasis: frozen or live)
+  S->>R: Dispatch fresh blind review (R1, same segment)
   Note over S,R: Unpublished replies masked across all read & board paths
-  R-->>S: Submit independent review reply
-  S-->>H: All reviews settled -> broadcast reveals replies
-  alt Changes requested
-    H->>S: overseer_case(resume, reuse existing worktree, segment + 1)
-    S->>A: Re-attach worktree in place for targeted rework
-    A-->>S: Updated diff
-    S->>R: Incremental re-review -> broadcast
+  R-->>S: Reply with complete.outcome
+  S->>S: All reviews gathered -> single broadcast (B1)
+  alt changes_requested & within budget
+    S->>A: Auto-rework (I2, same segment, paired budget)
+    A-->>S: complete.outcome="changed" (or verified worktree diff) -> V2
+    S->>R: Auto re-review (R2) -> broadcast (B2)
   end
-  H->>S: overseer_case(close)
+  alt converged / needs_ruling / fault / interrupted
+    S-->>H: awaiting_human + ExitEnvelope (class / reason / suggestedActions)
+  end
+  H->>S: overseer_case(resume with next? or close)
 ```
 
 ---
@@ -174,8 +177,8 @@ OVSR hot-reads `PLUGIN_DATA/workers.json` on demand (strictly read-only from Sid
 
 ## MCP Tools & Live Board
 
-- **Live MCP App Board (`dist/board.html`)**: Single-file 8-module browser UI with structured workspace filters, conversation lanes, case-template/state/quota/timeline inspection, active child-run stop controls, `unknown` hold alerts, and blind-review redaction before `broadcast`.
-- **Worker-to-Worker Communication**: Structured end-of-turn `ovsr-action` (`ask_peer` / `handover` / `ask_human` / `complete`, fixed depth 1, disabled during blind reviews) across all runtimes, plus optional inline single-tool `peer-mcp` (`run-mcp.mjs --mode=peer`) for ACP drivers that support it (silently falling back to end-of-turn `ovsr-action` on `codex-gpt`).
+- **Live MCP App Board (`dist/board.html`)**: Single-file 8-module browser UI with structured workspace filters, conversation lanes, case-template/state/quota/timeline inspection, 4-class exit badges (`converged` / `needs_ruling` / `fault` / `interrupted`) with `suggestedActions` and `unresolvedRunIds` alerts, active child-run stop controls, `unknown` hold alerts, and blind-review redaction before `broadcast`.
+- **Worker-to-Worker Communication**: Structured end-of-turn `ovsr-action` (`ask_peer` / `handover` / `ask_human` / `complete` with stage-scoped `outcome`, fixed depth 1, disabled during blind reviews) across all runtimes, plus optional inline single-tool `peer-mcp` (`run-mcp.mjs --mode=peer`) for ACP drivers that support it (silently falling back to end-of-turn `ovsr-action` on `codex-gpt`).
 
 <details>
 <summary><strong>10 Exposed MCP Tools (click to expand)</strong></summary>
