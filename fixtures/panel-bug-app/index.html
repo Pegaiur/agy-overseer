@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>REACTOR TELEMETRY</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #020617;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        color: #f8fafc;
+      }
+      .stage {
+        position: relative;
+        width: 640px;
+        height: 320px;
+        overflow: hidden;
+        background: #0f172a;
+        border: 1px solid #334155;
+      }
+      .header {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 640px;
+        height: 56px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 24px;
+        background: #1e293b;
+        border-bottom: 2px solid #94a3b8;
+      }
+      .header-title {
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+      }
+      .status-pill {
+        width: 90px;
+        height: 28px;
+        display: grid;
+        place-items: center;
+        border: 1px solid #ffffff;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        color: #ffffff;
+      }
+      .card {
+        position: absolute;
+        background: #1e293b;
+        border: 2px solid #94a3b8;
+        box-shadow: 0 0 0 2px #020617;
+        padding: 24px 20px 20px;
+      }
+      .card-accent {
+        position: absolute;
+        left: 0;
+        top: 0;
+        right: 0;
+        height: 8px;
+      }
+      .card-title {
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        color: #cbd5e1;
+        margin-bottom: 18px;
+      }
+      .card-value {
+        font-size: 32px;
+        font-weight: 800;
+        letter-spacing: 0.03em;
+        color: #f8fafc;
+        margin-bottom: 24px;
+      }
+      .bar-track {
+        height: 12px;
+        background: #0f172a;
+        margin-bottom: 18px;
+      }
+      .bar-fill {
+        height: 100%;
+      }
+      .card-unit {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="panel" class="stage"></main>
+    <script type="module">
+      import { computeLayout } from './layout.mjs';
+
+      const theme = await fetch('./theme.json').then((res) => res.json());
+      const layout = computeLayout('nominal', theme);
+      const panel = document.getElementById('panel');
+      panel.style.width = `${layout.viewport.width}px`;
+      panel.style.height = `${layout.viewport.height}px`;
+      panel.style.background = layout.background;
+
+      const header = document.createElement('header');
+      header.className = 'header';
+      header.style.background = layout.header.background;
+      header.style.borderBottomColor = layout.header.borderBottom;
+
+      const title = document.createElement('h1');
+      title.className = 'header-title';
+      title.textContent = layout.header.title.text;
+      title.style.color = layout.header.title.color;
+
+      const pill = document.createElement('span');
+      pill.className = 'status-pill';
+      pill.textContent = layout.header.pill.text;
+      pill.style.background = layout.header.pill.color;
+      pill.style.color = layout.header.pill.textColor;
+
+      header.append(title, pill);
+      panel.append(header);
+
+      for (const card of layout.cards) {
+        const el = document.createElement('section');
+        el.className = 'card';
+        el.style.left = `${card.x}px`;
+        el.style.top = `${card.y}px`;
+        el.style.width = `${card.width}px`;
+        el.style.height = `${card.height}px`;
+        el.style.background = card.fill;
+        el.style.borderColor = card.border;
+
+        const accent = document.createElement('div');
+        accent.className = 'card-accent';
+        accent.style.background = card.accentColor;
+
+        const cardTitle = document.createElement('div');
+        cardTitle.className = 'card-title';
+        cardTitle.textContent = card.title;
+        cardTitle.style.color = card.titleColor;
+
+        const cardValue = document.createElement('div');
+        cardValue.className = 'card-value';
+        cardValue.textContent = card.value;
+        cardValue.style.color = card.valueColor;
+
+        const track = document.createElement('div');
+        track.className = 'bar-track';
+        track.style.background = layout.background;
+
+        const fill = document.createElement('div');
+        fill.className = 'bar-fill';
+        fill.style.width = card.id === 'power' ? '78%' : '64%';
+        fill.style.background = card.accentColor;
+        track.append(fill);
+
+        const unit = document.createElement('div');
+        unit.className = 'card-unit';
+        unit.textContent = card.unitLabel;
+        unit.style.color = card.accentColor;
+
+        el.append(accent, cardTitle, cardValue, track, unit);
+        panel.append(el);
+      }
+    </script>
+  </body>
+</html>

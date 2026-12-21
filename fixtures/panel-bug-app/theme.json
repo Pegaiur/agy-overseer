@@ -1,0 +1,27 @@
+{
+  "viewport": {
+    "width": 640,
+    "height": 320
+  },
+  "spacing": {
+    "padding": 24,
+    "gap": 20,
+    "headerHeight": 56
+  },
+  "colors": {
+    "background": "#0f172a",
+    "surface": "#1e293b",
+    "border": "#94a3b8",
+    "outline": "#020617",
+    "textPrimary": "#f8fafc",
+    "textMuted": "#cbd5e1",
+    "pillText": "#ffffff",
+    "powerAccent": "#38bdf8",
+    "coolantAccent": "#a855f7"
+  },
+  "statusColors": {
+    "nominal": "#16a34a",
+    "warning": "#d97706",
+    "critical": "#dc2626"
+  }
+}

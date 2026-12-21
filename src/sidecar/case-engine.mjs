@@ -1,0 +1,1208 @@
+// 统一 Case 编排器引擎顶层门面（Sidecar 层）：
+// 管理独立每 Run 串行生命周期队列 runQueues（轮内 ask_peer 绝不占用该队列）、
+// 活跃句柄表、父子停止联动 stopCase/stopRun、startCase / controlCase / handlePeerAsk / recover / disposeAll。
+import crypto from 'node:crypto';
+import { buildCanonicalIntentForIdempotency } from '../shared/case.mjs';
+import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
+import { isActiveRunStatus, isEquivalentSessionKey, isTerminalRunStatus } from '../shared/primitives.mjs';
+import { createCaseAdvancer } from './case-advance.mjs';
+import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
+import { createCaseSettlement } from './case-settlement.mjs';
+import { createPeerAskCoordinator } from './peer.mjs';
+
+/**
+ * 创建统一 Case 编排器引擎。
+ */
+export function createCaseEngine({
+  store,
+  driverRegistry,
+  worktreeManager = null,
+  contextBuilder = null,
+  signals = null,
+  runsDir = null,
+  dataDir = null,
+  instanceId,
+  workersState = null,
+  peerServerConfig = null,
+  clock = () => Date.now(),
+  defaultDeadlineMs = 1_800_000,
+  peerAskTimeoutMs = 90_000,
+}) {
+  if (!store) throw new Error('[case-engine] 缺少 store 依赖。');
+  if (!driverRegistry) throw new Error('[case-engine] 缺少 driverRegistry 依赖。');
+  if (!instanceId || typeof instanceId !== 'string') {
+    throw new Error('[case-engine] 缺少有效 instanceId。');
+  }
+
+  let activeInstanceId = instanceId;
+  const runQueues = new Map(); // runId -> Promise chain tail（仅承载单 Run 生命周期事件）
+  const handles = new Map(); // runId -> driver handle
+  const handleDisposePromises = new WeakMap();
+  const pendingHandleDisposes = new Set();
+  const settlementTasks = new Set();
+  const launchTasks = new Set();
+  const deadlineByRunId = new Map(); // runId -> deadlineAt
+  const childRunsByParent = new Map(); // parentRunId -> Set<childRunId>
+  const stoppingRunIds = new Set(); // P1-9：同步冻结停止标记，阻断 stop 进行中新建子问询与在途交棒
+  const pendingHandoverRunIds = new Set(); // P1-9：跟踪已完成但交棒准备尚未结束的父 Run
+  const settlePromiseByRunId = new Map(); // runId -> Promise（供 stop 诚实等待短暂收尾核实终态）
+  const stopSettleWaitMs = 500;
+  let draining = false;
+  let disposingCount = 0;
+
+  function enqueueRunLifecycle(runId, fn) {
+    const prev = runQueues.get(runId) || Promise.resolve();
+    const task = prev.catch(() => {}).then(fn);
+    const tail = task.catch(() => {}).finally(() => {
+      if (runQueues.get(runId) === tail) {
+        runQueues.delete(runId);
+      }
+    });
+    runQueues.set(runId, tail);
+    return task;
+  }
+
+  function trackTask(set, promise) {
+    const tracked = Promise.resolve(promise)
+      .catch(() => {})
+      .finally(() => {
+        set.delete(tracked);
+      });
+    set.add(tracked);
+    return tracked;
+  }
+
+  function disposeHandleOnce(handle) {
+    if (!handle || typeof handle.dispose !== 'function') return Promise.resolve();
+    let promise = handleDisposePromises.get(handle);
+    if (!promise) {
+      let raw;
+      try {
+        raw = handle.dispose();
+      } catch {
+        raw = Promise.resolve();
+      }
+      promise = Promise.resolve(raw)
+        .catch(() => {})
+        .finally(() => {
+          pendingHandleDisposes.delete(promise);
+        });
+      handleDisposePromises.set(handle, promise);
+      pendingHandleDisposes.add(promise);
+    }
+    return promise;
+  }
+
+  function autoReqId(prefix, caseId) {
+    return `auto.${prefix}.${caseId}.${crypto.randomBytes(6).toString('hex')}`;
+  }
+
+  function transitionCaseWaiting(caseRecord, reason, { expectedSegment = undefined } = {}) {
+    const requiredSegment = expectedSegment !== undefined
+      ? expectedSegment
+      : (Number.isSafeInteger(caseRecord?.segment) ? caseRecord.segment : undefined);
+    if (!Number.isSafeInteger(requiredSegment) || requiredSegment < 1) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        'transitionCaseWaiting 必须提供有效的 expectedSegment。',
+      );
+    }
+    const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+    if (!fresh || fresh.state !== 'running' || fresh.segment !== requiredSegment) return null;
+    try {
+      const res = store.controlCase({
+        actor: { subject: 'system' },
+        input: {
+          action: 'pause',
+          requestId: autoReqId('wait', fresh.id),
+          caseId: fresh.id,
+          expectedRevision: fresh.revision,
+          reason: String(reason || 'waiting').slice(0, 128),
+        },
+      });
+      return res.case;
+    } catch (err) {
+      // 若外部并发 pause/close 已推进 revision，尊重外部指令不覆盖
+      if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  function transitionCaseClosed(caseRecord, { acceptVersion, summary, expectedSegment = undefined } = {}) {
+    const requiredSegment = expectedSegment !== undefined
+      ? expectedSegment
+      : (Number.isSafeInteger(caseRecord?.segment) ? caseRecord.segment : undefined);
+    const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+    if (!fresh || fresh.state === 'closed') return null;
+    if (requiredSegment !== undefined && fresh.segment !== requiredSegment) return null;
+    try {
+      const res = store.controlCase({
+        actor: { subject: 'system' },
+        input: {
+          action: 'close',
+          requestId: autoReqId('close', fresh.id),
+          caseId: fresh.id,
+          expectedRevision: fresh.revision,
+          ...(acceptVersion !== undefined ? { acceptVersion } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+        },
+      });
+      return res.case;
+    } catch (err) {
+      if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  const dispatcher = createCaseDispatcher({
+    store,
+    driverRegistry,
+    worktreeManager,
+    contextBuilder,
+    instanceId: activeInstanceId,
+    runsDir,
+    dataDir,
+    workersState,
+    peerServerConfig,
+    clock,
+    defaultDeadlineMs,
+  });
+
+  let advancer;
+  let settlement;
+
+  async function stopRunInternal({ runId, reason = 'stopped' } = {}) {
+    const runRow = store.getRun(runId, { viewer: 'internal_gather' });
+    if (!runRow) {
+      throw new ContractError(ERROR_CODES.NOT_FOUND, `运行不存在：${runId}`);
+    }
+
+    // 第一步（同步、脱离 runQueues！）：若运行尚未终态或仍有在途交棒准备，置停止冻结标记并撤销令牌
+    const hasPendingHandover = pendingHandoverRunIds.has(runId);
+    if (!isTerminalRunStatus(runRow.status) || hasPendingHandover) {
+      stoppingRunIds.add(runId);
+      peerCoordinator.revokeToken(runId);
+    }
+    const cascadedFromInline = peerCoordinator.cancelParentWaiters(runId, reason, { cascade: false });
+    const trackedChildren = childRunsByParent.get(runId);
+    const childIds = [...new Set([...cascadedFromInline, ...(trackedChildren ? Array.from(trackedChildren) : [])])];
+
+    const unresolvedRunIds = [];
+    const childResults = [];
+    for (const childId of childIds) {
+      const childRes = await stopRunInternal({ runId: childId, reason: 'parent_stopped' }).catch((err) => ({
+        runId: childId,
+        status: 'unknown',
+        stopping: false,
+        unresolvedRunIds: [childId],
+        error: err?.message,
+      }));
+      childResults.push(childRes);
+      if (Array.isArray(childRes?.unresolvedRunIds)) {
+        for (const u of childRes.unresolvedRunIds) {
+          if (!unresolvedRunIds.includes(u)) unresolvedRunIds.push(u);
+        }
+      }
+    }
+
+    const stopDecision = await enqueueRunLifecycle(runId, () => {
+      const cur = store.getRun(runId, { viewer: 'internal_gather' });
+      if (!cur) return { action: 'missing' };
+      if (isTerminalRunStatus(cur.status)) {
+        if (pendingHandoverRunIds.has(runId)) {
+          stoppingRunIds.add(runId);
+          return { action: 'stopping_pending_handover', status: cur.status, reason: cur.reason ?? null };
+        }
+        stoppingRunIds.delete(runId);
+        return { action: 'already_terminal', status: cur.status, reason: cur.reason ?? null };
+      }
+
+      const driver = driverRegistry.get(cur.adapter);
+      const stopCap = driver?.capabilities?.stop ?? null;
+      const handle = handles.get(runId);
+
+      if (!stopCap || stopCap === 'external') {
+        return {
+          action: 'unresolved',
+          status: cur.status,
+          reason: 'stop_unsupported',
+        };
+      }
+      if (!handle) {
+        return {
+          action: 'unresolved',
+          status: cur.status,
+          reason: 'handle_missing',
+        };
+      }
+      if (typeof handle.stop !== 'function') {
+        return {
+          action: 'unresolved',
+          status: cur.status,
+          reason: 'stop_unsupported',
+        };
+      }
+
+      if (cur.status === 'stopping') {
+        return { action: 'already_stopping', status: 'stopping' };
+      }
+
+      store.applyRunEvent({
+        runId,
+        instanceId: activeInstanceId,
+        event: { type: 'stopping', activityText: `收到停止指令（${reason}），正在安全中断…` },
+      });
+      return { action: 'stop', handle };
+    });
+
+    const awaitBriefSettle = async () => {
+      const p = settlePromiseByRunId.get(runId);
+      if (!p) return;
+      await Promise.race([
+        p.catch(() => {}),
+        new Promise((r) => {
+          const t = setTimeout(r, stopSettleWaitMs);
+          t.unref?.();
+        }),
+      ]);
+    };
+
+    const isConfirmedStopped = (runRec) =>
+      Boolean(runRec && isTerminalRunStatus(runRec.status) && runRec.status !== 'unknown');
+
+    if (stopDecision.action === 'already_stopping') {
+      await awaitBriefSettle();
+      const postRun = store.getRun(runId, { viewer: 'internal_gather' });
+      if (!isConfirmedStopped(postRun) && !unresolvedRunIds.includes(runId)) {
+        unresolvedRunIds.push(runId);
+      }
+      return {
+        runId,
+        status: postRun?.status ?? 'stopping',
+        stopping: postRun ? isActiveRunStatus(postRun.status) : true,
+        cascadedChildRunIds: childIds,
+        unresolvedRunIds,
+      };
+    }
+
+    if (stopDecision.action === 'stopping_pending_handover') {
+      await awaitBriefSettle();
+      const stillPending = pendingHandoverRunIds.has(runId);
+      const postRun = store.getRun(runId, { viewer: 'internal_gather' });
+      if ((stillPending || postRun?.status === 'unknown') && !unresolvedRunIds.includes(runId)) {
+        unresolvedRunIds.push(runId);
+      }
+      return {
+        runId,
+        status: postRun?.status ?? stopDecision.status,
+        stopping: stillPending,
+        ...(stillPending ? { reason: 'handover_stop_pending' } : {}),
+        cascadedChildRunIds: childIds,
+        unresolvedRunIds,
+      };
+    }
+
+    if (stopDecision.action === 'already_terminal') {
+      if (stopDecision.status === 'unknown' && !unresolvedRunIds.includes(runId)) {
+        unresolvedRunIds.push(runId);
+      }
+      return {
+        runId,
+        status: stopDecision.status,
+        stopping: false,
+        cascadedChildRunIds: childIds,
+        unresolvedRunIds,
+      };
+    }
+
+    if (stopDecision.action === 'unresolved') {
+      if (!unresolvedRunIds.includes(runId)) unresolvedRunIds.push(runId);
+      return {
+        runId,
+        status: stopDecision.status,
+        stopping: false,
+        reason: stopDecision.reason,
+        cascadedChildRunIds: childIds,
+        unresolvedRunIds,
+      };
+    }
+
+    if (stopDecision.action === 'stop') {
+      try {
+        await Promise.resolve(stopDecision.handle.stop());
+      } catch {
+        if (!unresolvedRunIds.includes(runId)) unresolvedRunIds.push(runId);
+      }
+      await awaitBriefSettle();
+      // P1-9：严格依据落账终态核算 unresolvedRunIds（仍在途或 unknown 一律归入 unresolvedRunIds）
+      const postRun = store.getRun(runId, { viewer: 'internal_gather' });
+      if (!isConfirmedStopped(postRun) && !unresolvedRunIds.includes(runId)) {
+        unresolvedRunIds.push(runId);
+      }
+      return {
+        runId,
+        status: postRun?.status ?? 'stopping',
+        stopping: postRun ? isActiveRunStatus(postRun.status) : true,
+        cascadedChildRunIds: childIds,
+        unresolvedRunIds,
+      };
+    }
+
+    if (!unresolvedRunIds.includes(runId)) unresolvedRunIds.push(runId);
+    return { runId, status: 'unknown', stopping: false, cascadedChildRunIds: childIds, unresolvedRunIds };
+  }
+
+  function registerParentChildRelation(parentRunId, childRunId) {
+    if (!parentRunId || !childRunId) return;
+    let set = childRunsByParent.get(parentRunId);
+    if (!set) {
+      set = new Set();
+      childRunsByParent.set(parentRunId, set);
+    }
+    set.add(childRunId);
+  }
+
+  function unregisterParentChildRelation(childRunId) {
+    for (const [parentId, set] of childRunsByParent.entries()) {
+      if (set.delete(childRunId) && set.size === 0) {
+        childRunsByParent.delete(parentId);
+      }
+    }
+  }
+
+  function computeAskReplyReturnHoldToRefund(runRecord) {
+    if (!runRecord || runRecord.input?.inline === true) return null;
+    if (runRecord.input?.phase !== 'ask_reply' || !runRecord.input?.askPostId) return null;
+    const caseRow = store.getCase(runRecord.caseId, { viewer: 'internal_gather' });
+    const siblingRuns = (caseRow?.runs || []).filter(
+      (r) => r.triggerPostId === runRecord.triggerPostId && r.id !== runRecord.id,
+    );
+    const anySiblingAliveOrDone = siblingRuns.some(
+      (r) => isActiveRunStatus(r.status) || r.status === 'completed',
+    );
+    return anySiblingAliveOrDone ? null : runRecord.input.askPostId;
+  }
+
+  function settleRunCancelledBeforeSend(run, reasonMessage, { refund = true, preservedWorktreePath = null } = {}) {
+    const isInline = Boolean(run.input?.inline === true);
+    const task = enqueueRunLifecycle(run.id, () => {
+      const cur = store.getRun(run.id, { viewer: 'internal_gather' });
+      if (!cur || isTerminalRunStatus(cur.status)) return null;
+      const returnHoldPostId = refund ? computeAskReplyReturnHoldToRefund(cur) : null;
+      const settled = store.settleRun({
+        runId: run.id,
+        instanceId: activeInstanceId,
+        status: 'cancelled',
+        reason: 'cancelled_before_send',
+        activityText: reasonMessage,
+        ...(preservedWorktreePath
+          ? { result: { warnings: ['worktree_preserved_after_state_change'], preservedWorktreePath } }
+          : {}),
+        refundBudget: refund,
+        ...(returnHoldPostId !== null ? { returnHoldPostId } : {}),
+      });
+      peerCoordinator.revokeToken(run.id);
+      stoppingRunIds.delete(run.id);
+      if (isInline) {
+        peerCoordinator.notifyPeerChildSettled(run.id, settled.run, null);
+        return { settledRun: settled.run, launchItems: [], caseSignal: null };
+      }
+      // R3：发送前取消后若所属 Case 仍处于 running 且段号未变，必须进入正常终态推进并发射段级 .done 信号
+      const freshCase = store.getCase(cur.caseId, { viewer: 'internal_gather' });
+      let launchItems = [];
+      let caseSignal = null;
+      if (freshCase && freshCase.state === 'running' && freshCase.segment === cur.segment) {
+        const triggerPost = store.posts.getPostById(cur.triggerPostId, { viewer: 'internal_gather' });
+        const adv = advancer.advanceAfterRunSettledSync({
+          caseRecord: freshCase,
+          settledRun: settled.run,
+          settledPost: null,
+          triggerPost,
+          actionEval: null,
+        });
+        if (Array.isArray(adv?.launchItems) && adv.launchItems.length > 0) {
+          launchItems = adv.launchItems;
+        }
+        const latestCase = store.getCase(cur.caseId, { viewer: 'internal_gather' });
+        if (latestCase) {
+          const endedAt = settled.run.endedAt ?? clock();
+          if (latestCase.state === 'waiting') {
+            caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'awaiting_human', endedAt };
+          } else if (latestCase.state === 'closed') {
+            caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'completed', endedAt };
+          }
+        }
+      }
+      return { settledRun: settled.run, launchItems, caseSignal };
+    }).then((res) => {
+      if (!res?.settledRun) return;
+      if (res.launchItems?.length > 0) {
+        scheduleLaunchBatch(res.launchItems);
+      }
+      settlement.emitSignalSafe(res.settledRun.id, res.settledRun.status, res.settledRun.endedAt ?? clock());
+      if (res.caseSignal) {
+        settlement.emitSignalSafe(res.caseSignal.signalId, res.caseSignal.status, res.caseSignal.endedAt);
+      }
+    });
+    trackTask(settlementTasks, task);
+    return task;
+  }
+
+  async function launchOneRun({
+    caseRecord,
+    run,
+    member,
+    triggerPost,
+    workspaceInfo = null,
+    deliveryPost = null,
+    replies = null,
+    requireExistingWorkspace = false,
+    dispatcher: itemDispatcher = null,
+  }) {
+    const activeDispatcher = itemDispatcher ?? dispatcher;
+    if (run.input?.parentRunId) {
+      registerParentChildRelation(run.input.parentRunId, run.id);
+    }
+
+    const assertCaseAndRunCurrent = () => {
+      if (draining || disposingCount > 0) {
+        throw new ContractError(ERROR_CODES.BUSY, 'Sidecar 正在排空或释放，停止投递。');
+      }
+      if (stoppingRunIds.has(run.id)) {
+        throw new ContractError(ERROR_CODES.STALE_CONTROL, '运行正在停止，已在发送前拦截。');
+      }
+      const curRun = store.getRun(run.id, { viewer: 'internal_gather' });
+      const curCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+      if (
+        !curRun ||
+        curRun.instanceId !== activeInstanceId ||
+        (curRun.status !== 'starting' && curRun.status !== 'running') ||
+        !curCase ||
+        curCase.state !== 'running' ||
+        curCase.segment !== curRun.segment
+      ) {
+        throw new ContractError(
+          ERROR_CODES.STALE_CONTROL,
+          '委托已暂停、切段或关闭，已在发送前拦截该运行。',
+        );
+      }
+    };
+
+    try {
+      assertCaseAndRunCurrent();
+    } catch (guardErr) {
+      await settleRunCancelledBeforeSend(run, guardErr.message, { refund: true });
+      return;
+    }
+
+    let capRes;
+    try {
+      const hasImages = Array.isArray(caseRecord.config?.imagePaths) && caseRecord.config.imagePaths.length > 0;
+      capRes = await activeDispatcher.checkDriverForMember({
+        member,
+        request: {
+          supportsWorktree:
+            run.access === 'write' &&
+            (caseRecord.config?.workspace?.mode === 'worktree' || caseRecord.config?.workspace?.mode === 'reuse'),
+          ...(hasImages ? { supportsImages: true } : {}),
+        },
+      });
+    } catch (err) {
+      // P1-11：确认未调用 driver.start() 的预检失败统一退回预算
+      const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+      await settlement.settleRunAndAdvance({
+        runId: run.id,
+        rawOutcome: {
+          status: 'blocked',
+          reason: err?.details?.reason || 'driver_unavailable',
+          message: err?.message || '驱动不可用。',
+        },
+        refundBudget: true,
+        returnHoldPostId,
+        enqueueRunLifecycle,
+      });
+      return;
+    }
+
+    let effectiveWorkspaceInfo = workspaceInfo;
+    if (!effectiveWorkspaceInfo) {
+      try {
+        const freshCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+        const wsMode = freshCase?.config?.workspace?.mode || 'direct';
+        const isReattachAttempt =
+          requireExistingWorkspace ||
+          (run.access === 'write' && (wsMode === 'reuse' || (freshCase?.workspaces || []).some((w) => w.kind === 'worktree')));
+        effectiveWorkspaceInfo = await activeDispatcher.prepareWorkspaceBeforeReserve({
+          caseRecord: freshCase || caseRecord,
+          member: { ...member, access: run.access },
+          runId: run.id,
+          expectedSegment: run.segment,
+          requireExisting: isReattachAttempt,
+        });
+      } catch (err) {
+        if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+          await settleRunCancelledBeforeSend(run, err.message, {
+            refund: true,
+            preservedWorktreePath: err?.details?.preservedWorktreePath ?? null,
+          });
+          return;
+        }
+        // P1-5 & P1-11：事务外建树失败落 failed、原树重挂失败落 blocked，确认未启动一律退回预算
+        const freshCaseForMode = store.getCase(run.caseId, { viewer: 'internal_gather' });
+        const isNewWorktreeAttempt =
+          run.access === 'write' &&
+          (freshCaseForMode?.config?.workspace?.mode === 'worktree') &&
+          !(freshCaseForMode?.workspaces || []).some((w) => w.kind === 'worktree' && w.ownerCaseId === run.caseId);
+        const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+        await settlement.settleRunAndAdvance({
+          runId: run.id,
+          rawOutcome: {
+            status: isNewWorktreeAttempt ? 'failed' : 'blocked',
+            reason: err?.details?.reason || (isNewWorktreeAttempt ? 'worktree_prepare_failed' : 'workspace_unavailable'),
+            message: err?.message || '工作区准备或重挂失败。',
+            ...(err?.details?.preservedWorktreePath
+              ? { result: { preservedWorktreePath: err.details.preservedWorktreePath } }
+              : {}),
+          },
+          refundBudget: true,
+          returnHoldPostId,
+          enqueueRunLifecycle,
+        });
+        return;
+      }
+    }
+
+    // 异步准备后、调用驱动 start 与发送前再次严格重查当前 Case 状态与 segment
+    try {
+      assertCaseAndRunCurrent();
+    } catch (guardErr) {
+      await settleRunCancelledBeforeSend(run, guardErr.message, { refund: true });
+      return;
+    }
+
+    const latestCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+    const blindReviewActive = latestCase.blindReviewPending;
+
+    // P1-2：调用 driver.start() 前始终核对并登记本轮真实排他资源键（单一真相源）
+    const preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
+      caseRecord: latestCase,
+      member: { ...member, access: run.access, purpose: run.purpose },
+      run,
+      triggerPost,
+      adapter: run.adapter,
+      workspaceInfo: effectiveWorkspaceInfo,
+    });
+
+    const { spec, mcpServers } = activeDispatcher.prepareRunSpec({
+      caseRecord: latestCase,
+      run,
+      member: { ...member, access: run.access, purpose: run.purpose },
+      triggerPost,
+      deliveryPost,
+      replies,
+      workspaceInfo: effectiveWorkspaceInfo,
+      driverEffectiveCaps: capRes.effective,
+      blindReviewActive,
+      // 仅在确实注入 ovsr-peer MCP 时才按需签发临时 peerToken
+      issuePeerToken: () => peerCoordinator.issueToken(run.id),
+      effectiveInstanceId: activeInstanceId,
+      effectiveMemoryScope: preKeys.effectiveMemoryScope,
+    });
+    const inlinePeerActive = Array.isArray(mcpServers) && mcpServers.length > 0;
+    deadlineByRunId.set(run.id, spec.deadlineAt);
+
+    const ctx = {
+      record(event) {
+        return enqueueRunLifecycle(run.id, () =>
+          store.applyRunEvent({ runId: run.id, instanceId: activeInstanceId, event }),
+        );
+      },
+      beforeSend(binding) {
+        return enqueueRunLifecycle(run.id, () => {
+          assertCaseAndRunCurrent();
+          store.applyRunEvent({ runId: run.id, instanceId: activeInstanceId, event: { type: 'sending' } });
+          if (binding && typeof binding === 'object') {
+            store.applyRunEvent({
+              runId: run.id,
+              instanceId: activeInstanceId,
+              event: { type: 'bound', binding, inlinePeerActive },
+            });
+          }
+          return { runId: run.id, instanceId: activeInstanceId };
+        });
+      },
+      assertCurrent() {
+        assertCaseAndRunCurrent();
+      },
+      progress(activityText) {
+        void enqueueRunLifecycle(run.id, () =>
+          store.applyRunEvent({
+            runId: run.id,
+            instanceId: activeInstanceId,
+            event: { type: 'activity', activityText },
+          }),
+        ).catch(() => {});
+      },
+    };
+
+    const needReserveSessionKey = Boolean(
+      preKeys.sessionKey && !isEquivalentSessionKey(preKeys.sessionKey, run.sessionKey),
+    );
+    const needReserveMemoryKey = Boolean(preKeys.memoryKey && preKeys.memoryKey !== run.memoryKey);
+    const needRecordInlinePeer = run.execution?.inlinePeerActive !== inlinePeerActive;
+    if (needReserveSessionKey || needReserveMemoryKey || needRecordInlinePeer) {
+      try {
+        await enqueueRunLifecycle(run.id, () => {
+          assertCaseAndRunCurrent();
+          store.applyRunEvent({
+            runId: run.id,
+            instanceId: activeInstanceId,
+            event: {
+              type: 'reserve_keys',
+              inlinePeerActive,
+              ...(needReserveSessionKey ? { sessionKey: preKeys.sessionKey } : {}),
+              ...(needReserveMemoryKey ? { memoryKey: preKeys.memoryKey } : {}),
+            },
+          });
+        });
+      } catch (err) {
+        peerCoordinator.revokeToken(run.id);
+        if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+          await settleRunCancelledBeforeSend(run, err.message, { refund: true });
+          return;
+        }
+        const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+        await settlement.settleRunAndAdvance({
+          runId: run.id,
+          rawOutcome: {
+            status: 'blocked',
+            reason: err?.details?.reason || (err?.code === ERROR_CODES.BUSY ? 'resource_busy' : 'reserve_keys_failed'),
+            message: err?.message || '启动前登记排他资源键冲突。',
+          },
+          refundBudget: true,
+          returnHoldPostId,
+          enqueueRunLifecycle,
+        });
+        return;
+      }
+    }
+
+    const driver = driverRegistry.get(run.adapter);
+    if (!driver || typeof driver.start !== 'function') {
+      peerCoordinator.revokeToken(run.id);
+      const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+      await settlement.settleRunAndAdvance({
+        runId: run.id,
+        rawOutcome: {
+          status: 'blocked',
+          reason: 'driver_not_registered',
+          message: `未注册驱动：${run.adapter}`,
+        },
+        refundBudget: true,
+        returnHoldPostId,
+        enqueueRunLifecycle,
+      });
+      return;
+    }
+
+    let handle;
+    try {
+      handle = driver.start(spec, ctx);
+      if (!handle || typeof handle !== 'object' || typeof handle.done?.then !== 'function') {
+        throw new Error('driver.start() 未返回合法句柄（缺少 done Promise）');
+      }
+    } catch (err) {
+      peerCoordinator.revokeToken(run.id);
+      if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+        await settleRunCancelledBeforeSend(run, err.message, { refund: true });
+        return;
+      }
+      // 无法确认 driver.start() 是否已派发，诚实落 unknown 且不退款
+      await settlement.settleRunAndAdvance({
+        runId: run.id,
+        rawOutcome: {
+          status: 'unknown',
+          reason: 'adapter_start_error',
+          message: `适配器启动失败：${err?.message || 'unknown'}`,
+        },
+        enqueueRunLifecycle,
+      });
+      return;
+    }
+
+    handles.set(run.id, handle);
+
+    const settleTask = Promise.resolve(handle.done)
+      .then(
+        (outcome) =>
+          settlement.settleRunAndAdvance({
+            runId: run.id,
+            rawOutcome: outcome,
+            enqueueRunLifecycle,
+          }),
+        (err) =>
+          settlement.settleRunAndAdvance({
+            runId: run.id,
+            rawOutcome: {
+              status: 'unknown',
+              reason: err?.code || 'adapter_error',
+              message: `适配器异常终止：${err?.message || 'unknown'}`,
+            },
+            enqueueRunLifecycle,
+          }),
+      )
+      .finally(async () => {
+        deadlineByRunId.delete(run.id);
+        unregisterParentChildRelation(run.id);
+        stoppingRunIds.delete(run.id);
+        if (settlePromiseByRunId.get(run.id) === settleTask) {
+          settlePromiseByRunId.delete(run.id);
+        }
+        await disposeHandleOnce(handle);
+        if (handles.get(run.id) === handle) {
+          handles.delete(run.id);
+        }
+      });
+
+    settlePromiseByRunId.set(run.id, settleTask);
+    trackTask(settlementTasks, settleTask);
+  }
+
+  function scheduleLaunchBatch(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    for (const item of items) {
+      const task = Promise.resolve()
+        .then(() => launchOneRun(item))
+        .catch((err) => {
+          process.stderr.write(
+            `[case-engine] error stage=launch runId=${String(item?.run?.id || 'unknown')} err=${String(err?.message || err)}\n`,
+          );
+          if (item?.run?.id) {
+            return settlement.settleRunAndAdvance({
+              runId: item.run.id,
+              rawOutcome: {
+                status: 'unknown',
+                reason: 'launch_error',
+                message: `启动运行异常：${String(err?.message || 'unknown').slice(0, 200)}`,
+              },
+              enqueueRunLifecycle,
+            }).catch(() => {});
+          }
+          return undefined;
+        });
+      trackTask(launchTasks, task);
+    }
+  }
+
+  const peerCoordinator = createPeerAskCoordinator({
+    store,
+    dispatcher,
+    getInstanceId: () => activeInstanceId,
+    isDraining: () => draining || disposingCount > 0,
+    isParentStopping: (runId) => stoppingRunIds.has(runId),
+    launchPeerRun: (args) => launchOneRun(args),
+    stopPeerRun: (args) => stopRunInternal(args),
+    clock,
+    defaultTimeoutMs: peerAskTimeoutMs,
+    getParentDeadlineAt: (runId) => deadlineByRunId.get(runId) ?? null,
+  });
+
+  advancer = createCaseAdvancer({
+    store,
+    dispatcher,
+    getInstanceId: () => activeInstanceId,
+    transitionCaseWaiting,
+    transitionCaseClosed,
+    scheduleLaunchBatch,
+    isRunStopping: (runId) => stoppingRunIds.has(runId),
+  });
+
+  settlement = createCaseSettlement({
+    store,
+    worktreeManager,
+    signals,
+    peerCoordinator,
+    advancer,
+    scheduleLaunchBatch,
+    getInstanceId: () => activeInstanceId,
+    isRunStopping: (runId) => stoppingRunIds.has(runId),
+    markPendingHandoverStart: (runId) => { if (runId) pendingHandoverRunIds.add(runId); },
+    markPendingHandoverEnd: (runId) => { if (runId) pendingHandoverRunIds.delete(runId); },
+    transitionCaseWaiting,
+    runsDir,
+    clock,
+  });
+
+  return {
+    getInstanceId: () => activeInstanceId,
+
+    /**
+     * 启动新委托（支持 single / consult / review_loop / salon 及 dispatch 归一化）。
+     */
+    async startCase({
+      actor = null,
+      input,
+      kind = null,
+      project = null,
+      workspace = null,
+      hasExplicitTarget = null,
+      precomputedIntent = null,
+      workersState: startWorkersState = null,
+    } = {}) {
+      if (draining || disposingCount > 0) {
+        throw new ContractError(ERROR_CODES.BUSY, 'Case 引擎正在排空或释放，暂不接受新委托。');
+      }
+
+      // 幂等重放先于驱动探测、新注册表严格校验与工作树准备
+      const replay = prepareControlReplayIntent({
+        store,
+        input,
+        kind,
+        precomputedIntent,
+        fallbackRegistry: kind === 'dispatch' ? dispatcher.snapshotWorkersState() : null,
+      });
+      if (replay) {
+        return store.startCase({
+          actor,
+          input,
+          kind,
+          project,
+          workspace,
+          instanceId: activeInstanceId,
+          hasExplicitTarget,
+          precomputedIntent: replay.replayIntent,
+        });
+      }
+
+      // 单次 start 全程锁定冻结 workersState 快照，消除并发热读 TOCTOU 竞态
+      const pinnedWorkersState = snapshotWorkersState(startWorkersState ?? dispatcher.snapshotWorkersState());
+      const scopedDispatcher = dispatcher.withWorkersState(pinnedWorkersState);
+      const computedIntent =
+        precomputedIntent ??
+        buildCanonicalIntentForIdempotency(input, {
+          kind,
+          ...(kind === 'dispatch' ? { registry: pinnedWorkersState } : {}),
+        });
+      const { normalized } = computedIntent;
+      if (normalized.action !== 'start') {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'startCase 仅接受 start 或 dispatch 意图。');
+      }
+
+      // 单发委托若携带 threadId / ephemeral，须校验生效驱动为 codex-gpt（防改绑槽位漏过运行期校验）
+      if (normalized.template === 'single' && (normalized.threadId !== undefined || normalized.ephemeral === true)) {
+        const singleAdapter = scopedDispatcher.resolveAdapterForMember(normalized.members[0]);
+        if (singleAdapter !== 'codex-gpt') {
+          throw new ContractError(
+            ERROR_CODES.INVALID_INPUT,
+            `单发委托成员 ${normalized.members[0].workerId} 当前绑定驱动 ${singleAdapter}，不支持 threadId / ephemeral。`,
+            { reason: 'driver_param_unsupported' },
+          );
+        }
+      }
+
+      // 事前核对初始关键成员驱动可用性（避免建 Case 后立即空挂；透传结果避免后续阶段重复探测）
+      const initialMembers =
+        normalized.template === 'review_loop'
+          ? [normalized.members.find((m) => m.role === 'author') ?? normalized.members[0]]
+          : normalized.members;
+      const hasImages = Array.isArray(normalized.imagePaths) && normalized.imagePaths.length > 0;
+      const precheckedCapsByMemberId = {};
+      for (const m of initialMembers) {
+        precheckedCapsByMemberId[m.id] = await scopedDispatcher.checkDriverForMember({
+          member: m,
+          request: {
+            supportsWorktree: normalized.workspace?.mode === 'worktree' && m.access === 'write',
+            ...(hasImages ? { supportsImages: true } : {}),
+          },
+        });
+      }
+
+      const executionSnapshots = {};
+      const preStartKeysByMemberId = {};
+      for (const m of normalized.members) {
+        const adapter = scopedDispatcher.resolveAdapterForMember(m);
+        executionSnapshots[m.id] = scopedDispatcher.buildSnapshotForMember(m, adapter);
+        if (normalized.template === 'single') {
+          const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
+            caseRecord: {
+              id: null,
+              projectId: project?.projectId ?? normalized.projectId ?? null,
+              projectRoot: project?.root ?? normalized.projectPath ?? null,
+              config: {
+                ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
+                workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
+              },
+            },
+            member: m,
+            triggerPost: null,
+            adapter,
+            workspaceInfo: workspace ? { workspace } : null,
+          });
+          if (preKeys.sessionKey || preKeys.memoryKey) {
+            preStartKeysByMemberId[m.id] = preKeys;
+          }
+        }
+      }
+
+      // P1-5：全部 single 模板（含 isolation='worktree' / 'reuse'）均在同一短事务预分配稳定 runId 并持久化至 receipt_json
+      const useMinimalSingleWrite = normalized.template === 'single';
+
+      const created = store.startCase({
+        actor,
+        input,
+        kind,
+        project,
+        workspace,
+        instanceId: activeInstanceId,
+        executionSnapshots,
+        ...(Object.keys(preStartKeysByMemberId).length > 0 ? { preStartKeysByMemberId } : {}),
+        ...(useMinimalSingleWrite ? {} : { initialRuns: [] }),
+        hasExplicitTarget,
+        precomputedIntent: computedIntent,
+      });
+
+      if (created.replayed) {
+        return created;
+      }
+
+      let advRes;
+      try {
+        advRes = await advancer.advanceOnCaseStart({
+          caseRecord: created.case,
+          precheckedCapsByMemberId,
+          dispatcher: scopedDispatcher,
+        });
+      } catch (err) {
+        // P1-6 & P1-8：start 后续 Run 预留失败时，仅在原段仍为 running 时收口 waiting
+        if (!(err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL)) {
+          transitionCaseWaiting(created.case, err?.details?.reason || err?.code || 'start_advance_failed', {
+            expectedSegment: created.case.segment,
+          });
+        }
+        throw err;
+      }
+
+      const refreshed = store.getCase(created.case.id, { viewer: 'external' });
+
+      return {
+        receipt: created.receipt,
+        case: refreshed,
+        runs: advRes?.runs ?? created.runs ?? [],
+        replayed: false,
+      };
+    },
+
+    /**
+     * 执行 pause / resume / close / release 控制动作。
+     */
+    async controlCase({ actor = null, input, precomputedIntent = null } = {}) {
+      if (draining || disposingCount > 0) {
+        throw new ContractError(ERROR_CODES.BUSY, 'Case 引擎正在排空或释放，暂不接受控制动作。');
+      }
+      const res = store.controlCase({ actor, input, precomputedIntent });
+      if (res.replayed) {
+        return res;
+      }
+      if (input?.action === 'resume') {
+        try {
+          await advancer.advanceOnResume({
+            caseRecord: res.case,
+            resumeInput: input,
+            controlPost: res.controlPost ?? null,
+          });
+        } catch (err) {
+          // P1-6 & P1-8：resume 后续 Run 预留失败时，仅在原段仍为 running 时收口 waiting
+          if (!(err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL)) {
+            transitionCaseWaiting(res.case, err?.details?.reason || err?.code || 'resume_advance_failed', {
+              expectedSegment: res.case.segment,
+            });
+          }
+          throw err;
+        }
+        return {
+          ...res,
+          case: store.getCase(res.case.id, { viewer: 'external' }),
+        };
+      }
+      if (input?.action === 'close') {
+        settlement.emitSignalSafe(`${res.case.id}.s${res.case.segment}`, 'completed', clock());
+      } else if (input?.action === 'pause') {
+        settlement.emitSignalSafe(`${res.case.id}.s${res.case.segment}`, 'awaiting_human', clock());
+      }
+      return res;
+    },
+
+    /**
+     * 停止单个 Run（先脱离 runQueues 取消轮内等待并级联停止子 Run，再中断自身句柄）。
+     */
+    stopRun: stopRunInternal,
+
+    /**
+     * 停止整份委托：先冻结推进（转 waiting），再按 capabilities.stop 逐一中断所有在途子 Run，诚实返回 unresolvedRunIds。
+     */
+    async stopCase({ actor = null, caseId, expectedRevision = null, reason = 'stopped' } = {}) {
+      const target = store.getCase(caseId, { viewer: 'internal_gather' });
+      if (!target) {
+        throw new ContractError(ERROR_CODES.NOT_FOUND, `委托不存在：${caseId}`);
+      }
+      if (expectedRevision !== null && target.revision !== expectedRevision) {
+        throw new ContractError(
+          ERROR_CODES.STALE_CONTROL,
+          `委托版本不匹配（期望 revision=${expectedRevision}，当前 revision=${target.revision}）。`,
+        );
+      }
+
+      // 1) 先冻结状态阻止新 Run 启动（内部 pause 帖使用独立 autoReqId，不占用外部 stop requestId，以便 service 完整落账停止回执）
+      let frozenCase = target;
+      if (target.state === 'running') {
+        const ctrl = store.controlCase({
+          actor: actor ?? { subject: 'system' },
+          input: {
+            action: 'pause',
+            requestId: autoReqId('stop', target.id),
+            caseId: target.id,
+            expectedRevision: target.revision,
+            reason,
+          },
+        });
+        frozenCase = ctrl.case;
+      }
+
+      // 2) 找出所有活跃 Run 并逐一中断（stopRunInternal 内部先行同步冻结、取消轮内等待并级联停止子 Run）
+      const latest = store.getCase(caseId, { viewer: 'internal_gather' });
+      const allRuns = latest?.runs || [];
+      const activeRuns = allRuns.filter(
+        (r) => isActiveRunStatus(r.status) || pendingHandoverRunIds.has(r.id),
+      );
+
+      const stoppedRunIds = [];
+      const unresolvedRunIds = [];
+      // 既有的未核实 unknown（尚未显式 release）亦须诚实计入 unresolvedRunIds
+      for (const r of allRuns) {
+        if (r.status === 'unknown' && r.releasedAt === null && !unresolvedRunIds.includes(r.id)) {
+          unresolvedRunIds.push(r.id);
+        }
+      }
+      for (const r of activeRuns) {
+        const res = await stopRunInternal({ runId: r.id, reason });
+        if (Array.isArray(res.unresolvedRunIds)) {
+          for (const u of res.unresolvedRunIds) {
+            if (!unresolvedRunIds.includes(u)) unresolvedRunIds.push(u);
+          }
+        }
+        const confirmedStopped =
+          res.status &&
+          isTerminalRunStatus(res.status) &&
+          res.status !== 'unknown' &&
+          !res.unresolvedRunIds?.includes(r.id);
+        if (confirmedStopped) {
+          stoppedRunIds.push(r.id);
+        } else if (!unresolvedRunIds.includes(r.id)) {
+          unresolvedRunIds.push(r.id);
+        }
+      }
+
+      settlement.emitSignalSafe(`${frozenCase.id}.s${frozenCase.segment}`, 'awaiting_human', clock());
+      return {
+        caseId: frozenCase.id,
+        state: frozenCase.state,
+        revision: frozenCase.revision,
+        segment: frozenCase.segment,
+        stoppedRunIds,
+        unresolvedRunIds,
+      };
+    },
+
+    /**
+     * 可选轮内单工具 ask_peer HTTP 入口。
+     */
+    handlePeerAsk(payload) {
+      return peerCoordinator.handlePeerAsk(payload);
+    },
+
+    /**
+     * 崩溃恢复：仅将旧实例在途 Run 置 unknown/handle_lost，不重投已发任务、不释放 writer_run_id / session_key / memory_key。
+     */
+    recover({ instanceId: nextInstanceId } = {}) {
+      const recovered = store.recover({ instanceId: nextInstanceId });
+      activeInstanceId = recovered.instanceId;
+      return recovered;
+    },
+
+    /**
+     * 是否仍有在途工作。
+     */
+    hasInFlightWork() {
+      return (
+        handles.size > 0 ||
+        pendingHandleDisposes.size > 0 ||
+        pendingHandoverRunIds.size > 0 ||
+        runQueues.size > 0 ||
+        settlementTasks.size > 0 ||
+        launchTasks.size > 0 ||
+        peerCoordinator.hasPendingWaiters()
+      );
+    },
+
+    /**
+     * 等待当前已派发的异步启动与结算队列静稳（供测试与优雅关停使用）。
+     */
+    async waitForIdle({ timeoutMs = 5_000 } = {}) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const pending = [
+          ...Array.from(launchTasks),
+          ...Array.from(settlementTasks),
+          ...Array.from(runQueues.values()),
+          ...peerCoordinator.getPendingTasks(),
+          ...Array.from(pendingHandleDisposes),
+        ];
+        if (pending.length === 0) return true;
+        const remain = Math.max(1, deadline - Date.now());
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise((r) => setTimeout(r, remain)),
+        ]);
+      }
+      return false;
+    },
+
+    /**
+     * 优雅停机释放全部活跃句柄与在途轮内等待。
+     */
+    async disposeAll({ timeoutMs = 10_000 } = {}) {
+      draining = true;
+      disposingCount += 1;
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      try {
+        peerCoordinator.cancelAllWaiters('engine_disposing');
+        for (const handle of handles.values()) {
+          void disposeHandleOnce(handle);
+        }
+        for (let wave = 0; wave < 32; wave += 1) {
+          const waitList = [
+            ...Array.from(pendingHandleDisposes),
+            ...Array.from(launchTasks),
+            ...Array.from(settlementTasks),
+            ...Array.from(runQueues.values()),
+            ...peerCoordinator.getPendingTasks(),
+          ];
+          if (waitList.length === 0) break;
+          const remain = Math.max(0, deadline - Date.now());
+          if (remain === 0) break;
+          await Promise.race([
+            Promise.allSettled(waitList),
+            new Promise((r) => setTimeout(r, remain)),
+          ]);
+        }
+        handles.clear();
+      } finally {
+        disposingCount -= 1;
+      }
+    },
+  };
+}

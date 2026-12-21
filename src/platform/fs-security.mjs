@@ -1,0 +1,648 @@
+// 常规本地文件系统 I/O、有界读写、原子写、配置互斥锁与 Worker 环境黑名单清洗模块（零 ACL/icacls/重解析点禁令）。
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ContractError, ERROR_CODES, normalizeRelPath } from '../shared/contract.mjs';
+import {
+  isNetworkPath,
+  isWithinRootWin,
+  normalizeWinPath,
+} from '../shared/paths.mjs';
+import { EXTENDED_DRIVE_RE } from '../shared/primitives.mjs';
+import { decodeWorkspaceInputPath, foldPathForCompare } from '../shared/workspace.mjs';
+
+const DEFAULT_WINDOWS_SYSTEM_ROOT = 'C:\\Windows';
+const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
+const EXTENDED_LOCAL_PREFIX_RE = /^[/\\]{2}\?[/\\]/;
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * 统一本地绝对路径纯词法判定（Windows 下支持盘符与 \\?\X:\ 扩展盘符，禁空字节、拒网络路径、默认拒绝 ADS 冒号）。
+ */
+export function isLocalAbsolutePath(rawPath, { rejectAds = true, platform = process.platform } = {}) {
+  if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
+    return false;
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || isNetworkPath(rawPath) || isNetworkPath(trimmed)) {
+    return false;
+  }
+  const driveMatch = trimmed.match(EXTENDED_DRIVE_RE);
+  const cleaned = driveMatch ? driveMatch[1] : trimmed;
+  if (platform === 'win32') {
+    if (!WIN_DRIVE_ABS_RE.test(cleaned)) {
+      return false;
+    }
+    if (rejectAds && cleaned.slice(2).includes(':')) {
+      return false;
+    }
+    return true;
+  }
+  return path.posix.isAbsolute(cleaned);
+}
+
+/**
+ * 统一本地盘符绝对 .exe 路径纯词法校验（拒空字节、网络路径、非盘符绝对、ADS 冒号、非 .exe 扩展名）。
+ */
+export function isLocalAbsoluteExePath(rawPath) {
+  if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
+    return false;
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || isNetworkPath(rawPath) || isNetworkPath(trimmed)) {
+    return false;
+  }
+  return WIN_DRIVE_ABS_RE.test(trimmed) && !trimmed.slice(2).includes(':') && /\.exe$/i.test(trimmed);
+}
+
+/**
+ * 统一本地 Windows 路径词法校验与规范化（复用 src/shared/paths.mjs 原语）。
+ */
+export function normalizeLocalWinPathLexical(rawPath) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0 || rawPath.includes('\0')) {
+    return { ok: false, reason: 'empty_or_invalid' };
+  }
+  const trimmed = rawPath.trim();
+  if (isNetworkPath(rawPath) || isNetworkPath(trimmed)) {
+    return { ok: false, reason: 'network' };
+  }
+  const cleaned = EXTENDED_LOCAL_PREFIX_RE.test(trimmed) ? trimmed.slice(4) : trimmed;
+  if (cleaned.split(/[/\\]+/).includes('..')) {
+    return { ok: false, reason: 'traversal' };
+  }
+  if (!WIN_DRIVE_ABS_RE.test(cleaned)) {
+    return { ok: false, reason: 'not_local_abs' };
+  }
+  if (cleaned.slice(2).includes(':')) {
+    return { ok: false, reason: 'ads' };
+  }
+  let normalized;
+  try {
+    normalized = normalizeWinPath(cleaned);
+  } catch {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (isNetworkPath(normalized)) {
+    return { ok: false, reason: 'network' };
+  }
+  return { ok: true, cleaned, normalized };
+}
+
+/**
+ * 解析 Windows 系统目录（纯词法校验）：仅接受本地盘符绝对路径且非网络/UNC 路径，否则回落 C:\Windows。
+ */
+export function resolveWindowsSystemRoot(env = process.env) {
+  const raw = env?.SystemRoot || env?.SYSTEMROOT || env?.WINDIR || DEFAULT_WINDOWS_SYSTEM_ROOT;
+  if (typeof raw === 'string' && !raw.includes('\0')) {
+    const trimmed = raw.trim();
+    if (WIN_DRIVE_ABS_RE.test(trimmed) && !isNetworkPath(trimmed)) {
+      try {
+        return normalizeWinPath(trimmed);
+      } catch {
+        return DEFAULT_WINDOWS_SYSTEM_ROOT;
+      }
+    }
+  }
+  return DEFAULT_WINDOWS_SYSTEM_ROOT;
+}
+
+/**
+ * 常规 realpath 解析：优先 realpathSync.native，在 Windows 沙盒 EPERM/EACCES 时回落 realpathSync。
+ */
+export function realpathSafe(targetPath, { fsImpl = fs } = {}) {
+  if (typeof fsImpl?.realpathSync?.native === 'function') {
+    try {
+      return fsImpl.realpathSync.native(targetPath);
+    } catch (err) {
+      if (err?.code !== 'EPERM' && err?.code !== 'EACCES') {
+        throw err;
+      }
+    }
+  }
+  return fsImpl.realpathSync(targetPath);
+}
+
+/**
+ * 常规解析已存在的本地目录（允许 symlink / Junction / 8.3 短名，仅拒网络路径与非目录）。
+ */
+export function resolveRealLocalDir(rawPath, { fsImpl = fs, platform = process.platform } = {}) {
+  const decoded = decodeWorkspaceInputPath(rawPath, { platform });
+  if (!decoded.ok) {
+    return {
+      ok: false,
+      reason: decoded.reason === 'network' ? 'network' : decoded.reason === 'empty' ? 'empty' : 'invalid',
+      normalized: null,
+      message: decoded.message,
+    };
+  }
+  const norm = decoded.path;
+  let st;
+  try {
+    st = fsImpl.statSync(norm);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: false, reason: 'missing', normalized: norm, message: `目录不存在：${norm}` };
+    }
+    return { ok: false, reason: 'unreadable', errno: err?.code || null, normalized: norm, message: `无法访问目录：${norm}` };
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, reason: 'not_dir', normalized: norm, message: `路径不是目录：${norm}` };
+  }
+  let realRaw;
+  try {
+    realRaw = realpathSafe(norm, { fsImpl });
+  } catch {
+    realRaw = norm;
+  }
+  const realDecoded = decodeWorkspaceInputPath(realRaw, { platform });
+  if (!realDecoded.ok) {
+    return {
+      ok: false,
+      reason: realDecoded.reason === 'network' ? 'network' : 'invalid',
+      normalized: norm,
+      message: realDecoded.message,
+    };
+  }
+  return { ok: true, path: realDecoded.path, normalized: norm };
+}
+
+/**
+ * 规范化并按需创建插件数据目录（仅由宿主注入 --plugin-data / PLUGIN_DATA，无固定桌面根硬编码与 ACL 校验）。
+ */
+export function normalizeLocalDataDir(rawPath, { ensureDir = false, platform = process.platform, fsImpl = fs } = {}) {
+  const decoded = decodeWorkspaceInputPath(rawPath, { platform });
+  if (!decoded.ok) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `插件数据目录路径非法：${decoded.message || String(rawPath ?? '')}`,
+    );
+  }
+  const norm = decoded.path;
+  if (ensureDir) {
+    fsImpl.mkdirSync(norm, { recursive: true });
+    const st = fsImpl.statSync(norm);
+    if (!st.isDirectory()) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `插件数据目录不是有效目录：${norm}`);
+    }
+    try {
+      const real = decodeWorkspaceInputPath(realpathSafe(norm, { fsImpl }), { platform });
+      if (real.ok) return real.path;
+    } catch {}
+  }
+  return norm;
+}
+
+/**
+ * 校验相对路径安全且位于目标根目录内部（允许祖先 symlink / Junction / 8.3 短名）。
+ */
+export function assertRelativeSafePath(rel, projectRoot, { fsImpl = fs, platform = process.platform } = {}) {
+  const rootCheck = resolveRealLocalDir(projectRoot, { fsImpl, platform });
+  if (!rootCheck.ok) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, rootCheck.message || `项目根目录不可用：${String(projectRoot ?? '')}`);
+  }
+  const normalizedRel = normalizeRelPath(rel, 'rel');
+  const isWin = /^[A-Za-z]:[\\/]/.test(rootCheck.path);
+  const pathApi = isWin ? path.win32 : path.posix;
+  const candidate = pathApi.join(rootCheck.path, ...normalizedRel.split('/'));
+  const normCandidate = isWin ? normalizeWinPath(candidate) : path.posix.normalize(candidate);
+  const inside = isWin
+    ? isWithinRootWin(normCandidate, rootCheck.path)
+    : normCandidate === rootCheck.path || normCandidate.startsWith(`${rootCheck.path.replace(/\/+$/, '')}/`);
+  if (!inside) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `相对路径越界：${normalizedRel}`);
+  }
+  return {
+    normalizedRel,
+    resolvedPath: normCandidate,
+    realRoot: rootCheck.path,
+  };
+}
+
+/**
+ * 常规有界二进制文件读取（零 ACL / 身份锁 / 硬链接拦截）。
+ */
+export function readBoundedFileSync({ targetPath, maxBytes = null, fsImpl = fs } = {}) {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0 || targetPath.includes('\0')) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (isNetworkPath(targetPath)) {
+    return { ok: false, reason: 'network' };
+  }
+  let fd;
+  try {
+    fd = fsImpl.openSync(targetPath, 'r');
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: false, reason: 'missing', errno: err.code };
+    }
+    return { ok: false, reason: 'unreadable', errno: err?.code || null };
+  }
+  try {
+    const st = fsImpl.fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, reason: 'not_file' };
+    }
+    const fileSize = st.size;
+    if (maxBytes === null || maxBytes === undefined) {
+      return { ok: true, fileSize, stat: st, buffer: Buffer.alloc(0) };
+    }
+    const cap = Math.max(0, Math.floor(maxBytes));
+    const toRead = Math.min(fileSize, cap);
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = fsImpl.readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return {
+      ok: true,
+      fileSize,
+      stat: st,
+      truncated: fileSize > cap,
+      buffer: offset === toRead ? buf : buf.subarray(0, offset),
+    };
+  } catch (err) {
+    return { ok: false, reason: 'unreadable', errno: err?.code || null };
+  } finally {
+    try { fsImpl.closeSync(fd); } catch {}
+  }
+}
+
+/**
+ * 严格 UTF-8 有界文本读取（拒绝超限截断、NUL 二进制与非法 UTF-8；允许 symlink / Junction / 硬链接）。
+ */
+export function readBoundedTextFileStrict({ targetPath, maxBytes = 10 * 1024 * 1024, fsImpl = fs } = {}) {
+  const raw = readBoundedFileSync({ targetPath, maxBytes, fsImpl });
+  if (!raw.ok) return raw;
+  if (raw.truncated) {
+    return { ok: false, reason: 'truncated', fileSize: raw.fileSize };
+  }
+  if (raw.buffer.includes(0)) {
+    return { ok: false, reason: 'binary', fileSize: raw.fileSize };
+  }
+  try {
+    const text = STRICT_UTF8_DECODER.decode(raw.buffer);
+    return { ok: true, text, fileSize: raw.fileSize, stat: raw.stat };
+  } catch {
+    return { ok: false, reason: 'invalid_utf8', fileSize: raw.fileSize };
+  }
+}
+
+/**
+ * 常规有界 JSON 文件读取（ENOENT 在 allowMissing=true 时返回 { ok: false, reason: 'missing' }）。
+ */
+export function readJsonFileSafe(
+  filePath,
+  { maxBytes = 1024 * 1024, allowMissing = true, fsImpl = fs } = {},
+) {
+  const raw = readBoundedTextFileStrict({ targetPath: filePath, maxBytes, fsImpl });
+  if (!raw.ok) {
+    if (raw.reason === 'missing' && allowMissing) {
+      return { ok: false, reason: 'missing', errno: raw.errno || 'ENOENT' };
+    }
+    if (raw.reason === 'not_file') {
+      return { ok: false, reason: 'invalid_file' };
+    }
+    if (raw.reason === 'truncated') {
+      return { ok: false, reason: 'too_large', fileSize: raw.fileSize };
+    }
+    return { ok: false, reason: 'unreadable', errno: raw.errno || null };
+  }
+  try {
+    const data = JSON.parse(raw.text);
+    return { ok: true, data, fileSize: raw.fileSize, stat: raw.stat };
+  } catch {
+    return { ok: false, reason: 'corrupt_json' };
+  }
+}
+
+/**
+ * 常规原子 JSON 写入（临时文件 wx 创建 -> 写入 -> rename 替换，失败清理临时文件；零 ACL 校验）。
+ */
+export function writeJsonAtomic(filePath, value, { fsImpl = fs } = {}) {
+  const dir = path.dirname(filePath);
+  if (typeof fsImpl.mkdirSync === 'function') {
+    fsImpl.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const payload = `${JSON.stringify(value, null, 2)}\n`;
+  let fd = null;
+  try {
+    fd = fsImpl.openSync(tmpPath, 'wx', 0o600);
+    fsImpl.writeFileSync(fd, payload, 'utf8');
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try { fsImpl.closeSync(fd); } catch {}
+    }
+    try { fsImpl.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+/**
+ * 轻量独占配置文件锁（基于 openSync('wx')，竞争失败立即抛 BUSY，绝不按 PID 强拆锁）。
+ */
+export function acquireConfigWriteLock(dataDir, { fsImpl = fs, stderr = process.stderr } = {}) {
+  if (typeof dataDir !== 'string' || dataDir.trim().length === 0) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '配置锁目录不能为空。');
+  }
+  if (typeof fsImpl.mkdirSync === 'function') {
+    fsImpl.mkdirSync(dataDir, { recursive: true });
+  }
+  const lockPath = path.join(dataDir, '.config-write.lock');
+  let fd;
+  try {
+    fd = fsImpl.openSync(lockPath, 'wx', 0o600);
+    if (typeof fsImpl.writeSync === 'function') {
+      try {
+        fsImpl.writeSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }));
+      } catch {}
+    }
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        '另一本机配置操作正在执行或上次异常退出残留写锁，已拒绝并发写入（确认无并发配置进程后可清理数据目录内 .config-write.lock）。',
+      );
+    }
+    throw new ContractError(ERROR_CODES.UNSUPPORTED, `无法获取配置独占写锁（${err?.code || 'IO_ERROR'}）。`);
+  }
+
+  let released = false;
+  return {
+    lockPath,
+    release() {
+      if (released) return { ok: true };
+      released = true;
+      try {
+        fsImpl.closeSync(fd);
+      } catch {}
+      try {
+        fsImpl.unlinkSync(lockPath);
+        return { ok: true };
+      } catch (err) {
+        if (err?.code === 'ENOENT') return { ok: true };
+        stderr?.write?.(`[ctl] 警告：释放配置写锁失败（errno=${err?.code || 'UNKNOWN'}），若后续提示 BUSY 请人工核查并清理 .config-write.lock。\n`);
+        return { ok: false, errno: err?.code || null };
+      }
+    },
+  };
+}
+
+/**
+ * 在配置独占写锁保护下执行临界区函数，结束后无论成败均释放锁。
+ */
+export async function withConfigWriteLock(dataDir, fn, { fsImpl = fs, stderr = process.stderr } = {}) {
+  const lock = acquireConfigWriteLock(dataDir, { fsImpl, stderr });
+  try {
+    return await fn();
+  } finally {
+    lock.release();
+  }
+}
+
+/**
+ * 常量时间 UTF-8 字符串相等比对（防时序探测，供 IPC 与 peer-ask 共用）。
+ */
+export function safeEqualUtf8(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * 校验 runId 是否为安全的单段目录名。
+ */
+export function isSafeRunIdSegment(runId) {
+  return (
+    typeof runId === 'string' &&
+    runId.length > 0 &&
+    runId.trim() === runId &&
+    runId !== '.' &&
+    runId !== '..' &&
+    !/[/\\:\0]/.test(runId)
+  );
+}
+
+/**
+ * 校验归档产物文件名是否与请求类型匹配（report 仅放行顶层 .md，diff 仅放行 diff.patch）。
+ */
+export function isAllowedArtifactLeaf(kind, leafName) {
+  if (
+    typeof leafName !== 'string' ||
+    leafName.length === 0 ||
+    leafName === '.' ||
+    leafName === '..' ||
+    /[/\\:\0]/.test(leafName)
+  ) {
+    return false;
+  }
+  const lower = leafName.toLowerCase();
+  if (kind === 'diff') {
+    return lower === 'diff.patch';
+  }
+  return lower.endsWith('.md') && lower.length > 3;
+}
+
+/**
+ * 跳过缓冲区头部最多 3 个孤立的 UTF-8 续字节（0x80..0xBF），返回对齐后的起始偏移。
+ */
+export function trimIncompleteUtf8Head(buffer) {
+  let start = 0;
+  while (start < buffer.length && start < 3 && (buffer[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return start;
+}
+
+/**
+ * 截去缓冲区尾部被字节上限切断的不完整 UTF-8 多字节序列，返回有效字节长度。
+ */
+export function trimIncompleteUtf8Tail(buffer, totalRead, totalSize) {
+  let validLen = totalRead;
+  if (totalRead < totalSize && validLen > 0) {
+    let leadIdx = validLen - 1;
+    let contCount = 0;
+    while (leadIdx >= 0 && contCount < 3 && (buffer[leadIdx] & 0xc0) === 0x80) {
+      leadIdx -= 1;
+      contCount += 1;
+    }
+    if (leadIdx >= 0) {
+      const lead = buffer[leadIdx];
+      let expected = 1;
+      if ((lead & 0xe0) === 0xc0) expected = 2;
+      else if ((lead & 0xf0) === 0xe0) expected = 3;
+      else if ((lead & 0xf8) === 0xf0) expected = 4;
+      if (expected > 1 && validLen - leadIdx < expected) {
+        validLen = leadIdx;
+      }
+    }
+  }
+  return validLen;
+}
+
+function isInsideDirWin(candidatePath, baseDir) {
+  if (!candidatePath || !baseDir) return false;
+  try {
+    return isWithinRootWin(normalizeWinPath(candidatePath), normalizeWinPath(baseDir));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 核验并返回归档目录内的授权产物绝对路径（兼容祖先目录 symlink/Junction/8.3 短名并拦截越界与 UNC）。
+ */
+export function resolveAuthorizedArtifactPathForDir(resolvedRunsDir, runId, targetPath, kind) {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+    return null;
+  }
+  if (targetPath.includes('\0') || isNetworkPath(targetPath) || isNetworkPath(targetPath.trim())) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径非法，已拒绝读取。');
+  }
+
+  if (resolvedRunsDir) {
+    if (!isLocalAbsolutePath(targetPath)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径非法或越界，已拒绝读取。');
+    }
+    if (!isSafeRunIdSegment(runId)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '运行归档目录标识非法，已拒绝读取。');
+    }
+    const trimmedTarget = targetPath.trim();
+    const cleanedForLex = trimmedTarget.replace(/^[/\\]{2}\?[/\\](?=[a-zA-Z]:[/\\])/, '');
+    if (cleanedForLex.split(/[/\\]+/).includes('..') || cleanedForLex.slice(2).includes(':')) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径非法或越界，已拒绝读取。');
+    }
+
+    const normTarget = normalizeWinPath(trimmedTarget);
+    const leafName = path.win32.basename(normTarget);
+    if (!isAllowedArtifactLeaf(kind, leafName)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物文件名与类型不符，已拒绝读取。');
+    }
+
+    const lexicalRunsDir = normalizeWinPath(resolvedRunsDir);
+    const lexicalExpectedRunDir = normalizeWinPath(path.win32.join(lexicalRunsDir, runId));
+    let runsDirExists = true;
+    let realRunsDir = lexicalRunsDir;
+    try {
+      const rr = realpathSafe(resolvedRunsDir);
+      if (isNetworkPath(rr)) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, '运行归档根目录解析为网络路径，已拒绝读取。');
+      }
+      realRunsDir = normalizeWinPath(rr);
+    } catch (err) {
+      if (err instanceof ContractError) throw err;
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        runsDirExists = false;
+      }
+    }
+
+    const expectedRunDir = normalizeWinPath(path.win32.join(realRunsDir, runId));
+    let runDirExists = runsDirExists;
+    let realExpectedRunDir = expectedRunDir;
+    if (runsDirExists) {
+      try {
+        const rrd = realpathSafe(expectedRunDir);
+        if (isNetworkPath(rrd)) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, '运行归档目录解析为网络路径，已拒绝读取。');
+        }
+        realExpectedRunDir = normalizeWinPath(rrd);
+      } catch (err) {
+        if (err instanceof ContractError) throw err;
+        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+          runDirExists = false;
+        }
+      }
+    }
+
+    if (!runDirExists) {
+      if (!isInsideDirWin(normTarget, expectedRunDir) && !isInsideDirWin(normTarget, lexicalExpectedRunDir)) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径越界，已拒绝读取。');
+      }
+      return null;
+    }
+
+    let candidatePath = normTarget;
+    if (!isInsideDirWin(normTarget, realExpectedRunDir)) {
+      const parentDir = normalizeWinPath(path.win32.dirname(normTarget));
+      let realParent = null;
+      try {
+        realParent = normalizeWinPath(realpathSafe(parentDir));
+      } catch {
+        realParent = null;
+      }
+      if (realParent && foldPathForCompare(realParent) === foldPathForCompare(realExpectedRunDir)) {
+        candidatePath = normalizeWinPath(path.win32.join(realExpectedRunDir, leafName));
+      } else {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径越界，已拒绝读取。');
+      }
+    }
+
+    let rawRealTarget;
+    try {
+      rawRealTarget = realpathSafe(candidatePath);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+      throw err;
+    }
+    if (isNetworkPath(rawRealTarget)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径解析为网络路径，已拒绝读取。');
+    }
+    const realTarget = normalizeWinPath(rawRealTarget);
+    if (
+      isNetworkPath(realTarget) ||
+      foldPathForCompare(normalizeWinPath(path.win32.dirname(realTarget))) !== foldPathForCompare(realExpectedRunDir) ||
+      !isAllowedArtifactLeaf(kind, path.win32.basename(realTarget))
+    ) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径越界，已拒绝读取。');
+    }
+    return realTarget;
+  }
+
+  let rawRealTarget;
+  try {
+    rawRealTarget = realpathSafe(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+    throw err;
+  }
+  if (isNetworkPath(rawRealTarget)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '产物路径解析为网络路径，已拒绝读取。');
+  }
+  return normalizeWinPath(rawRealTarget);
+}
+
+export const STRIP_CODEX_ENV_RE = /^(ANTIGRAVITY_|PLUGIN_DATA$|PLUGIN_ROOT$)/i;
+
+/**
+ * 判定是否为需要剔除的 Worker/Codex 子进程环境变量键（黑名单清洗，保留代理/证书/工具链变量）。
+ */
+export function shouldStripWorkerEnvKey(key) {
+  return (
+    /^ANTIGRAVITY_CSRF_TOKEN$/i.test(key) ||
+    /^ANTIGRAVITY_LS_ADDRESS$/i.test(key) ||
+    /^PLUGIN_/i.test(key) ||
+    STRIP_CODEX_ENV_RE.test(key) ||
+    /^AGY_OVERSEER_WORKER_ROLE$/i.test(key)
+  );
+}
+
+/**
+ * 构造 Worker/探针子进程环境：黑名单剔除宿主敏感变量（保留代理/证书/工具链变量），并注入 AGY_OVERSEER_WORKER_ROLE（默认 acp）。
+ */
+export function buildWorkerEnv(baseEnv = process.env, role = 'acp') {
+  const out = {};
+  for (const [key, value] of Object.entries(baseEnv || {})) {
+    if (typeof value !== 'string') continue;
+    if (shouldStripWorkerEnvKey(key)) continue;
+    out[key] = value;
+  }
+  out.AGY_OVERSEER_WORKER_ROLE = role;
+  return out;
+}

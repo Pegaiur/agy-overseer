@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (full suite + Unicode path)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: 'ci workspace 中文'
+    steps:
+      - name: Checkout into path with spaces and Chinese characters
+        uses: actions/checkout@v4
+        with:
+          path: 'ci workspace 中文'
+
+      # 检出位于子目录，仓库根无 package.json，故显式指定与 packageManager 一致的 pnpm 版本
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: 'ci workspace 中文/pnpm-lock.yaml'
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Check version sync
+        run: pnpm run version:check
+
+      - name: Run unit and integration tests
+        run: pnpm run test:all
+
+      - name: Build static bundle
+        run: pnpm run build
+
+      - name: Assemble and verify release archive
+        run: pnpm run release
+
+      - name: Ensure tracked files are clean
+        run: git diff --exit-code
+
+  # 轻量独立非 Windows 烟测 Job（仅覆盖明确跨平台的纯逻辑单测与构建，不阻断 Windows 主门禁）
+  ubuntu-check:
+    name: Ubuntu (pure logic + build smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Check version sync
+        run: pnpm run version:check
+
+      - name: Run cross-platform pure logic unit tests
+        run: node --test tests/unit/contract.test.mjs tests/unit/v4-case-contract.test.mjs tests/unit/ui-state-store.test.mjs tests/unit/ui-board.test.mjs
+
+      - name: Build static bundle
+        run: pnpm run build

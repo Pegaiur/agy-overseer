@@ -1,0 +1,84 @@
+name: Bug Report
+description: Report an unexpected behavior, crash, or packaging issue in AGY Overseer
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy & Secret Safety Warning / 隐私与凭据安全提醒**
+        > Never paste API keys, `~/.codex/auth.json`, `ANTIGRAVITY_CSRF_TOKEN`, Bearer tokens, or raw unredacted logs/personal file paths.
+        > When sharing Sidecar diagnostics, run `node scripts/live.mjs sidecar-logs` (automatically redacted with `%USERPROFILE%` folding) and review the output before posting.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and which workflow was affected (e.g. dispatch, review_loop, blind review, live board, workers.json v2).
+      placeholder: Describe the unexpected behavior...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Configure ...
+        2. Run / prompt ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What you expected to happen and what actually happened.
+    validations:
+      required: true
+
+  - type: input
+    id: ovsr_version
+    attributes:
+      label: AGY Overseer Version
+      placeholder: "e.g. 4.2.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (OS, Node.js, Antigravity Desktop)
+      description: Note that Windows + Antigravity Desktop is currently the primary verified platform.
+      placeholder: "e.g. Windows 11, Node v22.14.0, Antigravity Desktop ..."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: drivers
+    attributes:
+      label: Drivers Involved
+      options:
+        - label: agy-acp
+        - label: codex-gpt
+        - label: hermes-acp
+        - label: Live MCP App Board (dist/board.html)
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Diagnostic Output / Error Message
+      description: Paste ONLY redacted error snippets or output from `node scripts/live.mjs sidecar-logs`. Remove any private paths or tokens.
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checklist
+      options:
+        - label: I have removed all API keys, auth.json contents, tokens, and personal/private file paths from this report.
+          required: true
+        - label: I confirmed this issue is not in the intentionally broken test fixture (`fixtures/panel-bug-app/`).
+          required: true
