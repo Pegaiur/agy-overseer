@@ -8,18 +8,14 @@ import { extractModuleSpecifiers, stripComments } from '../support/source-scan.m
 
 const LEGACY_UNIT_HEAVY_IMPORTS = new Set([
   'tests/unit/live-script.test.mjs',
-  'tests/unit/mcp-server.test.mjs',
 ]);
 
 const LEGACY_PREFIXED_FILES = new Set([]);
 
 const LEGACY_OVERSIZED_FILES = new Set([
-  'tests/unit/wait.test.mjs',
   'tests/unit/workers-config.test.mjs',
   'tests/unit/live-script.test.mjs',
   'tests/unit/ui-board.test.mjs',
-  'tests/unit/mcp-server.test.mjs',
-  'tests/integration/wait-orchestrator.test.mjs',
 ]);
 
 const MAX_NEW_TEST_LINES = 800;
@@ -178,12 +174,9 @@ test('5. 新测试文件宽松硬上限 800 行（窄白名单仅豁免存量超
   }
 });
 
-test('6. tests/integration/{case,service}/ 禁直接导入 createDriverRegistry（统一经 tests/support/harness 或 fakes/driver 入口）', () => {
-  const guardedFiles = [
-    ...walkFiles(path.join(REPO_ROOT, 'tests', 'integration', 'case'), (f) => f.endsWith('.mjs')),
-    ...walkFiles(path.join(REPO_ROOT, 'tests', 'integration', 'service'), (f) => f.endsWith('.mjs')),
-  ];
-  assert.ok(guardedFiles.length > 0, '未找到任何 case/service 集成测试文件');
+test('6. tests/integration/ 禁直接导入 createDriverRegistry（统一经 tests/support/harness 或 fakes/driver 入口）', () => {
+  const guardedFiles = walkFiles(path.join(REPO_ROOT, 'tests', 'integration'), (f) => f.endsWith('.mjs'));
+  assert.ok(guardedFiles.length > 0, '未找到任何集成测试文件');
   for (const file of guardedFiles) {
     const rel = toPosixRel(file);
     const source = fs.readFileSync(file, 'utf8');
