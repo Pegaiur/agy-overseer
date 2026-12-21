@@ -48,33 +48,7 @@ function mkTmp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-test('1. 分层与零扩容守卫：shared/wait 零 Node I/O、src/ 零导入 wait-run.mjs、OPS 保持 8 项且 TOOL_DEFS 为 10 项', () => {
-  const waitSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'shared', 'wait.mjs'), 'utf8');
-  const waitSchemaSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'shared', 'wait-schema.mjs'), 'utf8');
-  assert.equal(/['"]node:/.test(waitSrc), false, 'src/shared/wait.mjs 严禁显式导入 Node 内置模块');
-  assert.equal(/['"]node:/.test(waitSchemaSrc), false, 'src/shared/wait-schema.mjs 严禁显式导入 Node 内置模块');
-  assert.equal(/\bimport\b/.test(waitSchemaSrc), false, 'src/shared/wait-schema.mjs 必须是零导入纯模块');
-  assert.equal(/_bindWaitToolDefs|\bvar\b|WAIT_NEXT_HINTS/.test(waitSrc), false, 'wait.mjs 应已消除反向 var 绑定与无用常量');
-
-  // 全量扫描 src/**/*.mjs 确认零导入 wait-run.mjs
-  const walk = (dir) => {
-    const out = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) out.push(...walk(full));
-      else if (entry.name.endsWith('.mjs')) out.push(full);
-    }
-    return out;
-  };
-  for (const file of walk(path.join(REPO_ROOT, 'src'))) {
-    const text = fs.readFileSync(file, 'utf8');
-    assert.equal(
-      /from\s+['"][^'"]*wait-run\.mjs['"]|import\s*\(\s*['"][^'"]*wait-run\.mjs['"]/.test(text),
-      false,
-      `${file} 严禁导入 plugin/runtime/wait-run.mjs`,
-    );
-  }
-
+test('1. 零扩容契约守卫：OPS 保持 8 项且 TOOL_DEFS 为 10 项（分层静态扫描已收拢至 tests/architecture）', () => {
   assert.equal(typeof OVERSEER_VERSION, 'string');
   assert.ok(OVERSEER_VERSION.length > 0);
   assert.equal(OPS.length, 8);

@@ -1,6 +1,6 @@
 // v4 4 表统一 Store 入口（src/store/index.mjs）单元测试：
 // 覆盖 openStore/openCaseStore 升正、SCHEMA_VERSION=5、listBoard/getBoardDetail 盲审遮蔽、
-// listProjects 计数与工作树统计、listWorkspacesForRetention、pendingWakes、recover()、readArtifact UTF-8 分段与零静态 node:sqlite。
+// listProjects 计数与工作树统计、listWorkspacesForRetention、pendingWakes、recover() 与 readArtifact UTF-8 分段（静态 node:sqlite 门禁见 tests/architecture/layers.test.mjs）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,7 +41,7 @@ function makeEnv(prefix = 'ovsr-v4-store-entry-') {
   };
 }
 
-test('1. openStore 正式升正为 openCaseStore（SCHEMA_VERSION=5，4 张 STRICT 表，零静态 node:sqlite）', () => {
+test('1. openStore 正式升正为 openCaseStore（SCHEMA_VERSION=5，4 张 STRICT 表）', () => {
   assert.equal(openStore, openCaseStore);
   assert.equal(SCHEMA_VERSION, 5);
   assert.deepEqual([...REQUIRED_TABLES], ['cases', 'workspaces', 'runs', 'posts']);
@@ -53,13 +53,6 @@ test('1. openStore 正式升正为 openCaseStore（SCHEMA_VERSION=5，4 张 STRI
     assert.equal(env.store.hasActiveRuns(), false);
   } finally {
     env.cleanup();
-  }
-
-  // 验证 src/store/index.mjs 与全部子模块均无顶层静态 import 'node:sqlite'
-  const storeDir = new URL('../../src/store/', import.meta.url);
-  for (const name of fs.readdirSync(storeDir).filter((n) => n.endsWith('.mjs'))) {
-    const src = fs.readFileSync(new URL(name, storeDir), 'utf8');
-    assert.equal(/^\s*import\s+[^;]*['"]node:sqlite['"]/m.test(src), false, `src/store/${name} 禁止静态导入 node:sqlite`);
   }
 });
 

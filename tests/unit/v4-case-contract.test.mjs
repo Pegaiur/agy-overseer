@@ -1,9 +1,6 @@
 // tests/unit/v4-case-contract.test.mjs — Batch 1 v4 共享契约单元测试（primitives / workers v2 / case / peer）。
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   ACTIVE_RUN_STATUSES,
   CASE_PURPOSES,
@@ -11,7 +8,6 @@ import {
   CASE_TEMPLATES,
   DRIVER_STOP_MODES,
   MEMORY_SCOPES,
-  OVERSEER_VERSION,
   POST_KINDS,
   SUPPORTED_PROTOCOL_VERSIONS,
   TERMINAL_RUN_STATUSES,
@@ -75,11 +71,7 @@ import {
 import { PURPOSES } from '../../src/shared/validation.mjs';
 import { buildMcpErrorResultBranch } from '../../src/shared/wait-schema.mjs';
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-
-test('1. primitives.mjs：OVERSEER_VERSION 与 package.json 一致，导出 v4 五组冻结枚举，零工具名泄漏', () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(OVERSEER_VERSION, pkg.version);
+test('1. primitives.mjs：导出 v4 五组冻结枚举', () => {
   assert.deepEqual(CASE_STATES, ['running', 'waiting', 'closed']);
   assert.deepEqual(CASE_TEMPLATES, ['single', 'consult', 'review_loop', 'salon']);
   assert.deepEqual(POST_KINDS, ['control', 'delivery', 'solicit', 'reply', 'ask', 'handover', 'broadcast']);
@@ -91,18 +83,6 @@ test('1. primitives.mjs：OVERSEER_VERSION 与 package.json 一致，导出 v4 �
   assert.equal(Object.isFrozen(POST_KINDS), true);
   assert.equal(Object.isFrozen(MEMORY_SCOPES), true);
   assert.equal(Object.isFrozen(DRIVER_STOP_MODES), true);
-
-  // 确保共享基础模块不含任何后端工具名（防泄漏至 board.html）与 node:* 依赖
-  for (const rel of [
-    'src/shared/primitives.mjs',
-    'src/shared/workers.mjs',
-    'src/shared/case.mjs',
-    'src/shared/peer.mjs',
-  ]) {
-    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    assert.equal(/\boverseer_[a-z_]+\b/.test(src), false, `${rel} 不得包含 overseer_* 工具名`);
-    assert.equal(/['"]node:[^'"]+['"]/.test(src), false, `${rel} 必须保持零 node:* 依赖`);
-  }
 });
 
 test('2. workers.mjs v2：兼容 v1 内存归一化、注册表三驱动、可选 model/effort、memoryScope/inlinePeer 与能力声明', () => {
@@ -110,8 +90,7 @@ test('2. workers.mjs v2：兼容 v1 内存归一化、注册表三驱动、可�
   assert.equal(WORKERS_V2_SCHEMA_VERSION, 2);
   assert.deepEqual(REGISTERED_DRIVERS, ['agy-acp', 'codex-gpt', 'hermes-acp']);
 
-  // 静态能力声明（并核验 stop 值严格落在 primitives.DRIVER_STOP_MODES 内、workers.mjs 保持零导入纯叶）
-  assert.equal(/^\s*(?:import|export)\s+.*\bfrom\s+['"]/m.test(fs.readFileSync(path.join(REPO_ROOT, 'src/shared/workers.mjs'), 'utf8')), false);
+  // 静态能力声明（并核验 stop 值严格落在 primitives.DRIVER_STOP_MODES 内）
   for (const drv of REGISTERED_DRIVERS) {
     assert.ok(DRIVER_STOP_MODES.includes(getDriverCapabilities(drv)?.stop));
   }
@@ -788,111 +767,7 @@ test('5. 回归：buildCanonicalIntentForIdempotency 严格校验 title/projectP
   }));
 });
 
-test('6. 全仓单向分层导入守卫：仅匹配真实 import/export/import() 语句，严守单向依赖与零静态 node:sqlite', () => {
-  const sharedDir = path.join(REPO_ROOT, 'src', 'shared');
-  const storeDir = path.join(REPO_ROOT, 'src', 'store');
-  const ctlDir = path.join(REPO_ROOT, 'src', 'ctl');
-  const sidecarDir = path.join(REPO_ROOT, 'src', 'sidecar');
-  const mcpDir = path.join(REPO_ROOT, 'src', 'mcp');
-
-  function stripComments(source) {
-    return source
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .replace(/^\s*\/\/.*$/gm, '')
-      .replace(/(^|[^:'"\\])\/\/.*$/gm, '$1');
-  }
-
-  function extractModuleSpecifiers(source) {
-    const clean = stripComments(source);
-    const specs = [];
-    for (const m of clean.matchAll(/(?:^|[;\n])\s*(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g)) {
-      specs.push({ spec: m[1], isStaticImport: /^\s*import\b/.test(m[0]) });
-    }
-    for (const m of clean.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-      specs.push({ spec: m[1], isStaticImport: false });
-    }
-    return specs;
-  }
-
-  // 1) 已退休旧模块不得残留
-  for (const retired of [
-    'src/shared/salon.mjs',
-    'src/store/schema.mjs',
-    'src/store/runs.mjs',
-    'src/store/run-mutations.mjs',
-    'src/store/run-projections.mjs',
-    'src/store/run-queries.mjs',
-    'src/store/salon-state.mjs',
-    'src/store/salon-mutations.mjs',
-    'src/store/salon-queries.mjs',
-    'src/sidecar/salon.mjs',
-    'src/sidecar/salon-advance.mjs',
-    'src/sidecar/salon-audit.mjs',
-    'src/sidecar/salon-dispatch.mjs',
-    'src/sidecar/salon-eval.mjs',
-    'src/sidecar/salon-settlement.mjs',
-  ]) {
-    assert.equal(fs.existsSync(path.join(REPO_ROOT, retired)), false, `退休模块应已删除：${retired}`);
-  }
-
-  // 2) src/sidecar/（除 entry.mjs）零 ../adapters/、../store/、../mcp/、../ui/ 导入
-  const sidecarFiles = fs.readdirSync(sidecarDir).filter((n) => n.endsWith('.mjs') && n !== 'entry.mjs').sort();
-  assert.ok(sidecarFiles.includes('case-engine.mjs') && sidecarFiles.includes('service.mjs'));
-  for (const name of sidecarFiles) {
-    const specs = extractModuleSpecifiers(fs.readFileSync(path.join(sidecarDir, name), 'utf8'));
-    for (const { spec } of specs) {
-      assert.equal(/^\.\.\/(adapters|store|mcp|ui)\//.test(spec), false, `src/sidecar/${name} 不得导入 ${spec}`);
-    }
-  }
-
-  // 3) src/mcp/ 零 ../adapters/、../store/、../sidecar/、../ui/ 导入
-  const mcpFiles = fs.readdirSync(mcpDir).filter((n) => n.endsWith('.mjs')).sort();
-  assert.ok(mcpFiles.length > 0);
-  for (const name of mcpFiles) {
-    const specs = extractModuleSpecifiers(fs.readFileSync(path.join(mcpDir, name), 'utf8'));
-    for (const { spec } of specs) {
-      assert.equal(/^\.\.\/(adapters|store|sidecar|ui)\//.test(spec), false, `src/mcp/${name} 不得导入 ${spec}`);
-    }
-  }
-
-  // 4) src/ctl/ 零 ../store/、../sidecar/、../mcp/、../ui/ 导入
-  for (const name of fs.readdirSync(ctlDir).filter((n) => n.endsWith('.mjs'))) {
-    const specs = extractModuleSpecifiers(fs.readFileSync(path.join(ctlDir, name), 'utf8'));
-    for (const { spec } of specs) {
-      assert.equal(/^\.\.\/(store|sidecar|mcp|ui)\//.test(spec), false, `src/ctl/${name} 不得导入 ${spec}`);
-    }
-  }
-
-  // 5) src/shared/（除 paths.mjs 仅允许 node:path）零 node:* 与上层依赖
-  for (const name of fs.readdirSync(sharedDir).filter((n) => n.endsWith('.mjs'))) {
-    const specs = extractModuleSpecifiers(fs.readFileSync(path.join(sharedDir, name), 'utf8'));
-    for (const { spec } of specs) {
-      assert.equal(/^\.\.\/(platform|store|adapters|ctl|sidecar|mcp|ui)\//.test(spec), false, `src/shared/${name} 不得导入 ${spec}`);
-      if (name === 'paths.mjs') {
-        if (spec.startsWith('node:')) assert.equal(spec, 'node:path', `src/shared/paths.mjs 仅允许 node:path`);
-      } else {
-        assert.equal(spec.startsWith('node:'), false, `src/shared/${name} 必须零 node:* 依赖`);
-      }
-    }
-  }
-
-  // 6) src/store/ 严禁顶层静态 import 'node:sqlite' 与上层依赖
-  for (const name of fs.readdirSync(storeDir).filter((n) => n.endsWith('.mjs'))) {
-    const specs = extractModuleSpecifiers(fs.readFileSync(path.join(storeDir, name), 'utf8'));
-    for (const { spec, isStaticImport } of specs) {
-      assert.equal(spec === 'node:sqlite' && isStaticImport, false, `src/store/${name} 严禁静态导入 node:sqlite`);
-      assert.equal(/^\.\.\/(adapters|ctl|sidecar|mcp|ui)\//.test(spec), false, `src/store/${name} 不得导入 ${spec}`);
-    }
-  }
-
-  // 7) src/sidecar/entry.mjs 保持直接执行守卫与 v4 SQLite/产物目录约定（不绑定换行缩进）
-  const entrySrc = fs.readFileSync(path.join(sidecarDir, 'entry.mjs'), 'utf8');
-  assert.ok(entrySrc.includes('isDirectSidecarExecution'));
-  assert.ok(entrySrc.includes('overseer-v4.sqlite'));
-  assert.ok(entrySrc.includes("'runs-v4'"));
-});
-
-test('7. 参数化纯文本规则：createOvsrActionScanner 超长围栏扫描与 classifyReviewVerdict 结论判定', () => {
+test('6. 参数化纯文本规则：createOvsrActionScanner 超长围栏扫描与 classifyReviewVerdict 结论判定', () => {
   // 7a) createOvsrActionScanner：超长报告 / 重叠区单块 / 头尾重复 / 中段重复 / 未闭合 / 尾随非空 / 超 8KiB 块 / 嵌套示例
   const scanMatrix = [
     {
@@ -999,29 +874,5 @@ test('8. Batch 3 P1-2：唯一真相源收敛、共享 MCP 错误分支 Schema �
   for (const def of TOOL_DEFS) {
     if (def.name === 'overseer_wait' || def.name === 'overseer_submit_wait') continue;
     assert.deepEqual(def.outputSchema.oneOf[1], expectedErrBranch, `${def.name} 错误分支 Schema 应与共享辅助一致`);
-  }
-
-  // 解耦与去重守卫
-  const settlementSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/sidecar/case-settlement.mjs'), 'utf8');
-  assert.equal(/case-advance\.mjs/.test(settlementSrc), false, 'case-settlement.mjs 严禁再反向依赖 case-advance.mjs');
-  for (const rel of [
-    'src/sidecar/ipc.mjs',
-    'src/mcp/server.mjs',
-    'src/mcp/wait-queries.mjs',
-    'src/sidecar/case-engine.mjs',
-    'src/sidecar/case-settlement.mjs',
-    'src/sidecar/case-advance.mjs',
-    'src/sidecar/peer.mjs',
-    'src/store/cases.mjs',
-    'src/store/cases-workspaces.mjs',
-    'src/store/cases-queries.mjs',
-  ]) {
-    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    assert.equal(/function isPlainObject\b/.test(src), false, `${rel} 不得重复定义 isPlainObject`);
-    assert.equal(/\bconst (?:TERMINAL_SET|TERMINAL_STATUS_SET|ACTIVE_STATUS_SET)\b/.test(src), false, `${rel} 不得重复构造状态 Set`);
-  }
-  for (const rel of ['src/mcp/server.mjs', 'src/mcp/peer-server.mjs']) {
-    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    assert.equal(/const SUPPORTED_PROTOCOL_VERSIONS\b/.test(src), false, `${rel} 不得硬编码 SUPPORTED_PROTOCOL_VERSIONS`);
   }
 });

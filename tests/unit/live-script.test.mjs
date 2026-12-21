@@ -561,7 +561,7 @@ test('5. buildWorkspaceUri 编码、assertInside 越界拒绝与退役目录拦�
   }
 });
 
-test('6. scripts/live.mjs 核心导出子集与 scripts/lib/*.mjs 动态分层 DAG 无环守卫', async () => {
+test('6. scripts/live.mjs 核心导出子集守卫（scripts/lib DAG 已收拢至 tests/architecture）', async () => {
   const liveMod = await import(pathToFileURL(LIVE_SCRIPT_PATH).href);
   const requiredCoreExports = [
     'EXIT_CODES',
@@ -589,29 +589,6 @@ test('6. scripts/live.mjs 核心导出子集与 scripts/lib/*.mjs 动态分层 D
     assert.equal(Object.hasOwn(liveMod, exportName), true, `scripts/live.mjs 缺少核心契约导出：${exportName}`);
   }
   assert.equal(Object.hasOwn(liveMod, 'cmdConfigurePolicy'), false, 'v3.0 已移除 cmdConfigurePolicy');
-
-  const libDir = path.join(REPO_ROOT, 'scripts', 'lib');
-  const libFiles = fs.readdirSync(libDir).filter((f) => f.endsWith('.mjs'));
-  const graph = new Map();
-  for (const file of libFiles) {
-    const src = fs.readFileSync(path.join(libDir, file), 'utf8');
-    const deps = [];
-    for (const m of src.matchAll(/from\s+['"]\.\/([^'"]+\.mjs)['"]/g)) {
-      deps.push(m[1]);
-    }
-    graph.set(file, deps);
-  }
-  const visiting = new Set();
-  const visited = new Set();
-  const dfs = (node) => {
-    assert.equal(visiting.has(node), false, `scripts/lib 存在循环依赖：${node}`);
-    if (visited.has(node)) return;
-    visiting.add(node);
-    for (const dep of graph.get(node) ?? []) dfs(dep);
-    visiting.delete(node);
-    visited.add(node);
-  };
-  for (const file of libFiles) dfs(file);
 });
 
 test('7. v4/v3 描述代际识别与 workers-ctl hermes-acp 只读检查/探测适配', async () => {

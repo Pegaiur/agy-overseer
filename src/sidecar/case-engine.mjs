@@ -262,13 +262,19 @@ export function createCaseEngine({
     const awaitBriefSettle = async () => {
       const p = settlePromiseByRunId.get(runId);
       if (!p) return;
-      await Promise.race([
-        p.catch(() => {}),
-        new Promise((r) => {
-          const t = setTimeout(r, stopSettleWaitMs);
-          t.unref?.();
-        }),
-      ]);
+      let timer = null;
+      try {
+        await Promise.race([
+          p.catch(() => {}),
+          new Promise((r) => {
+            timer = setTimeout(r, stopSettleWaitMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
     };
 
     const isConfirmedStopped = (runRec) =>
@@ -1163,10 +1169,19 @@ export function createCaseEngine({
         ];
         if (pending.length === 0) return true;
         const remain = Math.max(1, deadline - Date.now());
-        await Promise.race([
-          Promise.allSettled(pending),
-          new Promise((r) => setTimeout(r, remain)),
-        ]);
+        let timer = null;
+        try {
+          await Promise.race([
+            Promise.allSettled(pending),
+            new Promise((r) => {
+              timer = setTimeout(r, remain);
+            }),
+          ]);
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
       }
       return false;
     },
@@ -1194,10 +1209,19 @@ export function createCaseEngine({
           if (waitList.length === 0) break;
           const remain = Math.max(0, deadline - Date.now());
           if (remain === 0) break;
-          await Promise.race([
-            Promise.allSettled(waitList),
-            new Promise((r) => setTimeout(r, remain)),
-          ]);
+          let timer = null;
+          try {
+            await Promise.race([
+              Promise.allSettled(waitList),
+              new Promise((r) => {
+                timer = setTimeout(r, remain);
+              }),
+            ]);
+          } finally {
+            if (timer !== null) {
+              clearTimeout(timer);
+            }
+          }
         }
         handles.clear();
       } finally {

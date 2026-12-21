@@ -83,7 +83,7 @@ jobs:
         run: pnpm run version:check
 
       - name: Run cross-platform pure logic unit tests
-        run: node --test tests/unit/contract.test.mjs tests/unit/v4-case-contract.test.mjs tests/unit/ui-state-store.test.mjs tests/unit/ui-board.test.mjs
+        run: pnpm run test:portable
 
       - name: Build static bundle
         run: pnpm run build

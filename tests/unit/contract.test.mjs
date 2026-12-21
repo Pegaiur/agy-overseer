@@ -1,15 +1,11 @@
 // v2 共享契约单元测试：简化入参校验、相对路径边界、标题派生、诚实预览摘录与工具定义。
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
   BOARD_URI,
   ContractError,
   ERROR_CODES,
-  OVERSEER_VERSION,
   PROJECTIONS,
   TOOL_DEFS,
   canonicalJson,
@@ -22,9 +18,6 @@ import {
   resolveRunIsolation,
   resolveStoredIsolation,
 } from '../../src/shared/contract.mjs';
-import { SEMVER_RE, checkVersionSync } from '../../scripts/version.mjs';
-
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 test('1. TOOL_DEFS 暴露 10 个工具（overseer_case 原位替代 overseer_salon）且不含 accept / handback / cancel / takeover', () => {
   const names = TOOL_DEFS.map((t) => t.name);
@@ -839,33 +832,7 @@ test('8. query(projects/reconcile/status) 封闭入参、TOOL_DEFS 通过校验�
   assert.ok(stop.title.includes('委托'));
 });
 
-test('9. v2.6.0 投影默认值、双次解析幂等、看板字段隔离、切片边界、10 视图互斥与版本清单一致', () => {
-  assert.match(OVERSEER_VERSION, SEMVER_RE);
-  const versionCheck = checkVersionSync(REPO_ROOT);
-  assert.equal(versionCheck.ok, true, versionCheck.errors.join('\n'));
-  assert.equal(versionCheck.version, OVERSEER_VERSION);
-  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin', 'plugin.json'), 'utf8'));
-  assert.equal(manifest.version, OVERSEER_VERSION);
-  assert.ok(manifest.description.startsWith(`v${OVERSEER_VERSION} `));
-  assert.equal(manifest.description.includes('overseer-coordinator'), false);
-  assert.equal(manifest.description.includes('overseer-aide'), false);
-  assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length > 0);
-  for (const relParts of [
-    ['plugin', 'rules', 'AGENTS.md'],
-    ['plugin', 'skills', 'overseer', 'SKILL.md'],
-  ]) {
-    const absPath = path.join(REPO_ROOT, ...relParts);
-    const stat = fs.lstatSync(absPath);
-    assert.equal(stat.isFile(), true, `${relParts.join('/')} 须为普通文件`);
-    assert.ok(fs.readFileSync(absPath, 'utf8').trim().length > 0, `${relParts.join('/')} 不得为空`);
-  }
-  for (const retiredDir of ['agents', 'subagents']) {
-    assert.throws(
-      () => fs.lstatSync(path.join(REPO_ROOT, 'plugin', retiredDir)),
-      (err) => err?.code === 'ENOENT',
-      `已退役目录 plugin/${retiredDir} 必须不存在（含空目录、文件或断链）`,
-    );
-  }
+test('9. v2.6.0 投影默认值、双次解析幂等、看板字段隔离、切片边界与 10 视图互斥', () => {
   assert.deepEqual([...PROJECTIONS], ['compact', 'full']);
 
   // query.list 条件默认 limit：compact=12，full=30，显式 limit 原样保留且双次解析严格幂等

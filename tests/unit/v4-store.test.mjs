@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES } from '../../src/shared/contract.mjs';
 import { ensureCaseSchema, SCHEMA_VERSION } from '../../src/store/cases-schema.mjs';
 import { openCaseStore } from '../../src/store/case-store.mjs';
@@ -103,21 +102,6 @@ test('1. 空库初始化、4 表 STRICT/索引/PRAGMA、重开持久性与外键
       assert.deepEqual(reopened.listProjects().projects, []);
     } finally {
       reopened.close();
-    }
-
-    // 源码零顶层静态 import 'node:sqlite'
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    for (const rel of [
-      'src/store/cases-schema.mjs',
-      'src/store/case-store.mjs',
-      'src/store/cases.mjs',
-      'src/store/cases-workspaces.mjs',
-      'src/store/cases-queries.mjs',
-      'src/store/posts.mjs',
-      'src/store/visibility.mjs',
-    ]) {
-      const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
-      assert.equal(/^\s*import\s+.*['"]node:sqlite['"]/m.test(src), false, `${rel} 不得顶层静态导入 node:sqlite`);
     }
   } finally {
     env.cleanup();
@@ -2471,13 +2455,6 @@ test('15. Batch 5：30 Case + 30 Run 零 N+1/零重复预编译、LEFT JOIN 列�
     const afterUnknown = store.getCase(rCid);
     assert.equal(afterUnknown.remainingRuns, 2);
     assert.deepEqual(afterUnknown.returnHolds, { [String(p3.id)]: 1 });
-
-    // 6) 子域单向无环依赖守卫
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const wsSrc = fs.readFileSync(path.join(repoRoot, 'src/store/cases-workspaces.mjs'), 'utf8');
-    const qSrc = fs.readFileSync(path.join(repoRoot, 'src/store/cases-queries.mjs'), 'utf8');
-    assert.equal(/from '\.\/(?:cases|cases-queries|posts|visibility)\.mjs'/.test(wsSrc), false);
-    assert.equal(/from '\.\/cases\.mjs'/.test(qSrc), false);
   } finally {
     try { rawDb.close(); } catch {}
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -800,22 +800,7 @@ test('8. Batch 4 收拢契约：中立 acp-options、单向依赖、三层单一
   assert.throws(() => parseWorkersConfig({ schemaVersion: 1, revision: 1, slots: { 'gpt-expert': { model: null, effort: null } } }, { allowV2: false }));
   assert.doesNotThrow(() => parseWorkersConfig({ schemaVersion: 2, revision: 1, slots: { 'gpt-expert': { model: null, effort: null } } }, { allowV2: true }));
 
-  // 8b) 单向依赖边界（hermes-acp / ctl/workers* 不导入 agy-exe 的选项辅助，ctl 不依赖 adapters，无手写 taskkill.exe 副本）
-  const repoRoot = path.resolve(import.meta.dirname, '..', '..');
-  const hermesSrc = fs.readFileSync(path.join(repoRoot, 'src/adapters/hermes-acp.mjs'), 'utf8');
-  assert.equal(hermesSrc.includes('agy-exe.mjs'), false);
-  assert.equal(hermesSrc.includes('acp-options.mjs'), true);
-  for (const ctlFile of ['workers.mjs', 'workers-cli.mjs', 'workers-probe.mjs']) {
-    const src = fs.readFileSync(path.join(repoRoot, 'src/ctl', ctlFile), 'utf8');
-    assert.equal(/['"]\.\.\/adapters\//.test(src), false, `src/ctl/${ctlFile} 不得依赖 adapters`);
-    assert.equal(src.includes('defaultTaskkillTree'), false, `src/ctl/${ctlFile} 不得保留手写 taskkill 副本`);
-  }
-  const probeSrc = fs.readFileSync(path.join(repoRoot, 'src/ctl/workers-probe.mjs'), 'utf8');
-  assert.equal(probeSrc.includes("from '../platform/acp-options.mjs'"), true);
-  assert.equal(probeSrc.includes("from '../platform/process-tree.mjs'"), true);
-  assert.equal(probeSrc.includes('taskkill.exe'), false);
-
-  // 8c) 表驱动快照边界：历史 'gpt' 仅允许 null model/thoughtLevel；历史 'helium-high' 仍可读；agy-acp 槽位拒 null
+  // 8b) 表驱动快照边界：历史 'gpt' 仅允许 null model/thoughtLevel；历史 'helium-high' 仍可读；agy-acp 槽位拒 null（单向依赖扫描已收拢至 tests/architecture）
   assert.equal(
     parseExecutionSnapshot({
       snapshotVersion: 1,

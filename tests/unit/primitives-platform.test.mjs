@@ -24,10 +24,7 @@ import {
   resolveAgyExeSync,
 } from '../../src/platform/agy-exe.mjs';
 
-test('1. src/shared/primitives.mjs 零 Node 依赖，原语、常量与脱敏口径完整', () => {
-  const src = fs.readFileSync(new URL('../../src/shared/primitives.mjs', import.meta.url), 'utf8');
-  assert.equal(/node:|process\.env/.test(src), false);
-
+test('1. src/shared/primitives.mjs 原语、常量与脱敏口径完整', () => {
   const {
     MAX_FROZEN_ADDED_FILE_BYTES,
     RESERVED_WIN_NAMES,

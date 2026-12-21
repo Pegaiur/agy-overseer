@@ -14,15 +14,10 @@ import {
 } from '../../src/platform/fs-security.mjs';
 import { resolveGitExe } from '../../src/adapters/worktrees.mjs';
 
-test('1. src/shared/paths.mjs 保持纯路径词法计算，精确导出 3 个符号且零副作用依赖', () => {
+test('1. src/shared/paths.mjs 保持纯路径词法计算，精确导出 3 个符号', () => {
   assert.deepEqual(
     Object.keys(sharedPaths).sort(),
     ['isNetworkPath', 'isWithinRootWin', 'normalizeWinPath'],
-  );
-  const pathsSrc = fs.readFileSync(new URL('../../src/shared/paths.mjs', import.meta.url), 'utf8');
-  assert.equal(
-    /node:fs|node:child_process|node:os|node:url|\.\.\/platform\/|process\.env/.test(pathsSrc),
-    false,
   );
 });
 

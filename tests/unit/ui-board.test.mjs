@@ -1,6 +1,5 @@
 // v4.0 实况观测面板单元测试：纯浏览器 DAG/禁词守卫、Case 三态四模板、blind_review 屏蔽、single 自然折叠、Hermes 不可用披露、stopEvidence 与 920px 双栏。
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
 import { mountBoard } from '../../src/ui/board.mjs';
 import { renderMarkdownDocument, renderPreviewMarkdown } from '../../src/ui/markdown.mjs';
@@ -420,7 +419,7 @@ function makeServerToolsApp({ snapshot, detailByRun = {}, detailByCase = {}, ext
   return { app, toolCalls };
 }
 
-test('1. 静态纯度与安全守卫：8 个纯浏览器无环模块、case-card 替代 salon-card、零禁词与零禁用后端导入', async () => {
+test('1. 入口导出契约：board.mjs 与 markdown.mjs 公开符号精确匹配', async () => {
   const boardMod = await import('../../src/ui/board.mjs');
   const mdMod = await import('../../src/ui/markdown.mjs');
 
@@ -432,90 +431,6 @@ test('1. 静态纯度与安全守卫：8 个纯浏览器无环模块、case-card
     Object.keys(mdMod).sort(),
     ['renderMarkdownDocument', 'renderPreviewMarkdown'],
   );
-
-  const uiDir = new URL('../../src/ui/', import.meta.url);
-  const uiFiles = fs.readdirSync(uiDir).filter((name) => name.endsWith('.mjs')).sort();
-  assert.deepEqual(uiFiles, [
-    'board.mjs',
-    'case-card.mjs',
-    'controller.mjs',
-    'markdown.mjs',
-    'primitives.mjs',
-    'run-card.mjs',
-    'shell.mjs',
-    'state-store.mjs',
-  ]);
-  assert.equal(fs.existsSync(new URL('salon-card.mjs', uiDir)), false);
-
-  const allowedExternal = new Set([
-    '@modelcontextprotocol/ext-apps',
-    'zod/v4',
-    '../shared/primitives.mjs',
-    '../shared/workers.mjs',
-    '../shared/worktree-retention.mjs',
-  ]);
-  const forbiddenTokens = [
-    'overseer_dispatch',
-    'overseer_salon',
-    'overseer_case',
-    'overseer_wait',
-    'overseer_submit_wait',
-    'shared/contract.mjs',
-    'shared/tool-defs.mjs',
-    'shared/case.mjs',
-    'shared/peer.mjs',
-    'shared/paths.mjs',
-  ];
-  const importFromRe = /^\s*(?:import|export)\s+(?:[^;{}'"]|\{[^}]*\})*?\bfrom\s+['"]([^'"]+)['"]/gm;
-  const sideEffectImportRe = /^\s*import\s+['"]([^'"]+)['"]/gm;
-  const dynamicImportRe = /\bimport\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g;
-  const graph = new Map();
-
-  for (const name of uiFiles) {
-    const src = fs.readFileSync(new URL(name, uiDir), 'utf8');
-    assert.equal(/['"]node:/.test(src), false, `${name} 严禁导入 node:*`);
-    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false, `${name} 严禁 innerHTML`);
-    for (const tok of forbiddenTokens) {
-      assert.equal(src.includes(tok), false, `${name} 严禁包含 ${tok}`);
-    }
-    const deps = [];
-    for (const re of [importFromRe, sideEffectImportRe, dynamicImportRe]) {
-      re.lastIndex = 0;
-      let m;
-      while ((m = re.exec(src)) !== null) {
-        const spec = m[1];
-        if (spec.startsWith('./') && spec.endsWith('.mjs')) {
-          const target = spec.slice(2);
-          assert.ok(uiFiles.includes(target), `${name} 引用了未知模块 ${spec}`);
-          deps.push(target);
-        } else {
-          assert.ok(allowedExternal.has(spec), `${name} 包含非白名单依赖 ${spec}`);
-        }
-      }
-    }
-    graph.set(name, deps);
-    if (name !== 'board.mjs') {
-      assert.equal(/\bdocument\.getElementById\s*\(\s*['"]overseer-root['"]/.test(src), false);
-      assert.equal(/\bsetInterval\s*\(/.test(src), false);
-    }
-  }
-
-  const color = new Map();
-  const dfs = (node) => {
-    assert.notEqual(color.get(node), 1, `循环依赖: ${node}`);
-    if (color.get(node) === 2) return;
-    color.set(node, 1);
-    for (const next of graph.get(node) || []) dfs(next);
-    color.set(node, 2);
-  };
-  for (const name of uiFiles) dfs(name);
-
-  const css = fs.readFileSync(new URL('board.css', uiDir), 'utf8');
-  assert.ok(css.includes('.ov-case-waiting'));
-  assert.ok(css.includes('.ov-case-occupancy'));
-  assert.ok(css.includes('.ov-case-post-list'));
-  assert.ok(css.includes('@container ov-summary (min-width: 460px)'));
-  assert.equal(css.includes('.ov-salon-'), false);
 });
 
 test('2. 委托三态四模板、额度、current_v/current_q、waiting 暂停原因与下一步、遗留未核实占用与操作契约', async () => {
