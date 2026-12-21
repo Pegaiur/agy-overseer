@@ -21,7 +21,7 @@ import {
 } from '../../scripts/release.mjs';
 import { BOARD_URI, IPC_MAJOR, OVERSEER_VERSION } from '../../src/shared/contract.mjs';
 import { runDoctor } from '../../src/ctl/doctor.mjs';
-import { resolveWindowsSystemRoot } from '../../src/platform/fs-security.mjs';
+import { realpathSafe, resolveWindowsSystemRoot } from '../../src/platform/fs-security.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -40,7 +40,8 @@ function buildCleanEnv(fakeHome) {
   return env;
 }
 
-// 改用 PowerShell Expand-Archive（UTF-16 原生 .NET ZipFile），避开 Windows System32\tar.exe 在英文 CP1252 Runner 下将中文路径退化为 ?? 的缺陷
+// 改用 PowerShell Expand-Archive（UTF-16 原生 .NET ZipFile），避开 Windows System32\tar.exe 在英文 CP1252 Runner 下将中文路径退化为 ?? 的缺陷；
+// 先经 realpathSafe 展开 8.3 短路径并设 $ErrorActionPreference='Stop'，避开 PowerShell 5.1 内部 Zip-Slip Ordinal 比对因 RUNNER~1 短名静默跳过全部条目。
 function extractZipUnicodeSafe(zipPath, destDir) {
   const psExe = path.win32.join(
     resolveWindowsSystemRoot(process.env),
@@ -49,21 +50,23 @@ function extractZipUnicodeSafe(zipPath, destDir) {
     'v1.0',
     'powershell.exe',
   );
+  const resolvedZip = realpathSafe(zipPath);
+  const resolvedDest = realpathSafe(destDir);
   const res = spawnSync(
     psExe,
     [
       '-NoProfile',
       '-NonInteractive',
       '-Command',
-      'Expand-Archive -LiteralPath $env:OVSR_ZIP -DestinationPath $env:OVSR_DEST -Force',
+      "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:OVSR_ZIP -DestinationPath $env:OVSR_DEST -Force",
     ],
     {
       encoding: 'utf8',
       windowsHide: true,
       env: {
         ...process.env,
-        OVSR_ZIP: zipPath,
-        OVSR_DEST: destDir,
+        OVSR_ZIP: resolvedZip,
+        OVSR_DEST: resolvedDest,
       },
     },
   );
