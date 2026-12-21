@@ -16,7 +16,6 @@ const LEGACY_PREFIXED_FILES = new Set([
   'tests/unit/v4-case-contract.test.mjs',
   'tests/unit/v4-drivers.test.mjs',
   'tests/unit/v4-store.test.mjs',
-  'tests/integration/v4-case-engine.test.mjs',
 ]);
 
 const LEGACY_OVERSIZED_FILES = new Set([
@@ -39,7 +38,6 @@ const LEGACY_OVERSIZED_FILES = new Set([
   'tests/integration/sidecar-service.test.mjs',
   'tests/integration/service.test.mjs',
   'tests/integration/sidecar-lifecycle.test.mjs',
-  'tests/integration/v4-case-engine.test.mjs',
 ]);
 
 const MAX_NEW_TEST_LINES = 800;
@@ -195,5 +193,29 @@ test('5. 新测试文件宽松硬上限 800 行（窄白名单仅豁免存量超
   }
   for (const whitelisted of LEGACY_OVERSIZED_FILES) {
     assert.equal(fs.existsSync(path.join(REPO_ROOT, whitelisted)), true, `存量超大白名单项已不存在，请清理：${whitelisted}`);
+  }
+});
+
+test('6. tests/integration/case/ 禁直接导入 createDriverRegistry（统一经 tests/support/harness 或 fakes/driver 入口）', () => {
+  const caseFiles = walkFiles(path.join(REPO_ROOT, 'tests', 'integration', 'case'), (f) => f.endsWith('.mjs'));
+  for (const file of caseFiles) {
+    const rel = toPosixRel(file);
+    const source = fs.readFileSync(file, 'utf8');
+    const registrySpecs = extractImportSpecs(source).filter(
+      (s) => /(?:^|\/)adapters\/driver-registry\.mjs$/.test(s),
+    );
+    assert.deepEqual(
+      registrySpecs,
+      [],
+      `${rel} 严禁直接导入 driver-registry.mjs，请改用 tests/support/harness/engine.mjs 或 tests/support/fakes/driver.mjs`,
+    );
+    const stripped = source
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\r\n]*/g, '');
+    assert.equal(
+      /\bcreateDriverRegistry\b/.test(stripped),
+      false,
+      `${rel} 严禁直接引用 createDriverRegistry，请统一经 tests/support/ 入口创建驱动注册表`,
+    );
   }
 });

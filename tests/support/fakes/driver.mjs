@@ -15,6 +15,7 @@ export function createFakeDriver({
   onStart = undefined,
   onStop = undefined,
   onDispose = undefined,
+  omitStop = false,
   reconcileRun = undefined,
 } = {}) {
   const driver = {
@@ -77,11 +78,14 @@ export function createFakeDriver({
           });
         });
 
-      return {
+      const handle = {
         done,
-        stop: () => Promise.resolve(stopImpl()),
         dispose: () => Promise.resolve(disposeImpl()),
       };
+      if (!omitStop) {
+        handle.stop = () => Promise.resolve(stopImpl());
+      }
+      return handle;
     },
   };
 
