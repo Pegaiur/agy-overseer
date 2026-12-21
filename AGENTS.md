@@ -52,15 +52,18 @@ agy-overseer/
 ├── src/                        # shared / platform / store / adapters / ctl / sidecar / mcp / ui
 ├── plugin/                     # plugin.json / mcp_config.json / rules / skills（含 workers-config.md）/ runtime 包装
 ├── scripts/                    # build.mjs / release.mjs / version.mjs / live.mjs / lib/* / probes/*
-└── tests/                      # unit / integration / helpers / live
+└── tests/                      # architecture / unit / integration / system / support / live
 ```
 
 ## 常用验证命令
 
-> 同类情况尽量在更底层测完，上层和集成测试只补衔接与时序问题；优先复用已有测试和搭建代码，顺手清掉重复或失效用例。
+> 测试写作纪律：优先复用 `tests/support/` 公共搭建与 Fake（普通业务 Fake 默认省略静态 `capabilities`，由生产注册表自动补齐）；测试文件 ≤ 800 行；按行为域归位到 `architecture / unit / integration / system / live`（`unit/shared` 与 `unit/ui` 须保持跨平台洁净，禁止 `node:sqlite`/`node:http`/`node:child_process`），避免补丁式堆叠与历史前缀命名；同类情况尽量在更底层测完。
 
-- 单元测试（沙盒内）：`pnpm test`
-- 全量单元 + 集成测试（沙盒内）：`pnpm run test:all`
+- 架构门禁 + 单元测试（沙盒内）：`pnpm test`
+- 跨平台可移植单测（`shared + ui`，沙盒内）：`pnpm run test:portable`
+- 集成测试（沙盒内）：`pnpm run test:integration`
+- 系统测试（沙盒内）：`pnpm run test:system`
+- 全量离线测试（沙盒内）：`pnpm run test:all`
 - 构建单文件看板与静态单层包 `dist/agy-overseer/`：`pnpm run build`
 - 装配同构发行 ZIP 并执行 `verifyReleaseArchive`：`pnpm run release`
 - 版本一致性校验与推算：`pnpm run version:check` / `pnpm run version:plan` / `pnpm run version:bump`

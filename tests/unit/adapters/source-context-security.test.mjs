@@ -12,6 +12,32 @@ import {
 import { withTempDir } from '../../support/env.mjs';
 import { createArchiveFixture, makeChangesSpec } from './_source-context-fixture.mjs';
 
+function mockRealpath(t, mapPath, { nativeError = null } = {}) {
+  const origRealpath = fs.realpathSync;
+  const origRealpathNative = origRealpath.native;
+  const fakeRealpath = (p, ...rest) => mapPath(p) ?? origRealpath.call(fs, p, ...rest);
+  const fakeRealpathNative = (p, ...rest) => {
+    if (nativeError) {
+      const mapped = mapPath(p);
+      if (mapped !== null && mapped !== undefined) throw nativeError;
+    } else {
+      const mapped = mapPath(p);
+      if (mapped !== null && mapped !== undefined) return mapped;
+    }
+    return typeof origRealpathNative === 'function'
+      ? origRealpathNative.call(origRealpath, p, ...rest)
+      : origRealpath.call(fs, p, ...rest);
+  };
+  const rpMock = t.mock.method(fs, 'realpathSync', fakeRealpath);
+  const rpNativeMock = typeof origRealpathNative === 'function'
+    ? t.mock.method(origRealpath, 'native', fakeRealpathNative)
+    : null;
+  return () => {
+    rpNativeMock?.mock.restore();
+    rpMock.mock.restore();
+  };
+}
+
 test('sourceMode="changes" 安全边界：非 worktree、缺 runsDir、单字段别名变异、重解析点/硬链接与非法 JSON', async (t) => {
   const tmpDir = withTempDir(t, 'ovsr-sc-sec-');
   const newBody = 'export const n = 1;\n';
@@ -77,19 +103,27 @@ test('sourceMode="changes" 安全边界：非 worktree、缺 runsDir、单字段
     } finally {
       lstatMock.mock.restore();
     }
-    const origRealpath = fs.realpathSync;
     const juncPrefix = normJunc + '\\';
-    const realMock = st.mock.method(fs, 'realpathSync', (p, ...rest) => {
+    const mapJuncPath = (p) => {
       const normP = path.win32.resolve(String(p));
       const lowP = normP.toLowerCase();
       if (lowP === normJunc) return outsideSecretDir;
       if (lowP.startsWith(juncPrefix)) return path.win32.join(outsideSecretDir, normP.slice(juncPrefix.length));
-      return origRealpath.call(fs, p, ...rest);
+      return null;
+    };
+    const restoreRealpath = mockRealpath(st, mapJuncPath);
+    try {
+      assert.equal((await prepareSourceContext(spec, { adapter: 'codex-gpt' })).ok, true);
+    } finally {
+      restoreRealpath();
+    }
+    const restoreRealpathFallback = mockRealpath(st, mapJuncPath, {
+      nativeError: Object.assign(new Error('EPERM'), { code: 'EPERM' }),
     });
     try {
       assert.equal((await prepareSourceContext(spec, { adapter: 'codex-gpt' })).ok, true);
     } finally {
-      realMock.mock.restore();
+      restoreRealpathFallback();
     }
   });
 
@@ -164,12 +198,11 @@ test('sourceMode="changes" 安全边界：非 worktree、缺 runsDir、单字段
     fs.mkdirSync(fixAddedJunc.addedDir, { recursive: true });
     fs.writeFileSync(path.join(fixAddedJunc.addedDir, 'report.md'), 'added-body', 'utf8');
     const normAddedDir = path.win32.resolve(fixAddedJunc.addedDir).toLowerCase();
-    const origRealpath = fs.realpathSync;
-    const realMock = st.mock.method(fs, 'realpathSync', (p, ...rest) => (path.win32.resolve(String(p)).toLowerCase() === normAddedDir ? fixAddedJunc.archiveDir : origRealpath.call(fs, p, ...rest)));
+    const restoreAddedRealpath = mockRealpath(st, (p) => (path.win32.resolve(String(p)).toLowerCase() === normAddedDir ? fixAddedJunc.archiveDir : null));
     try {
       assert.equal((await prepareSourceContext(makeChangesSpec(fixAddedJunc, 'run-added-junc'), { adapter: 'agy-acp' })).ok, true);
     } finally {
-      realMock.mock.restore();
+      restoreAddedRealpath();
     }
 
     for (const [id, rawJson] of [

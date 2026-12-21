@@ -1,4 +1,4 @@
-// 看板状态模型单元测试（纯浏览器模块，零外部 npm 依赖，v4 cases / caseOnly / workspaces 计数）。
+// 看板状态模型单元测试（纯浏览器模块，跨平台洁净，v4 cases / caseOnly / workspaces 计数）。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -12,7 +12,7 @@ import {
   sortWorkspaces,
   worktreeObservationKey,
   worktreeRetentionItemKey,
-} from '../../src/ui/state-store.mjs';
+} from '../../../src/ui/state-store.mjs';
 
 test('1. 看板默认对话过滤为「全部对话」（all），手动切换至「当前对话」及切回全链路一致', () => {
   const state = createBoardState();

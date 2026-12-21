@@ -1,4 +1,4 @@
-// tests/architecture/test-hygiene.test.mjs — 平衡的测试卫生硬门禁（仅对尚未迁移的存量旧文件设窄白名单）。
+// tests/architecture/test-hygiene.test.mjs — 全仓测试卫生硬门禁（零历史白名单豁免，100% 强制生效）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,19 +6,7 @@ import test from 'node:test';
 import { REPO_ROOT } from '../support/env.mjs';
 import { extractModuleSpecifiers, stripComments } from '../support/source-scan.mjs';
 
-const LEGACY_UNIT_HEAVY_IMPORTS = new Set([
-  'tests/unit/live-script.test.mjs',
-]);
-
-const LEGACY_PREFIXED_FILES = new Set([]);
-
-const LEGACY_OVERSIZED_FILES = new Set([
-  'tests/unit/workers-config.test.mjs',
-  'tests/unit/live-script.test.mjs',
-  'tests/unit/ui-board.test.mjs',
-]);
-
-const MAX_NEW_TEST_LINES = 800;
+const MAX_TEST_LINES = 800;
 
 function toPosixRel(absPath) {
   return path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
@@ -77,23 +65,20 @@ function countLines(filePath) {
   return text.replace(/\r?\n$/, '').split(/\r?\n/).length;
 }
 
-test('1. tests/unit/ 禁导入 node:child_process、scripts/build.mjs 与 scripts/release.mjs（窄白名单外严格拦阻）', () => {
+test('1. tests/unit/ 禁导入 node:child_process、scripts/build.mjs 与 scripts/release.mjs', () => {
   const unitFiles = walkFiles(path.join(REPO_ROOT, 'tests', 'unit'), (f) => f.endsWith('.test.mjs'));
+  assert.ok(unitFiles.length > 0, '未找到任何单元测试文件');
   for (const file of unitFiles) {
     const rel = toPosixRel(file);
     const specs = extractImportSpecs(fs.readFileSync(file, 'utf8'));
     const heavy = specs.filter(
       (s) => s === 'node:child_process' || /(?:^|\/)scripts\/(?:build|release)\.mjs$/.test(s),
     );
-    if (LEGACY_UNIT_HEAVY_IMPORTS.has(rel)) continue;
     assert.deepEqual(
       heavy,
       [],
       `${rel} 属于纯单测目录，严禁导入重型依赖：${heavy.join(', ')}`,
     );
-  }
-  for (const whitelisted of LEGACY_UNIT_HEAVY_IMPORTS) {
-    assert.equal(fs.existsSync(path.join(REPO_ROOT, whitelisted)), true, `存量重型白名单项已不存在，请清理：${whitelisted}`);
   }
 });
 
@@ -146,31 +131,25 @@ test('3. package.json 离线测试命令严禁包含 tests/live/（按真实 glo
   }
 });
 
-test('4. 禁新建 v4-*/m1-*/m2-* 前缀测试文件（窄白名单仅豁免存量未迁完旧文件）', () => {
+test('4. 禁新建或保留 v4-*/m1-*/m2-* 前缀测试文件', () => {
   const allTests = walkFiles(path.join(REPO_ROOT, 'tests'), (f) => f.endsWith('.test.mjs'));
   for (const file of allTests) {
     const rel = toPosixRel(file);
     const base = path.basename(file);
-    if (/^(?:v4|m1|m2)-/.test(base) && !LEGACY_PREFIXED_FILES.has(rel)) {
-      assert.fail(`严禁新建历史前缀测试文件（请按模块域命名）：${rel}`);
+    if (/^(?:v4|m1|m2)-/.test(base)) {
+      assert.fail(`严禁保留历史前缀测试文件（请按模块域命名）：${rel}`);
     }
-  }
-  for (const whitelisted of LEGACY_PREFIXED_FILES) {
-    assert.equal(fs.existsSync(path.join(REPO_ROOT, whitelisted)), true, `存量前缀白名单项已不存在，请清理：${whitelisted}`);
   }
 });
 
-test('5. 新测试文件宽松硬上限 800 行（窄白名单仅豁免存量超大旧文件）', () => {
+test('5. 测试文件硬上限 800 行（全仓强制生效）', () => {
   const allTests = walkFiles(path.join(REPO_ROOT, 'tests'), (f) => f.endsWith('.test.mjs'));
   for (const file of allTests) {
     const rel = toPosixRel(file);
     const lines = countLines(file);
-    if (lines > MAX_NEW_TEST_LINES && !LEGACY_OVERSIZED_FILES.has(rel)) {
-      assert.fail(`${rel} 共 ${lines} 行，超过新测试文件 ${MAX_NEW_TEST_LINES} 行上限，请按职责拆分`);
+    if (lines > MAX_TEST_LINES) {
+      assert.fail(`${rel} 共 ${lines} 行，超过测试文件 ${MAX_TEST_LINES} 行上限，请按职责拆分`);
     }
-  }
-  for (const whitelisted of LEGACY_OVERSIZED_FILES) {
-    assert.equal(fs.existsSync(path.join(REPO_ROOT, whitelisted)), true, `存量超大白名单项已不存在，请清理：${whitelisted}`);
   }
 });
 
