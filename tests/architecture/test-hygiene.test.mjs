@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { REPO_ROOT } from '../support/env.mjs';
-import { extractModuleSpecifiers } from '../support/source-scan.mjs';
+import { extractModuleSpecifiers, stripComments } from '../support/source-scan.mjs';
 
 const LEGACY_UNIT_HEAVY_IMPORTS = new Set([
   'tests/unit/live-script.test.mjs',
@@ -13,25 +13,20 @@ const LEGACY_UNIT_HEAVY_IMPORTS = new Set([
 ]);
 
 const LEGACY_PREFIXED_FILES = new Set([
-  'tests/unit/v4-case-contract.test.mjs',
   'tests/unit/v4-drivers.test.mjs',
-  'tests/unit/v4-store.test.mjs',
 ]);
 
 const LEGACY_OVERSIZED_FILES = new Set([
   'tests/unit/codex-exe.test.mjs',
   'tests/unit/wait.test.mjs',
-  'tests/unit/v4-case-contract.test.mjs',
   'tests/unit/sidecar-ipc.test.mjs',
   'tests/unit/workers-config.test.mjs',
   'tests/unit/live-script.test.mjs',
   'tests/unit/process-tree.test.mjs',
   'tests/unit/ui-board.test.mjs',
   'tests/unit/source-context.test.mjs',
-  'tests/unit/contract.test.mjs',
   'tests/unit/v4-drivers.test.mjs',
   'tests/unit/mcp-server.test.mjs',
-  'tests/unit/v4-store.test.mjs',
   'tests/unit/agy-acp.test.mjs',
   'tests/unit/codex-gpt.test.mjs',
   'tests/integration/wait-orchestrator.test.mjs',
@@ -216,6 +211,29 @@ test('6. tests/integration/case/ 禁直接导入 createDriverRegistry（统一�
       /\bcreateDriverRegistry\b/.test(stripped),
       false,
       `${rel} 严禁直接引用 createDriverRegistry，请统一经 tests/support/ 入口创建驱动注册表`,
+    );
+  }
+});
+
+test('7. tests/unit/shared/ 与 tests/unit/ui/ 禁导入 node:sqlite / node:http（保障 test:portable 跨平台洁净）', () => {
+  const portableFiles = [
+    ...walkFiles(path.join(REPO_ROOT, 'tests', 'unit', 'shared'), (f) => f.endsWith('.mjs')),
+    ...walkFiles(path.join(REPO_ROOT, 'tests', 'unit', 'ui'), (f) => f.endsWith('.mjs')),
+  ];
+  assert.ok(portableFiles.length > 0, '未找到任何跨平台单测文件');
+  for (const file of portableFiles) {
+    const rel = toPosixRel(file);
+    const source = fs.readFileSync(file, 'utf8');
+    const forbidden = extractImportSpecs(source).filter((s) => s === 'node:sqlite' || s === 'node:http');
+    assert.deepEqual(
+      forbidden,
+      [],
+      `${rel} 属于 test:portable 跨平台目录，严禁导入：${forbidden.join(', ')}`,
+    );
+    assert.equal(
+      /\bgetBuiltinModule\s*\(\s*['"]node:(?:sqlite|http)['"]/.test(stripComments(source)),
+      false,
+      `${rel} 严禁通过 getBuiltinModule 读取 node:sqlite 或 node:http`,
     );
   }
 });

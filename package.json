@@ -36,7 +36,7 @@
     "test:integration": "node --test \"tests/integration/**/*.test.mjs\"",
     "test:system": "node --test \"tests/system/**/*.test.mjs\"",
     "test:all": "node --test \"tests/{architecture,unit,integration,system}/**/*.test.mjs\"",
-    "test:portable": "node --test \"tests/unit/{shared,ui}/**/*.test.mjs\" tests/unit/contract.test.mjs tests/unit/v4-case-contract.test.mjs tests/unit/ui-state-store.test.mjs tests/unit/ui-board.test.mjs",
+    "test:portable": "node --test \"tests/unit/{shared,ui}/**/*.test.mjs\" tests/unit/ui-state-store.test.mjs tests/unit/ui-board.test.mjs",
     "version:plan": "node scripts/version.mjs plan",
     "version:check": "node scripts/version.mjs check",
     "version:sync": "node scripts/version.mjs sync",
