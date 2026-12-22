@@ -675,7 +675,12 @@ test('projectRunStatus 仅对可见非临时非盲审 codex-gpt 回传 threadId 
   const persistGpt = await h.call({
     actor: ROOT_1,
     op: 'dispatch',
-    input: { requestId: 'rq-tid-persist', projectId: 'proj-1', profile: 'gpt-expert', prompt: '持久 GPT' },
+    input: { requestId: 'rq-tid-persist', projectId: 'proj-1', profile: 'gpt-expert', ephemeral: false, prompt: '持久 GPT' },
+  });
+  const defaultEphGpt = await h.call({
+    actor: ROOT_1,
+    op: 'dispatch',
+    input: { requestId: 'rq-tid-default-eph', projectId: 'proj-1', profile: 'gpt-expert', prompt: '默认临时 GPT' },
   });
   const ephGpt = await h.call({
     actor: ROOT_1,
@@ -688,6 +693,10 @@ test('projectRunStatus 仅对可见非临时非盲审 codex-gpt 回传 threadId 
     input: { requestId: 'rq-tid-agy', projectId: 'proj-1', profile: 'worker', prompt: 'AGY' },
   });
   await h.assertIdle();
+
+  const stDefaultEph = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'status', runId: defaultEphGpt.data.runId } });
+  assert.equal(stDefaultEph.ok, true);
+  assert.equal(Object.hasOwn(stDefaultEph.data, 'threadId'), false);
 
   const stPersist = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'status', runId: persistGpt.data.runId } });
   assert.equal(stPersist.ok, true);

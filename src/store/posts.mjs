@@ -1,5 +1,5 @@
 // v4 posts 只追加写入与查询子域：request_id 跨端幂等、同 Run (source_run_id, kind) 唯一、答卷去重与齐卷广播唯一。
-import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
+import { ContractError, ERROR_CODES, canonicalJson } from '../shared/contract.mjs';
 import { POST_KINDS, isPlainObject } from '../shared/primitives.mjs';
 import { createExitFact } from '../shared/protocol.mjs';
 import { decodeWorkspaceInputPath, foldPathForCompare } from '../shared/workspace.mjs';
@@ -45,9 +45,30 @@ export function hydratePost(row) {
 }
 
 /**
+ * 兼容旧版（da98022 及更早，未写入 ephemeralTriState）已受理的 start 控制帖：
+ * 旧版将显式 ephemeral: false 折叠为省略，重放时允许剥离顶层 ephemeral: false 与旧规范意图比对；
+ * 新版 start 控制帖（ephemeralTriState === true）严格区分省略 / true / false 三态。
+ */
+function isLegacyFoldedEphemeralFalseReplayMatch(existingPost, storedIntent, canonicalIntent) {
+  if (existingPost?.payload?.action !== 'start') return false;
+  if (existingPost?.payload?.ephemeralTriState === true) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(canonicalIntent);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(parsed) || parsed.action !== 'start' || parsed.ephemeral !== false) {
+    return false;
+  }
+  delete parsed.ephemeral;
+  return canonicalJson(parsed) === storedIntent;
+}
+
+/**
  * 校验 control 帖幂等重放：
  * - 允许跨 actor_subject / conversation_id 同号重放；
- * - 比较规范化业务意图 canonicalIntent；
+ * - 比较规范化业务意图 canonicalIntent（旧版 start 控制帖兼容折叠的 ephemeral: false）；
  * - 当调用方显式指定目标 cwd 时，词法折叠比对冻结 frozenCwd，不一致报 REQUEST_CONFLICT；省略目标沿用原冻结目录。
  */
 export function verifyControlReplay({
@@ -57,7 +78,11 @@ export function verifyControlReplay({
   hasExplicitTarget = false,
 }) {
   const storedIntent = existingPost?.payload?.canonicalIntent;
-  if (typeof storedIntent !== 'string' || storedIntent !== canonicalIntent) {
+  const intentMatched =
+    typeof storedIntent === 'string' &&
+    (storedIntent === canonicalIntent ||
+      isLegacyFoldedEphemeralFalseReplayMatch(existingPost, storedIntent, canonicalIntent));
+  if (!intentMatched) {
     throw new ContractError(
       ERROR_CODES.REQUEST_CONFLICT,
       `requestId=${existingPost?.requestId ?? ''} 已被不同业务意图占用，拒绝重放。`,

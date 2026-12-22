@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   buildCanonicalIntentForIdempotency,
   getCaseTemplateDefaults,
+  shouldDefaultCodexEphemeral,
 } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
@@ -233,7 +234,8 @@ export function createCasesDomain(ctx, postsDomain) {
           ...(normalized.sourceRunId ? { sourceRunId: normalized.sourceRunId } : {}),
           ...(normalized.sourceMode ? { sourceMode: normalized.sourceMode } : {}),
           ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
-          ...(normalized.ephemeral === true ? { ephemeral: true } : {}),
+          ...(normalized.ephemeral !== undefined ? { ephemeral: normalized.ephemeral } : {}),
+          ...(shouldDefaultCodexEphemeral(normalized) ? { codexDefaultEphemeral: true } : {}),
           ...(normalized.imagePaths ? { imagePaths: normalized.imagePaths } : {}),
         };
 
@@ -393,6 +395,7 @@ export function createCasesDomain(ctx, postsDomain) {
           payload: {
             action: 'start',
             template: normalized.template,
+            ephemeralTriState: true,
             intent,
             canonicalIntent: canonical,
             frozenCwd,

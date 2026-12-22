@@ -500,6 +500,14 @@ export function parseDispatchInput(raw, { strictRouting = true, registry = null,
           ? ['isolation', 'scope']
           : ['isolation', 'scope', 'imagePaths']);
 
+  if (!deferred && strictRouting && adapter !== 'codex-gpt' && raw.ephemeral !== undefined) {
+    fail(
+      ERROR_CODES.INVALID_INPUT,
+      `dispatch 驱动 ${adapter}（profile=${profile}）不支持 ephemeral。`,
+      { reason: 'driver_param_unsupported' },
+    );
+  }
+
   assertClosedObject(raw, [...baseKeys, ...adapterKeys], 'dispatch');
 
   const prompt = parseBoundedText(raw.prompt, 'dispatch.prompt', 1, MAX_PROMPT_LEN);
@@ -543,14 +551,10 @@ export function parseDispatchInput(raw, { strictRouting = true, registry = null,
       if (typeof raw.ephemeral !== 'boolean') {
         fail(ERROR_CODES.INVALID_INPUT, 'dispatch.ephemeral 必须为布尔值。');
       }
-      if (raw.ephemeral === true) {
-        if (raw.threadId !== undefined) {
-          fail(ERROR_CODES.INVALID_INPUT, 'dispatch.ephemeral 与 threadId 互斥，不能同时指定。');
-        }
-        out.ephemeral = true;
-      } else if (deferred) {
-        out.ephemeral = false;
+      if (raw.ephemeral === true && raw.threadId !== undefined) {
+        fail(ERROR_CODES.INVALID_INPUT, 'dispatch.ephemeral 与 threadId 互斥，不能同时指定。');
       }
+      out.ephemeral = raw.ephemeral;
     }
   }
   if (deferred || !strictRouting || adapter !== 'codex-gpt') {

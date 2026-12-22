@@ -286,6 +286,9 @@ test('dispatch 条件折叠、ephemeral / sourceMode / imagePaths 表驱动校�
     { requestId: 'eph-b1', projectId: 'dev', profile: 'gpt-expert', prompt: '烟测', ephemeral: true },
     { requestId: 'eph-b2a', projectId: 'dev', purpose: 'research', prompt: '烟测', ephemeral: true },
     { requestId: 'eph-b2b', projectId: 'dev', purpose: 'review', profile: 'gpt-expert', prompt: '烟测', ephemeral: true },
+    { requestId: 'eph-f1', projectId: 'dev', profile: 'gpt-expert', prompt: '持久', ephemeral: false },
+    { requestId: 'eph-f2', projectId: 'dev', purpose: 'research', prompt: '持久', ephemeral: false },
+    { requestId: 'eph-f3', projectId: 'dev', profile: 'gpt-expert', prompt: '续聊', threadId: 'thr-1', ephemeral: false },
     { requestId: 'sm-1', projectId: 'dev', profile: 'gpt-expert', prompt: '盲审', sourceRunId: 'run-wt-1', sourceMode: 'changes' },
     { requestId: 'sm-2', projectId: 'dev', purpose: 'review', prompt: '盲审', sourceRunId: 'run-wt-1', sourceMode: 'changes' },
     { requestId: 'sm-3', projectId: 'dev', profile: 'worker', prompt: '盲审', sourceRunId: 'run-wt-1', sourceMode: 'changes' },
@@ -300,7 +303,7 @@ test('dispatch 条件折叠、ephemeral / sourceMode / imagePaths 表驱动校�
     }
     if (raw.purpose !== undefined) assert.equal(once.purpose, raw.purpose, JSON.stringify(raw));
     if (raw.isolation !== undefined) assert.equal(once.isolation, raw.isolation, JSON.stringify(raw));
-    if (raw.ephemeral === true) assert.equal(once.ephemeral, true, JSON.stringify(raw));
+    if (raw.ephemeral !== undefined) assert.equal(once.ephemeral, raw.ephemeral, JSON.stringify(raw));
     if (raw.sourceMode !== undefined) assert.equal(once.sourceMode, raw.sourceMode, JSON.stringify(raw));
     if (raw.sourceRunId !== undefined) assert.equal(once.sourceRunId, raw.sourceRunId, JSON.stringify(raw));
     const twice = parseInput('dispatch', once);
@@ -308,12 +311,15 @@ test('dispatch 条件折叠、ephemeral / sourceMode / imagePaths 表驱动校�
     assert.equal(canonicalJson(twice), canonicalJson(once));
   }
 
-  // ephemeral: false 与省略 sourceMode 折叠省略
+  // ephemeral 三态保留（省略 / true / false 互不等价），省略 sourceMode 仍折叠
   const ephOmit = parseInput('dispatch', { ...base, profile: 'gpt-expert' });
   const ephFalse = parseInput('dispatch', { ...base, profile: 'gpt-expert', ephemeral: false });
+  const ephTrue = parseInput('dispatch', { ...base, profile: 'gpt-expert', ephemeral: true });
   assert.equal('ephemeral' in ephOmit, false);
-  assert.equal('ephemeral' in ephFalse, false);
-  assert.deepEqual(ephFalse, ephOmit);
+  assert.equal(ephFalse.ephemeral, false);
+  assert.equal(ephTrue.ephemeral, true);
+  assert.notEqual(canonicalJson(ephFalse), canonicalJson(ephOmit));
+  assert.notEqual(canonicalJson(ephTrue), canonicalJson(ephFalse));
   assert.equal('sourceMode' in parseInput('dispatch', { ...base, profile: 'gpt-expert', sourceRunId: 'run-1' }), false);
 
   // imagePaths 绝对 / file:// / 相对路径归一化
@@ -431,8 +437,10 @@ test('内置槽位改绑注册表感知路由与 deferSlotAdapterValidation 透�
   const defEphFalse = parseInput('dispatch', { requestId: 'def-eph-f', profile: 'worker', ephemeral: false, prompt: 'hi' }, { deferSlotAdapterValidation: true });
   assert.equal(defEphFalse.ephemeral, false);
   assert.equal('ephemeral' in defEphFalse, true);
-  throwsContractError(() => parseInput('dispatch', defEphFalse, { registry: reboundRegistry }), ERROR_CODES.INVALID_INPUT);
-  throwsContractError(() => parseInput('dispatch', { ...defEphFalse, profile: 'gpt-expert' }, { registry: reboundRegistry }), ERROR_CODES.INVALID_INPUT);
-  const codexFolded = parseInput('dispatch', { ...defEphFalse, profile: 'heavy-worker' }, { registry: reboundRegistry });
-  assert.equal('ephemeral' in codexFolded, false);
+  throwsContractError(() => parseInput('dispatch', defEphFalse, { registry: reboundRegistry }), ERROR_CODES.INVALID_INPUT, { reason: 'driver_param_unsupported' });
+  throwsContractError(() => parseInput('dispatch', { ...defEphFalse, profile: 'gpt-expert' }, { registry: reboundRegistry }), ERROR_CODES.INVALID_INPUT, { reason: 'driver_param_unsupported' });
+  throwsContractError(() => parseInput('dispatch', { ...defEphFalse, profile: 'worker', ephemeral: true }, { registry: reboundRegistry }), ERROR_CODES.INVALID_INPUT, { reason: 'driver_param_unsupported' });
+  const codexKept = parseInput('dispatch', { ...defEphFalse, profile: 'heavy-worker' }, { registry: reboundRegistry });
+  assert.equal(codexKept.ephemeral, false);
+  assert.equal('ephemeral' in codexKept, true);
 });

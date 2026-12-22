@@ -551,9 +551,7 @@ export function parseCaseInput(raw) {
       if (raw.ephemeral === true && raw.threadId !== undefined) {
         fail(ERROR_CODES.INVALID_INPUT, 'case.ephemeral 与 threadId 互斥，不能同时指定。');
       }
-      if (raw.ephemeral === true) {
-        out.ephemeral = true;
-      }
+      out.ephemeral = raw.ephemeral;
     }
     if (raw.imagePaths !== undefined) {
       if (!Array.isArray(raw.imagePaths) || raw.imagePaths.length > 4) {
@@ -727,7 +725,7 @@ export function normalizeDispatchToCaseStart(rawDispatch, options = undefined) {
   if (parsed.sourceRunId !== undefined) out.sourceRunId = parsed.sourceRunId;
   if (parsed.sourceMode !== undefined) out.sourceMode = parsed.sourceMode;
   if (parsed.threadId !== undefined) out.threadId = parsed.threadId;
-  if (parsed.ephemeral === true) out.ephemeral = true;
+  if (parsed.ephemeral !== undefined) out.ephemeral = parsed.ephemeral;
   if (parsed.imagePaths !== undefined) out.imagePaths = parsed.imagePaths;
   return out;
 }
@@ -830,7 +828,7 @@ export function buildCanonicalIntentForIdempotency(rawInput, { kind = null, regi
       ...(normalized.sourceRunId ? { sourceRunId: normalized.sourceRunId } : {}),
       ...(normalized.sourceMode ? { sourceMode: normalized.sourceMode } : {}),
       ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
-      ...(normalized.ephemeral === true ? { ephemeral: true } : {}),
+      ...(normalized.ephemeral !== undefined ? { ephemeral: normalized.ephemeral } : {}),
       ...(normalized.imagePaths ? { imagePaths: [...normalized.imagePaths] } : {}),
     };
   } else if (normalized.action === 'pause') {
@@ -879,5 +877,340 @@ export function buildCanonicalIntentForIdempotency(rawInput, { kind = null, regi
     normalized,
     intent,
     canonical: canonicalJson(intent),
+  };
+}
+
+/**
+ * 判断新建 Case 是否应在建案边界固化 codex-gpt 默认临时策略：
+ * 仅覆盖 single 与普通非盲 consult，且调用方未显式传入 ephemeral 或 threadId。
+ */
+export function shouldDefaultCodexEphemeral(normalized) {
+  if (!isPlainObject(normalized)) return false;
+  if (normalized.ephemeral !== undefined) return false;
+  if (typeof normalized.threadId === 'string' && normalized.threadId.trim()) return false;
+  return (
+    normalized.template === 'single' ||
+    (normalized.template === 'consult' && normalized.independentReview !== true)
+  );
+}
+
+/**
+ * 解析当前运行对应的协议 stage、via 与 phase（优先读取 TurnContext，向后兼容旧 phase）。
+ * 盲写齐卷后的公开定向续跑（phase='salon_turn' 且非独立盲写触发）统一归一化为 salon_turn，避免遗留 stage='salon_blind' 误判为盲写种子。
+ */
+export function resolveRunStageAndVia(caseRecord, run = null, triggerPost = null, { template = null, runInput = null } = {}) {
+  const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const effTemplate = pick(template) ?? pick(caseRecord?.template) ?? null;
+  const input = isPlainObject(runInput)
+    ? runInput
+    : (isPlainObject(run?.input) ? run.input : {});
+  const tp = isPlainObject(triggerPost) ? triggerPost : null;
+  const tpPayload = isPlainObject(tp?.payload) ? tp.payload : null;
+  const tc = isPlainObject(input.turnContext)
+    ? input.turnContext
+    : (isPlainObject(tpPayload?.turnContext) ? tpPayload.turnContext : null);
+  const phase = pick(input.phase) ?? pick(tpPayload?.phase) ?? null;
+  const rawStage = pick(tc?.stage) ?? phase ?? effTemplate ?? null;
+  const isPublicSalonTurn =
+    effTemplate === 'salon' &&
+    phase === 'salon_turn' &&
+    tpPayload?.independentReview !== true;
+  const stage = isPublicSalonTurn && rawStage === 'salon_blind' ? 'salon_turn' : rawStage;
+  const via =
+    pick(tc?.via) ??
+    (phase === 'ask_reply' || phase === 'ask_return' || phase === 'handover' ? phase : null);
+  return { stage, via, phase, template: effTemplate };
+}
+
+/**
+ * 驱动无关的会话隔离与盲审分类（store / session-reuse / case-dispatch 单一真相源）。
+ */
+export function classifyRunIsolation({
+  caseRecord = null,
+  template = null,
+  caseConfig = null,
+  run = null,
+  runInput = null,
+  triggerPost = null,
+} = {}) {
+  const cfg = isPlainObject(caseConfig)
+    ? caseConfig
+    : (isPlainObject(caseRecord?.config) ? caseRecord.config : {});
+  const input = isPlainObject(runInput)
+    ? runInput
+    : (isPlainObject(run?.input) ? run.input : {});
+  const tp = isPlainObject(triggerPost) ? triggerPost : null;
+  const tpPayload = isPlainObject(tp?.payload) ? tp.payload : null;
+  const { stage, via, phase, template: effTemplate } = resolveRunStageAndVia(
+    caseRecord,
+    run,
+    triggerPost,
+    { template, runInput: input },
+  );
+  const isBlindTrigger = tp?.kind === 'solicit' && tpPayload?.independentReview === true;
+
+  // 1. 临时答疑轮（inline / end_turn）：强制隔离，严禁复用或污染被问者主会话
+  if (via === 'ask_reply' || phase === 'ask_reply' || tp?.kind === 'ask') {
+    return {
+      stage,
+      via,
+      phase,
+      template: effTemplate,
+      isAskReply: true,
+      isBlindTrigger,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      isolated: true,
+      reason: 'ask_reply_isolated',
+    };
+  }
+
+  // 2. 盲审与盲写隔离红线（正常 salon_blind 首轮为独立种子，显式重试强制隔离）
+  if (isBlindTrigger || stage === 'review' || stage === 'salon_blind') {
+    const isExplicitReviewRetry =
+      tpPayload?.explicitReviewRetry === true ||
+      input.explicitReviewRetry === true;
+    if (effTemplate === 'salon' && stage === 'salon_blind' && !isExplicitReviewRetry) {
+      return {
+        stage,
+        via,
+        phase,
+        template: effTemplate,
+        isAskReply: false,
+        isBlindTrigger,
+        isBlindIsolated: false,
+        isBlindSeed: true,
+        isolated: false,
+        reason: 'salon_blind_seed',
+      };
+    }
+    return {
+      stage,
+      via,
+      phase,
+      template: effTemplate,
+      isAskReply: false,
+      isBlindTrigger,
+      isBlindIsolated: true,
+      isBlindSeed: false,
+      isolated: true,
+      reason: 'blind_review_isolated',
+    };
+  }
+
+  // 3. 独立盲咨（consult + independentReview=true）：全程强制隔离
+  if (effTemplate === 'consult' && cfg.independentReview === true) {
+    return {
+      stage,
+      via,
+      phase,
+      template: effTemplate,
+      isAskReply: false,
+      isBlindTrigger,
+      isBlindIsolated: true,
+      isBlindSeed: false,
+      isolated: true,
+      reason: 'blind_consult_isolated',
+    };
+  }
+
+  return {
+    stage,
+    via,
+    phase,
+    template: effTemplate,
+    isAskReply: false,
+    isBlindTrigger,
+    isBlindIsolated: false,
+    isBlindSeed: false,
+    isolated: false,
+    reason: null,
+  };
+}
+
+/**
+ * 统一判定 codex-gpt 运行的隔离与临时模式（ephemeral）策略（store / session-reuse / case-dispatch 单一真相源）：
+ * - 强制隔离轮（review_loop.review、独立盲审 consult、salon_blind 显式重试、ask_reply）恒为 ephemeral: true，
+ *   即使显式传 ephemeral: false 或携带运行级 threadId 也不得解除隔离红线。
+ * - 正常 salon_blind 首轮保持非强制临时作为复用种子；显式 ephemeral: true 时按临时执行。
+ * - 新建案固化的 single 与非盲 consult（config.codexDefaultEphemeral === true）在无 threadId 且未显式 false 时默认临时；
+ *   历史旧案缺失 codexDefaultEphemeral 且缺失 ephemeral 时维持既有持久语义不断链。
+ * - salon（公开轮）与作者主线程省略 ephemeral 时保持默认持久复用；显式 true 时按临时执行。
+ * - ask_return / handover 跟随所属 Case 模板、阶段与生效策略。
+ */
+export function resolveCodexEphemeralPolicy({
+  caseRecord = null,
+  template = null,
+  caseConfig = null,
+  adapter = null,
+  run = null,
+  runInput = null,
+  triggerPost = null,
+} = {}) {
+  const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const effectiveAdapter = pick(adapter) ?? pick(run?.adapter) ?? null;
+  if (effectiveAdapter !== 'codex-gpt') {
+    return {
+      isCodex: false,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      ephemeral: false,
+      defaultEphemeral: false,
+      suppressCaseThreadId: false,
+      reason: 'non_codex',
+    };
+  }
+
+  const cfg = isPlainObject(caseConfig)
+    ? caseConfig
+    : (isPlainObject(caseRecord?.config) ? caseRecord.config : {});
+  const input = isPlainObject(runInput)
+    ? runInput
+    : (isPlainObject(run?.input) ? run.input : {});
+  const iso = classifyRunIsolation({
+    caseRecord,
+    template,
+    caseConfig: cfg,
+    run,
+    runInput: input,
+    triggerPost,
+  });
+  const { stage, via, template: effTemplate } = iso;
+
+  // 1. 强制隔离轮（ask_reply / review / 独立盲审 consult / salon_blind 显式重试）：恒为 ephemeral: true
+  if (iso.isolated) {
+    return {
+      isCodex: true,
+      isolated: true,
+      isAskReply: iso.isAskReply,
+      isBlindIsolated: iso.isBlindIsolated,
+      isBlindSeed: false,
+      ephemeral: true,
+      defaultEphemeral: false,
+      suppressCaseThreadId: true,
+      stage,
+      via,
+      reason: iso.reason,
+    };
+  }
+
+  // 2. 正常 salon_blind 首轮：保持非强制临时作为复用种子；显式 ephemeral: true 时按临时执行
+  if (iso.isBlindSeed) {
+    const explicitEph = input.ephemeral === true || cfg.ephemeral === true;
+    return {
+      isCodex: true,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: true,
+      ephemeral: explicitEph,
+      defaultEphemeral: false,
+      suppressCaseThreadId: true,
+      stage,
+      via,
+      reason: explicitEph ? 'ephemeral' : 'salon_blind_seed',
+    };
+  }
+
+  // 3. 运行级显式 ephemeral 与 threadId（优先于 Case 级默认）
+  const explicitRunThreadId = pick(input.threadId);
+  const explicitCfgThreadId = pick(cfg.threadId);
+  if (input.ephemeral === true) {
+    return {
+      isCodex: true,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      ephemeral: !explicitRunThreadId,
+      defaultEphemeral: false,
+      suppressCaseThreadId: !explicitRunThreadId,
+      stage,
+      via,
+      reason: 'ephemeral',
+    };
+  }
+  if (input.ephemeral === false || explicitRunThreadId) {
+    return {
+      isCodex: true,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      ephemeral: false,
+      defaultEphemeral: false,
+      suppressCaseThreadId: false,
+      stage,
+      via,
+      reason: explicitRunThreadId ? 'explicit_thread' : 'explicit_persistent',
+    };
+  }
+
+  // 4. Case 级显式三态 ephemeral（true / false）与建案 threadId
+  if (cfg.ephemeral === true) {
+    return {
+      isCodex: true,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      ephemeral: true,
+      defaultEphemeral: false,
+      suppressCaseThreadId: true,
+      stage,
+      via,
+      reason: 'ephemeral',
+    };
+  }
+  if (cfg.ephemeral === false || explicitCfgThreadId) {
+    return {
+      isCodex: true,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      ephemeral: false,
+      defaultEphemeral: false,
+      suppressCaseThreadId: false,
+      stage,
+      via,
+      reason: explicitCfgThreadId ? 'explicit_thread' : 'explicit_persistent',
+    };
+  }
+
+  // 5. 新建案固化的默认临时策略（single 与非盲 consult）；旧案缺失 codexDefaultEphemeral 时保持持久不断链
+  const isDefaultEphemeralTemplate =
+    effTemplate === 'single' || (effTemplate === 'consult' && cfg.independentReview !== true);
+  if (isDefaultEphemeralTemplate && cfg.codexDefaultEphemeral === true) {
+    return {
+      isCodex: true,
+      isolated: false,
+      isAskReply: false,
+      isBlindIsolated: false,
+      isBlindSeed: false,
+      ephemeral: true,
+      defaultEphemeral: true,
+      suppressCaseThreadId: true,
+      stage,
+      via,
+      reason: 'ephemeral',
+    };
+  }
+
+  // 6. 其余场景（salon 正常/公开轮、review_loop 作者主线程、历史旧案）：默认持久
+  return {
+    isCodex: true,
+    isolated: false,
+    isAskReply: false,
+    isBlindIsolated: false,
+    isBlindSeed: false,
+    ephemeral: false,
+    defaultEphemeral: false,
+    suppressCaseThreadId: false,
+    stage,
+    via,
+    reason: 'persistent_default',
   };
 }

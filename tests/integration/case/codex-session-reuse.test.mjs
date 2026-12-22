@@ -212,12 +212,13 @@ test('2. 非盲 consult：显式跨案锁保留、external_thread_activity 后�
   const h = createEngineHarness(t, { drivers: [driver], contextBuilder: REAL_CONTEXT_BUILDER });
   const { project, workspace } = makeDirectProject(h.rootDir);
 
-  // 2a. 非盲 consult 携带显式跨案 sessionKey
+  // 2a. 非盲 consult 显式 ephemeral: false 保留持久跨轮复用与显式跨案 sessionKey
   const started = await h.startCase({
     input: {
       action: 'start',
       requestId: 'req-cx-c1',
       template: 'consult',
+      ephemeral: false,
       brief: 'Codex 连续咨询',
       maxRuns: 8,
       members: [{ id: 'g1', workerId: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read', sessionKey: 'team:cx-main' }],
@@ -574,6 +575,7 @@ test('4. 自动续聊绑前持久化 pendingThreadId 与 sessionMode：跨案闭
       action: 'start',
       requestId: 'req-pend-a1',
       template: 'consult',
+      ephemeral: false,
       brief: '绑前重启互斥测试 A',
       maxRuns: 8,
       members: [{ id: 'g1', workerId: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read', sessionKey: 'team:main' }],
@@ -647,6 +649,7 @@ test('4. 自动续聊绑前持久化 pendingThreadId 与 sessionMode：跨案闭
       action: 'start',
       requestId: 'req-pend-b1',
       template: 'consult',
+      ephemeral: false,
       brief: '显式 release 后不跳过 unknown',
       maxRuns: 8,
       members: [{ id: 'g1', workerId: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read', sessionKey: 'team:rel' }],

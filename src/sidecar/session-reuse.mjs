@@ -1,5 +1,12 @@
 // v4 跨轮次 ACP 会话复用、兼容指纹、稳定名册槽位与安全目录清理门禁（Sidecar 层纯模块）：
 // 仅依赖 shared/* 与 platform/fs-security.mjs，零 adapters/store/mcp/ui 导入，零磁盘写副作用。
+import {
+  classifyRunIsolation,
+  resolveCodexEphemeralPolicy,
+  resolveRunStageAndVia,
+} from '../shared/case.mjs';
+
+export { resolveRunStageAndVia };
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import { isActiveRunStatus, isPlainObject, normalizeCodexThreadKey, pickNonEmptyString } from '../shared/primitives.mjs';
 import { normalizeLocalWinPathLexical, realpathSafe } from '../platform/fs-security.mjs';
@@ -113,28 +120,7 @@ export function resolveExplicitStartMemberSessionKey(caseRecord, memberId, { sto
 }
 
 /**
- * 解析当前运行对应的协议 stage 与 via（优先读取 TurnContext，向后兼容旧 phase）。
- * 盲写齐卷后的公开定向续跑（phase='salon_turn' 且非独立盲写触发）统一归一化为 salon_turn，避免遗留 stage='salon_blind' 误判为盲写种子。
- */
-export function resolveRunStageAndVia(caseRecord, run = null, triggerPost = null) {
-  const tc = isPlainObject(run?.input?.turnContext)
-    ? run.input.turnContext
-    : (isPlainObject(triggerPost?.payload?.turnContext) ? triggerPost.payload.turnContext : null);
-  const phase = pickNonEmptyString(run?.input?.phase, triggerPost?.payload?.phase) ?? null;
-  const rawStage = pickNonEmptyString(tc?.stage, phase, caseRecord?.template) ?? null;
-  const isPublicSalonTurn =
-    caseRecord?.template === 'salon' &&
-    phase === 'salon_turn' &&
-    triggerPost?.payload?.independentReview !== true;
-  const stage = isPublicSalonTurn && rawStage === 'salon_blind' ? 'salon_turn' : rawStage;
-  const via =
-    pickNonEmptyString(tc?.via) ??
-    (phase === 'ask_reply' || phase === 'ask_return' || phase === 'handover' ? phase : null);
-  return { stage, via, phase };
-}
-
-/**
- * 判断某次运行是否符合跨轮持久会话复用资格（严格执行盲审、ask_reply 与 single 隔离红线）。
+ * 判断某次运行是否符合跨轮持久会话复用资格（直接消费 shared/case.mjs 统一隔离与阶段分类）。
  */
 export function classifySessionEligibility({
   caseRecord,
@@ -157,53 +143,50 @@ export function classifySessionEligibility({
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, reason: 'no_session_dir_manager' };
   }
 
-  const { stage, via, phase } = resolveRunStageAndVia(caseRecord, run, triggerPost);
-  const template = caseRecord?.template ?? null;
-  const isCodexEphemeral =
-    isCodex && (caseRecord?.config?.ephemeral === true || run?.input?.ephemeral === true);
+  const iso = classifyRunIsolation({ caseRecord, run, triggerPost });
+  const { stage, via, template } = iso;
+  const codexPolicy = isCodex
+    ? resolveCodexEphemeralPolicy({
+        caseRecord,
+        template,
+        adapter: effectiveAdapter,
+        run,
+        triggerPost,
+      })
+    : null;
+  const isCodexEphemeral = Boolean(codexPolicy?.ephemeral);
 
   // 1. 临时答疑轮（inline / end_turn）：绝不复用或污染被问者主会话
-  if (via === 'ask_reply' || phase === 'ask_reply' || triggerPost?.kind === 'ask') {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isAskReply: true, stage, via, reason: 'ask_reply_isolated' };
+  if (iso.isAskReply) {
+    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isAskReply: true, stage, via, reason: iso.reason };
   }
 
   // 2. 盲审与盲写隔离边界（优先于 ephemeral，保证 isBlindIsolated 不被掩盖）
-  const isBlindTrigger = triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true;
-  if (isBlindTrigger || stage === 'review' || stage === 'salon_blind') {
-    if (
-      template === 'salon' &&
-      stage === 'salon_blind' &&
-      triggerPost?.payload?.explicitReviewRetry !== true &&
-      run?.input?.explicitReviewRetry !== true
-    ) {
-      if (isCodexEphemeral) {
-        return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
-      }
-      // salon_blind 首轮独立 seed：严禁 resume，仅在成员无旧持久会话时建立种子
-      return {
-        eligible: true,
-        allowResume: false,
-        allowSeed: true,
-        isBlindSeed: true,
-        stage,
-        via,
-        reason: 'salon_blind_seed',
-      };
+  if (iso.isBlindIsolated) {
+    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isBlindIsolated: true, stage, via, reason: iso.reason };
+  }
+  if (iso.isBlindSeed) {
+    if (isCodexEphemeral) {
+      return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
     }
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isBlindIsolated: true, stage, via, reason: 'blind_review_isolated' };
+    // salon_blind 首轮独立 seed：严禁 resume，仅在成员无旧持久会话时建立种子
+    return {
+      eligible: true,
+      allowResume: false,
+      allowSeed: true,
+      isBlindSeed: true,
+      stage,
+      via,
+      reason: iso.reason,
+    };
   }
 
-  // 3. 独立盲咨（consult + independentReview=true）全程隔离
-  if (template === 'consult' && caseRecord?.config?.independentReview === true) {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isBlindIsolated: true, stage, via, reason: 'blind_consult_isolated' };
-  }
-
-  // 4. codex-gpt 显式临时模式禁用跨轮复用
+  // 3. codex-gpt 临时模式（含显式 ephemeral: true 及新 single/非盲 consult 默认临时）禁用跨轮复用
   if (isCodexEphemeral) {
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
   }
 
-  // 5. single 模板默认 ephemeral（maxRuns=1 占比极高，免目录维护成本）
+  // 5. single 模板不启用自动跨轮复用（agy-acp 免目录维护成本；codex-gpt 显式 ephemeral: false 或传 threadId 时保持持久执行，仅支持离线 reconcile 与手动 threadId 续聊）
   if (template === 'single' || stage === 'single') {
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'single_ephemeral' };
   }

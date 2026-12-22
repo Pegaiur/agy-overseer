@@ -73,7 +73,7 @@ export function buildBaseToolDefs({
   };
   const GPT_EPHEMERAL_SCHEMA = {
     type: 'boolean',
-    description: '一次性查证/复核推荐传 true（不落 Codex 列表、不可续聊/对账），与 threadId 互斥。',
+    description: '仅 codex-gpt 生效（与 threadId 互斥）。single 与普通非盲 consult 未传 threadId 时默认 true（不落 Codex 列表，放弃离线 reconcile、手动 threadId 续聊、15 分钟静默探活、断线补读与空终稿补读）；长时复杂查证或需核实续聊时显式传 false。salon 与作者主线程默认持久且不会自动归档，短平快讨论可显式传 true。强制隔离轮（review_loop.review/盲咨/salon_blind 显式重试/ask_reply）恒为 true。',
   };
   const SOURCE_MODE_SCHEMA = {
     type: 'string',

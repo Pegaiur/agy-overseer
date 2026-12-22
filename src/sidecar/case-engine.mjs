@@ -2,7 +2,7 @@
 // 管理独立每 Run 串行生命周期队列 runQueues（轮内 ask_peer 绝不占用该队列）、
 // 活跃句柄表、父子停止联动 stopCase/stopRun、startCase / controlCase / handlePeerAsk / recover / disposeAll。
 import crypto from 'node:crypto';
-import { buildCanonicalIntentForIdempotency } from '../shared/case.mjs';
+import { buildCanonicalIntentForIdempotency, shouldDefaultCodexEphemeral } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
   isActiveRunStatus,
@@ -1149,8 +1149,8 @@ export function createCaseEngine({
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'startCase 仅接受 start 或 dispatch 意图。');
       }
 
-      // 单发委托若携带 threadId / ephemeral，须校验生效驱动为 codex-gpt（防改绑槽位漏过运行期校验）
-      if (normalized.template === 'single' && (normalized.threadId !== undefined || normalized.ephemeral === true)) {
+      // 单发委托若携带 threadId / ephemeral（含 true 与 false），须校验生效驱动为 codex-gpt（防改绑槽位漏过运行期校验）
+      if (normalized.template === 'single' && (normalized.threadId !== undefined || normalized.ephemeral !== undefined)) {
         const singleAdapter = scopedDispatcher.resolveAdapterForMember(normalized.members[0]);
         if (singleAdapter !== 'codex-gpt') {
           throw new ContractError(
@@ -1197,6 +1197,13 @@ export function createCaseEngine({
 
       const executionSnapshots = {};
       const preStartKeysByMemberId = {};
+      const draftCodexConfig = {
+        independentReview: normalized.independentReview,
+        ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
+        ...(normalized.ephemeral !== undefined ? { ephemeral: normalized.ephemeral } : {}),
+        ...(shouldDefaultCodexEphemeral(normalized) ? { codexDefaultEphemeral: true } : {}),
+        workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
+      };
       for (const m of normalized.members) {
         const adapter = scopedDispatcher.resolveAdapterForMember(m);
         executionSnapshots[m.id] = scopedDispatcher.buildSnapshotForMember(m, adapter);
@@ -1207,10 +1214,7 @@ export function createCaseEngine({
               template: normalized.template,
               projectId: project?.projectId ?? normalized.projectId ?? null,
               projectRoot: project?.root ?? normalized.projectPath ?? null,
-              config: {
-                ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
-                workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
-              },
+              config: draftCodexConfig,
             },
             member: m,
             triggerPost: null,
@@ -1234,10 +1238,7 @@ export function createCaseEngine({
           template: normalized.template,
           projectId: project?.projectId ?? normalized.projectId ?? null,
           projectRoot: project?.root ?? normalized.projectPath ?? null,
-          config: {
-            ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
-            workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
-          },
+          config: draftCodexConfig,
         };
         const buildInitialRunSpec = ({
           member,

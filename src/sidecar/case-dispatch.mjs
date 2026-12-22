@@ -1,6 +1,7 @@
 // Case 统一派发装配模块（Sidecar 层）：
 // 装配 prepareCaseContext 中性材料、按 driver-registry 校验能力交集（不静默换档）、
 // 管理 direct / 显式新建 worktree / reattachExistingWorktree，以及按条件向 ACP 注入单工具 peer-mcp。
+import { resolveCodexEphemeralPolicy } from '../shared/case.mjs';
 import {
   ContractError,
   ERROR_CODES,
@@ -30,40 +31,6 @@ import {
   resolveMemberSessionPlan,
   resolveRunStageAndVia,
 } from './session-reuse.mjs';
-
-/**
- * 判定 codex-gpt 运行是否属于需要临时隔离且禁止继承 Case/历史会话键的回合。
- * 正常 salon_blind 首轮保持非强制临时，供批次 2 作为跨轮复用种子。
- */
-function resolveCodexIsolationPolicy({ caseRecord, run = null, triggerPost = null, adapter = null } = {}) {
-  const effectiveAdapter = pickNonEmptyString(adapter, run?.adapter);
-  if (effectiveAdapter !== 'codex-gpt') {
-    return { isolated: false, isAskReply: false, isBlindIsolated: false, isBlindSeed: false };
-  }
-  const { stage, via, phase } = resolveRunStageAndVia(caseRecord, run, triggerPost);
-  const template = caseRecord?.template ?? null;
-
-  if (via === 'ask_reply' || phase === 'ask_reply' || triggerPost?.kind === 'ask') {
-    return { isolated: true, isAskReply: true, isBlindIsolated: false, isBlindSeed: false };
-  }
-
-  const isBlindTrigger = triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true;
-  if (isBlindTrigger || stage === 'review' || stage === 'salon_blind') {
-    const isExplicitReviewRetry =
-      triggerPost?.payload?.explicitReviewRetry === true ||
-      run?.input?.explicitReviewRetry === true;
-    if (template === 'salon' && stage === 'salon_blind' && !isExplicitReviewRetry) {
-      return { isolated: false, isAskReply: false, isBlindIsolated: false, isBlindSeed: true };
-    }
-    return { isolated: true, isAskReply: false, isBlindIsolated: true, isBlindSeed: false };
-  }
-
-  if (template === 'consult' && caseRecord?.config?.independentReview === true) {
-    return { isolated: true, isAskReply: false, isBlindIsolated: true, isBlindSeed: false };
-  }
-
-  return { isolated: false, isAskReply: false, isBlindIsolated: false, isBlindSeed: false };
-}
 
 const DELTA_CONTEXT_HEADER =
   '[续轮增量上下文] 本轮已恢复同一会话，省略历史已读的初始简报、静态指南与已完整阅读的答卷，仅补充本轮新增内容。';
@@ -652,7 +619,7 @@ export function createCaseDispatcher({
       triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true,
     );
     const effectiveAdapter = adapter ?? run?.adapter ?? resolveAdapterForMember(member);
-    const codexIso = resolveCodexIsolationPolicy({
+    const codexPolicy = resolveCodexEphemeralPolicy({
       caseRecord,
       run,
       triggerPost,
@@ -676,7 +643,7 @@ export function createCaseDispatcher({
       worktreeManager,
       store,
     });
-    const codexBlindSeedSessionKey = codexIso.isBlindSeed
+    const codexBlindSeedSessionKey = codexPolicy.isBlindSeed
       ? normalizeCodexMemberSessionKey(
           resolveExplicitStartMemberSessionKey(caseRecord, member?.id, { store, member }),
         )
@@ -696,19 +663,22 @@ export function createCaseDispatcher({
     let codexReserve = { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
 
     if (effectiveAdapter === 'codex-gpt') {
-      if (codexIso.isolated) {
-        if (codexIso.isAskReply) {
-          // 优先保留原始 start 显式指定的跨案 sessionKey，禁止继承持久运行回写的 member.sessionKey 自锁
+      if (codexPolicy.isolated) {
+        if (codexPolicy.isAskReply) {
+          // 强制隔离答疑轮：仅保留原始 start 显式指定的跨案 sessionKey，禁止派生线程锁键或继承持久 member.sessionKey 自锁
           const explicitStartKey = resolveExplicitStartMemberSessionKey(caseRecord, member?.id, { store, member });
-          const explicitRunThreadId = pickNonEmptyString(run?.input?.threadId);
           if (explicitStartKey) {
             sessionKey = normalizeCodexMemberSessionKey(explicitStartKey);
-          } else if (explicitRunThreadId) {
-            sessionKey = normalizeCodexThreadKey(explicitRunThreadId);
           }
         }
-      } else if (codexIso.isBlindSeed) {
+      } else if (codexPolicy.isBlindSeed) {
         sessionKey = codexBlindSeedSessionKey;
+      } else if (codexPolicy.ephemeral) {
+        // 临时模式（含 single / 非盲 consult 默认临时与显式 ephemeral: true）不推导线程锁键，仅保留原始 start 显式跨案键
+        const explicitStartKey = resolveExplicitStartMemberSessionKey(caseRecord, member?.id, { store, member });
+        if (explicitStartKey) {
+          sessionKey = normalizeCodexMemberSessionKey(explicitStartKey);
+        }
       } else {
         // 原始 start 若显式指定了跨案 sessionKey，必须优先保留，防止 reserve_keys 覆写抹除显式锁；
         // 已有历史持久运行时，预留目标线程统一由最新 lastRun 决定，绝不误占 config.threadId。
@@ -786,8 +756,9 @@ export function createCaseDispatcher({
     // 仅当本轮非盲审（且非 Hermes run 域、且未被 agy-acp 会话复用或 codex-gpt 隔离/续聊预留接管）且未能从本轮参数推导出新键时，才回退既有显式/历史键
     if (
       !agyKeyRes.handled &&
-      !codexIso.isolated &&
-      !codexIso.isBlindSeed &&
+      !codexPolicy.isolated &&
+      !codexPolicy.isBlindSeed &&
+      !codexPolicy.ephemeral &&
       !codexReserve.handled &&
       !sessionKey &&
       typeof member?.sessionKey === 'string' &&
@@ -1535,15 +1506,18 @@ export function createCaseDispatcher({
       }
     }
 
-    const codexIso = resolveCodexIsolationPolicy({
+    const codexPolicy = resolveCodexEphemeralPolicy({
       caseRecord,
       run,
       triggerPost,
       adapter: run.adapter,
     });
     const sanitizedRunInput = { ...(run.input || {}) };
-    if (isBlindTrigger || codexIso.isBlindIsolated) {
+    if (isBlindTrigger || codexPolicy.isolated) {
       delete sanitizedRunInput.threadId;
+    }
+    if (run.adapter === 'codex-gpt' && codexPolicy.ephemeral) {
+      delete sanitizedRunInput.ephemeral;
     }
     const explicitRunThreadId = pickNonEmptyString(sanitizedRunInput.threadId);
     const hasExplicitRunThreadId = Boolean(explicitRunThreadId);
@@ -1553,15 +1527,13 @@ export function createCaseDispatcher({
       Boolean(sessionPlan.sessionResetReason);
     const suppressCaseThreadId =
       isBlindTrigger ||
-      codexIso.isolated ||
-      codexIso.isBlindSeed ||
+      codexPolicy.suppressCaseThreadId ||
       hasExplicitRunThreadId ||
       isCodexResetSeed;
     const forceCodexEphemeral =
-      (codexIso.isolated ||
-        (run.adapter === 'codex-gpt' &&
-          sessionPlan.mode === 'ephemeral' &&
-          sessionPlan.reason === 'salon_blind_prior_exists')) &&
+      run.adapter === 'codex-gpt' &&
+      (codexPolicy.ephemeral ||
+        (sessionPlan.mode === 'ephemeral' && sessionPlan.reason === 'salon_blind_prior_exists')) &&
       !hasExplicitRunThreadId;
     const isCodexAutoResume =
       run.adapter === 'codex-gpt' &&
@@ -1593,7 +1565,7 @@ export function createCaseDispatcher({
         ...(caseRecord.config?.imagePaths ? { imagePaths: caseRecord.config.imagePaths } : {}),
         ...(!suppressCaseThreadId && caseRecord.config?.threadId ? { threadId: caseRecord.config.threadId } : {}),
         ...(isCodexAutoResume ? { threadId: sessionPlan.resumeSessionId } : {}),
-        ...(caseRecord.config?.ephemeral === true || (forceCodexEphemeral && !isCodexAutoResume) ? { ephemeral: true } : {}),
+        ...(forceCodexEphemeral && !isCodexAutoResume ? { ephemeral: true } : {}),
         ...(sourceRunId ? { sourceRunId } : {}),
         ...(sourceMode ? { sourceMode } : {}),
         ...(effectiveMemoryScope ? { memoryScope: effectiveMemoryScope } : {}),

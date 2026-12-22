@@ -1,4 +1,5 @@
 // v4 Cases Runs 子域：排他键校验、预算与 return_holds、广播显式布尔绑定、Run 预留/事件/结算（零静态 node:sqlite）。
+import { resolveCodexEphemeralPolicy } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES, extractTextPreview } from '../shared/contract.mjs';
 import {
   detectUnverifiedStop,
@@ -48,7 +49,7 @@ function extractBareCodexThreadId(sessArg) {
 
 /**
  * 计算尚未绑定 binding.threadId 的非隔离、非临时 codex-gpt Run 的待绑定目标 threadId。
- * 与 case-dispatch.mjs 实际向驱动透传 threadId 的判定保持一致（统一覆盖 single/consult/salon_turn/review_loop 等）。
+ * 与 session-reuse.mjs、case-dispatch.mjs 共享 shared/case.mjs#resolveCodexEphemeralPolicy 单一真相源。
  */
 function resolvePendingCodexTargetThreadId({
   template,
@@ -62,33 +63,18 @@ function resolvePendingCodexTargetThreadId({
   if (isPlainObject(binding) && binding.ephemeral === true) return null;
   const input = isPlainObject(runInput) ? runInput : {};
   const cfg = isPlainObject(caseConfig) ? caseConfig : {};
-  const tp = isPlainObject(triggerPost) ? triggerPost : null;
-  const tpPayload = isPlainObject(tp?.payload) ? tp.payload : null;
   const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
-  const phase = pick(input.phase) ?? pick(tpPayload?.phase);
-  const tcStage = isPlainObject(input.turnContext)
-    ? pick(input.turnContext.stage)
-    : (isPlainObject(tpPayload?.turnContext) ? pick(tpPayload.turnContext.stage) : null);
-  const tcVia = isPlainObject(input.turnContext)
-    ? pick(input.turnContext.via)
-    : (isPlainObject(tpPayload?.turnContext) ? pick(tpPayload.turnContext.via) : null);
-  const isAskReply = phase === 'ask_reply' || tcVia === 'ask_reply' || tp?.kind === 'ask';
-  const isBlindTrigger = tp?.kind === 'solicit' && tpPayload?.independentReview === true;
-  const effectiveStage =
-    template === 'salon' && phase === 'salon_turn' && tcStage === 'salon_blind' && !isBlindTrigger
-      ? 'salon_turn'
-      : (tcStage ?? phase);
-  const isBlindIsolated =
-    isBlindTrigger ||
-    effectiveStage === 'review' ||
-    effectiveStage === 'salon_blind' ||
-    (template === 'consult' && cfg.independentReview === true);
-
-  if (isBlindIsolated) return null;
+  const policy = resolveCodexEphemeralPolicy({
+    template,
+    caseConfig: cfg,
+    adapter,
+    runInput: input,
+    triggerPost,
+  });
+  if (policy.isAskReply || policy.isBlindIsolated || policy.isBlindSeed) return null;
   const explicitInputThread = pick(input.threadId);
-  if (isAskReply) return explicitInputThread;
   if (explicitInputThread) return explicitInputThread;
-  if (input.ephemeral === true || cfg.ephemeral === true) return null;
+  if (policy.ephemeral) return null;
   const pendingBindingThread = isPlainObject(binding) ? pick(binding.pendingThreadId) : null;
   if (pendingBindingThread) return pendingBindingThread;
   if (isPlainObject(binding) && pick(binding.sessionResetReason)) return null;
