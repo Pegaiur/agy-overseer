@@ -244,7 +244,7 @@ function spawnGitCore(
       const code = exitCode ?? -1;
       if (abortReason === 'output_truncated' && stdoutTruncated && !stderrTruncated) {
         const stdoutBuf = Buffer.concat(stdoutChunks);
-        const validLen = trimIncompleteUtf8Tail(stdoutBuf, stdoutBuf.length, stdoutBuf.length + 1);
+        const validLen = trimIncompleteUtf8Tail(stdoutBuf, stdoutBuf.length, Infinity);
         const stderrBuf = Buffer.concat(stderrChunks);
         finalize({
           ok: true,
@@ -551,7 +551,7 @@ function inspectWorktreeMetadataLinks({ worktreePath, commonDir = null, commonId
   };
 }
 
-const rawPrepareErrorText = new WeakMap();
+const RETRYABLE_WORKTREE_COLLISION_RE = /already exists|already checked out|is already registered/i;
 
 function sanitizeErrorMessage(raw, maxLen = 240) {
   const cleaned = redactSensitiveText(raw || '').replace(/\s+/g, ' ').trim();
@@ -562,9 +562,10 @@ function sanitizeErrorMessage(raw, maxLen = 240) {
 function failWorktreePrepare(message, rawDetail = null) {
   const err = new Error(sanitizeErrorMessage(message, 240));
   err.code = 'worktree_prepare_failed';
-  if (typeof rawDetail === 'string' && rawDetail.length > 0) {
-    rawPrepareErrorText.set(err, rawDetail);
-  }
+  const classifyText = typeof rawDetail === 'string' && rawDetail.length > 0
+    ? rawDetail
+    : String(err.message || '');
+  err.retryableCollision = RETRYABLE_WORKTREE_COLLISION_RE.test(classifyText);
   return err;
 }
 
@@ -1369,8 +1370,7 @@ export function createWorktreeManager({
           return { worktreePath: candidatePath, childName: candidateName };
         } catch (err) {
           lastErr = err;
-          const retryCheckText = rawPrepareErrorText.get(err) ?? String(err?.message || '');
-          if (/already exists|already checked out|is already registered/i.test(retryCheckText) && attempt < maxAttempts - 1) {
+          if (err?.retryableCollision === true && attempt < maxAttempts - 1) {
             continue;
           }
           err.plannedWorktreePath = candidatePath;

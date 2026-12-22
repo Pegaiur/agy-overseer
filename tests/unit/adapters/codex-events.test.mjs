@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { buildCodexEnv, createCodexGpt, extractTurnText } from '../../../src/adapters/codex-gpt.mjs';
+import { sanitizeText } from '../../../src/adapters/codex-gpt-protocol.mjs';
+import { closeConnectionAndVerify } from '../../../src/adapters/codex-gpt-session.mjs';
 import { withTempDir } from '../../support/env.mjs';
 import { createAcpRecorder } from '../../support/fakes/acp-proc.mjs';
 import { DEFAULT_CODEX_POLICY, createCodexRpcMock } from '../../support/fakes/codex-rpc.mjs';
@@ -281,4 +283,83 @@ test('Guardian 观测、fileChange 文案、类型化 serverRequest 响应与 wa
   assert.ok(rec.progresses.some((p) => p.activityText.includes('Guardian 正在自动审查')));
   assert.ok(rec.progresses.some((p) => p.activityText.includes('Guardian 自动审查已完成')));
   assert.ok(rec.progresses.some((p) => p.activityText.includes('严格审查')));
+});
+
+test('sanitizeText、turn.error.message、reconcileRun 与 closeConnectionAndVerify 均先脱敏压平再头尾截断', async (t) => {
+  const secretBearer = 'Bearer SUPER_SECRET_TOKEN_987654';
+  const secretSk = 'sk-projsecretkey1234567890abcdef';
+  const longRaw = `${secretBearer}\n\t${secretSk} ${'context-segment '.repeat(30)}FINAL_ERR_ECONNRESET`;
+
+  const sanitized = sanitizeText(longRaw, 180);
+  assert.ok(sanitized.length <= 180);
+  assert.equal(sanitized.includes('SUPER_SECRET_TOKEN_987654'), false);
+  assert.equal(sanitized.includes(secretSk), false);
+  assert.equal(sanitized.includes('\n'), false);
+  assert.equal(sanitized.includes('\t'), false);
+  assert.ok(sanitized.includes('Bearer [REDACTED]'));
+  assert.ok(sanitized.includes('[REDACTED_KEY]'));
+  assert.ok(sanitized.includes('…'));
+  assert.ok(sanitized.endsWith('FINAL_ERR_ECONNRESET'));
+
+  const tmpDir = withTempDir(t, 'ovsr-codex-err-sanitize-');
+  const failedTurnOut = await createCodexGpt({
+    resolveExe: () => 'fake-codex.exe',
+    connect: () => createCodexRpcMock({
+      'turn/start': (_params, { emit }) => {
+        queueMicrotask(() => {
+          emit('turn/completed', {
+            turnId: 't-fail-err',
+            turn: { id: 't-fail-err', status: 'failed', error: { message: longRaw } },
+          });
+        });
+        return { turn: { id: 't-fail-err' } };
+      },
+    }, { threadId: 'th-fail-err' }),
+  }).start({
+    runId: 'run-fail-err',
+    runsDir: path.join(tmpDir, 'runs'),
+    project: { projectId: 'dev', root: 'W:\\dev' },
+    input: { purpose: 'research', title: '失败脱敏', prompt: '测试' },
+  }, createAcpRecorder().ctx).done;
+  assert.equal(failedTurnOut.status, 'failed');
+  assert.equal(failedTurnOut.reason, 'turn_failed');
+  assert.ok(failedTurnOut.message.length <= 300);
+  assert.equal(failedTurnOut.message.includes('SUPER_SECRET_TOKEN_987654'), false);
+  assert.equal(failedTurnOut.message.includes(secretSk), false);
+  assert.ok(failedTurnOut.message.endsWith('FINAL_ERR_ECONNRESET'));
+
+  const recFail = await createCodexGpt({
+    resolveExe: () => 'fake-codex.exe',
+    connect: () => createCodexRpcMock({
+      initialize: {},
+      'thread/read': {
+        thread: {
+          id: 'th-rec-fail',
+          status: 'idle',
+          turns: [{ id: 'turn-rec-fail', status: 'failed', error: { message: longRaw }, items: [] }],
+        },
+      },
+    }, { useDefaults: false }),
+  }).reconcileRun({
+    runId: 'run-rec-fail',
+    project: { projectId: 'dev', root: 'W:\\dev' },
+    threadId: 'th-rec-fail',
+    turnId: 'turn-rec-fail',
+  });
+  assert.equal(recFail.observedStatus, 'failed');
+  assert.equal(recFail.message.includes('SUPER_SECRET_TOKEN_987654'), false);
+  assert.equal(recFail.message.includes(secretSk), false);
+  assert.ok(recFail.message.endsWith('FINAL_ERR_ECONNRESET'));
+  assert.ok(recFail.message.length <= '目标轮次执行失败：'.length + 200);
+
+  const closeFail = await closeConnectionAndVerify({
+    async close() {
+      throw new Error(longRaw);
+    },
+  }, '测试连接');
+  assert.equal(closeFail.ok, false);
+  assert.equal(closeFail.message.includes('SUPER_SECRET_TOKEN_987654'), false);
+  assert.equal(closeFail.message.includes(secretSk), false);
+  assert.ok(closeFail.message.endsWith('FINAL_ERR_ECONNRESET'));
+  assert.ok(closeFail.message.length <= '关闭 测试连接 连接失败：'.length + 160);
 });
