@@ -131,6 +131,7 @@ export function openCaseStore({
     publishBroadcastAndReserve: casesDomain.publishBroadcastAndReserve,
     recover: casesDomain.recover,
     getCase: casesDomain.getCase,
+    getCaseStatus: casesDomain.getCaseStatus,
     getRun: casesDomain.getRun,
     getRequest: casesDomain.getRequest,
     listCases: casesDomain.listCases,

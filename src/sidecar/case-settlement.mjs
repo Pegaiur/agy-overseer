@@ -9,7 +9,6 @@ import { extractTextPreview } from '../shared/contract.mjs';
 import { normalizeWinPath } from '../shared/paths.mjs';
 import { classifyReviewVerdict, createOvsrActionScanner, validateStageAction } from '../shared/peer.mjs';
 import {
-  MAX_FROZEN_ADDED_FILE_BYTES,
   detectUnverifiedStop,
   isPlainObject,
   isProtocolStage,
@@ -20,8 +19,12 @@ import {
   evaluateReworkSettlement,
   normalizeTurnContext,
 } from '../shared/protocol.mjs';
+import { sanitizeReasonToken } from '../shared/validation.mjs';
 import {
+  compareFrozenMaterials,
   isSafeRunIdSegment,
+  readAuthorizedFrozenManifest,
+  resolveArtifactDirSafe,
   resolveAuthorizedArtifactPathForDir,
   trimIncompleteUtf8Head,
   trimIncompleteUtf8Tail,
@@ -30,18 +33,9 @@ import { evaluateEndTurnAction } from './peer.mjs';
 
 const MAX_SETTLEMENT_REPORT_BYTES = 512 * 1024;
 const MAX_SETTLEMENT_TAIL_BYTES = 64 * 1024;
-const MAX_FROZEN_MANIFEST_BYTES = 256 * 1024;
-const COMPARE_CHUNK_BYTES = 64 * 1024;
 
 function isNewProtocolCase(caseRecord) {
   return Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
-}
-
-function sanitizeReasonToken(raw, fallback = 'material_unavailable') {
-  if (typeof raw !== 'string') return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 128 || /[\x00-\x1f\x7f\s]/.test(trimmed)) return fallback;
-  return trimmed;
 }
 
 function resolveRunStage(caseRecord, run, triggerPost) {
@@ -59,206 +53,6 @@ function resolveRunStage(caseRecord, run, triggerPost) {
     return 'review';
   }
   return run?.access === 'write' ? 'implement' : 'review';
-}
-
-function sortedUniqueStrings(arr) {
-  if (!Array.isArray(arr)) return [];
-  return [...new Set(arr.filter((s) => typeof s === 'string' && s.length > 0))].sort();
-}
-
-function sameStringArray(a, b) {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function areFilesByteEqual(pathA, pathB) {
-  let fdA;
-  let fdB;
-  try {
-    fdA = fs.openSync(pathA, 'r');
-    fdB = fs.openSync(pathB, 'r');
-    const stA = fs.fstatSync(fdA);
-    const stB = fs.fstatSync(fdB);
-    if (!stA.isFile() || !stB.isFile()) {
-      return { comparable: false, reason: 'not_file' };
-    }
-    if (stA.size !== stB.size) {
-      return { comparable: true, equal: false };
-    }
-    if (stA.size === 0) {
-      return { comparable: true, equal: true };
-    }
-    const bufA = Buffer.allocUnsafe(Math.min(COMPARE_CHUNK_BYTES, stA.size));
-    const bufB = Buffer.allocUnsafe(Math.min(COMPARE_CHUNK_BYTES, stB.size));
-    let offset = 0;
-    while (offset < stA.size) {
-      const want = Math.min(COMPARE_CHUNK_BYTES, stA.size - offset);
-      const nA = fs.readSync(fdA, bufA, 0, want, offset);
-      const nB = fs.readSync(fdB, bufB, 0, want, offset);
-      if (nA !== nB || nA <= 0) {
-        return { comparable: false, reason: 'short_read' };
-      }
-      if (!bufA.subarray(0, nA).equals(bufB.subarray(0, nB))) {
-        return { comparable: true, equal: false };
-      }
-      offset += nA;
-    }
-    return { comparable: true, equal: true };
-  } catch {
-    return { comparable: false, reason: 'compare_io_error' };
-  } finally {
-    if (fdA !== undefined) {
-      try { fs.closeSync(fdA); } catch {}
-    }
-    if (fdB !== undefined) {
-      try { fs.closeSync(fdB); } catch {}
-    }
-  }
-}
-
-function resolveAuthorizedFrozenJsonPath(runsDir, runId, rawFilesPath) {
-  if (typeof runsDir !== 'string' || !runsDir.trim() || !isSafeRunIdSegment(runId)) return null;
-  if (typeof rawFilesPath !== 'string' || !rawFilesPath.trim()) return null;
-  try {
-    const baseDir = path.resolve(runsDir, runId);
-    const expectedPath = path.resolve(baseDir, 'files.json');
-    const rawResolved = path.resolve(rawFilesPath);
-    const realBase = fs.realpathSync(baseDir);
-    const realExpected = fs.realpathSync(expectedPath);
-    const realTarget = fs.realpathSync(rawResolved);
-    const normBase = normalizeWinPath(realBase).toLowerCase();
-    const normExpected = normalizeWinPath(realExpected).toLowerCase();
-    const normTarget = normalizeWinPath(realTarget).toLowerCase();
-    const prefix = normBase.endsWith('\\') ? normBase : `${normBase}\\`;
-    if (!normTarget.startsWith(prefix) || normTarget !== normExpected) return null;
-    return realTarget;
-  } catch {
-    return null;
-  }
-}
-
-function readAuthorizedFrozenManifest(runsDir, runId, filesPath) {
-  if (typeof runsDir !== 'string' || !runsDir.trim() || !isSafeRunIdSegment(runId)) {
-    return { ok: false, reason: 'invalid_archive' };
-  }
-  const realFilesPath = resolveAuthorizedFrozenJsonPath(runsDir, runId, filesPath);
-  if (!realFilesPath) return { ok: false, reason: 'files_missing' };
-  let fd;
-  try {
-    fd = fs.openSync(realFilesPath, 'r');
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_FROZEN_MANIFEST_BYTES) {
-      return { ok: false, reason: 'files_invalid' };
-    }
-    const buf = Buffer.allocUnsafe(st.size);
-    let read = 0;
-    while (read < st.size) {
-      const n = fs.readSync(fd, buf, read, st.size - read, read);
-      if (n <= 0) break;
-      read += n;
-    }
-    const parsed = JSON.parse(buf.subarray(0, read).toString('utf8'));
-    if (!isPlainObject(parsed)) return { ok: false, reason: 'files_invalid' };
-    const changed = sortedUniqueStrings(parsed.changed);
-    const added = sortedUniqueStrings(parsed.added);
-    const deleted = sortedUniqueStrings(parsed.deleted);
-    const addedMap = new Map();
-    if (Array.isArray(parsed.addedFiles)) {
-      for (const af of parsed.addedFiles) {
-        if (!isPlainObject(af) || typeof af.path !== 'string' || !af.path || typeof af.frozenPath !== 'string') {
-          continue;
-        }
-        addedMap.set(af.path, {
-          path: af.path,
-          frozenPath: af.frozenPath,
-          truncated: af.truncated === true,
-          bytes: Number.isSafeInteger(af.bytes) ? af.bytes : null,
-        });
-      }
-    }
-    return {
-      ok: true,
-      realFilesPath,
-      changed,
-      added,
-      deleted,
-      addedMap,
-      diffTruncated: parsed.diffTruncated === true,
-      hasAddedTruncated: [...addedMap.values()].some((f) => f.truncated),
-    };
-  } catch {
-    return { ok: false, reason: 'files_read_failed' };
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
-}
-
-function resolveAuthorizedAddedFilePath(runsDir, runId, relPath, rawFrozenPath) {
-  if (typeof runsDir !== 'string' || !runsDir.trim() || !isSafeRunIdSegment(runId)) return null;
-  if (typeof rawFrozenPath !== 'string' || !rawFrozenPath.trim()) return null;
-  try {
-    const candidate = path.resolve(runsDir, runId, 'added', ...relPath.split('/'));
-    const realBase = fs.realpathSync(path.resolve(runsDir, runId));
-    const realTarget = fs.realpathSync(candidate);
-    const normBase = normalizeWinPath(realBase).toLowerCase();
-    const normTarget = normalizeWinPath(realTarget).toLowerCase();
-    const prefix = normBase.endsWith('\\') ? normBase : `${normBase}\\`;
-    if (!normTarget.startsWith(prefix)) return null;
-    const st = fs.statSync(realTarget);
-    if (!st.isFile() || st.size > MAX_FROZEN_ADDED_FILE_BYTES) return null;
-    return realTarget;
-  } catch {
-    return null;
-  }
-}
-
-function compareFrozenMaterials({
-  runsDir,
-  curRunId,
-  curManifest,
-  curRealDiffPath,
-  prevRunId,
-  prevFilesPath,
-  prevDiffPath,
-}) {
-  const prevManifestRes = readAuthorizedFrozenManifest(runsDir, prevRunId, prevFilesPath);
-  if (!prevManifestRes.ok) return { comparable: false, reason: prevManifestRes.reason };
-  const prevRealDiffPath = resolveAuthorizedArtifactPathForDir(runsDir, prevRunId, prevDiffPath, 'diff');
-  if (!prevRealDiffPath) return { comparable: false, reason: 'prev_diff_missing' };
-
-  if (
-    !sameStringArray(curManifest.changed, prevManifestRes.changed) ||
-    !sameStringArray(curManifest.added, prevManifestRes.added) ||
-    !sameStringArray(curManifest.deleted, prevManifestRes.deleted)
-  ) {
-    return { comparable: true, equal: false };
-  }
-  if (curManifest.diffTruncated || prevManifestRes.diffTruncated) {
-    return { comparable: false, reason: 'diff_truncated' };
-  }
-  const diffCmp = areFilesByteEqual(curRealDiffPath, prevRealDiffPath);
-  if (!diffCmp.comparable || !diffCmp.equal) return diffCmp;
-
-  for (const relPath of curManifest.added) {
-    const curAf = curManifest.addedMap.get(relPath);
-    const prevAf = prevManifestRes.addedMap.get(relPath);
-    if (!curAf || !prevAf) return { comparable: false, reason: 'added_metadata_missing' };
-    if (curAf.truncated || prevAf.truncated) return { comparable: false, reason: 'added_truncated' };
-    if (curAf.bytes !== null && prevAf.bytes !== null && curAf.bytes !== prevAf.bytes) {
-      return { comparable: true, equal: false };
-    }
-    const curAddedPath = resolveAuthorizedAddedFilePath(runsDir, curRunId, relPath, curAf.frozenPath);
-    const prevAddedPath = resolveAuthorizedAddedFilePath(runsDir, prevRunId, relPath, prevAf.frozenPath);
-    if (!curAddedPath || !prevAddedPath) return { comparable: false, reason: 'added_missing' };
-    const fileCmp = areFilesByteEqual(curAddedPath, prevAddedPath);
-    if (!fileCmp.comparable || !fileCmp.equal) return fileCmp;
-  }
-  return { comparable: true, equal: true };
 }
 
 function findPreviousValidDelivery({ store = null, caseRecord, currentRun }) {
@@ -397,15 +191,6 @@ function buildDeliveryReviewBasis({ store = null, caseRecord, run, frozenResult,
     }),
     manifest: curManifest,
   };
-}
-
-function resolveArtifactDirSafe(filePath) {
-  if (typeof filePath !== 'string' || !filePath.trim()) return null;
-  const trimmed = filePath.trim();
-  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^[/\\]{2}\?[/\\]/.test(trimmed)) {
-    return normalizeWinPath(path.win32.dirname(trimmed));
-  }
-  return path.dirname(trimmed);
 }
 
 /**

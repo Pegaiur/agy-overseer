@@ -575,3 +575,120 @@ test('start 边界 strict: true 拒绝职责冲突且未 release 的 unknown 阻
     ERROR_CODES.STALE_CONTROL,
   );
 });
+
+test('salon handover 席位顺序：交棒 advisor（含 ask_human 恢复）保留原席游标，交棒参与席按目标重算', async (t) => {
+  // A) s1(0) -> s2(1) -> handover advisor -> ask_human -> answer_human -> 完成后轮转到 s3(2) 而非错回 s2(1)
+  const seqA = [];
+  let advisorAsked = false;
+  const hA = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [
+      createFakeDriver({
+        id: 'agy-acp',
+        onStart: async (spec, ctx, { finish }) => {
+          await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+          seqA.push(`${spec.memberId}@r${spec.input?.turnContext?.round}:s${spec.input?.seatIndex}`);
+          if (spec.memberId === 's2' && spec.input?.phase === 'salon_turn') {
+            finish({
+              status: 'completed',
+              reportText: `请教侧翼顾问${actionBlock({ action: 'handover', to: 'adv', nextStep: '补充建议' })}`,
+            });
+            return;
+          }
+          if (spec.memberId === 'adv' && !advisorAsked) {
+            advisorAsked = true;
+            finish({
+              status: 'completed',
+              reportText: `请用户拍板${actionBlock({ action: 'ask_human', question: '确认约束?' })}`,
+            });
+            return;
+          }
+          if (spec.memberId === 's3') {
+            finish({ status: 'completed', reportText: `s3 收口${actionBlock({ action: 'complete' })}` });
+            return;
+          }
+          finish({ status: 'completed', reportText: `发言 ${spec.memberId}` });
+        },
+      }),
+    ],
+  });
+  const sA = await hA.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-sal-ho-adv',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'explicit',
+      maxRounds: 2,
+      maxRuns: 8,
+      brief: 'salon handover advisor 席位保持',
+      projectPath: withTempDir(t, 'ovsr-sal-ho-adv-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read', canHandover: ['adv'] },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read', canHandover: ['adv'] },
+        { id: 's3', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 'adv', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hA.assertIdle();
+  const cWait = hA.store.getCase(sA.receipt.caseId);
+  assert.equal(cWait.exit.reason, 'ask_human');
+  assert.deepEqual(seqA, ['s1@r1:s0', 's2@r1:s1', 'adv@r1:s1']);
+
+  await hA.resume({
+    requestId: 'req-sal-ho-adv-go',
+    caseId: cWait.id,
+    expectedRevision: cWait.revision,
+    message: '继续',
+  });
+  await hA.assertIdle();
+  assert.deepEqual(seqA, ['s1@r1:s0', 's2@r1:s1', 'adv@r1:s1', 'adv@r1:s1', 's3@r1:s2']);
+
+  // B) s1(0) -> handover s2(1) -> s2 完成后应前进到 s3(2) 而非重复 s2
+  const seqB = [];
+  const hB = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [
+      createFakeDriver({
+        id: 'agy-acp',
+        onStart: async (spec, ctx, { finish }) => {
+          await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+          seqB.push(`${spec.memberId}@r${spec.input?.turnContext?.round}:s${spec.input?.seatIndex}`);
+          if (spec.memberId === 's1') {
+            finish({
+              status: 'completed',
+              reportText: `交棒 s2${actionBlock({ action: 'handover', to: 's2', nextStep: '请接棒' })}`,
+            });
+            return;
+          }
+          if (spec.memberId === 's3') {
+            finish({ status: 'completed', reportText: `s3 收口${actionBlock({ action: 'complete' })}` });
+            return;
+          }
+          finish({ status: 'completed', reportText: `发言 ${spec.memberId}` });
+        },
+      }),
+    ],
+  });
+  await hB.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-sal-ho-peer',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'explicit',
+      maxRounds: 2,
+      maxRuns: 6,
+      brief: 'salon handover peer 席位重算',
+      projectPath: withTempDir(t, 'ovsr-sal-ho-peer-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read', canHandover: ['s2'] },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's3', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hB.assertIdle();
+  assert.deepEqual(seqB, ['s1@r1:s0', 's2@r1:s1', 's3@r1:s2']);
+});

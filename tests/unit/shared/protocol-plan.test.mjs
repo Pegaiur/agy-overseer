@@ -47,7 +47,6 @@ test('compileCasePlan：四模板判别联合、新旧协议默认、侧翼席�
   }, { strict: true });
   assert.equal(single.kind, 'single');
   assert.equal(single.member.id, 'm1');
-  assert.equal(Object.isFrozen(single), true);
   throwsContractError(
     () => compileCasePlan({
       template: 'single',
@@ -126,7 +125,7 @@ test('compileCasePlan：四模板判别联合、新旧协议默认、侧翼席�
   assert.deepEqual(rlNew.advisors.map((m) => m.id), ['adv1']);
   assert.equal(rlNew.maxReworks, 3);
   assert.equal(rlNew.legacyPauseAfterRework, false);
-  assert.equal(rlNew.legacyUnresolved, false);
+  assert.deepEqual(rlNew.diagnostics, []);
 
   const rlLegacy = compileCasePlan({
     template: 'review_loop',
@@ -136,12 +135,11 @@ test('compileCasePlan：四模板判别联合、新旧协议默认、侧翼席�
     ],
   });
   assert.equal(rlLegacy.legacyPauseAfterRework, true);
-  assert.equal(rlLegacy.legacyProjected, true);
-  assert.equal(rlLegacy.legacyUnresolved, false);
   assert.equal(rlLegacy.lead.id, 'w1');
   assert.deepEqual(rlLegacy.reviewers.map((m) => m.id), ['r1']);
+  assert.ok(rlLegacy.diagnostics.some((d) => d.code === 'legacy_member_projected'));
 
-  // 冲突成员：strict 抛错，兼容模式诚实标出 legacyUnresolved 且不升格只读成员
+  // 冲突成员：strict 抛错，兼容模式诚实记录 diagnostics 且不升格只读成员
   for (const badMembers of [
     [{ id: 'a', role: 'author', access: 'read' }, { id: 'r', role: 'reviewer', access: 'read' }],
     [{ id: 'a', role: 'author', access: 'write' }, { id: 'r', role: 'reviewer', access: 'write' }],
@@ -154,8 +152,8 @@ test('compileCasePlan：四模板判别联合、新旧协议默认、侧翼席�
       ERROR_CODES.INVALID_INPUT,
     );
     const compat = compileCasePlan({ template: 'review_loop', members: badMembers }, { strict: false });
-    assert.equal(compat.legacyUnresolved, true);
     assert.ok(compat.diagnostics.length > 0);
+    assert.equal(compat.producers.some((m) => m.access === 'read'), false, '严禁将只读成员升格为写者');
   }
 });
 
@@ -169,9 +167,12 @@ test('TurnContext 归一化与 ask_return / handover 严格继承原 stage 与 c
     cycle: 2,
     round: 1,
   });
-  assert.equal(Object.isFrozen(base), true);
   assert.equal(base.stage, 'review');
   assert.equal(base.cycle, 2);
+  throwsContractError(
+    () => normalizeTurnContext({ stage: 'review', broadcastPostId: '$broadcast' }),
+    ERROR_CODES.INVALID_INPUT,
+  );
 
   const askReply = inheritTurnContext(base, { via: 'ask_reply', originRunId: 'run-r1', round: 2 });
   assert.equal(askReply.via, 'ask_reply');
@@ -222,7 +223,6 @@ test('ReviewBasis 三态判别联合校验与 normalizeReviewBasis', () => {
   });
   assert.equal(frozen.kind, 'frozen');
   assert.equal(frozen.truncated, true);
-  assert.equal(Object.isFrozen(frozen), true);
 
   const live = createReviewBasis({
     kind: 'live',

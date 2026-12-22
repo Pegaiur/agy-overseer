@@ -9,6 +9,7 @@ import {
   isEquivalentSessionKey,
   isProtocolStage,
   isTerminalRunStatus,
+  raceWithTimeout,
   redactSensitiveText,
 } from '../shared/primitives.mjs';
 import { compileCasePlan, createExitFact, normalizeTurnContext } from '../shared/protocol.mjs';
@@ -114,40 +115,17 @@ export function createCaseEngine({
         'transitionCaseWaiting 必须提供有效的 expectedSegment。',
       );
     }
-    if (typeof store.transitionCaseWaiting === 'function') {
-      try {
-        const res = store.transitionCaseWaiting({
-          caseId: caseRecord.id,
-          expectedSegment: requiredSegment,
-          reason: String(reason || 'waiting').slice(0, 128),
-          exitFact,
-          sourceRunId,
-          actorSubject: 'system',
-        });
-        return res.transitioned ? res.case : null;
-      } catch (err) {
-        if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
-          return null;
-        }
-        throw err;
-      }
-    }
-    const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
-    if (!fresh || fresh.state !== 'running' || fresh.segment !== requiredSegment) return null;
     try {
-      const res = store.controlCase({
-        actor: { subject: 'system' },
-        input: {
-          action: 'pause',
-          requestId: autoReqId('wait', fresh.id),
-          caseId: fresh.id,
-          expectedRevision: fresh.revision,
-          reason: String(reason || 'waiting').slice(0, 128),
-        },
+      const res = store.transitionCaseWaiting({
+        caseId: caseRecord.id,
+        expectedSegment: requiredSegment,
+        reason: String(reason || 'waiting').slice(0, 128),
+        exitFact,
+        sourceRunId,
+        actorSubject: 'system',
       });
-      return res.case;
+      return res.transitioned ? res.case : null;
     } catch (err) {
-      // 若外部并发 pause/close 已推进 revision，尊重外部指令不覆盖
       if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
         return null;
       }
@@ -287,19 +265,7 @@ export function createCaseEngine({
     const awaitBriefSettle = async () => {
       const p = settlePromiseByRunId.get(runId);
       if (!p) return;
-      let timer = null;
-      try {
-        await Promise.race([
-          p.catch(() => {}),
-          new Promise((r) => {
-            timer = setTimeout(r, stopSettleWaitMs);
-          }),
-        ]);
-      } finally {
-        if (timer !== null) {
-          clearTimeout(timer);
-        }
-      }
+      await raceWithTimeout(p.catch(() => {}), stopSettleWaitMs);
     };
 
     const isConfirmedStopped = (runRec) =>
@@ -1505,19 +1471,7 @@ export function createCaseEngine({
         ];
         if (pending.length === 0) return true;
         const remain = Math.max(1, deadline - Date.now());
-        let timer = null;
-        try {
-          await Promise.race([
-            Promise.allSettled(pending),
-            new Promise((r) => {
-              timer = setTimeout(r, remain);
-            }),
-          ]);
-        } finally {
-          if (timer !== null) {
-            clearTimeout(timer);
-          }
-        }
+        await raceWithTimeout(Promise.allSettled(pending), remain);
       }
       return false;
     },
@@ -1545,19 +1499,7 @@ export function createCaseEngine({
           if (waitList.length === 0) break;
           const remain = Math.max(0, deadline - Date.now());
           if (remain === 0) break;
-          let timer = null;
-          try {
-            await Promise.race([
-              Promise.allSettled(waitList),
-              new Promise((r) => {
-                timer = setTimeout(r, remain);
-              }),
-            ]);
-          } finally {
-            if (timer !== null) {
-              clearTimeout(timer);
-            }
-          }
+          await raceWithTimeout(Promise.allSettled(waitList), remain);
         }
         handles.clear();
       } finally {

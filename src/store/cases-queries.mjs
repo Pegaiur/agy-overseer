@@ -18,6 +18,7 @@ import { JOINED_WORKSPACE_COLUMNS_SQL, hydrateJoinedWorkspace } from './cases-wo
 import {
   loadBlindVisibilityContext,
   loadBlindVisibilityContextMap,
+  loadCaseStatusVisibilityContext,
   loadCaseVisibilityContext,
   loadCaseVisibilityContextMap,
   makeBlindArtifactBlockedResult,
@@ -307,6 +308,15 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
      WHERE r.id = ?`,
   );
   const stmtRunsByCase = db.prepare('SELECT * FROM runs WHERE case_id = ? ORDER BY created_at ASC, id ASC');
+  const stmtStatusRunsByCase = db.prepare(
+    `SELECT id, case_id, segment, trigger_post_id, member_id, adapter, purpose, access, status, reason, send_state,
+            activity_text, created_at, started_at, updated_at, ended_at, released_at
+     FROM runs
+     WHERE case_id = ?
+       AND (status IN ('starting','running','stopping')
+            OR (status = 'unknown' AND released_at IS NULL))
+     ORDER BY created_at ASC, id ASC`,
+  );
   const stmtLatestExitControlByCaseAndSegment = db.prepare(
     `SELECT id, segment, payload_json
      FROM posts
@@ -358,6 +368,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
      FROM workspaces w
      LEFT JOIN cases c ON c.id = w.owner_case_id
      LEFT JOIN runs r ON r.id = w.writer_run_id
+     WHERE w.kind = 'worktree'
      ORDER BY w.id ASC
      LIMIT ?`,
   );
@@ -372,7 +383,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
      FROM workspaces w
      LEFT JOIN cases c ON c.id = w.owner_case_id
      LEFT JOIN runs r ON r.id = w.writer_run_id
-     WHERE w.id > ?
+     WHERE w.kind = 'worktree' AND w.id > ?
      ORDER BY w.id ASC
      LIMIT ?`,
   );
@@ -745,6 +756,68 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
       getCase(caseId, options = undefined) {
         ctx.assertOpen();
         return getCaseImpl(caseId, options);
+      },
+
+      getCaseStatus(caseId) {
+        ctx.assertOpen();
+        const row = stmtCaseById.get(caseId);
+        if (!row) return null;
+        const summary = hydrateCaseSummary(row, { viewer: 'external' });
+        const runtimeRuns = stmtStatusRunsByCase.all(caseId);
+        const { blindCtx, blockingBlind, activeRunCount, unresolvedRunIds } =
+          loadCaseStatusVisibilityContext(db, caseId, runtimeRuns);
+        const exitControlRow = summary.state === 'running'
+          ? null
+          : stmtLatestExitControlByCaseAndSegment.get(caseId, summary.segment) ?? null;
+        const exitControlMap = exitControlRow ? new Map([[caseId, exitControlRow]]) : new Map();
+        const broadcastReplies = loadLegacyBroadcastRepliesByCase([row], exitControlMap).get(caseId) ?? null;
+        const exit = buildCaseExitEnvelope({
+          summary,
+          exitControlRow,
+          activeRunCount,
+          unresolvedRunIds,
+          blindCtx,
+          blockingBlind,
+          broadcastReplies,
+        });
+        const runs = runtimeRuns
+          .filter(
+            (r) =>
+              (r.segment === summary.segment && isActiveRunStatus(r.status)) ||
+              (r.status === 'unknown' && (r.released_at === null || r.released_at === undefined)),
+          )
+          .map((r) => {
+          const isHidden = blindCtx.hiddenRunIds.has(r.id);
+          return {
+            id: r.id,
+            runId: r.id,
+            caseId: r.case_id,
+            segment: r.segment,
+            memberId: r.member_id,
+            adapter: r.adapter,
+            purpose: r.purpose,
+            access: r.access,
+            status: r.status,
+            reason: isHidden ? null : (r.reason ?? null),
+            sendState: r.send_state,
+            activityText: isHidden ? null : (r.activity_text ?? null),
+            ...(isHidden ? { blindPending: true, hidden: true } : {}),
+            createdAt: r.created_at,
+            startedAt: r.started_at ?? null,
+            updatedAt: r.updated_at,
+            endedAt: r.ended_at ?? null,
+            releasedAt: r.released_at ?? null,
+          };
+        });
+        return {
+          ...summary,
+          runs,
+          blindReviewPending: blindCtx.hasActiveBlindReview,
+          blockingBlind,
+          unresolvedRunIds,
+          exit,
+          activeRunCount,
+        };
       },
 
       getRun(runId, { viewer = 'external' } = {}) {

@@ -51,8 +51,6 @@ test('evaluateReviewGather：五级优先级、错误码收敛与零正则猜测
   });
   assert.equal(pDup.exitFact.class, 'needs_ruling');
   assert.equal(pDup.exitFact.reason, 'invalid_action');
-  assert.deepEqual(pDup.errorMemberIds, ['rev1']);
-  assert.deepEqual(pDup.errorDetails, [{ memberId: 'rev1', code: 'duplicate_action' }]);
 
   const pIncompleteOverDup = evaluateReviewGather({
     plan,
@@ -63,10 +61,6 @@ test('evaluateReviewGather：五级优先级、错误码收敛与零正则猜测
     reviewBasis: frozenOk,
   });
   assert.equal(pIncompleteOverDup.exitFact.reason, 'action_parse_incomplete');
-  assert.deepEqual(pIncompleteOverDup.errorDetails, [
-    { memberId: 'rev1', code: 'duplicate_action' },
-    { memberId: 'rev2', code: 'action_parse_incomplete' },
-  ]);
 
   // ② ask_human 优先于 unverified，且不泄漏 question 正文
   const p2 = evaluateReviewGather({

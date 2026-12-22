@@ -14,6 +14,19 @@ const SQL_BLIND_POSTS_SINGLE = `SELECT id, kind, ref_post_id, source_run_id, fro
      FROM posts
      WHERE case_id = ? AND kind IN ('solicit','broadcast','reply','ask','handover')`;
 const SQL_BLIND_RUNS_SINGLE = 'SELECT id, trigger_post_id, status, released_at FROM runs WHERE case_id = ?';
+const SQL_UNPUBLISHED_BLIND_SOLICITS = `SELECT q.id, q.kind, q.ref_post_id, q.source_run_id, q.from_member, q.to_members_json, q.payload_json
+     FROM posts q
+     WHERE q.case_id = ?
+       AND q.kind = 'solicit'
+       AND json_type(q.payload_json, '$.independentReview') = 'true'
+       AND json_extract(q.payload_json, '$.independentReview') = 1
+       AND NOT EXISTS (
+         SELECT 1 FROM posts b
+         WHERE b.kind = 'broadcast'
+           AND b.ref_post_id = q.id
+           AND b.case_id = q.case_id
+       )
+     ORDER BY q.id ASC`;
 
 function getCachedStatement(db, key, sql) {
   let cache = stmtCacheByDb.get(db);
@@ -37,6 +50,7 @@ export function initVisibilityStatements(db) {
   getCachedStatement(db, 'blocking_runs', SQL_BLOCKING_RUNS);
   getCachedStatement(db, 'blind_posts_single', SQL_BLIND_POSTS_SINGLE);
   getCachedStatement(db, 'blind_runs_single', SQL_BLIND_RUNS_SINGLE);
+  getCachedStatement(db, 'unpublished_blind_solicits', SQL_UNPUBLISHED_BLIND_SOLICITS);
 }
 
 export const BLIND_REVIEW_PENDING_REASON = 'blind_review_pending';
@@ -342,6 +356,84 @@ export function loadCaseVisibilityContext(db, caseId) {
  */
 export function loadBlindVisibilityContext(db, caseId) {
   return loadCaseVisibilityContext(db, caseId).blindCtx;
+}
+
+/**
+ * 轻量读取单个 Case 状态轮询所需的盲审与阻断快照：
+ * - 复用调用方已查出的活跃/未释放 unknown runs，避免重复读取 runs 表；
+ * - 无未公开独立盲审 Q 时直接短路，零读取历史 reply/broadcast/ask/handover 与终态 runs；
+ * - 存在未公开盲审 Q 时仅查其关联 reply，仅当有非直属触发的在途/未释放 Run 时才补算传递闭包。
+ */
+export function loadCaseStatusVisibilityContext(db, caseId, runtimeRuns = []) {
+  const { activeRunCount, unresolvedRunIds } = summarizeRunRuntime(runtimeRuns);
+  if (!db || !caseId) {
+    return {
+      blindCtx: { hasActiveBlindReview: false, hiddenRunIds: new Set() },
+      blockingBlind: { blocked: false, state: null, solicitPostId: null },
+      activeRunCount,
+      unresolvedRunIds,
+    };
+  }
+  const unpublishedSolicits = getCachedStatement(
+    db,
+    'unpublished_blind_solicits',
+    SQL_UNPUBLISHED_BLIND_SOLICITS,
+  ).all(caseId);
+  if (unpublishedSolicits.length === 0) {
+    return {
+      blindCtx: { hasActiveBlindReview: false, hiddenRunIds: new Set() },
+      blockingBlind: { blocked: false, state: null, solicitPostId: null },
+      activeRunCount,
+      unresolvedRunIds,
+    };
+  }
+
+  const unpublishedIds = new Set();
+  const qIds = [];
+  for (const q of unpublishedSolicits) {
+    if (q.id !== null && q.id !== undefined) {
+      unpublishedIds.add(q.id);
+      qIds.push(q.id);
+    }
+  }
+  const replyRows = [];
+  for (let i = 0; i < qIds.length; i += BLIND_QUERY_CHUNK_SIZE) {
+    const chunk = qIds.slice(i, i + BLIND_QUERY_CHUNK_SIZE);
+    const n = chunk.length;
+    const placeholders = Array(n).fill('?').join(',');
+    const rows = getCachedStatement(
+      db,
+      `blind_replies_for_solicits:${n}`,
+      `SELECT 'reply' AS kind, ref_post_id, from_member
+       FROM posts
+       WHERE case_id = ? AND kind = 'reply' AND ref_post_id IN (${placeholders})`,
+    ).all(caseId, ...chunk);
+    for (const r of rows) replyRows.push(r);
+  }
+  const rawBlocking = findBlockingBlindSolicit(
+    [...unpublishedSolicits, ...replyRows],
+    runtimeRuns,
+  );
+
+  let hiddenRunIds;
+  if (runtimeRuns.length === 0) {
+    hiddenRunIds = new Set();
+  } else if (runtimeRuns.every((r) => r && r.trigger_post_id !== null && unpublishedIds.has(r.trigger_post_id))) {
+    hiddenRunIds = new Set(runtimeRuns.map((r) => r.id));
+  } else {
+    hiddenRunIds = loadBlindVisibilityContext(db, caseId).hiddenRunIds;
+  }
+
+  return {
+    blindCtx: { hasActiveBlindReview: true, hiddenRunIds },
+    blockingBlind: {
+      blocked: rawBlocking.blocked,
+      state: rawBlocking.state,
+      solicitPostId: rawBlocking.solicitPostId,
+    },
+    activeRunCount,
+    unresolvedRunIds,
+  };
 }
 
 /**

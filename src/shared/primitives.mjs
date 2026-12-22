@@ -407,3 +407,22 @@ export function redactSensitiveText(text) {
     .replace(ANTIGRAVITY_COLON_SECRET_RE, '$1$2[REDACTED]')
     .replace(SECRET_KV_RE, '$1$2[REDACTED]');
 }
+
+/**
+ * 带超时竞争执行 Promise，并在结算或异常时确保 clearTimeout 清理定时器（零句柄泄漏）。
+ */
+export async function raceWithTimeout(promise, ms, onTimeout = undefined) {
+  let timer = null;
+  try {
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        resolve(typeof onTimeout === 'function' ? onTimeout() : onTimeout);
+      }, Math.max(0, ms));
+    });
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}

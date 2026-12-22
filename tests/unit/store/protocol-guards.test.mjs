@@ -244,6 +244,99 @@ test('P1 严格有效交付与版本链纯洁性：无标志/顶层false/降级u
   assert.equal(closed.case.currentV, legacyValid.post.id);
 });
 
+test('deliveryPost.updateCurrentV 优先级兼容：旧 settleRun 传 false 拒推 current_v，新入口传 true 允许推进', (t) => {
+  const env = createStoreFixture(t, { instanceId: 'inst-upd-cv' });
+  const c = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-ucv-1',
+      template: 'review_loop',
+      maxRuns: 10,
+      projectPath: env.projRoot,
+      brief: 'updateCurrentV 兼容性回归',
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'rev', role: 'reviewer', profile: 'gpt-expert', purpose: 'review', access: 'read' },
+      ],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const caseId = c.receipt.caseId;
+  const nextRun = (phase = 'implement') => {
+    const q = env.store.posts.appendSolicit({ caseId, segment: 1, toMembers: ['author'], payload: { phase } });
+    return env.store.reserveRuns({
+      caseId,
+      segment: 1,
+      triggerPostId: q.id,
+      runs: [{ memberId: 'author', purpose: 'implement', access: 'write' }],
+      instanceId: 'inst-upd-cv',
+    }).runs[0];
+  };
+
+  // 旧 settleRun：未传 deliveryPost.isValidDelivery 时，deliveryPost.updateCurrentV=false 优先于 payload.isValidDelivery=true
+  const legacyFalse = env.store.settleRun({
+    runId: nextRun().id,
+    instanceId: 'inst-upd-cv',
+    status: 'completed',
+    deliveryPost: { updateCurrentV: false, payload: { isValidDelivery: true, summary: '旧 false' } },
+  });
+  assert.equal(legacyFalse.currentVUpdated, false);
+  assert.equal(legacyFalse.post.payload.isValidDelivery, false);
+  assert.equal(env.store.getCase(caseId).currentV, null);
+  throwsContractError(
+    () => env.store.controlCase({
+      input: { action: 'close', requestId: 'rq-ucv-close-bad', caseId, expectedRevision: 1, acceptVersion: legacyFalse.post.id },
+    }),
+    ERROR_CODES.INVALID_INPUT,
+  );
+
+  // 基线优先级：deliveryPost.isValidDelivery=false 优先于 deliveryPost.updateCurrentV=true，绝不改写为有效
+  const conflictInvalid = env.store.commitRunSettlementAndAdvance({
+    runId: nextRun('rework').id,
+    instanceId: 'inst-upd-cv',
+    status: 'completed',
+    deliveryPost: { isValidDelivery: false, updateCurrentV: true, payload: { summary: '冲突无效' } },
+  });
+  assert.equal(conflictInvalid.currentVUpdated, false);
+  assert.equal(conflictInvalid.post.payload.isValidDelivery, false);
+  assert.equal(env.store.getCase(caseId).currentV, null);
+  throwsContractError(
+    () => env.store.controlCase({
+      input: { action: 'close', requestId: 'rq-ucv-close-conflict', caseId, expectedRevision: 1, acceptVersion: conflictInvalid.post.id },
+    }),
+    ERROR_CODES.INVALID_INPUT,
+  );
+
+  // 顶层 updateCurrentV=false 优先于 deliveryPost.isValidDelivery=true 与 deliveryPost.updateCurrentV=true
+  const topFalse = env.store.settleRun({
+    runId: nextRun().id,
+    instanceId: 'inst-upd-cv',
+    status: 'completed',
+    updateCurrentV: false,
+    deliveryPost: { isValidDelivery: true, updateCurrentV: true, payload: { summary: '顶层 false' } },
+  });
+  assert.equal(topFalse.currentVUpdated, false);
+  assert.equal(topFalse.post.payload.isValidDelivery, false);
+
+  // 新事务入口：deliveryPost.updateCurrentV=true 允许推进 current_v 并覆写冲突 payload.isValidDelivery=false
+  const newTrue = env.store.commitRunSettlementAndAdvance({
+    runId: nextRun('rework').id,
+    instanceId: 'inst-upd-cv',
+    status: 'completed',
+    deliveryPost: { updateCurrentV: true, payload: { isValidDelivery: false, summary: '新 true' } },
+  });
+  assert.equal(newTrue.currentVUpdated, true);
+  assert.equal(newTrue.post.payload.isValidDelivery, true);
+  assert.equal(env.store.getCase(caseId).currentV, newTrue.post.id);
+
+  const closed = env.store.controlCase({
+    input: { action: 'close', requestId: 'rq-ucv-close-ok', caseId, expectedRevision: 1, acceptVersion: newTrue.post.id },
+  });
+  assert.equal(closed.case.state, 'closed');
+  assert.equal(closed.case.currentV, newTrue.post.id);
+});
+
 test('P2 多成员原子建案：initialRuns 将盲审键置 null 不得绕过成员原始 sessionKey/memoryKey 跨案校验', (t) => {
   const env = createStoreFixture(t, { instanceId: 'inst-exkey' });
   const caseA = env.store.startCase({

@@ -367,7 +367,7 @@ function readSalonCarryMeta(run, triggerPost = null) {
 }
 
 /**
- * 纯函数构建回合末 ask_peer 预留指令（供单事务 commitRunSettlementAndAdvance 与 reserveEndTurnAskPeer 共用）。
+ * 纯函数构建回合末 ask_peer 预留指令（供单事务 commitRunSettlementAndAdvance 使用）。
  */
 export function planEndTurnAskPeerDirective({
   dispatcher,
@@ -480,59 +480,6 @@ export function planEndTurnAskPeerDirective({
       runs: runSpecs,
       returnHoldCount: cost.returnHold,
     },
-  };
-}
-
-/**
- * 执行已通过规则校验的回合末 ask_peer：
- * - 问 N 人预扣 N + 1，并将 1 次返航额度记入 return_holds_json[askPost.id]；
- * - 任一目标忙或预算不足（含 review_loop 复审底线）立即拒绝，不排队、不自动换人；
- * - 写入 ask 帖（sourceRunId = run.id 防重复）并预留 N 个只读答疑 Run。
- */
-export function reserveEndTurnAskPeer({
-  store,
-  dispatcher,
-  caseRecord,
-  run,
-  evaluation,
-  instanceId,
-  triggerPost = null,
-}) {
-  const planned = planEndTurnAskPeerDirective({
-    dispatcher,
-    caseRecord,
-    run,
-    evaluation,
-    triggerPost,
-  });
-  if (!planned.ok) return planned;
-
-  let reserved;
-  try {
-    reserved = store.reserveRuns({
-      caseId: caseRecord.id,
-      segment: run.segment,
-      expectedCaseState: 'running',
-      expectedSegment: run.segment,
-      triggerPost: planned.reserve.triggerPost,
-      runs: planned.reserve.runs,
-      instanceId,
-      returnHoldCount: planned.reserve.returnHoldCount,
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      code: err?.details?.reason || err?.code || 'reserve_failed',
-      reason: err?.message || '预留 ask_peer 子运行失败。',
-    };
-  }
-
-  return {
-    ok: true,
-    askPost: reserved.triggerPost,
-    runs: reserved.runs,
-    remainingRuns: reserved.remainingRuns,
-    returnHolds: reserved.returnHolds,
   };
 }
 
@@ -686,7 +633,22 @@ export async function reserveEndTurnHandover({
     via: 'handover',
     originRunId: run.id,
   });
-  const salonMeta = originTurnContext.stage === 'salon_turn' ? readSalonCarryMeta(run, triggerPost) : {};
+  let salonMeta = {};
+  if (originTurnContext.stage === 'salon_turn') {
+    salonMeta = readSalonCarryMeta(run, triggerPost);
+    const salonPlan = compileCasePlan(latestCase, { strict: false });
+    if (salonPlan.kind === 'salon') {
+      const targetSeatIdx = salonPlan.participants.findIndex((m) => m.id === targetId);
+      if (targetSeatIdx >= 0) {
+        // 交棒给正式参与席时按目标席位重算 seatIndex，避免重复发言
+        salonMeta.seatIndex = targetSeatIdx;
+      } else if (salonMeta.seatIndex === undefined) {
+        // 交棒给侧翼 advisor 时保留原席位游标，避免错位跳回 0 席
+        const originSeatIdx = salonPlan.participants.findIndex((m) => m.id === run.memberId);
+        if (originSeatIdx >= 0) salonMeta.seatIndex = originSeatIdx;
+      }
+    }
+  }
 
   let reserved;
   try {

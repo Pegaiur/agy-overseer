@@ -191,12 +191,26 @@ function buildWorkspaceOverlapCandidate(row) {
 export function createCasesWorkspacesDomain(ctx) {
   const { db } = ctx;
 
+  db.function('ovsr_fold_path', (rawRoot) => {
+    if (typeof rawRoot !== 'string' || !rawRoot.trim()) return '';
+    const decoded = decodeWorkspaceInputPath(rawRoot);
+    return foldPathForCompare(decoded.ok ? decoded.path : rawRoot);
+  });
+
   const stmtWorkspaceById = db.prepare('SELECT * FROM workspaces WHERE id = ?');
   const stmtWorkspaceByKey = db.prepare('SELECT * FROM workspaces WHERE checkout_key = ?');
   const stmtWorkspacesByOwner = db.prepare(
     'SELECT * FROM workspaces WHERE owner_case_id = ? ORDER BY created_at ASC, id ASC',
   );
-  const stmtAllWorkspaces = db.prepare('SELECT * FROM workspaces');
+  const stmtWorkspaceByAltKeys = db.prepare(
+    'SELECT * FROM workspaces WHERE checkout_key IN (?, ?) LIMIT 1',
+  );
+  const stmtWorkspaceByFoldedRoot = db.prepare(
+    'SELECT * FROM workspaces WHERE ovsr_fold_path(checkout_root) = ? LIMIT 1',
+  );
+  const stmtOccupiedWorkspaces = db.prepare(
+    'SELECT * FROM workspaces WHERE id <> ? AND (writer_run_id IS NOT NULL OR (owner_case_id IS NOT NULL AND owner_case_id <> ?))',
+  );
   const stmtInsertWorkspace = db.prepare(
     `INSERT INTO workspaces (
       id, checkout_key, checkout_root, repo_key, kind, base_commit,
@@ -254,26 +268,20 @@ export function createCasesWorkspacesDomain(ctx) {
     const direct = stmtWorkspaceByKey.get(desc.checkoutKey);
     if (direct) return direct;
     const targetFolded = foldPathForCompare(desc.checkoutRoot);
-    const all = stmtAllWorkspaces.all();
-    for (const row of all) {
-      const rowNorm = normalizeLexicalCheckout(row.checkout_root, {
-        isGit: row.checkout_key.startsWith('git:'),
-      });
-      if (rowNorm.foldedRoot === targetFolded) {
-        return row;
+    const altHit = stmtWorkspaceByAltKeys.get(`git:${targetFolded}`, `dir:${targetFolded}`);
+    if (altHit) {
+      const altDecoded = decodeWorkspaceInputPath(altHit.checkout_root);
+      if (foldPathForCompare(altDecoded.ok ? altDecoded.path : altHit.checkout_root) === targetFolded) {
+        return altHit;
       }
     }
-    return null;
+    return stmtWorkspaceByFoldedRoot.get(targetFolded) ?? null;
   }
 
   function assertNoOverlappingWorkspaceLockInTx(targetWsRow, caseId) {
     const targetObj = buildWorkspaceOverlapCandidate(targetWsRow);
-    const all = stmtAllWorkspaces.all();
-    for (const row of all) {
-      if (row.id === targetWsRow.id) continue;
-      const hasWriter = row.writer_run_id !== null;
-      const hasOtherOwner = row.owner_case_id !== null && row.owner_case_id !== caseId;
-      if (!hasWriter && !hasOtherOwner) continue;
+    const occupied = stmtOccupiedWorkspaces.all(targetWsRow.id, caseId);
+    for (const row of occupied) {
       const rowObj = buildWorkspaceOverlapCandidate(row);
       if (hasCheckoutOverlap(targetObj, rowObj)) {
         throw new ContractError(

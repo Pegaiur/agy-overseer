@@ -4,7 +4,7 @@ import test from 'node:test';
 import { prepareCaseContext, wrapSourceContextSections } from '../../../src/adapters/source-context.mjs';
 import { buildEffectiveWorkerRegistry, parseWorkersConfig } from '../../../src/shared/workers.mjs';
 import { createCaseDispatcher } from '../../../src/sidecar/case-dispatch.mjs';
-import { createPeerAskCoordinator, reserveEndTurnAskPeer, reserveEndTurnHandover } from '../../../src/sidecar/peer.mjs';
+import { createPeerAskCoordinator, planEndTurnAskPeerDirective, reserveEndTurnHandover } from '../../../src/sidecar/peer.mjs';
 import { waitFor, withTempDir } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
 import { createGate } from '../../support/gate.mjs';
@@ -626,7 +626,7 @@ test('轮内答疑 24KiB 完整返回与 72KiB 显式 truncated 披露', async (
   assert.equal(peerRes72k.postId, peerRes72k.replyPostId);
 });
 
-test('handlePeerAsk / reserveEndTurnAskPeer / reserveEndTurnHandover 失败回滚零孤儿帖与零 inlineSeq 污染', async (t) => {
+test('handlePeerAsk / planEndTurnAskPeerDirective+reserveRuns / reserveEndTurnHandover 失败回滚零孤儿帖与零 inlineSeq 污染', async (t) => {
   const projectDir = withTempDir(t, 'ovsr-peer-rollback-');
   const storeHarness = createStoreHarness(t, { instanceId: 'inst-b3', autoRecover: false });
   const store = storeHarness.store;
@@ -735,26 +735,31 @@ test('handlePeerAsk / reserveEndTurnAskPeer / reserveEndTurnHandover 失败回�
   };
   store.applyRunEvent({ runId: parentRun.id, instanceId: 'inst-b3', event: { type: 'reserve_keys', sessionKey: 'sess-conflict-b3' } });
 
-  const askFail = reserveEndTurnAskPeer({
-    store: flakyStore,
-    dispatcher: null,
-    caseRecord: store.getCase(inlineCaseId, { viewer: 'internal_gather' }),
-    run: parentRun,
-    evaluation: { action: { action: 'ask_peer', to: ['beta'], question: '回滚测试' }, currentDepth: 0 },
-    instanceId: 'inst-b3',
-  });
+  const runAskViaReserve = (question) => {
+    const planned = planEndTurnAskPeerDirective({
+      dispatcher: null,
+      caseRecord: store.getCase(inlineCaseId, { viewer: 'internal_gather' }),
+      run: parentRun,
+      evaluation: { action: { action: 'ask_peer', to: ['beta'], question }, currentDepth: 0 },
+    });
+    if (!planned.ok) return planned;
+    try {
+      const r = flakyStore.reserveRuns({
+        caseId: inlineCaseId, segment: parentRun.segment, expectedCaseState: 'running', expectedSegment: parentRun.segment,
+        triggerPost: planned.reserve.triggerPost, runs: planned.reserve.runs, instanceId: 'inst-b3', returnHoldCount: planned.reserve.returnHoldCount,
+      });
+      return { ok: true, askPost: r.triggerPost, runs: r.runs };
+    } catch (err) {
+      return { ok: false, code: err?.details?.reason || err?.code || 'reserve_failed' };
+    }
+  };
+
+  const askFail = runAskViaReserve('回滚测试');
   assert.equal(askFail.ok, false);
   assert.equal(askFail.code, 'session_key_busy');
   assert.equal(store.posts.listPostsByCaseAndKind(inlineCaseId, 'ask', { viewer: 'internal_gather' }).filter((p) => p.sourceRunId === parentRun.id).length, 0);
 
-  const askRetry = reserveEndTurnAskPeer({
-    store: flakyStore,
-    dispatcher: null,
-    caseRecord: store.getCase(inlineCaseId, { viewer: 'internal_gather' }),
-    run: parentRun,
-    evaluation: { action: { action: 'ask_peer', to: ['beta'], question: '重试应成功' }, currentDepth: 0 },
-    instanceId: 'inst-b3',
-  });
+  const askRetry = runAskViaReserve('重试应成功');
   assert.equal(askRetry.ok, true);
   store.settleRun({
     runId: askRetry.runs[0].id,

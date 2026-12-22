@@ -573,3 +573,98 @@ test('多成员 startCase 原子写入 initialTriggerPost 与 initialRuns，失�
   assert.equal(env.store.listCases({}).cases.length, 1);
   assert.equal(env.store.getRequest('rq-mm-fail'), null);
 });
+
+test('commitRunSettlementAndAdvance 解耦 planAdvance 业务错误与 savepointRolledBack，且不吞内部 INVALID_INPUT', (t) => {
+  const env = createStoreFixture(t, { instanceId: 'inst-decouple' });
+  const c = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-dec-1',
+      template: 'consult',
+      maxRuns: 4,
+      projectPath: env.projRoot,
+      brief: 'planAdvance 失败语义',
+      members: [{ id: 'e1', profile: 'worker', purpose: 'research', access: 'read' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const caseId = c.receipt.caseId;
+  const q1 = env.store.posts.appendSolicit({ caseId, segment: 1, toMembers: ['e1'], payload: { phase: 'consult' } });
+  const r1 = env.store.reserveRuns({
+    caseId,
+    segment: 1,
+    triggerPostId: q1.id,
+    runs: [{ memberId: 'e1', purpose: 'research', access: 'read' }],
+    instanceId: 'inst-decouple',
+  }).runs[0];
+
+  // 内部编程错误（INVALID_INPUT 且无业务 reason）快速失败并回滚外层事务，严禁吞成 waiting
+  throwsContractError(
+    () => env.store.commitRunSettlementAndAdvance({
+      runId: r1.id,
+      instanceId: 'inst-decouple',
+      status: 'completed',
+      planAdvance: () => {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'internal contract violation');
+      },
+    }),
+    ERROR_CODES.INVALID_INPUT,
+  );
+  assert.equal(env.store.getRun(r1.id).status, 'starting');
+  assert.equal(env.store.getCase(caseId).state, 'running');
+
+  // 可恢复业务错误发生在 planAdvance（尚未开启 SAVEPOINT）：转 waiting 且 savepointRolledBack 保持 false
+  const bizRes = env.store.commitRunSettlementAndAdvance({
+    runId: r1.id,
+    instanceId: 'inst-decouple',
+    status: 'completed',
+    planAdvance: () => {
+      throw new ContractError(ERROR_CODES.BUSY, 'lock busy before savepoint', { reason: 'workspace_busy' });
+    },
+  });
+  assert.equal(bizRes.savepointRolledBack, false);
+  assert.equal(bizRes.case.state, 'waiting');
+  assert.equal(bizRes.case.exit.reason, 'workspace_busy');
+});
+
+test('pause 原因 token 上限统一为 128 字符：65/128 字符原样保留，129 字符回落 paused', (t) => {
+  const env = createStoreFixture(t, { instanceId: 'inst-pause-cap' });
+  const c = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-pcap-start',
+      template: 'single',
+      projectPath: env.projRoot,
+      brief: '暂停原因长度测试',
+      members: [{ id: 'm1', role: 'worker', profile: 'worker', purpose: 'research', access: 'read' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const caseId = c.receipt.caseId;
+
+  const reason65 = 'a'.repeat(65);
+  const p65 = env.store.controlCase({
+    input: { action: 'pause', requestId: 'rq-pcap-65', caseId, expectedRevision: 1, reason: reason65 },
+  });
+  assert.equal(p65.case.reason, reason65);
+  assert.equal(p65.case.exit.reason, reason65);
+  assert.equal(p65.controlPost.payload.pauseNote, undefined);
+
+  const reason128 = 'b'.repeat(128);
+  const p128 = env.store.controlCase({
+    input: { action: 'pause', requestId: 'rq-pcap-128', caseId, expectedRevision: 2, reason: reason128 },
+  });
+  assert.equal(p128.case.reason, reason128);
+  assert.equal(p128.case.exit.reason, reason128);
+  assert.equal(p128.controlPost.payload.pauseNote, undefined);
+
+  const reason129 = 'c'.repeat(129);
+  const p129 = env.store.controlCase({
+    input: { action: 'pause', requestId: 'rq-pcap-129', caseId, expectedRevision: 3, reason: reason129 },
+  });
+  assert.equal(p129.case.reason, 'paused');
+  assert.equal(p129.case.exit.reason, 'paused');
+  assert.equal(p129.controlPost.payload.pauseNote, reason129);
+});
