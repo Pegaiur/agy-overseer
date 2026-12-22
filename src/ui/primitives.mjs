@@ -2,9 +2,6 @@
 import { z } from 'zod/v4';
 import {
   ACTIVE_RUN_STATUSES,
-  CASE_STATES,
-  CASE_TEMPLATES,
-  EXIT_CLASSES,
   isExitClass,
   isSuggestedAction,
 } from '../shared/primitives.mjs';
@@ -14,13 +11,11 @@ import {
   WORKTREE_STATES,
 } from '../shared/worktree-retention.mjs';
 import { formatEffortDisplayLabel, formatModelDisplayName } from '../shared/workers.mjs';
-import { compareCaseVersion } from './state-store.mjs';
+import { compareCaseVersion, pickAuthoritativeCase } from './state-store.mjs';
 
 export { compareCaseVersion };
 
 export const ACTIVE_SET = new Set(ACTIVE_RUN_STATUSES);
-export const CASE_STATE_SET = new Set(CASE_STATES);
-export const CASE_TEMPLATE_SET = new Set(CASE_TEMPLATES);
 export const ACTIVE_CASE_SET = new Set(['running']);
 export const NON_TERMINAL_CASE_SET = new Set(['running', 'waiting']);
 
@@ -248,8 +243,6 @@ export const CASE_EXIT_CLASS_META = Object.freeze({
   },
 });
 
-export const CASE_EXIT_CLASS_SET = new Set(EXIT_CLASSES);
-
 export const SUGGESTED_ACTION_LABELS = Object.freeze({
   close: '结案（close）',
   resume: '继续恢复（resume）',
@@ -358,47 +351,32 @@ export function hasStructuredCaseExit(record) {
   return Boolean(record?.exit && isExitClass(record.exit.class));
 }
 
-function canUseCaseFallback(record, fallbackRecord) {
-  if (!fallbackRecord || fallbackRecord === record) return false;
-  if (compareCaseVersion(record, fallbackRecord) > 0) return false;
-  if (
-    Number.isSafeInteger(record?.segment) &&
-    Number.isSafeInteger(fallbackRecord?.segment) &&
-    record.segment !== fallbackRecord.segment
-  ) {
-    return false;
-  }
-  return true;
-}
-
 export function resolveCaseExitClass(record, fallbackRecord = null) {
-  if (hasStructuredCaseExit(record)) {
-    return record.exit.class;
+  const { primary, secondary, allowFallback } = pickAuthoritativeCase(fallbackRecord, record);
+  if (hasStructuredCaseExit(primary)) {
+    return primary.exit.class;
   }
-  const allowFallback = canUseCaseFallback(record, fallbackRecord);
-  if (allowFallback && hasStructuredCaseExit(fallbackRecord)) {
-    return fallbackRecord.exit.class;
+  if (allowFallback && hasStructuredCaseExit(secondary)) {
+    return secondary.exit.class;
   }
   return 'needs_ruling';
 }
 
 /**
  * 解析委托完整出点展示信息（含 4 类元信息、原因中文文案、建议动作与未停稳占位 ID）。
- * 严禁从更旧版本的 fallbackRecord 合并陈旧 exit 或已释放的 unresolvedRunIds。
+ * 经 pickAuthoritativeCase 严禁从更旧版本或跨段记录合并陈旧 exit 或已释放的 unresolvedRunIds。
  */
 export function resolveCaseExitInfo(record, fallbackRecord = null) {
-  const exitClass = resolveCaseExitClass(record, fallbackRecord);
+  const { primary, secondary, allowFallback } = pickAuthoritativeCase(fallbackRecord, record);
+  const structuredExit = hasStructuredCaseExit(primary)
+    ? primary.exit
+    : (allowFallback && hasStructuredCaseExit(secondary) ? secondary.exit : null);
+  const exitClass = structuredExit ? structuredExit.class : 'needs_ruling';
   const meta = CASE_EXIT_CLASS_META[exitClass] ?? CASE_EXIT_CLASS_META.needs_ruling;
-  const allowFallback = canUseCaseFallback(record, fallbackRecord);
-  const structuredExit = hasStructuredCaseExit(record)
-    ? record.exit
-    : (allowFallback && hasStructuredCaseExit(fallbackRecord)
-        ? fallbackRecord.exit
-        : null);
   const reasonCode =
     normalizeNonEmptyString(structuredExit?.reason) ||
-    normalizeNonEmptyString(record?.reason) ||
-    (allowFallback ? normalizeNonEmptyString(fallbackRecord?.reason) : null) ||
+    normalizeNonEmptyString(primary?.reason) ||
+    (allowFallback ? normalizeNonEmptyString(secondary?.reason) : null) ||
     'paused';
   const reasonLabel = formatCaseReasonLabel(reasonCode) || reasonCode;
 
@@ -415,24 +393,21 @@ export function resolveCaseExitInfo(record, fallbackRecord = null) {
     }
   }
 
+  const readUnresolved = (item) =>
+    Array.isArray(item?.unresolvedRunIds)
+      ? item.unresolvedRunIds
+      : (Array.isArray(item?.exit?.unresolvedRunIds) ? item.exit.unresolvedRunIds : null);
+  const rawUnresolved = readUnresolved(primary) ?? (allowFallback ? readUnresolved(secondary) : null);
   const unresolvedRunIds = [];
   const seenRuns = new Set();
-  const pushIds = (arr) => {
-    if (!Array.isArray(arr)) return;
-    for (const id of arr) {
+  if (Array.isArray(rawUnresolved)) {
+    for (const id of rawUnresolved) {
       const clean = normalizeNonEmptyString(id);
       if (clean && !seenRuns.has(clean)) {
         seenRuns.add(clean);
         unresolvedRunIds.push(clean);
       }
     }
-  };
-  if (Array.isArray(record?.unresolvedRunIds)) {
-    pushIds(record.unresolvedRunIds);
-  } else if (Array.isArray(structuredExit?.unresolvedRunIds)) {
-    pushIds(structuredExit.unresolvedRunIds);
-  } else if (allowFallback && Array.isArray(fallbackRecord?.unresolvedRunIds)) {
-    pushIds(fallbackRecord.unresolvedRunIds);
   }
 
   return {
@@ -544,18 +519,6 @@ export function nodeContains(container, target) {
     if (nodeContains(child, target)) return true;
   }
   return false;
-}
-
-export function formatDuration(startMs, endMs) {
-  if (!Number.isFinite(startMs) || startMs <= 0) return '—';
-  const totalSec = Math.max(0, Math.floor(((endMs ?? Date.now()) - startMs) / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins >= 60) {
-    const hrs = Math.floor(mins / 60);
-    return `${hrs}:${String(mins % 60).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 /** 人类可读耗时：无效/<=0 返回 —；<60s -> s秒；1m..59m59s -> m分ss秒；>=1h -> h小时mm分。 */

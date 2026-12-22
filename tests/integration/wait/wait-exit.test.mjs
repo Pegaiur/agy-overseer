@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fitWaitResponseBudget, measureFullJsonRpcBytes } from '../../../src/mcp/wait-budget.mjs';
 import { createWaitHub } from '../../../src/mcp/wait-hub.mjs';
+import { runOverseerWait } from '../../../src/mcp/wait-orchestrator.mjs';
 import { ERROR_CODES, NEXT_HINTS, WAIT_RESULT_SCHEMA, parseInput } from '../../../src/shared/contract.mjs';
 import { DEFAULT_WORKERS_BY_ID, makeExecutionSnapshot } from '../../../src/shared/workers.mjs';
 import { waitFor, withTempDir } from '../../support/env.mjs';
@@ -506,5 +507,172 @@ test('4. 未来段 error 保留非空 unresolvedRunIds 且继续禁止附带 exi
   assert.equal(item.state, 'error');
   assert.equal(item.errorCode, ERROR_CODES.INVALID_INPUT);
   assert.equal(Object.hasOwn(item, 'exit'), false, '未来段 error 严禁附带当前段 exit');
+  assert.ok(
+    typeof item.reason === 'string' && item.reason.includes('3') && item.reason.includes('2'),
+    `未来段 error 应透传真实诊断 reason（当前：${String(item.reason)}）`,
+  );
   assert.deepEqual(item.unresolvedRunIds, ['run-lost-s2'], '未来段 error 应诚实保留非空 unresolvedRunIds');
+});
+
+test('5. waitForEntriesLoop 与终核不再吞掉单次非预期编程错误', async () => {
+  const boom = new TypeError('unexpected_wait_loop_bug');
+
+  // 5a. 轮询阶段仅抛一次 TypeError 后恢复返回 settled，仍必须原样抛出
+  let loopCalls = 0;
+  await assert.rejects(
+    () =>
+      runOverseerWait({
+        input: {
+          targets: [{ kind: 'run', runId: 'run-boom-loop' }],
+          mode: 'any',
+          timeoutSec: 5,
+        },
+        actor: { subject: 'desktop' },
+        ipc: {
+          async call() {
+            loopCalls += 1;
+            if (loopCalls === 1) throw boom;
+            return { ok: true, data: { runId: 'run-boom-loop', status: 'completed' } };
+          },
+        },
+        waitHub: null,
+        entryMonoMs: 0,
+        nowMono: () => 0,
+      }),
+    (err) => err === boom,
+  );
+  assert.equal(loopCalls, 1);
+
+  // 5b. 终核阶段 queryRunState 仅抛一次 TypeError，不得被误报为 SIDECAR_OFFLINE
+  let finalRunCalls = 0;
+  await assert.rejects(
+    () =>
+      runOverseerWait({
+        input: {
+          targets: [{ kind: 'run', runId: 'run-boom-final' }],
+          mode: 'any',
+          timeoutSec: 5,
+        },
+        actor: { subject: 'desktop' },
+        ipc: {
+          async call() {
+            finalRunCalls += 1;
+            if (finalRunCalls === 2) throw boom;
+            return { ok: true, data: { runId: 'run-boom-final', status: 'completed' } };
+          },
+        },
+        waitHub: null,
+        entryMonoMs: 0,
+        nowMono: () => 0,
+      }),
+    (err) => err === boom,
+  );
+  assert.equal(finalRunCalls, 2);
+
+  // 5c. 终核阶段 resolveRequestQuery 仅抛一次 TypeError，不得被误报为 SIDECAR_OFFLINE
+  let finalReqCalls = 0;
+  await assert.rejects(
+    () =>
+      runOverseerWait({
+        input: {
+          requestIds: ['req-boom-final'],
+          mode: 'any',
+          timeoutSec: 5,
+        },
+        actor: { subject: 'desktop' },
+        ipc: {
+          async call({ input }) {
+            if (input.view === 'request') {
+              finalReqCalls += 1;
+              if (finalReqCalls === 2) throw boom;
+              return { ok: true, data: { requestId: 'req-boom-final', runId: 'run-boom-req', status: 'completed' } };
+            }
+            return { ok: true, data: { runId: 'run-boom-req', status: 'completed' } };
+          },
+        },
+        waitHub: null,
+        entryMonoMs: 0,
+        nowMono: () => 0,
+      }),
+    (err) => err === boom,
+  );
+  assert.equal(finalReqCalls, 2);
+});
+
+test('6. mode=all 首次判定未来段后若目标推进至该段 waiting/ask_human，终核保留首次未来段诊断', async (t) => {
+  const tmpDir = withTempDir(t, 'ovsr-wait-future-reason-');
+  const signalsDir = path.join(tmpDir, 'signals');
+  fs.mkdirSync(signalsDir, { recursive: true });
+  const waitHub = createWaitHub({ signalsDir });
+  t.after(() => waitHub.close());
+  const host = makeTestHost({ pluginRoot: tmpDir, pluginData: tmpDir });
+  const keepAlive = setInterval(() => {}, 20);
+  t.after(() => clearInterval(keepAlive));
+
+  let caseQueries = 0;
+  let runQueries = 0;
+  const ipc = {
+    async call({ op, input }) {
+      if (op === 'query' && input.view === 'status') {
+        runQueries += 1;
+        // 首次轮询保持 running，触发二次轮询时 Case 已推进到段 3 且等待人工
+        return { ok: true, data: { runId: 'run-sib-adv', status: runQueries === 1 ? 'running' : 'completed' } };
+      }
+      if (op === 'query' && input.view === 'case_status') {
+        caseQueries += 1;
+        if (caseQueries === 1) {
+          return {
+            ok: true,
+            data: {
+              caseId: 'c-future-adv',
+              state: 'running',
+              segment: 2,
+              revision: 2,
+              waitId: 'c-future-adv.s2',
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            caseId: 'c-future-adv',
+            state: 'waiting',
+            reason: 'ask_human',
+            segment: 3,
+            revision: 4,
+            waitId: 'c-future-adv.s3',
+            exit: {
+              class: 'waiting',
+              reason: 'ask_human',
+              anchor: { stage: 'review' },
+              segment: 3,
+              revision: 4,
+              activeRunCount: 0,
+              unresolvedRunIds: [],
+              suggestedActions: ['resume'],
+            },
+          },
+        };
+      }
+      return { ok: false, error: { code: ERROR_CODES.NOT_FOUND, message: 'unexpected' } };
+    },
+  };
+  const mcp = await createMcpHarness(t, { host, ipc, waitHub, waitSlowTickMs: 25 });
+  const resp = await mcp.callTool('overseer_wait', {
+    targets: [
+      { kind: 'case', caseId: 'c-future-adv', segment: 3 },
+      { kind: 'run', runId: 'run-sib-adv' },
+    ],
+    mode: 'all',
+    timeoutSec: 5,
+  });
+  const caseItem = resp.result.structuredContent.data.items.find((i) => i.ref === 'c-future-adv.s3');
+  assert.equal(caseItem.state, 'error');
+  assert.equal(caseItem.errorCode, ERROR_CODES.INVALID_INPUT);
+  assert.equal(Object.hasOwn(caseItem, 'exit'), false, '未来段 error 严禁附带 exit');
+  assert.ok(
+    typeof caseItem.reason === 'string' && caseItem.reason.includes('3') && caseItem.reason.includes('2'),
+    `应保留首次未来段诊断（实际：${String(caseItem.reason)}）`,
+  );
+  assert.notEqual(caseItem.reason, 'ask_human', '不得被后续段 3 的 ask_human 覆盖');
 });

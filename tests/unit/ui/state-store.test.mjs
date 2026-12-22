@@ -6,8 +6,10 @@ import {
   buildListArgs,
   compareCaseVersion,
   createBoardState,
+  hasCaseSummaryChanged,
   needsCaseDetailRefresh,
   needsRunDetailRefresh,
+  pickAuthoritativeCase,
   resetDetailFields,
   sortWorkspaces,
   worktreeObservationKey,
@@ -292,4 +294,101 @@ test('5. P2-3 双游标独立分页：buildListArgs casesCursor 与 applySnapsho
   assert.deepEqual(state.snapshot.runs.map((r) => r.runId), ['r-1', 'r-2']);
   assert.deepEqual(state.snapshot.cases.map((c) => c.caseId), ['c-1', 'c-2']);
   assert.equal(state.snapshot.casesNextCursor, null);
+});
+
+test('6. pickAuthoritativeCase 与 hasCaseSummaryChanged（零 JSON.stringify 浅比较）', () => {
+  const olderS1 = {
+    caseId: 'c-auth',
+    state: 'waiting',
+    reason: 'review_approved',
+    revision: 3,
+    segment: 1,
+    remainingRuns: 4,
+    blindReviewPending: false,
+    blockingBlind: { blocked: false, state: null, solicitPostId: null },
+    unresolvedRunIds: ['stale-r1'],
+    exit: { class: 'converged', reason: 'review_approved', anchor: { stage: 'review' }, suggestedActions: ['close'] },
+    updatedAt: 3000,
+  };
+  const newerS2 = {
+    ...olderS1,
+    revision: 5,
+    segment: 2,
+    unresolvedRunIds: [],
+    exit: { class: 'fault', reason: 'handle_lost', anchor: { stage: 'implement' }, suggestedActions: ['release', 'resume'] },
+    updatedAt: 5000,
+  };
+
+  const pickedListNewer = pickAuthoritativeCase(newerS2, olderS1);
+  assert.equal(pickedListNewer.primary, newerS2);
+  assert.equal(pickedListNewer.listIsNewer, true);
+  assert.equal(pickedListNewer.allowFallback, false, '严禁从更旧/跨段记录回退');
+
+  const pickedDetailNewer = pickAuthoritativeCase(olderS1, newerS2);
+  assert.equal(pickedDetailNewer.primary, newerS2);
+  assert.equal(pickedDetailNewer.detailIsNewer, true);
+  assert.equal(pickedDetailNewer.allowFallback, false);
+
+  const pickedTie = pickAuthoritativeCase({ ...newerS2 }, { ...newerS2 });
+  assert.equal(pickedTie.allowFallback, true, '同版本同段允许从 secondary 回退缺失字段');
+
+  // 相同内容不同对象/数组引用（含 exit.anchor 数组字段）不触发变更
+  const withAnchorArrays = {
+    ...olderS1,
+    exit: {
+      ...olderS1.exit,
+      anchor: { stage: 'review', questionPostIds: [101, 102], askerMemberIds: ['rev-a', 'rev-b'] },
+    },
+  };
+  assert.equal(
+    hasCaseSummaryChanged(
+      withAnchorArrays,
+      {
+        ...withAnchorArrays,
+        blockingBlind: { ...withAnchorArrays.blockingBlind },
+        unresolvedRunIds: [...withAnchorArrays.unresolvedRunIds],
+        exit: {
+          ...withAnchorArrays.exit,
+          anchor: { stage: 'review', questionPostIds: [101, 102], askerMemberIds: ['rev-a', 'rev-b'] },
+          suggestedActions: [...withAnchorArrays.exit.suggestedActions],
+        },
+      },
+    ),
+    false,
+  );
+  // exit.anchor.questionPostIds 与 askerMemberIds 元素变化必须精准触发变更
+  assert.equal(
+    hasCaseSummaryChanged(withAnchorArrays, {
+      ...withAnchorArrays,
+      exit: {
+        ...withAnchorArrays.exit,
+        anchor: { ...withAnchorArrays.exit.anchor, questionPostIds: [101, 103] },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    hasCaseSummaryChanged(withAnchorArrays, {
+      ...withAnchorArrays,
+      exit: {
+        ...withAnchorArrays.exit,
+        anchor: { ...withAnchorArrays.exit.anchor, askerMemberIds: ['rev-a', 'rev-c'] },
+      },
+    }),
+    true,
+  );
+
+  // 同段 release 清空 unresolvedRunIds 必须精准触发变更
+  assert.equal(hasCaseSummaryChanged(olderS1, { ...olderS1, unresolvedRunIds: [] }), true);
+  // 跨段/exit/blockingBlind/blindReviewPending 变化必须精准触发变更
+  assert.equal(hasCaseSummaryChanged(olderS1, newerS2), true);
+  assert.equal(
+    hasCaseSummaryChanged(olderS1, { ...olderS1, blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 12 } }),
+    true,
+  );
+  assert.equal(hasCaseSummaryChanged(olderS1, { ...olderS1, blindReviewPending: true }), true);
+  assert.equal(
+    hasCaseSummaryChanged(olderS1, { ...olderS1, exit: { ...olderS1.exit, suggestedActions: ['resume:rework'] } }),
+    true,
+  );
 });

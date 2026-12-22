@@ -312,7 +312,7 @@ export function buildBaseToolDefs({
               salonEnd: {
                 type: 'string',
                 enum: [...salonEndModes],
-                description: '仅适用于 template="salon"：圆桌结束模式（unanimous 全体同意结束，explicit 显式指令结束）。',
+                description: '仅适用于 template="salon"：圆桌结束模式（默认 unanimous 同一公开轮活跃参与席全体显式 complete 收敛，顾问不计票；explicit 显式指令结束）。',
               },
               maxRounds: {
                 type: 'integer',

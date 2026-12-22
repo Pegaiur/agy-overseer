@@ -15,6 +15,7 @@ import {
   closeRunDetail as closeRunDetailState,
   getCaseId,
   getRunId,
+  hasCaseSummaryChanged,
   needsCaseDetailRefresh,
   needsRunDetailRefresh,
   patchDetailCheckedListVersion,
@@ -905,31 +906,11 @@ export function createBoardController({ app, state, win, render }) {
         state.selectedCaseDetail = data;
         state.caseDetailError = null;
         state.failedCaseDetailVersion = null;
-        const exitChanged =
-          curRow &&
-          JSON.stringify(curRow.exit ?? null) !== JSON.stringify(data.state === 'running' ? null : (data.exit ?? null));
-        const unresolvedChanged =
-          curRow &&
-          JSON.stringify(Array.isArray(curRow.unresolvedRunIds) ? curRow.unresolvedRunIds : []) !==
-            JSON.stringify(Array.isArray(data.unresolvedRunIds) ? data.unresolvedRunIds : []);
-        const blockingBlindChanged =
-          curRow &&
-          JSON.stringify(curRow.blockingBlind ?? null) !== JSON.stringify(data.blockingBlind ?? null);
-        if (
-          idx >= 0 &&
-          curRow &&
-          (curRow.updatedAt !== data.updatedAt ||
-            curRow.state !== data.state ||
-            (curRow.reason ?? null) !== (data.reason ?? null) ||
-            curRow.revision !== data.revision ||
-            curRow.segment !== data.segment ||
-            curRow.remainingRuns !== data.remainingRuns ||
-            Boolean(curRow.blindReviewPending) !== Boolean(data.blindReviewPending) ||
-            (Number.isSafeInteger(data.activeRunCount) && curRow.activeRunCount !== data.activeRunCount) ||
-            exitChanged ||
-            unresolvedChanged ||
-            blockingBlindChanged)
-        ) {
+        const normalizedNext =
+          data.state === 'running' && data.exit !== null && data.exit !== undefined
+            ? { ...data, exit: null }
+            : data;
+        if (idx >= 0 && curRow && hasCaseSummaryChanged(curRow, normalizedNext)) {
           const updatedCases = [...state.snapshot.cases];
           updatedCases[idx] = {
             ...curRow,

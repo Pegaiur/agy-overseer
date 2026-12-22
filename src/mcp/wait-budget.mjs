@@ -97,41 +97,27 @@ export function fitWaitResponseBudget({
     truncated: true,
   };
   delete baseStep2Data.advisories;
-  const step2ItemMappers = [
-    (item) => {
-      const out = { ...item };
-      delete out.summary;
-      delete out.reason;
-      return out;
-    },
-    (item) => {
-      const out = { ...item };
-      delete out.summary;
-      delete out.reason;
-      if (out.exit && typeof out.exit === 'object') {
-        if (typeof out.exit.class === 'string' && typeof out.exit.reason === 'string') {
-          out.exit = { class: out.exit.class, reason: out.exit.reason };
-        } else {
-          delete out.exit;
-        }
-      }
-      return out;
-    },
-    (item) => {
-      const out = { ...item };
-      delete out.summary;
-      delete out.reason;
-      delete out.exit;
-      delete out.unresolvedRunIds;
-      return out;
-    },
-  ];
-  for (const mapItem of step2ItemMappers) {
+  for (const exitLevel of ['full', 'compact', 'drop']) {
     const step2 = {
       ok: true,
       data: {
         ...baseStep2Data,
-        items: cloneItems(mapItem),
+        items: cloneItems((item) => {
+          const out = { ...item };
+          delete out.summary;
+          delete out.reason;
+          if (exitLevel === 'compact') {
+            if (out.exit && typeof out.exit === 'object' && typeof out.exit.class === 'string' && typeof out.exit.reason === 'string') {
+              out.exit = { class: out.exit.class, reason: out.exit.reason };
+            } else {
+              delete out.exit;
+            }
+          } else if (exitLevel === 'drop') {
+            delete out.exit;
+            delete out.unresolvedRunIds;
+          }
+          return out;
+        }),
       },
     };
     if (measureFullJsonRpcBytes(rpcId, step2) <= maxResponseBytes) {

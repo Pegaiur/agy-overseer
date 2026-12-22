@@ -17,13 +17,6 @@ import {
   sanitizePublicErrorType,
 } from '../shared/contract.mjs';
 import { isWithinRootWin, normalizeWinPath } from '../shared/paths.mjs';
-import { isPlainObject } from '../shared/primitives.mjs';
-import {
-  projectExitEnvelope,
-  sanitizeBlockingBlind,
-  sanitizeCompactExit,
-  sanitizeSafeRunIdList,
-} from '../shared/protocol.mjs';
 import { foldPathForCompare } from '../shared/workspace.mjs';
 import {
   buildEffectiveWorkerRegistry,
@@ -138,65 +131,25 @@ function projectRunStatus(run) {
 }
 
 function projectCaseStatus(caseRecord) {
-  const unresolvedRunIds = sanitizeSafeRunIdList(caseRecord.unresolvedRunIds);
-  const activeRunCount =
-    Number.isSafeInteger(caseRecord.activeRunCount) && caseRecord.activeRunCount >= 0
-      ? caseRecord.activeRunCount
-      : 0;
-  const blockingBlind = sanitizeBlockingBlind(caseRecord.blockingBlind);
-  const segment =
-    Number.isSafeInteger(caseRecord.segment) && caseRecord.segment >= 1
-      ? caseRecord.segment
-      : 1;
-  const revision =
-    Number.isSafeInteger(caseRecord.revision) && caseRecord.revision >= 1
-      ? caseRecord.revision
-      : 1;
-  let exit = null;
-  if (caseRecord.state !== 'running' && isPlainObject(caseRecord.exit)) {
-    const compactExit = sanitizeCompactExit(caseRecord.exit, { expectedSegment: segment });
-    if (compactExit) {
-      exit = projectExitEnvelope(
-        {
-          class: compactExit.class,
-          reason: compactExit.reason,
-          anchor: compactExit.anchor,
-        },
-        {
-          segment,
-          revision,
-          activeRunCount,
-          unresolvedRunIds,
-          template: caseRecord.template,
-          blindReviewPending: caseRecord.blindReviewPending === true,
-          readyToPublish: blockingBlind?.state === 'ready_to_publish',
-          blindGatherPending: blockingBlind?.blocked === true,
-          ...(typeof caseRecord.config?.independentReview === 'boolean'
-            ? { blind: caseRecord.config.independentReview }
-            : {}),
-        },
-      );
-    }
-  }
   return {
-    caseId: caseRecord.id ?? caseRecord.caseId,
+    caseId: caseRecord.caseId,
     template: caseRecord.template,
     title: caseRecord.title,
     state: caseRecord.state,
-    reason: caseRecord.reason ?? null,
+    reason: caseRecord.reason,
     revision: caseRecord.revision,
     segment: caseRecord.segment,
-    waitId: caseRecord.waitId ?? `${caseRecord.id}.s${caseRecord.segment}`,
+    waitId: caseRecord.waitId,
     remainingRuns: caseRecord.remainingRuns,
-    currentV: caseRecord.currentV ?? null,
-    currentQ: caseRecord.currentQ ?? null,
-    blindReviewPending: caseRecord.blindReviewPending === true,
-    blockingBlind,
-    unresolvedRunIds,
-    activeRunCount,
-    exit,
+    currentV: caseRecord.currentV,
+    currentQ: caseRecord.currentQ,
+    blindReviewPending: caseRecord.blindReviewPending,
+    blockingBlind: caseRecord.blockingBlind,
+    unresolvedRunIds: caseRecord.unresolvedRunIds,
+    activeRunCount: caseRecord.activeRunCount,
+    exit: caseRecord.exit,
     updatedAt: caseRecord.updatedAt,
-    closedAt: caseRecord.closedAt ?? null,
+    closedAt: caseRecord.closedAt,
   };
 }
 
@@ -879,7 +832,7 @@ export function createService({
             return { ok: true, data: await task };
           }
           if (normalized.view === 'case_status') {
-            const c = store.getCase(normalized.caseId);
+            const c = store.getCaseStatus(normalized.caseId);
             if (!c) {
               throw new ContractError(ERROR_CODES.NOT_FOUND, `委托记录不存在：${normalized.caseId}`);
             }

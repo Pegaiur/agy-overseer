@@ -565,7 +565,11 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
   };
 
   if (curSeg < targetSeg) {
+    const reason = `目标委托阶段（${targetSeg}）尚未开始（当前阶段 ${curSeg}），禁止挂载未来阶段。`;
     entry.futureSegmentError = true;
+    if (!entry.futureSegmentReason) {
+      entry.futureSegmentReason = reason;
+    }
     return {
       ok: true,
       kind: 'case',
@@ -577,7 +581,7 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
       currentSegment: curSeg,
       waitId: curWaitId,
       errorCode: ERROR_CODES.INVALID_INPUT,
-      reason: `目标委托阶段（${targetSeg}）尚未开始（当前阶段 ${curSeg}），禁止挂载未来阶段。`,
+      reason,
       permanent: true,
       ...caseRefreshFields,
     };

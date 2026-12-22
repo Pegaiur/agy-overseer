@@ -612,4 +612,31 @@ test('6. case_status 与看板/详情视图一致投影 exit / unresolvedRunIds 
     ambiguousResume.error.suggestedActions.includes('resume:rework') &&
     ambiguousResume.error.suggestedActions.includes('close'),
   );
+
+  // Batch B2 回归：case_status 必须走轻量 store.getCaseStatus，不得触发重查询 store.getCase
+  const origGetCase = h.store.getCase.bind(h.store);
+  const origGetCaseStatus = h.store.getCaseStatus.bind(h.store);
+  let getCaseCalls = 0;
+  let getCaseStatusCalls = 0;
+  h.store.getCase = (...args) => {
+    getCaseCalls += 1;
+    return origGetCase(...args);
+  };
+  h.store.getCaseStatus = (...args) => {
+    getCaseStatusCalls += 1;
+    return origGetCaseStatus(...args);
+  };
+  try {
+    const lightStatus = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_status', caseId } });
+    assert.equal(lightStatus.ok, true);
+    assert.equal(getCaseStatusCalls, 1, 'case_status 应调用 store.getCaseStatus');
+    assert.equal(getCaseCalls, 0, 'case_status 严禁回退调用重查询 store.getCase');
+    assert.deepEqual(lightStatus.data.exit, waitStatus.data.exit, '轻量 case_status exit 投影须与全量结果一致');
+    assert.deepEqual(lightStatus.data.unresolvedRunIds, waitStatus.data.unresolvedRunIds);
+    assert.deepEqual(lightStatus.data.blockingBlind, waitStatus.data.blockingBlind);
+    assert.equal(lightStatus.data.activeRunCount, waitStatus.data.activeRunCount);
+  } finally {
+    h.store.getCase = origGetCase;
+    h.store.getCaseStatus = origGetCaseStatus;
+  }
 });

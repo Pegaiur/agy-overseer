@@ -36,7 +36,7 @@ import {
   normalizeNonEmptyString,
   resolveCaseExitInfo,
 } from './primitives.mjs';
-import { getCaseId, getRunId } from './state-store.mjs';
+import { getCaseId, getRunId, pickAuthoritativeCase } from './state-store.mjs';
 
 const BLIND_PROGRESS_FALLBACK = '盲审进行中（齐卷广播前已屏蔽内容）';
 
@@ -69,9 +69,7 @@ function extractPostBodyText(post) {
 }
 
 function findLingeringOccupancy(caseData, detailData) {
-  const versionCmp = compareCaseVersion(caseData, detailData);
-  const listIsNewer = versionCmp > 0;
-  const detailIsNewer = versionCmp < 0;
+  const { primary, secondary, allowFallback, listIsNewer } = pickAuthoritativeCase(caseData, detailData);
 
   const workspaces = Array.isArray(detailData?.workspaces)
     ? detailData.workspaces
@@ -86,23 +84,12 @@ function findLingeringOccupancy(caseData, detailData) {
     if (rid) runById.set(rid, r);
   }
 
-  // 严格采信最新版本来源的 unresolvedRunIds，绝不把更旧列表或更旧详情里已 release 的占位重新并回
-  let authoritativeUnresolved = null;
-  if (listIsNewer) {
-    if (Array.isArray(caseData?.unresolvedRunIds)) authoritativeUnresolved = caseData.unresolvedRunIds;
-    else if (Array.isArray(caseData?.exit?.unresolvedRunIds)) authoritativeUnresolved = caseData.exit.unresolvedRunIds;
-  } else if (detailIsNewer) {
-    if (Array.isArray(detailData?.unresolvedRunIds)) authoritativeUnresolved = detailData.unresolvedRunIds;
-    else if (Array.isArray(detailData?.exit?.unresolvedRunIds)) authoritativeUnresolved = detailData.exit.unresolvedRunIds;
-  } else if (Array.isArray(detailData?.unresolvedRunIds)) {
-    authoritativeUnresolved = detailData.unresolvedRunIds;
-  } else if (Array.isArray(detailData?.exit?.unresolvedRunIds)) {
-    authoritativeUnresolved = detailData.exit.unresolvedRunIds;
-  } else if (Array.isArray(caseData?.unresolvedRunIds)) {
-    authoritativeUnresolved = caseData.unresolvedRunIds;
-  } else if (Array.isArray(caseData?.exit?.unresolvedRunIds)) {
-    authoritativeUnresolved = caseData.exit.unresolvedRunIds;
-  }
+  // 经单一权威选择器采信最新版本来源的 unresolvedRunIds，绝不把更旧版本已 release 的占位重新并回
+  const readUnresolved = (item) =>
+    Array.isArray(item?.unresolvedRunIds)
+      ? item.unresolvedRunIds
+      : (Array.isArray(item?.exit?.unresolvedRunIds) ? item.exit.unresolvedRunIds : null);
+  const authoritativeUnresolved = readUnresolved(primary) ?? (allowFallback ? readUnresolved(secondary) : null);
 
   const authoritativeSet = Array.isArray(authoritativeUnresolved)
     ? new Set(authoritativeUnresolved.map((id) => normalizeNonEmptyString(id)).filter(Boolean))
@@ -328,30 +315,18 @@ export function createCaseCardRenderer({ doc, state, actions }) {
     nodes.push(top);
     nodes.push(rec.triggerBtn);
 
-    if (isWaiting && exitInfo) {
-      const baseWaitText = exitInfo.meta.summaryPrefix
+    if ((isWaiting || isClosed) && exitInfo) {
+      const baseText = exitInfo.meta.summaryPrefix
         ? `${exitInfo.meta.summaryPrefix}${exitInfo.reasonLabel}`
         : exitInfo.reasonLabel;
       const unresolvedSuffix = exitInfo.unresolvedRunIds.length > 0
         ? `（未停稳占位 ${exitInfo.unresolvedRunIds.length} 项）`
         : '';
-      const waitEl = renderPreviewMarkdown(doc, `${baseWaitText}${unresolvedSuffix}`);
-      waitEl.className = 'ov-activity ov-md-preview';
-      waitEl.setAttribute('data-testid', 'case-waiting-summary');
-      waitEl.setAttribute('data-exit-class', exitInfo.exitClass);
-      nodes.push(waitEl);
-    } else if (isClosed && exitInfo) {
-      const baseClosedText = exitInfo.meta.summaryPrefix
-        ? `${exitInfo.meta.summaryPrefix}${exitInfo.reasonLabel}`
-        : exitInfo.reasonLabel;
-      const unresolvedSuffix = exitInfo.unresolvedRunIds.length > 0
-        ? `（未停稳占位 ${exitInfo.unresolvedRunIds.length} 项）`
-        : '';
-      const closedEl = renderPreviewMarkdown(doc, `${baseClosedText}${unresolvedSuffix}`);
-      closedEl.className = 'ov-activity ov-md-preview';
-      closedEl.setAttribute('data-testid', 'case-closed-summary');
-      closedEl.setAttribute('data-exit-class', exitInfo.exitClass);
-      nodes.push(closedEl);
+      const summaryEl = renderPreviewMarkdown(doc, `${baseText}${unresolvedSuffix}`);
+      summaryEl.className = 'ov-activity ov-md-preview';
+      summaryEl.setAttribute('data-testid', isWaiting ? 'case-waiting-summary' : 'case-closed-summary');
+      summaryEl.setAttribute('data-exit-class', exitInfo.exitClass);
+      nodes.push(summaryEl);
     } else if (caseItem.reason && !isClosed) {
       const reasonText = formatCaseReasonLabel(caseItem.reason);
       if (reasonText) {

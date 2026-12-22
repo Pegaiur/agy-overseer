@@ -64,6 +64,8 @@
   - **齐卷仲裁优先级**：缺必答卷且无在途 → `fault / review_incomplete`（不广播）；齐卷落唯一 `broadcast` → ① `actionError` → ② `ask_human`（业务最高优先）→ ③ `unverified` → ④ `changes_requested`（校验 `maxReworks` 与 `remainingRuns >= 1 + reviewers.length`）→ ⑤ 全员显式 `approve`（`reviewBasis === 'unavailable'` 降级 `review_unverified`）。
   - **组合协作**：支持 `review_loop` + 只读 `advisor` 侧翼求助与多 `author` 同树 `handover` 接力（默认由最后实际交付者承担返工）。
 
+### Worker 直连通信与三平级驱动
+
 1. **全运行时回合末 `ovsr-action`**（`src/shared/peer.mjs` + `src/sidecar/peer.mjs`）：`ask_peer`、`handover`、`ask_human`、`complete`（支持阶段相关有限枚举 `outcome`）；仅限名册预授权对象、深度固定为 1、同树交棒前任停稳后生效、盲审中禁止临时互通；问 N 人预扣 `N + 1`（返航额度入 `return_holds_json`）。
 2. **可选 ACP 轮内单工具 `peer-mcp`**（`src/mcp/peer-server.mjs` + `plugin/runtime/run-mcp.mjs --mode=peer`）：多成员模板默认 `peerMode: 'inline'` 且内置 ACP 槽位（`worker`/`heavy-worker`/`agy-expert`）默认 `inlinePeer: true`（`single` 默认 `end_turn`，`custom-*` 默认 `false`），受 `member.inlinePeer !== false`、`canAsk` 非空、深度 `< 1`、非盲审与驱动能力约束（不支持时静默回落回合末 `ovsr-action`）；在父 `runQueues` 外等待，默认超时 `90s`，父停止时级联中断子 Run。
 3. **公共 ACP 与三平级驱动**（`src/adapters/acp-transport.mjs`、`acp-session.mjs`、`driver-registry.mjs`）：平级注册 `agy-acp`、`codex-gpt`、`hermes-acp`。`workers.json` 升为 `schemaVersion: 2`（内存兼容 v1），支持全部内置槽位（`worker` / `heavy-worker` / `agy-expert` / `gpt-expert`）覆写 `adapter` 指派任意已注册驱动（下游 `role`/`mode`/`capabilities`/`model`/`effort`/`memoryScope`/`inlinePeer` 与派发参数边界一律按生效 `adapter` 计算与校核；改绑 `hermes-acp`/`codex-gpt` 缺省归 `null`，改绑 `agy-acp` 须显式提供有效 `model`/`effort`，改绑不支持 `inlinePeer` 的驱动缺省归 `false`）、可选顶层 `driverPriority`（有序无重复子集或全量，未列按默认顺序补齐；仅用于目录稳定排序与不可用报错 `alternatives` 推荐，严禁自动降级换档）、`memoryScope`（`run`/`case`/`project`/`worker`）与 `inlinePeer`；Sidecar 对 `workers.json` 保持严格只读并做局部坏槽位/坏 `adapter`/坏 `driverPriority` 容错隔离。

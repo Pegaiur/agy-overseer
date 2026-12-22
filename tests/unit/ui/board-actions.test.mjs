@@ -316,3 +316,59 @@ test('10. 回归 N1：gpt-expert 改绑 hermes-acp 且缺 Hermes 时不误报未
   );
   cleanupCodex();
 });
+
+test('11. 回归：exit.anchor 数组字段等值不同引用时多次列表刷新不重复拉取详情', async () => {
+  const { root, doc } = makeFakeDom();
+  const win = makeResizableWin(1200);
+  const makeAnchorCase = () =>
+    makeCase({
+      caseId: 'c-anchor-eq',
+      template: 'review_loop',
+      state: 'waiting',
+      reason: 'ask_human',
+      revision: 4,
+      segment: 1,
+      updatedAt: 1700000020000,
+      exit: {
+        class: 'waiting',
+        reason: 'ask_human',
+        segment: 1,
+        revision: 4,
+        suggestedActions: ['resume'],
+        unresolvedRunIds: [],
+        anchor: {
+          stage: 'review',
+          questionPostIds: [11, 12],
+          askerMemberIds: ['rev-a', 'rev-b'],
+        },
+      },
+    });
+  let detailCalls = 0;
+  const { app } = makeServerToolsApp({
+    snapshot: makeSnapshot([], [makeAnchorCase()]),
+    extra: {
+      onList: () => ok(makeSnapshot([], [makeAnchorCase()])),
+      onDetail: (req) => {
+        detailCalls += 1;
+        return ok(makeCaseDetail(makeAnchorCase(), { caseId: req.arguments.caseId }));
+      },
+    },
+  });
+
+  const cleanup = await mountBoard({ app, root, doc, win });
+  await tick();
+
+  findTrigger(findCaseCard(root, 'c-anchor-eq')).click();
+  await tick(20);
+  assert.equal(detailCalls, 1, '首次展开应拉取 1 次详情');
+
+  const refreshBtn = root.findAll((n) => n.tagName === 'BUTTON' && n.getAttribute('data-action') === 'refresh')[0];
+  assert.ok(refreshBtn);
+  for (let i = 0; i < 3; i += 1) {
+    refreshBtn.click();
+    await tick(20);
+  }
+  assert.equal(detailCalls, 1, '连续 3 次等值但独立数组引用的列表刷新不得重复触发详情查询');
+
+  cleanup();
+});
