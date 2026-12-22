@@ -490,3 +490,96 @@ test('6. Case 时间原语、告警文案映射、Safe Markdown 与 workspaces[]
   assert.ok(nodeText(root).includes('静态只读'));
   cleanup();
 });
+
+test('7. TD-P0-9：临时轮摘要卡与详情抽屉均不暴露 threadId/codex://，ephemeral_unsupported 保留真实 threadId', async () => {
+  const { root, doc } = makeFakeDom();
+  const win = makeResizableWin(1200);
+
+  const ephRun = makeRun({
+    runId: 'r-gpt-eph',
+    adapter: 'codex-gpt',
+    role: 'gpt',
+    workerId: 'gpt-expert',
+    title: '临时模式调研',
+    status: 'completed',
+    canOpenScene: false,
+    hasScene: true,
+    ephemeral: true,
+    threadId: 'thr-ephemeral-must-hide',
+    input: { ephemeral: true },
+    binding: { threadId: 'thr-ephemeral-must-hide', ephemeral: true },
+  });
+  const ephDetail = {
+    ...ephRun,
+    id: ephRun.runId,
+    projectId: 'agy-overseer',
+    projectRoot: 'W:\\demo',
+    caseState: 'closed',
+    workspace: null,
+  };
+
+  const degradedRun = makeRun({
+    runId: 'r-gpt-degraded',
+    adapter: 'codex-gpt',
+    role: 'gpt',
+    workerId: 'gpt-expert',
+    title: '服务端降级持久线程',
+    status: 'failed',
+    reason: 'ephemeral_unsupported',
+    canOpenScene: false,
+    hasScene: true,
+    threadId: 'thr-degraded-real-99',
+    input: { ephemeral: true },
+    binding: { threadId: 'thr-degraded-real-99', ephemeral: false },
+  });
+  const degradedDetail = {
+    ...degradedRun,
+    id: degradedRun.runId,
+    projectId: 'agy-overseer',
+    projectRoot: 'W:\\demo',
+    caseState: 'waiting',
+    workspace: null,
+  };
+
+  const snapshot = makeSnapshot([ephRun, degradedRun], []);
+  const { app } = makeServerToolsApp({
+    snapshot,
+    detailByRun: {
+      'r-gpt-eph': ephDetail,
+      'r-gpt-degraded': degradedDetail,
+    },
+  });
+  const cleanup = await mountBoard({ app, root, doc, win });
+  await tick();
+
+  // 临时轮摘要卡：不渲染 codex://、不渲染复制 Thread ID、不暴露 threadId
+  const ephCard = findRunCard(root, 'r-gpt-eph');
+  assert.ok(ephCard);
+  assert.equal(nodeText(ephCard).includes('thr-ephemeral-must-hide'), false);
+  assert.equal(nodeText(ephCard).includes('codex://threads/'), false);
+  assert.equal(ephCard.findAll((n) => n.getAttribute('data-action') === 'copy-thread-id').length, 0);
+  assert.equal(ephCard.findAll((n) => n.getAttribute('data-action') === 'open-thread-uri').length, 0);
+
+  // 展开临时轮详情：显示临时模式提示，同样不渲染 codex:// 或 threadId
+  findTrigger(ephCard).click();
+  await tick();
+  const splitPane = root.findAll((n) => n.getAttribute('data-testid') === 'split-detail-pane')[0];
+  assert.equal(nodeText(splitPane).includes('thr-ephemeral-must-hide'), false);
+  assert.equal(nodeText(splitPane).includes('codex://threads/'), false);
+  assert.equal(splitPane.findAll((n) => n.getAttribute('data-testid') === 'detail-ephemeral-note').length, 1);
+
+  // ephemeral_unsupported（binding.ephemeral === false）：摘要卡与详情均保留真实 threadId 与 codex:// 链接
+  const degCard = findRunCard(root, 'r-gpt-degraded');
+  assert.ok(degCard);
+  assert.ok(nodeText(degCard).includes('thr-degraded-real-99'));
+  assert.ok(nodeText(degCard).includes('codex://threads/thr-degraded-real-99'));
+  assert.equal(degCard.findAll((n) => n.getAttribute('data-action') === 'copy-thread-id').length, 1);
+
+  findTrigger(degCard).click();
+  await tick();
+  assert.ok(nodeText(splitPane).includes('thr-degraded-real-99'));
+  assert.ok(nodeText(splitPane).includes('codex://threads/thr-degraded-real-99'));
+  assert.equal(splitPane.findAll((n) => n.getAttribute('data-testid') === 'detail-ephemeral-note').length, 0);
+
+  cleanup();
+});

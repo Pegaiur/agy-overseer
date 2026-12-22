@@ -594,3 +594,54 @@ export function inheritTurnContext(parentRaw, { via, ...overrides } = {}) {
 
 // 供上层与子模块检查 suggestedActions 枚举合法性（避免额外导入 primitives）
 export { isSuggestedAction };
+
+/**
+ * 推导模板首轮允许继承 Case 级 `config.threadId` 的归属成员首轮上下文映射（单一真相源）：
+ * - single：唯一成员；
+ * - review_loop：仅 lead 作者（其余作者、顾问、评审者绝不共享同一外部线程）；
+ * - salon：仅 sequential 模式第 1 席（blind_parallel 首轮各席独立建种，sequential 后续席位各自开新线程）；
+ * - consult：非盲模式全部参与者（盲审模式全员隔离；双 Codex 非盲共享同一 threadId 由建案锁检阻断）。
+ */
+export function resolveCaseThreadOwnerFirstTurnMap(casePlan) {
+  const map = new Map();
+  if (!isPlainObject(casePlan)) return map;
+  if (casePlan.kind === 'single' && casePlan.member) {
+    map.set(casePlan.member.id, {
+      runInput: { turnContext: { stage: 'single', round: 1 } },
+      triggerPost: null,
+    });
+  } else if (casePlan.kind === 'review_loop' && casePlan.lead) {
+    map.set(casePlan.lead.id, {
+      runInput: { turnContext: { stage: 'implement', cycle: 0, round: 1 } },
+      triggerPost: null,
+    });
+  } else if (casePlan.kind === 'salon' && !casePlan.blindFirst && casePlan.participants?.[0]) {
+    const tc = { stage: 'salon_turn', round: 1 };
+    map.set(casePlan.participants[0].id, {
+      runInput: { phase: 'salon_turn', turnContext: tc },
+      triggerPost: { kind: 'solicit', payload: { independentReview: false, phase: 'salon_turn', turnContext: tc } },
+    });
+  } else if (casePlan.kind === 'consult' && !casePlan.blind) {
+    const tc = { stage: 'consult', round: 1 };
+    const tp = { kind: 'solicit', payload: { independentReview: false, phase: 'consult', turnContext: tc } };
+    for (const participant of casePlan.participants || []) {
+      map.set(participant.id, {
+        runInput: { phase: 'consult', turnContext: tc },
+        triggerPost: tp,
+      });
+    }
+  }
+  return map;
+}
+
+/**
+ * 判断指定成员是否拥有继承 Case 级 `config.threadId` 的归属权（建案、预留、派发三端单一真相源）。
+ */
+export function canMemberConsumeCaseThreadId(caseLike, memberId) {
+  if (typeof memberId !== 'string' || !memberId.trim()) return false;
+  if (!Array.isArray(caseLike?.members) || caseLike.members.length === 0) {
+    return true;
+  }
+  const casePlan = compileCasePlan(caseLike, { strict: false });
+  return resolveCaseThreadOwnerFirstTurnMap(casePlan).has(memberId.trim());
+}

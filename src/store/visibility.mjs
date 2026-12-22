@@ -1,5 +1,5 @@
 // v4 单一盲审可见性过滤器：在独立评审齐卷 broadcast(ref_post_id = Q) 落账前统一屏蔽 reply 帖与评审 Run 的正文/预览/路径与切片。
-import { ACTIVE_RUN_STATUSES, isPlainObject } from '../shared/primitives.mjs';
+import { ACTIVE_RUN_STATUSES, isPlainObject, isUnresolvedUnknownRun } from '../shared/primitives.mjs';
 import { parseStoredJson } from './common.mjs';
 
 const ACTIVE_RUN_STATUS_SET = new Set(ACTIVE_RUN_STATUSES);
@@ -296,12 +296,7 @@ function summarizeRunRuntime(runs = []) {
   for (const run of runs) {
     if (!run) continue;
     if (ACTIVE_RUN_STATUS_SET.has(run.status)) activeRunCount += 1;
-    if (
-      run.status === 'unknown' &&
-      (run.released_at === null || run.released_at === undefined) &&
-      typeof run.id === 'string' &&
-      run.id
-    ) {
+    if (isUnresolvedUnknownRun(run) && typeof run.id === 'string' && run.id) {
       unresolvedRunIds.push(run.id);
     }
   }

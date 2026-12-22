@@ -10,6 +10,7 @@ import {
 } from '../shared/contract.mjs';
 import { PEER_MAX_DEPTH, getPeerCallDepth } from '../shared/peer.mjs';
 import { isPlainObject, normalizeCodexThreadKey, pickNonEmptyString } from '../shared/primitives.mjs';
+import { canMemberConsumeCaseThreadId } from '../shared/protocol.mjs';
 import {
   DEFAULT_WORKERS_BY_ID,
   buildEffectiveWorkerRegistry,
@@ -699,9 +700,10 @@ export function createCaseDispatcher({
             sessionKey = normalizeCodexThreadKey(explicitRunThreadId);
           }
         } else {
+          const canInheritCaseThreadId = canMemberConsumeCaseThreadId(caseRecord, member?.id);
           const explicitThreadId =
             explicitRunThreadId ||
-            pickNonEmptyString(caseRecord?.config?.threadId) ||
+            (canInheritCaseThreadId ? pickNonEmptyString(caseRecord?.config?.threadId) : null) ||
             null;
           if (explicitStartKey) {
             sessionKey = normalizeCodexMemberSessionKey(explicitStartKey);
@@ -1525,11 +1527,13 @@ export function createCaseDispatcher({
       run.adapter === 'codex-gpt' &&
       sessionPlan.mode === 'seed' &&
       Boolean(sessionPlan.sessionResetReason);
+    const canInheritCaseThreadId = canMemberConsumeCaseThreadId(caseRecord, member?.id);
     const suppressCaseThreadId =
       isBlindTrigger ||
       codexPolicy.suppressCaseThreadId ||
       hasExplicitRunThreadId ||
-      isCodexResetSeed;
+      isCodexResetSeed ||
+      !canInheritCaseThreadId;
     const forceCodexEphemeral =
       run.adapter === 'codex-gpt' &&
       (codexPolicy.ephemeral ||
@@ -1540,6 +1544,13 @@ export function createCaseDispatcher({
       sessionPlan.mode === 'resume' &&
       Boolean(sessionPlan.resumeSessionId) &&
       (!explicitRunThreadId || explicitRunThreadId === sessionPlan.resumeSessionId);
+
+    const effectiveImagePaths =
+      Array.isArray(caseRecord.config?.imagePaths) && caseRecord.config.imagePaths.length > 0
+        ? caseRecord.config.imagePaths
+        : (Array.isArray(sanitizedRunInput.imagePaths) && sanitizedRunInput.imagePaths.length > 0
+            ? sanitizedRunInput.imagePaths
+            : null);
 
     const spec = {
       runId: run.id,
@@ -1562,7 +1573,7 @@ export function createCaseDispatcher({
         prompt: taskInstruction,
         isolation: resolvedWorkspace.effectiveIsolation,
         ...(scope.length > 0 ? { scope } : {}),
-        ...(caseRecord.config?.imagePaths ? { imagePaths: caseRecord.config.imagePaths } : {}),
+        ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
         ...(!suppressCaseThreadId && caseRecord.config?.threadId ? { threadId: caseRecord.config.threadId } : {}),
         ...(isCodexAutoResume ? { threadId: sessionPlan.resumeSessionId } : {}),
         ...(forceCodexEphemeral && !isCodexAutoResume ? { ephemeral: true } : {}),
@@ -1570,6 +1581,9 @@ export function createCaseDispatcher({
         ...(sourceMode ? { sourceMode } : {}),
         ...(effectiveMemoryScope ? { memoryScope: effectiveMemoryScope } : {}),
       },
+      ...(effectiveImagePaths
+        ? { images: effectiveImagePaths.map((p) => (typeof p === 'string' ? { path: p } : p)) }
+        : {}),
       project,
       workspace: resolvedWorkspace,
       ...(workspaceInfo?.workspaceAttach ? { workspaceAttach: workspaceInfo.workspaceAttach } : {}),

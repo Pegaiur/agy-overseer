@@ -116,8 +116,7 @@ function projectRunStatus(run) {
     run.adapter === 'codex-gpt' &&
     !run.hidden &&
     !run.blindPending &&
-    run.binding?.ephemeral !== true &&
-    run.input?.ephemeral !== true &&
+    !isEphemeralRun(run) &&
     typeof run.binding?.threadId === 'string' &&
     run.binding.threadId.trim().length > 0;
   return {
@@ -809,9 +808,13 @@ export function createService({
             if (!threadId) {
               throw new ContractError(ERROR_CODES.UNSUPPORTED, '该 GPT 运行尚未绑定有效 threadId，无法执行只读线程核实。');
             }
-            const turnId = typeof storedRun.binding?.turnId === 'string' && storedRun.binding.turnId.trim()
-              ? storedRun.binding.turnId.trim()
-              : null;
+            const turnId =
+              (typeof storedRun.binding?.turnId === 'string' && storedRun.binding.turnId.trim()
+                ? storedRun.binding.turnId.trim()
+                : null) ??
+              (typeof storedRun.turnId === 'string' && storedRun.turnId.trim()
+                ? storedRun.turnId.trim()
+                : null);
             const gptDriver = getGptDriver();
             if (!gptDriver || typeof gptDriver.reconcileRun !== 'function') {
               throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 codex-gpt 驱动未提供 reconcileRun 能力。');

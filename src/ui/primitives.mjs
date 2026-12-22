@@ -2,6 +2,7 @@
 import { z } from 'zod/v4';
 import {
   ACTIVE_RUN_STATUSES,
+  isEphemeralRun,
   isExitClass,
   isSuggestedAction,
 } from '../shared/primitives.mjs';
@@ -13,7 +14,7 @@ import {
 import { formatEffortDisplayLabel, formatModelDisplayName } from '../shared/workers.mjs';
 import { compareCaseVersion, pickAuthoritativeCase } from './state-store.mjs';
 
-export { compareCaseVersion };
+export { compareCaseVersion, isEphemeralRun };
 
 export const ACTIVE_SET = new Set(ACTIVE_RUN_STATUSES);
 export const ACTIVE_CASE_SET = new Set(['running']);

@@ -28,6 +28,7 @@ import {
   extractObservedAcpConfig,
   loadValidatedImages,
   recordAgyUsageUpdate,
+  resolveSpecImages,
   snapshotToolEvents,
 } from './agy-acp-rpc.mjs';
 
@@ -403,13 +404,14 @@ export function createAgyAcp({
       approvePermission: hasValidInlinePeerMcpServer(mcpServers) ? approveInlinePeerAskPermission : null,
       async onInitialized({ initRes, finalizeAndStop, state }) {
         let imageBlocks = [];
-        if (Array.isArray(spec.images) && spec.images.length > 0) {
+        const specImages = resolveSpecImages(spec);
+        if (specImages.length > 0) {
           if (initRes?.agentCapabilities?.promptCapabilities?.image !== true) {
             await finalizeAndStop({ cause: 'image_unsupported' });
             return null;
           }
           try {
-            const loaded = await loadValidatedImages(spec.images, state.workspaceDir || spec.project?.root);
+            const loaded = await loadValidatedImages(specImages, state.workspaceDir || spec.project?.root);
             imageBlocks = loaded.blocks;
             state.validatedImages = loaded.validatedImages;
           } catch {

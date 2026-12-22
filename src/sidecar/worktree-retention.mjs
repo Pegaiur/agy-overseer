@@ -132,10 +132,13 @@ export function createWorktreeRetentionObserver({
           if (disposed || scanGen !== generation || isDraining()) {
             return snapshot.health;
           }
-          const page = store.listWorkspacesForRetention({
+          const page = await store.listWorkspacesForRetention({
             cursor,
             limit: Math.min(pageSize, maxRows - scanned),
           });
+          if (disposed || scanGen !== generation || isDraining()) {
+            return snapshot.health;
+          }
           const rows = Array.isArray(page?.items) ? page.items : [];
           for (const row of rows) {
             scanned += 1;
@@ -542,7 +545,7 @@ export function createWorktreeRetentionObserver({
   }
 
   async function inspectTargetWorktree({ projectId = null, repoKey = null, projectRoot = null } = {}) {
-    if (snapshot.stale && !activeScanPromise) {
+    if (snapshot.stale) {
       await runScan();
     }
     return {

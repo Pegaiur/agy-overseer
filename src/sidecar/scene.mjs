@@ -5,7 +5,7 @@ import {
   resolveRealLocalDir,
   resolveWindowsSystemRoot,
 } from '../platform/fs-security.mjs';
-import { resolveRunIsolation } from '../shared/contract.mjs';
+import { isEphemeralRun, resolveRunIsolation } from '../shared/contract.mjs';
 
 const THREAD_ID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const CONTROL_OR_QUOTE_RE = /[\x00-\x1f\x7f"]/;
@@ -117,11 +117,7 @@ export function createSceneOpener({
     const title = run?.title || '运行现场';
 
     if (run?.adapter === 'codex-gpt') {
-      const isRunEphemeral =
-        run.binding?.ephemeral === false
-          ? false
-          : run.binding?.ephemeral === true || run.input?.ephemeral === true;
-      if (isRunEphemeral) {
+      if (isEphemeralRun(run)) {
         return {
           kind: 'desktop',
           opened: false,

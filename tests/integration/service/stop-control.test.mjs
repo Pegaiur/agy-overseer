@@ -322,3 +322,74 @@ test('3. P1-10 overseer_stop requestId 原子预占与幂等：缺号拒接、�
   assert.equal(runStopConflict.ok, false);
   assert.equal(runStopConflict.error.code, 'REQUEST_CONFLICT');
 });
+
+test('TD-P1-7：已显式 release 的 unknown Run 调用 stop(runId) 与 stop(caseId) 均零回流 unresolvedRunIds', async (t) => {
+  const h = createServiceHarness(t, {
+    prefix: 'ovsr-stop-released-unknown-',
+    instanceId: 'inst-stop-rel-unk',
+    adapters: {
+      'codex-gpt': {
+        onStart: async (_spec, _ctx, { finish }) => {
+          finish({ status: 'unknown', reason: 'connection_lost', message: '连接中断待核实' });
+        },
+      },
+    },
+  });
+
+  const started = await h.call({
+    actor: ROOT_ACTOR,
+    op: 'dispatch',
+    input: { requestId: 'req-unk-rel-1', projectId: 'proj-1', profile: 'gpt-expert', prompt: '模拟 unknown' },
+  });
+  assert.equal(started.ok, true);
+  await h.assertIdle();
+
+  const { caseId, runId } = started.data;
+  const runBefore = h.store.getRun(runId, { viewer: 'internal_gather' });
+  assert.equal(runBefore.status, 'unknown');
+  assert.equal(runBefore.releasedAt, null);
+
+  // 未释放前调 stop(runId) 必须诚实返回 unresolvedRunIds: [runId]
+  const stopBeforeRel = await h.call({
+    actor: BOARD_ACTOR,
+    op: 'stop',
+    input: { requestId: 'req-stop-before-rel', runId },
+  });
+  assert.equal(stopBeforeRel.ok, true);
+  assert.deepEqual(stopBeforeRel.data.unresolvedRunIds, [runId]);
+
+  // 显式 release 后再次调 stop(runId) 与 stop(caseId)，unresolvedRunIds 均必须为空数组（零回流）
+  const cBefore = h.store.getCase(caseId);
+  const relRes = await h.call({
+    actor: ROOT_ACTOR,
+    op: 'case',
+    input: {
+      action: 'release',
+      requestId: 'req-rel-unk-ok',
+      caseId,
+      expectedRevision: cBefore.revision,
+      runId,
+      confirmedStopped: true,
+      note: '已核实进程退出',
+    },
+  });
+  assert.equal(relRes.ok, true);
+
+  const stopRunAfterRel = await h.call({
+    actor: BOARD_ACTOR,
+    op: 'stop',
+    input: { requestId: 'req-stop-run-after-rel', runId },
+  });
+  assert.equal(stopRunAfterRel.ok, true);
+  assert.equal(stopRunAfterRel.data.status, 'unknown');
+  assert.equal(stopRunAfterRel.data.stopping, false);
+  assert.deepEqual(stopRunAfterRel.data.unresolvedRunIds, [], '已释放 unknown 不得在 stopRun 回执中回流');
+
+  const stopCaseAfterRel = await h.call({
+    actor: BOARD_ACTOR,
+    op: 'stop',
+    input: { requestId: 'req-stop-case-after-rel', caseId },
+  });
+  assert.equal(stopCaseAfterRel.ok, true);
+  assert.deepEqual(stopCaseAfterRel.data.unresolvedRunIds, []);
+});

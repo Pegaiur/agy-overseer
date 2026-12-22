@@ -414,7 +414,7 @@ test('5. 完整 Run 生命周期：GPT 自由报告 + 看板读详情/打开现�
   const gptDisp = await h.call({
     actor: ROOT_1,
     op: 'dispatch',
-    input: { requestId: 'req-gpt-1', projectId: 'proj-1', purpose: 'research', prompt: '深入分析问题' },
+    input: { requestId: 'req-gpt-1', projectId: 'proj-1', purpose: 'research', ephemeral: false, prompt: '深入分析问题' },
   });
   assert.equal(gptDisp.ok, true);
   await h.assertIdle();

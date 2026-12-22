@@ -25,6 +25,7 @@ import {
   formatSummaryTime,
   formatWorktreeRetentionItem,
   getRunDomIds,
+  isEphemeralRun,
   isGptRun,
   isHermesRun,
   isHermesUnavailableInCatalog,
@@ -142,8 +143,11 @@ export function createRunCardRenderer({ doc, state, actions }) {
     const isSelected = state.selectedRunId === runId;
     const isMuted = !isActive && run.status === 'blocked';
     const isBlindHidden = isRunBlindHidden(run);
+    const isEphemeral = isEphemeralRun(run);
     const hermesUnavailable = isHermesRun(run) && isHermesUnavailableInCatalog(state.snapshot?.workers);
-    const threadId = normalizeNonEmptyString(run.threadId ?? run.binding?.threadId);
+    const threadId = isEphemeral
+      ? null
+      : normalizeNonEmptyString(run.threadId ?? run.binding?.threadId);
     const threadFilterActive = Boolean(threadId && state.threadFilter === threadId);
     rec.isActive = isActive;
     rec.article.className = `ov-run-item${isActive ? ' ov-run-item--active' : ''}${isMuted ? ' ov-run-item--muted' : ''}${isSelected ? ' ov-run-item--selected' : ''}`;
@@ -322,9 +326,9 @@ export function createRunCardRenderer({ doc, state, actions }) {
     const summaryWtState = resolveWorktreeState(run);
     const allowWorktreeSceneOnCard = summaryWtState === null || summaryWtState === 'available';
     const canOpenViaServer =
-      state.hasServerTools && Boolean(run.canOpenScene) && allowWorktreeSceneOnCard;
+      !isEphemeral && state.hasServerTools && Boolean(run.canOpenScene) && allowWorktreeSceneOnCard;
     const showGptSceneFallback =
-      !canOpenViaServer && isGptRun(run) && (Boolean(run.hasScene) || Boolean(threadId));
+      !isEphemeral && !canOpenViaServer && isGptRun(run) && (Boolean(run.hasScene) || Boolean(threadId));
 
     if (threadId && state.hasServerTools && !showGptSceneFallback) {
       const threadChipBtn = el(
@@ -364,7 +368,7 @@ export function createRunCardRenderer({ doc, state, actions }) {
         });
         bottom.append(stopBtn);
       }
-      if (run.canOpenScene && allowWorktreeSceneOnCard) {
+      if (!isEphemeral && run.canOpenScene && allowWorktreeSceneOnCard) {
         const openBtn = el(doc, 'button', 'ov-btn', '打开现场');
         openBtn.type = 'button';
         openBtn.disabled = busy;
@@ -1050,7 +1054,11 @@ export function createRunCardRenderer({ doc, state, actions }) {
       getRunId(state.selectedDetail?.run) === runId ? state.selectedDetail : null;
     const effectiveRun = matchingDetail ? matchingDetail.run : listRun;
     const isBlindHidden = isRunBlindHidden(listRun, matchingDetail);
-    const isEphemeral = Boolean(matchingDetail?.binding?.ephemeral);
+    const detailInput = matchingDetail?.input ?? effectiveRun?.input ?? listRun?.input;
+    const detailBinding = matchingDetail?.binding ?? effectiveRun?.binding ?? listRun?.binding;
+    const isEphemeral =
+      isEphemeralRun(effectiveRun, detailInput, detailBinding) ||
+      (detailBinding?.ephemeral !== false && isEphemeralRun(listRun));
     const effectiveWtState = resolveEffectiveWorktreeState(matchingDetail?.run ?? null, listRun);
     const allowWorktreeScene = effectiveWtState === null || effectiveWtState === 'available';
     const listWtState = resolveWorktreeState(listRun);

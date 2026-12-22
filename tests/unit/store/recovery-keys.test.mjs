@@ -481,7 +481,7 @@ test('动态绑定（reserveRuns / bound / reserve_keys）回写排他键，不�
 
   // reserve_keys 不改 sendState、即时写入 sessionKey，且与裸 threadId 双向互斥
   const cPreA = env.store.startCase({
-    input: { action: 'start', requestId: 'rq-pre-a', template: 'single', projectPath: env.projRoot, brief: '预登记 A', members: [{ id: 'g1', profile: 'gpt-expert' }] },
+    input: { action: 'start', requestId: 'rq-pre-a', template: 'single', ephemeral: false, projectPath: env.projRoot, brief: '预登记 A', members: [{ id: 'g1', profile: 'gpt-expert' }] },
     project: { projectId: 'p1', root: env.projRoot },
   });
   env.store.applyRunEvent({
@@ -500,7 +500,7 @@ test('动态绑定（reserveRuns / bound / reserve_keys）回写排他键，不�
   assert.equal(env.store.getRun(cPreA.receipt.runId).sessionKey, 'codex-thread:thr-pre-1');
 
   const cPreB = env.store.startCase({
-    input: { action: 'start', requestId: 'rq-pre-b', template: 'single', projectPath: env.projRoot, brief: '预登记 B', members: [{ id: 'g2', profile: 'gpt-expert' }] },
+    input: { action: 'start', requestId: 'rq-pre-b', template: 'single', ephemeral: false, projectPath: env.projRoot, brief: '预登记 B', members: [{ id: 'g2', profile: 'gpt-expert' }] },
     project: { projectId: 'p1', root: env.projRoot },
   });
   throwsContractError(
@@ -688,6 +688,7 @@ test('ephemeral binding 不派生临时 codex-thread 锁键且派生键不覆写
       action: 'start',
       requestId: 'rq-team-domain-1',
       template: 'single',
+      ephemeral: false,
       projectPath: env.projRoot,
       brief: '显式预占 team:domain 并绑定持久 T2',
       members: [{ id: 'g1', profile: 'gpt-expert', sessionKey: 'team:domain' }],
@@ -729,6 +730,7 @@ test('ephemeral binding 不派生临时 codex-thread 锁键且派生键不覆写
       action: 'start',
       requestId: 'rq-other-explicit',
       template: 'single',
+      ephemeral: false,
       projectPath: env.projRoot,
       brief: '持其他预占键但试图绑定同 T2',
       members: [{ id: 'g2', profile: 'gpt-expert', sessionKey: 'team:other' }],

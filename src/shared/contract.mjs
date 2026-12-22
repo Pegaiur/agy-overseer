@@ -15,7 +15,9 @@ import {
   OVERSEER_VERSION,
   SALON_END_MODES,
   TERMINAL_RUN_STATUSES,
+  isEphemeralRun,
   isPlainObject,
+  isUnresolvedUnknownRun,
 } from './primitives.mjs';
 import {
   CONTROL_CHAR_RE,
@@ -97,6 +99,8 @@ export {
   canonicalJson,
   deriveTitleFromPrompt,
   extractContractErrorDetails,
+  isEphemeralRun,
+  isUnresolvedUnknownRun,
   normalizeDispatchToCaseStart,
   normalizeRelPath,
   parseCaseInput,
@@ -249,18 +253,6 @@ const MODEL_DEFAULT_ARTIFACT_SLICE_BYTES = 4 * 1024;
 const BOARD_DEFAULT_ARTIFACT_SLICE_BYTES = 24 * 1024;
 const MODEL_DEFAULT_LIST_LIMIT_COMPACT = 12;
 const DEFAULT_LIST_LIMIT_FULL = 30;
-
-/**
- * 判断运行对象是否为临时模式（ephemeral）Codex GPT 运行（仅绑定显式 false 时覆盖入参 true）。
- */
-export function isEphemeralRun(run, parsedInput = undefined, parsedBinding = undefined) {
-  if (!run || run.adapter !== 'codex-gpt') return false;
-  const binding = parsedBinding !== undefined ? parsedBinding : run.binding;
-  if (binding?.ephemeral === false) return false;
-  if (binding?.ephemeral === true) return true;
-  const input = parsedInput !== undefined ? parsedInput : run.input;
-  return input?.ephemeral === true;
-}
 
 function defaultSpecForBuiltinWorker(workerId) {
   const def = Object.hasOwn(DEFAULT_WORKERS_BY_ID, workerId) ? DEFAULT_WORKERS_BY_ID[workerId] : null;

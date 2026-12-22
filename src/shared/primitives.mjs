@@ -34,6 +34,34 @@ export function isTerminalRunStatus(status) {
 }
 
 /**
+ * 判断运行对象是否为尚未显式释放（release）的 unknown 占位。
+ * 同时兼容 hydrated 对象（releasedAt）与原始 SQLite 行（released_at）。
+ */
+export function isUnresolvedUnknownRun(run) {
+  if (!run || run.status !== 'unknown') return false;
+  const releasedAt = Object.hasOwn(run, 'releasedAt') ? run.releasedAt : run.released_at;
+  return releasedAt === null || releasedAt === undefined;
+}
+
+/**
+ * 判断运行对象是否为临时模式（ephemeral）Codex GPT 运行（仅绑定显式 false 时覆盖入参 true 与 sessionMode）。
+ */
+export function isEphemeralRun(run, parsedInput = undefined, parsedBinding = undefined) {
+  if (!run || typeof run !== 'object') return false;
+  const isCodex =
+    run.adapter === 'codex-gpt' ||
+    (run.adapter === undefined &&
+      (run.role === 'gpt' || run.profile === 'gpt' || run.profile === 'gpt-expert' || run.workerId === 'gpt-expert'));
+  if (!isCodex) return false;
+  const binding = parsedBinding !== undefined ? parsedBinding : run.binding;
+  if (binding?.ephemeral === false) return false;
+  if (binding?.ephemeral === true || binding?.sessionMode === 'ephemeral') return true;
+  const input = parsedInput !== undefined ? parsedInput : run.input;
+  if (input?.ephemeral === true) return true;
+  return run.ephemeral === true;
+}
+
+/**
  * 支持的 MCP 协议版本列表（供 server.mjs 与 peer-server.mjs 共用）。
  */
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([

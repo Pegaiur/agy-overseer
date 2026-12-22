@@ -1,6 +1,6 @@
 // v4 Cases 纯读与看板投影子域：Keyset 分页、SQL 预编译缓存、页级盲审与活跃 Run 聚合、LEFT JOIN workspaces 与产物读取（零静态 node:sqlite）。
-import { projectCompactCase, projectCompactRun } from '../shared/case.mjs';
-import { ContractError, ERROR_CODES, RUN_STATUSES } from '../shared/contract.mjs';
+import { projectCompactCase, projectCompactRun, resolveCodexEphemeralPolicy } from '../shared/case.mjs';
+import { ContractError, ERROR_CODES, RUN_STATUSES, isEphemeralRun, isUnresolvedUnknownRun } from '../shared/contract.mjs';
 import { CASE_STATES, isActiveRunStatus, isPlainObject, isTerminalRunStatus } from '../shared/primitives.mjs';
 import { projectExitEnvelope, projectLegacyExitEnvelope } from '../shared/protocol.mjs';
 import { decodeWorkspaceInputPath, foldPathForCompare } from '../shared/workspace.mjs';
@@ -101,6 +101,31 @@ function readNonEmptyText(val) {
 }
 
 /**
+ * 看板统一临时轮投影：对临时轮一律剥离顶层 threadId、binding.threadId 与派生的 codex-thread 锁键，并显式标记 ephemeral:true。
+ * 供 listBoard、getBoardDetail({ runId }) 与 getBoardDetail({ caseId }) 共享单一投影规则。
+ */
+function sanitizeEphemeralBoardRun(run) {
+  if (!run || !isEphemeralRun(run)) return run;
+  const copy = { ...run, ephemeral: true };
+  delete copy.threadId;
+  if (typeof copy.sessionKey === 'string' && copy.sessionKey.startsWith('codex-thread:')) {
+    copy.sessionKey = null;
+  }
+  if (isPlainObject(copy.binding)) {
+    const hasThread = Object.hasOwn(copy.binding, 'threadId');
+    const hasCodexSessionKey =
+      typeof copy.binding.sessionKey === 'string' && copy.binding.sessionKey.startsWith('codex-thread:');
+    if (hasThread || hasCodexSessionKey) {
+      const sanitizedBinding = { ...copy.binding };
+      delete sanitizedBinding.threadId;
+      if (hasCodexSessionKey) delete sanitizedBinding.sessionKey;
+      copy.binding = sanitizedBinding;
+    }
+  }
+  return copy;
+}
+
+/**
  * 在盲审可见性过滤之后统一补齐看板字段（严禁泄漏未公开盲审的正文、预览、路径、字节数或现场链接）。
  */
 function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, resolvedRunsDir = null, includeArtifactStats = false } = {}) {
@@ -130,9 +155,11 @@ function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, res
 
   const binding = isPlainObject(projectedRun.binding) ? projectedRun.binding : {};
   const result = isPlainObject(projectedRun.result) ? projectedRun.result : {};
-  const threadId = readNonEmptyText(binding.threadId) ?? readNonEmptyText(projectedRun.threadId);
+  const ephemeral = isEphemeralRun(projectedRun);
+  const threadId = ephemeral
+    ? null
+    : (readNonEmptyText(binding.threadId) ?? readNonEmptyText(projectedRun.threadId));
   const worktree = readNonEmptyText(binding.worktree) ?? (workspace?.kind === 'worktree' ? readNonEmptyText(workspace.checkoutRoot) : null);
-  const ephemeral = projectedRun.adapter === 'codex-gpt' && binding.ephemeral === true;
   const hasScene = !ephemeral && Boolean(threadId || worktree || readNonEmptyText(workspace?.checkoutRoot) || readNonEmptyText(caseProjectRoot));
   const reportPath = readNonEmptyText(projectedRun.reportPath);
   const diffPath = readNonEmptyText(projectedRun.diffPath);
@@ -175,16 +202,20 @@ function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, res
     )),
   );
 
+  // 临时轮在看板列表/卡片/详情一律不暴露 threadId（复用共享投影规则同时剥离顶层与 binding.threadId）
+  const baseRun = ephemeral ? sanitizeEphemeralBoardRun(projectedRun) : projectedRun;
+
   return {
-    ...projectedRun,
-    ...(caseProjectId && projectedRun.projectId === undefined ? { projectId: caseProjectId } : {}),
-    ...(caseConversationId !== null && projectedRun.conversationId === undefined ? { conversationId: caseConversationId } : {}),
-    ...(threadId && projectedRun.threadId === undefined ? { threadId } : {}),
-    ...(worktree && projectedRun.worktree === undefined ? { worktree } : {}),
+    ...baseRun,
+    ...(caseProjectId && baseRun.projectId === undefined ? { projectId: caseProjectId } : {}),
+    ...(caseConversationId !== null && baseRun.conversationId === undefined ? { conversationId: caseConversationId } : {}),
+    ...(ephemeral ? { ephemeral: true } : {}),
+    ...(threadId && baseRun.threadId === undefined ? { threadId } : {}),
+    ...(worktree && baseRun.worktree === undefined ? { worktree } : {}),
     canStop: isActive,
     hasScene,
     canOpenScene: hasScene,
-    preview: readNonEmptyText(projectedRun.preview) ?? rawReportPreview ?? null,
+    preview: readNonEmptyText(baseRun.preview) ?? rawReportPreview ?? null,
     reportPreview: rawReportPreview ?? null,
     reportTruncated,
     hasReport,
@@ -197,13 +228,66 @@ function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, res
 }
 
 /**
+ * 历史数据库读取归一化：
+ * 旧版 session-reuse 会将显式 ephemeral:false、指定 threadId 或升级前持久 single codex-gpt 运行写入
+ * binding.sessionMode='ephemeral'，且真实驱动对持久运行省略 binding.ephemeral。
+ * 在 Store 读取边界结合所属 Case 模板与配置按 resolveCodexEphemeralPolicy 校验：若策略判定非临时且
+ * binding 未显式声明 ephemeral:true，则剥离历史误标的 sessionMode:'ephemeral'，保留升级前持久任务的
+ * threadId / hasScene / reconcile 能力，同时不削弱真正临时运行的 sessionMode:'ephemeral' 语义。
+ */
+export function normalizeLegacySinglePersistentBinding(
+  binding,
+  { adapter = null, input = null, caseTemplate = null, caseConfig = null } = {},
+) {
+  if (
+    adapter !== 'codex-gpt' ||
+    !isPlainObject(binding) ||
+    binding.sessionMode !== 'ephemeral' ||
+    binding.ephemeral !== undefined
+  ) {
+    return binding;
+  }
+  const effectiveTemplate =
+    caseTemplate ??
+    (input?.turnContext?.stage === 'single' || input?.phase === 'single' ? 'single' : null);
+  if (effectiveTemplate !== 'single') return binding;
+  const policy = resolveCodexEphemeralPolicy({
+    template: 'single',
+    caseConfig: isPlainObject(caseConfig) ? caseConfig : {},
+    adapter: 'codex-gpt',
+    runInput: isPlainObject(input) ? input : {},
+  });
+  if (policy.ephemeral === true) return binding;
+  const normalized = { ...binding };
+  delete normalized.sessionMode;
+  return normalized;
+}
+
+/**
  * 将 runs 行反序列化为规范对象（仅显式提取 runs 列，隔离 JOIN 附加别名）。
  */
-export function hydrateRunRaw(row) {
+export function hydrateRunRaw(row, caseContext = null) {
   if (!row) return null;
   const input = parseStoredJson(row.input_json, 'runs.input_json');
   const execution = parseStoredJson(row.execution_json, 'runs.execution_json');
-  const binding = parseStoredJson(row.binding_json, 'runs.binding_json');
+  const rawBinding = parseStoredJson(row.binding_json, 'runs.binding_json');
+  let binding = rawBinding;
+  if (
+    row.adapter === 'codex-gpt' &&
+    isPlainObject(rawBinding) &&
+    rawBinding.sessionMode === 'ephemeral' &&
+    rawBinding.ephemeral === undefined
+  ) {
+    const caseTemplate = caseContext?.template ?? row.case_template ?? null;
+    const caseConfig = caseContext?.config ??
+      (row.case_config_json ? parseStoredJson(row.case_config_json, 'cases.config_json') : null);
+    binding = normalizeLegacySinglePersistentBinding(rawBinding, {
+      adapter: row.adapter,
+      input,
+      caseTemplate,
+      caseConfig,
+    });
+  }
   const result = row.result_json ? parseStoredJson(row.result_json, 'runs.result_json') : null;
   return {
     id: row.id,
@@ -294,9 +378,18 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
   const { db, resolvedRunsDir } = ctx;
 
   const stmtCaseById = db.prepare('SELECT * FROM cases WHERE id = ?');
-  const stmtRunById = db.prepare('SELECT * FROM runs WHERE id = ?');
+  const stmtRunById = db.prepare(
+    `SELECT r.*,
+            c.template AS case_template,
+            c.config_json AS case_config_json
+     FROM runs r
+     JOIN cases c ON c.id = r.case_id
+     WHERE r.id = ?`,
+  );
   const stmtBoardRunDetailById = db.prepare(
     `SELECT r.*,
+            c.template AS case_template,
+            c.config_json AS case_config_json,
             c.project_id AS case_project_id,
             c.project_root AS case_project_root,
             c.conversation_id AS case_conversation_id,
@@ -526,7 +619,13 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
       ? rawPosts
       : rawPosts.map((p) => projectPostForVisibility(p, blindCtx, { viewer }));
     const runs = includeRuns
-      ? stmtRunsByCase.all(caseId).map((r) => projectRunForVisibility(hydrateRunRaw(r), blindCtx, { viewer }))
+      ? stmtRunsByCase.all(caseId).map((r) =>
+          projectRunForVisibility(
+            hydrateRunRaw(r, { template: summary.template, config: summary.config }),
+            blindCtx,
+            { viewer },
+          ),
+        )
       : [];
     const workspaces = workspacesDomain.internal.listWorkspacesByOwner(caseId);
     const exitControlRow = summary.state === 'running'
@@ -784,7 +883,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
           .filter(
             (r) =>
               (r.segment === summary.segment && isActiveRunStatus(r.status)) ||
-              (r.status === 'unknown' && (r.released_at === null || r.released_at === undefined)),
+              isUnresolvedUnknownRun(r),
           )
           .map((r) => {
           const isHidden = blindCtx.hiddenRunIds.has(r.id);
@@ -949,7 +1048,12 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
           params.push(adapter);
         }
         const { pageRows, hasMore } = queryKeysetRows({
-          baseSql: 'SELECT r.*, c.project_root AS case_project_root FROM runs r JOIN cases c ON c.id = r.case_id',
+          baseSql: `SELECT r.*,
+                           c.template AS case_template,
+                           c.config_json AS case_config_json,
+                           c.project_root AS case_project_root
+                    FROM runs r
+                    JOIN cases c ON c.id = r.case_id`,
           where,
           params,
           cursor,
@@ -1039,6 +1143,8 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
         }
         const runsRes = queryKeysetRows({
           baseSql: `SELECT r.*,
+                           c.template AS case_template,
+                           c.config_json AS case_config_json,
                            c.project_id AS case_project_id,
                            c.project_root AS case_project_root,
                            c.conversation_id AS case_conversation_id,
@@ -1143,6 +1249,12 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
           const detail = getCaseImpl(caseId, { afterPostId, limit: postLimit, viewer });
           if (!detail) {
             throw new ContractError(ERROR_CODES.NOT_FOUND, `委托记录不存在：${caseId}`);
+          }
+          if (viewer !== 'internal_gather' && Array.isArray(detail.runs)) {
+            return {
+              ...detail,
+              runs: detail.runs.map(sanitizeEphemeralBoardRun),
+            };
           }
           return detail;
         }

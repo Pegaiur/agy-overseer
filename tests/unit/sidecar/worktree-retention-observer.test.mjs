@@ -293,3 +293,88 @@ test('观察器回归：未知写占位标 uncertain、repoKey/折叠根合并�
     { state: 'room', capacity: 8, present: 0 },
   );
 });
+
+test('TD-P1-9：inspectTargetWorktree 在后台扫描在途时复用单飞合并等待，不跳过等待误返 unknown', async (t) => {
+  const tmpDir = withTempDir(t, 'wt-ret-singleflight-');
+  const wt1 = path.join(tmpDir, 'wt-sf-1');
+  fs.mkdirSync(wt1, { recursive: true });
+  const repoKey = 'git-common:w:\\dev\\sf-repo\\.git';
+
+  let listCalls = 0;
+  let releasePage = null;
+  const pageHold = new Promise((resolve) => {
+    releasePage = resolve;
+  });
+
+  const store = {
+    async listWorkspacesForRetention({ cursor }) {
+      listCalls += 1;
+      await pageHold;
+      if (cursor) return { items: [], nextCursor: null };
+      return {
+        items: [
+          {
+            workspaceId: 'ws-sf-1',
+            kind: 'worktree',
+            checkoutRoot: wt1,
+            repoKey,
+            ownerCaseId: null,
+            ownerCaseState: null,
+            ownerProjectId: 'sf-proj',
+            ownerProjectRoot: 'W:\\dev\\sf-repo',
+            writerRunId: null,
+            writerRunStatus: null,
+            writerRunReleasedAt: null,
+          },
+        ],
+        nextCursor: null,
+      };
+    },
+  };
+
+  let statCalls = 0;
+  const fsImpl = {
+    statSync(p) {
+      statCalls += 1;
+      return fs.statSync(p);
+    },
+  };
+
+  const observer = createWorktreeRetentionObserver({
+    store,
+    capacity: 2,
+    fsImpl,
+    platform: 'win32',
+  });
+  t.after(() => {
+    releasePage?.();
+    observer.dispose();
+  });
+
+  // 启动后台扫描并确认 activeScanPromise 真实在途、快照仍 stale
+  const bgScan = observer.triggerScan({ reason: 'startup' });
+  assert.ok(bgScan, 'triggerScan 应返回在途扫描 Promise');
+  assert.ok(observer.getActiveScanPromise(), '后台扫描挂起期间 activeScanPromise 必须非空');
+  assert.equal(observer.getHealthSummary().coverage, 'not_scanned');
+
+  // 扫描在途期间并发调用 inspectTargetWorktree：必须复用单飞等待而非跳过返回 unknown
+  let inspectSettledEarly = false;
+  const inspectPromise = observer
+    .inspectTargetWorktree({
+      projectId: 'sf-proj',
+      repoKey,
+      projectRoot: 'W:\\dev\\sf-repo',
+    })
+    .then((res) => {
+      inspectSettledEarly = true;
+      return res;
+    });
+  await Promise.resolve();
+  assert.equal(inspectSettledEarly, false, '后台扫描未完成前 inspectTargetWorktree 必须等待单飞扫描');
+
+  releasePage();
+  const [inspectRes] = await Promise.all([inspectPromise, bgScan]);
+  assert.equal(listCalls, 1, '单飞合并不得触发二次全表扫描');
+  assert.equal(statCalls, 1);
+  assert.deepEqual(inspectRes.worktreeBuffer, { state: 'room', capacity: 2, present: 1 });
+});

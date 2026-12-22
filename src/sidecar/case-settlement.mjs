@@ -551,17 +551,6 @@ export function createCaseSettlement({
       const triggerPost = store.posts.getPostById(currentRun.triggerPostId, { viewer: 'internal_gather' });
       isInlineChild = Boolean(triggerPost?.kind === 'ask' && triggerPost.payload?.inline === true);
 
-      // 若有 observed 披露，写入 runs.execution_json.observed
-      if (isPlainObject(outcome.binding?.observed)) {
-        try {
-          store.applyRunEvent({
-            runId: currentRun.id,
-            instanceId: activeInstanceId,
-            event: { type: 'execution_observed', observed: outcome.binding.observed },
-          });
-        } catch {}
-      }
-
       // P1-9：在结算推进前读取停止竞争标记（保留真实终态与报告，但禁止再据该 Run 创建任何后继 Run）
       const stoppedDuringSettlement = typeof isRunStopping === 'function' && isRunStopping(currentRun.id);
 
@@ -900,42 +889,14 @@ export function createCaseSettlement({
             }
           : null;
 
-      // 若驱动在 outcome.binding 返回了尚未通过 bound 事件持久化的字段（如 threadId/turnId/acpSessionId），先落账再结算
-      if (isPlainObject(outcome.binding)) {
-        const existingBinding = isPlainObject(currentRun.binding) ? currentRun.binding : {};
-        const patch = {};
-        for (const [k, v] of Object.entries(outcome.binding)) {
-          if (k === 'observed' || v === undefined || v === null || v === '') continue;
-          const prev = existingBinding[k];
-          if (prev === undefined || prev === null || prev === '' || (k === 'turnId' && prev !== v)) {
-            patch[k] = v;
-          }
-        }
-        const nextTurnId =
-          typeof outcome.binding.turnId === 'string' && outcome.binding.turnId.trim()
-            ? outcome.binding.turnId.trim()
-            : null;
-        if (Object.keys(patch).length > 0 || (nextTurnId && currentRun.turnId !== nextTurnId)) {
-          try {
-            store.applyRunEvent({
-              runId: currentRun.id,
-              instanceId: activeInstanceId,
-              event: {
-                type: 'bound',
-                binding: patch,
-                ...(nextTurnId ? { turnId: nextTurnId } : {}),
-              },
-            });
-          } catch (err) {
-            frozenResult.bindingWarning = err?.message || 'binding_conflict';
-          }
-        }
-      }
-
       // 驱动明确证明启前未投递（preStartBlocked===true，含 Codex bound 后 preSendBusy）统一退回预算；unknown 绝不退款
       const effectiveRefundBudget =
         !isUnknown &&
         (refundBudget || outcome.preStartBlocked === true);
+      const settlementBindingArgs = {
+        ...(isPlainObject(outcome.binding) ? { bindingPatch: outcome.binding } : {}),
+        ...(isPlainObject(outcome.binding?.observed) ? { observedPatch: outcome.binding.observed } : {}),
+      };
 
       // 轮内 ask_peer 子 Run：独立结算并通知 waiter，绝不推进 Case 状态机
       if (isInlineChild) {
@@ -946,6 +907,7 @@ export function createCaseSettlement({
           reason: outcome.reason,
           activityText: outcome.activityText ?? outcome.message ?? null,
           result: frozenResult,
+          ...settlementBindingArgs,
           releaseWrite: !isUnknown,
           releaseSession: !isUnknown,
           refundBudget: effectiveRefundBudget,
@@ -982,6 +944,7 @@ export function createCaseSettlement({
         reason: outcome.reason,
         activityText: outcome.activityText ?? outcome.message ?? null,
         result: frozenResult,
+        ...settlementBindingArgs,
         releaseWrite: !isUnknown,
         releaseSession: !isUnknown,
         refundBudget: effectiveRefundBudget,

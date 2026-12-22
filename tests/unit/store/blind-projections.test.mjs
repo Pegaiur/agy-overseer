@@ -21,7 +21,7 @@ test('listBoard / getBoardDetail / readArtifact 经由单一盲审可见性过�
       brief: '独立盲审测试',
       members: [
         { id: 'author', profile: 'worker' },
-        { id: 'rev1', profile: 'gpt-expert' },
+        { id: 'rev1', profile: 'worker' },
       ],
     },
     project: { projectId: 'repo', root: env.projRoot },
@@ -40,7 +40,7 @@ test('listBoard / getBoardDetail / readArtifact 经由单一盲审可见性过�
     caseId,
     segment: 1,
     triggerPostId: qPost.id,
-    runs: [{ memberId: 'rev1', purpose: 'review', access: 'read', adapter: 'codex-gpt' }],
+    runs: [{ memberId: 'rev1', purpose: 'review', access: 'read', adapter: 'agy-acp' }],
     instanceId: env.instanceId,
   }).runs[0];
 
@@ -167,7 +167,8 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
   env.store.applyRunEvent({
     runId: rsvBlind.runs[0].id,
     instanceId: 'inst-strip',
-    event: { type: 'bound', binding: { threadId: 'thr-blind-secret-xyz' }, memoryKey: 'hermes:case:secret-xyz' },
+    // 显式 ephemeral:false（如服务端 ephemeral_unsupported 降级持久）才派生 codex-thread 锁键；验证外部视图仍彻底剥离
+    event: { type: 'bound', binding: { threadId: 'thr-blind-secret-xyz', ephemeral: false }, memoryKey: 'hermes:case:secret-xyz' },
   });
 
   const internalMember = env.store
@@ -464,4 +465,80 @@ test('getCaseStatus 在 51 回合零活跃 Run 沙龙下不读取历史帖子与
     assert.equal(JSON.stringify(slimBlind).includes('SECRET_BLIND_1'), false);
     assert.equal(JSON.stringify(slimBlind).includes('SECRET_ASK_CHILD'), false);
   });
+});
+
+test('TD-P0-9：listBoard/getBoardDetail 复用 isEphemeralRun（starting 态不亮 hasScene、临时轮剥离 threadId、ephemeral_unsupported 保留真实 threadId）', (t) => {
+  const env = createStoreFixture(t, { instanceId: 'inst-eph-proj' });
+
+  // 1) starting 态 input.ephemeral === true：尚未 bound 时即不亮 hasScene / canOpenScene
+  const cEph = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-eph-board-1',
+      template: 'single',
+      ephemeral: true,
+      projectPath: env.projRoot,
+      brief: '临时模式看板投影',
+      members: [{ id: 'm1', profile: 'gpt-expert', purpose: 'research', access: 'read' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+  });
+  const ephRunId = cEph.receipt.runId;
+  const startingBoardRun = env.store.listBoard({ scope: 'all' }).runs.find((r) => r.runId === ephRunId);
+  assert.equal(startingBoardRun.ephemeral, true);
+  assert.equal(startingBoardRun.hasScene, false);
+  assert.equal(startingBoardRun.canOpenScene, false);
+  assert.equal(startingBoardRun.threadId, undefined);
+
+  // 2) bound 后携带临时 threadId：看板列表与详情均剥离顶层与 binding.threadId，不亮 hasScene
+  env.store.applyRunEvent({
+    runId: ephRunId,
+    instanceId: 'inst-eph-proj',
+    event: { type: 'bound', binding: { threadId: 'thr-eph-hidden-1', ephemeral: true } },
+  });
+  const boundBoardRun = env.store.listBoard({ scope: 'all' }).runs.find((r) => r.runId === ephRunId);
+  const boundBoardDetail = env.store.getBoardDetail({ runId: ephRunId });
+  const boundCaseDetail = env.store.getBoardDetail({ caseId: cEph.receipt.caseId });
+  assert.equal(boundBoardRun.ephemeral, true);
+  assert.equal(boundBoardRun.hasScene, false);
+  assert.equal(boundBoardRun.threadId, undefined);
+  assert.equal(boundBoardRun.binding?.threadId, undefined);
+  assert.equal(boundBoardDetail.ephemeral, true);
+  assert.equal(boundBoardDetail.hasScene, false);
+  assert.equal(boundBoardDetail.threadId, undefined);
+  assert.equal(boundBoardDetail.binding?.threadId, undefined);
+  assert.equal(boundCaseDetail.runs[0].ephemeral, true);
+  assert.equal(boundCaseDetail.runs[0].threadId, undefined);
+  assert.equal(boundCaseDetail.runs[0].binding?.threadId, undefined, 'board_detail({ caseId }) 必须共享临时线程剥离规则');
+
+  // 3) ephemeral_unsupported（input.ephemeral === true 且 binding.ephemeral === false）：正确保留真实 threadId 与 hasScene
+  const cDeg = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-eph-board-2',
+      template: 'single',
+      ephemeral: true,
+      projectPath: env.projRoot,
+      brief: '服务端降级持久线程',
+      members: [{ id: 'm1', profile: 'gpt-expert', purpose: 'research', access: 'read' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+  });
+  env.store.settleRun({
+    runId: cDeg.receipt.runId,
+    instanceId: 'inst-eph-proj',
+    status: 'failed',
+    reason: 'ephemeral_unsupported',
+    bindingPatch: { threadId: 'thr-degraded-keep-1', ephemeral: false },
+  });
+  const degBoardRun = env.store.listBoard({ scope: 'all' }).runs.find((r) => r.runId === cDeg.receipt.runId);
+  const degBoardDetail = env.store.getBoardDetail({ runId: cDeg.receipt.runId });
+  const degCaseDetail = env.store.getBoardDetail({ caseId: cDeg.receipt.caseId });
+  assert.equal(degBoardRun.ephemeral, undefined);
+  assert.equal(degBoardRun.hasScene, true);
+  assert.equal(degBoardRun.threadId, 'thr-degraded-keep-1');
+  assert.equal(degBoardDetail.hasScene, true);
+  assert.equal(degBoardDetail.threadId, 'thr-degraded-keep-1');
+  assert.equal(degBoardDetail.binding?.threadId, 'thr-degraded-keep-1');
+  assert.equal(degCaseDetail.runs[0].binding?.threadId, 'thr-degraded-keep-1');
 });

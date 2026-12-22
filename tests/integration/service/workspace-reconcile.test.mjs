@@ -478,7 +478,7 @@ test('5. query(view=reconcile) 单飞去重、严格只读不改 SQLite 终态�
   const gptRun = await h.call({
     actor: ROOT_1,
     op: 'dispatch',
-    input: { requestId: 'req-rec-gpt', projectId: 'proj-1', profile: 'gpt-expert', prompt: '待核实长任务' },
+    input: { requestId: 'req-rec-gpt', projectId: 'proj-1', profile: 'gpt-expert', ephemeral: false, prompt: '待核实长任务' },
   });
   assert.equal(gptRun.ok, true);
   await h.assertIdle();
@@ -519,7 +519,7 @@ test('5. query(view=reconcile) 单飞去重、严格只读不改 SQLite 终态�
   const noThreadGpt = await h.call({
     actor: ROOT_1,
     op: 'dispatch',
-    input: { requestId: 'req-rec-nothread', projectId: 'proj-1', profile: 'gpt-expert', prompt: '无线程失败' },
+    input: { requestId: 'req-rec-nothread', projectId: 'proj-1', profile: 'gpt-expert', ephemeral: false, prompt: '无线程失败' },
   });
   await h.assertIdle();
   const noThreadRec = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'reconcile', runId: noThreadGpt.data.runId } });

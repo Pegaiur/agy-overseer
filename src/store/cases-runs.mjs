@@ -1,12 +1,14 @@
 // v4 Cases Runs 子域：排他键校验、预算与 return_holds、广播显式布尔绑定、Run 预留/事件/结算（零静态 node:sqlite）。
 import { resolveCodexEphemeralPolicy } from '../shared/case.mjs';
-import { ContractError, ERROR_CODES, extractTextPreview } from '../shared/contract.mjs';
+import { ContractError, ERROR_CODES, extractTextPreview, isEphemeralRun } from '../shared/contract.mjs';
+import { canMemberConsumeCaseThreadId } from '../shared/protocol.mjs';
 import {
   detectUnverifiedStop,
   isEquivalentSessionKey,
   isPlainObject,
   isTerminalRunStatus,
   normalizeCodexThreadKey,
+  pickNonEmptyString,
 } from '../shared/primitives.mjs';
 import { parseExecutionSnapshot } from '../shared/workers.mjs';
 import { foldPathForCompare } from '../shared/workspace.mjs';
@@ -15,7 +17,7 @@ import {
   isUniqueConstraintError,
   parseStoredJson,
 } from './common.mjs';
-import { hydrateRunRaw } from './cases-queries.mjs';
+import { hydrateRunRaw, normalizeLegacySinglePersistentBinding } from './cases-queries.mjs';
 import { normalizeWorkspaceMeta } from './cases-workspaces.mjs';
 
 export function normalizeMemberSessionKey(rawKey, adapter = null) {
@@ -55,14 +57,28 @@ function resolvePendingCodexTargetThreadId({
   template,
   adapter,
   caseConfig,
+  members = null,
+  memberId = null,
   runInput,
   binding,
   triggerPost = null,
 }) {
   if (adapter !== 'codex-gpt') return null;
-  if (isPlainObject(binding) && binding.ephemeral === true) return null;
   const input = isPlainObject(runInput) ? runInput : {};
   const cfg = isPlainObject(caseConfig) ? caseConfig : {};
+  const normalizedBinding = normalizeLegacySinglePersistentBinding(binding, {
+    adapter,
+    input,
+    caseTemplate: template,
+    caseConfig: cfg,
+  });
+  if (
+    isPlainObject(normalizedBinding) &&
+    (normalizedBinding.ephemeral === true ||
+      (normalizedBinding.ephemeral !== false && normalizedBinding.sessionMode === 'ephemeral'))
+  ) {
+    return null;
+  }
   const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
   const policy = resolveCodexEphemeralPolicy({
     template,
@@ -75,24 +91,101 @@ function resolvePendingCodexTargetThreadId({
   const explicitInputThread = pick(input.threadId);
   if (explicitInputThread) return explicitInputThread;
   if (policy.ephemeral) return null;
-  const pendingBindingThread = isPlainObject(binding) ? pick(binding.pendingThreadId) : null;
+  const pendingBindingThread = isPlainObject(normalizedBinding) ? pick(normalizedBinding.pendingThreadId) : null;
   if (pendingBindingThread) return pendingBindingThread;
-  if (isPlainObject(binding) && pick(binding.sessionResetReason)) return null;
+  if (isPlainObject(normalizedBinding) && pick(normalizedBinding.sessionResetReason)) return null;
+  if (
+    Array.isArray(members) &&
+    members.length > 0 &&
+    typeof memberId === 'string' &&
+    memberId.trim() &&
+    !canMemberConsumeCaseThreadId({ template, members, config: cfg }, memberId)
+  ) {
+    return null;
+  }
   return pick(cfg.threadId);
 }
 
-function getActiveBoundCodexThreadId(bindingJson) {
-  if (!bindingJson) return null;
-  const parsed = parseStoredJson(bindingJson, 'runs.binding_json');
-  if (!isPlainObject(parsed) || parsed.ephemeral === true) return null;
-  return typeof parsed.threadId === 'string' && parsed.threadId.trim() ? parsed.threadId.trim() : null;
+function getActiveBoundCodexThreadId(hit) {
+  if (!hit?.binding_json) return null;
+  const rawBinding = parseStoredJson(hit.binding_json, 'runs.binding_json');
+  if (!isPlainObject(rawBinding)) return null;
+  const input = hit.input_json ? parseStoredJson(hit.input_json, 'runs.input_json') : null;
+  const caseConfig = hit.case_config_json ? parseStoredJson(hit.case_config_json, 'cases.config_json') : null;
+  const adapter = hit.run_adapter ?? hit.adapter ?? 'codex-gpt';
+  const binding = normalizeLegacySinglePersistentBinding(rawBinding, {
+    adapter,
+    input,
+    caseTemplate: hit.case_template ?? null,
+    caseConfig,
+  });
+  if (isEphemeralRun({ adapter, input, binding })) return null;
+  return typeof binding.threadId === 'string' && binding.threadId.trim() ? binding.threadId.trim() : null;
 }
 
-function extractExclusiveKeysFromEvent(event, adapter = null, persistedBinding = null) {
+/**
+ * 浅合并补丁对象：允许显式 null 清空字段与覆写已有非空字段，仅跳过 undefined。
+ */
+function mergePatchSkippingUndefined(base, patch) {
+  const next = isPlainObject(base) ? { ...base } : {};
+  if (!isPlainObject(patch)) return next;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    next[key] = value;
+  }
+  return next;
+}
+
+/**
+ * 统一合并运行绑定与 observed 观测字段（单一真相源，供 started/bound/settleRunInTx 共享）。
+ * - 支持显式 null（如模型重路由清除旧 reasoningEffort/effort）与覆写已有非空值；
+ * - 绑定到有效 threadId 后自动清理 pendingThreadId；
+ * - 自动将 bindingPatch.observed 与独立 observedPatch 同步合并至 execution.observed。
+ */
+function mergeBindingAndObserved({ binding, execution, bindingPatch = null, observedPatch = null }) {
+  let nextBinding = isPlainObject(binding) ? { ...binding } : {};
+  let nextExecution = isPlainObject(execution) ? { ...execution } : {};
+
+  if (isPlainObject(bindingPatch)) {
+    const prevObserved = isPlainObject(nextBinding.observed) ? nextBinding.observed : null;
+    nextBinding = mergePatchSkippingUndefined(nextBinding, bindingPatch);
+    if (isPlainObject(bindingPatch.observed)) {
+      nextBinding.observed = mergePatchSkippingUndefined(prevObserved, bindingPatch.observed);
+    }
+    if (typeof nextBinding.threadId === 'string' && nextBinding.threadId.trim()) {
+      delete nextBinding.pendingThreadId;
+    }
+  }
+
+  let mergedExecObserved = isPlainObject(nextExecution.observed) ? nextExecution.observed : null;
+  let observedChanged = false;
+  if (isPlainObject(bindingPatch?.observed)) {
+    mergedExecObserved = mergePatchSkippingUndefined(mergedExecObserved, bindingPatch.observed);
+    observedChanged = true;
+  }
+  if (isPlainObject(observedPatch)) {
+    mergedExecObserved = mergePatchSkippingUndefined(mergedExecObserved, observedPatch);
+    observedChanged = true;
+  }
+  if (observedChanged) {
+    nextExecution = { ...nextExecution, observed: mergedExecObserved };
+  }
+
+  return { binding: nextBinding, execution: nextExecution };
+}
+
+function extractExclusiveKeysFromEvent(
+  event,
+  adapter = null,
+  persistedBinding = null,
+  { runInput = null, ephemeral = undefined } = {},
+) {
   const eventBinding = isPlainObject(event?.binding) ? event.binding : {};
+  const mergedBinding = mergePatchSkippingUndefined(persistedBinding, eventBinding);
   const isEphemeral =
-    eventBinding.ephemeral === true ||
-    (eventBinding.ephemeral !== false && isPlainObject(persistedBinding) && persistedBinding.ephemeral === true);
+    typeof ephemeral === 'boolean'
+      ? ephemeral
+      : isEphemeralRun({ adapter, input: runInput, binding: mergedBinding });
   const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
   const rawSess = pick(event?.sessionKey) ?? pick(eventBinding.sessionKey);
   const rawThreadId = isEphemeral ? null : pick(eventBinding.threadId);
@@ -215,11 +308,19 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
   const { db } = ctx;
 
   const stmtCaseById = db.prepare('SELECT * FROM cases WHERE id = ?');
-  const stmtRunById = db.prepare('SELECT * FROM runs WHERE id = ?');
+  const stmtRunById = db.prepare(
+    `SELECT r.*,
+            c.template AS case_template,
+            c.config_json AS case_config_json
+     FROM runs r
+     JOIN cases c ON c.id = r.case_id
+     WHERE r.id = ?`,
+  );
   const stmtPostById = db.prepare('SELECT id, kind, payload_json FROM posts WHERE id = ?');
   const stmtActiveRunsByKey = db.prepare(
-    `SELECT r.id, r.case_id, r.status, r.session_key, r.memory_key, r.binding_json,
-            r.input_json, c.template AS case_template, c.config_json AS case_config_json, r.adapter AS run_adapter,
+    `SELECT r.id, r.case_id, r.member_id, r.status, r.session_key, r.memory_key, r.binding_json,
+            r.input_json, c.template AS case_template, c.config_json AS case_config_json,
+            c.members_json AS case_members_json, r.adapter AS run_adapter,
             tp.kind AS trigger_post_kind, tp.payload_json AS trigger_post_payload_json
      FROM runs r
      JOIN cases c ON c.id = r.case_id
@@ -250,7 +351,8 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
        )`,
   );
   const stmtOpenCaseRunsByKey = db.prepare(
-    `SELECT r.id, r.case_id, r.session_key, r.memory_key, r.binding_json
+    `SELECT r.id, r.case_id, r.session_key, r.memory_key, r.binding_json,
+            r.adapter AS run_adapter, r.input_json, c.template AS case_template, c.config_json AS case_config_json
      FROM runs r
      JOIN cases c ON c.id = r.case_id
      WHERE c.state <> 'closed'
@@ -307,6 +409,11 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
      SET status = ?,
          reason = ?,
          activity_text = COALESCE(?, activity_text),
+         turn_id = ?,
+         session_key = ?,
+         memory_key = ?,
+         binding_json = ?,
+         execution_json = ?,
          result_json = COALESCE(?, result_json),
          updated_at = ?,
          ended_at = COALESCE(ended_at, ?),
@@ -384,6 +491,90 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     }
   }
 
+  /**
+   * 从绑定/事件提取排他资源键、校验互斥冲突并同步成员名册（started / bound / reserve_keys / 结算共用）。
+   */
+  function applyExclusiveKeysInTx({
+    runRow,
+    event,
+    binding,
+    sessionKey,
+    memoryKey,
+    ts,
+    checkPendingThread = false,
+  }) {
+    const runInput = runRow.input_json ? parseStoredJson(runRow.input_json, 'runs.input_json') : null;
+    const caseConfig = runRow.case_config_json ? parseStoredJson(runRow.case_config_json, 'cases.config_json') : null;
+    const mergedBinding = isPlainObject(event?.binding)
+      ? mergePatchSkippingUndefined(binding, event.binding)
+      : (isPlainObject(binding) ? binding : {});
+    const effectiveBinding = normalizeLegacySinglePersistentBinding(mergedBinding, {
+      adapter: runRow.adapter,
+      input: runInput,
+      caseTemplate: runRow.case_template ?? null,
+      caseConfig,
+    });
+    const ephemeral = isEphemeralRun({
+      adapter: runRow.adapter,
+      input: runInput,
+      binding: effectiveBinding,
+    });
+    const extracted = extractExclusiveKeysFromEvent(event, runRow.adapter, effectiveBinding, {
+      runInput,
+      ephemeral,
+    });
+    let nextSessionKey = sessionKey;
+    if (extracted.sessionKey) {
+      if (!sessionKey) {
+        nextSessionKey = extracted.sessionKey;
+      } else if (isEquivalentSessionKey(extracted.sessionKey, sessionKey)) {
+        nextSessionKey = extracted.sessionKey.startsWith('codex-thread:')
+          ? extracted.sessionKey
+          : sessionKey;
+      } else if (extracted.sessionKeySource === 'explicit') {
+        // 仅显式 sessionKey 可覆写已预占的非等价键；派生键（threadId/acpSessionId/sessionId）禁止覆写
+        nextSessionKey = extracted.sessionKey;
+      }
+    }
+    const nextMemoryKey = extracted.memoryKey ?? memoryKey;
+    const extraBoundThreadKey =
+      extracted.boundThreadKey && !isEquivalentSessionKey(extracted.boundThreadKey, nextSessionKey)
+        ? extracted.boundThreadKey
+        : null;
+    const rawPendingThreadId =
+      checkPendingThread &&
+      runRow.adapter === 'codex-gpt' &&
+      !extracted.boundThreadKey &&
+      !ephemeral &&
+      typeof effectiveBinding.pendingThreadId === 'string' &&
+      effectiveBinding.pendingThreadId.trim()
+        ? effectiveBinding.pendingThreadId.trim()
+        : null;
+    const pendingThreadKey = rawPendingThreadId ? normalizeCodexThreadKey(rawPendingThreadId) : null;
+    const extraPendingThreadKey =
+      pendingThreadKey && !isEquivalentSessionKey(pendingThreadKey, nextSessionKey)
+        ? pendingThreadKey
+        : null;
+    if (nextSessionKey !== sessionKey || nextMemoryKey !== memoryKey || extraBoundThreadKey || extraPendingThreadKey) {
+      checkExclusiveKeysInTx({
+        caseId: runRow.case_id,
+        excludeRunId: runRow.id,
+        sessionKey: nextSessionKey !== sessionKey ? nextSessionKey : null,
+        memoryKey: nextMemoryKey !== memoryKey ? nextMemoryKey : null,
+      });
+      if (extraBoundThreadKey || extraPendingThreadKey) {
+        // 保留非等价预占键的同时，仍须校验实际绑定或待续的非临时线程未在其他活跃 Run/未闭委托中占位
+        checkExclusiveKeysInTx({
+          caseId: runRow.case_id,
+          excludeRunId: runRow.id,
+          sessionKey: extraBoundThreadKey || extraPendingThreadKey,
+        });
+      }
+    }
+    syncMemberKeysInTx(runRow.case_id, runRow.member_id, { sessionKey: nextSessionKey, memoryKey: nextMemoryKey }, ts);
+    return { sessionKey: nextSessionKey, memoryKey: nextMemoryKey };
+  }
+
   function checkExclusiveKeysInTx({ caseId, excludeRunId = null, sessionKey = null, memoryKey = null }) {
     if (!sessionKey && !memoryKey) return;
     const sessArg = sessionKey ?? null;
@@ -410,7 +601,7 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
           { reason: 'session_key_busy', conflictingRunIds: [hit.id] },
         );
       }
-      if (boundThreadId && getActiveBoundCodexThreadId(hit.binding_json) === boundThreadId) {
+      if (boundThreadId && getActiveBoundCodexThreadId(hit) === boundThreadId) {
         throw new ContractError(
           ERROR_CODES.BUSY,
           `session_key=${sessArg} 对应线程（${boundThreadId}）仍被未释放 Run（${hit.id}）占用。`,
@@ -420,34 +611,41 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
       if (
         boundThreadId &&
         hit.run_adapter === 'codex-gpt' &&
-        !getActiveBoundCodexThreadId(hit.binding_json)
+        !getActiveBoundCodexThreadId(hit)
       ) {
         const hitBinding = hit.binding_json ? parseStoredJson(hit.binding_json, 'runs.binding_json') : null;
-        const hitInput = hit.input_json ? parseStoredJson(hit.input_json, 'runs.input_json') : null;
-        const hitCfg = hit.case_config_json ? parseStoredJson(hit.case_config_json, 'cases.config_json') : null;
-        const hitTriggerPost =
-          hit.trigger_post_kind || hit.trigger_post_payload_json
-            ? {
-                kind: hit.trigger_post_kind ?? null,
-                payload: hit.trigger_post_payload_json
-                  ? parseStoredJson(hit.trigger_post_payload_json, 'posts.payload_json')
-                  : {},
-              }
+        if (!pickNonEmptyString(hitBinding?.threadId)) {
+          const hitInput = hit.input_json ? parseStoredJson(hit.input_json, 'runs.input_json') : null;
+          const hitCfg = hit.case_config_json ? parseStoredJson(hit.case_config_json, 'cases.config_json') : null;
+          const hitTriggerPost =
+            hit.trigger_post_kind || hit.trigger_post_payload_json
+              ? {
+                  kind: hit.trigger_post_kind ?? null,
+                  payload: hit.trigger_post_payload_json
+                    ? parseStoredJson(hit.trigger_post_payload_json, 'posts.payload_json')
+                    : {},
+                }
+              : null;
+          const hitMembers = hit.case_members_json
+            ? parseStoredJson(hit.case_members_json, 'cases.members_json')
             : null;
-        const pendingTid = resolvePendingCodexTargetThreadId({
-          template: hit.case_template,
-          adapter: hit.run_adapter,
-          caseConfig: hitCfg,
-          runInput: hitInput,
-          binding: hitBinding,
-          triggerPost: hitTriggerPost,
-        });
-        if (pendingTid === boundThreadId) {
-          throw new ContractError(
-            ERROR_CODES.BUSY,
-            `session_key=${sessArg} 对应待绑定线程（${boundThreadId}）仍被未释放 Run（${hit.id}）占用。`,
-            { reason: 'session_key_busy', conflictingRunIds: [hit.id] },
-          );
+          const pendingTid = resolvePendingCodexTargetThreadId({
+            template: hit.case_template,
+            adapter: hit.run_adapter,
+            caseConfig: hitCfg,
+            members: hitMembers,
+            memberId: hit.member_id,
+            runInput: hitInput,
+            binding: hitBinding,
+            triggerPost: hitTriggerPost,
+          });
+          if (pendingTid === boundThreadId) {
+            throw new ContractError(
+              ERROR_CODES.BUSY,
+              `session_key=${sessArg} 对应待绑定线程（${boundThreadId}）仍被未释放 Run（${hit.id}）占用。`,
+              { reason: 'session_key_busy', conflictingRunIds: [hit.id] },
+            );
+          }
         }
       }
       if (memArg && hit.memory_key === memArg) {
@@ -469,7 +667,7 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
           { reason: 'session_key_busy', conflictingCaseId: hit.case_id, conflictingRunIds: [hit.id] },
         );
       }
-      if (boundThreadId && getActiveBoundCodexThreadId(hit.binding_json) === boundThreadId) {
+      if (boundThreadId && getActiveBoundCodexThreadId(hit) === boundThreadId) {
         throw new ContractError(
           ERROR_CODES.BUSY,
           `session_key=${sessArg} 对应线程（${boundThreadId}）仍被未关闭委托（${hit.case_id}）的历史 Run（${hit.id}）占用。`,
@@ -613,6 +811,8 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
         template: caseRow.template,
         adapter,
         caseConfig,
+        members,
+        memberId: member.id,
         runInput: spec.input,
         binding: spec.binding,
         triggerPost: resolvedTriggerPost,
@@ -661,6 +861,22 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
         batchWriteWorkspaceKeys.add(wsRow.id);
       }
 
+      const codexPolicy =
+        adapter === 'codex-gpt'
+          ? resolveCodexEphemeralPolicy({
+              template: caseRow.template,
+              caseConfig,
+              adapter,
+              runInput: spec.input,
+              triggerPost: resolvedTriggerPost,
+            })
+          : null;
+      const effectiveRunInput = isPlainObject(spec.input) ? { ...spec.input } : {};
+      // 单一真相源：所有经 resolveCodexEphemeralPolicy 生效的临时轮（含默认临时、显式 true 与强制隔离轮）在落库时即固化 input.ephemeral=true
+      if (codexPolicy?.ephemeral === true) {
+        effectiveRunInput.ephemeral = true;
+      }
+
       const runId = spec.runId || `run-${ctx.idGenerator()}`;
       try {
         stmtInsertRun.run(
@@ -674,7 +890,7 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
           purpose,
           access,
           instanceId,
-          JSON.stringify(isPlainObject(spec.input) ? spec.input : {}),
+          JSON.stringify(effectiveRunInput),
           JSON.stringify(execPayload),
           JSON.stringify(isPlainObject(spec.binding) ? spec.binding : {}),
           sessionKey,
@@ -830,6 +1046,8 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     status,
     reason = null,
     result = null,
+    bindingPatch = null,
+    observedPatch = null,
     stopEvidence = undefined,
     stopVerified = undefined,
     activityText = null,
@@ -909,16 +1127,52 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
 
     const isUnknown = effectiveStatus === 'unknown';
     const shouldRefundOrRestore = (refundBudget || preStartBlocked === true) && !isUnknown;
-    const runExecution =
-      shouldRefundOrRestore && runRow.execution_json
-        ? parseStoredJson(runRow.execution_json, 'runs.execution_json')
-        : null;
-    const fundedHoldPostId = runExecution?.returnHoldFundedPostId ?? null;
+    const currentExecution = runRow.execution_json
+      ? parseStoredJson(runRow.execution_json, 'runs.execution_json')
+      : {};
+    const currentBinding = runRow.binding_json
+      ? parseStoredJson(runRow.binding_json, 'runs.binding_json')
+      : {};
+    const fundedHoldPostId = shouldRefundOrRestore ? (currentExecution?.returnHoldFundedPostId ?? null) : null;
     const restoringFundedHold =
       shouldRefundOrRestore && fundedHoldPostId !== null && fundedHoldPostId !== undefined;
     const persistedResult = restoringFundedHold
       ? { ...(isPlainObject(effectiveResult) ? effectiveResult : {}), returnHoldRestored: true }
       : effectiveResult;
+
+    // 单事务原子合并结算期 bindingPatch / observedPatch（严禁改写 send_state，允许显式 null 与模型重路由覆写）
+    const mergedMeta = mergeBindingAndObserved({
+      binding: currentBinding,
+      execution: currentExecution,
+      bindingPatch,
+      observedPatch,
+    });
+    const nextBinding = mergedMeta.binding;
+    const nextExecution = mergedMeta.execution;
+    let nextTurnId = runRow.turn_id;
+    const patchTurnId = isPlainObject(bindingPatch) ? pickNonEmptyString(bindingPatch.turnId) : null;
+    if (patchTurnId) nextTurnId = patchTurnId;
+
+    let nextSessionKey = runRow.session_key;
+    let nextMemoryKey = runRow.memory_key;
+    // 仅非 preStartBlocked 且完成/unknown 终态时同步结算期新派生的排他键（preStartBlocked 严禁抢占或污染成员锁键）
+    if (
+      preStartBlocked !== true &&
+      isPlainObject(bindingPatch) &&
+      (effectiveStatus === 'completed' || effectiveStatus === 'unknown')
+    ) {
+      const syncedKeys = applyExclusiveKeysInTx({
+        runRow,
+        event: { binding: bindingPatch },
+        binding: nextBinding,
+        sessionKey: nextSessionKey,
+        memoryKey: nextMemoryKey,
+        ts,
+        checkPendingThread: false,
+      });
+      nextSessionKey = syncedKeys.sessionKey;
+      nextMemoryKey = syncedKeys.memoryKey;
+    }
 
     let releasedWorkspaceWrite = false;
     if (!isUnknown && releaseWrite !== false) {
@@ -931,16 +1185,30 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     const shouldReleaseSession = !isUnknown && releaseSession !== false;
     const nextReleasedAt = shouldReleaseSession ? ts : runRow.released_at;
 
-    stmtSettleRun.run(
-      effectiveStatus,
-      effectiveReason,
-      activityText,
-      persistedResult !== null ? JSON.stringify(persistedResult) : null,
-      ts,
-      ts,
-      nextReleasedAt,
-      runRow.id,
-    );
+    try {
+      stmtSettleRun.run(
+        effectiveStatus,
+        effectiveReason,
+        activityText,
+        nextTurnId,
+        nextSessionKey,
+        nextMemoryKey,
+        JSON.stringify(nextBinding),
+        JSON.stringify(nextExecution),
+        persistedResult !== null ? JSON.stringify(persistedResult) : null,
+        ts,
+        ts,
+        nextReleasedAt,
+        runRow.id,
+      );
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        throw new ContractError(ERROR_CODES.BUSY, `运行结算绑定唯一键冲突：${err.message}`, {
+          reason: 'session_key_busy',
+        });
+      }
+      throw err;
+    }
 
     let appendedPost = null;
     let currentVUpdated = false;
@@ -1143,18 +1411,57 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
             status = 'running';
             if (startedAt === null) startedAt = ts;
             if (typeof event.activityText === 'string') activityText = event.activityText.slice(0, 200);
+            const hasStartedBinding = isPlainObject(event.binding);
+            const hasStartedObserved = isPlainObject(event.observed);
+            if (hasStartedBinding || hasStartedObserved) {
+              const merged = mergeBindingAndObserved({
+                binding,
+                execution,
+                bindingPatch: hasStartedBinding ? event.binding : null,
+                observedPatch: hasStartedObserved ? event.observed : null,
+              });
+              binding = merged.binding;
+              execution = merged.execution;
+            }
+            const startedTurnId = pickNonEmptyString(
+              event.turnId,
+              hasStartedBinding ? event.binding.turnId : null,
+            );
+            if (startedTurnId) turnId = startedTurnId;
+            if (hasStartedBinding || event.sessionKey !== undefined || event.memoryKey !== undefined) {
+              const syncedKeys = applyExclusiveKeysInTx({
+                runRow,
+                event,
+                binding,
+                sessionKey,
+                memoryKey,
+                ts,
+                checkPendingThread: false,
+              });
+              sessionKey = syncedKeys.sessionKey;
+              memoryKey = syncedKeys.memoryKey;
+            }
           } else if (event.type === 'sending') {
             sendState = 'sending';
           } else if (event.type === 'reserve_keys' || event.type === 'bound') {
             if (event.type === 'bound') {
               sendState = 'bound';
-              if (isPlainObject(event.binding)) binding = { ...binding, ...event.binding };
-              if (typeof binding.threadId === 'string' && binding.threadId.trim()) {
-                delete binding.pendingThreadId;
-              }
-              if (typeof event.turnId === 'string' && event.turnId.trim()) turnId = event.turnId.trim();
+              const hasBoundBinding = isPlainObject(event.binding);
+              const merged = mergeBindingAndObserved({
+                binding,
+                execution,
+                bindingPatch: hasBoundBinding ? event.binding : null,
+                observedPatch: isPlainObject(event.observed) ? event.observed : null,
+              });
+              binding = merged.binding;
+              execution = merged.execution;
+              const boundTurnId = pickNonEmptyString(
+                event.turnId,
+                hasBoundBinding ? event.binding.turnId : null,
+              );
+              if (boundTurnId) turnId = boundTurnId;
             } else if (isPlainObject(event.binding)) {
-              binding = { ...binding, ...event.binding };
+              binding = mergePatchSkippingUndefined(binding, event.binding);
               if (
                 typeof event.binding.sessionResetReason === 'string' &&
                 event.binding.sessionResetReason.trim() &&
@@ -1167,58 +1474,17 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
             if (typeof event.inlinePeerActive === 'boolean') {
               execution = { ...execution, inlinePeerActive: event.inlinePeerActive };
             }
-            const extracted = extractExclusiveKeysFromEvent(event, runRow.adapter, binding);
-            let nextSessionKey = sessionKey;
-            if (extracted.sessionKey) {
-              if (!sessionKey) {
-                nextSessionKey = extracted.sessionKey;
-              } else if (isEquivalentSessionKey(extracted.sessionKey, sessionKey)) {
-                nextSessionKey = extracted.sessionKey.startsWith('codex-thread:')
-                  ? extracted.sessionKey
-                  : sessionKey;
-              } else if (extracted.sessionKeySource === 'explicit') {
-                // 仅显式 sessionKey 可覆写已预占的非等价键；派生键（threadId/acpSessionId/sessionId）禁止覆写
-                nextSessionKey = extracted.sessionKey;
-              }
-            }
-            const nextMemoryKey = extracted.memoryKey ?? memoryKey;
-            const extraBoundThreadKey =
-              extracted.boundThreadKey && !isEquivalentSessionKey(extracted.boundThreadKey, nextSessionKey)
-                ? extracted.boundThreadKey
-                : null;
-            const rawPendingThreadId =
-              event.type === 'reserve_keys' &&
-              runRow.adapter === 'codex-gpt' &&
-              !extracted.boundThreadKey &&
-              binding.ephemeral !== true &&
-              typeof binding.pendingThreadId === 'string' &&
-              binding.pendingThreadId.trim()
-                ? binding.pendingThreadId.trim()
-                : null;
-            const pendingThreadKey = rawPendingThreadId ? normalizeCodexThreadKey(rawPendingThreadId) : null;
-            const extraPendingThreadKey =
-              pendingThreadKey && !isEquivalentSessionKey(pendingThreadKey, nextSessionKey)
-                ? pendingThreadKey
-                : null;
-            if (nextSessionKey !== sessionKey || nextMemoryKey !== memoryKey || extraBoundThreadKey || extraPendingThreadKey) {
-              checkExclusiveKeysInTx({
-                caseId: runRow.case_id,
-                excludeRunId: runRow.id,
-                sessionKey: nextSessionKey !== sessionKey ? nextSessionKey : null,
-                memoryKey: nextMemoryKey !== memoryKey ? nextMemoryKey : null,
-              });
-              if (extraBoundThreadKey || extraPendingThreadKey) {
-                // 保留非等价预占键的同时，仍须校验实际绑定或待续的非临时线程未在其他活跃 Run/未闭委托中占位
-                checkExclusiveKeysInTx({
-                  caseId: runRow.case_id,
-                  excludeRunId: runRow.id,
-                  sessionKey: extraBoundThreadKey || extraPendingThreadKey,
-                });
-              }
-              sessionKey = nextSessionKey;
-              memoryKey = nextMemoryKey;
-            }
-            syncMemberKeysInTx(runRow.case_id, runRow.member_id, { sessionKey, memoryKey }, ts);
+            const syncedKeys = applyExclusiveKeysInTx({
+              runRow,
+              event,
+              binding,
+              sessionKey,
+              memoryKey,
+              ts,
+              checkPendingThread: event.type === 'reserve_keys',
+            });
+            sessionKey = syncedKeys.sessionKey;
+            memoryKey = syncedKeys.memoryKey;
           } else if (event.type === 'activity') {
             if (typeof event.activityText === 'string') activityText = event.activityText.slice(0, 200);
           } else if (event.type === 'stopping') {
@@ -1226,7 +1492,10 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
             if (typeof event.activityText === 'string') activityText = event.activityText.slice(0, 200);
           } else if (event.type === 'execution_observed') {
             if (isPlainObject(event.observed)) {
-              execution = { ...execution, observed: { ...(execution.observed || {}), ...event.observed } };
+              execution = {
+                ...execution,
+                observed: mergePatchSkippingUndefined(execution.observed, event.observed),
+              };
             }
           } else {
             throw new ContractError(ERROR_CODES.INVALID_INPUT, `未知 run 事件类型：${event.type}`);
@@ -1262,6 +1531,8 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
         status,
         reason = null,
         result = null,
+        bindingPatch = null,
+        observedPatch = null,
         stopEvidence = undefined,
         stopVerified = undefined,
         activityText = null,
@@ -1283,6 +1554,8 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
             status,
             reason,
             result,
+            bindingPatch,
+            observedPatch,
             stopEvidence,
             stopVerified,
             activityText,

@@ -9,12 +9,14 @@ export {
   REVIEW_OUTCOMES,
   SUGGESTED_ACTIONS,
   TURN_CONTEXT_VIAS,
+  canMemberConsumeCaseThreadId,
   compileCasePlan,
   inferExitClass,
   inferStageForExit,
   inheritTurnContext,
   mapActionErrorCodeToReason,
   normalizeTurnContext,
+  resolveCaseThreadOwnerFirstTurnMap,
 } from './protocol-plan.mjs';
 
 export {

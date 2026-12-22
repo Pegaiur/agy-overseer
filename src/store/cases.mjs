@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   buildCanonicalIntentForIdempotency,
   getCaseTemplateDefaults,
+  resolveCodexEphemeralPolicy,
   shouldDefaultCodexEphemeral,
 } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
@@ -17,6 +18,7 @@ import {
   PROTOCOL_VERSION,
   compileCasePlan,
   isValidGatherBroadcastForDelivery,
+  resolveCaseThreadOwnerFirstTurnMap,
   resolveResumePlan,
 } from '../shared/protocol.mjs';
 import { sanitizeReasonToken } from '../shared/validation.mjs';
@@ -163,49 +165,6 @@ export function createCasesDomain(ctx, postsDomain) {
 
         const caseId = `case-${ctx.idGenerator()}`;
         const defaults = getCaseTemplateDefaults(normalized.template);
-        const normalizedExplicitThreadKey = normalized.threadId
-          ? normalizeCodexThreadKey(normalized.threadId)
-          : null;
-        const isSalonBlindStart = normalized.template === 'salon' && normalized.startMode === 'blind_parallel';
-        const members = normalized.members.map((m, idx) => {
-          const pre = isPlainObject(preStartKeysByMemberId) && isPlainObject(preStartKeysByMemberId[m.id])
-            ? preStartKeysByMemberId[m.id]
-            : null;
-          const snap =
-            (isPlainObject(executionSnapshots) ? executionSnapshots[m.id] : null) ??
-            (Array.isArray(executionSnapshots) ? executionSnapshots[idx] : null) ??
-            (isPlainObject(executionSnapshots) && executionSnapshots.snapshotVersion === 1 ? executionSnapshots : null);
-          const memberAdapter = snap?.adapter ?? m.adapter ?? defaultAdapterForMember(m);
-          let nextSessionKey = m.sessionKey ?? null;
-          let nextMemoryKey = m.memoryKey ?? null;
-          if (!nextSessionKey && typeof pre?.sessionKey === 'string' && pre.sessionKey.trim()) {
-            nextSessionKey = pre.sessionKey.trim();
-          }
-          if (
-            !nextSessionKey &&
-            normalizedExplicitThreadKey &&
-            memberAdapter === 'codex-gpt' &&
-            !normalized.independentReview &&
-            !isSalonBlindStart
-          ) {
-            nextSessionKey = normalizedExplicitThreadKey;
-          }
-          if (nextSessionKey && normalized.threadId && nextSessionKey === normalized.threadId) {
-            nextSessionKey = normalizedExplicitThreadKey;
-          } else if (nextSessionKey) {
-            nextSessionKey = normalizeMemberSessionKey(nextSessionKey, memberAdapter);
-          }
-          if (!nextMemoryKey && typeof pre?.memoryKey === 'string' && pre.memoryKey.trim()) {
-            nextMemoryKey = pre.memoryKey.trim();
-          }
-          if (nextSessionKey === (m.sessionKey ?? null) && nextMemoryKey === (m.memoryKey ?? null)) return m;
-          return {
-            ...m,
-            ...(nextSessionKey ? { sessionKey: nextSessionKey } : {}),
-            ...(nextMemoryKey ? { memoryKey: nextMemoryKey } : {}),
-          };
-        });
-
         const wsSrc = isPlainObject(workspace) ? workspace : (isPlainObject(project?.workspace) ? project.workspace : null);
         const probedWsMeta = normalizeWorkspaceMeta(
           (typeof wsSrc?.checkoutRoot === 'string' && wsSrc.checkoutRoot.trim()) ||
@@ -245,7 +204,67 @@ export function createCasesDomain(ctx, postsDomain) {
           ...(normalized.imagePaths ? { imagePaths: normalized.imagePaths } : {}),
         };
 
-        compileCasePlan({ template: normalized.template, members, config }, { strict: true });
+        const casePlan = compileCasePlan(
+          { template: normalized.template, members: normalized.members, config },
+          { strict: true },
+        );
+
+        // 复用共享单一真相源推导首轮允许继承 config.threadId 的归属成员上下文
+        const firstTurnContextByMemberId = resolveCaseThreadOwnerFirstTurnMap(casePlan);
+
+        const normalizedExplicitThreadKey = normalized.threadId
+          ? normalizeCodexThreadKey(normalized.threadId)
+          : null;
+        const memberAdapterById = new Map();
+        const ownerDerivedThreadKeyByMemberId = new Map();
+        const members = normalized.members.map((m, idx) => {
+          const pre = isPlainObject(preStartKeysByMemberId) && isPlainObject(preStartKeysByMemberId[m.id])
+            ? preStartKeysByMemberId[m.id]
+            : null;
+          const snap =
+            (isPlainObject(executionSnapshots) ? executionSnapshots[m.id] : null) ??
+            (Array.isArray(executionSnapshots) ? executionSnapshots[idx] : null) ??
+            (isPlainObject(executionSnapshots) && executionSnapshots.snapshotVersion === 1 ? executionSnapshots : null);
+          const memberAdapter = snap?.adapter ?? m.adapter ?? defaultAdapterForMember(m);
+          memberAdapterById.set(m.id, memberAdapter);
+          let nextSessionKey = m.sessionKey ?? null;
+          let nextMemoryKey = m.memoryKey ?? null;
+          if (!nextSessionKey && typeof pre?.sessionKey === 'string' && pre.sessionKey.trim()) {
+            nextSessionKey = pre.sessionKey.trim();
+          }
+          if (normalizedExplicitThreadKey && memberAdapter === 'codex-gpt') {
+            const firstTurnCtx = firstTurnContextByMemberId.get(m.id);
+            if (firstTurnCtx) {
+              const policy = resolveCodexEphemeralPolicy({
+                template: normalized.template,
+                caseConfig: config,
+                adapter: memberAdapter,
+                runInput: firstTurnCtx.runInput,
+                triggerPost: firstTurnCtx.triggerPost,
+              });
+              if (!policy.isolated && !policy.ephemeral && !policy.suppressCaseThreadId) {
+                ownerDerivedThreadKeyByMemberId.set(m.id, normalizedExplicitThreadKey);
+                if (!nextSessionKey && initialRuns === undefined) {
+                  nextSessionKey = normalizedExplicitThreadKey;
+                }
+              }
+            }
+          }
+          if (nextSessionKey && normalized.threadId && nextSessionKey === normalized.threadId) {
+            nextSessionKey = normalizedExplicitThreadKey;
+          } else if (nextSessionKey) {
+            nextSessionKey = normalizeMemberSessionKey(nextSessionKey, memberAdapter);
+          }
+          if (!nextMemoryKey && typeof pre?.memoryKey === 'string' && pre.memoryKey.trim()) {
+            nextMemoryKey = pre.memoryKey.trim();
+          }
+          if (nextSessionKey === (m.sessionKey ?? null) && nextMemoryKey === (m.memoryKey ?? null)) return m;
+          return {
+            ...m,
+            ...(nextSessionKey ? { sessionKey: nextSessionKey } : {}),
+            ...(nextMemoryKey ? { memoryKey: nextMemoryKey } : {}),
+          };
+        });
 
         let runSpecs = [];
         if (initialRuns !== undefined) {
@@ -256,6 +275,7 @@ export function createCasesDomain(ctx, postsDomain) {
             (isPlainObject(executionSnapshots) ? executionSnapshots[m.id] : null) ??
             (Array.isArray(executionSnapshots) ? executionSnapshots[0] : null) ??
             (isPlainObject(executionSnapshots) && executionSnapshots.snapshotVersion === 1 ? executionSnapshots : null);
+          const singleAdapter = snap?.adapter ?? m.adapter ?? defaultAdapterForMember(m);
           const mainCheckoutRoot = project?.root ?? normalized.projectPath ?? null;
           const mainCheckoutFolded = mainCheckoutRoot ? normalizeLexicalCheckout(mainCheckoutRoot).foldedRoot : null;
           const wsCheckoutFolded =
@@ -288,7 +308,7 @@ export function createCasesDomain(ctx, postsDomain) {
               memberId: m.id,
               purpose: m.purpose,
               access: m.access,
-              adapter: snap?.adapter ?? m.adapter ?? defaultAdapterForMember(m),
+              adapter: singleAdapter,
               workspace: singleWs,
               workspaceId: normalized.workspace.mode === 'reuse' ? normalized.workspace.workspaceId : null,
               deferWorkspaceLock,
@@ -320,22 +340,38 @@ export function createCasesDomain(ctx, postsDomain) {
             if (typeof s.memoryKey === 'string' && s.memoryKey.trim()) entry.memoryKeys.add(s.memoryKey.trim());
           } else entry.inheritMem = true;
         }
-        const startSessionKeys = new Set();
-        const startMemoryKeys = new Set();
+        const startSessionEntries = [];
+        const startMemoryOwner = new Map();
+        const assertUniqueStartSessionKey = (memberId, rawKey, adapterForNorm) => {
+          const norm = normalizeMemberSessionKey(rawKey, adapterForNorm);
+          if (!norm) return;
+          if (startSessionEntries.some((e) => e.memberId !== memberId && isEquivalentSessionKey(e.key, norm))) {
+            throw new ContractError(ERROR_CODES.BUSY, `同委托成员存在重复 session_key：${norm}`, { reason: 'session_key_busy' });
+          }
+          if (!startSessionEntries.some((e) => e.memberId === memberId && isEquivalentSessionKey(e.key, norm))) {
+            startSessionEntries.push({ memberId, key: norm });
+          }
+        };
+        const assertUniqueStartMemoryKey = (memberId, rawKey) => {
+          if (typeof rawKey !== 'string' || !rawKey.trim()) return;
+          const norm = rawKey.trim();
+          const existingOwner = startMemoryOwner.get(norm);
+          if (existingOwner && existingOwner !== memberId) {
+            throw new ContractError(ERROR_CODES.BUSY, `同委托成员存在重复 memory_key：${norm}`, { reason: 'memory_key_busy' });
+          }
+          startMemoryOwner.set(norm, memberId);
+        };
         for (const m of members) {
-          if (m.sessionKey) {
-            if (startSessionKeys.has(m.sessionKey)) {
-              throw new ContractError(ERROR_CODES.BUSY, `同委托成员存在重复 session_key：${m.sessionKey}`, { reason: 'session_key_busy' });
-            }
-            startSessionKeys.add(m.sessionKey);
-          }
-          if (m.memoryKey) {
-            if (startMemoryKeys.has(m.memoryKey)) {
-              throw new ContractError(ERROR_CODES.BUSY, `同委托成员存在重复 memory_key：${m.memoryKey}`, { reason: 'memory_key_busy' });
-            }
-            startMemoryKeys.add(m.memoryKey);
-          }
+          const memberAdapter = memberAdapterById.get(m.id) ?? m.adapter ?? defaultAdapterForMember(m);
           const covered = specKeysByMember.get(m.id);
+          if (m.sessionKey) assertUniqueStartSessionKey(m.id, m.sessionKey, memberAdapter);
+          const ownerThreadKey = ownerDerivedThreadKeyByMemberId.get(m.id);
+          if (ownerThreadKey) assertUniqueStartSessionKey(m.id, ownerThreadKey, memberAdapter);
+          if (covered) {
+            for (const sk of covered.sessionKeys) assertUniqueStartSessionKey(m.id, sk, memberAdapter);
+            for (const mk of covered.memoryKeys) assertUniqueStartMemoryKey(m.id, mk);
+          }
+          if (m.memoryKey) assertUniqueStartMemoryKey(m.id, m.memoryKey);
           const needCheckSess = Boolean(
             m.sessionKey &&
             !(covered && (covered.inheritSess || covered.sessionKeys.some((k) => isEquivalentSessionKey(k, m.sessionKey)))),

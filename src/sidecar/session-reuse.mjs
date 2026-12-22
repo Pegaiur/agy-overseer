@@ -8,7 +8,13 @@ import {
 
 export { resolveRunStageAndVia };
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isActiveRunStatus, isPlainObject, normalizeCodexThreadKey, pickNonEmptyString } from '../shared/primitives.mjs';
+import {
+  isActiveRunStatus,
+  isPlainObject,
+  isUnresolvedUnknownRun,
+  normalizeCodexThreadKey,
+  pickNonEmptyString,
+} from '../shared/primitives.mjs';
 import { normalizeLocalWinPathLexical, realpathSafe } from '../platform/fs-security.mjs';
 
 export const AGY_DIR_LOCK_PREFIX = 'agy-dir:';
@@ -409,6 +415,9 @@ export function resolveMemberSessionPlan({
         : effectiveAdapter === 'codex-gpt' && !elig.isBlindIsolated
           ? normalizeCodexMemberSessionKey(explicitStartKey)
           : null;
+    // codex-gpt 持久单发（ephemeral: false 或传 threadId）仅关闭跨轮自动复用，绝非临时线程，严禁标为 sessionMode:'ephemeral'
+    const isSinglePersistentCodex =
+      effectiveAdapter === 'codex-gpt' && elig.reason === 'single_ephemeral';
     return {
       mode: 'ephemeral',
       reason: elig.reason,
@@ -423,9 +432,11 @@ export function resolveMemberSessionPlan({
       resetStaleDir: false,
       // 临时资格与显式锁键保护解耦：非盲 single / ask_reply 等仍须透传原始 start 显式 sessionKey 供跨案互斥
       sessionKey: ephemeralSessionKey,
-      sessionMeta: effectiveAdapter === 'agy-acp' || effectiveAdapter === 'codex-gpt'
-        ? { sessionMode: 'ephemeral' }
-        : null,
+      sessionMeta: isSinglePersistentCodex
+        ? null
+        : (effectiveAdapter === 'agy-acp' || effectiveAdapter === 'codex-gpt'
+            ? { sessionMode: 'ephemeral' }
+            : null),
     };
   }
 
@@ -459,7 +470,7 @@ export function resolveMemberSessionPlan({
     const priorRuns = listMemberPersistentRuns(caseRecord, member.id, null, { excludeRunId });
 
     const blockingRuns = priorRuns.filter(
-      (r) => isActiveRunStatus(r.status) || (r.status === 'unknown' && r.releasedAt === null),
+      (r) => isActiveRunStatus(r.status) || isUnresolvedUnknownRun(r),
     );
     if (blockingRuns.length > 0) {
       throw new ContractError(
@@ -793,7 +804,7 @@ export function canSafelyCleanupMemberSessionDir({
   for (const r of runs) {
     if (!r || r.memberId !== memberId || r.id === excludeRunId) continue;
     if (isActiveRunStatus(r.status)) return false;
-    if (r.status === 'unknown' && r.releasedAt === null) return false;
+    if (isUnresolvedUnknownRun(r)) return false;
     if (activeHandleRunIds && typeof activeHandleRunIds.has === 'function' && activeHandleRunIds.has(r.id)) {
       return false;
     }

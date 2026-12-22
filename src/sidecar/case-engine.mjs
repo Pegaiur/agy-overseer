@@ -2,13 +2,17 @@
 // 管理独立每 Run 串行生命周期队列 runQueues（轮内 ask_peer 绝不占用该队列）、
 // 活跃句柄表、父子停止联动 stopCase/stopRun、startCase / controlCase / handlePeerAsk / recover / disposeAll。
 import crypto from 'node:crypto';
-import { buildCanonicalIntentForIdempotency, shouldDefaultCodexEphemeral } from '../shared/case.mjs';
+import {
+  buildCanonicalIntentForIdempotency,
+  shouldDefaultCodexEphemeral,
+} from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
   isActiveRunStatus,
   isEquivalentSessionKey,
   isProtocolStage,
   isTerminalRunStatus,
+  isUnresolvedUnknownRun,
   raceWithTimeout,
   redactSensitiveText,
 } from '../shared/primitives.mjs';
@@ -242,7 +246,7 @@ export function createCaseEngine({
           return { action: 'stopping_pending_handover', status: cur.status, reason: cur.reason ?? null };
         }
         stoppingRunIds.delete(runId);
-        return { action: 'already_terminal', status: cur.status, reason: cur.reason ?? null };
+        return { action: 'already_terminal', status: cur.status, reason: cur.reason ?? null, run: cur };
       }
 
       const driver = driverRegistry.get(cur.adapter);
@@ -290,7 +294,7 @@ export function createCaseEngine({
     };
 
     const isConfirmedStopped = (runRec) =>
-      Boolean(runRec && isTerminalRunStatus(runRec.status) && runRec.status !== 'unknown');
+      Boolean(runRec && isTerminalRunStatus(runRec.status) && !isUnresolvedUnknownRun(runRec));
 
     if (stopDecision.action === 'already_stopping') {
       await awaitBriefSettle();
@@ -311,7 +315,7 @@ export function createCaseEngine({
       await awaitBriefSettle();
       const stillPending = pendingHandoverRunIds.has(runId);
       const postRun = store.getRun(runId, { viewer: 'internal_gather' });
-      if ((stillPending || postRun?.status === 'unknown') && !unresolvedRunIds.includes(runId)) {
+      if ((stillPending || isUnresolvedUnknownRun(postRun)) && !unresolvedRunIds.includes(runId)) {
         unresolvedRunIds.push(runId);
       }
       return {
@@ -325,7 +329,7 @@ export function createCaseEngine({
     }
 
     if (stopDecision.action === 'already_terminal') {
-      if (stopDecision.status === 'unknown' && !unresolvedRunIds.includes(runId)) {
+      if (isUnresolvedUnknownRun(stopDecision.run) && !unresolvedRunIds.includes(runId)) {
         unresolvedRunIds.push(runId);
       }
       return {
@@ -1214,6 +1218,7 @@ export function createCaseEngine({
             caseRecord: {
               id: null,
               template: normalized.template,
+              members: normalized.members,
               projectId: project?.projectId ?? normalized.projectId ?? null,
               projectRoot: project?.root ?? normalized.projectPath ?? null,
               config: draftCodexConfig,
@@ -1238,6 +1243,7 @@ export function createCaseEngine({
         const draftCaseRecord = {
           id: null,
           template: normalized.template,
+          members: normalized.members,
           projectId: project?.projectId ?? normalized.projectId ?? null,
           projectRoot: project?.root ?? normalized.projectPath ?? null,
           config: draftCodexConfig,
@@ -1529,7 +1535,7 @@ export function createCaseEngine({
       const unresolvedRunIds = [];
       // 既有的未核实 unknown（尚未显式 release）亦须诚实计入 unresolvedRunIds
       for (const r of allRuns) {
-        if (r.status === 'unknown' && r.releasedAt === null && !unresolvedRunIds.includes(r.id)) {
+        if (isUnresolvedUnknownRun(r) && !unresolvedRunIds.includes(r.id)) {
           unresolvedRunIds.push(r.id);
         }
       }

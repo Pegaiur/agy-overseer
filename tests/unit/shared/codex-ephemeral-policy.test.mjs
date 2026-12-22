@@ -9,6 +9,7 @@ import {
   resolveCodexEphemeralPolicy,
   shouldDefaultCodexEphemeral,
 } from '../../../src/shared/case.mjs';
+import { isEphemeralRun } from '../../../src/shared/contract.mjs';
 
 test('resolveCodexEphemeralPolicy：强制隔离轮、默认临时、显式三态、旧案兼容、salon/作者与非 codex-gpt 矩阵', () => {
   const cases = [
@@ -224,4 +225,23 @@ test('shouldDefaultCodexEphemeral 建案判定与三态 ephemeral 规范意图�
   assert.notEqual(iOmit.canonical, iFalse.canonical);
   assert.notEqual(iFalse.canonical, iTrue.canonical);
   assert.notEqual(iOmit.canonical, iTrue.canonical);
+});
+
+test('isEphemeralRun 精确三态判定：覆盖 binding.sessionMode=ephemeral 与 binding.ephemeral=false 持久降级', () => {
+  assert.equal(isEphemeralRun({ adapter: 'codex-gpt', binding: { sessionMode: 'ephemeral' } }), true);
+  assert.equal(isEphemeralRun({ adapter: 'codex-gpt', binding: { ephemeral: true } }), true);
+  assert.equal(isEphemeralRun({ adapter: 'codex-gpt', input: { ephemeral: true }, binding: {} }), true);
+  assert.equal(isEphemeralRun({ adapter: 'codex-gpt', ephemeral: true }), true);
+  assert.equal(
+    isEphemeralRun({
+      adapter: 'codex-gpt',
+      ephemeral: true,
+      input: { ephemeral: true },
+      binding: { ephemeral: false, sessionMode: 'ephemeral', threadId: 'thr-persisted' },
+    }),
+    false,
+    'binding.ephemeral === false 必须优先判为持久（覆盖 input/sessionMode/顶层标记）',
+  );
+  assert.equal(isEphemeralRun({ adapter: 'codex-gpt', binding: { threadId: 'thr-1' } }), false);
+  assert.equal(isEphemeralRun({ adapter: 'agy-acp', binding: { sessionMode: 'ephemeral', ephemeral: true } }), false);
 });

@@ -96,6 +96,20 @@ async function readBoundedImageFile(candidatePath, label) {
 }
 
 /**
+ * 统一归一化运行规格中的图片附件列表：
+ * 兼容直接单测传入的 spec.images（对象或字符串数组）与 v4 载荷的 spec.input.imagePaths（字符串路径数组）。
+ */
+export function resolveSpecImages(spec) {
+  const raw =
+    Array.isArray(spec?.images) && spec.images.length > 0
+      ? spec.images
+      : (Array.isArray(spec?.input?.imagePaths) && spec.input.imagePaths.length > 0
+          ? spec.input.imagePaths
+          : []);
+  return raw.map((item) => (typeof item === 'string' ? { path: item } : item));
+}
+
+/**
  * 校验并读取图片附件：支持绝对路径与相对 cwd（移除 rootDir 越界与 rejectHardLinks 拦截）；
  * 保留 1–4 张、单张 ≤5 MiB、合计 ≤12 MiB 与 PNG/JPEG 魔数校验。
  */
