@@ -678,3 +678,53 @@ test('parseExecutionSnapshot：mode/access 可选、requested/observed 披露与
   assert.equal(legacySnap.mode, 'auto');
   assert.equal(legacySnap.access, 'workspace-write');
 });
+
+test('currentBinding 透传 sessionMeta 并严格过滤全部保留键', async () => {
+  const rec = createAcpRecorder();
+  const adapter = createCodexGpt({
+    resolveExe: async () => 'fake-codex.exe',
+    connect: () => createCodexRpcMock({
+      initialize: {},
+      'thread/start': { thread: { id: 'thr-meta-1', model: 'gpt-5.4', reasoningEffort: 'high' } },
+      'turn/start': completeTurnDelayed('turn-meta-1'),
+      'thread/read': { thread: { id: 'thr-meta-1', status: 'idle', turns: [{ id: 'turn-meta-1', status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text: 'ok' }] }] } },
+    }),
+  });
+  const out = await adapter.start({
+    runId: 'run-meta-1',
+    project: { projectId: 'dev', root: 'W:\\dev' },
+    input: { purpose: 'research', title: 'meta 透传', prompt: 'hi' },
+    sessionMeta: {
+      sessionMode: 'persistent',
+      sessionFingerprint: { adapter: 'codex-gpt', model: 'gpt-5.4' },
+      resumedFromRunId: 'run-prev-0',
+      contextMode: 'delta',
+      deliveredReplyPostIds: [11, 12],
+      sessionResetReason: 'fingerprint_changed',
+      sessionKey: 'spoof-key',
+      threadId: 'spoof-thr',
+      turnId: 'spoof-turn',
+      ephemeral: true,
+      requested: { model: 'spoof' },
+      observed: { model: 'spoof' },
+      model: 'spoof-model',
+      reasoningEffort: 'low',
+      desktopProjectId: 'spoof-proj',
+    },
+  }, rec.ctx).done;
+  assert.equal(out.status, 'completed');
+  assert.equal(out.binding.sessionMode, 'persistent');
+  assert.equal(out.binding.resumedFromRunId, 'run-prev-0');
+  assert.equal(out.binding.contextMode, 'delta');
+  assert.deepEqual(out.binding.deliveredReplyPostIds, [11, 12]);
+  assert.equal(out.binding.sessionResetReason, 'fingerprint_changed');
+  assert.equal(out.binding.threadId, 'thr-meta-1');
+  assert.equal(out.binding.turnId, 'turn-meta-1');
+  assert.equal(out.binding.model, 'gpt-5.4');
+  assert.equal(out.binding.reasoningEffort, 'high');
+  assert.equal(out.binding.ephemeral, undefined);
+  assert.equal(out.binding.sessionKey, undefined);
+  assert.equal(out.binding.desktopProjectId, undefined);
+  assert.deepEqual(out.binding.requested, { model: null, effort: null });
+  assert.equal(out.binding.observed.model, 'gpt-5.4');
+});

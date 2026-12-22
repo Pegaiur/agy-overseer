@@ -1,7 +1,7 @@
 // v4 跨轮次 ACP 会话复用、兼容指纹、稳定名册槽位与安全目录清理门禁（Sidecar 层纯模块）：
 // 仅依赖 shared/* 与 platform/fs-security.mjs，零 adapters/store/mcp/ui 导入，零磁盘写副作用。
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isActiveRunStatus, isPlainObject, pickNonEmptyString } from '../shared/primitives.mjs';
+import { isActiveRunStatus, isPlainObject, normalizeCodexThreadKey, pickNonEmptyString } from '../shared/primitives.mjs';
 import { normalizeLocalWinPathLexical, realpathSafe } from '../platform/fs-security.mjs';
 
 export const AGY_DIR_LOCK_PREFIX = 'agy-dir:';
@@ -33,6 +33,15 @@ export function resolveMemberSlot(caseRecord, memberId) {
   const idx = members.findIndex((m) => m && m.id === memberId);
   if (idx < 0) return null;
   return `m${idx + 1}`;
+}
+
+/**
+ * 归一化 codex-gpt 成员会话键：裸线程 ID 统一补齐 codex-thread: 前缀，带前缀显式键保持原样。
+ */
+export function normalizeCodexMemberSessionKey(rawKey) {
+  const trimmed = pickNonEmptyString(rawKey);
+  if (!trimmed) return null;
+  return !trimmed.includes(':') ? normalizeCodexThreadKey(trimmed) : trimmed;
 }
 
 /**
@@ -136,30 +145,29 @@ export function classifySessionEligibility({
   worktreeManager = null,
 } = {}) {
   const effectiveAdapter = pickNonEmptyString(adapter, run?.adapter, member?.adapter);
-  if (effectiveAdapter !== 'agy-acp') {
+  const isCodex = effectiveAdapter === 'codex-gpt';
+  if (effectiveAdapter !== 'agy-acp' && !isCodex) {
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, reason: 'adapter_not_enabled' };
   }
   if (
-    typeof worktreeManager?.ensureMemberSessionDir !== 'function' ||
-    typeof worktreeManager?.getExpectedMemberSessionDir !== 'function'
+    !isCodex &&
+    (typeof worktreeManager?.ensureMemberSessionDir !== 'function' ||
+      typeof worktreeManager?.getExpectedMemberSessionDir !== 'function')
   ) {
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, reason: 'no_session_dir_manager' };
   }
 
   const { stage, via, phase } = resolveRunStageAndVia(caseRecord, run, triggerPost);
   const template = caseRecord?.template ?? null;
+  const isCodexEphemeral =
+    isCodex && (caseRecord?.config?.ephemeral === true || run?.input?.ephemeral === true);
 
   // 1. 临时答疑轮（inline / end_turn）：绝不复用或污染被问者主会话
   if (via === 'ask_reply' || phase === 'ask_reply' || triggerPost?.kind === 'ask') {
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isAskReply: true, stage, via, reason: 'ask_reply_isolated' };
   }
 
-  // 2. single 模板默认 ephemeral（maxRuns=1 占比极高，免目录维护成本）
-  if (template === 'single' || stage === 'single') {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'single_ephemeral' };
-  }
-
-  // 3. 盲审与盲写隔离边界
+  // 2. 盲审与盲写隔离边界（优先于 ephemeral，保证 isBlindIsolated 不被掩盖）
   const isBlindTrigger = triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true;
   if (isBlindTrigger || stage === 'review' || stage === 'salon_blind') {
     if (
@@ -168,7 +176,10 @@ export function classifySessionEligibility({
       triggerPost?.payload?.explicitReviewRetry !== true &&
       run?.input?.explicitReviewRetry !== true
     ) {
-      // salon_blind 首轮独立空目录 seed：严禁 resume，仅在成员无旧持久会话时建立种子目录
+      if (isCodexEphemeral) {
+        return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
+      }
+      // salon_blind 首轮独立 seed：严禁 resume，仅在成员无旧持久会话时建立种子
       return {
         eligible: true,
         allowResume: false,
@@ -182,12 +193,22 @@ export function classifySessionEligibility({
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isBlindIsolated: true, stage, via, reason: 'blind_review_isolated' };
   }
 
-  // 4. 独立盲咨（consult + independentReview=true）全程隔离
+  // 3. 独立盲咨（consult + independentReview=true）全程隔离
   if (template === 'consult' && caseRecord?.config?.independentReview === true) {
     return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isBlindIsolated: true, stage, via, reason: 'blind_consult_isolated' };
   }
 
-  // 5. 允许持久化的多轮主路径（review_loop 作者、公开 salon_turn、非盲 consult、ask_return、handover）
+  // 4. codex-gpt 显式临时模式禁用跨轮复用
+  if (isCodexEphemeral) {
+    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
+  }
+
+  // 5. single 模板默认 ephemeral（maxRuns=1 占比极高，免目录维护成本）
+  if (template === 'single' || stage === 'single') {
+    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'single_ephemeral' };
+  }
+
+  // 6. 允许持久化的多轮主路径（review_loop 作者、公开 salon_turn、非盲 consult、ask_return、handover）
   if (via === 'ask_return' || via === 'handover') {
     return { eligible: true, allowResume: true, allowSeed: true, isBlindSeed: false, stage, via, reason: `${via}_eligible` };
   }
@@ -253,6 +274,13 @@ function isPersistentMemberRun(run, dirLockKey) {
   if (!run || typeof run !== 'object') return false;
   if (run.input?.phase === 'ask_reply' || run.input?.turnContext?.via === 'ask_reply') return false;
   if (run.binding?.sessionMode === 'ephemeral') return false;
+  if (run.adapter === 'codex-gpt') {
+    if (run.binding?.ephemeral === true || run.input?.ephemeral === true) return false;
+    if (run.binding?.sessionMode === 'persistent') return true;
+    if (pickNonEmptyString(run.binding?.threadId)) return true;
+    if (pickNonEmptyString(run.binding?.pendingThreadId)) return true;
+    return false;
+  }
   if (run.binding?.sessionMode === 'persistent') return true;
   if (pickNonEmptyString(run.binding?.sessionDir)) return true;
   if (dirLockKey && run.sessionKey === dirLockKey) return true;
@@ -269,6 +297,101 @@ function listMemberPersistentRuns(caseRecord, memberId, dirLockKey, { excludeRun
       if (ca !== cb) return ca - cb;
       return String(a.id || '').localeCompare(String(b.id || ''));
     });
+}
+
+/**
+ * 由 codex-gpt sessionPlan 构造启动前待持久化的绑定元数据（不含保留键 threadId/turnId/sessionKey）。
+ */
+export function buildCodexPendingBinding(sessionPlan) {
+  if (!sessionPlan || (sessionPlan.mode !== 'seed' && sessionPlan.mode !== 'resume')) {
+    return null;
+  }
+  return {
+    sessionMode: 'persistent',
+    ...(sessionPlan.mode === 'resume' && sessionPlan.resumeSessionId
+      ? { pendingThreadId: sessionPlan.resumeSessionId }
+      : {}),
+    ...(sessionPlan.sessionMeta?.sessionResetReason
+      ? { sessionResetReason: sessionPlan.sessionMeta.sessionResetReason }
+      : {}),
+    ...(sessionPlan.sessionMeta?.resumedFromRunId
+      ? { resumedFromRunId: sessionPlan.sessionMeta.resumedFromRunId }
+      : {}),
+    ...(sessionPlan.sessionMeta?.sessionFingerprint
+      ? { sessionFingerprint: sessionPlan.sessionMeta.sessionFingerprint }
+      : {}),
+  };
+}
+
+/**
+ * 推导 codex-gpt 预留阶段的实际目标线程与初始绑定元数据（纯计算，不依赖广播已落账与最终 workspaceDir）。
+ * - 无历史持久运行：handled=false，调用方沿用首次运行的 config.threadId 语义。
+ * - 存在历史持久运行：严格以最新 lastRun 决定待续目标线程或冷启重置，绝不回退已被隔离/过期的 config.threadId。
+ */
+export function resolveCodexReserveTarget({
+  caseRecord,
+  member,
+  run = null,
+  triggerPost = null,
+  adapter = null,
+  excludeRunId = run?.id ?? null,
+} = {}) {
+  const effectiveAdapter = pickNonEmptyString(adapter, run?.adapter, member?.adapter);
+  if (effectiveAdapter !== 'codex-gpt') {
+    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+  }
+  const elig = classifySessionEligibility({
+    caseRecord,
+    member,
+    run,
+    triggerPost,
+    adapter: effectiveAdapter,
+  });
+  if (!elig.eligible || elig.isBlindSeed) {
+    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+  }
+  const priorRuns = listMemberPersistentRuns(caseRecord, member?.id, null, { excludeRunId });
+  if (priorRuns.length === 0) {
+    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+  }
+  const lastRun = priorRuns[priorRuns.length - 1];
+  const requestedRunThreadId = pickNonEmptyString(run?.input?.threadId);
+  const anchorThreadId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.threadId) : null;
+  const anchorTurnId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.turnId, lastRun.turnId) : null;
+
+  let resetReason = null;
+  if (!elig.allowResume) {
+    resetReason = 'stage_requires_fresh_seed';
+  } else if (lastRun.status !== 'completed' || lastRun.releasedAt === null) {
+    resetReason = lastRun.reason === 'resume_failed' ? 'prior_resume_failed' : `prior_${lastRun.status}`;
+  } else if (!anchorThreadId) {
+    resetReason = 'prior_missing_thread_id';
+  } else if (!anchorTurnId) {
+    resetReason = 'prior_missing_turn_id';
+  } else if (requestedRunThreadId && requestedRunThreadId !== anchorThreadId) {
+    resetReason = 'explicit_thread_override';
+  }
+
+  if (!resetReason) {
+    return {
+      handled: true,
+      pendingThreadId: anchorThreadId,
+      sessionResetReason: null,
+      binding: {
+        sessionMode: 'persistent',
+        pendingThreadId: anchorThreadId,
+      },
+    };
+  }
+  return {
+    handled: true,
+    pendingThreadId: null,
+    sessionResetReason: resetReason,
+    binding: {
+      sessionMode: 'persistent',
+      sessionResetReason: resetReason,
+    },
+  };
 }
 
 /**
@@ -297,6 +420,12 @@ export function resolveMemberSessionPlan({
   const explicitStartKey = resolveExplicitStartMemberSessionKey(caseRecord, member?.id, { store, member });
 
   if (!elig.eligible) {
+    const ephemeralSessionKey =
+      effectiveAdapter === 'agy-acp' && !elig.isBlindIsolated
+        ? explicitStartKey
+        : effectiveAdapter === 'codex-gpt' && !elig.isBlindIsolated
+          ? normalizeCodexMemberSessionKey(explicitStartKey)
+          : null;
     return {
       mode: 'ephemeral',
       reason: elig.reason,
@@ -304,13 +433,176 @@ export function resolveMemberSessionPlan({
       sessionDir: null,
       staleSessionDir: null,
       resumeSessionId: null,
+      expectedLastTurnId: null,
       resumedFromRunId: null,
       keepSessionDir: false,
       requireExistingSessionDir: false,
       resetStaleDir: false,
-      // 临时目录资格与显式锁键保护解耦：非盲 single / ask_reply 等仍须透传原始 start 显式 sessionKey 供驱动与 acpSessionId 成对回显
-      sessionKey: effectiveAdapter === 'agy-acp' && !elig.isBlindIsolated ? explicitStartKey : null,
-      sessionMeta: effectiveAdapter === 'agy-acp' ? { sessionMode: 'ephemeral' } : null,
+      // 临时资格与显式锁键保护解耦：非盲 single / ask_reply 等仍须透传原始 start 显式 sessionKey 供跨案互斥
+      sessionKey: ephemeralSessionKey,
+      sessionMeta: effectiveAdapter === 'agy-acp' || effectiveAdapter === 'codex-gpt'
+        ? { sessionMode: 'ephemeral' }
+        : null,
+    };
+  }
+
+  // codex-gpt 轻量跨轮 thread/resume 规划（无磁盘会话目录，不合成 agy-dir: 键）
+  if (effectiveAdapter === 'codex-gpt') {
+    const explicitCodexLockKey = normalizeCodexMemberSessionKey(explicitStartKey);
+    if (!pickNonEmptyString(caseRecord?.id)) {
+      return {
+        mode: 'ephemeral',
+        reason: 'case_id_missing',
+        slot: null,
+        sessionDir: null,
+        staleSessionDir: null,
+        resumeSessionId: null,
+        expectedLastTurnId: null,
+        resumedFromRunId: null,
+        keepSessionDir: false,
+        requireExistingSessionDir: false,
+        resetStaleDir: false,
+        sessionKey: explicitCodexLockKey,
+        sessionMeta: { sessionMode: 'ephemeral' },
+      };
+    }
+
+    const fingerprint = buildSessionFingerprint({
+      adapter: effectiveAdapter,
+      execution,
+      access: run?.access ?? member?.access,
+      workspaceDir,
+    });
+    const priorRuns = listMemberPersistentRuns(caseRecord, member.id, null, { excludeRunId });
+
+    const blockingRuns = priorRuns.filter(
+      (r) => isActiveRunStatus(r.status) || (r.status === 'unknown' && r.releasedAt === null),
+    );
+    if (blockingRuns.length > 0) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `成员 ${member.id} 的持久会话仍被未停稳或未释放运行占用（${blockingRuns.map((r) => r.id).join(', ')}）。`,
+        {
+          reason: 'session_unreleased',
+          conflictingRunIds: blockingRuns.map((r) => r.id),
+        },
+      );
+    }
+
+    if (elig.isBlindSeed && priorRuns.length > 0) {
+      return {
+        mode: 'ephemeral',
+        reason: 'salon_blind_prior_exists',
+        slot: null,
+        sessionDir: null,
+        staleSessionDir: null,
+        resumeSessionId: null,
+        expectedLastTurnId: null,
+        resumedFromRunId: null,
+        keepSessionDir: false,
+        requireExistingSessionDir: false,
+        resetStaleDir: false,
+        sessionKey: null,
+        sessionMeta: { sessionMode: 'ephemeral' },
+      };
+    }
+
+    if (priorRuns.length === 0) {
+      return {
+        mode: 'seed',
+        reason: elig.reason,
+        slot: null,
+        sessionDir: null,
+        staleSessionDir: null,
+        resumeSessionId: null,
+        expectedLastTurnId: null,
+        resumedFromRunId: null,
+        keepSessionDir: false,
+        requireExistingSessionDir: false,
+        resetStaleDir: false,
+        sessionKey: explicitCodexLockKey,
+        sessionMeta: {
+          sessionMode: 'persistent',
+          sessionFingerprint: fingerprint,
+          contextMode: 'full',
+        },
+      };
+    }
+
+    const lastRun = priorRuns[priorRuns.length - 1];
+    const requestedRunThreadId = pickNonEmptyString(run?.input?.threadId);
+    const anchorThreadId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.threadId) : null;
+    const anchorTurnId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.turnId, lastRun.turnId) : null;
+    let resetReason = null;
+
+    if (!elig.allowResume) {
+      resetReason = 'stage_requires_fresh_seed';
+    } else if (lastRun.status !== 'completed' || lastRun.releasedAt === null) {
+      resetReason = lastRun.reason === 'resume_failed' ? 'prior_resume_failed' : `prior_${lastRun.status}`;
+    } else if (!anchorThreadId) {
+      resetReason = 'prior_missing_thread_id';
+    } else if (!anchorTurnId) {
+      resetReason = 'prior_missing_turn_id';
+    } else if (requestedRunThreadId && requestedRunThreadId !== anchorThreadId) {
+      resetReason = 'explicit_thread_override';
+    } else if (!areSessionFingerprintsEqual(lastRun.binding?.sessionFingerprint, fingerprint)) {
+      resetReason = 'fingerprint_changed';
+    } else {
+      const lastStage = lastRun.input?.turnContext?.stage ?? lastRun.input?.phase ?? null;
+      if (lastStage === 'salon_blind') {
+        const gatherBc =
+          lastRun.triggerPostId && typeof store?.posts?.getGatherBroadcastForSolicit === 'function'
+            ? store.posts.getGatherBroadcastForSolicit(lastRun.triggerPostId)
+            : null;
+        if (!gatherBc) {
+          resetReason = 'prior_blind_unpublished';
+        }
+      }
+    }
+
+    if (!resetReason) {
+      return {
+        mode: 'resume',
+        reason: elig.reason,
+        slot: null,
+        sessionDir: null,
+        staleSessionDir: null,
+        resumeSessionId: anchorThreadId,
+        expectedLastTurnId: anchorTurnId,
+        resumedFromRunId: lastRun.id,
+        keepSessionDir: false,
+        requireExistingSessionDir: false,
+        resetStaleDir: false,
+        sessionKey: explicitCodexLockKey || normalizeCodexThreadKey(anchorThreadId),
+        sessionMeta: {
+          sessionMode: 'persistent',
+          resumedFromRunId: lastRun.id,
+          sessionFingerprint: fingerprint,
+          contextMode: 'full',
+        },
+      };
+    }
+
+    return {
+      mode: 'seed',
+      reason: resetReason,
+      slot: null,
+      sessionDir: null,
+      staleSessionDir: null,
+      resumeSessionId: null,
+      expectedLastTurnId: null,
+      resumedFromRunId: null,
+      keepSessionDir: false,
+      requireExistingSessionDir: false,
+      resetStaleDir: false,
+      sessionResetReason: resetReason,
+      sessionKey: explicitCodexLockKey,
+      sessionMeta: {
+        sessionMode: 'persistent',
+        sessionFingerprint: fingerprint,
+        contextMode: 'full',
+        sessionResetReason: resetReason,
+      },
     };
   }
 
@@ -624,6 +916,7 @@ export function cleanupClosedCaseSessionDirs({
       .reverse()
       .map((r) => pickNonEmptyString(r.binding?.sessionDir))
       .find(Boolean) ?? null;
+    if (!storedDir) continue;
     try {
       worktreeManager.cleanupMemberSessionDir(caseRecord.id, slot, storedDir);
       cleaned.push({ memberId: m.id, slot });

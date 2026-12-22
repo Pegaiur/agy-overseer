@@ -18,6 +18,7 @@ import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState 
 import { createCaseSettlement } from './case-settlement.mjs';
 import { createPeerAskCoordinator } from './peer.mjs';
 import {
+  buildCodexPendingBinding,
   canSafelyCleanupMemberSessionDir,
   cleanupClosedCaseSessionDirs,
 } from './session-reuse.mjs';
@@ -708,13 +709,24 @@ export function createCaseEngine({
     const desiredSessionKey =
       sessionPlan && run.adapter === 'agy-acp'
         ? sessionPlan.sessionKey
-        : preKeys.sessionKey;
+        : (sessionPlan?.sessionKey || preKeys.sessionKey);
     const needReserveSessionKey = Boolean(
       desiredSessionKey && !isEquivalentSessionKey(desiredSessionKey, run.sessionKey),
     );
     const needReserveMemoryKey = Boolean(preKeys.memoryKey && preKeys.memoryKey !== run.memoryKey);
     const needRecordInlinePeer = run.execution?.inlinePeerActive !== inlinePeerActive;
-    if (needReserveSessionKey || needReserveMemoryKey || needRecordInlinePeer) {
+    const pendingCodexBinding = run.adapter === 'codex-gpt' ? buildCodexPendingBinding(sessionPlan) : null;
+    const needReserveBinding = Boolean(
+      pendingCodexBinding &&
+        (run.binding?.sessionMode !== pendingCodexBinding.sessionMode ||
+          (pendingCodexBinding.pendingThreadId &&
+            run.binding?.pendingThreadId !== pendingCodexBinding.pendingThreadId) ||
+          (pendingCodexBinding.sessionResetReason &&
+            run.binding?.sessionResetReason !== pendingCodexBinding.sessionResetReason) ||
+          (pendingCodexBinding.resumedFromRunId &&
+            run.binding?.resumedFromRunId !== pendingCodexBinding.resumedFromRunId)),
+    );
+    if (needReserveSessionKey || needReserveMemoryKey || needRecordInlinePeer || needReserveBinding) {
       try {
         await enqueueRunLifecycle(run.id, () => {
           assertCaseAndRunCurrent();
@@ -726,6 +738,7 @@ export function createCaseEngine({
               inlinePeerActive,
               ...(needReserveSessionKey ? { sessionKey: desiredSessionKey } : {}),
               ...(needReserveMemoryKey ? { memoryKey: preKeys.memoryKey } : {}),
+              ...(needReserveBinding ? { binding: pendingCodexBinding } : {}),
             },
           });
         });
@@ -751,40 +764,42 @@ export function createCaseEngine({
       }
     }
 
-    // 事务外且已锁住排他键后再准备/重置成员持久会话目录（P0-2/P1-2：排除当前 Run、未释放 unknown 绝不删、resume_failed 启前阻断退预算）
+    // 事务外且已锁住排他键后再准备/重置成员持久会话目录（仅对有 sessionDir 的驱动执行磁盘操作）
     if (sessionPlan && (sessionPlan.mode === 'seed' || sessionPlan.mode === 'resume')) {
       try {
         assertCaseAndRunCurrent();
-        if (sessionPlan.resetStaleDir) {
-          const freshForReset = store.getCase(run.caseId, { viewer: 'internal_gather' });
-          if (
-            !canSafelyCleanupMemberSessionDir({
-              caseRecord: freshForReset,
-              memberId: member.id,
-              activeHandleRunIds: handles,
-              excludeRunId: run.id,
-            })
-          ) {
-            throw new ContractError(
-              ERROR_CODES.BUSY,
-              `成员 ${member.id} 的持久会话目录仍被未停稳或未释放运行占用，拒绝重置目录。`,
-              { reason: 'session_dir_unreleased' },
+        if (sessionPlan.sessionDir) {
+          if (sessionPlan.resetStaleDir) {
+            const freshForReset = store.getCase(run.caseId, { viewer: 'internal_gather' });
+            if (
+              !canSafelyCleanupMemberSessionDir({
+                caseRecord: freshForReset,
+                memberId: member.id,
+                activeHandleRunIds: handles,
+                excludeRunId: run.id,
+              })
+            ) {
+              throw new ContractError(
+                ERROR_CODES.BUSY,
+                `成员 ${member.id} 的持久会话目录仍被未停稳或未释放运行占用，拒绝重置目录。`,
+                { reason: 'session_dir_unreleased' },
+              );
+            }
+            worktreeManager.cleanupMemberSessionDir(
+              freshForReset.id,
+              sessionPlan.slot,
+              sessionPlan.staleSessionDir,
             );
           }
-          worktreeManager.cleanupMemberSessionDir(
-            freshForReset.id,
-            sessionPlan.slot,
-            sessionPlan.staleSessionDir,
-          );
-        }
-        const ensuredDir = worktreeManager.ensureMemberSessionDir(latestCase.id, sessionPlan.slot, {
-          requireExisting: sessionPlan.requireExistingSessionDir,
-        });
-        spec.sessionDir = ensuredDir;
-        spec.keepSessionDir = true;
-        spec.requireExistingSessionDir = sessionPlan.requireExistingSessionDir;
-        if (sessionPlan.resumeSessionId) {
-          spec.resumeSessionId = sessionPlan.resumeSessionId;
+          const ensuredDir = worktreeManager.ensureMemberSessionDir(latestCase.id, sessionPlan.slot, {
+            requireExisting: sessionPlan.requireExistingSessionDir,
+          });
+          spec.sessionDir = ensuredDir;
+          spec.keepSessionDir = true;
+          spec.requireExistingSessionDir = sessionPlan.requireExistingSessionDir;
+          if (sessionPlan.resumeSessionId) {
+            spec.resumeSessionId = sessionPlan.resumeSessionId;
+          }
         }
         if (sessionPlan.sessionKey) {
           spec.sessionKey = sessionPlan.sessionKey;

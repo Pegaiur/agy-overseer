@@ -598,3 +598,165 @@ test('Codex 成员裸 sessionKey 与 codex-thread:<id> 双向互斥并兼容未�
   });
   assert.equal(env.store.getRun(cLegacy.receipt.runId).sessionKey, 'codex-thread:thr-legacy-db');
 });
+
+test('ephemeral binding 不派生临时 codex-thread 锁键且派生键不覆写已预占非等价显式 session_key', (t) => {
+  const env = createStoreFixture(t, { instanceId: 'inst-eph-lock' });
+
+  // 1a. binding.ephemeral === true 时严禁从 binding.threadId 派生锁键或回写 members_json[].sessionKey
+  const cEph = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-eph-no-lock',
+      template: 'consult',
+      maxRuns: 2,
+      projectPath: env.projRoot,
+      brief: '临时线程不写锁键',
+      members: [{ id: 'g1', profile: 'gpt-expert' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const qEph = env.store.posts.appendSolicit({ caseId: cEph.receipt.caseId, segment: 1, toMembers: ['g1'], payload: {} });
+  const rEph = env.store.reserveRuns({
+    caseId: cEph.receipt.caseId,
+    triggerPostId: qEph.id,
+    runs: [{ memberId: 'g1' }],
+    instanceId: 'inst-eph-lock',
+  }).runs[0];
+  env.store.applyRunEvent({
+    runId: rEph.id,
+    instanceId: 'inst-eph-lock',
+    event: { type: 'bound', binding: { threadId: 'thr-eph-temp-1', ephemeral: true } },
+  });
+  assert.equal(env.store.getRun(rEph.id).sessionKey, null);
+  assert.equal(env.store.getCase(cEph.receipt.caseId, { viewer: 'internal_gather' }).members[0].sessionKey, undefined);
+
+  // 后续 bound 未重复携带 ephemeral 时仍继承持久化 binding.ephemeral === true，不得漏派生
+  env.store.applyRunEvent({
+    runId: rEph.id,
+    instanceId: 'inst-eph-lock',
+    event: { type: 'bound', binding: { threadId: 'thr-eph-temp-2' } },
+  });
+  assert.equal(env.store.getRun(rEph.id).sessionKey, null);
+  assert.equal(env.store.getCase(cEph.receipt.caseId, { viewer: 'internal_gather' }).members[0].sessionKey, undefined);
+
+  // ephemeral_unsupported 显式返回 ephemeral: false 时，确属持久线程，正常派生 codex-thread:*
+  env.store.applyRunEvent({
+    runId: rEph.id,
+    instanceId: 'inst-eph-lock',
+    event: { type: 'bound', binding: { threadId: 'thr-forced-persist-1', ephemeral: false } },
+  });
+  assert.equal(env.store.getRun(rEph.id).sessionKey, 'codex-thread:thr-forced-persist-1');
+  assert.equal(
+    env.store.getCase(cEph.receipt.caseId, { viewer: 'internal_gather' }).members[0].sessionKey,
+    'codex-thread:thr-forced-persist-1',
+  );
+
+  // 1b. 派生键（threadId/acpSessionId/sessionId）严禁覆盖已预占的非等价显式 session_key；显式 sessionKey 仍可覆写
+  const cPre = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-explicit-keep',
+      template: 'single',
+      projectPath: env.projRoot,
+      brief: '保护预占显式锁键',
+      members: [{ id: 'a1', profile: 'worker', sessionKey: 'agy-dir:case-fixed:m1' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+  });
+  env.store.applyRunEvent({
+    runId: cPre.receipt.runId,
+    instanceId: 'inst-eph-lock',
+    event: { type: 'bound', binding: { sessionId: 'acp-derived-99', acpSessionId: 'acp-derived-99', threadId: 'thr-derived-99' } },
+  });
+  assert.equal(env.store.getRun(cPre.receipt.runId).sessionKey, 'agy-dir:case-fixed:m1');
+  assert.equal(
+    env.store.getCase(cPre.receipt.caseId, { viewer: 'internal_gather' }).members[0].sessionKey,
+    'agy-dir:case-fixed:m1',
+  );
+
+  env.store.applyRunEvent({
+    runId: cPre.receipt.runId,
+    instanceId: 'inst-eph-lock',
+    event: { type: 'bound', binding: { sessionKey: 'explicit-override-1' } },
+  });
+  assert.equal(env.store.getRun(cPre.receipt.runId).sessionKey, 'explicit-override-1');
+
+  // 1c. 保留显式预占键时，实际绑定的非临时 threadId 仍须跨案互斥（含 unknown 未释放与未关闭委托），release + close 后解除
+  const cTeam = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-team-domain-1',
+      template: 'single',
+      projectPath: env.projRoot,
+      brief: '显式预占 team:domain 并绑定持久 T2',
+      members: [{ id: 'g1', profile: 'gpt-expert', sessionKey: 'team:domain' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+  });
+  env.store.applyRunEvent({
+    runId: cTeam.receipt.runId,
+    instanceId: 'inst-eph-lock',
+    event: { type: 'bound', binding: { threadId: 'T2' } },
+  });
+  assert.equal(env.store.getRun(cTeam.receipt.runId).sessionKey, 'team:domain');
+  env.store.settleRun({
+    runId: cTeam.receipt.runId,
+    instanceId: 'inst-eph-lock',
+    status: 'unknown',
+    reason: 'handle_lost',
+  });
+  env.store.controlCase({
+    input: { action: 'close', requestId: 'rq-team-close', caseId: cTeam.receipt.caseId, expectedRevision: 1 },
+  });
+
+  // 另一委托直接指定 T2（及 bare/显式预占+bound T2）一律 BUSY，直到显式 release
+  throwsContractError(
+    () => env.store.startCase({
+      input: {
+        requestId: 'rq-steal-t2',
+        profile: 'gpt-expert',
+        threadId: 'T2',
+        projectPath: env.projRoot,
+        prompt: '试图复用未释放 T2',
+      },
+      project: { projectId: 'p1', root: env.projRoot },
+    }),
+    ERROR_CODES.BUSY,
+  );
+  const cOther = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-other-explicit',
+      template: 'single',
+      projectPath: env.projRoot,
+      brief: '持其他预占键但试图绑定同 T2',
+      members: [{ id: 'g2', profile: 'gpt-expert', sessionKey: 'team:other' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+  });
+  throwsContractError(
+    () => env.store.applyRunEvent({
+      runId: cOther.receipt.runId,
+      instanceId: 'inst-eph-lock',
+      event: { type: 'bound', binding: { threadId: 'T2' } },
+    }),
+    ERROR_CODES.BUSY,
+  );
+
+  // release 后解除 T2 与 team:domain 占位，允许新委托使用 T2
+  env.store.controlCase({
+    input: { action: 'release', requestId: 'rq-team-rel', caseId: cTeam.receipt.caseId, expectedRevision: 2, runId: cTeam.receipt.runId, confirmedStopped: true },
+  });
+  const cReuseT2 = env.store.startCase({
+    input: {
+      requestId: 'rq-reuse-t2-ok',
+      profile: 'gpt-expert',
+      threadId: 'T2',
+      projectPath: env.projRoot,
+      prompt: 'release 后允许复用 T2',
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+  });
+  assert.equal(cReuseT2.receipt.accepted, true);
+});

@@ -69,11 +69,11 @@ export function buildBaseToolDefs({
     type: 'string',
     minLength: 1,
     maxLength: 128,
-    description: '仅续聊填。跨根或独立盲审省略。',
+    description: '仅续聊填（可复用回执 threadId）。跨根或独立盲审省略。',
   };
   const GPT_EPHEMERAL_SCHEMA = {
     type: 'boolean',
-    description: '一次性临时模式（不落 Codex 列表、不可续聊/对账），与 threadId 互斥。',
+    description: '一次性查证/复核推荐传 true（不落 Codex 列表、不可续聊/对账），与 threadId 互斥。',
   };
   const SOURCE_MODE_SCHEMA = {
     type: 'string',

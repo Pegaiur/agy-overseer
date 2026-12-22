@@ -640,3 +640,82 @@ test('6. case_status 与看板/详情视图一致投影 exit / unresolvedRunIds 
     h.store.getCaseStatus = origGetCaseStatus;
   }
 });
+
+test('projectRunStatus 仅对可见非临时非盲审 codex-gpt 回传 threadId 且不改动 compact 列表与隐蔽字段', async (t) => {
+  const h = createServiceHarness(t, {
+    prefix: 'ovsr-svc-tid-',
+    instanceId: 'inst-tid-1',
+    adapters: {
+      'codex-gpt': {
+        onStart: async (spec, ctx, { finish }) => {
+          const isEph = spec.input?.ephemeral === true;
+          const tid = isEph ? 'thr-eph-secret' : 'thr-persist-visible';
+          await ctx.record({ type: 'bound', binding: { threadId: tid, ...(isEph ? { ephemeral: true } : {}) } });
+          finish({
+            status: 'completed',
+            reason: 'completed',
+            binding: { threadId: tid, turnId: 'turn-1', ...(isEph ? { ephemeral: true } : {}) },
+            result: { preview: 'done', usageSummary: { totalTokens: 42 } },
+          });
+        },
+      },
+      'agy-acp': {
+        onStart: async (spec, ctx, { finish }) => {
+          await ctx.record({ type: 'bound', binding: { threadId: 'thr-agy-should-hide', sessionId: 's-agy-1' } });
+          finish({
+            status: 'completed',
+            reason: 'completed',
+            binding: { threadId: 'thr-agy-should-hide', sessionId: 's-agy-1' },
+          });
+        },
+      },
+    },
+  });
+
+  const persistGpt = await h.call({
+    actor: ROOT_1,
+    op: 'dispatch',
+    input: { requestId: 'rq-tid-persist', projectId: 'proj-1', profile: 'gpt-expert', prompt: '持久 GPT' },
+  });
+  const ephGpt = await h.call({
+    actor: ROOT_1,
+    op: 'dispatch',
+    input: { requestId: 'rq-tid-eph', projectId: 'proj-1', profile: 'gpt-expert', ephemeral: true, prompt: '临时 GPT' },
+  });
+  const agyRun = await h.call({
+    actor: ROOT_1,
+    op: 'dispatch',
+    input: { requestId: 'rq-tid-agy', projectId: 'proj-1', profile: 'worker', prompt: 'AGY' },
+  });
+  await h.assertIdle();
+
+  const stPersist = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'status', runId: persistGpt.data.runId } });
+  assert.equal(stPersist.ok, true);
+  assert.equal(stPersist.data.threadId, 'thr-persist-visible');
+  assert.equal(Object.hasOwn(stPersist.data, 'sessionKey'), false);
+  assert.equal(Object.hasOwn(stPersist.data, 'usageSummary'), false);
+
+  const stEph = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'status', runId: ephGpt.data.runId } });
+  assert.equal(stEph.ok, true);
+  assert.equal(Object.hasOwn(stEph.data, 'threadId'), false);
+
+  const stAgy = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'status', runId: agyRun.data.runId } });
+  assert.equal(stAgy.ok, true);
+  assert.equal(Object.hasOwn(stAgy.data, 'threadId'), false);
+
+  const origGetRun = h.store.getRun.bind(h.store);
+  try {
+    h.store.getRun = (id) => ({ ...origGetRun(id), blindPending: true, hidden: true });
+    const stBlind = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'status', runId: persistGpt.data.runId } });
+    assert.equal(stBlind.ok, true);
+    assert.equal(Object.hasOwn(stBlind.data, 'threadId'), false);
+  } finally {
+    h.store.getRun = origGetRun;
+  }
+
+  const compactList = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'list', projection: 'compact' } });
+  assert.equal(compactList.ok, true);
+  for (const r of compactList.data.runs) {
+    assert.equal(Object.hasOwn(r, 'threadId'), false);
+  }
+});

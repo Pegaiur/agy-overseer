@@ -1,6 +1,6 @@
 // v3.0 Codex GPT 适配器：中立透传（省略策略硬覆盖）、requested/observed 诚实披露、黑名单环境清洗、统一来源上下文、活跃度超时与只读对账。
 import { ERROR_CODES, OVERSEER_VERSION, extractTextPreview } from '../shared/contract.mjs';
-import { pickNonEmptyString } from '../shared/primitives.mjs';
+import { isPlainObject, pickNonEmptyString } from '../shared/primitives.mjs';
 import { resolveCodexExe } from '../platform/codex-exe.mjs';
 import { buildCodexEnv, connectCodexStdio, isInteractiveServerRequest } from '../platform/codex-stdio.mjs';
 import { resolveUnifiedContext } from './source-context.mjs';
@@ -39,6 +39,18 @@ export {
   resolveCodexExe,
 };
 
+const RESERVED_BINDING_KEYS = new Set([
+  'sessionKey',
+  'threadId',
+  'turnId',
+  'ephemeral',
+  'requested',
+  'observed',
+  'model',
+  'reasoningEffort',
+  'desktopProjectId',
+]);
+
 /** 创建 Codex GPT 适配器。 */
 export function createCodexGpt({
   connect,
@@ -75,6 +87,14 @@ export function createCodexGpt({
     const activeTimers = new Set();
     let unverifiedAuxClose = null;
 
+    const safeSessionMeta = {};
+    if (isPlainObject(spec.sessionMeta)) {
+      for (const [key, value] of Object.entries(spec.sessionMeta)) {
+        if (!RESERVED_BINDING_KEYS.has(key) && value !== undefined) {
+          safeSessionMeta[key] = value;
+        }
+      }
+    }
     const state = {
       effectiveEphemeral: isEphemeral,
       settled: false,
@@ -99,6 +119,7 @@ export function createCodexGpt({
           ...(this.observedPolicy && typeof this.observedPolicy === 'object' ? this.observedPolicy : {}),
         };
         return {
+          ...safeSessionMeta,
           ...(this.threadId ? { threadId: this.threadId } : {}),
           ...(includeTurn && this.turnId ? { turnId: this.turnId } : {}),
           ...(this.desktopProjectId ? { desktopProjectId: this.desktopProjectId } : {}),

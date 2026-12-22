@@ -637,3 +637,116 @@ test('7. 盲审回归：single 显式锁键保留、公开定向 salon_turn 阶�
   assert.equal(prov2.deliveredSourceKeys.has('run-up:default'), true);
   assert.equal(prov2.deliveredSourceKeys.has('run-up:changes'), false);
 });
+
+test('8. codex-gpt 轻量跨轮复用：资格判定、ephemeral、锚点/指纹/显式线程覆盖、BUSY 与无目录清理跳过', () => {
+  const workspaceDir = process.cwd();
+  const execA = { model: 'gpt-5.4', thoughtLevel: 'high', mode: 'auto' };
+  const fpA = buildSessionFingerprint({ adapter: 'codex-gpt', execution: execA, access: 'read', workspaceDir });
+  const baseMember = { id: 'g1', adapter: 'codex-gpt', access: 'read' };
+
+  // 8a. 无 worktreeManager 仍按模板与阶段判定资格
+  const eligMatrix = [
+    [{ id: 'c1', template: 'review_loop' }, { adapter: 'codex-gpt', input: { phase: 'rework', turnContext: { stage: 'rework' } } }, null, { eligible: true, allowResume: true, isBlindSeed: false }],
+    [{ id: 'c1', template: 'salon' }, { adapter: 'codex-gpt', input: { phase: 'salon_blind', turnContext: { stage: 'salon_blind' } } }, { kind: 'solicit', payload: { independentReview: true, phase: 'salon_blind' } }, { eligible: true, allowResume: false, isBlindSeed: true }],
+    [{ id: 'c1', template: 'salon' }, { adapter: 'codex-gpt', input: { phase: 'salon_blind', turnContext: { stage: 'salon_blind' } } }, { kind: 'solicit', payload: { independentReview: true, explicitReviewRetry: true, phase: 'salon_blind' } }, { eligible: false, allowResume: false, isBlindIsolated: true }],
+    [{ id: 'c1', template: 'salon', config: { ephemeral: true } }, { adapter: 'codex-gpt', input: { phase: 'salon_blind', turnContext: { stage: 'salon_blind' } } }, { kind: 'solicit', payload: { independentReview: true, phase: 'salon_blind' } }, { eligible: false, reason: 'ephemeral' }],
+    [{ id: 'c1', template: 'consult', config: { ephemeral: true } }, { adapter: 'codex-gpt', input: { phase: 'consult', turnContext: { stage: 'consult' } } }, null, { eligible: false, reason: 'ephemeral' }],
+    [{ id: 'c1', template: 'consult' }, { adapter: 'codex-gpt', input: { phase: 'consult', ephemeral: true, turnContext: { stage: 'consult' } } }, null, { eligible: false, reason: 'ephemeral' }],
+    [{ id: 'c1', template: 'consult', config: { independentReview: true, ephemeral: true } }, { adapter: 'codex-gpt', input: { phase: 'consult', turnContext: { stage: 'consult' } } }, null, { eligible: false, isBlindIsolated: true }],
+    [{ id: 'c1', template: 'single' }, { adapter: 'codex-gpt', input: { phase: 'single', turnContext: { stage: 'single' } } }, null, { eligible: false, reason: 'single_ephemeral' }],
+    [{ id: 'c1', template: 'consult' }, { adapter: 'codex-gpt', input: { phase: 'ask_reply', turnContext: { stage: 'consult', via: 'ask_reply' } } }, { kind: 'ask' }, { eligible: false, isAskReply: true }],
+    [{ id: 'c1', template: 'consult' }, { adapter: 'codex-gpt', input: { phase: 'ask_return', turnContext: { stage: 'consult', via: 'ask_return' } } }, null, { eligible: true, allowResume: true }],
+    [{ id: 'c1', template: 'review_loop' }, { adapter: 'codex-gpt', input: { phase: 'handover', turnContext: { stage: 'rework', via: 'handover' } } }, null, { eligible: true, allowResume: true }],
+  ];
+  for (const [caseRec, run, triggerPost, exp] of eligMatrix) {
+    const res = classifySessionEligibility({ caseRecord: caseRec, member: baseMember, run, triggerPost, adapter: 'codex-gpt', worktreeManager: null });
+    assert.equal(res.eligible, exp.eligible, `codex elig ${caseRec.template}/${run.input.phase}`);
+    if (exp.allowResume !== undefined) assert.equal(res.allowResume, exp.allowResume);
+    if (exp.isBlindSeed !== undefined) assert.equal(res.isBlindSeed, exp.isBlindSeed);
+    if (exp.isBlindIsolated !== undefined) assert.equal(res.isBlindIsolated, exp.isBlindIsolated);
+    if (exp.isAskReply !== undefined) assert.equal(res.isAskReply, exp.isAskReply);
+    if (exp.reason !== undefined) assert.equal(res.reason, exp.reason);
+  }
+
+  // 8b. 首次 seed 无显式键时 sessionKey=null，sessionDir=null
+  const consultCase = {
+    id: 'case-cx-1',
+    template: 'consult',
+    members: [baseMember],
+    posts: [{ id: 1, kind: 'control', payload: { action: 'start', intent: { members: [{ id: 'g1' }] } } }],
+    runs: [],
+  };
+  const nextRun = { id: 'r2', memberId: 'g1', adapter: 'codex-gpt', access: 'read', input: { phase: 'consult', turnContext: { stage: 'consult' } } };
+  const seedPlan = resolveMemberSessionPlan({ caseRecord: consultCase, member: baseMember, run: nextRun, execution: execA, workspaceDir, worktreeManager: null });
+  assert.equal(seedPlan.mode, 'seed');
+  assert.equal(seedPlan.sessionDir, null);
+  assert.equal(seedPlan.keepSessionDir, false);
+  assert.equal(seedPlan.requireExistingSessionDir, false);
+  assert.equal(seedPlan.resetStaleDir, false);
+  assert.equal(seedPlan.sessionKey, null);
+
+  // 8c. 正常 resume：返回 resumeSessionId/expectedLastTurnId/codex-thread: 锁键
+  const r1 = {
+    id: 'r1', memberId: 'g1', adapter: 'codex-gpt', access: 'read', status: 'completed', releasedAt: 1000, createdAt: 100,
+    binding: { sessionMode: 'persistent', threadId: 'thr-cx-1', turnId: 'turn-cx-1', sessionFingerprint: fpA },
+    input: { phase: 'consult', turnContext: { stage: 'consult' } },
+  };
+  const withR1 = { ...consultCase, runs: [r1, { ...nextRun, status: 'starting', releasedAt: null, createdAt: 200 }] };
+  const resumePlan = resolveMemberSessionPlan({ caseRecord: withR1, member: baseMember, run: nextRun, execution: execA, workspaceDir, worktreeManager: null, excludeRunId: 'r2' });
+  assert.equal(resumePlan.mode, 'resume');
+  assert.equal(resumePlan.sessionDir, null);
+  assert.equal(resumePlan.keepSessionDir, false);
+  assert.equal(resumePlan.resumeSessionId, 'thr-cx-1');
+  assert.equal(resumePlan.expectedLastTurnId, 'turn-cx-1');
+  assert.equal(resumePlan.resumedFromRunId, 'r1');
+  assert.equal(resumePlan.sessionKey, 'codex-thread:thr-cx-1');
+  assert.equal(resumePlan.sessionMeta.sessionMode, 'persistent');
+  assert.equal(resumePlan.sessionMeta.resumedFromRunId, 'r1');
+
+  // 8d. 保留原始 start 显式跨案 sessionKey
+  const withExplicitKey = {
+    ...withR1,
+    posts: [{ id: 1, kind: 'control', payload: { action: 'start', intent: { members: [{ id: 'g1', sessionKey: 'team:cx' }] } } }],
+  };
+  const explicitPlan = resolveMemberSessionPlan({ caseRecord: withExplicitKey, member: baseMember, run: nextRun, execution: execA, workspaceDir, worktreeManager: null, excludeRunId: 'r2' });
+  assert.equal(explicitPlan.mode, 'resume');
+  assert.equal(explicitPlan.sessionKey, 'team:cx');
+
+  // 8e. 缺失 turnId / 指纹变更 / 显式指派不同 threadId / 中间失败 均退回 seed
+  const noTurnCase = { ...consultCase, runs: [{ ...r1, binding: { ...r1.binding, turnId: undefined } }] };
+  assert.equal(resolveMemberSessionPlan({ caseRecord: noTurnCase, member: baseMember, run: nextRun, execution: execA, workspaceDir }).sessionResetReason, 'prior_missing_turn_id');
+  assert.equal(resolveMemberSessionPlan({ caseRecord: withR1, member: baseMember, run: nextRun, execution: { ...execA, thoughtLevel: 'xhigh' }, workspaceDir, excludeRunId: 'r2' }).sessionResetReason, 'fingerprint_changed');
+  assert.equal(resolveMemberSessionPlan({ caseRecord: withR1, member: baseMember, run: { ...nextRun, input: { ...nextRun.input, threadId: 'thr-other' } }, execution: execA, workspaceDir, excludeRunId: 'r2' }).sessionResetReason, 'explicit_thread_override');
+  const midFailCase = {
+    ...consultCase,
+    runs: [r1, { id: 'r-mid', memberId: 'g1', adapter: 'codex-gpt', status: 'blocked', reason: 'external_thread_activity', releasedAt: 1200, createdAt: 150, binding: { threadId: 'thr-cx-1' }, input: { phase: 'consult' } }],
+  };
+  const afterMidFail = resolveMemberSessionPlan({ caseRecord: midFailCase, member: baseMember, run: nextRun, execution: execA, workspaceDir });
+  assert.equal(afterMidFail.mode, 'seed');
+  assert.equal(afterMidFail.sessionResetReason, 'prior_blocked');
+
+  // 8f. 未释放 unknown 抛 BUSY
+  const unkCase = {
+    ...consultCase,
+    runs: [{ id: 'r-unk', memberId: 'g1', adapter: 'codex-gpt', status: 'unknown', releasedAt: null, createdAt: 100, binding: { sessionMode: 'persistent', threadId: 'thr-cx-1' }, input: { phase: 'consult' } }],
+  };
+  assert.throws(
+    () => resolveMemberSessionPlan({ caseRecord: unkCase, member: baseMember, run: nextRun, execution: execA, workspaceDir }),
+    (err) => err?.code === ERROR_CODES.BUSY && err?.details?.reason === 'session_unreleased',
+  );
+
+  // 8g. salon_blind 未齐卷广播退回 seed；cleanupClosedCaseSessionDirs 跳过无 storedDir 成员
+  const blindCx = {
+    id: 'case-cx-b', template: 'salon', members: [baseMember],
+    posts: [{ id: 1, kind: 'control', payload: { action: 'start', intent: { members: [{ id: 'g1' }] } } }],
+    runs: [{ ...r1, triggerPostId: 7, input: { phase: 'salon_blind', turnContext: { stage: 'salon_blind' } } }],
+  };
+  const turnRun = { id: 'r-t2', memberId: 'g1', adapter: 'codex-gpt', access: 'read', input: { phase: 'salon_turn', turnContext: { stage: 'salon_turn' } } };
+  assert.equal(resolveMemberSessionPlan({ caseRecord: blindCx, member: baseMember, run: turnRun, execution: execA, workspaceDir, store: { posts: { getGatherBroadcastForSolicit: () => null } } }).sessionResetReason, 'prior_blind_unpublished');
+  assert.equal(resolveMemberSessionPlan({ caseRecord: blindCx, member: baseMember, run: turnRun, execution: execA, workspaceDir, store: { posts: { getGatherBroadcastForSolicit: (id) => (id === 7 ? { id: 8 } : null) } } }).mode, 'resume');
+
+  const wt = makeStubWorktrees('W:\\tmp\\wt-cx');
+  const closedNoDir = { id: 'case-cx-c', state: 'closed', members: [baseMember], runs: [r1] };
+  assert.deepEqual(cleanupClosedCaseSessionDirs({ caseRecord: closedNoDir, worktreeManager: wt }), []);
+  assert.equal(wt.cleaned.length, 0);
+});

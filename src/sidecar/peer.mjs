@@ -710,7 +710,13 @@ export async function reserveEndTurnHandover({
         access: targetAccess,
         adapter,
         workspaceId: targetAccess === 'write' ? (workspaceInfo?.workspaceId ?? null) : null,
-        ...(handoverPreKeys ? { sessionKey: handoverPreKeys.sessionKey, memoryKey: handoverPreKeys.memoryKey } : {}),
+        ...(handoverPreKeys
+          ? {
+              sessionKey: handoverPreKeys.sessionKey,
+              memoryKey: handoverPreKeys.memoryKey,
+              ...(handoverPreKeys.binding ? { binding: handoverPreKeys.binding } : {}),
+            }
+          : {}),
         executionSnapshot,
         input: handoverInput,
       }],

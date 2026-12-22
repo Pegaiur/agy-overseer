@@ -112,6 +112,14 @@ function normalizeReconcileResult(raw, { runId, threadId, turnId }) {
 }
 
 function projectRunStatus(run) {
+  const exposeThreadId =
+    run.adapter === 'codex-gpt' &&
+    !run.hidden &&
+    !run.blindPending &&
+    run.binding?.ephemeral !== true &&
+    run.input?.ephemeral !== true &&
+    typeof run.binding?.threadId === 'string' &&
+    run.binding.threadId.trim().length > 0;
   return {
     runId: run.runId ?? run.id,
     caseId: run.caseId,
@@ -125,6 +133,7 @@ function projectRunStatus(run) {
     activityText: run.activityText ?? null,
     blindPending: run.blindPending === true,
     hidden: run.hidden === true,
+    ...(exposeThreadId ? { threadId: run.binding.threadId.trim() } : {}),
     updatedAt: run.updatedAt,
     endedAt: run.endedAt ?? null,
   };

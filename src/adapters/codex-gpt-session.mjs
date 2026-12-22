@@ -547,7 +547,7 @@ export async function prepareOrResumeCodexThread({
       if (isActiveWriterError(err)) {
         settle({ status: 'blocked', reason: 'busy', preStartBlocked: true, activityText: '目标 Codex 线程正忙，未发送消息', message: '目标 Codex Desktop 线程已有活跃写者，已放弃本次续聊（未排队）。', binding: { threadId: requestedThreadId } });
       } else {
-        settle({ status: 'failed', reason: 'resume_failed', activityText: '恢复目标 Codex 线程失败', message: 'thread/resume 失败：' + err.message, binding: { threadId: requestedThreadId } });
+        settle({ status: 'failed', reason: 'resume_failed', preStartBlocked: true, activityText: '恢复目标 Codex 线程失败', message: 'thread/resume 失败：' + err.message, binding: { threadId: requestedThreadId } });
       }
       return false;
     }

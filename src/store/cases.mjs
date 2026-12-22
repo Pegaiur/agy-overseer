@@ -159,6 +159,7 @@ export function createCasesDomain(ctx, postsDomain) {
         const normalizedExplicitThreadKey = normalized.threadId
           ? normalizeCodexThreadKey(normalized.threadId)
           : null;
+        const isSalonBlindStart = normalized.template === 'salon' && normalized.startMode === 'blind_parallel';
         const members = normalized.members.map((m, idx) => {
           const pre = isPlainObject(preStartKeysByMemberId) && isPlainObject(preStartKeysByMemberId[m.id])
             ? preStartKeysByMemberId[m.id]
@@ -173,7 +174,13 @@ export function createCasesDomain(ctx, postsDomain) {
           if (!nextSessionKey && typeof pre?.sessionKey === 'string' && pre.sessionKey.trim()) {
             nextSessionKey = pre.sessionKey.trim();
           }
-          if (!nextSessionKey && normalizedExplicitThreadKey && memberAdapter === 'codex-gpt' && !normalized.independentReview) {
+          if (
+            !nextSessionKey &&
+            normalizedExplicitThreadKey &&
+            memberAdapter === 'codex-gpt' &&
+            !normalized.independentReview &&
+            !isSalonBlindStart
+          ) {
             nextSessionKey = normalizedExplicitThreadKey;
           }
           if (nextSessionKey && normalized.threadId && nextSessionKey === normalized.threadId) {

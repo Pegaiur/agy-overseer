@@ -745,3 +745,21 @@ test('thread/name/set 标题透传：非空无告警、缺省或空白记 thread
   assert.deepEqual(failOut.result.warnings, ['thread_name_set_failed']);
   assert.ok(failRec.progresses.some((p) => p.kind === 'notice' && String(p.message).includes('thread/name/set')));
 });
+
+test('thread/resume 非忙碌失败标记 preStartBlocked:true 以便结算退还预算', async () => {
+  const adapter = createCodexGpt({
+    resolveExe: async () => 'fake-codex.exe',
+    connect: () => createCodexRpcMock({
+      initialize: {},
+      'thread/resume': () => { throw new Error('thread not found'); },
+    }, { useDefaults: false, onUnexpected: (method) => { throw new Error('resume 失败后严禁继续调用 ' + method); } }),
+  });
+  const out = await adapter.start({
+    runId: 'run-resume-fail-refund',
+    project: { projectId: 'dev', root: 'W:\\dev' },
+    input: { purpose: 'research', threadId: 'thr-missing-1', title: '恢复失败退费', prompt: 'hi' },
+  }, createAcpRecorder().ctx).done;
+  assert.equal(out.status, 'failed');
+  assert.equal(out.reason, 'resume_failed');
+  assert.equal(out.preStartBlocked, true);
+});

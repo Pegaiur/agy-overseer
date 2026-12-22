@@ -221,6 +221,7 @@ export function createAdvanceContext({
       workspaceId,
       sessionKey: preKeys.sessionKey,
       memoryKey: preKeys.memoryKey,
+      ...(preKeys.binding ? { binding: preKeys.binding } : {}),
       executionSnapshot: d.buildSnapshotForMember(member, adapter),
       ...(bindGatherPostIdToBroadcast ? { bindGatherPostIdToBroadcast: true } : {}),
       ...(bindTurnContextBroadcastToBroadcast ? { bindTurnContextBroadcastToBroadcast: true } : {}),
