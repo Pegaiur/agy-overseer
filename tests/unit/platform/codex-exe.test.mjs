@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
 import { findCodexExe, probeCodexExe, resolveCodexExe } from '../../../src/platform/codex-exe.mjs';
+import { runBoundedExecFileAsync } from '../../../src/platform/probe-budget.mjs';
 
 const noopExecFile = () => {
   throw new Error('不应触发 reg.exe / where.exe 子进程');
@@ -338,4 +339,99 @@ test('8. Node 22 原生 realpath 全报 EACCES 时回落普通异步 fs.realpath
   const env = { CODEX_EXE: junctionExe, USERPROFILE: 'C:\\Users\\demo', LOCALAPPDATA: localAppData, PATH: '' };
   assert.deepEqual(await probeWin(env, makeNode22Fs(true)), { exe: desktopExe, indeterminate: false, timedOut: false, error: null });
   assert.deepEqual(await probeWin(env, makeNode22Fs(false)), { exe: aliasExe, indeterminate: false, timedOut: false, error: null });
+});
+
+test('9. Codex 探测不确定态（EACCES）、确定未安装、AbortSignal 全链路中止（含 reg.exe/where.exe 子进程终止）', async () => {
+  const whereExe = 'C:\\Windows\\System32\\where.exe';
+  const regExe = 'C:\\Windows\\System32\\reg.exe';
+  const baseEnv = { USERPROFILE: 'C:\\Users\\demo', LOCALAPPDATA: 'C:\\Users\\demo\\empty-local', PATH: '', SYSTEMROOT: 'C:\\Windows' };
+  const fsWhereOnly = makeFakeWinFs({ files: new Map([[whereExe, { mtimeMs: 1_000 }]]) });
+  const fsRegAndWhere = makeFakeWinFs({ files: new Map([[regExe, { mtimeMs: 1_000 }], [whereExe, { mtimeMs: 1_000 }]]) });
+
+  // where.exe 返回非数字系统错误 EACCES：必须诚实落 indeterminate=true 且保留错误码
+  const eaccesRes = await probeWin(baseEnv, fsWhereOnly, (_file, _args, _opts, cb) => {
+    queueMicrotask(() => cb(Object.assign(new Error('permission denied'), { code: 'EACCES' }), ''));
+    return { kill() {} };
+  });
+  assert.deepEqual(eaccesRes, { exe: null, indeterminate: true, timedOut: false, error: 'EACCES' });
+
+  // reg.exe 报 EACCES 且 where.exe 确定未找到（退出码 1）：仍应保留 reg.exe 的不确定态错误码
+  const regEaccesRes = await probeWin(baseEnv, fsRegAndWhere, (file, _args, _opts, cb) => {
+    const base = path.win32.basename(file).toLowerCase();
+    queueMicrotask(() => {
+      if (base === 'reg.exe') cb(Object.assign(new Error('reg denied'), { code: 'EACCES' }), '');
+      else cb(Object.assign(new Error('not found'), { code: 1 }), '');
+    });
+    return { kill() {} };
+  });
+  assert.deepEqual(regEaccesRes, { exe: null, indeterminate: true, timedOut: false, error: 'EACCES' });
+
+  // where.exe 返回数字退出码 1（确定未安装）：indeterminate=false, timedOut=false, error=null
+  const notInstalled = await probeWin(baseEnv, fsWhereOnly, (_file, _args, _opts, cb) => {
+    queueMicrotask(() => cb(Object.assign(new Error('not found'), { code: 1 }), ''));
+    return { kill() {} };
+  });
+  assert.deepEqual(notInstalled, { exe: null, indeterminate: false, timedOut: false, error: null });
+
+  // 预中止 signal：直接短路返 ABORTED，不派生子进程
+  const preAc = new AbortController();
+  preAc.abort();
+  const preAborted = await probeWin(baseEnv, fsRegAndWhere, noopExecFile, { signal: preAc.signal });
+  assert.deepEqual(preAborted, { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' });
+
+  // 在途 config.toml / Desktop bin / 候选 realpath 中止：均返 ABORTED（非 ETIMEDOUT）
+  const fsHangConfig = { promises: { stat: () => new Promise(() => {}), readFile: () => new Promise(() => {}), readdir: () => new Promise(() => {}) } };
+  const cfgAc = new AbortController();
+  const cfgTask = probeWin(baseEnv, fsHangConfig, noopExecFile, { signal: cfgAc.signal, totalTimeoutMs: 5_000 });
+  queueMicrotask(() => cfgAc.abort());
+  assert.deepEqual(await cfgTask, { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' });
+
+  const slowRealpathFs = makeFakeWinFs({
+    files: new Map([['C:\\Tools\\slow-codex.exe', { mtimeMs: 1_000 }]]),
+    realpathFn: () => new Promise(() => {}),
+  });
+  const realAc = new AbortController();
+  const realTask = probeWin({ ...baseEnv, CODEX_EXE: 'C:\\Tools\\slow-codex.exe' }, slowRealpathFs, noopExecFile, { signal: realAc.signal, totalTimeoutMs: 5_000 });
+  queueMicrotask(() => realAc.abort());
+  assert.deepEqual(await realTask, { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' });
+
+  // 在途 reg.exe 中止：kill 被调用且返回 ABORTED（不续跑 where.exe）
+  let regKills = 0;
+  let whereCalled = false;
+  const regAc = new AbortController();
+  const regTask = probeWin(baseEnv, fsRegAndWhere, (file) => {
+    const base = path.win32.basename(file).toLowerCase();
+    if (base === 'where.exe') whereCalled = true;
+    queueMicrotask(() => regAc.abort());
+    return { kill() { regKills += 1; return true; } };
+  }, { signal: regAc.signal, totalTimeoutMs: 5_000 });
+  assert.deepEqual(await regTask, { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' });
+  assert.equal(regKills, 1);
+  assert.equal(whereCalled, false);
+
+  // 在途 where.exe 中止：kill 被调用且返回 ABORTED
+  let whereKills = 0;
+  const whereAc = new AbortController();
+  const whereTask = probeWin(baseEnv, fsWhereOnly, () => {
+    queueMicrotask(() => whereAc.abort());
+    return { kill() { whereKills += 1; return true; } };
+  }, { signal: whereAc.signal, totalTimeoutMs: 5_000 });
+  assert.deepEqual(await whereTask, { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' });
+  assert.equal(whereKills, 1);
+
+  // runBoundedExecFileAsync：execFileFn 返回前同步触发 abort() 仍会终止 child
+  let syncAbortKills = 0;
+  const syncAc = new AbortController();
+  const syncAbortRes = await runBoundedExecFileAsync('fake.exe', [], {
+    cwd: 'C:\\Windows',
+    signal: syncAc.signal,
+    execFileFn: () => {
+      syncAc.abort();
+      return { kill() { syncAbortKills += 1; return true; } };
+    },
+  });
+  assert.equal(syncAbortRes.aborted, true);
+  assert.equal(syncAbortRes.timedOut, false);
+  assert.equal(syncAbortRes.errorCode, 'ABORTED');
+  assert.equal(syncAbortKills, 1);
 });

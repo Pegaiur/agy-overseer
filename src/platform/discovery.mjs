@@ -4,6 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isNetworkPath } from '../shared/paths.mjs';
+import {
+  callBoundedFsOp,
+  callWithBudgetAndSignal,
+  classifyBudgetAbort,
+  isTimeoutError,
+  runBoundedExecFileAsync,
+  sanitizeProbeErrorCode,
+} from './probe-budget.mjs';
 
 const DEFAULT_WIN_PATHEXT = Object.freeze(['.exe', '.cmd', '.bat', '.com']);
 const WHERE_FALLBACK_TIMEOUT_MS = 10_000;
@@ -13,11 +21,6 @@ const WINDOWS_APPS_ALIAS_RE = /[\\/]Microsoft[\\/]WindowsApps[\\/][^\\/]+$/i;
 const EXTENDED_WIN_DRIVE_PREFIX_RE = /^[/\\]{2}\?[/\\]([A-Za-z]:[\\/])/;
 const PROTECTED_MSIX_WINDOWS_APPS_RE = /[\\/]Program Files(?: \(x86\))?[\\/]WindowsApps[\\/]/i;
 const MSIX_VOLUME_PACKAGE_RE = /^[A-Za-z]:[\\/]WindowsApps[\\/][^\\/]+[\\/]/i;
-
-function sanitizeProbeErrorCode(err) {
-  const raw = typeof err?.code === 'string' ? err.code : '';
-  return /^[A-Z][A-Z0-9_]{1,31}$/.test(raw) ? raw : 'PROBE_ERROR';
-}
 
 function isRealpathFallbackErrno(err) {
   return err?.code === 'EPERM' || err?.code === 'EACCES';
@@ -55,10 +58,6 @@ function resolveRealPathSync(filePath, fsImpl) {
   return null;
 }
 
-function isTimeoutError(err) {
-  return err?.code === 'ETIMEDOUT' || err?.signal === 'SIGTERM' || err?.killed === true;
-}
-
 function callCallbackRealpath(fn, filePath) {
   return new Promise((resolve, reject) => {
     fn(filePath, (err, resolved) => {
@@ -66,65 +65,6 @@ function callCallbackRealpath(fn, filePath) {
       else resolve(resolved);
     });
   });
-}
-
-function classifyBudgetAbort(deadline, clock, signal) {
-  const deadlineExpired = Number.isFinite(deadline) && Math.floor(deadline - clock()) <= 0;
-  if (deadlineExpired) {
-    return { timedOut: true, aborted: false };
-  }
-  if (signal?.aborted) {
-    return { timedOut: false, aborted: true };
-  }
-  return null;
-}
-
-function callWithBudgetAndSignal(fn, { remainingMs, signal }) {
-  if (Number.isFinite(remainingMs) && remainingMs <= 0) {
-    return Promise.resolve({ timedOut: true, aborted: false, value: undefined, error: null });
-  }
-  if (signal?.aborted) {
-    return Promise.resolve({ timedOut: false, aborted: true, value: undefined, error: null });
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer = null;
-    const onAbort = () => finish({ timedOut: false, aborted: true, value: undefined, error: null });
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) clearTimeout(timer);
-      signal?.removeEventListener?.('abort', onAbort);
-      resolve(res);
-    };
-    if (Number.isFinite(remainingMs)) {
-      timer = setTimeout(() => {
-        finish({ timedOut: true, aborted: false, value: undefined, error: null });
-      }, Math.max(1, remainingMs));
-    }
-    if (signal && typeof signal.addEventListener === 'function') {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    Promise.resolve()
-      .then(fn)
-      .then(
-        (value) => finish({ timedOut: false, aborted: false, value, error: null }),
-        (error) => finish({ timedOut: false, aborted: false, value: undefined, error }),
-      );
-  });
-}
-
-function callBoundedFsOp(fn, { deadline = null, clock = () => Date.now(), signal = null } = {}) {
-  if (!Number.isFinite(deadline) && !signal) {
-    return Promise.resolve()
-      .then(fn)
-      .then(
-        (value) => ({ timedOut: false, aborted: false, value, error: null }),
-        (error) => ({ timedOut: false, aborted: false, value: undefined, error }),
-      );
-  }
-  const remainingMs = Number.isFinite(deadline) ? Math.floor(deadline - clock()) : Infinity;
-  return callWithBudgetAndSignal(fn, { remainingMs, signal });
 }
 
 /**
@@ -659,51 +599,26 @@ async function runWhereFallbackAsync(
       return classifyWhereFailure(err, { deadline, clock, signal });
     }
   }
-  return new Promise((resolve) => {
-    let settled = false;
-    let child = null;
-    const terminateChild = () => {
-      try { child?.kill?.('SIGTERM'); } catch {}
-    };
-    const onAbort = () => {
-      terminateChild();
-      const deadlineExpired = Number.isFinite(deadline) && Math.floor(deadline - clock()) <= 0;
-      finish({ hits: [], timedOut: deadlineExpired, aborted: !deadlineExpired });
-    };
-    const finish = (outcome) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener?.('abort', onAbort);
-      resolve(outcome);
-    };
-    const timer = setTimeout(() => {
-      terminateChild();
-      finish({ hits: [], timedOut: true, aborted: false });
-    }, effectiveTimeoutMs);
-    if (signal && typeof signal.addEventListener === 'function') {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    try {
-      child = execFileFn(whereExe, [name], opts, (err, stdout) => {
-        if (err) {
-          finish(classifyWhereFailure(err, { deadline, clock, signal }));
-          return;
-        }
-        if (!stdout) {
-          finish({ hits: [], timedOut: false, aborted: false });
-          return;
-        }
-        finish({
-          hits: String(stdout).split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
-          timedOut: false,
-          aborted: false,
-        });
-      });
-    } catch (err) {
-      finish(classifyWhereFailure(err, { deadline, clock, signal }));
-    }
+  const res = await runBoundedExecFileAsync(whereExe, [name], {
+    cwd: sysRoot,
+    env: { ...env, NoDefaultCurrentDirectoryInExePath: '1' },
+    execFileFn,
+    deadline,
+    maxTimeoutMs: WHERE_FALLBACK_TIMEOUT_MS,
+    clock,
+    signal,
   });
+  if (res.timedOut || res.aborted) {
+    return { hits: [], timedOut: Boolean(res.timedOut), aborted: Boolean(res.aborted) };
+  }
+  if (res.status !== 0 || !res.stdout) {
+    return { hits: [], timedOut: false, aborted: false };
+  }
+  return {
+    hits: res.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+    timedOut: false,
+    aborted: false,
+  };
 }
 
 /**

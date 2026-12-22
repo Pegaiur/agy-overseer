@@ -10,7 +10,9 @@ import {
   parseWorkersConfig,
   projectPublicWorkersCatalog,
 } from '../../../src/shared/workers.mjs';
+import { probeCodexExe } from '../../../src/platform/codex-exe.mjs';
 import {
+  createCodexProbeCache,
   createHermesProbeCache,
   createWorkersHotLoader,
   loadSidecarWorkersState,
@@ -207,4 +209,94 @@ test('3. sidecar/workers：坏 slots.adapter、坏 driverPriority 局部隔离�
   assert.equal(capLoaded.workers.filter((w) => w.kind === 'preset').length, MAX_CUSTOM_PRESETS);
   assert.ok(capLoaded.warnings.some((w) => w.includes('extraTopKey')));
   assert.ok(capLoaded.warnings.some((w) => w.includes(String(MAX_CUSTOM_PRESETS))));
+});
+
+test('4. createCodexProbeCache.invalidate() 真正中止在途子进程并保持代际隔离（不强设 Hermes 2500ms 缓存超时）', async () => {
+  const whereExe = 'C:\\Windows\\System32\\where.exe';
+  const codexExe = 'C:\\Tools\\codex.exe';
+  const norm = (p) => path.win32.normalize(String(p)).toLowerCase();
+  const fakeFs = {
+    promises: {
+      stat: async (p) => {
+        const k = norm(p);
+        if (k === norm(whereExe) || k === norm(codexExe)) {
+          return { isFile: () => true, isDirectory: () => false, size: 2, mtimeMs: 1000 };
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      lstat: async (p) => fakeFs.promises.stat(p),
+      readdir: async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+      readFile: async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+      realpath: async (p) => p,
+    },
+  };
+
+  let callIndex = 0;
+  const receivedOpts = [];
+  const killCounts = [];
+  let releaseFirstCallback = null;
+
+  const cache = createCodexProbeCache({
+    env: { USERPROFILE: '', LOCALAPPDATA: '', PATH: '', SYSTEMROOT: 'C:\\Windows' },
+    probeCodex: (opts) => {
+      const idx = callIndex;
+      callIndex += 1;
+      receivedOpts.push(opts);
+      killCounts.push(0);
+      return probeCodexExe({
+        ...opts,
+        platform: 'win32',
+        fsImpl: fakeFs,
+        execFile: (_file, _args, _execOpts, cb) => {
+          if (idx === 0) {
+            releaseFirstCallback = () => cb(null, `${codexExe}\r\n`);
+          } else {
+            queueMicrotask(() => cb(null, `${codexExe}\r\n`));
+          }
+          return {
+            kill() {
+              killCounts[idx] += 1;
+              return true;
+            },
+          };
+        },
+      });
+    },
+  });
+
+  const firstTask = cache.probe();
+  // 等待 async fs.stat 推进到 where.exe 派发
+  for (let i = 0; i < 50 && !releaseFirstCallback; i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(releaseFirstCallback, '应已派发挂起的 where.exe 子进程');
+  assert.equal(callIndex, 1);
+  assert.equal(receivedOpts[0].totalTimeoutMs, undefined, 'Codex 缓存不应强行套用 Hermes 2500ms 缓存超时');
+  assert.ok(receivedOpts[0].signal instanceof AbortSignal, '应始终向底层探测传入 AbortSignal');
+
+  cache.invalidate();
+  assert.equal(receivedOpts[0].signal.aborted, true, 'invalidate() 必须中止在途探测信号');
+  assert.equal(killCounts[0], 1, 'invalidate() 必须真正终止挂起的 where.exe 子进程');
+
+  const firstRes = await firstTask;
+  assert.deepEqual(firstRes, {
+    codexAvailable: false,
+    codexProbeIndeterminate: true,
+    codexProbeError: 'ABORTED',
+  });
+
+  // 代际隔离：invalidate 后旧回调晚到不得覆盖新探测缓存；新探测成功应独立写入缓存
+  const secondRes = await cache.probe();
+  assert.deepEqual(secondRes, {
+    codexAvailable: true,
+    codexProbeIndeterminate: false,
+    codexProbeError: null,
+  });
+  assert.equal(callIndex, 2);
+
+  releaseFirstCallback?.();
+  await new Promise((r) => setTimeout(r, 10));
+  const cachedAfterLate = await cache.probe();
+  assert.equal(cachedAfterLate.codexAvailable, true);
+  assert.equal(callIndex, 2, '旧代际结果不得回填或污染缓存');
 });

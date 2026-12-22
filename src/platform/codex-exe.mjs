@@ -14,83 +14,85 @@ import {
   resolveUserProfileDir,
   resolveWinSystemRoot,
 } from './discovery.mjs';
+import {
+  callBoundedFsOp,
+  createProbeBudget,
+  isTimeoutError,
+  runBoundedExecFileAsync,
+  sanitizeProbeErrorCode,
+} from './probe-budget.mjs';
 
 const DEFAULT_TOTAL_TIMEOUT_MS = 3_500;
 const MAX_CONFIG_TOML_BYTES = 256 * 1024;
-
-function createBudget(totalTimeoutMs, clock) {
-  const safeBudget = Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0
-    ? Math.floor(totalTimeoutMs)
-    : DEFAULT_TOTAL_TIMEOUT_MS;
-  const deadline = clock() + safeBudget;
-  return {
-    deadline,
-    exhausted() {
-      return Math.floor(deadline - clock()) <= 0;
-    },
-  };
-}
 
 function makeTimeoutResult() {
   return { exe: null, indeterminate: true, timedOut: true, error: 'ETIMEDOUT' };
 }
 
-function withAsyncBudget(fn, deadline, clock) {
-  const remaining = Math.floor(deadline - clock());
-  if (remaining <= 0) {
-    return Promise.resolve({ timedOut: true, value: undefined, error: null });
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(res);
-    };
-    const timer = setTimeout(() => {
-      finish({ timedOut: true, value: undefined, error: null });
-    }, Math.max(1, remaining));
-    Promise.resolve()
-      .then(fn)
-      .then(
-        (value) => finish({ timedOut: false, value, error: null }),
-        (error) => finish({ timedOut: false, value: undefined, error }),
-      );
-  });
+function makeAbortedResult() {
+  return { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' };
 }
 
-async function isPresentRegularFileAsync(filePath, { fsPromises, deadline, clock }) {
+function makeStopResult(stop) {
+  return stop?.timedOut ? makeTimeoutResult() : makeAbortedResult();
+}
+
+function resolveFsStop(res, budget, error = null) {
+  if (res?.timedOut || res?.aborted) {
+    const timedOut = Boolean(res.timedOut) || budget.exhausted();
+    return { timedOut, aborted: !timedOut };
+  }
+  if (error && isTimeoutError(error)) {
+    return { timedOut: true, aborted: false };
+  }
+  const budgetStop = budget.stopReason();
+  if (budgetStop) return budgetStop;
+  if (error?.code === 'ABORT_ERR') {
+    return { timedOut: false, aborted: true };
+  }
+  return null;
+}
+
+async function isPresentRegularFileAsync(filePath, { fsPromises, budget }) {
   if (!fsPromises || typeof fsPromises.stat !== 'function') {
-    return { present: false, timedOut: false };
+    return { present: false, timedOut: false, aborted: false };
   }
   if (typeof filePath !== 'string' || !filePath.trim()) {
-    return { present: false, timedOut: false };
+    return { present: false, timedOut: false, aborted: false };
   }
-  const res = await withAsyncBudget(() => fsPromises.stat(filePath.trim()), deadline, clock);
-  if (res.timedOut) return { present: false, timedOut: true };
-  if (res.error) return { present: false, timedOut: false };
-  return { present: Boolean(res.value?.isFile?.()), timedOut: false };
+  const res = await callBoundedFsOp(() => fsPromises.stat(filePath.trim()), {
+    deadline: budget.deadline,
+    clock: budget.clock,
+    signal: budget.signal,
+  });
+  const stop = resolveFsStop(res, budget, res.error);
+  if (stop) return { present: false, timedOut: stop.timedOut, aborted: stop.aborted };
+  if (res.error) return { present: false, timedOut: false, aborted: false };
+  return { present: Boolean(res.value?.isFile?.()), timedOut: false, aborted: false };
 }
 
-async function checkRunnableCandidateBounded(filePath, { fsImpl, platform, deadline, clock }) {
-  if (clock() >= deadline) {
-    return { ok: false, timedOut: true };
+async function checkRunnableCandidateBounded(filePath, { fsImpl, platform, budget }) {
+  const initialStop = budget.stopReason();
+  if (initialStop) {
+    return { ok: false, timedOut: initialStop.timedOut, aborted: initialStop.aborted };
   }
-  let realpathTimedOut = false;
-  const res = await withAsyncBudget(
-    () => isRunnableCandidateAsync(filePath, {
-      fsImpl,
-      platform,
-      deadline,
-      clock,
-      onTimeout: () => { realpathTimedOut = true; },
-    }),
-    deadline,
-    clock,
-  );
-  if (res.timedOut || realpathTimedOut) return { ok: false, timedOut: true };
-  return { ok: Boolean(!res.error && res.value), timedOut: false };
+  let stopInfo = null;
+  const ok = await isRunnableCandidateAsync(filePath, {
+    fsImpl,
+    platform,
+    deadline: budget.deadline,
+    clock: budget.clock,
+    signal: budget.signal,
+    onTimeout: (info) => { stopInfo = info; },
+  });
+  if (stopInfo) {
+    return { ok: false, timedOut: Boolean(stopInfo.timedOut), aborted: Boolean(stopInfo.aborted) };
+  }
+  const postStop = budget.stopReason();
+  if (postStop) {
+    return { ok: false, timedOut: postStop.timedOut, aborted: postStop.aborted };
+  }
+  return { ok: Boolean(ok), timedOut: false, aborted: false };
 }
 
 function buildStaticCandidates({ env, localAppData, platform }) {
@@ -133,97 +135,8 @@ function parseRegPackageKeys(stdout) {
     .sort((a, b) => b.ver.localeCompare(a.ver, undefined, { numeric: true }));
 }
 
-function sanitizeProbeErrorCode(err) {
-  const raw = typeof err?.code === 'string' ? err.code : '';
-  return /^[A-Z][A-Z0-9_]{1,31}$/.test(raw) ? raw : 'PROBE_ERROR';
-}
-
-function isTimeoutError(err) {
-  return err?.code === 'ETIMEDOUT' || err?.signal === 'SIGTERM' || err?.killed === true;
-}
-
 function isMissingDirError(err) {
   return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
-}
-
-function runBoundedCommandAsync(file, args, { cwd, env, execFileFn, deadline, clock }) {
-  const remaining = Math.floor(deadline - clock());
-  if (remaining <= 0) {
-    return Promise.resolve({ status: null, stdout: '', timedOut: true, errorCode: 'ETIMEDOUT' });
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    let child = null;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(res);
-    };
-    const timer = setTimeout(() => {
-      try { child?.kill?.('SIGTERM'); } catch {}
-      finish({ status: null, stdout: '', timedOut: true, errorCode: 'ETIMEDOUT' });
-    }, Math.max(1, remaining));
-    try {
-      child = execFileFn(
-        file,
-        args,
-        {
-          cwd,
-          ...(env ? { env } : {}),
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: Math.max(1, remaining),
-        },
-        (err, stdout) => {
-          if (!err) {
-            finish({
-              status: 0,
-              stdout: Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout ?? ''),
-              timedOut: false,
-              errorCode: null,
-            });
-            return;
-          }
-          if (isTimeoutError(err) || clock() >= deadline) {
-            finish({ status: null, stdout: '', timedOut: true, errorCode: 'ETIMEDOUT' });
-            return;
-          }
-          const numericCode = typeof err?.status === 'number'
-            ? err.status
-            : typeof err?.code === 'number'
-              ? err.code
-              : null;
-          if (numericCode !== null) {
-            finish({
-              status: numericCode,
-              stdout: Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout ?? ''),
-              timedOut: false,
-              errorCode: null,
-            });
-            return;
-          }
-          finish({
-            status: null,
-            stdout: '',
-            timedOut: false,
-            errorCode: sanitizeProbeErrorCode(err),
-          });
-        },
-      );
-    } catch (err) {
-      if (isTimeoutError(err) || clock() >= deadline) {
-        finish({ status: null, stdout: '', timedOut: true, errorCode: 'ETIMEDOUT' });
-        return;
-      }
-      finish({
-        status: null,
-        stdout: '',
-        timedOut: false,
-        errorCode: sanitizeProbeErrorCode(err),
-      });
-    }
-  });
 }
 
 function resolveCodexHomeDir(env, { userProfile, platform }) {
@@ -498,42 +411,42 @@ async function readCodexCliPathFromConfigAsync({
   fsPromises,
   platform,
   budget,
-  clock,
 }) {
   if (!codexHome || !isAbsoluteLocalPath(codexHome, platform)) {
-    return { path: null, timedOut: false, errorCode: null };
+    return { path: null, timedOut: false, aborted: false, errorCode: null };
   }
   if (!fsPromises || typeof fsPromises.stat !== 'function' || typeof fsPromises.readFile !== 'function') {
-    return { path: null, timedOut: false, errorCode: null };
+    return { path: null, timedOut: false, aborted: false, errorCode: null };
   }
   const pathJoin = platform === 'win32' ? path.win32.join : path.join;
   const configPath = pathJoin(codexHome, 'config.toml');
-  const statRes = await withAsyncBudget(() => fsPromises.stat(configPath), budget.deadline, clock);
-  if (statRes.timedOut || budget.exhausted()) {
-    return { path: null, timedOut: true, errorCode: null };
+  const fsOpts = { deadline: budget.deadline, clock: budget.clock, signal: budget.signal };
+  const statRes = await callBoundedFsOp(() => fsPromises.stat(configPath), fsOpts);
+  const statStop = resolveFsStop(statRes, budget, statRes.error);
+  if (statStop) {
+    return { path: null, timedOut: statStop.timedOut, aborted: statStop.aborted, errorCode: null };
   }
   if (statRes.error) {
-    if (isTimeoutError(statRes.error)) return { path: null, timedOut: true, errorCode: null };
-    if (isMissingDirError(statRes.error)) return { path: null, timedOut: false, errorCode: null };
-    return { path: null, timedOut: false, errorCode: sanitizeProbeErrorCode(statRes.error) };
+    if (isMissingDirError(statRes.error)) return { path: null, timedOut: false, aborted: false, errorCode: null };
+    return { path: null, timedOut: false, aborted: false, errorCode: sanitizeProbeErrorCode(statRes.error) };
   }
   if (!statRes.value?.isFile?.() || (Number.isFinite(statRes.value.size) && statRes.value.size > MAX_CONFIG_TOML_BYTES)) {
-    return { path: null, timedOut: false, errorCode: null };
+    return { path: null, timedOut: false, aborted: false, errorCode: null };
   }
-  const readRes = await withAsyncBudget(() => fsPromises.readFile(configPath, 'utf8'), budget.deadline, clock);
-  if (readRes.timedOut || budget.exhausted()) {
-    return { path: null, timedOut: true, errorCode: null };
+  const readRes = await callBoundedFsOp(() => fsPromises.readFile(configPath, 'utf8'), fsOpts);
+  const readStop = resolveFsStop(readRes, budget, readRes.error);
+  if (readStop) {
+    return { path: null, timedOut: readStop.timedOut, aborted: readStop.aborted, errorCode: null };
   }
   if (readRes.error) {
-    if (isTimeoutError(readRes.error)) return { path: null, timedOut: true, errorCode: null };
-    if (isMissingDirError(readRes.error)) return { path: null, timedOut: false, errorCode: null };
-    return { path: null, timedOut: false, errorCode: sanitizeProbeErrorCode(readRes.error) };
+    if (isMissingDirError(readRes.error)) return { path: null, timedOut: false, aborted: false, errorCode: null };
+    return { path: null, timedOut: false, aborted: false, errorCode: sanitizeProbeErrorCode(readRes.error) };
   }
   const parsed = parseCodexCliPathFromConfigToml(typeof readRes.value === 'string' ? readRes.value : String(readRes.value ?? ''));
   if (!parsed || !isAbsoluteLocalPath(parsed, platform)) {
-    return { path: null, timedOut: false, errorCode: null };
+    return { path: null, timedOut: false, aborted: false, errorCode: null };
   }
-  return { path: parsed, timedOut: false, errorCode: null };
+  return { path: parsed, timedOut: false, aborted: false, errorCode: null };
 }
 
 async function readCodexDesktopBinCandidatesAsync({
@@ -541,29 +454,30 @@ async function readCodexDesktopBinCandidatesAsync({
   fsPromises,
   platform,
   budget,
-  clock,
 }) {
   if (platform !== 'win32' || !localAppData || !isAbsoluteLocalPath(localAppData, platform)) {
-    return { candidates: [], timedOut: false, errorCode: null };
+    return { candidates: [], timedOut: false, aborted: false, errorCode: null };
   }
   if (!fsPromises || typeof fsPromises.readdir !== 'function') {
-    return { candidates: [], timedOut: false, errorCode: null };
+    return { candidates: [], timedOut: false, aborted: false, errorCode: null };
   }
   const codexBinDir = path.win32.join(localAppData, 'OpenAI', 'Codex', 'bin');
-  const readRes = await withAsyncBudget(() => fsPromises.readdir(codexBinDir), budget.deadline, clock);
-  if (readRes.timedOut || budget.exhausted()) {
-    return { candidates: [], timedOut: true, errorCode: null };
+  const fsOpts = { deadline: budget.deadline, clock: budget.clock, signal: budget.signal };
+  const readRes = await callBoundedFsOp(() => fsPromises.readdir(codexBinDir), fsOpts);
+  const readStop = resolveFsStop(readRes, budget, readRes.error);
+  if (readStop) {
+    return { candidates: [], timedOut: readStop.timedOut, aborted: readStop.aborted, errorCode: null };
   }
   if (readRes.error) {
-    if (isTimeoutError(readRes.error)) return { candidates: [], timedOut: true, errorCode: null };
-    if (isMissingDirError(readRes.error)) return { candidates: [], timedOut: false, errorCode: null };
-    return { candidates: [], timedOut: false, errorCode: sanitizeProbeErrorCode(readRes.error) };
+    if (isMissingDirError(readRes.error)) return { candidates: [], timedOut: false, aborted: false, errorCode: null };
+    return { candidates: [], timedOut: false, aborted: false, errorCode: sanitizeProbeErrorCode(readRes.error) };
   }
   const entries = Array.isArray(readRes.value) ? readRes.value : [];
   const collected = [];
   for (const rawEntry of entries) {
-    if (budget.exhausted()) {
-      return { candidates: [], timedOut: true, errorCode: null };
+    const loopStop = budget.stopReason();
+    if (loopStop) {
+      return { candidates: [], timedOut: loopStop.timedOut, aborted: loopStop.aborted, errorCode: null };
     }
     const name = typeof rawEntry === 'string' ? rawEntry : rawEntry?.name;
     if (typeof name !== 'string' || !name || name === '.' || name === '..' || /[\\/\0]/.test(name)) {
@@ -573,14 +487,12 @@ async function readCodexDesktopBinCandidatesAsync({
       ? path.win32.join(codexBinDir, name)
       : path.win32.join(codexBinDir, name, 'codex.exe');
     if (typeof fsPromises.stat === 'function') {
-      const statRes = await withAsyncBudget(() => fsPromises.stat(cand), budget.deadline, clock);
-      if (statRes.timedOut || budget.exhausted()) {
-        return { candidates: [], timedOut: true, errorCode: null };
+      const statRes = await callBoundedFsOp(() => fsPromises.stat(cand), fsOpts);
+      const statStop = resolveFsStop(statRes, budget, statRes.error);
+      if (statStop) {
+        return { candidates: [], timedOut: statStop.timedOut, aborted: statStop.aborted, errorCode: null };
       }
-      if (statRes.error) {
-        if (isTimeoutError(statRes.error)) return { candidates: [], timedOut: true, errorCode: null };
-        continue;
-      }
+      if (statRes.error) continue;
       if (!statRes.value?.isFile?.()) continue;
       collected.push({
         path: cand,
@@ -592,12 +504,16 @@ async function readCodexDesktopBinCandidatesAsync({
     }
   }
   collected.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
-  return { candidates: collected.map((item) => item.path), timedOut: false, errorCode: null };
+  return { candidates: collected.map((item) => item.path), timedOut: false, aborted: false, errorCode: null };
 }
 
-async function firstValidCandidateAsync(candidates, { fsImpl, platform, budget, clock }) {
+async function firstValidCandidateAsync(candidates, { fsImpl, platform, budget }) {
   const seen = new Set();
   for (const rawCand of candidates) {
+    const loopStop = budget.stopReason();
+    if (loopStop) {
+      return { exe: null, timedOut: loopStop.timedOut, aborted: loopStop.aborted };
+    }
     if (typeof rawCand !== 'string' || !rawCand.trim()) continue;
     const cand = rawCand.trim();
     const key = platform === 'win32' ? cand.toLowerCase() : cand;
@@ -608,21 +524,24 @@ async function firstValidCandidateAsync(candidates, { fsImpl, platform, budget, 
     const check = await checkRunnableCandidateBounded(cand, {
       fsImpl,
       platform,
-      deadline: budget.deadline,
-      clock,
+      budget,
     });
-    if (check.timedOut || budget.exhausted()) {
-      return { exe: null, timedOut: true };
+    if (check.timedOut || check.aborted) {
+      return { exe: null, timedOut: check.timedOut, aborted: check.aborted };
+    }
+    const postStop = budget.stopReason();
+    if (postStop) {
+      return { exe: null, timedOut: postStop.timedOut, aborted: postStop.aborted };
     }
     if (check.ok) {
-      return { exe: cand, timedOut: false };
+      return { exe: cand, timedOut: false, aborted: false };
     }
   }
-  return { exe: null, timedOut: false };
+  return { exe: null, timedOut: false, aborted: false };
 }
 
 /**
- * 异步探测本机 codex 可执行文件（含 Scoop/Winget/WindowsApps/symlink/8.3 短名/windows-arm64/.cmd/.bat 与不确定态诊断）。
+ * 异步探测本机 codex 可执行文件（含 Scoop/Winget/WindowsApps/symlink/8.3 短名/windows-arm64/.cmd/.bat 与不确定态/中止诊断）。
  */
 export async function probeCodexExe({
   env = process.env,
@@ -631,21 +550,28 @@ export async function probeCodexExe({
   fsImpl = fs,
   execFile = defaultExecFile,
   totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS,
+  signal = null,
   clock = () => Date.now(),
 } = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   const fsPromises = fsImpl?.promises ?? null;
-  const budget = createBudget(totalTimeoutMs, clock);
-  if (budget.exhausted()) {
-    return makeTimeoutResult();
+  const effectiveTotalTimeoutMs = Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0
+    ? Math.floor(totalTimeoutMs)
+    : DEFAULT_TOTAL_TIMEOUT_MS;
+  const budget = createProbeBudget({ totalTimeoutMs: effectiveTotalTimeoutMs, signal, clock });
+  const initialStop = budget.stopReason();
+  if (initialStop) {
+    return makeStopResult(initialStop);
   }
 
   const envExe = readEnvValueCaseInsensitive(safeEnv, 'CODEX_EXE');
   if (envExe) {
-    const envFound = await firstValidCandidateAsync([envExe], { fsImpl, platform, budget, clock });
-    if (envFound.timedOut || budget.exhausted()) {
-      return makeTimeoutResult();
+    const envFound = await firstValidCandidateAsync([envExe], { fsImpl, platform, budget });
+    if (envFound.timedOut || envFound.aborted) {
+      return makeStopResult(envFound);
     }
+    const stopAfterEnv = budget.stopReason();
+    if (stopAfterEnv) return makeStopResult(stopAfterEnv);
     if (envFound.exe) {
       return { exe: envFound.exe, indeterminate: false, timedOut: false, error: null };
     }
@@ -676,11 +602,12 @@ export async function probeCodexExe({
     fsPromises,
     platform,
     budget,
-    clock,
   });
-  if (configRes.timedOut || budget.exhausted()) {
-    return makeTimeoutResult();
+  if (configRes.timedOut || configRes.aborted) {
+    return makeStopResult(configRes);
   }
+  const stopAfterConfig = budget.stopReason();
+  if (stopAfterConfig) return makeStopResult(stopAfterConfig);
   if (configRes.errorCode) {
     indeterminate = true;
     if (!error) error = configRes.errorCode;
@@ -694,11 +621,12 @@ export async function probeCodexExe({
     fsPromises,
     platform,
     budget,
-    clock,
   });
-  if (desktopBinRes.timedOut || budget.exhausted()) {
-    return makeTimeoutResult();
+  if (desktopBinRes.timedOut || desktopBinRes.aborted) {
+    return makeStopResult(desktopBinRes);
   }
+  const stopAfterDesktop = budget.stopReason();
+  if (stopAfterDesktop) return makeStopResult(stopAfterDesktop);
   if (desktopBinRes.errorCode) {
     indeterminate = true;
     if (!error) error = desktopBinRes.errorCode;
@@ -712,14 +640,16 @@ export async function probeCodexExe({
   // 4) VSCode / Antigravity 扩展目录
   if (fsPromises && typeof fsPromises.readdir === 'function') {
     for (const extRoot of buildExtensionRoots({ userProfile, platform })) {
-      const readRes = await withAsyncBudget(() => fsPromises.readdir(extRoot), budget.deadline, clock);
-      if (readRes.timedOut || budget.exhausted()) {
-        return makeTimeoutResult();
+      const readRes = await callBoundedFsOp(() => fsPromises.readdir(extRoot), {
+        deadline: budget.deadline,
+        clock: budget.clock,
+        signal: budget.signal,
+      });
+      const readStop = resolveFsStop(readRes, budget, readRes.error);
+      if (readStop) {
+        return makeStopResult(readStop);
       }
       if (readRes.error) {
-        if (isTimeoutError(readRes.error)) {
-          return makeTimeoutResult();
-        }
         if (!isMissingDirError(readRes.error)) {
           indeterminate = true;
           if (!error) error = sanitizeProbeErrorCode(readRes.error);
@@ -740,10 +670,12 @@ export async function probeCodexExe({
   // 5) 直接扫描 PATH/PATHEXT（无需先派生 where.exe 或 reg.exe）
   candidates.push(...buildPathCandidates(['codex'], { env: safeEnv, platform }));
 
-  const candFound = await firstValidCandidateAsync(candidates, { fsImpl, platform, budget, clock });
-  if (candFound.timedOut || budget.exhausted()) {
-    return makeTimeoutResult();
+  const candFound = await firstValidCandidateAsync(candidates, { fsImpl, platform, budget });
+  if (candFound.timedOut || candFound.aborted) {
+    return makeStopResult(candFound);
   }
+  const stopAfterCands = budget.stopReason();
+  if (stopAfterCands) return makeStopResult(stopAfterCands);
   if (candFound.exe) {
     return { exe: candFound.exe, indeterminate: false, timedOut: false, error: null };
   }
@@ -753,40 +685,47 @@ export async function probeCodexExe({
     const regExe = path.win32.join(winSys.sysRoot, 'System32', 'reg.exe');
     const regStat = await isPresentRegularFileAsync(regExe, {
       fsPromises,
-      deadline: budget.deadline,
-      clock,
+      budget,
     });
-    if (regStat.timedOut || budget.exhausted()) {
-      return makeTimeoutResult();
+    if (regStat.timedOut || regStat.aborted) {
+      return makeStopResult(regStat);
     }
+    const stopBeforeReg = budget.stopReason();
+    if (stopBeforeReg) return makeStopResult(stopBeforeReg);
     if (regStat.present) {
       const pkgKey =
         'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';
-      const listRes = await runBoundedCommandAsync(regExe, ['query', pkgKey, '/f', 'OpenAI.Codex_', '/k'], {
+      const listRes = await runBoundedExecFileAsync(regExe, ['query', pkgKey, '/f', 'OpenAI.Codex_', '/k'], {
         cwd: winSys.sysRoot,
         env: winSys.sysToolEnv,
         execFileFn: execFile,
         deadline: budget.deadline,
-        clock,
+        clock: budget.clock,
+        signal: budget.signal,
       });
-      if (listRes.timedOut || budget.exhausted()) {
-        return makeTimeoutResult();
+      if (listRes.timedOut || listRes.aborted) {
+        return makeStopResult(listRes);
       }
+      const stopAfterRegList = budget.stopReason();
+      if (stopAfterRegList) return makeStopResult(stopAfterRegList);
       if (listRes.errorCode) {
         indeterminate = true;
         if (!error) error = listRes.errorCode;
       } else if (listRes.status === 0 && listRes.stdout) {
         for (const pkg of parseRegPackageKeys(listRes.stdout)) {
-          const valRes = await runBoundedCommandAsync(regExe, ['query', pkg.keyPath, '/v', 'PackageRootFolder'], {
+          const valRes = await runBoundedExecFileAsync(regExe, ['query', pkg.keyPath, '/v', 'PackageRootFolder'], {
             cwd: winSys.sysRoot,
             env: winSys.sysToolEnv,
             execFileFn: execFile,
             deadline: budget.deadline,
-            clock,
+            clock: budget.clock,
+            signal: budget.signal,
           });
-          if (valRes.timedOut || budget.exhausted()) {
-            return makeTimeoutResult();
+          if (valRes.timedOut || valRes.aborted) {
+            return makeStopResult(valRes);
           }
+          const stopAfterRegVal = budget.stopReason();
+          if (stopAfterRegVal) return makeStopResult(stopAfterRegVal);
           if (valRes.errorCode) {
             indeterminate = true;
             if (!error) error = valRes.errorCode;
@@ -796,11 +735,13 @@ export async function probeCodexExe({
           if (pm) {
             const regFound = await firstValidCandidateAsync(
               [path.win32.join(pm[1].trim(), 'app', 'resources', 'codex.exe')],
-              { fsImpl, platform, budget, clock },
+              { fsImpl, platform, budget },
             );
-            if (regFound.timedOut || budget.exhausted()) {
-              return makeTimeoutResult();
+            if (regFound.timedOut || regFound.aborted) {
+              return makeStopResult(regFound);
             }
+            const stopAfterRegFound = budget.stopReason();
+            if (stopAfterRegFound) return makeStopResult(stopAfterRegFound);
             if (regFound.exe) {
               return { exe: regFound.exe, indeterminate: false, timedOut: false, error: null };
             }
@@ -810,37 +751,43 @@ export async function probeCodexExe({
     }
   }
 
-  // 7) Windows 回退：where.exe（同样过滤受保护 MSIX WindowsApps 路径）
+  // 7) Windows 回退：where.exe（仅共享底层受控执行原语，保留 Codex 对非数字系统错误置 indeterminate 的既有契约）
   if (winSys) {
     const whereExe = path.win32.join(winSys.sysRoot, 'System32', 'where.exe');
     const whereStat = await isPresentRegularFileAsync(whereExe, {
       fsPromises,
-      deadline: budget.deadline,
-      clock,
+      budget,
     });
-    if (whereStat.timedOut || budget.exhausted()) {
-      return makeTimeoutResult();
+    if (whereStat.timedOut || whereStat.aborted) {
+      return makeStopResult(whereStat);
     }
+    const stopBeforeWhere = budget.stopReason();
+    if (stopBeforeWhere) return makeStopResult(stopBeforeWhere);
     if (whereStat.present) {
-      const whereRes = await runBoundedCommandAsync(whereExe, ['codex'], {
+      const whereRes = await runBoundedExecFileAsync(whereExe, ['codex'], {
         cwd: winSys.sysRoot,
         env: winSys.sysToolEnv,
         execFileFn: execFile,
         deadline: budget.deadline,
-        clock,
+        clock: budget.clock,
+        signal: budget.signal,
       });
-      if (whereRes.timedOut || budget.exhausted()) {
-        return makeTimeoutResult();
+      if (whereRes.timedOut || whereRes.aborted) {
+        return makeStopResult(whereRes);
       }
+      const stopAfterWhere = budget.stopReason();
+      if (stopAfterWhere) return makeStopResult(stopAfterWhere);
       if (whereRes.errorCode) {
         indeterminate = true;
         if (!error) error = whereRes.errorCode;
       } else if (whereRes.status === 0 && whereRes.stdout) {
         const lines = whereRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-        const whereFound = await firstValidCandidateAsync(lines, { fsImpl, platform, budget, clock });
-        if (whereFound.timedOut || budget.exhausted()) {
-          return makeTimeoutResult();
+        const whereFound = await firstValidCandidateAsync(lines, { fsImpl, platform, budget });
+        if (whereFound.timedOut || whereFound.aborted) {
+          return makeStopResult(whereFound);
         }
+        const stopAfterWhereFound = budget.stopReason();
+        if (stopAfterWhereFound) return makeStopResult(stopAfterWhereFound);
         if (whereFound.exe) {
           return { exe: whereFound.exe, indeterminate: false, timedOut: false, error: null };
         }

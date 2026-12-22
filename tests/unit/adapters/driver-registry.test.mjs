@@ -289,3 +289,51 @@ test('2. rawPrompt 统一上下文装配（AGY / Codex / Hermes）+ 同一份冻
   const hermesCtxPart = hermesPrompt.slice(0, hermesPrompt.indexOf(sep));
   assert.equal(hermesCtxPart, agyCtxPart, '三类驱动共享完全一致的中性材料前缀');
 });
+
+test('3. driver-registry：codex-gpt 正确区分 probe_timeout、indeterminate（probe_failed）与确定未安装', async () => {
+  const cases = [
+    {
+      name: 'EACCES 不确定态',
+      probeResult: { exe: null, indeterminate: true, timedOut: false, error: 'EACCES' },
+      expectedReason: 'probe_failed',
+      expectedWarnings: ['codex_probe_failed'],
+    },
+    {
+      name: 'ABORTED 不确定态',
+      probeResult: { exe: null, indeterminate: true, timedOut: false, error: 'ABORTED' },
+      expectedReason: 'probe_failed',
+      expectedWarnings: ['codex_probe_failed'],
+    },
+    {
+      name: '探测超时',
+      probeResult: { exe: null, indeterminate: true, timedOut: true, error: 'ETIMEDOUT' },
+      expectedReason: 'probe_timeout',
+      expectedWarnings: ['codex_probe_timeout'],
+    },
+    {
+      name: '确定未安装',
+      probeResult: { exe: null, indeterminate: false, timedOut: false, error: null },
+      expectedReason: 'executable_not_found',
+      expectedWarnings: ['codex_not_installed'],
+    },
+  ];
+  for (const tc of cases) {
+    const reg = createDriverRegistry({
+      defaultsOptions: {
+        probeCodex: async () => tc.probeResult,
+      },
+    });
+    const probe = await reg.probe('codex-gpt');
+    assert.equal(probe.available, false, tc.name);
+    assert.equal(probe.exe, null, tc.name);
+    assert.equal(probe.reason, tc.expectedReason, tc.name);
+    assert.deepEqual(probe.warnings, tc.expectedWarnings, tc.name);
+
+    const eff = await reg.resolveEffectiveCapabilities({ driverId: 'codex-gpt', probeResult: probe });
+    assert.equal(eff.ok, false, tc.name);
+    assert.equal(eff.available, false, tc.name);
+    assert.equal(eff.driverId, 'codex-gpt', tc.name);
+    assert.equal(eff.reason, tc.expectedReason, tc.name);
+    assert.deepEqual(eff.warnings, tc.expectedWarnings, tc.name);
+  }
+});

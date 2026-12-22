@@ -102,13 +102,13 @@ function createSingleflightProbeCache({
     if (rawInFlight && rawInFlight.epoch === startEpoch) {
       return rawInFlight;
     }
-    const controller = effectiveTimeoutMs !== null ? new AbortController() : null;
+    const controller = new AbortController();
     const entry = { epoch: startEpoch, promise: null, controller };
     let rawCall;
     try {
       const probeOpts = effectiveTimeoutMs !== null
         ? { env, totalTimeoutMs: effectiveTimeoutMs, signal: controller.signal }
-        : { env };
+        : { env, signal: controller.signal };
       rawCall = Promise.resolve(probeFn(probeOpts));
     } catch (err) {
       rawCall = Promise.reject(err);
