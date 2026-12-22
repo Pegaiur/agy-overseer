@@ -12,7 +12,11 @@ import {
   isPlainObject,
   pickNonEmptyString,
 } from '../shared/primitives.mjs';
-import { normalizeLocalWinPathLexical, realpathSafe } from '../platform/fs-security.mjs';
+import {
+  normalizeLocalWinPathLexical,
+  realpathSafe,
+  trimIncompleteUtf8Tail,
+} from '../platform/fs-security.mjs';
 import { resolveRealExistingDir } from '../platform/workspace.mjs';
 import { normalizeGitStatusRelPath } from './worktree-diff-parse.mjs';
 
@@ -31,43 +35,6 @@ function formatSourceMetaValue(value) {
   if (value === undefined) return '未提供';
   if (value === null) return 'null';
   return String(value);
-}
-
-/**
- * 若按字节前缀读取且尚未到达文件末尾，丢弃截断处不完整的 UTF-8 尾字符，防止产生 U+FFFD。
- */
-export function trimIncompleteUtf8Tail(buffer, totalRead, totalBytes) {
-  let validLen = totalRead;
-  if (totalRead < totalBytes && validLen > 0) {
-    let leadIdx = validLen - 1;
-    let contCount = 0;
-    while (leadIdx >= 0 && contCount < 3 && (buffer[leadIdx] & 0xc0) === 0x80) {
-      leadIdx -= 1;
-      contCount += 1;
-    }
-    if (leadIdx >= 0) {
-      const lead = buffer[leadIdx];
-      let expected = 1;
-      if (lead >= 0xc2 && lead <= 0xdf) expected = 2;
-      else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
-      else if (lead >= 0xf0 && lead <= 0xf4) expected = 4;
-      const actual = validLen - leadIdx;
-      if (expected > 1 && actual < expected) {
-        let validPrefix = true;
-        if (actual >= 2) {
-          const b1 = buffer[leadIdx + 1];
-          if (lead === 0xe0 && b1 < 0xa0) validPrefix = false;
-          else if (lead === 0xed && b1 > 0x9f) validPrefix = false;
-          else if (lead === 0xf0 && b1 < 0x90) validPrefix = false;
-          else if (lead === 0xf4 && b1 > 0x8f) validPrefix = false;
-        }
-        if (validPrefix && totalBytes - leadIdx >= expected) {
-          validLen = leadIdx;
-        }
-      }
-    }
-  }
-  return validLen;
 }
 
 /**

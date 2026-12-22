@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isNetworkPath, normalizeWinPath } from '../shared/paths.mjs';
 import { MAX_SIGNAL_BYTES, isValidSignalId, parseSignalJsonV1 } from '../shared/wait.mjs';
+import { realpathSafe } from '../platform/fs-security.mjs';
 
 export const DEFAULT_SIGNALS_DIR = path.join(os.tmpdir(), 'agy-overseer-signals');
 
@@ -34,20 +35,6 @@ function sameDirIdentity(a, b) {
   );
 }
 
-function realpathNative(p) {
-  if (typeof fs.realpathSync?.native === 'function') {
-    try {
-      return fs.realpathSync.native(p);
-    } catch (err) {
-      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
-        return fs.realpathSync(p);
-      }
-      throw err;
-    }
-  }
-  return fs.realpathSync(p);
-}
-
 function resolveSafeExistingDir(rawDir) {
   if (typeof rawDir !== 'string' || rawDir.trim().length === 0 || rawDir.includes('\0') || isNetworkPath(rawDir)) {
     return null;
@@ -63,7 +50,7 @@ function resolveSafeExistingDir(rawDir) {
   }
   try {
     // 放行符号链接/Junction 与 Windows 8.3 短路径：先取 realpath 核验非网络路径，再对真实目录 lstat 取身份
-    const rawReal = realpathNative(normDir);
+    const rawReal = realpathSafe(normDir);
     if (isNetworkPath(rawReal)) return null;
     const realDir = normalizeLocalPath(rawReal);
     const realStat = fs.lstatSync(realDir, { bigint: true });
@@ -83,7 +70,7 @@ function readValidSignalSync(filePath, expectedId, realDir) {
     if (!st.isFile() || st.size <= 0 || st.size > MAX_SIGNAL_BYTES) {
       return null;
     }
-    const rawReal = realpathNative(filePath);
+    const rawReal = realpathSafe(filePath);
     if (isNetworkPath(rawReal)) return null;
     const realFile = normalizeLocalPath(rawReal);
     const parent = process.platform === 'win32' ? path.win32.dirname(realFile) : path.dirname(realFile);

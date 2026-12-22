@@ -3,17 +3,20 @@ import { execFile as defaultExecFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isNetworkPath } from '../shared/paths.mjs';
+import { parseCodexCliPathFromConfigToml } from './codex-config-toml.mjs';
 import {
   buildPackageManagerCandidates,
   buildPathCandidates,
   isProtectedWindowsAppsPath,
   isRunnableCandidateAsync,
-  readEnvValueCaseInsensitive,
   resolveLocalAppDataDir,
   resolveUserProfileDir,
-  resolveWinSystemRoot,
 } from './discovery.mjs';
+import {
+  isStrictCandidatePath,
+  readEnvValueCaseInsensitive,
+  resolveWindowsSystemRoot,
+} from './fs-security.mjs';
 import {
   callBoundedFsOp,
   createProbeBudget,
@@ -148,271 +151,13 @@ function resolveCodexHomeDir(env, { userProfile, platform }) {
   return home ? pathJoin(home, '.codex') : '';
 }
 
-function isAbsoluteLocalPath(filePath, platform) {
-  if (typeof filePath !== 'string' || filePath.includes('\0')) return false;
-  const trimmed = filePath.trim();
-  if (!trimmed || isNetworkPath(filePath) || isNetworkPath(trimmed)) return false;
-  if (platform === 'win32') {
-    return /^[A-Za-z]:[\\/]/.test(trimmed) && !trimmed.slice(2).includes(':');
-  }
-  return path.posix.isAbsolute(trimmed);
-}
-
-function parseTomlSingleLineString(rawValue) {
-  if (typeof rawValue !== 'string') return null;
-  const trimmed = rawValue.trim();
-  if (!trimmed) return null;
-  const quote = trimmed[0];
-  if (quote !== '"' && quote !== "'") return null;
-  // 拒绝多行字符串 '''...''' / """..."""
-  if (trimmed.length >= 3 && trimmed[1] === quote && trimmed[2] === quote) return null;
-
-  let value = '';
-  let closeIdx = -1;
-  if (quote === "'") {
-    closeIdx = trimmed.indexOf("'", 1);
-    if (closeIdx < 0) return null;
-    value = trimmed.slice(1, closeIdx);
-  } else {
-    for (let i = 1; i < trimmed.length; i += 1) {
-      const ch = trimmed[i];
-      if (ch === '"') {
-        closeIdx = i;
-        break;
-      }
-      if (ch !== '\\') {
-        value += ch;
-        continue;
-      }
-      if (i + 1 >= trimmed.length) return null;
-      const esc = trimmed[i + 1];
-      i += 1;
-      if (esc === '\\' || esc === '"') {
-        value += esc;
-      } else if (esc === 'b') {
-        value += '\b';
-      } else if (esc === 'f') {
-        value += '\f';
-      } else if (esc === 'n') {
-        value += '\n';
-      } else if (esc === 'r') {
-        value += '\r';
-      } else if (esc === 't') {
-        value += '\t';
-      } else if (esc === 'u' || esc === 'U') {
-        const hexLen = esc === 'u' ? 4 : 8;
-        const hex = trimmed.slice(i + 1, i + 1 + hexLen);
-        if (hex.length !== hexLen || !/^[0-9a-fA-F]+$/.test(hex)) return null;
-        const codePoint = Number.parseInt(hex, 16);
-        if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return null;
-        value += String.fromCodePoint(codePoint);
-        i += hexLen;
-      } else {
-        return null;
-      }
-    }
-    if (closeIdx < 0) return null;
-  }
-
-  const trailing = trimmed.slice(closeIdx + 1).trim();
-  if (trailing.length > 0 && !trailing.startsWith('#')) return null;
-  if (!value.trim() || /[\r\n\0]/.test(value)) return null;
-  return value.trim();
-}
-
-function findClosingTripleQuote(text, startIdx, quote) {
-  let i = startIdx;
-  while (i < text.length) {
-    const ch = text[i];
-    if (quote === '"' && ch === '\\') {
-      i += 2;
-      continue;
-    }
-    if (ch === quote) {
-      let count = 1;
-      while (i + count < text.length && text[i + count] === quote) {
-        count += 1;
-      }
-      if (count >= 3) {
-        return i + count;
-      }
-      i += count;
-      continue;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function skipTomlHorizontalWs(text, idx) {
-  let i = idx;
-  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
-  return i;
-}
-
-function skipTomlLine(text, idx) {
-  let i = idx;
-  while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i += 1;
-  if (i < text.length && text[i] === '\r') i += 1;
-  if (i < text.length && text[i] === '\n') i += 1;
-  return i;
-}
-
-function parseTomlTopLevelAssignment(line, targetKeyLower) {
-  let i = skipTomlHorizontalWs(line, 0);
-  if (i >= line.length) return null;
-  let key = '';
-  const ch = line[i];
-  if (ch === "'") {
-    const closeIdx = line.indexOf("'", i + 1);
-    if (closeIdx < 0) return null;
-    key = line.slice(i + 1, closeIdx);
-    i = closeIdx + 1;
-  } else if (ch === '"') {
-    let closed = false;
-    i += 1;
-    while (i < line.length) {
-      const sc = line[i];
-      if (sc === '"') {
-        i += 1;
-        closed = true;
-        break;
-      }
-      if (sc !== '\\') {
-        key += sc;
-        i += 1;
-        continue;
-      }
-      if (i + 1 >= line.length) return null;
-      const esc = line[i + 1];
-      i += 2;
-      if (esc === '\\' || esc === '"') {
-        key += esc;
-      } else if (esc === 'u' || esc === 'U') {
-        const hexLen = esc === 'u' ? 4 : 8;
-        const hex = line.slice(i, i + hexLen);
-        if (hex.length !== hexLen || !/^[0-9a-fA-F]+$/.test(hex)) return null;
-        const codePoint = Number.parseInt(hex, 16);
-        if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return null;
-        key += String.fromCodePoint(codePoint);
-        i += hexLen;
-      } else {
-        return null;
-      }
-    }
-    if (!closed) return null;
-  } else {
-    const start = i;
-    while (i < line.length && /[A-Za-z0-9_-]/.test(line[i])) i += 1;
-    if (i === start) return null;
-    key = line.slice(start, i);
-  }
-  i = skipTomlHorizontalWs(line, i);
-  if (line[i] !== '=' || key.toLowerCase() !== targetKeyLower) return null;
-  return line.slice(i + 1);
-}
-
-function skipTomlStatement(text, startIdx) {
-  let i = startIdx;
-  let arrayDepth = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '#') {
-      if (arrayDepth === 0) {
-        return skipTomlLine(text, i);
-      }
-      i = skipTomlLine(text, i);
-      continue;
-    }
-    if (ch === '\r' || ch === '\n') {
-      if (arrayDepth === 0) {
-        return skipTomlLine(text, i);
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (text[i + 1] === ch && text[i + 2] === ch) {
-        const end = findClosingTripleQuote(text, i + 3, ch);
-        if (end < 0) return text.length;
-        i = end;
-        continue;
-      }
-      i += 1;
-      while (i < text.length) {
-        const sc = text[i];
-        if (ch === '"' && sc === '\\') {
-          i += 2;
-          continue;
-        }
-        if (sc === ch) {
-          i += 1;
-          break;
-        }
-        if (sc === '\r' || sc === '\n') {
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '[') {
-      arrayDepth += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === ']' && arrayDepth > 0) {
-      arrayDepth -= 1;
-      i += 1;
-      continue;
-    }
-    i += 1;
-  }
-  return text.length;
-}
-
-function parseCodexCliPathFromConfigToml(content) {
-  if (typeof content !== 'string' || !content) return null;
-  const text = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
-  let i = 0;
-  while (i < text.length) {
-    i = skipTomlHorizontalWs(text, i);
-    if (i >= text.length) break;
-    const ch = text[i];
-    if (ch === '\r' || ch === '\n') {
-      i += 1;
-      continue;
-    }
-    if (ch === '#') {
-      i = skipTomlLine(text, i);
-      continue;
-    }
-    // 仅读取顶层 CODEX_CLI_PATH，进入任意 [table] 后停止，避免误读嵌套 env
-    if (ch === '[') break;
-
-    const lineEnd = text.indexOf('\n', i);
-    const crIdx = text.indexOf('\r', i);
-    let eol = text.length;
-    if (lineEnd >= 0 && lineEnd < eol) eol = lineEnd;
-    if (crIdx >= 0 && crIdx < eol) eol = crIdx;
-    const line = text.slice(i, eol).trim();
-    const rawAssigned = parseTomlTopLevelAssignment(line, 'codex_cli_path');
-    if (rawAssigned !== null) {
-      return parseTomlSingleLineString(rawAssigned);
-    }
-    // 完整跳过当前顶层语句（兼容带引号键、"""..."""/'''...''' 多行字符串与跨行数组）
-    i = skipTomlStatement(text, i);
-  }
-  return null;
-}
-
 async function readCodexCliPathFromConfigAsync({
   codexHome,
   fsPromises,
   platform,
   budget,
 }) {
-  if (!codexHome || !isAbsoluteLocalPath(codexHome, platform)) {
+  if (!codexHome || !isStrictCandidatePath(codexHome, platform)) {
     return { path: null, timedOut: false, aborted: false, errorCode: null };
   }
   if (!fsPromises || typeof fsPromises.stat !== 'function' || typeof fsPromises.readFile !== 'function') {
@@ -443,7 +188,7 @@ async function readCodexCliPathFromConfigAsync({
     return { path: null, timedOut: false, aborted: false, errorCode: sanitizeProbeErrorCode(readRes.error) };
   }
   const parsed = parseCodexCliPathFromConfigToml(typeof readRes.value === 'string' ? readRes.value : String(readRes.value ?? ''));
-  if (!parsed || !isAbsoluteLocalPath(parsed, platform)) {
+  if (!parsed || !isStrictCandidatePath(parsed, platform)) {
     return { path: null, timedOut: false, aborted: false, errorCode: null };
   }
   return { path: parsed, timedOut: false, aborted: false, errorCode: null };
@@ -455,7 +200,7 @@ async function readCodexDesktopBinCandidatesAsync({
   platform,
   budget,
 }) {
-  if (platform !== 'win32' || !localAppData || !isAbsoluteLocalPath(localAppData, platform)) {
+  if (platform !== 'win32' || !localAppData || !isStrictCandidatePath(localAppData, platform)) {
     return { candidates: [], timedOut: false, aborted: false, errorCode: null };
   }
   if (!fsPromises || typeof fsPromises.readdir !== 'function') {
@@ -591,7 +336,7 @@ export async function probeCodexExe({
   const archSubdirs = getWindowsArchSubdirs(arch);
   const winSys = platform === 'win32'
     ? {
-        sysRoot: resolveWinSystemRoot(safeEnv),
+        sysRoot: resolveWindowsSystemRoot(safeEnv),
         sysToolEnv: { ...safeEnv, NoDefaultCurrentDirectoryInExePath: '1' },
       }
     : null;

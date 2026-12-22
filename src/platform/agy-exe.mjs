@@ -6,9 +6,9 @@ import {
   discoverExecutableAsync,
   discoverExecutableSync,
   isRunnableCandidateAsync,
-  readEnvValueCaseInsensitive,
   resolveLocalAppDataDir,
 } from './discovery.mjs';
+import { readEnvValueCaseInsensitive } from './fs-security.mjs';
 
 const AGY_NOT_FOUND_MESSAGE =
   '[agy-acp] 未能定位本机 agy 可执行文件，可通过环境变量 AGY_EXE 指定路径。';

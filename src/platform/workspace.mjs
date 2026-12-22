@@ -12,11 +12,11 @@ import {
 } from '../shared/workspace.mjs';
 import {
   discoverExecutableSync,
-  readEnvValueCaseInsensitive,
   resolveLocalAppDataDir,
   resolveScoopRootDir,
   resolveSpawnSpec,
 } from './discovery.mjs';
+import { readEnvValueCaseInsensitive, realpathSafe } from './fs-security.mjs';
 
 const DEFAULT_GIT_PROBE_TIMEOUT_MS = 10_000;
 const DEFAULT_GIT_PROBE_CACHE_TTL_MS = 5_000;
@@ -66,20 +66,6 @@ export function resolveGitExecutable({
   throw new Error('[workspace] 未能定位本机 git 可执行文件，可通过环境变量 GIT_EXE 指定。');
 }
 
-function realpathNativeOrFallback(targetPath, fsImpl) {
-  if (typeof fsImpl?.realpathSync?.native === 'function') {
-    try {
-      return fsImpl.realpathSync.native(targetPath);
-    } catch (err) {
-      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
-        return fsImpl.realpathSync(targetPath);
-      }
-      throw err;
-    }
-  }
-  return fsImpl.realpathSync(targetPath);
-}
-
 /**
  * 解析存在目录的真实物理路径（兼容 symlink / Junction / Windows 8.3 短名，不再因 realpath !== norm 拒接）。
  */
@@ -125,7 +111,7 @@ export function resolveRealExistingDir(
 
   let rawReal;
   try {
-    rawReal = realpathNativeOrFallback(decoded.path, fsImpl);
+    rawReal = realpathSafe(decoded.path, { fsImpl });
   } catch (err) {
     return {
       ok: false,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
 import { findCodexExe, probeCodexExe, resolveCodexExe } from '../../../src/platform/codex-exe.mjs';
+import { parseCodexCliPathFromConfigToml } from '../../../src/platform/codex-config-toml.mjs';
 import { runBoundedExecFileAsync } from '../../../src/platform/probe-budget.mjs';
 
 const noopExecFile = () => {
@@ -278,11 +279,17 @@ test('6. config.toml 解析正确跨越 TOML 多行字符串、转义引号、�
     ['多行数组含行内 # 注释与嵌套子数组不丢失深度', `tags = [ # group\n  ["a"],\n  "[table]", # nested comment\n  "CODEX_CLI_PATH = '${oldExe}'",\n]\nCODEX_CLI_PATH = '${currentExe}'`],
     ['顶层双引号带大小写键名', `"Codex_Cli_Path" = '${currentExe}'\n`],
     ['顶层单引号小写键名且跳过点号键', `"CODEX_CLI_PATH".sub = '${oldExe}'\n'codex_cli_path' = '${currentExe}'`],
+    ['多行 inline table 内含诱饵与嵌套花括号/[table] 且文字列含 }', `env = { # inline table\n  mark = "} not closing {",\n  nested = { a = "[table]" },\n  CODEX_CLI_PATH = '${oldExe}',\n}\nCODEX_CLI_PATH = '${currentExe}'`],
+    ['双引号键保持转义限制（\\t 不解码为制表符）与值允许 \\t/\\u 转义', `"CODEX\\tCLI" = '${oldExe}'\n"CODEX_\\u0043LI_PATH" = "${currentExe}"`],
   ];
   for (const [name, toml] of cases) {
     const fsImpl = makeFakeWinFs({ files: new Map([[oldExe, { mtimeMs: 1_000 }], [currentExe, { mtimeMs: 1_000 }], [path.win32.join(codexHome, 'config.toml'), { content: toml }]]) });
     assert.equal((await probeWin({ USERPROFILE: userProfile, LOCALAPPDATA: 'C:\\Users\\demo\\empty-local', PATH: '' }, fsImpl)).exe, currentExe, name);
   }
+  assert.equal(parseCodexCliPathFromConfigToml(`env = {\n  CODEX_CLI_PATH = '${oldExe}'`), null, '未闭合 inline table 应安全返回 null');
+  assert.equal(parseCodexCliPathFromConfigToml('CODEX_CLI_PATH = "C:/Tools/a\\tb.exe"'), 'C:/Tools/a\tb.exe');
+  assert.equal(parseCodexCliPathFromConfigToml('CODEX_CLI_PATH = "C:/Tools/a\\nb.exe"'), null);
+  assert.equal(parseCodexCliPathFromConfigToml('"codex_cli_path\\t" = "C:/Tools/a.exe"'), null);
 });
 
 test('7. Scoop 与 WinGet 候选优先级高于 Microsoft\\WindowsApps App Execution Alias', async () => {

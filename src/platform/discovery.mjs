@@ -3,7 +3,12 @@ import { execFile as defaultExecFile, spawnSync as defaultSpawnSync } from 'node
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isNetworkPath } from '../shared/paths.mjs';
+import {
+  isStrictCandidatePath,
+  readEnvValueCaseInsensitive,
+  realpathSafe,
+  resolveWindowsSystemRoot,
+} from './fs-security.mjs';
 import {
   callBoundedFsOp,
   callWithBudgetAndSignal,
@@ -39,23 +44,15 @@ export function isProtectedWindowsAppsPath(filePath, platform = process.platform
 }
 
 function resolveRealPathSync(filePath, fsImpl) {
-  if (typeof fsImpl?.realpathSync?.native === 'function') {
-    try {
-      const resolved = fsImpl.realpathSync.native(filePath);
-      return typeof resolved === 'string' && resolved.trim() ? resolved.trim() : null;
-    } catch (err) {
-      if (!isRealpathFallbackErrno(err)) return null;
-    }
+  if (typeof fsImpl?.realpathSync?.native !== 'function' && typeof fsImpl?.realpathSync !== 'function') {
+    return null;
   }
-  if (typeof fsImpl?.realpathSync === 'function') {
-    try {
-      const resolved = fsImpl.realpathSync(filePath);
-      return typeof resolved === 'string' && resolved.trim() ? resolved.trim() : null;
-    } catch {
-      return null;
-    }
+  try {
+    const resolved = realpathSafe(filePath, { fsImpl });
+    return typeof resolved === 'string' && resolved.trim() ? resolved.trim() : null;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function callCallbackRealpath(fn, filePath) {
@@ -148,20 +145,6 @@ export async function resolveRealPathBoundedAsync(
   return { realPath: null, timedOut: false, aborted: false, errorCode: lastErrorCode };
 }
 
-export function readEnvValueCaseInsensitive(env, name) {
-  if (!env || typeof env !== 'object') return '';
-  if (typeof env[name] === 'string' && env[name].trim().length > 0) {
-    return env[name].trim();
-  }
-  const upper = name.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper && typeof v === 'string' && v.trim().length > 0) {
-      return v.trim();
-    }
-  }
-  return '';
-}
-
 function hasEnvKeyCaseInsensitive(env, name) {
   if (!env || typeof env !== 'object') return false;
   if (Object.hasOwn(env, name)) return true;
@@ -199,14 +182,6 @@ export function resolveScoopRootDir(env, { platform = process.platform } = {}) {
   return userProfile ? pathJoin(userProfile, 'scoop') : '';
 }
 
-export function resolveWinSystemRoot(env) {
-  const raw = readEnvValueCaseInsensitive(env, 'SYSTEMROOT') || readEnvValueCaseInsensitive(env, 'WINDIR');
-  if (raw && /^[A-Za-z]:[\\/]/.test(raw) && !isNetworkPath(raw)) {
-    return raw.replace(/[\\/]+$/, '');
-  }
-  return 'C:\\Windows';
-}
-
 export function isCmdShim(filePath) {
   return typeof filePath === 'string' && CMD_SHIM_RE.test(filePath.trim());
 }
@@ -224,7 +199,7 @@ export function resolveSpawnSpec(exePath, args = [], { platform = process.platfo
     if (cleanExe.includes('"') || safeArgs.some((a) => a.includes('"'))) {
       throw new Error('[discovery] Windows 批处理路径及启动参数不允许包含双引号');
     }
-    const comspec = readEnvValueCaseInsensitive(env, 'COMSPEC') || path.win32.join(resolveWinSystemRoot(env), 'System32', 'cmd.exe');
+    const comspec = readEnvValueCaseInsensitive(env, 'COMSPEC') || path.win32.join(resolveWindowsSystemRoot(env), 'System32', 'cmd.exe');
     const quoteCmdToken = (part) => {
       const escaped = part
         .replace(/(\\+)(?=%)/g, '$1$1')
@@ -291,15 +266,7 @@ function hasExplicitPathSeparator(raw) {
 }
 
 function isCandidateStringValid(filePath, platform) {
-  if (typeof filePath !== 'string' || filePath.includes('\0')) return null;
-  const trimmed = filePath.trim();
-  if (!trimmed || isNetworkPath(filePath) || isNetworkPath(trimmed)) return null;
-  if (platform === 'win32') {
-    if (!/^[A-Za-z]:[\\/]/.test(trimmed)) return null;
-    if (trimmed.slice(2).includes(':')) return null;
-    return trimmed;
-  }
-  return path.posix.isAbsolute(trimmed) ? trimmed : null;
+  return isStrictCandidatePath(filePath, platform) ? filePath.trim() : null;
 }
 
 /**
@@ -513,7 +480,7 @@ function dedupeCandidates(list, platform) {
 
 function runWhereFallbackSync(name, { env, fsImpl, spawnSyncFn, platform }) {
   if (platform !== 'win32') return [];
-  const sysRoot = resolveWinSystemRoot(env);
+  const sysRoot = resolveWindowsSystemRoot(env);
   const whereExe = path.win32.join(sysRoot, 'System32', 'where.exe');
   if (!isRunnableCandidateSync(whereExe, { fsImpl, platform })) return [];
   try {
@@ -552,7 +519,7 @@ async function runWhereFallbackAsync(
   if (platform !== 'win32') return { hits: [], timedOut: false, aborted: false };
   const initialStop = classifyBudgetAbort(deadline, clock, signal);
   if (initialStop) return { hits: [], timedOut: initialStop.timedOut, aborted: initialStop.aborted };
-  const sysRoot = resolveWinSystemRoot(env);
+  const sysRoot = resolveWindowsSystemRoot(env);
   const whereExe = path.win32.join(sysRoot, 'System32', 'where.exe');
   let whereStop = null;
   const whereRunnable = await isRunnableCandidateAsync(whereExe, {
