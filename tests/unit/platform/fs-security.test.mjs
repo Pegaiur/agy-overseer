@@ -17,7 +17,7 @@ import {
   withConfigWriteLock,
   writeJsonAtomic,
 } from '../../../src/platform/fs-security.mjs';
-import { withTempDir } from '../../support/env.mjs';
+import { resolveTestPath, withTempDir } from '../../support/env.mjs';
 
 test('1. resolveRealLocalDir 规范化本地目录、拦截 UNC/设备路径/空字节/文件，允许 symlink/8.3 短名解析', (t) => {
   const tmpDir = withTempDir(t, 'agy-overseer-real-dir-');
@@ -193,4 +193,48 @@ test('5. assertRelativeSafePath、writeJsonAtomic 与 withConfigWriteLock 常规
   });
   assert.equal(res, 'first');
   assert.equal(fs.existsSync(path.join(tmpDir, '.config-write.lock')), false);
+});
+
+test('6. realpathSafe 与 resolveTestPath：.native 展开 8.3 短名、EPERM/EACCES 回落与错误传播一致', () => {
+  const shortPath = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\ovsr-demo';
+  const longPath = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\ovsr-demo';
+
+  // 普通 realpathSync 保留短名、.native 展开长名时，平台与测试底座均返回长名
+  const shortVsNativeFs = {
+    realpathSync: Object.assign(
+      () => shortPath,
+      { native: () => longPath },
+    ),
+  };
+  assert.equal(realpathSafe(shortPath, { fsImpl: shortVsNativeFs }), longPath);
+  assert.equal(resolveTestPath(shortPath, { fsImpl: shortVsNativeFs }), longPath);
+
+  // .native 报 EPERM / EACCES 时回落纯 JS realpathSync
+  for (const code of ['EPERM', 'EACCES']) {
+    const fallbackFs = {
+      realpathSync: Object.assign(
+        () => shortPath,
+        { native() { throw Object.assign(new Error(code), { code }); } },
+      ),
+    };
+    assert.equal(realpathSafe(shortPath, { fsImpl: fallbackFs }), shortPath, `${code} 应回落 realpathSync`);
+    assert.equal(resolveTestPath(shortPath, { fsImpl: fallbackFs }), shortPath, `${code} 下测试路径助手应回落 realpathSync`);
+  }
+
+  // 非 EPERM/EACCES 错误：realpathSafe 向外传播，resolveTestPath 捕获并回落 path.resolve
+  const enoentFs = {
+    realpathSync: Object.assign(
+      () => { throw new Error('不应回落普通 realpathSync'); },
+      { native() { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } },
+    ),
+  };
+  assert.throws(() => realpathSafe(shortPath, { fsImpl: enoentFs }), (err) => err?.code === 'ENOENT');
+  assert.equal(resolveTestPath(shortPath, { fsImpl: enoentFs }), path.resolve(shortPath));
+
+  // 普通 realpathSync（无 .native）抛错时同样传播 / 回落
+  const noNativeErrFs = {
+    realpathSync() { throw Object.assign(new Error('EIO'), { code: 'EIO' }); },
+  };
+  assert.throws(() => realpathSafe(shortPath, { fsImpl: noNativeErrFs }), (err) => err?.code === 'EIO');
+  assert.equal(resolveTestPath(shortPath, { fsImpl: noNativeErrFs }), path.resolve(shortPath));
 });

@@ -38,6 +38,7 @@ import {
 } from '../support/env.mjs';
 import {
   assertBoardHtmlSafe,
+  buildPsExtractEnv,
   createIsolatedHome,
   extractZipArchive,
   runMcpSession,
@@ -401,4 +402,53 @@ test('脱仓路径 2：发行 ZIP 解包至中文空格路径冷启闭环（含 
     env: iso.env,
     expectSidecarL2: true,
   });
+});
+
+test('Windows 解包环境隔离：大小写混合 PSModulePath 在子进程副本剥离且不改父环境，Unicode 路径走环境变量', (t) => {
+  const iso = createIsolatedHome(t, {
+    prefix: 'ovsr-ps-env-',
+    homeName: '中文 用户',
+    dataName: '数据 目录',
+    cwdName: '解包 目标',
+  });
+  const unicodeZip = path.join(iso.baseTmp, '归档 测试 包.zip');
+  const unicodeDest = path.join(iso.baseTmp, '解压 输出 目录');
+  const parentPsSnap = Object.entries(process.env).filter(([k]) => k.toLowerCase() === 'psmodulepath');
+
+  const pollutedBaseEnv = {
+    ...process.env,
+    PSModulePath: 'C:\\pwsh7\\Modules',
+    psmodulepath: 'C:\\pwsh7-lower\\Modules',
+    PsModulePath: 'C:\\pwsh7-mixed\\Modules',
+  };
+  const childEnv = buildPsExtractEnv(pollutedBaseEnv, unicodeZip, unicodeDest);
+  assert.deepEqual(
+    Object.keys(childEnv).filter((k) => k.toLowerCase() === 'psmodulepath'),
+    [],
+    '子进程环境副本必须大小写不敏感剥离全部 PSModulePath 键',
+  );
+  assert.equal(childEnv.OVSR_ZIP, unicodeZip);
+  assert.equal(childEnv.OVSR_DEST, unicodeDest);
+  assert.equal(pollutedBaseEnv.PSModulePath, 'C:\\pwsh7\\Modules', '不得修改传入的父环境副本');
+  assert.equal(pollutedBaseEnv.psmodulepath, 'C:\\pwsh7-lower\\Modules');
+  assert.equal(pollutedBaseEnv.PsModulePath, 'C:\\pwsh7-mixed\\Modules');
+  assert.deepEqual(
+    Object.entries(process.env).filter(([k]) => k.toLowerCase() === 'psmodulepath'),
+    parentPsSnap,
+    '不得修改当前进程 process.env',
+  );
+
+  // 真实打包并携带混合大小写 PSModulePath 污染调用 extractZipArchive 解包到含中文空格路径
+  const payloadDir = path.join(iso.baseTmp, '源 文件');
+  fs.mkdirSync(payloadDir, { recursive: true });
+  fs.writeFileSync(path.join(payloadDir, '说明.txt'), '中文解包验证 OK', 'utf8');
+  fs.writeFileSync(unicodeZip, packZipFromDir(payloadDir));
+
+  extractZipArchive(unicodeZip, unicodeDest, { env: pollutedBaseEnv });
+  assert.equal(fs.readFileSync(path.join(unicodeDest, '说明.txt'), 'utf8'), '中文解包验证 OK');
+  assert.equal(pollutedBaseEnv.PSModulePath, 'C:\\pwsh7\\Modules');
+  assert.deepEqual(
+    Object.entries(process.env).filter(([k]) => k.toLowerCase() === 'psmodulepath'),
+    parentPsSnap,
+  );
 });

@@ -7,7 +7,7 @@ import readline from 'node:readline';
 import vm from 'node:vm';
 import { OVERSEER_VERSION } from '../../../src/shared/contract.mjs';
 import { resolveWindowsSystemRoot } from '../../../src/platform/fs-security.mjs';
-import { buildCleanEnv, removeDirWithRetry, withTempDir } from '../env.mjs';
+import { buildCleanEnv, removeDirWithRetry, resolveTestPath, withTempDir } from '../env.mjs';
 
 export function createIsolatedHome(
   t,
@@ -185,28 +185,32 @@ export async function runMcpSession({ runMcpPath, pluginRoot, pluginData, cwd, e
   }
 }
 
-function toLongRealPath(p) {
-  const resolved = path.resolve(p);
-  try {
-    return typeof fs.realpathSync.native === 'function'
-      ? fs.realpathSync.native(resolved)
-      : fs.realpathSync(resolved);
-  } catch {
-    return resolved;
+/**
+ * 构造 Windows PowerShell 解包子进程环境副本：大小写不敏感剥离 PSModulePath（防 pwsh 7 跨版本污染 PS 5.1），不修改父进程环境。
+ */
+export function buildPsExtractEnv(baseEnv, zipPath, targetDir) {
+  const psEnv = { ...baseEnv };
+  for (const key of Object.keys(psEnv)) {
+    if (key.toLowerCase() === 'psmodulepath') {
+      delete psEnv[key];
+    }
   }
+  psEnv.OVSR_ZIP = zipPath;
+  psEnv.OVSR_DEST = targetDir;
+  return psEnv;
 }
 
-export function extractZipArchive(zipPath, targetDir) {
+export function extractZipArchive(zipPath, targetDir, { env = process.env } = {}) {
   fs.mkdirSync(targetDir, { recursive: true });
   // Windows 下 System32\tar.exe 走 ANSI argv，英文 CP1252 runner 会损坏中文路径；
-  // 而 GitHub Actions 外层 pwsh 7 会经 PSModulePath 污染 Windows PowerShell 5.1 的 Expand-Archive 模块。
+  // 而 GitHub Actions 外层 pwsh 7 会经 PSModulePath 污染 Windows PowerShell 5.1。
   // 改用 .NET 4.5+ / .NET 8+ 通用 2 参数原生 ZipFile::ExtractToDirectory + UTF-16 环境变量传参，
-  // 零模块加载、免受 PSModulePath 与代码页污染，并经 realpathSync.native 展开 8.3 短路径。
-  const longZipPath = process.platform === 'win32' ? toLongRealPath(zipPath) : zipPath;
-  const longTargetDir = process.platform === 'win32' ? toLongRealPath(targetDir) : targetDir;
+  // 在子进程环境副本中大小写不敏感剥离 PSModulePath，并经 resolveTestPath（委托 realpathSafe）展开 8.3 短路径。
+  const longZipPath = process.platform === 'win32' ? resolveTestPath(zipPath) : zipPath;
+  const longTargetDir = process.platform === 'win32' ? resolveTestPath(targetDir) : targetDir;
   const res = process.platform === 'win32'
     ? spawnSync(
-      path.win32.join(resolveWindowsSystemRoot(process.env), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      path.win32.join(resolveWindowsSystemRoot(env), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       [
         '-NoProfile',
         '-NonInteractive',
@@ -216,7 +220,7 @@ export function extractZipArchive(zipPath, targetDir) {
       {
         encoding: 'utf8',
         windowsHide: true,
-        env: { ...process.env, OVSR_ZIP: longZipPath, OVSR_DEST: longTargetDir },
+        env: buildPsExtractEnv(env, longZipPath, longTargetDir),
       },
     )
     : spawnSync('tar', ['-xf', longZipPath, '-C', longTargetDir], {

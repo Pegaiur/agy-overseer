@@ -408,7 +408,7 @@ test('3. direct 模式直跑 project.root、零 Git 调用、空报告落 unknow
   assert.equal(capturedPrompt.includes('[参谋任务]'), false);
   assert.equal(harness.worktrees.prepareCalls, 0);
   assert.equal(harness.worktrees.inspectCalls, 0);
-  assert.equal(spawnOptions.cwd.toLowerCase(), fs.realpathSync(tmpDir).toLowerCase());
+  assert.equal(spawnOptions.cwd.toLowerCase(), tmpDir.toLowerCase());
   assert.equal(spawnOptions.args.includes('--sandbox'), false);
   assert.ok(spawnOptions.args.includes('--include-default-customizations=false'));
   assert.equal(spawnOptions.args[spawnOptions.args.indexOf('--gemini-dir') + 1], harness.worktrees.createdGeminiDirs[0]);

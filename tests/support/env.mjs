@@ -3,12 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { realpathSafe as platformRealpathSafe } from '../../src/platform/fs-security.mjs';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-export function realpathSafe(p) {
+/**
+ * 解析测试路径：委托平台层 realpathSafe（优先 .native 展开 Windows 8.3 短名并在 EPERM/EACCES 时回落 realpathSync），失败时回落 path.resolve。
+ */
+export function resolveTestPath(p, opts = undefined) {
   try {
-    return fs.realpathSync(p);
+    return platformRealpathSafe(p, opts);
   } catch {
     return path.resolve(p);
   }
@@ -51,9 +55,9 @@ export async function removeDirWithRetry(dirPath, { maxAttempts = 30, delayMs = 
  * 创建隔离临时目录并在测试上下文结束时自动重试清理（兼容 Windows 文件锁瞬时占用）。
  */
 export function withTempDir(t, prefix = 'ovsr-test-', { realpath = true } = {}) {
-  const base = realpath ? realpathSafe(os.tmpdir()) : os.tmpdir();
+  const base = realpath ? resolveTestPath(os.tmpdir()) : os.tmpdir();
   const dir = fs.mkdtempSync(path.join(base, prefix));
-  const resolved = realpath ? realpathSafe(dir) : dir;
+  const resolved = realpath ? resolveTestPath(dir) : dir;
   if (t && typeof t.after === 'function') {
     t.after(async () => {
       await removeDirWithRetry(resolved);
