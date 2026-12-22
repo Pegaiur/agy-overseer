@@ -83,6 +83,7 @@ export async function initializeAcpSession({
       return null;
     }
     state.sessionId = returnedSessionId || cleanResumeId;
+    state.sessionResumed = true;
   } else {
     sessionRes = await rpc('session/new', {
       cwd: workspaceDir,
@@ -90,6 +91,7 @@ export async function initializeAcpSession({
     });
     if (bailIfEnding()) return null;
     state.sessionId = sessionRes?.sessionId;
+    state.sessionResumed = false;
     if (!state.sessionId || typeof state.sessionId !== 'string') {
       await finalizeAndStop({ cause: 'session_new_failed', errorCode: 'session_new_failed' });
       return null;

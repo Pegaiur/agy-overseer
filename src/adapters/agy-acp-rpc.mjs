@@ -8,7 +8,7 @@ import {
 } from '../shared/contract.mjs';
 import { formatEffortDisplayLabel, formatModelDisplayName } from '../shared/workers.mjs';
 import { normalizeWinPath } from '../shared/paths.mjs';
-import { isHighSurrogate } from '../shared/primitives.mjs';
+import { isHighSurrogate, isPlainObject } from '../shared/primitives.mjs';
 import { findConfigOption } from '../platform/agy-exe.mjs';
 import {
   MAX_TOOL_EVENTS,
@@ -261,6 +261,212 @@ export function applyAgyConfigUpdate(update, state) {
     }
     state.observedConfig = nextObserved;
   }
+}
+
+function readNonNegInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+}
+
+const WIRE_USAGE_FIELDS = Object.freeze([
+  'inputTokens',
+  'cachedReadTokens',
+  'cachedWriteTokens',
+  'outputTokens',
+  'thoughtTokens',
+  'totalTokens',
+]);
+
+function parseWireUsageNumbers(raw) {
+  if (!isPlainObject(raw)) return null;
+  const parsed = {};
+  let hasAny = false;
+  for (const key of WIRE_USAGE_FIELDS) {
+    const val = readNonNegInt(raw[key]);
+    parsed[key] = val;
+    if (val !== null) hasAny = true;
+  }
+  return hasAny ? parsed : null;
+}
+
+/**
+ * 在 session/prompt 接收门控内采集 AGY ACP 原生 usage_update 事件（零文件 I/O，保留字段缺失语义，按可信字段做差还原逐息指标）。
+ */
+export function recordAgyUsageUpdate(update, state) {
+  if (!update || update.sessionUpdate !== 'usage_update' || !state) return;
+  if (!state.wireUsage) {
+    state.wireUsage = {
+      maxContextTokens: null,
+      lastTurnUsage: null,
+      stepCount: 0,
+      cacheEvidenceSteps: 0,
+      firstStepCacheHitRate: null,
+      cacheDropCount: 0,
+      pendingGapPositiveInSteps: 0,
+      hasCacheGap: false,
+      cacheDropUncertain: false,
+    };
+  }
+  const tracker = state.wireUsage;
+  const used = readNonNegInt(update.used);
+  if (used !== null) {
+    tracker.maxContextTokens = tracker.maxContextTokens === null ? used : Math.max(tracker.maxContextTokens, used);
+  }
+
+  const parsed = parseWireUsageNumbers(update?._meta?.antigravity?.turnUsage);
+  if (!parsed) return;
+
+  const prev = tracker.lastTurnUsage;
+  // 仅对双方均有值的字段校验单调性；严禁把缺失字段补 0 导致误判或覆盖既有可信累计值
+  const monotonic =
+    !prev ||
+    WIRE_USAGE_FIELDS.every((key) => {
+      const curVal = parsed[key];
+      const prevVal = prev[key];
+      return curVal === null || prevVal === null || curVal >= prevVal;
+    });
+
+  if (monotonic) {
+    const deltaOf = (key) => {
+      const curVal = parsed[key];
+      if (curVal === null) return null;
+      const prevVal = prev ? prev[key] : null;
+      if (prev && prevVal === null) return null;
+      return prev ? curVal - prevVal : curVal;
+    };
+    const dIn = deltaOf('inputTokens');
+    const dCr = deltaOf('cachedReadTokens');
+    const dOut = deltaOf('outputTokens');
+    const dTot = deltaOf('totalTokens');
+    const hasPositiveStep =
+      (dIn !== null && dIn > 0) ||
+      (dCr !== null && dCr > 0) ||
+      (dOut !== null && dOut > 0) ||
+      (dTot !== null && dTot > 0);
+
+    // 独立于 hasPositiveStep 结算既有缓存观测缺口：无新增用量的补齐帧（如 (14,90,12) 确认持平）也能严格补计
+    if (dCr !== null && tracker.hasCacheGap) {
+      if (dCr === 0) {
+        tracker.cacheDropCount += tracker.pendingGapPositiveInSteps;
+      } else if (tracker.pendingGapPositiveInSteps > 0 || dIn === null || dIn > 0) {
+        // 累计 cachedReadTokens 上升且跨越缺失帧，无法确定增量分布于缺失步还是本步
+        tracker.cacheDropUncertain = true;
+      }
+      tracker.pendingGapPositiveInSteps = 0;
+      tracker.hasCacheGap = false;
+    }
+
+    if (hasPositiveStep) {
+      tracker.stepCount += 1;
+      if (tracker.stepCount === 1) {
+        if (dIn !== null && dCr !== null) {
+          tracker.cacheEvidenceSteps += 1;
+          const stepTotIn = dIn + dCr;
+          if (stepTotIn > 0) {
+            tracker.firstStepCacheHitRate = Number((dCr / stepTotIn).toFixed(4));
+          }
+        }
+      } else {
+        // 第 2 步起：仅当累计单调性能够严格证明每步缓存增量时才计入 cacheDropCount，无法确认时置不确定以诚实省略
+        if (dCr !== null) {
+          if (dIn !== null) {
+            tracker.cacheEvidenceSteps += 1;
+            if (dIn > 0 && dCr === 0) {
+              tracker.cacheDropCount += 1;
+            }
+          } else {
+            tracker.cacheDropUncertain = true;
+          }
+        } else {
+          // 无论 dIn 是否大于 0，缺失 cachedReadTokens 均留下缓存观测缺口，影响下一步做差
+          tracker.hasCacheGap = true;
+          if (dIn === null || !prev || prev.cachedReadTokens === null) {
+            tracker.cacheDropUncertain = true;
+          } else if (dIn > 0) {
+            tracker.pendingGapPositiveInSteps += 1;
+          }
+        }
+      }
+    }
+    const mergedLast = {};
+    for (const key of WIRE_USAGE_FIELDS) {
+      mergedLast[key] = parsed[key] !== null ? parsed[key] : (prev ? prev[key] : null);
+    }
+    tracker.lastTurnUsage = mergedLast;
+  } else {
+    if (tracker.stepCount >= 1) {
+      tracker.cacheDropUncertain = true;
+      tracker.pendingGapPositiveInSteps = 0;
+      tracker.hasCacheGap = false;
+    }
+    tracker.lastTurnUsage = parsed;
+  }
+}
+
+/**
+ * 汇总纯数值 ACP Wire 用量摘要（按字段优先消费 session/prompt 返回的 usage，缺失字段回退 usage_update 已核实累计值；严禁把缺省字段伪造为 0）。
+ */
+export function buildAgyWireUsageSummary(state) {
+  if (!state) return null;
+  const promptUsage = parseWireUsageNumbers(state.promptResult?.usage);
+  const tracker = state.wireUsage ?? null;
+  const lastTurnUsage = tracker?.lastTurnUsage ?? null;
+  if (!promptUsage && !lastTurnUsage) return null;
+
+  const totals = {};
+  let hasAnyField = false;
+  for (const key of WIRE_USAGE_FIELDS) {
+    const val = promptUsage?.[key] ?? lastTurnUsage?.[key] ?? null;
+    totals[key] = val;
+    if (val !== null) hasAnyField = true;
+  }
+  if (!hasAnyField) return null;
+
+  let resolvedCacheDropCount = null;
+  if (tracker && tracker.cacheEvidenceSteps > 0 && !tracker.cacheDropUncertain) {
+    const noUnobservedTailStep =
+      !promptUsage ||
+      !lastTurnUsage ||
+      ((promptUsage.inputTokens === null || lastTurnUsage.inputTokens === null || promptUsage.inputTokens === lastTurnUsage.inputTokens) &&
+        (promptUsage.outputTokens === null || lastTurnUsage.outputTokens === null || promptUsage.outputTokens === lastTurnUsage.outputTokens) &&
+        (promptUsage.totalTokens === null || lastTurnUsage.totalTokens === null || promptUsage.totalTokens === lastTurnUsage.totalTokens));
+    if (!tracker.hasCacheGap && tracker.pendingGapPositiveInSteps === 0) {
+      resolvedCacheDropCount = tracker.cacheDropCount;
+    } else if (tracker.pendingGapPositiveInSteps === 0 && noUnobservedTailStep) {
+      // 末尾缺缓存帧自身 dIn === 0 且无后续未观测尾步，不可能构成掉缓存
+      resolvedCacheDropCount = tracker.cacheDropCount;
+    } else if (
+      promptUsage &&
+      promptUsage.cachedReadTokens !== null &&
+      lastTurnUsage &&
+      lastTurnUsage.cachedReadTokens !== null &&
+      promptUsage.cachedReadTokens === lastTurnUsage.cachedReadTokens &&
+      noUnobservedTailStep
+    ) {
+      // 终帧确认累计 cachedReadTokens 未增长且无未观测尾步，严格补计待确认掉缓存次数
+      resolvedCacheDropCount = tracker.cacheDropCount + tracker.pendingGapPositiveInSteps;
+    }
+  }
+
+  const canComputeHitRate =
+    totals.inputTokens !== null &&
+    totals.cachedReadTokens !== null &&
+    totals.inputTokens + totals.cachedReadTokens > 0;
+  return {
+    source: promptUsage ? 'acp_wire' : 'acp_wire_partial',
+    ...(tracker && tracker.stepCount > 0 ? { steps: tracker.stepCount } : {}),
+    ...(totals.inputTokens !== null ? { inputTokens: totals.inputTokens } : {}),
+    ...(totals.cachedReadTokens !== null ? { cachedReadTokens: totals.cachedReadTokens } : {}),
+    ...(totals.cachedWriteTokens !== null ? { cachedWriteTokens: totals.cachedWriteTokens } : {}),
+    ...(totals.outputTokens !== null ? { outputTokens: totals.outputTokens } : {}),
+    ...(totals.thoughtTokens !== null ? { thoughtTokens: totals.thoughtTokens } : {}),
+    ...(totals.totalTokens !== null ? { totalTokens: totals.totalTokens } : {}),
+    ...(tracker && tracker.maxContextTokens !== null ? { maxContextTokens: tracker.maxContextTokens } : {}),
+    ...(canComputeHitRate
+      ? { cacheHitRate: Number((totals.cachedReadTokens / (totals.inputTokens + totals.cachedReadTokens)).toFixed(4)) }
+      : {}),
+    ...(tracker && tracker.firstStepCacheHitRate !== null ? { firstStepCacheHitRate: tracker.firstStepCacheHitRate } : {}),
+    ...(resolvedCacheDropCount !== null ? { cacheDropCount: resolvedCacheDropCount } : {}),
+  };
 }
 
 /** 创建 AGY ACP stdout 行处理器（复用公共 acp-transport.mjs 并挂载 AGY observed 配置钩子）。 */

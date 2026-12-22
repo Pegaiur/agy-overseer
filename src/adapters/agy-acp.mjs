@@ -23,9 +23,11 @@ import {
   applyAgyConfigUpdate,
   buildAcpPreview,
   buildAcpWorkerLabel,
+  buildAgyWireUsageSummary,
   buildPrompt,
   extractObservedAcpConfig,
   loadValidatedImages,
+  recordAgyUsageUpdate,
   snapshotToolEvents,
 } from './agy-acp-rpc.mjs';
 
@@ -168,6 +170,22 @@ export function createAgyAcp({
     const keepSessionDir = spec.keepSessionDir === true || salonAcp?.keepGeminiDir === true;
     const requireExistingSessionDir =
       spec.requireExistingSessionDir === true || salonAcp?.requireExistingDir === true || Boolean(resumeSessionId);
+    const explicitSessionKey = pickNonEmptyString(spec.sessionKey);
+    const safeSessionMeta = isPlainObject(spec.sessionMeta)
+      ? Object.fromEntries(
+          Object.entries(spec.sessionMeta).filter(
+            ([k, v]) =>
+              v !== undefined &&
+              k !== 'sessionKey' &&
+              k !== 'sessionId' &&
+              k !== 'acpSessionId' &&
+              k !== 'sessionDir' &&
+              k !== 'sessionResumed' &&
+              k !== 'deliveredSourceRunId' &&
+              k !== 'deliveredSourceMode',
+          ),
+        )
+      : null;
     const mcpServers = Array.isArray(spec.mcpServers)
       ? spec.mcpServers
       : (Array.isArray(spec.acp?.mcpServers) ? spec.acp.mcpServers : []);
@@ -227,7 +245,23 @@ export function createAgyAcp({
       buildBaseBinding(state, { includeWorktreeLifecycle = false } = {}) {
         const observed = state.observedConfig;
         return {
-          ...(state.sessionId ? { sessionId: state.sessionId, acpSessionId: state.sessionId } : {}),
+          ...(safeSessionMeta && Object.keys(safeSessionMeta).length > 0 ? safeSessionMeta : {}),
+          ...(keepSessionDir && state.ownedGeminiDir ? { sessionDir: state.ownedGeminiDir } : {}),
+          ...(state.deliveredSourceRunId
+            ? {
+                deliveredSourceRunId: state.deliveredSourceRunId,
+                ...(state.deliveredSourceMode ? { deliveredSourceMode: state.deliveredSourceMode } : {}),
+              }
+            : {}),
+          // P0-1：仅在获得 state.sessionId 后与 acpSessionId 成对回显 sessionKey，避免提前写入导致结算差量过滤掉锁键
+          ...(state.sessionId
+            ? {
+                sessionId: state.sessionId,
+                acpSessionId: state.sessionId,
+                sessionResumed: state.sessionResumed === true,
+                ...(explicitSessionKey ? { sessionKey: explicitSessionKey } : {}),
+              }
+            : {}),
           ...(state.requestedConfig ? { requested: state.requestedConfig } : {}),
           ...(observed ? { observed } : {}),
           ...(typeof observed?.model === 'string' ? { model: observed.model } : {}),
@@ -364,6 +398,8 @@ export function createAgyAcp({
         };
       },
       onConfigUpdate: applyAgyConfigUpdate,
+      onSessionUpdate: recordAgyUsageUpdate,
+      buildUsageSummary: buildAgyWireUsageSummary,
       approvePermission: hasValidInlinePeerMcpServer(mcpServers) ? approveInlinePeerAskPermission : null,
       async onInitialized({ initRes, finalizeAndStop, state }) {
         let imageBlocks = [];

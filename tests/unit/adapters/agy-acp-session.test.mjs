@@ -563,6 +563,8 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
   assert.equal(out1.status, 'completed');
   assert.equal(out1.binding.acpSessionId, 'acp-sess-salon-1');
   assert.equal(out1.binding.sessionId, 'acp-sess-salon-1');
+  assert.equal(out1.binding.sessionResumed, false);
+  assert.equal(out1.binding.sessionDir, salonGeminiDir);
   assert.equal(seenPrompts[0], 'RAW_SALON_PROMPT_TURN_1');
   assert.equal(cleanedDirs.length, 0);
   assert.equal(fs.existsSync(path.join(salonGeminiDir, 'session-state.txt')), true);
@@ -634,6 +636,8 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
   ]);
   assert.equal(out2.binding.mode, 'auto');
   assert.equal(out2.binding.thoughtLevel, 'xhigh');
+  assert.equal(out2.binding.sessionResumed, true);
+  assert.equal(out2.binding.sessionDir, salonGeminiDir);
   assert.equal(cleanedDirs.length, 0);
 
   const missingSalonDir = path.join(tmpDir, 'gemini-salon-missing-a');
@@ -657,6 +661,7 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
   }, createAcpRecorder().ctx).done;
   assert.equal(outMissing.status, 'blocked');
   assert.equal(outMissing.reason, 'resume_failed');
+  assert.equal(outMissing.preStartBlocked, true);
   assert.equal(spawnedForMissing, false);
   assert.equal(fs.existsSync(missingSalonDir), false);
 
@@ -712,4 +717,68 @@ test('6. 回归 P2-3：attachedWorkspace(kind=worktree) 缺少 baselineCommit �
   }, createAcpRecorder().ctx).done;
   assert.equal(out.status, 'unknown');
   assert.equal(out.reason, 'missing_baseline_commit');
+});
+
+test('7. P0-1 回归：sessionKey 仅与 acpSessionId 成对回显，握手后中途停止亦不丢锁键', async (t) => {
+  const tmpDir = withTempDir(t, 'agy-acp-p01-');
+  const projRoot = path.join(tmpDir, 'proj');
+  const runsDir = path.join(tmpDir, 'runs');
+  const sessDir = path.join(tmpDir, 'gemini-case-c1-m1');
+  fs.mkdirSync(projRoot, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(sessDir, { recursive: true });
+
+  const preHandshakeBindings = [];
+  let stopNow = null;
+  const adapter = createAgyAcp({
+    worktrees: makeFakeWorktrees(tmpDir),
+    resolveExe: async () => 'agy.exe',
+    spawnProcess: () => createFakeAcpProcess((msg, io) => {
+      if (msg.method === 'initialize') io.sendToAdapter({ jsonrpc: '2.0', id: msg.id, result: {} });
+      else if (msg.method === 'session/new') {
+        io.sendToAdapter({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: 'acp-sess-mid',
+            configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-helium' }] }],
+          },
+        });
+      } else if (msg.method === 'session/set_config_option') {
+        void stopNow?.();
+      } else if (msg.method === 'session/close') {
+        io.sendToAdapter({ jsonrpc: '2.0', id: msg.id, result: {} });
+      }
+    }),
+  });
+  const baseRec = createAcpRecorder();
+  const handle = adapter.start({
+    runId: 'run-p01',
+    runsDir,
+    project: { projectId: 'dev', root: projRoot },
+    input: { purpose: 'research', profile: 'worker', isolation: 'direct', prompt: 'x' },
+    sessionDir: sessDir,
+    keepSessionDir: true,
+    sessionKey: 'agy-dir:case-1:m1',
+    sessionMeta: { sessionMode: 'persistent', contextMode: 'full', sessionKey: 'forged-ignored' },
+  }, {
+    ...baseRec.ctx,
+    async record(ev) {
+      if (ev?.type === 'bound') preHandshakeBindings.push(ev.binding);
+      return baseRec.ctx.record(ev);
+    },
+  });
+  stopNow = () => handle.stop();
+  const out = await handle.done;
+  assert.ok(preHandshakeBindings.length >= 2);
+  for (const b of preHandshakeBindings) {
+    assert.equal(b.sessionKey, undefined, '握手前 bound 事件不得提前写入 sessionKey');
+    assert.equal(b.acpSessionId, undefined);
+    assert.equal(b.sessionMode, 'persistent');
+  }
+  assert.equal(out.binding.acpSessionId, 'acp-sess-mid');
+  assert.equal(out.binding.sessionKey, 'agy-dir:case-1:m1');
+  assert.equal(out.binding.sessionResumed, false);
+  assert.equal(out.binding.sessionDir, sessDir);
+  assert.equal(out.binding.sessionMode, 'persistent');
 });

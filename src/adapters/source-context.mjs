@@ -750,7 +750,14 @@ async function prepareChangesOnlySourceContext(spec, sourceRun) {
     );
   }
 
-  return { ok: true, mode: 'changes', sections, sourceEvidence: [] };
+  const sourceDeliveredComplete = sourceRun.status === 'completed' && !hasIncompleteMaterial;
+  return {
+    ok: true,
+    mode: 'changes',
+    sections,
+    sourceEvidence: [],
+    ...(sourceDeliveredComplete && sourceRun.runId ? { deliveredSourceRunId: sourceRun.runId, deliveredSourceMode: 'changes' } : {}),
+  };
 }
 
 // --- 默认模式（省略 sourceMode）：维持 codex-gpt 与 agy-acp 既有宽松 UTF-8/缺口降级语义，统一收严报告叶名为 report.md ---
@@ -1131,7 +1138,18 @@ async function prepareAcpDefaultSourceContext(spec, sourceRun) {
   } else if (gap) {
     sourceLines.push(`[上游参考缺口] ${gap}`);
   }
-  return { ok: true, mode: 'default', sections: sourceLines, sourceEvidence: [] };
+  const sourceDeliveredComplete =
+    sourceRun.status === 'completed' &&
+    Boolean(excerpt) &&
+    !gap &&
+    !truncated;
+  return {
+    ok: true,
+    mode: 'default',
+    sections: sourceLines,
+    sourceEvidence: [],
+    ...(sourceDeliveredComplete && sourceRun.runId ? { deliveredSourceRunId: sourceRun.runId, deliveredSourceMode: 'default' } : {}),
+  };
 }
 
 const CASE_REPLY_READ_BYTES = 16_384;
@@ -1170,7 +1188,7 @@ function unwrapDeliveryDescriptor(delivery) {
   return delivery;
 }
 
-function buildDeliveryContextSections(delivery, runsDir) {
+function buildDeliveryContextSections(delivery, runsDir, { omitPatchBody = false } = {}) {
   const sections = [];
   const gaps = [];
   let incomplete = false;
@@ -1296,54 +1314,63 @@ function buildDeliveryContextSections(delivery, runsDir) {
     }
   }
 
-  if (d.diffPath) {
-    if (!realArchiveDir) {
-      gaps.push('缺少有效 runsDir/runId，无法校验读取交版 diff.patch');
+  if (omitPatchBody) {
+    if (files?.diffTruncated) {
       incomplete = true;
-    } else {
-      const diffTarget = resolveArchiveTargetLexical({
-        realArchiveDir,
-        rawTargetPath: d.diffPath,
-        expectedRelParts: ['diff.patch'],
-      });
-      const diffRead = diffTarget.ok
-        ? readLockedArchiveText({ targetPath: diffTarget.path, maxBytes: DIFF_READ_BYTES })
-        : { ok: false, reason: diffTarget.reason };
-      if (!diffRead.ok || diffRead.isBinary) {
-        gaps.push(`交版 diff.patch 不可读、非 UTF-8 或越界（${diffRead.reason || 'binary'}）`);
+      const capText = files.diffMaxBytes !== null ? `（上限 ${files.diffMaxBytes} B）` : '';
+      sections.push(`[冻结 Diff 已截断] 采集 git diff 时已超出字节上限${capText}，末尾可能缺失`);
+    }
+    sections.push('[续轮省去自写补丁正文] 当前交付由本连续会话产出，已保留交付依据、变更清单与缺口，省略重复 diff/新增文件正文。');
+  } else {
+    if (d.diffPath) {
+      if (!realArchiveDir) {
+        gaps.push('缺少有效 runsDir/runId，无法校验读取交版 diff.patch');
         incomplete = true;
-      } else if (!diffRead.truncated && diffRead.text.trim().length === 0) {
-        sections.push('[冻结 Diff 说明] 范围内无追踪文件补丁（diff.patch 为空）');
       } else {
-        sections.push(`[冻结 Diff 摘录]\n${diffRead.text}`);
-        if (diffRead.truncated) {
+        const diffTarget = resolveArchiveTargetLexical({
+          realArchiveDir,
+          rawTargetPath: d.diffPath,
+          expectedRelParts: ['diff.patch'],
+        });
+        const diffRead = diffTarget.ok
+          ? readLockedArchiveText({ targetPath: diffTarget.path, maxBytes: DIFF_READ_BYTES })
+          : { ok: false, reason: diffTarget.reason };
+        if (!diffRead.ok || diffRead.isBinary) {
+          gaps.push(`交版 diff.patch 不可读、非 UTF-8 或越界（${diffRead.reason || 'binary'}）`);
           incomplete = true;
-          sections.push(`[冻结 Diff 已截断] 已包含 ${diffRead.includedBytes}/${diffRead.totalBytes} B，末尾可能缺失`);
-        } else if (files?.diffTruncated) {
-          incomplete = true;
-          const capText = files.diffMaxBytes !== null ? `（上限 ${files.diffMaxBytes} B）` : '';
-          sections.push(`[冻结 Diff 已截断] 采集 git diff 时已超出字节上限${capText}，末尾可能缺失`);
+        } else if (!diffRead.truncated && diffRead.text.trim().length === 0) {
+          sections.push('[冻结 Diff 说明] 范围内无追踪文件补丁（diff.patch 为空）');
+        } else {
+          sections.push(`[冻结 Diff 摘录]\n${diffRead.text}`);
+          if (diffRead.truncated) {
+            incomplete = true;
+            sections.push(`[冻结 Diff 已截断] 已包含 ${diffRead.includedBytes}/${diffRead.totalBytes} B，末尾可能缺失`);
+          } else if (files?.diffTruncated) {
+            incomplete = true;
+            const capText = files.diffMaxBytes !== null ? `（上限 ${files.diffMaxBytes} B）` : '';
+            sections.push(`[冻结 Diff 已截断] 采集 git diff 时已超出字节上限${capText}，末尾可能缺失`);
+          }
         }
       }
+    } else if (typeof d.diffText === 'string' && d.diffText.trim()) {
+      sections.push(`[冻结 Diff 摘录]\n${d.diffText}`);
     }
-  } else if (typeof d.diffText === 'string' && d.diffText.trim()) {
-    sections.push(`[冻结 Diff 摘录]\n${d.diffText}`);
-  }
 
-  if (files && files.added.length > 0 && files.addedByPath.size > 0 && realArchiveDir) {
-    const addedRes = buildAddedFilesSections({ files, realArchiveDir, strictMode: false });
-    sections.push(...addedRes.sections);
-    gaps.push(...addedRes.gaps);
-    if (addedRes.incomplete) incomplete = true;
-  } else if (isPlainObject(d.addedContents)) {
-    const blocks = [];
-    for (const [rel, body] of Object.entries(d.addedContents)) {
-      if (typeof body === 'string') blocks.push(`--- ${rel} ---\n${body}`);
-    }
-    if (blocks.length > 0) {
-      const sliced = sliceUtf16Safe(blocks.join('\n\n'), ADDED_CONTENT_TOTAL_CHARS);
-      if (sliced.truncated) incomplete = true;
-      sections.push(`[新增文件内容摘录]\n${sliced.text}`);
+    if (files && files.added.length > 0 && files.addedByPath.size > 0 && realArchiveDir) {
+      const addedRes = buildAddedFilesSections({ files, realArchiveDir, strictMode: false });
+      sections.push(...addedRes.sections);
+      gaps.push(...addedRes.gaps);
+      if (addedRes.incomplete) incomplete = true;
+    } else if (isPlainObject(d.addedContents)) {
+      const blocks = [];
+      for (const [rel, body] of Object.entries(d.addedContents)) {
+        if (typeof body === 'string') blocks.push(`--- ${rel} ---\n${body}`);
+      }
+      if (blocks.length > 0) {
+        const sliced = sliceUtf16Safe(blocks.join('\n\n'), ADDED_CONTENT_TOTAL_CHARS);
+        if (sliced.truncated) incomplete = true;
+        sections.push(`[新增文件内容摘录]\n${sliced.text}`);
+      }
     }
   }
 
@@ -1366,8 +1393,9 @@ function buildDeliveryContextSections(delivery, runsDir) {
 function buildRepliesContextSections(replies, runsDir, { priorityReplyPostId = null } = {}) {
   const sections = [];
   const gaps = [];
+  const deliveredReplyPostIds = [];
   let incomplete = false;
-  if (!Array.isArray(replies) || replies.length === 0) return { sections, gaps, incomplete };
+  if (!Array.isArray(replies) || replies.length === 0) return { sections, gaps, incomplete, deliveredReplyPostIds };
 
   const visibleEntries = [];
   let maskedSkipped = 0;
@@ -1418,15 +1446,17 @@ function buildRepliesContextSections(replies, runsDir, { priorityReplyPostId = n
       }
     }
 
-    // R1：若无 reportPath 且内联全文已精简，允许使用有界 preview 兜底
+    // R1：若无 reportPath 且内联全文已精简，允许使用有界 preview 兜底（但绝不计入完整已读集合 deliveredReplyPostIds）
+    let previewOnly = false;
     if (!text && !(typeof payload.reportPath === 'string' && payload.reportPath.trim())) {
       text = pickNonEmptyString(payload.preview, payload.reportPreview);
+      if (text) previewOnly = true;
     }
 
     if (!text) {
       return { ok: false, gap: `答卷 ${memberLabel} 缺少可读正文` };
     }
-    return { ok: true, text, replyTruncated };
+    return { ok: true, text, replyTruncated, previewOnly };
   };
 
   const hasPriority = priorityReplyPostId !== null && priorityReplyPostId !== undefined;
@@ -1466,6 +1496,17 @@ function buildRepliesContextSections(replies, runsDir, { priorityReplyPostId = n
       allocatedByIdx.push({ idx: entry.idx, section: `${header}\n${sliced.text}\n[答卷已截断，末尾可能缺失]` });
     } else {
       allocatedByIdx.push({ idx: entry.idx, section: `${header}\n${sliced.text}` });
+      // P1-3 & P2-2：仅记录未被预算跳过、未被截断且非纯 preview 兜底的完整展示答卷 postId
+      if (!resolved.previewOnly) {
+        const rawTag = entry.postTag;
+        const numericId =
+          typeof rawTag === 'number'
+            ? (Number.isSafeInteger(rawTag) && rawTag >= 1 ? rawTag : null)
+            : (typeof rawTag === 'string' && /^[1-9][0-9]*$/.test(rawTag.trim()) ? Number(rawTag.trim()) : null);
+        if (numericId !== null && !deliveredReplyPostIds.includes(numericId)) {
+          deliveredReplyPostIds.push(numericId);
+        }
+      }
     }
   }
 
@@ -1479,7 +1520,8 @@ function buildRepliesContextSections(replies, runsDir, { priorityReplyPostId = n
   if (maskedSkipped > 0) {
     sections.push(`[未公开答卷] 另有 ${maskedSkipped} 份答卷尚未齐卷公开，已按盲审规则屏蔽`);
   }
-  return { sections, gaps, incomplete };
+  deliveredReplyPostIds.sort((a, b) => a - b);
+  return { sections, gaps, incomplete, deliveredReplyPostIds };
 }
 
 /**
@@ -1497,9 +1539,15 @@ export function prepareCaseContext({
   scope = [],
   runsDir = null,
   priorityReplyPostId = null,
+  omitBrief = false,
+  omitScope = false,
+  omitStaticGuides = false,
+  omitDeliveryPatchBody = false,
+  deltaHeader = null,
 } = {}) {
   const sections = [];
   const gaps = [];
+  let deliveredReplyPostIds = [];
   let incomplete = false;
 
   if (isPlainObject(caseRecord)) {
@@ -1513,28 +1561,32 @@ export function prepareCaseContext({
     }
   }
 
+  if (typeof deltaHeader === 'string' && deltaHeader.trim()) {
+    sections.push(deltaHeader.trim());
+  }
+
   const effectiveBrief =
     (typeof neutralBrief === 'string' && neutralBrief.trim()) ||
     (isPlainObject(caseRecord) && typeof caseRecord.brief === 'string' && caseRecord.brief.trim()) ||
     '';
-  if (effectiveBrief) {
+  if (!omitBrief && effectiveBrief) {
     sections.push(`[委托简报]\n${effectiveBrief}`);
   }
 
   const normalizedScope = Array.isArray(scope)
     ? scope.filter((p) => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
     : [];
-  if (normalizedScope.length > 0) {
+  if (!omitScope && normalizedScope.length > 0) {
     sections.push(`[参考路径] ${normalizedScope.join(', ')}`);
   }
 
   const guides = normalizeStaticGuides(staticGuides);
-  if (guides.length > 0) {
+  if (!omitStaticGuides && guides.length > 0) {
     sections.push(`[静态指南]\n${guides.join('\n\n')}`);
   }
 
   if (delivery) {
-    const delRes = buildDeliveryContextSections(delivery, runsDir);
+    const delRes = buildDeliveryContextSections(delivery, runsDir, { omitPatchBody: omitDeliveryPatchBody === true });
     sections.push(...delRes.sections);
     gaps.push(...delRes.gaps);
     if (delRes.incomplete) incomplete = true;
@@ -1544,6 +1596,7 @@ export function prepareCaseContext({
     const repRes = buildRepliesContextSections(replies, runsDir, { priorityReplyPostId });
     sections.push(...repRes.sections);
     gaps.push(...repRes.gaps);
+    deliveredReplyPostIds = repRes.deliveredReplyPostIds;
     if (repRes.incomplete) incomplete = true;
   }
 
@@ -1563,6 +1616,7 @@ export function prepareCaseContext({
     sourceEvidence: [],
     gaps,
     incomplete,
+    deliveredReplyPostIds,
   };
 }
 
@@ -1628,6 +1682,8 @@ export async function resolveUnifiedContext(spec, { adapter = 'codex-gpt' } = {}
       mode: sourceRes.mode || 'case',
       sections: [...sourceRes.sections, ...caseRes.sections],
       sourceEvidence: [...(sourceRes.sourceEvidence || []), ...(caseRes.sourceEvidence || [])],
+      ...(sourceRes.deliveredSourceRunId ? { deliveredSourceRunId: sourceRes.deliveredSourceRunId } : {}),
+      ...(sourceRes.deliveredSourceMode ? { deliveredSourceMode: sourceRes.deliveredSourceMode } : {}),
       ...(Array.isArray(caseRes.gaps) ? { gaps: caseRes.gaps } : {}),
       ...(caseRes.incomplete ? { incomplete: true } : {}),
     };

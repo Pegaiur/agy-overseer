@@ -75,6 +75,7 @@ export function runAcpDriverContract(factory, meta = {}) {
     const outResFail = await sResumeFail.start().done;
     assert.equal(outResFail.status, 'blocked');
     assert.equal(outResFail.reason, 'resume_failed');
+    assert.equal(outResFail.preStartBlocked, true, 'session/resume 未投递阻断必须标记 preStartBlocked 以便退回预算');
     const failMethods = sResumeFail.getMethods();
     assert.equal(failMethods.includes('session/new'), false, 'resume 失败绝不得降级为 session/new');
     assert.equal(failMethods.includes('session/prompt'), false, 'resume 失败绝不得发送 session/prompt');

@@ -186,6 +186,7 @@ export async function settleAcpFromStopEvidence({
   buildPartialResult,
   settle,
   buildPreview = (agentText) => extractTextPreview(agentText, 180),
+  buildUsageSummary = null,
   beforeSettle = null,
   checkExtraUnknownBeforeStopProof = null,
   formatForcedStop = null,
@@ -200,8 +201,16 @@ export async function settleAcpFromStopEvidence({
   const safeEvidence = makeStopEvidence(stopEvidence || {});
   const binding = buildBaseBinding();
   const cleanStop = isStopClean(safeEvidence);
+  const usageSummary = typeof buildUsageSummary === 'function' ? buildUsageSummary(state) : null;
   const finish = (outcome) => settle(outcome, { stopVerified: cleanStop });
-  const partialWithEvidence = (extra = {}) => attachStopEvidence(buildPartialResult(extra), safeEvidence);
+  const partialWithEvidence = (extra = {}) =>
+    attachStopEvidence(
+      {
+        ...buildPartialResult(extra),
+        ...(usageSummary ? { usageSummary } : {}),
+      },
+      safeEvidence,
+    );
 
   beforeSettle?.({ state, safeEvidence, cleanStop, addWarning });
 
@@ -281,6 +290,7 @@ export async function settleAcpFromStopEvidence({
             },
             ...(Array.isArray(frozenReport.beforeEvidences) ? frozenReport.beforeEvidences : []),
           ],
+          ...(usageSummary ? { usageSummary } : {}),
           stopEvidence: safeEvidence,
         },
       });
@@ -358,6 +368,7 @@ export async function settleAcpFromStopEvidence({
         ...(Array.isArray(frozen.beforeEvidences) ? frozen.beforeEvidences : []),
         ...(Array.isArray(frozen.afterEvidences) ? frozen.afterEvidences : []),
       ],
+      ...(usageSummary ? { usageSummary } : {}),
       stopEvidence: safeEvidence,
     };
 
@@ -464,6 +475,7 @@ export async function settleAcpFromStopEvidence({
       reason: state.firstCause,
       activityText: `执行已阻断（${state.firstCause}）`,
       ...(safeMsg ? { message: safeMsg } : {}),
+      ...(state.promptWriteState === 'not_called' ? { preStartBlocked: true } : {}),
       binding,
       result: partialWithEvidence(),
     });
@@ -753,11 +765,13 @@ export function runAcpLifecycle({
   buildPartialResult: buildPartialResultFn,
   onCleanupResources = null,
   onConfigUpdate = null,
+  onSessionUpdate = null,
   approvePermission = null,
   onInitialized = null,
   onSessionOpened = null,
   buildPrompt,
   buildPreview = (agentText) => extractTextPreview(agentText, 180),
+  buildUsageSummary = null,
   beforeSettle = null,
   checkExtraUnknownBeforeStopProof = null,
   formatForcedStop = null,
@@ -789,6 +803,7 @@ export function runAcpLifecycle({
     workspaceDir: null,
     proc: null,
     sessionId: null,
+    sessionResumed: false,
     pendingResumeSessionId: null,
     currentOptions: [],
     requestedConfig,
@@ -808,6 +823,8 @@ export function runAcpLifecycle({
     stopRequested: false,
     finalizePromise: null,
     promptOutcome: null,
+    deliveredSourceRunId: null,
+    deliveredSourceMode: null,
     ...extraInitialState,
   };
 
@@ -925,6 +942,7 @@ export function runAcpLifecycle({
         buildPartialResult,
         settle,
         buildPreview,
+        buildUsageSummary,
         beforeSettle,
         checkExtraUnknownBeforeStopProof,
         formatForcedStop,
@@ -966,6 +984,7 @@ export function runAcpLifecycle({
     markPromptFinished,
     triggerFinalize,
     onConfigUpdate,
+    onSessionUpdate,
     approvePermission,
   });
 
@@ -983,6 +1002,10 @@ export function runAcpLifecycle({
           binding: buildBaseBinding(),
         });
         return;
+      }
+      if (typeof sourceContext.deliveredSourceRunId === 'string' && sourceContext.deliveredSourceRunId.trim()) {
+        state.deliveredSourceRunId = sourceContext.deliveredSourceRunId.trim();
+        state.deliveredSourceMode = sourceContext.deliveredSourceMode === 'changes' ? 'changes' : 'default';
       }
 
       let prepResult = null;
