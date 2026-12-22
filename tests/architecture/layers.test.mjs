@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { OVERSEER_VERSION } from '../../src/shared/contract.mjs';
 import { SEMVER_RE, checkVersionSync } from '../../scripts/version.mjs';
-import { REPO_ROOT } from '../support/env.mjs';
+import { REPO_ROOT, withTempDir } from '../support/env.mjs';
 import { extractModuleSpecifiers, stripComments } from '../support/source-scan.mjs';
 
 function listMjsFiles(dirPath) {
@@ -83,6 +83,68 @@ test('1. 已彻底拆除与退役模块/目录均不存在', () => {
   }
 });
 
+function buildDirImportGraph(dirPath, files) {
+  const fileSet = new Set(files);
+  const graph = new Map();
+  for (const name of files) {
+    const filePath = path.join(dirPath, name);
+    const src = fs.readFileSync(filePath, 'utf8');
+    const deps = [];
+    for (const { spec } of extractModuleSpecifiers(src)) {
+      if (!spec.startsWith('.') || !spec.endsWith('.mjs')) continue;
+      const resolved = path.resolve(path.dirname(filePath), spec);
+      const relToDir = path.relative(dirPath, resolved).replace(/\\/g, '/');
+      if (fileSet.has(relToDir) && !deps.includes(relToDir)) {
+        deps.push(relToDir);
+      }
+    }
+    graph.set(name, deps);
+  }
+  return graph;
+}
+
+function assertAcyclicDir(dirPath, label) {
+  const files = walkMjsFiles(dirPath).map((absPath) => path.relative(dirPath, absPath).replace(/\\/g, '/'));
+  assertAcyclicGraph(buildDirImportGraph(dirPath, files), label);
+}
+
+function extractFunctionBlock(code, headerRe) {
+  const match = headerRe.exec(code);
+  assert.ok(match, `未找到允许的 realpathSync 封装函数：${headerRe}`);
+  const openParenIdx = match.index + match[0].length - 1;
+  let parenDepth = 0;
+  let closeParenIdx = -1;
+  for (let i = openParenIdx; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        closeParenIdx = i;
+        break;
+      }
+    }
+  }
+  assert.ok(closeParenIdx >= 0, `未找到函数参数右括号：${headerRe}`);
+  const openBraceIdx = code.indexOf('{', closeParenIdx + 1);
+  assert.ok(openBraceIdx >= 0, `未找到函数体左花括号：${headerRe}`);
+  let depth = 0;
+  for (let i = openBraceIdx; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          body: code.slice(openBraceIdx, i + 1),
+          rest: code.slice(0, match.index) + code.slice(i + 1),
+        };
+      }
+    }
+  }
+  assert.fail(`函数体花括号未闭合：${headerRe}`);
+}
+
 test('2. src/ 单向分层导入 DAG、src/store 零静态 node:sqlite 与子域解耦守卫', () => {
   const srcDir = path.join(REPO_ROOT, 'src');
   const sharedDir = path.join(srcDir, 'shared');
@@ -93,9 +155,11 @@ test('2. src/ 单向分层导入 DAG、src/store 零静态 node:sqlite 与子域
   const sidecarDir = path.join(srcDir, 'sidecar');
   const mcpDir = path.join(srcDir, 'mcp');
 
-  // shared：除 paths.mjs 仅允许 node:path 外，零 node:*、零 process.env、零上层导入
-  for (const name of listMjsFiles(sharedDir)) {
-    const src = fs.readFileSync(path.join(sharedDir, name), 'utf8');
+  // shared：除 paths.mjs 仅允许 node:path 外，零 node:*、零 process.env、零上层导入（含子目录）
+  for (const absFile of walkMjsFiles(sharedDir)) {
+    const name = path.relative(sharedDir, absFile).replace(/\\/g, '/');
+    const baseName = path.basename(absFile);
+    const src = fs.readFileSync(absFile, 'utf8');
     const specs = extractModuleSpecifiers(src);
     assert.equal(/\bprocess\.env\b/.test(stripComments(src)), false, `src/shared/${name} 不得读取 process.env`);
     for (const { spec } of specs) {
@@ -118,7 +182,10 @@ test('2. src/ 单向分层导入 DAG、src/store 零静态 node:sqlite 与子域
     if (name === 'workers.mjs') {
       assert.equal(specs.length, 0, 'src/shared/workers.mjs 必须是零导入纯模块');
     }
-    if (['primitives.mjs', 'workers.mjs', 'case.mjs', 'peer.mjs'].includes(name)) {
+    if (
+      ['primitives.mjs', 'workers.mjs', 'case.mjs', 'peer.mjs'].includes(name) ||
+      /^protocol(?:-[^/]+)?\.mjs$/.test(baseName)
+    ) {
       assert.equal(/\boverseer_[a-z_]+\b/.test(src), false, `src/shared/${name} 不得包含 overseer_* 工具名`);
     }
     if (name === 'wait.mjs') {
@@ -200,6 +267,51 @@ test('2. src/ 单向分层导入 DAG、src/store 零静态 node:sqlite 与子域
   for (const rel of ['src/mcp/server.mjs', 'src/mcp/peer-server.mjs']) {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     assert.equal(/const SUPPORTED_PROTOCOL_VERSIONS\b/.test(src), false, `${rel} 不得硬编码 SUPPORTED_PROTOCOL_VERSIONS`);
+  }
+
+  // shared/store/sidecar 子模块导入图均须无环（与 src/ui、scripts/lib 齐平）
+  assertAcyclicDir(sharedDir, 'src/shared');
+  assertAcyclicDir(storeDir, 'src/store');
+  assertAcyclicDir(sidecarDir, 'src/sidecar');
+
+  // 全量 src/ 严禁裸 fs.realpathSync(；仅允许 fs-security.mjs#realpathSafe 与 discovery.mjs#resolveRealPathBoundedAsync 函数体内受控使用 fsImpl.realpathSync
+  const realpathSyncAllowedFns = new Map([
+    ['src/platform/fs-security.mjs', /export\s+function\s+realpathSafe\s*\(/],
+    ['src/platform/discovery.mjs', /export\s+async\s+function\s+resolveRealPathBoundedAsync\s*\(/],
+  ]);
+  for (const file of walkMjsFiles(srcDir)) {
+    const rel = path.relative(REPO_ROOT, file).replace(/\\/g, '/');
+    const code = stripComments(fs.readFileSync(file, 'utf8'));
+    assert.equal(
+      /\bfs\.realpathSync(?:\.native)?\s*\(/.test(code),
+      false,
+      `${rel} 严禁裸调 fs.realpathSync(，请改用 src/platform/fs-security.mjs 的 realpathSafe`,
+    );
+    const allowedHeaderRe = realpathSyncAllowedFns.get(rel);
+    if (!allowedHeaderRe) {
+      assert.equal(
+        /\brealpathSync(?:\.native)?\s*\(/.test(code),
+        false,
+        `${rel} 严禁直接调用 realpathSync(，请改用 realpathSafe`,
+      );
+      continue;
+    }
+    const { body, rest } = extractFunctionBlock(code, allowedHeaderRe);
+    assert.equal(
+      /\brealpathSync(?:\.native)?\s*\(/.test(rest),
+      false,
+      `${rel} 仅允许在指定封装函数体内调用 fsImpl.realpathSync(，函数外严禁直接调用`,
+    );
+    const nativeCalls = body.match(/\bfsImpl\.realpathSync\.native\s*\(/g) ?? [];
+    const plainCalls = body.match(/\bfsImpl\.realpathSync\s*\(/g) ?? [];
+    const allCalls = body.match(/\brealpathSync(?:\.native)?\s*\(/g) ?? [];
+    assert.ok(nativeCalls.length <= 1, `${rel} 允许函数体内最多 1 处 fsImpl.realpathSync.native(`);
+    assert.ok(plainCalls.length <= 1, `${rel} 允许函数体内最多 1 处 fsImpl.realpathSync(`);
+    assert.equal(
+      allCalls.length,
+      nativeCalls.length + plainCalls.length,
+      `${rel} 允许函数体内仅可使用 fsImpl.realpathSync[.native](`,
+    );
   }
 
   // 全量 src/ 严禁导入已拆除的 wait-run.mjs；关键模块不重复定义 isPlainObject / 状态 Set
@@ -352,7 +464,7 @@ test('5. 版本与插件清单一致性守卫（含无 repo-root.json 定位器�
   }
 });
 
-test('6. extractModuleSpecifiers 正确解析连续静态导入、副作用导入、重导出与动态 import()', () => {
+test('6. extractModuleSpecifiers 正确解析连续静态导入、副作用导入、重导出与动态 import()', (t) => {
   const sample = [
     "import fs from 'node:fs'; import { DatabaseSync } from 'node:sqlite';",
     "import '../../../scripts/build.mjs'",
@@ -371,5 +483,26 @@ test('6. extractModuleSpecifiers 正确解析连续静态导入、副作用导�
       { spec: './side.mjs', kind: 'import', isStaticImport: true, isStatic: true },
       { spec: 'node:crypto', kind: 'dynamic', isStaticImport: false, isStatic: false },
     ],
+  );
+
+  // 自检：buildDirImportGraph 必须解析 ../<dir>/*.mjs 回导与嵌套子目录环并触发循环依赖断言
+  const subDir = path.join(withTempDir(t, 'ovsr-cycle-check-'), 'shared');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'protocol.mjs'), "export { x } from './protocol-plan.mjs';\n", 'utf8');
+  fs.writeFileSync(path.join(subDir, 'protocol-plan.mjs'), "import '../shared/protocol.mjs'; export const x = 1;\n", 'utf8');
+  assert.throws(
+    () => assertAcyclicDir(subDir, 'self-check'),
+    /循环依赖/,
+    'assertAcyclicDir 必须拦截经 ../shared/*.mjs 回导形成的环',
+  );
+
+  const nestedDir = path.join(withTempDir(t, 'ovsr-nested-cycle-check-'), 'shared');
+  fs.mkdirSync(path.join(nestedDir, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(nestedDir, 'protocol.mjs'), "export { y } from './sub/example.mjs';\n", 'utf8');
+  fs.writeFileSync(path.join(nestedDir, 'sub', 'example.mjs'), "import '../protocol.mjs'; export const y = 1;\n", 'utf8');
+  assert.throws(
+    () => assertAcyclicDir(nestedDir, 'nested-self-check'),
+    /循环依赖/,
+    'assertAcyclicDir 必须拦截子目录回导形成的环',
   );
 });

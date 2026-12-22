@@ -1,6 +1,5 @@
-// tests/unit/shared/protocol-plan.test.mjs — src/shared/protocol.mjs 静态纯度、CasePlan 编译、TurnContext/ReviewBasis/ExitFact/ExitEnvelope 与 resolveResumePlan 单元测试。
+// tests/unit/shared/protocol-plan.test.mjs — src/shared/protocol.mjs CasePlan 编译、TurnContext/ReviewBasis/ExitFact/ExitEnvelope 与 resolveResumePlan 单元测试。
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
 import { ERROR_CODES } from '../../../src/shared/validation.mjs';
 import {
@@ -19,17 +18,9 @@ import {
   resolveResumePlan,
 } from '../../../src/shared/protocol.mjs';
 import { throwsContractError } from '../../support/asserts.mjs';
-import { extractModuleSpecifiers, stripComments } from '../../support/source-scan.mjs';
 
-test('protocol.mjs 模块自身零 node:*、零 process.env、零上层导入且零工具名', () => {
-  const src = fs.readFileSync(new URL('../../../src/shared/protocol.mjs', import.meta.url), 'utf8');
-  const code = stripComments(src);
-  const specs = extractModuleSpecifiers(src);
+test('protocol 常量契约：PROTOCOL_VERSION 与 SUGGESTED_ACTIONS', () => {
   assert.equal(PROTOCOL_VERSION, 1);
-  assert.equal(specs.some(({ spec }) => spec.startsWith('node:')), false);
-  assert.equal(/\bprocess\.env\b/.test(code), false);
-  assert.equal(specs.some(({ spec }) => /^\.\.\/(platform|store|adapters|ctl|sidecar|mcp|ui)\//.test(spec)), false);
-  assert.equal(/\boverseer_[a-z_]+\b/.test(src), false);
   assert.deepEqual(SUGGESTED_ACTIONS, [
     'close',
     'resume',
@@ -741,6 +732,15 @@ test('resolveResumePlan 双分支合流回归：next=continue 守住只读重试
     next: 'continue',
   });
   assert.equal(openContinue.kind, 'answer_human');
+
+  // implement 阶段预算不足补额恢复必须保持 writesWorkspace=true
+  const implBudgetPlan = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: { class: 'needs_ruling', reason: 'budget_exhausted', anchor: { stage: 'implement', cycle: 0 } },
+    extraRuns: 1,
+  });
+  assert.equal(implBudgetPlan.writesWorkspace, true);
 
   // 3) inferExitClass / inferStageForExit 单一真相源（含 consult_gathered / salon_converged / published）
   assert.equal(inferExitClass('consult_gathered'), 'converged');
