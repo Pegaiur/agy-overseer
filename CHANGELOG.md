@@ -6,14 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.3.0]
+
 ### Added
+- **Explicit v4 Collaboration State Protocol**: Introduced pure protocol planning (`CasePlan`, `TurnContext`, `ExitEnvelope`), single-transaction atomic store advancement (`ExitFact` persistence), 4-class structured exit projections (`converged`, `needs_ruling`, `fault`, `interrupted`) across `overseer_wait` / `overseer_submit_wait` / MCP App live board, fail-closed `resume` on ambiguous exits with `suggestedActions`, autonomous `review_loop` convergence via `complete.outcome` (explicit `changed` on direct reworks; objective diff re-review on worktrees), `ReviewBasis` tracking, and default `unanimous` convergence for `salon`.
+- **Cross-round `agy-acp` `session/resume`, exact delta context & wire usage summaries**: Reuses `acpSessionId` across rounds with deterministic per-member directory lock keys and safe cleanup on case close, delivers exact delta context (`contextMode: "delta"`, `deliveredReplyPostIds`), and captures pure ACP wire `usageSummary` (`source: "acp_wire"`, including cache hit rate metrics).
 - Bilingual repository storefront ([README.md](./README.md) in English and [README.zh-CN.md](./README.zh-CN.md) in Simplified Chinese) with architecture and blind-review Mermaid diagrams, 3-step Quick Start, and honest platform/driver status disclosures.
 - Community governance files: [CHANGELOG.md](./CHANGELOG.md), [CONTRIBUTING.md](./CONTRIBUTING.md), [SECURITY.md](./SECURITY.md), and GitHub Issue / Pull Request templates.
 
 ### Changed
+- Consolidated shared platform and release primitives (`src/platform/probe-budget.mjs`, `src/platform/codex-config-toml.mjs`, `scripts/lib/zip.mjs`), unified `realpathSafe`, case-insensitive `resolveWindowsSystemRoot`, strict RFC 3629 `trimIncompleteUtf8Tail`, structured `retryableCollision` error classification in `worktrees.mjs`, and redact-before-`truncateHeadTail` diagnostic formatting in `codex-gpt*`.
+- Reorganized the offline test suite into `tests/{architecture,unit,integration,system,support}/` with strict single-direction layering guards, 800-line file limits, and cross-platform `test:portable` enforcement.
 - Hardened diagnostic redaction in `scripts/live.mjs sidecar-logs` to sanitize `bootstrap-diag.json` and log tails via `redactSensitiveText` and fold the user home directory prefix into `%USERPROFILE%`.
 - Unified secret redaction in `scripts/probes/codex-thread-lifecycle-probe.mjs` onto `redactSensitiveText` and clarified its live side-effect and non-CI boundaries.
 - Streamlined repository documentation and updated `.gitignore` / `.gitattributes` for public release hygiene.
+
+### Fixed
+- **Windows Codex discovery & probe truthfulness**: Filtered protected MSIX `WindowsApps` (`spawn EPERM`) paths while preserving user App Execution Aliases, prioritized Codex Desktop `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>` and `config.toml` `CODEX_CLI_PATH`, surfaced `indeterminate` Codex probe errors honestly (`probe_failed` / `codex_probe_failed`) instead of misreporting `executable_not_found`, and propagated `AbortSignal` through `createCodexProbeCache.invalidate()` so in-flight `reg.exe`/`where.exe` probes abort promptly.
+- **Windows 8.3 short paths, NTFS Junction safety & PowerShell extraction**: Unified `.native` 8.3 short-path expansion with sandbox `EPERM/EACCES` fallback across production and test helpers, guarded cross-member NTFS Junction reuse/deletion in worktrees, and switched release test extraction to `.NET ZipFile::ExtractToDirectory` with case-insensitive `PSModulePath` stripping.
+- Fixed `Promise.race` timer leaks in `case-engine.mjs`, protocol recovery/settlement edge cases, and fail-fast assertions in test support helpers.
 
 ## [4.2.0]
 
@@ -66,7 +77,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.2.0...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.3.0...HEAD
+[4.3.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.3.0
 [4.2.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.2.0
 [4.1.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.1.0
 [4.0.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.0.0

@@ -7,7 +7,7 @@
 **agy-overseer** 是面向 **Antigravity Desktop App** 的中立、无感安装、纯竞态治理的多代理异构协作编排插件仓库（现行 **v4.0 精简协作架构**，`Case + Workspace + Run + Post` 四表三态）：
 - 技术栈：Node.js >= 22.13.0（ESM、内置免标志 `node:sqlite`、`node:test`）、pnpm、`esbuild`（单文件 MCP App 看板 HTML 与自包含 ESM 运行入口）。零原生 `.NET` 编译链、零运行期 `node_modules`。
 - 权威工程契约：[docs/impl-contract.md](docs/impl-contract.md)；宿主能力核实档案：[docs/agy-api-dossier.md](docs/agy-api-dossier.md)；安装与升级：[INSTALL.md](INSTALL.md)。
-- **诚实声明**：① 当前版本为 **`4.2.0`**，后续发版统一通过 `pnpm run version:bump` 管理；② **Hermes ACP 驱动已完成 Windows 实机与全链路验证（默认继承用户 Hermes home + 注入 `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` 会话级隔离与逻辑 `memoryKey` 互斥，仅显式指定 `hermesHome` 时覆写 `HERMES_HOME`）**；③ Windows Antigravity Desktop App 为首要验证平台，**非 Windows 平台尚未实机验证**。
+- **诚实声明**：① 当前版本为 **`4.3.0`**，后续发版统一通过 `pnpm run version:bump` 管理；② **Hermes ACP 驱动已完成 Windows 实机与全链路验证（默认继承用户 Hermes home + 注入 `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` 会话级隔离与逻辑 `memoryKey` 互斥，仅显式指定 `hermesHome` 时覆写 `HERMES_HOME`）**；③ Windows Antigravity Desktop App 为首要验证平台，**非 Windows 平台尚未实机验证**。
 
 ## 核心规则
 
