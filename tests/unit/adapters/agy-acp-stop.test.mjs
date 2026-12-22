@@ -220,9 +220,10 @@ test('4. B2-04：exit/readline 排空仲裁不误判 unexpected_exit、崩溃诚
     worktrees: wtStub,
     server: { sessionId: 'sess-b204-budget', initial: { model: 'gemini-4-neon', thought: 'xhigh', mode: 'plan' }, onPrompt() {} },
     onClientMsg(msg, io, { server }) {
-      if (msg.method === 'session/cancel') return;
+      if (msg.method === 'session/cancel' || msg.method === 'session/close') return;
       server.handler(msg, io);
     },
+    procOpts: { autoEndOnStdinEnd: false, autoEndOnStdinClose: false },
     decorateJob(fake) {
       const origStop = fake.stop.bind(fake);
       fake.stop = async (opts) => {
@@ -427,9 +428,10 @@ test('6. 共享截止不放大耗时、运行期配置更新强停附 stopEviden
     worktrees: wtStub,
     server: { sessionId: 'sess-p103-a', initial: { model: 'gemini-4-neon', thought: 'xhigh', mode: 'plan' }, onPrompt() {} },
     onClientMsg(msg, io, { server }) {
-      if (msg.method === 'session/cancel') return;
+      if (msg.method === 'session/cancel' || msg.method === 'session/close') return;
       server.handler(msg, io);
     },
+    procOpts: { autoEndOnStdinEnd: false, autoEndOnStdinClose: false },
     decorateJob(fake) {
       fake.child.pid = 42424;
       fake.stop = async (opts) => {

@@ -99,12 +99,13 @@ test('2. 无头模式权限请求统一取消矩阵（含 worktree/direct 与 ha
           permissionResult = msg.result?.outcome;
           return;
         }
-        if (hangOnCancel && msg.method === 'session/cancel') {
-          server.state.cancelCount += 1;
+        if (hangOnCancel && (msg.method === 'session/cancel' || msg.method === 'session/close')) {
+          if (msg.method === 'session/cancel') server.state.cancelCount += 1;
           return;
         }
         server.handler(msg, io);
       },
+      procOpts: hangOnCancel ? { autoEndOnStdinEnd: false, autoEndOnStdinClose: false } : undefined,
       rpcTimeoutMs: 500,
       cancelGraceMs: hangOnCancel ? 50 : 200,
       closeGraceMs: hangOnCancel ? 50 : 200,
