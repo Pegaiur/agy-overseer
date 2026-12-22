@@ -61,6 +61,12 @@ export function createCasesDomain(ctx, postsDomain) {
 
   const stmtCaseById = db.prepare('SELECT * FROM cases WHERE id = ?');
   const stmtRunById = db.prepare('SELECT * FROM runs WHERE id = ?');
+  const stmtCaseRunsForResume = db.prepare(
+    `SELECT id, member_id, status, trigger_post_id, input_json
+     FROM runs
+     WHERE case_id = ?
+     ORDER BY created_at DESC, rowid DESC`,
+  );
   const stmtInsertCase = db.prepare(
     `INSERT INTO cases (
       id, template, project_id, project_root, title, brief, actor_subject, conversation_id,
@@ -580,6 +586,120 @@ export function createCasesDomain(ctx, postsDomain) {
             ? exitEnvelope.anchor.sourceRunId
             : null;
           const anchorSourceRun = anchorSourceRunId ? stmtRunById.get(anchorSourceRunId) ?? null : null;
+          const extractSalonTurnMeta = (runRow) => {
+            if (!runRow) return null;
+            const runInput = runRow.input_json ? parseStoredJson(runRow.input_json, 'runs.input_json') : {};
+            const isSalonTurn =
+              (runInput?.turnContext?.stage === 'salon_turn' || runInput?.phase === 'salon_turn') &&
+              runInput?.phase !== 'ask_reply';
+            if (!isSalonTurn) return null;
+            let round = Number.isSafeInteger(runInput?.turnContext?.round) && runInput.turnContext.round >= 1
+              ? runInput.turnContext.round
+              : null;
+            let seatIndex = Number.isSafeInteger(runInput?.seatIndex) && runInput.seatIndex >= 0
+              ? runInput.seatIndex
+              : null;
+            if ((round === null || seatIndex === null) && runRow.trigger_post_id) {
+              const trigPost = postsDomain.internal.getPostRawById(runRow.trigger_post_id);
+              if (round === null && Number.isSafeInteger(trigPost?.payload?.round) && trigPost.payload.round >= 1) {
+                round = trigPost.payload.round;
+              }
+              if (seatIndex === null && Number.isSafeInteger(trigPost?.payload?.seatIndex) && trigPost.payload.seatIndex >= 0) {
+                seatIndex = trigPost.payload.seatIndex;
+              }
+            }
+            return {
+              runId: runRow.id,
+              memberId: runRow.member_id,
+              status: runRow.status,
+              stage: 'salon_turn',
+              ...(round !== null ? { round } : {}),
+              ...(seatIndex !== null ? { seatIndex } : {}),
+            };
+          };
+          let sourceRunMeta = null;
+          let salonLastTurn = null;
+          let hasPendingReturnHold = false;
+          if (caseRow.template === 'salon') {
+            if (anchorSourceRun && anchorSourceRun.case_id === caseRow.id) {
+              sourceRunMeta = extractSalonTurnMeta(anchorSourceRun);
+            }
+            for (const rRow of stmtCaseRunsForResume.all(caseRow.id)) {
+              const meta = extractSalonTurnMeta(rRow);
+              if (meta) {
+                salonLastTurn = meta;
+                break;
+              }
+            }
+            const refSalonTurn = sourceRunMeta ?? salonLastTurn;
+            if (refSalonTurn) {
+              for (const [holdKey, rawHeld] of Object.entries(summary.returnHolds || {})) {
+                if (Number(rawHeld || 0) <= 0 || !/^[1-9][0-9]*$/.test(holdKey)) continue;
+                const askPost = postsDomain.internal.getPostRawById(Number(holdKey));
+                const askRound = Number(askPost?.payload?.turnContext?.round);
+                const roundMatches =
+                  !Number.isSafeInteger(refSalonTurn.round) ||
+                  !Number.isSafeInteger(askRound) ||
+                  askRound === refSalonTurn.round;
+                if (
+                  askPost &&
+                  askPost.caseId === caseRow.id &&
+                  askPost.kind === 'ask' &&
+                  roundMatches &&
+                  ((refSalonTurn.runId && askPost.sourceRunId === refSalonTurn.runId) ||
+                    askPost.fromMember === refSalonTurn.memberId)
+                ) {
+                  // 仅已答齐待返航的 returnHold（已写 ask_gather 广播或全部被问成员已答复）才计为原席未完成；
+                  // 旧段仍在途未答齐的 hold 将在切段恢复时退费，不误重派原席。
+                  const hasGatherBc = Boolean(postsDomain.methods.getGatherBroadcastForSolicit(askPost.id));
+                  const requiredTargets = Array.isArray(askPost.toMembers) ? askPost.toMembers : [];
+                  const answeredSet = hasGatherBc
+                    ? null
+                    : new Set(
+                        postsDomain.methods
+                          .listRepliesForSolicit(askPost.id, { viewer: 'internal_gather' })
+                          .map((p) => p.fromMember)
+                          .filter(Boolean),
+                      );
+                  if (
+                    hasGatherBc ||
+                    (requiredTargets.length > 0 && requiredTargets.every((id) => answeredSet.has(id)))
+                  ) {
+                    hasPendingReturnHold = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          let effectiveSourceRunAccess = undefined;
+          let effectiveSourceMemberId = undefined;
+          if (anchorSourceRun && anchorSourceRun.case_id === caseRow.id) {
+            effectiveSourceRunAccess = anchorSourceRun.access;
+            effectiveSourceMemberId = anchorSourceRun.member_id;
+            const srcInput = anchorSourceRun.input_json
+              ? parseStoredJson(anchorSourceRun.input_json, 'runs.input_json')
+              : {};
+            const isAskReplySource =
+              srcInput?.phase === 'ask_reply' || srcInput?.turnContext?.via === 'ask_reply';
+            if (isAskReplySource && anchorSourceRun.trigger_post_id) {
+              const askPost = postsDomain.internal.getPostRawById(anchorSourceRun.trigger_post_id);
+              if (askPost && askPost.caseId === caseRow.id && askPost.kind === 'ask') {
+                if (typeof askPost.fromMember === 'string' && askPost.fromMember.trim()) {
+                  effectiveSourceMemberId = askPost.fromMember.trim();
+                }
+                const origReturnAccess = askPost.payload?.returnAccess;
+                if (origReturnAccess === 'read' || origReturnAccess === 'write') {
+                  effectiveSourceRunAccess = origReturnAccess;
+                } else if (askPost.sourceRunId) {
+                  const origAskerRun = stmtRunById.get(askPost.sourceRunId);
+                  if (origAskerRun && origAskerRun.case_id === caseRow.id) {
+                    effectiveSourceRunAccess = origAskerRun.access;
+                  }
+                }
+              }
+            }
+          }
           const resolvedPlan = resolveResumePlan({
             plan,
             caseState: caseRow.state,
@@ -589,9 +709,11 @@ export function createCasesDomain(ctx, postsDomain) {
             extraRuns: normalized.extraRuns,
             targetMembers: normalized.targetMembers,
             blockingBlind: vis.blockingBlind,
-            ...(anchorSourceRun && anchorSourceRun.case_id === caseRow.id
-              ? { sourceRunAccess: anchorSourceRun.access, sourceMemberId: anchorSourceRun.member_id }
-              : {}),
+            ...(effectiveSourceRunAccess !== undefined ? { sourceRunAccess: effectiveSourceRunAccess } : {}),
+            ...(effectiveSourceMemberId !== undefined ? { sourceMemberId: effectiveSourceMemberId } : {}),
+            ...(sourceRunMeta ? { sourceRunMeta } : {}),
+            ...(salonLastTurn ? { salonLastTurn } : {}),
+            ...(hasPendingReturnHold ? { hasPendingReturnHold: true } : {}),
           });
           if (caseRow.template === 'review_loop' && resolvedPlan.kind === 'review') {
             const targetDelivId = Number.isSafeInteger(resolvedPlan.deliveryPostId) && resolvedPlan.deliveryPostId >= 1
@@ -630,6 +752,8 @@ export function createCasesDomain(ctx, postsDomain) {
             writesWorkspace: resolvedPlan.writesWorkspace,
             autoDerived: resolvedPlan.autoDerived,
             ...(resolvedPlan.cycle !== undefined ? { cycle: resolvedPlan.cycle } : {}),
+            ...(resolvedPlan.round !== undefined ? { round: resolvedPlan.round } : {}),
+            ...(resolvedPlan.seatIndex !== undefined ? { seatIndex: resolvedPlan.seatIndex } : {}),
             ...(resolvedPlan.sourceRunId !== undefined ? { sourceRunId: resolvedPlan.sourceRunId } : {}),
             ...(resolvedPlan.deliveryPostId !== undefined ? { deliveryPostId: resolvedPlan.deliveryPostId } : {}),
             ...(resolvedPlan.broadcastPostId !== undefined ? { broadcastPostId: resolvedPlan.broadcastPostId } : {}),

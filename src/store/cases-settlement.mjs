@@ -527,6 +527,17 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
           }
 
           if (!advanceHalted && directive) {
+            if (directive.peerActionFailure && isPlainObject(directive.peerActionFailure)) {
+              const targetRunId =
+                typeof directive.peerActionFailure.runId === 'string' && directive.peerActionFailure.runId.trim()
+                  ? directive.peerActionFailure.runId.trim()
+                  : settleRes.run.id;
+              runsDomain.internal.recordRunPeerActionFailureInTx(
+                targetRunId,
+                directive.peerActionFailure,
+                ts,
+              );
+            }
             if (directive.reserve) {
               try {
                 const rsv = ctx.withSavepoint('ovsr_advance_sp', () => {
@@ -559,7 +570,35 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
                 reservedRuns = rsv.runs;
               } catch (err) {
                 if (isRecoverableAdvanceError(err)) {
-                  transitionWaitingOnError(err, directive, { rolledBackSavepoint: true });
+                  if (directive.deferReserveFailureWhileActiveSiblings === true) {
+                    savepointRolledBack = true;
+                    advanceHalted = true;
+                    const fallbackReason = sanitizeReasonToken(
+                      err?.details?.reason || (err.code === ERROR_CODES.BUSY ? 'workspace_busy' : err.code),
+                      'reserve_failed',
+                    );
+                    reserveError = {
+                      code: err.code,
+                      reason: fallbackReason,
+                      message: err.message,
+                    };
+                    const targetRunId =
+                      typeof directive.peerActionTargetRunId === 'string' && directive.peerActionTargetRunId.trim()
+                        ? directive.peerActionTargetRunId.trim()
+                        : settleRes.run.id;
+                    runsDomain.internal.recordRunPeerActionFailureInTx(
+                      targetRunId,
+                      {
+                        action: typeof directive.peerActionKind === 'string' ? directive.peerActionKind : 'ask_peer',
+                        code: fallbackReason,
+                        reason: fallbackReason,
+                        exitClass: fallbackReason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
+                      },
+                      ts,
+                    );
+                  } else {
+                    transitionWaitingOnError(err, directive, { rolledBackSavepoint: true });
+                  }
                 } else {
                   throw err;
                 }

@@ -13,11 +13,14 @@ import {
 import {
   buildGatherRepliesSnapshot,
   collectAskHumanRefs,
+  computeNextSalonRoundAfterBlindGather,
   evaluateGatherStatus,
   findOriginConsultSolicitPost,
+  hasOtherActiveConsultSiblings,
 } from './advance-gather-eval.mjs';
 import {
   buildAnchor,
+  buildReserveFailureExitFact,
   compilePlan,
   findOwnedWorktree,
   getUnresolvedRunIds,
@@ -47,7 +50,16 @@ function waitOutcome(exitClass, reason, anchor, extra = {}) {
  * 创建齐卷与结算推进器（已移除零生产调用的 advanceAfterRunSettledSync）。
  */
 export function createAdvanceGather(ctx, askMod) {
-  const { store, dispatcher, tryMakeRunSpec, getPostByIdInternal, getExistingGatherBroadcast, planLaunchBlindReview, buildSalonTurnDirective } = ctx;
+  const {
+    store,
+    dispatcher,
+    tryMakeRunSpec,
+    getPostByIdInternal,
+    getExistingGatherBroadcast,
+    planLaunchBlindReview,
+    buildSalonTurnDirective,
+    isHandoverPending,
+  } = ctx;
 
   function makeSingleOutcomeDirective({ caseRecord, settledRun, settledPost, actionEval, stopped = false }) {
     const validDeliveryId =
@@ -141,7 +153,7 @@ export function createAdvanceGather(ctx, askMod) {
     if (existingBroadcast) {
       return { directive: null, launchMeta: null, summary: { action: 'already_gathered', broadcastPost: existingBroadcast } };
     }
-    const gather = evaluateGatherStatus(caseRecord, solicitPost, store);
+    const gather = evaluateGatherStatus(caseRecord, solicitPost, store, { isHandoverPending });
     const deliveryPostId = solicitPost.payload?.deliveryPostId ?? caseRecord.currentV ?? undefined;
     const rawCycle = solicitPost.payload?.turnContext?.cycle ?? triggerRun?.input?.turnContext?.cycle;
     const cycle = Number.isSafeInteger(rawCycle) && rawCycle >= 0 ? rawCycle : undefined;
@@ -151,6 +163,20 @@ export function createAdvanceGather(ctx, askMod) {
 
     if (!gather.allRepliesPresent) {
       if (!gather.anyInFlight) {
+        if (caseRecord.template === 'consult' && Array.isArray(gather.actionFailures) && gather.actionFailures.length > 0) {
+          const firstFail = gather.actionFailures[0];
+          const failClass = firstFail.exitClass === 'fault' ? 'fault' : 'needs_ruling';
+          const failReason = sanitizeReasonToken(firstFail.reason || firstFail.code, 'partial_failure');
+          return {
+            directive: makeWaitDirective(
+              failClass,
+              failReason,
+              buildAnchor({ stage: solicitStage, cycle, deliveryPostId, solicitPostId: solicitPost.id, sourceRunId: firstFail.sourceRunId }),
+            ),
+            launchMeta: null,
+            summary: { action: 'waiting', reason: failReason },
+          };
+        }
         const reason = caseRecord.template === 'review_loop' ? 'review_incomplete' : 'partial_failure';
         return {
           directive: makeWaitDirective(
@@ -196,6 +222,21 @@ export function createAdvanceGather(ctx, askMod) {
           summary: { action: 'waiting', reason },
         };
       }
+      if (caseRecord.template === 'consult' && Array.isArray(gather.actionFailures) && gather.actionFailures.length > 0) {
+        const firstFail = gather.actionFailures[0];
+        const failClass = firstFail.exitClass === 'fault' ? 'fault' : 'needs_ruling';
+        const failReason = sanitizeReasonToken(firstFail.reason || firstFail.code, 'peer_action_failed');
+        return {
+          directive: makeWaitDirective(
+            failClass,
+            failReason,
+            buildAnchor({ ...stageAnchor, sourceRunId: firstFail.sourceRunId }),
+            { broadcast: bcDirective },
+          ),
+          launchMeta: null,
+          summary: { action: 'waiting', reason: failReason },
+        };
+      }
       const askInfo = collectAskHumanRefs(gather.replies);
       if (askInfo.hasAskHuman) {
         return {
@@ -220,7 +261,8 @@ export function createAdvanceGather(ctx, askMod) {
           summary: { action: 'waiting', reason: 'consult_gathered' },
         };
       }
-      if (plan.maxRounds !== null && 2 > plan.maxRounds) {
+      const nextSalonRound = computeNextSalonRoundAfterBlindGather(caseRecord, store);
+      if (plan.maxRounds !== null && nextSalonRound > plan.maxRounds) {
         return {
           directive: makeWaitDirective('needs_ruling', 'max_rounds_reached', stageAnchor, { broadcast: bcDirective }),
           launchMeta: null,
@@ -237,7 +279,7 @@ export function createAdvanceGather(ctx, askMod) {
         payload: {
           independentReview: false,
           phase: 'salon_turn',
-          round: 2,
+          round: nextSalonRound,
           seatIndex: 0,
           unanimousMembers: [],
         },
@@ -247,7 +289,7 @@ export function createAdvanceGather(ctx, askMod) {
         triggerPost: turnSolicitSpec,
         member: nextMember,
         phase: 'salon_turn',
-        turnContext: { stage: 'salon_turn', round: 2 },
+        turnContext: { stage: 'salon_turn', round: nextSalonRound },
         accessOverride: 'read',
         bindGatherPostIdToBroadcast: true,
         bindTurnContextBroadcastToBroadcast: true,
@@ -268,11 +310,7 @@ export function createAdvanceGather(ctx, askMod) {
           broadcast: bcDirective,
           reserve: { triggerPost: turnSolicitSpec, runs: [specRes.spec] },
           onReserveFailureExitFact: (reserveErr) =>
-            createExitFact({
-              class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-              reason: sanitizeReasonToken(reserveErr?.reason, 'reserve_failed'),
-              anchor: stageAnchor,
-            }),
+            buildReserveFailureExitFact(reserveErr, stageAnchor),
         },
         launchMeta: { kind: 'salon_turn', replies: repliesSnapshot },
         summary: { action: 'gathered_and_reserved' },
@@ -377,11 +415,7 @@ export function createAdvanceGather(ctx, askMod) {
         broadcast: bcDirective,
         reserve: { useBroadcastPostId: true, runs: [specRes.spec] },
         onReserveFailureExitFact: (reserveErr) =>
-          createExitFact({
-            class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-            reason: sanitizeReasonToken(reserveErr?.reason, 'reserve_failed'),
-            anchor: reviewAnchor,
-          }),
+          buildReserveFailureExitFact(reserveErr, reviewAnchor),
       },
       launchMeta: {
         kind: 'rework',
@@ -475,7 +509,15 @@ export function createAdvanceGather(ctx, askMod) {
       Boolean(originConsultSolicit) &&
       originConsultSolicit.payload?.independentReview !== true;
 
-    function tryPlanEndTurnPeerAction({ allowEarlyExit = true } = {}) {
+    const hasOtherActiveSiblingRuns = isNonBlindConsultSolicit && hasOtherActiveConsultSiblings({
+      caseRecord,
+      solicitPost: originConsultSolicit,
+      excludeRunId: settledRun.id,
+      store,
+      isHandoverPending,
+    });
+
+    function tryPlanEndTurnPeerAction({ allowEarlyExit = true, deferOnActiveSiblings = false } = {}) {
       if (allowEarlyExit && actionEval && actionEval.ok === false && actionEval.hasAction) {
         const reason = resolveActionErrorReason(actionEval);
         return {
@@ -493,24 +535,59 @@ export function createAdvanceGather(ctx, askMod) {
           triggerPost,
         });
         if (!askPlan.ok) {
-          const exitClass = askPlan.code === 'worker_preset_missing' || askPlan.code === 'member_not_found'
+          const reason = sanitizeReasonToken(askPlan.code, 'peer_ask_rejected');
+          const exitClass = reason === 'worker_preset_missing' || reason === 'member_not_found'
             ? 'fault'
             : 'needs_ruling';
+          if (deferOnActiveSiblings && originConsultSolicit) {
+            const peerActionFailure = {
+              action: 'ask_peer',
+              code: reason,
+              reason,
+              exitClass,
+            };
+            if (hasOtherActiveSiblingRuns) {
+              return {
+                directive: { peerActionFailure },
+                launchMeta: null,
+                summary: { action: 'awaiting_other_runs', reason },
+              };
+            }
+            const patchedCase = {
+              ...caseRecord,
+              runs: (caseRecord.runs || []).map((r) =>
+                r.id === settledRun.id
+                  ? { ...r, result: { ...(r.result || {}), peerActionFailure } }
+                  : r,
+              ),
+            };
+            const gathered = planGatherDirective({
+              caseRecord: patchedCase,
+              plan,
+              solicitPost: originConsultSolicit,
+              triggerRun: settledRun,
+            });
+            return {
+              ...gathered,
+              directive: gathered.directive
+                ? { ...gathered.directive, peerActionFailure }
+                : { peerActionFailure },
+            };
+          }
           return {
-            directive: makeWaitDirective(exitClass, askPlan.code || 'peer_ask_rejected', currentAnchor),
+            directive: makeWaitDirective(exitClass, reason, currentAnchor),
             launchMeta: null,
-            summary: { action: 'waiting', reason: askPlan.code || 'peer_ask_rejected' },
+            summary: { action: 'waiting', reason },
           };
         }
         return {
           directive: {
             reserve: askPlan.reserve,
+            ...(deferOnActiveSiblings && hasOtherActiveSiblingRuns
+              ? { deferReserveFailureWhileActiveSiblings: true, peerActionKind: 'ask_peer' }
+              : {}),
             onReserveFailureExitFact: (reserveErr) =>
-              createExitFact({
-                class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-                reason: sanitizeReasonToken(reserveErr?.reason, 'reserve_failed'),
-                anchor: currentAnchor,
-              }),
+              buildReserveFailureExitFact(reserveErr, currentAnchor),
           },
           launchMeta: { kind: 'peer_ask' },
           summary: { action: 'launched_peer_ask' },
@@ -538,7 +615,7 @@ export function createAdvanceGather(ctx, askMod) {
     }
 
     if (isNonBlindConsultSolicit) {
-      const peerPlan = tryPlanEndTurnPeerAction({ allowEarlyExit: false });
+      const peerPlan = tryPlanEndTurnPeerAction({ allowEarlyExit: false, deferOnActiveSiblings: true });
       if (peerPlan) return guardNoReserveIfUnresolved(peerPlan);
     }
 

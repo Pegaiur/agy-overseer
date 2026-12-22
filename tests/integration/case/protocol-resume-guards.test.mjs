@@ -1,7 +1,7 @@
 // 恢复与直连安全不变量测试：unknown/release 拦截（含自动推进与异步竞态）、广播与 currentV 对齐、非交付/只读恢复禁升写、全返工路径配对预算。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ERROR_CODES } from '../../../src/shared/contract.mjs';
+import { ContractError, ERROR_CODES } from '../../../src/shared/contract.mjs';
 import { rejectsContractError, throwsContractError } from '../../support/asserts.mjs';
 import {
   CASE_CONTEXT_BUILDER,
@@ -494,4 +494,262 @@ test('4. 所有返工恢复路径（budget_exhausted / rework_failed / ask_human
     assert.equal(w2.remainingRuns, 1, sc.name);
     assert.equal(reworkStarts, 1, sc.name);
   }
+});
+
+test('5. TD-P0-2 未知/部分失配 targetMembers 在控制事务整批拒收（不改 segment/revision、不误派作者）', async (t) => {
+  let authorStarts = 0;
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'author') {
+          authorStarts += 1;
+          return finish({ status: 'failed', reason: 'transient_err' });
+        }
+        finish({ status: 'completed', reportText: 'ok' });
+      },
+    })],
+  });
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-td-p0-2-start',
+      template: 'review_loop',
+      brief: '未知 targetMembers Fail-Closed',
+      projectPath: withTempDir(t, 'ovsr-td-p0-2-'),
+      maxRuns: 6,
+      members: RL_MEMBERS,
+    },
+  });
+  await h.assertIdle();
+  const before = h.store.getCase(started.receipt.caseId);
+  assert.equal(before.state, 'waiting');
+  assert.equal(authorStarts, 1);
+
+  for (const [idx, badTargets] of [['review-typo'], ['author', 'review-typo']].entries()) {
+    await rejectsContractError(
+      () => h.resume({
+        requestId: `req-td-p0-2-bad-${idx}`,
+        caseId: before.id,
+        expectedRevision: before.revision,
+        targetMembers: badTargets,
+      }),
+      ERROR_CODES.INVALID_INPUT,
+      { reason: 'unknown_target_member' },
+    );
+    const after = h.store.getCase(before.id);
+    assert.equal(after.segment, before.segment, '未知 targetMembers 不得递增 segment');
+    assert.equal(after.revision, before.revision, '未知 targetMembers 不得递增 revision');
+    assert.equal(after.remainingRuns, before.remainingRuns, '未知 targetMembers 不得扣减预算');
+    assert.equal(authorStarts, 1, '未知 targetMembers 不得静默回退派发可写作者');
+  }
+});
+
+test('6. TD-P0-4 case.resume 预留遇 BUSY（工作区/会话键冲突）诚实落 fault/<actualReason>，仅真实缺预算落 budget_exhausted', async (t) => {
+  // 6A：真实 SQLite 工作区写锁冲突（Case B 持有 sharedDir 写锁，预算充足的 Case A resume 预留写 Run）-> 诚实落 fault / workspace_busy
+  const sharedDir = withTempDir(t, 'ovsr-td-p0-4-ws-');
+  const gateB = createGate();
+  t.after(() => gateB.release());
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.rawPrompt.includes('CASE_B_HOLD')) {
+          gateB.enter();
+          await gateB.hold();
+          return finish({ status: 'completed', reportText: 'B done' });
+        }
+        finish({ status: 'completed', reportText: 'A ok' });
+      },
+    })],
+  });
+
+  await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-p0-4-b',
+      template: 'single',
+      brief: 'CASE_B_HOLD',
+      projectPath: sharedDir,
+      maxRuns: 2,
+      members: [{ id: 'm1', profile: 'worker', purpose: 'implement', access: 'write' }],
+    },
+  });
+  await gateB.entered;
+
+  // Case A 处于 implement_failed 等待态且预算充足（remainingRuns=6），同目录正被 Case B 写锁占用
+  const sA = h.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-p0-4-a',
+      template: 'review_loop',
+      brief: 'CASE_A_FAIL',
+      projectPath: sharedDir,
+      maxRuns: 6,
+      members: RL_MEMBERS,
+    },
+    project: { projectId: 'p0-4-a', root: sharedDir },
+    initialRuns: [],
+  });
+  const wA = h.store.transitionCaseWaiting({
+    caseId: sA.receipt.caseId,
+    expectedSegment: 1,
+    reason: 'implement_failed',
+    exitFact: { class: 'fault', reason: 'implement_failed', anchor: { stage: 'implement' } },
+  }).case;
+  assert.equal(wA.remainingRuns, 6);
+
+  await h.resume({ requestId: 'req-p0-4-a-res', caseId: wA.id, expectedRevision: wA.revision });
+  await waitFor(() => {
+    const c = h.store.getCase(wA.id);
+    return c?.segment === 2 && c.state === 'waiting';
+  }, { label: 'case A waiting after workspace_busy' });
+  const cABusy = h.store.getCase(wA.id);
+  assert.equal(cABusy.reason, 'workspace_busy');
+  assert.equal(cABusy.exit.class, 'fault');
+  assert.equal(cABusy.exit.reason, 'workspace_busy');
+  assert.equal(cABusy.exit.anchor.stage, 'implement');
+  assert.equal(cABusy.remainingRuns, 6);
+
+  gateB.release();
+  await h.assertIdle();
+
+  // 6B：review 分支预留遇 session_key_busy -> 诚实落 fault / session_key_busy（非 budget_exhausted）
+  const dirRevA = withTempDir(t, 'ovsr-td-p0-4-rev-a-');
+  const dirRevB = withTempDir(t, 'ovsr-td-p0-4-rev-b-');
+  const hSess = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.rawPrompt.includes('REV_A') && spec.input?.phase === 'implement') {
+          return finish({ status: 'completed', reportText: 'v1' });
+        }
+        if (spec.rawPrompt.includes('REV_A')) {
+          return finish({ status: 'failed', reason: 'r1_crash' });
+        }
+        finish({ status: 'completed', reportText: 'B ok' });
+      },
+    })],
+  });
+  const sRevA = await hSess.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-p0-4-reva',
+      template: 'review_loop',
+      brief: 'REV_A',
+      projectPath: dirRevA,
+      maxRuns: 6,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await hSess.assertIdle();
+  const cRevAWait = hSess.store.getCase(sRevA.receipt.caseId);
+  assert.equal(cRevAWait.exit.reason, 'review_incomplete');
+
+  const origReserve = hSess.store.reserveRuns.bind(hSess.store);
+  hSess.store.reserveRuns = (args) => {
+    if (args.caseId === cRevAWait.id && args.segment === 2) {
+      throw new ContractError(ERROR_CODES.BUSY, 'session_key 被占用', { reason: 'session_key_busy' });
+    }
+    return origReserve(args);
+  };
+  await hSess.resume({ requestId: 'req-p0-4-reva-res', caseId: cRevAWait.id, expectedRevision: cRevAWait.revision, next: 'review' });
+  await hSess.assertIdle();
+  const cRevABusy = hSess.store.getCase(cRevAWait.id);
+  assert.equal(cRevABusy.reason, 'session_key_busy');
+  assert.equal(cRevABusy.exit.class, 'fault');
+  assert.equal(cRevABusy.exit.reason, 'session_key_busy');
+  assert.equal(cRevABusy.exit.anchor.stage, 'review');
+  assert.equal(cRevABusy.exit.anchor.deliveryPostId, cRevAWait.currentV);
+
+  // 真实预算耗尽仍落 needs_ruling / budget_exhausted
+  hSess.store.reserveRuns = origReserve;
+  const sZero = await hSess.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-p0-4-zero',
+      template: 'review_loop',
+      brief: 'REV_A',
+      projectPath: dirRevB,
+      maxRuns: 2,
+      members: RL_MEMBERS,
+    },
+  });
+  await hSess.assertIdle();
+  const cZero = hSess.store.getCase(sZero.receipt.caseId);
+  assert.equal(cZero.remainingRuns, 0);
+  await hSess.resume({ requestId: 'req-p0-4-zero-res', caseId: cZero.id, expectedRevision: cZero.revision, next: 'review' });
+  await hSess.assertIdle();
+  const cZeroAfter = hSess.store.getCase(cZero.id);
+  assert.equal(cZeroAfter.reason, 'budget_exhausted');
+  assert.equal(cZeroAfter.exit.class, 'needs_ruling');
+  assert.equal(cZeroAfter.exit.reason, 'budget_exhausted');
+});
+
+test('盲审回归：review_unverified 定向恢复单名 reviewer 时，只派该席并只扣 1 份预算', async (t) => {
+  const revCalls = [];
+  let firstPass = true;
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.input?.phase === 'implement') {
+          return finish({ status: 'completed', reportText: '交付 v1' });
+        }
+        revCalls.push(spec.memberId);
+        if (firstPass) {
+          return finish({ status: 'completed', reportText: `待核实${actionBlock({ action: 'complete', outcome: 'unverified' })}` });
+        }
+        finish({ status: 'completed', reportText: `核实通过${actionBlock({ action: 'complete', outcome: 'approve' })}` });
+      },
+    })],
+  });
+
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-unverified-single-1',
+      template: 'review_loop',
+      brief: 'review_unverified 定向单席复审',
+      projectPath: withTempDir(t, 'ovsr-unverified-single-'),
+      maxRuns: 8,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+        { id: 'r2', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await h.assertIdle();
+  const w1 = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(w1.exit.reason, 'review_unverified');
+  assert.equal(w1.remainingRuns, 5);
+
+  firstPass = false;
+  revCalls.length = 0;
+  await h.resume({
+    requestId: 'req-unverified-single-2',
+    caseId: w1.id,
+    expectedRevision: w1.revision,
+    targetMembers: ['r1'],
+  });
+  await h.assertIdle();
+
+  assert.deepEqual(revCalls, ['r1'], '定向复审只允许派出 r1，不得连带派出 r2');
+  const w2 = h.store.getCase(w1.id, { viewer: 'internal_gather' });
+  assert.equal(w2.remainingRuns, 4, '定向单席复审只扣除 1 份预算');
+  const latestSolicit = w2.posts.filter((p) => p.kind === 'solicit' && p.payload?.phase === 'review').at(-1);
+  assert.deepEqual(latestSolicit.toMembers, ['r1']);
+  assert.equal(w2.exit.reason, 'review_approved');
 });

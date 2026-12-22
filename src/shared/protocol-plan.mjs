@@ -343,6 +343,7 @@ export function compileCasePlan(caseLike, { strict = false } = {}) {
       kind: 'single',
       protocolVersion,
       member: members[0],
+      members: [...members],
     };
   }
 
@@ -355,6 +356,7 @@ export function compileCasePlan(caseLike, { strict = false } = {}) {
       kind: 'consult',
       protocolVersion,
       participants: [...members],
+      members: [...members],
       blind: rawBlind === true,
     };
   }
@@ -402,6 +404,7 @@ export function compileCasePlan(caseLike, { strict = false } = {}) {
       protocolVersion,
       participants,
       advisors,
+      members: [...members],
       blindFirst,
       end,
       maxRounds,
@@ -462,6 +465,7 @@ export function compileCasePlan(caseLike, { strict = false } = {}) {
       producers,
       reviewers,
       advisors,
+      members: [...members],
       maxReworks,
       legacyPauseAfterRework,
       diagnostics: [],
@@ -493,6 +497,7 @@ export function compileCasePlan(caseLike, { strict = false } = {}) {
     producers,
     reviewers,
     advisors,
+    members: [...members],
     maxReworks,
     legacyPauseAfterRework,
     diagnostics,

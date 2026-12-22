@@ -9,6 +9,7 @@ import { sanitizeReasonToken } from '../shared/validation.mjs';
 import { findCaseMember } from './peer.mjs';
 import {
   buildGatherRepliesSnapshot,
+  computeNextSalonRoundAfterBlindGather,
   computeSalonRoundUnanimousMembers,
   evaluateGatherStatus,
 } from './advance-gather-eval.mjs';
@@ -62,6 +63,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
     const holdOutcome = askMod.settlePendingReturnHoldsOnResume({
       fresh,
       next: effectivePlan.next,
+      effectivePlan,
       resumeInput,
       controlPost: effectiveControlPost,
     });
@@ -145,6 +147,9 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         gatherPost,
         triggerPost: effectiveControlPost,
         deliveryPostId: effectivePlan.deliveryPostId ?? fresh.currentV ?? gatherPost.payload?.deliveryPostId ?? null,
+        targetMemberId: Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length === 1
+          ? effectivePlan.targetMembers[0]
+          : null,
         message: resumeInput?.message ?? null,
         segment: fresh.segment,
       });
@@ -178,14 +183,20 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         fresh.template === 'salon'
           ? 'salon_blind'
           : (fresh.template === 'consult' ? 'consult' : 'review');
+      const explicitReviewers =
+        Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length > 0
+          ? effectivePlan.targetMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean)
+          : [];
       const retryMembersFromFailedQ = Array.isArray(latestFailedBlindSolicit?.toMembers)
         ? latestFailedBlindSolicit.toMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean)
         : [];
-      const reviewers = retryMembersFromFailedQ.length > 0
-        ? retryMembersFromFailedQ
-        : (plan.kind === 'review_loop'
-            ? [...plan.reviewers]
-            : (plan.participants ? [...plan.participants] : [...fresh.members]));
+      const reviewers = explicitReviewers.length > 0
+        ? explicitReviewers
+        : (retryMembersFromFailedQ.length > 0
+            ? retryMembersFromFailedQ
+            : (plan.kind === 'review_loop'
+                ? [...plan.reviewers]
+                : (plan.participants ? [...plan.participants] : [...fresh.members])));
       const curCycle = Number.isSafeInteger(effectivePlan.cycle) && effectivePlan.cycle >= 0
         ? effectivePlan.cycle
         : summarizeReworkCycles(fresh).maxCycle;
@@ -243,7 +254,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         triggerPost: solicitSpec,
         expectedSegment: fresh.segment,
         runs: specsRes.specs,
-        exitFact: createExitFact({ class: 'needs_ruling', reason: 'budget_exhausted', anchor: revAnchor }),
+        exitAnchor: revAnchor,
       });
       if (!rsv.ok) return { action: 'waiting', reason: rsv.reason };
       const deliveryPost = effectiveDeliveryId ? getPostByIdInternal(fresh, effectiveDeliveryId) : null;
@@ -275,7 +286,25 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         if (gather.allRepliesPresent) {
           const planned = gatherMod.planGatherDirective({ caseRecord: fresh, plan, solicitPost: qPost });
           if (planned.directive?.broadcast) {
-            if (planned.directive.reserve) {
+            const hasExplicitTargets =
+              Array.isArray(resumeInput?.targetMembers) && resumeInput.targetMembers.length > 0;
+            const reserveWouldWrite = Boolean(
+              planned.directive.reserve?.runs?.some((spec) => spec?.access === 'write'),
+            );
+            const reserveViolatesPlan =
+              Boolean(planned.directive.reserve) &&
+              (hasExplicitTargets || (reserveWouldWrite && effectivePlan.writesWorkspace !== true));
+            if (reserveViolatesPlan) {
+              // 仅完成齐卷广播落账，严禁以 planned.directive.reserve 覆盖已确认的 effectivePlan；
+              // 随后落入下方主推进分支按 effectivePlan 的目标与写权限派发。
+              store.publishBroadcast({
+                caseId: fresh.id,
+                segment: fresh.segment,
+                ...planned.directive.broadcast,
+              });
+              fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+              if (!fresh || fresh.state !== 'running') return { action: 'noop' };
+            } else if (planned.directive.reserve) {
               try {
                 const atomicRes = store.publishBroadcastAndReserve({
                   caseId: fresh.id,
@@ -319,37 +348,39 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
                 });
                 return { action: 'gathered', broadcastPost: bcRes.post };
               }
-            }
-            const bcRes = store.publishBroadcast({
-              caseId: fresh.id,
-              segment: fresh.segment,
-              ...planned.directive.broadcast,
-            });
-            if (planned.directive.transition?.state === 'waiting') {
-              const rawFact = planned.directive.transition.exitFact;
-              const patchedFact = rawFact && rawFact.anchor?.broadcastPostId === undefined
-                ? createExitFact({ ...rawFact, anchor: { ...rawFact.anchor, broadcastPostId: bcRes.post.id } })
-                : rawFact;
-              transitionCaseWaiting(fresh, planned.directive.transition.reason, {
-                expectedSegment: fresh.segment,
-                exitFact: patchedFact,
+            } else {
+              const bcRes = store.publishBroadcast({
+                caseId: fresh.id,
+                segment: fresh.segment,
+                ...planned.directive.broadcast,
               });
+              if (planned.directive.transition?.state === 'waiting') {
+                const rawFact = planned.directive.transition.exitFact;
+                const patchedFact = rawFact && rawFact.anchor?.broadcastPostId === undefined
+                  ? createExitFact({ ...rawFact, anchor: { ...rawFact.anchor, broadcastPostId: bcRes.post.id } })
+                  : rawFact;
+                transitionCaseWaiting(fresh, planned.directive.transition.reason, {
+                  expectedSegment: fresh.segment,
+                  exitFact: patchedFact,
+                });
+              }
+              return { action: 'gathered', broadcastPost: bcRes.post };
             }
-            return { action: 'gathered', broadcastPost: bcRes.post };
           }
         }
-        if (qPost.payload?.independentReview === true && kind !== 'retry') {
+        if (!getExistingGatherBroadcast(fresh, qPost.id) && qPost.payload?.independentReview === true && kind !== 'retry') {
           return waitWithFact(fresh, 'needs_ruling', 'blind_review_pending', buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id }), { pendingSolicitId: qPost.id });
         }
       }
     }
 
-    // 解析目标成员、阶段、逻辑周期与上下文
+    // 消费控制事务层 resolveResumePlan 已校验的单一真相源（严禁再过滤未知成员或静默回退 plan.lead）
     let targetMembers = [];
-    if (Array.isArray(resumeInput?.targetMembers) && resumeInput.targetMembers.length > 0) {
-      targetMembers = resumeInput.targetMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean);
-    } else if (Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length > 0) {
-      targetMembers = effectivePlan.targetMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean);
+    if (Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length > 0) {
+      targetMembers = effectivePlan.targetMembers.map((id) => findCaseMember(fresh, id));
+      if (targetMembers.some((m) => !m)) {
+        return waitWithFact(fresh, 'fault', 'target_member_missing', buildAnchor({ stage: effectivePlan.stage }));
+      }
     }
 
     const latestBc = getLatestBroadcastPost(fresh);
@@ -359,17 +390,46 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
 
     let targetStage = effectivePlan.stage;
     let targetCycle = effectivePlan.cycle;
-    let targetRound = sourceRun?.input?.turnContext?.round ?? undefined;
+    let targetRound = effectivePlan.round ?? sourceRun?.input?.turnContext?.round ?? undefined;
     let targetBcId = effectivePlan.broadcastPostId ?? sourceRun?.input?.turnContext?.broadcastPostId ?? latestBc?.id ?? undefined;
     let targetDelivId = effectivePlan.deliveryPostId ?? sourceRun?.input?.turnContext?.deliveryPostId ?? fresh.currentV ?? undefined;
     let carriedAdvisorSeatIdx = sourceRun ? readSalonCarryMeta(sourceRun).seatIndex : null;
+    if (
+      fresh.template === 'salon' &&
+      plan.kind === 'salon' &&
+      targetStage === 'salon_blind' &&
+      fresh.currentQ &&
+      getExistingGatherBroadcast(fresh, fresh.currentQ)
+    ) {
+      const nextSalonRound = computeNextSalonRoundAfterBlindGather(fresh, store);
+      targetStage = 'salon_turn';
+      targetRound = Number.isSafeInteger(effectivePlan.round)
+        ? Math.max(effectivePlan.round, nextSalonRound)
+        : nextSalonRound;
+    }
 
-    if ((kind === 'retry' || (kind === 'continue' && effectivePlan.autoDerived === true && plan.kind === 'review_loop')) && sourceRun) {
+    if (
+      fresh.template === 'salon' &&
+      plan.kind === 'salon' &&
+      targetStage === 'salon_turn' &&
+      plan.maxRounds !== null &&
+      Number.isSafeInteger(targetRound) &&
+      targetRound > plan.maxRounds
+    ) {
+      return waitWithFact(
+        fresh,
+        'needs_ruling',
+        'max_rounds_reached',
+        buildAnchor({ stage: 'salon_turn', broadcastPostId: targetBcId }),
+      );
+    }
+
+    if ((kind === 'retry' || kind === 'continue' || kind === 'salon_next_turn') && sourceRun) {
       const isSourceAskReply =
         sourceRun.input?.phase === 'ask_reply' || sourceRun.input?.turnContext?.via === 'ask_reply';
       const srcTc = sourceRun.input?.turnContext ?? null;
       const srcStageMatches = !srcTc || srcTc.stage === effectivePlan.stage;
-      if (kind === 'retry' && isSourceAskReply && (targetStage === 'implement' || targetStage === 'rework')) {
+      if ((kind === 'retry' || kind === 'continue') && isSourceAskReply && (targetStage === 'implement' || targetStage === 'rework')) {
         const askPost = sourceRun.triggerPostId ? getPostByIdInternal(fresh, sourceRun.triggerPostId) : null;
         if (targetMembers.length === 0 && askPost?.fromMember) {
           const origAsker = findCaseMember(fresh, askPost.fromMember);
@@ -387,7 +447,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         }
         if (srcTc) {
           if (targetCycle === undefined) targetCycle = srcTc.cycle;
-          targetRound = srcTc.round;
+          if (targetRound === undefined) targetRound = srcTc.round;
           if (!Number.isSafeInteger(effectivePlan.broadcastPostId)) {
             targetBcId = srcTc.broadcastPostId ?? targetBcId;
           }
@@ -431,21 +491,11 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
           targetMembers = plan.lead ? [plan.lead] : [];
         }
       } else if (plan.kind === 'salon') {
-        const lastTurnRun = [...(fresh.runs || [])]
-          .reverse()
-          .find((r) => (r.input?.turnContext?.stage === 'salon_turn' || r.input?.phase === 'salon_turn') && r.input?.phase !== 'ask_reply');
-        const participants = plan.participants;
-        const lastIdx = lastTurnRun
-          ? (Number.isSafeInteger(lastTurnRun.input?.seatIndex)
-              ? lastTurnRun.input.seatIndex
-              : participants.findIndex((m) => m.id === lastTurnRun.memberId))
-          : -1;
-        targetMembers = [participants[(lastIdx + 1) % participants.length]];
+        targetMembers = plan.participants[0] ? [plan.participants[0]] : [];
         targetStage = 'salon_turn';
-        const prevRound = Number(lastTurnRun?.input?.turnContext?.round ?? 1);
-        targetRound = lastTurnRun
-          ? (lastIdx >= 0 && lastIdx + 1 >= participants.length ? prevRound + 1 : Math.max(prevRound, 1))
-          : (plan.blindFirst ? 2 : 1);
+        if (targetRound === undefined) {
+          targetRound = plan.blindFirst ? 2 : 1;
+        }
       } else if (plan.kind === 'consult') {
         targetMembers = [plan.participants[0]];
       } else if (plan.kind === 'single') {
@@ -458,31 +508,11 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       return { action: 'waiting', reason: 'target_member_missing' };
     }
 
-    // 盲写齐卷后的公开定向续跑（已显式指定 targetMembers 时）须同步归一化 stage 为 salon_turn，与下方公开 solicit(independentReview=false, phase='salon_turn') 保持一致
-    const hasUnpublishedBlindSolicit = Boolean(
-      fresh.currentQ &&
-      getPostByIdInternal(fresh, fresh.currentQ)?.payload?.independentReview === true &&
-      !getExistingGatherBroadcast(fresh, fresh.currentQ),
-    );
-    if (fresh.template === 'salon' && targetStage === 'salon_blind' && !hasUnpublishedBlindSolicit) {
-      targetStage = 'salon_turn';
-      if (plan.kind === 'salon' && plan.blindFirst && (!Number.isSafeInteger(targetRound) || targetRound < 2)) {
-        targetRound = 2;
-      }
-    }
-
-    const sourceRunForbidsWrite =
-      Boolean(sourceRun) &&
-      (kind === 'retry' || (kind === 'continue' && effectivePlan.autoDerived === true)) &&
-      sourceRun.access === 'read' &&
-      !(kind === 'retry' && (sourceRun.input?.phase === 'ask_reply' || sourceRun.input?.turnContext?.via === 'ask_reply'));
-    const isWritableTarget = targetMembers.length === 1 && isWritableMember(targetMembers[0]);
+    // 写权限资格消费 resolveResumePlan 单一真相源，并守住只读成员不可被升写的不变量
     const isWriteResume =
-      fresh.template === 'review_loop' &&
-      (targetStage === 'implement' || targetStage === 'rework') &&
-      isWritableTarget &&
       effectivePlan.writesWorkspace === true &&
-      !sourceRunForbidsWrite;
+      targetMembers.length === 1 &&
+      isWritableMember(targetMembers[0]);
 
     if (fresh.template === 'review_loop' && targetStage === 'rework' && isWriteResume) {
       const boundBc = Number.isSafeInteger(targetBcId) ? getPostByIdInternal(fresh, targetBcId) : null;
@@ -504,6 +534,13 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       }
     }
 
+    const resumeFailAnchor = buildAnchor({
+      stage: targetStage,
+      cycle: targetCycle,
+      sourceRunId: sourceRun?.id ?? undefined,
+      deliveryPostId: targetDelivId,
+      broadcastPostId: targetBcId,
+    });
     const requiredReworkBudget =
       fresh.template === 'review_loop' && targetStage === 'rework' && isWriteResume
         ? computeRequiredReworkRuns(plan, targetMembers.length)
@@ -514,7 +551,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         exitFact: createExitFact({
           class: 'needs_ruling',
           reason: 'budget_exhausted',
-          anchor: buildAnchor({ stage: 'rework', cycle: targetCycle, deliveryPostId: targetDelivId, broadcastPostId: targetBcId }),
+          anchor: resumeFailAnchor,
         }),
       });
       return { action: 'waiting', reason: 'budget_exhausted' };
@@ -537,7 +574,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         const reason = err?.details?.reason || 'workspace_busy';
         transitionCaseWaiting(fresh, reason, {
           expectedSegment: fresh.segment,
-          exitFact: createExitFact({ class: 'fault', reason: sanitizeReasonToken(reason, 'workspace_busy'), anchor: buildAnchor({ stage: targetStage, cycle: targetCycle }) }),
+          exitFact: createExitFact({ class: 'fault', reason: sanitizeReasonToken(reason, 'workspace_busy'), anchor: resumeFailAnchor }),
         });
         return { action: 'waiting', reason };
       }
@@ -548,11 +585,15 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       : (targetStage === 'rework' && isWriteResume
           ? 'rework'
           : (targetStage === 'implement' && isWriteResume ? 'implement' : 'continue'));
-    // 修复 advisor（非参与席）恢复时 seatIndex 被 Math.max(0, -1) 错置为 0 的缺陷：优先保留原席位游标
+    // 直接消费 resolveResumePlan 产出的席位游标，保持顺序轮转与顾问席位一致
     let salonSeatIdx = null;
     if (fresh.template === 'salon' && plan.kind === 'salon') {
-      const matchedIdx = plan.participants.findIndex((m) => m.id === targetMembers[0].id);
-      salonSeatIdx = matchedIdx >= 0 ? matchedIdx : (carriedAdvisorSeatIdx !== null ? carriedAdvisorSeatIdx : 0);
+      if (Number.isSafeInteger(effectivePlan.seatIndex) && effectivePlan.seatIndex >= 0) {
+        salonSeatIdx = effectivePlan.seatIndex;
+      } else {
+        const matchedIdx = plan.participants.findIndex((m) => m.id === targetMembers[0].id);
+        salonSeatIdx = matchedIdx >= 0 ? matchedIdx : (carriedAdvisorSeatIdx !== null ? carriedAdvisorSeatIdx : 0);
+      }
     }
     const salonRoundForCarry = Number.isSafeInteger(targetRound) && targetRound >= 1
       ? targetRound
@@ -585,7 +626,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       if (getUnresolvedRunIds(recheck).length > 0) {
         transitionCaseWaiting(recheck, 'unresolved_runs', {
           expectedSegment: recheck.segment,
-          exitFact: createExitFact({ class: 'fault', reason: 'unresolved_runs', anchor: buildAnchor({ stage: targetStage, cycle: targetCycle }) }),
+          exitFact: createExitFact({ class: 'fault', reason: 'unresolved_runs', anchor: resumeFailAnchor }),
         });
         return { action: 'waiting', reason: 'unresolved_runs' };
       }
@@ -595,7 +636,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
           exitFact: createExitFact({
             class: 'needs_ruling',
             reason: 'budget_exhausted',
-            anchor: buildAnchor({ stage: 'rework', cycle: targetCycle, deliveryPostId: targetDelivId, broadcastPostId: targetBcId }),
+            anchor: resumeFailAnchor,
           }),
         });
         return { action: 'waiting', reason: 'budget_exhausted' };
@@ -649,13 +690,6 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         },
       })),
     );
-    const resumeFailAnchor = buildAnchor({
-      stage: targetStage,
-      cycle: targetCycle,
-      sourceRunId: sourceRun?.id ?? undefined,
-      deliveryPostId: targetDelivId,
-      broadcastPostId: targetBcId,
-    });
     if (!specsRes.ok) {
       transitionCaseWaiting(fresh, specsRes.reason, {
         expectedSegment: fresh.segment,
@@ -668,7 +702,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       ...(useDirectControlTrigger ? { triggerPostId: effectiveControlPost.id } : { triggerPost: solicitSpec }),
       expectedSegment: fresh.segment,
       runs: specsRes.specs,
-      exitFact: createExitFact({ class: 'needs_ruling', reason: 'budget_exhausted', anchor: resumeFailAnchor }),
+      exitAnchor: resumeFailAnchor,
     });
     if (!rsv.ok) return { action: 'waiting', reason: rsv.reason };
     const deliveryPost = targetDelivId ? getPostByIdInternal(fresh, targetDelivId) : null;

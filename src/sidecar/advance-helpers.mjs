@@ -1,6 +1,5 @@
 // Case 状态推进器共享纯辅助与上下文工厂（Sidecar 层）：单向无环、零 store/adapters/mcp/ui 导入、零 I/O。
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isPlainObject } from '../shared/primitives.mjs';
 import {
   compileCasePlan,
   createExitFact,
@@ -146,6 +145,19 @@ export function makeWaitDirective(exitClass, reason, anchor, extra = {}) {
   };
 }
 
+/**
+ * 统一由真实预留错误构造诚实 ExitFact（仅 budget_exhausted 落 needs_ruling，其余冲突/BUSY 落 fault/<actualReason>）。
+ */
+export function buildReserveFailureExitFact(reserveErr, anchor, defaultReason = 'reserve_failed') {
+  const rawReason = reserveErr?.reason ?? reserveErr?.details?.reason ?? reserveErr?.code;
+  const reason = sanitizeReasonToken(rawReason, defaultReason);
+  return createExitFact({
+    class: reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
+    reason,
+    anchor,
+  });
+}
+
 export function isValidDeliveryPost(post) {
   return Boolean(post && post.kind === 'delivery' && post.payload?.isValidDelivery !== false);
 }
@@ -175,6 +187,8 @@ export function createAdvanceContext({
   transitionCaseClosed,
   scheduleLaunchBatch,
   isRunStopping = () => false,
+  isHandoverPending = () => false,
+  markPendingHandoverEnd = () => {},
 }) {
   function launchSingle(caseRecord, run, member, triggerPost, extra = {}) {
     scheduleLaunchBatch([{ caseRecord, run, member, triggerPost, ...extra }]);
@@ -263,7 +277,7 @@ export function createAdvanceContext({
     runs,
     useReturnHoldPostId = null,
     defaultReason = 'reserve_failed',
-    exitFact = null,
+    exitAnchor = null,
     rethrow = false,
   }) {
     try {
@@ -280,8 +294,11 @@ export function createAdvanceContext({
       return { ok: true, reserved };
     } catch (err) {
       const isStale = err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL;
-      const reason = err?.details?.reason || err?.code || defaultReason;
+      const reason = sanitizeReasonToken(err?.details?.reason || err?.code, defaultReason);
       if (!isStale) {
+        const exitFact = exitAnchor
+          ? buildReserveFailureExitFact({ reason, code: err?.code }, exitAnchor, defaultReason)
+          : null;
         transitionCaseWaiting(caseRecord, reason, { expectedSegment, exitFact });
       }
       if (rethrow) throw err;
@@ -435,11 +452,7 @@ export function createAdvanceContext({
           runs: specsRes.specs,
         },
         onReserveFailureExitFact: (reserveErr) =>
-          createExitFact({
-            class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-            reason: sanitizeReasonToken(reserveErr?.reason, 'reserve_failed'),
-            anchor,
-          }),
+          buildReserveFailureExitFact(reserveErr, anchor),
       },
       launchMeta: { kind: 'review', deliveryPost },
       summary: { action: 'launched_review' },
@@ -512,11 +525,7 @@ export function createAdvanceContext({
           runs: [specRes.spec],
         },
         onReserveFailureExitFact: (reserveErr) =>
-          createExitFact({
-            class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-            reason: sanitizeReasonToken(reserveErr?.reason, 'reserve_failed'),
-            anchor: currentAnchor,
-          }),
+          buildReserveFailureExitFact(reserveErr, currentAnchor),
       },
       launchMeta: {
         kind: 'salon_turn',
@@ -534,6 +543,8 @@ export function createAdvanceContext({
     transitionCaseClosed,
     scheduleLaunchBatch,
     isRunStopping,
+    isHandoverPending,
+    markPendingHandoverEnd,
     launchSingle,
     makeRunSpec,
     tryMakeRunSpec,

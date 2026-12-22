@@ -125,6 +125,7 @@ export function openCaseStore({
     reattachWorkspace: casesDomain.reattachWorkspace,
     applyRunEvent: casesDomain.applyRunEvent,
     settleRun: casesDomain.settleRun,
+    recordRunPeerActionFailure: casesDomain.recordRunPeerActionFailure,
     commitRunSettlementAndAdvance: casesDomain.commitRunSettlementAndAdvance,
     transitionCaseWaiting: casesDomain.transitionCaseWaiting,
     publishBroadcast: casesDomain.publishBroadcast,

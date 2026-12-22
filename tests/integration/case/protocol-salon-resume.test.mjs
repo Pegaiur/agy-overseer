@@ -528,3 +528,253 @@ test('resume 省略 next 唯一后继自动续接、歧义出点 Fail-Closed 与
     assert.equal(after.revision, before.revision, `${key} 不得递增 revision`);
   }
 });
+
+test('TD-P0-3：顺序圆桌拒收多人 targetMembers，maxRounds 末席失败定向/默认恢复守恒 round 与同轮 unanimous 合议', async (t) => {
+  // 1) maxRounds: 2，r1(s1,s2) 完成，r2 s1 显式 complete，r2 s2 失败 -> 多人拒收不改段/版本，单席定向恢复 s2 守恒 r2 并承接 s1 票
+  const seqA = [];
+  let s2FailOnce = true;
+  const hA = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        const round = spec.input?.turnContext?.round;
+        const seat = spec.input?.seatIndex;
+        seqA.push(`${spec.memberId}@r${round}:s${seat}`);
+        if (round === 2 && spec.memberId === 's1') {
+          return finish({ status: 'completed', reportText: `r2 s1 同意${actionBlock({ action: 'complete' })}` });
+        }
+        if (round === 2 && spec.memberId === 's2' && s2FailOnce) {
+          s2FailOnce = false;
+          return finish({ status: 'failed', reason: 'transient_s2_fail' });
+        }
+        if (round === 2 && spec.memberId === 's2') {
+          // 模拟普通发言不合议，验证完成后触发 max_rounds_reached 而非突破 maxRounds: 2 进入 r3
+          return finish({ status: 'completed', reportText: 'r2 s2 补充观点' });
+        }
+        finish({ status: 'completed', reportText: `发言 ${spec.memberId}` });
+      },
+    })],
+  });
+  const sA = await hA.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-td-p0-3-a',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'unanimous',
+      maxRounds: 2,
+      maxRuns: 8,
+      brief: 'maxRounds=2 末席失败定向恢复',
+      projectPath: withTempDir(t, 'ovsr-td-p0-3-a-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hA.assertIdle();
+  const wA = hA.store.getCase(sA.receipt.caseId);
+  assert.equal(wA.exit.class, 'fault');
+  assert.equal(wA.exit.reason, 'run_failed');
+  assert.deepEqual(seqA, ['s1@r1:s0', 's2@r1:s1', 's1@r2:s0', 's2@r2:s1']);
+
+  // 多人 targetMembers 在控制边界 Fail-Closed 拒收（不改 segment/revision）
+  for (const [idx, nextOpt] of [undefined, 'continue'].entries()) {
+    await rejectsContractError(
+      () => hA.resume({
+        requestId: `req-td-p0-3-multi-${idx}`,
+        caseId: wA.id,
+        expectedRevision: wA.revision,
+        ...(nextOpt ? { next: nextOpt } : {}),
+        targetMembers: ['s1', 's2'],
+      }),
+      ERROR_CODES.INVALID_INPUT,
+      { reason: 'salon_single_target_only' },
+    );
+    const unchanged = hA.store.getCase(wA.id);
+    assert.equal(unchanged.segment, wA.segment);
+    assert.equal(unchanged.revision, wA.revision);
+  }
+
+  // 定向恢复 s2：必须守恒 round=2、seatIndex=1、承接 unanimous=['s1']，完成后触发 max_rounds_reached 不突破 maxRounds=2
+  await hA.resume({
+    requestId: 'req-td-p0-3-dir-s2',
+    caseId: wA.id,
+    expectedRevision: wA.revision,
+    targetMembers: ['s2'],
+  });
+  await hA.assertIdle();
+  const endA = hA.store.getCase(wA.id);
+  assert.deepEqual(seqA, ['s1@r1:s0', 's2@r1:s1', 's1@r2:s0', 's2@r2:s1', 's2@r2:s1']);
+  const retriedS2 = endA.runs.filter((r) => r.memberId === 's2').at(-1);
+  assert.equal(retriedS2.input.turnContext.round, 2);
+  assert.equal(retriedS2.input.seatIndex, 1);
+  assert.deepEqual(retriedS2.input.unanimousMembers, ['s1']);
+  assert.equal(endA.exit.reason, 'max_rounds_reached');
+
+  // 2) 同场景默认自动恢复（省略 targetMembers）且 s2 显式 complete -> 承接同轮 s1 投票直接 salon_converged
+  const seqB = [];
+  let s2FailB = true;
+  const hB = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        const round = spec.input?.turnContext?.round;
+        seqB.push(`${spec.memberId}@r${round}:s${spec.input?.seatIndex}`);
+        if (round === 2 && spec.memberId === 's1') {
+          return finish({ status: 'completed', reportText: `同意${actionBlock({ action: 'complete' })}` });
+        }
+        if (round === 2 && spec.memberId === 's2' && s2FailB) {
+          s2FailB = false;
+          return finish({ status: 'failed', reason: 'transient_s2_fail_b' });
+        }
+        if (round === 2 && spec.memberId === 's2') {
+          return finish({ status: 'completed', reportText: `同意收敛${actionBlock({ action: 'complete' })}` });
+        }
+        finish({ status: 'completed', reportText: '继续讨论' });
+      },
+    })],
+  });
+  const sB = await hB.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-td-p0-3-b',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'unanimous',
+      maxRounds: 2,
+      maxRuns: 8,
+      brief: '末席失败默认恢复承接 unanimous',
+      projectPath: withTempDir(t, 'ovsr-td-p0-3-b-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hB.assertIdle();
+  const wB = hB.store.getCase(sB.receipt.caseId);
+  await hB.resume({ requestId: 'req-td-p0-3-b-go', caseId: wB.id, expectedRevision: wB.revision });
+  await hB.assertIdle();
+  const endB = hB.store.getCase(wB.id);
+  assert.deepEqual(seqB, ['s1@r1:s0', 's2@r1:s1', 's1@r2:s0', 's2@r2:s1', 's2@r2:s1']);
+  assert.equal(endB.exit.class, 'converged');
+  assert.equal(endB.exit.reason, 'salon_converged');
+
+  // 3) 盲审回归：maxRounds:1, maxRuns:1 首席完成后预算耗尽，定向恢复首席会推进到 round=2 > maxRounds，必须在控制事务直接拒收不扣预算
+  const seqC = [];
+  const hC = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        seqC.push(`${spec.memberId}@r${spec.input?.turnContext?.round}:s${spec.input?.seatIndex}`);
+        finish({ status: 'completed', reportText: `发言 ${spec.memberId}` });
+      },
+    })],
+  });
+  const sC = await hC.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-td-p0-3-max1',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'unanimous',
+      maxRounds: 1,
+      maxRuns: 1,
+      brief: 'maxRounds=1 禁定向恢复突破轮次',
+      projectPath: withTempDir(t, 'ovsr-td-p0-3-max1-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hC.assertIdle();
+  const wC = hC.store.getCase(sC.receipt.caseId);
+  assert.equal(wC.exit.reason, 'budget_exhausted');
+  assert.deepEqual(seqC, ['s1@r1:s0']);
+
+  await rejectsContractError(
+    () => hC.resume({
+      requestId: 'req-td-p0-3-max1-s1',
+      caseId: wC.id,
+      expectedRevision: wC.revision,
+      extraRuns: 1,
+      targetMembers: ['s1'],
+    }),
+    ERROR_CODES.INVALID_INPUT,
+    { reason: 'max_rounds_reached' },
+  );
+  const afterRejected = hC.store.getCase(wC.id);
+  assert.equal(afterRejected.segment, wC.segment);
+  assert.equal(afterRejected.revision, wC.revision);
+  assert.equal(afterRejected.remainingRuns, 0);
+  assert.deepEqual(seqC, ['s1@r1:s0']);
+
+  // 同场景定向恢复次席 s2 仍在 round=1 <= maxRounds，正常执行后收口 max_rounds_reached
+  await hC.resume({
+    requestId: 'req-td-p0-3-max1-s2',
+    caseId: wC.id,
+    expectedRevision: wC.revision,
+    extraRuns: 1,
+    targetMembers: ['s2'],
+  });
+  await hC.assertIdle();
+  assert.deepEqual(seqC, ['s1@r1:s0', 's2@r1:s1']);
+  assert.equal(hC.store.getCase(wC.id).exit.reason, 'max_rounds_reached');
+
+  // 4) 盲审第二轮回归：maxRounds:1 首席完成、末席失败后，定向回退到已完成首席须推进到 round=2 > maxRounds 并直接拒收
+  let failS2D = true;
+  const seqD = [];
+  const hD = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        seqD.push(`${spec.memberId}@r${spec.input?.turnContext?.round}:s${spec.input?.seatIndex}`);
+        if (spec.memberId === 's2' && failS2D) {
+          failS2D = false;
+          return finish({ status: 'failed', reason: 's2_boom' });
+        }
+        finish({ status: 'completed', reportText: `发言 ${spec.memberId}` });
+      },
+    })],
+  });
+  const sD = await hD.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-td-p0-3-backwrap',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'unanimous',
+      maxRounds: 1,
+      maxRuns: 6,
+      brief: '末席失败禁向前回绕突破 maxRounds',
+      projectPath: withTempDir(t, 'ovsr-td-p0-3-backwrap-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hD.assertIdle();
+  const wD = hD.store.getCase(sD.receipt.caseId);
+  assert.deepEqual(seqD, ['s1@r1:s0', 's2@r1:s1']);
+  await rejectsContractError(
+    () => hD.resume({ requestId: 'req-td-p0-3-backwrap-s1', caseId: wD.id, expectedRevision: wD.revision, targetMembers: ['s1'] }),
+    ERROR_CODES.INVALID_INPUT,
+    { reason: 'max_rounds_reached' },
+  );
+  assert.equal(hD.store.getCase(wD.id).revision, wD.revision);
+  await hD.resume({ requestId: 'req-td-p0-3-backwrap-s2', caseId: wD.id, expectedRevision: wD.revision, targetMembers: ['s2'] });
+  await hD.assertIdle();
+  assert.deepEqual(seqD, ['s1@r1:s0', 's2@r1:s1', 's2@r1:s1']);
+  assert.equal(hD.store.getCase(wD.id).exit.reason, 'max_rounds_reached');
+});

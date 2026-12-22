@@ -1076,6 +1076,8 @@ export function createCaseEngine({
     transitionCaseClosed,
     scheduleLaunchBatch,
     isRunStopping: (runId) => stoppingRunIds.has(runId),
+    isHandoverPending: (runId) => pendingHandoverRunIds.has(runId),
+    markPendingHandoverEnd: (runId) => pendingHandoverRunIds.delete(runId),
   });
 
   settlement = createCaseSettlement({

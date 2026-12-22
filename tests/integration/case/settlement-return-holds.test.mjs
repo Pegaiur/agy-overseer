@@ -553,3 +553,163 @@ test('P1-2 活跃轮内 ask_peer 子 Run 迟答不得阻挡父 Run 结算异常�
   assert.equal(finalCase.state, 'waiting');
   assert.equal(finalCase.activeRunCount, 0);
 });
+
+test('盲审回归：review_loop 作者返航 hold 挂起时，resume 指定只读多目标不得绕过计划误派可写作者或触发盲审', async (t) => {
+  let driverAvailable = true;
+  const launched = [];
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      probe: async () =>
+        driverAvailable
+          ? { available: true }
+          : { available: false, reason: 'executable_not_found', message: '临时不可用' },
+      onStart: async (spec, ctx, { finish }) => {
+        launched.push({
+          memberId: spec.memberId,
+          access: spec.access,
+          purpose: spec.purpose,
+          phase: spec.input?.phase ?? null,
+        });
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'author' && spec.input?.phase === 'implement') {
+          return finish({
+            status: 'completed',
+            reportText: '请顾问确认\n```ovsr-action\n{"action":"ask_peer","to":["adv"],"question":"确认接口"}\n```',
+          });
+        }
+        if (spec.memberId === 'adv' && spec.input?.phase === 'ask_reply') {
+          driverAvailable = false;
+          return finish({ status: 'completed', reportText: '顾问答复' });
+        }
+        finish({ status: 'completed', reportText: `${spec.memberId} 只读补充` });
+      },
+    })],
+  });
+
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-hold-no-bypass-1',
+      template: 'review_loop',
+      brief: '验证 returnHold 不可绕过只读多目标恢复计划',
+      projectPath: withTempDir(t, 'ovsr-hold-no-bypass-'),
+      maxRuns: 8,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write', canAsk: ['adv'] },
+        { id: 'adv', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 'rev', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await h.assertIdle();
+  const w1 = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(w1.state, 'waiting');
+  const holdEntries = Object.entries(w1.returnHolds || {}).filter(([, v]) => Number(v) > 0);
+  assert.equal(holdEntries.length, 1, '首试返航受阻后必须保留 returnHold');
+
+  // 恢复驱动后显式指定只读多目标 ['adv', 'rev']：必须只派 adv/rev 只读 continue，严禁绕过计划误派可写 author
+  driverAvailable = true;
+  launched.length = 0;
+  await h.resume({
+    requestId: 'req-hold-no-bypass-2',
+    caseId: w1.id,
+    expectedRevision: w1.revision,
+    next: 'continue',
+    targetMembers: ['adv', 'rev'],
+  });
+  await h.assertIdle();
+
+  assert.deepEqual(
+    launched.map((x) => x.memberId).sort(),
+    ['adv', 'rev'],
+    '严禁消费作者 returnHold 误派 author',
+  );
+  assert.ok(launched.every((x) => x.phase === 'continue'));
+  const w2 = h.store.getCase(w1.id, { viewer: 'internal_gather' });
+  const seg2Runs = w2.runs.filter((r) => r.segment === 2);
+  assert.deepEqual(seg2Runs.map((r) => r.memberId).sort(), ['adv', 'rev']);
+  assert.ok(seg2Runs.every((r) => r.access === 'read'));
+  assert.equal(w2.exit.reason, 'continue_completed');
+  assert.equal(w2.currentV, null, '严禁产出未授权交付或触发盲审');
+  assert.equal(w2.returnHolds[holdEntries[0][0]], 1, '未消费的作者 returnHold 必须原样保留');
+});
+
+test('R3 #3：顺序圆桌 maxRounds=1 末席待返航因预设缺失失败后，恢复预设默认恢复与定向原席均留在第 1 轮完成返航', async (t) => {
+  const runScenario = async (reqPrefix, resumeExtra) => {
+    const baseW = buildEffectiveWorkerRegistry(
+      parseWorkersConfig({
+        schemaVersion: 2,
+        revision: 1,
+        presets: [{ id: 'custom-s2', adapter: 'agy-acp', label: 'S2 Custom' }],
+      }),
+      { source: 'file' },
+    );
+    const mutW = {
+      revision: baseW.revision,
+      source: 'test',
+      workers: [...baseW.workers],
+      byId: { ...baseW.byId },
+      warnings: [],
+    };
+    const phases = [];
+    const h = createEngineHarness(t, {
+      contextBuilder: CASE_CONTEXT_BUILDER,
+      workersState: mutW,
+      drivers: [createFakeDriver({
+        id: 'agy-acp',
+        onStart: async (spec, ctx, { finish }) => {
+          await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+          phases.push(`${spec.memberId}:${spec.input?.phase}@r${spec.input?.turnContext?.round}`);
+          if (spec.memberId === 's1' && spec.input?.phase === 'salon_turn') {
+            return finish({ status: 'completed', reportText: '首席同意\n```ovsr-action\n{"action":"complete"}\n```' });
+          }
+          if (spec.memberId === 's2' && spec.input?.phase === 'salon_turn') {
+            return finish({
+              status: 'completed',
+              reportText: '问首席\n```ovsr-action\n{"action":"ask_peer","to":["s1"],"question":"确认?"}\n```',
+            });
+          }
+          if (spec.memberId === 's1' && spec.input?.phase === 'ask_reply') {
+            delete mutW.byId['custom-s2'];
+            mutW.workers = mutW.workers.filter((w) => w.id !== 'custom-s2');
+            return finish({ status: 'completed', reportText: '首席答复' });
+          }
+          finish({ status: 'completed', reportText: '末席返航同意\n```ovsr-action\n{"action":"complete"}\n```' });
+        },
+      })],
+    });
+    const started = await h.startCase({
+      input: {
+        action: 'start', requestId: `${reqPrefix}-start`, template: 'salon', startMode: 'sequential', salonEnd: 'unanimous',
+        maxRounds: 1, maxRuns: 8, brief: 'maxRounds=1 末席返航留本轮', projectPath: withTempDir(t, `ovsr-${reqPrefix}-`),
+        members: [
+          { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+          { id: 's2', role: 'peer', profile: 'custom-s2', purpose: 'research', access: 'read', canAsk: ['s1'] },
+        ],
+      },
+    });
+    await h.assertIdle();
+    const w1 = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+    assert.equal(w1.exit.reason, 'worker_preset_missing');
+    assert.equal(Object.values(w1.returnHolds || {}).some((v) => Number(v) > 0), true);
+
+    mutW.byId['custom-s2'] = baseW.byId['custom-s2'];
+    mutW.workers = [...baseW.workers];
+    await h.resume({
+      requestId: `${reqPrefix}-resume`,
+      caseId: w1.id,
+      expectedRevision: w1.revision,
+      ...resumeExtra,
+    });
+    await h.assertIdle();
+    const w2 = h.store.getCase(w1.id, { viewer: 'internal_gather' });
+    assert.equal(phases.at(-1), 's2:ask_return@r1', '返航必须留在第 1 轮完成');
+    assert.equal(w2.exit.class, 'converged');
+    assert.equal(w2.exit.reason, 'salon_converged');
+  };
+
+  await runScenario('r3-3-default', {});
+  await runScenario('r3-3-directed', { targetMembers: ['s2'] });
+});

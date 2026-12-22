@@ -5,10 +5,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { prepareCaseContext, wrapSourceContextSections } from '../../../src/adapters/source-context.mjs';
 import { ERROR_CODES } from '../../../src/shared/contract.mjs';
+import { buildEffectiveWorkerRegistry, parseWorkersConfig } from '../../../src/shared/workers.mjs';
 import { createCaseAdvancer } from '../../../src/sidecar/case-advance.mjs';
 import { rejectsContractError } from '../../support/asserts.mjs';
-import { withTempDir } from '../../support/env.mjs';
+import { actionBlock } from '../../support/case-protocol.mjs';
+import { waitFor, withTempDir } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
+import { createGate } from '../../support/gate.mjs';
 import { createEngineHarness } from '../../support/harness/engine.mjs';
 import { createStoreHarness } from '../../support/harness/store.mjs';
 
@@ -375,4 +378,354 @@ test('盲审 solicit 在 budget_exhausted 下单事务回滚，零孤儿 solicit
   assert.equal(afterAdvBlind.currentQ, null);
   assert.equal(afterAdvBlind.blindReviewPending, false);
   assert.equal(afterAdvBlind.posts.filter((p) => p.kind === 'solicit').length, 0);
+});
+
+test('R4 #1：ask_reply 失败后三人恢复触发 budget_exhausted，补额默认恢复必须派回原提问者 author 而非把顾问升为写作者', async (t) => {
+  const launches = [];
+  let advAskFailed = false;
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        launches.push({
+          memberId: spec.memberId,
+          phase: spec.input?.phase,
+          access: spec.input?.access,
+          purpose: spec.input?.purpose,
+        });
+        if (spec.memberId === 'author' && launches.filter((x) => x.memberId === 'author').length === 1) {
+          return finish({
+            status: 'completed',
+            reportText: `求助顾问${actionBlock({ action: 'ask_peer', to: ['adv'], question: '确认细节' })}`,
+          });
+        }
+        if (spec.memberId === 'adv' && spec.input?.phase === 'ask_reply' && !advAskFailed) {
+          advAskFailed = true;
+          return finish({ status: 'failed', reason: 'advisor_transient' });
+        }
+        if (spec.memberId === 'r1') {
+          return finish({ status: 'completed', reportText: `通过${actionBlock({ action: 'complete', outcome: 'approve' })}` });
+        }
+        finish({ status: 'completed', reportText: 'author 完成交付' });
+      },
+    })],
+  });
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-r4-1-start',
+      template: 'review_loop',
+      brief: 'ask_reply 失败后补额恢复禁升写顾问',
+      projectPath: withTempDir(t, 'ovsr-r4-1-'),
+      maxRuns: 4,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write', canAsk: ['adv'] },
+        { id: 'adv', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await h.assertIdle();
+  const w1 = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(w1.exit.reason, 'peer_ask_incomplete');
+  assert.equal(w1.remainingRuns, 2);
+
+  // 三人恢复超出剩余预算 2 -> budget_exhausted
+  await h.resume({
+    requestId: 'req-r4-1-over',
+    caseId: w1.id,
+    expectedRevision: w1.revision,
+    targetMembers: ['author', 'adv', 'r1'],
+  });
+  await h.assertIdle();
+  const w2 = h.store.getCase(w1.id, { viewer: 'internal_gather' });
+  assert.equal(w2.exit.reason, 'budget_exhausted');
+
+  // 补额 1 并默认恢复：必须绑定回 author/write，严禁把 adv 升为 write/implement
+  await h.resume({
+    requestId: 'req-r4-1-default',
+    caseId: w2.id,
+    expectedRevision: w2.revision,
+    extraRuns: 1,
+  });
+  await h.assertIdle();
+  assert.equal(launches.some((x) => x.memberId === 'adv' && x.access === 'write'), false, '只读顾问绝不可获得写权限');
+  const authorRetries = launches.filter((x) => x.memberId === 'author');
+  assert.equal(authorRetries.length, 2);
+  assert.equal(authorRetries[1].access, 'write');
+  const endCase = h.store.getCase(w2.id, { viewer: 'internal_gather' });
+  const deliveryPost = endCase.posts.find((p) => p.id === endCase.currentV);
+  assert.equal(deliveryPost?.fromMember, 'author');
+});
+
+test('R4 #2：圆桌第 1 轮遗留 s2 returnHold 不得劫持第 2 轮 s1 的 ask_human 人工答复', async (t) => {
+  const baseW = buildEffectiveWorkerRegistry(
+    parseWorkersConfig({
+      schemaVersion: 2,
+      revision: 1,
+      presets: [{ id: 'custom-s2-r4', adapter: 'agy-acp', label: 'S2 R4' }],
+    }),
+    { source: 'file' },
+  );
+  const mutW = {
+    revision: baseW.revision,
+    source: 'test',
+    workers: [...baseW.workers],
+    byId: { ...baseW.byId },
+    warnings: [],
+  };
+  let s1AskedInR2 = false;
+  const seen = [];
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    workersState: mutW,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        seen.push(`${spec.memberId}:${spec.input?.phase}@r${spec.input?.turnContext?.round}`);
+        if (spec.memberId === 's1' && spec.input?.turnContext?.round === 1 && spec.input?.phase === 'salon_turn') {
+          return finish({ status: 'completed', reportText: `首轮同意${actionBlock({ action: 'complete' })}` });
+        }
+        if (spec.memberId === 's2' && spec.input?.phase === 'salon_turn') {
+          return finish({
+            status: 'completed',
+            reportText: `求助 s1${actionBlock({ action: 'ask_peer', to: ['s1'], question: '确认?' })}`,
+          });
+        }
+        if (spec.memberId === 's1' && spec.input?.phase === 'ask_reply') {
+          delete mutW.byId['custom-s2-r4'];
+          mutW.workers = mutW.workers.filter((w) => w.id !== 'custom-s2-r4');
+          return finish({ status: 'completed', reportText: 's1 答复' });
+        }
+        if (spec.memberId === 's1' && spec.input?.turnContext?.round === 2 && !s1AskedInR2) {
+          s1AskedInR2 = true;
+          return finish({
+            status: 'completed',
+            reportText: `请人工确认${actionBlock({ action: 'ask_human', question: '第二轮怎么选？' })}`,
+          });
+        }
+        finish({ status: 'completed', reportText: '第二轮 s1 收到人工答复继续讨论' });
+      },
+    })],
+  });
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-r4-2-start',
+      template: 'salon',
+      startMode: 'sequential',
+      salonEnd: 'unanimous',
+      maxRounds: 2,
+      maxRuns: 10,
+      brief: '旧轮 hold 不得劫持新轮 ask_human',
+      projectPath: withTempDir(t, 'ovsr-r4-2-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', role: 'peer', profile: 'custom-s2-r4', purpose: 'research', access: 'read', canAsk: ['s1'] },
+      ],
+    },
+  });
+  await h.assertIdle();
+  const w1 = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(w1.exit.reason, 'worker_preset_missing');
+
+  // 恢复 s2 预设后定向跳到 s1 进入第 2 轮并触发 ask_human
+  mutW.byId['custom-s2-r4'] = baseW.byId['custom-s2-r4'];
+  mutW.workers = [...baseW.workers];
+  await h.resume({
+    requestId: 'req-r4-2-to-s1',
+    caseId: w1.id,
+    expectedRevision: w1.revision,
+    targetMembers: ['s1'],
+  });
+  await h.assertIdle();
+  const w2 = h.store.getCase(w1.id, { viewer: 'internal_gather' });
+  assert.equal(w2.exit.reason, 'ask_human');
+  assert.deepEqual(w2.exit.anchor.askerMemberIds, ['s1']);
+
+  // 人工答复（省略 targetMembers）：必须派给 s1@r2，绝不得消费旧轮 s2@r1 的 returnHold 并误 salon_converged
+  const beforeLen = seen.length;
+  await h.resume({
+    requestId: 'req-r4-2-answer',
+    caseId: w2.id,
+    expectedRevision: w2.revision,
+    message: '选方案 B',
+  });
+  await h.assertIdle();
+  assert.equal(seen[beforeLen], 's1:salon_turn@r2', '人工答复必须送达计划目标 s1@r2 而非旧轮 s2:ask_return@r1');
+  assert.equal(seen.slice(beforeLen).some((s) => s.startsWith('s2:ask_return')), false);
+  const w3 = h.store.getCase(w2.id, { viewer: 'internal_gather' });
+  assert.notEqual(w3.exit.reason, 'salon_converged');
+});
+
+test('R4 #3：圆桌盲写 maxRounds=1 末答前暂停，答齐后定向恢复 s2 仅发布广播并止于 max_rounds_reached（不扣额不启 r2）', async (t) => {
+  const s2Gate = createGate();
+  t.after(() => s2Gate.release());
+  const launchedTurns = [];
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.input?.phase === 'salon_turn') {
+          launchedTurns.push(`${spec.memberId}@r${spec.input?.turnContext?.round}`);
+          return finish({ status: 'completed', reportText: '不应启动 r2' });
+        }
+        if (spec.memberId === 's2') {
+          s2Gate.enter();
+          await s2Gate.hold();
+        }
+        finish({ status: 'completed', reportText: `盲写 ${spec.memberId}` });
+      },
+    })],
+  });
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-r4-3-start',
+      template: 'salon',
+      startMode: 'blind_parallel',
+      salonEnd: 'unanimous',
+      maxRounds: 1,
+      maxRuns: 6,
+      brief: '盲写 maxRounds=1 暂停定向恢复',
+      projectPath: withTempDir(t, 'ovsr-r4-3-'),
+      members: [
+        { id: 's1', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', role: 'peer', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await s2Gate.entered;
+  await waitFor(
+    () => h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' })?.runs?.some(
+      (r) => r.memberId === 's1' && r.status === 'completed',
+    ),
+    { label: 's1 blind done before pause' },
+  );
+  const mid = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  const paused = await h.controlCase({
+    input: { action: 'pause', requestId: 'req-r4-3-pause', caseId: mid.id, expectedRevision: mid.revision },
+  });
+  s2Gate.release();
+  await h.assertIdle();
+  const remBefore = h.store.getCase(mid.id, { viewer: 'internal_gather' }).remainingRuns;
+
+  await h.resume({
+    requestId: 'req-r4-3-resume',
+    caseId: mid.id,
+    expectedRevision: paused.receipt.revision,
+    next: 'continue',
+    targetMembers: ['s2'],
+  });
+  await h.assertIdle();
+  const end = h.store.getCase(mid.id, { viewer: 'internal_gather' });
+  assert.deepEqual(launchedTurns, [], 'maxRounds=1 严禁启动第 2 轮 salon_turn');
+  assert.equal(end.remainingRuns, remBefore, '未派发 r2 时不得扣除预算');
+  assert.equal(end.exit.reason, 'max_rounds_reached');
+  assert.equal(end.posts.some((p) => p.kind === 'broadcast' && p.refPostId === end.currentQ), true);
+});
+
+test('R4 #4：consult 返航重试成功时旧段 e2 仍在途，不得因等待旧段 Run 而永久卡在 running(activeRunCount=0)', async (t) => {
+  const e2Gate = createGate();
+  t.after(() => e2Gate.release());
+  let e1ReturnBlockedOnce = false;
+  let harnessRef = null;
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        if (spec.memberId === 'e1' && spec.input?.phase === 'ask_return' && !e1ReturnBlockedOnce) {
+          e1ReturnBlockedOnce = true;
+          return finish({ status: 'blocked', reason: 'pre_send_busy', preStartBlocked: true });
+        }
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'e2') {
+          e2Gate.enter();
+          await e2Gate.hold();
+          return finish({ status: 'completed', reportText: 'e2 迟答完成' });
+        }
+        if (spec.memberId === 'e3' && spec.input?.phase === 'consult') {
+          return finish({ status: 'completed', reportText: 'e3 首轮完成' });
+        }
+        if (spec.memberId === 'e1' && spec.input?.phase === 'consult') {
+          await waitFor(
+            () => harnessRef.store.getCase(spec.caseId, { viewer: 'internal_gather' })?.runs?.some(
+              (r) => r.memberId === 'e3' && r.input?.phase === 'consult' && r.status === 'completed',
+            ),
+            { label: 'e3 consult settled before e1 asks e3' },
+          );
+          return finish({
+            status: 'completed',
+            reportText: `求助 e3${actionBlock({ action: 'ask_peer', to: ['e3'], question: '核对' })}`,
+          });
+        }
+        if (spec.memberId === 'e3' && spec.input?.phase === 'ask_reply') {
+          return finish({ status: 'completed', reportText: 'e3 答复' });
+        }
+        finish({ status: 'completed', reportText: 'e1 返航重试完成' });
+      },
+    })],
+  });
+  harnessRef = h;
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-r4-4-start',
+      template: 'consult',
+      independentReview: false,
+      maxRuns: 8,
+      brief: '旧段在途不得令新段返航后卡死 running',
+      projectPath: withTempDir(t, 'ovsr-r4-4-'),
+      members: [
+        { id: 'e1', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read', canAsk: ['e3'] },
+        { id: 'e2', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 'e3', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await e2Gate.entered;
+  await waitFor(
+    () => h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' })?.runs?.some(
+      (r) => r.memberId === 'e1' && r.input?.phase === 'ask_return' && r.status === 'blocked',
+    ),
+    { label: 'e1 first ask_return blocked while e2 in flight' },
+  );
+  const mid = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  const paused = await h.controlCase({
+    input: { action: 'pause', requestId: 'req-r4-4-pause', caseId: mid.id, expectedRevision: mid.revision },
+  });
+  // 旧段 e2 仍在途时恢复新段重试 e1 返航
+  await h.resume({
+    requestId: 'req-r4-4-resume',
+    caseId: mid.id,
+    expectedRevision: paused.receipt.revision,
+  });
+  await waitFor(
+    () => h.store.getCase(mid.id, { viewer: 'internal_gather' })?.runs?.some(
+      (r) => r.segment === 2 && r.memberId === 'e1' && r.input?.phase === 'ask_return' && r.status === 'completed',
+    ),
+    { label: 'e1 seg2 ask_return completed' },
+  );
+  // e2 随后结束，全部 Run 终结后案件绝不可永久停留在 running / activeRunCount=0
+  e2Gate.release();
+  await h.assertIdle();
+  const afterAll = h.store.getCase(mid.id, { viewer: 'internal_gather' });
+  assert.equal(afterAll.state, 'waiting', '全部 Run 结束后绝不可卡在 running');
+  assert.equal(afterAll.activeRunCount, 0);
+  // 再恢复一次即可用已落盘的 e1+e2 答卷完成齐卷广播并收敛
+  await h.resume({
+    requestId: 'req-r4-4-gather',
+    caseId: mid.id,
+    expectedRevision: afterAll.revision,
+  });
+  await h.assertIdle();
+  const converged = h.store.getCase(mid.id, { viewer: 'internal_gather' });
+  assert.equal(converged.exit.class, 'converged');
+  assert.equal(converged.exit.reason, 'consult_gathered');
 });

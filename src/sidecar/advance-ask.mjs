@@ -1,12 +1,17 @@
 // Case 回合末 ask_peer 齐卷返航与 return_holds 恢复消费子模块（Sidecar 层）。
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import { isPlainObject } from '../shared/primitives.mjs';
-import { createExitFact, inheritTurnContext } from '../shared/protocol.mjs';
-import { sanitizeReasonToken } from '../shared/validation.mjs';
+import { inheritTurnContext } from '../shared/protocol.mjs';
 import { findCaseMember, resolveOriginTurnContext } from './peer.mjs';
-import { buildGatherRepliesSnapshot, evaluateGatherStatus } from './advance-gather-eval.mjs';
+import {
+  buildGatherRepliesSnapshot,
+  evaluateGatherStatus,
+  findOriginConsultSolicitPost,
+  hasOtherActiveConsultSiblings,
+} from './advance-gather-eval.mjs';
 import {
   buildAnchor,
+  buildReserveFailureExitFact,
   findOwnedWorktree,
   makeWaitDirective,
   resolveActionErrorReason,
@@ -20,6 +25,7 @@ export function createAdvanceAsk(ctx) {
     store,
     getInstanceId,
     transitionCaseWaiting,
+    isHandoverPending,
     tryMakeRunSpec,
     getPostByIdInternal,
     getExistingGatherBroadcast,
@@ -55,6 +61,46 @@ export function createAdvanceAsk(ctx) {
       broadcastPostId: returnTc?.broadcastPostId,
     });
 
+    const originConsultSolicit =
+      caseRecord.template === 'consult' && returnTc?.stage !== 'rework'
+        ? findOriginConsultSolicitPost(caseRecord, askPost, returnTc, getPostByIdInternal)
+        : null;
+    const deferForActiveConsultSiblings = Boolean(
+      originConsultSolicit &&
+      originConsultSolicit.payload?.independentReview !== true &&
+      askPost.sourceRunId &&
+      hasOtherActiveConsultSiblings({
+        caseRecord,
+        solicitPost: originConsultSolicit,
+        excludeRunId: settledRun?.id ?? null,
+        store,
+        isHandoverPending,
+      }),
+    );
+    const waitOrDeferAskFailure = (exitClass, reason, extra = {}) => {
+      if (deferForActiveConsultSiblings) {
+        return {
+          directive: {
+            ...extra,
+            peerActionFailure: {
+              runId: askPost.sourceRunId,
+              action: 'ask_peer',
+              code: reason,
+              reason,
+              exitClass,
+            },
+          },
+          launchMeta: null,
+          summary: { action: 'awaiting_other_runs', reason },
+        };
+      }
+      return {
+        directive: makeWaitDirective(exitClass, reason, baseAnchor, extra),
+        launchMeta: null,
+        summary: { action: 'waiting', reason },
+      };
+    };
+
     const broadcastPost = existingBroadcast ?? getExistingGatherBroadcast(caseRecord, askPost.id);
     let repliesSnapshot = [];
     let bcDirective = null;
@@ -78,14 +124,10 @@ export function createAdvanceAsk(ctx) {
       const gather = evaluateGatherStatus(caseRecord, askPost, store);
       if (!gather.allRepliesPresent) {
         if (!gather.anyInFlight) {
-          return {
-            directive: makeWaitDirective('fault', 'peer_ask_incomplete', baseAnchor, {
-              refundHoldPostId: askPost.id,
-              refundHold: true,
-            }),
-            launchMeta: null,
-            summary: { action: 'waiting', reason: 'peer_ask_incomplete' },
-          };
+          return waitOrDeferAskFailure('fault', 'peer_ask_incomplete', {
+            refundHoldPostId: askPost.id,
+            refundHold: true,
+          });
         }
         return { directive: null, launchMeta: null, summary: { action: 'awaiting_more_peer_replies' } };
       }
@@ -105,29 +147,21 @@ export function createAdvanceAsk(ctx) {
       const firstActionErr = gather.replies.find((r) => r.payload?.actionError)?.payload?.actionError ?? null;
       if (firstActionErr) {
         const reason = resolveActionErrorReason(firstActionErr);
-        return {
-          directive: makeWaitDirective('needs_ruling', reason, baseAnchor, {
-            broadcast: bcDirective,
-            refundHoldPostId: askPost.id,
-            refundHold: true,
-          }),
-          launchMeta: null,
-          summary: { action: 'waiting', reason },
-        };
+        return waitOrDeferAskFailure('needs_ruling', reason, {
+          broadcast: bcDirective,
+          refundHoldPostId: askPost.id,
+          refundHold: true,
+        });
       }
     }
 
     const returnMember = findCaseMember(caseRecord, askPost.fromMember);
     if (!returnMember) {
-      return {
-        directive: makeWaitDirective('fault', 'return_member_missing', baseAnchor, {
-          ...(bcDirective ? { broadcast: bcDirective } : {}),
-          refundHoldPostId: askPost.id,
-          refundHold: true,
-        }),
-        launchMeta: null,
-        summary: { action: 'waiting', reason: 'return_member_missing' },
-      };
+      return waitOrDeferAskFailure('fault', 'return_member_missing', {
+        ...(bcDirective ? { broadcast: bcDirective } : {}),
+        refundHoldPostId: askPost.id,
+        refundHold: true,
+      });
     }
 
     const returnAccess = askPost.payload?.returnAccess ?? returnMember.access;
@@ -158,14 +192,10 @@ export function createAdvanceAsk(ctx) {
       },
     });
     if (!specRes.ok) {
-      return {
-        directive: makeWaitDirective('fault', specRes.reason, baseAnchor, {
-          ...(bcDirective ? { broadcast: bcDirective } : {}),
-          refundHold: false,
-        }),
-        launchMeta: null,
-        summary: { action: 'waiting', reason: specRes.reason },
-      };
+      return waitOrDeferAskFailure('fault', specRes.reason, {
+        ...(bcDirective ? { broadcast: bcDirective } : {}),
+        refundHold: false,
+      });
     }
 
     const deliveryPostId = askPost.payload?.returnDeliveryPostId ?? returnTc?.deliveryPostId ?? null;
@@ -179,12 +209,15 @@ export function createAdvanceAsk(ctx) {
           runs: [specRes.spec],
         },
         refundHoldOnReserveFailure: false,
+        ...(deferForActiveConsultSiblings
+          ? {
+              deferReserveFailureWhileActiveSiblings: true,
+              peerActionKind: 'ask_peer',
+              peerActionTargetRunId: askPost.sourceRunId,
+            }
+          : {}),
         onReserveFailureExitFact: (reserveErr) =>
-          createExitFact({
-            class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-            reason: sanitizeReasonToken(reserveErr?.reason, 'return_reserve_failed'),
-            anchor: baseAnchor,
-          }),
+          buildReserveFailureExitFact(reserveErr, baseAnchor, 'return_reserve_failed'),
       },
       launchMeta: {
         kind: 'ask_return',
@@ -196,11 +229,18 @@ export function createAdvanceAsk(ctx) {
     };
   }
 
-  function settlePendingReturnHoldsOnResume({ fresh, next, resumeInput = null, controlPost = null }) {
+  function settlePendingReturnHoldsOnResume({ fresh, next, effectivePlan = null, resumeInput = null, controlPost = null }) {
     const holds = isPlainObject(fresh?.returnHolds) ? Object.entries(fresh.returnHolds) : [];
     const resumeMessage = typeof resumeInput?.message === 'string' && resumeInput.message.trim()
       ? resumeInput.message.trim()
       : null;
+    const planTargets = Array.isArray(effectivePlan?.targetMembers) && effectivePlan.targetMembers.length > 0
+      ? effectivePlan.targetMembers
+      : (Array.isArray(resumeInput?.targetMembers) && resumeInput.targetMembers.length > 0
+          ? resumeInput.targetMembers
+          : null);
+    const planAllowsWrite = effectivePlan ? effectivePlan.writesWorkspace === true : true;
+    const isAnswerHumanResume = effectivePlan?.kind === 'answer_human';
     let launched = null;
     for (const [holdKey, rawHeld] of holds) {
       if (Number(rawHeld || 0) <= 0) continue;
@@ -214,7 +254,25 @@ export function createAdvanceAsk(ctx) {
       const gather = evaluateGatherStatus(fresh, askPost, store);
       if (existingBc || gather.allRepliesPresent) {
         if (next === 'continue') {
-          if (launched) continue;
+          if (launched || isAnswerHumanResume) continue;
+          // 返航消费严格服从控制事务已确认的恢复计划（目标、轮次与写权限），绝不以旧 hold 覆盖新轮/异目标计划
+          if (planTargets && (planTargets.length !== 1 || planTargets[0] !== askPost.fromMember)) {
+            continue;
+          }
+          const askRound = Number(askPost.payload?.turnContext?.round);
+          if (
+            fresh.template === 'salon' &&
+            Number.isSafeInteger(effectivePlan?.round) &&
+            Number.isSafeInteger(askRound) &&
+            askRound !== effectivePlan.round
+          ) {
+            continue;
+          }
+          const returnMember = findCaseMember(fresh, askPost.fromMember);
+          const effectiveReturnAccess = askPost.payload?.returnAccess ?? returnMember?.access ?? 'read';
+          if (effectiveReturnAccess === 'write' && !planAllowsWrite) {
+            continue;
+          }
           const latestForAsk = store.getCase(fresh.id, { viewer: 'internal_gather' });
           const planned = planAskGatherAndReturn({
             caseRecord: latestForAsk,

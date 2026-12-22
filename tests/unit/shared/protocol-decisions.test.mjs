@@ -4,10 +4,15 @@ import test from 'node:test';
 import { parseOvsrAction, validateStageAction } from '../../../src/shared/peer.mjs';
 import {
   compileCasePlan,
+  createExitFact,
   createReviewBasis,
   evaluateReviewGather,
   evaluateReworkSettlement,
+  projectExitEnvelope,
+  resolveResumePlan,
 } from '../../../src/shared/protocol.mjs';
+import { ERROR_CODES } from '../../../src/shared/validation.mjs';
+import { throwsContractError } from '../../support/asserts.mjs';
 
 test('evaluateReviewGather：五级优先级、错误码收敛与零正则猜测矩阵', () => {
   const plan = compileCasePlan({
@@ -235,4 +240,408 @@ test('evaluateReworkSettlement：串联 validateStageAction 与 parseOvsrAction 
   const failedRes = evaluateReworkSettlement({ runStatus: 'failed', actionEval: changedEval, reviewBasis: frozenChanged });
   assert.equal(failedRes.exitFact.class, 'fault');
   assert.equal(failedRes.exitFact.reason, 'rework_failed');
+});
+
+test('resolveResumePlan 单一真相源：未知 targetMembers 整批拒收、圆桌单席与轮次连续性、single 写委托恢复守权', () => {
+  const rlPlan = compileCasePlan({
+    template: 'review_loop',
+    config: { protocolVersion: 1, maxReworks: 2 },
+    members: [
+      { id: 'author', role: 'author', access: 'write' },
+      { id: 'adv', role: 'advisor', access: 'read' },
+      { id: 'r1', role: 'reviewer', access: 'read' },
+    ],
+  }, { strict: true });
+  const salonPlan = compileCasePlan({
+    template: 'salon',
+    config: { protocolVersion: 1, startMode: 'sequential', maxRounds: 2 },
+    members: [
+      { id: 's1', role: 'peer', access: 'read' },
+      { id: 's2', role: 'peer', access: 'read' },
+      { id: 'adv', role: 'advisor', access: 'read' },
+    ],
+  }, { strict: true });
+  const singleWritePlan = compileCasePlan({
+    template: 'single',
+    config: { protocolVersion: 1 },
+    members: [{ id: 'm1', role: 'worker', purpose: 'implement', access: 'write' }],
+  }, { strict: true });
+  const singleReadPlan = compileCasePlan({
+    template: 'single',
+    config: { protocolVersion: 1 },
+    members: [{ id: 'm1', role: 'worker', purpose: 'research', access: 'read' }],
+  }, { strict: true });
+
+  // 1) TD-P0-2：显式 targetMembers 含任一未知成员（纯未知、部分失配或空数组）均在控制边界 Fail-Closed
+  const reworkFailedEnv = projectExitEnvelope(createExitFact({
+    class: 'fault',
+    reason: 'rework_failed',
+    anchor: { stage: 'rework', sourceRunId: 'run-rw-1', deliveryPostId: 2, broadcastPostId: 4 },
+  }));
+  for (const badTargets of [['review-typo'], ['author', 'review-typo'], []]) {
+    throwsContractError(
+      () => resolveResumePlan({
+        plan: rlPlan,
+        caseState: 'waiting',
+        exitEnvelope: reworkFailedEnv,
+        targetMembers: badTargets,
+        sourceRunAccess: 'write',
+        sourceMemberId: 'author',
+      }),
+      ERROR_CODES.INVALID_INPUT,
+      (err) => err.details?.reason === 'unknown_target_member',
+    );
+  }
+
+  // 合法多目标（含可写作者）统一在 resolveResumePlan 内收敛为 writesWorkspace: false
+  const validMultiTarget = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: reworkFailedEnv,
+    targetMembers: ['author', 'adv'],
+    sourceRunAccess: 'write',
+    sourceMemberId: 'author',
+  });
+  assert.equal(validMultiTarget.writesWorkspace, false);
+  assert.deepEqual(validMultiTarget.targetMembers, ['author', 'adv']);
+
+  // 2) TD-P0-3：顺序圆桌拒收多目标，单席定向/默认恢复完整守恒 round / seatIndex / sourceRunId
+  const salonFailedLastSeatEnv = projectExitEnvelope(createExitFact({
+    class: 'fault',
+    reason: 'run_failed',
+    anchor: { stage: 'salon_turn', sourceRunId: 'run-s2-r2' },
+  }));
+  const failedS2Meta = {
+    runId: 'run-s2-r2',
+    memberId: 's2',
+    status: 'failed',
+    stage: 'salon_turn',
+    round: 2,
+    seatIndex: 1,
+  };
+  for (const nextOpt of [undefined, 'continue']) {
+    throwsContractError(
+      () => resolveResumePlan({
+        plan: salonPlan,
+        caseState: 'waiting',
+        exitEnvelope: salonFailedLastSeatEnv,
+        next: nextOpt,
+        targetMembers: ['s1', 's2'],
+        sourceRunMeta: failedS2Meta,
+        salonLastTurn: failedS2Meta,
+      }),
+      ERROR_CODES.INVALID_INPUT,
+      (err) => err.details?.reason === 'salon_single_target_only',
+    );
+  }
+
+  const directedS2 = resolveResumePlan({
+    plan: salonPlan,
+    caseState: 'waiting',
+    exitEnvelope: salonFailedLastSeatEnv,
+    targetMembers: ['s2'],
+    sourceRunMeta: failedS2Meta,
+    salonLastTurn: failedS2Meta,
+  });
+  assert.equal(directedS2.kind, 'salon_next_turn');
+  assert.equal(directedS2.round, 2);
+  assert.equal(directedS2.seatIndex, 1);
+  assert.equal(directedS2.sourceRunId, 'run-s2-r2');
+  assert.deepEqual(directedS2.targetMembers, ['s2']);
+
+  const defaultRetryS2 = resolveResumePlan({
+    plan: salonPlan,
+    caseState: 'waiting',
+    exitEnvelope: salonFailedLastSeatEnv,
+    sourceRunMeta: failedS2Meta,
+    salonLastTurn: failedS2Meta,
+  });
+  assert.equal(defaultRetryS2.round, 2);
+  assert.equal(defaultRetryS2.seatIndex, 1);
+  assert.deepEqual(defaultRetryS2.targetMembers, ['s2']);
+
+  // 已完成 s1@r2 遇预算耗尽，默认自动推进至同轮下一席 s2@r2
+  const completedS1Meta = {
+    runId: 'run-s1-r2',
+    memberId: 's1',
+    status: 'completed',
+    stage: 'salon_turn',
+    round: 2,
+    seatIndex: 0,
+  };
+  const budgetNextSeat = resolveResumePlan({
+    plan: salonPlan,
+    caseState: 'waiting',
+    exitEnvelope: projectExitEnvelope(createExitFact({
+      class: 'needs_ruling',
+      reason: 'budget_exhausted',
+      anchor: { stage: 'salon_turn', sourceRunId: 'run-s1-r2' },
+    })),
+    extraRuns: 1,
+    sourceRunMeta: completedS1Meta,
+    salonLastTurn: completedS1Meta,
+  });
+  assert.equal(budgetNextSeat.kind, 'salon_next_turn');
+  assert.equal(budgetNextSeat.round, 2);
+  assert.equal(budgetNextSeat.seatIndex, 1);
+  assert.deepEqual(budgetNextSeat.targetMembers, ['s2']);
+
+  // 3) TD-P0-5：single 写委托在 retry / answer_human / budget_exhausted 保持 writesWorkspace: true；只读 single 与只读源 Run 保持 false
+  const singleEnvs = [
+    projectExitEnvelope(createExitFact({ class: 'fault', reason: 'run_failed', anchor: { stage: 'single', sourceRunId: 'run-s1' } })),
+    projectExitEnvelope(createExitFact({ class: 'interrupted', reason: 'paused', anchor: { stage: 'single', sourceRunId: 'run-s1' } })),
+    projectExitEnvelope(createExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'single', sourceRunId: 'run-s1', askerMemberIds: ['m1'] } })),
+    projectExitEnvelope(createExitFact({ class: 'needs_ruling', reason: 'budget_exhausted', anchor: { stage: 'single', sourceRunId: 'run-s1' } })),
+  ];
+  for (const env of singleEnvs) {
+    for (const nextOpt of [undefined, 'continue']) {
+      const wPlan = resolveResumePlan({
+        plan: singleWritePlan,
+        caseState: 'waiting',
+        exitEnvelope: env,
+        next: nextOpt,
+        extraRuns: 1,
+        sourceRunAccess: 'write',
+        sourceMemberId: 'm1',
+      });
+      assert.equal(wPlan.writesWorkspace, true, `single 写委托 (${env.reason}, next=${String(nextOpt)}) 须保持可写`);
+
+      const roPlan = resolveResumePlan({
+        plan: singleReadPlan,
+        caseState: 'waiting',
+        exitEnvelope: env,
+        next: nextOpt,
+        extraRuns: 1,
+        sourceRunAccess: 'read',
+        sourceMemberId: 'm1',
+      });
+      assert.equal(roPlan.writesWorkspace, false, `single 只读委托 (${env.reason}) 须保持只读`);
+
+      const roSourceOnWrite = resolveResumePlan({
+        plan: singleWritePlan,
+        caseState: 'waiting',
+        exitEnvelope: env,
+        next: nextOpt,
+        extraRuns: 1,
+        sourceRunAccess: 'read',
+        sourceMemberId: 'm1',
+      });
+      assert.equal(roSourceOnWrite.writesWorkspace, false, `只读来源 Run (${env.reason}) 不得升格为写盘`);
+    }
+  }
+
+  // 4) 盲审回归 1A/1B/3/4：peer_ask_incomplete 按真实来源权限判定、review 预算耗尽显式只读目标不转 rework、next=continue 保盲审、salon 守 maxRounds
+  const peerAskIncEnv = projectExitEnvelope(createExitFact({
+    class: 'fault',
+    reason: 'peer_ask_incomplete',
+    anchor: { stage: 'implement', sourceRunId: 'run-ask-reply-1' },
+  }));
+  assert.equal(
+    resolveResumePlan({
+      plan: rlPlan,
+      caseState: 'waiting',
+      exitEnvelope: peerAskIncEnv,
+      sourceRunAccess: 'read',
+      sourceMemberId: 'adv',
+    }).writesWorkspace,
+    false,
+    '只读顾问发起求助失败不得升格写盘',
+  );
+  assert.equal(
+    resolveResumePlan({
+      plan: rlPlan,
+      caseState: 'waiting',
+      exitEnvelope: peerAskIncEnv,
+      sourceRunAccess: 'write',
+      sourceMemberId: 'author',
+    }).writesWorkspace,
+    true,
+    '可写作者发起求助失败默认恢复保持可写',
+  );
+
+  const reviewBudgetWithBcEnv = projectExitEnvelope(createExitFact({
+    class: 'needs_ruling',
+    reason: 'budget_exhausted',
+    anchor: { stage: 'review', deliveryPostId: 2, broadcastPostId: 5 },
+  }));
+  const roTargetsOnReviewBudget = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: reviewBudgetWithBcEnv,
+    extraRuns: 2,
+    targetMembers: ['r1', 'adv'],
+  });
+  assert.equal(roTargetsOnReviewBudget.kind, 'continue');
+  assert.equal(roTargetsOnReviewBudget.writesWorkspace, false);
+  assert.deepEqual(roTargetsOnReviewBudget.targetMembers, ['r1', 'adv']);
+
+  for (const badReworkTargets of [['r1', 'adv'], ['adv']]) {
+    throwsContractError(
+      () => resolveResumePlan({
+        plan: rlPlan,
+        caseState: 'waiting',
+        exitEnvelope: reviewBudgetWithBcEnv,
+        next: 'rework',
+        targetMembers: badReworkTargets,
+      }),
+      ERROR_CODES.INVALID_INPUT,
+      (err) => err.details?.reason === 'rework_target_not_writable',
+    );
+  }
+
+  const reviewBudgetNoBcEnv = projectExitEnvelope(createExitFact({
+    class: 'needs_ruling',
+    reason: 'budget_exhausted',
+    anchor: { stage: 'review', deliveryPostId: 2 },
+  }));
+  const explicitContBlindReview = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: reviewBudgetNoBcEnv,
+    next: 'continue',
+    extraRuns: 2,
+  });
+  assert.equal(explicitContBlindReview.kind, 'review');
+  assert.equal(explicitContBlindReview.stage, 'review');
+
+  const salonMax1Plan = compileCasePlan({
+    template: 'salon',
+    config: { protocolVersion: 1, startMode: 'sequential', maxRounds: 1 },
+    members: [
+      { id: 's1', role: 'peer', access: 'read' },
+      { id: 's2', role: 'peer', access: 'read' },
+    ],
+  }, { strict: true });
+  const doneS1R1 = { runId: 'run-s1-r1', memberId: 's1', status: 'completed', stage: 'salon_turn', round: 1, seatIndex: 0 };
+  throwsContractError(
+    () => resolveResumePlan({
+      plan: salonMax1Plan,
+      caseState: 'waiting',
+      exitEnvelope: projectExitEnvelope(createExitFact({
+        class: 'needs_ruling',
+        reason: 'budget_exhausted',
+        anchor: { stage: 'salon_turn', sourceRunId: 'run-s1-r1' },
+      })),
+      extraRuns: 1,
+      targetMembers: ['s1'],
+      sourceRunMeta: doneS1R1,
+      salonLastTurn: doneS1R1,
+    }),
+    ERROR_CODES.INVALID_INPUT,
+    (err) => err.details?.reason === 'max_rounds_reached',
+  );
+
+  // 盲审第二轮回归：顺序圆桌末席失败后回绕已完成首席须推进到下一轮并受 maxRounds 约束；重试失败末席本身留在本轮
+  const failedS2R1 = { runId: 'run-s2-r1', memberId: 's2', status: 'failed', stage: 'salon_turn', round: 1, seatIndex: 1 };
+  const s2FailEnv = projectExitEnvelope(createExitFact({
+    class: 'fault',
+    reason: 'salon_turn_failed',
+    anchor: { stage: 'salon_turn', sourceRunId: 'run-s2-r1' },
+  }));
+  throwsContractError(
+    () => resolveResumePlan({
+      plan: salonMax1Plan,
+      caseState: 'waiting',
+      exitEnvelope: s2FailEnv,
+      targetMembers: ['s1'],
+      sourceRunMeta: failedS2R1,
+      salonLastTurn: failedS2R1,
+    }),
+    ERROR_CODES.INVALID_INPUT,
+    (err) => err.details?.reason === 'max_rounds_reached',
+  );
+  const retryFailedS2 = resolveResumePlan({
+    plan: salonMax1Plan,
+    caseState: 'waiting',
+    exitEnvelope: s2FailEnv,
+    targetMembers: ['s2'],
+    sourceRunMeta: failedS2R1,
+    salonLastTurn: failedS2R1,
+  });
+  assert.equal(retryFailedS2.kind, 'salon_next_turn');
+  assert.equal(retryFailedS2.round, 1);
+  assert.equal(retryFailedS2.seatIndex, 1);
+  assert.deepEqual(retryFailedS2.targetMembers, ['s2']);
+
+  // 盲审第二轮回归：review_unverified 指定单名 reviewer 保持定向盲审；指定非 reviewer 走只读 continue；显式 next='review' 拒收非 reviewer
+  const unverifiedEnv = projectExitEnvelope(createExitFact({
+    class: 'needs_ruling',
+    reason: 'review_unverified',
+    anchor: { stage: 'review', deliveryPostId: 2, broadcastPostId: 5 },
+  }));
+  const singleRev = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: unverifiedEnv,
+    targetMembers: ['r1'],
+  });
+  assert.equal(singleRev.kind, 'review');
+  assert.equal(singleRev.writesWorkspace, false);
+  assert.deepEqual(singleRev.targetMembers, ['r1']);
+
+  const advOnUnverified = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: unverifiedEnv,
+    targetMembers: ['adv'],
+  });
+  assert.equal(advOnUnverified.kind, 'continue');
+  assert.equal(advOnUnverified.writesWorkspace, false);
+  assert.deepEqual(advOnUnverified.targetMembers, ['adv']);
+
+  throwsContractError(
+    () => resolveResumePlan({
+      plan: rlPlan,
+      caseState: 'waiting',
+      exitEnvelope: unverifiedEnv,
+      next: 'review',
+      targetMembers: ['author'],
+    }),
+    ERROR_CODES.INVALID_INPUT,
+    (err) => err.details?.reason === 'review_target_not_reviewer',
+  );
+
+  // R3 #3：顺序圆桌末席持有未消费 returnHold 时视为原席位未完成，默认恢复与定向原席均留在本轮，向前回绕仍受 maxRounds 拦截
+  const completedS2R1 = { runId: 'run-s2-r1-ask', memberId: 's2', status: 'completed', stage: 'salon_turn', round: 1, seatIndex: 1 };
+  const holdFailEnv = projectExitEnvelope(createExitFact({
+    class: 'fault',
+    reason: 'worker_preset_missing',
+    anchor: { stage: 'salon_turn', sourceRunId: 'run-s1-ask-reply' },
+  }));
+  const holdDefault = resolveResumePlan({
+    plan: salonMax1Plan,
+    caseState: 'waiting',
+    exitEnvelope: holdFailEnv,
+    salonLastTurn: completedS2R1,
+    hasPendingReturnHold: true,
+  });
+  assert.equal(holdDefault.kind, 'salon_next_turn');
+  assert.equal(holdDefault.round, 1);
+  assert.equal(holdDefault.seatIndex, 1);
+  assert.deepEqual(holdDefault.targetMembers, ['s2']);
+
+  const holdDirectedS2 = resolveResumePlan({
+    plan: salonMax1Plan,
+    caseState: 'waiting',
+    exitEnvelope: holdFailEnv,
+    targetMembers: ['s2'],
+    salonLastTurn: completedS2R1,
+    hasPendingReturnHold: true,
+  });
+  assert.equal(holdDirectedS2.round, 1);
+  assert.equal(holdDirectedS2.seatIndex, 1);
+  assert.deepEqual(holdDirectedS2.targetMembers, ['s2']);
+
+  throwsContractError(
+    () => resolveResumePlan({
+      plan: salonMax1Plan,
+      caseState: 'waiting',
+      exitEnvelope: holdFailEnv,
+      targetMembers: ['s1'],
+      salonLastTurn: completedS2R1,
+      hasPendingReturnHold: true,
+    }),
+    ERROR_CODES.INVALID_INPUT,
+    (err) => err.details?.reason === 'max_rounds_reached',
+  );
 });

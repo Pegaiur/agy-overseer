@@ -313,6 +313,9 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
          released_at = COALESCE(released_at, ?)
      WHERE id = ?`,
   );
+  const stmtUpdateRunResult = db.prepare(
+    'UPDATE runs SET result_json = ?, updated_at = ? WHERE id = ?',
+  );
 
   function resolveInstanceId(explicit) {
     const id = typeof explicit === 'string' && explicit.trim()
@@ -1002,6 +1005,24 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     };
   }
 
+  function recordRunPeerActionFailureInTx(runId, failure, ts) {
+    if (typeof runId !== 'string' || !runId.trim() || !isPlainObject(failure)) return false;
+    const runRow = stmtRunById.get(runId.trim());
+    if (!runRow) return false;
+    const prev = runRow.result_json ? parseStoredJson(runRow.result_json, 'runs.result_json') : {};
+    const next = {
+      ...(isPlainObject(prev) ? prev : {}),
+      peerActionFailure: {
+        action: typeof failure.action === 'string' && failure.action.trim() ? failure.action.trim() : 'peer_action',
+        code: typeof failure.code === 'string' && failure.code.trim() ? failure.code.trim() : 'action_rejected',
+        reason: typeof failure.reason === 'string' && failure.reason.trim() ? failure.reason.trim() : 'action_rejected',
+        exitClass: typeof failure.exitClass === 'string' && failure.exitClass.trim() ? failure.exitClass.trim() : 'needs_ruling',
+      },
+    };
+    stmtUpdateRunResult.run(JSON.stringify(next), ts, runRow.id);
+    return true;
+  }
+
   return {
     internal: {
       resolveInstanceId,
@@ -1011,6 +1032,7 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
       appendTriggerPostInTx,
       reserveTriggerPostAndRunsInTx,
       settleRunInTx,
+      recordRunPeerActionFailureInTx,
     },
 
     methods: {
@@ -1275,6 +1297,12 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
             ts,
           }),
         );
+      },
+
+      recordRunPeerActionFailure({ runId, failure } = {}) {
+        ctx.assertOpen();
+        const ts = ctx.clock();
+        return ctx.withTx(() => recordRunPeerActionFailureInTx(runId, failure, ts));
       },
     },
   };

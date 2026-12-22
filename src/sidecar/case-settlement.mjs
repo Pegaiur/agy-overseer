@@ -721,10 +721,11 @@ export function createCaseSettlement({
         isSalonContinuationReply ||
         (caseBefore.template === 'review_loop' && currentRun.access !== 'write') ||
         (triggerPost?.kind === 'solicit' &&
-          !(caseBefore.template === 'review_loop' &&
-            triggerPost.payload?.independentReview !== true &&
+          !(triggerPost.payload?.independentReview !== true &&
             currentRun.access === 'write' &&
-            (currentRun.input?.phase === 'implement' || currentRun.input?.phase === 'rework')));
+            ((caseBefore.template === 'review_loop' &&
+              (currentRun.input?.phase === 'implement' || currentRun.input?.phase === 'rework')) ||
+              caseBefore.template === 'single')));
 
       // R1：reply/delivery 仅保存精简摘要（有界 preview）、结构化 action/verdict 与产物引用，绝不复制长全文到 text/body/rawReport/bodyText
       const artifactDir =

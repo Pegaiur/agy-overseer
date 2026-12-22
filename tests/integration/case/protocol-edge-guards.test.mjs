@@ -7,10 +7,12 @@ import {
   RL_MEMBERS,
   actionBlock,
   assertDoneSignal,
+  createFakeWorktreeManager,
   makeMutableWorkersState,
 } from '../../support/case-protocol.mjs';
-import { withTempDir } from '../../support/env.mjs';
+import { waitFor, withTempDir } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
+import { createGate } from '../../support/gate.mjs';
 import { createEngineHarness } from '../../support/harness/engine.mjs';
 import { createStoreHarness } from '../../support/harness/store.mjs';
 
@@ -383,4 +385,415 @@ test('5. 补额恢复保留原责任成员与实际权限：只读顾问不升�
   assert.equal(seg2Rework.memberId, 'authorB');
   assert.equal(seg2Rework.access, 'write');
   assert.equal(endB.exit.reason, 'review_approved');
+});
+
+test('6. TD-P0-5 single 写委托（direct/worktree）经 retry/ask_human/budget_exhausted 恢复保持写锁、重挂原树并产交付；只读保持只读', async (t) => {
+  // 6A) dispatch(purpose='implement', isolation='worktree') -> 失败 -> 无预算 resume(budget_exhausted) -> 补额恢复 -> 重挂原 worktree 冻结交付并闭案
+  const storeWt = createStoreHarness(t);
+  const wtState = { current: { changed: ['src/app.mjs'], diff: 'diff --git a/src/app.mjs\n+fix\n' } };
+  const wtMgr = createFakeWorktreeManager(storeWt.runsDir, wtState, { repoKey: 'repo:single-wt' });
+  let wtCalls = 0;
+  const seenWtRuns = [];
+  const hWt = createEngineHarness(t, {
+    storeHarness: storeWt,
+    worktreeManager: wtMgr,
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        wtCalls += 1;
+        seenWtRuns.push({
+          call: wtCalls,
+          access: spec.input?.access,
+          purpose: spec.input?.purpose,
+          effectiveIsolation: spec.workspace?.effectiveIsolation ?? null,
+          worktree: spec.workspace?.worktreePath ?? spec.workspaceAttach?.worktreePath ?? null,
+        });
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (wtCalls === 1) {
+          return finish({ status: 'failed', reason: 'transient_crash' });
+        }
+        finish({ status: 'completed', reportText: '已在原 worktree 完成修改' });
+      },
+    })],
+  });
+  const startedWt = await hWt.startCase({
+    kind: 'dispatch',
+    input: {
+      requestId: 'req-td-p0-5-wt',
+      profile: 'worker',
+      purpose: 'implement',
+      isolation: 'worktree',
+      prompt: '修复 single worktree 写委托恢复',
+      projectPath: withTempDir(t, 'ovsr-td-p0-5-wt-'),
+    },
+  });
+  await hWt.assertIdle();
+  const cWt1 = storeWt.store.getCase(startedWt.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(cWt1.state, 'waiting');
+  assert.equal(cWt1.exit.reason, 'run_failed');
+  assert.equal(cWt1.remainingRuns, 0);
+  const ownedWtBefore = cWt1.workspaces.find((w) => w.kind === 'worktree');
+  assert.ok(ownedWtBefore, '首轮应已创建自有 worktree');
+
+  // 不补预算直接恢复 -> 落 needs_ruling / budget_exhausted
+  await hWt.resume({ requestId: 'req-td-p0-5-wt-nobud', caseId: cWt1.id, expectedRevision: cWt1.revision });
+  await hWt.assertIdle();
+  const cWt2 = storeWt.store.getCase(cWt1.id, { viewer: 'internal_gather' });
+  assert.equal(cWt2.exit.class, 'needs_ruling');
+  assert.equal(cWt2.exit.reason, 'budget_exhausted');
+
+  // 补额恢复（预算续跑）-> 保持 write/implement、重挂原 worktree、经 controlPost 触发、冻结交付并闭案
+  await hWt.resume({ requestId: 'req-td-p0-5-wt-go', caseId: cWt1.id, expectedRevision: cWt2.revision, extraRuns: 1 });
+  await hWt.assertIdle();
+  const cWtEnd = storeWt.store.getCase(cWt1.id, { viewer: 'internal_gather' });
+  assert.equal(cWtEnd.state, 'closed');
+  assert.equal(cWtEnd.exit.reason, 'single_completed');
+  assert.equal(wtCalls, 2);
+  assert.equal(seenWtRuns[1].access, 'write');
+  assert.equal(seenWtRuns[1].purpose, 'implement');
+  assert.equal(seenWtRuns[1].worktree, ownedWtBefore.checkoutRoot);
+  const run2 = cWtEnd.runs.at(-1);
+  assert.equal(run2.access, 'write');
+  assert.equal(run2.purpose, 'implement');
+  assert.equal(run2.workspaceId, ownedWtBefore.id);
+  const trigger2 = cWtEnd.posts.find((p) => p.id === run2.triggerPostId);
+  assert.equal(trigger2?.kind, 'control');
+  const deliv = cWtEnd.posts.find((p) => p.kind === 'delivery' && p.sourceRunId === run2.id);
+  assert.ok(deliv, '恢复后必须产出有效 delivery 帖');
+  assert.equal(deliv.payload.isValidDelivery, true);
+  assert.equal(deliv.payload.reviewBasis?.kind, 'frozen');
+  assert.ok(deliv.payload.diffPath && deliv.payload.filesPath);
+  assert.equal(cWtEnd.currentV, deliv.id, '闭案须以新交付作为 acceptVersion 更新 currentV');
+
+  // 6B) dispatch(purpose='implement', isolation='direct') 遇 ask_human 恢复保持 write、获写锁并产交付；只读 single 仍保持 read
+  let directCalls = 0;
+  let directWriteLockObserved = false;
+  let hDirRef = null;
+  const hDir = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.rawPrompt.includes('RO_SINGLE')) {
+          assert.equal(spec.input?.access, 'read');
+          assert.equal(spec.input?.purpose, 'research');
+          if (spec.rawPrompt.includes('确认只读')) {
+            return finish({ status: 'completed', reportText: '只读完成' });
+          }
+          return finish({ status: 'completed', reportText: `请问${actionBlock({ action: 'ask_human', question: '确认?' })}` });
+        }
+        directCalls += 1;
+        if (directCalls === 1) {
+          return finish({ status: 'completed', reportText: `请问${actionBlock({ action: 'ask_human', question: '确认写改?' })}` });
+        }
+        const liveCase = hDirRef.store.getCase(spec.caseId, { viewer: 'internal_gather' });
+        directWriteLockObserved = liveCase.workspaces.some((w) => w.writerRunId === spec.runId);
+        finish({ status: 'completed', reportText: 'direct 写改完成' });
+      },
+    })],
+  });
+  hDirRef = hDir;
+
+  const sDir = await hDir.startCase({
+    kind: 'dispatch',
+    input: {
+      requestId: 'req-td-p0-5-dir',
+      profile: 'worker',
+      purpose: 'implement',
+      isolation: 'direct',
+      prompt: 'direct 写委托 ask_human 恢复',
+      projectPath: withTempDir(t, 'ovsr-td-p0-5-dir-'),
+    },
+  });
+  await hDir.assertIdle();
+  const cDirWait = hDir.store.getCase(sDir.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(cDirWait.exit.reason, 'ask_human');
+  await hDir.resume({
+    requestId: 'req-td-p0-5-dir-go',
+    caseId: cDirWait.id,
+    expectedRevision: cDirWait.revision,
+    extraRuns: 1,
+    message: '继续写改',
+  });
+  await hDir.assertIdle();
+  const cDirEnd = hDir.store.getCase(cDirWait.id, { viewer: 'internal_gather' });
+  assert.equal(cDirEnd.state, 'closed');
+  assert.equal(directWriteLockObserved, true, 'direct single 恢复写 Run 必须持有工作区写锁');
+  const dirRun2 = cDirEnd.runs.at(-1);
+  assert.equal(dirRun2.access, 'write');
+  assert.equal(dirRun2.purpose, 'implement');
+  const dirDeliv = cDirEnd.posts.find((p) => p.kind === 'delivery' && p.sourceRunId === dirRun2.id);
+  assert.ok(dirDeliv);
+  assert.equal(dirDeliv.payload.reviewBasis?.kind, 'live');
+  assert.equal(cDirEnd.currentV, dirDeliv.id);
+
+  // 只读 single 经 ask_human 恢复仍保持只读与无写锁
+  const sRo = await hDir.startCase({
+    kind: 'dispatch',
+    input: {
+      requestId: 'req-td-p0-5-ro',
+      profile: 'worker',
+      purpose: 'research',
+      prompt: 'RO_SINGLE 只读调查',
+      projectPath: withTempDir(t, 'ovsr-td-p0-5-ro-'),
+    },
+  });
+  await hDir.assertIdle();
+  const cRoWait = hDir.store.getCase(sRo.receipt.caseId, { viewer: 'internal_gather' });
+  await hDir.resume({
+    requestId: 'req-td-p0-5-ro-go',
+    caseId: cRoWait.id,
+    expectedRevision: cRoWait.revision,
+    extraRuns: 1,
+    message: '确认只读',
+  });
+  await hDir.assertIdle();
+  const cRoEnd = hDir.store.getCase(cRoWait.id, { viewer: 'internal_gather' });
+  assert.equal(cRoEnd.state, 'closed');
+  assert.equal(cRoEnd.runs.at(-1).access, 'read');
+  assert.equal(cRoEnd.runs.at(-1).workspaceId, null);
+});
+
+test('7. 盲审回归：只读顾问 peer_ask_incomplete 不升写、review 预算耗尽指定只读目标不派作者、显式 continue 补额保盲审', async (t) => {
+  // 7A) author ask_human -> 定向恢复只读 adv1 -> adv1 求助 adv2 失败(peer_ask_incomplete) -> 默认恢复仍保 adv1 只读，零交付、零盲审
+  let adv1Calls = 0;
+  let adv1ResumedAccess = null;
+  let revCallsA = 0;
+  const hA = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'author') {
+          return finish({ status: 'completed', reportText: `请决策${actionBlock({ action: 'ask_human', question: '先咨询?' })}` });
+        }
+        if (spec.memberId === 'adv1') {
+          adv1Calls += 1;
+          if (adv1Calls === 1) {
+            return finish({ status: 'completed', reportText: `问 adv2${actionBlock({ action: 'ask_peer', to: ['adv2'], question: '核查' })}` });
+          }
+          adv1ResumedAccess = spec.input?.access;
+          return finish({ status: 'completed', reportText: 'adv1 只读续答' });
+        }
+        if (spec.memberId === 'adv2') {
+          return finish({ status: 'failed', reason: 'adv2_boom' });
+        }
+        revCallsA += 1;
+        finish({ status: 'completed', reportText: `不应触发盲审${actionBlock({ action: 'complete', outcome: 'approve' })}` });
+      },
+    })],
+  });
+  const sA = await hA.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-rw-f1a',
+      template: 'review_loop',
+      brief: '只读顾问 peer_ask_incomplete 守权',
+      projectPath: withTempDir(t, 'ovsr-rw-f1a-'),
+      maxRuns: 8,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'adv1', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read', canAsk: ['adv2'] },
+        { id: 'adv2', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await hA.assertIdle();
+  const wA1 = hA.store.getCase(sA.receipt.caseId);
+  await hA.resume({ requestId: 'req-rw-f1a-adv', caseId: wA1.id, expectedRevision: wA1.revision, targetMembers: ['adv1'] });
+  await hA.assertIdle();
+  const wA2 = hA.store.getCase(wA1.id);
+  assert.equal(wA2.exit.reason, 'peer_ask_incomplete');
+  await hA.resume({ requestId: 'req-rw-f1a-retry', caseId: wA1.id, expectedRevision: wA2.revision });
+  await hA.assertIdle();
+  const endA = hA.store.getCase(wA1.id, { viewer: 'internal_gather' });
+  const adv1Run2 = endA.runs.filter((r) => r.memberId === 'adv1').at(-1);
+  assert.equal(adv1Run2.access, 'read');
+  assert.equal(adv1ResumedAccess, 'read');
+  assert.equal(endA.currentV, null);
+  assert.equal(revCallsA, 0);
+
+  // 7B) 评审要求返工但预算耗尽 -> 省略 next 且显式指定只读目标 ['r1','adv'] -> 仅只读派出 r1/adv，绝不误派未指定可写 author
+  let authorStartsB = 0;
+  const resumedB = [];
+  const hB = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'author') {
+          authorStartsB += 1;
+          return finish({ status: 'completed', reportText: 'I1 v1' });
+        }
+        if (spec.input?.phase === 'review') {
+          return finish({ status: 'completed', reportText: `请改${actionBlock({ action: 'complete', outcome: 'changes_requested' })}` });
+        }
+        resumedB.push({ memberId: spec.memberId, access: spec.input?.access });
+        finish({ status: 'completed', reportText: '只读核查' });
+      },
+    })],
+  });
+  const sB = await hB.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-rw-f1b',
+      template: 'review_loop',
+      brief: 'review 预算耗尽指定只读目标禁派作者',
+      projectPath: withTempDir(t, 'ovsr-rw-f1b-'),
+      maxRuns: 2,
+      maxReworks: 1,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'adv', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await hB.assertIdle();
+  const wB = hB.store.getCase(sB.receipt.caseId);
+  assert.equal(wB.exit.reason, 'budget_exhausted');
+  await hB.resume({
+    requestId: 'req-rw-f1b-ro',
+    caseId: wB.id,
+    expectedRevision: wB.revision,
+    extraRuns: 2,
+    targetMembers: ['r1', 'adv'],
+  });
+  await hB.assertIdle();
+  assert.equal(authorStartsB, 1, '绝不得误派未指定的可写 author');
+  assert.deepEqual(
+    resumedB.sort((a, b) => a.memberId.localeCompare(b.memberId)),
+    [{ memberId: 'adv', access: 'read' }, { memberId: 'r1', access: 'read' }],
+  );
+
+  // 7C) 1v2 maxRuns:1 作者交付后 budget_exhausted -> 显式 resume(next:'continue', extraRuns:2) 须恢复独立盲审并正常收敛
+  const hC = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStart: async (spec, ctx, { finish }) => {
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'author') return finish({ status: 'completed', reportText: 'v1' });
+        assert.equal(spec.input?.phase, 'review');
+        finish({ status: 'completed', reportText: `批准${actionBlock({ action: 'complete', outcome: 'approve' })}` });
+      },
+    })],
+  });
+  const sC = await hC.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-rw-f3',
+      template: 'review_loop',
+      brief: '显式 continue 补额恢复独立盲审',
+      projectPath: withTempDir(t, 'ovsr-rw-f3-'),
+      maxRuns: 1,
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+        { id: 'r2', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  await hC.assertIdle();
+  const wC = hC.store.getCase(sC.receipt.caseId);
+  assert.equal(wC.exit.reason, 'budget_exhausted');
+  await hC.resume({
+    requestId: 'req-rw-f3-go',
+    caseId: wC.id,
+    expectedRevision: wC.revision,
+    next: 'continue',
+    extraRuns: 2,
+  });
+  await hC.assertIdle();
+  const endC = hC.store.getCase(wC.id, { viewer: 'internal_gather' });
+  assert.equal(endC.exit.class, 'converged');
+  assert.equal(endC.exit.reason, 'review_approved');
+  const revRunsC = endC.runs.filter((r) => r.memberId === 'r1' || r.memberId === 'r2');
+  assert.equal(revRunsC.length, 2);
+  for (const rr of revRunsC) {
+    assert.equal(endC.posts.find((p) => p.id === rr.triggerPostId)?.payload?.independentReview, true);
+  }
+});
+
+test('R5 #1：非盲 consult 切段后旧段异步交棒准备不计为在途，e1 返航完成诚实收敛 waiting 而非卡死 running', async (t) => {
+  const hoProbeGate = createGate();
+  t.after(() => hoProbeGate.release());
+  let holdNextProbe = false;
+  let e1ReturnAttempts = 0;
+  const h = createEngineHarness(t, {
+    contextBuilder: CASE_CONTEXT_BUILDER,
+    drivers: [createFakeDriver({
+      id: 'agy-acp',
+      onStop: () => {},
+      probe: async () => {
+        if (holdNextProbe) {
+          holdNextProbe = false;
+          hoProbeGate.enter();
+          await hoProbeGate.hold();
+        }
+        return { id: 'agy-acp', available: true, reason: null, warnings: [] };
+      },
+      onStart: async (spec, ctx, { finish }) => {
+        if (spec.memberId === 'e1' && spec.input?.phase === 'ask_return') {
+          e1ReturnAttempts += 1;
+          if (e1ReturnAttempts === 1) {
+            return finish({ status: 'blocked', reason: 'transient_prestart', preStartBlocked: true, reportText: 'blocked' });
+          }
+          await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+          return finish({ status: 'completed', reportText: 'e1 returned final' });
+        }
+        await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+        if (spec.memberId === 'e1' && spec.input?.phase === 'consult') {
+          await waitFor(
+            () => h.store.getCase(spec.caseId, { viewer: 'internal_gather' })?.runs?.some(
+              (r) => r.memberId === 'e3' && r.input?.phase === 'consult' && r.status === 'completed',
+            ),
+            { label: 'e3 consult done' },
+          );
+          return finish({ status: 'completed', reportText: `问 e3${actionBlock({ action: 'ask_peer', to: ['e3'], question: '核对' })}` });
+        }
+        if (spec.memberId === 'e2' && spec.input?.phase === 'consult') {
+          await waitFor(
+            () => h.store.getCase(spec.caseId, { viewer: 'internal_gather' })?.runs?.some(
+              (r) => r.memberId === 'e1' && r.input?.phase === 'ask_return' && r.status === 'blocked',
+            ),
+            { label: 'e1 first ask_return blocked' },
+          );
+          holdNextProbe = true;
+          return finish({ status: 'completed', reportText: `交棒 e3${actionBlock({ action: 'handover', to: 'e3', nextStep: '接力' })}` });
+        }
+        finish({ status: 'completed', reportText: `${spec.memberId} ok` });
+      },
+    })],
+  });
+  const started = await h.startCase({
+    input: {
+      action: 'start', requestId: 'req-r5-1-start', template: 'consult', startMode: 'sequential', peerMode: 'end_turn',
+      maxRuns: 8, brief: '旧段交棒不阻塞新段齐卷', projectPath: withTempDir(t, 'ovsr-r5-1-'),
+      members: [
+        { id: 'e1', role: 'expert', profile: 'worker', purpose: 'research', access: 'read', canAsk: true },
+        { id: 'e2', role: 'expert', profile: 'worker', purpose: 'research', access: 'read', canHandover: true },
+        { id: 'e3', role: 'expert', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await hoProbeGate.entered;
+  const mid = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  const paused = await h.controlCase({ input: { action: 'pause', requestId: 'req-r5-1-pause', caseId: mid.id, expectedRevision: mid.revision } });
+  await h.resume({ requestId: 'req-r5-1-resume', caseId: mid.id, expectedRevision: paused.receipt.revision });
+  await waitFor(
+    () => h.store.getCase(mid.id, { viewer: 'internal_gather' })?.runs?.some((r) => r.memberId === 'e1' && r.input?.phase === 'ask_return' && r.status === 'completed'),
+    { label: 'e1 retry ask_return done' },
+  );
+  hoProbeGate.release();
+  await h.assertIdle();
+  const end = h.store.getCase(mid.id, { viewer: 'internal_gather' });
+  assert.equal(end.state, 'waiting', '旧段交棒准备释放后引擎不得永久停留在 running / activeRunCount=0');
+  assert.equal(end.exit.class, 'fault');
+  assert.equal(end.exit.reason, 'partial_failure');
 });

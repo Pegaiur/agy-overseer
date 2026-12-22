@@ -15,7 +15,7 @@ export function createCaseAdvancer(deps) {
   const startMod = createAdvanceStart(ctx);
   const askMod = createAdvanceAsk(ctx);
   const gatherMod = createAdvanceGather(ctx, askMod);
-  const reworkMod = createAdvanceRework(ctx);
+  const reworkMod = createAdvanceRework(ctx, gatherMod);
   const resumeMod = createAdvanceResume(ctx, askMod, gatherMod, reworkMod);
 
   return {

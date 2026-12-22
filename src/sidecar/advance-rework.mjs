@@ -12,9 +12,14 @@ import {
   resolveOriginTurnContext,
 } from './peer.mjs';
 import {
+  findOriginConsultSolicitPost,
+  hasOtherActiveConsultSiblings,
+} from './advance-gather-eval.mjs';
+import {
   buildAnchor,
   compilePlan,
   getUnresolvedRunIds,
+  isWritableMember,
   resolveReworkProducer,
   summarizeReworkCycles,
 } from './advance-helpers.mjs';
@@ -22,13 +27,15 @@ import {
 /**
  * 创建异步返工启动与交棒执行器。
  */
-export function createAdvanceRework(ctx) {
+export function createAdvanceRework(ctx, gatherMod = null) {
   const {
     store,
     dispatcher,
     getInstanceId,
     transitionCaseWaiting,
     isRunStopping,
+    isHandoverPending,
+    markPendingHandoverEnd,
     launchSingle,
     tryMakeRunSpec,
     reserveRunsOrWait,
@@ -40,6 +47,7 @@ export function createAdvanceRework(ctx) {
     gatherPost,
     triggerPost = null,
     deliveryPostId,
+    targetMemberId = null,
     message = null,
     segment = null,
     cycle = null,
@@ -47,7 +55,18 @@ export function createAdvanceRework(ctx) {
     const plan = compilePlan(caseRecord);
     const effectiveDeliveryId = deliveryPostId ?? gatherPost.payload?.deliveryPostId ?? caseRecord.currentV ?? null;
     const deliveryPost = effectiveDeliveryId ? getPostByIdInternal(caseRecord, effectiveDeliveryId) : null;
-    const rawAuthor = resolveReworkProducer(caseRecord, plan, deliveryPost);
+    let rawAuthor = null;
+    if (typeof targetMemberId === 'string' && targetMemberId.trim()) {
+      const explicitTarget = findCaseMember(caseRecord, targetMemberId.trim());
+      if (explicitTarget) {
+        const isAllowedTarget = plan.kind === 'review_loop'
+          ? Array.isArray(plan.producers) && plan.producers.some((m) => m.id === explicitTarget.id && isWritableMember(m))
+          : isWritableMember(explicitTarget);
+        rawAuthor = isAllowedTarget ? explicitTarget : null;
+      }
+    } else {
+      rawAuthor = resolveReworkProducer(caseRecord, plan, deliveryPost);
+    }
     const targetSegment = Number.isSafeInteger(segment) ? segment : caseRecord.segment;
     const nextCycle = Number.isSafeInteger(cycle) && cycle >= 1 ? cycle : summarizeReworkCycles(caseRecord).maxCycle + 1;
     const baseAnchor = buildAnchor({
@@ -196,6 +215,7 @@ export function createAdvanceRework(ctx) {
       triggerPostId: effectiveTriggerPost.id,
       expectedSegment: targetSegment,
       runs: [specRes.spec],
+      exitAnchor: baseAnchor,
     });
     if (!rsv.ok) {
       return rsv.stale
@@ -221,6 +241,86 @@ export function createAdvanceRework(ctx) {
       });
       return { action: 'waiting', reason: 'stopped_during_handover' };
     }
+    const handleHandoverFailure = ({ reason, exitClass }) => {
+      if (reason === 'stale_control') {
+        return { action: 'intercepted', reason };
+      }
+      if (reason === 'stopped_during_handover' || reason === 'unresolved_runs') {
+        transitionCaseWaiting(caseRecord, reason, {
+          expectedSegment: run.segment,
+          exitFact: createExitFact({ class: exitClass, reason, anchor: hoAnchor }),
+        });
+        return { action: 'waiting', reason };
+      }
+      const curCase = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+      if (!curCase || curCase.state !== 'running' || curCase.segment !== run.segment) {
+        return { action: 'noop' };
+      }
+      const isNonBlindConsult =
+        curCase.template === 'consult' &&
+        originTc.stage !== 'rework';
+      const originConsultSolicit = isNonBlindConsult
+        ? findOriginConsultSolicitPost(curCase, triggerPost, originTc, getPostByIdInternal)
+        : null;
+      if (originConsultSolicit && originConsultSolicit.payload?.independentReview !== true) {
+        store.recordRunPeerActionFailure({
+          runId: run.id,
+          failure: { action: 'handover', code: reason, reason, exitClass },
+        });
+        // 同步清除本 Run 的交棒在途标记后再核验兄弟态，避免双并发交棒失败互认对方在途导致永久 running
+        markPendingHandoverEnd(run.id);
+        const afterFail = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+        if (!afterFail || afterFail.state !== 'running' || afterFail.segment !== run.segment) {
+          return { action: 'noop' };
+        }
+        if (hasOtherActiveConsultSiblings({
+          caseRecord: afterFail,
+          solicitPost: originConsultSolicit,
+          excludeRunId: run.id,
+          store,
+          isHandoverPending,
+        })) {
+          return { action: 'awaiting_other_runs', reason };
+        }
+        if (gatherMod && typeof gatherMod.planGatherDirective === 'function') {
+          const planned = gatherMod.planGatherDirective({
+            caseRecord: afterFail,
+            plan: compilePlan(afterFail),
+            solicitPost: originConsultSolicit,
+            triggerRun: run,
+          });
+          if (planned?.directive?.broadcast) {
+            const bcRes = store.publishBroadcast({
+              caseId: afterFail.id,
+              segment: afterFail.segment,
+              ...planned.directive.broadcast,
+            });
+            const rawFact = planned.directive.transition?.exitFact ?? null;
+            const finalFact = rawFact && rawFact.anchor?.broadcastPostId === undefined
+              ? createExitFact({ ...rawFact, anchor: { ...rawFact.anchor, broadcastPostId: bcRes.post.id } })
+              : rawFact;
+            transitionCaseWaiting(afterFail, planned.directive.transition?.reason || reason, {
+              expectedSegment: run.segment,
+              exitFact: finalFact,
+            });
+            return { action: 'waiting', reason: planned.directive.transition?.reason || reason };
+          }
+          if (planned?.directive?.transition?.state === 'waiting') {
+            transitionCaseWaiting(afterFail, planned.directive.transition.reason || reason, {
+              expectedSegment: run.segment,
+              exitFact: planned.directive.transition.exitFact ?? null,
+            });
+            return { action: 'waiting', reason: planned.directive.transition.reason || reason };
+          }
+        }
+      }
+      transitionCaseWaiting(curCase, reason, {
+        expectedSegment: run.segment,
+        exitFact: createExitFact({ class: exitClass, reason, anchor: hoAnchor }),
+      });
+      return { action: 'waiting', reason };
+    };
+
     let res;
     try {
       res = await reserveEndTurnHandover({
@@ -235,11 +335,7 @@ export function createAdvanceRework(ctx) {
       });
     } catch (err) {
       const reason = sanitizeReasonToken(err?.details?.reason || err?.code, 'handover_failed');
-      transitionCaseWaiting(caseRecord, reason, {
-        expectedSegment: run.segment,
-        exitFact: createExitFact({ class: 'fault', reason, anchor: hoAnchor }),
-      });
-      return { action: 'waiting', reason };
+      return handleHandoverFailure({ reason, exitClass: 'fault' });
     }
     if (!res.ok) {
       const reason = sanitizeReasonToken(res.code, 'handover_rejected');
@@ -248,11 +344,7 @@ export function createAdvanceRework(ctx) {
         : (reason === 'unresolved_runs' || reason === 'worker_preset_missing' || reason === 'member_not_found' || reason === 'workspace_busy'
             ? 'fault'
             : 'needs_ruling');
-      transitionCaseWaiting(caseRecord, reason, {
-        expectedSegment: run.segment,
-        exitFact: createExitFact({ class: exitClass, reason, anchor: hoAnchor }),
-      });
-      return { action: 'waiting', reason };
+      return handleHandoverFailure({ reason, exitClass });
     }
     const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
     const targetRun = res.runs[0];

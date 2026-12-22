@@ -394,11 +394,13 @@ export function planEndTurnAskPeerDirective({
 
   const reviewerFloor = computeReviewBudgetFloor(caseRecord, run);
   const requiredBudget = cost.total + reviewerFloor;
-  if (reviewerFloor > 0 && Number.isSafeInteger(caseRecord.remainingRuns) && caseRecord.remainingRuns < requiredBudget) {
+  if (Number.isSafeInteger(caseRecord.remainingRuns) && caseRecord.remainingRuns < requiredBudget) {
     return {
       ok: false,
       code: 'budget_exhausted',
-      reason: `ask_peer 需预留 ${cost.total} 次且须保留 ${reviewerFloor} 次复审底线（共需 ${requiredBudget}，当前剩余 ${caseRecord.remainingRuns}）。`,
+      reason: reviewerFloor > 0
+        ? `ask_peer 需预留 ${cost.total} 次且须保留 ${reviewerFloor} 次复审底线（共需 ${requiredBudget}，当前剩余 ${caseRecord.remainingRuns}）。`
+        : `ask_peer 需预留 ${cost.total} 次预算（当前剩余 ${caseRecord.remainingRuns}）。`,
       reservedForReview: reviewerFloor,
       remainingRuns: caseRecord.remainingRuns,
       needed: requiredBudget,

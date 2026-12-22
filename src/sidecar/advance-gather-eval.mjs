@@ -45,14 +45,48 @@ export function collectAskHumanRefs(replies) {
   return { hasAskHuman, questionPostIds, askerMemberIds };
 }
 
+function isActiveForCurrentGather(caseRecord, run) {
+  if (!run || !isActiveRunStatus(run.status) || run.input?.inline === true) return false;
+  if (
+    Number.isSafeInteger(caseRecord?.segment) &&
+    Number.isSafeInteger(run.segment) &&
+    run.segment !== caseRecord.segment
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isHandoverPendingForCurrentGather(caseRecord, run, isHandoverPending) {
+  if (typeof isHandoverPending !== 'function' || !run?.id) return false;
+  if (
+    Number.isSafeInteger(caseRecord?.segment) &&
+    Number.isSafeInteger(run.segment) &&
+    run.segment !== caseRecord.segment
+  ) {
+    return false;
+  }
+  if (isPlainObject(run.result?.peerActionFailure)) return false;
+  return isHandoverPending(run.id) === true;
+}
+
 /**
  * 追踪 consult 席位的回合末 ask_peer/handover 续接答卷；
  * 单次建立按 kind/sourceRunId/triggerPostId 的局部索引缓存，避免事务内循环重复扫描全表 posts。
  */
-export function resolveConsultFinalReplyForMember({ caseRecord, initialReply, store, runs }) {
+export function resolveConsultFinalReplyForMember({
+  caseRecord,
+  initialReply,
+  store,
+  runs,
+  isHandoverPending = null,
+}) {
   const runsByTrigger = new Map();
+  const runsById = new Map();
   for (const r of runs) {
-    if (!r || r.triggerPostId === null || r.triggerPostId === undefined) continue;
+    if (!r) continue;
+    if (r.id) runsById.set(r.id, r);
+    if (r.triggerPostId === null || r.triggerPostId === undefined) continue;
     let list = runsByTrigger.get(r.triggerPostId);
     if (!list) {
       list = [];
@@ -110,23 +144,58 @@ export function resolveConsultFinalReplyForMember({ caseRecord, initialReply, st
     }
     visitedRunIds.add(srcRunId);
 
+    const readSeatPeerFailure = () => {
+      const peerFailure = runsById.get(srcRunId)?.result?.peerActionFailure ?? null;
+      if (!isPlainObject(peerFailure)) return null;
+      return {
+        status: 'action_failed',
+        post: currentPost,
+        failure: { ...peerFailure, sourceRunId: srcRunId, memberId: currentPost.fromMember ?? null },
+      };
+    };
+
     if (actionKind === 'ask_peer') {
       if (!cache.askBySourceRun) {
         cache.askBySourceRun = indexBySource('ask', (p) => p.payload?.inline !== true);
       }
       const askPost = cache.askBySourceRun.get(srcRunId) ?? null;
-      if (!askPost) return { status: 'missing' };
+      if (!askPost) {
+        return readSeatPeerFailure() ?? { status: 'missing' };
+      }
       const askChildRuns = runsByTrigger.get(askPost.id) ?? [];
-      if (askChildRuns.some((r) => isActiveRunStatus(r.status))) {
+      if (askChildRuns.some((r) => isActiveForCurrentGather(caseRecord, r))) {
         return { status: 'in_flight' };
       }
       const askBc = store.posts.getGatherBroadcastForSolicit(askPost.id);
-      if (!askBc) return { status: 'missing' };
-      const returnRun = (runsByTrigger.get(askBc.id) ?? []).find((r) => r.memberId === askPost.fromMember) ?? null;
-      if (!returnRun) return { status: 'missing' };
-      if (isActiveRunStatus(returnRun.status)) return { status: 'in_flight' };
+      if (!askBc) {
+        return readSeatPeerFailure() ?? { status: 'missing' };
+      }
+      // 追踪该 askPost 的最新有效返航 Run（避开已退还 returnHold 的失败首试，兼容重试换绑 controlPost.id）
+      const returnRuns = runs.filter(
+        (r) =>
+          r &&
+          r.memberId === askPost.fromMember &&
+          (r.triggerPostId === askBc.id ||
+            (r.input?.phase === 'ask_return' && r.input?.askPostId === askPost.id)),
+      );
+      if (returnRuns.some((r) => isActiveForCurrentGather(caseRecord, r))) {
+        return { status: 'in_flight' };
+      }
+      const validReturnRuns = returnRuns.filter((r) => r.result?.returnHoldRestored !== true);
+      const returnRun = validReturnRuns.at(-1) ?? null;
+      if (!returnRun) {
+        const seatFail = readSeatPeerFailure();
+        if (seatFail) {
+          // 仍持有可重试 returnHold 的返航失败不得视作已完卷回复，避免提前写出缺少返航续答的原齐卷广播
+          const hasPendingHold = Number(caseRecord?.returnHolds?.[String(askPost.id)] || 0) > 0;
+          return hasPendingHold
+            ? { status: 'hold_failed', failure: seatFail.failure }
+            : seatFail;
+        }
+        return { status: 'missing' };
+      }
       if (returnRun.status !== 'completed') return { status: 'missing' };
-      const nextPost = findNextPost(askBc.id, returnRun.id);
+      const nextPost = findNextPost(returnRun.triggerPostId, returnRun.id);
       if (!nextPost) return { status: 'missing' };
       currentPost = nextPost;
       continue;
@@ -136,9 +205,16 @@ export function resolveConsultFinalReplyForMember({ caseRecord, initialReply, st
       cache.handoverBySourceRun = indexBySource('handover');
     }
     const hoPost = cache.handoverBySourceRun.get(srcRunId) ?? null;
-    if (!hoPost) return { status: 'missing' };
+    if (!hoPost) {
+      const seatFail = readSeatPeerFailure();
+      if (seatFail) return seatFail;
+      if (isHandoverPendingForCurrentGather(caseRecord, runsById.get(srcRunId) ?? null, isHandoverPending)) {
+        return { status: 'in_flight' };
+      }
+      return { status: 'missing' };
+    }
     const hoRuns = runsByTrigger.get(hoPost.id) ?? [];
-    if (hoRuns.some((r) => isActiveRunStatus(r.status))) {
+    if (hoRuns.some((r) => isActiveForCurrentGather(caseRecord, r))) {
       return { status: 'in_flight' };
     }
     const hoRun = hoRuns.at(-1) ?? null;
@@ -150,7 +226,7 @@ export function resolveConsultFinalReplyForMember({ caseRecord, initialReply, st
   return { status: 'missing' };
 }
 
-export function evaluateGatherStatus(caseRecord, solicitPost, store) {
+export function evaluateGatherStatus(caseRecord, solicitPost, store, { isHandoverPending = null } = {}) {
   const required = Array.isArray(solicitPost?.toMembers) ? solicitPost.toMembers : [];
   const runs = Array.isArray(caseRecord?.runs) ? caseRecord.runs : [];
   const replyPosts = store.posts.listRepliesForSolicit(solicitPost.id, { viewer: 'internal_gather' });
@@ -163,9 +239,10 @@ export function evaluateGatherStatus(caseRecord, solicitPost, store) {
   }
   const inFlightMembers = new Set(
     runs
-      .filter((r) => r.triggerPostId === solicitPost.id && isActiveRunStatus(r.status))
+      .filter((r) => r.triggerPostId === solicitPost.id && isActiveForCurrentGather(caseRecord, r))
       .map((r) => r.memberId),
   );
+  const actionFailures = [];
 
   if (caseRecord?.template === 'consult') {
     for (const memberId of required) {
@@ -178,12 +255,19 @@ export function evaluateGatherStatus(caseRecord, solicitPost, store) {
         initialReply: initReply,
         store,
         runs,
+        isHandoverPending,
       });
       if (resolved.status === 'in_flight') {
         replyByMember.delete(memberId);
         inFlightMembers.add(memberId);
       } else if (resolved.status === 'reply' && resolved.post) {
         replyByMember.set(memberId, resolved.post);
+      } else if (resolved.status === 'action_failed' && resolved.post) {
+        replyByMember.set(memberId, resolved.post);
+        if (resolved.failure) actionFailures.push(resolved.failure);
+      } else if (resolved.status === 'hold_failed') {
+        replyByMember.delete(memberId);
+        if (resolved.failure) actionFailures.push(resolved.failure);
       } else {
         replyByMember.delete(memberId);
       }
@@ -198,9 +282,38 @@ export function evaluateGatherStatus(caseRecord, solicitPost, store) {
     replies,
     missingReplyMembers,
     inFlightMembers,
+    actionFailures,
     allRepliesPresent: required.length > 0 && missingReplyMembers.length === 0,
     anyInFlight: inFlightMembers.size > 0,
   };
+}
+
+/**
+ * 严格限定于当前齐卷 solicitPost 与当前 segment 的活跃兄弟判定（复用 evaluateGatherStatus 链路）：
+ * - 绝不计入旧段遗留 Run（r.segment !== caseRecord.segment）或轮内 inline 子 Run（r.input?.inline === true）；
+ * - 排除当前正在失败收口的 Run 后，仅当本段齐卷队列中仍有可驱动本段齐卷推进的在途席位时返回 true。
+ */
+export function hasOtherActiveConsultSiblings({
+  caseRecord,
+  solicitPost,
+  excludeRunId = null,
+  store,
+  isHandoverPending = null,
+} = {}) {
+  if (!caseRecord || !solicitPost || !store) return false;
+  const filteredRuns = (caseRecord.runs || []).filter(
+    (r) => r && !(excludeRunId && r.id === excludeRunId && isActiveRunStatus(r.status)),
+  );
+  const scopedHandoverPending = typeof isHandoverPending === 'function'
+    ? (runId) => !(excludeRunId && runId === excludeRunId) && isHandoverPending(runId)
+    : null;
+  const gather = evaluateGatherStatus(
+    { ...caseRecord, runs: filteredRuns },
+    solicitPost,
+    store,
+    { isHandoverPending: scopedHandoverPending },
+  );
+  return gather.anyInFlight;
 }
 
 export function findOriginConsultSolicitPost(caseRecord, triggerPost, originTc, getPostByIdInternal) {
@@ -236,6 +349,31 @@ export function findOriginConsultSolicitPost(caseRecord, triggerPost, originTc, 
   return null;
 }
 
+/**
+ * 计算 salon 盲写齐卷后的下一公开轮次：基于历史 salon_turn 最大轮次递增（盲写本身至少占第 1 轮），
+ * 避免按初始 startMode 回退覆盖真实阶段与轮次历史。
+ */
+export function computeNextSalonRoundAfterBlindGather(caseRecord, store = null) {
+  let maxRound = 1;
+  for (const r of caseRecord?.runs || []) {
+    if (!r) continue;
+    const isSalonTurn = r.input?.turnContext?.stage === 'salon_turn' || r.input?.phase === 'salon_turn';
+    if (!isSalonTurn || r.input?.phase === 'ask_reply') continue;
+    let runRound = r.input?.turnContext?.round;
+    if (!Number.isSafeInteger(runRound) || runRound < 1) {
+      const trig =
+        r.triggerPostId && store?.posts?.getPostById
+          ? store.posts.getPostById(r.triggerPostId, { viewer: 'internal_gather' })
+          : null;
+      runRound = Number(trig?.payload?.round ?? 1);
+    }
+    if (Number.isSafeInteger(runRound) && runRound > maxRound) {
+      maxRound = runRound;
+    }
+  }
+  return maxRound + 1;
+}
+
 export function computeSalonRoundUnanimousMembers(caseRecord, plan, targetRound, store) {
   if (plan?.kind !== 'salon' || plan.end === 'explicit') return [];
   if (!Number.isSafeInteger(targetRound) || targetRound < 1) return [];
@@ -262,7 +400,7 @@ export function computeSalonRoundUnanimousMembers(caseRecord, plan, targetRound,
   for (const reply of replies) {
     if (!activeIds.has(reply.fromMember)) continue;
     const actKind = reply.payload?.action?.action ?? null;
-    if (!reply.payload?.actionError && (actKind === 'ask_peer' || actKind === 'handover')) continue;
+    if (!reply.payload?.actionError && (actKind === 'ask_peer' || actKind === 'handover' || actKind === 'ask_human')) continue;
     const isExplicitComplete =
       actKind === 'complete' &&
       reply.payload.action.implicit !== true &&
