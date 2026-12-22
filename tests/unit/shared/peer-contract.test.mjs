@@ -12,6 +12,7 @@ import {
   getPeerCallDepth,
   isPeerDepthAllowed,
   parseOvsrAction,
+  validateStageAction,
 } from '../../../src/shared/peer.mjs';
 
 test('parseOvsrAction：无尾块完成、requireBlock 缺块报错、合法四动作预算计算与嵌套示例不误判', () => {
@@ -199,4 +200,62 @@ test('createOvsrActionScanner 超长围栏扫描与 classifyReviewVerdict 结论
   for (const [text, expected] of verdictMatrix) {
     assert.equal(classifyReviewVerdict(text), expected, text.slice(0, 40));
   }
+});
+
+test('complete.outcome 白名单校验与 validateStageAction 跨阶段/缺失区分矩阵', () => {
+  for (const outcome of ['approve', 'changes_requested', 'unverified', 'changed', 'disputed', 'no_change']) {
+    const res = parseOvsrAction(`说明\n\`\`\`ovsr-action\n{"action":"complete","outcome":"${outcome}"}\n\`\`\``);
+    assert.equal(res.ok, true, outcome);
+    assert.equal(res.action.outcome, outcome);
+  }
+  const badOutcome = parseOvsrAction('说明\n```ovsr-action\n{"action":"complete","outcome":"lgtm"}\n```');
+  assert.equal(badOutcome.ok, false);
+  assert.equal(badOutcome.code, 'invalid_action');
+
+  const reviewApprove = parseOvsrAction('通过\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```');
+  const reworkChanged = parseOvsrAction('已改\n```ovsr-action\n{"action":"complete","outcome":"changed"}\n```');
+  const plainImplicit = parseOvsrAction('纯正文无控制块');
+  const explicitNoOutcome = parseOvsrAction('说明\n```ovsr-action\n{"action":"complete","message":"done"}\n```');
+  const missingReq = parseOvsrAction('正文', { requireBlock: true });
+  const badJson = parseOvsrAction('正文\n```ovsr-action\n{bad}\n```');
+
+  // 合法同阶段
+  assert.equal(validateStageAction(reviewApprove, 'review').ok, true);
+  assert.equal(validateStageAction(reviewApprove, 'review').status, 'complete');
+  assert.equal(validateStageAction(reworkChanged, 'rework').ok, true);
+  assert.equal(validateStageAction(reworkChanged, 'rework').outcome, 'changed');
+
+  // 跨阶段错写一律判 invalid_action
+  assert.equal(validateStageAction(reworkChanged, 'review').code, 'invalid_action');
+  assert.equal(validateStageAction(reviewApprove, 'rework').code, 'invalid_action');
+  assert.equal(validateStageAction(reviewApprove, 'single').code, 'invalid_action');
+
+  // 缺失信号与畸形错误明确区分
+  const revImplicit = validateStageAction(plainImplicit, 'review');
+  assert.equal(revImplicit.ok, false);
+  assert.equal(revImplicit.status, 'missing');
+  assert.equal(revImplicit.implicit, true);
+  assert.equal(revImplicit.code, 'missing_outcome');
+
+  const rewMissingOutcome = validateStageAction(explicitNoOutcome, 'rework');
+  assert.equal(rewMissingOutcome.ok, false);
+  assert.equal(rewMissingOutcome.status, 'missing');
+  assert.equal(rewMissingOutcome.implicit, false);
+  assert.equal(rewMissingOutcome.hasAction, true);
+
+  const missingBlock = validateStageAction(missingReq, 'rework');
+  assert.equal(missingBlock.ok, false);
+  assert.equal(missingBlock.status, 'missing');
+  assert.equal(missingBlock.code, 'missing_action');
+
+  const badCheck = validateStageAction(badJson, 'rework');
+  assert.equal(badCheck.ok, false);
+  assert.equal(badCheck.status, 'invalid');
+  assert.equal(badCheck.code, 'invalid_json');
+
+  // 普通阶段无尾块视为合法隐式完成
+  const singleImplicit = validateStageAction(plainImplicit, 'single');
+  assert.equal(singleImplicit.ok, true);
+  assert.equal(singleImplicit.status, 'implicit_complete');
+  assert.equal(singleImplicit.implicit, true);
 });

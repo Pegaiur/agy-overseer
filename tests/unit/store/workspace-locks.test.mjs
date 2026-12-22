@@ -1,9 +1,11 @@
 // tests/unit/store/workspace-locks.test.mjs — workspaces 路径别名 BUSY、原树重挂、非 Git/unknown 重叠锁、reuse 认领与关闭释锁。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ERROR_CODES } from '../../../src/shared/contract.mjs';
+import { openCaseStore } from '../../../src/store/case-store.mjs';
 import { throwsContractError } from '../../support/asserts.mjs';
 import { createStoreFixture } from './_fixture.mjs';
 
@@ -317,4 +319,112 @@ test('closed Case 仍有写占位时保留 owner_case_id，延迟结算释写锁
   assert.equal(stillHeld.workspaces[0].writerRunId, cLate.receipt.runId);
   env.store.settleRun({ runId: cLate.receipt.runId, instanceId: 'inst-a', status: 'completed' });
   assert.equal(env.store.getCase(cLate.receipt.caseId).workspaces.length, 0);
+});
+
+test('findExactWorkspaceRowInTx 全程 SQL 过滤无全表扫，且保留 git/dir 切换与规范化路径等价命中', (t) => {
+  const sqlite = process.getBuiltinModule('node:sqlite');
+  const origPrepare = sqlite.DatabaseSync.prototype.prepare;
+  let recording = false;
+  const wsQueries = [];
+  sqlite.DatabaseSync.prototype.prepare = function patchedPrepare(sql, ...rest) {
+    const stmt = origPrepare.call(this, sql, ...rest);
+    const origAll = stmt.all.bind(stmt);
+    const origGet = stmt.get.bind(stmt);
+    stmt.all = (...args) => {
+      const rows = origAll(...args);
+      if (recording && /FROM workspaces\b/i.test(String(sql))) {
+        wsQueries.push({ sql: String(sql), method: 'all', rowCount: rows.length });
+      }
+      return rows;
+    };
+    stmt.get = (...args) => {
+      const row = origGet(...args);
+      if (recording && /FROM workspaces\b/i.test(String(sql))) {
+        wsQueries.push({ sql: String(sql), method: 'get', rowCount: row ? 1 : 0 });
+      }
+      return row;
+    };
+    return stmt;
+  };
+  t.after(() => {
+    sqlite.DatabaseSync.prototype.prepare = origPrepare;
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-ws-spy-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const store = openCaseStore({ dbPath: ':memory:', runsDir: path.join(tmpDir, 'runs'), instanceId: 'inst-ws-spy' });
+  t.after(() => store.close());
+
+  for (let i = 0; i < 25; i += 1) {
+    const dir = path.join(tmpDir, `repo-${i}`);
+    fs.mkdirSync(dir, { recursive: true });
+    store.bindWorkspace({ checkoutRoot: dir, kind: 'direct', gitState: 'none' });
+  }
+
+  // 新增第 26 个工作区：严禁无 WHERE 的 SELECT * FROM workspaces，且既有记录返回 0 行
+  const freshDir = path.join(tmpDir, 'repo-fresh');
+  fs.mkdirSync(freshDir, { recursive: true });
+  wsQueries.length = 0;
+  recording = true;
+  const freshWs = store.bindWorkspace({ checkoutRoot: freshDir, kind: 'direct', gitState: 'none' });
+  recording = false;
+  assert.equal(wsQueries.some((q) => /^SELECT \* FROM workspaces$/i.test(q.sql.trim())), false, JSON.stringify(wsQueries));
+  assert.equal(
+    wsQueries.every((q) => /WHERE/i.test(q.sql) && (/WHERE id = \?/i.test(q.sql) || q.rowCount === 0)),
+    true,
+    JSON.stringify(wsQueries),
+  );
+
+  // git:/dir: 前缀不同仍命中同一行
+  const flipHit = store.bindWorkspace({ checkoutRoot: freshDir, kind: 'direct', gitState: 'git' });
+  assert.equal(flipHit.id, freshWs.id);
+
+  // 自定义 checkoutKey 的工作区仍可通过共享路径等价语义在 SQL 层命中（POSIX 保持大小写敏感，Windows 折叠 Unicode 大小写）
+  const aliasDir = path.join(tmpDir, 'Repo-Custom-Key');
+  fs.mkdirSync(aliasDir, { recursive: true });
+  const customWs = store.bindWorkspace({
+    checkoutKey: 'git:custom-alias-only',
+    checkoutRoot: aliasDir,
+    kind: 'direct',
+    gitState: 'git',
+  });
+  const aliasLookupPath = process.platform === 'win32'
+    ? `${aliasDir.replace(/\\/g, '/').toLowerCase()}/`
+    : `${aliasDir.replace(/\\/g, '/')}/`;
+  const customHit = store.bindWorkspace({ checkoutRoot: aliasLookupPath, kind: 'direct', gitState: 'none' });
+  assert.equal(customHit.id, customWs.id);
+
+  // Windows Unicode 大小写等价（如 W:\DÉV\Repo 与 W:\dév\repo）须命中同一工作区行，绝不放行双写
+  const uniWs = store.bindWorkspace({
+    checkoutKey: 'git:custom-unicode-only',
+    checkoutRoot: 'W:\\DÉV\\Repo',
+    kind: 'direct',
+    gitState: 'git',
+  });
+  const uniHit = store.bindWorkspace({
+    checkoutRoot: 'w:/dév/repo/',
+    kind: 'direct',
+    gitState: 'none',
+  });
+  assert.equal(uniHit.id, uniWs.id);
+
+  // 模拟 POSIX 平台大小写敏感：/tmp/Repo 与 /tmp/repo 跨 git:/dir: 前缀绝不误命中
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+  try {
+    const posixUpper = store.bindWorkspace({
+      checkoutKey: 'git:/tmp/repo',
+      checkoutRoot: '/tmp/Repo',
+      kind: 'direct',
+      gitState: 'git',
+    });
+    const posixLower = store.bindWorkspace({
+      checkoutRoot: '/tmp/repo',
+      kind: 'direct',
+      gitState: 'none',
+    });
+    assert.notEqual(posixLower.id, posixUpper.id);
+  } finally {
+    Object.defineProperty(process, 'platform', origPlatformDesc);
+  }
 });

@@ -11,7 +11,14 @@ import {
   TOOL_DEFS,
   WRITE_OPS,
   canonicalJson,
+  extractContractErrorDetails,
 } from '../../../src/shared/contract.mjs';
+import { EXIT_CLASSES, PROTOCOL_STAGES, SUGGESTED_ACTIONS } from '../../../src/shared/primitives.mjs';
+import {
+  sanitizeBlockingBlind,
+  sanitizeCompactExit,
+  sanitizeSafeRunIdList,
+} from '../../../src/shared/protocol.mjs';
 import {
   MCP_WAIT_OPS,
   MCP_WAIT_READ_OPS,
@@ -303,5 +310,94 @@ test('4. parseSubmitWaitInput 6 分支、ephemeral:false 透传、禁止字段�
   assert.equal(
     buildNextWait([{ state: 'awaiting_human', nextKind: 'case', caseId: 'c1', targetSegment: 1 }]),
     null,
+  );
+});
+
+test('5. wait exit 封闭 Schema 与边界白名单清洗及 extractContractErrorDetails 透传', () => {
+  for (const schema of [WAIT_RESULT_SCHEMA, SUBMIT_WAIT_RESULT_SCHEMA]) {
+    const itemProps = schema.oneOf[0].properties.data.properties.items.items.properties;
+    assert.equal(itemProps.exit.additionalProperties, false);
+    assert.deepEqual(itemProps.exit.required, ['class', 'reason']);
+    assert.deepEqual(itemProps.exit.properties.class.enum, [...EXIT_CLASSES]);
+    assert.deepEqual(itemProps.exit.properties.anchor.properties.stage.enum, [...PROTOCOL_STAGES]);
+    assert.equal(itemProps.exit.properties.anchor.additionalProperties, false);
+    assert.equal(Object.hasOwn(itemProps.exit.properties.anchor.properties, 'question'), false);
+    assert.equal(Object.hasOwn(itemProps.exit.properties.anchor.properties, 'preview'), false);
+    assert.deepEqual(itemProps.exit.properties.suggestedActions.items.enum, [...SUGGESTED_ACTIONS]);
+    assert.equal(itemProps.exit.properties.suggestedActions.maxItems, 3);
+    assert.equal(itemProps.unresolvedRunIds.type, 'array');
+  }
+
+  // sanitizeCompactExit：剥离敏感额外字段、拦截跨段串台与非法枚举
+  const cleanExit = sanitizeCompactExit(
+    {
+      class: 'needs_ruling',
+      reason: 'ask_human',
+      segment: 2,
+      revision: 5,
+      preview: 'SECRET_PREVIEW',
+      anchor: {
+        stage: 'review',
+        cycle: 1,
+        deliveryPostId: 10,
+        solicitPostId: 11,
+        broadcastPostId: 12,
+        questionPostIds: [13, 13],
+        askerMemberIds: ['rev-1', 'rev-1'],
+        question: 'SECRET_QUESTION',
+        reportPath: 'C:\\secret\\report.md',
+      },
+      suggestedActions: ['resume:rework', 'bogus', 'resume:review', 'close', 'release'],
+    },
+    { expectedSegment: 2 },
+  );
+  assert.deepEqual(cleanExit, {
+    class: 'needs_ruling',
+    reason: 'ask_human',
+    anchor: {
+      stage: 'review',
+      cycle: 1,
+      deliveryPostId: 10,
+      solicitPostId: 11,
+      broadcastPostId: 12,
+      questionPostIds: [13],
+      askerMemberIds: ['rev-1'],
+    },
+    suggestedActions: ['resume:rework', 'resume:review', 'close'],
+  });
+  assert.equal(sanitizeCompactExit({ class: 'fault', reason: 'run_failed', segment: 3, anchor: { stage: 'implement' } }, { expectedSegment: 2 }), null);
+  assert.equal(sanitizeCompactExit({ class: 'bad', reason: 'run_failed', anchor: { stage: 'implement' } }), null);
+  assert.equal(sanitizeCompactExit({ class: 'fault', reason: 'bad reason', anchor: { stage: 'implement' } }), null);
+  assert.equal(sanitizeCompactExit({ class: 'fault', reason: 'run_failed', anchor: { stage: 'bad_stage' } }), null);
+
+  assert.deepEqual(
+    sanitizeBlockingBlind({ blocked: true, state: 'ready_to_publish', solicitPostId: 7, extra: 'drop' }),
+    { blocked: true, state: 'ready_to_publish', solicitPostId: 7 },
+  );
+  assert.deepEqual(
+    sanitizeBlockingBlind({ blocked: false, state: 'unknown_state', solicitPostId: -1 }),
+    { blocked: false, state: null, solicitPostId: null },
+  );
+  assert.deepEqual(
+    sanitizeSafeRunIdList(['r-1', 'r-1', '', 'bad id', 'ctrl\n', 42, 'r-2']),
+    ['r-1', 'r-2'],
+  );
+
+  // extractContractErrorDetails：透传合法 suggestedActions（去重<=3）与 unresolvedRunIds
+  assert.deepEqual(
+    extractContractErrorDetails({
+      reason: 'ruling_direction_required',
+      suggestedActions: ['resume:rework', 'invalid', 'resume:review', 'close', 'release'],
+      unresolvedRunIds: ['run-u1', 'run-u1', ' ', 'bad run', 'run-u2'],
+    }),
+    {
+      reason: 'ruling_direction_required',
+      suggestedActions: ['resume:rework', 'resume:review', 'close'],
+      unresolvedRunIds: ['run-u1', 'run-u2'],
+    },
+  );
+  assert.deepEqual(
+    extractContractErrorDetails({ suggestedActions: ['invalid'], unresolvedRunIds: ['', 'bad id'] }),
+    {},
   );
 });

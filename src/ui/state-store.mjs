@@ -20,11 +20,6 @@ export function isSingleCase(item) {
   return item?.template === 'single';
 }
 
-/** 判断是否为协作模板委托（consult / review_loop / salon）。 */
-export function isCollaborativeCase(item) {
-  return Boolean(item && typeof item.template === 'string' && item.template !== 'single');
-}
-
 /** 比较两条委托记录的新旧版本（优先 revision，其次 segment，最后 updatedAt）：>0 表示 a 更新，<0 表示 a 更旧。 */
 export function compareCaseVersion(a, b) {
   const revA = Number.isSafeInteger(a?.revision) ? a.revision : null;
@@ -276,7 +271,116 @@ function normalizeWorkersSignature(workers) {
   }));
 }
 
-export function isAbsoluteWorkspacePath(value) {
+/**
+ * 在两条委托记录（如列表行与详情）之间按版本选出单一权威来源：
+ * - 同版本默认优先第二参数（detailItem）；
+ * - allowFallback 仅在同版本且同段（或未声明段号）时为 true，严禁从更旧版本或跨段记录回退陈旧 exit 或已释放占位。
+ */
+export function pickAuthoritativeCase(listItem, detailItem) {
+  const hasList = Boolean(listItem && typeof listItem === 'object');
+  const hasDetail = Boolean(detailItem && typeof detailItem === 'object');
+  if (!hasList && !hasDetail) {
+    return { primary: null, secondary: null, allowFallback: false, versionCmp: 0, listIsNewer: false, detailIsNewer: false };
+  }
+  if (!hasDetail) {
+    return { primary: listItem, secondary: null, allowFallback: false, versionCmp: 1, listIsNewer: true, detailIsNewer: false };
+  }
+  if (!hasList) {
+    return { primary: detailItem, secondary: null, allowFallback: false, versionCmp: -1, listIsNewer: false, detailIsNewer: true };
+  }
+  const versionCmp = compareCaseVersion(listItem, detailItem);
+  const listIsNewer = versionCmp > 0;
+  const detailIsNewer = versionCmp < 0;
+  const primary = listIsNewer ? listItem : detailItem;
+  const secondary = listIsNewer ? detailItem : listItem;
+  const sameSegment =
+    !Number.isSafeInteger(primary.segment) ||
+    !Number.isSafeInteger(secondary.segment) ||
+    primary.segment === secondary.segment;
+  return {
+    primary,
+    secondary,
+    allowFallback: versionCmp === 0 && primary !== secondary && sameSegment,
+    versionCmp,
+    listIsNewer,
+    detailIsNewer,
+  };
+}
+
+function sameScalarArray(a, b) {
+  const listA = Array.isArray(a) ? a : [];
+  const listB = Array.isArray(b) ? b : [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    if (listA[i] !== listB[i]) return false;
+  }
+  return true;
+}
+
+function sameAnchor(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(b, key)) return false;
+    const va = a[key];
+    const vb = b[key];
+    if (Array.isArray(va) || Array.isArray(vb)) {
+      if (!Array.isArray(va) || !Array.isArray(vb) || !sameScalarArray(va, vb)) return false;
+    } else if (va !== vb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameExitSummary(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  return (
+    a.class === b.class &&
+    (a.reason ?? null) === (b.reason ?? null) &&
+    (a.segment ?? null) === (b.segment ?? null) &&
+    (a.revision ?? null) === (b.revision ?? null) &&
+    sameScalarArray(a.suggestedActions, b.suggestedActions) &&
+    sameScalarArray(a.unresolvedRunIds, b.unresolvedRunIds) &&
+    sameAnchor(a.anchor ?? null, b.anchor ?? null)
+  );
+}
+
+function sameBlockingBlind(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  return (
+    Boolean(a.blocked) === Boolean(b.blocked) &&
+    (a.state ?? null) === (b.state ?? null) &&
+    (a.solicitPostId ?? null) === (b.solicitPostId ?? null)
+  );
+}
+
+/**
+ * 轻量浅比较两条委托摘要的关键展示与同步字段（零 JSON.stringify 深比较）。
+ */
+export function hasCaseSummaryChanged(prev, next) {
+  if (!prev || !next) return prev !== next;
+  return (
+    prev.updatedAt !== next.updatedAt ||
+    prev.state !== next.state ||
+    (prev.reason ?? null) !== (next.reason ?? null) ||
+    prev.revision !== next.revision ||
+    prev.segment !== next.segment ||
+    prev.remainingRuns !== next.remainingRuns ||
+    Boolean(prev.blindReviewPending) !== Boolean(next.blindReviewPending) ||
+    (Number.isSafeInteger(next.activeRunCount) && prev.activeRunCount !== next.activeRunCount) ||
+    !sameExitSummary(prev.exit ?? null, next.exit ?? null) ||
+    !sameScalarArray(prev.unresolvedRunIds, next.unresolvedRunIds) ||
+    !sameBlockingBlind(prev.blockingBlind ?? null, next.blockingBlind ?? null)
+  );
+}
+
+function isAbsoluteWorkspacePath(value) {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   return /^[a-zA-Z]:[\\/]/.test(trimmed) || /^file:\/\/\//i.test(trimmed) || trimmed.startsWith('/');
@@ -717,16 +821,7 @@ export function needsCaseDetailRefresh(state) {
   if (!state.selectedCaseId) return null;
   const curCase = (state.snapshot?.cases || []).find((c) => getCaseId(c) === state.selectedCaseId);
   const prevCase = state.selectedCaseDetail;
-  if (
-    curCase &&
-    (!prevCase ||
-      curCase.updatedAt !== prevCase.updatedAt ||
-      curCase.state !== prevCase.state ||
-      curCase.revision !== prevCase.revision ||
-      curCase.segment !== prevCase.segment ||
-      curCase.remainingRuns !== prevCase.remainingRuns ||
-      Boolean(curCase.blindReviewPending) !== Boolean(prevCase.blindReviewPending))
-  ) {
+  if (curCase && (!prevCase || hasCaseSummaryChanged(prevCase, curCase))) {
     return getCaseId(curCase);
   }
   return null;

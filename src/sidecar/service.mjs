@@ -132,20 +132,24 @@ function projectRunStatus(run) {
 
 function projectCaseStatus(caseRecord) {
   return {
-    caseId: caseRecord.id ?? caseRecord.caseId,
+    caseId: caseRecord.caseId,
     template: caseRecord.template,
     title: caseRecord.title,
     state: caseRecord.state,
-    reason: caseRecord.reason ?? null,
+    reason: caseRecord.reason,
     revision: caseRecord.revision,
     segment: caseRecord.segment,
-    waitId: caseRecord.waitId ?? `${caseRecord.id}.s${caseRecord.segment}`,
+    waitId: caseRecord.waitId,
     remainingRuns: caseRecord.remainingRuns,
-    currentV: caseRecord.currentV ?? null,
-    currentQ: caseRecord.currentQ ?? null,
-    blindReviewPending: caseRecord.blindReviewPending === true,
+    currentV: caseRecord.currentV,
+    currentQ: caseRecord.currentQ,
+    blindReviewPending: caseRecord.blindReviewPending,
+    blockingBlind: caseRecord.blockingBlind,
+    unresolvedRunIds: caseRecord.unresolvedRunIds,
+    activeRunCount: caseRecord.activeRunCount,
+    exit: caseRecord.exit,
     updatedAt: caseRecord.updatedAt,
-    closedAt: caseRecord.closedAt ?? null,
+    closedAt: caseRecord.closedAt,
   };
 }
 
@@ -828,7 +832,7 @@ export function createService({
             return { ok: true, data: await task };
           }
           if (normalized.view === 'case_status') {
-            const c = store.getCase(normalized.caseId);
+            const c = store.getCaseStatus(normalized.caseId);
             if (!c) {
               throw new ContractError(ERROR_CODES.NOT_FOUND, `委托记录不存在：${normalized.caseId}`);
             }

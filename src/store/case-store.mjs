@@ -56,6 +56,19 @@ function createCaseStoreContext({
         throw err;
       }
     },
+    withSavepoint(name, fn) {
+      const safeName = /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(String(name || '')) ? name : 'ovsr_sp';
+      db.exec(`SAVEPOINT ${safeName};`);
+      try {
+        const res = fn();
+        db.exec(`RELEASE SAVEPOINT ${safeName};`);
+        return res;
+      } catch (err) {
+        try { db.exec(`ROLLBACK TO SAVEPOINT ${safeName};`); } catch {}
+        try { db.exec(`RELEASE SAVEPOINT ${safeName};`); } catch {}
+        throw err;
+      }
+    },
     close() {
       if (!closed) {
         closed = true;
@@ -112,8 +125,13 @@ export function openCaseStore({
     reattachWorkspace: casesDomain.reattachWorkspace,
     applyRunEvent: casesDomain.applyRunEvent,
     settleRun: casesDomain.settleRun,
+    commitRunSettlementAndAdvance: casesDomain.commitRunSettlementAndAdvance,
+    transitionCaseWaiting: casesDomain.transitionCaseWaiting,
+    publishBroadcast: casesDomain.publishBroadcast,
+    publishBroadcastAndReserve: casesDomain.publishBroadcastAndReserve,
     recover: casesDomain.recover,
     getCase: casesDomain.getCase,
+    getCaseStatus: casesDomain.getCaseStatus,
     getRun: casesDomain.getRun,
     getRequest: casesDomain.getRequest,
     listCases: casesDomain.listCases,

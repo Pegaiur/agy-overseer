@@ -18,6 +18,32 @@ export const ADVISORY_CODES = Object.freeze([
   'worktree_buffer_full',
 ]);
 
+const EXIT_CLASS_ENUM = Object.freeze([
+  'converged',
+  'needs_ruling',
+  'fault',
+  'interrupted',
+]);
+
+const EXIT_STAGE_ENUM = Object.freeze([
+  'single',
+  'consult',
+  'implement',
+  'review',
+  'rework',
+  'salon_blind',
+  'salon_turn',
+]);
+
+const EXIT_SUGGESTED_ACTION_ENUM = Object.freeze([
+  'close',
+  'resume',
+  'resume:rework',
+  'resume:review',
+  'resume:publish',
+  'release',
+]);
+
 export const WAIT_MIN_TIMEOUT_SEC = 1;
 export const WAIT_MAX_TIMEOUT_SEC = 600;
 export const WAIT_DEFAULT_TIMEOUT_SEC = 300;
@@ -39,7 +65,7 @@ export function buildWaitTimeoutSchema() {
 }
 
 /**
- * 构造 MCP 工具统一失败响应分支 Schema（11 字段，供 tool-defs.mjs 与 wait-schema.mjs 共用）。
+ * 构造 MCP 工具统一失败响应分支 Schema（13 字段，供 tool-defs.mjs 与 wait-schema.mjs 共用）。
  */
 export function buildMcpErrorResultBranch(nextHints) {
   const idSchema = { type: 'string', minLength: 1, maxLength: 256 };
@@ -60,6 +86,15 @@ export function buildMcpErrorResultBranch(nextHints) {
           candidates: { type: 'array', items: {} },
           conflictingRunIds: { type: 'array', items: idSchema },
           alternatives: { type: 'array', items: { type: 'string' } },
+          suggestedActions: {
+            type: 'array',
+            items: { type: 'string', enum: [...EXIT_SUGGESTED_ACTION_ENUM] },
+            maxItems: 3,
+          },
+          unresolvedRunIds: {
+            type: 'array',
+            items: idSchema,
+          },
           next: { type: 'string', enum: [...nextHints] },
         },
         required: ['code', 'message', 'next'],
@@ -141,6 +176,12 @@ export function buildWaitInputSchema() {
 
 export function buildWaitResultSchemaForTool(toolName, nextHints) {
   const idSchema = { type: 'string', minLength: 1, maxLength: 256 };
+  const postRefOrIdSchema = {
+    anyOf: [
+      { type: 'integer', minimum: 1 },
+      idSchema,
+    ],
+  };
   return {
     type: 'object',
     oneOf: [
@@ -171,6 +212,42 @@ export function buildWaitResultSchemaForTool(toolName, nextHints) {
                     summary: { type: 'string' },
                     reason: { type: 'string' },
                     errorCode: { type: 'string' },
+                    exit: {
+                      type: 'object',
+                      properties: {
+                        class: { type: 'string', enum: [...EXIT_CLASS_ENUM] },
+                        reason: { type: 'string', minLength: 1, maxLength: 128 },
+                        anchor: {
+                          type: 'object',
+                          properties: {
+                            stage: { type: 'string', enum: [...EXIT_STAGE_ENUM] },
+                            cycle: { type: 'integer', minimum: 0 },
+                            sourceRunId: idSchema,
+                            deliveryPostId: postRefOrIdSchema,
+                            solicitPostId: postRefOrIdSchema,
+                            broadcastPostId: postRefOrIdSchema,
+                            questionPostIds: { type: 'array', items: postRefOrIdSchema },
+                            askerMemberIds: {
+                              type: 'array',
+                              items: { type: 'string', minLength: 1, maxLength: 64 },
+                            },
+                          },
+                          required: ['stage'],
+                          additionalProperties: false,
+                        },
+                        suggestedActions: {
+                          type: 'array',
+                          items: { type: 'string', enum: [...EXIT_SUGGESTED_ACTION_ENUM] },
+                          maxItems: 3,
+                        },
+                      },
+                      required: ['class', 'reason'],
+                      additionalProperties: false,
+                    },
+                    unresolvedRunIds: {
+                      type: 'array',
+                      items: idSchema,
+                    },
                   },
                   required: ['ref', 'kind', 'state'],
                   additionalProperties: false,

@@ -10,16 +10,21 @@ import {
   getPeerCallDepth,
   parseOvsrAction,
 } from '../shared/peer.mjs';
-import { isActiveRunStatus, isPlainObject } from '../shared/primitives.mjs';
+import { isActiveRunStatus, isPlainObject, isProtocolStage } from '../shared/primitives.mjs';
+import { compileCasePlan, inheritTurnContext, normalizeTurnContext } from '../shared/protocol.mjs';
 import { safeEqualUtf8 } from '../platform/fs-security.mjs';
 
 const DEFAULT_INLINE_PEER_TIMEOUT_MS = 90_000;
 
 /**
- * 盲审阻断判定：以 Store 全量计算的 caseRecord.blindReviewPending 为唯一真相源。
+ * 盲审直连阻断判定：优先读取实时阻断态 caseRecord.blockingBlind.blocked（仅 in_flight / ready_to_publish 阻断，
+ * 已 failed_incomplete 永久封存的旧盲审不再禁言直连），向下兼容旧 mock 的 blindReviewPending。
  */
 export function isBlindReviewPairBlocked({ caseRecord, independentReviewActive = null }) {
   if (typeof independentReviewActive === 'boolean') return independentReviewActive;
+  if (typeof caseRecord?.blockingBlind?.blocked === 'boolean') {
+    return caseRecord.blockingBlind.blocked;
+  }
   return Boolean(caseRecord?.blindReviewPending);
 }
 
@@ -291,18 +296,85 @@ export function evaluateEndTurnAction({
 }
 
 /**
- * 执行已通过规则校验的回合末 ask_peer：
- * - 问 N 人预扣 N + 1，并将 1 次返航额度记入 return_holds_json[askPost.id]；
- * - 任一目标忙或预算不足立即拒绝，不排队、不自动换人；
- * - 写入 ask 帖（sourceRunId = run.id 防重复）并预留 N 个只读答疑 Run。
+ * 计算 review_loop 自动生产期（implement / 新协议 rework）必须为后续盲审保留的预算底线。
  */
-export function reserveEndTurnAskPeer({
-  store,
+export function computeReviewBudgetFloor(caseRecord, run) {
+  if (caseRecord?.template !== 'review_loop') return 0;
+  const plan = compileCasePlan(caseRecord, { strict: false });
+  if (plan.kind !== 'review_loop') return 0;
+  const stage = run?.input?.turnContext?.stage ?? run?.input?.phase ?? null;
+  if (stage === 'implement' || (stage === 'rework' && !plan.legacyPauseAfterRework)) {
+    return plan.reviewers.length;
+  }
+  return 0;
+}
+
+/**
+ * 解析当前 Run 对应的规范化 TurnContext（若缺少则按模板/phase 安全补齐）。
+ */
+export function resolveOriginTurnContext(caseRecord, run, triggerPost = null) {
+  const triggerSolicitId =
+    triggerPost?.kind === 'solicit' && Number.isSafeInteger(triggerPost.id) && triggerPost.id >= 1
+      ? triggerPost.id
+      : null;
+  if (isPlainObject(run?.input?.turnContext)) {
+    try {
+      const normalized = normalizeTurnContext(run.input.turnContext);
+      if (triggerSolicitId !== null && normalized.solicitPostId === undefined) {
+        return normalizeTurnContext({ ...normalized, solicitPostId: triggerSolicitId });
+      }
+      return normalized;
+    } catch {}
+  }
+  const phase = run?.input?.phase ?? triggerPost?.payload?.phase ?? null;
+  let stage;
+  if (isProtocolStage(phase)) {
+    stage = phase;
+  } else if (caseRecord?.template === 'single') {
+    stage = 'single';
+  } else if (caseRecord?.template === 'consult') {
+    stage = 'consult';
+  } else if (caseRecord?.template === 'salon') {
+    stage = triggerPost?.payload?.independentReview === true ? 'salon_blind' : 'salon_turn';
+  } else if (run?.access === 'write') {
+    stage = 'implement';
+  } else {
+    stage = 'review';
+  }
+  const raw = { stage };
+  if (Number.isSafeInteger(run?.input?.cycle) && run.input.cycle >= 0) raw.cycle = run.input.cycle;
+  const round = triggerPost?.payload?.round ?? run?.input?.round;
+  if (Number.isSafeInteger(round) && round >= 1) raw.round = round;
+  const deliveryPostId = run?.input?.deliveryPostId ?? triggerPost?.payload?.deliveryPostId;
+  if (Number.isSafeInteger(deliveryPostId) && deliveryPostId >= 1) raw.deliveryPostId = deliveryPostId;
+  if (triggerSolicitId !== null) raw.solicitPostId = triggerSolicitId;
+  const broadcastPostId = run?.input?.gatherPostId ?? triggerPost?.payload?.gatherPostId;
+  if (Number.isSafeInteger(broadcastPostId) && broadcastPostId >= 1) raw.broadcastPostId = broadcastPostId;
+  return normalizeTurnContext(raw);
+}
+
+function readSalonCarryMeta(run, triggerPost = null) {
+  const out = {};
+  const seatIndex = Number.isSafeInteger(run?.input?.seatIndex)
+    ? run.input.seatIndex
+    : (Number.isSafeInteger(triggerPost?.payload?.seatIndex) ? triggerPost.payload.seatIndex : null);
+  if (seatIndex !== null) out.seatIndex = seatIndex;
+  const rawUnanimous = Array.isArray(run?.input?.unanimousMembers)
+    ? run.input.unanimousMembers
+    : (Array.isArray(triggerPost?.payload?.unanimousMembers) ? triggerPost.payload.unanimousMembers : null);
+  if (rawUnanimous) out.unanimousMembers = [...rawUnanimous];
+  return out;
+}
+
+/**
+ * 纯函数构建回合末 ask_peer 预留指令（供单事务 commitRunSettlementAndAdvance 使用）。
+ */
+export function planEndTurnAskPeerDirective({
   dispatcher,
   caseRecord,
   run,
   evaluation,
-  instanceId,
+  triggerPost = null,
 }) {
   const action = evaluation.action;
   const targets = action.to;
@@ -319,6 +391,26 @@ export function reserveEndTurnAskPeer({
       };
     }
   }
+
+  const reviewerFloor = computeReviewBudgetFloor(caseRecord, run);
+  const requiredBudget = cost.total + reviewerFloor;
+  if (reviewerFloor > 0 && Number.isSafeInteger(caseRecord.remainingRuns) && caseRecord.remainingRuns < requiredBudget) {
+    return {
+      ok: false,
+      code: 'budget_exhausted',
+      reason: `ask_peer 需预留 ${cost.total} 次且须保留 ${reviewerFloor} 次复审底线（共需 ${requiredBudget}，当前剩余 ${caseRecord.remainingRuns}）。`,
+      reservedForReview: reviewerFloor,
+      remainingRuns: caseRecord.remainingRuns,
+      needed: requiredBudget,
+    };
+  }
+
+  const originTurnContext = resolveOriginTurnContext(caseRecord, run, triggerPost);
+  const askReplyTurnContext = inheritTurnContext(originTurnContext, {
+    via: 'ask_reply',
+    originRunId: run.id,
+  });
+  const salonMeta = originTurnContext.stage === 'salon_turn' ? readSalonCarryMeta(run, triggerPost) : {};
 
   let runSpecs;
   try {
@@ -340,6 +432,7 @@ export function reserveEndTurnAskPeer({
         executionSnapshot: dispatcher?.buildSnapshotForMember(member, adapter) ?? undefined,
         input: {
           phase: 'ask_reply',
+          turnContext: askReplyTurnContext,
           inline: false,
           question: action.question,
           refs: action.refs ?? [],
@@ -356,13 +449,11 @@ export function reserveEndTurnAskPeer({
     };
   }
 
-  let reserved;
-  try {
-    reserved = store.reserveRuns({
-      caseId: caseRecord.id,
-      segment: run.segment,
-      expectedCaseState: 'running',
-      expectedSegment: run.segment,
+  return {
+    ok: true,
+    cost,
+    reviewerFloor,
+    reserve: {
       triggerPost: {
         kind: 'ask',
         fromMember: run.memberId,
@@ -380,26 +471,15 @@ export function reserveEndTurnAskPeer({
           returnPurpose: run.purpose,
           returnWorkspaceId: run.workspaceId ?? null,
           returnPhase: run.input?.phase ?? null,
+          turnContext: originTurnContext,
+          ...(run.input?.gatherPostId ? { returnGatherPostId: run.input.gatherPostId } : {}),
+          ...(run.input?.deliveryPostId ? { returnDeliveryPostId: run.input.deliveryPostId } : {}),
+          ...salonMeta,
         },
       },
       runs: runSpecs,
-      instanceId,
       returnHoldCount: cost.returnHold,
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      code: err?.details?.reason || err?.code || 'reserve_failed',
-      reason: err?.message || '预留 ask_peer 子运行失败。',
-    };
-  }
-
-  return {
-    ok: true,
-    askPost: reserved.triggerPost,
-    runs: reserved.runs,
-    remainingRuns: reserved.remainingRuns,
-    returnHolds: reserved.returnHolds,
+    },
   };
 }
 
@@ -416,19 +496,61 @@ export async function reserveEndTurnHandover({
   evaluation,
   instanceId,
   isStopping = null,
+  triggerPost = null,
 }) {
   const action = evaluation.action;
   const targetId = action.to;
+  if (Array.isArray(caseRecord?.unresolvedRunIds) && caseRecord.unresolvedRunIds.length > 0) {
+    return {
+      ok: false,
+      code: 'unresolved_runs',
+      reason: '存在未释放的 unknown 运行占位，拒绝交棒重派；请先执行 release。',
+    };
+  }
+
   const targetMember = findCaseMember(caseRecord, targetId);
   if (!targetMember) {
     return { ok: false, code: 'member_not_found', reason: `交棒目标不在名册中：${targetId}` };
   }
 
-  if (caseRecord.remainingRuns < 1) {
+  // 交棒严格受源 Run 实际写权限约束：只读 Run 严禁通过 handover 将目标升格为写 Run
+  const sourceIsReadOnly = run.access === 'read';
+  const targetAccess = sourceIsReadOnly ? 'read' : targetMember.access;
+  const targetPurpose =
+    sourceIsReadOnly && targetMember.purpose === 'implement'
+      ? 'research'
+      : targetMember.purpose;
+  const effectiveTargetMember = { ...targetMember, access: targetAccess, purpose: targetPurpose };
+
+  const preOriginTurnContext = resolveOriginTurnContext(caseRecord, run, triggerPost);
+  if (
+    caseRecord.template === 'review_loop' &&
+    !sourceIsReadOnly &&
+    (preOriginTurnContext.stage === 'implement' || preOriginTurnContext.stage === 'rework' || run.access === 'write')
+  ) {
+    const plan = compileCasePlan(caseRecord, { strict: false });
+    const isAllowedProducer =
+      plan.kind === 'review_loop' &&
+      Array.isArray(plan.producers) &&
+      plan.producers.some((m) => m.id === targetId);
+    if (!isAllowedProducer || targetMember.access !== 'write') {
+      return {
+        ok: false,
+        code: 'handover_target_not_writable',
+        reason: `review_loop 生产期仅允许向可写生产者交棒，拒绝交棒给只读或非生产者成员：${targetId}`,
+      };
+    }
+  }
+
+  const reviewerFloor = computeReviewBudgetFloor(caseRecord, run);
+  const requiredBudget = 1 + reviewerFloor;
+  if (caseRecord.remainingRuns < requiredBudget) {
     return {
       ok: false,
       code: 'budget_exhausted',
-      reason: `handover 需要 1 次预算，当前剩余 ${caseRecord.remainingRuns}。`,
+      reason: reviewerFloor > 0
+        ? `handover 需要 1 次预算且须保留 ${reviewerFloor} 次复审底线（共需 ${requiredBudget}，当前剩余 ${caseRecord.remainingRuns}）。`
+        : `handover 需要 1 次预算，当前剩余 ${caseRecord.remainingRuns}。`,
     };
   }
 
@@ -443,7 +565,7 @@ export async function reserveEndTurnHandover({
   }
 
   const freshWsOwner = (caseRecord.workspaces || []).find((ws) => ws.writerRunId !== null);
-  if (targetMember.access === 'write' && freshWsOwner) {
+  if (targetAccess === 'write' && freshWsOwner) {
     return {
       ok: false,
       code: 'workspace_busy',
@@ -451,26 +573,28 @@ export async function reserveEndTurnHandover({
     };
   }
 
-  let adapter = targetMember.adapter;
+  let adapter = effectiveTargetMember.adapter;
   let executionSnapshot;
   let workspaceInfo = null;
   try {
-    adapter = dispatcher ? dispatcher.resolveAdapterForMember(targetMember) : targetMember.adapter;
-    executionSnapshot = dispatcher?.buildSnapshotForMember(targetMember, adapter) ?? undefined;
+    adapter = dispatcher ? dispatcher.resolveAdapterForMember(effectiveTargetMember) : effectiveTargetMember.adapter;
+    executionSnapshot = dispatcher?.buildSnapshotForMember(effectiveTargetMember, adapter) ?? undefined;
     if (dispatcher) {
       await dispatcher.checkDriverForMember({
-        member: targetMember,
+        member: effectiveTargetMember,
         request: {
           supportsWorktree:
-            targetMember.access === 'write' && caseRecord.config?.workspace?.mode === 'worktree',
+            targetAccess === 'write' && caseRecord.config?.workspace?.mode === 'worktree',
         },
       });
-      workspaceInfo = await dispatcher.prepareWorkspaceBeforeReserve({
-        caseRecord,
-        member: targetMember,
-        requireExisting: true,
-        expectedSegment: run.segment,
-      });
+      if (targetAccess === 'write') {
+        workspaceInfo = await dispatcher.prepareWorkspaceBeforeReserve({
+          caseRecord,
+          member: effectiveTargetMember,
+          requireExisting: true,
+          expectedSegment: run.segment,
+        });
+      }
     }
   } catch (err) {
     return {
@@ -480,7 +604,7 @@ export async function reserveEndTurnHandover({
     };
   }
 
-  // P1-9：异步探测/重挂返回后、交棒帖落账与目标 Run 预留前再次核验父 Run 停止标记与 Case 状态
+  // P1-9：异步探测/重挂返回后、交棒帖落账与目标 Run 预留前再次核验父 Run 停止标记、Case 状态与未释放 unknown 占位
   if (typeof isStopping === 'function' && isStopping(run.id)) {
     return {
       ok: false,
@@ -495,6 +619,35 @@ export async function reserveEndTurnHandover({
       code: 'stale_control',
       reason: '交棒准备期间委托状态或段号已变化，已取消交棒。',
     };
+  }
+  if (Array.isArray(latestCase.unresolvedRunIds) && latestCase.unresolvedRunIds.length > 0) {
+    return {
+      ok: false,
+      code: 'unresolved_runs',
+      reason: '交棒准备期间出现未释放的 unknown 运行占位，已取消交棒；请先执行 release。',
+    };
+  }
+
+  const originTurnContext = resolveOriginTurnContext(latestCase, run, triggerPost);
+  const handoverTurnContext = inheritTurnContext(originTurnContext, {
+    via: 'handover',
+    originRunId: run.id,
+  });
+  let salonMeta = {};
+  if (originTurnContext.stage === 'salon_turn') {
+    salonMeta = readSalonCarryMeta(run, triggerPost);
+    const salonPlan = compileCasePlan(latestCase, { strict: false });
+    if (salonPlan.kind === 'salon') {
+      const targetSeatIdx = salonPlan.participants.findIndex((m) => m.id === targetId);
+      if (targetSeatIdx >= 0) {
+        // 交棒给正式参与席时按目标席位重算 seatIndex，避免重复发言
+        salonMeta.seatIndex = targetSeatIdx;
+      } else if (salonMeta.seatIndex === undefined) {
+        // 交棒给侧翼 advisor 时保留原席位游标，避免错位跳回 0 席
+        const originSeatIdx = salonPlan.participants.findIndex((m) => m.id === run.memberId);
+        if (originSeatIdx >= 0) salonMeta.seatIndex = originSeatIdx;
+      }
+    }
   }
 
   let reserved;
@@ -516,21 +669,27 @@ export async function reserveEndTurnHandover({
           refs: action.refs ?? [],
           peerDepth: (evaluation.currentDepth ?? 0) + 1,
           fromMember: run.memberId,
+          turnContext: handoverTurnContext,
+          ...salonMeta,
         },
       },
       runs: [{
         memberId: targetId,
-        purpose: targetMember.purpose,
-        access: targetMember.access,
+        purpose: targetPurpose,
+        access: targetAccess,
         adapter,
-        workspaceId: workspaceInfo?.workspaceId ?? null,
+        workspaceId: targetAccess === 'write' ? (workspaceInfo?.workspaceId ?? null) : null,
         executionSnapshot,
         input: {
           phase: 'handover',
+          turnContext: handoverTurnContext,
+          ...(run.input?.gatherPostId ? { gatherPostId: run.input.gatherPostId } : {}),
+          ...(run.input?.deliveryPostId ? { deliveryPostId: run.input.deliveryPostId } : {}),
           nextStep: action.nextStep,
           refs: action.refs ?? [],
           peerDepth: (evaluation.currentDepth ?? 0) + 1,
           fromMember: run.memberId,
+          ...salonMeta,
         },
       }],
       instanceId,
@@ -878,6 +1037,17 @@ export function createPeerAskCoordinator({
           },
         };
       }
+      if (Array.isArray(caseRecord.unresolvedRunIds) && caseRecord.unresolvedRunIds.length > 0) {
+        return {
+          ok: false,
+          error: {
+            code: ERROR_CODES.STALE_CONTROL,
+            reason: 'unresolved_runs',
+            unresolvedRunIds: [...caseRecord.unresolvedRunIds],
+            message: '存在未释放的 unknown 运行占位，拒绝轮内 ask_peer；请先执行 release。',
+          },
+        };
+      }
 
       const parentMember = findCaseMember(caseRecord, parentRun.memberId);
       if (!parentMember) {
@@ -1028,6 +1198,17 @@ export function createPeerAskCoordinator({
           },
         };
       }
+      if (Array.isArray(freshCase.unresolvedRunIds) && freshCase.unresolvedRunIds.length > 0) {
+        return {
+          ok: false,
+          error: {
+            code: ERROR_CODES.STALE_CONTROL,
+            reason: 'unresolved_runs',
+            unresolvedRunIds: [...freshCase.unresolvedRunIds],
+            message: '存在未释放的 unknown 运行占位，取消轮内 ask_peer；请先执行 release。',
+          },
+        };
+      }
       const freshBusy = isMemberBusyInCase(freshCase, toMemberId);
       if (freshBusy) {
         return {
@@ -1040,7 +1221,25 @@ export function createPeerAskCoordinator({
           },
         };
       }
+      const reviewerFloor = computeReviewBudgetFloor(freshCase, freshParent);
+      if (reviewerFloor > 0 && freshCase.remainingRuns < 1 + reviewerFloor) {
+        return {
+          ok: false,
+          error: {
+            code: 'BUDGET_EXHAUSTED',
+            reason: 'budget_exhausted',
+            reservedForReview: reviewerFloor,
+            remainingRuns: freshCase.remainingRuns,
+            message: `轮内 ask_peer 需预留 1 次且须保留 ${reviewerFloor} 次复审底线（共需 ${1 + reviewerFloor}，当前剩余 ${freshCase.remainingRuns}）。`,
+          },
+        };
+      }
       // 轮内 ask 帖设 sourceRunId = null（记录 payload.parentRunId），单事务原子落账；成功后才推进内存 inlineSeq
+      const parentTurnContext = resolveOriginTurnContext(freshCase, freshParent, parentTrigger);
+      const inlineReplyTurnContext = inheritTurnContext(parentTurnContext, {
+        via: 'ask_reply',
+        originRunId: freshParent.id,
+      });
       const inlineSeq = (inlineSeqByRunId.get(parentRunId) || 0) + 1;
       const adapter = targetCap.driverId;
       let reserved;
@@ -1061,6 +1260,7 @@ export function createPeerAskCoordinator({
               inline: true,
               inlineSeq,
               parentRunId: freshParent.id,
+              turnContext: parentTurnContext,
               question,
               refs,
               peerDepth: parentDepth + 1,
@@ -1074,6 +1274,7 @@ export function createPeerAskCoordinator({
             executionSnapshot: dispatcher.buildSnapshotForMember(targetMember, adapter),
             input: {
               phase: 'ask_reply',
+              turnContext: inlineReplyTurnContext,
               inline: true,
               parentRunId: freshParent.id,
               question,

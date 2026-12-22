@@ -27,14 +27,16 @@ import {
   formatCaseReasonLabel,
   formatCaseTemplateLabel,
   formatClock,
+  formatSuggestedActionLabel,
   formatSummaryTime,
   getCaseDomIds,
-  isCaseSettledWaitingReason,
+  hasStructuredCaseExit,
   isPostBlindHidden,
   isRunBlindHidden,
   normalizeNonEmptyString,
+  resolveCaseExitInfo,
 } from './primitives.mjs';
-import { getCaseId, getRunId } from './state-store.mjs';
+import { getCaseId, getRunId, pickAuthoritativeCase } from './state-store.mjs';
 
 const BLIND_PROGRESS_FALLBACK = '盲审进行中（齐卷广播前已屏蔽内容）';
 
@@ -67,6 +69,8 @@ function extractPostBodyText(post) {
 }
 
 function findLingeringOccupancy(caseData, detailData) {
+  const { primary, secondary, allowFallback, listIsNewer } = pickAuthoritativeCase(caseData, detailData);
+
   const workspaces = Array.isArray(detailData?.workspaces)
     ? detailData.workspaces
     : (Array.isArray(caseData?.workspaces) ? caseData.workspaces : []);
@@ -80,19 +84,56 @@ function findLingeringOccupancy(caseData, detailData) {
     if (rid) runById.set(rid, r);
   }
 
-  const lingeringRuns = runs.filter((r) => r?.status === 'unknown' && (r.releasedAt === null || r.releasedAt === undefined));
+  // 经单一权威选择器采信最新版本来源的 unresolvedRunIds，绝不把更旧版本已 release 的占位重新并回
+  const readUnresolved = (item) =>
+    Array.isArray(item?.unresolvedRunIds)
+      ? item.unresolvedRunIds
+      : (Array.isArray(item?.exit?.unresolvedRunIds) ? item.exit.unresolvedRunIds : null);
+  const authoritativeUnresolved = readUnresolved(primary) ?? (allowFallback ? readUnresolved(secondary) : null);
+
+  const authoritativeSet = Array.isArray(authoritativeUnresolved)
+    ? new Set(authoritativeUnresolved.map((id) => normalizeNonEmptyString(id)).filter(Boolean))
+    : null;
+
+  const rawUnknownRuns = runs.filter(
+    (r) => r?.status === 'unknown' && (r.releasedAt === null || r.releasedAt === undefined),
+  );
+  // 若列表行版本更新且显式提供了最新 unresolvedRunIds（如刚执行 release），以新版本为准过滤陈旧详情里的 unknown
+  const lingeringRuns =
+    listIsNewer && authoritativeSet !== null
+      ? rawUnknownRuns.filter((r) => authoritativeSet.has(getRunId(r)))
+      : rawUnknownRuns;
+
+  const seenLingeringIds = new Set(lingeringRuns.map((r) => getRunId(r)).filter(Boolean));
+  const extraUnresolvedIds = [];
+  if (authoritativeSet !== null) {
+    for (const id of authoritativeSet) {
+      if (!seenLingeringIds.has(id)) {
+        seenLingeringIds.add(id);
+        extraUnresolvedIds.push(id);
+      }
+    }
+  }
+
   const occupiedWorkspaces = [];
   for (const ws of workspaces) {
     if (!ws || !ws.writerRunId) continue;
     const writer = runById.get(ws.writerRunId) ?? null;
+    if (listIsNewer && authoritativeSet !== null && writer?.status === 'unknown' && !authoritativeSet.has(ws.writerRunId)) {
+      occupiedWorkspaces.push({ ws, writer, lingering: false });
+      continue;
+    }
     if (!writer || writer.status === 'unknown' || writer.status === 'blocked' || writer.status === 'failed' || writer.status === 'cancelled') {
       occupiedWorkspaces.push({ ws, writer, lingering: true });
     } else {
       occupiedWorkspaces.push({ ws, writer, lingering: false });
     }
   }
-  const hasLingering = lingeringRuns.length > 0 || occupiedWorkspaces.some((item) => item.lingering);
-  return { lingeringRuns, occupiedWorkspaces, hasLingering };
+  const hasLingering =
+    lingeringRuns.length > 0 ||
+    extraUnresolvedIds.length > 0 ||
+    occupiedWorkspaces.some((item) => item.lingering);
+  return { lingeringRuns, extraUnresolvedIds, occupiedWorkspaces, hasLingering };
 }
 
 function formatPermissionsLabel(perm) {
@@ -175,9 +216,18 @@ export function createCaseCardRenderer({ doc, state, actions }) {
     const isWaiting = caseItem.state === 'waiting';
     const isClosed = caseItem.state === 'closed';
     const tpl = caseItem.template || 'single';
+    const exitInfo = isWaiting
+      ? resolveCaseExitInfo(caseItem)
+      : (isClosed && hasStructuredCaseExit(caseItem) ? resolveCaseExitInfo(caseItem) : null);
+    const exitClassMod = isWaiting && exitInfo ? ` ov-case-item--exit-${exitInfo.exitClass.replace(/_/g, '-')}` : '';
     rec.isActive = isActive;
     rec.article.setAttribute('data-case-template', tpl);
-    rec.article.className = `ov-run-item ov-case-item${isRunning ? ' ov-run-item--active' : (isWaiting ? ' ov-run-item--awaiting' : '')}${isClosed ? ' ov-run-item--muted' : ''}${isSelected ? ' ov-run-item--selected' : ''}`;
+    if (exitInfo) {
+      rec.article.setAttribute('data-exit-class', exitInfo.exitClass);
+    } else {
+      rec.article.removeAttribute?.('data-exit-class');
+    }
+    rec.article.className = `ov-run-item ov-case-item${isRunning ? ' ov-run-item--active' : (isWaiting ? ` ov-run-item--awaiting${exitClassMod}` : '')}${isClosed ? ' ov-run-item--muted' : ''}${isSelected ? ' ov-run-item--selected' : ''}`;
     rec.triggerBtn.setAttribute('aria-expanded', isSelected ? 'true' : 'false');
     const displayTitle = caseItem.title || formatCaseLabel(caseItem);
     rec.triggerBtn.textContent = displayTitle;
@@ -235,6 +285,13 @@ export function createCaseCardRenderer({ doc, state, actions }) {
       identityGroup.append(blindBadge);
     }
 
+    if (exitInfo) {
+      const exitBadge = el(doc, 'span', `ov-badge ov-exit-badge ${exitInfo.meta.badgeCls}`, exitInfo.meta.label);
+      exitBadge.setAttribute('data-testid', 'case-exit-badge');
+      exitBadge.setAttribute('data-exit-class', exitInfo.exitClass);
+      identityGroup.append(exitBadge);
+    }
+
     // 第 3 列：成员短摘要
     const metaSlot = el(doc, 'div', 'ov-slot-meta');
     const membersShort = formatCaseMembersShort(caseItem);
@@ -258,13 +315,18 @@ export function createCaseCardRenderer({ doc, state, actions }) {
     nodes.push(top);
     nodes.push(rec.triggerBtn);
 
-    if (isWaiting) {
-      const reasonText = formatCaseReasonLabel(caseItem.reason) || '等待人工决策';
-      const settled = isCaseSettledWaitingReason(caseItem.reason);
-      const waitEl = renderPreviewMarkdown(doc, settled ? reasonText : `暂停原因：${reasonText}`);
-      waitEl.className = 'ov-activity ov-md-preview';
-      waitEl.setAttribute('data-testid', 'case-waiting-summary');
-      nodes.push(waitEl);
+    if ((isWaiting || isClosed) && exitInfo) {
+      const baseText = exitInfo.meta.summaryPrefix
+        ? `${exitInfo.meta.summaryPrefix}${exitInfo.reasonLabel}`
+        : exitInfo.reasonLabel;
+      const unresolvedSuffix = exitInfo.unresolvedRunIds.length > 0
+        ? `（未停稳占位 ${exitInfo.unresolvedRunIds.length} 项）`
+        : '';
+      const summaryEl = renderPreviewMarkdown(doc, `${baseText}${unresolvedSuffix}`);
+      summaryEl.className = 'ov-activity ov-md-preview';
+      summaryEl.setAttribute('data-testid', isWaiting ? 'case-waiting-summary' : 'case-closed-summary');
+      summaryEl.setAttribute('data-exit-class', exitInfo.exitClass);
+      nodes.push(summaryEl);
     } else if (caseItem.reason && !isClosed) {
       const reasonText = formatCaseReasonLabel(caseItem.reason);
       if (reasonText) {
@@ -390,7 +452,7 @@ export function createCaseCardRenderer({ doc, state, actions }) {
     const endTs = effectiveState === 'waiting' || isEffRunning ? updatedMs : (closedMs ?? updatedMs);
     const endLabel =
       effectiveState === 'waiting'
-        ? (isCaseSettledWaitingReason(metaCase.reason ?? fallbackCase.reason) ? '收敛' : '暂停')
+        ? resolveCaseExitInfo(metaCase, fallbackCase).meta.timePrefix
         : isEffRunning || closedMs === null
           ? '更新'
           : '结案';
@@ -457,15 +519,19 @@ export function createCaseCardRenderer({ doc, state, actions }) {
 
   function buildCaseWaitingSection(headerCase, detailCase) {
     if (headerCase.state !== 'waiting') return null;
-    const sec = el(doc, 'div', 'ov-section ov-case-waiting');
+    const exitInfo = resolveCaseExitInfo(headerCase, detailCase);
+    const sec = el(doc, 'div', `ov-section ov-case-waiting ${exitInfo.meta.panelCls}`);
     sec.setAttribute('data-testid', 'case-waiting-panel');
+    sec.setAttribute('data-exit-class', exitInfo.exitClass);
     sec.setAttribute('data-anchor', 'waiting');
 
     const head = el(doc, 'div', 'ov-row');
-    const reasonCode = headerCase.reason || detailCase.reason || 'paused';
-    const settled = isCaseSettledWaitingReason(reasonCode);
-    head.append(el(doc, 'h4', 'ov-section-title', settled ? '阶段已收敛，等待主对话决策' : '暂停等待人工决策'));
-    const reasonBadge = el(doc, 'span', 'ov-badge ov-badge--warn', formatCaseReasonLabel(reasonCode) || reasonCode);
+    head.append(el(doc, 'h4', 'ov-section-title', exitInfo.meta.panelTitle));
+    const classBadge = el(doc, 'span', `ov-badge ov-exit-badge ${exitInfo.meta.badgeCls}`, exitInfo.meta.label);
+    classBadge.setAttribute('data-testid', 'case-waiting-exit-class');
+    classBadge.setAttribute('data-exit-class', exitInfo.exitClass);
+    head.append(classBadge);
+    const reasonBadge = el(doc, 'span', `ov-badge ${exitInfo.meta.badgeCls}`, exitInfo.reasonLabel);
     reasonBadge.setAttribute('data-testid', 'case-waiting-reason');
     head.append(reasonBadge);
     sec.append(head);
@@ -476,9 +542,31 @@ export function createCaseCardRenderer({ doc, state, actions }) {
       if (payload.action && typeof payload.action === 'object') return payload.action;
       return null;
     };
+    const blindActive =
+      headerCase.blindReviewPending === true ||
+      detailCase.blindReviewPending === true ||
+      headerCase.blockingBlind?.blocked === true ||
+      detailCase.blockingBlind?.blocked === true;
+    const blockingQ =
+      detailCase.blockingBlind?.solicitPostId ??
+      headerCase.blockingBlind?.solicitPostId ??
+      headerCase.currentQ ??
+      detailCase.currentQ ??
+      null;
+    const isMaskedAskHumanPost = (p) => {
+      if (isPostBlindHidden(p)) return true;
+      if (!blindActive) return false;
+      if (p?.kind === 'reply') {
+        if (blockingQ === null || p.refPostId === undefined || p.refPostId === null || p.refPostId === blockingQ) {
+          return true;
+        }
+        if (p?.payload?.independentReview === true) return true;
+      }
+      return false;
+    };
     const posts = Array.isArray(detailCase.posts) ? detailCase.posts : [];
     const lastAskHuman = [...posts].reverse().find(
-      (p) => !isPostBlindHidden(p) && readPostActionObj(p)?.action === 'ask_human',
+      (p) => !isMaskedAskHumanPost(p) && readPostActionObj(p)?.action === 'ask_human',
     );
     const askQuestion = normalizeNonEmptyString(readPostActionObj(lastAskHuman)?.question);
     if (askQuestion) {
@@ -488,11 +576,34 @@ export function createCaseCardRenderer({ doc, state, actions }) {
       sec.append(qEl);
     }
 
+    if (exitInfo.unresolvedRunIds.length > 0) {
+      const unresolvedEl = el(
+        doc,
+        'div',
+        'ov-exit-unresolved',
+        `未停稳占位（请先在主对话执行 release 后再恢复）：${exitInfo.unresolvedRunIds.join('、')}`,
+      );
+      unresolvedEl.setAttribute('data-testid', 'case-waiting-unresolved');
+      sec.append(unresolvedEl);
+    }
+
+    if (exitInfo.suggestedActions.length > 0) {
+      const actionsRow = el(doc, 'div', 'ov-exit-actions');
+      actionsRow.setAttribute('data-testid', 'case-waiting-suggested-actions');
+      actionsRow.append(el(doc, 'span', 'ov-ts', '建议动作：'));
+      for (const act of exitInfo.suggestedActions) {
+        const badge = el(doc, 'span', 'ov-badge ov-exit-action-badge', formatSuggestedActionLabel(act));
+        badge.setAttribute('data-suggested-action', act);
+        actionsRow.append(badge);
+      }
+      sec.append(actionsRow);
+    }
+
     const hint = el(
       doc,
       'p',
       'ov-calm-hint',
-      '请在主对话通知协调者继续（continue）、评审（review）、原树返工（rework）、公开（publish）或结案（close）。',
+      '请在主对话通知协调者继续（continue）、评审（review）、原树返工（rework）、公开（publish）、释放占位（release）或结案（close）。',
     );
     hint.setAttribute('data-testid', 'case-waiting-hint');
     sec.append(hint);
@@ -525,6 +636,15 @@ export function createCaseCardRenderer({ doc, state, actions }) {
         'li',
         'ov-locator',
         `运行 ${rid}（${r.memberId || r.adapter}）处于 unknown 未释放态${r.reason ? ` · ${r.reason}` : ''}`,
+      );
+      ul.append(li);
+    }
+    for (const rid of occupancy.extraUnresolvedIds || []) {
+      const li = el(
+        doc,
+        'li',
+        'ov-locator',
+        `运行 ${rid} 处于未停稳占位态（需确认停稳后显式 release）`,
       );
       ul.append(li);
     }
@@ -867,8 +987,19 @@ export function createCaseCardRenderer({ doc, state, actions }) {
     if (Number.isSafeInteger(headerCase.remainingRuns)) {
       badges.push(el(doc, 'span', 'ov-badge', `额度 ${headerCase.remainingRuns}`));
     }
-    if (headerCase.blindReviewPending === true || effectiveCase.blindReviewPending === true) {
+    const headerBlindPending =
+      headerCase.blindReviewPending !== undefined
+        ? headerCase.blindReviewPending === true
+        : effectiveCase.blindReviewPending === true;
+    if (headerBlindPending) {
       badges.push(el(doc, 'span', 'ov-badge ov-badge--warn', '盲审中'));
+    }
+    if (headerCase.state === 'closed' && hasStructuredCaseExit(headerCase)) {
+      const closedExit = resolveCaseExitInfo(headerCase, effectiveCase);
+      const closedExitBadge = el(doc, 'span', `ov-badge ov-exit-badge ${closedExit.meta.badgeCls}`, closedExit.meta.label);
+      closedExitBadge.setAttribute('data-testid', 'case-detail-exit-badge');
+      closedExitBadge.setAttribute('data-exit-class', closedExit.exitClass);
+      badges.push(closedExitBadge);
     }
 
     children.push(

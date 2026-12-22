@@ -10,10 +10,23 @@ const SQL_BLOCKING_POSTS = `SELECT id, kind, ref_post_id, from_member, to_member
      FROM posts
      WHERE case_id = ? AND kind IN ('solicit','broadcast','reply')`;
 const SQL_BLOCKING_RUNS = 'SELECT id, trigger_post_id, status FROM runs WHERE case_id = ?';
-const SQL_BLIND_POSTS_SINGLE = `SELECT id, kind, ref_post_id, source_run_id, payload_json
+const SQL_BLIND_POSTS_SINGLE = `SELECT id, kind, ref_post_id, source_run_id, from_member, to_members_json, payload_json
      FROM posts
      WHERE case_id = ? AND kind IN ('solicit','broadcast','reply','ask','handover')`;
-const SQL_BLIND_RUNS_SINGLE = 'SELECT id, trigger_post_id FROM runs WHERE case_id = ?';
+const SQL_BLIND_RUNS_SINGLE = 'SELECT id, trigger_post_id, status, released_at FROM runs WHERE case_id = ?';
+const SQL_UNPUBLISHED_BLIND_SOLICITS = `SELECT q.id, q.kind, q.ref_post_id, q.source_run_id, q.from_member, q.to_members_json, q.payload_json
+     FROM posts q
+     WHERE q.case_id = ?
+       AND q.kind = 'solicit'
+       AND json_type(q.payload_json, '$.independentReview') = 'true'
+       AND json_extract(q.payload_json, '$.independentReview') = 1
+       AND NOT EXISTS (
+         SELECT 1 FROM posts b
+         WHERE b.kind = 'broadcast'
+           AND b.ref_post_id = q.id
+           AND b.case_id = q.case_id
+       )
+     ORDER BY q.id ASC`;
 
 function getCachedStatement(db, key, sql) {
   let cache = stmtCacheByDb.get(db);
@@ -37,6 +50,7 @@ export function initVisibilityStatements(db) {
   getCachedStatement(db, 'blocking_runs', SQL_BLOCKING_RUNS);
   getCachedStatement(db, 'blind_posts_single', SQL_BLIND_POSTS_SINGLE);
   getCachedStatement(db, 'blind_runs_single', SQL_BLIND_RUNS_SINGLE);
+  getCachedStatement(db, 'unpublished_blind_solicits', SQL_UNPUBLISHED_BLIND_SOLICITS);
 }
 
 export const BLIND_REVIEW_PENDING_REASON = 'blind_review_pending';
@@ -240,6 +254,7 @@ export function findBlockingBlindSolicit(posts = [], runs = []) {
     }
   }
 
+  let lastFailedSolicitId = null;
   for (const q of blindSolicits) {
     const qId = q.id;
     if (qId === null || publishedSolicitIds.has(qId)) continue;
@@ -256,13 +271,60 @@ export function findBlockingBlindSolicit(posts = [], runs = []) {
       }
     }
     if (inFlightCount > 0) {
-      return { blocked: true, pendingSolicitId: qId, state: 'in_flight', inFlightCount };
+      return { blocked: true, solicitPostId: qId, pendingSolicitId: qId, state: 'in_flight', inFlightCount };
     }
     if (required.length > 0 && missing.length === 0) {
-      return { blocked: true, pendingSolicitId: qId, state: 'ready_to_publish', inFlightCount: 0 };
+      return { blocked: true, solicitPostId: qId, pendingSolicitId: qId, state: 'ready_to_publish', inFlightCount: 0 };
+    }
+    lastFailedSolicitId = qId;
+  }
+  if (lastFailedSolicitId !== null) {
+    return {
+      blocked: false,
+      solicitPostId: lastFailedSolicitId,
+      pendingSolicitId: lastFailedSolicitId,
+      state: 'failed_incomplete',
+      inFlightCount: 0,
+    };
+  }
+  return { blocked: false, solicitPostId: null, pendingSolicitId: null, state: null, inFlightCount: 0 };
+}
+
+function summarizeRunRuntime(runs = []) {
+  let activeRunCount = 0;
+  const unresolvedRunIds = [];
+  for (const run of runs) {
+    if (!run) continue;
+    if (ACTIVE_RUN_STATUS_SET.has(run.status)) activeRunCount += 1;
+    if (
+      run.status === 'unknown' &&
+      (run.released_at === null || run.released_at === undefined) &&
+      typeof run.id === 'string' &&
+      run.id
+    ) {
+      unresolvedRunIds.push(run.id);
     }
   }
-  return { blocked: false, pendingSolicitId: null, state: null, inFlightCount: 0 };
+  return { activeRunCount, unresolvedRunIds };
+}
+
+/**
+ * 同步构建单个 Case 的完整可见性与阻断态快照（永久封存上下文 + 实时 blockingBlind + 活跃数/未释放 unknown）。
+ */
+export function buildCaseVisibilitySnapshot(posts = [], runs = []) {
+  const blindCtx = buildBlindVisibilityContext(posts, runs);
+  const rawBlocking = findBlockingBlindSolicit(posts, runs);
+  const { activeRunCount, unresolvedRunIds } = summarizeRunRuntime(runs);
+  return {
+    blindCtx,
+    blockingBlind: {
+      blocked: rawBlocking.blocked,
+      state: rawBlocking.state,
+      solicitPostId: rawBlocking.solicitPostId,
+    },
+    activeRunCount,
+    unresolvedRunIds,
+  };
 }
 
 /**
@@ -270,7 +332,7 @@ export function findBlockingBlindSolicit(posts = [], runs = []) {
  */
 export function loadBlockingBlindSolicit(db, caseId) {
   if (!db || !caseId) {
-    return { blocked: false, pendingSolicitId: null, state: null, inFlightCount: 0 };
+    return { blocked: false, solicitPostId: null, pendingSolicitId: null, state: null, inFlightCount: 0 };
   }
   const posts = getCachedStatement(db, 'blocking_posts', SQL_BLOCKING_POSTS).all(caseId);
   const runs = getCachedStatement(db, 'blocking_runs', SQL_BLOCKING_RUNS).all(caseId);
@@ -278,21 +340,106 @@ export function loadBlockingBlindSolicit(db, caseId) {
 }
 
 /**
- * 从数据库读取某 Case 的盲审可见性上下文（轻量查询仅扫必要列，按连接缓存预编译语句）。
+ * 从数据库读取某 Case 的完整可见性与实时阻断快照（轻量查询仅扫必要列，按连接缓存预编译语句）。
  */
-export function loadBlindVisibilityContext(db, caseId) {
+export function loadCaseVisibilityContext(db, caseId) {
   if (!db || !caseId) {
-    return buildBlindVisibilityContext([], []);
+    return buildCaseVisibilitySnapshot([], []);
   }
   const posts = getCachedStatement(db, 'blind_posts_single', SQL_BLIND_POSTS_SINGLE).all(caseId);
   const runs = getCachedStatement(db, 'blind_runs_single', SQL_BLIND_RUNS_SINGLE).all(caseId);
-  return buildBlindVisibilityContext(posts, runs);
+  return buildCaseVisibilitySnapshot(posts, runs);
 }
 
 /**
- * 批量读取多个 Case 的盲审可见性上下文（按 100 条分块 + 连接级预编译缓存，消除分页读 N+1）。
+ * 从数据库读取某 Case 的盲审可见性上下文（轻量查询仅扫必要列，按连接缓存预编译语句）。
  */
-export function loadBlindVisibilityContextMap(db, caseIds) {
+export function loadBlindVisibilityContext(db, caseId) {
+  return loadCaseVisibilityContext(db, caseId).blindCtx;
+}
+
+/**
+ * 轻量读取单个 Case 状态轮询所需的盲审与阻断快照：
+ * - 复用调用方已查出的活跃/未释放 unknown runs，避免重复读取 runs 表；
+ * - 无未公开独立盲审 Q 时直接短路，零读取历史 reply/broadcast/ask/handover 与终态 runs；
+ * - 存在未公开盲审 Q 时仅查其关联 reply，仅当有非直属触发的在途/未释放 Run 时才补算传递闭包。
+ */
+export function loadCaseStatusVisibilityContext(db, caseId, runtimeRuns = []) {
+  const { activeRunCount, unresolvedRunIds } = summarizeRunRuntime(runtimeRuns);
+  if (!db || !caseId) {
+    return {
+      blindCtx: { hasActiveBlindReview: false, hiddenRunIds: new Set() },
+      blockingBlind: { blocked: false, state: null, solicitPostId: null },
+      activeRunCount,
+      unresolvedRunIds,
+    };
+  }
+  const unpublishedSolicits = getCachedStatement(
+    db,
+    'unpublished_blind_solicits',
+    SQL_UNPUBLISHED_BLIND_SOLICITS,
+  ).all(caseId);
+  if (unpublishedSolicits.length === 0) {
+    return {
+      blindCtx: { hasActiveBlindReview: false, hiddenRunIds: new Set() },
+      blockingBlind: { blocked: false, state: null, solicitPostId: null },
+      activeRunCount,
+      unresolvedRunIds,
+    };
+  }
+
+  const unpublishedIds = new Set();
+  const qIds = [];
+  for (const q of unpublishedSolicits) {
+    if (q.id !== null && q.id !== undefined) {
+      unpublishedIds.add(q.id);
+      qIds.push(q.id);
+    }
+  }
+  const replyRows = [];
+  for (let i = 0; i < qIds.length; i += BLIND_QUERY_CHUNK_SIZE) {
+    const chunk = qIds.slice(i, i + BLIND_QUERY_CHUNK_SIZE);
+    const n = chunk.length;
+    const placeholders = Array(n).fill('?').join(',');
+    const rows = getCachedStatement(
+      db,
+      `blind_replies_for_solicits:${n}`,
+      `SELECT 'reply' AS kind, ref_post_id, from_member
+       FROM posts
+       WHERE case_id = ? AND kind = 'reply' AND ref_post_id IN (${placeholders})`,
+    ).all(caseId, ...chunk);
+    for (const r of rows) replyRows.push(r);
+  }
+  const rawBlocking = findBlockingBlindSolicit(
+    [...unpublishedSolicits, ...replyRows],
+    runtimeRuns,
+  );
+
+  let hiddenRunIds;
+  if (runtimeRuns.length === 0) {
+    hiddenRunIds = new Set();
+  } else if (runtimeRuns.every((r) => r && r.trigger_post_id !== null && unpublishedIds.has(r.trigger_post_id))) {
+    hiddenRunIds = new Set(runtimeRuns.map((r) => r.id));
+  } else {
+    hiddenRunIds = loadBlindVisibilityContext(db, caseId).hiddenRunIds;
+  }
+
+  return {
+    blindCtx: { hasActiveBlindReview: true, hiddenRunIds },
+    blockingBlind: {
+      blocked: rawBlocking.blocked,
+      state: rawBlocking.state,
+      solicitPostId: rawBlocking.solicitPostId,
+    },
+    activeRunCount,
+    unresolvedRunIds,
+  };
+}
+
+/**
+ * 批量读取多个 Case 的完整可见性与实时阻断快照（按 100 条分块 + 连接级预编译缓存，消除分页读 N+1）。
+ */
+export function loadCaseVisibilityContextMap(db, caseIds) {
   const result = new Map();
   if (caseIds.length === 0) return result;
   const uniqueIds = [...new Set(caseIds)];
@@ -306,7 +453,7 @@ export function loadBlindVisibilityContextMap(db, caseIds) {
     const postRows = getCachedStatement(
       db,
       `blind_posts_batch:${n}`,
-      `SELECT case_id, id, kind, ref_post_id, source_run_id, payload_json
+      `SELECT case_id, id, kind, ref_post_id, source_run_id, from_member, to_members_json, payload_json
        FROM posts
        WHERE case_id IN (${placeholders}) AND kind IN ('solicit','broadcast','reply','ask','handover')`,
     ).all(...chunk);
@@ -321,7 +468,7 @@ export function loadBlindVisibilityContextMap(db, caseIds) {
     const runRows = getCachedStatement(
       db,
       `blind_runs_batch:${n}`,
-      `SELECT case_id, id, trigger_post_id
+      `SELECT case_id, id, trigger_post_id, status, released_at
        FROM runs
        WHERE case_id IN (${placeholders})`,
     ).all(...chunk);
@@ -338,8 +485,20 @@ export function loadBlindVisibilityContextMap(db, caseIds) {
   for (const caseId of uniqueIds) {
     result.set(
       caseId,
-      buildBlindVisibilityContext(postsByCase.get(caseId) ?? [], runsByCase.get(caseId) ?? []),
+      buildCaseVisibilitySnapshot(postsByCase.get(caseId) ?? [], runsByCase.get(caseId) ?? []),
     );
+  }
+  return result;
+}
+
+/**
+ * 批量读取多个 Case 的盲审可见性上下文（复用 loadCaseVisibilityContextMap）。
+ */
+export function loadBlindVisibilityContextMap(db, caseIds) {
+  const fullMap = loadCaseVisibilityContextMap(db, caseIds);
+  const result = new Map();
+  for (const [caseId, snap] of fullMap.entries()) {
+    result.set(caseId, snap.blindCtx);
   }
   return result;
 }

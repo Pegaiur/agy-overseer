@@ -8,7 +8,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { prepareCaseContext, resolveUnifiedContext, wrapSourceContextSections } from '../../src/adapters/source-context.mjs';
 import { createWorktreeManager, resolveGitExe } from '../../src/adapters/worktrees.mjs';
-import { assertBlindPendingHidden } from '../support/asserts.mjs';
+import { ERROR_CODES } from '../../src/shared/contract.mjs';
+import { assertBlindPendingHidden, rejectsContractError } from '../support/asserts.mjs';
 import { waitFor, withTempDir } from '../support/env.mjs';
 import { createFakeDriver } from '../support/fakes/driver.mjs';
 import { createGate } from '../support/gate.mjs';
@@ -39,7 +40,7 @@ function createTempGitRepo(t) {
   return repoDir;
 }
 
-test('review_loop 1v2 4次预算旧返工流程：I1(W) → V1(scope裁剪) → R1/R2 独立盲审（齐卷前屏蔽）→ I2 重挂原树 W → V2 @blind', async (t) => {
+test('review_loop 1v2 6次预算自主闭环：I1(W) → V1(scope裁剪) → R1/R2 独立盲审（齐卷前屏蔽）→ I2 重挂原树 W → V2 → R2 批准 @blind', async (t) => {
   const repoDir = createTempGitRepo(t);
   if (!repoDir) return;
   const wtBaseDir = withTempDir(t, 'ovsr-sys-wt-rl-');
@@ -53,6 +54,8 @@ test('review_loop 1v2 4次预算旧返工流程：I1(W) → V1(scope裁剪) → 
   let r1Prompt = '';
   let r2Prompt = '';
   let r1Settled = false;
+  let r1Calls = 0;
+  let r2Calls = 0;
 
   const h = createEngineHarness(t, {
     storeHarness,
@@ -80,19 +83,44 @@ test('review_loop 1v2 4次预算旧返工流程：I1(W) → V1(scope裁剪) → 
             assert.equal(fs.readFileSync(path.join(wtPath, 'src', 'uncommitted.mjs'), 'utf8'), 'export const keepMe = true;\n');
             fs.writeFileSync(path.join(wtPath, 'src', 'app.mjs'), 'export const v = 2;\n', 'utf8');
             await ctx.record({ type: 'bound', binding: { worktree: wtPath, baselineCommit: spec.workspaceAttach.baselineCommit } });
-            finish({ status: 'completed', reportText: '返工完成，交付 V2' });
+            finish({
+              status: 'completed',
+              reportText: '返工完成，交付 V2\n\n```ovsr-action\n{"action":"complete","outcome":"changed"}\n```',
+            });
             return;
           }
           if (spec.memberId === 'r1') {
-            r1Prompt = spec.rawPrompt;
-            finish({ status: 'completed', reportText: 'BLIND_R1_SECRET_FINDING: 需要修改 src/app.mjs 为 v = 2' });
-            r1Settled = true;
+            r1Calls += 1;
+            if (r1Calls === 1) {
+              r1Prompt = spec.rawPrompt;
+              finish({
+                status: 'completed',
+                reportText: 'BLIND_R1_SECRET_FINDING: 需要修改 src/app.mjs 为 v = 2\n\n```ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n```',
+              });
+              r1Settled = true;
+              return;
+            }
+            finish({
+              status: 'completed',
+              reportText: 'V2 复审通过\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
+            });
             return;
           }
           if (spec.memberId === 'r2') {
-            r2Prompt = spec.rawPrompt;
-            await r2Gate.hold();
-            finish({ status: 'completed', reportText: 'BLIND_R2_SECRET_FINDING: 建议同步检查边界条件，需要修改' });
+            r2Calls += 1;
+            if (r2Calls === 1) {
+              r2Prompt = spec.rawPrompt;
+              await r2Gate.hold();
+              finish({
+                status: 'completed',
+                reportText: 'BLIND_R2_SECRET_FINDING: 建议同步检查边界条件，需要修改\n\n```ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n```',
+              });
+              return;
+            }
+            finish({
+              status: 'completed',
+              reportText: 'V2 复审通过\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
+            });
             return;
           }
           finish({ status: 'completed', reportText: 'ok' });
@@ -112,7 +140,7 @@ test('review_loop 1v2 4次预算旧返工流程：I1(W) → V1(scope裁剪) → 
       brief: '实现并盲审 src/app.mjs 升级',
       projectPath: repoDir,
       workspace: { mode: 'worktree', scope: ['src'] },
-      maxRuns: 4,
+      maxRuns: 6,
       maxReworks: 1,
       members: [
         { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
@@ -164,7 +192,8 @@ test('review_loop 1v2 4次预算旧返工流程：I1(W) → V1(scope裁剪) → 
 
   const finalCase = h.store.getCase(caseId, { viewer: 'external' });
   assert.equal(finalCase.state, 'waiting');
-  assert.equal(finalCase.reason, 'rework_completed');
+  assert.equal(finalCase.reason, 'review_approved');
+  assert.equal(finalCase.segment, 1);
   assert.equal(finalCase.blindReviewPending, false);
   assert.ok(i2AttachSeen);
   assert.equal(i2AttachSeen.worktreePath.toLowerCase(), capturedW.toLowerCase());
@@ -183,7 +212,7 @@ test('review_loop 1v2 4次预算旧返工流程：I1(W) → V1(scope裁剪) → 
   assert.ok(r1ArtAfter.content.includes('BLIND_R1_SECRET_FINDING'));
 });
 
-test('review_loop 同工作树停稳交棒（旧兼容：role=reviewer 且 access=write）保留未提交接力文件', async (t) => {
+test('review_loop 同工作树双写者接力 + 盲审（author+write 交棒）保留未提交接力文件', async (t) => {
   const repoDir = createTempGitRepo(t);
   if (!repoDir) return;
   const wtBaseDir = withTempDir(t, 'ovsr-sys-wt-ho-');
@@ -217,7 +246,7 @@ test('review_loop 同工作树停稳交棒（旧兼容：role=reviewer 且 acces
             finish({ status: 'completed', reportText: 'm2 接棒完成。' });
             return;
           }
-          finish({ status: 'completed', reportText: '通过，无需修改。' });
+          finish({ status: 'completed', reportText: '通过，无需修改。\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```' });
         },
       }),
     ],
@@ -231,10 +260,11 @@ test('review_loop 同工作树停稳交棒（旧兼容：role=reviewer 且 acces
       brief: '同树交棒验证',
       projectPath: repoDir,
       workspace: { mode: 'worktree' },
-      maxRuns: 3,
+      maxRuns: 4,
       members: [
         { id: 'm1', role: 'author', profile: 'worker', purpose: 'implement', access: 'write', canHandover: ['m2'] },
-        { id: 'm2', role: 'reviewer', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'm2', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
       ],
     },
   });
@@ -246,6 +276,7 @@ test('review_loop 同工作树停稳交棒（旧兼容：role=reviewer 且 acces
   const m2HandoverRun = hoCase.runs.find((r) => r.memberId === 'm2' && r.input?.phase === 'handover');
   assert.ok(m2HandoverRun, '应落账 m2 handover Run');
   assert.equal(m2HandoverRun.status, 'completed', 'm2 接棒 Run 必须成功完成');
+  assert.equal(hoCase.reason, 'review_approved');
 });
 
 test('consult + reuse + rework：只读顾问转 writable_author_missing，写职责成员重挂原树产出 delivery', async (t) => {
@@ -300,16 +331,20 @@ test('consult + reuse + rework：只读顾问转 writable_author_missing，写�
   });
   await h.assertIdle();
   const cRoWait = h.store.getCase(cRoRes.receipt.caseId);
-  const cRoAfter = await h.resume({
-    requestId: 'req-p03-ro-resume',
-    caseId: cRoWait.id,
-    expectedRevision: cRoWait.revision,
-    next: 'rework',
-  });
-  await h.assertIdle();
-  assert.equal(cRoAfter.case.state, 'waiting');
-  assert.equal(cRoAfter.case.reason, 'writable_author_missing');
-  assert.equal(cRoAfter.case.runs.filter((r) => r.input?.phase === 'rework').length, 0);
+  await rejectsContractError(
+    () => h.resume({
+      requestId: 'req-p03-ro-resume',
+      caseId: cRoWait.id,
+      expectedRevision: cRoWait.revision,
+      next: 'rework',
+    }),
+    ERROR_CODES.INVALID_INPUT,
+  );
+  const cRoAfter = h.store.getCase(cRoWait.id);
+  assert.equal(cRoAfter.state, 'waiting');
+  assert.equal(cRoAfter.segment, cRoWait.segment, '跨阶段无写者拒收不得递增 segment');
+  assert.equal(cRoAfter.revision, cRoWait.revision, '跨阶段无写者拒收不得递增 revision');
+  assert.equal(cRoAfter.runs.filter((r) => r.input?.phase === 'rework').length, 0);
 
   const prepWr = await worktreeManager.prepareWorktree({ projectRoot: repoDir, cwd: repoDir, runId: 'wr-reuse-wt' });
   const wrWs = h.store.bindWorkspace({

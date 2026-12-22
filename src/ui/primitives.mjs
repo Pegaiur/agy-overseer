@@ -2,8 +2,8 @@
 import { z } from 'zod/v4';
 import {
   ACTIVE_RUN_STATUSES,
-  CASE_STATES,
-  CASE_TEMPLATES,
+  isExitClass,
+  isSuggestedAction,
 } from '../shared/primitives.mjs';
 import {
   WORKTREE_PROTECTION_REASONS,
@@ -11,13 +11,11 @@ import {
   WORKTREE_STATES,
 } from '../shared/worktree-retention.mjs';
 import { formatEffortDisplayLabel, formatModelDisplayName } from '../shared/workers.mjs';
-import { compareCaseVersion } from './state-store.mjs';
+import { compareCaseVersion, pickAuthoritativeCase } from './state-store.mjs';
 
 export { compareCaseVersion };
 
 export const ACTIVE_SET = new Set(ACTIVE_RUN_STATUSES);
-export const CASE_STATE_SET = new Set(CASE_STATES);
-export const CASE_TEMPLATE_SET = new Set(CASE_TEMPLATES);
 export const ACTIVE_CASE_SET = new Set(['running']);
 export const NON_TERMINAL_CASE_SET = new Set(['running', 'waiting']);
 
@@ -125,26 +123,133 @@ export const CASE_REASON_LABELS = Object.freeze({
   started: '已启动',
   paused: '已暂停，等待人工决策',
   stopped: '已收到停止指令，协作已冻结',
+  stopped_during_settlement: '结算期间收到停止指令，协作已中断',
+  stopped_during_handover: '交棒期间收到停止指令，协作已中断',
+  cancelled_before_send: '派发前已取消',
+  cancelled: '执行已取消',
+  run_cancelled: '子运行已取消',
+  rework_cancelled: '返工运行已取消',
+  implement_cancelled: '实施运行已取消',
   ask_human: '成员请求人工决策',
   budget_exhausted: '执行额度已用尽',
   driver_unavailable: '目标驱动不可用',
+  capability_unsupported: '驱动不满足请求能力',
+  driver_param_unsupported: '驱动不支持请求参数',
+  agy_snapshot_model_missing: '缺少合法 AGY 模型档位快照',
+  worker_preset_missing: 'Worker 预设缺失或已移除',
+  worker_disabled: '目标 Worker 已被禁用',
   workspace_busy: '工作现场仍被占用',
   workspace_unavailable: '工作现场不可用',
+  worktree_manager_missing: '未配置工作树管理器',
+  worktree_not_found: '目标工作树不存在',
+  session_key_busy: '会话排他键被活跃运行占用',
+  memory_key_busy: '记忆排他键被活跃运行占用',
+  hermes_memory_key_failed: '计算 Hermes 记忆排他键失败',
+  unresolved_runs: '存在未释放的 unknown 运行占位',
   author_missing: '缺少实施负责人成员',
+  writable_author_missing: '缺少可写实施成员',
+  reviewers_missing: '缺少只读评审成员',
+  producers_missing: '缺少产出成员',
+  role_conflict: '成员角色职责冲突',
+  member_not_found: '目标成员不在名册中',
+  target_member_missing: '目标成员缺失，待人工裁决',
+  return_member_missing: '返航目标成员缺失，待人工裁决',
+  return_hold_insufficient: '返航预留额度不足，待人工裁决',
+  delivery_missing: '缺少有效交付记录',
+  no_pending_solicit: '缺少待结清的征询或盲审请求',
+  replies_incomplete: '答卷尚未齐卷',
+  partial_failure: '部分答卷失败，待人工核实',
+  peer_ask_incomplete: '同伴求助未完整完成',
+  peer_ask_rejected: '同伴求助被拒，待人工裁决',
+  resume_plan_missing: '缺少合法恢复计划',
+  single_initial_run_missing: '单发初始运行记录缺失',
+  artifact_freeze_failed: '冻结交付产物失败',
+  sidecar_crashed_mid_transition: '推进途中服务重启，现场待核实',
   review_loop_limit: '已达返工上限，等待人工裁决',
   max_reworks_reached: '已达返工上限，待人工裁决',
+  max_rounds_reached: '已达研讨轮数上限，待人工裁决',
+  review_approved: '盲审全员通过，待确认结案',
+  review_unverified: '评审结论待核实，待人工裁决',
+  review_incomplete: '评审答卷不完整，待人工裁决',
+  rework_disputed: '返工提出异议，待人工裁决',
+  rework_no_change: '返工无有效变更，待人工裁决',
+  rework_outcome_missing: '返工未声明结论，待人工裁决',
+  rework_completed: '返工已完成（未声明结论），待人工裁决',
+  invalid_action: '成员动作块非法，待人工裁决',
+  action_parse_incomplete: '成员动作块解析不完整，待人工裁决',
+  duplicate_action: '成员返回重复动作块，待人工裁决',
+  no_gather_broadcast: '未完成齐卷广播，待人工裁决',
+  salon_converged: '研讨达成一致收敛，待确认结案',
   salon_completed: '研讨已收敛，待确认结案',
   consult_gathered: '各方意见已齐卷，待决策',
-  review_completed: '评审已完成，待决策',
+  consult_completed: '征询意见已齐卷，待决策',
+  single_completed: '单发任务已完成',
+  continue_completed: '本阶段已完成，待决策',
+  review_completed: '评审已完成（未附结构化通过证据），待人工核实',
   published: '已公开结果，待决策',
+  already_published: '已公开结果（重复发布已拦截），待决策',
   needs_human_input: '需要人工补充信息',
   blind_review_pending: '等待独立盲审齐卷',
   handle_lost: '原句柄丢失，遗留占用待核实',
+  run_failed: '子运行执行失败',
+  run_blocked: '子运行被阻断',
+  run_unknown: '子运行状态待核实',
+  rework_failed: '返工运行失败',
+  rework_blocked: '返工运行被阻断',
+  rework_unknown: '返工运行状态待核实',
+  implement_failed: '实施运行失败',
+  implement_blocked: '实施运行被阻断',
+  implement_unknown: '实施运行状态待核实',
+  legacy_waiting: '历史记录暂停，待人工决策',
   closed: '已结案',
   continue: '继续协作',
   review: '进入盲审',
   rework: '原树返工',
   publish: '发布收敛',
+});
+
+export const CASE_EXIT_CLASS_META = Object.freeze({
+  converged: {
+    label: '已收敛',
+    badgeCls: 'ov-badge--ok',
+    panelTitle: '阶段已收敛，等待主对话决策',
+    summaryPrefix: '',
+    timePrefix: '收敛',
+    panelCls: 'ov-case-waiting--converged',
+  },
+  needs_ruling: {
+    label: '待裁决',
+    badgeCls: 'ov-badge--warn',
+    panelTitle: '暂停等待人工决策',
+    summaryPrefix: '待裁决：',
+    timePrefix: '暂停',
+    panelCls: 'ov-case-waiting--needs-ruling',
+  },
+  fault: {
+    label: '异常阻断',
+    badgeCls: 'ov-badge--danger',
+    panelTitle: '异常阻断，等待人工核实',
+    summaryPrefix: '异常阻断：',
+    timePrefix: '阻断',
+    panelCls: 'ov-case-waiting--fault',
+  },
+  interrupted: {
+    label: '已中断',
+    badgeCls: 'ov-badge--neutral',
+    panelTitle: '协作已中断，等待人工决策',
+    summaryPrefix: '已中断：',
+    timePrefix: '中断',
+    panelCls: 'ov-case-waiting--interrupted',
+  },
+});
+
+export const SUGGESTED_ACTION_LABELS = Object.freeze({
+  close: '结案（close）',
+  resume: '继续恢复（resume）',
+  'resume:rework': '原树返工（rework）',
+  'resume:review': '重新盲审（review）',
+  'resume:publish': '公开答卷（publish）',
+  release: '释放占用（release）',
 });
 
 export const AUX_PANE_RESULT_SCHEMA = z.object({ isError: z.boolean().optional() }).passthrough();
@@ -237,15 +342,92 @@ export function formatCaseTemplateLabel(template) {
   return CASE_TEMPLATE_META[template]?.label ?? (typeof template === 'string' && template ? template : '委托');
 }
 
-const CASE_SETTLED_WAITING_REASONS = new Set([
-  'salon_completed',
-  'consult_gathered',
-  'review_completed',
-  'published',
-]);
+/**
+ * 按 4 类出点解析委托退出类别：
+ * - 优先信任结构化 exit.class；
+ * - 缺失时做旧记录保守回退：旧 review_completed 无证据时归入 needs_ruling（禁止当作 converged 追认通过）。
+ */
+export function hasStructuredCaseExit(record) {
+  return Boolean(record?.exit && isExitClass(record.exit.class));
+}
 
-export function isCaseSettledWaitingReason(reason) {
-  return typeof reason === 'string' && CASE_SETTLED_WAITING_REASONS.has(reason.trim());
+export function resolveCaseExitClass(record, fallbackRecord = null) {
+  const { primary, secondary, allowFallback } = pickAuthoritativeCase(fallbackRecord, record);
+  if (hasStructuredCaseExit(primary)) {
+    return primary.exit.class;
+  }
+  if (allowFallback && hasStructuredCaseExit(secondary)) {
+    return secondary.exit.class;
+  }
+  return 'needs_ruling';
+}
+
+/**
+ * 解析委托完整出点展示信息（含 4 类元信息、原因中文文案、建议动作与未停稳占位 ID）。
+ * 经 pickAuthoritativeCase 严禁从更旧版本或跨段记录合并陈旧 exit 或已释放的 unresolvedRunIds。
+ */
+export function resolveCaseExitInfo(record, fallbackRecord = null) {
+  const { primary, secondary, allowFallback } = pickAuthoritativeCase(fallbackRecord, record);
+  const structuredExit = hasStructuredCaseExit(primary)
+    ? primary.exit
+    : (allowFallback && hasStructuredCaseExit(secondary) ? secondary.exit : null);
+  const exitClass = structuredExit ? structuredExit.class : 'needs_ruling';
+  const meta = CASE_EXIT_CLASS_META[exitClass] ?? CASE_EXIT_CLASS_META.needs_ruling;
+  const reasonCode =
+    normalizeNonEmptyString(structuredExit?.reason) ||
+    normalizeNonEmptyString(primary?.reason) ||
+    (allowFallback ? normalizeNonEmptyString(secondary?.reason) : null) ||
+    'paused';
+  const reasonLabel = formatCaseReasonLabel(reasonCode) || reasonCode;
+
+  const suggestedActions = [];
+  const seenActions = new Set();
+  const rawActions = Array.isArray(structuredExit?.suggestedActions)
+    ? structuredExit.suggestedActions
+    : [];
+  for (const act of rawActions) {
+    if (isSuggestedAction(act) && !seenActions.has(act)) {
+      seenActions.add(act);
+      suggestedActions.push(act);
+      if (suggestedActions.length >= 3) break;
+    }
+  }
+
+  const readUnresolved = (item) =>
+    Array.isArray(item?.unresolvedRunIds)
+      ? item.unresolvedRunIds
+      : (Array.isArray(item?.exit?.unresolvedRunIds) ? item.exit.unresolvedRunIds : null);
+  const rawUnresolved = readUnresolved(primary) ?? (allowFallback ? readUnresolved(secondary) : null);
+  const unresolvedRunIds = [];
+  const seenRuns = new Set();
+  if (Array.isArray(rawUnresolved)) {
+    for (const id of rawUnresolved) {
+      const clean = normalizeNonEmptyString(id);
+      if (clean && !seenRuns.has(clean)) {
+        seenRuns.add(clean);
+        unresolvedRunIds.push(clean);
+      }
+    }
+  }
+
+  return {
+    exitClass,
+    meta,
+    reasonCode,
+    reasonLabel,
+    suggestedActions,
+    unresolvedRunIds,
+    fromStructuredExit: Boolean(structuredExit),
+  };
+}
+
+export function formatSuggestedActionLabel(action) {
+  if (typeof action !== 'string') return '';
+  return SUGGESTED_ACTION_LABELS[action] ?? action;
+}
+
+export function isCaseSettledWaitingReason(_reason, exit = null) {
+  return Boolean(exit && isExitClass(exit.class) && exit.class === 'converged');
 }
 
 export function formatCaseReasonLabel(reason) {
@@ -337,18 +519,6 @@ export function nodeContains(container, target) {
     if (nodeContains(child, target)) return true;
   }
   return false;
-}
-
-export function formatDuration(startMs, endMs) {
-  if (!Number.isFinite(startMs) || startMs <= 0) return '—';
-  const totalSec = Math.max(0, Math.floor(((endMs ?? Date.now()) - startMs) / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins >= 60) {
-    const hrs = Math.floor(mins / 60);
-    return `${hrs}:${String(mins % 60).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 /** 人类可读耗时：无效/<=0 返回 —；<60s -> s秒；1m..59m59s -> m分ss秒；>=1h -> h小时mm分。 */
@@ -458,7 +628,8 @@ export function formatSummaryTime(record, { kind = 'run', isLive = false, nowMs 
 
     if (isCase && status === 'waiting') {
       if (updatedMs !== null) {
-        timePrefix = isCaseSettledWaitingReason(record?.reason) ? '收敛' : '暂停';
+        const exitClass = resolveCaseExitClass(record);
+        timePrefix = CASE_EXIT_CLASS_META[exitClass]?.timePrefix ?? '暂停';
         timeRawTs = updatedMs;
       }
     } else if (endedMs !== null) {

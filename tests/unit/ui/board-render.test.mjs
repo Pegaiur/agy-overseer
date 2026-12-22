@@ -84,6 +84,12 @@ test('2. 委托三态四模板、额度、current_v/current_q、waiting 暂停�
     segment: 1,
     remainingRuns: 2,
     activeRunCount: 0,
+    exit: {
+      class: 'converged',
+      reason: 'salon_completed',
+      anchor: { stage: 'salon_turn' },
+      suggestedActions: ['close'],
+    },
   });
   const detailSalonDone = makeCaseDetail(cSalonDone, { runs: [], posts: [] });
   const cDraining = makeCase({

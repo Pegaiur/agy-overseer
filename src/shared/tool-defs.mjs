@@ -18,6 +18,7 @@ export function buildBaseToolDefs({
   caseWorkspaceModes,
   caseResumeNext,
   casePeerModes,
+  salonEndModes,
   caseMemberRoles,
   casePurposes,
   caseAccessLevels,
@@ -308,6 +309,17 @@ export function buildBaseToolDefs({
                 enum: [...casePeerModes],
                 description: '同伴直连模式：多成员模板（consult/review_loop/salon）默认 inline，single 默认 end_turn；驱动不支持 inlinePeer 时静默回落回合末 ovsr-action。',
               },
+              salonEnd: {
+                type: 'string',
+                enum: [...salonEndModes],
+                description: '仅适用于 template="salon"：圆桌结束模式（默认 unanimous 同一公开轮活跃参与席全体显式 complete 收敛，顾问不计票；explicit 显式指令结束）。',
+              },
+              maxRounds: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 32,
+                description: '仅适用于 template="salon"：最大讨论轮数（1..32）。',
+              },
               entryPaths: { type: 'array', items: REL_SCHEMA, minItems: 0, maxItems: 16 },
               sourceRunId: ID_SCHEMA,
               sourceMode: SOURCE_MODE_SCHEMA,
@@ -338,7 +350,11 @@ export function buildBaseToolDefs({
               caseId: ID_SCHEMA,
               expectedRevision: EXPECTED_REVISION_SCHEMA,
               message: { type: 'string', minLength: 1, maxLength: maxCaseMessageLen },
-              next: { type: 'string', enum: [...caseResumeNext], default: 'continue' },
+              next: {
+                type: 'string',
+                enum: [...caseResumeNext],
+                description: '可选恢复方向：省略时仅在存在唯一合法后继时自动解析；歧义出点须显式传入 continue / review / rework / publish。',
+              },
               extraRuns: { type: 'integer', minimum: 0, maximum: 32, default: 0 },
               targetMembers: {
                 type: 'array',

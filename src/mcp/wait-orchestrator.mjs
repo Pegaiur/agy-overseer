@@ -33,6 +33,35 @@ export { WAIT_TOO_LARGE_HINT, fitWaitResponseBudget, measureFullJsonRpcBytes };
 
 const FUTURE_SEGMENT_ERROR_REASON = '目标委托阶段尚未开始，禁止挂载未来阶段或升级为 pending。';
 
+function extractContractErrorInfo(err, fallbackReason) {
+  return {
+    errorCode:
+      typeof err?.code === 'string' && err.code.length > 0
+        ? err.code
+        : ERROR_CODES.SIDECAR_OFFLINE,
+    reason:
+      typeof err?.message === 'string' && err.message.length > 0
+        ? err.message
+        : fallbackReason,
+  };
+}
+
+function isAbortErrorForSignal(err, signal) {
+  return Boolean(signal?.aborted && err?.name === 'AbortError');
+}
+
+function canAttachCaseExit(info) {
+  return Boolean(
+    info &&
+    info.kind === 'case' &&
+    info.state !== 'pending' &&
+    info.state !== 'superseded' &&
+    info.state !== 'error' &&
+    info.caseState !== 'running' &&
+    isPlainObject(info.exit),
+  );
+}
+
 function makeErrorItem(entry, errorCode, reason) {
   return {
     ref: entry.ref,
@@ -54,6 +83,7 @@ function createEntryBase(fields) {
     lastState: fields.lastState ?? 'pending',
     permanent: Boolean(fields.permanent),
     futureSegmentError: false,
+    futureSegmentReason: fields.futureSegmentReason ?? null,
     entryLockFailed: Boolean(fields.entryLockFailed),
     initialReceiptError: Boolean(fields.initialReceiptError),
     entryErrorCode: fields.entryErrorCode ?? null,
@@ -126,16 +156,25 @@ function applyCheckResultToEntry(entry, info) {
   if (!info || info.transient || info.aborted || info.budgetExhausted) {
     return;
   }
+  if (entry.futureSegmentError) {
+    entry.lastState = 'error';
+    entry.permanent = true;
+    if (
+      !entry.futureSegmentReason &&
+      info.state === 'error' &&
+      info.errorCode === ERROR_CODES.INVALID_INPUT &&
+      typeof info.reason === 'string' &&
+      info.reason.length > 0
+    ) {
+      entry.futureSegmentReason = info.reason;
+    }
+    return;
+  }
   if (info.ok === false) {
     entry.lastState = 'error';
     entry.permanent = Boolean(info.permanent);
     entry.lastErrorCode = info.errorCode ?? ERROR_CODES.SIDECAR_OFFLINE;
     entry.lastErrorReason = info.reason ?? null;
-    return;
-  }
-  if (entry.futureSegmentError && info.state === 'pending') {
-    entry.lastState = 'error';
-    entry.permanent = true;
     return;
   }
   entry.lastState = info.state;
@@ -174,8 +213,10 @@ async function waitForEntriesLoop({
   let dirty = false;
   let tickTimer = null;
   let resolveDone;
-  const donePromise = new Promise((resolve) => {
+  let rejectDone;
+  const donePromise = new Promise((resolve, reject) => {
     resolveDone = resolve;
+    rejectDone = reject;
   });
 
   function clearTick() {
@@ -194,6 +235,13 @@ async function waitForEntriesLoop({
     resolveDone();
   }
 
+  function failLoop(err) {
+    if (done) return;
+    done = true;
+    clearTick();
+    rejectDone(err);
+  }
+
   function scheduleTick() {
     clearTick();
     if (done) return;
@@ -210,9 +258,7 @@ async function waitForEntriesLoop({
     tickTimer = setTimeout(() => {
       tickTimer = null;
       waitHub?.ensureWatcher?.();
-      void triggerCheck().catch(() => {
-        if (!done) scheduleTick();
-      });
+      void triggerCheck().catch(failLoop);
     }, delayMs);
     tickTimer.unref?.();
   }
@@ -252,6 +298,13 @@ async function waitForEntriesLoop({
           passCache,
         );
       } catch (err) {
+        if (isAbortErrorForSignal(err, signal)) {
+          finish('cancelled');
+          return;
+        }
+        if (!(err instanceof ContractError)) {
+          throw err;
+        }
         if (signal?.aborted) {
           finish('cancelled');
           return;
@@ -260,23 +313,10 @@ async function waitForEntriesLoop({
           finish('timeout');
           return;
         }
-        if (err instanceof ContractError) {
-          const errCode =
-            typeof err.code === 'string' && err.code.length > 0
-              ? err.code
-              : ERROR_CODES.SIDECAR_OFFLINE;
-          const errReason =
-            typeof err.message === 'string' && err.message.length > 0
-              ? err.message
-              : '查询目标状态失败。';
-          info = isUnlockedCaseEntry(entry)
-            ? markEntryLockFailed(entry, errCode, errReason)
-            : buildErrorResult(entry.origKind, errCode, errReason, true);
-        } else {
-          info = isUnlockedCaseEntry(entry)
-            ? markEntryLockFailed(entry, ERROR_CODES.SIDECAR_OFFLINE, '查询委托当前阶段失败。')
-            : { transient: true };
-        }
+        const { errorCode, reason } = extractContractErrorInfo(err, '查询目标状态失败。');
+        info = isUnlockedCaseEntry(entry)
+          ? markEntryLockFailed(entry, errorCode, reason)
+          : buildErrorResult(entry.origKind, errorCode, reason, true);
       }
 
       if (info.aborted || signal?.aborted) {
@@ -314,11 +354,11 @@ async function waitForEntriesLoop({
       checkInFlight = true;
       try {
         await runAuthoritativeCheck();
-      } catch {
-        if (signal?.aborted) {
+      } catch (err) {
+        if (isAbortErrorForSignal(err, signal)) {
           finish('cancelled');
-        } else if (remainingBudgetMs(waitDeadlineMs, nowMono()) <= 0) {
-          finish('timeout');
+        } else {
+          failLoop(err);
         }
       } finally {
         checkInFlight = false;
@@ -342,7 +382,7 @@ async function waitForEntriesLoop({
     ? waitHub.subscribe({
         getSignalIds: () => collectAllSignalIds(entries),
         onEvent: () => {
-          void triggerCheck().catch(() => {});
+          void triggerCheck().catch(failLoop);
         },
       })
     : null;
@@ -381,8 +421,20 @@ function makeAliasEntry(entry, canonicalKey, info) {
   };
 }
 
-function buildWaitItem(entry, info, futureSegmentError) {
+function buildWaitItem(entry, info, futureSegmentError, futureSegmentReason = null) {
+  const hasUnresolved = Array.isArray(info.unresolvedRunIds) && info.unresolvedRunIds.length > 0;
   if (futureSegmentError) {
+    const isCurrentFutureSegErr =
+      info.kind === 'case' &&
+      info.state === 'error' &&
+      info.errorCode === ERROR_CODES.INVALID_INPUT &&
+      typeof info.reason === 'string' &&
+      info.reason.length > 0;
+    const reason = isCurrentFutureSegErr
+      ? info.reason
+      : typeof futureSegmentReason === 'string' && futureSegmentReason.length > 0
+        ? futureSegmentReason
+        : FUTURE_SEGMENT_ERROR_REASON;
     return {
       ref: entry.ref,
       kind: 'case',
@@ -392,7 +444,8 @@ function buildWaitItem(entry, info, futureSegmentError) {
       ...(info.currentSegment !== undefined ? { currentSegment: info.currentSegment } : {}),
       waitId: `${info.caseId}.s${info.targetSegment}`,
       errorCode: ERROR_CODES.INVALID_INPUT,
-      reason: FUTURE_SEGMENT_ERROR_REASON,
+      reason,
+      ...(hasUnresolved ? { unresolvedRunIds: info.unresolvedRunIds } : {}),
     };
   }
 
@@ -406,8 +459,11 @@ function buildWaitItem(entry, info, futureSegmentError) {
       currentSegment: info.currentSegment,
       waitId: `${info.caseId}.s${info.targetSegment}`,
       ...(info.reason ? { reason: info.reason } : {}),
+      ...(hasUnresolved ? { unresolvedRunIds: info.unresolvedRunIds } : {}),
     };
   }
+
+  const canAttachExit = canAttachCaseExit(info);
 
   return {
     ref: entry.ref,
@@ -421,6 +477,8 @@ function buildWaitItem(entry, info, futureSegmentError) {
     ...(info.summary ? { summary: info.summary } : {}),
     ...(info.reason ? { reason: info.reason } : {}),
     ...(info.errorCode ? { errorCode: info.errorCode } : {}),
+    ...(canAttachExit ? { exit: info.exit } : {}),
+    ...(hasUnresolved ? { unresolvedRunIds: info.unresolvedRunIds } : {}),
   };
 }
 
@@ -487,6 +545,11 @@ function buildAuthoritativeSubmitReceipt(freshReceipt, verifiedInfo) {
     }
     if (Array.isArray(verifiedInfo.unresolvedRunIds)) {
       cleanReceipt.unresolvedRunIds = verifiedInfo.unresolvedRunIds;
+    }
+    if (canAttachCaseExit(verifiedInfo)) {
+      cleanReceipt.exit = verifiedInfo.exit;
+    } else {
+      delete cleanReceipt.exit;
     }
   }
 
@@ -577,28 +640,11 @@ async function performFinalRefreshAndBuild({
           requireCompleteReceipt: isSubmitWait,
         });
       } catch (err) {
+        if (isAbortErrorForSignal(err, signal)) return { suppressed: true };
+        if (!(err instanceof ContractError)) throw err;
         if (signal?.aborted) return { suppressed: true };
-        if (err instanceof ContractError) {
-          orderedSlots.push({
-            type: 'error',
-            entry,
-            errorCode:
-              typeof err.code === 'string' && err.code.length > 0
-                ? err.code
-                : ERROR_CODES.SIDECAR_OFFLINE,
-            reason:
-              typeof err.message === 'string' && err.message.length > 0
-                ? err.message
-                : '回查请求记录失败。',
-          });
-          continue;
-        }
-        orderedSlots.push({
-          type: 'error',
-          entry,
-          errorCode: ERROR_CODES.SIDECAR_OFFLINE,
-          reason: '回查请求记录时发生连接异常。',
-        });
+        const { errorCode, reason } = extractContractErrorInfo(err, '回查请求记录失败。');
+        orderedSlots.push({ type: 'error', entry, errorCode, reason });
         continue;
       }
       if (requestResolved.aborted || signal?.aborted) {
@@ -645,6 +691,7 @@ async function performFinalRefreshAndBuild({
         entries: [],
         requestEntries: [],
         futureSegmentError: false,
+        futureSegmentReason: null,
       };
       groups.set(canonicalKey, group);
       orderedSlots.push({ type: 'group', canonicalKey });
@@ -655,6 +702,13 @@ async function performFinalRefreshAndBuild({
     }
     if (entry.futureSegmentError) {
       group.futureSegmentError = true;
+      if (
+        !group.futureSegmentReason &&
+        typeof entry.futureSegmentReason === 'string' &&
+        entry.futureSegmentReason.length > 0
+      ) {
+        group.futureSegmentReason = entry.futureSegmentReason;
+      }
     }
   }
 
@@ -724,20 +778,11 @@ async function performFinalRefreshAndBuild({
               })
             : buildErrorResult(primary.origKind, ERROR_CODES.INVALID_INPUT, '无法解析等待目标标识。', true);
     } catch (err) {
+      if (isAbortErrorForSignal(err, signal)) return { suppressed: true };
+      if (!(err instanceof ContractError)) throw err;
       if (signal?.aborted) return { suppressed: true };
-      if (err instanceof ContractError) {
-        pushGroupError(
-          group,
-          typeof err.code === 'string' && err.code.length > 0
-            ? err.code
-            : ERROR_CODES.SIDECAR_OFFLINE,
-          typeof err.message === 'string' && err.message.length > 0
-            ? err.message
-            : '查询目标最终状态失败。',
-        );
-        continue;
-      }
-      pushGroupError(group, ERROR_CODES.SIDECAR_OFFLINE, '查询目标最终状态时发生连接异常。');
+      const { errorCode, reason } = extractContractErrorInfo(err, '查询目标最终状态失败。');
+      pushGroupError(group, errorCode, reason);
       continue;
     }
 
@@ -790,7 +835,7 @@ async function performFinalRefreshAndBuild({
       group.futureSegmentError ||
         (info.kind === 'case' && info.state === 'error' && info.errorCode === ERROR_CODES.INVALID_INPUT),
     );
-    const item = buildWaitItem(primary, info, isFutureSegErr);
+    const item = buildWaitItem(primary, info, isFutureSegErr, group.futureSegmentReason);
     items.push(item);
     for (const grpEntry of group.entries) {
       appendAlias(grpEntry, group.canonicalKey, info);

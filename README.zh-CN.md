@@ -16,7 +16,8 @@
 普通的单引擎 Subagent 或即兴多代理协作往往把编排逻辑与宿主权限混在一起，在代码评审时共享带偏见的上下文，或在同一工作区并发写入时互相踩踏。AGY Overseer 聚焦解决跨引擎协作与本地并发治理的核心问题：
 
 - **异构平级驱动（`agy-acp` / `codex-gpt` / `hermes-acp`）**：平级调度 Antigravity ACP Worker、OpenAI Codex 线程与 Hermes Agent ACP Worker。**自 v4.2.0 起，内置 4 槽（`worker` / `heavy-worker` / `agy-expert` / `gpt-expert`）支持通过 `workers.json` v2 任意改绑 `adapter`，并支持顶层 `driverPriority` 稳定排序**（仅用于目录排序与不可用报错 `alternatives` 推荐，严禁静默降档或自动换驱动）。
-- **独立盲审闭环与原树返工（`review_loop` / `consult`）**：盲审成员在全新隔离会话中接收中性材料装配；在全部指定审稿人交卷并落账 `broadcast` 广播前，所有读取路径（列表、详情、产物与实况看板）统一屏蔽未公开答卷正文、预览与报告按钮。返工轮次可通过 `reuse` 原树重挂既有工作树。
+- **独立盲审与自主返工闭环（`review_loop` / `consult` / `salon`）**：盲审成员在全新隔离会话中接收中性材料装配（`ReviewBasis` 三态：隔离工作树为 `frozen`、`direct` 为真实 `live`、证据缺失为 `unavailable`，彻底消灭 `direct` 假 `0/0/0`）。在全部指定审稿人交卷并落账唯一 `broadcast` 广播前，所有读取路径（列表、详情、产物、`case_status` 与看板）统一屏蔽未公开答卷正文、预览与报告按钮。新 `review_loop` 依据显式 `complete.outcome`（评审 `approve` / `changes_requested` / `unverified`，返工 `changed` / `disputed` / `no_change`）在同段内自主推进 `I1→R1→I2→R2`（`direct` 返工须显式 `changed`，`worktree`/`reuse` 确有客观变更时容忍隐式 `changed`）；新 `salon` 默认 `salonEnd: "unanimous"`（同一完整公开轮内全部参与席显式 `complete` 收敛，顾问不计票），同时保留 `salonEnd: "explicit"` 与 `maxRounds`（`1..32`）。
+- **结构化 4 类出点与歧义 Fail-Closed 恢复**：每次 `running → waiting` / `closed` 在同一短事务（后继预留受 `SAVEPOINT` 保护）内原子落账盲审安全的 `ExitFact`，读时投影为 4 类穷尽出点 `ExitEnvelope`：`converged`（已收敛）、`needs_ruling`（待裁决）、`fault`（异常阻断）、`interrupted`（已中断），并附 `suggestedActions`、`unresolvedRunIds` 与 `blockingBlind`。`overseer_wait` / `overseer_submit_wait` 保持 5 态不变（`waiting` 含 `fault` 映射为 `awaiting_human`，绝不混入传输层 `error`），当前段非运行态附精简 `exit` 且 `superseded` 绝不串台新段。`overseer_case(resume)` 省略 `next` 时仅在唯一合法后继自动续接，歧义出点 Fail-Closed 返回 `ruling_direction_required` 与 `suggestedActions`。旧 `review_completed` 无明确通过证据时保守归入 `needs_ruling / review_unverified`。
 - **纯竞态治理，不越权重复造轮子**：目录访问、文件读写、工具与命令审批全部归位宿主 Harness（Antigravity Desktop / Codex / Hermes），OVSR 仅守并发与状态真实性：
   - 独立 `overseer-v4.sqlite`（`SCHEMA_VERSION = 5`）单写者账本与跨端 `requestId` 幂等；
   - 同检出活跃写冲突一律返回 `BUSY`——**严禁静默自动建 `worktree`**，新建 Git 工作树必须先经用户明确授权；
@@ -57,7 +58,7 @@ flowchart TB
   Hermes --> WT
 ```
 
-### `review_loop` 盲审返工时序
+### `review_loop` 自主盲审返工时序
 
 ```mermaid
 sequenceDiagram
@@ -66,20 +67,22 @@ sequenceDiagram
   participant A as 实施 Author Worker
   participant R as 独立盲审 Reviewer
 
-  H->>S: overseer_case(start, template="review_loop")
-  S->>A: 派发实施（直写或经授权的 worktree）
-  A-->>S: 完成并冻结补丁与改动清单
-  S->>R: 派发全新盲审会话（仅中性材料）
+  H->>S: overseer_case(start, template="review_loop", maxReworks=N)
+  S->>A: 实施交付（I1，direct live 或经授权的 worktree）
+  A-->>S: 产出 V1（ReviewBasis：frozen / live）
+  S->>R: 同段派发全新盲审（R1，仅中性材料）
   Note over S,R: 齐卷广播前，所有读取与看板路径均屏蔽答卷内容
-  R-->>S: 提交独立评审答卷
-  S-->>H: 齐卷落账 broadcast，统一揭盲公开
-  alt 需要返工
-    H->>S: overseer_case(resume, reuse 原树重挂, segment + 1)
-    S->>A: 原树重挂执行精准修复
-    A-->>S: 提交更新后补丁
-    S->>R: 增量复审并广播结果
+  R-->>S: 回复并附 complete.outcome
+  S->>S: 齐卷落账唯一 broadcast（B1）
+  alt changes_requested 且额度充足
+    S->>A: 同段自动返工（I2，校验配对预算）
+    A-->>S: complete.outcome="changed"（或 worktree 客观变更）→ V2
+    S->>R: 同段自动复审（R2）并广播（B2）
   end
-  H->>S: overseer_case(close)
+  alt converged / needs_ruling / fault / interrupted
+    S-->>H: awaiting_human + ExitEnvelope（class / reason / suggestedActions）
+  end
+  H->>S: overseer_case(resume 显式/唯一后继 或 close)
 ```
 
 ---
@@ -174,8 +177,8 @@ Sidecar 按需只读热加载 `PLUGIN_DATA/workers.json`（无需重启宿主，
 
 ## MCP 工具与实况看板
 
-- **实况看板（`dist/board.html`）**：单文件 8 模块纯浏览器 UI，提供结构化工作区筛选、会话泳道、委托三态/四模板/额度/交接时间线、活跃子 Run 停止控制、遗留 `unknown` 占用提示以及齐卷广播前的盲审遮蔽保护。
-- **Worker 直连通信**：全运行时支持回合末结构化 `ovsr-action`（`ask_peer` / `handover` / `ask_human` / `complete`，深度固定为 1，盲审期间禁止临时互通）；ACP 驱动额外支持可选轮内单工具 `peer-mcp`（`run-mcp.mjs --mode=peer`，`codex-gpt` 静默回落至回合末 `ovsr-action`）。
+- **实况看板（`dist/board.html`）**：单文件 8 模块纯浏览器 UI，提供结构化工作区筛选、会话泳道、委托三态/四模板/额度/交接时间线、4 类出点语义徽章（`converged` / `needs_ruling` / `fault` / `interrupted`）与 `suggestedActions` / `unresolvedRunIds` 提示、活跃子 Run 停止控制、遗留 `unknown` 占用提示以及齐卷广播前的盲审遮蔽保护。
+- **Worker 直连通信**：全运行时支持回合末结构化 `ovsr-action`（`ask_peer` / `handover` / `ask_human` / `complete` 含阶段相关 `outcome`，深度固定为 1，盲审期间禁止临时互通）；ACP 驱动额外支持可选轮内单工具 `peer-mcp`（`run-mcp.mjs --mode=peer`，`codex-gpt` 静默回落至回合末 `ovsr-action`）。
 
 <details>
 <summary><strong>10 个全量暴露 MCP 工具（点击展开）</strong></summary>

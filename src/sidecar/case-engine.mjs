@@ -4,7 +4,15 @@
 import crypto from 'node:crypto';
 import { buildCanonicalIntentForIdempotency } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isActiveRunStatus, isEquivalentSessionKey, isTerminalRunStatus } from '../shared/primitives.mjs';
+import {
+  isActiveRunStatus,
+  isEquivalentSessionKey,
+  isProtocolStage,
+  isTerminalRunStatus,
+  raceWithTimeout,
+  redactSensitiveText,
+} from '../shared/primitives.mjs';
+import { compileCasePlan, createExitFact, normalizeTurnContext } from '../shared/protocol.mjs';
 import { createCaseAdvancer } from './case-advance.mjs';
 import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
 import { createCaseSettlement } from './case-settlement.mjs';
@@ -97,7 +105,7 @@ export function createCaseEngine({
     return `auto.${prefix}.${caseId}.${crypto.randomBytes(6).toString('hex')}`;
   }
 
-  function transitionCaseWaiting(caseRecord, reason, { expectedSegment = undefined } = {}) {
+  function transitionCaseWaiting(caseRecord, reason, { expectedSegment = undefined, exitFact = null, sourceRunId = null } = {}) {
     const requiredSegment = expectedSegment !== undefined
       ? expectedSegment
       : (Number.isSafeInteger(caseRecord?.segment) ? caseRecord.segment : undefined);
@@ -107,22 +115,17 @@ export function createCaseEngine({
         'transitionCaseWaiting 必须提供有效的 expectedSegment。',
       );
     }
-    const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
-    if (!fresh || fresh.state !== 'running' || fresh.segment !== requiredSegment) return null;
     try {
-      const res = store.controlCase({
-        actor: { subject: 'system' },
-        input: {
-          action: 'pause',
-          requestId: autoReqId('wait', fresh.id),
-          caseId: fresh.id,
-          expectedRevision: fresh.revision,
-          reason: String(reason || 'waiting').slice(0, 128),
-        },
+      const res = store.transitionCaseWaiting({
+        caseId: caseRecord.id,
+        expectedSegment: requiredSegment,
+        reason: String(reason || 'waiting').slice(0, 128),
+        exitFact,
+        sourceRunId,
+        actorSubject: 'system',
       });
-      return res.case;
+      return res.transitioned ? res.case : null;
     } catch (err) {
-      // 若外部并发 pause/close 已推进 revision，尊重外部指令不覆盖
       if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
         return null;
       }
@@ -262,19 +265,7 @@ export function createCaseEngine({
     const awaitBriefSettle = async () => {
       const p = settlePromiseByRunId.get(runId);
       if (!p) return;
-      let timer = null;
-      try {
-        await Promise.race([
-          p.catch(() => {}),
-          new Promise((r) => {
-            timer = setTimeout(r, stopSettleWaitMs);
-          }),
-        ]);
-      } finally {
-        if (timer !== null) {
-          clearTimeout(timer);
-        }
-      }
+      await raceWithTimeout(p.catch(() => {}), stopSettleWaitMs);
     };
 
     const isConfirmedStopped = (runRec) =>
@@ -399,7 +390,7 @@ export function createCaseEngine({
       const cur = store.getRun(run.id, { viewer: 'internal_gather' });
       if (!cur || isTerminalRunStatus(cur.status)) return null;
       const returnHoldPostId = refund ? computeAskReplyReturnHoldToRefund(cur) : null;
-      const settled = store.settleRun({
+      const settleBaseArgs = {
         runId: run.id,
         instanceId: activeInstanceId,
         status: 'cancelled',
@@ -410,40 +401,53 @@ export function createCaseEngine({
           : {}),
         refundBudget: refund,
         ...(returnHoldPostId !== null ? { returnHoldPostId } : {}),
-      });
-      peerCoordinator.revokeToken(run.id);
-      stoppingRunIds.delete(run.id);
+      };
       if (isInline) {
+        const settled = store.settleRun(settleBaseArgs);
+        peerCoordinator.revokeToken(run.id);
+        stoppingRunIds.delete(run.id);
         peerCoordinator.notifyPeerChildSettled(run.id, settled.run, null);
         return { settledRun: settled.run, launchItems: [], caseSignal: null };
       }
-      // R3：发送前取消后若所属 Case 仍处于 running 且段号未变，必须进入正常终态推进并发射段级 .done 信号
-      const freshCase = store.getCase(cur.caseId, { viewer: 'internal_gather' });
-      let launchItems = [];
+      // 单事务原子完成发送前取消结算与后继推进/收口，并统一发射段级 .done 信号
+      const triggerPost = store.posts.getPostById(cur.triggerPostId, { viewer: 'internal_gather' });
+      let launchMeta = null;
+      const commitRes = store.commitRunSettlementAndAdvance({
+        ...settleBaseArgs,
+        expectedSegment: cur.segment,
+        planAdvance: (txState) => {
+          const planned = advancer.planAdvanceAfterRunSettled({
+            caseRecord: txState.caseRecord,
+            settledRun: txState.settledRun,
+            settledPost: null,
+            triggerPost,
+            actionEval: null,
+          });
+          launchMeta = planned?.launchMeta ?? null;
+          return planned?.directive ?? null;
+        },
+      });
+      peerCoordinator.revokeToken(run.id);
+      stoppingRunIds.delete(run.id);
+      const launchItems =
+        !commitRes.savepointRolledBack && launchMeta && commitRes.reservedRuns?.length > 0
+          ? advancer.materializeLaunchItems({
+              caseRecord: commitRes.case,
+              advanceResult: commitRes,
+              launchMeta,
+            })
+          : [];
       let caseSignal = null;
-      if (freshCase && freshCase.state === 'running' && freshCase.segment === cur.segment) {
-        const triggerPost = store.posts.getPostById(cur.triggerPostId, { viewer: 'internal_gather' });
-        const adv = advancer.advanceAfterRunSettledSync({
-          caseRecord: freshCase,
-          settledRun: settled.run,
-          settledPost: null,
-          triggerPost,
-          actionEval: null,
-        });
-        if (Array.isArray(adv?.launchItems) && adv.launchItems.length > 0) {
-          launchItems = adv.launchItems;
-        }
-        const latestCase = store.getCase(cur.caseId, { viewer: 'internal_gather' });
-        if (latestCase) {
-          const endedAt = settled.run.endedAt ?? clock();
-          if (latestCase.state === 'waiting') {
-            caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'awaiting_human', endedAt };
-          } else if (latestCase.state === 'closed') {
-            caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'completed', endedAt };
-          }
+      const latestCase = commitRes.case;
+      if (latestCase) {
+        const endedAt = commitRes.run.endedAt ?? clock();
+        if (latestCase.state === 'waiting') {
+          caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'awaiting_human', endedAt };
+        } else if (latestCase.state === 'closed') {
+          caseSignal = { signalId: `${latestCase.id}.s${latestCase.segment}`, status: 'completed', endedAt };
         }
       }
-      return { settledRun: settled.run, launchItems, caseSignal };
+      return { settledRun: commitRes.run, launchItems, caseSignal };
     }).then((res) => {
       if (!res?.settledRun) return;
       if (res.launchItems?.length > 0) {
@@ -536,12 +540,14 @@ export function createCaseEngine({
 
     let effectiveWorkspaceInfo = workspaceInfo;
     if (!effectiveWorkspaceInfo) {
+      const freshCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+      const wsMode = freshCase?.config?.workspace?.mode || 'direct';
+      const isReattachAttempt =
+        requireExistingWorkspace ||
+        (run.access === 'write' && (wsMode === 'reuse' || (freshCase?.workspaces || []).some((w) => w.kind === 'worktree')));
+      const isNewWorktreeAttempt =
+        run.access === 'write' && wsMode === 'worktree' && !isReattachAttempt;
       try {
-        const freshCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
-        const wsMode = freshCase?.config?.workspace?.mode || 'direct';
-        const isReattachAttempt =
-          requireExistingWorkspace ||
-          (run.access === 'write' && (wsMode === 'reuse' || (freshCase?.workspaces || []).some((w) => w.kind === 'worktree')));
         effectiveWorkspaceInfo = await activeDispatcher.prepareWorkspaceBeforeReserve({
           caseRecord: freshCase || caseRecord,
           member: { ...member, access: run.access },
@@ -557,12 +563,7 @@ export function createCaseEngine({
           });
           return;
         }
-        // P1-5 & P1-11：事务外建树失败落 failed、原树重挂失败落 blocked，确认未启动一律退回预算
-        const freshCaseForMode = store.getCase(run.caseId, { viewer: 'internal_gather' });
-        const isNewWorktreeAttempt =
-          run.access === 'write' &&
-          (freshCaseForMode?.config?.workspace?.mode === 'worktree') &&
-          !(freshCaseForMode?.workspaces || []).some((w) => w.kind === 'worktree' && w.ownerCaseId === run.caseId);
+        // P1-5 & P1-11：事务外建树失败落 failed、原树重挂失败落 blocked，确认未启动一律退回预算（以发起时的尝试类型为准，不被后续新段创建的 worktree 混淆）
         const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
         await settlement.settleRunAndAdvance({
           runId: run.id,
@@ -591,33 +592,57 @@ export function createCaseEngine({
     }
 
     const latestCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
-    const blindReviewActive = latestCase.blindReviewPending;
+    const blindReviewActive = typeof latestCase.blockingBlind?.blocked === 'boolean'
+      ? latestCase.blockingBlind.blocked
+      : latestCase.blindReviewPending;
 
-    // P1-2：调用 driver.start() 前始终核对并登记本轮真实排他资源键（单一真相源）
-    const preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
-      caseRecord: latestCase,
-      member: { ...member, access: run.access, purpose: run.purpose },
-      run,
-      triggerPost,
-      adapter: run.adapter,
-      workspaceInfo: effectiveWorkspaceInfo,
-    });
+    // P1-2：调用 driver.start() 前核对并登记本轮真实排他资源键，全包进容错边界防热删预设抛穿事件循环
+    let preKeys;
+    let spec;
+    let mcpServers;
+    try {
+      preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
+        caseRecord: latestCase,
+        member: { ...member, access: run.access, purpose: run.purpose },
+        run,
+        triggerPost,
+        adapter: run.adapter,
+        workspaceInfo: effectiveWorkspaceInfo,
+      });
 
-    const { spec, mcpServers } = activeDispatcher.prepareRunSpec({
-      caseRecord: latestCase,
-      run,
-      member: { ...member, access: run.access, purpose: run.purpose },
-      triggerPost,
-      deliveryPost,
-      replies,
-      workspaceInfo: effectiveWorkspaceInfo,
-      driverEffectiveCaps: capRes.effective,
-      blindReviewActive,
-      // 仅在确实注入 ovsr-peer MCP 时才按需签发临时 peerToken
-      issuePeerToken: () => peerCoordinator.issueToken(run.id),
-      effectiveInstanceId: activeInstanceId,
-      effectiveMemoryScope: preKeys.effectiveMemoryScope,
-    });
+      const preparedSpec = activeDispatcher.prepareRunSpec({
+        caseRecord: latestCase,
+        run,
+        member: { ...member, access: run.access, purpose: run.purpose },
+        triggerPost,
+        deliveryPost,
+        replies,
+        workspaceInfo: effectiveWorkspaceInfo,
+        driverEffectiveCaps: capRes.effective,
+        blindReviewActive,
+        // 仅在确实注入 ovsr-peer MCP 时才按需签发临时 peerToken
+        issuePeerToken: () => peerCoordinator.issueToken(run.id),
+        effectiveInstanceId: activeInstanceId,
+        effectiveMemoryScope: preKeys.effectiveMemoryScope,
+      });
+      spec = preparedSpec.spec;
+      mcpServers = preparedSpec.mcpServers;
+    } catch (err) {
+      peerCoordinator.revokeToken(run.id);
+      const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+      await settlement.settleRunAndAdvance({
+        runId: run.id,
+        rawOutcome: {
+          status: 'blocked',
+          reason: err?.details?.reason || 'worker_preset_missing',
+          message: err?.message || '装配运行规格失败。',
+        },
+        refundBudget: true,
+        returnHoldPostId,
+        enqueueRunLifecycle,
+      });
+      return;
+    }
     const inlinePeerActive = Array.isArray(mcpServers) && mcpServers.length > 0;
     deadlineByRunId.set(run.id, spec.deadlineAt);
 
@@ -761,6 +786,108 @@ export function createCaseEngine({
             enqueueRunLifecycle,
           }),
       )
+      .catch((err) => {
+        const sanitizeLogToken = (raw, fallback) =>
+          redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 64) || fallback;
+        const sanitizeLogMessage = (raw) =>
+          redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').slice(0, 200);
+        const errCode = sanitizeLogToken(err?.code || 'settlement_error', 'settlement_error');
+        const errReason = sanitizeLogToken(err?.details?.reason || errCode, errCode);
+        const errMsg = sanitizeLogMessage(err?.message || err);
+        process.stderr.write(
+          `[case-engine] error stage=settle runId=${String(run.id)} code=${errCode} reason=${errReason} err=${errMsg}\n`,
+        );
+        let finalStatus = 'unknown';
+        let endedAt = clock();
+        let runSignalEmitted = false;
+        try {
+          const existingRun = store.getRun(run.id, { viewer: 'internal_gather' });
+          if (!existingRun) return;
+          // 旧实例回调不得篡改已归属新实例的 Run 状态或伪造终止信号
+          if (existingRun.instanceId !== activeInstanceId) return;
+
+          finalStatus = existingRun.status;
+          endedAt = existingRun.endedAt ?? endedAt;
+          if (!isTerminalRunStatus(existingRun.status)) {
+            const fallback = store.settleRun({
+              runId: run.id,
+              instanceId: activeInstanceId,
+              status: 'unknown',
+              reason: 'settlement_error',
+              activityText: `结算异常：${errMsg}`,
+              releaseWrite: false,
+              releaseSession: false,
+              refundBudget: false,
+            });
+            finalStatus = fallback?.run?.status || 'unknown';
+            endedAt = fallback?.run?.endedAt ?? endedAt;
+          }
+          peerCoordinator.revokeToken(run.id);
+
+          const isInlineChildRun = (r) => {
+            if (r?.input?.inline === true) return true;
+            if (r?.triggerPostId == null) return false;
+            const rTrig = store.posts.getPostById(r.triggerPostId, { viewer: 'internal_gather' });
+            return Boolean(rTrig?.kind === 'ask' && rTrig.payload?.inline === true);
+          };
+          const isInlineChild = isInlineChildRun(existingRun);
+          let latestCase = null;
+          if (!isInlineChild) {
+            latestCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+            if (latestCase && latestCase.state === 'running' && latestCase.segment === existingRun.segment) {
+              // 轮内 ask_peer 子 Run 按契约仅归档不推进 Case，不得阻挡当前段收口
+              const hasOtherActive = (latestCase.runs || []).some(
+                (r) => r.id !== run.id && isActiveRunStatus(r.status) && !isInlineChildRun(r),
+              );
+              if (!hasOtherActive) {
+                const rawStage = existingRun.input?.turnContext?.stage;
+                const stage = isProtocolStage(rawStage)
+                  ? rawStage
+                  : (latestCase.template === 'single'
+                      ? 'single'
+                      : (latestCase.template === 'consult'
+                          ? 'consult'
+                          : (latestCase.template === 'salon'
+                              ? 'salon_turn'
+                              : (existingRun.access === 'write' ? 'implement' : 'review'))));
+                const rawCycle = existingRun.input?.turnContext?.cycle;
+                const waited = transitionCaseWaiting(latestCase, 'settlement_error', {
+                  expectedSegment: existingRun.segment,
+                  exitFact: createExitFact({
+                    class: 'fault',
+                    reason: 'settlement_error',
+                    anchor: {
+                      stage,
+                      ...(Number.isSafeInteger(rawCycle) && rawCycle >= 0 ? { cycle: rawCycle } : {}),
+                      sourceRunId: run.id,
+                    },
+                  }),
+                  sourceRunId: run.id,
+                });
+                latestCase = waited ?? store.getCase(run.caseId, { viewer: 'internal_gather' });
+              }
+            }
+          }
+
+          settlement.emitSignalSafe(run.id, finalStatus, endedAt);
+          runSignalEmitted = true;
+          if (latestCase) {
+            if (latestCase.state === 'waiting') {
+              settlement.emitSignalSafe(`${latestCase.id}.s${latestCase.segment}`, 'awaiting_human', endedAt);
+            } else if (latestCase.state === 'closed') {
+              settlement.emitSignalSafe(`${latestCase.id}.s${latestCase.segment}`, 'completed', endedAt);
+            }
+          }
+        } catch (fallbackErr) {
+          const fbMsg = sanitizeLogMessage(fallbackErr?.message || fallbackErr);
+          process.stderr.write(
+            `[case-engine] error stage=settle_fallback runId=${String(run.id)} err=${fbMsg}\n`,
+          );
+          if (!runSignalEmitted && !(fallbackErr instanceof ContractError && fallbackErr.code === ERROR_CODES.STALE_CONTROL)) {
+            settlement.emitSignalSafe(run.id, finalStatus, endedAt);
+          }
+        }
+      })
       .finally(async () => {
         deadlineByRunId.delete(run.id);
         unregisterParentChildRelation(run.id);
@@ -910,10 +1037,27 @@ export function createCaseEngine({
         }
       }
 
+      // 新 Case（protocolVersion >= 1）在 start 边界经 compileCasePlan 强制角色无冲突
+      const casePlan = compileCasePlan(
+        {
+          template: normalized.template,
+          members: normalized.members,
+          config: {
+            protocolVersion: 1,
+            maxReworks: normalized.maxReworks,
+            startMode: normalized.startMode,
+            independentReview: normalized.independentReview,
+            ...(normalized.salonEnd !== undefined ? { salonEnd: normalized.salonEnd } : {}),
+            ...(normalized.maxRounds !== undefined ? { maxRounds: normalized.maxRounds } : {}),
+          },
+        },
+        { strict: true },
+      );
+
       // 事前核对初始关键成员驱动可用性（避免建 Case 后立即空挂；透传结果避免后续阶段重复探测）
       const initialMembers =
-        normalized.template === 'review_loop'
-          ? [normalized.members.find((m) => m.role === 'author') ?? normalized.members[0]]
+        casePlan.kind === 'review_loop'
+          ? [casePlan.lead]
           : normalized.members;
       const hasImages = Array.isArray(normalized.imagePaths) && normalized.imagePaths.length > 0;
       const precheckedCapsByMemberId = {};
@@ -954,8 +1098,152 @@ export function createCaseEngine({
         }
       }
 
-      // P1-5：全部 single 模板（含 isolation='worktree' / 'reuse'）均在同一短事务预分配稳定 runId 并持久化至 receipt_json
+      // 全部模板统一在建案单事务内原子预留首轮触发帖与初始 Run（消灭多成员 running + 0 active runs 空悬窗口）
       const useMinimalSingleWrite = normalized.template === 'single';
+      let initialTriggerPost = null;
+      let initialRuns = undefined;
+
+      if (!useMinimalSingleWrite) {
+        const draftCaseRecord = {
+          id: null,
+          projectId: project?.projectId ?? normalized.projectId ?? null,
+          projectRoot: project?.root ?? normalized.projectPath ?? null,
+          config: {
+            ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
+            workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
+          },
+        };
+        const buildInitialRunSpec = ({
+          member,
+          phase,
+          turnContext,
+          accessOverride = null,
+          purposeOverride = null,
+          triggerPost = null,
+          workspaceId = null,
+          deferWorkspaceLock = false,
+          inputExtra = {},
+        }) => {
+          const adapter = scopedDispatcher.resolveAdapterForMember(member);
+          const effectiveAccess = accessOverride ?? member.access;
+          const effectivePurpose = purposeOverride ?? member.purpose;
+          const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
+            caseRecord: draftCaseRecord,
+            member: { ...member, access: effectiveAccess, purpose: effectivePurpose },
+            triggerPost,
+            adapter,
+            workspaceInfo: workspace ? { workspace } : null,
+          });
+          return {
+            memberId: member.id,
+            purpose: effectivePurpose,
+            access: effectiveAccess,
+            adapter,
+            workspaceId,
+            deferWorkspaceLock,
+            sessionKey: preKeys.sessionKey,
+            memoryKey: preKeys.memoryKey,
+            executionSnapshot: executionSnapshots[member.id],
+            input: {
+              phase,
+              turnContext: normalizeTurnContext(turnContext),
+              ...inputExtra,
+            },
+          };
+        };
+
+        if (casePlan.kind === 'consult') {
+          const members = casePlan.participants;
+          const tc = { stage: 'consult', round: 1 };
+          initialTriggerPost = {
+            kind: 'solicit',
+            fromMember: null,
+            toMembers: members.map((m) => m.id),
+            payload: {
+              independentReview: casePlan.blind,
+              phase: 'consult',
+              turnContext: tc,
+            },
+          };
+          initialRuns = members.map((m) =>
+            buildInitialRunSpec({
+              member: m,
+              phase: 'consult',
+              turnContext: tc,
+              accessOverride: 'read',
+              triggerPost: initialTriggerPost,
+            }),
+          );
+        } else if (casePlan.kind === 'salon') {
+          const participants = casePlan.participants;
+          if (!casePlan.blindFirst) {
+            const firstMember = participants[0];
+            const tc = { stage: 'salon_turn', round: 1 };
+            initialTriggerPost = {
+              kind: 'solicit',
+              fromMember: null,
+              toMembers: [firstMember.id],
+              payload: {
+                independentReview: false,
+                phase: 'salon_turn',
+                round: 1,
+                seatIndex: 0,
+                unanimousMembers: [],
+                turnContext: tc,
+              },
+            };
+            initialRuns = [
+              buildInitialRunSpec({
+                member: firstMember,
+                phase: 'salon_turn',
+                turnContext: tc,
+                accessOverride: 'read',
+                triggerPost: initialTriggerPost,
+                inputExtra: { seatIndex: 0, unanimousMembers: [] },
+              }),
+            ];
+          } else {
+            const tc = { stage: 'salon_blind', round: 1 };
+            initialTriggerPost = {
+              kind: 'solicit',
+              fromMember: null,
+              toMembers: participants.map((m) => m.id),
+              payload: {
+                independentReview: true,
+                phase: 'salon_blind',
+                round: 1,
+                turnContext: tc,
+              },
+            };
+            initialRuns = participants.map((m) =>
+              buildInitialRunSpec({
+                member: m,
+                phase: 'salon_blind',
+                turnContext: tc,
+                accessOverride: 'read',
+                triggerPost: initialTriggerPost,
+              }),
+            );
+          }
+        } else if (casePlan.kind === 'review_loop') {
+          const effectiveAuthor = { ...casePlan.lead, purpose: 'implement', access: 'write' };
+          const wsMode = normalized.workspace?.mode || 'direct';
+          initialRuns = [
+            buildInitialRunSpec({
+              member: effectiveAuthor,
+              phase: 'implement',
+              turnContext: { stage: 'implement', cycle: 0, round: 1 },
+              accessOverride: 'write',
+              purposeOverride: 'implement',
+              triggerPost: null,
+              workspaceId: wsMode === 'reuse' ? normalized.workspace.workspaceId : null,
+              deferWorkspaceLock: wsMode === 'worktree',
+            }),
+          ];
+        } else {
+          initialRuns = [];
+        }
+      }
 
       const created = store.startCase({
         actor,
@@ -966,7 +1254,8 @@ export function createCaseEngine({
         instanceId: activeInstanceId,
         executionSnapshots,
         ...(Object.keys(preStartKeysByMemberId).length > 0 ? { preStartKeysByMemberId } : {}),
-        ...(useMinimalSingleWrite ? {} : { initialRuns: [] }),
+        ...(initialTriggerPost !== null ? { initialTriggerPost } : {}),
+        ...(initialRuns !== undefined ? { initialRuns } : {}),
         hasExplicitTarget,
         precomputedIntent: computedIntent,
       });
@@ -1019,19 +1308,32 @@ export function createCaseEngine({
             caseRecord: res.case,
             resumeInput: input,
             controlPost: res.controlPost ?? null,
+            resumePlan: res.resumePlan ?? res.controlPost?.payload?.resumePlan ?? null,
           });
         } catch (err) {
-          // P1-6 & P1-8：resume 后续 Run 预留失败时，仅在原段仍为 running 时收口 waiting
+          // P1-6 & P1-8：resume 后续 Run 预留失败时，仅在原段仍为 running 时收口 waiting 并补发新段 .done
           if (!(err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL)) {
             transitionCaseWaiting(res.case, err?.details?.reason || err?.code || 'resume_advance_failed', {
               expectedSegment: res.case.segment,
             });
+            const failedCase = store.getCase(res.case.id, { viewer: 'internal_gather' });
+            if (failedCase && failedCase.segment === res.case.segment && failedCase.state === 'waiting') {
+              settlement.emitSignalSafe(`${failedCase.id}.s${failedCase.segment}`, 'awaiting_human', clock());
+            }
           }
           throw err;
         }
+        const afterCase = store.getCase(res.case.id, { viewer: 'external' });
+        if (afterCase && afterCase.segment === res.case.segment) {
+          if (afterCase.state === 'waiting') {
+            settlement.emitSignalSafe(`${afterCase.id}.s${afterCase.segment}`, 'awaiting_human', clock());
+          } else if (afterCase.state === 'closed') {
+            settlement.emitSignalSafe(`${afterCase.id}.s${afterCase.segment}`, 'completed', clock());
+          }
+        }
         return {
           ...res,
-          case: store.getCase(res.case.id, { viewer: 'external' }),
+          case: afterCase,
         };
       }
       if (input?.action === 'close') {
@@ -1169,19 +1471,7 @@ export function createCaseEngine({
         ];
         if (pending.length === 0) return true;
         const remain = Math.max(1, deadline - Date.now());
-        let timer = null;
-        try {
-          await Promise.race([
-            Promise.allSettled(pending),
-            new Promise((r) => {
-              timer = setTimeout(r, remain);
-            }),
-          ]);
-        } finally {
-          if (timer !== null) {
-            clearTimeout(timer);
-          }
-        }
+        await raceWithTimeout(Promise.allSettled(pending), remain);
       }
       return false;
     },
@@ -1209,19 +1499,7 @@ export function createCaseEngine({
           if (waitList.length === 0) break;
           const remain = Math.max(0, deadline - Date.now());
           if (remain === 0) break;
-          let timer = null;
-          try {
-            await Promise.race([
-              Promise.allSettled(waitList),
-              new Promise((r) => {
-                timer = setTimeout(r, remain);
-              }),
-            ]);
-          } finally {
-            if (timer !== null) {
-              clearTimeout(timer);
-            }
-          }
+          await raceWithTimeout(Promise.allSettled(waitList), remain);
         }
         handles.clear();
       } finally {

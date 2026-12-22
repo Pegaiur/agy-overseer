@@ -167,9 +167,7 @@ test('6. tests/integration/ 禁直接导入 createDriverRegistry（统一经 tes
       [],
       `${rel} 严禁直接导入 driver-registry.mjs，请改用 tests/support/harness/{engine,service}.mjs 或 tests/support/fakes/driver.mjs`,
     );
-    const stripped = source
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .replace(/\/\/[^\r\n]*/g, '');
+    const stripped = stripComments(source);
     assert.equal(
       /\bcreateDriverRegistry\b/.test(stripped),
       false,
@@ -178,7 +176,8 @@ test('6. tests/integration/ 禁直接导入 createDriverRegistry（统一经 tes
   }
 });
 
-test('7. tests/unit/shared/ 与 tests/unit/ui/ 禁导入 node:sqlite / node:http（保障 test:portable 跨平台洁净）', () => {
+test('7. tests/unit/shared/ 与 tests/unit/ui/ 禁导入 node:sqlite/http/fs/net/os（保障 test:portable 跨平台洁净）', () => {
+  const portableForbidden = new Set(['node:sqlite', 'node:http', 'node:fs', 'node:net', 'node:os']);
   const portableFiles = [
     ...walkFiles(path.join(REPO_ROOT, 'tests', 'unit', 'shared'), (f) => f.endsWith('.mjs')),
     ...walkFiles(path.join(REPO_ROOT, 'tests', 'unit', 'ui'), (f) => f.endsWith('.mjs')),
@@ -187,16 +186,16 @@ test('7. tests/unit/shared/ 与 tests/unit/ui/ 禁导入 node:sqlite / node:http
   for (const file of portableFiles) {
     const rel = toPosixRel(file);
     const source = fs.readFileSync(file, 'utf8');
-    const forbidden = extractImportSpecs(source).filter((s) => s === 'node:sqlite' || s === 'node:http');
+    const forbidden = extractImportSpecs(source).filter((s) => portableForbidden.has(s));
     assert.deepEqual(
       forbidden,
       [],
       `${rel} 属于 test:portable 跨平台目录，严禁导入：${forbidden.join(', ')}`,
     );
     assert.equal(
-      /\bgetBuiltinModule\s*\(\s*['"]node:(?:sqlite|http)['"]/.test(stripComments(source)),
+      /\bgetBuiltinModule\s*\(\s*['"]node:(?:sqlite|http|fs|net|os)['"]/.test(stripComments(source)),
       false,
-      `${rel} 严禁通过 getBuiltinModule 读取 node:sqlite 或 node:http`,
+      `${rel} 严禁通过 getBuiltinModule 读取 node:sqlite/http/fs/net/os`,
     );
   }
 });

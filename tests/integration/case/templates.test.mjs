@@ -128,6 +128,7 @@ test('salon blind_parallel 首轮盲写互不可见，齐卷公开后交替发�
       requestId: 'req-salon-blind-1',
       template: 'salon',
       startMode: 'blind_parallel',
+      salonEnd: 'explicit',
       maxRuns: 6,
       brief: '讨论架构权衡',
       projectPath: projectDir,
@@ -190,6 +191,7 @@ test('salon sequential 顺序发言注入上一席原文且只组装一次上下
       requestId: 'req-salon-seq-1',
       template: 'salon',
       startMode: 'sequential',
+      salonEnd: 'explicit',
       maxRuns: 4,
       brief: '顺序讨论接口命名',
       projectPath: projectDir,
@@ -248,7 +250,7 @@ test('salon 全轮次（含盲写齐卷第 2 轮与 resume/continue）均强制�
   await h.assertIdle();
   const afterRound2 = h.store.getCase(salStart.receipt.caseId);
   assert.equal(afterRound2.state, 'waiting');
-  assert.equal(afterRound2.reason, 'salon_completed');
+  assert.equal(afterRound2.reason, 'salon_converged');
 
   await h.resume({
     requestId: 'req-b1-salon-continue-1',
@@ -275,9 +277,9 @@ test('salon 全轮次（含盲写齐卷第 2 轮与 resume/continue）均强制�
   const turnEntries = seenAccess.filter((x) => x.phase === 'salon_turn');
   const finalSalon = h.store.getCase(salStart.receipt.caseId);
   assert.equal(blindEntries.length, 2);
-  assert.equal(turnEntries.length, 2, '应覆盖齐卷第 2 轮与 resume/continue 两轮 salon_turn');
+  assert.equal(turnEntries.length, 4, 'unanimous 模式下应覆盖齐卷第 2 轮与 resume/continue 第 3 轮全员只读 salon_turn');
   assert.ok([...blindEntries, ...turnEntries].every((x) => x.access === 'read'));
-  assert.equal(finalSalon.runs.length, 4);
+  assert.equal(finalSalon.runs.length, 6);
   assert.ok(finalSalon.runs.every((r) => r.access === 'read'));
 });
 
@@ -341,7 +343,10 @@ test('review_loop 对同一齐卷 broadcast 连续两次 manual resume(next=rewo
           await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
           if (spec.input?.phase === 'rework') {
             reworkCount += 1;
-            finish({ status: 'completed', reportText: `返工第 ${reworkCount} 次` });
+            finish({
+              status: 'completed',
+              reportText: `返工第 ${reworkCount} 次\n\n\`\`\`ovsr-action\n{"action":"complete","outcome":"changed"}\n\`\`\``,
+            });
             return;
           }
           finish({ status: 'completed', reportText: spec.memberId === 'author' ? 'V1' : '通过，无需修改。' });
@@ -385,10 +390,11 @@ test('review_loop 对同一齐卷 broadcast 连续两次 manual resume(next=rewo
   cRl = h.store.getCase(cRl.id);
   assert.equal(reworkCount, 2);
   assert.equal(cRl.state, 'waiting');
-  assert.equal(cRl.reason, 'rework_completed');
+  // 新协议下返工显式 changed 会同段自动触发盲审，无控制块盲审落 review_unverified
+  assert.equal(cRl.reason, 'review_unverified');
 });
 
-test('review_loop 45KiB 报告末尾「需要修改」与第二段 Verdict: revise 均解析为 changes_requested 触发返工', async (t) => {
+test('review_loop 45KiB 报告结构化 outcome 触发返工，无控制块正文落 review_unverified（零正则误判）', async (t) => {
   const projectDirA = withTempDir(t, 'ovsr-tpl-verdict-a-');
   const projectDirB = withTempDir(t, 'ovsr-tpl-verdict-b-');
   const body45k = (tag, suffix = '') => `${tag}_${'甲'.repeat(15000)}${suffix}`;
@@ -406,8 +412,11 @@ test('review_loop 45KiB 报告末尾「需要修改」与第二段 Verdict: revi
             return;
           }
           if (spec.input?.phase === 'review') {
-            if (spec.rawPrompt.includes('TAIL_ZH_VERDICT')) {
-              finish({ status: 'completed', reportText: body45k('REV', '\n结论：需要修改并发边界') });
+            if (spec.rawPrompt.includes('TAIL_STRUCT_OUTCOME')) {
+              finish({
+                status: 'completed',
+                reportText: body45k('REV', '\n结论：需要修改并发边界\n\n```ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n```'),
+              });
               return;
             }
             finish({
@@ -417,20 +426,20 @@ test('review_loop 45KiB 报告末尾「需要修改」与第二段 Verdict: revi
             return;
           }
           reworkSeen.add(spec.caseId);
-          finish({ status: 'completed', reportText: 'rework done' });
+          finish({ status: 'completed', reportText: 'rework done\n\n```ovsr-action\n{"action":"complete","outcome":"changed"}\n```' });
         },
       }),
     ],
   });
 
-  const rlZh = await h.startCase({
+  const rlStruct = await h.startCase({
     input: {
       action: 'start',
       requestId: 'req-verdict-zh-45k',
       template: 'review_loop',
       maxRuns: 4,
       maxReworks: 1,
-      brief: 'TAIL_ZH_VERDICT',
+      brief: 'TAIL_STRUCT_OUTCOME',
       projectPath: projectDirA,
       members: [
         { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
@@ -438,14 +447,14 @@ test('review_loop 45KiB 报告末尾「需要修改」与第二段 Verdict: revi
       ],
     },
   });
-  const rlEn = await h.startCase({
+  const rlProseOnly = await h.startCase({
     input: {
       action: 'start',
       requestId: 'req-verdict-en-revise',
       template: 'review_loop',
       maxRuns: 5,
       maxReworks: 1,
-      brief: 'SECOND_PARA_REVISE',
+      brief: 'PROSE_NO_OUTCOME',
       projectPath: projectDirB,
       members: [
         { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
@@ -455,13 +464,15 @@ test('review_loop 45KiB 报告末尾「需要修改」与第二段 Verdict: revi
   });
   await h.assertIdle();
 
-  for (const res of [rlZh, rlEn]) {
-    const c = h.store.getCase(res.receipt.caseId, { viewer: 'internal_gather' });
-    assert.equal(reworkSeen.has(c.id), true, `${c.id} 必须触发返工`);
-    const revReply = c.posts.find((p) => p.kind === 'reply' && p.fromMember === 'r1');
-    assert.equal(revReply.payload.verdict, 'changes_requested');
-    assert.equal(c.reason, 'rework_completed');
-  }
+  const cStruct = h.store.getCase(rlStruct.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(reworkSeen.has(cStruct.id), true, '结构化 outcome=changes_requested 必须触发返工');
+  const revReply = cStruct.posts.find((p) => p.kind === 'reply' && p.fromMember === 'r1');
+  assert.equal(revReply.payload.verdict, 'changes_requested');
+  assert.equal(cStruct.reason, 'max_reworks_reached', '返工后同段自动复审因达 maxReworks 上限停 max_reworks_reached');
+
+  const cProse = h.store.getCase(rlProseOnly.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(reworkSeen.has(cProse.id), false, '无控制块纯正文严禁经正则触发返工');
+  assert.equal(cProse.reason, 'review_unverified');
 });
 
 test('双 45KiB 报告齐卷后 case_detail 远低于 512KiB 且完整原文可经 artifact 读取', async (t) => {

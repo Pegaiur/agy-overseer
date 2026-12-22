@@ -61,8 +61,7 @@ test('start 后续 Run 预留失败（direct 写冲突 BUSY）时当前段收口
     ERROR_CODES.BUSY,
   );
   const busyStartCase = h.store.listCases({}).cases.find((c) => c.title === '预留冲突收口 waiting');
-  assert.ok(busyStartCase);
-  assert.equal(busyStartCase.state, 'waiting', '预留失败不得留下空跑 running Case');
+  assert.equal(busyStartCase, undefined, '原子建案 BUSY 回滚不得留下空跑或残骸 Case');
   assert.ok(holder.receipt.caseId);
 });
 

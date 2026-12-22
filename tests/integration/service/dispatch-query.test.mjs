@@ -6,7 +6,7 @@ import test from 'node:test';
 import { ERROR_CODES, parseInput } from '../../../src/shared/contract.mjs';
 import { makeActor } from '../../support/builders.mjs';
 import { rejectsContractError } from '../../support/asserts.mjs';
-import { waitFor } from '../../support/env.mjs';
+import { delay, waitFor } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
 import { createGate } from '../../support/gate.mjs';
 import { createServiceHarness } from '../../support/harness/service.mjs';
@@ -335,6 +335,10 @@ test('4. 幂等重放仅启一次适配器、跨端回查 request、query(case_*
   assert.equal(cStatus.ok, true);
   assert.equal(cStatus.data.state, 'closed');
   assert.equal('conversationId' in cStatus.data, false);
+  assert.equal(Array.isArray(cStatus.data.unresolvedRunIds), true);
+  assert.equal(Number.isSafeInteger(cStatus.data.activeRunCount), true);
+  assert.ok(cStatus.data.blockingBlind && typeof cStatus.data.blockingBlind.blocked === 'boolean');
+  assert.ok(cStatus.data.exit && cStatus.data.exit.class === 'converged');
 
   const cDetail = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_detail', caseId: disp1.data.caseId } });
   assert.equal(cDetail.ok, true);
@@ -450,4 +454,189 @@ test('5. 完整 Run 生命周期：GPT 自由报告 + 看板读详情/打开现�
   assert.equal(drained.draining, true);
   assert.equal(drained.instanceId, 'inst-int-1');
   assert.equal(Number.isSafeInteger(drained.waitingCases), true);
+});
+
+test('6. case_status 与看板/详情视图一致投影 exit / unresolvedRunIds / blockingBlind / activeRunCount 且盲审零泄漏', async (t) => {
+  const SECRET_REPLY = 'SECRET_BLIND_REPLY_BODY_DO_NOT_LEAK';
+  const SECRET_QUESTION = 'SECRET_ASK_HUMAN_QUESTION_DO_NOT_LEAK';
+  const SECRET_PATH = 'C:\\secret\\blind\\report.md';
+  const pending = new Map();
+
+  const h = createServiceHarness(t, {
+    prefix: 'ovsr-svc-exit-proj-',
+    instanceId: 'inst-exit-1',
+    drivers: [
+      createFakeDriver({
+        id: 'agy-acp',
+        onStart(spec, _ctx, { finish }) {
+          pending.set(spec.runId, finish);
+        },
+      }),
+      createFakeDriver({
+        id: 'codex-gpt',
+        onStart(spec, _ctx, { finish }) {
+          pending.set(spec.runId, finish);
+        },
+      }),
+    ],
+  });
+  h.registerBeforeDispose(() => {
+    for (const finish of pending.values()) {
+      finish({ status: 'cancelled', reason: 'cleanup' });
+    }
+    pending.clear();
+  });
+
+  // 启动带盲审的 review_loop：author 交付后两位评审并行
+  const startRes = await h.call({
+    actor: ROOT_1,
+    op: 'case',
+    input: {
+      action: 'start',
+      requestId: 'req-exit-rl-1',
+      template: 'review_loop',
+      projectPath: h.projRoot,
+      brief: '盲审零泄漏投影测试',
+      maxReworks: 1,
+      members: [
+        { id: 'author', alias: '作者', profile: 'worker', role: 'author', purpose: 'implement', access: 'write' },
+        { id: 'rev1', alias: '评审1', profile: 'gpt-expert', role: 'reviewer', purpose: 'review', access: 'read' },
+        { id: 'rev2', alias: '评审2', profile: 'agy-expert', role: 'reviewer', purpose: 'review', access: 'read' },
+      ],
+    },
+  });
+  assert.equal(startRes.ok, true);
+  const caseId = startRes.data.caseId;
+  const authorRunId = h.store.getCase(caseId).runs[0].id;
+
+  // running 期 case_status.exit 必须为 null，activeRunCount >= 1
+  const runningStatus = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_status', caseId } });
+  assert.equal(runningStatus.ok, true);
+  assert.equal(runningStatus.data.exit, null);
+  assert.equal(runningStatus.data.activeRunCount, 1);
+  assert.deepEqual(runningStatus.data.unresolvedRunIds, []);
+  assert.equal(runningStatus.data.blockingBlind.blocked, false);
+
+  // 作者完成进入盲审齐卷（rev1 / rev2 启动）
+  await waitFor(() => pending.has(authorRunId), { label: 'author started' });
+  pending.get(authorRunId)({ status: 'completed', reason: 'completed', result: { preview: '交付完成' } });
+  pending.delete(authorRunId);
+
+  await waitFor(() => pending.size === 2, { label: 'two reviewers started' });
+  const [rev1Id, rev2Id] = [...pending.keys()];
+
+  // 盲审进行中：case_status 报告 blockingBlind.state='in_flight'，零泄漏
+  const inFlightStatus = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_status', caseId } });
+  assert.equal(inFlightStatus.ok, true);
+  assert.equal(inFlightStatus.data.blindReviewPending, true);
+  assert.equal(inFlightStatus.data.blockingBlind.blocked, true);
+  assert.equal(inFlightStatus.data.blockingBlind.state, 'in_flight');
+  assert.equal(inFlightStatus.data.exit, null);
+
+  // 首位评审交卷含 ask_human.question / preview / reportPath；第二位评审仍未交卷
+  pending.get(rev1Id)({
+    status: 'completed',
+    reason: 'completed',
+    result: {
+      preview: SECRET_REPLY,
+      reportPath: SECRET_PATH,
+      text: `${SECRET_REPLY}\n\`\`\`ovsr-action\n{"action":"ask_human","question":"${SECRET_QUESTION}"}\n\`\`\``,
+    },
+  });
+  pending.delete(rev1Id);
+  await delay(30);
+
+  const partialStatus = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_status', caseId } });
+  const partialSerialized = JSON.stringify(partialStatus.data);
+  for (const secret of [SECRET_REPLY, SECRET_QUESTION, SECRET_PATH]) {
+    assert.equal(partialSerialized.includes(secret), false, `未齐卷 case_status 严禁泄漏：${secret}`);
+  }
+
+  // 第二位评审交卷 -> 齐卷广播并进入 needs_ruling / ask_human
+  pending.get(rev2Id)({
+    status: 'completed',
+    reason: 'completed',
+    result: {
+      preview: 'ok',
+      text: '已审查\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
+    },
+  });
+  pending.delete(rev2Id);
+  await h.assertIdle();
+
+  const waitStatus = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_status', caseId } });
+  assert.equal(waitStatus.ok, true);
+  assert.equal(waitStatus.data.state, 'waiting');
+  assert.equal(waitStatus.data.exit.class, 'needs_ruling');
+  assert.equal(waitStatus.data.exit.reason, 'ask_human');
+  assert.ok(Array.isArray(waitStatus.data.exit.suggestedActions) && waitStatus.data.exit.suggestedActions.length >= 1);
+  assert.equal(JSON.stringify(waitStatus.data).includes(SECRET_QUESTION), false, 'case_status.exit 严禁包含 ask_human.question');
+
+  // 对齐检查：open_board / board_list / board_detail / case_detail / case_list 一致暴露 exit / unresolvedRunIds / blockingBlind / activeRunCount
+  const openBoard = await h.call({ actor: ROOT_1, op: 'open_board', input: {} });
+  const boardList = await h.call({ actor: BOARD_1, op: 'board_list', input: { scope: 'all' } });
+  const boardDetail = await h.call({ actor: BOARD_1, op: 'board_detail', input: { caseId } });
+  const caseDetail = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_detail', caseId, projection: 'compact' } });
+  const caseList = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_list', projection: 'compact' } });
+  for (const [label, item] of [
+    ['open_board', openBoard.data.cases.find((c) => c.caseId === caseId)],
+    ['board_list', boardList.data.cases.find((c) => c.caseId === caseId)],
+    ['board_detail', boardDetail.data],
+    ['case_detail', caseDetail.data],
+    ['case_list', caseList.data.cases.find((c) => c.caseId === caseId)],
+  ]) {
+    assert.ok(item, `${label} 应包含目标委托`);
+    assert.equal(item.exit?.class, 'needs_ruling', `${label} 应暴露 exit.class`);
+    assert.equal(item.exit?.reason, 'ask_human', `${label} 应暴露 exit.reason`);
+    assert.deepEqual(item.unresolvedRunIds, [], `${label} 应暴露 unresolvedRunIds`);
+    assert.ok(item.blockingBlind && typeof item.blockingBlind.blocked === 'boolean', `${label} 应暴露 blockingBlind`);
+    assert.equal(item.activeRunCount, 0, `${label} 应暴露 activeRunCount`);
+  }
+
+  // 歧义出点省略 next -> ruling_direction_required 须通过 Service 透传 suggestedActions
+  const ambiguousResume = await h.call({
+    actor: ROOT_1,
+    op: 'case',
+    input: {
+      action: 'resume',
+      requestId: 'req-exit-ambig-1',
+      caseId,
+      expectedRevision: waitStatus.data.revision,
+    },
+  });
+  assert.equal(ambiguousResume.ok, false);
+  assert.equal(ambiguousResume.error.code, ERROR_CODES.INVALID_INPUT);
+  assert.equal(ambiguousResume.error.reason, 'ruling_direction_required');
+  assert.ok(
+    Array.isArray(ambiguousResume.error.suggestedActions) &&
+    ambiguousResume.error.suggestedActions.includes('resume:rework') &&
+    ambiguousResume.error.suggestedActions.includes('close'),
+  );
+
+  // Batch B2 回归：case_status 必须走轻量 store.getCaseStatus，不得触发重查询 store.getCase
+  const origGetCase = h.store.getCase.bind(h.store);
+  const origGetCaseStatus = h.store.getCaseStatus.bind(h.store);
+  let getCaseCalls = 0;
+  let getCaseStatusCalls = 0;
+  h.store.getCase = (...args) => {
+    getCaseCalls += 1;
+    return origGetCase(...args);
+  };
+  h.store.getCaseStatus = (...args) => {
+    getCaseStatusCalls += 1;
+    return origGetCaseStatus(...args);
+  };
+  try {
+    const lightStatus = await h.call({ actor: ROOT_1, op: 'query', input: { view: 'case_status', caseId } });
+    assert.equal(lightStatus.ok, true);
+    assert.equal(getCaseStatusCalls, 1, 'case_status 应调用 store.getCaseStatus');
+    assert.equal(getCaseCalls, 0, 'case_status 严禁回退调用重查询 store.getCase');
+    assert.deepEqual(lightStatus.data.exit, waitStatus.data.exit, '轻量 case_status exit 投影须与全量结果一致');
+    assert.deepEqual(lightStatus.data.unresolvedRunIds, waitStatus.data.unresolvedRunIds);
+    assert.deepEqual(lightStatus.data.blockingBlind, waitStatus.data.blockingBlind);
+    assert.equal(lightStatus.data.activeRunCount, waitStatus.data.activeRunCount);
+  } finally {
+    h.store.getCase = origGetCase;
+    h.store.getCaseStatus = origGetCaseStatus;
+  }
 });

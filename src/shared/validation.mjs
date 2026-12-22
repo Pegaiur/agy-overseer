@@ -3,6 +3,7 @@ import {
   CASE_PURPOSES,
   RESERVED_WIN_NAMES,
   isPlainObject,
+  isSuggestedAction,
 } from './primitives.mjs';
 import {
   DEFAULT_WORKERS_BY_ID,
@@ -15,6 +16,59 @@ import { decodeWorkspaceInputPath } from './workspace.mjs';
 export const INTERNAL_SALON_REQUEST_PREFIX_RE = /^salon\./i;
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 export const MAX_PROMPT_LEN = 32_768;
+export const MAX_REASON_TOKEN_LEN = 128;
+
+/**
+ * 去重并清洗有限枚举 suggestedActions 数组（最多保留 max 项）。
+ */
+export function sanitizeSuggestedActions(raw, max = 3) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (isSuggestedAction(item) && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+      if (out.length >= max) break;
+    }
+  }
+  return out;
+}
+
+/**
+ * 去重并清洗安全 ID 字符串数组（排除空白、控制字符与超长串）。
+ */
+export function sanitizeUniqueIdList(raw, { maxLen = 256 } = {}) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (
+      typeof item === 'string' &&
+      item.length >= 1 &&
+      item.length <= maxLen &&
+      !CONTROL_CHAR_RE.test(item) &&
+      !/\s/.test(item) &&
+      !seen.has(item)
+    ) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/**
+ * 清洗单 token 原因码（非空、<= maxLen、无空白或控制字符）；不合法时回落 fallback。
+ */
+export function sanitizeReasonToken(raw, fallback = null, maxLen = MAX_REASON_TOKEN_LEN) {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen || CONTROL_CHAR_RE.test(trimmed) || /\s/.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
 
 export { CASE_PURPOSES as PURPOSES };
 
@@ -60,7 +114,7 @@ export function fail(code, message, details = undefined) {
  */
 export function extractContractErrorDetails(details) {
   if (!isPlainObject(details)) return {};
-  return {
+  const out = {
     ...(typeof details.reason === 'string' ? { reason: details.reason } : {}),
     ...(typeof details.projectId === 'string' ? { projectId: details.projectId } : {}),
     ...(typeof details.checkoutRoot === 'string' ? { checkoutRoot: details.checkoutRoot } : {}),
@@ -69,6 +123,15 @@ export function extractContractErrorDetails(details) {
     ...(Array.isArray(details.conflictingRunIds) ? { conflictingRunIds: details.conflictingRunIds } : {}),
     ...(Array.isArray(details.alternatives) ? { alternatives: details.alternatives } : {}),
   };
+  const actions = sanitizeSuggestedActions(details.suggestedActions, 3);
+  if (actions.length > 0) {
+    out.suggestedActions = actions;
+  }
+  const runIds = sanitizeUniqueIdList(details.unresolvedRunIds, { maxLen: 256 });
+  if (runIds.length > 0) {
+    out.unresolvedRunIds = runIds;
+  }
+  return out;
 }
 
 export function assertClosedObject(value, allowedKeys, label) {

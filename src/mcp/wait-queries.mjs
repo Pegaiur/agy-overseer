@@ -7,6 +7,7 @@ import {
   sanitizeAdvisoryItem,
 } from '../shared/contract.mjs';
 import { isActiveRunStatus, isPlainObject, isTerminalRunStatus } from '../shared/primitives.mjs';
+import { sanitizeCompactExit, sanitizeSafeRunIdList } from '../shared/protocol.mjs';
 import { parseWaitId, remainingBudgetMs } from '../shared/wait.mjs';
 
 const CASE_STATE_SET = new Set(CASE_STATES);
@@ -550,7 +551,7 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
     ? (typeof data.reason === 'string' && data.reason.length > 0 ? data.reason : null)
     : undefined;
   const unresolvedRunIds = Array.isArray(data.unresolvedRunIds)
-    ? data.unresolvedRunIds.filter((id) => typeof id === 'string' && id.length > 0)
+    ? sanitizeSafeRunIdList(data.unresolvedRunIds)
     : null;
   const caseRefreshFields = {
     ...(hasOwnReason ? { currentReason } : {}),
@@ -564,7 +565,11 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
   };
 
   if (curSeg < targetSeg) {
+    const reason = `目标委托阶段（${targetSeg}）尚未开始（当前阶段 ${curSeg}），禁止挂载未来阶段。`;
     entry.futureSegmentError = true;
+    if (!entry.futureSegmentReason) {
+      entry.futureSegmentReason = reason;
+    }
     return {
       ok: true,
       kind: 'case',
@@ -576,7 +581,7 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
       currentSegment: curSeg,
       waitId: curWaitId,
       errorCode: ERROR_CODES.INVALID_INPUT,
-      reason: `目标委托阶段（${targetSeg}）尚未开始（当前阶段 ${curSeg}），禁止挂载未来阶段。`,
+      reason,
       permanent: true,
       ...caseRefreshFields,
     };
@@ -600,6 +605,10 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
   }
 
   const waitState = classifyCaseStatus(caseState);
+  const compactExit =
+    waitState !== 'pending' && waitState !== 'error' && caseState !== 'running'
+      ? sanitizeCompactExit(data.exit, { expectedSegment: targetSeg })
+      : null;
   const rawSummary =
     typeof data.activityText === 'string' && data.activityText.length > 0
       ? data.activityText
@@ -627,6 +636,7 @@ export async function queryCaseState(entry, { ipc, actor, deadlineMs, nowMono, s
     waitId: curWaitId,
     summary,
     reason: currentReason ?? null,
+    ...(compactExit ? { exit: compactExit } : {}),
     permanent: waitState === 'settled' || waitState === 'awaiting_human' || waitState === 'error',
     ...caseRefreshFields,
   };

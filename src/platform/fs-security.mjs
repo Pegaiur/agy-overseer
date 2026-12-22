@@ -8,7 +8,7 @@ import {
   isWithinRootWin,
   normalizeWinPath,
 } from '../shared/paths.mjs';
-import { EXTENDED_DRIVE_RE } from '../shared/primitives.mjs';
+import { EXTENDED_DRIVE_RE, MAX_FROZEN_ADDED_FILE_BYTES, isPlainObject } from '../shared/primitives.mjs';
 import { decodeWorkspaceInputPath, foldPathForCompare } from '../shared/workspace.mjs';
 
 const DEFAULT_WINDOWS_SYSTEM_ROOT = 'C:\\Windows';
@@ -693,4 +693,233 @@ export function buildWorkerEnv(baseEnv = process.env, role = 'acp') {
   }
   out.AGY_OVERSEER_WORKER_ROLE = role;
   return out;
+}
+
+const COMPARE_CHUNK_BYTES = 64 * 1024;
+const MAX_FROZEN_MANIFEST_BYTES = 256 * 1024;
+
+function sortedUniqueStrings(arr) {
+  if (!Array.isArray(arr)) return [];
+  return [...new Set(arr.filter((s) => typeof s === 'string' && s.length > 0))].sort();
+}
+
+function sameStringArray(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * 逐字节分块比较两个普通文件是否完全一致（仅使用同步 fd 句柄，不加载全文到内存）。
+ */
+export function areFilesByteEqual(pathA, pathB, { chunkBytes = COMPARE_CHUNK_BYTES, fsImpl = fs } = {}) {
+  let fdA;
+  let fdB;
+  try {
+    fdA = fsImpl.openSync(pathA, 'r');
+    fdB = fsImpl.openSync(pathB, 'r');
+    const stA = fsImpl.fstatSync(fdA);
+    const stB = fsImpl.fstatSync(fdB);
+    if (!stA.isFile() || !stB.isFile()) {
+      return { comparable: false, reason: 'not_file' };
+    }
+    if (stA.size !== stB.size) {
+      return { comparable: true, equal: false };
+    }
+    if (stA.size === 0) {
+      return { comparable: true, equal: true };
+    }
+    const bufA = Buffer.allocUnsafe(Math.min(chunkBytes, stA.size));
+    const bufB = Buffer.allocUnsafe(Math.min(chunkBytes, stB.size));
+    let offset = 0;
+    while (offset < stA.size) {
+      const want = Math.min(chunkBytes, stA.size - offset);
+      const nA = fsImpl.readSync(fdA, bufA, 0, want, offset);
+      const nB = fsImpl.readSync(fdB, bufB, 0, want, offset);
+      if (nA !== nB || nA <= 0) {
+        return { comparable: false, reason: 'short_read' };
+      }
+      if (!bufA.subarray(0, nA).equals(bufB.subarray(0, nB))) {
+        return { comparable: true, equal: false };
+      }
+      offset += nA;
+    }
+    return { comparable: true, equal: true };
+  } catch {
+    return { comparable: false, reason: 'compare_io_error' };
+  } finally {
+    if (fdA !== undefined) {
+      try { fsImpl.closeSync(fdA); } catch {}
+    }
+    if (fdB !== undefined) {
+      try { fsImpl.closeSync(fdB); } catch {}
+    }
+  }
+}
+
+/**
+ * 核验并返回 runsDir/<runId>/files.json 授权真实路径（统一经 realpathSafe 兼容 Windows 8.3 短路径）。
+ */
+export function resolveAuthorizedFrozenJsonPath(runsDir, runId, rawFilesPath, { fsImpl = fs } = {}) {
+  if (typeof runsDir !== 'string' || !runsDir.trim() || !isSafeRunIdSegment(runId)) return null;
+  if (typeof rawFilesPath !== 'string' || !rawFilesPath.trim()) return null;
+  try {
+    const baseDir = path.resolve(runsDir, runId);
+    const expectedPath = path.resolve(baseDir, 'files.json');
+    const rawResolved = path.resolve(rawFilesPath);
+    const realBase = realpathSafe(baseDir, { fsImpl });
+    const realExpected = realpathSafe(expectedPath, { fsImpl });
+    const realTarget = realpathSafe(rawResolved, { fsImpl });
+    const normBase = normalizeWinPath(realBase).toLowerCase();
+    const normExpected = normalizeWinPath(realExpected).toLowerCase();
+    const normTarget = normalizeWinPath(realTarget).toLowerCase();
+    const prefix = normBase.endsWith('\\') ? normBase : `${normBase}\\`;
+    if (!normTarget.startsWith(prefix) || normTarget !== normExpected) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 有界读取并解析授权冻结清单 files.json。
+ */
+export function readAuthorizedFrozenManifest(
+  runsDir,
+  runId,
+  filesPath,
+  { maxBytes = MAX_FROZEN_MANIFEST_BYTES, fsImpl = fs } = {},
+) {
+  if (typeof runsDir !== 'string' || !runsDir.trim() || !isSafeRunIdSegment(runId)) {
+    return { ok: false, reason: 'invalid_archive' };
+  }
+  const realFilesPath = resolveAuthorizedFrozenJsonPath(runsDir, runId, filesPath, { fsImpl });
+  if (!realFilesPath) return { ok: false, reason: 'files_missing' };
+  const raw = readBoundedFileSync({ targetPath: realFilesPath, maxBytes, fsImpl });
+  if (!raw.ok || raw.truncated) {
+    return { ok: false, reason: 'files_invalid' };
+  }
+  try {
+    const parsed = JSON.parse(raw.buffer.toString('utf8'));
+    if (!isPlainObject(parsed)) return { ok: false, reason: 'files_invalid' };
+    const changed = sortedUniqueStrings(parsed.changed);
+    const added = sortedUniqueStrings(parsed.added);
+    const deleted = sortedUniqueStrings(parsed.deleted);
+    const addedMap = new Map();
+    if (Array.isArray(parsed.addedFiles)) {
+      for (const af of parsed.addedFiles) {
+        if (!isPlainObject(af) || typeof af.path !== 'string' || !af.path || typeof af.frozenPath !== 'string') {
+          continue;
+        }
+        addedMap.set(af.path, {
+          path: af.path,
+          frozenPath: af.frozenPath,
+          truncated: af.truncated === true,
+          bytes: Number.isSafeInteger(af.bytes) ? af.bytes : null,
+        });
+      }
+    }
+    return {
+      ok: true,
+      realFilesPath,
+      changed,
+      added,
+      deleted,
+      addedMap,
+      diffTruncated: parsed.diffTruncated === true,
+      hasAddedTruncated: [...addedMap.values()].some((f) => f.truncated),
+    };
+  } catch {
+    return { ok: false, reason: 'files_read_failed' };
+  }
+}
+
+/**
+ * 核验并返回 runsDir/<runId>/added/<relPath> 授权真实路径（统一经 realpathSafe 兼容 Windows 8.3 短路径）。
+ */
+export function resolveAuthorizedAddedFilePath(
+  runsDir,
+  runId,
+  relPath,
+  rawFrozenPath,
+  { maxBytes = MAX_FROZEN_ADDED_FILE_BYTES, fsImpl = fs } = {},
+) {
+  if (typeof runsDir !== 'string' || !runsDir.trim() || !isSafeRunIdSegment(runId)) return null;
+  if (typeof rawFrozenPath !== 'string' || !rawFrozenPath.trim()) return null;
+  try {
+    const candidate = path.resolve(runsDir, runId, 'added', ...relPath.split('/'));
+    const realBase = realpathSafe(path.resolve(runsDir, runId), { fsImpl });
+    const realTarget = realpathSafe(candidate, { fsImpl });
+    const normBase = normalizeWinPath(realBase).toLowerCase();
+    const normTarget = normalizeWinPath(realTarget).toLowerCase();
+    const prefix = normBase.endsWith('\\') ? normBase : `${normBase}\\`;
+    if (!normTarget.startsWith(prefix)) return null;
+    const st = fsImpl.statSync(realTarget);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 逐字节比较前后两次冻结交付产物（diff.patch 与 addedFiles），无法证实等价性时如实返回 comparable: false。
+ */
+export function compareFrozenMaterials({
+  runsDir,
+  curRunId,
+  curManifest,
+  curRealDiffPath,
+  prevRunId,
+  prevFilesPath,
+  prevDiffPath,
+  fsImpl = fs,
+}) {
+  const prevManifestRes = readAuthorizedFrozenManifest(runsDir, prevRunId, prevFilesPath, { fsImpl });
+  if (!prevManifestRes.ok) return { comparable: false, reason: prevManifestRes.reason };
+  const prevRealDiffPath = resolveAuthorizedArtifactPathForDir(runsDir, prevRunId, prevDiffPath, 'diff');
+  if (!prevRealDiffPath) return { comparable: false, reason: 'prev_diff_missing' };
+
+  if (
+    !sameStringArray(curManifest.changed, prevManifestRes.changed) ||
+    !sameStringArray(curManifest.added, prevManifestRes.added) ||
+    !sameStringArray(curManifest.deleted, prevManifestRes.deleted)
+  ) {
+    return { comparable: true, equal: false };
+  }
+  if (curManifest.diffTruncated || prevManifestRes.diffTruncated) {
+    return { comparable: false, reason: 'diff_truncated' };
+  }
+  const diffCmp = areFilesByteEqual(curRealDiffPath, prevRealDiffPath, { fsImpl });
+  if (!diffCmp.comparable || !diffCmp.equal) return diffCmp;
+
+  for (const relPath of curManifest.added) {
+    const curAf = curManifest.addedMap.get(relPath);
+    const prevAf = prevManifestRes.addedMap.get(relPath);
+    if (!curAf || !prevAf) return { comparable: false, reason: 'added_metadata_missing' };
+    if (curAf.truncated || prevAf.truncated) return { comparable: false, reason: 'added_truncated' };
+    if (curAf.bytes !== null && prevAf.bytes !== null && curAf.bytes !== prevAf.bytes) {
+      return { comparable: true, equal: false };
+    }
+    const curAddedPath = resolveAuthorizedAddedFilePath(runsDir, curRunId, relPath, curAf.frozenPath, { fsImpl });
+    const prevAddedPath = resolveAuthorizedAddedFilePath(runsDir, prevRunId, relPath, prevAf.frozenPath, { fsImpl });
+    if (!curAddedPath || !prevAddedPath) return { comparable: false, reason: 'added_missing' };
+    const fileCmp = areFilesByteEqual(curAddedPath, prevAddedPath, { fsImpl });
+    if (!fileCmp.comparable || !fileCmp.equal) return fileCmp;
+  }
+  return { comparable: true, equal: true };
+}
+
+/**
+ * 解析报告/差异产物所在目录（兼容 Windows 盘符与 POSIX 路径）。
+ */
+export function resolveArtifactDirSafe(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return null;
+  const trimmed = filePath.trim();
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^[/\\]{2}\?[/\\]/.test(trimmed)) {
+    return normalizeWinPath(path.win32.dirname(trimmed));
+  }
+  return path.dirname(trimmed);
 }

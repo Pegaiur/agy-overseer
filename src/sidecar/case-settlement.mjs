@@ -7,10 +7,24 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { extractTextPreview } from '../shared/contract.mjs';
 import { normalizeWinPath } from '../shared/paths.mjs';
-import { classifyReviewVerdict, createOvsrActionScanner } from '../shared/peer.mjs';
-import { detectUnverifiedStop, isPlainObject, isTerminalRunStatus } from '../shared/primitives.mjs';
+import { classifyReviewVerdict, createOvsrActionScanner, validateStageAction } from '../shared/peer.mjs';
 import {
+  detectUnverifiedStop,
+  isPlainObject,
+  isProtocolStage,
+  isTerminalRunStatus,
+} from '../shared/primitives.mjs';
+import {
+  createReviewBasis,
+  evaluateReworkSettlement,
+  normalizeTurnContext,
+} from '../shared/protocol.mjs';
+import { sanitizeReasonToken } from '../shared/validation.mjs';
+import {
+  compareFrozenMaterials,
   isSafeRunIdSegment,
+  readAuthorizedFrozenManifest,
+  resolveArtifactDirSafe,
   resolveAuthorizedArtifactPathForDir,
   trimIncompleteUtf8Head,
   trimIncompleteUtf8Tail,
@@ -20,13 +34,163 @@ import { evaluateEndTurnAction } from './peer.mjs';
 const MAX_SETTLEMENT_REPORT_BYTES = 512 * 1024;
 const MAX_SETTLEMENT_TAIL_BYTES = 64 * 1024;
 
-function resolveArtifactDirSafe(filePath) {
-  if (typeof filePath !== 'string' || !filePath.trim()) return null;
-  const trimmed = filePath.trim();
-  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^[/\\]{2}\?[/\\]/.test(trimmed)) {
-    return normalizeWinPath(path.win32.dirname(trimmed));
+function isNewProtocolCase(caseRecord) {
+  return Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
+}
+
+function resolveRunStage(caseRecord, run, triggerPost) {
+  if (isProtocolStage(run?.input?.turnContext?.stage)) {
+    return run.input.turnContext.stage;
   }
-  return path.dirname(trimmed);
+  const phase = run?.input?.phase ?? triggerPost?.payload?.phase ?? null;
+  if (isProtocolStage(phase)) return phase;
+  if (caseRecord?.template === 'single') return 'single';
+  if (caseRecord?.template === 'consult') return 'consult';
+  if (caseRecord?.template === 'salon') {
+    return triggerPost?.payload?.independentReview === true ? 'salon_blind' : 'salon_turn';
+  }
+  if (triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true) {
+    return 'review';
+  }
+  return run?.access === 'write' ? 'implement' : 'review';
+}
+
+function findPreviousValidDelivery({ store = null, caseRecord, currentRun }) {
+  const refId = currentRun?.input?.turnContext?.deliveryPostId ?? currentRun?.input?.deliveryPostId ?? caseRecord?.currentV ?? null;
+  if (Number.isSafeInteger(refId) && refId >= 1) {
+    const hitFromStore = store?.posts?.getPostById
+      ? store.posts.getPostById(refId, { viewer: 'internal_gather' })
+      : null;
+    if (
+      hitFromStore &&
+      hitFromStore.caseId === caseRecord?.id &&
+      hitFromStore.kind === 'delivery' &&
+      hitFromStore.payload?.isValidDelivery !== false &&
+      hitFromStore.sourceRunId !== currentRun?.id
+    ) {
+      return hitFromStore;
+    }
+    const posts = Array.isArray(caseRecord?.posts) ? caseRecord.posts : [];
+    const hit = posts.find(
+      (p) => p && p.id === refId && p.kind === 'delivery' && p.payload?.isValidDelivery !== false && p.sourceRunId !== currentRun?.id,
+    );
+    if (hit) return hit;
+  }
+  const allDeliveries = store?.posts?.listPostsByCaseAndKind && caseRecord?.id
+    ? store.posts.listPostsByCaseAndKind(caseRecord.id, 'delivery', { viewer: 'internal_gather' })
+    : (Array.isArray(caseRecord?.posts) ? caseRecord.posts : []);
+  for (let i = allDeliveries.length - 1; i >= 0; i -= 1) {
+    const p = allDeliveries[i];
+    if (p && p.kind === 'delivery' && p.payload?.isValidDelivery !== false && p.sourceRunId !== currentRun?.id) {
+      return p;
+    }
+  }
+  return null;
+}
+
+function buildDeliveryReviewBasis({ store = null, caseRecord, run, frozenResult, effectiveStage, runsDir }) {
+  const wsMode = caseRecord?.config?.workspace?.mode || 'direct';
+  const scope = Array.isArray(caseRecord?.config?.workspace?.scope)
+    ? caseRecord.config.workspace.scope.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim())
+    : [];
+
+  if (wsMode === 'direct') {
+    return {
+      reviewBasis: createReviewBasis({
+        kind: 'live',
+        workspaceId: run.workspaceId ?? null,
+        ...(scope.length > 0 ? { scope } : {}),
+      }),
+      manifest: null,
+    };
+  }
+
+  // worktree / reuse 仅对写交付冻结产物
+  if (run.access !== 'write') {
+    return { reviewBasis: null, manifest: null };
+  }
+
+  if (!frozenResult.filesPath || !frozenResult.diffPath) {
+    return {
+      reviewBasis: createReviewBasis({
+        kind: 'unavailable',
+        reason: sanitizeReasonToken(frozenResult.freezeWarning || 'frozen_artifacts_missing', 'frozen_artifacts_missing'),
+      }),
+      manifest: null,
+    };
+  }
+
+  const curManifest = readAuthorizedFrozenManifest(runsDir, run.id, frozenResult.filesPath);
+  const curRealDiffPath = resolveAuthorizedArtifactPathForDir(runsDir, run.id, frozenResult.diffPath, 'diff');
+  if (!curManifest.ok || !curRealDiffPath) {
+    return {
+      reviewBasis: createReviewBasis({
+        kind: 'unavailable',
+        reason: sanitizeReasonToken(curManifest.ok ? 'diff_missing' : curManifest.reason, 'frozen_artifacts_unavailable'),
+      }),
+      manifest: null,
+    };
+  }
+
+  const changedCount = curManifest.changed.length;
+  const addedCount = curManifest.added.length;
+  const deletedCount = curManifest.deleted.length;
+  let hasChanges = changedCount + addedCount + deletedCount > 0;
+  let truncated = curManifest.diffTruncated || curManifest.hasAddedTruncated;
+
+  // 返工且相对基线存在改动时，逐字节对比上一有效交付的冻结材料（零 git write-tree、零额外哈希设施）
+  // 无法客观证实相对上一版确有变化时（前版缺失、产物缺失、读取失败或截断），严禁按 hasChanges:true 放行隐式 changed
+  if (hasChanges && effectiveStage === 'rework') {
+    const prevDelivery = findPreviousValidDelivery({ store, caseRecord, currentRun: run });
+    const prevBasis = prevDelivery?.payload?.reviewBasis;
+    const prevFilesPath = prevDelivery?.payload?.filesPath ?? prevBasis?.filesPath ?? null;
+    const prevDiffPath = prevDelivery?.payload?.diffPath ?? prevBasis?.diffPath ?? null;
+    const prevRunId = prevDelivery?.sourceRunId ?? prevDelivery?.payload?.runId ?? null;
+    if (!prevDelivery || !prevFilesPath || !prevDiffPath || !prevRunId || prevRunId === run.id) {
+      return {
+        reviewBasis: createReviewBasis({
+          kind: 'unavailable',
+          reason: !prevDelivery ? 'prev_delivery_missing' : 'prev_artifacts_missing',
+        }),
+        manifest: curManifest,
+      };
+    }
+    const cmp = compareFrozenMaterials({
+      runsDir,
+      curRunId: run.id,
+      curManifest,
+      curRealDiffPath,
+      prevRunId,
+      prevFilesPath,
+      prevDiffPath,
+    });
+    if (!cmp.comparable) {
+      return {
+        reviewBasis: createReviewBasis({
+          kind: 'unavailable',
+          reason: sanitizeReasonToken(cmp.reason, 'frozen_compare_unavailable'),
+        }),
+        manifest: curManifest,
+      };
+    }
+    if (cmp.equal) {
+      hasChanges = false;
+    }
+  }
+
+  return {
+    reviewBasis: createReviewBasis({
+      kind: 'frozen',
+      filesPath: frozenResult.filesPath,
+      diffPath: frozenResult.diffPath,
+      hasChanges,
+      changedCount,
+      addedCount,
+      deletedCount,
+      ...(truncated ? { truncated: true } : {}),
+    }),
+    manifest: curManifest,
+  };
 }
 
 /**
@@ -401,9 +565,17 @@ export function createCaseSettlement({
       // P1-9：在结算推进前读取停止竞争标记（保留真实终态与报告，但禁止再据该 Run 创建任何后继 Run）
       const stoppedDuringSettlement = typeof isRunStopping === 'function' && isRunStopping(currentRun.id);
 
+      const isNewProtocol = isNewProtocolCase(caseBefore);
+      const isAskReply =
+        triggerPost?.kind === 'ask' ||
+        currentRun.input?.phase === 'ask_reply' ||
+        currentRun.input?.turnContext?.via === 'ask_reply';
+      const effectiveStage = resolveRunStage(caseBefore, currentRun, triggerPost);
+
       // 解析回合末 ovsr-action（超长报告优先从真实末尾 64 KiB 切片解析，无法确认完整性时诚实标记 actionParseIncomplete）
       let actionEval = null;
       let actionParseIncomplete = false;
+      let stageValidation = null;
       if (outcome.status === 'completed' && caseBefore) {
         if (reportReadMeta && reportReadMeta.ok === false) {
           const readErr = reportReadMeta.readError || 'report_read_failed';
@@ -476,7 +648,9 @@ export function createCaseSettlement({
               triggerPost,
               posts: caseBefore.posts,
               requireBlock: false,
-              independentReviewActive: caseBefore.blindReviewPending,
+              independentReviewActive: typeof caseBefore.blockingBlind?.blocked === 'boolean'
+                ? caseBefore.blockingBlind.blocked
+                : caseBefore.blindReviewPending,
             });
           } else if (caseBefore.template !== 'single') {
             actionEval = makeIncompleteEval(
@@ -490,7 +664,9 @@ export function createCaseSettlement({
               triggerPost,
               posts: caseBefore.posts,
               requireBlock: false,
-              independentReviewActive: caseBefore.blindReviewPending,
+              independentReviewActive: typeof caseBefore.blockingBlind?.blocked === 'boolean'
+                ? caseBefore.blockingBlind.blocked
+                : caseBefore.blindReviewPending,
             });
           }
         } else {
@@ -501,14 +677,54 @@ export function createCaseSettlement({
             triggerPost,
             posts: caseBefore.posts,
             requireBlock: false,
-            independentReviewActive: caseBefore.blindReviewPending,
+            independentReviewActive: typeof caseBefore.blockingBlind?.blocked === 'boolean'
+              ? caseBefore.blockingBlind.blocked
+              : caseBefore.blindReviewPending,
           });
+        }
+
+        // 新协议按逻辑阶段严格校验 outcome（跨阶段错写判 invalid_action；缺失 outcome 保留语义不误写 actionError）
+        if (isNewProtocol && !isAskReply && actionEval?.ok === true && isProtocolStage(effectiveStage)) {
+          stageValidation = validateStageAction(actionEval, effectiveStage);
+          if (stageValidation.status === 'invalid') {
+            actionEval = {
+              ...actionEval,
+              ok: false,
+              malformed: true,
+              hasAction: true,
+              executed: false,
+              code: stageValidation.code || 'invalid_action',
+              reason: stageValidation.message,
+            };
+          }
         }
       }
 
+      const isConsultContinuationReply =
+        caseBefore.template === 'consult' &&
+        effectiveStage === 'consult' &&
+        currentRun.input?.phase !== 'rework' &&
+        (currentRun.input?.phase === 'ask_return' ||
+          currentRun.input?.phase === 'handover' ||
+          triggerPost?.payload?.kind === 'ask_gather' ||
+          triggerPost?.kind === 'handover');
+      const isSalonContinuationReply =
+        caseBefore.template === 'salon' &&
+        (effectiveStage === 'salon_turn' || effectiveStage === 'salon_blind') &&
+        (currentRun.input?.phase === 'ask_return' ||
+          currentRun.input?.phase === 'handover' ||
+          triggerPost?.payload?.kind === 'ask_gather' ||
+          triggerPost?.kind === 'handover');
       const isReplyTrigger =
-        triggerPost?.kind === 'solicit' ||
-        triggerPost?.kind === 'ask';
+        isAskReply ||
+        isConsultContinuationReply ||
+        isSalonContinuationReply ||
+        (caseBefore.template === 'review_loop' && currentRun.access !== 'write') ||
+        (triggerPost?.kind === 'solicit' &&
+          !(caseBefore.template === 'review_loop' &&
+            triggerPost.payload?.independentReview !== true &&
+            currentRun.access === 'write' &&
+            (currentRun.input?.phase === 'implement' || currentRun.input?.phase === 'rework')));
 
       // R1：reply/delivery 仅保存精简摘要（有界 preview）、结构化 action/verdict 与产物引用，绝不复制长全文到 text/body/rawReport/bodyText
       const artifactDir =
@@ -520,6 +736,16 @@ export function createCaseSettlement({
         (typeof frozenResult.preview === 'string' && frozenResult.preview.trim()) ||
         (outcome.reportText.trim() ? (actionEval?.bodyText || outcome.reportText) : '');
       const boundedPreview = previewSource ? extractTextPreview(previewSource, 400) : null;
+
+      const normalizedRunTc = isPlainObject(currentRun.input?.turnContext)
+        ? (() => {
+            try {
+              return normalizeTurnContext(currentRun.input.turnContext);
+            } catch {
+              return null;
+            }
+          })()
+        : null;
 
       const commonActionMeta = actionEval
         ? {
@@ -539,37 +765,116 @@ export function createCaseSettlement({
         : {};
 
       const isUnknown = outcome.status === 'unknown';
+      const isNonCompleteAction = Boolean(
+        actionEval?.ok === true &&
+        actionEval.action &&
+        actionEval.action.action !== 'complete',
+      );
+      const hasActionError = Boolean(actionEval && actionEval.ok === false && actionEval.hasAction);
+
+      // 计算真实三态 reviewBasis（direct=live 不伪造 0/0/0；worktree/reuse=frozen 且返工时逐字节对比前版；缺产物=unavailable）
+      let deliveryBasisInfo = { reviewBasis: null, manifest: null };
+      if (!isReplyTrigger && outcome.status === 'completed') {
+        try {
+          deliveryBasisInfo = buildDeliveryReviewBasis({
+            store,
+            caseRecord: caseBefore,
+            run: currentRun,
+            frozenResult,
+            effectiveStage,
+            runsDir,
+          });
+        } catch (err) {
+          deliveryBasisInfo = {
+            reviewBasis: createReviewBasis({
+              kind: 'unavailable',
+              reason: sanitizeReasonToken(err?.details?.reason || err?.code || 'review_basis_failed', 'review_basis_failed'),
+            }),
+            manifest: null,
+          };
+        }
+      }
+      const reviewBasis = deliveryBasisInfo.reviewBasis;
+
+      // 新协议 rework 结算判定（仅当非 peer/handover 动作时进入 evaluateReworkSettlement）
+      let reworkDecision = null;
+      let isValidDelivery = false;
+      if (!isReplyTrigger && outcome.status === 'completed') {
+        const isReworkDelivery =
+          caseBefore.template === 'review_loop' &&
+          isNewProtocol &&
+          effectiveStage === 'rework' &&
+          !(actionEval?.ok === true && (actionEval.action?.action === 'ask_peer' || actionEval.action?.action === 'handover'));
+        if (isReworkDelivery) {
+          const reworkActionEval = stageValidation?.status === 'missing'
+            ? { ok: false, code: stageValidation.code }
+            : actionEval;
+          reworkDecision = evaluateReworkSettlement({
+            runStatus: outcome.status,
+            actionEval: reworkActionEval,
+            reviewBasis,
+            anchor: {
+              stage: 'rework',
+              ...(Number.isSafeInteger(normalizedRunTc?.cycle) ? { cycle: normalizedRunTc.cycle } : {}),
+              sourceRunId: currentRun.id,
+              ...(normalizedRunTc?.deliveryPostId ? { deliveryPostId: normalizedRunTc.deliveryPostId } : {}),
+              ...(normalizedRunTc?.broadcastPostId ? { broadcastPostId: normalizedRunTc.broadcastPostId } : {}),
+            },
+          });
+          isValidDelivery = reworkDecision.acceptDelivery === true;
+        } else {
+          isValidDelivery = !hasActionError && !isNonCompleteAction;
+        }
+      }
+
+      const deliveryPayloadBase = {
+        phase: currentRun.input?.phase ?? null,
+        ...(normalizedRunTc ? { turnContext: normalizedRunTc } : {}),
+        runId: currentRun.id,
+        ...(boundedPreview ? { preview: boundedPreview } : {}),
+        diffPath: frozenResult.diffPath ?? null,
+        filesPath: frozenResult.filesPath ?? null,
+        reportPath: frozenResult.reportPath ?? null,
+        ...(artifactDir ? { artifactDir } : {}),
+        ...(reviewBasis ? { reviewBasis } : {}),
+        isValidDelivery,
+        ...(reworkDecision?.outcome ? { outcome: reworkDecision.outcome, implicitOutcome: reworkDecision.implicitOutcome === true } : {}),
+        workspaceId: currentRun.workspaceId ?? null,
+        ...commonActionMeta,
+      };
+      // 仅 frozen 模式记录真实 changed/added/deleted/outOfScope（direct/live 与 unavailable 严禁伪造 0/0/0 空数组）
+      if (reviewBasis?.kind === 'frozen') {
+        deliveryPayloadBase.changed = frozenResult.changed ?? deliveryBasisInfo.manifest?.changed ?? [];
+        deliveryPayloadBase.added = frozenResult.added ?? deliveryBasisInfo.manifest?.added ?? [];
+        deliveryPayloadBase.deleted = frozenResult.deleted ?? deliveryBasisInfo.manifest?.deleted ?? [];
+        deliveryPayloadBase.outOfScope = frozenResult.outOfScope ?? [];
+        if (Array.isArray(frozenResult.scopeGaps)) {
+          deliveryPayloadBase.scopeGaps = frozenResult.scopeGaps;
+        }
+      }
+
       const deliveryPostArg =
         !isReplyTrigger && outcome.status === 'completed'
           ? {
               fromMember: currentRun.memberId,
               refPostId: currentRun.triggerPostId,
-              payload: {
-                phase: currentRun.input?.phase ?? null,
-                runId: currentRun.id,
-                ...(boundedPreview ? { preview: boundedPreview } : {}),
-                diffPath: frozenResult.diffPath ?? null,
-                filesPath: frozenResult.filesPath ?? null,
-                reportPath: frozenResult.reportPath ?? null,
-                ...(artifactDir ? { artifactDir } : {}),
-                changed: frozenResult.changed ?? [],
-                added: frozenResult.added ?? [],
-                deleted: frozenResult.deleted ?? [],
-                outOfScope: frozenResult.outOfScope ?? [],
-                ...(Array.isArray(frozenResult.scopeGaps) ? { scopeGaps: frozenResult.scopeGaps } : {}),
-                workspaceId: currentRun.workspaceId ?? null,
-                ...commonActionMeta,
-              },
+              isValidDelivery,
+              payload: deliveryPayloadBase,
             }
           : null;
 
+      // 新协议彻底退役全文正则 classifyReviewVerdict 自动决策：仅取结构化 outcome 或显式 result.verdict
       const verdictText = reportReadMeta?.truncated
         ? `${actionEval?.bodyText || reportReadMeta.tailText || ''}\n${outcome.reportText || ''}`
         : (actionEval?.bodyText || outcome.reportText);
       const explicitVerdict =
-        frozenResult.verdict ??
-        outcome.result?.verdict ??
-        (isReplyTrigger && !actionParseIncomplete ? classifyReviewVerdict(verdictText) : null);
+        (isNewProtocol && effectiveStage === 'review' && stageValidation?.ok && stageValidation.outcome)
+          ? stageValidation.outcome
+          : (
+              frozenResult.verdict ??
+              outcome.result?.verdict ??
+              (!isNewProtocol && isReplyTrigger && !actionParseIncomplete ? classifyReviewVerdict(verdictText) : null)
+            );
       const explicitNeedsRework =
         typeof frozenResult.needsRework === 'boolean'
           ? frozenResult.needsRework
@@ -582,6 +887,7 @@ export function createCaseSettlement({
               refPostId: triggerPost.id,
               payload: {
                 phase: currentRun.input?.phase ?? triggerPost.payload?.phase ?? null,
+                ...(normalizedRunTc ? { turnContext: normalizedRunTc } : {}),
                 runId: currentRun.id,
                 ...(boundedPreview ? { preview: boundedPreview } : {}),
                 reportPath: frozenResult.reportPath ?? null,
@@ -625,19 +931,56 @@ export function createCaseSettlement({
         }
       }
 
-      // P1-11：驱动明确证明启前未投递（preStartBlocked===true，含 Codex bound 后 preSendBusy）统一退回预算；unknown 绝不退款
+      // 驱动明确证明启前未投递（preStartBlocked===true，含 Codex bound 后 preSendBusy）统一退回预算；unknown 绝不退款
       const effectiveRefundBudget =
         !isUnknown &&
         (refundBudget || outcome.preStartBlocked === true);
 
-      const settleRes = store.settleRun({
+      // 轮内 ask_peer 子 Run：独立结算并通知 waiter，绝不推进 Case 状态机
+      if (isInlineChild) {
+        const settleRes = store.settleRun({
+          runId: currentRun.id,
+          instanceId: activeInstanceId,
+          status: outcome.status,
+          reason: outcome.reason,
+          activityText: outcome.activityText ?? outcome.message ?? null,
+          result: frozenResult,
+          releaseWrite: !isUnknown,
+          releaseSession: !isUnknown,
+          refundBudget: effectiveRefundBudget,
+          ...(outcome.preStartBlocked === true ? { preStartBlocked: true } : {}),
+          ...(returnHoldPostId !== null ? { returnHoldPostId } : {}),
+          deliveryPost: deliveryPostArg,
+          replyPost: replyPostArg,
+        });
+        settledRun = settleRes.run;
+        settledPost = settleRes.post ?? null;
+        peerCoordinator.revokeToken(currentRun.id);
+        peerCoordinator.notifyPeerChildSettled(currentRun.id, settledRun, settledPost);
+        return { skipped: false, inline: true };
+      }
+
+      // 单事务原子结算 + 有效交付判定 + 唯一广播 + SAVEPOINT 保护后继预留与 ExitFact 落账
+      let plannedLaunchMeta = null;
+      let plannedSummary = null;
+      const askRefundHold =
+        stoppedDuringSettlement && triggerPost?.kind === 'ask' && triggerPost.payload?.inline !== true
+          ? (() => {
+              const sibs = (caseBefore.runs || []).filter(
+                (r) => r.triggerPostId === triggerPost.id && r.id !== currentRun.id,
+              );
+              const anyAliveOrDone = sibs.some((r) => r.status === 'starting' || r.status === 'running' || r.status === 'stopping' || r.status === 'completed');
+              return anyAliveOrDone ? null : triggerPost.id;
+            })()
+          : null;
+
+      const commitRes = store.commitRunSettlementAndAdvance({
         runId: currentRun.id,
         instanceId: activeInstanceId,
         status: outcome.status,
         reason: outcome.reason,
         activityText: outcome.activityText ?? outcome.message ?? null,
         result: frozenResult,
-        // unknown 诚实保留未核实写占位与会话/记忆占位，且不退款
         releaseWrite: !isUnknown,
         releaseSession: !isUnknown,
         refundBudget: effectiveRefundBudget,
@@ -645,39 +988,49 @@ export function createCaseSettlement({
         ...(returnHoldPostId !== null ? { returnHoldPostId } : {}),
         deliveryPost: deliveryPostArg,
         replyPost: replyPostArg,
+        updateCurrentV: deliveryPostArg ? isValidDelivery : undefined,
+        expectedSegment: currentRun.segment,
+        stoppedDuringSettlement: caseBefore.template === 'single' ? false : stoppedDuringSettlement,
+        advance: askRefundHold !== null ? { refundHoldPostId: askRefundHold, refundHold: true } : null,
+        planAdvance: (txState) => {
+          const planned = advancer.planAdvanceAfterRunSettled({
+            caseRecord: txState.caseRecord,
+            settledRun: txState.settledRun,
+            settledPost: txState.settledPost,
+            triggerPost,
+            actionEval,
+            reworkDecision,
+            stoppedDuringSettlement,
+          });
+          plannedLaunchMeta = planned?.launchMeta ?? null;
+          plannedSummary = planned?.summary ?? null;
+          return planned?.directive ?? null;
+        },
       });
 
-      settledRun = settleRes.run;
-      settledPost = settleRes.post ?? null;
-
-      // 撤销临时轮内 peerToken
+      settledRun = commitRes.run;
+      settledPost = commitRes.post ?? null;
       peerCoordinator.revokeToken(currentRun.id);
 
-      // 若是轮内 ask 子 Run，先通知 waiter 立即唤醒（迟答只归档不推进）
-      if (isInlineChild) {
-        peerCoordinator.notifyPeerChildSettled(currentRun.id, settledRun, settledPost);
-        return { skipped: false, inline: true };
+      if (!commitRes.savepointRolledBack && plannedLaunchMeta) {
+        if (plannedLaunchMeta.kind === 'pending_handover') {
+          pendingHandover = {
+            caseRecord: commitRes.case,
+            run: settledRun,
+            evaluation: plannedLaunchMeta.evaluation,
+            triggerPost: plannedLaunchMeta.triggerPost ?? triggerPost,
+          };
+          markPendingHandoverStart?.(settledRun.id);
+        } else if (commitRes.reservedRuns?.length > 0 && typeof advancer.materializeLaunchItems === 'function') {
+          launchItems = advancer.materializeLaunchItems({
+            caseRecord: commitRes.case,
+            advanceResult: commitRes,
+            launchMeta: plannedLaunchMeta,
+          });
+        }
       }
-
-      // 4) 重新读取最新 Case 状态（严守 pause 先于末答不自动公开/返工，无 await 间隙！）
-      const freshCase = store.getCase(currentRun.caseId, { viewer: 'internal_gather' });
-      const adv = advancer.advanceAfterRunSettledSync({
-        caseRecord: freshCase,
-        settledRun,
-        settledPost,
-        triggerPost,
-        actionEval,
-        stoppedDuringSettlement,
-      });
-      if (adv?.action === 'pending_handover') {
-        pendingHandover = { caseRecord: freshCase, run: settledRun, evaluation: adv.evaluation };
-        markPendingHandoverStart?.(settledRun.id);
-      }
-      if (Array.isArray(adv?.launchItems) && adv.launchItems.length > 0) {
-        launchItems = adv.launchItems;
-      }
-      settledResultSummary = adv;
-      return { skipped: false, inline: false, adv };
+      settledResultSummary = plannedSummary;
+      return { skipped: false, inline: false, adv: plannedSummary };
     });
 
     if (syncOutcome?.skipped) {

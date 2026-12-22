@@ -1,0 +1,1053 @@
+// v4 Cases Runs 子域：排他键校验、预算与 return_holds、广播显式布尔绑定、Run 预留/事件/结算（零静态 node:sqlite）。
+import { ContractError, ERROR_CODES, extractTextPreview } from '../shared/contract.mjs';
+import {
+  detectUnverifiedStop,
+  isEquivalentSessionKey,
+  isPlainObject,
+  isTerminalRunStatus,
+  normalizeCodexThreadKey,
+} from '../shared/primitives.mjs';
+import { parseExecutionSnapshot } from '../shared/workers.mjs';
+import { foldPathForCompare } from '../shared/workspace.mjs';
+import {
+  assertActiveInstanceId,
+  isUniqueConstraintError,
+  parseStoredJson,
+} from './common.mjs';
+import { hydrateRunRaw } from './cases-queries.mjs';
+import { normalizeWorkspaceMeta } from './cases-workspaces.mjs';
+
+export function normalizeMemberSessionKey(rawKey, adapter = null) {
+  if (typeof rawKey !== 'string') return null;
+  const trimmed = rawKey.trim();
+  if (!trimmed) return null;
+  return adapter === 'codex-gpt' && !trimmed.includes(':')
+    ? normalizeCodexThreadKey(trimmed)
+    : trimmed;
+}
+
+function getSessionKeyEquivalents(sessArg) {
+  if (typeof sessArg !== 'string' || !sessArg) return [null, null];
+  if (sessArg.startsWith('codex-thread:')) {
+    const bare = sessArg.slice('codex-thread:'.length);
+    return [sessArg, bare || sessArg];
+  }
+  if (!sessArg.includes(':')) {
+    return [sessArg, `codex-thread:${sessArg}`];
+  }
+  return [sessArg, sessArg];
+}
+
+function extractExclusiveKeysFromEvent(event, adapter = null) {
+  const binding = isPlainObject(event?.binding) ? event.binding : {};
+  const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const rawSess = pick(event?.sessionKey) ?? pick(binding.sessionKey);
+  const rawThreadId = pick(binding.threadId);
+  const rawOtherSess = pick(binding.acpSessionId) ?? pick(binding.sessionId);
+  let sessionKey = null;
+  if (rawSess) {
+    sessionKey = normalizeMemberSessionKey(rawSess, adapter);
+  } else if (rawThreadId) {
+    sessionKey = normalizeCodexThreadKey(rawThreadId);
+  } else if (rawOtherSess) {
+    sessionKey = rawOtherSess;
+  }
+  const rawMemoryKey = pick(event?.memoryKey) ?? pick(binding.memoryKey);
+  const rawHermesHome = pick(binding.hermesHome);
+  const memoryKey =
+    rawMemoryKey ??
+    (rawHermesHome ? `hermes-home:${foldPathForCompare(rawHermesHome)}` : null);
+  return { sessionKey, memoryKey };
+}
+
+export function defaultAdapterForMember(member) {
+  if (member.adapter) return member.adapter;
+  if (member.workerId === 'gpt-expert') return 'codex-gpt';
+  return 'agy-acp';
+}
+
+function buildExecutionPayload(member, adapter, snapshot) {
+  if (snapshot !== undefined && snapshot !== null) {
+    const parsed = parseExecutionSnapshot(snapshot);
+    if (!parsed) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'executionSnapshot 校验失败。');
+    }
+    return parsed;
+  }
+  return {
+    snapshotVersion: 1,
+    workerId: member.workerId,
+    label: member.alias || member.workerId,
+    registryRevision: 0,
+    adapter,
+    role: adapter === 'codex-gpt' ? 'gpt' : adapter === 'hermes-acp' ? 'hermes' : 'acp',
+    model: null,
+    thoughtLevel: null,
+    ...(member.memoryScope ? { memoryScope: member.memoryScope } : {}),
+    ...(member.inlinePeer ? { inlinePeer: true } : {}),
+  };
+}
+
+/**
+ * 将 reserve 指令中的显式布尔广播绑定字段解析为真实的整数 broadcastPostId，并剥离绑定控制键。
+ * 已彻底移除 '$broadcast' 字符串哨兵。
+ */
+export function resolveBroadcastBindingsInReserve(reserve, bcId) {
+  if (!isPlainObject(reserve)) {
+    return { triggerPostId: null, triggerPost: null, runs: [] };
+  }
+  const hasBcId = Number.isSafeInteger(bcId) && bcId >= 1;
+  const resolvedTriggerPostId = reserve.useBroadcastPostId === true && hasBcId
+    ? bcId
+    : (reserve.triggerPostId ?? null);
+
+  let resolvedTriggerPost = reserve.triggerPost ?? null;
+  if (isPlainObject(resolvedTriggerPost)) {
+    const {
+      bindRefPostIdToBroadcast = false,
+      bindGatherPostIdToBroadcast = false,
+      bindTurnContextBroadcastToBroadcast = false,
+      ...restTp
+    } = resolvedTriggerPost;
+    const tpPayload = isPlainObject(restTp.payload) ? { ...restTp.payload } : {};
+    if (hasBcId && bindGatherPostIdToBroadcast === true) {
+      tpPayload.gatherPostId = bcId;
+    }
+    if (hasBcId && bindTurnContextBroadcastToBroadcast === true && isPlainObject(tpPayload.turnContext)) {
+      tpPayload.turnContext = { ...tpPayload.turnContext, broadcastPostId: bcId };
+    }
+    resolvedTriggerPost = {
+      ...restTp,
+      refPostId: hasBcId && bindRefPostIdToBroadcast === true ? bcId : (restTp.refPostId ?? null),
+      payload: tpPayload,
+    };
+  }
+
+  const resolvedRuns = (reserve.runs ?? []).map((spec) => {
+    if (!isPlainObject(spec)) return spec;
+    const {
+      bindGatherPostIdToBroadcast = false,
+      bindTurnContextBroadcastToBroadcast = false,
+      ...restSpec
+    } = spec;
+    if (!isPlainObject(restSpec.input) || (!bindGatherPostIdToBroadcast && !bindTurnContextBroadcastToBroadcast)) {
+      return restSpec;
+    }
+    const nextInput = { ...restSpec.input };
+    if (hasBcId && bindGatherPostIdToBroadcast === true) {
+      nextInput.gatherPostId = bcId;
+    }
+    if (hasBcId && bindTurnContextBroadcastToBroadcast === true && isPlainObject(nextInput.turnContext)) {
+      nextInput.turnContext = { ...nextInput.turnContext, broadcastPostId: bcId };
+    }
+    return { ...restSpec, input: nextInput };
+  });
+
+  return {
+    triggerPostId: resolvedTriggerPostId,
+    triggerPost: resolvedTriggerPost,
+    runs: resolvedRuns,
+  };
+}
+
+/**
+ * 装配 Cases Runs 子域（全部静态 SQL 在初始化期预编译）。
+ */
+export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
+  const { db } = ctx;
+
+  const stmtCaseById = db.prepare('SELECT * FROM cases WHERE id = ?');
+  const stmtRunById = db.prepare('SELECT * FROM runs WHERE id = ?');
+  const stmtActiveRunsByKey = db.prepare(
+    `SELECT id, case_id, status, session_key, memory_key
+     FROM runs
+     WHERE released_at IS NULL AND (session_key IN (?, ?) OR memory_key = ?)`,
+  );
+  const stmtOpenCaseRunsByKey = db.prepare(
+    `SELECT r.id, r.case_id, r.session_key, r.memory_key
+     FROM runs r
+     JOIN cases c ON c.id = r.case_id
+     WHERE c.state <> 'closed' AND c.id <> ? AND (r.session_key IN (?, ?) OR r.memory_key = ?)`,
+  );
+  const stmtOpenCasesOther = db.prepare(
+    "SELECT id, state, members_json FROM cases WHERE state <> 'closed' AND id <> ?",
+  );
+  const stmtInsertRun = db.prepare(
+    `INSERT INTO runs (
+      id, case_id, segment, trigger_post_id, member_id, workspace_id,
+      adapter, purpose, access, instance_id, input_json, execution_json,
+      binding_json, session_key, memory_key, turn_id, status, reason,
+      send_state, activity_text, result_json, created_at, started_at, updated_at, ended_at, released_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+  );
+  const stmtUpdateCaseMembers = db.prepare(
+    'UPDATE cases SET members_json = ?, updated_at = ? WHERE id = ?',
+  );
+  const stmtUpdateCaseBudget = db.prepare(
+    'UPDATE cases SET remaining_runs = ?, return_holds_json = ?, updated_at = ? WHERE id = ?',
+  );
+  const stmtUpdateCaseBudgetAndMembers = db.prepare(
+    'UPDATE cases SET remaining_runs = ?, return_holds_json = ?, members_json = ?, updated_at = ? WHERE id = ?',
+  );
+  const stmtUpdateCaseCurrentV = db.prepare(
+    'UPDATE cases SET current_v = ?, updated_at = ? WHERE id = ?',
+  );
+  const stmtApplyRunEvent = db.prepare(
+    `UPDATE runs
+     SET status = ?,
+         send_state = ?,
+         activity_text = ?,
+         turn_id = ?,
+         session_key = ?,
+         memory_key = ?,
+         binding_json = ?,
+         execution_json = ?,
+         started_at = ?,
+         updated_at = ?
+     WHERE id = ?`,
+  );
+  const stmtSettleRun = db.prepare(
+    `UPDATE runs
+     SET status = ?,
+         reason = ?,
+         activity_text = COALESCE(?, activity_text),
+         result_json = COALESCE(?, result_json),
+         updated_at = ?,
+         ended_at = COALESCE(ended_at, ?),
+         released_at = COALESCE(released_at, ?)
+     WHERE id = ?`,
+  );
+
+  function resolveInstanceId(explicit) {
+    const id = typeof explicit === 'string' && explicit.trim()
+      ? explicit.trim()
+      : ctx.getActiveInstanceId();
+    if (!id) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '缺少有效的 instanceId。');
+    }
+    return id;
+  }
+
+  /**
+   * 事务内统一预算与返航预留退回（refundBudget 与 settleRun 共用单一真相源）。
+   */
+  function refundBudgetInTx({
+    caseRow,
+    amount = 0,
+    holdPostId = null,
+    refundHold = true,
+    restoreHoldPostId = null,
+    ts,
+  }) {
+    const returnHolds = parseStoredJson(caseRow.return_holds_json, 'cases.return_holds_json');
+    let addBack = Number.isSafeInteger(amount) && amount > 0 ? amount : 0;
+    if (holdPostId !== null && holdPostId !== undefined) {
+      const key = String(holdPostId);
+      const held = Number(returnHolds[key] || 0);
+      if (held > 0) {
+        delete returnHolds[key];
+        if (refundHold) addBack += held;
+      }
+    }
+    if (restoreHoldPostId !== null && restoreHoldPostId !== undefined) {
+      const restoreKey = String(restoreHoldPostId);
+      returnHolds[restoreKey] = Number(returnHolds[restoreKey] || 0) + 1;
+    }
+    const remainingRuns = caseRow.remaining_runs + addBack;
+    stmtUpdateCaseBudget.run(remainingRuns, JSON.stringify(returnHolds), ts, caseRow.id);
+    return { caseId: caseRow.id, remainingRuns, returnHolds, refunded: addBack };
+  }
+
+  function syncMemberKeysInTx(caseId, memberId, { sessionKey = null, memoryKey = null }, ts) {
+    const cleanSess = typeof sessionKey === 'string' && sessionKey.trim() ? sessionKey.trim() : null;
+    const cleanMem = typeof memoryKey === 'string' && memoryKey.trim() ? memoryKey.trim() : null;
+    if (!cleanSess && !cleanMem) return;
+    const caseRow = stmtCaseById.get(caseId);
+    if (!caseRow) return;
+    const members = parseStoredJson(caseRow.members_json, 'cases.members_json');
+    if (!Array.isArray(members)) return;
+    let changed = false;
+    const nextMembers = members.map((m) => {
+      if (!m || m.id !== memberId) return m;
+      const copy = { ...m };
+      if (cleanSess && copy.sessionKey !== cleanSess) {
+        copy.sessionKey = cleanSess;
+        changed = true;
+      }
+      if (cleanMem && copy.memoryKey !== cleanMem) {
+        copy.memoryKey = cleanMem;
+        changed = true;
+      }
+      return copy;
+    });
+    if (changed) {
+      stmtUpdateCaseMembers.run(JSON.stringify(nextMembers), ts, caseId);
+    }
+  }
+
+  function checkExclusiveKeysInTx({ caseId, excludeRunId = null, sessionKey = null, memoryKey = null }) {
+    if (!sessionKey && !memoryKey) return;
+    const sessArg = sessionKey ?? null;
+    const memArg = memoryKey ?? null;
+    const [sessKeyA, sessKeyB] = getSessionKeyEquivalents(sessArg);
+
+    const runHits = stmtActiveRunsByKey.all(sessKeyA, sessKeyB, memArg);
+    for (const hit of runHits) {
+      if (excludeRunId && hit.id === excludeRunId) continue;
+      if (sessArg && isEquivalentSessionKey(hit.session_key, sessArg)) {
+        throw new ContractError(
+          ERROR_CODES.BUSY,
+          `session_key=${sessArg} 仍被未释放 Run（${hit.id}）占用。`,
+          { reason: 'session_key_busy', conflictingRunIds: [hit.id] },
+        );
+      }
+      if (memArg && hit.memory_key === memArg) {
+        throw new ContractError(
+          ERROR_CODES.BUSY,
+          `memory_key=${memArg} 仍被未释放 Run（${hit.id}）占用。`,
+          { reason: 'memory_key_busy', conflictingRunIds: [hit.id] },
+        );
+      }
+    }
+
+    const openRunHits = stmtOpenCaseRunsByKey.all(caseId, sessKeyA, sessKeyB, memArg);
+    for (const hit of openRunHits) {
+      if (excludeRunId && hit.id === excludeRunId) continue;
+      if (sessArg && isEquivalentSessionKey(hit.session_key, sessArg)) {
+        throw new ContractError(
+          ERROR_CODES.BUSY,
+          `session_key=${sessArg} 仍被未关闭委托（${hit.case_id}）的历史 Run（${hit.id}）占用。`,
+          { reason: 'session_key_busy', conflictingCaseId: hit.case_id, conflictingRunIds: [hit.id] },
+        );
+      }
+      if (memArg && hit.memory_key === memArg) {
+        throw new ContractError(
+          ERROR_CODES.BUSY,
+          `memory_key=${memArg} 仍被未关闭委托（${hit.case_id}）的历史 Run（${hit.id}）占用。`,
+          { reason: 'memory_key_busy', conflictingCaseId: hit.case_id, conflictingRunIds: [hit.id] },
+        );
+      }
+    }
+
+    const otherOpenCases = stmtOpenCasesOther.all(caseId);
+    for (const c of otherOpenCases) {
+      const members = parseStoredJson(c.members_json, 'cases.members_json');
+      if (!Array.isArray(members)) continue;
+      for (const m of members) {
+        if (sessArg && isEquivalentSessionKey(m?.sessionKey, sessArg)) {
+          throw new ContractError(
+            ERROR_CODES.BUSY,
+            `session_key=${sessArg} 仍被未关闭委托（${c.id}, state=${c.state}）占用。`,
+            { reason: 'session_key_busy', conflictingCaseId: c.id },
+          );
+        }
+        if (memArg && m?.memoryKey === memArg) {
+          throw new ContractError(
+            ERROR_CODES.BUSY,
+            `memory_key=${memArg} 仍被未关闭委托（${c.id}, state=${c.state}）占用。`,
+            { reason: 'memory_key_busy', conflictingCaseId: c.id },
+          );
+        }
+      }
+    }
+  }
+
+  function reserveAndInsertRunsInTx({
+    caseRow,
+    segment,
+    triggerPostId,
+    runSpecs,
+    instanceId,
+    ts,
+    returnHoldForPostId = null,
+    returnHoldCount = 0,
+    useReturnHoldPostId = null,
+  }) {
+    if (!Array.isArray(runSpecs) || runSpecs.length === 0) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns 至少需要 1 个 Run 描述。');
+    }
+    const members = parseStoredJson(caseRow.members_json, 'cases.members_json');
+    const memberList = Array.isArray(members) ? members.map((m) => (m ? { ...m } : m)) : [];
+    const memberById = new Map(memberList.filter(Boolean).map((m) => [m.id, m]));
+    let membersDirty = false;
+    const returnHolds = parseStoredJson(caseRow.return_holds_json, 'cases.return_holds_json');
+    let nextRemaining = caseRow.remaining_runs;
+
+    if (useReturnHoldPostId !== null && useReturnHoldPostId !== undefined) {
+      const holdKey = String(useReturnHoldPostId);
+      const held = Number(returnHolds[holdKey] || 0);
+      if (held < runSpecs.length) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `return_holds[${holdKey}] 预留返航额度不足（持有 ${held}，需要 ${runSpecs.length}）。`,
+          { reason: 'return_hold_insufficient', held, needed: runSpecs.length },
+        );
+      }
+      const left = held - runSpecs.length;
+      if (left === 0) delete returnHolds[holdKey];
+      else returnHolds[holdKey] = left;
+    } else {
+      const holdAdd = returnHoldForPostId !== null && returnHoldForPostId !== undefined ? Math.max(0, returnHoldCount) : 0;
+      const needed = runSpecs.length + holdAdd;
+      if (nextRemaining < needed) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `委托 ${caseRow.id} 运行预算不足（剩余 ${nextRemaining}，需要 ${needed}）。`,
+          { reason: 'budget_exhausted', remainingRuns: nextRemaining, needed },
+        );
+      }
+      nextRemaining -= needed;
+      if (holdAdd > 0) {
+        const holdKey = String(returnHoldForPostId);
+        returnHolds[holdKey] = Number(returnHolds[holdKey] || 0) + holdAdd;
+      }
+    }
+
+    const batchSessionKeys = new Set();
+    const batchMemoryKeys = new Set();
+    const batchWriteWorkspaceKeys = new Set();
+    const createdRuns = [];
+    const caseConfig = parseStoredJson(caseRow.config_json, 'cases.config_json');
+    const caseWs = isPlainObject(caseConfig.workspace) ? caseConfig.workspace : null;
+    const fallbackCaseWs =
+      caseWs &&
+      (caseWs.mode === 'direct' || !caseWs.mode) &&
+      (caseWs.checkoutRoot || caseWs.checkoutKey)
+        ? caseWs
+        : null;
+
+    for (const spec of runSpecs) {
+      const member = memberById.get(spec.memberId);
+      if (!member) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, `成员 ${spec.memberId} 不在委托 ${caseRow.id} 名册中。`);
+      }
+      const purpose = spec.purpose ?? member.purpose ?? 'research';
+      const access = spec.access ?? member.access ?? (purpose === 'implement' ? 'write' : 'read');
+      const adapter = spec.adapter ?? defaultAdapterForMember(member);
+      const rawSessionKey = Object.hasOwn(spec, 'sessionKey') ? (spec.sessionKey ?? null) : (member.sessionKey ?? null);
+      const sessionKey = normalizeMemberSessionKey(rawSessionKey, adapter);
+      const memoryKey = Object.hasOwn(spec, 'memoryKey') ? (spec.memoryKey ?? null) : (member.memoryKey ?? null);
+      if (sessionKey) {
+        if (batchSessionKeys.has(sessionKey)) {
+          throw new ContractError(ERROR_CODES.BUSY, `同批运行存在重复 session_key：${sessionKey}`, { reason: 'session_key_busy' });
+        }
+        batchSessionKeys.add(sessionKey);
+      }
+      if (memoryKey) {
+        if (batchMemoryKeys.has(memoryKey)) {
+          throw new ContractError(ERROR_CODES.BUSY, `同批运行存在重复 memory_key：${memoryKey}`, { reason: 'memory_key_busy' });
+        }
+        batchMemoryKeys.add(memoryKey);
+      }
+
+      checkExclusiveKeysInTx({ caseId: caseRow.id, sessionKey, memoryKey });
+      if (sessionKey && member.sessionKey !== sessionKey) {
+        member.sessionKey = sessionKey;
+        membersDirty = true;
+      }
+      if (memoryKey && member.memoryKey !== memoryKey) {
+        member.memoryKey = memoryKey;
+        membersDirty = true;
+      }
+
+      const baseExecPayload = buildExecutionPayload(member, adapter, spec.executionSnapshot ?? spec.execution);
+      const execPayload =
+        useReturnHoldPostId !== null && useReturnHoldPostId !== undefined
+          ? { ...baseExecPayload, returnHoldFundedPostId: useReturnHoldPostId }
+          : baseExecPayload;
+
+      let wsRow = null;
+      if (spec.workspaceId) {
+        wsRow = workspacesDomain.internal.getWorkspaceRowById(spec.workspaceId);
+        if (!wsRow) {
+          throw new ContractError(ERROR_CODES.NOT_FOUND, `工作树不存在：${spec.workspaceId}`);
+        }
+      } else if (spec.workspace || (access === 'write' && !spec.deferWorkspaceLock)) {
+        const desc = normalizeWorkspaceMeta(
+          caseWs?.checkoutRoot ?? caseRow.project_root,
+          spec.workspace ?? fallbackCaseWs,
+        );
+        wsRow = workspacesDomain.internal.ensureWorkspaceRowInTx(desc, ts);
+      }
+
+      if (access === 'write' && wsRow) {
+        if (batchWriteWorkspaceKeys.has(wsRow.id)) {
+          throw new ContractError(ERROR_CODES.BUSY, `同批运行不允许双写同一工作树：${wsRow.checkout_root}`, { reason: 'workspace_busy' });
+        }
+        batchWriteWorkspaceKeys.add(wsRow.id);
+      }
+
+      const runId = spec.runId || `run-${ctx.idGenerator()}`;
+      try {
+        stmtInsertRun.run(
+          runId,
+          caseRow.id,
+          segment,
+          triggerPostId,
+          member.id,
+          wsRow ? wsRow.id : null,
+          adapter,
+          purpose,
+          access,
+          instanceId,
+          JSON.stringify(isPlainObject(spec.input) ? spec.input : {}),
+          JSON.stringify(execPayload),
+          JSON.stringify(isPlainObject(spec.binding) ? spec.binding : {}),
+          sessionKey,
+          memoryKey,
+          ts,
+          ts,
+        );
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          const msg = String(err?.message || '');
+          if (/session_key/i.test(msg)) {
+            throw new ContractError(ERROR_CODES.BUSY, `session_key=${sessionKey} 已被其他活跃运行占用。`, { reason: 'session_key_busy' });
+          }
+          if (/memory_key/i.test(msg)) {
+            throw new ContractError(ERROR_CODES.BUSY, `memory_key=${memoryKey} 已被其他活跃运行占用。`, { reason: 'memory_key_busy' });
+          }
+          throw new ContractError(ERROR_CODES.REQUEST_CONFLICT, `Run 唯一约束冲突：${msg}`);
+        }
+        throw err;
+      }
+
+      if (access === 'write' && wsRow) {
+        workspacesDomain.internal.acquireWorkspaceWriteInTx(wsRow.id, caseRow.id, runId, ts);
+      }
+      createdRuns.push(hydrateRunRaw(stmtRunById.get(runId)));
+    }
+
+    if (membersDirty) {
+      stmtUpdateCaseBudgetAndMembers.run(
+        nextRemaining,
+        JSON.stringify(returnHolds),
+        JSON.stringify(memberList),
+        ts,
+        caseRow.id,
+      );
+    } else {
+      stmtUpdateCaseBudget.run(nextRemaining, JSON.stringify(returnHolds), ts, caseRow.id);
+    }
+
+    return {
+      runs: createdRuns,
+      remainingRuns: nextRemaining,
+      returnHolds,
+    };
+  }
+
+  function appendTriggerPostInTx({ caseId, segment, triggerPost, ts }) {
+    const postKind = triggerPost.kind;
+    if (postKind === 'solicit') {
+      return postsDomain.internal.appendSolicitPostInTx({
+        caseId,
+        segment,
+        fromMember: triggerPost.fromMember ?? null,
+        toMembers: triggerPost.toMembers ?? [],
+        refPostId: triggerPost.refPostId ?? null,
+        sourceRunId: triggerPost.sourceRunId ?? null,
+        payload: triggerPost.payload ?? {},
+        createdAt: triggerPost.createdAt ?? ts,
+      });
+    }
+    const postRes = postsDomain.internal.appendRunPostInTx({
+      caseId,
+      segment,
+      kind: postKind,
+      fromMember: triggerPost.fromMember ?? null,
+      toMembers: triggerPost.toMembers ?? [],
+      refPostId: triggerPost.refPostId ?? null,
+      sourceRunId: triggerPost.sourceRunId ?? null,
+      payload: triggerPost.payload ?? {},
+      createdAt: triggerPost.createdAt ?? ts,
+    });
+    if (!postRes.created) {
+      throw new ContractError(
+        ERROR_CODES.REQUEST_CONFLICT,
+        `运行 ${triggerPost.sourceRunId ?? ''} 已落账过 ${postKind} 帖（#${postRes.post?.id}），跳过重复执行。`,
+        { reason: 'duplicate_action', postId: postRes.post?.id ?? null },
+      );
+    }
+    return postRes.post;
+  }
+
+  function reserveTriggerPostAndRunsInTx({
+    caseRow,
+    segment,
+    triggerPostId = null,
+    triggerPost = null,
+    runs = [],
+    instanceId,
+    ts,
+    returnHoldForPostId = null,
+    returnHoldCount = 0,
+    useReturnHoldPostId = null,
+  }) {
+    const hasTriggerPostId = triggerPostId !== null && triggerPostId !== undefined;
+    const hasTriggerPost = triggerPost !== null && triggerPost !== undefined;
+    if (hasTriggerPostId === hasTriggerPost) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns 必须且仅能指定 triggerPostId 或 triggerPost 其一。');
+    }
+    if (hasTriggerPost && !isPlainObject(triggerPost)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns.triggerPost 必须是 JSON 对象。');
+    }
+    let createdTriggerPost = null;
+    let effectiveTriggerPostId = triggerPostId;
+    let effectiveRuns = runs;
+    if (hasTriggerPost) {
+      createdTriggerPost = appendTriggerPostInTx({
+        caseId: caseRow.id,
+        segment,
+        triggerPost,
+        ts,
+      });
+      effectiveTriggerPostId = createdTriggerPost.id;
+      const postIdField = triggerPost.inputPostIdField || null;
+      const patchSolicitCtx = createdTriggerPost.kind === 'solicit';
+      if (postIdField || patchSolicitCtx) {
+        effectiveRuns = runs.map((spec) => {
+          const baseInput = isPlainObject(spec.input) ? { ...spec.input } : {};
+          if (postIdField) {
+            baseInput[postIdField] = createdTriggerPost.id;
+          }
+          if (patchSolicitCtx && isPlainObject(baseInput.turnContext)) {
+            baseInput.turnContext = {
+              ...baseInput.turnContext,
+              solicitPostId: createdTriggerPost.id,
+            };
+          }
+          return { ...spec, input: baseInput };
+        });
+      }
+    }
+    const effectiveReturnHoldForPostId =
+      returnHoldForPostId !== null && returnHoldForPostId !== undefined
+        ? returnHoldForPostId
+        : (createdTriggerPost && returnHoldCount > 0 ? createdTriggerPost.id : null);
+    const reserved = reserveAndInsertRunsInTx({
+      caseRow,
+      segment,
+      triggerPostId: effectiveTriggerPostId,
+      runSpecs: effectiveRuns,
+      instanceId,
+      ts,
+      returnHoldForPostId: effectiveReturnHoldForPostId,
+      returnHoldCount,
+      useReturnHoldPostId,
+    });
+    return createdTriggerPost ? { ...reserved, triggerPost: createdTriggerPost } : reserved;
+  }
+
+  function settleRunInTx({
+    runId,
+    instanceId = null,
+    status,
+    reason = null,
+    result = null,
+    stopEvidence = undefined,
+    stopVerified = undefined,
+    activityText = null,
+    releaseWrite = true,
+    releaseSession = null,
+    refundBudget = false,
+    preStartBlocked = false,
+    returnHoldPostId = null,
+    deliveryPost = null,
+    replyPost = null,
+    updateCurrentV = undefined,
+    requireExplicitValidDelivery = false,
+    ts,
+  }) {
+    if (!isTerminalRunStatus(status)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `settleRun 仅接受终态状态：${String(status)}`);
+    }
+    assertActiveInstanceId(ctx, instanceId);
+    const runRow = stmtRunById.get(runId);
+    if (!runRow) {
+      throw new ContractError(ERROR_CODES.NOT_FOUND, `运行不存在：${runId}`);
+    }
+    if (instanceId !== null && instanceId !== runRow.instance_id) {
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        `旧实例回调（actual=${instanceId}, owner=${runRow.instance_id}）被拒绝，未修改状态或释放写占位。`,
+      );
+    }
+    let sanitizedResult = isPlainObject(result) ? { ...result } : result;
+    if (stopEvidence !== undefined || stopVerified !== undefined) {
+      sanitizedResult = isPlainObject(sanitizedResult) ? { ...sanitizedResult } : {};
+      if (stopEvidence !== undefined && sanitizedResult.stopEvidence === undefined) {
+        sanitizedResult.stopEvidence = stopEvidence;
+      }
+      if (stopVerified !== undefined && sanitizedResult.stopVerified === undefined) {
+        sanitizedResult.stopVerified = stopVerified;
+      }
+    }
+    const unverifiedStop = detectUnverifiedStop(
+      { result: sanitizedResult, stopEvidence, stopVerified },
+      status,
+      reason,
+    );
+    const effectiveStatus = unverifiedStop.unverified ? 'unknown' : status;
+    const effectiveReason = unverifiedStop.unverified && status !== 'unknown'
+      ? unverifiedStop.reason
+      : reason;
+    if (isPlainObject(sanitizedResult) && Object.hasOwn(sanitizedResult, 'reportText')) {
+      if (typeof sanitizedResult.reportText === 'string' && sanitizedResult.reportText.trim()) {
+        if (!sanitizedResult.preview) {
+          sanitizedResult.preview = extractTextPreview(sanitizedResult.reportText);
+        }
+        if (!sanitizedResult.reportPreview) {
+          sanitizedResult.reportPreview = extractTextPreview(sanitizedResult.reportText, 400);
+        }
+      }
+      delete sanitizedResult.reportText;
+    }
+    const effectiveResult = unverifiedStop.unverified && status !== 'unknown' && isPlainObject(sanitizedResult)
+      ? { ...sanitizedResult, originalStatus: status, ...(reason ? { originalReason: reason } : {}) }
+      : sanitizedResult;
+
+    if (isTerminalRunStatus(runRow.status)) {
+      if (runRow.status === effectiveStatus) {
+        return {
+          run: hydrateRunRaw(runRow),
+          alreadySettled: true,
+          releasedWorkspaceWrite: false,
+          currentVUpdated: false,
+        };
+      }
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        `运行 ${runId} 已以 ${runRow.status} 终结，拒绝覆盖为 ${effectiveStatus}。`,
+      );
+    }
+
+    const isUnknown = effectiveStatus === 'unknown';
+    const shouldRefundOrRestore = (refundBudget || preStartBlocked === true) && !isUnknown;
+    const runExecution =
+      shouldRefundOrRestore && runRow.execution_json
+        ? parseStoredJson(runRow.execution_json, 'runs.execution_json')
+        : null;
+    const fundedHoldPostId = runExecution?.returnHoldFundedPostId ?? null;
+    const restoringFundedHold =
+      shouldRefundOrRestore && fundedHoldPostId !== null && fundedHoldPostId !== undefined;
+    const persistedResult = restoringFundedHold
+      ? { ...(isPlainObject(effectiveResult) ? effectiveResult : {}), returnHoldRestored: true }
+      : effectiveResult;
+
+    let releasedWorkspaceWrite = false;
+    if (!isUnknown && releaseWrite !== false) {
+      releasedWorkspaceWrite = workspacesDomain.internal.releaseWorkspaceWriteByRunInTx(runRow.id, ts) > 0;
+      const ownerCase = stmtCaseById.get(runRow.case_id);
+      if (ownerCase && ownerCase.state === 'closed') {
+        workspacesDomain.internal.releaseWorkspaceOwnerIfIdleInTx(ownerCase.id, ts);
+      }
+    }
+    const shouldReleaseSession = !isUnknown && releaseSession !== false;
+    const nextReleasedAt = shouldReleaseSession ? ts : runRow.released_at;
+
+    stmtSettleRun.run(
+      effectiveStatus,
+      effectiveReason,
+      activityText,
+      persistedResult !== null ? JSON.stringify(persistedResult) : null,
+      ts,
+      ts,
+      nextReleasedAt,
+      runRow.id,
+    );
+
+    let appendedPost = null;
+    let currentVUpdated = false;
+    if (replyPost && !isUnknown) {
+      appendedPost = postsDomain.internal.appendReplyPostInTx({
+        caseId: runRow.case_id,
+        segment: runRow.segment,
+        fromMember: replyPost.fromMember ?? runRow.member_id,
+        refPostId: replyPost.refPostId ?? runRow.trigger_post_id,
+        sourceRunId: runRow.id,
+        payload: replyPost.payload ?? {},
+        createdAt: ts,
+      });
+    } else if (deliveryPost) {
+      const rawPayload = isPlainObject(deliveryPost.payload) ? deliveryPost.payload : {};
+      // 与基线一致的优先级：updateCurrentV → deliveryPost.isValidDelivery → deliveryPost.updateCurrentV → payload.isValidDelivery → 入口默认值
+      const explicitValid =
+        updateCurrentV ??
+        deliveryPost.isValidDelivery ??
+        deliveryPost.updateCurrentV ??
+        rawPayload.isValidDelivery;
+      const requestedValid = explicitValid !== undefined ? explicitValid === true : !requireExplicitValidDelivery;
+      const isEffectiveValidDelivery = effectiveStatus === 'completed' && requestedValid === true;
+      const persistedPayload = isEffectiveValidDelivery
+        ? (rawPayload.isValidDelivery === false ? { ...rawPayload, isValidDelivery: true } : rawPayload)
+        : { ...rawPayload, isValidDelivery: false };
+      appendedPost = postsDomain.internal.appendRunPostInTx({
+        caseId: runRow.case_id,
+        segment: runRow.segment,
+        kind: 'delivery',
+        fromMember: deliveryPost.fromMember ?? runRow.member_id,
+        toMembers: deliveryPost.toMembers ?? [],
+        refPostId: deliveryPost.refPostId ?? null,
+        sourceRunId: runRow.id,
+        payload: persistedPayload,
+        createdAt: ts,
+      });
+      if (isEffectiveValidDelivery && appendedPost?.created && appendedPost.post?.id) {
+        const currentCaseRow = stmtCaseById.get(runRow.case_id);
+        if (currentCaseRow && currentCaseRow.state === 'running' && runRow.segment === currentCaseRow.segment) {
+          stmtUpdateCaseCurrentV.run(appendedPost.post.id, ts, runRow.case_id);
+          currentVUpdated = true;
+        }
+      }
+    }
+
+    if (shouldRefundOrRestore) {
+      const caseRow = stmtCaseById.get(runRow.case_id);
+      if (restoringFundedHold) {
+        refundBudgetInTx({ caseRow, amount: 0, restoreHoldPostId: fundedHoldPostId, ts });
+      } else {
+        refundBudgetInTx({ caseRow, amount: 1, holdPostId: returnHoldPostId, refundHold: true, ts });
+      }
+    }
+
+    return {
+      run: hydrateRunRaw(stmtRunById.get(runRow.id)),
+      alreadySettled: false,
+      releasedWorkspaceWrite,
+      currentVUpdated,
+      ...(appendedPost ? { post: appendedPost.post, postCreated: appendedPost.created } : {}),
+    };
+  }
+
+  return {
+    internal: {
+      resolveInstanceId,
+      refundBudgetInTx,
+      checkExclusiveKeysInTx,
+      reserveAndInsertRunsInTx,
+      appendTriggerPostInTx,
+      reserveTriggerPostAndRunsInTx,
+      settleRunInTx,
+    },
+
+    methods: {
+      reserveRuns({
+        caseId,
+        segment = null,
+        triggerPostId = null,
+        triggerPost = null,
+        runs = [],
+        instanceId = null,
+        expectedCaseState = null,
+        expectedSegment = null,
+        returnHoldForPostId = null,
+        returnHoldCount = 0,
+        useReturnHoldPostId = null,
+      } = {}) {
+        ctx.assertOpen();
+        const hasTriggerPostId = triggerPostId !== null && triggerPostId !== undefined;
+        const hasTriggerPost = triggerPost !== null && triggerPost !== undefined;
+        if (hasTriggerPostId === hasTriggerPost) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns 必须且仅能指定 triggerPostId 或 triggerPost 其一。');
+        }
+        if (hasTriggerPost && !isPlainObject(triggerPost)) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reserveRuns.triggerPost 必须是 JSON 对象。');
+        }
+        const effectiveInstanceId = resolveInstanceId(instanceId);
+        const ts = ctx.clock();
+        return ctx.withTx(() => {
+          const caseRow = stmtCaseById.get(caseId);
+          if (!caseRow) {
+            throw new ContractError(ERROR_CODES.NOT_FOUND, `委托不存在：${caseId}`);
+          }
+          if (caseRow.state === 'closed') {
+            throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseId} 已关闭，不可预留新运行。`);
+          }
+          if (expectedCaseState !== null && caseRow.state !== expectedCaseState) {
+            throw new ContractError(
+              ERROR_CODES.STALE_CONTROL,
+              `委托 ${caseId} 状态已变更为 ${caseRow.state}（期望 ${expectedCaseState}），取消预留。`,
+              { reason: 'state_changed_before_reserve' },
+            );
+          }
+          if (expectedSegment !== null && caseRow.segment !== expectedSegment) {
+            throw new ContractError(
+              ERROR_CODES.STALE_CONTROL,
+              `委托 ${caseId} 段号已变更为 ${caseRow.segment}（期望 ${expectedSegment}），取消预留。`,
+              { reason: 'state_changed_before_reserve' },
+            );
+          }
+          const effectiveSegment = Number.isSafeInteger(segment) && segment >= 1 ? segment : caseRow.segment;
+          return reserveTriggerPostAndRunsInTx({
+            caseRow,
+            segment: effectiveSegment,
+            triggerPostId,
+            triggerPost,
+            runs,
+            instanceId: effectiveInstanceId,
+            ts,
+            returnHoldForPostId,
+            returnHoldCount,
+            useReturnHoldPostId,
+          });
+        });
+      },
+
+      refundBudget({ caseId, amount = 0, holdPostId = null, refundHold = true } = {}) {
+        ctx.assertOpen();
+        const ts = ctx.clock();
+        return ctx.withTx(() => {
+          const caseRow = stmtCaseById.get(caseId);
+          if (!caseRow) {
+            throw new ContractError(ERROR_CODES.NOT_FOUND, `委托不存在：${caseId}`);
+          }
+          return refundBudgetInTx({ caseRow, amount, holdPostId, refundHold, ts });
+        });
+      },
+
+      applyRunEvent({ runId, instanceId = null, event } = {}) {
+        ctx.assertOpen();
+        if (!isPlainObject(event) || typeof event.type !== 'string') {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'applyRunEvent 需要合法事件对象。');
+        }
+        const ts = ctx.clock();
+        return ctx.withTx(() => {
+          assertActiveInstanceId(ctx, instanceId);
+          const runRow = stmtRunById.get(runId);
+          if (!runRow) {
+            throw new ContractError(ERROR_CODES.NOT_FOUND, `运行不存在：${runId}`);
+          }
+          if (instanceId !== null && instanceId !== runRow.instance_id) {
+            throw new ContractError(ERROR_CODES.STALE_CONTROL, `实例代次不匹配（期望 ${runRow.instance_id}，实际 ${instanceId}）。`);
+          }
+          if (isTerminalRunStatus(runRow.status) && event.type !== 'execution_observed') {
+            throw new ContractError(ERROR_CODES.STALE_CONTROL, `运行 ${runId} 已终态（${runRow.status}），拒绝应用 ${event.type}。`);
+          }
+
+          let status = runRow.status;
+          let sendState = runRow.send_state;
+          let activityText = runRow.activity_text;
+          let turnId = runRow.turn_id;
+          let sessionKey = runRow.session_key;
+          let memoryKey = runRow.memory_key;
+          let startedAt = runRow.started_at;
+          let binding = parseStoredJson(runRow.binding_json, 'runs.binding_json');
+          let execution = parseStoredJson(runRow.execution_json, 'runs.execution_json');
+
+          if (event.type === 'started') {
+            status = 'running';
+            if (startedAt === null) startedAt = ts;
+            if (typeof event.activityText === 'string') activityText = event.activityText.slice(0, 200);
+          } else if (event.type === 'sending') {
+            sendState = 'sending';
+          } else if (event.type === 'reserve_keys' || event.type === 'bound') {
+            if (event.type === 'bound') {
+              sendState = 'bound';
+              if (isPlainObject(event.binding)) binding = { ...binding, ...event.binding };
+              if (typeof event.turnId === 'string' && event.turnId.trim()) turnId = event.turnId.trim();
+            }
+            if (typeof event.inlinePeerActive === 'boolean') {
+              execution = { ...execution, inlinePeerActive: event.inlinePeerActive };
+            }
+            const extracted = extractExclusiveKeysFromEvent(event, runRow.adapter);
+            let nextSessionKey = extracted.sessionKey ?? sessionKey;
+            if (extracted.sessionKey && sessionKey && isEquivalentSessionKey(extracted.sessionKey, sessionKey)) {
+              nextSessionKey = extracted.sessionKey.startsWith('codex-thread:')
+                ? extracted.sessionKey
+                : sessionKey;
+            }
+            const nextMemoryKey = extracted.memoryKey ?? memoryKey;
+            if (nextSessionKey !== sessionKey || nextMemoryKey !== memoryKey) {
+              checkExclusiveKeysInTx({
+                caseId: runRow.case_id,
+                excludeRunId: runRow.id,
+                sessionKey: nextSessionKey !== sessionKey ? nextSessionKey : null,
+                memoryKey: nextMemoryKey !== memoryKey ? nextMemoryKey : null,
+              });
+              sessionKey = nextSessionKey;
+              memoryKey = nextMemoryKey;
+            }
+            syncMemberKeysInTx(runRow.case_id, runRow.member_id, { sessionKey, memoryKey }, ts);
+          } else if (event.type === 'activity') {
+            if (typeof event.activityText === 'string') activityText = event.activityText.slice(0, 200);
+          } else if (event.type === 'stopping') {
+            status = 'stopping';
+            if (typeof event.activityText === 'string') activityText = event.activityText.slice(0, 200);
+          } else if (event.type === 'execution_observed') {
+            if (isPlainObject(event.observed)) {
+              execution = { ...execution, observed: { ...(execution.observed || {}), ...event.observed } };
+            }
+          } else {
+            throw new ContractError(ERROR_CODES.INVALID_INPUT, `未知 run 事件类型：${event.type}`);
+          }
+
+          try {
+            stmtApplyRunEvent.run(
+              status,
+              sendState,
+              activityText,
+              turnId,
+              sessionKey,
+              memoryKey,
+              JSON.stringify(binding),
+              JSON.stringify(execution),
+              startedAt,
+              ts,
+              runRow.id,
+            );
+          } catch (err) {
+            if (isUniqueConstraintError(err)) {
+              throw new ContractError(ERROR_CODES.BUSY, `运行绑定唯一键冲突：${err.message}`);
+            }
+            throw err;
+          }
+          return hydrateRunRaw(stmtRunById.get(runRow.id));
+        });
+      },
+
+      settleRun({
+        runId,
+        instanceId = null,
+        status,
+        reason = null,
+        result = null,
+        stopEvidence = undefined,
+        stopVerified = undefined,
+        activityText = null,
+        releaseWrite = true,
+        releaseSession = null,
+        refundBudget = false,
+        preStartBlocked = false,
+        returnHoldPostId = null,
+        deliveryPost = null,
+        replyPost = null,
+        updateCurrentV = undefined,
+      } = {}) {
+        ctx.assertOpen();
+        const ts = ctx.clock();
+        return ctx.withTx(() =>
+          settleRunInTx({
+            runId,
+            instanceId,
+            status,
+            reason,
+            result,
+            stopEvidence,
+            stopVerified,
+            activityText,
+            releaseWrite,
+            releaseSession,
+            refundBudget,
+            preStartBlocked,
+            returnHoldPostId,
+            deliveryPost,
+            replyPost,
+            updateCurrentV,
+            ts,
+          }),
+        );
+      },
+    },
+  };
+}

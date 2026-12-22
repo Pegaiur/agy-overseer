@@ -1,9 +1,11 @@
 // tests/unit/store/blind-projections.test.mjs — listBoard / getBoardDetail / readArtifact 公开投影矩阵、成员键剥离与 UTF-8 切片安全边界。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ERROR_CODES } from '../../../src/shared/contract.mjs';
+import { openCaseStore } from '../../../src/store/case-store.mjs';
 import { assertNoLeaks, throwsContractError } from '../../support/asserts.mjs';
 import { createStoreFixture } from './_fixture.mjs';
 
@@ -142,6 +144,7 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
       projectPath: env.projRoot,
       brief: '盲审成员键剥离',
       members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
         { id: 'r1', role: 'reviewer', profile: 'gpt-expert' },
         { id: 'r2', role: 'reviewer', profile: 'worker' },
       ],
@@ -167,7 +170,9 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
     event: { type: 'bound', binding: { threadId: 'thr-blind-secret-xyz' }, memoryKey: 'hermes:case:secret-xyz' },
   });
 
-  const internalMember = env.store.getCase(c.receipt.caseId, { viewer: 'internal_gather' }).members[0];
+  const internalMember = env.store
+    .getCase(c.receipt.caseId, { viewer: 'internal_gather' })
+    .members.find((m) => m.id === 'r1');
   assert.equal(internalMember.sessionKey, 'codex-thread:thr-blind-secret-xyz');
   assert.equal(internalMember.memoryKey, 'hermes:case:secret-xyz');
 
@@ -178,8 +183,9 @@ test('外部投影一律剥离动态 sessionKey / memoryKey / threadId，interna
     env.store.getBoardDetail({ caseId: c.receipt.caseId }),
   ]) {
     assertNoLeaks(viewObj, ['thr-blind-secret-xyz', 'hermes:case:secret-xyz'], '外部投影');
-    assert.equal(viewObj.members[0].sessionKey, undefined);
-    assert.equal(viewObj.members[0].memoryKey, undefined);
+    const viewMember = viewObj.members.find((m) => m.id === 'r1');
+    assert.equal(viewMember.sessionKey, undefined);
+    assert.equal(viewMember.memoryKey, undefined);
   }
 });
 
@@ -286,4 +292,176 @@ test('getBoardDetail 查无记录诚实抛出 NOT_FOUND', (t) => {
     () => env.store.getBoardDetail({ runId: 'run-missing' }),
     ERROR_CODES.NOT_FOUND,
   );
+});
+
+function withSqliteQuerySpy(t, fn) {
+  const sqlite = process.getBuiltinModule('node:sqlite');
+  const origPrepare = sqlite.DatabaseSync.prototype.prepare;
+  let recording = false;
+  const queries = [];
+  sqlite.DatabaseSync.prototype.prepare = function patchedPrepare(sql, ...rest) {
+    const stmt = origPrepare.call(this, sql, ...rest);
+    const origAll = stmt.all.bind(stmt);
+    const origGet = stmt.get.bind(stmt);
+    stmt.all = (...args) => {
+      const rows = origAll(...args);
+      if (recording) queries.push({ sql: String(sql), method: 'all', rowCount: rows.length });
+      return rows;
+    };
+    stmt.get = (...args) => {
+      const row = origGet(...args);
+      if (recording) queries.push({ sql: String(sql), method: 'get', rowCount: row ? 1 : 0 });
+      return row;
+    };
+    return stmt;
+  };
+  t.after(() => {
+    sqlite.DatabaseSync.prototype.prepare = origPrepare;
+  });
+  return fn({
+    capture(run) {
+      queries.length = 0;
+      recording = true;
+      try {
+        return { result: run(), queries: [...queries] };
+      } finally {
+        recording = false;
+      }
+    },
+  });
+}
+
+test('getCaseStatus 在 51 回合零活跃 Run 沙龙下不读取历史帖子与终态 Run，且未公开盲审语义与 getCase 一致', (t) => {
+  withSqliteQuerySpy(t, ({ capture }) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-status-spy-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const projRoot = path.join(tmpDir, 'proj');
+    fs.mkdirSync(projRoot, { recursive: true });
+    const store = openCaseStore({ dbPath: ':memory:', runsDir: path.join(tmpDir, 'runs'), instanceId: 'inst-spy' });
+    t.after(() => store.close());
+
+    const created = store.startCase({
+      input: {
+        action: 'start',
+        requestId: 'rq-salon-51',
+        template: 'salon',
+        maxRuns: 64,
+        projectPath: projRoot,
+        brief: '51 回合沙龙轻量轮询验证',
+        members: [
+          { id: 'm1', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+          { id: 'm2', role: 'advisor', profile: 'gpt-expert', purpose: 'research', access: 'read' },
+        ],
+      },
+      project: { projectId: 'salon-51', root: projRoot },
+      initialRuns: [],
+    });
+    const caseId = created.receipt.caseId;
+
+    // 1) 首轮独立盲审完成并已广播公开，其后累计 50 个非盲审回合（共 51 轮 Run，102 条业务帖）
+    const qBlind = store.posts.appendSolicit({
+      caseId,
+      segment: 1,
+      toMembers: ['m1'],
+      payload: { independentReview: true, phase: 'salon_blind', round: 1 },
+    });
+    const rBlind = store.reserveRuns({
+      caseId,
+      segment: 1,
+      triggerPostId: qBlind.id,
+      runs: [{ memberId: 'm1', purpose: 'research', access: 'read' }],
+      instanceId: 'inst-spy',
+    }).runs[0];
+    store.settleRun({
+      runId: rBlind.id,
+      instanceId: 'inst-spy',
+      status: 'completed',
+      replyPost: { fromMember: 'm1', payload: { body: 'round-1' } },
+    });
+    store.publishBroadcast({ caseId, segment: 1, refPostId: qBlind.id, payload: { replies: [{ fromMember: 'm1' }] } });
+
+    for (let i = 2; i <= 51; i += 1) {
+      const q = store.posts.appendSolicit({
+        caseId,
+        segment: 1,
+        toMembers: ['m2'],
+        payload: { independentReview: false, phase: 'salon_turn', round: i },
+      });
+      const r = store.reserveRuns({
+        caseId,
+        segment: 1,
+        triggerPostId: q.id,
+        runs: [{ memberId: 'm2', purpose: 'research', access: 'read' }],
+        instanceId: 'inst-spy',
+      }).runs[0];
+      store.settleRun({
+        runId: r.id,
+        instanceId: 'inst-spy',
+        status: 'completed',
+        replyPost: { fromMember: 'm2', payload: { body: `round-${i}` } },
+      });
+    }
+
+    const fullIdle = store.getCase(caseId);
+    const { result: slimIdle, queries: idleQueries } = capture(() => store.getCaseStatus(caseId));
+    assert.equal(slimIdle.blindReviewPending, false);
+    assert.deepEqual(slimIdle.blockingBlind, fullIdle.blockingBlind);
+    assert.deepEqual(slimIdle.unresolvedRunIds, fullIdle.unresolvedRunIds);
+    assert.equal(slimIdle.activeRunCount, 0);
+    assert.deepEqual(slimIdle.exit, fullIdle.exit);
+    assert.equal(idleQueries.every((q) => q.rowCount <= 1), true, JSON.stringify(idleQueries));
+    assert.equal(
+      idleQueries.some((q) => /FROM posts\s+WHERE case_id = \? AND kind IN/i.test(q.sql)),
+      false,
+      JSON.stringify(idleQueries),
+    );
+    assert.equal(
+      idleQueries.some((q) => /FROM runs WHERE case_id = \?$/i.test(q.sql)),
+      false,
+      JSON.stringify(idleQueries),
+    );
+
+    // 2) 未公开盲审 + 衍生 ask 在途子 Run：必须精确识别 blockingBlind 并屏蔽两个在途 Run
+    const qOpenBlind = store.posts.appendSolicit({
+      caseId,
+      segment: 1,
+      toMembers: ['m1'],
+      payload: { independentReview: true, phase: 'salon_blind', round: 52 },
+    });
+    const rOpenBlind = store.reserveRuns({
+      caseId,
+      segment: 1,
+      triggerPostId: qOpenBlind.id,
+      runs: [{ memberId: 'm1', purpose: 'research', access: 'read' }],
+      instanceId: 'inst-spy',
+    }).runs[0];
+    store.applyRunEvent({ runId: rOpenBlind.id, instanceId: 'inst-spy', event: { type: 'started', activityText: 'SECRET_BLIND_1' } });
+    const askPost = store.posts.appendRunPost({
+      caseId,
+      segment: 1,
+      kind: 'ask',
+      fromMember: 'm1',
+      toMembers: ['m2'],
+      sourceRunId: rOpenBlind.id,
+      payload: { question: 'secret ask' },
+    }).post;
+    const rAskChild = store.reserveRuns({
+      caseId,
+      segment: 1,
+      triggerPostId: askPost.id,
+      runs: [{ memberId: 'm2', purpose: 'research', access: 'read' }],
+      instanceId: 'inst-spy',
+    }).runs[0];
+    store.applyRunEvent({ runId: rAskChild.id, instanceId: 'inst-spy', event: { type: 'started', activityText: 'SECRET_ASK_CHILD' } });
+
+    const fullBlind = store.getCase(caseId);
+    const slimBlind = store.getCaseStatus(caseId);
+    assert.equal(slimBlind.blindReviewPending, true);
+    assert.deepEqual(slimBlind.blockingBlind, fullBlind.blockingBlind);
+    assert.equal(slimBlind.activeRunCount, fullBlind.activeRunCount);
+    assert.equal(slimBlind.runs.length, 2);
+    assert.equal(slimBlind.runs.every((r) => r.hidden === true && r.blindPending === true && r.activityText === null), true);
+    assert.equal(JSON.stringify(slimBlind).includes('SECRET_BLIND_1'), false);
+    assert.equal(JSON.stringify(slimBlind).includes('SECRET_ASK_CHILD'), false);
+  });
 });

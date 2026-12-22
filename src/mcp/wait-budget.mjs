@@ -44,8 +44,8 @@ export function measureFullJsonRpcBytes(rpcId, payload) {
 
 /**
  * 按完整 JSON-RPC UTF-8 字节核算 512 KiB 预算并分级降级：
- * - ① 压缩 summary / reason；
- * - ② 裁剪 aliases 与 advisories 详情并置 truncated: true；
+ * - ① 优先压缩 summary / reason（保留 exit 与 unresolvedRunIds）；
+ * - ② 裁剪 aliases 与 advisories 详情并按需压缩 exit（完整 -> class/reason -> 移除可选详情），置 truncated: true；
  * - ③ 收缩每项为 { ref, kind, state }（保留合法 nextWait）；
  * - ④ submit_wait 绝不因 TOO_LARGE 丢已受理事实（保留最小回执或 error 项）；
  *      仅 overseer_wait 超限退 TOO_LARGE。
@@ -90,22 +90,39 @@ export function fitWaitResponseBudget({
     }
   }
 
-  // ② 裁 aliases 与 advisories 详情
-  const step2Data = {
+  // ② 裁 aliases 与 advisories 详情，按需压缩 exit（完整 -> class/reason -> 移除可选详情）
+  const baseStep2Data = {
     ...baseData,
-    items: cloneItems((item) => {
-      const out = { ...item };
-      delete out.summary;
-      delete out.reason;
-      return out;
-    }),
     aliases: [],
     truncated: true,
   };
-  delete step2Data.advisories;
-  const step2 = { ok: true, data: step2Data };
-  if (measureFullJsonRpcBytes(rpcId, step2) <= maxResponseBytes) {
-    return step2;
+  delete baseStep2Data.advisories;
+  for (const exitLevel of ['full', 'compact', 'drop']) {
+    const step2 = {
+      ok: true,
+      data: {
+        ...baseStep2Data,
+        items: cloneItems((item) => {
+          const out = { ...item };
+          delete out.summary;
+          delete out.reason;
+          if (exitLevel === 'compact') {
+            if (out.exit && typeof out.exit === 'object' && typeof out.exit.class === 'string' && typeof out.exit.reason === 'string') {
+              out.exit = { class: out.exit.class, reason: out.exit.reason };
+            } else {
+              delete out.exit;
+            }
+          } else if (exitLevel === 'drop') {
+            delete out.exit;
+            delete out.unresolvedRunIds;
+          }
+          return out;
+        }),
+      },
+    };
+    if (measureFullJsonRpcBytes(rpcId, step2) <= maxResponseBytes) {
+      return step2;
+    }
   }
 
   // ③ 收缩项为最小三元组 { ref, kind, state }，保留合法 nextWait 与最小回执

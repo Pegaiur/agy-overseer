@@ -188,10 +188,10 @@ test('盲审一问多答：同 Run ask+delivery 共存、重复 reply/broadcast 
   assert.match(visibleArt.content, /绝密盲审意见 R1/);
 
   const closed = env.store.controlCase({
-    input: { action: 'close', requestId: 'rq-ok-close', caseId, expectedRevision: 1, acceptVersion: b1.post.id, reviewId: runR1.id },
+    input: { action: 'close', requestId: 'rq-ok-close', caseId, expectedRevision: 1, acceptVersion: delivRes.post.id, reviewId: runR1.id },
   });
   assert.equal(closed.receipt.state, 'closed');
-  assert.equal(closed.case.currentV, b1.post.id);
+  assert.equal(closed.case.currentV, delivRes.post.id);
 });
 
 test('盲审传递闭包：ask 子 Run、子 reply 与返航 Run 在未公开前由 store.posts 默认 viewer 屏蔽', (t) => {
@@ -204,6 +204,7 @@ test('盲审传递闭包：ask 子 Run、子 reply 与返航 Run 在未公开前
       projectPath: env.projRoot,
       brief: '盲审传递闭包测试',
       members: [
+        { id: 'author', profile: 'worker', role: 'author', purpose: 'implement', access: 'write' },
         { id: 'r1', profile: 'gpt-expert', role: 'reviewer' },
         { id: 'helper', profile: 'custom-hermes', adapter: 'hermes-acp', role: 'advisor' },
       ],
@@ -298,6 +299,7 @@ test('轮内 ask（source_run_id 为空 + parentRunId）纳入盲审闭包，超
       projectPath: env.projRoot,
       brief: '轮内 ask 盲审遮罩与超过 100 帖',
       members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
         { id: 'r1', role: 'reviewer', profile: 'worker' },
         { id: 'helper', role: 'advisor', profile: 'worker' },
       ],
@@ -369,6 +371,7 @@ test('未公开盲审期间阻断 resume(next=review) 与后续 solicit 覆盖 c
       projectPath: env.projRoot,
       brief: '保护未公开盲审 Q',
       members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
         { id: 'r1', role: 'reviewer', profile: 'gpt-expert' },
         { id: 'r2', role: 'reviewer', profile: 'worker' },
       ],
@@ -429,13 +432,21 @@ test('盲审三态：in_flight 与 ready_to_publish 阻断重审，failed_incomp
       ],
     },
     project: { projectId: 'p1', root: env.projRoot },
-    initialRuns: [],
+    initialRuns: [{ memberId: 'author', purpose: 'implement', access: 'write' }],
   });
+  const i1Settle = env.store.settleRun({
+    runId: cLoop.runs[0].id,
+    instanceId: 'inst-tri',
+    status: 'completed',
+    deliveryPost: { fromMember: 'author', payload: { isValidDelivery: true } },
+  });
+  const d1 = i1Settle.post;
   const q1 = env.store.posts.appendSolicit({
     caseId: cLoop.receipt.caseId,
     segment: 1,
+    refPostId: d1.id,
     toMembers: ['r1', 'r2'],
-    payload: { independentReview: true, phase: 'review' },
+    payload: { independentReview: true, phase: 'review', deliveryPostId: d1.id },
   });
   const rsvQ1 = env.store.reserveRuns({
     caseId: cLoop.receipt.caseId,

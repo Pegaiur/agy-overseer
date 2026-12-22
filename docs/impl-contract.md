@@ -29,7 +29,8 @@
 - **单发最小写入**：`dispatch(input)` 归一化为 `startCase(template='single', maxRuns=1)`，首次受理短事务仅写 1 行 `cases` + 1 行 `posts(control)` + 1 行 `runs(starting)`。
 - **跨端幂等重放**：`actor_subject` 与 `conversation_id` 降级为展示标签，仅比对 `canonicalIntent` 与冻结 `cwd`（换目标报 `REQUEST_CONFLICT`）。
 - **Workspace 原树保留与重挂**：写锁使用 `WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`，失败返 `BUSY`；写 Run 正常停稳仅清 `writer_run_id`，`waiting` 期间保留 `owner_case_id` 防其他委托借空档改写；崩溃 `recover()` 记 `unknown / handle_lost` 且**不清空未核实 `writer_run_id` / `session_key` / `memory_key`**，由用户确认停稳后经 `overseer_case(action='release')` 按原 `runId` 显式清除。
-- **单一盲审可见性过滤**（`src/store/visibility.mjs`）：凡 `solicit` 标记 `independentReview: true` 的答卷及评审 Run，在对应 `broadcast(ref_post_id = Q)` 落账前，对全部读取路径（`list` / `status` / `detail` / `artifact` / `case_detail` / `board_list` / `board_detail`）统一屏蔽 `preview`、`reportPreview`、路径与切片，仅展示执行进度。
+- **单一盲审可见性过滤与阻断拆分**（`src/store/visibility.mjs`）：凡 `solicit` 标记 `independentReview: true` 的答卷及评审 Run，在对应 `broadcast(ref_post_id = Q)` 落账前，对全部读取路径（`list` / `status` / `detail` / `artifact` / `case_detail` / `case_status` / `board_list` / `board_detail`）统一屏蔽 `preview`、`reportPreview`、路径与切片；历史未广播 Q 由 `buildBlindVisibilityContext` 永久封存（`hidden`），而直连阻断与重审闸门改用 `findBlockingBlindSolicit`（三态：`in_flight` / `ready_to_publish` / `failed_incomplete`），避免失败盲审永久禁言后续顾问。
+- **单事务推进与崩溃恢复**（`src/store/cases.mjs`）：末份结算、有效交付、唯一广播、预算校验与后继预留（或 `ExitFact` 落账）收口进同一 `BEGIN IMMEDIATE` 短事务（后继预留受 `SAVEPOINT` 保护，失败仅回滚半批预留而保留已成立交付/广播；I/O 严格留在事务外）；`recover()` 单事务置旧实例活跃 Run 为 `unknown / handle_lost` 并扫描全部遗留 `running` Case（含 0 孤儿 Run 微窗口）转入 `waiting / fault`（区分 `handle_lost` 与 `sidecar_crashed_mid_transition`），同时登记 Run 级与段级 `pendingWakes`。
 
 ---
 
@@ -41,21 +42,35 @@
   - 5 个无头共用核心：`overseer_dispatch`、`overseer_case`、`overseer_query`、`overseer_stop`、`overseer_wait`
   - Desktop 2 个增强：`overseer_open_board`、`overseer_submit_wait`（保留 `background: "always"`）
   - Desktop 3 个 App 私用（`visibility: ["app"]`）：`overseer_board_list`、`overseer_board_detail`、`overseer_open_scene`
-- **`overseer_case` 5 动作**：`start`、`pause`、`resume`（推进 `segment += 1`，旧段返 `superseded`）、`close`、`release`（显式释放 `unknown` 遗留写/会话/记忆占位）。
-- **`overseer_query` 10 视图**：`list`、`detail`、`status`、`artifact`（`runId` 或 `postId`）、`request`、`projects`、`reconcile`、`case_list`、`case_detail`、`case_status`。
+- **`overseer_case` 5 动作**：`start`（支持 `salonEnd: 'unanimous' | 'explicit'` 与 `maxRounds: 1..32`；系统写入 `protocolVersion: 1`，缺省按历史 Case 兼容）、`pause`、`resume`（推进 `segment += 1`，旧段返 `superseded`；保留 `next` 省略语义——唯一合法后继自动续接，歧义出点 Fail-Closed 拒猜并返回 `reason: 'ruling_direction_required'` 与 `suggestedActions`；存在未释放占位时返 `reason: 'unresolved_runs'` 与 `unresolvedRunIds`）、`close`、`release`（显式释放 `unknown` 遗留写/会话/记忆占位）。
+- **`overseer_query` 10 视图**：`list`、`detail`、`status`、`artifact`（`runId` 或 `postId`）、`request`、`projects`、`reconcile`、`case_list`、`case_detail`、`case_status`（与 `open_board`/`board_list`/`board_detail`/`case_detail`/`case_list` 一致暴露 `exit`、`unresolvedRunIds`、`blockingBlind`、`activeRunCount`）。
 - **`overseer_stop`**：`{ requestId, runId }` 或 `{ requestId, caseId, expectedRevision? }`（两条分支均必填 `requestId` 并写入 `posts(kind='control')` 幂等落账，重放返回原停止回执不误停后续新段，换目标或换 `expectedRevision` 报 `REQUEST_CONFLICT`）；先冻结推进再按 `capabilities.stop` 逐一中断在途子 Run，诚实返回 `unresolvedRunIds`。
 - **`overseer_board_list`**：支持运行分页游标 `cursor` / `nextCursor` 与委托独立分页游标 `casesCursor` / `casesNextCursor`。
-- **`overseer_wait`**：支持 `run` / `case` 目标与 `requestIds`，状态收口为 `pending | settled | awaiting_human | superseded | error`。
+- **`overseer_wait` / `overseer_submit_wait`**：保持 5 态（`pending | settled | awaiting_human | superseded | error`）与 `counts` 不变；`waiting`（含 `fault` 业务退出）一律映射为 `awaiting_human`，绝不混入传输层 `error`。仅在 `curSeg === targetSeg` 且 `caseState !== 'running'` 且通过白名单校验时附精简 `exit`（`class` / `reason` / 封闭白名单 `anchor` / `<=3` 枚举 `suggestedActions`）及非空 `unresolvedRunIds`；`pending`、`superseded`（不串台新段出点）与 `error` 不附 `exit`。512 KiB 预算裁剪：Step 1 优先压缩 `summary`/`reason` 保留 `exit`；Step 2 裁 `aliases`/`advisories` 并按需缩为 `{ class, reason }` 或移除可选详情；Step 3 缩为 `{ ref, kind, state }`；Step 4 保留既有兜底语义。
+- **统一失败分支 Schema**：`buildMcpErrorResultBranch` 封闭为 13 字段（在既有 11 字段基础上补齐可选 `suggestedActions` 与 `unresolvedRunIds`），经 `extractContractErrorDetails` 在 Sidecar / IPC / `parseResult` / MCP 全链路透传。
 
 ---
 
-## 4. Worker 直连通信与 Capability Driver
+## 4. 状态协议（`CasePlan` / `TurnContext` / `ReviewBasis` / `ExitEnvelope`）与 Worker 直连
 
-1. **全运行时回合末 `ovsr-action`**（`src/shared/peer.mjs` + `src/sidecar/peer.mjs`）：`ask_peer`、`handover`、`ask_human`、`complete`；仅限名册预授权对象、深度固定为 1、同树交棒前任停稳后生效、盲审中禁止临时互通；问 N 人预扣 `N + 1`（返航额度入 `return_holds_json`）。
+- **纯协议编译与动态上下文**（`src/shared/protocol.mjs`）：
+  - **`CasePlan`** 四变体判别联合（`single` / `consult` / `review_loop` / `salon`）：`review_loop` 在 `start` 边界强校验角色互斥（`producers: author+write` 首位为 `lead`、`reviewers: reviewer+read`、`advisors: advisor+read`）；新 `salon` 默认 `salonEnd: 'unanimous'`（同一完整公开轮内全部活跃参与席显式 `complete` 才收敛，顾问不计票），历史旧 Case 保持 `'explicit'`，同时支持显式 `salonEnd: 'explicit'`。
+  - **`TurnContext`**（落 `runs.input_json`）：`stage`（`single | consult | implement | review | rework | salon_blind | salon_turn`）与 `via`（`ask_reply | ask_return | handover`）解耦，`ask_return`/`handover` 严格继承 `(stage, cycle)` 不重复扣减 `maxReworks`；仅 `implement`/`rework` 有效交付推进 `current_v`。
+  - **`ReviewBasis`**（三态交付证据）：`frozen`（隔离 `worktree`/`reuse` 冻结补丁并支持前后版本客观对比，零变更阻断自动复审）、`live`（`direct` 模式真实语义，不再伪造 `0/0/0`）、`unavailable`（证据缺失时强制降级 `review_unverified`）。
+- **4 类出点与自主闭环**：
+  - 每次 `running → waiting` / `closed` 同事务将最小 `ExitFact`（`class` / `reason` / 封闭 `anchor`，严禁含正文/路径/摘要/`ask_human.question`）写入 `posts(kind='control').payload.exit`，读时经定向索引投影为带 `segment`/`revision`/`activeRunCount`/`unresolvedRunIds`/`suggestedActions`（`<=3`）的 `ExitEnvelope`。
+  - 4 类穷尽出点：`converged`（`review_approved` / `consult_gathered` / `salon_converged` / `single_completed`）、`needs_ruling`（`ask_human` / `review_unverified` / `rework_disputed` / `rework_no_change` / `rework_outcome_missing` / `max_reworks_reached` / `max_rounds_reached` / `budget_exhausted` / `invalid_action` / `action_parse_incomplete`）、`fault`（`handle_lost` / `sidecar_crashed_mid_transition` / `review_incomplete` / `worker_preset_missing` / `workspace_busy` / `run_failed` / `run_blocked` / `run_unknown`）、`interrupted`（`paused` / `stopped` / `stopped_during_settlement` / `stopped_during_handover` / `run_cancelled`）。旧 `review_completed` 无明确全员 `approve` 证据时强制投影为 `needs_ruling / review_unverified`，严禁追认通过。
+  - **自主 `review_loop` 与 `complete.outcome`**：`review` 仅认 `approve | changes_requested | unverified`（彻底退役全文正则，缺/错写一律落 `unverified`）；`rework` 仅认 `changed | disputed | no_change`（`direct` 漏写停 `rework_outcome_missing`；`worktree`/`reuse` 正常完成且无畸形块、客观确有变更时容忍按隐式 `changed` 进入只读 R2，零变更停 `rework_no_change`）。`I1→R1`、`R1(changes_requested)→I2`、`I2(有效变更)→R2`、`salon` 盲写齐卷→公开轮、公开轮轮转、`ask_peer` 返航与同阶段 `handover` 保持 `running` 同段零打扰。
+  - **齐卷仲裁优先级**：缺必答卷且无在途 → `fault / review_incomplete`（不广播）；齐卷落唯一 `broadcast` → ① `actionError` → ② `ask_human`（业务最高优先）→ ③ `unverified` → ④ `changes_requested`（校验 `maxReworks` 与 `remainingRuns >= 1 + reviewers.length`）→ ⑤ 全员显式 `approve`（`reviewBasis === 'unavailable'` 降级 `review_unverified`）。
+  - **组合协作**：支持 `review_loop` + 只读 `advisor` 侧翼求助与多 `author` 同树 `handover` 接力（默认由最后实际交付者承担返工）。
+
+### Worker 直连通信与三平级驱动
+
+1. **全运行时回合末 `ovsr-action`**（`src/shared/peer.mjs` + `src/sidecar/peer.mjs`）：`ask_peer`、`handover`、`ask_human`、`complete`（支持阶段相关有限枚举 `outcome`）；仅限名册预授权对象、深度固定为 1、同树交棒前任停稳后生效、盲审中禁止临时互通；问 N 人预扣 `N + 1`（返航额度入 `return_holds_json`）。
 2. **可选 ACP 轮内单工具 `peer-mcp`**（`src/mcp/peer-server.mjs` + `plugin/runtime/run-mcp.mjs --mode=peer`）：多成员模板默认 `peerMode: 'inline'` 且内置 ACP 槽位（`worker`/`heavy-worker`/`agy-expert`）默认 `inlinePeer: true`（`single` 默认 `end_turn`，`custom-*` 默认 `false`），受 `member.inlinePeer !== false`、`canAsk` 非空、深度 `< 1`、非盲审与驱动能力约束（不支持时静默回落回合末 `ovsr-action`）；在父 `runQueues` 外等待，默认超时 `90s`，父停止时级联中断子 Run。
 3. **公共 ACP 与三平级驱动**（`src/adapters/acp-transport.mjs`、`acp-session.mjs`、`driver-registry.mjs`）：平级注册 `agy-acp`、`codex-gpt`、`hermes-acp`。`workers.json` 升为 `schemaVersion: 2`（内存兼容 v1），支持全部内置槽位（`worker` / `heavy-worker` / `agy-expert` / `gpt-expert`）覆写 `adapter` 指派任意已注册驱动（下游 `role`/`mode`/`capabilities`/`model`/`effort`/`memoryScope`/`inlinePeer` 与派发参数边界一律按生效 `adapter` 计算与校核；改绑 `hermes-acp`/`codex-gpt` 缺省归 `null`，改绑 `agy-acp` 须显式提供有效 `model`/`effort`，改绑不支持 `inlinePeer` 的驱动缺省归 `false`）、可选顶层 `driverPriority`（有序无重复子集或全量，未列按默认顺序补齐；仅用于目录稳定排序与不可用报错 `alternatives` 推荐，严禁自动降级换档）、`memoryScope`（`run`/`case`/`project`/`worker`）与 `inlinePeer`；Sidecar 对 `workers.json` 保持严格只读并做局部坏槽位/坏 `adapter`/坏 `driverPriority` 容错隔离。
 4. **Hermes ACP 驱动与诚实状态**（`src/platform/hermes-exe.mjs` + `src/adapters/hermes-acp.mjs`）：默认继承用户 Hermes home 并注入 `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` 实现会话级隔离（保留逻辑 `memoryKey` 互斥，绝不新建空目录或复制用户凭据；仅显式传入 `hermesHome` 时覆写 `HERMES_HOME`）；默认 RPC 超时 `45s`，模型支持唯一 `provider:model` 后缀匹配并对齐 `config_drift`，写任务默认请求 `edit_approval_policy="workspace_session"`、只读任务保持/恢复 `"ask"`，未安装 CLI 时诚实报 `available: false / executable_not_found`。
-5. **原树重挂与 `scope` 裁剪冻结**（`src/adapters/worktrees.mjs` + `source-context.mjs`）：`attachExistingWorktree()` 仅核验既有工作树不建新树、不清理未提交改动；`scope` 非空时仅对 `inScope` 路径生成补丁与冻结新增文件，并保留 `outOfScope` 清单供审阅披露。
+5. **原树重挂与 `scope` 裁剪冻结**（`src/adapters/worktrees.mjs` + `source-context.mjs`）：`attachExistingWorktree()` 仅核验既有工作树不建新树、不清理未提交改动；`scope` 非空时仅对 `inScope` 路径生成补丁与冻结新增文件，并保留 `outOfScope` 清单供审阅披露；`direct` 模式输出 `ReviewBasis.kind = 'live'` 中性现场说明，隔离模式支持前后版本冻结对比。
 
 ---
 
@@ -63,6 +78,6 @@
 
 - **纯 Node + `taskkill /T /F` 8s 四阶段停稳**（`src/platform/process-tree.mjs`）：优雅取消 `4s` + 强杀观察 `3s` + 收尾 `1s`，统一 6 键 `stopEvidence`，`endTurnReceived` 锁存防晚到停止覆盖。
 - **统一 11 文件纯静态单层包**：`scripts/build.mjs` 输出单文件 `plugin/dist/board.html` 与 `dist/agy-overseer/`（含随包按需配置手册 `skills/overseer/workers-config.md`）；`scripts/release.mjs` 装配同构 `dist/release/agy-overseer-v<version>-win-local.zip` 并经 `verifyReleaseArchive` 验包（零 `.exe`、零 `node_modules`、零非 `node:*` 外部导入、零个人本机路径泄漏、无 `disabled` 字段）。
-- **看板 UI 8 模块**（`src/ui/`）：`board.mjs`（精确 4 导出）、`state-store.mjs`、`controller.mjs`、`shell.mjs`、`run-card.mjs`、`case-card.mjs`（替代退役的 `salon-card.mjs`）、`primitives.mjs`、`markdown.mjs`（零改动）。严禁导入 `contract.mjs`/`tool-defs.mjs`/`case.mjs`/`peer.mjs`/`paths.mjs`；`dist/board.html` 内联脚本严禁出现 `overseer_dispatch`、`overseer_salon`、`overseer_case`、`overseer_wait`、`overseer_submit_wait`。
+- **看板 UI 8 模块**（`src/ui/`）：`board.mjs`（精确 4 导出）、`state-store.mjs`、`controller.mjs`、`shell.mjs`、`run-card.mjs`、`case-card.mjs`（替代退役的 `salon-card.mjs`）、`primitives.mjs`、`markdown.mjs`（零改动）。委托摘要与等待详情面板按 4 类出点区分渲染（`data-exit-class`：`converged` 绿 / `needs_ruling` 橙 / `fault` 红 / `interrupted` 中性），展示 `suggestedActions` 中文建议动作与 `unresolvedRunIds` 未停稳占位提示；旧 `review_completed` 无结构化通过证据时保守归入 `needs_ruling`。严禁导入 `contract.mjs`/`tool-defs.mjs`/`case.mjs`/`peer.mjs`/`paths.mjs`；`dist/board.html` 内联脚本严禁出现 `overseer_dispatch`、`overseer_salon`、`overseer_case`、`overseer_wait`、`overseer_submit_wait`。
 - **单向依赖分层**：`shared → platform → store → adapters → ctl → sidecar → mcp → ui`。
 - **错误码清单**（`ERROR_CODES`）：`WORKSPACE_REQUIRED`、`WORKSPACE_AMBIGUOUS`、`NOT_FOUND`、`REQUEST_CONFLICT`、`STALE_CONTROL`、`BUSY`、`SIDECAR_OFFLINE`、`UNSUPPORTED`、`TOO_LARGE`、`INVALID_INPUT`。

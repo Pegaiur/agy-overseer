@@ -78,6 +78,51 @@ test('1. src/shared/primitives.mjs 原语、常量与脱敏口径完整', () => 
   assert.match(redacted, /Bearer \[REDACTED\]/);
   assert.match(redacted, /ANTIGRAVITY_CSRF_TOKEN=\[REDACTED\]/);
 
+  assert.equal(Object.isFrozen(sharedPrimitives.EXIT_CLASSES), true);
+  assert.deepEqual(sharedPrimitives.EXIT_CLASSES, ['converged', 'needs_ruling', 'fault', 'interrupted']);
+  assert.deepEqual(sharedPrimitives.SUGGESTED_ACTIONS, [
+    'close',
+    'resume',
+    'resume:rework',
+    'resume:review',
+    'resume:publish',
+    'release',
+  ]);
+  assert.equal(sharedPrimitives.isSuggestedAction('resume:rework'), true);
+  assert.equal(sharedPrimitives.isSuggestedAction('merge'), false);
+  assert.deepEqual(sharedPrimitives.SALON_END_MODES, ['unanimous', 'explicit']);
+  assert.deepEqual(sharedPrimitives.PROTOCOL_STAGES, [
+    'single',
+    'consult',
+    'implement',
+    'review',
+    'rework',
+    'salon_blind',
+    'salon_turn',
+  ]);
+  assert.deepEqual(sharedPrimitives.REVIEW_OUTCOMES, ['approve', 'changes_requested', 'unverified']);
+  assert.deepEqual(sharedPrimitives.REWORK_OUTCOMES, ['changed', 'disputed', 'no_change']);
+  assert.deepEqual(sharedPrimitives.COMPLETE_OUTCOMES, [
+    'approve',
+    'changes_requested',
+    'unverified',
+    'changed',
+    'disputed',
+    'no_change',
+  ]);
+  assert.equal(sharedPrimitives.isExitClass('needs_ruling'), true);
+  assert.equal(sharedPrimitives.isExitClass('unknown'), false);
+  assert.equal(sharedPrimitives.isSalonEndMode('unanimous'), true);
+  assert.equal(sharedPrimitives.isSalonEndMode('auto'), false);
+  assert.equal(sharedPrimitives.isProtocolStage('salon_blind'), true);
+  assert.equal(sharedPrimitives.isProtocolStage('bad_stage'), false);
+  assert.equal(sharedPrimitives.isReviewOutcome('approve'), true);
+  assert.equal(sharedPrimitives.isReviewOutcome('changed'), false);
+  assert.equal(sharedPrimitives.isReworkOutcome('disputed'), true);
+  assert.equal(sharedPrimitives.isReworkOutcome('approve'), false);
+  assert.equal(sharedPrimitives.isCompleteOutcome('no_change'), true);
+  assert.equal(sharedPrimitives.isCompleteOutcome('lgtm'), false);
+
   // 确认带 /g 状态的正则常量不再导出
   for (const name of [
     'BEARER_TOKEN_RE',

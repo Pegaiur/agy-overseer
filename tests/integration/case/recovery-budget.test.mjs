@@ -27,7 +27,10 @@ test('review_loop 末答恰好耗尽预算（remainingRuns===0）仍写入齐卷
             finish({ status: 'completed', reportText: '交付 V1' });
             return;
           }
-          finish({ status: 'completed', reportText: `来自 ${spec.memberId} 的阻断意见：需要修改` });
+          finish({
+            status: 'completed',
+            reportText: `来自 ${spec.memberId} 的阻断意见：需要修改\n\n\`\`\`ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n\`\`\``,
+          });
         },
       }),
     ],
@@ -333,14 +336,40 @@ test('盲审 solicit 在 budget_exhausted 下单事务回滚，零孤儿 solicit
     scheduleLaunchBatch: () => {},
   });
 
-  const advOutcome = adv.advanceAfterRunSettledSync({
-    caseRecord: storeHarness.store.getCase(cReview.receipt.caseId, { viewer: 'internal_gather' }),
-    settledRun: { id: 'run-i1', segment: 1, status: 'completed', memberId: 'author', input: { phase: 'implement' } },
-    settledPost: null,
-    triggerPost: null,
-    actionEval: null,
+  const initCtrl = storeHarness.store.posts.findLatestPostByCaseAndKind(
+    cReview.receipt.caseId,
+    'control',
+    { viewer: 'internal_gather' },
+  );
+  const i1Run = storeHarness.store.reserveRuns({
+    caseId: cReview.receipt.caseId,
+    segment: 1,
+    triggerPostId: initCtrl.id,
+    runs: [{ memberId: 'author', purpose: 'implement', access: 'write', input: { phase: 'implement' } }],
+    instanceId: 'inst-b3',
+  }).runs[0];
+  storeHarness.store.refundBudget({ caseId: cReview.receipt.caseId, amount: 1 });
+  const advCommit = storeHarness.store.commitRunSettlementAndAdvance({
+    runId: i1Run.id,
+    instanceId: 'inst-b3',
+    status: 'completed',
+    deliveryPost: { isValidDelivery: true, payload: { isValidDelivery: true } },
+    planAdvance: (txState) => {
+      const planned = adv.planAdvanceAfterRunSettled({
+        caseRecord: txState.caseRecord,
+        settledRun: txState.settledRun,
+        settledPost: txState.settledPost,
+        triggerPost: initCtrl,
+        actionEval: null,
+      });
+      if (planned.directive?.transition?.reason) {
+        waitCalls.push(planned.directive.transition.reason);
+      }
+      return planned.directive;
+    },
   });
-  assert.deepEqual(advOutcome, { action: 'waiting', reason: 'budget_exhausted' });
+  assert.equal(advCommit.case.state, 'waiting');
+  assert.equal(advCommit.case.exit.reason, 'budget_exhausted');
   assert.deepEqual(waitCalls, ['budget_exhausted']);
   const afterAdvBlind = storeHarness.store.getCase(cReview.receipt.caseId, { viewer: 'internal_gather' });
   assert.equal(afterAdvBlind.currentQ, null);

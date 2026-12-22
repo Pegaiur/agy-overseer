@@ -61,7 +61,10 @@ export async function stopSidecarGracefully(dataDir, timeoutMs = 8_000) {
       sawDesc = true;
       try {
         lastDesc = JSON.parse(fs.readFileSync(descPath, 'utf8'));
-      } catch {}
+      } catch (err) {
+        // Sidecar 原子重写或删除描述符期间可能短暂出现 ENOENT 或半截 JSON
+        if (err?.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+      }
     }
 
     if (!reloadAccepted && lastDesc?.port && lastDesc?.instanceId) {
@@ -78,14 +81,19 @@ export async function stopSidecarGracefully(dataDir, timeoutMs = 8_000) {
         });
         try {
           await res.body?.cancel?.();
-        } catch {}
+        } catch {
+          // 响应体清理失败不影响优雅停机轮询
+        }
         if (res.status === 202 || res.status === 200) {
           reloadAccepted = true;
         } else if (res.status === 409) {
           await new Promise((r) => setTimeout(r, 150));
           continue;
         }
-      } catch {}
+      } catch (err) {
+        // 仅容忍停机瞬态的网络断连与超时，不吞非预期编程异常
+        if (err?.name !== 'TimeoutError' && err?.name !== 'AbortError' && err?.name !== 'TypeError') throw err;
+      }
     }
 
     if (!hasDesc) {
@@ -98,9 +106,12 @@ export async function stopSidecarGracefully(dataDir, timeoutMs = 8_000) {
           });
           try {
             await hRes.body?.cancel?.();
-          } catch {}
+          } catch {
+            // 探测响应体清理失败不影响端口关闭判断
+          }
           portClosed = false;
-        } catch {
+        } catch (err) {
+          if (err?.name !== 'TimeoutError' && err?.name !== 'AbortError' && err?.name !== 'TypeError') throw err;
           portClosed = true;
         }
       }
@@ -168,12 +179,18 @@ export async function runMcpSession({ runMcpPath, pluginRoot, pluginData, cwd, e
   } finally {
     try {
       child.stdin.end();
-    } catch {}
+    } catch (err) {
+      // 子进程提前退出时 stdin 可能已关闭或销毁
+      if (err?.code !== 'EPIPE' && err?.code !== 'ERR_STREAM_DESTROYED') throw err;
+    }
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
         try {
           child.kill('SIGTERM');
-        } catch {}
+        } catch (err) {
+          // 子进程已退出时容忍 ESRCH/EPERM
+          if (err?.code !== 'ESRCH' && err?.code !== 'EPERM') throw err;
+        }
         resolve();
       }, 3_000);
       child.once('exit', () => {

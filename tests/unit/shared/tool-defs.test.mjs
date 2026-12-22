@@ -27,6 +27,7 @@ import {
   DRIVER_STOP_MODES,
   MEMORY_SCOPES,
   POST_KINDS,
+  SUGGESTED_ACTIONS,
   SUPPORTED_PROTOCOL_VERSIONS,
   TERMINAL_RUN_STATUSES,
   isActiveRunStatus,
@@ -37,7 +38,7 @@ import { buildMcpErrorResultBranch } from '../../../src/shared/wait-schema.mjs';
 import { REGISTERED_DRIVERS, isValidMemoryScope } from '../../../src/shared/workers.mjs';
 import { matchesObjectSchema, matchingBranchIndexes } from './_schema.mjs';
 
-test('TOOL_DEFS 暴露 10 个工具，通过 ListToolsResultSchema 且共享 11 字段 MCP 错误分支 Schema', () => {
+test('TOOL_DEFS 暴露 10 个工具，通过 ListToolsResultSchema 且共享 13 字段 MCP 错误分支 Schema', () => {
   assert.deepEqual(
     TOOL_DEFS.map((t) => t.name),
     [
@@ -62,7 +63,12 @@ test('TOOL_DEFS 暴露 10 个工具，通过 ListToolsResultSchema 且共享 11 
   assert.deepEqual(caseTool._meta.ui.visibility, ['model']);
 
   const expectedErrBranch = buildMcpErrorResultBranch(NEXT_HINTS);
-  assert.equal(Object.keys(expectedErrBranch.properties.error.properties).length, 11);
+  const errProps = expectedErrBranch.properties.error.properties;
+  assert.equal(Object.keys(errProps).length, 13);
+  assert.deepEqual(errProps.suggestedActions.items.enum, [...SUGGESTED_ACTIONS]);
+  assert.equal(errProps.suggestedActions.maxItems, 3);
+  assert.equal(errProps.unresolvedRunIds.type, 'array');
+  assert.equal(errProps.unresolvedRunIds.items.type, 'string');
   assert.deepEqual(WAIT_RESULT_SCHEMA.oneOf[1], expectedErrBranch);
   assert.deepEqual(SUBMIT_WAIT_RESULT_SCHEMA.oneOf[1], expectedErrBranch);
   for (const def of TOOL_DEFS) {
@@ -250,10 +256,24 @@ test('overseer_query / overseer_case / overseer_stop / board_* Schema 结构与�
   const caseTool = TOOL_DEFS.find((t) => t.name === 'overseer_case');
   assert.equal(caseTool.inputSchema.oneOf.length, 5);
   const caseStartBranch = caseTool.inputSchema.oneOf.find((b) => b.properties.action?.const === 'start');
+  const caseResumeBranch = caseTool.inputSchema.oneOf.find((b) => b.properties.action?.const === 'resume');
   assert.equal(typeof caseStartBranch.properties.members.items.properties.profile.pattern, 'string');
   assert.equal(caseStartBranch.properties.peerMode.default, undefined);
+  assert.deepEqual(caseStartBranch.properties.salonEnd.enum, ['unanimous', 'explicit']);
+  assert.equal(caseStartBranch.properties.maxRounds.minimum, 1);
+  assert.equal(caseStartBranch.properties.maxRounds.maximum, 32);
+  assert.equal(caseResumeBranch.properties.next.default, undefined, 'case.resume.next 不得保留 default continue');
   assert.ok(caseStartBranch.properties.peerMode.description.includes('inline'));
   assert.ok(caseStartBranch.properties.peerMode.description.includes('single'));
+
+  // overseer_submit_wait 与 overseer_case 同步暴露 salonEnd / maxRounds 与省略 default 的 next
+  const submitWait = TOOL_DEFS.find((t) => t.name === 'overseer_submit_wait');
+  const swStart = submitWait.inputSchema.oneOf.find((b) => b.properties.action?.const === 'start');
+  const swResume = submitWait.inputSchema.oneOf.find((b) => b.properties.action?.const === 'resume');
+  assert.deepEqual(swStart.properties.salonEnd.enum, ['unanimous', 'explicit']);
+  assert.equal(swStart.properties.maxRounds.minimum, 1);
+  assert.equal(swStart.properties.maxRounds.maximum, 32);
+  assert.equal(swResume.properties.next.default, undefined);
   for (const sample of [
     {
       action: 'start',

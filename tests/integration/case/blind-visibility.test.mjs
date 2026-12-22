@@ -39,7 +39,7 @@ test('独立盲审绝不透传 Case 级 threadId 且强制 Hermes memoryScope=ru
           }
           assert.equal(spec.input?.threadId, undefined);
           agyChecked = true;
-          finish({ status: 'completed', reportText: '通过，无需修改。' });
+          finish({ status: 'completed', reportText: '通过，无需修改。\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```' });
         },
       }),
       createFakeDriver({
@@ -51,7 +51,7 @@ test('独立盲审绝不透传 Case 级 threadId 且强制 Hermes memoryScope=ru
           assert.equal(spec.executionProfile?.memoryScope, 'run');
           assert.equal(spec.input?.threadId, undefined);
           hermesChecked = true;
-          finish({ status: 'completed', reportText: '通过，无需修改。' });
+          finish({ status: 'completed', reportText: '通过，无需修改。\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```' });
         },
       }),
     ],
@@ -78,7 +78,7 @@ test('独立盲审绝不透传 Case 级 threadId 且强制 Hermes memoryScope=ru
   assert.equal(agyChecked, true);
   const biCase = h.store.getCase(biRes.receipt.caseId);
   assert.equal(biCase.state, 'waiting');
-  assert.equal(biCase.reason, 'review_completed');
+  assert.equal(biCase.reason, 'review_approved');
 });
 
 test('盲审期间 reviewer 试图 ask_peer 作者被 blind_review_blocked 阻断且零 ask 帖 @blind', async (t) => {
@@ -307,7 +307,12 @@ test('review_loop 失败盲审后 resume(next=review) 重审成功且旧 Q1 答�
           }
           if (spec.memberId === 'r1') {
             r1Attempt += 1;
-            finish({ status: 'completed', reportText: r1Attempt === 1 ? 'SECRET_Q1_R1_REPORT' : 'PUBLIC_Q2_R1_APPROVED 无需修改' });
+            finish({
+              status: 'completed',
+              reportText: r1Attempt === 1
+                ? 'SECRET_Q1_R1_REPORT'
+                : 'PUBLIC_Q2_R1_APPROVED 无需修改\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
+            });
             return;
           }
           r2Attempt += 1;
@@ -315,7 +320,10 @@ test('review_loop 失败盲审后 resume(next=review) 重审成功且旧 Q1 答�
             finish({ status: 'failed', reason: 'r2_failed', message: 'r2 crash' });
             return;
           }
-          finish({ status: 'completed', reportText: 'PUBLIC_Q2_R2_APPROVED 无需修改' });
+          finish({
+            status: 'completed',
+            reportText: 'PUBLIC_Q2_R2_APPROVED 无需修改\n\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
+          });
         },
       }),
     ],
@@ -351,7 +359,7 @@ test('review_loop 失败盲审后 resume(next=review) 重审成功且旧 Q1 答�
   await h.assertIdle();
   const endN2 = h.store.getCase(midN2.id, { viewer: 'external' });
   assert.equal(endN2.state, 'waiting');
-  assert.equal(endN2.reason, 'review_completed');
+  assert.equal(endN2.reason, 'review_approved');
   assert.notEqual(endN2.currentQ, q1Id);
 
   const oldQ1Reply = endN2.posts.find((p) => p.kind === 'reply' && p.refPostId === q1Id);

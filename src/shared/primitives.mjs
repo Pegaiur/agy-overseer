@@ -65,6 +65,111 @@ export const CASE_MEMBER_ROLES = Object.freeze(['worker', 'author', 'reviewer', 
 export const CASE_PURPOSES = Object.freeze(['research', 'implement', 'review']);
 export const CASE_ACCESS_LEVELS = Object.freeze(['read', 'write']);
 
+export const EXIT_CLASSES = Object.freeze([
+  'converged',
+  'needs_ruling',
+  'fault',
+  'interrupted',
+]);
+
+export const SUGGESTED_ACTIONS = Object.freeze([
+  'close',
+  'resume',
+  'resume:rework',
+  'resume:review',
+  'resume:publish',
+  'release',
+]);
+
+export const SALON_END_MODES = Object.freeze([
+  'unanimous',
+  'explicit',
+]);
+
+export const PROTOCOL_STAGES = Object.freeze([
+  'single',
+  'consult',
+  'implement',
+  'review',
+  'rework',
+  'salon_blind',
+  'salon_turn',
+]);
+
+export const REVIEW_OUTCOMES = Object.freeze([
+  'approve',
+  'changes_requested',
+  'unverified',
+]);
+
+export const REWORK_OUTCOMES = Object.freeze([
+  'changed',
+  'disputed',
+  'no_change',
+]);
+
+export const COMPLETE_OUTCOMES = Object.freeze([
+  ...REVIEW_OUTCOMES,
+  ...REWORK_OUTCOMES,
+]);
+
+const EXIT_CLASS_SET = new Set(EXIT_CLASSES);
+const SUGGESTED_ACTION_SET = new Set(SUGGESTED_ACTIONS);
+const SALON_END_MODE_SET = new Set(SALON_END_MODES);
+const PROTOCOL_STAGE_SET = new Set(PROTOCOL_STAGES);
+const REVIEW_OUTCOME_SET = new Set(REVIEW_OUTCOMES);
+const REWORK_OUTCOME_SET = new Set(REWORK_OUTCOMES);
+const COMPLETE_OUTCOME_SET = new Set(COMPLETE_OUTCOMES);
+
+/**
+ * 判断退出分类是否属于协议合法枚举。
+ */
+export function isExitClass(value) {
+  return typeof value === 'string' && EXIT_CLASS_SET.has(value);
+}
+
+/**
+ * 判断退出建议动作是否属于协议有限枚举。
+ */
+export function isSuggestedAction(value) {
+  return typeof value === 'string' && SUGGESTED_ACTION_SET.has(value);
+}
+
+/**
+ * 判断圆桌结束模式是否属于协议合法枚举。
+ */
+export function isSalonEndMode(value) {
+  return typeof value === 'string' && SALON_END_MODE_SET.has(value);
+}
+
+/**
+ * 判断协作阶段名是否属于协议合法枚举。
+ */
+export function isProtocolStage(value) {
+  return typeof value === 'string' && PROTOCOL_STAGE_SET.has(value);
+}
+
+/**
+ * 判断完成结论是否属于评审阶段合法枚举。
+ */
+export function isReviewOutcome(value) {
+  return typeof value === 'string' && REVIEW_OUTCOME_SET.has(value);
+}
+
+/**
+ * 判断完成结论是否属于返工阶段合法枚举。
+ */
+export function isReworkOutcome(value) {
+  return typeof value === 'string' && REWORK_OUTCOME_SET.has(value);
+}
+
+/**
+ * 判断完成结论是否属于评审或返工完整 6 枚举合集。
+ */
+export function isCompleteOutcome(value) {
+  return typeof value === 'string' && COMPLETE_OUTCOME_SET.has(value);
+}
+
 export const POST_KINDS = Object.freeze([
   'control',
   'delivery',
@@ -301,4 +406,23 @@ export function redactSensitiveText(text) {
     .replace(ANTIGRAVITY_ENV_SECRET_RE, '$1=[REDACTED]')
     .replace(ANTIGRAVITY_COLON_SECRET_RE, '$1$2[REDACTED]')
     .replace(SECRET_KV_RE, '$1$2[REDACTED]');
+}
+
+/**
+ * 带超时竞争执行 Promise，并在结算或异常时确保 clearTimeout 清理定时器（零句柄泄漏）。
+ */
+export async function raceWithTimeout(promise, ms, onTimeout = undefined) {
+  let timer = null;
+  try {
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        resolve(typeof onTimeout === 'function' ? onTimeout() : onTimeout);
+      }, Math.max(0, ms));
+    });
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }

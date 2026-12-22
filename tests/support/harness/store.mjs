@@ -71,19 +71,28 @@ export function createStoreHarness(
   let closed = false;
   if (t && typeof t.after === 'function') {
     t.after(async () => {
+      let firstError = null;
       for (let i = beforeCloseHooks.length - 1; i >= 0; i -= 1) {
         try {
           await beforeCloseHooks[i]();
-        } catch {}
+        } catch (err) {
+          // 记录首个拆卸异常但不中断后续句柄关闭与临时目录清理
+          if (!firstError) firstError = err;
+        }
       }
       if (!closed) {
         closed = true;
         try {
           currentStore.close();
-        } catch {}
+        } catch (err) {
+          if (!firstError) firstError = err;
+        }
       }
       if (ownsRootDir) {
         await removeDirWithRetry(baseDir);
+      }
+      if (firstError) {
+        throw firstError;
       }
     });
   }
@@ -96,9 +105,8 @@ export function createStoreHarness(
 
   function reopen({ instanceId: nextInstanceId = currentInstanceId, recover: shouldRecover = false } = {}) {
     if (!closed) {
-      try {
-        currentStore.close();
-      } catch {}
+      closed = true;
+      currentStore.close();
     }
     currentInstanceId = nextInstanceId;
     currentStore = openCaseStore({

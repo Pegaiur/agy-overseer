@@ -711,3 +711,71 @@ test('30 Case + 30 Run 零 N+1 与热态零新增 db.prepare，LEFT JOIN 列别�
   assert.equal(maskedDetail.hasReport, false);
   assert.equal(maskedDetail.canOpenScene, false);
 });
+
+test('getCaseStatus 轻量退出投影与 getCase 一致，且 listWorkspacesForRetention 在 SQL 层过滤 direct 行', (t) => {
+  const env = createStoreFixture(t, { clockStepMs: 50, autoRecover: true });
+  const directRoot = path.join(env.tmpDir, 'proj-status-direct');
+  const wtRoot = path.join(env.tmpDir, 'wt-status-only');
+  fs.mkdirSync(directRoot, { recursive: true });
+  fs.mkdirSync(wtRoot, { recursive: true });
+
+  const c = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-status-1',
+      template: 'review_loop',
+      maxRuns: 4,
+      projectPath: directRoot,
+      brief: '轻量状态查询验证',
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'rev', role: 'reviewer', profile: 'gpt-expert', purpose: 'review', access: 'read' },
+      ],
+    },
+    project: { projectId: 'proj-status', root: directRoot },
+  });
+  const caseId = c.receipt.caseId;
+  // 追加一条 direct workspace 与一条 worktree workspace，验证 retention SQL 仅返回 worktree
+  env.store.bindWorkspace({ checkoutRoot: directRoot, kind: 'direct', ownerCaseId: caseId });
+  env.store.bindWorkspace({ checkoutRoot: wtRoot, kind: 'worktree', ownerCaseId: caseId });
+  const retItems = env.store.listWorkspacesForRetention({ limit: 10 }).items;
+  assert.equal(retItems.every((it) => it.kind === 'worktree'), true);
+  assert.equal(retItems.some((it) => it.checkoutRoot === directRoot), false);
+
+  const q = env.store.posts.appendSolicit({
+    caseId,
+    segment: 1,
+    toMembers: ['rev'],
+    payload: { independentReview: true, phase: 'review' },
+  });
+  const rRun = env.store.reserveRuns({
+    caseId,
+    segment: 1,
+    triggerPostId: q.id,
+    runs: [{ memberId: 'rev', purpose: 'review', access: 'read', adapter: 'codex-gpt' }],
+    instanceId: env.instanceId,
+  }).runs[0];
+  env.store.applyRunEvent({
+    runId: rRun.id,
+    instanceId: env.instanceId,
+    event: { type: 'started', activityText: 'BLIND_ACTIVITY_SECRET' },
+  });
+  const paused = env.store.controlCase({
+    input: { action: 'pause', requestId: 'rq-status-pause', caseId, expectedRevision: 1 },
+  });
+  assert.equal(paused.case.state, 'waiting');
+
+  const full = env.store.getCase(caseId);
+  const slim = env.store.getCaseStatus(caseId);
+  assert.equal(Object.hasOwn(slim, 'posts'), false);
+  assert.equal(Object.hasOwn(slim, 'workspaces'), false);
+  assert.deepEqual(slim.exit, full.exit);
+  assert.equal(slim.state, full.state);
+  assert.equal(slim.revision, full.revision);
+  assert.equal(slim.segment, full.segment);
+  assert.equal(slim.activeRunCount, full.activeRunCount);
+  assert.deepEqual(slim.blockingBlind, full.blockingBlind);
+  assert.deepEqual(slim.unresolvedRunIds, full.unresolvedRunIds);
+  assert.equal(slim.blindReviewPending, full.blindReviewPending);
+  assert.equal(JSON.stringify(slim).includes('BLIND_ACTIVITY_SECRET'), false);
+});
