@@ -198,15 +198,21 @@ export function createAdvanceContext({
     const adapter = d.resolveAdapterForMember(member);
     const effectiveAccess = accessOverride ?? member.access;
     const effectivePurpose = purposeOverride ?? member.purpose;
+    const normalizedTc = turnContext ? normalizeTurnContext(turnContext) : undefined;
+    const runInput = {
+      ...(phase ? { phase } : {}),
+      ...(normalizedTc ? { turnContext: normalizedTc } : {}),
+      ...inputExtra,
+    };
     const preKeys = caseRecord
       ? d.resolvePreStartExclusiveKeys({
           caseRecord,
           member: { ...member, access: effectiveAccess, purpose: effectivePurpose },
+          run: { input: runInput, access: effectiveAccess, purpose: effectivePurpose, adapter },
           triggerPost,
           adapter,
         })
       : { sessionKey: null, memoryKey: null };
-    const normalizedTc = turnContext ? normalizeTurnContext(turnContext) : undefined;
     return {
       memberId: member.id,
       purpose: effectivePurpose,
@@ -218,11 +224,7 @@ export function createAdvanceContext({
       executionSnapshot: d.buildSnapshotForMember(member, adapter),
       ...(bindGatherPostIdToBroadcast ? { bindGatherPostIdToBroadcast: true } : {}),
       ...(bindTurnContextBroadcastToBroadcast ? { bindTurnContextBroadcastToBroadcast: true } : {}),
-      input: {
-        ...(phase ? { phase } : {}),
-        ...(normalizedTc ? { turnContext: normalizedTc } : {}),
-        ...inputExtra,
-      },
+      input: runInput,
     };
   }
 

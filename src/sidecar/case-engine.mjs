@@ -17,6 +17,10 @@ import { createCaseAdvancer } from './case-advance.mjs';
 import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
 import { createCaseSettlement } from './case-settlement.mjs';
 import { createPeerAskCoordinator } from './peer.mjs';
+import {
+  canSafelyCleanupMemberSessionDir,
+  cleanupClosedCaseSessionDirs,
+} from './session-reuse.mjs';
 
 /**
  * 创建统一 Case 编排器引擎。
@@ -103,6 +107,22 @@ export function createCaseEngine({
 
   function autoReqId(prefix, caseId) {
     return `auto.${prefix}.${caseId}.${crypto.randomBytes(6).toString('hex')}`;
+  }
+
+  function maybeCleanupClosedCase(caseId, { targetMemberId = null } = {}) {
+    if (!caseId || typeof worktreeManager?.cleanupMemberSessionDir !== 'function') return;
+    try {
+      const fresh = store.getCase(caseId, { viewer: 'internal_gather' });
+      if (!fresh || fresh.state !== 'closed') return;
+      cleanupClosedCaseSessionDirs({
+        caseRecord: fresh,
+        worktreeManager,
+        activeHandleRunIds: handles,
+        targetMemberId,
+      });
+    } catch {
+      // 闭案目录补清非致命
+    }
   }
 
   function transitionCaseWaiting(caseRecord, reason, { expectedSegment = undefined, exitFact = null, sourceRunId = null } = {}) {
@@ -457,6 +477,7 @@ export function createCaseEngine({
       if (res.caseSignal) {
         settlement.emitSignalSafe(res.caseSignal.signalId, res.caseSignal.status, res.caseSignal.endedAt);
       }
+      maybeCleanupClosedCase(run.caseId);
     });
     trackTask(settlementTasks, task);
     return task;
@@ -474,6 +495,8 @@ export function createCaseEngine({
     dispatcher: itemDispatcher = null,
   }) {
     const activeDispatcher = itemDispatcher ?? dispatcher;
+    let handleCreated = false;
+    try {
     if (run.input?.parentRunId) {
       registerParentChildRelation(run.input.parentRunId, run.id);
     }
@@ -600,6 +623,7 @@ export function createCaseEngine({
     let preKeys;
     let spec;
     let mcpServers;
+    let sessionPlan = null;
     try {
       preKeys = activeDispatcher.resolvePreStartExclusiveKeys({
         caseRecord: latestCase,
@@ -627,6 +651,7 @@ export function createCaseEngine({
       });
       spec = preparedSpec.spec;
       mcpServers = preparedSpec.mcpServers;
+      sessionPlan = preparedSpec.sessionPlan ?? null;
     } catch (err) {
       peerCoordinator.revokeToken(run.id);
       const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
@@ -680,8 +705,12 @@ export function createCaseEngine({
       },
     };
 
+    const desiredSessionKey =
+      sessionPlan && run.adapter === 'agy-acp'
+        ? sessionPlan.sessionKey
+        : preKeys.sessionKey;
     const needReserveSessionKey = Boolean(
-      preKeys.sessionKey && !isEquivalentSessionKey(preKeys.sessionKey, run.sessionKey),
+      desiredSessionKey && !isEquivalentSessionKey(desiredSessionKey, run.sessionKey),
     );
     const needReserveMemoryKey = Boolean(preKeys.memoryKey && preKeys.memoryKey !== run.memoryKey);
     const needRecordInlinePeer = run.execution?.inlinePeerActive !== inlinePeerActive;
@@ -695,7 +724,7 @@ export function createCaseEngine({
             event: {
               type: 'reserve_keys',
               inlinePeerActive,
-              ...(needReserveSessionKey ? { sessionKey: preKeys.sessionKey } : {}),
+              ...(needReserveSessionKey ? { sessionKey: desiredSessionKey } : {}),
               ...(needReserveMemoryKey ? { memoryKey: preKeys.memoryKey } : {}),
             },
           });
@@ -713,6 +742,79 @@ export function createCaseEngine({
             status: 'blocked',
             reason: err?.details?.reason || (err?.code === ERROR_CODES.BUSY ? 'resource_busy' : 'reserve_keys_failed'),
             message: err?.message || '启动前登记排他资源键冲突。',
+          },
+          refundBudget: true,
+          returnHoldPostId,
+          enqueueRunLifecycle,
+        });
+        return;
+      }
+    }
+
+    // 事务外且已锁住排他键后再准备/重置成员持久会话目录（P0-2/P1-2：排除当前 Run、未释放 unknown 绝不删、resume_failed 启前阻断退预算）
+    if (sessionPlan && (sessionPlan.mode === 'seed' || sessionPlan.mode === 'resume')) {
+      try {
+        assertCaseAndRunCurrent();
+        if (sessionPlan.resetStaleDir) {
+          const freshForReset = store.getCase(run.caseId, { viewer: 'internal_gather' });
+          if (
+            !canSafelyCleanupMemberSessionDir({
+              caseRecord: freshForReset,
+              memberId: member.id,
+              activeHandleRunIds: handles,
+              excludeRunId: run.id,
+            })
+          ) {
+            throw new ContractError(
+              ERROR_CODES.BUSY,
+              `成员 ${member.id} 的持久会话目录仍被未停稳或未释放运行占用，拒绝重置目录。`,
+              { reason: 'session_dir_unreleased' },
+            );
+          }
+          worktreeManager.cleanupMemberSessionDir(
+            freshForReset.id,
+            sessionPlan.slot,
+            sessionPlan.staleSessionDir,
+          );
+        }
+        const ensuredDir = worktreeManager.ensureMemberSessionDir(latestCase.id, sessionPlan.slot, {
+          requireExisting: sessionPlan.requireExistingSessionDir,
+        });
+        spec.sessionDir = ensuredDir;
+        spec.keepSessionDir = true;
+        spec.requireExistingSessionDir = sessionPlan.requireExistingSessionDir;
+        if (sessionPlan.resumeSessionId) {
+          spec.resumeSessionId = sessionPlan.resumeSessionId;
+        }
+        if (sessionPlan.sessionKey) {
+          spec.sessionKey = sessionPlan.sessionKey;
+        }
+        if (sessionPlan.sessionMeta) {
+          spec.sessionMeta = sessionPlan.sessionMeta;
+        }
+      } catch (err) {
+        peerCoordinator.revokeToken(run.id);
+        if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+          await settleRunCancelledBeforeSend(run, err.message, { refund: true });
+          return;
+        }
+        const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+        const failReason =
+          err?.code === 'resume_failed'
+            ? 'resume_failed'
+            : (err?.details?.reason || (err?.code === ERROR_CODES.BUSY ? 'session_dir_unreleased' : 'session_dir_prepare_failed'));
+        await settlement.settleRunAndAdvance({
+          runId: run.id,
+          rawOutcome: {
+            status: 'blocked',
+            reason: failReason,
+            message: err?.message || '准备成员持久会话目录失败。',
+            preStartBlocked: true,
+            binding: {
+              ...(sessionPlan.sessionMeta || {}),
+              sessionMode: 'persistent',
+              ...(sessionPlan.sessionDir ? { sessionDir: sessionPlan.sessionDir } : {}),
+            },
           },
           refundBudget: true,
           returnHoldPostId,
@@ -766,6 +868,7 @@ export function createCaseEngine({
     }
 
     handles.set(run.id, handle);
+    handleCreated = true;
 
     const settleTask = Promise.resolve(handle.done)
       .then(
@@ -899,10 +1002,16 @@ export function createCaseEngine({
         if (handles.get(run.id) === handle) {
           handles.delete(run.id);
         }
+        maybeCleanupClosedCase(run.caseId);
       });
 
     settlePromiseByRunId.set(run.id, settleTask);
     trackTask(settlementTasks, settleTask);
+    } finally {
+      if (!handleCreated) {
+        maybeCleanupClosedCase(run.caseId);
+      }
+    }
   }
 
   function scheduleLaunchBatch(items) {
@@ -1080,6 +1189,7 @@ export function createCaseEngine({
           const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
             caseRecord: {
               id: null,
+              template: normalized.template,
               projectId: project?.projectId ?? normalized.projectId ?? null,
               projectRoot: project?.root ?? normalized.projectPath ?? null,
               config: {
@@ -1106,6 +1216,7 @@ export function createCaseEngine({
       if (!useMinimalSingleWrite) {
         const draftCaseRecord = {
           id: null,
+          template: normalized.template,
           projectId: project?.projectId ?? normalized.projectId ?? null,
           projectRoot: project?.root ?? normalized.projectPath ?? null,
           config: {
@@ -1127,9 +1238,16 @@ export function createCaseEngine({
           const adapter = scopedDispatcher.resolveAdapterForMember(member);
           const effectiveAccess = accessOverride ?? member.access;
           const effectivePurpose = purposeOverride ?? member.purpose;
+          const normalizedTc = normalizeTurnContext(turnContext);
+          const initialInput = {
+            phase,
+            turnContext: normalizedTc,
+            ...inputExtra,
+          };
           const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
             caseRecord: draftCaseRecord,
             member: { ...member, access: effectiveAccess, purpose: effectivePurpose },
+            run: { input: initialInput, access: effectiveAccess, purpose: effectivePurpose, adapter },
             triggerPost,
             adapter,
             workspaceInfo: workspace ? { workspace } : null,
@@ -1144,11 +1262,7 @@ export function createCaseEngine({
             sessionKey: preKeys.sessionKey,
             memoryKey: preKeys.memoryKey,
             executionSnapshot: executionSnapshots[member.id],
-            input: {
-              phase,
-              turnContext: normalizeTurnContext(turnContext),
-              ...inputExtra,
-            },
+            input: initialInput,
           };
         };
 
@@ -1329,6 +1443,7 @@ export function createCaseEngine({
             settlement.emitSignalSafe(`${afterCase.id}.s${afterCase.segment}`, 'awaiting_human', clock());
           } else if (afterCase.state === 'closed') {
             settlement.emitSignalSafe(`${afterCase.id}.s${afterCase.segment}`, 'completed', clock());
+            maybeCleanupClosedCase(afterCase.id);
           }
         }
         return {
@@ -1338,6 +1453,11 @@ export function createCaseEngine({
       }
       if (input?.action === 'close') {
         settlement.emitSignalSafe(`${res.case.id}.s${res.case.segment}`, 'completed', clock());
+        maybeCleanupClosedCase(res.case.id);
+      } else if (input?.action === 'release') {
+        if (res.case?.state === 'closed') {
+          maybeCleanupClosedCase(res.case.id);
+        }
       } else if (input?.action === 'pause') {
         settlement.emitSignalSafe(`${res.case.id}.s${res.case.segment}`, 'awaiting_human', clock());
       }

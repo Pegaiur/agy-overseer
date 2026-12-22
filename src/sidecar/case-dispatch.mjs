@@ -20,6 +20,15 @@ import {
 } from '../shared/workers.mjs';
 import { resolveHermesMemoryKey } from '../platform/hermes-exe.mjs';
 import { isInlinePeerEnabledForMember } from './peer.mjs';
+import {
+  collectSessionChainProvenance,
+  filterDeltaReplies,
+  resolveAgyPersistentSessionKey,
+  resolveMemberSessionPlan,
+} from './session-reuse.mjs';
+
+const DELTA_CONTEXT_HEADER =
+  '[续轮增量上下文] 本轮已恢复同一 ACP 会话，省略历史已读的初始简报、静态指南与已完整阅读的答卷，仅补充本轮新增内容。';
 
 function defaultPrepareCaseContext({
   caseRecord = null,
@@ -28,15 +37,24 @@ function defaultPrepareCaseContext({
   staticGuides = [],
   neutralBrief = '',
   scope = [],
+  omitBrief = false,
+  omitScope = false,
+  omitStaticGuides = false,
+  omitDeliveryPatchBody = false,
+  deltaHeader = null,
 } = {}) {
   const sections = [];
+  const deliveredReplyPostIds = [];
+  if (typeof deltaHeader === 'string' && deltaHeader.trim()) {
+    sections.push(deltaHeader.trim());
+  }
   const brief =
     (typeof neutralBrief === 'string' && neutralBrief.trim()) ||
     (isPlainObject(caseRecord) && typeof caseRecord.brief === 'string' && caseRecord.brief.trim()) ||
     '';
-  if (brief) sections.push(`[委托简报]\n${brief}`);
-  if (Array.isArray(scope) && scope.length > 0) sections.push(`[参考路径] ${scope.join(', ')}`);
-  if (Array.isArray(staticGuides) && staticGuides.length > 0) {
+  if (!omitBrief && brief) sections.push(`[委托简报]\n${brief}`);
+  if (!omitScope && Array.isArray(scope) && scope.length > 0) sections.push(`[参考路径] ${scope.join(', ')}`);
+  if (!omitStaticGuides && Array.isArray(staticGuides) && staticGuides.length > 0) {
     const guideText = staticGuides
       .map((g) => (typeof g === 'string' ? g.trim() : (g?.text ? `--- ${g.label || 'guide'} ---\n${String(g.text).trim()}` : '')))
       .filter(Boolean)
@@ -58,6 +76,9 @@ function defaultPrepareCaseContext({
       if (Array.isArray(dp.outOfScope) && dp.outOfScope.length > 0) {
         parts.push(`[范围外改动清单] ${dp.outOfScope.join(', ')}`);
       }
+      if (omitDeliveryPatchBody) {
+        parts.push('[续轮省去自写补丁正文] 当前交付由本连续会话产出，省略重复 diff/新增文件正文。');
+      }
     }
     if (parts.length > 0) sections.push(parts.join('\n'));
   }
@@ -68,9 +89,17 @@ function defaultPrepareCaseContext({
       const text = typeof p.text === 'string' && p.text.trim() ? p.text.trim() : (typeof p.body === 'string' ? p.body.trim() : '');
       if (!text) continue;
       sections.push(`[已公开答卷 · ${rawReply.fromMember || p.fromMember || 'member'}]\n${text}`);
+      const rawId = rawReply.id ?? rawReply.postId ?? p.postId ?? null;
+      const pid = typeof rawId === 'number'
+        ? (Number.isSafeInteger(rawId) && rawId >= 1 ? rawId : null)
+        : (typeof rawId === 'string' && /^[1-9][0-9]*$/.test(rawId.trim()) ? Number(rawId.trim()) : null);
+      if (pid !== null && !deliveredReplyPostIds.includes(pid)) {
+        deliveredReplyPostIds.push(pid);
+      }
     }
   }
-  return { ok: true, mode: 'case', sections, sourceEvidence: [], gaps: [], incomplete: false };
+  deliveredReplyPostIds.sort((a, b) => a - b);
+  return { ok: true, mode: 'case', sections, sourceEvidence: [], gaps: [], incomplete: false, deliveredReplyPostIds };
 }
 
 function defaultWrapSourceContextSections(sourceContext) {
@@ -324,6 +353,7 @@ function resolveTaskInstruction({
   run,
   blindReviewActive = false,
   hasInlinePeerMcp = false,
+  isDelta = false,
 }) {
   const isNewProtocol = Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
   const phase = run?.input?.phase ?? triggerPost?.payload?.phase ?? null;
@@ -347,7 +377,7 @@ function resolveTaskInstruction({
     body = [
       '同伴已答复你此前的求助，请参考上方已公开的同伴答卷继续完成原任务。',
       q ? `原求助问题：${q}` : '',
-      `原委托目标：${caseRecord.brief}`,
+      !isDelta ? `原委托目标：${caseRecord.brief}` : '',
       msg,
       caseRecord.template === 'salon' ? salonHint : '',
       isNewProtocol && effectiveStage === 'rework' ? REWORK_OUTCOME_TAIL_HINT : '',
@@ -358,7 +388,7 @@ function resolveTaskInstruction({
     body = [
       `你已接棒成员 ${triggerPost?.fromMember || run?.input?.fromMember || '前任'} 的工作。`,
       nextStep ? `交棒说明：${nextStep}` : '',
-      `委托目标：${caseRecord.brief}`,
+      !isDelta ? `委托目标：${caseRecord.brief}` : '',
       msg,
       caseRecord.template === 'salon' ? salonHint : '',
       isNewProtocol && effectiveStage === 'rework' ? REWORK_OUTCOME_TAIL_HINT : '',
@@ -387,11 +417,13 @@ function resolveTaskInstruction({
     body = `请结合上方已公开的同伴发言推进本轮研讨；${salonHint}${msg}`;
   } else if (caseRecord.template === 'consult') {
     const msg = extraMsg ? `\n\n主持者补充指令：${extraMsg}` : '';
-    body = `请围绕委托简报提供你的专业意见与论据。\n\n委托目标：${caseRecord.brief}${msg}`;
+    body = isDelta
+      ? `请结合本会话已有上下文与补充指令继续提供你的专业意见与论据。${msg}`
+      : `请围绕委托简报提供你的专业意见与论据。\n\n委托目标：${caseRecord.brief}${msg}`;
   } else {
-    body = extraMsg
-      ? `${caseRecord.brief}\n\n补充指令：${extraMsg}`
-      : caseRecord.brief;
+    body = isDelta
+      ? (extraMsg ? `补充指令：${extraMsg}` : '请基于当前已恢复会话的上下文继续推进任务。')
+      : (extraMsg ? `${caseRecord.brief}\n\n补充指令：${extraMsg}` : caseRecord.brief);
   }
 
   const isMultiMember = Array.isArray(caseRecord?.members) && caseRecord.members.length > 1;
@@ -591,11 +623,24 @@ export function createCaseDispatcher({
           preset?.memoryScope ||
           (effectiveAdapter === 'hermes-acp' ? (getDriverCapabilities('hermes-acp')?.defaultMemoryScope || 'case') : null)
         );
+    const agyKeyRes = resolveAgyPersistentSessionKey({
+      caseRecord,
+      member,
+      run,
+      triggerPost,
+      adapter: effectiveAdapter,
+      worktreeManager,
+      store,
+    });
     if (isBlindTrigger) {
-      return { sessionKey: null, memoryKey: null, effectiveMemoryScope };
+      return {
+        sessionKey: agyKeyRes.handled && agyKeyRes.isBlindSeed ? agyKeyRes.sessionKey : null,
+        memoryKey: null,
+        effectiveMemoryScope,
+      };
     }
 
-    let sessionKey = null;
+    let sessionKey = agyKeyRes.handled ? agyKeyRes.sessionKey : null;
     let memoryKey = null;
 
     if (effectiveAdapter === 'codex-gpt') {
@@ -649,8 +694,8 @@ export function createCaseDispatcher({
       }
     }
 
-    // 仅当本轮非盲审（且非 Hermes run 域）且未能从本轮参数推导出新键时，才回退既有显式/历史键
-    if (!sessionKey && typeof member?.sessionKey === 'string' && member.sessionKey.trim()) {
+    // 仅当本轮非盲审（且非 Hermes run 域、且未被 agy-acp 会话复用规则接管）且未能从本轮参数推导出新键时，才回退既有显式/历史键
+    if (!agyKeyRes.handled && !sessionKey && typeof member?.sessionKey === 'string' && member.sessionKey.trim()) {
       const rawMemberKey = member.sessionKey.trim();
       sessionKey =
         effectiveAdapter === 'codex-gpt' && !rawMemberKey.includes(':')
@@ -1025,6 +1070,7 @@ export function createCaseDispatcher({
     deliveryPost = null,
     replies = null,
     staticGuides = [],
+    deltaOptions = null,
   }) {
     const scope = normalizeScopeList(caseRecord);
     const getPostByIdInternal = (postId) =>
@@ -1033,6 +1079,24 @@ export function createCaseDispatcher({
       solicitId ? store.posts.listRepliesForSolicit(solicitId, { viewer: 'internal_gather' }) : [];
     const phase = run?.input?.phase ?? triggerPost?.payload?.phase ?? null;
     const isAskReply = phase === 'ask_reply' || triggerPost?.kind === 'ask';
+    const isDelta = deltaOptions?.isDelta === true;
+    const chainRunIds = deltaOptions?.chainRunIds instanceof Set ? deltaOptions.chainRunIds : new Set();
+    const seenReplyPostIds = deltaOptions?.seenReplyPostIds instanceof Set ? deltaOptions.seenReplyPostIds : new Set();
+    const isDeliveryAuthoredByChain = (deliv) => {
+      if (!isDelta || !deliv) return false;
+      const srcRunId = pickNonEmptyString(deliv.sourceRunId, deliv.runId, deliv.payload?.runId);
+      return Boolean(srcRunId && chainRunIds.has(srcRunId));
+    };
+    const buildDeltaFlags = (deliv = null) =>
+      isDelta
+        ? {
+            omitBrief: true,
+            omitScope: true,
+            omitStaticGuides: true,
+            omitDeliveryPatchBody: isDeliveryAuthoredByChain(deliv),
+            deltaHeader: DELTA_CONTEXT_HEADER,
+          }
+        : {};
 
     if (isAskReply) {
       const refIds = Array.isArray(triggerPost?.payload?.refs)
@@ -1106,14 +1170,16 @@ export function createCaseDispatcher({
         : (Array.isArray(validGather?.payload?.replies)
             ? validGather.payload.replies
             : (validGather?.refPostId ? getRepliesBySolicitInternal(validGather.refPostId) : []));
+      const effectiveReplies = isDelta ? filterDeltaReplies(gatherReplies, seenReplyPostIds) : gatherReplies;
       return prepareCaseContextFn({
         caseRecord,
         neutralBrief: caseRecord.brief,
         delivery: effectiveDelivery,
-        replies: gatherReplies,
+        replies: effectiveReplies,
         staticGuides,
         scope,
         runsDir,
+        ...buildDeltaFlags(effectiveDelivery),
       });
     }
 
@@ -1135,28 +1201,34 @@ export function createCaseDispatcher({
           resolvedReplies = [prevReply];
         }
       }
+      // P1-3：差集过滤严格置于候选答卷与回退解析完成之后，避免合法空差集被重新填满
+      const effectiveReplies = isDelta ? filterDeltaReplies(resolvedReplies, seenReplyPostIds) : resolvedReplies;
       const delivRefId = run?.input?.deliveryPostId ?? run?.input?.turnContext?.deliveryPostId ?? null;
       const effectiveDelivery = deliveryPost ?? (delivRefId ? getPostByIdInternal(delivRefId) : null);
       return prepareCaseContextFn({
         caseRecord,
         neutralBrief: caseRecord.brief,
         delivery: effectiveDelivery,
-        replies: resolvedReplies,
+        replies: effectiveReplies,
         staticGuides,
         scope,
         runsDir,
         priorityReplyPostId: triggerPost?.payload?.prevReplyPostId ?? null,
+        ...buildDeltaFlags(effectiveDelivery),
       });
     }
 
+    const baseReplies = Array.isArray(replies) ? replies : [];
+    const effectiveReplies = isDelta ? filterDeltaReplies(baseReplies, seenReplyPostIds) : baseReplies;
     return prepareCaseContextFn({
       caseRecord,
       neutralBrief: caseRecord.brief,
       delivery: deliveryPost,
-      replies: Array.isArray(replies) ? replies : [],
+      replies: effectiveReplies,
       staticGuides,
       scope,
       runsDir,
+      ...buildDeltaFlags(deliveryPost),
     });
   }
 
@@ -1182,6 +1254,46 @@ export function createCaseDispatcher({
     effectiveMemoryScope: explicitMemoryScope = undefined,
   }) {
     const scope = normalizeScopeList(caseRecord);
+    const workerPreset = getWorkerPreset(member);
+    const isBlindTrigger = triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true;
+    const baseWs = getCaseBaseWorkspace(caseRecord);
+    const resolvedWorkspace = workspaceInfo?.workspace ?? {
+      effectiveIsolation: 'direct',
+      ...baseWs,
+    };
+    const effectiveWorkspaceDir =
+      resolvedWorkspace.worktreeCwd ||
+      resolvedWorkspace.worktreePath ||
+      resolvedWorkspace.cwd ||
+      baseWs.cwd ||
+      caseRecord.projectRoot;
+    const effectiveExecution = {
+      ...(workerPreset || {}),
+      ...(run.execution || {}),
+      adapter: run.adapter,
+    };
+    const sessionPlan = resolveMemberSessionPlan({
+      caseRecord,
+      member,
+      run,
+      triggerPost,
+      execution: effectiveExecution,
+      workspaceDir: effectiveWorkspaceDir,
+      worktreeManager,
+      store,
+      excludeRunId: run.id,
+    });
+
+    const isDeltaContext = sessionPlan.mode === 'resume' && Boolean(sessionPlan.resumedFromRunId);
+    const chainProvenance = isDeltaContext
+      ? collectSessionChainProvenance({
+          caseRecord,
+          anchorRunId: sessionPlan.resumedFromRunId,
+          memberId: member.id,
+          store,
+        })
+      : { chainRunIds: new Set(), seenReplyPostIds: new Set(), deliveredSourceKeys: new Set() };
+
     const caseContext = prepareDispatchContext({
       caseRecord,
       member,
@@ -1190,7 +1302,26 @@ export function createCaseDispatcher({
       deliveryPost,
       replies,
       staticGuides,
+      deltaOptions: isDeltaContext
+        ? {
+            isDelta: true,
+            chainRunIds: chainProvenance.chainRunIds,
+            seenReplyPostIds: chainProvenance.seenReplyPostIds,
+          }
+        : null,
     });
+
+    const deliveredReplyPostIds = Array.isArray(caseContext?.deliveredReplyPostIds)
+      ? caseContext.deliveredReplyPostIds
+      : [];
+    if (sessionPlan.sessionMeta && (sessionPlan.mode === 'seed' || sessionPlan.mode === 'resume')) {
+      sessionPlan.sessionMeta = {
+        ...sessionPlan.sessionMeta,
+        contextMode: isDeltaContext ? 'delta' : 'full',
+        deliveredReplyPostIds,
+      };
+    }
+
     const effectivePeerCfg = peerServerConfig
       ? {
           ...peerServerConfig,
@@ -1199,7 +1330,6 @@ export function createCaseDispatcher({
         }
       : null;
 
-    const workerPreset = getWorkerPreset(member);
     const peerTarget = resolveInlinePeerTarget({
       caseRecord,
       member,
@@ -1236,16 +1366,10 @@ export function createCaseDispatcher({
       run,
       blindReviewActive,
       hasInlinePeerMcp,
+      isDelta: isDeltaContext,
     });
     const wrapped = wrapSourceContextSectionsFn(caseContext);
     const rawPrompt = wrapped ? `${wrapped}\n\n${taskInstruction}` : taskInstruction;
-
-    const isBlindTrigger = triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true;
-    const baseWs = getCaseBaseWorkspace(caseRecord);
-    const resolvedWorkspace = workspaceInfo?.workspace ?? {
-      effectiveIsolation: 'direct',
-      ...baseWs,
-    };
 
     const project = {
       projectId: caseRecord.projectId,
@@ -1260,9 +1384,18 @@ export function createCaseDispatcher({
           ? explicitMemoryScope
           : (member.memoryScope ?? workerPreset?.memoryScope ?? null));
 
-    // P1-13：贯通 sourceRunId / sourceMode（按外部可见性规则读取来源 Run，严禁读未公开盲审）
-    const sourceRunId = caseRecord.config?.sourceRunId ?? run.input?.sourceRunId ?? null;
-    const sourceMode = caseRecord.config?.sourceMode ?? run.input?.sourceMode ?? null;
+    // P1-13：贯通 sourceRunId / sourceMode（按外部可见性规则读取来源 Run，严禁读未公开盲审）；
+    // 续轮 delta 仅当连续会话链中已实际完整交付该 Case 级 sourceRun（同 mode）时才省略，上游未完成/缺失/截断时须继续解析
+    const rawCaseSourceRunId = caseRecord.config?.sourceRunId ?? null;
+    const rawRunSourceRunId = run.input?.sourceRunId ?? null;
+    const caseSourceMode = caseRecord.config?.sourceMode === 'changes' ? 'changes' : 'default';
+    const omitCaseSourceRun =
+      isDeltaContext &&
+      !rawRunSourceRunId &&
+      Boolean(rawCaseSourceRunId) &&
+      chainProvenance.deliveredSourceKeys.has(`${rawCaseSourceRunId}:${caseSourceMode}`);
+    const sourceRunId = omitCaseSourceRun ? null : (rawRunSourceRunId ?? rawCaseSourceRunId ?? null);
+    const sourceMode = omitCaseSourceRun ? null : (run.input?.sourceMode ?? caseRecord.config?.sourceMode ?? null);
     let sourceRun = null;
     let blockedSourceContext = null;
     if (sourceRunId) {
@@ -1347,13 +1480,15 @@ export function createCaseDispatcher({
       rawPrompt,
       ...(mcpServers.length > 0 ? { mcpServers } : {}),
       ...(effectiveMemoryScope ? { memoryScope: effectiveMemoryScope } : {}),
+      ...(sessionPlan.sessionKey ? { sessionKey: sessionPlan.sessionKey } : {}),
+      ...(sessionPlan.sessionMeta ? { sessionMeta: sessionPlan.sessionMeta } : {}),
       runsDir,
       instanceId: effectiveInstanceId,
       // codex-gpt 使用单向活跃度等待，不强写固定超时截止；其余驱动按 defaultDeadlineMs 写入 deadlineAt
       deadlineAt: run.adapter === 'codex-gpt' ? null : clock() + defaultDeadlineMs,
     };
 
-    return { spec, caseContext, mcpServers, inlinePeerActive: hasInlinePeerMcp };
+    return { spec, caseContext, mcpServers, inlinePeerActive: hasInlinePeerMcp, sessionPlan };
   }
 
     return {

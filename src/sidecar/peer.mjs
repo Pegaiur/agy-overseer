@@ -424,21 +424,31 @@ export function planEndTurnAskPeerDirective({
         );
       }
       const adapter = dispatcher ? dispatcher.resolveAdapterForMember(member) : member.adapter;
+      const askInput = {
+        phase: 'ask_reply',
+        turnContext: askReplyTurnContext,
+        inline: false,
+        question: action.question,
+        refs: action.refs ?? [],
+        peerDepth: (evaluation.currentDepth ?? 0) + 1,
+        fromMember: run.memberId,
+      };
+      const preKeys = typeof dispatcher?.resolvePreStartExclusiveKeys === 'function'
+        ? dispatcher.resolvePreStartExclusiveKeys({
+            caseRecord,
+            member: { ...member, access: 'read', purpose: member.purpose === 'review' ? 'review' : 'research' },
+            run: { input: askInput, access: 'read', adapter },
+            adapter,
+          })
+        : null;
       return {
         memberId: targetId,
         purpose: member.purpose === 'review' ? 'review' : 'research',
         access: 'read',
         adapter,
+        ...(preKeys ? { sessionKey: preKeys.sessionKey } : {}),
         executionSnapshot: dispatcher?.buildSnapshotForMember(member, adapter) ?? undefined,
-        input: {
-          phase: 'ask_reply',
-          turnContext: askReplyTurnContext,
-          inline: false,
-          question: action.question,
-          refs: action.refs ?? [],
-          peerDepth: (evaluation.currentDepth ?? 0) + 1,
-          fromMember: run.memberId,
-        },
+        input: askInput,
       };
     });
   } catch (err) {
@@ -650,6 +660,27 @@ export async function reserveEndTurnHandover({
     }
   }
 
+  const handoverInput = {
+    phase: 'handover',
+    turnContext: handoverTurnContext,
+    ...(run.input?.gatherPostId ? { gatherPostId: run.input.gatherPostId } : {}),
+    ...(run.input?.deliveryPostId ? { deliveryPostId: run.input.deliveryPostId } : {}),
+    nextStep: action.nextStep,
+    refs: action.refs ?? [],
+    peerDepth: (evaluation.currentDepth ?? 0) + 1,
+    fromMember: run.memberId,
+    ...salonMeta,
+  };
+  const handoverPreKeys = typeof dispatcher?.resolvePreStartExclusiveKeys === 'function'
+    ? dispatcher.resolvePreStartExclusiveKeys({
+        caseRecord: latestCase,
+        member: effectiveTargetMember,
+        run: { input: handoverInput, access: targetAccess, purpose: targetPurpose, adapter },
+        adapter,
+        workspaceInfo,
+      })
+    : null;
+
   let reserved;
   try {
     reserved = store.reserveRuns({
@@ -679,18 +710,9 @@ export async function reserveEndTurnHandover({
         access: targetAccess,
         adapter,
         workspaceId: targetAccess === 'write' ? (workspaceInfo?.workspaceId ?? null) : null,
+        ...(handoverPreKeys ? { sessionKey: handoverPreKeys.sessionKey, memoryKey: handoverPreKeys.memoryKey } : {}),
         executionSnapshot,
-        input: {
-          phase: 'handover',
-          turnContext: handoverTurnContext,
-          ...(run.input?.gatherPostId ? { gatherPostId: run.input.gatherPostId } : {}),
-          ...(run.input?.deliveryPostId ? { deliveryPostId: run.input.deliveryPostId } : {}),
-          nextStep: action.nextStep,
-          refs: action.refs ?? [],
-          peerDepth: (evaluation.currentDepth ?? 0) + 1,
-          fromMember: run.memberId,
-          ...salonMeta,
-        },
+        input: handoverInput,
       }],
       instanceId,
     });
@@ -1242,6 +1264,24 @@ export function createPeerAskCoordinator({
       });
       const inlineSeq = (inlineSeqByRunId.get(parentRunId) || 0) + 1;
       const adapter = targetCap.driverId;
+      const inlineAskInput = {
+        phase: 'ask_reply',
+        turnContext: inlineReplyTurnContext,
+        inline: true,
+        parentRunId: freshParent.id,
+        question,
+        refs,
+        peerDepth: parentDepth + 1,
+        fromMember: freshParent.memberId,
+      };
+      const inlinePreKeys = typeof dispatcher?.resolvePreStartExclusiveKeys === 'function'
+        ? dispatcher.resolvePreStartExclusiveKeys({
+            caseRecord: freshCase,
+            member: { ...targetMember, access: 'read', purpose: targetMember.purpose === 'review' ? 'review' : 'research' },
+            run: { input: inlineAskInput, access: 'read', adapter },
+            adapter,
+          })
+        : null;
       let reserved;
       try {
         reserved = store.reserveRuns({
@@ -1271,17 +1311,9 @@ export function createPeerAskCoordinator({
             purpose: targetMember.purpose === 'review' ? 'review' : 'research',
             access: 'read',
             adapter,
+            ...(inlinePreKeys ? { sessionKey: inlinePreKeys.sessionKey } : {}),
             executionSnapshot: dispatcher.buildSnapshotForMember(targetMember, adapter),
-            input: {
-              phase: 'ask_reply',
-              turnContext: inlineReplyTurnContext,
-              inline: true,
-              parentRunId: freshParent.id,
-              question,
-              refs,
-              peerDepth: parentDepth + 1,
-              fromMember: freshParent.memberId,
-            },
+            input: inlineAskInput,
           }],
           instanceId: activeInstanceId,
         });

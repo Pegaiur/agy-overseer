@@ -458,6 +458,19 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       return { action: 'waiting', reason: 'target_member_missing' };
     }
 
+    // 盲写齐卷后的公开定向续跑（已显式指定 targetMembers 时）须同步归一化 stage 为 salon_turn，与下方公开 solicit(independentReview=false, phase='salon_turn') 保持一致
+    const hasUnpublishedBlindSolicit = Boolean(
+      fresh.currentQ &&
+      getPostByIdInternal(fresh, fresh.currentQ)?.payload?.independentReview === true &&
+      !getExistingGatherBroadcast(fresh, fresh.currentQ),
+    );
+    if (fresh.template === 'salon' && targetStage === 'salon_blind' && !hasUnpublishedBlindSolicit) {
+      targetStage = 'salon_turn';
+      if (plan.kind === 'salon' && plan.blindFirst && (!Number.isSafeInteger(targetRound) || targetRound < 2)) {
+        targetRound = 2;
+      }
+    }
+
     const sourceRunForbidsWrite =
       Boolean(sourceRun) &&
       (kind === 'retry' || (kind === 'continue' && effectivePlan.autoDerived === true)) &&
