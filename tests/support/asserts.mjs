@@ -3,19 +3,43 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../../src/shared/contract.mjs';
 import { detectUnverifiedStop, isPlainObject } from '../../src/shared/primitives.mjs';
 
-export function isContractError(err, expectedCode = undefined, messageRe = undefined) {
+export function isContractError(err, expectedCode = undefined, matcher = undefined) {
   if (!(err instanceof ContractError)) return false;
   if (expectedCode !== undefined && err.code !== expectedCode) return false;
-  if (messageRe instanceof RegExp && !messageRe.test(err.message)) return false;
-  return true;
+  if (matcher === undefined || matcher === null) return true;
+  if (matcher instanceof RegExp) return matcher.test(err.message);
+  if (typeof matcher === 'function') return Boolean(matcher(err));
+  if (isPlainObject(matcher)) {
+    for (const key of Object.keys(matcher)) {
+      if (key !== 'messageRe' && key !== 'reason') {
+        throw new TypeError(`isContractError matcher 不支持未知键：${key}`);
+      }
+    }
+    if (matcher.messageRe !== undefined) {
+      if (!(matcher.messageRe instanceof RegExp)) {
+        throw new TypeError('isContractError matcher.messageRe 必须为 RegExp');
+      }
+      if (!matcher.messageRe.test(err.message)) return false;
+    }
+    if (matcher.reason !== undefined) {
+      if (typeof matcher.reason !== 'string' || !matcher.reason) {
+        throw new TypeError('isContractError matcher.reason 必须为非空字符串');
+      }
+      if (err.details?.reason !== matcher.reason) return false;
+    }
+    return true;
+  }
+  throw new TypeError(
+    `isContractError 第 3 参数仅支持 RegExp、谓词函数或 { messageRe, reason }，禁止传入 ${typeof matcher}`,
+  );
 }
 
-export function throwsContractError(fn, expectedCode, messageRe = undefined, msg = undefined) {
-  assert.throws(fn, (err) => isContractError(err, expectedCode, messageRe), msg);
+export function throwsContractError(fn, expectedCode, matcher = undefined, msg = undefined) {
+  assert.throws(fn, (err) => isContractError(err, expectedCode, matcher), msg);
 }
 
-export async function rejectsContractError(fn, expectedCode, messageRe = undefined, msg = undefined) {
-  await assert.rejects(fn, (err) => isContractError(err, expectedCode, messageRe), msg);
+export async function rejectsContractError(fn, expectedCode, matcher = undefined, msg = undefined) {
+  await assert.rejects(fn, (err) => isContractError(err, expectedCode, matcher), msg);
 }
 
 /**
