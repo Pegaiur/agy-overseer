@@ -11,7 +11,6 @@ import {
   MAX_FROZEN_ADDED_FILE_BYTES,
   prepareSourceContext,
   sliceUtf16Safe,
-  trimIncompleteUtf8Tail,
   wrapSourceContextSections,
 } from '../../../src/adapters/source-context.mjs';
 import { assertNoLeaks } from '../../support/asserts.mjs';
@@ -219,24 +218,7 @@ test('0/0/0 放行、非 NUL 无效 UTF-8 检测、跨边界截断与逐文件�
   assert.ok(resBom.sections.join('\n').includes(`[单文件摘录已截断：已展示 ${ADDED_FILE_READ_BYTES - 3}/${bomBuf.length} B]`));
 });
 
-test('纯函数边界：trimIncompleteUtf8Tail 与 sliceUtf16Safe', () => {
-  const utf8Sample = Buffer.from('a汉', 'utf8');
-  const cases = [
-    [utf8Sample, 2, 4, 1],
-    [utf8Sample, 3, 4, 1],
-    [utf8Sample, 4, 4, 4],
-    [Buffer.from([0x61, 0xc0]), 2, 10, 2],
-    [Buffer.from([0x61, 0xf5]), 2, 10, 2],
-    [Buffer.from([0x61, 0xe0, 0x80]), 3, 10, 3],
-    [Buffer.from([0x61, 0xed, 0xa0]), 3, 10, 3],
-    [Buffer.from([0x61, 0xf0, 0x80, 0x80]), 4, 10, 4],
-    [Buffer.from([0x61, 0xf4, 0x90]), 3, 10, 3],
-    [Buffer.from([0x61, 0xf0, 0x90]), 3, 4, 3],
-    [Buffer.from([0x61, 0xf0, 0x90]), 3, 5, 1],
-  ];
-  for (const [buf, len, total, expected] of cases) {
-    assert.equal(trimIncompleteUtf8Tail(buf, len, total), expected);
-  }
+test('纯函数边界：sliceUtf16Safe', () => {
   const surr = sliceUtf16Safe('a🚀b', 2);
   assert.equal(surr.truncated, true);
   assert.equal(surr.text, 'a');

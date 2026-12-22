@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
+import { buildZipBuffer } from '../../scripts/lib/zip.mjs';
 import { OVERSEER_VERSION } from '../../src/shared/contract.mjs';
 import { computeCheckoutKey, computeRepoKey } from '../../src/shared/workspace.mjs';
 
@@ -182,26 +182,6 @@ export function makeFakeBundleRepo(repoRoot, { version = OVERSEER_VERSION, omitR
   }
 }
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let c = i;
-    for (let j = 0; j < 8; j += 1) {
-      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-export function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 export function copyDirRecursive(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const name of fs.readdirSync(src)) {
@@ -237,49 +217,7 @@ export function packZipFromDir(rootDir) {
     }
   }
   walk(rootDir, '');
-  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-
-  const localParts = [];
-  const centralParts = [];
-  let offset = 0;
-  for (const e of entries) {
-    const nameBuf = Buffer.from(e.name, 'utf8');
-    const crc = crc32(e.data);
-    const compBuf = zlib.deflateRawSync(e.data, { level: 6 });
-    const lfh = Buffer.alloc(30);
-    lfh.writeUInt32LE(0x04034b50, 0);
-    lfh.writeUInt16LE(20, 4);
-    lfh.writeUInt16LE(0x0800, 6);
-    lfh.writeUInt16LE(8, 8);
-    lfh.writeUInt32LE(crc, 14);
-    lfh.writeUInt32LE(compBuf.length, 18);
-    lfh.writeUInt32LE(e.data.length, 22);
-    lfh.writeUInt16LE(nameBuf.length, 26);
-    localParts.push(lfh, nameBuf, compBuf);
-
-    const cdh = Buffer.alloc(46);
-    cdh.writeUInt32LE(0x02014b50, 0);
-    cdh.writeUInt16LE(0x0314, 4);
-    cdh.writeUInt16LE(20, 6);
-    cdh.writeUInt16LE(0x0800, 8);
-    cdh.writeUInt16LE(8, 10);
-    cdh.writeUInt32LE(crc, 16);
-    cdh.writeUInt32LE(compBuf.length, 20);
-    cdh.writeUInt32LE(e.data.length, 24);
-    cdh.writeUInt16LE(nameBuf.length, 28);
-    cdh.writeUInt32LE((0o100644 << 16) >>> 0, 38);
-    cdh.writeUInt32LE(offset, 42);
-    centralParts.push(cdh, nameBuf);
-    offset += lfh.length + nameBuf.length + compBuf.length;
-  }
-  const cdSize = centralParts.reduce((s, b) => s + b.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(cdSize, 12);
-  eocd.writeUInt32LE(offset, 16);
-  return Buffer.concat([...localParts, ...centralParts, eocd]);
+  return buildZipBuffer(entries);
 }
 
 export function writeZipWithSums(dir, archiveName, zipBuf) {

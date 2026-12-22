@@ -48,7 +48,7 @@ export async function closeConnectionAndVerify(targetConn, label = 'GPT app-serv
       exited: false,
       stopEvidence: null,
       reason: 'process_exit_unverified',
-      message: `关闭 ${label} 连接失败：${String(err?.message || err || 'unknown').slice(0, 160)}`,
+      message: `关闭 ${label} 连接失败：${sanitizeText(err?.message || err || 'unknown', 160)}`,
     };
   }
 }
@@ -420,7 +420,7 @@ export async function reconcileCodexRun(
         observedStatus === 'interrupted'
           ? '目标轮次已在 Codex Desktop 中断，无最终回复。'
           : observedStatus === 'failed'
-            ? '目标轮次执行失败：' + String(targetTurn?.error?.message || '未提供详细错误').slice(0, 200)
+            ? '目标轮次执行失败：' + sanitizeText(targetTurn?.error?.message || '未提供详细错误', 200)
             : '目标轮次状态为 completed，但未观测到最终回复文本。';
       return {
         runId,
@@ -461,7 +461,7 @@ export async function reconcileCodexRun(
     preview: '',
     replyExcerpt: '',
     replyTruncated: false,
-    message: '核查 Codex 线程失败：' + String(session.error?.message || session.error).slice(0, 200),
+    message: '核查 Codex 线程失败：' + sanitizeText(session.error?.message || session.error, 200),
   };
 }
 
@@ -662,7 +662,7 @@ export async function verifyAndSendCodexTurn({
         warnings.add('thread_name_set_failed');
         reportProgress(
           '设置 Codex 线程标题失败（已继续执行）',
-          'thread/name/set 失败：' + String(nameErr?.message || nameErr).slice(0, 200),
+          'thread/name/set 失败：' + sanitizeText(nameErr?.message || nameErr, 200),
           'notice',
           { force: true },
         );

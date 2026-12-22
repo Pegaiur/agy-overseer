@@ -17,6 +17,7 @@ import {
   normalizeAgentItems,
   parseThreadRead,
   sanitizeReroutedModel,
+  sanitizeText,
   writeReportArtifact,
 } from './codex-gpt-protocol.mjs';
 import {
@@ -162,7 +163,7 @@ export function createCodexGpt({
             status: 'unknown',
             reason: 'process_exit_unverified',
             activityText: 'GPT 连接关闭后进程退出未核实，请检查本机残留进程',
-            message: `${failedClose.message}${origDetail}`.slice(0, 300),
+            message: sanitizeText(`${failedClose.message}${origDetail}`, 300),
             result: nextResult,
           });
           return;
@@ -398,7 +399,7 @@ export function createCodexGpt({
             : 'GPT 轮次已在 Codex Desktop 中断',
         };
       }
-      if (turn.status === 'failed') return { status: 'failed', reason: 'turn_failed', activityText: 'GPT 执行轮次失败', message: String(turn?.error?.message || 'GPT 轮次以失败状态结束') };
+      if (turn.status === 'failed') return { status: 'failed', reason: 'turn_failed', activityText: 'GPT 执行轮次失败', message: sanitizeText(turn?.error?.message || 'GPT 轮次以失败状态结束', 300) };
       return null;
     }
 
@@ -434,7 +435,7 @@ export function createCodexGpt({
       try {
         artifact = await writeReportArtifact(spec, rawText);
       } catch (err) {
-        settle({ status: 'unknown', reason: 'report_write_failed', activityText: desktopCheckText('GPT 终稿落盘失败'), message: 'report.md 写入失败：' + String(err?.message || err).slice(0, 200), binding: state.currentBinding(true) });
+        settle({ status: 'unknown', reason: 'report_write_failed', activityText: desktopCheckText('GPT 终稿落盘失败'), message: 'report.md 写入失败：' + sanitizeText(err?.message || err, 200), binding: state.currentBinding(true) });
         return;
       }
       if (state.settled) return;
@@ -560,7 +561,7 @@ export function createCodexGpt({
             status: 'cancelled',
             reason: 'cancelled_before_send',
             activityText: '所属沙龙或运行已冻结，已取消 GPT 投递',
-            message: String(err?.message || '已取消投递').slice(0, 300),
+            message: sanitizeText(err?.message || '已取消投递', 300),
             ...(state.threadId ? { binding: state.currentBinding(false) } : {}),
           });
           return;
@@ -572,7 +573,7 @@ export function createCodexGpt({
         settle({
           status: state.sentTurnStart ? 'unknown' : 'failed',
           reason: mappedReason,
-          message: 'GPT 执行异常：' + String(err?.message || '未知错误').slice(0, 300),
+          message: 'GPT 执行异常：' + sanitizeText(err?.message || '未知错误', 300),
           ...(state.threadId ? { binding: state.currentBinding(Boolean(state.turnId)) } : {}),
         });
       }

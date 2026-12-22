@@ -11,11 +11,10 @@ import { decodeWorkspaceInputPath } from '../shared/workspace.mjs';
 import {
   discoverExecutableAsync,
   discoverExecutableSync,
-  readEnvValueCaseInsensitive,
   resolveLocalAppDataDir,
   resolveUserProfileDir,
 } from './discovery.mjs';
-import { buildWorkerEnv } from './fs-security.mjs';
+import { buildWorkerEnv, readEnvValueCaseInsensitive } from './fs-security.mjs';
 
 export const HERMES_NOT_FOUND_REASON = 'executable_not_found';
 export const HERMES_NOT_INSTALLED_WARNING = 'hermes_not_installed';

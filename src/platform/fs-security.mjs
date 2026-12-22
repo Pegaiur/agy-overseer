@@ -56,6 +56,23 @@ export function isLocalAbsoluteExePath(rawPath) {
 }
 
 /**
+ * 严格可执行候选/配置路径纯词法校验：拒空字节、网络路径、\\?\X:\ 扩展前缀与 ADS 冒号；保留 .exe/.cmd/.bat 等常规绝对路径。
+ */
+export function isStrictCandidatePath(filePath, platform = process.platform) {
+  if (typeof filePath !== 'string' || filePath.includes('\0')) {
+    return false;
+  }
+  const trimmed = filePath.trim();
+  if (trimmed.length === 0 || isNetworkPath(filePath) || isNetworkPath(trimmed)) {
+    return false;
+  }
+  if (platform === 'win32') {
+    return WIN_DRIVE_ABS_RE.test(trimmed) && !trimmed.slice(2).includes(':');
+  }
+  return path.posix.isAbsolute(trimmed);
+}
+
+/**
  * 统一本地 Windows 路径词法校验与规范化（复用 src/shared/paths.mjs 原语）。
  */
 export function normalizeLocalWinPathLexical(rawPath) {
@@ -89,10 +106,29 @@ export function normalizeLocalWinPathLexical(rawPath) {
 }
 
 /**
- * 解析 Windows 系统目录（纯词法校验）：仅接受本地盘符绝对路径且非网络/UNC 路径，否则回落 C:\Windows。
+ * 大小写不敏感读取环境变量非空值（trim 后为空视作未设置）。
+ */
+export function readEnvValueCaseInsensitive(env, name) {
+  if (!env || typeof env !== 'object') return '';
+  if (typeof env[name] === 'string' && env[name].trim().length > 0) {
+    return env[name].trim();
+  }
+  const upper = name.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && typeof v === 'string' && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * 解析 Windows 系统目录（大小写不敏感读取 SystemRoot/WINDIR，纯词法校验）：仅接受本地盘符绝对路径且非网络/UNC 路径，否则回落 C:\Windows。
  */
 export function resolveWindowsSystemRoot(env = process.env) {
-  const raw = env?.SystemRoot || env?.SYSTEMROOT || env?.WINDIR || DEFAULT_WINDOWS_SYSTEM_ROOT;
+  const raw = readEnvValueCaseInsensitive(env, 'SystemRoot')
+    || readEnvValueCaseInsensitive(env, 'WINDIR')
+    || DEFAULT_WINDOWS_SYSTEM_ROOT;
   if (typeof raw === 'string' && !raw.includes('\0')) {
     const trimmed = raw.trim();
     if (WIN_DRIVE_ABS_RE.test(trimmed) && !isNetworkPath(trimmed)) {
@@ -462,11 +498,12 @@ export function trimIncompleteUtf8Head(buffer) {
 }
 
 /**
- * 截去缓冲区尾部被字节上限切断的不完整 UTF-8 多字节序列，返回有效字节长度。
+ * 若按字节前缀读取且尚未到达文件末尾（流总长未知时传 Infinity），
+ * 仅丢弃截断处合法但尚不完整的 UTF-8 多字节尾序列；保留非法前缀供后续严格解码器识别。
  */
-export function trimIncompleteUtf8Tail(buffer, totalRead, totalSize) {
+export function trimIncompleteUtf8Tail(buffer, totalRead, totalBytes) {
   let validLen = totalRead;
-  if (totalRead < totalSize && validLen > 0) {
+  if (totalRead < totalBytes && validLen > 0) {
     let leadIdx = validLen - 1;
     let contCount = 0;
     while (leadIdx >= 0 && contCount < 3 && (buffer[leadIdx] & 0xc0) === 0x80) {
@@ -476,11 +513,22 @@ export function trimIncompleteUtf8Tail(buffer, totalRead, totalSize) {
     if (leadIdx >= 0) {
       const lead = buffer[leadIdx];
       let expected = 1;
-      if ((lead & 0xe0) === 0xc0) expected = 2;
-      else if ((lead & 0xf0) === 0xe0) expected = 3;
-      else if ((lead & 0xf8) === 0xf0) expected = 4;
-      if (expected > 1 && validLen - leadIdx < expected) {
-        validLen = leadIdx;
+      if (lead >= 0xc2 && lead <= 0xdf) expected = 2;
+      else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
+      else if (lead >= 0xf0 && lead <= 0xf4) expected = 4;
+      const actual = validLen - leadIdx;
+      if (expected > 1 && actual < expected) {
+        let validPrefix = true;
+        if (actual >= 2) {
+          const b1 = buffer[leadIdx + 1];
+          if (lead === 0xe0 && b1 < 0xa0) validPrefix = false;
+          else if (lead === 0xed && b1 > 0x9f) validPrefix = false;
+          else if (lead === 0xf0 && b1 < 0x90) validPrefix = false;
+          else if (lead === 0xf4 && b1 > 0x8f) validPrefix = false;
+        }
+        if (validPrefix && totalBytes - leadIdx >= expected) {
+          validLen = leadIdx;
+        }
       }
     }
   }

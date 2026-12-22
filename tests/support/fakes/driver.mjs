@@ -17,7 +17,14 @@ export function createFakeDriver({
   onDispose = undefined,
   omitStop = false,
   reconcileRun = undefined,
+  ...unknownOptions
 } = {}) {
+  const unknownKeys = Object.keys(unknownOptions);
+  if (unknownKeys.length > 0) {
+    throw new TypeError(
+      `createFakeDriver 不支持未知选项：${unknownKeys.join(', ')}（如需覆盖静态能力请使用 overrideCapabilities）`,
+    );
+  }
   const driver = {
     id,
     async probe() {

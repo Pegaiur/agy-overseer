@@ -8,6 +8,7 @@ import {
   SAFE_MODEL_DISPLAY_RE,
   isSameOrAncestorWin as isSameOrAncestorNormWin,
   pickNonEmptyString,
+  truncateHeadTail,
 } from '../shared/primitives.mjs';
 import { sanitizeStderrText } from '../platform/codex-stdio.mjs';
 import { wrapSourceContextSections } from './source-context.mjs';
@@ -93,7 +94,8 @@ export function truncateUtf8Bytes(text, maxBytes = RECONCILE_EXCERPT_MAX_BYTES) 
 }
 
 export function sanitizeText(text, maxLen = 200) {
-  return sanitizeStderrText(text).replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
+  const cleaned = sanitizeStderrText(text).replace(/\s+/g, ' ').trim();
+  return truncateHeadTail(cleaned, maxLen);
 }
 
 export function isThreadBusy(threadObj) {

@@ -60,7 +60,10 @@ test('resolveGitExe 统一按 discovery.mjs 探测（允许 .cmd shim/symlink，
       if (lower === whereExePath.toLowerCase()) return { isSymbolicLink: () => false, isFile: () => true };
       return fs.lstatSync(p);
     },
-    realpathSync: (p) => fs.realpathSync(p),
+    realpathSync: Object.assign(
+      (p) => fs.realpathSync(p),
+      typeof fs.realpathSync.native === 'function' ? { native: (p) => fs.realpathSync.native(p) } : {},
+    ),
   };
   const whereHit = resolveGitExe({
     env: emptyDirsEnv,

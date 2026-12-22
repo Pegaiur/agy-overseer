@@ -70,12 +70,22 @@ function wrapCodexDriver({ codexGpt = null, probeExe = probeCodexExe } = {}) {
     async probe() {
       const res = await Promise.resolve().then(() => probeExe());
       if (!res?.exe) {
+        const reason = res?.timedOut
+          ? 'probe_timeout'
+          : res?.indeterminate
+            ? 'probe_failed'
+            : 'executable_not_found';
+        const warning = res?.timedOut
+          ? 'codex_probe_timeout'
+          : res?.indeterminate
+            ? 'codex_probe_failed'
+            : 'codex_not_installed';
         return {
           id: 'codex-gpt',
           available: false,
           exe: null,
-          reason: res?.timedOut ? 'probe_timeout' : 'executable_not_found',
-          warnings: res?.timedOut ? ['codex_probe_timeout'] : ['codex_not_installed'],
+          reason,
+          warnings: [warning],
           capabilities: caps,
         };
       }

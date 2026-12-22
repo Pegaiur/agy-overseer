@@ -66,6 +66,7 @@ export function makeFakeDom() {
       if (k === 'id') this.id = str;
       if (k === 'hidden') this.hidden = true;
       if (k === 'open') this.open = true;
+      if (k === 'disabled') this.disabled = true;
     }
     getAttribute(k) { return this.attributes.get(k) ?? null; }
     removeAttribute(k) {
@@ -73,6 +74,7 @@ export function makeFakeDom() {
       if (k === 'id') this.id = '';
       if (k === 'hidden') this.hidden = false;
       if (k === 'open') this.open = false;
+      if (k === 'disabled') this.disabled = false;
     }
     addEventListener(ev, fn) {
       if (!this.listeners.has(ev)) this.listeners.set(ev, []);
@@ -170,7 +172,7 @@ export function makeFakeDom() {
     querySelectorAll(sel) {
       if (sel === '[data-live-start]') return this.findAll((n) => n.getAttribute('data-live-start') !== null);
       if (sel === '[data-time-ts]') return this.findAll((n) => n.getAttribute('data-time-ts') !== null);
-      return [];
+      throw new Error(`FakeEl.querySelectorAll 暂未实现选择器：${String(sel)}`);
     }
   }
 

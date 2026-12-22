@@ -10,7 +10,7 @@ import {
   isWakeSignalStatus,
   parseSignalJsonV1,
 } from '../shared/wait.mjs';
-import { isLocalAbsolutePath } from '../platform/fs-security.mjs';
+import { isLocalAbsolutePath, realpathSafe } from '../platform/fs-security.mjs';
 
 const TMP_FILE_RE = /^([a-zA-Z0-9._-]{1,128})\.\d+\.[0-9a-f]{12}\.overseer-sig\.tmp$/;
 const DONE_FILE_RE = /^([a-zA-Z0-9._-]{1,128})\.done$/;
@@ -39,20 +39,6 @@ function delay(ms) {
   });
 }
 
-function realpathNative(p) {
-  if (typeof fs.realpathSync?.native === 'function') {
-    try {
-      return fs.realpathSync.native(p);
-    } catch (err) {
-      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
-        return fs.realpathSync(p);
-      }
-      throw err;
-    }
-  }
-  return fs.realpathSync(p);
-}
-
 /**
  * 校验信号文件是否为指定目录直接子级下的合法 v1 终态信号（普通文件、体积 <= 512 字节、真实路径不越出信号目录）。
  */
@@ -65,12 +51,12 @@ export async function isValidSignalFile(filePath, expectedRunId, realSignalsDir)
     if (!st.isFile() || st.size <= 0 || st.size > MAX_SIGNAL_BYTES) {
       return false;
     }
-    const realFileRaw = realpathNative(filePath);
+    const realFileRaw = realpathSafe(filePath);
     if (isNetworkPath(realFileRaw)) {
       return false;
     }
     const realFile = normalizeLocalPath(realFileRaw);
-    const normExpectedDirRaw = realpathNative(realSignalsDir);
+    const normExpectedDirRaw = realpathSafe(realSignalsDir);
     if (isNetworkPath(normExpectedDirRaw)) {
       return false;
     }
@@ -187,7 +173,7 @@ export function createRunSignalEmitter({
       }
 
       // 放行本地符号链接/Junction 与 Windows 8.3 短路径：统一取 realpath 后核验非网络路径
-      const realRaw = realpathNative(normDir);
+      const realRaw = realpathSafe(normDir);
       if (isNetworkPath(realRaw)) {
         reportError(`信号目录解析到网络路径，已拒绝：${realRaw}`);
         return null;

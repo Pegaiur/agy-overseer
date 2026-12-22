@@ -7,17 +7,20 @@ import {
   assertRelativeSafePath,
   isLocalAbsoluteExePath,
   isLocalAbsolutePath,
+  isStrictCandidatePath,
   normalizeLocalDataDir,
   normalizeLocalWinPathLexical,
   readBoundedTextFileStrict,
+  readEnvValueCaseInsensitive,
   readJsonFileSafe,
   realpathSafe,
   resolveRealLocalDir,
   resolveWindowsSystemRoot,
+  trimIncompleteUtf8Tail,
   withConfigWriteLock,
   writeJsonAtomic,
 } from '../../../src/platform/fs-security.mjs';
-import { withTempDir } from '../../support/env.mjs';
+import { resolveTestPath, withTempDir } from '../../support/env.mjs';
 
 test('1. resolveRealLocalDir 规范化本地目录、拦截 UNC/设备路径/空字节/文件，允许 symlink/8.3 短名解析', (t) => {
   const tmpDir = withTempDir(t, 'agy-overseer-real-dir-');
@@ -90,6 +93,12 @@ test('2. normalizeLocalWinPathLexical、resolveWindowsSystemRoot 与 normalizeLo
 
   assert.equal(resolveWindowsSystemRoot({ SystemRoot: '\\\\evil\\share\\win' }), 'C:\\Windows');
   assert.equal(resolveWindowsSystemRoot({ SystemRoot: 'd:\\win\\' }), 'D:\\win');
+  assert.equal(resolveWindowsSystemRoot({ systemroot: 'e:/windows/' }), 'E:\\windows');
+  assert.equal(resolveWindowsSystemRoot({ SystemRoot: '   ', windir: 'f:\\win\\' }), 'F:\\win');
+  assert.equal(resolveWindowsSystemRoot({ systemroot: 'C:\\Win\0evil' }), 'C:\\Windows');
+  assert.equal(readEnvValueCaseInsensitive({ my_var: '  val  ' }, 'MY_VAR'), 'val');
+  assert.equal(readEnvValueCaseInsensitive({ MY_VAR: '   ' }, 'MY_VAR'), '');
+  assert.equal(readEnvValueCaseInsensitive({ MyVar: 'second', MYVAR: 'first' }, 'MYVAR'), 'first');
 
   const tmpDir = withTempDir(t, 'agy-overseer-datadir-');
   const dataDir = path.join(tmpDir, 'plugin-data');
@@ -121,6 +130,16 @@ test('3. isLocalAbsolutePath 与 isLocalAbsoluteExePath 纯词法校验', () => 
   assert.equal(isLocalAbsoluteExePath('C:\\Tools\\agy.exe:ads'), false);
   assert.equal(isLocalAbsoluteExePath('C:\\Tools\\agy.cmd'), false);
   assert.equal(isLocalAbsoluteExePath('C:\\Tools\\agy.exe\0'), false);
+
+  assert.equal(isStrictCandidatePath('C:\\Tools\\agy.exe', 'win32'), true);
+  assert.equal(isStrictCandidatePath('C:\\Tools\\agy.cmd', 'win32'), true);
+  assert.equal(isStrictCandidatePath('d:/Tools/agy.bat', 'win32'), true);
+  assert.equal(isStrictCandidatePath('\\\\?\\C:\\Tools\\agy.exe', 'win32'), false);
+  assert.equal(isStrictCandidatePath('\\\\server\\share\\agy.exe', 'win32'), false);
+  assert.equal(isStrictCandidatePath('C:\\Tools\\agy.exe:ads', 'win32'), false);
+  assert.equal(isStrictCandidatePath('C:\\Tools\\agy.exe\0', 'win32'), false);
+  assert.equal(isStrictCandidatePath('/usr/bin/codex', 'linux'), true);
+  assert.equal(isStrictCandidatePath('bin/codex', 'linux'), false);
 });
 
 test('4. readJsonFileSafe 与 readBoundedTextFileStrict 常规有界读取（区分 missing/invalid_file/corrupt_json/too_large/binary/invalid_utf8）', (t) => {
@@ -193,4 +212,79 @@ test('5. assertRelativeSafePath、writeJsonAtomic 与 withConfigWriteLock 常规
   });
   assert.equal(res, 'first');
   assert.equal(fs.existsSync(path.join(tmpDir, '.config-write.lock')), false);
+});
+
+test('6. realpathSafe 与 resolveTestPath：.native 展开 8.3 短名、EPERM/EACCES 回落与错误传播一致', () => {
+  const shortPath = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\ovsr-demo';
+  const longPath = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\ovsr-demo';
+
+  // 普通 realpathSync 保留短名、.native 展开长名时，平台与测试底座均返回长名
+  const shortVsNativeFs = {
+    realpathSync: Object.assign(
+      () => shortPath,
+      { native: () => longPath },
+    ),
+  };
+  assert.equal(realpathSafe(shortPath, { fsImpl: shortVsNativeFs }), longPath);
+  assert.equal(resolveTestPath(shortPath, { fsImpl: shortVsNativeFs }), longPath);
+
+  // .native 报 EPERM / EACCES 时回落纯 JS realpathSync
+  for (const code of ['EPERM', 'EACCES']) {
+    const fallbackFs = {
+      realpathSync: Object.assign(
+        () => shortPath,
+        { native() { throw Object.assign(new Error(code), { code }); } },
+      ),
+    };
+    assert.equal(realpathSafe(shortPath, { fsImpl: fallbackFs }), shortPath, `${code} 应回落 realpathSync`);
+    assert.equal(resolveTestPath(shortPath, { fsImpl: fallbackFs }), shortPath, `${code} 下测试路径助手应回落 realpathSync`);
+  }
+
+  // 非 EPERM/EACCES 错误：realpathSafe 向外传播，resolveTestPath 捕获并回落 path.resolve
+  const enoentFs = {
+    realpathSync: Object.assign(
+      () => { throw new Error('不应回落普通 realpathSync'); },
+      { native() { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } },
+    ),
+  };
+  assert.throws(() => realpathSafe(shortPath, { fsImpl: enoentFs }), (err) => err?.code === 'ENOENT');
+  assert.equal(resolveTestPath(shortPath, { fsImpl: enoentFs }), path.resolve(shortPath));
+
+  // 普通 realpathSync（无 .native）抛错时同样传播 / 回落
+  const noNativeErrFs = {
+    realpathSync() { throw Object.assign(new Error('EIO'), { code: 'EIO' }); },
+  };
+  assert.throws(() => realpathSafe(shortPath, { fsImpl: noNativeErrFs }), (err) => err?.code === 'EIO');
+  assert.equal(resolveTestPath(shortPath, { fsImpl: noNativeErrFs }), path.resolve(shortPath));
+});
+
+test('7. trimIncompleteUtf8Tail 严格 RFC 3629 边界与 totalBytes=Infinity 流式截断', () => {
+  const utf8Sample = Buffer.from('a汉', 'utf8');
+  const cases = [
+    [utf8Sample, 2, 4, 1],
+    [utf8Sample, 3, 4, 1],
+    [utf8Sample, 4, 4, 4],
+    [Buffer.from([0x61, 0xc0]), 2, 10, 2],
+    [Buffer.from([0x61, 0xf5]), 2, 10, 2],
+    [Buffer.from([0x61, 0xe0, 0x80]), 3, 10, 3],
+    [Buffer.from([0x61, 0xed, 0xa0]), 3, 10, 3],
+    [Buffer.from([0x61, 0xf0, 0x80, 0x80]), 4, 10, 4],
+    [Buffer.from([0x61, 0xf4, 0x90]), 3, 10, 3],
+    [Buffer.from([0x61, 0xf0, 0x90]), 3, 4, 3],
+    [Buffer.from([0x61, 0xf0, 0x90]), 3, 5, 1],
+    // totalBytes=Infinity（未知流总长）：3/4 字节字符即使仅余 1~2 字节也应安全回退，避免残留 U+FFFD；非法前缀保留
+    [Buffer.from([0x61, 0xe4]), 2, Infinity, 1],
+    [Buffer.from([0x61, 0xe4, 0xb8]), 3, Infinity, 1],
+    [Buffer.from([0x61, 0xf0]), 2, Infinity, 1],
+    [Buffer.from([0x61, 0xf0, 0x9f]), 3, Infinity, 1],
+    [Buffer.from([0x61, 0xf0, 0x9f, 0x9a]), 4, Infinity, 1],
+    [Buffer.from([0x61, 0xc2]), 2, Infinity, 1],
+    [Buffer.from([0x61, 0xe0, 0x80]), 3, Infinity, 3],
+    [Buffer.from([0x61, 0xed, 0xa0]), 3, Infinity, 3],
+    [Buffer.from([0x61, 0xf0, 0x80, 0x80]), 4, Infinity, 4],
+    [Buffer.from([0x61, 0xf4, 0x90]), 3, Infinity, 3],
+  ];
+  for (const [buf, len, total, expected] of cases) {
+    assert.equal(trimIncompleteUtf8Tail(buf, len, total), expected);
+  }
 });
