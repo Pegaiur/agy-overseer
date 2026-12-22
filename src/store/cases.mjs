@@ -15,7 +15,14 @@ import {
   normalizeCodexThreadKey,
 } from '../shared/primitives.mjs';
 import { parseExecutionSnapshot } from '../shared/workers.mjs';
-import { PROTOCOL_VERSION, compileCasePlan, createExitFact, resolveResumePlan } from '../shared/protocol.mjs';
+import {
+  PROTOCOL_VERSION,
+  compileCasePlan,
+  createExitFact,
+  inferExitClass,
+  inferStageForExit,
+  resolveResumePlan,
+} from '../shared/protocol.mjs';
 import { CONTROL_CHAR_RE } from '../shared/validation.mjs';
 import { foldPathForCompare } from '../shared/workspace.mjs';
 import {
@@ -100,25 +107,6 @@ function upsertPendingWakeInConfig(configObj, wake) {
   return base;
 }
 
-const FAULT_EXIT_REASON_SET = new Set([
-  'handle_lost',
-  'sidecar_crashed_mid_transition',
-  'workspace_busy',
-  'session_key_busy',
-  'memory_key_busy',
-  'reserve_failed',
-  'resource_busy',
-  'BUSY',
-]);
-
-const CONVERGED_EXIT_REASON_SET = new Set([
-  'consult_completed',
-  'salon_completed',
-  'single_completed',
-  'review_approved',
-  'closed',
-]);
-
 function sanitizeReasonToken(raw, fallback) {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
@@ -128,52 +116,10 @@ function sanitizeReasonToken(raw, fallback) {
   return trimmed;
 }
 
-function inferStageForExit(caseRow, reason) {
-  if (caseRow.template === 'single') return 'single';
-  if (caseRow.template === 'consult') return 'consult';
-  if (caseRow.template === 'salon') {
-    if (
-      reason === 'salon_completed' ||
-      reason === 'salon_converged' ||
-      reason === 'salon_turn_ready' ||
-      reason === 'salon_continue' ||
-      reason === 'salon_round_incomplete'
-    ) {
-      return 'salon_turn';
-    }
-    try {
-      const cfg = typeof caseRow.config_json === 'string' ? JSON.parse(caseRow.config_json) : null;
-      if (cfg?.startMode === 'sequential') return 'salon_turn';
-    } catch {}
-    return 'salon_blind';
-  }
-  if (reason.startsWith('rework_')) return 'rework';
-  if (reason.startsWith('implement_')) return 'implement';
-  return 'review';
-}
-
-function inferExitClassForControl(action, reason) {
-  if (action === 'close') return 'converged';
-  if (
-    reason === 'paused' ||
-    reason === 'cancelled' ||
-    reason === 'stopped_during_settlement' ||
-    reason.endsWith('_cancelled')
-  ) {
-    return 'interrupted';
-  }
-  if (
-    FAULT_EXIT_REASON_SET.has(reason) ||
-    reason.endsWith('_failed') ||
-    reason.endsWith('_blocked') ||
-    reason.endsWith('_unknown')
-  ) {
-    return 'fault';
-  }
-  if (CONVERGED_EXIT_REASON_SET.has(reason)) {
-    return 'converged';
-  }
-  return 'needs_ruling';
+function parseCaseRowConfigSafe(caseRow) {
+  return typeof caseRow?.config_json === 'string'
+    ? parseStoredJson(caseRow.config_json, 'cases.config_json')
+    : null;
 }
 
 function deriveControlExitFact({
@@ -191,7 +137,10 @@ function deriveControlExitFact({
     return createExitFact(exitFact);
   }
   const safeReason = sanitizeReasonToken(reason, action === 'close' ? 'closed' : 'paused');
-  const anchor = { stage: stageOverride ?? inferStageForExit(caseRow, safeReason) };
+  const stage = stageOverride ?? inferStageForExit(caseRow.template, safeReason, {
+    config: parseCaseRowConfigSafe(caseRow),
+  });
+  const anchor = { stage };
   if (typeof sourceRunId === 'string' && sourceRunId.trim()) {
     anchor.sourceRunId = sourceRunId.trim();
   }
@@ -205,7 +154,7 @@ function deriveControlExitFact({
     anchor.broadcastPostId = broadcastPostId;
   }
   return createExitFact({
-    class: inferExitClassForControl(action, safeReason),
+    class: inferExitClass(safeReason, { action }),
     reason: safeReason,
     anchor,
   });
@@ -416,7 +365,14 @@ export function createCasesDomain(ctx, postsDomain) {
   /**
    * 事务内统一预算与返航预留退回（refundBudget 与 settleRun 共用单一真相源）。
    */
-  function refundBudgetInTx({ caseRow, amount = 0, holdPostId = null, refundHold = true, ts }) {
+  function refundBudgetInTx({
+    caseRow,
+    amount = 0,
+    holdPostId = null,
+    refundHold = true,
+    restoreHoldPostId = null,
+    ts,
+  }) {
     const returnHolds = parseStoredJson(caseRow.return_holds_json, 'cases.return_holds_json');
     let addBack = Number.isSafeInteger(amount) && amount > 0 ? amount : 0;
     if (holdPostId !== null && holdPostId !== undefined) {
@@ -426,6 +382,10 @@ export function createCasesDomain(ctx, postsDomain) {
         delete returnHolds[key];
         if (refundHold) addBack += held;
       }
+    }
+    if (restoreHoldPostId !== null && restoreHoldPostId !== undefined) {
+      const restoreKey = String(restoreHoldPostId);
+      returnHolds[restoreKey] = Number(returnHolds[restoreKey] || 0) + 1;
     }
     const remainingRuns = caseRow.remaining_runs + addBack;
     stmtUpdateCaseBudget.run(remainingRuns, JSON.stringify(returnHolds), ts, caseRow.id);
@@ -616,7 +576,11 @@ export function createCasesDomain(ctx, postsDomain) {
         membersDirty = true;
       }
 
-      const execPayload = buildExecutionPayload(member, adapter, spec.executionSnapshot ?? spec.execution);
+      const baseExecPayload = buildExecutionPayload(member, adapter, spec.executionSnapshot ?? spec.execution);
+      const execPayload =
+        useReturnHoldPostId !== null && useReturnHoldPostId !== undefined
+          ? { ...baseExecPayload, returnHoldFundedPostId: useReturnHoldPostId }
+          : baseExecPayload;
 
       const caseConfig = parseStoredJson(caseRow.config_json, 'cases.config_json');
       const caseWs = isPlainObject(caseConfig.workspace) ? caseConfig.workspace : null;
@@ -778,7 +742,7 @@ export function createCasesDomain(ctx, postsDomain) {
 
     const safeReason = typeof reason === 'string' ? reason : '';
     if (safeReason.startsWith('rework_') || safeReason.startsWith('implement_')) {
-      return inferStageForExit(caseRow, safeReason);
+      return inferStageForExit(caseRow.template, safeReason, { config: parseCaseRowConfigSafe(caseRow) });
     }
 
     // 无孤儿/源 Run 明确阶段线索时，优先按较新的 current_q / 最新 Run / 最新 solicit 推导真实阶段
@@ -802,7 +766,7 @@ export function createCasesDomain(ctx, postsDomain) {
     const fromSolicit = inferStageFromPost(template, latestSolicit);
     if (fromSolicit) return fromSolicit;
 
-    return inferStageForExit(caseRow, safeReason);
+    return inferStageForExit(caseRow.template, safeReason, { config: parseCaseRowConfigSafe(caseRow) });
   }
 
   function validateCloseRefInTx(caseId, kindLabel, refValue, blindCtx) {
@@ -1210,6 +1174,17 @@ export function createCasesDomain(ctx, postsDomain) {
     }
 
     const isUnknown = effectiveStatus === 'unknown';
+    const shouldRefundOrRestore = (refundBudget || preStartBlocked === true) && !isUnknown;
+    const runExecution =
+      shouldRefundOrRestore && runRow.execution_json
+        ? parseStoredJson(runRow.execution_json, 'runs.execution_json')
+        : null;
+    const fundedHoldPostId = runExecution?.returnHoldFundedPostId ?? null;
+    const restoringFundedHold =
+      shouldRefundOrRestore && fundedHoldPostId !== null && fundedHoldPostId !== undefined;
+    const persistedResult = restoringFundedHold
+      ? { ...(isPlainObject(effectiveResult) ? effectiveResult : {}), returnHoldRestored: true }
+      : effectiveResult;
     // unknown 状态诚实保留未核实写占位与会话/记忆占位；其余终态仅按原 runId 条件清 writer_run_id，保留 owner_case_id
     let releasedWorkspaceWrite = false;
     if (!isUnknown && releaseWrite !== false) {
@@ -1226,7 +1201,7 @@ export function createCasesDomain(ctx, postsDomain) {
       effectiveStatus,
       effectiveReason,
       activityText,
-      effectiveResult !== null ? JSON.stringify(effectiveResult) : null,
+      persistedResult !== null ? JSON.stringify(persistedResult) : null,
       ts,
       ts,
       nextReleasedAt,
@@ -1285,16 +1260,26 @@ export function createCasesDomain(ctx, postsDomain) {
       }
     }
 
-    // 明确 refundBudget 或驱动标记 preStartBlocked（未投递）时退回预算；unknown 绝不退款
-    if ((refundBudget || preStartBlocked === true) && !isUnknown) {
+    // 明确 refundBudget 或驱动标记 preStartBlocked（未投递）时退回预算；unknown 绝不退款。
+    // 若该 Run 由 return_holds 预留资助（如 ask_return 启前被驱动/工作区阻断），原样归还对应 returnHold 而非折回普通 remaining_runs。
+    if (shouldRefundOrRestore) {
       const caseRow = stmtCaseById.get(runRow.case_id);
-      refundBudgetInTx({
-        caseRow,
-        amount: 1,
-        holdPostId: returnHoldPostId,
-        refundHold: true,
-        ts,
-      });
+      if (restoringFundedHold) {
+        refundBudgetInTx({
+          caseRow,
+          amount: 0,
+          restoreHoldPostId: fundedHoldPostId,
+          ts,
+        });
+      } else {
+        refundBudgetInTx({
+          caseRow,
+          amount: 1,
+          holdPostId: returnHoldPostId,
+          refundHold: true,
+          ts,
+        });
+      }
     }
 
     return {
@@ -1804,13 +1789,9 @@ export function createCasesDomain(ctx, postsDomain) {
           }
           const summary = hydrateCaseSummary(caseRow, { viewer: 'internal_gather' });
           const exitControlRow = queriesDomain.internal.getLatestExitControlRow(caseRow.id, caseRow.segment);
-          let broadcastReplies = null;
-          if (!exitControlRow && summary.reason === 'review_completed' && summary.currentQ) {
-            const bc = postsDomain.methods.getGatherBroadcastForSolicit(summary.currentQ);
-            if (Array.isArray(bc?.payload?.replies)) {
-              broadcastReplies = bc.payload.replies;
-            }
-          }
+          const exitControlMap = exitControlRow ? new Map([[caseRow.id, exitControlRow]]) : new Map();
+          const broadcastReplies =
+            queriesDomain.internal.loadLegacyBroadcastRepliesByCase([caseRow], exitControlMap).get(caseRow.id) ?? null;
           const exitEnvelope = queriesDomain.internal.buildCaseExitEnvelope({
             summary,
             exitControlRow,
@@ -2237,6 +2218,90 @@ export function createCasesDomain(ctx, postsDomain) {
     publishBroadcast(params = {}) {
       ctx.assertOpen();
       return ctx.withTx(() => postsDomain.internal.appendBroadcastPostInTx(params));
+    },
+
+    publishBroadcastAndReserve({
+      caseId,
+      expectedSegment = null,
+      expectedCaseState = 'running',
+      broadcast = null,
+      reserve = null,
+      instanceId = null,
+    } = {}) {
+      ctx.assertOpen();
+      const effectiveInstanceId = resolveInstanceId(instanceId);
+      const ts = ctx.clock();
+      return ctx.withTx(() => {
+        const caseRow = stmtCaseById.get(caseId);
+        if (!caseRow) {
+          throw new ContractError(ERROR_CODES.NOT_FOUND, `委托不存在：${caseId}`);
+        }
+        if (caseRow.state === 'closed') {
+          throw new ContractError(ERROR_CODES.STALE_CONTROL, `委托 ${caseId} 已关闭，不可预留新运行。`);
+        }
+        if (expectedCaseState !== null && caseRow.state !== expectedCaseState) {
+          throw new ContractError(
+            ERROR_CODES.STALE_CONTROL,
+            `委托 ${caseId} 状态已变更为 ${caseRow.state}（期望 ${expectedCaseState}），取消预留。`,
+            { reason: 'state_changed_before_reserve' },
+          );
+        }
+        if (expectedSegment !== null && caseRow.segment !== expectedSegment) {
+          throw new ContractError(
+            ERROR_CODES.STALE_CONTROL,
+            `委托 ${caseId} 段号已变更为 ${caseRow.segment}（期望 ${expectedSegment}），取消预留。`,
+            { reason: 'state_changed_before_reserve' },
+          );
+        }
+        let broadcastPost = null;
+        let broadcastCreated = false;
+        if (isPlainObject(broadcast)) {
+          const bcRes = postsDomain.internal.appendBroadcastPostInTx({
+            caseId,
+            segment: caseRow.segment,
+            refPostId: broadcast.refPostId ?? null,
+            fromMember: broadcast.fromMember ?? null,
+            toMembers: broadcast.toMembers ?? [],
+            sourceRunId: broadcast.sourceRunId ?? null,
+            payload: broadcast.payload ?? {},
+            createdAt: broadcast.createdAt ?? ts,
+          });
+          broadcastPost = bcRes.post;
+          broadcastCreated = bcRes.created;
+        }
+        if (!isPlainObject(reserve)) {
+          return { ok: true, broadcastPost, broadcastCreated, reserved: null };
+        }
+        const bcId = broadcastPost?.id ?? null;
+        const resolvedTriggerPostId = reserve.useBroadcastPostId === true && bcId !== null
+          ? bcId
+          : (reserve.triggerPostId === '$broadcast' && bcId !== null ? bcId : (reserve.triggerPostId ?? null));
+        const resolvedRuns = (reserve.runs ?? []).map((spec) => {
+          if (!bcId || !isPlainObject(spec?.input)) return spec;
+          const nextInput = { ...spec.input };
+          let changed = false;
+          if (nextInput.gatherPostId === '$broadcast') {
+            nextInput.gatherPostId = bcId;
+            changed = true;
+          }
+          if (isPlainObject(nextInput.turnContext) && nextInput.turnContext.broadcastPostId === '$broadcast') {
+            nextInput.turnContext = { ...nextInput.turnContext, broadcastPostId: bcId };
+            changed = true;
+          }
+          return changed ? { ...spec, input: nextInput } : spec;
+        });
+        const reserved = reserveTriggerPostAndRunsInTx({
+          caseRow: stmtCaseById.get(caseId),
+          segment: caseRow.segment,
+          triggerPostId: resolvedTriggerPostId,
+          triggerPost: null,
+          runs: resolvedRuns,
+          instanceId: effectiveInstanceId,
+          ts,
+          useReturnHoldPostId: reserve.useReturnHoldPostId ?? null,
+        });
+        return { ok: true, broadcastPost, broadcastCreated, reserved };
+      });
     },
 
     transitionCaseWaiting({

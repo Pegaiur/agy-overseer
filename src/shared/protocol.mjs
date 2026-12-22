@@ -116,7 +116,7 @@ const REWORK_DIAGNOSTIC_REASONS = Object.freeze(new Set([
   'rework_outcome_missing',
 ]));
 
-const LEGACY_INTERRUPTED_REASONS = Object.freeze(new Set([
+export const EXIT_INTERRUPTED_REASONS = Object.freeze(new Set([
   'paused',
   'stopped_during_settlement',
   'cancelled',
@@ -125,7 +125,15 @@ const LEGACY_INTERRUPTED_REASONS = Object.freeze(new Set([
   'run_cancelled',
 ]));
 
-const LEGACY_FAULT_REASONS = Object.freeze(new Set([
+export const EXIT_FAULT_REASONS = Object.freeze(new Set([
+  'handle_lost',
+  'sidecar_crashed_mid_transition',
+  'workspace_busy',
+  'session_key_busy',
+  'memory_key_busy',
+  'reserve_failed',
+  'resource_busy',
+  'BUSY',
   'rework_failed',
   'rework_blocked',
   'rework_unknown',
@@ -137,14 +145,65 @@ const LEGACY_FAULT_REASONS = Object.freeze(new Set([
   'run_unknown',
 ]));
 
-const LEGACY_CONVERGED_REASONS = Object.freeze(new Set([
+export const EXIT_CONVERGED_REASONS = Object.freeze(new Set([
   'consult_gathered',
   'consult_completed',
   'salon_converged',
   'salon_completed',
   'single_completed',
   'review_approved',
+  'closed',
 ]));
+
+/**
+ * 退出阶段单一真相源推导（供 Store 与历史投影共同复用）。
+ */
+export function inferStageForExit(template, reason, { config = null, stage = null, phase = null } = {}) {
+  if (isProtocolStage(stage)) return stage;
+  if (isProtocolStage(phase)) return phase;
+  if (template === 'single') return 'single';
+  if (template === 'consult') return 'consult';
+  if (template === 'salon') {
+    if (
+      reason === 'salon_completed' ||
+      reason === 'salon_converged' ||
+      reason === 'salon_turn_ready' ||
+      reason === 'salon_continue' ||
+      reason === 'salon_round_incomplete'
+    ) {
+      return 'salon_turn';
+    }
+    if (config?.startMode === 'sequential') return 'salon_turn';
+    return 'salon_blind';
+  }
+  const safeReason = typeof reason === 'string' ? reason : '';
+  if (safeReason.startsWith('rework_')) return 'rework';
+  if (safeReason.startsWith('implement_')) return 'implement';
+  return 'review';
+}
+
+/**
+ * 退出类别单一真相源推导（供 Store 与历史投影共同复用）。
+ */
+export function inferExitClass(reason, { action = null } = {}) {
+  if (action === 'close') return 'converged';
+  const safeReason = typeof reason === 'string' ? reason : '';
+  if (EXIT_INTERRUPTED_REASONS.has(safeReason) || safeReason.endsWith('_cancelled')) {
+    return 'interrupted';
+  }
+  if (
+    EXIT_FAULT_REASONS.has(safeReason) ||
+    safeReason.endsWith('_failed') ||
+    safeReason.endsWith('_blocked') ||
+    safeReason.endsWith('_unknown')
+  ) {
+    return 'fault';
+  }
+  if (EXIT_CONVERGED_REASONS.has(safeReason)) {
+    return 'converged';
+  }
+  return 'needs_ruling';
+}
 
 function parsePostRefOrId(value, label) {
   if (Number.isSafeInteger(value) && value >= 1) {
@@ -909,19 +968,6 @@ function hasExplicitAllApproveEvidence(caseLike) {
   return true;
 }
 
-function inferLegacyStage(template, reason, caseLike = null) {
-  if (isProtocolStage(caseLike?.stage)) return caseLike.stage;
-  if (isProtocolStage(caseLike?.phase)) return caseLike.phase;
-  if (template === 'single') return 'single';
-  if (template === 'consult') return 'consult';
-  if (template === 'salon') {
-    return reason === 'salon_completed' || reason === 'salon_turn_ready' ? 'salon_turn' : 'salon_blind';
-  }
-  if (reason.startsWith('rework_')) return 'rework';
-  if (reason.startsWith('implement_')) return 'implement';
-  return 'review';
-}
-
 function isRunReleased(run) {
   return isPlainObject(run) && (run.releasedAt != null || run.released_at != null);
 }
@@ -1000,17 +1046,15 @@ export function projectLegacyExitEnvelope(caseLike) {
   } else if (safeReason === 'rework_completed') {
     exitClass = 'needs_ruling';
     exitReason = 'rework_outcome_missing';
-  } else if (LEGACY_CONVERGED_REASONS.has(safeReason)) {
-    exitClass = 'converged';
-  } else if (LEGACY_INTERRUPTED_REASONS.has(safeReason)) {
-    exitClass = 'interrupted';
-  } else if (LEGACY_FAULT_REASONS.has(safeReason)) {
-    exitClass = 'fault';
   } else {
-    exitClass = 'needs_ruling';
+    exitClass = inferExitClass(safeReason);
   }
 
-  const stage = inferLegacyStage(template, exitReason, caseLike);
+  const stage = inferStageForExit(template, exitReason, {
+    config,
+    stage: caseLike?.stage,
+    phase: caseLike?.phase,
+  });
   const anchor = buildSanitizedAnchor({
     stage,
     deliveryPostId: caseLike.currentV ?? undefined,
@@ -1050,14 +1094,90 @@ function findWritableAuthor(plan) {
   );
 }
 
+function buildBlindGatherRuntimeState(plan, { blindBlocked = false } = {}) {
+  return {
+    template: plan.kind,
+    ...(plan.kind === 'consult' ? { blind: plan.blind === true } : {}),
+    ...(blindBlocked ? { blindReviewPending: true } : {}),
+  };
+}
+
+function assertNotBlindBlocked(blindBlocked) {
+  if (blindBlocked) {
+    fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
+      reason: 'blind_review_pending',
+    });
+  }
+}
+
+function buildReviewResume(anchor, { stage = 'review', autoDerived, baseFields }) {
+  return Object.freeze({
+    kind: 'review',
+    next: 'review',
+    stage,
+    ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+    writesWorkspace: false,
+    autoDerived,
+    deliveryPostId: anchor.deliveryPostId ?? null,
+    ...baseFields,
+  });
+}
+
+function buildAnswerHumanResume(plan, anchor, { safeTargets, safeExtraRuns, safeMessage, autoDerived }) {
+  const resolvedTargets = safeTargets ?? anchor.askerMemberIds;
+  const writableAnswer =
+    (anchor.stage === 'implement' || anchor.stage === 'rework') &&
+    areAllTargetsWritableProducers(plan, resolvedTargets);
+  return Object.freeze({
+    kind: 'answer_human',
+    next: 'continue',
+    stage: anchor.stage,
+    ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+    ...(anchor.deliveryPostId !== undefined ? { deliveryPostId: anchor.deliveryPostId } : {}),
+    ...(anchor.broadcastPostId !== undefined ? { broadcastPostId: anchor.broadcastPostId } : {}),
+    writesWorkspace: writableAnswer,
+    autoDerived,
+    extraRuns: safeExtraRuns,
+    ...(safeMessage !== undefined ? { message: safeMessage } : {}),
+    ...(resolvedTargets !== undefined ? { targetMembers: resolvedTargets } : {}),
+  });
+}
+
+function buildSalonNextTurnResume(anchor, { autoDerived, baseFields }) {
+  return Object.freeze({
+    kind: 'salon_next_turn',
+    next: 'continue',
+    stage: 'salon_turn',
+    ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+    writesWorkspace: false,
+    autoDerived,
+    ...baseFields,
+  });
+}
+
+function buildRetryResume(plan, anchor, { reason, sourceRunAccess, sourceMemberId, autoDerived, baseFields }) {
+  const retrySourceIsWritableProducer =
+    reason === 'peer_ask_incomplete' ||
+    (sourceRunAccess !== 'read' &&
+      (sourceMemberId === undefined ||
+        (plan.kind === 'review_loop' && Array.isArray(plan.producers) && plan.producers.some((m) => m.id === sourceMemberId))));
+  return Object.freeze({
+    kind: 'retry',
+    next: 'continue',
+    stage: anchor.stage,
+    ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
+    sourceRunId: anchor.sourceRunId ?? null,
+    writesWorkspace: (anchor.stage === 'implement' || anchor.stage === 'rework') && retrySourceIsWritableProducer,
+    autoDerived,
+    ...baseFields,
+  });
+}
+
 function isAmbiguousWhenNextOmitted(plan, exitEnvelope) {
   const { reason, anchor } = exitEnvelope;
   if (AMBIGUOUS_REASONS.has(reason)) return true;
   if (reason === 'ask_human') {
-    return isBlindGatherAskHuman(exitEnvelope, {
-      template: plan.kind,
-      ...(plan.kind === 'consult' ? { blind: plan.blind === true } : {}),
-    });
+    return isBlindGatherAskHuman(exitEnvelope, buildBlindGatherRuntimeState(plan));
   }
   if (reason === 'review_completed') return true;
   if (anchor.stage === 'review' && reason === 'rework_completed') return true;
@@ -1121,7 +1241,7 @@ export function resolveResumePlan({
           reason: exitEnvelope.reason,
           anchor: exitEnvelope.anchor,
         }),
-        { unresolvedRunIds, runtimeState: { template: plan.kind, blindReviewPending: blindBlocked } },
+        { unresolvedRunIds, runtimeState: buildBlindGatherRuntimeState(plan, { blindBlocked }) },
       );
 
   const baseFields = {
@@ -1157,11 +1277,7 @@ export function resolveResumePlan({
 
   // 显式 review
   if (next === 'review') {
-    if (blindBlocked) {
-      fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
-        reason: 'blind_review_pending',
-      });
-    }
+    assertNotBlindBlocked(blindBlocked);
     if (plan.kind === 'review_loop' && (!Array.isArray(plan.reviewers) || plan.reviewers.length === 0)) {
       fail(ERROR_CODES.INVALID_INPUT, 'review_loop 缺少只读 reviewer，无法发起评审。', {
         reason: 'reviewers_missing',
@@ -1170,16 +1286,7 @@ export function resolveResumePlan({
     const stage = plan.kind === 'salon'
       ? 'salon_blind'
       : (plan.kind === 'consult' ? 'consult' : 'review');
-    return Object.freeze({
-      kind: 'review',
-      next: 'review',
-      stage,
-      ...(exitEnvelope.anchor.cycle !== undefined ? { cycle: exitEnvelope.anchor.cycle } : {}),
-      writesWorkspace: false,
-      autoDerived: false,
-      deliveryPostId: exitEnvelope.anchor.deliveryPostId ?? null,
-      ...baseFields,
-    });
+    return buildReviewResume(exitEnvelope.anchor, { stage, autoDerived: false, baseFields });
   }
 
   // 显式 rework：所有模板统一校验存在可写作者成员，且禁止 no_gather_broadcast 绕过齐卷广播直接返工
@@ -1207,9 +1314,11 @@ export function resolveResumePlan({
   }
 
   const { reason, anchor } = exitEnvelope;
+  const isOmittedNext = next === undefined;
+  const blindGatherRt = buildBlindGatherRuntimeState(plan);
 
   // 省略 next：仅在唯一合法后继上自动解析；歧义出点 Fail-Closed
-  if (next === undefined) {
+  if (isOmittedNext) {
     if (reason === 'no_gather_broadcast') {
       fail(ERROR_CODES.STALE_CONTROL, '评审尚未齐卷并写入广播，禁止自动重试无广播绑定的返工。', {
         reason: 'no_gather_broadcast',
@@ -1228,22 +1337,11 @@ export function resolveResumePlan({
     }
 
     if (reason === 'ask_human') {
-      const resolvedTargets = safeTargets ?? anchor.askerMemberIds;
-      const writableAnswer =
-        (anchor.stage === 'implement' || anchor.stage === 'rework') &&
-        areAllTargetsWritableProducers(plan, resolvedTargets);
-      return Object.freeze({
-        kind: 'answer_human',
-        next: 'continue',
-        stage: anchor.stage,
-        ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-        ...(anchor.deliveryPostId !== undefined ? { deliveryPostId: anchor.deliveryPostId } : {}),
-        ...(anchor.broadcastPostId !== undefined ? { broadcastPostId: anchor.broadcastPostId } : {}),
-        writesWorkspace: writableAnswer,
+      return buildAnswerHumanResume(plan, anchor, {
+        safeTargets,
+        safeExtraRuns,
+        safeMessage,
         autoDerived: true,
-        extraRuns: safeExtraRuns,
-        ...(safeMessage !== undefined ? { message: safeMessage } : {}),
-        ...(resolvedTargets !== undefined ? { targetMembers: resolvedTargets } : {}),
       });
     }
 
@@ -1261,21 +1359,8 @@ export function resolveResumePlan({
         });
       }
       if (plan.kind === 'review_loop' && anchor.stage === 'review' && anchor.broadcastPostId === undefined) {
-        if (blindBlocked) {
-          fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
-            reason: 'blind_review_pending',
-          });
-        }
-        return Object.freeze({
-          kind: 'review',
-          next: 'review',
-          stage: 'review',
-          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-          writesWorkspace: false,
-          autoDerived: true,
-          deliveryPostId: anchor.deliveryPostId ?? null,
-          ...baseFields,
-        });
+        assertNotBlindBlocked(blindBlocked);
+        return buildReviewResume(anchor, { stage: 'review', autoDerived: true, baseFields });
       }
       const sourceIsWritableProducer =
         sourceRunAccess !== 'read' &&
@@ -1300,79 +1385,29 @@ export function resolveResumePlan({
     }
 
     if (reason === 'review_incomplete' || reason === 'review_unverified') {
-      if (blindBlocked) {
-        fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
-          reason: 'blind_review_pending',
-        });
-      }
-      return Object.freeze({
-        kind: 'review',
-        next: 'review',
-        stage: 'review',
-        ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-        writesWorkspace: false,
-        autoDerived: true,
-        deliveryPostId: anchor.deliveryPostId ?? null,
-        ...baseFields,
-      });
+      assertNotBlindBlocked(blindBlocked);
+      return buildReviewResume(anchor, { stage: 'review', autoDerived: true, baseFields });
     }
 
     if (exitEnvelope.class === 'fault' || exitEnvelope.class === 'interrupted') {
       if (plan.kind === 'review_loop' && anchor.stage === 'review') {
-        if (blindBlocked) {
-          fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
-            reason: 'blind_review_pending',
-          });
-        }
-        return Object.freeze({
-          kind: 'review',
-          next: 'review',
-          stage: 'review',
-          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-          writesWorkspace: false,
-          autoDerived: true,
-          deliveryPostId: anchor.deliveryPostId ?? null,
-          ...baseFields,
-        });
+        assertNotBlindBlocked(blindBlocked);
+        return buildReviewResume(anchor, { stage: 'review', autoDerived: true, baseFields });
       }
       if (plan.kind === 'salon' && anchor.stage === 'salon_turn') {
-        return Object.freeze({
-          kind: 'salon_next_turn',
-          next: 'continue',
-          stage: 'salon_turn',
-          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-          writesWorkspace: false,
-          autoDerived: true,
-          ...baseFields,
-        });
+        return buildSalonNextTurnResume(anchor, { autoDerived: true, baseFields });
       }
-      const retrySourceIsWritableProducer =
-        reason === 'peer_ask_incomplete' ||
-        (sourceRunAccess !== 'read' &&
-          (sourceMemberId === undefined ||
-            (plan.kind === 'review_loop' && Array.isArray(plan.producers) && plan.producers.some((m) => m.id === sourceMemberId))));
-      return Object.freeze({
-        kind: 'retry',
-        next: 'continue',
-        stage: anchor.stage,
-        ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-        sourceRunId: anchor.sourceRunId ?? null,
-        writesWorkspace: (anchor.stage === 'implement' || anchor.stage === 'rework') && retrySourceIsWritableProducer,
+      return buildRetryResume(plan, anchor, {
+        reason,
+        sourceRunAccess,
+        sourceMemberId,
         autoDerived: true,
-        ...baseFields,
+        baseFields,
       });
     }
 
     if (plan.kind === 'salon' && (reason === 'salon_turn_ready' || reason === 'salon_continue' || reason === 'salon_round_incomplete')) {
-      return Object.freeze({
-        kind: 'salon_next_turn',
-        next: 'continue',
-        stage: 'salon_turn',
-        ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-        writesWorkspace: false,
-        autoDerived: true,
-        ...baseFields,
-      });
+      return buildSalonNextTurnResume(anchor, { autoDerived: true, baseFields });
     }
 
     fail(
@@ -1387,35 +1422,16 @@ export function resolveResumePlan({
   }
 
   // 显式 next === 'continue'：兼容映射到同一组受控后继，绝不绕过裁决启动未授权写盘
-  if (reason === 'ask_human' && !isBlindGatherAskHuman(exitEnvelope, { template: plan.kind })) {
-    const resolvedTargets = safeTargets ?? anchor.askerMemberIds;
-    const writableAnswer =
-      (anchor.stage === 'implement' || anchor.stage === 'rework') &&
-      areAllTargetsWritableProducers(plan, resolvedTargets);
-    return Object.freeze({
-      kind: 'answer_human',
-      next: 'continue',
-      stage: anchor.stage,
-      ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-      ...(anchor.deliveryPostId !== undefined ? { deliveryPostId: anchor.deliveryPostId } : {}),
-      ...(anchor.broadcastPostId !== undefined ? { broadcastPostId: anchor.broadcastPostId } : {}),
-      writesWorkspace: writableAnswer,
+  if (reason === 'ask_human' && !isBlindGatherAskHuman(exitEnvelope, blindGatherRt)) {
+    return buildAnswerHumanResume(plan, anchor, {
+      safeTargets,
+      safeExtraRuns,
+      safeMessage,
       autoDerived: false,
-      extraRuns: safeExtraRuns,
-      ...(safeMessage !== undefined ? { message: safeMessage } : {}),
-      ...(resolvedTargets !== undefined ? { targetMembers: resolvedTargets } : {}),
     });
   }
   if (plan.kind === 'salon' && anchor.stage === 'salon_turn') {
-    return Object.freeze({
-      kind: 'salon_next_turn',
-      next: 'continue',
-      stage: 'salon_turn',
-      ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-      writesWorkspace: false,
-      autoDerived: false,
-      ...baseFields,
-    });
+    return buildSalonNextTurnResume(anchor, { autoDerived: false, baseFields });
   }
   if (exitEnvelope.class === 'fault' || exitEnvelope.class === 'interrupted') {
     if (reason === 'no_gather_broadcast') {
@@ -1425,16 +1441,7 @@ export function resolveResumePlan({
     }
     if (plan.kind === 'review_loop' && anchor.stage === 'review') {
       if (!blindBlocked) {
-        return Object.freeze({
-          kind: 'review',
-          next: 'review',
-          stage: 'review',
-          ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-          writesWorkspace: false,
-          autoDerived: false,
-          deliveryPostId: anchor.deliveryPostId ?? null,
-          ...baseFields,
-        });
+        return buildReviewResume(anchor, { stage: 'review', autoDerived: false, baseFields });
       }
       return Object.freeze({
         kind: 'continue',
@@ -1446,15 +1453,12 @@ export function resolveResumePlan({
         ...baseFields,
       });
     }
-    return Object.freeze({
-      kind: 'retry',
-      next: 'continue',
-      stage: anchor.stage,
-      ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-      sourceRunId: anchor.sourceRunId ?? null,
-      writesWorkspace: anchor.stage === 'implement' || anchor.stage === 'rework',
+    return buildRetryResume(plan, anchor, {
+      reason,
+      sourceRunAccess,
+      sourceMemberId,
       autoDerived: false,
-      ...baseFields,
+      baseFields,
     });
   }
   if (
@@ -1462,21 +1466,8 @@ export function resolveResumePlan({
     reason === 'review_unverified' ||
     (!blindBlocked && plan.kind === 'review_loop' && anchor.stage === 'review' && anchor.broadcastPostId === undefined)
   ) {
-    if (blindBlocked) {
-      fail(ERROR_CODES.STALE_CONTROL, '存在尚未结清的独立盲审，禁止重开新 review 覆盖。', {
-        reason: 'blind_review_pending',
-      });
-    }
-    return Object.freeze({
-      kind: 'review',
-      next: 'review',
-      stage: 'review',
-      ...(anchor.cycle !== undefined ? { cycle: anchor.cycle } : {}),
-      writesWorkspace: false,
-      autoDerived: false,
-      deliveryPostId: anchor.deliveryPostId ?? null,
-      ...baseFields,
-    });
+    assertNotBlindBlocked(blindBlocked);
+    return buildReviewResume(anchor, { stage: 'review', autoDerived: false, baseFields });
   }
   return Object.freeze({
     kind: 'continue',

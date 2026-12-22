@@ -9,6 +9,8 @@ import {
   compileCasePlan,
   createExitFact,
   createReviewBasis,
+  inferExitClass,
+  inferStageForExit,
   inheritTurnContext,
   normalizeReviewBasis,
   normalizeTurnContext,
@@ -650,4 +652,105 @@ test('resolveResumePlan：阶段化 ask_human、严格 publish 门禁、全模�
   assert.equal(explicitCont.kind, 'continue');
   assert.equal(explicitCont.writesWorkspace, false);
   assert.equal(explicitCont.autoDerived, false);
+});
+
+test('resolveResumePlan 双分支合流回归：next=continue 守住只读重试与盲审 consult ask_human，及退出分类单真相源', () => {
+  const rlPlan = compileCasePlan({
+    template: 'review_loop',
+    config: { protocolVersion: 1 },
+    members: [
+      { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+      { id: 'adv', role: 'advisor', profile: 'worker', purpose: 'research', access: 'read' },
+      { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+    ],
+  });
+  const blindConsultPlan = compileCasePlan({
+    template: 'consult',
+    config: { protocolVersion: 1, independentReview: true },
+    members: [
+      { id: 'c1', profile: 'worker', purpose: 'research', access: 'read' },
+      { id: 'c2', profile: 'worker', purpose: 'research', access: 'read' },
+    ],
+  });
+  const openConsultPlan = compileCasePlan({
+    template: 'consult',
+    config: { protocolVersion: 1, independentReview: false },
+    members: [
+      { id: 'c1', profile: 'worker', purpose: 'research', access: 'read' },
+      { id: 'c2', profile: 'worker', purpose: 'research', access: 'read' },
+    ],
+  });
+
+  // 1) next=continue 与 next=undefined 在 fault/interrupted + 只读源 Run 上均返回 writesWorkspace: false
+  const reworkFaultEnv = projectExitEnvelope(createExitFact({
+    class: 'fault',
+    reason: 'rework_failed',
+    anchor: { stage: 'rework', sourceRunId: 'run-ro-1', deliveryPostId: 10 },
+  }));
+  const omittedReadonlyRetry = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: reworkFaultEnv,
+    sourceRunAccess: 'read',
+    sourceMemberId: 'adv',
+  });
+  const explicitReadonlyRetry = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: reworkFaultEnv,
+    next: 'continue',
+    sourceRunAccess: 'read',
+    sourceMemberId: 'adv',
+  });
+  assert.equal(omittedReadonlyRetry.kind, 'retry');
+  assert.equal(omittedReadonlyRetry.writesWorkspace, false);
+  assert.equal(explicitReadonlyRetry.kind, 'retry');
+  assert.equal(explicitReadonlyRetry.writesWorkspace, false);
+
+  // 非 producer 成员即使 access=write 也不得在 rework 重试中被赋予 writesWorkspace: true
+  const nonProducerRetry = resolveResumePlan({
+    plan: rlPlan,
+    caseState: 'waiting',
+    exitEnvelope: reworkFaultEnv,
+    next: 'continue',
+    sourceRunAccess: 'write',
+    sourceMemberId: 'adv',
+  });
+  assert.equal(nonProducerRetry.writesWorkspace, false);
+
+  // 2) next=continue 在盲审 consult ask_human 上必须透传 blind: true，禁止返回 answer_human
+  const consultAskEnv = projectExitEnvelope(createExitFact({
+    class: 'needs_ruling',
+    reason: 'ask_human',
+    anchor: { stage: 'consult', solicitPostId: 20, askerMemberIds: ['c1'] },
+  }));
+  const blindContinue = resolveResumePlan({
+    plan: blindConsultPlan,
+    caseState: 'waiting',
+    exitEnvelope: consultAskEnv,
+    next: 'continue',
+  });
+  assert.notEqual(blindContinue.kind, 'answer_human');
+  assert.equal(blindContinue.kind, 'continue');
+  assert.equal(blindContinue.writesWorkspace, false);
+
+  const openContinue = resolveResumePlan({
+    plan: openConsultPlan,
+    caseState: 'waiting',
+    exitEnvelope: consultAskEnv,
+    next: 'continue',
+  });
+  assert.equal(openContinue.kind, 'answer_human');
+
+  // 3) inferExitClass / inferStageForExit 单一真相源（含 consult_gathered / salon_converged / published）
+  assert.equal(inferExitClass('consult_gathered'), 'converged');
+  assert.equal(inferExitClass('salon_converged'), 'converged');
+  assert.equal(inferExitClass('published'), 'needs_ruling');
+  assert.equal(inferExitClass('already_published'), 'needs_ruling');
+  assert.equal(inferExitClass('handle_lost'), 'fault');
+  assert.equal(inferExitClass('paused'), 'interrupted');
+  assert.equal(inferExitClass('anything', { action: 'close' }), 'converged');
+  assert.equal(inferStageForExit('salon', 'salon_converged'), 'salon_turn');
+  assert.equal(inferStageForExit('salon', 'paused', { config: { startMode: 'sequential' } }), 'salon_turn');
+  assert.equal(inferStageForExit('salon', 'paused', { config: { startMode: 'blind_parallel' } }), 'salon_blind');
 });

@@ -9,6 +9,7 @@ import { reserveEndTurnHandover } from '../../../src/sidecar/peer.mjs';
 import { withTempDir } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
 import { createEngineHarness } from '../../support/harness/engine.mjs';
+import { createStoreHarness } from '../../support/harness/store.mjs';
 
 const CASE_CONTEXT_BUILDER = { prepareCaseContext, wrapSourceContextSections };
 
@@ -57,7 +58,6 @@ test('1. 轮内 ask_peer 与 handover 入口均拦截未释放 unknown（含异�
     drivers: [
       createFakeDriver({
         id: 'agy-acp',
-        capabilities: { stop: 'protocol', inlinePeer: true },
         onStart: async (spec, ctx, { finish }) => {
           await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
           if (spec.input?.inline === true) {

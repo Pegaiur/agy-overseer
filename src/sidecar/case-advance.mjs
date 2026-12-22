@@ -782,7 +782,12 @@ export function createCaseAdvancer({
 
     if (broadcastPost) {
       repliesSnapshot = Array.isArray(broadcastPost.payload?.replies) ? broadcastPost.payload.replies : [];
-      const alreadyReturned = (caseRecord.runs || []).some((r) => r.triggerPostId === broadcastPost.id);
+      const alreadyReturned = (caseRecord.runs || []).some(
+        (r) =>
+          (r.triggerPostId === broadcastPost.id ||
+            (r.input?.phase === 'ask_return' && r.input?.askPostId === askPost.id)) &&
+          r.result?.returnHoldRestored !== true,
+      );
       if (alreadyReturned) {
         return {
           directive: { refundHoldPostId: askPost.id, refundHold: true },
@@ -876,8 +881,8 @@ export function createCaseAdvancer({
       return {
         directive: makeWaitDirective('fault', specRes.reason, baseAnchor, {
           ...(bcDirective ? { broadcast: bcDirective } : {}),
-          refundHoldPostId: askPost.id,
-          refundHold: true,
+          // 预设/驱动暂缺属可恢复故障：保留 returnHold，待恢复预设后续跑可重试 ask_return
+          refundHold: false,
         }),
         launchMeta: null,
         summary: { action: 'waiting', reason: specRes.reason },
@@ -894,6 +899,7 @@ export function createCaseAdvancer({
           useReturnHoldPostId: askPost.id,
           runs: [specRes.spec],
         },
+        refundHoldOnReserveFailure: false,
         onReserveFailureExitFact: (reserveErr) =>
           createExitFact({
             class: reserveErr?.reason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
@@ -913,9 +919,15 @@ export function createCaseAdvancer({
 
   /**
    * 同步消费暂停期间答齐/失联的 return_holds_json（仅在 resume 路径调用，不在事务回调内）。
+   * - 广播发布与返航 Run 预留收口为单事务（publishBroadcastAndReserve），失败即整事务回滚；
+   * - 预留遇 stale 或临时 waiting 时不退 hold；多条答齐 hold 时保留其余 hold，仅在确认不再返航或无效 askPost 时退 hold；
+   * - 若 resumeInput.message 非空，透传进 ask_return run input.message。
    */
-  function settlePendingReturnHoldsOnResume({ fresh, next }) {
+  function settlePendingReturnHoldsOnResume({ fresh, next, resumeInput = null, controlPost = null }) {
     const holds = isPlainObject(fresh?.returnHolds) ? Object.entries(fresh.returnHolds) : [];
+    const resumeMessage = typeof resumeInput?.message === 'string' && resumeInput.message.trim()
+      ? resumeInput.message.trim()
+      : null;
     let launched = null;
     for (const [holdKey, rawHeld] of holds) {
       if (Number(rawHeld || 0) <= 0) continue;
@@ -928,56 +940,104 @@ export function createCaseAdvancer({
       const existingBc = getExistingGatherBroadcast(fresh, askPost.id);
       const gather = evaluateGatherStatus(fresh, askPost, store);
       if (existingBc || gather.allRepliesPresent) {
-        if (next === 'continue' && !launched) {
+        if (next === 'continue') {
+          if (launched) {
+            // 已有另一条答齐 hold 在本轮返航启动；严禁静默退费丢弃其余待返航 hold
+            continue;
+          }
           const latestForAsk = store.getCase(fresh.id, { viewer: 'internal_gather' });
           const planned = planAskGatherAndReturn({
             caseRecord: latestForAsk,
             askPost,
             existingBroadcast: existingBc,
           });
-          if (planned.directive?.broadcast && !existingBc) {
-            store.publishBroadcast({
-              caseId: latestForAsk.id,
-              segment: latestForAsk.segment,
-              ...planned.directive.broadcast,
-            });
-          }
-          const createdBc = existingBc ?? getExistingGatherBroadcast(latestForAsk, askPost.id);
-          if (planned.directive?.reserve && createdBc) {
+          if (planned.directive?.reserve) {
             const patchedRuns = planned.directive.reserve.runs.map((spec) => ({
               ...spec,
               input: {
                 ...spec.input,
-                ...(spec.input?.gatherPostId === '$broadcast' ? { gatherPostId: createdBc.id } : {}),
+                ...(resumeMessage !== null ? { message: resumeMessage } : {}),
               },
             }));
-            const rsv = reserveRunsOrWait({
-              caseRecord: latestForAsk,
-              triggerPostId: createdBc.id,
-              expectedSegment: latestForAsk.segment,
-              useReturnHoldPostId: askPost.id,
-              defaultReason: 'return_reserve_failed',
-              runs: patchedRuns,
-            });
-            if (rsv.ok) {
+            const bcToPublish = planned.directive.broadcast && !existingBc
+              ? planned.directive.broadcast
+              : null;
+            // 若原广播帖已有启前阻断并归还 hold 的 ask_return 记录，复用本轮 resume 控制帖 ID 以避开 UNIQUE(trigger_post_id, member_id)
+            const hasPriorBcAttempt = Boolean(
+              existingBc &&
+              (latestForAsk.runs || []).some(
+                (r) => r.triggerPostId === existingBc.id && r.memberId === askPost.fromMember,
+              ),
+            );
+            const reserveTriggerPostId = hasPriorBcAttempt && controlPost?.id
+              ? controlPost.id
+              : existingBc?.id;
+            try {
+              const atomicRes = store.publishBroadcastAndReserve({
+                caseId: latestForAsk.id,
+                expectedSegment: latestForAsk.segment,
+                expectedCaseState: 'running',
+                broadcast: bcToPublish,
+                reserve: {
+                  ...(existingBc ? { triggerPostId: reserveTriggerPostId } : { useBroadcastPostId: true }),
+                  useReturnHoldPostId: askPost.id,
+                  runs: patchedRuns,
+                },
+                instanceId: getInstanceId(),
+              });
+              const createdBc = atomicRes.broadcastPost ?? existingBc;
               launched = {
                 action: 'launched_ask_return',
                 broadcastPost: createdBc,
                 launchItems: materializeLaunchItems({
                   caseRecord: latestForAsk,
                   advanceResult: {
-                    reservedRuns: rsv.reserved.runs,
+                    reservedRuns: atomicRes.reserved.runs,
                     triggerPost: createdBc,
                     broadcastPost: createdBc,
                   },
                   launchMeta: planned.launchMeta,
                 }),
               };
-            } else {
-              store.refundBudget({ caseId: latestForAsk.id, amount: 0, holdPostId: askPost.id, refundHold: true });
+            } catch (err) {
+              if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+                return { action: 'stale', reason: err?.details?.reason || err.code };
+              }
+              if (!(err instanceof ContractError)) {
+                throw err;
+              }
+              const reason = err?.details?.reason || err.code || 'return_reserve_failed';
+              transitionCaseWaiting(latestForAsk, reason, {
+                expectedSegment: latestForAsk.segment,
+                exitFact: typeof planned.directive.onReserveFailureExitFact === 'function'
+                  ? planned.directive.onReserveFailureExitFact({ code: err.code, reason, message: err.message })
+                  : null,
+              });
+              return { action: 'waiting', reason };
             }
           } else {
-            store.refundBudget({ caseId: latestForAsk.id, amount: 0, holdPostId: askPost.id, refundHold: true });
+            if (planned.directive?.broadcast && !existingBc) {
+              store.publishBroadcast({
+                caseId: latestForAsk.id,
+                segment: latestForAsk.segment,
+                ...planned.directive.broadcast,
+              });
+            }
+            if (planned.directive?.refundHoldPostId !== undefined && planned.directive?.refundHold !== false) {
+              store.refundBudget({
+                caseId: latestForAsk.id,
+                amount: 0,
+                holdPostId: planned.directive.refundHoldPostId,
+                refundHold: true,
+              });
+            }
+            if (planned.directive?.transition?.state === 'waiting') {
+              transitionCaseWaiting(latestForAsk, planned.directive.transition.reason, {
+                expectedSegment: latestForAsk.segment,
+                exitFact: planned.directive.transition.exitFact ?? null,
+              });
+              return { action: 'waiting', reason: planned.directive.transition.reason };
+            }
           }
         } else {
           store.refundBudget({ caseId: fresh.id, amount: 0, holdPostId: askPost.id, refundHold: true });
@@ -2505,18 +2565,28 @@ export function createCaseAdvancer({
     const effectiveNext = effectivePlan.next;
     const plan = compilePlan(fresh);
 
+    const effectiveControlPost = controlPost ?? getLatestControlPost(fresh);
     // 恢复时显式结算暂停期间答齐/失联的 return_holds_json
-    const holdOutcome = settlePendingReturnHoldsOnResume({ fresh, next: effectiveNext });
+    const holdOutcome = settlePendingReturnHoldsOnResume({
+      fresh,
+      next: effectiveNext,
+      resumeInput,
+      controlPost: effectiveControlPost,
+    });
     if (holdOutcome?.action === 'launched_ask_return') {
       if (Array.isArray(holdOutcome.launchItems) && holdOutcome.launchItems.length > 0) {
         scheduleLaunchBatch(holdOutcome.launchItems);
       }
       return holdOutcome;
     }
+    if (holdOutcome?.action === 'waiting') {
+      return holdOutcome;
+    }
+    if (holdOutcome?.action === 'stale') {
+      return { action: 'noop' };
+    }
     fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
     if (!fresh || fresh.state !== 'running') return { action: 'noop' };
-
-    const effectiveControlPost = controlPost ?? getLatestControlPost(fresh);
     const kind = effectivePlan.kind;
 
     if (kind === 'publish') {

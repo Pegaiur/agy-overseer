@@ -149,10 +149,16 @@ test('1. 4 类出点渲染区分、data-exit-class、suggestedActions 中文建�
   cleanup();
 });
 
-test('2. 旧 review_completed 保守回退为 needs_ruling（禁止追认 converged），全部新协议原因码具备中文文案', () => {
+test('2. 信任服务端 exit.class，缺 exit 保守回退 needs_ruling（含 published），全部新协议原因码具备中文文案', () => {
   assert.equal(resolveCaseExitClass({ state: 'waiting', reason: 'review_completed' }), 'needs_ruling');
   assert.equal(resolveCaseExitClass({ state: 'waiting', reason: 'rework_completed' }), 'needs_ruling');
+  assert.equal(resolveCaseExitClass({ state: 'waiting', reason: 'published' }), 'needs_ruling');
+  assert.equal(resolveCaseExitClass({ state: 'waiting', reason: 'review_approved' }), 'needs_ruling');
+  assert.equal(resolveCaseExitClass({ state: 'waiting', reason: 'run_failed' }), 'needs_ruling');
+  assert.equal(resolveCaseExitClass({ state: 'waiting', reason: 'paused' }), 'needs_ruling');
   assert.equal(isCaseSettledWaitingReason('review_completed'), false);
+  assert.equal(isCaseSettledWaitingReason('published'), false);
+  assert.equal(isCaseSettledWaitingReason('review_approved'), false);
   assert.equal(isCaseSettledWaitingReason('review_completed', { class: 'converged' }), true);
   assert.equal(
     resolveCaseExitClass({ state: 'waiting', reason: 'review_completed', exit: { class: 'converged', reason: 'review_approved' } }),
@@ -193,6 +199,8 @@ test('2. 旧 review_completed 保守回退为 needs_ruling（禁止追认 conver
     'salon_converged',
     'max_rounds_reached',
     'single_completed',
+    'published',
+    'already_published',
     'invalid_action',
     'action_parse_incomplete',
     'sidecar_crashed_mid_transition',

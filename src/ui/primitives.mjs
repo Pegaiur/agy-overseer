@@ -192,6 +192,7 @@ export const CASE_REASON_LABELS = Object.freeze({
   continue_completed: '本阶段已完成，待决策',
   review_completed: '评审已完成（未附结构化通过证据），待人工核实',
   published: '已公开结果，待决策',
+  already_published: '已公开结果（重复发布已拦截），待决策',
   needs_human_input: '需要人工补充信息',
   blind_review_pending: '等待独立盲审齐卷',
   handle_lost: '原句柄丢失，遗留占用待核实',
@@ -257,71 +258,6 @@ export const SUGGESTED_ACTION_LABELS = Object.freeze({
   'resume:publish': '公开答卷（publish）',
   release: '释放占用（release）',
 });
-
-const LEGACY_CONVERGED_WAITING_REASONS = new Set([
-  'review_approved',
-  'consult_gathered',
-  'consult_completed',
-  'salon_converged',
-  'salon_completed',
-  'single_completed',
-  'published',
-]);
-
-const LEGACY_INTERRUPTED_WAITING_REASONS = new Set([
-  'paused',
-  'stopped',
-  'stopped_during_settlement',
-  'stopped_during_handover',
-  'cancelled_before_send',
-  'cancelled',
-  'run_cancelled',
-  'rework_cancelled',
-  'implement_cancelled',
-]);
-
-const LEGACY_FAULT_WAITING_REASONS = new Set([
-  'handle_lost',
-  'sidecar_crashed_mid_transition',
-  'review_incomplete',
-  'worker_preset_missing',
-  'worker_disabled',
-  'driver_unavailable',
-  'capability_unsupported',
-  'driver_param_unsupported',
-  'agy_snapshot_model_missing',
-  'workspace_busy',
-  'workspace_unavailable',
-  'worktree_manager_missing',
-  'worktree_not_found',
-  'session_key_busy',
-  'memory_key_busy',
-  'hermes_memory_key_failed',
-  'unresolved_runs',
-  'author_missing',
-  'writable_author_missing',
-  'reviewers_missing',
-  'producers_missing',
-  'role_conflict',
-  'member_not_found',
-  'delivery_missing',
-  'no_pending_solicit',
-  'replies_incomplete',
-  'partial_failure',
-  'peer_ask_incomplete',
-  'resume_plan_missing',
-  'single_initial_run_missing',
-  'artifact_freeze_failed',
-  'run_failed',
-  'run_blocked',
-  'run_unknown',
-  'rework_failed',
-  'rework_blocked',
-  'rework_unknown',
-  'implement_failed',
-  'implement_blocked',
-  'implement_unknown',
-]);
 
 export const AUX_PANE_RESULT_SCHEMA = z.object({ isError: z.boolean().optional() }).passthrough();
 
@@ -443,16 +379,6 @@ export function resolveCaseExitClass(record, fallbackRecord = null) {
   if (allowFallback && hasStructuredCaseExit(fallbackRecord)) {
     return fallbackRecord.exit.class;
   }
-  const rawReason = normalizeNonEmptyString(record?.exit?.reason) ||
-    normalizeNonEmptyString(record?.reason) ||
-    (allowFallback ? (normalizeNonEmptyString(fallbackRecord?.exit?.reason) || normalizeNonEmptyString(fallbackRecord?.reason)) : null);
-  if (!rawReason) return 'needs_ruling';
-  if (rawReason === 'review_completed' || rawReason === 'rework_completed') {
-    return 'needs_ruling';
-  }
-  if (LEGACY_CONVERGED_WAITING_REASONS.has(rawReason)) return 'converged';
-  if (LEGACY_INTERRUPTED_WAITING_REASONS.has(rawReason)) return 'interrupted';
-  if (LEGACY_FAULT_WAITING_REASONS.has(rawReason)) return 'fault';
   return 'needs_ruling';
 }
 
@@ -525,11 +451,8 @@ export function formatSuggestedActionLabel(action) {
   return SUGGESTED_ACTION_LABELS[action] ?? action;
 }
 
-export function isCaseSettledWaitingReason(reason, exit = null) {
-  if (exit && isExitClass(exit.class)) {
-    return exit.class === 'converged';
-  }
-  return typeof reason === 'string' && LEGACY_CONVERGED_WAITING_REASONS.has(reason.trim());
+export function isCaseSettledWaitingReason(_reason, exit = null) {
+  return Boolean(exit && isExitClass(exit.class) && exit.class === 'converged');
 }
 
 export function formatCaseReasonLabel(reason) {

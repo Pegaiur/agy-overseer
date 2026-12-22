@@ -128,6 +128,7 @@ export function openCaseStore({
     commitRunSettlementAndAdvance: casesDomain.commitRunSettlementAndAdvance,
     transitionCaseWaiting: casesDomain.transitionCaseWaiting,
     publishBroadcast: casesDomain.publishBroadcast,
+    publishBroadcastAndReserve: casesDomain.publishBroadcastAndReserve,
     recover: casesDomain.recover,
     getCase: casesDomain.getCase,
     getRun: casesDomain.getRun,

@@ -427,6 +427,43 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
     return out;
   }
 
+  function loadLegacyBroadcastRepliesByCase(rows, exitControlMap) {
+    const out = new Map();
+    const solicitIdToCaseIds = new Map();
+    for (const row of rows) {
+      if (row.state === 'running') continue;
+      if (exitControlMap.get(row.id)) continue;
+      if (row.reason !== 'review_completed') continue;
+      const qId = row.current_q;
+      if (!Number.isSafeInteger(qId) || qId < 1) continue;
+      let list = solicitIdToCaseIds.get(qId);
+      if (!list) {
+        list = [];
+        solicitIdToCaseIds.set(qId, list);
+      }
+      list.push(row.id);
+    }
+    const solicitIds = [...solicitIdToCaseIds.keys()];
+    for (let i = 0; i < solicitIds.length; i += ACTIVE_COUNT_CHUNK_SIZE) {
+      const chunk = solicitIds.slice(i, i + ACTIVE_COUNT_CHUNK_SIZE);
+      const placeholders = Array(chunk.length).fill('?').join(',');
+      const sql = `SELECT case_id, ref_post_id, payload_json
+                   FROM posts
+                   WHERE kind = 'broadcast'
+                     AND ref_post_id IN (${placeholders})`;
+      const bcRows = getCachedQueryStmt(sql).all(...chunk);
+      for (const bcRow of bcRows) {
+        const owners = solicitIdToCaseIds.get(bcRow.ref_post_id);
+        if (!owners || !owners.includes(bcRow.case_id)) continue;
+        const payload = parseStoredJson(bcRow.payload_json, 'posts.payload_json');
+        if (Array.isArray(payload?.replies)) {
+          out.set(bcRow.case_id, payload.replies);
+        }
+      }
+    }
+    return out;
+  }
+
   function buildCaseExitEnvelope({
     summary,
     exitControlRow = null,
@@ -484,13 +521,8 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
     const exitControlRow = summary.state === 'running'
       ? null
       : stmtLatestExitControlByCaseAndSegment.get(caseId, summary.segment) ?? null;
-    let broadcastReplies = null;
-    if (summary.state !== 'running' && !exitControlRow && summary.reason === 'review_completed' && summary.currentQ) {
-      const bc = postsDomain.methods.getGatherBroadcastForSolicit(summary.currentQ);
-      if (Array.isArray(bc?.payload?.replies)) {
-        broadcastReplies = bc.payload.replies;
-      }
-    }
+    const exitControlMap = exitControlRow ? new Map([[caseId, exitControlRow]]) : new Map();
+    const broadcastReplies = loadLegacyBroadcastRepliesByCase([row], exitControlMap).get(caseId) ?? null;
     const exit = buildCaseExitEnvelope({
       summary,
       exitControlRow,
@@ -563,6 +595,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
   }
 
   function hydrateCasePage(pageRows, { viewer, visCtxMap, exitControlMap }) {
+    const legacyRepliesMap = loadLegacyBroadcastRepliesByCase(pageRows, exitControlMap);
     return pageRows.map((row) => {
       const summary = hydrateCaseSummary(row, { viewer });
       const vis = visCtxMap.get(row.id);
@@ -573,6 +606,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
         unresolvedRunIds: vis.unresolvedRunIds,
         blindCtx: vis.blindCtx,
         blockingBlind: vis.blockingBlind,
+        broadcastReplies: legacyRepliesMap.get(row.id) ?? null,
       });
       return {
         ...summary,
@@ -703,6 +737,7 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
       getCaseImpl,
       readArtifactImpl,
       buildCaseExitEnvelope,
+      loadLegacyBroadcastRepliesByCase,
       getLatestExitControlRow: (caseId, segment) => stmtLatestExitControlByCaseAndSegment.get(caseId, segment) ?? null,
     },
 

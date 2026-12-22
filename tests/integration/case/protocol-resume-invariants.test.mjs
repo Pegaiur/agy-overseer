@@ -55,7 +55,6 @@ test('1. 自动推进路径拦截未释放 unknown（inline 子 Run 落 unknown 
     drivers: [
       createFakeDriver({
         id: 'agy-acp',
-        capabilities: { stop: 'protocol', inlinePeer: true },
         onStart: async (spec, ctx, { finish }) => {
           await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
           if (spec.memberId === 'r1' && spec.input?.inline === true) {

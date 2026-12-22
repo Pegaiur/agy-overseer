@@ -4,7 +4,13 @@
 import crypto from 'node:crypto';
 import { buildCanonicalIntentForIdempotency } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isActiveRunStatus, isEquivalentSessionKey, isTerminalRunStatus } from '../shared/primitives.mjs';
+import {
+  isActiveRunStatus,
+  isEquivalentSessionKey,
+  isProtocolStage,
+  isTerminalRunStatus,
+  redactSensitiveText,
+} from '../shared/primitives.mjs';
 import { compileCasePlan, createExitFact, normalizeTurnContext } from '../shared/protocol.mjs';
 import { createCaseAdvancer } from './case-advance.mjs';
 import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
@@ -814,6 +820,108 @@ export function createCaseEngine({
             enqueueRunLifecycle,
           }),
       )
+      .catch((err) => {
+        const sanitizeLogToken = (raw, fallback) =>
+          redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 64) || fallback;
+        const sanitizeLogMessage = (raw) =>
+          redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').slice(0, 200);
+        const errCode = sanitizeLogToken(err?.code || 'settlement_error', 'settlement_error');
+        const errReason = sanitizeLogToken(err?.details?.reason || errCode, errCode);
+        const errMsg = sanitizeLogMessage(err?.message || err);
+        process.stderr.write(
+          `[case-engine] error stage=settle runId=${String(run.id)} code=${errCode} reason=${errReason} err=${errMsg}\n`,
+        );
+        let finalStatus = 'unknown';
+        let endedAt = clock();
+        let runSignalEmitted = false;
+        try {
+          const existingRun = store.getRun(run.id, { viewer: 'internal_gather' });
+          if (!existingRun) return;
+          // 旧实例回调不得篡改已归属新实例的 Run 状态或伪造终止信号
+          if (existingRun.instanceId !== activeInstanceId) return;
+
+          finalStatus = existingRun.status;
+          endedAt = existingRun.endedAt ?? endedAt;
+          if (!isTerminalRunStatus(existingRun.status)) {
+            const fallback = store.settleRun({
+              runId: run.id,
+              instanceId: activeInstanceId,
+              status: 'unknown',
+              reason: 'settlement_error',
+              activityText: `结算异常：${errMsg}`,
+              releaseWrite: false,
+              releaseSession: false,
+              refundBudget: false,
+            });
+            finalStatus = fallback?.run?.status || 'unknown';
+            endedAt = fallback?.run?.endedAt ?? endedAt;
+          }
+          peerCoordinator.revokeToken(run.id);
+
+          const isInlineChildRun = (r) => {
+            if (r?.input?.inline === true) return true;
+            if (r?.triggerPostId == null) return false;
+            const rTrig = store.posts.getPostById(r.triggerPostId, { viewer: 'internal_gather' });
+            return Boolean(rTrig?.kind === 'ask' && rTrig.payload?.inline === true);
+          };
+          const isInlineChild = isInlineChildRun(existingRun);
+          let latestCase = null;
+          if (!isInlineChild) {
+            latestCase = store.getCase(run.caseId, { viewer: 'internal_gather' });
+            if (latestCase && latestCase.state === 'running' && latestCase.segment === existingRun.segment) {
+              // 轮内 ask_peer 子 Run 按契约仅归档不推进 Case，不得阻挡当前段收口
+              const hasOtherActive = (latestCase.runs || []).some(
+                (r) => r.id !== run.id && isActiveRunStatus(r.status) && !isInlineChildRun(r),
+              );
+              if (!hasOtherActive) {
+                const rawStage = existingRun.input?.turnContext?.stage;
+                const stage = isProtocolStage(rawStage)
+                  ? rawStage
+                  : (latestCase.template === 'single'
+                      ? 'single'
+                      : (latestCase.template === 'consult'
+                          ? 'consult'
+                          : (latestCase.template === 'salon'
+                              ? 'salon_turn'
+                              : (existingRun.access === 'write' ? 'implement' : 'review'))));
+                const rawCycle = existingRun.input?.turnContext?.cycle;
+                const waited = transitionCaseWaiting(latestCase, 'settlement_error', {
+                  expectedSegment: existingRun.segment,
+                  exitFact: createExitFact({
+                    class: 'fault',
+                    reason: 'settlement_error',
+                    anchor: {
+                      stage,
+                      ...(Number.isSafeInteger(rawCycle) && rawCycle >= 0 ? { cycle: rawCycle } : {}),
+                      sourceRunId: run.id,
+                    },
+                  }),
+                  sourceRunId: run.id,
+                });
+                latestCase = waited ?? store.getCase(run.caseId, { viewer: 'internal_gather' });
+              }
+            }
+          }
+
+          settlement.emitSignalSafe(run.id, finalStatus, endedAt);
+          runSignalEmitted = true;
+          if (latestCase) {
+            if (latestCase.state === 'waiting') {
+              settlement.emitSignalSafe(`${latestCase.id}.s${latestCase.segment}`, 'awaiting_human', endedAt);
+            } else if (latestCase.state === 'closed') {
+              settlement.emitSignalSafe(`${latestCase.id}.s${latestCase.segment}`, 'completed', endedAt);
+            }
+          }
+        } catch (fallbackErr) {
+          const fbMsg = sanitizeLogMessage(fallbackErr?.message || fallbackErr);
+          process.stderr.write(
+            `[case-engine] error stage=settle_fallback runId=${String(run.id)} err=${fbMsg}\n`,
+          );
+          if (!runSignalEmitted && !(fallbackErr instanceof ContractError && fallbackErr.code === ERROR_CODES.STALE_CONTROL)) {
+            settlement.emitSignalSafe(run.id, finalStatus, endedAt);
+          }
+        }
+      })
       .finally(async () => {
         deadlineByRunId.delete(run.id);
         unregisterParentChildRelation(run.id);

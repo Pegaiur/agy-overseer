@@ -285,7 +285,7 @@ test('P2 多成员原子建案：initialRuns 将盲审键置 null 不得绕过�
       ],
     }),
     ERROR_CODES.BUSY,
-    'memory_key_busy',
+    { reason: 'memory_key_busy' },
   );
 
   throwsContractError(
@@ -310,7 +310,7 @@ test('P2 多成员原子建案：initialRuns 将盲审键置 null 不得绕过�
       ],
     }),
     ERROR_CODES.BUSY,
-    'session_key_busy',
+    { reason: 'session_key_busy' },
   );
 
   assert.equal(env.store.listCases({}).cases.length, 1);
@@ -543,4 +543,131 @@ test('P2 单真相源：cases.reason 始终同步 ExitFact.reason（transitionCa
   assert.equal(advFail.savepointRolledBack, true);
   assert.equal(advFail.case.reason, 'custom_reserve_reason');
   assert.equal(advFail.case.exit.reason, 'custom_reserve_reason');
+});
+
+test('P1-4 列表/详情/控制统一旧 review_completed 投影，并复用 shared 退出分类单真相源', (t) => {
+  const env = createStoreFixture(t, { instanceId: 'inst-exit-sync' });
+  const c = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-es-1',
+      template: 'review_loop',
+      maxRuns: 6,
+      projectPath: env.projRoot,
+      brief: '旧全员 approve 一致性回归',
+      members: [
+        { id: 'author', role: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const caseId = c.receipt.caseId;
+  const qReview = env.store.posts.appendSolicit({
+    caseId,
+    segment: 1,
+    toMembers: ['r1'],
+    payload: { independentReview: true, phase: 'review' },
+  });
+  const bc = env.store.publishBroadcast({
+    caseId,
+    segment: 1,
+    refPostId: qReview.id,
+    toMembers: ['author'],
+    payload: {
+      kind: 'gather',
+      solicitPostId: qReview.id,
+      independentReview: true,
+      replies: [{ fromMember: 'r1', payload: { action: { action: 'complete', outcome: 'approve' } } }],
+    },
+  });
+  assert.ok(bc.post?.id);
+
+  // 模拟无 exit control post 的历史行：state=waiting, reason=review_completed, current_q=qReview.id
+  env.openAuxDb().prepare('UPDATE cases SET state = ?, reason = ?, current_q = ? WHERE id = ?')
+    .run('waiting', 'review_completed', qReview.id, caseId);
+
+  const detail = env.store.getCase(caseId);
+  const listed = env.store.listCases({}).cases.find((item) => item.id === caseId);
+  const boardItem = env.store.listBoard({}).cases.find((item) => item.id === caseId);
+
+  assert.equal(detail.exit.class, 'converged');
+  assert.equal(detail.exit.reason, 'review_approved');
+  assert.equal(listed.exit.class, 'converged');
+  assert.equal(listed.exit.reason, 'review_approved');
+  assert.equal(boardItem.exit.class, 'converged');
+  assert.equal(boardItem.exit.reason, 'review_approved');
+
+  throwsContractError(
+    () => env.store.controlCase({
+      input: { action: 'resume', requestId: 'rq-es-resume', caseId, expectedRevision: detail.revision },
+    }),
+    ERROR_CODES.INVALID_INPUT,
+    (err) => err.details?.reason === 'ruling_direction_required' && err.details?.exitReason === 'review_approved',
+  );
+
+  // 复用 shared 单真相源：consult_gathered / salon_converged -> converged；published -> needs_ruling
+  const cConsult = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-es-cons',
+      template: 'consult',
+      projectPath: env.projRoot,
+      brief: 'consult 退出类别',
+      members: [{ id: 'e1', profile: 'worker', purpose: 'research', access: 'read' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const wCons = env.store.transitionCaseWaiting({
+    caseId: cConsult.receipt.caseId,
+    expectedSegment: 1,
+    reason: 'consult_gathered',
+  });
+  assert.equal(wCons.case.exit.class, 'converged');
+  assert.equal(wCons.case.exit.reason, 'consult_gathered');
+
+  const cSalon = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-es-sal',
+      template: 'salon',
+      projectPath: env.projRoot,
+      brief: 'salon 退出类别',
+      members: [
+        { id: 's1', profile: 'worker', purpose: 'research', access: 'read' },
+        { id: 's2', profile: 'worker', purpose: 'research', access: 'read' },
+      ],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const wSal = env.store.transitionCaseWaiting({
+    caseId: cSalon.receipt.caseId,
+    expectedSegment: 1,
+    reason: 'salon_converged',
+  });
+  assert.equal(wSal.case.exit.class, 'converged');
+  assert.equal(wSal.case.exit.anchor.stage, 'salon_turn');
+
+  const cPub = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-es-pub',
+      template: 'consult',
+      projectPath: env.projRoot,
+      brief: 'published 退出类别',
+      members: [{ id: 'e1', profile: 'worker', purpose: 'research', access: 'read' }],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const wPub = env.store.transitionCaseWaiting({
+    caseId: cPub.receipt.caseId,
+    expectedSegment: 1,
+    reason: 'published',
+  });
+  assert.equal(wPub.case.exit.class, 'needs_ruling');
+  assert.equal(wPub.case.exit.reason, 'published');
 });
