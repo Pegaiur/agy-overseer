@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose an enhancement or driver/UI improvement within AGY Overseer's scope
+description: Propose a new capability or UX/driver improvement within AGY Overseer's scope
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -7,39 +7,39 @@ body:
     attributes:
       value: |
         > **Project Scope & Non-Goals / 项目边界声明**
-        > AGY Overseer focuses on pure concurrency governance and heterogeneous multi-agent collaboration (`Case + Workspace + Run + Post`).
-        > **Out of scope (Non-Goals):** interactive PTY terminals, generic shell/CLI command passthrough, chat UIs, background task scheduling queues/DAGs, automatic `git merge` / `git push`, or duplicating host harness permissions/approvals.
+        > AGY Overseer focuses on concurrency-safe multi-agent collaboration inside Antigravity Desktop.
+        > **Out of scope**: interactive PTY terminals, generic shell/CLI command passthrough, chat UIs, background task scheduling queues/DAGs, automatic `git merge` / `git push`, or duplicating host harness permissions/approvals.
         >
         > Never paste API keys, `auth.json`, tokens, or private local paths in issues.
 
   - type: textarea
     id: problem
     attributes:
-      label: Problem or Workflow Need
-      description: Describe the real collaboration or concurrency pain point this request addresses.
+      label: What problem or workflow friction are you running into?
+      description: Describe the real collaboration task or pain point you want to solve.
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed Solution
-      description: Describe the behavior, configuration, or UI improvement you would like to see.
+      label: What would you like to see instead?
+      description: Describe the desired behavior, configuration option, or board UX improvement.
     validations:
       required: true
 
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives & Trade-offs
-      description: Any workarounds, existing `workers.json` v2 / `overseer_case` options, or compatibility impacts considered.
+      label: Current Workarounds or Alternatives
+      description: How are you handling this today (if at all), and are there trade-offs we should consider?
 
   - type: checkboxes
     id: checklist
     attributes:
       label: Scope & Safety Confirmation
       options:
-        - label: This proposal respects AGY Overseer's Non-Goals (no PTY, CLI passthrough, chat box, scheduler queue/DAG, auto git merge/push, or duplicate host permission engine).
+        - label: I checked the Project Scope & Non-Goals above and this proposal fits within AGY Overseer's boundaries.
           required: true
         - label: This submission contains no API keys, credentials, or private local paths.
           required: true

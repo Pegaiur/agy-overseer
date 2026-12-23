@@ -28,49 +28,47 @@ export function buildBundledReadme(version = OVERSEER_VERSION) {
   const repo = BUNDLE_METADATA.repository;
   return `# AGY Overseer（Windows · ${tag}）
 
-你正在查看已安装的 Windows 版 **AGY Overseer**。在 Antigravity Desktop 的 Installed 页面核对插件来源与版本，启用后即可在当前对话中直接使用。
+你正在查看已安装的 **AGY Overseer（OVSR）** 插件。启用后即可在 **Antigravity Desktop** 对话中直接指挥 Antigravity、OpenAI Codex 与 Hermes Agent 协同工作。
 
 ## 快速开始
 
-1. **启用插件**：打开 Antigravity Desktop 的 Installed 页面，确认 AGY Overseer 版本为 \`${tag}\` 并启用。
-2. **查看看板**：在对话中输入：*“打开 Overseer 看板并列出当前工作区与 Worker 状态，不要派发任务。”*
+1. **启用插件**：打开 Antigravity Desktop → **Installed** 页面，确认 **AGY Overseer** 版本为 \`${tag}\` 并启用。
+2. **只读自检**：在对话中输入：*“打开 Overseer 看板，列出当前工作区和可用 Worker 状态，不要派发任务。”*
+3. **开始协作**：直接用自然语言说明需求，例如：
+   - *“用 OVSR 实现这个修复，并安排独立盲审复核通过后再收尾。”*
+   - *“用 OVSR 让两个不同模型在互不可见的情况下，分别评估这两种迁移方案的优劣。”*
+   - *“用 OVSR 只读深挖一下这个模块的报错根因，汇总结论和待确认项。”*
 
-> **常用口语示例**：
-> - 重度只读溯源：*“用 OVSR 只读溯源刚才引用的历史会话日志和相关代码，汇总已定结论与未决项。”*
-> - 并发实施：*“用 OVSR 修好超时后误报成功的问题，兼容现有接口。”*
-> - 协作委托与研讨：*“用 OVSR 发起返工盲审闭环或双/多席研讨，只交草稿。”*
+## 运行环境与数据位置
 
-## 支持范围
+- **运行环境**：Windows + Antigravity Desktop + **Node.js >= 22.13.0**（无需另装 npm 依赖）。
+- **数据目录**：\`%USERPROFILE%\\.gemini\\antigravity\\plugin_data\\agy-overseer\`（保存任务记录、产物与自定义 \`workers.json\`）。
+- **临时工作树目录**：\`%TEMP%\\agy-overseer-worktrees\`（与数据目录物理分离，**不包含**在数据目录备份内；有价值的工作现场请单独留存）。
 
-- **平台**：Windows（非 Windows 平台尚未实机验证）
-- **运行时**：外置 Node.js >= 22.13.0（内置免标志 \`node:sqlite\`）、Antigravity Desktop
-- **运行期依赖**：服务端零 \`node_modules\`，入口为 \`esbuild\` 自包含 ESM，看板为单文件 \`dist/board.html\`
-- **数据目录**：由宿主通过 \`PLUGIN_DATA\` / \`--plugin-data\` 注入（存 \`overseer-v4.sqlite\`、Worker 配置与冻结归档 \`runs-v4/\`）
-- **临时工作树目录**：\`%TEMP%\\agy-overseer-worktrees\`（与数据目录物理分离；**不包含**在离线数据备份内，有价值的现场须单独保全）
+## 常见问题排查
 
-## 常见状态与排障
-
-| 现象 | 排查方向 |
+| 现象 | 排查方式 |
 |---|---|
-| MCP 零工具 | 确认运行在 Antigravity Desktop 中，且未在 Worker 子代理内递归调用 |
-| Sidecar 离线 | Sidecar 按需懒拉起且空闲自动退出，首次发起业务 MCP 调用时将自动启动；若调用后仍离线，请检查数据目录 \`sidecar-ipc.json\` 状态 |
-| 派发 / 委托冲突 | 同检出活跃写冲突会返回 \`BUSY\`；新建 \`worktree\` 须经用户明确确认 |
-| GPT / Hermes 不可用 | 缺 Codex 仍可按纯 AGY 模式运行；缺 Hermes CLI 时诚实披露 \`available: false / executable_not_found\`（Windows 实机与全链路已验证，默认继承用户 Hermes home 并做会话级隔离） |
-| 遗留未核实占用 | \`unknown\` 状态保留原写占位与会话/记忆占位；确认停稳后通过 \`release\` 按原 \`runId\` 显式清除 |
+| 找不到 OVSR 工具 | 确认在 Antigravity Desktop 主会话中使用，且插件已在 Installed 页面启用（Worker 子代理内部禁止递归调用）。 |
+| 看板提示后台离线或启动较慢 | 后台服务按需自动拉起、空闲自动退出，首次发起调用时会自动启动；若持续失败，请执行 \`node -v\` 确认版本不低于 \`22.13.0\` 并重启 Desktop。 |
+| 派发提示忙碌（\`BUSY\`） | 同一工作区已有活跃写任务时会自动防冲突拦截；等待其完成，或经你明确确认后新建 \`worktree\` 隔离执行。 |
+| Codex / Hermes 显示不可用 | 未装 Codex 时可纯 AGY 运行；安装 \`hermes\` CLI 后需在 \`workers.json\` 添加预设或改绑槽位方可使用，缺 CLI 时会诚实提示不可用。 |
+| 看板无法一键跳转 Codex 会话 | 普通单任务与非盲会诊默认使用临时会话，不会落入 Codex 列表；仅持久会话支持一键跳转与续聊。 |
+| 出现 \`unknown\` 遗留占用 | 进程停稳状态尚未核实时会保留占位防误写；确认目标进程已退出后，通过显式 \`release\` 清除占位。 |
 
-## Worker 配置
+## 自定义 Worker 与优先级
 
-- 通过编辑 \`PLUGIN_DATA/workers.json\`（\`schemaVersion: 2\`）可按需为内置 4 槽位覆写 \`adapter\`（\`agy-acp\` / \`codex-gpt\` / \`hermes-acp\`）、增删 \`custom-*\` 预设并设置顶层 \`driverPriority\`（仅影响目录排序与不可用报错 \`alternatives\` 推荐，严禁自动降级换档）。
-- Sidecar 对 \`workers.json\` 严格只读并按需热加载；完整字段、示例与 \`workerWarnings\` 排障见随包手册 \`skills/overseer/workers-config.md\`。
+- 编辑数据目录下的 \`workers.json\`（\`schemaVersion: 2\`）可新增 Hermes 预设、调整内置槽位模型/驱动，或配置 \`driverPriority\`（仅影响目录展示与备选推荐顺序，绝不暗中降档或切换驱动），保存即热生效，**无需重启应用**。
+- 详细示例、字段说明与告警排障见随包手册：[workers-config.md](./skills/overseer/workers-config.md)。
 
 ## 升级与卸载
 
-- **升级**：先收尾活跃任务与未决委托，停用插件并按需备份数据目录（含匹配 SQLite WAL/SHM，排除 \`sidecar-ipc.json\` 与 \`.config-write.lock\`；**不含**临时工作树），再以新包整体替换插件目录。
-- **卸载**：先收尾并停用插件，通过 Desktop Installed 页面或移除插件目录；用户数据默认保留。
+- **升级**：先收尾运行中任务并停用插件，保留数据目录（按需备份时请另行处理临时工作树），删除旧插件目录后解压新版覆盖；完整步骤见同版 [INSTALL.md](${repo}/blob/${tag}/INSTALL.md)。
+- **卸载**：先收尾并停用插件，再移除插件目录；用户数据目录与临时工作树默认保留。
 
 ## 公开文档与许可
 
-- 同版安装说明：[INSTALL.md](${repo}/blob/${tag}/INSTALL.md)
+- 同版安装与升级说明：[INSTALL.md](${repo}/blob/${tag}/INSTALL.md)
 - 仓库主页：[${repo}](${repo})
 - 开源许可：MIT License（详见同目录 \`LICENSE\` 与 \`NOTICE\`）
 

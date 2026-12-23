@@ -2,7 +2,7 @@
 
 > **非公开宿主端点边界说明**：下文提及的 `exa.language_server_pb.LanguageServerService/{RefreshMcpServers,GetAllPlugins}` 与 `x-codeium-csrf-token` 仅属仓内维护脚本（`scripts/live.mjs`、`scripts/lib/ls-and-mcp.mjs`）调用的**非公开本地宿主端点**，**发行包（`dist/agy-overseer/`）运行期零依赖**，且接口语义可能随 Antigravity Desktop 升级而变化。
 
-> **基线与契约声明**：本文已按 **`v4.2.0`**（`Case + Workspace + Run + Post` 四表三态、`overseer-v4.sqlite` `SCHEMA_VERSION = 5`、`IPC_MAJOR = 4`、11 文件纯静态单层包）刷新；现行工程实现契约以 [docs/impl-contract.md](./impl-contract.md) 为准。本文严格区分「已实机验证」与「尚未实机验证」边界，不以手册推断替代实机观测。
+> **历史证据采集基线声明**：本文实机观测记录以 **`v4.2.0`**（`Case + Workspace + Run + Post` 四表三态、`overseer-v4.sqlite` `SCHEMA_VERSION = 5`、`IPC_MAJOR = 4`、11 文件纯静态单层包）为证据采集基线（后续 v4.3+ 新增的 AGY 跨进程 `session/resume` 实测已同步补录，其余现行工程契约以 [docs/impl-contract.md](./impl-contract.md) 为准）。本文严格区分「已实机验证」与「尚未实机验证」边界，不以手册推断替代实机观测。
 
 ---
 
@@ -14,7 +14,7 @@
 - **维护脚本用热重载 RPC（发行包零依赖）**：仓内维护脚本调用 `POST http://$ANTIGRAVITY_LS_ADDRESS/exa.language_server_pb.LanguageServerService/RefreshMcpServers`（请求体 `{"serverName":"<plugin>_<server>"}`）与 `GetAllPlugins`，携带 `x-codeium-csrf-token`，用于开发期刷新单个 MCP Server 与核验已加载插件；发行包运行期不依赖这些端点。
 - **默认禁用触发条件（单入口静态包关键结论）**：
   - 若 `plugin.json` 声明 `"disabled": true`、MCP 含 secret/template `variables`、或存在带额外参数/权限声明的 **`sidecars/<id>/sidecar.json`**，插件在启动后可能默认处于禁用态并要求用户手动启用。
-  - **现行方案（v4.2.0，11 文件静态包）**：已彻底移除 `plugin/sidecars/daemon/` 与 `disabled` 字段，交付纯 JS/HTML 单入口 11 文件静态包（含 `skills/overseer/workers-config.md`；`mcp_config.json` 仅指向 `runtime/run-mcp.mjs`），由 MCP 按需单飞懒拉起 `runtime/run-sidecar.mjs`。
+  - **静态包方案（自 v4.2.0 起，11 文件静态包）**：已彻底移除 `plugin/sidecars/daemon/` 与 `disabled` 字段，交付纯 JS/HTML 单入口 11 文件静态包（含 `skills/overseer/workers-config.md`；`mcp_config.json` 仅指向 `runtime/run-mcp.mjs`），由 MCP 按需单飞懒拉起 `runtime/run-sidecar.mjs`。
 - **代理定义结论**：已撤除插件内自定义 `agents/` 与 `subagents/`，日常协调统一回归 **Antigravity Desktop 默认根会话**（`rules/AGENTS.md` 常驻生效，`skills/overseer/SKILL.md` 按需加载）。
 
 ---
@@ -34,7 +34,7 @@
 
 ---
 
-## 3. MCP 后台工具与超时透传（v4.2.0）
+## 3. MCP 后台工具与超时透传（v4.2.0 证据基线）
 
 - **已实机验证**：
   - `plugin/mcp_config.json` Server 顶层 `timeoutSeconds: 660` 实测原生透传（突破默认 180s）；
@@ -44,14 +44,14 @@
 
 ---
 
-## 4. v4.2.0 实机验证状态矩阵（诚实区分）
+## 4. 实机验证状态矩阵（v4.2.0 证据基线 + 增量实测）
 
 | 核验项 | 状态 | 结论 / 边界说明 |
 |---|---|---|
 | **Gate 1：无头执行与进程树停稳** | **Windows 已实机验证 + 自动化覆盖** | `agy acp` 精确选模、`thought_level`、多模态图片与 `session/cancel` 已在 Windows 实机验证（本文不保留本机指纹或历史调试报告引用）；省略策略透传、纯 Node + `taskkill /T /F` 8s 四阶段停稳与 `end_turn` 锁存已由单元/集成测试与实机闭环覆盖。 |
 | **Gate 2：Desktop `_meta` 与 `roots/list`** | **Windows 已实机运行** | MCP Server 实现双向 JSON-RPC `roots/list`（500ms 超时、单根回退、`roots/list_changed` 失效、未知 `_meta` 静默忽略），已随 v4.0–v4.2.0 在 Windows Desktop 实机运行；仍不猜测读取 `_meta` 未知字段。 |
 | **Gate 3：刷新 MCP 时 `detached` Sidecar 保活** | **Windows 已实机验证** | 已移除 `sidecars/daemon/` 改为 MCP 按需单飞懒拉起 `detached` Sidecar；`scripts/live.mjs reload-dev` 刷新 MCP 与空闲 5 分钟自动退出已在 Windows Desktop v4.0–v4.2.0 实机运行验收。 |
-| **Gate 4：跨代接管与同代整目录替换** | **跨代自动化已测；同代 Windows 已实机验证** | `ipcMajor: 4` 对旧代 v3（`ipcMajor: 3`）的免 Bearer 探测、`awaitingSalons` 忙态/缺失保守 `BUSY` 门禁及空闲 202 接管已在 `tests/unit/mcp-server.test.mjs` 验证；对旧代 v2.6（`v: 1`）的忙态 `BUSY` 门禁、迟放锁有界接管与复活保护已在 `tests/integration/sidecar-lifecycle.test.mjs` 验证；v4.0 独立切库与 v4.1 → v4.2 整目录替换已在 Windows 实机运行确认。 |
+| **Gate 4：跨代接管与同代整目录替换** | **跨代自动化已测；同代 Windows 已实机验证** | `ipcMajor: 4` 对旧代 v3（`ipcMajor: 3`）的免 Bearer 探测、`awaitingSalons` 忙态/缺失保守 `BUSY` 门禁及空闲 202 接管已在 `tests/integration/ipc/mcp-ipc.test.mjs` 验证；对旧代 v2.6（`v: 1`）的忙态 `BUSY` 门禁、迟放锁有界接管与复活保护已在 `tests/integration/ipc/client-rotation.test.mjs` 验证；v4.0 独立切库与 v4.1 → v4.2 整目录替换已在 Windows 实机运行确认。 |
 | **Hermes ACP Worker（`hermes-acp`）** | **Windows 已实机与全链路验证** | 默认继承用户 Hermes home 并注入 `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` 会话级隔离与逻辑 `memoryKey` 互斥（仅显式传 `hermesHome` 时覆写 `HERMES_HOME`）；完成唯一 `provider:model` 后缀匹配、写 `workspace_session` / 只读 `ask` 审批对齐、轮内 `peer-mcp` 与 `Hermes ↔ AGY ↔ Codex` 三驱动互操作。 |
 | **ACP 轮内单工具 `peer-mcp`** | **Windows 已实机验证** | `agy-acp` 与 `hermes-acp` 经 `runtime/run-mcp.mjs --mode=peer` 暴露单工具 `ask_peer` 已在 Windows 实机闭环；`codex-gpt` 按声明静默回落回合末 `ovsr-action`。 |
 | **AGY ACP 跨进程 `session/resume` 与 Wire `usage`** | **Windows 已实机验证（`Antigravity ACP Server v1.6.1`）** | 同 `--gemini-dir` 跨子进程 `session/new → session/close → session/resume` 可真实恢复历史并命中 90%+ 首步前缀缓存（`session/resume` 会复位 `model`/`mode` 默认值，须保留 `session/set_config_option` 重锁且零缓存惩罚）；`ovsr-peer` 跨进程参数轮换、`[] → [ovsr-peer]` 热增挂与撤挂均已实机通过；`session/prompt` 返回值与 `usage_update` 原生携带本轮增量 `usage`（含 `thoughtTokens`、`cachedReadTokens` 与上下文 `used/size`）；`hermes-acp` 跨进程 `session/resume` 尚未实机验证。 |

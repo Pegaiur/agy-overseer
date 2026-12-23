@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report an unexpected behavior, crash, or packaging issue in AGY Overseer
+description: Report unexpected behavior, a crash, or a packaging issue in AGY Overseer
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -8,13 +8,13 @@ body:
       value: |
         > **Privacy & Secret Safety Warning / 隐私与凭据安全提醒**
         > Never paste API keys, `~/.codex/auth.json`, `ANTIGRAVITY_CSRF_TOKEN`, Bearer tokens, or raw unredacted logs/personal file paths.
-        > When sharing Sidecar diagnostics, run `node scripts/live.mjs sidecar-logs` (automatically redacted with `%USERPROFILE%` folding) and review the output before posting.
+        > *(Source checkout users only)* If sharing Sidecar logs from a cloned repo, you can run `node scripts/live.mjs sidecar-logs` (redacts secrets and folds home paths) and review the output before posting.
 
   - type: textarea
     id: summary
     attributes:
       label: What happened?
-      description: Briefly describe the bug and which workflow was affected (e.g. dispatch, review_loop, blind review, live board, workers.json v2).
+      description: Briefly describe the issue and what you were doing (e.g., single task, blind review loop, roundtable discussion, live board, workers.json setup).
       placeholder: Describe the unexpected behavior...
     validations:
       required: true
@@ -43,7 +43,7 @@ body:
     id: ovsr_version
     attributes:
       label: AGY Overseer Version
-      placeholder: "e.g. 4.2.0"
+      placeholder: "e.g. 4.4.0"
     validations:
       required: true
 
@@ -51,7 +51,7 @@ body:
     id: environment
     attributes:
       label: Environment (OS, Node.js, Antigravity Desktop)
-      description: Note that Windows + Antigravity Desktop is currently the primary verified platform.
+      description: Windows + Antigravity Desktop is currently the primary verified platform.
       placeholder: "e.g. Windows 11, Node v22.14.0, Antigravity Desktop ..."
     validations:
       required: true
@@ -59,18 +59,18 @@ body:
   - type: checkboxes
     id: drivers
     attributes:
-      label: Drivers Involved
+      label: Components Involved
       options:
-        - label: agy-acp
-        - label: codex-gpt
-        - label: hermes-acp
-        - label: Live MCP App Board (dist/board.html)
+        - label: Antigravity (agy-acp)
+        - label: OpenAI Codex (codex-gpt)
+        - label: Hermes Agent (hermes-acp)
+        - label: Live Board (MCP App)
 
   - type: textarea
     id: logs
     attributes:
-      label: Redacted Diagnostic Output / Error Message
-      description: Paste ONLY redacted error snippets or output from `node scripts/live.mjs sidecar-logs`. Remove any private paths or tokens.
+      label: Redacted Error Message / Diagnostic Output
+      description: Paste only redacted error snippets (or redacted output from `node scripts/live.mjs sidecar-logs` if running from a source checkout). Remove any private paths or tokens.
       render: text
 
   - type: checkboxes
