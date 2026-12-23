@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.4.0]
+
+### Added
+- **Default Ephemeral Policy & Cross-Round `thread/resume` for `codex-gpt`**: Automatically runs forced-isolation turns (`review`, blind `consult`, explicit `salon_blind` retries, `ask_reply`) as ephemeral (`ephemeral: true`), defaults `single` and non-blind `consult` (without explicit `threadId` or `ephemeral: false`) to ephemeral with tri-state persistence (`ephemeral: true | false | undefined`), enables lightweight directory-free cross-round `thread/resume` with `expectedLastTurnId` continuity verification and delta context, and strips `threadId` / `codex-thread:*` lock keys across board summaries and detail drawers for ephemeral runs while preserving explicit persistent runs.
+- **Modular Protocol & Orchestration Decomposition**: Extracted `src/shared/protocol-resume.mjs` as the acyclic single source of truth for resume planning, `src/sidecar/case-prompt.mjs` and `src/sidecar/peer-inline.mjs` for prompt assembly and inline peer handling, `src/ctl/bundle-manifest.mjs` for shared static-bundle path guards, and `scripts/lib/sidecar-logs.mjs` for reusable sanitized sidecar log inspection.
+
+### Changed
+- **Unified `source-context` Assembly & Board v4 Contract**: Consolidated neutral context assembly across drivers, aligned MCP App board v4 nested `result` projections with strict blind-review zeroing, and surfaced `caseEngine.getRuntimeCounts()` with global 3-table leak checks in test harnesses.
+- **Git Process-Tree Termination & Cancellation Hygiene**: Converged `src/adapters/worktrees.mjs#spawnGitCore` onto `src/platform/process-tree.mjs#spawnManagedProcess` two-stage stop (graceful kill before `taskkill /T /F` escalation) and wired `AbortSignal` / cancellation cleanup cleanly across `ctl`, `mcp`, `sidecar`, and `adapters`.
+- **Domain-Organized Protocol Integration Suite**: Reorganized 7 overgrown protocol integration test files (715–799 lines) into focused 269–608 line domain modules under `tests/integration/case/`, deduplicating worker-registry setup onto `tests/support/case-protocol.mjs#makeMutableWorkersState` and polling onto `tests/support/env.mjs#waitFor`.
+
+### Fixed
+- **Blind-Review Recovery Tri-State & `consult` Switching**: Separated current solicit blindness (`currentSolicitBlind`) from publication status (`currentSolicitPublished`), enforcing fail-closed `STALE_CONTROL(blind_review_pending)` on `in_flight`, preserving `ready_to_publish` broadcast passthrough, reopening isolated blind reviews directly on `failed_incomplete`, preventing custom `pause` reasons (`ask_human`, `no_gather_broadcast`) from masking blind recovery, and aligning `ask_human` routing and `exit.suggestedActions` when a `consult` switches between open and blind rounds.
+- **Non-Blind `consult` `ask_reply` Failure Symmetry & `returnHold` Integrity**: Unified sibling-timing failure settlement through the origin `consult` solicit (supporting dual broadcasts in one settlement transaction, SAVEPOINT rollback recovery, and clearing stale `peerActionFailure` on hold reuse) and restricted read-only `retry` target auto-binding to single-seat faults / `ask_reply` so `pause` never skips another seat's pending `returnHold`.
+- **Sequential `salon` Continuity & `maxRounds` Enforcement**: Unified post-blind round calculation (`computeNextSalonRoundAfterBlind`), anchored post-blind cursor resets on ledger broadcast facts (`pendingBlindBroadcastPostId`) even across subsequent `pause` controls, replaced the 4-reason retry whitelist with O(1) reply-fact `turnSettled` checks, and prevented late `ask_reply` completions/failures or intervening failed blind reviews from reversing already-advanced seats after old-segment hold refunds.
+- **Atomic Run Binding, Early-Exit Cleanup & `imagePaths` Propagation**: Persisted run bindings and `imagePaths` in a single transaction, fixed early-exit 3-table cleanup, peer lock keys, AGY orphan directory cleanup, wire final-step accounting, double driver probing, and Windows fake-process stdin timer races in tests.
+
 ## [4.3.0]
 
 ### Added
@@ -77,7 +94,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.3.0...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.4.0...HEAD
+[4.4.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.0
 [4.3.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.3.0
 [4.2.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.2.0
 [4.1.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.1.0

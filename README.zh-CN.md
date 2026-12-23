@@ -107,7 +107,7 @@ sequenceDiagram
 
 ### 第 2 步：校验 SHA-256 并解压
 
-在 PowerShell 中执行（将 `<version>` 替换为实际下载的版本号，例如 `4.3.0`）：
+在 PowerShell 中执行（将 `<version>` 替换为实际下载的版本号，例如 `4.4.0`）：
 
 ```powershell
 # 1. 校验压缩包 SHA-256 与 .sha256 文件一致

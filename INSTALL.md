@@ -1,10 +1,10 @@
 # AGY Overseer 安装与升级指南
 
-本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v4.3** 的下载校验、首次安装、同代与跨代升级、卸载及常见问题排障。
+本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v4.4** 的下载校验、首次安装、同代与跨代升级、卸载及常见问题排障。
 
 > - 官方仓库：[github.com/Pegaiur/agy-overseer](https://github.com/Pegaiur/agy-overseer)
 > - 发行页面：[GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)
-> - 下方 `<version>` 代表当前发行包版本号（如 `4.3.0`）。
+> - 下方 `<version>` 代表当前发行包版本号（如 `4.4.0`）。
 
 ## 1. 发行包构成与环境前提
 
@@ -53,10 +53,10 @@ agy-overseer/
 ## 2. 首次安装
 
 1. 前往 [GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)，下载 `agy-overseer-v<version>-win-local.zip` 与同名 `.sha256` 到同一目录（例如 `Downloads`）。
-2. 打开 PowerShell，校验 SHA-256 并将压缩包解压到**父目录** `%USERPROFILE%\.gemini\config\plugins\`（把下面 `4.3.0` 替换为你实际下载的版本号）：
+2. 打开 PowerShell，校验 SHA-256 并将压缩包解压到**父目录** `%USERPROFILE%\.gemini\config\plugins\`（把下面 `4.4.0` 替换为你实际下载的版本号）：
 
 ```powershell
-$version = '4.3.0'
+$version = '4.4.0'
 $zip = Join-Path $HOME "Downloads\agy-overseer-v$version-win-local.zip"
 $sum = "$zip.sha256"
 

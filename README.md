@@ -107,7 +107,7 @@ Go to the [Latest Release](https://github.com/Pegaiur/agy-overseer/releases/late
 
 ### Step 2: Verify SHA-256 and Extract
 
-Run in PowerShell (replace `<version>` with the downloaded version, e.g. `4.3.0`):
+Run in PowerShell (replace `<version>` with the downloaded version, e.g. `4.4.0`):
 
 ```powershell
 # 1. Verify archive integrity against the .sha256 file
