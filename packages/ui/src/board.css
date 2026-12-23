@@ -1,0 +1,64 @@
+/* packages/ui/src/board.css — AGY Overseer 零框架只读看板样式 */
+
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+body {
+  margin: 0;
+  padding: 16px;
+  background: Canvas;
+  color: CanvasText;
+}
+
+.ovsr-board {
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ovsr-board-header {
+  border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  padding-bottom: 8px;
+}
+
+.ovsr-board-title {
+  margin: 0 0 4px;
+  font-size: 1.25rem;
+}
+
+.ovsr-board-meta {
+  margin: 0;
+  font-size: 0.85rem;
+  opacity: 0.78;
+}
+
+.ovsr-run-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ovsr-run-item,
+.ovsr-run-empty {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.ovsr-run-label {
+  font-weight: 600;
+  display: block;
+}
+
+.ovsr-run-summary {
+  margin: 6px 0 0;
+  font-size: 0.9rem;
+  opacity: 0.85;
+}

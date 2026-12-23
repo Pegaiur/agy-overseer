@@ -1,0 +1,7 @@
+{
+  "name": "agy-overseer-next",
+  "displayName": "AGY Overseer (Next)",
+  "version": "0.1.0",
+  "description": "v0.1.0 Multi-agent heterogeneous orchestration plugin for Antigravity Desktop (clean-room next channel).",
+  "mcpConfig": "./mcp_config.json"
+}

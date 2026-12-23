@@ -1,0 +1,16 @@
+{
+  "name": "@ovsr/sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./entry": "./src/entry.ts"
+  },
+  "dependencies": {
+    "@ovsr/protocol": "workspace:*",
+    "@ovsr/platform": "workspace:*",
+    "@ovsr/store": "workspace:*",
+    "@ovsr/drivers": "workspace:*"
+  }
+}

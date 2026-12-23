@@ -28,7 +28,7 @@
 
 | Spec | 覆盖范围 | 何时必读 |
 | :--- | :--- | :--- |
-| _（待 3+1 沙龙定稿重写计划后按域登记）_ | — | — |
+| [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
 
 ## 轻量文档准入（Tier 0 / 1 / 2）
 

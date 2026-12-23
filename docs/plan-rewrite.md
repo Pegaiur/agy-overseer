@@ -84,7 +84,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `@ovsr/protocol` | `packages/protocol` | `.` / `./ui` / `./tools` | 无（**零 `node:*`、零 DOM**） | 身份/版本/错误码、`CasePlan`/`TurnContext`/`ReviewBasis`/`ExitFact`/`ExitEnvelope`、纯状态判定（含 `isEphemeralRun`/`resolveCodexEphemeralPolicy`）、Workers v2 Schema 与能力表、`ovsr-action`、外部边界校验与幂等意图、Wait 预算、`legacy-compat.ts`（≤80L）、纯 `type` Port 接口；`./ui` 为浏览器安全只读白名单（零工具名），`./tools` 为 10 工具 Schema。 |
 | `@ovsr/platform` | `packages/platform` | `.` / `./ipc` / `./doctor` | `@ovsr/protocol` + `node:*` | Windows 路径、`realpathSafe` 唯一出口与黑名单 `buildWorkerEnv`、可执行探测、纯 Node + `taskkill /T /F` 8s 四阶段 `process-tree` 与 `codex-stdio`、Git 只读探测、单一 `RuntimeLayout`、有界 HTTP + 统一 `IpcClient`（合一旧 `ctl`/`mcp` 双实现）、`workers.json` 只读读盘、纯环境/配置/IPC 只读 `doctor`（驱动层探活由外部注入）。**严禁反向依赖 `store`/`drivers`/`sidecar`。** |
-| `@ovsr/store` | `packages/store` | `.` | `@ovsr/protocol`、`@ovsr/platform` + 动态 `await import('node:sqlite')` | 4 表 3 态 `STRICT` Schema、单事务推进 + `SAVEPOINT`、跨端幂等、写锁与 `unknown`/`release`、单一盲审可见性过滤、`recover()`（调用 `@ovsr/protocol` 纯决策函数）。**零 `sidecar`/`drivers` 依赖。** |
+| `@ovsr/store` | `packages/store` | `.` | `@ovsr/protocol`、`@ovsr/platform` + `node:*`（`node:sqlite` 仅动态 `await import`） | 4 表 3 态 `STRICT` Schema、单事务推进 + `SAVEPOINT`、跨端幂等、写锁与 `unknown`/`release`、单一盲审可见性过滤、`recover()`（调用 `@ovsr/protocol` 纯决策函数）。**零 `sidecar`/`drivers` 依赖。** |
 | `@ovsr/drivers` | `packages/drivers` | `.` / `./probe` | `@ovsr/protocol`、`@ovsr/platform` + `node:*` | `driver-registry`、公共 ACP 传输/会话/生命周期、三平级驱动（`agy-acp`/`codex-gpt`/`hermes-acp`）、`worktrees`（原树重挂 + `scope` 裁剪）、唯一生产/测试共享 `source-context`（贯通 `entryPaths` 与 `imagePaths`）、驱动层 ACP 握手探活 `./probe`。 |
 | `@ovsr/sidecar` | `packages/sidecar` | `.` | `@ovsr/protocol`、`@ovsr/platform`、`@ovsr/store`、`@ovsr/drivers` + `node:*` | Case 编排引擎（内部以 `import type` 依赖 Port 接口支持纯内存单测，消除 `fallbackPrepareCaseContext`）、`service`、HTTP IPC 服务端（原子排空 + 5m 空闲退出）、锁、`.done` 信号、Workers 热读；**`src/entry.ts` 纯库零自启，`src/bin.ts` 唯一自启 CLI**。 |
 | `@ovsr/mcp` | `packages/mcp` | `.` | `@ovsr/protocol`（含 `./tools`）、`@ovsr/platform`（含 `./ipc`） + `node:*` | 薄 10 工具 MCP Server、双向 `roots/list`、单工具 `peer-server`、`wait-hub`/`wait-orchestrator`/`wait-budget`；**物理封死 `store`/`drivers`/`sidecar`**；**`src/entry.ts` 纯库零自启，`src/bin.ts` 唯一自启 CLI**。 |
@@ -192,11 +192,11 @@ flowchart TD
 ### 5.2 分波 Checklist 与止损门禁
 
 #### Wave 0 — 7 包骨架、TS 三分层、架构守卫与静态包最小闭环
-- [ ] 建立精确 7 个扁平私有 workspace 包骨架（`protocol`/`platform`/`store`/`drivers`/`sidecar`/`mcp`/`ui`）与仓根静态 `plugin/` 目录
-- [ ] 落地 TS 配置三分层（更新 `tsconfig.base.json` 去掉 `"types": ["node"]` 并禁 `preserveSymlinks`，新增 `packages/protocol/tsconfig.json`、`tsconfig.node.json`、`packages/ui/tsconfig.json`）及 4 档测试脚本
-- [ ] 落地 `tests/architecture` 守卫（包分层 DAG、`test-hygiene` 强排 `tests/live/`、生产与测试单文件硬上限 `≤ 800` 行、相对 `.ts` 后缀校验）
-- [ ] 实现单一身份配置 `PLUGIN_IDENTITY`（支持 `--profile=next` / `release`）、`RuntimeLayout`、最小 `scripts/build.ts`（含 `metafile` + 单次 AST 断言）与 `version.ts`
-- [ ] 随波首落 `docs/specs/runtime-packaging.md`、创建流式笔记 `docs/plan-rewrite-notes.md`，并同步更新 `AGENTS.md` 活体 Spec 索引
+- [x] 建立精确 7 个扁平私有 workspace 包骨架（`protocol`/`platform`/`store`/`drivers`/`sidecar`/`mcp`/`ui`）与仓根静态 `plugin/` 目录
+- [x] 落地 TS 配置三分层（更新 `tsconfig.base.json` 去掉 `"types": ["node"]` 并禁 `preserveSymlinks`，新增 `packages/protocol/tsconfig.json`、`tsconfig.node.json`、`packages/ui/tsconfig.json`）及 4 档测试脚本
+- [x] 落地 `tests/architecture` 守卫（包分层 DAG、`test-hygiene` 强排 `tests/live/`、生产与测试单文件硬上限 `≤ 800` 行、相对 `.ts` 后缀校验）
+- [x] 实现单一身份配置 `PLUGIN_IDENTITY`（支持 `--profile=next` / `release`）、`RuntimeLayout`、最小 `scripts/build.ts`（含 `metafile` + 单次 AST 断言）与 `version.ts`
+- [x] 随波首落 `docs/specs/runtime-packaging.md`、创建流式笔记 `docs/plan-rewrite-notes.md`，并同步更新 `AGENTS.md` 活体 Spec 索引
 - **验收与必打穿接缝**：
   1. Node `>=22.18.0` 通过 `workspace:*` 跨包直跑 `.ts`；
   2. `packages/ui` 独立 `tsc`（零 `@types/node`）通过并产出最小 `dist/board.html`；

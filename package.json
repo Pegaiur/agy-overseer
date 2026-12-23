@@ -15,12 +15,24 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "node --test \"tests/**/*.test.ts\"",
-    "test:spec": "node --test \"tests/architecture/spec-guard.test.ts\""
+    "typecheck": "tsc -p packages/protocol/tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p packages/ui/tsconfig.json --noEmit",
+    "build": "node scripts/build.ts",
+    "version:check": "node scripts/version.ts --check",
+    "test:spec": "node --test \"tests/architecture/spec-guard.test.ts\"",
+    "test:portable": "node --test \"tests/unit/protocol/**/*.test.ts\" \"tests/unit/ui/**/*.test.ts\"",
+    "test": "node --test \"tests/architecture/**/*.test.ts\" \"tests/unit/**/*.test.ts\"",
+    "test:all": "node --test \"tests/architecture/**/*.test.ts\" \"tests/unit/**/*.test.ts\" \"tests/integration/**/*.test.ts\" \"tests/system/**/*.test.ts\""
   },
   "devDependencies": {
+    "@ovsr/drivers": "workspace:*",
+    "@ovsr/mcp": "workspace:*",
+    "@ovsr/platform": "workspace:*",
+    "@ovsr/protocol": "workspace:*",
+    "@ovsr/sidecar": "workspace:*",
+    "@ovsr/store": "workspace:*",
+    "@ovsr/ui": "workspace:*",
     "@types/node": "^22.0.0",
+    "esbuild": "^0.25.12",
     "typescript": "^5.8.0"
   }
 }

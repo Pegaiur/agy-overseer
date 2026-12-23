@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "overseer-next": {
+      "command": "node",
+      "args": ["./runtime/run-mcp.mjs", "--profile=next"]
+    }
+  }
+}

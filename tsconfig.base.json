@@ -4,7 +4,6 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
-    "types": ["node"],
     "strict": true,
     "noEmit": true,
     "erasableSyntaxOnly": true,
@@ -12,6 +11,7 @@
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
+    "preserveSymlinks": false,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   }
