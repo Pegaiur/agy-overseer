@@ -7,9 +7,7 @@ import { isLegacyDescriptor, isV3Descriptor, isV4Descriptor, readHealth } from '
 import { realpathSafe } from '../../../src/platform/fs-security.mjs';
 import { ContractError, ERROR_CODES, IPC_FEATURES, OVERSEER_VERSION } from '../../../src/shared/contract.mjs';
 import { acquireSidecarLock } from '../../../src/sidecar/lock.mjs';
-import { createProjectRegistry } from '../../../src/sidecar/projects.mjs';
 import { createSceneOpener } from '../../../src/sidecar/scene.mjs';
-import { throwsContractError } from '../../support/asserts.mjs';
 import { withTempDir } from '../../support/env.mjs';
 
 test('1. acquireSidecarLock 异步退避争用静默失败、不破坏业务文件，且损坏锁库不被误吞为 busy', async (t) => {
@@ -101,67 +99,6 @@ test('2. acquireSidecarLock 并发争抢仅允许唯一写者胜出，败者 rel
     // 必须在 t.after(removeDirWithRetry) 之前同步释放锁句柄（node:test t.after 为 FIFO）
     for (const w of winners) w.release();
   }
-});
-
-test('3. createProjectRegistry 纯内存映射：查缺、大小写重名、资产越界、前置空格 UNC 与离线目录', (t) => {
-  const tmpDir = withTempDir(t, 'ovsr-proj-reg-');
-  const projRoot = path.join(tmpDir, 'proj-a');
-  fs.mkdirSync(path.join(projRoot, 'fixtures'), { recursive: true });
-  fs.writeFileSync(path.join(projRoot, 'fixtures', 'before.png'), 'png', 'utf8');
-
-  const emptyReg = createProjectRegistry();
-  assert.deepEqual(emptyReg.listIds(), []);
-  throwsContractError(() => emptyReg.resolve('missing'), ERROR_CODES.NOT_FOUND);
-  throwsContractError(
-    () =>
-      createProjectRegistry({
-        initialProjects: [
-          { projectId: 'dup', root: 'W:\\repo\\a' },
-          { projectId: 'DUP', root: 'W:\\repo\\b' },
-        ],
-      }),
-    ERROR_CODES.INVALID_INPUT,
-  );
-
-  const registry = createProjectRegistry({
-    initialProjects: {
-      'proj-a': {
-        projectId: 'proj-a',
-        root: projRoot,
-        desktopProjectId: 'desk-a',
-        assets: { 'img-1': { path: 'fixtures/before.png', mimeType: 'image/png' } },
-      },
-    },
-  });
-  assert.deepEqual(registry.listIds(), ['proj-a']);
-  assert.equal(registry.resolveAsset('proj-a', 'img-1').mimeType, 'image/png');
-  throwsContractError(() => registry.resolve('proj-missing'), ERROR_CODES.NOT_FOUND);
-  throwsContractError(
-    () =>
-      createProjectRegistry({
-        initialProjects: {
-          'proj-bad': {
-            projectId: 'proj-bad',
-            root: projRoot,
-            assets: { bad: { path: '../outside.png', mimeType: 'image/png' } },
-          },
-        },
-      }),
-    ERROR_CODES.INVALID_INPUT,
-  );
-  throwsContractError(
-    () =>
-      createProjectRegistry({
-        initialProjects: { 'proj-unc': { projectId: 'proj-unc', root: '  \\\\server\\share' } },
-      }),
-    ERROR_CODES.INVALID_INPUT,
-  );
-  const offlineReg = createProjectRegistry({
-    initialProjects: {
-      'proj-offline': { projectId: 'proj-offline', root: path.join(tmpDir, 'offline-not-created-yet') },
-    },
-  });
-  assert.deepEqual(offlineReg.listIds(), ['proj-offline']);
 });
 
 test('4. createSceneOpener 原生现场打开、缺失/仅 profile 不回退、junction 兼容与前置空格 UNC 拒绝', async (t) => {

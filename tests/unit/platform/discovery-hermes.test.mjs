@@ -18,7 +18,6 @@ import {
   probeHermesExeSync,
   resolveHermesExe,
   resolveHermesExeSync,
-  resolveHermesMemoryDir,
   resolveHermesMemoryKey,
 } from '../../../src/platform/hermes-exe.mjs';
 import { createHermesProbeCache } from '../../../src/sidecar/workers.mjs';
@@ -415,26 +414,17 @@ test('3. platform/hermes-exe：缺 CLI 诚实返回、HERMES_CLI_PATH/PATH 探�
   const viaPath = resolveHermesExeSync({ env: { PATH: binDir, PATHEXT: '.CMD;.EXE' } });
   assert.equal(viaPath.toLowerCase(), fakeExe.toLowerCase());
 
-  const dataDir = path.join(tmpDir, 'plugin-data');
-  const rRun1 = resolveHermesMemoryDir({ dataDir, memoryScope: 'run', runId: 'r1', ensureDir: true });
-  const rRun2 = resolveHermesMemoryDir({ dataDir, memoryScope: 'run', runId: 'r2' });
-  const rCaseA = resolveHermesMemoryDir({ dataDir, memoryScope: 'case', caseId: 'c1', memberId: 'm1' });
-  const rCaseB = resolveHermesMemoryDir({ dataDir, memoryScope: 'case', caseId: 'c1', memberId: 'm2' });
-  const rProj1 = resolveHermesMemoryDir({ dataDir, memoryScope: 'project', projectKey: 'a/b' });
-  const rProj2 = resolveHermesMemoryDir({ dataDir, memoryScope: 'project', projectKey: 'a_b' });
-  const rWorker = resolveHermesMemoryDir({ dataDir, memoryScope: 'worker', workerId: 'custom-hermes-1' });
-
-  assert.equal(fs.existsSync(rRun1.hermesHome), true);
+  const kRun1 = resolveHermesMemoryKey({ memoryScope: 'run', runId: 'r1' });
+  const kRun2 = resolveHermesMemoryKey({ memoryScope: 'run', runId: 'r2' });
   const kCaseA = resolveHermesMemoryKey({ memoryScope: 'case', caseId: 'c1', memberId: 'm1' });
-  assert.equal(kCaseA.memoryKey, rCaseA.memoryKey);
+  const kCaseB = resolveHermesMemoryKey({ memoryScope: 'case', caseId: 'c1', memberId: 'm2' });
+  const kProj1 = resolveHermesMemoryKey({ memoryScope: 'project', projectKey: 'a/b' });
+  const kProj2 = resolveHermesMemoryKey({ memoryScope: 'project', projectKey: 'a_b' });
+  const kWorker = resolveHermesMemoryKey({ memoryScope: 'worker', workerId: 'custom-hermes-1' });
+
   assert.equal(kCaseA.memoryScope, 'case');
-  assert.equal(fs.existsSync(rCaseA.hermesHome), false);
-  const allHomes = [rRun1, rRun2, rCaseA, rCaseB, rProj1, rProj2, rWorker].map((x) => x.hermesHome.toLowerCase());
-  assert.equal(new Set(allHomes).size, allHomes.length, '全部隔离目录必须互不重叠');
-  const allKeys = [rRun1, rRun2, rCaseA, rCaseB, rProj1, rProj2, rWorker].map((x) => x.memoryKey);
+  const allKeys = [kRun1, kRun2, kCaseA, kCaseB, kProj1, kProj2, kWorker].map((x) => x.memoryKey);
   assert.equal(new Set(allKeys).size, allKeys.length, '全部 memoryKey 必须互不重叠');
-  assert.ok(allHomes.every((h) => h.startsWith(path.join(dataDir, 'hermes').toLowerCase())));
-  assert.throws(() => resolveHermesMemoryDir({ dataDir, memoryScope: 'invalid' }), /memoryScope/);
   assert.throws(() => resolveHermesMemoryKey({ memoryScope: 'invalid' }), /memoryScope/);
 });
 

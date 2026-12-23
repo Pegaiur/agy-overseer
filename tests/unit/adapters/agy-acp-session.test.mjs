@@ -192,7 +192,7 @@ runAcpDriverContract((scenario, h) => {
         ...directSpec(h.projectRoot, `a-ac-${scenario}`),
         runsDir: h.runsDir,
         ...(h.mcpServers !== undefined ? { mcpServers: h.mcpServers } : {}),
-        ...(sessionDir ? { salonAcp: { geminiDir: sessionDir, sessionId: h.resumeSessionId, keepGeminiDir: true } } : {}),
+        ...(sessionDir ? { sessionDir, ...(h.resumeSessionId ? { resumeSessionId: h.resumeSessionId } : {}), keepSessionDir: true } : {}),
       }),
       getSeenMcpServers: () => (h.resumeSessionId ? harness.server.state.resumeMcpServers : harness.server.state.newMcpServers),
       getMethods: () => harness.server.state.methods,
@@ -558,7 +558,8 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
     project: { projectId: 'dev', root: projRoot },
     input: { purpose: 'research', profile: 'agy-expert', isolation: 'direct', prompt: 'ignored' },
     rawPrompt: 'RAW_SALON_PROMPT_TURN_1',
-    salonAcp: { geminiDir: salonGeminiDir, sessionId: null, keepGeminiDir: true },
+    sessionDir: salonGeminiDir,
+    keepSessionDir: true,
   });
   assert.equal(out1.status, 'completed');
   assert.equal(out1.binding.acpSessionId, 'acp-sess-salon-1');
@@ -624,7 +625,9 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
     project: { projectId: 'dev', root: projRoot },
     input: { purpose: 'research', profile: 'agy-expert', isolation: 'direct', prompt: 'ignored' },
     rawPrompt: 'RAW_SALON_PROMPT_TURN_2',
-    salonAcp: { geminiDir: salonGeminiDir, sessionId: 'acp-sess-salon-1', keepGeminiDir: true },
+    sessionDir: salonGeminiDir,
+    resumeSessionId: 'acp-sess-salon-1',
+    keepSessionDir: true,
   });
   assert.equal(out2.status, 'completed');
   assert.ok(resumeMethods.includes('session/resume'));
@@ -657,7 +660,9 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
     project: { projectId: 'dev', root: projRoot },
     input: { purpose: 'research', profile: 'agy-expert', isolation: 'direct', prompt: 'ignored' },
     rawPrompt: 'RAW_MISSING_DIR_RESUME',
-    salonAcp: { geminiDir: missingSalonDir, sessionId: 'acp-sess-salon-1', keepGeminiDir: true },
+    sessionDir: missingSalonDir,
+    resumeSessionId: 'acp-sess-salon-1',
+    keepSessionDir: true,
   }, createAcpRecorder().ctx).done;
   assert.equal(outMissing.status, 'blocked');
   assert.equal(outMissing.reason, 'resume_failed');
@@ -671,7 +676,8 @@ test('5. 跨进程 session/resume：强制重锁配置、keepGeminiDir 保留、
     project: { projectId: 'dev', root: projRoot },
     input: { purpose: 'research', profile: 'agy-expert', isolation: 'direct', prompt: 'ignored' },
     rawPrompt: 'RAW_MISSING_NEW_DIR',
-    salonAcp: { geminiDir: missingNewSalonDir, sessionId: null, keepGeminiDir: true },
+    sessionDir: missingNewSalonDir,
+    keepSessionDir: true,
   }, createAcpRecorder().ctx).done;
   assert.equal(outMissingNew.status, 'failed');
   assert.equal(outMissingNew.reason, 'INVALID_INPUT');

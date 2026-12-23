@@ -760,6 +760,99 @@ export function areFilesByteEqual(pathA, pathB, { chunkBytes = COMPARE_CHUNK_BYT
 }
 
 /**
+ * 规范化归档目标绝对路径：复用 normalizeLocalWinPathLexical 拒绝空字节/网络/.. /ADS，
+ * 同时保留末段尾随空白（如 'a.txt ' 或 'a.txt\u3000'），避免与无空格文件名碰撞。
+ */
+function normalizeArchiveTargetPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+    return { ok: false, reason: 'invalid_path' };
+  }
+  const lex = normalizeLocalWinPathLexical(rawPath);
+  if (!lex.ok) {
+    return { ok: false, reason: lex.reason === 'network' ? 'outside' : lex.reason };
+  }
+  let cleaned = rawPath.trimStart();
+  if (EXTENDED_LOCAL_PREFIX_RE.test(cleaned)) {
+    cleaned = cleaned.slice(4);
+  }
+  let resolved = path.win32.resolve(cleaned);
+  if (/^[a-z]:/.test(resolved)) {
+    resolved = resolved[0].toUpperCase() + resolved.slice(1);
+  }
+  const parsed = path.win32.parse(resolved);
+  if (resolved.length > parsed.root.length && resolved.endsWith('\\')) {
+    resolved = resolved.slice(0, -1);
+  }
+  return { ok: true, normalized: resolved };
+}
+
+/**
+ * 锚定归档目录内的目标文件相对坐标（单一真相源）：
+ * - 拒绝空字节、网络/UNC、越界 ..、ADS 冒号及末段不匹配；
+ * - 兼容 Windows 8.3 短名、symlink 与 Junction 祖先目录（统一经 realpathSafe 解析比对）。
+ */
+export function resolveAnchoredArchiveTarget({
+  realArchiveDir,
+  rawTargetPath,
+  expectedRelParts,
+  fsImpl = fs,
+}) {
+  if (!Array.isArray(expectedRelParts) || expectedRelParts.length === 0) {
+    return { ok: false, reason: 'invalid_path' };
+  }
+  const rawNorm = normalizeArchiveTargetPath(rawTargetPath);
+  if (!rawNorm.ok) {
+    return rawNorm;
+  }
+  const normRaw = rawNorm.normalized;
+  const normArchiveDir = normalizeWinPath(realArchiveDir);
+  const expectedPath = path.win32.join(normArchiveDir, ...expectedRelParts);
+  if (normRaw.toLowerCase() === expectedPath.toLowerCase()) {
+    return { ok: true, path: expectedPath };
+  }
+  // 兼容 8.3 短名 / symlink / Junction 祖先路径：比对末尾结构匹配且 realpath 落在同一归档文件
+  const parsed = path.win32.parse(normRaw);
+  const segs = normRaw.slice(parsed.root.length).split('\\').filter(Boolean);
+  const tailMatches =
+    segs.length >= expectedRelParts.length &&
+    expectedRelParts.every(
+      (part, idx) => segs[segs.length - expectedRelParts.length + idx].toLowerCase() === part.toLowerCase(),
+    );
+  if (!tailMatches) {
+    return { ok: false, reason: 'outside' };
+  }
+  try {
+    const rawRealTarget = realpathSafe(normRaw, { fsImpl });
+    if (isNetworkPath(rawRealTarget)) return { ok: false, reason: 'outside' };
+    const realTarget = normalizeArchiveTargetPath(rawRealTarget);
+    if (realTarget.ok && realTarget.normalized.toLowerCase() === expectedPath.toLowerCase()) {
+      return { ok: true, path: expectedPath };
+    }
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      // 目标文件尚不存在时，校验其对应归档目录祖先经 realpathSafe 是否精确落在 realArchiveDir 内
+      let ancestor = normRaw;
+      for (let i = 0; i < expectedRelParts.length; i += 1) {
+        ancestor = path.win32.dirname(ancestor);
+      }
+      try {
+        const rawRealAncestor = realpathSafe(ancestor, { fsImpl });
+        if (!isNetworkPath(rawRealAncestor)) {
+          const realAncestor = normalizeArchiveTargetPath(rawRealAncestor);
+          if (realAncestor.ok && realAncestor.normalized.toLowerCase() === normArchiveDir.toLowerCase()) {
+            return { ok: true, path: expectedPath };
+          }
+        }
+      } catch {
+        // 归档祖先同样不存在或不可解析，按 outside 处理
+      }
+    }
+    return { ok: false, reason: 'outside' };
+  }
+  return { ok: false, reason: 'outside' };
+}
+
+/**
  * 核验并返回 runsDir/<runId>/files.json 授权真实路径（统一经 realpathSafe 兼容 Windows 8.3 短路径）。
  */
 export function resolveAuthorizedFrozenJsonPath(runsDir, runId, rawFilesPath, { fsImpl = fs } = {}) {

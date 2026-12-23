@@ -1,14 +1,13 @@
 // 统一 Sidecar Service 集成测试底座：
-// 组合 EngineHarness + Fake Git WorkspaceEngine + createProjectRegistry + createWorkersStateView + createService，
+// 组合 EngineHarness + Fake Git WorkspaceEngine + makeTestProjectRegistry + createWorkersStateView + createService，
 // 默认经 createFakeDriver / createFakeDriverRegistry 构造驱动，普通业务 Fake 严禁手写静态 capabilities。
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectRegistry } from '../../../src/sidecar/projects.mjs';
 import { createSceneOpener } from '../../../src/sidecar/scene.mjs';
 import { createService } from '../../../src/sidecar/service.mjs';
 import { createWorkersStateView } from '../../../src/sidecar/workers.mjs';
 import { createFakeDriver } from '../fakes/driver.mjs';
-import { makeFakeGitWorkspaceEngine } from '../fakes/git.mjs';
+import { makeFakeGitWorkspaceEngine, makeTestProjectRegistry } from '../fakes/git.mjs';
 import { createEngineHarness } from './engine.mjs';
 import { createStoreHarness } from './store.mjs';
 
@@ -100,9 +99,9 @@ export function createServiceHarness(
     dirs[key] = full;
   }
 
-  const projects = providedProjects ?? createProjectRegistry({
-    initialProjects: resolvedInitialProjects ?? { 'proj-1': { projectId: 'proj-1', root: projRoot } },
-  });
+  const projects = providedProjects ?? makeTestProjectRegistry(
+    resolvedInitialProjects ?? { 'proj-1': { projectId: 'proj-1', root: projRoot } },
+  );
 
   const resolvedDrivers = drivers !== undefined
     ? drivers

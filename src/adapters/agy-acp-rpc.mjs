@@ -12,7 +12,6 @@ import { isHighSurrogate, isPlainObject } from '../shared/primitives.mjs';
 import { findConfigOption } from '../platform/agy-exe.mjs';
 import {
   MAX_TOOL_EVENTS,
-  createAcpLineHandler as createBaseAcpLineHandler,
   snapshotToolEvents,
 } from './acp-transport.mjs';
 import { sanitizeErrorCode, sanitizeShortText } from './acp-lifecycle.mjs';
@@ -484,12 +483,4 @@ export function buildAgyWireUsageSummary(state) {
     ...(tracker && tracker.firstStepCacheHitRate !== null ? { firstStepCacheHitRate: tracker.firstStepCacheHitRate } : {}),
     ...(resolvedCacheDropCount !== null ? { cacheDropCount: resolvedCacheDropCount } : {}),
   };
-}
-
-/** 创建 AGY ACP stdout 行处理器（复用公共 acp-transport.mjs 并挂载 AGY observed 配置钩子）。 */
-export function createAcpLineHandler(opts) {
-  return createBaseAcpLineHandler({
-    ...opts,
-    onConfigUpdate: applyAgyConfigUpdate,
-  });
 }

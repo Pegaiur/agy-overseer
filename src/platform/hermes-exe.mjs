@@ -1,13 +1,11 @@
-// Hermes CLI 探测、逻辑记忆域键、环境变量构造、选项匹配与隔离 HERMES_HOME 路径分配模块（平台层）。
+// Hermes CLI 探测、逻辑记忆域键、环境变量构造与选项匹配模块（平台层）。
 import { execFile as defaultExecFile, spawnSync as defaultSpawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isNetworkPath, isWithinRootWin, normalizeWinPath } from '../shared/paths.mjs';
 import { MEMORY_SCOPES } from '../shared/primitives.mjs';
-import { decodeWorkspaceInputPath } from '../shared/workspace.mjs';
 import {
   discoverExecutableAsync,
   discoverExecutableSync,
@@ -197,14 +195,6 @@ function makeSafeMemorySegment(raw, label) {
   return `${slug}-${hash}`;
 }
 
-function isInsideDir(candidate, rootDir, isWin) {
-  if (isWin) {
-    return isWithinRootWin(candidate, rootDir);
-  }
-  const normRoot = rootDir.replace(/\/+$/, '') || '/';
-  return candidate === normRoot || candidate.startsWith(`${normRoot === '/' ? '' : normRoot}/`);
-}
-
 /**
  * 计算 Hermes 逻辑记忆域键与相对路径分段（纯函数，零 dataDir 依赖、零磁盘 I/O）。
  * 所有分段附加 SHA-256 短哈希，防 Windows 大小写折叠或特殊字符碰撞。
@@ -319,64 +309,4 @@ export function resolveHermesChoiceValue(choices, requestedValue, { allowProvide
     }
   }
   return { ok: false, ambiguous: false };
-}
-
-/**
- * 在 PLUGIN_DATA/hermes/ 下按 run / case / project / worker 分配隔离 HERMES_HOME 与规范化 memoryKey。
- * - 内部复用 resolveHermesMemoryKey，保持签名与行为 100% 向后兼容；
- * - 绝不读取、引用或复制用户 ~/.hermes 凭据；
- * - ensureDir=true 时按需创建隔离目录。
- */
-export function resolveHermesMemoryDir({
-  dataDir,
-  memoryScope = 'case',
-  runId = null,
-  caseId = null,
-  memberId = null,
-  projectKey = null,
-  workerId = null,
-  ensureDir = false,
-  platform = process.platform,
-  fsImpl = fs,
-} = {}) {
-  const decoded = decodeWorkspaceInputPath(dataDir, { platform });
-  if (!decoded.ok || isNetworkPath(decoded.path)) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `resolveHermesMemoryDir dataDir 非法：${decoded.message || String(dataDir ?? '')}`,
-    );
-  }
-
-  const { memoryKey, memoryScope: effectiveScope, relParts } = resolveHermesMemoryKey({
-    memoryScope,
-    runId,
-    caseId,
-    memberId,
-    projectKey,
-    workerId,
-  });
-
-  const isWin = decoded.winMode;
-  const pathApi = isWin ? path.win32 : path.posix;
-  const normDataDir = isWin ? normalizeWinPath(decoded.path) : path.posix.normalize(decoded.path);
-  const rootDir = isWin
-    ? normalizeWinPath(pathApi.join(normDataDir, 'hermes'))
-    : path.posix.normalize(pathApi.join(normDataDir, 'hermes'));
-
-  const rawTarget = pathApi.join(rootDir, ...relParts);
-  const hermesHome = isWin ? normalizeWinPath(rawTarget) : path.posix.normalize(rawTarget);
-  if (!isInsideDir(hermesHome, rootDir, isWin)) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, '隔离 HERMES_HOME 超出 PLUGIN_DATA/hermes 边界。');
-  }
-
-  if (ensureDir) {
-    fsImpl.mkdirSync(hermesHome, { recursive: true });
-  }
-
-  return {
-    hermesHome,
-    memoryKey,
-    memoryScope: effectiveScope,
-    rootDir,
-  };
 }

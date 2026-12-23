@@ -453,19 +453,16 @@ export function createCasesDomain(ctx, postsDomain) {
           if (!isPlainObject(initialTriggerPost)) {
             throw new ContractError(ERROR_CODES.INVALID_INPUT, 'startCase.initialTriggerPost 必须是 JSON 对象。');
           }
-          createdInitialTrigger = runsDomain.internal.appendTriggerPostInTx({
+          const appended = runsDomain.internal.appendTriggerPostAndPatchRunsInTx({
             caseId,
             segment: 1,
             triggerPost: initialTriggerPost,
+            runs: runSpecs,
             ts,
           });
+          createdInitialTrigger = appended.triggerPost;
           effectiveTriggerPostId = createdInitialTrigger.id;
-          if (initialTriggerPost.inputPostIdField) {
-            effectiveRunSpecs = runSpecs.map((spec) => ({
-              ...spec,
-              input: { ...spec.input, [initialTriggerPost.inputPostIdField]: createdInitialTrigger.id },
-            }));
-          }
+          effectiveRunSpecs = appended.runs;
         }
 
         const createdRuns = effectiveRunSpecs.length > 0

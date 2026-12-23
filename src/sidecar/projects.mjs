@@ -1,7 +1,6 @@
-// 工作区解析与历史索引引擎（v3.0）：拆除 projects.json 授权白名单与全部 ACL 依赖，仅保留轻量内存兼容注册表。
+// 工作区解析与历史索引引擎（v4.0）：已拆除 projects.json 授权白名单与全部 ACL 依赖。
 import fs from 'node:fs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
-import { isNetworkPath, normalizeWinPath } from '../shared/paths.mjs';
 import {
   allocateUniqueProjectId,
   computeCheckoutKey,
@@ -10,146 +9,11 @@ import {
   foldPathForCompare,
   workspaceDisplayName,
 } from '../shared/workspace.mjs';
-import { assertRelativeSafePath } from '../platform/fs-security.mjs';
 import {
   probeGitHead,
   probeGitWorkspace,
   resolveGitExecutable,
 } from '../platform/workspace.mjs';
-
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg']);
-
-function normalizeProjectEntry(projectId, entry, { enforceMapKey = false } = {}) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `项目配置格式非法：${String(projectId)}`);
-  }
-  if (enforceMapKey) {
-    if (typeof projectId !== 'string' || projectId.trim().length === 0 || projectId.trim() !== projectId) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `项目映射键名非法：${String(projectId)}`);
-    }
-    if (entry.projectId !== undefined) {
-      if (typeof entry.projectId !== 'string' || entry.projectId.trim() !== projectId) {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `项目配置键名 ${projectId} 与条目 projectId(${String(entry.projectId)}) 不一致。`,
-        );
-      }
-    }
-  }
-  const id = typeof entry.projectId === 'string' && entry.projectId.trim().length > 0
-    ? entry.projectId.trim()
-    : projectId;
-  if (typeof id !== 'string' || id.trim().length === 0) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'projectId 不能为空。');
-  }
-  if (
-    typeof entry.root !== 'string' ||
-    entry.root.trim().length === 0 ||
-    entry.root.includes('\0') ||
-    isNetworkPath(entry.root) ||
-    isNetworkPath(entry.root.trim())
-  ) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `项目 ${id} 的根目录非法或位于网络共享路径。`);
-  }
-  const normRoot = normalizeWinPath(entry.root.trim());
-  if (isNetworkPath(normRoot)) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `项目 ${id} 的根目录非法或位于网络共享路径。`);
-  }
-
-  const normalizedAssets = {};
-  if (entry.assets !== undefined) {
-    if (!entry.assets || typeof entry.assets !== 'object' || Array.isArray(entry.assets)) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `项目 ${id} 的 assets 必须是映射对象。`);
-    }
-    for (const [assetId, assetDef] of Object.entries(entry.assets)) {
-      if (
-        !assetDef ||
-        typeof assetDef.path !== 'string' ||
-        typeof assetDef.mimeType !== 'string' ||
-        !ALLOWED_IMAGE_MIMES.has(assetDef.mimeType)
-      ) {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `项目 ${id} 的图片资产 ${assetId} 仅支持 image/png 或 image/jpeg。`,
-        );
-      }
-      const checked = assertRelativeSafePath(assetDef.path, normRoot);
-      normalizedAssets[assetId] = {
-        assetId,
-        relPath: checked.normalizedRel,
-        absPath: checked.resolvedPath,
-        mimeType: assetDef.mimeType,
-      };
-    }
-  }
-
-  return {
-    projectId: id,
-    root: normRoot,
-    ...(typeof entry.desktopProjectId === 'string' && entry.desktopProjectId.trim().length > 0
-      ? { desktopProjectId: entry.desktopProjectId.trim() }
-      : {}),
-    assets: normalizedAssets,
-  };
-}
-
-/**
- * 轻量纯内存项目映射兼容辅助（无 projects.json 授权白名单墙、零 ACL 校验，不阻断任何未注册路径）。
- */
-export function createProjectRegistry({ initialProjects = null } = {}) {
-  const registry = new Map();
-  const seenIds = new Set();
-
-  const rawMap = initialProjects ? (initialProjects.projects ?? initialProjects) : {};
-
-  function registerProject(norm) {
-    const keyLower = norm.projectId.toLowerCase();
-    if (seenIds.has(keyLower)) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `项目映射存在重复 projectId：${norm.projectId}`);
-    }
-    seenIds.add(keyLower);
-    registry.set(norm.projectId, norm);
-  }
-
-  if (Array.isArray(rawMap)) {
-    for (const item of rawMap) {
-      registerProject(normalizeProjectEntry(item?.projectId, item, { enforceMapKey: false }));
-    }
-  } else if (rawMap && typeof rawMap === 'object') {
-    for (const [k, v] of Object.entries(rawMap)) {
-      registerProject(normalizeProjectEntry(k, v, { enforceMapKey: true }));
-    }
-  } else {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'initialProjects 必须为数组或映射对象。');
-  }
-
-  return {
-    resolve(projectId) {
-      if (typeof projectId !== 'string' || !registry.has(projectId)) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `未找到内存项目映射：${String(projectId)}`);
-      }
-      return registry.get(projectId);
-    },
-
-    listIds() {
-      return [...registry.keys()];
-    },
-
-    resolveAsset(projectId, assetId) {
-      const project = this.resolve(projectId);
-      if (typeof assetId !== 'string' || !Object.prototype.hasOwnProperty.call(project.assets, assetId)) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `项目 ${projectId} 未登记图片资产：${String(assetId)}`);
-      }
-      const asset = project.assets[assetId];
-      const rechecked = assertRelativeSafePath(asset.relPath, project.root);
-      return {
-        assetId: asset.assetId,
-        absPath: rechecked.resolvedPath,
-        mimeType: asset.mimeType,
-      };
-    },
-  };
-}
 
 function normalizeHistoryRootKey(rawRoot, platform) {
   const decoded = decodeWorkspaceInputPath(rawRoot, { platform });

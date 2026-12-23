@@ -857,21 +857,6 @@ export function createWorktreeManager({
     return isolatedGeminiDir;
   }
 
-  function assertSalonSeat(seat) {
-    if (seat !== 'a' && seat !== 'b') {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `沙龙席位非法：${String(seat)}`);
-    }
-  }
-
-  /**
-   * 由 salonId + seat 确定性推导唯一预期持久隔离目录路径（gemini-salon-<salonId>-<seat>）。
-   */
-  function getExpectedSalonGeminiDir(salonId, seat) {
-    assertRunId(salonId);
-    assertSalonSeat(seat);
-    return normalizeWinPath(path.join(resolvedBaseDir, `gemini-salon-${salonId}-${seat}`));
-  }
-
   function getCanonicalBaseChild(baseRealPath, targetChildPath) {
     return normalizeWinPath(path.win32.join(baseRealPath, path.win32.basename(targetChildPath)));
   }
@@ -1005,15 +990,6 @@ export function createWorktreeManager({
       action: '清理',
     });
     fs.rmSync(dirCheck.path, { recursive: true, force: true });
-  }
-
-  /**
-   * 为沙龙席位创建或验证持久隔离 --gemini-dir（gemini-salon-<salonId>-<seat>），供跨进程 session/resume 复用。
-   * - requireExisting=true（续聊场景）：目录缺失、为符号链接/重解析点或路径归属不匹配时抛出 code='resume_failed'，绝不静默重建空目录；
-   * - expectedPath 非空时严格核验与确定性推导路径一致，防范 SQLite 反序列化错位。
-   */
-  function ensureSalonGeminiDir(salonId, seat, opts = {}) {
-    return ensurePersistentGeminiDir(getExpectedSalonGeminiDir(salonId, seat), '沙龙席位持久隔离目录', opts);
   }
 
   /**
@@ -1852,13 +1828,6 @@ export function createWorktreeManager({
   }
 
   /**
-   * 精确按 salonId + seat 清理沙龙持久隔离目录（拒绝与预期 gemini-salon-<salonId>-<seat> 不一致的存储路径）。
-   */
-  function cleanupSalonGeminiDir(salonId, seat, storedDir = null) {
-    cleanupPersistentGeminiDir(getExpectedSalonGeminiDir(salonId, seat), '沙龙持久隔离目录', storedDir);
-  }
-
-  /**
    * 由 caseId + memberId 确定性推导 v4 成员持久会话目录（gemini-case-<caseId>-<memberId>）。
    */
   function getExpectedMemberSessionDir(caseId, memberId) {
@@ -2020,8 +1989,6 @@ export function createWorktreeManager({
   return {
     getBaseTempDir: () => resolvedBaseDir,
     createIsolatedGeminiDir,
-    getExpectedSalonGeminiDir,
-    ensureSalonGeminiDir,
     getExpectedMemberSessionDir,
     ensureMemberSessionDir,
     cleanupMemberSessionDir,
@@ -2033,6 +2000,5 @@ export function createWorktreeManager({
     freezeArtifacts,
     freezeReport,
     cleanupIsolatedGeminiDir,
-    cleanupSalonGeminiDir,
   };
 }

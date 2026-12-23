@@ -2,10 +2,7 @@
 // 管理独立每 Run 串行生命周期队列 runQueues（轮内 ask_peer 绝不占用该队列）、
 // 活跃句柄表、父子停止联动 stopCase/stopRun、startCase / controlCase / handlePeerAsk / recover / disposeAll。
 import crypto from 'node:crypto';
-import {
-  buildCanonicalIntentForIdempotency,
-  shouldDefaultCodexEphemeral,
-} from '../shared/case.mjs';
+import { buildCanonicalIntentForIdempotency } from '../shared/case.mjs';
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
   isActiveRunStatus,
@@ -16,8 +13,8 @@ import {
   raceWithTimeout,
   redactSensitiveText,
 } from '../shared/primitives.mjs';
-import { compileCasePlan, createExitFact, normalizeTurnContext } from '../shared/protocol.mjs';
-import { resolveWorkspaceCheckoutMeta } from '../shared/workspace.mjs';
+import { compileCasePlan, createExitFact } from '../shared/protocol.mjs';
+import { buildInitialCaseLaunchPlan } from './advance-start.mjs';
 import { createCaseAdvancer } from './case-advance.mjs';
 import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
 import { createCaseSettlement } from './case-settlement.mjs';
@@ -1241,216 +1238,18 @@ export function createCaseEngine({
         });
       }
 
-      const executionSnapshots = {};
-      const preStartKeysByMemberId = {};
-      const wsSrc =
-        workspace && typeof workspace === 'object'
-          ? workspace
-          : (project?.workspace && typeof project.workspace === 'object' ? project.workspace : null);
-      const rawRootForDraft =
-        (typeof wsSrc?.checkoutRoot === 'string' && wsSrc.checkoutRoot.trim()) ||
-        (typeof project?.root === 'string' && project.root.trim()) ||
-        (typeof normalized.projectPath === 'string' && normalized.projectPath.trim()) ||
-        null;
-      const draftWsMeta = rawRootForDraft
-        ? resolveWorkspaceCheckoutMeta(rawRootForDraft, wsSrc, {
-            fallbackCwd:
-              (typeof wsSrc?.cwd === 'string' && wsSrc.cwd.trim()) ||
-              (typeof project?.root === 'string' && project.root.trim()) ||
-              (typeof normalized.projectPath === 'string' && normalized.projectPath.trim()) ||
-              null,
-          })
-        : null;
-      const effectiveDraftWorkspace = draftWsMeta?.ok
-        ? {
-            ...(normalized.workspace ?? { mode: 'direct' }),
-            ...(wsSrc ?? {}),
-            cwd: draftWsMeta.cwd,
-            checkoutRoot: draftWsMeta.checkoutRoot,
-            checkoutKey: draftWsMeta.checkoutKey,
-            cwdRel: draftWsMeta.cwdRel,
-            gitState: draftWsMeta.gitState,
-          }
-        : (wsSrc ?? normalized.workspace ?? { mode: 'direct' });
-      const draftCodexConfig = {
-        independentReview: normalized.independentReview,
-        ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
-        ...(normalized.ephemeral !== undefined ? { ephemeral: normalized.ephemeral } : {}),
-        ...(shouldDefaultCodexEphemeral(normalized) ? { codexDefaultEphemeral: true } : {}),
-        workspace: effectiveDraftWorkspace,
-      };
-      for (const m of normalized.members) {
-        const adapter = scopedDispatcher.resolveAdapterForMember(m);
-        executionSnapshots[m.id] = scopedDispatcher.buildSnapshotForMember(m, adapter);
-        if (normalized.template === 'single') {
-          const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
-            caseRecord: {
-              id: null,
-              template: normalized.template,
-              members: normalized.members,
-              projectId: project?.projectId ?? normalized.projectId ?? null,
-              projectRoot: project?.root ?? normalized.projectPath ?? null,
-              config: draftCodexConfig,
-            },
-            member: m,
-            triggerPost: null,
-            adapter,
-            workspaceInfo: { workspace: effectiveDraftWorkspace },
-          });
-          if (preKeys.sessionKey || preKeys.memoryKey) {
-            preStartKeysByMemberId[m.id] = preKeys;
-          }
-        }
-      }
-
-      // 全部模板统一在建案单事务内原子预留首轮触发帖与初始 Run（消灭多成员 running + 0 active runs 空悬窗口）
-      const useMinimalSingleWrite = normalized.template === 'single';
-      let initialTriggerPost = null;
-      let initialRuns = undefined;
-
-      if (!useMinimalSingleWrite) {
-        const draftCaseRecord = {
-          id: null,
-          template: normalized.template,
-          members: normalized.members,
-          projectId: project?.projectId ?? normalized.projectId ?? null,
-          projectRoot: project?.root ?? normalized.projectPath ?? null,
-          config: draftCodexConfig,
-        };
-        const buildInitialRunSpec = ({
-          member,
-          phase,
-          turnContext,
-          accessOverride = null,
-          purposeOverride = null,
-          triggerPost = null,
-          workspaceId = null,
-          deferWorkspaceLock = false,
-          inputExtra = {},
-        }) => {
-          const adapter = scopedDispatcher.resolveAdapterForMember(member);
-          const effectiveAccess = accessOverride ?? member.access;
-          const effectivePurpose = purposeOverride ?? member.purpose;
-          const normalizedTc = normalizeTurnContext(turnContext);
-          const initialInput = {
-            phase,
-            turnContext: normalizedTc,
-            ...inputExtra,
-          };
-          const preKeys = scopedDispatcher.resolvePreStartExclusiveKeys({
-            caseRecord: draftCaseRecord,
-            member: { ...member, access: effectiveAccess, purpose: effectivePurpose },
-            run: { input: initialInput, access: effectiveAccess, purpose: effectivePurpose, adapter },
-            triggerPost,
-            adapter,
-            workspaceInfo: { workspace: effectiveDraftWorkspace },
-          });
-          return {
-            memberId: member.id,
-            purpose: effectivePurpose,
-            access: effectiveAccess,
-            adapter,
-            workspaceId,
-            deferWorkspaceLock,
-            sessionKey: preKeys.sessionKey,
-            memoryKey: preKeys.memoryKey,
-            executionSnapshot: executionSnapshots[member.id],
-            input: initialInput,
-          };
-        };
-
-        if (casePlan.kind === 'consult') {
-          const members = casePlan.participants;
-          const tc = { stage: 'consult', round: 1 };
-          initialTriggerPost = {
-            kind: 'solicit',
-            fromMember: null,
-            toMembers: members.map((m) => m.id),
-            payload: {
-              independentReview: casePlan.blind,
-              phase: 'consult',
-              turnContext: tc,
-            },
-          };
-          initialRuns = members.map((m) =>
-            buildInitialRunSpec({
-              member: m,
-              phase: 'consult',
-              turnContext: tc,
-              accessOverride: 'read',
-              triggerPost: initialTriggerPost,
-            }),
-          );
-        } else if (casePlan.kind === 'salon') {
-          const participants = casePlan.participants;
-          if (!casePlan.blindFirst) {
-            const firstMember = participants[0];
-            const tc = { stage: 'salon_turn', round: 1 };
-            initialTriggerPost = {
-              kind: 'solicit',
-              fromMember: null,
-              toMembers: [firstMember.id],
-              payload: {
-                independentReview: false,
-                phase: 'salon_turn',
-                round: 1,
-                seatIndex: 0,
-                unanimousMembers: [],
-                turnContext: tc,
-              },
-            };
-            initialRuns = [
-              buildInitialRunSpec({
-                member: firstMember,
-                phase: 'salon_turn',
-                turnContext: tc,
-                accessOverride: 'read',
-                triggerPost: initialTriggerPost,
-                inputExtra: { seatIndex: 0, unanimousMembers: [] },
-              }),
-            ];
-          } else {
-            const tc = { stage: 'salon_blind', round: 1 };
-            initialTriggerPost = {
-              kind: 'solicit',
-              fromMember: null,
-              toMembers: participants.map((m) => m.id),
-              payload: {
-                independentReview: true,
-                phase: 'salon_blind',
-                round: 1,
-                turnContext: tc,
-              },
-            };
-            initialRuns = participants.map((m) =>
-              buildInitialRunSpec({
-                member: m,
-                phase: 'salon_blind',
-                turnContext: tc,
-                accessOverride: 'read',
-                triggerPost: initialTriggerPost,
-              }),
-            );
-          }
-        } else if (casePlan.kind === 'review_loop') {
-          const effectiveAuthor = { ...casePlan.lead, purpose: 'implement', access: 'write' };
-          const wsMode = normalized.workspace?.mode || 'direct';
-          initialRuns = [
-            buildInitialRunSpec({
-              member: effectiveAuthor,
-              phase: 'implement',
-              turnContext: { stage: 'implement', cycle: 0, round: 1 },
-              accessOverride: 'write',
-              purposeOverride: 'implement',
-              triggerPost: null,
-              workspaceId: wsMode === 'reuse' ? normalized.workspace.workspaceId : null,
-              deferWorkspaceLock: wsMode === 'worktree',
-            }),
-          ];
-        } else {
-          initialRuns = [];
-        }
-      }
+      const {
+        executionSnapshots,
+        preStartKeysByMemberId,
+        initialTriggerPost,
+        initialRuns,
+      } = buildInitialCaseLaunchPlan({
+        casePlan,
+        normalized,
+        project,
+        workspace,
+        scopedDispatcher,
+      });
 
       const created = store.startCase({
         actor,

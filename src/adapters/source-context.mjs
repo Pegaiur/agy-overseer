@@ -1,7 +1,6 @@
 // 公共来源运行上下文与冻结变更装配模块：仅依赖 src/shared/ 与 src/platform/，供 codex-gpt 与 agy-acp 共用。
-import fs from 'node:fs';
 import path from 'node:path';
-import { isNetworkPath, normalizeWinPath } from '../shared/paths.mjs';
+import { normalizeWinPath } from '../shared/paths.mjs';
 import {
   decodeWorkspaceInputPath,
   foldPathForCompare,
@@ -14,7 +13,8 @@ import {
 } from '../shared/primitives.mjs';
 import {
   normalizeLocalWinPathLexical,
-  realpathSafe,
+  readBoundedFileSync,
+  resolveAnchoredArchiveTarget,
   trimIncompleteUtf8Tail,
 } from '../platform/fs-security.mjs';
 import { resolveRealExistingDir } from '../platform/workspace.mjs';
@@ -130,116 +130,6 @@ function validateCommonSourceIdentity(spec) {
 
 // --- 严格盲审模式（sourceMode: "changes"）：双适配器共用 ---
 
-function normalizeArchiveRawPath(rawPath) {
-  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
-    return { ok: false, reason: 'invalid_path' };
-  }
-  const lex = normalizeLocalWinPathLexical(rawPath);
-  if (!lex.ok) {
-    return { ok: false, reason: lex.reason === 'network' ? 'outside' : lex.reason };
-  }
-  // 保留末段尾随空白（如 'a.txt ' 或 'a.txt\u3000'），避免与无空格文件名混同或碰撞。
-  let cleaned = rawPath.trimStart();
-  if (/^[/\\]{2}\?[/\\]/.test(cleaned)) {
-    cleaned = cleaned.slice(4);
-  }
-  let resolved = path.win32.resolve(cleaned);
-  if (/^[a-z]:/.test(resolved)) {
-    resolved = resolved[0].toUpperCase() + resolved.slice(1);
-  }
-  const parsed = path.win32.parse(resolved);
-  if (resolved.length > parsed.root.length && resolved.endsWith('\\')) {
-    resolved = resolved.slice(0, -1);
-  }
-  return { ok: true, normalized: resolved };
-}
-
-function resolveArchiveTargetLexical({ realArchiveDir, rawTargetPath, expectedRelParts }) {
-  if (!Array.isArray(expectedRelParts) || expectedRelParts.length === 0) {
-    return { ok: false, reason: 'invalid_path' };
-  }
-  const rawNorm = normalizeArchiveRawPath(rawTargetPath);
-  if (!rawNorm.ok) {
-    return rawNorm;
-  }
-  const normRaw = rawNorm.normalized;
-  const expectedPath = path.win32.join(normalizeWinPath(realArchiveDir), ...expectedRelParts);
-  if (normRaw.toLowerCase() === expectedPath.toLowerCase()) {
-    return { ok: true, path: expectedPath };
-  }
-  // 兼容 8.3 短名 / symlink / Junction 祖先路径：比对末尾结构匹配且 realpath 落在同一归档文件
-  const parsed = path.win32.parse(normRaw);
-  const segs = normRaw.slice(parsed.root.length).split('\\').filter(Boolean);
-  const tailMatches =
-    segs.length >= expectedRelParts.length &&
-    expectedRelParts.every(
-      (part, idx) => segs[segs.length - expectedRelParts.length + idx].toLowerCase() === part.toLowerCase(),
-    );
-  if (!tailMatches) {
-    return { ok: false, reason: 'outside' };
-  }
-  try {
-    const rawRealTarget = realpathSafe(normRaw);
-    if (isNetworkPath(rawRealTarget)) return { ok: false, reason: 'outside' };
-    const realTarget = normalizeArchiveRawPath(rawRealTarget);
-    if (realTarget.ok && realTarget.normalized.toLowerCase() === expectedPath.toLowerCase()) {
-      return { ok: true, path: expectedPath };
-    }
-  } catch (err) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      // 目标文件尚不存在时，校验其对应归档目录祖先经 realpathSafe 是否精确落在 realArchiveDir 内（兼容 Windows 8.3 短路径）
-      let ancestor = normRaw;
-      for (let i = 0; i < expectedRelParts.length; i += 1) {
-        ancestor = path.win32.dirname(ancestor);
-      }
-      try {
-        const rawRealAncestor = realpathSafe(ancestor);
-        if (!isNetworkPath(rawRealAncestor)) {
-          const realAncestor = normalizeArchiveRawPath(rawRealAncestor);
-          if (realAncestor.ok && realAncestor.normalized.toLowerCase() === normalizeWinPath(realArchiveDir).toLowerCase()) {
-            return { ok: true, path: expectedPath };
-          }
-        }
-      } catch {
-        // 归档祖先同样不存在或不可解析，按 outside 处理
-      }
-    }
-    return { ok: false, reason: 'outside' };
-  }
-  return { ok: false, reason: 'outside' };
-}
-
-function readBoundedArchiveFilePlain({ targetPath, maxBytes = null }) {
-  let fd;
-  try {
-    fd = fs.openSync(targetPath, 'r');
-  } catch (err) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return { ok: false, reason: 'missing' };
-    return { ok: false, reason: 'open_failed' };
-  }
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) return { ok: false, reason: 'not_file' };
-    const fileSize = st.size;
-    if (maxBytes === null || maxBytes === undefined) {
-      return { ok: true, fileSize, buffer: Buffer.alloc(0) };
-    }
-    const toRead = Math.min(fileSize, maxBytes);
-    const buf = Buffer.allocUnsafe(toRead);
-    let offset = 0;
-    while (offset < toRead) {
-      const n = fs.readSync(fd, buf, offset, toRead - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return { ok: true, fileSize, buffer: offset === toRead ? buf : buf.subarray(0, offset) };
-  } catch {
-    return { ok: false, reason: 'read_failed' };
-  } finally {
-    try { fs.closeSync(fd); } catch {}
-  }
-}
-
 function resolveVerifiedArchiveDir(spec, sourceRun) {
   if (typeof spec.runsDir !== 'string' || !spec.runsDir.trim()) {
     return { ok: false, reason: 'missing_runs_dir' };
@@ -315,13 +205,13 @@ function readLockedArchiveText({
   targetPath,
   maxBytes,
 }) {
-  const raw = readBoundedArchiveFilePlain({ targetPath, maxBytes });
+  const raw = readBoundedFileSync({ targetPath, maxBytes });
   if (!raw.ok) return raw;
   return { ok: true, ...decodeStrictUtf8Prefix(raw.buffer, raw.fileSize) };
 }
 
 function verifyLockedArchiveFile({ targetPath }) {
-  return readBoundedArchiveFilePlain({ targetPath, maxBytes: null });
+  return readBoundedFileSync({ targetPath, maxBytes: null });
 }
 
 function normalizeUniqueManifestPaths(arr, { rejectCaseDuplicates = false } = {}) {
@@ -463,7 +353,7 @@ function buildAddedFilesSections({
     const relPath = files.added[i];
     const af = files.addedByPath.get(relPath);
     if (!af) continue;
-    const frozenTarget = resolveArchiveTargetLexical({
+    const frozenTarget = resolveAnchoredArchiveTarget({
       realArchiveDir,
       rawTargetPath: af.frozenPath,
       expectedRelParts: ['added', ...relPath.split('/')],
@@ -624,7 +514,7 @@ async function prepareChangesOnlySourceContext(spec, sourceRun) {
   const result = isPlainObject(sourceRun.result) ? sourceRun.result : {};
 
   // 1) 按冻结目录相对坐标校验并读取 <archiveDir>\files.json
-  const filesTarget = resolveArchiveTargetLexical({
+  const filesTarget = resolveAnchoredArchiveTarget({
     realArchiveDir,
     rawTargetPath: result.filesPath,
     expectedRelParts: ['files.json'],
@@ -662,7 +552,7 @@ async function prepareChangesOnlySourceContext(spec, sourceRun) {
   }
 
   // 2) 按冻结目录相对坐标校验并读取 <archiveDir>\diff.patch
-  const diffTarget = resolveArchiveTargetLexical({
+  const diffTarget = resolveAnchoredArchiveTarget({
     realArchiveDir,
     rawTargetPath: result.diffPath,
     expectedRelParts: ['diff.patch'],
@@ -765,7 +655,7 @@ async function prepareChangesOnlySourceContext(spec, sourceRun) {
 // --- 默认模式（省略 sourceMode）：维持 codex-gpt 与 agy-acp 既有宽松 UTF-8/缺口降级语义，统一收严报告叶名为 report.md ---
 
 function readDefaultArchiveText({ targetPath, maxBytes }) {
-  const raw = readBoundedArchiveFilePlain({ targetPath, maxBytes });
+  const raw = readBoundedFileSync({ targetPath, maxBytes });
   if (!raw.ok) return raw;
   const validLen = trimIncompleteUtf8Tail(raw.buffer, raw.buffer.length, raw.fileSize);
   return {
@@ -820,7 +710,7 @@ function readFileWithinArchiveDefault(
   if (!Array.isArray(expectedRelParts) || expectedRelParts.length === 0) {
     return { ok: false, reason: 'outside' };
   }
-  const anchored = resolveArchiveTargetLexical({
+  const anchored = resolveAnchoredArchiveTarget({
     realArchiveDir: verifiedArchive.realArchive,
     rawTargetPath: filePath,
     expectedRelParts,
@@ -1117,7 +1007,7 @@ function readAcpUpstreamReportExcerpt(spec) {
     return makeGap('report.md 路径越界，已拒绝读取');
   }
   const realArchive = archiveCheck.realArchiveDir;
-  const anchored = resolveArchiveTargetLexical({
+  const anchored = resolveAnchoredArchiveTarget({
     realArchiveDir: realArchive,
     rawTargetPath: srcReport,
     expectedRelParts: ['report.md'],
@@ -1297,7 +1187,7 @@ function buildDeliveryContextSections(delivery, runsDir, { omitPatchBody = false
       gaps.push('缺少有效 runsDir/runId，无法校验读取交版 files.json');
       incomplete = true;
     } else {
-      const filesTarget = resolveArchiveTargetLexical({
+      const filesTarget = resolveAnchoredArchiveTarget({
         realArchiveDir,
         rawTargetPath: d.filesPath,
         expectedRelParts: ['files.json'],
@@ -1362,7 +1252,7 @@ function buildDeliveryContextSections(delivery, runsDir, { omitPatchBody = false
         gaps.push('缺少有效 runsDir/runId，无法校验读取交版 diff.patch');
         incomplete = true;
       } else {
-        const diffTarget = resolveArchiveTargetLexical({
+        const diffTarget = resolveAnchoredArchiveTarget({
           realArchiveDir,
           rawTargetPath: d.diffPath,
           expectedRelParts: ['diff.patch'],
@@ -1459,7 +1349,7 @@ function buildRepliesContextSections(replies, runsDir, { priorityReplyPostId = n
       if (runId && typeof runsDir === 'string' && runsDir.trim()) {
         const archiveCheck = resolveVerifiedArchiveDir({ runsDir }, { runId });
         if (archiveCheck.ok) {
-          const target = resolveArchiveTargetLexical({
+          const target = resolveAnchoredArchiveTarget({
             realArchiveDir: archiveCheck.realArchiveDir,
             rawTargetPath: payload.reportPath,
             expectedRelParts: ['report.md'],

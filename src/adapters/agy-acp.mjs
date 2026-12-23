@@ -165,12 +165,11 @@ export function createAgyAcp({
         ? ws.effectiveIsolation
         : resolveStoredIsolation(spec.input);
     const isDirect = isolation === 'direct';
-    const salonAcp = spec.salonAcp && typeof spec.salonAcp === 'object' ? spec.salonAcp : null;
-    const explicitSessionDir = pickNonEmptyString(spec.sessionDir, salonAcp?.geminiDir);
-    const resumeSessionId = pickNonEmptyString(salonAcp?.sessionId, spec.resumeSessionId, spec.sessionId);
-    const keepSessionDir = spec.keepSessionDir === true || salonAcp?.keepGeminiDir === true;
+    const explicitSessionDir = pickNonEmptyString(spec.sessionDir);
+    const resumeSessionId = pickNonEmptyString(spec.resumeSessionId, spec.sessionId);
+    const keepSessionDir = spec.keepSessionDir === true;
     const requireExistingSessionDir =
-      spec.requireExistingSessionDir === true || salonAcp?.requireExistingDir === true || Boolean(resumeSessionId);
+      spec.requireExistingSessionDir === true || Boolean(resumeSessionId);
     const explicitSessionKey = pickNonEmptyString(spec.sessionKey);
     const safeSessionMeta = isPlainObject(spec.sessionMeta)
       ? Object.fromEntries(
@@ -281,7 +280,7 @@ export function createAgyAcp({
                 },
               }
             : {}),
-          ...(includeWorktreeLifecycle && !isDirect && !salonAcp && !state.attachedWorkspace && state.prepared?.worktreeLifecycle
+          ...(includeWorktreeLifecycle && !isDirect && !state.attachedWorkspace && state.prepared?.worktreeLifecycle
             ? { worktreeLifecycle: state.prepared.worktreeLifecycle }
             : {}),
         };
@@ -340,8 +339,8 @@ export function createAgyAcp({
             throw new ContractError(
               ERROR_CODES.INVALID_INPUT,
               missing
-                ? '沙龙持久隔离目录不存在，请先由 worktrees.ensureSalonGeminiDir / ensureMemberSessionDir 创建。'
-                : '沙龙持久隔离目录不可用或非目录。',
+                ? '成员持久会话目录不存在，请先由 worktrees.ensureMemberSessionDir 创建。'
+                : '成员持久会话目录不可用或非目录。',
             );
           }
           state.ownedGeminiDir = explicitSessionDir;
@@ -371,7 +370,7 @@ export function createAgyAcp({
 
         await ctx.record({
           type: 'bound',
-          binding: buildBaseBinding({ includeWorktreeLifecycle: !isDirect && !salonAcp && !state.attachedWorkspace }),
+          binding: buildBaseBinding({ includeWorktreeLifecycle: !isDirect && !state.attachedWorkspace }),
           activityText: `${workerLabel} 执行目录已就绪，正在启动 ACP…`,
           message: state.attachedWorkspace
             ? `已重挂既有工作树 ${state.workspaceDir}`

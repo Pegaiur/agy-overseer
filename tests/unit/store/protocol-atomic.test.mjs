@@ -527,11 +527,12 @@ test('多成员 startCase 原子写入 initialTriggerPost 与 initialRuns，失�
       kind: 'solicit',
       fromMember: null,
       toMembers: ['e1', 'e2'],
-      payload: { independentReview: false, phase: 'consult' },
+      inputPostIdField: 'solicitPostId',
+      payload: { independentReview: false, phase: 'consult', turnContext: { stage: 'consult', round: 1 } },
     },
     initialRuns: [
-      { memberId: 'e1', purpose: 'research', access: 'read', adapter: 'agy-acp', input: { phase: 'consult' } },
-      { memberId: 'e2', purpose: 'research', access: 'read', adapter: 'codex-gpt', input: { phase: 'consult' } },
+      { memberId: 'e1', purpose: 'research', access: 'read', adapter: 'agy-acp', input: { phase: 'consult', turnContext: { stage: 'consult', round: 1 } } },
+      { memberId: 'e2', purpose: 'research', access: 'read', adapter: 'codex-gpt', input: { phase: 'consult', turnContext: { stage: 'consult', round: 1 } } },
     ],
   });
   assert.equal(okRes.receipt.runId, undefined);
@@ -541,6 +542,8 @@ test('多成员 startCase 原子写入 initialTriggerPost 与 initialRuns，失�
   assert.equal(okRes.case.currentQ, okRes.triggerPost.id);
   assert.equal(okRes.case.config.protocolVersion, PROTOCOL_VERSION);
   assert.ok(okRes.runs.every((r) => r.triggerPostId === okRes.triggerPost.id && r.status === 'starting'));
+  assert.ok(okRes.runs.every((r) => r.input?.solicitPostId === okRes.triggerPost.id));
+  assert.ok(okRes.runs.every((r) => r.input?.turnContext?.solicitPostId === okRes.triggerPost.id));
 
   // 预算不足时整笔回滚：零残留 Case / solicit / Run
   throwsContractError(

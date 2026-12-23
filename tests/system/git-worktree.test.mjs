@@ -22,13 +22,14 @@ import {
 } from '../../src/shared/worktree-retention.mjs';
 import { createCaseEngine } from '../../src/sidecar/case-engine.mjs';
 import { startIpc } from '../../src/sidecar/ipc.mjs';
-import { createProjectRegistry, createWorkspaceEngine } from '../../src/sidecar/projects.mjs';
+import { createWorkspaceEngine } from '../../src/sidecar/projects.mjs';
 import { createSceneOpener } from '../../src/sidecar/scene.mjs';
 import { createService } from '../../src/sidecar/service.mjs';
 import { createWorktreeRetentionObserver } from '../../src/sidecar/worktree-retention.mjs';
 import { makeActor, makeDispatchInput } from '../support/builders.mjs';
 import { withTempDir } from '../support/env.mjs';
 import { createFakeDriver } from '../support/fakes/driver.mjs';
+import { makeTestProjectRegistry } from '../support/fakes/git.mjs';
 import { createStoreHarness } from '../support/harness/store.mjs';
 
 const ACTOR_ROOT = makeActor({ subject: 'app-root:conv-ret-v4', conversationId: 'conv-ret-v4', projectIds: ['proj-a', 'proj-b'] });
@@ -85,11 +86,9 @@ function setupRetentionFixture(t, gitExe, prefix) {
   const gitB = initSimpleRepo(repoB, gitExe);
   const wtBaseDir = path.join(storeHarness.rootDir, 'worktrees');
   fs.mkdirSync(wtBaseDir, { recursive: true });
-  const projects = createProjectRegistry({
-    initialProjects: {
-      'proj-a': { projectId: 'proj-a', root: repoA },
-      'proj-b': { projectId: 'proj-b', root: repoB },
-    },
+  const projects = makeTestProjectRegistry({
+    'proj-a': { projectId: 'proj-a', root: repoA },
+    'proj-b': { projectId: 'proj-b', root: repoB },
   });
   const wsEngine = createWorkspaceEngine({ store: storeHarness.store, legacyRegistry: projects });
   const observer = createWorktreeRetentionObserver({ store: storeHarness.store, capacity: DEFAULT_WORKTREE_CAPACITY });

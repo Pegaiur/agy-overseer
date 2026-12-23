@@ -982,6 +982,34 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     return postRes.post;
   }
 
+  function appendTriggerPostAndPatchRunsInTx({ caseId, segment, triggerPost, runs = [], ts }) {
+    const createdTriggerPost = appendTriggerPostInTx({
+      caseId,
+      segment,
+      triggerPost,
+      ts,
+    });
+    const postIdField = triggerPost.inputPostIdField || null;
+    const patchSolicitCtx = createdTriggerPost.kind === 'solicit';
+    let effectiveRuns = runs;
+    if (postIdField || patchSolicitCtx) {
+      effectiveRuns = runs.map((spec) => {
+        const baseInput = isPlainObject(spec.input) ? { ...spec.input } : {};
+        if (postIdField) {
+          baseInput[postIdField] = createdTriggerPost.id;
+        }
+        if (patchSolicitCtx && isPlainObject(baseInput.turnContext)) {
+          baseInput.turnContext = {
+            ...baseInput.turnContext,
+            solicitPostId: createdTriggerPost.id,
+          };
+        }
+        return { ...spec, input: baseInput };
+      });
+    }
+    return { triggerPost: createdTriggerPost, runs: effectiveRuns };
+  }
+
   function reserveTriggerPostAndRunsInTx({
     caseRow,
     segment,
@@ -1006,30 +1034,16 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     let effectiveTriggerPostId = triggerPostId;
     let effectiveRuns = runs;
     if (hasTriggerPost) {
-      createdTriggerPost = appendTriggerPostInTx({
+      const appended = appendTriggerPostAndPatchRunsInTx({
         caseId: caseRow.id,
         segment,
         triggerPost,
+        runs,
         ts,
       });
+      createdTriggerPost = appended.triggerPost;
       effectiveTriggerPostId = createdTriggerPost.id;
-      const postIdField = triggerPost.inputPostIdField || null;
-      const patchSolicitCtx = createdTriggerPost.kind === 'solicit';
-      if (postIdField || patchSolicitCtx) {
-        effectiveRuns = runs.map((spec) => {
-          const baseInput = isPlainObject(spec.input) ? { ...spec.input } : {};
-          if (postIdField) {
-            baseInput[postIdField] = createdTriggerPost.id;
-          }
-          if (patchSolicitCtx && isPlainObject(baseInput.turnContext)) {
-            baseInput.turnContext = {
-              ...baseInput.turnContext,
-              solicitPostId: createdTriggerPost.id,
-            };
-          }
-          return { ...spec, input: baseInput };
-        });
-      }
+      effectiveRuns = appended.runs;
     }
     const effectiveReturnHoldForPostId =
       returnHoldForPostId !== null && returnHoldForPostId !== undefined
@@ -1307,7 +1321,7 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
       refundBudgetInTx,
       checkExclusiveKeysInTx,
       reserveAndInsertRunsInTx,
-      appendTriggerPostInTx,
+      appendTriggerPostAndPatchRunsInTx,
       reserveTriggerPostAndRunsInTx,
       settleRunInTx,
       recordRunPeerActionFailureInTx,
