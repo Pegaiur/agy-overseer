@@ -56,15 +56,47 @@ function inspectBundleAst(code: string, filename: string): BundleAstSummary {
   const stringLiterals: string[] = [];
   const propertyNames: string[] = [];
 
+  const FORBIDDEN_LOADER_NAMES = new Set(['createRequire', 'getBuiltinModule']);
+
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      staticImports.push(node.moduleSpecifier.text);
+      const specText = node.moduleSpecifier.text;
+      staticImports.push(specText);
+      const namedBindings = node.importClause?.namedBindings;
+      if (namedBindings && ts.isNamedImports(namedBindings)) {
+        for (const elem of namedBindings.elements) {
+          const importedName = elem.propertyName?.text ?? elem.name.text;
+          if (FORBIDDEN_LOADER_NAMES.has(importedName)) {
+            nonLiteralModuleLoads.push(`import:${importedName}`);
+          }
+        }
+      }
     } else if (
       ts.isExportDeclaration(node) &&
       node.moduleSpecifier &&
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
       staticImports.push(node.moduleSpecifier.text);
+    } else if (ts.isBindingElement(node)) {
+      const propName =
+        node.propertyName && ts.isIdentifier(node.propertyName)
+          ? node.propertyName.text
+          : node.propertyName && ts.isStringLiteralLike(node.propertyName)
+            ? node.propertyName.text
+            : ts.isIdentifier(node.name)
+              ? node.name.text
+              : '';
+      if (FORBIDDEN_LOADER_NAMES.has(propName)) {
+        nonLiteralModuleLoads.push(`destructure:${propName}`);
+      }
+    } else if (ts.isElementAccessExpression(node)) {
+      if (
+        node.argumentExpression &&
+        ts.isStringLiteralLike(node.argumentExpression) &&
+        FORBIDDEN_LOADER_NAMES.has(node.argumentExpression.text)
+      ) {
+        nonLiteralModuleLoads.push(`access:${node.argumentExpression.text}`);
+      }
     } else if (ts.isCallExpression(node)) {
       const expr = node.expression;
       const firstArg = node.arguments[0];
@@ -81,9 +113,8 @@ function inspectBundleAst(code: string, filename: string): BundleAstSummary {
           nonLiteralModuleLoads.push('require(non-literal)');
         }
       } else if (
-        (ts.isIdentifier(expr) && expr.text === 'createRequire') ||
-        (ts.isPropertyAccessExpression(expr) &&
-          (expr.name.text === 'createRequire' || expr.name.text === 'getBuiltinModule'))
+        (ts.isIdentifier(expr) && FORBIDDEN_LOADER_NAMES.has(expr.text)) ||
+        (ts.isPropertyAccessExpression(expr) && FORBIDDEN_LOADER_NAMES.has(expr.name.text))
       ) {
         nonLiteralModuleLoads.push('createRequire/getBuiltinModule');
       } else if (firstArg && ts.isStringLiteralLike(firstArg) && firstArg.text === 'node:sqlite') {
@@ -91,6 +122,9 @@ function inspectBundleAst(code: string, filename: string): BundleAstSummary {
       }
     } else if (ts.isPropertyAccessExpression(node)) {
       propertyNames.push(node.name.text);
+      if (FORBIDDEN_LOADER_NAMES.has(node.name.text)) {
+        nonLiteralModuleLoads.push(`property:${node.name.text}`);
+      }
     } else if (ts.isStringLiteralLike(node)) {
       stringLiterals.push(node.text);
     } else if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
@@ -125,6 +159,79 @@ function assertMetafileInputs(
       if (input.includes(`packages/${pkgDir}/`)) {
         throw new Error(`[build:${label}] 违反包隔离，禁止包含 packages/${pkgDir}/：${input}`);
       }
+    }
+  }
+}
+
+export function assertRuntimeBundleCodeAst(
+  label: 'run-mcp.mjs' | 'run-sidecar.mjs',
+  code: string,
+  options: {
+    readonly forbidAllSqlite: boolean;
+    readonly forbidStaticSqlite: boolean;
+    readonly maxBytes?: number;
+    readonly requiredTokens?: readonly string[];
+    readonly forbiddenTokens?: readonly string[];
+    readonly extraExternalImports?: readonly string[];
+    readonly metaSyncSqlite?: boolean;
+  },
+): void {
+  const bytes = Buffer.byteLength(code, 'utf8');
+  if (bytes <= 0) {
+    throw new Error(`[build:${label}] 产物为空文件。`);
+  }
+  if (options.maxBytes !== undefined && bytes >= options.maxBytes) {
+    throw new Error(`[build:${label}] 体积超限：${bytes} bytes >= ${options.maxBytes} bytes。`);
+  }
+
+  const ast = inspectBundleAst(code, label);
+  const allExternal = new Set([
+    ...(options.extraExternalImports ?? []),
+    ...ast.staticImports,
+    ...ast.dynamicImports,
+    ...ast.requireCalls,
+  ]);
+
+  for (const spec of allExternal) {
+    if (!spec.startsWith('node:')) {
+      throw new Error(`[build:${label}] 外部依赖仅允许 node:*，发现非法外部引用：${spec}`);
+    }
+  }
+
+  if (options.forbidAllSqlite) {
+    if (
+      allExternal.has('node:sqlite') ||
+      ast.stringLiterals.some((text) => text === 'node:sqlite' || text.includes('node:sqlite'))
+    ) {
+      throw new Error(`[build:${label}] 严禁任何 node:sqlite 引用（含静态与动态）。`);
+    }
+  }
+
+  if (
+    options.forbidStaticSqlite &&
+    (ast.staticImports.includes('node:sqlite') ||
+      ast.requireCalls.includes('node:sqlite') ||
+      options.metaSyncSqlite === true)
+  ) {
+    throw new Error(
+      `[build:${label}] 严禁静态导入或同步 require('node:sqlite')，必须使用动态 await import('node:sqlite')。`,
+    );
+  }
+
+  if (ast.nonLiteralModuleLoads.length > 0) {
+    throw new Error(
+      `[build:${label}] 严禁不可静态判定的模块加载表达式：${[...new Set(ast.nonLiteralModuleLoads)].join(', ')}。`,
+    );
+  }
+
+  for (const forbidden of options.forbiddenTokens ?? []) {
+    if (code.includes(forbidden)) {
+      throw new Error(`[build:${label}] 产物包含禁用令牌：${forbidden}`);
+    }
+  }
+  for (const required of options.requiredTokens ?? []) {
+    if (!code.includes(required)) {
+      throw new Error(`[build:${label}] 产物缺少必需启动诊断或参数标识：${required}`);
     }
   }
 }
@@ -174,29 +281,6 @@ export function assertNodeBundleIsolation(
     .filter((imp) => imp.external)
     .map((imp) => imp.path);
 
-  const ast = inspectBundleAst(code, label);
-  const allExternal = new Set([
-    ...metaExternalImports,
-    ...ast.staticImports,
-    ...ast.dynamicImports,
-    ...ast.requireCalls,
-  ]);
-
-  for (const spec of allExternal) {
-    if (!spec.startsWith('node:')) {
-      throw new Error(`[build:${label}] 外部依赖仅允许 node:*，发现非法外部引用：${spec}`);
-    }
-  }
-
-  if (options.forbidAllSqlite) {
-    if (
-      allExternal.has('node:sqlite') ||
-      ast.stringLiterals.some((text) => text === 'node:sqlite' || text.includes('node:sqlite'))
-    ) {
-      throw new Error(`[build:${label}] 严禁任何 node:sqlite 引用（含静态与动态）。`);
-    }
-  }
-
   const metaSyncSqlite = Object.values(metafile.outputs)
     .flatMap((out) => out.imports)
     .some(
@@ -206,33 +290,15 @@ export function assertNodeBundleIsolation(
         (imp.kind === 'import-statement' || imp.kind === 'require-call'),
     );
 
-  if (
-    options.forbidStaticSqlite &&
-    (ast.staticImports.includes('node:sqlite') ||
-      ast.requireCalls.includes('node:sqlite') ||
-      metaSyncSqlite)
-  ) {
-    throw new Error(
-      `[build:${label}] 严禁静态导入或同步 require('node:sqlite')，必须使用动态 await import('node:sqlite')。`,
-    );
-  }
-
-  if (ast.nonLiteralModuleLoads.length > 0) {
-    throw new Error(
-      `[build:${label}] 严禁不可静态判定的模块加载表达式：${[...new Set(ast.nonLiteralModuleLoads)].join(', ')}。`,
-    );
-  }
-
-  for (const forbidden of options.forbiddenTokens ?? []) {
-    if (code.includes(forbidden)) {
-      throw new Error(`[build:${label}] 产物包含禁用令牌：${forbidden}`);
-    }
-  }
-  for (const required of options.requiredTokens ?? []) {
-    if (!code.includes(required)) {
-      throw new Error(`[build:${label}] 产物缺少必需启动诊断或参数标识：${required}`);
-    }
-  }
+  assertRuntimeBundleCodeAst(label, code, {
+    forbidAllSqlite: options.forbidAllSqlite,
+    forbidStaticSqlite: options.forbidStaticSqlite,
+    maxBytes: options.maxBytes,
+    requiredTokens: options.requiredTokens,
+    forbiddenTokens: options.forbiddenTokens,
+    extraExternalImports: metaExternalImports,
+    metaSyncSqlite,
+  });
 }
 
 export function assertBoardHtmlIsolation(

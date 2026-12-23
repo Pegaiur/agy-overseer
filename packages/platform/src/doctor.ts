@@ -99,6 +99,12 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
         status: 'skipped',
         detail: '当前未发现活跃 Sidecar 运行态文件。',
       });
+    } else if (state.profile !== options.layout.profile) {
+      throw new ContractError(
+        ERROR_CODES.INSTANCE_MISMATCH,
+        `运行态文件属于 ${state.profile} 通道，与当前诊断通道 ${options.layout.profile} 不匹配，已拒绝跨通道探测。`,
+        { details: { expectedProfile: options.layout.profile, actualProfile: state.profile } },
+      );
     } else {
       const client = new IpcClient({
         host: state.host,

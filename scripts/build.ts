@@ -198,6 +198,32 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
   return readme;
 }
 
+/** 生成按 profile 匹配的随包 rules/AGENTS.md（release 通道纯净无 next 通道示例，next 沿用 plugin/rules/AGENTS.md）。 */
+export function buildBundledRulesAgents(
+  profile: PluginProfile = 'release',
+  repoRoot: string = REPO_ROOT,
+): string {
+  if (profile === 'next') {
+    const sourcePath = path.join(repoRoot, 'plugin', 'rules', 'AGENTS.md');
+    const lstat = fs.lstatSync(sourcePath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error(`[build:rules/AGENTS.md] 源文件必须为普通文件且不得为符号链接：${sourcePath}`);
+    }
+    return fs.readFileSync(sourcePath, 'utf8');
+  }
+
+  const identity = resolvePluginIdentity(profile);
+  return [
+    `# ${identity.displayName} — 插件运行规则`,
+    '',
+    '- **纯竞态内核**：目录访问、文件读写与工具审批由宿主 Harness 负责；AGY Overseer 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。',
+    '- **防滑向 Orca 红线**：禁止将 Overseer 扩展为通用命令透传器、PTY 终端、聊天窗口或自动 `git merge/push` 编排器。',
+    `- **单飞与通道隔离**：使用独立 \`PLUGIN_DATA\`、规范 MCP Server 标识（\`${identity.mcpServerName}\`）与临时工作树目录（\`%TEMP%\\${identity.worktreeDirName}\`），严禁跨实例串台。`,
+    '- **状态真实性**：写请求发出后若遇断线或超时，严禁自动重投；须先经只读 `overseer_query` 核实账本状态。',
+    '',
+  ].join('\n');
+}
+
 interface CompiledStaticOutputs {
   readonly mcpCode: string;
   readonly sidecarCode: string;
@@ -352,7 +378,7 @@ function assembleBundleAtomically(
 
     writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile), null, 2)}\n`);
     writeStagedFile(stagingDir, 'mcp_config.json', `${JSON.stringify(buildMcpConfigJson(profile), null, 2)}\n`);
-    copyStagedSourceFile(stagingDir, 'rules/AGENTS.md', path.join(repoRoot, 'plugin', 'rules', 'AGENTS.md'));
+    writeStagedFile(stagingDir, 'rules/AGENTS.md', buildBundledRulesAgents(profile, repoRoot));
     copyStagedSourceFile(
       stagingDir,
       'skills/overseer/SKILL.md',

@@ -80,11 +80,16 @@
   - 落地 11 文件纯静态单层插件包唯一白名单 `scripts/bundle-manifest.ts`、仓根实测第三方声明 `NOTICE`、规范化 `plugin/plugin.json`（精确 8 规范键无 `disabled`）与 `plugin/mcp_config.json`、`packages/platform/src/startup-guard.ts`（`--plugin-root=`/`--plugin-data=` 与 4 启动守卫标识）及 `scripts/build.ts` / `scripts/build-guards.ts`（同卷暂存零符号链接原子装配、`esbuild` IIFE `board.html` `vm.Script` 语法与 `< 10 MiB` 门禁、`run-mcp.mjs`/`run-sidecar.mjs` `< 16 MiB` 与三驱动 `metafile` 校验）；
   - 更新活体 Spec `docs/specs/runtime-packaging.md`（158 行）与 `docs/specs/case-protocol.md`（151 行），勾选 `docs/plan-rewrite.md` Wave 5 全 4 项 `[x]`，并补齐 `tests/unit/ui/*`、`tests/integration/gate5-board-ui-and-projection.test.ts`、`tests/system/gate5-bundle-11files.test.ts` 与架构无环/CSS/HTML 守卫；
   - R3 终审 4 项精确阻塞缺陷 + 1 项提示保留由协调者就地合修并补齐 `tests/unit/ui/board-r3-regressions.test.ts`（`computeBlindHiddenSets` 沿 `refPostId`/`triggerPostId`/`sourceRunId`/`parentRunId` 传递闭环屏蔽缺 `hidden` 标记子答卷、`loadRunDetail`/`loadCaseDetail` 绑定 `filterGeneration` 并在筛选切换后裁剪脱离结果集的选中项及自动重拉版本升级的留存 Case 详情、Case 详情续页 `TOO_LARGE` 自适应缩页直至 1 且未确认达末页记 `incompleteCaseDetailIds` 拒绝将旧提问标为最新、静默 3s 轮询礼让同代在途列表刷新杜绝慢响应饥饿、`STALE_CONTROL` 刷新后保留错误横幅提示），6 项离线验证全绿（`test:all` `242/242 PASS`）。
+- **Wave 6（止步 Gate 6 人工 GA 审批点）落地与 R3 双盲审收口（ZIP32 发布验包流水线、`--profile=next` 隔离实机联调与离线副本接管/回退演练）**：
+  - 新增纯 Node 零外部依赖 `scripts/zip.ts`（确定性单卷 ZIP32 打包与 EOCD/CD/LFH 一致性、防符号链接/防大小写重复/32MiB 单项 & 64MiB 总计/CRC32 严格校验）与 `scripts/release.ts`（`createReleaseArchive` + `verifyReleaseArchive` 完整落实 10 项验包门禁、复跑 AST 隔离检查、全文本路径泄漏扫描及失败自动清理 `.zip`/`.zip.sha256`），同步优化 `scripts/build.ts#buildBundledRulesAgents` 按 profile 输出纯净 `rules/AGENTS.md`；
+  - 新增 `scripts/live.ts`（强制 `--profile=next`、`assertLiveIsolation` 双向隔离校验与固定工作树根防链接重定向）与 `tests/live/isolated-live-harness.test.ts`（诚实探活三平级驱动，缺失驱动诚实 `SKIP` 不降档），4 条离线测试脚本强排 `tests/live/` 保持不变；
+  - 新增 `scripts/takeover-rehearsal.ts` 与 `scripts/takeover-helpers.ts`（全分步隔离校验、OS 内核单飞锁归属核验、停旧前后只读双门禁拦未释放 `unknown` 与未终态 Run、SHA-256 备份、验包解压切换、隔离 MCP 实启验证与两阶段原子回退恢复）；
+  - 更新 `docs/specs/runtime-packaging.md`（163 行，清偿发布归档债务）并勾选 `docs/plan-rewrite.md` Wave 6 全 4 项 `[x]`（严格保留 `docs/plan-rewrite*.md` 待 Gate 6 人工审批 GA 后再 `git rm`）；
+  - R3 终审 4 项精确阻塞缺陷由协调者就地合修并补齐 `tests/system/gate6-r3-regressions.test.ts`（运行态缺失时仍核验 OS 内核单飞锁已释放防备份变化中 SQLite、演练显式 `childEnv.TEMP` 停旧前统一过隔离守卫杜绝落入 `<TEMP>/agy-overseer-data`、双目录两阶段原子回退 `replaceDirectoryPairAtomically` 防 Windows `EBUSY` 残留旧插件+新数据混用、`assertLiveIsolation` 核验固定工作树根规范等价防同 `%TEMP%` 内链接重定向），6 项离线验证 + `pnpm run live` 全绿（`test:all` `256/256 PASS`）。
 
 ## 债务记录（文件#符号 + 偿还条件）
 
 - `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`，按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
-- `scripts/build.ts#assembleRelease`：Wave 5B 已闭环 11 文件单层静态包原子装配与双 profile 仓外验包；发布归档 ZIP + `.sha256`、`verifyReleaseArchive` 与隔离实机联调将于 Wave 6 补齐并清偿。**偿还条件**：Wave 6 闭环 Gate 6 预检后清偿。
 
 ## 意外发现
 

@@ -246,10 +246,10 @@ flowchart TD
 - **止损 Gate 5**：任一浏览器隔离、盲审投影或 11 文件完包校验未过，不得进入 Wave 6。
 
 #### Wave 6 — 发行流水线、隔离实机联调与 GA 切换审批
-- [ ] 实现 `scripts/release.ts`：生成发布 ZIP + `.sha256` 并执行 `verifyReleaseArchive` 校验
-- [ ] 实现 `scripts/live.ts --profile=next` 与 `tests/live/` 隔离实机联调（强校验 `PLUGIN_DATA` 绝不指向现役目录，临时目录限定 `%TEMP%\agy-overseer-next-worktrees`）
-- [ ] 完成离线副本接管与可回退演练（排空 → 无未释放 `unknown` → 停旧 → 备份 → 切换 → 回退验证）
-- [ ] 形成发布前诚实核查清单：实证现役插件目录与现役库零改动；涉及 Playwright / Chromium E2E 先申请提权；缺真实驱动条目诚实标为“未实测”；无法隔离验证条目诚实标为“待授权正式切换前实测”
+- [x] 实现 `scripts/release.ts`：生成发布 ZIP + `.sha256` 并执行 `verifyReleaseArchive` 校验
+- [x] 实现 `scripts/live.ts --profile=next` 与 `tests/live/` 隔离实机联调（强校验 `PLUGIN_DATA` 绝不指向现役目录，临时目录限定 `%TEMP%\agy-overseer-next-worktrees`）
+- [x] 完成离线副本接管与可回退演练（排空 → 无未释放 `unknown` → 停旧 → 备份 → 切换 → 回退验证）
+- [x] 形成发布前诚实核查清单：实证现役插件目录与现役库零改动；涉及 Playwright / Chromium E2E 先申请提权；缺真实驱动条目诚实标为“未实测”；无法隔离验证条目诚实标为“待授权正式切换前实测”
 - **止损 Gate 6（GA 切换人工审批点）**：须经用户/协调者明确授权后，方可切换正式 `PLUGIN_IDENTITY = agy-overseer` 执行停机接替；全部收尾回写所属域 Spec 后，按 Tier 2 纪律执行 `git rm docs/plan-rewrite.md docs/plan-rewrite-notes.md`。
 
 ---

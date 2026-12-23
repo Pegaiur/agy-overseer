@@ -102,14 +102,20 @@ export function assertIsolatedNextDataDir(
   pluginDataDir: string,
   homeDir: string = os.homedir(),
   resolveReal: RealpathResolver = fs.realpathSync.native,
+  tempDir: string = os.tmpdir(),
 ): void {
   const resolvedData = realpathSafe(pluginDataDir, resolveReal);
   const resolvedHome = realpathSafe(homeDir, resolveReal);
+  const resolvedTemp = realpathSafe(tempDir, resolveReal);
   const forbiddenDirs = [
     path.join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-overseer'),
     path.join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-overseer-data'),
     path.join(resolvedHome, '.gemini', 'antigravity', 'plugins', 'agy-overseer'),
     path.join(resolvedHome, '.codex'),
+    path.join(resolvedHome, '.hermes'),
+    path.join(resolvedTemp, 'agy-overseer-data'),
+    path.join(resolvedTemp, 'agy-overseer-worktrees'),
+    path.join(resolvedTemp, 'agy-overseer-signals'),
   ].map((dir) => realpathSafe(dir, resolveReal));
 
   for (const forbidden of forbiddenDirs) {
@@ -179,7 +185,7 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
   const pluginDataDir = realpathSafe(rawPluginDataDir);
 
   if (profile === 'next') {
-    assertIsolatedNextDataDir(pluginDataDir, homeDir);
+    assertIsolatedNextDataDir(pluginDataDir, homeDir, fs.realpathSync.native, tempDir);
   }
 
   const mcpEntryPath =

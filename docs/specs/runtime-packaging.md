@@ -6,7 +6,7 @@
 
 1. **并行零干扰红线**：
    - `next` profile 物理独立于现役 `agy-overseer` 插件，固定使用 `agy-overseer-next` 插件名、`overseer-next` MCP Server 标识、`ui://agy-overseer-next/board.html` 资源 URI 与 `%TEMP%\agy-overseer-next-worktrees` 工作树目录。
-   - `packages/platform/src/layout.ts#assertIsolatedNextDataDir` 在 `profile === 'next'` 时强校验 `PLUGIN_DATA` 绝不指向现役 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`、现役数据目录或 `~/.codex`，命中即以 `ContractError(INVALID_ARGUMENT)` Fail-Closed 阻断。
+   - `packages/platform/src/layout.ts#assertIsolatedNextDataDir` 在 `profile === 'next'` 时强校验 `PLUGIN_DATA` 绝不指向现役 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`、现役数据目录、`~/.codex` 或 `~/.hermes`，命中即以 `ContractError(INVALID_ARGUMENT)` Fail-Closed 阻断；`scripts/live.ts` 强制仅允许 `--profile=next` 且工作树限定于 `%TEMP%\agy-overseer-next-worktrees`，`scripts/takeover-rehearsal.ts` 仅允许在显式隔离目录内演练。
 2. **精确 7 包扁平单向 DAG 与纯浏览器 UI 硬隔离**：
    - `packages/` 仅允许 `protocol`、`platform`、`store`、`drivers`、`sidecar`、`mcp`、`ui` 7 个扁平子包，禁止嵌套子包目录；全部声明 `private: true`、`type: "module"`、`workspace:*` 互连且 `exports` 直指 `./src/*.ts`。
    - `@ovsr/protocol` 严禁 `node:*`、DOM 或任何第三方依赖；`@ovsr/protocol/ui` 可达闭包零 `tools.ts`、零主持工具名。
@@ -42,9 +42,10 @@
 - UI 内部模块：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/shell.ts#createBoardShell`、`packages/ui/src/run-card.ts#renderRunDetailPanel`、`packages/ui/src/case-card.ts#renderCaseDetailPanel`、`packages/ui/src/primitives.ts#resolveCaseExitDisplay`、`packages/ui/src/markdown.ts#renderSafeMarkdown`
 
 ### 11 文件静态包、配置与守卫测试
-- 白名单与静态构建：`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build-guards.ts#assertNodeBundleIsolation`、`scripts/build-guards.ts#assertBoardHtmlIsolation`、`scripts/version.ts#checkVersionSync`
+- 白名单与静态构建：`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build.ts#buildBundledRulesAgents`、`scripts/build-guards.ts#assertNodeBundleIsolation`、`scripts/build-guards.ts#assertRuntimeBundleCodeAst`、`scripts/build-guards.ts#assertBoardHtmlIsolation`、`scripts/version.ts#checkVersionSync`
+- 发行归档、实机隔离与接管演练：`scripts/zip.ts#createZipFromDirectory`、`scripts/zip.ts#readZipEntries`、`scripts/zip.ts#extractZipToDirectory`、`scripts/release.ts#createReleaseArchive`、`scripts/release.ts#verifyReleaseArchive`、`scripts/live.ts#assertLiveIsolation`、`scripts/live.ts#runIsolatedLiveTests`、`scripts/takeover-rehearsal.ts#assertRehearsalPathIsolated`、`scripts/takeover-rehearsal.ts#assertRehearsalPathsIsolated`、`scripts/takeover-rehearsal.ts#checkUnreleasedUnknownRuns`、`scripts/takeover-rehearsal.ts#checkIncompleteActiveRuns`、`scripts/takeover-rehearsal.ts#runTakeoverRehearsal`
 - TS 三分层配置：`packages/protocol/tsconfig.json`、`packages/ui/tsconfig.json`（配合仓根 `tsconfig.base.json`、`tsconfig.node.json`）
-- 守卫与测试套件：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`、`tests/support/mem-dom.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts`
+- 守卫与测试套件：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`、`tests/support/mem-dom.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts`、`tests/system/gate6-release-and-takeover.test.ts`、`tests/system/gate6-rework-regressions.test.ts`、`tests/live/isolated-live-harness.test.ts`
 
 ## 核心契约表
 
@@ -111,6 +112,8 @@ flowchart LR
 | `run-mcp.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `store/drivers/sidecar/ui`、零 `node:sqlite`、必含 `peer-server.ts`、4 守卫标识与 `--plugin-root=`/`--plugin-data=`、禁 `repo-root.json`/`DEV_LOCATOR_MISSING` |
 | `run-sidecar.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `mcp/ui`、必含 `agy-acp.ts`/`codex-gpt.ts`/`hermes-acp.ts`/`worktrees.ts`/`source-context.ts`、禁静态 `node:sqlite`、含 4 守卫标识 |
 | `dist/board.html` 门禁 | `< 10 MiB`、IIFE、`vm.Script` 语法合法、前 1024 B UTF-8、单 `<style>`/单 `<script>`、含 `#overseer-root` 与 `overseer_board_list`、零 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`node:`/5 主持工具令牌/裸闭合/`<!--`/`.ov-salon-` |
+| 发行 ZIP32 与 `verifyReleaseArchive` | 单卷确定性 ZIP32（`<pluginName>-v<version>-win-local.zip` + 唯一行 `.zip.sha256`）、头一致性/无跨卷/无 ZIP64/Store&Deflate/无符号链接/32 MiB 单项 & 64 MiB 总计/CRC32 核验、唯一 `<pluginName>/` 根精确 11 文件、全文本零本机路径泄漏、重复执行双运行包 AST 安全导入断言，验包失败立即删除本次 `.zip` 与 `.zip.sha256` |
+| 离线接管与回退演练门禁 | `scripts/takeover-rehearsal.ts` 全分步强拦截现役/正式默认/仓内路径并限定隔离临时目录，校验 OS 内核单飞锁归属防误触外部实例；按序执行排空预检 → 只读双门禁（未释放 `unknown` + 未终态在途 Run）→ 停旧与备份 → 验包切换与精确历史点查（异常自动停新回退）→ 逐字节摘要回退与旧版复启 |
 
 ### 4. `RuntimeLayout`、双 Profile 身份与 IPC 错误矩阵
 
@@ -135,15 +138,16 @@ flowchart LR
 | `isWrite: true` 发后断线或超时 | `IpcClient#request` | `WRITE_UNCERTAIN` | `retryable: false`，严禁自动重投 |
 | 同 `PLUGIN_DATA` 并发启动 | `startSidecar` 内核排他端点 | `BUSY` 或安全复用 | 崩溃由内核自动回收，保证单一活跃 Sidecar |
 
-### 5. 离线校验命令与 Gate 5 必打穿接缝
+### 5. 离线校验命令与 Gate 5 / Gate 6 必打穿接缝
 
 | 命令 / 接缝 | 覆盖与实证锚点 |
 | :--- | :--- |
 | `pnpm typecheck` / `pnpm run version:check` | 三套 `tsconfig` 零错误；根/协议/7 子包/`plugin/plugin.json` 版本与规范 8 键完全同步 |
 | `pnpm run test:portable` / `pnpm test` | `tests/unit/protocol` + `tests/unit/ui` 零 Node I/O；`tests/architecture` AST 分层/无环/CSS/卫生/Spec 守卫含负向自检 |
-| `pnpm run build` / `pnpm test:all` | 输出双静包 + `board.html` + 11 文件单层目录；全量离线套件强排 `tests/live/` |
-| Gate 0 / Gate 2 静包闭环 | `tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts` 验证仓外零 `node_modules` 实启、防双启动、ACP/`worktrees`/写后断线不重投 |
-| Gate 5 11 文件单层静包与 `resources/read` | `tests/system/gate5-bundle-11files.test.ts` 验证 `next`/`release` 双 profile 精准 11 文件、无符号链接、仓外零 `node_modules` 实启 `run-mcp.mjs` 读取真实 `dist/board.html` |
+| `pnpm run build` / `pnpm run release` / `pnpm test:all` | 输出双静包 + `board.html` + 11 文件单层目录与校验过的发行 ZIP/`.sha256`；全量离线套件强排 `tests/live/` |
+| `pnpm run live`（隔离实机联调） | 经 `scripts/live.ts --profile=next` 强校验隔离目录后运行 `tests/live/isolated-live-harness.test.ts`，缺驱动诚实跳过不伪造通过 |
+| Gate 0 / Gate 2 / Gate 5 静包闭环 | `tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts` 实证仓外零 `node_modules` 实启、ACP/`worktrees`/写后不重投、11 文件白名单与 `resources/read` |
+| Gate 6 发行验包与离线副本接管/回退 | `tests/system/gate6-release-and-takeover.test.ts` 实证双 profile ZIP32 打包验包、9 类负向篡改与失败自清理、排空/未释放 `unknown` 门禁/备份/切换/逐字节回退与 `scripts/live.ts` Fail-Closed 守卫 |
 
 ## 变更决策与待偿债务
 
@@ -153,6 +157,7 @@ flowchart LR
 - **双静包规范 CLI 参数与启动诊断守卫（Wave 5B）**：`packages/platform/src/startup-guard.ts` 统一解析 `--plugin-root=`/`--plugin-data=` 与校验 4 类启动守卫标识（`PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE`），文本不硬编码 `node:sqlite`，满足 `run-mcp.mjs` 零 SQLite 引用与双入口统一诊断要求。
 - **纯浏览器零框架看板 8+1 模块化与 IIFE 内联（Wave 5B）**：`@ovsr/ui` 拆分为严格无环的 8 核心模块 + 唯一自动挂载 `boot.ts`；`index.ts` 仅暴露 4 个运行时导出且导入零副作用；`dist/board.html` 采用 `esbuild` `iife/es2022` 并通过 `node:vm` `Script` 与三重 DOM HTML API 拦截校验。
 
+- **纯 Node 零依赖 ZIP32 发行流水线、隔离实机与离线接管演练（Wave 6）**：`scripts/zip.ts` 仅依赖 `node:*` 实现确定性单卷 ZIP32 打包与严格解析校验；`scripts/release.ts` 集成 `checkVersionSync`、`assembleRelease`（含按 profile 区分纯净 `rules/AGENTS.md`）与 `verifyReleaseArchive`（复跑 `assertRuntimeBundleCodeAst` 与全文本路径泄漏扫描，失败即删归档与摘要）；`scripts/live.ts` 强制 `--profile=next` 隔离执行 `tests/live/`；`scripts/takeover-rehearsal.ts` 在隔离副本上完成排空、未释放 `unknown` 阻断、备份、验包切换与逐字节回退验证，严格止步于 Gate 6 人工 GA 审批点。
+
 ### 待偿债务（随后续波次清偿）
-- **发布归档 ZIP + `.sha256` 与 `verifyReleaseArchive` 校验**：位置 `scripts/build.ts#assembleRelease`（Wave 5B 已清偿 11 文件单层静态包原子装配与双 profile 系统验包）；偿还条件：Wave 6 落地发布归档打包与校验脚本后删行。
 - **Node.js `22.13.x` 最低基线实机回归**：位置 `scripts/build.ts#buildAll`（当前以 `target: 'node22'` 在本机 Node 22.22.x 实测通过）；偿还条件：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 静包冒烟通过后删行。
