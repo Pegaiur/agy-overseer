@@ -123,6 +123,7 @@ export function openCaseStore({
     reserveRuns: casesDomain.reserveRuns,
     bindWorkspace: casesDomain.bindWorkspace,
     reattachWorkspace: casesDomain.reattachWorkspace,
+    getWorkspaceById: casesDomain.getWorkspaceById,
     applyRunEvent: casesDomain.applyRunEvent,
     settleRun: casesDomain.settleRun,
     recordRunPeerActionFailure: casesDomain.recordRunPeerActionFailure,

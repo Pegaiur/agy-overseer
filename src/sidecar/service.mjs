@@ -338,7 +338,7 @@ export function createService({
     (typeof store?.listWorkspacesForRetention === 'function'
       ? createWorktreeRetentionObserver({
           store,
-          hasActiveHandle: () => false,
+          hasActiveHandle: (runId) => Boolean(runId && caseEngine?.hasActiveHandle?.(runId)),
           isDraining: () => draining || disposingCount > 0,
           clock,
         })

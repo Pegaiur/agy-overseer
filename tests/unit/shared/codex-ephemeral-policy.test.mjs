@@ -102,6 +102,11 @@ test('resolveCodexEphemeralPolicy：强制隔离轮、默认临时、显式三�
       expect: { ephemeral: false, defaultEphemeral: false, suppressCaseThreadId: false },
     },
     {
+      name: 'runInput 同时含 ephemeral:true 与 threadId 时返回 ephemeral:false 与 reason=explicit_thread',
+      args: { template: 'single', caseConfig: {}, adapter: 'codex-gpt', runInput: { ephemeral: true, threadId: 'thr-run-1', turnContext: { stage: 'single' } } },
+      expect: { ephemeral: false, defaultEphemeral: false, suppressCaseThreadId: false, reason: 'explicit_thread' },
+    },
+    {
       name: '非盲 consult 显式 ephemeral:false 的 ask_return 保持持久',
       args: { template: 'consult', caseConfig: { independentReview: false, ephemeral: false }, adapter: 'codex-gpt', runInput: { phase: 'ask_return', turnContext: { stage: 'consult', via: 'ask_return' } } },
       expect: { ephemeral: false, defaultEphemeral: false },

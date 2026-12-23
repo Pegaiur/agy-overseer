@@ -94,6 +94,8 @@ test('1. sidecar/workers：局部坏预设隔离、v1/v2 热加载与 Hermes 60s
 });
 
 test('2. createHermesProbeCache 有界超时：单飞合并、超时诚实报错并缓存失败 TTL、支持 late settle 恢复与 invalidate 隔离', async () => {
+  const keepAlive = setInterval(() => {}, 1_000);
+  try {
   let now = 10_000;
   let calls = 0;
   const resolvers = [];
@@ -166,6 +168,9 @@ test('2. createHermesProbeCache 有界超时：单飞合并、超时诚实报错
   assert.equal(abortRes.hermesReason, 'ETIMEDOUT');
   assert.equal(receivedTimeout, 40);
   assert.equal(receivedSignal?.aborted, true);
+  } finally {
+    clearInterval(keepAlive);
+  }
 });
 
 test('3. sidecar/workers：坏 slots.adapter、坏 driverPriority 局部隔离与未知顶层键/超 16 预设截断', (t) => {
@@ -299,4 +304,30 @@ test('4. createCodexProbeCache.invalidate() 真正中止在途子进程并保持
   const cachedAfterLate = await cache.probe();
   assert.equal(cachedAfterLate.codexAvailable, true);
   assert.equal(callIndex, 2, '旧代际结果不得回填或污染缓存');
+});
+
+test('TD-P3-6：Hermes 探测超时定时器调用 unref()，避免悬留阻塞进程退出', async () => {
+  let unrefCalled = false;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const handle = realSetTimeout(fn, ms, ...args);
+    const origUnref = handle.unref?.bind(handle);
+    handle.unref = () => {
+      unrefCalled = true;
+      return origUnref ? origUnref() : handle;
+    };
+    return handle;
+  };
+  try {
+    const cache = createHermesProbeCache({
+      probeHermes: async () => ({ available: true, exe: 'hermes.exe' }),
+    });
+    const res = await cache.probe();
+    assert.equal(res.hermesAvailable, true);
+    assert.equal(unrefCalled, true);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
 });

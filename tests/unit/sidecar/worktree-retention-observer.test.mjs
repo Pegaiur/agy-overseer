@@ -378,3 +378,33 @@ test('TD-P1-9：inspectTargetWorktree 在后台扫描在途时复用单飞合并
   assert.equal(statCalls, 1);
   assert.deepEqual(inspectRes.worktreeBuffer, { state: 'room', capacity: 2, present: 1 });
 });
+
+test('TD-P2-7：revalidateRun 闭案后优先调用 store.getWorkspaceById O(1) 主键查询而非全表扫描', async (t) => {
+  const tmpDir = withTempDir(t, 'ovsr-ret-pk-');
+  const wtDir = path.join(tmpDir, 'wt-closed');
+  fs.mkdirSync(wtDir, { recursive: true });
+
+  let pkCalls = 0;
+  let scanCalls = 0;
+  const store = {
+    getRun: () => ({ id: 'run-closed-1', caseId: 'case-closed-1', workspaceId: 'ws-pk-1', binding: {} }),
+    getCase: () => ({ id: 'case-closed-1', state: 'closed', workspaces: [] }),
+    getWorkspaceById: (id) => {
+      pkCalls += 1;
+      return id === 'ws-pk-1' ? { id: 'ws-pk-1', kind: 'worktree', checkoutRoot: wtDir } : null;
+    },
+    listWorkspacesForRetention: () => {
+      scanCalls += 1;
+      throw new Error('不应触发 O(N) listWorkspacesForRetention 扫描');
+    },
+  };
+
+  const observer = createWorktreeRetentionObserver({ store });
+  const res = await observer.revalidateRun('run-closed-1');
+  assert.equal(pkCalls, 1);
+  assert.equal(scanCalls, 0);
+  assert.equal(res.applies, true);
+  assert.equal(res.worktreeState, 'available');
+  assert.equal(res.verifiedWorktreePath, wtDir);
+  observer.dispose();
+});

@@ -393,3 +393,45 @@ test('7. L1 plugin-install.mjs：严格校核 mcp_config.json 顶层 timeoutSeco
   mutateAndAssertReject('overseer_wait 设 eager:true', (c) => { c.mcpServers.overseer.tools.overseer_wait.eager = true; });
   mutateAndAssertReject('tools 包含多余工具', (c) => { c.mcpServers.overseer.tools.overseer_dispatch = { background: 'always' }; });
 });
+
+test('8. TD-P2-6：只读 ipc.call（如 reconcile）透传请求取消 signal，写操作不透传外部取消信号', async (t) => {
+  const seen = [];
+  const mcp = await createMcpHarness(t, {
+    ipc: {
+      async call(req, opts) {
+        seen.push({ op: req.op, view: req.input?.view, hasSignal: opts?.signal instanceof AbortSignal });
+        return { ok: true, data: { op: req.op } };
+      },
+    },
+  });
+
+  const readCtl = new AbortController();
+  await mcp.server.handleMessage(
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'overseer_query', arguments: { view: 'reconcile', runId: 'r-rec-sig' } },
+    },
+    { signal: readCtl.signal },
+  );
+
+  const writeCtl = new AbortController();
+  await mcp.server.handleMessage(
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'overseer_dispatch',
+        arguments: { requestId: 'req-w-sig', projectId: 'dev', purpose: 'research', prompt: 'hi' },
+      },
+    },
+    { signal: writeCtl.signal },
+  );
+
+  assert.deepEqual(seen, [
+    { op: 'query', view: 'reconcile', hasSignal: true },
+    { op: 'dispatch', view: undefined, hasSignal: false },
+  ]);
+});

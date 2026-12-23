@@ -4,7 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { runDoctor } from '../../../src/ctl/doctor.mjs';
+import {
+  FORBIDDEN_BUNDLE_PATHS,
+  STATIC_BUNDLE_FILES,
+  STATIC_RUNTIME_REQUIRED_FILES,
+} from '../../../src/ctl/bundle-manifest.mjs';
 import { WORKERS_FILENAME } from '../../../src/ctl/workers.mjs';
+import {
+  FORBIDDEN_BUNDLE_PATHS as COMMON_FORBIDDEN_BUNDLE_PATHS,
+  STATIC_BUNDLE_FILES as COMMON_STATIC_BUNDLE_FILES,
+  STATIC_RUNTIME_REQUIRED_FILES as COMMON_STATIC_RUNTIME_REQUIRED_FILES,
+} from '../../../scripts/lib/common.mjs';
 import { IPC_MAJOR, OVERSEER_VERSION } from '../../../src/shared/contract.mjs';
 import { withTempDir } from '../../support/env.mjs';
 
@@ -208,4 +218,12 @@ test('2. ctl/doctor：探测 overseer-v4.sqlite、hermes 缺失披露、v4 健�
   const missingHermesExec = resMissingHermes.checks.find((c) => c.id === 'executors');
   assert.equal(missingHermesExec.status, 'warn');
   assert.match(missingHermesExec.next, /hermes-acp/);
+});
+
+test('TD-P2-11：静态包白名单由 src/ctl/bundle-manifest.mjs 单一真相源导出并与 scripts/lib/common.mjs 引用同一对象', () => {
+  assert.equal(COMMON_STATIC_BUNDLE_FILES, STATIC_BUNDLE_FILES);
+  assert.equal(COMMON_STATIC_RUNTIME_REQUIRED_FILES, STATIC_RUNTIME_REQUIRED_FILES);
+  assert.equal(COMMON_FORBIDDEN_BUNDLE_PATHS, FORBIDDEN_BUNDLE_PATHS);
+  assert.equal(STATIC_BUNDLE_FILES.length, 11);
+  assert.equal(STATIC_RUNTIME_REQUIRED_FILES.length, 8);
 });

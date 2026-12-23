@@ -494,7 +494,7 @@ export async function prepareOrResumeCodexThread({
           status: 'blocked',
           reason: 'external_thread_activity',
           preStartBlocked: true,
-          activityText: '无法核验沙龙专属线程最新轮次，已停止投递',
+          activityText: '无法核验当前协作线程最新轮次，已停止投递',
           message: '恢复专属线程前只读 thread/read 失败：' + String(err?.message || err),
           binding: { threadId: requestedThreadId },
         });
@@ -506,7 +506,7 @@ export async function prepareOrResumeCodexThread({
           status: 'blocked',
           reason: 'external_thread_activity',
           preStartBlocked: true,
-          activityText: '无法解析沙龙专属线程轮次，已停止投递',
+          activityText: '无法解析当前协作线程轮次，已停止投递',
           message: '恢复专属线程前 thread/read 响应非法或线程标识不匹配，已停止投递。',
           binding: { threadId: requestedThreadId },
         });

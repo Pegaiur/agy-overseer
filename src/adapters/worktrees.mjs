@@ -2,7 +2,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { ContractError, ERROR_CODES, normalizeRelPath } from '../shared/contract.mjs';
 import {
   isNetworkPath,
@@ -27,6 +26,7 @@ import {
   truncateHeadTail,
 } from '../shared/primitives.mjs';
 import { resolveSpawnSpec } from '../platform/discovery.mjs';
+import { spawnManagedProcess } from '../platform/process-tree.mjs';
 import { resolveGitExecutable, resolveRealExistingDir } from '../platform/workspace.mjs';
 import {
   readBoundedFileSync,
@@ -118,7 +118,25 @@ function buildSafeGitEnv(baseEnv = process.env) {
   return safe;
 }
 
-function spawnGitCore(
+const DEFAULT_GIT_STOP_BUDGET_MS = 4_000;
+const DEFAULT_GIT_GRACEFUL_STOP_MS = 200;
+
+function isGitStopConfirmed(evidence) {
+  if (!evidence) return true;
+  if (evidence.exitSeen !== true || evidence.closeSeen !== true) return false;
+  if (
+    evidence.killExit === 'ETIMEDOUT' ||
+    evidence.residualRisk === 'kill_timeout' ||
+    evidence.residualRisk === 'kill_failed' ||
+    evidence.residualRisk === 'process_still_alive' ||
+    evidence.residualRisk === 'pipe_open_after_exit'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function spawnGitCore(
   args,
   cwd,
   gitExe,
@@ -130,9 +148,14 @@ function spawnGitCore(
     strictUtf8 = false,
     waitForCloseOnAbort = true,
     truncateOnLimit = false,
+    stopBudgetMs = DEFAULT_GIT_STOP_BUDGET_MS,
+    spawnFn = null,
+    execFileFn = null,
+    killFn = null,
+    platform = null,
   } = {},
 ) {
-  const fail = (reason, exitCode = -1, errorMessage = reason) => ({
+  const fail = (reason, exitCode = -1, errorMessage = reason, extra = null) => ({
     ok: false,
     reason,
     exitCode,
@@ -140,24 +163,38 @@ function spawnGitCore(
     stderr: '',
     truncated: false,
     errorMessage,
+    ...(extra || {}),
   });
   if (signal?.aborted) {
     return Promise.resolve(fail('aborted'));
   }
   return new Promise((resolve) => {
-    let child;
+    let managed;
     try {
       const safeEnv = buildSafeGitEnv(process.env);
       const spawnSpec = resolveSpawnSpec(gitExe, args, { env: safeEnv });
-      child = spawn(spawnSpec.exe, spawnSpec.args, {
+      managed = spawnManagedProcess({
+        exe: spawnSpec.exe,
+        args: spawnSpec.args,
         cwd,
         env: safeEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+        ...(spawnFn ? { spawnFn } : {}),
+        ...(execFileFn ? { execFileFn } : {}),
+        ...(killFn ? { killFn } : {}),
+        ...(platform ? { platform } : {}),
       });
     } catch (err) {
       resolve(fail(err?.code === 'ENOENT' ? 'git_unavailable' : 'spawn_error', -1, err?.message || String(err)));
+      return;
+    }
+
+    const child = managed.child;
+    if (!child) {
+      const err = managed.getSpawnError();
+      resolve(fail(err?.code === 'ENOENT' ? 'git_unavailable' : 'spawn_error', -1, err?.message || String(err || 'spawn_error')));
       return;
     }
 
@@ -170,7 +207,8 @@ function spawnGitCore(
     let abortReason = null;
     let errorMessage = '';
     let finished = false;
-    let killRequested = false;
+    let stopPromise = null;
+    let closeCode = null;
 
     const finalize = (result) => {
       if (finished) return;
@@ -182,14 +220,71 @@ function spawnGitCore(
       resolve(result);
     };
 
-    const requestStop = (reason) => {
-      if (abortReason === null) abortReason = reason;
-      if (!killRequested) {
-        killRequested = true;
-        try { child.kill('SIGKILL'); } catch {}
+    const finalizeAfterStop = (evidence) => {
+      const exitInfo = managed.getExitInfo();
+      const code = closeCode ?? exitInfo.exitCode ?? -1;
+      const stopConfirmed = isGitStopConfirmed(evidence);
+      const stopFields = { stopEvidence: evidence, stopConfirmed };
+      if (abortReason === 'output_truncated' && stdoutTruncated && !stderrTruncated) {
+        if (!stopConfirmed) {
+          finalize(
+            fail(
+              'output_truncated',
+              code,
+              `输出超出上限且未确认子进程停稳（residualRisk=${evidence?.residualRisk ?? 'unknown'}，exitSeen=${String(evidence?.exitSeen ?? false)}）`,
+              stopFields,
+            ),
+          );
+          return;
+        }
+        const stdoutBuf = Buffer.concat(stdoutChunks);
+        const validLen = trimIncompleteUtf8Tail(stdoutBuf, stdoutBuf.length, Infinity);
+        const stderrBuf = Buffer.concat(stderrChunks);
+        finalize({
+          ok: true,
+          reason: 'output_truncated',
+          exitCode: code,
+          stdout: stdoutBuf.subarray(0, validLen).toString('utf8'),
+          stderr: stderrBuf.toString('utf8'),
+          truncated: true,
+          errorMessage: '',
+          ...stopFields,
+        });
+        return;
       }
-      if (!waitForCloseOnAbort) {
-        finalize(fail(abortReason, -1, errorMessage || abortReason));
+      finalize(fail(abortReason, code, errorMessage || abortReason, stopFields));
+    };
+
+    const requestStop = (reason) => {
+      if (finished) return;
+      if (abortReason === null) abortReason = reason;
+      clearTimeout(timer);
+      if (stopPromise === null) {
+        const safeBudget = Math.max(10, Math.floor(stopBudgetMs));
+        const gracefulBudgetMs = Math.min(DEFAULT_GIT_GRACEFUL_STOP_MS, Math.max(1, Math.floor(safeBudget * 0.15)));
+        const remainAfterGraceful = Math.max(2, safeBudget - gracefulBudgetMs);
+        const forceKillBudgetMs = Math.max(1, Math.floor(remainAfterGraceful * 0.7));
+        const cleanupBudgetMs = Math.max(1, remainAfterGraceful - forceKillBudgetMs);
+        stopPromise = managed.stop({
+          cause: reason,
+          skipGracefulWait: false,
+          totalBudgetMs: safeBudget,
+          gracefulBudgetMs,
+          forceKillBudgetMs,
+          cleanupBudgetMs,
+          closeGraceful: () => {
+            try { child.kill(); } catch {}
+          },
+        });
+        if (!waitForCloseOnAbort) {
+          stopPromise.catch(() => {});
+          finalize(fail(abortReason, -1, errorMessage || abortReason, { stopEvidence: null, stopConfirmed: false }));
+          return;
+        }
+        stopPromise.then(
+          (evidence) => finalizeAfterStop(evidence),
+          () => finalizeAfterStop(managed.getStopEvidence()),
+        );
       }
     };
 
@@ -235,26 +330,16 @@ function spawnGitCore(
       abortReason = err?.code === 'ENOENT' ? 'git_unavailable' : 'spawn_error';
       errorMessage = err?.message || String(err);
       // 等待已创建子进程触发 close 以回收资源，避免残留进程或竞态。
-      if (!waitForCloseOnAbort || !child.pid) {
+      if (!waitForCloseOnAbort || !managed.hasSpawned()) {
         finalize(fail(abortReason, -1, errorMessage));
       }
     });
 
     child.once('close', (exitCode) => {
       const code = exitCode ?? -1;
-      if (abortReason === 'output_truncated' && stdoutTruncated && !stderrTruncated) {
-        const stdoutBuf = Buffer.concat(stdoutChunks);
-        const validLen = trimIncompleteUtf8Tail(stdoutBuf, stdoutBuf.length, Infinity);
-        const stderrBuf = Buffer.concat(stderrChunks);
-        finalize({
-          ok: true,
-          reason: 'output_truncated',
-          exitCode: code,
-          stdout: stdoutBuf.subarray(0, validLen).toString('utf8'),
-          stderr: stderrBuf.toString('utf8'),
-          truncated: true,
-          errorMessage: '',
-        });
+      closeCode = code;
+      // 已触发强停流程时，一律等 managed.stop() 完成强杀确认与停稳证据归档后再结算
+      if (stopPromise !== null) {
         return;
       }
       if (abortReason !== null) {
@@ -291,6 +376,13 @@ function spawnGitCore(
   });
 }
 
+function formatGitStopOutcome(res) {
+  if (res.stopConfirmed === false) {
+    return `未确认子进程停稳（residualRisk=${res.stopEvidence?.residualRisk ?? 'unknown'}，exitSeen=${String(res.stopEvidence?.exitSeen ?? false)}）`;
+  }
+  return '已终止子进程';
+}
+
 async function defaultExecGit(
   args,
   cwd,
@@ -300,6 +392,11 @@ async function defaultExecGit(
     maxStdoutBytes = DEFAULT_GIT_MAX_STDOUT_BYTES,
     maxStderrBytes = DEFAULT_GIT_MAX_STDERR_BYTES,
     truncateOnLimit = false,
+    stopBudgetMs = DEFAULT_GIT_STOP_BUDGET_MS,
+    spawnFn = null,
+    execFileFn = null,
+    killFn = null,
+    platform = null,
   } = {},
 ) {
   const res = await spawnGitCore(args, cwd, gitExe, {
@@ -309,13 +406,18 @@ async function defaultExecGit(
     strictUtf8: false,
     waitForCloseOnAbort: true,
     truncateOnLimit,
+    stopBudgetMs,
+    spawnFn,
+    execFileFn,
+    killFn,
+    platform,
   });
   if (!res.ok) {
     if (res.reason === 'timeout') {
-      throw new Error(`[worktrees] 执行 git ${args[0] || ''} 超时（${timeoutMs}ms），已终止子进程。`);
+      throw new Error(`[worktrees] 执行 git ${args[0] || ''} 超时（${timeoutMs}ms），${formatGitStopOutcome(res)}。`);
     }
     if (res.reason === 'output_truncated') {
-      throw new Error(`[worktrees] 执行 git ${args[0] || ''} 输出超出上限，已终止子进程。`);
+      throw new Error(`[worktrees] 执行 git ${args[0] || ''} 输出超出上限，${formatGitStopOutcome(res)}。`);
     }
     throw new Error(`[worktrees] 执行 git ${args[0] || ''} 失败: ${res.errorMessage || res.reason}`);
   }
@@ -331,17 +433,34 @@ export async function execGitBounded(
     maxStdoutBytes = DEFAULT_PROBE_MAX_BYTES,
     maxStderrBytes = 16 * 1024,
     signal = null,
+    stopBudgetMs = DEFAULT_GIT_STOP_BUDGET_MS,
+    spawnFn = null,
+    execFileFn = null,
+    killFn = null,
+    platform = null,
   } = {},
 ) {
-  const { ok, reason, exitCode, stdout, stderr } = await spawnGitCore(args, cwd, gitExe, {
+  const { ok, reason, exitCode, stdout, stderr, stopEvidence, stopConfirmed } = await spawnGitCore(args, cwd, gitExe, {
     timeoutMs,
     maxStdoutBytes,
     maxStderrBytes,
     signal,
     strictUtf8: true,
     waitForCloseOnAbort: true,
+    stopBudgetMs,
+    spawnFn,
+    execFileFn,
+    killFn,
+    platform,
   });
-  return { ok, reason, exitCode, stdout, stderr };
+  return {
+    ok,
+    reason,
+    exitCode,
+    stdout,
+    stderr,
+    ...(stopEvidence ? { stopEvidence, stopConfirmed } : {}),
+  };
 }
 
 function callInjectedGitWithTimeout(

@@ -8,6 +8,10 @@ import { normalizeLocalDataDir } from '../platform/fs-security.mjs';
 import { probeCodexExe } from '../platform/codex-exe.mjs';
 import { probeHermesExeSync } from '../platform/hermes-exe.mjs';
 import {
+  FORBIDDEN_BUNDLE_PATHS,
+  STATIC_RUNTIME_REQUIRED_FILES,
+} from './bundle-manifest.mjs';
+import {
   PLUGIN_NAME,
   hasWorkerRoleMarker,
   isReadableNonEmptyRegularFile,
@@ -26,27 +30,6 @@ function checkNodeSqliteAvailable() {
     return false;
   }
 }
-
-const REQUIRED_STATIC_PLUGIN_FILES = Object.freeze([
-  'plugin.json',
-  'mcp_config.json',
-  'dist/board.html',
-  'runtime/run-mcp.mjs',
-  'runtime/run-sidecar.mjs',
-  'rules/AGENTS.md',
-  'skills/overseer/SKILL.md',
-  'skills/overseer/workers-config.md',
-]);
-
-const FORBIDDEN_RESIDUE_PATHS = Object.freeze([
-  'sidecars',
-  'src',
-  'node_modules',
-  'runtime/repo-root.json',
-  'runtime/setup.mjs',
-  'runtime/wait-run.mjs',
-  'runtime/release-manifest.json',
-]);
 
 function probeDoctorPathPresent(targetPath, fsImpl) {
   try {
@@ -129,7 +112,7 @@ export async function runDoctor({
     }
 
     const missingFiles = [];
-    for (const rel of REQUIRED_STATIC_PLUGIN_FILES) {
+    for (const rel of STATIC_RUNTIME_REQUIRED_FILES) {
       const fullPath = path.join(pluginRoot, ...rel.split('/'));
       if (!isReadableNonEmptyRegularFile(fullPath, { fsImpl })) {
         missingFiles.push(rel);
@@ -137,7 +120,7 @@ export async function runDoctor({
     }
     const boardOk = !missingFiles.includes('dist/board.html') && isReadableNonEmptyRegularFile(boardPath, { fsImpl });
     const forbiddenResidue = [];
-    for (const rel of FORBIDDEN_RESIDUE_PATHS) {
+    for (const rel of FORBIDDEN_BUNDLE_PATHS) {
       const fullPath = path.join(pluginRoot, ...rel.split('/'));
       if (probeDoctorPathPresent(fullPath, fsImpl)) {
         forbiddenResidue.push(rel);

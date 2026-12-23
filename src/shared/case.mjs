@@ -1129,7 +1129,7 @@ export function resolveCodexEphemeralPolicy({
       suppressCaseThreadId: !explicitRunThreadId,
       stage,
       via,
-      reason: 'ephemeral',
+      reason: explicitRunThreadId ? 'explicit_thread' : 'ephemeral',
     };
   }
   if (input.ephemeral === false || explicitRunThreadId) {

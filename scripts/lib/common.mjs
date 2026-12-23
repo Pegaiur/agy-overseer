@@ -7,6 +7,11 @@ import { isWithinRootWin, normalizeWinPath } from '../../src/shared/paths.mjs';
 import { realpathSafe } from '../../src/platform/fs-security.mjs';
 import { resolveConfiguredAgyExe } from '../../src/ctl/workers.mjs';
 import {
+  FORBIDDEN_BUNDLE_PATHS,
+  STATIC_BUNDLE_FILES,
+  STATIC_RUNTIME_REQUIRED_FILES,
+} from '../../src/ctl/bundle-manifest.mjs';
+import {
   ALLOWED_REMOTE_CODES,
   CTL_EXIT_CODES,
   CtlError,
@@ -24,9 +29,12 @@ import {
 
 export {
   ALLOWED_REMOTE_CODES,
+  FORBIDDEN_BUNDLE_PATHS,
   MAX_HTTP_RESPONSE_BYTES,
   PLUGIN_NAME,
   SAFE_ERRNO_RE,
+  STATIC_BUNDLE_FILES,
+  STATIC_RUNTIME_REQUIRED_FILES,
   WIN_ABS_DRIVE_RE,
   fetchBoundedText,
   hasWorkerRoleMarker,
@@ -42,43 +50,6 @@ export const REPO_ROOT = path.resolve(__dirname, '..', '..');
 export const LIVE_ENTRY_URL = new URL('../live.mjs', import.meta.url).href;
 
 export const DEFAULT_MCP_SERVER = `${PLUGIN_NAME}_overseer`;
-
-// v4.2.0 统一 11 文件单层静态包清单（开发安装 dist/agy-overseer/ 与发行 ZIP agy-overseer/ 完全同构）
-export const STATIC_BUNDLE_FILES = Object.freeze([
-  'plugin.json',
-  'mcp_config.json',
-  'rules/AGENTS.md',
-  'skills/overseer/SKILL.md',
-  'skills/overseer/workers-config.md',
-  'dist/board.html',
-  'runtime/run-mcp.mjs',
-  'runtime/run-sidecar.mjs',
-  'README.md',
-  'LICENSE',
-  'NOTICE',
-]);
-
-// 运行期必需静态文件子集（用于安装核验与 doctor 诊断，避免强依赖说明文档文件）
-export const STATIC_RUNTIME_REQUIRED_FILES = Object.freeze([
-  'plugin.json',
-  'mcp_config.json',
-  'rules/AGENTS.md',
-  'skills/overseer/SKILL.md',
-  'skills/overseer/workers-config.md',
-  'dist/board.html',
-  'runtime/run-mcp.mjs',
-  'runtime/run-sidecar.mjs',
-]);
-
-export const FORBIDDEN_BUNDLE_PATHS = Object.freeze([
-  'sidecars',
-  'src',
-  'node_modules',
-  'runtime/repo-root.json',
-  'runtime/setup.mjs',
-  'runtime/wait-run.mjs',
-  'runtime/release-manifest.json',
-]);
 
 export const MAX_LS_PLUGINS_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MAX_BOARD_HTML_BYTES = 10 * 1024 * 1024;

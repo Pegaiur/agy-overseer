@@ -602,6 +602,7 @@ export function createIpcClient({
         fetchImpl,
         timeoutMs: healthBudget,
         expectedVersion,
+        signal: respectExternalAbort ? signal : null,
       });
 
       if (healthRes.ok) {
@@ -617,6 +618,7 @@ export function createIpcClient({
           fetchImpl,
           timeoutMs: submitBudget,
           expectedVersion,
+          signal: respectExternalAbort ? signal : null,
         });
         if (reloadRes.ok) {
           checkOldReachability = true;
@@ -978,6 +980,7 @@ export function createIpcClient({
           fetchImpl,
           timeoutMs: submitBudget,
           expectedVersion,
+          signal: sharedSignal,
         });
         if (!reloadRes.ok) {
           if (reloadRes.code === 'BUSY') {
@@ -1074,6 +1077,7 @@ export function createIpcClient({
         fetchImpl,
         timeoutMs: hBudget,
         expectedVersion,
+        signal: respectExternalAbort ? signal : null,
       });
       if (!healthRes.ok) {
         if (healthRes.retryable) {
@@ -1150,6 +1154,7 @@ export function createIpcClient({
         fetchImpl,
         timeoutMs: hBudget,
         expectedVersion,
+        signal: respectExternalAbort ? signal : null,
       });
       if (healthRes.ok && healthRes.health.ready !== false && healthRes.health.draining !== true) {
         lastHealthyInstanceId = descriptor.instanceId;
@@ -1199,6 +1204,7 @@ export function createIpcClient({
       fetchImpl,
       timeoutMs: effectiveTimeout,
       expectedVersion,
+      signal,
     });
     if (!healthRes.ok) {
       if (!signal?.aborted) {

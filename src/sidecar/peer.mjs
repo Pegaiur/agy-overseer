@@ -592,11 +592,14 @@ export async function reserveEndTurnHandover({
     adapter = dispatcher ? dispatcher.resolveAdapterForMember(effectiveTargetMember) : effectiveTargetMember.adapter;
     executionSnapshot = dispatcher?.buildSnapshotForMember(effectiveTargetMember, adapter) ?? undefined;
     if (dispatcher) {
+      const hasImages = Array.isArray(caseRecord.config?.imagePaths) && caseRecord.config.imagePaths.length > 0;
+      const wsMode = caseRecord.config?.workspace?.mode;
       await dispatcher.checkDriverForMember({
         member: effectiveTargetMember,
         request: {
           supportsWorktree:
-            targetAccess === 'write' && caseRecord.config?.workspace?.mode === 'worktree',
+            targetAccess === 'write' && (wsMode === 'worktree' || wsMode === 'reuse'),
+          ...(hasImages ? { supportsImages: true } : {}),
         },
       });
       if (targetAccess === 'write') {

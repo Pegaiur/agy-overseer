@@ -25,6 +25,14 @@ import {
   cleanupClosedCaseSessionDirs,
 } from './session-reuse.mjs';
 
+function sanitizeLogToken(raw, fallback) {
+  return redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 64) || fallback;
+}
+
+function sanitizeLogMessage(raw) {
+  return redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').slice(0, 200);
+}
+
 /**
  * 创建统一 Case 编排器引擎。
  */
@@ -934,10 +942,6 @@ export function createCaseEngine({
           }),
       )
       .catch((err) => {
-        const sanitizeLogToken = (raw, fallback) =>
-          redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 64) || fallback;
-        const sanitizeLogMessage = (raw) =>
-          redactSensitiveText(raw).replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').slice(0, 200);
         const errCode = sanitizeLogToken(err?.code || 'settlement_error', 'settlement_error');
         const errReason = sanitizeLogToken(err?.details?.reason || errCode, errCode);
         const errMsg = sanitizeLogMessage(err?.message || err);
@@ -1067,8 +1071,9 @@ export function createCaseEngine({
       const task = Promise.resolve()
         .then(() => launchOneRun(item))
         .catch((err) => {
+          const errMsg = sanitizeLogMessage(err?.message || err);
           process.stderr.write(
-            `[case-engine] error stage=launch runId=${String(item?.run?.id || 'unknown')} err=${String(err?.message || err)}\n`,
+            `[case-engine] error stage=launch runId=${String(item?.run?.id || 'unknown')} err=${errMsg}\n`,
           );
           if (item?.run?.id) {
             return settlement.settleRunAndAdvance({
@@ -1076,7 +1081,7 @@ export function createCaseEngine({
               rawOutcome: {
                 status: 'unknown',
                 reason: 'launch_error',
-                message: `启动运行异常：${String(err?.message || 'unknown').slice(0, 200)}`,
+                message: `启动运行异常：${errMsg || 'unknown'}`,
               },
               enqueueRunLifecycle,
             }).catch(() => {});
@@ -1451,6 +1456,13 @@ export function createCaseEngine({
       const recovered = store.recover({ instanceId: nextInstanceId });
       activeInstanceId = recovered.instanceId;
       return recovered;
+    },
+
+    /**
+     * 是否存在指定 Run 的活跃驱动句柄。
+     */
+    hasActiveHandle(runId) {
+      return Boolean(runId && handles.has(runId));
     },
 
     /**

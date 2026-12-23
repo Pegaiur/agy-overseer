@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fetchBoundedText } from '../../../src/ctl/errors.mjs';
-import { probeDescriptorHealthStep } from '../../../src/ctl/sidecar-client.mjs';
+import { probeDescriptorHealthStep, requestReload } from '../../../src/ctl/sidecar-client.mjs';
 import { createIpcClient } from '../../../src/mcp/ipc-client.mjs';
 import { ContractError, ERROR_CODES, IPC_FEATURES, IPC_MAJOR, OVERSEER_VERSION } from '../../../src/shared/contract.mjs';
 import { MCP_WAIT_OPS } from '../../../src/shared/wait.mjs';
@@ -636,4 +636,97 @@ test('4. redirect:manual、2 MiB 响应字节上限、缓存未命中单次 stat
   const abortCtrl = new AbortController();
   abortCtrl.abort();
   assert.equal((await probeDescriptorHealthStep({ dataDirOverride: tmpDir, signal: abortCtrl.signal })).status, 'aborted');
+});
+
+test('5. TD-P2-6：requestReload 与 readHealth（health/ensureReadySidecar）透传 AbortSignal', async (t) => {
+  const tmpDir = withTempDir(t, 'ovsr-ipc-sig-');
+  const desc = {
+    ipcMajor: IPC_MAJOR,
+    features: [...IPC_FEATURES],
+    version: OVERSEER_VERSION,
+    instanceId: 'inst-sig-1',
+    port: 45124,
+  };
+  fs.writeFileSync(path.join(tmpDir, 'sidecar-ipc.json'), JSON.stringify(desc), 'utf8');
+
+  // requestReload 接收并透传 signal 给底层 fetch
+  const reloadCtrl = new AbortController();
+  let reloadSeenSignal = null;
+  const reloadPromise = requestReload(desc, {
+    signal: reloadCtrl.signal,
+    timeoutMs: 5_000,
+    fetchImpl: (_url, init) => {
+      reloadSeenSignal = init?.signal ?? null;
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+    },
+  });
+  reloadCtrl.abort();
+  const reloadRes = await reloadPromise;
+  assert.equal(reloadRes.ok, false);
+  assert.equal(reloadRes.aborted, true);
+  assert.equal(reloadRes.reloadState, 'unknown');
+  assert.equal(reloadSeenSignal?.aborted, true);
+
+  // 预先取消信号时 fetch 零调用且 reloadState 诚实报告 not_attempted
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let preAbortFetchCalls = 0;
+  const preAbortedReload = await requestReload(desc, {
+    signal: preAborted.signal,
+    timeoutMs: 5_000,
+    fetchImpl: () => {
+      preAbortFetchCalls += 1;
+      throw new Error('预先取消后不得调用 fetch');
+    },
+  });
+  assert.equal(preAbortFetchCalls, 0);
+  assert.equal(preAbortedReload.ok, false);
+  assert.equal(preAbortedReload.aborted, true);
+  assert.equal(preAbortedReload.reloadState, 'not_attempted');
+
+  // ipcClient.health({ signal }) 透传 signal 至 readHealth
+  const healthCtrl = new AbortController();
+  let healthSeenSignal = null;
+  const client = createIpcClient({
+    dataDir: tmpDir,
+    lazyStart: false,
+    fetchImpl: (_url, init) => {
+      healthSeenSignal = init?.signal ?? null;
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+    },
+  });
+  const healthPromise = client.health({ signal: healthCtrl.signal });
+  healthCtrl.abort();
+  const healthRes = await healthPromise;
+  assert.equal(healthRes.ok, false);
+  assert.ok(healthSeenSignal instanceof AbortSignal);
+  assert.equal(healthSeenSignal.aborted, true);
+
+  // ensureReadySidecar（首触健康探测）在 lazyStart=true 时同样透传 signal
+  const callCtrl = new AbortController();
+  let probeSeenSignal = null;
+  const callClient = createIpcClient({
+    dataDir: tmpDir,
+    lazyStart: true,
+    sidecarEntryPath: path.join(tmpDir, 'fake-sidecar.mjs'),
+    spawnImpl: () => { throw new Error('取消后不得拉起 Sidecar'); },
+    fetchImpl: (url, init) => {
+      if (String(url).endsWith('/v1/health')) {
+        probeSeenSignal = init?.signal ?? null;
+      }
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+    },
+  });
+  const callPromise = callClient.call({ actor: ACTOR, op: 'query', input: { view: 'reconcile', runId: 'r-sig' } }, { signal: callCtrl.signal });
+  callCtrl.abort();
+  const callRes = await callPromise;
+  assert.equal(callRes.ok, false);
+  assert.ok(probeSeenSignal instanceof AbortSignal);
+  assert.equal(probeSeenSignal.aborted, true);
 });

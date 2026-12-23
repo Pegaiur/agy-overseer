@@ -5,6 +5,7 @@ import {
   ContractError,
   ERROR_CODES,
   OVERSEER_VERSION,
+  READ_OPS,
   TOOL_DEFS,
   extractContractErrorDetails,
   parseInput,
@@ -27,6 +28,7 @@ import {
 } from './wait-orchestrator.mjs';
 
 const TOOL_DEFS_BY_NAME = new Map(TOOL_DEFS.map((def) => [def.name, def]));
+const READ_ONLY_OPS = new Set(READ_OPS);
 const KNOWN_MCP_METHODS = new Set([
   'initialize',
   'notifications/initialized',
@@ -624,12 +626,15 @@ export function createMcpServer({
 
         let result;
         try {
-          result = await ipc.call({
+          const callReq = {
             actor,
             op,
             input: validatedInput,
             ...(sessionRoot !== null ? { sessionRoot } : {}),
-          });
+          };
+          result = READ_ONLY_OPS.has(op) && requestSignal
+            ? await ipc.call(callReq, { signal: requestSignal })
+            : await ipc.call(callReq);
         } catch (err) {
           if (err instanceof ContractError) {
             const reqId = typeof validatedInput?.requestId === 'string' ? validatedInput.requestId : undefined;

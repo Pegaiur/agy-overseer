@@ -4,6 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { ERROR_CODES } from '../../../src/shared/contract.mjs';
+import {
+  loadCaseStatusVisibilityContext,
+  projectPostForVisibility,
+  projectRunForVisibility,
+} from '../../../src/store/visibility.mjs';
 import { assertBlindPendingHidden, throwsContractError } from '../../support/asserts.mjs';
 import { createStoreFixture } from './_fixture.mjs';
 
@@ -593,4 +598,76 @@ test('迟到 delivery 仅归档不覆盖旧段/暂停态 cases.current_v', (t) =
   });
   assert.equal(lateDeliv.postCreated, true);
   assert.equal(env.store.getCase(cLateV.receipt.caseId).currentV, null);
+});
+
+test('TD-P3-4：loadCaseStatusVisibilityContext 返回完整 Set 形状，传入投影函数零 TypeError', (t) => {
+  const emptyCtx = loadCaseStatusVisibilityContext(null, 'c-none', []);
+  for (const key of [
+    'blindSolicitIds',
+    'publishedSolicitIds',
+    'unpublishedBlindSolicitIds',
+    'hiddenReplyPostIds',
+    'hiddenPeerPostIds',
+    'hiddenReturnSolicitPostIds',
+    'hiddenRunIds',
+  ]) {
+    assert.ok(emptyCtx.blindCtx[key] instanceof Set, `空上下文缺少 Set 字段：${key}`);
+  }
+  assert.equal(projectRunForVisibility({ id: 'r1', triggerPostId: 1 }, emptyCtx.blindCtx).id, 'r1');
+  assert.equal(projectPostForVisibility({ id: 1, kind: 'reply', refPostId: 2 }, emptyCtx.blindCtx).id, 1);
+
+  const env = createStoreFixture(t);
+  const start = env.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'rq-td-p3-4',
+      template: 'review_loop',
+      projectPath: env.projRoot,
+      brief: 'status visibility shape',
+      members: [
+        { id: 'author', role: 'author', profile: 'worker' },
+        { id: 'r1', role: 'reviewer', profile: 'worker' },
+      ],
+    },
+    project: { projectId: 'p1', root: env.projRoot },
+    initialRuns: [],
+  });
+  const caseId = start.receipt.caseId;
+  const qBlind = env.store.posts.appendSolicit({
+    caseId,
+    segment: 1,
+    toMembers: ['r1'],
+    payload: { independentReview: true },
+  });
+  const r1 = env.store.reserveRuns({
+    caseId,
+    segment: 1,
+    triggerPostId: qBlind.id,
+    runs: [{ memberId: 'r1', purpose: 'review', access: 'read' }],
+  }).runs[0];
+  const activeRun = { id: r1.id, trigger_post_id: qBlind.id, status: 'running', released_at: null };
+  // 真实 SQLite 句柄直接调用 loadCaseStatusVisibilityContext 覆盖活跃盲审快路径并校验真实投影
+  const auxDb = env.openAuxDb();
+  const activeCtx = loadCaseStatusVisibilityContext(auxDb, caseId, [activeRun]);
+  for (const key of [
+    'blindSolicitIds',
+    'publishedSolicitIds',
+    'unpublishedBlindSolicitIds',
+    'hiddenReplyPostIds',
+    'hiddenPeerPostIds',
+    'hiddenReturnSolicitPostIds',
+    'hiddenRunIds',
+  ]) {
+    assert.ok(activeCtx.blindCtx[key] instanceof Set, `活跃盲审上下文缺少 Set 字段：${key}`);
+  }
+  assert.equal(activeCtx.blindCtx.hasActiveBlindReview, true);
+  const projectedActiveRun = projectRunForVisibility(r1, activeCtx.blindCtx);
+  assert.equal(projectedActiveRun.hidden, true);
+  assert.equal(projectedActiveRun.blindPending, true);
+
+  const statusRes = env.store.getCaseStatus(caseId);
+  assert.equal(statusRes.blindReviewPending, true);
+  assert.equal(statusRes.activeRunCount, 1);
+  const wsList = env.store.getCase(caseId).workspaces;
+  assert.equal(Array.isArray(wsList), true);
 });

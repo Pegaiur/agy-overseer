@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { createCodexGpt } from '../../../src/adapters/codex-gpt.mjs';
+import { writeReportArtifact } from '../../../src/adapters/codex-gpt-protocol.mjs';
 import { prepareSourceContext, resolveUnifiedContext } from '../../../src/adapters/source-context.mjs';
 import { withTempDir } from '../../support/env.mjs';
 import { createAcpRecorder } from '../../support/fakes/acp-proc.mjs';
@@ -482,4 +483,19 @@ test('TD-P1-2：codex-gpt 默认来源完整交付才记 deliveredSourceRunId，
   );
   assert.equal(sgChanges.ok, true);
   assert.equal(sgChanges.deliveredSourceRunId, undefined, 'changes 模式存在 scopeGaps 严禁记 deliveredSourceRunId');
+});
+
+test('TD-P3-7：writeReportArtifact 限制 runId 为单段安全名并防止越界写入 runsDir', async (t) => {
+  const runsDir = withTempDir(t, 'ovsr-report-bound-');
+  const ok = await writeReportArtifact({ runsDir, runId: 'run-safe-1' }, 'hello report');
+  assert.equal(fs.readFileSync(ok.reportPath, 'utf8'), 'hello report');
+  assert.equal(ok.reportBytes, Buffer.byteLength('hello report', 'utf8'));
+
+  for (const badRunId of ['../escape', 'nested/run', 'a\\b', '.', '..', 'CON', 'run:ads', '']) {
+    await assert.rejects(
+      () => writeReportArtifact({ runsDir, runId: badRunId }, 'blocked'),
+      (err) => err?.code === 'INVALID_INPUT',
+      `必须拒绝非法 runId：${JSON.stringify(badRunId)}`,
+    );
+  }
 });

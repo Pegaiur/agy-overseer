@@ -140,6 +140,7 @@ function createSingleflightProbeCache({
         err.code = 'ETIMEDOUT';
         resolve(normalizeError(err));
       }, effectiveTimeoutMs);
+      timer.unref?.();
     });
     return Promise.race([
       rawPromise.then((outcome) => outcome.value),

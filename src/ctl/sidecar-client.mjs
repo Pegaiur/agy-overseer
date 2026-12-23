@@ -933,6 +933,7 @@ export async function requestReload(
     fetchImpl = fetch,
     timeoutMs = 5_000,
     expectedVersion = OVERSEER_VERSION,
+    signal = null,
   } = {},
 ) {
   const isV4 = isV4Descriptor(descriptor);
@@ -970,7 +971,7 @@ export async function requestReload(
       headers,
       body: JSON.stringify({ ifInstanceId: descriptor.instanceId }),
     },
-    { timeoutMs, maxBytes: MAX_HTTP_RESPONSE_BYTES, includeHeaders: true },
+    { timeoutMs, maxBytes: MAX_HTTP_RESPONSE_BYTES, includeHeaders: true, signal },
   );
 
   if (!submitResp.ok) {
@@ -985,15 +986,19 @@ export async function requestReload(
         message: 'Sidecar 重载响应超出 64 KiB 上限。',
       };
     }
+    const notAttempted = submitResp.dispatched === false;
     return {
       ok: false,
       code: 'SIDECAR_OFFLINE',
       exitCode: CTL_EXIT_CODES.SIDECAR_OFFLINE,
       step: 'submit',
-      reloadState: 'unknown',
-      message: submitResp.kind === 'timeout'
-        ? 'Sidecar 重载请求超时，无法确认是否已受理。'
-        : 'Sidecar 重载请求连接中断，无法确认是否已受理。',
+      reloadState: notAttempted ? 'not_attempted' : 'unknown',
+      ...(submitResp.kind === 'aborted' ? { aborted: true } : {}),
+      message: submitResp.kind === 'aborted'
+        ? (notAttempted ? 'Sidecar 重载请求在发送前已取消。' : 'Sidecar 重载请求已取消，无法确认是否已受理。')
+        : submitResp.kind === 'timeout'
+          ? (notAttempted ? 'Sidecar 重载请求超时预算耗尽，未发起请求。' : 'Sidecar 重载请求超时，无法确认是否已受理。')
+          : 'Sidecar 重载请求连接中断，无法确认是否已受理。',
     };
   }
 

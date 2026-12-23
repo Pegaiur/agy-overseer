@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { extractTextPreview } from '../shared/contract.mjs';
+import { ContractError, ERROR_CODES, extractTextPreview } from '../shared/contract.mjs';
 import { normalizeWinPath } from '../shared/paths.mjs';
 import {
   SAFE_MODEL_DISPLAY_RE,
@@ -10,6 +10,7 @@ import {
   pickNonEmptyString,
   truncateHeadTail,
 } from '../shared/primitives.mjs';
+import { isSinglePathSegment } from '../shared/worktree-retention.mjs';
 import { sanitizeStderrText } from '../platform/codex-stdio.mjs';
 import { wrapSourceContextSections } from './source-context.mjs';
 
@@ -165,10 +166,25 @@ export function buildNaturalPrompt(spec, sourceContext) {
 }
 
 export async function writeReportArtifact(spec, rawText) {
-  const runsRoot = spec.runsDir || path.join(os.tmpdir(), 'agy-overseer-runs');
-  const runDir = normalizeWinPath(path.join(runsRoot, spec.runId));
+  if (!isSinglePathSegment(spec?.runId)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'runId 非法，拒绝写入越界报告产物。');
+  }
+  const hasExplicitRunsDir = typeof spec.runsDir === 'string' && spec.runsDir.trim().length > 0;
+  const runsRootRaw = hasExplicitRunsDir ? spec.runsDir.trim() : path.join(os.tmpdir(), 'agy-overseer-runs');
+  const isWinStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(runsRootRaw);
+  const pathMod = isWinStyle ? path.win32 : path;
+  const runsRoot = isWinStyle ? normalizeWinPath(runsRootRaw) : path.resolve(runsRootRaw);
+  const runDirRaw = pathMod.join(runsRoot, spec.runId);
+  const runDir = isWinStyle ? normalizeWinPath(runDirRaw) : path.resolve(runDirRaw);
+  const withinRunsRoot = isWinStyle
+    ? isSameOrAncestorNormWin(runsRoot, runDir) && runDir.toLowerCase() !== runsRoot.toLowerCase()
+    : (runDir !== runsRoot && runDir.startsWith(runsRoot.endsWith(path.sep) ? runsRoot : `${runsRoot}${path.sep}`));
+  if (!withinRunsRoot) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '报告目录超出 runsDir 边界，已拒绝写入。');
+  }
   await fs.promises.mkdir(runDir, { recursive: true });
-  const reportPath = normalizeWinPath(path.join(runDir, 'report.md'));
+  const reportPathRaw = pathMod.join(runDir, 'report.md');
+  const reportPath = isWinStyle ? normalizeWinPath(reportPathRaw) : path.resolve(reportPathRaw);
   await fs.promises.writeFile(reportPath, rawText, 'utf8');
   return { reportPath, reportBytes: Buffer.byteLength(rawText, 'utf8') };
 }
@@ -293,7 +309,7 @@ export function checkThreadContinuity(parsedRead, stageLabel, { expectedLastTurn
   if (!parsedRead) {
     return {
       ok: false,
-      activityText: `${stageLabel}无法解析沙龙专属线程轮次，已停止投递`,
+      activityText: `${stageLabel}无法解析当前协作线程轮次，已停止投递`,
       message: `${stageLabel} thread/read 响应非法或线程标识不匹配，已停止投递。`,
     };
   }

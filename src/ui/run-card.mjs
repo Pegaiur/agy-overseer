@@ -575,7 +575,7 @@ export function createRunCardRenderer({ doc, state, actions }) {
           doc,
           'dd',
           'ov-badge ov-badge--warn',
-          'Hermes CLI 未安装（executable_not_found，实机联通待装机验证）',
+          'Hermes CLI 未安装（executable_not_found）',
         );
         unavailDd.setAttribute('data-testid', 'detail-hermes-unavailable');
         appendMetaRow('驱动状态', unavailDd);

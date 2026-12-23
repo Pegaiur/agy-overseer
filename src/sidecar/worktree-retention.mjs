@@ -379,7 +379,17 @@ export function createWorktreeRetentionObserver({
   }
 
   function findWorkspaceById(workspaceId) {
-    if (!workspaceId || typeof store?.listWorkspacesForRetention !== 'function') return null;
+    if (!workspaceId) return null;
+    if (typeof store?.getWorkspaceById === 'function') {
+      const ws = store.getWorkspaceById(workspaceId);
+      if (!ws) return null;
+      return {
+        id: ws.id ?? ws.workspaceId,
+        kind: ws.kind,
+        checkoutRoot: ws.checkoutRoot,
+      };
+    }
+    if (typeof store?.listWorkspacesForRetention !== 'function') return null;
     let cursor = null;
     let scanned = 0;
     while (scanned < maxRows) {

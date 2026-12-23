@@ -353,6 +353,19 @@ export function loadBlindVisibilityContext(db, caseId) {
   return loadCaseVisibilityContext(db, caseId).blindCtx;
 }
 
+function createEmptyBlindVisibilityContext() {
+  return {
+    blindSolicitIds: new Set(),
+    publishedSolicitIds: new Set(),
+    unpublishedBlindSolicitIds: new Set(),
+    hiddenReplyPostIds: new Set(),
+    hiddenPeerPostIds: new Set(),
+    hiddenReturnSolicitPostIds: new Set(),
+    hiddenRunIds: new Set(),
+    hasActiveBlindReview: false,
+  };
+}
+
 /**
  * 轻量读取单个 Case 状态轮询所需的盲审与阻断快照：
  * - 复用调用方已查出的活跃/未释放 unknown runs，避免重复读取 runs 表；
@@ -363,7 +376,7 @@ export function loadCaseStatusVisibilityContext(db, caseId, runtimeRuns = []) {
   const { activeRunCount, unresolvedRunIds } = summarizeRunRuntime(runtimeRuns);
   if (!db || !caseId) {
     return {
-      blindCtx: { hasActiveBlindReview: false, hiddenRunIds: new Set() },
+      blindCtx: createEmptyBlindVisibilityContext(),
       blockingBlind: { blocked: false, state: null, solicitPostId: null },
       activeRunCount,
       unresolvedRunIds,
@@ -376,7 +389,7 @@ export function loadCaseStatusVisibilityContext(db, caseId, runtimeRuns = []) {
   ).all(caseId);
   if (unpublishedSolicits.length === 0) {
     return {
-      blindCtx: { hasActiveBlindReview: false, hiddenRunIds: new Set() },
+      blindCtx: createEmptyBlindVisibilityContext(),
       blockingBlind: { blocked: false, state: null, solicitPostId: null },
       activeRunCount,
       unresolvedRunIds,
@@ -410,17 +423,28 @@ export function loadCaseStatusVisibilityContext(db, caseId, runtimeRuns = []) {
     runtimeRuns,
   );
 
-  let hiddenRunIds;
+  let blindCtx;
   if (runtimeRuns.length === 0) {
-    hiddenRunIds = new Set();
+    blindCtx = {
+      ...createEmptyBlindVisibilityContext(),
+      blindSolicitIds: new Set(unpublishedIds),
+      unpublishedBlindSolicitIds: unpublishedIds,
+      hasActiveBlindReview: true,
+    };
   } else if (runtimeRuns.every((r) => r && r.trigger_post_id !== null && unpublishedIds.has(r.trigger_post_id))) {
-    hiddenRunIds = new Set(runtimeRuns.map((r) => r.id));
+    blindCtx = {
+      ...createEmptyBlindVisibilityContext(),
+      blindSolicitIds: new Set(unpublishedIds),
+      unpublishedBlindSolicitIds: unpublishedIds,
+      hiddenRunIds: new Set(runtimeRuns.map((r) => r.id)),
+      hasActiveBlindReview: true,
+    };
   } else {
-    hiddenRunIds = loadBlindVisibilityContext(db, caseId).hiddenRunIds;
+    blindCtx = loadBlindVisibilityContext(db, caseId);
   }
 
   return {
-    blindCtx: { hasActiveBlindReview: true, hiddenRunIds },
+    blindCtx,
     blockingBlind: {
       blocked: rawBlocking.blocked,
       state: rawBlocking.state,

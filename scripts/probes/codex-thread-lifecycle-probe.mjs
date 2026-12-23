@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultConnect, extractTurnText, resolveCodexExe } from '../../src/adapters/codex-gpt.mjs';
+import { rejectHeadlessServerRequest } from '../../src/platform/codex-stdio.mjs';
 import { OVERSEER_VERSION } from '../../src/shared/contract.mjs';
 import { normalizeWinPath } from '../../src/shared/paths.mjs';
 import { redactSensitiveText } from '../../src/shared/primitives.mjs';
@@ -25,11 +26,6 @@ const MAX_MCP_PAGES = 20;
 const NONEXISTENT_PROBE_THREAD_ID = 'nonexistent-probe-id-0000';
 const PROBE_PROMPT =
   'Reply with exactly one token: PROBE_OK. Do not call any tools, shell commands, or file operations.';
-const BASE_POLICY = Object.freeze({
-  sandbox: 'workspace-write',
-  approvalPolicy: 'on-request',
-  approvalsReviewer: 'auto_review',
-});
 
 function sanitizeText(raw, maxLen = 400) {
   return redactSensitiveText(raw).slice(0, maxLen);
@@ -166,26 +162,10 @@ function summarizeThreadRead(res, expectedThreadId, probeCwd) {
   };
 }
 
-/** 与 codex-gpt.mjs 保持一致的无头 serverRequest 自动拒绝处理器。 */
+/** 复用平台层无头 serverRequest 自动拒绝处理器（仅记录已观测方法名）。 */
 function handleServerRequest(req, seenMethods) {
-  const method = String(req?.method || '');
-  seenMethods.push(method);
-  if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-    return { result: { decision: 'decline' } };
-  }
-  if (method === 'item/permissions/requestApproval') {
-    return { result: { permissions: {}, scope: 'turn' } };
-  }
-  if (method === 'item/tool/requestUserInput') {
-    return { result: { answers: {} } };
-  }
-  if (method === 'mcpServer/elicitation/request') {
-    return { result: { action: 'decline', content: null } };
-  }
-  if (method === 'item/tool/call') {
-    return { result: { contentItems: [], success: false } };
-  }
-  return { error: { code: -32601, message: 'Unsupported server request: ' + method } };
+  seenMethods.push(String(req?.method || ''));
+  return rejectHeadlessServerRequest(req);
 }
 
 function eventTurnId(params) {
@@ -490,7 +470,6 @@ async function main() {
       cwd: probeCwd,
       ephemeral: true,
       threadSource: 'user',
-      ...BASE_POLICY,
     });
     let ephThreadId = null;
     if (start1.ok) {
@@ -541,7 +520,6 @@ async function main() {
 
       const resume2 = await safeRpc(conn2, 'thread/resume', {
         threadId: ephThreadId,
-        ...BASE_POLICY,
       });
       phase1.crossConnResume = resume2.ok
         ? {
@@ -581,7 +559,6 @@ async function main() {
           cwd: probeCwd,
           ephemeral: true,
           threadSource: source,
-          ...BASE_POLICY,
         });
         if (!res.ok) {
           phase2.trials[source] = { start: { ok: false, error: res.error }, listVisibility: null };
@@ -650,7 +627,6 @@ async function main() {
         cwd: probeCwd,
         ephemeral: false,
         threadSource: 'user',
-        ...BASE_POLICY,
       });
       let persistThreadId = null;
       if (start3.ok) {
@@ -692,7 +668,6 @@ async function main() {
         const { conn: conn4 } = await openSession('conn4');
         const res4 = await safeRpc(conn4, 'thread/resume', {
           threadId: persistThreadId,
-          ...BASE_POLICY,
         });
         phase3.resume = res4.ok
           ? {

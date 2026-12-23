@@ -541,6 +541,13 @@ export function createCasesWorkspacesDomain(ctx) {
         const ts = ctx.clock();
         return ctx.withTx(() => reattachWorkspaceInTx({ caseId, workspaceId, checkoutKey, checkoutRoot }, ts));
       },
+
+      getWorkspaceById(id) {
+        ctx.assertOpen();
+        if (typeof id !== 'string' || !id.trim()) return null;
+        const row = stmtWorkspaceById.get(id.trim());
+        return row ? hydrateWorkspace(row) : null;
+      },
     },
   };
 }

@@ -1,9 +1,10 @@
 // tests/unit/adapters/worktree-diff.test.mjs — 纯 diff 解析、scope 裁剪、成员持久会话目录、mock 截断与超长/空格路径单测（零 Git 子进程）。
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { createWorktreeManager } from '../../../src/adapters/worktrees.mjs';
+import { createWorktreeManager, execGitBounded, spawnGitCore } from '../../../src/adapters/worktrees.mjs';
 import {
   filterUnifiedDiffByScope,
   normalizeGitStatusRelPath,
@@ -397,5 +398,145 @@ test('超长路径(>512)与首尾空格路径全链路冻结/回读一致、碰�
     });
     assert.equal(badSc.ok, false);
     assert.equal(badSc.reason, 'source_artifacts_unavailable');
+  }
+});
+
+function makeFakeGitChild(pid = 42424) {
+  const child = new EventEmitter();
+  child.pid = pid;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdout.destroyed = false;
+  child.stderr.destroyed = false;
+  child.stdout.destroy = () => {
+    child.stdout.destroyed = true;
+  };
+  child.stderr.destroy = () => {
+    child.stderr.destroyed = true;
+  };
+  child.kill = () => {
+    throw Object.assign(new Error('kill EACCES'), { code: 'EACCES' });
+  };
+  return child;
+}
+
+test('4. TD-P3-7：spawnGitCore 强杀等待停稳证据、未确认不谎报终止、截断须等待强杀完成', async (t) => {
+  const dir = withTempDir(t, 'ovsr-git-stop-');
+
+  // 场景 1：taskkill 返 EACCES 且 child.kill 失败、进程未退出 -> 有界收口并诚实标注 stopConfirmed=false
+  {
+    const child = makeFakeGitChild(51515);
+    const res = await execGitBounded(['status'], dir, 'git', {
+      timeoutMs: 25,
+      stopBudgetMs: 90,
+      platform: 'win32',
+      spawnFn: () => child,
+      execFileFn: (_file, _args, _opts, cb) => {
+        setTimeout(() => cb(Object.assign(new Error('Access denied'), { code: 'EACCES' })), 5);
+        return { kill() {} };
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'timeout');
+    assert.equal(res.stopConfirmed, false);
+    assert.equal(res.stopEvidence.forced, true);
+    assert.equal(res.stopEvidence.killExit, 'EACCES');
+    assert.equal(res.stopEvidence.exitSeen, false);
+    assert.equal(res.stopEvidence.closeSeen, false);
+    assert.equal(res.stopEvidence.residualRisk, 'process_still_alive');
+    assert.equal(child.stdout.destroyed, true);
+    assert.equal(child.stderr.destroyed, true);
+  }
+
+  // 场景 2：truncateOnLimit 输出超限，Stage 1 未退出升级至 taskkill，子进程在 taskkill 返回前先触发 close -> 必须等待强杀完成后才返回截断结果
+  {
+    const child = makeFakeGitChild(52525);
+    let killCompleted = false;
+    const promise = spawnGitCore(['diff'], dir, 'git', {
+      timeoutMs: 5_000,
+      maxStdoutBytes: 8,
+      truncateOnLimit: true,
+      stopBudgetMs: 400,
+      platform: 'win32',
+      spawnFn: () => {
+        setTimeout(() => {
+          child.stdout.emit('data', Buffer.from('0123456789abcdef', 'utf8'));
+        }, 5);
+        return child;
+      },
+      execFileFn: (_file, _args, _opts, cb) => {
+        // 模拟 taskkill 已发起、子进程在 taskkill 返回前先发出 exit + close
+        setTimeout(() => {
+          child.exitCode = 1;
+          child.emit('exit', 1, null);
+          child.emit('close', 1, null);
+        }, 5);
+        setTimeout(() => {
+          killCompleted = true;
+          cb(null, '', '');
+        }, 45);
+        return { kill() {} };
+      },
+    });
+    const res = await promise;
+    assert.equal(killCompleted, true, '强杀操作未完成前不得提前返回截断结果');
+    assert.equal(res.ok, true);
+    assert.equal(res.reason, 'output_truncated');
+    assert.equal(res.truncated, true);
+    assert.equal(res.stdout, '01234567');
+    assert.equal(res.stopConfirmed, true);
+    assert.equal(res.stopEvidence.killExit, 0);
+    assert.equal(res.stopEvidence.exitSeen, true);
+    assert.equal(res.stopEvidence.closeSeen, true);
+  }
+
+  // 场景 3：truncateOnLimit 下强杀失败且子进程未退出 -> 诚实失败而非冒充截断成功
+  {
+    const child = makeFakeGitChild(53535);
+    const res = await spawnGitCore(['diff'], dir, 'git', {
+      timeoutMs: 5_000,
+      maxStdoutBytes: 8,
+      truncateOnLimit: true,
+      stopBudgetMs: 120,
+      platform: 'win32',
+      spawnFn: () => {
+        setTimeout(() => child.stdout.emit('data', Buffer.from('0123456789abcdef', 'utf8')), 5);
+        return child;
+      },
+      execFileFn: (_file, _args, _opts, cb) => {
+        setTimeout(() => cb(Object.assign(new Error('Access denied'), { code: 'EACCES' })), 5);
+        return { kill() {} };
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'output_truncated');
+    assert.equal(res.stopConfirmed, false);
+    assert.match(res.errorMessage, /未确认子进程停稳/);
+  }
+
+  // 场景 4：子进程已退出但孙进程持有管道致 close 永不触发 -> 有界销毁管道收口并诚实标注 pipe_open_after_exit
+  {
+    const child = makeFakeGitChild(54545);
+    child.kill = () => {
+      child.exitCode = 1;
+      child.emit('exit', 1, null);
+      // 故意不触发 close，模拟孙进程继承 stdout 管道
+    };
+    const res = await execGitBounded(['status'], dir, 'git', {
+      timeoutMs: 20,
+      stopBudgetMs: 120,
+      platform: 'win32',
+      spawnFn: () => child,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'timeout');
+    assert.equal(res.stopConfirmed, false);
+    assert.equal(res.stopEvidence.exitSeen, true);
+    assert.equal(res.stopEvidence.closeSeen, false);
+    assert.equal(res.stopEvidence.residualRisk, 'pipe_open_after_exit');
+    assert.equal(child.stdout.destroyed, true);
+    assert.equal(child.stderr.destroyed, true);
   }
 });

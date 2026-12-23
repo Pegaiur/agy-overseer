@@ -452,4 +452,10 @@ test('3. cmdPreflight 使用 resolveSpawnSpec 且 isDirectCliExecution/verifyIns
   const lsSrc = fs.readFileSync(path.join(path.dirname(LIVE_SCRIPT_PATH), 'lib', 'ls-and-mcp.mjs'), 'utf8');
   assert.match(installSrc, /realpathSafe\(installedDirCandidate,\s*\{\s*fsImpl\s*\}\)/);
   assert.match(lsSrc, /realpathSafe\(tmpBaseDir,\s*\{\s*fsImpl\s*\}\)/);
+  // TD-P3-8：live.mjs 保持薄入口，脱敏与日志收集已下沉至 scripts/lib/sidecar-logs.mjs
+  const liveLines = liveSrc.split(/\r?\n/).length;
+  assert.ok(liveLines < 350, `scripts/live.mjs 应保持薄入口（当前 ${liveLines} 行）`);
+  assert.match(liveSrc, /from '\.\/lib\/sidecar-logs\.mjs'/);
+  assert.equal(typeof sanitizeSidecarLogText, 'function');
+  assert.equal(typeof collectSidecarLogs, 'function');
 });
