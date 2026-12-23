@@ -1,21 +1,234 @@
-// packages/drivers/src/registry.ts — 驱动注册表（三平级驱动描述符 + DriverAdapter 注册与释放）
+// packages/drivers/src/registry.ts — 驱动注册表（三平级静态能力表、探测归一化与能力交集校验）
 
 import {
+  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  type CanonicalDriverId,
+  type DriverCapabilitiesRequirement,
+  type DriverProbeResult,
   type DriverRegistryPort,
+  type DriverStaticCapabilities,
+  type EffectiveCapabilitiesResult,
+  type PartialDriverCapabilities,
 } from '@ovsr/protocol';
 import type { DriverAdapter } from './types.ts';
 
-export const DRIVER_IDS = Object.freeze(['agy-acp', 'codex-gpt', 'hermes-acp'] as const);
+export const DRIVER_IDS = CANONICAL_DRIVER_IDS;
 
-export type DriverId = (typeof DRIVER_IDS)[number];
+export type DriverId = CanonicalDriverId;
+
+/** 三平级驱动静态能力基线表（严禁跨驱动静默降档替换）。 */
+export const STATIC_DRIVER_CAPABILITIES: Readonly<Record<DriverId, DriverStaticCapabilities>> =
+  Object.freeze({
+    'agy-acp': Object.freeze({
+      adapter: 'agy-acp',
+      role: 'acp',
+      stop: 'process',
+      inlinePeer: true,
+      resumeSession: true,
+      supportsImages: true,
+      supportsWorktree: true,
+      memoryIsolation: 'none',
+      defaultMemoryScope: null,
+    }),
+    'codex-gpt': Object.freeze({
+      adapter: 'codex-gpt',
+      role: 'gpt',
+      stop: 'external',
+      inlinePeer: false,
+      resumeSession: true,
+      supportsImages: false,
+      supportsWorktree: true,
+      memoryIsolation: 'none',
+      defaultMemoryScope: null,
+    }),
+    'hermes-acp': Object.freeze({
+      adapter: 'hermes-acp',
+      role: 'hermes',
+      stop: 'protocol',
+      inlinePeer: true,
+      resumeSession: true,
+      supportsImages: false,
+      supportsWorktree: true,
+      memoryIsolation: 'session_rules',
+      defaultMemoryScope: 'case',
+    }),
+  });
 
 export interface DriverDescriptor {
   readonly id: DriverId;
   readonly label: string;
   readonly transport: 'acp' | 'stdio';
   readonly implemented: boolean;
+  readonly capabilities?: DriverStaticCapabilities;
+}
+
+export interface ResolveEffectiveCapabilitiesOptions {
+  readonly probeResult?: DriverProbeResult;
+  readonly required?: DriverCapabilitiesRequirement;
+  readonly probeMap?: Readonly<Record<string, DriverProbeResult>>;
+}
+
+function isCanonicalDriverId(id: string): id is DriverId {
+  return (DRIVER_IDS as readonly string[]).includes(id);
+}
+
+/** 按驱动 ID 补全静态能力声明；三平级驱动返回权威表，其余自定义/测试驱动返回保守默认。 */
+export function getDriverCapabilities(
+  id: string,
+  overrides?: PartialDriverCapabilities,
+): DriverStaticCapabilities {
+  const base: DriverStaticCapabilities = isCanonicalDriverId(id)
+    ? STATIC_DRIVER_CAPABILITIES[id]
+    : {
+        adapter: id,
+        role: 'acp',
+        stop: 'process',
+        inlinePeer: false,
+        resumeSession: false,
+        supportsImages: false,
+        supportsWorktree: false,
+        memoryIsolation: 'none',
+        defaultMemoryScope: null,
+      };
+
+  if (!overrides) return base;
+
+  const memoryIsolation = overrides.memoryIsolation ?? base.memoryIsolation;
+  const defaultMemoryScope =
+    memoryIsolation === 'none'
+      ? null
+      : (overrides.defaultMemoryScope !== undefined
+          ? overrides.defaultMemoryScope
+          : base.defaultMemoryScope);
+
+  return Object.freeze({
+    adapter: overrides.adapter ?? base.adapter,
+    role: overrides.role ?? base.role,
+    stop: overrides.stop !== undefined ? overrides.stop : base.stop,
+    inlinePeer: overrides.inlinePeer ?? base.inlinePeer,
+    resumeSession: overrides.resumeSession ?? base.resumeSession,
+    supportsImages: overrides.supportsImages ?? base.supportsImages,
+    supportsWorktree: overrides.supportsWorktree ?? base.supportsWorktree,
+    memoryIsolation,
+    defaultMemoryScope,
+  });
+}
+
+/**
+ * 静态声明与实时探测求交集：
+ * - 布尔能力只允许收窄（static && probed），探测企图放宽时保持 false 并记录 warning；
+ * - stop 冲突取 null；
+ * - memoryIsolation 冲突取 'none'（并同步将 defaultMemoryScope 置 null）。
+ */
+export function intersectCapabilities(
+  staticCaps: DriverStaticCapabilities,
+  probedCaps?: PartialDriverCapabilities,
+): { readonly capabilities: DriverStaticCapabilities; readonly warnings: readonly string[] } {
+  if (!probedCaps) {
+    return { capabilities: staticCaps, warnings: [] };
+  }
+
+  const warnings: string[] = [];
+
+  const narrowBool = (
+    key: 'inlinePeer' | 'resumeSession' | 'supportsImages' | 'supportsWorktree',
+  ): boolean => {
+    const sVal = staticCaps[key];
+    const pVal = probedCaps[key];
+    if (pVal === undefined) return sVal;
+    if (!sVal && pVal) {
+      warnings.push(`capability_${key}_widening_ignored`);
+      return false;
+    }
+    if (sVal && !pVal) {
+      warnings.push(`capability_${key}_narrowed`);
+      return false;
+    }
+    return sVal && pVal;
+  };
+
+  let stop = staticCaps.stop;
+  if (probedCaps.stop !== undefined && probedCaps.stop !== staticCaps.stop) {
+    stop = null;
+    warnings.push(
+      `capability_stop_conflict:${String(staticCaps.stop)}!=${String(probedCaps.stop)}`,
+    );
+  }
+
+  let memoryIsolation = staticCaps.memoryIsolation;
+  if (
+    probedCaps.memoryIsolation !== undefined &&
+    probedCaps.memoryIsolation !== staticCaps.memoryIsolation
+  ) {
+    memoryIsolation = 'none';
+    warnings.push(
+      `capability_memoryIsolation_conflict:${staticCaps.memoryIsolation}!=${probedCaps.memoryIsolation}`,
+    );
+  }
+
+  let defaultMemoryScope = staticCaps.defaultMemoryScope;
+  if (memoryIsolation === 'none') {
+    defaultMemoryScope = null;
+  } else if (
+    probedCaps.defaultMemoryScope !== undefined &&
+    probedCaps.defaultMemoryScope !== staticCaps.defaultMemoryScope
+  ) {
+    defaultMemoryScope = null;
+    warnings.push('capability_defaultMemoryScope_conflict');
+  }
+
+  const capabilities: DriverStaticCapabilities = Object.freeze({
+    adapter: staticCaps.adapter,
+    role: staticCaps.role,
+    stop,
+    inlinePeer: narrowBool('inlinePeer'),
+    resumeSession: narrowBool('resumeSession'),
+    supportsImages: narrowBool('supportsImages'),
+    supportsWorktree: narrowBool('supportsWorktree'),
+    memoryIsolation,
+    defaultMemoryScope,
+  });
+
+  return { capabilities, warnings };
+}
+
+function checkRequirements(
+  caps: DriverStaticCapabilities,
+  required?: DriverCapabilitiesRequirement,
+): string[] {
+  if (!required) return [];
+  const unsatisfied: string[] = [];
+  if (required.inlinePeer === true && !caps.inlinePeer) {
+    unsatisfied.push('inlinePeer');
+  }
+  if (required.resumeSession === true && !caps.resumeSession) {
+    unsatisfied.push('resumeSession');
+  }
+  if (required.supportsImages === true && !caps.supportsImages) {
+    unsatisfied.push('supportsImages');
+  }
+  if (required.supportsWorktree === true && !caps.supportsWorktree) {
+    unsatisfied.push('supportsWorktree');
+  }
+  if (required.stop !== undefined && caps.stop !== required.stop) {
+    unsatisfied.push(`stop:${required.stop}`);
+  }
+  if (
+    required.memoryIsolation !== undefined &&
+    caps.memoryIsolation !== required.memoryIsolation
+  ) {
+    unsatisfied.push(`memoryIsolation:${required.memoryIsolation}`);
+  }
+  return unsatisfied;
+}
+
+function assertValidDriverId(id: string): string {
+  if (typeof id !== 'string' || id.trim().length === 0) {
+    throw new ContractError(ERROR_CODES.INVALID_ARGUMENT, '驱动 ID 不能为空白字符串。');
+  }
+  return id.trim();
 }
 
 export class DriverRegistry implements DriverRegistryPort {
@@ -23,15 +236,31 @@ export class DriverRegistry implements DriverRegistryPort {
   readonly #adapters = new Map<string, DriverAdapter>();
 
   register(descriptor: DriverDescriptor): this {
-    this.#drivers.set(descriptor.id, Object.freeze({ ...descriptor }));
+    const id = assertValidDriverId(descriptor.id) as DriverId;
+    if (this.#drivers.has(id)) {
+      throw new ContractError(ERROR_CODES.INVALID_ARGUMENT, `重复注册驱动描述符：${id}`);
+    }
+    const capabilities = getDriverCapabilities(id, descriptor.capabilities);
+    this.#drivers.set(
+      id,
+      Object.freeze({
+        ...descriptor,
+        id,
+        capabilities,
+      }),
+    );
     return this;
   }
 
   registerAdapter(adapter: DriverAdapter): this {
-    this.#adapters.set(adapter.id, adapter);
-    if ((DRIVER_IDS as readonly string[]).includes(adapter.id)) {
-      const id = adapter.id as DriverId;
+    const id = assertValidDriverId(adapter.id);
+    if (this.#adapters.has(id)) {
+      throw new ContractError(ERROR_CODES.INVALID_ARGUMENT, `重复注册驱动适配器：${id}`);
+    }
+    this.#adapters.set(id, adapter);
+    if (isCanonicalDriverId(id)) {
       const prev = this.#drivers.get(id);
+      const mergedCaps = getDriverCapabilities(id, adapter.capabilities);
       this.#drivers.set(
         id,
         Object.freeze({
@@ -39,6 +268,7 @@ export class DriverRegistry implements DriverRegistryPort {
           label: adapter.label,
           transport: adapter.transport === 'stdio' ? 'stdio' : (prev?.transport ?? 'acp'),
           implemented: adapter.implemented,
+          capabilities: mergedCaps,
         }),
       );
     }
@@ -53,12 +283,24 @@ export class DriverRegistry implements DriverRegistryPort {
     return found;
   }
 
-  has(id: DriverId): boolean {
-    return this.#drivers.has(id);
+  has(id: string): boolean {
+    return this.#adapters.has(id) || this.#drivers.has(id as DriverId);
   }
 
   list(): readonly DriverDescriptor[] {
     return [...this.#drivers.values()];
+  }
+
+  getCapabilities(id: string): DriverStaticCapabilities {
+    const adapter = this.#adapters.get(id);
+    if (adapter) {
+      return getDriverCapabilities(id, adapter.capabilities);
+    }
+    if (isCanonicalDriverId(id)) {
+      const desc = this.#drivers.get(id);
+      if (desc?.capabilities) return desc.capabilities;
+    }
+    return getDriverCapabilities(id);
   }
 
   getAdapter(id: string): DriverAdapter {
@@ -80,6 +322,161 @@ export class DriverRegistry implements DriverRegistryPort {
 
   listAdapters(): readonly DriverAdapter[] {
     return [...this.#adapters.values()];
+  }
+
+  async probe(id: string): Promise<DriverProbeResult> {
+    const cleanId = assertValidDriverId(id);
+    const staticCaps = this.getCapabilities(cleanId);
+    const adapter = this.#adapters.get(cleanId);
+
+    if (!adapter) {
+      if (this.#drivers.has(cleanId as DriverId)) {
+        return {
+          id: cleanId,
+          available: false,
+          reason: 'not_implemented',
+          warnings: [],
+          capabilities: staticCaps,
+        };
+      }
+      return {
+        id: cleanId,
+        available: false,
+        reason: 'driver_not_found',
+        warnings: [],
+        capabilities: staticCaps,
+      };
+    }
+
+    if (!adapter.implemented) {
+      return {
+        id: cleanId,
+        available: false,
+        reason: 'not_implemented',
+        warnings: [],
+        capabilities: staticCaps,
+      };
+    }
+
+    if (typeof adapter.probe !== 'function') {
+      return {
+        id: cleanId,
+        available: true,
+        reason: null,
+        warnings: [],
+        capabilities: staticCaps,
+      };
+    }
+
+    try {
+      const raw = await adapter.probe();
+      const intersected = intersectCapabilities(staticCaps, raw.capabilities);
+      const warnings = [
+        ...(Array.isArray(raw.warnings) ? raw.warnings : []),
+        ...intersected.warnings,
+      ];
+      const available = raw.available === true;
+      return {
+        id: cleanId,
+        available,
+        reason: available ? null : (raw.reason ?? 'probe_unavailable'),
+        warnings,
+        capabilities: intersected.capabilities,
+        ...(typeof raw.exe === 'string' && raw.exe.length > 0 ? { exe: raw.exe } : {}),
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        id: cleanId,
+        available: false,
+        reason: 'probe_error',
+        warnings: [message],
+        capabilities: staticCaps,
+      };
+    }
+  }
+
+  async probeAll(): Promise<Readonly<Record<string, DriverProbeResult>>> {
+    const ids = new Set<string>([...this.#drivers.keys(), ...this.#adapters.keys()]);
+    const entries = await Promise.all(
+      [...ids].sort().map(async (id) => [id, await this.probe(id)] as const),
+    );
+    return Object.freeze(Object.fromEntries(entries));
+  }
+
+  /**
+   * 计算静态能力 × 探测结果 × 需求约束的有效能力交集：
+   * - 不满足需求返回 ok: false + reason: 'capability_unsupported' + unsatisfied + candidates（仅供报错推荐，严禁自动换档）。
+   */
+  resolveEffectiveCapabilities(
+    id: string,
+    options: ResolveEffectiveCapabilitiesOptions = {},
+  ): EffectiveCapabilitiesResult {
+    const cleanId = assertValidDriverId(id);
+    const staticCaps = this.getCapabilities(cleanId);
+    const probeResult = options.probeResult ?? options.probeMap?.[cleanId];
+    const intersected = intersectCapabilities(staticCaps, probeResult?.capabilities);
+    const warnings = [...new Set([...(probeResult?.warnings ?? []), ...intersected.warnings])];
+
+    const findCandidates = (): string[] => {
+      const allIds = new Set<string>([...this.#drivers.keys(), ...this.#adapters.keys()]);
+      const candidates: string[] = [];
+      for (const candidateId of [...allIds].sort()) {
+        if (candidateId === cleanId) continue;
+        const candProbe = options.probeMap?.[candidateId];
+        if (candProbe && !candProbe.available) continue;
+        const candStatic = this.getCapabilities(candidateId);
+        const candEffective = intersectCapabilities(candStatic, candProbe?.capabilities).capabilities;
+        if (checkRequirements(candEffective, options.required).length === 0) {
+          candidates.push(candidateId);
+        }
+      }
+      return candidates;
+    };
+
+    if (!this.has(cleanId)) {
+      const candidates = findCandidates();
+      return {
+        ok: false,
+        reason: 'driver_unavailable',
+        capabilities: intersected.capabilities,
+        unsatisfied: ['driver_not_found'],
+        warnings,
+        ...(candidates.length > 0 ? { candidates } : {}),
+      };
+    }
+
+    if (probeResult && !probeResult.available) {
+      const candidates = findCandidates();
+      return {
+        ok: false,
+        reason: 'driver_unavailable',
+        capabilities: intersected.capabilities,
+        unsatisfied: [probeResult.reason ?? 'driver_unavailable'],
+        warnings,
+        ...(candidates.length > 0 ? { candidates } : {}),
+      };
+    }
+
+    const unsatisfied = checkRequirements(intersected.capabilities, options.required);
+    if (unsatisfied.length > 0) {
+      const candidates = findCandidates();
+      return {
+        ok: false,
+        reason: 'capability_unsupported',
+        capabilities: intersected.capabilities,
+        unsatisfied,
+        warnings,
+        ...(candidates.length > 0 ? { candidates } : {}),
+      };
+    }
+
+    return {
+      ok: true,
+      capabilities: intersected.capabilities,
+      unsatisfied: [],
+      warnings,
+    };
   }
 
   async disposeAll(): Promise<void> {
@@ -106,17 +503,20 @@ export function createDefaultDriverRegistry(): DriverRegistry {
       label: 'Antigravity ACP',
       transport: 'acp',
       implemented: false,
+      capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
     })
     .register({
       id: 'codex-gpt',
       label: 'Codex Stdio',
       transport: 'stdio',
       implemented: false,
+      capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
     })
     .register({
       id: 'hermes-acp',
       label: 'Hermes ACP',
       transport: 'acp',
       implemented: false,
+      capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
     });
 }

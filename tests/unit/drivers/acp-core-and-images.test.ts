@@ -1,0 +1,474 @@
+// tests/unit/drivers/acp-core-and-images.test.ts — ACP 传输、会话握手、图片魔数校验与终态仲裁单元测试
+
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
+import test from 'node:test';
+import { resolveExecutable } from '@ovsr/platform';
+import {
+  AcpRpcError,
+  AcpSessionError,
+  AcpTransport,
+  MAX_SINGLE_IMAGE_BYTES,
+  applyAcpSessionConfig,
+  arbitrateAcpOutcome,
+  createAcpSessionState,
+  createUnstartedStopEvidence,
+  initializeAcpSession,
+  matchNarrowPermissionApproval,
+  openAcpSession,
+  startAcpLifecycle,
+  validateAndLoadAgyImages,
+} from '@ovsr/drivers';
+
+const VALID_PNG = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+]);
+const VALID_JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+
+test('AcpTransport 支持乱序匹配、背压非失败、ETIMEDOUT 忽略迟到包与 EOF 保留 prompt', async () => {
+  const writtenLines: string[] = [];
+  // 构造一个每次 write() 均返回 false（模拟内核背压）但异步成功回调的 Writable
+  const stdin = new Writable({
+    highWaterMark: 1,
+    write(chunk, _enc, cb) {
+      writtenLines.push(chunk.toString('utf8').trim());
+      setTimeout(() => cb(), 5);
+    },
+  });
+  const stdout = new PassThrough();
+  const transport = new AcpTransport({ stdin, stdout, defaultTimeoutMs: 5_000 });
+
+  // 1. 背压下 startRpc 写确认成功且乱序回包按 ID 精确匹配
+  const rpc1 = transport.startRpc<{ v: number }>('ping', { n: 1 });
+  const rpc2 = transport.startRpc<{ v: number }>('ping', { n: 2 });
+  assert.equal(rpc1.id, 1);
+  assert.equal(rpc2.id, 2);
+  await Promise.all([rpc1.writePromise, rpc2.writePromise]);
+
+  // 故意分片与乱序返回 id=2 再 id=1
+  stdout.write('{"jsonrpc":"2.0","id":2,"re');
+  stdout.write('sult":{"v":20}}\n{"jsonrpc":"2.0","id":1,"result":{"v":10}}\n');
+  assert.deepEqual(await rpc2.promise, { v: 20 });
+  assert.deepEqual(await rpc1.promise, { v: 10 });
+
+  // 2. 超时拒绝 ETIMEDOUT，随后迟到回包被静默忽略
+  const timedRpc = transport.startRpc('slow', {}, { timeoutMs: 30 });
+  await assert.rejects(
+    () => timedRpc.promise,
+    (err: unknown) => err instanceof AcpRpcError && err.code === 'ETIMEDOUT',
+  );
+  stdout.write(`{"jsonrpc":"2.0","id":${timedRpc.id},"result":{"late":true}}\n`);
+
+  // 3. stdout EOF 立即拒绝控制 RPC，但保留 prompt RPC
+  const ctrlRpc = transport.startRpc('ctrl', {}, { timeoutMs: 5_000, isPrompt: false });
+  const promptRpc = transport.startRpc('session/prompt', {}, { timeoutMs: null, isPrompt: true });
+  await Promise.all([ctrlRpc.writePromise, promptRpc.writePromise]);
+
+  let promptSettledOnEof = false;
+  void promptRpc.promise.then(
+    () => {
+      promptSettledOnEof = true;
+    },
+    () => {
+      promptSettledOnEof = true;
+    },
+  );
+  stdout.end();
+  await assert.rejects(
+    () => ctrlRpc.promise,
+    (err: unknown) => err instanceof AcpRpcError && err.code === 'STDOUT_EOF',
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(promptSettledOnEof, false, 'stdout EOF 严禁立刻拒绝 prompt RPC');
+
+  transport.rejectPendingPrompts(new Error('drained_exit'));
+  await assert.rejects(() => promptRpc.promise, /drained_exit/);
+  transport.close();
+});
+
+test('AcpSession: session/resume 失败或不同 ID 落 resume_failed 绝不降级 session/new，配置分离记录 requested/observed', async () => {
+  const methodsSeen: string[] = [];
+  const stdin = new Writable({
+    write(chunk, _enc, cb) {
+      const msg = JSON.parse(chunk.toString('utf8')) as { id: number; method: string; params?: Record<string, unknown> };
+      methodsSeen.push(msg.method);
+      if (msg.method === 'initialize') {
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: { promptCapabilities: { image: true } } } })}\n`);
+      } else if (msg.method === 'session/resume') {
+        const sid = String(msg.params?.['sessionId'] ?? '');
+        if (sid === 'mismatch') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'other-id' } })}\n`);
+        } else {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'gone' } })}\n`);
+        }
+      } else if (msg.method === 'session/new') {
+        stdout.write(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: 'sess-new-1',
+            configOptions: [
+              { id: 'model', currentValue: 'base', options: [{ options: [{ value: 'base' }, { value: 'pro' }] }] },
+              { id: 'thought_level', currentValue: 'medium', options: [{ value: 'low' }, { value: 'high' }] },
+              { id: 'mode', currentValue: 'plan', options: [{ value: 'auto' }, { value: 'plan' }] },
+            ],
+          },
+        })}\n`);
+      } else if (msg.method === 'session/set_config_option') {
+        if (msg.params?.['configId'] === 'thought_level') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'denied' } })}\n`);
+        } else {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configId: msg.params?.['configId'], value: msg.params?.['value'] } })}\n`);
+        }
+      }
+      cb();
+    },
+  });
+  const stdout = new PassThrough();
+  const transport = new AcpTransport({ stdin, stdout });
+
+  try {
+    const state1 = createAcpSessionState();
+    await initializeAcpSession(transport, state1);
+    await assert.rejects(
+      () => openAcpSession(transport, state1, { cwd: '/repo', resumeSessionId: 'old-1' }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'resume_failed',
+    );
+    assert.equal(methodsSeen.includes('session/new'), false, 'resume 失败绝不得降级 session/new');
+
+    await assert.rejects(
+      () => openAcpSession(transport, state1, { cwd: '/repo', resumeSessionId: 'mismatch' }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'resume_failed',
+    );
+    assert.equal(methodsSeen.includes('session/new'), false, 'resume 返回不同 ID 绝不得降级 session/new');
+
+    // 正常 session/new 与配置选项（thought_level 失败时不伪造 observed）
+    const state2 = createAcpSessionState();
+    await openAcpSession(transport, state2, { cwd: '/repo', mcpServers: [] });
+    const cfg = await applyAcpSessionConfig(transport, state2, {
+      model: 'pro',
+      thoughtLevel: 'high',
+    });
+    assert.equal(cfg.requested['model'], 'pro');
+    assert.equal(cfg.observed['model'], 'pro');
+    assert.equal(cfg.requested['thought_level'], 'high');
+    assert.equal(cfg.observed['thought_level'], 'medium', '设置失败严禁伪造 observed 为 high');
+    assert.equal(cfg.requested['mode'], 'auto', 'mode 默认请求 auto');
+    assert.equal(cfg.observed['mode'], 'auto');
+  } finally {
+    transport.close();
+  }
+});
+
+test('validateAndLoadAgyImages 校验图片能力、数量、魔数、MIME、5 MiB/12 MiB 上限与 raw base64 输出', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-img-test-'));
+  try {
+    const pngPath = path.join(dir, 'a.png');
+    const jpgPath = path.join(dir, 'b.jpg');
+    const badPath = path.join(dir, 'bad.png');
+    const emptyPath = path.join(dir, 'empty.png');
+    fs.writeFileSync(pngPath, VALID_PNG);
+    fs.writeFileSync(jpgPath, VALID_JPG);
+    fs.writeFileSync(badPath, Buffer.from('not an image'));
+    fs.writeFileSync(emptyPath, Buffer.alloc(0));
+
+    // 1. agent 不支持图片 -> image_unsupported
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: 'a.png' }], dir, { image: false }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'image_unsupported',
+    );
+
+    // 2. 正常加载相对与绝对路径，raw base64 无 data: URI
+    const ok = validateAndLoadAgyImages(
+      [{ path: 'a.png', mimeType: 'image/png' }, { absPath: jpgPath, mimeType: 'image/jpeg' }],
+      dir,
+      { image: true },
+    );
+    assert.equal(ok.blocks.length, 2);
+    assert.equal(ok.blocks[0]?.['type'], 'image');
+    assert.equal(ok.blocks[0]?.['mimeType'], 'image/png');
+    assert.equal(ok.blocks[0]?.['data'], VALID_PNG.toString('base64'));
+    assert.equal(String(ok.blocks[0]?.['data']).startsWith('data:'), false);
+    assert.equal(ok.beforeImages.length, 2);
+
+    // 3. 魔数不合法、MIME 冲突、空文件、超 4 张、超 5 MiB 与超 12 MiB 均报 invalid_image
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: badPath }], dir, { image: true }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+    );
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: pngPath, mimeType: 'image/jpeg' }], dir, { image: true }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+    );
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: emptyPath }], dir, { image: true }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+    );
+    assert.throws(
+      () =>
+        validateAndLoadAgyImages(
+          [{ path: pngPath }, { path: pngPath }, { path: pngPath }, { path: pngPath }, { path: pngPath }],
+          dir,
+          { image: true },
+        ),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+    );
+
+    const bigSingle = path.join(dir, 'big.png');
+    const overSingleBuf = Buffer.concat([VALID_PNG, Buffer.alloc(MAX_SINGLE_IMAGE_BYTES)]);
+    fs.writeFileSync(bigSingle, overSingleBuf);
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: bigSingle }], dir, { image: true }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+    );
+
+    const fourMiB = path.join(dir, '4m.png');
+    fs.writeFileSync(fourMiB, Buffer.concat([VALID_PNG, Buffer.alloc(4 * 1024 * 1024)]));
+    assert.throws(
+      () =>
+        validateAndLoadAgyImages(
+          [{ path: fourMiB }, { path: fourMiB }, { path: fourMiB }, { path: fourMiB }],
+          dir,
+          { image: true },
+        ),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preStartBlocked 精确边界与权限窄放行判定', () => {
+  const cleanEv = createUnstartedStopEvidence();
+
+  // resume_failed 且未写 prompt -> preStartBlocked: true
+  const preBlocked = arbitrateAcpOutcome({
+    promptWriteState: 'not_called',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'resume_failed',
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(preBlocked.status, 'blocked');
+  assert.equal(preBlocked.preStartBlocked, true);
+
+  // start_record_failed 发生在 prompt 写确认后 -> 严禁误标 preStartBlocked: true
+  const afterWriteBlocked = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'start_record_failed',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'start_record_failed',
+    stopEvidence: {
+      protocolStop: true,
+      forced: false,
+      killExit: null,
+      exitSeen: true,
+      closeSeen: true,
+      residualRisk: null,
+    },
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(afterWriteBlocked.status, 'blocked');
+  assert.equal(afterWriteBlocked.preStartBlocked, undefined);
+
+  // 窄放行仅在有效注入 ovsr-peer MCP + 严格匹配 ovsr-peer/ask_peer + expectedArgs + allow_once 时放行
+  const peerServers = [{ name: 'ovsr-peer', command: 'node', args: [] }];
+  const allowed = matchNarrowPermissionApproval(
+    {
+      toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
+      options: [{ optionId: 'o1', kind: 'allow_once' }],
+    },
+    { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },
+    peerServers,
+  );
+  assert.equal(allowed, 'o1');
+
+  // 未注入 ovsr-peer MCP、缺 expectedArgs、其他工具名、参数不一致均严格拒绝
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
+        options: [{ optionId: 'o1', kind: 'allow_once' }],
+      },
+      { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },
+      [],
+    ),
+    null,
+  );
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
+        options: [{ optionId: 'o1', kind: 'allow_once' }],
+      },
+      { serverName: 'ovsr-peer', toolName: 'ask_peer' },
+      peerServers,
+    ),
+    null,
+  );
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        toolCall: { title: 'other/tool', rawInput: { a: 1 } },
+        options: [{ optionId: 'o1', kind: 'allow_once' }],
+      },
+      { serverName: 'other', toolName: 'tool', expectedArgs: { a: 1 } },
+      peerServers,
+    ),
+    null,
+  );
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'other' } },
+        options: [{ optionId: 'o1', kind: 'allow_once' }],
+      },
+      { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },
+      peerServers,
+    ),
+    null,
+  );
+
+  // 缺失 stopReason 与未请求停止的 cancelled 绝不伪造完成或取消
+  const missingStop = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: 'hi',
+    bindingPatch: {},
+  });
+  assert.equal(missingStop.status, 'failed');
+  assert.equal(missingStop.reason, 'missing_stop_reason');
+
+  const unrequestedCancel = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: 'cancelled',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(unrequestedCancel.status, 'failed');
+  assert.equal(unrequestedCancel.reason, 'unexpected_cancelled');
+});
+
+test('回归：AcpTransport UTF-8 跨块解码无损、Windows resolveExecutable 跳过无扩展名 shim、悬挂写回调共享预算收敛', async () => {
+  // 1. UTF-8 跨块拆分 "中文" 不损坏
+  const receivedTexts: string[] = [];
+  const stdin = new Writable({
+    write(_c, _e, cb) {
+      cb();
+    },
+  });
+  const stdout = new PassThrough();
+  const transport = new AcpTransport({
+    stdin,
+    stdout,
+    onNotification: (msg) => {
+      const p = msg.params as { text?: string };
+      if (p.text) receivedTexts.push(p.text);
+    },
+  });
+  const fullBuf = Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', method: 'note', params: { text: '中文😀' } })}\n`, 'utf8');
+  const splitAt = fullBuf.indexOf(0xe4) + 1; // 故意切在“中”字第 1 与第 2 字节之间
+  stdout.write(fullBuf.subarray(0, splitAt));
+  stdout.write(fullBuf.subarray(splitAt));
+  assert.deepEqual(receivedTexts, ['中文😀']);
+  transport.close();
+
+  // 2. Windows resolveExecutable 在 POSIX 无扩展名 agy 与 agy.cmd 并存时优先返回 agy.cmd
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-win-exe-'));
+  try {
+    fs.writeFileSync(path.join(binDir, 'agy'), '#!/bin/sh\necho posix\n', 'utf8');
+    fs.writeFileSync(path.join(binDir, 'agy.cmd'), '@echo off\r\n', 'utf8');
+    const found = resolveExecutable('agy', {
+      platform: 'win32',
+      env: { PATH: binDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+    });
+    assert.ok(found && found.toLowerCase().endsWith('agy.cmd'), `应命中 agy.cmd 而非无扩展名 shim，实际：${String(found)}`);
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+
+  // 3. 写回调永久悬挂 + 200ms 共享单调预算：stop() 与 wait() 均在预算内收敛且跳过优雅等待
+  class MockChild extends EventEmitter {
+    pid: number | undefined = undefined;
+    exitCode: number | null = null;
+    signalCode: NodeJS.Signals | null = null;
+    stdin: Writable;
+    stdout: PassThrough;
+    stderr: PassThrough;
+    constructor(stIn: Writable, stOut: PassThrough) {
+      super();
+      this.stdin = stIn;
+      this.stdout = stOut;
+      this.stderr = new PassThrough();
+    }
+  }
+  const mockOut = new PassThrough();
+  let promptWritten = false;
+  let promptHangingResolve!: () => void;
+  const promptHanging = new Promise<void>((r) => {
+    promptHangingResolve = r;
+  });
+  const mockIn = new Writable({
+    write(chunk, _enc, cb) {
+      const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+      if (msg.method === 'initialize') {
+        mockOut.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+        cb();
+      } else if (msg.method === 'session/new') {
+        mockOut.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-hang' } })}\n`);
+        cb();
+      } else if (msg.method === 'session/prompt') {
+        promptWritten = true;
+        promptHangingResolve();
+        // 刻意不调 cb() 模拟内核写悬挂
+      } else {
+        cb();
+      }
+    },
+  });
+  const mockChild = new MockChild(mockIn, mockOut);
+  const handle = startAcpLifecycle({
+    runId: 'run-hang-write',
+    cwd: process.cwd(),
+    capabilities: { stop: 'process' },
+    stopBudgetMs: 200,
+    spawnProcess: () => mockChild as unknown as ReturnType<Parameters<typeof startAcpLifecycle>[0]['spawnProcess']>,
+    buildPromptBlocks: () => [{ type: 'text', text: 'hello' }],
+  });
+
+  await promptHanging;
+  assert.equal(promptWritten, true);
+  const t0 = Date.now();
+  await handle.stop('cancelled');
+  const outcome = await handle.wait();
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 600, `共享单调 200ms 预算下 stop+wait 不得超额空等，实际 ${elapsed}ms`);
+  assert.equal(outcome.status, 'unknown');
+  assert.equal(outcome.reason, 'prompt_delivery_unconfirmed');
+});

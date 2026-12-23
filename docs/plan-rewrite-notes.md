@@ -42,6 +42,11 @@
      - 缺陷 6：`packages/mcp/src/wait-orchestrator.ts` 在终核恢复为 `pending` 且仍处于等待预算内（`nowMs() < loopDeadline`）时继续循环等待直至满足条件或真正到期，同时移除 `wait-validate.ts#createSignalDirectoryWatcher` 等待定时器的错误 `unref()`；
      - 缺陷 7：`packages/sidecar/src/service.ts#handleDispatch` 将既有 `requestId` 控制帖查询与幂等比对前移至驱动可用性校验之前，确保已有 `requestId` 改换不可用驱动名严格报 `REQUEST_CONFLICT` 而非 `UNSUPPORTED`/`DRIVER_UNAVAILABLE`；
      - 小清理：`packages/sidecar/src/http-server.ts` 在 `POST /v1/admin/reload` `sendJson(res, 202, ...)` 后补 `if (res.closed || res.destroyed) scheduleExitAfterFlush();`。
+- **Wave 2 · Batch W2A 落地与 4 轮双盲审收口（`@ovsr/drivers` 公共 ACP、`agy-acp`、`worktrees` 与统一 `source-context`）**：
+  - `@ovsr/protocol` 新增 `drivers.ts` 并在 `domain.ts`/`ports.ts` 增量扩展能力交集、`ReviewBasis` 三态、`UsageSummary`、`ImageAttachmentSpec`、`WorktreeAttachment`/`WorktreeFreezeResult` 与 `DriverStartContextPort`（保持零 `node:*`/零 DOM）；`@ovsr/platform` 新增 `executable.ts`（含 Windows 跳过无扩展名 POSIX shim 优先命中 `.cmd`/`.exe`）；
+  - `@ovsr/drivers` 落地完整 `DriverRegistry`（三平级能力交集与报错推荐、禁自动降级）、`acp-transport.ts`（NDJSON JSON-RPC 2.0、背压非失败、15s 超时、保留 `stdin` error 吸收器防滞后 `EPIPE`、移除 `waitStdoutDrained` `unref()` 防提前退出）、`acp-session.ts`（`session/resume` 禁降级 `session/new`、`requested`/`observed` 配置分离）、`acp-lifecycle.ts` + `acp-lifecycle-helpers.ts`（单调 8s 停稳预算、阶段 1 预留 `endStdin()` 退出余量、权限拒绝同步锁存不覆盖已有停止首因、真实 `end_turn` 独立锁存、`preStartBlocked` 边界与实际投递确认后才落账三项交付元数据）；
+  - 落地 `agy-acp.ts`/`agy-acp-images.ts`/`agy-acp-usage.ts`（`baseEnv.PATH` 透传、PNG/JPEG 魔数与 5/12 MiB 上限、原生 Wire `usageSummary` 不伪造 0、持久目录物理基目录归属校验防 Junction 跨成员串用、POSIX `detached` 进程组）、`worktrees.ts`/`worktree-diff-parse.ts`/`worktree-review-basis.ts`（`cat-file -t === 'tree'`、`-c color.ui=never --no-color`、保留合法尾随空格与 Unicode 码点、双向重挂 + `scope` 裁剪/`outOfScope`/`scopeGaps` + `ReviewBasis` 三态与 rework 对比）、`source-context.ts`/`source-context-helpers.ts`（贯通 `entryPaths` 渲染 `[必读契约与入口]` 与 delta 省略、`changes` 双向清单/补丁覆盖校验、GPT `default` 纯新增/补丁分支与 `scopeGaps` 复核）；
+  - R4 终审后的 8 项精确缺陷已由协调者就地合修并补齐 `tests/unit/drivers/w2a-r4-regressions.test.ts`；全仓单文件严格 `<= 800` 行，4 档验证 + 构建全绿（`test:all` `103/103 PASS`，`run-mcp.mjs=99,664 B`、`run-sidecar.mjs=220,935 B`、`board.html=439,631 B`）。**下一批入口**：Wave 2B（Sidecar/Store/MCP 接线、`agy-acp`/`worktrees`/`source-context` 静包 Gate 2 全链路与 IPC 写后断线不重投接缝、首落 `docs/specs/drivers.md` 与更新 `docs/specs/runtime-packaging.md`）。
 
 ## 债务记录（文件#符号 + 偿还条件）
 

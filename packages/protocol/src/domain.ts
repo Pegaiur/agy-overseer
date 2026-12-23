@@ -315,13 +315,13 @@ export type StopResidualRisk =
   | 'kill_failed'
   | 'descendants_unverified';
 
-/** 精确 6 键进程树停稳证据（无证据填 null）。 */
+/** 精确 6 键进程树停稳证据（无证据填 null；未启动进程允许 exitSeen/closeSeen 为 null）。 */
 export interface StopEvidence {
   readonly protocolStop: boolean | null;
   readonly forced: boolean;
   readonly killExit: number | null;
-  readonly exitSeen: boolean;
-  readonly closeSeen: boolean;
+  readonly exitSeen: boolean | null;
+  readonly closeSeen: boolean | null;
   readonly residualRisk: StopResidualRisk | null;
 }
 

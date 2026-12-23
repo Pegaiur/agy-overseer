@@ -67,6 +67,11 @@ export {
 } from './process-tree.ts';
 
 export {
+  resolveExecutable,
+  type ResolveExecutableOptions,
+} from './executable.ts';
+
+export {
   DEFAULT_SIGNAL_MAX_AGE_MS,
   DEFAULT_SIGNAL_MAX_FILES,
   MAX_DONE_SIGNAL_BYTES,

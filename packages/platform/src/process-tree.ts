@@ -3,6 +3,7 @@
 import { execFile } from 'node:child_process';
 import type {
   ProcessTreePort,
+  ProcessTreeStopOptions,
   ProcessTreeStopResult,
   StopEvidence,
   StopResidualRisk,
@@ -100,9 +101,13 @@ export function computeStopResidualRisk(input: {
   return null;
 }
 
-/** 判断 stopEvidence 是否证明进程树完全停稳（exitSeen && closeSeen && residualRisk === null）。 */
+/** 判断 stopEvidence 是否证明进程树完全停稳（已启动须 exitSeen && closeSeen && !residualRisk；未启动且两项为 null 亦视为干净）。 */
 export function isStopEvidenceSettled(evidence: StopEvidence): boolean {
-  return evidence.exitSeen && evidence.closeSeen && evidence.residualRisk === null;
+  if (evidence.residualRisk !== null) return false;
+  if (evidence.exitSeen === null && evidence.closeSeen === null) {
+    return !evidence.forced;
+  }
+  return evidence.exitSeen === true && evidence.closeSeen === true;
 }
 
 function defaultExecTaskkill(pid: number, timeoutMs: number): Promise<TaskkillResult> {
@@ -167,10 +172,8 @@ export function createProcessTreeController(
   const execTaskkill = options.execTaskkill ?? defaultExecTaskkill;
   const killGroup = options.killGroup ?? defaultKillGroup;
   const posixTermGraceMs = options.posixTermGraceMs ?? DEFAULT_POSIX_TERM_GRACE_MS;
-  const budget = computeProcessTreeBudget(
-    options.budgetMs ?? DEFAULT_TOTAL_BUDGET_MS,
-    options.skipGracefulWait ?? false,
-  );
+  const defaultBudgetMs = options.budgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
+  const defaultSkipGracefulWait = options.skipGracefulWait ?? false;
 
   let exitSeen = child.exitCode !== null || child.signalCode !== null;
   let closeSeen = false;
@@ -258,7 +261,14 @@ export function createProcessTreeController(
     }
   };
 
-  const runStopSequence = async (cause: string): Promise<ProcessTreeStopResult> => {
+  const runStopSequence = async (
+    cause: string,
+    stopOptions?: ProcessTreeStopOptions,
+  ): Promise<ProcessTreeStopResult> => {
+    const budget = computeProcessTreeBudget(
+      stopOptions?.budgetMs ?? defaultBudgetMs,
+      stopOptions?.skipGracefulWait ?? defaultSkipGracefulWait,
+    );
     let protocolStop: boolean | null = null;
     let forced = false;
     let killExit: number | null = null;
@@ -425,10 +435,10 @@ export function createProcessTreeController(
     markEndTurnReceived(): void {
       endTurnLatched = true;
     },
-    stop(cause: string): Promise<ProcessTreeStopResult> {
+    stop(cause: string, stopOptions?: ProcessTreeStopOptions): Promise<ProcessTreeStopResult> {
       if (stopPromise) return stopPromise;
       latchedCause = cause;
-      stopPromise = runStopSequence(latchedCause);
+      stopPromise = runStopSequence(latchedCause, stopOptions);
       return stopPromise;
     },
   };

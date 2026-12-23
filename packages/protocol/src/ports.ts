@@ -15,12 +15,21 @@ import type {
   TurnContext,
   WorkspaceProbeResult,
 } from './domain.ts';
+import type {
+  BeforeImageEvidence,
+  DeliveredContextMetadata,
+  DriverStopCapability,
+  ImageAttachmentSpec,
+  PeerToolApprovalRule,
+  UsageSummary,
+  WorktreeAttachment,
+} from './drivers.ts';
 import type { ParsedOvsrAction } from './settlement.ts';
 
-export type DriverStopCapability = 'process' | 'external' | 'protocol';
+export type { DriverStopCapability } from './drivers.ts';
 
 export interface DriverCapabilitiesPort {
-  readonly stop: DriverStopCapability;
+  readonly stop: DriverStopCapability | null;
 }
 
 export interface StoreStartCasePortInput {
@@ -333,6 +342,7 @@ export interface StorePort {
 }
 
 export interface DriverStartHooksPort {
+  onBound?(binding: Readonly<Record<string, unknown>>): Promise<void> | void;
   onBeforeSend?(patch?: {
     readonly binding?: Readonly<Record<string, unknown>>;
     readonly turnId?: string;
@@ -342,8 +352,10 @@ export interface DriverStartHooksPort {
   onStarted?(patch?: {
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
+    readonly binding?: Readonly<Record<string, unknown>>;
   }): Promise<void> | void;
-  onActivity?(text: string): void;
+  assertCurrent?(): Promise<void> | void;
+  onActivity?(text: string, message?: string, kind?: string): void;
 }
 
 export interface DriverStartContextPort extends TurnContext {
@@ -351,6 +363,33 @@ export interface DriverStartContextPort extends TurnContext {
   readonly instanceId: string;
   readonly artifactDir?: string;
   readonly hooks?: DriverStartHooksPort;
+  readonly rawPrompt?: string;
+  readonly prompt?: string;
+  readonly entryPaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly imagePaths?: readonly (string | ImageAttachmentSpec)[];
+  readonly images?: readonly ImageAttachmentSpec[];
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly sessionKey?: string;
+  readonly sessionDir?: string;
+  readonly keepSessionDir?: boolean;
+  readonly memberSlot?: number;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
+  readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly acp?: {
+    readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
+  };
+  readonly deadlineAt?: number;
+  readonly runsDir?: string;
+  readonly worktree?: WorktreeAttachment;
+  readonly caseContextEmbeddedInRawPrompt?: boolean;
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly pendingDeliveryMeta?: DeliveredContextMetadata;
+  readonly peerToolApproval?: PeerToolApprovalRule;
 }
 
 export interface DriverRunOutcomePort {
@@ -364,6 +403,11 @@ export interface DriverRunOutcomePort {
   readonly preStartBlocked?: boolean;
   readonly bindingPatch?: Readonly<Record<string, unknown>>;
   readonly executionPatch?: Readonly<Record<string, unknown>>;
+  readonly usageSummary?: UsageSummary;
+  readonly activityText?: string;
+  readonly message?: string;
+  readonly result?: Readonly<Record<string, unknown>>;
+  readonly beforeImages?: readonly BeforeImageEvidence[];
 }
 
 export interface DriverRunHandlePort {
@@ -393,10 +437,15 @@ export interface ProcessTreeStopResult {
   readonly evidence: StopEvidence;
 }
 
+export interface ProcessTreeStopOptions {
+  readonly budgetMs?: number;
+  readonly skipGracefulWait?: boolean;
+}
+
 export interface ProcessTreePort {
   readonly endTurnReceived: boolean;
   markEndTurnReceived(): void;
-  stop(cause: string): Promise<ProcessTreeStopResult>;
+  stop(cause: string, options?: ProcessTreeStopOptions): Promise<ProcessTreeStopResult>;
 }
 
 export interface SignalsPort {

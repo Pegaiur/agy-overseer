@@ -118,6 +118,34 @@ export {
   type WaitTarget,
 } from './wait.ts';
 
+export {
+  CANONICAL_DRIVER_IDS,
+  type AcpConfigSnapshot,
+  type BeforeImageEvidence,
+  type CanonicalDriverId,
+  type DeliveredContextMetadata,
+  type DriverCapabilitiesRequirement,
+  type DriverMemoryIsolation,
+  type DriverMemoryScope,
+  type DriverProbeResult,
+  type DriverRole,
+  type DriverStaticCapabilities,
+  type EffectiveCapabilitiesResult,
+  type FrozenImageEvidence,
+  type ImageAttachmentSpec,
+  type PartialDriverCapabilities,
+  type PeerToolApprovalRule,
+  type ReviewBasis,
+  type SourceContextMode,
+  type UsageSummary,
+  type UsageSummarySource,
+  type WorktreeAddedFileEntry,
+  type WorktreeAttachment,
+  type WorktreeFilesManifest,
+  type WorktreeFreezeResult,
+  type WorktreeScopeGap,
+} from './drivers.ts';
+
 export type {
   CaseDetailSnapshotPort,
   CaseStatusSnapshotPort,
@@ -133,6 +161,7 @@ export type {
   PendingWakeEntryPort,
   PostSnapshotPort,
   ProcessTreePort,
+  ProcessTreeStopOptions,
   ProcessTreeStopResult,
   ProjectSummarySnapshotPort,
   RequestSnapshotPort,
