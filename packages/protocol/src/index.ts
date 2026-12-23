@@ -104,8 +104,114 @@ export {
 
 export {
   isLegacyCompatibleCanonicalIntent,
+  normalizeLegacyProtocolReason,
   normalizeLegacyWaitingExit,
 } from './legacy-compat.ts';
+
+export {
+  MEMBER_ROLES,
+  PEER_MODES,
+  PROTOCOL_VERSION,
+  SALON_END_MODES,
+  START_MODES,
+  compileCasePlan,
+  type CompiledCaseMember,
+  type CompiledCasePlan,
+  type MemberRole,
+  type PeerMode,
+  type RawCaseMemberInput,
+  type RawCasePlanInput,
+  type SalonEndMode,
+  type StartMode,
+} from './case-plan.ts';
+
+export {
+  TURN_CONTEXT_ALLOWED_KEYS,
+  TURN_STAGES,
+  TURN_VIAS,
+  computeReworkCycleStats,
+  inferLegacyTurnContext,
+  inheritTurnContext,
+  isTurnStage,
+  isTurnVia,
+  normalizeTurnContext,
+  type ProtocolTurnContext,
+  type ReworkCycleRunSample,
+  type ReworkCycleStats,
+  type TurnStage,
+  type TurnVia,
+} from './turn-context.ts';
+
+export {
+  OVSR_ACTION_MAX_ASK_TARGETS,
+  OVSR_ACTION_MAX_JSON_BYTES,
+  OVSR_ACTION_MAX_OPTIONS,
+  OVSR_ACTION_MAX_OPTION_CHARS,
+  OVSR_ACTION_MAX_REFS,
+  OVSR_ACTION_MAX_REF_CHARS,
+  OVSR_ACTION_MAX_TEXT_CHARS,
+  REVIEW_OUTCOMES,
+  REWORK_OUTCOMES,
+  createOvsrActionScanner,
+  parseOvsrAction,
+  utf8ByteLength,
+  validateActionForStage,
+  validateOvsrActionObject,
+  type OvsrAction,
+  type OvsrActionErrorCode,
+  type OvsrActionParseResult,
+  type OvsrActionScanner,
+  type ReviewOutcome,
+  type ReworkOutcome,
+} from './ovsr-action.ts';
+
+export {
+  PROTOCOL_EXIT_ANCHOR_KEYS,
+  PROTOCOL_EXIT_FACT_KEYS,
+  PROTOCOL_SUGGESTED_ACTIONS,
+  buildProtocolExitEnvelope,
+  buildProtocolExitFact,
+  classifyExitReason,
+  computeProtocolSuggestedActions,
+  normalizeExitReasonToken,
+  normalizeProtocolSuggestedActions,
+  parseProtocolExitFact,
+  projectWaitCompactExit,
+  type ProtocolExitAnchor,
+  type ProtocolExitEnvelope,
+  type ProtocolExitFact,
+  type ProtocolSuggestedAction,
+  type WaitCompactProtocolExit,
+} from './exit-boundary.ts';
+
+export {
+  decideConsultGather,
+  decideReviewGather,
+  decideReworkSettlement,
+  decideSalonTurn,
+  reconstructSalonRoundVotes,
+  type GatherReplySample,
+  type ReviewGatherDecision,
+  type ReviewGatherDecisionInput,
+  type ReworkSettlementDecision,
+  type ReworkSettlementDecisionInput,
+  type SalonRoundReplyRecord,
+  type SalonTurnDecision,
+} from './protocol-decisions.ts';
+
+export {
+  resolveResumePlan,
+  type BlockingBlindProjection,
+  type BlockingBlindStateKind,
+  type LastRunResumeHint,
+  type PendingReturnHoldHint,
+  type ResolveResumePlanInput,
+  type ResolvedResumePlan,
+  type ResumeNextAction,
+  type ResumePlanKind,
+  type SalonResumeHint,
+  type ValidGatherBroadcastRef,
+} from './resume-plan.ts';
 
 export {
   MAX_WAIT_ID_LENGTH,

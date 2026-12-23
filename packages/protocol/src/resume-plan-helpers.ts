@@ -1,0 +1,431 @@
+// packages/protocol/src/resume-plan-helpers.ts — resolveResumePlan 类型定义与分支验证器（零 node:*、零 DOM）
+
+import type { CompiledCasePlan } from './case-plan-types.ts';
+import type { CaseState, RunAccess } from './domain.ts';
+import { ContractError, ERROR_CODES } from './errors.ts';
+import {
+  computeProtocolSuggestedActions,
+  type ProtocolExitFact,
+  type ProtocolSuggestedAction,
+} from './exit-boundary.ts';
+import type { TurnStage, TurnVia } from './turn-context.ts';
+
+export type ResumeNextAction = 'continue' | 'review' | 'rework' | 'publish';
+
+export type ResumePlanKind =
+  | 'answer_human'
+  | 'continue'
+  | 'retry'
+  | 'review'
+  | 'rework'
+  | 'publish'
+  | 'salon_next_turn';
+
+export type BlockingBlindStateKind = 'in_flight' | 'ready_to_publish' | 'failed_incomplete';
+
+export interface BlockingBlindProjection {
+  readonly blocked: boolean;
+  readonly state: BlockingBlindStateKind | null;
+  readonly solicitPostId: number | null;
+}
+
+export interface ValidGatherBroadcastRef {
+  readonly solicitPostId: number;
+  readonly broadcastPostId: number;
+  readonly deliveryPostId: number;
+  readonly kind: 'gather' | 'ask_gather' | string;
+}
+
+export interface LastRunResumeHint {
+  readonly runId: string;
+  readonly memberId: string;
+  readonly access: RunAccess;
+  readonly stage: TurnStage;
+  readonly via?: TurnVia;
+  readonly cycle?: number;
+  readonly round?: number;
+  readonly originMemberId?: string;
+  readonly originAccess?: RunAccess;
+}
+
+export interface SalonResumeHint {
+  readonly currentRound: number;
+  readonly lastMemberId?: string;
+  readonly incompleteMemberId?: string;
+  readonly isActionErrorRetry?: boolean;
+  readonly blindPendingUnpublished?: boolean;
+}
+
+export interface PendingReturnHoldHint {
+  readonly askPostId: number;
+  readonly askerMemberId: string;
+  readonly access: RunAccess;
+  readonly stage: TurnStage;
+  readonly cycle?: number;
+  readonly round?: number;
+}
+
+export interface ResolveResumePlanInput {
+  readonly plan: CompiledCasePlan;
+  readonly caseState: CaseState;
+  readonly currentV: number;
+  readonly currentQ: number;
+  readonly remainingRuns: number;
+  readonly extraRuns?: number;
+  readonly unresolvedRunIds: readonly string[];
+  readonly exitFact: ProtocolExitFact | null;
+  readonly blockingBlind?: BlockingBlindProjection | null;
+  readonly next?: ResumeNextAction;
+  readonly targetMembers?: readonly string[];
+  readonly message?: string;
+  readonly lastDelivery?: { readonly postId: number; readonly producerId?: string } | null;
+  readonly validGatherForCurrentV?: ValidGatherBroadcastRef | null;
+  readonly lastFailedReviewMembers?: readonly string[];
+  readonly lastRun?: LastRunResumeHint | null;
+  readonly salon?: SalonResumeHint | null;
+  readonly pendingReturnHold?: PendingReturnHoldHint | null;
+  readonly nextReworkCycle?: number;
+  readonly isBlindConsult?: boolean;
+}
+
+export interface ResolvedResumePlan {
+  readonly kind: ResumePlanKind;
+  readonly next: ResumeNextAction;
+  readonly stage: TurnStage;
+  readonly writesWorkspace: boolean;
+  readonly autoDerived: boolean;
+  readonly targetMembers: readonly string[];
+  readonly cycle?: number;
+  readonly round?: number;
+  readonly sourceRunId?: string;
+  readonly deliveryPostId?: number;
+  readonly solicitPostId?: number;
+  readonly broadcastPostId?: number;
+  readonly consumeReturnHoldAskPostId?: number;
+  readonly extraRuns: number;
+}
+
+export function normalizeTargetMembers(
+  raw: readonly string[] | undefined,
+  plan: CompiledCasePlan,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 8) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'targetMembers 必须包含 1–8 项。', {
+      reason: 'invalid_target_members',
+    });
+  }
+  const memberSet = new Set(plan.memberIds);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of raw) {
+    if (typeof id !== 'string' || !memberSet.has(id)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `targetMembers 包含非名册成员：${String(id)}`, {
+        reason: 'unknown_target_member',
+        details: { memberId: id },
+      });
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return Object.freeze(out);
+}
+
+export function isBlindOrMultiAskHuman(input: ResolveResumePlanInput): boolean {
+  const exit = input.exitFact;
+  if (!exit || exit.reason !== 'ask_human') return false;
+  if (exit.anchor.stage === 'review' || exit.anchor.stage === 'salon_blind') return true;
+  if (input.isBlindConsult === true) return true;
+  if ((exit.anchor.questionPostIds?.length ?? 0) > 1) return true;
+  if ((exit.anchor.askerMemberIds?.length ?? 0) > 1) return true;
+  return false;
+}
+
+export function throwRulingDirectionRequired(input: ResolveResumePlanInput, message: string): never {
+  const suggestedActions: readonly ProtocolSuggestedAction[] = input.exitFact
+    ? computeProtocolSuggestedActions({
+        exit: input.exitFact,
+        unresolvedRunIds: input.unresolvedRunIds,
+        blindReadyToPublish: input.blockingBlind?.state === 'ready_to_publish',
+        isBlindOrMultiAskHuman: isBlindOrMultiAskHuman(input),
+      })
+    : ['resume', 'close'];
+
+  throw new ContractError(ERROR_CODES.INVALID_INPUT, message, {
+    reason: 'ruling_direction_required',
+    details: { reason: 'ruling_direction_required', suggestedActions },
+  });
+}
+
+export function canContinueWrite(
+  plan: CompiledCasePlan,
+  stage: TurnStage,
+  targets: readonly string[],
+  lastRun: LastRunResumeHint | null | undefined,
+): boolean {
+  if (targets.length !== 1) return false;
+  const target = targets[0]!;
+  if (plan.template === 'single') {
+    if (plan.members[0]!.access !== 'write') return false;
+    if (lastRun?.via === 'ask_reply') {
+      return lastRun.originMemberId === target && lastRun.originAccess === 'write';
+    }
+    return !lastRun || lastRun.access === 'write';
+  }
+  if (plan.template === 'review_loop') {
+    if (stage !== 'implement' && stage !== 'rework') return false;
+    if (!plan.producers.includes(target)) return false;
+    if (lastRun?.via === 'ask_reply') {
+      // ask_reply 来源仅当目标严格等于原提问者且原提问者为写 producer 时允许写权，绝不升格只读答疑席
+      return (
+        lastRun.originMemberId === target &&
+        lastRun.originAccess === 'write' &&
+        plan.producers.includes(target)
+      );
+    }
+    return !lastRun || lastRun.access === 'write';
+  }
+  return false;
+}
+
+export function validateReworkPlan(
+  input: ResolveResumePlanInput,
+  targets: readonly string[] | undefined,
+  autoDerived: boolean,
+  extraRuns: number,
+  options?: {
+    readonly preserveCycle?: number;
+    readonly planKind?: 'rework' | 'retry' | 'answer_human' | 'continue';
+    readonly planNext?: ResumeNextAction;
+    readonly sourceRunId?: string;
+    readonly consumeReturnHoldAskPostId?: number;
+  },
+): ResolvedResumePlan {
+  const { plan, remainingRuns, lastDelivery, validGatherForCurrentV } = input;
+  if (plan.producers.length === 0) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '当前 Case 不存在可写成员，无法执行 rework。', {
+      reason: 'no_writable_member',
+    });
+  }
+  if (targets && (targets.length !== 1 || !plan.producers.includes(targets[0]!))) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'rework 仅允许指定 1 名合格可写成员（producer）。', {
+      reason: 'invalid_rework_target',
+    });
+  }
+  const producer =
+    targets?.[0] ??
+    (lastDelivery?.producerId && plan.producers.includes(lastDelivery.producerId)
+      ? lastDelivery.producerId
+      : plan.leadMemberId ?? plan.producers[0]!);
+
+  const cycle =
+    options?.preserveCycle !== undefined
+      ? options.preserveCycle
+      : (input.nextReworkCycle ?? ((input.exitFact?.anchor.cycle ?? 0) + 1));
+  const kind = options?.planKind ?? 'rework';
+  const next = options?.planNext ?? 'rework';
+  const holdBonus = options?.consumeReturnHoldAskPostId ? 1 : 0;
+
+  if (plan.template === 'review_loop') {
+    const gather = validGatherForCurrentV;
+    const validGather =
+      gather != null &&
+      gather.kind === 'gather' &&
+      lastDelivery != null &&
+      gather.deliveryPostId === lastDelivery.postId &&
+      gather.solicitPostId >= 1 &&
+      gather.broadcastPostId >= 1;
+    if (!validGather) {
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        'review_loop 返工必须绑定同案同当前版本 V 的评审 Q 与 gather 广播（排除 ask_gather 或旧版）。',
+        { reason: 'no_gather_broadcast' },
+      );
+    }
+    const effectiveRemaining = remainingRuns + extraRuns + holdBonus;
+    const requiredPairedRuns = 1 + plan.reviewers.length;
+    if (effectiveRemaining < requiredPairedRuns) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `rework 需要完整配对预算 ${requiredPairedRuns}，当前可用 ${effectiveRemaining}。`,
+        { reason: 'budget_exhausted', details: { required: requiredPairedRuns, available: effectiveRemaining } },
+      );
+    }
+    return {
+      kind,
+      next,
+      stage: 'rework',
+      writesWorkspace: true,
+      autoDerived,
+      targetMembers: Object.freeze([producer]),
+      cycle,
+      ...(options?.sourceRunId ? { sourceRunId: options.sourceRunId } : {}),
+      deliveryPostId: lastDelivery.postId,
+      solicitPostId: gather.solicitPostId,
+      broadcastPostId: gather.broadcastPostId,
+      ...(options?.consumeReturnHoldAskPostId
+        ? { consumeReturnHoldAskPostId: options.consumeReturnHoldAskPostId }
+        : {}),
+      extraRuns,
+    };
+  }
+
+  return {
+    kind,
+    next,
+    stage: 'rework',
+    writesWorkspace: true,
+    autoDerived,
+    targetMembers: Object.freeze([producer]),
+    cycle,
+    ...(options?.sourceRunId ? { sourceRunId: options.sourceRunId } : {}),
+    ...(lastDelivery ? { deliveryPostId: lastDelivery.postId } : {}),
+    ...(options?.consumeReturnHoldAskPostId
+      ? { consumeReturnHoldAskPostId: options.consumeReturnHoldAskPostId }
+      : {}),
+    extraRuns,
+  };
+}
+
+export function validateReviewPlan(
+  input: ResolveResumePlanInput,
+  targets: readonly string[] | undefined,
+  autoDerived: boolean,
+  extraRuns: number,
+): ResolvedResumePlan {
+  const { plan, blockingBlind, lastDelivery, currentV } = input;
+  if (blockingBlind?.blocked) {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在阻断中的未公开盲审，无法开启新评审。', {
+      reason: 'blind_review_pending',
+      details: { solicitPostId: blockingBlind.solicitPostId },
+    });
+  }
+  if (plan.template === 'review_loop') {
+    if (currentV <= 0 || !lastDelivery) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, 'review_loop 尚无有效交付版本，无法发起评审。', {
+        reason: 'no_delivery_to_review',
+      });
+    }
+    if (targets && !targets.every((id) => plan.reviewers.includes(id))) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'review_loop 评审目标仅允许 reviewer 子集。', {
+        reason: 'invalid_review_target',
+      });
+    }
+    const chosen =
+      targets ??
+      (input.lastFailedReviewMembers && input.lastFailedReviewMembers.length > 0
+        ? input.lastFailedReviewMembers
+        : plan.reviewers);
+    return {
+      kind: 'review',
+      next: 'review',
+      stage: 'review',
+      writesWorkspace: false,
+      autoDerived,
+      targetMembers: Object.freeze([...chosen]),
+      deliveryPostId: lastDelivery.postId,
+      ...(input.exitFact?.anchor.cycle !== undefined ? { cycle: input.exitFact.anchor.cycle } : {}),
+      extraRuns,
+    };
+  }
+
+  return {
+    kind: 'review',
+    next: 'review',
+    stage: 'review',
+    writesWorkspace: false,
+    autoDerived,
+    targetMembers: Object.freeze([...(targets ?? plan.memberIds)]),
+    ...(lastDelivery ? { deliveryPostId: lastDelivery.postId } : {}),
+    extraRuns,
+  };
+}
+
+export function resolveSalonPublicTurn(
+  input: ResolveResumePlanInput,
+  targets: readonly string[] | undefined,
+  autoDerived: boolean,
+  extraRuns: number,
+  fromStage?: TurnStage,
+): ResolvedResumePlan {
+  const { plan, blockingBlind, salon } = input;
+  if (blockingBlind?.blocked) {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审首轮仍有未公开征询，禁止直接切入公开圆桌轮。', {
+      reason: 'blind_review_pending',
+      details: { solicitPostId: blockingBlind.solicitPostId },
+    });
+  }
+  if (salon?.blindPendingUnpublished) {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前盲写首轮尚未广播公开（可能缺卷未齐），禁止直接切入公开圆桌轮。', {
+      reason: blockingBlind?.state === 'failed_incomplete' ? 'blind_review_incomplete' : 'blind_review_pending',
+      details: { solicitPostId: blockingBlind?.solicitPostId ?? null },
+    });
+  }
+  const participants = plan.participants;
+  const fromBlind = fromStage === 'salon_blind';
+  const currentRound = fromBlind
+    ? Math.max(2, salon?.currentRound ?? 2)
+    : (salon?.currentRound ?? (plan.startMode === 'blind_parallel' ? 2 : 1));
+
+  // 检查兼容本公开轮的待返航 hold（优先恢复待返航席并消费其 hold，绝不跳过待返航席）
+  const hold = input.pendingReturnHold;
+  const compatibleHold =
+    !fromBlind &&
+    hold != null &&
+    hold.stage === 'salon_turn' &&
+    (hold.round === undefined || hold.round === currentRound)
+      ? hold
+      : null;
+
+  let target: string;
+  let nextRound = currentRound;
+  let consumeReturnHoldAskPostId: number | undefined;
+
+  if (targets && targets.length > 0) {
+    target = targets[0]!;
+    if (compatibleHold && compatibleHold.askerMemberId === target) {
+      consumeReturnHoldAskPostId = compatibleHold.askPostId;
+    } else if (!fromBlind && !salon?.incompleteMemberId && !salon?.isActionErrorRetry && salon?.lastMemberId) {
+      const lastIdx = participants.indexOf(salon.lastMemberId);
+      const targetIdx = participants.indexOf(target);
+      // 本轮最后一席已完成或显式指定已发言过的席位 -> 必须进入下一轮并受 maxRounds 约束，严禁绕过轮限
+      if (lastIdx >= 0 && (lastIdx === participants.length - 1 || (targetIdx >= 0 && targetIdx <= lastIdx))) {
+        nextRound = currentRound + 1;
+      }
+    }
+  } else if (compatibleHold) {
+    target = compatibleHold.askerMemberId;
+    consumeReturnHoldAskPostId = compatibleHold.askPostId;
+  } else if (!fromBlind && salon?.incompleteMemberId) {
+    target = salon.incompleteMemberId;
+  } else if (!fromBlind && salon?.isActionErrorRetry && salon.lastMemberId) {
+    target = salon.lastMemberId;
+  } else if (!fromBlind && salon?.lastMemberId) {
+    const idx = participants.indexOf(salon.lastMemberId);
+    const nextIdx = idx >= 0 ? (idx + 1) % participants.length : 0;
+    if (idx >= 0 && nextIdx === 0) nextRound = currentRound + 1;
+    target = participants[nextIdx]!;
+  } else {
+    target = participants[0]!;
+  }
+
+  if (plan.maxRounds != null && nextRound > plan.maxRounds) {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, `圆桌轮次 ${nextRound} 超过上限 maxRounds=${plan.maxRounds}。`, {
+      reason: 'max_rounds_reached',
+    });
+  }
+
+  return {
+    kind: 'salon_next_turn',
+    next: 'continue',
+    stage: 'salon_turn',
+    writesWorkspace: false,
+    autoDerived,
+    targetMembers: Object.freeze([target]),
+    round: nextRound,
+    ...(consumeReturnHoldAskPostId !== undefined ? { consumeReturnHoldAskPostId } : {}),
+    extraRuns,
+  };
+}

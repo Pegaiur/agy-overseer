@@ -127,8 +127,8 @@ CREATE UNIQUE INDEX posts_reply_uq
   WHERE kind = 'reply' AND ref_post_id IS NOT NULL AND from_member IS NOT NULL;
 
 CREATE UNIQUE INDEX posts_gather_uq
-  ON posts(case_id, segment, kind)
-  WHERE kind = 'gather';
+  ON posts(ref_post_id)
+  WHERE kind = 'gather' AND ref_post_id IS NOT NULL;
 
 CREATE UNIQUE INDEX runs_active_session_uq
   ON runs(session_key)
@@ -243,6 +243,20 @@ export function initializeAndVerifySchema(db: SqliteDatabaseLike): void {
         `数据库缺少必需索引：${missingIndexes.join(', ')}。`,
         { details: { missingIndexes } },
       );
+    }
+
+    // 兼容既有 Wave 1/2 存量 v5 数据库：若 posts_gather_uq 仍按 (case_id, segment, kind) 建索引，
+    // 在单事务内平滑升级为按 ref_post_id 唯一，避免同 segment 出现 ask_gather -> gather 或多轮评审广播冲突
+    const gatherIdx = db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'posts_gather_uq'`)
+      .get() as { sql?: string } | undefined;
+    if (typeof gatherIdx?.sql === 'string' && !gatherIdx.sql.includes('ref_post_id')) {
+      db.exec(`
+        DROP INDEX posts_gather_uq;
+        CREATE UNIQUE INDEX posts_gather_uq
+          ON posts(ref_post_id)
+          WHERE kind = 'gather' AND ref_post_id IS NOT NULL;
+      `);
     }
   });
 }

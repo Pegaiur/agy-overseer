@@ -401,7 +401,7 @@ export function startCaseTx(
          actor_subject, conversation_id, config_json, members_json,
          state, reason, revision, segment, remaining_runs,
          return_holds_json, current_v, current_q, created_at, updated_at, closed_at
-       ) VALUES (?, 'single', ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 1, 1, ?, '[]', 0, 0, ?, ?, NULL)`,
+       ) VALUES (?, 'single', ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 1, 1, ?, '{}', 0, 0, ?, ?, NULL)`,
     ).run(
       caseId,
       projectId,

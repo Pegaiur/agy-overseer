@@ -4,14 +4,18 @@ import {
   ContractError,
   ERROR_CODES,
   buildExitEnvelope,
+  buildProtocolExitEnvelope,
+  normalizeLegacyProtocolReason,
   normalizeLegacyWaitingExit,
   parseExitFact,
+  parseProtocolExitFact,
+  type BlockingBlindProjection,
   type CaseState,
   type CaseTemplate,
-  type ExitEnvelope,
   type PendingWake,
   type PendingWakeEntryPort,
   type PostKind,
+  type ProtocolSuggestedAction,
   type RunAccess,
   type RunStatus,
   type SendState,
@@ -23,140 +27,48 @@ import {
   parseJsonObject,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { parseReturnHolds } from './return-holds.ts';
+import {
+  buildBlindVisibilityContext,
+  filterPostForViewer,
+  filterRunDetailForViewer,
+  filterRunStatusForViewer,
+  sanitizeControlPayloadForExternal,
+  sanitizeMemberForExternal,
+  type BlindVisibilityContext,
+  type VisibilityViewer,
+} from './visibility.ts';
+import type {
+  CaseDetailReadOptions,
+  CaseDetailView,
+  CaseExitProjection,
+  CaseStatusView,
+  KeysetPage,
+  ListCasesOptions,
+  ListRunsOptions,
+  PostView,
+  ProjectSummaryView,
+  RequestQueryView,
+  RunDetailView,
+  RunStatusView,
+  WorkspaceView,
+} from './queries-types.ts';
 
-export interface RequestQueryView {
-  readonly requestId: string;
-  readonly postId: number;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly action: string | null;
-  readonly pending: boolean;
-  readonly payload: Readonly<Record<string, unknown>>;
-  readonly receipt: Readonly<Record<string, unknown>>;
-  readonly createdAt: string;
-}
-
-export interface RunStatusView {
-  readonly runId: string;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly memberId: string;
-  readonly adapter: string;
-  readonly purpose: string;
-  readonly access: RunAccess;
-  readonly instanceId: string;
-  readonly status: RunStatus;
-  readonly reason: string | null;
-  readonly sendState: SendState;
-  readonly activityText: string | null;
-  readonly isUnresolvedUnknown: boolean;
-  readonly stopEvidence: StopEvidence | null;
-  readonly createdAt: string;
-  readonly startedAt: string | null;
-  readonly updatedAt: string;
-  readonly endedAt: string | null;
-  readonly releasedAt: string | null;
-}
-
-export interface CaseStatusView {
-  readonly caseId: string;
-  readonly template: CaseTemplate;
-  readonly projectId: string;
-  readonly projectRoot: string;
-  readonly title: string;
-  readonly state: CaseState;
-  readonly reason: string | null;
-  readonly revision: number;
-  readonly segment: number;
-  readonly remainingRuns: number;
-  readonly currentV: number;
-  readonly currentQ: number;
-  readonly activeRunCount: number;
-  readonly unresolvedRunIds: readonly string[];
-  readonly exit: ExitEnvelope | null;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly closedAt: string | null;
-}
-
-export interface WorkspaceView {
-  readonly id: string;
-  readonly checkoutKey: string;
-  readonly checkoutRoot: string;
-  readonly repoKey: string;
-  readonly kind: string;
-  readonly baseCommit: string | null;
-  readonly ownerCaseId: string | null;
-  readonly writerRunId: string | null;
-  readonly lifecycle: Readonly<Record<string, unknown>>;
-}
-
-export interface RunDetailView extends RunStatusView {
-  readonly triggerPostId: number | null;
-  readonly workspaceId: string | null;
-  readonly sessionKey: string | null;
-  readonly memoryKey: string | null;
-  readonly turnId: string | null;
-  readonly input: Readonly<Record<string, unknown>>;
-  readonly execution: Readonly<Record<string, unknown>>;
-  readonly binding: Readonly<Record<string, unknown>>;
-  readonly result: Readonly<Record<string, unknown>> | null;
-  readonly workspace: WorkspaceView | null;
-}
-
-export interface PostView {
-  readonly id: number;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly kind: PostKind;
-  readonly fromMember: string | null;
-  readonly toMembers: readonly string[] | null;
-  readonly refPostId: number | null;
-  readonly sourceRunId: string | null;
-  readonly requestId: string | null;
-  readonly payload: Readonly<Record<string, unknown>>;
-  readonly receipt: Readonly<Record<string, unknown>> | null;
-  readonly createdAt: string;
-}
-
-export interface CaseDetailView extends CaseStatusView {
-  readonly brief: string;
-  readonly actorSubject: string | null;
-  readonly conversationId: string | null;
-  readonly config: Readonly<Record<string, unknown>>;
-  readonly members: readonly Record<string, unknown>[];
-  readonly returnHolds: readonly unknown[];
-  readonly runs: readonly RunStatusView[];
-  readonly posts: readonly PostView[];
-  readonly workspaces: readonly WorkspaceView[];
-}
-
-export interface KeysetPage<T> {
-  readonly items: readonly T[];
-  readonly nextCursor: string | null;
-}
-
-export interface ListRunsOptions {
-  readonly caseId?: string;
-  readonly status?: RunStatus;
-  readonly limit?: number;
-  readonly cursor?: string;
-}
-
-export interface ListCasesOptions {
-  readonly projectId?: string;
-  readonly state?: CaseState;
-  readonly limit?: number;
-  readonly cursor?: string;
-}
-
-export interface ProjectSummaryView {
-  readonly projectId: string;
-  readonly projectRoot: string;
-  readonly caseCount: number;
-  readonly activeCaseCount: number;
-  readonly lastUpdatedAt: string;
-}
+export type {
+  CaseDetailReadOptions,
+  CaseDetailView,
+  CaseExitProjection,
+  CaseStatusView,
+  KeysetPage,
+  ListCasesOptions,
+  ListRunsOptions,
+  PostView,
+  ProjectSummaryView,
+  RequestQueryView,
+  RunDetailView,
+  RunStatusView,
+  WorkspaceView,
+} from './queries-types.ts';
 
 interface CursorPayload {
   readonly updatedAt: string;
@@ -234,32 +146,158 @@ function mapWorkspaceRow(row: Record<string, unknown>): WorkspaceView {
   };
 }
 
+/** 核验单条评审回复是否无动作错误且显式 complete.approve（用于历史 review_completed 保守追认）。 */
+function isReplyExplicitApprove(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const obj = entry as Record<string, unknown>;
+  if (obj['actionError']) return false;
+  const payload =
+    obj['payload'] && typeof obj['payload'] === 'object'
+      ? (obj['payload'] as Record<string, unknown>)
+      : obj;
+  if (payload['actionError']) return false;
+
+  const pa = (obj['parsedAction'] ?? payload['parsedAction']) as Record<string, unknown> | undefined;
+  if (pa && typeof pa === 'object') {
+    if (pa['ok'] !== true || pa['implicit'] === true) return false;
+    const act = pa['action'] as Record<string, unknown> | undefined;
+    return act?.['action'] === 'complete' && act?.['outcome'] === 'approve';
+  }
+  const ovsr = (obj['ovsrAction'] ?? payload['ovsrAction']) as Record<string, unknown> | undefined;
+  if (ovsr && typeof ovsr === 'object') {
+    return ovsr['valid'] !== false && ovsr['implicit'] !== true && ovsr['action'] === 'complete' && ovsr['outcome'] === 'approve';
+  }
+  return obj['implicit'] !== true && obj['action'] === 'complete' && obj['outcome'] === 'approve';
+}
+
+/** 核验历史 review_completed 对应的非 ask_gather 广播是否非空且全员无动作错误、显式 complete.approve。 */
+function checkGatherAllExplicitlyApproved(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  segment: number,
+  broadcastPostId?: number,
+): { readonly broadcastPostId?: number; readonly allApproved: boolean } {
+  // 严禁跨 segment 回退查询历史广播，避免旧段批准污染新段裁决
+  const row = broadcastPostId
+    ? (db
+        .prepare(`SELECT id, ref_post_id, payload_json FROM posts WHERE id = ? AND case_id = ? AND kind = 'gather'`)
+        .get(broadcastPostId, caseId) as { id: number; ref_post_id: number | null; payload_json: string } | undefined)
+    : (db
+        .prepare(
+          `SELECT id, ref_post_id, payload_json FROM posts
+           WHERE case_id = ? AND segment = ? AND kind = 'gather'
+             AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(caseId, segment) as { id: number; ref_post_id: number | null; payload_json: string } | undefined);
+
+  if (!row) return { allApproved: false };
+  const gp = parseJsonObject(row.payload_json);
+  if (gp['kind'] === 'ask_gather') return { allApproved: false };
+
+  let replies: unknown[] = Array.isArray(gp['replies']) ? gp['replies'] : [];
+  if (replies.length === 0 && row.ref_post_id) {
+    const replyRows = db
+      .prepare(`SELECT payload_json FROM posts WHERE case_id = ? AND kind = 'reply' AND ref_post_id = ?`)
+      .all(caseId, row.ref_post_id) as Array<{ payload_json: string }>;
+    replies = replyRows.map((r) => parseJsonObject(r.payload_json));
+  }
+
+  return {
+    broadcastPostId: row.id,
+    allApproved: replies.length > 0 && replies.every((r) => isReplyExplicitApprove(r)),
+  };
+}
+
 function resolveCaseExitEnvelope(
   db: SqliteDatabaseLike,
   caseId: string,
+  template: CaseTemplate,
+  config: Readonly<Record<string, unknown>>,
+  segment: number,
+  revision: number,
+  activeRunCount: number,
   state: CaseState,
   reason: string | null,
   unresolvedRunIds: readonly string[],
-): ExitEnvelope | null {
+  blockingBlind: BlockingBlindProjection,
+): CaseExitProjection | null {
   if (state === 'running') return null;
 
+  // 严格限定本 segment 最近携带 exit 的控制帖，严禁跨 segment 串台
   const latestExitControl = db
     .prepare(
       `SELECT payload_json, receipt_json FROM posts
-       WHERE case_id = ? AND kind = 'control'
+       WHERE case_id = ? AND segment = ? AND kind = 'control'
          AND (
-           json_extract(payload_json, '$.exitFact') IS NOT NULL
+           json_extract(payload_json, '$.exit') IS NOT NULL
+           OR json_extract(receipt_json, '$.exit') IS NOT NULL
+           OR json_extract(payload_json, '$.exitFact') IS NOT NULL
            OR json_extract(receipt_json, '$.exitFact') IS NOT NULL
          )
        ORDER BY id DESC LIMIT 1`,
     )
-    .get(caseId) as { payload_json: string; receipt_json: string } | undefined;
+    .get(caseId, segment) as { payload_json: string; receipt_json: string } | undefined;
 
   let rawExit: unknown;
+  let rawProtocolExit: unknown;
   if (latestExitControl) {
     const payload = parseJsonObject(latestExitControl.payload_json);
     const receipt = parseJsonObject(latestExitControl.receipt_json);
     rawExit = payload['exitFact'] ?? receipt['exitFact'];
+    rawProtocolExit = payload['exit'] ?? receipt['exit'];
+  }
+
+  const parsedProto = parseProtocolExitFact(rawProtocolExit);
+  if (parsedProto) {
+    // 历史 review_completed / rework_completed 统一经 legacy-compat.ts 读边界归一化并核验 gather 广播全员显式 approve
+    let effectiveFact = parsedProto;
+    if (parsedProto.reason === 'review_completed' || parsedProto.reason === 'rework_completed') {
+      const approveCheck =
+        parsedProto.reason === 'review_completed'
+          ? checkGatherAllExplicitlyApproved(db, caseId, segment, parsedProto.anchor.broadcastPostId)
+          : { broadcastPostId: parsedProto.anchor.broadcastPostId, allApproved: false };
+      const normalized = normalizeLegacyProtocolReason({
+        reason: parsedProto.reason,
+        stage: parsedProto.anchor.stage,
+        allReviewersExplicitlyApproved: approveCheck.allApproved,
+        broadcastPostId: parsedProto.anchor.broadcastPostId ?? approveCheck.broadcastPostId,
+      });
+      effectiveFact = {
+        class: normalized.class,
+        reason: normalized.reason,
+        anchor: {
+          ...parsedProto.anchor,
+          ...(normalized.anchor.broadcastPostId ? { broadcastPostId: normalized.anchor.broadcastPostId } : {}),
+        },
+      };
+    }
+
+    const isBlindConsultAsk =
+      effectiveFact.reason === 'ask_human' &&
+      template === 'consult' &&
+      config['independentReview'] === true;
+    const env = buildProtocolExitEnvelope({
+      fact: effectiveFact,
+      segment,
+      revision,
+      activeRunCount,
+      unresolvedRunIds,
+      blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
+      isBlindOrMultiAskHuman: isBlindConsultAsk,
+    });
+    return {
+      class: env.class,
+      exitClass: env.class,
+      reason: env.reason,
+      anchor: env.anchor,
+      segment: env.segment,
+      revision: env.revision,
+      activeRunCount: env.activeRunCount,
+      suggestedActions: env.suggestedActions as readonly ProtocolSuggestedAction[],
+      ...(effectiveFact.anchor.sourceRunId ? { triggerRunId: effectiveFact.anchor.sourceRunId } : {}),
+      ...(env.unresolvedRunIds.length > 0 ? { unresolvedRunIds: env.unresolvedRunIds } : {}),
+    };
   }
 
   const parsed = parseExitFact(rawExit);
@@ -275,24 +313,33 @@ function resolveCaseExitEnvelope(
       ...(unresolvedRunIds.length > 0 ? { unresolvedRunIds } : {}),
     };
     if (state === 'waiting') {
+      const approveCheck =
+        refreshedFact.reason === 'review_completed'
+          ? checkGatherAllExplicitlyApproved(db, caseId, segment)
+          : { allApproved: false };
       return normalizeLegacyWaitingExit({
         rawExit: refreshedFact,
         caseReason: reason,
         unresolvedRunIds,
+        allReviewersExplicitlyApproved: approveCheck.allApproved,
       });
     }
     return buildExitEnvelope(refreshedFact);
   }
 
   if (state === 'waiting') {
+    const approveCheck =
+      reason === 'review_completed'
+        ? checkGatherAllExplicitlyApproved(db, caseId, segment)
+        : { allApproved: false };
     return normalizeLegacyWaitingExit({
       rawExit: undefined,
       caseReason: reason,
       unresolvedRunIds,
+      allReviewersExplicitlyApproved: approveCheck.allApproved,
     });
   }
 
-  // closed 且无结构化 exitFact 的读边界兜底
   return buildExitEnvelope({
     v: 1,
     exitClass: 'converged',
@@ -305,6 +352,8 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
   const caseId = String(row['id']);
   const state = row['state'] as CaseState;
   const reason = (row['reason'] as string | null) ?? null;
+  const segment = Number(row['segment']);
+  const revision = Number(row['revision']);
 
   const activeCountRow = db
     .prepare(
@@ -312,6 +361,7 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
        WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')`,
     )
     .get(caseId) as { cnt?: number } | undefined;
+  const activeRunCount = Number(activeCountRow?.cnt ?? 0);
 
   const unresolvedRows = db
     .prepare(
@@ -322,7 +372,22 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
     .all(caseId) as Array<{ id: string }>;
 
   const unresolvedRunIds = unresolvedRows.map((r) => r.id);
-  const exit = resolveCaseExitEnvelope(db, caseId, state, reason, unresolvedRunIds);
+  const vis = buildBlindVisibilityContext(db, caseId);
+  const template = row['template'] as CaseTemplate;
+  const config = parseJsonObject(row['config_json'] as string);
+  const exit = resolveCaseExitEnvelope(
+    db,
+    caseId,
+    template,
+    config,
+    segment,
+    revision,
+    activeRunCount,
+    state,
+    reason,
+    unresolvedRunIds,
+    vis.blockingBlind,
+  );
 
   return {
     caseId,
@@ -332,13 +397,16 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
     title: String(row['title']),
     state,
     reason,
-    revision: Number(row['revision']),
-    segment: Number(row['segment']),
+    revision,
+    segment,
+    waitId: `${caseId}.s${segment}`,
     remainingRuns: Number(row['remaining_runs']),
     currentV: Number(row['current_v']),
     currentQ: Number(row['current_q']),
-    activeRunCount: Number(activeCountRow?.cnt ?? 0),
+    activeRunCount,
     unresolvedRunIds,
+    blindReviewPending: vis.blindReviewPending,
+    blockingBlind: vis.blockingBlind,
     exit,
     createdAt: String(row['created_at']),
     updatedAt: String(row['updated_at']),
@@ -349,6 +417,7 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
 export function queryRequestRead(
   db: SqliteDatabaseLike,
   requestId: string,
+  viewer: VisibilityViewer = 'external',
 ): RequestQueryView | null {
   const row = db
     .prepare(
@@ -368,7 +437,9 @@ export function queryRequestRead(
     | undefined;
 
   if (!row) return null;
-  const payload = parseJsonObject(row.payload_json);
+  const rawPayload = parseJsonObject(row.payload_json);
+  const payload =
+    viewer === 'internal_gather' ? rawPayload : sanitizeControlPayloadForExternal(rawPayload);
   const receipt = parseJsonObject(row.receipt_json);
 
   return {
@@ -376,7 +447,7 @@ export function queryRequestRead(
     postId: row.id,
     caseId: row.case_id,
     segment: row.segment,
-    action: typeof payload['action'] === 'string' ? payload['action'] : null,
+    action: typeof rawPayload['action'] === 'string' ? rawPayload['action'] : null,
     pending: receipt['pending'] === true,
     payload,
     receipt,
@@ -387,11 +458,16 @@ export function queryRequestRead(
 export function queryRunStatusRead(
   db: SqliteDatabaseLike,
   runId: string,
+  viewer: VisibilityViewer = 'external',
 ): RunStatusView | null {
   const row = db
     .prepare(`SELECT * FROM runs WHERE id = ?`)
     .get(runId) as Record<string, unknown> | undefined;
-  return row ? mapRunRowToStatus(row) : null;
+  if (!row) return null;
+  const view = mapRunRowToStatus(row);
+  if (viewer === 'internal_gather') return view;
+  const ctx = buildBlindVisibilityContext(db, view.caseId);
+  return filterRunStatusForViewer(view, ctx, viewer);
 }
 
 export function queryCaseStatusRead(
@@ -407,6 +483,7 @@ export function queryCaseStatusRead(
 export function queryRunDetailRead(
   db: SqliteDatabaseLike,
   runId: string,
+  viewer: VisibilityViewer = 'external',
 ): RunDetailView | null {
   const row = db
     .prepare(`SELECT * FROM runs WHERE id = ?`)
@@ -423,7 +500,7 @@ export function queryRunDetailRead(
     workspace = wsRow ? mapWorkspaceRow(wsRow) : null;
   }
 
-  return {
+  const rawDetail: RunDetailView = {
     ...statusView,
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     workspaceId,
@@ -437,6 +514,10 @@ export function queryRunDetailRead(
       typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null,
     workspace,
   };
+
+  if (viewer === 'internal_gather') return rawDetail;
+  const ctx = buildBlindVisibilityContext(db, statusView.caseId);
+  return filterRunDetailForViewer(rawDetail, ctx, viewer);
 }
 
 export function queryWorkspaceRead(
@@ -452,19 +533,32 @@ export function queryWorkspaceRead(
 export function queryCaseDetailRead(
   db: SqliteDatabaseLike,
   caseId: string,
+  options?: CaseDetailReadOptions,
 ): CaseDetailView | null {
   const row = db
     .prepare(`SELECT * FROM cases WHERE id = ?`)
     .get(caseId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
+  const viewer: VisibilityViewer = options?.viewer ?? 'external';
+  const afterPostId = options?.afterPostId ?? 0;
+  if (!Number.isInteger(afterPostId) || afterPostId < 0) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'afterPostId 必须为非负整数。');
+  }
+  const postLimit = options?.limit ?? 100;
+  if (!Number.isInteger(postLimit) || postLimit < 1 || postLimit > 500) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case_detail limit 必须为 1–500 整数。');
+  }
+
+  // 单一盲审上下文必须基于完整 Case 构造，绝不依赖分页切片
+  const vis = buildBlindVisibilityContext(db, caseId);
   const statusView = mapCaseRowToStatus(db, row);
   const runRows = db
     .prepare(`SELECT * FROM runs WHERE case_id = ? ORDER BY segment ASC, created_at ASC, id ASC`)
     .all(caseId) as Array<Record<string, unknown>>;
   const postRows = db
-    .prepare(`SELECT * FROM posts WHERE case_id = ? ORDER BY id ASC`)
-    .all(caseId) as Array<Record<string, unknown>>;
+    .prepare(`SELECT * FROM posts WHERE case_id = ? AND id > ? ORDER BY id ASC LIMIT ?`)
+    .all(caseId, afterPostId, postLimit) as Array<Record<string, unknown>>;
   const wsRows = db
     .prepare(
       `SELECT DISTINCT w.* FROM workspaces w
@@ -474,33 +568,59 @@ export function queryCaseDetailRead(
     )
     .all(caseId, caseId) as Array<Record<string, unknown>>;
 
+  const mappedPosts: PostView[] = postRows.map((p) => {
+    const kind = p['kind'] as PostKind;
+    const rawPayload = parseJsonObject(p['payload_json'] as string);
+    const basePayload =
+      viewer !== 'internal_gather' && kind === 'control'
+        ? sanitizeControlPayloadForExternal(rawPayload)
+        : rawPayload;
+    return filterPostForViewer(
+      {
+        id: Number(p['id']),
+        caseId: String(p['case_id']),
+        segment: Number(p['segment']),
+        kind,
+        fromMember: (p['from_member'] as string | null) ?? null,
+        toMembers:
+          typeof p['to_members_json'] === 'string'
+            ? parseJsonArray<string>(p['to_members_json'])
+            : null,
+        refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
+        sourceRunId: (p['source_run_id'] as string | null) ?? null,
+        requestId: (p['request_id'] as string | null) ?? null,
+        payload: basePayload,
+        receipt:
+          typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
+        createdAt: String(p['created_at']),
+      },
+      vis,
+      viewer,
+    );
+  });
+
+  // compact 模式取当前分页结果末 12 帖
+  const finalPosts =
+    options?.detail === 'compact' && mappedPosts.length > 12
+      ? mappedPosts.slice(mappedPosts.length - 12)
+      : mappedPosts;
+
+  const rawMembers = parseJsonArray<Record<string, unknown>>(row['members_json'] as string);
+  const filteredMembers =
+    viewer === 'internal_gather'
+      ? rawMembers
+      : rawMembers.map((m) => sanitizeMemberForExternal(m));
+
   return {
     ...statusView,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
     conversationId: (row['conversation_id'] as string | null) ?? null,
     config: parseJsonObject(row['config_json'] as string),
-    members: parseJsonArray<Record<string, unknown>>(row['members_json'] as string),
-    returnHolds: parseJsonArray<unknown>(row['return_holds_json'] as string),
-    runs: runRows.map(mapRunRowToStatus),
-    posts: postRows.map((p) => ({
-      id: Number(p['id']),
-      caseId: String(p['case_id']),
-      segment: Number(p['segment']),
-      kind: p['kind'] as PostKind,
-      fromMember: (p['from_member'] as string | null) ?? null,
-      toMembers:
-        typeof p['to_members_json'] === 'string'
-          ? parseJsonArray<string>(p['to_members_json'])
-          : null,
-      refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
-      sourceRunId: (p['source_run_id'] as string | null) ?? null,
-      requestId: (p['request_id'] as string | null) ?? null,
-      payload: parseJsonObject(p['payload_json'] as string),
-      receipt:
-        typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
-      createdAt: String(p['created_at']),
-    })),
+    members: filteredMembers,
+    returnHolds: parseReturnHolds(row['return_holds_json'] as string),
+    runs: runRows.map((r) => filterRunStatusForViewer(mapRunRowToStatus(r), vis, viewer)),
+    posts: finalPosts,
     workspaces: wsRows.map(mapWorkspaceRow),
   };
 }
@@ -534,7 +654,16 @@ export function listRunsRead(
 
   const hasMore = rows.length > limit;
   const sliced = hasMore ? rows.slice(0, limit) : rows;
-  const items = sliced.map(mapRunRowToStatus);
+  const visCache = new Map<string, BlindVisibilityContext>();
+  const items = sliced.map((r) => {
+    const view = mapRunRowToStatus(r);
+    let ctx = visCache.get(view.caseId);
+    if (!ctx) {
+      ctx = buildBlindVisibilityContext(db, view.caseId);
+      visCache.set(view.caseId, ctx);
+    }
+    return filterRunStatusForViewer(view, ctx, 'external');
+  });
   const last = items[items.length - 1];
 
   return {

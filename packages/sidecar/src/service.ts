@@ -222,7 +222,7 @@ export class SidecarService {
     }
 
     // 先于驱动可用性与工作树建树检查既有 requestId 控制帖：同意图同冻结 cwd 重放原回执，换驱动/换意图一律报 REQUEST_CONFLICT
-    const existingReq = this.#store.queryRequest(requestId);
+    const existingReq = this.#store.queryRequest(requestId, 'internal_gather');
     if (existingReq) {
       const storedIntent =
         typeof existingReq.payload['canonicalIntent'] === 'string'

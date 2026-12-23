@@ -322,10 +322,23 @@ export function resolveSourceRunFromStore(
   }
 
   const blindPending =
-    result['blindPending'] === true || binding['blindPending'] === true ? true : undefined;
-  const hidden = result['hidden'] === true || binding['hidden'] === true ? true : undefined;
+    detail.blindPending === true ||
+    result['blindPending'] === true ||
+    binding['blindPending'] === true
+      ? true
+      : undefined;
+  const hidden =
+    detail.hidden === true || result['hidden'] === true || binding['hidden'] === true
+      ? true
+      : undefined;
   const visible =
-    result['visible'] === false || binding['visible'] === false ? false : undefined;
+    detail.hidden === true ||
+    detail.blindPending === true ||
+    result['visible'] === false ||
+    binding['visible'] === false
+      ? false
+      : undefined;
+  const isBlockedBlind = visible === false || blindPending === true || hidden === true;
 
   return {
     runId: detail.runId,
@@ -333,8 +346,8 @@ export function resolveSourceRunFromStore(
     workspaceKind,
     checkoutRoot: effectiveCheckoutRoot,
     checkoutKey: effectiveCheckoutKey,
-    ...(reportPath ? { reportPath } : {}),
-    ...(runsDir ? { runsDir } : {}),
+    ...(!isBlockedBlind && reportPath ? { reportPath } : {}),
+    ...(!isBlockedBlind && runsDir ? { runsDir } : {}),
     ...(blindPending !== undefined ? { blindPending } : {}),
     ...(hidden !== undefined ? { hidden } : {}),
     ...(visible !== undefined ? { visible } : {}),

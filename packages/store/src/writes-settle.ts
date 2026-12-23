@@ -4,8 +4,10 @@ import {
   ContractError,
   ERROR_CODES,
   buildExitFact,
+  buildProtocolExitFact,
   decideSingleSettlement,
   isActiveRunStatus,
+  type CaseTemplate,
   type PendingWake,
   type SendState,
   type StoreRecoverPortResult,
@@ -21,6 +23,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface CommitSettlementInput extends StoreSettlementPortInput {
@@ -345,9 +348,9 @@ export function recoverTx(
 
     const runningCases = db
       .prepare(
-        `SELECT id, segment, revision, config_json FROM cases WHERE state = 'running' ORDER BY id ASC`,
+        `SELECT id, template, segment, revision, config_json FROM cases WHERE state = 'running' ORDER BY id ASC`,
       )
-      .all() as Array<{ id: string; segment: number; revision: number; config_json: string }>;
+      .all() as Array<{ id: string; template: CaseTemplate; segment: number; revision: number; config_json: string }>;
 
     const recoveredCaseIds: string[] = [];
     const emittedWakes: PendingWake[] = [];
@@ -366,6 +369,16 @@ export function recoverTx(
       });
 
       const config = parseJsonObject(c.config_json);
+      const realTurn = resolveLatestCaseTurnStage(db, c.id, c.segment, c.template, config);
+      const protocolExit = buildProtocolExitFact({
+        class: 'fault',
+        reason: caseReason,
+        anchor: {
+          stage: realTurn.stage,
+          ...(realTurn.cycle !== undefined ? { cycle: realTurn.cycle } : {}),
+          ...(caseOrphans[0] ? { sourceRunId: caseOrphans[0] } : {}),
+        },
+      });
       const existingWakes = Array.isArray(config['pendingWakes'])
         ? (config['pendingWakes'] as PendingWake[])
         : [];
@@ -426,6 +439,7 @@ export function recoverTx(
         source: 'recover',
         instanceId,
         orphanRunIds: caseOrphans,
+        exit: protocolExit,
         exitFact,
       };
       const controlReceipt = {
@@ -434,6 +448,7 @@ export function recoverTx(
         revision: nextRevision,
         reason: caseReason,
         orphanRunIds: caseOrphans,
+        exit: protocolExit,
         exitFact,
       };
 

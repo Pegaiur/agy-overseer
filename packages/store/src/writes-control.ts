@@ -44,8 +44,10 @@ export interface ReleaseRunInput {
   readonly requestId: string;
   readonly runId: string;
   readonly caseId?: string;
+  readonly workspaceId?: string;
   readonly expectedRevision?: number;
   readonly confirmedStopped?: boolean;
+  readonly note?: string;
   readonly reason?: string;
   readonly now?: string;
 }
@@ -55,6 +57,8 @@ export interface ReleaseRunResult {
   readonly requestId: string;
   readonly caseId: string;
   readonly runId: string;
+  readonly releasedRunId: string;
+  readonly releasedWorkspaceWrite: boolean;
   readonly revision: number;
   readonly releasedAt: string;
   readonly unresolvedRunIds: readonly string[];
@@ -265,6 +269,7 @@ export function releaseRunTx(
     action: 'release',
     runId,
     ...(input.caseId ? { caseId: input.caseId } : {}),
+    ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
   });
 
   return runImmediateTransaction(db, () => {
@@ -283,11 +288,14 @@ export function releaseRunTx(
         );
       }
       const receipt = parseJsonObject(existing.receipt_json);
+      const rid = String(receipt['runId'] ?? runId);
       return {
         accepted: true,
         requestId,
         caseId: String(receipt['caseId'] ?? existing.case_id),
-        runId: String(receipt['runId'] ?? runId),
+        runId: rid,
+        releasedRunId: String(receipt['releasedRunId'] ?? rid),
+        releasedWorkspaceWrite: receipt['releasedWorkspaceWrite'] === true,
         revision: Number(receipt['revision'] ?? 1),
         releasedAt: String(receipt['releasedAt'] ?? now),
         unresolvedRunIds: Array.isArray(receipt['unresolvedRunIds'])
@@ -330,6 +338,13 @@ export function releaseRunTx(
         `运行 ${runId} 归属 Case ${run.case_id}，与传入 caseId=${input.caseId} 不匹配。`,
       );
     }
+    if (input.workspaceId !== undefined && run.workspace_id !== input.workspaceId) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `运行 ${runId} 归属工作区 ${String(run.workspace_id)}，与传入 workspaceId=${input.workspaceId} 不匹配。`,
+        { reason: 'workspace_mismatch' },
+      );
+    }
 
     const caseRow = db
       .prepare(`SELECT id, state, segment, revision FROM cases WHERE id = ?`)
@@ -364,6 +379,7 @@ export function releaseRunTx(
         requestId,
         releasedAt: effectiveReleasedAt,
         reason: input.reason ?? 'explicit_release',
+        ...(input.note ? { note: input.note } : {}),
       },
     });
 
@@ -375,11 +391,14 @@ export function releaseRunTx(
        WHERE id = ?`,
     ).run(effectiveReleasedAt, JSON.stringify(mergedBinding), now, run.id);
 
-    db.prepare(
-      `UPDATE workspaces
-       SET writer_run_id = NULL, updated_at = ?
-       WHERE writer_run_id = ?`,
-    ).run(now, run.id);
+    const wsReleaseRes = db
+      .prepare(
+        `UPDATE workspaces
+         SET writer_run_id = NULL, updated_at = ?
+         WHERE writer_run_id = ?`,
+      )
+      .run(now, run.id);
+    const releasedWorkspaceWrite = Number(wsReleaseRes.changes) > 0;
 
     if (caseRow.state === 'closed') {
       db.prepare(
@@ -402,6 +421,8 @@ export function releaseRunTx(
       requestId,
       caseId: caseRow.id,
       runId: run.id,
+      releasedRunId: run.id,
+      releasedWorkspaceWrite,
       revision: nextRevision,
       releasedAt: effectiveReleasedAt,
       unresolvedRunIds,

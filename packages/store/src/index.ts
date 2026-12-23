@@ -54,6 +54,75 @@ import {
   type PauseCaseInput,
 } from './writes-case-control.ts';
 import {
+  publishBroadcastAndReserveTx,
+  startMultiMemberCaseTx,
+  type PublishBroadcastInput,
+  type PublishBroadcastResult,
+  type StartMultiCaseInput,
+  type StartMultiCaseResult,
+} from './writes-case-multi.ts';
+import {
+  settleRunAndAdvanceWithSavepointTx,
+  type AdvanceBroadcastSpec,
+  type AdvancePlanOutcome,
+  type AdvanceReservationPlan,
+  type AdvanceRunReservationSpec,
+  type SettleAndAdvanceInput,
+  type SettleAndAdvanceResult,
+} from './writes-advance.ts';
+import {
+  resumeCaseTx,
+  type ResumeCaseInput,
+  type ResumeCaseResult,
+} from './writes-resume.ts';
+import {
+  BLIND_HIDDEN_ACTIVITY_TEXT,
+  BLIND_VISIBILITY_REASON,
+  buildBlindVisibilityContext,
+  checkArtifactBlindBlock,
+  filterBoardEntryForViewer,
+  filterPostForViewer,
+  filterRunDetailForViewer,
+  filterRunStatusForViewer,
+  type BlindVisibilityContext,
+  type BlockedArtifactProjection,
+  type VisibilityViewer,
+} from './visibility.ts';
+import {
+  consumeReturnHold,
+  parseReturnHolds,
+  refundReturnHold,
+  reserveReturnHold,
+  restoreReturnHoldOnPreSendFailure,
+  serializeReturnHolds,
+  type ReturnHoldsMap,
+} from './return-holds.ts';
+import {
+  ARTIFACT_DEFAULT_LIMIT,
+  ARTIFACT_MAX_LIMIT,
+  ARTIFACT_MIN_LIMIT,
+  COMPACT_DEFAULT_LIMIT,
+  COMPACT_LIST_BYTE_BUDGET,
+  FULL_DEFAULT_LIMIT,
+  LIST_MAX_LIMIT,
+  queryArtifactView,
+  queryCaseDetailView,
+  queryCaseListView,
+  queryCaseStatusView,
+  queryListRunsView,
+  queryProjectsView,
+  queryReconcileTargetRead,
+  queryRequestView,
+  queryRunDetailView,
+  queryRunStatusView,
+  type CompactCaseListItem,
+  type CompactRunListItem,
+  type QueryArtifactInput,
+  type QueryArtifactViewResult,
+  type QueryCaseListOptions,
+  type QueryListRunsOptions,
+} from './queries-views.ts';
+import {
   getActivityCountsRead,
   listCasesRead,
   listPendingWakesRead,
@@ -65,6 +134,7 @@ import {
   queryRunDetailRead,
   queryRunStatusRead,
   queryWorkspaceRead,
+  type CaseDetailReadOptions,
   type CaseDetailView,
   type CaseStatusView,
   type KeysetPage,
@@ -78,13 +148,47 @@ import {
   type WorkspaceView,
 } from './queries.ts';
 
-export { EXPECTED_INDEXES, EXPECTED_TABLES, STORE_SCHEMA_VERSION };
+export {
+  ARTIFACT_DEFAULT_LIMIT,
+  ARTIFACT_MAX_LIMIT,
+  ARTIFACT_MIN_LIMIT,
+  BLIND_HIDDEN_ACTIVITY_TEXT,
+  BLIND_VISIBILITY_REASON,
+  COMPACT_DEFAULT_LIMIT,
+  COMPACT_LIST_BYTE_BUDGET,
+  EXPECTED_INDEXES,
+  EXPECTED_TABLES,
+  FULL_DEFAULT_LIMIT,
+  LIST_MAX_LIMIT,
+  STORE_SCHEMA_VERSION,
+  buildBlindVisibilityContext,
+  checkArtifactBlindBlock,
+  consumeReturnHold,
+  filterBoardEntryForViewer,
+  filterPostForViewer,
+  filterRunDetailForViewer,
+  filterRunStatusForViewer,
+  parseReturnHolds,
+  refundReturnHold,
+  reserveReturnHold,
+  restoreReturnHoldOnPreSendFailure,
+  serializeReturnHolds,
+};
 
 export type {
+  AdvanceBroadcastSpec,
+  AdvancePlanOutcome,
+  AdvanceReservationPlan,
+  AdvanceRunReservationSpec,
+  BlindVisibilityContext,
+  BlockedArtifactProjection,
+  CaseDetailReadOptions,
   CaseDetailView,
   CaseStatusView,
   CloseCaseInput,
   CommitSettlementInput,
+  CompactCaseListItem,
+  CompactRunListItem,
   FinalizeStopInput,
   KeysetPage,
   ListCasesOptions,
@@ -92,14 +196,28 @@ export type {
   PauseCaseInput,
   PostView,
   ProjectSummaryView,
+  PublishBroadcastInput,
+  PublishBroadcastResult,
+  QueryArtifactInput,
+  QueryArtifactViewResult,
+  QueryCaseListOptions,
+  QueryListRunsOptions,
   ReleaseRunInput,
   ReleaseRunResult,
   RequestQueryView,
   ReserveStopInput,
   ReserveStopResult,
+  ResumeCaseInput,
+  ResumeCaseResult,
+  ReturnHoldsMap,
   RunDetailView,
   RunStatusView,
+  SettleAndAdvanceInput,
+  SettleAndAdvanceResult,
   StartCaseInput,
+  StartMultiCaseInput,
+  StartMultiCaseResult,
+  VisibilityViewer,
   WorkspaceView,
 };
 
@@ -108,6 +226,7 @@ export interface StoreHandle extends StorePort {
   readonly schemaVersion: number;
   ping(): number;
   startCase(input: StartCaseInput): StoreStartCasePortResult;
+  startCase(input: StartMultiCaseInput): StartMultiCaseResult;
   reserveKeys(input: {
     readonly runId: string;
     readonly instanceId: string;
@@ -154,13 +273,32 @@ export interface StoreHandle extends StorePort {
   finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>>;
   releaseRun(input: ReleaseRunInput): ReleaseRunResult;
   pauseCase(input: PauseCaseInput): StoreCaseControlPortResult;
-  closeCase(input: CloseCaseInput): StoreCaseControlPortResult;
-  queryRequest(requestId: string): RequestQueryView | null;
-  queryRunStatus(runId: string): RunStatusView | null;
+  closeCase(input: CloseCaseInput): StoreCaseControlPortResult & {
+    readonly acceptedVersion?: number | string;
+    readonly reviewId?: number | string;
+    readonly currentV?: number;
+  };
+  startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult;
+  resumeCase(input: ResumeCaseInput): ResumeCaseResult;
+  publishBroadcastAndReserve(input: PublishBroadcastInput): PublishBroadcastResult;
+  settleRunAndAdvanceWithSavepoint(input: SettleAndAdvanceInput): SettleAndAdvanceResult;
+  getBlindVisibilityContext(caseId: string): BlindVisibilityContext;
+  queryRequest(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
+  queryRunStatus(runId: string, viewer?: VisibilityViewer): RunStatusView | null;
   queryCaseStatus(caseId: string): CaseStatusView | null;
-  queryRunDetail(runId: string): RunDetailView | null;
-  queryCaseDetail(caseId: string): CaseDetailView | null;
+  queryRunDetail(runId: string, viewer?: VisibilityViewer): RunDetailView | null;
+  queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
   queryWorkspace(workspaceId: string): WorkspaceView | null;
+  queryListRunsView(options?: QueryListRunsOptions): ReturnType<typeof queryListRunsView>;
+  queryCaseListView(options?: QueryCaseListOptions): ReturnType<typeof queryCaseListView>;
+  queryRunStatusView(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryRunStatusView>;
+  queryRunDetailView(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryRunDetailView>;
+  queryCaseStatusView(caseId: string): CaseStatusView | null;
+  queryCaseDetailView(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
+  queryProjectsView(options?: Parameters<typeof queryProjectsView>[1]): ReturnType<typeof queryProjectsView>;
+  queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult;
+  queryRequestView(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
+  queryReconcileTarget(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryReconcileTargetRead>;
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
   listProjects(): readonly ProjectSummaryView[];
@@ -208,8 +346,11 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
       const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
       return row?.ok === 1 ? 1 : 0;
     },
-    startCase(input: StartCaseInput): StoreStartCasePortResult {
-      return startCaseTx(db, input);
+    startCase(input: StartCaseInput | StartMultiCaseInput): StoreStartCasePortResult & StartMultiCaseResult {
+      if ('planInput' in input) {
+        return startMultiMemberCaseTx(db, input) as StoreStartCasePortResult & StartMultiCaseResult;
+      }
+      return startCaseTx(db, input) as StoreStartCasePortResult & StartMultiCaseResult;
     },
     reserveKeys(input) {
       reserveKeysTx(db, input);
@@ -250,26 +391,71 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     pauseCase(input: PauseCaseInput): StoreCaseControlPortResult {
       return pauseCaseTx(db, input);
     },
-    closeCase(input: CloseCaseInput): StoreCaseControlPortResult {
+    closeCase(input: CloseCaseInput) {
       return closeCaseTx(db, input);
     },
-    queryRequest(requestId: string): RequestQueryView | null {
-      return queryRequestRead(db, requestId);
+    startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult {
+      return startMultiMemberCaseTx(db, input);
     },
-    queryRunStatus(runId: string): RunStatusView | null {
-      return queryRunStatusRead(db, runId);
+    resumeCase(input: ResumeCaseInput): ResumeCaseResult {
+      return resumeCaseTx(db, input);
+    },
+    publishBroadcastAndReserve(input: PublishBroadcastInput): PublishBroadcastResult {
+      return publishBroadcastAndReserveTx(db, input);
+    },
+    settleRunAndAdvanceWithSavepoint(input: SettleAndAdvanceInput): SettleAndAdvanceResult {
+      return settleRunAndAdvanceWithSavepointTx(db, input);
+    },
+    getBlindVisibilityContext(caseId: string): BlindVisibilityContext {
+      return buildBlindVisibilityContext(db, caseId);
+    },
+    queryRequest(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null {
+      return queryRequestRead(db, requestId, viewer);
+    },
+    queryRunStatus(runId: string, viewer?: VisibilityViewer): RunStatusView | null {
+      return queryRunStatusRead(db, runId, viewer);
     },
     queryCaseStatus(caseId: string): CaseStatusView | null {
       return queryCaseStatusRead(db, caseId);
     },
-    queryRunDetail(runId: string): RunDetailView | null {
-      return queryRunDetailRead(db, runId);
+    queryRunDetail(runId: string, viewer?: VisibilityViewer): RunDetailView | null {
+      return queryRunDetailRead(db, runId, viewer);
     },
-    queryCaseDetail(caseId: string): CaseDetailView | null {
-      return queryCaseDetailRead(db, caseId);
+    queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null {
+      return queryCaseDetailRead(db, caseId, options);
     },
     queryWorkspace(workspaceId: string): WorkspaceView | null {
       return queryWorkspaceRead(db, workspaceId);
+    },
+    queryListRunsView(options?: QueryListRunsOptions) {
+      return queryListRunsView(db, options);
+    },
+    queryCaseListView(options?: QueryCaseListOptions) {
+      return queryCaseListView(db, options);
+    },
+    queryRunStatusView(runId: string, viewer?: VisibilityViewer) {
+      return queryRunStatusView(db, runId, viewer);
+    },
+    queryRunDetailView(runId: string, viewer?: VisibilityViewer) {
+      return queryRunDetailView(db, runId, viewer);
+    },
+    queryCaseStatusView(caseId: string): CaseStatusView | null {
+      return queryCaseStatusView(db, caseId);
+    },
+    queryCaseDetailView(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null {
+      return queryCaseDetailView(db, caseId, options);
+    },
+    queryProjectsView(options?: Parameters<typeof queryProjectsView>[1]) {
+      return queryProjectsView(db, options);
+    },
+    queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult {
+      return queryArtifactView(db, input);
+    },
+    queryRequestView(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null {
+      return queryRequestView(db, requestId, viewer);
+    },
+    queryReconcileTarget(runId: string, viewer?: VisibilityViewer) {
+      return queryReconcileTargetRead(db, runId, viewer);
     },
     listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView> {
       return listRunsRead(db, options);

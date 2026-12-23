@@ -1,0 +1,187 @@
+// packages/protocol/src/salon-decisions.ts — Salon 轮转收敛与跨 segment 票恢复（零 node:*、零 DOM）
+
+import type { CompiledCasePlan } from './case-plan-types.ts';
+import { buildProtocolExitFact, type ProtocolExitFact } from './exit-boundary.ts';
+import type { OvsrActionParseResult } from './ovsr-action-validate.ts';
+import type { TurnStage, TurnVia } from './turn-context.ts';
+
+export interface SalonRoundReplyRecord {
+  readonly memberId: string;
+  readonly stage: TurnStage;
+  readonly via?: TurnVia;
+  readonly round: number;
+  readonly explicitComplete: boolean;
+}
+
+export type SalonTurnDecision =
+  | {
+      readonly kind: 'next_turn';
+      readonly nextMemberId: string;
+      readonly nextRound: number;
+      readonly wrappedRound: boolean;
+      readonly votesInRound: readonly string[];
+    }
+  | {
+      readonly kind: 'peer_action';
+      readonly action: 'ask_peer' | 'handover';
+    }
+  | {
+      readonly kind: 'wait';
+      readonly exitFact: ProtocolExitFact;
+      readonly votesInRound: readonly string[];
+    };
+
+/** 从跨 segment 历史回复中重建当前公开轮的连续显式 complete 票（排除 ask_reply 与非参与席，隐式完成清票）。 */
+export function reconstructSalonRoundVotes(
+  participants: readonly string[],
+  round: number,
+  history: readonly SalonRoundReplyRecord[],
+): string[] {
+  const participantSet = new Set(participants);
+  const votes = new Set<string>();
+  for (const item of history) {
+    if (item.stage !== 'salon_turn') continue;
+    if (item.via === 'ask_reply') continue;
+    if (item.round !== round) continue;
+    if (!participantSet.has(item.memberId)) continue;
+    if (item.explicitComplete) votes.add(item.memberId);
+    else votes.clear();
+  }
+  return [...votes];
+}
+
+/**
+ * Salon 收敛与轮转纯决策：
+ * - blind_parallel 首轮盲审绝不收敛，齐卷进入公开第 max(2, lastPublicRound+1) 轮；
+ * - explicit：任一参与席有效显式 complete -> salon_completed；
+ * - unanimous：同公开轮全员参与席显式 complete -> salon_converged；隐式完成与回绕换轮清票；超 maxRounds -> max_rounds_reached。
+ */
+export function decideSalonTurn(input: {
+  readonly plan: CompiledCasePlan;
+  readonly stage: 'salon_blind' | 'salon_turn';
+  readonly currentRound: number;
+  readonly currentMemberId?: string;
+  readonly parsedAction?: OvsrActionParseResult;
+  readonly historyInRound?: readonly SalonRoundReplyRecord[];
+  readonly lastPublicRound?: number;
+  readonly sourceRunId?: string;
+  readonly solicitPostId?: number;
+  readonly broadcastPostId?: number;
+  readonly questionPostId?: number;
+}): SalonTurnDecision {
+  const { plan, stage, currentRound } = input;
+  const participants = plan.participants;
+
+  if (stage === 'salon_blind') {
+    const nextRound = Math.max(2, (input.lastPublicRound ?? 1) + 1);
+    if (plan.maxRounds != null && nextRound > plan.maxRounds) {
+      return {
+        kind: 'wait',
+        votesInRound: [],
+        exitFact: buildProtocolExitFact({
+          class: 'needs_ruling',
+          reason: 'max_rounds_reached',
+          anchor: {
+            stage: 'salon_blind',
+            ...(input.solicitPostId ? { solicitPostId: input.solicitPostId } : {}),
+            ...(input.broadcastPostId ? { broadcastPostId: input.broadcastPostId } : {}),
+          },
+        }),
+      };
+    }
+    return {
+      kind: 'next_turn',
+      nextMemberId: participants[0]!,
+      nextRound,
+      wrappedRound: true,
+      votesInRound: [],
+    };
+  }
+
+  const memberId = input.currentMemberId ?? participants[0]!;
+  const p = input.parsedAction ?? { ok: true, implicit: true, action: { action: 'complete' } };
+  const baseAnchor = {
+    stage: 'salon_turn' as const,
+    ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+    ...(input.solicitPostId ? { solicitPostId: input.solicitPostId } : {}),
+    ...(input.broadcastPostId ? { broadcastPostId: input.broadcastPostId } : {}),
+  };
+
+  if (!p.ok) {
+    return {
+      kind: 'wait',
+      votesInRound: reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? []),
+      exitFact: buildProtocolExitFact({
+        class: 'needs_ruling',
+        reason: p.errorCode === 'action_parse_incomplete' ? 'action_parse_incomplete' : 'invalid_action',
+        anchor: baseAnchor,
+      }),
+    };
+  }
+  if (p.action?.action === 'ask_peer' || p.action?.action === 'handover') {
+    return { kind: 'peer_action', action: p.action.action };
+  }
+  if (p.action?.action === 'ask_human') {
+    return {
+      kind: 'wait',
+      votesInRound: reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? []),
+      exitFact: buildProtocolExitFact({
+        class: 'needs_ruling',
+        reason: 'ask_human',
+        anchor: {
+          ...baseAnchor,
+          ...(input.questionPostId ? { questionPostIds: [input.questionPostId] } : {}),
+          askerMemberIds: [memberId],
+        },
+      }),
+    };
+  }
+
+  const explicitComplete = !p.implicit && p.action?.action === 'complete';
+  const salonEnd = plan.salonEnd ?? 'unanimous';
+  const isParticipant = participants.includes(memberId);
+
+  // advisor/read 不参与计票与收敛（除非全员均为顾问已在 compileCasePlan 转为 participants）
+  if (salonEnd === 'explicit' && explicitComplete && isParticipant) {
+    return {
+      kind: 'wait',
+      votesInRound: [memberId],
+      exitFact: buildProtocolExitFact({ class: 'converged', reason: 'salon_completed', anchor: baseAnchor }),
+    };
+  }
+
+  const votes = new Set(reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? []));
+  if (salonEnd === 'unanimous' && isParticipant) {
+    if (explicitComplete) votes.add(memberId);
+    else votes.clear();
+    if (participants.length > 0 && participants.every((id) => votes.has(id))) {
+      return {
+        kind: 'wait',
+        votesInRound: [...votes],
+        exitFact: buildProtocolExitFact({ class: 'converged', reason: 'salon_converged', anchor: baseAnchor }),
+      };
+    }
+  }
+
+  const curIdx = participants.indexOf(memberId);
+  const nextIdx = curIdx >= 0 ? (curIdx + 1) % participants.length : 0;
+  const wrappedRound = curIdx >= 0 && nextIdx === 0;
+  const nextRound = wrappedRound ? currentRound + 1 : currentRound;
+  const nextVotes = wrappedRound ? [] : [...votes];
+
+  if (wrappedRound && plan.maxRounds != null && nextRound > plan.maxRounds) {
+    return {
+      kind: 'wait',
+      votesInRound: [],
+      exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'max_rounds_reached', anchor: baseAnchor }),
+    };
+  }
+
+  return {
+    kind: 'next_turn',
+    nextMemberId: participants[nextIdx]!,
+    nextRound,
+    wrappedRound,
+    votesInRound: nextVotes,
+  };
+}

@@ -159,6 +159,9 @@ export interface RunStatusSnapshotPort {
   readonly updatedAt: string;
   readonly endedAt: string | null;
   readonly releasedAt: string | null;
+  readonly hidden?: boolean;
+  readonly blindPending?: boolean;
+  readonly visibilityReason?: string;
 }
 
 export interface CaseStatusSnapshotPort {
@@ -240,7 +243,7 @@ export interface CaseDetailSnapshotPort extends CaseStatusSnapshotPort {
   readonly conversationId: string | null;
   readonly config: Readonly<Record<string, unknown>>;
   readonly members: readonly Record<string, unknown>[];
-  readonly returnHolds: readonly unknown[];
+  readonly returnHolds: readonly unknown[] | Readonly<Record<string, number>>;
   readonly runs: readonly RunStatusSnapshotPort[];
   readonly posts: readonly PostSnapshotPort[];
   readonly workspaces: readonly WorkspaceSnapshotPort[];
@@ -337,7 +340,7 @@ export interface StorePort {
     readonly expectedRevision?: number;
     readonly reason?: string;
   }): StoreCaseControlPortResult;
-  queryRequest(requestId: string): RequestSnapshotPort | null;
+  queryRequest(requestId: string, viewer?: 'external' | 'internal_gather'): RequestSnapshotPort | null;
   queryRunStatus(runId: string): RunStatusSnapshotPort | null;
   queryCaseStatus(caseId: string): CaseStatusSnapshotPort | null;
   queryRunDetail(runId: string): RunDetailSnapshotPort | null;

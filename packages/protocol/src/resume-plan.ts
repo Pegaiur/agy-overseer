@@ -1,0 +1,353 @@
+// packages/protocol/src/resume-plan.ts — 唯一恢复规划 resolveResumePlan 主入口（Fail-Closed、防写权升级与配对预算守门）
+
+import { ContractError, ERROR_CODES } from './errors.ts';
+import type { TurnStage } from './turn-context.ts';
+import {
+  canContinueWrite,
+  isBlindOrMultiAskHuman,
+  normalizeTargetMembers,
+  resolveSalonPublicTurn,
+  throwRulingDirectionRequired,
+  validateReviewPlan,
+  validateReworkPlan,
+  type ResolveResumePlanInput,
+  type ResolvedResumePlan,
+  type ResumeNextAction,
+} from './resume-plan-helpers.ts';
+
+export type {
+  BlockingBlindProjection,
+  BlockingBlindStateKind,
+  LastRunResumeHint,
+  PendingReturnHoldHint,
+  ResolveResumePlanInput,
+  ResolvedResumePlan,
+  ResumeNextAction,
+  ResumePlanKind,
+  SalonResumeHint,
+  ValidGatherBroadcastRef,
+} from './resume-plan-helpers.ts';
+
+const VALID_RESUME_NEXT: ReadonlySet<string> = new Set(['continue', 'review', 'rework', 'publish']);
+
+const AMBIGUOUS_REASONS: ReadonlySet<string> = new Set([
+  'rework_disputed',
+  'rework_no_change',
+  'rework_outcome_missing',
+  'review_approved',
+  'consult_gathered',
+  'review_completed',
+]);
+
+function pickCompatibleReturnHold(
+  input: ResolveResumePlanInput,
+  targets: readonly string[],
+  writesWorkspace: boolean,
+  stage: TurnStage,
+  currentCycle: number | undefined,
+): number | undefined {
+  const hold = input.pendingReturnHold;
+  if (!hold || targets.length !== 1) return undefined;
+  if (hold.askerMemberId !== targets[0]) return undefined;
+  if (hold.stage !== stage) return undefined;
+  if (writesWorkspace && hold.access !== 'write') return undefined;
+  // 严格核对 cycle 与 round，禁止旧周期/旧轮次 hold 被新周期或人类答复错误消费绕过配对预算
+  if (hold.cycle !== undefined || currentCycle !== undefined) {
+    if (hold.cycle !== currentCycle) return undefined;
+  }
+  if (input.salon?.currentRound !== undefined && hold.round !== undefined && hold.round !== input.salon.currentRound) {
+    return undefined;
+  }
+  return hold.askPostId;
+}
+
+/** 构造同周期写返工恢复（retry / answer_human / budget_exhausted 统一受同当前 V 广播与 1+reviewers 配对预算门禁）。 */
+function hasValidGatherForCurrentV(input: ResolveResumePlanInput): boolean {
+  const g = input.validGatherForCurrentV;
+  return Boolean(
+    g &&
+      g.kind === 'gather' &&
+      input.lastDelivery &&
+      g.deliveryPostId === input.lastDelivery.postId,
+  );
+}
+
+function buildControlledWriteContinuation(params: {
+  readonly input: ResolveResumePlanInput;
+  readonly kind: 'retry' | 'answer_human' | 'continue';
+  readonly stage: TurnStage;
+  readonly targets: readonly string[];
+  readonly autoDerived: boolean;
+  readonly extraRuns: number;
+}): ResolvedResumePlan {
+  const { input, kind, stage, targets, autoDerived, extraRuns } = params;
+  const writesWorkspace = canContinueWrite(input.plan, stage, targets, input.lastRun);
+  const currentCycle = input.exitFact?.anchor.cycle ?? input.lastRun?.cycle;
+  // 人类答复（answer_human）绝不消费旧 returnHold，防止旧额度干扰人类答复或绕过配对预算
+  const holdAskId =
+    kind === 'answer_human'
+      ? undefined
+      : pickCompatibleReturnHold(input, targets, writesWorkspace, stage, currentCycle);
+
+  if (input.plan.template === 'review_loop' && stage === 'rework' && writesWorkspace) {
+    const existingCycle = currentCycle ?? 1;
+    return validateReworkPlan(input, targets, autoDerived, extraRuns, {
+      preserveCycle: existingCycle,
+      planKind: kind,
+      planNext: 'continue',
+      sourceRunId: input.lastRun?.runId,
+      consumeReturnHoldAskPostId: holdAskId,
+    });
+  }
+
+  const salonRound =
+    stage === 'salon_turn' ? (input.lastRun?.round ?? input.salon?.currentRound) : undefined;
+  return {
+    kind,
+    next: 'continue',
+    stage,
+    writesWorkspace,
+    autoDerived,
+    targetMembers: Object.freeze([...targets]),
+    ...(currentCycle !== undefined ? { cycle: currentCycle } : {}),
+    ...(salonRound !== undefined ? { round: salonRound } : {}),
+    ...(input.lastRun?.runId ? { sourceRunId: input.lastRun.runId } : {}),
+    ...(holdAskId !== undefined ? { consumeReturnHoldAskPostId: holdAskId } : {}),
+    extraRuns,
+  };
+}
+
+/** 唯一恢复规划函数：Store 控制事务内调用并落盘确认计划，Sidecar 消费已确认计划。 */
+export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResumePlan {
+  if (input.caseState !== 'waiting') {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, `仅 waiting 状态的 Case 允许恢复，当前为 ${input.caseState}。`, {
+      reason: 'case_not_waiting',
+    });
+  }
+  if (input.unresolvedRunIds.length > 0) {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在未显式释放的 unknown 运行占位，请先执行 release。', {
+      reason: 'unresolved_runs',
+      details: { unresolvedRunIds: input.unresolvedRunIds },
+    });
+  }
+  if (input.next !== undefined && !VALID_RESUME_NEXT.has(input.next as string)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `无效的 resume.next：${String(input.next)}`, {
+      reason: 'invalid_resume_next',
+    });
+  }
+
+  const extraRuns = input.extraRuns ?? 0;
+  if (!Number.isInteger(extraRuns) || extraRuns < 0 || extraRuns > 32) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'extraRuns 必须为 0–32 之间的整数。', {
+      reason: 'invalid_extra_runs',
+    });
+  }
+  if (input.message !== undefined && (typeof input.message !== 'string' || input.message.length < 1 || input.message.length > 16384)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'resume.message 长度必须为 1–16384 字符。', {
+      reason: 'invalid_message',
+    });
+  }
+
+  const targets = normalizeTargetMembers(input.targetMembers, input.plan);
+  const exit = input.exitFact;
+  const reason = exit?.reason ?? '';
+  const stage: TurnStage =
+    exit?.anchor.stage ??
+    (input.plan.template === 'salon'
+      ? 'salon_turn'
+      : input.plan.template === 'consult'
+        ? 'consult'
+        : 'single');
+
+  if (input.next === 'publish') {
+    const bb = input.blockingBlind;
+    if (bb?.state === 'in_flight') {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审仍在途，无法公开广播。', { reason: 'blind_review_pending' });
+    }
+    if (bb?.state === 'failed_incomplete') {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审缺卷未齐，无法公开广播。', { reason: 'blind_review_incomplete' });
+    }
+    if (!bb || bb.state !== 'ready_to_publish' || !bb.solicitPostId) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前无待公开的齐卷盲审。', { reason: 'no_ready_blind_review' });
+    }
+    return {
+      kind: 'publish',
+      next: 'publish',
+      stage,
+      writesWorkspace: false,
+      autoDerived: false,
+      targetMembers: Object.freeze([]),
+      solicitPostId: bb.solicitPostId,
+      extraRuns,
+    };
+  }
+
+  if (input.next === 'review') return validateReviewPlan(input, targets, false, extraRuns);
+  if (input.next === 'rework') return validateReworkPlan(input, targets, false, extraRuns);
+
+  const blindOrMultiAsk = isBlindOrMultiAskHuman(input);
+  const isAmbiguous =
+    AMBIGUOUS_REASONS.has(reason) ||
+    (reason === 'rework_completed' && stage === 'review') ||
+    blindOrMultiAsk;
+
+  // 若存在待返航 hold 且未指定目标、非人类答复，默认回到原提问者
+  const defaultHoldTarget =
+    !targets && input.pendingReturnHold && reason !== 'ask_human'
+      ? [input.pendingReturnHold.askerMemberId]
+      : undefined;
+
+  if (input.next === undefined) {
+    if (reason === 'no_gather_broadcast') {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '缺少有效评审 gather 广播，禁止自动重试无广播返工。', {
+        reason: 'no_gather_broadcast',
+      });
+    }
+    if (isAmbiguous) {
+      throwRulingDirectionRequired(input, `退出原因 ${reason} 存在多个合法方向，必须显式指定 next。`);
+    }
+    if (reason === 'ask_human') {
+      const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [input.lastRun?.memberId ?? input.plan.memberIds[0]!]);
+      return buildControlledWriteContinuation({ input, kind: 'answer_human', stage, targets: asker, autoDerived: true, extraRuns });
+    }
+    if (stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
+      const hasValidGather = hasValidGatherForCurrentV(input);
+      if (hasValidGather) {
+        if (!targets || (targets.length === 1 && input.plan.producers.includes(targets[0]!))) {
+          return validateReworkPlan(input, targets, true, extraRuns);
+        }
+        return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
+      }
+      if (!targets || targets.every((id) => input.plan.reviewers.includes(id))) {
+        return validateReviewPlan(input, targets, true, extraRuns);
+      }
+      return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
+    }
+    if (
+      reason === 'review_incomplete' ||
+      reason === 'review_unverified' ||
+      (input.plan.template === 'review_loop' && stage === 'review' && (exit?.class === 'fault' || exit?.class === 'interrupted'))
+    ) {
+      if (!targets || targets.every((id) => input.plan.reviewers.includes(id))) {
+        return validateReviewPlan(input, targets, true, extraRuns);
+      }
+      return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
+    }
+    if (reason === 'salon_turn_ready' || reason === 'salon_continue' || reason === 'salon_round_incomplete') {
+      return resolveSalonPublicTurn(input, targets, true, extraRuns, stage);
+    }
+    if (exit?.class === 'fault' || exit?.class === 'interrupted') {
+      if (input.plan.template === 'salon' && (stage === 'salon_turn' || stage === 'salon_blind')) {
+        return resolveSalonPublicTurn(input, targets, true, extraRuns, stage);
+      }
+      // review_loop 评审请求修改后预留 rework 在 SAVEPOINT 回滚（lastRun 仍为非 producer 评审员）：恢复应路由生产席 rework，绝不把评审员派入 rework
+      if (
+        input.plan.template === 'review_loop' &&
+        stage === 'rework' &&
+        hasValidGatherForCurrentV(input) &&
+        (!input.lastRun || !input.plan.producers.includes(input.lastRun.memberId))
+      ) {
+        if (!targets || (targets.length === 1 && input.plan.producers.includes(targets[0]!))) {
+          return validateReworkPlan(input, targets, true, extraRuns, {
+            ...(exit.anchor.cycle !== undefined ? { preserveCycle: exit.anchor.cycle } : {}),
+          });
+        }
+        return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
+      }
+      const retryTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+      return buildControlledWriteContinuation({ input, kind: 'retry', stage, targets: retryTargets, autoDerived: true, extraRuns });
+    }
+    if (reason === 'budget_exhausted') {
+      if (input.plan.template === 'salon' && (stage === 'salon_turn' || stage === 'salon_blind')) {
+        return resolveSalonPublicTurn(input, targets, true, extraRuns, stage);
+      }
+      if (
+        input.plan.template === 'review_loop' &&
+        stage === 'rework' &&
+        hasValidGatherForCurrentV(input) &&
+        (!input.lastRun || !input.plan.producers.includes(input.lastRun.memberId))
+      ) {
+        if (!targets || (targets.length === 1 && input.plan.producers.includes(targets[0]!))) {
+          return validateReworkPlan(input, targets, true, extraRuns, {
+            ...(exit?.anchor.cycle !== undefined ? { preserveCycle: exit.anchor.cycle } : {}),
+          });
+        }
+        return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
+      }
+      const contTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+      return buildControlledWriteContinuation({ input, kind: 'continue', stage, targets: contTargets, autoDerived: true, extraRuns });
+    }
+    throwRulingDirectionRequired(input, `无法为当前退出状态（reason=${reason || 'unknown'}）自动推导唯一后继，请显式指定 next。`);
+  }
+
+  // 显式 next === 'continue'：依次映射受控答复、圆桌、待评审、重试、预算恢复，兜底分支严格只读！
+  const nextAction: ResumeNextAction = 'continue';
+  if (reason === 'ask_human' && !blindOrMultiAsk) {
+    const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [input.lastRun?.memberId ?? input.plan.memberIds[0]!]);
+    return buildControlledWriteContinuation({ input, kind: 'answer_human', stage, targets: asker, autoDerived: false, extraRuns });
+  }
+  // salon 覆盖 salon_turn 与 salon_blind（统一守住未公开盲审拦截，已公开后正常切入公开第 2 轮）
+  if (input.plan.template === 'salon' && (stage === 'salon_turn' || stage === 'salon_blind')) {
+    return resolveSalonPublicTurn(input, targets, false, extraRuns, stage);
+  }
+  // 待评审路由（与省略 next 对齐，避免把 author 错派进 review 且强制检 blockingBlind.blocked）
+  if (
+    reason === 'review_incomplete' ||
+    reason === 'review_unverified' ||
+    (input.plan.template === 'review_loop' && stage === 'review' && (exit?.class === 'fault' || exit?.class === 'interrupted'))
+  ) {
+    if (!targets || targets.every((id) => input.plan.reviewers.includes(id))) {
+      return validateReviewPlan(input, targets, false, extraRuns);
+    }
+    return {
+      kind: 'continue',
+      next: nextAction,
+      stage,
+      writesWorkspace: false,
+      autoDerived: false,
+      targetMembers: Object.freeze([...targets]),
+      extraRuns,
+    };
+  }
+  if (stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
+    const hasValidGather = hasValidGatherForCurrentV(input);
+    if (!hasValidGather && (!targets || targets.every((id) => input.plan.reviewers.includes(id)))) {
+      return validateReviewPlan(input, targets, false, extraRuns);
+    }
+    // 已有 gather 广播或目标非评审员时，next='continue' 绝不隐式升写权，一律只读续谈
+    const contTargets = targets ?? [...input.plan.reviewers];
+    return {
+      kind: 'continue',
+      next: nextAction,
+      stage,
+      writesWorkspace: false,
+      autoDerived: false,
+      targetMembers: Object.freeze(contTargets),
+      extraRuns,
+    };
+  }
+  if ((exit?.class === 'fault' || exit?.class === 'interrupted') && !isAmbiguous) {
+    const retryTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+    return buildControlledWriteContinuation({ input, kind: 'retry', stage, targets: retryTargets, autoDerived: false, extraRuns });
+  }
+  if (reason === 'budget_exhausted' && !isAmbiguous && stage !== 'review') {
+    const contTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+    return buildControlledWriteContinuation({ input, kind: 'continue', stage, targets: contTargets, autoDerived: false, extraRuns });
+  }
+
+  // 兜底续谈：严格只读（writesWorkspace: false），绝不允许借 continue 绕过裁决获写权！
+  const fallbackTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [...input.plan.memberIds]);
+  const currentCycle = input.exitFact?.anchor.cycle ?? input.lastRun?.cycle;
+  const holdAskId = pickCompatibleReturnHold(input, fallbackTargets, false, stage, currentCycle);
+  return {
+    kind: 'continue',
+    next: nextAction,
+    stage,
+    writesWorkspace: false,
+    autoDerived: false,
+    targetMembers: Object.freeze([...fallbackTargets]),
+    ...(input.lastRun?.runId ? { sourceRunId: input.lastRun.runId } : {}),
+    ...(holdAskId !== undefined ? { consumeReturnHoldAskPostId: holdAskId } : {}),
+    extraRuns,
+  };
+}
