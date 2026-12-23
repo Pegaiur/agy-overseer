@@ -25,30 +25,24 @@
 
 ## 权威代码与测试锚点
 
-### 协议核心（`@ovsr/protocol`）
-- 错误码与 13 字段分支：`packages/protocol/src/errors.ts#PUBLIC_ERROR_CODES`、`packages/protocol/src/errors.ts#ERROR_CODES`、`packages/protocol/src/errors.ts#mapToPublicErrorCode`、`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`
-- 领域类型与退出信封：`packages/protocol/src/domain.ts#buildExitFact`、`packages/protocol/src/domain.ts#buildExitEnvelope`、`packages/protocol/src/domain.ts#parseExitFact`、`packages/protocol/src/domain.ts#POST_KINDS`
-- 意图规范化与派发：`packages/protocol/src/intent.ts#canonicalIntent`、`packages/protocol/src/intent.ts#normalizeSingleDispatch`、`packages/protocol/src/intent.ts#resolveEphemeralTriState`
-- 纯结算决策与读兼容：`packages/protocol/src/settlement.ts#decideSingleSettlement`、`packages/protocol/src/legacy-compat.ts#normalizeLegacyWaitingExit`、`packages/protocol/src/legacy-compat.ts#isLegacyCompatibleCanonicalIntent`
-- 纯 `type` Port 接口：`packages/protocol/src/ports.ts#StorePort`、`packages/protocol/src/ports.ts#DriverPort`、`packages/protocol/src/ports.ts#ProcessTreePort`、`packages/protocol/src/ports.ts#SignalsPort`
+### 协议核心与平台原语（`@ovsr/protocol` / `@ovsr/platform`）
+- 错误与领域：`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`、`packages/protocol/src/domain.ts#buildExitFact`、`packages/protocol/src/domain.ts#buildExitEnvelope`
+- 意图、结算与读兼容：`packages/protocol/src/intent.ts#canonicalIntent`、`packages/protocol/src/intent.ts#normalizeSingleDispatch`、`packages/protocol/src/settlement.ts#decideSingleSettlement`、`packages/protocol/src/legacy-compat.ts#normalizeLegacyWaitingExit`
+- 5 态 Wait 与 Port 契约：`packages/protocol/src/wait.ts#parseWaitId`、`packages/protocol/src/ports.ts#StorePort`、`packages/protocol/src/ports.ts#DriverPort`、`packages/protocol/src/ports.ts#SignalsPort`
+- 路径与环境守门：`packages/platform/src/workspace.ts#probeWorkspace`、`packages/platform/src/env.ts#buildWorkerEnv`、`packages/platform/src/env.ts#hasWorkerRoleEnv`
+- 进程停稳、信号与 IPC：`packages/platform/src/process-tree.ts#createProcessTreeController`、`packages/platform/src/signals.ts#writeDoneSignal`、`packages/platform/src/ipc.ts#IpcClient`
 
-### 平台原语（`@ovsr/platform`）
-- 路径与工作区探测：`packages/platform/src/workspace.ts#normalizeWinPath`、`packages/platform/src/workspace.ts#foldPathKey`、`packages/platform/src/workspace.ts#isWithinRootWin`、`packages/platform/src/workspace.ts#probeWorkspace`
-- 环境清洗与防递归：`packages/platform/src/env.ts#buildWorkerEnv`、`packages/platform/src/env.ts#hasWorkerRoleEnv`、`packages/platform/src/env.ts#WORKER_ROLE_ENV_KEY`
-- 8s 进程树停稳：`packages/platform/src/process-tree.ts#createProcessTreeController`、`packages/platform/src/process-tree.ts#computeProcessTreeBudget`、`packages/platform/src/process-tree.ts#computeStopResidualRisk`、`packages/platform/src/process-tree.ts#isStopEvidenceSettled`
-- `.done` 信号与重连 IPC：`packages/platform/src/signals.ts#writeDoneSignal`、`packages/platform/src/signals.ts#readDoneSignal`、`packages/platform/src/signals.ts#pruneDoneSignals`、`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/ipc.ts#IpcClient`
+### SQLite 账本、驱动与 Sidecar 编排（`@ovsr/store` / `@ovsr/drivers` / `@ovsr/sidecar`）
+- Schema 与动态入口：`packages/store/src/schema.ts#initializeAndVerifySchema`、`packages/store/src/index.ts#openStore`
+- 写路径与投影：`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`、`packages/store/src/writes-case-control.ts#pauseCaseTx`、`packages/store/src/writes-case-control.ts#closeCaseTx`、`packages/store/src/queries.ts#listPendingWakesRead`
+- 驱动抽象与注册表：`packages/drivers/src/types.ts#DriverAdapter`、`packages/drivers/src/fake-driver.ts#createFakeDriver`、`packages/drivers/src/registry.ts#DriverRegistry`
+- Sidecar 引擎与 HTTP IPC：`packages/sidecar/src/case-engine.ts#CaseEngine`、`packages/sidecar/src/service.ts#SidecarService`、`packages/sidecar/src/http-server.ts#createSidecarHttpServer`、`packages/sidecar/src/lock.ts#acquireSingleFlightLock`、`packages/sidecar/src/entry.ts#startSidecar`
 
-### SQLite 4 表账本（`@ovsr/store`）
-- Schema 与入口：`packages/store/src/schema.ts#initializeAndVerifySchema`、`packages/store/src/schema.ts#EXPECTED_TABLES`、`packages/store/src/schema.ts#EXPECTED_INDEXES`、`packages/store/src/index.ts#openStore`
-- 启动与生命周期写路径：`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/writes-start-run.ts#reserveKeysTx`、`packages/store/src/writes-start-run.ts#markBeforeSendTx`、`packages/store/src/writes-start-run.ts#markStartedTx`、`packages/store/src/writes-start-run.ts#markStoppingTx`
-- 结算、恢复与控制写路径：`packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-settle.ts#clearPendingWakesTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#finalizeStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`
-- 只读查询投影：`packages/store/src/queries.ts#queryRequestRead`、`packages/store/src/queries.ts#queryRunStatusRead`、`packages/store/src/queries.ts#queryCaseStatusRead`、`packages/store/src/queries.ts#queryRunDetailRead`、`packages/store/src/queries.ts#queryCaseDetailRead`、`packages/store/src/queries.ts#listCasesRead`、`packages/store/src/queries.ts#listRunsRead`、`packages/store/src/queries.ts#listProjectsRead`
-
-### 验收测试锚点
-- 协议纯单测：`tests/unit/protocol/protocol-w1a.test.ts`
-- 平台原语单测：`tests/unit/platform/platform-w1a.test.ts`
-- SQLite 账本单测：`tests/unit/store/store-w1a.test.ts`
-- 真实子进程与 Git 集成测：`tests/integration/w1a-platform-process.test.ts`
+### 无头 MCP、5 态 Wait 与 Gate 1 测试锚点（`@ovsr/mcp` / `tests/`）
+- MCP 服务端与边界：`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/validation.ts#validateDispatchInput`、`packages/mcp/src/roots.ts#RootsManager`、`packages/mcp/src/sidecar-launcher.ts#SidecarLauncher`
+- 5 态 Wait 与预算裁剪：`packages/mcp/src/wait-orchestrator.ts#runWaitOrchestrator`、`packages/mcp/src/wait-budget.ts#fitWaitOutputToBudget`
+- 单元测试套件：`tests/unit/protocol/protocol-w1a.test.ts`、`tests/unit/platform/platform-w1a.test.ts`、`tests/unit/store/store-w1a.test.ts`、`tests/unit/sidecar/case-engine.test.ts`、`tests/unit/mcp/wait-and-mcp.test.ts`
+- 集成与系统套件：`tests/integration/w1a-platform-process.test.ts`、`tests/integration/gate1-sidecar-mcp.test.ts`、`tests/system/gate1-crash-and-bundle.test.ts`
 
 ## 核心契约表
 
@@ -133,19 +127,19 @@
   - `ExitFact` 仅允许 `v`、`exitClass`、`reason`、`triggerRunId`、`unresolvedRunIds`、`action`、`outcome`、`stoppedDuringSettlement` 8 键，严禁正文、路径、预览或提问文本落盘；
   - `ExitEnvelope` 固定 4 类 `converged` / `needs_ruling` / `fault` / `interrupted`，携带去重且 `<= 3` 项的 `suggestedActions`。
 
-### 6. Gate 1（W1A）必打穿接缝清单
+### 6. Gate 1 必打穿接缝清单（W1A + W1B）
 
 | 验收接缝 | 权威实现锚点 | 实证测试锚点 |
 | :--- | :--- | :--- |
 | 4 表 `STRICT` Schema + 10 索引核验与 PRAGMA | `packages/store/src/schema.ts#initializeAndVerifySchema` | `tests/unit/store/store-w1a.test.ts` |
-| 跨端 `request_id` 幂等重放与 `REQUEST_CONFLICT` | `packages/store/src/writes-start-run.ts#startCaseTx` | `tests/unit/store/store-w1a.test.ts` |
-| 同检出双写 `BUSY` 与 `gitState=unknown` 祖先重叠 | `packages/store/src/writes-start-run.ts#startCaseTx` | `tests/unit/store/store-w1a.test.ts` |
-| 单事务结算与未停稳强降 `unknown` 保留占位不退款 | `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx` | `tests/unit/store/store-w1a.test.ts` |
-| `recover()` 孤儿 Run、0 孤儿微窗口与两级 `pendingWakes` | `packages/store/src/writes-settle.ts#recoverTx` | `tests/unit/store/store-w1a.test.ts` |
-| 两事务 `stop` 预占定稿与显式 `release` 释放占位 | `packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx` | `tests/unit/store/store-w1a.test.ts` |
-| 8s 四阶段停稳、`endTurnReceived` 锁存与主动毁管不计自然闭合 | `packages/platform/src/process-tree.ts#createProcessTreeController` | `tests/unit/platform/platform-w1a.test.ts`、`tests/integration/w1a-platform-process.test.ts` |
-| 环境黑名单清洗、防递归判定与 `.done` 原子信号 | `packages/platform/src/env.ts#buildWorkerEnv`、`packages/platform/src/signals.ts#writeDoneSignal` | `tests/unit/platform/platform-w1a.test.ts` |
-| `IpcClient` 明确未投递单次重连与写后/业务 409 严禁重投 | `packages/platform/src/ipc.ts#IpcClient` | `tests/unit/platform/platform-w1a.test.ts` |
+| 同检出双写 `BUSY` 与 `gitState=unknown` 祖先重叠 | `packages/store/src/writes-start-run.ts#startCaseTx` | `tests/unit/store/store-w1a.test.ts`、`tests/integration/gate1-sidecar-mcp.test.ts` |
+| 跨端 `request_id` 幂等重放（单启动）与 `REQUEST_CONFLICT` | `packages/store/src/writes-start-run.ts#startCaseTx`、`packages/sidecar/src/case-engine.ts#CaseEngine` | `tests/integration/gate1-sidecar-mcp.test.ts` |
+| 两事务 `stop` 预占定稿、重放不误停新段与 `external` 不伪造取消 | `packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/sidecar/src/case-engine.ts#CaseEngine` | `tests/unit/sidecar/case-engine.test.ts`、`tests/integration/gate1-sidecar-mcp.test.ts` |
+| 真实进程强杀崩溃 `recover()` 落 `unknown` + `pendingWakes` + `release` | `packages/store/src/writes-settle.ts#recoverTx`、`packages/sidecar/src/entry.ts#startSidecar` | `tests/system/gate1-crash-and-bundle.test.ts` |
+| 8s 四阶段停稳、`endTurnReceived` 锁存与 6 键 `stopEvidence` | `packages/platform/src/process-tree.ts#createProcessTreeController` | `tests/unit/platform/platform-w1a.test.ts`、`tests/integration/w1a-platform-process.test.ts` |
+| 防递归守门、`ifInstanceId` 409 与原子排空（`waiting` Case 不阻断） | `packages/sidecar/src/http-server.ts#createSidecarHttpServer`、`packages/mcp/src/entry.ts#createMcpServer` | `tests/unit/mcp/wait-and-mcp.test.ts`、`tests/integration/gate1-sidecar-mcp.test.ts` |
+| `overseer_wait` 5 态、双向 `roots/list` 与 512 KiB 4 步裁剪 | `packages/mcp/src/wait-orchestrator.ts#runWaitOrchestrator`、`packages/mcp/src/wait-budget.ts#fitWaitOutputToBudget` | `tests/unit/mcp/wait-and-mcp.test.ts` |
+| 仓外零 `node_modules` 静态包 `dispatch -> query -> wait` 闭环 | `scripts/build.ts#buildAll`、`packages/mcp/src/entry.ts#createMcpServer` | `tests/system/gate1-crash-and-bundle.test.ts` |
 | `legacy-compat.ts` 读边界兼容（`<= 80` 行硬上限） | `packages/protocol/src/legacy-compat.ts#normalizeLegacyWaitingExit` | `tests/unit/protocol/protocol-w1a.test.ts` |
 
 ### 7. 事务与运行态并发隔离原则
@@ -153,6 +147,16 @@
 - **单事务同步边界**：所有 SQLite 写入通过 `packages/store/src/db-types.ts#runImmediateTransaction` 以 `BEGIN IMMEDIATE` 同步提交，事务内仅执行确定性纯计算（如 `decideSingleSettlement` 与 `isWithinRootWin`），确保数据库锁持有时间为亚毫秒级。
 - **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 为全仓唯一加载 `node:sqlite` 的动态入口；`run-mcp.mjs` 静态包与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
 - **只读探测与信号隔离**：`probeWorkspace` 全程设置 `GIT_OPTIONAL_LOCKS=0` 与 `GIT_TERMINAL_PROMPT=0` 防修改目标仓库索引；`.done` 信号默认落 `RuntimeLayout.signalsDir`（`next` 为 `<temp>/agy-overseer-next-signals`），与现役目录物理隔离。
+
+### 8. Sidecar HTTP IPC 原子排空与 5 态 `overseer_wait` 契约（W1B）
+
+| 端点 / 机制 | 关键参数与门禁 | 强制语义与错误返回 |
+| :--- | :--- | :--- |
+| `GET /v1/health`（兼容 `/health`） | 回环 `127.0.0.1`、`Host: 127.0.0.1:<port>`、禁 `Origin` | 返回 `ok`/`ready`/`draining`/`activeRuns`/`activeCases`/`waitingCases`/`ipcMajor: 4`/5 项 `features`/`version`/`instanceId`/`profile`/`port` 与响应头 `X-Overseer-Version`、`X-Overseer-Instance-Id`、`x-ovsr-profile` |
+| `POST /v1/call` | JSON 上限 `256 KiB`（超限 `413`）；排空中直接 `503 SIDECAR_OFFLINE` | 路由 `dispatch`、`case(start/pause/close/release)`、`stop`、`query` 8 视图；合法请求重置 `300_000ms` 空闲计时（`<=0` 禁用） |
+| `POST /v1/admin/reload` | 强校验 `ifInstanceId`（不符 `409 INSTANCE_MISMATCH`） | 共用原子排空门禁：同步置 `draining=true` 后检 `activeHttpRequests===1` 且无活跃 Run/引擎任务（单独 `waiting` Case 不阻塞）；忙则回滚返 `409 BUSY`，成功返 `202` 刷出后仅触发一次按序关停（IPC → disposeAll → signals.flush → Store → 内核锁） |
+| 5 无头 MCP 核心与防递归 | 封闭输入（拒未知键）、写 `requestId` 禁 `salon.` 前缀、非法参 `-32602` | `hasWorkerRoleEnv` 命中非空角色在 `tools/call` 返 `-32001`/`UNSUPPORTED` 且拦截 Sidecar 启动；其余 5 非 W1 工具规范列出并诚实返 `UNSUPPORTED`；双向 `roots/list` 500ms 超时、同代单飞、`listChanged: true` 才缓存 |
+| `overseer_wait` 5 态与 512 KiB 裁剪 | 原始 `1..64` / 去重 `1..32`；`waitId` 严禁前导零且 `<=280`；入口全锁段 | `pending` / `settled`（含 `unknown`） / `awaiting_human`（含 `fault`） / `superseded`（禁借新段 `exit`） / `error`（未来段永久锁存）；先监听 `.done` 再权威查询 + 15s 兜底 + 绕过缓存终核；按完整 JSON-RPC 字节执行 4 步裁剪，Step 4 返 `TOO_LARGE, next: 'refresh'` |
 
 ## 变更决策与待偿债务
 
@@ -163,5 +167,5 @@
 - **单文件精炼拆分**：将 `@ovsr/store` 写路径拆分为 `writes-start-run.ts`、`writes-settle.ts` 与 `writes-control.ts`，全仓单文件严格控制在 600 行以内，远低于 800 行硬上限。
 
 ### 待偿债务（随后续波次清偿）
-- **多代理协作模式与 `SAVEPOINT` 局部回滚**：位置 `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`（Wave 1 W1A 仅贯通 `single` 模板结算推进）；偿还条件：Wave 3 落地 `consult` / `review_loop` / `salon`、`SAVEPOINT` 与单一盲审可见性过滤后删行。
-- **Sidecar HTTP IPC 服务端、5 无头 MCP 与 `wait` 5 态编排**：位置 `packages/sidecar/src/entry.ts` 与 `packages/mcp/src/entry.ts`；偿还条件：Wave 1 Batch W1B 落地完整 `single` 垂直闭环后删行。
+- **多代理协作模式与 `SAVEPOINT` 局部回滚**：位置 `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`（Wave 1 仅贯通 `single` 模板结算推进）；偿还条件：Wave 3 落地 `consult` / `review_loop` / `salon`、`SAVEPOINT` 与单一盲审可见性过滤后删行。
+- **Desktop 增配其余 5 个 MCP 工具**：位置 `packages/mcp/src/entry.ts#createMcpServer`（Wave 1 已贯通 5 个无头核心工具，其余 5 个工具规范列出并诚实返 `UNSUPPORTED`）；偿还条件：Wave 5 补齐 10 工具完整 MCP 业务链路后删行。

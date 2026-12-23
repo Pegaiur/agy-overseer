@@ -21,11 +21,32 @@
   7. `writes-settle.ts` 读取 `runs.send_state`，仅 `send_state === 'none'` 允许认定 `cancelled_before_send`，已发出/已绑定按普通 `cancelled` 或强降 `unknown` 落 `waiting` 且不自动退款/关案；
   8. `settlement.ts` 将 `runStatus === 'unknown'` 判定置于 `stoppedDuringSettlement === true` 之前，确保 `unknown` 恒落 `waiting / fault / run_unknown` 并保留 `stoppedDuringSettlement: true` 与 `unresolvedRunIds`；
   9. 收口 `writes-start-run.ts` 空串/纯空白 `sessionKey`/`memoryKey` 归一化为 `null`、`writes-control.ts#finalizeStopControlTx` 核验 `action === 'stop'` 且非 `pending` 幂等返回不覆写，以及 `runtime-packaging.md` `RuntimeLayout` 补列 `signalsDir`。
+- **Wave 1 · Batch W1B 垂直闭环落盘**：
+  - `@ovsr/protocol` 新增 `wait.ts`（5 态 `WaitOutput` 与严格 `parseWaitId`）并扩展 `ports.ts` 纯 `type` Port 接口；`@ovsr/store` 补齐 `writes-case-control.ts`（`pauseCaseTx` / `closeCaseTx`）与 `listPendingWakesRead`；`@ovsr/drivers` 补齐 `DriverAdapter`/`DriverRunHandle`/`FakeDriver` 并保持 3 个真实驱动 `implemented: false` 不破坏 `./probe`；
+  - `@ovsr/sidecar` 拆分为 `case-engine.ts`（`single` 串行队列、冻结产物落盘限 180/400 预览、两事务 `stop`、`recover` + `pendingWakes` 补发清除）、`service.ts`（`dispatch`/`case`/`stop`/`query`）、`http-server.ts`（`/v1/health`、`/v1/call` 256KiB 限流与 `Host`/`Origin`/loopback 校验、`/v1/admin/reload` 原子排空门禁与 300s 空闲退出）与 `lock.ts`，`entry.ts` 保持零自启并按序关停（IPC → disposeAll → signals.flush → Store → 内核锁）；
+  - `@ovsr/mcp` 拆分为 `validation.ts`（封闭输入、`salon.` 前缀拦截、`-32602` 与 13 字段错误包装）、`roots.ts`（500ms 超时、同代单飞、`listChanged` 缓存）、`wait-orchestrator.ts`（5 态 `overseer_wait`、入口锁段、`.done` 监听与终核重查）与 `wait-budget.ts`（512 KiB 4 步 UTF-8 JSON-RPC 字节裁剪）；打通 5 无头核心工具，其余 5 工具诚实返 `UNSUPPORTED`；
+  - 补齐 Gate 1 全部 8 大事故接缝测试（含真实 Sidecar 进程强杀崩溃恢复与仓外零 `node_modules` 静包全闭环），并在 `tests/support/test-env.ts` 剥离测试运行器可能继承的外层 `AGY_OVERSEER_WORKER_ROLE`，确保在 Worker 自举环境下非防递归测试稳定运行。
+- **Wave 1 · Batch W1B 双席盲审返工合修**：
+  1. `case-engine.ts`（拆出 `engine-helpers.ts`）修复启动窗口 `adapter.start()` 返回句柄后复核 `#frozenRuns` 补发 `handle.stop()`；持久化合并 `handle.stop()` 与 `outcome` 停稳证据（未停稳证据绝对优先，强制降 `unknown` 保留占位），同步修复 `writes-settle.ts` `delivery.status` 一致性；`stop(requestId)` 按 `requestId` 单飞复用防并发重复停止，定稿回执 `stoppedRunIds` / `unresolvedRunIds` 严格互斥；冻结产物落盘失败降级 `failed/artifact_write_failed` 不静默收敛；`getAdapter` 移入 `try/catch` 兜底；
+  2. `lock.ts` 与 `sidecar-launcher.ts` 探活强校验 `health.ready !== false && health.draining !== true`，根治排空中旧实例被误判复用破坏 reload 与 503 单次重连；
+  3. `writes-case-control.ts#pauseCaseTx` 禁止在途活跃 Run 绕过 `stop` 直接暂停，`writes-settle.ts#recoverTx` 对非 `running` 孤儿 Case 纵深补记 Run 级 wake，`pauseCase`/`closeCase` 非重放补发段级 `.done` 信号；`queries.ts#getActivityCountsRead` 改为精确 SQL `COUNT(*)` 消除 100 条分页截断；
+  4. `intent.ts` + `service.ts` 统一 `maxRuns` 归一化进 `canonicalIntent` 消除预算与幂等意图分裂；
+  5. `validation.ts` 补全按 `action`/`view` 的本地必填参校验（`-32602`）；`wait-orchestrator.ts`（拆出 `wait-validate.ts`）实现入口并发隐式锁段 + 二次去重后再检 32 上限、全阶段单调截止线约束与终核超时必落 `error`（严禁旧缓存伪造终态）、`WaitItem.errorCode` 统一经 `mapToPublicErrorCode` 映射；
+  6. 第二轮收口：`case-engine.ts` 通过 `#activeStopPromises` 让结算前必等待在途 `handle.stop()` 停稳证据归并、`#inFlightStops` 校验 `canonicalIntent` 防并发换目标绕过 `REQUEST_CONFLICT`；`http-server.ts` 新增 `activeHandlers` 与 `service.ts#isDraining` 纵深护栏防客户端断连后异步探测绕过排空；`wait-orchestrator.ts` 入口隐式锁段同步锁存同 Case 显式未来段错误，`wait-validate.ts#runWithDeadline` 返回时刻二次复核单调截止线，`roots.ts` 补齐内部超时竞速兜底；
+  7. 第三轮（W1B 定向根治 7 项缺陷 + 2 项小清理 + 复审 3 项收口）：
+     - 缺陷 1：`case-engine.ts` 将纯辅助迁至 `engine-helpers.ts`（`case-engine.ts` 为 `716` 行，宽裕低于 800 行硬上限），在 `writeFrozenReportArtifact` 后与 `#settleStartFailure`/`#settleCancelledBeforeSend` 提交结算事务前同步摘除 `#activeHandles` 并循环排空 `#activeStopPromises`，且在 `#executeRun` `finally` 兜底排空后再清理 `#stopEvidenceByRun`，杜绝账本提前放锁、回执分裂与 Map 滞后写回泄漏；
+     - 缺陷 2：`packages/mcp/src/entry.ts#callSidecar` 按 `op` 放宽 IPC 超时（`stop` 默认 `20_000 ms` >= `15_000 ms`，其余写操作默认 `10_000 ms`，读操作默认 `5_000 ms`，支持 `ipcTimeouts` 注入），并为写操作预先确定稳定 `requestId`，在 `WRITE_UNCERTAIN` 等不确定写入错误中保留可查询 `requestId`；
+     - 缺陷 3：`packages/sidecar/src/service.ts` 与 `packages/mcp/src/validation.ts` 对全部写操作入口（含 `case` 的 `pause`/`close`/`release`）严格校验工作区选择器类型（拒空白/非字符串）与互斥，凡路径字段（`projectPath`/`cwd`/`workspacePath`/`targetPath`）与 `projectId` 双传一律报 `INVALID_INPUT` 防污染 `projectId -> project_root` 映射；
+     - 缺陷 4：`packages/sidecar/src/case-engine.ts`（`#externalStopRuns` + `#activeStopExternalTrackers` + 适配器能力兜底）与 `engine-helpers.ts#buildFinalStopReceipt` 修复 `capabilities.stop === 'external'` 驱动在 500ms 窗口或启动窗口延迟返回句柄后自然完成/无证据取消被误计入 `stoppedRunIds` 的缺陷（在途或未核实外部停稳归 `unresolvedRunIds`，自然完成如实披露 `runStates` 绝不伪造本地停止成功）；
+     - 缺陷 5：`packages/sidecar/src/case-engine.ts` 与 `entry.ts` 发布运行态后后台启动 `flushPendingWakes()`（不阻塞返回 `close` 句柄与 CLI 退出信号注册），将其计入 `inFlightTasks`（补发期间 `reload`/空闲退出返 `409 BUSY`），并在关停流程经 `flushSignals(200)` 有界等待补发收口；
+     - 缺陷 6：`packages/mcp/src/wait-orchestrator.ts` 在终核恢复为 `pending` 且仍处于等待预算内（`nowMs() < loopDeadline`）时继续循环等待直至满足条件或真正到期，同时移除 `wait-validate.ts#createSignalDirectoryWatcher` 等待定时器的错误 `unref()`；
+     - 缺陷 7：`packages/sidecar/src/service.ts#handleDispatch` 将既有 `requestId` 控制帖查询与幂等比对前移至驱动可用性校验之前，确保已有 `requestId` 改换不可用驱动名严格报 `REQUEST_CONFLICT` 而非 `UNSUPPORTED`/`DRIVER_UNAVAILABLE`；
+     - 小清理：`packages/sidecar/src/http-server.ts` 在 `POST /v1/admin/reload` `sendJson(res, 202, ...)` 后补 `if (res.closed || res.destroyed) scheduleExitAfterFlush();`。
 
 ## 债务记录（文件#符号 + 偿还条件）
 
-- `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`（`run-mcp.mjs` `32.1 KiB` / `32,901 B`、`run-sidecar.mjs` `32.0 KiB` / `32,802 B`、`dist/board.html` `429.3 KiB` / `439,631 B`），按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
-- `packages/mcp/src/entry.ts#createMcpServer`：Wave 0 仅实现真实 stdio `initialize` / `ping` / `tools/list` 及用于 Gate 0 懒启验真的最小 `tools/call`（`overseer_query` / `overseer_workers`）；其余工具业务逻辑与完整协议待 Wave 1–Wave 5 逐波接入。**偿还条件**：Wave 5 补齐 10 工具完整 MCP Server 后清偿。
+- `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；W1B 实测静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`（`run-mcp.mjs` `97.1 KiB` / `99,439 B`、`run-sidecar.mjs` `203.6 KiB` / `208,462 B`、`dist/board.html` `429.3 KiB` / `439,631 B`），按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
+- `packages/mcp/src/entry.ts#createMcpServer`：Wave 1 W1B 已贯通 5 无头核心工具（`overseer_dispatch`/`overseer_case`/`overseer_query`/`overseer_stop`/`overseer_wait`）、双向 `roots/list`、Worker 防递归与 512 KiB 4 步裁剪；其余 5 个 Desktop 增配工具在 `tools/list` 规范列出并诚实返 `UNSUPPORTED`，待 Wave 5 补齐。**偿还条件**：Wave 5 补齐 10 工具完整 MCP Server 后清偿。
 - `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`：Wave 1 W1A 已落地 4 表 `STRICT` Schema（`user_version=5`）、10 索引、`single` 单事务结算推进、`recover()`、两事务 `stop` 与 `releaseRun`；多代理协作模板（`consult`/`review_loop`/`salon`）、`SAVEPOINT` 局部回滚与盲审可见性过滤待 Wave 3 补齐。**偿还条件**：Wave 3 补齐多代理协作事务推进与盲审过滤后清偿。
 
 ## 意外发现

@@ -6,3 +6,24 @@ export {
   type SidecarServerHandle,
   type StartSidecarOptions,
 } from './entry.ts';
+
+export {
+  CaseEngine,
+  type CaseEngineOptions,
+  type EngineActivityCounts,
+  type LaunchRunRequest,
+  type RunArtifactWriter,
+  type StopOrchestrationInput,
+} from './case-engine.ts';
+
+export {
+  SidecarService,
+  type SidecarCallRequest,
+  type SidecarServiceOptions,
+} from './service.ts';
+
+export {
+  DEFAULT_IDLE_TIMEOUT_MS,
+  MAX_IPC_BODY_BYTES,
+  SIDECAR_FEATURES,
+} from './http-server.ts';

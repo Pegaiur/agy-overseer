@@ -15,6 +15,7 @@ export interface SidecarLauncherOptions {
   readonly sidecarEntryPath?: string;
   readonly startTimeoutMs?: number;
   readonly pollIntervalMs?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly spawnSidecar?: (entryPath: string, args: readonly string[]) => void;
 }
 
@@ -54,6 +55,8 @@ async function probeRuntime(layout: RuntimeLayout): Promise<SidecarRuntimeInfo |
     const health = await client.health();
     if (
       health.ok &&
+      health.ready !== false &&
+      health.draining !== true &&
       health.ipcMajor === IPC_MAJOR &&
       health.instanceId === state.instanceId &&
       health.profile === layout.profile
@@ -92,6 +95,7 @@ export class SidecarLauncher {
           stdio: 'ignore',
           detached: true,
           windowsHide: true,
+          env: options.env ? { ...options.env } : undefined,
         });
         child.unref();
       });

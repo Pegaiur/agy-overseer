@@ -5,7 +5,10 @@ import path from 'node:path';
 import {
   ContractError,
   ERROR_CODES,
+  type PendingWakeEntryPort,
   type SendState,
+  type StoreActivityCountsPort,
+  type StoreCaseControlPortResult,
   type StorePort,
   type StoreRecoverPortResult,
   type StoreSettlementPortResult,
@@ -44,7 +47,15 @@ import {
   type ReserveStopResult,
 } from './writes-control.ts';
 import {
+  closeCaseTx,
+  pauseCaseTx,
+  type CloseCaseInput,
+  type PauseCaseInput,
+} from './writes-case-control.ts';
+import {
+  getActivityCountsRead,
   listCasesRead,
+  listPendingWakesRead,
   listProjectsRead,
   listRunsRead,
   queryCaseDetailRead,
@@ -70,11 +81,13 @@ export { EXPECTED_INDEXES, EXPECTED_TABLES, STORE_SCHEMA_VERSION };
 export type {
   CaseDetailView,
   CaseStatusView,
+  CloseCaseInput,
   CommitSettlementInput,
   FinalizeStopInput,
   KeysetPage,
   ListCasesOptions,
   ListRunsOptions,
+  PauseCaseInput,
   PostView,
   ProjectSummaryView,
   ReleaseRunInput,
@@ -122,6 +135,7 @@ export interface StoreHandle extends StorePort {
   }): void;
   commitRunSettlementAndAdvance(input: CommitSettlementInput): StoreSettlementPortResult;
   recover(input: { readonly instanceId: string; readonly now?: string }): StoreRecoverPortResult;
+  listPendingWakes(): readonly PendingWakeEntryPort[];
   clearPendingWakes(input: {
     readonly caseId: string;
     readonly wakeKeys?: readonly string[];
@@ -130,6 +144,8 @@ export interface StoreHandle extends StorePort {
   reserveStopControl(input: ReserveStopInput): ReserveStopResult;
   finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>>;
   releaseRun(input: ReleaseRunInput): ReleaseRunResult;
+  pauseCase(input: PauseCaseInput): StoreCaseControlPortResult;
+  closeCase(input: CloseCaseInput): StoreCaseControlPortResult;
   queryRequest(requestId: string): RequestQueryView | null;
   queryRunStatus(runId: string): RunStatusView | null;
   queryCaseStatus(caseId: string): CaseStatusView | null;
@@ -138,6 +154,7 @@ export interface StoreHandle extends StorePort {
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
   listProjects(): readonly ProjectSummaryView[];
+  getActivityCounts(): StoreActivityCountsPort;
   close(): void;
 }
 
@@ -202,6 +219,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     recover(input) {
       return recoverTx(db, input);
     },
+    listPendingWakes(): readonly PendingWakeEntryPort[] {
+      return listPendingWakesRead(db);
+    },
     clearPendingWakes(input) {
       clearPendingWakesTx(db, input);
     },
@@ -213,6 +233,12 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     releaseRun(input: ReleaseRunInput): ReleaseRunResult {
       return releaseRunTx(db, input);
+    },
+    pauseCase(input: PauseCaseInput): StoreCaseControlPortResult {
+      return pauseCaseTx(db, input);
+    },
+    closeCase(input: CloseCaseInput): StoreCaseControlPortResult {
+      return closeCaseTx(db, input);
     },
     queryRequest(requestId: string): RequestQueryView | null {
       return queryRequestRead(db, requestId);
@@ -237,6 +263,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     listProjects(): readonly ProjectSummaryView[] {
       return listProjectsRead(db);
+    },
+    getActivityCounts(): StoreActivityCountsPort {
+      return getActivityCountsRead(db);
     },
     close(): void {
       db.close();

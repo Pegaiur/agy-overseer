@@ -48,11 +48,18 @@ export interface SidecarRuntimeInfo {
 
 export interface SidecarHealthPayload {
   readonly ok: boolean;
+  readonly ready?: boolean;
+  readonly draining?: boolean;
+  readonly activeRuns?: number;
+  readonly activeCases?: number;
+  readonly waitingCases?: number;
+  readonly features?: readonly string[];
   readonly instanceId: string;
   readonly ipcMajor: number;
   readonly profile: PluginProfile;
   readonly version: string;
   readonly pid: number;
+  readonly port?: number;
   readonly startedAt: string;
 }
 
@@ -607,13 +614,13 @@ export class IpcClient {
   async health(expectedInstanceId?: string): Promise<SidecarHealthPayload> {
     const res = await this.request<SidecarHealthPayload>({
       method: 'GET',
-      path: '/health',
+      path: '/v1/health',
       expectedInstanceId,
     });
     if (res.statusCode !== 200 || res.body.ok !== true) {
       throw new ContractError(
         ERROR_CODES.SIDECAR_UNAVAILABLE,
-        `Sidecar /health 返回异常状态：HTTP ${res.statusCode}`,
+        `Sidecar /v1/health 返回异常状态：HTTP ${res.statusCode}`,
       );
     }
     return res.body;

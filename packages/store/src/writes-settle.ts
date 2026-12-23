@@ -181,12 +181,19 @@ export function commitRunSettlementAndAdvanceTx(
       (!isCancelledBeforeSend || input.deliveryPayload !== undefined);
 
     if (writeDelivery) {
-      const deliveryBody = input.deliveryPayload ?? {
-        runId: run.id,
-        status: effectiveStatus,
-        reason: effectiveReason,
-        ...(input.ovsrAction ? { ovsrAction: input.ovsrAction } : {}),
-      };
+      const deliveryBody: Record<string, unknown> = input.deliveryPayload
+        ? {
+            ...input.deliveryPayload,
+            runId: run.id,
+            status: effectiveStatus,
+            ...(effectiveReason !== null ? { reason: effectiveReason } : {}),
+          }
+        : {
+            runId: run.id,
+            status: effectiveStatus,
+            reason: effectiveReason,
+            ...(input.ovsrAction ? { ovsrAction: input.ovsrAction } : {}),
+          };
       db.prepare(
         `INSERT INTO posts (
            case_id, segment, kind, from_member, to_members_json,
@@ -436,6 +443,43 @@ export function recoverTx(
 
       recoveredCaseIds.push(c.id);
       emittedWakes.push(...newWakes);
+    }
+
+    // 纵深防御：若存在已处于非 running（如历史 waiting）但含孤儿 Run 的 Case，补记 Run 级 unknown wake
+    const recoveredCaseSet = new Set(recoveredCaseIds);
+    for (const [orphanCaseId, caseOrphans] of orphansByCase.entries()) {
+      if (recoveredCaseSet.has(orphanCaseId)) continue;
+      const cRow = db
+        .prepare(`SELECT id, config_json FROM cases WHERE id = ?`)
+        .get(orphanCaseId) as { id: string; config_json: string } | undefined;
+      if (!cRow) continue;
+      const config = parseJsonObject(cRow.config_json);
+      const existingWakes = Array.isArray(config['pendingWakes'])
+        ? (config['pendingWakes'] as PendingWake[])
+        : [];
+      const existingKeys = new Set(existingWakes.map((w) => w.key));
+      const extraWakes: PendingWake[] = [];
+      for (const orphanRunId of caseOrphans) {
+        const key = `run:${orphanRunId}:unknown`;
+        if (existingKeys.has(key)) continue;
+        extraWakes.push({
+          key,
+          scope: 'run',
+          runId: orphanRunId,
+          status: 'unknown',
+          reason: 'handle_lost',
+          createdAt: now,
+        });
+        existingKeys.add(key);
+      }
+      if (extraWakes.length > 0) {
+        db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
+          JSON.stringify({ ...config, pendingWakes: [...existingWakes, ...extraWakes] }),
+          now,
+          cRow.id,
+        );
+        emittedWakes.push(...extraWakes);
+      }
     }
 
     const pendingStopPosts = db

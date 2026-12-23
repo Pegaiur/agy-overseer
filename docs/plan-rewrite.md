@@ -205,11 +205,11 @@ flowchart TD
 - **止损 Gate 0**：以上 4 项硬验与 `pnpm typecheck && pnpm test:portable` 任意一项未过，不得进入 Wave 1。
 
 #### Wave 1 — 切片 #1 `single` 闭环（真实账本 + IPC + 5 无头 MCP 核心）
-- [ ] 在 `@ovsr/protocol`、`@ovsr/store`、`@ovsr/platform`、`@ovsr/sidecar`、`@ovsr/mcp` 贯通最小 `single` 垂直闭环（使用 FakeDriver + 真实 `overseer-v4.sqlite`）
-- [ ] 实现 4 表 3 态 `STRICT` Schema（`user_version = 5`）、单 `BEGIN IMMEDIATE` 事务、跨端幂等、写锁与 `unknown`/`release`、`recover()`（调用 `@ovsr/protocol` 纯决策函数）
-- [ ] 实现统一 `IpcClient`（含未投递重连一次、发后断线/超时严禁自动重投契约）、Sidecar HTTP IPC（原子排空 + 5m 空闲退出、`.done` 信号、锁）、8s 四阶段 `process-tree` 停稳
-- [ ] 贯通 5 个无头 MCP 核心工具与 5 态 `wait` 链路
-- [ ] 随波首落 `docs/specs/kernel-store.md`
+- [x] 在 `@ovsr/protocol`、`@ovsr/store`、`@ovsr/platform`、`@ovsr/sidecar`、`@ovsr/mcp` 贯通最小 `single` 垂直闭环（使用 FakeDriver + 真实 `overseer-v4.sqlite`）
+- [x] 实现 4 表 3 态 `STRICT` Schema（`user_version = 5`）、单 `BEGIN IMMEDIATE` 事务、跨端幂等、写锁与 `unknown`/`release`、`recover()`（调用 `@ovsr/protocol` 纯决策函数）
+- [x] 实现统一 `IpcClient`（含未投递重连一次、发后断线/超时严禁自动重投契约）、Sidecar HTTP IPC（原子排空 + 5m 空闲退出、`.done` 信号、锁）、8s 四阶段 `process-tree` 停稳
+- [x] 贯通 5 个无头 MCP 核心工具与 5 态 `wait` 链路
+- [x] 随波首落 `docs/specs/kernel-store.md`
 - **验收与必打穿接缝**：`pnpm typecheck && pnpm test:all`；必打穿同检出双写 `BUSY`、跨端幂等重放与 `REQUEST_CONFLICT`、`stop` 预占定稿、崩溃 `recover()` 落 `unknown`（含 0 孤儿微窗口与两级 `pendingWakes`）+ 显式 `release`、8s 四阶段停稳 + `endTurnReceived` 锁存、防递归 + `instanceId` 拒收、`wait` 5 态。
 - **止损 Gate 1**：任一账本原子性、锁、占位或停稳接缝失败，不得进入 Wave 2。
 

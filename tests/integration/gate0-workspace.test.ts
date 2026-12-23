@@ -13,6 +13,7 @@ import { IpcClient, createRuntimeLayout } from '@ovsr/platform';
 import { SidecarLauncher, attachStdioTransport, createMcpServer } from '@ovsr/mcp';
 import { startSidecar } from '@ovsr/sidecar';
 import { assertNodeBundleIsolation } from '../../scripts/build.ts';
+import { createNonWorkerEnv } from '../support/test-env.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -72,7 +73,8 @@ test('Sidecar 真实 HTTP /health、单飞锁防双启动与错 instanceId HTTP 
     pluginDataDir: path.join(dir, 'data'),
   });
 
-  const handle = await startSidecar({ layout, onExisting: 'error' });
+  const env = createNonWorkerEnv();
+  const handle = await startSidecar({ layout, onExisting: 'error', env });
   try {
     assert.equal(handle.reused, false);
     assert.equal(handle.runtime.ipcMajor, IPC_MAJOR);
@@ -117,11 +119,11 @@ test('Sidecar 真实 HTTP /health、单飞锁防双启动与错 instanceId HTTP 
 
     // 单飞锁防双启动：onExisting='error' 抛 BUSY，onExisting='reuse' 复用原实例
     await assert.rejects(
-      () => startSidecar({ layout, onExisting: 'error' }),
+      () => startSidecar({ layout, onExisting: 'error', env }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY,
     );
 
-    const reused = await startSidecar({ layout, onExisting: 'reuse' });
+    const reused = await startSidecar({ layout, onExisting: 'reuse', env });
     assert.equal(reused.reused, true);
     assert.equal(reused.runtime.instanceId, handle.runtime.instanceId);
     assert.equal(reused.runtime.port, handle.runtime.port);
@@ -199,6 +201,7 @@ test('双 Worker 线程屏障并发启动（预置失效主锁与失效 .reclaim
     for (let i = 0; i < 2; i += 1) {
       const worker = new Worker(workerCode, {
         eval: true,
+        env: createNonWorkerEnv(),
         workerData: { sab, rootDir: dir, dataDir },
       });
       workers.push(worker);
@@ -330,9 +333,10 @@ test('跨 profile（next vs release）严禁复用串台，且遇 ipcMajor !== 4
   });
 
   // 1. release Sidecar 在线时，next 的 MCP 与 Sidecar 均必须以 INSTANCE_MISMATCH 拒收，严禁复用 release
-  const releaseHandle = await startSidecar({ layout: releaseLayout, onExisting: 'error' });
+  const env = createNonWorkerEnv();
+  const releaseHandle = await startSidecar({ layout: releaseLayout, onExisting: 'error', env });
   try {
-    const nextMcp = createMcpServer({ layout: nextLayout });
+    const nextMcp = createMcpServer({ layout: nextLayout, env });
     await assert.rejects(
       () => nextMcp.ensureSidecar(),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INSTANCE_MISMATCH,
@@ -342,16 +346,16 @@ test('跨 profile（next vs release）严禁复用串台，且遇 ipcMajor !== 4
       jsonrpc: '2.0',
       id: 9,
       method: 'tools/call',
-      params: { name: 'overseer_query', arguments: {} },
+      params: { name: 'overseer_query', arguments: { view: 'projects' } },
     });
-    assert.ok(callResp?.error, 'next 调用不应成功复用 release Sidecar');
-    assert.equal(
-      (callResp.error.data as { code?: string } | undefined)?.code,
-      ERROR_CODES.INSTANCE_MISMATCH,
-    );
+    const callResult = callResp?.result as
+      | { isError?: boolean; structuredContent?: { ok: false; error: { code: string } } }
+      | undefined;
+    assert.equal(callResult?.isError, true, 'next 调用不应成功复用 release Sidecar');
+    assert.equal(callResult?.structuredContent?.error.code, ERROR_CODES.STALE_CONTROL);
 
     await assert.rejects(
-      () => startSidecar({ layout: nextLayout, onExisting: 'reuse' }),
+      () => startSidecar({ layout: nextLayout, onExisting: 'reuse', env }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INSTANCE_MISMATCH,
     );
   } finally {
@@ -386,7 +390,7 @@ test('跨 profile（next vs release）严禁复用串台，且遇 ipcMajor !== 4
 
   try {
     await assert.rejects(
-      () => startSidecar({ layout: legacyLayout, onExisting: 'reuse' }),
+      () => startSidecar({ layout: legacyLayout, onExisting: 'reuse', env }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.SIDECAR_PROTOCOL,
     );
     const afterText = fs.readFileSync(legacyLayout.runtimeStatePath, 'utf8');
@@ -411,20 +415,22 @@ test('MCP entry.ts stdio JSON-RPC initialize / tools/list 与进程内单飞互�
   let spawnCount = 0;
   let runningHandle: Awaited<ReturnType<typeof startSidecar>> | null = null;
 
+  const env = createNonWorkerEnv();
   const launcher = new SidecarLauncher({
     layout,
     sidecarEntryPath: fakeEntry,
     pollIntervalMs: 25,
     startTimeoutMs: 4_000,
+    env,
     spawnSidecar: () => {
       spawnCount += 1;
-      void startSidecar({ layout, onExisting: 'reuse' }).then((h) => {
+      void startSidecar({ layout, onExisting: 'reuse', env }).then((h) => {
         runningHandle = h;
       });
     },
   });
 
-  const server = createMcpServer({ layout, launcher });
+  const server = createMcpServer({ layout, launcher, env });
   const input = new PassThrough();
   const output = new PassThrough();
   const lines: string[] = [];

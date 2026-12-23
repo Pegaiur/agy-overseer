@@ -107,6 +107,7 @@ export interface SingleDispatchRawInput {
   readonly workerId?: string;
   readonly purpose?: string;
   readonly title?: string;
+  readonly maxRuns?: number;
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
   readonly entryPaths?: readonly string[];
@@ -120,7 +121,7 @@ export interface SingleDispatchRawInput {
 export interface NormalizedSingleDispatch {
   readonly action: 'start';
   readonly template: 'single';
-  readonly maxRuns: 1;
+  readonly maxRuns: number;
   readonly maxReworks: 0;
   readonly member: CaseMemberSpec;
   readonly access: RunAccess;
@@ -180,10 +181,17 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     ...(input.workerId ? { workerId: input.workerId } : {}),
   };
 
+  const maxRuns = input.maxRuns ?? 1;
+  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > 100) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为 1–100 之间的正整数。', {
+      reason: 'invalid_max_runs',
+    });
+  }
+
   const intent = canonicalIntent({
     action: 'start',
     template: 'single',
-    maxRuns: 1,
+    maxRuns,
     maxReworks: 0,
     member,
     purpose,
@@ -200,7 +208,7 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   return {
     action: 'start',
     template: 'single',
-    maxRuns: 1,
+    maxRuns,
     maxReworks: 0,
     member,
     access,

@@ -9,11 +9,14 @@ import {
   type CaseState,
   type CaseTemplate,
   type ExitEnvelope,
+  type PendingWake,
+  type PendingWakeEntryPort,
   type PostKind,
   type RunAccess,
   type RunStatus,
   type SendState,
   type StopEvidence,
+  type StoreActivityCountsPort,
 } from '@ovsr/protocol';
 import {
   parseJsonArray,
@@ -596,4 +599,49 @@ export function listProjectsRead(db: SqliteDatabaseLike): readonly ProjectSummar
     activeCaseCount: Number(r.active_case_count),
     lastUpdatedAt: r.last_updated_at,
   }));
+}
+
+/** 扫描所有 Case 中尚未清除的 pendingWakes（供 Sidecar 启动补发 .done 信号）。 */
+export function listPendingWakesRead(db: SqliteDatabaseLike): readonly PendingWakeEntryPort[] {
+  const rows = db
+    .prepare(`SELECT id, config_json FROM cases ORDER BY updated_at ASC, id ASC`)
+    .all() as Array<{ id: string; config_json: string }>;
+
+  const entries: PendingWakeEntryPort[] = [];
+  for (const row of rows) {
+    const config = parseJsonObject(row.config_json);
+    const wakes = config['pendingWakes'];
+    if (!Array.isArray(wakes)) continue;
+    for (const raw of wakes) {
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Partial<PendingWake>;
+      if (typeof obj.key === 'string' && (obj.scope === 'run' || obj.scope === 'segment')) {
+        entries.push({ caseId: row.id, wake: obj as PendingWake });
+      }
+    }
+  }
+  return entries;
+}
+
+/** 精确 SQL COUNT(*) 聚合活跃 Run、running Case 与 waiting Case 数（无分页上限截断）。 */
+export function getActivityCountsRead(db: SqliteDatabaseLike): StoreActivityCountsPort {
+  const runRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM runs WHERE status IN ('starting', 'running', 'stopping')`,
+    )
+    .get() as { cnt?: number } | undefined;
+  const caseRow = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END) AS active_cases,
+         SUM(CASE WHEN state = 'waiting' THEN 1 ELSE 0 END) AS waiting_cases
+       FROM cases`,
+    )
+    .get() as { active_cases?: number | null; waiting_cases?: number | null } | undefined;
+
+  return {
+    activeRuns: Number(runRow?.cnt ?? 0),
+    activeCases: Number(caseRow?.active_cases ?? 0),
+    waitingCases: Number(caseRow?.waiting_cases ?? 0),
+  };
 }

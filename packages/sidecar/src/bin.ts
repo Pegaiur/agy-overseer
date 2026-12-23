@@ -31,6 +31,9 @@ const handle = await runSidecarCli(process.argv.slice(2), {
   profile: resolveDefaultProfile(),
   mode: resolveDefaultMode(),
   rootDir: resolveDefaultRootDir(),
+  onShutdown: () => {
+    process.exit(0);
+  },
 });
 
 if (handle.reused) {

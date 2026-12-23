@@ -13,3 +13,21 @@ export {
   probeDriver,
   type DriverProbeResult,
 } from './probe.ts';
+
+export {
+  FakeDriver,
+  FakeRunController,
+  createFakeDriver,
+  type FakeDriverOptions,
+  type FakeRunScript,
+} from './fake-driver.ts';
+
+export type {
+  DriverAdapter,
+  DriverCapabilities,
+  DriverRunHandle,
+  DriverRunOutcome,
+  DriverStartContext,
+  DriverStartHooks,
+  DriverStopCapability,
+} from './types.ts';

@@ -2,16 +2,26 @@
 
 import type {
   CaseState,
+  CaseTemplate,
   DoneSignalPayload,
   ExitEnvelope,
   PendingWake,
+  PostKind,
+  RunAccess,
   RunStatus,
+  SendState,
   StopEvidence,
   TerminalRunStatus,
   TurnContext,
   WorkspaceProbeResult,
 } from './domain.ts';
 import type { ParsedOvsrAction } from './settlement.ts';
+
+export type DriverStopCapability = 'process' | 'external' | 'protocol';
+
+export interface DriverCapabilitiesPort {
+  readonly stop: DriverStopCapability;
+}
 
 export interface StoreStartCasePortInput {
   readonly requestId: string;
@@ -76,18 +86,188 @@ export interface StoreRecoverPortResult {
   readonly pendingWakes: readonly PendingWake[];
 }
 
+export interface StoreReserveStopPortResult {
+  readonly replayed: boolean;
+  readonly pending: boolean;
+  readonly postId: number;
+  readonly caseId: string;
+  readonly targetRunIds: readonly string[];
+  readonly revision: number;
+  readonly receipt: Readonly<Record<string, unknown>>;
+}
+
+export interface StoreReleaseRunPortResult {
+  readonly accepted: true;
+  readonly requestId: string;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly revision: number;
+  readonly releasedAt: string;
+  readonly unresolvedRunIds: readonly string[];
+  readonly replayed: boolean;
+}
+
+export interface StoreCaseControlPortResult {
+  readonly accepted: true;
+  readonly requestId: string;
+  readonly caseId: string;
+  readonly state: CaseState;
+  readonly revision: number;
+  readonly segment: number;
+  readonly waitId: string;
+  readonly replayed: boolean;
+}
+
+export interface RunStatusSnapshotPort {
+  readonly runId: string;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly memberId: string;
+  readonly adapter: string;
+  readonly purpose: string;
+  readonly access: RunAccess;
+  readonly instanceId: string;
+  readonly status: RunStatus;
+  readonly reason: string | null;
+  readonly sendState: SendState;
+  readonly activityText: string | null;
+  readonly isUnresolvedUnknown: boolean;
+  readonly stopEvidence: StopEvidence | null;
+  readonly createdAt: string;
+  readonly startedAt: string | null;
+  readonly updatedAt: string;
+  readonly endedAt: string | null;
+  readonly releasedAt: string | null;
+}
+
+export interface CaseStatusSnapshotPort {
+  readonly caseId: string;
+  readonly template: CaseTemplate;
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly title: string;
+  readonly state: CaseState;
+  readonly reason: string | null;
+  readonly revision: number;
+  readonly segment: number;
+  readonly remainingRuns: number;
+  readonly currentV: number;
+  readonly currentQ: number;
+  readonly activeRunCount: number;
+  readonly unresolvedRunIds: readonly string[];
+  readonly exit: ExitEnvelope | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly closedAt: string | null;
+}
+
+export interface RequestSnapshotPort {
+  readonly requestId: string;
+  readonly postId: number;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly action: string | null;
+  readonly pending: boolean;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly receipt: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+}
+
+export interface WorkspaceSnapshotPort {
+  readonly id: string;
+  readonly checkoutKey: string;
+  readonly checkoutRoot: string;
+  readonly repoKey: string;
+  readonly kind: string;
+  readonly baseCommit: string | null;
+  readonly ownerCaseId: string | null;
+  readonly writerRunId: string | null;
+  readonly lifecycle: Readonly<Record<string, unknown>>;
+}
+
+export interface PostSnapshotPort {
+  readonly id: number;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly kind: PostKind;
+  readonly fromMember: string | null;
+  readonly toMembers: readonly string[] | null;
+  readonly refPostId: number | null;
+  readonly sourceRunId: string | null;
+  readonly requestId: string | null;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly receipt: Readonly<Record<string, unknown>> | null;
+  readonly createdAt: string;
+}
+
+export interface RunDetailSnapshotPort extends RunStatusSnapshotPort {
+  readonly triggerPostId: number | null;
+  readonly workspaceId: string | null;
+  readonly sessionKey: string | null;
+  readonly memoryKey: string | null;
+  readonly turnId: string | null;
+  readonly input: Readonly<Record<string, unknown>>;
+  readonly execution: Readonly<Record<string, unknown>>;
+  readonly binding: Readonly<Record<string, unknown>>;
+  readonly result: Readonly<Record<string, unknown>> | null;
+  readonly workspace: WorkspaceSnapshotPort | null;
+}
+
+export interface CaseDetailSnapshotPort extends CaseStatusSnapshotPort {
+  readonly brief: string;
+  readonly actorSubject: string | null;
+  readonly conversationId: string | null;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly members: readonly Record<string, unknown>[];
+  readonly returnHolds: readonly unknown[];
+  readonly runs: readonly RunStatusSnapshotPort[];
+  readonly posts: readonly PostSnapshotPort[];
+  readonly workspaces: readonly WorkspaceSnapshotPort[];
+}
+
+export interface KeysetPagePort<T> {
+  readonly items: readonly T[];
+  readonly nextCursor: string | null;
+}
+
+export interface ProjectSummarySnapshotPort {
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly caseCount: number;
+  readonly activeCaseCount: number;
+  readonly lastUpdatedAt: string;
+}
+
+export interface PendingWakeEntryPort {
+  readonly caseId: string;
+  readonly wake: PendingWake;
+}
+
+export interface StoreActivityCountsPort {
+  readonly activeRuns: number;
+  readonly activeCases: number;
+  readonly waitingCases: number;
+}
+
 export interface StorePort {
   startCase(input: StoreStartCasePortInput): StoreStartCasePortResult;
+  reserveKeys(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly sessionKey?: string;
+    readonly memoryKey?: string;
+  }): void;
   markBeforeSend(input: {
     readonly runId: string;
     readonly instanceId: string;
     readonly binding?: Readonly<Record<string, unknown>>;
     readonly turnId?: string;
-  }): void;
+  }): { readonly sendState: SendState };
   markStarted(input: {
     readonly runId: string;
     readonly instanceId: string;
     readonly activityText?: string;
+    readonly execution?: Readonly<Record<string, unknown>>;
   }): void;
   markStopping(input: {
     readonly runId: string;
@@ -96,25 +276,115 @@ export interface StorePort {
   }): void;
   commitRunSettlementAndAdvance(input: StoreSettlementPortInput): StoreSettlementPortResult;
   recover(input: { readonly instanceId: string }): StoreRecoverPortResult;
+  listPendingWakes(): readonly PendingWakeEntryPort[];
   clearPendingWakes(input: { readonly caseId: string; readonly wakeKeys?: readonly string[] }): void;
+  reserveStopControl(input: {
+    readonly requestId: string;
+    readonly runId?: string;
+    readonly caseId?: string;
+    readonly expectedRevision?: number;
+    readonly reason?: string;
+  }): StoreReserveStopPortResult;
+  finalizeStopControl(input: {
+    readonly postId: number;
+    readonly requestId: string;
+    readonly receipt: Readonly<Record<string, unknown>>;
+  }): Readonly<Record<string, unknown>>;
+  releaseRun(input: {
+    readonly requestId: string;
+    readonly runId: string;
+    readonly caseId?: string;
+    readonly expectedRevision?: number;
+    readonly confirmedStopped?: boolean;
+    readonly reason?: string;
+  }): StoreReleaseRunPortResult;
+  pauseCase(input: {
+    readonly requestId: string;
+    readonly caseId: string;
+    readonly expectedRevision?: number;
+    readonly reason?: string;
+  }): StoreCaseControlPortResult;
+  closeCase(input: {
+    readonly requestId: string;
+    readonly caseId: string;
+    readonly expectedRevision?: number;
+    readonly reason?: string;
+  }): StoreCaseControlPortResult;
+  queryRequest(requestId: string): RequestSnapshotPort | null;
+  queryRunStatus(runId: string): RunStatusSnapshotPort | null;
+  queryCaseStatus(caseId: string): CaseStatusSnapshotPort | null;
+  queryRunDetail(runId: string): RunDetailSnapshotPort | null;
+  queryCaseDetail(caseId: string): CaseDetailSnapshotPort | null;
+  listRuns(options?: {
+    readonly caseId?: string;
+    readonly status?: RunStatus;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }): KeysetPagePort<RunStatusSnapshotPort>;
+  listCases(options?: {
+    readonly projectId?: string;
+    readonly state?: CaseState;
+    readonly limit?: number;
+    readonly cursor?: string;
+  }): KeysetPagePort<CaseStatusSnapshotPort>;
+  listProjects(): readonly ProjectSummarySnapshotPort[];
+  getActivityCounts(): StoreActivityCountsPort;
   close(): void;
+}
+
+export interface DriverStartHooksPort {
+  onBeforeSend?(patch?: {
+    readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
+    readonly sessionKey?: string;
+    readonly memoryKey?: string;
+  }): Promise<void> | void;
+  onStarted?(patch?: {
+    readonly activityText?: string;
+    readonly execution?: Readonly<Record<string, unknown>>;
+  }): Promise<void> | void;
+  onActivity?(text: string): void;
+}
+
+export interface DriverStartContextPort extends TurnContext {
+  readonly runId: string;
+  readonly instanceId: string;
+  readonly artifactDir?: string;
+  readonly hooks?: DriverStartHooksPort;
+}
+
+export interface DriverRunOutcomePort {
+  readonly status: TerminalRunStatus;
+  readonly reason?: string;
+  readonly summary?: string;
+  readonly reportText?: string;
+  readonly ovsrAction?: ParsedOvsrAction | null;
+  readonly stopEvidence?: StopEvidence | null;
+  readonly endTurnReceived?: boolean;
+  readonly preStartBlocked?: boolean;
+  readonly bindingPatch?: Readonly<Record<string, unknown>>;
+  readonly executionPatch?: Readonly<Record<string, unknown>>;
 }
 
 export interface DriverRunHandlePort {
   readonly runId: string;
-  cancel(cause: string): Promise<StopEvidence>;
-  wait(): Promise<{
-    readonly status: TerminalRunStatus;
-    readonly reason?: string;
-    readonly summary?: string;
-    readonly ovsrAction?: ParsedOvsrAction | null;
-    readonly stopEvidence?: StopEvidence | null;
-  }>;
+  readonly capabilities: DriverCapabilitiesPort;
+  readonly endTurnReceived: boolean;
+  stop(cause: string): Promise<StopEvidence | null>;
+  wait(): Promise<DriverRunOutcomePort>;
 }
 
 export interface DriverPort {
   readonly id: string;
-  startTurn(context: TurnContext): Promise<DriverRunHandlePort>;
+  readonly capabilities: DriverCapabilitiesPort;
+  start(context: DriverStartContextPort): Promise<DriverRunHandlePort>;
+  dispose?(): Promise<void> | void;
+}
+
+export interface DriverRegistryPort {
+  getAdapter(id: string): DriverPort;
+  hasAdapter(id: string): boolean;
+  disposeAll(): Promise<void>;
 }
 
 export interface ProcessTreeStopResult {
@@ -133,12 +403,4 @@ export interface SignalsPort {
   writeDone(id: string, payload: DoneSignalPayload): Promise<string>;
   readDone(id: string): DoneSignalPayload | null;
   prune(): number;
-}
-
-export interface RunStatusSnapshotPort {
-  readonly runId: string;
-  readonly caseId: string;
-  readonly status: RunStatus;
-  readonly reason: string | null;
-  readonly releasedAt: string | null;
 }

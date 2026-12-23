@@ -1,0 +1,119 @@
+// packages/protocol/src/wait.ts — 5 态 overseer_wait 类型与 waitId 严格解析（零 node:*、零 DOM）
+
+import { ContractError, ERROR_CODES, type SuggestedAction } from './errors.ts';
+import type { ExitClass } from './domain.ts';
+
+export const WAIT_STATES = Object.freeze([
+  'pending',
+  'settled',
+  'awaiting_human',
+  'superseded',
+  'error',
+] as const);
+
+export type WaitState = (typeof WAIT_STATES)[number];
+
+export type WaitMode = 'any' | 'all';
+
+export type WaitTarget =
+  | {
+      readonly kind: 'run';
+      readonly runId: string;
+    }
+  | {
+      readonly kind: 'case';
+      readonly caseId: string;
+      readonly segment?: number;
+      readonly waitId?: string;
+    };
+
+export interface WaitCompactExit {
+  readonly class: ExitClass;
+  readonly reason: string;
+  readonly anchor?: string;
+  readonly suggestedActions?: readonly SuggestedAction[];
+}
+
+export interface WaitItem {
+  readonly ref: string;
+  readonly kind: 'run' | 'case';
+  readonly state: WaitState;
+  readonly runId?: string;
+  readonly caseId?: string;
+  readonly segment?: number;
+  readonly currentSegment?: number;
+  readonly waitId?: string;
+  readonly status?: string;
+  readonly reason?: string;
+  readonly summary?: string;
+  readonly exit?: WaitCompactExit;
+  readonly unresolvedRunIds?: readonly string[];
+  readonly errorCode?: string;
+}
+
+export interface WaitAlias {
+  readonly requestId: string;
+  readonly ref: string;
+  readonly kind: 'run' | 'case';
+}
+
+export interface WaitCounts {
+  readonly total: number;
+  readonly pending: number;
+  readonly settled: number;
+  readonly awaiting_human: number;
+  readonly superseded: number;
+  readonly error: number;
+}
+
+export interface WaitOutput {
+  readonly tool: 'overseer_wait';
+  readonly mode: WaitMode;
+  readonly timedOut: boolean;
+  readonly cancelled: false;
+  readonly items: readonly WaitItem[];
+  readonly aliases: readonly WaitAlias[];
+  readonly counts: WaitCounts;
+  readonly nextWait: {
+    readonly targets: readonly WaitTarget[];
+  } | null;
+  readonly truncated?: boolean;
+}
+
+export const MAX_WAIT_ID_LENGTH = 280 as const;
+
+export interface ParsedWaitId {
+  readonly caseId: string;
+  readonly segment: number;
+  readonly waitId: string;
+}
+
+/**
+ * 严格解析 waitId：`<caseId>.s<正安全整数>`，无前导零，总长 <= 280。
+ */
+export function parseWaitId(raw: string): ParsedWaitId | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_WAIT_ID_LENGTH) {
+    return null;
+  }
+  const match = /^([^\s.]+)\.s([1-9][0-9]*)$/.exec(raw);
+  if (!match) return null;
+  const caseId = match[1]!;
+  const segText = match[2]!;
+  const segment = Number(segText);
+  if (!Number.isSafeInteger(segment) || segment < 1 || String(segment) !== segText) {
+    return null;
+  }
+  return { caseId, segment, waitId: raw };
+}
+
+export function assertValidWaitId(raw: string): ParsedWaitId {
+  const parsed = parseWaitId(raw);
+  if (!parsed) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `非法的 waitId（必须符合 <caseId>.s<正安全整数>、无前导零且长度 <= ${MAX_WAIT_ID_LENGTH}）：${String(raw)}`,
+      { reason: 'invalid_wait_id' },
+    );
+  }
+  return parsed;
+}

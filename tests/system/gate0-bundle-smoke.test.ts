@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES, IPC_MAJOR, OVERSEER_VERSION } from '@ovsr/protocol';
 import { CANONICAL_TOOL_NAMES, HOST_ONLY_TOOL_NAMES } from '@ovsr/protocol/tools';
 import { IpcClient, readRuntimeState } from '@ovsr/platform';
+import { createNonWorkerEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -130,10 +131,11 @@ test('仓外零 node_modules 临时目录运行打包后的 run-mcp.mjs 与 run-
     }
 
     // 3. 在仓外零 node_modules 目录启动打包后的 run-mcp.mjs
+    const cleanEnv = createNonWorkerEnv();
     mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
-      { cwd: bundleRoot, stdio: ['pipe', 'pipe', 'pipe'] },
+      { cwd: bundleRoot, stdio: ['pipe', 'pipe', 'pipe'], env: cleanEnv },
     );
     const rpc = createStdioJsonRpcClient(mcpChild);
 
@@ -165,45 +167,42 @@ test('仓外零 node_modules 临时目录运行打包后的 run-mcp.mjs 与 run-
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'overseer_query', arguments: {} },
+        params: { name: 'overseer_query', arguments: { view: 'projects' } },
       });
       rpc.send({
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
-        params: { name: 'overseer_workers', arguments: {} },
+        params: { name: 'overseer_query', arguments: { view: 'list' } },
       });
 
       const [callA, callB] = (await Promise.all([
         rpc.waitResponse(3, 10_000),
         rpc.waitResponse(4, 10_000),
       ])) as Array<{
-        result: { content: Array<{ text: string }> };
+        result: {
+          structuredContent: { ok: boolean; data: { items: unknown[] } };
+          content: Array<{ text: string }>;
+        };
       }>;
 
-      const payloadA = JSON.parse(callA.result.content[0]!.text) as {
-        ok: boolean;
-        sidecar: { pid: number; instanceId: string; ipcMajor: number; profile: string };
-      };
-      const payloadB = JSON.parse(callB.result.content[0]!.text) as {
-        ok: boolean;
-        sidecar: { pid: number; instanceId: string; ipcMajor: number; profile: string };
-      };
+      assert.equal(callA.result.structuredContent.ok, true);
+      assert.equal(callB.result.structuredContent.ok, true);
+      assert.ok(Array.isArray(callA.result.structuredContent.data.items));
+      assert.ok(Array.isArray(callB.result.structuredContent.data.items));
 
-      assert.equal(payloadA.ok, true);
-      assert.equal(payloadB.ok, true);
-      assert.equal(payloadA.sidecar.ipcMajor, IPC_MAJOR);
-      assert.equal(payloadA.sidecar.profile, 'next');
-      assert.equal(payloadA.sidecar.pid, payloadB.sidecar.pid);
-      assert.equal(payloadA.sidecar.instanceId, payloadB.sidecar.instanceId);
-      sidecarPid = payloadA.sidecar.pid;
+      const stateAfterStart = readRuntimeState(path.join(pluginDataDir, 'sidecar-runtime.json'));
+      assert.ok(stateAfterStart);
+      assert.equal(stateAfterStart.ipcMajor, IPC_MAJOR);
+      assert.equal(stateAfterStart.profile, 'next');
+      sidecarPid = stateAfterStart.pid;
 
       // 5. 二次拉起 run-sidecar.mjs 指向同一数据目录：检测到健康实例后直接退出且无双启动
       const secondExit = await new Promise<number | null>((resolve, reject) => {
         const dup = spawn(
           process.execPath,
           [runSidecarPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
-          { cwd: bundleRoot, stdio: 'ignore' },
+          { cwd: bundleRoot, stdio: 'ignore', env: cleanEnv },
         );
         dup.once('error', reject);
         dup.once('exit', (code) => resolve(code));
@@ -213,7 +212,7 @@ test('仓外零 node_modules 临时目录运行打包后的 run-mcp.mjs 与 run-
       const state = readRuntimeState(path.join(pluginDataDir, 'sidecar-runtime.json'));
       assert.ok(state);
       assert.equal(state.pid, sidecarPid);
-      assert.equal(state.instanceId, payloadA.sidecar.instanceId);
+      assert.equal(state.instanceId, stateAfterStart.instanceId);
 
       // 6. 错 instanceId 请求运行中的静态包 Sidecar 被拒收
       const wrongClient = new IpcClient({
@@ -273,7 +272,7 @@ test('同目录共存 packages/sidecar/src/bin.ts 与 runtime/run-sidecar.mjs �
     const mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
-      { cwd: mixedRoot, stdio: ['pipe', 'pipe', 'pipe'] },
+      { cwd: mixedRoot, stdio: ['pipe', 'pipe', 'pipe'], env: createNonWorkerEnv() },
     );
     const rpc = createStdioJsonRpcClient(mcpChild);
 
@@ -282,19 +281,17 @@ test('同目录共存 packages/sidecar/src/bin.ts 与 runtime/run-sidecar.mjs �
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name: 'overseer_query', arguments: {} },
+        params: { name: 'overseer_query', arguments: { view: 'projects' } },
       });
       const resp = (await rpc.waitResponse(1, 10_000)) as {
-        result: { content: Array<{ text: string }> };
+        result: { structuredContent: { ok: boolean } };
       };
-      const payload = JSON.parse(resp.result.content[0]!.text) as {
-        ok: boolean;
-        sidecar: { pid: number; ipcMajor: number; profile: string };
-      };
-      assert.equal(payload.ok, true);
-      assert.equal(payload.sidecar.ipcMajor, IPC_MAJOR);
-      assert.equal(payload.sidecar.profile, 'next');
-      sidecarPid = payload.sidecar.pid;
+      assert.equal(resp.result.structuredContent.ok, true);
+      const state = readRuntimeState(path.join(pluginDataDir, 'sidecar-runtime.json'));
+      assert.ok(state);
+      assert.equal(state.ipcMajor, IPC_MAJOR);
+      assert.equal(state.profile, 'next');
+      sidecarPid = state.pid;
     } finally {
       await rpc.close();
     }
