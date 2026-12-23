@@ -1,0 +1,32 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+coverage/
+*.tgz
+*.tsbuildinfo
+
+# Local dev & runtime artifacts
+.local/
+dev-temp/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+*.pb
+*.pbtxt
+
+# Secrets & certificates
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

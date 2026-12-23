@@ -1,0 +1,72 @@
+# agy-overseer-next — 项目代理指南
+
+## 项目定位
+
+**agy-overseer-next** 是面向 **Antigravity Desktop App** 的多代理异构协作插件 `agy-overseer` 的净室 TypeScript 重写仓（对应远端 `Pegaiur/agy-overseer` 的独立空历史分支 `next`），与现役 `W:\dev\repos\agy-overseer`（`main`）完全并行演进。
+
+- **当前阶段**：建仓骨架已就绪；具体重写路线、包拆分（`packages/*`）与域 Spec 内容待 3+1 沙龙定稿后落盘。
+- **技术栈基线**：
+  - 开发 / CI：Node.js `>=22.18.0`（原生 Type Stripping 免构建直跑 `.ts` + `node:test`）、pnpm workspace、`typescript >=5.8`（`tsc --noEmit`）
+  - 最终用户发行目标：保持纯静态插件包、服务端运行期零 `node_modules`（仅依赖 `node:*`）、终端用户运行基线 Node.js `>=22.13.0`
+
+## 核心红线
+
+1. **中文注释与提交**：代码注释、文档与 Git 提交信息默认使用中文（Conventional Commits）。
+2. **并行零干扰红线**：原仓 `agy-overseer` 活跃期间，严禁从本仓覆写 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`，严禁干扰现役 Sidecar 或读写现役 `overseer-v4.sqlite`；严禁修改 `~/.codex` 或 `~/.gemini/config/config.json`。
+3. **敏感信息脱敏**：绝不读取或打印 `~/.codex/auth.json`、任何 API Key 或 `ANTIGRAVITY_CSRF_TOKEN` 原值。
+4. **纯竞态内核**：目录访问、文件读写与工具审批归宿主 Harness；OVSR 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。
+5. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
+6. **TypeScript 原生擦除纪律**：
+   - 启用 `strict`、`noEmit`、`erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`；
+   - 禁 `enum`、参数属性、运行期 `namespace` 与自定义路径别名；相对导入一律写磁盘真实 `.ts` 后缀；
+   - 浏览器 UI 代码（后续拆包或目录）须使用独立浏览器 `tsconfig`（禁隐式 `@types/node` 泄漏）。
+
+## 活体 Spec 索引
+
+> 采用 **Concliude-Lite 轻量活体 Spec**（先轻后重，不够再加）。3 列常青表**不设版本列与日期列**，避免双写漂移；本表与 `docs/specs/*.md` 由 [spec-guard.test.ts](tests/architecture/spec-guard.test.ts) 双向校验。
+> Spec 内用路径与符号锚定替代整段代码拷贝（如 `packages/core/src/case.ts#CasePlan`），重大架构决策记入所属 Spec 文末 `## 变更与决策记录`。
+
+| Spec | 覆盖范围 | 何时必读 |
+| :--- | :--- | :--- |
+| _（待 3+1 沙龙定稿重写计划后按域登记）_ | — | — |
+
+## 轻量文档准入（Tier 0 / 1 / 2）
+
+- **Tier 0 · 日常小修**（单模块 bugfix / 补测试）：**零文档仪式**，不改 Spec、不建 `plan/notes`。
+- **Tier 1 · 单波契约改动**：同提交更新对应 1 份域 Spec，并全查所有同类消费点。
+- **Tier 2 · 多波跨层改造**：创建 `docs/plan-<topic>.md` 与流式笔记 `docs/plan-<topic>-notes.md`；完工回写所属域 Spec 后 `git rm` 二者（确未清偿的活跃残债附位置锚点与偿还条件迁入对应 Spec 文末 `## 已知边界与待偿债务`，清偿即删行）。
+
+```markdown
+<!-- Tier 2 plan/notes 最小骨架（按需选用） -->
+# plan-<topic>
+- 目标与范围 / 验收标准 / 分波清单（checkbox）
+
+# plan-<topic>-notes（仅 4 段，流式追加，完工回写 Spec 后 git rm）
+## 偏离与调整
+## 债务记录（文件#符号 + 偿还条件）
+## 意外发现
+## 阻塞根因
+```
+
+## 目录结构
+
+```text
+agy-overseer-next/
+├── AGENTS.md                 # 本文件（核心红线 + 活体 Spec 索引 + 轻量准入）
+├── README.md                 # 仓库定位与命令速查
+├── package.json              # 根 pnpm workspace 配置与校验脚本
+├── pnpm-workspace.yaml       # packages/* 工作区声明
+├── tsconfig.base.json        # Node 22 原生擦除 TS 基座配置
+├── tsconfig.json             # 根类型检查配置
+├── docs/specs/               # 活体域 Spec 目录（按需生长）
+├── packages/                 # workspace 子包目录（拆包方案待 3+1 沙龙定稿）
+└── tests/architecture/       # 架构与 Spec 守卫（spec-guard.test.ts）
+```
+
+## 常用验证命令
+
+```bash
+pnpm typecheck   # tsc --noEmit 全仓类型检查
+pnpm test        # Node 22 原生运行全部 .test.ts
+pnpm test:spec   # 仅运行 Spec 索引与路径守卫
+```

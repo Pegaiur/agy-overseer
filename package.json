@@ -1,0 +1,26 @@
+{
+  "name": "agy-overseer-next",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "author": "Pegaiur",
+  "description": "Clean-room TypeScript rewrite workspace for AGY Overseer (next branch).",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Pegaiur/agy-overseer.git"
+  },
+  "type": "module",
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "test:spec": "node --test \"tests/architecture/spec-guard.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
