@@ -40,8 +40,8 @@
 
 ### 服务端与浏览器双入口
 - 动态 SQLite 账本入口：`packages/store/src/index.ts#openStore`、`packages/store/src/index.ts#STORE_SCHEMA_VERSION`
-- 驱动注册表与探活：`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/registry.ts#DriverRegistry`、`packages/drivers/src/probe.ts#probeDriver`、`packages/drivers/src/probe.ts#createDriverDoctorProbe`
-- Sidecar 双入口：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/entry.ts#runSidecarCli`、`packages/sidecar/src/bin.ts`
+- 驱动注册表、真实驱动与探活：`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/worktrees.ts#createWorktreeManager`、`packages/drivers/src/source-context.ts#prepareCaseContext`、`packages/drivers/src/probe.ts#createDriverDoctorProbe`
+- Sidecar 双入口与派发装配：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/dispatch-context.ts#dispatchSingleByWorkspaceMode`、`packages/sidecar/src/entry.ts#runSidecarCli`、`packages/sidecar/src/bin.ts`
 - MCP 双入口与单飞拉起：`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/entry.ts#attachStdioTransport`、`packages/mcp/src/sidecar-launcher.ts#SidecarLauncher`、`packages/mcp/src/bin.ts`
 - UI 双入口与样式：`packages/ui/src/index.ts#mountBoard`、`packages/ui/src/index.ts#parseBoardSnapshot`、`packages/ui/src/index.ts#createEmptyBoardSnapshot`、`packages/ui/src/boot.ts`
 
@@ -49,7 +49,7 @@
 - 静态构建与版本校验：`scripts/build.ts#buildAll`、`scripts/version.ts#checkVersionSync`、`scripts/version.ts#isValidSemver`
 - TS 三分层配置：`packages/protocol/tsconfig.json`、`packages/ui/tsconfig.json`（与仓根 `tsconfig.base.json`、`tsconfig.node.json` 配合）
 - 架构与测试卫生守卫：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`
-- 分层验证套件：`tests/unit/protocol/protocol.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/platform/platform.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`
+- 分层验证套件：`tests/unit/protocol/protocol.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/platform/platform.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/integration/gate2-sidecar-drivers.test.ts`、`tests/system/gate2-bundle-acp.test.ts`
 
 ## 核心契约表
 
@@ -118,7 +118,7 @@ flowchart LR
 | 入口源码 | 静态产物 | `metafile` 输入禁区 | 外部依赖与 AST 断言 |
 | :--- | :--- | :--- | :--- |
 | `packages/mcp/src/bin.ts` | `runtime/run-mcp.mjs` | 零 `node_modules/`；零 `packages/{store,drivers,sidecar,ui}/` | 仅 `node:*`；**严禁任何 `node:sqlite`** |
-| `packages/sidecar/src/bin.ts` | `runtime/run-sidecar.mjs` | 零 `node_modules/`；零 `packages/{mcp,ui}/` | 仅 `node:*`；**严禁静态导入或同步 `require('node:sqlite')`** |
+| `packages/sidecar/src/bin.ts` | `runtime/run-sidecar.mjs` | 零 `node_modules/`；零 `packages/{mcp,ui}/`；**必含 `agy-acp.ts`、`worktrees.ts`、`source-context.ts`** | 仅 `node:*`；**严禁静态导入或同步 `require('node:sqlite')`** |
 | `packages/ui/src/boot.ts` + `board.css` | `dist/board.html` | 零 `packages/{platform,store,drivers,sidecar,mcp}/` | `< 10 MiB`；零 `node:`、零 `innerHTML`、零 5 个主持工具令牌 |
 
 ### 5. 双 Profile 身份、IPC 错误契约与静态 `plugin/` 资产
@@ -155,6 +155,7 @@ flowchart LR
 | 仓外零 `node_modules` 启动双静包与防双启动 | `tests/system/gate0-bundle-smoke.test.ts` | 在 `os.tmpdir()` 独立目录实跑 `run-mcp.mjs` 懒启 `run-sidecar.mjs` |
 | `entry.ts` 零自启与错 `instanceId` 拒收 | `tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts` | 动态导入无副作用 + HTTP `409 INSTANCE_MISMATCH` 双向拒收 |
 | 架构守卫与离线 glob 负向自检 | `tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts` | 构造越界导入、超 800 行与命中 `tests/live/` 确认拦截 |
+| Gate 2 完整服务端静包 + 真实 `agy-acp` / `worktrees` / IPC 不重投 | `tests/integration/gate2-sidecar-drivers.test.ts`、`tests/system/gate2-bundle-acp.test.ts` | 仓外零 `node_modules` 静包经 `PATH` 包装运行可控 ACP、`worktree`/`reuse` 与写后断线/超时计数 `=1` |
 
 ## 变更决策与待偿债务
 
@@ -164,6 +165,7 @@ flowchart LR
 - **UI 浏览器绑定采用 `@modelcontextprotocol/ext-apps/app-with-deps`**：自包含浏览器端 MCP App 传输，无需额外引入 `@modelcontextprotocol/sdk`，并在 `packages/ui/tsconfig.json` 原生 `NodeNext` 下类型校验通过。
 - **无头看板 DOM 适配**：`packages/ui/src/index.ts#mountBoard` 通过最小 `BoardDocumentLike` / `BoardElementLike` 接口解耦全局 `document`，同时满足纯浏览器编译与 `tsconfig.node.json` 无头纯内存单测。
 - **Keep-Alive 复用 Socket 的写状态判定**：`packages/platform/src/ipc.ts#IpcClient` 在 `socket` 分配时检测 `req.reusedSocket` 与已建连状态，确保复用连接发生写后断连时准确归类为 `WRITE_UNCERTAIN` 而非可重试连接失败。
+- **完整服务端静态包驱动编入守门（Wave 2B）**：`scripts/build.ts#buildAll` 在 `run-sidecar.mjs` 的 `metafile` 校验中显式断言真实 `packages/drivers/src/agy-acp.ts`、`packages/drivers/src/worktrees.ts` 与 `packages/drivers/src/source-context.ts` 已编入产物，防止树摇或接线退化回纯 `fake` 骨架。
 
 ### 待偿债务（随后续波次清偿）
 - **11 文件单层发行包组装与发布归档校验**：位置 `scripts/build.ts#buildAll`（Wave 0 已落地核心 3 件静态产物与 5 份 `plugin/` 静态资产）；偿还条件：Wave 5 补齐 11 文件单层完包组装、Wave 6 落地发布归档与校验脚本后删行。

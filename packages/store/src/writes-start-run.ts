@@ -61,6 +61,26 @@ interface RunLifecycleRow {
   readonly memory_key: string | null;
 }
 
+export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
+  'deliveredReplyPostIds',
+  'deliveredSourceRunId',
+  'deliveredSourceMode',
+  'deliveredEntryPaths',
+]);
+
+/** 剥离仅允许在 prompt 实际投递确认后落账的 delivered* 元数据键（纵深防早写泄漏）。 */
+export function stripDeliveredBindingKeys(
+  patch: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (!patch) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (DELIVERED_BINDING_KEYS.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 function normalizeOptionalKey(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -154,22 +174,38 @@ function ensureWorkspaceRow(
     .get(input.workspace.checkoutKey) as WorkspaceLockRow | undefined;
 
   if (existing) {
-    if (input.workspace.gitProbeAnchor) {
-      const currentLifecycle = parseJsonObject(existing.lifecycle_json);
-      if (currentLifecycle['gitProbeAnchor'] !== input.workspace.gitProbeAnchor) {
-        const mergedLifecycle = {
-          ...currentLifecycle,
-          gitState: input.workspace.gitState,
-          gitProbeAnchor: input.workspace.gitProbeAnchor,
-        };
-        const mergedStr = JSON.stringify(mergedLifecycle);
-        db.prepare(`UPDATE workspaces SET lifecycle_json = ?, updated_at = ? WHERE id = ?`).run(
-          mergedStr,
-          now,
-          existing.id,
-        );
-        return { ...existing, lifecycle_json: mergedStr };
+    const currentLifecycle = parseJsonObject(existing.lifecycle_json);
+    const needAnchorUpdate =
+      Boolean(input.workspace.gitProbeAnchor) &&
+      currentLifecycle['gitProbeAnchor'] !== input.workspace.gitProbeAnchor;
+    // 仅补充缺失的扩展字段，严禁无关 direct 派发覆写既有工作区的 cwdRel / worktreeCwd / sourceCheckoutRoot 坐标
+    const missingExtras: Record<string, unknown> = {};
+    if (input.workspaceLifecycleExtra) {
+      for (const [k, v] of Object.entries(input.workspaceLifecycleExtra)) {
+        if (v !== undefined && currentLifecycle[k] === undefined) {
+          missingExtras[k] = v;
+        }
       }
+    }
+    const hasMissingExtra = Object.keys(missingExtras).length > 0;
+    if (needAnchorUpdate || hasMissingExtra) {
+      const mergedLifecycle = {
+        ...currentLifecycle,
+        ...missingExtras,
+        ...(needAnchorUpdate
+          ? {
+              gitState: input.workspace.gitState,
+              gitProbeAnchor: input.workspace.gitProbeAnchor,
+            }
+          : {}),
+      };
+      const mergedStr = JSON.stringify(mergedLifecycle);
+      db.prepare(`UPDATE workspaces SET lifecycle_json = ?, updated_at = ? WHERE id = ?`).run(
+        mergedStr,
+        now,
+        existing.id,
+      );
+      return { ...existing, lifecycle_json: mergedStr };
     }
     return existing;
   }
@@ -177,6 +213,7 @@ function ensureWorkspaceRow(
   const wsId = `ws-${crypto.randomUUID()}`;
   const kind: WorkspaceKind = input.workspaceKind ?? 'direct';
   const lifecycle = {
+    ...(input.workspaceLifecycleExtra ?? {}),
     gitState: input.workspace.gitState,
     ...(input.workspace.gitProbeAnchor ? { gitProbeAnchor: input.workspace.gitProbeAnchor } : {}),
   };
@@ -347,6 +384,13 @@ export function startCaseTx(
       maxRuns,
       maxReworks: 0,
       pendingWakes: [],
+      ...(input.entryPaths && input.entryPaths.length > 0
+        ? { entryPaths: [...input.entryPaths] }
+        : {}),
+      ...(input.imagePaths && input.imagePaths.length > 0
+        ? { imagePaths: [...input.imagePaths] }
+        : {}),
+      ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
     };
 
     const remainingRuns = Math.max(0, maxRuns - 1);
@@ -516,6 +560,33 @@ export function reserveKeysTx(
   });
 }
 
+/**
+ * 供 onBound 阶段写入基础会话绑定（如 geminiDir/keepSessionDir/sessionKey）：
+ * 严禁修改 send_state，严禁写入 delivered* 投递元数据。
+ */
+export function updateRunBindingTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly binding: Readonly<Record<string, unknown>>;
+    readonly now?: string;
+  },
+): void {
+  const now = input.now ?? new Date().toISOString();
+  runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    const sanitized = stripDeliveredBindingKeys(input.binding);
+    const mergedBinding = mergePatchObject(parseJsonObject(row.binding_json), sanitized);
+    db.prepare(
+      `UPDATE runs
+       SET binding_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(JSON.stringify(mergedBinding), now, row.id);
+  });
+}
+
 export function markBeforeSendTx(
   db: SqliteDatabaseLike,
   input: {
@@ -529,7 +600,8 @@ export function markBeforeSendTx(
   const now = input.now ?? new Date().toISOString();
   return runImmediateTransaction(db, () => {
     const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
-    const mergedBinding = mergePatchObject(parseJsonObject(row.binding_json), input.binding);
+    const sanitizedBinding = stripDeliveredBindingKeys(input.binding);
+    const mergedBinding = mergePatchObject(parseJsonObject(row.binding_json), sanitizedBinding);
     const hasBinding =
       Object.values(mergedBinding).some((v) => v !== null && v !== undefined && v !== '') ||
       Boolean(input.turnId);
@@ -556,6 +628,7 @@ export function markStartedTx(
     readonly instanceId: string;
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
+    readonly binding?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   },
 ): void {
@@ -565,6 +638,9 @@ export function markStartedTx(
     const nextStatus = row.status === 'stopping' ? 'stopping' : 'running';
     const nextStartedAt = row.started_at ?? now;
     const mergedExec = mergePatchObject(parseJsonObject(row.execution_json), input.execution);
+    const mergedBinding = input.binding
+      ? mergePatchObject(parseJsonObject(row.binding_json), input.binding)
+      : parseJsonObject(row.binding_json);
 
     db.prepare(
       `UPDATE runs
@@ -572,9 +648,18 @@ export function markStartedTx(
            started_at = ?,
            activity_text = COALESCE(?, activity_text),
            execution_json = ?,
+           binding_json = ?,
            updated_at = ?
        WHERE id = ?`,
-    ).run(nextStatus, nextStartedAt, input.activityText ?? null, JSON.stringify(mergedExec), now, row.id);
+    ).run(
+      nextStatus,
+      nextStartedAt,
+      input.activityText ?? null,
+      JSON.stringify(mergedExec),
+      JSON.stringify(mergedBinding),
+      now,
+      row.id,
+    );
   });
 }
 

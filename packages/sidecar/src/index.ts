@@ -23,6 +23,15 @@ export {
 } from './service.ts';
 
 export {
+  finalizeRunDeliveryArtifacts,
+  prepareSingleDispatchPromptContext,
+  resolveSourceRunFromStore,
+  type FinalizeDeliveryArtifactsResult,
+  type PreparedSinglePromptContext,
+  type WorktreeManager,
+} from './dispatch-context.ts';
+
+export {
   DEFAULT_IDLE_TIMEOUT_MS,
   MAX_IPC_BODY_BYTES,
   SIDECAR_FEATURES,

@@ -439,6 +439,16 @@ export function queryRunDetailRead(
   };
 }
 
+export function queryWorkspaceRead(
+  db: SqliteDatabaseLike,
+  workspaceId: string,
+): WorkspaceView | null {
+  const row = db
+    .prepare(`SELECT * FROM workspaces WHERE id = ?`)
+    .get(workspaceId) as Record<string, unknown> | undefined;
+  return row ? mapWorkspaceRow(row) : null;
+}
+
 export function queryCaseDetailRead(
   db: SqliteDatabaseLike,
   caseId: string,

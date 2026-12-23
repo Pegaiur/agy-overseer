@@ -1,6 +1,7 @@
 // tests/support/fake-acp-worker.ts — 可控假 ACP 子进程测试夹具（全离线 NDJSON JSON-RPC 2.0）
 
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 interface FakeAcpScenario {
@@ -27,20 +28,31 @@ interface FakeAcpScenario {
   readonly emitUsageUpdates?: readonly Record<string, unknown>[];
   readonly finalUsage?: Record<string, unknown>;
   readonly promptDelayMs?: number;
+  readonly setConfigDelayMs?: number;
+  readonly closeDelayMs?: number;
+  readonly stubbornOnClose?: boolean;
+  readonly endTurnMarkerPath?: string;
+  readonly writeFiles?: Readonly<Record<string, string>>;
   readonly logPath?: string;
 }
 
-const scenarioRaw = process.env['OVSR_FAKE_ACP_SCENARIO'];
+const scenarioFile = process.env['OVSR_FAKE_ACP_SCENARIO_FILE'];
+const scenarioRaw =
+  scenarioFile && fs.existsSync(scenarioFile)
+    ? fs.readFileSync(scenarioFile, 'utf8')
+    : process.env['OVSR_FAKE_ACP_SCENARIO'];
 const scenario: FakeAcpScenario = scenarioRaw ? (JSON.parse(scenarioRaw) as FakeAcpScenario) : {};
 
 const recorded: {
   argv: string[];
+  cwd: string;
   envSample: Record<string, string | undefined>;
   methods: string[];
   paramsByMethod: Record<string, unknown[]>;
   serverRequestResponses: unknown[];
 } = {
   argv: process.argv.slice(2),
+  cwd: process.cwd(),
   envSample: {
     AGY_OVERSEER_WORKER_ROLE: process.env['AGY_OVERSEER_WORKER_ROLE'],
     ANTIGRAVITY_CSRF_TOKEN: process.env['ANTIGRAVITY_CSRF_TOKEN'],
@@ -139,6 +151,14 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
     await new Promise((r) => setTimeout(r, scenario.promptDelayMs));
   }
 
+  if (scenario.writeFiles) {
+    for (const [relPath, content] of Object.entries(scenario.writeFiles)) {
+      const target = path.resolve(process.cwd(), relPath);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content, 'utf8');
+    }
+  }
+
   send({
     jsonrpc: '2.0',
     method: 'session/update',
@@ -186,6 +206,13 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
       ...(scenario.finalUsage ? { usage: scenario.finalUsage } : {}),
     },
   });
+  if (scenario.endTurnMarkerPath) {
+    try {
+      fs.writeFileSync(scenario.endTurnMarkerPath, 'end_turn', 'utf8');
+    } catch {
+      // 忽略标记写异常
+    }
+  }
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -310,12 +337,19 @@ rl.on('line', (line) => {
   if (method === 'session/set_config_option' && id !== undefined) {
     const cfgId = String(params['configId'] ?? '');
     const value = String(params['value'] ?? '');
-    if (scenario.failSetConfigIds?.includes(cfgId)) {
-      send({ jsonrpc: '2.0', id, error: { code: -32002, message: `cannot set ${cfgId}` } });
-      return;
+    const respond = () => {
+      if (scenario.failSetConfigIds?.includes(cfgId)) {
+        send({ jsonrpc: '2.0', id, error: { code: -32002, message: `cannot set ${cfgId}` } });
+        return;
+      }
+      const observed = scenario.setConfigObservedOverride?.[cfgId] ?? value;
+      send({ jsonrpc: '2.0', id, result: { configId: cfgId, value: observed } });
+    };
+    if (scenario.setConfigDelayMs && scenario.setConfigDelayMs > 0) {
+      setTimeout(respond, scenario.setConfigDelayMs);
+    } else {
+      respond();
     }
-    const observed = scenario.setConfigObservedOverride?.[cfgId] ?? value;
-    send({ jsonrpc: '2.0', id, result: { configId: cfgId, value: observed } });
     return;
   }
 
@@ -341,17 +375,24 @@ rl.on('line', (line) => {
   }
 
   if (method === 'session/close' && id !== undefined) {
-    if (scenario.promptMode === 'hang_stubborn') {
+    if (scenario.promptMode === 'hang_stubborn' || scenario.stubbornOnClose === true) {
       return; // 刻意不响应以触发强杀
     }
-    send({ jsonrpc: '2.0', id, result: { closed: true } });
-    setTimeout(() => process.exit(0), 10);
+    const finishClose = () => {
+      send({ jsonrpc: '2.0', id, result: { closed: true } });
+      setTimeout(() => process.exit(0), 10);
+    };
+    if (scenario.closeDelayMs && scenario.closeDelayMs > 0) {
+      setTimeout(finishClose, scenario.closeDelayMs);
+    } else {
+      finishClose();
+    }
   }
 });
 
 rl.on('close', () => {
   flushLog();
-  if (scenario.promptMode === 'hang_stubborn') {
+  if (scenario.promptMode === 'hang_stubborn' || scenario.stubbornOnClose === true) {
     // 刻意驻留以测试强杀路径（附 5s 兜底自退防测试进程泄露）
     const keepAlive = setInterval(() => {}, 1_000);
     setTimeout(() => {

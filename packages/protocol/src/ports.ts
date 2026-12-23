@@ -13,12 +13,16 @@ import type {
   StopEvidence,
   TerminalRunStatus,
   TurnContext,
+  WorkspaceKind,
   WorkspaceProbeResult,
 } from './domain.ts';
 import type {
   BeforeImageEvidence,
   DeliveredContextMetadata,
+  DriverCapabilitiesRequirement,
+  DriverProbeResult,
   DriverStopCapability,
+  EffectiveCapabilitiesResult,
   ImageAttachmentSpec,
   PeerToolApprovalRule,
   UsageSummary,
@@ -50,6 +54,13 @@ export interface StoreStartCasePortInput {
   readonly sessionKey?: string;
   readonly memoryKey?: string;
   readonly maxRuns?: number;
+  readonly workspaceKind?: WorkspaceKind;
+  readonly baseCommit?: string | null;
+  readonly workspaceLifecycleExtra?: Readonly<Record<string, unknown>>;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
 }
 
 export interface StoreStartCasePortResult {
@@ -73,6 +84,7 @@ export interface StoreSettlementPortInput {
   readonly stopEvidence?: StopEvidence | null;
   readonly ovsrAction?: ParsedOvsrAction | null;
   readonly stoppedDuringSettlement?: boolean;
+  readonly preStartBlocked?: boolean;
   readonly refundBudget?: boolean;
   readonly deliveryPayload?: Readonly<Record<string, unknown>> | null;
 }
@@ -266,6 +278,11 @@ export interface StorePort {
     readonly sessionKey?: string;
     readonly memoryKey?: string;
   }): void;
+  updateRunBinding(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly binding: Readonly<Record<string, unknown>>;
+  }): void;
   markBeforeSend(input: {
     readonly runId: string;
     readonly instanceId: string;
@@ -277,6 +294,7 @@ export interface StorePort {
     readonly instanceId: string;
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
+    readonly binding?: Readonly<Record<string, unknown>>;
   }): void;
   markStopping(input: {
     readonly runId: string;
@@ -324,6 +342,7 @@ export interface StorePort {
   queryCaseStatus(caseId: string): CaseStatusSnapshotPort | null;
   queryRunDetail(runId: string): RunDetailSnapshotPort | null;
   queryCaseDetail(caseId: string): CaseDetailSnapshotPort | null;
+  queryWorkspace(workspaceId: string): WorkspaceSnapshotPort | null;
   listRuns(options?: {
     readonly caseId?: string;
     readonly status?: RunStatus;
@@ -428,6 +447,16 @@ export interface DriverPort {
 export interface DriverRegistryPort {
   getAdapter(id: string): DriverPort;
   hasAdapter(id: string): boolean;
+  probe?(id: string): Promise<DriverProbeResult>;
+  probeAll?(): Promise<Readonly<Record<string, DriverProbeResult>>>;
+  resolveEffectiveCapabilities?(
+    id: string,
+    options?: {
+      readonly probeResult?: DriverProbeResult;
+      readonly probeMap?: Readonly<Record<string, DriverProbeResult>>;
+      readonly required?: DriverCapabilitiesRequirement;
+    },
+  ): EffectiveCapabilitiesResult;
   disposeAll(): Promise<void>;
 }
 

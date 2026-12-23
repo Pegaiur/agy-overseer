@@ -4,11 +4,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  DeliveredContextMetadata,
   DriverRunHandlePort,
   DriverRunOutcomePort,
   DriverStartContextPort,
   EphemeralTriState,
+  ImageAttachmentSpec,
   PendingWake,
+  ReviewBasis,
   RunAccess,
   RunStatusSnapshotPort,
   SignalsPort,
@@ -17,6 +20,8 @@ import type {
   StoreSettlementPortInput,
   StoreSettlementPortResult,
   TerminalRunStatus,
+  WorktreeAttachment,
+  WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { isActiveRunStatus } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
@@ -232,6 +237,8 @@ export function buildOutcomeSettlementInput(params: {
   readonly artifactPath: string | null;
   readonly artifactWriteFailed: boolean;
   readonly artifactErrorMsg: string | undefined;
+  readonly freezeResult?: WorktreeFreezeResult | null;
+  readonly reviewBasis?: ReviewBasis | null;
   readonly summary: string | undefined;
   readonly preview: string | undefined;
   readonly stoppedDuringSettlement: boolean;
@@ -246,6 +253,8 @@ export function buildOutcomeSettlementInput(params: {
     artifactPath,
     artifactWriteFailed,
     artifactErrorMsg,
+    freezeResult,
+    reviewBasis,
     summary,
     preview,
     stoppedDuringSettlement,
@@ -257,14 +266,10 @@ export function buildOutcomeSettlementInput(params: {
     outcome.reason === 'cancelled_before_send' &&
     current.sendState === 'none';
 
-  // 合并 handle.stop() 与 outcome 停稳证据：任一方未停稳证据或停止抛错均强制降 unknown 保留占位
+  // 合并 handle.stop() 与 outcome 停稳证据：任一方存在未停稳证据或停止抛错均强制降 unknown 保留占位（绝不对 cancelled_before_send 豁免）
   const mergedEvidence = mergeStopEvidence(recordedStopEvidence, outcome.stopEvidence);
-  const effectiveStopErrored = !isCancelledBeforeSend && stopErrored;
   const hasUnsettledEvidence =
-    effectiveStopErrored ||
-    (!isCancelledBeforeSend &&
-      mergedEvidence !== null &&
-      !isStopEvidenceSettled(mergedEvidence));
+    stopErrored || (mergedEvidence !== null && !isStopEvidenceSettled(mergedEvidence));
 
   let targetStatus: TerminalRunStatus = outcome.status;
   let targetReason: string | null = isPreStartBlocked
@@ -281,11 +286,35 @@ export function buildOutcomeSettlementInput(params: {
 
   const refundBudget = !hasUnsettledEvidence && (isPreStartBlocked || isCancelledBeforeSend);
 
+  // 保留驱动返回的结构化结果（usageSummary / config / toolEvents 等），但绝不将原始 reportText 落库
   const resultPayload: Record<string, unknown> = {};
+  if (outcome.result) {
+    for (const [key, value] of Object.entries(outcome.result)) {
+      if (key === 'reportText' || key === 'stopEvidence' || key === 'ovsrAction') continue;
+      if (value !== undefined) {
+        resultPayload[key] = value;
+      }
+    }
+  }
+  if (outcome.usageSummary && resultPayload['usageSummary'] === undefined) {
+    resultPayload['usageSummary'] = outcome.usageSummary;
+  }
   if (summary !== undefined) resultPayload['summary'] = summary;
   if (preview !== undefined) resultPayload['preview'] = preview;
   if (artifactPath !== null) resultPayload['artifactPath'] = artifactPath;
   if (outcome.endTurnReceived === true) resultPayload['endTurnReceived'] = true;
+  if (reviewBasis) resultPayload['reviewBasis'] = reviewBasis;
+  if (freezeResult) {
+    resultPayload['filesPath'] = freezeResult.filesPath;
+    resultPayload['diffPath'] = freezeResult.diffPath;
+    resultPayload['manifest'] = freezeResult.manifest;
+    if (freezeResult.beforeImages.length > 0) {
+      resultPayload['beforeImages'] = freezeResult.beforeImages;
+    }
+    if (freezeResult.afterImages.length > 0) {
+      resultPayload['afterImages'] = freezeResult.afterImages;
+    }
+  }
   if (artifactWriteFailed) {
     resultPayload['artifactError'] = truncateText(artifactErrorMsg, REPORT_PREVIEW_LIMIT);
   }
@@ -300,6 +329,7 @@ export function buildOutcomeSettlementInput(params: {
     stopEvidence: mergedEvidence,
     ovsrAction: artifactWriteFailed || hasUnsettledEvidence ? null : (outcome.ovsrAction ?? null),
     stoppedDuringSettlement,
+    preStartBlocked: isPreStartBlocked,
     refundBudget,
     deliveryPayload:
       isCancelledBeforeSend || isPreStartBlocked
@@ -311,6 +341,17 @@ export function buildOutcomeSettlementInput(params: {
             ...(summary !== undefined ? { summary } : {}),
             ...(preview !== undefined ? { preview } : {}),
             ...(artifactPath !== null ? { artifactPath } : {}),
+            ...(reviewBasis ? { reviewBasis } : {}),
+            ...(freezeResult
+              ? {
+                  filesPath: freezeResult.filesPath,
+                  diffPath: freezeResult.diffPath,
+                  outOfScope: freezeResult.manifest.outOfScope,
+                  ...(freezeResult.manifest.scopeGaps && freezeResult.manifest.scopeGaps.length > 0
+                    ? { scopeGaps: freezeResult.manifest.scopeGaps }
+                    : {}),
+                }
+              : {}),
           },
   };
 }
@@ -354,10 +395,7 @@ export function buildFinalStopReceipt(params: {
     const recordedEv = getRecordedStopEvidence(targetRunId) ?? latest.stopEvidence;
     const isCancelledBeforeSend =
       latest.status === 'cancelled' && latest.reason === 'cancelled_before_send';
-    const hasUnsettled =
-      !isCancelledBeforeSend &&
-      recordedEv != null &&
-      !isStopEvidenceSettled(recordedEv);
+    const hasUnsettled = recordedEv != null && !isStopEvidenceSettled(recordedEv);
     const isExternalOnly =
       !isCancelledBeforeSend &&
       (externalBlockedRuns.has(targetRunId) ||
@@ -402,18 +440,51 @@ export interface StartContextLaunchMeta {
   readonly ephemeralTriState: EphemeralTriState;
   readonly cwd: string;
   readonly cwdRel: string;
+  readonly sessionKey?: string;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
 }
 
-/** 构造驱动启动上下文及 beforeSend / started 生命周期回调。 */
+export interface PreparedPromptBundle {
+  readonly rawPrompt: string;
+  readonly caseContextEmbeddedInRawPrompt: true;
+  readonly pendingDeliveryMeta: DeliveredContextMetadata;
+  readonly entryPaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly images?: readonly ImageAttachmentSpec[];
+}
+
+/** 构造驱动启动上下文及 bound / beforeSend / started / assertCurrent 生命周期回调。 */
 export function buildDriverStartContext(params: {
   readonly req: StartContextLaunchMeta;
   readonly instanceId: string;
   readonly store: StorePort;
+  readonly runsDir?: string;
+  readonly worktree?: WorktreeAttachment;
+  readonly preparedPrompt?: PreparedPromptBundle;
   readonly enqueueRunOp: <T>(runId: string, op: () => Promise<T> | T) => Promise<T>;
   readonly assertEligible: (runId: string, caseId: string, segment: number) => void;
-  readonly emitSettlementSignals: (settled: StoreSettlementPortResult, segment: number) => Promise<void>;
 }): DriverStartContextPort {
-  const { req, instanceId, store, enqueueRunOp, assertEligible, emitSettlementSignals } = params;
+  const {
+    req,
+    instanceId,
+    store,
+    runsDir,
+    worktree,
+    preparedPrompt,
+    enqueueRunOp,
+    assertEligible,
+  } = params;
   const { runId, caseId, segment } = req;
 
   return {
@@ -428,52 +499,73 @@ export function buildDriverStartContext(params: {
     access: req.access,
     brief: req.brief,
     ephemeralTriState: req.ephemeralTriState,
-    cwd: req.cwd,
-    cwdRel: req.cwdRel,
+    cwd: worktree?.worktreeCwd ?? req.cwd,
+    cwdRel: worktree?.cwdRel ?? req.cwdRel,
+    ...(runsDir ? { runsDir } : {}),
+    ...(worktree ? { worktree } : {}),
+    ...(preparedPrompt
+      ? {
+          rawPrompt: preparedPrompt.rawPrompt,
+          caseContextEmbeddedInRawPrompt: preparedPrompt.caseContextEmbeddedInRawPrompt,
+          pendingDeliveryMeta: preparedPrompt.pendingDeliveryMeta,
+          ...(preparedPrompt.entryPaths ? { entryPaths: preparedPrompt.entryPaths } : {}),
+          ...(preparedPrompt.scope ? { scope: preparedPrompt.scope } : {}),
+          ...(preparedPrompt.imagePaths ? { imagePaths: preparedPrompt.imagePaths } : {}),
+          ...(preparedPrompt.images ? { images: preparedPrompt.images } : {}),
+        }
+      : {
+          ...(req.entryPaths ? { entryPaths: req.entryPaths } : {}),
+          ...(req.scope ? { scope: req.scope } : {}),
+          ...(req.imagePaths ? { imagePaths: req.imagePaths } : {}),
+        }),
+    ...(req.sourceRunId ? { sourceRunId: req.sourceRunId } : {}),
+    ...(req.sourceMode ? { sourceMode: req.sourceMode } : {}),
+    ...(req.resumeSessionId ? { resumeSessionId: req.resumeSessionId } : {}),
+    ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+    ...(req.sessionKey ? { sessionKey: req.sessionKey } : {}),
+    ...(req.keepSessionDir !== undefined ? { keepSessionDir: req.keepSessionDir } : {}),
+    ...(req.model ? { model: req.model } : {}),
+    ...(req.thoughtLevel ? { thoughtLevel: req.thoughtLevel } : {}),
+    ...(req.mode ? { mode: req.mode } : {}),
     hooks: {
+      assertCurrent: async () => {
+        await enqueueRunOp(runId, () => {
+          assertEligible(runId, caseId, segment);
+        });
+      },
+      onBound: async (binding) => {
+        await enqueueRunOp(runId, () => {
+          const current = store.queryRunStatus(runId);
+          if (!current || !isActiveRunStatus(current.status)) return;
+          // 仅落基础会话绑定，严禁修改 send_state 或写入 delivered* 元数据
+          store.updateRunBinding({
+            runId,
+            instanceId,
+            binding,
+          });
+        });
+      },
       onBeforeSend: async (patch) => {
-        let settledBeforeSend: StoreSettlementPortResult | null = null;
-        try {
-          await enqueueRunOp(runId, () => {
-            try {
-              assertEligible(runId, caseId, segment);
-            } catch (err) {
-              if (err instanceof CancelledBeforeSendAbort) {
-                const cur = store.queryRunStatus(runId);
-                if (cur && isActiveRunStatus(cur.status) && cur.sendState === 'none') {
-                  settledBeforeSend = store.commitRunSettlementAndAdvance({
-                    runId,
-                    instanceId,
-                    status: 'cancelled',
-                    reason: 'cancelled_before_send',
-                    refundBudget: true,
-                    result: { summary: truncateText(err.message, SUMMARY_PREVIEW_LIMIT) },
-                    deliveryPayload: null,
-                  });
-                }
-              }
-              throw err;
-            }
-            if (patch?.sessionKey || patch?.memoryKey) {
-              store.reserveKeys({
-                runId,
-                instanceId,
-                sessionKey: patch.sessionKey,
-                memoryKey: patch.memoryKey,
-              });
-            }
-            store.markBeforeSend({
+        // 严禁在 onBeforeSend 钩子内直接提交 cancelled_before_send 结算：
+        // 若驱动已拉起真实子进程（如 agy-acp），仅抛出 CancelledBeforeSendAbort 让驱动/引擎先完成 8s 停稳再按真实停稳证据结算，
+        // 避免子进程未停稳即提前放锁关案并吞弃 unknown 证据。
+        await enqueueRunOp(runId, () => {
+          assertEligible(runId, caseId, segment);
+          if (patch?.sessionKey || patch?.memoryKey) {
+            store.reserveKeys({
               runId,
               instanceId,
-              binding: patch?.binding,
-              turnId: patch?.turnId,
+              sessionKey: patch.sessionKey,
+              memoryKey: patch.memoryKey,
             });
-          });
-        } finally {
-          if (settledBeforeSend) {
-            await emitSettlementSignals(settledBeforeSend, segment);
           }
-        }
+          store.markBeforeSend({
+            runId,
+            instanceId,
+            binding: patch?.binding,
+            turnId: patch?.turnId,
+          });
+        });
       },
       onStarted: async (patch) => {
         await enqueueRunOp(runId, () => {
@@ -484,6 +576,7 @@ export function buildDriverStartContext(params: {
             instanceId,
             activityText: patch?.activityText,
             execution: patch?.execution,
+            binding: patch?.binding,
           });
         });
       },

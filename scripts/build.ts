@@ -139,11 +139,26 @@ export function assertNodeBundleIsolation(
   code: string,
   options: {
     readonly forbiddenPackages: readonly string[];
+    readonly requiredInputs?: readonly string[];
     readonly forbidAllSqlite: boolean;
     readonly forbidStaticSqlite: boolean;
   },
 ): void {
   assertMetafileInputs(label, metafile, options.forbiddenPackages, false);
+
+  if (options.requiredInputs && options.requiredInputs.length > 0) {
+    const emittedOutputs = Object.values(metafile.outputs);
+    const contributedInputs = emittedOutputs.flatMap((out) =>
+      Object.entries(out.inputs)
+        .filter(([, meta]) => meta.bytesInOutput > 0)
+        .map(([rawPath]) => normalizePosix(rawPath)),
+    );
+    for (const required of options.requiredInputs) {
+      if (!contributedInputs.some((input) => input.endsWith(required))) {
+        throw new Error(`[build:${label}] 缺少必需编入且实际产出代码的模块（bytesInOutput > 0）：${required}`);
+      }
+    }
+  }
 
   const metaExternalImports = Object.values(metafile.outputs)
     .flatMap((out) => out.imports)
@@ -300,6 +315,11 @@ export async function buildAll(options: BuildOptions = {}): Promise<BuildArtifac
   const sidecarCode = fs.readFileSync(sidecarBundlePath, 'utf8');
   assertNodeBundleIsolation('run-sidecar.mjs', sidecarResult.metafile, sidecarCode, {
     forbiddenPackages: ['mcp', 'ui'],
+    requiredInputs: [
+      'packages/drivers/src/agy-acp.ts',
+      'packages/drivers/src/worktrees.ts',
+      'packages/drivers/src/source-context.ts',
+    ],
     forbidAllSqlite: false,
     forbidStaticSqlite: true,
   });

@@ -21,6 +21,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface CommitSettlementInput extends StoreSettlementPortInput {
   readonly now?: string;
@@ -112,15 +113,16 @@ export function commitRunSettlementAndAdvanceTx(
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到所属 Case：${run.case_id}`);
     }
 
-    // 仅当 runs.send_state === 'none' 时才允许认定 cancelled_before_send；已发出/已绑定不得免除停稳校验或自动退预算/关案
+    // 仅当 runs.send_state === 'none' 时才允许认定 cancelled_before_send / preStartBlocked；
+    // 已发出/已绑定不得免除停稳校验或自动退预算/关案，且 preStartBlocked 绝不改写 send_state 或同步新派生排他键
     const requestedCancelledBeforeSend =
       input.status === 'cancelled' && input.reason === 'cancelled_before_send';
     const isCancelledBeforeSend =
       requestedCancelledBeforeSend && run.send_state === 'none';
+    const isPreStartBlocked = input.preStartBlocked === true && run.send_state === 'none';
+    // 任何非空且未停稳的 stopEvidence 均强制降 unknown 保留占位（未启动证据已由 isStopEvidenceSettled 判为 true，绝不对 cancelled_before_send 豁免）
     const hasUnsettledEvidence =
-      !isCancelledBeforeSend &&
-      input.stopEvidence != null &&
-      !isStopEvidenceSettled(input.stopEvidence);
+      input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
 
     let effectiveStatus: TerminalRunStatus = input.status;
     let effectiveReason: string | null =
@@ -132,7 +134,14 @@ export function commitRunSettlementAndAdvanceTx(
       effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
     }
 
-    const mergedBinding = mergePatchObject(parseJsonObject(run.binding_json), input.bindingPatch);
+    const effectiveBindingPatch =
+      run.send_state === 'none'
+        ? stripDeliveredBindingKeys(input.bindingPatch)
+        : input.bindingPatch;
+    const mergedBinding = mergePatchObject(
+      parseJsonObject(run.binding_json),
+      effectiveBindingPatch,
+    );
     const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
       ...(input.result ?? {}),
       ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
@@ -172,7 +181,8 @@ export function commitRunSettlementAndAdvanceTx(
       ).run(now, run.workspace_id, run.id);
     }
 
-    const shouldRefund = !isUnknown && (input.refundBudget === true || isCancelledBeforeSend);
+    const shouldRefund =
+      !isUnknown && (input.refundBudget === true || isPreStartBlocked || isCancelledBeforeSend);
     const nextRemainingRuns = shouldRefund ? caseRow.remaining_runs + 1 : caseRow.remaining_runs;
 
     let nextCurrentV = caseRow.current_v;

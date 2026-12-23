@@ -6,7 +6,6 @@ import {
   ContractError,
   ERROR_CODES,
   isLegacyCompatibleCanonicalIntent,
-  normalizeSingleDispatch,
   type CaseState,
   type DriverRegistryPort,
   type RunStatus,
@@ -15,6 +14,11 @@ import {
 } from '@ovsr/protocol';
 import { foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
 import type { CaseEngine } from './case-engine.ts';
+import {
+  dispatchSingleByWorkspaceMode,
+  parseSingleDispatchPlan,
+  type WorktreeManager,
+} from './dispatch-context.ts';
 
 export interface SidecarCallRequest {
   readonly actor?: Readonly<Record<string, unknown>>;
@@ -27,6 +31,7 @@ export interface SidecarServiceOptions {
   readonly engine: CaseEngine;
   readonly store: StorePort;
   readonly drivers: DriverRegistryPort;
+  readonly worktreeManager?: WorktreeManager;
   readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly isDraining?: () => boolean;
 }
@@ -40,12 +45,6 @@ function asOptionalString(value: unknown): string | undefined {
 function asOptionalNumber(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   return value;
-}
-
-function asOptionalStringArray(value: unknown): readonly string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const items = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
-  return items.length > 0 ? items : undefined;
 }
 
 const WORKSPACE_PATH_SELECTOR_KEYS = [
@@ -98,15 +97,11 @@ function validateWorkspaceSelectors(input: Record<string, unknown>): {
   return { explicitPath, explicitProjectId: projectIdParsed.value };
 }
 
-function deriveProjectId(repoKey: string): string {
-  const hash = crypto.createHash('sha256').update(repoKey).digest('hex').slice(0, 12);
-  return `proj-${hash}`;
-}
-
 export class SidecarService {
   readonly #engine: CaseEngine;
   readonly #store: StorePort;
   readonly #drivers: DriverRegistryPort;
+  readonly #worktreeManager?: WorktreeManager;
   readonly #probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly #isDraining?: () => boolean;
 
@@ -114,6 +109,7 @@ export class SidecarService {
     this.#engine = options.engine;
     this.#store = options.store;
     this.#drivers = options.drivers;
+    this.#worktreeManager = options.worktreeManager;
     this.#probeWorkspaceFn = options.probeWorkspaceFn ?? ((cwd) => probeWorkspace(cwd));
     this.#isDraining = options.isDraining;
   }
@@ -190,26 +186,42 @@ export class SidecarService {
     actor?: Readonly<Record<string, unknown>>,
   ): Promise<unknown> {
     const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
-    const { cwd, explicitProjectId } = await this.#resolveWorkspacePath(input, sessionRoot);
-    const plan = normalizeSingleDispatch({
-      brief: typeof input['brief'] === 'string' ? input['brief'] : '',
-      adapter: asOptionalString(input['adapter']),
-      workerId: asOptionalString(input['workerId']),
-      purpose: asOptionalString(input['purpose']),
-      title: asOptionalString(input['title']),
-      maxRuns: asOptionalNumber(input['maxRuns']),
-      ephemeral: typeof input['ephemeral'] === 'boolean' ? input['ephemeral'] : undefined,
-      entryPaths: asOptionalStringArray(input['entryPaths']),
-      imagePaths: asOptionalStringArray(input['imagePaths']),
-      sessionKey: asOptionalString(input['sessionKey']),
-      memoryKey: asOptionalString(input['memoryKey']),
-      actorSubject:
-        asOptionalString(input['actorSubject']) ?? asOptionalString(actor?.['subject']),
-      conversationId:
-        asOptionalString(input['conversationId']) ?? asOptionalString(actor?.['conversationId']),
-    });
+    const { plan, inputPayload, commonLaunchMeta } = parseSingleDispatchPlan(input, actor);
 
-    // 先于驱动可用性校验检查既有 requestId 控制帖：同意图同冻结 cwd 重放原回执，换驱动/换意图一律报 REQUEST_CONFLICT
+    const existingReuseWs =
+      plan.workspaceMode === 'reuse' && plan.workspaceId
+        ? this.#store.queryWorkspace(plan.workspaceId)
+        : null;
+
+    let cwd: string;
+    let explicitProjectId: string | undefined;
+    let hasCallerPath = false;
+    const selectors = validateWorkspaceSelectors(input);
+    if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
+      hasCallerPath = true;
+      const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
+      cwd = resolved.cwd;
+      explicitProjectId = resolved.explicitProjectId;
+    } else if (existingReuseWs) {
+      const wsCwd =
+        typeof existingReuseWs.lifecycle['worktreeCwd'] === 'string' &&
+        existingReuseWs.lifecycle['worktreeCwd'].length > 0
+          ? existingReuseWs.lifecycle['worktreeCwd']
+          : existingReuseWs.checkoutRoot;
+      cwd = realpathSafe(wsCwd);
+    } else if (plan.workspaceMode === 'reuse') {
+      throw new ContractError(
+        ERROR_CODES.NOT_FOUND,
+        `找不到待重挂的工作区：${String(plan.workspaceId)}`,
+        { reason: 'workspace_not_found', details: { workspaceId: plan.workspaceId } },
+      );
+    } else {
+      const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
+      cwd = resolved.cwd;
+      explicitProjectId = resolved.explicitProjectId;
+    }
+
+    // 先于驱动可用性与工作树建树检查既有 requestId 控制帖：同意图同冻结 cwd 重放原回执，换驱动/换意图一律报 REQUEST_CONFLICT
     const existingReq = this.#store.queryRequest(requestId);
     if (existingReq) {
       const storedIntent =
@@ -247,6 +259,14 @@ export class SidecarService {
       );
     }
 
+    if (plan.workspaceMode === 'reuse' && !existingReuseWs) {
+      throw new ContractError(
+        ERROR_CODES.NOT_FOUND,
+        `找不到待重挂的工作区：${String(plan.workspaceId)}`,
+        { reason: 'workspace_not_found', details: { workspaceId: plan.workspaceId } },
+      );
+    }
+
     if (!fs.existsSync(cwd)) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
@@ -263,37 +283,79 @@ export class SidecarService {
       );
     }
 
-    const workspace = await this.#probeWorkspaceFn(cwd);
-    // 异步探测完成后入账前纵深复核排空状态，绝不允许 draining=true 启动新 Run
-    this.#assertNotDraining();
-    const projectId = explicitProjectId ?? deriveProjectId(workspace.repoKey);
+    const hasImages = Boolean(plan.imagePaths && plan.imagePaths.length > 0);
+    const needsWorktreeCap =
+      plan.workspaceMode === 'worktree' ||
+      (plan.workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
+    const needsResumeCap = Boolean(plan.resumeSessionId || plan.sessionId);
+    const probeResult = this.#drivers.probe ? await this.#drivers.probe(plan.adapter) : undefined;
+    if (this.#drivers.resolveEffectiveCapabilities) {
+      const required = {
+        ...(hasImages ? { supportsImages: true } : {}),
+        ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
+        ...(needsResumeCap ? { resumeSession: true } : {}),
+      };
+      const eff = this.#drivers.resolveEffectiveCapabilities(plan.adapter, {
+        ...(probeResult ? { probeResult } : {}),
+        ...(Object.keys(required).length > 0 ? { required } : {}),
+      });
+      if (!eff.ok) {
+        if (eff.reason === 'driver_unavailable') {
+          throw new ContractError(
+            ERROR_CODES.DRIVER_UNAVAILABLE,
+            `驱动 ${plan.adapter} 实时探测不可用：${probeResult?.reason ?? eff.unsatisfied.join(', ')}`,
+            {
+              reason: probeResult?.reason ?? 'driver_unavailable',
+              details: {
+                adapter: plan.adapter,
+                unsatisfied: eff.unsatisfied,
+                warnings: eff.warnings,
+                ...(eff.candidates ? { candidates: eff.candidates } : {}),
+              },
+            },
+          );
+        }
+        throw new ContractError(
+          ERROR_CODES.UNSUPPORTED,
+          `驱动 ${plan.adapter} 不满足派发能力要求：${eff.unsatisfied.join(', ')}`,
+          {
+            reason: eff.reason ?? 'capability_unsupported',
+            details: {
+              adapter: plan.adapter,
+              unsatisfied: eff.unsatisfied,
+              warnings: eff.warnings,
+              ...(eff.candidates ? { candidates: eff.candidates } : {}),
+            },
+          },
+        );
+      }
+    } else if (probeResult && !probeResult.available) {
+      throw new ContractError(
+        ERROR_CODES.DRIVER_UNAVAILABLE,
+        `驱动 ${plan.adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
+        {
+          reason: probeResult.reason ?? 'driver_unavailable',
+          details: { adapter: plan.adapter, warnings: probeResult.warnings },
+        },
+      );
+    }
 
-    return this.#engine.startSingleCase(
-      {
-        requestId,
-        instanceId: this.#engine.instanceId,
-        projectId,
-        projectRoot: workspace.checkoutRoot,
-        frozenCwd: foldPathKey(cwd),
-        workspace,
-        title: plan.title,
-        brief: plan.brief,
-        adapter: plan.adapter,
-        purpose: plan.purpose,
-        access: plan.access,
-        canonicalIntent: plan.canonicalIntent,
-        actorSubject: plan.actorSubject,
-        conversationId: plan.conversationId,
-        sessionKey: plan.sessionKey,
-        memoryKey: plan.memoryKey,
-        maxRuns: plan.maxRuns,
-      },
-      {
-        ephemeralTriState: plan.ephemeralTriState,
-        cwd: workspace.cwd,
-        cwdRel: workspace.cwdRel,
-      },
-    );
+    return await dispatchSingleByWorkspaceMode({
+      requestId,
+      cwd,
+      hasCallerPath,
+      explicitProjectId,
+      plan,
+      inputPayload,
+      commonLaunchMeta,
+      instanceId: this.#engine.instanceId,
+      store: this.#store,
+      worktreeManager: this.#worktreeManager,
+      probeWorkspaceFn: this.#probeWorkspaceFn,
+      assertNotDraining: () => this.#assertNotDraining(),
+      startSingleCase: (storeInput, launchMeta) =>
+        this.#engine.startSingleCase(storeInput, launchMeta),
+    });
   }
 
   async #handleCase(

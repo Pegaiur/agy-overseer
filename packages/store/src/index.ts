@@ -28,6 +28,7 @@ import {
   markStoppingTx,
   reserveKeysTx,
   startCaseTx,
+  updateRunBindingTx,
   type StartCaseInput,
 } from './writes-start-run.ts';
 import {
@@ -63,6 +64,7 @@ import {
   queryRequestRead,
   queryRunDetailRead,
   queryRunStatusRead,
+  queryWorkspaceRead,
   type CaseDetailView,
   type CaseStatusView,
   type KeysetPage,
@@ -113,6 +115,12 @@ export interface StoreHandle extends StorePort {
     readonly memoryKey?: string;
     readonly now?: string;
   }): void;
+  updateRunBinding(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly binding: Readonly<Record<string, unknown>>;
+    readonly now?: string;
+  }): void;
   markBeforeSend(input: {
     readonly runId: string;
     readonly instanceId: string;
@@ -125,6 +133,7 @@ export interface StoreHandle extends StorePort {
     readonly instanceId: string;
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
+    readonly binding?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   }): void;
   markStopping(input: {
@@ -151,6 +160,7 @@ export interface StoreHandle extends StorePort {
   queryCaseStatus(caseId: string): CaseStatusView | null;
   queryRunDetail(runId: string): RunDetailView | null;
   queryCaseDetail(caseId: string): CaseDetailView | null;
+  queryWorkspace(workspaceId: string): WorkspaceView | null;
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
   listProjects(): readonly ProjectSummaryView[];
@@ -204,6 +214,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     reserveKeys(input) {
       reserveKeysTx(db, input);
     },
+    updateRunBinding(input) {
+      updateRunBindingTx(db, input);
+    },
     markBeforeSend(input) {
       return markBeforeSendTx(db, input);
     },
@@ -254,6 +267,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     queryCaseDetail(caseId: string): CaseDetailView | null {
       return queryCaseDetailRead(db, caseId);
+    },
+    queryWorkspace(workspaceId: string): WorkspaceView | null {
+      return queryWorkspaceRead(db, workspaceId);
     },
     listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView> {
       return listRunsRead(db, options);

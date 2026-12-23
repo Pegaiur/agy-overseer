@@ -22,11 +22,18 @@ import {
 import { openStore, type StoreHandle } from '@ovsr/store';
 import {
   DriverRegistry,
+  createAgyAcpDriver,
   createDefaultDriverRegistry,
   createFakeDriver,
+  createWorktreeManager,
   type FakeRunScript,
+  type SourceRunRecordLike,
 } from '@ovsr/drivers';
 import { CaseEngine } from './case-engine.ts';
+import {
+  resolveSourceRunFromStore,
+  type WorktreeManager,
+} from './dispatch-context.ts';
 import { SHUTDOWN_SIGNAL_WAIT_MS } from './engine-helpers.ts';
 import {
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -56,6 +63,7 @@ export interface StartSidecarOptions {
   readonly idleTimeoutMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly driverRegistry?: DriverRegistry;
+  readonly worktreeManager?: WorktreeManager;
   readonly signals?: SignalsPort;
   readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly onShutdown?: () => void;
@@ -71,10 +79,24 @@ export interface SidecarServerHandle {
   close(): Promise<void>;
 }
 
-function buildDefaultDriverRegistryForSidecar(
-  env: Readonly<Record<string, string | undefined>>,
-): DriverRegistry {
+function buildDefaultDriverRegistryForSidecar(params: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly baseTempDir: string;
+  readonly resolveSourceRun: (sourceRunId: string) => SourceRunRecordLike | null;
+}): DriverRegistry {
+  const { env, baseTempDir, resolveSourceRun } = params;
   const registry = createDefaultDriverRegistry();
+
+  // 注册首个真实驱动 agy-acp（生产路径零测试后门，走 PATH 解析 agy / agy.cmd）
+  registry.registerAdapter(
+    createAgyAcpDriver({
+      baseTempDir,
+      resolveSourceRun,
+      baseEnv: env,
+    }),
+  );
+
+  // 保留 fake 驱动供既有 Wave 0 / Wave 1 单测与集成测试使用
   const fakeMode = env['OVSR_FAKE_DRIVER_MODE']?.trim();
   const delayRaw = env['OVSR_FAKE_DRIVER_DELAY_MS']?.trim();
   const delayMs = delayRaw ? Number(delayRaw) : 0;
@@ -150,14 +172,28 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
 
   const { mutex } = lockResult;
   const startedAt = new Date().toISOString();
-  const registry = options.driverRegistry ?? buildDefaultDriverRegistryForSidecar(env);
-  const driverIds = registry.list().map((driver) => driver.id);
   const signals = options.signals ?? createSignalsStore(layout.signalsDir);
+  const worktreeManager =
+    options.worktreeManager ??
+    createWorktreeManager({
+      baseTempDir: layout.worktreesDir,
+      runsDir: layout.runsDir,
+    });
 
   let store: StoreHandle | null = null;
   let httpHandle: SidecarHttpServerHandle | null = null;
   let engine: CaseEngine | null = null;
   let closePromise: Promise<void> | null = null;
+
+  const registry =
+    options.driverRegistry ??
+    buildDefaultDriverRegistryForSidecar({
+      env,
+      baseTempDir: layout.worktreesDir,
+      resolveSourceRun: (sourceRunId) =>
+        store ? resolveSourceRunFromStore(store, layout.runsDir, sourceRunId) : null,
+    });
+  const driverIds = registry.list().map((driver) => driver.id);
 
   const performOrderedShutdown = async (): Promise<void> => {
     if (closePromise) return closePromise;
@@ -211,6 +247,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       drivers: registry,
       signals,
       runsDir: layout.runsDir,
+      worktreeManager,
     });
 
     // 启动先执行 recover({ instanceId }) 再对外发布 HTTP IPC
@@ -220,6 +257,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       engine,
       store,
       drivers: registry,
+      worktreeManager,
       probeWorkspaceFn: options.probeWorkspaceFn,
       isDraining: () => httpHandle?.isDraining() === true,
     });

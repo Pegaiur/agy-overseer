@@ -101,6 +101,14 @@ export function canonicalIntent(input: Readonly<Record<string, unknown>>): strin
   return JSON.stringify(canonicalizeValue(normalized));
 }
 
+export type WorkspaceDispatchMode = 'direct' | 'worktree' | 'reuse';
+
+export interface WorkspaceDispatchOption {
+  readonly mode: WorkspaceDispatchMode;
+  readonly workspaceId?: string;
+  readonly scope?: readonly string[];
+}
+
 export interface SingleDispatchRawInput {
   readonly brief: string;
   readonly adapter?: string;
@@ -112,6 +120,17 @@ export interface SingleDispatchRawInput {
   readonly ephemeralTriState?: EphemeralTriState;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly isolation?: 'direct' | 'worktree';
+  readonly workspace?: WorkspaceDispatchOption;
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
   readonly actorSubject?: string;
@@ -132,11 +151,188 @@ export interface NormalizedSingleDispatch {
   readonly ephemeralTriState: EphemeralTriState;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly workspaceMode: WorkspaceDispatchMode;
+  readonly workspaceId?: string;
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
   readonly actorSubject?: string;
   readonly conversationId?: string;
   readonly canonicalIntent: string;
+}
+
+const MAX_ENTRY_PATHS = 16;
+const MAX_ENTRY_PATH_LENGTH = 512;
+const MAX_IMAGE_PATHS = 4;
+const MAX_SCOPE_ITEMS = 32;
+
+export function normalizeValidatedEntryPaths(
+  raw: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'entryPaths 必须为字符串数组。', {
+      reason: 'invalid_entry_paths',
+    });
+  }
+  if (raw.length > MAX_ENTRY_PATHS) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `entryPaths 最多允许 ${MAX_ENTRY_PATHS} 项，当前为 ${raw.length} 项。`,
+      { reason: 'invalid_entry_paths' },
+    );
+  }
+  if (raw.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'entryPaths 每项必须为字符串。', {
+        reason: 'invalid_entry_paths',
+      });
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_ENTRY_PATH_LENGTH) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `entryPaths 条目长度必须在 1–${MAX_ENTRY_PATH_LENGTH} 字符内。`,
+        { reason: 'invalid_entry_paths' },
+      );
+    }
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `entryPaths 含非法控制字符：${item}`, {
+        reason: 'invalid_entry_paths',
+      });
+    }
+    const norm = trimmed.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (norm.length === 0 || norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `entryPaths 必须为相对路径：${item}`, {
+        reason: 'invalid_entry_paths',
+      });
+    }
+    const segs = norm.split('/');
+    if (segs.some((s) => s === '..' || s === '.' || s.length === 0)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `entryPaths 含非法路径段：${item}`, {
+        reason: 'invalid_entry_paths',
+      });
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+export function normalizeValidatedImagePaths(
+  raw: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'imagePaths 必须为字符串数组。', {
+      reason: 'invalid_image_paths',
+    });
+  }
+  if (raw.length > MAX_IMAGE_PATHS) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `imagePaths 最多允许 ${MAX_IMAGE_PATHS} 项，当前为 ${raw.length} 项。`,
+      { reason: 'invalid_image_paths' },
+    );
+  }
+  if (raw.length === 0) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'imagePaths 每项必须为非空字符串。', {
+        reason: 'invalid_image_paths',
+      });
+    }
+    out.push(item.trim());
+  }
+  return out;
+}
+
+export function normalizeValidatedScope(
+  raw: readonly string[] | undefined,
+  fieldName = 'scope',
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_SCOPE_ITEMS) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `${fieldName} 必须包含 1–${MAX_SCOPE_ITEMS} 个非空路径项。`,
+      { reason: 'invalid_scope' },
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `${fieldName} 每项必须为字符串。`, {
+        reason: 'invalid_scope',
+      });
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_ENTRY_PATH_LENGTH) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `${fieldName} 条目长度必须在 1–${MAX_ENTRY_PATH_LENGTH} 字符内。`,
+        { reason: 'invalid_scope' },
+      );
+    }
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `${fieldName} 含非法控制字符：${item}`, {
+        reason: 'invalid_scope',
+      });
+    }
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `${fieldName} 必须为相对路径：${item}`, {
+        reason: 'invalid_scope',
+      });
+    }
+    const norm = trimmed.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (norm.length === 0 || norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `${fieldName} 必须为相对路径：${item}`, {
+        reason: 'invalid_scope',
+      });
+    }
+    if (norm !== '.') {
+      const segs = norm.split('/');
+      if (segs.some((s) => s === '..' || s === '.' || s.length === 0)) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, `${fieldName} 含非法路径段：${item}`, {
+          reason: 'invalid_scope',
+        });
+      }
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function normalizeTrimmedOptional(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /**
@@ -171,6 +367,89 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     ephemeralTriState: input.ephemeralTriState,
   });
 
+  const entryPaths = normalizeValidatedEntryPaths(input.entryPaths);
+  const imagePaths = normalizeValidatedImagePaths(input.imagePaths);
+  const topScope = normalizeValidatedScope(input.scope, 'scope');
+  const wsScope = normalizeValidatedScope(input.workspace?.scope, 'workspace.scope');
+  if (topScope && wsScope && !sameStringArray(topScope, wsScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'scope 与 workspace.scope 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_scope' },
+    );
+  }
+  const scope = wsScope ?? topScope;
+
+  const sourceRunId = normalizeTrimmedOptional(input.sourceRunId);
+  const sourceMode = input.sourceMode;
+  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 sourceMode：${String(sourceMode)}（仅支持 default / changes）。`,
+      { reason: 'invalid_source_mode' },
+    );
+  }
+  if (sourceMode === 'changes' && !sourceRunId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      "sourceMode='changes' 必须配对提供非空 sourceRunId。",
+      { reason: 'source_run_id_required' },
+    );
+  }
+
+  if (
+    input.isolation !== undefined &&
+    input.isolation !== 'direct' &&
+    input.isolation !== 'worktree'
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 isolation：${String(input.isolation)}（仅支持 direct / worktree）。`,
+      { reason: 'invalid_isolation' },
+    );
+  }
+  if (input.workspace !== undefined) {
+    const wsMode = input.workspace.mode;
+    if (wsMode !== 'direct' && wsMode !== 'worktree' && wsMode !== 'reuse') {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `无效的 workspace.mode：${String(wsMode)}（仅支持 direct / worktree / reuse）。`,
+        { reason: 'invalid_workspace_mode' },
+      );
+    }
+    if (input.isolation !== undefined && input.isolation !== wsMode) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `isolation=${input.isolation} 与 workspace.mode=${wsMode} 冲突。`,
+        { reason: 'conflicting_workspace_mode' },
+      );
+    }
+  }
+
+  const workspaceMode: WorkspaceDispatchMode = input.workspace?.mode ?? input.isolation ?? 'direct';
+  if (workspaceMode === 'worktree' && access !== 'write') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",
+      { reason: 'worktree_requires_write_access' },
+    );
+  }
+  const workspaceId = normalizeTrimmedOptional(input.workspace?.workspaceId);
+  if (workspaceMode === 'reuse' && !workspaceId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      "workspace.mode='reuse' 必须提供非空 workspace.workspaceId。",
+      { reason: 'workspace_id_required' },
+    );
+  }
+
+  const resumeSessionId = normalizeTrimmedOptional(input.resumeSessionId);
+  const sessionId = normalizeTrimmedOptional(input.sessionId);
+  const keepSessionDir = typeof input.keepSessionDir === 'boolean' ? input.keepSessionDir : undefined;
+  const model = normalizeTrimmedOptional(input.model);
+  const thoughtLevel = normalizeTrimmedOptional(input.thoughtLevel);
+  const mode = normalizeTrimmedOptional(input.mode);
+
   const member: CaseMemberSpec = {
     id: 'm1',
     role: 'worker',
@@ -199,8 +478,19 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     adapter,
     brief,
     ephemeralTriState,
-    entryPaths: input.entryPaths,
-    imagePaths: input.imagePaths,
+    entryPaths,
+    imagePaths,
+    ...(scope ? { scope } : {}),
+    ...(sourceRunId ? { sourceRunId } : {}),
+    ...(sourceMode ? { sourceMode } : {}),
+    ...(workspaceMode !== 'direct' ? { workspaceMode } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
+    ...(model ? { model } : {}),
+    ...(thoughtLevel ? { thoughtLevel } : {}),
+    ...(mode ? { mode } : {}),
     sessionKey: input.sessionKey,
     memoryKey: input.memoryKey,
   });
@@ -217,8 +507,19 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     brief,
     title,
     ephemeralTriState,
-    ...(input.entryPaths ? { entryPaths: [...input.entryPaths] } : {}),
-    ...(input.imagePaths ? { imagePaths: [...input.imagePaths] } : {}),
+    ...(entryPaths ? { entryPaths } : {}),
+    ...(imagePaths ? { imagePaths } : {}),
+    ...(scope ? { scope } : {}),
+    ...(sourceRunId ? { sourceRunId } : {}),
+    ...(sourceMode ? { sourceMode } : {}),
+    workspaceMode,
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
+    ...(model ? { model } : {}),
+    ...(thoughtLevel ? { thoughtLevel } : {}),
+    ...(mode ? { mode } : {}),
     ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
     ...(input.memoryKey ? { memoryKey: input.memoryKey } : {}),
     ...(input.actorSubject ? { actorSubject: input.actorSubject } : {}),

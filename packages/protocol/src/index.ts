@@ -85,9 +85,14 @@ export {
 export {
   canonicalIntent,
   normalizeSingleDispatch,
+  normalizeValidatedEntryPaths,
+  normalizeValidatedImagePaths,
+  normalizeValidatedScope,
   resolveEphemeralTriState,
   type NormalizedSingleDispatch,
   type SingleDispatchRawInput,
+  type WorkspaceDispatchMode,
+  type WorkspaceDispatchOption,
 } from './intent.ts';
 
 export {

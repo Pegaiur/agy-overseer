@@ -214,10 +214,10 @@ flowchart TD
 - **止损 Gate 1**：任一账本原子性、锁、占位或停稳接缝失败，不得进入 Wave 2。
 
 #### Wave 2 — 切片 #2 首个真实驱动 `agy-acp`、`worktrees` 与完整服务端静包
-- [ ] 在 `@ovsr/drivers` 落地 `driver-registry`、公共 ACP 传输/会话/生命周期与首个真实驱动 `agy-acp`
-- [ ] 落地 `worktrees`（原树重挂 + `scope` 裁剪）与唯一生产/测试共享 `source-context`（贯通 `entryPaths` 与 `imagePaths`）
-- [ ] 补全完整服务端静态包构建与 `metafile` / AST 校验
-- [ ] 随波首落 `docs/specs/drivers.md` 并更新 `docs/specs/runtime-packaging.md`
+- [x] 在 `@ovsr/drivers` 落地 `driver-registry`、公共 ACP 传输/会话/生命周期与首个真实驱动 `agy-acp`
+- [x] 落地 `worktrees`（原树重挂 + `scope` 裁剪）与唯一生产/测试共享 `source-context`（贯通 `entryPaths` 与 `imagePaths`）
+- [x] 补全完整服务端静态包构建与 `metafile` / AST 校验
+- [x] 随波首落 `docs/specs/drivers.md` 并更新 `docs/specs/runtime-packaging.md`
 - **验收与必打穿接缝**：`pnpm typecheck && pnpm build && pnpm test:all`；必打穿可控 ACP 子进程与静态包单发全链路、`entryPaths` 进提示与 `imagePaths` 进图片块、`preStartBlocked` 退预算不降级 `session/new`、**真实 IPC 写请求发后断线/超时严禁自动重投**、8s 停稳与 `worktrees` `scope` 裁剪。
 - **止损 Gate 2**：若出现隐式重投、路径未贯通或静态包泄漏，不得进入 Wave 3。
 

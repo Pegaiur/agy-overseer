@@ -242,8 +242,17 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
   }
 
   function hasExplicitWorkspace(input: Record<string, unknown>): boolean {
+    const ws = input['workspace'];
+    const hasReuseWorkspaceId =
+      ws !== null &&
+      typeof ws === 'object' &&
+      !Array.isArray(ws) &&
+      (ws as Record<string, unknown>)['mode'] === 'reuse' &&
+      typeof (ws as Record<string, unknown>)['workspaceId'] === 'string' &&
+      String((ws as Record<string, unknown>)['workspaceId']).trim().length > 0;
     return Boolean(
-      (typeof input['projectPath'] === 'string' && input['projectPath'].trim().length > 0) ||
+      hasReuseWorkspaceId ||
+        (typeof input['projectPath'] === 'string' && input['projectPath'].trim().length > 0) ||
         (typeof input['cwd'] === 'string' && input['cwd'].trim().length > 0) ||
         (typeof input['projectId'] === 'string' && input['projectId'].trim().length > 0),
     );

@@ -701,7 +701,10 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       }
     } catch (err) {
       markSpawnPhase('aborted_before_spawn');
-      if (err instanceof AcpSessionError && PRE_START_BLOCKED_REASONS.has(err.reason)) {
+      if (err instanceof Error && err.name === 'CancelledBeforeSendAbort') {
+        // 发送前收到停止/取消中止：若尚未锁存停止首因则按取消收口，交由 finally 完整执行 8s 进程停稳与证据仲裁
+        latchStopCause('cancelled');
+      } else if (err instanceof AcpSessionError && PRE_START_BLOCKED_REASONS.has(err.reason)) {
         // 若停止首因已锁存（如并发 stop 导致 transport 关闭），严禁覆盖首因误报 resume_failed
         if (!firstStopCause) {
           blockedReason = err.reason;

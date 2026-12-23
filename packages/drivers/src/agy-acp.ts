@@ -363,10 +363,28 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         }
       }
 
-      // 未传 worktree 但有显式来源时：优先 probeWorkspace 获取真实 Git checkoutRoot/checkoutKey；
-      // 仅在非 Git 目录且提供合法非 '.' cwdRel 时再基于 realpathSafe 向上推导
-      let targetCheckoutRoot = context.worktree?.checkoutRoot ?? realpathSafe(workspaceDir);
-      let targetCheckoutKey = context.worktree?.checkoutKey;
+      // 存在 worktree 且携带宿主 sourceCheckoutRoot 时，按宿主物理检出身份做同检出校验（贯通 worktree <-> direct 与 worktree <-> worktree）
+      let targetCheckoutRoot: string;
+      let targetCheckoutKey: string | undefined;
+      if (context.worktree) {
+        const rawOrigin =
+          typeof context.worktree.sourceCheckoutRoot === 'string' &&
+          context.worktree.sourceCheckoutRoot.trim().length > 0
+            ? realpathSafe(context.worktree.sourceCheckoutRoot)
+            : undefined;
+        if (rawOrigin) {
+          targetCheckoutRoot = rawOrigin;
+          targetCheckoutKey = context.worktree.checkoutKey.startsWith('git:')
+            ? `git:${foldPathKey(rawOrigin, platform)}`
+            : context.worktree.checkoutKey;
+        } else {
+          targetCheckoutRoot = context.worktree.checkoutRoot;
+          targetCheckoutKey = context.worktree.checkoutKey;
+        }
+      } else {
+        targetCheckoutRoot = realpathSafe(workspaceDir);
+        targetCheckoutKey = undefined;
+      }
       if (!context.worktree && requestedSourceRunId) {
         let probed: Awaited<ReturnType<typeof probeWorkspace>> | null = null;
         try {
@@ -467,17 +485,36 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       });
 
       if (isResuming && isPersistent) {
-        if (!fs.existsSync(geminiDir) || !fs.statSync(geminiDir).isDirectory()) {
+        let dirExists = false;
+        try {
+          dirExists = fs.existsSync(geminiDir) && fs.statSync(geminiDir).isDirectory();
+        } catch {
+          dirExists = false;
+        }
+        if (!dirExists) {
           return createImmediateBlockedHandle(context.runId, {
             status: 'blocked',
             reason: 'resume_failed',
-            message: `续聊持久目录不存在：${geminiDir}`,
+            message: `续聊持久目录不存在或不可访问：${geminiDir}`,
             preStartBlocked: true,
             stopEvidence: createUnstartedStopEvidence(),
           });
         }
       } else {
-        fs.mkdirSync(geminiDir, { recursive: true });
+        try {
+          fs.mkdirSync(geminiDir, { recursive: true });
+          if (!fs.statSync(geminiDir).isDirectory()) {
+            throw new Error(`目标路径不是目录：${geminiDir}`);
+          }
+        } catch (err) {
+          return createImmediateBlockedHandle(context.runId, {
+            status: 'blocked',
+            reason: isResuming ? 'resume_failed' : 'session_dir_prepare_failed',
+            message: `AGY 会话目录准备失败（${geminiDir}）：${err instanceof Error ? err.message : String(err)}`,
+            preStartBlocked: true,
+            stopEvidence: createUnstartedStopEvidence(),
+          });
+        }
       }
 
       // 3. 准备待投递元数据候选与图片/用量状态

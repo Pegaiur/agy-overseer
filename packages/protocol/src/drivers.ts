@@ -160,6 +160,7 @@ export interface WorktreeAttachment {
   readonly checkoutRoot: string;
   readonly checkoutKey: string;
   readonly repoKey: string;
+  readonly sourceCheckoutRoot?: string;
   readonly scope: readonly string[];
   readonly dirtyScopedFiles: readonly string[];
   readonly baseline: { readonly commitRef: string | null };

@@ -4,6 +4,9 @@ import {
   ContractError,
   ERROR_CODES,
   buildMcpErrorResultBranch,
+  normalizeValidatedEntryPaths,
+  normalizeValidatedImagePaths,
+  normalizeValidatedScope,
   type ErrorCode,
   type McpErrorResultBranch,
 } from '@ovsr/protocol';
@@ -219,6 +222,102 @@ export function assertOptionalStringArray(
   return out;
 }
 
+const WORKSPACE_OPTION_KEYS = new Set(['mode', 'workspaceId', 'scope']);
+
+function wrapProtocolValidation<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof ContractError) {
+      throw new InvalidParamsError(err.message, {
+        code: err.code,
+        ...(err.reason ? { reason: err.reason } : {}),
+      });
+    }
+    throw err;
+  }
+}
+
+function assertValidatedEntryPaths(value: unknown): void {
+  const arr = assertOptionalStringArray(value, 'entryPaths');
+  if (arr === undefined) return;
+  wrapProtocolValidation(() => normalizeValidatedEntryPaths(arr));
+}
+
+function assertValidatedImagePaths(value: unknown): void {
+  const arr = assertOptionalStringArray(value, 'imagePaths');
+  if (arr === undefined) return;
+  wrapProtocolValidation(() => normalizeValidatedImagePaths(arr));
+}
+
+function assertValidatedScope(value: unknown, fieldName = 'scope'): readonly string[] | undefined {
+  const arr = assertOptionalStringArray(value, fieldName);
+  if (arr === undefined) return undefined;
+  return wrapProtocolValidation(() => normalizeValidatedScope(arr, fieldName));
+}
+
+function assertValidatedDispatchExtras(obj: Record<string, unknown>): void {
+  assertValidatedEntryPaths(obj['entryPaths']);
+  assertValidatedImagePaths(obj['imagePaths']);
+  const topScope = assertValidatedScope(obj['scope'], 'scope');
+  const sourceRunId = assertOptionalString(obj['sourceRunId'], 'sourceRunId');
+  const sourceMode = assertOptionalString(obj['sourceMode'], 'sourceMode');
+  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
+    throw new InvalidParamsError(`字段 sourceMode 仅允许 default 或 changes。`);
+  }
+  if (sourceMode === 'changes' && !sourceRunId) {
+    throw new InvalidParamsError("sourceMode='changes' 必须配对提供 sourceRunId。");
+  }
+
+  const isolation = assertOptionalString(obj['isolation'], 'isolation');
+  if (isolation !== undefined && isolation !== 'direct' && isolation !== 'worktree') {
+    throw new InvalidParamsError('字段 isolation 仅允许 direct 或 worktree。');
+  }
+
+  let effectiveWorkspaceMode: string = isolation ?? 'direct';
+  if (obj['workspace'] !== undefined) {
+    if (!obj['workspace'] || typeof obj['workspace'] !== 'object' || Array.isArray(obj['workspace'])) {
+      throw new InvalidParamsError('字段 workspace 必须为 JSON 对象。');
+    }
+    const wsObj = obj['workspace'] as Record<string, unknown>;
+    assertClosedKeys(wsObj, WORKSPACE_OPTION_KEYS, 'workspace');
+    const wsMode = assertRequiredString(wsObj['mode'], 'workspace.mode');
+    if (wsMode !== 'direct' && wsMode !== 'worktree' && wsMode !== 'reuse') {
+      throw new InvalidParamsError('字段 workspace.mode 仅允许 direct、worktree 或 reuse。');
+    }
+    const wsId = assertOptionalString(wsObj['workspaceId'], 'workspace.workspaceId');
+    if (wsMode === 'reuse' && !wsId) {
+      throw new InvalidParamsError("workspace.mode='reuse' 必须提供 workspace.workspaceId。");
+    }
+    if (isolation !== undefined && isolation !== wsMode) {
+      throw new InvalidParamsError(`isolation=${isolation} 与 workspace.mode=${wsMode} 冲突。`);
+    }
+    effectiveWorkspaceMode = wsMode;
+    const wsScope = assertValidatedScope(wsObj['scope'], 'workspace.scope');
+    if (
+      topScope &&
+      wsScope &&
+      (topScope.length !== wsScope.length || topScope.some((v, idx) => v !== wsScope[idx]))
+    ) {
+      throw new InvalidParamsError('scope 与 workspace.scope 冲突，请仅传一处或保持一致。');
+    }
+  }
+
+  const purpose = assertOptionalString(obj['purpose'], 'purpose') ?? 'consult';
+  if (effectiveWorkspaceMode === 'worktree' && purpose !== 'implement') {
+    throw new InvalidParamsError(
+      "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",
+    );
+  }
+
+  assertOptionalString(obj['resumeSessionId'], 'resumeSessionId');
+  assertOptionalString(obj['sessionId'], 'sessionId');
+  assertOptionalBoolean(obj['keepSessionDir'], 'keepSessionDir');
+  assertOptionalString(obj['model'], 'model');
+  assertOptionalString(obj['thoughtLevel'], 'thoughtLevel');
+  assertOptionalString(obj['mode'], 'mode');
+}
+
 const DISPATCH_KEYS = new Set([
   'brief',
   'adapter',
@@ -228,6 +327,17 @@ const DISPATCH_KEYS = new Set([
   'ephemeral',
   'entryPaths',
   'imagePaths',
+  'scope',
+  'sourceRunId',
+  'sourceMode',
+  'isolation',
+  'workspace',
+  'resumeSessionId',
+  'sessionId',
+  'keepSessionDir',
+  'model',
+  'thoughtLevel',
+  'mode',
   'sessionKey',
   'memoryKey',
   'projectPath',
@@ -256,6 +366,17 @@ const CASE_KEYS = new Set([
   'ephemeral',
   'entryPaths',
   'imagePaths',
+  'scope',
+  'sourceRunId',
+  'sourceMode',
+  'isolation',
+  'workspace',
+  'resumeSessionId',
+  'sessionId',
+  'keepSessionDir',
+  'model',
+  'thoughtLevel',
+  'mode',
   'sessionKey',
   'memoryKey',
   'projectPath',
@@ -312,8 +433,7 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   assertOptionalString(obj['purpose'], 'purpose');
   assertOptionalString(obj['title'], 'title');
   assertOptionalBoolean(obj['ephemeral'], 'ephemeral');
-  assertOptionalStringArray(obj['entryPaths'], 'entryPaths');
-  assertOptionalStringArray(obj['imagePaths'], 'imagePaths');
+  assertValidatedDispatchExtras(obj);
   assertOptionalString(obj['sessionKey'], 'sessionKey');
   assertOptionalString(obj['memoryKey'], 'memoryKey');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
@@ -349,8 +469,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     assertOptionalString(obj['purpose'], 'purpose');
     assertOptionalString(obj['title'], 'title');
     assertOptionalBoolean(obj['ephemeral'], 'ephemeral');
-    assertOptionalStringArray(obj['entryPaths'], 'entryPaths');
-    assertOptionalStringArray(obj['imagePaths'], 'imagePaths');
+    assertValidatedDispatchExtras(obj);
     assertOptionalString(obj['sessionKey'], 'sessionKey');
     assertOptionalString(obj['memoryKey'], 'memoryKey');
     assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);

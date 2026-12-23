@@ -8,8 +8,6 @@ import {
   type DriverRegistryPort,
   type DriverRunHandlePort,
   type DriverRunOutcomePort,
-  type EphemeralTriState,
-  type RunAccess,
   type SignalsPort,
   type StopEvidence,
   type StoreCaseControlPortResult,
@@ -19,7 +17,15 @@ import {
   type StoreSettlementPortResult,
   type StoreStartCasePortInput,
   type StoreStartCasePortResult,
+  type WorktreeAttachment,
 } from '@ovsr/protocol';
+import {
+  finalizeRunDeliveryArtifacts,
+  prepareRunBeforeDriverStart,
+  type LaunchRunRequest,
+  type StartSingleCaseLaunchMeta,
+  type WorktreeManager,
+} from './dispatch-context.ts';
 import {
   CancelledBeforeSendAbort,
   REPORT_PREVIEW_LIMIT,
@@ -36,11 +42,11 @@ import {
   mergeStopEvidence,
   raceWithTimeout,
   truncateText,
-  writeFrozenReportArtifact,
   type RunArtifactWriter,
 } from './engine-helpers.ts';
 
 export type { RunArtifactWriter } from './engine-helpers.ts';
+export type { LaunchRunRequest, StartSingleCaseLaunchMeta } from './dispatch-context.ts';
 
 export interface CaseEngineOptions {
   readonly instanceId: string;
@@ -48,25 +54,9 @@ export interface CaseEngineOptions {
   readonly drivers: DriverRegistryPort;
   readonly signals: SignalsPort;
   readonly runsDir?: string;
+  readonly worktreeManager?: WorktreeManager;
   readonly artifactWriter?: RunArtifactWriter;
   readonly stopSettlementWaitMs?: number;
-}
-
-export interface LaunchRunRequest {
-  readonly runId: string;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly memberId: string;
-  readonly role: string;
-  readonly adapter: string;
-  readonly purpose: string;
-  readonly access: RunAccess;
-  readonly brief: string;
-  readonly ephemeralTriState: EphemeralTriState;
-  readonly cwd: string;
-  readonly cwdRel: string;
-  readonly sessionKey?: string;
-  readonly memoryKey?: string;
 }
 
 export interface StopOrchestrationInput {
@@ -89,6 +79,8 @@ export class CaseEngine {
   readonly #store: StorePort;
   readonly #drivers: DriverRegistryPort;
   readonly #signals: SignalsPort;
+  readonly #runsDir?: string;
+  readonly #worktreeManager?: WorktreeManager;
   readonly #artifactWriter?: RunArtifactWriter;
   readonly #stopSettlementWaitMs: number;
 
@@ -116,6 +108,8 @@ export class CaseEngine {
     this.#store = options.store;
     this.#drivers = options.drivers;
     this.#signals = options.signals;
+    this.#runsDir = options.runsDir;
+    this.#worktreeManager = options.worktreeManager;
     this.#artifactWriter =
       options.artifactWriter ??
       (options.runsDir ? createFsArtifactWriter(options.runsDir) : undefined);
@@ -288,15 +282,12 @@ export class CaseEngine {
 
   startSingleCase(
     storeInput: StoreStartCasePortInput,
-    launchMeta: {
-      readonly ephemeralTriState: EphemeralTriState;
-      readonly cwd: string;
-      readonly cwdRel: string;
-    },
+    launchMeta: StartSingleCaseLaunchMeta,
   ): StoreStartCasePortResult {
     const started = this.#store.startCase(storeInput);
     if (!started.replayed) {
       void this.launchRun({
+        ...launchMeta,
         runId: started.runId,
         caseId: started.caseId,
         segment: started.segment,
@@ -306,11 +297,11 @@ export class CaseEngine {
         purpose: storeInput.purpose,
         access: storeInput.access,
         brief: storeInput.brief,
-        ephemeralTriState: launchMeta.ephemeralTriState,
-        cwd: launchMeta.cwd,
-        cwdRel: launchMeta.cwdRel,
         sessionKey: storeInput.sessionKey,
         memoryKey: storeInput.memoryKey,
+        entryPaths: launchMeta.entryPaths ?? storeInput.entryPaths,
+        imagePaths: launchMeta.imagePaths ?? storeInput.imagePaths,
+        scope: launchMeta.scope ?? storeInput.scope,
       }).catch(() => {
         // 兜底防 UnhandledPromiseRejection（内部已按 unknown/adapter_start_error 结算）
       });
@@ -363,13 +354,44 @@ export class CaseEngine {
         return;
       }
 
+      // reuse 异步只读重挂（完成后复核 Case running & segment）+ 统一 prepareCaseContext 上下文装配
+      let prep: Awaited<ReturnType<typeof prepareRunBeforeDriverStart>>;
+      try {
+        prep = await prepareRunBeforeDriverStart({
+          req,
+          store: this.#store,
+          runsDir: this.#runsDir,
+          worktreeManager: this.#worktreeManager,
+          onAfterReuseAttach: async () => {
+            await this.#enqueueRunOp(runId, () => {
+              this.#assertRunEligibleToProceed(runId, caseId, segment);
+            });
+          },
+        });
+      } catch (err) {
+        if (err instanceof CancelledBeforeSendAbort) {
+          await this.#settleCancelledBeforeSend(runId, segment, err.message);
+          return;
+        }
+        await this.#settleStartFailure(runId, segment, err);
+        return;
+      }
+      if (!prep.ok) {
+        await this.#settlePreStartBlocked(runId, segment, prep.reason, prep.message);
+        return;
+      }
+      const resolvedWorktree = prep.worktree;
+      const preparedPrompt = prep.preparedPrompt;
+
       const context = buildDriverStartContext({
         req,
         instanceId: this.#instanceId,
         store: this.#store,
+        runsDir: this.#runsDir,
+        worktree: resolvedWorktree,
+        preparedPrompt,
         enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
         assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
-        emitSettlementSignals: (settled, seg) => this.#emitSettlementSignals(settled, seg),
       });
 
       let handle: DriverRunHandlePort;
@@ -397,15 +419,14 @@ export class CaseEngine {
         return;
       }
 
-      // 启动窗口竞态防漏停：若 stop() 在 adapter.start() 返回句柄之前到达，此时立即补发 handle.stop()
+      // 启动窗口竞态防漏停：若 stop() 在 adapter.start() 返回句柄之前到达，此时立即补发 handle.stop('user_stop')
       const currentAfterStart = this.#store.queryRunStatus(runId);
       if (
         currentAfterStart &&
         isActiveRunStatus(currentAfterStart.status) &&
         (this.#frozenRuns.has(runId) || currentAfterStart.status === 'stopping')
       ) {
-        const reason = this.#frozenReasons.get(runId) ?? 'stop_requested';
-        void this.#dispatchHandleStop(runId, handle, reason);
+        void this.#dispatchHandleStop(runId, handle, 'user_stop');
       }
 
       let outcome: DriverRunOutcomePort;
@@ -416,7 +437,7 @@ export class CaseEngine {
         return;
       }
 
-      await this.#settleOutcome(runId, segment, outcome);
+      await this.#settleOutcome(req, resolvedWorktree, outcome);
     } finally {
       // 兜底确保所有在途 handle.stop() 收敛后再进入 launchRun.finally 清理状态 Map，杜绝滞后写回泄漏
       await this.#detachHandleAndDrainActiveStop(runId);
@@ -479,11 +500,43 @@ export class CaseEngine {
     }
   }
 
-  async #settleOutcome(
+  async #settlePreStartBlocked(
     runId: string,
     segment: number,
+    reason: string,
+    message: string,
+  ): Promise<void> {
+    await this.#detachHandleAndDrainActiveStop(runId);
+    const settled = await this.#enqueueRunOp(runId, () => {
+      const current = this.#store.queryRunStatus(runId);
+      if (!current || !isActiveRunStatus(current.status)) return null;
+      const isBeforeSend = current.sendState === 'none';
+      return this.#store.commitRunSettlementAndAdvance({
+        runId,
+        instanceId: this.#instanceId,
+        status: 'blocked',
+        reason,
+        preStartBlocked: isBeforeSend,
+        refundBudget: isBeforeSend,
+        stopEvidence: this.#stopEvidenceByRun.get(runId) ?? null,
+        result: {
+          summary: truncateText(message, SUMMARY_PREVIEW_LIMIT),
+          error: truncateText(message, REPORT_PREVIEW_LIMIT),
+        },
+        deliveryPayload: null,
+      });
+    });
+    if (settled) {
+      await this.#emitSettlementSignals(settled, segment);
+    }
+  }
+
+  async #settleOutcome(
+    req: LaunchRunRequest,
+    worktree: WorktreeAttachment | undefined,
     outcome: DriverRunOutcomePort,
   ): Promise<void> {
+    const { runId, segment } = req;
     this.#settlingRuns.add(runId);
 
     // 若本 Run 在进入写产物前已发起 handle.stop()，先等待其归并停稳证据
@@ -496,11 +549,26 @@ export class CaseEngine {
       typeof outcome.reportText === 'string' && outcome.reportText.length > 0
         ? outcome.reportText
         : undefined;
+    const preDeliveryRun = this.#store.queryRunStatus(runId);
     const {
       artifactPath,
-      failed: artifactWriteFailed,
-      errorMessage: artifactErrorMsg,
-    } = await writeFrozenReportArtifact(this.#artifactWriter, runId, rawReport);
+      artifactWriteFailed,
+      artifactErrorMsg,
+      freezeResult,
+      reviewBasis,
+    } = await finalizeRunDeliveryArtifacts({
+      runId,
+      access: req.access,
+      store: this.#store,
+      current: preDeliveryRun,
+      outcome,
+      worktree,
+      scope: req.scope,
+      runsDir: this.#runsDir,
+      worktreeManager: this.#worktreeManager,
+      artifactWriter: this.#artifactWriter,
+      rawReport,
+    });
 
     // 写产物期间可能到达新的 stop()：先同步摘除句柄关闭新 stop 窗口，再循环排空全部在途 stop 证据
     await this.#detachHandleAndDrainActiveStop(runId);
@@ -523,6 +591,8 @@ export class CaseEngine {
           artifactPath,
           artifactWriteFailed,
           artifactErrorMsg,
+          freezeResult,
+          reviewBasis,
           summary,
           preview,
           stoppedDuringSettlement: this.#stoppedDuringSettlement.has(runId),
@@ -571,7 +641,8 @@ export class CaseEngine {
       return reserved.receipt;
     }
 
-    const cause = input.reason ?? 'user_stop';
+    // 协议层停止首因固定为 'user_stop'，与用户自由文本 input.reason 物理隔离，防止误伤 ACP 取消仲裁与 endTurnReceived 锁存
+    const stopCause = 'user_stop';
     const externalBlockedRuns = new Set<string>();
     const targetRunSet = new Set(reserved.targetRunIds);
     this.#activeStopExternalTrackers.set(externalBlockedRuns, targetRunSet);
@@ -588,7 +659,7 @@ export class CaseEngine {
         }
 
         this.#frozenRuns.add(targetRunId);
-        this.#frozenReasons.set(targetRunId, cause);
+        this.#frozenReasons.set(targetRunId, input.reason ?? 'stop_requested');
         if (this.#settlingRuns.has(targetRunId)) {
           this.#stoppedDuringSettlement.add(targetRunId);
         }
@@ -613,7 +684,7 @@ export class CaseEngine {
           continue;
         }
 
-        await this.#dispatchHandleStop(targetRunId, handle, cause);
+        await this.#dispatchHandleStop(targetRunId, handle, stopCause);
       }
 
       // 最多等待在途结算 Promise 500ms
