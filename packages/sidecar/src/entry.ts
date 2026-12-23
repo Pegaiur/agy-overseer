@@ -100,6 +100,7 @@ function buildDefaultDriverRegistryForSidecar(params: {
   const fakeMode = env['OVSR_FAKE_DRIVER_MODE']?.trim();
   const delayRaw = env['OVSR_FAKE_DRIVER_DELAY_MS']?.trim();
   const delayMs = delayRaw ? Number(delayRaw) : 0;
+  const fakeInlinePeer = env['OVSR_FAKE_DRIVER_INLINE_PEER']?.trim() === '1';
 
   let defaultScript: FakeRunScript;
   if (fakeMode === 'hang') {
@@ -111,13 +112,19 @@ function buildDefaultDriverRegistryForSidecar(params: {
       outcome: {
         status: 'completed',
         summary: 'fake driver completed',
-        reportText: 'fake driver completed report',
+        reportText: env['OVSR_FAKE_DRIVER_REPORT_TEXT'] ?? 'fake driver completed report',
         endTurnReceived: true,
       },
     };
   }
 
-  registry.registerAdapter(createFakeDriver({ id: 'fake', defaultScript }));
+  registry.registerAdapter(
+    createFakeDriver({
+      id: 'fake',
+      capabilities: { stop: 'process', ...(fakeInlinePeer ? { inlinePeer: true } : {}) },
+      defaultScript,
+    }),
+  );
   return registry;
 }
 
@@ -271,8 +278,16 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       driverIds,
       service,
       getActivityCounts: () => engine!.getActivityCounts(),
+      onPeerAsk: (body) =>
+        engine!.handleInlinePeerAsk(body, { isDraining: () => httpHandle?.isDraining() === true }),
       idleTimeoutMs,
       onDrainShutdown: performOrderedShutdown,
+    });
+
+    engine.setPeerServerEndpoint({
+      port: httpHandle.port,
+      mcpEntryPath: layout.mcpEntryPath,
+      profile: layout.profile,
     });
 
     const runtime: SidecarRuntimeInfo = Object.freeze({

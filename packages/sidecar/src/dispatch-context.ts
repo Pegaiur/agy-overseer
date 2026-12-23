@@ -25,8 +25,12 @@ import {
   createWorktreeManager,
   prepareCaseContext,
   wrapSourceContextSections,
+  type FrozenDeliveryRef,
   type SourceRunRecordLike,
 } from '@ovsr/drivers';
+import type { CaseDetailView, StoreHandle } from '@ovsr/store';
+import { compilePlanFromCaseDetail } from './case-advance.ts';
+import { buildMultiMemberPromptBundle } from './case-prompt.ts';
 import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
@@ -381,6 +385,7 @@ export function prepareSingleDispatchPromptContext(params: {
   readonly caseId: string;
   readonly segment: number;
   readonly brief: string;
+  readonly resumeMessage?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -413,8 +418,12 @@ export function prepareSingleDispatchPromptContext(params: {
   });
 
   const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
-  const rawPrompt =
-    wrappedCase.length > 0 ? `${wrappedCase}\n\n${params.brief}` : params.brief;
+  const resumeBlock =
+    typeof params.resumeMessage === 'string' && params.resumeMessage.trim().length > 0
+      ? `[协调者补充指令]\n${params.resumeMessage.trim()}`
+      : '';
+  const bodyParts = [wrappedCase, params.brief, resumeBlock].filter((s) => s.length > 0);
+  const rawPrompt = bodyParts.join('\n\n');
   const images: readonly ImageAttachmentSpec[] | undefined =
     effectiveImagePaths && effectiveImagePaths.length > 0
       ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
@@ -458,6 +467,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
   readonly worktreeManager?: WorktreeManager;
   readonly artifactWriter?: RunArtifactWriter;
   readonly rawReport?: string;
+  readonly previousDelivery?: FrozenDeliveryRef | null;
 }): Promise<FinalizeDeliveryArtifactsResult> {
   const {
     runId,
@@ -471,6 +481,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
     worktreeManager,
     artifactWriter,
     rawReport,
+    previousDelivery,
   } = params;
 
   const isPreStartBlocked =
@@ -535,6 +546,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
         runsDir,
         reportText: rawReport,
         beforeImages: outcome.beforeImages,
+        ...(previousDelivery ? { previousDelivery } : {}),
       });
       return {
         artifactPath: freezeResult.reportPath ?? null,
@@ -636,11 +648,38 @@ export async function prepareRunBeforeDriverStart(params: {
   }
 
   try {
+    if (req.isMultiMember) {
+      const fullStore = store as Partial<StoreHandle>;
+      const caseDetail = (
+        fullStore.queryCaseDetailView
+          ? fullStore.queryCaseDetailView(req.caseId, { viewer: 'internal_gather', limit: 1 })
+          : store.queryCaseDetail(req.caseId)
+      ) as CaseDetailView | null;
+      const compiledPlan = caseDetail ? compilePlanFromCaseDetail(caseDetail) : undefined;
+      const preparedPrompt = buildMultiMemberPromptBundle({
+        store,
+        caseId: req.caseId,
+        segment: req.segment,
+        runId: req.runId,
+        memberId: req.memberId,
+        brief: req.brief,
+        plan: compiledPlan,
+        entryPaths: req.entryPaths,
+        imagePaths: req.imagePaths,
+        scope: req.scope,
+        runsDir,
+        inlinePeerActive: req.inlinePeerActive === true,
+        allowedAskTargets: req.allowedAskTargets ?? [],
+      });
+      return { ok: true, worktree: resolvedWorktree, preparedPrompt };
+    }
+
     const preparedPrompt = prepareSingleDispatchPromptContext({
       store,
       caseId: req.caseId,
       segment: req.segment,
       brief: req.brief,
+      resumeMessage: req.resumeMessage,
       entryPaths: req.entryPaths,
       imagePaths: req.imagePaths,
       scope: req.scope,

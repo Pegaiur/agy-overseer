@@ -76,6 +76,17 @@ import {
   type ResumeCaseResult,
 } from './writes-resume.ts';
 import {
+  reserveCaseRunsTx,
+  reserveInlinePeerAskTx,
+  transitionIdleCaseToWaitingTx,
+  type ReserveCaseRunsInput,
+  type ReserveCaseRunsResult,
+  type ReserveInlinePeerAskInput,
+  type ReserveInlinePeerAskResult,
+  type ReserveRunSpec,
+  type TransitionIdleCaseToWaitingInput,
+} from './writes-case-reserve.ts';
+import {
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
   buildBlindVisibilityContext,
@@ -205,6 +216,11 @@ export type {
   ReleaseRunInput,
   ReleaseRunResult,
   RequestQueryView,
+  ReserveCaseRunsInput,
+  ReserveCaseRunsResult,
+  ReserveInlinePeerAskInput,
+  ReserveInlinePeerAskResult,
+  ReserveRunSpec,
   ReserveStopInput,
   ReserveStopResult,
   ResumeCaseInput,
@@ -217,6 +233,7 @@ export type {
   StartCaseInput,
   StartMultiCaseInput,
   StartMultiCaseResult,
+  TransitionIdleCaseToWaitingInput,
   VisibilityViewer,
   WorkspaceView,
 };
@@ -280,6 +297,11 @@ export interface StoreHandle extends StorePort {
   };
   startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult;
   resumeCase(input: ResumeCaseInput): ResumeCaseResult;
+  reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult;
+  reserveInlinePeerAsk(input: ReserveInlinePeerAskInput): ReserveInlinePeerAskResult;
+  transitionIdleCaseToWaiting(
+    input: TransitionIdleCaseToWaitingInput,
+  ): { readonly transitioned: boolean; readonly revision: number };
   publishBroadcastAndReserve(input: PublishBroadcastInput): PublishBroadcastResult;
   settleRunAndAdvanceWithSavepoint(input: SettleAndAdvanceInput): SettleAndAdvanceResult;
   getBlindVisibilityContext(caseId: string): BlindVisibilityContext;
@@ -399,6 +421,15 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     resumeCase(input: ResumeCaseInput): ResumeCaseResult {
       return resumeCaseTx(db, input);
+    },
+    reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult {
+      return reserveCaseRunsTx(db, input);
+    },
+    reserveInlinePeerAsk(input: ReserveInlinePeerAskInput): ReserveInlinePeerAskResult {
+      return reserveInlinePeerAskTx(db, input);
+    },
+    transitionIdleCaseToWaiting(input: TransitionIdleCaseToWaitingInput) {
+      return transitionIdleCaseToWaitingTx(db, input);
     },
     publishBroadcastAndReserve(input: PublishBroadcastInput): PublishBroadcastResult {
       return publishBroadcastAndReserveTx(db, input);

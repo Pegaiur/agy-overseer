@@ -121,7 +121,13 @@ export interface StoreReleaseRunPortResult {
   readonly accepted: true;
   readonly requestId: string;
   readonly caseId: string;
+  readonly action: 'release';
+  readonly state: CaseState;
+  readonly segment: number;
+  readonly waitId: string;
   readonly runId: string;
+  readonly releasedRunId: string;
+  readonly releasedWorkspaceWrite: boolean;
   readonly revision: number;
   readonly releasedAt: string;
   readonly unresolvedRunIds: readonly string[];
@@ -132,6 +138,7 @@ export interface StoreCaseControlPortResult {
   readonly accepted: true;
   readonly requestId: string;
   readonly caseId: string;
+  readonly action: 'pause' | 'close';
   readonly state: CaseState;
   readonly revision: number;
   readonly segment: number;

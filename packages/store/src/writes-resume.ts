@@ -25,6 +25,10 @@ import {
 } from './db-types.ts';
 import { parseReturnHolds, refundReturnHold, serializeReturnHolds } from './return-holds.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
+import {
+  reserveCaseRunsInCurrentTx,
+  type ReserveCaseRunsInput,
+} from './writes-case-reserve.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
 import {
   buildLastRunResumeHint,
@@ -46,6 +50,12 @@ export interface ResumeCaseInput {
   readonly message?: string;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
+  /** 可选单事务后继预留构建器：与 resumeCaseTx 共用同一 BEGIN IMMEDIATE 事务，失败整笔回滚零副作用。 */
+  readonly buildReserveInput?: (ctx: {
+    readonly caseId: string;
+    readonly segment: number;
+    readonly plan: ResolvedResumePlan;
+  }) => ReserveCaseRunsInput | null;
   readonly now?: string;
 }
 
@@ -62,6 +72,7 @@ export interface ResumeCaseResult {
   readonly extraRuns: number;
   readonly next: ResumeNextAction;
   readonly plan: ResolvedResumePlan;
+  readonly runIds?: readonly string[];
   readonly broadcastPostId?: number;
   readonly replayed: boolean;
 }
@@ -119,6 +130,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         extraRuns: Number(r['extraRuns'] ?? 0),
         next: (r['next'] as ResumeNextAction) ?? 'continue',
         plan: r['plan'] as ResolvedResumePlan,
+        ...(Array.isArray(r['runIds']) ? { runIds: r['runIds'] as string[] } : {}),
         ...(typeof r['broadcastPostId'] === 'number' ? { broadcastPostId: r['broadcastPostId'] } : {}),
         replayed: true,
       };
@@ -430,6 +442,35 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
        WHERE id = ?`,
     ).run(nextRevision, nextSegment, nextRemaining, serializeReturnHolds(nextHolds), now, caseId);
 
+    // 若调用方提供单事务预留构建器，在同一 BEGIN IMMEDIATE 内原子预留后继 Run（锁冲突/预算不足整笔回滚，零 revision/segment 污染）
+    let reservedRunIds: readonly string[] | undefined;
+    if (input.buildReserveInput) {
+      const reserveInput = input.buildReserveInput({
+        caseId,
+        segment: nextSegment,
+        plan: resolvedPlan,
+      });
+      if (reserveInput) {
+        const reserved = reserveCaseRunsInCurrentTx(
+          db,
+          {
+            id: caseRow.id,
+            template: caseRow.template,
+            state: 'running',
+            revision: nextRevision,
+            segment: nextSegment,
+            remaining_runs: nextRemaining,
+            return_holds_json: serializeReturnHolds(nextHolds),
+            members_json: caseRow.members_json,
+            current_q: caseRow.current_q,
+          },
+          reserveInput,
+          now,
+        );
+        reservedRunIds = reserved.reservedRunIds;
+      }
+    }
+
     const receipt = {
       accepted: true as const,
       requestId,
@@ -443,6 +484,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       extraRuns: resolvedPlan.extraRuns,
       next: resolvedPlan.next,
       plan: resolvedPlan,
+      ...(reservedRunIds !== undefined ? { runIds: reservedRunIds } : {}),
     };
 
     db.prepare(

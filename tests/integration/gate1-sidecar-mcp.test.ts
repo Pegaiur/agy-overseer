@@ -233,6 +233,7 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
       action: 'close',
       requestId: 'req-close-1',
       caseId: data1.caseId,
+      expectedRevision: stop1Data.revision,
       reason: 'done_by_human',
     });
     assert.equal(closeRes.structuredContent.ok, true);

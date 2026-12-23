@@ -224,6 +224,7 @@ export interface PeerToolApprovalRule {
   readonly serverName: string;
   readonly toolName: string;
   readonly expectedArgs?: Readonly<Record<string, unknown>>;
+  readonly allowedTargets?: readonly string[];
 }
 
 export type SourceContextMode = 'case' | 'changes' | 'default';

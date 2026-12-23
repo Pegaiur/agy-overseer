@@ -52,3 +52,10 @@ export {
   type WaitOrchestratorOptions,
   type WaitQueryBackend,
 } from './wait-orchestrator.ts';
+
+export {
+  PEER_MCP_HTTP_TIMEOUT_MS,
+  createPeerMcpServer,
+  type PeerMcpServerInstance,
+  type PeerMcpServerOptions,
+} from './peer-server.ts';

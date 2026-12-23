@@ -219,6 +219,35 @@ export function commitRunSettlementAndAdvanceTx(
     const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
     const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
 
+    // single 模板合法 ask_human：原子落盘 question 帖保留完整问题与选项
+    if (
+      effectiveStatus === 'completed' &&
+      input.ovsrAction?.action === 'ask_human' &&
+      input.ovsrAction.valid !== false &&
+      typeof input.ovsrAction.question === 'string' &&
+      input.ovsrAction.question.length > 0
+    ) {
+      db.prepare(
+        `INSERT INTO posts (
+           case_id, segment, kind, from_member, to_members_json,
+           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+         ) VALUES (?, ?, 'question', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
+      ).run(
+        run.case_id,
+        run.segment,
+        run.member_id,
+        run.id,
+        JSON.stringify({
+          kind: 'ask_human',
+          question: input.ovsrAction.question,
+          ...(input.ovsrAction.options && input.ovsrAction.options.length > 0
+            ? { options: [...input.ovsrAction.options] }
+            : {}),
+        }),
+        now,
+      );
+    }
+
     const decision = decideSingleSettlement({
       runId: run.id,
       runStatus: effectiveStatus,

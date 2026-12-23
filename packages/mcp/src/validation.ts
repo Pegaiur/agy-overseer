@@ -359,6 +359,18 @@ const CASE_KEYS = new Set([
   'confirmedStopped',
   'reason',
   'brief',
+  'members',
+  'config',
+  'protocolVersion',
+  'maxRuns',
+  'maxReworks',
+  'startMode',
+  'independentReview',
+  'peerMode',
+  'salonEnd',
+  'maxRounds',
+  'codexDefaultEphemeral',
+  'threadId',
   'adapter',
   'workerId',
   'purpose',
@@ -371,6 +383,7 @@ const CASE_KEYS = new Set([
   'sourceMode',
   'isolation',
   'workspace',
+  'workspaceId',
   'resumeSessionId',
   'sessionId',
   'keepSessionDir',
@@ -381,23 +394,59 @@ const CASE_KEYS = new Set([
   'memoryKey',
   'projectPath',
   'cwd',
+  'workspacePath',
+  'targetPath',
   'projectId',
-  'maxRuns',
   'actorSubject',
   'conversationId',
+  'next',
+  'message',
+  'extraRuns',
+  'targetMembers',
+  'summary',
+  'acceptVersion',
+  'reviewId',
+  'note',
 ]);
 
 const QUERY_KEYS = new Set([
   'view',
   'requestId',
   'runId',
+  'postId',
   'caseId',
   'projectId',
+  'conversationId',
+  'adapter',
   'status',
   'state',
+  'template',
+  'threadId',
+  'kind',
+  'offset',
   'limit',
   'cursor',
+  'detail',
+  'afterPostId',
+  'includeActivity',
+  'includeWorkers',
 ]);
+
+const VALID_QUERY_VIEWS = new Set([
+  'projects',
+  'list',
+  'detail',
+  'status',
+  'artifact',
+  'request',
+  'reconcile',
+  'case_list',
+  'case_detail',
+  'case_status',
+]);
+
+const VALID_CASE_ACTIONS = new Set(['start', 'pause', 'resume', 'close', 'release']);
+const VALID_RESUME_NEXT = new Set(['continue', 'review', 'rework', 'publish']);
 
 const STOP_KEYS = new Set([
   'requestId',
@@ -450,35 +499,120 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
   const obj = assertPlainObject(raw, 'overseer_case');
   assertClosedKeys(obj, CASE_KEYS, 'overseer_case');
   const action = assertRequiredString(obj['action'], 'action');
+  if (!VALID_CASE_ACTIONS.has(action)) {
+    throw new InvalidParamsError(`无效的 overseer_case.action：${action}`);
+  }
+  assertRequiredString(obj['requestId'], 'requestId');
   assertExternalWriteRequestId(obj['requestId']);
-  assertOptionalString(obj['template'], 'template');
+  const template = assertOptionalString(obj['template'], 'template');
   assertOptionalString(obj['caseId'], 'caseId');
   assertOptionalString(obj['runId'], 'runId');
   assertOptionalPositiveInt(obj['expectedRevision'], 'expectedRevision', 1);
   assertOptionalBoolean(obj['confirmedStopped'], 'confirmedStopped');
   assertOptionalString(obj['reason'], 'reason');
-  // 所有 case 动作统一强校验工作区选择器类型与互斥，禁止在 pause/close/release 等动作绕过互斥约束
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
   const cwd = assertOptionalString(obj['cwd'], 'cwd');
+  const workspacePath = assertOptionalString(obj['workspacePath'], 'workspacePath');
+  const targetPath = assertOptionalString(obj['targetPath'], 'targetPath');
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
-  assertExclusiveWorkspaceSelectors(projectPath, cwd, projectId);
+  assertExclusiveWorkspaceSelectors(projectPath ?? workspacePath ?? targetPath, cwd, projectId);
+
   if (action === 'start') {
     assertRequiredString(obj['brief'], 'brief');
-    assertOptionalString(obj['adapter'], 'adapter');
-    assertOptionalString(obj['workerId'], 'workerId');
-    assertOptionalString(obj['purpose'], 'purpose');
-    assertOptionalString(obj['title'], 'title');
-    assertOptionalBoolean(obj['ephemeral'], 'ephemeral');
-    assertValidatedDispatchExtras(obj);
-    assertOptionalString(obj['sessionKey'], 'sessionKey');
-    assertOptionalString(obj['memoryKey'], 'memoryKey');
-    assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
+    const isMembersStart =
+      (template && template !== 'single') || Array.isArray(obj['members']);
+    if (isMembersStart) {
+      if (
+        template &&
+        template !== 'single' &&
+        template !== 'consult' &&
+        template !== 'review_loop' &&
+        template !== 'salon'
+      ) {
+        throw new InvalidParamsError(`无效的 template：${template}`);
+      }
+      if (!Array.isArray(obj['members']) || obj['members'].length < 1 || obj['members'].length > 8) {
+        throw new InvalidParamsError('模板 start 传入 members 时必须提供 1–8 项数组。');
+      }
+      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 64);
+      if (obj['maxReworks'] !== undefined) {
+        assertOptionalPositiveInt(obj['maxReworks'], 'maxReworks', 0, 16);
+      }
+      if (obj['maxRounds'] !== undefined && obj['maxRounds'] !== null) {
+        assertOptionalPositiveInt(obj['maxRounds'], 'maxRounds', 1, 32);
+      }
+      assertValidatedEntryPaths(obj['entryPaths']);
+      assertValidatedImagePaths(obj['imagePaths']);
+      assertValidatedScope(obj['scope'], 'scope');
+    } else {
+      assertOptionalString(obj['adapter'], 'adapter');
+      assertOptionalString(obj['workerId'], 'workerId');
+      assertOptionalString(obj['purpose'], 'purpose');
+      assertOptionalString(obj['title'], 'title');
+      assertOptionalBoolean(obj['ephemeral'], 'ephemeral');
+      assertValidatedDispatchExtras(obj);
+      assertOptionalString(obj['sessionKey'], 'sessionKey');
+      assertOptionalString(obj['memoryKey'], 'memoryKey');
+      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
+    }
     assertOptionalString(obj['actorSubject'], 'actorSubject');
     assertOptionalString(obj['conversationId'], 'conversationId');
-  } else if (action === 'pause' || action === 'close') {
+  } else if (action === 'pause') {
     assertRequiredString(obj['caseId'], 'caseId');
+    if (obj['expectedRevision'] === undefined) {
+      throw new InvalidParamsError('case pause 必须提供 expectedRevision >= 1。');
+    }
+  } else if (action === 'resume') {
+    assertRequiredString(obj['caseId'], 'caseId');
+    if (obj['expectedRevision'] === undefined) {
+      throw new InvalidParamsError('case resume 必须提供 expectedRevision >= 1。');
+    }
+    const next = assertOptionalString(obj['next'], 'next');
+    if (next !== undefined && !VALID_RESUME_NEXT.has(next)) {
+      throw new InvalidParamsError(`无效的 resume.next：${next}`);
+    }
+    if (obj['message'] !== undefined) {
+      if (typeof obj['message'] !== 'string' || obj['message'].length < 1 || obj['message'].length > 16384) {
+        throw new InvalidParamsError('resume.message 长度必须为 1–16384 字符。');
+      }
+    }
+    if (obj['extraRuns'] !== undefined) {
+      assertOptionalPositiveInt(obj['extraRuns'], 'extraRuns', 0, 32);
+    }
+    const targetMembers = assertOptionalStringArray(obj['targetMembers'], 'targetMembers');
+    if (targetMembers !== undefined && (targetMembers.length < 1 || targetMembers.length > 8)) {
+      throw new InvalidParamsError('resume.targetMembers 长度必须为 1–8 项。');
+    }
+  } else if (action === 'close') {
+    assertRequiredString(obj['caseId'], 'caseId');
+    if (obj['expectedRevision'] === undefined) {
+      throw new InvalidParamsError('case close 必须提供 expectedRevision >= 1。');
+    }
+    assertOptionalString(obj['summary'], 'summary');
+    if (obj['acceptVersion'] !== undefined) {
+      const av = obj['acceptVersion'];
+      const validNum = typeof av === 'number' && Number.isSafeInteger(av) && av >= 1;
+      const validStr = typeof av === 'string' && av.trim().length > 0;
+      if (!validNum && !validStr) {
+        throw new InvalidParamsError('acceptVersion 必须为正整数 Post ID 或非空 Run ID。');
+      }
+    }
+    if (obj['reviewId'] !== undefined) {
+      const rv = obj['reviewId'];
+      const validNum = typeof rv === 'number' && Number.isSafeInteger(rv) && rv >= 1;
+      const validStr = typeof rv === 'string' && rv.trim().length > 0;
+      if (!validNum && !validStr) {
+        throw new InvalidParamsError('reviewId 必须为正整数 Post ID 或非空 Run ID。');
+      }
+    }
   } else if (action === 'release') {
+    assertRequiredString(obj['caseId'], 'caseId');
     assertRequiredString(obj['runId'], 'runId');
+    if (obj['expectedRevision'] === undefined) {
+      throw new InvalidParamsError('case release 必须提供 expectedRevision >= 1。');
+    }
+    assertOptionalString(obj['workspaceId'], 'workspaceId');
+    assertOptionalString(obj['note'], 'note');
   }
   return obj;
 }
@@ -487,20 +621,60 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
   const obj = assertPlainObject(raw, 'overseer_query');
   assertClosedKeys(obj, QUERY_KEYS, 'overseer_query');
   const view = assertOptionalString(obj['view'], 'view') ?? 'projects';
+  if (!VALID_QUERY_VIEWS.has(view)) {
+    throw new InvalidParamsError(`无效的 overseer_query.view：${view}`);
+  }
   assertOptionalString(obj['requestId'], 'requestId');
   assertOptionalString(obj['runId'], 'runId');
+  assertOptionalPositiveInt(obj['postId'], 'postId', 1);
   assertOptionalString(obj['caseId'], 'caseId');
   assertOptionalString(obj['projectId'], 'projectId');
+  assertOptionalString(obj['conversationId'], 'conversationId');
+  assertOptionalString(obj['adapter'], 'adapter');
   assertOptionalString(obj['status'], 'status');
   assertOptionalString(obj['state'], 'state');
-  assertOptionalPositiveInt(obj['limit'], 'limit', 1, 100);
+  assertOptionalString(obj['template'], 'template');
+  assertOptionalString(obj['threadId'], 'threadId');
   assertOptionalString(obj['cursor'], 'cursor');
+  assertOptionalBoolean(obj['includeActivity'], 'includeActivity');
+  assertOptionalBoolean(obj['includeWorkers'], 'includeWorkers');
+
+  const detail = assertOptionalString(obj['detail'], 'detail');
+  if (detail !== undefined && detail !== 'compact' && detail !== 'full') {
+    throw new InvalidParamsError("字段 detail 仅允许 'compact' 或 'full'。");
+  }
+  if (obj['afterPostId'] !== undefined) {
+    assertOptionalPositiveInt(obj['afterPostId'], 'afterPostId', 0);
+  }
+  if (obj['offset'] !== undefined) {
+    assertOptionalPositiveInt(obj['offset'], 'offset', 0);
+  }
+
+  if (view === 'artifact') {
+    const hasRun = obj['runId'] !== undefined;
+    const hasPost = obj['postId'] !== undefined;
+    if (hasRun === hasPost) {
+      throw new InvalidParamsError('query(artifact) 必须且仅能提供 runId 或 postId 之一。');
+    }
+    const kind = assertOptionalString(obj['kind'], 'kind');
+    if (kind !== undefined && kind !== 'report' && kind !== 'diff') {
+      throw new InvalidParamsError("query(artifact).kind 仅允许 'report' 或 'diff'。");
+    }
+    assertOptionalPositiveInt(obj['limit'], 'limit', 4, 65536);
+  } else if (view === 'case_detail') {
+    assertRequiredString(obj['caseId'], 'caseId');
+    assertOptionalPositiveInt(obj['limit'], 'limit', 1, 500);
+  } else if (view === 'list' || view === 'case_list') {
+    assertOptionalPositiveInt(obj['limit'], 'limit', 1, 50);
+  } else {
+    assertOptionalPositiveInt(obj['limit'], 'limit', 1, 100);
+  }
 
   if (view === 'request') {
     assertRequiredString(obj['requestId'], 'requestId');
-  } else if (view === 'status' || view === 'detail') {
+  } else if (view === 'status' || view === 'detail' || view === 'reconcile') {
     assertRequiredString(obj['runId'], 'runId');
-  } else if (view === 'case_status' || view === 'case_detail') {
+  } else if (view === 'case_status') {
     assertRequiredString(obj['caseId'], 'caseId');
   }
   return obj;

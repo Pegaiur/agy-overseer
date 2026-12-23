@@ -6,6 +6,7 @@ import {
   normalizeSingleDispatch,
   type EphemeralTriState,
   type NormalizedSingleDispatch,
+  type PeerToolApprovalRule,
   type RunAccess,
   type WorkspaceDispatchOption,
   type WorktreeAttachment,
@@ -47,6 +48,14 @@ export interface LaunchRunRequest {
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly resumeMessage?: string;
+  readonly isMultiMember?: boolean;
+  readonly inlinePeerActive?: boolean;
+  readonly allowedAskTargets?: readonly string[];
+  readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly peerToolApproval?: PeerToolApprovalRule;
+  readonly deadlineAt?: number;
+  readonly injectSavepointError?: () => void;
 }
 
 export interface StartSingleCaseLaunchMeta {
@@ -67,6 +76,14 @@ export interface StartSingleCaseLaunchMeta {
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly resumeMessage?: string;
+  readonly isMultiMember?: boolean;
+  readonly inlinePeerActive?: boolean;
+  readonly allowedAskTargets?: readonly string[];
+  readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly peerToolApproval?: PeerToolApprovalRule;
+  readonly deadlineAt?: number;
+  readonly injectSavepointError?: () => void;
 }
 
 function readStrictOptStr(
@@ -228,6 +245,7 @@ export function parseSingleDispatchPlan(
 
   const inputPayload: Record<string, unknown> = {
     brief: plan.brief,
+    ephemeralTriState: plan.ephemeralTriState,
     ...(plan.entryPaths ? { entryPaths: [...plan.entryPaths] } : {}),
     ...(plan.imagePaths ? { imagePaths: [...plan.imagePaths] } : {}),
     ...(plan.scope ? { scope: [...plan.scope] } : {}),

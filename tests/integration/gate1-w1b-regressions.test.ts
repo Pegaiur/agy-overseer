@@ -264,9 +264,9 @@ test('缺陷 3 与缺陷 7 回归：projectPath+projectId 双传互斥拒收不�
     const projQuery = await callMcpToolRaw(mcp, 2, 'overseer_query', { view: 'projects' });
     const projectsBefore = (
       projQuery?.result as {
-        structuredContent: { data: { items: Array<{ projectId: string; projectRoot: string }> } };
+        structuredContent: { data: { projects: Array<{ projectId: string; projectRoot: string }> } };
       }
-    ).structuredContent.data.items;
+    ).structuredContent.data.projects;
     assert.equal(projectsBefore.length, 1);
     const projAId = projectsBefore[0]!.projectId;
     assert.equal(foldPathKey(projectsBefore[0]!.projectRoot), foldPathKey(realpathSafe(dirA)));

@@ -371,7 +371,12 @@ export function startCaseTx(
     }
 
     // 4. 最小写入 1 Case + 1 control(start) + 1 Run
-    const member: CaseMemberSpec = input.member ?? {
+    const inp = input.inputPayload ?? {};
+    const optInpStr = (key: string): string | undefined =>
+      typeof inp[key] === 'string' && (inp[key] as string).trim().length > 0
+        ? (inp[key] as string).trim()
+        : undefined;
+    const baseMember: CaseMemberSpec = input.member ?? {
       id: 'm1',
       role: 'worker',
       adapter: input.adapter,
@@ -379,11 +384,27 @@ export function startCaseTx(
       access,
       inlinePeer: false,
     };
+    const memberRecord: Record<string, unknown> = {
+      ...baseMember,
+      ...(sessionKey ? { sessionKey } : {}),
+      ...(memoryKey ? { memoryKey } : {}),
+      ...(optInpStr('model') ? { model: optInpStr('model') } : {}),
+      ...(optInpStr('thoughtLevel') ? { thoughtLevel: optInpStr('thoughtLevel') } : {}),
+      ...(optInpStr('mode') ? { mode: optInpStr('mode') } : {}),
+      ...(optInpStr('ephemeralTriState') ? { ephemeralTriState: optInpStr('ephemeralTriState') } : {}),
+      ...(optInpStr('resumeSessionId') ? { resumeSessionId: optInpStr('resumeSessionId') } : {}),
+      ...(optInpStr('sessionId') ? { sessionId: optInpStr('sessionId') } : {}),
+      ...(typeof inp['keepSessionDir'] === 'boolean' ? { keepSessionDir: inp['keepSessionDir'] } : {}),
+    };
 
     const config = {
       maxRuns,
       maxReworks: 0,
       pendingWakes: [],
+      caseCwd: input.workspace.cwd,
+      caseCwdRel: input.workspace.cwdRel,
+      ...(optInpStr('sourceRunId') ? { sourceRunId: optInpStr('sourceRunId') } : {}),
+      ...(optInpStr('sourceMode') ? { sourceMode: optInpStr('sourceMode') } : {}),
       ...(input.entryPaths && input.entryPaths.length > 0
         ? { entryPaths: [...input.entryPaths] }
         : {}),
@@ -411,7 +432,7 @@ export function startCaseTx(
       input.actorSubject ?? null,
       input.conversationId ?? null,
       JSON.stringify(config),
-      JSON.stringify([member]),
+      JSON.stringify([memberRecord]),
       remainingRuns,
       now,
       now,
@@ -459,7 +480,7 @@ export function startCaseTx(
       runId,
       caseId,
       triggerPostId,
-      member.id,
+      baseMember.id,
       workspaceRow.id,
       input.adapter,
       input.purpose,

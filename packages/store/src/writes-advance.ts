@@ -13,8 +13,6 @@ import {
   type SendState,
   type StopEvidence,
   type TerminalRunStatus,
-  type TurnStage,
-  type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
@@ -34,6 +32,14 @@ import {
 } from './return-holds.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { assertWriteLockAvailable } from './writes-case-multi.ts';
+import {
+  hasActiveSiblingsInNonBlindConsult,
+  isRecoverableReservationError,
+  loadWorkspaceProbeById,
+  normalizeOptionalKey,
+  recordDeferredPeerFailure,
+  resolveRunStageFromInput,
+} from './writes-case-reserve.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface AdvanceBroadcastSpec {
@@ -77,9 +83,20 @@ export interface AdvanceReservationPlan {
   readonly solicitPostId?: number;
 }
 
+export interface AskHumanPostSpec {
+  readonly fromMember: string;
+  readonly sourceRunId: string;
+  readonly refPostId?: number | null;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
 export interface AdvancePlanOutcome {
   readonly broadcast?: AdvanceBroadcastSpec;
+  readonly askHumanPost?: AskHumanPostSpec;
+  readonly askHumanPosts?: readonly AskHumanPostSpec[];
   readonly refundAskPostIds?: readonly number[];
+  readonly recordDeferredPeerFailureReason?: string;
+  readonly isIntermediatePeerAction?: boolean;
   readonly reserve?: AdvanceReservationPlan;
   readonly transitionToWaiting?: { readonly exitFact: ProtocolExitFact };
   readonly transitionToClosed?: { readonly exitFact: ProtocolExitFact };
@@ -144,95 +161,22 @@ const INVALID_DELIVERY_WAIT_REASONS: ReadonlySet<string> = new Set([
   'invalid_action',
   'action_parse_incomplete',
   'review_unverified',
+  'blind_review_pending',
 ]);
 
-function normalizeOptionalKey(value: string | null | undefined): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function isRecoverableReservationError(err: unknown): { recoverable: boolean; reason: string; isBudget: boolean } {
-  if (!(err instanceof ContractError)) return { recoverable: false, reason: 'unexpected_error', isBudget: false };
-  if (err.code === ERROR_CODES.BUSY) return { recoverable: true, reason: err.reason ?? 'workspace_busy', isBudget: false };
-  if (err.code === ERROR_CODES.REQUEST_CONFLICT) return { recoverable: true, reason: err.reason ?? 'request_conflict', isBudget: false };
-  if (err.code === ERROR_CODES.INVALID_INPUT) {
-    const r = err.reason ?? (typeof err.details?.['reason'] === 'string' ? err.details['reason'] : '');
-    if (r === 'budget_exhausted' || r === 'return_hold_insufficient') {
-      return { recoverable: true, reason: r, isBudget: true };
-    }
-  }
-  return { recoverable: false, reason: err.reason ?? err.code, isBudget: false };
-}
-
-function resolveRunStage(
-  inputJson: string,
-  template: CaseTemplate,
-  purpose: string,
-): { readonly stage: TurnStage; readonly cycle?: number } {
-  const parsed = parseJsonObject(inputJson);
-  const tc = parsed['turnContext'] as Record<string, unknown> | undefined;
-  const cycle = typeof tc?.['cycle'] === 'number' && Number.isSafeInteger(tc['cycle']) ? tc['cycle'] : undefined;
-  if (typeof tc?.['stage'] === 'string') {
-    return { stage: tc['stage'] as TurnStage, ...(cycle !== undefined ? { cycle } : {}) };
-  }
-  if (template === 'consult') return { stage: 'consult' };
-  if (template === 'salon') return { stage: 'salon_turn' };
-  if (template === 'review_loop') {
-    return { stage: purpose === 'review' ? 'review' : purpose === 'rework' ? 'rework' : 'implement' };
-  }
-  return { stage: 'single' };
-}
-
-function loadWorkspaceProbeById(db: SqliteDatabaseLike, wsId: string): WorkspaceProbeResult | null {
-  const row = db
-    .prepare(`SELECT checkout_key, checkout_root, repo_key, lifecycle_json FROM workspaces WHERE id = ?`)
-    .get(wsId) as { checkout_key: string; checkout_root: string; repo_key: string; lifecycle_json: string } | undefined;
-  if (!row) return null;
-  const lc = parseJsonObject(row.lifecycle_json);
-  return {
-    cwd: row.checkout_root,
-    checkoutRoot: row.checkout_root,
-    checkoutKey: row.checkout_key,
-    repoKey: row.repo_key,
-    cwdRel: '.',
-    gitState: (lc['gitState'] as WorkspaceProbeResult['gitState']) ?? 'git',
-    ...(typeof lc['gitProbeAnchor'] === 'string' ? { gitProbeAnchor: lc['gitProbeAnchor'] } : {}),
-  };
-}
-
-function hasActiveSiblingsInNonBlindConsult(
-  db: SqliteDatabaseLike,
-  caseRow: { readonly id: string; readonly template: CaseTemplate; readonly segment: number; readonly config_json: string },
-  excludeRunId: string,
-): boolean {
-  if (caseRow.template !== 'consult') return false;
-  const cfg = parseJsonObject(caseRow.config_json);
-  if (cfg['independentReview'] === true) return false;
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM runs
-       WHERE case_id = ? AND segment = ? AND id != ? AND status IN ('starting', 'running', 'stopping')`,
-    )
-    .get(caseRow.id, caseRow.segment, excludeRunId) as { cnt?: number } | undefined;
-  return Number(row?.cnt ?? 0) > 0;
-}
-
-function recordDeferredPeerFailure(
+function insertSystemControlPost(
   db: SqliteDatabaseLike,
   caseId: string,
-  configJson: string,
-  reason: string,
+  segment: number,
+  requestId: string,
+  payload: Readonly<Record<string, unknown>>,
+  receipt: Readonly<Record<string, unknown>>,
   now: string,
 ): void {
-  const cfg = parseJsonObject(configJson);
-  const existing = Array.isArray(cfg['peerActionFailures']) ? [...(cfg['peerActionFailures'] as string[])] : [];
-  existing.push(reason);
-  db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
-    JSON.stringify({ ...cfg, peerActionFailures: existing }),
-    now,
-    caseId,
-  );
+  db.prepare(
+    `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+     VALUES (?, ?, 'control', ?, ?, ?, ?)`,
+  ).run(caseId, segment, requestId, JSON.stringify(payload), JSON.stringify(receipt), now);
 }
 
 /**
@@ -351,17 +295,12 @@ export function settleRunAndAdvanceWithSavepointTx(
     }
 
     const isCurrentRunningSegment = caseRow.state === 'running' && run.segment === caseRow.segment;
-    const runStageInfo = resolveRunStage(run.input_json, caseRow.template, run.purpose);
+    const runStageInfo = resolveRunStageFromInput(run.input_json, caseRow.template, run.purpose);
 
     let replyPostId: number | null = null;
     if (input.reply) {
       const rIns = db
-        .prepare(
-          `INSERT INTO posts (
-             case_id, segment, kind, from_member, to_members_json,
-             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-           ) VALUES (?, ?, 'reply', ?, NULL, ?, ?, NULL, ?, NULL, ?)`,
-        )
+        .prepare(`INSERT INTO posts (case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at) VALUES (?, ?, 'reply', ?, ?, ?, ?, ?)`)
         .run(run.case_id, run.segment, run.member_id, input.reply.refPostId, run.id, JSON.stringify(input.reply.payload), now);
       replyPostId = Number(rIns.lastInsertRowid);
     }
@@ -372,27 +311,17 @@ export function settleRunAndAdvanceWithSavepointTx(
     if (input.delivery) {
       // 初始落库 effective: false；仅在 commitEffectiveDeliveryV 确认推进 current_v 后再标记 effective: true，防止 stoppedDuringSettlement 留下未核验交付被 close(acceptVersion) 误采纳
       const dIns = db
-        .prepare(
-          `INSERT INTO posts (
-             case_id, segment, kind, from_member, to_members_json,
-             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-           ) VALUES (?, ?, 'delivery', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
-        )
-        .run(
-          run.case_id,
-          run.segment,
-          run.member_id,
-          run.id,
-          JSON.stringify({ ...input.delivery.payload, effective: false }),
-          now,
-        );
+        .prepare(`INSERT INTO posts (case_id, segment, kind, from_member, source_run_id, payload_json, created_at) VALUES (?, ?, 'delivery', ?, ?, ?, ?)`)
+        .run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify({ ...input.delivery.payload, effective: false }), now);
       deliveryPostId = Number(dIns.lastInsertRowid);
     }
 
     db.prepare(`UPDATE cases SET remaining_runs = ?, return_holds_json = ?, updated_at = ? WHERE id = ?`)
       .run(remainingRuns, serializeReturnHolds(holds), now, caseRow.id);
 
-    if (!isCurrentRunningSegment) {
+    const isInlinePeerChild = parseJsonObject(run.input_json)['inlinePeerAsk'] === true;
+    // 轮内 peer-ask 子 Run 结算绝不独立推进或改写 Case 状态（含 stoppedDuringSettlement 隔离）
+    if (isInlinePeerChild || !isCurrentRunningSegment) {
       return {
         caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
@@ -401,8 +330,25 @@ export function settleRunAndAdvanceWithSavepointTx(
       };
     }
 
-    // 结算中已停止（含强降 unknown 情形）：严禁继续进入 planAdvance 广播或派发！
+    // 结算中已停止（含强降 unknown 情形）：严禁继续进入 planAdvance 广播或派发；
+    // 若同段仍有其他未停止（非 stopping）的非轮内兄弟 Run 在途，暂不提前翻 waiting，让其余在途兄弟正常收尾
     if (input.stoppedDuringSettlement === true) {
+      const otherUnstoppedSiblings = (
+        db
+          .prepare(
+            `SELECT input_json FROM runs
+             WHERE case_id = ? AND segment = ? AND id != ? AND status IN ('starting', 'running')`,
+          )
+          .all(caseRow.id, caseRow.segment, run.id) as Array<{ input_json: string }>
+      ).some((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] !== true);
+      if (otherUnstoppedSiblings) {
+        return {
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+          revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
+          deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
+          savepointRolledBack: false, exitFact: null, idempotentReplay: false,
+        };
+      }
       const nextRev = caseRow.revision + 1;
       const stopFact = buildProtocolExitFact({
         class: isUnknown ? 'fault' : 'interrupted',
@@ -416,14 +362,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       });
       db.prepare(`UPDATE cases SET state = 'waiting', reason = ?, revision = ?, updated_at = ? WHERE id = ?`)
         .run(stopFact.reason, nextRev, now, caseRow.id);
-      db.prepare(
-        `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-         VALUES (?, ?, 'control', ?, ?, ?, ?)`,
-      ).run(
-        caseRow.id, run.segment, `sys:settle:${run.id}:r${nextRev}`,
-        JSON.stringify({ action: 'pause', source: 'settlement', stoppedDuringSettlement: true, exit: stopFact }),
-        JSON.stringify({ caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: stopFact }),
-        now,
+      insertSystemControlPost(
+        db, caseRow.id, run.segment, `sys:settle:${run.id}:r${nextRev}`,
+        { action: 'pause', source: 'settlement', stoppedDuringSettlement: true, exit: stopFact },
+        { caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: stopFact }, now,
       );
       return {
         caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
@@ -438,7 +380,9 @@ export function settleRunAndAdvanceWithSavepointTx(
       if (!deliveryPostId) return;
       const waitReason = planOutcome?.transitionToWaiting?.exitFact.reason;
       const isIntermediatePeerAction =
-        planOutcome?.reserve?.kind === 'ask_peer' || planOutcome?.reserve?.kind === 'handover';
+        planOutcome?.isIntermediatePeerAction === true ||
+        planOutcome?.reserve?.kind === 'ask_peer' ||
+        planOutcome?.reserve?.kind === 'handover';
       const invalidated =
         isIntermediatePeerAction ||
         (waitReason !== undefined && INVALID_DELIVERY_WAIT_REASONS.has(waitReason));
@@ -464,7 +408,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       if (!check.recoverable) throw err;
       commitEffectiveDeliveryV(null);
       if (hasActiveSiblingsInNonBlindConsult(db, caseRow, run.id)) {
-        recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, check.reason, now);
+        recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, check.reason, now, {
+          segment: caseRow.segment,
+          solicitPostId: caseRow.current_q,
+        });
         return {
           caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
@@ -485,14 +432,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       });
       db.prepare(`UPDATE cases SET state = 'waiting', reason = ?, revision = ?, updated_at = ? WHERE id = ?`)
         .run(planErrFact.reason, nextRev, now, caseRow.id);
-      db.prepare(
-        `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-         VALUES (?, ?, 'control', ?, ?, ?, ?)`,
-      ).run(
-        caseRow.id, caseRow.segment, `sys:plan-err:${run.id}:r${nextRev}`,
-        JSON.stringify({ action: 'pause', source: 'plan_advance_recoverable', exit: planErrFact }),
-        JSON.stringify({ caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: planErrFact }),
-        now,
+      insertSystemControlPost(
+        db, caseRow.id, caseRow.segment, `sys:plan-err:${run.id}:r${nextRev}`,
+        { action: 'pause', source: 'plan_advance_recoverable', exit: planErrFact },
+        { caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: planErrFact }, now,
       );
       return {
         caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
@@ -527,30 +470,43 @@ export function settleRunAndAdvanceWithSavepointTx(
       }
     }
 
+    if (plan.recordDeferredPeerFailureReason) {
+      recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, plan.recordDeferredPeerFailureReason, now, {
+        segment: caseRow.segment,
+        solicitPostId: caseRow.current_q,
+      });
+    }
+
     let broadcastPostId: number | null = null;
     if (plan.broadcast) {
       const bIns = db
-        .prepare(
-          `INSERT INTO posts (
-             case_id, segment, kind, from_member, to_members_json,
-             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-           ) VALUES (?, ?, 'gather', NULL, ?, ?, NULL, NULL, ?, NULL, ?)`,
-        )
-        .run(
-          caseRow.id,
-          caseRow.segment,
-          plan.broadcast.toMembers ? JSON.stringify(plan.broadcast.toMembers) : null,
-          plan.broadcast.refPostId,
-          JSON.stringify({ ...plan.broadcast.payload, kind: plan.broadcast.kind }),
-          now,
-        );
+        .prepare(`INSERT INTO posts (case_id, segment, kind, to_members_json, ref_post_id, payload_json, created_at) VALUES (?, ?, 'gather', ?, ?, ?, ?)`)
+        .run(caseRow.id, caseRow.segment, plan.broadcast.toMembers ? JSON.stringify(plan.broadcast.toMembers) : null, plan.broadcast.refPostId, JSON.stringify({ ...plan.broadcast.payload, kind: plan.broadcast.kind }), now);
       broadcastPostId = Number(bIns.lastInsertRowid);
+    }
+
+    const askHumanSpecs: readonly AskHumanPostSpec[] =
+      plan.askHumanPosts && plan.askHumanPosts.length > 0
+        ? plan.askHumanPosts
+        : plan.askHumanPost
+          ? [plan.askHumanPost]
+          : [];
+    const createdAskHumanPostIds: number[] = [];
+    for (const qSpec of askHumanSpecs) {
+      const qIns = db
+        .prepare(`INSERT INTO posts (case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at) VALUES (?, ?, 'question', ?, ?, ?, ?, ?)`)
+        .run(caseRow.id, caseRow.segment, qSpec.fromMember, qSpec.refPostId ?? null, qSpec.sourceRunId, JSON.stringify({ ...qSpec.payload, kind: 'ask_human' }), now);
+      createdAskHumanPostIds.push(Number(qIns.lastInsertRowid));
     }
 
     if (!plan.reserve) {
       if (plan.transitionToWaiting || plan.transitionToClosed) {
         const targetState = plan.transitionToClosed ? 'closed' : 'waiting';
         const rawFact = (plan.transitionToClosed ?? plan.transitionToWaiting)!.exitFact;
+        const mergedQIds =
+          createdAskHumanPostIds.length > 0
+            ? createdAskHumanPostIds
+            : rawFact.anchor.questionPostIds;
         const fact = buildProtocolExitFact({
           class: rawFact.class,
           reason: rawFact.reason,
@@ -558,6 +514,7 @@ export function settleRunAndAdvanceWithSavepointTx(
             ...rawFact.anchor,
             ...(deliveryPostId && !rawFact.anchor.deliveryPostId ? { deliveryPostId } : {}),
             ...(broadcastPostId && !rawFact.anchor.broadcastPostId ? { broadcastPostId } : {}),
+            ...(mergedQIds && mergedQIds.length > 0 ? { questionPostIds: mergedQIds } : {}),
           },
         });
         const nextRev = caseRow.revision + 1;
@@ -568,14 +525,10 @@ export function settleRunAndAdvanceWithSavepointTx(
           db.prepare(`UPDATE workspaces SET owner_case_id = NULL, updated_at = ? WHERE owner_case_id = ? AND writer_run_id IS NULL`)
             .run(now, caseRow.id);
         }
-        db.prepare(
-          `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-           VALUES (?, ?, 'control', ?, ?, ?, ?)`,
-        ).run(
-          caseRow.id, caseRow.segment, `sys:settle:${run.id}:r${nextRev}`,
-          JSON.stringify({ action: targetState === 'closed' ? 'close' : 'pause', source: 'settlement', exit: fact }),
-          JSON.stringify({ caseId: caseRow.id, state: targetState, revision: nextRev, exit: fact }),
-          now,
+        insertSystemControlPost(
+          db, caseRow.id, caseRow.segment, `sys:settle:${run.id}:r${nextRev}`,
+          { action: targetState === 'closed' ? 'close' : 'pause', source: 'settlement', exit: fact },
+          { caseId: caseRow.id, state: targetState, revision: nextRev, exit: fact }, now,
         );
         return {
           caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: targetState,
@@ -704,7 +657,23 @@ export function settleRunAndAdvanceWithSavepointTx(
           if (Number(lockRes.changes) !== 1) throw new ContractError(ERROR_CODES.BUSY, '后继预留写锁冲突。', { reason: 'workspace_busy' });
         }
 
-        const runInput = { ...(spec.inputPayload ?? {}), ...(spec.turnContext ? { turnContext: spec.turnContext } : {}), ...(broadcastPostId ? { broadcastPostId } : {}) };
+        const resolvedTurnContext = spec.turnContext
+          ? {
+              ...spec.turnContext,
+              ...(resPlan.setCurrentQ && triggerPostId && !spec.turnContext.solicitPostId
+                ? { solicitPostId: triggerPostId }
+                : {}),
+              ...(broadcastPostId && plan.broadcast?.kind === 'gather' && !spec.turnContext.broadcastPostId
+                ? { broadcastPostId }
+                : {}),
+            }
+          : undefined;
+        const runInput = {
+          ...(spec.inputPayload ?? {}),
+          ...(resolvedTurnContext ? { turnContext: resolvedTurnContext } : {}),
+          ...(resPlan.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
+          ...(broadcastPostId ? { broadcastPostId } : {}),
+        };
         db.prepare(
           `INSERT INTO runs (
              id, case_id, segment, trigger_post_id, member_id, workspace_id,
@@ -739,7 +708,10 @@ export function settleRunAndAdvanceWithSavepointTx(
 
       // 非盲 consult 仍有活跃兄弟 Run 时延迟退出，避免提前切为 waiting 丢弃后续齐卷
       if (hasActiveSiblingsInNonBlindConsult(db, caseRow, run.id)) {
-        recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, check.reason, now);
+        recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, check.reason, now, {
+          segment: caseRow.segment,
+          solicitPostId: caseRow.current_q,
+        });
         return {
           caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
@@ -763,14 +735,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       const nextRev = caseRow.revision + 1;
       db.prepare(`UPDATE cases SET state = 'waiting', reason = ?, revision = ?, updated_at = ? WHERE id = ?`)
         .run(waitFact.reason, nextRev, now, caseRow.id);
-      db.prepare(
-        `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-         VALUES (?, ?, 'control', ?, ?, ?, ?)`,
-      ).run(
-        caseRow.id, caseRow.segment, `sys:settle-sp:${run.id}:r${nextRev}`,
-        JSON.stringify({ action: 'pause', source: 'savepoint_rollback', reserveKind: resPlan.kind, exit: waitFact }),
-        JSON.stringify({ caseId: caseRow.id, state: 'waiting', revision: nextRev, reserveKind: resPlan.kind, exit: waitFact, savepointRolledBack: true }),
-        now,
+      insertSystemControlPost(
+        db, caseRow.id, caseRow.segment, `sys:settle-sp:${run.id}:r${nextRev}`,
+        { action: 'pause', source: 'savepoint_rollback', reserveKind: resPlan.kind, exit: waitFact },
+        { caseId: caseRow.id, state: 'waiting', revision: nextRev, reserveKind: resPlan.kind, exit: waitFact, savepointRolledBack: true }, now,
       );
 
       return {

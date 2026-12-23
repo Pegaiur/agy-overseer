@@ -34,6 +34,7 @@ export interface StartMultiCaseInput {
   readonly workspace: WorkspaceProbeResult;
   readonly workspaceKind?: WorkspaceKind;
   readonly baseCommit?: string | null;
+  readonly workspaceLifecycleExtra?: Readonly<Record<string, unknown>>;
   readonly planInput: RawCasePlanInput;
   readonly compiledPlan?: CompiledCasePlan;
   readonly caseId?: string;
@@ -143,6 +144,7 @@ function ensureWorkspaceForMulti(
   workspace: WorkspaceProbeResult,
   workspaceKind: WorkspaceKind,
   baseCommit: string | null,
+  lifecycleExtra: Readonly<Record<string, unknown>> | undefined,
   now: string,
 ): WorkspaceLockRow {
   const existing = db
@@ -151,12 +153,26 @@ function ensureWorkspaceForMulti(
        FROM workspaces WHERE checkout_key = ?`,
     )
     .get(workspace.checkoutKey) as WorkspaceLockRow | undefined;
-  if (existing) return existing;
+  if (existing) {
+    // 严禁在 direct 共享工作区覆写 lifecycle_json（避免并发 Case 互相篡改 cwdRel / worktreeCwd）
+    if (workspaceKind === 'worktree' && lifecycleExtra && Object.keys(lifecycleExtra).length > 0) {
+      const merged = { ...parseJsonObject(existing.lifecycle_json), ...lifecycleExtra };
+      const mergedJson = JSON.stringify(merged);
+      db.prepare(`UPDATE workspaces SET lifecycle_json = ?, updated_at = ? WHERE id = ?`).run(
+        mergedJson,
+        now,
+        existing.id,
+      );
+      return { ...existing, lifecycle_json: mergedJson };
+    }
+    return existing;
+  }
 
   const wsId = `ws-${crypto.randomUUID()}`;
   const lifecycle = {
     gitState: workspace.gitState,
     ...(workspace.gitProbeAnchor ? { gitProbeAnchor: workspace.gitProbeAnchor } : {}),
+    ...(lifecycleExtra ?? {}),
   };
   db.prepare(
     `INSERT INTO workspaces (
@@ -329,7 +345,14 @@ export function startMultiMemberCaseTx(
     checkBatchKeyConflicts(db, launchSpecs);
 
     const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
-    const wsRow = ensureWorkspaceForMulti(db, input.workspace, input.workspaceKind ?? 'direct', input.baseCommit ?? null, now);
+    const wsRow = ensureWorkspaceForMulti(
+      db,
+      input.workspace,
+      input.workspaceKind ?? 'direct',
+      input.baseCommit ?? null,
+      input.workspaceLifecycleExtra,
+      now,
+    );
     const writers = launchSpecs.filter((s) => s.access === 'write');
     if (writers.length > 1) {
       throw new ContractError(ERROR_CODES.BUSY, '同案同检出禁止并发多写。', { reason: 'workspace_busy' });
@@ -348,10 +371,14 @@ export function startMultiMemberCaseTx(
       ...(plan.salonEnd !== undefined ? { salonEnd: plan.salonEnd } : {}),
       ...(plan.maxRounds !== undefined ? { maxRounds: plan.maxRounds } : {}),
       codexDefaultEphemeral: plan.codexDefaultEphemeral,
+      caseCwd: input.workspace.cwd,
+      caseCwdRel: input.workspace.cwdRel,
       pendingWakes: [],
       ...(plan.entryPaths ? { entryPaths: [...plan.entryPaths] } : {}),
       ...(plan.imagePaths ? { imagePaths: [...plan.imagePaths] } : {}),
       ...(plan.scope ? { scope: [...plan.scope] } : {}),
+      ...(plan.sourceRunId ? { sourceRunId: plan.sourceRunId } : {}),
+      ...(plan.sourceMode ? { sourceMode: plan.sourceMode } : {}),
     };
 
     const remainingRuns = plan.maxRuns - launchSpecs.length;

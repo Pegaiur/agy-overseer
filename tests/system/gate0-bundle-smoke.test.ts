@@ -181,15 +181,18 @@ test('仓外零 node_modules 临时目录运行打包后的 run-mcp.mjs 与 run-
         rpc.waitResponse(4, 10_000),
       ])) as Array<{
         result: {
-          structuredContent: { ok: boolean; data: { items: unknown[] } };
+          structuredContent: {
+            ok: boolean;
+            data: { projects?: unknown[]; runs?: unknown[] };
+          };
           content: Array<{ text: string }>;
         };
       }>;
 
       assert.equal(callA.result.structuredContent.ok, true);
       assert.equal(callB.result.structuredContent.ok, true);
-      assert.ok(Array.isArray(callA.result.structuredContent.data.items));
-      assert.ok(Array.isArray(callB.result.structuredContent.data.items));
+      assert.ok(Array.isArray(callA.result.structuredContent.data.projects));
+      assert.ok(Array.isArray(callB.result.structuredContent.data.runs));
 
       const stateAfterStart = readRuntimeState(path.join(pluginDataDir, 'sidecar-runtime.json'));
       assert.ok(stateAfterStart);

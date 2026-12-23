@@ -34,6 +34,7 @@ export interface SidecarHttpServerOptions {
   readonly driverIds: readonly string[];
   readonly service: SidecarService;
   readonly getActivityCounts: () => EngineActivityCounts;
+  readonly onPeerAsk?: (body: Record<string, unknown>) => Promise<unknown>;
   readonly idleTimeoutMs?: number;
   readonly onDrainShutdown: () => Promise<void>;
 }
@@ -415,7 +416,97 @@ export async function createSidecarHttpServer(
       return;
     }
 
-    // 5. POST /v1/call
+    // 5. POST /v1/peer-ask（轮内 peer-mcp 专用通道，完全脱离父 Run #runQueues）
+    if (req.method === 'POST' && urlPath === '/v1/peer-ask') {
+      if (draining) {
+        sendJson(res, 503, {
+          ok: false,
+          instanceId,
+          profile,
+          ipcMajor: IPC_MAJOR,
+          error: {
+            code: ERROR_CODES.SIDECAR_OFFLINE,
+            message: 'Sidecar 正在排空关闭，未受理轮内问询。',
+            reason: 'draining',
+          },
+        });
+        return;
+      }
+      if (!options.onPeerAsk) {
+        sendJson(res, 501, {
+          ok: false,
+          instanceId,
+          profile,
+          ipcMajor: IPC_MAJOR,
+          error: {
+            code: ERROR_CODES.UNSUPPORTED,
+            message: '当前 Sidecar 未启用轮内 peer-ask 通道。',
+            reason: 'peer_ask_unsupported',
+          },
+        });
+        return;
+      }
+
+      armIdleTimer();
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBodyLimited(req, MAX_IPC_BODY_BYTES);
+      } catch (err) {
+        const ce =
+          err instanceof ContractError
+            ? err
+            : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
+        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
+          ok: false,
+          instanceId,
+          profile,
+          ipcMajor: IPC_MAJOR,
+          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
+        });
+        return;
+      }
+
+      try {
+        const data = await options.onPeerAsk(body);
+        if (!draining) armIdleTimer();
+        sendJson(res, 200, {
+          ok: true,
+          instanceId,
+          profile,
+          ipcMajor: IPC_MAJOR,
+          data,
+        });
+      } catch (err) {
+        if (err instanceof ContractError) {
+          sendJson(res, mapContractErrorToHttpStatus(err.code), {
+            ok: false,
+            instanceId,
+            profile,
+            ipcMajor: IPC_MAJOR,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.reason ? { reason: err.reason } : {}),
+              ...(err.details ? { details: err.details } : {}),
+            },
+          });
+          return;
+        }
+        sendJson(res, 500, {
+          ok: false,
+          instanceId,
+          profile,
+          ipcMajor: IPC_MAJOR,
+          error: {
+            code: ERROR_CODES.INTERNAL_ERROR,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+      }
+      return;
+    }
+
+    // 6. POST /v1/call
     if (req.method === 'POST' && urlPath === '/v1/call') {
       if (draining) {
         sendJson(res, 503, {

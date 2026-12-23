@@ -203,14 +203,23 @@ export function validateOvsrActionObject(raw: unknown): OvsrActionParseResult {
   return failInvalid(`不支持的动作类型：${String(action)}`);
 }
 
-/** 结合 TurnContext 校验阶段 outcome（区分漏写与非法；ask_reply 免受父阶段校验）。 */
+/** 结合 TurnContext 校验阶段 outcome 与深度 1 直连禁令（PEER_MAX_DEPTH=1）。 */
 export function validateActionForStage(
   parsed: OvsrActionParseResult,
   turnContext: ProtocolTurnContext,
 ): OvsrActionParseResult {
   if (!parsed.ok || !parsed.action) return parsed;
+  if (turnContext.via === 'ask_reply') {
+    if (parsed.action.action === 'ask_peer' || parsed.action.action === 'handover') {
+      return failInvalid(
+        `深度 1 答疑回合禁止继续发起 ${parsed.action.action}（PEER_MAX_DEPTH=1）。`,
+        'invalid_action',
+        { implicit: parsed.implicit, action: parsed.action },
+      );
+    }
+    return parsed;
+  }
   if (parsed.action.action !== 'complete') return parsed;
-  if (turnContext.via === 'ask_reply') return parsed;
 
   const outcome = parsed.action.outcome;
   if (turnContext.stage === 'review') {

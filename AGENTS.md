@@ -31,6 +31,7 @@
 | [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
 | [kernel-store.md](docs/specs/kernel-store.md) | 协议核心、`overseer-v4.sqlite` 4 表 `STRICT` Schema、单事务写路径、`unknown`/`release`、`recover()`、8s 停稳与环境清洗 | 修改错误码/意图/结算决策、SQLite Schema/事务/锁、崩溃恢复、进程树停稳或 `.done` 信号前必读 |
 | [drivers.md](docs/specs/drivers.md) | 驱动注册表、公共 ACP、`agy-acp`、图片/Wire 用量、`worktrees`/`ReviewBasis` 三态、统一 `source-context` 与投递记账 | 修改驱动能力/ACP 协议、`agy-acp`、`worktrees`、`source-context` 或 Sidecar 派发装配前必读 |
+| [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审过滤、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
 
 ## 轻量文档准入（Tier 0 / 1 / 2）
 

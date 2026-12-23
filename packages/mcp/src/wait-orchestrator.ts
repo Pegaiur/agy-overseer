@@ -417,6 +417,7 @@ export async function runWaitOrchestrator(
         }
         const run = res.data;
         const unresolved = run.isUnresolvedUnknown ? [run.runId] : undefined;
+        const isBlindHidden = run.hidden === true || run.blindPending === true;
         if (isActiveRunStatus(run.status)) {
           return {
             ref: t.ref,
@@ -427,7 +428,7 @@ export async function runWaitOrchestrator(
             segment: run.segment,
             status: run.status,
             ...(run.reason ? { reason: run.reason } : {}),
-            ...(run.activityText ? { summary: run.activityText } : {}),
+            ...(!isBlindHidden && run.activityText ? { summary: run.activityText } : {}),
           };
         }
         if (isTerminalRunStatus(run.status)) {

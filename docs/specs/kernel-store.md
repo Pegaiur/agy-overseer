@@ -1,6 +1,6 @@
 # kernel-store — 协议核心、SQLite 4 表账本与进程停稳契约
 
-> 覆盖域：核心错误码与封闭 13 字段错误分支、`canonicalIntent` / `ExitFact` / `ExitEnvelope`、`overseer-v4.sqlite`（`user_version = 5`）4 表 `STRICT` Schema 与 10 索引、单事务 `BEGIN IMMEDIATE` 写路径、写锁与 `unknown`/`release`、`recover()` 崩溃恢复、8s 四阶段 `process-tree` 停稳、环境清洗、`.done` 信号与 `IpcClient` 重连边界。
+> 覆盖域：核心错误码与封闭 13 字段错误分支、`canonicalIntent` / `ExitFact` / `ExitEnvelope`、`overseer-v4.sqlite`（`user_version = 5`）4 表 `STRICT` Schema 与 10 索引、单事务 `BEGIN IMMEDIATE` + `SAVEPOINT ovsr_advance_sp`、`visibility.ts` 单一盲审过滤、`return_holds_json`、写锁与 `unknown`/`release`、`recover()`、8s 停稳、环境清洗、`.done` 信号与 `IpcClient` 重连边界。
 
 ## 边界红线
 
@@ -34,7 +34,7 @@
 
 ### SQLite 账本、驱动与 Sidecar 编排（`@ovsr/store` / `@ovsr/drivers` / `@ovsr/sidecar`）
 - Schema 与动态入口：`packages/store/src/schema.ts#initializeAndVerifySchema`、`packages/store/src/index.ts#openStore`
-- 写路径与投影：`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`、`packages/store/src/writes-case-control.ts#pauseCaseTx`、`packages/store/src/writes-case-control.ts#closeCaseTx`、`packages/store/src/queries.ts#listPendingWakesRead`
+- 写路径与投影：`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/writes-case-multi.ts#startMultiMemberCaseTx`、`packages/store/src/writes-advance.ts#settleRunAndAdvanceWithSavepointTx`、`packages/store/src/writes-resume.ts#resumeCaseTx`、`packages/store/src/writes-case-reserve.ts#reserveCaseRunsTx`、`packages/store/src/writes-case-reserve.ts#reserveInlinePeerAskTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`、`packages/store/src/visibility.ts#buildBlindVisibilityContext`、`packages/store/src/return-holds.ts#consumeReturnHold`、`packages/store/src/queries-views.ts#queryArtifactView`
 - 驱动抽象与注册表：`packages/drivers/src/types.ts#DriverAdapter`、`packages/drivers/src/fake-driver.ts#createFakeDriver`、`packages/drivers/src/registry.ts#DriverRegistry`
 - Sidecar 引擎与 HTTP IPC：`packages/sidecar/src/case-engine.ts#CaseEngine`、`packages/sidecar/src/service.ts#SidecarService`、`packages/sidecar/src/http-server.ts#createSidecarHttpServer`、`packages/sidecar/src/lock.ts#acquireSingleFlightLock`、`packages/sidecar/src/entry.ts#startSidecar`
 
@@ -57,7 +57,7 @@
 | `posts_request_uq` | 部分唯一索引 | `posts(request_id)` | `WHERE request_id IS NOT NULL`（跨端幂等唯一锚点） |
 | `posts_run_kind_uq` | 部分唯一索引 | `posts(source_run_id, kind)` | `WHERE source_run_id IS NOT NULL AND kind IN ('delivery','gather')` |
 | `posts_reply_uq` | 部分唯一索引 | `posts(ref_post_id, from_member)` | `WHERE kind='reply' AND ref_post_id IS NOT NULL AND from_member IS NOT NULL` |
-| `posts_gather_uq` | 部分唯一索引 | `posts(case_id, segment, kind)` | `WHERE kind='gather'` |
+| `posts_gather_uq` | 部分唯一索引 | `posts(ref_post_id)` | `WHERE kind='gather' AND ref_post_id IS NOT NULL`（按征询引用唯一，支持同段 `ask_gather` + `gather`） |
 | `runs_active_session_uq` | 部分唯一索引 | `runs(session_key)` | `WHERE session_key IS NOT NULL AND released_at IS NULL`（含未释放 `unknown` 互斥） |
 | `runs_active_memory_uq` | 部分唯一索引 | `runs(memory_key)` | `WHERE memory_key IS NOT NULL AND released_at IS NULL`（含未释放 `unknown` 互斥） |
 | `cases_list_idx` | 普通索引 | `cases(updated_at DESC, id DESC)` | 支撑 `listCases` 稳定键集分页 |
@@ -142,18 +142,19 @@
 | 仓外零 `node_modules` 静态包 `dispatch -> query -> wait` 闭环 | `scripts/build.ts#buildAll`、`packages/mcp/src/entry.ts#createMcpServer` | `tests/system/gate1-crash-and-bundle.test.ts` |
 | `legacy-compat.ts` 读边界兼容（`<= 80` 行硬上限） | `packages/protocol/src/legacy-compat.ts#normalizeLegacyWaitingExit` | `tests/unit/protocol/protocol-w1a.test.ts` |
 
-### 7. 事务与运行态并发隔离原则
+### 7. 多成员 `SAVEPOINT ovsr_advance_sp`、单一盲审过滤与 `return_holds_json` 事务不变量（W3）
 
-- **单事务同步边界**：所有 SQLite 写入通过 `packages/store/src/db-types.ts#runImmediateTransaction` 以 `BEGIN IMMEDIATE` 同步提交，事务内仅执行确定性纯计算（如 `decideSingleSettlement` 与 `isWithinRootWin`），确保数据库锁持有时间为亚毫秒级。
-- **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 为全仓唯一加载 `node:sqlite` 的动态入口；`run-mcp.mjs` 静态包与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
-- **只读探测与信号隔离**：`probeWorkspace` 全程设置 `GIT_OPTIONAL_LOCKS=0` 与 `GIT_TERMINAL_PROMPT=0` 防修改目标仓库索引；`.done` 信号默认落 `RuntimeLayout.signalsDir`（`next` 为 `<temp>/agy-overseer-next-signals`），与现役目录物理隔离。
+- **单事务 + `SAVEPOINT ovsr_advance_sp` 边界**：外层 `BEGIN IMMEDIATE` 结算 Run 终态、释放写锁、落盘 reply/delivery、执行 `planAdvance` 与广播写入；仅后继预留包入 `SAVEPOINT ovsr_advance_sp`，遇可恢复错误（`BUSY`/`REQUEST_CONFLICT`/`budget_exhausted`/`return_hold_insufficient`）局部回滚消除半批 Run/孤儿帖/部分扣款，同时保留已成立交付与广播并切入 `waiting`；`publishBroadcastAndReserveTx` 与 `reserveCaseRunsTx` / `reserveInlinePeerAskTx` 各自使用独立原子事务。
+- **`visibility.ts` 单一盲审过滤**：`buildBlindVisibilityContext` 全案扫描构造隐藏集与 `blockingBlind` 三态，覆盖帖子/Run/Case/10 视图/看板/`artifact`（读盘前拦截）/`reconcile`；`internal_gather` 仅限内部齐卷使用。
+- **`return_holds_json` 防双退不变量**：`ask_peer` 原子预扣 `N+1` 并登记 `return_holds_json[askPostId]=1`；`ask_return` 消耗 hold 不二次扣款，发送前失败恢复 hold 且幂等防双退；轮内 `peer-ask` 仅扣 1 预算且不写 `returnHold`。
+- **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 为全仓唯一加载 `node:sqlite` 的动态入口；`run-mcp.mjs`（含 `peer-server.ts`）与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
 
 ### 8. Sidecar HTTP IPC 原子排空与 5 态 `overseer_wait` 契约（W1B）
 
 | 端点 / 机制 | 关键参数与门禁 | 强制语义与错误返回 |
 | :--- | :--- | :--- |
 | `GET /v1/health`（兼容 `/health`） | 回环 `127.0.0.1`、`Host: 127.0.0.1:<port>`、禁 `Origin` | 返回 `ok`/`ready`/`draining`/`activeRuns`/`activeCases`/`waitingCases`/`ipcMajor: 4`/5 项 `features`/`version`/`instanceId`/`profile`/`port` 与响应头 `X-Overseer-Version`、`X-Overseer-Instance-Id`、`x-ovsr-profile` |
-| `POST /v1/call` | JSON 上限 `256 KiB`（超限 `413`）；排空中直接 `503 SIDECAR_OFFLINE` | 路由 `dispatch`、`case(start/pause/close/release)`、`stop`、`query` 8 视图；合法请求重置 `300_000ms` 空闲计时（`<=0` 禁用） |
+| `POST /v1/call` / `POST /v1/peer-ask` | JSON 上限 `256 KiB`（超限 `413`）；排空中直接 `503 SIDECAR_OFFLINE` | 路由 `dispatch`、`case(start/pause/resume/close/release)`、`stop`、`query` 10 视图与轮内 `peer-ask`；合法请求重置 `300_000ms` 空闲计时（`<=0` 禁用） |
 | `POST /v1/admin/reload` | 强校验 `ifInstanceId`（不符 `409 INSTANCE_MISMATCH`） | 共用原子排空门禁：同步置 `draining=true` 后检 `activeHttpRequests===1` 且无活跃 Run/引擎任务（单独 `waiting` Case 不阻塞）；忙则回滚返 `409 BUSY`，成功返 `202` 刷出后仅触发一次按序关停（IPC → disposeAll → signals.flush → Store → 内核锁） |
 | 5 无头 MCP 核心与防递归 | 封闭输入（拒未知键）、写 `requestId` 禁 `salon.` 前缀、非法参 `-32602` | `hasWorkerRoleEnv` 命中非空角色在 `tools/call` 返 `-32001`/`UNSUPPORTED` 且拦截 Sidecar 启动；其余 5 非 W1 工具规范列出并诚实返 `UNSUPPORTED`；双向 `roots/list` 500ms 超时、同代单飞、`listChanged: true` 才缓存 |
 | `overseer_wait` 5 态与 512 KiB 裁剪 | 原始 `1..64` / 去重 `1..32`；`waitId` 严禁前导零且 `<=280`；入口全锁段 | `pending` / `settled`（含 `unknown`） / `awaiting_human`（含 `fault`） / `superseded`（禁借新段 `exit`） / `error`（未来段永久锁存）；先监听 `.done` 再权威查询 + 15s 兜底 + 绕过缓存终核；按完整 JSON-RPC 字节执行 4 步裁剪，Step 4 返 `TOO_LARGE, next: 'refresh'` |
@@ -167,5 +168,4 @@
 - **单文件精炼拆分**：将 `@ovsr/store` 写路径拆分为 `writes-start-run.ts`、`writes-settle.ts` 与 `writes-control.ts`，全仓单文件严格控制在 600 行以内，远低于 800 行硬上限。
 
 ### 待偿债务（随后续波次清偿）
-- **多代理协作模式与 `SAVEPOINT` 局部回滚**：位置 `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`（Wave 1 仅贯通 `single` 模板结算推进）；偿还条件：Wave 3 落地 `consult` / `review_loop` / `salon`、`SAVEPOINT` 与单一盲审可见性过滤后删行。
-- **Desktop 增配其余 5 个 MCP 工具**：位置 `packages/mcp/src/entry.ts#createMcpServer`（Wave 1 已贯通 5 个无头核心工具，其余 5 个工具规范列出并诚实返 `UNSUPPORTED`）；偿还条件：Wave 5 补齐 10 工具完整 MCP 业务链路后删行。
+- **Desktop 增配其余 5 个 MCP 工具**：位置 `packages/mcp/src/entry.ts#createMcpServer`（Wave 1–3 已贯通 5 个无头核心工具全量 4 模板 / 5 动作 / 10 视图与 `--mode=peer`，其余 5 个工具规范列出并诚实返 `UNSUPPORTED`）；偿还条件：Wave 5 补齐 10 工具完整 MCP 业务链路后删行。

@@ -2,6 +2,7 @@
 
 import { ContractError, ERROR_CODES, type SuggestedAction } from './errors.ts';
 import type { ExitClass } from './domain.ts';
+import type { ProtocolExitAnchor, ProtocolSuggestedAction } from './exit-boundary.ts';
 
 export const WAIT_STATES = Object.freeze([
   'pending',
@@ -30,8 +31,8 @@ export type WaitTarget =
 export interface WaitCompactExit {
   readonly class: ExitClass;
   readonly reason: string;
-  readonly anchor?: string;
-  readonly suggestedActions?: readonly SuggestedAction[];
+  readonly anchor?: string | ProtocolExitAnchor;
+  readonly suggestedActions?: readonly (SuggestedAction | ProtocolSuggestedAction)[];
 }
 
 export interface WaitItem {

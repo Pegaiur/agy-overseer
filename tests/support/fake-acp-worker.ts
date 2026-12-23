@@ -1,5 +1,6 @@
 // tests/support/fake-acp-worker.ts — 可控假 ACP 子进程测试夹具（全离线 NDJSON JSON-RPC 2.0）
 
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -23,7 +24,11 @@ interface FakeAcpScenario {
     | 'permission_peer'
     | 'permission_unauth'
     | 'permission_unauth_then_end_turn'
-    | 'server_edge_requests';
+    | 'server_edge_requests'
+    | 'inline_peer_ask';
+  readonly peerAskTarget?: string;
+  readonly peerAskQuestion?: string;
+  readonly childReplyText?: string;
   readonly cancelDelayMs?: number;
   readonly emitUsageUpdates?: readonly Record<string, unknown>[];
   readonly finalUsage?: Record<string, unknown>;
@@ -80,7 +85,66 @@ function send(msg: Record<string, unknown>): void {
 let activeSessionId = scenario.sessionNewId ?? 'acp-sess-1';
 let pendingPromptId: number | string | null = null;
 let pendingServerReqId = 900;
+let peerMcpSpec: { readonly command: string; readonly args: readonly string[] } | null = null;
 const serverReqResolvers = new Map<number, (msg: Record<string, unknown>) => void>();
+
+function callInjectedPeerMcp(
+  spec: { readonly command: string; readonly args: readonly string[] },
+  to: string,
+  question: string,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(spec.command, [...spec.args], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let buf = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('peer-mcp call timed out'));
+    }, 15_000);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      let nl = buf.indexOf('\n');
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line.length > 0) {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            result?: { structuredContent?: { ok?: boolean; data?: { reply?: string }; error?: { message?: string } } };
+          };
+          if (msg.id === 1) {
+            child.stdin.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: 2,
+                method: 'tools/call',
+                params: { name: 'ask_peer', arguments: { to, question } },
+              })}\n`,
+            );
+          } else if (msg.id === 2) {
+            clearTimeout(timer);
+            child.stdin.end();
+            const sc = msg.result?.structuredContent;
+            if (sc?.ok && typeof sc.data?.reply === 'string') {
+              resolve(sc.data.reply);
+            } else {
+              resolve(`PEER_ERR::${sc?.error?.message ?? 'unknown'}`);
+            }
+            return;
+          }
+        }
+        nl = buf.indexOf('\n');
+      }
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+  });
+}
 
 function sendServerRequest(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const id = pendingServerReqId;
@@ -111,7 +175,27 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
     return;
   }
 
-  if (mode === 'permission_peer') {
+  let dynamicReplyText: string | undefined;
+  if (mode === 'inline_peer_ask') {
+    if (peerMcpSpec) {
+      const target = scenario.peerAskTarget ?? 'a2';
+      const question = scenario.peerAskQuestion ?? 'need inline peer check';
+      const permResp = await sendServerRequest('session/request_permission', {
+        sessionId: activeSessionId,
+        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { to: target, question } },
+        options: [
+          { optionId: 'opt-allow-1', kind: 'allow_once' },
+          { optionId: 'opt-reject-1', kind: 'reject_once' },
+        ],
+      });
+      recorded.serverRequestResponses.push(permResp);
+      flushLog();
+      const peerReply = await callInjectedPeerMcp(peerMcpSpec, target, question);
+      dynamicReplyText = `INLINE_PEER_OK::${peerReply}`;
+    } else {
+      dynamicReplyText = scenario.childReplyText ?? 'CHILD_ACP_ANSWER_42';
+    }
+  } else if (mode === 'permission_peer') {
     const resp = await sendServerRequest('session/request_permission', {
       sessionId: activeSessionId,
       toolCall: {
@@ -184,7 +268,7 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
     });
   }
 
-  const replyText = scenario.promptReplyText ?? `ok:${String(params['sessionId'] ?? '')}`;
+  const replyText = dynamicReplyText ?? scenario.promptReplyText ?? `ok:${String(params['sessionId'] ?? '')}`;
   send({
     jsonrpc: '2.0',
     method: 'session/update',
@@ -267,6 +351,18 @@ rl.on('line', (line) => {
   if (method === 'session/new' && id !== undefined) {
     const sid = scenario.sessionNewId !== undefined ? scenario.sessionNewId : 'acp-sess-1';
     activeSessionId = sid;
+    const mcpServers = Array.isArray(params['mcpServers'])
+      ? (params['mcpServers'] as Array<Record<string, unknown>>)
+      : [];
+    const foundPeer = mcpServers.find((s) => s['name'] === 'ovsr-peer');
+    if (foundPeer && typeof foundPeer['command'] === 'string' && Array.isArray(foundPeer['args'])) {
+      peerMcpSpec = {
+        command: foundPeer['command'],
+        args: foundPeer['args'].filter((a): a is string => typeof a === 'string'),
+      };
+    } else {
+      peerMcpSpec = null;
+    }
     send({
       jsonrpc: '2.0',
       id,

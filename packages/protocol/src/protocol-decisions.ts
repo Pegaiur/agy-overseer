@@ -113,6 +113,17 @@ export function decideReviewGather(input: ReviewGatherDecisionInput): ReviewGath
   }
 
   if (sawChangesRequested) {
+    // 非 review_loop 或无写 producer（如 consult/single 恢复评审）绝不触发自动返工，交由人类裁决
+    if (plan.template !== 'review_loop' || plan.producers.length === 0) {
+      return {
+        kind: 'wait',
+        exitFact: buildProtocolExitFact({
+          class: 'needs_ruling',
+          reason: 'review_changes_requested',
+          anchor: baseAnchor,
+        }),
+      };
+    }
     if (reworksUsed >= plan.maxReworks) {
       return { kind: 'wait', exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'max_reworks_reached', anchor: baseAnchor }) };
     }

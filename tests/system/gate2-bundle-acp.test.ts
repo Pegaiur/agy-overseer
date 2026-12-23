@@ -478,11 +478,14 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
       assert.equal(busyWrite.structuredContent.error?.['code'], ERROR_CODES.BUSY);
 
       // 显式 release 解锁占位
+      const c5Status = (await rpc.callTool(201, 'overseer_query', { view: 'case_status', caseId: c5 }))
+        .structuredContent.data as { revision: number };
       const rel5 = await rpc.callTool(20, 'overseer_case', {
         action: 'release',
         requestId: 'req-bundle-release-5',
         runId: r5,
         caseId: c5,
+        expectedRevision: c5Status.revision,
         confirmedStopped: true,
       });
       assert.equal(rel5.structuredContent.ok, true);

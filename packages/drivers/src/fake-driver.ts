@@ -5,6 +5,7 @@ import type {
   DriverRunOutcomePort,
   DriverStartContextPort,
   DriverStopCapability,
+  PartialDriverCapabilities,
   ParsedOvsrAction,
   StopEvidence,
   TerminalRunStatus,
@@ -37,7 +38,7 @@ export interface FakeRunScript {
 export interface FakeDriverOptions {
   readonly id?: string;
   readonly label?: string;
-  readonly capabilities?: DriverCapabilitiesPort;
+  readonly capabilities?: DriverCapabilitiesPort & PartialDriverCapabilities;
   readonly defaultScript?: FakeRunScript;
   readonly onStart?: (
     controller: FakeRunController,
@@ -247,7 +248,7 @@ export class FakeDriver implements DriverAdapter {
   readonly label: string;
   readonly transport = 'fake' as const;
   readonly implemented = true;
-  readonly capabilities: DriverCapabilitiesPort;
+  readonly capabilities: DriverCapabilitiesPort & PartialDriverCapabilities;
   readonly #defaultScript: FakeRunScript;
   readonly #onStart?: FakeDriverOptions['onStart'];
   readonly #scriptQueue: FakeRunScript[] = [];

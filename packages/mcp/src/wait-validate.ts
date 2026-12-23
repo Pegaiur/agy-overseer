@@ -2,9 +2,13 @@
 
 import fs from 'node:fs';
 import {
-  normalizeSuggestedActions,
+  PROTOCOL_SUGGESTED_ACTIONS,
+  SUGGESTED_ACTIONS,
   parseWaitId,
   type CaseStatusSnapshotPort,
+  type ProtocolExitAnchor,
+  type ProtocolSuggestedAction,
+  type SuggestedAction,
   type WaitCompactExit,
   type WaitCounts,
   type WaitItem,
@@ -136,16 +140,41 @@ export function validateWaitInput(raw: unknown): ValidatedWaitInput {
   return { targets, requestIds, mode, timeoutSec };
 }
 
+const ALL_WAIT_SUGGESTED_ACTIONS: ReadonlySet<string> = new Set([
+  ...SUGGESTED_ACTIONS,
+  ...PROTOCOL_SUGGESTED_ACTIONS,
+]);
+
+function normalizeWaitSuggestedActions(
+  actions: readonly string[] | undefined,
+): readonly (SuggestedAction | ProtocolSuggestedAction)[] {
+  if (!actions || actions.length === 0) return [];
+  const out: Array<SuggestedAction | ProtocolSuggestedAction> = [];
+  const seen = new Set<string>();
+  for (const a of actions) {
+    if (out.length >= 3) break;
+    if (!ALL_WAIT_SUGGESTED_ACTIONS.has(a) || seen.has(a)) continue;
+    seen.add(a);
+    out.push(a as SuggestedAction | ProtocolSuggestedAction);
+  }
+  return out;
+}
+
 export function buildCompactExit(
   caseSnap: CaseStatusSnapshotPort,
   anchorWaitId: string,
 ): WaitCompactExit | undefined {
   if (!caseSnap.exit) return undefined;
-  const actions = normalizeSuggestedActions(caseSnap.exit.suggestedActions);
+  const rawExit = caseSnap.exit as CaseStatusSnapshotPort['exit'] & {
+    readonly class?: CaseStatusSnapshotPort['exit'] extends { exitClass: infer C } ? C : never;
+    readonly anchor?: ProtocolExitAnchor;
+  };
+  const exitClass = rawExit.class ?? caseSnap.exit.exitClass;
+  const actions = normalizeWaitSuggestedActions(caseSnap.exit.suggestedActions);
   return {
-    class: caseSnap.exit.exitClass,
+    class: exitClass,
     reason: caseSnap.exit.reason,
-    anchor: anchorWaitId,
+    anchor: rawExit.anchor ?? anchorWaitId,
     ...(actions.length > 0 ? { suggestedActions: actions } : {}),
   };
 }

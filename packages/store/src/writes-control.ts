@@ -5,6 +5,7 @@ import {
   ERROR_CODES,
   canonicalIntent,
   isActiveRunStatus,
+  type CaseState,
 } from '@ovsr/protocol';
 import {
   mergePatchObject,
@@ -56,6 +57,10 @@ export interface ReleaseRunResult {
   readonly accepted: true;
   readonly requestId: string;
   readonly caseId: string;
+  readonly action: 'release';
+  readonly state: CaseState;
+  readonly segment: number;
+  readonly waitId: string;
   readonly runId: string;
   readonly releasedRunId: string;
   readonly releasedWorkspaceWrite: boolean;
@@ -274,9 +279,9 @@ export function releaseRunTx(
 
   return runImmediateTransaction(db, () => {
     const existing = db
-      .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
+      .prepare(`SELECT id, case_id, segment, payload_json, receipt_json FROM posts WHERE request_id = ?`)
       .get(requestId) as
-      | { id: number; case_id: string; payload_json: string; receipt_json: string }
+      | { id: number; case_id: string; segment: number; payload_json: string; receipt_json: string }
       | undefined;
 
     if (existing) {
@@ -289,10 +294,21 @@ export function releaseRunTx(
       }
       const receipt = parseJsonObject(existing.receipt_json);
       const rid = String(receipt['runId'] ?? runId);
+      const cid = String(receipt['caseId'] ?? existing.case_id);
+      const seg = Number(receipt['segment'] ?? existing.segment ?? 1);
+      let stateVal = receipt['state'] as CaseState | undefined;
+      if (!stateVal) {
+        const curCase = db.prepare(`SELECT state FROM cases WHERE id = ?`).get(cid) as { state: CaseState } | undefined;
+        stateVal = curCase?.state ?? 'waiting';
+      }
       return {
         accepted: true,
         requestId,
-        caseId: String(receipt['caseId'] ?? existing.case_id),
+        caseId: cid,
+        action: 'release',
+        state: stateVal,
+        segment: seg,
+        waitId: String(receipt['waitId'] ?? `${cid}.s${seg}`),
         runId: rid,
         releasedRunId: String(receipt['releasedRunId'] ?? rid),
         releasedWorkspaceWrite: receipt['releasedWorkspaceWrite'] === true,
@@ -349,7 +365,7 @@ export function releaseRunTx(
     const caseRow = db
       .prepare(`SELECT id, state, segment, revision FROM cases WHERE id = ?`)
       .get(run.case_id) as
-      | { id: string; state: string; segment: number; revision: number }
+      | { id: string; state: CaseState; segment: number; revision: number }
       | undefined;
 
     if (!caseRow) {
@@ -420,6 +436,10 @@ export function releaseRunTx(
       accepted: true as const,
       requestId,
       caseId: caseRow.id,
+      action: 'release' as const,
+      state: caseRow.state,
+      segment: caseRow.segment,
+      waitId: `${caseRow.id}.s${caseRow.segment}`,
       runId: run.id,
       releasedRunId: run.id,
       releasedWorkspaceWrite,

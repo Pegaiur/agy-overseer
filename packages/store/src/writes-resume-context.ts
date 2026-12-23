@@ -388,13 +388,22 @@ export function buildSalonResumeHint(
   };
 }
 
-/** 装配最后运行提示（含 ask_reply 原提问者与原访问权限回溯）。 */
+/** 装配最后运行提示（剔除轮内子 Run 防止污染主席权限与目标，含 ask_reply 原提问者与原访问权限回溯）。 */
 export function buildLastRunResumeHint(
   db: SqliteDatabaseLike,
   allRuns: readonly ResumeRunRow[],
   exitFact: ProtocolExitFact | null,
 ): LastRunResumeHint | null {
-  const last = allRuns[allRuns.length - 1];
+  const nonInlineRuns = allRuns.filter((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] !== true);
+  const pool = nonInlineRuns.length > 0 ? nonInlineRuns : allRuns;
+  const anchorSrc =
+    exitFact?.anchor.sourceRunId
+      ? nonInlineRuns.find((r) => r.id === exitFact.anchor.sourceRunId)
+      : undefined;
+  const last =
+    exitFact?.reason === 'ask_human' && anchorSrc
+      ? anchorSrc
+      : pool[pool.length - 1];
   if (!last) return null;
   const inp = parseJsonObject(last.input_json);
   const tc = inp['turnContext'] as Record<string, unknown> | undefined;

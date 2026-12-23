@@ -303,6 +303,7 @@ export async function buildAll(options: BuildOptions = {}): Promise<BuildArtifac
   const mcpCode = fs.readFileSync(mcpBundlePath, 'utf8');
   assertNodeBundleIsolation('run-mcp.mjs', mcpResult.metafile, mcpCode, {
     forbiddenPackages: ['store', 'drivers', 'sidecar', 'ui'],
+    requiredInputs: ['packages/mcp/src/peer-server.ts'],
     forbidAllSqlite: true,
     forbidStaticSqlite: true,
   });

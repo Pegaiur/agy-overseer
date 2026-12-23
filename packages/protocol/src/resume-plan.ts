@@ -117,8 +117,45 @@ function buildControlledWriteContinuation(params: {
   };
 }
 
+function assertResumePlanBudget(
+  input: ResolveResumePlanInput,
+  resolved: ResolvedResumePlan,
+): ResolvedResumePlan {
+  if (resolved.kind === 'publish') return resolved;
+  const directCost =
+    resolved.consumeReturnHoldAskPostId !== undefined ? 0 : resolved.targetMembers.length;
+  const reviewReserve =
+    input.plan.template === 'review_loop' &&
+    resolved.writesWorkspace &&
+    (resolved.stage === 'implement' || resolved.stage === 'rework')
+      ? input.plan.reviewers.length
+      : 0;
+  const totalNeed = directCost + reviewReserve;
+  const available = input.remainingRuns + resolved.extraRuns;
+  if (available < totalNeed) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `恢复计划（${resolved.kind}）需可用预算 ${totalNeed}（含配对保留 ${reviewReserve}），当前可用 ${available}，请补充 extraRuns 后重试。`,
+      {
+        reason: 'budget_exhausted',
+        details: {
+          reason: 'budget_exhausted',
+          remainingRuns: input.remainingRuns,
+          extraRuns: resolved.extraRuns,
+          requiredRuns: totalNeed,
+        },
+      },
+    );
+  }
+  return resolved;
+}
+
 /** 唯一恢复规划函数：Store 控制事务内调用并落盘确认计划，Sidecar 消费已确认计划。 */
 export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResumePlan {
+  return assertResumePlanBudget(input, resolveResumePlanCore(input));
+}
+
+function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePlan {
   if (input.caseState !== 'waiting') {
     throw new ContractError(ERROR_CODES.STALE_CONTROL, `仅 waiting 状态的 Case 允许恢复，当前为 ${input.caseState}。`, {
       reason: 'case_not_waiting',
@@ -191,11 +228,15 @@ export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResume
     (reason === 'rework_completed' && stage === 'review') ||
     blindOrMultiAsk;
 
-  // 若存在待返航 hold 且未指定目标、非人类答复，默认回到原提问者
+  // 若存在待返航 hold 且未指定目标、非人类答复，默认回到原提问者；ask_reply 失败回溯原提问者而非答疑席
   const defaultHoldTarget =
     !targets && input.pendingReturnHold && reason !== 'ask_human'
       ? [input.pendingReturnHold.askerMemberId]
       : undefined;
+  const defaultLastMember =
+    input.lastRun?.via === 'ask_reply' && input.lastRun.originMemberId
+      ? input.lastRun.originMemberId
+      : input.lastRun?.memberId;
 
   if (input.next === undefined) {
     if (reason === 'no_gather_broadcast') {
@@ -207,7 +248,7 @@ export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResume
       throwRulingDirectionRequired(input, `退出原因 ${reason} 存在多个合法方向，必须显式指定 next。`);
     }
     if (reason === 'ask_human') {
-      const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [input.lastRun?.memberId ?? input.plan.memberIds[0]!]);
+      const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [defaultLastMember ?? input.plan.memberIds[0]!]);
       return buildControlledWriteContinuation({ input, kind: 'answer_human', stage, targets: asker, autoDerived: true, extraRuns });
     }
     if (stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
@@ -254,7 +295,7 @@ export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResume
         }
         return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
       }
-      const retryTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+      const retryTargets = targets ?? defaultHoldTarget ?? (defaultLastMember ? [defaultLastMember] : [input.plan.memberIds[0]!]);
       return buildControlledWriteContinuation({ input, kind: 'retry', stage, targets: retryTargets, autoDerived: true, extraRuns });
     }
     if (reason === 'budget_exhausted') {
@@ -274,7 +315,7 @@ export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResume
         }
         return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
       }
-      const contTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+      const contTargets = targets ?? defaultHoldTarget ?? (defaultLastMember ? [defaultLastMember] : [input.plan.memberIds[0]!]);
       return buildControlledWriteContinuation({ input, kind: 'continue', stage, targets: contTargets, autoDerived: true, extraRuns });
     }
     throwRulingDirectionRequired(input, `无法为当前退出状态（reason=${reason || 'unknown'}）自动推导唯一后继，请显式指定 next。`);
@@ -283,7 +324,7 @@ export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResume
   // 显式 next === 'continue'：依次映射受控答复、圆桌、待评审、重试、预算恢复，兜底分支严格只读！
   const nextAction: ResumeNextAction = 'continue';
   if (reason === 'ask_human' && !blindOrMultiAsk) {
-    const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [input.lastRun?.memberId ?? input.plan.memberIds[0]!]);
+    const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [defaultLastMember ?? input.plan.memberIds[0]!]);
     return buildControlledWriteContinuation({ input, kind: 'answer_human', stage, targets: asker, autoDerived: false, extraRuns });
   }
   // salon 覆盖 salon_turn 与 salon_blind（统一守住未公开盲审拦截，已公开后正常切入公开第 2 轮）
@@ -327,16 +368,16 @@ export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResume
     };
   }
   if ((exit?.class === 'fault' || exit?.class === 'interrupted') && !isAmbiguous) {
-    const retryTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+    const retryTargets = targets ?? defaultHoldTarget ?? (defaultLastMember ? [defaultLastMember] : [input.plan.memberIds[0]!]);
     return buildControlledWriteContinuation({ input, kind: 'retry', stage, targets: retryTargets, autoDerived: false, extraRuns });
   }
   if (reason === 'budget_exhausted' && !isAmbiguous && stage !== 'review') {
-    const contTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [input.plan.memberIds[0]!]);
+    const contTargets = targets ?? defaultHoldTarget ?? (defaultLastMember ? [defaultLastMember] : [input.plan.memberIds[0]!]);
     return buildControlledWriteContinuation({ input, kind: 'continue', stage, targets: contTargets, autoDerived: false, extraRuns });
   }
 
   // 兜底续谈：严格只读（writesWorkspace: false），绝不允许借 continue 绕过裁决获写权！
-  const fallbackTargets = targets ?? defaultHoldTarget ?? (input.lastRun ? [input.lastRun.memberId] : [...input.plan.memberIds]);
+  const fallbackTargets = targets ?? defaultHoldTarget ?? (defaultLastMember ? [defaultLastMember] : [...input.plan.memberIds]);
   const currentCycle = input.exitFact?.anchor.cycle ?? input.lastRun?.cycle;
   const holdAskId = pickCompatibleReturnHold(input, fallbackTargets, false, stage, currentCycle);
   return {

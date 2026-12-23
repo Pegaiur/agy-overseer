@@ -6,9 +6,7 @@ import {
   ContractError,
   ERROR_CODES,
   isLegacyCompatibleCanonicalIntent,
-  type CaseState,
   type DriverRegistryPort,
-  type RunStatus,
   type StorePort,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
@@ -19,6 +17,11 @@ import {
   parseSingleDispatchPlan,
   type WorktreeManager,
 } from './dispatch-context.ts';
+import {
+  handleFullQueryView,
+  handleMultiTemplateCaseStart,
+  parseResumeCaseInput,
+} from './service-case-multi.ts';
 
 export interface SidecarCallRequest {
   readonly actor?: Readonly<Record<string, unknown>>;
@@ -374,14 +377,61 @@ export class SidecarService {
     switch (action) {
       case 'start': {
         const template = asOptionalString(input['template']) ?? 'single';
-        if (template !== 'single') {
+        if (template === 'single' && !Array.isArray(input['members'])) {
+          return await this.#handleDispatch(input, sessionRoot, actor);
+        }
+        if (
+          template !== 'single' &&
+          template !== 'consult' &&
+          template !== 'review_loop' &&
+          template !== 'salon'
+        ) {
           throw new ContractError(
-            ERROR_CODES.UNSUPPORTED,
-            `Wave 1 仅支持 single 模板，模板 ${template} 将在 Wave 3 接入。`,
+            ERROR_CODES.INVALID_INPUT,
+            `不支持的模板：${template}`,
             { reason: 'unsupported_template', details: { template } },
           );
         }
-        return await this.#handleDispatch(input, sessionRoot, actor);
+        const selectors = validateWorkspaceSelectors(input);
+        const wsObj =
+          input['workspace'] && typeof input['workspace'] === 'object' && !Array.isArray(input['workspace'])
+            ? (input['workspace'] as Record<string, unknown>)
+            : null;
+        const isReuse = wsObj?.['mode'] === 'reuse' && typeof wsObj['workspaceId'] === 'string';
+        let cwd: string;
+        let explicitProjectId: string | undefined;
+        let hasCallerPath = false;
+        if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
+          hasCallerPath = true;
+          const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
+          cwd = resolved.cwd;
+          explicitProjectId = resolved.explicitProjectId;
+        } else if (isReuse) {
+          const existingWs = this.#store.queryWorkspace(String(wsObj!['workspaceId']));
+          if (!existingWs) {
+            throw new ContractError(
+              ERROR_CODES.NOT_FOUND,
+              `找不到待重挂的工作区：${String(wsObj!['workspaceId'])}`,
+              { reason: 'workspace_not_found' },
+            );
+          }
+          cwd = realpathSafe(existingWs.checkoutRoot);
+        } else {
+          const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
+          cwd = resolved.cwd;
+          explicitProjectId = resolved.explicitProjectId;
+        }
+        return await handleMultiTemplateCaseStart({
+          input,
+          actor,
+          resolvedWorkspace: { cwd, explicitProjectId, hasCallerPath },
+          store: this.#store,
+          engine: this.#engine,
+          drivers: this.#drivers,
+          worktreeManager: this.#worktreeManager,
+          probeWorkspaceFn: this.#probeWorkspaceFn,
+          assertNotDraining: () => this.#assertNotDraining(),
+        });
       }
       case 'pause': {
         const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
@@ -396,17 +446,33 @@ export class SidecarService {
           reason: asOptionalString(input['reason']),
         });
       }
+      case 'resume': {
+        this.#assertNotDraining();
+        const resumeInput = parseResumeCaseInput(input);
+        return this.#engine.resumeCase(resumeInput);
+      }
       case 'close': {
         const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
         const caseId = asOptionalString(input['caseId']);
         if (!caseId) {
           throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case close 必须指定 caseId。');
         }
+        const acceptVersion =
+          typeof input['acceptVersion'] === 'number' || typeof input['acceptVersion'] === 'string'
+            ? input['acceptVersion']
+            : undefined;
+        const reviewId =
+          typeof input['reviewId'] === 'number' || typeof input['reviewId'] === 'string'
+            ? input['reviewId']
+            : undefined;
         return this.#engine.closeCase({
           requestId,
           caseId,
           expectedRevision: asOptionalNumber(input['expectedRevision']),
           reason: asOptionalString(input['reason']),
+          summary: asOptionalString(input['summary']),
+          acceptVersion,
+          reviewId,
         });
       }
       case 'release': {
@@ -419,16 +485,18 @@ export class SidecarService {
           requestId,
           runId,
           caseId: asOptionalString(input['caseId']),
+          workspaceId: asOptionalString(input['workspaceId']),
           expectedRevision: asOptionalNumber(input['expectedRevision']),
           confirmedStopped:
             typeof input['confirmedStopped'] === 'boolean' ? input['confirmedStopped'] : undefined,
           reason: asOptionalString(input['reason']),
+          note: asOptionalString(input['note']),
         });
       }
       default:
         throw new ContractError(
-          ERROR_CODES.UNSUPPORTED,
-          `Wave 1 暂不支持 case action=${action}。`,
+          ERROR_CODES.INVALID_INPUT,
+          `不支持的 case action=${action}。`,
           { reason: 'unsupported_case_action', details: { action } },
         );
     }
@@ -452,100 +520,10 @@ export class SidecarService {
   }
 
   #handleQuery(input: Record<string, unknown>): unknown {
-    const view = asOptionalString(input['view']) ?? 'projects';
-
-    switch (view) {
-      case 'request': {
-        const requestId = asOptionalString(input['requestId']);
-        if (!requestId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(request) 必须指定 requestId。');
-        }
-        const found = this.#store.queryRequest(requestId);
-        if (!found) {
-          throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到请求记录：${requestId}`, {
-            reason: 'request_not_found',
-            details: { requestId },
-          });
-        }
-        return found;
-      }
-      case 'status': {
-        const runId = asOptionalString(input['runId']);
-        if (!runId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(status) 必须指定 runId。');
-        }
-        const found = this.#store.queryRunStatus(runId);
-        if (!found) {
-          throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`, {
-            reason: 'run_not_found',
-          });
-        }
-        return found;
-      }
-      case 'case_status': {
-        const caseId = asOptionalString(input['caseId']);
-        if (!caseId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_status) 必须指定 caseId。');
-        }
-        const found = this.#store.queryCaseStatus(caseId);
-        if (!found) {
-          throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
-            reason: 'case_not_found',
-          });
-        }
-        return found;
-      }
-      case 'detail': {
-        const runId = asOptionalString(input['runId']);
-        if (!runId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(detail) 必须指定 runId。');
-        }
-        const found = this.#store.queryRunDetail(runId);
-        if (!found) {
-          throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`, {
-            reason: 'run_not_found',
-          });
-        }
-        return found;
-      }
-      case 'case_detail': {
-        const caseId = asOptionalString(input['caseId']);
-        if (!caseId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_detail) 必须指定 caseId。');
-        }
-        const found = this.#store.queryCaseDetail(caseId);
-        if (!found) {
-          throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
-            reason: 'case_not_found',
-          });
-        }
-        return found;
-      }
-      case 'list': {
-        return this.#store.listRuns({
-          caseId: asOptionalString(input['caseId']),
-          status: asOptionalString(input['status']) as RunStatus | undefined,
-          limit: asOptionalNumber(input['limit']),
-          cursor: asOptionalString(input['cursor']),
-        });
-      }
-      case 'case_list': {
-        return this.#store.listCases({
-          projectId: asOptionalString(input['projectId']),
-          state: asOptionalString(input['state']) as CaseState | undefined,
-          limit: asOptionalNumber(input['limit']),
-          cursor: asOptionalString(input['cursor']),
-        });
-      }
-      case 'projects': {
-        return { items: this.#store.listProjects() };
-      }
-      default:
-        throw new ContractError(
-          ERROR_CODES.UNSUPPORTED,
-          `Wave 1 暂不支持 query view=${view}。`,
-          { reason: 'unsupported_query_view', details: { view } },
-        );
-    }
+    return handleFullQueryView({
+      input,
+      store: this.#store,
+      drivers: this.#drivers,
+    });
   }
 }

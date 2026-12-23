@@ -10,6 +10,7 @@ import type {
   DriverStartContextPort,
   EphemeralTriState,
   ImageAttachmentSpec,
+  PeerToolApprovalRule,
   PendingWake,
   ReviewBasis,
   RunAccess,
@@ -23,7 +24,7 @@ import type {
   WorktreeAttachment,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { isActiveRunStatus } from '@ovsr/protocol';
+import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 
 export const SUMMARY_PREVIEW_LIMIT = 180;
@@ -226,6 +227,50 @@ export function buildSettlementSignalTasks(
   return Promise.all(tasks);
 }
 
+/** 构造 single Run 早退结算事务载荷（cancelled_before_send / start_failure / pre_start_blocked）。 */
+export function buildEarlyExitSettlementInput(params: {
+  readonly runId: string;
+  readonly instanceId: string;
+  readonly current: RunStatusSnapshotPort;
+  readonly kind: 'cancelled_before_send' | 'start_failure' | 'pre_start_blocked';
+  readonly reason: string;
+  readonly message: string;
+  readonly stopEvidence: StopEvidence | null;
+}): StoreSettlementPortInput {
+  const { runId, instanceId, current, kind, reason, message, stopEvidence } = params;
+  const isBeforeSend = current.sendState === 'none';
+  const status: TerminalRunStatus =
+    kind === 'cancelled_before_send'
+      ? 'cancelled'
+      : kind === 'pre_start_blocked'
+        ? 'blocked'
+        : 'unknown';
+  const effectiveReason =
+    kind === 'cancelled_before_send'
+      ? isBeforeSend
+        ? 'cancelled_before_send'
+        : 'cancelled_after_send'
+      : reason;
+  const refundBudget = kind === 'start_failure' ? false : isBeforeSend;
+  const resultPayload: Record<string, unknown> = {
+    summary: truncateText(message, SUMMARY_PREVIEW_LIMIT),
+    ...(kind !== 'cancelled_before_send'
+      ? { error: truncateText(message, REPORT_PREVIEW_LIMIT) }
+      : {}),
+  };
+  return {
+    runId,
+    instanceId,
+    status,
+    reason: effectiveReason,
+    ...(kind === 'pre_start_blocked' ? { preStartBlocked: isBeforeSend } : {}),
+    refundBudget,
+    stopEvidence,
+    result: resultPayload,
+    deliveryPayload: null,
+  };
+}
+
 /** 构造 single Run 终态结算事务载荷（统一合并停稳证据、产物写失败降级与预算退还判定）。 */
 export function buildOutcomeSettlementInput(params: {
   readonly runId: string;
@@ -241,6 +286,7 @@ export function buildOutcomeSettlementInput(params: {
   readonly reviewBasis?: ReviewBasis | null;
   readonly summary: string | undefined;
   readonly preview: string | undefined;
+  readonly rawReport?: string;
   readonly stoppedDuringSettlement: boolean;
 }): StoreSettlementPortInput {
   const {
@@ -257,6 +303,7 @@ export function buildOutcomeSettlementInput(params: {
     reviewBasis,
     summary,
     preview,
+    rawReport,
     stoppedDuringSettlement,
   } = params;
 
@@ -319,6 +366,38 @@ export function buildOutcomeSettlementInput(params: {
     resultPayload['artifactError'] = truncateText(artifactErrorMsg, REPORT_PREVIEW_LIMIT);
   }
 
+  // single 模板统一基于完整报告解析 ovsr-action（保留显式 outcome.ovsrAction 以兼容单测注入；endTurnReceived=false 严禁按完整报告裁决）
+  let resolvedOvsrAction: StoreSettlementPortInput['ovsrAction'] = null;
+  if (!artifactWriteFailed && !hasUnsettledEvidence && targetStatus === 'completed') {
+    if (outcome.endTurnReceived === false) {
+      resolvedOvsrAction = { valid: false };
+    } else if (outcome.ovsrAction !== undefined) {
+      resolvedOvsrAction = outcome.ovsrAction;
+    } else if (rawReport !== undefined) {
+      const parsed = parseOvsrAction(rawReport, {
+        completeConfirmed: true,
+        turnContext: { stage: 'single' },
+      });
+      if (!parsed.ok) {
+        resolvedOvsrAction = { valid: false };
+      } else if (parsed.action) {
+        resolvedOvsrAction = {
+          action: parsed.action.action,
+          ...(parsed.action.action === 'complete' && parsed.action.outcome
+            ? { outcome: parsed.action.outcome }
+            : {}),
+          ...(parsed.action.action === 'ask_human'
+            ? {
+                question: parsed.action.question,
+                ...(parsed.action.options ? { options: parsed.action.options } : {}),
+              }
+            : {}),
+          valid: true,
+        };
+      }
+    }
+  }
+
   return {
     runId,
     instanceId,
@@ -327,7 +406,7 @@ export function buildOutcomeSettlementInput(params: {
     bindingPatch: outcome.bindingPatch,
     result: resultPayload,
     stopEvidence: mergedEvidence,
-    ovsrAction: artifactWriteFailed || hasUnsettledEvidence ? null : (outcome.ovsrAction ?? null),
+    ovsrAction: resolvedOvsrAction,
     stoppedDuringSettlement,
     preStartBlocked: isPreStartBlocked,
     refundBudget,
@@ -452,6 +531,10 @@ export interface StartContextLaunchMeta {
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly inlinePeerActive?: boolean;
+  readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly peerToolApproval?: PeerToolApprovalRule;
+  readonly deadlineAt?: number;
 }
 
 export interface PreparedPromptBundle {
@@ -527,6 +610,9 @@ export function buildDriverStartContext(params: {
     ...(req.model ? { model: req.model } : {}),
     ...(req.thoughtLevel ? { thoughtLevel: req.thoughtLevel } : {}),
     ...(req.mode ? { mode: req.mode } : {}),
+    ...(req.mcpServers && req.mcpServers.length > 0 ? { mcpServers: req.mcpServers } : {}),
+    ...(req.peerToolApproval ? { peerToolApproval: req.peerToolApproval } : {}),
+    ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
     hooks: {
       assertCurrent: async () => {
         await enqueueRunOp(runId, () => {
@@ -571,11 +657,17 @@ export function buildDriverStartContext(params: {
         await enqueueRunOp(runId, () => {
           const current = store.queryRunStatus(runId);
           if (!current || !isActiveRunStatus(current.status)) return;
+          const mergedExec: Record<string, unknown> = {
+            ...(patch?.execution ?? {}),
+            ...(req.inlinePeerActive !== undefined
+              ? { inlinePeerActive: req.inlinePeerActive }
+              : {}),
+          };
           store.markStarted({
             runId,
             instanceId,
             activityText: patch?.activityText,
-            execution: patch?.execution,
+            execution: Object.keys(mergedExec).length > 0 ? mergedExec : patch?.execution,
             binding: patch?.binding,
           });
         });

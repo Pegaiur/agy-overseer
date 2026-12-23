@@ -16,6 +16,8 @@ export interface ParsedOvsrAction {
   readonly action?: string;
   readonly outcome?: string;
   readonly valid?: boolean;
+  readonly question?: string;
+  readonly options?: readonly string[];
 }
 
 export interface SingleSettlementDecisionInput {

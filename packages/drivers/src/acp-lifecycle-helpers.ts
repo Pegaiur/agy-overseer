@@ -123,12 +123,38 @@ export function hasInjectedPeerMcpServer(
   });
 }
 
+function isValidInlineAskArgs(
+  rawArgs: unknown,
+  allowedTargets: readonly string[],
+): boolean {
+  if (!isPlainObject(rawArgs)) return false;
+  const allowedKeys = new Set(['to', 'question', 'refs']);
+  for (const key of Object.keys(rawArgs)) {
+    if (!allowedKeys.has(key)) return false;
+  }
+  const to = rawArgs['to'];
+  if (typeof to !== 'string' || to.length === 0 || to.length > 64 || !allowedTargets.includes(to)) {
+    return false;
+  }
+  const question = rawArgs['question'];
+  if (typeof question !== 'string' || question.trim().length < 1 || question.length > 4000) {
+    return false;
+  }
+  if (rawArgs['refs'] !== undefined) {
+    if (!Array.isArray(rawArgs['refs']) || rawArgs['refs'].length > 16) return false;
+    for (const ref of rawArgs['refs']) {
+      if (typeof ref !== 'string' || ref.length === 0 || ref.length > 512) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * 权限请求窄放行判定（严格收口）：
  * 仅当同时满足以下全部条件时返回 allow_once 的 optionId，其余一律返回 null：
  * 1. 已实际向会话注入 ovsr-peer MCP 服务；
  * 2. 规则目标严格限定为 ovsr-peer/ask_peer（拒绝任意其他工具）；
- * 3. 规则明确提供非空对象 expectedArgs 且与请求入参完全深度一致；
+ * 3. 规则明确提供非空对象 expectedArgs（完全深度一致）或非空 allowedTargets（严格校验封闭入参）；
  * 4. 权限候选列表存在 kind === 'allow_once' 且含非空 optionId。
  */
 export function matchNarrowPermissionApproval(
@@ -143,7 +169,12 @@ export function matchNarrowPermissionApproval(
   if (!hasInjectedPeerMcpServer(injectedMcpServers)) {
     return null;
   }
-  if (!isPlainObject(rule.expectedArgs)) {
+  const hasExpectedArgs = isPlainObject(rule.expectedArgs);
+  const hasAllowedTargets =
+    Array.isArray(rule.allowedTargets) &&
+    rule.allowedTargets.length > 0 &&
+    rule.allowedTargets.every((t) => typeof t === 'string' && t.length > 0);
+  if (!hasExpectedArgs && !hasAllowedTargets) {
     return null;
   }
 
@@ -170,7 +201,11 @@ export function matchNarrowPermissionApproval(
   if (!nameMatches) return null;
 
   const rawArgs = toolCall['rawInput'] ?? toolCall['arguments'] ?? toolCall['input'];
-  if (!deepEqualJson(rawArgs, rule.expectedArgs)) {
+  if (hasExpectedArgs) {
+    if (!deepEqualJson(rawArgs, rule.expectedArgs)) {
+      return null;
+    }
+  } else if (!isValidInlineAskArgs(rawArgs, rule.allowedTargets!)) {
     return null;
   }
 

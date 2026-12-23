@@ -23,6 +23,7 @@ import {
   type SidecarRuntimeInfo,
 } from '@ovsr/platform';
 import { RootsManager, type RootsRequestSender } from './roots.ts';
+import { createPeerMcpServer, type PeerMcpServerInstance } from './peer-server.ts';
 import { SidecarLauncher } from './sidecar-launcher.ts';
 import {
   InvalidParamsError,
@@ -254,6 +255,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       hasReuseWorkspaceId ||
         (typeof input['projectPath'] === 'string' && input['projectPath'].trim().length > 0) ||
         (typeof input['cwd'] === 'string' && input['cwd'].trim().length > 0) ||
+        (typeof input['workspacePath'] === 'string' && input['workspacePath'].trim().length > 0) ||
+        (typeof input['targetPath'] === 'string' && input['targetPath'].trim().length > 0) ||
         (typeof input['projectId'] === 'string' && input['projectId'].trim().length > 0),
     );
   }
@@ -516,7 +519,7 @@ export interface StdioTransportHandle {
 
 /** 启动基于 stdio 的双向 MCP JSON-RPC 服务（同时兼容 NDJSON 行协议与 Content-Length 帧头，支持服务端发起 roots/list 请求）。 */
 export function attachStdioTransport(
-  server: McpServerInstance,
+  server: Pick<McpServerInstance, 'handleMessage' | 'setClientRequestSender'> | PeerMcpServerInstance,
   input: Readable = process.stdin,
   output: Writable = process.stdout,
 ): StdioTransportHandle {
@@ -686,6 +689,28 @@ export function runMcpCli(
   } = {},
 ): StdioTransportHandle {
   const profile = parseProfileFlag(argv, defaults.profile ?? 'next');
+  const cliMode = readFlagValue(argv, '--mode');
+  if (cliMode === 'peer') {
+    const parentRunId = readFlagValue(argv, '--parent-run-id');
+    const token = readFlagValue(argv, '--token');
+    const portRaw = readFlagValue(argv, '--port');
+    const instanceId = readFlagValue(argv, '--instance-id');
+    const port = portRaw !== undefined ? Number(portRaw) : NaN;
+    if (!parentRunId || !token || !instanceId || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_ARGUMENT,
+        '--mode=peer 必须提供合法的 --parent-run-id、--token、--port 与 --instance-id 参数。',
+      );
+    }
+    const peerServer = createPeerMcpServer({
+      parentRunId,
+      token,
+      port,
+      instanceId,
+      profile,
+    });
+    return attachStdioTransport(peerServer);
+  }
   const pluginDataDir = readFlagValue(argv, '--plugin-data');
   const sidecarEntryPath = readFlagValue(argv, '--sidecar-entry');
   const server = createMcpServer({

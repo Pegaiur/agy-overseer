@@ -36,3 +36,13 @@ export {
   MAX_IPC_BODY_BYTES,
   SIDECAR_FEATURES,
 } from './http-server.ts';
+
+export {
+  PeerInlineHub,
+  INLINE_PEER_DEFAULT_WAIT_MS,
+  INLINE_PEER_MAX_REPLY_BYTES,
+  type InlinePeerAskSuccessData,
+  type PeerServerEndpoint,
+} from './peer-inline.ts';
+
+export { buildMultiMemberPromptBundle } from './case-prompt.ts';

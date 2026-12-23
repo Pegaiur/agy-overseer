@@ -222,10 +222,10 @@ flowchart TD
 - **止损 Gate 2**：若出现隐式重投、路径未贯通或静态包泄漏，不得进入 Wave 3。
 
 #### Wave 3 — 切片 #3 完整协作协议内核与盲审可见性
-- [ ] 实现完整协作模式 `consult` / `review_loop` / `salon`、`SAVEPOINT` 局部回滚、唯一 `resolveResumePlan` 与消除 `fallbackPrepareCaseContext`
-- [ ] 实现单一盲审可见性过滤（及历史隐藏 / 当前阻断拆分）、Review 5 级仲裁、`ReviewBasis` 三态与 `1 + reviewers.length` 配对预算
-- [ ] 实现 `ovsr-action`、脱离父队列且支持父停级联的 `peer-mcp`、`ask_peer`、10 个 `overseer_query` 视图与 `case` 5 动作
-- [ ] 随波首落 `docs/specs/case-protocol.md` 并更新 `docs/specs/kernel-store.md`
+- [x] 实现完整协作模式 `consult` / `review_loop` / `salon`、`SAVEPOINT` 局部回滚、唯一 `resolveResumePlan` 与消除 `fallbackPrepareCaseContext`
+- [x] 实现单一盲审可见性过滤（及历史隐藏 / 当前阻断拆分）、Review 5 级仲裁、`ReviewBasis` 三态与 `1 + reviewers.length` 配对预算
+- [x] 实现 `ovsr-action`、脱离父队列且支持父停级联的 `peer-mcp`、`ask_peer`、10 个 `overseer_query` 视图与 `case` 5 动作
+- [x] 随波首落 `docs/specs/case-protocol.md` 并更新 `docs/specs/kernel-store.md`
 - **验收与必打穿接缝**：`pnpm typecheck && pnpm test:all`；必打穿盲审齐卷前全出口零泄漏与历史隐藏/当前阻断拆分、`SAVEPOINT` 故障注入、自主 `review_loop`（`I1→R1→I2→R2`、`rework_no_change` / `rework_outcome_missing`、`1+reviewers` 配对预算、`ReviewBasis` 三态）、`salon` 同轮全员 `complete` 收敛（顾问不计票、盲写轮不收敛）、`ask_peer` 深度 1 / 预扣 `N+1` / 返航 hold 与 `peer-mcp` 父停级联。
 - **止损 Gate 3**：任一盲审泄漏、仲裁失真或 `SAVEPOINT` 状态撕裂未清零，不得进入 Wave 4。
 
