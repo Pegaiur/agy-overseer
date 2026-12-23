@@ -1158,7 +1158,10 @@ export function cleanupClosedCaseSessionDirs({
       .reverse()
       .map((r) => pickNonEmptyString(r.binding?.sessionDir))
       .find(Boolean) ?? null;
-    if (!storedDir) continue;
+    const hasAgyDirLock = persistentRuns.some(
+      (r) => r.adapter === 'agy-acp' && r.sessionKey === dirLockKey,
+    );
+    if (!storedDir && !hasAgyDirLock) continue;
     try {
       worktreeManager.cleanupMemberSessionDir(caseRecord.id, slot, storedDir);
       cleaned.push({ memberId: m.id, slot });

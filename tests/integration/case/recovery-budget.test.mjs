@@ -255,9 +255,10 @@ test('driver.start() 抛异常落 unknown 不退预算；launch 阶段探测翻�
   assert.equal(crashCase.runs[0].status, 'unknown');
   assert.equal(crashCase.remainingRuns, 0, '无法确认是否已启动的 unknown 不得退款');
 
-  // 模拟驱动探测在 launch 阶段翻为不可用（TOCTOU），确认未调用 driver.start() 并退回预算
+  // 模拟驱动探测在后续轮（review）launch 阶段翻为不可用（TOCTOU），确认未调用评审 driver.start() 并退回预算
   let probeAvail = true;
-  let startCalled = 0;
+  let authorStarts = 0;
+  let reviewerStarts = 0;
   const flipH = createEngineHarness(t, {
     contextBuilder: CASE_CONTEXT_BUILDER,
     drivers: [
@@ -268,8 +269,13 @@ test('driver.start() 抛异常落 unknown 不退预算；launch 阶段探测翻�
           probeAvail = false;
           return { id: 'agy-acp', available: cur, reason: cur ? null : 'exe_disappeared', warnings: [] };
         },
-        onStart: async (_spec, _ctx, { finish }) => {
-          startCalled += 1;
+        onStart: async (spec, _ctx, { finish }) => {
+          if (spec.memberId === 'author') {
+            authorStarts += 1;
+            finish({ status: 'completed', reportText: 'initial delivery' });
+            return;
+          }
+          reviewerStarts += 1;
           finish({ status: 'completed', reportText: 'should not run' });
         },
       }),
@@ -280,17 +286,25 @@ test('driver.start() 抛异常落 unknown 不退预算；launch 阶段探测翻�
     input: {
       action: 'start',
       requestId: 'req-p111-flip-refund',
-      template: 'single',
-      maxRuns: 1,
+      template: 'review_loop',
+      independentReview: false,
+      maxRuns: 2,
       brief: 'launch 预检失败退款',
       projectPath: projectDir,
-      members: [{ id: 'm1', profile: 'worker', purpose: 'research', access: 'read' }],
+      members: [
+        { id: 'author', profile: 'worker', purpose: 'implement', access: 'write' },
+        { id: 'rev', profile: 'worker', purpose: 'review', access: 'read' },
+      ],
     },
   });
   await flipH.assertIdle();
   const flipCase = flipH.store.getCase(flipRes.receipt.caseId);
-  assert.equal(startCalled, 0);
-  assert.equal(flipCase.runs[0].status, 'blocked');
+  const revRun = flipCase.runs.find((r) => r.memberId === 'rev');
+  assert.equal(authorStarts, 1);
+  assert.equal(reviewerStarts, 0);
+  assert.ok(revRun);
+  assert.equal(revRun.status, 'blocked');
+  assert.equal(revRun.reason, 'exe_disappeared');
   assert.equal(flipCase.remainingRuns, 1, '确认未调用 driver.start() 的预检失败必须退回预算');
 });
 

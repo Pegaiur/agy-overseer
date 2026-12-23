@@ -183,6 +183,54 @@ export function computeCheckoutKey(normPath, { isGit = false, platform = process
 }
 
 /**
+ * 词法归一化工作区 checkout 元数据（供 Store 与 Sidecar 共享单一真相源，零 I/O）。
+ */
+export function resolveWorkspaceCheckoutMeta(rawRoot, rawWs = null, { fallbackCwd = null } = {}) {
+  const ws = rawWs && typeof rawWs === 'object' && !Array.isArray(rawWs) ? rawWs : null;
+  const rawKey = typeof ws?.checkoutKey === 'string' && ws.checkoutKey.trim()
+    ? ws.checkoutKey.trim()
+    : null;
+  const targetPath = typeof ws?.checkoutRoot === 'string' && ws.checkoutRoot.trim()
+    ? ws.checkoutRoot.trim()
+    : (typeof rawRoot === 'string' ? rawRoot.trim() : '');
+  if (!targetPath) {
+    return { ok: false, empty: true, message: '工作目录路径不能为空。' };
+  }
+  const explicitGitState =
+    ws?.gitState === 'git' || ws?.gitState === 'none' || ws?.gitState === 'unknown'
+      ? ws.gitState
+      : null;
+  const isGit = explicitGitState === 'git' || Boolean(rawKey && rawKey.toLowerCase().startsWith('git:'));
+  const decodedTarget = decodeWorkspaceInputPath(targetPath);
+  if (!decodedTarget.ok) {
+    return { ok: false, empty: false, message: `工作目录路径非法：${decodedTarget.message}` };
+  }
+  const cwdSource = typeof fallbackCwd === 'string' && fallbackCwd.trim() ? fallbackCwd.trim() : null;
+  const decodedCwd = cwdSource ? decodeWorkspaceInputPath(cwdSource) : decodedTarget;
+  if (!decodedCwd.ok) {
+    return { ok: false, empty: false, message: `工作目录路径非法：${decodedCwd.message}` };
+  }
+  const checkoutKey = rawKey
+    ? (/^(?:git|dir):/i.test(rawKey)
+        ? rawKey.toLowerCase()
+        : computeCheckoutKey(rawKey, { isGit }))
+    : computeCheckoutKey(decodedTarget.path, { isGit });
+  const gitState = explicitGitState ?? (checkoutKey.startsWith('git:') ? 'git' : 'unknown');
+  const cwdRel = typeof ws?.cwdRel === 'string'
+    ? ws.cwdRel
+    : (computeCwdRel(decodedTarget.path, decodedCwd.path) ?? '');
+  return {
+    ok: true,
+    checkoutRoot: decodedTarget.path,
+    cwd: decodedCwd.path,
+    checkoutKey,
+    gitState,
+    explicitGitState,
+    cwdRel,
+  };
+}
+
+/**
  * 计算 repoKey（"git-common:" + normCommon；非 Git 为 null）。
  */
 export function computeRepoKey(normCommonDir, { platform = process.platform } = {}) {

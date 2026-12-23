@@ -448,7 +448,7 @@ export function planEndTurnAskPeerDirective({
         purpose: member.purpose === 'review' ? 'review' : 'research',
         access: 'read',
         adapter,
-        ...(preKeys ? { sessionKey: preKeys.sessionKey } : {}),
+        ...(preKeys ? { sessionKey: preKeys.sessionKey, memoryKey: preKeys.memoryKey } : {}),
         executionSnapshot: dispatcher?.buildSnapshotForMember(member, adapter) ?? undefined,
         input: askInput,
       };
@@ -1319,7 +1319,7 @@ export function createPeerAskCoordinator({
             purpose: targetMember.purpose === 'review' ? 'review' : 'research',
             access: 'read',
             adapter,
-            ...(inlinePreKeys ? { sessionKey: inlinePreKeys.sessionKey } : {}),
+            ...(inlinePreKeys ? { sessionKey: inlinePreKeys.sessionKey, memoryKey: inlinePreKeys.memoryKey } : {}),
             executionSnapshot: dispatcher.buildSnapshotForMember(targetMember, adapter),
             input: inlineAskInput,
           }],
@@ -1407,6 +1407,49 @@ export function createPeerAskCoordinator({
       }, effectiveTimeoutMs);
       waiter.timer.unref?.();
 
+      function settleFailedChildOnLaunchError(err) {
+        let settlementError = null;
+        try {
+          const cur = store.getRun(childRun.id, { viewer: 'internal_gather' });
+          if (cur && cur.status === 'starting') {
+            store.settleRun({
+              runId: childRun.id,
+              instanceId: activeInstanceId,
+              status: 'failed',
+              reason: 'launch_failed',
+              activityText: `启动轮内答疑子运行失败：${String(err?.message || 'launch_failed').slice(0, 160)}`,
+              refundBudget: cur.sendState === 'none',
+            });
+          }
+        } catch (settleErr) {
+          if (!(settleErr instanceof ContractError && settleErr.code === ERROR_CODES.STALE_CONTROL)) {
+            settlementError = settleErr;
+            process.stderr.write(
+              `[peer] error stage=settle_failed_child runId=${String(childRun.id)} err=${String(settleErr?.message || settleErr)}\n`,
+            );
+          }
+        }
+        return {
+          ok: false,
+          askPostId: askPost.id,
+          childRunId: childRun.id,
+          from: toMemberId,
+          error: {
+            code: settlementError ? 'LAUNCH_FAILED_UNSETTLED' : 'LAUNCH_FAILED',
+            reason: err?.code || 'launch_failed',
+            message: settlementError
+              ? `${err?.message || '启动轮内答疑子运行失败。'}（子运行失败结算异常，请核查占用：${settlementError?.message || String(settlementError)}）`
+              : (err?.message || '启动轮内答疑子运行失败。'),
+            ...(settlementError
+              ? {
+                  childSettlementFailed: true,
+                  childSettlementError: settlementError?.code || settlementError?.message || 'settlement_failed',
+                }
+              : {}),
+          },
+        };
+      }
+
       // 脱离父 Run 串行 runQueues 异步启动子 Run
       try {
         Promise.resolve(
@@ -1417,36 +1460,18 @@ export function createPeerAskCoordinator({
             triggerPost: askPost,
           }),
         ).catch((err) => {
+          const failureResult = settleFailedChildOnLaunchError(err);
           if (!waiter.settled) {
             waiter.settled = true;
             removeWaiter(waiter);
-            waiter.resolve({
-              ok: false,
-              askPostId: askPost.id,
-              childRunId: childRun.id,
-              from: toMemberId,
-              error: {
-                code: 'LAUNCH_FAILED',
-                reason: err?.code || 'launch_failed',
-                message: err?.message || '启动轮内答疑子运行失败。',
-              },
-            });
+            waiter.resolve(failureResult);
           }
         });
       } catch (err) {
+        const failureResult = settleFailedChildOnLaunchError(err);
         waiter.settled = true;
         removeWaiter(waiter);
-        return {
-          ok: false,
-          askPostId: askPost.id,
-          childRunId: childRun.id,
-          from: toMemberId,
-          error: {
-            code: 'LAUNCH_FAILED',
-            reason: err?.code || 'launch_failed',
-            message: err?.message || '启动轮内答疑子运行失败。',
-          },
-        };
+        return failureResult;
       }
 
       return waiterPromise;

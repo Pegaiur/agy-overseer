@@ -245,9 +245,10 @@ export function createAgyAcp({
         : `${workerLabel} 正在隔离工作树中执行…`,
       buildBaseBinding(state, { includeWorktreeLifecycle = false } = {}) {
         const observed = state.observedConfig;
+        const persistentSessionDir = keepSessionDir ? (state.ownedGeminiDir || explicitSessionDir) : null;
         return {
           ...(safeSessionMeta && Object.keys(safeSessionMeta).length > 0 ? safeSessionMeta : {}),
-          ...(keepSessionDir && state.ownedGeminiDir ? { sessionDir: state.ownedGeminiDir } : {}),
+          ...(persistentSessionDir ? { sessionDir: persistentSessionDir } : {}),
           ...(state.deliveredSourceRunId
             ? {
                 deliveredSourceRunId: state.deliveredSourceRunId,

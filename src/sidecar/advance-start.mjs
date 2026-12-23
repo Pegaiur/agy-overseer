@@ -8,7 +8,11 @@ import { findCaseMember } from './peer.mjs';
 export function createAdvanceStart(ctx) {
   const { store, dispatcher, scheduleLaunchBatch, getPostByIdInternal, getLatestControlPost } = ctx;
 
-  async function advanceOnCaseStart({ caseRecord, dispatcher: dispatcherOverride = null }) {
+  async function advanceOnCaseStart({
+    caseRecord,
+    precheckedCapsByMemberId = null,
+    dispatcher: dispatcherOverride = null,
+  }) {
     const d = dispatcherOverride ?? dispatcher;
     const fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
     if (!fresh || fresh.state !== 'running') return { action: 'noop' };
@@ -33,6 +37,7 @@ export function createAdvanceStart(ctx) {
           run: r,
           member,
           triggerPost: getPostByIdInternal(fresh, r.triggerPostId) ?? getLatestControlPost(fresh),
+          precheckedCaps: precheckedCapsByMemberId?.[r.memberId],
           dispatcher: d,
         };
       }),

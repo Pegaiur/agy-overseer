@@ -78,9 +78,15 @@ export function createEngineHarness(
     t.after(closeEngine);
   }
 
-  async function assertIdle({ timeoutMs = 5_000 } = {}) {
+  async function assertIdle({ timeoutMs = 5_000, allowUnresolvedStopping = false } = {}) {
     const idle = await engine.waitForIdle({ timeoutMs });
     assert.equal(idle, true, `CaseEngine 未在 ${timeoutMs}ms 内静稳（仍有在途工作）`);
+    const counts = engine.getRuntimeCounts();
+    assert.equal(counts.deadlineByRunId, 0, `CaseEngine 静稳后 deadlineByRunId 存在残留：${counts.deadlineByRunId}`);
+    assert.equal(counts.childRunsByParent, 0, `CaseEngine 静稳后 childRunsByParent 存在残留：${counts.childRunsByParent}`);
+    if (!allowUnresolvedStopping) {
+      assert.equal(counts.stoppingRunIds, 0, `CaseEngine 静稳后 stoppingRunIds 存在残留：${counts.stoppingRunIds}`);
+    }
     return true;
   }
 

@@ -481,24 +481,12 @@ test('stopCase 对 codex-gpt（external）归入 unresolvedRunIds；stopRun 区�
 
 test('single 发送前 stopRun 取消 Run、退回预算、关闭 Case 并发射段级 .done 信号 @race', async (t) => {
   const projectDir = withTempDir(t, 'ovsr-race-before-send-');
-  let probeCall = 0;
-  const probe2Gate = createGate();
-  t.after(() => {
-    probe2Gate.release();
-  });
 
   const h = createEngineHarness(t, {
     contextBuilder: CASE_CONTEXT_BUILDER,
     drivers: [
       createFakeDriver({
         id: 'agy-acp',
-        probe: async () => {
-          probeCall += 1;
-          if (probeCall === 2) {
-            await probe2Gate.hold();
-          }
-          return { id: 'agy-acp', available: true, reason: null, warnings: [] };
-        },
         onStart: async () => {
           throw new Error('SHOULD_NOT_START_AFTER_STOP_BEFORE_SEND');
         },
@@ -517,9 +505,8 @@ test('single 发送前 stopRun 取消 Run、退回预算、关闭 Case 并发射
       members: [{ id: 'm1', profile: 'worker', purpose: 'research', access: 'read' }],
     },
   });
-  await probe2Gate.entered;
+  // startCase 已透传 precheckedCapsByMemberId，不再二次 probe；在 scheduleLaunchBatch 微任务进入 driver.start 前同步置停止标记
   await h.engine.stopRun({ runId: sRes.receipt.runId, reason: 'user_cancel' });
-  probe2Gate.release();
   await h.assertIdle();
 
   const closedSingle = h.store.getCase(sRes.receipt.caseId);

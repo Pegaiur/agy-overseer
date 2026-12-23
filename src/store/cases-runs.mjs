@@ -799,7 +799,10 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
       const adapter = spec.adapter ?? defaultAdapterForMember(member);
       const rawSessionKey = Object.hasOwn(spec, 'sessionKey') ? (spec.sessionKey ?? null) : (member.sessionKey ?? null);
       const sessionKey = normalizeMemberSessionKey(rawSessionKey, adapter);
-      const memoryKey = Object.hasOwn(spec, 'memoryKey') ? (spec.memoryKey ?? null) : (member.memoryKey ?? null);
+      const memoryKey =
+        Object.hasOwn(spec, 'memoryKey') && spec.memoryKey !== undefined
+          ? (spec.memoryKey ?? null)
+          : (member.memoryKey ?? null);
       if (sessionKey) {
         if (batchSessionKeys.has(sessionKey)) {
           throw new ContractError(ERROR_CODES.BUSY, `同批运行存在重复 session_key：${sessionKey}`, { reason: 'session_key_busy' });

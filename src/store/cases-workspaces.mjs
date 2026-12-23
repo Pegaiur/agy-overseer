@@ -3,10 +3,10 @@ import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import { isPlainObject } from '../shared/primitives.mjs';
 import {
   computeCheckoutKey,
-  computeCwdRel,
   decodeWorkspaceInputPath,
   foldPathForCompare,
   hasCheckoutOverlap,
+  resolveWorkspaceCheckoutMeta,
 } from '../shared/workspace.mjs';
 import { assertActiveInstanceId, parseStoredJson } from './common.mjs';
 
@@ -52,30 +52,13 @@ export function normalizeLexicalCheckout(rawPath, { isGit = false } = {}) {
  * 统一工作区元数据归一化器。
  */
 export function normalizeWorkspaceMeta(rawRoot, rawWs = null, { fallbackKind = 'direct', fallbackCwd = null } = {}) {
-  const rawKey = typeof rawWs?.checkoutKey === 'string' && rawWs.checkoutKey.trim()
-    ? rawWs.checkoutKey.trim()
-    : null;
-  const targetPath = typeof rawWs?.checkoutRoot === 'string' && rawWs.checkoutRoot.trim()
-    ? rawWs.checkoutRoot.trim()
-    : rawRoot;
-  if (!targetPath) return null;
-  const explicitGitState =
-    rawWs?.gitState === 'git' || rawWs?.gitState === 'none' || rawWs?.gitState === 'unknown'
-      ? rawWs.gitState
-      : null;
-  const isGit = explicitGitState === 'git' || Boolean(rawKey && rawKey.toLowerCase().startsWith('git:'));
-  const lex = normalizeLexicalCheckout(targetPath, { isGit });
-  const cwdLex = fallbackCwd ? normalizeLexicalCheckout(fallbackCwd, { isGit }) : lex;
-  const checkoutKey = rawKey
-    ? (/^(?:git|dir):/i.test(rawKey)
-        ? rawKey.toLowerCase()
-        : computeCheckoutKey(rawKey, { isGit }))
-    : lex.checkoutKey;
+  const meta = resolveWorkspaceCheckoutMeta(rawRoot, rawWs, { fallbackCwd });
+  if (!meta.ok) {
+    if (meta.empty) return null;
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, meta.message);
+  }
+  const { checkoutRoot, cwd, checkoutKey, gitState, explicitGitState, cwdRel } = meta;
   const kind = rawWs?.kind === 'worktree' || rawWs?.mode === 'worktree' ? 'worktree' : fallbackKind;
-  const gitState = explicitGitState ?? (checkoutKey.startsWith('git:') ? 'git' : 'unknown');
-  const cwdRel = typeof rawWs?.cwdRel === 'string'
-    ? rawWs.cwdRel
-    : (computeCwdRel(lex.checkoutRoot, cwdLex.checkoutRoot) ?? '');
   let gitProbeAnchor = null;
   const rawAnchor =
     (typeof rawWs?.gitProbeAnchor === 'string' && rawWs.gitProbeAnchor.trim()) ||
@@ -85,7 +68,7 @@ export function normalizeWorkspaceMeta(rawRoot, rawWs = null, { fallbackKind = '
     const anchorLex = decodeWorkspaceInputPath(rawAnchor);
     gitProbeAnchor = anchorLex.ok ? anchorLex.path : rawAnchor;
   } else if (gitState === 'unknown') {
-    gitProbeAnchor = lex.checkoutRoot;
+    gitProbeAnchor = checkoutRoot;
   }
   const lifecycle = isPlainObject(rawWs?.lifecycle)
     ? {
@@ -102,9 +85,9 @@ export function normalizeWorkspaceMeta(rawRoot, rawWs = null, { fallbackKind = '
     workspaceId: typeof rawWs?.workspaceId === 'string' && rawWs.workspaceId.trim()
       ? rawWs.workspaceId.trim()
       : null,
-    cwd: cwdLex.checkoutRoot,
+    cwd,
     checkoutKey,
-    checkoutRoot: lex.checkoutRoot,
+    checkoutRoot,
     repoKey: typeof rawWs?.repoKey === 'string' && rawWs.repoKey.trim() ? rawWs.repoKey.trim() : null,
     kind,
     cwdRel,

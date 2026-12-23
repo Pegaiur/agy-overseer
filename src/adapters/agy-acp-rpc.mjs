@@ -444,7 +444,10 @@ export function buildAgyWireUsageSummary(state) {
         (promptUsage.outputTokens === null || lastTurnUsage.outputTokens === null || promptUsage.outputTokens === lastTurnUsage.outputTokens) &&
         (promptUsage.totalTokens === null || lastTurnUsage.totalTokens === null || promptUsage.totalTokens === lastTurnUsage.totalTokens));
     if (!tracker.hasCacheGap && tracker.pendingGapPositiveInSteps === 0) {
-      resolvedCacheDropCount = tracker.cacheDropCount;
+      // 存在未观测尾步时不得误报 cacheDropCount: 0；已观测到的正数掉缓存保持真实计数
+      if (noUnobservedTailStep || tracker.cacheDropCount > 0) {
+        resolvedCacheDropCount = tracker.cacheDropCount;
+      }
     } else if (tracker.pendingGapPositiveInSteps === 0 && noUnobservedTailStep) {
       // 末尾缺缓存帧自身 dIn === 0 且无后续未观测尾步，不可能构成掉缓存
       resolvedCacheDropCount = tracker.cacheDropCount;

@@ -322,3 +322,53 @@ test('3. P1-4 回归：部分 Wire 字段缺失绝不伪造 0，也不覆盖 usa
     outputTokens: 25,
   });
 });
+
+test('4. TD-P2-2 回归：存在未观测尾步时不误报 cacheDropCount: 0，已观测正数 drop 与无尾步 0 均保持真实', () => {
+  // 4a. 终帧累计 token 高于最后一次 usage_update（!noUnobservedTailStep）且无已观测 drop -> 省略 cacheDropCount
+  const tailZeroDrop = { promptResult: null, wireUsage: null };
+  recordAgyUsageUpdate({
+    sessionUpdate: 'usage_update',
+    _meta: { antigravity: { turnUsage: { inputTokens: 100, cachedReadTokens: 900, outputTokens: 20, totalTokens: 1020 } } },
+  }, tailZeroDrop);
+  tailZeroDrop.promptResult = {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 150, cachedReadTokens: 900, outputTokens: 40, totalTokens: 1090 },
+  };
+  const tailZeroSummary = buildAgyWireUsageSummary(tailZeroDrop);
+  assert.equal(tailZeroSummary.source, 'acp_wire');
+  assert.equal(tailZeroSummary.inputTokens, 150);
+  assert.equal(tailZeroSummary.totalTokens, 1090);
+  assert.equal(
+    Object.hasOwn(tailZeroSummary, 'cacheDropCount'),
+    false,
+    '存在未观测尾步且此前无掉缓存时不得误报 cacheDropCount: 0',
+  );
+
+  // 4b. 存在未观测尾步且此前已观测到正数掉缓存（1 次）-> 保留真实正数计数
+  const tailPosDrop = { promptResult: null, wireUsage: null };
+  recordAgyUsageUpdate({
+    sessionUpdate: 'usage_update',
+    _meta: { antigravity: { turnUsage: { inputTokens: 100, cachedReadTokens: 900, outputTokens: 20, totalTokens: 1020 } } },
+  }, tailPosDrop);
+  recordAgyUsageUpdate({
+    sessionUpdate: 'usage_update',
+    _meta: { antigravity: { turnUsage: { inputTokens: 200, cachedReadTokens: 900, outputTokens: 30, totalTokens: 1130 } } },
+  }, tailPosDrop);
+  tailPosDrop.promptResult = {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 260, cachedReadTokens: 900, outputTokens: 50, totalTokens: 1210 },
+  };
+  assert.equal(buildAgyWireUsageSummary(tailPosDrop).cacheDropCount, 1, '已观测到正数掉缓存时须保留真实计数');
+
+  // 4c. 终帧与末次 usage_update 完全一致（noUnobservedTailStep）且无掉缓存 -> 仍准确报告 cacheDropCount: 0
+  const exactZeroDrop = { promptResult: null, wireUsage: null };
+  recordAgyUsageUpdate({
+    sessionUpdate: 'usage_update',
+    _meta: { antigravity: { turnUsage: { inputTokens: 100, cachedReadTokens: 900, outputTokens: 20, totalTokens: 1020 } } },
+  }, exactZeroDrop);
+  exactZeroDrop.promptResult = {
+    stopReason: 'end_turn',
+    usage: { inputTokens: 100, cachedReadTokens: 900, outputTokens: 20, totalTokens: 1020 },
+  };
+  assert.equal(buildAgyWireUsageSummary(exactZeroDrop).cacheDropCount, 0, '无未观测尾步时须准确报 cacheDropCount: 0');
+});

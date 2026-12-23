@@ -17,6 +17,7 @@ import {
   redactSensitiveText,
 } from '../shared/primitives.mjs';
 import { compileCasePlan, createExitFact, normalizeTurnContext } from '../shared/protocol.mjs';
+import { resolveWorkspaceCheckoutMeta } from '../shared/workspace.mjs';
 import { createCaseAdvancer } from './case-advance.mjs';
 import { createCaseDispatcher, prepareControlReplayIntent, snapshotWorkersState } from './case-dispatch.mjs';
 import { createCaseSettlement } from './case-settlement.mjs';
@@ -388,9 +389,12 @@ export function createCaseEngine({
     set.add(childRunId);
   }
 
-  function unregisterParentChildRelation(childRunId) {
+  function unregisterParentChildRelation(runId) {
+    if (!runId) return;
+    // Run 终结时同步清理其作为父键的记录（不残留死父键或空集合）及其在父集合中的子键引用
+    childRunsByParent.delete(runId);
     for (const [parentId, set] of childRunsByParent.entries()) {
-      if (set.delete(childRunId) && set.size === 0) {
+      if (set.delete(runId) && set.size === 0) {
         childRunsByParent.delete(parentId);
       }
     }
@@ -409,7 +413,11 @@ export function createCaseEngine({
     return anySiblingAliveOrDone ? null : runRecord.input.askPostId;
   }
 
-  function settleRunCancelledBeforeSend(run, reasonMessage, { refund = true, preservedWorktreePath = null } = {}) {
+  function settleRunCancelledBeforeSend(
+    run,
+    reasonMessage,
+    { refund = true, preservedWorktreePath = null, bindingPatch = null } = {},
+  ) {
     const isInline = Boolean(run.input?.inline === true);
     const task = enqueueRunLifecycle(run.id, () => {
       const cur = store.getRun(run.id, { viewer: 'internal_gather' });
@@ -421,6 +429,7 @@ export function createCaseEngine({
         status: 'cancelled',
         reason: 'cancelled_before_send',
         activityText: reasonMessage,
+        ...(bindingPatch ? { bindingPatch } : {}),
         ...(preservedWorktreePath
           ? { result: { warnings: ['worktree_preserved_after_state_change'], preservedWorktreePath } }
           : {}),
@@ -498,9 +507,11 @@ export function createCaseEngine({
     replies = null,
     requireExistingWorkspace = false,
     dispatcher: itemDispatcher = null,
+    precheckedCaps = null,
   }) {
     const activeDispatcher = itemDispatcher ?? dispatcher;
     let handleCreated = false;
+    let ensuredSessionDir = null;
     try {
     if (run.input?.parentRunId) {
       registerParentChildRelation(run.input.parentRunId, run.id);
@@ -537,33 +548,35 @@ export function createCaseEngine({
       return;
     }
 
-    let capRes;
-    try {
-      const hasImages = Array.isArray(caseRecord.config?.imagePaths) && caseRecord.config.imagePaths.length > 0;
-      capRes = await activeDispatcher.checkDriverForMember({
-        member,
-        request: {
-          supportsWorktree:
-            run.access === 'write' &&
-            (caseRecord.config?.workspace?.mode === 'worktree' || caseRecord.config?.workspace?.mode === 'reuse'),
-          ...(hasImages ? { supportsImages: true } : {}),
-        },
-      });
-    } catch (err) {
-      // P1-11：确认未调用 driver.start() 的预检失败统一退回预算
-      const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
-      await settlement.settleRunAndAdvance({
-        runId: run.id,
-        rawOutcome: {
-          status: 'blocked',
-          reason: err?.details?.reason || 'driver_unavailable',
-          message: err?.message || '驱动不可用。',
-        },
-        refundBudget: true,
-        returnHoldPostId,
-        enqueueRunLifecycle,
-      });
-      return;
+    let capRes = precheckedCaps ?? null;
+    if (!capRes) {
+      try {
+        const hasImages = Array.isArray(caseRecord.config?.imagePaths) && caseRecord.config.imagePaths.length > 0;
+        capRes = await activeDispatcher.checkDriverForMember({
+          member,
+          request: {
+            supportsWorktree:
+              run.access === 'write' &&
+              (caseRecord.config?.workspace?.mode === 'worktree' || caseRecord.config?.workspace?.mode === 'reuse'),
+            ...(hasImages ? { supportsImages: true } : {}),
+          },
+        });
+      } catch (err) {
+        // P1-11：确认未调用 driver.start() 的预检失败统一退回预算
+        const returnHoldPostId = computeAskReplyReturnHoldToRefund(run);
+        await settlement.settleRunAndAdvance({
+          runId: run.id,
+          rawOutcome: {
+            status: 'blocked',
+            reason: err?.details?.reason || 'driver_unavailable',
+            message: err?.message || '驱动不可用。',
+          },
+          refundBudget: true,
+          returnHoldPostId,
+          enqueueRunLifecycle,
+        });
+        return;
+      }
     }
 
     let effectiveWorkspaceInfo = workspaceInfo;
@@ -799,6 +812,7 @@ export function createCaseEngine({
           const ensuredDir = worktreeManager.ensureMemberSessionDir(latestCase.id, sessionPlan.slot, {
             requireExisting: sessionPlan.requireExistingSessionDir,
           });
+          ensuredSessionDir = ensuredDir;
           spec.sessionDir = ensuredDir;
           spec.keepSessionDir = true;
           spec.requireExistingSessionDir = sessionPlan.requireExistingSessionDir;
@@ -844,6 +858,14 @@ export function createCaseEngine({
       }
     }
 
+    const earlyExitSessionBinding = ensuredSessionDir
+      ? {
+          ...(sessionPlan?.sessionMeta || {}),
+          sessionMode: 'persistent',
+          sessionDir: ensuredSessionDir,
+        }
+      : null;
+
     const driver = driverRegistry.get(run.adapter);
     if (!driver || typeof driver.start !== 'function') {
       peerCoordinator.revokeToken(run.id);
@@ -854,6 +876,7 @@ export function createCaseEngine({
           status: 'blocked',
           reason: 'driver_not_registered',
           message: `未注册驱动：${run.adapter}`,
+          ...(earlyExitSessionBinding ? { binding: earlyExitSessionBinding } : {}),
         },
         refundBudget: true,
         returnHoldPostId,
@@ -871,7 +894,10 @@ export function createCaseEngine({
     } catch (err) {
       peerCoordinator.revokeToken(run.id);
       if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
-        await settleRunCancelledBeforeSend(run, err.message, { refund: true });
+        await settleRunCancelledBeforeSend(run, err.message, {
+          refund: true,
+          bindingPatch: earlyExitSessionBinding,
+        });
         return;
       }
       // 无法确认 driver.start() 是否已派发，诚实落 unknown 且不退款
@@ -881,6 +907,7 @@ export function createCaseEngine({
           status: 'unknown',
           reason: 'adapter_start_error',
           message: `适配器启动失败：${err?.message || 'unknown'}`,
+          ...(earlyExitSessionBinding ? { binding: earlyExitSessionBinding } : {}),
         },
         enqueueRunLifecycle,
       });
@@ -1029,6 +1056,9 @@ export function createCaseEngine({
     trackTask(settlementTasks, settleTask);
     } finally {
       if (!handleCreated) {
+        deadlineByRunId.delete(run.id);
+        unregisterParentChildRelation(run.id);
+        stoppingRunIds.delete(run.id);
         maybeCleanupClosedCase(run.caseId);
       }
     }
@@ -1066,7 +1096,12 @@ export function createCaseEngine({
     getInstanceId: () => activeInstanceId,
     isDraining: () => draining || disposingCount > 0,
     isParentStopping: (runId) => stoppingRunIds.has(runId),
-    launchPeerRun: (args) => launchOneRun(args),
+    launchPeerRun: (args) => {
+      // 纳入 launchTasks 以保证热重载/停机排空等待，同时保留原始 Promise 供 peer.mjs .catch 兜底结算
+      const rawPromise = launchOneRun(args);
+      trackTask(launchTasks, rawPromise);
+      return rawPromise;
+    },
     stopPeerRun: (args) => stopRunInternal(args),
     clock,
     defaultTimeoutMs: peerAskTimeoutMs,
@@ -1193,10 +1228,14 @@ export function createCaseEngine({
       const hasImages = Array.isArray(normalized.imagePaths) && normalized.imagePaths.length > 0;
       const precheckedCapsByMemberId = {};
       for (const m of initialMembers) {
+        const effectiveAccess =
+          casePlan.kind === 'review_loop' && m.id === casePlan.lead?.id ? 'write' : m.access;
         precheckedCapsByMemberId[m.id] = await scopedDispatcher.checkDriverForMember({
           member: m,
           request: {
-            supportsWorktree: normalized.workspace?.mode === 'worktree' && m.access === 'write',
+            supportsWorktree:
+              effectiveAccess === 'write' &&
+              (normalized.workspace?.mode === 'worktree' || normalized.workspace?.mode === 'reuse'),
             ...(hasImages ? { supportsImages: true } : {}),
           },
         });
@@ -1204,12 +1243,41 @@ export function createCaseEngine({
 
       const executionSnapshots = {};
       const preStartKeysByMemberId = {};
+      const wsSrc =
+        workspace && typeof workspace === 'object'
+          ? workspace
+          : (project?.workspace && typeof project.workspace === 'object' ? project.workspace : null);
+      const rawRootForDraft =
+        (typeof wsSrc?.checkoutRoot === 'string' && wsSrc.checkoutRoot.trim()) ||
+        (typeof project?.root === 'string' && project.root.trim()) ||
+        (typeof normalized.projectPath === 'string' && normalized.projectPath.trim()) ||
+        null;
+      const draftWsMeta = rawRootForDraft
+        ? resolveWorkspaceCheckoutMeta(rawRootForDraft, wsSrc, {
+            fallbackCwd:
+              (typeof wsSrc?.cwd === 'string' && wsSrc.cwd.trim()) ||
+              (typeof project?.root === 'string' && project.root.trim()) ||
+              (typeof normalized.projectPath === 'string' && normalized.projectPath.trim()) ||
+              null,
+          })
+        : null;
+      const effectiveDraftWorkspace = draftWsMeta?.ok
+        ? {
+            ...(normalized.workspace ?? { mode: 'direct' }),
+            ...(wsSrc ?? {}),
+            cwd: draftWsMeta.cwd,
+            checkoutRoot: draftWsMeta.checkoutRoot,
+            checkoutKey: draftWsMeta.checkoutKey,
+            cwdRel: draftWsMeta.cwdRel,
+            gitState: draftWsMeta.gitState,
+          }
+        : (wsSrc ?? normalized.workspace ?? { mode: 'direct' });
       const draftCodexConfig = {
         independentReview: normalized.independentReview,
         ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
         ...(normalized.ephemeral !== undefined ? { ephemeral: normalized.ephemeral } : {}),
         ...(shouldDefaultCodexEphemeral(normalized) ? { codexDefaultEphemeral: true } : {}),
-        workspace: workspace ?? normalized.workspace ?? { mode: 'direct' },
+        workspace: effectiveDraftWorkspace,
       };
       for (const m of normalized.members) {
         const adapter = scopedDispatcher.resolveAdapterForMember(m);
@@ -1227,7 +1295,7 @@ export function createCaseEngine({
             member: m,
             triggerPost: null,
             adapter,
-            workspaceInfo: workspace ? { workspace } : null,
+            workspaceInfo: { workspace: effectiveDraftWorkspace },
           });
           if (preKeys.sessionKey || preKeys.memoryKey) {
             preStartKeysByMemberId[m.id] = preKeys;
@@ -1275,7 +1343,7 @@ export function createCaseEngine({
             run: { input: initialInput, access: effectiveAccess, purpose: effectivePurpose, adapter },
             triggerPost,
             adapter,
-            workspaceInfo: workspace ? { workspace } : null,
+            workspaceInfo: { workspace: effectiveDraftWorkspace },
           });
           return {
             memberId: member.id,
@@ -1599,6 +1667,23 @@ export function createCaseEngine({
         launchTasks.size > 0 ||
         peerCoordinator.hasPendingWaiters()
       );
+    },
+
+    /**
+     * 只读运行期内存表计数快照（供诊断与无泄漏校验）。
+     */
+    getRuntimeCounts() {
+      return {
+        handles: handles.size,
+        pendingHandleDisposes: pendingHandleDisposes.size,
+        pendingHandoverRunIds: pendingHandoverRunIds.size,
+        runQueues: runQueues.size,
+        settlementTasks: settlementTasks.size,
+        launchTasks: launchTasks.size,
+        deadlineByRunId: deadlineByRunId.size,
+        childRunsByParent: childRunsByParent.size,
+        stoppingRunIds: stoppingRunIds.size,
+      };
     },
 
     /**
