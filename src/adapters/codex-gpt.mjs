@@ -49,6 +49,8 @@ const RESERVED_BINDING_KEYS = new Set([
   'model',
   'reasoningEffort',
   'desktopProjectId',
+  'deliveredSourceRunId',
+  'deliveredSourceMode',
 ]);
 
 /** 创建 Codex GPT 适配器。 */
@@ -103,6 +105,8 @@ export function createCodexGpt({
       threadId: null,
       turnId: null,
       desktopProjectId: null,
+      deliveredSourceRunId: null,
+      deliveredSourceMode: null,
       // 三态：undefined=未观测（省略键），null=显式清除（向 Store 传 null 补丁），string=真实值
       boundModel: undefined,
       boundReasoningEffort: undefined,
@@ -120,6 +124,12 @@ export function createCodexGpt({
         };
         return {
           ...safeSessionMeta,
+          ...(includeTurn && this.turnId && this.deliveredSourceRunId
+            ? {
+                deliveredSourceRunId: this.deliveredSourceRunId,
+                ...(this.deliveredSourceMode ? { deliveredSourceMode: this.deliveredSourceMode } : {}),
+              }
+            : {}),
           ...(this.threadId ? { threadId: this.threadId } : {}),
           ...(includeTurn && this.turnId ? { turnId: this.turnId } : {}),
           ...(this.desktopProjectId ? { desktopProjectId: this.desktopProjectId } : {}),
@@ -493,6 +503,10 @@ export function createCodexGpt({
         const sourceContext = await resolveUnifiedContext(spec, { adapter: 'codex-gpt' });
         if (state.settled) return;
         if (!sourceContext.ok) return settle({ status: 'blocked', reason: sourceContext.reason, preStartBlocked: true, activityText: sourceContext.message, message: sourceContext.message });
+        if (typeof sourceContext.deliveredSourceRunId === 'string' && sourceContext.deliveredSourceRunId.trim()) {
+          state.deliveredSourceRunId = sourceContext.deliveredSourceRunId.trim();
+          state.deliveredSourceMode = sourceContext.deliveredSourceMode === 'changes' ? 'changes' : 'default';
+        }
         sourceEvidence = sourceContext.sourceEvidence;
         const exe = await resolveExe();
         if (state.settled || state.disposed) return;

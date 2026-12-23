@@ -150,6 +150,7 @@ test('1. codex-gpt salon_blind -> salon_turn：跨轮自动 thread/resume、delt
     assert.equal(tr.binding.threadId, br.binding.threadId);
     assert.equal(tr.sessionKey, `codex-thread:${br.binding.threadId}`);
     assert.equal(tr.binding.sessionDir, undefined);
+    assert.equal(tr.binding.sessionResetReason, undefined, '盲写齐卷同事务预留的公开轮严禁残留 prior_blind_unpublished');
   }
 });
 

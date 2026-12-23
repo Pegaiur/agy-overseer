@@ -344,6 +344,37 @@ export function createService({
         })
       : null);
 
+  function projectBoardRunWorktree(run, { workspace = null } = {}) {
+    if (!run || run.hidden === true || run.blindPending === true) return run;
+    const isExplicitDirect =
+      run.isolation === 'direct' ||
+      run.input?.isolation === 'direct' ||
+      run.binding?.workspace?.effectiveIsolation === 'direct';
+    const isWorktree =
+      !isExplicitDirect &&
+      (run.isolation === 'worktree' ||
+        workspace?.kind === 'worktree' ||
+        Boolean(run.worktree) ||
+        Boolean(run.binding?.worktree));
+    if (!isWorktree) return run;
+    const obs = retention?.observeWorktree?.({
+      runId: run.runId ?? run.id ?? null,
+      workspaceId: run.workspaceId ?? workspace?.id ?? null,
+    }) ?? null;
+    if (!obs) {
+      return {
+        ...run,
+        worktreeState: 'unchecked',
+        worktreeRetentionItem: makeUnknownWorktreeRetentionItem('unchecked'),
+      };
+    }
+    return {
+      ...run,
+      worktreeState: obs.worktreeState,
+      worktreeRetentionItem: obs.worktreeRetentionItem ?? null,
+    };
+  }
+
   function enrichWorkspacesWithBuffer(workspaces, { includeBuffer = false } = {}) {
     if (!includeBuffer || !retention || typeof retention.getProjectWorktreeBuffer !== 'function') {
       return workspaces;
@@ -622,7 +653,7 @@ export function createService({
               activeRunCount: counts.activeRuns,
               activeCaseCount: counts.activeCases,
               waitingCaseCount: counts.waitingCases,
-              runs: board.runs,
+              runs: board.runs.map((r) => projectBoardRunWorktree(r)),
               cases: board.cases.map(projectCompactCase),
               ...workersCatalog,
               bootstrapOnly: true,
@@ -658,6 +689,7 @@ export function createService({
             ok: true,
             data: {
               ...board,
+              runs: board.runs.map((r) => projectBoardRunWorktree(r)),
               cases: board.cases.map(projectCompactCase),
               workspaces,
               ...workersCatalog,
@@ -675,7 +707,51 @@ export function createService({
             afterPostId: normalized.afterPostId ?? 0,
             postLimit: normalized.limit ?? 100,
           });
-          return { ok: true, data: detail };
+          if (normalized.artifactKind) {
+            return { ok: true, data: detail };
+          }
+          if (normalized.caseId) {
+            const wsById = new Map(
+              (Array.isArray(detail?.workspaces) ? detail.workspaces : [])
+                .filter((w) => w && w.id)
+                .map((w) => [w.id, w]),
+            );
+            return {
+              ok: true,
+              data: Array.isArray(detail?.runs)
+                ? {
+                    ...detail,
+                    runs: detail.runs.map((r) =>
+                      projectBoardRunWorktree(r, { workspace: r?.workspaceId ? wsById.get(r.workspaceId) ?? null : null }),
+                    ),
+                  }
+                : detail,
+            };
+          }
+          let projected = projectBoardRunWorktree(detail, { workspace: detail?.workspace ?? null });
+          if (
+            projected?.worktreeState === 'unchecked' &&
+            projected.hidden !== true &&
+            projected.blindPending !== true &&
+            typeof retention?.revalidateRun === 'function'
+          ) {
+            const targetRunId = projected.runId ?? projected.id;
+            const recheck = await retention.revalidateRun(targetRunId).catch(() => null);
+            if (recheck?.applies && recheck.worktreeState) {
+              const refreshedObs = retention.observeWorktree?.({
+                runId: targetRunId,
+                workspaceId: projected.workspaceId ?? projected.workspace?.id ?? null,
+              }) ?? null;
+              projected = {
+                ...projected,
+                worktreeState: recheck.worktreeState,
+                worktreeRetentionItem:
+                  refreshedObs?.worktreeRetentionItem ??
+                  makeUnknownWorktreeRetentionItem(recheck.worktreeState),
+              };
+            }
+          }
+          return { ok: true, data: projected };
         }
 
         if (op === 'query') {

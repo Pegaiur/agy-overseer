@@ -156,8 +156,8 @@ test('2. driver.start 同步抛错或返回非法句柄落 unknown/adapter_start
       },
       'agy-acp': {
         rawStart: (spec) => {
-          if (spec.input.prompt === 'invalid-handle' || spec.prompt === 'invalid-handle') return {};
-          if (spec.input.prompt === 'sync-throw' || spec.prompt === 'sync-throw') throw new Error('acp-sync-boom');
+          if (spec.rawPrompt?.includes('invalid-handle')) return {};
+          if (spec.rawPrompt?.includes('sync-throw')) throw new Error('acp-sync-boom');
           const gate = createGate();
           holdGates.set(spec.runId, gate);
           return { done: gate.hold(), async stop() {}, async dispose() {} };

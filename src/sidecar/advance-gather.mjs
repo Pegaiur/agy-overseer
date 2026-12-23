@@ -293,6 +293,7 @@ export function createAdvanceGather(ctx, askMod) {
         accessOverride: 'read',
         bindGatherPostIdToBroadcast: true,
         bindTurnContextBroadcastToBroadcast: true,
+        publishingGatherSolicitPostId: solicitPost.id,
         inputExtra: {
           seatIndex: 0,
           unanimousMembers: [],

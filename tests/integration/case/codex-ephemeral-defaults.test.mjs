@@ -103,13 +103,11 @@ test('1. single（含改绑槽位与 custom-*）默认临时、显式 false 持�
   assert.equal(seen.at(-1).ephemeral, undefined);
   const elig = classifySessionEligibility({ caseRecord: cp, member: cp.members[0], run: cp.runs[0], adapter: 'codex-gpt' });
   assert.equal(elig.eligible, false);
-  assert.equal(elig.reason, 'single_ephemeral');
-  const persistPlan = resolveMemberSessionPlan({
-    caseRecord: cp,
-    member: cp.members[0],
-    run: cp.runs[0],
-    workspaceDir: projectDir,
-  });
+  assert.equal(elig.autoReuse, false);
+  assert.equal(elig.persistentThread, true);
+  assert.equal(elig.reason, 'single_no_auto_reuse');
+  const persistPlan = resolveMemberSessionPlan({ caseRecord: cp, member: cp.members[0], run: cp.runs[0], workspaceDir: projectDir });
+  assert.equal(persistPlan.mode, 'persistent_manual');
   assert.equal(persistPlan.sessionMeta, null);
 
   // 1c. 同 requestId 改变 ephemeral 三态必须报 REQUEST_CONFLICT
@@ -574,7 +572,7 @@ test('4. TD-P1-4 & TD-P0-9：review_loop(independentReview=false, threadId) 不�
     adapters: {
       'codex-gpt': {
         onStart: async (spec, _ctx, { finish }) => {
-          if (spec.input?.prompt?.includes('默认临时启动中')) {
+          if (spec.rawPrompt?.includes('默认临时启动中')) {
             assert.equal(spec.input.ephemeral, true);
             defaultStartEntered.enter();
             await defaultStartHold.hold();
@@ -585,7 +583,7 @@ test('4. TD-P1-4 & TD-P0-9：review_loop(independentReview=false, threadId) 不�
             });
             return;
           }
-          if (spec.input?.prompt?.includes('降级持久')) {
+          if (spec.rawPrompt?.includes('降级持久')) {
             finish({
               status: 'failed',
               reason: 'ephemeral_unsupported',

@@ -702,7 +702,9 @@ async function prepareChangesOnlySourceContext(spec, sourceRun) {
   }
 
   // 3) 若存在新增文件，校验 <archiveDir>\added\ 为真实本地子目录，按生产者规则精确锁定每个冻结文件并校验大小与披露分离
-  let hasIncompleteMaterial = sourceRun.status !== 'completed' || diffRead.truncated || files.diffTruncated;
+  const hasScopeGaps = Array.isArray(files.scopeGaps) && files.scopeGaps.length > 0;
+  let hasIncompleteMaterial =
+    sourceRun.status !== 'completed' || diffRead.truncated || files.diffTruncated || hasScopeGaps;
   let addedSections = [];
   if (files.added.length > 0) {
     const addedRes = buildAddedFilesSections({ files, realArchiveDir, strictMode: true });
@@ -846,6 +848,7 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
   let hasReport = false;
   let hasDiff = false;
   let exemptEmptyDiff = false;
+  let hasTruncated = false;
   let files = null;
   let validAddedExcerptCount = 0;
 
@@ -863,6 +866,7 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
             : 'files.json 不可读（' + read.reason + '）',
         );
       } else {
+        if (read.truncated) hasTruncated = true;
         try {
           const parsed = JSON.parse(read.text);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid');
@@ -874,6 +878,8 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
     }
 
     if (files) {
+      if (files.diffTruncated === true) hasTruncated = true;
+      if (Array.isArray(files.scopeGaps) && files.scopeGaps.length > 0) hasTruncated = true;
       for (const [key, label] of [
         ['changed', '改动文件'],
         ['added', '新增文件'],
@@ -883,8 +889,11 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
           sections.push('[' + label + '] ' + files[key].join(', '));
         }
       }
+      const rawAddedFiles = Array.isArray(files.addedFiles) ? files.addedFiles : [];
+      if (rawAddedFiles.length > MAX_ADDED_EXCERPT_FILES) hasTruncated = true;
       const excerpts = [];
-      for (const af of Array.isArray(files.addedFiles) ? files.addedFiles.slice(0, MAX_ADDED_EXCERPT_FILES) : []) {
+      for (const af of rawAddedFiles.slice(0, MAX_ADDED_EXCERPT_FILES)) {
+        if (af?.truncated === true) hasTruncated = true;
         // 一律以清单声明的 af.path 独立构造 expectedRelParts，严禁从 af.frozenPath 反推
         let expectedAddedParts = null;
         if (typeof af?.path === 'string' && af.path.trim()) {
@@ -906,12 +915,20 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
               '）',
           );
         } else {
+          if (read.truncated) hasTruncated = true;
           excerpts.push('--- ' + (af.path || 'unknown') + ' ---\n' + read.text);
         }
       }
       validAddedExcerptCount = excerpts.length;
+      if (Array.isArray(files.added) && files.added.length > validAddedExcerptCount) {
+        hasTruncated = true;
+      }
       if (excerpts.length > 0) {
-        const { text: safeExcerpts } = sliceUtf16Safe(excerpts.join('\n\n'), ADDED_CONTENT_TOTAL_CHARS);
+        const { text: safeExcerpts, truncated: excerptsTruncated } = sliceUtf16Safe(
+          excerpts.join('\n\n'),
+          ADDED_CONTENT_TOTAL_CHARS,
+        );
+        if (excerptsTruncated) hasTruncated = true;
         sections.push('[新增文件内容摘录]\n' + safeExcerpts);
       }
     }
@@ -956,6 +973,7 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
           gaps.push('diff.patch 为空');
         }
       } else {
+        if (read.truncated) hasTruncated = true;
         sections.push('[冻结 Diff 摘录 (' + result.diffPath + ')]\n' + read.text);
         hasDiff = true;
       }
@@ -975,6 +993,7 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
     } else if (!read.text.trim()) {
       gaps.push('report.md 为空');
     } else {
+      if (read.truncated) hasTruncated = true;
       sections.push('[来源运行报告 (' + result.reportPath + ')]\n' + read.text);
       hasReport = true;
     }
@@ -1028,7 +1047,23 @@ async function prepareGptDefaultSourceContext(spec, sourceRun) {
   sections.unshift('[来源状态] status=' + sourceStatus + (sourceReason ? ' · reason=' + sourceReason : ''));
   sections.unshift('[来源运行] runId=' + sourceRun.runId + (sourceRun.title ? ' · ' + sourceRun.title : ''));
 
-  return { ok: true, mode: 'default', sections, sourceEvidence };
+  const hasResultScopeGaps = Array.isArray(result.scopeGaps) && result.scopeGaps.length > 0;
+  const hasMaterial = hasReport || hasDiff || exemptEmptyDiff;
+  const sourceDeliveredComplete =
+    sourceRun.status === 'completed' &&
+    hasMaterial &&
+    gaps.length === 0 &&
+    !hasTruncated &&
+    !hasResultScopeGaps;
+  return {
+    ok: true,
+    mode: 'default',
+    sections,
+    sourceEvidence,
+    ...(sourceDeliveredComplete && sourceRun.runId
+      ? { deliveredSourceRunId: sourceRun.runId, deliveredSourceMode: 'default' }
+      : {}),
+  };
 }
 
 function buildAcpDefaultSourceNote(sourceRun) {
@@ -1684,6 +1719,7 @@ export async function resolveUnifiedContext(spec, { adapter = 'codex-gpt' } = {}
       sourceEvidence: [...(sourceRes.sourceEvidence || []), ...(caseRes.sourceEvidence || [])],
       ...(sourceRes.deliveredSourceRunId ? { deliveredSourceRunId: sourceRes.deliveredSourceRunId } : {}),
       ...(sourceRes.deliveredSourceMode ? { deliveredSourceMode: sourceRes.deliveredSourceMode } : {}),
+      ...(Array.isArray(caseRes.deliveredReplyPostIds) ? { deliveredReplyPostIds: caseRes.deliveredReplyPostIds } : {}),
       ...(Array.isArray(caseRes.gaps) ? { gaps: caseRes.gaps } : {}),
       ...(caseRes.incomplete ? { incomplete: true } : {}),
     };

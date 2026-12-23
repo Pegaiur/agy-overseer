@@ -727,6 +727,7 @@ export function createCaseEngine({
             run.binding?.pendingThreadId !== pendingCodexBinding.pendingThreadId) ||
           (pendingCodexBinding.sessionResetReason &&
             run.binding?.sessionResetReason !== pendingCodexBinding.sessionResetReason) ||
+          (Boolean(run.binding?.sessionResetReason) && !pendingCodexBinding.sessionResetReason) ||
           (pendingCodexBinding.resumedFromRunId &&
             run.binding?.resumedFromRunId !== pendingCodexBinding.resumedFromRunId)),
     );

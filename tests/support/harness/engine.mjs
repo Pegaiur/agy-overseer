@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createCaseEngine } from '../../../src/sidecar/case-engine.mjs';
 import { createRunSignalEmitter } from '../../../src/sidecar/signals.mjs';
 import { makeCaseResumeInput } from '../builders.mjs';
+import { CASE_CONTEXT_BUILDER } from '../case-protocol.mjs';
 import { createFakeDriverRegistry } from '../fakes/driver.mjs';
 import { createStoreHarness } from './store.mjs';
 
@@ -15,7 +16,7 @@ export function createEngineHarness(
     driverRegistry: providedRegistry = undefined,
     storeHarness: providedStoreHarness = undefined,
     worktreeManager = null,
-    contextBuilder = null,
+    contextBuilder = CASE_CONTEXT_BUILDER,
     workersState = null,
     peerServerConfig = null,
     peerAskTimeoutMs = 90_000,

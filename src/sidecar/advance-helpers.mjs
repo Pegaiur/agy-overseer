@@ -207,6 +207,7 @@ export function createAdvanceContext({
     dispatcherOverride = null,
     bindGatherPostIdToBroadcast = false,
     bindTurnContextBroadcastToBroadcast = false,
+    publishingGatherSolicitPostId = null,
   }) {
     const d = dispatcherOverride ?? dispatcher;
     const adapter = d.resolveAdapterForMember(member);
@@ -225,6 +226,7 @@ export function createAdvanceContext({
           run: { input: runInput, access: effectiveAccess, purpose: effectivePurpose, adapter },
           triggerPost,
           adapter,
+          publishingGatherSolicitPostId,
         })
       : { sessionKey: null, memoryKey: null };
     return {

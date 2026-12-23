@@ -443,7 +443,7 @@ export function createWorktreeRetentionObserver({
         null;
       const nextRetentionItem =
         wtState === 'available'
-          ? (prev?.worktreeRetentionItem ?? { group: 'within', primaryProtection: null })
+          ? (prev?.worktreeRetentionItem ?? makeUnknownWorktreeRetentionItem('available'))
           : makeUnknownWorktreeRetentionItem(wtState);
       const updated = {
         worktreeState: wtState,

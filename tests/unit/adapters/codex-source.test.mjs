@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { createCodexGpt } from '../../../src/adapters/codex-gpt.mjs';
+import { prepareSourceContext, resolveUnifiedContext } from '../../../src/adapters/source-context.mjs';
 import { withTempDir } from '../../support/env.mjs';
 import { createAcpRecorder } from '../../support/fakes/acp-proc.mjs';
 import { createCodexRpcMock } from '../../support/fakes/codex-rpc.mjs';
@@ -360,4 +361,125 @@ test('sourceMode="changes" 端到端：零报告/路径/evidence 泄露，产物
   assert.equal(blockedOut.status, 'blocked');
   assert.equal(blockedOut.reason, 'source_artifacts_unavailable');
   assert.equal(connectCalls, 0);
+});
+
+test('TD-P1-2：codex-gpt 默认来源完整交付才记 deliveredSourceRunId，截断/缺口/非 completed 省略；resolveUnifiedContext 合并态透传 deliveredReplyPostIds', async (t) => {
+  const tmpDir = withTempDir(t, 'ovsr-codex-delivered-src-');
+  const runsDir = path.join(tmpDir, 'runs');
+  const okRunId = 'src-complete-1';
+  const okArchive = path.join(runsDir, okRunId);
+  fs.mkdirSync(okArchive, { recursive: true });
+  const okReport = path.join(okArchive, 'report.md');
+  fs.writeFileSync(okReport, '完整上游报告内容', 'utf8');
+
+  const completeRes = await prepareSourceContext({
+    runsDir,
+    project: { projectId: 'dev', root: tmpDir },
+    input: { sourceRunId: okRunId },
+    sourceRun: { runId: okRunId, projectRoot: tmpDir, status: 'completed', isolation: 'direct', result: { reportPath: okReport } },
+  }, { adapter: 'codex-gpt' });
+  assert.equal(completeRes.ok, true);
+  assert.equal(completeRes.deliveredSourceRunId, okRunId);
+  assert.equal(completeRes.deliveredSourceMode, 'default');
+
+  // 非 completed 不得记已完整交付
+  const failedRes = await prepareSourceContext({
+    runsDir,
+    project: { projectId: 'dev', root: tmpDir },
+    input: { sourceRunId: okRunId },
+    sourceRun: { runId: okRunId, projectRoot: tmpDir, status: 'failed', isolation: 'direct', result: { reportPath: okReport } },
+  }, { adapter: 'codex-gpt' });
+  assert.equal(failedRes.deliveredSourceRunId, undefined);
+
+  // 报告截断（>12288 B）不得记已完整交付
+  const truncRunId = 'src-trunc-1';
+  const truncArchive = path.join(runsDir, truncRunId);
+  fs.mkdirSync(truncArchive, { recursive: true });
+  const truncReport = path.join(truncArchive, 'report.md');
+  fs.writeFileSync(truncReport, 'A'.repeat(14_000), 'utf8');
+  const truncRes = await prepareSourceContext({
+    runsDir,
+    project: { projectId: 'dev', root: tmpDir },
+    input: { sourceRunId: truncRunId },
+    sourceRun: { runId: truncRunId, projectRoot: tmpDir, status: 'completed', isolation: 'direct', result: { reportPath: truncReport } },
+  }, { adapter: 'codex-gpt' });
+  assert.equal(truncRes.ok, true);
+  assert.equal(truncRes.deliveredSourceRunId, undefined, '截断报告严禁误记 deliveredSourceRunId');
+
+  // 存在缺口（缺失 diff.patch）不得记已完整交付
+  const gapRes = await prepareSourceContext({
+    runsDir,
+    project: { projectId: 'dev', root: tmpDir },
+    input: { sourceRunId: okRunId },
+    sourceRun: {
+      runId: okRunId,
+      projectRoot: tmpDir,
+      status: 'completed',
+      isolation: 'worktree',
+      result: { reportPath: okReport, diffPath: path.join(okArchive, 'diff.patch') },
+    },
+  }, { adapter: 'codex-gpt' });
+  assert.equal(gapRes.ok, true);
+  assert.equal(gapRes.deliveredSourceRunId, undefined, '存在缺口严禁误记 deliveredSourceRunId');
+
+  // resolveUnifiedContext 同时含 sourceRun 与 caseContext（带 replies）时必须透传 deliveredReplyPostIds
+  const merged = await resolveUnifiedContext({
+    runsDir,
+    project: { projectId: 'dev', root: tmpDir },
+    input: { sourceRunId: okRunId },
+    sourceRun: { runId: okRunId, projectRoot: tmpDir, status: 'completed', isolation: 'direct', result: { reportPath: okReport } },
+    caseContext: {
+      neutralBrief: '合并态测试简报',
+      replies: [
+        { id: 11, fromMember: 'm1', payload: { text: '完整答卷 11' } },
+        { id: 12, fromMember: 'm2', payload: { text: '完整答卷 12' } },
+      ],
+    },
+  }, { adapter: 'codex-gpt' });
+  assert.equal(merged.ok, true);
+  assert.equal(merged.deliveredSourceRunId, okRunId);
+  assert.equal(merged.deliveredSourceMode, 'default');
+  assert.deepEqual(merged.deliveredReplyPostIds, [11, 12], 'resolveUnifiedContext 合并态必须完整透传 deliveredReplyPostIds');
+
+  // R1 #1：冻结清单存在 scopeGaps（如 cross_scope_rename）时，default 与 changes 两种模式均不得标记已完整交付
+  const sgRunId = 'src-scope-gap-1';
+  const sgArchive = path.join(runsDir, sgRunId);
+  fs.mkdirSync(sgArchive, { recursive: true });
+  const sgReport = path.join(sgArchive, 'report.md');
+  const sgDiff = path.join(sgArchive, 'diff.patch');
+  const sgFiles = path.join(sgArchive, 'files.json');
+  fs.writeFileSync(sgReport, '带范围裁剪缺口的上游报告', 'utf8');
+  fs.writeFileSync(sgDiff, 'diff --git a/src/a.mjs b/src/a.mjs\n+export const x = 1;\n', 'utf8');
+  fs.writeFileSync(
+    sgFiles,
+    JSON.stringify({
+      changed: ['src/a.mjs'],
+      added: [],
+      deleted: [],
+      addedFiles: [],
+      outOfScope: ['docs/out.md'],
+      scopeGaps: [{ kind: 'cross_scope_rename', oldPath: 'docs/out.md', newPath: 'src/a.mjs', reason: 'cross_scope' }],
+    }),
+    'utf8',
+  );
+  const sgSourceRun = {
+    runId: sgRunId,
+    projectRoot: tmpDir,
+    adapter: 'agy-acp',
+    status: 'completed',
+    isolation: 'worktree',
+    result: { reportPath: sgReport, diffPath: sgDiff, filesPath: sgFiles },
+  };
+  const sgDefault = await prepareSourceContext(
+    { runsDir, project: { projectId: 'dev', root: tmpDir }, input: { sourceRunId: sgRunId }, sourceRun: sgSourceRun },
+    { adapter: 'codex-gpt' },
+  );
+  assert.equal(sgDefault.ok, true);
+  assert.equal(sgDefault.deliveredSourceRunId, undefined, 'default 模式存在 scopeGaps 严禁记 deliveredSourceRunId');
+  const sgChanges = await prepareSourceContext(
+    { runsDir, project: { projectId: 'dev', root: tmpDir }, input: { sourceRunId: sgRunId, sourceMode: 'changes' }, sourceRun: sgSourceRun },
+    { adapter: 'codex-gpt' },
+  );
+  assert.equal(sgChanges.ok, true);
+  assert.equal(sgChanges.deliveredSourceRunId, undefined, 'changes 模式存在 scopeGaps 严禁记 deliveredSourceRunId');
 });

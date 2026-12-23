@@ -27,6 +27,7 @@ import {
   filterDeltaReplies,
   normalizeCodexMemberSessionKey,
   resolveAgyPersistentSessionKey,
+  resolveCodexEffectiveSessionKey,
   resolveCodexReserveTarget,
   resolveExplicitStartMemberSessionKey,
   resolveMemberSessionPlan,
@@ -36,7 +37,11 @@ import {
 const DELTA_CONTEXT_HEADER =
   '[续轮增量上下文] 本轮已恢复同一会话，省略历史已读的初始简报、静态指南与已完整阅读的答卷，仅补充本轮新增内容。';
 
-function defaultPrepareCaseContext({
+/**
+ * 未注入生产 source-context.mjs 时的最小内存降级装配器（仅用于脱离 adapters 层的纯隔离构造）：
+ * 严禁假装读取磁盘报告或冻结产物，若输入包含文件型产物/答卷路径须诚实标记缺口与 incomplete: true。
+ */
+function fallbackPrepareCaseContext({
   caseRecord = null,
   delivery = null,
   replies = [],
@@ -50,7 +55,9 @@ function defaultPrepareCaseContext({
   deltaHeader = null,
 } = {}) {
   const sections = [];
+  const gaps = [];
   const deliveredReplyPostIds = [];
+  let incomplete = false;
   if (typeof deltaHeader === 'string' && deltaHeader.trim()) {
     sections.push(deltaHeader.trim());
   }
@@ -70,30 +77,37 @@ function defaultPrepareCaseContext({
   if (isPlainObject(delivery)) {
     const dp = isPlainObject(delivery.payload) ? delivery.payload : delivery;
     const basisKind = isPlainObject(dp.reviewBasis) ? dp.reviewBasis.kind : null;
-    const parts = [];
     if (basisKind === 'live') {
-      parts.push('[交付依据] 主工作区实时现场交付（未冻结），请结合工作区现状与 scope 核实，严禁假定无文件变更。');
+      sections.push('[交付依据] 主工作区实时现场交付（未冻结），请结合工作区现状与 scope 核实，严禁假定无文件变更。');
     } else if (basisKind === 'unavailable') {
-      parts.push(`[交付依据不可用] ${dp.reviewBasis.reason || 'material_unavailable'}，严禁假定无文件变更或签收通过。`);
+      gaps.push(`交付材料不可用（${dp.reviewBasis.reason || 'material_unavailable'}），严禁假定无文件变更或签收通过`);
+      incomplete = true;
+    } else if (dp.filesPath || dp.diffPath) {
+      gaps.push('未注入真实上下文装配器，无法读取冻结交付文件');
+      incomplete = true;
     } else {
+      const parts = [];
       if (Array.isArray(dp.changed) && dp.changed.length > 0) parts.push(`[改动文件] ${dp.changed.join(', ')}`);
       if (Array.isArray(dp.added) && dp.added.length > 0) parts.push(`[新增文件] ${dp.added.join(', ')}`);
       if (Array.isArray(dp.deleted) && dp.deleted.length > 0) parts.push(`[删除文件] ${dp.deleted.join(', ')}`);
-      if (Array.isArray(dp.outOfScope) && dp.outOfScope.length > 0) {
-        parts.push(`[范围外改动清单] ${dp.outOfScope.join(', ')}`);
-      }
       if (omitDeliveryPatchBody) {
         parts.push('[续轮省去自写补丁正文] 当前交付由本连续会话产出，省略重复 diff/新增文件正文。');
       }
+      if (parts.length > 0) sections.push(parts.join('\n'));
     }
-    if (parts.length > 0) sections.push(parts.join('\n'));
   }
   if (Array.isArray(replies) && replies.length > 0) {
     for (const rawReply of replies) {
       if (!isPlainObject(rawReply) || rawReply.hidden === true || rawReply.blindPending === true) continue;
       const p = isPlainObject(rawReply.payload) ? rawReply.payload : rawReply;
       const text = typeof p.text === 'string' && p.text.trim() ? p.text.trim() : (typeof p.body === 'string' ? p.body.trim() : '');
-      if (!text) continue;
+      if (!text) {
+        if (typeof p.reportPath === 'string' && p.reportPath.trim()) {
+          gaps.push(`答卷 ${rawReply.fromMember || p.fromMember || 'member'} 需通过真实装配器读取 reportPath`);
+          incomplete = true;
+        }
+        continue;
+      }
       sections.push(`[已公开答卷 · ${rawReply.fromMember || p.fromMember || 'member'}]\n${text}`);
       const rawId = rawReply.id ?? rawReply.postId ?? p.postId ?? null;
       const pid = typeof rawId === 'number'
@@ -104,8 +118,11 @@ function defaultPrepareCaseContext({
       }
     }
   }
+  if (gaps.length > 0) {
+    sections.push(`[材料缺口]\n${gaps.join('\n')}`);
+  }
   deliveredReplyPostIds.sort((a, b) => a - b);
-  return { ok: true, mode: 'case', sections, sourceEvidence: [], gaps: [], incomplete: false, deliveredReplyPostIds };
+  return { ok: true, mode: 'case', sections, sourceEvidence: [], gaps, incomplete, deliveredReplyPostIds };
 }
 
 function defaultWrapSourceContextSections(sourceContext) {
@@ -360,6 +377,7 @@ function resolveTaskInstruction({
   blindReviewActive = false,
   hasInlinePeerMcp = false,
   isDelta = false,
+  hasBriefInContext = false,
 }) {
   const isNewProtocol = Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
   const phase = run?.input?.phase ?? triggerPost?.payload?.phase ?? null;
@@ -383,7 +401,7 @@ function resolveTaskInstruction({
     body = [
       '同伴已答复你此前的求助，请参考上方已公开的同伴答卷继续完成原任务。',
       q ? `原求助问题：${q}` : '',
-      !isDelta ? `原委托目标：${caseRecord.brief}` : '',
+      !isDelta && !hasBriefInContext ? `原委托目标：${caseRecord.brief}` : '',
       msg,
       caseRecord.template === 'salon' ? salonHint : '',
       isNewProtocol && effectiveStage === 'rework' ? REWORK_OUTCOME_TAIL_HINT : '',
@@ -394,7 +412,7 @@ function resolveTaskInstruction({
     body = [
       `你已接棒成员 ${triggerPost?.fromMember || run?.input?.fromMember || '前任'} 的工作。`,
       nextStep ? `交棒说明：${nextStep}` : '',
-      !isDelta ? `委托目标：${caseRecord.brief}` : '',
+      !isDelta && !hasBriefInContext ? `委托目标：${caseRecord.brief}` : '',
       msg,
       caseRecord.template === 'salon' ? salonHint : '',
       isNewProtocol && effectiveStage === 'rework' ? REWORK_OUTCOME_TAIL_HINT : '',
@@ -402,12 +420,18 @@ function resolveTaskInstruction({
   } else if (triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true) {
     const msg = extraMsg ? `\n\n主持者补充指令：${extraMsg}` : '';
     if (caseRecord.template === 'salon') {
+      const salonTitleSuffix =
+        caseRecord.title && (!hasBriefInContext || caseRecord.title.trim() !== String(caseRecord.brief || '').trim())
+          ? `（${caseRecord.title}）`
+          : '';
       body = [
-        `这是研讨（${caseRecord.title}）的独立盲写回合。请基于委托简报独立给出你的分析、方案与关键取舍。`,
-        `委托目标：${caseRecord.brief}`,
-      ].join('\n\n') + msg;
+        `这是研讨${salonTitleSuffix}的独立盲写回合。请基于上方委托简报独立给出你的分析、方案与关键取舍。`,
+        !hasBriefInContext ? `委托目标：${caseRecord.brief}` : '',
+      ].filter(Boolean).join('\n\n') + msg;
     } else if (caseRecord.template === 'consult') {
-      body = `请围绕委托简报独立提供你的专业意见与论据（如需人工裁决请在回复末尾附唯一 \`\`\`ovsr-action 块写 {"action":"ask_human","question":"..."}；正常完成无需附 outcome）。\n\n委托目标：${caseRecord.brief}${msg}`;
+      body = hasBriefInContext
+        ? `请围绕上方委托简报独立提供你的专业意见与论据（如需人工裁决请在回复末尾附唯一 \`\`\`ovsr-action 块写 {"action":"ask_human","question":"..."}；正常完成无需附 outcome）。${msg}`
+        : `请围绕委托简报独立提供你的专业意见与论据（如需人工裁决请在回复末尾附唯一 \`\`\`ovsr-action 块写 {"action":"ask_human","question":"..."}；正常完成无需附 outcome）。\n\n委托目标：${caseRecord.brief}${msg}`;
     } else if (isNewProtocol) {
       body = `${REVIEW_OUTCOME_INSTRUCTION}${msg}`;
     } else {
@@ -425,11 +449,15 @@ function resolveTaskInstruction({
     const msg = extraMsg ? `\n\n主持者补充指令：${extraMsg}` : '';
     body = isDelta
       ? `请结合本会话已有上下文与补充指令继续提供你的专业意见与论据。${msg}`
-      : `请围绕委托简报提供你的专业意见与论据。\n\n委托目标：${caseRecord.brief}${msg}`;
+      : (hasBriefInContext
+          ? `请围绕上方委托简报提供你的专业意见与论据。${msg}`
+          : `请围绕委托简报提供你的专业意见与论据。\n\n委托目标：${caseRecord.brief}${msg}`);
   } else {
     body = isDelta
       ? (extraMsg ? `补充指令：${extraMsg}` : '请基于当前已恢复会话的上下文继续推进任务。')
-      : (extraMsg ? `${caseRecord.brief}\n\n补充指令：${extraMsg}` : caseRecord.brief);
+      : (hasBriefInContext
+          ? (extraMsg ? `请基于上方委托简报完成本阶段任务。\n\n补充指令：${extraMsg}` : '请基于上方委托简报完成本阶段任务。')
+          : (extraMsg ? `${caseRecord.brief}\n\n补充指令：${extraMsg}` : caseRecord.brief));
   }
 
   const isMultiMember = Array.isArray(caseRecord?.members) && caseRecord.members.length > 1;
@@ -569,7 +597,7 @@ export function createCaseDispatcher({
   const defaultWorkersState = workersState ?? buildEffectiveWorkerRegistry(null, { source: 'default' });
   const prepareCaseContextFn = typeof contextBuilder?.prepareCaseContext === 'function'
     ? contextBuilder.prepareCaseContext
-    : defaultPrepareCaseContext;
+    : fallbackPrepareCaseContext;
   const wrapSourceContextSectionsFn = typeof contextBuilder?.wrapSourceContextSections === 'function'
     ? contextBuilder.wrapSourceContextSections
     : defaultWrapSourceContextSections;
@@ -615,6 +643,7 @@ export function createCaseDispatcher({
     triggerPost = null,
     adapter = null,
     workspaceInfo = null,
+    publishingGatherSolicitPostId = null,
   } = {}) {
     const isBlindTrigger = Boolean(
       triggerPost?.kind === 'solicit' && triggerPost.payload?.independentReview === true,
@@ -691,25 +720,25 @@ export function createCaseDispatcher({
           run,
           triggerPost,
           adapter: effectiveAdapter,
+          store,
+          publishingGatherSolicitPostId,
           excludeRunId: run?.id ?? null,
         });
         if (codexReserve.handled) {
-          if (explicitStartKey) {
-            sessionKey = normalizeCodexMemberSessionKey(explicitStartKey);
-          } else if (explicitRunThreadId) {
-            sessionKey = normalizeCodexThreadKey(explicitRunThreadId);
-          }
+          sessionKey = resolveCodexEffectiveSessionKey({
+            explicitStartKey,
+            threadId: explicitRunThreadId,
+          });
         } else {
           const canInheritCaseThreadId = canMemberConsumeCaseThreadId(caseRecord, member?.id);
           const explicitThreadId =
             explicitRunThreadId ||
             (canInheritCaseThreadId ? pickNonEmptyString(caseRecord?.config?.threadId) : null) ||
             null;
-          if (explicitStartKey) {
-            sessionKey = normalizeCodexMemberSessionKey(explicitStartKey);
-          } else if (explicitThreadId) {
-            sessionKey = normalizeCodexThreadKey(explicitThreadId);
-          }
+          sessionKey = resolveCodexEffectiveSessionKey({
+            explicitStartKey,
+            threadId: explicitThreadId,
+          });
         }
       }
     }
@@ -1430,6 +1459,14 @@ export function createCaseDispatcher({
       : [];
     const hasInlinePeerMcp = mcpServers.length > 0;
 
+    const wrapped = wrapSourceContextSectionsFn(caseContext);
+    const hasBriefInContext = Boolean(
+      !isDeltaContext &&
+      wrapped &&
+      typeof caseRecord?.brief === 'string' &&
+      caseRecord.brief.trim().length > 0 &&
+      wrapped.includes('[委托简报]'),
+    );
     const taskInstruction = resolveTaskInstruction({
       caseRecord,
       member,
@@ -1438,8 +1475,8 @@ export function createCaseDispatcher({
       blindReviewActive,
       hasInlinePeerMcp,
       isDelta: isDeltaContext,
+      hasBriefInContext,
     });
-    const wrapped = wrapSourceContextSectionsFn(caseContext);
     const rawPrompt = wrapped ? `${wrapped}\n\n${taskInstruction}` : taskInstruction;
 
     const project = {

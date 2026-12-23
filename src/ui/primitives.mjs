@@ -946,9 +946,19 @@ export function formatEvidenceTitle(ev) {
   return label ? `[${ev?.kind || 'item'}] ${label}` : `[${ev?.kind || 'item'}]`;
 }
 
+function readWarningsList(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (Array.isArray(obj.warnings) && obj.warnings.length > 0) return obj.warnings;
+  if (Array.isArray(obj.result?.warnings) && obj.result.warnings.length > 0) return obj.result.warnings;
+  return null;
+}
+
 export function collectWarnings(record, detail = null) {
+  if (isRunBlindHidden(record, detail)) return [];
   const source =
-    Array.isArray(detail?.warnings) && detail.warnings.length > 0 ? detail.warnings : record?.warnings;
+    readWarningsList(detail) ??
+    readWarningsList(detail?.run) ??
+    readWarningsList(record);
   if (!Array.isArray(source)) return [];
   return [...new Set(source.filter((w) => typeof w === 'string' && w.trim().length > 0))];
 }

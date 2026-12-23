@@ -7,6 +7,7 @@ import {
   CASE_STATUS_META,
   CASE_TEMPLATE_META,
   WARNING_LABELS,
+  collectWarnings,
   createSummaryTimeSlot,
   formatDurationReadable,
   formatFullTimestamp,
@@ -580,6 +581,75 @@ test('7. TD-P0-9：临时轮摘要卡与详情抽屉均不暴露 threadId/codex:
   assert.ok(nodeText(splitPane).includes('thr-degraded-real-99'));
   assert.ok(nodeText(splitPane).includes('codex://threads/thr-degraded-real-99'));
   assert.equal(splitPane.findAll((n) => n.getAttribute('data-testid') === 'detail-ephemeral-note').length, 0);
+
+  cleanup();
+});
+
+test('8. TD-P1-1：v4 嵌套 result.warnings/evidence/toolEvents 回退读取与盲审严格归零', async () => {
+  assert.deepEqual(
+    collectWarnings({ result: { warnings: ['dirty_baseline', 'out_of_scope'] } }),
+    ['dirty_baseline', 'out_of_scope'],
+  );
+  assert.deepEqual(
+    collectWarnings({ hidden: true, warnings: ['dirty_baseline'], result: { warnings: ['out_of_scope'] } }),
+    [],
+    '盲审屏蔽 Run 的 collectWarnings 必须返回空数组',
+  );
+
+  const { root, doc } = makeFakeDom();
+  const win = makeResizableWin(1200);
+  const nestedRun = makeRun({
+    runId: 'r-v4-nested',
+    title: 'v4 嵌套产物卡',
+    status: 'completed',
+    result: {
+      warnings: ['dirty_baseline'],
+      toolEvents: [{ id: 't1', title: 'run_cmd pnpm test', status: 'completed' }],
+      evidence: [{ id: 'ev1', kind: 'report', label: '完整报告', locator: 'C:\\runs\\r-v4-nested\\report.md' }],
+    },
+  });
+  const nestedBlindRun = makeRun({
+    runId: 'r-v4-blind-nested',
+    title: 'v4 盲审嵌套屏蔽',
+    status: 'completed',
+    hidden: true,
+    blindPending: true,
+    warnings: ['dirty_baseline'],
+    result: {
+      warnings: ['out_of_scope'],
+      toolEvents: [{ id: 't-sec', title: 'SECRET_TOOL', status: 'completed' }],
+      evidence: [{ id: 'ev-sec', kind: 'report', label: 'SECRET_EV', locator: 'C:\\secret\\report.md' }],
+    },
+  });
+
+  const { app } = makeServerToolsApp({
+    snapshot: makeSnapshot([nestedRun, nestedBlindRun], []),
+    detailByRun: {
+      'r-v4-nested': { ...nestedRun, id: nestedRun.runId },
+      'r-v4-blind-nested': { ...nestedBlindRun, id: nestedBlindRun.runId },
+    },
+  });
+  const cleanup = await mountBoard({ app, root, doc, win });
+  await tick();
+
+  const card = findRunCard(root, 'r-v4-nested');
+  assert.equal(card.findAll((n) => n.getAttribute('data-warning') === 'dirty_baseline').length, 1);
+  findTrigger(card).click();
+  await tick();
+  const drawer = root.findAll((n) => n.getAttribute('data-testid') === 'detail-drawer')[0];
+  assert.ok(nodeText(drawer).includes('工具活动（1 条）'));
+  assert.ok(nodeText(drawer).includes('run_cmd pnpm test'));
+  assert.ok(nodeText(drawer).includes('产物与现场证据'));
+  assert.ok(nodeText(drawer).includes('完整报告'));
+
+  const blindCard = findRunCard(root, 'r-v4-blind-nested');
+  assert.equal(blindCard.findAll((n) => n.getAttribute('data-testid') === 'run-warnings').length, 0);
+  findTrigger(blindCard).click();
+  await tick();
+  const blindDrawer = root.findAll((n) => n.getAttribute('data-testid') === 'detail-drawer')[0];
+  assert.equal(nodeText(blindDrawer).includes('SECRET_TOOL'), false);
+  assert.equal(nodeText(blindDrawer).includes('SECRET_EV'), false);
+  assert.equal(blindDrawer.findAll((n) => n.getAttribute('data-testid') === 'detail-warnings').length, 0);
 
   cleanup();
 });

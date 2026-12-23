@@ -63,7 +63,7 @@ export function createServiceHarness(
     adapters = undefined,
     driverRegistry: providedRegistry = undefined,
     worktreeManager = null,
-    contextBuilder = null,
+    contextBuilder = undefined,
     workersState = null,
     fakeGitRepoRoot = null,
     workspaceEngine: providedWorkspaceEngine = null,

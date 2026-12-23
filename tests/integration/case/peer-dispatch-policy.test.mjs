@@ -512,3 +512,129 @@ test('buildSnapshotForMember 显式覆盖 agy-acp：worker 合法回落且落库
     (err) => err?.details?.reason === 'agy_snapshot_model_missing',
   );
 });
+
+test('TD-P1-8 & TD-P2-3：测试 harness 默认接入生产上下文装配器；首轮普通/盲审委托仅注入单份完整委托简报', async (t) => {
+  const projectDir = withTempDir(t, 'ovsr-pol-brief-dedup-');
+  const seenPrompts = [];
+  const UNIQUE_BRIEF = 'UNIQUE_LONG_BRIEF_TOKEN_BATCH3A_9876543210';
+
+  // 1) 不显式传 contextBuilder：验证 createEngineHarness 默认接入真实 prepareCaseContext（可读磁盘 reportPath）
+  const h = createEngineHarness(t, {
+    drivers: [
+      createFakeDriver({
+        id: 'agy-acp',
+        onStart: async (spec, ctx, { finish }) => {
+          seenPrompts.push({
+            caseId: spec.caseId,
+            memberId: spec.memberId,
+            phase: spec.input?.phase ?? null,
+            rawPrompt: spec.rawPrompt,
+            caseContext: spec.caseContext,
+          });
+          await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+          finish({ status: 'completed', reportText: `答卷来自 ${spec.memberId}` });
+        },
+      }),
+    ],
+  });
+
+  // 1a. 多成员非盲 consult 首轮：rawPrompt 仅出现 1 次完整 brief（在 [委托简报] 中，任务段不重复拼接）
+  const consultStart = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-brief-consult-1',
+      template: 'consult',
+      brief: UNIQUE_BRIEF,
+      projectPath: projectDir,
+      maxRuns: 4,
+      members: [
+        { id: 'm1', profile: 'worker', role: 'advisor', purpose: 'research', access: 'read' },
+        { id: 'm2', profile: 'worker', role: 'advisor', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await h.assertIdle();
+  const consultPrompts = seenPrompts.filter((p) => p.caseId === consultStart.receipt.caseId);
+  assert.equal(consultPrompts.length, 2);
+  for (const item of consultPrompts) {
+    const occurrences = item.rawPrompt.split(UNIQUE_BRIEF).length - 1;
+    assert.equal(occurrences, 1, `多成员 consult 首轮 rawPrompt 只能包含 1 份完整 brief，实际 ${occurrences} 份`);
+    assert.equal(item.rawPrompt.includes('[委托简报]'), true);
+    assert.equal(item.rawPrompt.includes('委托目标：'), false);
+  }
+
+  // 1b. single 首轮同样仅含 1 份完整 brief
+  const singleStart = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-brief-single-1',
+      template: 'single',
+      brief: UNIQUE_BRIEF,
+      projectPath: projectDir,
+      maxRuns: 2,
+      members: [{ id: 's1', profile: 'worker', role: 'advisor', purpose: 'research', access: 'read' }],
+    },
+  });
+  await h.assertIdle();
+  const singlePrompt = seenPrompts.find((p) => p.caseId === singleStart.receipt.caseId);
+  assert.equal(singlePrompt.rawPrompt.split(UNIQUE_BRIEF).length - 1, 1, 'single 首轮 rawPrompt 只能包含 1 份完整 brief');
+
+  // 1c. 盲审 consult 与 salon 盲写首轮同样仅含 1 份完整 brief
+  const blindSalon = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-brief-salon-blind',
+      template: 'salon',
+      startMode: 'blind_parallel',
+      brief: UNIQUE_BRIEF,
+      projectPath: projectDir,
+      maxRuns: 4,
+      members: [
+        { id: 'p1', profile: 'worker', role: 'peer', purpose: 'research', access: 'read' },
+        { id: 'p2', profile: 'worker', role: 'peer', purpose: 'research', access: 'read' },
+      ],
+    },
+  });
+  await h.assertIdle();
+  const blindSalonPrompts = seenPrompts.filter((p) => p.caseId === blindSalon.receipt.caseId && p.phase === 'salon_blind');
+  assert.equal(blindSalonPrompts.length, 2);
+  for (const item of blindSalonPrompts) {
+    assert.equal(item.rawPrompt.split(UNIQUE_BRIEF).length - 1, 1, 'salon 盲写首轮只能包含 1 份完整 brief');
+  }
+
+  // 2) 验证默认真实装配器确实从 runsDir 磁盘读取 reportPath（非假装配器忽略 reportPath），且支持显式 contextBuilder 覆写
+  const customCalls = [];
+  const hCustom = createEngineHarness(t, {
+    contextBuilder: {
+      prepareCaseContext: (args) => {
+        customCalls.push(args);
+        return { ok: true, mode: 'case', sections: [], sourceEvidence: [], gaps: [], incomplete: false, deliveredReplyPostIds: [] };
+      },
+      wrapSourceContextSections: () => '',
+    },
+    drivers: [
+      createFakeDriver({
+        id: 'agy-acp',
+        onStart: async (spec, ctx, { finish }) => {
+          seenPrompts.push({ caseId: spec.caseId, memberId: spec.memberId, rawPrompt: spec.rawPrompt });
+          await ctx.beforeSend({ sessionId: `s-${spec.runId}` });
+          finish({ status: 'completed', reportText: 'custom ok' });
+        },
+      }),
+    ],
+  });
+  const customStart = await hCustom.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-custom-cb',
+      template: 'single',
+      brief: UNIQUE_BRIEF,
+      projectPath: projectDir,
+      members: [{ id: 'c1', profile: 'worker', role: 'advisor', purpose: 'research', access: 'read' }],
+    },
+  });
+  await hCustom.assertIdle();
+  assert.equal(customCalls.length, 1, '显式传入 contextBuilder 覆写必须生效');
+  const customPrompt = seenPrompts.find((p) => p.caseId === customStart.receipt.caseId);
+  assert.equal(customPrompt.rawPrompt.includes(UNIQUE_BRIEF), true, '当上下文段为空时任务段须保留 brief 兜底');
+});

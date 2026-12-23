@@ -150,6 +150,8 @@ function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, res
       hasDiff: false,
       reportBytes: 0,
       diffBytes: 0,
+      beforeCount: 0,
+      afterCount: 0,
     };
   }
 
@@ -159,11 +161,39 @@ function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, res
   const threadId = ephemeral
     ? null
     : (readNonEmptyText(binding.threadId) ?? readNonEmptyText(projectedRun.threadId));
-  const worktree = readNonEmptyText(binding.worktree) ?? (workspace?.kind === 'worktree' ? readNonEmptyText(workspace.checkoutRoot) : null);
+  const explicitDirect =
+    projectedRun.isolation === 'direct' ||
+    projectedRun.input?.isolation === 'direct' ||
+    binding.workspace?.effectiveIsolation === 'direct';
+  const worktree =
+    readNonEmptyText(binding.worktree) ??
+    (!explicitDirect && workspace?.kind === 'worktree' ? readNonEmptyText(workspace.checkoutRoot) : null);
+  const resolvedIsolation =
+    readNonEmptyText(projectedRun.isolation) ??
+    readNonEmptyText(binding.workspace?.effectiveIsolation) ??
+    readNonEmptyText(projectedRun.input?.isolation) ??
+    (!explicitDirect && (workspace?.kind === 'worktree' || worktree) ? 'worktree' : null);
   const hasScene = !ephemeral && Boolean(threadId || worktree || readNonEmptyText(workspace?.checkoutRoot) || readNonEmptyText(caseProjectRoot));
   const reportPath = readNonEmptyText(projectedRun.reportPath);
   const diffPath = readNonEmptyText(projectedRun.diffPath);
   const rawReportPreview = readNonEmptyText(projectedRun.reportPreview) ?? readNonEmptyText(projectedRun.preview);
+
+  const hasFileChanges =
+    Array.isArray(result.changed) ||
+    Array.isArray(result.added) ||
+    Array.isArray(result.deleted);
+  const changedCount = hasFileChanges ? (Array.isArray(result.changed) ? result.changed.length : 0) : undefined;
+  const addedCount = hasFileChanges ? (Array.isArray(result.added) ? result.added.length : 0) : undefined;
+  const deletedCount = hasFileChanges ? (Array.isArray(result.deleted) ? result.deleted.length : 0) : undefined;
+
+  const evidenceList = Array.isArray(result.evidence) ? result.evidence : [];
+  let beforeCount = 0;
+  let afterCount = 0;
+  for (const ev of evidenceList) {
+    if (!isPlainObject(ev)) continue;
+    if (ev.kind === 'before') beforeCount += 1;
+    else if (ev.kind === 'after') afterCount += 1;
+  }
 
   let reportBytes = 0;
   let diffBytes = 0;
@@ -210,8 +240,12 @@ function decorateBoardRun(projectedRun, { caseMeta = null, workspace = null, res
     ...(caseProjectId && baseRun.projectId === undefined ? { projectId: caseProjectId } : {}),
     ...(caseConversationId !== null && baseRun.conversationId === undefined ? { conversationId: caseConversationId } : {}),
     ...(ephemeral ? { ephemeral: true } : {}),
+    ...(resolvedIsolation && baseRun.isolation === undefined ? { isolation: resolvedIsolation } : {}),
     ...(threadId && baseRun.threadId === undefined ? { threadId } : {}),
     ...(worktree && baseRun.worktree === undefined ? { worktree } : {}),
+    ...(hasFileChanges ? { changedCount, addedCount, deletedCount } : {}),
+    beforeCount,
+    afterCount,
     canStop: isActive,
     hasScene,
     canOpenScene: hasScene,

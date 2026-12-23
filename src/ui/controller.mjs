@@ -36,21 +36,37 @@ function matchesVersionDescriptor(actual, expected) {
   return true;
 }
 
-/** 归一化 v4 扁平 Run 详情返回（直接信任上游 decorateBoardRun 产物字段，保留盲审屏蔽与 runId 匹配校验）。 */
+/** 归一化 v4 扁平 Run 详情返回（兼容顶层与嵌套 result.* 产物字段，严格保持盲审屏蔽与 runId 匹配校验）。 */
 function normalizeRunDetailPayload(data, runId) {
   if (!data || typeof data !== 'object') return null;
   const flatId = getRunId(data);
   if (flatId !== runId) return null;
   const hidden = data.hidden === true || data.blindPending === true;
-  const resultObj = data.result && typeof data.result === 'object' ? data.result : null;
+  const resultObj = !hidden && data.result && typeof data.result === 'object' ? data.result : null;
   const hasChanges =
     !hidden &&
     resultObj &&
     (Array.isArray(resultObj.changed) || Array.isArray(resultObj.added) || Array.isArray(resultObj.deleted));
-  const stopEvidence =
-    data.stopEvidence && typeof data.stopEvidence === 'object'
-      ? data.stopEvidence
-      : (resultObj?.stopEvidence && typeof resultObj.stopEvidence === 'object' ? resultObj.stopEvidence : null);
+  const stopEvidence = hidden
+    ? null
+    : (data.stopEvidence && typeof data.stopEvidence === 'object'
+        ? data.stopEvidence
+        : (resultObj?.stopEvidence && typeof resultObj.stopEvidence === 'object' ? resultObj.stopEvidence : null));
+  const evidence = hidden
+    ? []
+    : (Array.isArray(data.evidence)
+        ? data.evidence
+        : (Array.isArray(resultObj?.evidence) ? resultObj.evidence : []));
+  const toolEvents = hidden
+    ? []
+    : (Array.isArray(data.toolEvents)
+        ? data.toolEvents
+        : (Array.isArray(resultObj?.toolEvents) ? resultObj.toolEvents : []));
+  const warnings = hidden
+    ? []
+    : (Array.isArray(data.warnings)
+        ? data.warnings
+        : (Array.isArray(resultObj?.warnings) ? resultObj.warnings : []));
   return {
     run: {
       ...data,
@@ -59,11 +75,11 @@ function normalizeRunDetailPayload(data, runId) {
     },
     execution: data.execution ?? null,
     binding: data.binding && typeof data.binding === 'object' ? data.binding : {},
-    prompt: typeof data.input?.brief === 'string' ? data.input.brief : '',
-    events: Array.isArray(data.events) ? data.events : [],
-    evidence: Array.isArray(data.evidence) ? data.evidence : [],
-    toolEvents: Array.isArray(data.toolEvents) ? data.toolEvents : [],
-    warnings: Array.isArray(data.warnings) ? data.warnings : [],
+    prompt: hidden ? '' : (typeof data.input?.brief === 'string' ? data.input.brief : ''),
+    events: hidden ? [] : (Array.isArray(data.events) ? data.events : []),
+    evidence,
+    toolEvents,
+    warnings,
     stopEvidence,
     hasReport: hidden ? false : Boolean(data.hasReport),
     reportPreview: hidden ? null : (data.reportPreview ?? null),
@@ -612,9 +628,11 @@ export function createBoardController({ app, state, win, render }) {
         }
       },
       buildStaticDetail: (staticRun) => {
+        const hidden = staticRun.hidden === true || staticRun.blindPending === true;
+        const resultObj = !hidden && staticRun.result && typeof staticRun.result === 'object' ? staticRun.result : null;
         const staticWtState = resolveWorktreeState(staticRun);
         const exposedStaticWorktree =
-          staticWtState !== null && staticWtState !== 'available'
+          hidden || (staticWtState !== null && staticWtState !== 'available')
             ? null
             : (staticRun.worktree ?? null);
         return {
@@ -622,13 +640,26 @@ export function createBoardController({ app, state, win, render }) {
           prompt: '',
           binding: {
             ...(staticRun.binding && typeof staticRun.binding === 'object' ? staticRun.binding : {}),
-            threadId: staticRun.threadId ?? staticRun.binding?.threadId ?? null,
+            threadId: hidden ? null : (staticRun.threadId ?? staticRun.binding?.threadId ?? null),
             worktree: exposedStaticWorktree,
           },
           events: [],
-          evidence: [],
-          toolEvents: [],
-          hidden: staticRun.hidden === true,
+          evidence: hidden
+            ? []
+            : (Array.isArray(staticRun.evidence)
+                ? staticRun.evidence
+                : (Array.isArray(resultObj?.evidence) ? resultObj.evidence : [])),
+          toolEvents: hidden
+            ? []
+            : (Array.isArray(staticRun.toolEvents)
+                ? staticRun.toolEvents
+                : (Array.isArray(resultObj?.toolEvents) ? resultObj.toolEvents : [])),
+          warnings: hidden
+            ? []
+            : (Array.isArray(staticRun.warnings)
+                ? staticRun.warnings
+                : (Array.isArray(resultObj?.warnings) ? resultObj.warnings : [])),
+          hidden,
           blindPending: staticRun.blindPending === true,
         };
       },

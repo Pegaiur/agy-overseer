@@ -58,6 +58,41 @@ export function normalizeCodexMemberSessionKey(rawKey) {
 }
 
 /**
+ * 统一解析 codex-gpt 排他锁键：优先保留原始 start 显式跨案键，否则按目标线程 ID 归一化为 codex-thread: 键。
+ */
+export function resolveCodexEffectiveSessionKey({ explicitStartKey = null, threadId = null } = {}) {
+  const explicitLockKey = normalizeCodexMemberSessionKey(explicitStartKey);
+  if (explicitLockKey) return explicitLockKey;
+  const normalizedThreadId = pickNonEmptyString(threadId);
+  return normalizedThreadId ? normalizeCodexThreadKey(normalizedThreadId) : null;
+}
+
+function hasGatherBroadcastForSolicit({
+  caseRecord = null,
+  solicitPostId = null,
+  store = null,
+  publishingGatherSolicitPostId = null,
+} = {}) {
+  if (!solicitPostId) return false;
+  if (
+    publishingGatherSolicitPostId !== null &&
+    publishingGatherSolicitPostId !== undefined &&
+    solicitPostId === publishingGatherSolicitPostId
+  ) {
+    return true;
+  }
+  if (typeof store?.posts?.getGatherBroadcastForSolicit === 'function') {
+    return Boolean(store.posts.getGatherBroadcastForSolicit(solicitPostId));
+  }
+  if (Array.isArray(caseRecord?.posts)) {
+    return caseRecord.posts.some(
+      (p) => p && p.kind === 'broadcast' && p.refPostId === solicitPostId,
+    );
+  }
+  return false;
+}
+
+/**
  * 构造 agy-acp 成员持久目录的确定性排他锁键。
  */
 export function buildAgyMemberSessionLockKey(caseId, memberSlot) {
@@ -126,7 +161,8 @@ export function resolveExplicitStartMemberSessionKey(caseRecord, memberId, { sto
 }
 
 /**
- * 判断某次运行是否符合跨轮持久会话复用资格（直接消费 shared/case.mjs 统一隔离与阶段分类）。
+ * 判断某次运行是否符合跨轮持久会话自动复用资格（直接消费 shared/case.mjs 统一隔离与阶段分类）：
+ * 明确区分「底层线程是否持久（persistentThread）」与「是否启用跨轮自动续聊（autoReuse / eligible）」。
  */
 export function classifySessionEligibility({
   caseRecord,
@@ -139,14 +175,30 @@ export function classifySessionEligibility({
   const effectiveAdapter = pickNonEmptyString(adapter, run?.adapter, member?.adapter);
   const isCodex = effectiveAdapter === 'codex-gpt';
   if (effectiveAdapter !== 'agy-acp' && !isCodex) {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, reason: 'adapter_not_enabled' };
+    return {
+      eligible: false,
+      autoReuse: false,
+      persistentThread: false,
+      allowResume: false,
+      allowSeed: false,
+      isBlindSeed: false,
+      reason: 'adapter_not_enabled',
+    };
   }
   if (
     !isCodex &&
     (typeof worktreeManager?.ensureMemberSessionDir !== 'function' ||
       typeof worktreeManager?.getExpectedMemberSessionDir !== 'function')
   ) {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, reason: 'no_session_dir_manager' };
+    return {
+      eligible: false,
+      autoReuse: false,
+      persistentThread: false,
+      allowResume: false,
+      allowSeed: false,
+      isBlindSeed: false,
+      reason: 'no_session_dir_manager',
+    };
   }
 
   const iso = classifyRunIsolation({ caseRecord, run, triggerPost });
@@ -164,20 +216,54 @@ export function classifySessionEligibility({
 
   // 1. 临时答疑轮（inline / end_turn）：绝不复用或污染被问者主会话
   if (iso.isAskReply) {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isAskReply: true, stage, via, reason: iso.reason };
+    return {
+      eligible: false,
+      autoReuse: false,
+      persistentThread: false,
+      allowResume: false,
+      allowSeed: false,
+      isBlindSeed: false,
+      isAskReply: true,
+      stage,
+      via,
+      reason: iso.reason,
+    };
   }
 
   // 2. 盲审与盲写隔离边界（优先于 ephemeral，保证 isBlindIsolated 不被掩盖）
   if (iso.isBlindIsolated) {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, isBlindIsolated: true, stage, via, reason: iso.reason };
+    return {
+      eligible: false,
+      autoReuse: false,
+      persistentThread: false,
+      allowResume: false,
+      allowSeed: false,
+      isBlindSeed: false,
+      isBlindIsolated: true,
+      stage,
+      via,
+      reason: iso.reason,
+    };
   }
   if (iso.isBlindSeed) {
     if (isCodexEphemeral) {
-      return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
+      return {
+        eligible: false,
+        autoReuse: false,
+        persistentThread: false,
+        allowResume: false,
+        allowSeed: false,
+        isBlindSeed: false,
+        stage,
+        via,
+        reason: 'ephemeral',
+      };
     }
     // salon_blind 首轮独立 seed：严禁 resume，仅在成员无旧持久会话时建立种子
     return {
       eligible: true,
+      autoReuse: true,
+      persistentThread: true,
       allowResume: false,
       allowSeed: true,
       isBlindSeed: true,
@@ -189,32 +275,112 @@ export function classifySessionEligibility({
 
   // 3. codex-gpt 临时模式（含显式 ephemeral: true 及新 single/非盲 consult 默认临时）禁用跨轮复用
   if (isCodexEphemeral) {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'ephemeral' };
+    return {
+      eligible: false,
+      autoReuse: false,
+      persistentThread: false,
+      allowResume: false,
+      allowSeed: false,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: 'ephemeral',
+    };
   }
 
-  // 5. single 模板不启用自动跨轮复用（agy-acp 免目录维护成本；codex-gpt 显式 ephemeral: false 或传 threadId 时保持持久执行，仅支持离线 reconcile 与手动 threadId 续聊）
+  // 4. single 模板不启用自动跨轮复用（agy-acp 免目录维护成本；codex-gpt 显式 ephemeral: false 或传 threadId 时底层线程保持持久，仅支持离线 reconcile 与手动 threadId 续聊）
   if (template === 'single' || stage === 'single') {
-    return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'single_ephemeral' };
+    return {
+      eligible: false,
+      autoReuse: false,
+      persistentThread: isCodex,
+      allowResume: false,
+      allowSeed: false,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: 'single_no_auto_reuse',
+    };
   }
 
-  // 6. 允许持久化的多轮主路径（review_loop 作者、公开 salon_turn、非盲 consult、ask_return、handover）
+  // 5. 允许持久化的多轮主路径（review_loop 作者、公开 salon_turn、非盲 consult、ask_return、handover）
   if (via === 'ask_return' || via === 'handover') {
-    return { eligible: true, allowResume: true, allowSeed: true, isBlindSeed: false, stage, via, reason: `${via}_eligible` };
+    return {
+      eligible: true,
+      autoReuse: true,
+      persistentThread: true,
+      allowResume: true,
+      allowSeed: true,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: `${via}_eligible`,
+    };
   }
   if (template === 'review_loop' && stage === 'implement') {
-    return { eligible: true, allowResume: false, allowSeed: true, isBlindSeed: false, stage, via, reason: 'implement_seed' };
+    return {
+      eligible: true,
+      autoReuse: true,
+      persistentThread: true,
+      allowResume: false,
+      allowSeed: true,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: 'implement_seed',
+    };
   }
   if (template === 'review_loop' && stage === 'rework') {
-    return { eligible: true, allowResume: true, allowSeed: true, isBlindSeed: false, stage, via, reason: 'rework_eligible' };
+    return {
+      eligible: true,
+      autoReuse: true,
+      persistentThread: true,
+      allowResume: true,
+      allowSeed: true,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: 'rework_eligible',
+    };
   }
   if (template === 'salon' && stage === 'salon_turn') {
-    return { eligible: true, allowResume: true, allowSeed: true, isBlindSeed: false, stage, via, reason: 'salon_turn_eligible' };
+    return {
+      eligible: true,
+      autoReuse: true,
+      persistentThread: true,
+      allowResume: true,
+      allowSeed: true,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: 'salon_turn_eligible',
+    };
   }
   if (template === 'consult' && stage === 'consult') {
-    return { eligible: true, allowResume: true, allowSeed: true, isBlindSeed: false, stage, via, reason: 'consult_eligible' };
+    return {
+      eligible: true,
+      autoReuse: true,
+      persistentThread: true,
+      allowResume: true,
+      allowSeed: true,
+      isBlindSeed: false,
+      stage,
+      via,
+      reason: 'consult_eligible',
+    };
   }
 
-  return { eligible: false, allowResume: false, allowSeed: false, isBlindSeed: false, stage, via, reason: 'stage_not_eligible' };
+  return {
+    eligible: false,
+    autoReuse: false,
+    persistentThread: false,
+    allowResume: false,
+    allowSeed: false,
+    isBlindSeed: false,
+    stage,
+    via,
+    reason: 'stage_not_eligible',
+  };
 }
 
 /**
@@ -313,43 +479,77 @@ export function buildCodexPendingBinding(sessionPlan) {
 }
 
 /**
- * 推导 codex-gpt 预留阶段的实际目标线程与初始绑定元数据（纯计算，不依赖广播已落账与最终 workspaceDir）。
- * - 无历史持久运行：handled=false，调用方沿用首次运行的 config.threadId 语义。
- * - 存在历史持久运行：严格以最新 lastRun 决定待续目标线程或冷启重置，绝不回退已被隔离/过期的 config.threadId。
+ * 共享纯判定辅助：统一 codex-gpt 预留与启动两阶段的续聊候选筛选、prior_blind_unpublished 检查与指纹比对。
+ * - 预留阶段不传 fingerprint（尚未确定最终 workspaceDir），仍完整执行状态、锚点、显式线程覆盖与盲写公开检查；
+ * - 启动阶段传入 fingerprint，额外校验跨轮配置与目录指纹一致性。
  */
-export function resolveCodexReserveTarget({
+export function evaluateCodexResumeCandidate({
   caseRecord,
   member,
   run = null,
   triggerPost = null,
-  adapter = null,
+  adapter = 'codex-gpt',
+  elig = null,
+  priorRuns = null,
+  fingerprint = null,
+  store = null,
+  publishingGatherSolicitPostId = null,
   excludeRunId = run?.id ?? null,
 } = {}) {
   const effectiveAdapter = pickNonEmptyString(adapter, run?.adapter, member?.adapter);
   if (effectiveAdapter !== 'codex-gpt') {
-    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+    return {
+      handled: false,
+      canResume: false,
+      resetReason: null,
+      anchorRun: null,
+      anchorThreadId: null,
+      anchorTurnId: null,
+      resumeLockKey: null,
+    };
   }
-  const elig = classifySessionEligibility({
-    caseRecord,
-    member,
-    run,
-    triggerPost,
-    adapter: effectiveAdapter,
-  });
-  if (!elig.eligible || elig.isBlindSeed) {
-    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+  const effectiveElig =
+    elig ??
+    classifySessionEligibility({
+      caseRecord,
+      member,
+      run,
+      triggerPost,
+      adapter: effectiveAdapter,
+    });
+  if (!effectiveElig.autoReuse || effectiveElig.isBlindSeed) {
+    return {
+      handled: false,
+      canResume: false,
+      resetReason: null,
+      anchorRun: null,
+      anchorThreadId: null,
+      anchorTurnId: null,
+      resumeLockKey: null,
+    };
   }
-  const priorRuns = listMemberPersistentRuns(caseRecord, member?.id, null, { excludeRunId });
-  if (priorRuns.length === 0) {
-    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+  const effectivePriorRuns = Array.isArray(priorRuns)
+    ? priorRuns
+    : listMemberPersistentRuns(caseRecord, member?.id, null, { excludeRunId });
+  if (effectivePriorRuns.length === 0) {
+    return {
+      handled: false,
+      canResume: false,
+      resetReason: null,
+      anchorRun: null,
+      anchorThreadId: null,
+      anchorTurnId: null,
+      resumeLockKey: null,
+    };
   }
-  const lastRun = priorRuns[priorRuns.length - 1];
+
+  const lastRun = effectivePriorRuns[effectivePriorRuns.length - 1];
   const requestedRunThreadId = pickNonEmptyString(run?.input?.threadId);
   const anchorThreadId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.threadId) : null;
   const anchorTurnId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.turnId, lastRun.turnId) : null;
 
   let resetReason = null;
-  if (!elig.allowResume) {
+  if (!effectiveElig.allowResume) {
     resetReason = 'stage_requires_fresh_seed';
   } else if (lastRun.status !== 'completed' || lastRun.releasedAt === null) {
     resetReason = lastRun.reason === 'resume_failed' ? 'prior_resume_failed' : `prior_${lastRun.status}`;
@@ -359,26 +559,80 @@ export function resolveCodexReserveTarget({
     resetReason = 'prior_missing_turn_id';
   } else if (requestedRunThreadId && requestedRunThreadId !== anchorThreadId) {
     resetReason = 'explicit_thread_override';
+  } else if (fingerprint !== null && !areSessionFingerprintsEqual(lastRun.binding?.sessionFingerprint, fingerprint)) {
+    resetReason = 'fingerprint_changed';
+  } else {
+    const lastStage = lastRun.input?.turnContext?.stage ?? lastRun.input?.phase ?? null;
+    if (
+      lastStage === 'salon_blind' &&
+      !hasGatherBroadcastForSolicit({
+        caseRecord,
+        solicitPostId: lastRun.triggerPostId,
+        store,
+        publishingGatherSolicitPostId,
+      })
+    ) {
+      resetReason = 'prior_blind_unpublished';
+    }
   }
 
-  if (!resetReason) {
+  return {
+    handled: true,
+    canResume: !resetReason,
+    resetReason,
+    anchorRun: lastRun,
+    anchorThreadId,
+    anchorTurnId,
+    resumeLockKey: !resetReason ? normalizeCodexThreadKey(anchorThreadId) : null,
+  };
+}
+
+/**
+ * 推导 codex-gpt 预留阶段的实际目标线程与初始绑定元数据（复用 evaluateCodexResumeCandidate 单一判定）：
+ * - 无历史持久运行：handled=false，调用方沿用首次运行的 config.threadId 语义。
+ * - 存在历史持久运行：严格以最新 lastRun 决定待续目标线程或冷启重置（含 prior_blind_unpublished 检查），绝不回退已过期 config.threadId。
+ */
+export function resolveCodexReserveTarget({
+  caseRecord,
+  member,
+  run = null,
+  triggerPost = null,
+  adapter = null,
+  store = null,
+  publishingGatherSolicitPostId = null,
+  excludeRunId = run?.id ?? null,
+} = {}) {
+  const candidate = evaluateCodexResumeCandidate({
+    caseRecord,
+    member,
+    run,
+    triggerPost,
+    adapter: pickNonEmptyString(adapter, run?.adapter, member?.adapter),
+    store,
+    publishingGatherSolicitPostId,
+    excludeRunId,
+  });
+  if (!candidate.handled) {
+    return { handled: false, pendingThreadId: null, sessionResetReason: null, binding: null };
+  }
+  if (candidate.canResume) {
     return {
       handled: true,
-      pendingThreadId: anchorThreadId,
+      pendingThreadId: candidate.anchorThreadId,
       sessionResetReason: null,
       binding: {
         sessionMode: 'persistent',
-        pendingThreadId: anchorThreadId,
+        pendingThreadId: candidate.anchorThreadId,
       },
     };
   }
   return {
     handled: true,
     pendingThreadId: null,
-    sessionResetReason: resetReason,
+    sessionResetReason: candidate.resetReason,
     binding: {
       sessionMode: 'persistent',
-      sessionResetReason: resetReason,
+      sessionResetReason: candidate.resetReason,
     },
   };
 }
@@ -408,18 +662,20 @@ export function resolveMemberSessionPlan({
   });
   const explicitStartKey = resolveExplicitStartMemberSessionKey(caseRecord, member?.id, { store, member });
 
-  if (!elig.eligible) {
-    const ephemeralSessionKey =
+  if (!elig.autoReuse) {
+    const nonReuseSessionKey =
       effectiveAdapter === 'agy-acp' && !elig.isBlindIsolated
         ? explicitStartKey
         : effectiveAdapter === 'codex-gpt' && !elig.isBlindIsolated
-          ? normalizeCodexMemberSessionKey(explicitStartKey)
+          ? resolveCodexEffectiveSessionKey({ explicitStartKey })
           : null;
-    // codex-gpt 持久单发（ephemeral: false 或传 threadId）仅关闭跨轮自动复用，绝非临时线程，严禁标为 sessionMode:'ephemeral'
-    const isSinglePersistentCodex =
-      effectiveAdapter === 'codex-gpt' && elig.reason === 'single_ephemeral';
+    // codex-gpt 持久单发（ephemeral: false 或传 threadId）仅关闭跨轮自动复用，底层线程仍持久，严禁标为 sessionMode:'ephemeral'
+    const isManualPersistentCodex =
+      effectiveAdapter === 'codex-gpt' && elig.persistentThread === true;
     return {
-      mode: 'ephemeral',
+      mode: isManualPersistentCodex ? 'persistent_manual' : 'ephemeral',
+      autoReuse: false,
+      persistentThread: isManualPersistentCodex,
       reason: elig.reason,
       slot: null,
       sessionDir: null,
@@ -430,9 +686,9 @@ export function resolveMemberSessionPlan({
       keepSessionDir: false,
       requireExistingSessionDir: false,
       resetStaleDir: false,
-      // 临时资格与显式锁键保护解耦：非盲 single / ask_reply 等仍须透传原始 start 显式 sessionKey 供跨案互斥
-      sessionKey: ephemeralSessionKey,
-      sessionMeta: isSinglePersistentCodex
+      // 自动续聊资格与显式锁键保护解耦：非盲 single / ask_reply 等仍须透传原始 start 显式 sessionKey 供跨案互斥
+      sessionKey: nonReuseSessionKey,
+      sessionMeta: isManualPersistentCodex
         ? null
         : (effectiveAdapter === 'agy-acp' || effectiveAdapter === 'codex-gpt'
             ? { sessionMode: 'ephemeral' }
@@ -442,10 +698,12 @@ export function resolveMemberSessionPlan({
 
   // codex-gpt 轻量跨轮 thread/resume 规划（无磁盘会话目录，不合成 agy-dir: 键）
   if (effectiveAdapter === 'codex-gpt') {
-    const explicitCodexLockKey = normalizeCodexMemberSessionKey(explicitStartKey);
+    const explicitCodexLockKey = resolveCodexEffectiveSessionKey({ explicitStartKey });
     if (!pickNonEmptyString(caseRecord?.id)) {
       return {
         mode: 'ephemeral',
+        autoReuse: false,
+        persistentThread: false,
         reason: 'case_id_missing',
         slot: null,
         sessionDir: null,
@@ -486,6 +744,8 @@ export function resolveMemberSessionPlan({
     if (elig.isBlindSeed && priorRuns.length > 0) {
       return {
         mode: 'ephemeral',
+        autoReuse: false,
+        persistentThread: false,
         reason: 'salon_blind_prior_exists',
         slot: null,
         sessionDir: null,
@@ -504,6 +764,8 @@ export function resolveMemberSessionPlan({
     if (priorRuns.length === 0) {
       return {
         mode: 'seed',
+        autoReuse: true,
+        persistentThread: true,
         reason: elig.reason,
         slot: null,
         sessionDir: null,
@@ -523,54 +785,41 @@ export function resolveMemberSessionPlan({
       };
     }
 
-    const lastRun = priorRuns[priorRuns.length - 1];
-    const requestedRunThreadId = pickNonEmptyString(run?.input?.threadId);
-    const anchorThreadId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.threadId) : null;
-    const anchorTurnId = lastRun.adapter === 'codex-gpt' ? pickNonEmptyString(lastRun.binding?.turnId, lastRun.turnId) : null;
-    let resetReason = null;
+    const candidate = evaluateCodexResumeCandidate({
+      caseRecord,
+      member,
+      run,
+      triggerPost,
+      adapter: effectiveAdapter,
+      elig,
+      priorRuns,
+      fingerprint,
+      store,
+      excludeRunId,
+    });
 
-    if (!elig.allowResume) {
-      resetReason = 'stage_requires_fresh_seed';
-    } else if (lastRun.status !== 'completed' || lastRun.releasedAt === null) {
-      resetReason = lastRun.reason === 'resume_failed' ? 'prior_resume_failed' : `prior_${lastRun.status}`;
-    } else if (!anchorThreadId) {
-      resetReason = 'prior_missing_thread_id';
-    } else if (!anchorTurnId) {
-      resetReason = 'prior_missing_turn_id';
-    } else if (requestedRunThreadId && requestedRunThreadId !== anchorThreadId) {
-      resetReason = 'explicit_thread_override';
-    } else if (!areSessionFingerprintsEqual(lastRun.binding?.sessionFingerprint, fingerprint)) {
-      resetReason = 'fingerprint_changed';
-    } else {
-      const lastStage = lastRun.input?.turnContext?.stage ?? lastRun.input?.phase ?? null;
-      if (lastStage === 'salon_blind') {
-        const gatherBc =
-          lastRun.triggerPostId && typeof store?.posts?.getGatherBroadcastForSolicit === 'function'
-            ? store.posts.getGatherBroadcastForSolicit(lastRun.triggerPostId)
-            : null;
-        if (!gatherBc) {
-          resetReason = 'prior_blind_unpublished';
-        }
-      }
-    }
-
-    if (!resetReason) {
+    if (candidate.canResume) {
       return {
         mode: 'resume',
+        autoReuse: true,
+        persistentThread: true,
         reason: elig.reason,
         slot: null,
         sessionDir: null,
         staleSessionDir: null,
-        resumeSessionId: anchorThreadId,
-        expectedLastTurnId: anchorTurnId,
-        resumedFromRunId: lastRun.id,
+        resumeSessionId: candidate.anchorThreadId,
+        expectedLastTurnId: candidate.anchorTurnId,
+        resumedFromRunId: candidate.anchorRun.id,
         keepSessionDir: false,
         requireExistingSessionDir: false,
         resetStaleDir: false,
-        sessionKey: explicitCodexLockKey || normalizeCodexThreadKey(anchorThreadId),
+        sessionKey: resolveCodexEffectiveSessionKey({
+          explicitStartKey,
+          threadId: candidate.anchorThreadId,
+        }),
         sessionMeta: {
           sessionMode: 'persistent',
-          resumedFromRunId: lastRun.id,
+          resumedFromRunId: candidate.anchorRun.id,
           sessionFingerprint: fingerprint,
           contextMode: 'full',
         },
@@ -579,7 +828,9 @@ export function resolveMemberSessionPlan({
 
     return {
       mode: 'seed',
-      reason: resetReason,
+      autoReuse: true,
+      persistentThread: true,
+      reason: candidate.resetReason,
       slot: null,
       sessionDir: null,
       staleSessionDir: null,
@@ -589,13 +840,13 @@ export function resolveMemberSessionPlan({
       keepSessionDir: false,
       requireExistingSessionDir: false,
       resetStaleDir: false,
-      sessionResetReason: resetReason,
+      sessionResetReason: candidate.resetReason,
       sessionKey: explicitCodexLockKey,
       sessionMeta: {
         sessionMode: 'persistent',
         sessionFingerprint: fingerprint,
         contextMode: 'full',
-        sessionResetReason: resetReason,
+        sessionResetReason: candidate.resetReason,
       },
     };
   }
@@ -729,14 +980,11 @@ export function resolveMemberSessionPlan({
     } else {
       // 若锚点来自 salon_blind，必须核实该精确 triggerPostId 已存在真实齐卷 broadcast（失败旧 Q 永不解锁）
       const lastStage = lastRun.input?.turnContext?.stage ?? lastRun.input?.phase ?? null;
-      if (lastStage === 'salon_blind') {
-        const gatherBc =
-          lastRun.triggerPostId && typeof store?.posts?.getGatherBroadcastForSolicit === 'function'
-            ? store.posts.getGatherBroadcastForSolicit(lastRun.triggerPostId)
-            : null;
-        if (!gatherBc) {
-          resetReason = 'prior_blind_unpublished';
-        }
+      if (
+        lastStage === 'salon_blind' &&
+        !hasGatherBroadcastForSolicit({ caseRecord, solicitPostId: lastRun.triggerPostId, store })
+      ) {
+        resetReason = 'prior_blind_unpublished';
       }
     }
   }

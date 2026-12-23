@@ -155,6 +155,13 @@ function mergeBindingAndObserved({ binding, execution, bindingPatch = null, obse
     if (typeof nextBinding.threadId === 'string' && nextBinding.threadId.trim()) {
       delete nextBinding.pendingThreadId;
     }
+    if (
+      typeof nextBinding.resumedFromRunId === 'string' &&
+      nextBinding.resumedFromRunId.trim() &&
+      !(typeof bindingPatch.sessionResetReason === 'string' && bindingPatch.sessionResetReason.trim())
+    ) {
+      delete nextBinding.sessionResetReason;
+    }
   }
 
   let mergedExecObserved = isPlainObject(nextExecution.observed) ? nextExecution.observed : null;
@@ -1469,6 +1476,11 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
               ) {
                 delete binding.pendingThreadId;
                 delete binding.resumedFromRunId;
+              } else if (
+                (typeof event.binding.resumedFromRunId === 'string' && event.binding.resumedFromRunId.trim()) ||
+                (typeof event.binding.pendingThreadId === 'string' && event.binding.pendingThreadId.trim())
+              ) {
+                delete binding.sessionResetReason;
               }
             }
             if (typeof event.inlinePeerActive === 'boolean') {

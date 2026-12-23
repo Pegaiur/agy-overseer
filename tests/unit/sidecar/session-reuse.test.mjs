@@ -11,8 +11,11 @@ import {
   classifySessionEligibility,
   cleanupClosedCaseSessionDirs,
   collectSessionChainProvenance,
+  evaluateCodexResumeCandidate,
   filterDeltaReplies,
   resolveAgyPersistentSessionKey,
+  resolveCodexEffectiveSessionKey,
+  resolveCodexReserveTarget,
   resolveExplicitStartMemberSessionKey,
   resolveMemberSessionPlan,
   resolveMemberSlot,
@@ -653,7 +656,7 @@ test('8. codex-gpt 轻量跨轮复用：资格判定、ephemeral、锚点/指纹
     [{ id: 'c1', template: 'consult', config: { ephemeral: true } }, { adapter: 'codex-gpt', input: { phase: 'consult', turnContext: { stage: 'consult' } } }, null, { eligible: false, reason: 'ephemeral' }],
     [{ id: 'c1', template: 'consult' }, { adapter: 'codex-gpt', input: { phase: 'consult', ephemeral: true, turnContext: { stage: 'consult' } } }, null, { eligible: false, reason: 'ephemeral' }],
     [{ id: 'c1', template: 'consult', config: { independentReview: true, ephemeral: true } }, { adapter: 'codex-gpt', input: { phase: 'consult', turnContext: { stage: 'consult' } } }, null, { eligible: false, isBlindIsolated: true }],
-    [{ id: 'c1', template: 'single' }, { adapter: 'codex-gpt', input: { phase: 'single', turnContext: { stage: 'single' } } }, null, { eligible: false, reason: 'single_ephemeral' }],
+    [{ id: 'c1', template: 'single' }, { adapter: 'codex-gpt', input: { phase: 'single', turnContext: { stage: 'single' } } }, null, { eligible: false, autoReuse: false, persistentThread: true, reason: 'single_no_auto_reuse' }],
     [{ id: 'c1', template: 'consult' }, { adapter: 'codex-gpt', input: { phase: 'ask_reply', turnContext: { stage: 'consult', via: 'ask_reply' } } }, { kind: 'ask' }, { eligible: false, isAskReply: true }],
     [{ id: 'c1', template: 'consult' }, { adapter: 'codex-gpt', input: { phase: 'ask_return', turnContext: { stage: 'consult', via: 'ask_return' } } }, null, { eligible: true, allowResume: true }],
     [{ id: 'c1', template: 'review_loop' }, { adapter: 'codex-gpt', input: { phase: 'handover', turnContext: { stage: 'rework', via: 'handover' } } }, null, { eligible: true, allowResume: true }],
@@ -735,15 +738,22 @@ test('8. codex-gpt 轻量跨轮复用：资格判定、ephemeral、锚点/指纹
     (err) => err?.code === ERROR_CODES.BUSY && err?.details?.reason === 'session_unreleased',
   );
 
-  // 8g. salon_blind 未齐卷广播退回 seed；cleanupClosedCaseSessionDirs 跳过无 storedDir 成员
+  // 8g. salon_blind 未齐卷广播：预留(resolveCodexReserveTarget)与启动(resolveMemberSessionPlan)统一返 prior_blind_unpublished
   const blindCx = {
     id: 'case-cx-b', template: 'salon', members: [baseMember],
     posts: [{ id: 1, kind: 'control', payload: { action: 'start', intent: { members: [{ id: 'g1' }] } } }],
     runs: [{ ...r1, triggerPostId: 7, input: { phase: 'salon_blind', turnContext: { stage: 'salon_blind' } } }],
   };
   const turnRun = { id: 'r-t2', memberId: 'g1', adapter: 'codex-gpt', access: 'read', input: { phase: 'salon_turn', turnContext: { stage: 'salon_turn' } } };
-  assert.equal(resolveMemberSessionPlan({ caseRecord: blindCx, member: baseMember, run: turnRun, execution: execA, workspaceDir, store: { posts: { getGatherBroadcastForSolicit: () => null } } }).sessionResetReason, 'prior_blind_unpublished');
-  assert.equal(resolveMemberSessionPlan({ caseRecord: blindCx, member: baseMember, run: turnRun, execution: execA, workspaceDir, store: { posts: { getGatherBroadcastForSolicit: (id) => (id === 7 ? { id: 8 } : null) } } }).mode, 'resume');
+  const noBcStore = { posts: { getGatherBroadcastForSolicit: () => null } };
+  const hasBcStore = { posts: { getGatherBroadcastForSolicit: (id) => (id === 7 ? { id: 8 } : null) } };
+  assert.equal(resolveCodexReserveTarget({ caseRecord: blindCx, member: baseMember, run: turnRun, store: noBcStore }).sessionResetReason, 'prior_blind_unpublished');
+  assert.equal(resolveCodexReserveTarget({ caseRecord: blindCx, member: baseMember, run: turnRun, store: hasBcStore }).pendingThreadId, 'thr-cx-1');
+  assert.equal(evaluateCodexResumeCandidate({ caseRecord: blindCx, member: baseMember, run: turnRun, store: noBcStore }).resetReason, 'prior_blind_unpublished');
+  assert.equal(resolveCodexEffectiveSessionKey({ explicitStartKey: 'team:k1', threadId: 'thr-1' }), 'team:k1');
+  assert.equal(resolveCodexEffectiveSessionKey({ explicitStartKey: null, threadId: 'thr-1' }), 'codex-thread:thr-1');
+  assert.equal(resolveMemberSessionPlan({ caseRecord: blindCx, member: baseMember, run: turnRun, execution: execA, workspaceDir, store: noBcStore }).sessionResetReason, 'prior_blind_unpublished');
+  assert.equal(resolveMemberSessionPlan({ caseRecord: blindCx, member: baseMember, run: turnRun, execution: execA, workspaceDir, store: hasBcStore }).mode, 'resume');
 
   const wt = makeStubWorktrees('W:\\tmp\\wt-cx');
   const closedNoDir = { id: 'case-cx-c', state: 'closed', members: [baseMember], runs: [r1] };

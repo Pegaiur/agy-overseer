@@ -286,3 +286,302 @@ test('2. 三席顺序研讨热改推理档位触发指纹冷启：断链后下�
     '断链冷启后下一轮 delta 必须保留未被新链阅读过的旧答卷',
   );
 });
+
+test('3. TD-P1-2：Codex 双轮带 Case 级 sourceRunId：完整交付首轮落盘次轮跳重注，截断报告不误记次轮仍重注', async (t) => {
+  const threads = new Map();
+  let tidSeq = 0;
+  let turnSeq = 0;
+  const capturedPrompts = [];
+  const driver = wrapRealCodexDriver(() => {
+    let activeTid = null;
+    return createCodexRpcMock({
+      initialize: {},
+      'project/list': { data: [] },
+      'thread/name/set': {},
+      'thread/start': (p) => {
+        tidSeq += 1;
+        activeTid = `thr-src-${tidSeq}`;
+        threads.set(activeTid, { turns: [] });
+        return { thread: { id: activeTid, ephemeral: p.ephemeral } };
+      },
+      'thread/resume': (p) => {
+        activeTid = p.threadId;
+        if (!threads.has(activeTid)) threads.set(activeTid, { turns: [] });
+        return { thread: { id: activeTid, status: 'idle' } };
+      },
+      'thread/read': (p) => ({
+        thread: {
+          id: p.threadId,
+          status: 'idle',
+          turns: (threads.get(p.threadId)?.turns || []).map((x) => ({
+            id: x.id,
+            status: 'completed',
+            items: [{ id: `a-${x.id}`, type: 'agentMessage', phase: 'final_answer', text: x.text }],
+          })),
+        },
+      }),
+      'turn/start': (p, io) => {
+        turnSeq += 1;
+        const turnId = `turn-src-${turnSeq}`;
+        const promptText = p.input.map((b) => b.text || '').join('\n');
+        capturedPrompts.push({ threadId: activeTid, promptText });
+        const reply = `收到回复 #${turnSeq}`;
+        threads.get(activeTid).turns.push({ id: turnId, text: reply });
+        queueMicrotask(() => {
+          io.emit('turn/completed', {
+            turnId,
+            turn: {
+              id: turnId,
+              status: 'completed',
+              items: [{ id: `a-${turnId}`, type: 'agentMessage', phase: 'final_answer', text: reply }],
+            },
+          });
+        });
+        return { turn: { id: turnId } };
+      },
+    });
+  });
+
+  // 使用默认真实上下文装配器（不再手动传 contextBuilder）验证 TD-P1-8 + TD-P1-2
+  const h = createEngineHarness(t, { drivers: [driver], workersState: makeWorkersState('high') });
+  const { project, workspace } = makeDirectProject(h.rootDir);
+
+  // 构造两个上游 completed Run：一个完整小报告，一个超 12288 B 截断报告
+  const makeUpstreamRun = (reqId, reportBody) => {
+    const started = h.store.startCase({
+      requestId: reqId,
+      actor: { subject: 'root' },
+      project,
+      workspace,
+      input: {
+        action: 'start',
+        requestId: reqId,
+        template: 'single',
+        brief: '上游产出',
+        maxRuns: 1,
+        members: [{ id: 'u1', workerId: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read' }],
+        workspace: { mode: 'direct' },
+      },
+      initialTriggerPost: null,
+      initialRuns: [{ memberId: 'u1', purpose: 'research', access: 'read', adapter: 'codex-gpt', input: { isolation: 'direct' } }],
+    });
+    const upRunId = started.runs[0].id;
+    const upDir = path.join(h.storeHarness.runsDir, upRunId);
+    fs.mkdirSync(upDir, { recursive: true });
+    const reportPath = path.join(upDir, 'report.md');
+    fs.writeFileSync(reportPath, reportBody, 'utf8');
+    h.store.settleRun({
+      runId: upRunId,
+      instanceId: h.storeHarness.instanceId,
+      status: 'completed',
+      reason: 'completed',
+      result: { preview: 'up', reportPath },
+    });
+    return upRunId;
+  };
+
+  const COMPLETE_MARKER = 'UPSTREAM_COMPLETE_REPORT_MARKER_A1';
+  const TRUNC_MARKER = 'UPSTREAM_TRUNC_HEAD_MARKER_B2';
+  const completeSrcId = makeUpstreamRun('req-up-ok', COMPLETE_MARKER);
+  const truncSrcId = makeUpstreamRun('req-up-trunc', `${TRUNC_MARKER}\n${'X'.repeat(14_000)}`);
+
+  // Case A：完整来源 -> R1 注入并落盘 deliveredSourceRunId，R2 续聊跳过重复来源注入
+  const caseA = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-case-src-ok',
+      template: 'consult',
+      ephemeral: false,
+      sourceRunId: completeSrcId,
+      brief: '基于完整上游报告双轮征询',
+      maxRuns: 4,
+      members: [{ id: 'g1', workerId: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read' }],
+      workspace: { mode: 'direct' },
+    },
+    project,
+    workspace,
+  });
+  await h.assertIdle();
+  let recA = h.store.getCase(caseA.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(recA.runs[0].binding.deliveredSourceRunId, completeSrcId);
+  assert.equal(recA.runs[0].binding.deliveredSourceMode, 'default');
+  assert.equal(capturedPrompts[0].promptText.includes(COMPLETE_MARKER), true, '首轮应注入来源报告');
+
+  h.clock.advance(10);
+  await h.resume({
+    requestId: 'req-case-src-ok-r2',
+    caseId: recA.id,
+    expectedRevision: recA.revision,
+    next: 'continue',
+    message: '第二轮补充提问',
+  });
+  await h.assertIdle();
+  recA = h.store.getCase(recA.id, { viewer: 'internal_gather' });
+  assert.equal(recA.runs[1].binding.resumedFromRunId, recA.runs[0].id);
+  assert.equal(recA.runs[1].binding.threadId, recA.runs[0].binding.threadId);
+  assert.equal(capturedPrompts[1].promptText.includes(COMPLETE_MARKER), false, '次轮续聊应跳过已完整交付的来源材料');
+
+  // Case B：截断来源 -> R1 不得落盘 deliveredSourceRunId，R2 续聊必须继续注入来源材料
+  const promptBaseIdx = capturedPrompts.length;
+  const caseB = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-case-src-trunc',
+      template: 'consult',
+      ephemeral: false,
+      sourceRunId: truncSrcId,
+      brief: '基于截断上游报告双轮征询',
+      maxRuns: 4,
+      members: [{ id: 'g1', workerId: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read' }],
+      workspace: { mode: 'direct' },
+    },
+    project,
+    workspace,
+  });
+  await h.assertIdle();
+  let recB = h.store.getCase(caseB.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(recB.runs[0].binding.deliveredSourceRunId, undefined, '截断来源严禁落盘 deliveredSourceRunId');
+  assert.equal(capturedPrompts[promptBaseIdx].promptText.includes(TRUNC_MARKER), true);
+
+  h.clock.advance(10);
+  await h.resume({
+    requestId: 'req-case-src-trunc-r2',
+    caseId: recB.id,
+    expectedRevision: recB.revision,
+    next: 'continue',
+    message: '截断来源第二轮追问',
+  });
+  await h.assertIdle();
+  recB = h.store.getCase(recB.id, { viewer: 'internal_gather' });
+  assert.equal(recB.runs[1].binding.resumedFromRunId, recB.runs[0].id);
+  assert.equal(capturedPrompts[promptBaseIdx + 1].promptText.includes(TRUNC_MARKER), true, '未完整交付的来源次轮不得误跳过');
+});
+
+test('4. TD-P2-5：resolveCodexReserveTarget 在预留阶段与启动阶段一致拦截未公开 salon_blind（prior_blind_unpublished）', () => {
+  const member = { id: 'g1', adapter: 'codex-gpt', access: 'read' };
+  const blindCase = {
+    id: 'case-blind-res-1',
+    template: 'salon',
+    members: [member],
+    posts: [{ id: 1, kind: 'control', payload: { action: 'start', intent: { members: [{ id: 'g1' }] } } }],
+    runs: [{
+      id: 'run-blind-1',
+      memberId: 'g1',
+      adapter: 'codex-gpt',
+      status: 'completed',
+      releasedAt: 1000,
+      createdAt: 100,
+      triggerPostId: 7,
+      binding: { sessionMode: 'persistent', threadId: 'thr-blind-1', turnId: 'turn-blind-1' },
+      input: { phase: 'salon_blind', turnContext: { stage: 'salon_blind' } },
+    }],
+  };
+  const nextTurnRun = { adapter: 'codex-gpt', input: { phase: 'salon_turn', turnContext: { stage: 'salon_turn' } } };
+
+  const unpublished = resolveCodexReserveTarget({
+    caseRecord: blindCase,
+    member,
+    run: nextTurnRun,
+    store: { posts: { getGatherBroadcastForSolicit: () => null } },
+  });
+  assert.equal(unpublished.handled, true);
+  assert.equal(unpublished.pendingThreadId, null);
+  assert.equal(unpublished.sessionResetReason, 'prior_blind_unpublished');
+  assert.deepEqual(unpublished.binding, { sessionMode: 'persistent', sessionResetReason: 'prior_blind_unpublished' });
+
+  const published = resolveCodexReserveTarget({
+    caseRecord: blindCase,
+    member,
+    run: nextTurnRun,
+    store: { posts: { getGatherBroadcastForSolicit: (id) => (id === 7 ? { id: 8 } : null) } },
+  });
+  assert.equal(published.handled, true);
+  assert.equal(published.pendingThreadId, 'thr-blind-1');
+  assert.equal(published.sessionResetReason, null);
+  assert.deepEqual(published.binding, { sessionMode: 'persistent', pendingThreadId: 'thr-blind-1' });
+
+  // R1 #3：同事务正在发布该 solicitPostId 广播时（publishingGatherSolicitPostId），预留即应直接指向原盲写线程零残留 prior_blind_unpublished
+  const atomicPub = resolveCodexReserveTarget({
+    caseRecord: blindCase,
+    member,
+    run: nextTurnRun,
+    store: { posts: { getGatherBroadcastForSolicit: () => null } },
+    publishingGatherSolicitPostId: 7,
+  });
+  assert.equal(atomicPub.handled, true);
+  assert.equal(atomicPub.pendingThreadId, 'thr-blind-1');
+  assert.equal(atomicPub.sessionResetReason, null);
+  assert.deepEqual(atomicPub.binding, { sessionMode: 'persistent', pendingThreadId: 'thr-blind-1' });
+});
+
+test('5. R1 #2：Codex 投递前 thread/read 返回 active 阻断（preStartBlocked）严禁提前落盘 deliveredSourceRunId', async (t) => {
+  let turnStartCalls = 0;
+  const driver = wrapRealCodexDriver(() =>
+    createCodexRpcMock({
+      initialize: {},
+      'project/list': { data: [] },
+      'thread/name/set': {},
+      'thread/resume': (params) => ({ thread: { id: params.threadId, status: 'idle' } }),
+      'thread/read': (params) => ({
+        thread: { id: params.threadId, status: 'active', turns: [{ id: 'turn-ext', status: 'inProgress', items: [] }] },
+      }),
+      'turn/start': () => {
+        turnStartCalls += 1;
+        return { turn: { id: 'turn-should-not-run' } };
+      },
+    }),
+  );
+  const h = createEngineHarness(t, { drivers: [driver] });
+  const { project, workspace } = makeDirectProject(h.storeHarness.rootDir);
+
+  // 创建已完成的 direct 来源运行
+  const srcRunId = 'run-src-prestart-1';
+  const srcDir = path.join(h.storeHarness.runsDir, srcRunId);
+  fs.mkdirSync(srcDir, { recursive: true });
+  const srcReport = path.join(srcDir, 'report.md');
+  fs.writeFileSync(srcReport, '上游完整报告正文', 'utf8');
+  const srcCase = h.store.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-src-prestart-1',
+      template: 'single',
+      projectPath: project.root,
+      brief: '来源运行',
+      members: [{ id: 'w1', profile: 'worker', purpose: 'research', access: 'read' }],
+    },
+    project,
+    initialRuns: [{ runId: srcRunId, memberId: 'w1', purpose: 'research', access: 'read', adapter: 'agy-acp', input: {} }],
+  });
+  h.store.settleRun({
+    runId: srcRunId,
+    instanceId: h.storeHarness.instanceId,
+    status: 'completed',
+    result: { reportPath: srcReport, preview: '上游完整报告正文' },
+  });
+  h.store.controlCase({
+    input: { action: 'close', requestId: 'req-src-prestart-close', caseId: srcCase.receipt.caseId, expectedRevision: 1 },
+  });
+
+  const started = await h.startCase({
+    input: {
+      action: 'start',
+      requestId: 'req-codex-busy-src',
+      template: 'single',
+      threadId: 'thr-busy-active-1',
+      sourceRunId: srcRunId,
+      brief: '验证投递前忙阻断不写 deliveredSourceRunId',
+      maxRuns: 2,
+      members: [{ id: 'g1', workerId: 'gpt-expert', role: 'worker', purpose: 'research', access: 'read' }],
+      workspace: { mode: 'direct' },
+    },
+    project,
+    workspace,
+  });
+  await h.assertIdle();
+  assert.equal(turnStartCalls, 0);
+  const rec = h.store.getCase(started.receipt.caseId, { viewer: 'internal_gather' });
+  assert.equal(rec.runs[0].status, 'blocked');
+  assert.equal(rec.runs[0].reason, 'busy');
+  assert.equal(rec.runs[0].binding?.deliveredSourceRunId, undefined, '未实际投递 turn/start 严禁落盘 deliveredSourceRunId');
+  assert.equal(rec.runs[0].binding?.deliveredSourceMode, undefined);
+});

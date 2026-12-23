@@ -430,7 +430,7 @@ test('5. query(view=reconcile) 单飞去重、严格只读不改 SQLite 终态�
     adapters: {
       'codex-gpt': {
         onStart: async (spec, ctx, { finish }) => {
-          if (spec.prompt === '无线程失败' || spec.input?.prompt === '无线程失败') {
+          if (spec.rawPrompt?.includes('无线程失败')) {
             finish({ status: 'failed', reason: 'connect_failed' });
             return;
           }
