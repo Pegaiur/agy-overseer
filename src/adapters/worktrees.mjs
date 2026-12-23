@@ -724,6 +724,28 @@ function isInsideRootWin(candidatePath, rootPath) {
   return isWithinRootWin(normalizeWinPath(candidatePath), normalizeWinPath(rootPath));
 }
 
+function resolveCanonicalBaseDir(rawBaseDir) {
+  const norm = normalizeWinPath(rawBaseDir);
+  const direct = resolveRealLocalDir(norm);
+  if (direct.ok) return direct.path;
+  if (direct.reason !== 'missing') return norm;
+  // 基目录尚不存在时沿已存在祖先展开真实路径（如 Windows 8.3 短名 os.tmpdir() = C:\Users\RUNNER~1\...），
+  // 保证 getExpectedMemberSessionDir 与 ensureMemberSessionDir 始终对齐同一长路径，避免跨轮 session/resume 误判 session_dir_mismatch。
+  const tail = [];
+  let cur = norm;
+  while (true) {
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) return norm;
+    tail.push(path.basename(cur));
+    const check = resolveRealLocalDir(parent);
+    if (check.ok) {
+      return normalizeWinPath(path.join(check.path, ...tail.reverse()));
+    }
+    if (check.reason !== 'missing') return norm;
+    cur = parent;
+  }
+}
+
 export function createWorktreeManager({
   baseTempDir = DEFAULT_BASE_TEMP_DIR,
   runsDir = null,
@@ -735,7 +757,7 @@ export function createWorktreeManager({
   if (!Number.isSafeInteger(maxDiffBytes) || maxDiffBytes <= 0) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxDiffBytes 必须为正安全整数。');
   }
-  const resolvedBaseDir = normalizeWinPath(baseTempDir);
+  const resolvedBaseDir = resolveCanonicalBaseDir(baseTempDir);
   const resolvedRunsDir = runsDir ? normalizeWinPath(runsDir) : null;
   let cachedGitExe = null;
   const repoAddLocks = new Map(); // repoKey -> Promise chain tail

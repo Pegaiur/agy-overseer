@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createWorktreeManager, execGitBounded, spawnGitCore } from '../../../src/adapters/worktrees.mjs';
@@ -78,8 +79,21 @@ test('mock 跨范围重命名补丁裁剪、direct freezeArtifacts 显式 scope 
 test('ensureMemberSessionDir / cleanupMemberSessionDir 隔离、requireExisting 与 Junction 防误删', (t) => {
   const tmpDir = withTempDir(t, 'ovsr-wt-memdir-');
   const manager = createWorktreeManager({ baseTempDir: tmpDir });
+  const expectedA = manager.getExpectedMemberSessionDir('case-42', 'm1');
   const dirA = manager.ensureMemberSessionDir('case-42', 'm1');
+  assert.equal(dirA, expectedA, 'getExpectedMemberSessionDir 与 ensureMemberSessionDir 必须返回一致的真实规范路径');
   const dirB = manager.ensureMemberSessionDir('case-42', 'm2');
+
+  // 回归：基目录尚不存在且位于 os.tmpdir() 下（Windows CI 含 8.3 短路径 RUNNER~1）时，推导路径与新建目录必须完全一致
+  const nestedBase = path.join(os.tmpdir(), `ovsr-wt-shortpath-${process.pid}-${Date.now()}`);
+  t.after(() => {
+    fs.rmSync(nestedBase, { recursive: true, force: true });
+  });
+  const nestedMgr = createWorktreeManager({ baseTempDir: nestedBase });
+  const expectedNested = nestedMgr.getExpectedMemberSessionDir('case-83', 'm1');
+  const actualNested = nestedMgr.ensureMemberSessionDir('case-83', 'm1');
+  assert.equal(actualNested, expectedNested, '未建基目录位于 os.tmpdir()（含 8.3 短路径）时推导与真实目录须一致');
+  nestedMgr.cleanupMemberSessionDir('case-83', 'm1', actualNested);
   assert.notEqual(dirA.toLowerCase(), dirB.toLowerCase());
   assert.equal(fs.existsSync(dirA), true);
   fs.writeFileSync(path.join(dirA, 'state.json'), '{}', 'utf8');

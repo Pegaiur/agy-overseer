@@ -206,7 +206,7 @@ test('TD-P2-1：AGY 首轮建持久目录后在 sourceContext 或 driver.start �
   const wtBaseDir = path.join(baseDir, 'wt-base');
   fs.mkdirSync(projectDir, { recursive: true });
   fs.mkdirSync(wtBaseDir, { recursive: true });
-  const wt = createWorktreeManager({ baseDir: wtBaseDir });
+  const wt = createWorktreeManager({ baseTempDir: wtBaseDir });
   const workers = makeInlineWorkers();
 
   // 1) 真实 agy-acp 在 sourceContext 失败早退：preStartBlocked 不误标 send_state='bound'，闭案后清理孤儿目录
