@@ -151,7 +151,7 @@ function mapWorkspaceRow(row: Record<string, unknown>): WorkspaceView {
   };
 }
 
-function resolveCaseExitEnvelope(
+export function resolveCaseExitEnvelope(
   db: SqliteDatabaseLike,
   caseId: string,
   template: CaseTemplate,
@@ -199,7 +199,13 @@ function resolveCaseExitEnvelope(
     if (parsedProto.reason === 'review_completed' || parsedProto.reason === 'rework_completed') {
       const approveCheck =
         parsedProto.reason === 'review_completed'
-          ? checkGatherAllExplicitlyApproved(db, caseId, segment, parsedProto.anchor.broadcastPostId)
+          ? checkGatherAllExplicitlyApproved(
+              db,
+              caseId,
+              segment,
+              parsedProto.anchor.broadcastPostId,
+              currentQ,
+            )
           : { broadcastPostId: parsedProto.anchor.broadcastPostId, allApproved: false };
       const normalized = normalizeLegacyProtocolReason({
         reason: parsedProto.reason,
@@ -256,10 +262,14 @@ function resolveCaseExitEnvelope(
       ...(parsed.stoppedDuringSettlement ? { stoppedDuringSettlement: true } : {}),
       ...(unresolvedRunIds.length > 0 ? { unresolvedRunIds } : {}),
     };
-    if (state === 'waiting') {
+    if (
+      state === 'waiting' ||
+      refreshedFact.reason === 'review_completed' ||
+      refreshedFact.reason === 'rework_completed'
+    ) {
       const approveCheck =
         refreshedFact.reason === 'review_completed'
-          ? checkGatherAllExplicitlyApproved(db, caseId, segment)
+          ? checkGatherAllExplicitlyApproved(db, caseId, segment, undefined, currentQ)
           : { allApproved: false };
       return normalizeLegacyWaitingExit({
         rawExit: refreshedFact,
@@ -274,7 +284,7 @@ function resolveCaseExitEnvelope(
   if (state === 'waiting') {
     const approveCheck =
       reason === 'review_completed'
-        ? checkGatherAllExplicitlyApproved(db, caseId, segment)
+        ? checkGatherAllExplicitlyApproved(db, caseId, segment, undefined, currentQ)
         : { broadcastPostId: undefined, allApproved: false };
     const stage = inferLegacyWaitingStage(db, caseId, segment, template, config, reason);
     const fact = normalizeLegacyProtocolReason({

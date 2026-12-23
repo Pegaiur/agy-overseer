@@ -386,9 +386,15 @@ export class IpcClient {
               req.destroy();
               fail(
                 new ContractError(
-                  ERROR_CODES.SIDECAR_PROTOCOL,
-                  `Sidecar 响应超过最大字节限制（${this.maxResponseBytes}）。`,
-                  { details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition } },
+                  ERROR_CODES.TOO_LARGE,
+                  `Sidecar 响应超过最大字节限制（${this.maxResponseBytes}），请缩小查询范围或刷新。`,
+                  {
+                    reason: 'response_too_large',
+                    details: {
+                      deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition,
+                      next: 'refresh',
+                    },
+                  },
                 ),
               );
               return;

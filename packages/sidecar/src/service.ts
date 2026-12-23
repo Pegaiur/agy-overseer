@@ -16,12 +16,19 @@ import {
 } from '@ovsr/protocol';
 import { foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
 import type { ReconcileCodexOptions } from '@ovsr/drivers';
+import type { WorktreeRetentionVerifier } from '@ovsr/store';
+import {
+  handleBoardDetail,
+  handleBoardList,
+  handleOpenBoard,
+} from './board-service.ts';
 import type { CaseEngine } from './case-engine.ts';
 import {
   dispatchSingleByWorkspaceMode,
   parseSingleDispatchPlan,
   type WorktreeManager,
 } from './dispatch-context.ts';
+import { handleOpenScene, type OpenTargetExecutor } from './scene.ts';
 import {
   handleFullQueryView,
   handleMultiTemplateCaseStart,
@@ -49,6 +56,9 @@ export interface SidecarServiceOptions {
   readonly workersLoader?: WorkersConfigLoader;
   readonly reconcileOptions?: ReconcileCodexOptions;
   readonly worktreeManager?: WorktreeManager;
+  readonly runsDir?: string;
+  readonly openTarget?: OpenTargetExecutor;
+  readonly retentionVerifier?: WorktreeRetentionVerifier;
   readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly isDraining?: () => boolean;
 }
@@ -121,6 +131,9 @@ export class SidecarService {
   readonly #workersLoader: WorkersConfigLoader;
   readonly #reconcileOptions?: ReconcileCodexOptions;
   readonly #worktreeManager?: WorktreeManager;
+  readonly #runsDir?: string;
+  readonly #openTarget?: OpenTargetExecutor;
+  readonly #retentionVerifier?: WorktreeRetentionVerifier;
   readonly #probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly #isDraining?: () => boolean;
 
@@ -131,6 +144,9 @@ export class SidecarService {
     this.#workersLoader = options.workersLoader ?? new WorkersConfigLoader();
     this.#reconcileOptions = options.reconcileOptions;
     this.#worktreeManager = options.worktreeManager;
+    this.#runsDir = options.runsDir;
+    this.#openTarget = options.openTarget;
+    this.#retentionVerifier = options.retentionVerifier;
     this.#probeWorkspaceFn = options.probeWorkspaceFn ?? ((cwd) => probeWorkspace(cwd));
     this.#isDraining = options.isDraining;
   }
@@ -150,7 +166,10 @@ export class SidecarService {
       ? req.input
       : {}) as Record<string, unknown>;
 
-    validateWorkspaceSelectors(input);
+    // 仅对支持工作区选择器字段的操作跑通用互斥检验；看板与现场接口各自执行严格封闭校验
+    if (req.op === 'dispatch' || req.op === 'case' || req.op === 'stop' || req.op === 'query') {
+      validateWorkspaceSelectors(input);
+    }
 
     switch (req.op) {
       case 'dispatch':
@@ -161,6 +180,41 @@ export class SidecarService {
         return await this.#handleStop(input);
       case 'query':
         return await this.#handleQuery(input);
+      case 'open_board':
+        return await handleOpenBoard({
+          input,
+          sessionRoot: req.sessionRoot,
+          instanceId: this.#engine.instanceId,
+          store: this.#store,
+          drivers: this.#drivers,
+          workersLoader: this.#workersLoader,
+          runsDir: this.#runsDir,
+        });
+      case 'board_list':
+        return await handleBoardList({
+          input,
+          actor: req.actor,
+          store: this.#store,
+          drivers: this.#drivers,
+          workersLoader: this.#workersLoader,
+          runsDir: this.#runsDir,
+        });
+      case 'board_detail':
+        return handleBoardDetail({
+          input,
+          store: this.#store,
+          runsDir: this.#runsDir,
+          retentionVerifier: this.#retentionVerifier,
+        });
+      case 'open_scene':
+        return await handleOpenScene({
+          input,
+          store: this.#store,
+          runsDir: this.#runsDir,
+          worktreeManager: this.#worktreeManager,
+          openTarget: this.#openTarget,
+          retentionVerifier: this.#retentionVerifier,
+        });
       default:
         throw new ContractError(
           ERROR_CODES.UNSUPPORTED,

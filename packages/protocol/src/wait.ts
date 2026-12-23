@@ -1,4 +1,4 @@
-// packages/protocol/src/wait.ts — 5 态 overseer_wait 类型与 waitId 严格解析（零 node:*、零 DOM）
+// packages/protocol/src/wait.ts — 5 态 overseer_wait / overseer_submit_wait 类型与 waitId 严格解析（零 node:*、零 DOM）
 
 import { ContractError, ERROR_CODES, type SuggestedAction } from './errors.ts';
 import type { ExitClass } from './domain.ts';
@@ -37,7 +37,7 @@ export interface WaitCompactExit {
 
 export interface WaitItem {
   readonly ref: string;
-  readonly kind: 'run' | 'case';
+  readonly kind: 'run' | 'case' | 'request';
   readonly state: WaitState;
   readonly runId?: string;
   readonly caseId?: string;
@@ -67,17 +67,40 @@ export interface WaitCounts {
   readonly error: number;
 }
 
+export interface WaitNextContinuation {
+  readonly targets: readonly WaitTarget[];
+  readonly mode?: WaitMode;
+  readonly timeoutSec?: number;
+}
+
+export interface SubmitWaitReceipt {
+  readonly requestId: string;
+  readonly runId?: string;
+  readonly caseId?: string;
+  readonly requestSegment?: number;
+  readonly requestWaitId?: string;
+  readonly segment?: number;
+  readonly waitId?: string;
+  readonly state?: string;
+  readonly status?: string;
+  readonly revision?: number;
+  readonly replayed?: boolean;
+  readonly action?: string;
+  readonly template?: string;
+  readonly runIds?: readonly string[];
+}
+
 export interface WaitOutput {
-  readonly tool: 'overseer_wait';
+  readonly tool: 'overseer_wait' | 'overseer_submit_wait';
   readonly mode: WaitMode;
   readonly timedOut: boolean;
   readonly cancelled: false;
   readonly items: readonly WaitItem[];
   readonly aliases: readonly WaitAlias[];
   readonly counts: WaitCounts;
-  readonly nextWait: {
-    readonly targets: readonly WaitTarget[];
-  } | null;
+  readonly nextWait: WaitNextContinuation | null;
+  readonly receipt?: SubmitWaitReceipt;
+  readonly advisories?: readonly string[];
   readonly truncated?: boolean;
 }
 

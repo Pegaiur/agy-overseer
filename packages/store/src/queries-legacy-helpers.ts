@@ -60,13 +60,38 @@ export function isReplyExplicitApprove(entry: unknown): boolean {
   return obj['action'] === 'complete' && obj['outcome'] === 'approve';
 }
 
-/** 核验历史 review_completed 对应的非 ask_gather 广播是否非空且全员显式 complete.approve。 */
+/** 核验历史 review_completed 对应的同案当前 Q 非 ask_gather 广播是否非空且全员显式 complete.approve。 */
 export function checkGatherAllExplicitlyApproved(
   db: SqliteDatabaseLike,
   caseId: string,
   segment: number,
   broadcastPostId?: number,
+  currentQ?: number,
 ): { readonly broadcastPostId?: number; readonly allApproved: boolean } {
+  // 解析当前征询 Q：若 currentQ 命中本案真实 question 帖则直接锚定；否则锚定本段最新顶层征询 question 帖（兼容旧计数式 current_q）
+  let expectedQ: number | undefined;
+  if (typeof currentQ === 'number' && currentQ > 0) {
+    const exactQ = db
+      .prepare(`SELECT id FROM posts WHERE id = ? AND case_id = ? AND kind = 'question'`)
+      .get(currentQ, caseId) as { id: number } | undefined;
+    if (exactQ) {
+      expectedQ = exactQ.id;
+    }
+  }
+  if (expectedQ === undefined) {
+    const latestQ = db
+      .prepare(
+        `SELECT id FROM posts
+         WHERE case_id = ? AND segment = ? AND kind = 'question'
+           AND COALESCE(json_extract(payload_json, '$.kind'), 'solicit') NOT IN ('ask', 'handover', 'ask_return')
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(caseId, segment) as { id: number } | undefined;
+    if (latestQ) {
+      expectedQ = latestQ.id;
+    }
+  }
+
   const row = broadcastPostId
     ? (db
         .prepare(
@@ -76,18 +101,33 @@ export function checkGatherAllExplicitlyApproved(
         .get(broadcastPostId, caseId) as
         | { id: number; ref_post_id: number | null; payload_json: string }
         | undefined)
-    : (db
-        .prepare(
-          `SELECT id, ref_post_id, payload_json FROM posts
-           WHERE case_id = ? AND segment = ? AND kind = 'gather'
-             AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'
-           ORDER BY id DESC LIMIT 1`,
-        )
-        .get(caseId, segment) as
-        | { id: number; ref_post_id: number | null; payload_json: string }
-        | undefined);
+    : expectedQ !== undefined
+      ? (db
+          .prepare(
+            `SELECT id, ref_post_id, payload_json FROM posts
+             WHERE case_id = ? AND segment = ? AND kind = 'gather' AND ref_post_id = ?
+               AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'
+             ORDER BY id DESC LIMIT 1`,
+          )
+          .get(caseId, segment, expectedQ) as
+          | { id: number; ref_post_id: number | null; payload_json: string }
+          | undefined)
+      : (db
+          .prepare(
+            `SELECT id, ref_post_id, payload_json FROM posts
+             WHERE case_id = ? AND segment = ? AND kind = 'gather'
+               AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'
+             ORDER BY id DESC LIMIT 1`,
+          )
+          .get(caseId, segment) as
+          | { id: number; ref_post_id: number | null; payload_json: string }
+          | undefined);
 
   if (!row) return { allApproved: false };
+  // 广播必须严格指向当前 Q，严禁借用同段旧 Q 的批准结果！
+  if (expectedQ !== undefined && row.ref_post_id !== expectedQ) {
+    return { allApproved: false };
+  }
   const gp = parseJsonObject(row.payload_json);
   if (gp['kind'] === 'ask_gather') return { allApproved: false };
 

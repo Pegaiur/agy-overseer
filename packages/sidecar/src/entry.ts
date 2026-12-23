@@ -19,7 +19,7 @@ import {
   type RuntimeMode,
   type SidecarRuntimeInfo,
 } from '@ovsr/platform';
-import { openStore, type StoreHandle } from '@ovsr/store';
+import { openStore, type StoreHandle, type WorktreeRetentionVerifier } from '@ovsr/store';
 import {
   DriverRegistry,
   createDefaultDriverRegistry,
@@ -46,6 +46,7 @@ import {
   writeJsonAtomic,
 } from './lock.ts';
 import { SidecarService } from './service.ts';
+import type { OpenTargetExecutor } from './scene.ts';
 import { WorkersConfigLoader } from './workers.ts';
 
 export interface StartSidecarOptions {
@@ -66,6 +67,8 @@ export interface StartSidecarOptions {
   readonly signals?: SignalsPort;
   readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly reconcileOptions?: ReconcileCodexOptions;
+  readonly openTarget?: OpenTargetExecutor;
+  readonly retentionVerifier?: WorktreeRetentionVerifier;
   readonly onShutdown?: () => void;
 }
 
@@ -235,6 +238,9 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       workersLoader,
       reconcileOptions: options.reconcileOptions ?? { baseEnv: env },
       worktreeManager,
+      runsDir: layout.runsDir,
+      openTarget: options.openTarget,
+      retentionVerifier: options.retentionVerifier,
       probeWorkspaceFn: options.probeWorkspaceFn,
       isDraining: () => httpHandle?.isDraining() === true,
     });

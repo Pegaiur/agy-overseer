@@ -10,7 +10,7 @@ import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-t
 
 export type VisibilityViewer = 'external' | 'internal_gather';
 
-export const BLIND_HIDDEN_ACTIVITY_TEXT = '盲审进行中（未公开）' as const;
+export const BLIND_HIDDEN_ACTIVITY_TEXT = '盲审进行中（齐卷广播前已屏蔽内容）' as const;
 export const BLIND_VISIBILITY_REASON = 'blind_review_pending' as const;
 
 const ALLOWED_HIDDEN_POST_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
@@ -83,24 +83,11 @@ function isPublishedGatherBroadcast(post: RawPostVisibilityRow, payload: Record<
  * - 拆分 blindReviewPending（含失败旧卷）与 findBlockingBlindSolicit 三态（in_flight / ready_to_publish / failed_incomplete / null）；
  * - 失败旧卷持续封存但不禁言后续顾问；新 Q 的广播绝不解封旧 Q。
  */
-export function buildBlindVisibilityContext(
-  db: SqliteDatabaseLike,
+function computeBlindVisibilityContextFromRows(
   caseId: string,
+  posts: readonly RawPostVisibilityRow[],
+  runs: readonly RawRunVisibilityRow[],
 ): BlindVisibilityContext {
-  const posts = db
-    .prepare(
-      `SELECT id, kind, from_member, to_members_json, ref_post_id, source_run_id, payload_json
-       FROM posts WHERE case_id = ? ORDER BY id ASC`,
-    )
-    .all(caseId) as RawPostVisibilityRow[];
-
-  const runs = db
-    .prepare(
-      `SELECT id, trigger_post_id, member_id, status, input_json
-       FROM runs WHERE case_id = ? ORDER BY created_at ASC, id ASC`,
-    )
-    .all(caseId) as RawRunVisibilityRow[];
-
   const postPayloads = new Map<number, Record<string, unknown>>();
   const publishedSolicits = new Set<number>();
   const blindSolicitRows: RawPostVisibilityRow[] = [];
@@ -202,6 +189,89 @@ export function buildBlindVisibilityContext(
     blindReviewPending: unpublishedSolicitIds.size > 0,
     blockingBlind,
   };
+}
+
+/** 单案盲审可见性上下文（完整 Case 构造，绝不依赖分页切片）。 */
+export function buildBlindVisibilityContext(
+  db: SqliteDatabaseLike,
+  caseId: string,
+): BlindVisibilityContext {
+  const posts = db
+    .prepare(
+      `SELECT id, kind, from_member, to_members_json, ref_post_id, source_run_id, payload_json
+       FROM posts WHERE case_id = ? ORDER BY id ASC`,
+    )
+    .all(caseId) as RawPostVisibilityRow[];
+
+  const runs = db
+    .prepare(
+      `SELECT id, trigger_post_id, member_id, status, input_json
+       FROM runs WHERE case_id = ? ORDER BY created_at ASC, id ASC`,
+    )
+    .all(caseId) as RawRunVisibilityRow[];
+
+  return computeBlindVisibilityContextFromRows(caseId, posts, runs);
+}
+
+/**
+ * 页级批量盲审可见性上下文构造：
+ * 无论页内有多少个不同 Case ID，恒仅执行 2 条 SQL（批量 posts + 批量 runs）并在内存按 case_id 分组计算，彻底消除逐案 N+1 查询。
+ */
+export function buildBlindVisibilityContextBatch(
+  db: SqliteDatabaseLike,
+  caseIds: readonly string[],
+): Map<string, BlindVisibilityContext> {
+  const uniqueIds = [...new Set(caseIds.filter((id) => typeof id === 'string' && id.length > 0))];
+  const result = new Map<string, BlindVisibilityContext>();
+  if (uniqueIds.length === 0) return result;
+
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const postRows = db
+    .prepare(
+      `SELECT case_id, id, kind, from_member, to_members_json, ref_post_id, source_run_id, payload_json
+       FROM posts WHERE case_id IN (${placeholders}) ORDER BY id ASC`,
+    )
+    .all(...uniqueIds) as Array<RawPostVisibilityRow & { readonly case_id: string }>;
+
+  const runRows = db
+    .prepare(
+      `SELECT case_id, id, trigger_post_id, member_id, status, input_json
+       FROM runs WHERE case_id IN (${placeholders}) ORDER BY created_at ASC, id ASC`,
+    )
+    .all(...uniqueIds) as Array<RawRunVisibilityRow & { readonly case_id: string }>;
+
+  const postsByCase = new Map<string, RawPostVisibilityRow[]>();
+  for (const row of postRows) {
+    let list = postsByCase.get(row.case_id);
+    if (!list) {
+      list = [];
+      postsByCase.set(row.case_id, list);
+    }
+    list.push(row);
+  }
+
+  const runsByCase = new Map<string, RawRunVisibilityRow[]>();
+  for (const row of runRows) {
+    let list = runsByCase.get(row.case_id);
+    if (!list) {
+      list = [];
+      runsByCase.set(row.case_id, list);
+    }
+    list.push(row);
+  }
+
+  for (const cid of uniqueIds) {
+    result.set(
+      cid,
+      computeBlindVisibilityContextFromRows(
+        cid,
+        postsByCase.get(cid) ?? [],
+        runsByCase.get(cid) ?? [],
+      ),
+    );
+  }
+
+  return result;
 }
 
 /**

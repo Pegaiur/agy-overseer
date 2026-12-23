@@ -130,14 +130,21 @@ export class RootsManager {
     return roots[0]!;
   }
 
-  async #fetchRoots(): Promise<readonly string[]> {
+  async #fetchRoots(retried = false): Promise<readonly string[]> {
     if (this.#capabilities.listChanged && this.#cachedRoots !== null) {
       return this.#cachedRoots;
     }
 
     const gen = this.#generation;
     if (this.#inFlight && this.#inFlight.generation === gen) {
-      return this.#inFlight.promise;
+      const result = await this.#inFlight.promise;
+      if (this.#generation !== gen) {
+        if (!retried) {
+          return await this.#fetchRoots(true);
+        }
+        throw new Error('roots/list 在重试期间再次变更，拒绝使用陈旧根目录。');
+      }
+      return result;
     }
 
     const sender = this.#sendRequest!;
@@ -179,6 +186,14 @@ export class RootsManager {
     });
 
     this.#inFlight = { generation: gen, promise: task };
-    return task;
+    const result = await task;
+    // 在途收到 list_changed 导致跨代：最多重拉一次；若重拉期间再次跨代，拒绝返回陈旧根！
+    if (this.#generation !== gen) {
+      if (!retried) {
+        return await this.#fetchRoots(true);
+      }
+      throw new Error('roots/list 在重试期间再次变更，拒绝使用陈旧根目录。');
+    }
+    return result;
   }
 }

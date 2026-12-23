@@ -1,7 +1,6 @@
-// packages/mcp/src/entry.ts — MCP Server 纯库入口（导入零自启、5 无头核心工具、防递归、双向 roots/list 与 5 态 wait）
+// packages/mcp/src/entry.ts — MCP Server 纯库入口（导入零自启、10 规范工具、resources、防递归、双向 roots/list 与 5 态 wait/submit_wait）
 
 import crypto from 'node:crypto';
-import type { Readable, Writable } from 'node:stream';
 import {
   ContractError,
   ERROR_CODES,
@@ -12,7 +11,10 @@ import {
   type RequestSnapshotPort,
   type RunStatusSnapshotPort,
 } from '@ovsr/protocol';
-import { CANONICAL_TOOL_DEFINITIONS, isCanonicalToolName } from '@ovsr/protocol/tools';
+import {
+  buildCanonicalToolDefinitions,
+  isCanonicalToolName,
+} from '@ovsr/protocol/tools';
 import {
   IpcClient,
   createRuntimeLayout,
@@ -22,12 +24,31 @@ import {
   type RuntimeMode,
   type SidecarRuntimeInfo,
 } from '@ovsr/platform';
+import {
+  ResourceReadInternalError,
+  buildBoardResourcesList,
+  formatOpenBoardSummaryText,
+  readBoardHtmlResource,
+  validateBoardDetailInput,
+  validateBoardListInput,
+  validateOpenBoardInput,
+  validateOpenSceneInput,
+} from './board-mcp.ts';
 import { RootsManager, type RootsRequestSender } from './roots.ts';
-import { createPeerMcpServer, type PeerMcpServerInstance } from './peer-server.ts';
+import { createPeerMcpServer } from './peer-server.ts';
 import { SidecarLauncher } from './sidecar-launcher.ts';
 import {
+  attachStdioTransport,
+  type StdioTransportHandle,
+} from './stdio-transport.ts';
+import {
+  SubmitWaitCancelledError,
+  hasExplicitWorkspaceInPayload,
+  runSubmitWaitOrchestrator,
+  type SubmitWaitBackend,
+} from './submit-wait.ts';
+import {
   InvalidParamsError,
-  buildMcpErrorResult,
   buildMcpSuccessResult,
   validateCaseInput,
   validateDispatchInput,
@@ -36,7 +57,7 @@ import {
   wrapBusinessError,
   type McpToolCallResult,
 } from './validation.ts';
-import { fitWaitOutputToBudget } from './wait-budget.ts';
+import { enforceNormalRpcBudget, fitWaitOutputToBudget } from './wait-budget.ts';
 import { runWaitOrchestrator, type WaitQueryBackend } from './wait-orchestrator.ts';
 
 export interface JsonRpcRequest {
@@ -80,6 +101,8 @@ export interface McpServerOptions {
   readonly rootsTimeoutMs?: number;
   readonly waitPollFallbackMs?: number;
   readonly maxWaitRpcBytes?: number;
+  readonly maxNormalRpcBytes?: number;
+  readonly actor?: Readonly<Record<string, unknown>>;
   readonly ipcTimeouts?: McpIpcTimeouts;
 }
 
@@ -166,36 +189,55 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
     sendRequest: options.rootsRequestSender,
   });
 
+  const inFlightAbortControllers = new Map<string | number, AbortController>();
+
   async function callSidecar(
     op: string,
     input: Record<string, unknown>,
-    opts: { readonly isWrite: boolean; readonly sessionRoot?: string },
+    opts: {
+      readonly isWrite: boolean;
+      readonly sessionRoot?: string;
+      readonly actor?: Readonly<Record<string, unknown>>;
+      readonly allowReconnect?: boolean;
+      readonly beforeSendCheck?: () => void;
+    },
   ): Promise<unknown> {
-    const effectiveRequestId = opts.isWrite
-      ? typeof input['requestId'] === 'string' && input['requestId'].trim().length > 0
-        ? input['requestId'].trim()
-        : `req-${crypto.randomUUID()}`
-      : undefined;
+    const effectiveRequestId =
+      opts.isWrite && (op === 'dispatch' || op === 'case' || op === 'stop')
+        ? typeof input['requestId'] === 'string' && input['requestId'].trim().length > 0
+          ? input['requestId'].trim()
+          : `req-${crypto.randomUUID()}`
+        : undefined;
     const effectiveInput =
       effectiveRequestId !== undefined ? { ...input, requestId: effectiveRequestId } : input;
     const timeoutMs = resolveIpcTimeoutMs(op, opts.isWrite, options.ipcTimeouts);
 
+    opts.beforeSendCheck?.();
+
     const runtime = await launcher.ensureSidecar();
+
+    // 在真正发出写请求前再次复核外部取消与等待截止线：启动 Sidecar 期间取消或超时均绝不发出派发！
+    opts.beforeSendCheck?.();
+
     const client = new IpcClient({
       host: runtime.host,
       port: runtime.port,
       expectedInstanceId: runtime.instanceId,
       expectedProfile: layout.profile,
       timeoutMs,
-      reconnect: async () => {
-        const refreshed = await launcher.ensureSidecar();
-        return {
-          host: refreshed.host,
-          port: refreshed.port,
-          expectedInstanceId: refreshed.instanceId,
-          expectedProfile: layout.profile,
-        };
-      },
+      ...(opts.allowReconnect !== false
+        ? {
+            reconnect: async () => {
+              const refreshed = await launcher.ensureSidecar();
+              return {
+                host: refreshed.host,
+                port: refreshed.port,
+                expectedInstanceId: refreshed.instanceId,
+                expectedProfile: layout.profile,
+              };
+            },
+          }
+        : {}),
     });
 
     try {
@@ -212,6 +254,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
           op,
           input: effectiveInput,
           ...(opts.sessionRoot ? { sessionRoot: opts.sessionRoot } : {}),
+          ...(opts.actor ? { actor: opts.actor } : {}),
         },
       });
 
@@ -240,25 +283,6 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       }
       throw err;
     }
-  }
-
-  function hasExplicitWorkspace(input: Record<string, unknown>): boolean {
-    const ws = input['workspace'];
-    const hasReuseWorkspaceId =
-      ws !== null &&
-      typeof ws === 'object' &&
-      !Array.isArray(ws) &&
-      (ws as Record<string, unknown>)['mode'] === 'reuse' &&
-      typeof (ws as Record<string, unknown>)['workspaceId'] === 'string' &&
-      String((ws as Record<string, unknown>)['workspaceId']).trim().length > 0;
-    return Boolean(
-      hasReuseWorkspaceId ||
-        (typeof input['projectPath'] === 'string' && input['projectPath'].trim().length > 0) ||
-        (typeof input['cwd'] === 'string' && input['cwd'].trim().length > 0) ||
-        (typeof input['workspacePath'] === 'string' && input['workspacePath'].trim().length > 0) ||
-        (typeof input['targetPath'] === 'string' && input['targetPath'].trim().length > 0) ||
-        (typeof input['projectId'] === 'string' && input['projectId'].trim().length > 0),
-    );
   }
 
   const waitBackend: WaitQueryBackend = {
@@ -306,28 +330,47 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
     },
   };
 
+  function resolveActorFromParams(params: Record<string, unknown>): Readonly<Record<string, unknown>> | undefined {
+    const meta =
+      params['_meta'] && typeof params['_meta'] === 'object' && !Array.isArray(params['_meta'])
+        ? (params['_meta'] as Record<string, unknown>)
+        : undefined;
+    const metaConv =
+      typeof meta?.['conversationId'] === 'string' && meta['conversationId'].trim().length > 0
+        ? meta['conversationId'].trim()
+        : undefined;
+    if (options.actor && metaConv) {
+      return { ...options.actor, conversationId: metaConv };
+    }
+    if (metaConv) return { conversationId: metaConv };
+    return options.actor;
+  }
+
   async function handleToolCall(
     params: Record<string, unknown>,
     rpcId: string | number | null,
-  ): Promise<McpToolCallResult> {
+    signal?: AbortSignal,
+  ): Promise<McpToolCallResult | null> {
     const toolName = params['name'];
     if (!isCanonicalToolName(toolName)) {
       throw new InvalidParamsError(`未知 MCP 工具：${String(toolName)}`);
     }
 
     const rawArgs = params['arguments'];
+    const normalBudgetOpts = { maxBytes: options.maxNormalRpcBytes, rpcId };
+    const actor = resolveActorFromParams(params);
 
     switch (toolName) {
       case 'overseer_dispatch': {
         const input = validateDispatchInput(rawArgs);
         try {
-          const sessionRoot = hasExplicitWorkspace(input)
+          const sessionRoot = hasExplicitWorkspaceInPayload(input)
             ? undefined
             : await roots.resolveUniqueRoot();
-          const data = await callSidecar('dispatch', input, { isWrite: true, sessionRoot });
-          return buildMcpSuccessResult(data);
+          const data = await callSidecar('dispatch', input, { isWrite: true, sessionRoot, actor });
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
-          return wrapBusinessError(err);
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
         }
       }
 
@@ -336,13 +379,13 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         try {
           const isStart = input['action'] === 'start';
           const sessionRoot =
-            isStart && !hasExplicitWorkspace(input)
+            isStart && !hasExplicitWorkspaceInPayload(input)
               ? await roots.resolveUniqueRoot()
               : undefined;
-          const data = await callSidecar('case', input, { isWrite: true, sessionRoot });
-          return buildMcpSuccessResult(data);
+          const data = await callSidecar('case', input, { isWrite: true, sessionRoot, actor });
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
-          return wrapBusinessError(err);
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
         }
       }
 
@@ -350,9 +393,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         const input = validateQueryInput(rawArgs);
         try {
           const data = await callSidecar('query', input, { isWrite: false });
-          return buildMcpSuccessResult(data);
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
-          return wrapBusinessError(err);
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
         }
       }
 
@@ -360,9 +403,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         const input = validateStopInput(rawArgs);
         try {
           const data = await callSidecar('stop', input, { isWrite: true });
-          return buildMcpSuccessResult(data);
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
-          return wrapBusinessError(err);
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
         }
       }
 
@@ -383,16 +426,88 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         }
       }
 
-      default: {
-        // 其余非 W1 工具在 tools/list 规范列出，调用时诚实返回 UNSUPPORTED（13 字段）
-        return buildMcpErrorResult(
-          buildMcpErrorResultBranch({
-            code: ERROR_CODES.UNSUPPORTED,
-            message: `工具 ${toolName} 尚未在 Wave 1 开放，将在后续波次接入。`,
-            next: 'retry',
-            reason: 'tool_not_enabled_in_wave1',
-          }),
-        );
+      case 'overseer_submit_wait': {
+        const submitWaitBackend: SubmitWaitBackend = {
+          ...waitBackend,
+          async submitWrite(op, payload, sessionRoot, beforeSendCheck) {
+            // submit_wait 严格单次提交：透传本轮 actor、禁用自动重连重投、写前复检取消与等待截止线
+            const data = await callSidecar(op, payload, {
+              isWrite: true,
+              sessionRoot,
+              actor,
+              allowReconnect: false,
+              beforeSendCheck,
+            });
+            return (data && typeof data === 'object' ? data : {}) as Readonly<Record<string, unknown>>;
+          },
+          resolveUniqueRoot: () => roots.resolveUniqueRoot(),
+        };
+        try {
+          const { output, submittedRequestId } = await runSubmitWaitOrchestrator(rawArgs, {
+            backend: submitWaitBackend,
+            signalsDir: layout.signalsDir,
+            pollFallbackMs: options.waitPollFallbackMs,
+            signal,
+          });
+          // 严禁被外层普通 512 KiB 门禁覆盖 Step 4 保底回执！
+          return fitWaitOutputToBudget(output, {
+            maxBytes: options.maxWaitRpcBytes,
+            rpcId,
+            submittedRequestId,
+          });
+        } catch (err) {
+          if (err instanceof SubmitWaitCancelledError) {
+            return null;
+          }
+          if (err instanceof InvalidParamsError) throw err;
+          return wrapBusinessError(err);
+        }
+      }
+
+      case 'overseer_open_board': {
+        const input = validateOpenBoardInput(rawArgs);
+        try {
+          const sessionRoot = await roots.resolveUniqueRoot().catch(() => undefined);
+          const data = await callSidecar('open_board', input, { isWrite: false, sessionRoot, actor });
+          const structuredContent = { ok: true as const, data };
+          const result: McpToolCallResult = {
+            structuredContent,
+            content: [{ type: 'text', text: formatOpenBoardSummaryText(data) }],
+          };
+          return enforceNormalRpcBudget(result, normalBudgetOpts);
+        } catch (err) {
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
+        }
+      }
+
+      case 'overseer_board_list': {
+        const input = validateBoardListInput(rawArgs);
+        try {
+          const data = await callSidecar('board_list', input, { isWrite: false, actor });
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
+        } catch (err) {
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
+        }
+      }
+
+      case 'overseer_board_detail': {
+        const input = validateBoardDetailInput(rawArgs);
+        try {
+          const data = await callSidecar('board_detail', input, { isWrite: false });
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
+        } catch (err) {
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
+        }
+      }
+
+      case 'overseer_open_scene': {
+        const input = validateOpenSceneInput(rawArgs);
+        try {
+          const data = await callSidecar('open_scene', input, { isWrite: true });
+          return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
+        } catch (err) {
+          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
+        }
       }
     }
   }
@@ -414,6 +529,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
     if (!hasId) {
       if (req.method === 'notifications/roots/list_changed') {
         roots.invalidate();
+      } else if (req.method === 'notifications/cancelled') {
+        const cancelId = req.params?.['requestId'];
+        if (typeof cancelId === 'string' || typeof cancelId === 'number') {
+          inFlightAbortControllers.get(cancelId)?.abort();
+        }
       }
       return null;
     }
@@ -446,6 +566,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
             protocolVersion: clientVersion,
             capabilities: {
               tools: {},
+              resources: {},
             },
             serverInfo: {
               name: layout.identity.mcpServerName,
@@ -464,8 +585,25 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
           jsonrpc: '2.0',
           id,
           result: {
-            tools: CANONICAL_TOOL_DEFINITIONS,
+            tools: buildCanonicalToolDefinitions(layout.profile),
           },
+        };
+      }
+
+      if (req.method === 'resources/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: buildBoardResourcesList(layout),
+        };
+      }
+
+      if (req.method === 'resources/read') {
+        const uri = req.params?.['uri'];
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: readBoardHtmlResource(layout, uri),
         };
       }
 
@@ -481,14 +619,31 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
           return makeErrorResponse(id, -32001, branch.message, branch);
         }
 
-        const result = await handleToolCall(req.params ?? {}, id);
-        return { jsonrpc: '2.0', id, result };
+        const abortKey = typeof id === 'string' || typeof id === 'number' ? id : null;
+        const controller = abortKey !== null ? new AbortController() : undefined;
+        if (abortKey !== null && controller) {
+          inFlightAbortControllers.set(abortKey, controller);
+        }
+        try {
+          const result = await handleToolCall(req.params ?? {}, id, controller?.signal);
+          if (result === null) {
+            return null;
+          }
+          return { jsonrpc: '2.0', id, result };
+        } finally {
+          if (abortKey !== null) {
+            inFlightAbortControllers.delete(abortKey);
+          }
+        }
       }
 
       return makeErrorResponse(id, -32601, `Method not found: ${req.method}`);
     } catch (err) {
       if (err instanceof InvalidParamsError) {
         return makeErrorResponse(id, -32602, err.message, err.details);
+      }
+      if (err instanceof ResourceReadInternalError) {
+        return makeErrorResponse(id, -32603, err.message);
       }
       if (err instanceof ContractError) {
         return makeErrorResponse(id, -32000, err.message, {
@@ -513,163 +668,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
   };
 }
 
-export interface StdioTransportHandle {
-  close(): void;
-}
-
-/** 启动基于 stdio 的双向 MCP JSON-RPC 服务（同时兼容 NDJSON 行协议与 Content-Length 帧头，支持服务端发起 roots/list 请求）。 */
-export function attachStdioTransport(
-  server: Pick<McpServerInstance, 'handleMessage' | 'setClientRequestSender'> | PeerMcpServerInstance,
-  input: Readable = process.stdin,
-  output: Writable = process.stdout,
-): StdioTransportHandle {
-  let buffer = Buffer.alloc(0);
-  let closed = false;
-  let lastFramedMode = false;
-  let outboundSeq = 0;
-  const pendingOutbound = new Map<
-    string,
-    {
-      readonly resolve: (result: unknown) => void;
-      readonly reject: (err: Error) => void;
-      readonly timer: NodeJS.Timeout;
-    }
-  >();
-
-  const writeMessage = (payloadObj: unknown, framed: boolean): void => {
-    if (closed) return;
-    const payload = JSON.stringify(payloadObj);
-    if (framed) {
-      const byteLength = Buffer.byteLength(payload, 'utf8');
-      output.write(`Content-Length: ${byteLength}\r\n\r\n${payload}`);
-    } else {
-      output.write(`${payload}\n`);
-    }
-  };
-
-  server.setClientRequestSender((method, params, timeoutMs) => {
-    if (closed) {
-      return Promise.reject(new Error('stdio transport already closed'));
-    }
-    outboundSeq += 1;
-    const reqId = `ovsr-srv-${outboundSeq}`;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingOutbound.delete(reqId);
-        reject(new Error(`客户端响应 ${method} 超时（${timeoutMs}ms）。`));
-      }, timeoutMs);
-      timer.unref?.();
-
-      pendingOutbound.set(reqId, { resolve, reject, timer });
-      writeMessage(
-        {
-          jsonrpc: '2.0',
-          id: reqId,
-          method,
-          params,
-        },
-        lastFramedMode,
-      );
-    });
-  });
-
-  const dispatchPayload = (rawJson: string, framed: boolean): void => {
-    lastFramedMode = framed;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawJson);
-    } catch {
-      writeMessage(makeErrorResponse(null, -32700, 'Parse error'), framed);
-      return;
-    }
-
-    // 处理客户端对服务端请求（如 roots/list）的响应
-    if (parsed && typeof parsed === 'object' && !('method' in parsed) && 'id' in parsed) {
-      const respObj = parsed as { id?: unknown; result?: unknown; error?: { message?: string } };
-      const key = String(respObj.id);
-      const waiter = pendingOutbound.get(key);
-      if (waiter) {
-        pendingOutbound.delete(key);
-        clearTimeout(waiter.timer);
-        if (respObj.error) {
-          waiter.reject(new Error(respObj.error.message ?? 'client request failed'));
-        } else {
-          waiter.resolve(respObj.result);
-        }
-      }
-      return;
-    }
-
-    void server.handleMessage(parsed).then((response) => {
-      if (response) {
-        writeMessage(response, framed);
-      }
-    });
-  };
-
-  const drainBuffer = (): void => {
-    while (buffer.length > 0) {
-      let start = 0;
-      while (start < buffer.length && (buffer[start] === 0x0d || buffer[start] === 0x0a)) {
-        start += 1;
-      }
-      if (start > 0) {
-        buffer = buffer.subarray(start);
-      }
-      if (buffer.length === 0) return;
-
-      const preview = buffer.subarray(0, Math.min(buffer.length, 32)).toString('ascii');
-      if (/^content-length:/i.test(preview)) {
-        const sepIdx = buffer.indexOf('\r\n\r\n');
-        if (sepIdx === -1) return;
-        const headerText = buffer.subarray(0, sepIdx).toString('ascii');
-        const match = /content-length:\s*(\d+)/i.exec(headerText);
-        if (!match) {
-          buffer = buffer.subarray(sepIdx + 4);
-          continue;
-        }
-        const contentLength = Number(match[1]);
-        const bodyStart = sepIdx + 4;
-        if (buffer.length < bodyStart + contentLength) return;
-        const body = buffer.subarray(bodyStart, bodyStart + contentLength).toString('utf8');
-        buffer = buffer.subarray(bodyStart + contentLength);
-        dispatchPayload(body, true);
-        continue;
-      }
-
-      const newlineIdx = buffer.indexOf(0x0a);
-      if (newlineIdx === -1) return;
-      const line = buffer.subarray(0, newlineIdx).toString('utf8').trim();
-      buffer = buffer.subarray(newlineIdx + 1);
-      if (line.length > 0) {
-        dispatchPayload(line, false);
-      }
-    }
-  };
-
-  const onData = (chunk: Buffer | string) => {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-    buffer = Buffer.concat([buffer, buf]);
-    drainBuffer();
-  };
-
-  input.on('data', onData);
-  input.resume();
-
-  return {
-    close() {
-      if (closed) return;
-      closed = true;
-      input.off('data', onData);
-      server.setClientRequestSender(undefined);
-      for (const [, waiter] of pendingOutbound) {
-        clearTimeout(waiter.timer);
-        waiter.reject(new Error('stdio transport closed'));
-      }
-      pendingOutbound.clear();
-    },
-  };
-}
+export { attachStdioTransport, type StdioTransportHandle } from './stdio-transport.ts';
 
 function readFlagValue(argv: readonly string[], name: string): string | undefined {
   for (let i = 0; i < argv.length; i += 1) {

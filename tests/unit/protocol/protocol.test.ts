@@ -12,11 +12,17 @@ import {
   isPluginProfile,
   resolvePluginIdentity,
 } from '@ovsr/protocol';
-import { isEphemeralRun } from '@ovsr/protocol/ui';
+import {
+  BOARD_EXIT_CLASS_META,
+  SUGGESTED_ACTION_LABELS,
+  isEphemeralRun,
+  isTerminalRunStatus,
+} from '@ovsr/protocol/ui';
 import {
   CANONICAL_TOOL_DEFINITIONS,
   CANONICAL_TOOL_NAMES,
   HOST_ONLY_TOOL_NAMES,
+  buildCanonicalToolDefinitions,
   isCanonicalToolName,
 } from '@ovsr/protocol/tools';
 
@@ -72,17 +78,64 @@ test('isEphemeralRun 优先尊重显式三态并安全处理缺省输入', () =>
   assert.equal(isEphemeralRun({ ephemeral: true, ephemeralTriState: 'unspecified' }), true);
 });
 
-test('规范工具清单精确包含 10 个工具与 5 个主持禁止泄露工具', () => {
+test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持禁止泄露工具', () => {
   assert.equal(CANONICAL_TOOL_NAMES.length, 10);
   assert.equal(new Set(CANONICAL_TOOL_NAMES).size, 10);
+  assert.deepEqual([...CANONICAL_TOOL_NAMES], [
+    'overseer_dispatch',
+    'overseer_case',
+    'overseer_query',
+    'overseer_stop',
+    'overseer_wait',
+    'overseer_open_board',
+    'overseer_submit_wait',
+    'overseer_board_list',
+    'overseer_board_detail',
+    'overseer_open_scene',
+  ]);
   assert.equal(CANONICAL_TOOL_DEFINITIONS.length, 10);
   assert.deepEqual(
     CANONICAL_TOOL_DEFINITIONS.map((def) => def.name),
     [...CANONICAL_TOOL_NAMES],
   );
 
-  for (const hostTool of HOST_ONLY_TOOL_NAMES) {
-    assert.equal(isCanonicalToolName(hostTool), true);
-  }
+  // HOST_ONLY_TOOL_NAMES 精确 5 项（含历史禁用令牌 overseer_salon）
+  assert.deepEqual([...HOST_ONLY_TOOL_NAMES], [
+    'overseer_dispatch',
+    'overseer_case',
+    'overseer_wait',
+    'overseer_submit_wait',
+    'overseer_salon',
+  ]);
+  assert.equal(isCanonicalToolName('overseer_dispatch'), true);
+  assert.equal(isCanonicalToolName('overseer_open_board'), true);
+  assert.equal(isCanonicalToolName('overseer_salon'), false);
   assert.equal(isCanonicalToolName('overseer_unknown'), false);
+
+  // 按 profile 精确填充 _meta.ui.visibility、resourceUri 与 Antigravity entrypoints
+  const releaseDefs = buildCanonicalToolDefinitions('release');
+  const byName = new Map(releaseDefs.map((d) => [d.name, d]));
+  const openBoard = byName.get('overseer_open_board')!;
+  assert.equal(openBoard._meta?.ui?.resourceUri, 'ui://agy-overseer/board.html');
+  assert.deepEqual(openBoard._meta?.ui?.visibility, ['model', 'app']);
+  assert.deepEqual(openBoard._meta?.['com.google.antigravity/ui']?.entrypoints, [
+    { location: 'global', title: 'Overseer' },
+    { location: 'aux_pane', title: 'Overseer', hideFloatingComposer: true },
+  ]);
+  assert.deepEqual(byName.get('overseer_stop')?._meta?.ui?.visibility, ['model', 'app']);
+  assert.deepEqual(byName.get('overseer_submit_wait')?._meta?.ui?.visibility, ['model']);
+  assert.deepEqual(byName.get('overseer_board_list')?._meta?.ui?.visibility, ['app']);
+  assert.deepEqual(byName.get('overseer_board_detail')?._meta?.ui?.visibility, ['app']);
+  assert.deepEqual(byName.get('overseer_open_scene')?._meta?.ui?.visibility, ['app']);
+
+  // @ovsr/protocol/ui 4 类出点元信息、6 项中文建议动作与 isTerminalRunStatus
+  assert.equal(BOARD_EXIT_CLASS_META.converged.badge, '已收敛');
+  assert.equal(BOARD_EXIT_CLASS_META.needs_ruling.badge, '待裁决');
+  assert.equal(BOARD_EXIT_CLASS_META.fault.badge, '异常阻断');
+  assert.equal(BOARD_EXIT_CLASS_META.interrupted.badge, '已中断');
+  assert.equal(Object.keys(SUGGESTED_ACTION_LABELS).length, 6);
+  assert.equal(SUGGESTED_ACTION_LABELS['resume:rework'], '原树返工（rework）');
+  assert.equal(isTerminalRunStatus('completed'), true);
+  assert.equal(isTerminalRunStatus('unknown'), true);
+  assert.equal(isTerminalRunStatus('running'), false);
 });

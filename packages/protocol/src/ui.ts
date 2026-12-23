@@ -47,6 +47,220 @@ export function isEphemeralRun(run: EphemeralRunLike | null | undefined): boolea
   return run.ephemeral === true;
 }
 
+const BOARD_TERMINAL_RUN_STATUS_SET: ReadonlySet<string> = new Set([
+  'completed',
+  'blocked',
+  'failed',
+  'cancelled',
+  'unknown',
+]);
+
+/** 浏览器安全纯函数：判断 Run 状态是否为终态（completed / blocked / failed / cancelled / unknown）。 */
+export function isTerminalRunStatus(status: string): boolean {
+  return BOARD_TERMINAL_RUN_STATUS_SET.has(status);
+}
+
+/** 看板 4 类规范出点分类。 */
+export type BoardCaseExitClass = 'converged' | 'needs_ruling' | 'fault' | 'interrupted';
+
+export interface BoardExitClassMeta {
+  readonly exitClass: BoardCaseExitClass;
+  readonly badge: string;
+  readonly tone: 'green' | 'amber' | 'red' | 'neutral';
+  readonly timePrefix: string;
+  readonly waitingPanelTitle: string;
+}
+
+export const BOARD_EXIT_CLASS_META: Readonly<Record<BoardCaseExitClass, BoardExitClassMeta>> =
+  Object.freeze({
+    converged: Object.freeze({
+      exitClass: 'converged',
+      badge: '已收敛',
+      tone: 'green',
+      timePrefix: '收敛',
+      waitingPanelTitle: '阶段已收敛，等待主对话决策',
+    }),
+    needs_ruling: Object.freeze({
+      exitClass: 'needs_ruling',
+      badge: '待裁决',
+      tone: 'amber',
+      timePrefix: '暂停',
+      waitingPanelTitle: '暂停等待人工决策',
+    }),
+    fault: Object.freeze({
+      exitClass: 'fault',
+      badge: '异常阻断',
+      tone: 'red',
+      timePrefix: '阻断',
+      waitingPanelTitle: '异常阻断，等待人工核实',
+    }),
+    interrupted: Object.freeze({
+      exitClass: 'interrupted',
+      badge: '已中断',
+      tone: 'neutral',
+      timePrefix: '中断',
+      waitingPanelTitle: '协作已中断，等待人工决策',
+    }),
+  });
+
+/** 6 项中文建议动作展示映射（仅由主对话执行，UI 只读渲染）。 */
+export const SUGGESTED_ACTION_LABELS = Object.freeze({
+  close: '结案（close）',
+  resume: '继续恢复（resume）',
+  'resume:rework': '原树返工（rework）',
+  'resume:review': '重新盲审（review）',
+  'resume:publish': '公开答卷（publish）',
+  release: '释放占用（release）',
+} as const);
+
+export type BoardSuggestedAction = keyof typeof SUGGESTED_ACTION_LABELS;
+
+export type WorktreeRetentionGroup = 'unknown' | 'active' | 'retained' | 'missing';
+export type WorktreeRetentionState = 'unchecked' | 'available' | 'missing';
+
+export interface WorktreeRetentionItem {
+  readonly group: WorktreeRetentionGroup;
+  readonly state: WorktreeRetentionState;
+  readonly path: string | null;
+  readonly verifiedWorktreePath: string | null;
+}
+
+export interface BoardBlockingBlindProjection {
+  readonly blocked: boolean;
+  readonly state: 'in_flight' | 'ready_to_publish' | 'failed_incomplete' | null;
+  readonly solicitPostId: number | null;
+}
+
+export interface BoardCaseExitProjection {
+  readonly class: BoardCaseExitClass;
+  readonly reason: string;
+  readonly anchor?: Readonly<Record<string, unknown>> | string;
+  readonly segment?: number;
+  readonly revision?: number;
+  readonly activeRunCount?: number;
+  readonly unresolvedRunIds?: readonly string[];
+  readonly suggestedActions?: readonly string[];
+}
+
+export interface BoardCompactCaseProjection {
+  readonly caseId: string;
+  readonly template: 'single' | 'consult' | 'review_loop' | 'salon';
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly title: string;
+  readonly state: 'running' | 'waiting' | 'closed';
+  readonly reason: string | null;
+  readonly revision: number;
+  readonly segment: number;
+  readonly waitId: string;
+  readonly remainingRuns: number;
+  readonly blindReviewPending: boolean;
+  readonly blockingBlind: BoardBlockingBlindProjection;
+  readonly unresolvedRunIds: readonly string[];
+  readonly exit: BoardCaseExitProjection | null;
+  readonly activeRunCount: number;
+  readonly conversationId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly closedAt: string | null;
+}
+
+export interface BoardRunProjection {
+  readonly id: string;
+  readonly runId: string;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly triggerPostId: number | null;
+  readonly memberId: string;
+  readonly workspaceId: string | null;
+  readonly adapter: string;
+  readonly purpose: string;
+  readonly access: 'read' | 'write';
+  readonly instanceId: string;
+  readonly input: Readonly<Record<string, unknown>>;
+  readonly execution: Readonly<Record<string, unknown>>;
+  readonly binding: Readonly<Record<string, unknown>>;
+  readonly sessionKey: string | null;
+  readonly memoryKey: string | null;
+  readonly turnId: string | null;
+  readonly status: string;
+  readonly reason: string | null;
+  readonly sendState: string;
+  readonly activityText: string | null;
+  readonly result: Readonly<Record<string, unknown>> | null;
+  readonly createdAt: string;
+  readonly startedAt: string | null;
+  readonly updatedAt: string;
+  readonly endedAt: string | null;
+  readonly releasedAt: string | null;
+  readonly projectId: string;
+  readonly conversationId: string | null;
+  readonly ephemeral?: boolean;
+  readonly isolation?: 'direct' | 'worktree';
+  readonly threadId?: string;
+  readonly worktree?: string;
+  readonly canStop: boolean;
+  readonly hasScene: boolean;
+  readonly canOpenScene: boolean;
+  readonly preview: string | null;
+  readonly reportPreview: string | null;
+  readonly reportTruncated: boolean;
+  readonly hasReport: boolean;
+  readonly hasDiff: boolean;
+  readonly reportBytes: number;
+  readonly diffBytes: number;
+  readonly reportPath: string | null;
+  readonly diffPath: string | null;
+  readonly beforeCount: number;
+  readonly afterCount: number;
+  readonly changedCount?: number;
+  readonly addedCount?: number;
+  readonly deletedCount?: number;
+  readonly worktreeState?: WorktreeRetentionState;
+  readonly worktreeRetentionItem?: WorktreeRetentionItem;
+  readonly hidden?: boolean;
+  readonly blindPending?: boolean;
+  readonly visibilityReason?: string;
+}
+
+export interface BoardWorkspaceProjection {
+  readonly id: string;
+  readonly checkoutKey: string;
+  readonly checkoutRoot: string;
+  readonly repoKey: string;
+  readonly kind: string;
+  readonly baseCommit: string | null;
+  readonly ownerCaseId: string | null;
+  readonly writerRunId: string | null;
+  readonly lifecycle: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface BoardSceneResult {
+  readonly kind: 'codex_thread' | 'worktree' | 'workspace';
+  readonly opened: boolean;
+  readonly label: string;
+  readonly copyId: string;
+  readonly fallback?: string;
+}
+
+export interface BoardArtifactSlice {
+  readonly kind: 'report' | 'diff';
+  readonly runId: string;
+  readonly hidden: boolean;
+  readonly blindPending: boolean;
+  readonly offset: number | null;
+  readonly nextOffset: number | null;
+  readonly totalBytes: number | null;
+  readonly hasMore: boolean;
+  readonly content: string | null;
+  readonly status?: string;
+  readonly reason?: string | null;
+}
+
+// --- 以下保持 Wave 0 最小看板快照向后兼容（Wave 5B 再升级 UI 主体） ---
+
 export type BoardExitClass = 'completed' | 'stopped' | 'failed' | 'unknown';
 
 export type BoardRunStatus =

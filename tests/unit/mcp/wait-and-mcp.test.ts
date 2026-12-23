@@ -125,7 +125,7 @@ test('waitId 严格校验与外部边界封闭输入 / salon. 前缀 / 防递归
     jsonrpc: '2.0',
     id: 1,
     method: 'tools/call',
-    params: { name: 'overseer_workers', arguments: {} },
+    params: { name: 'overseer_open_board', arguments: {} },
   });
   assert.equal(blockedResp?.error?.code, -32001);
   assert.equal((blockedResp?.error?.data as { code?: string })?.code, ERROR_CODES.UNSUPPORTED);
@@ -138,15 +138,9 @@ test('waitId 严格校验与外部边界封闭输入 / salon. 前缀 / 防递归
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'overseer_workers', arguments: {} },
+      params: { name: 'overseer_open_board', arguments: { unexpected: true } },
     });
-    assert.equal(resp?.error, undefined, '空串/空白 Worker 角色必须放行至工具分支');
-    const result = resp?.result as {
-      isError: boolean;
-      structuredContent: { ok: false; error: { code: string } };
-    };
-    assert.equal(result.isError, true);
-    assert.equal(result.structuredContent.error.code, ERROR_CODES.UNSUPPORTED);
+    assert.equal(resp?.error?.code, -32602, '空串/空白 Worker 角色必须放行至工具参数校验而非 -32001 防递归拦截');
   }
 });
 

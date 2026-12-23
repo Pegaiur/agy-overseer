@@ -90,6 +90,7 @@ import {
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
   buildBlindVisibilityContext,
+  buildBlindVisibilityContextBatch,
   checkArtifactBlindBlock,
   filterBoardEntryForViewer,
   filterPostForViewer,
@@ -134,6 +135,40 @@ import {
   type QueryListRunsOptions,
 } from './queries-views.ts';
 import {
+  BOARD_ARTIFACT_DEFAULT_LIMIT,
+  BOARD_ARTIFACT_MAX_LIMIT,
+  BOARD_ARTIFACT_MIN_LIMIT,
+  mapBoardWorkspaceRow,
+  projectBoardRun,
+  projectCompactCase,
+  projectEmbeddedCaseRun,
+  queryBoardArtifactSliceRead,
+  resolveAuthorizedArtifactPath,
+  sanitizeEphemeralBoardRun,
+  verifyLinkedWorktreeSync,
+  type ProjectBoardRunOptions,
+  type WorktreeRetentionVerifier,
+} from './board-projection.ts';
+import {
+  BOARD_DEFAULT_LIMIT,
+  BOARD_MAX_CURSOR_LENGTH,
+  BOARD_MAX_LIMIT,
+  BOARD_MIN_LIMIT,
+  computeBoardFilterHash,
+  decodeAndVerifyBoardCursor,
+  encodeBoardCursor,
+  listBoardRead,
+  listBoardWorkspacesRead,
+  queryBoardCaseDetailRead,
+  queryBoardRunDetailRead,
+  resolveBoardWorkspaceMatchPaths,
+  type BoardCaseDetailResult,
+  type BoardCursorPayload,
+  type BoardRunDetailResult,
+  type ListBoardOptions,
+  type ListBoardResult,
+} from './board-queries.ts';
+import {
   queryAllCaseRepliesRead,
   resolveRunBindingAndEphemeralOnRead,
 } from './queries-legacy-helpers.ts';
@@ -177,6 +212,13 @@ export {
   ARTIFACT_MIN_LIMIT,
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
+  BOARD_ARTIFACT_DEFAULT_LIMIT,
+  BOARD_ARTIFACT_MAX_LIMIT,
+  BOARD_ARTIFACT_MIN_LIMIT,
+  BOARD_DEFAULT_LIMIT,
+  BOARD_MAX_CURSOR_LENGTH,
+  BOARD_MAX_LIMIT,
+  BOARD_MIN_LIMIT,
   CODEX_THREAD_KEY_PREFIX,
   COMPACT_DEFAULT_LIMIT,
   COMPACT_LIST_BYTE_BUDGET,
@@ -188,22 +230,38 @@ export {
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
   checkSessionAndMemoryConflicts,
+  computeBoardFilterHash,
   consumeReturnHold,
+  decodeAndVerifyBoardCursor,
+  encodeBoardCursor,
   extractCodexThreadIdFromKey,
   extractExplicitSessionKeyFromStartPost,
   filterBoardEntryForViewer,
   filterPostForViewer,
   filterRunDetailForViewer,
   filterRunStatusForViewer,
+  listBoardRead,
+  listBoardWorkspacesRead,
+  mapBoardWorkspaceRow,
   normalizeMemoryResourceKey,
   normalizeSessionResourceKey,
   parseReturnHolds,
+  projectBoardRun,
+  projectCompactCase,
+  projectEmbeddedCaseRun,
   queryAllCaseRepliesRead,
+  queryBoardArtifactSliceRead,
+  queryBoardCaseDetailRead,
+  queryBoardRunDetailRead,
   refundReturnHold,
   reserveReturnHold,
+  resolveAuthorizedArtifactPath,
+  resolveBoardWorkspaceMatchPaths,
   resolveRunBindingAndEphemeralOnRead,
   restoreReturnHoldOnPreSendFailure,
+  sanitizeEphemeralBoardRun,
   serializeReturnHolds,
+  verifyLinkedWorktreeSync,
 };
 
 export type {
@@ -213,6 +271,9 @@ export type {
   AdvanceRunReservationSpec,
   BlindVisibilityContext,
   BlockedArtifactProjection,
+  BoardCaseDetailResult,
+  BoardCursorPayload,
+  BoardRunDetailResult,
   CaseDetailReadOptions,
   CaseDetailView,
   CaseStatusView,
@@ -222,10 +283,13 @@ export type {
   CompactRunListItem,
   FinalizeStopInput,
   KeysetPage,
+  ListBoardOptions,
+  ListBoardResult,
   ListCasesOptions,
   ListRunsOptions,
   PauseCaseInput,
   PostView,
+  ProjectBoardRunOptions,
   ProjectSummaryView,
   PublishBroadcastInput,
   PublishBroadcastResult,
@@ -256,6 +320,7 @@ export type {
   TransitionIdleCaseToWaitingInput,
   VisibilityViewer,
   WorkspaceView,
+  WorktreeRetentionVerifier,
 };
 
 export interface StoreHandle extends StorePort {
@@ -355,6 +420,33 @@ export interface StoreHandle extends StorePort {
   ): string | null;
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
+  listBoard(options?: ListBoardOptions): ListBoardResult;
+  queryBoardRunDetail(
+    runId: string,
+    options?: {
+      readonly runsDir?: string;
+      readonly viewer?: VisibilityViewer;
+      readonly retentionVerifier?: WorktreeRetentionVerifier;
+    },
+  ): BoardRunDetailResult | null;
+  queryBoardCaseDetail(
+    caseId: string,
+    options?: {
+      readonly afterPostId?: number;
+      readonly limit?: number;
+      readonly viewer?: VisibilityViewer;
+    },
+  ): BoardCaseDetailResult | null;
+  queryBoardArtifactSlice(input: {
+    readonly runId: string;
+    readonly artifactKind: 'report' | 'diff';
+    readonly offset?: number;
+    readonly limit?: number;
+    readonly runsDir?: string;
+    readonly viewer?: VisibilityViewer;
+    readonly readFileBytes?: (filePath: string) => Uint8Array;
+  }): ReturnType<typeof queryBoardArtifactSliceRead>;
+  listBoardWorkspaces(): ReturnType<typeof listBoardWorkspacesRead>;
   listProjects(): readonly ProjectSummaryView[];
   getActivityCounts(): StoreActivityCountsPort;
   close(): void;
@@ -537,6 +629,21 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView> {
       return listCasesRead(db, options);
+    },
+    listBoard(options?: ListBoardOptions): ListBoardResult {
+      return listBoardRead(db, options);
+    },
+    queryBoardRunDetail(runId, options) {
+      return queryBoardRunDetailRead(db, runId, options);
+    },
+    queryBoardCaseDetail(caseId, options) {
+      return queryBoardCaseDetailRead(db, caseId, options);
+    },
+    queryBoardArtifactSlice(input) {
+      return queryBoardArtifactSliceRead(db, input);
+    },
+    listBoardWorkspaces() {
+      return listBoardWorkspacesRead(db);
     },
     listProjects(): readonly ProjectSummaryView[] {
       return listProjectsRead(db);

@@ -23,6 +23,21 @@ export {
 } from './service.ts';
 
 export {
+  buildDefaultOpenCommand,
+  defaultOpenTarget,
+  handleOpenScene,
+  type OpenTargetExecutor,
+  type OpenTargetRequest,
+  type OpenTargetResult,
+} from './scene.ts';
+
+export {
+  handleBoardDetail,
+  handleBoardList,
+  handleOpenBoard,
+} from './board-service.ts';
+
+export {
   finalizeRunDeliveryArtifacts,
   prepareSingleDispatchPromptContext,
   resolveSourceRunFromStore,

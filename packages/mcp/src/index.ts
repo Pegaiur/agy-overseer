@@ -40,8 +40,11 @@ export {
 } from './validation.ts';
 
 export {
+  MAX_NORMAL_RPC_BYTES,
   MAX_WAIT_RPC_BYTES,
+  enforceNormalRpcBudget,
   fitWaitOutputToBudget,
+  measureRpcBytes,
   type WaitBudgetOptions,
 } from './wait-budget.ts';
 
@@ -52,6 +55,30 @@ export {
   type WaitOrchestratorOptions,
   type WaitQueryBackend,
 } from './wait-orchestrator.ts';
+
+export {
+  SubmitWaitCancelledError,
+  hasExplicitWorkspaceInPayload,
+  runSubmitWaitOrchestrator,
+  validateSubmitWaitInput,
+  type SubmitWaitBackend,
+  type SubmitWaitOrchestratorOptions,
+  type ValidatedSubmitWaitInput,
+} from './submit-wait.ts';
+
+export {
+  BOARD_RESOURCE_MIME_TYPE,
+  BOARD_RESOURCE_NAME,
+  MAX_BOARD_HTML_BYTES,
+  ResourceReadInternalError,
+  buildBoardResourcesList,
+  formatOpenBoardSummaryText,
+  readBoardHtmlResource,
+  validateBoardDetailInput,
+  validateBoardListInput,
+  validateOpenBoardInput,
+  validateOpenSceneInput,
+} from './board-mcp.ts';
 
 export {
   PEER_MCP_HTTP_TIMEOUT_MS,

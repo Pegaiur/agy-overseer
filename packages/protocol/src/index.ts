@@ -28,13 +28,28 @@ export {
 } from './errors.ts';
 
 export {
+  BOARD_EXIT_CLASS_META,
+  SUGGESTED_ACTION_LABELS,
   isEphemeralRun,
+  type BoardArtifactSlice,
+  type BoardBlockingBlindProjection,
+  type BoardCaseExitClass,
+  type BoardCaseExitProjection,
+  type BoardCompactCaseProjection,
   type BoardExitClass,
+  type BoardExitClassMeta,
+  type BoardRunProjection,
   type BoardRunStatus,
   type BoardRunSummary,
+  type BoardSceneResult,
   type BoardSnapshot,
+  type BoardSuggestedAction,
+  type BoardWorkspaceProjection,
   type EphemeralRunLike,
   type EphemeralTriState,
+  type WorktreeRetentionGroup,
+  type WorktreeRetentionItem,
+  type WorktreeRetentionState,
 } from './ui.ts';
 
 export {
@@ -257,11 +272,13 @@ export {
   assertValidWaitId,
   parseWaitId,
   type ParsedWaitId,
+  type SubmitWaitReceipt,
   type WaitAlias,
   type WaitCompactExit,
   type WaitCounts,
   type WaitItem,
   type WaitMode,
+  type WaitNextContinuation,
   type WaitOutput,
   type WaitState,
   type WaitTarget,

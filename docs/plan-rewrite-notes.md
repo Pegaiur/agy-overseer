@@ -69,11 +69,17 @@
   - `@ovsr/store` 落地 `session-keys.ts`（`codex-thread:<id>` 裸键等价、跨案及同案异成员保护、历史持久 `single` 误标归一化）与 `queries-legacy-helpers.ts`（读边界样本 A/B/D 归一化），`packages/protocol/src/legacy-compat.ts` 严控 77 行（`<= 80` 行）；
   - 随波补全活体 Spec `docs/specs/drivers.md`（163 行，清偿 Wave 2/3 全部待偿债务），并清偿 `docs/specs/case-protocol.md` 中 Codex `reconcile` 债务，勾选 `docs/plan-rewrite.md` Wave 4 全 4 项 `[x]`；
   - 补齐 4 类合成历史样本与事故接缝回归测试（`gate4-{session-reuse,workers-ephemeral,legacy-compat,rework-regressions,r2-regressions,r3-regressions}.test.ts`）；R3 终审 10 项精确缺陷（含旧持久 `single` 跨案线程防抢占、`implement` 期 `ask_return`/`handover` 续聊、样本 C `case.start` 缺 `ephemeralTriState` 幂等重放、`service-case-multi` 统一 `config > top` 优先级、顺序 `salon` 非首轮 `member.threadId` 与同案多席抢线程拦截、强制隔离 Hermes 不回写 `sessionKey` 与 Codex 裸键规范化、样本 B 仅内嵌 `gather.payload.replies` 返工保留、`workers.ts` 单 fd 消除 stat/readFile TOCTOU、Hermes 单发 `memoryScope` 冻结快照一致、`list(full)` 投影 `threadId` 与 `drivers.md` 锚点对齐）全部由协调者就地合修并实证通过。
+- **Wave 5 · Batch W5A 落地与 R3 双盲审收口（Desktop 增配 5 工具、双游标分页、盲审+临时线程双重遮罩与 `submit_wait` Step 4 保底回执）**：
+  - `@ovsr/protocol` 补齐 `ui.ts` 看板投影/4 类出点/6 中文建议动作常量、`tools.ts` 全 10 工具完整 Schema（含 `overseer_submit_wait` 6 分支封闭 `oneOf`、`overseer_open_board` 双入口 `_meta`）；
+  - `@ovsr/store` 落地 `board-projection.ts`/`board-cursor.ts`/`board-queries.ts`/`board-artifact.ts`（双游标独立分页与 `filterHash`、盲审+临时线程先盲审再清洗再展开双重遮罩、UTF-8 起点+终点码点对齐切片、页级批量可见性防 N+1、保守旧 `review_completed` 统一覆盖 `waiting`/`closed`）；
+  - `@ovsr/sidecar` 落地 `board-service.ts`/`scene.ts`（`open_board`/`board_list`/`board_detail`/`open_scene`，Windows 零 `cmd.exe`、worktree 即时 `retention` 复核、`direct` 绝不误读共享 `worktreeCwd`）；
+  - `@ovsr/mcp` 贯通全部 10 个规范工具、`resources/list` + `resources/read`（零 Sidecar 拉起与 10 MiB/空白/未知 URI 门禁）、`submit-wait.ts`（单调时钟 640s 硬截止、写前取消/预算复检、写后取消隔离、旧段 `superseded` 防串台、512 KiB 4 步裁剪与 Step 4 三级保底回执）、`roots.ts` 跨代重拉与 `stdio-transport.ts`；同步更新 `plugin/mcp_config.json`（`timeoutSeconds: 660`、`overseer_wait`/`overseer_submit_wait` 均 `background: "always"`）；
+  - R3 终审 4 项精确缺陷由协调者就地合修并补齐 `tests/integration/w5a-r3-regressions.test.ts`（多成员 `case.start`/`submit_wait` 封闭校验零 IPC、`inFlightAbortControllers` 保留 JSON-RPC ID 原始类型杜绝数字 `1` 与字符串 `"1"` 取消串台、`closed` 旧案同步保守投影 `review_completed`、`board-cursor.ts` 消除无界 `cases` 全表预扫改按索引与有界 `workspaces ORDER BY id ASC` 不动点收敛），6 项离线验证全绿（`test:all` `219/219 PASS`）。
 
 ## 债务记录（文件#符号 + 偿还条件）
 
-- `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；W1B 实测静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`（`run-mcp.mjs` `97.1 KiB` / `99,439 B`、`run-sidecar.mjs` `203.6 KiB` / `208,462 B`、`dist/board.html` `429.3 KiB` / `439,631 B`），按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
-- `packages/mcp/src/entry.ts#createMcpServer`：Wave 1–3 已贯通 5 无头核心工具（`overseer_dispatch`/`overseer_case`/`overseer_query`/`overseer_stop`/`overseer_wait`）全量 4 模板 / 5 动作 / 10 视图与 `--mode=peer`；其余 5 个 Desktop 增配工具在 `tools/list` 规范列出并诚实返 `UNSUPPORTED`，待 Wave 5 补齐。**偿还条件**：Wave 5 补齐 10 工具完整 MCP Server 后清偿。
+- `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`，按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
+- `packages/ui/src/index.ts#mountBoard`：Wave 5A 已贯通全部 10 个规范 MCP 工具、资源端点与看板后端投影；纯浏览器零框架 8 模块 UI 与 11 文件单层静态完包组装将于 Wave 5B 补齐并清偿。**偿还条件**：Wave 5B 闭环 Gate 5 后清偿。
 
 ## 意外发现
 
