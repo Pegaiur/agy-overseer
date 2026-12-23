@@ -70,6 +70,29 @@ export function checkVersionSync(repoRoot: string = REPO_ROOT): VersionSyncResul
   if (Object.prototype.hasOwnProperty.call(pluginJson, 'disabled')) {
     throw new Error('plugin/plugin.json 禁止包含 disabled 字段。');
   }
+  const allowedPluginKeys = new Set([
+    'name',
+    'displayName',
+    'description',
+    'version',
+    'author',
+    'homepage',
+    'repository',
+    'suggestedPrompts',
+  ]);
+  const extraPluginKeys = Object.keys(pluginJson).filter((k) => !allowedPluginKeys.has(k));
+  if (extraPluginKeys.length > 0) {
+    throw new Error(`plugin/plugin.json 包含未授权顶层键：${extraPluginKeys.join(', ')}`);
+  }
+  const prompts = pluginJson['suggestedPrompts'];
+  if (
+    !Array.isArray(prompts) ||
+    prompts.length < 1 ||
+    prompts.length > 3 ||
+    prompts.some((p) => typeof p !== 'string' || p.trim().length === 0)
+  ) {
+    throw new Error('plugin/plugin.json suggestedPrompts 必须为 1..3 项非空字符串数组。');
+  }
   const description = pluginJson['description'];
   const expectedPrefix = `v${rootVersion} `;
   if (typeof description !== 'string' || !description.startsWith(expectedPrefix)) {

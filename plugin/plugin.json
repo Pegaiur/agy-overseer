@@ -1,7 +1,14 @@
 {
   "name": "agy-overseer-next",
   "displayName": "AGY Overseer (Next)",
-  "version": "0.1.0",
   "description": "v0.1.0 Multi-agent heterogeneous orchestration plugin for Antigravity Desktop (clean-room next channel).",
-  "mcpConfig": "./mcp_config.json"
+  "version": "0.1.0",
+  "author": "Pegaiur",
+  "homepage": "https://github.com/Pegaiur/agy-overseer#readme",
+  "repository": "https://github.com/Pegaiur/agy-overseer",
+  "suggestedPrompts": [
+    "打开 AGY Overseer 协作看板查看当前运行与待决策任务",
+    "发起一个多席盲审协作（review_loop）审查当前工作区改动",
+    "并行咨询多个异构 Worker 并汇总结论"
+  ]
 }

@@ -3,7 +3,12 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PluginProfile } from '@ovsr/protocol';
-import type { RuntimeMode } from '@ovsr/platform';
+import {
+  STARTUP_GUARD_CODES,
+  assertRuntimeStartupGuards,
+  formatStartupGuardMessage,
+  type RuntimeMode,
+} from '@ovsr/platform';
 import { runSidecarCli } from './entry.ts';
 
 declare const __OVSR_BUILD_PROFILE__: PluginProfile | undefined;
@@ -26,6 +31,10 @@ function resolveDefaultRootDir(): string {
   }
   return path.resolve(selfDir, '..', '..', '..');
 }
+
+void STARTUP_GUARD_CODES.SQLITE_UNAVAILABLE;
+void formatStartupGuardMessage;
+assertRuntimeStartupGuards({ allowWorkerContext: false });
 
 const handle = await runSidecarCli(process.argv.slice(2), {
   profile: resolveDefaultProfile(),

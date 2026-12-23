@@ -12,6 +12,16 @@ import { OVERSEER_VERSION } from './version.ts';
 export { PLUGIN_IDENTITY, OVERSEER_VERSION, isPluginProfile, resolvePluginIdentity };
 export type { PluginIdentity, PluginProfile };
 
+/** 看板 UI 唯一允许调用的 4 个工具名。 */
+export const BOARD_TOOL_NAMES = Object.freeze({
+  list: 'overseer_board_list',
+  detail: 'overseer_board_detail',
+  stop: 'overseer_stop',
+  openScene: 'overseer_open_scene',
+} as const);
+
+export type BoardToolName = (typeof BOARD_TOOL_NAMES)[keyof typeof BOARD_TOOL_NAMES];
+
 export type EphemeralTriState = 'ephemeral' | 'persistent' | 'unspecified';
 
 export interface EphemeralRunLike {
@@ -237,6 +247,70 @@ export interface BoardWorkspaceProjection {
   readonly updatedAt: string;
 }
 
+export interface BoardRunDetailProjection extends BoardRunProjection {
+  readonly projectRoot: string;
+  readonly caseState: 'running' | 'waiting' | 'closed';
+  readonly workspace: BoardWorkspaceProjection | null;
+}
+
+export interface BoardPostProjection {
+  readonly id: number;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly kind: string;
+  readonly fromMember: string | null;
+  readonly toMembers: readonly string[] | null;
+  readonly refPostId: number | null;
+  readonly sourceRunId: string | null;
+  readonly requestId: string | null;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly receipt: Readonly<Record<string, unknown>> | null;
+  readonly createdAt: string;
+  readonly hidden?: boolean;
+  readonly blindPending?: boolean;
+}
+
+export interface BoardEmbeddedCaseRun {
+  readonly id?: string;
+  readonly runId: string;
+  readonly caseId?: string;
+  readonly segment?: number;
+  readonly triggerPostId?: number | null;
+  readonly memberId: string;
+  readonly adapter: string;
+  readonly purpose?: string;
+  readonly access?: string;
+  readonly status: string;
+  readonly reason?: string | null;
+  readonly sendState?: string;
+  readonly activityText?: string | null;
+  readonly isUnresolvedUnknown?: boolean;
+  readonly canStop?: boolean;
+  readonly ephemeral?: boolean;
+  readonly hidden?: boolean;
+  readonly blindPending?: boolean;
+  readonly visibilityReason?: string;
+  readonly createdAt?: string;
+  readonly startedAt?: string | null;
+  readonly updatedAt?: string;
+  readonly endedAt?: string | null;
+  readonly releasedAt?: string | null;
+}
+
+export interface BoardCaseDetailProjection extends BoardCompactCaseProjection {
+  readonly id: string;
+  readonly brief: string;
+  readonly actorSubject: string | null;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly members: readonly Readonly<Record<string, unknown>>[];
+  readonly returnHolds: Readonly<Record<string, number>>;
+  readonly currentV: number;
+  readonly currentQ: number;
+  readonly posts: readonly BoardPostProjection[];
+  readonly runs: readonly BoardEmbeddedCaseRun[];
+  readonly workspaces: readonly BoardWorkspaceProjection[];
+}
+
 export interface BoardSceneResult {
   readonly kind: 'codex_thread' | 'worktree' | 'workspace';
   readonly opened: boolean;
@@ -259,34 +333,23 @@ export interface BoardArtifactSlice {
   readonly reason?: string | null;
 }
 
-// --- 以下保持 Wave 0 最小看板快照向后兼容（Wave 5B 再升级 UI 主体） ---
-
-export type BoardExitClass = 'completed' | 'stopped' | 'failed' | 'unknown';
-
-export type BoardRunStatus =
-  | 'queued'
-  | 'running'
-  | 'completed'
-  | 'stopped'
-  | 'failed'
-  | 'unknown';
-
-export interface BoardRunSummary {
-  readonly runId: string;
-  readonly workerId: string;
-  readonly status: BoardRunStatus;
-  readonly exitClass?: BoardExitClass;
-  readonly ephemeral?: boolean | null;
-  readonly ephemeralTriState?: EphemeralTriState;
-  readonly summary?: string;
-}
-
-export interface BoardSnapshot {
-  readonly profile: PluginProfile;
-  readonly version: string;
-  readonly caseId?: string;
-  readonly title: string;
-  readonly runs: readonly BoardRunSummary[];
-  readonly unresolvedRunIds: readonly string[];
-  readonly generatedAt: string;
+export interface BoardListPayload {
+  readonly instanceId?: string;
+  readonly conversationId?: string | null;
+  readonly asOf?: string;
+  readonly runs?: readonly BoardRunProjection[];
+  readonly cases?: readonly BoardCompactCaseProjection[];
+  readonly nextCursor?: string | null;
+  readonly casesNextCursor?: string | null;
+  readonly workspaces?: readonly BoardWorkspaceProjection[];
+  readonly workers?: readonly Readonly<Record<string, unknown>>[];
+  readonly workerWarnings?: readonly string[];
+  readonly workersStatus?: string;
+  readonly driverPriority?: readonly string[];
+  readonly bootstrapOnly?: boolean;
+  readonly activeCount?: number;
+  readonly activeRunCount?: number;
+  readonly activeCaseCount?: number;
+  readonly waitingCaseCount?: number;
+  readonly blockedBy?: readonly string[];
 }

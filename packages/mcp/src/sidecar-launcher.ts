@@ -125,6 +125,7 @@ export class SidecarLauncher {
     fs.mkdirSync(this.#layout.pluginDataDir, { recursive: true });
     const args = [
       `--profile=${this.#layout.profile}`,
+      `--plugin-root=${this.#layout.rootDir}`,
       `--plugin-data=${this.#layout.pluginDataDir}`,
     ];
     this.#spawnSidecar(this.#sidecarEntryPath, args);

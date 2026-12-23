@@ -19,7 +19,9 @@ import {
   IpcClient,
   createRuntimeLayout,
   hasWorkerRoleEnv,
+  parsePluginCliPaths,
   parseProfileFlag,
+  readCliFlag,
   type RuntimeLayout,
   type RuntimeMode,
   type SidecarRuntimeInfo,
@@ -670,15 +672,6 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
 
 export { attachStdioTransport, type StdioTransportHandle } from './stdio-transport.ts';
 
-function readFlagValue(argv: readonly string[], name: string): string | undefined {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === name && i + 1 < argv.length) return argv[i + 1];
-    if (arg.startsWith(`${name}=`)) return arg.slice(name.length + 1);
-  }
-  return undefined;
-}
-
 export function runMcpCli(
   argv: readonly string[],
   defaults: {
@@ -688,12 +681,12 @@ export function runMcpCli(
   } = {},
 ): StdioTransportHandle {
   const profile = parseProfileFlag(argv, defaults.profile ?? 'next');
-  const cliMode = readFlagValue(argv, '--mode');
+  const cliMode = readCliFlag(argv, '--mode');
   if (cliMode === 'peer') {
-    const parentRunId = readFlagValue(argv, '--parent-run-id');
-    const token = readFlagValue(argv, '--token');
-    const portRaw = readFlagValue(argv, '--port');
-    const instanceId = readFlagValue(argv, '--instance-id');
+    const parentRunId = readCliFlag(argv, '--parent-run-id');
+    const token = readCliFlag(argv, '--token');
+    const portRaw = readCliFlag(argv, '--port');
+    const instanceId = readCliFlag(argv, '--instance-id');
     const port = portRaw !== undefined ? Number(portRaw) : NaN;
     if (!parentRunId || !token || !instanceId || !Number.isInteger(port) || port < 1 || port > 65535) {
       throw new ContractError(
@@ -710,13 +703,13 @@ export function runMcpCli(
     });
     return attachStdioTransport(peerServer);
   }
-  const pluginDataDir = readFlagValue(argv, '--plugin-data');
-  const sidecarEntryPath = readFlagValue(argv, '--sidecar-entry');
+  const { pluginRoot, pluginData } = parsePluginCliPaths(argv);
+  const sidecarEntryPath = readCliFlag(argv, '--sidecar-entry');
   const server = createMcpServer({
     profile,
     mode: defaults.mode,
-    rootDir: defaults.rootDir,
-    pluginDataDir,
+    rootDir: pluginRoot ?? defaults.rootDir,
+    pluginDataDir: pluginData,
     sidecarEntryPath,
   });
   return attachStdioTransport(server);

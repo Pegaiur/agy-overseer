@@ -2,7 +2,11 @@
   "mcpServers": {
     "overseer-next": {
       "command": "node",
-      "args": ["./runtime/run-mcp.mjs", "--profile=next"],
+      "args": [
+        "${PLUGIN_ROOT}/runtime/run-mcp.mjs",
+        "--plugin-root=${PLUGIN_ROOT}",
+        "--plugin-data=${PLUGIN_DATA}"
+      ],
       "timeoutSeconds": 660,
       "tools": {
         "overseer_wait": {

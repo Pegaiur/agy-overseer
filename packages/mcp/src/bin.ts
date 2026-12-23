@@ -3,7 +3,12 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PluginProfile } from '@ovsr/protocol';
-import type { RuntimeMode } from '@ovsr/platform';
+import {
+  STARTUP_GUARD_CODES,
+  assertRuntimeStartupGuards,
+  formatStartupGuardMessage,
+  type RuntimeMode,
+} from '@ovsr/platform';
 import { runMcpCli } from './entry.ts';
 
 declare const __OVSR_BUILD_PROFILE__: PluginProfile | undefined;
@@ -26,6 +31,11 @@ function resolveDefaultRootDir(): string {
   }
   return path.resolve(selfDir, '..', '..', '..');
 }
+
+// 保留规范启动守卫诊断表并校验平台与 Node 基线（Worker 防递归由主工具层返回 -32001，--mode=peer 合法运行于 Worker 上下文）
+void STARTUP_GUARD_CODES.SQLITE_UNAVAILABLE;
+void formatStartupGuardMessage;
+assertRuntimeStartupGuards({ allowWorkerContext: true });
 
 const transport = runMcpCli(process.argv.slice(2), {
   profile: resolveDefaultProfile(),

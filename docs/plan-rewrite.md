@@ -238,10 +238,10 @@ flowchart TD
 - **止损 Gate 4**：任一三态退化、历史样本回归失败或 `legacy-compat.ts` 超 80 行，不得进入 Wave 5。
 
 #### Wave 5 — 切片 #5 纯浏览器看板 UI、Desktop 增配与 11 文件完包
-- [ ] 在 `@ovsr/ui` 实现零框架 DOM 看板（含 `board.css`，直连 `@ovsr/protocol/ui`，禁 `innerHTML`、禁 `node:*`、禁主持工具名）
-- [ ] 补齐 Desktop 增配的其余 5 个 MCP 工具（合共 10 工具）、双游标分页、512 KiB 4 步裁剪与 13 字段错误透传
-- [ ] 完成 11 文件纯静态单层插件包组装
-- [ ] 随波补全 `docs/specs/runtime-packaging.md` 与 `docs/specs/case-protocol.md`
+- [x] 在 `@ovsr/ui` 实现零框架 DOM 看板（含 `board.css`，直连 `@ovsr/protocol/ui`，禁 `innerHTML`、禁 `node:*`、禁主持工具名）
+- [x] 补齐 Desktop 增配的其余 5 个 MCP 工具（合共 10 工具）、双游标分页、512 KiB 4 步裁剪与 13 字段错误透传
+- [x] 完成 11 文件纯静态单层插件包组装
+- [x] 随波补全 `docs/specs/runtime-packaging.md` 与 `docs/specs/case-protocol.md`
 - **验收与必打穿接缝**：`pnpm typecheck && pnpm test:portable && pnpm build && pnpm test:all`；必打穿 `packages/ui` 独立 `tsc` 零 `@types/node`、`dist/board.html` `< 10 MiB` / 零 `innerHTML` / 零主持工具名、真实 Service → 看板投影 / 盲审隐藏 / 4 类 `data-exit-class` 与 `unresolvedRunIds`、`wait` 旧段 `superseded` 不串台与 13 字段错误透传。
 - **止损 Gate 5**：任一浏览器隔离、盲审投影或 11 文件完包校验未过，不得进入 Wave 6。
 

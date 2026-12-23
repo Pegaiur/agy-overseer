@@ -13,6 +13,9 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const MAX_FILE_LINES = 800;
 
+const FORBIDDEN_DOM_HTML_APIS = ['innerHTML', 'outerHTML', 'insertAdjacentHTML'] as const;
+const UI_ENTRY_FILES = new Set(['packages/ui/src/index.ts', 'packages/ui/src/boot.ts']);
+
 const EXPECTED_PACKAGES = [
   'drivers',
   'mcp',
@@ -97,19 +100,30 @@ function collectTsFiles(dirPath: string): string[] {
 function inspectFileAst(filePath: string, content: string): {
   readonly specifiers: readonly ExtractedSpecifier[];
   readonly nonLiteralModuleLoads: readonly string[];
-  readonly hasInnerHtml: boolean;
+  readonly forbiddenDomHtmlApis: readonly string[];
   readonly foundHostToolTokens: readonly string[];
+  readonly hasSetInterval: boolean;
+  readonly hasMountRootLookup: boolean;
 } {
   const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS);
   const specifiers: ExtractedSpecifier[] = [];
   const nonLiteralModuleLoads: string[] = [];
-  let hasInnerHtml = false;
+  const forbiddenDomHtmlSet = new Set<string>();
   const hostToolSet = new Set<string>();
+  let hasSetInterval = false;
+  let hasMountRootLookup = false;
 
   const checkHostTools = (text: string): void => {
     for (const toolName of HOST_ONLY_TOOL_NAMES) {
       if (text.includes(toolName)) {
         hostToolSet.add(toolName);
+      }
+    }
+  };
+  const checkForbiddenHtmlApi = (text: string): void => {
+    for (const api of FORBIDDEN_DOM_HTML_APIS) {
+      if (text.includes(api)) {
+        forbiddenDomHtmlSet.add(api);
       }
     }
   };
@@ -154,17 +168,36 @@ function inspectFileAst(filePath: string, content: string): {
       } else if (firstArg && ts.isStringLiteralLike(firstArg) && firstArg.text === 'node:sqlite') {
         specifiers.push({ specifier: firstArg.text, kind: 'require' });
       }
-    } else if (ts.isPropertyAccessExpression(node) && node.name.text === 'innerHTML') {
-      hasInnerHtml = true;
+      if (
+        (ts.isIdentifier(expr) && expr.text === 'setInterval') ||
+        (ts.isPropertyAccessExpression(expr) && expr.name.text === 'setInterval')
+      ) {
+        hasSetInterval = true;
+      }
+      if (
+        ts.isPropertyAccessExpression(expr) &&
+        (expr.name.text === 'getElementById' || expr.name.text === 'querySelector') &&
+        firstArg &&
+        ts.isStringLiteralLike(firstArg) &&
+        firstArg.text.includes('overseer-root')
+      ) {
+        hasMountRootLookup = true;
+      }
+    } else if (ts.isPropertyAccessExpression(node)) {
+      if ((FORBIDDEN_DOM_HTML_APIS as readonly string[]).includes(node.name.text)) {
+        forbiddenDomHtmlSet.add(node.name.text);
+      }
     } else if (
       ts.isElementAccessExpression(node) &&
       node.argumentExpression &&
       ts.isStringLiteralLike(node.argumentExpression) &&
-      node.argumentExpression.text === 'innerHTML'
+      (FORBIDDEN_DOM_HTML_APIS as readonly string[]).includes(node.argumentExpression.text)
     ) {
-      hasInnerHtml = true;
+      forbiddenDomHtmlSet.add(node.argumentExpression.text);
     } else if (ts.isIdentifier(node)) {
-      if (node.text === 'innerHTML') hasInnerHtml = true;
+      if ((FORBIDDEN_DOM_HTML_APIS as readonly string[]).includes(node.text)) {
+        forbiddenDomHtmlSet.add(node.text);
+      }
       checkHostTools(node.text);
     } else if (
       ts.isStringLiteralLike(node) ||
@@ -172,7 +205,7 @@ function inspectFileAst(filePath: string, content: string): {
       ts.isTemplateMiddle(node) ||
       ts.isTemplateTail(node)
     ) {
-      if (node.text.includes('innerHTML')) hasInnerHtml = true;
+      checkForbiddenHtmlApi(node.text);
       checkHostTools(node.text);
     }
 
@@ -183,8 +216,10 @@ function inspectFileAst(filePath: string, content: string): {
   return {
     specifiers,
     nonLiteralModuleLoads,
-    hasInnerHtml,
+    forbiddenDomHtmlApis: [...forbiddenDomHtmlSet],
     foundHostToolTokens: [...hostToolSet],
+    hasSetInterval,
+    hasMountRootLookup,
   };
 }
 
@@ -323,11 +358,11 @@ function validatePackageSource(
   }
 
   if (pkgDir === 'ui') {
-    if (ast.hasInnerHtml) {
+    for (const api of ast.forbiddenDomHtmlApis) {
       violations.push({
         file: relFile,
         rule: 'ui-no-inner-html',
-        detail: '@ovsr/ui 严禁使用 innerHTML。',
+        detail: `@ovsr/ui 严禁使用危险 DOM HTML API：${api}。`,
       });
     }
     for (const token of ast.foundHostToolTokens) {
@@ -337,8 +372,69 @@ function validatePackageSource(
         detail: `@ovsr/ui 严禁包含主持工具令牌：${token}`,
       });
     }
+    if (!UI_ENTRY_FILES.has(relFile)) {
+      if (ast.hasSetInterval) {
+        violations.push({
+          file: relFile,
+          rule: 'ui-non-entry-no-interval',
+          detail: '非 index.ts/boot.ts 的 UI 模块严禁创建 setInterval 定时器。',
+        });
+      }
+      if (ast.hasMountRootLookup) {
+        violations.push({
+          file: relFile,
+          rule: 'ui-non-entry-no-root-lookup',
+          detail: '非 index.ts/boot.ts 的 UI 模块严禁自行查找挂载根 #overseer-root。',
+        });
+      }
+    }
   }
 
+  return violations;
+}
+
+/** 校验 @ovsr/ui 内部模块依赖严格无环（DFS 有向环检测）。 */
+function validateUiAcyclic(uiFiles: ReadonlyMap<string, string>): SourceViolation[] {
+  const graph = new Map<string, string[]>();
+  for (const [relFile, content] of uiFiles.entries()) {
+    const ast = inspectFileAst(relFile, content);
+    const deps: string[] = [];
+    for (const item of ast.specifiers) {
+      if (!item.specifier.startsWith('./') && !item.specifier.startsWith('../')) continue;
+      const target = resolveRelativePosix(relFile, item.specifier);
+      if (uiFiles.has(target)) deps.push(target);
+    }
+    graph.set(relFile, deps);
+  }
+
+  const state = new Map<string, 'visiting' | 'visited'>();
+  const stack: string[] = [];
+  const violations: SourceViolation[] = [];
+
+  const dfs = (node: string): void => {
+    state.set(node, 'visiting');
+    stack.push(node);
+    for (const next of graph.get(node) ?? []) {
+      const nextState = state.get(next);
+      if (nextState === 'visiting') {
+        const startIdx = stack.indexOf(next);
+        const cycle = [...stack.slice(startIdx), next].join(' -> ');
+        violations.push({
+          file: node,
+          rule: 'ui-internal-cycle',
+          detail: `@ovsr/ui 存在内部循环依赖：${cycle}`,
+        });
+      } else if (!nextState) {
+        dfs(next);
+      }
+    }
+    stack.pop();
+    state.set(node, 'visited');
+  };
+
+  for (const node of [...graph.keys()].sort()) {
+    if (!state.has(node)) dfs(node);
+  }
   return violations;
 }
 
@@ -438,6 +534,7 @@ test('精确 7 个扁平私有 workspace 包与 package.json 单向 DAG 声明�
 test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportTypeNode 校验、相对 .ts 后缀与 <=800 行硬上限', () => {
   const violations: SourceViolation[] = [];
   const protocolFiles = new Map<string, string>();
+  const uiFiles = new Map<string, string>();
 
   for (const pkgDir of EXPECTED_PACKAGES) {
     const srcDir = path.join(REPO_ROOT, 'packages', pkgDir, 'src');
@@ -446,12 +543,27 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
       const content = fs.readFileSync(filePath, 'utf8');
       if (pkgDir === 'protocol') {
         protocolFiles.set(relFile, content);
+      } else if (pkgDir === 'ui') {
+        uiFiles.set(relFile, content);
       }
       violations.push(...validatePackageSource(pkgDir, relFile, content));
     }
   }
 
   violations.push(...validateProtocolUiClosure(protocolFiles));
+  violations.push(...validateUiAcyclic(uiFiles));
+
+  // 校验 board.css 必留选择器与禁用 .ov-salon-
+  const boardCss = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'ui', 'src', 'board.css'), 'utf8');
+  assert.equal(boardCss.includes('.ov-salon-'), false, 'board.css 严禁包含 .ov-salon-');
+  for (const requiredSelector of [
+    '.ov-case-waiting',
+    '.ov-case-occupancy',
+    '.ov-case-post-list',
+    'max-width: 460px',
+  ]) {
+    assert.ok(boardCss.includes(requiredSelector), `board.css 缺少必需样式：${requiredSelector}`);
+  }
 
   for (const extraDir of ['scripts', 'tests']) {
     for (const filePath of collectTsFiles(path.join(REPO_ROOT, extraDir))) {
@@ -601,23 +713,35 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
     ).some((v) => v.rule === 'non-literal-module-load'),
   );
 
-  // 6. ui 禁用 node:*、innerHTML 与主持工具名
+  // 6. ui 禁用 node:*、innerHTML/outerHTML/insertAdjacentHTML、主持工具名、非入口 setInterval/挂载根与内部环
   const uiViolations = validatePackageSource(
     'ui',
     'packages/ui/src/fake-ui.ts',
     [
       "import fs from 'node:fs';",
       "import { CANONICAL_TOOL_NAMES } from '@ovsr/protocol/tools';",
-      "export function bad(el: { innerHTML: string }) {",
+      "export function bad(el: { innerHTML: string; outerHTML: string; insertAdjacentHTML: (p: string, s: string) => void }) {",
       "  el.innerHTML = 'overseer_dispatch';",
+      "  el.outerHTML = 'x';",
+      "  el.insertAdjacentHTML('beforeend', 'y');",
+      "  setInterval(() => {}, 1000);",
+      "  document.getElementById('overseer-root');",
       '  void fs; void CANONICAL_TOOL_NAMES;',
       '}',
     ].join('\n'),
   );
   assert.ok(uiViolations.some((v) => v.rule === 'no-node-builtin'));
   assert.ok(uiViolations.some((v) => v.rule === 'ui-protocol-subpath-only'));
-  assert.ok(uiViolations.some((v) => v.rule === 'ui-no-inner-html'));
+  assert.equal(uiViolations.filter((v) => v.rule === 'ui-no-inner-html').length, 3);
   assert.ok(uiViolations.some((v) => v.rule === 'ui-no-host-tools'));
+  assert.ok(uiViolations.some((v) => v.rule === 'ui-non-entry-no-interval'));
+  assert.ok(uiViolations.some((v) => v.rule === 'ui-non-entry-no-root-lookup'));
+
+  const cyclicUi = new Map<string, string>([
+    ['packages/ui/src/a.ts', "import { b } from './b.ts'; export const a = b;\n"],
+    ['packages/ui/src/b.ts', "import { a } from './a.ts'; export const b = a;\n"],
+  ]);
+  assert.ok(validateUiAcyclic(cyclicUi).some((v) => v.rule === 'ui-internal-cycle'));
 
   // 7. 相对导入缺失 .ts 后缀与超 800 行
   assert.ok(

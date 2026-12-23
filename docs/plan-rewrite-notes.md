@@ -75,11 +75,16 @@
   - `@ovsr/sidecar` 落地 `board-service.ts`/`scene.ts`（`open_board`/`board_list`/`board_detail`/`open_scene`，Windows 零 `cmd.exe`、worktree 即时 `retention` 复核、`direct` 绝不误读共享 `worktreeCwd`）；
   - `@ovsr/mcp` 贯通全部 10 个规范工具、`resources/list` + `resources/read`（零 Sidecar 拉起与 10 MiB/空白/未知 URI 门禁）、`submit-wait.ts`（单调时钟 640s 硬截止、写前取消/预算复检、写后取消隔离、旧段 `superseded` 防串台、512 KiB 4 步裁剪与 Step 4 三级保底回执）、`roots.ts` 跨代重拉与 `stdio-transport.ts`；同步更新 `plugin/mcp_config.json`（`timeoutSeconds: 660`、`overseer_wait`/`overseer_submit_wait` 均 `background: "always"`）；
   - R3 终审 4 项精确缺陷由协调者就地合修并补齐 `tests/integration/w5a-r3-regressions.test.ts`（多成员 `case.start`/`submit_wait` 封闭校验零 IPC、`inFlightAbortControllers` 保留 JSON-RPC ID 原始类型杜绝数字 `1` 与字符串 `"1"` 取消串台、`closed` 旧案同步保守投影 `review_completed`、`board-cursor.ts` 消除无界 `cases` 全表预扫改按索引与有界 `workspaces ORDER BY id ASC` 不动点收敛），6 项离线验证全绿（`test:all` `219/219 PASS`）。
+- **Wave 5 · Batch W5B（Gate 5 闭环）落地与 R3 双盲审收口（纯浏览器零框架 8+1 模块化 UI、11 文件纯静态单层插件包与活体 Spec 更新）**：
+  - `@ovsr/ui` 按职责拆分为严格无环的 8 核心模块（`index`/`state-store`/`controller`/`shell`/`run-card`/`case-card`/`primitives`/`markdown`）+ 唯一浏览器自动挂载入口 `boot.ts` + 完整 `board.css`（全文件 `<= 800` 行、`packages/ui/tsconfig.json` 保持 `types: []` 零 `@types/node`、零 `innerHTML`/`outerHTML`/`insertAdjacentHTML`、零 `node:*`、零 5 主持工具令牌、仅调 4 看板工具）；
+  - 落地 11 文件纯静态单层插件包唯一白名单 `scripts/bundle-manifest.ts`、仓根实测第三方声明 `NOTICE`、规范化 `plugin/plugin.json`（精确 8 规范键无 `disabled`）与 `plugin/mcp_config.json`、`packages/platform/src/startup-guard.ts`（`--plugin-root=`/`--plugin-data=` 与 4 启动守卫标识）及 `scripts/build.ts` / `scripts/build-guards.ts`（同卷暂存零符号链接原子装配、`esbuild` IIFE `board.html` `vm.Script` 语法与 `< 10 MiB` 门禁、`run-mcp.mjs`/`run-sidecar.mjs` `< 16 MiB` 与三驱动 `metafile` 校验）；
+  - 更新活体 Spec `docs/specs/runtime-packaging.md`（158 行）与 `docs/specs/case-protocol.md`（151 行），勾选 `docs/plan-rewrite.md` Wave 5 全 4 项 `[x]`，并补齐 `tests/unit/ui/*`、`tests/integration/gate5-board-ui-and-projection.test.ts`、`tests/system/gate5-bundle-11files.test.ts` 与架构无环/CSS/HTML 守卫；
+  - R3 终审 4 项精确阻塞缺陷 + 1 项提示保留由协调者就地合修并补齐 `tests/unit/ui/board-r3-regressions.test.ts`（`computeBlindHiddenSets` 沿 `refPostId`/`triggerPostId`/`sourceRunId`/`parentRunId` 传递闭环屏蔽缺 `hidden` 标记子答卷、`loadRunDetail`/`loadCaseDetail` 绑定 `filterGeneration` 并在筛选切换后裁剪脱离结果集的选中项及自动重拉版本升级的留存 Case 详情、Case 详情续页 `TOO_LARGE` 自适应缩页直至 1 且未确认达末页记 `incompleteCaseDetailIds` 拒绝将旧提问标为最新、静默 3s 轮询礼让同代在途列表刷新杜绝慢响应饥饿、`STALE_CONTROL` 刷新后保留错误横幅提示），6 项离线验证全绿（`test:all` `242/242 PASS`）。
 
 ## 债务记录（文件#符号 + 偿还条件）
 
 - `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`，按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
-- `packages/ui/src/index.ts#mountBoard`：Wave 5A 已贯通全部 10 个规范 MCP 工具、资源端点与看板后端投影；纯浏览器零框架 8 模块 UI 与 11 文件单层静态完包组装将于 Wave 5B 补齐并清偿。**偿还条件**：Wave 5B 闭环 Gate 5 后清偿。
+- `scripts/build.ts#assembleRelease`：Wave 5B 已闭环 11 文件单层静态包原子装配与双 profile 仓外验包；发布归档 ZIP + `.sha256`、`verifyReleaseArchive` 与隔离实机联调将于 Wave 6 补齐并清偿。**偿还条件**：Wave 6 闭环 Gate 6 预检后清偿。
 
 ## 意外发现
 

@@ -1,55 +1,50 @@
-# runtime-packaging — 运行时布局、7 包隔离与纯静态打包契约
+# runtime-packaging — 运行时布局、7 包隔离与 11 文件纯静态打包契约
 
-> 覆盖域：`PLUGIN_IDENTITY` 双 profile 物理隔离、精确 7 包扁平单向 DAG、TS 配置三分层、`RuntimeLayout`、双入口零自启、零正则 Hack 静态构建（`metafile` + 单次 AST 断言）与仓根静态 `plugin/` 发行基线。
+> 覆盖域：`PLUGIN_IDENTITY` 双 profile 物理隔离、精确 7 包扁平单向 DAG、TS 配置三分层、`RuntimeLayout`、双入口零自启、`@ovsr/ui` 8 模块无环浏览器隔离、11 文件纯静态单层插件包原子装配与 `metafile` / AST / `vm.Script` 门禁。
 
 ## 边界红线
 
 1. **并行零干扰红线**：
    - `next` profile 物理独立于现役 `agy-overseer` 插件，固定使用 `agy-overseer-next` 插件名、`overseer-next` MCP Server 标识、`ui://agy-overseer-next/board.html` 资源 URI 与 `%TEMP%\agy-overseer-next-worktrees` 工作树目录。
    - `packages/platform/src/layout.ts#assertIsolatedNextDataDir` 在 `profile === 'next'` 时强校验 `PLUGIN_DATA` 绝不指向现役 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`、现役数据目录或 `~/.codex`，命中即以 `ContractError(INVALID_ARGUMENT)` Fail-Closed 阻断。
-2. **精确 7 包扁平单向 DAG**：
+2. **精确 7 包扁平单向 DAG 与纯浏览器 UI 硬隔离**：
    - `packages/` 仅允许 `protocol`、`platform`、`store`、`drivers`、`sidecar`、`mcp`、`ui` 7 个扁平子包，禁止嵌套子包目录；全部声明 `private: true`、`type: "module"`、`workspace:*` 互连且 `exports` 直指 `./src/*.ts`。
-   - `@ovsr/protocol` 严禁 `node:*`、DOM 或任何第三方依赖；`@ovsr/protocol/ui` 为浏览器安全只读白名单，严禁引用工具表或包含主持编排工具名。
+   - `@ovsr/protocol` 严禁 `node:*`、DOM 或任何第三方依赖；`@ovsr/protocol/ui` 可达闭包零 `tools.ts`、零主持工具名。
    - `@ovsr/platform` 仅依赖 `@ovsr/protocol` 与 `node:*`，严禁反向依赖 `store`/`drivers`/`sidecar`；驱动探活须经外部 `DoctorProbe` 注入。
-   - `@ovsr/store` 仅依赖 `@ovsr/protocol`、`@ovsr/platform` 与 `node:*`（其中 `node:sqlite` 严禁顶层静态导入或同步 `require`/`createRequire`，仅允许动态 `await import('node:sqlite')`）。
-   - `@ovsr/mcp` 仅依赖 `protocol`（含 `./tools`）、`platform`（含 `./ipc`）与 `node:*`，物理封死 `store`/`drivers`/`sidecar`/`ui`，严禁任何形式（静态/动态/字符串）引用 `node:sqlite`。
-   - `@ovsr/ui` 仅消费 `@ovsr/protocol/ui`、`@modelcontextprotocol/ext-apps` 与 `zod`；严禁导入 `@ovsr/protocol` 主入口或 `./tools`，严禁 `node:*`、`innerHTML` 与 5 个主持工具令牌。
-3. **双入口零自启与零正则 Hack**：
-   - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯库挂载（`src/index.ts#mountBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离。
-   - 导入 `entry.ts` 或 `index.ts` 严禁产生端口监听、锁文件、落盘或子进程副作用；`scripts/build.ts` 直打 `bin.ts`/`boot.ts`，严禁引入正则剥离自启逻辑的打包插件。
-4. **服务端运行期零 `node_modules`**：
-   - `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs` 必须在仓外无 `node_modules` 目录由 Node.js `>=22.13.0` 直接启动，外部导入仅限 `node:*`。
-   - `dist/board.html` 单文件内联全部前端样式与脚本，字节体积严格 `< 10 MiB`。
+   - `@ovsr/store` 仅依赖 `@ovsr/protocol`、`@ovsr/platform` 与 `node:*`（`node:sqlite` 严禁顶层静态导入或同步 `require`/`createRequire`，仅允许动态 `await import('node:sqlite')`）。
+   - `@ovsr/mcp` 仅依赖 `protocol`（含 `./tools`）、`platform`（含 `./ipc`）与 `node:*`，物理封死 `store`/`drivers`/`sidecar`/`ui`，严禁任何形式引用 `node:sqlite`。
+   - `@ovsr/ui` 仅依赖 `@ovsr/protocol/ui`、`@modelcontextprotocol/ext-apps`（含 `/app-with-deps`）与 `zod`，`packages/ui/tsconfig.json` 保持 `types: []` 零 `@types/node`。
+   - `@ovsr/ui` 内部 8 核心模块（`index`/`state-store`/`controller`/`shell`/`run-card`/`case-card`/`primitives`/`markdown`）+ `boot` 依赖严格无环，严禁 `node:*`、`innerHTML`/`outerHTML`/`insertAdjacentHTML` 与 5 个主持工具令牌；非 `index.ts`/`boot.ts` 严禁创建 `setInterval` 或查找 `#overseer-root`；`board.css` 保留 `.ov-case-waiting`/`.ov-case-occupancy`/`.ov-case-post-list` 与 460px 容器查询，严禁 `.ov-salon-`。
+3. **双入口零自启与零正则 Hack 静态包装配**：
+   - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯库挂载（`src/index.ts#mountBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离，导入纯库入口严格零副作用。
+   - `scripts/build.ts` 入口首步执行 `checkVersionSync`，直打 `bin.ts`/`boot.ts`；在同卷暂存目录原子装配精确 11 文件单层静态包（零符号链接、零禁用路径、核验白名单精确相等后再 `renameSync` 切换，失败自动恢复旧目录）。
+4. **运行期零 `node_modules`、体积与诊断守卫**：
+   - `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs` 均 `0 < bytes < 16 MiB`，外部仅 `node:*`，在仓外无 `node_modules` 目录由 Node.js `>=22.13.0` 直启；双入口支持 `--plugin-root=` 与 `--plugin-data=`，必含 `PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE` 启动诊断标识，严禁 `repo-root.json`/`DEV_LOCATOR_MISSING`。
+   - `dist/board.html` 使用 `esbuild` 浏览器 IIFE 内联单 `<style>` 与单 `<script>`，体积 `< 10 MiB`、前 1024 B 声明 UTF-8、含 `#overseer-root`（保留 `data-profile`/`data-resource-uri`）与 `overseer_board_list`、禁 `<!--` 与裸闭合标签、通过 `node:vm` `Script` 语法检验。
 5. **代码擦除、单文件上限与测试卫生**：
-   - 启用 `strict`、`noEmit`、`erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`、`preserveSymlinks: false`；相对导入必须显式带 `.ts` 后缀。
-   - 生产源码与测试源码单文件硬上限 `≤ 800` 行；`tests/unit/` 禁 `node:child_process` 与构建脚本；`tests/support/` 禁反引测试；生产源码禁引 `tests/`；所有离线测试命令严禁命中 `tests/live/`。
-6. **本地 IPC 防串台、OS 内核级单飞互斥与写投递红线**：
-   - Sidecar HTTP 仅绑定 `127.0.0.1`，单飞互斥由按 `pluginDataDir` 派生的 OS 内核排他端点（Windows Named Pipe / Linux Abstract Socket）保障，崩溃由内核自动回收且竞争者严禁按共享路径删除磁盘锁文件，彻底消除失效锁回收 TOCTOU 双启动竞态。
-   - 遇 `ipcMajor !== 4` 一律 Fail-Closed 报 `SIDECAR_PROTOCOL`（严禁静默覆盖磁盘既有运行态）；`instanceId` 或 `profile`（`next` vs `release`）不匹配由服务端 HTTP `409` 与客户端/启动器全链路拒收（`INSTANCE_MISMATCH`）。
-   - 写请求发出后遭遇断线（含 keep-alive 复用 socket 断连）或超时，一律报 `WRITE_UNCERTAIN`（`retryable: false`），严禁自动重投。
+   - 启用 `strict`/`noEmit`/`erasableSyntaxOnly`/`verbatimModuleSyntax`/`allowImportingTsExtensions`/`preserveSymlinks: false`，相对导入必带 `.ts`；生产与测试单文件硬上限 `≤ 800` 行；`tests/unit/` 禁 `node:child_process` 与构建脚本；离线测试命令强排 `tests/live/`。
+6. **本地 IPC 单飞互斥与写投递红线**：
+   - Sidecar HTTP 仅绑 `127.0.0.1`，OS 内核排他端点保障单飞零双启动；`ipcMajor !== 4` 一律 Fail-Closed 报 `SIDECAR_PROTOCOL`；`instanceId`/`profile` 不匹配由 HTTP `409` 与客户端全链路拒收（`INSTANCE_MISMATCH`）；写后断线或超时一律报 `WRITE_UNCERTAIN`（`retryable: false`），严禁自动重投。
 
 ## 权威代码与测试锚点
 
-### 协议与路径布局
+### 协议、路径布局与启动守卫
 - 双 Profile 身份源：`packages/protocol/src/identity.ts#PLUGIN_IDENTITY`、`packages/protocol/src/identity.ts#resolvePluginIdentity`、`packages/protocol/src/identity.ts#isPluginProfile`
-- 版本与协议常量：`packages/protocol/src/version.ts#OVERSEER_VERSION`、`packages/protocol/src/version.ts#IPC_MAJOR`
-- 错误契约：`packages/protocol/src/errors.ts#ERROR_CODES`、`packages/protocol/src/errors.ts#ContractError`、`packages/protocol/src/errors.ts#isContractError`
-- 浏览器白名单与工具清单：`packages/protocol/src/ui.ts#isEphemeralRun`、`packages/protocol/src/tools.ts#CANONICAL_TOOL_NAMES`、`packages/protocol/src/tools.ts#CANONICAL_TOOL_DEFINITIONS`、`packages/protocol/src/tools.ts#HOST_ONLY_TOOL_NAMES`
-- 路径布局与隔离护栏：`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/layout.ts#assertIsolatedNextDataDir`、`packages/platform/src/layout.ts#realpathSafe`、`packages/platform/src/layout.ts#parseProfileFlag`
-- 统一 IPC 与只读诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/ipc.ts#readRuntimeState`、`packages/platform/src/ipc.ts#INSTANCE_ID_HEADER`、`packages/platform/src/doctor.ts#runDoctor`
+- 版本与错误契约：`packages/protocol/src/version.ts#OVERSEER_VERSION`、`packages/protocol/src/version.ts#IPC_MAJOR`、`packages/protocol/src/errors.ts#ERROR_CODES`、`packages/protocol/src/errors.ts#ContractError`
+- 浏览器白名单与工具表：`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/tools.ts#HOST_ONLY_TOOL_NAMES`
+- 路径布局与启动守卫：`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/layout.ts#assertIsolatedNextDataDir`、`packages/platform/src/layout.ts#realpathSafe`、`packages/platform/src/startup-guard.ts#assertRuntimeStartupGuards`、`packages/platform/src/startup-guard.ts#parsePluginCliPaths`
+- 统一 IPC 与诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/ipc.ts#readRuntimeState`、`packages/platform/src/doctor.ts#runDoctor`
 
-### 服务端与浏览器双入口
-- 动态 SQLite 账本入口：`packages/store/src/index.ts#openStore`、`packages/store/src/index.ts#STORE_SCHEMA_VERSION`
-- 驱动注册表、真实驱动与探活：`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/worktrees.ts#createWorktreeManager`、`packages/drivers/src/source-context.ts#prepareCaseContext`、`packages/drivers/src/probe.ts#createDriverDoctorProbe`
-- Sidecar 双入口与派发装配：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/dispatch-context.ts#dispatchSingleByWorkspaceMode`、`packages/sidecar/src/entry.ts#runSidecarCli`、`packages/sidecar/src/bin.ts`
-- MCP 双入口与单飞拉起：`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/entry.ts#attachStdioTransport`、`packages/mcp/src/sidecar-launcher.ts#SidecarLauncher`、`packages/mcp/src/bin.ts`
-- UI 双入口与样式：`packages/ui/src/index.ts#mountBoard`、`packages/ui/src/index.ts#parseBoardSnapshot`、`packages/ui/src/index.ts#createEmptyBoardSnapshot`、`packages/ui/src/boot.ts`
+### 服务端双入口与 `@ovsr/ui` 8+1 模块
+- 存储与驱动：`packages/store/src/index.ts#openStore`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/codex-gpt.ts#createCodexGptDriver`、`packages/drivers/src/hermes-acp.ts#createHermesAcpDriver`
+- Sidecar 与 MCP 双入口：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/entry.ts#runSidecarCli`、`packages/sidecar/src/bin.ts`、`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/entry.ts#runMcpCli`、`packages/mcp/src/bin.ts`
+- UI 装配与唯一自动挂载：`packages/ui/src/index.ts#mountBoard`、`packages/ui/src/index.ts#applyHostThemeAndStyles`、`packages/ui/src/index.ts#canUseAuxPane`、`packages/ui/src/index.ts#toFileUri`、`packages/ui/src/boot.ts`
+- UI 内部模块：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/shell.ts#createBoardShell`、`packages/ui/src/run-card.ts#renderRunDetailPanel`、`packages/ui/src/case-card.ts#renderCaseDetailPanel`、`packages/ui/src/primitives.ts#resolveCaseExitDisplay`、`packages/ui/src/markdown.ts#renderSafeMarkdown`
 
-### 构建脚本、配置与守卫测试
-- 静态构建与版本校验：`scripts/build.ts#buildAll`、`scripts/version.ts#checkVersionSync`、`scripts/version.ts#isValidSemver`
-- TS 三分层配置：`packages/protocol/tsconfig.json`、`packages/ui/tsconfig.json`（与仓根 `tsconfig.base.json`、`tsconfig.node.json` 配合）
-- 架构与测试卫生守卫：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`
-- 分层验证套件：`tests/unit/protocol/protocol.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/platform/platform.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/integration/gate2-sidecar-drivers.test.ts`、`tests/system/gate2-bundle-acp.test.ts`
+### 11 文件静态包、配置与守卫测试
+- 白名单与静态构建：`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build-guards.ts#assertNodeBundleIsolation`、`scripts/build-guards.ts#assertBoardHtmlIsolation`、`scripts/version.ts#checkVersionSync`
+- TS 三分层配置：`packages/protocol/tsconfig.json`、`packages/ui/tsconfig.json`（配合仓根 `tsconfig.base.json`、`tsconfig.node.json`）
+- 守卫与测试套件：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`、`tests/support/mem-dom.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts`
 
 ## 核心契约表
 
@@ -83,13 +78,13 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | `@ovsr/protocol` | `.` / `./ui` / `./tools` | 无 | 无 | 零 `node:*`、零 DOM；`./ui` 零主持工具名 |
 | `@ovsr/platform` | `.` / `./ipc` / `./doctor` | `@ovsr/protocol` | 仅 `node:*` | 禁反引 `store`/`drivers`/`sidecar` |
-| `@ovsr/store` | `.` | `@ovsr/protocol`、`@ovsr/platform` | 仅 `node:*` | 严禁静态 `node:sqlite`，仅动态 `import()` |
-| `@ovsr/drivers` | `.` / `./probe` | `@ovsr/protocol`、`@ovsr/platform` | 仅 `node:*` | 三平级驱动注册表与可注入 `./probe` |
+| `@ovsr/store` | `.` | `protocol`/`platform` | 仅 `node:*` | `node:sqlite` 仅动态 `await import()` |
+| `@ovsr/drivers` | `.` / `./probe` | `protocol`/`platform` | 仅 `node:*` | 三平级驱动注册表与可注入 `./probe` |
 | `@ovsr/sidecar` | `.` / `./entry` | `protocol`/`platform`/`store`/`drivers` | 仅 `node:*` | `entry.ts` 零自启、`bin.ts` 唯一自启 |
-| `@ovsr/mcp` | `.` / `./entry` | `@ovsr/protocol`、`@ovsr/platform` | 仅 `node:*` | 物理封死 `store`/`drivers`/`sidecar`/`ui` 与 `node:sqlite` |
-| `@ovsr/ui` | `.` / `./boot` | 仅 `@ovsr/protocol/ui` | `@modelcontextprotocol/ext-apps`、`zod` | 零 `node:*`、零 `innerHTML`、零主持工具名 |
+| `@ovsr/mcp` | `.` / `./entry` | `protocol`/`platform` | 仅 `node:*` | 封死 `store`/`drivers`/`sidecar`/`ui` 与 `node:sqlite` |
+| `@ovsr/ui` | `.` / `./boot` | 仅 `@ovsr/protocol/ui` | `@modelcontextprotocol/ext-apps`、`zod` | 零 `node:*`、零 DOM HTML 注入、内部无环 |
 
-### 2. TS 三分层配置矩阵
+### 2. TS 三分层配置与 `@ovsr/ui` 8+1 模块职责矩阵
 
 | 配置文件 | `types` / `lib` | 校验范围 | 隔离目标 |
 | :--- | :--- | :--- | :--- |
@@ -97,76 +92,67 @@ flowchart LR
 | `tsconfig.node.json` | `types: ["node"]` / `ES2022` | 5 个 Node 包 + `scripts/` + `tests/` | Node 22 原生擦除直跑校验 |
 | `packages/ui/tsconfig.json` | `types: []` / `ES2022, DOM, DOM.Iterable` | `packages/ui/src/**/*.ts` | 纯浏览器环境，零 `@types/node` |
 
-### 3. `RuntimeLayout` 路径派生契约
+| UI 模块 | 职责边界 |
+| :--- | :--- |
+| `index.ts` / `boot.ts` | `index.ts` 零副作用导出 4 API（`mountBoard`/`applyHostThemeAndStyles`/`canUseAuxPane`/`toFileUri`）；`boot.ts` 唯一浏览器自动挂载 |
+| `state-store.ts` / `controller.ts` | 纯状态、双游标防截断合并、Case 权威版本比较、4 看板工具调用、请求竞态与筛选回滚、32 KiB 切片与 Case 停止 |
+| `shell.ts` / `run-card.ts` / `case-card.ts` | 持久外壳与双泳道、焦点滚动恢复、Run 卡片复用与 `stopEvidence`、Case 4 类出点/等待面板/独立占位区/盲审屏蔽 |
+| `primitives.ts` / `markdown.ts` | 纯 DOM 原语、宿主主题与能力判断、路径 `file://` URI、零外部依赖安全有界 DOM Markdown（溢出降级纯文本） |
 
-| 字段 | 开发态（`mode: 'dev'`） | 静态包态（`mode: 'bundle'`） | 说明 |
-| :--- | :--- | :--- | :--- |
-| `pluginDataDir` | 显式参 / `OVSR_PLUGIN_DATA` / `PLUGIN_DATA` / `<root>/dev-temp/<pluginName>-data` | 显式参 / 环境变量 / `<temp>/<pluginName>-data` | 过滤空串环境变量；`next` 强制过 `assertIsolatedNextDataDir`（双向 `realpathSafe` 含多层未创建祖先回溯） |
-| `dbPath` | `<pluginDataDir>/overseer-v4.sqlite` | `<pluginDataDir>/overseer-v4.sqlite` | 保持 v4 账本文件名兼容 |
-| `runsDir` | `<pluginDataDir>/runs-v4` | `<pluginDataDir>/runs-v4` | 运行产物目录 |
-| `runtimeStatePath` | `<pluginDataDir>/sidecar-runtime.json` | `<pluginDataDir>/sidecar-runtime.json` | 临时文件 + `renameSync` 原子落盘 |
-| `lockPath` | `<pluginDataDir>/sidecar.lock` | `<pluginDataDir>/sidecar.lock` | 内核互斥端点赢家原子落盘元数据，零竞态删锁 |
-| `workersConfigPath` | `<pluginDataDir>/workers.json` | `<pluginDataDir>/workers.json` | Sidecar 只读热加载 |
-| `worktreesDir` | `<temp>/<worktreeDirName>` | `<temp>/<worktreeDirName>` | `next` 为 `agy-overseer-next-worktrees` |
-| `signalsDir` | `<temp>/<pluginName>-signals` | `<temp>/<pluginName>-signals` | `.done` 完成信号隔离目录，`next` 为 `agy-overseer-next-signals` |
-| `mcpEntryPath` | `<root>/packages/mcp/src/bin.ts` | `<root>/runtime/run-mcp.mjs` | 静态包经 `__OVSR_BUILD_MODE__ = "bundle"` 强制 `bundle` |
-| `sidecarEntryPath` | `<root>/packages/sidecar/src/bin.ts` | `<root>/runtime/run-sidecar.mjs` | 源码共存目录亦严禁误降级为 `dev` |
-| `boardHtmlPath` | `<root>/dist/board.html` | `<root>/dist/board.html` | 单文件内联只读看板 |
+### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
 
-### 4. 静态包产物与 `metafile` + AST 门禁
+| 类别 | 精确路径清单 / 断言规则 |
+| :--- | :--- |
+| 11 文件白名单（`RELEASE_BUNDLE_FILES`） | `plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/overseer/SKILL.md`、`skills/overseer/workers-config.md`、`dist/board.html`、`runtime/run-mcp.mjs`、`runtime/run-sidecar.mjs`、`README.md`、`LICENSE`、`NOTICE` |
+| 运行必检前 8 项（`STATIC_RUNTIME_REQUIRED_FILES`） | 上述前 8 项（排除 `README.md`/`LICENSE`/`NOTICE`） |
+| 7 项禁用路径（`FORBIDDEN_BUNDLE_PATHS`） | `sidecars`、`src`、`node_modules`、`runtime/repo-root.json`、`runtime/setup.mjs`、`runtime/wait-run.mjs`、`runtime/release-manifest.json` |
+| `plugin.json` 规范 8 键 | 仅允许 `name, displayName, description, version, author, homepage, repository, suggestedPrompts`；严禁 `disabled`；`description` 以 `v<version> ` 开头；`suggestedPrompts` 1..3 非空串 |
+| `mcp_config.json` 规范 | `mcpServers[identity.mcpServerName]` 具备 `command: "node"`、`args: ["${PLUGIN_ROOT}/runtime/run-mcp.mjs", "--plugin-root=${PLUGIN_ROOT}", "--plugin-data=${PLUGIN_DATA}"]`、`timeoutSeconds: 660`、双后台等待工具 |
+| `run-mcp.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `store/drivers/sidecar/ui`、零 `node:sqlite`、必含 `peer-server.ts`、4 守卫标识与 `--plugin-root=`/`--plugin-data=`、禁 `repo-root.json`/`DEV_LOCATOR_MISSING` |
+| `run-sidecar.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `mcp/ui`、必含 `agy-acp.ts`/`codex-gpt.ts`/`hermes-acp.ts`/`worktrees.ts`/`source-context.ts`、禁静态 `node:sqlite`、含 4 守卫标识 |
+| `dist/board.html` 门禁 | `< 10 MiB`、IIFE、`vm.Script` 语法合法、前 1024 B UTF-8、单 `<style>`/单 `<script>`、含 `#overseer-root` 与 `overseer_board_list`、零 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`node:`/5 主持工具令牌/裸闭合/`<!--`/`.ov-salon-` |
 
-| 入口源码 | 静态产物 | `metafile` 输入禁区 | 外部依赖与 AST 断言 |
-| :--- | :--- | :--- | :--- |
-| `packages/mcp/src/bin.ts` | `runtime/run-mcp.mjs` | 零 `node_modules/`；零 `packages/{store,drivers,sidecar,ui}/` | 仅 `node:*`；**严禁任何 `node:sqlite`** |
-| `packages/sidecar/src/bin.ts` | `runtime/run-sidecar.mjs` | 零 `node_modules/`；零 `packages/{mcp,ui}/`；**必含 `agy-acp.ts`、`worktrees.ts`、`source-context.ts`** | 仅 `node:*`；**严禁静态导入或同步 `require('node:sqlite')`** |
-| `packages/ui/src/boot.ts` + `board.css` | `dist/board.html` | 零 `packages/{platform,store,drivers,sidecar,mcp}/` | `< 10 MiB`；零 `node:`、零 `innerHTML`、零 5 个主持工具令牌 |
-
-### 5. 双 Profile 身份、IPC 错误契约与静态 `plugin/` 资产
+### 4. `RuntimeLayout`、双 Profile 身份与 IPC 错误矩阵
 
 | Profile | `pluginName` | `mcpServerName` | `boardResourceUri` | `worktreeDirName` |
 | :--- | :--- | :--- | :--- | :--- |
 | `next` | `agy-overseer-next` | `overseer-next` | `ui://agy-overseer-next/board.html` | `agy-overseer-next-worktrees` |
 | `release` | `agy-overseer` | `overseer` | `ui://agy-overseer/board.html` | `agy-overseer-worktrees` |
 
+| `RuntimeLayout` 字段 | 开发态（`mode: 'dev'`） | 静态包态（`mode: 'bundle'`） | 说明 |
+| :--- | :--- | :--- | :--- |
+| `pluginDataDir` | 显式参 / 环境变量 / `<root>/dev-temp/<pluginName>-data` | 显式参 / 环境变量 / `<temp>/<pluginName>-data` | `next` 强制过 `assertIsolatedNextDataDir`（双向 `realpathSafe`） |
+| `dbPath` / `runsDir` | `<pluginDataDir>/overseer-v4.sqlite` 与 `runs-v4` | 同左 | 维持 v4 账本与运行产物目录布局 |
+| `runtimeStatePath` / `lockPath` | `<pluginDataDir>/sidecar-runtime.json` 与 `sidecar.lock` | 同左 | 内核互斥端点赢家原子落盘，零竞态删锁 |
+| `worktreesDir` / `signalsDir` | `<temp>/<worktreeDirName>` 与 `<temp>/<pluginName>-signals` | 同左 | 工作树与 `.done` 完成信号物理隔离 |
+| `mcpEntryPath` / `sidecarEntryPath` | `packages/{mcp,sidecar}/src/bin.ts` | `<root>/runtime/run-{mcp,sidecar}.mjs` | 静态包经 `__OVSR_BUILD_MODE__ = "bundle"` 锁定 |
+| `boardHtmlPath` | `<root>/dist/board.html` | `<root>/dist/board.html` | 单文件内联只读看板，支持 `--plugin-root=` 定位 |
+
 | 异常场景 | 判定位置 | 返回错误码 | 重试策略 |
 | :--- | :--- | :--- | :--- |
-| 磁盘或响应 `ipcMajor !== 4` | `readRuntimeState` / `startSidecar` / `IpcClient` / `runDoctor` | `SIDECAR_PROTOCOL` | Fail-Closed，严禁覆写或跨代接管（`doctor` 标 `fail`） |
-| `x-ovsr-instance-id` / `x-ovsr-profile` 或运行态不匹配 | Sidecar HTTP `409` / `SidecarLauncher` / `IpcClient` | `INSTANCE_MISMATCH` | 立即拒收，杜绝跨通道与跨实例串台 |
+| 磁盘或响应 `ipcMajor !== 4` | `readRuntimeState` / `startSidecar` / `IpcClient` / `runDoctor` | `SIDECAR_PROTOCOL` | Fail-Closed，严禁覆写或跨代接管 |
+| `instanceId` 或 `profile` 不匹配 | Sidecar HTTP `409` / `SidecarLauncher` / `IpcClient` | `INSTANCE_MISMATCH` | 立即拒收，杜绝跨通道与跨实例串台 |
 | `isWrite: true` 发后断线或超时 | `IpcClient#request` | `WRITE_UNCERTAIN` | `retryable: false`，严禁自动重投 |
-| 同 `PLUGIN_DATA` 并发启动或遗留失效锁 | `startSidecar` 内核排他端点（Named Pipe / Abstract Socket） | `BUSY`（`onExisting: 'error'`）或安全复用 | 崩溃由内核自动回收，保证单一活跃 Sidecar |
+| 同 `PLUGIN_DATA` 并发启动 | `startSidecar` 内核排他端点 | `BUSY` 或安全复用 | 崩溃由内核自动回收，保证单一活跃 Sidecar |
 
-- 仓根静态 `plugin/` 资产清单（5 文件）：`plugin.json`（`version` 与根同步、无 `disabled` 字段、`description` 以 `v<version> ` 为前缀）、`mcp_config.json`、`rules/AGENTS.md`、`skills/overseer/SKILL.md`、`skills/overseer/workers-config.md`。
+### 5. 离线校验命令与 Gate 5 必打穿接缝
 
-### 6. 离线校验命令口径与 Gate 0 必打穿接缝
-
-| 命令 | 覆盖范围 | 硬门禁要求 |
-| :--- | :--- | :--- |
-| `pnpm typecheck` | 三套 `tsconfig` 依次 `--noEmit` | 零类型错误、无跨层类型泄漏 |
-| `pnpm run version:check` | 根 `package.json`、`packages/protocol/src/version.ts`、`plugin/plugin.json`、7 子包 | 合法 SemVer、无 `disabled`、前缀同步 |
-| `pnpm build` | `scripts/build.ts`（支持 `--profile=next\|release` 与 `--out-dir`） | 全量 `metafile` + 单次 AST 断言通过 |
-| `pnpm test:portable` | `tests/unit/protocol` + `tests/unit/ui` | 跨平台无头纯单测，零 Node I/O |
-| `pnpm test` | `tests/architecture` + `tests/unit` | AST 分层/卫生/Spec 守卫含负向自检 |
-| `pnpm test:all` | `architecture` + `unit` + `integration` + `system` | 强门禁排除 `tests/live/` |
-
-| Gate 0 验收接缝 | 守卫/测试锚点 | 实证方式 |
-| :--- | :--- | :--- |
-| Node 22.18+ `workspace:*` 跨包直跑 `.ts` | `tests/integration/gate0-workspace.test.ts` | 直接原生导入全部 7 包源码并执行 |
-| `packages/ui` 零 `@types/node` 与最小内联看板 | `tests/unit/ui/board.test.ts`、`scripts/build.ts#buildAll` | 独立 `tsc` + 纯内存 `mountBoard` + `board.html` 构建断言 |
-| 仓外零 `node_modules` 启动双静包与防双启动 | `tests/system/gate0-bundle-smoke.test.ts` | 在 `os.tmpdir()` 独立目录实跑 `run-mcp.mjs` 懒启 `run-sidecar.mjs` |
-| `entry.ts` 零自启与错 `instanceId` 拒收 | `tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts` | 动态导入无副作用 + HTTP `409 INSTANCE_MISMATCH` 双向拒收 |
-| 架构守卫与离线 glob 负向自检 | `tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts` | 构造越界导入、超 800 行与命中 `tests/live/` 确认拦截 |
-| Gate 2 完整服务端静包 + 真实 `agy-acp` / `worktrees` / IPC 不重投 | `tests/integration/gate2-sidecar-drivers.test.ts`、`tests/system/gate2-bundle-acp.test.ts` | 仓外零 `node_modules` 静包经 `PATH` 包装运行可控 ACP、`worktree`/`reuse` 与写后断线/超时计数 `=1` |
+| 命令 / 接缝 | 覆盖与实证锚点 |
+| :--- | :--- |
+| `pnpm typecheck` / `pnpm run version:check` | 三套 `tsconfig` 零错误；根/协议/7 子包/`plugin/plugin.json` 版本与规范 8 键完全同步 |
+| `pnpm run test:portable` / `pnpm test` | `tests/unit/protocol` + `tests/unit/ui` 零 Node I/O；`tests/architecture` AST 分层/无环/CSS/卫生/Spec 守卫含负向自检 |
+| `pnpm run build` / `pnpm test:all` | 输出双静包 + `board.html` + 11 文件单层目录；全量离线套件强排 `tests/live/` |
+| Gate 0 / Gate 2 静包闭环 | `tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts` 验证仓外零 `node_modules` 实启、防双启动、ACP/`worktrees`/写后断线不重投 |
+| Gate 5 11 文件单层静包与 `resources/read` | `tests/system/gate5-bundle-11files.test.ts` 验证 `next`/`release` 双 profile 精准 11 文件、无符号链接、仓外零 `node_modules` 实启 `run-mcp.mjs` 读取真实 `dist/board.html` |
 
 ## 变更决策与待偿债务
 
 ### 已定架构决策
-- **根 `devDependencies` 链接 7 个 `workspace:*` 包与三重显式隔离防线**：根 `package.json` 链接全部 7 个私有子包以支持 `scripts/` 与 `tests/` 用规范 `@ovsr/*` 裸包名直跑 `.ts`；由于 Node 与 TS 向上解析会穿透根 `node_modules/@ovsr/*` 符号链接，开发期与构建期物理隔离实际由三重显式守卫共同保障：`packages/*/package.json` 依赖声明校验 + `tests/architecture/layers.test.ts`（含 `ImportTypeNode`、跨包相对路径阻断与 `@ovsr/protocol/ui` 可达闭包检查）+ `scripts/build.ts`（`metafile` 与产物 AST 断言）。
-- **静态包编译期模式锁定**：`scripts/build.ts#buildAll` 为 `run-mcp.mjs` 与 `run-sidecar.mjs` 注入 `__OVSR_BUILD_MODE__ = "bundle"`，经 `runMcpCli` / `runSidecarCli` 透传至 `createRuntimeLayout`，避免在仓根源码共存目录下误降级为 `dev` 拉起 `.ts` 源码。
-- **UI 浏览器绑定采用 `@modelcontextprotocol/ext-apps/app-with-deps`**：自包含浏览器端 MCP App 传输，无需额外引入 `@modelcontextprotocol/sdk`，并在 `packages/ui/tsconfig.json` 原生 `NodeNext` 下类型校验通过。
-- **无头看板 DOM 适配**：`packages/ui/src/index.ts#mountBoard` 通过最小 `BoardDocumentLike` / `BoardElementLike` 接口解耦全局 `document`，同时满足纯浏览器编译与 `tsconfig.node.json` 无头纯内存单测。
-- **Keep-Alive 复用 Socket 的写状态判定**：`packages/platform/src/ipc.ts#IpcClient` 在 `socket` 分配时检测 `req.reusedSocket` 与已建连状态，确保复用连接发生写后断连时准确归类为 `WRITE_UNCERTAIN` 而非可重试连接失败。
-- **完整服务端静态包驱动编入守门（Wave 2B）**：`scripts/build.ts#buildAll` 在 `run-sidecar.mjs` 的 `metafile` 校验中显式断言真实 `packages/drivers/src/agy-acp.ts`、`packages/drivers/src/worktrees.ts` 与 `packages/drivers/src/source-context.ts` 已编入产物，防止树摇或接线退化回纯 `fake` 骨架。
+- **根 `devDependencies` 链接 7 包与三重显式隔离防线**：通过 `packages/*/package.json` 依赖校验 + `tests/architecture/layers.test.ts`（含 `ImportTypeNode`、跨包相对路径阻断、`@ovsr/protocol/ui` 可达闭包与 UI 无环校验）+ `scripts/build-guards.ts`（`metafile`/AST/`vm.Script` 断言）三层联防。
+- **11 文件单层静态包同卷原子装配（Wave 5B）**：`scripts/bundle-manifest.ts` 为单一白名单真相源；`scripts/build.ts` 先执行 `checkVersionSync`，在暂存目录校验无符号链接、零禁用路径与 11 文件精确相等后再 `renameSync` 原子切换，失败自动恢复旧目录；仓根 `NOTICE` 基于 `esbuild` `metafile` 与 `pnpm-lock.yaml` 实测列明 `@modelcontextprotocol/ext-apps@1.7.5` 与 `zod@3.25.76` 完整许可声明且零本机路径泄漏。
+- **双静包规范 CLI 参数与启动诊断守卫（Wave 5B）**：`packages/platform/src/startup-guard.ts` 统一解析 `--plugin-root=`/`--plugin-data=` 与校验 4 类启动守卫标识（`PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE`），文本不硬编码 `node:sqlite`，满足 `run-mcp.mjs` 零 SQLite 引用与双入口统一诊断要求。
+- **纯浏览器零框架看板 8+1 模块化与 IIFE 内联（Wave 5B）**：`@ovsr/ui` 拆分为严格无环的 8 核心模块 + 唯一自动挂载 `boot.ts`；`index.ts` 仅暴露 4 个运行时导出且导入零副作用；`dist/board.html` 采用 `esbuild` `iife/es2022` 并通过 `node:vm` `Script` 与三重 DOM HTML API 拦截校验。
 
 ### 待偿债务（随后续波次清偿）
-- **11 文件单层发行包组装与发布归档校验**：位置 `scripts/build.ts#buildAll`（Wave 0 已落地核心 3 件静态产物与 5 份 `plugin/` 静态资产）；偿还条件：Wave 5 补齐 11 文件单层完包组装、Wave 6 落地发布归档与校验脚本后删行。
-- **Node.js `22.13.x` 最低基线实机回归**：位置 `scripts/build.ts#buildAll`（当前以 `target: 'node22'` 在本机 `v22.22.3` 实测通过）；偿还条件：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 静包冒烟通过后删行。
+- **发布归档 ZIP + `.sha256` 与 `verifyReleaseArchive` 校验**：位置 `scripts/build.ts#assembleRelease`（Wave 5B 已清偿 11 文件单层静态包原子装配与双 profile 系统验包）；偿还条件：Wave 6 落地发布归档打包与校验脚本后删行。
+- **Node.js `22.13.x` 最低基线实机回归**：位置 `scripts/build.ts#buildAll`（当前以 `target: 'node22'` 在本机 Node 22.22.x 实测通过）；偿还条件：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 静包冒烟通过后删行。

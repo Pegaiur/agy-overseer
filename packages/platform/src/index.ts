@@ -90,6 +90,20 @@ export {
 } from './hermes-exe.ts';
 
 export {
+  PLUGIN_DATA_FLAG_PREFIX,
+  PLUGIN_ROOT_FLAG_PREFIX,
+  STARTUP_GUARD_CODES,
+  assertRuntimeStartupGuards,
+  formatStartupGuardMessage,
+  isSupportedNodeVersion,
+  parsePluginCliPaths,
+  readCliFlag,
+  type ParsedPluginCliPaths,
+  type StartupGuardCode,
+  type StartupGuardOptions,
+} from './startup-guard.ts';
+
+export {
   DEFAULT_SIGNAL_MAX_AGE_MS,
   DEFAULT_SIGNAL_MAX_FILES,
   MAX_DONE_SIGNAL_BYTES,

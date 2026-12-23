@@ -467,9 +467,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     sqliteMod = (await import('node:sqlite')) as unknown as NodeSqliteModuleLike;
   } catch (cause) {
     throw new ContractError(
-      ERROR_CODES.INTERNAL_ERROR,
-      '当前 Node.js 运行时不支持 node:sqlite（需 Node >=22.13.0）。',
-      { cause },
+      ERROR_CODES.UNSUPPORTED,
+      '当前 Node.js 运行时不支持内置 SQLite（需 Node >=22.13.0）。',
+      { cause, reason: 'SQLITE_UNAVAILABLE' },
     );
   }
 

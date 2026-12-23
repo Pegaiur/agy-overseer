@@ -2,12 +2,7 @@
 
 import { App } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import { OVERSEER_VERSION, resolvePluginIdentity, type PluginProfile } from '@ovsr/protocol/ui';
-import {
-  createEmptyBoardSnapshot,
-  mountBoard,
-  parseBoardSnapshot,
-  type BoardElementLike,
-} from './index.ts';
+import { mountBoard, type McpAppLike, type UiDocumentLike, type UiElementLike, type UiWindowLike } from './index.ts';
 
 declare const __OVSR_BUILD_PROFILE__: PluginProfile | undefined;
 
@@ -16,35 +11,28 @@ function resolveProfile(): PluginProfile {
 }
 
 function bootBoard(): void {
-  if (typeof document === 'undefined') return;
-  const root = document.getElementById('ovsr-board-root');
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const root = document.getElementById('overseer-root');
   if (!root) return;
 
   const profile = resolveProfile();
   const identity = resolvePluginIdentity(profile);
-  const handle = mountBoard(root as unknown as BoardElementLike, createEmptyBoardSnapshot(profile));
-
   const app = new App({
     name: identity.pluginName,
     version: OVERSEER_VERSION,
   });
 
-  app.ontoolresult = (result) => {
-    const structured = result.structuredContent;
-    if (!structured) return;
-    try {
-      handle.update(parseBoardSnapshot(structured));
-    } catch {
-      // 忽略非看板结构载荷，保持当前视图稳定
-    }
-  };
-
-  void app.connect().catch(() => {
-    // 非宿主预览环境下静默保持离线初始视图
+  void mountBoard({
+    app: app as unknown as McpAppLike,
+    root: root as unknown as UiElementLike,
+    doc: document as unknown as UiDocumentLike,
+    win: window as unknown as UiWindowLike,
+  }).catch(() => {
+    // 浏览器非宿主预览环境静默保持初始只读视图
   });
 }
 
-if (typeof document !== 'undefined') {
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', bootBoard, { once: true });
   } else {

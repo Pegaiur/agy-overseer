@@ -1,160 +1,241 @@
-// packages/ui/src/index.ts — 纯浏览器只读看板库（仅依赖 @ovsr/protocol/ui 与 zod；零 DOM 原始字符串注入、零 node:*）
+// packages/ui/src/index.ts — 纯浏览器零框架看板唯一装配入口（导入零副作用，精确 4 个运行时导出）
 
+import { createBoardController } from './controller.ts';
 import {
-  OVERSEER_VERSION,
-  isEphemeralRun,
-  resolvePluginIdentity,
-  type BoardExitClass,
-  type BoardRunSummary,
-  type BoardSnapshot,
-  type PluginProfile,
-} from '@ovsr/protocol/ui';
-import { z } from 'zod';
+  WIDE_LAYOUT_BREAKPOINT_PX,
+  applyHostThemeAndStyles,
+  canUseAuxPane,
+  toFileUri,
+  type HostContextLike,
+  type McpAppLike,
+  type UiDocumentLike,
+  type UiElementLike,
+  type UiWindowLike,
+} from './primitives.ts';
+import { createBoardShell } from './shell.ts';
+import { createInitialBoardState } from './state-store.ts';
 
-export interface BoardElementLike {
-  textContent: string | null;
-  setAttribute(name: string, value: string): void;
-  appendChild(child: BoardElementLike): BoardElementLike;
-  replaceChildren(...nodes: BoardElementLike[]): void;
+export { applyHostThemeAndStyles, canUseAuxPane, toFileUri };
+export type {
+  HostCapabilitiesLike,
+  HostContextLike,
+  McpAppLike,
+  McpToolResultLike,
+  UiDocumentLike,
+  UiElementLike,
+  UiTextNodeLike,
+  UiWindowLike,
+} from './primitives.ts';
+export type { BoardFilters, BoardScope, BoardState, BoardViewMode } from './state-store.ts';
+
+export interface MountBoardOptions {
+  readonly app?: McpAppLike;
+  readonly root?: UiElementLike | null;
+  readonly doc?: UiDocumentLike;
+  readonly win?: UiWindowLike;
 }
 
-export interface BoardDocumentLike {
-  createElement(tagName: string): BoardElementLike;
-}
+const POLL_INTERVAL_MS = 3_000;
+const TICK_INTERVAL_MS = 1_000;
 
-const boardRunSchema = z.object({
-  runId: z.string().min(1),
-  workerId: z.string().min(1),
-  status: z.enum(['queued', 'running', 'completed', 'stopped', 'failed', 'unknown']),
-  exitClass: z.enum(['completed', 'stopped', 'failed', 'unknown']).optional(),
-  ephemeral: z.boolean().nullable().optional(),
-  ephemeralTriState: z.enum(['ephemeral', 'persistent', 'unspecified']).optional(),
-  summary: z.string().optional(),
-});
-
-const boardSnapshotSchema = z.object({
-  profile: z.enum(['next', 'release']),
-  version: z.string().min(1),
-  caseId: z.string().optional(),
-  title: z.string(),
-  runs: z.array(boardRunSchema),
-  unresolvedRunIds: z.array(z.string()),
-  generatedAt: z.string(),
-});
-
-export function parseBoardSnapshot(input: unknown): BoardSnapshot {
-  return boardSnapshotSchema.parse(input);
-}
-
-export function createEmptyBoardSnapshot(profile: PluginProfile = 'next'): BoardSnapshot {
-  const identity = resolvePluginIdentity(profile);
-  return {
-    profile,
-    version: OVERSEER_VERSION,
-    title: identity.displayName,
-    runs: [],
-    unresolvedRunIds: [],
-    generatedAt: new Date().toISOString(),
-  };
-}
-
-function resolveExitClass(run: BoardRunSummary): BoardExitClass | undefined {
-  if (run.exitClass) return run.exitClass;
-  if (
-    run.status === 'completed' ||
-    run.status === 'stopped' ||
-    run.status === 'failed' ||
-    run.status === 'unknown'
-  ) {
-    return run.status;
+function readViewportWidth(win: UiWindowLike | undefined, hostCtx?: HostContextLike): number {
+  if (typeof win?.innerWidth === 'number' && Number.isFinite(win.innerWidth)) {
+    return win.innerWidth;
   }
-  return undefined;
-}
-
-export interface MountedBoardHandle {
-  update(snapshot: BoardSnapshot): void;
+  const hostWidth = hostCtx?.containerDimensions?.width ?? hostCtx?.containerDimensions?.maxWidth;
+  if (typeof hostWidth === 'number' && Number.isFinite(hostWidth)) {
+    return hostWidth;
+  }
+  return 0;
 }
 
 /**
- * 纯 DOM API 挂载只读协作看板：
- * 所有节点仅通过 createElement / setAttribute / textContent 构造，彻底杜绝原始 HTML 拼接。
+ * 装配并启动纯浏览器零框架协作看板：
+ * - 注册 ontoolinput / ontoolresult / onhostcontextchanged；
+ * - connect() 后读取宿主 capabilities 与 context，应用主题与 CSS 变量，具备 serverTools 时拉取完整列表；
+ * - 可见且具备工具时每 3s 轮询、重新可见立即刷新；每 1s 原地更新耗时与跨午夜日期；仅跨越 >=920px 断点重排；
+ * - 返回同步 cleanup() 函数，标记 disposed、清理双定时器并解绑全部监听器。
  */
-export function mountBoard(
-  root: BoardElementLike,
-  initialSnapshot: BoardSnapshot,
-  doc?: BoardDocumentLike,
-): MountedBoardHandle {
-  const activeDoc =
-    doc ?? (globalThis as unknown as { document?: BoardDocumentLike }).document;
-  if (!activeDoc) {
-    throw new Error('mountBoard 需要浏览器 document 或显式传入 BoardDocumentLike。');
+export async function mountBoard(options: MountBoardOptions = {}): Promise<() => void> {
+  const doc =
+    options.doc ?? (globalThis as unknown as { document?: UiDocumentLike }).document;
+  const win =
+    options.win ?? (globalThis as unknown as { window?: UiWindowLike }).window;
+  const root = options.root ?? doc?.getElementById?.('overseer-root') ?? null;
+
+  if (!doc || !root) {
+    throw new Error('mountBoard 需要有效的文档与挂载根元素（#overseer-root）。');
   }
 
-  const render = (snapshot: BoardSnapshot): void => {
-    const validated = parseBoardSnapshot(snapshot);
-    const identity = resolvePluginIdentity(validated.profile);
+  const app: McpAppLike = options.app ?? {};
+  const state = createInitialBoardState();
+  state.isWideLayout = readViewportWidth(win) >= WIDE_LAYOUT_BREAKPOINT_PX;
 
-    const container = activeDoc.createElement('section');
-    container.setAttribute('class', 'ovsr-board');
-    container.setAttribute('data-profile', validated.profile);
-    container.setAttribute('data-resource-uri', identity.boardResourceUri);
-    container.setAttribute('data-unresolved-count', String(validated.unresolvedRunIds.length));
+  let disposed = false;
 
-    const header = activeDoc.createElement('header');
-    header.setAttribute('class', 'ovsr-board-header');
+  const shell = createBoardShell(doc, root, {
+    onUpdateFilters: (patch) => {
+      void controller.updateFilters(patch);
+    },
+    onRefresh: () => {
+      void controller.refreshList();
+    },
+    onLoadMoreRuns: () => {
+      void controller.loadMoreRuns();
+    },
+    onLoadMoreCases: () => {
+      void controller.loadMoreCases();
+    },
+    onSelectRun: (runId) => {
+      void controller.selectRun(runId);
+    },
+    onSelectCase: (caseId) => {
+      void controller.selectCase(caseId);
+    },
+    onClearSelection: () => {
+      controller.clearSelection();
+    },
+    onStopRun: (runId) => {
+      void controller.stopRun(runId);
+    },
+    onStopCase: (caseId) => {
+      void controller.stopCase(caseId);
+    },
+    onOpenSceneRun: (runId) => {
+      void controller.openScene({ runId });
+    },
+    onOpenSceneCase: (caseId) => {
+      void controller.openScene({ caseId });
+    },
+    onLoadArtifact: (runId, kind, reset) => {
+      void controller.loadArtifactSlice(runId, kind, reset);
+    },
+    onToggleShowAllHistory: () => {
+      controller.toggleShowAllHistory();
+    },
+    onRequestAuxPane: () => {
+      void controller.requestAuxPane();
+    },
+  });
 
-    const titleEl = activeDoc.createElement('h1');
-    titleEl.setAttribute('class', 'ovsr-board-title');
-    titleEl.textContent = validated.title;
-    header.appendChild(titleEl);
-
-    const metaEl = activeDoc.createElement('p');
-    metaEl.setAttribute('class', 'ovsr-board-meta');
-    metaEl.textContent = `v${validated.version} · ${identity.pluginName} · runs=${validated.runs.length} · unresolved=${validated.unresolvedRunIds.length}`;
-    header.appendChild(metaEl);
-
-    container.appendChild(header);
-
-    const listEl = activeDoc.createElement('ul');
-    listEl.setAttribute('class', 'ovsr-run-list');
-
-    if (validated.runs.length === 0) {
-      const emptyEl = activeDoc.createElement('li');
-      emptyEl.setAttribute('class', 'ovsr-run-empty');
-      emptyEl.textContent = '暂无运行记录（只读看板已就绪）。';
-      listEl.appendChild(emptyEl);
-    } else {
-      for (const run of validated.runs) {
-        const item = activeDoc.createElement('li');
-        item.setAttribute('class', 'ovsr-run-item');
-        item.setAttribute('data-run-id', run.runId);
-        item.setAttribute('data-status', run.status);
-        item.setAttribute('data-ephemeral', String(isEphemeralRun(run)));
-        const exitClass = resolveExitClass(run);
-        if (exitClass) {
-          item.setAttribute('data-exit-class', exitClass);
-        }
-
-        const label = activeDoc.createElement('span');
-        label.setAttribute('class', 'ovsr-run-label');
-        label.textContent = `${run.workerId} (${run.runId}) · ${run.status}${isEphemeralRun(run) ? ' · ephemeral' : ''}`;
-        item.appendChild(label);
-
-        if (run.summary) {
-          const summaryEl = activeDoc.createElement('p');
-          summaryEl.setAttribute('class', 'ovsr-run-summary');
-          summaryEl.textContent = run.summary;
-          item.appendChild(summaryEl);
-        }
-
-        listEl.appendChild(item);
-      }
-    }
-
-    container.appendChild(listEl);
-    root.replaceChildren(container);
+  const renderNow = (): void => {
+    if (disposed) return;
+    shell.render(state);
   };
 
-  render(initialSnapshot);
-  return { update: render };
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: renderNow,
+    isDisposed: () => disposed,
+  });
+
+  // 连接前先注册全部宿主回调，避免错过首帧通知
+  app.ontoolinput = () => {
+    if (disposed) return;
+    renderNow();
+  };
+
+  app.ontoolresult = (result) => {
+    if (disposed) return;
+    controller.handleBootstrapResult(result);
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    if (disposed) return;
+    // 合并宿主已缓存上下文与增量通知，防止局部变更（如仅 { theme: 'dark' }）覆写 availableDisplayModes / canAuxPane
+    const mergedCtx: HostContextLike = {
+      ...(app.getHostContext?.() ?? {}),
+      ...(ctx ?? {}),
+    };
+    applyHostThemeAndStyles(mergedCtx, doc);
+    const nextAux = canUseAuxPane(app, mergedCtx);
+    const nextWide = readViewportWidth(win, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
+    if (nextAux !== state.canAuxPane || nextWide !== state.isWideLayout) {
+      state.canAuxPane = nextAux;
+      state.isWideLayout = nextWide;
+      renderNow();
+    }
+  };
+
+  // 初次渲染空壳
+  renderNow();
+
+  const onVisibilityChange = (): void => {
+    if (disposed) return;
+    if (doc.visibilityState !== 'hidden' && state.hasServerTools) {
+      void controller.refreshList({ silent: true });
+    }
+  };
+
+  const onResize = (): void => {
+    if (disposed) return;
+    const nextWide = readViewportWidth(win, app.getHostContext?.()) >= WIDE_LAYOUT_BREAKPOINT_PX;
+    if (nextWide !== state.isWideLayout) {
+      state.isWideLayout = nextWide;
+      renderNow();
+    }
+  };
+
+  doc.addEventListener?.('visibilitychange', onVisibilityChange);
+  win?.addEventListener?.('resize', onResize);
+
+  const scheduleInterval =
+    win?.setInterval?.bind(win) ?? globalThis.setInterval.bind(globalThis);
+  const cancelInterval =
+    win?.clearInterval?.bind(win) ?? globalThis.clearInterval.bind(globalThis);
+
+  const pollTimer = scheduleInterval(() => {
+    if (disposed) return;
+    if (doc.visibilityState === 'hidden' || !state.hasServerTools) return;
+    void controller.refreshList({ silent: true });
+  }, POLL_INTERVAL_MS);
+
+  const tickTimer = scheduleInterval(() => {
+    if (disposed) return;
+    shell.updateLiveTimestamps();
+  }, TICK_INTERVAL_MS);
+
+  const cleanup = (): void => {
+    if (disposed) return;
+    disposed = true;
+    cancelInterval(pollTimer as ReturnType<typeof setInterval>);
+    cancelInterval(tickTimer as ReturnType<typeof setInterval>);
+    doc.removeEventListener?.('visibilitychange', onVisibilityChange);
+    win?.removeEventListener?.('resize', onResize);
+    app.ontoolinput = undefined;
+    app.ontoolresult = undefined;
+    app.onhostcontextchanged = undefined;
+  };
+
+  if (typeof app.connect === 'function') {
+    try {
+      await app.connect();
+    } catch {
+      // 离线/预览模式下连接失败保持静态壳可用
+    }
+  }
+
+  if (disposed) {
+    return cleanup;
+  }
+
+  const hostCaps = app.getHostCapabilities?.();
+  const hostCtx = app.getHostContext?.();
+  if (hostCtx) {
+    applyHostThemeAndStyles(hostCtx, doc);
+  }
+  state.hasServerTools = Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function';
+  state.canAuxPane = canUseAuxPane(app, hostCtx);
+  const initialWide = readViewportWidth(win, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
+  if (initialWide !== state.isWideLayout) {
+    state.isWideLayout = initialWide;
+  }
+  renderNow();
+
+  if (state.hasServerTools) {
+    await controller.refreshList();
+  }
+
+  return cleanup;
 }

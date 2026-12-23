@@ -11,10 +11,14 @@ import {
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import {
+  STARTUP_GUARD_CODES,
   createRuntimeLayout,
   createSignalsStore,
+  formatStartupGuardMessage,
   hasWorkerRoleEnv,
+  parsePluginCliPaths,
   parseProfileFlag,
+  readCliFlag,
   type RuntimeLayout,
   type RuntimeMode,
   type SidecarRuntimeInfo,
@@ -215,7 +219,21 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
 
   try {
     readValidatedRuntimeState(layout);
-    store = await openStore(layout.dbPath);
+    try {
+      store = await openStore(layout.dbPath);
+    } catch (openErr) {
+      if (
+        openErr instanceof ContractError &&
+        openErr.reason === STARTUP_GUARD_CODES.SQLITE_UNAVAILABLE
+      ) {
+        throw new ContractError(
+          ERROR_CODES.UNSUPPORTED,
+          formatStartupGuardMessage(STARTUP_GUARD_CODES.SQLITE_UNAVAILABLE, openErr.message),
+          { cause: openErr, reason: STARTUP_GUARD_CODES.SQLITE_UNAVAILABLE },
+        );
+      }
+      throw openErr;
+    }
 
     engine = new CaseEngine({
       instanceId,
@@ -297,15 +315,6 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
   }
 }
 
-function readFlagValue(argv: readonly string[], name: string): string | undefined {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === name && i + 1 < argv.length) return argv[i + 1];
-    if (arg.startsWith(`${name}=`)) return arg.slice(name.length + 1);
-  }
-  return undefined;
-}
-
 export async function runSidecarCli(
   argv: readonly string[],
   defaults: {
@@ -316,10 +325,10 @@ export async function runSidecarCli(
   } = {},
 ): Promise<SidecarServerHandle> {
   const profile = parseProfileFlag(argv, defaults.profile ?? 'next');
-  const pluginDataDir = readFlagValue(argv, '--plugin-data');
-  const portRaw = readFlagValue(argv, '--port');
-  const instanceId = readFlagValue(argv, '--instance-id');
-  const idleRaw = readFlagValue(argv, '--idle-timeout-ms');
+  const { pluginRoot, pluginData } = parsePluginCliPaths(argv);
+  const portRaw = readCliFlag(argv, '--port');
+  const instanceId = readCliFlag(argv, '--instance-id');
+  const idleRaw = readCliFlag(argv, '--idle-timeout-ms');
   const port = portRaw !== undefined ? Number(portRaw) : 0;
   const idleTimeoutMs = idleRaw !== undefined ? Number(idleRaw) : undefined;
 
@@ -336,8 +345,8 @@ export async function runSidecarCli(
   return await startSidecar({
     profile,
     mode: defaults.mode,
-    rootDir: defaults.rootDir,
-    pluginDataDir,
+    rootDir: pluginRoot ?? defaults.rootDir,
+    pluginDataDir: pluginData,
     port,
     instanceId,
     idleTimeoutMs,
