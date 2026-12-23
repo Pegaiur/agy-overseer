@@ -57,7 +57,7 @@ export const ALLOWED_CONFIG_KEYS: ReadonlySet<string> = new Set([
 export const ALLOWED_MEMBER_KEYS: ReadonlySet<string> = new Set([
   'id', 'role', 'profile', 'workerId', 'adapter', 'purpose', 'access', 'inlinePeer',
   'canAsk', 'canHandover', 'model', 'thoughtLevel', 'mode', 'ephemeral', 'ephemeralTriState',
-  'threadId', 'resumeSessionId', 'sessionId', 'sessionKey', 'memoryKey',
+  'threadId', 'resumeSessionId', 'sessionId', 'sessionKey', 'memoryKey', 'memoryScope', 'hermesHome',
 ]);
 
 export interface RawCaseMemberInput {
@@ -81,6 +81,8 @@ export interface RawCaseMemberInput {
   readonly sessionId?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
 }
 
 export interface CompiledCaseMember {
@@ -103,6 +105,8 @@ export interface CompiledCaseMember {
   readonly sessionId?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
 }
 
 export interface RawCasePlanInput {
@@ -158,6 +162,8 @@ export interface CompiledCasePlan {
   readonly salonEnd?: SalonEndMode;
   readonly maxRounds?: number | null;
   readonly codexDefaultEphemeral: boolean;
+  readonly ephemeralTriState?: EphemeralTriState;
+  readonly threadId?: string;
   readonly workspaceMode: WorkspaceDispatchMode;
   readonly workspaceId?: string;
   readonly scope?: readonly string[];

@@ -322,9 +322,13 @@ const DISPATCH_KEYS = new Set([
   'brief',
   'adapter',
   'workerId',
+  'profile',
   'purpose',
   'title',
   'ephemeral',
+  'threadId',
+  'memoryScope',
+  'hermesHome',
   'entryPaths',
   'imagePaths',
   'scope',
@@ -373,6 +377,9 @@ const CASE_KEYS = new Set([
   'threadId',
   'adapter',
   'workerId',
+  'profile',
+  'memoryScope',
+  'hermesHome',
   'purpose',
   'title',
   'ephemeral',
@@ -479,9 +486,15 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   assertExternalWriteRequestId(obj['requestId']);
   assertOptionalString(obj['adapter'], 'adapter');
   assertOptionalString(obj['workerId'], 'workerId');
+  assertOptionalString(obj['profile'], 'profile');
   assertOptionalString(obj['purpose'], 'purpose');
   assertOptionalString(obj['title'], 'title');
   assertOptionalBoolean(obj['ephemeral'], 'ephemeral');
+  assertOptionalString(obj['threadId'], 'threadId');
+  if (obj['memoryScope'] !== null) {
+    assertOptionalString(obj['memoryScope'], 'memoryScope');
+  }
+  assertOptionalString(obj['hermesHome'], 'hermesHome');
   assertValidatedDispatchExtras(obj);
   assertOptionalString(obj['sessionKey'], 'sessionKey');
   assertOptionalString(obj['memoryKey'], 'memoryKey');

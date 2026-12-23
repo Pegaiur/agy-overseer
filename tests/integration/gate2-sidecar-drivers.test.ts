@@ -10,6 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { IpcClient, createRuntimeLayout } from '@ovsr/platform';
+import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { openStore } from '@ovsr/store';
 import { startSidecar } from '@ovsr/sidecar';
 import { createMcpServer } from '@ovsr/mcp';
@@ -399,10 +400,12 @@ test('Gate 2 接缝 3：真实 HTTP IPC 写请求发出后遭遇断线与超时�
   });
 
   let probeDelayMs = 0;
+  const fakeRegistry = new DriverRegistry().registerAdapter(createFakeDriver({ id: 'fake' }));
   const sidecar = await startSidecar({
     layout,
     onExisting: 'error',
     idleTimeoutMs: 0,
+    driverRegistry: fakeRegistry,
     env,
     probeWorkspaceFn: async (cwd) => {
       if (probeDelayMs > 0) {

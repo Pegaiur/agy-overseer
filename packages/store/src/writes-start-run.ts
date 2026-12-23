@@ -21,6 +21,11 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import {
+  checkSessionAndMemoryConflicts,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
+} from './session-keys.ts';
 
 export interface StartCaseInput extends StoreStartCasePortInput {
   readonly caseId?: string;
@@ -51,6 +56,8 @@ interface WorkspaceLockRow {
 interface RunLifecycleRow {
   readonly id: string;
   readonly case_id: string;
+  readonly member_id: string;
+  readonly adapter: string;
   readonly instance_id: string;
   readonly status: string;
   readonly send_state: SendState;
@@ -81,60 +88,19 @@ export function stripDeliveredBindingKeys(
   return out;
 }
 
-function normalizeOptionalKey(value: string | null | undefined): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function checkKeyConflicts(
-  db: SqliteDatabaseLike,
-  sessionKey: string | null,
-  memoryKey: string | null,
-  excludeRunId?: string,
-): void {
-  if (sessionKey) {
-    const rows = db
-      .prepare(
-        `SELECT id FROM runs WHERE session_key = ? AND released_at IS NULL ${excludeRunId ? 'AND id != ?' : ''}`,
-      )
-      .all(...(excludeRunId ? [sessionKey, excludeRunId] : [sessionKey])) as Array<{ id: string }>;
-    if (rows.length > 0) {
-      throw new ContractError(
-        ERROR_CODES.BUSY,
-        `session_key 已被未释放运行占用：${sessionKey}`,
-        {
-          reason: 'session_busy',
-          details: {
-            reason: 'session_busy',
-            sessionKey,
-            conflictingRunIds: rows.map((r) => r.id),
-          },
-        },
-      );
-    }
+function cleanPendingThreadOnRealBind(
+  mergedBinding: Record<string, unknown>,
+  patch: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const tid = mergedBinding['threadId'];
+  if (
+    typeof tid === 'string' &&
+    tid.trim().length > 0 &&
+    !(patch && Object.prototype.hasOwnProperty.call(patch, 'pendingThreadId'))
+  ) {
+    delete mergedBinding['pendingThreadId'];
   }
-  if (memoryKey) {
-    const rows = db
-      .prepare(
-        `SELECT id FROM runs WHERE memory_key = ? AND released_at IS NULL ${excludeRunId ? 'AND id != ?' : ''}`,
-      )
-      .all(...(excludeRunId ? [memoryKey, excludeRunId] : [memoryKey])) as Array<{ id: string }>;
-    if (rows.length > 0) {
-      throw new ContractError(
-        ERROR_CODES.BUSY,
-        `memory_key 已被未释放运行占用：${memoryKey}`,
-        {
-          reason: 'memory_busy',
-          details: {
-            reason: 'memory_busy',
-            memoryKey,
-            conflictingRunIds: rows.map((r) => r.id),
-          },
-        },
-      );
-    }
-  }
+  return mergedBinding;
 }
 
 function hasPathOverlap(
@@ -313,14 +279,21 @@ export function startCaseTx(
       throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为正整数。');
     }
 
-    // 2. session_key / memory_key 归一化（空串/纯空白转 null）与互斥检测
-    const sessionKey = normalizeOptionalKey(input.sessionKey);
-    const memoryKey = normalizeOptionalKey(input.memoryKey);
-    checkKeyConflicts(db, sessionKey, memoryKey);
-
+    // 2. session_key / memory_key 归一化（空串/纯空白转 null，裸键转 codex-thread:<id>）与双键/跨案互斥检测
     const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
     const runId = input.runId ?? `run-${crypto.randomUUID()}`;
     const access: RunAccess = input.access;
+    const sessionKey = normalizeSessionResourceKey(input.sessionKey, input.adapter);
+    const memoryKey = normalizeMemoryResourceKey(input.memoryKey);
+    const pendingThreadId =
+      typeof input.threadId === 'string' && input.threadId.trim().length > 0
+        ? input.threadId.trim()
+        : null;
+    checkSessionAndMemoryConflicts(
+      db,
+      [{ adapter: input.adapter, sessionKey, pendingThreadId, memoryKey }],
+      { currentCaseId: caseId },
+    );
 
     // 3. 登记/核验 workspace 与写锁冲突（含 gitState=unknown 祖先重叠检测，严禁静默建树）
     const workspaceRow = ensureWorkspaceRow(db, input, now);
@@ -384,10 +357,31 @@ export function startCaseTx(
       access,
       inlinePeer: false,
     };
+    const memberExplicitMemKey =
+      input.explicitMemoryKey !== undefined
+        ? normalizeMemoryResourceKey(input.explicitMemoryKey)
+        : memoryKey && !memoryKey.startsWith('hermes:')
+          ? memoryKey
+          : null;
+    const snapObj = input.executionSnapshot;
+    const effectiveWorkerId =
+      input.workerId ??
+      (typeof snapObj?.['workerId'] === 'string' ? (snapObj['workerId'] as string) : undefined) ??
+      optInpStr('workerId');
+    const effectiveMemScope =
+      input.memoryScope !== undefined
+        ? input.memoryScope
+        : typeof snapObj?.['memoryScope'] === 'string'
+          ? (snapObj['memoryScope'] as string)
+          : optInpStr('memoryScope');
+    const effectiveHermesHome = input.hermesHome ?? optInpStr('hermesHome');
     const memberRecord: Record<string, unknown> = {
       ...baseMember,
+      ...(effectiveWorkerId ? { workerId: effectiveWorkerId } : {}),
+      ...(effectiveMemScope !== undefined ? { memoryScope: effectiveMemScope } : {}),
+      ...(effectiveHermesHome ? { hermesHome: effectiveHermesHome } : {}),
       ...(sessionKey ? { sessionKey } : {}),
-      ...(memoryKey ? { memoryKey } : {}),
+      ...(memberExplicitMemKey ? { memoryKey: memberExplicitMemKey } : {}),
       ...(optInpStr('model') ? { model: optInpStr('model') } : {}),
       ...(optInpStr('thoughtLevel') ? { thoughtLevel: optInpStr('thoughtLevel') } : {}),
       ...(optInpStr('mode') ? { mode: optInpStr('mode') } : {}),
@@ -403,6 +397,9 @@ export function startCaseTx(
       pendingWakes: [],
       caseCwd: input.workspace.cwd,
       caseCwdRel: input.workspace.cwdRel,
+      ...(input.codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
+      ...(typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
+      ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       ...(optInpStr('sourceRunId') ? { sourceRunId: optInpStr('sourceRunId') } : {}),
       ...(optInpStr('sourceMode') ? { sourceMode: optInpStr('sourceMode') } : {}),
       ...(input.entryPaths && input.entryPaths.length > 0
@@ -412,6 +409,9 @@ export function startCaseTx(
         ? { imagePaths: [...input.imagePaths] }
         : {}),
       ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
+      ...(input.executionSnapshot
+        ? { memberExecutionSnapshots: { [baseMember.id]: input.executionSnapshot } }
+        : {}),
     };
 
     const remainingRuns = Math.max(0, maxRuns - 1);
@@ -452,8 +452,10 @@ export function startCaseTx(
     const controlPayload = {
       action: 'start',
       template: 'single',
+      ephemeralTriState: true,
       canonicalIntent: input.canonicalIntent,
       frozenCwd: foldedCwd,
+      ...(input.controlIntentMeta ? { intent: input.controlIntentMeta } : {}),
     };
 
     const postInsert = db
@@ -466,6 +468,10 @@ export function startCaseTx(
       .run(caseId, requestId, JSON.stringify(controlPayload), JSON.stringify(receipt), now);
 
     const triggerPostId = Number(postInsert.lastInsertRowid);
+    const initialExecution = input.executionSnapshot ? JSON.stringify(input.executionSnapshot) : '{}';
+    const initialBinding = pendingThreadId
+      ? JSON.stringify({ pendingThreadId })
+      : '{}';
 
     db.prepare(
       `INSERT INTO runs (
@@ -475,7 +481,7 @@ export function startCaseTx(
          session_key, memory_key, turn_id,
          status, reason, send_state, activity_text, result_json,
          created_at, started_at, updated_at, ended_at, released_at
-       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
     ).run(
       runId,
       caseId,
@@ -487,6 +493,8 @@ export function startCaseTx(
       access,
       instanceId,
       JSON.stringify(input.inputPayload ?? { brief: input.brief }),
+      initialExecution,
+      initialBinding,
       sessionKey,
       memoryKey,
       now,
@@ -527,9 +535,9 @@ function loadActiveOwnedRun(
   runId: string,
   instanceId: string,
 ): RunLifecycleRow {
-  const row = db
+    const row = db
     .prepare(
-      `SELECT id, case_id, instance_id, status, send_state, started_at,
+      `SELECT id, case_id, member_id, adapter, instance_id, status, send_state, started_at,
               binding_json, execution_json, session_key, memory_key
        FROM runs WHERE id = ?`,
     )
@@ -560,30 +568,55 @@ export function reserveKeysTx(
   input: {
     readonly runId: string;
     readonly instanceId: string;
-    readonly sessionKey?: string;
-    readonly memoryKey?: string;
+    readonly sessionKey?: string | null;
+    readonly replaceSessionKey?: boolean;
+    readonly memoryKey?: string | null;
+    readonly pendingThreadId?: string | null;
+    readonly bindingPatch?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   },
 ): void {
   const now = input.now ?? new Date().toISOString();
   runImmediateTransaction(db, () => {
     const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
-    const sessionKey = normalizeOptionalKey(input.sessionKey);
-    const memoryKey = normalizeOptionalKey(input.memoryKey);
-    checkKeyConflicts(db, sessionKey, memoryKey, row.id);
+    const sessionKey = normalizeSessionResourceKey(input.sessionKey, row.adapter);
+    const memoryKey = normalizeMemoryResourceKey(input.memoryKey);
+    const pendingThreadId =
+      typeof input.pendingThreadId === 'string' && input.pendingThreadId.trim().length > 0
+        ? input.pendingThreadId.trim()
+        : null;
+    checkSessionAndMemoryConflicts(
+      db,
+      [{ adapter: row.adapter, memberId: row.member_id, sessionKey, pendingThreadId, memoryKey }],
+      { currentCaseId: row.case_id, excludeRunId: row.id },
+    );
+
+    const nextSessionKey = input.replaceSessionKey ? sessionKey : (sessionKey ?? row.session_key);
+    const nextMemoryKey = memoryKey ?? row.memory_key;
+    const sanitizedPatch = stripDeliveredBindingKeys(input.bindingPatch);
+    const nextBinding = sanitizedPatch
+      ? mergePatchObject(parseJsonObject(row.binding_json), sanitizedPatch)
+      : parseJsonObject(row.binding_json);
+    if (pendingThreadId) {
+      nextBinding['pendingThreadId'] = pendingThreadId;
+    } else if (input.pendingThreadId === null) {
+      delete nextBinding['pendingThreadId'];
+    }
+
     db.prepare(
       `UPDATE runs
-       SET session_key = COALESCE(?, session_key),
-           memory_key = COALESCE(?, memory_key),
+       SET session_key = ?,
+           memory_key = ?,
+           binding_json = ?,
            updated_at = ?
        WHERE id = ?`,
-    ).run(sessionKey, memoryKey, now, row.id);
+    ).run(nextSessionKey, nextMemoryKey, JSON.stringify(nextBinding), now, row.id);
   });
 }
 
 /**
- * 供 onBound 阶段写入基础会话绑定（如 geminiDir/keepSessionDir/sessionKey）：
- * 严禁修改 send_state，严禁写入 delivered* 投递元数据。
+ * 供 onBound 阶段写入基础会话绑定（如 geminiDir/keepSessionDir/sessionKey/threadId）：
+ * 严禁修改 send_state，严禁写入 delivered* 投递元数据；真实绑定 threadId 后自动清除 pendingThreadId。
  */
 export function updateRunBindingTx(
   db: SqliteDatabaseLike,
@@ -598,7 +631,10 @@ export function updateRunBindingTx(
   runImmediateTransaction(db, () => {
     const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
     const sanitized = stripDeliveredBindingKeys(input.binding);
-    const mergedBinding = mergePatchObject(parseJsonObject(row.binding_json), sanitized);
+    const mergedBinding = cleanPendingThreadOnRealBind(
+      mergePatchObject(parseJsonObject(row.binding_json), sanitized),
+      sanitized,
+    );
     db.prepare(
       `UPDATE runs
        SET binding_json = ?,
@@ -622,7 +658,10 @@ export function markBeforeSendTx(
   return runImmediateTransaction(db, () => {
     const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
     const sanitizedBinding = stripDeliveredBindingKeys(input.binding);
-    const mergedBinding = mergePatchObject(parseJsonObject(row.binding_json), sanitizedBinding);
+    const mergedBinding = cleanPendingThreadOnRealBind(
+      mergePatchObject(parseJsonObject(row.binding_json), sanitizedBinding),
+      sanitizedBinding,
+    );
     const hasBinding =
       Object.values(mergedBinding).some((v) => v !== null && v !== undefined && v !== '') ||
       Boolean(input.turnId);
@@ -650,6 +689,7 @@ export function markStartedTx(
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
     readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
     readonly now?: string;
   },
 ): void {
@@ -658,10 +698,29 @@ export function markStartedTx(
     const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
     const nextStatus = row.status === 'stopping' ? 'stopping' : 'running';
     const nextStartedAt = row.started_at ?? now;
-    const mergedExec = mergePatchObject(parseJsonObject(row.execution_json), input.execution);
     const mergedBinding = input.binding
-      ? mergePatchObject(parseJsonObject(row.binding_json), input.binding)
+      ? cleanPendingThreadOnRealBind(
+          mergePatchObject(parseJsonObject(row.binding_json), input.binding),
+          input.binding,
+        )
       : parseJsonObject(row.binding_json);
+
+    const bindingObserved =
+      mergedBinding['observed'] && typeof mergedBinding['observed'] === 'object'
+        ? { observed: mergedBinding['observed'] }
+        : undefined;
+    const mergedExec = mergePatchObject(
+      mergePatchObject(parseJsonObject(row.execution_json), bindingObserved),
+      input.execution,
+    );
+    const bindingTurnId =
+      typeof mergedBinding['turnId'] === 'string' && mergedBinding['turnId'].trim().length > 0
+        ? mergedBinding['turnId'].trim()
+        : null;
+    const effectiveTurnId =
+      typeof input.turnId === 'string' && input.turnId.trim().length > 0
+        ? input.turnId.trim()
+        : bindingTurnId;
 
     db.prepare(
       `UPDATE runs
@@ -670,6 +729,7 @@ export function markStartedTx(
            activity_text = COALESCE(?, activity_text),
            execution_json = ?,
            binding_json = ?,
+           turn_id = COALESCE(?, turn_id),
            updated_at = ?
        WHERE id = ?`,
     ).run(
@@ -678,6 +738,7 @@ export function markStartedTx(
       input.activityText ?? null,
       JSON.stringify(mergedExec),
       JSON.stringify(mergedBinding),
+      effectiveTurnId,
       now,
       row.id,
     );

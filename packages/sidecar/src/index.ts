@@ -46,3 +46,28 @@ export {
 } from './peer-inline.ts';
 
 export { buildMultiMemberPromptBundle } from './case-prompt.ts';
+
+export {
+  MAX_WORKERS_CONFIG_BYTES,
+  WorkersConfigLoader,
+  computeAvailableWorkerAlternatives,
+  isWorkerSlotSelector,
+  resolveWorkerAndBuildSnapshot,
+  type WorkerCatalogEntry,
+  type WorkersCatalogProjection,
+  type WorkersConfigSource,
+  type WorkersConfigStatus,
+  type WorkersHotLoadResult,
+} from './workers.ts';
+
+export {
+  buildSessionFingerprint,
+  collectResumeDeltaChain,
+  fingerprintsEqual,
+  planMemberSessionReuse,
+  type PlanMemberSessionReuseInput,
+  type ResumeDeltaChain,
+  type SessionFingerprint,
+  type SessionReuseMode,
+  type SessionReusePlan,
+} from './session-reuse.ts';

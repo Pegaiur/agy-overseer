@@ -27,6 +27,7 @@ import type {
   RunDetailView,
   StoreHandle,
 } from '@ovsr/store';
+import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
 export interface PendingHandoverPlan {
   readonly caseId: string;
@@ -58,6 +59,7 @@ export interface MultiSettlementPlanContext {
   readonly summary?: string;
   readonly preview?: string;
   readonly artifactPath: string | null;
+  readonly worktreesDir?: string;
   readonly onPendingHandover: (handover: PendingHandoverPlan) => void;
 }
 
@@ -326,28 +328,44 @@ export function buildAskPeerReservation(params: {
   const memberById = new Map(ctx.plan.members.map((m) => [m.id, m]));
   const runs: AdvanceRunReservationSpec[] = targets.map((targetId) => {
     const targetMember = memberById.get(targetId)!;
-    return {
-      memberId: targetMember.id,
-      adapter: targetMember.adapter,
-      purpose: 'consult',
+    const childTc: ProtocolTurnContext = {
+      stage: tc.stage,
+      via: 'ask_reply',
+      originRunId: ctx.runDetail.runId,
+      ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
+      ...(tc.round !== undefined ? { round: tc.round } : {}),
+      ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
+    };
+    const prep = prepareReservationSessionAndKeys({
+      store: ctx.store,
+      caseDetail: ctx.caseDetail,
+      plan: ctx.plan,
+      member: targetMember,
       access: 'read',
-      workspaceId: ctx.runDetail.workspaceId,
-      sessionKey: targetMember.sessionKey,
-      memoryKey: targetMember.memoryKey,
-      inputPayload: {
+      purpose: 'consult',
+      turnContext: childTc,
+      independentBlind: true,
+      worktreesDir: ctx.worktreesDir,
+      baseInputPayload: {
         question,
         ...(refs && refs.length > 0 ? { refs: [...refs] } : {}),
         originMemberId: ctx.runDetail.memberId,
         originAccess: ctx.runDetail.access,
       },
-      turnContext: {
-        stage: tc.stage,
-        via: 'ask_reply',
-        originRunId: ctx.runDetail.runId,
-        ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
-        ...(tc.round !== undefined ? { round: tc.round } : {}),
-        ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
-      },
+    });
+    return {
+      runId: prep.runId,
+      memberId: targetMember.id,
+      adapter: targetMember.adapter,
+      purpose: 'consult',
+      access: 'read',
+      workspaceId: ctx.runDetail.workspaceId,
+      sessionKey: prep.sessionKey,
+      pendingThreadId: prep.pendingThreadId,
+      memoryKey: prep.memoryKey,
+      inputPayload: prep.inputPayload,
+      initialBinding: prep.initialBinding,
+      turnContext: childTc,
     };
   });
 
@@ -444,15 +462,53 @@ export function buildHandoverOutcome(params: {
 }
 
 export function buildReviewSolicitReservation(params: {
+  readonly ctx?: MultiSettlementPlanContext;
   readonly plan: CompiledCasePlan;
   readonly deliveryPostId: number;
   readonly cycle: number;
   readonly workspaceId: string | null;
 }): AdvancePlanOutcome {
-  const { plan, deliveryPostId, cycle, workspaceId } = params;
+  const { ctx, plan, deliveryPostId, cycle, workspaceId } = params;
   const memberById = new Map(plan.members.map((m) => [m.id, m]));
+  const solicitPayload = {
+    kind: 'solicit',
+    stage: 'review',
+    independentReview: true,
+    deliveryPostId,
+    cycle,
+  };
   const runs: AdvanceRunReservationSpec[] = plan.reviewers.map((revId) => {
     const m = memberById.get(revId)!;
+    const revTc: ProtocolTurnContext = { stage: 'review', deliveryPostId, cycle };
+    if (ctx) {
+      const prep = prepareReservationSessionAndKeys({
+        store: ctx.store,
+        caseDetail: ctx.caseDetail,
+        plan,
+        member: m,
+        access: 'read',
+        purpose: 'review',
+        turnContext: revTc,
+        independentBlind: true,
+        worktreesDir: ctx.worktreesDir,
+        triggerPostPayload: solicitPayload,
+        baseInputPayload: { brief: plan.brief },
+      });
+      return {
+        runId: prep.runId,
+        memberId: m.id,
+        adapter: m.adapter,
+        purpose: 'review',
+        access: 'read',
+        workspaceId,
+        sessionKey: prep.sessionKey,
+        pendingThreadId: prep.pendingThreadId,
+        memoryKey: prep.memoryKey,
+        inputPayload: prep.inputPayload,
+        initialBinding: prep.initialBinding,
+        turnContext: revTc,
+      };
+    }
     return {
       memberId: m.id,
       adapter: m.adapter,
@@ -462,7 +518,7 @@ export function buildReviewSolicitReservation(params: {
       sessionKey: m.sessionKey,
       memoryKey: m.memoryKey,
       inputPayload: { brief: plan.brief },
-      turnContext: { stage: 'review', deliveryPostId, cycle },
+      turnContext: revTc,
     };
   });
 
@@ -477,16 +533,49 @@ export function buildReviewSolicitReservation(params: {
       triggerPost: {
         kind: 'question',
         toMembers: [...plan.reviewers],
-        payload: {
-          kind: 'solicit',
-          stage: 'review',
-          independentReview: true,
-          deliveryPostId,
-          cycle,
-        },
+        payload: solicitPayload,
       },
       runs,
     },
+  };
+}
+
+/** 构造单成员持续推进预留（rework / salon_turn），统一经共享会话与 Hermes 记忆键规划。 */
+export function buildPlannedAdvanceRunSpec(params: {
+  readonly ctx: MultiSettlementPlanContext;
+  readonly member: CompiledCaseMember;
+  readonly purpose: string;
+  readonly access: RunAccess;
+  readonly workspaceId: string | null;
+  readonly turnContext: ProtocolTurnContext;
+  readonly publishingSolicitPostId?: number;
+}): AdvanceRunReservationSpec {
+  const prep = prepareReservationSessionAndKeys({
+    store: params.ctx.store,
+    caseDetail: params.ctx.caseDetail,
+    plan: params.ctx.plan,
+    member: params.member,
+    access: params.access,
+    purpose: params.purpose,
+    turnContext: params.turnContext,
+    independentBlind: false,
+    worktreesDir: params.ctx.worktreesDir,
+    publishingSolicitPostId: params.publishingSolicitPostId,
+    baseInputPayload: { brief: params.ctx.plan.brief },
+  });
+  return {
+    runId: prep.runId,
+    memberId: params.member.id,
+    adapter: params.member.adapter,
+    purpose: params.purpose,
+    access: params.access,
+    workspaceId: params.workspaceId,
+    sessionKey: prep.sessionKey,
+    pendingThreadId: prep.pendingThreadId,
+    memoryKey: prep.memoryKey,
+    inputPayload: prep.inputPayload,
+    initialBinding: prep.initialBinding,
+    turnContext: params.turnContext,
   };
 }
 

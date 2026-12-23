@@ -8,6 +8,7 @@ import {
   type NormalizedSingleDispatch,
   type PeerToolApprovalRule,
   type RunAccess,
+  type WorkerSlotSpec,
   type WorkspaceDispatchOption,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
@@ -30,10 +31,16 @@ export interface LaunchRunRequest {
   readonly access: RunAccess;
   readonly brief: string;
   readonly ephemeralTriState: EphemeralTriState;
+  readonly ephemeral?: boolean;
   readonly cwd: string;
   readonly cwdRel: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
+  readonly independentBlind?: boolean;
+  readonly checkoutKey?: string;
+  readonly workerId?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -44,7 +51,15 @@ export interface LaunchRunRequest {
   readonly expectedLockedCheckout?: ExpectedLockedCheckout;
   readonly resumeSessionId?: string;
   readonly sessionId?: string;
+  readonly sessionDir?: string;
   readonly keepSessionDir?: boolean;
+  readonly memberSlot?: number;
+  readonly threadId?: string;
+  readonly expectedLastTurnId?: string;
+  readonly expectEmptyThreadHistory?: boolean;
+  readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
+  readonly contextMode?: 'full' | 'delta';
+  readonly resumedFromRunId?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
@@ -60,8 +75,14 @@ export interface LaunchRunRequest {
 
 export interface StartSingleCaseLaunchMeta {
   readonly ephemeralTriState: EphemeralTriState;
+  readonly ephemeral?: boolean;
   readonly cwd: string;
   readonly cwdRel: string;
+  readonly workerId?: string;
+  readonly threadId?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
+  readonly checkoutKey?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -202,6 +223,10 @@ function parseWorkspaceOption(value: unknown): WorkspaceDispatchOption | undefin
 export function parseSingleDispatchPlan(
   input: Record<string, unknown>,
   actor?: Readonly<Record<string, unknown>>,
+  options?: {
+    readonly resolvedSlot?: WorkerSlotSpec;
+    readonly adapterOverride?: string;
+  },
 ): {
   readonly plan: NormalizedSingleDispatch;
   readonly inputPayload: Record<string, unknown>;
@@ -212,14 +237,33 @@ export function parseSingleDispatchPlan(
 } {
   const workspaceOpt = parseWorkspaceOption(input['workspace']);
   const actorObj = actor ? (actor as Record<string, unknown>) : {};
+  const slot = options?.resolvedSlot;
+  const rawBrief =
+    typeof input['brief'] === 'string'
+      ? input['brief']
+      : typeof input['prompt'] === 'string'
+        ? input['prompt']
+        : '';
+  const explicitAdapter = readStrictOptStr(input, 'adapter');
+  const effectiveAdapter = options?.adapterOverride ?? slot?.adapter ?? explicitAdapter;
+  const explicitModel = readStrictOptStr(input, 'model');
+  const explicitEffort = readStrictOptStr(input, 'thoughtLevel');
+  const explicitMode = readStrictOptStr(input, 'mode');
+  const explicitMemScope =
+    input['memoryScope'] === null ? null : readStrictOptStr(input, 'memoryScope');
+
   const plan = normalizeSingleDispatch({
-    brief: typeof input['brief'] === 'string' ? input['brief'] : '',
-    adapter: readStrictOptStr(input, 'adapter'),
+    brief: rawBrief,
+    adapter: effectiveAdapter,
     workerId: readStrictOptStr(input, 'workerId'),
+    profile: readStrictOptStr(input, 'profile'),
     purpose: readStrictOptStr(input, 'purpose'),
     title: readStrictOptStr(input, 'title', { allowEmpty: true }),
     maxRuns: readStrictOptNum(input, 'maxRuns'),
     ephemeral: readStrictOptBool(input, 'ephemeral'),
+    threadId: readStrictOptStr(input, 'threadId'),
+    memoryScope: explicitMemScope,
+    hermesHome: readStrictOptStr(input, 'hermesHome'),
     entryPaths: readStrictOptStringArray(input, 'entryPaths'),
     imagePaths: readStrictOptStringArray(input, 'imagePaths'),
     scope: readStrictOptStringArray(input, 'scope'),
@@ -230,9 +274,9 @@ export function parseSingleDispatchPlan(
     resumeSessionId: readStrictOptStr(input, 'resumeSessionId'),
     sessionId: readStrictOptStr(input, 'sessionId'),
     keepSessionDir: readStrictOptBool(input, 'keepSessionDir'),
-    model: readStrictOptStr(input, 'model'),
-    thoughtLevel: readStrictOptStr(input, 'thoughtLevel'),
-    mode: readStrictOptStr(input, 'mode'),
+    model: explicitModel,
+    thoughtLevel: explicitEffort,
+    mode: explicitMode,
     sessionKey: readStrictOptStr(input, 'sessionKey', { allowEmpty: true }),
     memoryKey: readStrictOptStr(input, 'memoryKey', { allowEmpty: true }),
     actorSubject:
@@ -243,9 +287,24 @@ export function parseSingleDispatchPlan(
       readStrictOptStr(actorObj, 'conversationId', { allowEmpty: true }),
   });
 
+  const effectiveModel = plan.model ?? (slot?.model ?? undefined);
+  const effectiveEffort = plan.thoughtLevel ?? (slot?.effort ?? undefined);
+  const effectiveMode = plan.mode ?? (slot?.mode ?? undefined);
+  const effectiveMemScope =
+    plan.memoryScope !== undefined ? plan.memoryScope : slot?.memoryScope;
+
   const inputPayload: Record<string, unknown> = {
     brief: plan.brief,
     ephemeralTriState: plan.ephemeralTriState,
+    ...(plan.ephemeralTriState === 'ephemeral'
+      ? { ephemeral: true }
+      : plan.ephemeralTriState === 'persistent'
+        ? { ephemeral: false }
+        : {}),
+    ...(plan.threadId ? { threadId: plan.threadId } : {}),
+    ...(plan.workerId ? { workerId: plan.workerId } : {}),
+    ...(effectiveMemScope !== undefined ? { memoryScope: effectiveMemScope } : {}),
+    ...(plan.hermesHome ? { hermesHome: plan.hermesHome } : {}),
     ...(plan.entryPaths ? { entryPaths: [...plan.entryPaths] } : {}),
     ...(plan.imagePaths ? { imagePaths: [...plan.imagePaths] } : {}),
     ...(plan.scope ? { scope: [...plan.scope] } : {}),
@@ -256,13 +315,17 @@ export function parseSingleDispatchPlan(
     ...(plan.resumeSessionId ? { resumeSessionId: plan.resumeSessionId } : {}),
     ...(plan.sessionId ? { sessionId: plan.sessionId } : {}),
     ...(plan.keepSessionDir !== undefined ? { keepSessionDir: plan.keepSessionDir } : {}),
-    ...(plan.model ? { model: plan.model } : {}),
-    ...(plan.thoughtLevel ? { thoughtLevel: plan.thoughtLevel } : {}),
-    ...(plan.mode ? { mode: plan.mode } : {}),
+    ...(effectiveModel ? { model: effectiveModel } : {}),
+    ...(effectiveEffort ? { thoughtLevel: effectiveEffort } : {}),
+    ...(effectiveMode ? { mode: effectiveMode } : {}),
   };
 
   const commonLaunchMeta = {
     ephemeralTriState: plan.ephemeralTriState,
+    ...(plan.workerId ? { workerId: plan.workerId } : {}),
+    ...(plan.threadId ? { threadId: plan.threadId } : {}),
+    ...(effectiveMemScope !== undefined ? { memoryScope: effectiveMemScope } : {}),
+    ...(plan.hermesHome ? { hermesHome: plan.hermesHome } : {}),
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
@@ -271,9 +334,9 @@ export function parseSingleDispatchPlan(
     resumeSessionId: plan.resumeSessionId,
     sessionId: plan.sessionId,
     keepSessionDir: plan.keepSessionDir,
-    model: plan.model,
-    thoughtLevel: plan.thoughtLevel,
-    mode: plan.mode,
+    model: effectiveModel,
+    thoughtLevel: effectiveEffort,
+    mode: effectiveMode,
   };
 
   return { plan, inputPayload, commonLaunchMeta };

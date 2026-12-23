@@ -80,6 +80,7 @@ export interface CaseEngineOptions {
   readonly drivers: DriverRegistryPort;
   readonly signals: SignalsPort;
   readonly runsDir?: string;
+  readonly worktreesDir?: string;
   readonly worktreeManager?: WorktreeManager;
   readonly artifactWriter?: RunArtifactWriter;
   readonly stopSettlementWaitMs?: number;
@@ -101,6 +102,7 @@ export class CaseEngine {
   readonly #drivers: DriverRegistryPort;
   readonly #signals: SignalsPort;
   readonly #runsDir?: string;
+  readonly #worktreesDir?: string;
   readonly #worktreeManager?: WorktreeManager;
   readonly #artifactWriter?: RunArtifactWriter;
   readonly #stopSettlementWaitMs: number;
@@ -132,6 +134,7 @@ export class CaseEngine {
     this.#drivers = options.drivers;
     this.#signals = options.signals;
     this.#runsDir = options.runsDir;
+    this.#worktreesDir = options.worktreesDir;
     this.#worktreeManager = options.worktreeManager;
     this.#artifactWriter =
       options.artifactWriter ??
@@ -397,6 +400,7 @@ export class CaseEngine {
           segment,
           plan,
           message: input.message,
+          worktreesDir: this.#worktreesDir,
         }),
     });
     if (resumed.replayed) {
@@ -455,8 +459,10 @@ export class CaseEngine {
 
         const prep = await prepareRunBeforeDriverStart({
           req,
+          instanceId: this.#instanceId,
           store: this.#store,
           runsDir: this.#runsDir,
+          worktreesDir: this.#worktreesDir,
           worktreeManager: this.#worktreeManager,
           onAfterReuseAttach: async () => {
             await this.#enqueueRunOp(runId, () => {
@@ -471,7 +477,7 @@ export class CaseEngine {
         resolvedWorktree = prep.worktree;
 
         const context = buildDriverStartContext({
-          req,
+          req: prep.effectiveReq,
           instanceId: this.#instanceId,
           store: this.#store,
           runsDir: this.#runsDir,
@@ -564,6 +570,7 @@ export class CaseEngine {
       freezeResult: extras?.freezeResult ?? null,
       reviewBasis: extras?.reviewBasis ?? null,
       rawReport: extras?.rawReport,
+      worktreesDir: this.#worktreesDir,
       stoppedDuringSettlement: this.#stoppedDuringSettlement.has(req.runId),
       isCaseStoppedOrFrozen: (id) => this.#frozenRuns.has(id),
       enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),

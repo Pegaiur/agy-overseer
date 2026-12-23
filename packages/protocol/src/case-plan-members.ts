@@ -235,6 +235,8 @@ export function compileCaseMembers(input: {
     ...(p.raw.sessionId ? { sessionId: p.raw.sessionId } : {}),
     ...(p.raw.sessionKey ? { sessionKey: p.raw.sessionKey } : {}),
     ...(p.raw.memoryKey ? { memoryKey: p.raw.memoryKey } : {}),
+    ...(p.raw.memoryScope !== undefined ? { memoryScope: p.raw.memoryScope } : {}),
+    ...(p.raw.hermesHome ? { hermesHome: p.raw.hermesHome } : {}),
   }));
 
   const producers: string[] = [];

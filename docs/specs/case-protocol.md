@@ -122,5 +122,4 @@
 - **双端物理隔离零 SQLite**：`packages/mcp/src/peer-server.ts` 仅依赖 `@ovsr/protocol` 与 `@ovsr/platform` 的 `IpcClient` 直连 `/v1/peer-ask`（无 `reconnect`、绝不自启 Sidecar），由 `scripts/build.ts` 的 `metafile` + AST 断言强验证编入 `run-mcp.mjs` 且零 `node:sqlite`。
 
 ### 待偿债务（随后续波次清偿）
-- **Codex 实时 `reconcile` 驱动对账与三驱动齐平**：位置 `packages/sidecar/src/service-case-multi.ts#handleFullQueryView`（Wave 3 已完成盲审/持久化/线程绑定门禁与账本观测返回）；偿还条件：Wave 4 落地 `codex-gpt` 驱动后接入实时外部线程对账并删行。
-- **看板投影与 10 工具完整 Desktop 增配**：位置 `packages/mcp/src/entry.ts#createMcpServer`（Wave 3 已贯通 5 无头核心工具全量 4 模板 / 5 动作 / 10 视图与 `--mode=peer`）；偿还条件：Wave 5 补齐剩余 5 个 Desktop 增配工具与纯浏览器看板并删行。
+- **看板投影与 10 工具完整 Desktop 增配**：位置 `packages/mcp/src/entry.ts#createMcpServer`（Wave 3 已贯通 5 无头核心工具全量 4 模板 / 5 动作 / 10 视图与 `--mode=peer`，Wave 4 已清偿 Codex 实时 `reconcile` 与三驱动齐平）；偿还条件：Wave 5 补齐剩余 5 个 Desktop 增配工具与纯浏览器看板并删行。

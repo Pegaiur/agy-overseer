@@ -31,12 +31,16 @@ import {
   serializeReturnHolds,
 } from './return-holds.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
+import {
+  checkSessionAndMemoryConflicts,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
+} from './session-keys.ts';
 import { assertWriteLockAvailable } from './writes-case-multi.ts';
 import {
   hasActiveSiblingsInNonBlindConsult,
   isRecoverableReservationError,
   loadWorkspaceProbeById,
-  normalizeOptionalKey,
   recordDeferredPeerFailure,
   resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
@@ -57,8 +61,11 @@ export interface AdvanceRunReservationSpec {
   readonly access: RunAccess;
   readonly workspaceId?: string | null;
   readonly sessionKey?: string | null;
+  readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;
   readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly initialBinding?: Readonly<Record<string, unknown>>;
   readonly turnContext?: ProtocolTurnContext;
 }
 
@@ -196,14 +203,15 @@ export function settleRunAndAdvanceWithSavepointTx(
     const run = db
       .prepare(
         `SELECT id, case_id, segment, workspace_id, member_id, purpose, instance_id, status,
-                send_state, input_json, binding_json, result_json
+                send_state, started_at, turn_id, input_json, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
       | {
           id: string; case_id: string; segment: number; workspace_id: string | null;
           member_id: string; purpose: string; instance_id: string; status: string;
-          send_state: SendState; input_json: string; binding_json: string; result_json: string | null;
+          send_state: SendState; started_at: string | null; turn_id: string | null;
+          input_json: string; binding_json: string; result_json: string | null;
         }
       | undefined;
 
@@ -229,7 +237,10 @@ export function settleRunAndAdvanceWithSavepointTx(
 
     const reqCancelBefore = input.status === 'cancelled' && input.reason === 'cancelled_before_send';
     const isCancelledBeforeSend = reqCancelBefore && run.send_state === 'none';
-    const isPreStartBlocked = input.preStartBlocked === true && run.send_state === 'none';
+    const isUnstartedBound =
+      run.send_state === 'bound' && run.started_at === null && run.turn_id === null;
+    const isPreStartBlocked =
+      input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
     const hasUnsettled = input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
 
     let effectiveStatus: TerminalRunStatus = input.status;
@@ -259,7 +270,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       );
     }
 
-    const effBinding = run.send_state === 'none' ? stripDeliveredBindingKeys(input.bindingPatch) : input.bindingPatch;
+    const effBinding =
+      run.send_state === 'none' || isPreStartBlocked
+        ? stripDeliveredBindingKeys(input.bindingPatch)
+        : input.bindingPatch;
     const mergedBinding = mergePatchObject(parseJsonObject(run.binding_json), effBinding);
     const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
       ...(input.result ?? {}),
@@ -632,18 +646,28 @@ export function settleRunAndAdvanceWithSavepointTx(
         }
       }
 
-      for (const spec of resPlan.runs) {
+      const normalizedAdvBatch = resPlan.runs.map((spec) => ({
+        adapter: spec.adapter,
+        memberId: spec.memberId,
+        sessionKey: normalizeSessionResourceKey(spec.sessionKey, spec.adapter),
+        pendingThreadId: spec.pendingThreadId ?? null,
+        memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
+      }));
+      checkSessionAndMemoryConflicts(db, normalizedAdvBatch, { currentCaseId: caseRow.id });
+
+      const caseConfigObj = parseJsonObject(caseRow.config_json);
+      const memberSnapshotsObj =
+        caseConfigObj['memberExecutionSnapshots'] &&
+        typeof caseConfigObj['memberExecutionSnapshots'] === 'object' &&
+        !Array.isArray(caseConfigObj['memberExecutionSnapshots'])
+          ? (caseConfigObj['memberExecutionSnapshots'] as Record<string, Record<string, unknown>>)
+          : undefined;
+
+      for (let i = 0; i < resPlan.runs.length; i += 1) {
+        const spec = resPlan.runs[i]!;
         const newRunId = spec.runId ?? `run-${crypto.randomUUID()}`;
-        const sessionKey = normalizeOptionalKey(spec.sessionKey);
-        const memoryKey = normalizeOptionalKey(spec.memoryKey);
-        if (sessionKey) {
-          const dupS = db.prepare(`SELECT id FROM runs WHERE session_key = ? AND released_at IS NULL`).all(sessionKey);
-          if (dupS.length > 0) throw new ContractError(ERROR_CODES.BUSY, `session_key 正忙：${sessionKey}`, { reason: 'session_busy' });
-        }
-        if (memoryKey) {
-          const dupM = db.prepare(`SELECT id FROM runs WHERE memory_key = ? AND released_at IS NULL`).all(memoryKey);
-          if (dupM.length > 0) throw new ContractError(ERROR_CODES.BUSY, `memory_key 正忙：${memoryKey}`, { reason: 'memory_busy' });
-        }
+        const sessionKey = normalizedAdvBatch[i]!.sessionKey;
+        const memoryKey = normalizedAdvBatch[i]!.memoryKey;
         const wsId = spec.workspaceId ?? run.workspace_id;
         if (spec.access === 'write' && wsId) {
           const wsProbe = loadWorkspaceProbeById(db, wsId);
@@ -674,6 +698,12 @@ export function settleRunAndAdvanceWithSavepointTx(
           ...(resPlan.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
           ...(broadcastPostId ? { broadcastPostId } : {}),
         };
+        const initBinding: Record<string, unknown> = {
+          ...(spec.initialBinding ?? {}),
+          ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
+        };
+        const effectiveSnapshot = spec.executionSnapshot ?? memberSnapshotsObj?.[spec.memberId];
+        const execJson = effectiveSnapshot ? JSON.stringify(effectiveSnapshot) : '{}';
         db.prepare(
           `INSERT INTO runs (
              id, case_id, segment, trigger_post_id, member_id, workspace_id,
@@ -682,11 +712,11 @@ export function settleRunAndAdvanceWithSavepointTx(
              session_key, memory_key, turn_id,
              status, reason, send_state, activity_text, result_json,
              created_at, started_at, updated_at, ended_at, released_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
         ).run(
           newRunId, caseRow.id, caseRow.segment, triggerPostId, spec.memberId, wsId,
           spec.adapter, spec.purpose, spec.access, input.instanceId,
-          JSON.stringify(runInput), sessionKey, memoryKey, now, now,
+          JSON.stringify(runInput), execJson, JSON.stringify(initBinding), sessionKey, memoryKey, now, now,
         );
         reservedRunIds.push(newRunId);
       }

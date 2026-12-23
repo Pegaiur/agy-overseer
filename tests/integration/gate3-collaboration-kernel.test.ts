@@ -748,8 +748,9 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(repoDir, { recursive: true });
   const layout = createRuntimeLayout({ profile: 'next', rootDir: root, pluginDataDir: dataDir });
-  const env = createNonWorkerEnv({ OVSR_FAKE_DRIVER_MODE: 'ok' });
-  const sidecar = await startSidecar({ layout, env });
+  const env = createNonWorkerEnv();
+  const mcpRegistry = new DriverRegistry().registerAdapter(createFakeDriver({ id: 'fake', capabilities: { stop: 'process' }, defaultScript: { autoSettle: true, outcome: { status: 'completed', summary: 'ok', reportText: 'ok', endTurnReceived: true } } }));
+  const sidecar = await startSidecar({ layout, env, driverRegistry: mcpRegistry });
 
   try {
     const mcp = createMcpServer({ layout, env });

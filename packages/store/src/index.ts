@@ -134,6 +134,18 @@ import {
   type QueryListRunsOptions,
 } from './queries-views.ts';
 import {
+  queryAllCaseRepliesRead,
+  resolveRunBindingAndEphemeralOnRead,
+} from './queries-legacy-helpers.ts';
+import {
+  CODEX_THREAD_KEY_PREFIX,
+  checkSessionAndMemoryConflicts,
+  extractCodexThreadIdFromKey,
+  extractExplicitSessionKeyFromStartPost,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
+} from './session-keys.ts';
+import {
   getActivityCountsRead,
   listCasesRead,
   listPendingWakesRead,
@@ -165,6 +177,7 @@ export {
   ARTIFACT_MIN_LIMIT,
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
+  CODEX_THREAD_KEY_PREFIX,
   COMPACT_DEFAULT_LIMIT,
   COMPACT_LIST_BYTE_BUDGET,
   EXPECTED_INDEXES,
@@ -174,14 +187,21 @@ export {
   STORE_SCHEMA_VERSION,
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
+  checkSessionAndMemoryConflicts,
   consumeReturnHold,
+  extractCodexThreadIdFromKey,
+  extractExplicitSessionKeyFromStartPost,
   filterBoardEntryForViewer,
   filterPostForViewer,
   filterRunDetailForViewer,
   filterRunStatusForViewer,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
   parseReturnHolds,
+  queryAllCaseRepliesRead,
   refundReturnHold,
   reserveReturnHold,
+  resolveRunBindingAndEphemeralOnRead,
   restoreReturnHoldOnPreSendFailure,
   serializeReturnHolds,
 };
@@ -247,8 +267,11 @@ export interface StoreHandle extends StorePort {
   reserveKeys(input: {
     readonly runId: string;
     readonly instanceId: string;
-    readonly sessionKey?: string;
-    readonly memoryKey?: string;
+    readonly sessionKey?: string | null;
+    readonly replaceSessionKey?: boolean;
+    readonly memoryKey?: string | null;
+    readonly pendingThreadId?: string | null;
+    readonly bindingPatch?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   }): void;
   updateRunBinding(input: {
@@ -270,6 +293,7 @@ export interface StoreHandle extends StorePort {
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
     readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
     readonly now?: string;
   }): void;
   markStopping(input: {
@@ -321,6 +345,14 @@ export interface StoreHandle extends StorePort {
   queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult;
   queryRequestView(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
   queryReconcileTarget(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryReconcileTargetRead>;
+  queryAllCaseReplies(caseId: string, viewer?: VisibilityViewer): readonly PostView[];
+  extractExplicitMemberSessionKey(
+    caseId: string,
+    memberId: string,
+    memberIndex: number,
+    rosterLength: number,
+    adapter?: string,
+  ): string | null;
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
   listProjects(): readonly ProjectSummaryView[];
@@ -487,6 +519,18 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     queryReconcileTarget(runId: string, viewer?: VisibilityViewer) {
       return queryReconcileTargetRead(db, runId, viewer);
+    },
+    queryAllCaseReplies(caseId: string, viewer?: VisibilityViewer) {
+      return queryAllCaseRepliesRead(db, caseId, viewer);
+    },
+    extractExplicitMemberSessionKey(
+      caseId: string,
+      memberId: string,
+      memberIndex: number,
+      rosterLength: number,
+      adapter?: string,
+    ) {
+      return extractExplicitSessionKeyFromStartPost(db, caseId, memberId, memberIndex, rosterLength, adapter);
     },
     listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView> {
       return listRunsRead(db, options);

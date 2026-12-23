@@ -6,11 +6,16 @@ import {
   ContractError,
   ERROR_CODES,
   isLegacyCompatibleCanonicalIntent,
+  shouldPersistCodexDefaultEphemeral,
+  validateExternalCodexEphemeralInput,
   type DriverRegistryPort,
   type StorePort,
+  type WorkerExecutionSnapshot,
+  type WorkerSlotSpec,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import { foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
+import type { ReconcileCodexOptions } from '@ovsr/drivers';
 import type { CaseEngine } from './case-engine.ts';
 import {
   dispatchSingleByWorkspaceMode,
@@ -22,6 +27,13 @@ import {
   handleMultiTemplateCaseStart,
   parseResumeCaseInput,
 } from './service-case-multi.ts';
+import { evaluateInitialCodexEphemeral } from './session-wiring.ts';
+import {
+  WorkersConfigLoader,
+  computeAvailableWorkerAlternatives,
+  isWorkerSlotSelector,
+  resolveWorkerAndBuildSnapshot,
+} from './workers.ts';
 
 export interface SidecarCallRequest {
   readonly actor?: Readonly<Record<string, unknown>>;
@@ -34,6 +46,8 @@ export interface SidecarServiceOptions {
   readonly engine: CaseEngine;
   readonly store: StorePort;
   readonly drivers: DriverRegistryPort;
+  readonly workersLoader?: WorkersConfigLoader;
+  readonly reconcileOptions?: ReconcileCodexOptions;
   readonly worktreeManager?: WorktreeManager;
   readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly isDraining?: () => boolean;
@@ -104,6 +118,8 @@ export class SidecarService {
   readonly #engine: CaseEngine;
   readonly #store: StorePort;
   readonly #drivers: DriverRegistryPort;
+  readonly #workersLoader: WorkersConfigLoader;
+  readonly #reconcileOptions?: ReconcileCodexOptions;
   readonly #worktreeManager?: WorktreeManager;
   readonly #probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly #isDraining?: () => boolean;
@@ -112,6 +128,8 @@ export class SidecarService {
     this.#engine = options.engine;
     this.#store = options.store;
     this.#drivers = options.drivers;
+    this.#workersLoader = options.workersLoader ?? new WorkersConfigLoader();
+    this.#reconcileOptions = options.reconcileOptions;
     this.#worktreeManager = options.worktreeManager;
     this.#probeWorkspaceFn = options.probeWorkspaceFn ?? ((cwd) => probeWorkspace(cwd));
     this.#isDraining = options.isDraining;
@@ -142,7 +160,7 @@ export class SidecarService {
       case 'stop':
         return await this.#handleStop(input);
       case 'query':
-        return this.#handleQuery(input);
+        return await this.#handleQuery(input);
       default:
         throw new ContractError(
           ERROR_CODES.UNSUPPORTED,
@@ -189,12 +207,15 @@ export class SidecarService {
     actor?: Readonly<Record<string, unknown>>,
   ): Promise<unknown> {
     const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
-    const { plan, inputPayload, commonLaunchMeta } = parseSingleDispatchPlan(input, actor);
-
-    const existingReuseWs =
-      plan.workspaceMode === 'reuse' && plan.workspaceId
-        ? this.#store.queryWorkspace(plan.workspaceId)
+    const rawWsObj =
+      input['workspace'] && typeof input['workspace'] === 'object' && !Array.isArray(input['workspace'])
+        ? (input['workspace'] as Record<string, unknown>)
         : null;
+    const rawReuseWsId =
+      rawWsObj?.['mode'] === 'reuse' && typeof rawWsObj['workspaceId'] === 'string'
+        ? rawWsObj['workspaceId'].trim()
+        : undefined;
+    const existingReuseWs = rawReuseWsId ? this.#store.queryWorkspace(rawReuseWsId) : null;
 
     let cwd: string;
     let explicitProjectId: string | undefined;
@@ -212,11 +233,11 @@ export class SidecarService {
           ? existingReuseWs.lifecycle['worktreeCwd']
           : existingReuseWs.checkoutRoot;
       cwd = realpathSafe(wsCwd);
-    } else if (plan.workspaceMode === 'reuse') {
+    } else if (rawWsObj?.['mode'] === 'reuse') {
       throw new ContractError(
         ERROR_CODES.NOT_FOUND,
-        `找不到待重挂的工作区：${String(plan.workspaceId)}`,
-        { reason: 'workspace_not_found', details: { workspaceId: plan.workspaceId } },
+        `找不到待重挂的工作区：${String(rawReuseWsId)}`,
+        { reason: 'workspace_not_found', details: { workspaceId: rawReuseWsId } },
       );
     } else {
       const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
@@ -224,7 +245,8 @@ export class SidecarService {
       explicitProjectId = resolved.explicitProjectId;
     }
 
-    // 先于驱动可用性与工作树建树检查既有 requestId 控制帖：同意图同冻结 cwd 重放原回执，换驱动/换意图一律报 REQUEST_CONFLICT
+    // 先于最新 workers.json 校验、驱动探测与建树检查既有 requestId 控制帖：
+    // 先从原控制帖恢复生效 adapter 再比对原规范意图（含缺失 ephemeralTriState 的旧帖兼容）
     const existingReq = this.#store.queryRequest(requestId, 'internal_gather');
     if (existingReq) {
       const storedIntent =
@@ -236,7 +258,51 @@ export class SidecarService {
           ? foldPathKey(existingReq.payload['frozenCwd'])
           : '';
       const foldedCwd = foldPathKey(cwd);
-      const intentMatches = isLegacyCompatibleCanonicalIntent(storedIntent, plan.canonicalIntent);
+      const origIntentObj =
+        existingReq.payload['intent'] &&
+        typeof existingReq.payload['intent'] === 'object' &&
+        !Array.isArray(existingReq.payload['intent'])
+          ? (existingReq.payload['intent'] as Record<string, unknown>)
+          : undefined;
+      const origMembers = Array.isArray(origIntentObj?.['members'])
+        ? (origIntentObj!['members'] as Array<Record<string, unknown>>)
+        : undefined;
+      let storedAdapter: string | undefined =
+        typeof origIntentObj?.['adapter'] === 'string'
+          ? (origIntentObj['adapter'] as string)
+          : typeof origMembers?.[0]?.['adapter'] === 'string'
+            ? (origMembers[0]!['adapter'] as string)
+            : undefined;
+      if (!storedAdapter && storedIntent) {
+        try {
+          const parsedStored = JSON.parse(storedIntent) as Record<string, unknown>;
+          if (typeof parsedStored['adapter'] === 'string') {
+            storedAdapter = parsedStored['adapter'];
+          }
+        } catch {
+          // 忽略解析异常
+        }
+      }
+
+      const incomingRawAdapter = asOptionalString(input['adapter']);
+      const hasRecordedExplicitAdapter =
+        origIntentObj !== undefined && Object.prototype.hasOwnProperty.call(origIntentObj, 'explicitAdapter');
+      const recordedExplicitAdapter = hasRecordedExplicitAdapter
+        ? (typeof origIntentObj!['explicitAdapter'] === 'string' ? origIntentObj!['explicitAdapter'] : undefined)
+        : undefined;
+      const canRestoreStoredAdapter =
+        Boolean(storedAdapter) &&
+        (hasRecordedExplicitAdapter
+          ? incomingRawAdapter === recordedExplicitAdapter
+          : !incomingRawAdapter);
+
+      const replayParsed = parseSingleDispatchPlan(input, actor, {
+        ...(canRestoreStoredAdapter ? { adapterOverride: storedAdapter } : {}),
+      });
+      const intentMatches = isLegacyCompatibleCanonicalIntent(
+        storedIntent,
+        replayParsed.plan.canonicalIntent,
+      );
 
       if (existingReq.action === 'start' && intentMatches && storedCwd === foldedCwd) {
         const receipt = existingReq.receipt;
@@ -262,6 +328,67 @@ export class SidecarService {
       );
     }
 
+    // 单次 start 按需异步热读并固定同一不可变 workers.json 快照
+    const loadedWorkers = await this.#workersLoader.loadHot();
+    const rawWorkerId = asOptionalString(input['workerId']);
+    const rawProfile = asOptionalString(input['profile']);
+    if (rawWorkerId && rawProfile && rawWorkerId !== rawProfile) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `workerId(${rawWorkerId}) 与 profile(${rawProfile}) 不一致。`,
+        { reason: 'profile_worker_mismatch' },
+      );
+    }
+    const requestedSlotId = rawWorkerId ?? rawProfile;
+    let resolvedSlot: WorkerSlotSpec | undefined;
+    let executionSnapshot: WorkerExecutionSnapshot | undefined;
+
+    if (requestedSlotId && isWorkerSlotSelector(requestedSlotId)) {
+      const hasImgs = Array.isArray(input['imagePaths']) && (input['imagePaths'] as unknown[]).length > 0;
+      const needsWt =
+        rawWsObj?.['mode'] === 'worktree' ||
+        input['isolation'] === 'worktree' ||
+        (rawWsObj?.['mode'] === 'reuse' && existingReuseWs?.kind === 'worktree');
+      const needsRes = Boolean(asOptionalString(input['resumeSessionId']) || asOptionalString(input['sessionId']));
+      const rawMemScope = asOptionalString(input['memoryScope']);
+      const resolved = await resolveWorkerAndBuildSnapshot({
+        loaded: loadedWorkers,
+        workerId: requestedSlotId,
+        drivers: this.#drivers,
+        overrides: {
+          ...(asOptionalString(input['model']) ? { model: asOptionalString(input['model']) } : {}),
+          ...(asOptionalString(input['thoughtLevel'])
+            ? { thoughtLevel: asOptionalString(input['thoughtLevel']) }
+            : {}),
+          ...(rawMemScope === 'run' ||
+          rawMemScope === 'case' ||
+          rawMemScope === 'project' ||
+          rawMemScope === 'worker'
+            ? { memoryScope: rawMemScope }
+            : {}),
+        },
+        requiredCapabilities: {
+          ...(hasImgs ? { supportsImages: true } : {}),
+          ...(needsWt ? { supportsWorktree: true } : {}),
+          ...(needsRes ? { resumeSession: true } : {}),
+        },
+      });
+      resolvedSlot = resolved.slot;
+      executionSnapshot = resolved.executionSnapshot;
+    }
+
+    const { plan, inputPayload, commonLaunchMeta } = parseSingleDispatchPlan(input, actor, {
+      resolvedSlot,
+    });
+
+    const rawEphemeral = typeof input['ephemeral'] === 'boolean' ? input['ephemeral'] : undefined;
+    validateExternalCodexEphemeralInput({
+      adapter: plan.adapter,
+      template: 'single',
+      ephemeral: rawEphemeral,
+      threadId: plan.threadId,
+    });
+
     if (plan.workspaceMode === 'reuse' && !existingReuseWs) {
       throw new ContractError(
         ERROR_CODES.NOT_FOUND,
@@ -278,70 +405,113 @@ export class SidecarService {
       );
     }
 
-    if (!this.#drivers.hasAdapter(plan.adapter)) {
-      throw new ContractError(
-        ERROR_CODES.DRIVER_UNAVAILABLE,
-        `驱动 ${plan.adapter} 尚未就绪或未注册。`,
-        { reason: 'driver_unavailable', details: { adapter: plan.adapter } },
-      );
-    }
+    if (!resolvedSlot) {
+      if (!this.#drivers.hasAdapter(plan.adapter)) {
+        const alternatives = await computeAvailableWorkerAlternatives(
+          loadedWorkers.config,
+          plan.workerId ?? '',
+          this.#drivers,
+        );
+        throw new ContractError(
+          ERROR_CODES.DRIVER_UNAVAILABLE,
+          `驱动 ${plan.adapter} 尚未就绪或未注册。`,
+          {
+            reason: 'driver_unavailable',
+            details: { adapter: plan.adapter, ...(alternatives.length > 0 ? { alternatives } : {}) },
+          },
+        );
+      }
 
-    const hasImages = Boolean(plan.imagePaths && plan.imagePaths.length > 0);
-    const needsWorktreeCap =
-      plan.workspaceMode === 'worktree' ||
-      (plan.workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
-    const needsResumeCap = Boolean(plan.resumeSessionId || plan.sessionId);
-    const probeResult = this.#drivers.probe ? await this.#drivers.probe(plan.adapter) : undefined;
-    if (this.#drivers.resolveEffectiveCapabilities) {
-      const required = {
-        ...(hasImages ? { supportsImages: true } : {}),
-        ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
-        ...(needsResumeCap ? { resumeSession: true } : {}),
-      };
-      const eff = this.#drivers.resolveEffectiveCapabilities(plan.adapter, {
-        ...(probeResult ? { probeResult } : {}),
-        ...(Object.keys(required).length > 0 ? { required } : {}),
-      });
-      if (!eff.ok) {
-        if (eff.reason === 'driver_unavailable') {
+      const hasImages = Boolean(plan.imagePaths && plan.imagePaths.length > 0);
+      const needsWorktreeCap =
+        plan.workspaceMode === 'worktree' ||
+        (plan.workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
+      const needsResumeCap = Boolean(plan.resumeSessionId || plan.sessionId);
+      const probeResult = this.#drivers.probe ? await this.#drivers.probe(plan.adapter) : undefined;
+      if (this.#drivers.resolveEffectiveCapabilities) {
+        const required = {
+          ...(hasImages ? { supportsImages: true } : {}),
+          ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
+          ...(needsResumeCap ? { resumeSession: true } : {}),
+        };
+        const eff = this.#drivers.resolveEffectiveCapabilities(plan.adapter, {
+          ...(probeResult ? { probeResult } : {}),
+          ...(Object.keys(required).length > 0 ? { required } : {}),
+        });
+        if (!eff.ok) {
+          const alternatives = await computeAvailableWorkerAlternatives(
+            loadedWorkers.config,
+            plan.workerId ?? '',
+            this.#drivers,
+          );
+          if (eff.reason === 'driver_unavailable') {
+            throw new ContractError(
+              ERROR_CODES.DRIVER_UNAVAILABLE,
+              `驱动 ${plan.adapter} 实时探测不可用：${probeResult?.reason ?? eff.unsatisfied.join(', ')}`,
+              {
+                reason: probeResult?.reason ?? 'driver_unavailable',
+                details: {
+                  adapter: plan.adapter,
+                  unsatisfied: eff.unsatisfied,
+                  warnings: eff.warnings,
+                  ...(eff.candidates ? { candidates: eff.candidates } : {}),
+                  ...(alternatives.length > 0 ? { alternatives } : {}),
+                },
+              },
+            );
+          }
           throw new ContractError(
-            ERROR_CODES.DRIVER_UNAVAILABLE,
-            `驱动 ${plan.adapter} 实时探测不可用：${probeResult?.reason ?? eff.unsatisfied.join(', ')}`,
+            ERROR_CODES.UNSUPPORTED,
+            `驱动 ${plan.adapter} 不满足派发能力要求：${eff.unsatisfied.join(', ')}`,
             {
-              reason: probeResult?.reason ?? 'driver_unavailable',
+              reason: eff.reason ?? 'capability_unsupported',
               details: {
                 adapter: plan.adapter,
                 unsatisfied: eff.unsatisfied,
                 warnings: eff.warnings,
                 ...(eff.candidates ? { candidates: eff.candidates } : {}),
+                ...(alternatives.length > 0 ? { alternatives } : {}),
               },
             },
           );
         }
+      } else if (probeResult && !probeResult.available) {
+        const alternatives = await computeAvailableWorkerAlternatives(
+          loadedWorkers.config,
+          plan.workerId ?? '',
+          this.#drivers,
+        );
         throw new ContractError(
-          ERROR_CODES.UNSUPPORTED,
-          `驱动 ${plan.adapter} 不满足派发能力要求：${eff.unsatisfied.join(', ')}`,
+          ERROR_CODES.DRIVER_UNAVAILABLE,
+          `驱动 ${plan.adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
           {
-            reason: eff.reason ?? 'capability_unsupported',
+            reason: probeResult.reason ?? 'driver_unavailable',
             details: {
               adapter: plan.adapter,
-              unsatisfied: eff.unsatisfied,
-              warnings: eff.warnings,
-              ...(eff.candidates ? { candidates: eff.candidates } : {}),
+              warnings: probeResult.warnings,
+              ...(alternatives.length > 0 ? { alternatives } : {}),
             },
           },
         );
       }
-    } else if (probeResult && !probeResult.available) {
-      throw new ContractError(
-        ERROR_CODES.DRIVER_UNAVAILABLE,
-        `驱动 ${plan.adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
-        {
-          reason: probeResult.reason ?? 'driver_unavailable',
-          details: { adapter: plan.adapter, warnings: probeResult.warnings },
-        },
-      );
     }
+
+    const codexDefaultEphemeral = shouldPersistCodexDefaultEphemeral({
+      template: 'single',
+      ephemeral: rawEphemeral,
+      threadId: plan.threadId,
+    });
+    const effectiveEphemeral = evaluateInitialCodexEphemeral({
+      adapter: plan.adapter,
+      template: 'single',
+      stage: 'single',
+      independentReview: false,
+      memberEphemeral: rawEphemeral,
+      memberThreadId: plan.threadId,
+      caseEphemeral: rawEphemeral,
+      caseThreadId: plan.threadId,
+      codexDefaultEphemeral,
+    });
 
     return await dispatchSingleByWorkspaceMode({
       requestId,
@@ -350,6 +520,24 @@ export class SidecarService {
       explicitProjectId,
       plan,
       inputPayload,
+      executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
+      codexDefaultEphemeral,
+      effectiveEphemeral,
+      controlIntentMeta: {
+        adapter: plan.adapter,
+        explicitAdapter: asOptionalString(input['adapter']) ?? null,
+        ...(plan.workerId ? { workerId: plan.workerId } : {}),
+        ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
+        members: [
+          {
+            id: 'm1',
+            adapter: plan.adapter,
+            explicitAdapter: asOptionalString(input['adapter']) ?? null,
+            ...(plan.workerId ? { workerId: plan.workerId } : {}),
+            ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
+          },
+        ],
+      },
       commonLaunchMeta,
       instanceId: this.#engine.instanceId,
       store: this.#store,
@@ -428,6 +616,7 @@ export class SidecarService {
           store: this.#store,
           engine: this.#engine,
           drivers: this.#drivers,
+          workersLoader: this.#workersLoader,
           worktreeManager: this.#worktreeManager,
           probeWorkspaceFn: this.#probeWorkspaceFn,
           assertNotDraining: () => this.#assertNotDraining(),
@@ -519,11 +708,13 @@ export class SidecarService {
     });
   }
 
-  #handleQuery(input: Record<string, unknown>): unknown {
-    return handleFullQueryView({
+  async #handleQuery(input: Record<string, unknown>): Promise<unknown> {
+    return await handleFullQueryView({
       input,
       store: this.#store,
       drivers: this.#drivers,
+      workersLoader: this.#workersLoader,
+      reconcileOptions: this.#reconcileOptions,
     });
   }
 }

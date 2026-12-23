@@ -1,54 +1,45 @@
 // packages/protocol/src/legacy-compat.ts — 历史缺省读边界兼容（硬上限 <= 80 行，严禁向写路径扩散）
 
-import { buildExitEnvelope, buildExitFact, parseExitFact, type ExitEnvelope } from './domain.ts';
-import { buildProtocolExitFact, type ProtocolExitFact } from './exit-boundary.ts';
+import { buildExitEnvelope, buildExitFact, parseExitFact, type ExitClass, type ExitEnvelope } from './domain.ts';
+import { buildProtocolExitFact, classifyExitReason, normalizeExitReasonToken, type ProtocolExitFact } from './exit-boundary.ts';
 import type { TurnStage } from './turn-context.ts';
 
-/** 读边界 normalize-on-read：旧 waiting 缺 exit 保守 needs_ruling；旧 review_completed 缺全员 approve 归 review_unverified，旧 rework_completed 归 rework_outcome_missing。 */
+function mapLegacyReason(rawReason: string | null | undefined, approved: boolean): { readonly cls: ExitClass; readonly reason: string } {
+  const raw = typeof rawReason === 'string' ? normalizeExitReasonToken(rawReason, 'legacy_waiting') : 'legacy_waiting';
+  if (raw === 'review_completed') return { cls: approved ? 'converged' : 'needs_ruling', reason: approved ? 'review_approved' : 'review_unverified' };
+  const reason = raw === 'rework_completed' ? 'rework_outcome_missing' : raw;
+  const cls: ExitClass = reason === 'legacy_waiting' || reason === 'rework_outcome_missing' ? 'needs_ruling' : classifyExitReason(reason);
+  return { cls, reason };
+}
+
+/** 读边界 normalize-on-read：旧 waiting 按原因投影，缺/非法归 legacy_waiting，旧 review_completed / rework_completed 保守映射。 */
 export function normalizeLegacyWaitingExit(input: {
-  readonly rawExit?: unknown;
-  readonly caseReason?: string | null;
-  readonly unresolvedRunIds?: readonly string[];
-  readonly allReviewersExplicitlyApproved?: boolean;
+  readonly rawExit?: unknown; readonly caseReason?: string | null;
+  readonly unresolvedRunIds?: readonly string[]; readonly allReviewersExplicitlyApproved?: boolean;
 }): ExitEnvelope {
-  const parsed = parseExitFact(input.rawExit);
+  const parsed = parseExitFact(input.rawExit), ok = input.allReviewersExplicitlyApproved === true;
   if (parsed) {
     const unresolved = input.unresolvedRunIds?.length ? input.unresolvedRunIds : parsed.unresolvedRunIds;
-    if (parsed.reason === 'review_completed') {
-      const ok = input.allReviewersExplicitlyApproved === true;
-      return buildExitEnvelope(
-        buildExitFact({ exitClass: ok ? 'converged' : 'needs_ruling', reason: ok ? 'review_approved' : 'review_unverified', triggerRunId: parsed.triggerRunId, unresolvedRunIds: unresolved }),
-      );
-    }
-    if (parsed.reason === 'rework_completed') {
-      return buildExitEnvelope(
-        buildExitFact({ exitClass: 'needs_ruling', reason: 'rework_outcome_missing', triggerRunId: parsed.triggerRunId, unresolvedRunIds: unresolved }),
-      );
+    if (parsed.reason === 'review_completed' || parsed.reason === 'rework_completed') {
+      const m = mapLegacyReason(parsed.reason, ok);
+      return buildExitEnvelope(buildExitFact({ exitClass: m.cls, reason: m.reason, triggerRunId: parsed.triggerRunId, unresolvedRunIds: unresolved }));
     }
     return buildExitEnvelope(unresolved ? buildExitFact({ ...parsed, unresolvedRunIds: unresolved }) : parsed);
   }
-  const raw = typeof input.caseReason === 'string' && input.caseReason.length > 0 ? input.caseReason : 'legacy_waiting';
-  if (raw === 'review_completed') {
-    const ok = input.allReviewersExplicitlyApproved === true;
-    return buildExitEnvelope(buildExitFact({ exitClass: ok ? 'converged' : 'needs_ruling', reason: ok ? 'review_approved' : 'review_unverified', unresolvedRunIds: input.unresolvedRunIds }));
-  }
-  const reason = raw === 'rework_completed' ? 'rework_outcome_missing' : raw;
-  return buildExitEnvelope(buildExitFact({ exitClass: 'needs_ruling', reason, unresolvedRunIds: input.unresolvedRunIds }));
+  const m = mapLegacyReason(input.caseReason, ok);
+  return buildExitEnvelope(buildExitFact({ exitClass: m.cls, reason: m.reason, unresolvedRunIds: input.unresolvedRunIds }));
 }
 
-/** 读边界归一化历史 review_completed / rework_completed 为规范 ProtocolExitFact。 */
+/** 读边界归一化历史 waiting / review_completed / rework_completed 为规范 ProtocolExitFact。 */
 export function normalizeLegacyProtocolReason(input: {
-  readonly reason: string;
-  readonly stage: TurnStage;
-  readonly allReviewersExplicitlyApproved?: boolean;
-  readonly broadcastPostId?: number;
+  readonly reason: string | null | undefined; readonly stage: TurnStage; readonly allReviewersExplicitlyApproved?: boolean;
+  readonly deliveryPostId?: number; readonly solicitPostId?: number; readonly broadcastPostId?: number;
 }): ProtocolExitFact {
-  if (input.reason === 'review_completed') {
-    const approved = input.allReviewersExplicitlyApproved === true && Boolean(input.broadcastPostId);
-    return buildProtocolExitFact({ class: approved ? 'converged' : 'needs_ruling', reason: approved ? 'review_approved' : 'review_unverified', anchor: { stage: input.stage, broadcastPostId: input.broadcastPostId } });
-  }
-  const mapped = input.reason === 'rework_completed' ? 'rework_outcome_missing' : input.reason;
-  return buildProtocolExitFact({ class: 'needs_ruling', reason: mapped, anchor: { stage: input.stage } });
+  const m = mapLegacyReason(input.reason, input.allReviewersExplicitlyApproved === true && Boolean(input.broadcastPostId));
+  return buildProtocolExitFact({
+    class: m.cls, reason: m.reason,
+    anchor: { stage: input.stage, deliveryPostId: input.deliveryPostId, solicitPostId: input.solicitPostId, broadcastPostId: input.broadcastPostId },
+  });
 }
 
 /** 读边界跨端幂等兼容：旧控制帖缺 ephemeralTriState 仅对齐 unspecified / persistent，绝不模糊 ephemeral=true。 */
@@ -60,17 +51,25 @@ export function isLegacyCompatibleCanonicalIntent(storedIntentJson: string, inco
     if (!stored || typeof stored !== 'object' || !incoming || typeof incoming !== 'object') return false;
     if ('ephemeralTriState' in stored || incoming['ephemeralTriState'] === 'ephemeral') return false;
     const comparable: Record<string, unknown> = {};
-    for (const k of Object.keys(incoming).sort()) if (k !== 'ephemeralTriState') comparable[k] = incoming[k];
+    for (const k of Object.keys(incoming).sort()) {
+      if (k === 'ephemeralTriState' || (k === 'codexDefaultEphemeral' && !('codexDefaultEphemeral' in stored))) continue;
+      if (k === 'codexDefaultEphemeral' && stored[k] === false && incoming['ephemeralTriState'] === 'unspecified') { comparable[k] = false; continue; }
+      if (k === 'members' && Array.isArray(incoming[k]) && Array.isArray(stored[k])) {
+        const sm = stored[k] as Record<string, unknown>[], im = incoming[k] as Record<string, unknown>[];
+        if (sm.length !== im.length) return false;
+        const norm = im.map((m, i) => ('ephemeralTriState' in sm[i]! ? m : m['ephemeralTriState'] === 'ephemeral' ? null : (({ ephemeralTriState: _, ...r }) => r)(m)));
+        if (norm.some((x) => x === null)) return false;
+        comparable[k] = norm; continue;
+      }
+      comparable[k] = incoming[k];
+    }
     return JSON.stringify(stored) === JSON.stringify(comparable);
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 /** 读边界兼容：仅 Codex 历史持久 single（策略持久且缺 binding.ephemeral）剥离误标 sessionMode:'ephemeral'。 */
 export function normalizeLegacySingleBinding<T extends Readonly<Record<string, unknown>>>(
-  binding: T,
-  ctx: { readonly template?: string; readonly adapter?: string; readonly policyEphemeral: boolean },
+  binding: T, ctx: { readonly template?: string; readonly adapter?: string; readonly policyEphemeral: boolean },
 ): T {
   if (ctx.template !== 'single' || ctx.adapter !== 'codex-gpt' || ctx.policyEphemeral) return binding;
   if (binding['ephemeral'] !== undefined || binding['sessionMode'] !== 'ephemeral') return binding;

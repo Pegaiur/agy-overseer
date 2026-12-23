@@ -7,14 +7,15 @@ import {
   ERROR_CODES,
   compileCasePlan,
   isLegacyCompatibleCanonicalIntent,
-  type CaseState,
+  shouldPersistCodexDefaultEphemeral,
+  validateExternalCodexEphemeralInput,
   type CaseTemplate,
   type DriverRegistryPort,
   type RawCaseMemberInput,
   type RawCasePlanInput,
   type ResumeNextAction,
-  type RunStatus,
   type StorePort,
+  type WorkerExecutionSnapshot,
   type WorkspaceKind,
   type WorkspaceProbeResult,
   type WorktreeAttachment,
@@ -23,6 +24,19 @@ import { foldPathKey } from '@ovsr/platform';
 import type { StartMultiCaseResult, StoreHandle } from '@ovsr/store';
 import type { CaseEngine } from './case-engine.ts';
 import { deriveProjectId, type WorktreeManager } from './dispatch-context.ts';
+import { handleFullQueryView } from './service-query.ts';
+import {
+  computeHermesReservationMemoryKey,
+  evaluateInitialCodexEphemeral,
+} from './session-wiring.ts';
+import {
+  WorkersConfigLoader,
+  computeAvailableWorkerAlternatives,
+  isWorkerSlotSelector,
+  resolveWorkerAndBuildSnapshot,
+} from './workers.ts';
+
+export { handleFullQueryView } from './service-query.ts';
 
 function asOptStr(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -56,6 +70,7 @@ export async function handleMultiTemplateCaseStart(params: {
   readonly store: StorePort;
   readonly engine: CaseEngine;
   readonly drivers: DriverRegistryPort;
+  readonly workersLoader?: WorkersConfigLoader;
   readonly worktreeManager?: WorktreeManager;
   readonly probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly assertNotDraining: () => void;
@@ -67,6 +82,7 @@ export async function handleMultiTemplateCaseStart(params: {
     store,
     engine,
     drivers,
+    workersLoader,
     worktreeManager,
     probeWorkspaceFn,
     assertNotDraining,
@@ -78,12 +94,17 @@ export async function handleMultiTemplateCaseStart(params: {
   const rawMembers = Array.isArray(input['members'])
     ? (input['members'] as readonly RawCaseMemberInput[])
     : [];
+  const cwd = resolvedWorkspace.cwd;
+  const foldedCwd = foldPathKey(cwd);
 
-  const planInput: RawCasePlanInput = {
+  const buildPlanInput = (
+    members: readonly RawCaseMemberInput[],
+    codexDefaultEphemeralVal: boolean | undefined,
+  ): RawCasePlanInput => ({
     template,
     brief: typeof input['brief'] === 'string' ? input['brief'] : '',
     title: asOptStr(input['title']),
-    members: rawMembers,
+    members,
     config:
       input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
         ? (input['config'] as Record<string, unknown>)
@@ -110,17 +131,34 @@ export async function handleMultiTemplateCaseStart(params: {
     sourceRunId: asOptStr(input['sourceRunId']),
     sourceMode: asOptStr(input['sourceMode']) as 'default' | 'changes' | undefined,
     ephemeral: asOptBool(input['ephemeral']),
-    codexDefaultEphemeral: asOptBool(input['codexDefaultEphemeral']),
+    codexDefaultEphemeral: codexDefaultEphemeralVal,
     threadId: asOptStr(input['threadId']),
     actorSubject: asOptStr(input['actorSubject']) ?? asOptStr(actorObj['subject']),
     conversationId: asOptStr(input['conversationId']) ?? asOptStr(actorObj['conversationId']),
-  };
+  });
 
-  const compiled = compileCasePlan(planInput, { defaultProtocolVersion: 1 });
-  const cwd = resolvedWorkspace.cwd;
-  const foldedCwd = foldPathKey(cwd);
+  const rawConfigObj =
+    input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+      ? (input['config'] as Record<string, unknown>)
+      : undefined;
+  // 与 compileCasePlan#readConfigOrTop 对齐：config 优先于顶层字段
+  const explicitCodexDefEph =
+    asOptBool(rawConfigObj?.['codexDefaultEphemeral']) ?? asOptBool(input['codexDefaultEphemeral']);
+  const effectiveIndependentReview =
+    template === 'review_loop'
+      ? true
+      : (asOptBool(rawConfigObj?.['independentReview']) ?? asOptBool(input['independentReview']) ?? false);
+  const computedCodexDefEph =
+    explicitCodexDefEph !== undefined
+      ? explicitCodexDefEph
+      : shouldPersistCodexDefaultEphemeral({
+          template,
+          independentReview: effectiveIndependentReview,
+          ephemeral: asOptBool(input['ephemeral']),
+          threadId: asOptStr(input['threadId']),
+        });
 
-  // 先查幂等控制帖，同意图同 cwd 直接重放原回执
+  // 先于最新 workers.json 校验、探测与建树检查既有 requestId 控制帖
   const existingReq = store.queryRequest(requestId, 'internal_gather');
   if (existingReq) {
     const storedIntent =
@@ -131,17 +169,51 @@ export async function handleMultiTemplateCaseStart(params: {
       typeof existingReq.payload['frozenCwd'] === 'string'
         ? foldPathKey(existingReq.payload['frozenCwd'])
         : '';
+    const origIntentObj =
+      existingReq.payload['intent'] && typeof existingReq.payload['intent'] === 'object'
+        ? (existingReq.payload['intent'] as Record<string, unknown>)
+        : undefined;
+    const origMembers = Array.isArray(origIntentObj?.['members'])
+      ? (origIntentObj!['members'] as Array<Record<string, unknown>>)
+      : undefined;
+    const replayMembers: RawCaseMemberInput[] = rawMembers.map((m, idx) => {
+      // 显式传了 m.id 时仅按 ID 精确匹配、绝不覆写 m.id 或回退位置匹配；仅当 !m.id 时按位置补齐默认 ID
+      const orig = m.id
+        ? origMembers?.find((om) => om['id'] === m.id)
+        : origMembers?.[idx];
+      const origAdapter = typeof orig?.['adapter'] === 'string' ? orig['adapter'] : undefined;
+      const origId = !m.id && typeof orig?.['id'] === 'string' ? orig['id'] : m.id;
+      const hasRecordedExplicitAdapter =
+        orig !== undefined && Object.prototype.hasOwnProperty.call(orig, 'explicitAdapter');
+      const recordedExplicitAdapter = hasRecordedExplicitAdapter
+        ? (typeof orig!['explicitAdapter'] === 'string' ? orig!['explicitAdapter'] : undefined)
+        : undefined;
+      const canRestoreAdapter =
+        Boolean(origAdapter) &&
+        (hasRecordedExplicitAdapter
+          ? m.adapter === recordedExplicitAdapter
+          : !m.adapter);
+      return {
+        ...m,
+        ...(origId ? { id: origId } : {}),
+        ...(canRestoreAdapter ? { adapter: origAdapter } : {}),
+      };
+    });
+    const replayCompiled = compileCasePlan(
+      buildPlanInput(replayMembers, computedCodexDefEph),
+      { defaultProtocolVersion: 1 },
+    );
     if (
       existingReq.action === 'start' &&
       storedCwd === foldedCwd &&
-      isLegacyCompatibleCanonicalIntent(storedIntent, compiled.canonicalIntent)
+      isLegacyCompatibleCanonicalIntent(storedIntent, replayCompiled.canonicalIntent)
     ) {
       const r = existingReq.receipt;
       return {
         accepted: true,
         requestId,
         caseId: String(r['caseId'] ?? existingReq.caseId),
-        template: (r['template'] as CaseTemplate) ?? compiled.template,
+        template: (r['template'] as CaseTemplate) ?? replayCompiled.template,
         revision: Number(r['revision'] ?? 1),
         segment: Number(r['segment'] ?? 1),
         waitId: String(r['waitId'] ?? `${existingReq.caseId}.s1`),
@@ -156,6 +228,113 @@ export async function handleMultiTemplateCaseStart(params: {
     });
   }
 
+  // 单次 start 按需热读并固定同一 workers.json 快照，解析全部成员槽位并冻结执行快照
+  const loader = workersLoader ?? new WorkersConfigLoader();
+  const loadedWorkers = await loader.loadHot();
+  const executionSnapshotsByMember: Record<string, Readonly<Record<string, unknown>>> = {};
+  const rawWsSource = rawConfigObj?.['workspace'] !== undefined ? rawConfigObj['workspace'] : input['workspace'];
+  const rawWsObj =
+    rawWsSource && typeof rawWsSource === 'object' && !Array.isArray(rawWsSource)
+      ? (rawWsSource as Record<string, unknown>)
+      : null;
+  const reuseWsEarly =
+    rawWsObj?.['mode'] === 'reuse' && typeof rawWsObj['workspaceId'] === 'string'
+      ? store.queryWorkspace(rawWsObj['workspaceId'])
+      : null;
+  const effectiveImgsEarly =
+    rawConfigObj && Object.prototype.hasOwnProperty.call(rawConfigObj, 'imagePaths') && rawConfigObj['imagePaths'] !== undefined
+      ? asOptStrArr(rawConfigObj['imagePaths'])
+      : asOptStrArr(input['imagePaths']);
+  const hasImgsEarly = Boolean(effectiveImgsEarly?.length);
+  const effectiveIsoEarly = asOptStr(rawConfigObj?.['isolation']) ?? asOptStr(input['isolation']);
+  const needsWtEarly =
+    rawWsObj?.['mode'] === 'worktree' ||
+    effectiveIsoEarly === 'worktree' ||
+    (rawWsObj?.['mode'] === 'reuse' && reuseWsEarly?.kind === 'worktree');
+
+  const resolvedMembers: RawCaseMemberInput[] = [];
+  const intentMembers: RawCaseMemberInput[] = [];
+  const explicitAdapterByMember: Record<string, string | null> = {};
+  for (let i = 0; i < rawMembers.length; i += 1) {
+    const m = rawMembers[i]!;
+    const memberId = m.id ?? `m${i + 1}`;
+    explicitAdapterByMember[memberId] = m.adapter ?? null;
+    const slotSelector = m.workerId ?? m.profile;
+    if (slotSelector && isWorkerSlotSelector(slotSelector)) {
+      const resolved = await resolveWorkerAndBuildSnapshot({
+        loaded: loadedWorkers,
+        workerId: slotSelector,
+        drivers,
+        overrides: {
+          ...(m.model ? { model: m.model } : {}),
+          ...(m.thoughtLevel ? { thoughtLevel: m.thoughtLevel } : {}),
+          ...(m.memoryScope !== undefined ? { memoryScope: m.memoryScope as WorkerExecutionSnapshot['memoryScope'] } : {}),
+          // inlinePeer 取预设开启与成员未禁用的交集：成员仅允许进一步关闭，严禁覆盖预设关闭的 inlinePeer:false
+          ...(m.inlinePeer === false ? { inlinePeer: false } : {}),
+        },
+        requiredCapabilities: {
+          ...(hasImgsEarly ? { supportsImages: true } : {}),
+          ...(needsWtEarly ? { supportsWorktree: true } : {}),
+          ...(m.resumeSessionId || m.sessionId ? { resumeSession: true } : {}),
+        },
+      });
+      const effectiveInlinePeer = resolved.slot.inlinePeer && m.inlinePeer !== false;
+      executionSnapshotsByMember[memberId] = {
+        ...(resolved.executionSnapshot as unknown as Record<string, unknown>),
+        inlinePeer: effectiveInlinePeer,
+      };
+      intentMembers.push({
+        ...m,
+        id: memberId,
+        adapter: resolved.slot.adapter,
+      });
+      resolvedMembers.push({
+        ...m,
+        id: memberId,
+        adapter: resolved.slot.adapter,
+        ...(m.model === undefined && resolved.slot.model ? { model: resolved.slot.model } : {}),
+        ...(m.thoughtLevel === undefined && resolved.slot.effort
+          ? { thoughtLevel: resolved.slot.effort }
+          : {}),
+        ...(m.mode === undefined && resolved.slot.mode ? { mode: resolved.slot.mode } : {}),
+        ...(m.memoryScope === undefined && resolved.slot.memoryScope !== null
+          ? { memoryScope: resolved.slot.memoryScope }
+          : {}),
+        inlinePeer: effectiveInlinePeer,
+      });
+    } else {
+      intentMembers.push(m);
+      resolvedMembers.push(m);
+    }
+  }
+
+  const planInput = buildPlanInput(resolvedMembers, computedCodexDefEph);
+  const compiled = compileCasePlan(planInput, { defaultProtocolVersion: 1 });
+  // 规范意图仅纳入调用方显式入参 + 生效 adapter，绝不混入可变槽位默认值，确保同号幂等重放稳定命中
+  const canonicalIntentOnly = compileCasePlan(
+    buildPlanInput(intentMembers, computedCodexDefEph),
+    { defaultProtocolVersion: 1 },
+  ).canonicalIntent;
+
+  const singleMemberEph =
+    compiled.template === 'single' && compiled.members[0]
+      ? compiled.members[0].ephemeralTriState === 'ephemeral'
+        ? true
+        : compiled.members[0].ephemeralTriState === 'persistent'
+          ? false
+          : undefined
+      : undefined;
+  validateExternalCodexEphemeralInput({
+    template: compiled.template,
+    ...(compiled.template === 'single' && compiled.members[0]
+      ? { adapter: compiled.members[0].adapter }
+      : { memberAdapters: compiled.members.map((m) => m.adapter) }),
+    ephemeral: planInput.ephemeral ?? singleMemberEph,
+    threadId:
+      planInput.threadId ??
+      (compiled.template === 'single' ? compiled.members[0]?.threadId : undefined),
+  });
+
   if (!fs.existsSync(cwd)) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `目标工作区目录不存在：${cwd}`, {
       reason: 'workspace_not_found',
@@ -167,17 +346,23 @@ export async function handleMultiTemplateCaseStart(params: {
       ? store.queryWorkspace(compiled.workspaceId)
       : null;
 
-  // 校验所有成员驱动已注册，并执行实时 probe + 能力交集预检（避免缺失 CLI 或能力不符先建树/入账再异步失败）
+  // 校验所有未由槽位预检过的成员驱动已注册并执行 probe + 能力交集预检
   const hasImages = Boolean(compiled.imagePaths && compiled.imagePaths.length > 0);
   const needsWorktreeCap =
     compiled.workspaceMode === 'worktree' ||
     (compiled.workspaceMode === 'reuse' && reuseWs?.kind === 'worktree');
   const probeCache = new Map<string, Awaited<ReturnType<NonNullable<DriverRegistryPort['probe']>>>>();
   for (const m of compiled.members) {
+    if (executionSnapshotsByMember[m.id]) continue;
     if (!drivers.hasAdapter(m.adapter)) {
+      const alternatives = await computeAvailableWorkerAlternatives(
+        loadedWorkers.config,
+        m.workerId,
+        drivers,
+      );
       throw new ContractError(ERROR_CODES.DRIVER_UNAVAILABLE, `成员 ${m.id} 驱动 ${m.adapter} 不可用。`, {
         reason: 'driver_unavailable',
-        details: { adapter: m.adapter, memberId: m.id },
+        details: { adapter: m.adapter, memberId: m.id, ...(alternatives.length > 0 ? { alternatives } : {}) },
       });
     }
     let probeResult = probeCache.get(m.adapter);
@@ -197,6 +382,11 @@ export async function handleMultiTemplateCaseStart(params: {
         ...(Object.keys(required).length > 0 ? { required } : {}),
       });
       if (!eff.ok) {
+        const alternatives = await computeAvailableWorkerAlternatives(
+          loadedWorkers.config,
+          m.workerId,
+          drivers,
+        );
         if (eff.reason === 'driver_unavailable') {
           throw new ContractError(
             ERROR_CODES.DRIVER_UNAVAILABLE,
@@ -209,6 +399,7 @@ export async function handleMultiTemplateCaseStart(params: {
                 unsatisfied: eff.unsatisfied,
                 warnings: eff.warnings,
                 ...(eff.candidates ? { candidates: eff.candidates } : {}),
+                ...(alternatives.length > 0 ? { alternatives } : {}),
               },
             },
           );
@@ -224,21 +415,107 @@ export async function handleMultiTemplateCaseStart(params: {
               unsatisfied: eff.unsatisfied,
               warnings: eff.warnings,
               ...(eff.candidates ? { candidates: eff.candidates } : {}),
+              ...(alternatives.length > 0 ? { alternatives } : {}),
             },
           },
         );
       }
     } else if (probeResult && !probeResult.available) {
+      const alternatives = await computeAvailableWorkerAlternatives(
+        loadedWorkers.config,
+        m.workerId,
+        drivers,
+      );
       throw new ContractError(
         ERROR_CODES.DRIVER_UNAVAILABLE,
         `成员 ${m.id} 驱动 ${m.adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
         {
           reason: probeResult.reason ?? 'driver_unavailable',
-          details: { adapter: m.adapter, memberId: m.id, warnings: probeResult.warnings },
+          details: {
+            adapter: m.adapter,
+            memberId: m.id,
+            warnings: probeResult.warnings,
+            ...(alternatives.length > 0 ? { alternatives } : {}),
+          },
         },
       );
     }
   }
+
+  // 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey（独立盲审强制 run 域）
+  const initialStage =
+    compiled.template === 'single'
+      ? 'single'
+      : compiled.template === 'consult'
+        ? 'consult'
+        : compiled.template === 'review_loop'
+          ? 'implement'
+          : compiled.startMode === 'blind_parallel'
+            ? 'salon_blind'
+            : 'salon_turn';
+  const initialBlind =
+    initialStage === 'salon_blind' ||
+    (initialStage === 'consult' && compiled.independentReview);
+  const caseId = `case-${crypto.randomUUID()}`;
+  const runIdsByMember: Record<string, string> = {};
+  for (const m of compiled.members) {
+    runIdsByMember[m.id] = `run-${crypto.randomUUID()}`;
+  }
+  const effectiveEphemeralByMember: Record<string, boolean> = {};
+  for (const m of compiled.members) {
+    const memberEph =
+      m.ephemeralTriState === 'ephemeral'
+        ? true
+        : m.ephemeralTriState === 'persistent'
+          ? false
+          : undefined;
+    effectiveEphemeralByMember[m.id] = evaluateInitialCodexEphemeral({
+      adapter: m.adapter,
+      template: compiled.template,
+      stage: initialStage,
+      independentReview: initialBlind,
+      memberEphemeral: memberEph,
+      memberThreadId: m.threadId,
+      caseEphemeral: planInput.ephemeral,
+      caseThreadId: compiled.threadId,
+      codexDefaultEphemeral: compiled.codexDefaultEphemeral,
+    });
+  }
+  const buildMemoryKeysByMember = (checkoutKey: string, projectId: string): Record<string, string | null> => {
+    const map: Record<string, string | null> = {};
+    for (const m of compiled.members) {
+      if (m.adapter !== 'hermes-acp') continue;
+      const hm = computeHermesReservationMemoryKey({
+        runId: runIdsByMember[m.id]!,
+        adapter: m.adapter,
+        caseId,
+        memberId: m.id,
+        workerId: m.workerId,
+        checkoutKey,
+        projectId,
+        cwd,
+        independentBlind: initialBlind,
+        explicitMemoryKey: initialBlind ? null : m.memoryKey,
+        memberMemoryScope: m.memoryScope,
+        presetMemoryScope:
+          typeof executionSnapshotsByMember[m.id]?.['memoryScope'] === 'string'
+            ? (executionSnapshotsByMember[m.id]!['memoryScope'] as string)
+            : null,
+      });
+      map[m.id] = hm.memoryKey;
+    }
+    return map;
+  };
+
+  const controlIntentMeta = {
+    members: compiled.members.map((m) => ({
+      id: m.id,
+      adapter: m.adapter,
+      explicitAdapter: explicitAdapterByMember[m.id] ?? null,
+      workerId: m.workerId,
+      ...(m.sessionKey ? { sessionKey: m.sessionKey } : {}),
+    })),
+  };
 
   // 若指定了 sourceRunId，启动前严格校验来源存在且未受盲审屏蔽（Fail-Closed）
   if (compiled.sourceRunId) {
@@ -311,6 +588,7 @@ export async function handleMultiTemplateCaseStart(params: {
 
     assertNotDraining();
     return engine.startMultiMemberCase({
+      caseId,
       requestId,
       instanceId: engine.instanceId,
       projectId: wsProjectId,
@@ -328,6 +606,12 @@ export async function handleMultiTemplateCaseStart(params: {
       baseCommit: ws.baseCommit,
       planInput,
       compiledPlan: compiled,
+      canonicalIntentOverride: canonicalIntentOnly,
+      controlIntentMeta,
+      runIdsByMember,
+      executionSnapshotsByMember,
+      memoryKeysByMember: buildMemoryKeysByMember(ws.checkoutKey, wsProjectId),
+      effectiveEphemeralByMember,
       actorSubject: planInput.actorSubject,
       conversationId: planInput.conversationId,
     });
@@ -360,6 +644,7 @@ export async function handleMultiTemplateCaseStart(params: {
       };
       const started = engine.startMultiMemberCase(
         {
+          caseId,
           requestId,
           instanceId: engine.instanceId,
           projectId,
@@ -384,6 +669,12 @@ export async function handleMultiTemplateCaseStart(params: {
           },
           planInput,
           compiledPlan: compiled,
+          canonicalIntentOverride: canonicalIntentOnly,
+          controlIntentMeta,
+          runIdsByMember,
+          executionSnapshotsByMember,
+          memoryKeysByMember: buildMemoryKeysByMember(createdWt.checkoutKey, projectId),
+          effectiveEphemeralByMember,
           actorSubject: planInput.actorSubject,
           conversationId: planInput.conversationId,
         },
@@ -398,6 +689,7 @@ export async function handleMultiTemplateCaseStart(params: {
   }
 
   return engine.startMultiMemberCase({
+    caseId,
     requestId,
     instanceId: engine.instanceId,
     projectId,
@@ -407,218 +699,15 @@ export async function handleMultiTemplateCaseStart(params: {
     workspaceKind: 'direct',
     planInput,
     compiledPlan: compiled,
+    canonicalIntentOverride: canonicalIntentOnly,
+    controlIntentMeta,
+    runIdsByMember,
+    executionSnapshotsByMember,
+    memoryKeysByMember: buildMemoryKeysByMember(probed.checkoutKey, projectId),
+    effectiveEphemeralByMember,
     actorSubject: planInput.actorSubject,
     conversationId: planInput.conversationId,
   });
-}
-
-/** 统一处理全部 10 个 overseer_query 视图（全出口经单一盲审过滤器输出）。 */
-export function handleFullQueryView(params: {
-  readonly input: Record<string, unknown>;
-  readonly store: StorePort;
-  readonly drivers: DriverRegistryPort;
-}): unknown {
-  const { input, store, drivers } = params;
-  const fullStore = store as Partial<StoreHandle>;
-  const view = asOptStr(input['view']) ?? 'projects';
-
-  switch (view) {
-    case 'request': {
-      const requestId = asOptStr(input['requestId']);
-      if (!requestId) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(request) 必须指定 requestId。');
-      }
-      const found = fullStore.queryRequestView
-        ? fullStore.queryRequestView(requestId, 'external')
-        : store.queryRequest(requestId, 'external');
-      if (!found) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到请求记录：${requestId}`, {
-          reason: 'request_not_found',
-          details: { requestId },
-        });
-      }
-      return found;
-    }
-
-    case 'status': {
-      const runId = asOptStr(input['runId']);
-      if (!runId) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(status) 必须指定 runId。');
-      }
-      const found = fullStore.queryRunStatusView
-        ? fullStore.queryRunStatusView(runId, 'external')
-        : store.queryRunStatus(runId);
-      if (!found) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`, {
-          reason: 'run_not_found',
-        });
-      }
-      return found;
-    }
-
-    case 'detail': {
-      const runId = asOptStr(input['runId']);
-      if (!runId) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(detail) 必须指定 runId。');
-      }
-      const found = fullStore.queryRunDetailView
-        ? fullStore.queryRunDetailView(runId, 'external')
-        : store.queryRunDetail(runId);
-      if (!found) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`, {
-          reason: 'run_not_found',
-        });
-      }
-      return found;
-    }
-
-    case 'case_status': {
-      const caseId = asOptStr(input['caseId']);
-      if (!caseId) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_status) 必须指定 caseId。');
-      }
-      const found = fullStore.queryCaseStatusView
-        ? fullStore.queryCaseStatusView(caseId)
-        : store.queryCaseStatus(caseId);
-      if (!found) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
-          reason: 'case_not_found',
-        });
-      }
-      return found;
-    }
-
-    case 'case_detail': {
-      const caseId = asOptStr(input['caseId']);
-      if (!caseId) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_detail) 必须指定 caseId。');
-      }
-      const detailMode = asOptStr(input['detail']) as 'compact' | 'full' | undefined;
-      const found = fullStore.queryCaseDetailView
-        ? fullStore.queryCaseDetailView(caseId, {
-            afterPostId: asOptNum(input['afterPostId']),
-            limit: asOptNum(input['limit']),
-            detail: detailMode,
-            viewer: 'external',
-          })
-        : store.queryCaseDetail(caseId);
-      if (!found) {
-        throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
-          reason: 'case_not_found',
-        });
-      }
-      return found;
-    }
-
-    case 'list': {
-      if (fullStore.queryListRunsView) {
-        return fullStore.queryListRunsView({
-          projectId: asOptStr(input['projectId']),
-          conversationId: asOptStr(input['conversationId']),
-          adapter: asOptStr(input['adapter']),
-          status: asOptStr(input['status']) as RunStatus | undefined,
-          threadId: asOptStr(input['threadId']),
-          detail: asOptStr(input['detail']) as 'compact' | 'full' | undefined,
-          limit: asOptNum(input['limit']),
-          cursor: asOptStr(input['cursor']),
-          viewer: 'external',
-        });
-      }
-      return store.listRuns({
-        caseId: asOptStr(input['caseId']),
-        status: asOptStr(input['status']) as RunStatus | undefined,
-        limit: asOptNum(input['limit']),
-        cursor: asOptStr(input['cursor']),
-      });
-    }
-
-    case 'case_list': {
-      if (fullStore.queryCaseListView) {
-        return fullStore.queryCaseListView({
-          projectId: asOptStr(input['projectId']),
-          conversationId: asOptStr(input['conversationId']),
-          state: asOptStr(input['state']) as CaseState | undefined,
-          template: asOptStr(input['template']) as CaseTemplate | undefined,
-          detail: asOptStr(input['detail']) as 'compact' | 'full' | undefined,
-          limit: asOptNum(input['limit']),
-          cursor: asOptStr(input['cursor']),
-        });
-      }
-      return store.listCases({
-        projectId: asOptStr(input['projectId']),
-        state: asOptStr(input['state']) as CaseState | undefined,
-        limit: asOptNum(input['limit']),
-        cursor: asOptStr(input['cursor']),
-      });
-    }
-
-    case 'artifact': {
-      if (!fullStore.queryArtifactView) {
-        throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持 artifact 视图。');
-      }
-      return fullStore.queryArtifactView({
-        runId: asOptStr(input['runId']),
-        postId: asOptNum(input['postId']),
-        kind: (asOptStr(input['kind']) as 'report' | 'diff' | undefined) ?? 'report',
-        offset: asOptNum(input['offset']),
-        limit: asOptNum(input['limit']),
-        viewer: 'external',
-      });
-    }
-
-    case 'projects': {
-      if (fullStore.queryProjectsView) {
-        const includeWorkers = asOptBool(input['includeWorkers']) === true;
-        const workersSnapshot = includeWorkers
-          ? {
-              workersRevision: 0,
-              workersSource: 'default',
-              workersStatus: 'ok',
-              driverPriority: ['agy-acp', 'codex-gpt', 'hermes-acp'],
-              workers: [],
-              driversAvailable: ['agy-acp', 'codex-gpt', 'hermes-acp'].filter((id) =>
-                drivers.hasAdapter(id),
-              ),
-            }
-          : undefined;
-        return fullStore.queryProjectsView({
-          includeActivity: asOptBool(input['includeActivity']),
-          includeWorkers,
-          workersSnapshot,
-        });
-      }
-      const projects = store.listProjects();
-      return { projects, workspaces: [] };
-    }
-
-    case 'reconcile': {
-      const runId = asOptStr(input['runId']);
-      if (!runId) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(reconcile) 必须指定 runId。');
-      }
-      if (!fullStore.queryReconcileTarget) {
-        throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持 reconcile 视图。');
-      }
-      const target = fullStore.queryReconcileTarget(runId, 'external');
-      return {
-        runId: target.runId,
-        threadId: target.threadId,
-        turnId: target.turnId,
-        observedStatus: target.status,
-        hasFinalReply: target.status === 'completed',
-        preview: null,
-        replyExcerpt: null,
-        replyTruncated: false,
-        message: 'codex-gpt 实时外部对账将在 Wave 4 接入驱动后启用，当前返回账本已确认观测状态。',
-      };
-    }
-
-    default:
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `不支持的 query view=${view}。`, {
-        reason: 'unsupported_query_view',
-        details: { view },
-      });
-  }
 }
 
 export function parseResumeCaseInput(input: Record<string, unknown>): {

@@ -15,6 +15,7 @@ import {
   type TurnStage,
 } from '@ovsr/protocol';
 import type { StoreHandle } from '@ovsr/store';
+import { computeHermesReservationMemoryKey } from './session-wiring.ts';
 
 export const INLINE_PEER_DEFAULT_WAIT_MS = 90_000;
 export const INLINE_PEER_MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
@@ -383,8 +384,20 @@ export class PeerInlineHub {
 
     grant.inlineSeq += 1;
     const inlineSeq = grant.inlineSeq;
+    const childRunId = `run-${crypto.randomUUID()}`;
 
+    const hm = computeHermesReservationMemoryKey({
+      runId: childRunId,
+      adapter: targetMember.adapter,
+      caseId: grant.caseId,
+      memberId: targetMember.id,
+      workerId: targetMember.workerId,
+      independentBlind: true,
+      explicitMemoryKey: null,
+      memberMemoryScope: targetMember.memoryScope,
+    });
     const reserved = this.#store.reserveInlinePeerAsk({
+      childRunId,
       caseId: grant.caseId,
       segment: grant.segment,
       parentRunId,
@@ -398,8 +411,12 @@ export class PeerInlineHub {
       inlineSeq,
       parentStage: grant.parentStage,
       parentCycle: grant.parentCycle,
-      sessionKey: targetMember.sessionKey,
-      memoryKey: targetMember.memoryKey,
+      // ask_reply 临时隔离轮（Codex / AGY）均不继承主线程或主会话目录锁
+      sessionKey:
+        targetMember.adapter === 'codex-gpt' || targetMember.adapter === 'agy-acp'
+          ? null
+          : targetMember.sessionKey,
+      memoryKey: targetMember.adapter === 'hermes-acp' ? hm.memoryKey : targetMember.memoryKey,
     });
 
     grant.activeChildRunIds.add(reserved.childRunId);

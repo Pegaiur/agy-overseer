@@ -51,8 +51,14 @@ export interface StoreStartCasePortInput {
   readonly canonicalIntent: string;
   readonly actorSubject?: string;
   readonly conversationId?: string;
+  readonly caseId?: string;
+  readonly runId?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
+  readonly explicitMemoryKey?: string;
+  readonly workerId?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
   readonly maxRuns?: number;
   readonly workspaceKind?: WorkspaceKind;
   readonly baseCommit?: string | null;
@@ -61,6 +67,11 @@ export interface StoreStartCasePortInput {
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
   readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly codexDefaultEphemeral?: boolean;
+  readonly ephemeral?: boolean;
+  readonly threadId?: string;
+  readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
 }
 
 export interface StoreStartCasePortResult {
@@ -285,8 +296,11 @@ export interface StorePort {
   reserveKeys(input: {
     readonly runId: string;
     readonly instanceId: string;
-    readonly sessionKey?: string;
-    readonly memoryKey?: string;
+    readonly sessionKey?: string | null;
+    readonly replaceSessionKey?: boolean;
+    readonly memoryKey?: string | null;
+    readonly pendingThreadId?: string | null;
+    readonly bindingPatch?: Readonly<Record<string, unknown>>;
   }): void;
   updateRunBinding(input: {
     readonly runId: string;
@@ -305,6 +319,7 @@ export interface StorePort {
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
     readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
   }): void;
   markStopping(input: {
     readonly runId: string;

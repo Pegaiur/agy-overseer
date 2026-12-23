@@ -38,6 +38,11 @@ import {
   type BlindVisibilityContext,
   type VisibilityViewer,
 } from './visibility.ts';
+import {
+  checkGatherAllExplicitlyApproved,
+  inferLegacyWaitingStage,
+  resolveRunBindingAndEphemeralOnRead,
+} from './queries-legacy-helpers.ts';
 import type {
   CaseDetailReadOptions,
   CaseDetailView,
@@ -146,69 +151,6 @@ function mapWorkspaceRow(row: Record<string, unknown>): WorkspaceView {
   };
 }
 
-/** 核验单条评审回复是否无动作错误且显式 complete.approve（用于历史 review_completed 保守追认）。 */
-function isReplyExplicitApprove(entry: unknown): boolean {
-  if (!entry || typeof entry !== 'object') return false;
-  const obj = entry as Record<string, unknown>;
-  if (obj['actionError']) return false;
-  const payload =
-    obj['payload'] && typeof obj['payload'] === 'object'
-      ? (obj['payload'] as Record<string, unknown>)
-      : obj;
-  if (payload['actionError']) return false;
-
-  const pa = (obj['parsedAction'] ?? payload['parsedAction']) as Record<string, unknown> | undefined;
-  if (pa && typeof pa === 'object') {
-    if (pa['ok'] !== true || pa['implicit'] === true) return false;
-    const act = pa['action'] as Record<string, unknown> | undefined;
-    return act?.['action'] === 'complete' && act?.['outcome'] === 'approve';
-  }
-  const ovsr = (obj['ovsrAction'] ?? payload['ovsrAction']) as Record<string, unknown> | undefined;
-  if (ovsr && typeof ovsr === 'object') {
-    return ovsr['valid'] !== false && ovsr['implicit'] !== true && ovsr['action'] === 'complete' && ovsr['outcome'] === 'approve';
-  }
-  return obj['implicit'] !== true && obj['action'] === 'complete' && obj['outcome'] === 'approve';
-}
-
-/** 核验历史 review_completed 对应的非 ask_gather 广播是否非空且全员无动作错误、显式 complete.approve。 */
-function checkGatherAllExplicitlyApproved(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  segment: number,
-  broadcastPostId?: number,
-): { readonly broadcastPostId?: number; readonly allApproved: boolean } {
-  // 严禁跨 segment 回退查询历史广播，避免旧段批准污染新段裁决
-  const row = broadcastPostId
-    ? (db
-        .prepare(`SELECT id, ref_post_id, payload_json FROM posts WHERE id = ? AND case_id = ? AND kind = 'gather'`)
-        .get(broadcastPostId, caseId) as { id: number; ref_post_id: number | null; payload_json: string } | undefined)
-    : (db
-        .prepare(
-          `SELECT id, ref_post_id, payload_json FROM posts
-           WHERE case_id = ? AND segment = ? AND kind = 'gather'
-             AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'
-           ORDER BY id DESC LIMIT 1`,
-        )
-        .get(caseId, segment) as { id: number; ref_post_id: number | null; payload_json: string } | undefined);
-
-  if (!row) return { allApproved: false };
-  const gp = parseJsonObject(row.payload_json);
-  if (gp['kind'] === 'ask_gather') return { allApproved: false };
-
-  let replies: unknown[] = Array.isArray(gp['replies']) ? gp['replies'] : [];
-  if (replies.length === 0 && row.ref_post_id) {
-    const replyRows = db
-      .prepare(`SELECT payload_json FROM posts WHERE case_id = ? AND kind = 'reply' AND ref_post_id = ?`)
-      .all(caseId, row.ref_post_id) as Array<{ payload_json: string }>;
-    replies = replyRows.map((r) => parseJsonObject(r.payload_json));
-  }
-
-  return {
-    broadcastPostId: row.id,
-    allApproved: replies.length > 0 && replies.every((r) => isReplyExplicitApprove(r)),
-  };
-}
-
 function resolveCaseExitEnvelope(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -216,6 +158,8 @@ function resolveCaseExitEnvelope(
   config: Readonly<Record<string, unknown>>,
   segment: number,
   revision: number,
+  currentV: number,
+  currentQ: number,
   activeRunCount: number,
   state: CaseState,
   reason: string | null,
@@ -331,13 +275,35 @@ function resolveCaseExitEnvelope(
     const approveCheck =
       reason === 'review_completed'
         ? checkGatherAllExplicitlyApproved(db, caseId, segment)
-        : { allApproved: false };
-    return normalizeLegacyWaitingExit({
-      rawExit: undefined,
-      caseReason: reason,
-      unresolvedRunIds,
+        : { broadcastPostId: undefined, allApproved: false };
+    const stage = inferLegacyWaitingStage(db, caseId, segment, template, config, reason);
+    const fact = normalizeLegacyProtocolReason({
+      reason,
+      stage,
       allReviewersExplicitlyApproved: approveCheck.allApproved,
+      deliveryPostId: currentV > 0 ? currentV : undefined,
+      solicitPostId: currentQ > 0 ? currentQ : undefined,
+      broadcastPostId: approveCheck.broadcastPostId,
     });
+    const env = buildProtocolExitEnvelope({
+      fact,
+      segment,
+      revision,
+      activeRunCount,
+      unresolvedRunIds,
+      blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
+    });
+    return {
+      class: env.class,
+      exitClass: env.class,
+      reason: env.reason,
+      anchor: env.anchor,
+      segment: env.segment,
+      revision: env.revision,
+      activeRunCount: env.activeRunCount,
+      suggestedActions: env.suggestedActions as readonly ProtocolSuggestedAction[],
+      ...(env.unresolvedRunIds.length > 0 ? { unresolvedRunIds: env.unresolvedRunIds } : {}),
+    };
   }
 
   return buildExitEnvelope({
@@ -382,6 +348,8 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
     config,
     segment,
     revision,
+    Number(row['current_v']),
+    Number(row['current_q']),
     activeRunCount,
     state,
     reason,
@@ -500,6 +468,13 @@ export function queryRunDetailRead(
     workspace = wsRow ? mapWorkspaceRow(wsRow) : null;
   }
 
+  const bindingState = resolveRunBindingAndEphemeralOnRead(db, {
+    case_id: statusView.caseId,
+    adapter: statusView.adapter,
+    input_json: row['input_json'] as string,
+    binding_json: row['binding_json'] as string,
+  });
+
   const rawDetail: RunDetailView = {
     ...statusView,
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
@@ -509,7 +484,7 @@ export function queryRunDetailRead(
     turnId: (row['turn_id'] as string | null) ?? null,
     input: parseJsonObject(row['input_json'] as string),
     execution: parseJsonObject(row['execution_json'] as string),
-    binding: parseJsonObject(row['binding_json'] as string),
+    binding: bindingState.binding,
     result:
       typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null,
     workspace,

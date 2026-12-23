@@ -22,6 +22,11 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import {
+  checkSessionAndMemoryConflicts,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
+} from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
 
@@ -38,6 +43,12 @@ export interface StartMultiCaseInput {
   readonly planInput: RawCasePlanInput;
   readonly compiledPlan?: CompiledCasePlan;
   readonly caseId?: string;
+  readonly canonicalIntentOverride?: string;
+  readonly runIdsByMember?: Readonly<Record<string, string>>;
+  readonly executionSnapshotsByMember?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly memoryKeysByMember?: Readonly<Record<string, string | null>>;
+  readonly effectiveEphemeralByMember?: Readonly<Record<string, boolean>>;
+  readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly actorSubject?: string;
   readonly conversationId?: string;
   readonly now?: string;
@@ -87,56 +98,6 @@ interface WorkspaceLockRow {
   readonly owner_case_id: string | null;
   readonly writer_run_id: string | null;
   readonly lifecycle_json: string;
-}
-
-function normalizeOptionalKey(value: string | null | undefined): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function checkBatchKeyConflicts(
-  db: SqliteDatabaseLike,
-  keys: ReadonlyArray<{ readonly sessionKey: string | null; readonly memoryKey: string | null }>,
-): void {
-  const seenSess = new Set<string>();
-  const seenMem = new Set<string>();
-  for (const item of keys) {
-    if (item.sessionKey) {
-      if (seenSess.has(item.sessionKey)) {
-        throw new ContractError(ERROR_CODES.BUSY, `批次内 session_key 重复：${item.sessionKey}`, {
-          reason: 'session_busy',
-        });
-      }
-      seenSess.add(item.sessionKey);
-      const rows = db
-        .prepare(`SELECT id FROM runs WHERE session_key = ? AND released_at IS NULL`)
-        .all(item.sessionKey) as Array<{ id: string }>;
-      if (rows.length > 0) {
-        throw new ContractError(ERROR_CODES.BUSY, `session_key 已被占用：${item.sessionKey}`, {
-          reason: 'session_busy',
-          details: { conflictingRunIds: rows.map((r) => r.id) },
-        });
-      }
-    }
-    if (item.memoryKey) {
-      if (seenMem.has(item.memoryKey)) {
-        throw new ContractError(ERROR_CODES.BUSY, `批次内 memory_key 重复：${item.memoryKey}`, {
-          reason: 'memory_busy',
-        });
-      }
-      seenMem.add(item.memoryKey);
-      const rows = db
-        .prepare(`SELECT id FROM runs WHERE memory_key = ? AND released_at IS NULL`)
-        .all(item.memoryKey) as Array<{ id: string }>;
-      if (rows.length > 0) {
-        throw new ContractError(ERROR_CODES.BUSY, `memory_key 已被占用：${item.memoryKey}`, {
-          reason: 'memory_busy',
-          details: { conflictingRunIds: rows.map((r) => r.id) },
-        });
-      }
-    }
-  }
 }
 
 function ensureWorkspaceForMulti(
@@ -247,6 +208,7 @@ export function startMultiMemberCaseTx(
   const foldedCwd = foldPathKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
   const now = input.now ?? new Date().toISOString();
   const plan = input.compiledPlan ?? compileCasePlan(input.planInput, { defaultProtocolVersion: 1 });
+  const effectiveCanonicalIntent = input.canonicalIntentOverride ?? plan.canonicalIntent;
 
   return runImmediateTransaction(db, () => {
     const existing = db
@@ -260,7 +222,7 @@ export function startMultiMemberCaseTx(
       if (
         payload['action'] === 'start' &&
         storedCwd === foldedCwd &&
-        isLegacyCompatibleCanonicalIntent(storedIntent, plan.canonicalIntent)
+        isLegacyCompatibleCanonicalIntent(storedIntent, effectiveCanonicalIntent)
       ) {
         const r = parseJsonObject(existing.receipt_json);
         const runIds = Array.isArray(r['runIds']) ? (r['runIds'] as string[]) : [];
@@ -327,24 +289,69 @@ export function startMultiMemberCaseTx(
       );
     }
 
+    const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
     const memberById = new Map(plan.members.map((m) => [m.id, m]));
+    const isMemberEligibleForCaseThread = (m: CompiledCasePlan['members'][number]): boolean => {
+      if (m.adapter !== 'codex-gpt') return false;
+      if (plan.template === 'single') return true;
+      if (plan.template === 'review_loop') return m.id === (plan.leadMemberId ?? plan.producers[0]);
+      if (plan.template === 'salon') return plan.startMode === 'sequential' && m.id === plan.participants[0];
+      if (plan.template === 'consult') return plan.independentReview !== true;
+      return false;
+    };
     const launchSpecs = initialMemberIds.map((id) => {
       const m = memberById.get(id)!;
       const access = plan.template === 'review_loop' ? ('write' as const) : plan.template === 'single' ? m.access : ('read' as const);
       const purpose = plan.template === 'review_loop' ? 'implement' : m.purpose;
+      const effectiveMemKey =
+        input.memoryKeysByMember && Object.prototype.hasOwnProperty.call(input.memoryKeysByMember, m.id)
+          ? input.memoryKeysByMember[m.id]
+          : m.memoryKey;
+      const effectiveEph = input.effectiveEphemeralByMember?.[m.id] === true;
+      const memberTid =
+        typeof m.threadId === 'string' && m.threadId.trim().length > 0 ? m.threadId.trim() : null;
+      const caseTid =
+        typeof plan.threadId === 'string' && plan.threadId.trim().length > 0 ? plan.threadId.trim() : null;
+      const pendingThreadId =
+        !effectiveEph && m.adapter === 'codex-gpt'
+          ? (memberTid ?? (isMemberEligibleForCaseThread(m) ? caseTid : null))
+          : null;
+      const isForcedBlindConsult =
+        initialStage === 'consult' && initialIndependentReview === true;
+      const effectiveSessionKey = isForcedBlindConsult
+        ? null
+        : normalizeSessionResourceKey(m.sessionKey, m.adapter);
+      const explicitRunId = input.runIdsByMember?.[m.id];
       return {
         member: m,
-        runId: `run-${crypto.randomUUID()}`,
+        memberId: m.id,
+        adapter: m.adapter,
+        runId: typeof explicitRunId === 'string' && explicitRunId.length > 0 ? explicitRunId : `run-${crypto.randomUUID()}`,
         access,
         purpose,
-        sessionKey: normalizeOptionalKey(m.sessionKey),
-        memoryKey: normalizeOptionalKey(m.memoryKey),
+        sessionKey: effectiveSessionKey,
+        memoryKey: normalizeMemoryResourceKey(effectiveMemKey),
+        pendingThreadId,
+        effectiveEphemeral: effectiveEph,
+        executionSnapshot: input.executionSnapshotsByMember?.[m.id],
       };
     });
 
-    checkBatchKeyConflicts(db, launchSpecs);
+    const initialSet = new Set(initialMemberIds);
+    const deferredConflictItems = plan.members
+      .filter((m) => !initialSet.has(m.id) && !(plan.template === 'review_loop' && plan.reviewers.includes(m.id)) && !(plan.template === 'consult' && plan.independentReview))
+      .map((m) => ({
+        memberId: m.id,
+        adapter: m.adapter,
+        sessionKey: normalizeSessionResourceKey(m.sessionKey, m.adapter),
+        pendingThreadId:
+          m.adapter === 'codex-gpt' && m.ephemeralTriState !== 'ephemeral' && typeof m.threadId === 'string' && m.threadId.trim().length > 0
+            ? m.threadId.trim()
+            : null,
+        memoryKey: null,
+      }));
+    checkSessionAndMemoryConflicts(db, [...launchSpecs, ...deferredConflictItems], { currentCaseId: caseId });
 
-    const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
     const wsRow = ensureWorkspaceForMulti(
       db,
       input.workspace,
@@ -370,7 +377,9 @@ export function startMultiMemberCaseTx(
       peerMode: plan.peerMode,
       ...(plan.salonEnd !== undefined ? { salonEnd: plan.salonEnd } : {}),
       ...(plan.maxRounds !== undefined ? { maxRounds: plan.maxRounds } : {}),
-      codexDefaultEphemeral: plan.codexDefaultEphemeral,
+      ...(plan.codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
+      ...(typeof input.planInput.ephemeral === 'boolean' ? { ephemeral: input.planInput.ephemeral } : {}),
+      ...(plan.threadId ? { threadId: plan.threadId } : {}),
       caseCwd: input.workspace.cwd,
       caseCwdRel: input.workspace.cwdRel,
       pendingWakes: [],
@@ -379,6 +388,9 @@ export function startMultiMemberCaseTx(
       ...(plan.scope ? { scope: [...plan.scope] } : {}),
       ...(plan.sourceRunId ? { sourceRunId: plan.sourceRunId } : {}),
       ...(plan.sourceMode ? { sourceMode: plan.sourceMode } : {}),
+      ...(input.executionSnapshotsByMember && Object.keys(input.executionSnapshotsByMember).length > 0
+        ? { memberExecutionSnapshots: input.executionSnapshotsByMember }
+        : {}),
     };
 
     const remainingRuns = plan.maxRuns - launchSpecs.length;
@@ -422,8 +434,17 @@ export function startMultiMemberCaseTx(
         JSON.stringify({
           action: 'start',
           template: plan.template,
-          canonicalIntent: plan.canonicalIntent,
+          ephemeralTriState: true,
+          canonicalIntent: effectiveCanonicalIntent,
           frozenCwd: foldedCwd,
+          intent: input.controlIntentMeta ?? {
+            members: plan.members.map((m) => ({
+              id: m.id,
+              adapter: m.adapter,
+              workerId: m.workerId,
+              ...(m.sessionKey ? { sessionKey: m.sessionKey } : {}),
+            })),
+          },
         }),
         JSON.stringify({
           accepted: true,
@@ -506,18 +527,30 @@ export function startMultiMemberCaseTx(
           : 'unspecified');
 
     for (const spec of launchSpecs) {
-      const effectiveEphTri =
-        spec.member.ephemeralTriState !== 'unspecified' ? spec.member.ephemeralTriState : topEphTri;
+      const isCodexMember = spec.member.adapter === 'codex-gpt';
+      // 混合 consult 的 Case 级 ephemeral 严禁污染非 Codex（如 AGY）成员的 runInput，避免误排除其持久历史
+      const effectiveEphTri = isCodexMember
+        ? (spec.member.ephemeralTriState !== 'unspecified' ? spec.member.ephemeralTriState : topEphTri)
+        : spec.member.ephemeralTriState;
+      const resolvedEphFlag =
+        isCodexMember && spec.effectiveEphemeral
+          ? true
+          : effectiveEphTri === 'ephemeral'
+            ? true
+            : effectiveEphTri === 'persistent'
+              ? false
+              : undefined;
       const runInputPayload: Record<string, unknown> = {
         brief: plan.brief,
         turnContext,
         ephemeralTriState: effectiveEphTri,
-        ...(effectiveEphTri === 'ephemeral'
-          ? { ephemeral: true }
-          : effectiveEphTri === 'persistent'
-            ? { ephemeral: false }
-            : {}),
+        ...(resolvedEphFlag !== undefined ? { ephemeral: resolvedEphFlag } : {}),
+        ...(spec.member.threadId ? { threadId: spec.member.threadId } : {}),
       };
+      const execJson = spec.executionSnapshot ? JSON.stringify(spec.executionSnapshot) : '{}';
+      const initBindingJson = spec.pendingThreadId
+        ? JSON.stringify({ pendingThreadId: spec.pendingThreadId })
+        : '{}';
       db.prepare(
         `INSERT INTO runs (
            id, case_id, segment, trigger_post_id, member_id, workspace_id,
@@ -526,7 +559,7 @@ export function startMultiMemberCaseTx(
            session_key, memory_key, turn_id,
            status, reason, send_state, activity_text, result_json,
            created_at, started_at, updated_at, ended_at, released_at
-         ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+         ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
       ).run(
         spec.runId,
         caseId,
@@ -538,6 +571,8 @@ export function startMultiMemberCaseTx(
         spec.access,
         instanceId,
         JSON.stringify(runInputPayload),
+        execJson,
+        initBindingJson,
         spec.sessionKey,
         spec.memoryKey,
         now,

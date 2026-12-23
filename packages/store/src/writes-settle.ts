@@ -60,7 +60,7 @@ export function commitRunSettlementAndAdvanceTx(
     const run = db
       .prepare(
         `SELECT id, case_id, segment, workspace_id, member_id, instance_id, status,
-                send_state, binding_json, result_json
+                send_state, started_at, turn_id, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
@@ -73,6 +73,8 @@ export function commitRunSettlementAndAdvanceTx(
           instance_id: string;
           status: string;
           send_state: SendState;
+          started_at: string | null;
+          turn_id: string | null;
           binding_json: string;
           result_json: string | null;
         }
@@ -116,13 +118,17 @@ export function commitRunSettlementAndAdvanceTx(
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到所属 Case：${run.case_id}`);
     }
 
-    // 仅当 runs.send_state === 'none' 时才允许认定 cancelled_before_send / preStartBlocked；
-    // 已发出/已绑定不得免除停稳校验或自动退预算/关案，且 preStartBlocked 绝不改写 send_state 或同步新派生排他键
+    // cancelled_before_send 仅限 send_state === 'none'；
+    // preStartBlocked 覆盖未发送（none）及已 bound 但未启动（started_at IS NULL && turn_id IS NULL，如 Codex 发前连续性阻断），
+    // 且 unknown 永不退款、不改写 send_state、不同步新派生排他键
     const requestedCancelledBeforeSend =
       input.status === 'cancelled' && input.reason === 'cancelled_before_send';
     const isCancelledBeforeSend =
       requestedCancelledBeforeSend && run.send_state === 'none';
-    const isPreStartBlocked = input.preStartBlocked === true && run.send_state === 'none';
+    const isUnstartedBound =
+      run.send_state === 'bound' && run.started_at === null && run.turn_id === null;
+    const isPreStartBlocked =
+      input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
     // 任何非空且未停稳的 stopEvidence 均强制降 unknown 保留占位（未启动证据已由 isStopEvidenceSettled 判为 true，绝不对 cancelled_before_send 豁免）
     const hasUnsettledEvidence =
       input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
@@ -138,7 +144,7 @@ export function commitRunSettlementAndAdvanceTx(
     }
 
     const effectiveBindingPatch =
-      run.send_state === 'none'
+      run.send_state === 'none' || isPreStartBlocked
         ? stripDeliveredBindingKeys(input.bindingPatch)
         : input.bindingPatch;
     const mergedBinding = mergePatchObject(
@@ -190,6 +196,7 @@ export function commitRunSettlementAndAdvanceTx(
 
     let nextCurrentV = caseRow.current_v;
     const writeDelivery =
+      !isPreStartBlocked &&
       input.deliveryPayload !== null &&
       (!isCancelledBeforeSend || input.deliveryPayload !== undefined);
 

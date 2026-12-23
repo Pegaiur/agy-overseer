@@ -35,6 +35,10 @@ import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
 } from './engine-helpers.ts';
+import {
+  applyLaunchTimeSessionPlan,
+  computeHermesReservationMemoryKey,
+} from './session-wiring.ts';
 import type {
   LaunchRunRequest,
   StartSingleCaseLaunchMeta,
@@ -61,6 +65,10 @@ export async function dispatchSingleByWorkspaceMode(params: {
   readonly explicitProjectId?: string;
   readonly plan: NormalizedSingleDispatch;
   readonly inputPayload: Record<string, unknown>;
+  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly codexDefaultEphemeral?: boolean;
+  readonly effectiveEphemeral?: boolean;
+  readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly commonLaunchMeta: Omit<StartSingleCaseLaunchMeta, 'cwd' | 'cwdRel' | 'worktree' | 'reuseWorktree'>;
   readonly instanceId: string;
   readonly store: StorePort;
@@ -79,6 +87,10 @@ export async function dispatchSingleByWorkspaceMode(params: {
     explicitProjectId,
     plan,
     inputPayload,
+    executionSnapshot,
+    codexDefaultEphemeral,
+    effectiveEphemeral,
+    controlIntentMeta,
     commonLaunchMeta,
     instanceId,
     store,
@@ -88,25 +100,45 @@ export async function dispatchSingleByWorkspaceMode(params: {
     startSingleCase,
   } = params;
 
+  const preallocatedCaseId = `case-${crypto.randomUUID()}`;
+  const preallocatedRunId = `run-${crypto.randomUUID()}`;
+  const finalInputPayload: Record<string, unknown> = effectiveEphemeral === true ? { ...inputPayload, ephemeral: true } : inputPayload;
+  const presetMemScope = executionSnapshot && typeof executionSnapshot['memoryScope'] === 'string' ? (executionSnapshot['memoryScope'] as string) : null;
+  const effectiveWorkerId = (executionSnapshot && typeof executionSnapshot['workerId'] === 'string' ? (executionSnapshot['workerId'] as string) : undefined) ?? plan.workerId;
+  const resolveSingleMemoryKey = (checkoutKey: string, projectId: string): string | undefined => {
+    if (plan.adapter !== 'hermes-acp') return plan.memoryKey;
+    return computeHermesReservationMemoryKey({
+      runId: preallocatedRunId, caseId: preallocatedCaseId, memberId: 'm1', adapter: plan.adapter,
+      workerId: effectiveWorkerId, checkoutKey, projectId, cwd, independentBlind: false,
+      explicitMemoryKey: plan.memoryKey, runMemoryScope: plan.memoryScope, presetMemoryScope: presetMemScope,
+    }).memoryKey ?? undefined;
+  };
+  const resolvedMemScope = plan.memoryScope !== undefined ? plan.memoryScope : presetMemScope;
+
   const baseStoreFields = {
-    requestId,
-    instanceId,
-    frozenCwd: foldPathKey(cwd),
-    title: plan.title,
-    brief: plan.brief,
-    adapter: plan.adapter,
-    purpose: plan.purpose,
-    access: plan.access,
-    canonicalIntent: plan.canonicalIntent,
-    actorSubject: plan.actorSubject,
-    conversationId: plan.conversationId,
-    sessionKey: plan.sessionKey,
-    memoryKey: plan.memoryKey,
+    requestId, caseId: preallocatedCaseId, runId: preallocatedRunId, instanceId,
+    frozenCwd: foldPathKey(cwd), title: plan.title, brief: plan.brief,
+    adapter: plan.adapter, purpose: plan.purpose, access: plan.access,
+    canonicalIntent: plan.canonicalIntent, actorSubject: plan.actorSubject,
+    conversationId: plan.conversationId, sessionKey: plan.sessionKey,
+    ...(plan.memoryKey ? { explicitMemoryKey: plan.memoryKey } : {}),
+    ...(effectiveWorkerId ? { workerId: effectiveWorkerId } : {}),
+    ...(resolvedMemScope !== undefined && resolvedMemScope !== null ? { memoryScope: resolvedMemScope } : {}),
+    ...(plan.hermesHome ? { hermesHome: plan.hermesHome } : {}),
     maxRuns: plan.maxRuns,
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
-    inputPayload,
+    inputPayload: finalInputPayload,
+    ...(executionSnapshot ? { executionSnapshot } : {}),
+    ...(codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
+    ...(plan.ephemeralTriState === 'ephemeral'
+      ? { ephemeral: true }
+      : plan.ephemeralTriState === 'persistent'
+        ? { ephemeral: false }
+        : {}),
+    ...(plan.threadId ? { threadId: plan.threadId } : {}),
+    ...(controlIntentMeta ? { controlIntentMeta } : {}),
   };
 
   if (plan.workspaceMode === 'reuse') {
@@ -158,6 +190,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
     return startSingleCase(
       {
         ...baseStoreFields,
+        memoryKey: resolveSingleMemoryKey(existingWs.checkoutKey, projectId),
         projectId,
         projectRoot,
         workspace: {
@@ -173,6 +206,8 @@ export async function dispatchSingleByWorkspaceMode(params: {
       },
       {
         ...commonLaunchMeta,
+        ...(effectiveEphemeral !== undefined ? { ephemeral: effectiveEphemeral } : {}),
+        checkoutKey: existingWs.checkoutKey,
         cwd: worktreeCwd,
         cwdRel,
         reuseWorktree: {
@@ -226,6 +261,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
       const started = startSingleCase(
         {
           ...baseStoreFields,
+          memoryKey: resolveSingleMemoryKey(createdWt.checkoutKey, projectId),
           projectId,
           projectRoot: workspace.checkoutRoot,
           workspace: {
@@ -248,6 +284,8 @@ export async function dispatchSingleByWorkspaceMode(params: {
         },
         {
           ...commonLaunchMeta,
+          ...(effectiveEphemeral !== undefined ? { ephemeral: effectiveEphemeral } : {}),
+          checkoutKey: createdWt.checkoutKey,
           cwd: createdWt.worktreeCwd,
           cwdRel: createdWt.cwdRel,
           worktree: {
@@ -270,6 +308,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   return startSingleCase(
     {
       ...baseStoreFields,
+      memoryKey: resolveSingleMemoryKey(workspace.checkoutKey, projectId),
       projectId,
       projectRoot: workspace.checkoutRoot,
       workspace,
@@ -281,6 +320,8 @@ export async function dispatchSingleByWorkspaceMode(params: {
     },
     {
       ...commonLaunchMeta,
+      ...(effectiveEphemeral !== undefined ? { ephemeral: effectiveEphemeral } : {}),
+      checkoutKey: workspace.checkoutKey,
       cwd: workspace.cwd,
       cwdRel: workspace.cwdRel,
     },
@@ -372,6 +413,7 @@ export interface PreparedSinglePromptContext {
   readonly scope?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly images?: readonly ImageAttachmentSpec[];
+  readonly skipCaseSourceRun?: boolean;
 }
 
 /**
@@ -484,8 +526,11 @@ export async function finalizeRunDeliveryArtifacts(params: {
     previousDelivery,
   } = params;
 
+  const isUnstartedBound =
+    current !== null && current !== undefined && current.sendState === 'bound' && current.startedAt === null;
   const isPreStartBlocked =
-    outcome.preStartBlocked === true && (current?.sendState ?? 'none') === 'none';
+    outcome.preStartBlocked === true &&
+    ((current?.sendState ?? 'none') === 'none' || isUnstartedBound);
   const isCancelledBeforeSend =
     outcome.status === 'cancelled' &&
     outcome.reason === 'cancelled_before_send' &&
@@ -584,6 +629,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
 export type RunPreStartPreparationResult =
   | {
       readonly ok: true;
+      readonly effectiveReq: LaunchRunRequest;
       readonly worktree?: WorktreeAttachment;
       readonly preparedPrompt: PreparedSinglePromptContext;
     }
@@ -596,16 +642,19 @@ export type RunPreStartPreparationResult =
 /**
  * 执行 Run 启动前准备：
  * - reuse 模式下异步只读校验 attachExistingWorktree，完成后经 onAfterReuseAttach 复核 Case running & segment；
- * - 统一调用 prepareSingleDispatchPromptContext 装配上下文。
+ * - 最终 cwd 就绪后执行启动期会话规划（重算 6 字段指纹 + reserveKeys 原子更新锁键/绑定）；
+ * - 统一调用 buildMultiMemberPromptBundle / prepareSingleDispatchPromptContext 装配上下文（含跨轮 delta 去重）。
  */
 export async function prepareRunBeforeDriverStart(params: {
   readonly req: LaunchRunRequest;
+  readonly instanceId: string;
   readonly store: StorePort;
   readonly runsDir?: string;
+  readonly worktreesDir?: string;
   readonly worktreeManager?: WorktreeManager;
   readonly onAfterReuseAttach: () => Promise<void>;
 }): Promise<RunPreStartPreparationResult> {
-  const { req, store, runsDir, worktreeManager, onAfterReuseAttach } = params;
+  const { req, instanceId, store, runsDir, worktreesDir, worktreeManager, onAfterReuseAttach } = params;
   let resolvedWorktree: WorktreeAttachment | undefined = req.worktree;
 
   if (!resolvedWorktree && req.reuseWorktree) {
@@ -647,45 +696,69 @@ export async function prepareRunBeforeDriverStart(params: {
     await onAfterReuseAttach();
   }
 
+  let effectiveReq = req;
+  const fullStore = store as Partial<StoreHandle>;
+  if (typeof fullStore.extractExplicitMemberSessionKey === 'function') {
+    try {
+      const planned = applyLaunchTimeSessionPlan({
+        req,
+        finalCwd: resolvedWorktree?.worktreeCwd ?? req.cwd,
+        instanceId,
+        store: fullStore as StoreHandle,
+        worktreesDir,
+      });
+      effectiveReq = planned.effectiveReq;
+    } catch (err) {
+      const reason =
+        err instanceof ContractError && err.reason ? err.reason : 'session_plan_failed';
+      return {
+        ok: false,
+        reason,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   try {
-    if (req.isMultiMember) {
-      const fullStore = store as Partial<StoreHandle>;
+    if (effectiveReq.isMultiMember) {
       const caseDetail = (
         fullStore.queryCaseDetailView
-          ? fullStore.queryCaseDetailView(req.caseId, { viewer: 'internal_gather', limit: 1 })
-          : store.queryCaseDetail(req.caseId)
+          ? fullStore.queryCaseDetailView(effectiveReq.caseId, { viewer: 'internal_gather', limit: 1 })
+          : store.queryCaseDetail(effectiveReq.caseId)
       ) as CaseDetailView | null;
       const compiledPlan = caseDetail ? compilePlanFromCaseDetail(caseDetail) : undefined;
       const preparedPrompt = buildMultiMemberPromptBundle({
         store,
-        caseId: req.caseId,
-        segment: req.segment,
-        runId: req.runId,
-        memberId: req.memberId,
-        brief: req.brief,
+        caseId: effectiveReq.caseId,
+        segment: effectiveReq.segment,
+        runId: effectiveReq.runId,
+        memberId: effectiveReq.memberId,
+        brief: effectiveReq.brief,
         plan: compiledPlan,
-        entryPaths: req.entryPaths,
-        imagePaths: req.imagePaths,
-        scope: req.scope,
+        entryPaths: effectiveReq.entryPaths,
+        imagePaths: effectiveReq.imagePaths,
+        scope: effectiveReq.scope,
         runsDir,
-        inlinePeerActive: req.inlinePeerActive === true,
-        allowedAskTargets: req.allowedAskTargets ?? [],
+        inlinePeerActive: effectiveReq.inlinePeerActive === true,
+        allowedAskTargets: effectiveReq.allowedAskTargets ?? [],
+        contextMode: effectiveReq.contextMode,
+        resumedFromRunId: effectiveReq.resumedFromRunId,
       });
-      return { ok: true, worktree: resolvedWorktree, preparedPrompt };
+      return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
     }
 
     const preparedPrompt = prepareSingleDispatchPromptContext({
       store,
-      caseId: req.caseId,
-      segment: req.segment,
-      brief: req.brief,
-      resumeMessage: req.resumeMessage,
-      entryPaths: req.entryPaths,
-      imagePaths: req.imagePaths,
-      scope: req.scope,
+      caseId: effectiveReq.caseId,
+      segment: effectiveReq.segment,
+      brief: effectiveReq.brief,
+      resumeMessage: effectiveReq.resumeMessage,
+      entryPaths: effectiveReq.entryPaths,
+      imagePaths: effectiveReq.imagePaths,
+      scope: effectiveReq.scope,
       runsDir,
     });
-    return { ok: true, worktree: resolvedWorktree, preparedPrompt };
+    return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
   } catch (err) {
     return {
       ok: false,

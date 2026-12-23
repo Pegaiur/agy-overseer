@@ -17,6 +17,7 @@ import {
   parseReplyPostAction,
   type MultiSettlementPlanContext,
 } from './case-advance-helpers.ts';
+import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
 /** 非正式只读续谈（含多人 continue / review_loop 顾问续谈）：校验同触发帖全体成员齐卷且无失败/unknown，单一来源登记 ask_human 避免重复 questionPostIds。 */
 export function planReadOnlyContinuationAdvance(
@@ -290,6 +291,42 @@ export function planAskReplyAdvance(
   const originRound = typeof ap['round'] === 'number' ? ap['round'] : tc.round;
   const originSolicitPostId = typeof ap['originSolicitPostId'] === 'number' ? ap['originSolicitPostId'] : undefined;
 
+  const askReturnTc: ProtocolTurnContext = {
+    stage: originStage,
+    via: 'ask_return',
+    originRunId: askPost.sourceRunId ?? ctx.runDetail.runId,
+    ...(originCycle !== undefined ? { cycle: originCycle } : {}),
+    ...(originRound !== undefined ? { round: originRound } : {}),
+    ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
+    ...(typeof ap['deliveryPostId'] === 'number' ? { deliveryPostId: ap['deliveryPostId'] } : {}),
+    ...(typeof ap['broadcastPostId'] === 'number' ? { broadcastPostId: ap['broadcastPostId'] } : {}),
+  };
+  const askReturnTriggerPayload = {
+    kind: 'ask_return',
+    askPostId,
+    stage: originStage,
+    ...(originCycle !== undefined ? { cycle: originCycle } : {}),
+    ...(originRound !== undefined ? { round: originRound } : {}),
+    ...(originSolicitPostId ? { originSolicitPostId } : {}),
+  };
+  const prep = prepareReservationSessionAndKeys({
+    store: ctx.store,
+    caseDetail: ctx.caseDetail,
+    plan: ctx.plan,
+    member: asker,
+    access: originAccess,
+    purpose: originPurpose,
+    turnContext: askReturnTc,
+    independentBlind: false,
+    triggerPostPayload: askReturnTriggerPayload,
+    baseInputPayload: {
+      askPostId,
+      ...(originSolicitPostId ? { originSolicitPostId } : {}),
+      brief: ctx.plan.brief,
+    },
+    worktreesDir: ctx.worktreesDir,
+  });
+
   return {
     broadcast: broadcastSpec,
     reserve: {
@@ -302,39 +339,22 @@ export function planAskReplyAdvance(
         fromMember: null,
         toMembers: [asker.id],
         refPostId: askPostId,
-        payload: {
-          kind: 'ask_return',
-          askPostId,
-          stage: originStage,
-          ...(originCycle !== undefined ? { cycle: originCycle } : {}),
-          ...(originRound !== undefined ? { round: originRound } : {}),
-          ...(originSolicitPostId ? { originSolicitPostId } : {}),
-        },
+        payload: askReturnTriggerPayload,
       },
       runs: [
         {
+          runId: prep.runId,
           memberId: asker.id,
           adapter: asker.adapter,
           purpose: originPurpose,
           access: originAccess,
           workspaceId: originWsId,
-          sessionKey: asker.sessionKey,
-          memoryKey: asker.memoryKey,
-          inputPayload: {
-            askPostId,
-            ...(originSolicitPostId ? { originSolicitPostId } : {}),
-            brief: ctx.plan.brief,
-          },
-          turnContext: {
-            stage: originStage,
-            via: 'ask_return',
-            originRunId: askPost.sourceRunId ?? ctx.runDetail.runId,
-            ...(originCycle !== undefined ? { cycle: originCycle } : {}),
-            ...(originRound !== undefined ? { round: originRound } : {}),
-            ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
-            ...(typeof ap['deliveryPostId'] === 'number' ? { deliveryPostId: ap['deliveryPostId'] } : {}),
-            ...(typeof ap['broadcastPostId'] === 'number' ? { broadcastPostId: ap['broadcastPostId'] } : {}),
-          },
+          sessionKey: prep.sessionKey,
+          pendingThreadId: prep.pendingThreadId,
+          memoryKey: prep.memoryKey,
+          inputPayload: prep.inputPayload,
+          initialBinding: prep.initialBinding,
+          turnContext: askReturnTc,
         },
       ],
     },

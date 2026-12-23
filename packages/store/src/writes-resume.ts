@@ -461,6 +461,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
             segment: nextSegment,
             remaining_runs: nextRemaining,
             return_holds_json: serializeReturnHolds(nextHolds),
+            config_json: caseRow.config_json,
             members_json: caseRow.members_json,
             current_q: caseRow.current_q,
           },

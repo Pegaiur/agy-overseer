@@ -2,6 +2,7 @@
 
 import {
   isActiveRunStatus,
+  normalizeLegacyProtocolReason,
   parseProtocolExitFact,
   type CaseTemplate,
   type CompiledCasePlan,
@@ -16,6 +17,7 @@ import {
   type ValidGatherBroadcastRef,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { checkGatherAllExplicitlyApproved } from './queries-legacy-helpers.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import type { BlindVisibilityContext } from './visibility.ts';
 
@@ -132,14 +134,68 @@ export function loadLatestSegmentExitFact(
     .get(caseId, segment) as { payload_json: string; receipt_json: string } | undefined;
 
   const inferred = resolveLatestCaseTurnStage(db, caseId, segment, template, config);
+  const caseAnchors = db
+    .prepare(`SELECT current_v, current_q FROM cases WHERE id = ?`)
+    .get(caseId) as { current_v: number; current_q: number } | undefined;
+  const deliveryPostId = caseAnchors && caseAnchors.current_v > 0 ? caseAnchors.current_v : undefined;
+  const solicitPostId = caseAnchors && caseAnchors.current_q > 0 ? caseAnchors.current_q : undefined;
+
+  const normalizeLegacyIfNeeded = (
+    rawReason: string,
+    stage: TurnStage,
+    existingBroadcastPostId?: number,
+    existingAnchor?: Partial<ProtocolExitFact['anchor']>,
+  ): ProtocolExitFact => {
+    const approveCheck =
+      rawReason === 'review_completed'
+        ? checkGatherAllExplicitlyApproved(db, caseId, segment, existingBroadcastPostId)
+        : { broadcastPostId: existingBroadcastPostId, allApproved: false };
+    const normalized = normalizeLegacyProtocolReason({
+      reason: rawReason,
+      stage,
+      allReviewersExplicitlyApproved: approveCheck.allApproved,
+      deliveryPostId: existingAnchor?.deliveryPostId ?? deliveryPostId,
+      solicitPostId: existingAnchor?.solicitPostId ?? solicitPostId,
+      broadcastPostId: existingBroadcastPostId ?? approveCheck.broadcastPostId,
+    });
+    return {
+      class: normalized.class,
+      reason: normalized.reason,
+      anchor: {
+        ...existingAnchor,
+        ...normalized.anchor,
+        ...(inferred.cycle !== undefined && existingAnchor?.cycle === undefined
+          ? { cycle: inferred.cycle }
+          : {}),
+      },
+    };
+  };
 
   if (row) {
     const p = parseJsonObject(row.payload_json);
     const r = parseJsonObject(row.receipt_json);
     const parsed = parseProtocolExitFact(p['exit'] ?? r['exit']);
-    if (parsed) return parsed;
+    if (parsed) {
+      if (parsed.reason === 'review_completed' || parsed.reason === 'rework_completed') {
+        return normalizeLegacyIfNeeded(
+          parsed.reason,
+          parsed.anchor.stage,
+          parsed.anchor.broadcastPostId,
+          parsed.anchor,
+        );
+      }
+      return parsed;
+    }
     const w1 = p['exitFact'] as Record<string, unknown> | undefined;
     if (w1 && typeof w1['reason'] === 'string') {
+      const anchorBase: Partial<ProtocolExitFact['anchor']> = {
+        stage: inferred.stage,
+        ...(inferred.cycle !== undefined ? { cycle: inferred.cycle } : {}),
+        ...(typeof w1['triggerRunId'] === 'string' ? { sourceRunId: w1['triggerRunId'] } : {}),
+      };
+      if (w1['reason'] === 'review_completed' || w1['reason'] === 'rework_completed') {
+        return normalizeLegacyIfNeeded(w1['reason'], inferred.stage, undefined, anchorBase);
+      }
       return {
         class: (w1['exitClass'] as ProtocolExitFact['class']) ?? 'needs_ruling',
         reason: w1['reason'],
@@ -152,14 +208,17 @@ export function loadLatestSegmentExitFact(
     }
   }
   if (!caseReason) return null;
-  return {
-    class: 'needs_ruling',
-    reason: caseReason,
-    anchor: {
-      stage: inferred.stage,
-      ...(inferred.cycle !== undefined ? { cycle: inferred.cycle } : {}),
-    },
-  };
+  const legacyStage: TurnStage =
+    caseReason.startsWith('rework_')
+      ? 'rework'
+      : caseReason.startsWith('review_')
+        ? 'review'
+        : caseReason.startsWith('salon_blind')
+          ? 'salon_blind'
+          : caseReason.startsWith('salon_')
+            ? 'salon_turn'
+            : inferred.stage;
+  return normalizeLegacyIfNeeded(caseReason, legacyStage);
 }
 
 /**

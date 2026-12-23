@@ -297,8 +297,14 @@ export function compileCasePlan(
       ...(m.sessionId ? { sessionId: m.sessionId } : {}),
       ...(m.sessionKey ? { sessionKey: m.sessionKey } : {}),
       ...(m.memoryKey ? { memoryKey: m.memoryKey } : {}),
+      ...(m.memoryScope !== undefined ? { memoryScope: m.memoryScope } : {}),
+      ...(m.hermesHome ? { hermesHome: m.hermesHome } : {}),
     })),
   });
+
+  const topThreadId = typeof rawInput.threadId === 'string' && rawInput.threadId.trim().length > 0
+    ? rawInput.threadId.trim()
+    : undefined;
 
   return {
     protocolVersion,
@@ -314,6 +320,8 @@ export function compileCasePlan(
     ...(salonEnd !== undefined ? { salonEnd } : {}),
     ...(maxRounds !== undefined ? { maxRounds } : {}),
     codexDefaultEphemeral,
+    ephemeralTriState: topEphemeral,
+    ...(topThreadId ? { threadId: topThreadId } : {}),
     workspaceMode,
     ...(workspaceId ? { workspaceId } : {}),
     ...(scope ? { scope } : {}),

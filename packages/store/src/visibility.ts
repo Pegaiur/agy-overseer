@@ -412,13 +412,31 @@ export function sanitizeMemberForExternal(
   return out;
 }
 
-/** 剥离控制帖外部投影中的内部 canonicalIntent 及敏感会话键，严防经 request / case_detail 侧信道泄漏。 */
+/** 剥离控制帖外部投影中的内部 canonicalIntent、敏感会话键及嵌套 intent 会话字段，严防经 request / case_detail 侧信道泄漏。 */
 export function sanitizeControlPayloadForExternal(
   payload: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {
     if (k === 'canonicalIntent' || SENSITIVE_SESSION_KEYS.has(k)) continue;
+    if (k === 'intent' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const intentObj = v as Record<string, unknown>;
+      const cleanIntent: Record<string, unknown> = {};
+      for (const [ik, iv] of Object.entries(intentObj)) {
+        if (SENSITIVE_SESSION_KEYS.has(ik)) continue;
+        if (ik === 'members' && Array.isArray(iv)) {
+          cleanIntent[ik] = iv.map((m) =>
+            m && typeof m === 'object' && !Array.isArray(m)
+              ? sanitizeMemberForExternal(m as Record<string, unknown>)
+              : m,
+          );
+        } else {
+          cleanIntent[ik] = iv;
+        }
+      }
+      out[k] = cleanIntent;
+      continue;
+    }
     out[k] = v;
   }
   return out;

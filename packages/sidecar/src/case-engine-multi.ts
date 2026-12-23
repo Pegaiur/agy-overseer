@@ -8,22 +8,15 @@ import {
   type DriverRegistryPort,
   type DriverRunOutcomePort,
   type ProtocolTurnContext,
-  type ResolvedResumePlan,
   type ReviewBasis,
   type SignalsPort,
   type StopEvidence,
-  type StorePort,
   type TerminalRunStatus,
-  type TurnStage,
   type WorktreeAttachment,
   type WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled, normalizeWinPath } from '@ovsr/platform';
-import type { FrozenDeliveryRef } from '@ovsr/drivers';
 import type {
-  CaseDetailView,
-  ReserveCaseRunsInput,
-  ReserveRunSpec,
   RunDetailView,
   SettleAndAdvanceResult,
   StoreHandle,
@@ -43,52 +36,12 @@ import {
   truncateText,
 } from './engine-helpers.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
+import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
-/** 查找 review_loop 上一次有效冻结交付（用于 rework 对比判定 rework_no_change）。 */
-export function findPreviousEffectiveFrozenDelivery(
-  store: StorePort,
-  caseId: string,
-  excludeRunId: string,
-): FrozenDeliveryRef | null {
-  const fullStore = store as Partial<StoreHandle>;
-  const detail = (
-    fullStore.queryCaseDetailView
-      ? fullStore.queryCaseDetailView(caseId, { viewer: 'internal_gather', limit: 500 })
-      : store.queryCaseDetail(caseId)
-  ) as CaseDetailView | null;
-  if (!detail) return null;
-
-  const candidates = detail.posts
-    .filter(
-      (p) =>
-        p.kind === 'delivery' &&
-        p.sourceRunId !== excludeRunId &&
-        p.payload['effective'] !== false,
-    )
-    .reverse();
-
-  const preferred =
-    detail.currentV > 0 ? candidates.find((p) => p.id === detail.currentV) ?? candidates[0] : candidates[0];
-  if (!preferred) return null;
-
-  const basis = preferred.payload['reviewBasis'] as Record<string, unknown> | undefined;
-  const filesPath =
-    (typeof basis?.['filesPath'] === 'string' ? basis['filesPath'] : undefined) ??
-    (typeof preferred.payload['filesPath'] === 'string'
-      ? (preferred.payload['filesPath'] as string)
-      : undefined);
-  const diffPath =
-    (typeof basis?.['diffPath'] === 'string' ? basis['diffPath'] : undefined) ??
-    (typeof preferred.payload['diffPath'] === 'string'
-      ? (preferred.payload['diffPath'] as string)
-      : undefined);
-  if (!filesPath || !diffPath) return null;
-  return {
-    runId: preferred.sourceRunId ?? undefined,
-    filesPath,
-    diffPath,
-  };
-}
+export {
+  buildReserveInputForResumePlan,
+  findPreviousEffectiveFrozenDelivery,
+} from './case-engine-resume.ts';
 
 /** 从账本还原任意已预留 Run 的 LaunchRunRequest（自动装配 worktree 复用与轮内 peer-mcp 注入）。 */
 export function buildLaunchRequestForStoredRun(params: {
@@ -195,13 +148,15 @@ export function buildLaunchRequestForStoredRun(params: {
       ? (caseDetail.config['sourceMode'] as 'default' | 'changes')
       : undefined;
 
-  // 单发 dispatch / 既有单成员 Case 恢复时，同时从 raw member 与首个历史 Run input 兜底还原模型、临时策略与会话坐标
+  // 仅 single 模板恢复时才回溯首个历史 Run input 还原模型/临时策略/会话坐标；多成员严禁跨席借用首条 Run 的 threadId
   const rawMemberObj = (caseDetail.members.find((m) => m['id'] === member.id) ?? {}) as Record<string, unknown>;
   const firstRunDetail =
-    caseDetail.runs.length > 0 && caseDetail.runs[0]!.runId !== runDetail.runId
+    caseDetail.template === 'single' &&
+    caseDetail.runs.length > 0 &&
+    caseDetail.runs[0]!.runId !== runDetail.runId
       ? store.queryRunDetail(caseDetail.runs[0]!.runId, 'internal_gather')
       : runDetail;
-  const firstInput = firstRunDetail?.input ?? {};
+  const firstInput = caseDetail.template === 'single' ? (firstRunDetail?.input ?? {}) : {};
   const optMetaStr = (key: string): string | undefined => {
     const fromRun = runDetail.input[key];
     if (typeof fromRun === 'string' && fromRun.length > 0) return fromRun;
@@ -229,6 +184,28 @@ export function buildLaunchRequestForStoredRun(params: {
       ? (optMetaStr('sourceMode') as 'default' | 'changes')
       : undefined);
 
+  const runOwnThreadId =
+    typeof runDetail.input['threadId'] === 'string' && runDetail.input['threadId'].trim().length > 0
+      ? runDetail.input['threadId'].trim()
+      : caseDetail.template === 'single'
+        ? optMetaStr('threadId')
+        : undefined;
+  const resolvedWorkerId =
+    (typeof runDetail.execution['workerId'] === 'string' && runDetail.execution['workerId'].length > 0
+      ? (runDetail.execution['workerId'] as string)
+      : undefined) ??
+    (typeof rawMemberObj['workerId'] === 'string' && rawMemberObj['workerId'].length > 0
+      ? (rawMemberObj['workerId'] as string)
+      : undefined) ??
+    member.workerId;
+  const resolvedMemoryScope =
+    (typeof runDetail.input['memoryScope'] === 'string' ? (runDetail.input['memoryScope'] as string) : undefined) ??
+    (typeof runDetail.execution['memoryScope'] === 'string' ? (runDetail.execution['memoryScope'] as string) : undefined) ??
+    (typeof rawMemberObj['memoryScope'] === 'string' ? (rawMemberObj['memoryScope'] as string) : undefined) ??
+    member.memoryScope;
+  const resolvedHermesHome =
+    optMetaStr('hermesHome') ?? member.hermesHome;
+
   return {
     runId: runDetail.runId,
     caseId: caseDetail.caseId,
@@ -244,6 +221,17 @@ export function buildLaunchRequestForStoredRun(params: {
     cwdRel,
     sessionKey: runDetail.sessionKey ?? undefined,
     memoryKey: runDetail.memoryKey ?? undefined,
+    ...(resolvedWorkerId ? { workerId: resolvedWorkerId } : {}),
+    ...(resolvedMemoryScope !== undefined ? { memoryScope: resolvedMemoryScope } : {}),
+    ...(resolvedHermesHome ? { hermesHome: resolvedHermesHome } : {}),
+    ...(runDetail.input['independentBlind'] === true || forceIndependentSession
+      ? { independentBlind: true }
+      : {}),
+    ...(ws?.checkoutKey ? { checkoutKey: ws.checkoutKey } : {}),
+    ...(runOwnThreadId ? { threadId: runOwnThreadId } : {}),
+    ...(typeof runDetail.input['ephemeral'] === 'boolean'
+      ? { ephemeral: runDetail.input['ephemeral'] as boolean }
+      : {}),
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
@@ -272,149 +260,6 @@ export function buildLaunchRequestForStoredRun(params: {
     mcpServers: peerPrep.mcpServers,
     peerToolApproval: peerPrep.peerToolApproval,
     injectSavepointError: params.injectSavepointError,
-  };
-}
-
-/** 消费 Store 确认的 ResolvedResumePlan 构造单事务后继预留入参。 */
-export function buildReserveInputForResumePlan(params: {
-  readonly store: StoreHandle;
-  readonly instanceId: string;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly plan: ResolvedResumePlan;
-  readonly message?: string;
-}): ReserveCaseRunsInput {
-  const { store, instanceId, caseId, segment, plan, message } = params;
-  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 500 })!;
-  const compiled = compilePlanFromCaseDetail(caseDetail);
-  const memberById = new Map(compiled.members.map((m) => [m.id, m]));
-
-  // 解析默认复用工作区（同案最新有效交付工作区或最新非轮内子 Run 工作区，严禁被轮内子 Run 干扰）
-  let defaultWsId: string | null = caseDetail.workspaces[0]?.id ?? null;
-  if (plan.deliveryPostId) {
-    const dPost = caseDetail.posts.find((p) => p.id === plan.deliveryPostId);
-    if (dPost?.sourceRunId) {
-      const dRun = store.queryRunDetail(dPost.sourceRunId, 'internal_gather');
-      if (dRun?.workspaceId) defaultWsId = dRun.workspaceId;
-    }
-  } else if (caseDetail.runs.length > 0) {
-    for (let i = caseDetail.runs.length - 1; i >= 0; i -= 1) {
-      const candidate = store.queryRunDetail(caseDetail.runs[i]!.runId, 'internal_gather');
-      if (!candidate || candidate.input['inlinePeerAsk'] === true) continue;
-      if (candidate.workspaceId) {
-        defaultWsId = candidate.workspaceId;
-        break;
-      }
-    }
-  }
-
-  // 收集成员历史非轮内 Run 的 sessionKey/memoryKey 兜底，确保普通 single dispatch 恢复不丢失资源互斥键
-  const priorKeysByMember = new Map<string, { readonly sessionKey: string | null; readonly memoryKey: string | null }>();
-  for (let i = caseDetail.runs.length - 1; i >= 0; i -= 1) {
-    const r = caseDetail.runs[i]!;
-    if (priorKeysByMember.has(r.memberId)) continue;
-    const rd = store.queryRunDetail(r.runId, 'internal_gather');
-    if (!rd || rd.input['inlinePeerAsk'] === true) continue;
-    if (rd.sessionKey || rd.memoryKey) {
-      priorKeysByMember.set(r.memberId, { sessionKey: rd.sessionKey, memoryKey: rd.memoryKey });
-    }
-  }
-
-  const isReviewSolicit = plan.kind === 'review';
-  const isBlindConsultRetry =
-    compiled.template === 'consult' &&
-    compiled.independentReview === true &&
-    plan.stage === 'consult' &&
-    (plan.kind === 'retry' || plan.kind === 'continue');
-  const isBlindSalonRetry =
-    compiled.template === 'salon' &&
-    plan.stage === 'salon_blind' &&
-    plan.kind === 'retry';
-  const isBlindSolicit = isReviewSolicit || isBlindConsultRetry || isBlindSalonRetry;
-  const isNonFormalReviewLoopReadOnly =
-    compiled.template === 'review_loop' && !plan.writesWorkspace && plan.kind !== 'review';
-
-  const stage: TurnStage = plan.stage;
-  const runs: ReserveRunSpec[] = plan.targetMembers.map((memberId) => {
-    const member = memberById.get(memberId)!;
-    const access = plan.writesWorkspace ? ('write' as const) : ('read' as const);
-    const purpose = isNonFormalReviewLoopReadOnly
-      ? member.purpose
-      : stage === 'review'
-        ? 'review'
-        : stage === 'rework'
-          ? 'rework'
-          : stage === 'implement'
-            ? 'implement'
-            : member.purpose;
-    const turnContext: ProtocolTurnContext = {
-      stage,
-      ...(plan.consumeReturnHoldAskPostId ? { via: 'ask_return' as const } : {}),
-      ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
-      ...(plan.round !== undefined ? { round: plan.round } : {}),
-      ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
-      ...(plan.broadcastPostId ? { broadcastPostId: plan.broadcastPostId } : {}),
-      ...(plan.solicitPostId && !isBlindSolicit && !isNonFormalReviewLoopReadOnly
-        ? { solicitPostId: plan.solicitPostId }
-        : {}),
-    };
-    const priorKeys = priorKeysByMember.get(member.id);
-    return {
-      memberId: member.id,
-      adapter: member.adapter,
-      purpose,
-      access,
-      workspaceId: defaultWsId,
-      sessionKey: member.sessionKey ?? priorKeys?.sessionKey ?? null,
-      memoryKey: member.memoryKey ?? priorKeys?.memoryKey ?? null,
-      inputPayload: {
-        brief: compiled.brief,
-        resumeKind: plan.kind,
-        ...(message ? { resumeMessage: message } : {}),
-        ...(plan.consumeReturnHoldAskPostId ? { askPostId: plan.consumeReturnHoldAskPostId } : {}),
-      },
-      turnContext,
-    };
-  });
-
-  const triggerPost: ReserveCaseRunsInput['triggerPost'] = isBlindSolicit
-    ? {
-        kind: 'question',
-        toMembers: [...plan.targetMembers],
-        payload: {
-          kind: 'solicit',
-          stage,
-          independentReview: true,
-          ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
-          ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
-          ...(message ? { message } : {}),
-        },
-      }
-    : {
-        kind: 'note',
-        toMembers: [...plan.targetMembers],
-        payload: {
-          kind: 'resume_turn',
-          resumeKind: plan.kind,
-          stage,
-          ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
-          ...(plan.round !== undefined ? { round: plan.round } : {}),
-          ...(message ? { message } : {}),
-        },
-      };
-
-  return {
-    caseId,
-    segment,
-    instanceId,
-    kind: 'resume',
-    stage,
-    cycle: plan.cycle,
-    triggerPost,
-    setCurrentQ: isBlindSolicit,
-    independentReview: isBlindSolicit,
-    consumeReturnHoldAskPostId: plan.consumeReturnHoldAskPostId,
-    runs,
   };
 }
 
@@ -478,6 +323,7 @@ export async function settleMultiMemberRun(params: {
   readonly freezeResult: WorktreeFreezeResult | null;
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
+  readonly worktreesDir?: string;
   readonly stoppedDuringSettlement: boolean;
   readonly isCaseStoppedOrFrozen: (runId: string) => boolean;
   readonly enqueueRunOp: <T>(runId: string, op: () => Promise<T> | T) => Promise<T>;
@@ -499,6 +345,7 @@ export async function settleMultiMemberRun(params: {
     freezeResult,
     reviewBasis,
     rawReport,
+    worktreesDir,
     stoppedDuringSettlement,
     isCaseStoppedOrFrozen,
     enqueueRunOp,
@@ -526,7 +373,10 @@ export async function settleMultiMemberRun(params: {
       inlineParentRunId = runDetail.input['parentRunId'];
     }
 
-    const isPreStartBlocked = outcome.preStartBlocked === true && runDetail.sendState === 'none';
+    const isUnstartedBound =
+      runDetail.sendState === 'bound' && runDetail.startedAt === null && runDetail.turnId === null;
+    const isPreStartBlocked =
+      outcome.preStartBlocked === true && (runDetail.sendState === 'none' || isUnstartedBound);
     const isCancelledBeforeSend =
       outcome.status === 'cancelled' &&
       outcome.reason === 'cancelled_before_send' &&
@@ -605,6 +455,7 @@ export async function settleMultiMemberRun(params: {
       summary,
       preview,
       artifactPath,
+      worktreesDir,
       onPendingHandover: (ho) => {
         pendingHandover = ho;
       },
@@ -687,6 +538,31 @@ export async function settleMultiMemberRun(params: {
         transitionBlockedHandover('fault', 'unresolved_runs');
       } else {
         try {
+          const hoCaseDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 500 })!;
+          const hoTc: ProtocolTurnContext = {
+            stage: ho.stage,
+            via: 'handover',
+            originRunId: ho.fromRunId,
+            ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
+            ...(ho.round !== undefined ? { round: ho.round } : {}),
+            ...(ho.originSolicitPostId ? { solicitPostId: ho.originSolicitPostId } : {}),
+          };
+          const hoPrep = prepareReservationSessionAndKeys({
+            store,
+            caseDetail: hoCaseDetail,
+            member: ho.toMember,
+            access: ho.access,
+            purpose: ho.purpose,
+            turnContext: hoTc,
+            independentBlind: false,
+            worktreesDir,
+            baseInputPayload: {
+              nextStep: ho.nextStep,
+              ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
+              originMemberId: ho.fromMemberId,
+              ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
+            },
+          });
           const reserved = store.reserveCaseRuns({
             caseId: ho.caseId,
             segment: ho.segment,
@@ -713,27 +589,18 @@ export async function settleMultiMemberRun(params: {
             },
             runs: [
               {
+                runId: hoPrep.runId,
                 memberId: ho.toMember.id,
                 adapter: ho.toMember.adapter,
                 purpose: ho.purpose,
                 access: ho.access,
                 workspaceId: ho.workspaceId,
-                sessionKey: ho.toMember.sessionKey,
-                memoryKey: ho.toMember.memoryKey,
-                inputPayload: {
-                  nextStep: ho.nextStep,
-                  ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
-                  originMemberId: ho.fromMemberId,
-                  ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
-                },
-                turnContext: {
-                  stage: ho.stage,
-                  via: 'handover',
-                  originRunId: ho.fromRunId,
-                  ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
-                  ...(ho.round !== undefined ? { round: ho.round } : {}),
-                  ...(ho.originSolicitPostId ? { solicitPostId: ho.originSolicitPostId } : {}),
-                },
+                sessionKey: hoPrep.sessionKey,
+                pendingThreadId: hoPrep.pendingThreadId,
+                memoryKey: hoPrep.memoryKey,
+                inputPayload: hoPrep.inputPayload,
+                initialBinding: hoPrep.initialBinding,
+                turnContext: hoTc,
               },
             ],
           });

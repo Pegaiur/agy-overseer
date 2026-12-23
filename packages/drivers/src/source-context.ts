@@ -239,15 +239,14 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
         return { reply, originalIndex, body };
       });
 
-      // 构造预算分配顺序：若指定 priorityReplyPostId，先该帖再由近及远，否则按原序
+      // 构造预算分配顺序：有优先答卷时先分配其预算，再按其余由新到旧分配，最终恢复原展示顺序
       let allocOrder = resolved.map((_, idx) => idx);
       if (typeof input.priorityReplyPostId === 'number') {
         const priIdx = resolved.findIndex((item) => item.reply.id === input.priorityReplyPostId);
         if (priIdx !== -1) {
           allocOrder = [priIdx];
-          for (let dist = 1; dist < resolved.length; dist += 1) {
-            if (priIdx - dist >= 0) allocOrder.push(priIdx - dist);
-            if (priIdx + dist < resolved.length) allocOrder.push(priIdx + dist);
+          for (let i = resolved.length - 1; i >= 0; i -= 1) {
+            if (i !== priIdx) allocOrder.push(i);
           }
         }
       }

@@ -155,12 +155,34 @@ test('R3-1：endTurnReceived=false 的截断评审报告严禁触发 review_appr
 });
 
 test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互斥键并强制 sessionKey 互斥；single 手动 rework 落 single_completed(rework) 绝不误入 salon', async () => {
-  const { repoDir, store, startedList, enqueueForMember, service, cleanup } = await setupEnv('ovsr-r3-single-');
+  const codexQueues: FakeRunScript[] = [];
+  const codexStarted: CapturedRun[] = [];
+  const { repoDir, store, startedList, enqueueForMember, service, cleanup } = await setupEnv(
+    'ovsr-r3-single-',
+    (reg) => {
+      reg.registerAdapter(
+        createFakeDriver({
+          id: 'codex-gpt',
+          capabilities: { stop: 'external', inlinePeer: false, resumeSession: true, supportsWorktree: true },
+          onStart: async (ctrl, ctx) => {
+            const cap = { ctrl, ctx };
+            codexStarted.push(cap);
+            startedList.push(cap);
+            const next = codexQueues.shift();
+            if (next && next.autoSettle !== false) {
+              ctrl.settle(next.outcome ?? { status: 'completed', reportText: 'ok', endTurnReceived: true });
+            }
+          },
+          defaultScript: { autoSettle: false },
+        }),
+      );
+    },
+  );
   execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
   const subDir = path.join(repoDir, 'packages', 'sidecar');
   fs.mkdirSync(subDir, { recursive: true });
   try {
-    enqueueForMember('m1', {
+    codexQueues.push({
       autoSettle: true,
       outcome: {
         status: 'completed',
@@ -173,7 +195,7 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
       op: 'dispatch',
       input: {
         requestId: 'req-r3-sg-1',
-        adapter: 'fake',
+        adapter: 'codex-gpt',
         purpose: 'implement',
         brief: 'subdir single',
         projectPath: subDir,
@@ -181,7 +203,7 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
         model: 'custom-model-x',
         thoughtLevel: 'high',
         ephemeral: true,
-        sessionKey: 'sk-single-r3',
+        sessionKey: 'custom:sk-single-r3',
         memoryKey: 'mk-single-r3',
       },
     })) as { caseId: string };
@@ -198,7 +220,7 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
         purpose: 'consult',
         brief: 'hold sessionKey',
         projectPath: repoDir,
-        sessionKey: 'sk-single-r3',
+        sessionKey: 'custom:sk-single-r3',
       },
     })) as { caseId: string; runId: string };
     await waitUntil(() => store.queryRunStatus(blocker.runId, 'internal_gather')?.status === 'running');
@@ -218,11 +240,12 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'session_busy',
     );
 
-    // 释放占用者后，以 next='rework' 手动恢复 single：必须还原全部坐标/元信息，且合法 changed 落 rework_completed（非 salon_converged）
+    // 释放占用者并闭案后，以 next='rework' 手动恢复 single：必须还原全部坐标/元信息，且合法 changed 落 rework_completed（非 salon_converged）
     await service.handleCall({ op: 'stop', input: { requestId: 'req-r3-sg-stop-b', runId: blocker.runId } });
     await waitUntil(() => store.queryCaseStatus(blocker.caseId)?.state !== 'running');
+    await service.handleCall({ op: 'case', input: { action: 'close', requestId: 'req-r3-sg-close-b', caseId: blocker.caseId } });
 
-    enqueueForMember('m1', {
+    codexQueues.push({
       autoSettle: true,
       outcome: {
         status: 'completed',
@@ -250,7 +273,7 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
     assert.equal(reworkCap.ctx.thoughtLevel, 'high');
     assert.equal(reworkCap.ctx.ephemeralTriState, 'ephemeral');
     const reworkRunDetail = store.queryRunDetail(resRework.runIds[0]!, 'internal_gather')!;
-    assert.equal(reworkRunDetail.sessionKey, 'sk-single-r3');
+    assert.equal(reworkRunDetail.sessionKey, 'custom:sk-single-r3');
     assert.equal(reworkRunDetail.memoryKey, 'mk-single-r3');
 
     const st2 = store.queryCaseStatus(started.caseId)!;

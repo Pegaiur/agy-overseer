@@ -4,12 +4,12 @@ import fs from 'node:fs';
 import {
   ContractError,
   ERROR_CODES,
-  isEphemeralRun,
   type CaseState,
   type CaseTemplate,
   type RunStatus,
 } from '@ovsr/protocol';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
@@ -259,7 +259,10 @@ export function queryListRunsView(
       ctx = buildBlindVisibilityContext(db, caseId);
       visCache.set(caseId, ctx);
     }
-    const base = queryRunStatusRead(db, String(r['id']), viewer)!;
+    const base =
+      detail === 'full'
+        ? queryRunStatusView(db, String(r['id']), viewer)!
+        : queryRunStatusRead(db, String(r['id']), viewer)!;
     const filtered = filterRunStatusForViewer(base, ctx, viewer);
     if (detail === 'full') return filtered;
 
@@ -415,7 +418,7 @@ export function queryCaseListView(
   };
 }
 
-/** view='status'：仅可见且持久化绑定的 codex-gpt 附 threadId。 */
+/** view='status'：仅可见、非盲审、非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（旧持久 single 剥离历史误标）。 */
 export function queryRunStatusView(
   db: SqliteDatabaseLike,
   runId: string,
@@ -423,16 +426,15 @@ export function queryRunStatusView(
 ): (RunStatusView & { readonly threadId?: string }) | null {
   const status = queryRunStatusRead(db, runId, viewer);
   if (!status) return null;
-  if (status.hidden || status.adapter !== 'codex-gpt') return status;
+  if (status.hidden || status.blindPending || status.adapter !== 'codex-gpt') return status;
   const row = db
-    .prepare(`SELECT input_json, binding_json FROM runs WHERE id = ?`)
-    .get(runId) as { input_json: string; binding_json: string } | undefined;
+    .prepare(`SELECT case_id, adapter, input_json, binding_json FROM runs WHERE id = ?`)
+    .get(runId) as { case_id: string; adapter: string; input_json: string; binding_json: string } | undefined;
   if (!row) return status;
-  const inp = parseJsonObject(row.input_json);
-  const binding = parseJsonObject(row.binding_json);
-  if (isEphemeralRun(inp) || isEphemeralRun(binding)) return status;
-  const threadId = typeof binding['threadId'] === 'string' && binding['threadId'].length > 0 ? binding['threadId'] : undefined;
-  return threadId ? { ...status, threadId } : status;
+  const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, row);
+  if (isEphemeral) return status;
+  const rawTid = typeof binding['threadId'] === 'string' ? binding['threadId'].trim() : '';
+  return rawTid.length > 0 ? { ...status, threadId: rawTid } : status;
 }
 
 /** view='detail'：经盲审过滤的完整 Run + 项目元数据。 */
@@ -508,7 +510,7 @@ export function queryProjectsView(
     projects,
     workspaces,
     ...activityExtra,
-    ...(options?.includeWorkers && options.workersSnapshot ? { workers: options.workersSnapshot } : {}),
+    ...(options?.includeWorkers && options.workersSnapshot ? options.workersSnapshot : {}),
   };
 }
 
@@ -696,13 +698,24 @@ export function queryReconcileTargetRead(
   readonly turnId: string | null;
   readonly status: RunStatus;
   readonly hiddenByBlind: boolean;
+  readonly cwd: string;
+  readonly binding: Readonly<Record<string, unknown>>;
+  readonly input: Readonly<Record<string, unknown>>;
 } {
   const row = db
-    .prepare(`SELECT id, case_id, adapter, status, turn_id, input_json, binding_json FROM runs WHERE id = ?`)
+    .prepare(
+      `SELECT r.id, r.case_id, r.adapter, r.status, r.turn_id, r.input_json, r.binding_json,
+              c.project_root, w.checkout_root, w.lifecycle_json
+       FROM runs r
+       JOIN cases c ON c.id = r.case_id
+       LEFT JOIN workspaces w ON w.id = r.workspace_id
+       WHERE r.id = ?`,
+    )
     .get(runId) as
     | {
         id: string; case_id: string; adapter: string; status: RunStatus;
         turn_id: string | null; input_json: string; binding_json: string;
+        project_root: string; checkout_root: string | null; lifecycle_json: string | null;
       }
     | undefined;
   if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`);
@@ -722,8 +735,8 @@ export function queryReconcileTargetRead(
     });
   }
   const inp = parseJsonObject(row.input_json);
-  const binding = parseJsonObject(row.binding_json);
-  if (isEphemeralRun(inp) || isEphemeralRun(binding)) {
+  const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, row);
+  if (isEphemeral) {
     throw new ContractError(ERROR_CODES.UNSUPPORTED, 'reconcile 仅支持非临时（persistent）codex-gpt 运行。', {
       reason: 'reconcile_ephemeral_unsupported',
     });
@@ -734,13 +747,26 @@ export function queryReconcileTargetRead(
       reason: 'thread_not_bound',
     });
   }
+  const bindingTurnId =
+    typeof binding['turnId'] === 'string' && binding['turnId'].trim().length > 0
+      ? binding['turnId'].trim()
+      : null;
+  const lc = row.lifecycle_json ? parseJsonObject(row.lifecycle_json) : {};
+  const cwd =
+    typeof lc['worktreeCwd'] === 'string' && lc['worktreeCwd'].length > 0
+      ? lc['worktreeCwd']
+      : (row.checkout_root ?? row.project_root);
+
   return {
     runId: row.id,
     caseId: row.case_id,
     threadId,
-    turnId: row.turn_id,
+    turnId: bindingTurnId ?? row.turn_id,
     status: row.status,
     hiddenByBlind,
+    cwd,
+    binding,
+    input: inp,
   };
 }
 

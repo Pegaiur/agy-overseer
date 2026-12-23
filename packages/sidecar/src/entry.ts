@@ -22,11 +22,9 @@ import {
 import { openStore, type StoreHandle } from '@ovsr/store';
 import {
   DriverRegistry,
-  createAgyAcpDriver,
   createDefaultDriverRegistry,
-  createFakeDriver,
   createWorktreeManager,
-  type FakeRunScript,
+  type ReconcileCodexOptions,
   type SourceRunRecordLike,
 } from '@ovsr/drivers';
 import { CaseEngine } from './case-engine.ts';
@@ -48,6 +46,7 @@ import {
   writeJsonAtomic,
 } from './lock.ts';
 import { SidecarService } from './service.ts';
+import { WorkersConfigLoader } from './workers.ts';
 
 export interface StartSidecarOptions {
   readonly layout?: RuntimeLayout;
@@ -66,6 +65,7 @@ export interface StartSidecarOptions {
   readonly worktreeManager?: WorktreeManager;
   readonly signals?: SignalsPort;
   readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
+  readonly reconcileOptions?: ReconcileCodexOptions;
   readonly onShutdown?: () => void;
 }
 
@@ -85,47 +85,13 @@ function buildDefaultDriverRegistryForSidecar(params: {
   readonly resolveSourceRun: (sourceRunId: string) => SourceRunRecordLike | null;
 }): DriverRegistry {
   const { env, baseTempDir, resolveSourceRun } = params;
-  const registry = createDefaultDriverRegistry();
-
-  // 注册首个真实驱动 agy-acp（生产路径零测试后门，走 PATH 解析 agy / agy.cmd）
-  registry.registerAdapter(
-    createAgyAcpDriver({
-      baseTempDir,
-      resolveSourceRun,
-      baseEnv: env,
-    }),
-  );
-
-  // 保留 fake 驱动供既有 Wave 0 / Wave 1 单测与集成测试使用
-  const fakeMode = env['OVSR_FAKE_DRIVER_MODE']?.trim();
-  const delayRaw = env['OVSR_FAKE_DRIVER_DELAY_MS']?.trim();
-  const delayMs = delayRaw ? Number(delayRaw) : 0;
-  const fakeInlinePeer = env['OVSR_FAKE_DRIVER_INLINE_PEER']?.trim() === '1';
-
-  let defaultScript: FakeRunScript;
-  if (fakeMode === 'hang') {
-    defaultScript = { autoSettle: false };
-  } else {
-    defaultScript = {
-      autoSettle: true,
-      settleDelayMs: Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0,
-      outcome: {
-        status: 'completed',
-        summary: 'fake driver completed',
-        reportText: env['OVSR_FAKE_DRIVER_REPORT_TEXT'] ?? 'fake driver completed report',
-        endTurnReceived: true,
-      },
-    };
-  }
-
-  registry.registerAdapter(
-    createFakeDriver({
-      id: 'fake',
-      capabilities: { stop: 'process', ...(fakeInlinePeer ? { inlinePeer: true } : {}) },
-      defaultScript,
-    }),
-  );
-  return registry;
+  // 注册全部三平级真实驱动（agy-acp / codex-gpt / hermes-acp），保持生产零测试后门
+  return createDefaultDriverRegistry({
+    includeAdapters: true,
+    baseTempDir,
+    baseEnv: env,
+    resolveSourceRun,
+  });
 }
 
 export async function startSidecar(options: StartSidecarOptions = {}): Promise<SidecarServerHandle> {
@@ -254,16 +220,20 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       drivers: registry,
       signals,
       runsDir: layout.runsDir,
+      worktreesDir: layout.worktreesDir,
       worktreeManager,
     });
 
     // 启动先执行 recover({ instanceId }) 再对外发布 HTTP IPC
     engine.recoverOnStartup();
 
+    const workersLoader = new WorkersConfigLoader(layout.workersConfigPath);
     const service = new SidecarService({
       engine,
       store,
       drivers: registry,
+      workersLoader,
+      reconcileOptions: options.reconcileOptions ?? { baseEnv: env },
       worktreeManager,
       probeWorkspaceFn: options.probeWorkspaceFn,
       isDraining: () => httpHandle?.isDraining() === true,

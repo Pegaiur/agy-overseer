@@ -307,7 +307,9 @@ export function buildOutcomeSettlementInput(params: {
     stoppedDuringSettlement,
   } = params;
 
-  const isPreStartBlocked = outcome.preStartBlocked === true && current.sendState === 'none';
+  const isUnstartedBound = current.sendState === 'bound' && current.startedAt === null;
+  const isPreStartBlocked =
+    outcome.preStartBlocked === true && (current.sendState === 'none' || isUnstartedBound);
   const isCancelledBeforeSend =
     outcome.status === 'cancelled' &&
     outcome.reason === 'cancelled_before_send' &&
@@ -517,9 +519,16 @@ export interface StartContextLaunchMeta {
   readonly access: RunAccess;
   readonly brief: string;
   readonly ephemeralTriState: EphemeralTriState;
+  readonly ephemeral?: boolean;
   readonly cwd: string;
   readonly cwdRel: string;
   readonly sessionKey?: string;
+  readonly memoryKey?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
+  readonly independentBlind?: boolean;
+  readonly checkoutKey?: string;
+  readonly workerId?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -527,7 +536,13 @@ export interface StartContextLaunchMeta {
   readonly sourceMode?: 'default' | 'changes';
   readonly resumeSessionId?: string;
   readonly sessionId?: string;
+  readonly sessionDir?: string;
   readonly keepSessionDir?: boolean;
+  readonly memberSlot?: number;
+  readonly threadId?: string;
+  readonly expectedLastTurnId?: string;
+  readonly expectEmptyThreadHistory?: boolean;
+  readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
@@ -545,6 +560,7 @@ export interface PreparedPromptBundle {
   readonly scope?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly images?: readonly ImageAttachmentSpec[];
+  readonly skipCaseSourceRun?: boolean;
 }
 
 /** 构造驱动启动上下文及 bound / beforeSend / started / assertCurrent 生命周期回调。 */
@@ -601,18 +617,31 @@ export function buildDriverStartContext(params: {
           ...(req.scope ? { scope: req.scope } : {}),
           ...(req.imagePaths ? { imagePaths: req.imagePaths } : {}),
         }),
-    ...(req.sourceRunId ? { sourceRunId: req.sourceRunId } : {}),
-    ...(req.sourceMode ? { sourceMode: req.sourceMode } : {}),
+    ...(!preparedPrompt?.skipCaseSourceRun && req.sourceRunId ? { sourceRunId: req.sourceRunId } : {}),
+    ...(!preparedPrompt?.skipCaseSourceRun && req.sourceMode ? { sourceMode: req.sourceMode } : {}),
     ...(req.resumeSessionId ? { resumeSessionId: req.resumeSessionId } : {}),
     ...(req.sessionId ? { sessionId: req.sessionId } : {}),
     ...(req.sessionKey ? { sessionKey: req.sessionKey } : {}),
+    ...(req.sessionDir ? { sessionDir: req.sessionDir } : {}),
     ...(req.keepSessionDir !== undefined ? { keepSessionDir: req.keepSessionDir } : {}),
+    ...(req.memberSlot !== undefined ? { memberSlot: req.memberSlot } : {}),
+    ...(req.threadId ? { threadId: req.threadId } : {}),
+    ...(req.expectedLastTurnId ? { expectedLastTurnId: req.expectedLastTurnId } : {}),
+    ...(req.expectEmptyThreadHistory ? { expectEmptyThreadHistory: true } : {}),
+    ...(req.ephemeral !== undefined ? { ephemeral: req.ephemeral } : {}),
+    ...(req.sessionMeta ? { sessionMeta: req.sessionMeta } : {}),
+    ...(req.workerId ? { workerId: req.workerId } : {}),
+    ...(req.memoryKey ? { memoryKey: req.memoryKey } : {}),
+    ...(req.memoryScope !== undefined ? { memoryScope: req.memoryScope } : {}),
+    ...(req.hermesHome ? { hermesHome: req.hermesHome } : {}),
+    ...(req.independentBlind !== undefined ? { independentBlind: req.independentBlind } : {}),
+    ...(req.checkoutKey ? { checkoutKey: req.checkoutKey } : {}),
     ...(req.model ? { model: req.model } : {}),
     ...(req.thoughtLevel ? { thoughtLevel: req.thoughtLevel } : {}),
     ...(req.mode ? { mode: req.mode } : {}),
     ...(req.mcpServers && req.mcpServers.length > 0 ? { mcpServers: req.mcpServers } : {}),
     ...(req.peerToolApproval ? { peerToolApproval: req.peerToolApproval } : {}),
-    ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
+    ...(req.adapter !== 'codex-gpt' && req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
     hooks: {
       assertCurrent: async () => {
         await enqueueRunOp(runId, () => {
@@ -663,12 +692,18 @@ export function buildDriverStartContext(params: {
               ? { inlinePeerActive: req.inlinePeerActive }
               : {}),
           };
+          const bindingTurnId =
+            typeof patch?.binding?.['turnId'] === 'string' &&
+            (patch.binding['turnId'] as string).trim().length > 0
+              ? (patch.binding['turnId'] as string).trim()
+              : undefined;
           store.markStarted({
             runId,
             instanceId,
             activityText: patch?.activityText,
             execution: Object.keys(mergedExec).length > 0 ? mergedExec : patch?.execution,
             binding: patch?.binding,
+            ...(bindingTurnId ? { turnId: bindingTurnId } : {}),
           });
         });
       },

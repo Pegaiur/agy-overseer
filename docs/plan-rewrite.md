@@ -230,10 +230,10 @@ flowchart TD
 - **止损 Gate 3**：任一盲审泄漏、仲裁失真或 `SAVEPOINT` 状态撕裂未清零，不得进入 Wave 4。
 
 #### Wave 4 — 切片 #4 三驱动齐平、会话规划与历史兼容读边界
-- [ ] 在 `@ovsr/drivers` 补齐 `codex-gpt` 与 `hermes-acp`（三平级禁降档），实现 `./probe` 驱动握手探活
-- [ ] 实现 `workers.json` v2 只读热加载与改绑重算、共享会话归属规划器与跨轮 `delta` 去重、AGY Wire `usageSummary`、只读 `doctor`（驱动探活由外部注入）
-- [ ] 完善 `packages/protocol/src/legacy-compat.ts`（严格 `≤ 80` 行、仅 normalize-on-read）
-- [ ] 随波补全 `docs/specs/drivers.md`
+- [x] 在 `@ovsr/drivers` 补齐 `codex-gpt` 与 `hermes-acp`（三平级禁降档），实现 `./probe` 驱动握手探活
+- [x] 实现 `workers.json` v2 只读热加载与改绑重算、共享会话归属规划器与跨轮 `delta` 去重、AGY Wire `usageSummary`、只读 `doctor`（驱动探活由外部注入）
+- [x] 完善 `packages/protocol/src/legacy-compat.ts`（严格 `≤ 80` 行、仅 normalize-on-read）
+- [x] 随波补全 `docs/specs/drivers.md`
 - **验收与必打穿接缝**：`pnpm typecheck && pnpm test:all`；必打穿 Codex 强制隔离轮红线 / `ephemeral` 三态 / `codexDefaultEphemeral` / `salon_blind` 持久种子 vs 重试临时 / `thread/resume` 遇 `external_thread_activity` 退预算不新开线程、Hermes 继承 home + 隔离变量 + `memoryKey` 互斥 + 缺 CLI 诚实报错、完整来源仅在实际投递后记账、Wire `usageSummary` 缺省不伪造 `0`、**4 类合成历史样本（v4 SQLite `user_version=5` + v1 `workers.json`）离线回归**。
 - **止损 Gate 4**：任一三态退化、历史样本回归失败或 `legacy-compat.ts` 超 80 行，不得进入 Wave 5。
 

@@ -331,10 +331,13 @@ export function validateReviewPlan(
     };
   }
 
+  const isSalonBlindRetry =
+    plan.template === 'salon' &&
+    (input.exitFact?.anchor.stage === 'salon_blind' || input.salon?.blindPendingUnpublished === true);
   return {
     kind: 'review',
     next: 'review',
-    stage: 'review',
+    stage: isSalonBlindRetry ? 'salon_blind' : 'review',
     writesWorkspace: false,
     autoDerived,
     targetMembers: Object.freeze([...(targets ?? plan.memberIds)]),

@@ -113,11 +113,15 @@ export interface SingleDispatchRawInput {
   readonly brief: string;
   readonly adapter?: string;
   readonly workerId?: string;
+  readonly profile?: string;
   readonly purpose?: string;
   readonly title?: string;
   readonly maxRuns?: number;
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
+  readonly threadId?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -146,9 +150,13 @@ export interface NormalizedSingleDispatch {
   readonly access: RunAccess;
   readonly purpose: string;
   readonly adapter: string;
+  readonly workerId?: string;
   readonly brief: string;
   readonly title: string;
   readonly ephemeralTriState: EphemeralTriState;
+  readonly threadId?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -445,6 +453,29 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
 
   const resumeSessionId = normalizeTrimmedOptional(input.resumeSessionId);
   const sessionId = normalizeTrimmedOptional(input.sessionId);
+  const threadId = normalizeTrimmedOptional(input.threadId);
+  if (ephemeralTriState === 'ephemeral' && threadId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'ephemeral=true 与显式 threadId 互斥。',
+      { reason: 'ephemeral_with_thread_id' },
+    );
+  }
+  const rawWorkerId = normalizeTrimmedOptional(input.workerId);
+  const rawProfile = normalizeTrimmedOptional(input.profile);
+  if (rawWorkerId && rawProfile && rawWorkerId !== rawProfile) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `workerId(${rawWorkerId}) 与 profile(${rawProfile}) 不一致。`,
+      { reason: 'profile_worker_mismatch' },
+    );
+  }
+  const workerId = rawWorkerId ?? rawProfile;
+  const memoryScope =
+    input.memoryScope === null
+      ? null
+      : normalizeTrimmedOptional(input.memoryScope ?? undefined);
+  const hermesHome = normalizeTrimmedOptional(input.hermesHome);
   const keepSessionDir = typeof input.keepSessionDir === 'boolean' ? input.keepSessionDir : undefined;
   const model = normalizeTrimmedOptional(input.model);
   const thoughtLevel = normalizeTrimmedOptional(input.thoughtLevel);
@@ -457,7 +488,7 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     purpose,
     access,
     inlinePeer: false,
-    ...(input.workerId ? { workerId: input.workerId } : {}),
+    ...(workerId ? { workerId } : {}),
   };
 
   const maxRuns = input.maxRuns ?? 1;
@@ -476,8 +507,12 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     purpose,
     access,
     adapter,
+    ...(workerId ? { workerId } : {}),
     brief,
     ephemeralTriState,
+    ...(threadId ? { threadId } : {}),
+    ...(memoryScope !== undefined ? { memoryScope } : {}),
+    ...(hermesHome ? { hermesHome } : {}),
     entryPaths,
     imagePaths,
     ...(scope ? { scope } : {}),
@@ -504,9 +539,13 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     access,
     purpose,
     adapter,
+    ...(workerId ? { workerId } : {}),
     brief,
     title,
     ephemeralTriState,
+    ...(threadId ? { threadId } : {}),
+    ...(memoryScope !== undefined ? { memoryScope } : {}),
+    ...(hermesHome ? { hermesHome } : {}),
     ...(entryPaths ? { entryPaths } : {}),
     ...(imagePaths ? { imagePaths } : {}),
     ...(scope ? { scope } : {}),

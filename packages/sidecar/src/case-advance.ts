@@ -17,6 +17,7 @@ import type { AdvancePlanOutcome, PostView } from '@ovsr/store';
 import {
   buildAskPeerReservation,
   buildHandoverOutcome,
+  buildPlannedAdvanceRunSpec,
   buildReplyPayload,
   buildReviewSolicitReservation,
   extractRunTurnContext,
@@ -120,6 +121,7 @@ function planProductionStageAdvance(
       };
     }
     return buildReviewSolicitReservation({
+      ctx,
       plan: ctx.plan,
       deliveryPostId: txCtx.deliveryPostId!,
       cycle,
@@ -188,6 +190,7 @@ function planProductionStageAdvance(
   }
 
   return buildReviewSolicitReservation({
+    ctx,
     plan: ctx.plan,
     deliveryPostId: txCtx.deliveryPostId!,
     cycle,
@@ -400,22 +403,19 @@ function planGatherStageAdvance(
           payload: { kind: 'rework', stage: 'rework', cycle: decision.nextCycle, deliveryPostId, solicitPostId },
         },
         runs: [
-          {
-            memberId: producer.id,
-            adapter: producer.adapter,
+          buildPlannedAdvanceRunSpec({
+            ctx,
+            member: producer,
             purpose: 'rework',
             access: 'write',
             workspaceId: deliveryRunWsId,
-            sessionKey: producer.sessionKey,
-            memoryKey: producer.memoryKey,
-            inputPayload: { brief: ctx.plan.brief },
             turnContext: {
               stage: 'rework',
               cycle: decision.nextCycle,
               ...(deliveryPostId ? { deliveryPostId } : {}),
               solicitPostId,
             },
-          },
+          }),
         ],
       },
     };
@@ -483,17 +483,15 @@ function planGatherStageAdvance(
         payload: { kind: 'salon_turn', stage: 'salon_turn', round: salonDecision.nextRound },
       },
       runs: [
-        {
-          memberId: nextMember.id,
-          adapter: nextMember.adapter,
+        buildPlannedAdvanceRunSpec({
+          ctx,
+          member: nextMember,
           purpose: nextMember.purpose,
           access: 'read',
           workspaceId: ctx.runDetail.workspaceId,
-          sessionKey: nextMember.sessionKey,
-          memoryKey: nextMember.memoryKey,
-          inputPayload: { brief: ctx.plan.brief },
           turnContext: { stage: 'salon_turn', round: salonDecision.nextRound },
-        },
+          publishingSolicitPostId: solicitPostId,
+        }),
       ],
     },
   };
@@ -776,17 +774,14 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
             payload: { kind: 'salon_turn', stage: 'salon_turn', round: decision.nextRound },
           },
           runs: [
-            {
-              memberId: nextMember.id,
-              adapter: nextMember.adapter,
+            buildPlannedAdvanceRunSpec({
+              ctx,
+              member: nextMember,
               purpose: nextMember.purpose,
               access: 'read',
               workspaceId: ctx.runDetail.workspaceId,
-              sessionKey: nextMember.sessionKey,
-              memoryKey: nextMember.memoryKey,
-              inputPayload: { brief: ctx.plan.brief },
               turnContext: { stage: 'salon_turn', round: decision.nextRound },
-            },
+            }),
           ],
         },
       };

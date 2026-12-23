@@ -20,9 +20,29 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const BUILD_SCRIPT = path.join(REPO_ROOT, 'scripts', 'build.ts');
 const SIDECAR_BIN = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'bin.ts');
+const FAKE_ACP_WORKER = path.join(REPO_ROOT, 'tests', 'support', 'fake-acp-worker.ts');
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createFakeAgyBinDir(baseDir: string): string {
+  const binDir = path.join(baseDir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  if (process.platform === 'win32') {
+    fs.writeFileSync(
+      path.join(binDir, 'agy.cmd'),
+      `@echo off\r\n"${process.execPath}" "${FAKE_ACP_WORKER}" %*\r\n`,
+      'utf8',
+    );
+  } else {
+    fs.writeFileSync(
+      path.join(binDir, 'agy'),
+      `#!/bin/sh\nexec "${process.execPath}" "${FAKE_ACP_WORKER}" "$@"\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+  }
+  return binDir;
 }
 
 async function waitForRuntimeFile(
@@ -55,6 +75,14 @@ async function waitForRuntimeFile(
 
 function killPidForce(pid: number | undefined): void {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
+      return;
+    } catch {
+      // 回退直接强杀
+    }
+  }
   try {
     process.kill(pid, 'SIGKILL');
   } catch {
@@ -152,8 +180,13 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     env: createNonWorkerEnv(),
   });
 
+  const binDir = createFakeAgyBinDir(dir);
+  const pathSep = process.platform === 'win32' ? ';' : ':';
+  const basePath = `${binDir}${pathSep}${process.env['PATH'] ?? ''}`;
+
   const baseEnv = createNonWorkerEnv({
-    OVSR_FAKE_DRIVER_MODE: 'hang',
+    PATH: basePath,
+    OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'hang_cancel_ok' }),
     TEMP: tempDir,
     TMP: tempDir,
   });
@@ -189,7 +222,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
         op: 'dispatch',
         input: {
           requestId: 'req-crash-write',
-          adapter: 'fake',
+          adapter: 'agy-acp',
           purpose: 'implement',
           brief: 'running before crash',
           projectPath: workspaceDir,
@@ -222,7 +255,8 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
 
     // 3. 重启第二个真实 Sidecar 子进程（先 recover 再发布 IPC，发布后补发 pendingWakes）
     const env2 = createNonWorkerEnv({
-      OVSR_FAKE_DRIVER_MODE: 'complete',
+      PATH: basePath,
+      OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'complete', promptReplyText: 'after-release-ok' }),
       TEMP: tempDir,
       TMP: tempDir,
     });
@@ -281,7 +315,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
         op: 'dispatch',
         input: {
           requestId: 'req-after-crash-busy',
-          adapter: 'fake',
+          adapter: 'agy-acp',
           purpose: 'implement',
           brief: 'blocked by unknown lock',
           projectPath: workspaceDir,
@@ -299,7 +333,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
         op: 'dispatch',
         input: {
           requestId: 'req-after-crash-sess',
-          adapter: 'fake',
+          adapter: 'agy-acp',
           purpose: 'consult',
           brief: 'blocked by sessionKey',
           projectPath: workspaceDir,
@@ -346,7 +380,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
         op: 'dispatch',
         input: {
           requestId: 'req-after-release-ok',
-          adapter: 'fake',
+          adapter: 'agy-acp',
           purpose: 'implement',
           brief: 'succeeds after release',
           projectPath: workspaceDir,
@@ -391,10 +425,16 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
       'run-sidecar.mjs 严禁静态导入 node:sqlite',
     );
 
+    const binDir = createFakeAgyBinDir(bundleRoot);
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    const mcpEnv = createNonWorkerEnv({
+      PATH: `${binDir}${pathSep}${process.env['PATH'] ?? ''}`,
+      OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'complete', promptReplyText: 'gate1-bundle-ok' }),
+    });
     const mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
-      { cwd: bundleRoot, stdio: ['pipe', 'pipe', 'pipe'], env: createNonWorkerEnv() },
+      { cwd: bundleRoot, stdio: ['pipe', 'pipe', 'pipe'], env: mcpEnv },
     );
     const rpc = createStdioJsonRpcClient(mcpChild);
 
@@ -416,7 +456,7 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
           name: 'overseer_dispatch',
           arguments: {
             requestId: 'req-bundle-e2e-1',
-            adapter: 'fake',
+            adapter: 'agy-acp',
             purpose: 'implement',
             brief: 'gate1 static bundle e2e',
             projectPath: workspaceDir,

@@ -20,6 +20,11 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './return-holds.ts';
+import {
+  checkSessionAndMemoryConflicts,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
+} from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { assertWriteLockAvailable } from './writes-case-multi.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
@@ -32,8 +37,11 @@ export interface ReserveRunSpec {
   readonly access: RunAccess;
   readonly workspaceId?: string | null;
   readonly sessionKey?: string | null;
+  readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;
   readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly initialBinding?: Readonly<Record<string, unknown>>;
   readonly turnContext?: ProtocolTurnContext;
 }
 
@@ -73,6 +81,7 @@ export interface ReserveCaseRunsResult {
 }
 
 export interface ReserveInlinePeerAskInput {
+  readonly childRunId?: string;
   readonly caseId: string;
   readonly segment: number;
   readonly parentRunId: string;
@@ -219,8 +228,23 @@ export interface CaseRowForReserve {
   readonly segment: number;
   readonly remaining_runs: number;
   readonly return_holds_json: string;
+  readonly config_json: string;
   readonly members_json: string;
   readonly current_q: number;
+}
+
+function resolveFrozenMemberSnapshotJson(
+  configJson: string | undefined,
+  memberId: string,
+  explicit?: Readonly<Record<string, unknown>>,
+): string {
+  if (explicit) return JSON.stringify(explicit);
+  const snaps = parseJsonObject(configJson)['memberExecutionSnapshots'];
+  if (snaps && typeof snaps === 'object' && !Array.isArray(snaps)) {
+    const found = (snaps as Record<string, unknown>)[memberId];
+    if (found && typeof found === 'object') return JSON.stringify(found);
+  }
+  return '{}';
 }
 
 /** 在调用方既有事务内执行后继 Runs 预留（不吞错，供单事务 resumeCaseTx 与 SAVEPOINT reserveCaseRunsTx 复用）。 */
@@ -315,31 +339,20 @@ export function reserveCaseRunsInCurrentTx(
     }
   }
 
-  for (const spec of input.runs) {
-    const newRunId = spec.runId ?? `run-${crypto.randomUUID()}`;
-    const sessionKey = normalizeOptionalKey(spec.sessionKey);
-    const memoryKey = normalizeOptionalKey(spec.memoryKey);
-    if (sessionKey) {
-      const dup = db
-        .prepare(`SELECT id FROM runs WHERE session_key = ? AND released_at IS NULL`)
-        .all(sessionKey);
-      if (dup.length > 0) {
-        throw new ContractError(ERROR_CODES.BUSY, `session_key 正忙：${sessionKey}`, {
-          reason: 'session_busy',
-        });
-      }
-    }
-    if (memoryKey) {
-      const dup = db
-        .prepare(`SELECT id FROM runs WHERE memory_key = ? AND released_at IS NULL`)
-        .all(memoryKey);
-      if (dup.length > 0) {
-        throw new ContractError(ERROR_CODES.BUSY, `memory_key 正忙：${memoryKey}`, {
-          reason: 'memory_busy',
-        });
-      }
-    }
+  const normalizedBatch = input.runs.map((spec) => ({
+    adapter: spec.adapter,
+    memberId: spec.memberId,
+    sessionKey: normalizeSessionResourceKey(spec.sessionKey, spec.adapter),
+    pendingThreadId: spec.pendingThreadId ?? null,
+    memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
+  }));
+  checkSessionAndMemoryConflicts(db, normalizedBatch, { currentCaseId: caseRow.id });
 
+  for (let i = 0; i < input.runs.length; i += 1) {
+    const spec = input.runs[i]!;
+    const newRunId = spec.runId ?? `run-${crypto.randomUUID()}`;
+    const sessionKey = normalizedBatch[i]!.sessionKey;
+    const memoryKey = normalizedBatch[i]!.memoryKey;
     const wsId = spec.workspaceId ?? null;
     if (spec.access === 'write' && wsId) {
       const wsProbe = loadWorkspaceProbeById(db, wsId);
@@ -351,12 +364,9 @@ export function reserveCaseRunsInCurrentTx(
         )
         .run(newRunId, caseRow.id, now, wsId, caseRow.id);
       if (Number(lockRes.changes) !== 1) {
-        throw new ContractError(ERROR_CODES.BUSY, '工作区写锁竞争失败。', {
-          reason: 'workspace_busy',
-        });
+        throw new ContractError(ERROR_CODES.BUSY, '工作区写锁竞争失败。', { reason: 'workspace_busy' });
       }
     }
-
     const runInput = {
       ...(spec.inputPayload ?? {}),
       ...(spec.turnContext
@@ -370,7 +380,11 @@ export function reserveCaseRunsInCurrentTx(
           }
         : {}),
     };
-
+    const initBinding: Record<string, unknown> = {
+      ...(spec.initialBinding ?? {}),
+      ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
+    };
+    const execJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, spec.memberId, spec.executionSnapshot);
     db.prepare(
       `INSERT INTO runs (
          id, case_id, segment, trigger_post_id, member_id, workspace_id,
@@ -379,23 +393,11 @@ export function reserveCaseRunsInCurrentTx(
          session_key, memory_key, turn_id,
          status, reason, send_state, activity_text, result_json,
          created_at, started_at, updated_at, ended_at, released_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
     ).run(
-      newRunId,
-      caseRow.id,
-      caseRow.segment,
-      triggerPostId,
-      spec.memberId,
-      wsId,
-      spec.adapter,
-      spec.purpose,
-      spec.access,
-      input.instanceId,
-      JSON.stringify(runInput),
-      sessionKey,
-      memoryKey,
-      now,
-      now,
+      newRunId, caseRow.id, caseRow.segment, triggerPostId, spec.memberId, wsId,
+      spec.adapter, spec.purpose, spec.access, input.instanceId,
+      JSON.stringify(runInput), execJson, JSON.stringify(initBinding), sessionKey, memoryKey, now, now,
     );
     reservedRunIds.push(newRunId);
   }
@@ -640,7 +642,7 @@ export function reserveInlinePeerAskTx(
     }
 
     const caseRow = db
-      .prepare(`SELECT id, template, state, segment, remaining_runs, members_json FROM cases WHERE id = ?`)
+      .prepare(`SELECT id, template, state, segment, remaining_runs, config_json, members_json FROM cases WHERE id = ?`)
       .get(input.caseId) as
       | {
           id: string;
@@ -648,6 +650,7 @@ export function reserveInlinePeerAskTx(
           state: string;
           segment: number;
           remaining_runs: number;
+          config_json: string;
           members_json: string;
         }
       | undefined;
@@ -681,28 +684,11 @@ export function reserveInlinePeerAskTx(
       );
     }
 
-    const sessionKey = normalizeOptionalKey(input.sessionKey);
-    const memoryKey = normalizeOptionalKey(input.memoryKey);
-    if (sessionKey) {
-      const dup = db
-        .prepare(`SELECT id FROM runs WHERE session_key = ? AND released_at IS NULL`)
-        .all(sessionKey);
-      if (dup.length > 0) {
-        throw new ContractError(ERROR_CODES.BUSY, `目标成员会话正忙：${sessionKey}`, {
-          reason: 'session_busy',
-        });
-      }
-    }
-    if (memoryKey) {
-      const dup = db
-        .prepare(`SELECT id FROM runs WHERE memory_key = ? AND released_at IS NULL`)
-        .all(memoryKey);
-      if (dup.length > 0) {
-        throw new ContractError(ERROR_CODES.BUSY, `目标成员记忆键正忙：${memoryKey}`, {
-          reason: 'memory_busy',
-        });
-      }
-    }
+    const sessionKey = normalizeSessionResourceKey(input.sessionKey, input.toAdapter);
+    const memoryKey = normalizeMemoryResourceKey(input.memoryKey);
+    checkSessionAndMemoryConflicts(db, [{ adapter: input.toAdapter, sessionKey, memoryKey }], {
+      currentCaseId: caseRow.id,
+    });
 
     const askPayload = {
       kind: 'ask',
@@ -732,13 +718,17 @@ export function reserveInlinePeerAskTx(
       );
     const askPostId = Number(askRes.lastInsertRowid);
 
-    const childRunId = `run-${crypto.randomUUID()}`;
+    const childRunId =
+      typeof input.childRunId === 'string' && input.childRunId.trim().length > 0
+        ? input.childRunId.trim()
+        : `run-${crypto.randomUUID()}`;
     const turnContext: ProtocolTurnContext = {
       stage: input.parentStage,
       via: 'ask_reply',
       originRunId: input.parentRunId,
       ...(input.parentCycle !== undefined ? { cycle: input.parentCycle } : {}),
     };
+    const isCodexInline = input.toAdapter === 'codex-gpt';
     const childInput = {
       inlinePeerAsk: true,
       parentRunId: input.parentRunId,
@@ -748,9 +738,11 @@ export function reserveInlinePeerAskTx(
       ...(input.refs && input.refs.length > 0 ? { refs: [...input.refs] } : {}),
       originMemberId: input.parentMemberId,
       originAccess: parent.access,
+      ...(isCodexInline ? { ephemeral: true } : {}),
       turnContext,
     };
-
+    const inlineExecJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, input.toMemberId);
+    const inlineBindingJson = isCodexInline ? JSON.stringify({ sessionMode: 'ephemeral' }) : '{}';
     db.prepare(
       `INSERT INTO runs (
          id, case_id, segment, trigger_post_id, member_id, workspace_id,
@@ -759,21 +751,11 @@ export function reserveInlinePeerAskTx(
          session_key, memory_key, turn_id,
          status, reason, send_state, activity_text, result_json,
          created_at, started_at, updated_at, ended_at, released_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'consult', 'read', ?, ?, '{}', '{}', ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'consult', 'read', ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
     ).run(
-      childRunId,
-      caseRow.id,
-      caseRow.segment,
-      askPostId,
-      input.toMemberId,
-      input.workspaceId,
-      input.toAdapter,
-      input.instanceId,
-      JSON.stringify(childInput),
-      sessionKey,
-      memoryKey,
-      now,
-      now,
+      childRunId, caseRow.id, caseRow.segment, askPostId, input.toMemberId, input.workspaceId,
+      input.toAdapter, input.instanceId, JSON.stringify(childInput), inlineExecJson,
+      inlineBindingJson, sessionKey, memoryKey, now, now,
     );
 
     const nextRemaining = caseRow.remaining_runs - 1;
