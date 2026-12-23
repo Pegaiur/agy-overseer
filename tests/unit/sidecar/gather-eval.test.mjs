@@ -288,6 +288,30 @@ test('盲审回归：保留 returnHold 的返航失败须判为 hold_failed 阻�
   assert.equal(gDone.allRepliesPresent, true);
   assert.equal(gDone.actionFailures.length, 0);
   assert.deepEqual(gDone.replies.map((p) => p.id), [7, 3]);
+
+  // P3-2 读侧回落：peerActionFailure 已被二次消费清除，存在 returnHoldRestored 返航失败 Run 时读取其真实失败原因
+  const clearedRuns = [
+    { id: 'run-e1', memberId: 'e1', triggerPostId: 1, status: 'completed', result: {} },
+    { id: 'run-e2', memberId: 'e2', triggerPostId: 1, status: 'completed', result: {} },
+    {
+      id: 'run-e1-ret-blocked',
+      memberId: 'e1',
+      triggerPostId: 6,
+      status: 'blocked',
+      reason: 'executable_not_found',
+      input: { phase: 'ask_return', askPostId: 4 },
+      result: { returnHoldRestored: true },
+    },
+  ];
+  const gRestored = evaluateGatherStatus(
+    { id: 'case-hold-fail', template: 'consult', returnHolds: { 4: 1 }, runs: clearedRuns },
+    posts[0],
+    memStore,
+  );
+  assert.equal(gRestored.allRepliesPresent, false);
+  assert.equal(gRestored.actionFailures.length, 1);
+  assert.equal(gRestored.actionFailures[0].reason, 'executable_not_found');
+  assert.equal(gRestored.actionFailures[0].sourceRunId, 'run-e1');
 });
 
 test('R3 #2/#4：hasOtherActiveConsultSiblings 忽略旧段与 inline 子 Run；同轮 ask_human 不清空 unanimousMembers', () => {

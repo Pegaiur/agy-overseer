@@ -238,10 +238,57 @@ export function extractReplyAction(reply) {
 }
 
 /**
- * 动作错误码收敛为协议退出原因（单真相源，供评审/返工/齐卷共同复用）。
+ * 动作错误码收敛为协议退出原因（仅在多席齐卷/返工结算层收口：除 action_parse_incomplete 外统一收敛为 invalid_action；
+ * 与 Sidecar 层 resolveActionErrorReason 分工不同——后者用于单回合/ask_gather 保留 duplicate_action 与规则拒绝码）。
  */
 export function mapActionErrorCodeToReason(code) {
   return code === 'action_parse_incomplete' ? 'action_parse_incomplete' : 'invalid_action';
+}
+
+/**
+ * 判断成员是否具备写工作区资格（shared/sidecar 单一真相源）。
+ */
+export function isWritableMember(member) {
+  return Boolean(
+    isPlainObject(member) &&
+    (member.access === 'write' || (member.access !== 'read' && member.purpose === 'implement')),
+  );
+}
+
+/**
+ * 判断委托是否运行于新协议版本（protocolVersion >= 1，shared/sidecar 单一真相源）。
+ */
+export function isNewProtocolCase(caseRecord) {
+  return Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
+}
+
+/**
+ * 顺序圆桌在盲写齐卷后进入公开轮次的单一轮次计算真相源：
+ * 盲写本身至少占第 1 轮，故下一公开轮次为 max(1, 历史最高 salon_turn 轮次) + 1。
+ */
+export function computeNextSalonRoundAfterBlind(maxSalonTurnRound = null) {
+  const base = Number.isSafeInteger(maxSalonTurnRound) && maxSalonTurnRound >= 1
+    ? maxSalonTurnRound
+    : 1;
+  return base + 1;
+}
+
+/**
+ * 读取顺序圆桌续接携带的席位游标与同轮合议票（单一真相源，统一归一化为 seatIndex: number|null 与 unanimousMembers: string[]）。
+ */
+export function readSalonCarryMeta(run, triggerPost = null) {
+  const seatIndex = Number.isSafeInteger(run?.input?.seatIndex) && run.input.seatIndex >= 0
+    ? run.input.seatIndex
+    : (Number.isSafeInteger(triggerPost?.payload?.seatIndex) && triggerPost.payload.seatIndex >= 0
+        ? triggerPost.payload.seatIndex
+        : null);
+  const rawUnanimous = Array.isArray(run?.input?.unanimousMembers)
+    ? run.input.unanimousMembers
+    : (Array.isArray(triggerPost?.payload?.unanimousMembers) ? triggerPost.payload.unanimousMembers : null);
+  return {
+    seatIndex,
+    unanimousMembers: rawUnanimous ? [...rawUnanimous] : [],
+  };
 }
 
 export function buildSanitizedAnchor(baseAnchor, overrides = {}) {

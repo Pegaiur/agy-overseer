@@ -1,9 +1,11 @@
-// Case 人工恢复规划子模块（Sidecar 层）：advanceOnResume。
+// Case 人工恢复规划子模块（Sidecar 层）：拆分为 publish / review / pending-solicit gather / continued 四项子处理器。
 import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
   computeRequiredReworkRuns,
   createExitFact,
   isValidGatherBroadcastForDelivery,
+  isWritableMember,
+  readSalonCarryMeta,
 } from '../shared/protocol.mjs';
 import { sanitizeReasonToken } from '../shared/validation.mjs';
 import { findCaseMember } from './peer.mjs';
@@ -19,8 +21,6 @@ import {
   findOwnedWorktree,
   getUnresolvedRunIds,
   isValidDeliveryPost,
-  isWritableMember,
-  readSalonCarryMeta,
   resolveReworkProducer,
   summarizeReworkCycles,
 } from './advance-helpers.mjs';
@@ -30,9 +30,21 @@ import {
  */
 export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
   const {
-    store, dispatcher, getInstanceId, transitionCaseWaiting, scheduleLaunchBatch, tryMakeRunSpecs,
-    reserveRunsOrWait, getPostByIdInternal, getExistingGatherBroadcast, getLatestBroadcastPost,
-    getLatestControlPost, collectPublishedSalonReplies, materializeLaunchItems,
+    store,
+    dispatcher,
+    getInstanceId,
+    transitionCaseWaiting,
+    scheduleLaunchBatch,
+    isHandoverPending,
+    tryMakeRunSpecs,
+    reserveRunsOrWait,
+    getPostByIdInternal,
+    getExistingGatherBroadcast,
+    getLatestBroadcastPost,
+    getLatestControlPost,
+    publishBroadcastAndWait,
+    collectPublishedSalonReplies,
+    materializeLaunchItems,
   } = ctx;
 
   const waitWithFact = (caseRecord, exitClass, reason, anchor, extra = {}) => {
@@ -44,59 +56,35 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
   };
 
   /**
-   * 推进人工 resume 后的下一步动作（消费 Store 已校验的 resumePlan）。
+   * 子处理器 1：显式 publish（公开已齐卷独立盲审，绝不绕过裁决启动写盘）。
    */
-  async function advanceOnResume({ caseRecord, resumeInput, controlPost = null, resumePlan = null }) {
-    let fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
-    if (!fresh || fresh.state !== 'running') return { action: 'noop' };
-    const effectivePlan = resumePlan ?? controlPost?.payload?.resumePlan ?? null;
-    if (getUnresolvedRunIds(fresh).length > 0) {
-      return waitWithFact(fresh, 'fault', 'unresolved_runs', buildAnchor({ stage: effectivePlan?.stage ?? (fresh.template === 'single' ? 'single' : 'review') }));
+  function handlePublishResume({ fresh, effectivePlan }) {
+    const qPost = fresh.currentQ ? getPostByIdInternal(fresh, fresh.currentQ) : null;
+    if (!qPost) {
+      return waitWithFact(fresh, 'needs_ruling', 'no_pending_solicit', buildAnchor({ stage: effectivePlan.stage }));
     }
-    if (!effectivePlan) {
-      transitionCaseWaiting(fresh, 'resume_plan_missing', { expectedSegment: fresh.segment });
-      return { action: 'waiting', reason: 'resume_plan_missing' };
+    const existing = getExistingGatherBroadcast(fresh, qPost.id);
+    if (existing) {
+      return waitWithFact(
+        fresh,
+        'needs_ruling',
+        'already_published',
+        buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id, broadcastPostId: existing.id }),
+        { broadcastPost: existing },
+      );
     }
-    const plan = compilePlan(fresh);
-    const effectiveControlPost = controlPost ?? getLatestControlPost(fresh);
-
-    const holdOutcome = askMod.settlePendingReturnHoldsOnResume({
-      fresh,
-      next: effectivePlan.next,
-      effectivePlan,
-      resumeInput,
-      controlPost: effectiveControlPost,
-    });
-    if (holdOutcome?.action === 'launched_ask_return') {
-      if (Array.isArray(holdOutcome.launchItems) && holdOutcome.launchItems.length > 0) {
-        scheduleLaunchBatch(holdOutcome.launchItems);
-      }
-      return holdOutcome;
+    const gather = evaluateGatherStatus(fresh, qPost, store, { isHandoverPending });
+    if (!gather.allRepliesPresent) {
+      return waitWithFact(
+        fresh,
+        'fault',
+        'replies_incomplete',
+        buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id }),
+      );
     }
-    if (holdOutcome?.action === 'waiting') return holdOutcome;
-    if (holdOutcome?.action === 'stale') return { action: 'noop' };
-
-    fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
-    if (!fresh || fresh.state !== 'running') return { action: 'noop' };
-    const kind = effectivePlan.kind;
-
-    if (kind === 'publish') {
-      const qPost = fresh.currentQ ? getPostByIdInternal(fresh, fresh.currentQ) : null;
-      if (!qPost) {
-        transitionCaseWaiting(fresh, 'no_pending_solicit', { expectedSegment: fresh.segment });
-        return { action: 'waiting', reason: 'no_pending_solicit' };
-      }
-      const existing = getExistingGatherBroadcast(fresh, qPost.id);
-      if (existing) {
-        return waitWithFact(fresh, 'needs_ruling', 'already_published', buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id, broadcastPostId: existing.id }), { broadcastPost: existing });
-      }
-      const gather = evaluateGatherStatus(fresh, qPost, store);
-      if (!gather.allRepliesPresent) {
-        return waitWithFact(fresh, 'fault', 'replies_incomplete', buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id }));
-      }
-      const bcRes = store.publishBroadcast({
-        caseId: fresh.id,
-        segment: fresh.segment,
+    const bcRes = publishBroadcastAndWait({
+      caseRecord: fresh,
+      broadcast: {
         refPostId: qPost.id,
         fromMember: null,
         toMembers: fresh.members.map((m) => m.id),
@@ -108,271 +96,275 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
           replyPostIds: gather.replies.map((p) => p.id),
           replies: buildGatherRepliesSnapshot(gather.replies),
         },
-      });
-      transitionCaseWaiting(fresh, 'published', {
-        expectedSegment: fresh.segment,
-        exitFact: createExitFact({
-          class: 'needs_ruling',
-          reason: 'published',
-          anchor: buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id, broadcastPostId: bcRes.post.id }),
-        }),
-      });
-      return { action: 'published', broadcastPost: bcRes.post };
-    }
+      },
+      reason: 'published',
+      exitFact: createExitFact({
+        class: 'needs_ruling',
+        reason: 'published',
+        anchor: buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id }),
+      }),
+    });
+    return { action: 'published', broadcastPost: bcRes.post };
+  }
 
-    if (kind === 'rework') {
-      const anchorBcId = Number.isSafeInteger(effectivePlan.broadcastPostId) ? effectivePlan.broadcastPostId : null;
-      const gatherPost =
-        (anchorBcId !== null ? getPostByIdInternal(fresh, anchorBcId) : null) ??
-        (fresh.currentQ ? getExistingGatherBroadcast(fresh, fresh.currentQ) : null) ??
-        null;
-      const validGather =
-        fresh.template === 'review_loop'
-          ? isValidGatherBroadcastForDelivery(gatherPost, fresh.id, {
-              currentV: fresh.currentV ?? null,
-              planDeliveryPostId: effectivePlan.deliveryPostId ?? null,
-              getPostById: (id) => getPostByIdInternal(fresh, id),
-            })
-          : Boolean(
-              gatherPost &&
-              gatherPost.caseId === fresh.id &&
-              gatherPost.kind === 'broadcast' &&
-              gatherPost.payload?.kind !== 'ask_gather',
-            );
-      if (!validGather) {
-        return waitWithFact(fresh, 'needs_ruling', 'no_gather_broadcast', buildAnchor({ stage: fresh.template === 'review_loop' ? 'review' : 'rework' }));
+  /**
+   * 子处理器 2：发起或重开隔离盲审（review / salon_blind / 盲审 consult），revAnchor 携带当前盲写 Q 锚点。
+   */
+  function handleReviewResume({ fresh, plan, effectivePlan, resumeInput }) {
+    const effectiveDeliveryId = effectivePlan.deliveryPostId ?? fresh.currentV ?? null;
+    if (fresh.template === 'review_loop') {
+      const targetDelivPost = Number.isSafeInteger(effectiveDeliveryId)
+        ? getPostByIdInternal(fresh, effectiveDeliveryId)
+        : null;
+      if (!isValidDeliveryPost(targetDelivPost)) {
+        return waitWithFact(fresh, 'needs_ruling', 'delivery_missing', buildAnchor({ stage: 'implement' }));
       }
-      return reworkMod.launchReworkI2({
-        caseRecord: fresh,
-        gatherPost,
-        triggerPost: effectiveControlPost,
-        deliveryPostId: effectivePlan.deliveryPostId ?? fresh.currentV ?? gatherPost.payload?.deliveryPostId ?? null,
-        targetMemberId: Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length === 1
-          ? effectivePlan.targetMembers[0]
-          : null,
-        message: resumeInput?.message ?? null,
-        segment: fresh.segment,
-      });
     }
-
-    if (kind === 'review') {
-      const effectiveDeliveryId = effectivePlan.deliveryPostId ?? fresh.currentV ?? null;
-      if (fresh.template === 'review_loop') {
-        const targetDelivPost = Number.isSafeInteger(effectiveDeliveryId)
-          ? getPostByIdInternal(fresh, effectiveDeliveryId)
-          : null;
-        if (!isValidDeliveryPost(targetDelivPost)) {
-          return waitWithFact(fresh, 'needs_ruling', 'delivery_missing', buildAnchor({ stage: 'implement' }));
+    let latestFailedBlindSolicit = null;
+    if (fresh.blindReviewPending) {
+      const blindSolicits = store.posts
+        .listPostsByCaseAndKind(fresh.id, 'solicit', { viewer: 'internal_gather' })
+        .filter((p) => p?.payload?.independentReview === true);
+      for (const q of blindSolicits) {
+        if (
+          !getExistingGatherBroadcast(fresh, q.id) &&
+          (effectiveDeliveryId === null || q.payload?.deliveryPostId === effectiveDeliveryId)
+        ) {
+          latestFailedBlindSolicit = q;
         }
       }
-      let latestFailedBlindSolicit = null;
-      if (fresh.blindReviewPending) {
-        const blindSolicits = store.posts
-          .listPostsByCaseAndKind(fresh.id, 'solicit', { viewer: 'internal_gather' })
-          .filter((p) => p?.payload?.independentReview === true);
-        for (const q of blindSolicits) {
-          if (
-            !getExistingGatherBroadcast(fresh, q.id) &&
-            (effectiveDeliveryId === null || q.payload?.deliveryPostId === effectiveDeliveryId)
-          ) {
-            latestFailedBlindSolicit = q;
-          }
-        }
-      }
-      const reviewPhase =
-        fresh.template === 'salon'
-          ? 'salon_blind'
-          : (fresh.template === 'consult' ? 'consult' : 'review');
-      const explicitReviewers =
-        Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length > 0
-          ? effectivePlan.targetMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean)
-          : [];
-      const retryMembersFromFailedQ = Array.isArray(latestFailedBlindSolicit?.toMembers)
-        ? latestFailedBlindSolicit.toMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean)
+    }
+    const reviewPhase =
+      fresh.template === 'salon'
+        ? 'salon_blind'
+        : (fresh.template === 'consult' ? 'consult' : 'review');
+    const explicitReviewers =
+      Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length > 0
+        ? effectivePlan.targetMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean)
         : [];
-      const reviewers = explicitReviewers.length > 0
-        ? explicitReviewers
-        : (retryMembersFromFailedQ.length > 0
-            ? retryMembersFromFailedQ
-            : (plan.kind === 'review_loop'
-                ? [...plan.reviewers]
-                : (plan.participants ? [...plan.participants] : [...fresh.members])));
-      const curCycle = Number.isSafeInteger(effectivePlan.cycle) && effectivePlan.cycle >= 0
-        ? effectivePlan.cycle
-        : summarizeReworkCycles(fresh).maxCycle;
-      const revAnchor = buildAnchor({
-        stage: reviewPhase,
-        cycle: fresh.template === 'review_loop' ? curCycle : undefined,
-        deliveryPostId: effectiveDeliveryId ?? undefined,
-      });
-      if (reviewers.length === 0) {
-        transitionCaseWaiting(fresh, 'reviewers_missing', {
-          expectedSegment: fresh.segment,
-          exitFact: createExitFact({ class: 'fault', reason: 'reviewers_missing', anchor: revAnchor }),
-        });
-        return { action: 'waiting', reason: 'reviewers_missing' };
+    const retryMembersFromFailedQ = Array.isArray(latestFailedBlindSolicit?.toMembers)
+      ? latestFailedBlindSolicit.toMembers.map((id) => findCaseMember(fresh, id)).filter(Boolean)
+      : [];
+    const reviewers = explicitReviewers.length > 0
+      ? explicitReviewers
+      : (retryMembersFromFailedQ.length > 0
+          ? retryMembersFromFailedQ
+          : (plan.kind === 'review_loop'
+              ? [...plan.reviewers]
+              : (plan.participants ? [...plan.participants] : [...fresh.members])));
+    const curCycle = Number.isSafeInteger(effectivePlan.cycle) && effectivePlan.cycle >= 0
+      ? effectivePlan.cycle
+      : summarizeReworkCycles(fresh).maxCycle;
+
+    // 携带当前盲写 Q 锚点，避免重审预留遇 budget_exhausted 补额后再恢复时误落 blind_review_pending
+    let revAnchorSolicitId = latestFailedBlindSolicit?.id;
+    if (revAnchorSolicitId === undefined && Number.isSafeInteger(effectivePlan.solicitPostId) && effectivePlan.solicitPostId >= 1) {
+      const planQ = getPostByIdInternal(fresh, effectivePlan.solicitPostId);
+      if (
+        planQ &&
+        planQ.kind === 'solicit' &&
+        planQ.payload?.independentReview === true &&
+        !getExistingGatherBroadcast(fresh, planQ.id) &&
+        (effectiveDeliveryId === null || planQ.payload?.deliveryPostId === effectiveDeliveryId)
+      ) {
+        revAnchorSolicitId = planQ.id;
       }
-      const tc = {
-        stage: reviewPhase,
-        ...(fresh.template === 'review_loop' ? { cycle: curCycle } : {}),
-        ...(effectiveDeliveryId ? { deliveryPostId: effectiveDeliveryId } : {}),
-      };
-      const solicitSpec = {
-        kind: 'solicit',
-        fromMember: null,
-        toMembers: reviewers.map((m) => m.id),
-        refPostId: effectiveDeliveryId,
-        payload: {
-          independentReview: true,
-          explicitReviewRetry: true,
-          phase: reviewPhase,
-          deliveryPostId: effectiveDeliveryId,
-          turnContext: tc,
-          ...(resumeInput?.message ? { message: resumeInput.message } : {}),
-        },
-      };
-      const specsRes = tryMakeRunSpecs(
-        reviewers.map((m) => ({
-          caseRecord: fresh,
-          triggerPost: solicitSpec,
-          member: m,
-          phase: reviewPhase,
-          turnContext: tc,
-          accessOverride: 'read',
-          purposeOverride: fresh.template === 'review_loop' ? 'review' : m.purpose,
-        })),
-      );
-      if (!specsRes.ok) {
-        transitionCaseWaiting(fresh, specsRes.reason, {
-          expectedSegment: fresh.segment,
-          exitFact: createExitFact({ class: 'fault', reason: specsRes.reason, anchor: revAnchor }),
-        });
-        return { action: 'waiting', reason: specsRes.reason };
-      }
-      const rsv = reserveRunsOrWait({
+    }
+    const revAnchor = buildAnchor({
+      stage: reviewPhase,
+      cycle: fresh.template === 'review_loop' ? curCycle : undefined,
+      deliveryPostId: effectiveDeliveryId ?? undefined,
+      solicitPostId: revAnchorSolicitId,
+    });
+    if (reviewers.length === 0) {
+      return waitWithFact(fresh, 'fault', 'reviewers_missing', revAnchor);
+    }
+    const tc = {
+      stage: reviewPhase,
+      ...(fresh.template === 'review_loop' ? { cycle: curCycle } : {}),
+      ...(effectiveDeliveryId ? { deliveryPostId: effectiveDeliveryId } : {}),
+    };
+    const solicitSpec = {
+      kind: 'solicit',
+      fromMember: null,
+      toMembers: reviewers.map((m) => m.id),
+      refPostId: effectiveDeliveryId,
+      payload: {
+        independentReview: true,
+        explicitReviewRetry: true,
+        phase: reviewPhase,
+        deliveryPostId: effectiveDeliveryId,
+        turnContext: tc,
+        ...(resumeInput?.message ? { message: resumeInput.message } : {}),
+      },
+    };
+    const specsRes = tryMakeRunSpecs(
+      reviewers.map((m) => ({
         caseRecord: fresh,
         triggerPost: solicitSpec,
-        expectedSegment: fresh.segment,
-        runs: specsRes.specs,
-        exitAnchor: revAnchor,
-      });
-      if (!rsv.ok) return { action: 'waiting', reason: rsv.reason };
-      const deliveryPost = effectiveDeliveryId ? getPostByIdInternal(fresh, effectiveDeliveryId) : null;
-      scheduleLaunchBatch(
-        rsv.reserved.runs.map((r) => ({
-          caseRecord: fresh,
-          run: r,
-          member: findCaseMember(fresh, r.memberId),
-          triggerPost: rsv.reserved.triggerPost,
-          deliveryPost,
-        })),
-      );
-      return { action: 'launched_review', runs: rsv.reserved.runs };
+        member: m,
+        phase: reviewPhase,
+        turnContext: tc,
+        accessOverride: 'read',
+        purposeOverride: fresh.template === 'review_loop' ? 'review' : m.purpose,
+      })),
+    );
+    if (!specsRes.ok) {
+      return waitWithFact(fresh, 'fault', specsRes.reason, revAnchor);
     }
+    const rsv = reserveRunsOrWait({
+      caseRecord: fresh,
+      triggerPost: solicitSpec,
+      expectedSegment: fresh.segment,
+      runs: specsRes.specs,
+      exitAnchor: revAnchor,
+    });
+    if (!rsv.ok) return { action: 'waiting', reason: rsv.reason };
+    const deliveryPost = effectiveDeliveryId ? getPostByIdInternal(fresh, effectiveDeliveryId) : null;
+    scheduleLaunchBatch(
+      rsv.reserved.runs.map((r) => ({
+        caseRecord: fresh,
+        run: r,
+        member: findCaseMember(fresh, r.memberId),
+        triggerPost: rsv.reserved.triggerPost,
+        deliveryPost,
+      })),
+    );
+    return { action: 'launched_review', runs: rsv.reserved.runs };
+  }
 
-    // answer_human / retry / salon_next_turn / continue：若存在未齐卷且未公开的真实盲审/齐卷 currentQ，收齐则原子公开并推进
-    if (kind !== 'answer_human' && fresh.currentQ) {
-      const qPost = getPostByIdInternal(fresh, fresh.currentQ);
-      const qPhase = qPost?.payload?.phase ?? null;
-      const isGatherableSolicit =
-        Boolean(qPost) &&
-        qPost.kind === 'solicit' &&
-        (qPhase === 'review' ||
-          qPhase === 'consult' ||
-          qPhase === 'salon_blind' ||
-          (fresh.template === 'consult' && qPhase === 'continue'));
-      if (isGatherableSolicit && !getExistingGatherBroadcast(fresh, qPost.id)) {
-        const gather = evaluateGatherStatus(fresh, qPost, store);
-        if (gather.allRepliesPresent) {
-          const planned = gatherMod.planGatherDirective({ caseRecord: fresh, plan, solicitPost: qPost });
-          if (planned.directive?.broadcast) {
-            const hasExplicitTargets =
-              Array.isArray(resumeInput?.targetMembers) && resumeInput.targetMembers.length > 0;
-            const reserveWouldWrite = Boolean(
-              planned.directive.reserve?.runs?.some((spec) => spec?.access === 'write'),
+  /**
+   * 子处理器 3：处理尚未公开的待齐卷 currentQ（暂停期答齐则原子发布广播并按计划推进；真正在途盲审竞态则保底转 waiting）。
+   * 返回 { handled: true, result } 或 { handled: false, fresh } 以落入 continued 子处理器。
+   */
+  function handlePendingSolicitGather({ fresh, plan, effectivePlan, resumeInput }) {
+    if (effectivePlan.kind === 'answer_human' || !fresh.currentQ) {
+      return { handled: false, fresh };
+    }
+    const qPost = getPostByIdInternal(fresh, fresh.currentQ);
+    const qPhase = qPost?.payload?.phase ?? null;
+    const isGatherableSolicit =
+      Boolean(qPost) &&
+      qPost.kind === 'solicit' &&
+      (qPhase === 'review' ||
+        qPhase === 'consult' ||
+        qPhase === 'salon_blind' ||
+        (fresh.template === 'consult' && qPhase === 'continue'));
+    if (!isGatherableSolicit || getExistingGatherBroadcast(fresh, qPost.id)) {
+      return { handled: false, fresh };
+    }
+    const gather = evaluateGatherStatus(fresh, qPost, store, { isHandoverPending });
+    if (gather.allRepliesPresent) {
+      const planned = gatherMod.planGatherDirective({
+        caseRecord: fresh,
+        plan,
+        solicitPost: qPost,
+        gatherStatus: gather,
+      });
+      if (planned.directive?.broadcast) {
+        const hasExplicitTargets =
+          Array.isArray(resumeInput?.targetMembers) && resumeInput.targetMembers.length > 0;
+        const reserveWouldWrite = Boolean(
+          planned.directive.reserve?.runs?.some((spec) => spec?.access === 'write'),
+        );
+        const reserveViolatesPlan =
+          Boolean(planned.directive.reserve) &&
+          (hasExplicitTargets || (reserveWouldWrite && effectivePlan.writesWorkspace !== true));
+        if (reserveViolatesPlan) {
+          // 仅完成齐卷广播落账，严禁以 planned.directive.reserve 覆盖已确认的 effectivePlan；
+          // 随后落入 continued 子处理器按 effectivePlan 的目标与写权限派发。
+          store.publishBroadcast({
+            caseId: fresh.id,
+            segment: fresh.segment,
+            ...planned.directive.broadcast,
+          });
+          const refreshed = store.getCase(fresh.id, { viewer: 'internal_gather' });
+          if (!refreshed || refreshed.state !== 'running') {
+            return { handled: true, result: { action: 'noop' } };
+          }
+          return { handled: false, fresh: refreshed };
+        }
+        if (planned.directive.reserve) {
+          try {
+            const atomicRes = store.publishBroadcastAndReserve({
+              caseId: fresh.id,
+              expectedSegment: fresh.segment,
+              expectedCaseState: 'running',
+              broadcast: planned.directive.broadcast,
+              reserve: planned.directive.reserve,
+              instanceId: getInstanceId(),
+            });
+            scheduleLaunchBatch(
+              materializeLaunchItems({
+                caseRecord: fresh,
+                advanceResult: {
+                  reservedRuns: atomicRes.reserved.runs,
+                  triggerPost: atomicRes.reserved.triggerPost ?? atomicRes.broadcastPost,
+                  broadcastPost: atomicRes.broadcastPost,
+                },
+                launchMeta: planned.launchMeta,
+              }),
             );
-            const reserveViolatesPlan =
-              Boolean(planned.directive.reserve) &&
-              (hasExplicitTargets || (reserveWouldWrite && effectivePlan.writesWorkspace !== true));
-            if (reserveViolatesPlan) {
-              // 仅完成齐卷广播落账，严禁以 planned.directive.reserve 覆盖已确认的 effectivePlan；
-              // 随后落入下方主推进分支按 effectivePlan 的目标与写权限派发。
-              store.publishBroadcast({
-                caseId: fresh.id,
-                segment: fresh.segment,
-                ...planned.directive.broadcast,
-              });
-              fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
-              if (!fresh || fresh.state !== 'running') return { action: 'noop' };
-            } else if (planned.directive.reserve) {
-              try {
-                const atomicRes = store.publishBroadcastAndReserve({
-                  caseId: fresh.id,
-                  expectedSegment: fresh.segment,
-                  expectedCaseState: 'running',
-                  broadcast: planned.directive.broadcast,
-                  reserve: planned.directive.reserve,
-                  instanceId: getInstanceId(),
-                });
-                scheduleLaunchBatch(
-                  materializeLaunchItems({
-                    caseRecord: fresh,
-                    advanceResult: {
-                      reservedRuns: atomicRes.reserved.runs,
-                      triggerPost: atomicRes.reserved.triggerPost ?? atomicRes.broadcastPost,
-                      broadcastPost: atomicRes.broadcastPost,
-                    },
-                    launchMeta: planned.launchMeta,
-                  }),
-                );
-                return { action: 'gathered', broadcastPost: atomicRes.broadcastPost };
-              } catch (err) {
-                if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
-                  return { action: 'noop' };
-                }
-                if (!(err instanceof ContractError)) throw err;
-                const reason = err?.details?.reason || err.code || 'reserve_failed';
-                const bcRes = store.publishBroadcast({
-                  caseId: fresh.id,
-                  segment: fresh.segment,
-                  ...planned.directive.broadcast,
-                });
-                const failFact = typeof planned.directive.onReserveFailureExitFact === 'function'
-                  ? planned.directive.onReserveFailureExitFact({ code: err.code, reason, message: err.message })
-                  : null;
-                transitionCaseWaiting(fresh, reason, {
-                  expectedSegment: fresh.segment,
-                  exitFact: failFact && failFact.anchor?.broadcastPostId === undefined
-                    ? createExitFact({ ...failFact, anchor: { ...failFact.anchor, broadcastPostId: bcRes.post.id } })
-                    : failFact,
-                });
-                return { action: 'gathered', broadcastPost: bcRes.post };
-              }
-            } else {
-              const bcRes = store.publishBroadcast({
-                caseId: fresh.id,
-                segment: fresh.segment,
-                ...planned.directive.broadcast,
-              });
-              if (planned.directive.transition?.state === 'waiting') {
-                const rawFact = planned.directive.transition.exitFact;
-                const patchedFact = rawFact && rawFact.anchor?.broadcastPostId === undefined
-                  ? createExitFact({ ...rawFact, anchor: { ...rawFact.anchor, broadcastPostId: bcRes.post.id } })
-                  : rawFact;
-                transitionCaseWaiting(fresh, planned.directive.transition.reason, {
-                  expectedSegment: fresh.segment,
-                  exitFact: patchedFact,
-                });
-              }
-              return { action: 'gathered', broadcastPost: bcRes.post };
+            return { handled: true, result: { action: 'gathered', broadcastPost: atomicRes.broadcastPost } };
+          } catch (err) {
+            if (err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL) {
+              return { handled: true, result: { action: 'noop' } };
             }
+            if (!(err instanceof ContractError)) throw err;
+            const reason = err?.details?.reason || err.code || 'reserve_failed';
+            const failFact = typeof planned.directive.onReserveFailureExitFact === 'function'
+              ? planned.directive.onReserveFailureExitFact({ code: err.code, reason, message: err.message })
+              : null;
+            const bcRes = publishBroadcastAndWait({
+              caseRecord: fresh,
+              broadcast: planned.directive.broadcast,
+              reason,
+              exitFact: failFact,
+            });
+            return { handled: true, result: { action: 'gathered', broadcastPost: bcRes.post } };
           }
         }
-        if (!getExistingGatherBroadcast(fresh, qPost.id) && qPost.payload?.independentReview === true && kind !== 'retry') {
-          return waitWithFact(fresh, 'needs_ruling', 'blind_review_pending', buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id }), { pendingSolicitId: qPost.id });
+        if (planned.directive.transition?.state === 'waiting') {
+          const bcRes = publishBroadcastAndWait({
+            caseRecord: fresh,
+            broadcast: planned.directive.broadcast,
+            reason: planned.directive.transition.reason,
+            exitFact: planned.directive.transition.exitFact ?? null,
+          });
+          return { handled: true, result: { action: 'gathered', broadcastPost: bcRes.post } };
         }
+        const bcRes = store.publishBroadcast({
+          caseId: fresh.id,
+          segment: fresh.segment,
+          ...planned.directive.broadcast,
+        });
+        return { handled: true, result: { action: 'gathered', broadcastPost: bcRes.post } };
       }
     }
+    // 仅拦截真正在途的未公开盲审竞态（含跨段仍在途的 blockingBlind.state==='in_flight'），不误伤历史已封存的失败盲审 Q0
+    const isCurrentQInFlight =
+      gather.anyInFlight ||
+      (fresh.blockingBlind?.state === 'in_flight' && fresh.blockingBlind?.solicitPostId === qPost.id);
+    if (!getExistingGatherBroadcast(fresh, qPost.id) && qPost.payload?.independentReview === true && isCurrentQInFlight) {
+      return {
+        handled: true,
+        result: waitWithFact(
+          fresh,
+          'needs_ruling',
+          'blind_review_pending',
+          buildAnchor({ stage: effectivePlan.stage, solicitPostId: qPost.id }),
+          { pendingSolicitId: qPost.id },
+        ),
+      };
+    }
+    return { handled: false, fresh };
+  }
+
+  /**
+   * 子处理器 4：执行 answer_human / retry / salon_next_turn / continue 后续派发（含盲写刚广播后的转阶与 maxRounds 守卫）。
+   */
+  async function handleContinuedResume({ fresh, plan, effectivePlan, effectiveControlPost, resumeInput }) {
+    const kind = effectivePlan.kind;
 
     // 消费控制事务层 resolveResumePlan 已校验的单一真相源（严禁再过滤未知成员或静默回退 plan.lead）
     let targetMembers = [];
@@ -394,18 +386,23 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
     let targetBcId = effectivePlan.broadcastPostId ?? sourceRun?.input?.turnContext?.broadcastPostId ?? latestBc?.id ?? undefined;
     let targetDelivId = effectivePlan.deliveryPostId ?? sourceRun?.input?.turnContext?.deliveryPostId ?? fresh.currentV ?? undefined;
     let carriedAdvisorSeatIdx = sourceRun ? readSalonCarryMeta(sourceRun).seatIndex : null;
+
+    // 保留 ready_to_publish 刚发布广播后转阶与 maxRounds 拦截（与 shared#computeNextSalonRoundAfterBlind 共享单一真相源）
     if (
       fresh.template === 'salon' &&
       plan.kind === 'salon' &&
       targetStage === 'salon_blind' &&
-      fresh.currentQ &&
-      getExistingGatherBroadcast(fresh, fresh.currentQ)
+      fresh.currentQ
     ) {
-      const nextSalonRound = computeNextSalonRoundAfterBlindGather(fresh, store);
-      targetStage = 'salon_turn';
-      targetRound = Number.isSafeInteger(effectivePlan.round)
-        ? Math.max(effectivePlan.round, nextSalonRound)
-        : nextSalonRound;
+      const justPublishedBc = getExistingGatherBroadcast(fresh, fresh.currentQ);
+      if (justPublishedBc) {
+        const nextSalonRound = computeNextSalonRoundAfterBlindGather(fresh, store);
+        targetStage = 'salon_turn';
+        targetBcId = justPublishedBc.id;
+        targetRound = Number.isSafeInteger(effectivePlan.round)
+          ? Math.max(effectivePlan.round, nextSalonRound)
+          : nextSalonRound;
+      }
     }
 
     if (
@@ -424,12 +421,21 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       );
     }
 
+    if (fresh.template === 'salon' && targetStage === 'salon_turn' && targetMembers.length > 1) {
+      return waitWithFact(
+        fresh,
+        'needs_ruling',
+        'salon_single_target_only',
+        buildAnchor({ stage: 'salon_turn', broadcastPostId: targetBcId }),
+      );
+    }
+
     if ((kind === 'retry' || kind === 'continue' || kind === 'salon_next_turn') && sourceRun) {
       const isSourceAskReply =
         sourceRun.input?.phase === 'ask_reply' || sourceRun.input?.turnContext?.via === 'ask_reply';
       const srcTc = sourceRun.input?.turnContext ?? null;
       const srcStageMatches = !srcTc || srcTc.stage === effectivePlan.stage;
-      if ((kind === 'retry' || kind === 'continue') && isSourceAskReply && (targetStage === 'implement' || targetStage === 'rework')) {
+      if ((kind === 'retry' || kind === 'continue') && isSourceAskReply) {
         const askPost = sourceRun.triggerPostId ? getPostByIdInternal(fresh, sourceRun.triggerPostId) : null;
         if (targetMembers.length === 0 && askPost?.fromMember) {
           const origAsker = findCaseMember(fresh, askPost.fromMember);
@@ -504,8 +510,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
     }
 
     if (targetMembers.length === 0) {
-      transitionCaseWaiting(fresh, 'target_member_missing', { expectedSegment: fresh.segment });
-      return { action: 'waiting', reason: 'target_member_missing' };
+      return waitWithFact(fresh, 'fault', 'target_member_missing', buildAnchor({ stage: targetStage }));
     }
 
     // 写权限资格消费 resolveResumePlan 单一真相源，并守住只读成员不可被升写的不变量
@@ -522,39 +527,50 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         getPostById: (id) => getPostByIdInternal(fresh, id),
       });
       if (!validBoundBc) {
-        transitionCaseWaiting(fresh, 'no_gather_broadcast', {
-          expectedSegment: fresh.segment,
-          exitFact: createExitFact({
-            class: 'needs_ruling',
-            reason: 'no_gather_broadcast',
-            anchor: buildAnchor({ stage: 'review' }),
-          }),
-        });
-        return { action: 'waiting', reason: 'no_gather_broadcast' };
+        return waitWithFact(fresh, 'needs_ruling', 'no_gather_broadcast', buildAnchor({ stage: 'review' }));
       }
     }
 
-    const resumeFailAnchor = buildAnchor({
-      stage: targetStage,
-      cycle: targetCycle,
-      sourceRunId: sourceRun?.id ?? undefined,
-      deliveryPostId: targetDelivId,
-      broadcastPostId: targetBcId,
-    });
+    // 若盲写已公开但盲写后首个 salon_turn 尚未成功预留，预留失败锚点须保持 stage='salon_blind' + broadcastPostId，
+    // 防止补额/重试时丢失首次公开轮依据并错误回落复用盲写前旧轮投票。
+    const targetBcPost = Number.isSafeInteger(targetBcId) ? getPostByIdInternal(fresh, targetBcId) : null;
+    const isPendingFirstPostBlindSalonTurn = Boolean(
+      fresh.template === 'salon' &&
+      plan.kind === 'salon' &&
+      targetStage === 'salon_turn' &&
+      targetBcPost?.kind === 'broadcast' &&
+      targetBcPost.payload?.independentReview === true &&
+      !(fresh.runs || []).some((r) => {
+        const isTurn =
+          (r?.input?.turnContext?.stage === 'salon_turn' || r?.input?.phase === 'salon_turn') &&
+          r?.input?.phase !== 'ask_reply';
+        return isTurn && (
+          r.input?.turnContext?.broadcastPostId === targetBcPost.id ||
+          r.input?.gatherPostId === targetBcPost.id ||
+          (Number.isSafeInteger(r.triggerPostId) && r.triggerPostId > targetBcPost.id)
+        );
+      }),
+    );
+
+    const resumeFailAnchor = isPendingFirstPostBlindSalonTurn
+      ? buildAnchor({
+          stage: 'salon_blind',
+          solicitPostId: targetBcPost.refPostId ?? targetBcPost.payload?.solicitPostId ?? undefined,
+          broadcastPostId: targetBcPost.id,
+        })
+      : buildAnchor({
+          stage: targetStage,
+          cycle: targetCycle,
+          sourceRunId: sourceRun?.id ?? undefined,
+          deliveryPostId: targetDelivId,
+          broadcastPostId: targetBcId,
+        });
     const requiredReworkBudget =
       fresh.template === 'review_loop' && targetStage === 'rework' && isWriteResume
         ? computeRequiredReworkRuns(plan, targetMembers.length)
         : 0;
     if (requiredReworkBudget > 0 && fresh.remainingRuns < requiredReworkBudget) {
-      transitionCaseWaiting(fresh, 'budget_exhausted', {
-        expectedSegment: fresh.segment,
-        exitFact: createExitFact({
-          class: 'needs_ruling',
-          reason: 'budget_exhausted',
-          anchor: resumeFailAnchor,
-        }),
-      });
-      return { action: 'waiting', reason: 'budget_exhausted' };
+      return waitWithFact(fresh, 'needs_ruling', 'budget_exhausted', resumeFailAnchor);
     }
 
     let workspaceInfo = null;
@@ -572,11 +588,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
           return { action: 'intercepted', reason: err?.details?.reason || 'state_changed_before_resume' };
         }
         const reason = err?.details?.reason || 'workspace_busy';
-        transitionCaseWaiting(fresh, reason, {
-          expectedSegment: fresh.segment,
-          exitFact: createExitFact({ class: 'fault', reason: sanitizeReasonToken(reason, 'workspace_busy'), anchor: resumeFailAnchor }),
-        });
-        return { action: 'waiting', reason };
+        return waitWithFact(fresh, 'fault', sanitizeReasonToken(reason, 'workspace_busy'), resumeFailAnchor);
       }
     }
 
@@ -585,6 +597,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       : (targetStage === 'rework' && isWriteResume
           ? 'rework'
           : (targetStage === 'implement' && isWriteResume ? 'implement' : 'continue'));
+
     // 直接消费 resolveResumePlan 产出的席位游标，保持顺序轮转与顾问席位一致
     let salonSeatIdx = null;
     if (fresh.template === 'salon' && plan.kind === 'salon') {
@@ -601,22 +614,6 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
     const carryUnanimousMembers = salonSeatIdx !== null
       ? computeSalonRoundUnanimousMembers(fresh, plan, salonRoundForCarry, store)
       : [];
-    const isBlindRetry =
-      kind === 'retry' &&
-      fresh.currentQ &&
-      getPostByIdInternal(fresh, fresh.currentQ)?.payload?.independentReview === true &&
-      !getExistingGatherBroadcast(fresh, fresh.currentQ);
-    if (isBlindRetry && !isWriteResume) {
-      transitionCaseWaiting(fresh, 'blind_review_pending', {
-        expectedSegment: fresh.segment,
-        exitFact: createExitFact({
-          class: 'needs_ruling',
-          reason: 'blind_review_pending',
-          anchor: buildAnchor({ stage: effectivePlan.stage, solicitPostId: fresh.currentQ }),
-        }),
-      });
-      return { action: 'waiting', reason: 'blind_review_pending', pendingSolicitId: fresh.currentQ };
-    }
 
     if (workspaceInfo !== null) {
       const recheck = store.getCase(fresh.id, { viewer: 'internal_gather' });
@@ -624,22 +621,10 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
         return { action: 'intercepted', reason: 'state_changed_before_resume' };
       }
       if (getUnresolvedRunIds(recheck).length > 0) {
-        transitionCaseWaiting(recheck, 'unresolved_runs', {
-          expectedSegment: recheck.segment,
-          exitFact: createExitFact({ class: 'fault', reason: 'unresolved_runs', anchor: resumeFailAnchor }),
-        });
-        return { action: 'waiting', reason: 'unresolved_runs' };
+        return waitWithFact(recheck, 'fault', 'unresolved_runs', resumeFailAnchor);
       }
       if (requiredReworkBudget > 0 && recheck.remainingRuns < requiredReworkBudget) {
-        transitionCaseWaiting(recheck, 'budget_exhausted', {
-          expectedSegment: recheck.segment,
-          exitFact: createExitFact({
-            class: 'needs_ruling',
-            reason: 'budget_exhausted',
-            anchor: resumeFailAnchor,
-          }),
-        });
-        return { action: 'waiting', reason: 'budget_exhausted' };
+        return waitWithFact(recheck, 'needs_ruling', 'budget_exhausted', resumeFailAnchor);
       }
       fresh = recheck;
     }
@@ -691,11 +676,7 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       })),
     );
     if (!specsRes.ok) {
-      transitionCaseWaiting(fresh, specsRes.reason, {
-        expectedSegment: fresh.segment,
-        exitFact: createExitFact({ class: 'fault', reason: specsRes.reason, anchor: resumeFailAnchor }),
-      });
-      return { action: 'waiting', reason: specsRes.reason };
+      return waitWithFact(fresh, 'fault', specsRes.reason, resumeFailAnchor);
     }
     const rsv = reserveRunsOrWait({
       caseRecord: fresh,
@@ -721,6 +702,108 @@ export function createAdvanceResume(ctx, askMod, gatherMod, reworkMod) {
       })),
     );
     return { action: 'continued', runs: rsv.reserved.runs };
+  }
+
+  /**
+   * 推进人工 resume 后的下一步动作（消费 Store 已校验的 resumePlan）。
+   */
+  async function advanceOnResume({ caseRecord, resumeInput, controlPost = null, resumePlan = null }) {
+    let fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+    if (!fresh || fresh.state !== 'running') return { action: 'noop' };
+    const effectivePlan = resumePlan ?? controlPost?.payload?.resumePlan ?? null;
+    if (getUnresolvedRunIds(fresh).length > 0) {
+      return waitWithFact(
+        fresh,
+        'fault',
+        'unresolved_runs',
+        buildAnchor({ stage: effectivePlan?.stage ?? (fresh.template === 'single' ? 'single' : 'review') }),
+      );
+    }
+    if (!effectivePlan) {
+      transitionCaseWaiting(fresh, 'resume_plan_missing', { expectedSegment: fresh.segment });
+      return { action: 'waiting', reason: 'resume_plan_missing' };
+    }
+    const plan = compilePlan(fresh);
+    const effectiveControlPost = controlPost ?? getLatestControlPost(fresh);
+
+    const holdOutcome = askMod.settlePendingReturnHoldsOnResume({
+      fresh,
+      next: effectivePlan.next,
+      effectivePlan,
+      resumeInput,
+      controlPost: effectiveControlPost,
+    });
+    if (holdOutcome?.action === 'launched_ask_return') {
+      if (Array.isArray(holdOutcome.launchItems) && holdOutcome.launchItems.length > 0) {
+        scheduleLaunchBatch(holdOutcome.launchItems);
+      }
+      return holdOutcome;
+    }
+    if (holdOutcome?.action === 'waiting') return holdOutcome;
+    if (holdOutcome?.action === 'stale') return { action: 'noop' };
+
+    fresh = store.getCase(caseRecord.id, { viewer: 'internal_gather' });
+    if (!fresh || fresh.state !== 'running') return { action: 'noop' };
+    const kind = effectivePlan.kind;
+
+    if (kind === 'publish') {
+      return handlePublishResume({ fresh, effectivePlan });
+    }
+
+    if (kind === 'rework') {
+      const anchorBcId = Number.isSafeInteger(effectivePlan.broadcastPostId) ? effectivePlan.broadcastPostId : null;
+      const gatherPost =
+        (anchorBcId !== null ? getPostByIdInternal(fresh, anchorBcId) : null) ??
+        (fresh.currentQ ? getExistingGatherBroadcast(fresh, fresh.currentQ) : null) ??
+        null;
+      const validGather =
+        fresh.template === 'review_loop'
+          ? isValidGatherBroadcastForDelivery(gatherPost, fresh.id, {
+              currentV: fresh.currentV ?? null,
+              planDeliveryPostId: effectivePlan.deliveryPostId ?? null,
+              getPostById: (id) => getPostByIdInternal(fresh, id),
+            })
+          : Boolean(
+              gatherPost &&
+              gatherPost.caseId === fresh.id &&
+              gatherPost.kind === 'broadcast' &&
+              gatherPost.payload?.kind !== 'ask_gather',
+            );
+      if (!validGather) {
+        return waitWithFact(
+          fresh,
+          'needs_ruling',
+          'no_gather_broadcast',
+          buildAnchor({ stage: fresh.template === 'review_loop' ? 'review' : 'rework' }),
+        );
+      }
+      return reworkMod.launchReworkI2({
+        caseRecord: fresh,
+        gatherPost,
+        triggerPost: effectiveControlPost,
+        deliveryPostId: effectivePlan.deliveryPostId ?? fresh.currentV ?? gatherPost.payload?.deliveryPostId ?? null,
+        targetMemberId: Array.isArray(effectivePlan.targetMembers) && effectivePlan.targetMembers.length === 1
+          ? effectivePlan.targetMembers[0]
+          : null,
+        message: resumeInput?.message ?? null,
+        segment: fresh.segment,
+      });
+    }
+
+    if (kind === 'review') {
+      return handleReviewResume({ fresh, plan, effectivePlan, resumeInput });
+    }
+
+    const gatherRes = handlePendingSolicitGather({ fresh, plan, effectivePlan, resumeInput });
+    if (gatherRes.handled) return gatherRes.result;
+
+    return handleContinuedResume({
+      fresh: gatherRes.fresh,
+      plan,
+      effectivePlan,
+      effectiveControlPost,
+      resumeInput,
+    });
   }
 
   return { advanceOnResume };

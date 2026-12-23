@@ -32,7 +32,13 @@ export function createAdvanceAsk(ctx) {
     materializeLaunchItems,
   } = ctx;
 
-  function planAskGatherAndReturn({ caseRecord, askPost, settledRun = null, existingBroadcast = null }) {
+  function planAskGatherAndReturn({
+    caseRecord,
+    askPost,
+    settledRun = null,
+    existingBroadcast = null,
+    arbitrateOriginConsult = null,
+  }) {
     const parentTc = isPlainObject(askPost?.payload?.turnContext)
       ? askPost.payload.turnContext
       : resolveOriginTurnContext(caseRecord, {
@@ -65,10 +71,13 @@ export function createAdvanceAsk(ctx) {
       caseRecord.template === 'consult' && returnTc?.stage !== 'rework'
         ? findOriginConsultSolicitPost(caseRecord, askPost, returnTc, getPostByIdInternal)
         : null;
-    const deferForActiveConsultSiblings = Boolean(
+    const isNonBlindConsultAsk = Boolean(
       originConsultSolicit &&
       originConsultSolicit.payload?.independentReview !== true &&
-      askPost.sourceRunId &&
+      askPost.sourceRunId,
+    );
+    const deferForActiveConsultSiblings = Boolean(
+      isNonBlindConsultAsk &&
       hasOtherActiveConsultSiblings({
         caseRecord,
         solicitPost: originConsultSolicit,
@@ -93,6 +102,37 @@ export function createAdvanceAsk(ctx) {
           launchMeta: null,
           summary: { action: 'awaiting_other_runs', reason },
         };
+      }
+      if (isNonBlindConsultAsk && typeof arbitrateOriginConsult === 'function') {
+        const peerActionFailure = {
+          runId: askPost.sourceRunId,
+          action: 'ask_peer',
+          code: reason,
+          reason,
+          exitClass,
+        };
+        const patchedReturnHolds = isPlainObject(caseRecord.returnHolds) ? { ...caseRecord.returnHolds } : {};
+        if (extra.refundHoldPostId === askPost.id && extra.refundHold !== false) {
+          delete patchedReturnHolds[String(askPost.id)];
+        }
+        const patchedCase = {
+          ...caseRecord,
+          returnHolds: patchedReturnHolds,
+          runs: (caseRecord.runs || []).map((r) =>
+            r.id === askPost.sourceRunId
+              ? { ...r, result: { ...(r.result || {}), peerActionFailure } }
+              : r,
+          ),
+        };
+        return arbitrateOriginConsult({
+          patchedCase,
+          originConsultSolicit,
+          settledRun,
+          peerActionFailure,
+          askBroadcast: extra.broadcast ?? null,
+          refundHoldPostId: extra.refundHoldPostId,
+          refundHold: extra.refundHold,
+        });
       }
       return {
         directive: makeWaitDirective(exitClass, reason, baseAnchor, extra),
@@ -215,7 +255,19 @@ export function createAdvanceAsk(ctx) {
               peerActionKind: 'ask_peer',
               peerActionTargetRunId: askPost.sourceRunId,
             }
-          : {}),
+          : (isNonBlindConsultAsk && typeof arbitrateOriginConsult === 'function'
+              ? {
+                  peerActionKind: 'ask_peer',
+                  peerActionTargetRunId: askPost.sourceRunId,
+                  onReserveFailurePlan: (_reserveErr, txState) =>
+                    arbitrateOriginConsult({
+                      patchedCase: txState.caseRecord,
+                      originConsultSolicit,
+                      settledRun: txState.settledRun,
+                      fromSavepointRollback: true,
+                    }),
+                }
+              : {})),
         onReserveFailureExitFact: (reserveErr) =>
           buildReserveFailureExitFact(reserveErr, baseAnchor, 'return_reserve_failed'),
       },

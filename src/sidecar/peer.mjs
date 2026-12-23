@@ -10,7 +10,7 @@ import {
   parseOvsrAction,
 } from '../shared/peer.mjs';
 import { isActiveRunStatus, isPlainObject, isProtocolStage } from '../shared/primitives.mjs';
-import { compileCasePlan, inheritTurnContext, normalizeTurnContext } from '../shared/protocol.mjs';
+import { compileCasePlan, inheritTurnContext, normalizeTurnContext, readSalonCarryMeta } from '../shared/protocol.mjs';
 import {
   DEFAULT_INLINE_PEER_TIMEOUT_MS,
   createInlinePeerAskCoordinator,
@@ -353,17 +353,19 @@ export function resolveOriginTurnContext(caseRecord, run, triggerPost = null) {
   return normalizeTurnContext(raw);
 }
 
-function readSalonCarryMeta(run, triggerPost = null) {
-  const out = {};
-  const seatIndex = Number.isSafeInteger(run?.input?.seatIndex)
-    ? run.input.seatIndex
-    : (Number.isSafeInteger(triggerPost?.payload?.seatIndex) ? triggerPost.payload.seatIndex : null);
-  if (seatIndex !== null) out.seatIndex = seatIndex;
-  const rawUnanimous = Array.isArray(run?.input?.unanimousMembers)
-    ? run.input.unanimousMembers
-    : (Array.isArray(triggerPost?.payload?.unanimousMembers) ? triggerPost.payload.unanimousMembers : null);
-  if (rawUnanimous) out.unanimousMembers = [...rawUnanimous];
-  return out;
+/**
+ * 构造写入 ask / handover 载荷与 run.input 的稀疏圆桌续接字段：
+ * 复用 shared/protocol-plan.mjs#readSalonCarryMeta 单一真相源，并在缺失时省略 seatIndex（保持 undefined 语义供顾问交棒回填）。
+ */
+function buildSalonCarryFields(run, triggerPost = null) {
+  const { seatIndex, unanimousMembers } = readSalonCarryMeta(run, triggerPost);
+  const hasUnanimous =
+    Array.isArray(run?.input?.unanimousMembers) ||
+    Array.isArray(triggerPost?.payload?.unanimousMembers);
+  return {
+    ...(seatIndex !== null ? { seatIndex } : {}),
+    ...(hasUnanimous ? { unanimousMembers } : {}),
+  };
 }
 
 /**
@@ -412,7 +414,7 @@ export function planEndTurnAskPeerDirective({
     via: 'ask_reply',
     originRunId: run.id,
   });
-  const salonMeta = originTurnContext.stage === 'salon_turn' ? readSalonCarryMeta(run, triggerPost) : {};
+  const salonMeta = originTurnContext.stage === 'salon_turn' ? buildSalonCarryFields(run, triggerPost) : {};
 
   let runSpecs;
   try {
@@ -650,7 +652,7 @@ export async function reserveEndTurnHandover({
   });
   let salonMeta = {};
   if (originTurnContext.stage === 'salon_turn') {
-    salonMeta = readSalonCarryMeta(run, triggerPost);
+    salonMeta = buildSalonCarryFields(run, triggerPost);
     const salonPlan = compileCasePlan(latestCase, { strict: false });
     if (salonPlan.kind === 'salon') {
       const targetSeatIdx = salonPlan.participants.findIndex((m) => m.id === targetId);

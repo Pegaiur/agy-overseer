@@ -1,5 +1,5 @@
 // 多 Worker 纯状态协议薄门面（barrel）：零 node:*、零 process.env、零上层导入、零工具名。
-// 拆分自原 1,920L 单体，按单向无环子域重导出：protocol-plan -> protocol-boundary -> protocol-decisions。
+// 按单向无环子域重导出：protocol-plan -> protocol-boundary -> protocol-resume / protocol-decisions。
 export {
   EXIT_CONVERGED_REASONS,
   EXIT_FAULT_REASONS,
@@ -11,11 +11,15 @@ export {
   TURN_CONTEXT_VIAS,
   canMemberConsumeCaseThreadId,
   compileCasePlan,
+  computeNextSalonRoundAfterBlind,
   inferExitClass,
   inferStageForExit,
   inheritTurnContext,
+  isNewProtocolCase,
+  isWritableMember,
   mapActionErrorCodeToReason,
   normalizeTurnContext,
+  readSalonCarryMeta,
   resolveCaseThreadOwnerFirstTurnMap,
 } from './protocol-plan.mjs';
 
@@ -30,10 +34,11 @@ export {
   sanitizeSafeRunIdList,
 } from './protocol-boundary.mjs';
 
+export { resolveResumePlan } from './protocol-resume.mjs';
+
 export {
   computeRequiredReworkRuns,
   evaluateReviewGather,
   evaluateReworkSettlement,
   isValidGatherBroadcastForDelivery,
-  resolveResumePlan,
 } from './protocol-decisions.mjs';

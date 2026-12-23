@@ -69,6 +69,17 @@ export function createCasesDomain(ctx, postsDomain) {
      WHERE case_id = ?
      ORDER BY created_at DESC, rowid DESC`,
   );
+  const stmtLatestSalonTurnResumeAfterSegment = db.prepare(
+    `SELECT segment, payload_json
+     FROM posts
+     WHERE case_id = ?
+       AND kind = 'control'
+       AND segment > ?
+       AND json_extract(payload_json, '$.action') = 'resume'
+       AND json_extract(payload_json, '$.resumePlan.stage') = 'salon_turn'
+     ORDER BY id DESC
+     LIMIT 1`,
+  );
   const stmtInsertCase = db.prepare(
     `INSERT INTO cases (
       id, template, project_id, project_root, title, brief, actor_subject, conversation_id,
@@ -95,6 +106,288 @@ export function createCasesDomain(ctx, postsDomain) {
          updated_at = ?
      WHERE id = ?`,
   );
+
+  /**
+   * 分别读取当前恢复目标 Q 的两项真实属性（基于实际 solicit Post，严禁混用或退回初始 plan.blind）：
+   * - isBlind: 当前 Q 是否为独立盲写 solicit（payload.independentReview === true）；
+   * - published: 当前 Q 是否已写出 gather 广播。
+   */
+  function resolveCurrentSolicitContextInTx(caseRow, exitEnvelope) {
+    let targetSolicitId =
+      Number.isSafeInteger(exitEnvelope?.anchor?.solicitPostId) && exitEnvelope.anchor.solicitPostId >= 1
+        ? exitEnvelope.anchor.solicitPostId
+        : null;
+    if (
+      targetSolicitId === null &&
+      Number.isSafeInteger(exitEnvelope?.anchor?.broadcastPostId) &&
+      exitEnvelope.anchor.broadcastPostId >= 1
+    ) {
+      const bcPost = postsDomain.internal.getPostRawById(exitEnvelope.anchor.broadcastPostId);
+      if (bcPost && bcPost.caseId === caseRow.id && Number.isSafeInteger(bcPost.refPostId) && bcPost.refPostId >= 1) {
+        targetSolicitId = bcPost.refPostId;
+      }
+    }
+    if (targetSolicitId === null && Number.isSafeInteger(caseRow.current_q) && caseRow.current_q >= 1) {
+      targetSolicitId = caseRow.current_q;
+    }
+    if (targetSolicitId === null) {
+      return { isBlind: undefined, published: undefined };
+    }
+    const post = postsDomain.internal.getPostRawById(targetSolicitId);
+    if (!post || post.caseId !== caseRow.id || post.kind !== 'solicit') {
+      return { isBlind: undefined, published: undefined };
+    }
+    return {
+      isBlind: post.payload?.independentReview === true,
+      published: Boolean(postsDomain.methods.getGatherBroadcastForSolicit(post.id)),
+    };
+  }
+
+  /**
+   * 解析恢复源 Run 的真实权限、归属成员与 ask_reply 标记（用于解耦非写 retry 目标绑定）。
+   */
+  function resolveResumeSourceContextInTx(caseRow, anchorSourceRun) {
+    if (!anchorSourceRun || anchorSourceRun.case_id !== caseRow.id) {
+      return { sourceRunAccess: undefined, sourceMemberId: undefined, sourceIsAskReply: false };
+    }
+    let sourceRunAccess = anchorSourceRun.access;
+    let sourceMemberId = anchorSourceRun.member_id;
+    const srcInput = anchorSourceRun.input_json
+      ? parseStoredJson(anchorSourceRun.input_json, 'runs.input_json')
+      : {};
+    const sourceIsAskReply =
+      srcInput?.phase === 'ask_reply' || srcInput?.turnContext?.via === 'ask_reply';
+    if (sourceIsAskReply && anchorSourceRun.trigger_post_id) {
+      const askPost = postsDomain.internal.getPostRawById(anchorSourceRun.trigger_post_id);
+      if (askPost && askPost.caseId === caseRow.id && askPost.kind === 'ask') {
+        if (typeof askPost.fromMember === 'string' && askPost.fromMember.trim()) {
+          sourceMemberId = askPost.fromMember.trim();
+        }
+        const origReturnAccess = askPost.payload?.returnAccess;
+        if (origReturnAccess === 'read' || origReturnAccess === 'write') {
+          sourceRunAccess = origReturnAccess;
+        } else if (askPost.sourceRunId) {
+          const origAskerRun = stmtRunById.get(askPost.sourceRunId);
+          if (origAskerRun && origAskerRun.case_id === caseRow.id) {
+            sourceRunAccess = origAskerRun.access;
+          }
+        }
+      }
+    }
+    return { sourceRunAccess, sourceMemberId, sourceIsAskReply };
+  }
+
+  /**
+   * 扫描顺序圆桌恢复上下文（sourceRunMeta / salonLastTurn / maxSalonTurnRound / hasPendingReturnHold）：
+   * - 使用 postsDomain.internal.getPostByRunAndKind 做 O(1) 回复/求助/交棒事实查询（禁读 100 帖截断快照）；
+   * - 产出 turnSettled 替代原因码白名单，同时严守旧段未答齐 ask_peer hold 切段退款后继续下一席契约。
+   */
+  function collectSalonResumeContextInTx(caseRow, summary, anchorSourceRun) {
+    if (caseRow.template !== 'salon') {
+      return {
+        sourceRunMeta: null,
+        salonLastTurn: null,
+        maxSalonTurnRound: null,
+        hasPendingReturnHold: false,
+        pendingBlindBroadcastPostId: null,
+      };
+    }
+    const caseRuns = stmtCaseRunsForResume.all(caseRow.id);
+
+    const extractSalonTurnBase = (runRow) => {
+      if (!runRow) return null;
+      const runInput = runRow.input_json ? parseStoredJson(runRow.input_json, 'runs.input_json') : {};
+      const isSalonTurn =
+        (runInput?.turnContext?.stage === 'salon_turn' || runInput?.phase === 'salon_turn') &&
+        runInput?.phase !== 'ask_reply';
+      if (!isSalonTurn) return null;
+      let round = Number.isSafeInteger(runInput?.turnContext?.round) && runInput.turnContext.round >= 1
+        ? runInput.turnContext.round
+        : null;
+      let seatIndex = Number.isSafeInteger(runInput?.seatIndex) && runInput.seatIndex >= 0
+        ? runInput.seatIndex
+        : null;
+      if ((round === null || seatIndex === null) && runRow.trigger_post_id) {
+        const trigPost = postsDomain.internal.getPostRawById(runRow.trigger_post_id);
+        if (round === null && Number.isSafeInteger(trigPost?.payload?.round) && trigPost.payload.round >= 1) {
+          round = trigPost.payload.round;
+        }
+        if (seatIndex === null && Number.isSafeInteger(trigPost?.payload?.seatIndex) && trigPost.payload.seatIndex >= 0) {
+          seatIndex = trigPost.payload.seatIndex;
+        }
+      }
+      return {
+        runId: runRow.id,
+        memberId: runRow.member_id,
+        status: runRow.status,
+        stage: 'salon_turn',
+        ...(round !== null ? { round } : {}),
+        ...(seatIndex !== null ? { seatIndex } : {}),
+      };
+    };
+
+    const computeSalonTurnSettled = (runRow) => {
+      if (runRow.status !== 'completed') return false;
+      const replyPost = postsDomain.internal.getPostByRunAndKind(runRow.id, 'reply');
+      if (!replyPost) return true;
+      if (replyPost.payload?.actionError) return false;
+      const act = replyPost.payload?.action?.action ?? null;
+      if (act === 'ask_human') return false;
+      if (act === 'ask_peer') {
+        const askPost = postsDomain.internal.getPostByRunAndKind(runRow.id, 'ask');
+        if (!askPost) return false;
+        const holdCount = Number(summary.returnHolds?.[String(askPost.id)] || 0);
+        const gatherBc = postsDomain.methods.getGatherBroadcastForSolicit(askPost.id);
+        if (gatherBc) {
+          if (holdCount > 0) return false;
+          const hasAskReturn = caseRuns.some((r) => {
+            if (r.member_id !== askPost.fromMember) return false;
+            if (r.trigger_post_id === gatherBc.id) return true;
+            if (!r.input_json) return false;
+            const inp = parseStoredJson(r.input_json, 'runs.input_json');
+            return inp?.phase === 'ask_return' && inp?.askPostId === askPost.id;
+          });
+          return hasAskReturn;
+        }
+        const requiredTargets = Array.isArray(askPost.toMembers) ? askPost.toMembers : [];
+        const answeredSet = new Set(
+          postsDomain.methods
+            .listRepliesForSolicit(askPost.id, { viewer: 'internal_gather' })
+            .map((p) => p.fromMember)
+            .filter(Boolean),
+        );
+        const allTargetsAnswered =
+          requiredTargets.length > 0 && requiredTargets.every((id) => answeredSet.has(id));
+        if (holdCount > 0) {
+          // 返航预留仍在账上：暂停期答齐待原席消费返航；仍在途未答齐则切段退款并推进下一席；子 Run 已全败则原席重试
+          if (allTargetsAnswered) return false;
+          return caseRuns.some((r) => r.trigger_post_id === askPost.id && isActiveRunStatus(r.status));
+        }
+        // holdCount === 0 且无 ask_gather 广播：旧段未答齐求助若已在切段恢复时退款并推进离开，迟到答复/终态绝不逆转已推进席位
+        // 仅检视后续 salon_turn 恢复计划，防止中间插入未启动的 salon_blind(review) 恢复记录遮蔽已推进事实
+        if (Number.isSafeInteger(askPost.segment) && askPost.segment < caseRow.segment) {
+          if (allTargetsAnswered) return true;
+          const laterResume = stmtLatestSalonTurnResumeAfterSegment.get(caseRow.id, askPost.segment);
+          if (laterResume?.payload_json) {
+            const rp = parseStoredJson(laterResume.payload_json, 'posts.payload_json')?.resumePlan;
+            if (rp?.stage === 'salon_turn') {
+              const askRound = Number(askPost.payload?.turnContext?.round);
+              const movedPastMember =
+                Array.isArray(rp.targetMembers) &&
+                rp.targetMembers.length === 1 &&
+                rp.targetMembers[0] !== askPost.fromMember;
+              const movedPastRound =
+                Number.isSafeInteger(rp.round) &&
+                Number.isSafeInteger(askRound) &&
+                rp.round > askRound;
+              if (movedPastMember || movedPastRound) return true;
+            }
+          }
+        }
+        return false;
+      }
+      if (act === 'handover') {
+        const hoPost = postsDomain.internal.getPostByRunAndKind(runRow.id, 'handover');
+        if (!hoPost) return false;
+        return caseRuns.some((r) => r.trigger_post_id === hoPost.id);
+      }
+      return true;
+    };
+
+    let sourceRunMeta = null;
+    if (anchorSourceRun && anchorSourceRun.case_id === caseRow.id) {
+      const base = extractSalonTurnBase(anchorSourceRun);
+      if (base) {
+        sourceRunMeta = { ...base, turnSettled: computeSalonTurnSettled(anchorSourceRun) };
+      }
+    }
+
+    let salonLastTurn = null;
+    let maxSalonTurnRound = null;
+    for (const rRow of caseRuns) {
+      const base = extractSalonTurnBase(rRow);
+      if (!base) continue;
+      if (!salonLastTurn) {
+        salonLastTurn = { ...base, turnSettled: computeSalonTurnSettled(rRow) };
+      }
+      if (Number.isSafeInteger(base.round) && base.round >= 1) {
+        if (maxSalonTurnRound === null || base.round > maxSalonTurnRound) {
+          maxSalonTurnRound = base.round;
+        }
+      }
+    }
+
+    let hasPendingReturnHold = false;
+    const refSalonTurn = sourceRunMeta ?? salonLastTurn;
+    if (refSalonTurn) {
+      for (const [holdKey, rawHeld] of Object.entries(summary.returnHolds || {})) {
+        if (Number(rawHeld || 0) <= 0 || !/^[1-9][0-9]*$/.test(holdKey)) continue;
+        const askPost = postsDomain.internal.getPostRawById(Number(holdKey));
+        const askRound = Number(askPost?.payload?.turnContext?.round);
+        const roundMatches =
+          !Number.isSafeInteger(refSalonTurn.round) ||
+          !Number.isSafeInteger(askRound) ||
+          askRound === refSalonTurn.round;
+        if (
+          askPost &&
+          askPost.caseId === caseRow.id &&
+          askPost.kind === 'ask' &&
+          roundMatches &&
+          ((refSalonTurn.runId && askPost.sourceRunId === refSalonTurn.runId) ||
+            askPost.fromMember === refSalonTurn.memberId)
+        ) {
+          // 仅已答齐待返航的 returnHold（已写 ask_gather 广播或全部被问成员已答复）才计为原席未完成；
+          // 旧段仍在途未答齐的 hold 将在切段恢复时退费，不误重派原席。
+          const hasGatherBc = Boolean(postsDomain.methods.getGatherBroadcastForSolicit(askPost.id));
+          const requiredTargets = Array.isArray(askPost.toMembers) ? askPost.toMembers : [];
+          const answeredSet = hasGatherBc
+            ? null
+            : new Set(
+                postsDomain.methods
+                  .listRepliesForSolicit(askPost.id, { viewer: 'internal_gather' })
+                  .map((p) => p.fromMember)
+                  .filter(Boolean),
+              );
+          if (
+            hasGatherBc ||
+            (requiredTargets.length > 0 && requiredTargets.every((id) => answeredSet.has(id)))
+          ) {
+            hasPendingReturnHold = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // 基于客观账本事实判定最新盲写是否已发布广播且其后尚未启动任何 salon_turn（防止 pause 等控制动作抹掉 anchor.broadcastPostId 后绕过 maxRounds / 继承旧票）
+    let pendingBlindBroadcastPostId = null;
+    if (Number.isSafeInteger(caseRow.current_q) && caseRow.current_q >= 1) {
+      const currentQPost = postsDomain.internal.getPostRawById(caseRow.current_q);
+      if (
+        currentQPost &&
+        currentQPost.caseId === caseRow.id &&
+        currentQPost.kind === 'solicit' &&
+        currentQPost.payload?.independentReview === true
+      ) {
+        const blindBc = postsDomain.methods.getGatherBroadcastForSolicit(currentQPost.id);
+        if (blindBc) {
+          const hasSalonTurnAfterBlindBc = caseRuns.some((rRow) => {
+            if (!extractSalonTurnBase(rRow)) return false;
+            if (Number.isSafeInteger(rRow.trigger_post_id) && rRow.trigger_post_id > blindBc.id) {
+              return true;
+            }
+            const inp = rRow.input_json ? parseStoredJson(rRow.input_json, 'runs.input_json') : {};
+            return inp?.turnContext?.broadcastPostId === blindBc.id || inp?.gatherPostId === blindBc.id;
+          });
+          if (!hasSalonTurnAfterBlindBc) {
+            pendingBlindBroadcastPostId = blindBc.id;
+          }
+        }
+      }
+    }
+
+    return { sourceRunMeta, salonLastTurn, maxSalonTurnRound, hasPendingReturnHold, pendingBlindBroadcastPostId };
+  }
 
   return {
     startCase({
@@ -619,120 +912,19 @@ export function createCasesDomain(ctx, postsDomain) {
             ? exitEnvelope.anchor.sourceRunId
             : null;
           const anchorSourceRun = anchorSourceRunId ? stmtRunById.get(anchorSourceRunId) ?? null : null;
-          const extractSalonTurnMeta = (runRow) => {
-            if (!runRow) return null;
-            const runInput = runRow.input_json ? parseStoredJson(runRow.input_json, 'runs.input_json') : {};
-            const isSalonTurn =
-              (runInput?.turnContext?.stage === 'salon_turn' || runInput?.phase === 'salon_turn') &&
-              runInput?.phase !== 'ask_reply';
-            if (!isSalonTurn) return null;
-            let round = Number.isSafeInteger(runInput?.turnContext?.round) && runInput.turnContext.round >= 1
-              ? runInput.turnContext.round
-              : null;
-            let seatIndex = Number.isSafeInteger(runInput?.seatIndex) && runInput.seatIndex >= 0
-              ? runInput.seatIndex
-              : null;
-            if ((round === null || seatIndex === null) && runRow.trigger_post_id) {
-              const trigPost = postsDomain.internal.getPostRawById(runRow.trigger_post_id);
-              if (round === null && Number.isSafeInteger(trigPost?.payload?.round) && trigPost.payload.round >= 1) {
-                round = trigPost.payload.round;
-              }
-              if (seatIndex === null && Number.isSafeInteger(trigPost?.payload?.seatIndex) && trigPost.payload.seatIndex >= 0) {
-                seatIndex = trigPost.payload.seatIndex;
-              }
-            }
-            return {
-              runId: runRow.id,
-              memberId: runRow.member_id,
-              status: runRow.status,
-              stage: 'salon_turn',
-              ...(round !== null ? { round } : {}),
-              ...(seatIndex !== null ? { seatIndex } : {}),
-            };
-          };
-          let sourceRunMeta = null;
-          let salonLastTurn = null;
-          let hasPendingReturnHold = false;
-          if (caseRow.template === 'salon') {
-            if (anchorSourceRun && anchorSourceRun.case_id === caseRow.id) {
-              sourceRunMeta = extractSalonTurnMeta(anchorSourceRun);
-            }
-            for (const rRow of stmtCaseRunsForResume.all(caseRow.id)) {
-              const meta = extractSalonTurnMeta(rRow);
-              if (meta) {
-                salonLastTurn = meta;
-                break;
-              }
-            }
-            const refSalonTurn = sourceRunMeta ?? salonLastTurn;
-            if (refSalonTurn) {
-              for (const [holdKey, rawHeld] of Object.entries(summary.returnHolds || {})) {
-                if (Number(rawHeld || 0) <= 0 || !/^[1-9][0-9]*$/.test(holdKey)) continue;
-                const askPost = postsDomain.internal.getPostRawById(Number(holdKey));
-                const askRound = Number(askPost?.payload?.turnContext?.round);
-                const roundMatches =
-                  !Number.isSafeInteger(refSalonTurn.round) ||
-                  !Number.isSafeInteger(askRound) ||
-                  askRound === refSalonTurn.round;
-                if (
-                  askPost &&
-                  askPost.caseId === caseRow.id &&
-                  askPost.kind === 'ask' &&
-                  roundMatches &&
-                  ((refSalonTurn.runId && askPost.sourceRunId === refSalonTurn.runId) ||
-                    askPost.fromMember === refSalonTurn.memberId)
-                ) {
-                  // 仅已答齐待返航的 returnHold（已写 ask_gather 广播或全部被问成员已答复）才计为原席未完成；
-                  // 旧段仍在途未答齐的 hold 将在切段恢复时退费，不误重派原席。
-                  const hasGatherBc = Boolean(postsDomain.methods.getGatherBroadcastForSolicit(askPost.id));
-                  const requiredTargets = Array.isArray(askPost.toMembers) ? askPost.toMembers : [];
-                  const answeredSet = hasGatherBc
-                    ? null
-                    : new Set(
-                        postsDomain.methods
-                          .listRepliesForSolicit(askPost.id, { viewer: 'internal_gather' })
-                          .map((p) => p.fromMember)
-                          .filter(Boolean),
-                      );
-                  if (
-                    hasGatherBc ||
-                    (requiredTargets.length > 0 && requiredTargets.every((id) => answeredSet.has(id)))
-                  ) {
-                    hasPendingReturnHold = true;
-                    break;
-                  }
-                }
-              }
-            }
-          }
-          let effectiveSourceRunAccess = undefined;
-          let effectiveSourceMemberId = undefined;
-          if (anchorSourceRun && anchorSourceRun.case_id === caseRow.id) {
-            effectiveSourceRunAccess = anchorSourceRun.access;
-            effectiveSourceMemberId = anchorSourceRun.member_id;
-            const srcInput = anchorSourceRun.input_json
-              ? parseStoredJson(anchorSourceRun.input_json, 'runs.input_json')
-              : {};
-            const isAskReplySource =
-              srcInput?.phase === 'ask_reply' || srcInput?.turnContext?.via === 'ask_reply';
-            if (isAskReplySource && anchorSourceRun.trigger_post_id) {
-              const askPost = postsDomain.internal.getPostRawById(anchorSourceRun.trigger_post_id);
-              if (askPost && askPost.caseId === caseRow.id && askPost.kind === 'ask') {
-                if (typeof askPost.fromMember === 'string' && askPost.fromMember.trim()) {
-                  effectiveSourceMemberId = askPost.fromMember.trim();
-                }
-                const origReturnAccess = askPost.payload?.returnAccess;
-                if (origReturnAccess === 'read' || origReturnAccess === 'write') {
-                  effectiveSourceRunAccess = origReturnAccess;
-                } else if (askPost.sourceRunId) {
-                  const origAskerRun = stmtRunById.get(askPost.sourceRunId);
-                  if (origAskerRun && origAskerRun.case_id === caseRow.id) {
-                    effectiveSourceRunAccess = origAskerRun.access;
-                  }
-                }
-              }
-            }
-          }
+          const currentSolicit = resolveCurrentSolicitContextInTx(caseRow, exitEnvelope);
+          const {
+            sourceRunMeta,
+            salonLastTurn,
+            maxSalonTurnRound,
+            hasPendingReturnHold,
+            pendingBlindBroadcastPostId,
+          } = collectSalonResumeContextInTx(caseRow, summary, anchorSourceRun);
+          const {
+            sourceRunAccess: effectiveSourceRunAccess,
+            sourceMemberId: effectiveSourceMemberId,
+            sourceIsAskReply,
+          } = resolveResumeSourceContextInTx(caseRow, anchorSourceRun);
           const resolvedPlan = resolveResumePlan({
             plan,
             caseState: caseRow.state,
@@ -742,11 +934,16 @@ export function createCasesDomain(ctx, postsDomain) {
             extraRuns: normalized.extraRuns,
             targetMembers: normalized.targetMembers,
             blockingBlind: vis.blockingBlind,
+            ...(currentSolicit.isBlind !== undefined ? { currentSolicitBlind: currentSolicit.isBlind } : {}),
+            ...(currentSolicit.published !== undefined ? { currentSolicitPublished: currentSolicit.published } : {}),
             ...(effectiveSourceRunAccess !== undefined ? { sourceRunAccess: effectiveSourceRunAccess } : {}),
             ...(effectiveSourceMemberId !== undefined ? { sourceMemberId: effectiveSourceMemberId } : {}),
+            ...(sourceIsAskReply ? { sourceIsAskReply: true } : {}),
             ...(sourceRunMeta ? { sourceRunMeta } : {}),
             ...(salonLastTurn ? { salonLastTurn } : {}),
+            ...(maxSalonTurnRound !== null ? { maxSalonTurnRound } : {}),
             ...(hasPendingReturnHold ? { hasPendingReturnHold: true } : {}),
+            ...(pendingBlindBroadcastPostId !== null ? { pendingBlindBroadcastPostId } : {}),
           });
           if (caseRow.template === 'review_loop' && resolvedPlan.kind === 'review') {
             const targetDelivId = Number.isSafeInteger(resolvedPlan.deliveryPostId) && resolvedPlan.deliveryPostId >= 1

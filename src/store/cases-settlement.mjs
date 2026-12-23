@@ -426,6 +426,7 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
           const effectiveInstanceId = runsDomain.internal.resolveInstanceId(instanceId ?? settleRes.run.instanceId);
           let broadcastPost = null;
           let broadcastCreated = false;
+          const broadcastPosts = [];
           let createdTriggerPost = null;
           let reservedRuns = [];
           let transitionResult = null;
@@ -433,8 +434,8 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
           let advanceHalted = false;
           let reserveError = null;
 
-          const writeBroadcastOnce = (bcSpec) => {
-            if (!bcSpec || broadcastPost) return;
+          const writeBroadcast = (bcSpec) => {
+            if (!isPlainObject(bcSpec)) return null;
             const bcRes = postsDomain.internal.appendBroadcastPostInTx({
               caseId,
               segment: freshCaseRow.segment,
@@ -445,13 +446,41 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
               payload: bcSpec.payload ?? {},
               createdAt: bcSpec.createdAt ?? ts,
             });
+            broadcastPosts.push(bcRes.post);
             broadcastPost = bcRes.post;
             broadcastCreated = bcRes.created;
+            return bcRes.post;
+          };
+
+          const writeBroadcastSpecs = (bcListOrSingle) => {
+            let lastWritten = null;
+            if (Array.isArray(bcListOrSingle)) {
+              for (const spec of bcListOrSingle) {
+                const post = writeBroadcast(spec);
+                if (post) lastWritten = post;
+              }
+            } else if (isPlainObject(bcListOrSingle)) {
+              lastWritten = writeBroadcast(bcListOrSingle);
+            }
+            return lastWritten;
           };
 
           if (isPlainObject(broadcast)) {
-            writeBroadcastOnce(broadcast);
+            writeBroadcast(broadcast);
           }
+
+          const resolveMatchingBroadcastId = (rawFact, candidates = broadcastPosts) => {
+            if (!Array.isArray(candidates) || candidates.length === 0) return null;
+            const targetSolicitId = rawFact?.anchor?.solicitPostId;
+            if (Number.isSafeInteger(targetSolicitId) && targetSolicitId >= 1) {
+              for (let i = candidates.length - 1; i >= 0; i -= 1) {
+                const bc = candidates[i];
+                if (bc && bc.refPostId === targetSolicitId) return bc.id;
+              }
+              return null;
+            }
+            return candidates.at(-1)?.id ?? null;
+          };
 
           const makeTxState = () => ({
             caseRow: stmtCaseById.get(caseId),
@@ -495,10 +524,11 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
             let exitFact = typeof failureFactFn === 'function'
               ? failureFactFn(reserveError, makeTxState())
               : null;
-            if (exitFact && broadcastPost?.id && exitFact.anchor?.broadcastPostId === undefined) {
+            const matchedBcId = resolveMatchingBroadcastId(exitFact);
+            if (exitFact && matchedBcId !== null && exitFact.anchor?.broadcastPostId === undefined) {
               exitFact = createExitFact({
                 ...exitFact,
-                anchor: { ...exitFact.anchor, broadcastPostId: broadcastPost.id },
+                anchor: { ...exitFact.anchor, broadcastPostId: matchedBcId },
               });
             }
             transitionResult = recoveryDomain.internal.transitionCaseWaitingInTx({
@@ -506,7 +536,7 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
               reason: fallbackReason,
               exitFact,
               sourceRunId: settleRes.run.id,
-              broadcastPostId: broadcastPost?.id ?? null,
+              broadcastPostId: matchedBcId,
               ts,
             });
           };
@@ -526,8 +556,12 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
             }
           }
 
-          if (!advanceHalted && directive?.broadcast) {
-            writeBroadcastOnce(directive.broadcast);
+          if (!advanceHalted) {
+            if (Array.isArray(directive?.broadcasts)) {
+              writeBroadcastSpecs(directive.broadcasts);
+            } else if (directive?.broadcast) {
+              writeBroadcast(directive.broadcast);
+            }
           }
 
           if (!advanceHalted && directive) {
@@ -590,19 +624,86 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
                       typeof directive.peerActionTargetRunId === 'string' && directive.peerActionTargetRunId.trim()
                         ? directive.peerActionTargetRunId.trim()
                         : settleRes.run.id;
-                    runsDomain.internal.recordRunPeerActionFailureInTx(
-                      targetRunId,
-                      {
-                        action: typeof directive.peerActionKind === 'string' ? directive.peerActionKind : 'ask_peer',
-                        code: fallbackReason,
+                      runsDomain.internal.recordRunPeerActionFailureInTx(
+                        targetRunId,
+                        {
+                          action: typeof directive.peerActionKind === 'string' ? directive.peerActionKind : 'ask_peer',
+                          code: fallbackReason,
+                          reason: fallbackReason,
+                          exitClass: fallbackReason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
+                        },
+                        ts,
+                      );
+                    } else if (typeof directive.onReserveFailurePlan === 'function') {
+                      savepointRolledBack = true;
+                      advanceHalted = true;
+                      const fallbackReason = sanitizeReasonToken(
+                        err?.details?.reason || (err.code === ERROR_CODES.BUSY ? 'workspace_busy' : err.code),
+                        'reserve_failed',
+                      );
+                      reserveError = {
+                        code: err.code,
                         reason: fallbackReason,
-                        exitClass: fallbackReason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
-                      },
-                      ts,
-                    );
-                  } else {
-                    transitionWaitingOnError(err, directive, { rolledBackSavepoint: true });
-                  }
+                        message: err.message,
+                      };
+                      const targetRunId =
+                        typeof directive.peerActionTargetRunId === 'string' && directive.peerActionTargetRunId.trim()
+                          ? directive.peerActionTargetRunId.trim()
+                          : settleRes.run.id;
+                      runsDomain.internal.recordRunPeerActionFailureInTx(
+                        targetRunId,
+                        {
+                          action: typeof directive.peerActionKind === 'string' ? directive.peerActionKind : 'ask_peer',
+                          code: fallbackReason,
+                          reason: fallbackReason,
+                          exitClass: fallbackReason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
+                        },
+                        ts,
+                      );
+                      // SAVEPOINT 已完整回滚本次失败预留（含初次 ask_peer 帖与新建 hold），此处仅对既有 returnHold 按策略退费
+                      if (
+                        directive.reserve?.useReturnHoldPostId !== undefined &&
+                        directive.reserve?.useReturnHoldPostId !== null &&
+                        directive.refundHoldOnReserveFailure !== false
+                      ) {
+                        runsDomain.internal.refundBudgetInTx({
+                          caseRow: stmtCaseById.get(caseId),
+                          amount: 0,
+                          holdPostId: directive.reserve.useReturnHoldPostId,
+                          refundHold: true,
+                          ts,
+                        });
+                      }
+                      const fbPlanned = directive.onReserveFailurePlan(reserveError, makeTxState());
+                      const fbDir = isPlainObject(fbPlanned?.directive)
+                        ? fbPlanned.directive
+                        : (isPlainObject(fbPlanned) ? fbPlanned : null);
+                      const fbStartIdx = broadcastPosts.length;
+                      if (Array.isArray(fbDir?.broadcasts)) {
+                        writeBroadcastSpecs(fbDir.broadcasts);
+                      } else if (isPlainObject(fbDir?.broadcast)) {
+                        writeBroadcast(fbDir.broadcast);
+                      }
+                      const fbBroadcasts = broadcastPosts.slice(fbStartIdx);
+                      if (fbDir?.transition?.state === 'waiting') {
+                        const rawFact = fbDir.transition.exitFact;
+                        const matchedFbBcId = resolveMatchingBroadcastId(rawFact, fbBroadcasts);
+                        const finalFact = rawFact && matchedFbBcId !== null && rawFact.anchor?.broadcastPostId === undefined
+                          ? createExitFact({ ...rawFact, anchor: { ...rawFact.anchor, broadcastPostId: matchedFbBcId } })
+                          : rawFact;
+                        transitionResult = recoveryDomain.internal.transitionCaseWaitingInTx({
+                          caseRow: stmtCaseById.get(caseId),
+                          reason: fbDir.transition.reason || fallbackReason,
+                          exitFact: finalFact,
+                          sourceRunId: targetRunId,
+                          broadcastPostId: matchedFbBcId,
+                          actorSubject: fbDir.transition.actorSubject ?? 'system',
+                          ts,
+                        });
+                      }
+                    } else {
+                      transitionWaitingOnError(err, directive, { rolledBackSavepoint: true });
+                    }
                 } else {
                   throw err;
                 }
@@ -623,33 +724,43 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
                 });
               }
               const attachBroadcastAnchor = (rawFact) => {
-                if (!rawFact || !broadcastPost?.id || rawFact.anchor?.broadcastPostId !== undefined) {
-                  return rawFact ?? null;
+                if (!rawFact) return { fact: null, broadcastId: resolveMatchingBroadcastId(null) };
+                if (rawFact.anchor?.broadcastPostId !== undefined) {
+                  return { fact: rawFact, broadcastId: rawFact.anchor.broadcastPostId };
                 }
-                return createExitFact({
-                  ...rawFact,
-                  anchor: { ...rawFact.anchor, broadcastPostId: broadcastPost.id },
-                });
+                const matchedId = resolveMatchingBroadcastId(rawFact);
+                if (matchedId === null) {
+                  return { fact: rawFact, broadcastId: null };
+                }
+                return {
+                  fact: createExitFact({
+                    ...rawFact,
+                    anchor: { ...rawFact.anchor, broadcastPostId: matchedId },
+                  }),
+                  broadcastId: matchedId,
+                };
               };
               if (directive.transition?.state === 'waiting') {
+                const attached = attachBroadcastAnchor(directive.transition.exitFact);
                 transitionResult = recoveryDomain.internal.transitionCaseWaitingInTx({
                   caseRow: stmtCaseById.get(caseId),
                   reason: directive.transition.reason || 'waiting',
-                  exitFact: attachBroadcastAnchor(directive.transition.exitFact),
+                  exitFact: attached.fact,
                   sourceRunId: settleRes.run.id,
-                  broadcastPostId: broadcastPost?.id ?? null,
+                  broadcastPostId: attached.broadcastId,
                   actorSubject: directive.transition.actorSubject ?? 'system',
                   ts,
                 });
               } else if (directive.transition?.state === 'closed') {
+                const attached = attachBroadcastAnchor(directive.transition.exitFact);
                 transitionResult = closeCaseInTx({
                   caseRow: stmtCaseById.get(caseId),
                   acceptVersion: directive.transition.acceptVersion,
                   reviewId: directive.transition.reviewId,
                   summary: directive.transition.summary,
-                  exitFact: attachBroadcastAnchor(directive.transition.exitFact),
+                  exitFact: attached.fact,
                   sourceRunId: settleRes.run.id,
-                  broadcastPostId: broadcastPost?.id ?? null,
+                  broadcastPostId: attached.broadcastId,
                   actorSubject: directive.transition.actorSubject ?? 'system',
                   ts,
                 });
@@ -663,6 +774,7 @@ export function createCasesSettlementDomain(ctx, postsDomain, workspacesDomain, 
             case: queriesDomain.internal.getCaseImpl(caseId),
             advanced: true,
             broadcastPost,
+            broadcastPosts,
             broadcastCreated,
             triggerPost: createdTriggerPost,
             reservedRuns,

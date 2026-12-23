@@ -6,15 +6,19 @@ import {
   PROTOCOL_VERSION,
   SUGGESTED_ACTIONS,
   compileCasePlan,
+  computeNextSalonRoundAfterBlind,
   createExitFact,
   createReviewBasis,
   inferExitClass,
   inferStageForExit,
   inheritTurnContext,
+  isNewProtocolCase,
+  isWritableMember,
   normalizeReviewBasis,
   normalizeTurnContext,
   projectExitEnvelope,
   projectLegacyExitEnvelope,
+  readSalonCarryMeta,
   resolveResumePlan,
 } from '../../../src/shared/protocol.mjs';
 import { throwsContractError } from '../../support/asserts.mjs';
@@ -753,4 +757,23 @@ test('resolveResumePlan 双分支合流回归：next=continue 守住只读重试
   assert.equal(inferStageForExit('salon', 'salon_converged'), 'salon_turn');
   assert.equal(inferStageForExit('salon', 'paused', { config: { startMode: 'sequential' } }), 'salon_turn');
   assert.equal(inferStageForExit('salon', 'paused', { config: { startMode: 'blind_parallel' } }), 'salon_blind');
+
+  // 4) Batch 5A 单一真相源小工具：computeNextSalonRoundAfterBlind / isWritableMember / isNewProtocolCase / readSalonCarryMeta
+  assert.equal(computeNextSalonRoundAfterBlind(null), 2);
+  assert.equal(computeNextSalonRoundAfterBlind(1), 2);
+  assert.equal(computeNextSalonRoundAfterBlind(3), 4);
+  assert.equal(isWritableMember({ access: 'write', purpose: 'research' }), true);
+  assert.equal(isWritableMember({ access: 'read', purpose: 'implement' }), false);
+  assert.equal(isWritableMember({ purpose: 'implement' }), true);
+  assert.equal(isNewProtocolCase({ config: { protocolVersion: 1 } }), true);
+  assert.equal(isNewProtocolCase({ config: {} }), false);
+  assert.deepEqual(readSalonCarryMeta({ input: { seatIndex: 2, unanimousMembers: ['s1'] } }), {
+    seatIndex: 2,
+    unanimousMembers: ['s1'],
+  });
+  assert.deepEqual(readSalonCarryMeta({ input: {} }, { payload: { seatIndex: 1 } }), {
+    seatIndex: 1,
+    unanimousMembers: [],
+  });
+  assert.deepEqual(readSalonCarryMeta({}), { seatIndex: null, unanimousMembers: [] });
 });

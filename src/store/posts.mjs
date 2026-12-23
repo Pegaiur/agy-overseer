@@ -417,6 +417,14 @@ export function createPostsDomain(ctx) {
     return row ? hydratePost(row) : null;
   }
 
+  function getPostByRunAndKind(sourceRunId, kind) {
+    if (typeof sourceRunId !== 'string' || !sourceRunId.trim() || !POST_KIND_SET.has(kind)) {
+      return null;
+    }
+    const row = stmtPostByRunAndKind.get(sourceRunId.trim(), kind);
+    return row ? hydratePost(row) : null;
+  }
+
   function listPostsByCaseRaw(caseId, { afterPostId = 0, limit = 100 } = {}) {
     const safeAfter = Number.isSafeInteger(afterPostId) && afterPostId >= 0 ? afterPostId : 0;
     const safeLimit = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 500) : 100;
@@ -432,6 +440,7 @@ export function createPostsDomain(ctx) {
       appendRunPostInTx,
       appendSolicitPostInTx,
       getPostRawById,
+      getPostByRunAndKind,
       listPostsByCaseRaw,
       lookupControlRowByRequestId: (requestId) => stmtControlByReq.get(requestId) ?? null,
     },

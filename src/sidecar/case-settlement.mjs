@@ -17,6 +17,7 @@ import {
 import {
   createReviewBasis,
   evaluateReworkSettlement,
+  isNewProtocolCase,
   normalizeTurnContext,
 } from '../shared/protocol.mjs';
 import { sanitizeReasonToken } from '../shared/validation.mjs';
@@ -33,10 +34,6 @@ import { evaluateEndTurnAction } from './peer.mjs';
 
 const MAX_SETTLEMENT_REPORT_BYTES = 512 * 1024;
 const MAX_SETTLEMENT_TAIL_BYTES = 64 * 1024;
-
-function isNewProtocolCase(caseRecord) {
-  return Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
-}
 
 function resolveRunStage(caseRecord, run, triggerPost) {
   if (isProtocolStage(run?.input?.turnContext?.stage)) {

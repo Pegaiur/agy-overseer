@@ -148,12 +148,12 @@ export function createAdvanceGather(ctx, askMod) {
   /**
    * 纯指令版齐卷判定与后继预留（review_loop / consult / salon_blind 统一入口）。
    */
-  function planGatherDirective({ caseRecord, plan, solicitPost, triggerRun = null }) {
+  function planGatherDirective({ caseRecord, plan, solicitPost, triggerRun = null, gatherStatus = null }) {
     const existingBroadcast = getExistingGatherBroadcast(caseRecord, solicitPost.id);
     if (existingBroadcast) {
       return { directive: null, launchMeta: null, summary: { action: 'already_gathered', broadcastPost: existingBroadcast } };
     }
-    const gather = evaluateGatherStatus(caseRecord, solicitPost, store, { isHandoverPending });
+    const gather = gatherStatus ?? evaluateGatherStatus(caseRecord, solicitPost, store, { isHandoverPending });
     const deliveryPostId = solicitPost.payload?.deliveryPostId ?? caseRecord.currentV ?? undefined;
     const rawCycle = solicitPost.payload?.turnContext?.cycle ?? triggerRun?.input?.turnContext?.cycle;
     const cycle = Number.isSafeInteger(rawCycle) && rawCycle >= 0 ? rawCycle : undefined;
@@ -165,7 +165,10 @@ export function createAdvanceGather(ctx, askMod) {
       if (!gather.anyInFlight) {
         if (caseRecord.template === 'consult' && Array.isArray(gather.actionFailures) && gather.actionFailures.length > 0) {
           const firstFail = gather.actionFailures[0];
-          const failClass = firstFail.exitClass === 'fault' ? 'fault' : 'needs_ruling';
+          const failClass =
+            firstFail.exitClass === 'fault'
+              ? 'fault'
+              : (firstFail.exitClass === 'interrupted' ? 'interrupted' : 'needs_ruling');
           const failReason = sanitizeReasonToken(firstFail.reason || firstFail.code, 'partial_failure');
           return {
             directive: makeWaitDirective(
@@ -224,7 +227,10 @@ export function createAdvanceGather(ctx, askMod) {
       }
       if (caseRecord.template === 'consult' && Array.isArray(gather.actionFailures) && gather.actionFailures.length > 0) {
         const firstFail = gather.actionFailures[0];
-        const failClass = firstFail.exitClass === 'fault' ? 'fault' : 'needs_ruling';
+        const failClass =
+          firstFail.exitClass === 'fault'
+            ? 'fault'
+            : (firstFail.exitClass === 'interrupted' ? 'interrupted' : 'needs_ruling');
         const failReason = sanitizeReasonToken(firstFail.reason || firstFail.code, 'peer_action_failed');
         return {
           directive: makeWaitDirective(
@@ -495,8 +501,53 @@ export function createAdvanceGather(ctx, askMod) {
       };
     };
 
+    /**
+     * 非盲 consult 求助子 Run 失败且无活跃兄弟时，统一走原 consult Q 仲裁（支持单事务双广播与 SAVEPOINT 回滚复裁）。
+     */
+    const arbitrateOriginConsultAfterAskFailure = ({
+      patchedCase,
+      originConsultSolicit: origQ,
+      settledRun: trigRun,
+      peerActionFailure = null,
+      askBroadcast = null,
+      refundHoldPostId = undefined,
+      refundHold = undefined,
+      fromSavepointRollback = false,
+    }) => {
+      const gathered = planGatherDirective({
+        caseRecord: patchedCase,
+        plan: compilePlan(patchedCase),
+        solicitPost: origQ,
+        triggerRun: trigRun,
+      });
+      if (fromSavepointRollback) {
+        return gathered;
+      }
+      const gDir = gathered.directive ?? {};
+      const bcList = [askBroadcast, gDir.broadcast].filter(Boolean);
+      const mergedDirective = {
+        ...(peerActionFailure ? { peerActionFailure } : {}),
+        ...(bcList.length > 1 ? { broadcasts: bcList } : (bcList.length === 1 ? { broadcast: bcList[0] } : {})),
+        ...(refundHoldPostId !== undefined ? { refundHoldPostId } : {}),
+        ...(refundHold !== undefined ? { refundHold } : {}),
+        ...(gDir.transition ? { transition: gDir.transition } : {}),
+      };
+      return {
+        directive: Object.keys(mergedDirective).length > 0 ? mergedDirective : null,
+        launchMeta: gathered.launchMeta,
+        summary: gathered.summary,
+      };
+    };
+
     if (triggerPost?.kind === 'ask' && triggerPost.payload?.inline !== true) {
-      return guardNoReserveIfUnresolved(askMod.planAskGatherAndReturn({ caseRecord, askPost: triggerPost, settledRun }));
+      return guardNoReserveIfUnresolved(
+        askMod.planAskGatherAndReturn({
+          caseRecord,
+          askPost: triggerPost,
+          settledRun,
+          arbitrateOriginConsult: arbitrateOriginConsultAfterAskFailure,
+        }),
+      );
     }
 
     const isReworkStage = originTc.stage === 'rework' || settledRun.input?.phase === 'rework';
@@ -586,7 +637,19 @@ export function createAdvanceGather(ctx, askMod) {
             reserve: askPlan.reserve,
             ...(deferOnActiveSiblings && hasOtherActiveSiblingRuns
               ? { deferReserveFailureWhileActiveSiblings: true, peerActionKind: 'ask_peer' }
-              : {}),
+              : (deferOnActiveSiblings && originConsultSolicit
+                  ? {
+                      peerActionKind: 'ask_peer',
+                      peerActionTargetRunId: settledRun.id,
+                      onReserveFailurePlan: (_reserveErr, txState) =>
+                        planGatherDirective({
+                          caseRecord: txState.caseRecord,
+                          plan: compilePlan(txState.caseRecord),
+                          solicitPost: originConsultSolicit,
+                          triggerRun: txState.settledRun,
+                        }),
+                    }
+                  : {})),
             onReserveFailureExitFact: (reserveErr) =>
               buildReserveFailureExitFact(reserveErr, currentAnchor),
           },

@@ -3,7 +3,6 @@ import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
   computeRequiredReworkRuns,
   createExitFact,
-  isValidGatherBroadcastForDelivery,
 } from '../shared/protocol.mjs';
 import { sanitizeReasonToken } from '../shared/validation.mjs';
 import {
@@ -40,6 +39,7 @@ export function createAdvanceRework(ctx, gatherMod = null) {
     tryMakeRunSpec,
     reserveRunsOrWait,
     getPostByIdInternal,
+    publishBroadcastAndWait,
   } = ctx;
 
   async function launchReworkI2({
@@ -75,31 +75,6 @@ export function createAdvanceRework(ctx, gatherMod = null) {
       deliveryPostId: effectiveDeliveryId ?? undefined,
       broadcastPostId: gatherPost.id,
     });
-    if (getUnresolvedRunIds(caseRecord).length > 0) {
-      transitionCaseWaiting(caseRecord, 'unresolved_runs', {
-        expectedSegment: targetSegment,
-        exitFact: createExitFact({ class: 'fault', reason: 'unresolved_runs', anchor: baseAnchor }),
-      });
-      return { action: 'waiting', reason: 'unresolved_runs' };
-    }
-    if (
-      plan.kind === 'review_loop' &&
-      !isValidGatherBroadcastForDelivery(gatherPost, caseRecord.id, {
-        currentV: caseRecord.currentV ?? null,
-        planDeliveryPostId: deliveryPostId ?? null,
-        getPostById: (id) => getPostByIdInternal(caseRecord, id),
-      })
-    ) {
-      transitionCaseWaiting(caseRecord, 'no_gather_broadcast', {
-        expectedSegment: targetSegment,
-        exitFact: createExitFact({
-          class: 'needs_ruling',
-          reason: 'no_gather_broadcast',
-          anchor: buildAnchor({ stage: 'review' }),
-        }),
-      });
-      return { action: 'waiting', reason: 'no_gather_broadcast' };
-    }
     if (!rawAuthor) {
       transitionCaseWaiting(caseRecord, 'writable_author_missing', {
         expectedSegment: targetSegment,
@@ -290,20 +265,15 @@ export function createAdvanceRework(ctx, gatherMod = null) {
             triggerRun: run,
           });
           if (planned?.directive?.broadcast) {
-            const bcRes = store.publishBroadcast({
-              caseId: afterFail.id,
-              segment: afterFail.segment,
-              ...planned.directive.broadcast,
-            });
-            const rawFact = planned.directive.transition?.exitFact ?? null;
-            const finalFact = rawFact && rawFact.anchor?.broadcastPostId === undefined
-              ? createExitFact({ ...rawFact, anchor: { ...rawFact.anchor, broadcastPostId: bcRes.post.id } })
-              : rawFact;
-            transitionCaseWaiting(afterFail, planned.directive.transition?.reason || reason, {
+            const waitReason = planned.directive.transition?.reason || reason;
+            publishBroadcastAndWait({
+              caseRecord: afterFail,
+              broadcast: planned.directive.broadcast,
+              reason: waitReason,
+              exitFact: planned.directive.transition?.exitFact ?? null,
               expectedSegment: run.segment,
-              exitFact: finalFact,
             });
-            return { action: 'waiting', reason: planned.directive.transition?.reason || reason };
+            return { action: 'waiting', reason: waitReason };
           }
           if (planned?.directive?.transition?.state === 'waiting') {
             transitionCaseWaiting(afterFail, planned.directive.transition.reason || reason, {

@@ -1,6 +1,7 @@
 // Case 齐卷状态评估与回复快照纯辅助子模块（Sidecar 层）：单向无环、零 store/adapters/mcp/ui 导入。
 import { extractTextPreview } from '../shared/contract.mjs';
 import { isActiveRunStatus, isPlainObject } from '../shared/primitives.mjs';
+import { computeNextSalonRoundAfterBlind } from '../shared/protocol.mjs';
 
 export function buildGatherRepliesSnapshot(replyPosts) {
   return replyPosts.map((p) => {
@@ -168,7 +169,15 @@ export function resolveConsultFinalReplyForMember({
       }
       const askBc = store.posts.getGatherBroadcastForSolicit(askPost.id);
       if (!askBc) {
-        return readSeatPeerFailure() ?? { status: 'missing' };
+        const seatFail = readSeatPeerFailure();
+        if (seatFail) {
+          // 若仍持有可重试 returnHold（如 ask_return 准备失败且 ask_gather 尚未落库），严禁误判已完卷提前广播原 Q
+          const hasPendingHold = Number(caseRecord?.returnHolds?.[String(askPost.id)] || 0) > 0;
+          return hasPendingHold
+            ? { status: 'hold_failed', failure: seatFail.failure }
+            : seatFail;
+        }
+        return { status: 'missing' };
       }
       // 追踪该 askPost 的最新有效返航 Run（避开已退还 returnHold 的失败首试，兼容重试换绑 controlPost.id）
       const returnRuns = runs.filter(
@@ -184,13 +193,30 @@ export function resolveConsultFinalReplyForMember({
       const validReturnRuns = returnRuns.filter((r) => r.result?.returnHoldRestored !== true);
       const returnRun = validReturnRuns.at(-1) ?? null;
       if (!returnRun) {
+        const hasPendingHold = Number(caseRecord?.returnHolds?.[String(askPost.id)] || 0) > 0;
         const seatFail = readSeatPeerFailure();
         if (seatFail) {
           // 仍持有可重试 returnHold 的返航失败不得视作已完卷回复，避免提前写出缺少返航续答的原齐卷广播
-          const hasPendingHold = Number(caseRecord?.returnHolds?.[String(askPost.id)] || 0) > 0;
           return hasPendingHold
             ? { status: 'hold_failed', failure: seatFail.failure }
             : seatFail;
+        }
+        // 二次返航消费 hold 时已清除历史 peerActionFailure；若最新返航 Run 因 preStartBlocked 退还 hold，读取其真实失败原因
+        const restoredReturnRun = returnRuns.filter((r) => r.result?.returnHoldRestored === true).at(-1) ?? null;
+        if (restoredReturnRun) {
+          const failReason = restoredReturnRun.reason || (restoredReturnRun.status ? `run_${restoredReturnRun.status}` : 'return_failed');
+          const failClass = restoredReturnRun.status === 'cancelled' ? 'interrupted' : 'fault';
+          const failure = {
+            action: 'ask_return',
+            code: failReason,
+            reason: failReason,
+            exitClass: failClass,
+            sourceRunId: srcRunId,
+            memberId: currentPost.fromMember ?? null,
+          };
+          return hasPendingHold
+            ? { status: 'hold_failed', failure }
+            : { status: 'action_failed', post: currentPost, failure };
         }
         return { status: 'missing' };
       }
@@ -354,7 +380,7 @@ export function findOriginConsultSolicitPost(caseRecord, triggerPost, originTc, 
  * 避免按初始 startMode 回退覆盖真实阶段与轮次历史。
  */
 export function computeNextSalonRoundAfterBlindGather(caseRecord, store = null) {
-  let maxRound = 1;
+  let maxRound = null;
   for (const r of caseRecord?.runs || []) {
     if (!r) continue;
     const isSalonTurn = r.input?.turnContext?.stage === 'salon_turn' || r.input?.phase === 'salon_turn';
@@ -367,11 +393,11 @@ export function computeNextSalonRoundAfterBlindGather(caseRecord, store = null) 
           : null;
       runRound = Number(trig?.payload?.round ?? 1);
     }
-    if (Number.isSafeInteger(runRound) && runRound > maxRound) {
+    if (Number.isSafeInteger(runRound) && (maxRound === null || runRound > maxRound)) {
       maxRound = runRound;
     }
   }
-  return maxRound + 1;
+  return computeNextSalonRoundAfterBlind(maxRound);
 }
 
 export function computeSalonRoundUnanimousMembers(caseRecord, plan, targetRound, store) {

@@ -3,7 +3,10 @@ import { ContractError, ERROR_CODES } from '../shared/contract.mjs';
 import {
   compileCasePlan,
   createExitFact,
+  isNewProtocolCase,
+  isWritableMember,
   normalizeTurnContext,
+  readSalonCarryMeta,
 } from '../shared/protocol.mjs';
 import { sanitizeReasonToken } from '../shared/validation.mjs';
 import { findCaseMember } from './peer.mjs';
@@ -21,9 +24,7 @@ const RECOVERABLE_SPEC_ERROR_REASONS = Object.freeze(new Set([
   'worker_config_invalid',
 ]));
 
-export function isNewProtocolCase(caseRecord) {
-  return Number(caseRecord?.config?.protocolVersion ?? 0) >= 1;
-}
+export { isNewProtocolCase, isWritableMember, readSalonCarryMeta };
 
 /**
  * 统一统计逻辑返工周期（ask_return 与 handover 严格继承 cycle，绝不重复扣减 maxReworks）。
@@ -54,12 +55,6 @@ export function summarizeReworkCycles(caseRecord) {
 
 export function compilePlan(caseRecord) {
   return compileCasePlan(caseRecord, { strict: false });
-}
-
-export function isWritableMember(member) {
-  return Boolean(
-    member && (member.access === 'write' || (member.access !== 'read' && member.purpose === 'implement')),
-  );
 }
 
 /**
@@ -100,6 +95,11 @@ export function findOwnedWorktree(caseRecord) {
   ) ?? null;
 }
 
+/**
+ * 单回合/ask_gather 动作错误原因解析（Sidecar 层）：
+ * 保留 action_parse_incomplete、duplicate_action 与非畸形规则拒绝码（如 peer_not_authorized / blind_review_blocked），
+ * 仅畸形语法错误收敛为 invalid_action；与 shared/protocol-plan.mjs#mapActionErrorCodeToReason 的多席齐卷收敛职责互补。
+ */
 export function resolveActionErrorReason(actionErr) {
   if (!actionErr) return 'action_rejected';
   if (actionErr.code === 'action_parse_incomplete' || actionErr.code === 'duplicate_action') {
@@ -164,16 +164,6 @@ export function isValidDeliveryPost(post) {
 
 export function getUnresolvedRunIds(caseRecord) {
   return Array.isArray(caseRecord?.unresolvedRunIds) ? caseRecord.unresolvedRunIds : [];
-}
-
-export function readSalonCarryMeta(run, triggerPost = null) {
-  const seatIndex = Number.isSafeInteger(run?.input?.seatIndex)
-    ? run.input.seatIndex
-    : (Number.isSafeInteger(triggerPost?.payload?.seatIndex) ? triggerPost.payload.seatIndex : null);
-  const unanimousMembers = Array.isArray(run?.input?.unanimousMembers)
-    ? [...run.input.unanimousMembers]
-    : (Array.isArray(triggerPost?.payload?.unanimousMembers) ? [...triggerPost.payload.unanimousMembers] : []);
-  return { seatIndex, unanimousMembers };
 }
 
 /**
@@ -324,6 +314,31 @@ export function createAdvanceContext({
 
   function getLatestControlPost(caseRecord) {
     return store.posts.findLatestPostByCaseAndKind(caseRecord.id, 'control', { viewer: 'internal_gather' });
+  }
+
+  /**
+   * 统一 Sidecar 广播并转 waiting 路径（两步短事务、禁嵌套事务），自动补齐退出锚点 broadcastPostId。
+   */
+  function publishBroadcastAndWait({
+    caseRecord,
+    broadcast,
+    reason,
+    exitFact = null,
+    expectedSegment = caseRecord.segment,
+  }) {
+    const bcRes = store.publishBroadcast({
+      caseId: caseRecord.id,
+      segment: caseRecord.segment,
+      ...broadcast,
+    });
+    const finalFact = exitFact && exitFact.anchor?.broadcastPostId === undefined
+      ? createExitFact({ ...exitFact, anchor: { ...exitFact.anchor, broadcastPostId: bcRes.post.id } })
+      : exitFact;
+    transitionCaseWaiting(caseRecord, reason, {
+      expectedSegment,
+      exitFact: finalFact,
+    });
+    return bcRes;
   }
 
   function collectPublishedSalonReplies(caseRecord, { latestBc = null, latestReply = null } = {}) {
@@ -556,6 +571,7 @@ export function createAdvanceContext({
     getExistingGatherBroadcast,
     getLatestBroadcastPost,
     getLatestControlPost,
+    publishBroadcastAndWait,
     collectPublishedSalonReplies,
     materializeLaunchItems,
     planLaunchBlindReview,

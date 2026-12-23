@@ -1061,6 +1061,12 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
       returnHoldCount,
       useReturnHoldPostId,
     });
+    if (useReturnHoldPostId !== null && useReturnHoldPostId !== undefined) {
+      const askPost = postsDomain.internal.getPostRawById(useReturnHoldPostId);
+      if (askPost && askPost.caseId === caseRow.id && askPost.kind === 'ask' && askPost.sourceRunId) {
+        clearRunPeerActionFailureInTx(askPost.sourceRunId, ts);
+      }
+    }
     return createdTriggerPost ? { ...reserved, triggerPost: createdTriggerPost } : reserved;
   }
 
@@ -1315,6 +1321,18 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
     return true;
   }
 
+  function clearRunPeerActionFailureInTx(runId, ts) {
+    if (typeof runId !== 'string' || !runId.trim()) return false;
+    const runRow = stmtRunById.get(runId.trim());
+    if (!runRow || !runRow.result_json) return false;
+    const prev = parseStoredJson(runRow.result_json, 'runs.result_json');
+    if (!isPlainObject(prev) || !Object.hasOwn(prev, 'peerActionFailure')) return false;
+    const next = { ...prev };
+    delete next.peerActionFailure;
+    stmtUpdateRunResult.run(JSON.stringify(next), ts, runRow.id);
+    return true;
+  }
+
   return {
     internal: {
       resolveInstanceId,
@@ -1325,6 +1343,7 @@ export function createCasesRunsDomain(ctx, postsDomain, workspacesDomain) {
       reserveTriggerPostAndRunsInTx,
       settleRunInTx,
       recordRunPeerActionFailureInTx,
+      clearRunPeerActionFailureInTx,
     },
 
     methods: {

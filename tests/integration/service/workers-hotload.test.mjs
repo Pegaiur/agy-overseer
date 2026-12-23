@@ -516,7 +516,7 @@ test('5. workers.json 单飞热读、坏预设隔离、Codex 缓存失效、历�
       template: 'salon',
       title: '热更测试委托',
       brief: '测试冻结快照',
-      startMode: 'blind_parallel',
+      startMode: 'sequential',
       maxRuns: 4,
       members: [
         { id: 'alpha', alias: 'Alpha', profile: 'custom-fast', purpose: 'research', access: 'read' },

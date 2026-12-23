@@ -614,22 +614,49 @@ export function createCasesQueriesDomain(ctx, postsDomain, workspacesDomain) {
     if (summary.state === 'running') {
       return null;
     }
-    const runtimeState = {
-      segment: summary.segment,
-      revision: summary.revision,
-      activeRunCount,
-      unresolvedRunIds,
-      template: summary.template,
-      blindReviewPending: blindCtx.hasActiveBlindReview,
-      readyToPublish: blockingBlind.state === 'ready_to_publish',
-      blindGatherPending: blockingBlind.blocked,
-      ...(typeof summary.config?.independentReview === 'boolean'
-        ? { blind: summary.config.independentReview }
-        : {}),
-    };
+    let resolvedConsultBlind = typeof summary.config?.independentReview === 'boolean'
+      ? summary.config.independentReview
+      : undefined;
     if (exitControlRow) {
       const payload = parseStoredJson(exitControlRow.payload_json, 'posts.payload_json');
       if (isPlainObject(payload?.exit)) {
+        if (summary.template === 'consult') {
+          const anchor = isPlainObject(payload.exit.anchor) ? payload.exit.anchor : null;
+          let solicitId =
+            Number.isSafeInteger(anchor?.solicitPostId) && anchor.solicitPostId >= 1
+              ? anchor.solicitPostId
+              : null;
+          if (
+            solicitId === null &&
+            Number.isSafeInteger(anchor?.broadcastPostId) &&
+            anchor.broadcastPostId >= 1
+          ) {
+            const bcPost = postsDomain.internal.getPostRawById(anchor.broadcastPostId);
+            if (bcPost && bcPost.caseId === summary.id && Number.isSafeInteger(bcPost.refPostId) && bcPost.refPostId >= 1) {
+              solicitId = bcPost.refPostId;
+            }
+          }
+          if (solicitId === null && Number.isSafeInteger(summary.currentQ) && summary.currentQ >= 1) {
+            solicitId = summary.currentQ;
+          }
+          if (solicitId !== null) {
+            const qPost = postsDomain.internal.getPostRawById(solicitId);
+            if (qPost && qPost.caseId === summary.id && qPost.kind === 'solicit') {
+              resolvedConsultBlind = qPost.payload?.independentReview === true;
+            }
+          }
+        }
+        const runtimeState = {
+          segment: summary.segment,
+          revision: summary.revision,
+          activeRunCount,
+          unresolvedRunIds,
+          template: summary.template,
+          blindReviewPending: blindCtx.hasActiveBlindReview,
+          readyToPublish: blockingBlind.state === 'ready_to_publish',
+          blindGatherPending: blockingBlind.blocked,
+          ...(resolvedConsultBlind !== undefined ? { blind: resolvedConsultBlind } : {}),
+        };
         return projectExitEnvelope(payload.exit, runtimeState);
       }
     }
