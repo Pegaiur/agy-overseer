@@ -419,6 +419,27 @@ export interface DriverStartContextPort extends TurnContext {
   readonly sourceMode?: 'default' | 'changes';
   readonly pendingDeliveryMeta?: DeliveredContextMetadata;
   readonly peerToolApproval?: PeerToolApprovalRule;
+  /** Codex 驱动扩展字段（可选，向后兼容）。 */
+  readonly threadId?: string;
+  readonly expectedLastTurnId?: string;
+  readonly expectEmptyThreadHistory?: boolean;
+  readonly ephemeral?: boolean;
+  readonly projectName?: string;
+  readonly threadTitle?: string;
+  readonly sessionMeta?: Readonly<Record<string, unknown>>;
+  readonly workerId?: string;
+  /** Hermes 驱动扩展字段（可选，向后兼容）。 */
+  readonly hermesHome?: string;
+  readonly hermes?: {
+    readonly hermesHome?: string;
+    readonly externalGateway?: boolean;
+    readonly memoryScope?: string | null;
+  };
+  readonly memoryKey?: string;
+  readonly memoryScope?: string | null;
+  readonly externalGateway?: boolean;
+  readonly independentBlind?: boolean;
+  readonly checkoutKey?: string;
 }
 
 export interface DriverRunOutcomePort {

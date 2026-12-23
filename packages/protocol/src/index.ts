@@ -105,8 +105,46 @@ export {
 export {
   isLegacyCompatibleCanonicalIntent,
   normalizeLegacyProtocolReason,
+  normalizeLegacySingleBinding,
   normalizeLegacyWaitingExit,
 } from './legacy-compat.ts';
+
+export {
+  CODEX_ADAPTER_ID,
+  isForceIsolatedCodexTurn,
+  resolveCodexEphemeralPolicy,
+  shouldPersistCodexDefaultEphemeral,
+  validateExternalCodexEphemeralInput,
+  type CodexEphemeralPolicyInput,
+  type CodexEphemeralPolicyResult,
+  type CodexEphemeralReason,
+  type ValidateExternalEphemeralInput,
+} from './codex-policy.ts';
+
+export {
+  BUILTIN_SLOT_DEFAULTS,
+  BUILTIN_SLOT_IDS,
+  DEFAULT_DRIVER_PRIORITY,
+  MAX_CUSTOM_PRESETS,
+  WORKER_DRIVER_META,
+  WORKER_MEMORY_SCOPES,
+  buildWorkerExecutionSnapshot,
+  createDefaultWorkersConfig,
+  isRegisteredDriverId,
+  isValidWorkerEffort,
+  isValidWorkerModelSlug,
+  listWorkersSortedByPriority,
+  normalizeDriverPriority,
+  parseWorkersConfig,
+  recommendWorkerAlternatives,
+  resolveWorkerSlot,
+  type BuiltinSlotId,
+  type ParseWorkersConfigOptions,
+  type WorkerExecutionSnapshot,
+  type WorkerMemoryScope,
+  type WorkerSlotSpec,
+  type WorkersConfigSnapshot,
+} from './workers-config.ts';
 
 export {
   MEMBER_ROLES,

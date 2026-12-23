@@ -20,6 +20,7 @@ export const PRE_START_BLOCKED_REASONS: ReadonlySet<string> = new Set([
   'invalid_image',
   'start_record_failed',
   'resume_failed',
+  'readonly_policy_downgrade_failed',
 ]);
 
 export type PromptWriteState = 'not_called' | 'pending' | 'confirmed' | 'failed';
@@ -235,6 +236,8 @@ export interface ArbitrateAcpOutcomeInput {
   readonly bindingPatch: Readonly<Record<string, unknown>>;
   readonly resultExtras?: Readonly<Record<string, unknown>>;
   readonly message?: string;
+  /** 检测到外部 Gateway / 后台代理证据时，已尝试投递但缺完整终帧即使本地退出仍落 unknown/gateway_quiescence_unverified。 */
+  readonly gatewayEvidence?: boolean;
 }
 
 function isUserCancelCause(cause: string | null): boolean {
@@ -268,6 +271,17 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
   const settled = isStopEvidenceSettled(stopEvidence);
 
   if (firstStopCause === 'stdin_error') {
+    if (input.gatewayEvidence === true && promptWriteState !== 'not_called') {
+      return {
+        status: 'unknown',
+        reason: 'gateway_quiescence_unverified',
+        message: message ?? promptError?.message ?? '检测到外部 Gateway 且投递后发生 stdin 异常，无法确认远端静默。',
+        stopEvidence,
+        endTurnReceived,
+        bindingPatch,
+        result: resultExtras,
+      };
+    }
     return {
       status: settled ? 'failed' : 'unknown',
       reason: settled ? 'stdin_error' : (stopEvidence.residualRisk ?? 'stdin_error'),
@@ -280,7 +294,22 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
   }
 
   // 显式阻断（仅限 PRE_START_BLOCKED_REASONS；绝不被随后到达的 end_turn 覆写）
+  // 若已尝试投递且存在 Gateway 证据但无完整终帧，严禁退化为 blocked 提前放锁，必须保持 unknown 占位
   if (blockedReason) {
+    if (input.gatewayEvidence === true && promptWriteState !== 'not_called' && !endTurnReceived) {
+      return {
+        status: 'unknown',
+        reason: 'gateway_quiescence_unverified',
+        message: message ?? `检测到外部 Gateway 且投递后受阻（${blockedReason}）缺少终帧，无法确认远端静默。`,
+        stopEvidence,
+        endTurnReceived,
+        bindingPatch,
+        result: {
+          ...(resultExtras ?? {}),
+          blockedReason,
+        },
+      };
+    }
     const preStartBlocked =
       PRE_START_BLOCKED_REASONS.has(blockedReason) && promptWriteState === 'not_called';
     return {
@@ -359,7 +388,9 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       status: 'unknown',
       reason: !settled
         ? (stopEvidence.forced ? 'forced_stop' : 'stop_proof_incomplete')
-        : 'stop_without_terminal_frame',
+        : input.gatewayEvidence === true
+          ? 'gateway_quiescence_unverified'
+          : 'stop_without_terminal_frame',
       stopEvidence,
       endTurnReceived,
       bindingPatch,
@@ -405,6 +436,19 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
     return {
       status: 'unknown',
       reason: 'stop_proof_incomplete',
+      stopEvidence,
+      endTurnReceived,
+      bindingPatch,
+      result: resultExtras,
+    };
+  }
+
+  // 已尝试投递且存在 Gateway 证据但无完整终帧：即使本地进程已干净退出也必须落 unknown/gateway_quiescence_unverified
+  if (input.gatewayEvidence === true && promptWriteState !== 'not_called' && !promptStopReason) {
+    return {
+      status: 'unknown',
+      reason: 'gateway_quiescence_unverified',
+      message: message ?? '检测到外部 Gateway / 后台代理证据且缺少协议终帧，无法确认远端静默。',
       stopEvidence,
       endTurnReceived,
       bindingPatch,

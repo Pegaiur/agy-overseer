@@ -17,14 +17,31 @@ export type EphemeralTriState = 'ephemeral' | 'persistent' | 'unspecified';
 export interface EphemeralRunLike {
   readonly ephemeral?: boolean | null;
   readonly ephemeralTriState?: EphemeralTriState;
+  readonly binding?: {
+    readonly ephemeral?: boolean | null;
+    readonly sessionMode?: string | null;
+  } | null;
+  readonly input?: {
+    readonly ephemeral?: boolean | null;
+  } | null;
 }
 
 /**
  * 纯函数判定某次运行是否属于临时隔离运行（ephemeral）：
- * 优先尊重显式三态 ephemeralTriState，缺省时回退布尔 ephemeral === true。
+ * 优先认 binding.ephemeral === false 为持久，
+ * 其后依次检查 binding.ephemeral === true、binding.sessionMode === 'ephemeral'、
+ * input.ephemeral === true、显式 ephemeralTriState、顶层 ephemeral === true。
  */
 export function isEphemeralRun(run: EphemeralRunLike | null | undefined): boolean {
   if (!run) return false;
+  if (run.binding && typeof run.binding === 'object') {
+    if (run.binding.ephemeral === false) return false;
+    if (run.binding.ephemeral === true) return true;
+    if (run.binding.sessionMode === 'ephemeral') return true;
+  }
+  if (run.input && typeof run.input === 'object') {
+    if (run.input.ephemeral === true) return true;
+  }
   if (run.ephemeralTriState === 'ephemeral') return true;
   if (run.ephemeralTriState === 'persistent') return false;
   return run.ephemeral === true;

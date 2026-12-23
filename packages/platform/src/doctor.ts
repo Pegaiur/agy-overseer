@@ -1,9 +1,17 @@
 // packages/platform/src/doctor.ts — 纯环境/配置/IPC 只读诊断占位（严禁反向依赖 @ovsr/drivers）
 
 import fs from 'node:fs';
-import { ContractError, ERROR_CODES, IPC_MAJOR, OVERSEER_VERSION } from '@ovsr/protocol';
+import {
+  ContractError,
+  ERROR_CODES,
+  IPC_MAJOR,
+  OVERSEER_VERSION,
+  parseWorkersConfig,
+} from '@ovsr/protocol';
 import { IpcClient, readRuntimeState } from './ipc.ts';
 import type { RuntimeLayout } from './layout.ts';
+
+const MAX_WORKERS_CONFIG_BYTES = 1024 * 1024;
 
 export type DoctorCheckStatus = 'ok' | 'warn' | 'fail' | 'skipped';
 
@@ -22,6 +30,8 @@ export interface DoctorOptions {
   readonly layout: RuntimeLayout;
   readonly probes?: readonly DoctorProbe[];
   readonly nodeVersion?: string;
+  /** 可选：只读校验指定 workers.json 路径（绝不写回磁盘）。 */
+  readonly workersConfigPath?: string;
 }
 
 export interface DoctorReport {
@@ -113,6 +123,56 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
       status: isFailClosed ? 'fail' : 'warn',
       detail: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  if (typeof options.workersConfigPath === 'string' && options.workersConfigPath.trim().length > 0) {
+    const cfgPath = options.workersConfigPath.trim();
+    try {
+      if (!fs.existsSync(cfgPath)) {
+        checks.push({
+          name: 'workers-config',
+          status: 'ok',
+          detail: `未配置自定义 workers.json（使用内置四槽默认配置）：${cfgPath}`,
+        });
+      } else {
+        const st = fs.lstatSync(cfgPath);
+        if (!st.isFile()) {
+          checks.push({
+            name: 'workers-config',
+            status: 'warn',
+            detail: `workers.json 不是普通文件，已回退内置默认：${cfgPath}`,
+          });
+        } else if (st.size > MAX_WORKERS_CONFIG_BYTES) {
+          checks.push({
+            name: 'workers-config',
+            status: 'warn',
+            detail: `workers.json 体积 ${st.size} B 超过 1 MiB 上限，已回退内置默认。`,
+          });
+        } else {
+          const parsedJson = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as unknown;
+          const snapshot = parseWorkersConfig(parsedJson);
+          if (snapshot.workerWarnings.length > 0) {
+            checks.push({
+              name: 'workers-config',
+              status: 'warn',
+              detail: `workers.json（rev=${snapshot.revision}${snapshot.normalizedFromV1 ? ', v1->v2 内存归一化' : ''}）存在告警：${snapshot.workerWarnings.join(', ')}`,
+            });
+          } else {
+            checks.push({
+              name: 'workers-config',
+              status: 'ok',
+              detail: `workers.json 校验通过（schemaVersion=2, rev=${snapshot.revision}${snapshot.normalizedFromV1 ? ', v1->v2 内存归一化' : ''}, presets=${snapshot.presets.length}）。`,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      checks.push({
+        name: 'workers-config',
+        status: 'warn',
+        detail: `workers.json 读取或解析失败（已回退内置默认）：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   }
 
   for (const probe of options.probes ?? []) {

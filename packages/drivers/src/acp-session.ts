@@ -113,8 +113,8 @@ export function flattenConfigOptionValues(options: readonly unknown[] | undefine
 
 const CONFIG_KEY_ALIASES: Readonly<Record<'model' | 'thought_level' | 'mode', readonly string[]>> = {
   model: ['model'],
-  thought_level: ['thought_level', 'thoughtlevel', 'thinking_level', 'reasoning_effort'],
-  mode: ['mode', 'approval_mode'],
+  thought_level: ['thought_level', 'thoughtlevel', 'thinking_level', 'reasoning_effort', 'effort'],
+  mode: ['mode', 'approval_mode', 'edit_approval_policy'],
 };
 
 function findMatchingOption(
@@ -155,6 +155,24 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
   const configId = nonEmptyString(rec['configId']) ?? nonEmptyString(rec['id']);
   const value = nonEmptyString(rec['currentValue']) ?? nonEmptyString(rec['value']);
   if (!configId || !value) return;
+
+  // 同步回写 state.configOptions（存在则更新，缺失则补入），确保只读守卫与回放读到真实最新值
+  const existingIdx = state.configOptions.findIndex((o) => o.id === configId);
+  if (existingIdx !== -1) {
+    state.configOptions = state.configOptions.map((o, idx) =>
+      idx === existingIdx ? { ...o, currentValue: value, value } : o,
+    );
+  } else {
+    state.configOptions = [
+      ...state.configOptions,
+      {
+        id: configId,
+        category: nonEmptyString(rec['category']) ?? undefined,
+        currentValue: value,
+        value,
+      },
+    ];
+  }
 
   const lower = configId.toLowerCase();
   for (const key of ['model', 'thought_level', 'mode'] as const) {
@@ -228,6 +246,7 @@ export interface OpenAcpSessionOptions {
   readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly acpMcpServers?: readonly Readonly<Record<string, unknown>>[];
   readonly timeoutMs?: number;
+  readonly onRawOpenResult?: (raw: Readonly<Record<string, unknown>>) => void;
 }
 
 /**
@@ -279,6 +298,7 @@ export async function openAcpSession(
     if (Array.isArray(rec['configOptions'])) {
       recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
     }
+    options.onRawOpenResult?.(rec);
     return state.sessionId;
   }
 
@@ -311,6 +331,7 @@ export async function openAcpSession(
   if (Array.isArray(rec['configOptions'])) {
     recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
   }
+  options.onRawOpenResult?.(rec);
   return newId;
 }
 

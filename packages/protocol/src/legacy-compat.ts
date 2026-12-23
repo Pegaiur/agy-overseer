@@ -66,3 +66,14 @@ export function isLegacyCompatibleCanonicalIntent(storedIntentJson: string, inco
     return false;
   }
 }
+
+/** 读边界兼容：仅 Codex 历史持久 single（策略持久且缺 binding.ephemeral）剥离误标 sessionMode:'ephemeral'。 */
+export function normalizeLegacySingleBinding<T extends Readonly<Record<string, unknown>>>(
+  binding: T,
+  ctx: { readonly template?: string; readonly adapter?: string; readonly policyEphemeral: boolean },
+): T {
+  if (ctx.template !== 'single' || ctx.adapter !== 'codex-gpt' || ctx.policyEphemeral) return binding;
+  if (binding['ephemeral'] !== undefined || binding['sessionMode'] !== 'ephemeral') return binding;
+  const { sessionMode: _stripped, ...rest } = binding;
+  return rest as unknown as T;
+}

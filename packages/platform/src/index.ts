@@ -72,6 +72,24 @@ export {
 } from './executable.ts';
 
 export {
+  DEFAULT_HERMES_PROBE_TIMEOUT_MS,
+  buildHermesWorkerEnv,
+  makeSafeMemorySegment,
+  normalizeExplicitHermesHome,
+  probeHermesCli,
+  resolveHermesExecutable,
+  resolveHermesMemoryKey,
+  type HermesCliProbeResult,
+  type HermesMemoryScope,
+  type HermesProbeExecResult,
+  type HermesProbeExecutor,
+  type ProbeHermesCliOptions,
+  type ResolveHermesExecutableOptions,
+  type ResolveHermesMemoryKeyInput,
+  type ResolvedHermesMemoryKey,
+} from './hermes-exe.ts';
+
+export {
   DEFAULT_SIGNAL_MAX_AGE_MS,
   DEFAULT_SIGNAL_MAX_FILES,
   MAX_DONE_SIGNAL_BYTES,

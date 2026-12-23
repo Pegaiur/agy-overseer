@@ -21,7 +21,7 @@ import {
   realpathSafe,
   resolveExecutable,
 } from '@ovsr/platform';
-import { STATIC_DRIVER_CAPABILITIES } from './registry.ts';
+import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
 import {
   startAcpLifecycle,

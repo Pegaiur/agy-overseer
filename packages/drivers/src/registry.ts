@@ -1,10 +1,8 @@
 // packages/drivers/src/registry.ts — 驱动注册表（三平级静态能力表、探测归一化与能力交集校验）
 
 import {
-  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
-  type CanonicalDriverId,
   type DriverCapabilitiesRequirement,
   type DriverProbeResult,
   type DriverRegistryPort,
@@ -12,49 +10,41 @@ import {
   type EffectiveCapabilitiesResult,
   type PartialDriverCapabilities,
 } from '@ovsr/protocol';
+import { createAgyAcpDriver, type AgyAcpDriverOptions } from './agy-acp.ts';
+import { DRIVER_IDS, STATIC_DRIVER_CAPABILITIES, type DriverId } from './capabilities.ts';
+import { createCodexGptDriver, type CodexGptDriverOptions } from './codex-gpt.ts';
+import { createHermesAcpDriver, type HermesAcpDriverOptions } from './hermes-acp.ts';
+import type { SourceRunRecordLike } from './source-context.ts';
 import type { DriverAdapter } from './types.ts';
 
-export const DRIVER_IDS = CANONICAL_DRIVER_IDS;
+export { DRIVER_IDS, STATIC_DRIVER_CAPABILITIES, type DriverId };
 
-export type DriverId = CanonicalDriverId;
+export const PROBE_CACHE_SUCCESS_TTL_MS = 60_000;
+export const PROBE_CACHE_FAILURE_TTL_MS = 5_000;
+export const HERMES_CATALOG_PROBE_BUDGET_MS = 2_500;
 
-/** 三平级驱动静态能力基线表（严禁跨驱动静默降档替换）。 */
-export const STATIC_DRIVER_CAPABILITIES: Readonly<Record<DriverId, DriverStaticCapabilities>> =
-  Object.freeze({
-    'agy-acp': Object.freeze({
-      adapter: 'agy-acp',
-      role: 'acp',
-      stop: 'process',
-      inlinePeer: true,
-      resumeSession: true,
-      supportsImages: true,
-      supportsWorktree: true,
-      memoryIsolation: 'none',
-      defaultMemoryScope: null,
-    }),
-    'codex-gpt': Object.freeze({
-      adapter: 'codex-gpt',
-      role: 'gpt',
-      stop: 'external',
-      inlinePeer: false,
-      resumeSession: true,
-      supportsImages: false,
-      supportsWorktree: true,
-      memoryIsolation: 'none',
-      defaultMemoryScope: null,
-    }),
-    'hermes-acp': Object.freeze({
-      adapter: 'hermes-acp',
-      role: 'hermes',
-      stop: 'protocol',
-      inlinePeer: true,
-      resumeSession: true,
-      supportsImages: false,
-      supportsWorktree: true,
-      memoryIsolation: 'session_rules',
-      defaultMemoryScope: 'case',
-    }),
-  });
+const CACHED_PROBE_DRIVER_IDS: ReadonlySet<string> = new Set(['codex-gpt', 'hermes-acp']);
+
+export interface DriverRegistryOptions {
+  readonly now?: () => number;
+  readonly enableProbeCache?: boolean;
+}
+
+export interface ProbeOptions {
+  readonly bypassCache?: boolean;
+}
+
+export interface DefaultDriverRegistryOptions extends DriverRegistryOptions {
+  /** 设为 true 时注入全部三平级真实驱动（agy-acp / codex-gpt / hermes-acp）；默认 false 保持纯静态描述符注册表兼容。 */
+  readonly includeAdapters?: boolean;
+  readonly baseTempDir?: string;
+  readonly baseEnv?: Readonly<Record<string, unknown>>;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveSourceRun?: (sourceRunId: string) => SourceRunRecordLike | null;
+  readonly agy?: AgyAcpDriverOptions;
+  readonly codex?: CodexGptDriverOptions;
+  readonly hermes?: HermesAcpDriverOptions;
+}
 
 export interface DriverDescriptor {
   readonly id: DriverId;
@@ -234,6 +224,28 @@ function assertValidDriverId(id: string): string {
 export class DriverRegistry implements DriverRegistryPort {
   readonly #drivers = new Map<DriverId, DriverDescriptor>();
   readonly #adapters = new Map<string, DriverAdapter>();
+  readonly #probeCache = new Map<string, { readonly result: DriverProbeResult; readonly expiresAt: number }>();
+  readonly #probeGen = new Map<string, number>();
+  readonly #now: () => number;
+  readonly #enableProbeCache: boolean;
+
+  constructor(options: DriverRegistryOptions = {}) {
+    this.#now = options.now ?? (() => Date.now());
+    this.#enableProbeCache = options.enableProbeCache !== false;
+  }
+
+  clearProbeCache(id?: string): void {
+    if (typeof id === 'string') {
+      const cleanId = id.trim();
+      this.#probeCache.delete(cleanId);
+      this.#probeGen.set(cleanId, (this.#probeGen.get(cleanId) ?? 0) + 1);
+    } else {
+      this.#probeCache.clear();
+      for (const k of this.#probeGen.keys()) {
+        this.#probeGen.set(k, (this.#probeGen.get(k) ?? 0) + 1);
+      }
+    }
+  }
 
   register(descriptor: DriverDescriptor): this {
     const id = assertValidDriverId(descriptor.id) as DriverId;
@@ -258,6 +270,7 @@ export class DriverRegistry implements DriverRegistryPort {
       throw new ContractError(ERROR_CODES.INVALID_ARGUMENT, `重复注册驱动适配器：${id}`);
     }
     this.#adapters.set(id, adapter);
+    this.#probeCache.delete(id);
     if (isCanonicalDriverId(id)) {
       const prev = this.#drivers.get(id);
       const mergedCaps = getDriverCapabilities(id, adapter.capabilities);
@@ -324,8 +337,16 @@ export class DriverRegistry implements DriverRegistryPort {
     return [...this.#adapters.values()];
   }
 
-  async probe(id: string): Promise<DriverProbeResult> {
+  async probe(id: string, options: ProbeOptions = {}): Promise<DriverProbeResult> {
     const cleanId = assertValidDriverId(id);
+    const shouldCache = this.#enableProbeCache && CACHED_PROBE_DRIVER_IDS.has(cleanId);
+    if (shouldCache && options.bypassCache !== true) {
+      const cached = this.#probeCache.get(cleanId);
+      if (cached && this.#now() < cached.expiresAt) {
+        return cached.result;
+      }
+    }
+
     const staticCaps = this.getCapabilities(cleanId);
     const adapter = this.#adapters.get(cleanId);
 
@@ -358,14 +379,25 @@ export class DriverRegistry implements DriverRegistryPort {
       };
     }
 
+    const gen = (this.#probeGen.get(cleanId) ?? 0) + 1;
+    this.#probeGen.set(cleanId, gen);
+
+    const storeCache = (res: DriverProbeResult): DriverProbeResult => {
+      if (shouldCache && this.#probeGen.get(cleanId) === gen) {
+        const ttl = res.available ? PROBE_CACHE_SUCCESS_TTL_MS : PROBE_CACHE_FAILURE_TTL_MS;
+        this.#probeCache.set(cleanId, { result: res, expiresAt: this.#now() + ttl });
+      }
+      return res;
+    };
+
     if (typeof adapter.probe !== 'function') {
-      return {
+      return storeCache({
         id: cleanId,
         available: true,
         reason: null,
         warnings: [],
         capabilities: staticCaps,
-      };
+      });
     }
 
     try {
@@ -376,23 +408,73 @@ export class DriverRegistry implements DriverRegistryPort {
         ...intersected.warnings,
       ];
       const available = raw.available === true;
-      return {
+      return storeCache({
         id: cleanId,
         available,
         reason: available ? null : (raw.reason ?? 'probe_unavailable'),
         warnings,
         capabilities: intersected.capabilities,
         ...(typeof raw.exe === 'string' && raw.exe.length > 0 ? { exe: raw.exe } : {}),
-      };
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return {
+      return storeCache({
         id: cleanId,
         available: false,
         reason: 'probe_error',
         warnings: [message],
         capabilities: staticCaps,
-      };
+      });
+    }
+  }
+
+  /** Hermes 目录探测仅在存在已启用 hermes-acp 槽位时执行，默认预算 2500ms；超时写入失败缓存并作废迟到探测结果。 */
+  async probeHermesForCatalog(
+    enabledAdapters: readonly string[],
+    options: { readonly timeoutMs?: number; readonly bypassCache?: boolean } = {},
+  ): Promise<DriverProbeResult | null> {
+    if (!enabledAdapters.includes('hermes-acp')) {
+      return null;
+    }
+    const cleanId = 'hermes-acp';
+    const shouldCache = this.#enableProbeCache && CACHED_PROBE_DRIVER_IDS.has(cleanId);
+    if (shouldCache && options.bypassCache !== true) {
+      const cached = this.#probeCache.get(cleanId);
+      if (cached && this.#now() < cached.expiresAt) {
+        return cached.result;
+      }
+    }
+    const budgetMs = options.timeoutMs ?? HERMES_CATALOG_PROBE_BUDGET_MS;
+    const staticCaps = this.getCapabilities(cleanId);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const probePromise = this.probe(cleanId, { bypassCache: options.bypassCache });
+      const activeGen = this.#probeGen.get(cleanId) ?? 0;
+      const timeoutPromise = new Promise<DriverProbeResult>((resolve) => {
+        timer = setTimeout(() => {
+          const timeoutRes: DriverProbeResult = {
+            id: cleanId,
+            available: false,
+            reason: 'ETIMEDOUT',
+            warnings: ['hermes_probe_failed'],
+            capabilities: staticCaps,
+          };
+          // 作废在途探测代次防迟到成功覆写，并将超时结果按失败 TTL 入缓存
+          if (this.#probeGen.get(cleanId) === activeGen) {
+            this.#probeGen.set(cleanId, activeGen + 1);
+            if (shouldCache) {
+              this.#probeCache.set(cleanId, {
+                result: timeoutRes,
+                expiresAt: this.#now() + PROBE_CACHE_FAILURE_TTL_MS,
+              });
+            }
+          }
+          resolve(timeoutRes);
+        }, Math.max(1, Math.floor(budgetMs)));
+      });
+      return await Promise.race([probePromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -496,8 +578,13 @@ export class DriverRegistry implements DriverRegistryPort {
   }
 }
 
-export function createDefaultDriverRegistry(): DriverRegistry {
-  return new DriverRegistry()
+export function createDefaultDriverRegistry(
+  options?: DefaultDriverRegistryOptions,
+): DriverRegistry {
+  const registry = new DriverRegistry({
+    now: options?.now,
+    enableProbeCache: options?.enableProbeCache,
+  })
     .register({
       id: 'agy-acp',
       label: 'Antigravity ACP',
@@ -519,4 +606,34 @@ export function createDefaultDriverRegistry(): DriverRegistry {
       implemented: false,
       capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
     });
+
+  if (options?.includeAdapters === true) {
+    registry.registerAdapter(
+      createAgyAcpDriver({
+        baseTempDir: options.baseTempDir,
+        baseEnv: options.baseEnv,
+        platform: options.platform,
+        resolveSourceRun: options.resolveSourceRun,
+        ...options.agy,
+      }),
+    );
+    registry.registerAdapter(
+      createCodexGptDriver({
+        baseEnv: options.baseEnv,
+        platform: options.platform,
+        resolveSourceRun: options.resolveSourceRun,
+        ...options.codex,
+      }),
+    );
+    registry.registerAdapter(
+      createHermesAcpDriver({
+        baseEnv: options.baseEnv,
+        platform: options.platform,
+        resolveSourceRun: options.resolveSourceRun,
+        ...options.hermes,
+      }),
+    );
+  }
+
+  return registry;
 }

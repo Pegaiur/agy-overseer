@@ -82,6 +82,10 @@ export interface AcpLifecycleOptions {
   readonly pendingDeliveryMeta?: DeliveredContextMetadata;
   readonly baseBinding?: Readonly<Record<string, unknown>>;
   readonly onInitialized?: (state: AcpSessionState) => Promise<void> | void;
+  readonly onSessionOpened?: (raw: Readonly<Record<string, unknown>>, state: AcpSessionState) => void;
+  readonly applyCustomConfig?: (transport: AcpTransport, state: AcpSessionState) => Promise<void>;
+  readonly beforePromptWrite?: (state: AcpSessionState) => void;
+  readonly hasGatewayEvidence?: () => boolean;
   readonly onSessionUpdate?: (update: Readonly<Record<string, unknown>>, accepting: boolean) => void;
   readonly onPromptResult?: (result: Readonly<Record<string, unknown>>) => void;
   readonly collectResultExtras?: () => Readonly<Record<string, unknown>> | undefined;
@@ -233,10 +237,12 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
 
     if (updateType === 'config_option_update' || Array.isArray(update['configOptions'])) {
       applyObservedConfigUpdate(sessionState, update);
+      options.onSessionUpdate?.(update, false);
       return;
     }
 
     if (!promptAcceptingUpdates) {
+      options.onSessionUpdate?.(update, false);
       return;
     }
 
@@ -581,17 +587,22 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
             sessionId: options.sessionId,
             mcpServers: effectiveMcpServers,
             timeoutMs: rpcTimeoutMs,
+            onRawOpenResult: (raw) => options.onSessionOpened?.(raw, sessionState),
           });
         }
 
-        // 3. session/set_config_option（model -> thought_level -> mode）
+        // 3. session/set_config_option（支持自定义驱动配置协商）
         if (!firstStopCause) {
-          await applyAcpSessionConfig(transport, sessionState, {
-            model: options.model,
-            thoughtLevel: options.thoughtLevel,
-            mode: options.mode,
-            timeoutMs: rpcTimeoutMs,
-          });
+          if (options.applyCustomConfig) {
+            await options.applyCustomConfig(transport, sessionState);
+          } else {
+            await applyAcpSessionConfig(transport, sessionState, {
+              model: options.model,
+              thoughtLevel: options.thoughtLevel,
+              mode: options.mode,
+              timeoutMs: rpcTimeoutMs,
+            });
+          }
         }
 
         // 4. beforeSend（发送前校验子进程存活与未 EOF，防止已退出时误调 onStarted/假记账）
@@ -606,6 +617,9 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
           !firstStopCause && !isChildDeadOrEof() ? await options.buildPromptBlocks(sessionState) : [];
         if (!firstStopCause && !isChildDeadOrEof()) {
           await options.hooks?.assertCurrent?.();
+        }
+        if (!firstStopCause && !isChildDeadOrEof()) {
+          options.beforePromptWrite?.(sessionState);
         }
 
         if (firstStopCause) {
@@ -751,6 +765,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       bindingPatch: finalBinding,
       resultExtras: mergedResult,
       message: blockedMessage,
+      gatewayEvidence: options.hasGatewayEvidence?.(),
     });
 
     if (options.onFinalCleanup) {

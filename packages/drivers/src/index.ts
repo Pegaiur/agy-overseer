@@ -3,12 +3,18 @@
 export {
   DRIVER_IDS,
   DriverRegistry,
+  HERMES_CATALOG_PROBE_BUDGET_MS,
+  PROBE_CACHE_FAILURE_TTL_MS,
+  PROBE_CACHE_SUCCESS_TTL_MS,
   STATIC_DRIVER_CAPABILITIES,
   createDefaultDriverRegistry,
   getDriverCapabilities,
   intersectCapabilities,
+  type DefaultDriverRegistryOptions,
   type DriverDescriptor,
   type DriverId,
+  type DriverRegistryOptions,
+  type ProbeOptions,
   type ResolveEffectiveCapabilitiesOptions,
 } from './registry.ts';
 
@@ -16,6 +22,7 @@ export {
   createDriverDoctorProbe,
   probeDriver,
   type DriverProbeResult,
+  type ProbeDriverOptions,
 } from './probe.ts';
 
 export {
@@ -99,6 +106,73 @@ export {
   type AgyAcpDriverOptions,
   type AgySpawnSpec,
 } from './agy-acp.ts';
+
+export {
+  CODEX_DEFAULT_ARCHIVE_BUDGET_MS,
+  CODEX_DEFAULT_HARD_TIMEOUT_MS,
+  CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS,
+  CODEX_DEFAULT_RECONCILE_BUDGET_MS,
+  CODEX_DEFAULT_RPC_TIMEOUT_MS,
+  CODEX_DEFAULT_SILENCE_WINDOW_MS,
+  CODEX_RECONCILE_EXCERPT_MAX_BYTES,
+  CODEX_RESERVED_BINDING_KEYS,
+  buildCodexCurrentBinding,
+  checkThreadContinuity,
+  clipReconcileExcerptUtf8,
+  collectCodexFinalReport,
+  extractTurnOutcomeFromThread,
+  filterCodexSessionMeta,
+  isCodexInteractiveMethod,
+  isCodexThreadBusy,
+  matchDesktopProject,
+  type CodexAgentItemRecord,
+  type CodexBindingState,
+  type CodexContinuityCheckResult,
+  type CodexExtractedTurnOutcome,
+  type CodexObservedState,
+  type DesktopProjectCandidate,
+} from './codex-gpt-protocol.ts';
+
+export {
+  CODEX_APP_SERVER_ARGS,
+  startCodexGptSession,
+  type CodexSessionOptions,
+  type CodexSessionTimings,
+  type CodexSpawnSpec,
+} from './codex-gpt-session.ts';
+
+export {
+  DEFAULT_CODEX_PROBE_TIMEOUT_MS,
+  archiveCodexThread,
+  createCodexGptDriver,
+  reconcileCodexRun,
+  type ArchiveCodexThreadOptions,
+  type ArchiveCodexThreadResult,
+  type CodexGptDriverOptions,
+  type CodexProbeExecResult,
+  type CodexProbeExecutor,
+  type ReconcileCodexOptions,
+  type ReconcileCodexRunInput,
+  type ReconcileCodexRunResult,
+} from './codex-gpt.ts';
+
+export {
+  DEFAULT_HERMES_RPC_TIMEOUT_MS,
+  HERMES_ACP_ARGS,
+  detectHermesGatewayEvidence,
+  isHermesReadonlyTask,
+  matchHermesModelOption,
+  negotiateHermesSessionConfig,
+  type HermesConfigNegotiationInput,
+  type HermesConfigNegotiationResult,
+  type HermesModelMatchResult,
+} from './hermes-acp-helpers.ts';
+
+export {
+  createHermesAcpDriver,
+  type HermesAcpDriverOptions,
+  type HermesSpawnSpec,
+} from './hermes-acp.ts';
 
 export {
   DEFAULT_MAX_DIFF_BYTES,
