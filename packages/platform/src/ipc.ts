@@ -1,4 +1,4 @@
-// packages/platform/src/ipc.ts — 统一有界 HTTP IPC 客户端（严格校验 ipcMajor === 4、instanceId 与 profile，Fail-Closed）
+// packages/platform/src/ipc.ts — 统一有界 HTTP IPC 客户端（严格校验 ipcMajor === 4、instanceId 与 profile，明确未投递单次重连、写后绝不重投）
 
 import fs from 'node:fs';
 import http from 'node:http';
@@ -15,6 +15,25 @@ export const INSTANCE_ID_HEADER = 'x-ovsr-instance-id' as const;
 export const PROFILE_HEADER = 'x-ovsr-profile' as const;
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+export type IpcDeliveryDisposition =
+  | 'delivered'
+  | 'not_delivered_offline'
+  | 'not_delivered_stale'
+  | 'uncertain';
+
+export type IpcReconnectReason = 'not_delivered_offline' | 'not_delivered_stale';
+
+export interface IpcReconnectTarget {
+  readonly host?: string;
+  readonly port: number;
+  readonly expectedInstanceId?: string;
+  readonly expectedProfile?: PluginProfile;
+}
+
+export type IpcReconnectHandler = (
+  reason: IpcReconnectReason,
+) => Promise<IpcReconnectTarget | null>;
 
 export interface SidecarRuntimeInfo {
   readonly host: string;
@@ -44,6 +63,7 @@ export interface IpcClientOptions {
   readonly expectedProfile?: PluginProfile;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
+  readonly reconnect?: IpcReconnectHandler;
 }
 
 export interface IpcRequestOptions {
@@ -54,6 +74,7 @@ export interface IpcRequestOptions {
   readonly expectedProfile?: PluginProfile;
   readonly isWrite?: boolean;
   readonly timeoutMs?: number;
+  readonly reconnect?: IpcReconnectHandler;
 }
 
 export interface IpcResponse<T = unknown> {
@@ -72,7 +93,7 @@ export function readRuntimeState(runtimeStatePath: string): SidecarRuntimeInfo |
       cause,
     });
   }
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 运行态文件格式非法。');
   }
   const raw = parsed as Record<string, unknown>;
@@ -110,49 +131,93 @@ export function readRuntimeState(runtimeStatePath: string): SidecarRuntimeInfo |
   };
 }
 
-function assertProtocolAndIdentity(
-  payload: unknown,
-  expectedInstanceId: string | undefined,
-  expectedProfile: PluginProfile | undefined,
-): Record<string, unknown> {
-  if (!payload || typeof payload !== 'object') {
-    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应体必须为 JSON 对象。');
+function assertBaseProtocolEnvelope(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应体必须为 JSON 对象。', {
+      retryable: false,
+      details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+    });
   }
   const obj = payload as Record<string, unknown>;
   if (obj['ipcMajor'] !== IPC_MAJOR) {
     throw new ContractError(
       ERROR_CODES.SIDECAR_PROTOCOL,
       `Sidecar 响应协议不兼容：期望 ipcMajor=${IPC_MAJOR}，实际 ${String(obj['ipcMajor'])}。`,
-      { details: { expected: IPC_MAJOR, actual: obj['ipcMajor'] } },
+      {
+        retryable: false,
+        details: {
+          expected: IPC_MAJOR,
+          actual: obj['ipcMajor'],
+          deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition,
+        },
+      },
     );
   }
-  if (typeof obj['instanceId'] !== 'string' || obj['instanceId'].length === 0) {
-    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应缺少 instanceId。');
+  if (typeof obj['instanceId'] !== 'string' || obj['instanceId'].trim().length === 0) {
+    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应缺少合法 instanceId。', {
+      retryable: false,
+      details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+    });
   }
+  if (obj['profile'] !== undefined && !isPluginProfile(obj['profile'])) {
+    throw new ContractError(
+      ERROR_CODES.SIDECAR_PROTOCOL,
+      `Sidecar 响应包含非法 profile：${String(obj['profile'])}。`,
+      {
+        retryable: false,
+        details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+      },
+    );
+  }
+  return obj;
+}
+
+function assertProtocolAndIdentity(
+  payload: unknown,
+  expectedInstanceId: string | undefined,
+  expectedProfile: PluginProfile | undefined,
+): Record<string, unknown> {
+  const obj = assertBaseProtocolEnvelope(payload);
   if (expectedInstanceId !== undefined && obj['instanceId'] !== expectedInstanceId) {
     throw new ContractError(
       ERROR_CODES.INSTANCE_MISMATCH,
-      `Sidecar 实例不匹配：期望 ${expectedInstanceId}，实际 ${obj['instanceId']}。`,
-      { details: { expectedInstanceId, actualInstanceId: obj['instanceId'] } },
+      `Sidecar 实例不匹配：期望 ${expectedInstanceId}，实际 ${String(obj['instanceId'])}。`,
+      {
+        retryable: false,
+        details: { expectedInstanceId, actualInstanceId: obj['instanceId'] },
+      },
     );
   }
   if (expectedProfile !== undefined && obj['profile'] !== expectedProfile) {
     throw new ContractError(
       ERROR_CODES.INSTANCE_MISMATCH,
       `Sidecar profile 通道不匹配：期望 ${expectedProfile}，实际 ${String(obj['profile'])}。`,
-      { details: { expectedProfile, actualProfile: obj['profile'] } },
+      {
+        retryable: false,
+        details: { expectedProfile, actualProfile: obj['profile'] },
+      },
     );
   }
   return obj;
 }
 
+function extractReconnectReason(err: unknown): IpcReconnectReason | null {
+  if (!(err instanceof ContractError)) return null;
+  const disposition = err.details?.['deliveryDisposition'];
+  if (disposition === 'not_delivered_offline' || disposition === 'not_delivered_stale') {
+    return disposition;
+  }
+  return null;
+}
+
 export class IpcClient {
-  readonly host: string;
-  readonly port: number;
-  readonly expectedInstanceId?: string;
-  readonly expectedProfile?: PluginProfile;
+  host: string;
+  port: number;
+  expectedInstanceId?: string;
+  expectedProfile?: PluginProfile;
   readonly timeoutMs: number;
   readonly maxResponseBytes: number;
+  readonly #reconnect?: IpcReconnectHandler;
 
   constructor(options: IpcClientOptions) {
     this.host = options.host ?? '127.0.0.1';
@@ -165,12 +230,91 @@ export class IpcClient {
     }
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    if (options.reconnect !== undefined) {
+      this.#reconnect = options.reconnect;
+    }
   }
 
   async request<T = unknown>(options: IpcRequestOptions): Promise<IpcResponse<T>> {
+    const reconnect = options.reconnect ?? this.#reconnect;
+    const initialExpectedInstanceId = options.expectedInstanceId ?? this.expectedInstanceId;
+    const initialExpectedProfile = options.expectedProfile ?? this.expectedProfile;
+
+    try {
+      return await this.#requestOnce<T>(options, {
+        host: this.host,
+        port: this.port,
+        expectedInstanceId: initialExpectedInstanceId,
+        expectedProfile: initialExpectedProfile,
+      });
+    } catch (err) {
+      const reconnectReason = extractReconnectReason(err);
+      if (!reconnect || !reconnectReason) {
+        throw err;
+      }
+
+      const refreshed = await reconnect(reconnectReason);
+      if (!refreshed) {
+        throw err;
+      }
+
+      // 严禁重连回调跨 profile 切换通道；始终保持首次请求的 expectedProfile 隔离
+      if (
+        initialExpectedProfile !== undefined &&
+        refreshed.expectedProfile !== undefined &&
+        refreshed.expectedProfile !== initialExpectedProfile
+      ) {
+        throw new ContractError(
+          ERROR_CODES.INSTANCE_MISMATCH,
+          `重连目标 profile 通道不匹配：期望 ${initialExpectedProfile}，重连返回 ${refreshed.expectedProfile}。`,
+          {
+            retryable: false,
+            details: {
+              expectedProfile: initialExpectedProfile,
+              actualProfile: refreshed.expectedProfile,
+            },
+          },
+        );
+      }
+
+      const nextHost = refreshed.host ?? this.host;
+      const nextPort = refreshed.port;
+      const nextExpectedInstanceId = refreshed.expectedInstanceId ?? initialExpectedInstanceId;
+      const nextExpectedProfile = initialExpectedProfile ?? refreshed.expectedProfile;
+
+      this.host = nextHost;
+      this.port = nextPort;
+      if (refreshed.expectedInstanceId !== undefined) {
+        this.expectedInstanceId = refreshed.expectedInstanceId;
+      }
+      if (
+        this.expectedProfile === undefined &&
+        initialExpectedProfile === undefined &&
+        refreshed.expectedProfile !== undefined
+      ) {
+        this.expectedProfile = refreshed.expectedProfile;
+      }
+
+      return await this.#requestOnce<T>(options, {
+        host: nextHost,
+        port: nextPort,
+        expectedInstanceId: nextExpectedInstanceId,
+        expectedProfile: nextExpectedProfile,
+      });
+    }
+  }
+
+  #requestOnce<T>(
+    options: IpcRequestOptions,
+    target: {
+      readonly host: string;
+      readonly port: number;
+      readonly expectedInstanceId?: string;
+      readonly expectedProfile?: PluginProfile;
+    },
+  ): Promise<IpcResponse<T>> {
     const method = options.method ?? 'GET';
-    const expectedInstanceId = options.expectedInstanceId ?? this.expectedInstanceId;
-    const expectedProfile = options.expectedProfile ?? this.expectedProfile;
+    const { expectedInstanceId, expectedProfile } = target;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     const serializedBody = options.body !== undefined ? JSON.stringify(options.body) : undefined;
     const headers: Record<string, string> = {
@@ -187,7 +331,7 @@ export class IpcClient {
       headers['content-length'] = String(Buffer.byteLength(serializedBody, 'utf8'));
     }
 
-    return await new Promise<IpcResponse<T>>((resolve, reject) => {
+    return new Promise<IpcResponse<T>>((resolve, reject) => {
       let settled = false;
       let requestDispatched = false;
       let boundSocket: Socket | null = null;
@@ -218,8 +362,8 @@ export class IpcClient {
 
       const req = http.request(
         {
-          host: this.host,
-          port: this.port,
+          host: target.host,
+          port: target.port,
           path: options.path,
           method,
           headers,
@@ -237,6 +381,7 @@ export class IpcClient {
                 new ContractError(
                   ERROR_CODES.SIDECAR_PROTOCOL,
                   `Sidecar 响应超过最大字节限制（${this.maxResponseBytes}）。`,
+                  { details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition } },
                 ),
               );
               return;
@@ -254,25 +399,82 @@ export class IpcClient {
               fail(
                 new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应非合法 JSON。', {
                   cause,
+                  retryable: false,
+                  details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
                 }),
               );
               return;
             }
 
+            let obj: Record<string, unknown>;
+            try {
+              // 任何响应（含 503/409）先核验非数组对象、ipcMajor === 4 与合法非空 instanceId
+              obj = assertBaseProtocolEnvelope(parsed);
+            } catch (err) {
+              fail(
+                err instanceof ContractError
+                  ? err
+                  : new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应协议校验失败。', {
+                      cause: err,
+                      retryable: false,
+                      details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+                    }),
+              );
+              return;
+            }
+
             const statusCode = res.statusCode ?? 0;
-            if (statusCode === 409) {
-              const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
-              const errObj =
-                obj['error'] && typeof obj['error'] === 'object'
-                  ? (obj['error'] as Record<string, unknown>)
-                  : {};
-              if (errObj['code'] === ERROR_CODES.INSTANCE_MISMATCH) {
+            const errObj =
+              obj['error'] && typeof obj['error'] === 'object' && !Array.isArray(obj['error'])
+                ? (obj['error'] as Record<string, unknown>)
+                : null;
+
+            // 503 + 合法 body SIDECAR_OFFLINE：仅同 profile 通道（或未限定 profile）允许归类 not_delivered_offline
+            if (statusCode === 503 && errObj && errObj['code'] === ERROR_CODES.SIDECAR_OFFLINE) {
+              if (expectedProfile === undefined || obj['profile'] === expectedProfile) {
+                fail(
+                  new ContractError(
+                    ERROR_CODES.SIDECAR_OFFLINE,
+                    String(errObj['message'] ?? 'Sidecar 正在排空或已离线，请求未被受理。'),
+                    {
+                      retryable: true,
+                      details: {
+                        deliveryDisposition: 'not_delivered_offline' satisfies IpcDeliveryDisposition,
+                        statusCode,
+                      },
+                    },
+                  ),
+                );
+                return;
+              }
+            }
+
+            // 409 + 明确实例/profile 失配证据：明确未投递（not_delivered_stale），允许至多重连一次；
+            // 若调用方限定 expectedProfile 而响应缺失合法 profile，不得视作有效 stale 重连；
+            // 业务 409（无失配证据）严禁自动重投，正常校验协议后返回给调用方。
+            if (statusCode === 409 && (expectedProfile === undefined || isPluginProfile(obj['profile']))) {
+              const hasExplicitMismatchCode = errObj?.['code'] === ERROR_CODES.INSTANCE_MISMATCH;
+              const hasInstanceMismatchEvidence =
+                expectedInstanceId !== undefined && obj['instanceId'] !== expectedInstanceId;
+              const hasProfileMismatchEvidence =
+                expectedProfile !== undefined &&
+                typeof obj['profile'] === 'string' &&
+                obj['profile'] !== expectedProfile;
+
+              if (
+                hasExplicitMismatchCode ||
+                hasInstanceMismatchEvidence ||
+                hasProfileMismatchEvidence
+              ) {
                 fail(
                   new ContractError(
                     ERROR_CODES.INSTANCE_MISMATCH,
-                    String(errObj['message'] ?? 'Sidecar 拒绝了不匹配的实例或 profile。'),
+                    String(errObj?.['message'] ?? 'Sidecar 拒绝了不匹配的实例或 profile。'),
                     {
+                      retryable: true,
                       details: {
+                        deliveryDisposition: 'not_delivered_stale' satisfies IpcDeliveryDisposition,
+                        statusCode,
                         expectedInstanceId,
                         actualInstanceId: obj['instanceId'],
                         expectedProfile,
@@ -286,13 +488,14 @@ export class IpcClient {
             }
 
             try {
-              assertProtocolAndIdentity(parsed, expectedInstanceId, expectedProfile);
+              assertProtocolAndIdentity(obj, expectedInstanceId, expectedProfile);
             } catch (err) {
               fail(
                 err instanceof ContractError
                   ? err
                   : new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 响应协议校验失败。', {
                       cause: err,
+                      retryable: false,
                     }),
               );
               return;
@@ -307,7 +510,11 @@ export class IpcClient {
                 new ContractError(
                   ERROR_CODES.WRITE_UNCERTAIN,
                   '写请求发出后响应流中断，状态待核实，严禁自动重投；请改用只读查询确认。',
-                  { cause, retryable: false },
+                  {
+                    cause,
+                    retryable: false,
+                    details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+                  },
                 ),
               );
               return;
@@ -344,7 +551,10 @@ export class IpcClient {
             new ContractError(
               ERROR_CODES.WRITE_UNCERTAIN,
               '写请求发出后超时，状态待核实，严禁自动重投；请改用只读查询确认。',
-              { retryable: false },
+              {
+                retryable: false,
+                details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+              },
             ),
           );
           return;
@@ -358,12 +568,17 @@ export class IpcClient {
 
       req.on('error', (cause: NodeJS.ErrnoException) => {
         const undeliveredCodes = new Set(['ECONNREFUSED', 'ENOENT', 'EHOSTUNREACH']);
-        if (options.isWrite && requestDispatched && !undeliveredCodes.has(cause.code ?? '')) {
+        const clearlyUndelivered = !requestDispatched || undeliveredCodes.has(cause.code ?? '');
+        if (options.isWrite && !clearlyUndelivered) {
           fail(
             new ContractError(
               ERROR_CODES.WRITE_UNCERTAIN,
               '写请求发出后连接中断，状态待核实，严禁自动重投；请改用只读查询确认。',
-              { cause, retryable: false },
+              {
+                cause,
+                retryable: false,
+                details: { deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition },
+              },
             ),
           );
           return;
@@ -372,7 +587,12 @@ export class IpcClient {
           new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, `无法连接 Sidecar：${cause.message}`, {
             cause,
             retryable: true,
-            details: { undelivered: !requestDispatched || undeliveredCodes.has(cause.code ?? '') },
+            details: {
+              undelivered: clearlyUndelivered,
+              ...(clearlyUndelivered
+                ? { deliveryDisposition: 'not_delivered_offline' satisfies IpcDeliveryDisposition }
+                : {}),
+            },
           }),
         );
       });

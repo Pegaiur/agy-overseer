@@ -36,6 +36,7 @@ export interface RuntimeLayout {
   readonly lockPath: string;
   readonly workersConfigPath: string;
   readonly worktreesDir: string;
+  readonly signalsDir: string;
   readonly mcpEntryPath: string;
   readonly sidecarEntryPath: string;
   readonly boardHtmlPath: string;
@@ -203,6 +204,7 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
     lockPath: path.join(pluginDataDir, 'sidecar.lock'),
     workersConfigPath: path.join(pluginDataDir, 'workers.json'),
     worktreesDir: path.join(tempDir, identity.worktreeDirName),
+    signalsDir: path.join(tempDir, `${identity.pluginName}-signals`),
     mcpEntryPath,
     sidecarEntryPath,
     boardHtmlPath: path.join(rootDir, 'dist', 'board.html'),

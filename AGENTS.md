@@ -29,6 +29,7 @@
 | Spec | 覆盖范围 | 何时必读 |
 | :--- | :--- | :--- |
 | [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
+| [kernel-store.md](docs/specs/kernel-store.md) | 协议核心、`overseer-v4.sqlite` 4 表 `STRICT` Schema、单事务写路径、`unknown`/`release`、`recover()`、8s 停稳与环境清洗 | 修改错误码/意图/结算决策、SQLite Schema/事务/锁、崩溃恢复、进程树停稳或 `.done` 信号前必读 |
 
 ## 轻量文档准入（Tier 0 / 1 / 2）
 

@@ -108,6 +108,7 @@ flowchart LR
 | `lockPath` | `<pluginDataDir>/sidecar.lock` | `<pluginDataDir>/sidecar.lock` | 内核互斥端点赢家原子落盘元数据，零竞态删锁 |
 | `workersConfigPath` | `<pluginDataDir>/workers.json` | `<pluginDataDir>/workers.json` | Sidecar 只读热加载 |
 | `worktreesDir` | `<temp>/<worktreeDirName>` | `<temp>/<worktreeDirName>` | `next` 为 `agy-overseer-next-worktrees` |
+| `signalsDir` | `<temp>/<pluginName>-signals` | `<temp>/<pluginName>-signals` | `.done` 完成信号隔离目录，`next` 为 `agy-overseer-next-signals` |
 | `mcpEntryPath` | `<root>/packages/mcp/src/bin.ts` | `<root>/runtime/run-mcp.mjs` | 静态包经 `__OVSR_BUILD_MODE__ = "bundle"` 强制 `bundle` |
 | `sidecarEntryPath` | `<root>/packages/sidecar/src/bin.ts` | `<root>/runtime/run-sidecar.mjs` | 源码共存目录亦严禁误降级为 `dev` |
 | `boardHtmlPath` | `<root>/dist/board.html` | `<root>/dist/board.html` | 单文件内联只读看板 |

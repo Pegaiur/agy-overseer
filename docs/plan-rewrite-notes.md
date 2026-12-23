@@ -10,12 +10,23 @@
 - **Wave 0 · `packages/ui/tsconfig.json` 保持 `NodeNext`**：实测导入 `@modelcontextprotocol/ext-apps/app-with-deps` 与 `zod` 在原生 `NodeNext` + `skipLibCheck: true` 下完全通过，保留更严格的 `NodeNext`。
 - **Wave 0 · 静态打包产物目录 `.gitignore`**：将仓根 `runtime/` 加入 `.gitignore`（与既有 `dist/` 一致），避免本地 `pnpm build` 生成物污染工作树；系统测试通过 `--out-dir=<temp>` 在仓外零 `node_modules` 临时目录实测。
 - **Wave 0 · Gate 0 终审收口（非字面量模块加载拦截与 `@ovsr/store` `node:*` 口径澄清）**：采纳 `w0_reviewer_gpt` 对非字面量 `import(expr)` / `require(expr)` / `createRequire` / `getBuiltinModule` 的拦截建议，在 `scripts/build.ts` 与 `tests/architecture/layers.test.ts` 双端补齐拦截与负向自检；针对 `@ovsr/store` 使用 `node:fs`/`node:path` 的意见，核实 `@ovsr/store` 属 5 个 Node 包之一且 Wave 1+ 需使用 `node:fs`/`node:path`/`node:crypto`，核心红线为 `node:sqlite` 仅允许动态加载，故在 `runtime-packaging.md` 与 `plan-rewrite.md` 澄清口径、不做过度封装。
+- **Wave 1 · Batch W1A 落盘拆分与契约细节**：在 `@ovsr/protocol` 补齐 11 公开错误码映射与封闭 13 字段 `buildMcpErrorResultBranch`、`canonicalIntent`、`normalizeSingleDispatch`、`decideSingleSettlement`、`legacy-compat.ts`（73 行，严格 `<= 80` 行）与纯 `type` Port；在 `@ovsr/platform` 落地 `workspace.ts`、`env.ts`、`process-tree.ts`、`signals.ts`（由 `RuntimeLayout.signalsDir` 隔离派生）与 `IpcClient` 明确未投递单次重连；在 `@ovsr/store` 按职责拆分 `schema.ts`、`db-types.ts`、`writes-start-run.ts`、`writes-settle.ts`、`writes-control.ts`、`queries.ts`，严格保持动态 `await import('node:sqlite')` 与单文件 `<= 620` 行（远低于 `800` 行硬上限）。
+- **Wave 1 · Batch W1A 盲审定向修复（8 项 P1 + 3 项收口）**：
+  1. `process-tree.ts` 阶段 1 将 `sendProtocolCancel()` 与剩余优雅预算及退出事件做 `Promise.race`，超时/提前退出置 `protocolStop = false` 并提前吞掉滞后 rejection 防 `UnhandledPromiseRejection`；
+  2. `process-tree.ts` 在各阶段判定及强杀前同步核验 `child.exitCode !== null || child.signalCode !== null` 刷新退出状态，根治退出监听顺序导致对已退出 PID 追杀；
+  3. `ipc.ts` 任何响应（含 503/409）先核验非数组对象、`ipcMajor === 4`、合法非空 `instanceId` 与合法 `profile`，跨 profile 的 503 不得归类同通道 `offline`；
+  4. `ipc.ts` 重连继承首次请求级 `expectedInstanceId` / `expectedProfile` 约束（仅允许显式刷新 `instanceId`，严禁丢失或跨 profile 切换）；
+  5. `schema.ts` 将空库检查与建表包入同一 `BEGIN IMMEDIATE` 事务，并对已有库使用 `PRAGMA table_list` 核验 4 表 `strict = 1`；
+  6. `domain.ts` / `settlement.ts` / `writes-settle.ts` 收紧 `ExitFact` 仅投影白名单结构化枚举（`EXIT_FACT_ACTIONS` / `EXIT_FACT_OUTCOMES`），凡 `invalid_action` 或未验证动作彻底剥离原始 `action`/`outcome`；
+  7. `writes-settle.ts` 读取 `runs.send_state`，仅 `send_state === 'none'` 允许认定 `cancelled_before_send`，已发出/已绑定按普通 `cancelled` 或强降 `unknown` 落 `waiting` 且不自动退款/关案；
+  8. `settlement.ts` 将 `runStatus === 'unknown'` 判定置于 `stoppedDuringSettlement === true` 之前，确保 `unknown` 恒落 `waiting / fault / run_unknown` 并保留 `stoppedDuringSettlement: true` 与 `unresolvedRunIds`；
+  9. 收口 `writes-start-run.ts` 空串/纯空白 `sessionKey`/`memoryKey` 归一化为 `null`、`writes-control.ts#finalizeStopControlTx` 核验 `action === 'stop'` 且非 `pending` 幂等返回不覆写，以及 `runtime-packaging.md` `RuntimeLayout` 补列 `signalsDir`。
 
 ## 债务记录（文件#符号 + 偿还条件）
 
 - `scripts/build.ts#buildAll`：本机实测运行环境为 **Node.js `v22.22.3`**（pnpm `11.28.5`，Windows）；静态产物使用 `esbuild` `target: 'node22'`、`format: 'esm'`、外部仅 `node:*`（`run-mcp.mjs` `32.1 KiB` / `32,901 B`、`run-sidecar.mjs` `32.0 KiB` / `32,802 B`、`dist/board.html` `429.3 KiB` / `439,631 B`），按语法与 API 兼容终端用户基线 Node `>=22.13.0`（无依赖 `22.14+` 专有运行期 API），但尚未在 `22.13.x` 实机验证。**偿还条件**：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 冒烟测试后清偿。
 - `packages/mcp/src/entry.ts#createMcpServer`：Wave 0 仅实现真实 stdio `initialize` / `ping` / `tools/list` 及用于 Gate 0 懒启验真的最小 `tools/call`（`overseer_query` / `overseer_workers`）；其余工具业务逻辑与完整协议待 Wave 1–Wave 5 逐波接入。**偿还条件**：Wave 5 补齐 10 工具完整 MCP Server 后清偿。
-- `packages/store/src/index.ts#openStore`：Wave 0 仅验证动态 `await import('node:sqlite')` 与 `SELECT 1` 探活，尚未建 4 表 `STRICT` Schema。**偿还条件**：Wave 1 落地 4 表 `STRICT` Schema 与事务推进后清偿。
+- `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`：Wave 1 W1A 已落地 4 表 `STRICT` Schema（`user_version=5`）、10 索引、`single` 单事务结算推进、`recover()`、两事务 `stop` 与 `releaseRun`；多代理协作模板（`consult`/`review_loop`/`salon`）、`SAVEPOINT` 局部回滚与盲审可见性过滤待 Wave 3 补齐。**偿还条件**：Wave 3 补齐多代理协作事务推进与盲审过滤后清偿。
 
 ## 意外发现
 

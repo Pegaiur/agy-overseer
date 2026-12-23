@@ -5,6 +5,7 @@ export {
   createRuntimeLayout,
   parseProfileFlag,
   realpathSafe,
+  type RealpathResolver,
   type RuntimeLayout,
   type RuntimeLayoutOptions,
   type RuntimeMode,
@@ -16,6 +17,10 @@ export {
   PROFILE_HEADER,
   readRuntimeState,
   type IpcClientOptions,
+  type IpcDeliveryDisposition,
+  type IpcReconnectHandler,
+  type IpcReconnectReason,
+  type IpcReconnectTarget,
   type IpcRequestOptions,
   type IpcResponse,
   type SidecarHealthPayload,
@@ -30,3 +35,46 @@ export {
   type DoctorProbe,
   type DoctorReport,
 } from './doctor.ts';
+
+export {
+  foldPathKey,
+  isWithinRootWin,
+  normalizeWinPath,
+  probeWorkspace,
+  type GitExecResult,
+  type GitProbeExecutor,
+  type ProbeWorkspaceOptions,
+} from './workspace.ts';
+
+export {
+  WORKER_ROLE_ENV_KEY,
+  buildWorkerEnv,
+  hasWorkerRoleEnv,
+} from './env.ts';
+
+export {
+  computeProcessTreeBudget,
+  computeStopResidualRisk,
+  createProcessTreeController,
+  isStopEvidenceSettled,
+  type DestroyableStreamLike,
+  type PosixGroupKiller,
+  type ProcessLike,
+  type ProcessTreeBudget,
+  type ProcessTreeControllerOptions,
+  type TaskkillExecutor,
+  type TaskkillResult,
+} from './process-tree.ts';
+
+export {
+  DEFAULT_SIGNAL_MAX_AGE_MS,
+  DEFAULT_SIGNAL_MAX_FILES,
+  MAX_DONE_SIGNAL_BYTES,
+  assertValidSignalId,
+  createSignalsStore,
+  pruneDoneSignals,
+  readDoneSignal,
+  writeDoneSignal,
+  type PruneDoneSignalsOptions,
+  type WriteDoneSignalOptions,
+} from './signals.ts';

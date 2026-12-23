@@ -1,0 +1,601 @@
+// packages/store/src/writes-start-run.ts — 单事务 startCase 与 Run 生命周期状态迁移
+
+import crypto from 'node:crypto';
+import {
+  ContractError,
+  ERROR_CODES,
+  isActiveRunStatus,
+  isLegacyCompatibleCanonicalIntent,
+  type CaseMemberSpec,
+  type RunAccess,
+  type SendState,
+  type StoreStartCasePortInput,
+  type StoreStartCasePortResult,
+  type WorkspaceKind,
+} from '@ovsr/protocol';
+import { foldPathKey, isWithinRootWin } from '@ovsr/platform';
+import {
+  mergePatchObject,
+  parseJsonObject,
+  requireNonEmptyString,
+  runImmediateTransaction,
+  type SqliteDatabaseLike,
+} from './db-types.ts';
+
+export interface StartCaseInput extends StoreStartCasePortInput {
+  readonly caseId?: string;
+  readonly runId?: string;
+  readonly workspaceKind?: WorkspaceKind;
+  readonly baseCommit?: string | null;
+  readonly member?: CaseMemberSpec;
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly now?: string;
+}
+
+interface ExistingControlPostRow {
+  readonly id: number;
+  readonly case_id: string;
+  readonly payload_json: string;
+  readonly receipt_json: string;
+}
+
+interface WorkspaceLockRow {
+  readonly id: string;
+  readonly checkout_key: string;
+  readonly checkout_root: string;
+  readonly owner_case_id: string | null;
+  readonly writer_run_id: string | null;
+  readonly lifecycle_json: string;
+}
+
+interface RunLifecycleRow {
+  readonly id: string;
+  readonly case_id: string;
+  readonly instance_id: string;
+  readonly status: string;
+  readonly send_state: SendState;
+  readonly started_at: string | null;
+  readonly binding_json: string;
+  readonly execution_json: string;
+  readonly session_key: string | null;
+  readonly memory_key: string | null;
+}
+
+function normalizeOptionalKey(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function checkKeyConflicts(
+  db: SqliteDatabaseLike,
+  sessionKey: string | null,
+  memoryKey: string | null,
+  excludeRunId?: string,
+): void {
+  if (sessionKey) {
+    const rows = db
+      .prepare(
+        `SELECT id FROM runs WHERE session_key = ? AND released_at IS NULL ${excludeRunId ? 'AND id != ?' : ''}`,
+      )
+      .all(...(excludeRunId ? [sessionKey, excludeRunId] : [sessionKey])) as Array<{ id: string }>;
+    if (rows.length > 0) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `session_key 已被未释放运行占用：${sessionKey}`,
+        {
+          reason: 'session_busy',
+          details: {
+            reason: 'session_busy',
+            sessionKey,
+            conflictingRunIds: rows.map((r) => r.id),
+          },
+        },
+      );
+    }
+  }
+  if (memoryKey) {
+    const rows = db
+      .prepare(
+        `SELECT id FROM runs WHERE memory_key = ? AND released_at IS NULL ${excludeRunId ? 'AND id != ?' : ''}`,
+      )
+      .all(...(excludeRunId ? [memoryKey, excludeRunId] : [memoryKey])) as Array<{ id: string }>;
+    if (rows.length > 0) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `memory_key 已被未释放运行占用：${memoryKey}`,
+        {
+          reason: 'memory_busy',
+          details: {
+            reason: 'memory_busy',
+            memoryKey,
+            conflictingRunIds: rows.map((r) => r.id),
+          },
+        },
+      );
+    }
+  }
+}
+
+function hasPathOverlap(
+  candRoot: string,
+  candAnchor: string | undefined,
+  heldRow: WorkspaceLockRow,
+): boolean {
+  const heldLifecycle = parseJsonObject(heldRow.lifecycle_json);
+  const heldAnchor =
+    typeof heldLifecycle['gitProbeAnchor'] === 'string'
+      ? heldLifecycle['gitProbeAnchor']
+      : undefined;
+
+  const candPaths = [candRoot, ...(candAnchor ? [candAnchor] : [])];
+  const heldPaths = [heldRow.checkout_root, ...(heldAnchor ? [heldAnchor] : [])];
+
+  for (const a of candPaths) {
+    for (const b of heldPaths) {
+      if (isWithinRootWin(a, b) || isWithinRootWin(b, a)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function ensureWorkspaceRow(
+  db: SqliteDatabaseLike,
+  input: StartCaseInput,
+  now: string,
+): WorkspaceLockRow {
+  const existing = db
+    .prepare(
+      `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
+       FROM workspaces WHERE checkout_key = ?`,
+    )
+    .get(input.workspace.checkoutKey) as WorkspaceLockRow | undefined;
+
+  if (existing) {
+    if (input.workspace.gitProbeAnchor) {
+      const currentLifecycle = parseJsonObject(existing.lifecycle_json);
+      if (currentLifecycle['gitProbeAnchor'] !== input.workspace.gitProbeAnchor) {
+        const mergedLifecycle = {
+          ...currentLifecycle,
+          gitState: input.workspace.gitState,
+          gitProbeAnchor: input.workspace.gitProbeAnchor,
+        };
+        const mergedStr = JSON.stringify(mergedLifecycle);
+        db.prepare(`UPDATE workspaces SET lifecycle_json = ?, updated_at = ? WHERE id = ?`).run(
+          mergedStr,
+          now,
+          existing.id,
+        );
+        return { ...existing, lifecycle_json: mergedStr };
+      }
+    }
+    return existing;
+  }
+
+  const wsId = `ws-${crypto.randomUUID()}`;
+  const kind: WorkspaceKind = input.workspaceKind ?? 'direct';
+  const lifecycle = {
+    gitState: input.workspace.gitState,
+    ...(input.workspace.gitProbeAnchor ? { gitProbeAnchor: input.workspace.gitProbeAnchor } : {}),
+  };
+
+  db.prepare(
+    `INSERT INTO workspaces (
+       id, checkout_key, checkout_root, repo_key, kind, base_commit,
+       owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
+  ).run(
+    wsId,
+    input.workspace.checkoutKey,
+    input.workspace.checkoutRoot,
+    input.workspace.repoKey,
+    kind,
+    input.baseCommit ?? null,
+    JSON.stringify(lifecycle),
+    now,
+    now,
+  );
+
+  return {
+    id: wsId,
+    checkout_key: input.workspace.checkoutKey,
+    checkout_root: input.workspace.checkoutRoot,
+    owner_case_id: null,
+    writer_run_id: null,
+    lifecycle_json: JSON.stringify(lifecycle),
+  };
+}
+
+/**
+ * 单事务 BEGIN IMMEDIATE 启动 single Case：
+ * - 事务内再核 request_id 幂等（canonicalIntent + 折叠 frozenCwd）；
+ * - 最小写入 1 Case + 1 control(start) + 1 Run（按需登记 workspaces）；
+ * - 写锁精确 WHERE 原子加锁 + 重叠检出（含 gitState=unknown 祖先重叠）冲突检测报 BUSY/workspace_busy；
+ * - 检测 session_key / memory_key 互斥报 BUSY；扣减 remaining_runs。
+ */
+export function startCaseTx(
+  db: SqliteDatabaseLike,
+  input: StartCaseInput,
+): StoreStartCasePortResult {
+  const requestId = requireNonEmptyString(input.requestId, 'requestId');
+  const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
+  const projectId = requireNonEmptyString(input.projectId, 'projectId');
+  const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
+  const foldedCwd = foldPathKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const now = input.now ?? new Date().toISOString();
+
+  return runImmediateTransaction(db, () => {
+    // 1. 事务内幂等校验（canonicalIntent + 折叠 frozenCwd，兼容旧无 ephemeralTriState 帖）
+    const existingPost = db
+      .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
+      .get(requestId) as ExistingControlPostRow | undefined;
+
+    if (existingPost) {
+      const storedPayload = parseJsonObject(existingPost.payload_json);
+      const storedIntent =
+        typeof storedPayload['canonicalIntent'] === 'string'
+          ? storedPayload['canonicalIntent']
+          : '';
+      const storedCwd =
+        typeof storedPayload['frozenCwd'] === 'string'
+          ? foldPathKey(storedPayload['frozenCwd'])
+          : '';
+
+      const intentMatches = isLegacyCompatibleCanonicalIntent(
+        storedIntent,
+        input.canonicalIntent,
+      );
+      if (intentMatches && storedCwd === foldedCwd && storedPayload['action'] === 'start') {
+        const receipt = parseJsonObject(existingPost.receipt_json);
+        return {
+          accepted: true,
+          requestId,
+          caseId: String(receipt['caseId'] ?? existingPost.case_id),
+          runId: String(receipt['runId'] ?? ''),
+          segment: Number(receipt['segment'] ?? 1),
+          revision: Number(receipt['revision'] ?? 1),
+          waitId: String(receipt['waitId'] ?? `${existingPost.case_id}.s1`),
+          replayed: true,
+        };
+      }
+
+      throw new ContractError(
+        ERROR_CODES.REQUEST_CONFLICT,
+        `request_id=${requestId} 已存在但意图或工作目录不一致。`,
+        {
+          reason: 'idempotency_mismatch',
+          details: { requestId, existingCaseId: existingPost.case_id },
+        },
+      );
+    }
+
+    const maxRuns = input.maxRuns ?? 1;
+    if (!Number.isInteger(maxRuns) || maxRuns < 1) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为正整数。');
+    }
+
+    // 2. session_key / memory_key 归一化（空串/纯空白转 null）与互斥检测
+    const sessionKey = normalizeOptionalKey(input.sessionKey);
+    const memoryKey = normalizeOptionalKey(input.memoryKey);
+    checkKeyConflicts(db, sessionKey, memoryKey);
+
+    const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
+    const runId = input.runId ?? `run-${crypto.randomUUID()}`;
+    const access: RunAccess = input.access;
+
+    // 3. 登记/核验 workspace 与写锁冲突（含 gitState=unknown 祖先重叠检测，严禁静默建树）
+    const workspaceRow = ensureWorkspaceRow(db, input, now);
+    if (access === 'write') {
+      const heldRows = db
+        .prepare(
+          `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
+           FROM workspaces
+           WHERE writer_run_id IS NOT NULL OR (owner_case_id IS NOT NULL AND owner_case_id != ?)`,
+        )
+        .all(caseId) as WorkspaceLockRow[];
+
+      const conflictingRunIds: string[] = [];
+      const conflictingCaseIds: string[] = [];
+      for (const held of heldRows) {
+        const sameKey = held.checkout_key === input.workspace.checkoutKey;
+        const overlap =
+          sameKey ||
+          hasPathOverlap(
+            input.workspace.checkoutRoot,
+            input.workspace.gitProbeAnchor,
+            held,
+          );
+        if (overlap) {
+          if (held.writer_run_id) {
+            conflictingRunIds.push(held.writer_run_id);
+          } else if (held.owner_case_id) {
+            conflictingCaseIds.push(held.owner_case_id);
+          }
+        }
+      }
+
+      if (conflictingRunIds.length > 0 || conflictingCaseIds.length > 0) {
+        throw new ContractError(
+          ERROR_CODES.BUSY,
+          `工作区写锁冲突（${input.workspace.checkoutRoot}），严禁静默建树。`,
+          {
+            reason: 'workspace_busy',
+            details: {
+              reason: 'workspace_busy',
+              checkoutRoot: input.workspace.checkoutRoot,
+              conflictingRunIds,
+              ...(conflictingCaseIds.length > 0 ? { conflictingCaseIds } : {}),
+            },
+          },
+        );
+      }
+    }
+
+    // 4. 最小写入 1 Case + 1 control(start) + 1 Run
+    const member: CaseMemberSpec = input.member ?? {
+      id: 'm1',
+      role: 'worker',
+      adapter: input.adapter,
+      purpose: input.purpose,
+      access,
+      inlinePeer: false,
+    };
+
+    const config = {
+      maxRuns,
+      maxReworks: 0,
+      pendingWakes: [],
+    };
+
+    const remainingRuns = Math.max(0, maxRuns - 1);
+
+    db.prepare(
+      `INSERT INTO cases (
+         id, template, project_id, project_root, title, brief,
+         actor_subject, conversation_id, config_json, members_json,
+         state, reason, revision, segment, remaining_runs,
+         return_holds_json, current_v, current_q, created_at, updated_at, closed_at
+       ) VALUES (?, 'single', ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 1, 1, ?, '[]', 0, 0, ?, ?, NULL)`,
+    ).run(
+      caseId,
+      projectId,
+      projectRoot,
+      input.title,
+      input.brief,
+      input.actorSubject ?? null,
+      input.conversationId ?? null,
+      JSON.stringify(config),
+      JSON.stringify([member]),
+      remainingRuns,
+      now,
+      now,
+    );
+
+    const waitId = `${caseId}.s1`;
+    const receipt = {
+      accepted: true as const,
+      requestId,
+      caseId,
+      runId,
+      segment: 1,
+      revision: 1,
+      waitId,
+    };
+
+    const controlPayload = {
+      action: 'start',
+      template: 'single',
+      canonicalIntent: input.canonicalIntent,
+      frozenCwd: foldedCwd,
+    };
+
+    const postInsert = db
+      .prepare(
+        `INSERT INTO posts (
+           case_id, segment, kind, from_member, to_members_json,
+           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+         ) VALUES (?, 1, 'control', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      )
+      .run(caseId, requestId, JSON.stringify(controlPayload), JSON.stringify(receipt), now);
+
+    const triggerPostId = Number(postInsert.lastInsertRowid);
+
+    db.prepare(
+      `INSERT INTO runs (
+         id, case_id, segment, trigger_post_id, member_id, workspace_id,
+         adapter, purpose, access, instance_id,
+         input_json, execution_json, binding_json,
+         session_key, memory_key, turn_id,
+         status, reason, send_state, activity_text, result_json,
+         created_at, started_at, updated_at, ended_at, released_at
+       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
+    ).run(
+      runId,
+      caseId,
+      triggerPostId,
+      member.id,
+      workspaceRow.id,
+      input.adapter,
+      input.purpose,
+      access,
+      instanceId,
+      JSON.stringify(input.inputPayload ?? { brief: input.brief }),
+      sessionKey,
+      memoryKey,
+      now,
+      now,
+    );
+
+    // 5. 写锁精确原子更新校验
+    if (access === 'write') {
+      const lockRes = db
+        .prepare(
+          `UPDATE workspaces
+           SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
+           WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
+        )
+        .run(runId, caseId, now, workspaceRow.id, caseId);
+
+      if (Number(lockRes.changes) !== 1) {
+        throw new ContractError(
+          ERROR_CODES.BUSY,
+          `工作区写锁竞争失败（${input.workspace.checkoutRoot}）。`,
+          {
+            reason: 'workspace_busy',
+            details: { reason: 'workspace_busy', checkoutRoot: input.workspace.checkoutRoot },
+          },
+        );
+      }
+    }
+
+    return {
+      ...receipt,
+      replayed: false,
+    };
+  });
+}
+
+function loadActiveOwnedRun(
+  db: SqliteDatabaseLike,
+  runId: string,
+  instanceId: string,
+): RunLifecycleRow {
+  const row = db
+    .prepare(
+      `SELECT id, case_id, instance_id, status, send_state, started_at,
+              binding_json, execution_json, session_key, memory_key
+       FROM runs WHERE id = ?`,
+    )
+    .get(runId) as RunLifecycleRow | undefined;
+
+  if (!row) {
+    throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`);
+  }
+  if (row.instance_id !== instanceId) {
+    throw new ContractError(
+      ERROR_CODES.STALE_CONTROL,
+      `运行 ${runId} 归属实例 ${row.instance_id}，拒绝旧/异实例 ${instanceId} 回调。`,
+      { reason: 'stale_instance', details: { runId, expectedInstanceId: row.instance_id, instanceId } },
+    );
+  }
+  if (!isActiveRunStatus(row.status)) {
+    throw new ContractError(
+      ERROR_CODES.STALE_CONTROL,
+      `运行 ${runId} 已处于终态 ${row.status}，拒绝普通生命周期迁移。`,
+      { reason: 'run_already_terminal', details: { runId, status: row.status } },
+    );
+  }
+  return row;
+}
+
+export function reserveKeysTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly sessionKey?: string;
+    readonly memoryKey?: string;
+    readonly now?: string;
+  },
+): void {
+  const now = input.now ?? new Date().toISOString();
+  runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    const sessionKey = normalizeOptionalKey(input.sessionKey);
+    const memoryKey = normalizeOptionalKey(input.memoryKey);
+    checkKeyConflicts(db, sessionKey, memoryKey, row.id);
+    db.prepare(
+      `UPDATE runs
+       SET session_key = COALESCE(?, session_key),
+           memory_key = COALESCE(?, memory_key),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(sessionKey, memoryKey, now, row.id);
+  });
+}
+
+export function markBeforeSendTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
+    readonly now?: string;
+  },
+): { readonly sendState: SendState } {
+  const now = input.now ?? new Date().toISOString();
+  return runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    const mergedBinding = mergePatchObject(parseJsonObject(row.binding_json), input.binding);
+    const hasBinding =
+      Object.values(mergedBinding).some((v) => v !== null && v !== undefined && v !== '') ||
+      Boolean(input.turnId);
+    const nextSendState: SendState =
+      row.send_state === 'bound' || hasBinding ? 'bound' : 'sending';
+
+    db.prepare(
+      `UPDATE runs
+       SET send_state = ?,
+           binding_json = ?,
+           turn_id = COALESCE(?, turn_id),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextSendState, JSON.stringify(mergedBinding), input.turnId ?? null, now, row.id);
+
+    return { sendState: nextSendState };
+  });
+}
+
+export function markStartedTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string;
+    readonly execution?: Readonly<Record<string, unknown>>;
+    readonly now?: string;
+  },
+): void {
+  const now = input.now ?? new Date().toISOString();
+  runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    const nextStatus = row.status === 'stopping' ? 'stopping' : 'running';
+    const nextStartedAt = row.started_at ?? now;
+    const mergedExec = mergePatchObject(parseJsonObject(row.execution_json), input.execution);
+
+    db.prepare(
+      `UPDATE runs
+       SET status = ?,
+           started_at = ?,
+           activity_text = COALESCE(?, activity_text),
+           execution_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextStatus, nextStartedAt, input.activityText ?? null, JSON.stringify(mergedExec), now, row.id);
+  });
+}
+
+export function markStoppingTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly reason?: string;
+    readonly now?: string;
+  },
+): void {
+  const now = input.now ?? new Date().toISOString();
+  runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    db.prepare(
+      `UPDATE runs
+       SET status = 'stopping',
+           reason = COALESCE(?, reason),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(input.reason ?? null, now, row.id);
+  });
+}

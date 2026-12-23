@@ -1,36 +1,149 @@
-// packages/store/src/index.ts — @ovsr/store 账本层骨架（严格动态 await import('node:sqlite')，禁静态导入）
+// packages/store/src/index.ts — @ovsr/store 账本层主入口（严格仅动态 await import('node:sqlite')）
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import {
+  ContractError,
+  ERROR_CODES,
+  type SendState,
+  type StorePort,
+  type StoreRecoverPortResult,
+  type StoreSettlementPortResult,
+  type StoreStartCasePortResult,
+} from '@ovsr/protocol';
 import { realpathSafe } from '@ovsr/platform';
+import type { NodeSqliteModuleLike } from './db-types.ts';
+import {
+  EXPECTED_INDEXES,
+  EXPECTED_TABLES,
+  STORE_SCHEMA_VERSION,
+  initializeAndVerifySchema,
+} from './schema.ts';
+import {
+  markBeforeSendTx,
+  markStartedTx,
+  markStoppingTx,
+  reserveKeysTx,
+  startCaseTx,
+  type StartCaseInput,
+} from './writes-start-run.ts';
+import {
+  clearPendingWakesTx,
+  commitRunSettlementAndAdvanceTx,
+  recoverTx,
+  type CommitSettlementInput,
+} from './writes-settle.ts';
+import {
+  finalizeStopControlTx,
+  releaseRunTx,
+  reserveStopControlTx,
+  type FinalizeStopInput,
+  type ReleaseRunInput,
+  type ReleaseRunResult,
+  type ReserveStopInput,
+  type ReserveStopResult,
+} from './writes-control.ts';
+import {
+  listCasesRead,
+  listProjectsRead,
+  listRunsRead,
+  queryCaseDetailRead,
+  queryCaseStatusRead,
+  queryRequestRead,
+  queryRunDetailRead,
+  queryRunStatusRead,
+  type CaseDetailView,
+  type CaseStatusView,
+  type KeysetPage,
+  type ListCasesOptions,
+  type ListRunsOptions,
+  type PostView,
+  type ProjectSummaryView,
+  type RequestQueryView,
+  type RunDetailView,
+  type RunStatusView,
+  type WorkspaceView,
+} from './queries.ts';
 
-export const STORE_SCHEMA_VERSION = 5 as const;
+export { EXPECTED_INDEXES, EXPECTED_TABLES, STORE_SCHEMA_VERSION };
 
-interface SqliteStatementLike {
-  get(...params: unknown[]): unknown;
-}
+export type {
+  CaseDetailView,
+  CaseStatusView,
+  CommitSettlementInput,
+  FinalizeStopInput,
+  KeysetPage,
+  ListCasesOptions,
+  ListRunsOptions,
+  PostView,
+  ProjectSummaryView,
+  ReleaseRunInput,
+  ReleaseRunResult,
+  RequestQueryView,
+  ReserveStopInput,
+  ReserveStopResult,
+  RunDetailView,
+  RunStatusView,
+  StartCaseInput,
+  WorkspaceView,
+};
 
-interface SqliteDatabaseLike {
-  exec(sql: string): void;
-  prepare(sql: string): SqliteStatementLike;
-  close(): void;
-}
-
-interface NodeSqliteModuleLike {
-  DatabaseSync: new (location: string) => SqliteDatabaseLike;
-}
-
-export interface StoreHandle {
+export interface StoreHandle extends StorePort {
   readonly dbPath: string;
   readonly schemaVersion: number;
   ping(): number;
+  startCase(input: StartCaseInput): StoreStartCasePortResult;
+  reserveKeys(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly sessionKey?: string;
+    readonly memoryKey?: string;
+    readonly now?: string;
+  }): void;
+  markBeforeSend(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
+    readonly now?: string;
+  }): { readonly sendState: SendState };
+  markStarted(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string;
+    readonly execution?: Readonly<Record<string, unknown>>;
+    readonly now?: string;
+  }): void;
+  markStopping(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly reason?: string;
+    readonly now?: string;
+  }): void;
+  commitRunSettlementAndAdvance(input: CommitSettlementInput): StoreSettlementPortResult;
+  recover(input: { readonly instanceId: string; readonly now?: string }): StoreRecoverPortResult;
+  clearPendingWakes(input: {
+    readonly caseId: string;
+    readonly wakeKeys?: readonly string[];
+    readonly now?: string;
+  }): void;
+  reserveStopControl(input: ReserveStopInput): ReserveStopResult;
+  finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>>;
+  releaseRun(input: ReleaseRunInput): ReleaseRunResult;
+  queryRequest(requestId: string): RequestQueryView | null;
+  queryRunStatus(runId: string): RunStatusView | null;
+  queryCaseStatus(caseId: string): CaseStatusView | null;
+  queryRunDetail(runId: string): RunDetailView | null;
+  queryCaseDetail(caseId: string): CaseDetailView | null;
+  listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
+  listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
+  listProjects(): readonly ProjectSummaryView[];
   close(): void;
 }
 
 /**
- * 按需动态加载 node:sqlite 并打开账本数据库。
- * 严格禁止顶层静态 import 'node:sqlite'，防止非账本入口产生实验性模块加载副作用。
+ * 按需动态加载 node:sqlite 并打开/核验 overseer-v4.sqlite（user_version = 5）。
+ * 严格禁止顶层静态 import 或同步 require('node:sqlite')。
  */
 export async function openStore(dbPath: string): Promise<StoreHandle> {
   const normalizedPath = dbPath === ':memory:' ? ':memory:' : realpathSafe(dbPath);
@@ -50,8 +163,15 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
   }
 
   const db = new sqliteMod.DatabaseSync(normalizedPath);
-  if (normalizedPath !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+  try {
+    initializeAndVerifySchema(db);
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // 忽略关闭错误
+    }
+    throw err;
   }
 
   return {
@@ -60,6 +180,63 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     ping(): number {
       const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
       return row?.ok === 1 ? 1 : 0;
+    },
+    startCase(input: StartCaseInput): StoreStartCasePortResult {
+      return startCaseTx(db, input);
+    },
+    reserveKeys(input) {
+      reserveKeysTx(db, input);
+    },
+    markBeforeSend(input) {
+      return markBeforeSendTx(db, input);
+    },
+    markStarted(input) {
+      markStartedTx(db, input);
+    },
+    markStopping(input) {
+      markStoppingTx(db, input);
+    },
+    commitRunSettlementAndAdvance(input: CommitSettlementInput): StoreSettlementPortResult {
+      return commitRunSettlementAndAdvanceTx(db, input);
+    },
+    recover(input) {
+      return recoverTx(db, input);
+    },
+    clearPendingWakes(input) {
+      clearPendingWakesTx(db, input);
+    },
+    reserveStopControl(input: ReserveStopInput): ReserveStopResult {
+      return reserveStopControlTx(db, input);
+    },
+    finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>> {
+      return finalizeStopControlTx(db, input);
+    },
+    releaseRun(input: ReleaseRunInput): ReleaseRunResult {
+      return releaseRunTx(db, input);
+    },
+    queryRequest(requestId: string): RequestQueryView | null {
+      return queryRequestRead(db, requestId);
+    },
+    queryRunStatus(runId: string): RunStatusView | null {
+      return queryRunStatusRead(db, runId);
+    },
+    queryCaseStatus(caseId: string): CaseStatusView | null {
+      return queryCaseStatusRead(db, caseId);
+    },
+    queryRunDetail(runId: string): RunDetailView | null {
+      return queryRunDetailRead(db, runId);
+    },
+    queryCaseDetail(caseId: string): CaseDetailView | null {
+      return queryCaseDetailRead(db, caseId);
+    },
+    listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView> {
+      return listRunsRead(db, options);
+    },
+    listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView> {
+      return listCasesRead(db, options);
+    },
+    listProjects(): readonly ProjectSummaryView[] {
+      return listProjectsRead(db);
     },
     close(): void {
       db.close();
