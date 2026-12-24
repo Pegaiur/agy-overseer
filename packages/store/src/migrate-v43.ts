@@ -304,7 +304,7 @@ function mapLegacyPostKindAndPayload(
   if (legacyKind === 'ask' || legacyKind === 'handover') {
     const parsed = parseJsonObject(rawPayloadJson);
     const enriched =
-      parsed['kind'] === legacyKind ? parsed : { kind: legacyKind, ...parsed };
+      parsed['kind'] === legacyKind ? parsed : { ...parsed, kind: legacyKind };
     return { kind: 'question', payloadJson: JSON.stringify(enriched) };
   }
   if (legacyKind === 'control' || legacyKind === 'delivery' || legacyKind === 'reply') {

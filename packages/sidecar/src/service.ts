@@ -576,6 +576,7 @@ export class SidecarService {
       controlIntentMeta: {
         adapter: plan.adapter,
         explicitAdapter: asOptionalString(input['adapter']) ?? null,
+        explicitPurpose: asOptionalString(input['purpose']) ?? null,
         ...(plan.workerId ? { workerId: plan.workerId } : {}),
         ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
         members: [
@@ -583,6 +584,7 @@ export class SidecarService {
             id: 'm1',
             adapter: plan.adapter,
             explicitAdapter: asOptionalString(input['adapter']) ?? null,
+            explicitPurpose: asOptionalString(input['purpose']) ?? null,
             ...(plan.workerId ? { workerId: plan.workerId } : {}),
             ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
           },

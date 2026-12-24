@@ -148,6 +148,7 @@ const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
 const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   ...SUBMIT_WAIT_SHARED_PROPS,
   prompt: Object.freeze({ type: 'string', minLength: 1 }),
+  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
 });
 
 const DISPATCH_BRIEF_OR_PROMPT_ANY_OF = Object.freeze([

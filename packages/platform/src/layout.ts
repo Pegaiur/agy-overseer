@@ -57,8 +57,26 @@ export function decodeLocalPathOrFileUri(rawPath: string): string {
   if (!/^file:\/\//i.test(trimmed)) {
     return trimmed;
   }
+  let parsed: URL;
   try {
-    return fileURLToPath(trimmed);
+    parsed = new URL(trimmed);
+  } catch (cause) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `非法的本地 file:// 路径 URI：${trimmed}`,
+      { cause, reason: 'invalid_file_uri' },
+    );
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '' && host !== 'localhost') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `拒绝非本地 file:// URI 主机名（${parsed.hostname}）：${trimmed}`,
+      { reason: 'remote_file_uri_host' },
+    );
+  }
+  try {
+    return fileURLToPath(parsed);
   } catch (cause) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,

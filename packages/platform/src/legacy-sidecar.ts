@@ -40,28 +40,40 @@ export interface DrainLegacySidecarResult {
   readonly version?: string | null;
 }
 
-function readLegacyDescriptorSafe(pluginDataDir: string): {
-  readonly descriptorPath: string;
-  readonly descriptor: LegacySidecarDescriptor;
-} | null {
+type LegacyDescriptorReadResult =
+  | { readonly state: 'missing' }
+  | {
+      readonly state: 'ok';
+      readonly descriptorPath: string;
+      readonly descriptor: LegacySidecarDescriptor;
+    }
+  | { readonly state: 'corrupt'; readonly reason: string };
+
+function readLegacyDescriptorSafe(pluginDataDir: string): LegacyDescriptorReadResult {
   const descriptorPath = path.join(pluginDataDir, LEGACY_DESCRIPTOR_FILE);
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(descriptorPath);
-  } catch {
-    return null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      return { state: 'missing' };
+    }
+    return { state: 'corrupt', reason: 'descriptor_stat_failed' };
   }
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0 || stat.size > MAX_LEGACY_DESCRIPTOR_BYTES) {
-    return null;
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { state: 'corrupt', reason: 'descriptor_not_regular_file' };
+  }
+  if (stat.size <= 0 || stat.size > MAX_LEGACY_DESCRIPTOR_BYTES) {
+    return { state: 'corrupt', reason: 'descriptor_invalid_size' };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(descriptorPath, 'utf8'));
   } catch {
-    return null;
+    return { state: 'corrupt', reason: 'descriptor_invalid_json' };
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return null;
+    return { state: 'corrupt', reason: 'descriptor_invalid_shape' };
   }
   const obj = parsed as Record<string, unknown>;
   const port = obj['port'];
@@ -74,9 +86,10 @@ function readLegacyDescriptorSafe(pluginDataDir: string): {
     typeof instanceId !== 'string' ||
     instanceId.trim().length === 0
   ) {
-    return null;
+    return { state: 'corrupt', reason: 'descriptor_missing_fields' };
   }
   return {
+    state: 'ok',
     descriptorPath,
     descriptor: {
       port,
@@ -193,7 +206,8 @@ async function probeLegacyHealthState(
   options: { readonly timeoutMs?: number } = {},
 ): Promise<LegacyHealthCheckState> {
   const loaded = readLegacyDescriptorSafe(pluginDataDir);
-  if (!loaded) return { state: 'offline' };
+  if (loaded.state === 'missing') return { state: 'offline' };
+  if (loaded.state === 'corrupt') return { state: 'unhealthy', reason: loaded.reason };
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_LEGACY_PROBE_TIMEOUT_MS;
   const resp = await requestLegacyJson({

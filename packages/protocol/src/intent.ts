@@ -1,5 +1,6 @@
 // packages/protocol/src/intent.ts — 确定性 canonicalIntent 序列化与 single 派发归一化（零 node:*、零 DOM）
 
+import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseMemberSpec, RunAccess } from './domain.ts';
 import type { EphemeralTriState } from './ui.ts';
@@ -383,10 +384,30 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
       ? input.purpose.trim()
       : 'consult';
   const access: RunAccess = purpose === 'implement' ? 'write' : 'read';
-  const adapter =
-    typeof input.adapter === 'string' && input.adapter.trim().length > 0
-      ? input.adapter.trim()
-      : 'agy-acp';
+  const rawWorkerId = normalizeTrimmedOptional(input.workerId);
+  const rawProfile = normalizeTrimmedOptional(input.profile);
+  if (rawWorkerId && rawProfile && rawWorkerId !== rawProfile) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `workerId(${rawWorkerId}) 与 profile(${rawProfile}) 不一致。`,
+      { reason: 'profile_worker_mismatch' },
+    );
+  }
+  const workerId = rawWorkerId ?? rawProfile;
+  const rawExplicitAdapter = normalizeTrimmedOptional(input.adapter);
+  const isCanonicalDriverWorker =
+    workerId !== undefined && (CANONICAL_DRIVER_IDS as readonly string[]).includes(workerId);
+  if (isCanonicalDriverWorker && rawExplicitAdapter && rawExplicitAdapter !== workerId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `profile/workerId(${workerId}) 与显式 adapter(${rawExplicitAdapter}) 不一致。`,
+      {
+        reason: 'adapter_slot_mismatch',
+        details: { workerId, adapter: rawExplicitAdapter },
+      },
+    );
+  }
+  const adapter = rawExplicitAdapter ?? (isCanonicalDriverWorker ? workerId : 'agy-acp');
   const brief = input.brief.trim();
   const title =
     typeof input.title === 'string' && input.title.trim().length > 0
@@ -488,16 +509,6 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
       { reason: 'ephemeral_with_thread_id' },
     );
   }
-  const rawWorkerId = normalizeTrimmedOptional(input.workerId);
-  const rawProfile = normalizeTrimmedOptional(input.profile);
-  if (rawWorkerId && rawProfile && rawWorkerId !== rawProfile) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `workerId(${rawWorkerId}) 与 profile(${rawProfile}) 不一致。`,
-      { reason: 'profile_worker_mismatch' },
-    );
-  }
-  const workerId = rawWorkerId ?? rawProfile;
   const memoryScope =
     input.memoryScope === null
       ? null

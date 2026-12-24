@@ -1,6 +1,7 @@
 // packages/sidecar/src/dispatch-parse.ts — Sidecar /v1/call 单发派发入参严格解析与归一化（禁静默丢弃非法类型）
 
 import {
+  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
   inferDispatchDefaultPurpose,
@@ -255,7 +256,25 @@ export function parseSingleDispatchPlan(
   const explicitWorkerId = readStrictOptStr(input, 'workerId');
   const explicitProfile = readStrictOptStr(input, 'profile');
   const effectiveSlotId = explicitWorkerId ?? explicitProfile ?? options?.inferredSlotId;
-  const effectiveAdapter = options?.adapterOverride ?? slot?.adapter ?? explicitAdapter;
+  const isCanonicalDriverSlot =
+    !slot &&
+    effectiveSlotId !== undefined &&
+    (CANONICAL_DRIVER_IDS as readonly string[]).includes(effectiveSlotId);
+  if (isCanonicalDriverSlot && explicitAdapter && explicitAdapter !== effectiveSlotId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `profile/workerId(${effectiveSlotId}) 与显式 adapter(${explicitAdapter}) 不一致。`,
+      {
+        reason: 'adapter_slot_mismatch',
+        details: { slotId: effectiveSlotId, adapter: explicitAdapter },
+      },
+    );
+  }
+  const effectiveAdapter =
+    options?.adapterOverride ??
+    slot?.adapter ??
+    explicitAdapter ??
+    (isCanonicalDriverSlot ? effectiveSlotId : undefined);
   const explicitPurpose = readStrictOptStr(input, 'purpose');
   const inferredPurpose = inferDispatchDefaultPurpose({
     explicitPurpose: explicitPurpose ?? options?.purposeOverride,
@@ -428,10 +447,19 @@ export function resolveDispatchReplayOverrides(params: {
   const recordedExplicitAdapter = hasRecordedExplicitAdapter
     ? (typeof origIntentObj!['explicitAdapter'] === 'string' ? origIntentObj!['explicitAdapter'] : undefined)
     : undefined;
+  const effectiveReplaySlotId = rawWorkerId ?? rawProfile;
+  const storedSlotId = storedWorkerId ?? storedProfile;
+  const slotChanged =
+    effectiveReplaySlotId !== undefined && effectiveReplaySlotId !== storedSlotId;
   const canRestoreStoredAdapter =
     Boolean(storedAdapter) &&
+    !slotChanged &&
     (hasRecordedExplicitAdapter ? rawExplicitAdapter === recordedExplicitAdapter : !rawExplicitAdapter);
-  const canRestoreLegacyDefaultPurpose = !rawExplicitPurpose && storedPurpose === 'consult';
+  const hasRecordedExplicitPurpose =
+    origIntentObj !== undefined &&
+    Object.prototype.hasOwnProperty.call(origIntentObj, 'explicitPurpose');
+  const canRestoreLegacyDefaultPurpose =
+    !hasRecordedExplicitPurpose && !rawExplicitPurpose && storedPurpose === 'consult';
   const replayInferredSlotId =
     inferredDefaultSlotId &&
     (storedWorkerId === inferredDefaultSlotId || storedProfile === inferredDefaultSlotId)
