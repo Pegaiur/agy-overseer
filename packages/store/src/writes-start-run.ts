@@ -21,6 +21,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { findExistingWorkspaceRow } from './workspace-lookup.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -132,12 +133,7 @@ function ensureWorkspaceRow(
   input: StartCaseInput,
   now: string,
 ): WorkspaceLockRow {
-  const existing = db
-    .prepare(
-      `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
-       FROM workspaces WHERE checkout_key = ?`,
-    )
-    .get(input.workspace.checkoutKey) as WorkspaceLockRow | undefined;
+  const existing = findExistingWorkspaceRow(db, input.workspace, input.workspaceKind ?? 'direct');
 
   if (existing) {
     const currentLifecycle = parseJsonObject(existing.lifecycle_json);

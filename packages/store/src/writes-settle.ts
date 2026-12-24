@@ -30,6 +30,25 @@ export interface CommitSettlementInput extends StoreSettlementPortInput {
   readonly now?: string;
 }
 
+/** 将 Run 终态收口为可读中文终态文案（盲审未公开屏蔽仍由 visibility.ts 读层统一覆盖）。 */
+export function formatTerminalRunActivityText(
+  status: TerminalRunStatus,
+  adapter: string,
+): string {
+  switch (status) {
+    case 'completed':
+      return adapter === 'codex-gpt' ? 'GPT 回复已完成' : '执行完成';
+    case 'failed':
+      return '执行失败';
+    case 'cancelled':
+      return '已取消';
+    case 'blocked':
+      return '已阻塞';
+    case 'unknown':
+      return '状态待核实';
+  }
+}
+
 export function queryUnresolvedUnknownRunIds(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -59,7 +78,7 @@ export function commitRunSettlementAndAdvanceTx(
   return runImmediateTransaction(db, () => {
     const run = db
       .prepare(
-        `SELECT id, case_id, segment, workspace_id, member_id, instance_id, status,
+        `SELECT id, case_id, segment, workspace_id, member_id, adapter, instance_id, status,
                 send_state, started_at, turn_id, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
@@ -70,6 +89,7 @@ export function commitRunSettlementAndAdvanceTx(
           segment: number;
           workspace_id: string | null;
           member_id: string;
+          adapter: string;
           instance_id: string;
           status: string;
           send_state: SendState;
@@ -164,6 +184,7 @@ export function commitRunSettlementAndAdvanceTx(
       `UPDATE runs
        SET status = ?,
            reason = ?,
+           activity_text = ?,
            binding_json = ?,
            result_json = ?,
            updated_at = ?,
@@ -173,6 +194,7 @@ export function commitRunSettlementAndAdvanceTx(
     ).run(
       effectiveStatus,
       effectiveReason,
+      formatTerminalRunActivityText(effectiveStatus, run.adapter),
       JSON.stringify(mergedBinding),
       JSON.stringify(mergedResult),
       now,
@@ -370,11 +392,12 @@ export function recoverTx(
         `UPDATE runs
          SET status = 'unknown',
              reason = 'handle_lost',
+             activity_text = ?,
              updated_at = ?,
              ended_at = ?,
              released_at = NULL
          WHERE id = ?`,
-      ).run(now, now, run.id);
+      ).run(formatTerminalRunActivityText('unknown', ''), now, now, run.id);
 
       recoveredRunIds.push(run.id);
       const list = orphansByCase.get(run.case_id) ?? [];

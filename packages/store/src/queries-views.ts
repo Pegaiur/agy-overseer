@@ -32,6 +32,7 @@ import {
   type BlindVisibilityContext,
   type VisibilityViewer,
 } from './visibility.ts';
+import { mergeProjectGroupsByRoot } from './workspace-lookup.ts';
 import {
   getActivityCountsRead,
   listProjectsRead,
@@ -604,7 +605,7 @@ export function queryProjectsView(
   readonly worktreeBuffer?: Readonly<Record<string, unknown>>;
   readonly workers?: Readonly<Record<string, unknown>>;
 } {
-  let projects = listProjectsRead(db);
+  let projectGroups = mergeProjectGroupsByRoot(listProjectsRead(db));
   const wsRows = db
     .prepare(`SELECT * FROM workspaces ORDER BY updated_at DESC, id ASC`)
     .all() as Array<Record<string, unknown>>;
@@ -627,11 +628,15 @@ export function queryProjectsView(
     focusPath = realpathSafe(localPath);
     const matchPaths = resolveBoardWorkspaceMatchPaths(db, { projectPath: localPath });
     matchSet = new Set(matchPaths);
-    projects = projects.filter((p) => matchSet!.has(decodeAndFoldBoardPath(p.projectRoot)));
+    projectGroups = projectGroups.filter((g) =>
+      matchSet!.has(decodeAndFoldBoardPath(g.summary.projectRoot)),
+    );
     workspaces = workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!));
   } else if (options?.projectId) {
     const targetPid = options.projectId;
-    projects = projects.filter((p) => p.projectId === targetPid);
+    projectGroups = projectGroups.filter(
+      (g) => g.summary.projectId === targetPid || g.memberProjectIds.has(targetPid),
+    );
     const matchPaths = resolveBoardWorkspaceMatchPaths(db, { projectId: targetPid });
     matchSet = new Set(matchPaths);
     workspaces =
@@ -639,6 +644,7 @@ export function queryProjectsView(
         ? workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!))
         : [];
   }
+  const projects: ProjectSummaryView[] = projectGroups.map((g) => g.summary);
 
   let activityExtra: Record<string, unknown> = {};
   if (options?.includeActivity) {

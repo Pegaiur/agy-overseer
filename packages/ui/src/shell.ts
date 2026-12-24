@@ -46,7 +46,7 @@ export function createBoardShell(
 ): BoardShell {
   const container = createEl(doc, 'section', {
     class: 'ov-board',
-    'data-layout': 'narrow',
+    'data-layout': 'auto',
   });
 
   // 1. 持久顶部工具栏
@@ -174,12 +174,57 @@ export function createBoardShell(
   const runCardPool = new Map<string, UiElementLike>();
   const caseCardPool = new Map<string, UiElementLike>();
 
+  function buildSelectedDetailNode(state: BoardState, nowMs: number): UiElementLike | null {
+    if (!state.selected) return null;
+    if (state.selected.kind === 'run') {
+      const runObj =
+        state.runDetails.get(state.selected.id) ??
+        state.runs.find((r) => r.runId === state.selected!.id);
+      if (runObj) {
+        const parentCase =
+          state.caseDetails.get(runObj.caseId) ??
+          state.cases.find((c) => c.caseId === runObj.caseId);
+        return renderRunDetailPanel(doc, runObj, parentCase, state.artifactBuffers, nowMs, {
+          onSelectRun: callbacks.onSelectRun,
+          onStopRun: callbacks.onStopRun,
+          onOpenScene: callbacks.onOpenSceneRun,
+          onLoadArtifact: callbacks.onLoadArtifact,
+        });
+      }
+      return createEl(doc, 'div', { class: 'ov-detail-empty' }, '运行详情加载中…');
+    }
+
+    const caseObj =
+      state.caseDetails.get(state.selected.id) ??
+      state.cases.find((c) => c.caseId === state.selected!.id);
+    if (caseObj) {
+      const knownActiveRunIds = new Set(
+        state.runs.filter((r) => !isTerminalRunStatus(r.status)).map((r) => r.runId),
+      );
+      return renderCaseDetailPanel(
+        doc,
+        caseObj,
+        nowMs,
+        {
+          onSelectCase: callbacks.onSelectCase,
+          onSelectRun: callbacks.onSelectRun,
+          onStopCase: callbacks.onStopCase,
+          onOpenSceneCase: callbacks.onOpenSceneCase,
+        },
+        knownActiveRunIds,
+        state.incompleteCaseDetailIds.has(caseObj.caseId),
+      );
+    }
+    return createEl(doc, 'div', { class: 'ov-detail-empty' }, '协作详情加载中…');
+  }
+
   function renderLaneSection(
     title: string,
     laneKey: string,
     items: readonly BoardLaneItem[],
     state: BoardState,
     nowMs: number,
+    inlineDetail: { readonly el: UiElementLike; mounted: boolean } | null,
   ): UiElementLike {
     const section = createEl(doc, 'section', {
       class: 'ov-lane',
@@ -214,6 +259,15 @@ export function createBoardShell(
               },
             ),
           );
+          if (selected && inlineDetail && !inlineDetail.mounted) {
+            const wrap = createEl(doc, 'div', {
+              class: 'ov-inline-detail',
+              'data-inline-for': `run:${item.run.runId}`,
+            });
+            wrap.appendChild(inlineDetail.el);
+            grid.appendChild(wrap);
+            inlineDetail.mounted = true;
+          }
         } else {
           const selected =
             state.selected?.kind === 'case' && state.selected.id === item.caseItem.caseId;
@@ -225,6 +279,15 @@ export function createBoardShell(
               onOpenSceneCase: callbacks.onOpenSceneCase,
             }),
           );
+          if (selected && inlineDetail && !inlineDetail.mounted) {
+            const wrap = createEl(doc, 'div', {
+              class: 'ov-inline-detail',
+              'data-inline-for': `case:${item.caseItem.caseId}`,
+            });
+            wrap.appendChild(inlineDetail.el);
+            grid.appendChild(wrap);
+            inlineDetail.mounted = true;
+          }
         }
       }
     }
@@ -279,11 +342,16 @@ export function createBoardShell(
     }
     banners.replaceChildren(...bannerNodes);
 
+    // 构建当前选中项详情节点：宽屏放右侧固定栏，窄屏原地内联于选中卡片正下方
+    const detailNode = buildSelectedDetailNode(state, nowMs);
+    const inlineDetail =
+      !state.isWideLayout && detailNode ? { el: detailNode, mounted: false } : null;
+
     // 列表双泳道 + 独立分页按钮
     const lanes = deriveBoardLanes(state);
     const listChildren: UiElementLike[] = [
-      renderLaneSection('活跃任务与待决策', 'active', lanes.active, state, nowMs),
-      renderLaneSection('历史记录', 'history', lanes.history, state, nowMs),
+      renderLaneSection('活跃任务与待决策', 'active', lanes.active, state, nowMs, inlineDetail),
+      renderLaneSection('历史记录', 'history', lanes.history, state, nowMs, inlineDetail),
     ];
 
     if (lanes.hiddenHistoryCount > 0 || (state.showAllHistory && lanes.totalHistoryCount > 5)) {
@@ -325,56 +393,24 @@ export function createBoardShell(
     }
     listPane.replaceChildren(...listChildren);
 
-    // 详情面板
-    if (!state.selected) {
+    // 右侧固定详情面板：宽屏常驻；窄屏仅在选中项未出现在当前泳道卡片内（如内嵌 Run 跳转）时回退显示
+    if (state.isWideLayout) {
+      detailPane.removeAttribute?.('data-fallback');
       detailPane.replaceChildren(
-        createEl(doc, 'div', { class: 'ov-detail-empty' }, '选择左侧任意运行或协作卡片查看详情。'),
+        detailNode ??
+          createEl(doc, 'div', { class: 'ov-detail-empty' }, '选择左侧任意运行或协作卡片查看详情。'),
       );
-    } else if (state.selected.kind === 'run') {
-      const runObj =
-        state.runDetails.get(state.selected.id) ??
-        state.runs.find((r) => r.runId === state.selected!.id);
-      if (runObj) {
-        const parentCase =
-          state.caseDetails.get(runObj.caseId) ??
-          state.cases.find((c) => c.caseId === runObj.caseId);
-        detailPane.replaceChildren(
-          renderRunDetailPanel(doc, runObj, parentCase, state.artifactBuffers, nowMs, {
-            onSelectRun: callbacks.onSelectRun,
-            onStopRun: callbacks.onStopRun,
-            onOpenScene: callbacks.onOpenSceneRun,
-            onLoadArtifact: callbacks.onLoadArtifact,
-          }),
-        );
-      } else {
-        detailPane.replaceChildren(createEl(doc, 'div', { class: 'ov-detail-empty' }, '运行详情加载中…'));
-      }
+    } else if (inlineDetail && !inlineDetail.mounted) {
+      detailPane.setAttribute('data-fallback', 'true');
+      const wrap = createEl(doc, 'div', {
+        class: 'ov-inline-detail',
+        'data-inline-for': `${state.selected!.kind}:${state.selected!.id}`,
+      });
+      wrap.appendChild(inlineDetail.el);
+      detailPane.replaceChildren(wrap);
     } else {
-      const caseObj =
-        state.caseDetails.get(state.selected.id) ??
-        state.cases.find((c) => c.caseId === state.selected!.id);
-      if (caseObj) {
-        const knownActiveRunIds = new Set(
-          state.runs.filter((r) => !isTerminalRunStatus(r.status)).map((r) => r.runId),
-        );
-        detailPane.replaceChildren(
-          renderCaseDetailPanel(
-            doc,
-            caseObj,
-            nowMs,
-            {
-              onSelectCase: callbacks.onSelectCase,
-              onSelectRun: callbacks.onSelectRun,
-              onStopCase: callbacks.onStopCase,
-              onOpenSceneCase: callbacks.onOpenSceneCase,
-            },
-            knownActiveRunIds,
-            state.incompleteCaseDetailIds.has(caseObj.caseId),
-          ),
-        );
-      } else {
-        detailPane.replaceChildren(createEl(doc, 'div', { class: 'ov-detail-empty' }, '协作详情加载中…'));
-      }
+      detailPane.removeAttribute?.('data-fallback');
+      detailPane.replaceChildren();
     }
 
     // 恢复滚动位置与焦点

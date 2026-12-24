@@ -24,6 +24,7 @@ export interface UiElementLike {
   textContent: string | null;
   value?: string;
   disabled?: boolean;
+  readonly clientWidth?: number;
   scrollTop?: number;
   readonly style?: UiStyleLike;
   readonly dataset?: Record<string, string | undefined>;
@@ -56,8 +57,14 @@ export interface UiDocumentLike {
   getElementById?(id: string): UiElementLike | null;
 }
 
+export interface UiResizeObserverLike {
+  observe(target: UiElementLike): void;
+  disconnect(): void;
+}
+
 export interface UiWindowLike {
   readonly innerWidth?: number;
+  readonly ResizeObserver?: new (callback: () => void) => UiResizeObserverLike;
   addEventListener?(type: string, listener: (ev: unknown) => void): void;
   removeEventListener?(type: string, listener: (ev: unknown) => void): void;
   setInterval?(cb: () => void, ms: number): unknown;

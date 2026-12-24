@@ -44,6 +44,7 @@ import {
   recordDeferredPeerFailure,
   resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
+import { formatTerminalRunActivityText } from './writes-settle.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface AdvanceBroadcastSpec {
@@ -202,14 +203,14 @@ export function settleRunAndAdvanceWithSavepointTx(
   return runImmediateTransaction(db, () => {
     const run = db
       .prepare(
-        `SELECT id, case_id, segment, workspace_id, member_id, purpose, instance_id, status,
+        `SELECT id, case_id, segment, workspace_id, member_id, adapter, purpose, instance_id, status,
                 send_state, started_at, turn_id, input_json, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
       | {
           id: string; case_id: string; segment: number; workspace_id: string | null;
-          member_id: string; purpose: string; instance_id: string; status: string;
+          member_id: string; adapter: string; purpose: string; instance_id: string; status: string;
           send_state: SendState; started_at: string | null; turn_id: string | null;
           input_json: string; binding_json: string; result_json: string | null;
         }
@@ -281,9 +282,9 @@ export function settleRunAndAdvanceWithSavepointTx(
     });
 
     db.prepare(
-      `UPDATE runs SET status = ?, reason = ?, binding_json = ?, result_json = ?,
+      `UPDATE runs SET status = ?, reason = ?, activity_text = ?, binding_json = ?, result_json = ?,
        updated_at = ?, ended_at = ?, released_at = ? WHERE id = ?`,
-    ).run(effectiveStatus, effectiveReason, JSON.stringify(mergedBinding), JSON.stringify(mergedResult), now, now, isUnknown ? null : now, run.id);
+    ).run(effectiveStatus, effectiveReason, formatTerminalRunActivityText(effectiveStatus, run.adapter), JSON.stringify(mergedBinding), JSON.stringify(mergedResult), now, now, isUnknown ? null : now, run.id);
 
     if (!isUnknown && run.workspace_id) {
       db.prepare(`UPDATE workspaces SET writer_run_id = NULL, updated_at = ? WHERE id = ? AND writer_run_id = ?`)

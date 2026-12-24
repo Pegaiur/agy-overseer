@@ -50,12 +50,11 @@ export {
   type StartSingleCaseLaunchMeta,
 } from './dispatch-parse.ts';
 
-export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
+import { deriveProjectId, resolveProjectIdForRepo } from './project-id.ts';
 
-export function deriveProjectId(repoKey: string): string {
-  const hash = crypto.createHash('sha256').update(repoKey).digest('hex').slice(0, 12);
-  return `proj-${hash}`;
-}
+export { deriveProjectId, resolveProjectIdForRepo };
+
+export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
 
 /** 根据 direct / worktree / reuse 模式准备目标工作区并启动单次 Case（worktree 入账失败时回滚清理新建工作树）。 */
 export async function dispatchSingleByWorkspaceMode(params: {
@@ -157,14 +156,24 @@ export async function dispatchSingleByWorkspaceMode(params: {
         ? existingWs.lifecycle['sourceCheckoutRoot']
         : undefined;
     let projectRoot = expectedCheckoutRoot ?? existingWs.checkoutRoot;
-    let projectId = explicitProjectId ?? deriveProjectId(existingWs.repoKey);
+    let projectId = resolveProjectIdForRepo({
+      store,
+      repoKey: existingWs.repoKey,
+      projectRoot,
+      explicitProjectId,
+    });
     let callerCwdRel: string | undefined;
 
     if (hasCallerPath) {
       const callerProbe = await probeWorkspaceFn(cwd);
       expectedCheckoutRoot = callerProbe.checkoutRoot;
       projectRoot = callerProbe.checkoutRoot;
-      projectId = explicitProjectId ?? deriveProjectId(callerProbe.repoKey);
+      projectId = resolveProjectIdForRepo({
+        store,
+        repoKey: callerProbe.repoKey,
+        projectRoot,
+        explicitProjectId,
+      });
       callerCwdRel = callerProbe.cwdRel;
     }
 
@@ -230,7 +239,12 @@ export async function dispatchSingleByWorkspaceMode(params: {
 
   const workspace = await probeWorkspaceFn(cwd);
   assertNotDraining();
-  const projectId = explicitProjectId ?? deriveProjectId(workspace.repoKey);
+  const projectId = resolveProjectIdForRepo({
+    store,
+    repoKey: workspace.repoKey,
+    projectRoot: workspace.checkoutRoot,
+    explicitProjectId,
+  });
 
   if (plan.workspaceMode === 'worktree') {
     if (plan.access !== 'write') {

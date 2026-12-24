@@ -10,6 +10,7 @@ import {
   type McpAppLike,
   type UiDocumentLike,
   type UiElementLike,
+  type UiResizeObserverLike,
   type UiWindowLike,
 } from './primitives.ts';
 import { createBoardShell } from './shell.ts';
@@ -23,6 +24,7 @@ export type {
   McpToolResultLike,
   UiDocumentLike,
   UiElementLike,
+  UiResizeObserverLike,
   UiTextNodeLike,
   UiWindowLike,
 } from './primitives.ts';
@@ -38,13 +40,23 @@ export interface MountBoardOptions {
 const POLL_INTERVAL_MS = 3_000;
 const TICK_INTERVAL_MS = 1_000;
 
-function readViewportWidth(win: UiWindowLike | undefined, hostCtx?: HostContextLike): number {
-  if (typeof win?.innerWidth === 'number' && Number.isFinite(win.innerWidth)) {
-    return win.innerWidth;
-  }
-  const hostWidth = hostCtx?.containerDimensions?.width ?? hostCtx?.containerDimensions?.maxWidth;
-  if (typeof hostWidth === 'number' && Number.isFinite(hostWidth)) {
-    return hostWidth;
+function readViewportWidth(
+  win: UiWindowLike | undefined,
+  doc: UiDocumentLike | undefined,
+  root: UiElementLike | null | undefined,
+  hostCtx?: HostContextLike,
+): number {
+  const candidates = [
+    win?.innerWidth,
+    root?.clientWidth,
+    doc?.documentElement?.clientWidth,
+    hostCtx?.containerDimensions?.width,
+    hostCtx?.containerDimensions?.maxWidth,
+  ];
+  for (const w of candidates) {
+    if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+      return w;
+    }
   }
   return 0;
 }
@@ -69,7 +81,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
 
   const app: McpAppLike = options.app ?? {};
   const state = createInitialBoardState();
-  state.isWideLayout = readViewportWidth(win) >= WIDE_LAYOUT_BREAKPOINT_PX;
+  state.isWideLayout = readViewportWidth(win, doc, root) >= WIDE_LAYOUT_BREAKPOINT_PX;
 
   let disposed = false;
 
@@ -150,7 +162,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     };
     applyHostThemeAndStyles(mergedCtx, doc);
     const nextAux = canUseAuxPane(app, mergedCtx);
-    const nextWide = readViewportWidth(win, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
+    const nextWide = readViewportWidth(win, doc, root, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
     if (nextAux !== state.canAuxPane || nextWide !== state.isWideLayout) {
       state.canAuxPane = nextAux;
       state.isWideLayout = nextWide;
@@ -168,9 +180,10 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     }
   };
 
-  const onResize = (): void => {
+  const syncLayoutWidth = (): void => {
     if (disposed) return;
-    const nextWide = readViewportWidth(win, app.getHostContext?.()) >= WIDE_LAYOUT_BREAKPOINT_PX;
+    const nextWide =
+      readViewportWidth(win, doc, root, app.getHostContext?.()) >= WIDE_LAYOUT_BREAKPOINT_PX;
     if (nextWide !== state.isWideLayout) {
       state.isWideLayout = nextWide;
       renderNow();
@@ -178,7 +191,20 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
   };
 
   doc.addEventListener?.('visibilitychange', onVisibilityChange);
-  win?.addEventListener?.('resize', onResize);
+  win?.addEventListener?.('resize', syncLayoutWidth);
+
+  const ResizeObserverCtor =
+    win?.ResizeObserver ??
+    (globalThis as unknown as {
+      ResizeObserver?: new (callback: () => void) => UiResizeObserverLike;
+    }).ResizeObserver;
+  let resizeObserver: UiResizeObserverLike | null = null;
+  if (typeof ResizeObserverCtor === 'function') {
+    resizeObserver = new ResizeObserverCtor(() => {
+      syncLayoutWidth();
+    });
+    resizeObserver.observe(root);
+  }
 
   const scheduleInterval =
     win?.setInterval?.bind(win) ?? globalThis.setInterval.bind(globalThis);
@@ -202,7 +228,9 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     cancelInterval(pollTimer as ReturnType<typeof setInterval>);
     cancelInterval(tickTimer as ReturnType<typeof setInterval>);
     doc.removeEventListener?.('visibilitychange', onVisibilityChange);
-    win?.removeEventListener?.('resize', onResize);
+    win?.removeEventListener?.('resize', syncLayoutWidth);
+    resizeObserver?.disconnect();
+    resizeObserver = null;
     app.ontoolinput = undefined;
     app.ontoolresult = undefined;
     app.onhostcontextchanged = undefined;
@@ -227,7 +255,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
   }
   state.hasServerTools = Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function';
   state.canAuxPane = canUseAuxPane(app, hostCtx);
-  const initialWide = readViewportWidth(win, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
+  const initialWide = readViewportWidth(win, doc, root, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
   if (initialWide !== state.isWideLayout) {
     state.isWideLayout = initialWide;
   }

@@ -22,6 +22,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { findExistingWorkspaceRow } from './workspace-lookup.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -108,12 +109,7 @@ function ensureWorkspaceForMulti(
   lifecycleExtra: Readonly<Record<string, unknown>> | undefined,
   now: string,
 ): WorkspaceLockRow {
-  const existing = db
-    .prepare(
-      `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
-       FROM workspaces WHERE checkout_key = ?`,
-    )
-    .get(workspace.checkoutKey) as WorkspaceLockRow | undefined;
+  const existing = findExistingWorkspaceRow(db, workspace, workspaceKind);
   if (existing) {
     // 严禁在 direct 共享工作区覆写 lifecycle_json（避免并发 Case 互相篡改 cwdRel / worktreeCwd）
     if (workspaceKind === 'worktree' && lifecycleExtra && Object.keys(lifecycleExtra).length > 0) {

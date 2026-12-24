@@ -23,7 +23,7 @@ import {
 import { foldPathKey } from '@ovsr/platform';
 import type { StartMultiCaseResult, StoreHandle } from '@ovsr/store';
 import type { CaseEngine } from './case-engine.ts';
-import { deriveProjectId, type WorktreeManager } from './dispatch-context.ts';
+import { resolveProjectIdForRepo, type WorktreeManager } from './dispatch-context.ts';
 import { handleFullQueryView } from './service-query.ts';
 import {
   computeHermesReservationMemoryKey,
@@ -550,7 +550,11 @@ export async function handleMultiTemplateCaseStart(params: {
       typeof ws.lifecycle['sourceCheckoutRoot'] === 'string' && ws.lifecycle['sourceCheckoutRoot'].length > 0
         ? ws.lifecycle['sourceCheckoutRoot']
         : ws.checkoutRoot;
-    const wsProjectId = deriveProjectId(ws.repoKey);
+    const wsProjectId = resolveProjectIdForRepo({
+      store,
+      repoKey: ws.repoKey,
+      projectRoot: sourceRoot,
+    });
     if (resolvedWorkspace.explicitProjectId && resolvedWorkspace.explicitProjectId !== wsProjectId) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
@@ -619,7 +623,12 @@ export async function handleMultiTemplateCaseStart(params: {
 
   const probed = await probeWorkspaceFn(cwd);
   assertNotDraining();
-  const projectId = resolvedWorkspace.explicitProjectId ?? deriveProjectId(probed.repoKey);
+  const projectId = resolveProjectIdForRepo({
+    store,
+    repoKey: probed.repoKey,
+    projectRoot: probed.checkoutRoot,
+    explicitProjectId: resolvedWorkspace.explicitProjectId,
+  });
 
   if (compiled.workspaceMode === 'worktree') {
     if (!worktreeManager) {
