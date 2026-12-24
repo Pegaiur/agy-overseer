@@ -350,3 +350,17 @@ export function createIsolatedOfflineEnv(
     },
   };
 }
+
+/**
+ * 构造纯 ASCII Windows .cmd 包装脚本：
+ * 英文 Windows cmd.exe（CP437）直接解析含中文路径的 .cmd 会产生乱码，
+ * 通过 Base64 在 Node.js 运行时按 UTF-8 还原脚本路径，并原样保留 process.argv.slice(2)。
+ */
+export function formatWinNodeScriptCmd(
+  scriptPath: string,
+  nodeExe: string = process.execPath,
+): string {
+  const b64 = Buffer.from(scriptPath, 'utf8').toString('base64');
+  const label = path.basename(scriptPath).replace(/[^A-Za-z0-9._-]/g, '_') || 'script';
+  return `@echo off\r\n"${nodeExe}" --input-type=module -e "import { pathToFileURL } from 'node:url'; await import(pathToFileURL(Buffer.from('${b64}','base64').toString('utf8')).href);" -- ${label} %*\r\n`;
+}

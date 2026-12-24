@@ -13,6 +13,7 @@ import {
   computePersistentGeminiDir,
   createAgyAcpDriver,
 } from '@ovsr/drivers';
+import { formatWinNodeScriptCmd } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_ACP_WORKER = path.resolve(__dirname, '..', 'support', 'fake-acp-worker.ts');
@@ -276,7 +277,7 @@ test('回归 P0#3 & P1#4：Windows .cmd 真实启动、持久目录归属错配�
       fs.writeFileSync(path.join(binDir, 'agy'), '#!/bin/sh\nexit 1\n', 'utf8');
       fs.writeFileSync(
         path.join(binDir, 'agy.cmd'),
-        `@echo off\r\n"${process.execPath}" "${FAKE_ACP_WORKER}" %*\r\n`,
+        formatWinNodeScriptCmd(FAKE_ACP_WORKER),
         'utf8',
       );
       const cmdDriver = createAgyAcpDriver({

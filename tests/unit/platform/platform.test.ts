@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES, IPC_MAJOR } from '@ovsr/protocol';
 import {
   IpcClient,
@@ -73,7 +74,7 @@ test('RuntimeLayout 按 profile 分离 dev 数据目录、过滤空环境变量�
     );
 
     // 3. 真实 OS 目录链接（node_modules/@ovsr/protocol -> packages/protocol）+ 多层未创建子目录穿透校验
-    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..', '..');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
     const linkedPkgSub = path.join(repoRoot, 'node_modules', '@ovsr', 'protocol', 'deep1', 'deep2', 'deep3');
     const resolvedLinkedSub = realpathSafe(linkedPkgSub);
     const expectedRealSub = path.join(

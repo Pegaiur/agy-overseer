@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { IpcClient, createRuntimeLayout, readRuntimeState } from '@ovsr/platform';
 import { DriverRegistry, createFakeDriver, type FakeRunController } from '@ovsr/drivers';
 import { startSidecar } from '@ovsr/sidecar';
-import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv, formatWinNodeScriptCmd } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -21,11 +21,7 @@ function createFakeAgyShimDir(baseDir: string): string {
   const binDir = path.join(baseDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   if (process.platform === 'win32') {
-    fs.writeFileSync(
-      path.join(binDir, 'agy.cmd'),
-      `@echo off\r\n"${process.execPath}" "${FAKE_ACP_WORKER}" %*\r\n`,
-      'utf8',
-    );
+    fs.writeFileSync(path.join(binDir, 'agy.cmd'), formatWinNodeScriptCmd(FAKE_ACP_WORKER), 'utf8');
   } else {
     fs.writeFileSync(
       path.join(binDir, 'agy'),
