@@ -1,0 +1,242 @@
+// packages/sidecar/src/case-engine-resume.ts — 历史冻结交付回溯与 resume 确认计划预留构造
+
+import type {
+  ProtocolTurnContext,
+  ResolvedResumePlan,
+  StorePort,
+  TurnStage,
+} from '@ovsr/protocol';
+import type { FrozenDeliveryRef } from '@ovsr/drivers';
+import type {
+  CaseDetailView,
+  ReserveCaseRunsInput,
+  ReserveRunSpec,
+  StoreHandle,
+} from '@ovsr/store';
+import { compilePlanFromCaseDetail } from './case-advance.ts';
+import { prepareReservationSessionAndKeys } from './session-wiring.ts';
+
+/** 查找 review_loop 上一次有效冻结交付（用于 rework 对比判定 rework_no_change）。 */
+export function findPreviousEffectiveFrozenDelivery(
+  store: StorePort,
+  caseId: string,
+  excludeRunId: string,
+): FrozenDeliveryRef | null {
+  const fullStore = store as Partial<StoreHandle>;
+  const detail = (
+    fullStore.queryCaseDetailView
+      ? fullStore.queryCaseDetailView(caseId, { viewer: 'internal_gather', limit: 500 })
+      : store.queryCaseDetail(caseId)
+  ) as CaseDetailView | null;
+  if (!detail) return null;
+
+  const candidates = detail.posts
+    .filter(
+      (p) =>
+        p.kind === 'delivery' &&
+        p.sourceRunId !== excludeRunId &&
+        p.payload['effective'] !== false,
+    )
+    .reverse();
+
+  const preferred =
+    detail.currentV > 0 ? candidates.find((p) => p.id === detail.currentV) ?? candidates[0] : candidates[0];
+  if (!preferred) return null;
+
+  const basis = preferred.payload['reviewBasis'] as Record<string, unknown> | undefined;
+  const filesPath =
+    (typeof basis?.['filesPath'] === 'string' ? basis['filesPath'] : undefined) ??
+    (typeof preferred.payload['filesPath'] === 'string'
+      ? (preferred.payload['filesPath'] as string)
+      : undefined);
+  const diffPath =
+    (typeof basis?.['diffPath'] === 'string' ? basis['diffPath'] : undefined) ??
+    (typeof preferred.payload['diffPath'] === 'string'
+      ? (preferred.payload['diffPath'] as string)
+      : undefined);
+  if (!filesPath || !diffPath) return null;
+  return {
+    runId: preferred.sourceRunId ?? undefined,
+    filesPath,
+    diffPath,
+  };
+}
+
+/** 消费 Store 确认的 ResolvedResumePlan 构造单事务后继预留入参。 */
+export function buildReserveInputForResumePlan(params: {
+  readonly store: StoreHandle;
+  readonly instanceId: string;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly plan: ResolvedResumePlan;
+  readonly message?: string;
+  readonly worktreesDir?: string;
+}): ReserveCaseRunsInput {
+  const { store, instanceId, caseId, segment, plan, message, worktreesDir } = params;
+  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 500 })!;
+  const compiled = compilePlanFromCaseDetail(caseDetail);
+  const memberById = new Map(compiled.members.map((m) => [m.id, m]));
+
+  // 解析默认复用工作区（同案最新有效交付工作区或最新非轮内子 Run 工作区，严禁被轮内子 Run 干扰）
+  let defaultWsId: string | null = caseDetail.workspaces[0]?.id ?? null;
+  if (plan.deliveryPostId) {
+    const dPost = caseDetail.posts.find((p) => p.id === plan.deliveryPostId);
+    if (dPost?.sourceRunId) {
+      const dRun = store.queryRunDetail(dPost.sourceRunId, 'internal_gather');
+      if (dRun?.workspaceId) defaultWsId = dRun.workspaceId;
+    }
+  } else if (caseDetail.runs.length > 0) {
+    for (let i = caseDetail.runs.length - 1; i >= 0; i -= 1) {
+      const candidate = store.queryRunDetail(caseDetail.runs[i]!.runId, 'internal_gather');
+      if (!candidate || candidate.input['inlinePeerAsk'] === true) continue;
+      if (candidate.workspaceId) {
+        defaultWsId = candidate.workspaceId;
+        break;
+      }
+    }
+  }
+
+  // 收集成员历史非轮内 Run 的 sessionKey/memoryKey 兜底，确保普通 single dispatch 恢复不丢失资源互斥键
+  const priorKeysByMember = new Map<string, { readonly sessionKey: string | null; readonly memoryKey: string | null }>();
+  for (let i = caseDetail.runs.length - 1; i >= 0; i -= 1) {
+    const r = caseDetail.runs[i]!;
+    if (priorKeysByMember.has(r.memberId)) continue;
+    const rd = store.queryRunDetail(r.runId, 'internal_gather');
+    if (!rd || rd.input['inlinePeerAsk'] === true) continue;
+    if (rd.sessionKey || rd.memoryKey) {
+      priorKeysByMember.set(r.memberId, { sessionKey: rd.sessionKey, memoryKey: rd.memoryKey });
+    }
+  }
+
+  const isReviewSolicit = plan.kind === 'review';
+  const isBlindSalonRetry =
+    compiled.template === 'salon' &&
+    (plan.stage === 'salon_blind' || plan.kind === 'review') &&
+    (plan.kind === 'review' || plan.kind === 'retry');
+  // 盲咨恢复规划已由 resolveResumePlan 显式映射为 plan.kind === 'review'，普通 continue/answer_human/retry 绝不沿用初始 independentReview 强建盲审帖
+  const isBlindSolicit = isReviewSolicit || isBlindSalonRetry;
+  const stage: TurnStage = plan.stage;
+  // 非盲 consult 的 continue/answer_human/retry（非 ask_return）需建立新的非盲 solicit 帖并推进 current_q，避免继续指向旧盲审 Q
+  const isConsultOpenSolicit =
+    compiled.template === 'consult' &&
+    stage === 'consult' &&
+    !isBlindSolicit &&
+    !plan.consumeReturnHoldAskPostId;
+  const isNewSolicit = isBlindSolicit || isConsultOpenSolicit;
+  const isNonFormalReviewLoopReadOnly =
+    compiled.template === 'review_loop' && !plan.writesWorkspace && plan.kind !== 'review';
+  const triggerPayload: Record<string, unknown> = isBlindSolicit
+    ? {
+        kind: 'solicit',
+        stage,
+        independentReview: true,
+        ...(isBlindSalonRetry ? { explicitReviewRetry: true } : {}),
+        ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
+        ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
+        ...(message ? { message } : {}),
+      }
+    : isConsultOpenSolicit
+      ? {
+          kind: 'solicit',
+          resumeKind: plan.kind,
+          stage,
+          independentReview: false,
+          ...(message ? { message } : {}),
+        }
+      : {
+          kind: 'resume_turn',
+          resumeKind: plan.kind,
+          stage,
+          independentReview: false,
+          ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
+          ...(plan.round !== undefined ? { round: plan.round } : {}),
+          ...(message ? { message } : {}),
+        };
+
+  const runs: ReserveRunSpec[] = plan.targetMembers.map((memberId) => {
+    const member = memberById.get(memberId)!;
+    const access = plan.writesWorkspace ? ('write' as const) : ('read' as const);
+    const purpose = isNonFormalReviewLoopReadOnly
+      ? member.purpose
+      : stage === 'review'
+        ? 'review'
+        : stage === 'rework'
+          ? 'rework'
+          : stage === 'implement'
+            ? 'implement'
+            : member.purpose;
+    const turnContext: ProtocolTurnContext = {
+      stage,
+      ...(plan.consumeReturnHoldAskPostId ? { via: 'ask_return' as const } : {}),
+      ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
+      ...(plan.round !== undefined ? { round: plan.round } : {}),
+      ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
+      ...(plan.broadcastPostId ? { broadcastPostId: plan.broadcastPostId } : {}),
+      ...(plan.solicitPostId && !isNewSolicit && !isNonFormalReviewLoopReadOnly
+        ? { solicitPostId: plan.solicitPostId }
+        : {}),
+    };
+    const priorKeys = priorKeysByMember.get(member.id);
+    const prep = prepareReservationSessionAndKeys({
+      store,
+      caseDetail,
+      plan: compiled,
+      member,
+      access,
+      purpose,
+      turnContext,
+      independentBlind: isBlindSolicit,
+      explicitReviewRetry: isBlindSalonRetry,
+      worktreesDir,
+      triggerPostPayload: triggerPayload,
+      baseInputPayload: {
+        brief: compiled.brief,
+        resumeKind: plan.kind,
+        ...(message ? { resumeMessage: message } : {}),
+        ...(plan.consumeReturnHoldAskPostId ? { askPostId: plan.consumeReturnHoldAskPostId } : {}),
+      },
+      priorFallbackSessionKey: priorKeys?.sessionKey,
+      priorFallbackMemoryKey: priorKeys?.memoryKey,
+    });
+    return {
+      runId: prep.runId,
+      memberId: member.id,
+      adapter: member.adapter,
+      purpose,
+      access,
+      workspaceId: defaultWsId,
+      sessionKey: prep.sessionKey,
+      pendingThreadId: prep.pendingThreadId,
+      memoryKey: prep.memoryKey,
+      inputPayload: prep.inputPayload,
+      initialBinding: prep.initialBinding,
+      turnContext,
+    };
+  });
+
+  const triggerPost: ReserveCaseRunsInput['triggerPost'] = isNewSolicit
+    ? {
+        kind: 'question',
+        toMembers: [...plan.targetMembers],
+        payload: triggerPayload,
+      }
+    : {
+        kind: 'note',
+        toMembers: [...plan.targetMembers],
+        payload: triggerPayload,
+      };
+
+  return {
+    caseId,
+    segment,
+    instanceId,
+    kind: 'resume',
+    stage,
+    cycle: plan.cycle,
+    triggerPost,
+    setCurrentQ: isNewSolicit,
+    independentReview: isBlindSolicit,
+    consumeReturnHoldAskPostId: plan.consumeReturnHoldAskPostId,
+    runs,
+  };
+}

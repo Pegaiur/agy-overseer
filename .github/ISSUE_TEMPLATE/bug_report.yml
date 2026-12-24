@@ -8,13 +8,12 @@ body:
       value: |
         > **Privacy & Secret Safety Warning / 隐私与凭据安全提醒**
         > Never paste API keys, `~/.codex/auth.json`, `ANTIGRAVITY_CSRF_TOKEN`, Bearer tokens, or raw unredacted logs/personal file paths.
-        > *(Source checkout users only)* If sharing Sidecar logs from a cloned repo, you can run `node scripts/live.mjs sidecar-logs` (redacts secrets and folds home paths) and review the output before posting.
 
   - type: textarea
     id: summary
     attributes:
       label: What happened?
-      description: Briefly describe the issue and what you were doing (e.g., single task, blind review loop, roundtable discussion, live board, workers.json setup).
+      description: Briefly describe the issue and what you were doing (e.g., single task, blind review loop, roundtable discussion, live board, workers.json setup, v4.4.x -> v5.0.0 upgrade).
       placeholder: Describe the unexpected behavior...
     validations:
       required: true
@@ -43,7 +42,7 @@ body:
     id: ovsr_version
     attributes:
       label: AGY Overseer Version
-      placeholder: "e.g. 4.4.1"
+      placeholder: "e.g. 5.0.0"
     validations:
       required: true
 
@@ -51,8 +50,8 @@ body:
     id: environment
     attributes:
       label: Environment (OS, Node.js, Antigravity Desktop)
-      description: Windows + Antigravity Desktop is currently the primary verified platform.
-      placeholder: "e.g. Windows 11, Node v22.14.0, Antigravity Desktop ..."
+      description: Windows + Antigravity Desktop is currently the primary verified platform (runtime requires Node >= 22.13.0; dev/CI requires Node >= 22.18.0).
+      placeholder: "e.g. Windows 11, Node v22.22.0, Antigravity Desktop ..."
     validations:
       required: true
 
@@ -70,7 +69,7 @@ body:
     id: logs
     attributes:
       label: Redacted Error Message / Diagnostic Output
-      description: Paste only redacted error snippets (or redacted output from `node scripts/live.mjs sidecar-logs` if running from a source checkout). Remove any private paths or tokens.
+      description: Paste only redacted error snippets or `overseer_query` / doctor output. Remove any private paths or tokens.
       render: text
 
   - type: checkboxes
@@ -79,6 +78,4 @@ body:
       label: Pre-Submission Checklist
       options:
         - label: I have removed all API keys, auth.json contents, tokens, and personal/private file paths from this report.
-          required: true
-        - label: I confirmed this issue is not in the intentionally broken test fixture (`fixtures/panel-bug-app/`).
           required: true

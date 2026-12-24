@@ -1,9 +1,10 @@
 # Dependencies & build outputs
 node_modules/
 dist/
-plugin/dist/
+runtime/
 coverage/
 *.tgz
+*.tsbuildinfo
 
 # Local dev & runtime artifacts
 .local/

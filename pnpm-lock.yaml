@@ -7,20 +7,99 @@ settings:
 importers:
 
   .:
+    devDependencies:
+      '@ovsr/drivers':
+        specifier: workspace:*
+        version: link:packages/drivers
+      '@ovsr/mcp':
+        specifier: workspace:*
+        version: link:packages/mcp
+      '@ovsr/platform':
+        specifier: workspace:*
+        version: link:packages/platform
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:packages/protocol
+      '@ovsr/sidecar':
+        specifier: workspace:*
+        version: link:packages/sidecar
+      '@ovsr/store':
+        specifier: workspace:*
+        version: link:packages/store
+      '@ovsr/ui':
+        specifier: workspace:*
+        version: link:packages/ui
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      esbuild:
+        specifier: ^0.25.12
+        version: 0.25.12
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  packages/drivers:
+    dependencies:
+      '@ovsr/platform':
+        specifier: workspace:*
+        version: link:../platform
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/mcp:
+    dependencies:
+      '@ovsr/platform':
+        specifier: workspace:*
+        version: link:../platform
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/platform:
+    dependencies:
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/protocol: {}
+
+  packages/sidecar:
+    dependencies:
+      '@ovsr/drivers':
+        specifier: workspace:*
+        version: link:../drivers
+      '@ovsr/platform':
+        specifier: workspace:*
+        version: link:../platform
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@ovsr/store':
+        specifier: workspace:*
+        version: link:../store
+
+  packages/store:
+    dependencies:
+      '@ovsr/platform':
+        specifier: workspace:*
+        version: link:../platform
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/ui:
     dependencies:
       '@modelcontextprotocol/ext-apps':
-        specifier: ^1.0.0
+        specifier: ^1.7.5
         version: 1.7.5(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(zod@3.25.76)
-      '@modelcontextprotocol/sdk':
-        specifier: ^1.12.0
-        version: 1.32.2(zod@3.25.76)
+      '@ovsr/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       zod:
-        specifier: ^3.25.0
+        specifier: ^3.25.76
         version: 3.25.76
-    devDependencies:
-      esbuild:
-        specifier: ^0.25.0
-        version: 0.25.12
 
 packages:
 
@@ -212,6 +291,9 @@ packages:
 
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
+
+  '@types/node@22.20.8':
+    resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
 
   accepts@2.0.0:
     resolution: {integrity: sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng==}
@@ -543,6 +625,14 @@ packages:
     resolution: {integrity: sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA==}
     engines: {node: '>= 18'}
 
+  typescript@5.9.3:
+    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
+    engines: {node: '>=14.17'}
+    hasBin: true
+
+  undici-types@6.21.0:
+    resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
+
   unpipe@1.0.0:
     resolution: {integrity: sha512-pjy2bYhSsufwWlKwPc+l3cN7+wuJlK6uz0YdJEOlQDbl6jo/YlPi4mb8agUkVC8BF7V8NuzeyPNqRksA3hztKQ==}
     engines: {node: '>= 0.8'}
@@ -680,6 +770,10 @@ snapshots:
       - supports-color
 
   '@standard-schema/spec@1.1.0': {}
+
+  '@types/node@22.20.8':
+    dependencies:
+      undici-types: 6.21.0
 
   accepts@2.0.0:
     dependencies:
@@ -1066,6 +1160,10 @@ snapshots:
       content-type: 2.1.0
       media-typer: 1.1.1
       mime-types: 3.0.2
+
+  typescript@5.9.3: {}
+
+  undici-types@6.21.0: {}
 
   unpipe@1.0.0: {}
 

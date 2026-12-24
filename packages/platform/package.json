@@ -1,0 +1,14 @@
+{
+  "name": "@ovsr/platform",
+  "version": "5.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./ipc": "./src/ipc.ts",
+    "./doctor": "./src/doctor.ts"
+  },
+  "dependencies": {
+    "@ovsr/protocol": "workspace:*"
+  }
+}

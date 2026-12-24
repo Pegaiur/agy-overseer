@@ -1,49 +1,91 @@
-# agy-overseer — 项目代理指南
+# AGY Overseer — 项目代理指南
 
-> 仅当用户明确要求安装、升级或检查正式发行版 OVSR 时，先读仓根 [INSTALL.md](./INSTALL.md)，跳过下方开发构建与联调命令。
+## 项目定位
 
-## 项目概述
+**AGY Overseer（OVSR）v5** 是面向 **Antigravity Desktop App** 的多代理异构协作插件的 7 包 TypeScript workspace 净室实现（`Pegaiur/agy-overseer`）。
 
-**agy-overseer** 是面向 **Antigravity Desktop App** 的中立、无感安装、纯竞态治理的多代理异构协作编排插件仓库（现行 **v4 精简协作架构**，`Case + Workspace + Run + Post` 四表三态）：
-- **技术栈**：Node.js >= 22.13.0（ESM、内置免标志 `node:sqlite`、`node:test`）、pnpm、`esbuild`（单文件 MCP App 看板 HTML 与自包含 ESM 运行入口）。零原生 `.NET` 编译链、零运行期 `node_modules`。
-- **关键文档**：工程契约 [docs/impl-contract.md](docs/impl-contract.md) · 宿主核实档案 [docs/agy-api-dossier.md](docs/agy-api-dossier.md) · 用户安装指南 [INSTALL.md](INSTALL.md)。
-- **诚实声明**：① 当前版本为 **`4.4.1`**，后续发版统一通过 `pnpm run version:bump` 管理；② **Hermes ACP 驱动已完成 Windows 实机与全链路验证**（默认继承用户 Hermes home + 会话级隔离与逻辑 `memoryKey` 互斥，仅显式指定 `hermesHome` 时覆写 `HERMES_HOME`）；③ Windows Antigravity Desktop App 为首要验证平台，**非 Windows 平台尚未实机验证**。
+- **技术栈基线**：
+  - 开发 / CI：Node.js `>=22.18.0`（原生 Type Stripping 免构建直跑 `.ts` + `node:test`）、pnpm workspace、`typescript >=5.8`（`tsc --noEmit`）
+  - 终端用户发行包：11 文件纯静态单层插件包、服务端运行期零 `node_modules`（仅依赖 `node:*`）、终端用户运行基线 Node.js `>=22.13.0`
 
-## 核心规则
+## 核心红线
 
-1. **中文注释与提交**：代码注释、中文文档与 Git 提交信息默认使用中文（Conventional Commits）。
-2. **绝不触碰历史环境**：禁止修改 `~/.codex` 现有配置或 `~/.gemini/config/config.json`；插件安装仅限 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`。
-3. **敏感信息脱敏**：绝不读取或打印 `~/.codex/auth.json`、任何 API Key 或 `ANTIGRAVITY_CSRF_TOKEN` 原值。
-4. **纯竞态内核与两项非权限防呆**：宿主 Harness 负责一切权限与审批；OVSR 仅守并发与竞态（独立 `overseer-v4.sqlite` 单写锁、幂等、`BUSY`、`STALE_CONTROL`、盲审齐卷广播可见性、进程树诚实停稳）以及两项非权限防呆：① 非空 `AGY_OVERSEER_WORKER_ROLE`（空串/纯空白放行，`--mode=peer` 仅暴露单工具 `ask_peer`）防递归；② 本地 IPC `instanceId` 防轮换串台。
-5. **`worktree` 新建硬边界**：同检出活跃写冲突一律返回 `BUSY`，严禁静默自动建 `worktree`；新建 `worktree` 必须经用户明确授权，禁自动清理、合并或推送；`review_loop`/`consult` 支持既有工作树原树重挂（`reuse`）。
-6. **单向依赖分层**：`shared → platform → store → adapters → ctl → sidecar → mcp → ui`（跨层复用逻辑须落入依赖方向允许的最底层，避免原地复制）：
-   - `src/shared/`：纯常量、Schema、状态机、`case.mjs`/`protocol-resume.mjs`/`peer.mjs`/`workers.mjs` v2（除 `paths.mjs` 仅用 `node:path` 外零 Node 内置依赖、零 I/O）。
-   - `src/platform/`：无状态 OS/FS I/O、环境黑名单清洗、可执行探测、Git 探测、进程树停稳 `process-tree.mjs` 与 `codex-stdio.mjs`（仅依赖 `src/shared/`）。
-   - `src/store/`：`overseer-v4.sqlite`（`SCHEMA_VERSION = 5`）四表单写者账本与单点盲审过滤 `visibility.mjs`。
-   - `src/adapters/`：公共 ACP 传输/会话层、`driver-registry.mjs`、平级驱动（`agy-acp*`/`codex-gpt*`/`hermes-acp.mjs`）、`worktrees.mjs`（`reuse` 与 `scope`）与 `source-context.mjs`。
-   - `src/ctl/`：`workers.mjs`、`doctor.mjs`（只读诊断）、`sidecar-client.mjs`、`bundle-manifest.mjs`、`errors.mjs`。
-   - `src/sidecar/`：本地按需单实例常驻进程（`case-*` 引擎、`peer.mjs`/`peer-inline.mjs`、`ipcMajor: 4` 兼容旧代、`activeHttpRequests` 排空、`workers.json` 热读）。
-   - `src/mcp/`：薄 MCP Server（恒列 10 工具、双向 `roots/list`、按需单飞懒拉起、`peer-server.mjs`、`wait-*` 与 `ui://` 资源）。
-   - `src/ui/`：8 模块纯浏览器无环源码（严禁导入 `contract.mjs`/`tool-defs.mjs`/`case.mjs`/`peer.mjs`/`paths.mjs`）。
-7. **已彻底拆除模块（严禁重新引入）**：`src/shared/policy.mjs`、`src/shared/salon.mjs`、`src/ctl/config.mjs`、`src/ui/salon-card.mjs`、`native/win-acl-check.cs`、`native/win-job-runner.cs`、`src/adapters/win-job.mjs`、`src/sidecar/worktree-retention-target.mjs`、`plugin/runtime/setup.mjs`、`plugin/runtime/wait-run.mjs`、`scripts/deploy.mjs`、`scripts/lib/configure-policy.mjs` 与 `plugin/sidecars/daemon/`。
-8. **信任边界与诚实状态**：仅在外部边界校验，审查按宿主负责权限与审批、OVSR 仅守竞态/状态真实性/防递归/IPC 防串台的边界判断；严禁伪造取消成功、静默降档模型或忽略缺失证据（证据不足一律落 `unknown`，遗留占位须经 `release` 显式清除）。
-9. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
+1. **中文注释与提交**：代码注释、文档与 Git 提交信息默认使用中文（Conventional Commits）。
+2. **并行零干扰红线**：开发与测试一律使用独立隔离目录与 `next` profile，严禁覆写 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`，严禁干扰现役 Sidecar 或读写现役 `overseer-v4.sqlite`；严禁修改 `~/.codex` 或 `~/.gemini/config/config.json`。
+3. **敏感信息脱敏**：绝不读取或打印 `~/.codex/auth.json`、任何 API Key 或 `ANTIGRAVITY_CSRF_TOKEN` 原值；严禁在仓内代码、测试或发行产物中泄漏个人本机绝对路径。
+4. **纯竞态内核**：目录访问、文件读写与工具审批归宿主 Harness；OVSR 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。
+5. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
+6. **TypeScript 原生擦除与单文件纪律**：
+   - 启用 `strict`、`noEmit`、`erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`；
+   - 禁 `enum`、参数属性、运行期 `namespace` 与自定义路径别名；相对导入一律写磁盘真实 `.ts` 后缀；
+   - 浏览器 UI 代码（`packages/ui`）使用独立浏览器 `tsconfig`（`types: []`，禁隐式 `@types/node` 泄漏）；
+   - 生产与测试单文件硬上限 `<= 800` 行。
 
-## 构建、版本隔离与仓库结构
+## 活体 Spec 索引
 
-- **统一静态包**：`scripts/build.mjs` 输出单文件 `plugin/dist/board.html` 与 11 文件纯静态单层目录 `dist/agy-overseer/`（含 `skills/overseer/workers-config.md` 与仅依赖 `node:*` 的 `runtime/run-mcp.mjs` / `runtime/run-sidecar.mjs`，零 `node_modules`、零 `.exe`、无 `disabled`）。
-- **发行验包**：`scripts/release.mjs` 装配同构 `dist/release/agy-overseer-v<version>-win-local.zip` 与 `.sha256`，并经 `verifyReleaseArchive` 校验白名单、零路径泄漏、零废弃文件与纯 `node:*` 导入。
-- **版本隔离纪律**：版本号单一真相源与同步门禁位于 `scripts/version.mjs`（测试 `tests/unit/scripts/version.test.mjs`）；`scripts/build.mjs` 与 `scripts/release.mjs` 必须保留 `buildAll`、`assembleRelease` 导出与 `checkVersionSync` fail-fast 抛错语义。常规代码变更不得修改 `scripts/version.mjs` 或手动多处改版本号；统一发版通过 `pnpm run version:bump` / `sync` 执行。
-- **顶层目录速览**：`src/`（上方 8 层源码）· `plugin/`（清单、`mcp_config.json`、`rules/`、`skills/`、runtime 包装）· `scripts/`（`build`/`release`/`version`/`live`/`lib/*`/`probes/*`）· `tests/`（`architecture`/`unit`/`integration`/`system`/`support`/`live`）· `docs/`（`impl-contract.md`、`agy-api-dossier.md`）· `fixtures/`（故意故障验收样例 `panel-bug-app`）· `.agents/`（仓内开发 Skill，绝不进发布包）· `.github/`（Issue/PR 模板与 CI）。
+> 采用 **Concliude-Lite 轻量活体 Spec**（先轻后重，不够再加）。3 列常青表**不设版本列与日期列**，避免双写漂移；本表与 `docs/specs/*.md` 由 [spec-guard.test.ts](tests/architecture/spec-guard.test.ts) 双向校验。
+> Spec 内用路径与符号锚定替代整段代码拷贝（如 `packages/protocol/src/case-plan.ts#compileCasePlan`），重大架构决策记入所属 Spec 文末 `## 变更决策与待偿债务`。
+
+| Spec | 覆盖范围 | 何时必读 |
+| :--- | :--- | :--- |
+| [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
+| [kernel-store.md](docs/specs/kernel-store.md) | 协议核心、`overseer-v4.sqlite` 4 表 `STRICT` Schema、单事务写路径、`unknown`/`release`、`recover()`、8s 停稳与环境清洗 | 修改错误码/意图/结算决策、SQLite Schema/事务/锁、崩溃恢复、进程树停稳或 `.done` 信号前必读 |
+| [drivers.md](docs/specs/drivers.md) | 驱动注册表、公共 ACP、`agy-acp`、图片/Wire 用量、`worktrees`/`ReviewBasis` 三态、统一 `source-context` 与投递记账 | 修改驱动能力/ACP 协议、`agy-acp`、`worktrees`、`source-context` 或 Sidecar 派发装配前必读 |
+| [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审过滤、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
+
+## 轻量文档准入（Tier 0 / 1 / 2）
+
+- **Tier 0 · 日常小修**（单模块 bugfix / 补测试）：**零文档仪式**，不改 Spec、不建 `plan/notes`。
+- **Tier 1 · 单波契约改动**：同提交更新对应 1 份域 Spec，并全查所有同类消费点。
+- **Tier 2 · 多波跨层改造**：创建 `docs/plan-<topic>.md` 与流式笔记 `docs/plan-<topic>-notes.md`；完工回写所属域 Spec 后 `git rm` 二者（确未清偿的活跃残债附位置锚点与偿还条件迁入对应 Spec 文末 `## 变更决策与待偿债务`，清偿即删行）。
+
+```markdown
+<!-- Tier 2 plan/notes 最小骨架（按需选用） -->
+# plan-<topic>
+- 目标与范围 / 验收标准 / 分波清单（checkbox）
+
+# plan-<topic>-notes（仅 4 段，流式追加，完工回写 Spec 后 git rm）
+## 偏离与调整
+## 债务记录（文件#符号 + 偿还条件）
+## 意外发现
+## 阻塞根因
+```
+
+## 目录结构
+
+```text
+agy-overseer/
+├── AGENTS.md                 # 本文件（核心红线 + 活体 Spec 索引 + 轻量准入）
+├── README.md / README.zh-CN.md / INSTALL.md / CHANGELOG.md / CONTRIBUTING.md / SECURITY.md
+├── LICENSE / NOTICE          # MIT 许可证与第三方内联依赖声明
+├── package.json              # 根 pnpm workspace 配置与校验脚本
+├── pnpm-workspace.yaml       # packages/* 工作区声明
+├── tsconfig.base.json / tsconfig.node.json / tsconfig.json
+├── .github/                  # CI、Release 工作流与 Issue/PR 模板
+├── docs/specs/               # 4 份活体域 Spec（与本表双向守卫）
+├── plugin/                   # 插件静态源资产（plugin.json / mcp_config.json / rules / skills）
+├── packages/                 # 7 包单向 DAG workspace
+│   ├── protocol/             # @ovsr/protocol（零 node:* / 零 DOM；含 ./ui 与 ./tools）
+│   ├── platform/             # @ovsr/platform（路径/进程树/IPC/CLI 探测/doctor）
+│   ├── store/                # @ovsr/store（动态 node:sqlite、4 表 STRICT 账本与迁移）
+│   ├── drivers/              # @ovsr/drivers（agy-acp / codex-gpt / hermes-acp / worktrees / source-context）
+│   ├── sidecar/              # @ovsr/sidecar（CaseEngine / SidecarService / peer-inline / entry & bin）
+│   ├── mcp/                  # @ovsr/mcp（stdio MCP Server / wait / submit_wait / peer-server / entry & bin）
+│   └── ui/                   # @ovsr/ui（8+1 纯浏览器零框架看板，独立 browser tsconfig）
+├── scripts/                  # build.ts / release.ts / version.ts / zip.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
+└── tests/                    # architecture / unit / integration / system / live / support
+```
 
 ## 常用验证命令
 
-> 测试写作纪律：优先复用 `tests/support/` 公共搭建与 Fake（普通业务 Fake 默认省略静态 `capabilities`，由生产注册表自动补齐）；测试文件 ≤ 800 行；按行为域归位到 `architecture / unit / integration / system / live`（`unit/shared` 与 `unit/ui` 保持跨平台洁净，禁 `node:sqlite`/`node:http`/`node:child_process`），避免补丁式堆叠与历史前缀命名；同类情况尽量在更底层测完。
-
-- 架构门禁 + 单元测试（沙盒内）：`pnpm test`
-- 跨平台可移植单测（`shared + ui`，沙盒内）：`pnpm run test:portable`
-- 集成测试 / 系统测试 / 全量离线测试（沙盒内）：`pnpm run test:integration` · `pnpm run test:system` · `pnpm run test:all`
-- 构建静态包 / 装配发行 ZIP：`pnpm run build` · `pnpm run release`
-- 版本一致性校验与推算：`pnpm run version:check` · `pnpm run version:plan` · `pnpm run version:bump`
-- 实机开发安装与热重载（需越出沙盒且 Desktop 运行中）：`node scripts/live.mjs reload-dev` / `reload-sidecar` / `<preflight|ls-plugins|install-plugin|uninstall-plugin|refresh-mcp|sidecar-logs|probe-script|test-live|workers-list|workers-check|workers-probe|configure-workers>`
-- 只读脱敏诊断模块：`src/ctl/doctor.mjs`（导出 `runDoctor`，不作为 `live.mjs` 子命令）。
+```bash
+pnpm run typecheck      # 三分层 tsc --noEmit 全仓类型检查
+pnpm run version:check  # 根/协议/7 子包/plugin.json 版本同步与规范键校验
+pnpm run test:spec      # 仅运行 Spec 索引与路径守卫
+pnpm run test:portable  # 跨平台纯逻辑单测（protocol + ui）
+pnpm test               # 架构守卫 + 全部单元测试（离线）
+pnpm run test:all       # 全量离线测试（architecture + unit + integration + system）
+pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
+pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
+pnpm run live           # 隔离实机联调（仅 --profile=next，独立于离线 CI）
+```

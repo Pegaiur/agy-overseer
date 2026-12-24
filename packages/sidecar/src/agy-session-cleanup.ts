@@ -1,0 +1,127 @@
+// packages/sidecar/src/agy-session-cleanup.ts — 闭案 AGY 持久会话目录安全回收与启动异常日志脱敏
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { isActiveRunStatus } from '@ovsr/protocol';
+import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
+import type { StoreHandle } from '@ovsr/store';
+
+const AUTH_SCHEME_RE = /\b(authorization\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest)\s+[^\s"',;}\]\r\n]+/gi;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SENSITIVE_KV_RE =
+  /\b((?:ANTIGRAVITY_[A-Z0-9_]+|[A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|csrf[_-]?token|peer[_-]?token|secret|password|passwd))\s*[:=]\s*["']?)[^\s"',;}\]\r\n]+/gi;
+
+/** 脱敏启动/结算异常日志（剥离控制字符并遮蔽凭据与敏感环境变量值）。 */
+export function sanitizeEngineLogText(raw: unknown, maxChars = 200): string {
+  const text = raw instanceof Error ? raw.message : String(raw ?? '');
+  return text
+    .replace(AUTH_SCHEME_RE, '$1[REDACTED]')
+    .replace(BEARER_RE, 'Bearer [REDACTED]')
+    .replace(SENSITIVE_KV_RE, '$1[REDACTED]')
+    .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
+    .trim()
+    .slice(0, maxChars);
+}
+
+export interface AgySessionCleanupResult {
+  readonly removedDirs: readonly string[];
+  readonly skippedDirs: readonly string[];
+}
+
+/**
+ * 闭案后安全清理本 Case 的 AGY 持久会话目录（`<worktreesDir>/gemini-case-<safeCase>-m<slot>`）：
+ * - 严格锚定在 realpath(worktreesDir) 内，拒绝符号链接 / Junction 逃逸；
+ * - 任一槽位仍存在活跃运行或未释放 unknown 占位时跳过该槽位，严禁破坏仍在运行的进程或未核实占位。
+ */
+export function cleanupClosedCaseAgySessionDirs(params: {
+  readonly store: StoreHandle;
+  readonly caseId: string;
+  readonly worktreesDir?: string;
+  readonly platform?: NodeJS.Platform;
+}): AgySessionCleanupResult {
+  const { store, caseId, worktreesDir } = params;
+  const platform = params.platform ?? process.platform;
+  if (!worktreesDir || worktreesDir.trim().length === 0) {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+
+  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 500 });
+  if (!caseDetail || caseDetail.state !== 'closed') {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+
+  const realRoot = realpathSafe(worktreesDir);
+  const safeCase = caseId.replace(/[^A-Za-z0-9._-]/g, '_');
+  const slotPrefix = `gemini-case-${safeCase}-m`;
+
+  const lockedSessionKeys = new Set<string>();
+  const lockedDirs = new Set<string>();
+  const candidateDirs = new Set<string>();
+
+  for (const r of caseDetail.runs) {
+    const detail = store.queryRunDetail(r.runId, 'internal_gather');
+    if (!detail) continue;
+    const isLocked =
+      isActiveRunStatus(detail.status) ||
+      (detail.status === 'unknown' && detail.releasedAt === null);
+
+    const gDir =
+      typeof detail.binding['geminiDir'] === 'string' && detail.binding['geminiDir'].trim().length > 0
+        ? detail.binding['geminiDir'].trim()
+        : null;
+    if (gDir && path.basename(gDir).startsWith(slotPrefix)) {
+      candidateDirs.add(gDir);
+      if (isLocked) lockedDirs.add(foldPathKey(realpathSafe(gDir), platform));
+    }
+    if (isLocked && detail.sessionKey) {
+      lockedSessionKeys.add(detail.sessionKey);
+    }
+  }
+
+  // 兜底枚举 1..8 成员槽位持久目录（兼容运行已无 binding.geminiDir 仍留存的物理目录）
+  for (let slot = 1; slot <= 8; slot += 1) {
+    const expected = computePersistentGeminiDir(realRoot, caseId, slot);
+    const key = computePersistentSessionKey(caseId, slot);
+    if (lockedSessionKeys.has(key)) {
+      lockedDirs.add(foldPathKey(expected, platform));
+      continue;
+    }
+    if (fs.existsSync(expected)) {
+      candidateDirs.add(expected);
+    }
+  }
+
+  const removedDirs: string[] = [];
+  const skippedDirs: string[] = [];
+
+  for (const dir of candidateDirs) {
+    const absDir = path.resolve(dir);
+    if (!fs.existsSync(absDir)) continue;
+    try {
+      if (fs.lstatSync(absDir).isSymbolicLink()) {
+        skippedDirs.push(absDir);
+        continue;
+      }
+      const realDir = realpathSafe(absDir);
+      if (
+        !isWithinRootWin(realDir, realRoot) ||
+        foldPathKey(realDir, platform) === foldPathKey(realRoot, platform) ||
+        !path.basename(realDir).startsWith(slotPrefix)
+      ) {
+        skippedDirs.push(absDir);
+        continue;
+      }
+      if (lockedDirs.has(foldPathKey(realDir, platform))) {
+        skippedDirs.push(realDir);
+        continue;
+      }
+      fs.rmSync(realDir, { recursive: true, force: true });
+      removedDirs.push(realDir);
+    } catch {
+      skippedDirs.push(absDir);
+    }
+  }
+
+  return { removedDirs, skippedDirs };
+}

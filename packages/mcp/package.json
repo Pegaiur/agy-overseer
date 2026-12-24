@@ -1,0 +1,14 @@
+{
+  "name": "@ovsr/mcp",
+  "version": "5.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./entry": "./src/entry.ts"
+  },
+  "dependencies": {
+    "@ovsr/protocol": "workspace:*",
+    "@ovsr/platform": "workspace:*"
+  }
+}

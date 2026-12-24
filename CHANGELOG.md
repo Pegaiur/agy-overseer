@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [5.0.0]
+
+### Changed
+- **Clean-Room TypeScript 7-Package Architecture**: Rewrote AGY Overseer from the ground up as a strict, zero-circular-dependency 7-package TypeScript workspace (`@ovsr/protocol`, `@ovsr/platform`, `@ovsr/store`, `@ovsr/drivers`, `@ovsr/sidecar`, `@ovsr/mcp`, `@ovsr/ui`) using Node.js `>=22.18.0` native Type Stripping for development/CI while preserving the self-contained 11-file pure-static bundle with zero runtime `node_modules` for end users (Node.js `>=22.13.0` target runtime).
+- **Zero-Framework Modular Browser Board (`@ovsr/ui`)**: Rebuilt the single-file MCP App board (`dist/board.html`) into 8 acyclic browser modules + isolated `boot.ts` with responsive split-pane / narrow inline-detail layout, safe bounded DOM Markdown rendering, strict HTML-injection prohibitions, and `node:vm` syntax verification.
+- **Pure-Node Deterministic Release Pipeline & Dual-Profile Isolation**: Replaced external zip tooling with pure-Node ZIP32 packaging and strict `verifyReleaseArchive` integrity/AST/path-leakage verification; added physical `next` vs `release` profile isolation across plugin names, MCP server names, board resource URIs, data dirs, and temp worktree dirs.
+- **Streamlined CLI Discovery Environment Variables**: Standardized Codex CLI override to `CODEX_CLI_PATH` (removing legacy `CODEX_EXE` and TOML overrides), kept `HERMES_CLI_PATH`, and delegated `agy` and `git` discovery directly to Desktop process `PATH` (removing `AGY_EXE` and `GIT_EXE`). See the environment variable migration table in [INSTALL.md](./INSTALL.md).
+
+### Added
+- **Atomic In-Place `v4.3 / v4.4.x → v5.0.0` Ledger Migration**: Opening an existing `v4.3.0` / `v4.4.x` `overseer-v4.sqlite` automatically writes and verifies a `.v43-backup.sqlite` cold backup, then atomically migrates timestamps (`INTEGER` → ISO `TEXT`) and post kinds (`solicit`/`broadcast`/`ask`/`handover` → `question`/`gather`) while preserving `posts.id` continuity, `sqlite_sequence`, and unpublished blind-review redaction.
+- **Legacy Sidecar Coexistence Guard**: Detects active legacy v4 Sidecar lock/IPC files (`sidecar-ipc.json`, `sidecar-lock.sqlite`) and fails closed with `BUSY` (`legacy_sidecar_active` / `legacy_sidecar_lock_active`) to prevent dual-Sidecar database contention during upgrades.
+- **Living Architecture Specs & Guard Suites**: Established 4 living domain specs under `docs/specs/` (`runtime-packaging.md`, `kernel-store.md`, `drivers.md`, `case-protocol.md`) guarded by automated layering, AST, doc-example, and spec-index tests.
+- **Configurable Driver Probe Timeout (`workers.json` & Env)**: Raised the default CLI probe timeout from `2500ms` to `15000ms` to accommodate cold Windows CLI startups (such as `hermes acp --help`), added hot-reloaded top-level `probeTimeoutMs` (`1000`–`60000` ms) in `workers.json` v2 plus `OVSR_DRIVER_PROBE_TIMEOUT_MS` env override, and aligned MCP IPC timeouts for probe-bearing queries, `reconcile`, and dispatches.
+
+### Fixed
+- **Inline `ovsr-peer` Compatibility with `hermes-acp`**: Included required `env: []` on the injected `ovsr-peer` MCP server entry during `session/new` so inline peer turns work reliably on `hermes-acp`.
+- **Migrated Windows v4.4.x Worktree `reuse` Re-Attachment**: Recovered missing `sourceCheckoutRoot` from deterministic historical case/run or direct-workspace ownership during migration and reuse resolution, and normalized `checkoutKey` slash/case comparison in `prepareRunBeforeDriverStart` so migrated Windows backslash worktree keys re-attach cleanly without relaxing real cross-repo or identity-drift rejection.
+- **Windows CLI Discovery Parity (`v4.4.1`)**: Prioritized `HERMES_CLI_PATH` → `PATH` → `commonPaths` in `resolveHermesExecutable`, and restricted Windows executable auto-discovery to `.exe`/`.cmd`/`.bat`/`.com` intersected with `PATHEXT` so `.js`/`.vbs` scripts never hijack binary resolution.
+- **Cross-Version Project & Workspace Merging**: Folded Windows slash/drive-case differences when deduplicating `direct` workspaces and grouping project summaries across legacy readable IDs and hash IDs.
+
+### Upgrade & Rollback Notes
+- Back up `PLUGIN_DATA` (and any unmerged worktrees under `%TEMP%\agy-overseer-worktrees`) before starting `v5.0.0` for the first time. Rolling back to `v4.4.x` **must** restore the pre-upgrade `PLUGIN_DATA` snapshot because the migrated v5 SQLite database still satisfies `v4.4.1`'s basic schema check. See [INSTALL.md](./INSTALL.md).
+
 ## [4.4.1]
 
 ### Fixed
@@ -49,23 +72,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **Built-in slot rebinding in `workers.json` v2**: All 4 built-in slots (`worker`, `heavy-worker`, `agy-expert`, `gpt-expert`) can now override `adapter` to any registered driver (`agy-acp`, `codex-gpt`, `hermes-acp`).
-- **Top-level `driverPriority`**: Stable catalog ordering and unavailable-driver `alternatives` recommendation order without ever silently downgrading or switching drivers, with isolated fallback warnings on invalid entries, plus `node scripts/live.mjs configure-workers priority`.
+- **Top-level `driverPriority`**: Stable catalog ordering and unavailable-driver `alternatives` recommendation order without ever silently downgrading or switching drivers, with isolated fallback warnings on invalid entries.
 - **Bundled configuration guide**: Added [workers-config.md](./plugin/skills/overseer/workers-config.md) directly inside the 11-file pure static bundle.
 
 ### Changed
-- Routed capabilities, dispatch parameter validation, snapshot freezing, and zero-prompt `workers-probe` checks dynamically against each slot's effective `adapter`.
+- Routed capabilities, dispatch parameter validation, snapshot freezing, and zero-prompt worker probing dynamically against each slot's effective `adapter`.
 - Preserved idempotent replay lookup precedence and froze single `start` snapshots across hot `workers.json` rebinding.
 - Automatically cleared incompatible `label` and `purposeHint` overrides when rebinding `gpt-expert` back to `codex-gpt`, and aligned driver-specific parameter boundaries (such as rejecting `ephemeral: false` on `hermes-acp`).
 
 ## [4.1.0]
 
 ### Added
-- **Hermes Agent ACP driver (`hermes-acp`) verified on Windows**: Inherits the user's Hermes home by default with `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` session-level isolation and logical `memoryKey` mutual exclusion (overriding `HERMES_HOME` only when `hermesHome` is explicitly configured). Supports unique `provider:model` suffix matching, `edit_approval_policy="workspace_session"` for write tasks, fail-closed `"ask"` downgrade for read-only tasks, a 45s default RPC timeout, and zero-prompt handshake probing in `workers-probe`.
+- **Hermes Agent ACP driver (`hermes-acp`) verified on Windows**: Inherits the user's Hermes home by default with `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` session-level isolation and logical `memoryKey` mutual exclusion (overriding `HERMES_HOME` only when `hermesHome` is explicitly configured). Supports unique `provider:model` suffix matching, `edit_approval_policy="workspace_session"` for write tasks, fail-closed `"ask"` downgrade for read-only tasks, a 45s default RPC timeout, and zero-prompt handshake probing.
 - Live board waiting-convergence states and stop controls for active child runs.
 
 ### Changed
 - Enabled `peerMode: "inline"` by default on multi-member templates and `inlinePeer: true` by default on built-in ACP slots (with `codex-gpt` silently falling back to end-of-turn `ovsr-action`), persisting and displaying `execution.inlinePeerActive`.
-- Improved `codex-gpt` thread titles, full JSON projection for MCP queries, `consult` / blind-review `solicit` directive forwarding, multi-line `ovsr-action` parsing, and `workers` CLI v2 flags.
+- Improved `codex-gpt` thread titles, full JSON projection for MCP queries, `consult` / blind-review directive forwarding, multi-line `ovsr-action` parsing, and `workers.json` v2 support.
 
 ### Fixed
 - Hardened inline `ovsr-peer/ask_peer` allowlisting and synchronization in `agy-acp`, cancellation handling in `peer-server`, history-replay suppression and config retention during `hermes-acp` `session/resume`, and `salon` convergence hints.
@@ -75,7 +98,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Lean Collaboration Architecture (`Case + Workspace + Run + Post`)**: New isolated `overseer-v4.sqlite` ledger (`SCHEMA_VERSION = 5`) and `runs-v4/` artifact storage with minimal 3-row single-dispatch writes.
 - **Unified `overseer_case` orchestration**: Supports `single`, `consult`, `review_loop`, and `salon` templates (`start` / `pause` / `resume` / `close` / `release`), including explicit `release` for crash-recovered `unknown` holds.
-- **Single-point blind-review visibility filtering**: Masks unpublished independent-review replies, previews, and artifact links across all read and board paths until a single `broadcast` post reveals the full set.
+- **Single-point blind-review visibility filtering**: Masks unpublished independent-review replies, previews, and artifact links across all read and board paths until a single broadcast/gather reveals the full set.
 - **In-place worktree re-attachment (`reuse`) & `scope` freezing**: Allows `review_loop` and `consult` rework rounds to reuse existing worktrees without silently creating new ones, while scoping diffs and disclosing out-of-scope edits.
 - **First-class driver registry & worker-to-worker communication**: Unified `agy-acp`, `codex-gpt`, and `hermes-acp` registration with `workers.json` v2 (in-memory compatible with v1), end-of-turn `ovsr-action`, and optional inline single-tool `peer-mcp` (`run-mcp.mjs --mode=peer`).
 - Rebuilt MCP App live board case view (`case-card`).
@@ -96,7 +119,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.4.1...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v5.0.0...HEAD
+[5.0.0]: https://github.com/Pegaiur/agy-overseer/compare/v4.4.1...v5.0.0
 [4.4.1]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.1
 [4.4.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.0
 [4.3.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.3.0

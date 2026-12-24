@@ -1,0 +1,14 @@
+{
+  "name": "@ovsr/drivers",
+  "version": "5.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./probe": "./src/probe.ts"
+  },
+  "dependencies": {
+    "@ovsr/protocol": "workspace:*",
+    "@ovsr/platform": "workspace:*"
+  }
+}

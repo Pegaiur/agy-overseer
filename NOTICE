@@ -18,7 +18,7 @@ AGY Overseer 是**独立第三方开源项目**，非官方发行物，与 Googl
 
 ## UI 看板构建与内联依赖
 
-发行包内的单文件看板 `dist/board.html` 在维护者构建阶段经 `esbuild` 打包生成。通过 `esbuild` metafile 实测，以下 **4 个第三方软件包**被实际内联至 `dist/board.html` 产物中：
+发行包内的单文件看板 `dist/board.html` 在维护者构建阶段经 `esbuild` 打包生成。通过 `pnpm-lock.yaml` 与 `esbuild` metafile 实测，以下 **4 个第三方软件包**被实际内联至 `dist/board.html` 产物中：
 
 | 软件包 | 实测版本 | 实际许可 | 上游版权 / 说明 |
 |---|---|---|---|

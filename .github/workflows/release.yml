@@ -26,23 +26,31 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js (>=22.18.0)
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'pnpm'
+
+      - name: Verify Node.js >= 22.18.0
+        run: |
+          node -e "const [maj,min]=process.versions.node.split('.').map(Number); if (maj < 22 || (maj === 22 && min < 18)) { console.error('Requires Node >= 22.18.0, got ' + process.version); process.exit(1); } console.log('Node ' + process.version);"
+
+      # scripts/version.ts 顶层静态导入 @ovsr/protocol，必须先安装 workspace 依赖再校验 Tag
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
 
       - name: Validate release tag matches package.json version
         id: meta
         run: |
           @'
           import fs from 'node:fs';
-          import { SEMVER_RE } from './scripts/version.mjs';
+          import { isValidSemver } from './scripts/version.ts';
 
           const tag = process.env.GITHUB_REF_NAME ?? '';
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           const version = pkg?.version;
-          if (typeof version !== 'string' || !SEMVER_RE.test(version)) {
+          if (typeof version !== 'string' || !isValidSemver(version)) {
             throw new Error(`Invalid package.json version: ${String(version)}`);
           }
           const expectedTag = `v${version}`;
@@ -68,13 +76,13 @@ jobs:
           '@ | node --input-type=module
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Install dependencies (frozen lockfile)
-        run: pnpm install --frozen-lockfile
+      - name: TypeScript typecheck
+        run: pnpm run typecheck
 
       - name: Check version sync
         run: pnpm run version:check
 
-      - name: Run unit and integration tests
+      - name: Run full offline test suite
         run: pnpm run test:all
 
       - name: Build static bundle

@@ -1,0 +1,163 @@
+# drivers — 三平级驱动、公共 ACP、`worktrees`、`workers.json` v2、会话规划与统一 `source-context` 契约
+
+> 覆盖域：`DriverRegistry` 三平级静态/探测能力交集与 `./probe`、公共 ACP 传输/会话/生命周期、`agy-acp` / `codex-gpt` / `hermes-acp` 三平级真实驱动、Codex `ephemeral` 三态与离线只读 `reconcile`、`workers.json` v2 异步单飞热读、共享会话归属规划器与跨轮 `delta` 去重、`worktrees`（建树、原树只读重挂、`scope` 裁剪与 `ReviewBasis` 三态）及唯一 `source-context`（贯通 `entryPaths` 与投递后记账）。
+
+## 边界红线
+
+1. **三平级驱动严禁静默降档与 `workers.json` v2 只读热加载红线**：
+   - `agy-acp`、`codex-gpt`、`hermes-acp` 三驱动平级管理；有效能力由静态声明与探测结果求交集（布尔能力只收窄不放宽，`stop` 冲突取 `null`，`memoryIsolation` 冲突取 `none` 并同步清零 `defaultMemoryScope`）。
+   - 请求能力不满足或驱动不可用时返回 `UNSUPPORTED` 并附按 `driverPriority` 稳定排序的可用 `alternatives`/`candidates`（仅供报错提示），**严禁自动替换其他驱动**。
+   - `workerId`/`profile` 命中已禁用槽位优先报 `INVALID_INPUT/worker_disabled`，缺失 `custom-*` 报 `INVALID_INPUT/worker_preset_missing`。
+   - `<pluginDataDir>/workers.json` 按需异步单飞热读（无 mtime/TTL 缓存）；缺失回退默认四槽 `revision: 0`，损坏/不可读/非普通文件/超 `1 MiB`/顶层非法回退上一有效快照或默认并附 `workerWarnings`。
+   - v1 仅内存归一化为 v2 **绝不写回磁盘**；单次 `start` 固定不可变快照并将冻结 `snapshotVersion: 1` 落盘 `runs.execution_json`，历史 Run 不随热改漂移。
+2. **`session/resume` 禁降 `session/new`、Codex 连续性保护与 `preStartBlocked` 退预算红线**：
+   - ACP 存在 `resumeSessionId` 或 `sessionId` 时只允许调用 `session/resume`；RPC 失败或返回不匹配 ID 一律落 `blocked/resume_failed`，**同一 Run 绝不退回 `session/new`**。
+   - Codex 续聊前 `thread/read` 检出外部活跃或新轮（或发前被抢占）落 `blocked/external_thread_activity` 退还预算且**绝不新开线程**，下次合法推进以 `prior_blocked` 冷启。
+   - 仅当命中 `PRE_START_BLOCKED_REASONS` 且 `promptWriteState === 'not_called'`、停稳干净时附 `preStartBlocked: true`。
+   - 结算退还 `remaining_runs` 严禁改写 `send_state`、严禁同步新派生排他键（`session_key`/`memory_key`）、严禁写入 `delivered*` 元数据。
+3. **Codex `ephemeral` 三态、离线只读 `reconcile` 与 Hermes `memoryKey` 隔离红线**：
+   - `resolveCodexEphemeralPolicy` 严格区分省略 / `true` / `false`；仅新建 `single` 或非盲 `consult` 同时省略 `ephemeral` 与 `threadId` 固化 `config.codexDefaultEphemeral: true`，历史缺省严格保持持久语义。
+   - 非 Codex 单发显式传 `ephemeral`（含 `false`）报 `INVALID_INPUT/driver_param_unsupported`，混合 `consult` 不误伤其他驱动；生效临时轮入库固化 `input.ephemeral: true`。
+   - `salon_blind` 正常首轮无持久历史时为持久 seed（`ephemeral: false`），显式重试、独立盲审与 `ask_reply` 强制临时。
+   - 外部 `threadId` 仅对 Codex、非 hidden、非 blindPending、非临时且 `binding.threadId` 非空时裁剪返回，并对旧持久 `single` 读边界剥离历史误标 `sessionMode:'ephemeral'`。
+   - `reconcileCodexRun` 仅限持久且已绑定 `threadId` 的 Codex Run，未公开盲审拒收 `STALE_CONTROL/blind_review_pending`，按 `runId` 单飞 `15s`，纯只读不写状态不自动 `release`。
+   - `hermes-acp` 继承宿主 `HERMES_HOME` 并清洗敏感变量 + 注入隔离变量，缺 CLI 诚实报 `executable_not_found`；按 `run/case/project/worker` 零磁盘计算逻辑 `memoryKey` 参与 Store 互斥（`BUSY/memory_busy`），独立盲审强制 `run` 域不继承旧键；检出 Gateway 活动即阻断。
+4. **共享会话归属规划器、双键互斥与跨轮 `delta` 投递后记账红线**：
+   - `agy-acp` 与 `codex-gpt` 开启自动复用，`hermes-acp` 规划器返 `adapter_not_enabled`，`single` 永不自动复用（持久 Codex 单发为 `persistent_manual`）。
+   - 同成员排除当前 Run/临时轮/`ask_reply` **仅考察最新持久 Run** 的 6 字段指纹 `{adapter, model, thoughtLevel, mode, access, cwdFolded}`（`mode` 缺省 `auto`）；任一活跃或未释放 `unknown` 报 `BUSY`，已释放 `unknown` 为 `prior_unknown` 禁越过复用更早成功轮。
+   - 显式 `sessionKey` 优先，Codex 裸线程键规范为 `codex-thread:<id>`（与历史裸键等价），Store 同核显式键、已绑定线程与 `pendingThreadId`（冲突 `BUSY/session_busy`）；AGY 沿用冻结名册槽位 `m1..m8` 与 `agy-dir:<caseId>:<slot>`。
+   - 仅 `mode==='resume' && resumedFromRunId` 启用 `contextMode:'delta'`，沿 `binding.resumedFromRunId` 回溯连续链（断链即止）；`delivered*` 严禁进入 `onBound`/`onBeforeSend`/启前失败结算，仅在 `onStarted` 写确认或终帧后落账（且仅记录完整未截断答卷）。
+5. **生产零后门、窄权限放行、`worktrees` 物理隔离与诚实 Wire 用量红线**：
+   - `agy-acp` 固定执行 `agy acp --process-per-session --include-default-customizations=false --disable-telemetry --gemini-dir <dir>`（不传 `--sandbox`），经 `buildWorkerEnv` 清洗宿主变量；Windows `.cmd`/`.bat` 经 `cmd.exe /d /s /c` 安全拉起，POSIX `detached: true`；生产代码严禁植入测试后门。
+   - `session/request_permission` 默认回 `cancelled` + `interaction_unavailable`；仅有效注入 `ovsr-peer/ask_peer`、参数一致且存在 `allow_once` 时窄放行。
+   - 临时工作树与持久会话目录锚定 `RuntimeLayout.worktreesDir` 并以 `realpathSafe` 校验归属拒绝符号链接/Junction；`direct` 交付 `ReviewBasis: live`，`reuse` 纯只读双向核验禁建树/改树；AGY Wire 用量零文件读取、缺项省略不伪造 `0`；Sidecar 唯一经 `prepareCaseContext` + `wrapSourceContextSections` 装配提示词。
+
+## 权威代码与测试锚点
+
+### 协议契约、三态策略与 `workers.json` v2（`@ovsr/protocol` / `@ovsr/platform`）
+- 驱动与能力基线：`packages/protocol/src/drivers.ts#CANONICAL_DRIVER_IDS`、`packages/protocol/src/ports.ts#DriverStartContextPort`、`packages/protocol/src/intent.ts#normalizeSingleDispatch`
+- Codex 三态与历史兼容：`packages/protocol/src/codex-policy.ts#resolveCodexEphemeralPolicy`、`packages/protocol/src/legacy-compat.ts#normalizeLegacySingleBinding`、`packages/protocol/src/legacy-compat.ts#isLegacyCompatibleCanonicalIntent`
+- Workers v2 与冻结快照：`packages/protocol/src/workers-config.ts#parseWorkersConfig`、`packages/protocol/src/workers-config.ts#buildWorkerExecutionSnapshot`、`packages/protocol/src/workers-config-schema.ts#BUILTIN_SLOT_DEFAULTS`
+- 可执行与 Hermes/Codex 底座：`packages/platform/src/executable.ts#resolveExecutable`、`packages/platform/src/codex-exe.ts#resolveCodexExecutable`、`packages/platform/src/hermes-exe.ts#probeHermesCli`、`packages/platform/src/hermes-exe.ts#resolveHermesMemoryKey`、`packages/platform/src/hermes-exe.ts#buildHermesWorkerEnv`
+
+### 驱动注册表、`./probe`、公共 ACP 与三平级真实驱动（`@ovsr/drivers`）
+- 注册表与探活：`packages/drivers/src/registry.ts#DriverRegistry`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/registry.ts#intersectCapabilities`、`packages/drivers/src/probe.ts#probeDriver`、`packages/drivers/src/probe.ts#createDriverDoctorProbe`
+- 公共 ACP 底座：`packages/drivers/src/acp-transport.ts#AcpTransport`、`packages/drivers/src/acp-session.ts#openAcpSession`、`packages/drivers/src/acp-lifecycle.ts#startAcpLifecycle`、`packages/drivers/src/acp-lifecycle-helpers.ts#arbitrateAcpOutcome`、`packages/drivers/src/acp-lifecycle-helpers.ts#matchNarrowPermissionApproval`
+- `agy-acp` 驱动：`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/agy-acp.ts#spawnAgyProcess`、`packages/drivers/src/agy-acp-images.ts#validateAndLoadAgyImages`、`packages/drivers/src/agy-acp-usage.ts#AgyWireUsageTracker`
+- `codex-gpt` 驱动：`packages/drivers/src/codex-gpt.ts#createCodexGptDriver`、`packages/drivers/src/codex-gpt.ts#reconcileCodexRun`、`packages/drivers/src/codex-gpt-session.ts#startCodexGptSession`
+- `hermes-acp` 驱动：`packages/drivers/src/hermes-acp.ts#createHermesAcpDriver`、`packages/drivers/src/hermes-acp-helpers.ts#detectHermesGatewayEvidence`
+
+### Worktrees、统一 `source-context`、热读与会话规划（`@ovsr/drivers` / `@ovsr/sidecar` / `@ovsr/store`）
+- Worktrees 与评审依据：`packages/drivers/src/worktrees.ts#createWorktreeManager`、`packages/drivers/src/worktree-git-exec.ts#execGitManaged`、`packages/drivers/src/worktree-diff-parse.ts#filterUnifiedDiffByScope`、`packages/drivers/src/worktree-review-basis.ts#buildFrozenReviewBasis`、`packages/drivers/src/worktree-review-basis.ts#compareFrozenDeliveries`
+- 唯一上下文装配：`packages/drivers/src/source-context.ts#prepareCaseContext`、`packages/drivers/src/source-context.ts#resolveUnifiedContext`、`packages/drivers/src/source-context.ts#wrapSourceContextSections`、`packages/drivers/src/source-context-helpers.ts#loadFrozenChangesSections`
+- 热读与会话规划：`packages/sidecar/src/workers.ts#WorkersConfigLoader`、`packages/sidecar/src/workers.ts#resolveWorkerAndBuildSnapshot`、`packages/sidecar/src/session-reuse.ts#planMemberSessionReuse`、`packages/sidecar/src/session-reuse.ts#collectResumeDeltaChain`、`packages/sidecar/src/session-wiring.ts#computeHermesReservationMemoryKey`、`packages/sidecar/src/agy-session-cleanup.ts#cleanupClosedCaseAgySessionDirs`
+- Sidecar/Store/MCP 贯通：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/service-query.ts#handleFullQueryView`、`packages/sidecar/src/dispatch-context.ts#prepareSingleDispatchPromptContext`、`packages/store/src/session-keys.ts#normalizeSessionResourceKey`、`packages/store/src/writes-start-run.ts#updateRunBindingTx`、`packages/mcp/src/validation.ts#validateDispatchInput`
+
+### 分层验证套件（`tests/`）
+- 驱动与策略单测：`tests/unit/protocol/w4a-codex-workers-policy.test.ts`、`tests/unit/platform/probe-timeout-and-priority.test.ts`、`tests/unit/drivers/registry-and-usage.test.ts`、`tests/unit/drivers/acp-core-and-images.test.ts`、`tests/unit/drivers/source-context.test.ts`、`tests/unit/drivers/debt-audit-regressions.test.ts`、`tests/unit/drivers/acp-rework2-regressions.test.ts`、`tests/unit/drivers/acp-rework3-regressions.test.ts`、`tests/unit/drivers/w2a-r4-regressions.test.ts`
+- Wave 2 集成与系统：`tests/integration/w2a-agy-acp.test.ts`、`tests/integration/w2a-worktrees.test.ts`、`tests/integration/gate2-sidecar-drivers.test.ts`、`tests/integration/gate2-rework-regressions.test.ts`、`tests/system/gate2-bundle-acp.test.ts`
+- Wave 4 驱动与 Gate 4：`tests/integration/w4a-codex-gpt.test.ts`、`tests/integration/w4a-hermes-acp.test.ts`、`tests/integration/w4a-r3-regressions.test.ts`、`tests/integration/gate4-session-reuse.test.ts`、`tests/integration/gate4-workers-ephemeral.test.ts`、`tests/integration/gate4-legacy-compat.test.ts`、`tests/integration/gate4-rework-regressions.test.ts`、`tests/integration/gate4-r2-regressions.test.ts`
+
+## 核心契约表
+
+### 1. 三平级驱动静态能力基线表
+
+| 驱动 ID | `role` | `stop` | `inlinePeer` | `resumeSession` | `supportsImages` | `supportsWorktree` | `memoryIsolation` | `defaultMemoryScope` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `agy-acp` | `acp` | `process` | `true` | `true` | `true` | `true` | `none` | `null` |
+| `codex-gpt` | `gpt` | `external` | `false` | `true` | `false` | `true` | `none` | `null` |
+| `hermes-acp` | `hermes` | `protocol` | `true` | `true` | `false` | `true` | `session_rules` | `case` |
+
+### 2. ACP 握手、图片附件、8s 停稳与原生 Wire 用量契约（`agy-acp`）
+
+| 阶段 / 维度 | 强制参数与上限 | 失败语义与不变量 |
+| :--- | :--- | :--- |
+| JSON-RPC 传输 | 逐行 NDJSON 2.0，递增数字 ID；普通 RPC 默认 `15_000ms`；`session/prompt` 超时为 `null`（交由 `1_800_000ms` 截止器） | `stdin.write() === false` 仅背压非失败；stdout EOF 立即拒控制 RPC、保留 prompt 待排空仲裁 |
+| 会话打开与配置 | `initialize(protocolVersion:1, fs:false, terminal:false)` → `session/resume` / `session/new` → `model → thought_level → mode` | `resume` 失败/错 ID 落 `blocked/resume_failed` 禁退 `new`；配置分离记录 `requested`/`observed` 禁伪造 |
+| 图片附件 | 0–4 张 PNG/JPEG（魔数与声明 MIME 一致），单张 `<= 5 MiB`，总计 `<= 12 MiB`；rawBase64（无 data URI） | 缺 `promptCapabilities.image === true` 报 `image_unsupported`；非法/超限报 `invalid_image`，均属 `preStartBlocked` |
+| 8s 停稳与仲裁 | 单入口首因锁存、单调 8s 预算（4s 优雅 / 3s 强杀 / 1s 收尾），`session/cancel` + 有界 `session/close`（`<= 1s`） | `stdin_error` 与显式 `blockedReason` 优先；无阻断 `end_turn` 锁存护航；未停稳或强杀强制降 `unknown` 留锁 |
+| Wire `usageSummary` | 6 累计字段 + `maxContextTokens`/`steps`/`cacheHitRate`/`firstStepCacheHitRate`/`cacheDropCount` | 零文件读取；终帧优先否则最后可信累计；缺项省略不伪造 `0`；存在未观测尾步时禁误报 `cacheDropCount: 0` |
+
+### 3. `codex-gpt`、`hermes-acp`、Codex `ephemeral` 三态与离线 `reconcile` 契约
+
+| 驱动 / 维度 | 强制参数与行为 | 失败语义与边界不变量 |
+| :--- | :--- | :--- |
+| `codex-gpt` 会话 | stdio JSON-RPC `initialize` → `thread/start`/`thread/resume` → `turn/start`；断线允许单次只读 `thread/read` 补读 | 续聊前 `thread/read` 遇外部活跃或新轮落 `blocked/external_thread_activity` 退预算禁新开线程；`stop: 'external'` 不伪造取消 |
+| Codex `ephemeral` 三态 | 严格区分省略 / `true` / `false`；新建 `single` 或非盲 `consult` 同省 `ephemeral`+`threadId` 固化 `codexDefaultEphemeral: true` | 非 Codex 单发显式 `ephemeral`（含 `false`）报 `driver_param_unsupported`；`salon_blind` 首轮持久 seed、显式重试强制临时；生效临时轮固化 `input.ephemeral: true` |
+| 离线只读 `reconcile` | `service-query.ts#handleFullQueryView` → `reconcileCodexRun`；按 `runId` 单飞 `15s`；输出终态与 `<= 4 KiB`（`4096 B`）摘要 | 仅持久且已绑定 `threadId` 的 Codex Run 可调；未公开盲审拒收 `STALE_CONTROL/blind_review_pending`；纯只读不写状态不自动 `release` |
+| 外部 `threadId` 投影 | `queries.ts` / `queries-views.ts` + `legacy-compat.ts#normalizeLegacySingleBinding` | 仅 Codex、非 hidden、非 blindPending、非临时且 `binding.threadId` 非空时裁剪返回；旧持久 `single` 读边界剥离历史误标 `sessionMode:'ephemeral'` |
+| `hermes-acp` 与 `memoryKey` | 复用公共 ACP；继承 `HERMES_HOME` + `buildHermesWorkerEnv` 隔离变量；4 域 `memoryKey`（`run`/`case`/`project`/`worker`，默认 `case`） | 缺 CLI 诚实报 `executable_not_found`；独立盲审强制 `run` 域不继承旧键；`memoryKey` 参与 Store `memory_key` 互斥（`BUSY/memory_busy`）；检出 Gateway 活动阻断 |
+
+### 4. `workers.json` v2 异步单飞热读与冻结执行快照契约
+
+| 维度 | 权威锚点 | 精确契约与错误隔离口径 |
+| :--- | :--- | :--- |
+| 单飞热读与回退 | `packages/sidecar/src/workers.ts#WorkersConfigLoader` | 按需异步读盘、同轮并发合并单飞、完即释放零 mtime/TTL 缓存；文件缺失→默认四槽 `revision: 0`；损坏/不可读/非普通文件/超 `1 MiB`/顶层非法→回退上一有效快照或默认 + `workerWarnings` |
+| v1 归一化与局部隔离 | `packages/protocol/src/workers-config.ts#parseWorkersConfig` | v1 仅内存归一化为 v2 **绝不写回磁盘**；单槽字段错、坏 `custom-*` 预设、坏 `driverPriority` 局部隔离并记录 `workerWarnings`，不拖垮其余有效槽位 |
+| 派发解析与目录投影 | `resolveWorkerAndBuildSnapshot` / `handleFullQueryView(projects)` | 禁用槽优先 `INVALID_INPUT/worker_disabled`，缺失 `custom-*` 报 `worker_preset_missing`，驱动不可用报 `UNSUPPORTED` + 按 `driverPriority` 稳定排序 `alternatives`；同号重放先自原控制帖恢复生效 `adapter` |
+| 冻结快照 | `buildWorkerExecutionSnapshot` → `runs.execution_json` | 单次 `start` 固定同一不可变快照并将 `snapshotVersion: 1` 落盘 `runs.execution_json`，历史 Run 永不随配置热改漂移 |
+
+### 5. 共享会话归属规划器、双键互斥、跨轮 `delta` 与投递后记账契约
+
+| 维度 / 阶段 | 路径 / 符号锚点 | 强制语义与防泄漏边界 |
+| :--- | :--- | :--- |
+| 规划器与 6 字段指纹 | `planMemberSessionReuse` / `buildSessionFingerprint` | `{adapter, model, thoughtLevel, mode, access, cwdFolded}`（`mode` 缺省 `auto`）；`agy-acp`/`codex-gpt` 自动复用，`hermes-acp` 返 `adapter_not_enabled`，`single` 永不自动复用；仅考察同成员最新持久 Run |
+| 复用意图与阻断边界 | `planMemberSessionReuse` | 任一活跃或未释放 `unknown` 报 `BUSY`；Codex resume 须 `completed && releasedAt!==null`、有 `threadId` 与 `turnId`、目标与指纹一致；`salon_blind` 需齐卷 broadcast 解锁；已释放 `unknown` 为 `prior_unknown` 禁越过复用 |
+| 双键与跨案线程互斥 | `normalizeSessionResourceKey` / `checkSessionAndMemoryConflicts` | 显式 `sessionKey` 优先，Codex 裸键规范为 `codex-thread:<id>`（与历史裸键等价）；Store 同核显式键、已绑定线程与 `pendingThreadId`（冲突 `BUSY/session_busy`）；临时轮与 `ask_reply` 不继承主线程锁；AGY 沿用 `m1..m8` 与 `agy-dir:<caseId>:<slot>` |
+| 跨轮 `delta` 连续链 | `collectResumeDeltaChain` / `prepareCaseContext` | 仅 `mode==='resume' && resumedFromRunId` 启用 `contextMode:'delta'`，断链即止收集 `deliveredReplyPostIds` 并集 + 同成员自产 reply + `deliveredSourceKeys`；先解析候选再做差集，仅本链自产交付省略补丁与新增正文 |
+| `onBound` / `onBeforeSend` | `updateRunBindingTx` / `markBeforeSendTx` | 仅写基础绑定与 `send_state`，纵深剥离 `delivered*` 防止未写确认早记账 |
+| `onStarted` / `preStartBlocked` | `markStartedTx` / `commitRunSettlementAndAdvanceTx` | 仅 `onStarted` 在写确认/真实终帧后原子落账 `delivered*`（仅完整未截断答卷入账）与成对 `sessionKey`+`acpSessionId`；`preStartBlocked` 覆盖 `send_state==='none'` 及已 `bound` 但未启动（`started_at IS NULL && turn_id IS NULL`）且非 `unknown`，退预算/恢复 `return_holds`/剥离 `delivered*` 且不改 `send_state` |
+
+### 6. Worktrees、`scope` 裁剪与 `ReviewBasis` 三态契约
+
+| 模式 / 态 | 目录与归档行为 | 精确契约与不变量 |
+| :--- | :--- | :--- |
+| `direct` | 不建工作树；仅冻结 `<runsDir>/<runId>/report.md` | 交付 `ReviewBasis: { kind: 'live', workspaceId, scope, note }`，严禁伪造 0/0/0 |
+| `worktree` | 于 `layout.worktreesDir` 建树并 `freezeDelivery`（diff `<= 4 MiB` / 新增单 `<= 1 MiB` / `report.md`） | 入账失败或排空立即回滚清理新建工作树；持久会话目录基于可信基目录 `realpathSafe` 核验归属拒符号链接/Junction |
+| `reuse` | 经 `attachExistingWorktree` 纯只读双向核验既有树（`.git`/`gitdir`/`commondir`/反向 `gitdir`） | 严禁新建树、严禁 `add/reset/clean`；异步重挂完成后复核 Case `running` 与 `segment`；隔离树缺基线落 `unknown/missing_baseline_commit` |
+| `scope` 裁剪 | 按 `cwdRel` 转 checkout 坐标、Windows 折叠大小写、`--literal-pathspecs --no-renames` + 二次 diff 段过滤 | 范围外仅在 `outOfScope` 披露路径；跨范围 rename/copy 丢弃补丁段并记入 `scopeGaps` |
+| `ReviewBasis` | `live` / `frozen`（`filesPath`/`diffPath`/`hasChanges`/三类计数）/ `unavailable`（`reason`） | rework 对比顺序：三类路径数组 → diff 截断 → diff 逐字节 → 新增文件元数据/长度/逐字节，缺件或截断返 `unavailable` |
+
+### 7. 统一 `source-context` 装配、预算与 MCP/Store 透传字段
+
+| 维度 | 上限 / 顺序 / 持久化位置 | 强制不变量 |
+| :--- | :--- | :--- |
+| 段落顺序 | 协作元信息 → 增量提示 → 委托简报 → 参考路径 → `[必读契约与入口]` → 静态指南 → `delivery` → 已公开答卷 → 材料缺口 → 不完整提醒 | `entryPaths`（0–16 条相对路径，每项 1–512 字符）纯指针不读文件、不改 `scope`、不增 DB 列；未变 delta 省略 |
+| 答卷与来源预算 | 单答卷 `16_384 B`、总答卷 `24_576` UTF-16（保代理对）；ACP default `6_144 B` / GPT default `12_288 B`；`changes` 清单 `256 KiB` / diff `16_384 B` / 新增 8×`3_072 B`（总 `12_288` 字符） | 先屏蔽 `hidden`/`blindPending`/`masked`；`changes` 仅接受 `worktree` 来源，双向核验清单与 diff 文件段及 `added/` 物理锚定，严禁暴露作者报告 |
+| MCP/Store 透传 | `cases.config_json` 存 `entryPaths`/`imagePaths`/`scope`/`codexDefaultEphemeral`；`runs.input_json` 存完整入参；`runs.execution_json` 存冻结 `snapshotVersion: 1`；`runs.result_json` 留存 `usageSummary`/`config`/`toolEvents`/`reviewBasis` | `sourceMode: 'changes'` 必配 `sourceRunId`；`workspace.mode: 'reuse'` 必配 `workspaceId`；`isolation` 与 `workspace.mode` 冲突即报 `INVALID_INPUT`；原始 `reportText` 绝不写库 |
+
+### 8. 驱动探活 `./probe` 与运行参数契约
+
+| 接口 / 项 | 权威锚点 | 精确行为与错误口径 |
+| :--- | :--- | :--- |
+| `probeDriver` / `DriverRegistry.probe` | `packages/drivers/src/probe.ts#probeDriver`、`packages/drivers/src/registry.ts#DriverRegistry` | 统一归一化 `{ id, available, reason, warnings, capabilities, exe? }`；异常一律转 `available: false`；支持三驱动离线注入 `env`/`PATH`/`resolveExe`/`execCodexProbe`/`execHermesProbe` |
+| `createDriverDoctorProbe` | `packages/drivers/src/probe.ts#createDriverDoctorProbe` | 外挂注入 `@ovsr/platform` 的 `runDoctor`，严格维持 7 包单向 DAG（`@ovsr/platform` 零反向依赖 `@ovsr/drivers`） |
+| `resolveExecutable` / `resolveCodexExecutable` / `probeHermesCli` | `packages/platform/src/executable.ts#resolveExecutable`、`packages/platform/src/codex-exe.ts#resolveCodexExecutable`、`packages/platform/src/hermes-exe.ts#probeHermesCli`、`packages/platform/src/probe-config.ts#resolveDriverProbeTimeoutMs` | `PATH` 优先于本地 Desktop/扩展/常用安装位；Windows 仅放行 `.exe/.cmd/.bat/.com` 拒脚本扩展名；遇 `ETIMEDOUT`/`ABORTED` 立即中止禁静默降级，驱动探活诚实报 `*_probe_failed` 而非未安装；CLI 探活超时默认 `15_000ms`（可经 `workers.json` 顶层 `probeTimeoutMs` 或 `OVSR_DRIVER_PROBE_TIMEOUT_MS` 在 `1_000–60_000ms` 内配置，MCP 对含探测/reconcile 的 IPC 同步放宽对应预算） |
+| `buildAgyAcpArgs` / `spawnAgyProcess` | `packages/drivers/src/agy-acp.ts#buildAgyAcpArgs`、`packages/drivers/src/agy-acp.ts#spawnAgyProcess` | 固定 `acp --process-per-session --include-default-customizations=false --disable-telemetry --gemini-dir <dir>`；不传 `--sandbox` |
+| `AgyWireUsageTracker` | `packages/drivers/src/agy-acp-usage.ts#AgyWireUsageTracker` | `cacheHitRate = cachedRead / (input + cachedRead)`（保留 4 位小数）；单调回退重置基准不计正向步骤；`cacheDropCount` 仅计可证实 `Δinput>0 && ΔcachedRead===0` |
+
+### 9. Gate 2 & Gate 4 必打穿接缝与 4 类合成历史样本回归锚点
+
+| 门禁接缝 / 样本 | 权威实现锚点 | 实证测试锚点 |
+| :--- | :--- | :--- |
+| 仓外零 `node_modules` 静包 + `PATH` 可控 ACP 单发、`entryPaths`/`imagePaths`/Wire 用量与发送后记账 | `packages/sidecar/src/entry.ts#startSidecar`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/store/src/writes-start-run.ts#updateRunBindingTx` | `tests/integration/gate2-sidecar-drivers.test.ts`、`tests/system/gate2-bundle-acp.test.ts` |
+| `session/resume` 落 `resume_failed` 退预算、IPC 写后断线禁重投、8s 停稳与 `worktree`/`scope`/`reuse` | `packages/drivers/src/acp-session.ts#openAcpSession`、`packages/drivers/src/acp-lifecycle.ts#startAcpLifecycle`、`packages/drivers/src/worktrees.ts#createWorktreeManager` | `tests/integration/gate2-sidecar-drivers.test.ts`、`tests/system/gate2-bundle-acp.test.ts` |
+| 共享会话规划器与跨轮 `delta`（连续链/指纹冷启/`external_thread_activity` 退预算/已释放 `unknown`/跨案 `codex-thread:<id>` 互斥/投递后落账） | `packages/sidecar/src/session-reuse.ts#planMemberSessionReuse`、`packages/sidecar/src/session-reuse.ts#collectResumeDeltaChain`、`packages/store/src/session-keys.ts#normalizeSessionResourceKey` | `tests/integration/gate4-session-reuse.test.ts`、`tests/integration/w4a-codex-gpt.test.ts` |
+| `workers.json` v2 异步单飞热读、局部坏项隔离、`driverPriority`/`alternatives`、冻结 `snapshotVersion: 1`、Codex 三态、离线单飞 `reconcile` 与 Hermes `memoryKey` | `packages/sidecar/src/workers.ts#WorkersConfigLoader`、`packages/sidecar/src/service-query.ts#handleFullQueryView`、`packages/sidecar/src/session-wiring.ts#computeHermesReservationMemoryKey` | `tests/integration/gate4-workers-ephemeral.test.ts`、`tests/integration/w4a-hermes-acp.test.ts` |
+| 历史样本 A：旧 `waiting` 无 `ExitFact` + 已/未释放混合 `unknown` + 缺 `protocolVersion` 按 v0 | `packages/protocol/src/legacy-compat.ts#normalizeLegacyWaitingExit` | `tests/integration/gate4-legacy-compat.test.ts` |
+| 历史样本 B：旧 `review_completed`（全员显式 approve → `converged/review_approved`；删 replies / 混隐式 / 旧 `verdict` → `needs_ruling/review_unverified`） | `packages/protocol/src/legacy-compat.ts#normalizeLegacyProtocolReason` | `tests/integration/gate4-legacy-compat.test.ts` |
+| 历史样本 C：缺 `ephemeralTriState` 旧 start 控制帖（省略与 `ephemeral:false` 幂等重放；改 `ephemeral:true` 或目录报 `REQUEST_CONFLICT`） | `packages/protocol/src/legacy-compat.ts#isLegacyCompatibleCanonicalIntent` | `tests/integration/gate4-legacy-compat.test.ts` |
+| 历史样本 D：旧持久 Codex `single` 剥离误标保留 `threadId`/`reconcile`、旧非盲 `consult` 续链写 `resumedFromRunId`、磁盘 v1 `workers.json` 内存归一化零回写 | `packages/protocol/src/legacy-compat.ts#normalizeLegacySingleBinding`、`packages/protocol/src/workers-config.ts#parseWorkersConfig` | `tests/integration/gate4-legacy-compat.test.ts` |
+
+## 变更决策与待偿债务
+
+### 已定架构决策
+- **三平级驱动零后门默认装配**：`packages/sidecar/src/entry.ts#startSidecar` 与 `createDefaultDriverRegistry({ includeAdapters: true })` 直接装配生产态 `agy-acp` / `codex-gpt` / `hermes-acp`；离线测试仅通过临时 `PATH` 或构造注入可控假子进程验证，生产代码零测试后门。
+- **Sidecar 上下文与 Worktree 编排独立拆分**：`packages/sidecar/src/dispatch-context.ts` 统一承载 `resolveSourceRunFromStore`、`prepareSingleDispatchPromptContext`、`dispatchSingleByWorkspaceMode` 与 `finalizeRunDeliveryArtifacts`，保持生产唯一上下文入口且严守 800 行单文件上限。
+- **Worktree 建树失败回滚与 `reuse` 异步复核**：显式 `worktree` 建树后若入账事务失败或触发排空，立即回滚清理新建工作树；`reuse` 模式在 `CaseEngine` 异步执行只读 `attachExistingWorktree` 后立即复核 Case `running` 与 `segment`。
+- **单飞热读与冻结快照分离**：`WorkersConfigLoader` 按需异步单飞热读 `workers.json` 并将生效配置冻结为 `snapshotVersion: 1` 写入 `runs.execution_json`，兼顾热改即生效与历史 Run 不可变性；单槽/坏预设/坏优先级局部隔离告警，不拖垮全局可用槽位。
+- **共享规划器与双端写后记账防御**：会话归属规划与连续链 `delta` 统一收口于 `session-reuse.ts` + `session-wiring.ts`，Store 在预留事务内同步核验显式键、绑定线程、`pendingThreadId` 与 `memory_key`；`onBound`/`onBeforeSend`/启前失败纵深剥离 `delivered*`，仅 `onStarted` 落账。
+- **历史兼容严守读边界**：旧持久 `single` 剥离误标 `sessionMode:'ephemeral'`、缺 `ephemeralTriState` 控制帖跨端幂等、旧 `waiting`/`review_completed` 保守投影全部收拢在 `packages/protocol/src/legacy-compat.ts`（`<= 80` 行），写路径始终输出最新规范结构。
+
+### 待偿债务（随后续波次清偿）
+- 当前无活跃待偿债务；Wave 2/3 记录的「`codex-gpt`/`hermes-acp` 真实驱动与共享会话归属规划器」及「多代理协作跨轮 `delta` 去重与盲审可见性联动」两项债务已随 Wave 4 全部清偿。

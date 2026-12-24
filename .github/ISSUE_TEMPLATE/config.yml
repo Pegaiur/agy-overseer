@@ -3,6 +3,6 @@ contact_links:
   - name: Report a Security Vulnerability (Private)
     url: https://github.com/Pegaiur/agy-overseer/security/advisories/new
     about: Privately report suspected security issues via GitHub Security Advisories (do not open public issues for vulnerabilities).
-  - name: Installation & Upgrade Guide
+  - name: Installation, Upgrade & Rollback Guide
     url: https://github.com/Pegaiur/agy-overseer/blob/main/INSTALL.md
-    about: Check the installation, SHA-256 verification, and v3/v2.6 -> v4 upgrade documentation before filing setup questions.
+    about: Check the installation, SHA-256 verification, and v4.4.x -> v5.0.0 upgrade & rollback documentation before filing setup questions.

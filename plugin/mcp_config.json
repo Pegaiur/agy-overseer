@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "overseer": {
+    "overseer-next": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/runtime/run-mcp.mjs",

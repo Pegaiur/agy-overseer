@@ -5,10 +5,10 @@
 Only the latest minor release line receives active fixes and security updates:
 
 | Version | Supported |
-|---|---|
-| `4.4.x` | Yes |
-| `4.0.x` – `4.3.x` | Upgrade to `4.4.x` |
-| `< 4.0.0` | No |
+| :--- | :--- |
+| `5.0.x` | Yes |
+| `4.4.x` | Upgrade to `5.0.x` |
+| `< 4.4.0` | No |
 
 ---
 
@@ -46,16 +46,16 @@ To avoid fragile desktop bootstrap tokens while blocking browser-based cross-ori
 - **Loopback-only binding & peer validation**: Listens only on `127.0.0.1` and rejects non-loopback peer addresses.
 - **Browser CSRF / CORS rejection**: Rejects any request carrying an `Origin` header.
 - **DNS rebinding protection**: Requires the `Host` header to match the exact bound loopback host and port (`127.0.0.1:<port>`).
-- **Instance rotation guard**: Validates the Sidecar instance ID on control requests to prevent cross-instance races during reloads.
+- **Instance & profile isolation guard**: Validates the Sidecar `instanceId`, `profile`, and `ipcMajor === 4` on IPC requests to prevent cross-instance or cross-channel races.
 - **No Bearer authentication by design**: Local IPC intentionally omits Bearer tokens. **OVSR is not designed for multi-tenant systems, shared hosts, or isolation against untrusted local processes/accounts on the same machine.** Any local non-browser process that can reach `127.0.0.1:<port>` sits inside the same workstation trust boundary.
 
 ### 3. Minimal Non-Permission Safeguards
 
 - **Recursion prevention**: A non-empty worker role marker (`AGY_OVERSEER_WORKER_ROLE`) prevents spawned workers from recursively invoking host orchestration tools.
-- **Scoped inline peer tool**: Optional inline peer mode (`--mode=peer`) exposes only the single read-only `ask_peer` tool bound to the active run and an ephemeral token, without starting a Sidecar or exposing coordinator tools.
+- **Scoped inline peer tool**: Optional inline peer mode (`--mode=peer`) exposes only the single read-only `ask_peer` tool bound to the active parent run and an ephemeral token, without starting a Sidecar or exposing coordinator tools.
 
 ### 4. Credential Handling & Redaction
 
 - OVSR never reads, modifies, or prints `~/.codex/auth.json`, `~/.gemini/config/config.json`, raw API keys, or `ANTIGRAVITY_CSRF_TOKEN`.
 - Before spawning worker child processes, OVSR strips Antigravity host and plugin environment variables (`ANTIGRAVITY_*`, `PLUGIN_*`) and injects the worker role marker. User proxy, TLS, toolchain, and external CLI/provider environment variables (such as `OPENAI_API_KEY` or `CODEX_API_KEY`, if configured by the user) are intentionally inherited so spawned CLIs can authenticate in the user's workstation environment.
-- User-facing errors, probe outputs, and diagnostic log exports pass through sensitive-text redaction before truncation; the developer log exporter (`node scripts/live.mjs sidecar-logs`) additionally redacts sensitive structured JSON fields and folds local user home paths into `%USERPROFILE%`.
+- User-facing errors, probe outputs, and diagnostic health reports pass through sensitive-text redaction before truncation; release-archive verification scans all bundled text artifacts for local/home path leakage.
