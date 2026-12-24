@@ -483,7 +483,11 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
 
   const db = new sqliteMod.DatabaseSync(normalizedPath);
   try {
-    initializeAndVerifySchema(db, normalizedPath);
+    initializeAndVerifySchema(
+      db,
+      normalizedPath,
+      (filePath) => new sqliteMod.DatabaseSync(filePath, { readOnly: true }),
+    );
   } catch (err) {
     try {
       db.close();

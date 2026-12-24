@@ -20,7 +20,10 @@ export interface SqliteDatabaseLike {
 }
 
 export interface NodeSqliteModuleLike {
-  readonly DatabaseSync: new (location: string) => SqliteDatabaseLike;
+  readonly DatabaseSync: new (
+    location: string,
+    options?: { readonly readOnly?: boolean },
+  ) => SqliteDatabaseLike;
 }
 
 /** 严格在单事务 BEGIN IMMEDIATE 内同步执行写逻辑（所有外部 I/O 必须在事务外完成）。 */

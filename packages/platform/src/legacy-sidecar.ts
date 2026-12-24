@@ -87,13 +87,25 @@ function readLegacyDescriptorSafe(pluginDataDir: string): {
   };
 }
 
+type LegacyHttpResult =
+  | {
+      readonly ok: true;
+      readonly statusCode: number;
+      readonly body: Record<string, unknown> | null;
+      readonly rawBody: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'conn_refused' | 'timeout' | 'network_error' | 'too_large';
+    };
+
 function requestLegacyJson(options: {
   readonly port: number;
   readonly method: 'GET' | 'POST';
   readonly urlPath: string;
   readonly body?: Record<string, unknown>;
   readonly timeoutMs: number;
-}): Promise<{ readonly statusCode: number; readonly body: Record<string, unknown> } | null> {
+}): Promise<LegacyHttpResult> {
   const serialized = options.body !== undefined ? JSON.stringify(options.body) : undefined;
   const headers: Record<string, string> = {
     accept: 'application/json',
@@ -106,9 +118,7 @@ function requestLegacyJson(options: {
 
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (
-      result: { readonly statusCode: number; readonly body: Record<string, unknown> } | null,
-    ): void => {
+    const finish = (result: LegacyHttpResult): void => {
       if (settled) return;
       settled = true;
       resolve(result);
@@ -130,40 +140,102 @@ function requestLegacyJson(options: {
           total += chunk.length;
           if (total > MAX_LEGACY_HTTP_RESPONSE_BYTES) {
             req.destroy();
-            finish(null);
+            finish({ ok: false, reason: 'too_large' });
             return;
           }
           chunks.push(chunk);
         });
         res.on('end', () => {
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              finish({
-                statusCode: res.statusCode ?? 0,
-                body: parsed as Record<string, unknown>,
-              });
-              return;
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          let parsedBody: Record<string, unknown> | null = null;
+          if (rawBody.trim().length > 0) {
+            try {
+              const parsed = JSON.parse(rawBody);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                parsedBody = parsed as Record<string, unknown>;
+              }
+            } catch {
+              // 保留 HTTP 状态码供调用方 Fail-Closed 判定，不吞掉 409/5xx 等错误响应
             }
-          } catch {
-            // 非法响应视为非活跃旧版 Sidecar
           }
-          finish(null);
+          finish({
+            ok: true,
+            statusCode: res.statusCode ?? 0,
+            body: parsedBody,
+            rawBody,
+          });
         });
-        res.on('error', () => finish(null));
+        res.on('error', () => finish({ ok: false, reason: 'network_error' }));
       },
     );
 
     req.on('timeout', () => {
       req.destroy();
-      finish(null);
+      finish({ ok: false, reason: 'timeout' });
     });
-    req.on('error', () => finish(null));
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      finish({ ok: false, reason: err?.code === 'ECONNREFUSED' ? 'conn_refused' : 'network_error' });
+    });
     if (serialized !== undefined) {
       req.write(serialized);
     }
     req.end();
   });
+}
+
+type LegacyHealthCheckState =
+  | { readonly state: 'active'; readonly probe: Extract<LegacySidecarProbeResult, { active: true }> }
+  | { readonly state: 'offline' }
+  | { readonly state: 'unhealthy'; readonly reason: string };
+
+async function probeLegacyHealthState(
+  pluginDataDir: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<LegacyHealthCheckState> {
+  const loaded = readLegacyDescriptorSafe(pluginDataDir);
+  if (!loaded) return { state: 'offline' };
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LEGACY_PROBE_TIMEOUT_MS;
+  const resp = await requestLegacyJson({
+    port: loaded.descriptor.port,
+    method: 'GET',
+    urlPath: '/v1/health',
+    timeoutMs,
+  });
+  if (!resp.ok) {
+    if (resp.reason === 'conn_refused') return { state: 'offline' };
+    return { state: 'unhealthy', reason: resp.reason };
+  }
+  if (resp.statusCode !== 200) {
+    return { state: 'unhealthy', reason: `http_${resp.statusCode}` };
+  }
+  if (!resp.body) {
+    return { state: 'unhealthy', reason: 'malformed_json' };
+  }
+  if (resp.body['ok'] !== true) {
+    return { state: 'unhealthy', reason: 'health_not_ok' };
+  }
+  if (resp.body['instanceId'] !== loaded.descriptor.instanceId) {
+    // 同端口已被其他实例占用，原旧版实例已退出
+    return { state: 'offline' };
+  }
+
+  return {
+    state: 'active',
+    probe: {
+      active: true,
+      descriptorPath: loaded.descriptorPath,
+      port: loaded.descriptor.port,
+      instanceId: loaded.descriptor.instanceId,
+      version:
+        typeof resp.body['version'] === 'string'
+          ? resp.body['version']
+          : (loaded.descriptor.version ?? null),
+      activeRuns: typeof resp.body['activeRuns'] === 'number' ? resp.body['activeRuns'] : null,
+      activeCases: typeof resp.body['activeCases'] === 'number' ? resp.body['activeCases'] : null,
+      draining: typeof resp.body['draining'] === 'boolean' ? resp.body['draining'] : null,
+    },
+  };
 }
 
 /**
@@ -174,34 +246,8 @@ export async function probeActiveLegacySidecar(
   pluginDataDir: string,
   options: { readonly timeoutMs?: number } = {},
 ): Promise<LegacySidecarProbeResult> {
-  const loaded = readLegacyDescriptorSafe(pluginDataDir);
-  if (!loaded) return { active: false };
-
-  const timeoutMs = options.timeoutMs ?? DEFAULT_LEGACY_PROBE_TIMEOUT_MS;
-  const resp = await requestLegacyJson({
-    port: loaded.descriptor.port,
-    method: 'GET',
-    urlPath: '/v1/health',
-    timeoutMs,
-  });
-  if (!resp || resp.statusCode !== 200) return { active: false };
-  if (resp.body['ok'] !== true || resp.body['instanceId'] !== loaded.descriptor.instanceId) {
-    return { active: false };
-  }
-
-  return {
-    active: true,
-    descriptorPath: loaded.descriptorPath,
-    port: loaded.descriptor.port,
-    instanceId: loaded.descriptor.instanceId,
-    version:
-      typeof resp.body['version'] === 'string'
-        ? resp.body['version']
-        : (loaded.descriptor.version ?? null),
-    activeRuns: typeof resp.body['activeRuns'] === 'number' ? resp.body['activeRuns'] : null,
-    activeCases: typeof resp.body['activeCases'] === 'number' ? resp.body['activeCases'] : null,
-    draining: typeof resp.body['draining'] === 'boolean' ? resp.body['draining'] : null,
-  };
+  const checked = await probeLegacyHealthState(pluginDataDir, options);
+  return checked.state === 'active' ? checked.probe : { active: false };
 }
 
 /** 启动前 Fail-Closed 阻断：检测到活跃旧版 Sidecar 时立即抛 BUSY，防止新旧双 Sidecar 并发写库。 */
@@ -266,17 +312,30 @@ export async function drainLegacySidecar(
     body: { ifInstanceId: probe.instanceId },
     timeoutMs: Math.min(totalTimeoutMs, 3_000),
   });
-  if (resp && resp.statusCode === 409) {
+  if (!resp.ok) {
+    if (resp.reason !== 'conn_refused') {
+      throw new ContractError(
+        ERROR_CODES.SIDECAR_PROTOCOL,
+        `请求旧版 Sidecar 排空失败（${resp.reason}）。`,
+        {
+          reason: 'legacy_sidecar_reload_failed',
+          details: { legacyInstanceId: probe.instanceId, legacyPort: probe.port, error: resp.reason },
+        },
+      );
+    }
+  } else if (resp.statusCode === 409) {
+    const errMsg =
+      (resp.body?.['error'] as Record<string, unknown> | undefined)?.['message'] ??
+      (resp.rawBody.trim() || 'busy');
     throw new ContractError(
       ERROR_CODES.BUSY,
-      `旧版 Sidecar 拒绝排空（HTTP 409）：${String((resp.body['error'] as Record<string, unknown> | undefined)?.['message'] ?? 'busy')}`,
+      `旧版 Sidecar 拒绝排空（HTTP 409）：${String(errMsg)}`,
       {
         reason: 'legacy_sidecar_busy',
         details: { legacyInstanceId: probe.instanceId, legacyPort: probe.port },
       },
     );
-  }
-  if (resp && resp.statusCode !== 200 && resp.statusCode !== 202) {
+  } else if (resp.statusCode !== 200 && resp.statusCode !== 202) {
     throw new ContractError(
       ERROR_CODES.SIDECAR_PROTOCOL,
       `旧版 Sidecar 排空响应异常（HTTP ${resp.statusCode}）。`,
@@ -289,15 +348,18 @@ export async function drainLegacySidecar(
 
   const deadline = Date.now() + totalTimeoutMs;
   while (Date.now() < deadline) {
-    const check = await probeActiveLegacySidecar(pluginDataDir, { timeoutMs: 500 });
-    if (!check.active) {
+    const check = await probeLegacyHealthState(pluginDataDir, { timeoutMs: 500 });
+    if (check.state === 'offline') {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      return {
-        hadLegacy: true,
-        drained: true,
-        instanceId: probe.instanceId,
-        version: probe.version,
-      };
+      const recheck = await probeLegacyHealthState(pluginDataDir, { timeoutMs: 500 });
+      if (recheck.state === 'offline') {
+        return {
+          hadLegacy: true,
+          drained: true,
+          instanceId: probe.instanceId,
+          version: probe.version,
+        };
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 60));
   }

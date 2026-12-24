@@ -102,6 +102,7 @@ export {
 
 export {
   canonicalIntent,
+  inferDispatchDefaultPurpose,
   normalizeSingleDispatch,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,

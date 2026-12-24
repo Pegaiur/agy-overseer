@@ -3,6 +3,7 @@
 import {
   ContractError,
   ERROR_CODES,
+  inferDispatchDefaultPurpose,
   normalizeSingleDispatch,
   type EphemeralTriState,
   type NormalizedSingleDispatch,
@@ -256,14 +257,12 @@ export function parseSingleDispatchPlan(
   const effectiveSlotId = explicitWorkerId ?? explicitProfile ?? options?.inferredSlotId;
   const effectiveAdapter = options?.adapterOverride ?? slot?.adapter ?? explicitAdapter;
   const explicitPurpose = readStrictOptStr(input, 'purpose');
-  const inferredPurpose =
-    explicitPurpose ??
-    options?.purposeOverride ??
-    (effectiveSlotId || slot
-      ? effectiveAdapter === 'codex-gpt' || effectiveSlotId === 'gpt-expert'
-        ? 'research'
-        : 'implement'
-      : undefined);
+  const inferredPurpose = inferDispatchDefaultPurpose({
+    explicitPurpose: explicitPurpose ?? options?.purposeOverride,
+    slotId: effectiveSlotId,
+    hasResolvedSlot: Boolean(slot),
+    explicitAdapter: effectiveAdapter,
+  });
   const explicitModel = readStrictOptStr(input, 'model');
   const explicitEffort = readStrictOptStr(input, 'thoughtLevel');
   const explicitMode = readStrictOptStr(input, 'mode');
@@ -360,7 +359,7 @@ export function parseSingleDispatchPlan(
   return { plan, inputPayload, commonLaunchMeta };
 }
 
-/** 从历史 control(start) 帖恢复幂等重放所需的默认 adapter 与旧版只读 purpose（显式入参严禁覆盖）。 */
+/** 从历史 control(start) 帖恢复幂等重放所需的默认 adapter、旧版 purpose 与默认槽位（显式入参严禁覆盖）。 */
 export function resolveDispatchReplayOverrides(params: {
   readonly payload: Readonly<Record<string, unknown>>;
   readonly storedIntent: string;
@@ -368,8 +367,21 @@ export function resolveDispatchReplayOverrides(params: {
   readonly rawExplicitPurpose?: string;
   readonly rawProfile?: string;
   readonly rawWorkerId?: string;
-}): { readonly adapterOverride?: string; readonly purposeOverride?: string } {
-  const { payload, storedIntent, rawExplicitAdapter, rawExplicitPurpose, rawProfile, rawWorkerId } = params;
+  readonly inferredDefaultSlotId?: string;
+}): {
+  readonly adapterOverride?: string;
+  readonly purposeOverride?: string;
+  readonly inferredSlotId?: string;
+} {
+  const {
+    payload,
+    storedIntent,
+    rawExplicitAdapter,
+    rawExplicitPurpose,
+    rawProfile,
+    rawWorkerId,
+    inferredDefaultSlotId,
+  } = params;
   const origIntentObj =
     payload['intent'] && typeof payload['intent'] === 'object' && !Array.isArray(payload['intent'])
       ? (payload['intent'] as Record<string, unknown>)
@@ -383,12 +395,26 @@ export function resolveDispatchReplayOverrides(params: {
       : typeof origMembers?.[0]?.['adapter'] === 'string'
         ? (origMembers[0]!['adapter'] as string)
         : undefined;
+  let storedWorkerId: string | undefined =
+    typeof origIntentObj?.['workerId'] === 'string'
+      ? (origIntentObj['workerId'] as string)
+      : typeof origMembers?.[0]?.['workerId'] === 'string'
+        ? (origMembers[0]!['workerId'] as string)
+        : undefined;
+  let storedProfile: string | undefined =
+    typeof origIntentObj?.['profile'] === 'string' ? (origIntentObj['profile'] as string) : undefined;
   let storedPurpose: string | undefined;
   if (storedIntent) {
     try {
       const parsedStored = JSON.parse(storedIntent) as Record<string, unknown>;
       if (!storedAdapter && typeof parsedStored['adapter'] === 'string') {
         storedAdapter = parsedStored['adapter'];
+      }
+      if (!storedWorkerId && typeof parsedStored['workerId'] === 'string') {
+        storedWorkerId = parsedStored['workerId'];
+      }
+      if (!storedProfile && typeof parsedStored['profile'] === 'string') {
+        storedProfile = parsedStored['profile'];
       }
       if (typeof parsedStored['purpose'] === 'string') {
         storedPurpose = parsedStored['purpose'];
@@ -405,13 +431,16 @@ export function resolveDispatchReplayOverrides(params: {
   const canRestoreStoredAdapter =
     Boolean(storedAdapter) &&
     (hasRecordedExplicitAdapter ? rawExplicitAdapter === recordedExplicitAdapter : !rawExplicitAdapter);
-  const canRestoreLegacyReadPurpose =
-    !rawExplicitPurpose &&
-    storedPurpose === 'consult' &&
-    (storedAdapter === 'codex-gpt' || rawProfile === 'gpt-expert' || rawWorkerId === 'gpt-expert');
+  const canRestoreLegacyDefaultPurpose = !rawExplicitPurpose && storedPurpose === 'consult';
+  const replayInferredSlotId =
+    inferredDefaultSlotId &&
+    (storedWorkerId === inferredDefaultSlotId || storedProfile === inferredDefaultSlotId)
+      ? inferredDefaultSlotId
+      : undefined;
 
   return {
     ...(canRestoreStoredAdapter ? { adapterOverride: storedAdapter } : {}),
-    ...(canRestoreLegacyReadPurpose ? { purposeOverride: 'consult' } : {}),
+    ...(canRestoreLegacyDefaultPurpose ? { purposeOverride: 'consult' } : {}),
+    ...(replayInferredSlotId ? { inferredSlotId: replayInferredSlotId } : {}),
   };
 }

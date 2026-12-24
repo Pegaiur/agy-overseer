@@ -3,6 +3,7 @@
 import {
   ContractError,
   ERROR_CODES,
+  inferDispatchDefaultPurpose,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
@@ -145,10 +146,11 @@ function assertValidatedWorkspaceAndSource(
       assertOptionalString(obj['profile'], 'profile');
     const explicitAdapter = assertOptionalString(obj['adapter'], 'adapter');
     const purpose =
-      explicitPurpose ??
-      (slotId && slotId !== 'gpt-expert' && explicitAdapter !== 'codex-gpt'
-        ? 'implement'
-        : 'consult');
+      inferDispatchDefaultPurpose({
+        explicitPurpose,
+        slotId,
+        explicitAdapter,
+      }) ?? 'consult';
     if (effectiveWorkspaceMode === 'worktree' && purpose !== 'implement') {
       throw new InvalidParamsError(
         "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",

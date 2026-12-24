@@ -337,11 +337,9 @@ export class SidecarService {
         rawExplicitPurpose,
         rawProfile,
         rawWorkerId,
+        inferredDefaultSlotId,
       });
-      const replayParsed = parseSingleDispatchPlan(input, actor, {
-        ...replayOverrides,
-        ...(inferredDefaultSlotId ? { inferredSlotId: inferredDefaultSlotId } : {}),
-      });
+      const replayParsed = parseSingleDispatchPlan(input, actor, replayOverrides);
       const intentMatches = isLegacyCompatibleCanonicalIntent(
         storedIntent,
         replayParsed.plan.canonicalIntent,

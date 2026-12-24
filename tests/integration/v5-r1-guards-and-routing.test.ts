@@ -5,9 +5,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import http from 'node:http';
+import {
+  ContractError,
+  ERROR_CODES,
+  normalizeSingleDispatch,
+} from '@ovsr/protocol';
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
-import { assertAbsoluteLocalPathOrFileUri, createRuntimeLayout } from '@ovsr/platform';
+import {
+  assertAbsoluteLocalPathOrFileUri,
+  createRuntimeLayout,
+  drainLegacySidecar,
+  foldPathKey,
+  realpathSafe,
+} from '@ovsr/platform';
 import {
   DriverRegistry,
   type DriverAdapter,
@@ -409,6 +420,179 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
   } finally {
     rawDb.close();
     filterStore.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、drain 拒绝空 409 与瞬态 503 误判、旧 worker/review 幂等重放', async () => {
+  const DatabaseSync = await loadSqliteCtor();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-r2-regress-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const repoDir = path.join(tmpRoot, 'repo');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
+
+  // 1. workers.json v2 将 worker 改绑至 codex-gpt：省略 purpose 仍须解析为 implement/write 且并发写返 BUSY
+  fs.writeFileSync(
+    path.join(dataDir, 'workers.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      revision: 1,
+      slots: {
+        worker: { adapter: 'codex-gpt', enabled: true },
+      },
+    }),
+    'utf8',
+  );
+  let releaseRebound!: () => void;
+  const reboundGate = new Promise<void>((r) => { releaseRebound = r; });
+  let reboundStartedResolve!: () => void;
+  const reboundStarted = new Promise<void>((r) => { reboundStartedResolve = r; });
+  const layout = createRuntimeLayout({ profile: 'next', mode: 'dev', pluginDataDir: dataDir, env: iso.env });
+  const sidecar = await startSidecar({
+    layout,
+    env: iso.env,
+    driverRegistry: makeStubRegistry({
+      onStart: (b) => { if (b === 'rebound-write-1') reboundStartedResolve(); },
+      waitGate: async (b) => { if (b === 'rebound-write-1') await reboundGate; },
+    }),
+  });
+  try {
+    const mcp = createMcpServer({ layout, env: iso.env });
+    let idSeq = 1;
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const resp = await mcp.handleMessage({
+        jsonrpc: '2.0', id: idSeq++, method: 'tools/call', params: { name, arguments: args },
+      });
+      return (resp!.result as { structuredContent: { ok: boolean; data?: any; error?: any } }).structuredContent;
+    };
+
+    const r1 = await call('overseer_dispatch', {
+      requestId: 'req-rebound-1', profile: 'worker', prompt: 'rebound-write-1', projectPath: repoDir,
+    });
+    assert.equal(r1.ok, true, JSON.stringify(r1));
+    await reboundStarted;
+
+    const r2 = await call('overseer_dispatch', {
+      requestId: 'req-rebound-2', profile: 'worker', prompt: 'rebound-write-2', projectPath: repoDir,
+    });
+    assert.equal(r2.ok, false, '改绑 Codex 的 worker 同检出并发写必须返回 BUSY');
+    assert.equal(r2.error.code, 'BUSY');
+
+    releaseRebound();
+    await call('overseer_wait', { targets: [{ kind: 'case', caseId: r1.data.caseId }], mode: 'all', timeoutSec: 10 });
+    const st1 = await call('overseer_query', { view: 'status', runId: r1.data.runId });
+    assert.equal(st1.data.adapter, 'codex-gpt');
+    assert.equal(st1.data.purpose, 'implement');
+    assert.equal(st1.data.access, 'write');
+
+    // 2. 预置基线历史 control(start) 帖：profile:'worker'（原默认 consult）与仅 purpose:'review'（原默认 agy-acp，无 workerId）均幂等重放
+    const rawDb = new DatabaseSync(layout.dbPath);
+    try {
+      const frozenCwd = foldPathKey(realpathSafe(repoDir));
+      const now = '2026-01-01T00:00:00.000Z';
+      const wNorm = normalizeSingleDispatch({ brief: 'legacy worker', adapter: 'agy-acp', profile: 'worker' });
+      const rvNorm = normalizeSingleDispatch({ brief: 'legacy review', adapter: 'agy-acp', purpose: 'review' });
+      const insCase = rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES (?, 'single', 'proj-leg', ?, 'Legacy', ?, '{}', '[]', 'closed', 'single_completed', 1, 1, 0, '{}', 1, 0, ?, ?)`,
+      );
+      const insPost = rawDb.prepare(
+        `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (?, 1, 'control', ?, ?, ?, ?)`,
+      );
+      insCase.run('case-leg-worker', realpathSafe(repoDir), 'legacy worker', now, now);
+      insPost.run(
+        'case-leg-worker', 'req-leg-worker',
+        JSON.stringify({ action: 'start', template: 'single', intent: { adapter: 'agy-acp', workerId: 'worker' }, canonicalIntent: wNorm.canonicalIntent, frozenCwd }),
+        JSON.stringify({ accepted: true, requestId: 'req-leg-worker', caseId: 'case-leg-worker', runId: 'run-leg-w', segment: 1, revision: 1, waitId: 'case-leg-worker.s1' }),
+        now,
+      );
+      insCase.run('case-leg-review', realpathSafe(repoDir), 'legacy review', now, now);
+      insPost.run(
+        'case-leg-review', 'req-leg-review',
+        JSON.stringify({ action: 'start', template: 'single', intent: { adapter: 'agy-acp' }, canonicalIntent: rvNorm.canonicalIntent, frozenCwd }),
+        JSON.stringify({ accepted: true, requestId: 'req-leg-review', caseId: 'case-leg-review', runId: 'run-leg-r', segment: 1, revision: 1, waitId: 'case-leg-review.s1' }),
+        now,
+      );
+    } finally {
+      rawDb.close();
+    }
+
+    const repW = await call('overseer_dispatch', {
+      requestId: 'req-leg-worker', profile: 'worker', prompt: 'legacy worker', projectPath: repoDir,
+    });
+    assert.equal(repW.ok, true, JSON.stringify(repW));
+    assert.equal(repW.data.replayed, true);
+    assert.equal(repW.data.caseId, 'case-leg-worker');
+
+    const repR = await call('overseer_dispatch', {
+      requestId: 'req-leg-review', purpose: 'review', prompt: 'legacy review', projectPath: repoDir,
+    });
+    assert.equal(repR.ok, true, JSON.stringify(repR));
+    assert.equal(repR.data.replayed, true);
+    assert.equal(repR.data.caseId, 'case-leg-review');
+  } finally {
+    await sidecar.close();
+  }
+
+  // 3. drainLegacySidecar 严格拒绝空正文 HTTP 409 与瞬态 HTTP 503 误判
+  let healthCalls = 0;
+  let reloadMode: 'empty409' | 'flaky503' = 'empty409';
+  const legacyDir = path.join(tmpRoot, 'legacy-drain-dir');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const srv = http.createServer((req, res) => {
+    const pathname = (req.url ?? '/').split('?')[0];
+    if (req.method === 'GET' && pathname === '/v1/health') {
+      healthCalls += 1;
+      if (reloadMode === 'flaky503' && healthCalls === 2) {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ipcMajor: 4, version: '4.3.0', instanceId: 'leg-r2', activeRuns: 0, ready: true, draining: false }));
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/v1/admin/reload') {
+      req.resume();
+      req.on('end', () => {
+        if (reloadMode === 'empty409') {
+          res.writeHead(409);
+          res.end();
+          return;
+        }
+        res.writeHead(202, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, draining: true }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = srv.address();
+    assert.ok(addr && typeof addr !== 'string');
+    fs.writeFileSync(
+      path.join(legacyDir, 'sidecar-ipc.json'),
+      JSON.stringify({ ipcMajor: 4, version: '4.3.0', instanceId: 'leg-r2', port: addr.port }),
+      'utf8',
+    );
+    await assert.rejects(
+      () => drainLegacySidecar(legacyDir, { timeoutMs: 400 }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'legacy_sidecar_busy',
+    );
+
+    healthCalls = 0;
+    reloadMode = 'flaky503';
+    await assert.rejects(
+      () => drainLegacySidecar(legacyDir, { timeoutMs: 400 }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'legacy_sidecar_drain_timeout',
+    );
+  } finally {
+    await new Promise<void>((resolve) => { srv.close(() => resolve()); srv.closeAllConnections?.(); });
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

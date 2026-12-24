@@ -494,27 +494,130 @@ test('P0-1 & P0-2：v4.3.0 SQLite DDL 原子迁移、冷备、盲审防泄密、
   }
 });
 
-test('P0-1 Fail-Closed：未知混合 DDL 拒绝打开并报 incompatible_schema_ddl', async () => {
+test('P0-1 Fail-Closed：未知混合 DDL、非 STRICT/附加表、部分 INTEGER 时间列与零字节冷备均被拒绝，且保留 sqlite_sequence', async () => {
   const DatabaseSync = await loadSqliteCtor();
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-v43-bad-ddl-'));
-  const badDbPath = path.join(tmpRoot, 'bad.sqlite');
-  const db = new DatabaseSync(badDbPath);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-v43-r2-hardening-'));
   try {
-    db.exec(`
-      CREATE TABLE cases (id TEXT PRIMARY KEY, created_at REAL) STRICT;
-      CREATE TABLE workspaces (id TEXT PRIMARY KEY) STRICT;
-      CREATE TABLE posts (id INTEGER PRIMARY KEY, kind TEXT CHECK(kind IN ('control'))) STRICT;
-      CREATE TABLE runs (id TEXT PRIMARY KEY) STRICT;
-      PRAGMA user_version = 5;
-    `);
-  } finally {
-    db.close();
-  }
-  try {
+    // 1. 混合 DDL（同时含 solicit 与 question）-> incompatible_schema_ddl
+    const mixedPath = path.join(tmpRoot, 'mixed.sqlite');
+    const mixedDb = new DatabaseSync(mixedPath);
+    try {
+      mixedDb.exec(LEGACY_V43_DDL.replace("'broadcast')", "'broadcast', 'question')"));
+    } finally {
+      mixedDb.close();
+    }
     await assert.rejects(
-      () => openStore(badDbPath),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+      () => openStore(mixedPath),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INVALID_INPUT &&
+        err.reason === 'incompatible_schema_ddl',
     );
+
+    // 2. 非 STRICT 旧库 + 附加业务表与唯一索引 -> 拒绝且不删除附加表/索引
+    const extraPath = path.join(tmpRoot, 'extra.sqlite');
+    const extraDb = new DatabaseSync(extraPath);
+    try {
+      extraDb.exec(LEGACY_V43_DDL.replaceAll(') STRICT;', ');'));
+      extraDb.exec(`
+        CREATE TABLE custom_meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE UNIQUE INDEX custom_meta_v_uq ON custom_meta(v);
+      `);
+    } finally {
+      extraDb.close();
+    }
+    await assert.rejects(
+      () => openStore(extraPath),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INVALID_INPUT &&
+        err.reason === 'incompatible_schema_ddl',
+    );
+    const verifyExtra = new DatabaseSync(extraPath);
+    try {
+      const idx = verifyExtra
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'custom_meta_v_uq'`)
+        .get() as { name?: string } | undefined;
+      assert.equal(idx?.name, 'custom_meta_v_uq', '拒绝迁移时严禁破坏附加表索引');
+    } finally {
+      verifyExtra.close();
+    }
+
+    // 3. 原生 v5 库仅把 cases.updated_at 改成 INTEGER -> incompatible_schema_ddl
+    const mixedV5Path = path.join(tmpRoot, 'mixed-v5.sqlite');
+    const sInit = await openStore(mixedV5Path);
+    sInit.close();
+    const mv5 = new DatabaseSync(mixedV5Path);
+    try {
+      const origSql = (mv5.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='cases'`).get() as { sql: string }).sql;
+      mv5.exec('PRAGMA foreign_keys = OFF;');
+      mv5.exec('ALTER TABLE cases RENAME TO _cases_old;');
+      mv5.exec(origSql.replace('updated_at TEXT NOT NULL', 'updated_at INTEGER NOT NULL'));
+      mv5.exec('DROP TABLE _cases_old;');
+      mv5.exec('PRAGMA foreign_keys = ON;');
+    } finally {
+      mv5.close();
+    }
+    await assert.rejects(
+      () => openStore(mixedV5Path),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INVALID_INPUT &&
+        err.reason === 'incompatible_schema_ddl',
+    );
+
+    // 4. 现存零字节冷备文件 -> legacy_backup_invalid，绝不原地迁移
+    const zeroBakPath = path.join(tmpRoot, 'zero-bak.sqlite');
+    const repoDir = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    seedLegacyV43Database(
+      DatabaseSync,
+      zeroBakPath,
+      repoDir,
+      path.join(tmpRoot, 'b.md'),
+      path.join(tmpRoot, 'p.md'),
+    );
+    fs.writeFileSync(`${zeroBakPath}.v43-backup.sqlite`, '');
+    await assert.rejects(
+      () => openStore(zeroBakPath),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INTERNAL_ERROR &&
+        err.reason === 'legacy_backup_invalid',
+    );
+    const untouched = new DatabaseSync(zeroBakPath);
+    try {
+      const cols = untouched.prepare('PRAGMA table_info(cases);').all() as Array<{ name: string; type: string }>;
+      assert.equal(cols.find((c) => c.name === 'created_at')?.type, 'INTEGER', '冷备校验失败时必须保持原库未迁移');
+    } finally {
+      untouched.close();
+    }
+
+    // 5. 删除末尾帖子后 sqlite_sequence 高于 MAX(id)：迁移不得回退 sequence
+    const seqDbPath = path.join(tmpRoot, 'seq-keep.sqlite');
+    seedLegacyV43Database(
+      DatabaseSync,
+      seqDbPath,
+      repoDir,
+      path.join(tmpRoot, 'b.md'),
+      path.join(tmpRoot, 'p.md'),
+    );
+    const prepSeq = new DatabaseSync(seqDbPath);
+    try {
+      prepSeq.prepare(`DELETE FROM posts WHERE id = 22`).run();
+      prepSeq.prepare(`UPDATE sqlite_sequence SET seq = 99 WHERE name = 'posts'`).run();
+    } finally {
+      prepSeq.close();
+    }
+    const seqStore = await openStore(seqDbPath);
+    seqStore.close();
+    const afterSeq = new DatabaseSync(seqDbPath);
+    try {
+      const row = afterSeq.prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'posts'`).get() as { seq: number };
+      assert.ok(row.seq >= 99, `迁移后 sqlite_sequence 严禁回退，期望 >=99，实际 ${row.seq}`);
+    } finally {
+      afterSeq.close();
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

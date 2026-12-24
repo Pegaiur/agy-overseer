@@ -6,6 +6,7 @@ import {
   assertNativeV5SchemaColumns,
   isLegacyV43Schema,
   migrateLegacyV43Schema,
+  type OpenReadOnlyDb,
 } from './migrate-v43.ts';
 
 export const STORE_SCHEMA_VERSION = 5 as const;
@@ -203,6 +204,7 @@ function listMainTableStrictFlags(db: SqliteDatabaseLike): Map<string, boolean> 
 export function initializeAndVerifySchema(
   db: SqliteDatabaseLike,
   dbPath: string = ':memory:',
+  openReadOnly?: OpenReadOnlyDb,
 ): void {
   applyConnectionPragmas(db);
 
@@ -215,7 +217,7 @@ export function initializeAndVerifySchema(
     EXPECTED_TABLES.every((t) => initialTableSet.has(t)) &&
     isLegacyV43Schema(db)
   ) {
-    migrateLegacyV43Schema(db, dbPath, SCHEMA_DDL, STORE_SCHEMA_VERSION);
+    migrateLegacyV43Schema(db, dbPath, SCHEMA_DDL, STORE_SCHEMA_VERSION, openReadOnly);
   }
 
   runImmediateTransaction(db, () => {

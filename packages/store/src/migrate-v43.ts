@@ -4,9 +4,36 @@ import fs from 'node:fs';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 
+export type OpenReadOnlyDb = (filePath: string) => SqliteDatabaseLike;
+
+const EXPECTED_V43_TABLES = Object.freeze(['cases', 'workspaces', 'posts', 'runs'] as const);
+const LEGACY_V43_POST_KINDS: ReadonlySet<string> = new Set([
+  'control',
+  'delivery',
+  'solicit',
+  'reply',
+  'ask',
+  'handover',
+  'broadcast',
+]);
+
+const TIMESTAMP_COLUMNS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['cases', ['created_at', 'updated_at', 'closed_at']],
+  ['workspaces', ['created_at', 'updated_at']],
+  ['posts', ['created_at']],
+  ['runs', ['created_at', 'started_at', 'updated_at', 'ended_at', 'released_at']],
+];
+
 interface TableColumnInfo {
   readonly name?: string;
   readonly type?: string;
+}
+
+interface TableListRow {
+  readonly schema?: string;
+  readonly name?: string;
+  readonly type?: string;
+  readonly strict?: number;
 }
 
 function readColumnType(db: SqliteDatabaseLike, table: string, column: string): string | null {
@@ -22,21 +49,139 @@ function readTableSql(db: SqliteDatabaseLike, table: string): string {
   return typeof row?.sql === 'string' ? row.sql : '';
 }
 
-/** 识别现役 v4.3.0 账本 DDL（INTEGER STRICT 时间列 + posts.kind 含 solicit/broadcast）。 */
-export function isLegacyV43Schema(db: SqliteDatabaseLike): boolean {
-  const createdType = readColumnType(db, 'cases', 'created_at');
-  const postsSql = readTableSql(db, 'posts');
-  return createdType === 'INTEGER' && postsSql.includes("'solicit'");
+function listUserTables(db: SqliteDatabaseLike): string[] {
+  const rows = db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`,
+    )
+    .all() as Array<{ name?: string }>;
+  return rows
+    .map((r) => r.name)
+    .filter((name): name is string => typeof name === 'string');
 }
 
-/** 强校验当前库已符合本仓 v5 规范列类型与 posts.kind 枚举，拒绝未知混合 DDL。 */
-export function assertNativeV5SchemaColumns(db: SqliteDatabaseLike): void {
+function listStrictFlags(db: SqliteDatabaseLike): Map<string, boolean> {
+  const rows = db.prepare('PRAGMA table_list;').all() as TableListRow[];
+  const flags = new Map<string, boolean>();
+  for (const row of rows) {
+    if (row.schema === 'main' && row.type === 'table' && typeof row.name === 'string') {
+      flags.set(row.name, row.strict === 1);
+    }
+  }
+  return flags;
+}
+
+function extractPostsKindValues(postsSql: string): string[] | null {
+  const match = /\bkind\s+IN\s*\(([^)]+)\)/i.exec(postsSql);
+  if (!match) return null;
+  const values: string[] = [];
+  for (const m of match[1]!.matchAll(/'([^']+)'/g)) {
+    values.push(m[1]!);
+  }
+  return values.length > 0 ? values : null;
+}
+
+/** 初步识别是否为现役 v4.3.0 账本候选（后续由 assertStrictLegacyV43Schema 强检全部表/STRICT/枚举/行）。 */
+export function isLegacyV43Schema(db: SqliteDatabaseLike): boolean {
   const createdType = readColumnType(db, 'cases', 'created_at');
-  const postsSql = readTableSql(db, 'posts');
-  if (createdType !== 'TEXT' || !postsSql.includes("'question'") || !postsSql.includes("'gather'")) {
+  const kindValues = extractPostsKindValues(readTableSql(db, 'posts'));
+  return createdType === 'INTEGER' && Array.isArray(kindValues) && kindValues.includes('solicit');
+}
+
+/** 强校验候选旧库完全符合受支持的 v4.3.0 DDL，拒绝混合 DDL、额外未知表、非 STRICT 或未知 posts.kind。 */
+function assertStrictLegacyV43Schema(db: SqliteDatabaseLike): void {
+  const tables = listUserTables(db);
+  const expectedSet = new Set<string>(EXPECTED_V43_TABLES);
+  const extraTables = tables.filter((t) => !expectedSet.has(t));
+  const missingTables = EXPECTED_V43_TABLES.filter((t) => !tables.includes(t));
+  if (extraTables.length > 0 || missingTables.length > 0) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      `数据库列类型或 posts.kind 约束与 v5 规范不兼容（cases.created_at=${String(createdType)}）。`,
+      `拒绝迁移非标准旧库：多余表=[${extraTables.join(', ')}]，缺失表=[${missingTables.join(', ')}]。`,
+      { reason: 'incompatible_schema_ddl' },
+    );
+  }
+
+  const strictFlags = listStrictFlags(db);
+  const nonStrict = EXPECTED_V43_TABLES.filter((t) => strictFlags.get(t) !== true);
+  if (nonStrict.length > 0) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `拒绝迁移非 STRICT 旧表：${nonStrict.join(', ')}。`,
+      { reason: 'incompatible_schema_ddl' },
+    );
+  }
+
+  for (const [table, cols] of TIMESTAMP_COLUMNS) {
+    for (const col of cols) {
+      const colType = readColumnType(db, table, col);
+      if (colType !== 'INTEGER') {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `拒绝迁移混合时间戳旧库：${table}.${col}=${String(colType)}（期望 INTEGER）。`,
+          { reason: 'incompatible_schema_ddl' },
+        );
+      }
+    }
+  }
+
+  const kindValues = extractPostsKindValues(readTableSql(db, 'posts'));
+  if (!kindValues || !kindValues.includes('solicit')) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '拒绝迁移：posts.kind 约束不符合 v4.3.0 规范。',
+      { reason: 'incompatible_schema_ddl' },
+    );
+  }
+  const unsupportedDeclared = kindValues.filter((k) => !LEGACY_V43_POST_KINDS.has(k));
+  if (unsupportedDeclared.length > 0) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `拒绝迁移混合 posts.kind 枚举：${unsupportedDeclared.join(', ')}。`,
+      { reason: 'incompatible_schema_ddl' },
+    );
+  }
+
+  const distinctRows = db
+    .prepare('SELECT DISTINCT kind FROM posts ORDER BY kind ASC')
+    .all() as Array<{ kind?: unknown }>;
+  const unknownDataKinds = distinctRows
+    .map((r) => String(r.kind))
+    .filter((k) => !LEGACY_V43_POST_KINDS.has(k));
+  if (unknownDataKinds.length > 0) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `拒绝迁移：posts 表含未知历史 kind：${unknownDataKinds.join(', ')}。`,
+      { reason: 'legacy_unknown_post_kind' },
+    );
+  }
+}
+
+/** 强校验当前库已符合本仓 v5 规范列类型（全部 4 表时间列均为 TEXT）与 posts.kind 枚举，拒绝混合 DDL。 */
+export function assertNativeV5SchemaColumns(db: SqliteDatabaseLike): void {
+  for (const [table, cols] of TIMESTAMP_COLUMNS) {
+    for (const col of cols) {
+      const colType = readColumnType(db, table, col);
+      if (colType !== 'TEXT') {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `数据库时间列类型与 v5 规范不兼容（${table}.${col}=${String(colType)}，期望 TEXT）。`,
+          { reason: 'incompatible_schema_ddl' },
+        );
+      }
+    }
+  }
+  const kindValues = extractPostsKindValues(readTableSql(db, 'posts'));
+  if (
+    !kindValues ||
+    !kindValues.includes('question') ||
+    !kindValues.includes('gather') ||
+    kindValues.includes('solicit') ||
+    kindValues.includes('broadcast')
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '数据库 posts.kind 约束与 v5 规范不兼容。',
       { reason: 'incompatible_schema_ddl' },
     );
   }
@@ -93,18 +238,106 @@ function mapLegacyPostKindAndPayload(
   if (legacyKind === 'control' || legacyKind === 'delivery' || legacyKind === 'reply') {
     return { kind: legacyKind, payloadJson: rawPayloadJson };
   }
-  return { kind: 'note', payloadJson: rawPayloadJson };
+  throw new ContractError(
+    ERROR_CODES.INVALID_INPUT,
+    `拒绝迁移未知帖子类型：${legacyKind}`,
+    { reason: 'legacy_unknown_post_kind' },
+  );
 }
 
 function escapeSqlStringLiteral(value: string): string {
   return value.replaceAll("'", "''");
 }
 
+function verifyBackupFile(backupPath: string, openReadOnly?: OpenReadOnlyDb): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(backupPath);
+  } catch (err) {
+    throw new ContractError(
+      ERROR_CODES.INTERNAL_ERROR,
+      `无法读取 v4.3.0 冷备文件 ${backupPath}：${err instanceof Error ? err.message : String(err)}`,
+      { cause: err, reason: 'legacy_backup_invalid' },
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) {
+    throw new ContractError(
+      ERROR_CODES.INTERNAL_ERROR,
+      `现存 v4.3.0 冷备文件无效或为空（size=${stat.size}）：${backupPath}，拒绝在无有效回退副本的情况下原地迁移。`,
+      { reason: 'legacy_backup_invalid' },
+    );
+  }
+  if (!openReadOnly) return;
+  let verifyDb: SqliteDatabaseLike | null = null;
+  try {
+    verifyDb = openReadOnly(backupPath);
+    const qc = verifyDb.prepare('PRAGMA quick_check;').get() as { quick_check?: string } | undefined;
+    const tables = new Set(listUserTables(verifyDb));
+    if (qc?.quick_check !== 'ok' || !EXPECTED_V43_TABLES.every((t) => tables.has(t))) {
+      throw new ContractError(
+        ERROR_CODES.INTERNAL_ERROR,
+        `v4.3.0 冷备文件完整性或表结构核验失败（quick_check=${String(qc?.quick_check)}）：${backupPath}`,
+        { reason: 'legacy_backup_invalid' },
+      );
+    }
+  } catch (err) {
+    if (err instanceof ContractError) throw err;
+    throw new ContractError(
+      ERROR_CODES.INTERNAL_ERROR,
+      `v4.3.0 冷备文件损坏或不可读：${backupPath}`,
+      { cause: err, reason: 'legacy_backup_invalid' },
+    );
+  } finally {
+    try {
+      verifyDb?.close();
+    } catch {
+      // 忽略关闭异常
+    }
+  }
+}
+
+function ensureVerifiedColdBackup(
+  db: SqliteDatabaseLike,
+  dbPath: string,
+  openReadOnly?: OpenReadOnlyDb,
+): void {
+  if (dbPath === ':memory:' || !fs.existsSync(dbPath)) return;
+  const backupPath = `${dbPath}.v43-backup.sqlite`;
+  if (fs.existsSync(backupPath)) {
+    verifyBackupFile(backupPath, openReadOnly);
+    return;
+  }
+  const tmpPath = `${backupPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    db.exec(`VACUUM INTO '${escapeSqlStringLiteral(tmpPath)}';`);
+    verifyBackupFile(tmpPath, openReadOnly);
+    fs.renameSync(tmpPath, backupPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // 忽略临时文件清理异常
+    }
+    throw err;
+  }
+}
+
+function readPostsSequence(db: SqliteDatabaseLike): number {
+  try {
+    const row = db
+      .prepare(`SELECT seq FROM sqlite_sequence WHERE name = 'posts'`)
+      .get() as { seq?: number } | undefined;
+    return typeof row?.seq === 'number' && Number.isFinite(row.seq) ? row.seq : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * 将现役 v4.3.0 SQLite 账本原子迁移为 v5 规范 DDL：
- * 1. 对磁盘文件先执行 VACUUM INTO 生成只读自包含冷备（不覆盖已有备份）；
- * 2. 事务外关外键，单事务内重建 4 张 STRICT 表 + 10 索引并逐行无损迁移时间戳、外键与 posts.kind；
- * 3. 保留原 posts.id 与未公开独立盲审语义（solicit -> question、broadcast -> gather、ask/handover 写 payload.kind）；
+ * 1. 先强检受支持的 v4.3.0 DDL（精确 4 表 STRICT、全部 INTEGER 时间列、合法 posts.kind 枚举与行）；
+ * 2. 对磁盘文件先执行 VACUUM INTO 写入临时冷备并校验 quick_check/表结构后再原子落盘（现存无效冷备立即 Fail-Closed）；
+ * 3. 事务外关外键，单事务内重建 4 张 STRICT 表 + 10 索引并逐行无损迁移（保留原 posts.id 与历史最大 sqlite_sequence）；
  * 4. 事务提交前强检 PRAGMA foreign_key_check，提交后恢复 foreign_keys=ON 并核验 integrity_check。
  */
 export function migrateLegacyV43Schema(
@@ -112,21 +345,21 @@ export function migrateLegacyV43Schema(
   dbPath: string,
   schemaDdl: string,
   schemaVersion: number,
+  openReadOnly?: OpenReadOnlyDb,
 ): void {
-  if (dbPath !== ':memory:' && fs.existsSync(dbPath)) {
-    const backupPath = `${dbPath}.v43-backup.sqlite`;
-    if (!fs.existsSync(backupPath)) {
-      db.exec(`VACUUM INTO '${escapeSqlStringLiteral(backupPath)}';`);
-    }
-  }
+  assertStrictLegacyV43Schema(db);
+  ensureVerifiedColdBackup(db, dbPath, openReadOnly);
 
   const fallbackIso = new Date().toISOString();
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
     runImmediateTransaction(db, () => {
+      const legacyPostsSeq = readPostsSequence(db);
       const oldIndexes = db
         .prepare(
-          `SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'`,
+          `SELECT name FROM sqlite_master
+           WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+             AND tbl_name IN ('cases', 'workspaces', 'posts', 'runs')`,
         )
         .all() as Array<{ name?: string }>;
       for (const idx of oldIndexes) {
@@ -144,7 +377,6 @@ export function migrateLegacyV43Schema(
 
       db.exec(schemaDdl);
 
-      // 1. 迁移 cases（INTEGER 时间戳 -> ISO TEXT，NULL current_v/current_q -> 0）
       const insertCase = db.prepare(`
         INSERT INTO cases (
           id, template, project_id, project_root, title, brief,
@@ -153,25 +385,12 @@ export function migrateLegacyV43Schema(
           current_v, current_q, created_at, updated_at, closed_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const caseRows = db.prepare('SELECT * FROM _v43_cases').all() as Array<Record<string, unknown>>;
-      for (const row of caseRows) {
+      for (const row of db.prepare('SELECT * FROM _v43_cases').all() as Array<Record<string, unknown>>) {
         insertCase.run(
-          row['id'],
-          row['template'],
-          row['project_id'],
-          row['project_root'],
-          row['title'],
-          row['brief'],
-          row['actor_subject'] ?? null,
-          row['conversation_id'] ?? null,
-          row['config_json'],
-          row['members_json'],
-          row['state'],
-          row['reason'] ?? null,
-          row['revision'],
-          row['segment'],
-          row['remaining_runs'],
-          row['return_holds_json'] ?? '{}',
+          row['id'], row['template'], row['project_id'], row['project_root'],
+          row['title'], row['brief'], row['actor_subject'] ?? null, row['conversation_id'] ?? null,
+          row['config_json'], row['members_json'], row['state'], row['reason'] ?? null,
+          row['revision'], row['segment'], row['remaining_runs'], row['return_holds_json'] ?? '{}',
           typeof row['current_v'] === 'number' ? row['current_v'] : 0,
           typeof row['current_q'] === 'number' ? row['current_q'] : 0,
           toIsoTimestamp(row['created_at'], fallbackIso),
@@ -180,73 +399,48 @@ export function migrateLegacyV43Schema(
         );
       }
 
-      // 2. 迁移 workspaces（NULL repo_key -> checkout_key，NULL lifecycle_json -> '{}'）
       const insertWs = db.prepare(`
         INSERT INTO workspaces (
           id, checkout_key, checkout_root, repo_key, kind, base_commit,
           owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const wsRows = db.prepare('SELECT * FROM _v43_workspaces').all() as Array<Record<string, unknown>>;
-      for (const row of wsRows) {
+      for (const row of db.prepare('SELECT * FROM _v43_workspaces').all() as Array<Record<string, unknown>>) {
         insertWs.run(
-          row['id'],
-          row['checkout_key'],
-          row['checkout_root'],
-          typeof row['repo_key'] === 'string' && row['repo_key'].length > 0
-            ? row['repo_key']
-            : row['checkout_key'],
-          row['kind'],
-          row['base_commit'] ?? null,
-          row['owner_case_id'] ?? null,
-          row['writer_run_id'] ?? null,
-          typeof row['lifecycle_json'] === 'string' && row['lifecycle_json'].length > 0
-            ? row['lifecycle_json']
-            : '{}',
+          row['id'], row['checkout_key'], row['checkout_root'],
+          typeof row['repo_key'] === 'string' && row['repo_key'].length > 0 ? row['repo_key'] : row['checkout_key'],
+          row['kind'], row['base_commit'] ?? null, row['owner_case_id'] ?? null, row['writer_run_id'] ?? null,
+          typeof row['lifecycle_json'] === 'string' && row['lifecycle_json'].length > 0 ? row['lifecycle_json'] : '{}',
           toIsoTimestamp(row['created_at'], fallbackIso),
           toIsoTimestamp(row['updated_at'], fallbackIso),
         );
       }
 
-      // 3. 迁移 posts（保留精确 id，solicit/ask/handover -> question、broadcast -> gather）
       const insertPost = db.prepare(`
         INSERT INTO posts (
           id, case_id, segment, kind, from_member, to_members_json,
           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const postRows = db
-        .prepare('SELECT * FROM _v43_posts ORDER BY id ASC')
-        .all() as Array<Record<string, unknown>>;
       let maxPostId = 0;
-      for (const row of postRows) {
+      for (const row of db.prepare('SELECT * FROM _v43_posts ORDER BY id ASC').all() as Array<Record<string, unknown>>) {
         const postId = Number(row['id']);
         if (postId > maxPostId) maxPostId = postId;
-        const mapped = mapLegacyPostKindAndPayload(
-          String(row['kind']),
-          String(row['payload_json']),
-        );
+        const mapped = mapLegacyPostKindAndPayload(String(row['kind']), String(row['payload_json']));
         insertPost.run(
-          postId,
-          row['case_id'],
-          row['segment'],
-          mapped.kind,
-          row['from_member'] ?? null,
-          row['to_members_json'] ?? null,
-          row['ref_post_id'] ?? null,
-          row['source_run_id'] ?? null,
-          row['request_id'] ?? null,
-          mapped.payloadJson,
-          row['receipt_json'] ?? null,
+          postId, row['case_id'], row['segment'], mapped.kind,
+          row['from_member'] ?? null, row['to_members_json'] ?? null,
+          row['ref_post_id'] ?? null, row['source_run_id'] ?? null, row['request_id'] ?? null,
+          mapped.payloadJson, row['receipt_json'] ?? null,
           toIsoTimestamp(row['created_at'], fallbackIso),
         );
       }
-      if (maxPostId > 0) {
+      const nextSeq = Math.max(maxPostId, legacyPostsSeq);
+      if (nextSeq > 0) {
         db.prepare(`DELETE FROM sqlite_sequence WHERE name = 'posts'`).run();
-        db.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES ('posts', ?)`).run(maxPostId);
+        db.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES ('posts', ?)`).run(nextSeq);
       }
 
-      // 4. 迁移 runs（INTEGER 时间戳 -> ISO TEXT）
       const insertRun = db.prepare(`
         INSERT INTO runs (
           id, case_id, segment, trigger_post_id, member_id, workspace_id,
@@ -256,30 +450,14 @@ export function migrateLegacyV43Schema(
           created_at, started_at, updated_at, ended_at, released_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const runRows = db.prepare('SELECT * FROM _v43_runs').all() as Array<Record<string, unknown>>;
-      for (const row of runRows) {
+      for (const row of db.prepare('SELECT * FROM _v43_runs').all() as Array<Record<string, unknown>>) {
         insertRun.run(
-          row['id'],
-          row['case_id'],
-          row['segment'],
-          row['trigger_post_id'] ?? null,
-          row['member_id'],
-          row['workspace_id'] ?? null,
-          row['adapter'],
-          row['purpose'],
-          row['access'],
-          row['instance_id'],
-          row['input_json'],
-          row['execution_json'],
-          row['binding_json'] ?? '{}',
-          row['session_key'] ?? null,
-          row['memory_key'] ?? null,
-          row['turn_id'] ?? null,
-          row['status'],
-          row['reason'] ?? null,
-          row['send_state'],
-          row['activity_text'] ?? null,
-          row['result_json'] ?? null,
+          row['id'], row['case_id'], row['segment'], row['trigger_post_id'] ?? null,
+          row['member_id'], row['workspace_id'] ?? null, row['adapter'], row['purpose'],
+          row['access'], row['instance_id'], row['input_json'], row['execution_json'],
+          row['binding_json'] ?? '{}', row['session_key'] ?? null, row['memory_key'] ?? null,
+          row['turn_id'] ?? null, row['status'], row['reason'] ?? null, row['send_state'],
+          row['activity_text'] ?? null, row['result_json'] ?? null,
           toIsoTimestamp(row['created_at'], fallbackIso),
           toNullableIsoTimestamp(row['started_at']),
           toIsoTimestamp(row['updated_at'], fallbackIso),
@@ -309,9 +487,7 @@ export function migrateLegacyV43Schema(
     db.exec('PRAGMA foreign_keys = ON;');
   }
 
-  const integrity = db.prepare('PRAGMA integrity_check;').get() as
-    | { integrity_check?: string }
-    | undefined;
+  const integrity = db.prepare('PRAGMA integrity_check;').get() as { integrity_check?: string } | undefined;
   if (integrity?.integrity_check !== 'ok') {
     throw new ContractError(
       ERROR_CODES.INTERNAL_ERROR,

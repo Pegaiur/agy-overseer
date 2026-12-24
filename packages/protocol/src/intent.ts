@@ -103,6 +103,26 @@ export function canonicalIntent(input: Readonly<Record<string, unknown>>): strin
 
 export type WorkspaceDispatchMode = 'direct' | 'worktree' | 'reuse';
 
+/**
+ * 统一默认 purpose 解析（MCP 预检与 Sidecar 派发唯一权威）：
+ * - 显式 purpose 优先；
+ * - 绑定槽位（workerId/profile/已解析 slot）按槽位语义而非底层驱动推断：gpt-expert -> research，其余槽位（含改绑 Codex 的 worker）-> implement；
+ * - 未绑定槽位且显式 adapter='codex-gpt' -> research，其余返回 undefined（由 normalizeSingleDispatch 默认 consult）。
+ */
+export function inferDispatchDefaultPurpose(params: {
+  readonly explicitPurpose?: string;
+  readonly slotId?: string;
+  readonly hasResolvedSlot?: boolean;
+  readonly explicitAdapter?: string;
+}): string | undefined {
+  if (params.explicitPurpose) return params.explicitPurpose;
+  if (params.slotId || params.hasResolvedSlot) {
+    return params.slotId === 'gpt-expert' ? 'research' : 'implement';
+  }
+  if (params.explicitAdapter === 'codex-gpt') return 'research';
+  return undefined;
+}
+
 export interface WorkspaceDispatchOption {
   readonly mode?: WorkspaceDispatchMode;
   readonly workspaceId?: string;
