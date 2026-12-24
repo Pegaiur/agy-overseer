@@ -1,25 +1,28 @@
-// packages/platform/src/executable.ts — 跨平台可执行文件解析（支持 Windows PATHEXT 与绝对路径验证）
+// packages/platform/src/executable.ts — 跨平台可执行文件解析（支持 Windows PATHEXT、App Execution Alias 重解析点与绝对路径验证）
 
 import fs from 'node:fs';
 import path from 'node:path';
 
-export interface ResolveExecutableOptions {
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly platform?: NodeJS.Platform;
-  readonly cwd?: string;
+export interface ExecutableFsStatsLike {
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
 }
 
-function isRegularFile(filePath: string, platform: NodeJS.Platform): boolean {
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile()) return false;
-    if (platform !== 'win32') {
-      fs.accessSync(filePath, fs.constants.X_OK);
-    }
-    return true;
-  } catch {
-    return false;
-  }
+export interface ExecutableFsLike {
+  statSync(filePath: string): ExecutableFsStatsLike;
+  lstatSync(filePath: string): ExecutableFsStatsLike;
+  accessSync(filePath: string, mode: number): void;
+}
+
+export interface IsExecutableFileOptions {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly fsOps?: ExecutableFsLike;
+}
+
+export interface ResolveExecutableOptions extends IsExecutableFileOptions {
+  readonly cwd?: string;
 }
 
 function getWinExtensions(env: Readonly<Record<string, string | undefined>>): readonly string[] {
@@ -30,6 +33,52 @@ function getWinExtensions(env: Readonly<Record<string, string | undefined>>): re
     .filter((item) => item.length > 0)
     .map((item) => (item.startsWith('.') ? item.toLowerCase() : `.${item.toLowerCase()}`));
   return list.length > 0 ? list : ['.exe', '.cmd', '.bat', '.com'];
+}
+
+function hasValidWinExecutableExt(
+  filePath: string,
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return ext.length > 0 && getWinExtensions(env).includes(ext);
+}
+
+/**
+ * 统一跨平台可执行文件校验：
+ * - 常规路径以 statSync().isFile()（POSIX 额外校验 X_OK）判定；
+ * - Windows App Execution Alias（如 Microsoft\WindowsApps\hermes.exe）为 NTFS 重解析点，
+ *   statSync 会抛 EACCES 而 lstatSync 报告非目录符号链接/重解析点；仅对 win32 合法可执行扩展名予以放行，
+ *   仍严格拒绝目录、普通悬空链接（ENOENT）、非重解析点受限文件与 POSIX 无执行权限文件。
+ */
+export function isExecutableFile(
+  filePath: string,
+  options: IsExecutableFileOptions = {},
+): boolean {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const fsOps = options.fsOps ?? fs;
+  try {
+    const st = fsOps.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== 'win32') {
+      fsOps.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch (err) {
+    if (
+      platform === 'win32' &&
+      (err as NodeJS.ErrnoException | null)?.code === 'EACCES' &&
+      hasValidWinExecutableExt(filePath, env)
+    ) {
+      try {
+        const lst = fsOps.lstatSync(filePath);
+        return lst.isSymbolicLink() && !lst.isDirectory();
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
 }
 
 function candidateNames(
@@ -62,13 +111,18 @@ export function resolveExecutable(
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const hasSep = trimmed.includes('/') || trimmed.includes('\\');
+  const checkOpts: IsExecutableFileOptions = {
+    env,
+    platform,
+    ...(options.fsOps ? { fsOps: options.fsOps } : {}),
+  };
 
   if (hasSep) {
     const absBase = path.isAbsolute(trimmed)
       ? trimmed
       : path.resolve(options.cwd ?? process.cwd(), trimmed);
     for (const name of candidateNames(absBase, platform, env)) {
-      if (isRegularFile(name, platform)) {
+      if (isExecutableFile(name, checkOpts)) {
         return name;
       }
     }
@@ -85,7 +139,7 @@ export function resolveExecutable(
   for (const dir of dirs) {
     for (const name of names) {
       const candidate = path.join(dir, name);
-      if (isRegularFile(candidate, platform)) {
+      if (isExecutableFile(candidate, checkOpts)) {
         return candidate;
       }
     }

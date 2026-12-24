@@ -14,7 +14,7 @@ import {
   readDoneSignal,
   readRuntimeState,
 } from '@ovsr/platform';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -171,24 +171,25 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
   fs.mkdirSync(workspaceDir, { recursive: true });
   fs.mkdirSync(tempDir, { recursive: true });
 
+  const binDir = createFakeAgyBinDir(dir);
+  const offlineEnv1 = createIsolatedOfflineEnv({
+    rootDir: dir,
+    extraBinDirs: [binDir],
+    overrides: {
+      OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'hang_cancel_ok' }),
+      TEMP: tempDir,
+      TMP: tempDir,
+    },
+  });
+  const baseEnv = offlineEnv1.env;
+
   const layout = createRuntimeLayout({
     profile: 'next',
     mode: 'dev',
     rootDir: REPO_ROOT,
     pluginDataDir: dataDir,
     tempDir,
-    env: createNonWorkerEnv(),
-  });
-
-  const binDir = createFakeAgyBinDir(dir);
-  const pathSep = process.platform === 'win32' ? ';' : ':';
-  const basePath = `${binDir}${pathSep}${process.env['PATH'] ?? ''}`;
-
-  const baseEnv = createNonWorkerEnv({
-    PATH: basePath,
-    OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'hang_cancel_ok' }),
-    TEMP: tempDir,
-    TMP: tempDir,
+    env: baseEnv,
   });
 
   let proc1: ReturnType<typeof spawn> | undefined;
@@ -254,12 +255,10 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     });
 
     // 3. 重启第二个真实 Sidecar 子进程（先 recover 再发布 IPC，发布后补发 pendingWakes）
-    const env2 = createNonWorkerEnv({
-      PATH: basePath,
+    const env2 = {
+      ...baseEnv,
       OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'complete', promptReplyText: 'after-release-ok' }),
-      TEMP: tempDir,
-      TMP: tempDir,
-    });
+    };
     proc2 = spawn(
       process.execPath,
       [SIDECAR_BIN, '--profile=next', `--plugin-data=${dataDir}`, '--idle-timeout-ms=0'],
@@ -426,11 +425,14 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
     );
 
     const binDir = createFakeAgyBinDir(bundleRoot);
-    const pathSep = process.platform === 'win32' ? ';' : ':';
-    const mcpEnv = createNonWorkerEnv({
-      PATH: `${binDir}${pathSep}${process.env['PATH'] ?? ''}`,
-      OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'complete', promptReplyText: 'gate1-bundle-ok' }),
+    const offlineEnv = createIsolatedOfflineEnv({
+      rootDir: bundleRoot,
+      extraBinDirs: [binDir],
+      overrides: {
+        OVSR_FAKE_ACP_SCENARIO: JSON.stringify({ promptMode: 'complete', promptReplyText: 'gate1-bundle-ok' }),
+      },
     });
+    const mcpEnv = offlineEnv.env;
     const mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],

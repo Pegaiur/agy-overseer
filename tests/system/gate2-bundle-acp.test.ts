@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ERROR_CODES, IPC_MAJOR } from '@ovsr/protocol';
 import { readRuntimeState } from '@ovsr/platform';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -207,18 +207,20 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
     assert.ok(fs.existsSync(runSidecarPath));
     assert.ok(fs.statSync(boardHtmlPath).size < 10 * 1024 * 1024);
 
-    const sep = process.platform === 'win32' ? ';' : ':';
-    const baseEnv = createNonWorkerEnv({
-      OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile,
-      TEMP: tempDir,
-      TMP: tempDir,
+    const offlineEnv = createIsolatedOfflineEnv({
+      rootDir: bundleRoot,
+      extraBinDirs: [binDir],
+      overrides: {
+        OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile,
+        TEMP: tempDir,
+        TMP: tempDir,
+        // 隔离 HOME 后 Git 无法读取宿主 ~/.gitconfig；仅在本次测试子进程中放行临时仓库与隔离工作树目录的所有权差异（S-1-5-32-544）
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'safe.directory',
+        GIT_CONFIG_VALUE_0: '*',
+      },
     });
-    const curPath = baseEnv['PATH'] ?? baseEnv['Path'] ?? process.env['PATH'] ?? '';
-    const childEnv = {
-      ...baseEnv,
-      PATH: `${binDir}${sep}${curPath}`,
-      ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${curPath}` } : {}),
-    };
+    const childEnv = offlineEnv.env;
 
     const mcpChild = spawn(
       process.execPath,
@@ -356,6 +358,7 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
         brief: 'bundle worktree task',
         projectPath: repoDir,
       });
+      assert.equal(d3.structuredContent.ok, true, `d3 失败：${JSON.stringify(d3.structuredContent.error)}`);
       const { caseId: c3, runId: r3, waitId: w3 } = d3.structuredContent.data as {
         caseId: string;
         runId: string;
@@ -372,7 +375,7 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
         workspace: { id: string; kind: string };
         result: { reviewBasis: { kind: string; hasChanges: boolean; outOfScopeCount: number } };
       };
-      assert.equal(q3.status, 'completed');
+      assert.equal(q3.status, 'completed', `q3 失败详情：${JSON.stringify(q3)}`);
       assert.equal(q3.workspace.kind, 'worktree');
       assert.equal(q3.result.reviewBasis.kind, 'frozen');
       assert.equal(q3.result.reviewBasis.hasChanges, true);

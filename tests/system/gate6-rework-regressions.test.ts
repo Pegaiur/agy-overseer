@@ -37,7 +37,7 @@ import {
   runTakeoverRehearsal,
   switchPluginFromArchive,
 } from '../../scripts/takeover-rehearsal.ts';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -367,46 +367,54 @@ test('返工回归 3：旧 Sidecar 崩溃遗留未恢复 running Run 拒接管 +
       manyStore.close();
     }
 
-    // B1. 传入首条历史 Case/Run（在按 updated_at DESC 排序的末页）精确点查通过
-    const okReport = await runTakeoverRehearsal({
-      profile: 'release',
-      archivePath: archive.archivePath,
-      checksumPath: archive.checksumPath,
-      expectedVersion: OVERSEER_VERSION,
-      targetPluginDir: rbPlugin,
-      targetDataDir: rbData,
-      backupRootDir: rbBackup,
-      expectedHistoricalCaseIds: [seededCaseIds[0]!, seededCaseIds[24]!],
-      expectedHistoricalRunIds: [seededRunIds[0]!, seededRunIds[24]!],
-    });
-    assert.deepEqual(okReport.newBundleVerification.historicalCasesFound, [
-      seededCaseIds[0]!,
-      seededCaseIds[24]!,
-    ]);
-    assert.equal(okReport.rollbackVerification.restoredPluginDigestMatch, true);
-    assert.equal(fs.existsSync(oldMarker), true);
+    // B1/B2 统一使用严格隔离的离线环境，避免静态包打开看板/查目录时探测宿主真实 codex/hermes
+    const bOfflineEnv = createIsolatedOfflineEnv({ rootDir: tmpRoot, includeGit: false });
+    try {
+      // B1. 传入首条历史 Case/Run（在按 updated_at DESC 排序的末页）精确点查通过
+      const okReport = await runTakeoverRehearsal({
+        profile: 'release',
+        archivePath: archive.archivePath,
+        checksumPath: archive.checksumPath,
+        expectedVersion: OVERSEER_VERSION,
+        targetPluginDir: rbPlugin,
+        targetDataDir: rbData,
+        backupRootDir: rbBackup,
+        expectedHistoricalCaseIds: [seededCaseIds[0]!, seededCaseIds[24]!],
+        expectedHistoricalRunIds: [seededRunIds[0]!, seededRunIds[24]!],
+        childEnv: bOfflineEnv.env,
+      });
+      assert.deepEqual(okReport.newBundleVerification.historicalCasesFound, [
+        seededCaseIds[0]!,
+        seededCaseIds[24]!,
+      ]);
+      assert.equal(okReport.rollbackVerification.restoredPluginDigestMatch, true);
+      assert.equal(fs.existsSync(oldMarker), true);
 
-    // B2. 传入不存在的历史 Case ID -> 新包验证抛错并自动停新、回退复原旧标记且无残留 Sidecar
-    await assert.rejects(
-      () =>
-        runTakeoverRehearsal({
-          profile: 'release',
-          archivePath: archive.archivePath,
-          checksumPath: archive.checksumPath,
-          expectedVersion: OVERSEER_VERSION,
-          targetPluginDir: rbPlugin,
-          targetDataDir: rbData,
-          backupRootDir: rbBackup,
-          expectedHistoricalCaseIds: ['case-does-not-exist-999'],
-        }),
-      /未能精确读回历史 Case/,
-    );
-    assert.equal(fs.existsSync(oldMarker), true, '新包验证失败后必须自动回退复原旧插件目录');
-    assert.equal(
-      fs.existsSync(path.join(rbData, 'sidecar-runtime.json')),
-      false,
-      '新包验证失败自动回退后严禁遗留运行中 Sidecar',
-    );
+      // B2. 传入不存在的历史 Case ID -> 新包验证抛错并自动停新、回退复原旧标记且无残留 Sidecar
+      await assert.rejects(
+        () =>
+          runTakeoverRehearsal({
+            profile: 'release',
+            archivePath: archive.archivePath,
+            checksumPath: archive.checksumPath,
+            expectedVersion: OVERSEER_VERSION,
+            targetPluginDir: rbPlugin,
+            targetDataDir: rbData,
+            backupRootDir: rbBackup,
+            expectedHistoricalCaseIds: ['case-does-not-exist-999'],
+            childEnv: bOfflineEnv.env,
+          }),
+        /未能精确读回历史 Case/,
+      );
+      assert.equal(fs.existsSync(oldMarker), true, '新包验证失败后必须自动回退复原旧插件目录');
+      assert.equal(
+        fs.existsSync(path.join(rbData, 'sidecar-runtime.json')),
+        false,
+        '新包验证失败自动回退后严禁遗留运行中 Sidecar',
+      );
+    } finally {
+      bOfflineEnv.cleanup();
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -698,14 +706,12 @@ test('返工回归 6：dispatchProbe.projectPath 隔离校验、演练主目录�
       }),
       'utf8',
     );
-    const sep = process.platform === 'win32' ? ';' : ':';
-    const baseEnv = createNonWorkerEnv({ OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile });
-    const curPath = baseEnv['PATH'] ?? baseEnv['Path'] ?? process.env['PATH'] ?? '';
-    const probeEnv = {
-      ...baseEnv,
-      PATH: `${binDir}${sep}${curPath}`,
-      ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${curPath}` } : {}),
-    };
+    const offlineEnv = createIsolatedOfflineEnv({
+      rootDir: tmpRoot,
+      extraBinDirs: [binDir],
+      overrides: { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile },
+    });
+    const probeEnv = offlineEnv.env;
 
     await assert.rejects(
       () =>

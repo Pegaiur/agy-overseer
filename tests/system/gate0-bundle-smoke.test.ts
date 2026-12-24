@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES, IPC_MAJOR, OVERSEER_VERSION } from '@ovsr/protocol';
 import { CANONICAL_TOOL_NAMES, HOST_ONLY_TOOL_NAMES } from '@ovsr/protocol/tools';
 import { IpcClient, readRuntimeState } from '@ovsr/platform';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -131,7 +131,8 @@ test('仓外零 node_modules 临时目录运行打包后的 run-mcp.mjs 与 run-
     }
 
     // 3. 在仓外零 node_modules 目录启动打包后的 run-mcp.mjs
-    const cleanEnv = createNonWorkerEnv();
+    const offlineEnv = createIsolatedOfflineEnv({ rootDir: bundleRoot, includeGit: false });
+    const cleanEnv = offlineEnv.env;
     mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
@@ -272,10 +273,11 @@ test('同目录共存 packages/sidecar/src/bin.ts 与 runtime/run-sidecar.mjs �
     fs.writeFileSync(poisonTsPath, 'throw new Error("bundle 模式禁止拉起 .ts 源码");\n', 'utf8');
 
     const runMcpPath = path.join(mixedRoot, 'runtime', 'run-mcp.mjs');
+    const mixedOfflineEnv = createIsolatedOfflineEnv({ rootDir: mixedRoot, includeGit: false });
     const mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
-      { cwd: mixedRoot, stdio: ['pipe', 'pipe', 'pipe'], env: createNonWorkerEnv() },
+      { cwd: mixedRoot, stdio: ['pipe', 'pipe', 'pipe'], env: mixedOfflineEnv.env },
     );
     const rpc = createStdioJsonRpcClient(mcpChild);
 

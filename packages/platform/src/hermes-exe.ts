@@ -2,12 +2,15 @@
 
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { buildWorkerEnv } from './env.ts';
-import { resolveExecutable } from './executable.ts';
+import {
+  isExecutableFile,
+  resolveExecutable,
+  type ExecutableFsLike,
+} from './executable.ts';
 
 export const DEFAULT_HERMES_PROBE_TIMEOUT_MS = 2_500;
 
@@ -19,6 +22,7 @@ export interface ResolveHermesExecutableOptions {
   readonly cwd?: string;
   readonly homeDir?: string;
   readonly commonPaths?: readonly string[];
+  readonly fsOps?: ExecutableFsLike;
 }
 
 export interface HermesCliProbeResult {
@@ -77,19 +81,6 @@ function setEnvCaseInsensitive(env: Record<string, string>, key: string, value: 
   env[key] = value;
 }
 
-function isRegularExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile()) return false;
-    if (platform !== 'win32') {
-      fs.accessSync(filePath, fs.constants.X_OK);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function buildDefaultCommonHermesPaths(
   env: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform,
@@ -145,14 +136,18 @@ export function resolveHermesExecutable(
   const env = options.env ?? process.env;
 
   const explicit = getEnvCaseInsensitive(env, 'HERMES_CLI_PATH')?.trim();
+  const exeCheckOpts = {
+    env,
+    platform,
+    ...(options.fsOps ? { fsOps: options.fsOps } : {}),
+  };
   if (explicit && explicit.length > 0) {
     const resolvedExplicit = resolveExecutable(explicit, {
-      env,
-      platform,
+      ...exeCheckOpts,
       cwd: options.cwd,
     });
     if (resolvedExplicit) return resolvedExplicit;
-    if (isRegularExecutableFile(explicit, platform)) return explicit;
+    if (isExecutableFile(explicit, exeCheckOpts)) return explicit;
     return null;
   }
 
@@ -165,14 +160,13 @@ export function resolveHermesExecutable(
   for (const candidate of candidates) {
     const trimmed = candidate.trim();
     if (trimmed.length === 0) continue;
-    if (isRegularExecutableFile(trimmed, platform)) {
+    if (isExecutableFile(trimmed, exeCheckOpts)) {
       return trimmed;
     }
   }
 
   return resolveExecutable('hermes', {
-    env,
-    platform,
+    ...exeCheckOpts,
     cwd: options.cwd,
   });
 }

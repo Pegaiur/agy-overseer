@@ -119,8 +119,8 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(openBoard._meta?.ui?.resourceUri, 'ui://agy-overseer/board.html');
   assert.deepEqual(openBoard._meta?.ui?.visibility, ['model', 'app']);
   assert.deepEqual(openBoard._meta?.['com.google.antigravity/ui']?.entrypoints, [
-    { location: 'global', title: 'Overseer' },
-    { location: 'aux_pane', title: 'Overseer', hideFloatingComposer: true },
+    { type: 'global', title: 'Overseer' },
+    { type: 'aux_pane', title: 'Overseer', hideFloatingComposer: true },
   ]);
   assert.deepEqual(byName.get('overseer_stop')?._meta?.ui?.visibility, ['model', 'app']);
   assert.deepEqual(byName.get('overseer_submit_wait')?._meta?.ui?.visibility, ['model']);

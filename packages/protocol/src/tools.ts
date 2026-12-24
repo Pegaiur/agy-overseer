@@ -32,7 +32,7 @@ export type HostOnlyToolName = (typeof HOST_ONLY_TOOL_NAMES)[number];
 export type ToolUiVisibility = 'model' | 'app';
 
 export interface AntigravityUiEntrypoint {
-  readonly location: 'global' | 'aux_pane';
+  readonly type: 'global' | 'aux_pane';
   readonly title: 'Overseer';
   readonly hideFloatingComposer?: true;
 }
@@ -293,9 +293,9 @@ export function buildCanonicalToolDefinitions(
         }),
         'com.google.antigravity/ui': Object.freeze({
           entrypoints: Object.freeze([
-            Object.freeze({ location: 'global' as const, title: 'Overseer' as const }),
+            Object.freeze({ type: 'global' as const, title: 'Overseer' as const }),
             Object.freeze({
-              location: 'aux_pane' as const,
+              type: 'aux_pane' as const,
               title: 'Overseer' as const,
               hideFloatingComposer: true as const,
             }),

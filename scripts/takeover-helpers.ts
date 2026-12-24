@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { ContractError, ERROR_CODES, resolvePluginIdentity, type PluginProfile } from '@ovsr/protocol';
 import { WORKER_ROLE_ENV_KEY, readRuntimeState, realpathSafe } from '@ovsr/platform';
 
@@ -389,13 +390,16 @@ export function prepareIsolatedChildEnv(
     if (k.toUpperCase() === WORKER_ROLE_ENV_KEY) continue;
     clean[k] = v;
   }
+  const setCi = (key: string, value: string | undefined): void => {
+    const upper = key.toUpperCase();
+    for (const k of Object.keys(clean)) { if (k.toUpperCase() === upper) delete clean[k]; }
+    if (value !== undefined) clean[key] = value;
+  };
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
-      if (v === undefined) {
-        delete clean[k];
-      } else {
-        clean[k] = v;
-      }
+      if (k.toUpperCase() === 'PATH') setCi('PATH', v);
+      else if (v === undefined) delete clean[k];
+      else setCi(k, v);
     }
   }
 
@@ -419,35 +423,25 @@ export function prepareIsolatedChildEnv(
   clean['TMP'] = effectiveTmp;
   clean['TMPDIR'] = effectiveTmp;
 
-  // 隔离用户主目录与外部驱动配置目录，防止演练子进程访问宿主 ~/.codex、~/.hermes 或 ~/.gemini
-  const isolatedHome = path.join(
-    effectiveTmp,
-    `.rehearsal-home-${process.pid}-${crypto.randomBytes(3).toString('hex')}`,
-  );
+  const isolatedHome = path.join(effectiveTmp, `.rehearsal-home-${process.pid}-${crypto.randomBytes(3).toString('hex')}`);
   const isolatedCodexHome = path.join(isolatedHome, '.codex');
   const isolatedHermesHome = path.join(isolatedHome, '.hermes');
-  fs.mkdirSync(isolatedCodexHome, { recursive: true });
-  fs.mkdirSync(isolatedHermesHome, { recursive: true });
-  clean['HOME'] = isolatedHome;
-  clean['USERPROFILE'] = isolatedHome;
-  clean['CODEX_HOME'] = isolatedCodexHome;
-  clean['HERMES_HOME'] = isolatedHermesHome;
-
+  const isolatedAppData = path.join(isolatedHome, 'appdata');
+  const isolatedLocalAppData = path.join(isolatedHome, 'localappdata');
+  for (const d of [isolatedCodexHome, isolatedHermesHome, isolatedAppData, isolatedLocalAppData]) fs.mkdirSync(d, { recursive: true });
+  setCi('HOME', isolatedHome);
+  setCi('USERPROFILE', isolatedHome);
+  setCi('CODEX_HOME', isolatedCodexHome);
+  setCi('HERMES_HOME', isolatedHermesHome);
+  if (!Object.keys(extra ?? {}).some((k) => k.toUpperCase() === 'APPDATA')) setCi('APPDATA', isolatedAppData);
+  if (!Object.keys(extra ?? {}).some((k) => k.toUpperCase() === 'LOCALAPPDATA')) setCi('LOCALAPPDATA', isolatedLocalAppData);
+  setCi('HERMES_CLI_PATH', undefined);
   return {
     env: clean,
     cleanup() {
-      if (fs.existsSync(isolatedHome)) {
-        try {
-          fs.rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        } catch {
-          // 忽略临时目录清理竞争
-        }
-      }
-      if (ownedTmpDir && fs.existsSync(ownedTmpDir)) {
-        try {
-          fs.rmSync(ownedTmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        } catch {
-          // Windows 句柄延迟释放兜底
+      for (const dir of [isolatedHome, ownedTmpDir]) {
+        if (dir && fs.existsSync(dir)) {
+          try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* 忽略清理竞争 */ }
         }
       }
     },
@@ -476,28 +470,33 @@ export interface LineRpcClient {
 export function createLineRpcClient(child: ChildProcessWithoutNullStreams): LineRpcClient {
   const responses = new Map<number, Record<string, unknown>>();
   const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+  const decoder = new StringDecoder('utf8');
   let partial = '';
 
+  const dispatchLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (!line) return;
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    const id = parsed['id'];
+    if (typeof id !== 'number') return;
+    const w = waiters.get(id);
+    if (w) { waiters.delete(id); w(parsed); } else { responses.set(id, parsed); }
+  };
+
   child.stdout.on('data', (chunk: Buffer) => {
-    partial += chunk.toString('utf8');
+    partial += decoder.write(chunk);
     let idx = partial.indexOf('\n');
     while (idx !== -1) {
-      const line = partial.slice(0, idx).trim();
+      dispatchLine(partial.slice(0, idx));
       partial = partial.slice(idx + 1);
-      if (line.length > 0) {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        const id = parsed['id'];
-        if (typeof id === 'number') {
-          const w = waiters.get(id);
-          if (w) {
-            waiters.delete(id);
-            w(parsed);
-          } else {
-            responses.set(id, parsed);
-          }
-        }
-      }
       idx = partial.indexOf('\n');
+    }
+  });
+  child.stdout.on('end', () => {
+    partial += decoder.end();
+    if (partial.trim().length > 0) {
+      dispatchLine(partial);
+      partial = '';
     }
   });
 

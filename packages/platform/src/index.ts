@@ -67,7 +67,11 @@ export {
 } from './process-tree.ts';
 
 export {
+  isExecutableFile,
   resolveExecutable,
+  type ExecutableFsLike,
+  type ExecutableFsStatsLike,
+  type IsExecutableFileOptions,
   type ResolveExecutableOptions,
 } from './executable.ts';
 

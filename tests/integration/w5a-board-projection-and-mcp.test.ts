@@ -92,8 +92,8 @@ test('MCP initialize/tools/list/resources/list/resources/read 严格零 Sidecar 
     });
     assert.deepEqual(obMeta['com.google.antigravity/ui'], {
       entrypoints: [
-        { location: 'global', title: 'Overseer' },
-        { location: 'aux_pane', title: 'Overseer', hideFloatingComposer: true },
+        { type: 'global', title: 'Overseer' },
+        { type: 'aux_pane', title: 'Overseer', hideFloatingComposer: true },
       ],
     });
 

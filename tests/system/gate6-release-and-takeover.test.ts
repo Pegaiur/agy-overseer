@@ -38,7 +38,7 @@ import {
   drainAndStopSidecar,
   runTakeoverRehearsal,
 } from '../../scripts/takeover-rehearsal.ts';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -426,18 +426,16 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
   initTempGitRepo(sampleRepoDir);
 
   const binDir = createFakeAgyBinDir(rehearsalRoot);
-  const sep = process.platform === 'win32' ? ';' : ':';
-  const baseEnv = createNonWorkerEnv({
-    OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile,
-    TEMP: isolatedTempDir,
-    TMP: isolatedTempDir,
+  const offlineEnv = createIsolatedOfflineEnv({
+    rootDir: rehearsalRoot,
+    extraBinDirs: [binDir],
+    overrides: {
+      OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile,
+      TEMP: isolatedTempDir,
+      TMP: isolatedTempDir,
+    },
   });
-  const curPath = baseEnv['PATH'] ?? baseEnv['Path'] ?? process.env['PATH'] ?? '';
-  const childEnv: Record<string, string | undefined> = {
-    ...baseEnv,
-    PATH: `${binDir}${sep}${curPath}`,
-    ...(process.platform === 'win32' ? { Path: `${binDir}${sep}${curPath}` } : {}),
-  };
+  const childEnv: Record<string, string | undefined> = offlineEnv.env;
 
   try {
     // A. 先验证传入现役插件/数据/配置路径时 Fail-Closed 拒演练
@@ -665,6 +663,7 @@ test('Gate 6 离线副本接管与可回退端到端演练：正常全流程 + �
     } catch {
       // 忽略清理异常
     }
+    offlineEnv.cleanup();
     try {
       fs.rmSync(rehearsalRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     } catch {

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { IpcClient, createRuntimeLayout, readRuntimeState } from '@ovsr/platform';
 import { DriverRegistry, createFakeDriver, type FakeRunController } from '@ovsr/drivers';
 import { startSidecar } from '@ovsr/sidecar';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -182,11 +182,12 @@ test('Gate3-System-1：仓外零 node_modules 静态包 run-mcp.mjs --mode=peer 
     }),
     'utf8',
   );
-  const pathSep = process.platform === 'win32' ? ';' : ':';
-  const sidecarEnv = createNonWorkerEnv({
-    PATH: `${binDir}${pathSep}${process.env['PATH'] ?? ''}`,
-    OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile,
+  const offlineEnv = createIsolatedOfflineEnv({
+    rootDir: bundleDir,
+    extraBinDirs: [binDir],
+    overrides: { OVSR_FAKE_ACP_SCENARIO_FILE: scenarioFile },
   });
+  const sidecarEnv = offlineEnv.env;
   const sidecarProc = spawn(
     process.execPath,
     [sidecarBundle, '--profile=next', `--plugin-data=${dataDir}`],
@@ -226,7 +227,7 @@ test('Gate3-System-1：仓外零 node_modules 静态包 run-mcp.mjs --mode=peer 
       {
         cwd: bundleDir,
         // 刻意带 AGY_OVERSEER_WORKER_ROLE=acp 证明 --mode=peer 正常服务于 Worker 子进程而不被误杀
-        env: createNonWorkerEnv({ AGY_OVERSEER_WORKER_ROLE: 'acp' }),
+        env: { ...offlineEnv.env, AGY_OVERSEER_WORKER_ROLE: 'acp' },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       },
@@ -362,7 +363,8 @@ test('Gate3-System-2：真实 --mode=peer 子进程无死锁问答（含 64KiB �
   fs.mkdirSync(repoDir, { recursive: true });
 
   const layout = createRuntimeLayout({ profile: 'next', rootDir: REPO_ROOT, pluginDataDir: dataDir });
-  const env = createNonWorkerEnv();
+  const offlineEnv2 = createIsolatedOfflineEnv({ rootDir: root });
+  const env = offlineEnv2.env;
 
   const controllers = new Map<string, FakeRunController>();
   let childMode: 'fast_large' | 'hang_for_cascade' = 'fast_large';
@@ -466,7 +468,7 @@ test('Gate3-System-2：真实 --mode=peer 子进程无死锁问答（含 64KiB �
       ],
       {
         cwd: peerBundleDir,
-        env: createNonWorkerEnv({ AGY_OVERSEER_WORKER_ROLE: 'acp' }),
+        env: { ...offlineEnv2.env, AGY_OVERSEER_WORKER_ROLE: 'acp' },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       },

@@ -20,7 +20,7 @@ import {
   MAX_RUNTIME_BUNDLE_BYTES,
   assembleRelease,
 } from '../../scripts/build.ts';
-import { createNonWorkerEnv } from '../support/test-env.ts';
+import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 function collectRelativeFilesNoSymlinks(rootDir: string, current: string = rootDir): string[] {
   const out: string[] = [];
@@ -229,6 +229,7 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
       // 7. 在仓外零 node_modules 单层静包中实启 run-mcp.mjs（传 --plugin-root 与 --plugin-data），
       // 既验证 resources/read 零 Sidecar 拉起返回真实 board.html，又实测 tools/call 懒启同级 run-sidecar.mjs！
       let sidecarPid: number | undefined;
+      const offlineEnv = createIsolatedOfflineEnv({ rootDir: tmpRoot, includeGit: false });
       const mcpChild = spawn(
         process.execPath,
         [
@@ -239,7 +240,7 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
         {
           cwd: targetDir,
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: createNonWorkerEnv(),
+          env: offlineEnv.env,
         },
       );
       const rpc = createLineRpc(mcpChild);
@@ -302,6 +303,7 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
           }
           await new Promise((r) => setTimeout(r, 150));
         }
+        offlineEnv.cleanup();
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
