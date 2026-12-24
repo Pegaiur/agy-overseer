@@ -29,6 +29,7 @@ import {
   startAcpLifecycle,
   type AcpPromptContentBlock,
 } from './acp-lifecycle.ts';
+import { applyAcpSessionConfig } from './acp-session.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import {
   extractImageSpecs,
@@ -678,6 +679,16 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           );
           loadedImageBlocks = loaded.blocks;
           beforeImages = loaded.beforeImages;
+        },
+
+        applyCustomConfig: async (transport, state) => {
+          await applyAcpSessionConfig(transport, state, {
+            model: context.model,
+            thoughtLevel: context.thoughtLevel,
+            mode: context.mode,
+            timeoutMs: options.rpcTimeoutMs,
+            requireModelReady: true,
+          });
         },
 
         buildPromptBlocks: () => {

@@ -472,3 +472,184 @@ test('回归：AcpTransport UTF-8 跨块解码无损、Windows resolveExecutable
   assert.equal(outcome.status, 'unknown');
   assert.equal(outcome.reason, 'prompt_delivery_unconfirmed');
 });
+
+test('AcpSession requireModelReady 最小止血矩阵：new 缺模型/空观察/设模失败阻断，resume 省略与 thought_level 降级放行', async () => {
+  const runCase = async (cfg: {
+    readonly openMethod: 'session/new' | 'session/resume';
+    readonly openResult: Record<string, unknown>;
+    readonly replayedObservedModel?: string;
+    readonly setConfigBehavior?: 'ok_update' | 'ok_empty' | 'rpc_error_model' | 'rpc_error_thought';
+    readonly input: { readonly model?: string; readonly thoughtLevel?: string; readonly requireModelReady?: boolean };
+  }) => {
+    const stdout = new PassThrough();
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (msg.method === cfg.openMethod) {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: cfg.openResult })}\n`);
+        } else if (msg.method === 'session/set_config_option') {
+          const cid = String(msg.params?.['configId'] ?? '');
+          const val = String(msg.params?.['value'] ?? '');
+          if (cfg.setConfigBehavior === 'rpc_error_model' && cid === 'model') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'model backend unavailable' } })}\n`);
+          } else if (cfg.setConfigBehavior === 'rpc_error_thought' && cid === 'thought_level') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'thought unsupported' } })}\n`);
+          } else if (cfg.setConfigBehavior === 'ok_empty' && cid === 'model') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+          } else {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { value: val } })}\n`);
+          }
+        }
+        cb();
+      },
+    });
+    const transport = new AcpTransport({ stdin, stdout, defaultTimeoutMs: 5_000 });
+    const state = createAcpSessionState();
+    if (cfg.replayedObservedModel) {
+      state.configObserved['model'] = cfg.replayedObservedModel;
+    }
+    try {
+      await openAcpSession(transport, state, {
+        cwd: process.cwd(),
+        ...(cfg.openMethod === 'session/resume' ? { resumeSessionId: 's-prev' } : {}),
+      });
+      await applyAcpSessionConfig(transport, state, cfg.input);
+      return { ok: true as const, state };
+    } catch (err) {
+      return { ok: false as const, err, state };
+    } finally {
+      transport.close();
+    }
+  };
+
+  // 1. session/new 仅返回 mode（显式传 model 与省略 model 均必阻断）；默认 requireModelReady=false 保持兼容
+  for (const model of ['claude-opus-5-5', undefined]) {
+    const blocked = await runCase({
+      openMethod: 'session/new',
+      openResult: { sessionId: 's-1', configOptions: [{ id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }] }] },
+      input: { model, requireModelReady: true },
+    });
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.err instanceof AcpSessionError && blocked.err.reason === 'model_unavailable');
+    assert.ok(blocked.state.configWarnings.includes('config_option_missing:model'));
+
+    const compat = await runCase({
+      openMethod: 'session/new',
+      openResult: { sessionId: 's-1', configOptions: [{ id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }] }] },
+      input: { model },
+    });
+    assert.equal(compat.ok, true);
+  }
+
+  // 2. session/new 含 model 选项但 currentValue 为空：未传 model 或设模后仍空 observed -> 阻断；设模成功补齐 -> 放行
+  const emptyDefault = await runCase({
+    openMethod: 'session/new',
+    openResult: { sessionId: 's-2', configOptions: [{ id: 'model', currentValue: '', options: [{ value: 'gemini-pro' }] }] },
+    input: { requireModelReady: true },
+  });
+  assert.equal(emptyDefault.ok, false);
+  assert.ok(emptyDefault.err instanceof AcpSessionError && emptyDefault.err.reason === 'model_unavailable');
+  assert.ok(emptyDefault.state.configWarnings.includes('config_observed_missing:model'));
+
+  const filledBySet = await runCase({
+    openMethod: 'session/new',
+    openResult: { sessionId: 's-2', configOptions: [{ id: 'model', currentValue: '', options: [{ value: 'gemini-pro' }] }] },
+    setConfigBehavior: 'ok_update',
+    input: { model: 'gemini-pro', requireModelReady: true },
+  });
+  assert.equal(filledBySet.ok, true);
+  assert.equal(filledBySet.state.configObserved['model'], 'gemini-pro');
+
+  const stillEmptyAfterSet = await runCase({
+    openMethod: 'session/new',
+    openResult: { sessionId: 's-2', configOptions: [{ id: 'model', currentValue: '', options: [{ value: 'gemini-pro' }] }] },
+    setConfigBehavior: 'ok_empty',
+    input: { model: 'gemini-pro', requireModelReady: true },
+  });
+  assert.equal(stillEmptyAfterSet.ok, false);
+  assert.ok(stillEmptyAfterSet.err instanceof AcpSessionError && stillEmptyAfterSet.err.reason === 'model_unavailable');
+
+  // 3. session/resume：省略 configOptions 放行；显式返回缺 model 且无回放 observed 阻断；有回放 observed 放行
+  const resumeOmit = await runCase({
+    openMethod: 'session/resume',
+    openResult: { sessionId: 's-prev' },
+    input: { model: 'gemini-pro', requireModelReady: true },
+  });
+  assert.equal(resumeOmit.ok, true);
+
+  const resumeMissing = await runCase({
+    openMethod: 'session/resume',
+    openResult: { sessionId: 's-prev', configOptions: [{ id: 'mode', currentValue: 'auto' }] },
+    input: { requireModelReady: true },
+  });
+  assert.equal(resumeMissing.ok, false);
+  assert.ok(resumeMissing.err instanceof AcpSessionError && resumeMissing.err.reason === 'model_unavailable');
+
+  const resumeReplayed = await runCase({
+    openMethod: 'session/resume',
+    openResult: { sessionId: 's-prev', configOptions: [{ id: 'mode', currentValue: 'auto' }] },
+    replayedObservedModel: 'gemini-pro',
+    input: { requireModelReady: true },
+  });
+  assert.equal(resumeReplayed.ok, true);
+
+  // 4. set_config_option(model) RPC 失败 -> 阻断；thought_level 失败与已有有效 observed 下的未知 slug -> 仅告警放行
+  const rpcErrModel = await runCase({
+    openMethod: 'session/new',
+    openResult: { sessionId: 's-4', configOptions: [{ id: 'model', currentValue: 'default-model', options: [{ value: 'gemini-pro' }] }] },
+    setConfigBehavior: 'rpc_error_model',
+    input: { model: 'gemini-pro', requireModelReady: true },
+  });
+  assert.equal(rpcErrModel.ok, false);
+  assert.ok(rpcErrModel.err instanceof AcpSessionError && rpcErrModel.err.reason === 'model_unavailable');
+  assert.ok(rpcErrModel.state.configWarnings.some((w) => w.startsWith('config_set_failed:model:')));
+
+  const thoughtBestEffort = await runCase({
+    openMethod: 'session/new',
+    openResult: {
+      sessionId: 's-5',
+      configOptions: [
+        { id: 'model', currentValue: 'default-model', options: [{ value: 'default-model' }] },
+        { id: 'thought_level', currentValue: 'medium', options: [{ value: 'high' }] },
+      ],
+    },
+    setConfigBehavior: 'rpc_error_thought',
+    input: { model: 'unlisted-slug', thoughtLevel: 'high', requireModelReady: true },
+  });
+  assert.equal(thoughtBestEffort.ok, true);
+  assert.ok(thoughtBestEffort.state.configWarnings.includes('config_value_unsupported:model=unlisted-slug'));
+  assert.ok(thoughtBestEffort.state.configWarnings.some((w) => w.startsWith('config_set_failed:thought_level:')));
+
+  // 5. arbitrateAcpOutcome 对 model_unavailable 仅在未发 prompt + 干净停稳时标 preStartBlocked: true；未停稳降 unknown
+  const settledEv = { protocolStop: true, forced: false, killExit: null, exitSeen: true, closeSeen: true, residualRisk: null };
+  const blockedPre = arbitrateAcpOutcome({
+    promptWriteState: 'not_called',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'model_unavailable',
+    stopEvidence: settledEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(blockedPre.status, 'blocked');
+  assert.equal(blockedPre.reason, 'model_unavailable');
+  assert.equal(blockedPre.preStartBlocked, true);
+
+  const unsettledPre = arbitrateAcpOutcome({
+    promptWriteState: 'not_called',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'model_unavailable',
+    stopEvidence: { protocolStop: false, forced: true, killExit: 1, exitSeen: false, closeSeen: false, residualRisk: 'kill_timeout' },
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(unsettledPre.status, 'unknown');
+  assert.equal(unsettledPre.preStartBlocked, undefined);
+});

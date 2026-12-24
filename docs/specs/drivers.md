@@ -73,7 +73,7 @@
 | 阶段 / 维度 | 强制参数与上限 | 失败语义与不变量 |
 | :--- | :--- | :--- |
 | JSON-RPC 传输 | 逐行 NDJSON 2.0，递增数字 ID；普通 RPC 默认 `15_000ms`；`session/prompt` 超时为 `null`（交由 `1_800_000ms` 截止器） | `stdin.write() === false` 仅背压非失败；stdout EOF 立即拒控制 RPC、保留 prompt 待排空仲裁 |
-| 会话打开与配置 | `initialize(protocolVersion:1, fs:false, terminal:false)` → `session/resume` / `session/new` → `model → thought_level → mode` | `resume` 失败/错 ID 落 `blocked/resume_failed` 禁退 `new`；配置分离记录 `requested`/`observed` 禁伪造 |
+| 会话打开与配置 | `initialize(protocolVersion:1, fs:false, terminal:false)` → `session/resume` / `session/new` → `model → thought_level → mode` | `resume` 失败/错 ID 落 `blocked/resume_failed` 禁退 `new`；`agy-acp` 开启 `requireModelReady` 启前门禁（`new` 或显式返 `configOptions` 的 `resume` 缺 `model`/空 `observed.model` 或 `set_config_option(model)` 报 RPC 错一律落 `blocked/model_unavailable` + `preStartBlocked: true`，`resume` 省略 `configOptions` 与 `thought_level`/`mode` 仍 best-effort）；配置分离记录 `requested`/`observed` 禁伪造且 `configWarnings` 去重透传 `result.warnings` |
 | 图片附件 | 0–4 张 PNG/JPEG（魔数与声明 MIME 一致），单张 `<= 5 MiB`，总计 `<= 12 MiB`；rawBase64（无 data URI） | 缺 `promptCapabilities.image === true` 报 `image_unsupported`；非法/超限报 `invalid_image`，均属 `preStartBlocked` |
 | 8s 停稳与仲裁 | 单入口首因锁存、单调 8s 预算（4s 优雅 / 3s 强杀 / 1s 收尾），`session/cancel` + 有界 `session/close`（`<= 1s`） | `stdin_error` 与显式 `blockedReason` 优先；无阻断 `end_turn` 锁存护航；未停稳或强杀强制降 `unknown` 留锁 |
 | Wire `usageSummary` | 6 累计字段 + `maxContextTokens`/`steps`/`cacheHitRate`/`firstStepCacheHitRate`/`cacheDropCount` | 零文件读取；终帧优先否则最后可信累计；缺项省略不伪造 `0`；存在未观测尾步时禁误报 `cacheDropCount: 0` |

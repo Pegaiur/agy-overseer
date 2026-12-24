@@ -165,6 +165,11 @@ test('agy-acp 完整握手：环境清洗、entryPaths/imagePaths 透传、reque
     assert.equal(outcome.stopEvidence?.exitSeen, true);
     assert.equal(outcome.stopEvidence?.closeSeen, true);
     assert.equal(outcome.stopEvidence?.residualRisk, null);
+    const okWarnings = (outcome.result?.['warnings'] as string[] | undefined) ?? [];
+    assert.ok(
+      okWarnings.some((w) => w.startsWith('config_set_failed:thought_level:')),
+      `thought_level 降级告警必须透传至 result.warnings，实得：${JSON.stringify(okWarnings)}`,
+    );
 
     // 交付元数据严禁出现在 bound / beforeSend，仅在 prompt 写确认后的 started 与结算补丁中写入
     const boundStage = hookBindings.find((h) => h.stage === 'bound')?.binding ?? {};
@@ -441,6 +446,57 @@ test('agy-acp 权限窄放行/拒收、错误会话 -32602/未知 -32601、优�
       '--gemini-dir',
       '/tmp/gemini-dir',
     ]);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('agy-acp session/new 缺失 model 选项时启前 Fail-Closed 阻断（blocked/model_unavailable + preStartBlocked，零 prompt 发送与临时目录清理）', async () => {
+  const dir = makeTempDir('ovsr-acp-nomodel-');
+  const workDir = path.join(dir, 'work');
+  const baseTemp = path.join(dir, 'wt-base');
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    for (const [idx, reqModel] of (['claude-opus-5-5', undefined] as const).entries()) {
+      const runId = `run-no-model-${idx}`;
+      const logPath = path.join(dir, `log-${idx}.json`);
+      let beforeSendCalled = false;
+      let startedCalled = false;
+      const driver = makeFakeAgyDriver(baseTemp, {
+        logPath,
+        configOptions: [{ id: 'mode', category: 'mode', currentValue: 'auto', options: [{ value: 'auto' }] }],
+        promptReplyText: '⚠ failed to construct executor: plan model not specified; you must specify a valid model',
+      });
+      const handle = await driver.start(
+        baseContext({
+          runId,
+          cwd: workDir,
+          ...(reqModel ? { model: reqModel } : {}),
+          pendingDeliveryMeta: { deliveredEntryPaths: ['AGENTS.md'] },
+          hooks: {
+            onBeforeSend: () => {
+              beforeSendCalled = true;
+            },
+            onStarted: () => {
+              startedCalled = true;
+            },
+          },
+        }),
+      );
+      const out = await handle.wait();
+      assert.equal(out.status, 'blocked');
+      assert.equal(out.reason, 'model_unavailable');
+      assert.equal(out.preStartBlocked, true);
+      assert.equal(beforeSendCalled, false, 'model_unavailable 必须在 onBeforeSend 前阻断');
+      assert.equal(startedCalled, false, 'model_unavailable 严禁触发 onStarted');
+      assert.equal('deliveredEntryPaths' in (out.bindingPatch ?? {}), false, '阻断运行严禁携带 delivered*');
+      const warnings = (out.result?.['warnings'] as string[] | undefined) ?? [];
+      assert.ok(warnings.includes('config_option_missing:model'));
+      const log = JSON.parse(fs.readFileSync(logPath, 'utf8')) as { methods: string[] };
+      assert.equal(log.methods.includes('session/prompt'), false, '缺失 model 时严禁发送 session/prompt');
+      assert.equal(fs.existsSync(computeTempGeminiDir(baseTemp, runId)), false, '干净停稳后临时目录必须清理');
+    }
   } finally {
     cleanupDir(dir);
   }

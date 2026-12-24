@@ -21,6 +21,7 @@ export const PRE_START_BLOCKED_REASONS: ReadonlySet<string> = new Set([
   'start_record_failed',
   'resume_failed',
   'readonly_policy_downgrade_failed',
+  'model_unavailable',
 ]);
 
 export type PromptWriteState = 'not_called' | 'pending' | 'confirmed' | 'failed';
@@ -499,4 +500,26 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
     bindingPatch,
     result: resultExtras,
   };
+}
+
+/** 合并并去重驱动扩展告警与 ACP 配置协商告警（空则返回 undefined，保持零告警原结构）。 */
+export function mergeAcpResultWarnings(
+  extrasWarnings: unknown,
+  configWarnings: readonly string[],
+): readonly string[] | undefined {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const pushList = (list: unknown): void => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (trimmed.length === 0 || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      merged.push(trimmed);
+    }
+  };
+  pushList(extrasWarnings);
+  pushList(configWarnings);
+  return merged.length > 0 ? merged : undefined;
 }
