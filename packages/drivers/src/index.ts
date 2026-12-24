@@ -77,6 +77,7 @@ export {
   createUnstartedStopEvidence,
   hasInjectedPeerMcpServer,
   matchNarrowPermissionApproval,
+  selectAcpSummarySource,
   upsertToolEvent,
   type AcpToolEvent,
   type ArbitrateAcpOutcomeInput,

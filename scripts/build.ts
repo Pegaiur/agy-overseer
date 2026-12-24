@@ -219,31 +219,35 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
   return readme;
 }
 
-/** 生成按 profile 匹配的随包 rules/AGENTS.md（release 通道纯净无 next 通道示例，next 沿用 plugin/rules/AGENTS.md）。 */
+/** 生成按 profile 匹配的随包 rules/AGENTS.md（双通道共用 plugin/rules/AGENTS.md 单一真源，按 profile 替换通道标识）。 */
 export function buildBundledRulesAgents(
   profile: PluginProfile = 'release',
   repoRoot: string = REPO_ROOT,
 ): string {
+  const sourcePath = path.join(repoRoot, 'plugin', 'rules', 'AGENTS.md');
+  const lstat = fs.lstatSync(sourcePath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new Error(`[build:rules/AGENTS.md] 源文件必须为普通文件且不得为符号链接：${sourcePath}`);
+  }
+  const raw = fs.readFileSync(sourcePath, 'utf8');
   if (profile === 'next') {
-    const sourcePath = path.join(repoRoot, 'plugin', 'rules', 'AGENTS.md');
-    const lstat = fs.lstatSync(sourcePath);
-    if (lstat.isSymbolicLink() || !lstat.isFile()) {
-      throw new Error(`[build:rules/AGENTS.md] 源文件必须为普通文件且不得为符号链接：${sourcePath}`);
-    }
-    return fs.readFileSync(sourcePath, 'utf8');
+    return raw;
   }
 
-  const identity = resolvePluginIdentity(profile);
-  return [
-    `# ${identity.displayName} — 协作与运行规则`,
-    '',
-    '- **纯竞态内核与防滑向 Orca 红线**：目录访问、文件读写与工具审批归宿主 Harness；插件仅守并发竞态、状态真实性、防递归与本地 IPC 防串台，严禁扩展为通用命令透传器、PTY 终端或自动 `git merge/push` 编排器。',
-    '- **查账、等待与写后核实**：查进度直接用 `overseer_query` 或 `overseer_open_board`，等结果用 `overseer_submit_wait`/`overseer_wait`（禁定时/轮询；`waiting` 映射 `awaiting_human` 附精简 `exit` 与 `unresolvedRunIds`）。每次写操作用唯一 `requestId`（禁 `salon.` 前缀）；写后遇 `WRITE_UNCERTAIN` 先查 `query(view:"request")`，严禁盲目重投。',
-    '- **并发与 worktree 授权**：只读并行，同检出写冲突返 `BUSY`；新建 `worktree` 须经用户明确授权（非本轮点名且无风险时调 `ask_question` 且必含等待避让），严禁静默建树、清理、合并或推送；既有工作树可经 `workspace.mode="reuse"` 重挂返工。',
-    '- **委托控制、盲审与收尾**：协作统一经 `overseer_case`（`single`/`consult`/`review_loop`/`salon`）按 `expectedRevision` 续停结与 `release`；出点分 4 类（`converged`/`needs_ruling`/`fault`/`interrupted`），歧义出点须按 `suggestedActions` 显式传 `next` 或 `close`。盲审齐卷广播前禁剧透与临时互通；`unknown` 遗留占位确认停稳后按原 `runId` 显式 `release`。',
-    `- **驱动策略与单飞隔离**：\`codex-gpt\` 在 \`single\` 与普通非盲 \`consult\` 默认 \`ephemeral: true\`（需核实续聊显式传 \`ephemeral: false\`），\`salon\` 与作者主线程默认持久，强制隔离轮恒为临时；Hermes 缺失 CLI 时诚实披露 \`available: false\`。单飞运行使用独立 \`PLUGIN_DATA\`、\`${identity.mcpServerName}\` 与 \`%TEMP%\\${identity.worktreeDirName}\`，Worker 严禁递归派单。`,
-    '',
-  ].join('\n');
+  const nextIdentity = resolvePluginIdentity('next');
+  const releaseIdentity = resolvePluginIdentity(profile);
+  const rendered = raw
+    .replaceAll(nextIdentity.displayName, releaseIdentity.displayName)
+    .replaceAll(nextIdentity.worktreeDirName, releaseIdentity.worktreeDirName)
+    .replaceAll(nextIdentity.pluginName, releaseIdentity.pluginName)
+    .replaceAll(nextIdentity.mcpServerName, releaseIdentity.mcpServerName);
+
+  for (const forbidden of [nextIdentity.mcpServerName, nextIdentity.pluginName]) {
+    if (rendered.includes(forbidden)) {
+      throw new Error(`[build:rules/AGENTS.md] release 通道规则残留开发通道标识：${forbidden}`);
+    }
+  }
+  return rendered;
 }
 
 interface CompiledStaticOutputs {

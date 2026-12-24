@@ -656,7 +656,7 @@ export class CaseEngine {
     }
 
     const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
-    const preview = truncateText(rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
+    const preview = truncateText(outcome.preview ?? rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
 
     const settled = await this.#enqueueRunOp(runId, () => {
       const current = this.#store.queryRunStatus(runId);

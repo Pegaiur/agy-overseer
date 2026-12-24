@@ -461,6 +461,7 @@ export interface DriverRunOutcomePort {
   readonly status: TerminalRunStatus;
   readonly reason?: string;
   readonly summary?: string;
+  readonly preview?: string;
   readonly reportText?: string;
   readonly ovsrAction?: ParsedOvsrAction | null;
   readonly stopEvidence?: StopEvidence | null;

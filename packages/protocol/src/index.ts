@@ -215,6 +215,7 @@ export {
   REWORK_OUTCOMES,
   createOvsrActionScanner,
   parseOvsrAction,
+  stripTopLevelOvsrActionFences,
   utf8ByteLength,
   validateActionForStage,
   validateOvsrActionObject,

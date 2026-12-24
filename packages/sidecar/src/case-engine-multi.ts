@@ -369,7 +369,7 @@ export async function settleMultiMemberRun(params: {
   } = params;
 
   const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
-  const preview = truncateText(rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
+  const preview = truncateText(outcome.preview ?? rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
 
   let pendingHandover: PendingHandoverPlan | null = null;
   let inlineParentRunId: string | null = null;

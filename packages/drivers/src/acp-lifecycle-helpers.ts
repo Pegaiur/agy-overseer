@@ -1,10 +1,11 @@
 // packages/drivers/src/acp-lifecycle-helpers.ts — ACP 生命周期辅助（权限窄放行、工具事件合并与终态仲裁）
 
-import type {
-  DeliveredContextMetadata,
-  DriverRunOutcomePort,
-  PeerToolApprovalRule,
-  StopEvidence,
+import {
+  stripTopLevelOvsrActionFences,
+  type DeliveredContextMetadata,
+  type DriverRunOutcomePort,
+  type PeerToolApprovalRule,
+  type StopEvidence,
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 
@@ -234,11 +235,25 @@ export interface ArbitrateAcpOutcomeInput {
   readonly blockedReason: string | null;
   readonly stopEvidence: StopEvidence;
   readonly reportText: string;
+  /** 末次工具调用后收到的文本片段（用于避免多步运行首行进度提示遮蔽最终结论）。 */
+  readonly finalSegmentText?: string;
   readonly bindingPatch: Readonly<Record<string, unknown>>;
   readonly resultExtras?: Readonly<Record<string, unknown>>;
   readonly message?: string;
   /** 检测到外部 Gateway / 后台代理证据时，已尝试投递但缺完整终帧即使本地退出仍落 unknown/gateway_quiescence_unverified。 */
   readonly gatewayEvidence?: boolean;
+}
+
+/**
+ * 优先取末次工具调用后的收尾正文作为 summary/preview 来源（共享协议层围栏识别并剥离顶层 ovsr-action 围栏）；
+ * 若末段为空或仅含顶层 ovsr-action 围栏，则回落至完整报告文本（reportText 本身始终无损保留）。
+ */
+export function selectAcpSummarySource(reportText: string, finalSegmentText?: string): string {
+  const fullStripped = stripTopLevelOvsrActionFences(reportText);
+  const fullFallback = fullStripped.length > 0 ? fullStripped : reportText.trim();
+  if (typeof finalSegmentText !== 'string') return fullFallback;
+  const tailStripped = stripTopLevelOvsrActionFences(finalSegmentText);
+  return tailStripped.length > 0 ? tailStripped : fullFallback;
 }
 
 function isUserCancelCause(cause: string | null): boolean {
@@ -264,12 +279,19 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
     blockedReason,
     stopEvidence,
     reportText,
+    finalSegmentText,
     bindingPatch,
     resultExtras,
     message,
   } = input;
 
   const settled = isStopEvidenceSettled(stopEvidence);
+  const summarySource = selectAcpSummarySource(reportText, finalSegmentText);
+  const summaryText = summarySource.slice(0, 180) || undefined;
+  const previewText =
+    summarySource.length > 0 && summarySource !== reportText.trim()
+      ? summarySource
+      : undefined;
 
   if (firstStopCause === 'stdin_error') {
     if (input.gatewayEvidence === true && promptWriteState !== 'not_called') {
@@ -332,7 +354,8 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
         status: 'unknown',
         reason: stopEvidence.residualRisk ?? 'stop_proof_incomplete',
         reportText,
-        summary: reportText.slice(0, 180) || undefined,
+        summary: summaryText,
+        ...(previewText !== undefined ? { preview: previewText } : {}),
         stopEvidence,
         endTurnReceived: true,
         bindingPatch,
@@ -343,7 +366,8 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       status: 'completed',
       reason: 'end_turn',
       reportText,
-      summary: reportText.slice(0, 180) || undefined,
+      summary: summaryText,
+      ...(previewText !== undefined ? { preview: previewText } : {}),
       stopEvidence,
       endTurnReceived: true,
       bindingPatch,
@@ -476,7 +500,8 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       status: 'completed',
       reason: promptStopReason,
       reportText,
-      summary: reportText.slice(0, 180) || undefined,
+      summary: summaryText,
+      ...(previewText !== undefined ? { preview: previewText } : {}),
       stopEvidence,
       endTurnReceived: false,
       bindingPatch,

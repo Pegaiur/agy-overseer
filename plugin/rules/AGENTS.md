@@ -1,6 +1,6 @@
-# AGY Overseer (Next) — 插件运行规则
+# AGY Overseer (Next) — 协作与运行规则
 
-- **纯竞态内核**：目录访问、文件读写与工具审批由宿主 Harness 负责；AGY Overseer 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。
-- **防滑向 Orca 红线**：禁止将 Overseer 扩展为通用命令透传器、PTY 终端、聊天窗口或自动 `git merge/push` 编排器。
-- **并行零干扰**：`next` 通道与现役 `agy-overseer` 物理隔离，使用独立 `PLUGIN_DATA`、独立 MCP Server 标识（`overseer-next`）与独立临时工作树目录（`%TEMP%\agy-overseer-next-worktrees`）。
-- **状态真实性**：写请求发出后若遇断线或超时，严禁自动重投；须先经只读 `overseer_query` 核实账本状态。
+- **职责边界与按需读手册**：目录访问、文件读写与工具审批归宿主 Harness，插件专注并发竞态、状态真实性、防递归与本地 IPC 隔离；发起委托、选型或生命周期控制前按需读取 `overseer` Skill，Worker 子进程保持单层执行而不递归派单。
+- **幂等写与阻塞等待**：写操作每次分配唯一 `requestId`；遇 `WRITE_UNCERTAIN` 或断线先调 `overseer_query(view:"request")` 核实账本再决定后续动作；等待收敛统一使用 `overseer_submit_wait` 或 `overseer_wait`。
+- **并发写隔离与 worktree 授权**：只读任务并行执行，同检出写冲突按 `BUSY` 避让；新建 `worktree` 先经用户明确授权，既有工作树通过 `workspace.mode="reuse"` 复挂；本通道使用独立 `PLUGIN_DATA`、`overseer-next` 与 `%TEMP%\agy-overseer-next-worktrees`。
+- **盲审隔离与显式收尾**：独立盲审在齐卷广播前保持各方完全隔离；歧义出点依据 `suggestedActions` 显式裁决；`unknown` 遗留占位先确认停稳，再按原 `runId` 显式 `release`。

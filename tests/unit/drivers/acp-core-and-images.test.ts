@@ -20,6 +20,7 @@ import {
   initializeAcpSession,
   matchNarrowPermissionApproval,
   openAcpSession,
+  selectAcpSummarySource,
   startAcpLifecycle,
   validateAndLoadAgyImages,
 } from '@ovsr/drivers';
@@ -652,4 +653,117 @@ test('AcpSession requireModelReady 最小止血矩阵：new 缺模型/空观察/
   });
   assert.equal(unsettledPre.status, 'unknown');
   assert.equal(unsettledPre.preStartBlocked, undefined);
+});
+
+test('ACP 多步工具调用：summary/preview 优先取末次工具后收尾正文，同时无损保留完整 reportText', async () => {
+  const preText = '全量离线测试套件正在后台运行，等待执行完成后提交返工结果。\n\n';
+  const finalBody = '两项阻塞缺陷已按边界修复，全量测试 675/676 通过。';
+  const finalText = `${finalBody}\n\n\`\`\`ovsr-action\n{"action":"complete","outcome":"changed"}\n\`\`\``;
+  const tildeFence = '~~~ovsr-action\n{"action":"complete"}\n~~~';
+  const fourBacktickFence = ' ```` OVSR-ACTION\n{"action":"complete"}\n````';
+
+  // 1. selectAcpSummarySource 边界：实质末段优先并剥离动作围栏；空末段及波浪号/四反引号/大小写纯围栏回落全文
+  assert.equal(selectAcpSummarySource(`${preText}${finalText}`, finalText), finalBody);
+  assert.equal(selectAcpSummarySource(`${preText}${finalText}`, '   \n'), `${preText}${finalBody}`);
+  assert.equal(selectAcpSummarySource(`${preText}正文内容\n\n${tildeFence}`, tildeFence), `${preText}正文内容`);
+  assert.equal(
+    selectAcpSummarySource(`${preText}正文内容\n\n${fourBacktickFence}`, fourBacktickFence),
+    `${preText}正文内容`,
+  );
+
+  // 2. arbitrateAcpOutcome：单步纯正文不额外产出 preview；多步长尾不提前按 401 截断（由 Sidecar 统一截断保留省略号）
+  const cleanEv = { protocolStop: true, forced: false, killExit: null, exitSeen: true, closeSeen: true, residualRisk: null };
+  const singlePlain = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: true,
+    promptStopReason: 'end_turn',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: '单步纯正文结论',
+    bindingPatch: {},
+  });
+  assert.equal(singlePlain.summary, '单步纯正文结论');
+  assert.equal(singlePlain.preview, undefined);
+
+  const longFinal = `${'甲'.repeat(400)} 后续正文不应丢失省略号`;
+  const multiLong = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: true,
+    promptStopReason: 'end_turn',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: `${preText}${longFinal}`,
+    finalSegmentText: longFinal,
+    bindingPatch: {},
+  });
+  assert.equal(multiLong.preview, longFinal);
+
+  // 3. startAcpLifecycle 真实流式通知：tool_call_update 后收尾段作为 summary/preview，完整 reportText 无损
+  class StreamChild extends EventEmitter {
+    pid: number | undefined = undefined;
+    exitCode: number | null = null;
+    signalCode: NodeJS.Signals | null = null;
+    stdin: Writable;
+    stdout: PassThrough;
+    stderr: PassThrough;
+    constructor(stIn: Writable, stOut: PassThrough) {
+      super();
+      this.stdin = stIn;
+      this.stdout = stOut;
+      this.stderr = new PassThrough();
+    }
+  }
+  const out = new PassThrough();
+  const childRef: { current: StreamChild | null } = { current: null };
+  const input = new Writable({
+    write(chunk, _enc, cb) {
+      const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+      if (msg.method === 'initialize') {
+        out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+      } else if (msg.method === 'session/new') {
+        out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-seg' } })}\n`);
+      } else if (msg.method === 'session/prompt') {
+        const pushUpdate = (update: Record<string, unknown>) => {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-seg', update } })}\n`);
+        };
+        pushUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'run_command', status: 'in_progress' });
+        pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: preText } });
+        pushUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', title: 'run_command', status: 'completed' });
+        pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: finalText } });
+        out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`);
+      } else if (msg.method === 'session/close') {
+        out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        setImmediate(() => {
+          if (childRef.current) {
+            childRef.current.exitCode = 0;
+            childRef.current.emit('exit', 0, null);
+            childRef.current.emit('close', 0, null);
+          }
+        });
+      }
+      cb();
+    },
+  });
+  const child = new StreamChild(input, out);
+  childRef.current = child;
+
+  const handle = startAcpLifecycle({
+    runId: 'run-seg-preview',
+    cwd: process.cwd(),
+    capabilities: { stop: 'process' },
+    spawnProcess: () => child as unknown as ReturnType<Parameters<typeof startAcpLifecycle>[0]['spawnProcess']>,
+    buildPromptBlocks: () => [{ type: 'text', text: 'fix' }],
+  });
+
+  const outcome = await handle.wait();
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.reportText, `${preText}${finalText}`);
+  assert.equal(outcome.summary, finalBody);
+  assert.equal(outcome.preview, finalBody);
 });
