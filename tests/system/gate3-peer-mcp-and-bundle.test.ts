@@ -1,7 +1,7 @@
 // tests/system/gate3-peer-mcp-and-bundle.test.ts — Gate 3 系统测试：真实 --mode=peer 子进程（含仓外零 node_modules 静包）与父停级联取消
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,6 +35,37 @@ const MCP_BIN = path.join(REPO_ROOT, 'packages', 'mcp', 'src', 'bin.ts');
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function killProcessTree(proc: ChildProcess | null | undefined): void {
+  if (!proc) return;
+  if (proc.exitCode === null && process.platform === 'win32' && proc.pid) {
+    try {
+      execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 3_000,
+      });
+    } catch {
+      // 受限环境或进程已退出时继续回退直接强杀
+    }
+  }
+  try {
+    if (proc.exitCode === null) proc.kill('SIGKILL');
+  } catch {
+    // 进程已退出
+  }
+  proc.stdin?.destroy();
+  proc.stdout?.destroy();
+  proc.stderr?.destroy();
+}
+
+function cleanupTempDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  } catch {
+    // Windows 句柄延迟释放兜底
+  }
 }
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 6_000): Promise<void> {
@@ -341,14 +372,10 @@ test('Gate3-System-1：仓外零 node_modules 静态包 run-mcp.mjs --mode=peer 
     );
   } finally {
     if (peerClient) await peerClient.close();
-    if (peerProc && peerProc.exitCode === null) {
-      try { peerProc.kill('SIGKILL'); } catch {}
-    }
-    if (sidecarProc.exitCode === null) {
-      try { sidecarProc.kill('SIGKILL'); } catch {}
-    }
-    await new Promise((r) => setTimeout(r, 120));
-    fs.rmSync(bundleDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    killProcessTree(peerProc);
+    killProcessTree(sidecarProc);
+    await new Promise((r) => setTimeout(r, 150));
+    cleanupTempDir(bundleDir);
   }
 });
 
@@ -576,13 +603,9 @@ test('Gate3-System-2：真实 --mode=peer 子进程无死锁问答（含 64KiB �
     void MCP_BIN;
   } finally {
     if (peerClient) await peerClient.close();
-    if (peerProc && peerProc.exitCode === null) {
-      try { peerProc.kill('SIGKILL'); } catch {}
-    }
+    killProcessTree(peerProc);
     await sidecar.close();
-    if (peerBundleDir) {
-      fs.rmSync(peerBundleDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    if (peerBundleDir) cleanupTempDir(peerBundleDir);
+    cleanupTempDir(root);
   }
 });
