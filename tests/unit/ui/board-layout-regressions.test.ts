@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BoardRunProjection } from '@ovsr/protocol/ui';
+import type { BoardCaseDetailProjection, BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/protocol/ui';
 import {
   mountBoard,
   type HostContextLike,
@@ -271,5 +271,209 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     root.clientWidth = 500;
     observerRef.cb?.();
     assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+  }
+
+  // 4. 窗口 innerWidth 非零且保持不变（700px），根容器跨 920px 断点仍由 ResizeObserver 驱动切换
+  {
+    const observerRef: { cb: (() => void) | null } = { cb: null };
+    let disconnected = false;
+
+    class FakeResizeObserver implements UiResizeObserverLike {
+      constructor(cb: () => void) {
+        observerRef.cb = cb;
+      }
+      observe(): void {}
+      disconnect(): void {
+        disconnected = true;
+      }
+    }
+
+    const doc = new MemDocument();
+    const win = new MemWindow(700) as MemWindow & {
+      ResizeObserver?: new (cb: () => void) => UiResizeObserverLike;
+    };
+    win.ResizeObserver = FakeResizeObserver;
+    const root = doc.createElement('main') as MemElement & { clientWidth?: number };
+    root.setAttribute('id', 'overseer-root');
+    root.clientWidth = 700;
+
+    const cleanup = await mountBoard({ app: makeApp([]), root, doc, win });
+    try {
+      const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
+      assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
+
+      root.clientWidth = 1100;
+      observerRef.cb?.();
+      assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+
+      root.clientWidth = 700;
+      observerRef.cb?.();
+      assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
+    } finally {
+      cleanup();
+    }
+    assert.equal(disconnected, true);
+  }
+});
+
+test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡片正下方，不回落整页底部', async () => {
+  const ts1 = '2026-12-24T05:02:00.000Z';
+  const ts2 = '2026-12-24T05:01:00.000Z';
+  const makeCase = (caseId: string, updatedAt: string): BoardCompactCaseProjection => ({
+    caseId,
+    template: 'review_loop',
+    projectId: 'agy-overseer-next',
+    projectRoot: 'W:/dev/repos/agy-overseer-next',
+    title: caseId,
+    state: 'waiting',
+    reason: 'ask_human',
+    revision: 1,
+    segment: 1,
+    waitId: `${caseId}.s1`,
+    remainingRuns: 2,
+    blindReviewPending: false,
+    blockingBlind: { blocked: false, state: null, solicitPostId: null },
+    unresolvedRunIds: [],
+    exit: { class: 'needs_ruling', reason: 'ask_human' },
+    activeRunCount: 0,
+    conversationId: 'conv-1',
+    createdAt: updatedAt,
+    updatedAt,
+    closedAt: null,
+  });
+
+  const c1 = makeCase('case-anchor-1', ts1);
+  const c2 = makeCase('case-anchor-2', ts2);
+  const embeddedRun = makeRun('run-embed-1', 'case-anchor-1', ts1);
+  const c1Detail: BoardCaseDetailProjection = {
+    id: c1.caseId,
+    ...c1,
+    brief: 'anchor test',
+    actorSubject: null,
+    config: {},
+    members: [],
+    returnHolds: {},
+    currentV: 1,
+    currentQ: 0,
+    posts: [],
+    runs: [
+      {
+        id: 'run-embed-1',
+        runId: 'run-embed-1',
+        caseId: 'case-anchor-1',
+        segment: 1,
+        triggerPostId: null,
+        memberId: 'm1',
+        adapter: 'agy-acp',
+        purpose: 'implement',
+        access: 'write',
+        status: 'completed',
+        reason: null,
+        sendState: 'bound',
+        activityText: '执行完成',
+        isUnresolvedUnknown: false,
+        canStop: false,
+        createdAt: ts1,
+        startedAt: ts1,
+        updatedAt: ts1,
+        endedAt: ts1,
+        releasedAt: ts1,
+      },
+    ],
+    workspaces: [],
+  };
+
+  const app: McpAppLike = {
+    async connect() {
+      return {};
+    },
+    getHostCapabilities() {
+      return { serverTools: {} };
+    },
+    async callServerTool({ name, arguments: rawArgs }): Promise<McpToolResultLike> {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (name === 'overseer_board_list') {
+        return {
+          structuredContent: {
+            ok: true,
+            data: {
+              asOf: ts1,
+              runs: [],
+              cases: [c1, c2],
+              nextCursor: null,
+              casesNextCursor: null,
+            },
+          },
+        };
+      }
+      if (name === 'overseer_board_detail') {
+        if (args['caseId'] === 'case-anchor-1') {
+          return { structuredContent: { ok: true, data: c1Detail } };
+        }
+        if (args['runId'] === 'run-embed-1') {
+          return {
+            structuredContent: {
+              ok: true,
+              data: {
+                ...embeddedRun,
+                projectRoot: 'W:/dev/repos/agy-overseer-next',
+                caseState: 'waiting',
+                workspace: null,
+              },
+            },
+          };
+        }
+      }
+      throw new Error(`unexpected tool: ${name}`);
+    },
+  };
+
+  const doc = new MemDocument();
+  const win = new MemWindow(700);
+  const root = doc.createElement('main');
+  root.setAttribute('id', 'overseer-root');
+  const cleanup = await mountBoard({ app, root, doc, win });
+  try {
+    // 切到委托视图（仅展示 Case 卡片）
+    findAll(root, (el) => el.getAttribute('data-view-mode') === 'cases')[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 展开第一张 Case 卡片
+    findAll(
+      root,
+      (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-anchor-1',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 点击卡片内的关联 Run
+    findAll(
+      root,
+      (el) => el.getAttribute('data-action') === 'select-embedded-run' && el.getAttribute('data-run-id') === 'run-embed-1',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const detailPane = findAll(root, (el) => el.getAttribute('class') === 'ov-detail-pane')[0]!;
+    assert.equal(detailPane.childNodes.length, 0);
+    assert.equal(detailPane.getAttribute('data-fallback'), null);
+
+    const activeList = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list')[0]!;
+    const children = activeList.childNodes as MemElement[];
+    assert.equal(children[0]!.getAttribute('data-case-id'), 'case-anchor-1');
+    assert.equal(children[1]!.getAttribute('class'), 'ov-inline-detail');
+    assert.equal(children[1]!.getAttribute('data-inline-for'), 'run:run-embed-1');
+    assert.equal(children[1]!.getAttribute('data-inline-anchor'), 'case:case-anchor-1');
+    assert.equal(children[2]!.getAttribute('data-case-id'), 'case-anchor-2');
+    assert.equal(
+      findAll(children[1]!, (el) => el.getAttribute('data-detail-run-id') === 'run-embed-1').length,
+      1,
+    );
+
+    // 点击「返回所属协作」回到 Case 详情，仍原地锚定在 case-anchor-1 正下方
+    findAll(children[1]!, (el) => el.getAttribute('data-action') === 'back-to-case')[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+    const backInline = findAll(root, (el) => el.getAttribute('data-inline-for') === 'case:case-anchor-1');
+    assert.equal(backInline.length, 1);
+  } finally {
+    cleanup();
   }
 });

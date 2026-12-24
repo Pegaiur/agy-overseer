@@ -50,9 +50,19 @@ export {
   type StartSingleCaseLaunchMeta,
 } from './dispatch-parse.ts';
 
-import { deriveProjectId, resolveProjectIdForRepo } from './project-id.ts';
+import {
+  collectRepoProjectIdAliases,
+  deriveProjectId,
+  normalizeRepoIdentity,
+  resolveProjectIdForRepo,
+} from './project-id.ts';
 
-export { deriveProjectId, resolveProjectIdForRepo };
+export {
+  collectRepoProjectIdAliases,
+  deriveProjectId,
+  normalizeRepoIdentity,
+  resolveProjectIdForRepo,
+};
 
 export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
 

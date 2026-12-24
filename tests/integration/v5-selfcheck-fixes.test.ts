@@ -7,10 +7,20 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  DriverRegistry,
+  type DriverAdapter,
+} from '@ovsr/drivers';
+import {
   BLIND_HIDDEN_ACTIVITY_TEXT,
   openStore,
 } from '@ovsr/store';
-import { resolveProjectIdForRepo } from '../../packages/sidecar/src/project-id.ts';
+import {
+  collectRepoProjectIdAliases,
+  normalizeRepoIdentity,
+  resolveProjectIdForRepo,
+} from '../../packages/sidecar/src/project-id.ts';
+import { handleMultiTemplateCaseStart } from '../../packages/sidecar/src/service-case-multi.ts';
+import { CaseEngine } from '../../packages/sidecar/src/case-engine.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -135,6 +145,46 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     });
     assert.match(disambiguated, /^agy-overseer-next-[0-9a-f]{6}$/);
 
+    // 中文仓库保留可读 basename，仅同名不同路径冲突时追加短 hash 消歧
+    assert.equal(
+      resolveProjectIdForRepo({
+        store,
+        repoKey: 'git:w:/dev/repos/中文项目/.git',
+        projectRoot: 'W:/dev/repos/中文项目',
+      }),
+      '中文项目',
+    );
+    assert.match(
+      resolveProjectIdForRepo({
+        store: {
+          listProjects: () => [
+            {
+              projectId: '中文项目',
+              projectRoot: 'W:/dev/repos/中文项目',
+              caseCount: 1,
+              activeCaseCount: 0,
+              lastUpdatedAt: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        },
+        repoKey: 'git:d:/other/中文项目/.git',
+        projectRoot: 'D:/other/中文项目',
+      }),
+      /^中文项目-[0-9a-f]{6}$/,
+    );
+    assert.equal(
+      normalizeRepoIdentity('git-common:W:\\dev\\repos\\agy-overseer-next\\.git'),
+      normalizeRepoIdentity('git:w:/dev/repos/agy-overseer-next/.git'),
+    );
+    assert.equal(
+      collectRepoProjectIdAliases({
+        store,
+        repoKey: 'git-common:W:\\dev\\repos\\agy-overseer-next\\.git',
+        projectRoot: 'W:/dev/repos/agy-overseer-next',
+      }).has('proj-fece7d0cdbbe'),
+      true,
+    );
+
     // 3. 新建 Case 使用正斜杠 + 小写盘符路径，应复用既有反斜杠 direct workspace，不新建重复记录
     store.startCase({
       requestId: 'req-reuse-ws-single',
@@ -163,6 +213,89 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       cnt: number;
     };
     assert.equal(Number(wsCount.cnt), 1, '同仓库反斜杠/正斜杠路径不应新建重复 direct workspace');
+
+    // 4. 跨版本多成员 workspace reuse：旧 git-common: + 反斜杠 repoKey 与历史 hash projectId 均应正常重挂
+    rawDb.prepare(`UPDATE workspaces SET repo_key = ? WHERE id = ?`).run(
+      'git-common:w:\\dev\\repos\\agy-overseer-next\\.git',
+      'ws-v43-direct',
+    );
+    const stubReg = new DriverRegistry();
+    for (const id of ['agy-acp', 'codex-gpt'] as const) {
+      const stub: DriverAdapter = {
+        id,
+        label: `Stub ${id}`,
+        transport: 'fake',
+        implemented: true,
+        capabilities: { stop: 'protocol', supportsWorktree: true },
+        probe: async () => ({ available: true, warnings: [] }),
+        start: async (ctx) => ({
+          runId: ctx.runId,
+          capabilities: { stop: 'protocol' },
+          endTurnReceived: true,
+          wait: async () => ({ status: 'completed' as const, summary: 'ok' }),
+          stop: async () => ({
+            requested: true,
+            protocolStop: true,
+            forced: false,
+            killExit: null,
+            exitSeen: true,
+            closeSeen: true,
+            residualRisk: null,
+          }),
+        }),
+      };
+      stubReg.registerAdapter(stub);
+    }
+    const engine = new CaseEngine({
+      instanceId: 'inst-reuse',
+      store,
+      drivers: stubReg,
+      signals: {
+        writeDone: async () => '',
+        readDone: () => ({ v: 1 as const, runId: '', status: 'completed' as const, endedAt: '' }),
+        prune: () => 0,
+      },
+    });
+    const reused = await handleMultiTemplateCaseStart({
+      input: {
+        requestId: 'req-multi-reuse-legacy',
+        template: 'consult',
+        brief: 'reuse legacy direct workspace',
+        workspace: { mode: 'reuse', workspaceId: 'ws-v43-direct' },
+        members: [
+          { id: 'c1', role: 'advisor', workerId: 'agy-acp' },
+          { id: 'c2', role: 'advisor', workerId: 'codex-gpt' },
+        ],
+      },
+      resolvedWorkspace: {
+        cwd: tmpDir,
+        explicitProjectId: 'proj-fece7d0cdbbe',
+        hasCallerPath: true,
+      },
+      store,
+      engine,
+      drivers: stubReg,
+      probeWorkspaceFn: async () => ({
+        cwd: 'W:/dev/repos/agy-overseer-next',
+        checkoutRoot: 'W:/dev/repos/agy-overseer-next',
+        checkoutKey: 'git:w:/dev/repos/agy-overseer-next',
+        repoKey: 'git:w:/dev/repos/agy-overseer-next/.git',
+        cwdRel: '.',
+        gitState: 'git',
+      }),
+      assertNotDraining: () => {},
+    });
+    assert.equal(reused.accepted, true);
+    assert.equal(store.queryCaseStatus(reused.caseId)!.projectId, 'agy-overseer-next');
+    for (let i = 0; i < 100; i += 1) {
+      const done = reused.runIds.every((id) => {
+        const st = store.queryRunStatus(id)?.status;
+        return st === 'completed' || st === 'failed' || st === 'cancelled' || st === 'blocked' || st === 'unknown';
+      });
+      if (done) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await engine.disposeAll();
   } finally {
     rawDb.close();
     store.close();

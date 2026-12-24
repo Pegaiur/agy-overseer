@@ -213,6 +213,14 @@ body {
 .ov-inline-detail {
   margin-top: -2px;
   padding-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-inline-anchor-bar {
+  display: flex;
+  justify-content: flex-start;
 }
 
 .ov-inline-detail > .ov-detail-panel {

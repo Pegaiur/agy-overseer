@@ -24,13 +24,28 @@ function compareTimestampDesc(a: string, b: string): number {
   return a > b ? -1 : 1;
 }
 
+/** 折叠跨版本仓库身份键（git-common: 与 git: 归一，统一斜杠与 Windows 大小写）。 */
+export function normalizeRepoIdentity(rawRepoKey: string): string {
+  const trimmed = rawRepoKey.trim();
+  const match = /^([a-z0-9_-]+):(.*)$/i.exec(trimmed);
+  if (match) {
+    const rawPrefix = match[1]!.toLowerCase();
+    const prefix = rawPrefix === 'git-common' ? 'git' : rawPrefix;
+    return `${prefix}:${foldPathKey(match[2]!)}`;
+  }
+  return foldPathKey(trimmed);
+}
+
 function toProjectSlug(rawPathOrKey: string): string {
-  const strippedPrefix = rawPathOrKey.replace(/^[a-z0-9_-]+:/i, '');
+  const strippedPrefix = rawPathOrKey.trim().replace(/^(?:git-common|git|dir|direct):/i, '');
   const norm = normalizeWinPath(strippedPrefix).replace(/\/\.git$/i, '');
+  if (/^[a-zA-Z]:\/$/.test(norm) || norm === '/') {
+    return '';
+  }
   const base = path.posix.basename(norm);
   return base
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/[^\p{L}\p{N}._-]+/gu, '-')
     .replace(/^[-._]+|[-._]+$/g, '');
 }
 
@@ -94,4 +109,28 @@ export function resolveProjectIdForRepo(params: {
     .digest('hex')
     .slice(0, 6);
   return `${slug}-${shortHash}`;
+}
+
+/** 收集同规范化仓库路径下全部历史与当前 projectId 别名（含旧版 hash ID），供 reuse 校验接受合并项。 */
+export function collectRepoProjectIdAliases(params: {
+  readonly store: Pick<StorePort, 'listProjects'>;
+  readonly repoKey: string;
+  readonly projectRoot?: string;
+}): ReadonlySet<string> {
+  const aliases = new Set<string>();
+  const canonical = resolveProjectIdForRepo(params);
+  aliases.add(canonical);
+  const targetRootFold =
+    typeof params.projectRoot === 'string' && params.projectRoot.trim().length > 0
+      ? foldPathKey(params.projectRoot)
+      : null;
+  if (targetRootFold !== null) {
+    for (const p of params.store.listProjects()) {
+      const root = typeof p.projectRoot === 'string' ? p.projectRoot.trim() : '';
+      if (root.length > 0 && foldPathKey(root) === targetRootFold) {
+        aliases.add(p.projectId);
+      }
+    }
+  }
+  return aliases;
 }

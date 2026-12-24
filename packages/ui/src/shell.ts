@@ -173,6 +173,7 @@ export function createBoardShell(
 
   const runCardPool = new Map<string, UiElementLike>();
   const caseCardPool = new Map<string, UiElementLike>();
+  let lastAnchorCaseId: string | null = null;
 
   function buildSelectedDetailNode(state: BoardState, nowMs: number): UiElementLike | null {
     if (!state.selected) return null;
@@ -224,7 +225,12 @@ export function createBoardShell(
     items: readonly BoardLaneItem[],
     state: BoardState,
     nowMs: number,
-    inlineDetail: { readonly el: UiElementLike; mounted: boolean } | null,
+    inlineDetail: {
+      readonly el: UiElementLike;
+      readonly anchorCaseId: string | null;
+      readonly hasDirectTarget: boolean;
+      mounted: boolean;
+    } | null,
   ): UiElementLike {
     const section = createEl(doc, 'section', {
       class: 'ov-lane',
@@ -279,11 +285,33 @@ export function createBoardShell(
               onOpenSceneCase: callbacks.onOpenSceneCase,
             }),
           );
-          if (selected && inlineDetail && !inlineDetail.mounted) {
+          const anchoredHere =
+            !inlineDetail?.hasDirectTarget &&
+            state.selected?.kind === 'run' &&
+            inlineDetail?.anchorCaseId === item.caseItem.caseId;
+          if ((selected || anchoredHere) && inlineDetail && !inlineDetail.mounted) {
             const wrap = createEl(doc, 'div', {
               class: 'ov-inline-detail',
-              'data-inline-for': `case:${item.caseItem.caseId}`,
+              'data-inline-for': `${state.selected!.kind}:${state.selected!.id}`,
+              ...(anchoredHere ? { 'data-inline-anchor': `case:${item.caseItem.caseId}` } : {}),
             });
+            if (anchoredHere) {
+              const backBar = createEl(doc, 'div', { class: 'ov-inline-anchor-bar' });
+              const backBtn = createEl(
+                doc,
+                'button',
+                {
+                  type: 'button',
+                  class: 'ov-btn ov-btn-ghost',
+                  'data-action': 'back-to-case',
+                  'data-case-id': item.caseItem.caseId,
+                },
+                '返回所属协作',
+              );
+              backBtn.addEventListener?.('click', () => callbacks.onSelectCase(item.caseItem.caseId));
+              backBar.appendChild(backBtn);
+              wrap.appendChild(backBar);
+            }
             wrap.appendChild(inlineDetail.el);
             grid.appendChild(wrap);
             inlineDetail.mounted = true;
@@ -342,13 +370,43 @@ export function createBoardShell(
     }
     banners.replaceChildren(...bannerNodes);
 
-    // 构建当前选中项详情节点：宽屏放右侧固定栏，窄屏原地内联于选中卡片正下方
-    const detailNode = buildSelectedDetailNode(state, nowMs);
-    const inlineDetail =
-      !state.isWideLayout && detailNode ? { el: detailNode, mounted: false } : null;
+    if (state.selected?.kind === 'case') {
+      lastAnchorCaseId = state.selected.id;
+    } else if (!state.selected) {
+      lastAnchorCaseId = null;
+    }
 
     // 列表双泳道 + 独立分页按钮
     const lanes = deriveBoardLanes(state);
+    const allLaneItems = [...lanes.active, ...lanes.history];
+    const hasDirectTarget =
+      state.selected !== null &&
+      allLaneItems.some(
+        (item) => item.kind === state.selected!.kind && item.id === state.selected!.id,
+      );
+    let anchorCaseId: string | null = null;
+    if (!state.isWideLayout && !hasDirectTarget && state.selected?.kind === 'run') {
+      const targetRunId = state.selected.id;
+      const runCaseId =
+        state.runDetails.get(targetRunId)?.caseId ??
+        state.runs.find((r) => r.runId === targetRunId)?.caseId ??
+        null;
+      const candidateCaseId = runCaseId ?? lastAnchorCaseId;
+      if (
+        candidateCaseId &&
+        allLaneItems.some((item) => item.kind === 'case' && item.id === candidateCaseId)
+      ) {
+        anchorCaseId = candidateCaseId;
+      }
+    }
+
+    // 构建当前选中项详情节点：宽屏放右侧固定栏，窄屏原地内联于选中卡片（或其所属协作卡片）正下方
+    const detailNode = buildSelectedDetailNode(state, nowMs);
+    const inlineDetail =
+      !state.isWideLayout && detailNode
+        ? { el: detailNode, anchorCaseId, hasDirectTarget, mounted: false }
+        : null;
+
     const listChildren: UiElementLike[] = [
       renderLaneSection('活跃任务与待决策', 'active', lanes.active, state, nowMs, inlineDetail),
       renderLaneSection('历史记录', 'history', lanes.history, state, nowMs, inlineDetail),

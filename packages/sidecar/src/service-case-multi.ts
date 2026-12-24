@@ -23,7 +23,12 @@ import {
 import { foldPathKey } from '@ovsr/platform';
 import type { StartMultiCaseResult, StoreHandle } from '@ovsr/store';
 import type { CaseEngine } from './case-engine.ts';
-import { resolveProjectIdForRepo, type WorktreeManager } from './dispatch-context.ts';
+import {
+  collectRepoProjectIdAliases,
+  normalizeRepoIdentity,
+  resolveProjectIdForRepo,
+  type WorktreeManager,
+} from './dispatch-context.ts';
 import { handleFullQueryView } from './service-query.ts';
 import {
   computeHermesReservationMemoryKey,
@@ -555,7 +560,15 @@ export async function handleMultiTemplateCaseStart(params: {
       repoKey: ws.repoKey,
       projectRoot: sourceRoot,
     });
-    if (resolvedWorkspace.explicitProjectId && resolvedWorkspace.explicitProjectId !== wsProjectId) {
+    const allowedProjectIds = collectRepoProjectIdAliases({
+      store,
+      repoKey: ws.repoKey,
+      projectRoot: sourceRoot,
+    });
+    if (
+      resolvedWorkspace.explicitProjectId &&
+      !allowedProjectIds.has(resolvedWorkspace.explicitProjectId)
+    ) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
         `reuse 工作区 ${ws.id} 归属项目 ${wsProjectId}，与显式 projectId=${resolvedWorkspace.explicitProjectId} 不一致。`,
@@ -571,7 +584,10 @@ export async function handleMultiTemplateCaseStart(params: {
       const callerProbe = await probeWorkspaceFn(cwd);
       const callerRoot = foldPathKey(callerProbe.checkoutRoot);
       const allowedRoots = new Set([foldPathKey(ws.checkoutRoot), foldPathKey(sourceRoot)]);
-      if (callerProbe.repoKey !== ws.repoKey || !allowedRoots.has(callerRoot)) {
+      if (
+        normalizeRepoIdentity(callerProbe.repoKey) !== normalizeRepoIdentity(ws.repoKey) ||
+        !allowedRoots.has(callerRoot)
+      ) {
         throw new ContractError(
           ERROR_CODES.INVALID_INPUT,
           `reuse 工作区 ${ws.id} 与调用方路径 ${cwd} 不属于同一仓库检出。`,
