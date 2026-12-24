@@ -297,13 +297,18 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     root.setAttribute('id', 'overseer-root');
     root.clientWidth = 700;
 
-    const cleanup = await mountBoard({ app: makeApp([]), root, doc, win });
+    const app = makeApp([]);
+    const cleanup = await mountBoard({ app, root, doc, win });
     try {
       const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
       assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
 
       root.clientWidth = 1100;
       observerRef.cb?.();
+      assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+
+      // 仅切换宿主主题时，仍按容器实际宽度保持双栏，不得闪回单列
+      app.onhostcontextchanged?.({ theme: 'dark' });
       assert.equal(boardEl.getAttribute('data-layout'), 'wide');
 
       root.clientWidth = 700;
@@ -473,6 +478,156 @@ test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡
     await new Promise((r) => setTimeout(r, 10));
     const backInline = findAll(root, (el) => el.getAttribute('data-inline-for') === 'case:case-anchor-1');
     assert.equal(backInline.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时保留来源 Case 锚点，直接点 Run 卡片则展开在 Run 下方', async () => {
+  const ts1 = '2026-12-24T05:02:00.000Z';
+  const c1: BoardCompactCaseProjection = {
+    caseId: 'case-mixed-1',
+    template: 'review_loop',
+    projectId: 'agy-overseer-next',
+    projectRoot: 'W:/dev/repos/agy-overseer-next',
+    title: 'case-mixed-1',
+    state: 'waiting',
+    reason: 'ask_human',
+    revision: 1,
+    segment: 1,
+    waitId: 'case-mixed-1.s1',
+    remainingRuns: 2,
+    blindReviewPending: false,
+    blockingBlind: { blocked: false, state: null, solicitPostId: null },
+    unresolvedRunIds: [],
+    exit: { class: 'needs_ruling', reason: 'ask_human' },
+    activeRunCount: 0,
+    conversationId: 'conv-1',
+    createdAt: ts1,
+    updatedAt: ts1,
+    closedAt: null,
+  };
+  const historyRun = makeRun('run-hist-1', 'case-mixed-1', ts1);
+  const c1Detail: BoardCaseDetailProjection = {
+    id: c1.caseId,
+    ...c1,
+    brief: 'mixed anchor test',
+    actorSubject: null,
+    config: {},
+    members: [],
+    returnHolds: {},
+    currentV: 1,
+    currentQ: 0,
+    posts: [],
+    runs: [
+      {
+        id: 'run-hist-1',
+        runId: 'run-hist-1',
+        caseId: 'case-mixed-1',
+        segment: 1,
+        triggerPostId: null,
+        memberId: 'm1',
+        adapter: 'agy-acp',
+        purpose: 'implement',
+        access: 'write',
+        status: 'completed',
+        reason: null,
+        sendState: 'bound',
+        activityText: '执行完成',
+        isUnresolvedUnknown: false,
+        canStop: false,
+        createdAt: ts1,
+        startedAt: ts1,
+        updatedAt: ts1,
+        endedAt: ts1,
+        releasedAt: ts1,
+      },
+    ],
+    workspaces: [],
+  };
+
+  const app: McpAppLike = {
+    async connect() {
+      return {};
+    },
+    getHostCapabilities() {
+      return { serverTools: {} };
+    },
+    async callServerTool({ name, arguments: rawArgs }): Promise<McpToolResultLike> {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (name === 'overseer_board_list') {
+        return {
+          structuredContent: {
+            ok: true,
+            data: {
+              asOf: ts1,
+              runs: [historyRun],
+              cases: [c1],
+              nextCursor: null,
+              casesNextCursor: null,
+            },
+          },
+        };
+      }
+      if (name === 'overseer_board_detail') {
+        if (args['caseId'] === 'case-mixed-1') {
+          return { structuredContent: { ok: true, data: c1Detail } };
+        }
+        if (args['runId'] === 'run-hist-1') {
+          return {
+            structuredContent: {
+              ok: true,
+              data: { ...historyRun, projectRoot: 'W:/dev/repos/agy-overseer-next', caseState: 'waiting', workspace: null },
+            },
+          };
+        }
+      }
+      throw new Error(`unexpected tool: ${name}`);
+    },
+  };
+
+  const doc = new MemDocument();
+  const win = new MemWindow(700);
+  const root = doc.createElement('main');
+  root.setAttribute('id', 'overseer-root');
+  const cleanup = await mountBoard({ app, root, doc, win });
+  try {
+    // 默认混合视图：活跃泳道有 case-mixed-1，历史泳道有 run-hist-1
+    findAll(
+      root,
+      (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-mixed-1',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 从活跃 Case 详情内点关联 Run，详情仍锚定在活跃 Case 卡片下方，并附返回按钮
+    findAll(
+      root,
+      (el) => el.getAttribute('data-action') === 'select-embedded-run' && el.getAttribute('data-run-id') === 'run-hist-1',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const lists = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list');
+    const activeChildren = lists[0]!.childNodes as MemElement[];
+    assert.equal(activeChildren[0]!.getAttribute('data-case-id'), 'case-mixed-1');
+    assert.equal(activeChildren[1]!.getAttribute('data-inline-for'), 'run:run-hist-1');
+    assert.equal(activeChildren[1]!.getAttribute('data-inline-anchor'), 'case:case-mixed-1');
+    assert.equal(
+      findAll(activeChildren[1]!, (el) => el.getAttribute('data-action') === 'back-to-case').length,
+      1,
+    );
+
+    // 直接点击历史泳道的 Run 卡片，则锚定到历史 Run 卡片自身下方（无返回协作锚点）
+    findAll(
+      lists[1]!,
+      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-hist-1',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const updatedLists = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list');
+    const histChildren = updatedLists[1]!.childNodes as MemElement[];
+    assert.equal(histChildren[0]!.getAttribute('data-run-id'), 'run-hist-1');
+    assert.equal(histChildren[1]!.getAttribute('data-inline-for'), 'run:run-hist-1');
+    assert.equal(histChildren[1]!.getAttribute('data-inline-anchor'), null);
   } finally {
     cleanup();
   }

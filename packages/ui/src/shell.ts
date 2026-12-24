@@ -174,6 +174,7 @@ export function createBoardShell(
   const runCardPool = new Map<string, UiElementLike>();
   const caseCardPool = new Map<string, UiElementLike>();
   let lastAnchorCaseId: string | null = null;
+  let anchoredRunFromCase: { readonly runId: string; readonly caseId: string } | null = null;
 
   function buildSelectedDetailNode(state: BoardState, nowMs: number): UiElementLike | null {
     if (!state.selected) return null;
@@ -208,7 +209,10 @@ export function createBoardShell(
         nowMs,
         {
           onSelectCase: callbacks.onSelectCase,
-          onSelectRun: callbacks.onSelectRun,
+          onSelectRun: (runId) => {
+            anchoredRunFromCase = { runId, caseId: caseObj.caseId };
+            callbacks.onSelectRun(runId);
+          },
           onStopCase: callbacks.onStopCase,
           onOpenSceneCase: callbacks.onOpenSceneCase,
         },
@@ -258,14 +262,17 @@ export function createBoardShell(
               selected,
               nowMs,
               {
-                onSelectRun: callbacks.onSelectRun,
+                onSelectRun: (runId) => {
+                  anchoredRunFromCase = null;
+                  callbacks.onSelectRun(runId);
+                },
                 onStopRun: callbacks.onStopRun,
                 onOpenScene: callbacks.onOpenSceneRun,
                 onLoadArtifact: callbacks.onLoadArtifact,
               },
             ),
           );
-          if (selected && inlineDetail && !inlineDetail.mounted) {
+          if (selected && inlineDetail && !inlineDetail.anchorCaseId && !inlineDetail.mounted) {
             const wrap = createEl(doc, 'div', {
               class: 'ov-inline-detail',
               'data-inline-for': `run:${item.run.runId}`,
@@ -286,7 +293,6 @@ export function createBoardShell(
             }),
           );
           const anchoredHere =
-            !inlineDetail?.hasDirectTarget &&
             state.selected?.kind === 'run' &&
             inlineDetail?.anchorCaseId === item.caseItem.caseId;
           if ((selected || anchoredHere) && inlineDetail && !inlineDetail.mounted) {
@@ -372,8 +378,16 @@ export function createBoardShell(
 
     if (state.selected?.kind === 'case') {
       lastAnchorCaseId = state.selected.id;
+      anchoredRunFromCase = null;
     } else if (!state.selected) {
       lastAnchorCaseId = null;
+      anchoredRunFromCase = null;
+    } else if (
+      state.selected.kind === 'run' &&
+      anchoredRunFromCase &&
+      anchoredRunFromCase.runId !== state.selected.id
+    ) {
+      anchoredRunFromCase = null;
     }
 
     // 列表双泳道 + 独立分页按钮
@@ -385,18 +399,27 @@ export function createBoardShell(
         (item) => item.kind === state.selected!.kind && item.id === state.selected!.id,
       );
     let anchorCaseId: string | null = null;
-    if (!state.isWideLayout && !hasDirectTarget && state.selected?.kind === 'run') {
+    if (!state.isWideLayout && state.selected?.kind === 'run') {
       const targetRunId = state.selected.id;
-      const runCaseId =
-        state.runDetails.get(targetRunId)?.caseId ??
-        state.runs.find((r) => r.runId === targetRunId)?.caseId ??
-        null;
-      const candidateCaseId = runCaseId ?? lastAnchorCaseId;
+      const explicitSourceCaseId =
+        anchoredRunFromCase?.runId === targetRunId ? anchoredRunFromCase.caseId : null;
       if (
-        candidateCaseId &&
-        allLaneItems.some((item) => item.kind === 'case' && item.id === candidateCaseId)
+        explicitSourceCaseId &&
+        allLaneItems.some((item) => item.kind === 'case' && item.id === explicitSourceCaseId)
       ) {
-        anchorCaseId = candidateCaseId;
+        anchorCaseId = explicitSourceCaseId;
+      } else if (!hasDirectTarget) {
+        const runCaseId =
+          state.runDetails.get(targetRunId)?.caseId ??
+          state.runs.find((r) => r.runId === targetRunId)?.caseId ??
+          null;
+        const candidateCaseId = runCaseId ?? lastAnchorCaseId;
+        if (
+          candidateCaseId &&
+          allLaneItems.some((item) => item.kind === 'case' && item.id === candidateCaseId)
+        ) {
+          anchorCaseId = candidateCaseId;
+        }
       }
     }
 

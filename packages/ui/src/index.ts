@@ -45,23 +45,14 @@ function readViewportWidth(
   doc: UiDocumentLike | undefined,
   root: UiElementLike | null | undefined,
   hostCtx?: HostContextLike,
-  preferRootWidth = false,
 ): number {
-  const candidates = preferRootWidth
-    ? [
-        root?.clientWidth,
-        win?.innerWidth,
-        doc?.documentElement?.clientWidth,
-        hostCtx?.containerDimensions?.width,
-        hostCtx?.containerDimensions?.maxWidth,
-      ]
-    : [
-        win?.innerWidth,
-        root?.clientWidth,
-        doc?.documentElement?.clientWidth,
-        hostCtx?.containerDimensions?.width,
-        hostCtx?.containerDimensions?.maxWidth,
-      ];
+  const candidates = [
+    root?.clientWidth,
+    win?.innerWidth,
+    doc?.documentElement?.clientWidth,
+    hostCtx?.containerDimensions?.width,
+    hostCtx?.containerDimensions?.maxWidth,
+  ];
   for (const w of candidates) {
     if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
       return w;
@@ -189,22 +180,19 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     }
   };
 
-  const syncLayoutWidth = (preferRootWidth = false): void => {
+  const syncLayoutWidth = (): void => {
     if (disposed) return;
     const nextWide =
-      readViewportWidth(win, doc, root, app.getHostContext?.(), preferRootWidth) >=
+      readViewportWidth(win, doc, root, app.getHostContext?.()) >=
       WIDE_LAYOUT_BREAKPOINT_PX;
     if (nextWide !== state.isWideLayout) {
       state.isWideLayout = nextWide;
       renderNow();
     }
   };
-  const onWindowResize = (): void => {
-    syncLayoutWidth(false);
-  };
 
   doc.addEventListener?.('visibilitychange', onVisibilityChange);
-  win?.addEventListener?.('resize', onWindowResize);
+  win?.addEventListener?.('resize', syncLayoutWidth);
 
   const ResizeObserverCtor =
     win?.ResizeObserver ??
@@ -214,7 +202,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
   let resizeObserver: UiResizeObserverLike | null = null;
   if (typeof ResizeObserverCtor === 'function') {
     resizeObserver = new ResizeObserverCtor(() => {
-      syncLayoutWidth(true);
+      syncLayoutWidth();
     });
     resizeObserver.observe(root);
   }
@@ -241,7 +229,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     cancelInterval(pollTimer as ReturnType<typeof setInterval>);
     cancelInterval(tickTimer as ReturnType<typeof setInterval>);
     doc.removeEventListener?.('visibilitychange', onVisibilityChange);
-    win?.removeEventListener?.('resize', onWindowResize);
+    win?.removeEventListener?.('resize', syncLayoutWidth);
     resizeObserver?.disconnect();
     resizeObserver = null;
     app.ontoolinput = undefined;
