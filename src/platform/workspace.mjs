@@ -23,7 +23,7 @@ const DEFAULT_GIT_PROBE_CACHE_TTL_MS = 5_000;
 const DEFAULT_GIT_PROBE_MAX_BYTES = 64 * 1024;
 
 /**
- * 按常规本地安装位与 PATH/PATHEXT 探测本机 git 可执行文件。
+ * 按 GIT_EXE -> PATH/PATHEXT -> 常见本地安装位与包管理器 -> where.exe 探测本机 git 可执行文件。
  */
 export function resolveGitExecutable({
   env = process.env,
@@ -53,6 +53,7 @@ export function resolveGitExecutable({
       extraCandidates.push(path.win32.join(scoopRoot, 'apps', 'git', 'current', 'cmd', 'git.exe'));
     }
   }
+  let probeStop = null;
   const found = discoverExecutableSync({
     names: ['git'],
     envVar: 'GIT_EXE',
@@ -61,8 +62,15 @@ export function resolveGitExecutable({
     fsImpl,
     spawnSyncFn,
     platform,
+    onTimeout: (info) => { probeStop = info; },
   });
   if (found) return found;
+  if (probeStop) {
+    const code = probeStop.aborted ? 'ABORTED' : 'ETIMEDOUT';
+    const err = new Error(`[workspace] 探测本机 git 可执行文件超时或中止（${code}），可通过环境变量 GIT_EXE 指定。`);
+    err.code = code;
+    throw err;
+  }
   throw new Error('[workspace] 未能定位本机 git 可执行文件，可通过环境变量 GIT_EXE 指定。');
 }
 

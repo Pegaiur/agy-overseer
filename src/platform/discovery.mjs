@@ -13,12 +13,14 @@ import {
   callBoundedFsOp,
   callWithBudgetAndSignal,
   classifyBudgetAbort,
+  classifyFsOpStop,
   isTimeoutError,
   runBoundedExecFileAsync,
   sanitizeProbeErrorCode,
 } from './probe-budget.mjs';
 
-const DEFAULT_WIN_PATHEXT = Object.freeze(['.exe', '.cmd', '.bat', '.com']);
+export const SUPPORTED_WIN_PATHEXT = Object.freeze(['.exe', '.cmd', '.bat', '.com']);
+const SUPPORTED_WIN_PATHEXT_SET = new Set(SUPPORTED_WIN_PATHEXT);
 const WHERE_FALLBACK_TIMEOUT_MS = 10_000;
 const DEFAULT_REALPATH_TIMEOUT_MS = 2_000;
 const CMD_SHIM_RE = /\.(cmd|bat)$/i;
@@ -43,15 +45,24 @@ export function isProtectedWindowsAppsPath(filePath, platform = process.platform
   return PROTECTED_MSIX_WINDOWS_APPS_RE.test(normalized) || MSIX_VOLUME_PACKAGE_RE.test(normalized);
 }
 
-function resolveRealPathSync(filePath, fsImpl) {
+function resolveRealPathSync(filePath, fsImpl, onTimeout = null) {
   if (typeof fsImpl?.realpathSync?.native !== 'function' && typeof fsImpl?.realpathSync !== 'function') {
-    return null;
+    return { realPath: null, timedOut: false, aborted: false };
   }
   try {
     const resolved = realpathSafe(filePath, { fsImpl });
-    return typeof resolved === 'string' && resolved.trim() ? resolved.trim() : null;
-  } catch {
-    return null;
+    return {
+      realPath: typeof resolved === 'string' && resolved.trim() ? resolved.trim() : null,
+      timedOut: false,
+      aborted: false,
+    };
+  } catch (err) {
+    const stop = classifyFsOpStop({ timedOut: false, aborted: false, error: err });
+    if (stop) {
+      onTimeout?.(stop);
+      return { realPath: null, timedOut: stop.timedOut, aborted: stop.aborted };
+    }
+    return { realPath: null, timedOut: false, aborted: false };
   }
 }
 
@@ -120,13 +131,13 @@ export async function resolveRealPathBoundedAsync(
       };
     }
     const res = await callWithBudgetAndSignal(attempts[i], { remainingMs, signal });
-    if (res.timedOut || res.aborted) {
-      const deadlineExpired = res.timedOut || Math.floor(effectiveDeadline - clock()) <= 0;
+    const opStop = classifyFsOpStop(res, { deadline: effectiveDeadline, clock, signal });
+    if (opStop) {
       return {
         realPath: null,
-        timedOut: deadlineExpired,
-        aborted: !deadlineExpired,
-        errorCode: deadlineExpired ? 'ETIMEDOUT' : 'ABORTED',
+        timedOut: opStop.timedOut,
+        aborted: opStop.aborted,
+        errorCode: opStop.timedOut ? 'ETIMEDOUT' : 'ABORTED',
       };
     }
     if (!res.error) {
@@ -240,25 +251,37 @@ function stripSurroundingQuotes(entry) {
 function parsePathDirs(env, platform) {
   const raw = readEnvValueCaseInsensitive(env, 'PATH');
   if (!raw) return [];
-  const sep = platform === 'win32' ? ';' : path.delimiter;
+  const sep = platform === 'win32' ? ';' : ':';
   return raw
     .split(sep)
     .map(stripSurroundingQuotes)
     .filter((entry) => entry.length > 0 && !entry.includes('\0'));
 }
 
+/**
+ * 判断候选路径在当前平台上是否具备启动层支持的可执行扩展名（Windows 仅支持 .exe/.cmd/.bat/.com；非 Windows 放行）。
+ */
+export function isSupportedWindowsExecutableExt(filePath, platform = process.platform) {
+  if (typeof filePath !== 'string') return false;
+  const trimmed = filePath.trim();
+  if (!trimmed) return false;
+  if (platform !== 'win32') return true;
+  return SUPPORTED_WIN_PATHEXT_SET.has(path.win32.extname(trimmed).toLowerCase());
+}
+
 function parsePathExts(env, platform) {
   if (platform !== 'win32') return [''];
   const raw = readEnvValueCaseInsensitive(env, 'PATHEXT');
-  if (!raw) return [...DEFAULT_WIN_PATHEXT];
+  if (!raw) return [...SUPPORTED_WIN_PATHEXT];
   const exts = [];
   for (const item of raw.split(';')) {
     const trimmed = item.trim().toLowerCase();
     if (!trimmed) continue;
     const ext = trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+    if (!SUPPORTED_WIN_PATHEXT_SET.has(ext)) continue;
     if (!exts.includes(ext)) exts.push(ext);
   }
-  return exts.length > 0 ? exts : [...DEFAULT_WIN_PATHEXT];
+  return exts.length > 0 ? exts : [...SUPPORTED_WIN_PATHEXT];
 }
 
 function hasExplicitPathSeparator(raw) {
@@ -272,7 +295,7 @@ function isCandidateStringValid(filePath, platform) {
 /**
  * 判断候选路径是否可运行（兼容 symlink、Junction、8.3 短名、Scoop/Winget shim 与 WindowsApps Store Alias；拦截受保护 MSIX 包路径）。
  */
-export function isRunnableCandidateSync(filePath, { fsImpl = fs, platform = process.platform } = {}) {
+export function isRunnableCandidateSync(filePath, { fsImpl = fs, platform = process.platform, onTimeout = null } = {}) {
   const target = isCandidateStringValid(filePath, platform);
   if (!target || isProtectedWindowsAppsPath(target, platform)) return false;
   let runnable = false;
@@ -291,6 +314,11 @@ export function isRunnableCandidateSync(filePath, { fsImpl = fs, platform = proc
     }
     runnable = true;
   } catch (err) {
+    const stop = classifyFsOpStop({ timedOut: false, aborted: false, error: err });
+    if (stop) {
+      onTimeout?.(stop);
+      return false;
+    }
     // 部分 Node/Windows 版本下 Microsoft\WindowsApps App Execution Alias 对 stat 报 EACCES/EINVAL，仅在该目录且 lstat 存在时放行
     if (
       platform === 'win32' &&
@@ -301,7 +329,9 @@ export function isRunnableCandidateSync(filePath, { fsImpl = fs, platform = proc
       try {
         const lst = fsImpl.lstatSync(target);
         runnable = Boolean(lst && !lst.isDirectory?.());
-      } catch {
+      } catch (lstErr) {
+        const lstStop = classifyFsOpStop({ timedOut: false, aborted: false, error: lstErr });
+        if (lstStop) onTimeout?.(lstStop);
         return false;
       }
     } else {
@@ -310,8 +340,11 @@ export function isRunnableCandidateSync(filePath, { fsImpl = fs, platform = proc
   }
   if (!runnable) return false;
   if (platform === 'win32') {
-    const realPath = resolveRealPathSync(target, fsImpl);
-    if (realPath && isProtectedWindowsAppsPath(realPath, platform)) {
+    const realRes = resolveRealPathSync(target, fsImpl, onTimeout);
+    if (realRes.timedOut || realRes.aborted) {
+      return false;
+    }
+    if (realRes.realPath && isProtectedWindowsAppsPath(realRes.realPath, platform)) {
       return false;
     }
   }
@@ -345,13 +378,13 @@ export async function isRunnableCandidateAsync(
   }
   const fsPromises = fsImpl?.promises ?? null;
   if (!fsPromises) {
-    return isRunnableCandidateSync(target, { fsImpl, platform });
+    return isRunnableCandidateSync(target, { fsImpl, platform, onTimeout });
   }
   const fsOpts = { deadline: effectiveDeadline, clock, signal };
   const handleStop = (res) => {
-    if (!res.timedOut && !res.aborted) return false;
-    const deadlineExpired = res.timedOut || (Number.isFinite(effectiveDeadline) && Math.floor(effectiveDeadline - clock()) <= 0);
-    onTimeout?.({ timedOut: deadlineExpired, aborted: !deadlineExpired });
+    const stop = classifyFsOpStop(res, fsOpts);
+    if (!stop) return false;
+    onTimeout?.(stop);
     return true;
   };
   let runnable = false;
@@ -417,7 +450,7 @@ export async function isRunnableCandidateAsync(
 }
 
 export function buildPathCandidates(names, { env = process.env, platform = process.platform } = {}) {
-  const pathJoin = platform === 'win32' ? path.win32.join : path.join;
+  const pathJoin = platform === 'win32' ? path.win32.join : path.posix.join;
   const dirs = parsePathDirs(env, platform);
   const exts = parsePathExts(env, platform);
   const nameList = Array.isArray(names) ? names : [names];
@@ -428,6 +461,7 @@ export function buildPathCandidates(names, { env = process.env, platform = proce
       const name = rawName.trim();
       const hasExt = platform === 'win32' && /\.[A-Za-z0-9]+$/.test(name);
       if (hasExt) {
+        if (!isSupportedWindowsExecutableExt(name, platform)) continue;
         out.push(pathJoin(dir, name));
       } else {
         for (const ext of exts) {
@@ -478,11 +512,21 @@ function dedupeCandidates(list, platform) {
   return out;
 }
 
-function runWhereFallbackSync(name, { env, fsImpl, spawnSyncFn, platform }) {
-  if (platform !== 'win32') return [];
+function runWhereFallbackSync(name, { env, fsImpl, spawnSyncFn, platform, onTimeout = null }) {
+  if (platform !== 'win32') return { hits: [], timedOut: false, aborted: false };
   const sysRoot = resolveWindowsSystemRoot(env);
   const whereExe = path.win32.join(sysRoot, 'System32', 'where.exe');
-  if (!isRunnableCandidateSync(whereExe, { fsImpl, platform })) return [];
+  let whereStop = null;
+  const whereRunnable = isRunnableCandidateSync(whereExe, {
+    fsImpl,
+    platform,
+    onTimeout: (info) => { whereStop = info; },
+  });
+  if (whereStop) {
+    onTimeout?.(whereStop);
+    return { hits: [], timedOut: Boolean(whereStop.timedOut), aborted: Boolean(whereStop.aborted) };
+  }
+  if (!whereRunnable) return { hits: [], timedOut: false, aborted: false };
   try {
     const res = spawnSyncFn(whereExe, [name], {
       cwd: sysRoot,
@@ -491,10 +535,28 @@ function runWhereFallbackSync(name, { env, fsImpl, spawnSyncFn, platform }) {
       windowsHide: true,
       timeout: WHERE_FALLBACK_TIMEOUT_MS,
     });
-    if (!res || res.error || res.status !== 0 || !res.stdout) return [];
-    return String(res.stdout).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  } catch {
-    return [];
+    if (!res) return { hits: [], timedOut: false, aborted: false };
+    if (res.error || res.signal === 'SIGTERM') {
+      const stop = classifyFsOpStop({ timedOut: false, aborted: false, error: res.error || { signal: res.signal } });
+      if (stop) {
+        onTimeout?.(stop);
+        return { hits: [], timedOut: stop.timedOut, aborted: stop.aborted };
+      }
+      return { hits: [], timedOut: false, aborted: false };
+    }
+    if (res.status !== 0 || !res.stdout) return { hits: [], timedOut: false, aborted: false };
+    return {
+      hits: String(res.stdout).split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+      timedOut: false,
+      aborted: false,
+    };
+  } catch (err) {
+    const stop = classifyFsOpStop({ timedOut: false, aborted: false, error: err });
+    if (stop) {
+      onTimeout?.(stop);
+      return { hits: [], timedOut: stop.timedOut, aborted: stop.aborted };
+    }
+    return { hits: [], timedOut: false, aborted: false };
   }
 }
 
@@ -589,7 +651,7 @@ async function runWhereFallbackAsync(
 }
 
 /**
- * 同步统一探测可执行文件：显式环境变量 -> 常见安装位（含 Scoop/Winget/WindowsApps） -> PATH/PATHEXT -> where.exe 兜底。
+ * 同步统一探测可执行文件：显式路径/环境变量 -> PATH/PATHEXT -> 常见安装位 -> 包管理器兜底（Scoop/Winget/WindowsApps） -> where.exe 兜底。
  */
 export function discoverExecutableSync({
   names,
@@ -600,44 +662,59 @@ export function discoverExecutableSync({
   fsImpl = fs,
   spawnSyncFn = defaultSpawnSync,
   platform = process.platform,
+  onTimeout = null,
 } = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   const nameList = Array.isArray(names) ? names : [names];
+  let stopInfo = null;
+  const markStop = (info) => {
+    if (!stopInfo) {
+      stopInfo = info?.aborted ? { timedOut: false, aborted: true } : { timedOut: true, aborted: false };
+      onTimeout?.(stopInfo);
+    }
+  };
+  const checkOpts = { fsImpl, platform, onTimeout: markStop };
 
   const explicit =
     (typeof explicitPath === 'string' && explicitPath.trim()) ||
     (envVar ? readEnvValueCaseInsensitive(safeEnv, envVar) : '');
   if (explicit) {
     if (hasExplicitPathSeparator(explicit)) {
-      if (isRunnableCandidateSync(explicit, { fsImpl, platform })) return explicit;
+      if (isRunnableCandidateSync(explicit, checkOpts)) return explicit;
+      if (stopInfo) return null;
     } else {
       for (const hit of buildPathCandidates([explicit], { env: safeEnv, platform })) {
-        if (isRunnableCandidateSync(hit, { fsImpl, platform })) return hit;
+        if (isRunnableCandidateSync(hit, checkOpts)) return hit;
+        if (stopInfo) return null;
       }
     }
   }
 
   const ordered = dedupeCandidates([
+    ...buildPathCandidates(nameList, { env: safeEnv, platform }),
     ...extraCandidates,
     ...buildPackageManagerCandidates(nameList, { env: safeEnv, platform }),
-    ...buildPathCandidates(nameList, { env: safeEnv, platform }),
   ], platform);
   for (const cand of ordered) {
-    if (isRunnableCandidateSync(cand, { fsImpl, platform })) return cand;
+    if (isRunnableCandidateSync(cand, checkOpts)) return cand;
+    if (stopInfo) return null;
   }
 
   for (const name of nameList) {
     if (!name) continue;
-    const hits = runWhereFallbackSync(name, { env: safeEnv, fsImpl, spawnSyncFn, platform });
-    for (const hit of hits) {
-      if (isRunnableCandidateSync(hit, { fsImpl, platform })) return hit;
+    const whereRes = runWhereFallbackSync(name, { env: safeEnv, fsImpl, spawnSyncFn, platform, onTimeout: markStop });
+    if (stopInfo || whereRes.timedOut || whereRes.aborted) return null;
+    for (const hit of whereRes.hits) {
+      if (!isSupportedWindowsExecutableExt(hit, platform)) continue;
+      if (isRunnableCandidateSync(hit, checkOpts)) return hit;
+      if (stopInfo) return null;
     }
   }
   return null;
 }
 
 /**
- * 异步统一探测可执行文件：显式环境变量 -> 常见安装位（含 Scoop/Winget/WindowsApps） -> PATH/PATHEXT -> where.exe 兜底。
+ * 异步统一探测可执行文件：显式路径/环境变量 -> PATH/PATHEXT -> 常见安装位 -> 包管理器兜底（Scoop/Winget/WindowsApps） -> where.exe 兜底。
  */
 export async function discoverExecutableAsync({
   names,
@@ -696,9 +773,9 @@ export async function discoverExecutableAsync({
   }
 
   const ordered = dedupeCandidates([
+    ...buildPathCandidates(nameList, { env: safeEnv, platform }),
     ...extraCandidates,
     ...buildPackageManagerCandidates(nameList, { env: safeEnv, platform }),
-    ...buildPathCandidates(nameList, { env: safeEnv, platform }),
   ], platform);
   for (const cand of ordered) {
     if (checkAborted()) return null;
@@ -725,6 +802,7 @@ export async function discoverExecutableAsync({
     }
     for (const hit of whereRes.hits) {
       if (checkAborted()) return null;
+      if (!isSupportedWindowsExecutableExt(hit, platform)) continue;
       if (await isRunnableCandidateAsync(hit, checkOpts)) return hit;
       if (checkAborted()) return null;
     }

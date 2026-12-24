@@ -32,8 +32,28 @@ function wrapAgyDriver({ agyAcp = null, worktrees = null, resolveExe = resolveAg
     id: 'agy-acp',
     capabilities: caps,
     async probe() {
-      const exe = await Promise.resolve().then(() => resolveExe({ throwOnMissing: false }));
+      let timedOut = false;
+      let aborted = false;
+      const exe = await Promise.resolve().then(() =>
+        resolveExe({
+          throwOnMissing: false,
+          onTimeout: (info) => {
+            if (info?.aborted) aborted = true;
+            else timedOut = true;
+          },
+        }),
+      );
       if (!exe) {
+        if (timedOut || aborted) {
+          return {
+            id: 'agy-acp',
+            available: false,
+            exe: null,
+            reason: timedOut ? 'ETIMEDOUT' : 'ABORTED',
+            warnings: ['agy_probe_failed'],
+            capabilities: caps,
+          };
+        }
         return {
           id: 'agy-acp',
           available: false,

@@ -14,17 +14,16 @@ import { withTempDir } from '../../support/env.mjs';
 
 test('src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefaultCurrentDirectoryInExePath 与选项解析', async (t) => {
   const tmpDir = withTempDir(t, 'ovsr-b0-agy-');
-  const prevAgyExe = process.env.AGY_EXE;
-  const prevLocalAppData = process.env.LOCALAPPDATA;
-  const prevSystemRoot = process.env.SystemRoot;
+  const savedEnv = new Map();
+  for (const key of ['AGY_EXE', 'LOCALAPPDATA', 'SystemRoot', 'PATH', 'PATHEXT', 'USERPROFILE', 'SCOOP']) {
+    savedEnv.set(key, process.env[key]);
+  }
   t.after(() => {
     clearAgyExeCache();
-    if (prevAgyExe === undefined) delete process.env.AGY_EXE;
-    else process.env.AGY_EXE = prevAgyExe;
-    if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-    else process.env.LOCALAPPDATA = prevLocalAppData;
-    if (prevSystemRoot === undefined) delete process.env.SystemRoot;
-    else process.env.SystemRoot = prevSystemRoot;
+    for (const [key, val] of savedEnv.entries()) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
   });
 
   const exeA = path.join(tmpDir, 'agy-a.exe');
@@ -64,24 +63,54 @@ test('src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefa
     null,
   );
 
-  // LOCALAPPDATA 候选命中
+  // LOCALAPPDATA 候选命中（空 PATH 回落）
   assert.equal(
     resolveAgyExeSync({
-      env: { LOCALAPPDATA: path.join(tmpDir, 'localappdata') },
+      env: { LOCALAPPDATA: path.join(tmpDir, 'localappdata'), PATH: '' },
       platform: 'win32',
     }),
     localInstall,
   );
 
-  // where.exe 回落且携带 NoDefaultCurrentDirectoryInExePath: '1'
+  // PATH 优先于 LOCALAPPDATA 且跳过 agy.js（同步 + 异步 + where.exe）
+  const pathBinDir = path.join(tmpDir, 'path-bin');
+  const pathAgyJs = path.join(pathBinDir, 'agy.js');
+  const pathAgyCmd = path.join(pathBinDir, 'agy.cmd');
+  const jsOnlyDir = path.join(tmpDir, 'path-js-only');
+  const jsOnlyAgy = path.join(jsOnlyDir, 'agy.js');
+  fs.mkdirSync(pathBinDir, { recursive: true });
+  fs.mkdirSync(jsOnlyDir, { recursive: true });
+  fs.writeFileSync(pathAgyJs, 'console.log("bad");\n', 'utf8');
+  fs.writeFileSync(pathAgyCmd, '@echo off\r\n', 'utf8');
+  fs.writeFileSync(jsOnlyAgy, 'console.log("bad");\n', 'utf8');
+
+  const envPathPriority = {
+    PATH: pathBinDir,
+    PATHEXT: '.JS;.CMD;.EXE',
+    LOCALAPPDATA: path.join(tmpDir, 'localappdata'),
+    SystemRoot: emptySysRoot,
+  };
+  assert.equal(resolveAgyExeSync({ env: envPathPriority, platform: 'win32' }), pathAgyCmd);
+  assert.equal(await resolveAgyExe({ env: envPathPriority, platform: 'win32', useCache: false }), pathAgyCmd);
+
+  const envJsOnlyFallback = {
+    PATH: jsOnlyDir,
+    PATHEXT: '.JS;.VBS;.EXE',
+    LOCALAPPDATA: path.join(tmpDir, 'localappdata'),
+    SystemRoot: emptySysRoot,
+  };
+  assert.equal(resolveAgyExeSync({ env: envJsOnlyFallback, platform: 'win32' }), localInstall);
+  assert.equal(await resolveAgyExe({ env: envJsOnlyFallback, platform: 'win32', useCache: false }), localInstall);
+
+  // where.exe 回落且携带 NoDefaultCurrentDirectoryInExePath: '1'，同时跳过 agy.js
   let capturedEnv = null;
   const foundByWhere = resolveAgyExeSync({
-    env: { LOCALAPPDATA: '', SystemRoot: tmpDir },
+    env: { LOCALAPPDATA: '', PATH: '', SystemRoot: tmpDir },
     platform: 'win32',
     spawnSyncFn: (_exe, args, opts) => {
       capturedEnv = opts.env;
       assert.deepEqual(args, ['agy']);
-      return { status: 0, stdout: `${exeB}\r\n` };
+      return { status: 0, stdout: `${pathAgyJs}\r\n${exeB}\r\n` };
     },
   });
   assert.equal(foundByWhere, exeB);
@@ -102,10 +131,14 @@ test('src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefa
     exeA,
   );
 
-  // 异步默认宿主并发单飞：spy 验证并发调用仅触发单次底层探测
+  // 异步默认宿主并发单飞：隔离宿主机 PATH/PATHEXT/USERPROFILE/SCOOP，spy 验证并发调用仅触发单次底层探测
   clearAgyExeCache();
   process.env.AGY_EXE = exeA;
   process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.USERPROFILE = '';
+  process.env.SCOOP = '';
+  process.env.PATH = '';
+  process.env.PATHEXT = '.EXE;.CMD;.BAT;.COM';
   process.env.SystemRoot = emptySysRoot;
   const origPromiseStat = fs.promises.stat;
   let exeAStatCalls = 0;
@@ -132,9 +165,6 @@ test('src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefa
   assert.equal(r3, localInstall);
 
   // 并发执行默认宿主 throwOnMissing: false/true，验证单飞共享且互不污染
-  const prevPath = process.env.PATH;
-  const prevUserProfile = process.env.USERPROFILE;
-  const prevScoop = process.env.SCOOP;
   clearAgyExeCache();
   delete process.env.AGY_EXE;
   process.env.LOCALAPPDATA = '';
@@ -163,12 +193,6 @@ test('src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefa
     assert.equal(whereStatCalls, 1);
   } finally {
     missSpy.mock.restore();
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
-    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = prevUserProfile;
-    if (prevScoop === undefined) delete process.env.SCOOP;
-    else process.env.SCOOP = prevScoop;
   }
 
   // findConfigOption（单键、空/非法键跳过与数组键）与 flattenOptionChoices
@@ -183,4 +207,99 @@ test('src/platform/agy-exe.mjs 统一同步/异步定位、单飞缓存、NoDefa
   assert.equal(findConfigOption(configOptions, ['reasoning', 'thought_level'])?.currentValue, 'high');
   assert.equal(findConfigOption(configOptions, 'missing'), null);
   assert.deepEqual(flattenOptionChoices(configOptions[1]), [{ value: 'm1' }, { value: 'm2' }]);
+
+  // PATH 的 stat 抛 ETIMEDOUT 且 LOCALAPPDATA 有效时：严禁降级旧副本，诚实上报 ETIMEDOUT（非单飞 + 并发单飞 + AbortSignal）
+  const slowPathDir = path.win32.join(tmpDir, 'slow-agy-path');
+  const slowPathLower = path.win32.normalize(slowPathDir).toLowerCase();
+  const localInstallLower = path.win32.normalize(localInstall).toLowerCase();
+  const slowAgyFs = {
+    promises: {
+      stat: async (p) => {
+        const lower = path.win32.normalize(String(p)).toLowerCase();
+        if (lower.startsWith(slowPathLower)) {
+          throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        }
+        if (lower === localInstallLower) return { isFile: () => true, isDirectory: () => false };
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      lstat: async (p) => slowAgyFs.promises.stat(p),
+      realpath: async (p) => p,
+    },
+  };
+  const slowEnv = {
+    PATH: slowPathDir,
+    PATHEXT: '.EXE;.CMD;.BAT;.COM',
+    LOCALAPPDATA: path.join(tmpDir, 'localappdata'),
+    USERPROFILE: '',
+    SCOOP: '',
+    SystemRoot: emptySysRoot,
+  };
+  let nonCacheStop = null;
+  assert.equal(
+    await resolveAgyExe({
+      env: slowEnv,
+      fsImpl: slowAgyFs,
+      platform: 'win32',
+      useCache: false,
+      throwOnMissing: false,
+      onTimeout: (info) => { nonCacheStop = info; },
+    }),
+    null,
+  );
+  assert.deepEqual(nonCacheStop, { timedOut: true, aborted: false });
+  await assert.rejects(
+    () => resolveAgyExe({ env: slowEnv, fsImpl: slowAgyFs, platform: 'win32', useCache: false, throwOnMissing: true }),
+    (err) => err?.code === 'ETIMEDOUT' && /agy/.test(err.message),
+  );
+
+  // AbortSignal 预中止透传 ABORTED
+  const preAc = new AbortController();
+  preAc.abort();
+  let abortStop = null;
+  await assert.rejects(
+    () => resolveAgyExe({
+      env: slowEnv,
+      fsImpl: slowAgyFs,
+      platform: 'win32',
+      useCache: false,
+      throwOnMissing: true,
+      signal: preAc.signal,
+      onTimeout: (info) => { abortStop = info; },
+    }),
+    (err) => err?.code === 'ABORTED' && /agy/.test(err.message),
+  );
+  assert.deepEqual(abortStop, { timedOut: false, aborted: true });
+
+  // 默认宿主并发单飞共享 { exe, stopInfo }：所有并发调用方均收到 ETIMEDOUT
+  clearAgyExeCache();
+  delete process.env.AGY_EXE;
+  process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.USERPROFILE = '';
+  process.env.SCOOP = '';
+  process.env.PATH = slowPathDir;
+  process.env.PATHEXT = '.EXE;.CMD;.BAT;.COM';
+  process.env.SystemRoot = emptySysRoot;
+  let sharedStop1 = null;
+  let sharedStop2 = null;
+  const timeoutSpy = t.mock.method(fs.promises, 'stat', async (p, ...rest) => {
+    if (path.win32.normalize(String(p)).toLowerCase().startsWith(slowPathLower)) {
+      await new Promise((resolve) => setImmediate(resolve));
+      throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    }
+    return origPromiseStat.call(fs.promises, p, ...rest);
+  });
+  try {
+    const [resNull, resThrow] = await Promise.allSettled([
+      resolveAgyExe({ throwOnMissing: false, onTimeout: (info) => { sharedStop1 = info; } }),
+      resolveAgyExe({ throwOnMissing: true, onTimeout: (info) => { sharedStop2 = info; } }),
+    ]);
+    assert.equal(resNull.status, 'fulfilled');
+    assert.equal(resNull.value, null);
+    assert.equal(resThrow.status, 'rejected');
+    assert.equal(resThrow.reason?.code, 'ETIMEDOUT');
+    assert.deepEqual(sharedStop1, { timedOut: true, aborted: false });
+    assert.deepEqual(sharedStop2, { timedOut: true, aborted: false });
+  } finally {
+    timeoutSpy.mock.restore();
+  }
 });

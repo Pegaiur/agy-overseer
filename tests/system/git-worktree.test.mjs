@@ -11,6 +11,7 @@ import { prepareCaseContext, prepareSourceContext } from '../../src/adapters/sou
 import { createWorktreeManager, resolveGitExe } from '../../src/adapters/worktrees.mjs';
 import { runDoctor } from '../../src/ctl/doctor.mjs';
 import { readHealth } from '../../src/ctl/sidecar-client.mjs';
+import { resolveSpawnSpec } from '../../src/platform/discovery.mjs';
 import { IPC_FEATURES, IPC_MAJOR, OVERSEER_VERSION, parseInput } from '../../src/shared/contract.mjs';
 import { computeCheckoutKey, computeRepoKey } from '../../src/shared/workspace.mjs';
 import {
@@ -44,7 +45,13 @@ function requireGitExe(t) {
 }
 
 function runGit(gitExe, cwd, args) {
-  return execFileSync(gitExe, args, { cwd, encoding: 'utf8', windowsHide: true });
+  const spec = resolveSpawnSpec(gitExe, args);
+  return execFileSync(spec.exe, spec.args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    windowsVerbatimArguments: spec.windowsVerbatimArguments,
+  });
 }
 
 function initRichRepo(repoDir, gitExe) {

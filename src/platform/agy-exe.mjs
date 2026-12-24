@@ -28,8 +28,17 @@ function buildAgyExtraCandidates(env, platform) {
   ];
 }
 
-function locateAgyExeAsync({ env, fsImpl, spawnSyncFn, execFileFn, platform }) {
-  return discoverExecutableAsync({
+async function locateAgyExeAsync({
+  env,
+  fsImpl,
+  spawnSyncFn,
+  execFileFn,
+  platform,
+  totalTimeoutMs = null,
+  signal = null,
+}) {
+  let stopInfo = null;
+  const exe = await discoverExecutableAsync({
     names: ['agy'],
     envVar: 'AGY_EXE',
     extraCandidates: buildAgyExtraCandidates(env, platform),
@@ -38,7 +47,15 @@ function locateAgyExeAsync({ env, fsImpl, spawnSyncFn, execFileFn, platform }) {
     spawnSyncFn,
     execFileFn,
     platform,
+    totalTimeoutMs,
+    signal,
+    onTimeout: (info) => {
+      if (!stopInfo) {
+        stopInfo = info?.aborted ? { timedOut: false, aborted: true } : { timedOut: true, aborted: false };
+      }
+    },
   });
+  return { exe: exe || null, stopInfo };
 }
 
 /**
@@ -49,6 +66,7 @@ export function resolveAgyExeSync({
   fsImpl = fs,
   spawnSyncFn = defaultSpawnSync,
   platform = process.platform,
+  onTimeout = null,
 } = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   return discoverExecutableSync({
@@ -59,11 +77,12 @@ export function resolveAgyExeSync({
     fsImpl,
     spawnSyncFn,
     platform,
+    onTimeout,
   });
 }
 
 /**
- * 异步定位本机 agy 可执行文件路径（默认宿主环境启用并发单飞缓存，未找到按 throwOnMissing 决定抛错或返回 null）。
+ * 异步定位本机 agy 可执行文件路径（默认宿主环境启用并发单飞缓存，透传超时/中止信号，未找到按 throwOnMissing 决定抛错或返回 null）。
  */
 export function resolveAgyExe({
   env = process.env,
@@ -73,6 +92,9 @@ export function resolveAgyExe({
   platform = process.platform,
   useCache = true,
   throwOnMissing = true,
+  totalTimeoutMs = null,
+  signal = null,
+  onTimeout = null,
 } = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   const canUseSharedCache =
@@ -81,10 +103,22 @@ export function resolveAgyExe({
     fsImpl === fs &&
     spawnSyncFn === defaultSpawnSync &&
     execFileFn === defaultExecFile &&
-    platform === process.platform;
+    platform === process.platform &&
+    totalTimeoutMs === null &&
+    signal === null;
 
-  const finalize = (exe) => {
+  const finalize = ({ exe, stopInfo }) => {
     if (exe) return exe;
+    if (stopInfo) {
+      onTimeout?.(stopInfo);
+      if (throwOnMissing) {
+        const code = stopInfo.aborted ? 'ABORTED' : 'ETIMEDOUT';
+        const err = new Error(`[agy-acp] 探测本机 agy 可执行文件超时或中止（${code}），可通过环境变量 AGY_EXE 指定路径。`);
+        err.code = code;
+        throw err;
+      }
+      return null;
+    }
     if (throwOnMissing) {
       throw new Error(AGY_NOT_FOUND_MESSAGE);
     }
@@ -92,45 +126,79 @@ export function resolveAgyExe({
   };
 
   if (!canUseSharedCache) {
-    return locateAgyExeAsync({ env: safeEnv, fsImpl, spawnSyncFn, execFileFn, platform }).then(finalize);
+    return locateAgyExeAsync({
+      env: safeEnv,
+      fsImpl,
+      spawnSyncFn,
+      execFileFn,
+      platform,
+      totalTimeoutMs,
+      signal,
+    }).then(finalize);
   }
 
   if (!agyLookupPromise) {
     const lookup = (async () => {
       const envExe = readEnvValueCaseInsensitive(safeEnv, 'AGY_EXE');
       if (envExe) {
-        if (await isRunnableCandidateAsync(envExe, { fsImpl, platform })) {
+        let envStop = null;
+        if (await isRunnableCandidateAsync(envExe, {
+          fsImpl,
+          platform,
+          onTimeout: (info) => {
+            if (!envStop) {
+              envStop = info?.aborted ? { timedOut: false, aborted: true } : { timedOut: true, aborted: false };
+            }
+          },
+        })) {
           cachedAgyExe = envExe;
-          return envExe;
+          return { exe: envExe, stopInfo: null };
+        }
+        if (envStop) {
+          return { exe: null, stopInfo: envStop };
         }
         // 裸命令名（如 agy.cmd）走完整发现链，不得回退到过期默认缓存
-        const resolvedEnvExe = await locateAgyExeAsync({
+        const resolved = await locateAgyExeAsync({
           env: safeEnv,
           fsImpl,
           spawnSyncFn,
           execFileFn,
           platform,
         });
-        if (resolvedEnvExe) {
-          cachedAgyExe = resolvedEnvExe;
+        if (resolved.exe) {
+          cachedAgyExe = resolved.exe;
         }
-        return resolvedEnvExe;
+        return resolved;
       }
-      if (cachedAgyExe && (await isRunnableCandidateAsync(cachedAgyExe, { fsImpl, platform }))) {
-        return cachedAgyExe;
+      if (cachedAgyExe) {
+        let cacheStop = null;
+        if (await isRunnableCandidateAsync(cachedAgyExe, {
+          fsImpl,
+          platform,
+          onTimeout: (info) => {
+            if (!cacheStop) {
+              cacheStop = info?.aborted ? { timedOut: false, aborted: true } : { timedOut: true, aborted: false };
+            }
+          },
+        })) {
+          return { exe: cachedAgyExe, stopInfo: null };
+        }
+        if (cacheStop) {
+          return { exe: null, stopInfo: cacheStop };
+        }
       }
       cachedAgyExe = null;
-      const exe = await locateAgyExeAsync({
+      const located = await locateAgyExeAsync({
         env: safeEnv,
         fsImpl,
         spawnSyncFn,
         execFileFn,
         platform,
       });
-      if (exe) {
-        cachedAgyExe = exe;
+      if (located.exe) {
+        cachedAgyExe = located.exe;
       }
-      return exe;
+      return located;
     })();
     agyLookupPromise = lookup;
     lookup.then(

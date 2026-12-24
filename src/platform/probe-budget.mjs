@@ -110,6 +110,25 @@ export function callBoundedFsOp(fn, { deadline = null, clock = () => Date.now(),
   return callWithBudgetAndSignal(fn, { remainingMs, signal });
 }
 
+/**
+ * 统一判定有界 FS 异步操作结果是否因预算到期、底层 ETIMEDOUT 或 AbortSignal/ABORT_ERR 中止。
+ */
+export function classifyFsOpStop(res, { deadline = null, clock = () => Date.now(), signal = null } = {}) {
+  if (res?.timedOut || res?.aborted) {
+    const deadlineExpired = Boolean(res.timedOut) || (Number.isFinite(deadline) && Math.floor(deadline - clock()) <= 0);
+    return { timedOut: deadlineExpired, aborted: !deadlineExpired };
+  }
+  if (res?.error && isTimeoutError(res.error)) {
+    return { timedOut: true, aborted: false };
+  }
+  const budgetStop = classifyBudgetAbort(deadline, clock, signal);
+  if (budgetStop) return budgetStop;
+  if (res?.error?.code === 'ABORT_ERR') {
+    return { timedOut: false, aborted: true };
+  }
+  return null;
+}
+
 function toUtf8String(value) {
   return Buffer.isBuffer(value) ? value.toString('utf8') : String(value ?? '');
 }

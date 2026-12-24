@@ -11,6 +11,7 @@ import {
 } from '../../../src/adapters/driver-registry.mjs';
 import { createHermesAcp } from '../../../src/adapters/hermes-acp.mjs';
 import { prepareCaseContext } from '../../../src/adapters/source-context.mjs';
+import { resolveAgyExe } from '../../../src/platform/agy-exe.mjs';
 import { withTempDir } from '../../support/env.mjs';
 import { createFakeDriver } from '../../support/fakes/driver.mjs';
 import { createAcpRecorder, createFakeAcpProcess } from '../../support/fakes/acp-proc.mjs';
@@ -336,4 +337,88 @@ test('3. driver-registry：codex-gpt 正确区分 probe_timeout、indeterminate�
     assert.equal(eff.reason, tc.expectedReason, tc.name);
     assert.deepEqual(eff.warnings, tc.expectedWarnings, tc.name);
   }
+});
+
+test('4. driver-registry：agy-acp 正确区分 PATH 超时/中止（agy_probe_failed）与确定未安装（agy_not_installed）', async () => {
+  const localAppData = 'C:\\Users\\demo\\AppData\\Local';
+  const defaultAgyExe = path.win32.join(localAppData, 'agy', 'bin', 'agy.exe');
+  const slowPathDir = 'C:\\SlowAgyPath';
+  const slowPathLower = slowPathDir.toLowerCase();
+  const defaultLower = defaultAgyExe.toLowerCase();
+  const fakeTimeoutFs = {
+    promises: {
+      stat: async (p) => {
+        const lower = path.win32.normalize(String(p)).toLowerCase();
+        if (lower.startsWith(slowPathLower)) {
+          throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        }
+        if (lower === defaultLower) return { isFile: () => true, isDirectory: () => false };
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      lstat: async (p) => fakeTimeoutFs.promises.stat(p),
+      realpath: async (p) => p,
+    },
+  };
+  const timeoutEnv = {
+    PATH: slowPathDir,
+    PATHEXT: '.EXE;.CMD;.BAT;.COM',
+    LOCALAPPDATA: localAppData,
+    USERPROFILE: '',
+    SCOOP: '',
+    SYSTEMROOT: 'C:\\EmptySysRoot',
+  };
+
+  // 真实 resolveAgyExe 遇 PATH stat 抛 ETIMEDOUT（即使默认安装位有效）-> 返回 ETIMEDOUT / agy_probe_failed
+  const timeoutReg = createDriverRegistry({
+    defaultsOptions: {
+      resolveAgy: (opts) => resolveAgyExe({
+        ...opts,
+        env: timeoutEnv,
+        fsImpl: fakeTimeoutFs,
+        platform: 'win32',
+        useCache: false,
+      }),
+    },
+  });
+  const directTimeoutProbe = await timeoutReg.get('agy-acp').probe();
+  assert.equal(directTimeoutProbe.available, false);
+  assert.equal(directTimeoutProbe.exe, null);
+  assert.equal(directTimeoutProbe.reason, 'ETIMEDOUT');
+  assert.deepEqual(directTimeoutProbe.warnings, ['agy_probe_failed']);
+
+  const regTimeoutProbe = await timeoutReg.probe('agy-acp');
+  assert.equal(regTimeoutProbe.reason, 'ETIMEDOUT');
+  assert.deepEqual(regTimeoutProbe.warnings, ['agy_probe_failed']);
+
+  // 中止（AbortSignal）-> 返回 ABORTED / agy_probe_failed
+  const ac = new AbortController();
+  ac.abort();
+  const abortReg = createDriverRegistry({
+    defaultsOptions: {
+      resolveAgy: (opts) => resolveAgyExe({
+        ...opts,
+        env: timeoutEnv,
+        fsImpl: fakeTimeoutFs,
+        platform: 'win32',
+        useCache: false,
+        signal: ac.signal,
+      }),
+    },
+  });
+  const abortProbe = await abortReg.probe('agy-acp');
+  assert.equal(abortProbe.available, false);
+  assert.equal(abortProbe.reason, 'ABORTED');
+  assert.deepEqual(abortProbe.warnings, ['agy_probe_failed']);
+
+  // 兼容外部不触发 onTimeout 的 mock resolveAgy（确定未安装）-> executable_not_found / agy_not_installed
+  const missingReg = createDriverRegistry({
+    defaultsOptions: {
+      resolveAgy: async () => null,
+    },
+  });
+  const missingProbe = await missingReg.probe('agy-acp');
+  assert.equal(missingProbe.available, false);
+  assert.equal(missingProbe.exe, null);
+  assert.equal(missingProbe.reason, 'executable_not_found');
+  assert.deepEqual(missingProbe.warnings, ['agy_not_installed']);
 });

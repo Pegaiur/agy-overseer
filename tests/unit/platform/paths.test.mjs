@@ -65,13 +65,88 @@ test('resolveGitExe 统一按 discovery.mjs 探测（允许 .cmd shim/symlink，
       typeof fs.realpathSync.native === 'function' ? { native: (p) => fs.realpathSync.native(p) } : {},
     ),
   };
+  const whereJs = path.join(tmpDir, 'git.js');
+  const whereVbs = path.join(tmpDir, 'git.vbs');
+  const whereNoExt = path.join(tmpDir, 'git');
+  fs.writeFileSync(whereJs, 'console.log("bad");\n', 'utf8');
+  fs.writeFileSync(whereVbs, 'WScript.Quit\r\n', 'utf8');
+  fs.writeFileSync(whereNoExt, '#!/bin/sh\n', 'utf8');
+
   const whereHit = resolveGitExe({
     env: emptyDirsEnv,
     fsImpl: whereFakeFs,
+    platform: 'win32',
     spawnSyncFn: () => ({
       status: 0,
-      stdout: ['\\\\evil\\share\\git.exe', dirAsExe, symExe, validExe].join('\r\n'),
+      stdout: ['\\\\evil\\share\\git.exe', dirAsExe, symExe, whereJs, whereVbs, whereNoExt, validExe].join('\r\n'),
     }),
   });
   assert.equal(whereHit.toLowerCase(), validExe.toLowerCase());
+
+  // PATH 优先于 PROGRAMFILES 默认安装位、跳过 git.js，以及空 PATH 回落默认安装位
+  const pfDir = path.join(tmpDir, 'prog-files');
+  const pfGitExe = path.join(pfDir, 'Git', 'cmd', 'git.exe');
+  const pathBinDir = path.join(tmpDir, 'custom-git-bin');
+  const pathGitJs = path.join(pathBinDir, 'git.js');
+  const pathGitCmd = path.join(pathBinDir, 'git.cmd');
+  const jsOnlyDir = path.join(tmpDir, 'js-only-git');
+  const jsOnlyGit = path.join(jsOnlyDir, 'git.js');
+  for (const file of [pfGitExe, pathGitJs, pathGitCmd, jsOnlyGit]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'stub', 'utf8');
+  }
+
+  assert.equal(
+    resolveGitExe({
+      env: { ...emptyDirsEnv, PROGRAMFILES: pfDir, PATH: pathBinDir, PATHEXT: '.JS;.CMD;.EXE' },
+      platform: 'win32',
+      spawnSyncFn: noWhereSpawn,
+    }).toLowerCase(),
+    pathGitCmd.toLowerCase(),
+  );
+  assert.equal(
+    resolveGitExe({
+      env: { ...emptyDirsEnv, PROGRAMFILES: pfDir, PATH: jsOnlyDir, PATHEXT: '.JS;.VBS;.EXE' },
+      platform: 'win32',
+      spawnSyncFn: noWhereSpawn,
+    }).toLowerCase(),
+    pfGitExe.toLowerCase(),
+  );
+  assert.equal(
+    resolveGitExe({
+      env: { ...emptyDirsEnv, PROGRAMFILES: pfDir, PATH: '' },
+      platform: 'win32',
+      spawnSyncFn: noWhereSpawn,
+    }).toLowerCase(),
+    pfGitExe.toLowerCase(),
+  );
+
+  // 同步 PATH 底层 statSync 返回 ETIMEDOUT 时严禁静默降级至 PROGRAMFILES 默认安装位
+  const slowPathDir = 'C:\\SlowNetGitPath';
+  const slowPathLower = slowPathDir.toLowerCase();
+  const pfGitLower = path.win32.normalize(pfGitExe).toLowerCase();
+  const slowGitFs = {
+    statSync(p) {
+      const norm = path.win32.normalize(String(p)).toLowerCase();
+      if (norm.startsWith(slowPathLower)) {
+        throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      }
+      if (norm === pfGitLower) return { isFile: () => true };
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    lstatSync(p) {
+      return slowGitFs.statSync(p);
+    },
+    realpathSync: (p) => p,
+  };
+  assert.throws(
+    () =>
+      resolveGitExe({
+        env: { ...emptyDirsEnv, PROGRAMFILES: pfDir, PATH: slowPathDir },
+        fsImpl: slowGitFs,
+        platform: 'win32',
+        spawnSyncFn: noWhereSpawn,
+      }),
+    (err) => err?.code === 'ETIMEDOUT' && /git/.test(err.message),
+  );
 });

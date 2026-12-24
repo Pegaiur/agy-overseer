@@ -442,3 +442,155 @@ test('9. Codex 探测不确定态（EACCES）、确定未安装、AbortSignal �
   assert.equal(syncAbortRes.errorCode, 'ABORTED');
   assert.equal(syncAbortKills, 1);
 });
+
+test('10. PATH 优先于静态安装位/包管理器/扩展目录、Desktop bin\\<hash> 仍优先于 PATH，且 PATH 与 where.exe 均跳过 .js/.vbs/无扩展名脚本', async () => {
+  const userProfile = 'C:\\Users\\demo';
+  const localAppData = path.win32.join(userProfile, 'AppData', 'Local');
+  const desktopExe = path.win32.join(localAppData, 'OpenAI', 'Codex', 'bin', 'hash-new', 'codex.exe');
+  const staticExe = path.win32.join(localAppData, 'Programs', 'Codex', 'Codex.exe');
+  const scoopShim = path.win32.join(userProfile, 'scoop', 'shims', 'codex.cmd');
+  const extDir = path.win32.join(userProfile, '.vscode', 'extensions');
+  const extExe = path.win32.join(extDir, 'openai.chatgpt-1.0.0', 'bin', 'windows-x86_64', 'codex.exe');
+  const pathDir = 'C:\\CustomCodexBin';
+  const pathCmd = path.win32.join(pathDir, 'codex.cmd');
+  const pathJs = path.win32.join(pathDir, 'codex.js');
+  const pathVbs = path.win32.join(pathDir, 'codex.vbs');
+  const pathNoExt = path.win32.join(pathDir, 'codex');
+  const whereExe = 'C:\\Windows\\System32\\where.exe';
+
+  // 1) 无 Desktop bin 时，PATH 优先于静态安装位、Scoop 与 VSCode 扩展目录，且跳过 PATH 中的 .js/.vbs
+  const fsPathWins = makeFakeWinFs({
+    dirs: new Map([[extDir, ['openai.chatgpt-1.0.0']]]),
+    files: new Map([
+      [staticExe, { mtimeMs: 1_000 }],
+      [scoopShim, { mtimeMs: 1_000 }],
+      [extExe, { mtimeMs: 1_000 }],
+      [pathJs, { mtimeMs: 2_000 }],
+      [pathVbs, { mtimeMs: 2_000 }],
+      [pathCmd, { mtimeMs: 2_000 }],
+    ]),
+  });
+  const envBase = {
+    USERPROFILE: userProfile,
+    LOCALAPPDATA: localAppData,
+    PATH: pathDir,
+    PATHEXT: '.JS;.VBS;.CMD;.EXE',
+    SYSTEMROOT: 'C:\\Windows',
+  };
+  assert.deepEqual(
+    await probeWin(envBase, fsPathWins),
+    { exe: pathCmd, indeterminate: false, timedOut: false, error: null },
+  );
+
+  // 2) Desktop bin\<hash> 仍优先于 PATH
+  const fsDesktopWins = makeFakeWinFs({
+    dirs: new Map([
+      [path.win32.join(localAppData, 'OpenAI', 'Codex', 'bin'), ['hash-new']],
+      [extDir, ['openai.chatgpt-1.0.0']],
+    ]),
+    files: new Map([
+      [desktopExe, { mtimeMs: 5_000 }],
+      [staticExe, { mtimeMs: 1_000 }],
+      [extExe, { mtimeMs: 1_000 }],
+      [pathCmd, { mtimeMs: 2_000 }],
+    ]),
+  });
+  assert.deepEqual(
+    await probeWin(envBase, fsDesktopWins),
+    { exe: desktopExe, indeterminate: false, timedOut: false, error: null },
+  );
+
+  // 3) PATH 仅含 .js/.vbs（即使 PATHEXT 仅列 .JS;.VBS）时跳过脚本并回落静态安装位
+  const fsPathScriptsOnly = makeFakeWinFs({
+    files: new Map([
+      [pathJs, { mtimeMs: 2_000 }],
+      [pathVbs, { mtimeMs: 2_000 }],
+      [staticExe, { mtimeMs: 1_000 }],
+    ]),
+  });
+  assert.deepEqual(
+    await probeWin({ ...envBase, PATHEXT: '.JS;.VBS' }, fsPathScriptsOnly),
+    { exe: staticExe, indeterminate: false, timedOut: false, error: null },
+  );
+
+  // 4) where.exe 跳过 codex.js / codex.vbs / 无扩展名 codex，仅放行受支持扩展名；仅有脚本时返回 null
+  const fsWhere = makeFakeWinFs({
+    files: new Map([
+      [whereExe, { mtimeMs: 1_000 }],
+      [pathJs, { mtimeMs: 1_000 }],
+      [pathVbs, { mtimeMs: 1_000 }],
+      [pathNoExt, { mtimeMs: 1_000 }],
+      [pathCmd, { mtimeMs: 1_000 }],
+    ]),
+  });
+  const emptyWhereEnv = { USERPROFILE: '', LOCALAPPDATA: '', PATH: '', SYSTEMROOT: 'C:\\Windows' };
+  assert.deepEqual(
+    await probeWin(emptyWhereEnv, fsWhere, (_f, _a, _o, cb) => {
+      queueMicrotask(() => cb(null, `${pathJs}\r\n${pathVbs}\r\n${pathNoExt}\r\n${pathCmd}\r\n`));
+      return { kill() {} };
+    }),
+    { exe: pathCmd, indeterminate: false, timedOut: false, error: null },
+  );
+  assert.deepEqual(
+    await probeWin(emptyWhereEnv, fsWhere, (_f, _a, _o, cb) => {
+      queueMicrotask(() => cb(null, `${pathJs}\r\n${pathVbs}\r\n${pathNoExt}\r\n`));
+      return { kill() {} };
+    }),
+    { exe: null, indeterminate: false, timedOut: false, error: null },
+  );
+
+  // 5) PATH 候选自身底层 stat / realpath 返回 ETIMEDOUT（仍在总预算内）时诚实返回超时，严禁静默降级静态安装位
+  const slowPathDir = 'C:\\SlowNetCodexPath';
+  const slowPathLower = normWin(slowPathDir);
+  const staticKey = normWin(staticExe);
+  const fsPathStatEtimedout = {
+    promises: {
+      stat: async (p) => {
+        const k = normWin(p);
+        if (k.startsWith(slowPathLower)) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        }
+        if (k === staticKey) return { isFile: () => true, isDirectory: () => false, size: 2, mtimeMs: 1_000 };
+        throw enoent();
+      },
+      lstat: async (p) => fsPathStatEtimedout.promises.stat(p),
+      readdir: async () => { throw enoent(); },
+      readFile: async () => { throw enoent(); },
+      realpath: async (p) => p,
+    },
+  };
+  assert.deepEqual(
+    await probeWin({ ...envBase, PATH: slowPathDir }, fsPathStatEtimedout, noopExecFile, { totalTimeoutMs: 1_000 }),
+    { exe: null, indeterminate: true, timedOut: true, error: 'ETIMEDOUT' },
+  );
+
+  const slowPathExe = path.win32.join(slowPathDir, 'codex.exe');
+  const fsPathRealpathEtimedout = makeFakeWinFs({
+    files: new Map([[slowPathExe, { mtimeMs: 1_000 }], [staticExe, { mtimeMs: 1_000 }]]),
+    realpathErrors: new Map([[slowPathExe, Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' })]]),
+  });
+  assert.deepEqual(
+    await probeWin({ ...envBase, PATH: slowPathDir }, fsPathRealpathEtimedout, noopExecFile, { totalTimeoutMs: 1_000 }),
+    { exe: null, indeterminate: true, timedOut: true, error: 'ETIMEDOUT' },
+  );
+
+  // 6) .vscode\extensions 的 readdir 抛出 ETIMEDOUT 时，高优先级 PATH 中的有效 codex.exe 仍能先校验命中，不被扩展目录阻断
+  const standaloneDir = 'D:\\Standalone';
+  const standaloneExe = path.win32.join(standaloneDir, 'codex.exe');
+  let extReaddirCalls = 0;
+  const fsExtTimeout = makeFakeWinFs({
+    files: new Map([[standaloneExe, { mtimeMs: 2_000 }]]),
+    readErrors: new Map([[extDir, Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' })]]),
+  });
+  const origReaddir = fsExtTimeout.promises.readdir;
+  fsExtTimeout.promises.readdir = async (p) => {
+    if (normWin(p) === normWin(extDir)) extReaddirCalls += 1;
+    return origReaddir(p);
+  };
+  assert.deepEqual(
+    await probeWin({ ...envBase, PATH: standaloneDir }, fsExtTimeout, noopExecFile, { totalTimeoutMs: 1_000 }),
+    { exe: standaloneExe, indeterminate: false, timedOut: false, error: null },
+  );
+  assert.equal(extReaddirCalls, 0, '高优先级 PATH 命中后不应再扫描扩展目录');
+});

@@ -9,6 +9,7 @@ import {
   buildPathCandidates,
   isProtectedWindowsAppsPath,
   isRunnableCandidateAsync,
+  isSupportedWindowsExecutableExt,
   resolveLocalAppDataDir,
   resolveUserProfileDir,
 } from './discovery.mjs';
@@ -19,8 +20,8 @@ import {
 } from './fs-security.mjs';
 import {
   callBoundedFsOp,
+  classifyFsOpStop,
   createProbeBudget,
-  isTimeoutError,
   runBoundedExecFileAsync,
   sanitizeProbeErrorCode,
 } from './probe-budget.mjs';
@@ -41,19 +42,10 @@ function makeStopResult(stop) {
 }
 
 function resolveFsStop(res, budget, error = null) {
-  if (res?.timedOut || res?.aborted) {
-    const timedOut = Boolean(res.timedOut) || budget.exhausted();
-    return { timedOut, aborted: !timedOut };
-  }
-  if (error && isTimeoutError(error)) {
-    return { timedOut: true, aborted: false };
-  }
-  const budgetStop = budget.stopReason();
-  if (budgetStop) return budgetStop;
-  if (error?.code === 'ABORT_ERR') {
-    return { timedOut: false, aborted: true };
-  }
-  return null;
+  return classifyFsOpStop(
+    error && !res?.error ? { ...res, error } : res,
+    { deadline: budget.deadline, clock: budget.clock, signal: budget.signal },
+  );
 }
 
 async function isPresentRegularFileAsync(filePath, { fsPromises, budget }) {
@@ -379,10 +371,25 @@ export async function probeCodexExe({
     candidates.push(...desktopBinRes.candidates);
   }
 
-  // 3) 静态安装位（含 App Execution Alias、Scoop、Winget）
+  // 3) 直接扫描 PATH/PATHEXT（优先于静态安装位、包管理器与编辑器扩展目录，避免旧副本截胡用户 PATH）
+  candidates.push(...buildPathCandidates(['codex'], { env: safeEnv, platform }));
+
+  // 4) 静态安装位与包管理器兜底（含 App Execution Alias、Scoop、Winget）
   candidates.push(...buildStaticCandidates({ env: safeEnv, localAppData, platform }));
 
-  // 4) VSCode / Antigravity 扩展目录
+  // 先校验已收集的高优先级候选，命中即返回，避免慢/异常扩展目录抢先阻断 PATH 等高优先级候选
+  const primaryFound = await firstValidCandidateAsync(candidates, { fsImpl, platform, budget });
+  if (primaryFound.timedOut || primaryFound.aborted) {
+    return makeStopResult(primaryFound);
+  }
+  const stopAfterPrimary = budget.stopReason();
+  if (stopAfterPrimary) return makeStopResult(stopAfterPrimary);
+  if (primaryFound.exe) {
+    return { exe: primaryFound.exe, indeterminate: false, timedOut: false, error: null };
+  }
+
+  // 5) VSCode / Antigravity 扩展目录兜底（高优先级候选全部未命中后才扫描）
+  const extCandidates = [];
   if (fsPromises && typeof fsPromises.readdir === 'function') {
     for (const extRoot of buildExtensionRoots({ userProfile, platform })) {
       const readRes = await callBoundedFsOp(() => fsPromises.readdir(extRoot), {
@@ -405,24 +412,21 @@ export async function probeCodexExe({
       for (const entry of entries) {
         if (typeof entry === 'string' && entry.startsWith('openai.chatgpt-')) {
           for (const archDir of archSubdirs) {
-            candidates.push(pathJoin(extRoot, entry, 'bin', archDir, 'codex.exe'));
+            extCandidates.push(pathJoin(extRoot, entry, 'bin', archDir, 'codex.exe'));
           }
         }
       }
     }
   }
 
-  // 5) 直接扫描 PATH/PATHEXT（无需先派生 where.exe 或 reg.exe）
-  candidates.push(...buildPathCandidates(['codex'], { env: safeEnv, platform }));
-
-  const candFound = await firstValidCandidateAsync(candidates, { fsImpl, platform, budget });
-  if (candFound.timedOut || candFound.aborted) {
-    return makeStopResult(candFound);
+  const extFound = await firstValidCandidateAsync(extCandidates, { fsImpl, platform, budget });
+  if (extFound.timedOut || extFound.aborted) {
+    return makeStopResult(extFound);
   }
-  const stopAfterCands = budget.stopReason();
-  if (stopAfterCands) return makeStopResult(stopAfterCands);
-  if (candFound.exe) {
-    return { exe: candFound.exe, indeterminate: false, timedOut: false, error: null };
+  const stopAfterExt = budget.stopReason();
+  if (stopAfterExt) return makeStopResult(stopAfterExt);
+  if (extFound.exe) {
+    return { exe: extFound.exe, indeterminate: false, timedOut: false, error: null };
   }
 
   // 6) Windows 回退：查询注册表包目录（已过滤受保护 MSIX WindowsApps 路径，避免抢跑覆盖可用副本或返回必炸 EPERM 路径）
@@ -526,7 +530,10 @@ export async function probeCodexExe({
         indeterminate = true;
         if (!error) error = whereRes.errorCode;
       } else if (whereRes.status === 0 && whereRes.stdout) {
-        const lines = whereRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const lines = whereRes.stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter((s) => Boolean(s) && isSupportedWindowsExecutableExt(s, platform));
         const whereFound = await firstValidCandidateAsync(lines, { fsImpl, platform, budget });
         if (whereFound.timedOut || whereFound.aborted) {
           return makeStopResult(whereFound);

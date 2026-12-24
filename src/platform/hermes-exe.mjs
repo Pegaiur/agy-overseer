@@ -65,7 +65,7 @@ export function buildHermesExtraCandidates(env = process.env, { platform = proce
 }
 
 /**
- * 同步定位本机 hermes 可执行文件（支持 HERMES_CLI_PATH、常见包管理器与 PATH）。
+ * 同步定位本机 hermes 可执行文件（优先级：HERMES_CLI_PATH -> PATH/PATHEXT -> 常见安装位与包管理器 -> where.exe）。
  */
 export function resolveHermesExeSync({
   env = process.env,
@@ -73,6 +73,7 @@ export function resolveHermesExeSync({
   spawnSyncFn = defaultSpawnSync,
   platform = process.platform,
   explicitPath = null,
+  onTimeout = null,
 } = {}) {
   const safeEnv = env && typeof env === 'object' ? env : {};
   return discoverExecutableSync({
@@ -84,11 +85,12 @@ export function resolveHermesExeSync({
     fsImpl,
     spawnSyncFn,
     platform,
+    onTimeout,
   });
 }
 
 /**
- * 异步定位本机 hermes 可执行文件（未找到返回 null）。
+ * 异步定位本机 hermes 可执行文件（优先级：HERMES_CLI_PATH -> PATH/PATHEXT -> 常见安装位与包管理器 -> where.exe；未找到返回 null）。
  */
 export async function resolveHermesExe({
   env = process.env,
@@ -159,11 +161,29 @@ export async function probeHermesExe(opts = {}) {
 }
 
 /**
- * 同步探测 hermes CLI 可用性；未安装时诚实返回 { available: false, reason: 'executable_not_found', warnings: ['hermes_not_installed'] }。
+ * 同步探测 hermes CLI 可用性；底层超时/中止与未安装严格区分，绝不将超时误报为未安装。
  */
 export function probeHermesExeSync(opts = {}) {
-  const exe = resolveHermesExeSync(opts);
+  let timedOut = false;
+  let aborted = false;
+  const callerOnTimeout = typeof opts?.onTimeout === 'function' ? opts.onTimeout : null;
+  const exe = resolveHermesExeSync({
+    ...opts,
+    onTimeout: (info) => {
+      if (info?.aborted) aborted = true;
+      else timedOut = true;
+      callerOnTimeout?.(info);
+    },
+  });
   if (!exe) {
+    if (timedOut || aborted) {
+      return {
+        available: false,
+        exe: null,
+        reason: timedOut ? 'ETIMEDOUT' : 'ABORTED',
+        warnings: [HERMES_PROBE_FAILED_WARNING],
+      };
+    }
     return {
       available: false,
       exe: null,

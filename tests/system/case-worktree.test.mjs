@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { prepareCaseContext, resolveUnifiedContext, wrapSourceContextSections } from '../../src/adapters/source-context.mjs';
 import { createWorktreeManager, resolveGitExe } from '../../src/adapters/worktrees.mjs';
+import { resolveSpawnSpec } from '../../src/platform/discovery.mjs';
 import { ERROR_CODES } from '../../src/shared/contract.mjs';
 import { assertBlindPendingHidden, rejectsContractError } from '../support/asserts.mjs';
 import { waitFor, withTempDir } from '../support/env.mjs';
@@ -28,7 +29,15 @@ function createTempGitRepo(t) {
     return null;
   }
   const repoDir = withTempDir(t, 'ovsr-sys-repo-');
-  const git = (args) => execFileSync(gitExe, args, { cwd: repoDir, encoding: 'utf8', windowsHide: true });
+  const git = (args) => {
+    const spec = resolveSpawnSpec(gitExe, args);
+    return execFileSync(spec.exe, spec.args, {
+      cwd: repoDir,
+      encoding: 'utf8',
+      windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
+  };
   git(['init']);
   git(['config', 'user.email', 'test@example.com']);
   git(['config', 'user.name', 'Test User']);
