@@ -6,12 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
-- **Unified Single-Source Rules & Roster-Agnostic Skill Handbook**: Unified `release` and `next` channel `rules/AGENTS.md` generation from the single source `plugin/rules/AGENTS.md` (with channel-token substitution and residual-token guard in `scripts/build.ts`), and streamlined `plugin/skills/overseer/SKILL.md` around guidance-first, roster-agnostic catalog selection, explicit `workerId`/`purpose` usage, root-cause batching and rework stop-loss, and pre-rework evidence verification.
-
-### Fixed
-- **ACP Multi-Step Summary/Preview Distortion**: Tracked the post-tool tail segment in `acp-lifecycle.ts` and shared `stripTopLevelOvsrActionFences` from `@ovsr/protocol` so multi-step ACP runs derive `summary` and `preview` from the final post-tool prose (falling back safely to full text when empty or action-only) while keeping `reportText` / `report.md` completely lossless and delegating final preview truncation to Sidecar.
-
 ## [5.0.0]
 
 ### Changed
@@ -19,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Zero-Framework Modular Browser Board (`@ovsr/ui`)**: Rebuilt the single-file MCP App board (`dist/board.html`) into 8 acyclic browser modules + isolated `boot.ts` with responsive split-pane / narrow inline-detail layout, safe bounded DOM Markdown rendering, strict HTML-injection prohibitions, and `node:vm` syntax verification.
 - **Pure-Node Deterministic Release Pipeline & Dual-Profile Isolation**: Replaced external zip tooling with pure-Node ZIP32 packaging and strict `verifyReleaseArchive` integrity/AST/path-leakage verification; added physical `next` vs `release` profile isolation across plugin names, MCP server names, board resource URIs, data dirs, and temp worktree dirs.
 - **Streamlined CLI Discovery Environment Variables**: Standardized Codex CLI override to `CODEX_CLI_PATH` (removing legacy `CODEX_EXE` and TOML overrides), kept `HERMES_CLI_PATH`, and delegated `agy` and `git` discovery directly to Desktop process `PATH` (removing `AGY_EXE` and `GIT_EXE`). See the environment variable migration table in [INSTALL.md](./INSTALL.md).
+- **Unified Single-Source Rules & Roster-Agnostic Skill Handbook**: Unified `release` and `next` channel `rules/AGENTS.md` generation from the single source `plugin/rules/AGENTS.md` (with channel-token substitution and residual-token guard in `scripts/build.ts`), and streamlined `plugin/skills/overseer/SKILL.md` around guidance-first, roster-agnostic catalog selection, explicit `workerId`/`purpose` usage, root-cause batching and rework stop-loss, and pre-rework evidence verification.
 
 ### Added
 - **Atomic In-Place `v4.3 / v4.4.x → v5.0.0` Ledger Migration**: Opening an existing `v4.3.0` / `v4.4.x` `overseer-v4.sqlite` automatically writes and verifies a `.v43-backup.sqlite` cold backup, then atomically migrates timestamps (`INTEGER` → ISO `TEXT`) and post kinds (`solicit`/`broadcast`/`ask`/`handover` → `question`/`gather`) while preserving `posts.id` continuity, `sqlite_sequence`, and unpublished blind-review redaction.
@@ -28,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Prevent False-Success `agy-acp` Runs on Missing `model` Options**: Added a pre-send `requireModelReady` gate on `agy-acp` so transient `session/new` failures (or explicit `session/resume` `configOptions` responses) lacking a ready `model` option / `observed.model`, or RPC errors from `session/set_config_option(model)`, fail closed before `session/prompt` as `blocked/model_unavailable` (`preStartBlocked: true`, refunding budget and omitting `delivered*`), and surfaced deduplicated `configWarnings` in `result.warnings` while keeping `session/resume` without `configOptions` and `thought_level`/`mode` best-effort.
+- **ACP Multi-Step Summary/Preview Distortion**: Tracked the post-tool tail segment in `acp-lifecycle.ts` and shared `stripTopLevelOvsrActionFences` from `@ovsr/protocol` so multi-step ACP runs derive `summary` and `preview` from the final post-tool prose (falling back safely to full text when empty or action-only) while keeping `reportText` / `report.md` completely lossless and delegating final preview truncation to Sidecar.
 - **Windows 8.3 Short-Path Normalization & Rehearsal Symlink Error Contract**: Canonicalized existing local checkout roots in `checkCheckoutCompatibility` and legacy `frozenCwd` replay checks so Windows 8.3 short paths (`RUNNER~1` vs full user directory) never trigger false `source_checkout_mismatch` or `REQUEST_CONFLICT`, and threw typed `ContractError(INVALID_ARGUMENT)` when rejecting symlinks in rehearsal directory helpers.
 - **Inline `ovsr-peer` Compatibility with `hermes-acp`**: Included required `env: []` on the injected `ovsr-peer` MCP server entry during `session/new` so inline peer turns work reliably on `hermes-acp`.
 - **Migrated Windows v4.4.x Worktree `reuse` Re-Attachment**: Recovered missing `sourceCheckoutRoot` from deterministic historical case/run or direct-workspace ownership during migration and reuse resolution, and normalized `checkoutKey` slash/case comparison in `prepareRunBeforeDriverStart` so migrated Windows backslash worktree keys re-attach cleanly without relaxing real cross-repo or identity-drift rejection.
