@@ -38,7 +38,7 @@
 - 驱动与能力基线：`packages/protocol/src/drivers.ts#CANONICAL_DRIVER_IDS`、`packages/protocol/src/ports.ts#DriverStartContextPort`、`packages/protocol/src/intent.ts#normalizeSingleDispatch`
 - Codex 三态与历史兼容：`packages/protocol/src/codex-policy.ts#resolveCodexEphemeralPolicy`、`packages/protocol/src/legacy-compat.ts#normalizeLegacySingleBinding`、`packages/protocol/src/legacy-compat.ts#isLegacyCompatibleCanonicalIntent`
 - Workers v2 与冻结快照：`packages/protocol/src/workers-config.ts#parseWorkersConfig`、`packages/protocol/src/workers-config.ts#buildWorkerExecutionSnapshot`、`packages/protocol/src/workers-config-schema.ts#BUILTIN_SLOT_DEFAULTS`
-- 可执行与 Hermes 底座：`packages/platform/src/executable.ts#resolveExecutable`、`packages/platform/src/hermes-exe.ts#probeHermesCli`、`packages/platform/src/hermes-exe.ts#resolveHermesMemoryKey`、`packages/platform/src/hermes-exe.ts#buildHermesWorkerEnv`
+- 可执行与 Hermes/Codex 底座：`packages/platform/src/executable.ts#resolveExecutable`、`packages/platform/src/codex-exe.ts#resolveCodexExecutable`、`packages/platform/src/hermes-exe.ts#probeHermesCli`、`packages/platform/src/hermes-exe.ts#resolveHermesMemoryKey`、`packages/platform/src/hermes-exe.ts#buildHermesWorkerEnv`
 
 ### 驱动注册表、`./probe`、公共 ACP 与三平级真实驱动（`@ovsr/drivers`）
 - 注册表与探活：`packages/drivers/src/registry.ts#DriverRegistry`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/registry.ts#intersectCapabilities`、`packages/drivers/src/probe.ts#probeDriver`、`packages/drivers/src/probe.ts#createDriverDoctorProbe`

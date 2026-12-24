@@ -7,6 +7,9 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   WORKER_ROLE_ENV_KEY,
+  parseCodexPackageRootFolder,
+  parseCodexRegPackageKeys,
+  resolveCodexExecutable,
   resolveExecutable,
   resolveHermesExecutable,
 } from '@ovsr/platform';
@@ -179,4 +182,80 @@ test('hasExternalDriverCli 识别符号链接与 Windows App Execution Alias（�
     })),
     false,
   );
+});
+
+test('resolveCodexExecutable 支持 Windows MSIX AppModel 发现，且 CODEX_CLI_PATH 哨兵与 commonPaths=[] 阻断离线误发现', () => {
+  const sampleListOut = [
+    '',
+    'HKEY_CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\OpenAI.Codex_26.1000.1.0_x64__abc',
+    'HKEY_CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\OpenAI.Codex_26.1218.5643.0_x64__abc',
+  ].join('\r\n');
+  const parsedKeys = parseCodexRegPackageKeys(sampleListOut);
+  assert.equal(parsedKeys.length, 2);
+  assert.ok(parsedKeys[0]?.includes('26.1218.5643.0'), '应优先按降序尝试最新版本');
+
+  const pkgRoot = parseCodexPackageRootFolder(
+    '    PackageRootFolder    REG_SZ    C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.5643.0_x64__abc\r\n',
+  );
+  assert.equal(pkgRoot, 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.5643.0_x64__abc');
+
+  const expectedExe = `${pkgRoot}\\app\\resources\\codex.exe`;
+  const fakeFsOps = {
+    statSync(p: string) {
+      if (p.toLowerCase() === expectedExe.toLowerCase()) {
+        return { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false };
+      }
+      const err = new Error('ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    },
+    lstatSync(p: string) {
+      if (p.toLowerCase() === expectedExe.toLowerCase()) {
+        return { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false };
+      }
+      const err = new Error('ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    },
+    accessSync() {},
+  };
+
+  // 1. PATH 缺失时通过 Windows MSIX 注册表回退发现 codex.exe
+  assert.equal(
+    resolveCodexExecutable({
+      platform: 'win32',
+      env: { PATH: '' },
+      fsOps: fakeFsOps,
+      queryMsixPackageRoots: () => [pkgRoot!],
+    }),
+    expectedExe,
+  );
+
+  // 2. commonPaths=[] 跳过桌面/注册表回退
+  assert.equal(
+    resolveCodexExecutable({
+      platform: 'win32',
+      env: { PATH: '' },
+      commonPaths: [],
+      fsOps: fakeFsOps,
+      queryMsixPackageRoots: () => [pkgRoot!],
+    }),
+    null,
+  );
+
+  // 3. createIsolatedOfflineEnv 注入的 CODEX_CLI_PATH 哨兵彻底阻断 MSIX 回退
+  const iso = createIsolatedOfflineEnv({ includeGit: false });
+  try {
+    assert.equal(
+      resolveCodexExecutable({
+        platform: 'win32',
+        env: iso.env,
+        fsOps: fakeFsOps,
+        queryMsixPackageRoots: () => [pkgRoot!],
+      }),
+      null,
+    );
+  } finally {
+    iso.cleanup();
+  }
 });

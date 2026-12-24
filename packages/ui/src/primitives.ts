@@ -643,15 +643,32 @@ export function formatCaseTemplateLabel(template: string): string {
   }
 }
 
+const EPOCH_MS_STRING_RE = /^\d{11,16}$/;
+
+/** 解析时间戳字符串为毫秒值，同时兼容 ISO-8601 与 SQLite 历史行输出的纯数字 epoch 毫秒串。 */
+export function parseTimestampMs(raw: string | number | null | undefined): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : Number.NaN;
+  }
+  if (typeof raw !== 'string') return Number.NaN;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return Number.NaN;
+  if (EPOCH_MS_STRING_RE.test(trimmed)) {
+    const asNum = Number(trimmed);
+    return Number.isFinite(asNum) ? asNum : Number.NaN;
+  }
+  return Date.parse(trimmed);
+}
+
 export function formatElapsed(
   startedAt: string | null | undefined,
   endedAt: string | null | undefined,
   nowMs: number = Date.now(),
 ): string {
   if (!startedAt) return '—';
-  const startMs = Date.parse(startedAt);
+  const startMs = parseTimestampMs(startedAt);
   if (!Number.isFinite(startMs)) return '—';
-  const endMs = endedAt ? Date.parse(endedAt) : nowMs;
+  const endMs = endedAt ? parseTimestampMs(endedAt) : nowMs;
   const diffSec = Math.max(0, Math.floor(((Number.isFinite(endMs) ? endMs : nowMs) - startMs) / 1000));
   if (diffSec < 60) return `${diffSec}s`;
   const mins = Math.floor(diffSec / 60);
@@ -672,7 +689,7 @@ export function formatClockOrDate(
   nowMs: number = Date.now(),
 ): string {
   if (!iso) return '—';
-  const ts = Date.parse(iso);
+  const ts = parseTimestampMs(iso);
   if (!Number.isFinite(ts)) return iso;
   const d = new Date(ts);
   const now = new Date(nowMs);

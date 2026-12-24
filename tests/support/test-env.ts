@@ -6,6 +6,7 @@ import path from 'node:path';
 import { WORKER_ROLE_ENV_KEY } from '@ovsr/platform';
 
 const HERMES_CLI_PATH_ENV_KEY = 'HERMES_CLI_PATH';
+const CODEX_CLI_PATH_ENV_KEY = 'CODEX_CLI_PATH';
 
 /** 大小写不敏感删除环境变量对象中的指定键（解决 Windows PATH/Path 重复键冲突）。 */
 function deleteEnvCaseInsensitive(env: Record<string, string | undefined>, key: string): void {
@@ -284,6 +285,19 @@ export function createIsolatedOfflineEnv(
       baseEnv,
       HERMES_CLI_PATH_ENV_KEY,
       path.join(rootDir, '__offline_hermes_disabled__'),
+    );
+  }
+  const hasFakeCodexInExtra = extraBinDirs.some((dir) =>
+    hasNamedCliEntry(dir, ['codex'], process.platform),
+  );
+  if (hasFakeCodexInExtra) {
+    deleteEnvCaseInsensitive(baseEnv, CODEX_CLI_PATH_ENV_KEY);
+  } else {
+    // 指向隔离目录内不存在的哨兵路径，阻断离线测试误发现宿主 Windows Codex Desktop / MSIX 注册表
+    setEnvCaseInsensitive(
+      baseEnv,
+      CODEX_CLI_PATH_ENV_KEY,
+      path.join(rootDir, '__offline_codex_disabled__'),
     );
   }
 

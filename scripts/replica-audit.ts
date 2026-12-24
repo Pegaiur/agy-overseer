@@ -251,6 +251,7 @@ export function buildStrictOfflineAuditEnv(
   const skipUpper = new Set([
     WORKER_ROLE_ENV_KEY,
     'HERMES_CLI_PATH',
+    'CODEX_CLI_PATH',
     'PATH',
     'HOME',
     'USERPROFILE',
@@ -275,6 +276,7 @@ export function buildStrictOfflineAuditEnv(
   clean['CODEX_HOME'] = codexHome;
   clean['HERMES_HOME'] = hermesHome;
   clean['HERMES_CLI_PATH'] = path.join(isolatedRoot, '__offline_hermes_disabled__');
+  clean['CODEX_CLI_PATH'] = path.join(isolatedRoot, '__offline_codex_disabled__');
   clean['TEMP'] = tempDir;
   clean['TMP'] = tempDir;
   clean['TMPDIR'] = tempDir;

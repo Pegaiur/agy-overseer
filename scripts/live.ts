@@ -232,6 +232,15 @@ export function listActiveSensitivePaths(
     path.join(homeDir, '.gemini', 'config', 'plugins', 'agy-overseer-data'),
     path.join(homeDir, '.gemini', 'config', 'plugins', 'agy-overseer-data', 'overseer-v4.sqlite'),
     path.join(homeDir, '.gemini', 'antigravity', 'plugins', 'agy-overseer'),
+    path.join(homeDir, '.gemini', 'antigravity', 'plugin_data', 'agy-overseer'),
+    path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agy-overseer',
+      'overseer-v4.sqlite',
+    ),
     path.join(homeDir, '.gemini', 'config', 'config.json'),
     path.join(homeDir, '.codex'),
     path.join(homeDir, '.hermes'),
@@ -602,10 +611,30 @@ export async function runIsolatedLiveTests(
     const afterSnapshot = captureReadOnlyStatSnapshot(sensitiveTargets);
     const diffs = diffReadOnlyStatSnapshots(beforeSnapshot, afterSnapshot);
     if (diffs.length > 0) {
-      console.error(
-        `[live] 现役敏感路径在运行前后发生元数据变更：${JSON.stringify(diffs.map((d) => d.path))}`,
+      const cliHomes = new Set(
+        [path.join(os.homedir(), '.codex'), path.join(os.homedir(), '.hermes')].map((p) =>
+          normalizeForComparison(p),
+        ),
       );
-      return 1;
+      const hardDiffs =
+        options.authMode === 'host-readonly'
+          ? diffs.filter((d) => !cliHomes.has(normalizeForComparison(d.path)))
+          : diffs;
+      const expectedCliDiffs =
+        options.authMode === 'host-readonly'
+          ? diffs.filter((d) => cliHomes.has(normalizeForComparison(d.path)))
+          : [];
+      if (expectedCliDiffs.length > 0) {
+        console.warn(
+          `[live:audit-notice] host-readonly 模式下外部 CLI 主目录元数据发生预期变更（非现役 OVSR 目录）：${JSON.stringify(expectedCliDiffs.map((d) => d.path))}`,
+        );
+      }
+      if (hardDiffs.length > 0) {
+        console.error(
+          `[live] 现役敏感路径在运行前后发生元数据变更：${JSON.stringify(hardDiffs.map((d) => d.path))}`,
+        );
+        return 1;
+      }
     }
 
     return exitCode;

@@ -51,6 +51,8 @@ function buildProbeRegistry(
     agy: resolveExe ? { resolveExe } : undefined,
     codex: {
       ...(resolveExe ? { resolveExe } : {}),
+      homeDir: registryOrOptions.homeDir,
+      commonPaths: registryOrOptions.commonPaths,
       probeTimeoutMs: registryOrOptions.timeoutMs,
       execProbe: registryOrOptions.execCodexProbe,
     },

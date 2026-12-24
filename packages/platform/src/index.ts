@@ -67,6 +67,14 @@ export {
 } from './process-tree.ts';
 
 export {
+  CODEX_CLI_PATH_ENV_KEY,
+  parseCodexPackageRootFolder,
+  parseCodexRegPackageKeys,
+  resolveCodexExecutable,
+  type ResolveCodexExecutableOptions,
+} from './codex-exe.ts';
+
+export {
   isExecutableFile,
   resolveExecutable,
   type ExecutableFsLike,

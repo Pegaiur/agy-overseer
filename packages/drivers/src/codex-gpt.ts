@@ -10,7 +10,7 @@ import {
   type EphemeralRunLike,
   type StopEvidence,
 } from '@ovsr/protocol';
-import { foldPathKey, probeWorkspace, realpathSafe, resolveExecutable } from '@ovsr/platform';
+import { foldPathKey, probeWorkspace, realpathSafe, resolveCodexExecutable } from '@ovsr/platform';
 import { AcpRpcError } from './acp-transport.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
@@ -61,6 +61,8 @@ export type CodexProbeExecutor = (
 export interface CodexGptDriverOptions extends CodexSessionTimings {
   readonly executable?: string;
   readonly resolveExe?: (cmd: string) => string | null;
+  readonly commonPaths?: readonly string[];
+  readonly homeDir?: string;
   readonly execProbe?: CodexProbeExecutor;
   readonly probeTimeoutMs?: number;
   readonly buildSpawnSpec?: CodexSessionOptions['buildSpawnSpec'];
@@ -150,6 +152,8 @@ function createImmediateBlockedHandle(
 function buildDefaultResolveExe(
   platform: NodeJS.Platform,
   baseEnv?: Readonly<Record<string, unknown>>,
+  commonPaths?: readonly string[],
+  homeDir?: string,
 ): (cmd: string) => string | null {
   const resolveEnv: Record<string, string | undefined> | undefined = baseEnv
     ? Object.fromEntries(
@@ -159,9 +163,12 @@ function buildDefaultResolveExe(
       )
     : undefined;
   return (cmd: string) =>
-    resolveExecutable(cmd, {
+    resolveCodexExecutable({
+      cmd,
       platform,
       ...(resolveEnv ? { env: resolveEnv } : {}),
+      ...(commonPaths !== undefined ? { commonPaths } : {}),
+      ...(homeDir !== undefined ? { homeDir } : {}),
     });
 }
 
@@ -424,7 +431,9 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
   const executable = options.executable ?? 'codex';
   const platform = options.platform ?? process.platform;
   const baseEnv = options.baseEnv ?? process.env;
-  const resolveExe = options.resolveExe ?? buildDefaultResolveExe(platform, baseEnv);
+  const resolveExe =
+    options.resolveExe ??
+    buildDefaultResolveExe(platform, baseEnv, options.commonPaths, options.homeDir);
 
   return {
     id: 'codex-gpt',

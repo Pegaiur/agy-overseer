@@ -303,10 +303,18 @@ test('codex-gpt 临时模式边界：ephemeral_unsupported 拒发 turn/start 保
     assert.equal(out2.status, 'completed');
     assert.equal(out2.bindingPatch?.['ephemeral'], true);
     assert.deepEqual(out2.result?.['evidence'], []);
-    const rec2 = JSON.parse(fs.readFileSync(logOk, 'utf8')) as { methods: string[] };
+    const rec2 = JSON.parse(fs.readFileSync(logOk, 'utf8')) as {
+      methods: string[];
+      paramsByMethod: Record<string, Array<Record<string, unknown>>>;
+    };
     assert.equal(rec2.methods.includes('project/list'), false);
     assert.equal(rec2.methods.includes('thread/name/set'), false);
     assert.equal(rec2.methods.includes('thread/read'), true, '临时模式仍须执行投递前忙碌检查');
+    assert.equal(
+      rec2.paramsByMethod['thread/read']?.[0]?.['includeTurns'],
+      false,
+      '新建临时线程投递前 thread/read 须传 includeTurns:false，避免真实 Codex app-server 未物化 rollout 报错',
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

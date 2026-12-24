@@ -491,11 +491,15 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       // ② onBeforeSend(currentBinding(false))（仍无 turnId）
       await context.hooks?.onBeforeSend?.({ binding: currentBinding(false), sessionKey: context.sessionKey });
 
-      // ③ 最终 thread/read(includeTurns:true)
+      // ③ 最终 thread/read：仅需要连续性校验时传 includeTurns:true，新建线程/临时线程传 false 避免尚未物化 rollout 报错
       let finalRead: unknown = null;
       let readUnsupported = false;
       try {
-        finalRead = await mainConn.transport.request('thread/read', { threadId, includeTurns: true }, { timeoutMs: rpcTimeoutMs });
+        finalRead = await mainConn.transport.request(
+          'thread/read',
+          { threadId, includeTurns: continuityRequired },
+          { timeoutMs: rpcTimeoutMs },
+        );
       } catch (err) {
         if (continuityRequired) {
           return await finish(

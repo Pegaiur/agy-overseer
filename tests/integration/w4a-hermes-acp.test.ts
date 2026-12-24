@@ -618,7 +618,7 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
     assert.equal(pCustom.available, true);
     assert.equal(pCustom.exe, '/explicit/hermes-bin');
 
-    // 6. 无参 probeDriver('codex-gpt') 在隔离空 PATH 下确定性走真实适配器并返回 executable_not_found（绝不触碰宿主 codex 或 ~/.codex）
+    // 6. 无参 probeDriver('codex-gpt') 在隔离空 PATH + CODEX_CLI_PATH 哨兵下确定性走真实适配器并返回 executable_not_found（绝不触碰宿主 Codex Desktop / MSIX 或 ~/.codex）
     const emptyBinDir = path.join(dir, 'empty-bin');
     fs.mkdirSync(emptyBinDir, { recursive: true });
     const savedEnv = new Map<string, string | undefined>();
@@ -627,6 +627,8 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
       savedEnv.set(k, process.env[k]);
       if (k.toLowerCase() === 'path') {
         process.env[k] = emptyBinDir;
+      } else if (k === 'CODEX_CLI_PATH') {
+        process.env[k] = path.join(emptyBinDir, 'missing-codex');
       } else {
         delete process.env[k];
       }

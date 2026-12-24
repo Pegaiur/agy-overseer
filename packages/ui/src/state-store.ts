@@ -11,7 +11,7 @@ import type {
   BoardRunProjection,
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
-import { isActiveRun } from './primitives.ts';
+import { isActiveRun, parseTimestampMs } from './primitives.ts';
 
 export type BoardScope = 'all' | 'conversation';
 export type BoardViewMode = 'mixed' | 'cases';
@@ -185,8 +185,8 @@ export function compareCaseAuthority(
   const segB = Number.isFinite(existing.segment) ? existing.segment : 0;
   if (segA !== segB) return segA - segB;
 
-  const timeA = Date.parse(incoming.updatedAt ?? '');
-  const timeB = Date.parse(existing.updatedAt ?? '');
+  const timeA = parseTimestampMs(incoming.updatedAt);
+  const timeB = parseTimestampMs(existing.updatedAt);
   if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
     return timeA - timeB;
   }
@@ -334,7 +334,7 @@ export function isRunDetailStale(
   listRun?: Pick<BoardRunProjection, 'status' | 'updatedAt'> | null,
 ): boolean {
   const incomingTerminal = isTerminalRunStatus(incoming.status);
-  const incomingTime = Date.parse(incoming.updatedAt ?? '');
+  const incomingTime = parseTimestampMs(incoming.updatedAt);
 
   for (const ref of [existing, listRun]) {
     if (!ref) continue;
@@ -342,7 +342,7 @@ export function isRunDetailStale(
     if (isTerminalRunStatus(ref.status) && !incomingTerminal) {
       return true;
     }
-    const refTime = Date.parse(ref.updatedAt ?? '');
+    const refTime = parseTimestampMs(ref.updatedAt);
     if (Number.isFinite(incomingTime) && Number.isFinite(refTime) && incomingTime < refTime) {
       return true;
     }

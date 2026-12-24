@@ -399,3 +399,33 @@ test('W5B-R3-4 & 5：慢列表响应不被 3s 静默轮询持续淘汰，且 STA
     cleanup();
   }
 });
+
+test('L2 实机回归：纯数字 epoch 毫秒时间戳在耗时/时钟格式化与状态防倒退比较中正确解析', async () => {
+  const { formatClockOrDate, formatElapsed, parseTimestampMs } = await import(
+    '../../../packages/ui/src/primitives.ts'
+  );
+  const { compareCaseAuthority, isRunDetailStale } = await import(
+    '../../../packages/ui/src/state-store.ts'
+  );
+
+  const t1 = Date.UTC(2026, 11, 24, 2, 0, 0);
+  const t2 = t1 + 95_000;
+  assert.equal(parseTimestampMs(String(t1)), t1);
+  assert.equal(formatElapsed(String(t1), String(t2)), '1m 35s');
+  const formatted = formatClockOrDate(String(t2), t2);
+  assert.match(formatted, /^\d{2}:\d{2}:\d{2}$/, `当日纯数字时间戳应格式化为 HH:mm:ss，实得 ${formatted}`);
+
+  assert.ok(
+    compareCaseAuthority(
+      { revision: 2, segment: 1, updatedAt: String(t2) },
+      { revision: 2, segment: 1, updatedAt: String(t1) },
+    ) > 0,
+  );
+  assert.equal(
+    isRunDetailStale(
+      { status: 'running', updatedAt: String(t1) },
+      { status: 'running', updatedAt: String(t2) },
+    ),
+    true,
+  );
+});
