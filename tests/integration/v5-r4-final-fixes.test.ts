@@ -301,6 +301,74 @@ test('P1-1 与 P1-2：规范驱动名槽位禁回落 agy-acp，且新控制帖�
     });
     assert.equal(rCodexOmitPurpose.ok, false);
     assert.equal(rCodexOmitPurpose.error!['code'], ERROR_CODES.REQUEST_CONFLICT);
+
+    // 跨版本历史回落重放回归：模拟 6d1b71e 生成的历史控制帖（codex-gpt / hermes-acp / agy-acp 均被旧版落为 adapter='agy-acp'）
+    const legacyDb = new DatabaseSync(layout.dbPath);
+    try {
+      for (const [reqId, profile, storedPurpose] of [
+        ['req-r4-codex-slot', 'codex-gpt', 'research'],
+        ['req-r4-hermes-slot', 'hermes-acp', 'consult'],
+      ] as const) {
+        const row = legacyDb
+          .prepare('SELECT id, payload_json FROM posts WHERE request_id = ? AND kind = ?')
+          .get(reqId, 'control') as { id: number; payload_json: string };
+        const p = JSON.parse(row.payload_json) as Record<string, any>;
+        p.intent.adapter = 'agy-acp';
+        p.intent.explicitAdapter = null;
+        delete p.intent.explicitPurpose;
+        if (Array.isArray(p.intent.members) && p.intent.members[0]) {
+          p.intent.members[0].adapter = 'agy-acp';
+          p.intent.members[0].explicitAdapter = null;
+          delete p.intent.members[0].explicitPurpose;
+        }
+        const ci = JSON.parse(p.canonicalIntent) as Record<string, any>;
+        ci.adapter = 'agy-acp';
+        ci.purpose = storedPurpose;
+        if (ci.member) {
+          ci.member.adapter = 'agy-acp';
+          ci.member.purpose = storedPurpose;
+        }
+        p.canonicalIntent = JSON.stringify(ci);
+        legacyDb.prepare('UPDATE posts SET payload_json = ? WHERE id = ?').run(JSON.stringify(p), row.id);
+      }
+    } finally {
+      legacyDb.close();
+    }
+
+    const rLegacyCodex = await callTool(mcp, 13, 'overseer_dispatch', {
+      requestId: 'req-r4-codex-slot',
+      profile: 'codex-gpt',
+      brief: 'check codex slot',
+      projectPath: repoDir,
+    });
+    assert.equal(rLegacyCodex.ok, false);
+    assert.equal(rLegacyCodex.error!['code'], ERROR_CODES.REQUEST_CONFLICT);
+
+    const rLegacyHermes = await callTool(mcp, 14, 'overseer_dispatch', {
+      requestId: 'req-r4-hermes-slot',
+      workerId: 'hermes-acp',
+      brief: 'check hermes slot',
+      projectPath: repoDir,
+    });
+    assert.equal(rLegacyHermes.ok, false);
+    assert.equal(rLegacyHermes.error!['code'], ERROR_CODES.REQUEST_CONFLICT);
+
+    const rAgySlot = await callTool(mcp, 15, 'overseer_dispatch', {
+      requestId: 'req-r4-agy-slot',
+      profile: 'agy-acp',
+      brief: 'check agy slot',
+      projectPath: repoDir,
+    });
+    assert.equal(rAgySlot.ok, true);
+    await waitRunTerminal(mcp, rAgySlot.data!['runId']);
+    const rAgySlotReplay = await callTool(mcp, 16, 'overseer_dispatch', {
+      requestId: 'req-r4-agy-slot',
+      profile: 'agy-acp',
+      brief: 'check agy slot',
+      projectPath: repoDir,
+    });
+    assert.equal(rAgySlotReplay.ok, true);
+    assert.equal(rAgySlotReplay.data!['replayed'], true);
   } finally {
     await sidecar.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -270,11 +270,9 @@ export function parseSingleDispatchPlan(
       },
     );
   }
-  const effectiveAdapter =
-    options?.adapterOverride ??
-    slot?.adapter ??
-    explicitAdapter ??
-    (isCanonicalDriverSlot ? effectiveSlotId : undefined);
+  const effectiveAdapter = isCanonicalDriverSlot
+    ? effectiveSlotId
+    : (options?.adapterOverride ?? slot?.adapter ?? explicitAdapter);
   const explicitPurpose = readStrictOptStr(input, 'purpose');
   const inferredPurpose = inferDispatchDefaultPurpose({
     explicitPurpose: explicitPurpose ?? options?.purposeOverride,
