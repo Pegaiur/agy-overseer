@@ -171,17 +171,13 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   let lastStopEvidence: StopEvidence = createUnstartedStopEvidence();
 
   let resolveWriteAbort!: () => void;
-  const writeAbortPromise = new Promise<void>((resolve) => {
-    resolveWriteAbort = resolve;
-  });
-
+  const writeAbortPromise = new Promise<void>((resolve) => { resolveWriteAbort = resolve; });
   let textChunks: string[] = [];
+  let finalSegmentStart = 0;
   let toolEvents: AcpToolEvent[] = [];
 
   const latchStopCause = (cause: string): void => {
-    if (firstStopCause === null) {
-      firstStopCause = cause;
-    }
+    if (firstStopCause === null) firstStopCause = cause;
   };
 
   const remainingStopBudget = (): number => {
@@ -256,6 +252,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
         textChunks.push(text);
       }
     } else if (updateType === 'tool_call' || updateType === 'tool_call_update') {
+      finalSegmentStart = textChunks.length;
       upsertToolEvent(toolEvents, {
         id: update['toolCallId'] ?? update['id'],
         title: update['title'] ?? update['name'],
@@ -628,6 +625,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
           await requestStop('child_exited_before_send');
         } else {
           textChunks = [];
+          finalSegmentStart = 0;
           toolEvents = [];
           promptAcceptingUpdates = true;
           promptWriteState = 'pending';
@@ -751,7 +749,6 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       ...(toolEvents.length > 0 ? { toolEvents: [...toolEvents] } : {}),
       config: getAcpConfigSnapshot(sessionState),
     };
-
     const outcome = arbitrateAcpOutcome({
       promptWriteState,
       firstStopCause,
@@ -762,6 +759,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       blockedReason,
       stopEvidence: lastStopEvidence,
       reportText: textChunks.join(''),
+      finalSegmentText: finalSegmentStart > 0 ? textChunks.slice(finalSegmentStart).join('') : undefined,
       bindingPatch: finalBinding,
       resultExtras: mergedResult,
       message: blockedMessage,

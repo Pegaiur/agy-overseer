@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Unified Single-Source Rules & Roster-Agnostic Skill Handbook**: Unified `release` and `next` channel `rules/AGENTS.md` generation from the single source `plugin/rules/AGENTS.md` (with channel-token substitution and residual-token guard in `scripts/build.ts`), and streamlined `plugin/skills/overseer/SKILL.md` around guidance-first, roster-agnostic catalog selection, explicit `workerId`/`purpose` usage, root-cause batching and rework stop-loss, and pre-rework evidence verification.
+
+### Fixed
+- **ACP Multi-Step Summary/Preview Distortion**: Tracked the post-tool tail segment in `acp-lifecycle.ts` and shared `stripTopLevelOvsrActionFences` from `@ovsr/protocol` so multi-step ACP runs derive `summary` and `preview` from the final post-tool prose (falling back safely to full text when empty or action-only) while keeping `reportText` / `report.md` completely lossless and delegating final preview truncation to Sidecar.
+
 ## [5.0.0]
 
 ### Changed

@@ -6,7 +6,7 @@
 
 - **标准 Windows 路径**：`%USERPROFILE%\.gemini\antigravity\plugin_data\agy-overseer\workers.json`（即 `PLUGIN_DATA/workers.json`）。
 - **如何修改**：首次配置时直接新建该文件（UTF-8 编码、合法 JSON、不超过 1 MiB）；已有文件建议先备份再修改，并把顶层 `revision` 正整数加 1。
-- **何时生效**：每次查询 Worker 目录或发起协作时自动按需热加载，**无需重启应用**。文件缺失时使用内置默认 4 档（`worker`、`heavy-worker`、`agy-expert` 绑定 `agy-acp`；`gpt-expert` 绑定 `codex-gpt`）。
+- **何时生效**：每次查询 Worker 目录或发起协作时自动按需热加载，**无需重启应用**。文件缺失时使用内置默认 4 槽（`worker`、`heavy-worker`、`agy-expert` 绑定 `agy-acp`；`gpt-expert` 绑定 `codex-gpt`）。
 - **如何验证**：保存后在对话中输入*“列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”*（或调用 `overseer_query(view:"projects", includeWorkers:true)`），核对返回的 `workersRevision`、`driverPriority`、各 Worker 可用状态与 `workerWarnings`。
 
 > 旧版 `schemaVersion: 1` 配置仍会在内存中只读归一化兼容，绝不擅自回写磁盘；使用槽位改绑、`driverPriority`、`memoryScope` 或 `inlinePeer` 时请使用 **`schemaVersion: 2`**。

@@ -368,3 +368,48 @@ export function parseOvsrAction(
   scanner.push(reportText);
   return scanner.finish(options);
 }
+
+/**
+ * 复用权威围栏扫描状态机剔除已闭合的顶层 ovsr-action 围栏（兼容反引号/波浪号、长度 >=3、前置空格与大小写变体），
+ * 保留非顶层示例围栏与未闭合文本；供摘要/预览提取与协议层保持单一真源。
+ */
+export function stripTopLevelOvsrActionFences(text: string): string {
+  const state: FenceScannerState = {
+    inFence: false,
+    fenceChar: '',
+    fenceLen: 0,
+    fenceLang: '',
+    fenceNested: false,
+    fenceBodyLines: [],
+    fenceBodyBytes: 0,
+    fenceBodyOversized: false,
+    listContentIndent: null,
+    actionBlocks: [],
+    sawNonWhitespaceAfterAction: false,
+    pendingLine: '',
+  };
+  const keptLines: string[] = [];
+  let pendingActionLines: string[] = [];
+  const isTopLevelActionFence = (): boolean =>
+    state.inFence && !state.fenceNested && state.fenceLang === 'ovsr-action';
+
+  for (const rawLine of text.split('\n')) {
+    const wasInTopAction = isTopLevelActionFence();
+    processCompleteLine(state, rawLine);
+    const nowInTopAction = isTopLevelActionFence();
+
+    if (!wasInTopAction && nowInTopAction) {
+      pendingActionLines = [rawLine];
+    } else if (wasInTopAction && nowInTopAction) {
+      pendingActionLines.push(rawLine);
+    } else if (wasInTopAction && !nowInTopAction) {
+      pendingActionLines = [];
+    } else {
+      keptLines.push(rawLine);
+    }
+  }
+  if (pendingActionLines.length > 0) {
+    keptLines.push(...pendingActionLines);
+  }
+  return keptLines.join('\n').trim();
+}
