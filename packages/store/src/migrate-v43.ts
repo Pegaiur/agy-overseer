@@ -7,7 +7,7 @@ import { parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } fro
 export type OpenReadOnlyDb = (filePath: string) => SqliteDatabaseLike;
 
 const EXPECTED_V43_TABLES = Object.freeze(['cases', 'workspaces', 'posts', 'runs'] as const);
-const LEGACY_V43_POST_KINDS: ReadonlySet<string> = new Set([
+const LEGACY_V43_POST_KINDS = Object.freeze([
   'control',
   'delivery',
   'solicit',
@@ -15,7 +15,35 @@ const LEGACY_V43_POST_KINDS: ReadonlySet<string> = new Set([
   'ask',
   'handover',
   'broadcast',
-]);
+] as const);
+const LEGACY_V43_POST_KIND_SET: ReadonlySet<string> = new Set(LEGACY_V43_POST_KINDS);
+
+const LEGACY_V43_RUN_PURPOSES = Object.freeze(['research', 'implement', 'review'] as const);
+const LEGACY_V43_RUN_PURPOSE_SET: ReadonlySet<string> = new Set(LEGACY_V43_RUN_PURPOSES);
+
+const EXPECTED_TABLE_COLUMNS: Readonly<Record<(typeof EXPECTED_V43_TABLES)[number], readonly string[]>> = {
+  cases: [
+    'id', 'template', 'project_id', 'project_root', 'title', 'brief',
+    'actor_subject', 'conversation_id', 'config_json', 'members_json',
+    'state', 'reason', 'revision', 'segment', 'remaining_runs', 'return_holds_json',
+    'current_v', 'current_q', 'created_at', 'updated_at', 'closed_at',
+  ],
+  workspaces: [
+    'id', 'checkout_key', 'checkout_root', 'repo_key', 'kind', 'base_commit',
+    'owner_case_id', 'writer_run_id', 'lifecycle_json', 'created_at', 'updated_at',
+  ],
+  posts: [
+    'id', 'case_id', 'segment', 'kind', 'from_member', 'to_members_json',
+    'ref_post_id', 'source_run_id', 'request_id', 'payload_json', 'receipt_json', 'created_at',
+  ],
+  runs: [
+    'id', 'case_id', 'segment', 'trigger_post_id', 'member_id', 'workspace_id',
+    'adapter', 'purpose', 'access', 'instance_id', 'input_json', 'execution_json',
+    'binding_json', 'session_key', 'memory_key', 'turn_id', 'status', 'reason',
+    'send_state', 'activity_text', 'result_json',
+    'created_at', 'started_at', 'updated_at', 'ended_at', 'released_at',
+  ],
+};
 
 const TIMESTAMP_COLUMNS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['cases', ['created_at', 'updated_at', 'closed_at']],
@@ -71,8 +99,9 @@ function listStrictFlags(db: SqliteDatabaseLike): Map<string, boolean> {
   return flags;
 }
 
-function extractPostsKindValues(postsSql: string): string[] | null {
-  const match = /\bkind\s+IN\s*\(([^)]+)\)/i.exec(postsSql);
+function extractCheckInValues(tableSql: string, column: string): string[] | null {
+  const re = new RegExp(`\\b${column}\\s+IN\\s*\\(([^)]+)\\)`, 'i');
+  const match = re.exec(tableSql);
   if (!match) return null;
   const values: string[] = [];
   for (const m of match[1]!.matchAll(/'([^']+)'/g)) {
@@ -81,14 +110,26 @@ function extractPostsKindValues(postsSql: string): string[] | null {
   return values.length > 0 ? values : null;
 }
 
-/** 初步识别是否为现役 v4.3.0 账本候选（后续由 assertStrictLegacyV43Schema 强检全部表/STRICT/枚举/行）。 */
+function hasExactStringSet(actual: readonly string[] | null, expected: readonly string[]): boolean {
+  if (!actual) return false;
+  const actualSet = new Set(actual);
+  if (actualSet.size !== expected.length) return false;
+  return expected.every((v) => actualSet.has(v));
+}
+
+function readTableColumnNames(db: SqliteDatabaseLike, table: string): string[] {
+  const rows = db.prepare(`PRAGMA table_info(${table});`).all() as TableColumnInfo[];
+  return rows.map((r) => r.name).filter((n): n is string => typeof n === 'string');
+}
+
+/** 初步识别是否为现役 v4.3.0 账本候选（后续由 assertStrictLegacyV43Schema 强检全部表/列/STRICT/枚举/行）。 */
 export function isLegacyV43Schema(db: SqliteDatabaseLike): boolean {
   const createdType = readColumnType(db, 'cases', 'created_at');
-  const kindValues = extractPostsKindValues(readTableSql(db, 'posts'));
+  const kindValues = extractCheckInValues(readTableSql(db, 'posts'), 'kind');
   return createdType === 'INTEGER' && Array.isArray(kindValues) && kindValues.includes('solicit');
 }
 
-/** 强校验候选旧库完全符合受支持的 v4.3.0 DDL，拒绝混合 DDL、额外未知表、非 STRICT 或未知 posts.kind。 */
+/** 强校验候选旧库完全符合受支持的 v4.3.0 DDL，拒绝混合 DDL、多余/缺失列、额外表、非 STRICT 或异常枚举。 */
 function assertStrictLegacyV43Schema(db: SqliteDatabaseLike): void {
   const tables = listUserTables(db);
   const expectedSet = new Set<string>(EXPECTED_V43_TABLES);
@@ -112,6 +153,22 @@ function assertStrictLegacyV43Schema(db: SqliteDatabaseLike): void {
     );
   }
 
+  for (const table of EXPECTED_V43_TABLES) {
+    const actualCols = readTableColumnNames(db, table);
+    const expectedCols = EXPECTED_TABLE_COLUMNS[table];
+    if (!hasExactStringSet(actualCols, expectedCols)) {
+      const expSet = new Set(expectedCols);
+      const actSet = new Set(actualCols);
+      const extraCols = actualCols.filter((c) => !expSet.has(c));
+      const missingCols = expectedCols.filter((c) => !actSet.has(c));
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `拒绝迁移列集合不兼容的旧表 ${table}：多余列=[${extraCols.join(', ')}]，缺失列=[${missingCols.join(', ')}]。`,
+        { reason: 'incompatible_schema_ddl' },
+      );
+    }
+  }
+
   for (const [table, cols] of TIMESTAMP_COLUMNS) {
     for (const col of cols) {
       const colType = readColumnType(db, table, col);
@@ -125,34 +182,49 @@ function assertStrictLegacyV43Schema(db: SqliteDatabaseLike): void {
     }
   }
 
-  const kindValues = extractPostsKindValues(readTableSql(db, 'posts'));
-  if (!kindValues || !kindValues.includes('solicit')) {
+  const kindValues = extractCheckInValues(readTableSql(db, 'posts'), 'kind');
+  if (!hasExactStringSet(kindValues, LEGACY_V43_POST_KINDS)) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      '拒绝迁移：posts.kind 约束不符合 v4.3.0 规范。',
-      { reason: 'incompatible_schema_ddl' },
-    );
-  }
-  const unsupportedDeclared = kindValues.filter((k) => !LEGACY_V43_POST_KINDS.has(k));
-  if (unsupportedDeclared.length > 0) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `拒绝迁移混合 posts.kind 枚举：${unsupportedDeclared.join(', ')}。`,
+      `拒绝迁移：posts.kind 约束与 v4.3.0 七类枚举不完全一致（实际=[${(kindValues ?? []).join(', ')}]）。`,
       { reason: 'incompatible_schema_ddl' },
     );
   }
 
-  const distinctRows = db
+  const purposeValues = extractCheckInValues(readTableSql(db, 'runs'), 'purpose');
+  if (!hasExactStringSet(purposeValues, LEGACY_V43_RUN_PURPOSES)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `拒绝迁移：runs.purpose 约束与 v4.3.0 三类枚举不一致（实际=[${(purposeValues ?? []).join(', ')}]）。`,
+      { reason: 'incompatible_schema_ddl' },
+    );
+  }
+
+  const distinctKinds = db
     .prepare('SELECT DISTINCT kind FROM posts ORDER BY kind ASC')
     .all() as Array<{ kind?: unknown }>;
-  const unknownDataKinds = distinctRows
+  const unknownDataKinds = distinctKinds
     .map((r) => String(r.kind))
-    .filter((k) => !LEGACY_V43_POST_KINDS.has(k));
+    .filter((k) => !LEGACY_V43_POST_KIND_SET.has(k));
   if (unknownDataKinds.length > 0) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
       `拒绝迁移：posts 表含未知历史 kind：${unknownDataKinds.join(', ')}。`,
       { reason: 'legacy_unknown_post_kind' },
+    );
+  }
+
+  const distinctPurposes = db
+    .prepare('SELECT DISTINCT purpose FROM runs ORDER BY purpose ASC')
+    .all() as Array<{ purpose?: unknown }>;
+  const unknownPurposes = distinctPurposes
+    .map((r) => String(r.purpose))
+    .filter((p) => !LEGACY_V43_RUN_PURPOSE_SET.has(p));
+  if (unknownPurposes.length > 0) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `拒绝迁移：runs 表含非 v4.3.0 purpose：${unknownPurposes.join(', ')}。`,
+      { reason: 'incompatible_schema_ddl' },
     );
   }
 }
@@ -171,7 +243,7 @@ export function assertNativeV5SchemaColumns(db: SqliteDatabaseLike): void {
       }
     }
   }
-  const kindValues = extractPostsKindValues(readTableSql(db, 'posts'));
+  const kindValues = extractCheckInValues(readTableSql(db, 'posts'), 'kind');
   if (
     !kindValues ||
     !kindValues.includes('question') ||
@@ -296,22 +368,26 @@ function verifyBackupFile(backupPath: string, openReadOnly?: OpenReadOnlyDb): vo
   }
 }
 
+let backupSeq = 0;
+
 function ensureVerifiedColdBackup(
   db: SqliteDatabaseLike,
   dbPath: string,
   openReadOnly?: OpenReadOnlyDb,
 ): void {
   if (dbPath === ':memory:' || !fs.existsSync(dbPath)) return;
-  const backupPath = `${dbPath}.v43-backup.sqlite`;
-  if (fs.existsSync(backupPath)) {
-    verifyBackupFile(backupPath, openReadOnly);
-    return;
+  const primaryBackupPath = `${dbPath}.v43-backup.sqlite`;
+  let targetBackupPath = primaryBackupPath;
+  if (fs.existsSync(primaryBackupPath)) {
+    // 现存主冷备无效/零字节/符号链接时 Fail-Closed 拒迁；若有效则保留原冷备并为本次迁移另建最新冷备，防复用过期快照
+    verifyBackupFile(primaryBackupPath, openReadOnly);
+    targetBackupPath = `${dbPath}.v43-backup-${Date.now()}-${process.pid}-${++backupSeq}.sqlite`;
   }
-  const tmpPath = `${backupPath}.tmp-${process.pid}-${Date.now()}`;
+  const tmpPath = `${targetBackupPath}.tmp-${process.pid}-${Date.now()}-${++backupSeq}`;
   try {
     db.exec(`VACUUM INTO '${escapeSqlStringLiteral(tmpPath)}';`);
     verifyBackupFile(tmpPath, openReadOnly);
-    fs.renameSync(tmpPath, backupPath);
+    fs.renameSync(tmpPath, targetBackupPath);
   } catch (err) {
     try {
       fs.rmSync(tmpPath, { force: true });

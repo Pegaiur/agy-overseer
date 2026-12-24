@@ -14,6 +14,7 @@ import {
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
   assertAbsoluteLocalPathOrFileUri,
+  assertNoActiveLegacySidecar,
   createRuntimeLayout,
   drainLegacySidecar,
   foldPathKey,
@@ -593,6 +594,87 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
     );
   } finally {
     await new Promise<void>((resolve) => { srv.close(() => resolve()); srv.closeAllConnections?.(); });
+  }
+
+  // 4. 未识别 profile 拼写错误（gpt-expetr）必须被拒绝；maxRuns Schema 与运行时上限严格对齐 64
+  const defs = buildCanonicalToolDefinitions('release');
+  const caseDef = defs.find((d) => d.name === 'overseer_case')!;
+  const caseStartOneOf = (caseDef.inputSchema.oneOf ?? []).find(
+    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'start',
+  ) as Record<string, any>;
+  assert.equal(caseStartOneOf.properties.maxRuns.maximum, 64);
+  const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
+  const swStartOneOf = (swDef.inputSchema.oneOf ?? []).find(
+    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'start',
+  ) as Record<string, any>;
+  assert.equal(swStartOneOf.properties.maxRuns.maximum, 64);
+
+  const typoSidecar = await startSidecar({ layout, env: iso.env, driverRegistry: makeStubRegistry() });
+  try {
+    const mcp = createMcpServer({ layout, env: iso.env });
+    const resp = await mcp.handleMessage({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: {
+        name: 'overseer_dispatch',
+        arguments: { requestId: 'req-typo-slot', profile: 'gpt-expetr', prompt: 'oops typo', projectPath: repoDir },
+      },
+    });
+    const sc = (resp!.result as { structuredContent: { ok: boolean; error?: any } }).structuredContent;
+    assert.equal(sc.ok, false, '未识别的 profile 严禁默认派发为写任务');
+    assert.equal(sc.error.code, 'INVALID_INPUT');
+    assert.equal(sc.error.reason, 'unknown_worker_slot');
+  } finally {
+    await typoSidecar.close();
+  }
+
+  // 5. 健康检查返回 HTTP 503 或缺 instanceId 的 200 时均 Fail-Closed 不误判离线
+  let uncertainMode: 'always503' | 'missingInstanceId' = 'always503';
+  const uncertainDir = path.join(tmpRoot, 'uncertain-legacy-dir');
+  fs.mkdirSync(uncertainDir, { recursive: true });
+  const uSrv = http.createServer((req, res) => {
+    const pathname = (req.url ?? '/').split('?')[0];
+    if (req.method === 'GET' && pathname === '/v1/health') {
+      if (uncertainMode === 'always503') {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, activeRuns: 1 }));
+      return;
+    }
+    res.writeHead(202);
+    res.end();
+  });
+  await new Promise<void>((resolve) => uSrv.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = uSrv.address();
+    assert.ok(addr && typeof addr !== 'string');
+    fs.writeFileSync(
+      path.join(uncertainDir, 'sidecar-ipc.json'),
+      JSON.stringify({ ipcMajor: 4, version: '4.3.0', instanceId: 'leg-unc', port: addr.port }),
+      'utf8',
+    );
+    await assert.rejects(
+      () => assertNoActiveLegacySidecar(uncertainDir, { timeoutMs: 300 }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'legacy_sidecar_uncertain',
+    );
+    await assert.rejects(
+      () => drainLegacySidecar(uncertainDir, { timeoutMs: 300 }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'legacy_sidecar_uncertain',
+    );
+
+    uncertainMode = 'missingInstanceId';
+    await assert.rejects(
+      () => assertNoActiveLegacySidecar(uncertainDir, { timeoutMs: 300 }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'legacy_sidecar_uncertain',
+    );
+    await assert.rejects(
+      () => drainLegacySidecar(uncertainDir, { timeoutMs: 300 }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'legacy_sidecar_uncertain',
+    );
+  } finally {
+    await new Promise<void>((resolve) => { uSrv.close(() => resolve()); uSrv.closeAllConnections?.(); });
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

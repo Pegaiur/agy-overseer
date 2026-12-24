@@ -117,7 +117,9 @@ export function inferDispatchDefaultPurpose(params: {
 }): string | undefined {
   if (params.explicitPurpose) return params.explicitPurpose;
   if (params.slotId || params.hasResolvedSlot) {
-    return params.slotId === 'gpt-expert' ? 'research' : 'implement';
+    if (params.slotId === 'gpt-expert' || params.slotId === 'codex-gpt') return 'research';
+    if (params.slotId === 'agy-acp' || params.slotId === 'hermes-acp') return undefined;
+    return 'implement';
   }
   if (params.explicitAdapter === 'codex-gpt') return 'research';
   return undefined;

@@ -618,6 +618,101 @@ test('P0-1 Fail-Closed：未知混合 DDL、非 STRICT/附加表、部分 INTEGE
     } finally {
       afterSeq.close();
     }
+
+    // 6. 旧表含多余列 business_note -> incompatible_schema_ddl（严禁静默丢列）
+    const extraColPath = path.join(tmpRoot, 'extra-col.sqlite');
+    const ecDb = new DatabaseSync(extraColPath);
+    try {
+      ecDb.exec(LEGACY_V43_DDL.replace('closed_at INTEGER', 'closed_at INTEGER,\n  business_note TEXT'));
+    } finally {
+      ecDb.close();
+    }
+    await assert.rejects(
+      () => openStore(extraColPath),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INVALID_INPUT &&
+        err.reason === 'incompatible_schema_ddl',
+    );
+
+    // 7. posts.kind 缺 broadcast 或 runs.purpose 混入 consult -> incompatible_schema_ddl
+    const missBroadcastPath = path.join(tmpRoot, 'miss-broadcast.sqlite');
+    const mbDb = new DatabaseSync(missBroadcastPath);
+    try {
+      mbDb.exec(LEGACY_V43_DDL.replace(", 'broadcast'", ''));
+    } finally {
+      mbDb.close();
+    }
+    await assert.rejects(
+      () => openStore(missBroadcastPath),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INVALID_INPUT &&
+        err.reason === 'incompatible_schema_ddl',
+    );
+
+    const consultPurposePath = path.join(tmpRoot, 'consult-purpose.sqlite');
+    const cpDb = new DatabaseSync(consultPurposePath);
+    try {
+      cpDb.exec(LEGACY_V43_DDL.replace("'review')", "'review', 'consult')"));
+    } finally {
+      cpDb.close();
+    }
+    await assert.rejects(
+      () => openStore(consultPurposePath),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.INVALID_INPUT &&
+        err.reason === 'incompatible_schema_ddl',
+    );
+
+    // 8. 首次迁移因外键冲突回滚后，修复旧库并新增 Case 再重试：须生成包含新 Case 的最新有效冷备，不得仅复用旧冷备
+    const retryPath = path.join(tmpRoot, 'retry-backup.sqlite');
+    seedLegacyV43Database(
+      DatabaseSync,
+      retryPath,
+      repoDir,
+      path.join(tmpRoot, 'b.md'),
+      path.join(tmpRoot, 'p.md'),
+    );
+    const badFk = new DatabaseSync(retryPath);
+    try {
+      badFk.exec('PRAGMA foreign_keys = OFF;');
+      badFk.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, ref_post_id, payload_json, created_at) VALUES (99, 'missing-case', 1, 'reply', 'rev_b', 10, '{}', 1760000000000)`,
+      ).run();
+    } finally {
+      badFk.close();
+    }
+    await assert.rejects(
+      () => openStore(retryPath),
+      (err: unknown) => err instanceof ContractError && err.reason === 'legacy_migration_fk_violation',
+    );
+    const fixDb = new DatabaseSync(retryPath);
+    try {
+      fixDb.prepare('DELETE FROM posts WHERE id = 99').run();
+      fixDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, revision, segment, remaining_runs, created_at, updated_at)
+         VALUES ('case-v43-added-after-rollback', 'single', 'proj-v43', ?, 'Added', 'Added', '{}', '[]', 'closed', 1, 1, 0, 1760000000000, 1760000000000)`,
+      ).run(repoDir);
+    } finally {
+      fixDb.close();
+    }
+    const retryStore = await openStore(retryPath);
+    retryStore.close();
+    const freshBackups = fs
+      .readdirSync(tmpRoot)
+      .filter((f) => f.startsWith('retry-backup.sqlite.v43-backup-') && f.endsWith('.sqlite'));
+    assert.equal(freshBackups.length, 1, '重试迁移必须另建最新冷备副本');
+    const freshBakDb = new DatabaseSync(path.join(tmpRoot, freshBackups[0]!));
+    try {
+      const hasAdded = freshBakDb
+        .prepare('SELECT id FROM cases WHERE id = ?')
+        .get('case-v43-added-after-rollback') as { id?: string } | undefined;
+      assert.equal(hasAdded?.id, 'case-v43-added-after-rollback', '最新冷备必须包含修复后新增的 Case');
+    } finally {
+      freshBakDb.close();
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

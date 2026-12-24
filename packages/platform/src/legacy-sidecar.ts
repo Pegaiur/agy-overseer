@@ -215,8 +215,12 @@ async function probeLegacyHealthState(
   if (resp.body['ok'] !== true) {
     return { state: 'unhealthy', reason: 'health_not_ok' };
   }
-  if (resp.body['instanceId'] !== loaded.descriptor.instanceId) {
-    // 同端口已被其他实例占用，原旧版实例已退出
+  const reportedInstanceId = resp.body['instanceId'];
+  if (typeof reportedInstanceId !== 'string' || reportedInstanceId.trim().length === 0) {
+    return { state: 'unhealthy', reason: 'missing_instance_id' };
+  }
+  if (reportedInstanceId !== loaded.descriptor.instanceId) {
+    // 同端口已被另一可核验实例占用，原旧版实例已退出
     return { state: 'offline' };
   }
 
@@ -250,13 +254,24 @@ export async function probeActiveLegacySidecar(
   return checked.state === 'active' ? checked.probe : { active: false };
 }
 
-/** 启动前 Fail-Closed 阻断：检测到活跃旧版 Sidecar 时立即抛 BUSY，防止新旧双 Sidecar 并发写库。 */
+/** 启动前 Fail-Closed 阻断：检测到活跃或健康状态不确定的旧版 Sidecar 时立即抛 BUSY，防止新旧双 Sidecar 并发写库。 */
 export async function assertNoActiveLegacySidecar(
   pluginDataDir: string,
   options: { readonly timeoutMs?: number } = {},
 ): Promise<void> {
-  const probe = await probeActiveLegacySidecar(pluginDataDir, options);
-  if (!probe.active) return;
+  const checked = await probeLegacyHealthState(pluginDataDir, options);
+  if (checked.state === 'offline') return;
+  if (checked.state === 'unhealthy') {
+    throw new ContractError(
+      ERROR_CODES.BUSY,
+      `检测到旧版 Sidecar 健康检查异常（${checked.reason}），无法确认旧实例已停稳，拒绝并发启动。`,
+      {
+        reason: 'legacy_sidecar_uncertain',
+        details: { healthState: checked.reason, next: 'check_sidecar' },
+      },
+    );
+  }
+  const probe = checked.probe;
 
   const verText = probe.version ? `v${probe.version}` : 'legacy';
   throw new ContractError(
@@ -282,12 +297,23 @@ export async function drainLegacySidecar(
   pluginDataDir: string,
   options: { readonly timeoutMs?: number } = {},
 ): Promise<DrainLegacySidecarResult> {
-  const probe = await probeActiveLegacySidecar(pluginDataDir, {
+  const checked = await probeLegacyHealthState(pluginDataDir, {
     timeoutMs: Math.min(options.timeoutMs ?? DEFAULT_LEGACY_PROBE_TIMEOUT_MS, 2_000),
   });
-  if (!probe.active) {
+  if (checked.state === 'offline') {
     return { hadLegacy: false, drained: false };
   }
+  if (checked.state === 'unhealthy') {
+    throw new ContractError(
+      ERROR_CODES.BUSY,
+      `旧版 Sidecar 健康状态不确定（${checked.reason}），无法判定是否已停稳。`,
+      {
+        reason: 'legacy_sidecar_uncertain',
+        details: { healthState: checked.reason },
+      },
+    );
+  }
+  const probe = checked.probe;
 
   const totalTimeoutMs = options.timeoutMs ?? DEFAULT_LEGACY_DRAIN_TIMEOUT_MS;
   if ((probe.activeRuns ?? 0) > 0) {

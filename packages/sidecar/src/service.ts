@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
+  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
   isLegacyCompatibleCanonicalIntent,
@@ -414,6 +415,15 @@ export class SidecarService {
       });
       resolvedSlot = resolved.slot;
       executionSnapshot = resolved.executionSnapshot;
+    } else if (
+      requestedSlotId &&
+      !(CANONICAL_DRIVER_IDS as readonly string[]).includes(requestedSlotId)
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `未知的 worker/profile 槽位：${requestedSlotId}`,
+        { reason: 'unknown_worker_slot', details: { requestedSlotId } },
+      );
     }
 
     const { plan, inputPayload, commonLaunchMeta } = parseSingleDispatchPlan(input, actor, {

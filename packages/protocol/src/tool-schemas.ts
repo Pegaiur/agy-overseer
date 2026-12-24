@@ -135,7 +135,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         independentReview: Object.freeze({ type: 'boolean' }),
         peerMode: Object.freeze({ type: 'string', enum: ['inline', 'end_turn'] }),
         salonEnd: Object.freeze({ type: 'string', enum: ['unanimous', 'explicit'] }),
-        maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
+        maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64 }),
         maxReworks: Object.freeze({ type: 'integer', minimum: 0, maximum: 16 }),
         maxRounds: Object.freeze({ type: ['integer', 'null'], minimum: 1, maximum: 32 }),
         codexDefaultEphemeral: Object.freeze({ type: 'boolean' }),

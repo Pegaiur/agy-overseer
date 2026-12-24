@@ -517,7 +517,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
       assertValidatedDispatchExtras(obj);
       assertOptionalString(obj['sessionKey'], 'sessionKey');
       assertOptionalString(obj['memoryKey'], 'memoryKey');
-      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
+      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 64);
     }
     assertOptionalString(obj['actorSubject'], 'actorSubject');
     assertOptionalString(obj['conversationId'], 'conversationId');

@@ -139,7 +139,7 @@ const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
   sessionKey: Object.freeze({ type: 'string' }),
   memoryKey: Object.freeze({ type: 'string' }),
   requestId: Object.freeze({ type: 'string' }),
-  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
+  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64 }),
   actorSubject: Object.freeze({ type: 'string' }),
   conversationId: Object.freeze({ type: 'string' }),
   timeoutSec: TIMEOUT_SEC_PROP,
