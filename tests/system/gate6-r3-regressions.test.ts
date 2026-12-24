@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import { LIVE_WORKTREES_DIR_NAME, assertLiveIsolation } from '../../scripts/live.ts';
 import { resolveSidecarKernelMutexPath } from '../../scripts/takeover-helpers.ts';
 import {
@@ -18,7 +19,7 @@ import {
 } from '../../scripts/takeover-rehearsal.ts';
 
 function mkTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function acquireTestMutex(dataDir: string): Promise<net.Server> {
@@ -121,7 +122,7 @@ test('W6-R3-3：回退第二目录改名遭遇 EBUSY 时，两目录同步原子
 
     // 3. 注入改名故障：在替换 dataDir 时抛出 Windows EBUSY
     const failingRename = (oldPath: string, newPath: string): void => {
-      if (path.resolve(oldPath) === path.resolve(dataDir)) {
+      if (foldPathKey(realpathSafe(oldPath)) === foldPathKey(realpathSafe(dataDir))) {
         const err = new Error('EBUSY: resource busy or locked') as NodeJS.ErrnoException;
         err.code = 'EBUSY';
         throw err;

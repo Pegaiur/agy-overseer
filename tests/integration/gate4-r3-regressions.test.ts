@@ -14,12 +14,12 @@ import {
   type DriverStartContextPort,
   type StopEvidence,
 } from '@ovsr/protocol';
-import { createSignalsStore } from '@ovsr/platform';
+import { createSignalsStore, realpathSafe } from '@ovsr/platform';
 import { DriverRegistry } from '@ovsr/drivers';
 import { openStore } from '@ovsr/store';
 import { CaseEngine, SidecarService, WorkersConfigLoader } from '@ovsr/sidecar';
 
-const withTempDir = (prefix: string): string => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+const withTempDir = (prefix: string): string => realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 
 async function waitUntil(pred: () => boolean, timeoutMs = 8_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;

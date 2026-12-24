@@ -11,7 +11,7 @@ import {
   type DriverStartContextPort,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { createSignalsStore, foldPathKey } from '@ovsr/platform';
+import { createSignalsStore, foldPathKey, realpathSafe } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import {
   DriverRegistry,
@@ -24,7 +24,7 @@ import { createMcpServer } from '@ovsr/mcp';
 import { createNonWorkerEnv } from '../support/test-env.ts';
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 async function waitUntil(pred: () => boolean, timeoutMs = 6_000, msg = '等待超时'): Promise<void> {
