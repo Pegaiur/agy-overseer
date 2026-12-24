@@ -238,12 +238,16 @@ export function parseSingleDispatchPlan(
   const workspaceOpt = parseWorkspaceOption(input['workspace']);
   const actorObj = actor ? (actor as Record<string, unknown>) : {};
   const slot = options?.resolvedSlot;
-  const rawBrief =
-    typeof input['brief'] === 'string'
-      ? input['brief']
-      : typeof input['prompt'] === 'string'
-        ? input['prompt']
-        : '';
+  const explicitBrief = readStrictOptStr(input, 'brief', { allowEmpty: true });
+  const explicitPrompt = readStrictOptStr(input, 'prompt', { allowEmpty: true });
+  if (explicitBrief !== undefined && explicitPrompt !== undefined && explicitBrief !== explicitPrompt) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '字段 brief 与 prompt 冲突，请仅传其一或保持一致。',
+      { reason: 'conflicting_brief_prompt' },
+    );
+  }
+  const rawBrief = explicitBrief ?? explicitPrompt ?? '';
   const explicitAdapter = readStrictOptStr(input, 'adapter');
   const effectiveAdapter = options?.adapterOverride ?? slot?.adapter ?? explicitAdapter;
   const explicitModel = readStrictOptStr(input, 'model');

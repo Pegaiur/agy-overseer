@@ -1,6 +1,13 @@
 // packages/protocol/src/tools.ts — 10 个规范 MCP 工具权威定义与 _meta（仅服务端与 MCP 层消费，严禁 UI 导入）
 
 import { resolvePluginIdentity, type PluginProfile } from './identity.ts';
+import {
+  CASE_TOOL_SCHEMA,
+  DISPATCH_TOOL_SCHEMA,
+  QUERY_TOOL_SCHEMA,
+  STOP_TOOL_SCHEMA,
+  WAIT_TOOL_SCHEMA,
+} from './tool-schemas.ts';
 
 /** 5 个无头核心工具 + 5 个 Desktop 增配工具 = 精确 10 个规范 MCP 工具。 */
 export const CANONICAL_TOOL_NAMES = Object.freeze([
@@ -53,6 +60,7 @@ export interface ToolInputSchema {
   readonly required?: readonly string[];
   readonly additionalProperties?: boolean;
   readonly oneOf?: readonly Readonly<Record<string, unknown>>[];
+  readonly anyOf?: readonly Readonly<Record<string, unknown>>[];
 }
 
 export interface CanonicalToolDefinition {
@@ -61,12 +69,6 @@ export interface CanonicalToolDefinition {
   readonly inputSchema: ToolInputSchema;
   readonly _meta?: ToolDefinitionMeta;
 }
-
-const OPEN_OBJECT_SCHEMA: ToolInputSchema = Object.freeze({
-  type: 'object',
-  properties: Object.freeze({}),
-  additionalProperties: true,
-});
 
 const STRICT_EMPTY_SCHEMA: ToolInputSchema = Object.freeze({
   type: 'object',
@@ -111,6 +113,7 @@ const TIMEOUT_SEC_PROP = Object.freeze({
 
 const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   brief: Object.freeze({ type: 'string', minLength: 1 }),
+  prompt: Object.freeze({ type: 'string', minLength: 1 }),
   adapter: Object.freeze({ type: 'string' }),
   workerId: Object.freeze({ type: 'string' }),
   profile: Object.freeze({ type: 'string' }),
@@ -150,6 +153,11 @@ const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   timeoutSec: TIMEOUT_SEC_PROP,
 });
 
+const DISPATCH_BRIEF_OR_PROMPT_ANY_OF = Object.freeze([
+  Object.freeze({ required: Object.freeze(['brief']) }),
+  Object.freeze({ required: Object.freeze(['prompt']) }),
+]);
+
 const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
   type: 'object',
   oneOf: Object.freeze([
@@ -160,7 +168,8 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
         ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
         projectPath: Object.freeze({ type: 'string', minLength: 1 }),
       }),
-      required: Object.freeze(['brief', 'projectPath']),
+      required: Object.freeze(['projectPath']),
+      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
     // 2. dispatch + cwd
@@ -170,7 +179,8 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
         ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
         cwd: Object.freeze({ type: 'string', minLength: 1 }),
       }),
-      required: Object.freeze(['brief', 'cwd']),
+      required: Object.freeze(['cwd']),
+      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
     // 3. dispatch + projectId
@@ -180,14 +190,15 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
         ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
         projectId: Object.freeze({ type: 'string', minLength: 1 }),
       }),
-      required: Object.freeze(['brief', 'projectId']),
+      required: Object.freeze(['projectId']),
+      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
     // 4. dispatch（缺工作区由唯一 roots/list 或 reuse.workspaceId 解析）
     Object.freeze({
       type: 'object',
       properties: SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
-      required: Object.freeze(['brief']),
+      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
     // 5. case start
@@ -254,23 +265,23 @@ export function buildCanonicalToolDefinitions(
   return Object.freeze([
     {
       name: 'overseer_dispatch',
-      description: '派发单次 Worker 运行并返回运行标识。',
-      inputSchema: OPEN_OBJECT_SCHEMA,
+      description: '派发单次 Worker 运行并返回运行标识（兼容 brief 与 prompt 字段）。',
+      inputSchema: DISPATCH_TOOL_SCHEMA,
     },
     {
       name: 'overseer_case',
-      description: '管理多代理协作 Case（consult / review_loop / salon）的生命周期。',
-      inputSchema: OPEN_OBJECT_SCHEMA,
+      description: '管理多代理协作 Case（single / consult / review_loop / salon）的 start / pause / resume / close / release 生命周期。',
+      inputSchema: CASE_TOOL_SCHEMA,
     },
     {
       name: 'overseer_query',
-      description: '只读查询运行、Case、请求、产物或项目诊断视图。',
-      inputSchema: OPEN_OBJECT_SCHEMA,
+      description: '只读查询 10 视图（projects/list/detail/status/artifact/request/reconcile/case_list/case_detail/case_status；支持 projectPath 与 projection/detail）。',
+      inputSchema: QUERY_TOOL_SCHEMA,
     },
     {
       name: 'overseer_stop',
       description: '请求停止运行中的 Worker 或 Case 并执行停稳流程。',
-      inputSchema: OPEN_OBJECT_SCHEMA,
+      inputSchema: STOP_TOOL_SCHEMA,
       _meta: Object.freeze({
         ui: Object.freeze({
           visibility: Object.freeze(['model', 'app'] as const),
@@ -279,8 +290,8 @@ export function buildCanonicalToolDefinitions(
     },
     {
       name: 'overseer_wait',
-      description: '阻塞等待指定运行或 Case 的状态变化。',
-      inputSchema: OPEN_OBJECT_SCHEMA,
+      description: '阻塞等待指定运行、Case 阶段或请求 ID 的状态变化（5 态结果）。',
+      inputSchema: WAIT_TOOL_SCHEMA,
     },
     {
       name: 'overseer_open_board',

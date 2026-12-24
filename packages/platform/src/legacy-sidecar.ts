@@ -1,0 +1,302 @@
+// packages/platform/src/legacy-sidecar.ts — 现役 v4.3.0 旧版 Sidecar（sidecar-ipc.json）活跃探测、Fail-Closed 阻断与显式排空辅助
+
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+
+const LEGACY_DESCRIPTOR_FILE = 'sidecar-ipc.json';
+const MAX_LEGACY_DESCRIPTOR_BYTES = 64 * 1024;
+const MAX_LEGACY_HTTP_RESPONSE_BYTES = 64 * 1024;
+const DEFAULT_LEGACY_PROBE_TIMEOUT_MS = 1_500;
+const DEFAULT_LEGACY_DRAIN_TIMEOUT_MS = 8_000;
+
+export interface LegacySidecarDescriptor {
+  readonly port: number;
+  readonly instanceId: string;
+  readonly ipcMajor?: number;
+  readonly version?: string;
+}
+
+export type LegacySidecarProbeResult =
+  | {
+      readonly active: true;
+      readonly descriptorPath: string;
+      readonly port: number;
+      readonly instanceId: string;
+      readonly version: string | null;
+      readonly activeRuns: number | null;
+      readonly activeCases: number | null;
+      readonly draining: boolean | null;
+    }
+  | {
+      readonly active: false;
+    };
+
+export interface DrainLegacySidecarResult {
+  readonly hadLegacy: boolean;
+  readonly drained: boolean;
+  readonly instanceId?: string;
+  readonly version?: string | null;
+}
+
+function readLegacyDescriptorSafe(pluginDataDir: string): {
+  readonly descriptorPath: string;
+  readonly descriptor: LegacySidecarDescriptor;
+} | null {
+  const descriptorPath = path.join(pluginDataDir, LEGACY_DESCRIPTOR_FILE);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(descriptorPath);
+  } catch {
+    return null;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0 || stat.size > MAX_LEGACY_DESCRIPTOR_BYTES) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(descriptorPath, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const port = obj['port'];
+  const instanceId = obj['instanceId'];
+  if (
+    typeof port !== 'number' ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    typeof instanceId !== 'string' ||
+    instanceId.trim().length === 0
+  ) {
+    return null;
+  }
+  return {
+    descriptorPath,
+    descriptor: {
+      port,
+      instanceId: instanceId.trim(),
+      ipcMajor: typeof obj['ipcMajor'] === 'number' ? obj['ipcMajor'] : undefined,
+      version: typeof obj['version'] === 'string' ? obj['version'] : undefined,
+    },
+  };
+}
+
+function requestLegacyJson(options: {
+  readonly port: number;
+  readonly method: 'GET' | 'POST';
+  readonly urlPath: string;
+  readonly body?: Record<string, unknown>;
+  readonly timeoutMs: number;
+}): Promise<{ readonly statusCode: number; readonly body: Record<string, unknown> } | null> {
+  const serialized = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+  const headers: Record<string, string> = {
+    accept: 'application/json',
+    host: `127.0.0.1:${options.port}`,
+  };
+  if (serialized !== undefined) {
+    headers['content-type'] = 'application/json';
+    headers['content-length'] = String(Buffer.byteLength(serialized, 'utf8'));
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (
+      result: { readonly statusCode: number; readonly body: Record<string, unknown> } | null,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: options.port,
+        path: options.urlPath,
+        method: options.method,
+        headers,
+        timeout: options.timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_LEGACY_HTTP_RESPONSE_BYTES) {
+            req.destroy();
+            finish(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              finish({
+                statusCode: res.statusCode ?? 0,
+                body: parsed as Record<string, unknown>,
+              });
+              return;
+            }
+          } catch {
+            // 非法响应视为非活跃旧版 Sidecar
+          }
+          finish(null);
+        });
+        res.on('error', () => finish(null));
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on('error', () => finish(null));
+    if (serialized !== undefined) {
+      req.write(serialized);
+    }
+    req.end();
+  });
+}
+
+/**
+ * 探测 pluginDataDir 是否存在活跃运行的旧版（v4.3.0）Sidecar（sidecar-ipc.json + /v1/health 实例核验）。
+ * 仅当 HTTP 200 且 ok===true 且 instanceId 与描述文件严格一致时判为活跃，彻底避免陈旧文件或端口复用误判。
+ */
+export async function probeActiveLegacySidecar(
+  pluginDataDir: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<LegacySidecarProbeResult> {
+  const loaded = readLegacyDescriptorSafe(pluginDataDir);
+  if (!loaded) return { active: false };
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LEGACY_PROBE_TIMEOUT_MS;
+  const resp = await requestLegacyJson({
+    port: loaded.descriptor.port,
+    method: 'GET',
+    urlPath: '/v1/health',
+    timeoutMs,
+  });
+  if (!resp || resp.statusCode !== 200) return { active: false };
+  if (resp.body['ok'] !== true || resp.body['instanceId'] !== loaded.descriptor.instanceId) {
+    return { active: false };
+  }
+
+  return {
+    active: true,
+    descriptorPath: loaded.descriptorPath,
+    port: loaded.descriptor.port,
+    instanceId: loaded.descriptor.instanceId,
+    version:
+      typeof resp.body['version'] === 'string'
+        ? resp.body['version']
+        : (loaded.descriptor.version ?? null),
+    activeRuns: typeof resp.body['activeRuns'] === 'number' ? resp.body['activeRuns'] : null,
+    activeCases: typeof resp.body['activeCases'] === 'number' ? resp.body['activeCases'] : null,
+    draining: typeof resp.body['draining'] === 'boolean' ? resp.body['draining'] : null,
+  };
+}
+
+/** 启动前 Fail-Closed 阻断：检测到活跃旧版 Sidecar 时立即抛 BUSY，防止新旧双 Sidecar 并发写库。 */
+export async function assertNoActiveLegacySidecar(
+  pluginDataDir: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<void> {
+  const probe = await probeActiveLegacySidecar(pluginDataDir, options);
+  if (!probe.active) return;
+
+  const verText = probe.version ? `v${probe.version}` : 'legacy';
+  throw new ContractError(
+    ERROR_CODES.BUSY,
+    `检测到旧版 Sidecar（${verText}, port=${probe.port}, instanceId=${probe.instanceId}）仍在运行，禁止双 Sidecar 并发访问账本；请先排空并停稳旧版 Sidecar 后再启动。`,
+    {
+      reason: 'legacy_sidecar_active',
+      details: {
+        legacyInstanceId: probe.instanceId,
+        legacyPort: probe.port,
+        legacyVersion: probe.version,
+        activeRuns: probe.activeRuns,
+        activeCases: probe.activeCases,
+        draining: probe.draining,
+        next: 'check_sidecar',
+      },
+    },
+  );
+}
+
+/** 显式排空旧版 Sidecar（仅用于切换前准备/演练工具，绝不由运行时静默调用）。 */
+export async function drainLegacySidecar(
+  pluginDataDir: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<DrainLegacySidecarResult> {
+  const probe = await probeActiveLegacySidecar(pluginDataDir, {
+    timeoutMs: Math.min(options.timeoutMs ?? DEFAULT_LEGACY_PROBE_TIMEOUT_MS, 2_000),
+  });
+  if (!probe.active) {
+    return { hadLegacy: false, drained: false };
+  }
+
+  const totalTimeoutMs = options.timeoutMs ?? DEFAULT_LEGACY_DRAIN_TIMEOUT_MS;
+  if ((probe.activeRuns ?? 0) > 0) {
+    throw new ContractError(
+      ERROR_CODES.BUSY,
+      `旧版 Sidecar 仍有 ${probe.activeRuns} 个活跃运行未结束，拒绝排空停旧。`,
+      {
+        reason: 'legacy_sidecar_busy',
+        details: {
+          legacyInstanceId: probe.instanceId,
+          legacyPort: probe.port,
+          activeRuns: probe.activeRuns,
+        },
+      },
+    );
+  }
+
+  const resp = await requestLegacyJson({
+    port: probe.port,
+    method: 'POST',
+    urlPath: '/v1/admin/reload',
+    body: { ifInstanceId: probe.instanceId },
+    timeoutMs: Math.min(totalTimeoutMs, 3_000),
+  });
+  if (resp && resp.statusCode === 409) {
+    throw new ContractError(
+      ERROR_CODES.BUSY,
+      `旧版 Sidecar 拒绝排空（HTTP 409）：${String((resp.body['error'] as Record<string, unknown> | undefined)?.['message'] ?? 'busy')}`,
+      {
+        reason: 'legacy_sidecar_busy',
+        details: { legacyInstanceId: probe.instanceId, legacyPort: probe.port },
+      },
+    );
+  }
+
+  const deadline = Date.now() + totalTimeoutMs;
+  while (Date.now() < deadline) {
+    const check = await probeActiveLegacySidecar(pluginDataDir, { timeoutMs: 500 });
+    if (!check.active) {
+      return {
+        hadLegacy: true,
+        drained: true,
+        instanceId: probe.instanceId,
+        version: probe.version,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+
+  throw new ContractError(
+    ERROR_CODES.BUSY,
+    `等待旧版 Sidecar（instanceId=${probe.instanceId}）排空退出超时（${totalTimeoutMs}ms）。`,
+    {
+      reason: 'legacy_sidecar_drain_timeout',
+      details: { legacyInstanceId: probe.instanceId, legacyPort: probe.port },
+    },
+  );
+}

@@ -32,8 +32,8 @@
 - 双 Profile 身份源：`packages/protocol/src/identity.ts#PLUGIN_IDENTITY`、`packages/protocol/src/identity.ts#resolvePluginIdentity`、`packages/protocol/src/identity.ts#isPluginProfile`
 - 版本与错误契约：`packages/protocol/src/version.ts#OVERSEER_VERSION`、`packages/protocol/src/version.ts#IPC_MAJOR`、`packages/protocol/src/errors.ts#ERROR_CODES`、`packages/protocol/src/errors.ts#ContractError`
 - 浏览器白名单与工具表：`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/tools.ts#HOST_ONLY_TOOL_NAMES`
-- 路径布局与启动守卫：`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/layout.ts#assertIsolatedNextDataDir`、`packages/platform/src/layout.ts#realpathSafe`、`packages/platform/src/startup-guard.ts#assertRuntimeStartupGuards`、`packages/platform/src/startup-guard.ts#parsePluginCliPaths`
-- 统一 IPC 与诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/ipc.ts#readRuntimeState`、`packages/platform/src/doctor.ts#runDoctor`
+- 路径布局与启动守卫：`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/layout.ts#assertIsolatedNextDataDir`、`packages/platform/src/layout.ts#decodeLocalPathOrFileUri`、`packages/platform/src/layout.ts#realpathSafe`、`packages/platform/src/startup-guard.ts#assertRuntimeStartupGuards`、`packages/platform/src/startup-guard.ts#parsePluginCliPaths`
+- 统一 IPC、旧版共存守卫与诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/ipc.ts#readRuntimeState`、`packages/platform/src/legacy-sidecar.ts#assertNoActiveLegacySidecar`、`packages/platform/src/legacy-sidecar.ts#drainLegacySidecar`、`packages/store/src/legacy-lock.ts#assertNoActiveLegacySidecarLock`、`packages/platform/src/doctor.ts#runDoctor`
 
 ### 服务端双入口与 `@ovsr/ui` 8+1 模块
 - 存储与驱动：`packages/store/src/index.ts#openStore`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/codex-gpt.ts#createCodexGptDriver`、`packages/drivers/src/hermes-acp.ts#createHermesAcpDriver`
@@ -137,6 +137,7 @@ flowchart LR
 | `instanceId` 或 `profile` 不匹配 | Sidecar HTTP `409` / `SidecarLauncher` / `IpcClient` | `INSTANCE_MISMATCH` | 立即拒收，杜绝跨通道与跨实例串台 |
 | `isWrite: true` 发后断线或超时 | `IpcClient#request` | `WRITE_UNCERTAIN` | `retryable: false`，严禁自动重投 |
 | 同 `PLUGIN_DATA` 并发启动 | `startSidecar` 内核排他端点 | `BUSY` 或安全复用 | 崩溃由内核自动回收，保证单一活跃 Sidecar |
+| 旧版 `v4.3.0` Sidecar 在线共存 | `SidecarLauncher` / `startSidecar` 双检 `sidecar-ipc.json` 与 `sidecar-lock.sqlite` | `BUSY`（`legacy_sidecar_active` / `legacy_sidecar_lock_active`） | Fail-Closed，须显式停稳旧版再启动，杜绝双 Sidecar 写库 |
 
 ### 5. 离线校验命令与 Gate 5 / Gate 6 必打穿接缝
 

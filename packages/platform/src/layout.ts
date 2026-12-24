@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ContractError,
   ERROR_CODES,
@@ -49,6 +50,23 @@ function nonEmptyPath(value: string | undefined): string | undefined {
 }
 
 export type RealpathResolver = (filePath: string) => string;
+
+/** 解码本地路径或 file:// URI；遇到非法/非本地 file:// URI 立即 Fail-Closed 抛 INVALID_INPUT。 */
+export function decodeLocalPathOrFileUri(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!/^file:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    return fileURLToPath(trimmed);
+  } catch (cause) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `非法的本地 file:// 路径 URI：${trimmed}`,
+      { cause, reason: 'invalid_file_uri' },
+    );
+  }
+}
 
 /**
  * 唯一安全路径规范化出口：
@@ -111,6 +129,7 @@ export function assertIsolatedNextDataDir(
     path.join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-overseer'),
     path.join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-overseer-data'),
     path.join(resolvedHome, '.gemini', 'antigravity', 'plugins', 'agy-overseer'),
+    path.join(resolvedHome, '.gemini', 'antigravity', 'plugin_data', 'agy-overseer'),
     path.join(resolvedHome, '.codex'),
     path.join(resolvedHome, '.hermes'),
     path.join(resolvedTemp, 'agy-overseer-data'),

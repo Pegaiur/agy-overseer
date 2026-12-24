@@ -14,7 +14,7 @@ import {
   type WorkerSlotSpec,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
+import { decodeLocalPathOrFileUri, foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
 import type { ReconcileCodexOptions } from '@ovsr/drivers';
 import type { WorktreeRetentionVerifier } from '@ovsr/store';
 import {
@@ -231,7 +231,7 @@ export class SidecarService {
     const { explicitPath, explicitProjectId } = validateWorkspaceSelectors(input);
 
     if (explicitPath) {
-      return { cwd: realpathSafe(explicitPath) };
+      return { cwd: realpathSafe(decodeLocalPathOrFileUri(explicitPath)) };
     }
     if (explicitProjectId) {
       const projects = this.#store.listProjects();

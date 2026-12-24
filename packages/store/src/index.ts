@@ -16,6 +16,7 @@ import {
 } from '@ovsr/protocol';
 import { realpathSafe } from '@ovsr/platform';
 import type { NodeSqliteModuleLike } from './db-types.ts';
+import { assertNoActiveLegacySidecarLock } from './legacy-lock.ts';
 import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
@@ -227,6 +228,7 @@ export {
   FULL_DEFAULT_LIMIT,
   LIST_MAX_LIMIT,
   STORE_SCHEMA_VERSION,
+  assertNoActiveLegacySidecarLock,
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
   checkSessionAndMemoryConflicts,

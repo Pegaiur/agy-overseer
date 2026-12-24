@@ -28,7 +28,7 @@
 - 计划与回合：`packages/protocol/src/case-plan.ts#compileCasePlan`、`packages/protocol/src/case-plan-members.ts#compileCaseMembers`、`packages/protocol/src/turn-context.ts#computeReworkCycleStats`、`packages/protocol/src/turn-context.ts#inheritTurnContext`
 - 动作与退出：`packages/protocol/src/ovsr-action.ts#parseOvsrAction`、`packages/protocol/src/ovsr-action.ts#createOvsrActionScanner`、`packages/protocol/src/exit-boundary.ts#buildProtocolExitFact`、`packages/protocol/src/exit-boundary.ts#buildProtocolExitEnvelope`、`packages/protocol/src/exit-boundary.ts#computeProtocolSuggestedActions`
 - 仲裁与恢复：`packages/protocol/src/protocol-decisions.ts#decideReviewGather`、`packages/protocol/src/protocol-decisions.ts#decideConsultGather`、`packages/protocol/src/protocol-decisions.ts#decideReworkSettlement`、`packages/protocol/src/salon-decisions.ts#decideSalonTurn`、`packages/protocol/src/resume-plan.ts#resolveResumePlan`
-- 工具与 UI 白名单：`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`
+- 工具与 UI 白名单：`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/tool-schemas.ts#QUERY_TOOL_SCHEMA`、`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`
 
 ### 存储写路径、盲审过滤与双游标看板查询（`@ovsr/store`）
 - 多代理写路径：`packages/store/src/writes-case-multi.ts#startMultiMemberCaseTx`、`packages/store/src/writes-advance.ts#settleRunAndAdvanceWithSavepointTx`、`packages/store/src/writes-resume.ts#resumeCaseTx`、`packages/store/src/writes-case-reserve.ts#reserveCaseRunsTx`、`packages/store/src/writes-case-reserve.ts#reserveInlinePeerAskTx`
@@ -82,16 +82,16 @@
 
 | `query` 视图 | 关键入参 | 投影输出与盲审边界 |
 | :--- | :--- | :--- |
-| `projects` | `includeActivity?`, `includeWorkers?` | 返回 `projects[]` + `workspaces[]`，可选附活跃/工作树计数与 Workers 能力快照 |
-| `list` | `projectId?`, `conversationId?`, `adapter?`, `status?`, `threadId?`, `detail?`, `limit=1..50`, `cursor?` | `compact` 默认 12 条按 6144B 缩页重算游标；外部按 `threadId` 过滤排除隐藏盲审与临时轮防侧信道 |
+| `projects` | `projectPath?`, `includeActivity?`, `includeWorkers?` | 返回 `projects[]` + `workspaces[]`（传 `projectPath` 时按工作区筛选并附 `focusPath`），可选附活跃/工作树计数与 Workers 能力快照 |
+| `list` | `projectId?`, `projectPath?`, `conversationId?`, `adapter?`, `status?`, `threadId?`, `detail?`/`projection?`, `limit=1..50`, `cursor?` | `compact` 默认 12 条按 6144B 缩页重算游标；外部按 `threadId` 过滤排除隐藏盲审与临时轮防侧信道 |
 | `status` | `runId` | 返回运行状态投影；仅可见且持久化绑定的 `codex-gpt` 附 `threadId`，隐藏 Run 掩蔽 `activityText` |
 | `detail` | `runId` | 经盲审过滤的完整 Run + `projectId`/`projectRoot`/`workspace`；隐藏时清空 `input`/`binding`/`result` |
 | `artifact` | `runId` / `postId` 二选一，`kind=report\|diff`，`offset>=0`，`limit=4..65536` | UTF-8 码点对齐字节分页；**磁盘读取前先经盲审拦截**，隐藏时返 `content=null, hidden=true` |
 | `request` | `requestId` | 还原原始受理回执，外部视角剥离 `canonicalIntent` 与敏感会话键 |
 | `reconcile` | `runId` | 仅持久化且已绑定 `threadId` 的 `codex-gpt` 可用；未公开盲审 Run 拒绝报 `blind_review_pending` |
-| `case_list` | `projectId?`, `conversationId?`, `state?`, `template?`, `detail?`, `limit=1..50`, `cursor?` | `compact` 默认 12 条按 6144B 缩页重算游标（不含完整 V/Q） |
+| `case_list` | `projectId?`, `projectPath?`, `conversationId?`, `state?`, `template?`, `detail?`/`projection?`, `limit=1..50`, `cursor?` | `compact` 默认 12 条按 6144B 缩页重算游标（不含完整 V/Q） |
 | `case_status` | `caseId` | 输出 `state/revision/segment/waitId/remainingRuns/currentV/currentQ/blindReviewPending/blockingBlind/unresolvedRunIds/exit` |
-| `case_detail` | `caseId`, `afterPostId>=0`, `limit=1..500`, `detail=compact\|full` | `full` 含 `posts`/`runs`/`workspaces`/`returnHolds`；`compact` 取当前分页结果末 12 帖，成员剥离敏感键 |
+| `case_detail` | `caseId`, `afterPostId>=0`, `limit=1..500`, `detail`/`projection=compact\|full` | `full` 含 `posts`/`runs`/`workspaces`/`returnHolds`；`compact` 取当前分页结果末 12 帖，成员剥离敏感键 |
 
 ### 4. Store 看板双重遮罩、双游标分页与 Desktop 增配 5 工具
 

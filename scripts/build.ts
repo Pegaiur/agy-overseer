@@ -214,12 +214,13 @@ export function buildBundledRulesAgents(
 
   const identity = resolvePluginIdentity(profile);
   return [
-    `# ${identity.displayName} — 插件运行规则`,
+    `# ${identity.displayName} — 协作与运行规则`,
     '',
-    '- **纯竞态内核**：目录访问、文件读写与工具审批由宿主 Harness 负责；AGY Overseer 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。',
-    '- **防滑向 Orca 红线**：禁止将 Overseer 扩展为通用命令透传器、PTY 终端、聊天窗口或自动 `git merge/push` 编排器。',
-    `- **单飞与通道隔离**：使用独立 \`PLUGIN_DATA\`、规范 MCP Server 标识（\`${identity.mcpServerName}\`）与临时工作树目录（\`%TEMP%\\${identity.worktreeDirName}\`），严禁跨实例串台。`,
-    '- **状态真实性**：写请求发出后若遇断线或超时，严禁自动重投；须先经只读 `overseer_query` 核实账本状态。',
+    '- **纯竞态内核与防滑向 Orca 红线**：目录访问、文件读写与工具审批归宿主 Harness；插件仅守并发竞态、状态真实性、防递归与本地 IPC 防串台，严禁扩展为通用命令透传器、PTY 终端或自动 `git merge/push` 编排器。',
+    '- **查账、等待与写后核实**：查进度直接用 `overseer_query` 或 `overseer_open_board`，等结果用 `overseer_submit_wait`/`overseer_wait`（禁定时/轮询；`waiting` 映射 `awaiting_human` 附精简 `exit` 与 `unresolvedRunIds`）。每次写操作用唯一 `requestId`（禁 `salon.` 前缀）；写后遇 `WRITE_UNCERTAIN` 先查 `query(view:"request")`，严禁盲目重投。',
+    '- **并发与 worktree 授权**：只读并行，同检出写冲突返 `BUSY`；新建 `worktree` 须经用户明确授权（非本轮点名且无风险时调 `ask_question` 且必含等待避让），严禁静默建树、清理、合并或推送；既有工作树可经 `workspace.mode="reuse"` 重挂返工。',
+    '- **委托控制、盲审与收尾**：协作统一经 `overseer_case`（`single`/`consult`/`review_loop`/`salon`）按 `expectedRevision` 续停结与 `release`；出点分 4 类（`converged`/`needs_ruling`/`fault`/`interrupted`），歧义出点须按 `suggestedActions` 显式传 `next` 或 `close`。盲审齐卷广播前禁剧透与临时互通；`unknown` 遗留占位确认停稳后按原 `runId` 显式 `release`。',
+    `- **驱动策略与单飞隔离**：\`codex-gpt\` 在 \`single\` 与普通非盲 \`consult\` 默认 \`ephemeral: true\`（需核实续聊显式传 \`ephemeral: false\`），\`salon\` 与作者主线程默认持久，强制隔离轮恒为临时；Hermes 缺失 CLI 时诚实披露 \`available: false\`。单飞运行使用独立 \`PLUGIN_DATA\`、\`${identity.mcpServerName}\` 与 \`%TEMP%\\${identity.worktreeDirName}\`，Worker 严禁递归派单。`,
     '',
   ].join('\n');
 }

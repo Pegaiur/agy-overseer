@@ -3,6 +3,7 @@
 export {
   assertIsolatedNextDataDir,
   createRuntimeLayout,
+  decodeLocalPathOrFileUri,
   parseProfileFlag,
   realpathSafe,
   type RealpathResolver,
@@ -10,6 +11,15 @@ export {
   type RuntimeLayoutOptions,
   type RuntimeMode,
 } from './layout.ts';
+
+export {
+  assertNoActiveLegacySidecar,
+  drainLegacySidecar,
+  probeActiveLegacySidecar,
+  type DrainLegacySidecarResult,
+  type LegacySidecarDescriptor,
+  type LegacySidecarProbeResult,
+} from './legacy-sidecar.ts';
 
 export {
   INSTANCE_ID_HEADER,

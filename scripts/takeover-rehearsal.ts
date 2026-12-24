@@ -144,6 +144,7 @@ export function assertRehearsalPathIsolated(
     path.join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-overseer'),
     path.join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-overseer-data'),
     path.join(resolvedHome, '.gemini', 'antigravity', 'plugins', 'agy-overseer'),
+    path.join(resolvedHome, '.gemini', 'antigravity', 'plugin_data', 'agy-overseer'),
     path.join(resolvedHome, '.gemini', 'config', 'config.json'),
     path.join(resolvedHome, '.codex'),
     path.join(resolvedHome, '.hermes'),

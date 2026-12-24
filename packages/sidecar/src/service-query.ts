@@ -9,6 +9,7 @@ import {
   type RunStatus,
   type StorePort,
 } from '@ovsr/protocol';
+import { decodeLocalPathOrFileUri } from '@ovsr/platform';
 import { reconcileCodexRun, type ReconcileCodexOptions } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 import { WorkersConfigLoader } from './workers.ts';
@@ -28,6 +29,47 @@ function asOptBool(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
 }
 
+const QUERY_PROJECT_PATH_VIEWS = new Set(['projects', 'list', 'case_list']);
+
+function resolveQueryDetailMode(input: Record<string, unknown>): 'compact' | 'full' | undefined {
+  const detail = asOptStr(input['detail']);
+  const projection = asOptStr(input['projection']);
+  if (detail !== undefined && detail !== 'compact' && detail !== 'full') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, "字段 detail 仅允许 'compact' 或 'full'。");
+  }
+  if (projection !== undefined && projection !== 'compact' && projection !== 'full') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, "字段 projection 仅允许 'compact' 或 'full'。");
+  }
+  if (detail !== undefined && projection !== undefined && detail !== projection) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '字段 detail 与 projection 冲突，请仅传其一或保持一致。',
+      { reason: 'conflicting_projection_detail' },
+    );
+  }
+  return detail ?? projection;
+}
+
+function resolveQueryProjectPath(input: Record<string, unknown>, view: string): string | undefined {
+  const projectPath = asOptStr(input['projectPath']);
+  if (projectPath === undefined) return undefined;
+  if (!QUERY_PROJECT_PATH_VIEWS.has(view)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `query(${view}) 不支持 projectPath 筛选参数。`,
+      { reason: 'unsupported_project_path_view', details: { view } },
+    );
+  }
+  if (asOptStr(input['projectId'])) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'projectPath 与 projectId 互斥，禁止同时传入。',
+      { reason: 'conflicting_workspace_selectors' },
+    );
+  }
+  return decodeLocalPathOrFileUri(projectPath);
+}
+
 /** 统一处理全部 10 个 overseer_query 视图（全出口经单一盲审过滤器输出，含热读 workers.json 与真实离线 reconcile）。 */
 export async function handleFullQueryView(params: {
   readonly input: Record<string, unknown>;
@@ -39,6 +81,8 @@ export async function handleFullQueryView(params: {
   const { input, store, drivers, workersLoader, reconcileOptions } = params;
   const fullStore = store as Partial<StoreHandle>;
   const view = asOptStr(input['view']) ?? 'projects';
+  const detailMode = resolveQueryDetailMode(input);
+  const projectPath = resolveQueryProjectPath(input, view);
 
   switch (view) {
     case 'request': {
@@ -111,7 +155,6 @@ export async function handleFullQueryView(params: {
       if (!caseId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_detail) 必须指定 caseId。');
       }
-      const detailMode = asOptStr(input['detail']) as 'compact' | 'full' | undefined;
       const found = fullStore.queryCaseDetailView
         ? fullStore.queryCaseDetailView(caseId, {
             afterPostId: asOptNum(input['afterPostId']),
@@ -132,11 +175,12 @@ export async function handleFullQueryView(params: {
       if (fullStore.queryListRunsView) {
         return fullStore.queryListRunsView({
           projectId: asOptStr(input['projectId']),
+          projectPath,
           conversationId: asOptStr(input['conversationId']),
           adapter: asOptStr(input['adapter']),
           status: asOptStr(input['status']) as RunStatus | undefined,
           threadId: asOptStr(input['threadId']),
-          detail: asOptStr(input['detail']) as 'compact' | 'full' | undefined,
+          detail: detailMode,
           limit: asOptNum(input['limit']),
           cursor: asOptStr(input['cursor']),
           viewer: 'external',
@@ -154,10 +198,11 @@ export async function handleFullQueryView(params: {
       if (fullStore.queryCaseListView) {
         return fullStore.queryCaseListView({
           projectId: asOptStr(input['projectId']),
+          projectPath,
           conversationId: asOptStr(input['conversationId']),
           state: asOptStr(input['state']) as CaseState | undefined,
           template: asOptStr(input['template']) as CaseTemplate | undefined,
-          detail: asOptStr(input['detail']) as 'compact' | 'full' | undefined,
+          detail: detailMode,
           limit: asOptNum(input['limit']),
           cursor: asOptStr(input['cursor']),
         });
@@ -192,6 +237,7 @@ export async function handleFullQueryView(params: {
           ? ((await loader.buildCatalogProjection(drivers)) as unknown as Readonly<Record<string, unknown>>)
           : undefined;
         return fullStore.queryProjectsView({
+          projectPath,
           includeActivity: asOptBool(input['includeActivity']),
           includeWorkers,
           workersSnapshot,

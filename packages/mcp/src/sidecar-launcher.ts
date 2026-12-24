@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { ContractError, ERROR_CODES, IPC_MAJOR } from '@ovsr/protocol';
 import {
   IpcClient,
+  assertNoActiveLegacySidecar,
   readRuntimeState,
   type RuntimeLayout,
   type SidecarRuntimeInfo,
@@ -114,6 +115,9 @@ export class SidecarLauncher {
   async #ensureSidecarInternal(): Promise<SidecarRuntimeInfo> {
     const existing = await probeRuntime(this.#layout);
     if (existing) return existing;
+
+    // 防止在现役 v4.3.0 Sidecar 仍在线运行于同一数据目录时拉起新版双写 SQLite
+    await assertNoActiveLegacySidecar(this.#layout.pluginDataDir);
 
     if (!fs.existsSync(this.#sidecarEntryPath)) {
       throw new ContractError(

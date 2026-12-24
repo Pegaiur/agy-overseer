@@ -1,6 +1,5 @@
-// packages/store/src/queries-views.ts — 10 视图完整存储层投影（6144B compact 缩页、artifact 读盘前盲审拦截、projects/reconcile）
+// packages/store/src/queries-views.ts — 10 视图完整存储层投影（6144B compact 缩页、projectPath 筛选与 projects/list/case_list/status/detail）
 
-import fs from 'node:fs';
 import {
   ContractError,
   ERROR_CODES,
@@ -8,11 +7,27 @@ import {
   type CaseTemplate,
   type RunStatus,
 } from '@ovsr/protocol';
+import { decodeLocalPathOrFileUri, realpathSafe } from '@ovsr/platform';
+import {
+  collectCaseCandidatePaths,
+  decodeAndFoldBoardPath,
+  resolveBoardWorkspaceMatchPaths,
+  rowMatchesWorkspacePaths,
+} from './board-cursor.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
+  ARTIFACT_DEFAULT_LIMIT,
+  ARTIFACT_MAX_LIMIT,
+  ARTIFACT_MIN_LIMIT,
+  alignUtf8End,
+  queryArtifactView,
+  queryReconcileTargetRead,
+  type QueryArtifactInput,
+  type QueryArtifactViewResult,
+} from './queries-views-extra.ts';
+import {
   buildBlindVisibilityContext,
-  checkArtifactBlindBlock,
   filterRunStatusForViewer,
   type BlindVisibilityContext,
   type VisibilityViewer,
@@ -39,9 +54,7 @@ export const COMPACT_LIST_BYTE_BUDGET = 6144 as const;
 export const COMPACT_DEFAULT_LIMIT = 12 as const;
 export const FULL_DEFAULT_LIMIT = 30 as const;
 export const LIST_MAX_LIMIT = 50 as const;
-export const ARTIFACT_DEFAULT_LIMIT = 4096 as const;
-export const ARTIFACT_MIN_LIMIT = 4 as const;
-export const ARTIFACT_MAX_LIMIT = 65536 as const;
+const PATH_FILTER_BATCH_MIN = 64;
 
 interface ViewCursor {
   readonly updatedAt: string;
@@ -73,7 +86,6 @@ function normalizeViewListLimit(detail: 'compact' | 'full', limit: number | unde
   return resolved;
 }
 
-/** 将 UTF-8 字符串按最大字节数安全截断，绝不拆断多字节字符。 */
 function truncateUtf8ToBytes(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, 'utf8');
   if (buf.byteLength <= maxBytes) return text;
@@ -81,17 +93,6 @@ function truncateUtf8ToBytes(text: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
-/** 回退到 UTF-8 码点边界：若 buf[rawEnd] 为续字节 (10xxxxxx)，向前退回至起始字节。 */
-function alignUtf8End(buf: Buffer, start: number, rawEnd: number): number {
-  if (rawEnd >= buf.byteLength || rawEnd <= start) return rawEnd;
-  let end = rawEnd;
-  while (end > start && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return end > start ? end : rawEnd;
-}
-
-/** 按 6144B 字节预算对 compact 列表缩页，并在截断时基于最后保留项重算游标；首项超限时安全裁剪其展示字段。 */
 function shrinkCompactPage<T extends { readonly updatedAt: string }>(
   items: readonly T[],
   hadMoreFromDb: boolean,
@@ -115,7 +116,6 @@ function shrinkCompactPage<T extends { readonly updatedAt: string }>(
         truncatedByBudget = true;
         break;
       }
-      // 首项自身超 6144B：按 UTF-8 安全裁剪 title / preview / activityText 直至整页严格 <= 6144B
       const obj = { ...(candidate as unknown as Record<string, unknown>) };
       for (const field of ['preview', 'activityText', 'title'] as const) {
         if (typeof obj[field] !== 'string') continue;
@@ -149,6 +149,7 @@ function shrinkCompactPage<T extends { readonly updatedAt: string }>(
 
 export interface QueryListRunsOptions {
   readonly projectId?: string;
+  readonly projectPath?: string;
   readonly conversationId?: string;
   readonly adapter?: string;
   readonly status?: RunStatus;
@@ -178,7 +179,7 @@ export interface CompactRunListItem {
   readonly endedAt: string | null;
 }
 
-/** view='list'：支持多维度过滤、compact 6144B 缩页重算游标、盲审过滤。 */
+/** view='list'：支持 projectId / projectPath 多维度过滤、compact 6144B 缩页重算游标、盲审过滤。 */
 export function queryListRunsView(
   db: SqliteDatabaseLike,
   options: QueryListRunsOptions = {},
@@ -188,65 +189,113 @@ export function queryListRunsView(
   readonly nextCursor: string | null;
   readonly blockedBy: readonly string[];
 } {
+  if (options.projectId && options.projectPath) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'projectId 与 projectPath 互斥，禁止同时传入。',
+      { reason: 'conflicting_workspace_selectors' },
+    );
+  }
   const detail = options.detail ?? 'compact';
   const limit = normalizeViewListLimit(detail, options.limit);
   const cursor = decodeViewCursor(options.cursor);
   const viewer = options.viewer ?? 'external';
   const asOf = options.now ?? new Date().toISOString();
 
-  const conds: string[] = [];
-  const params: unknown[] = [];
+  const normalizedProjectPath = options.projectPath
+    ? decodeLocalPathOrFileUri(options.projectPath)
+    : undefined;
+  const matchPaths = normalizedProjectPath
+    ? resolveBoardWorkspaceMatchPaths(db, { projectPath: normalizedProjectPath })
+    : [];
+  const hasPathFilter = matchPaths.length > 0;
+  const matchPathSet = new Set(matchPaths);
+
+  const baseConds: string[] = [];
+  const baseParams: unknown[] = [];
   if (options.projectId) {
-    conds.push('c.project_id = ?');
-    params.push(options.projectId);
+    baseConds.push('c.project_id = ?');
+    baseParams.push(options.projectId);
   }
   if (options.conversationId) {
-    conds.push('c.conversation_id = ?');
-    params.push(options.conversationId);
+    baseConds.push('c.conversation_id = ?');
+    baseParams.push(options.conversationId);
   }
   if (options.adapter) {
-    conds.push('r.adapter = ?');
-    params.push(options.adapter);
+    baseConds.push('r.adapter = ?');
+    baseParams.push(options.adapter);
   }
   if (options.status) {
-    conds.push('r.status = ?');
-    params.push(options.status);
+    baseConds.push('r.status = ?');
+    baseParams.push(options.status);
   }
   if (options.threadId) {
-    conds.push("json_extract(r.binding_json, '$.threadId') = ?");
-    params.push(options.threadId);
-  }
-  if (cursor) {
-    conds.push('(r.updated_at < ? OR (r.updated_at = ? AND r.id > ?))');
-    params.push(cursor.updatedAt, cursor.updatedAt, cursor.id);
+    baseConds.push("json_extract(r.binding_json, '$.threadId') = ?");
+    baseParams.push(options.threadId);
   }
 
-  const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
-  // 当按 threadId 过滤且为外部视角时，必须排除被盲审隐藏的 Run，彻底杜绝 threadId 侧信道探测
-  const fetchLimit = options.threadId && viewer !== 'internal_gather' ? limit * 4 + 20 : limit + 1;
-  const rows = db
-    .prepare(
-      `SELECT r.* FROM runs r
-       JOIN cases c ON c.id = r.case_id
-       ${where}
-       ORDER BY r.updated_at DESC, r.id ASC
-       LIMIT ?`,
-    )
-    .all(...params, fetchLimit) as Array<Record<string, unknown>>;
-
+  const needsPostFilter = hasPathFilter || Boolean(options.threadId && viewer !== 'internal_gather');
+  const batchSize = needsPostFilter ? Math.max(PATH_FILTER_BATCH_MIN, limit + 1) : limit + 1;
   const visCache = new Map<string, BlindVisibilityContext>();
   const visibleRows: Array<Record<string, unknown>> = [];
-  for (const r of rows) {
-    const caseId = String(r['case_id']);
-    let ctx = visCache.get(caseId);
-    if (!ctx) {
-      ctx = buildBlindVisibilityContext(db, caseId);
-      visCache.set(caseId, ctx);
+  let scanCursor: ViewCursor | null = cursor;
+
+  while (visibleRows.length < limit + 1) {
+    const conds = [...baseConds];
+    const params = [...baseParams];
+    if (scanCursor) {
+      conds.push('(r.updated_at < ? OR (r.updated_at = ? AND r.id > ?))');
+      params.push(scanCursor.updatedAt, scanCursor.updatedAt, scanCursor.id);
     }
-    if (options.threadId && viewer !== 'internal_gather' && ctx.hiddenRunIds.has(String(r['id']))) {
-      continue;
+    const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    const batch = db
+      .prepare(
+        `SELECT r.*,
+                c.project_root AS _case_project_root,
+                c.config_json AS _case_config_json,
+                w.checkout_root AS _ws_checkout_root,
+                w.lifecycle_json AS _ws_lifecycle_json
+         FROM runs r
+         JOIN cases c ON c.id = r.case_id
+         LEFT JOIN workspaces w ON w.id = r.workspace_id
+         ${where}
+         ORDER BY r.updated_at DESC, r.id ASC
+         LIMIT ?`,
+      )
+      .all(...params, batchSize) as Array<Record<string, unknown>>;
+
+    if (batch.length === 0) break;
+
+    for (const r of batch) {
+      if (hasPathFilter) {
+        const okPath = rowMatchesWorkspacePaths(
+          String(r['_case_project_root']),
+          (r['_case_config_json'] as string | null) ?? null,
+          (r['_ws_checkout_root'] as string | null) ?? null,
+          (r['_ws_lifecycle_json'] as string | null) ?? null,
+          matchPathSet,
+        );
+        if (!okPath) continue;
+      }
+      const caseId = String(r['case_id']);
+      let ctx = visCache.get(caseId);
+      if (!ctx) {
+        ctx = buildBlindVisibilityContext(db, caseId);
+        visCache.set(caseId, ctx);
+      }
+      if (options.threadId && viewer !== 'internal_gather' && ctx.hiddenRunIds.has(String(r['id']))) {
+        continue;
+      }
+      visibleRows.push(r);
+      if (visibleRows.length >= limit + 1) break;
     }
-    visibleRows.push(r);
+
+    if (batch.length < batchSize) break;
+    const lastScanned = batch[batch.length - 1]!;
+    scanCursor = {
+      updatedAt: String(lastScanned['updated_at']),
+      id: String(lastScanned['id']),
+    };
   }
 
   const hadMoreFromDb = visibleRows.length > limit;
@@ -310,6 +359,7 @@ export function queryListRunsView(
 
 export interface QueryCaseListOptions {
   readonly projectId?: string;
+  readonly projectPath?: string;
   readonly conversationId?: string;
   readonly state?: CaseState;
   readonly template?: CaseTemplate;
@@ -335,7 +385,7 @@ export interface CompactCaseListItem {
   readonly updatedAt: string;
 }
 
-/** view='case_list'：支持过滤、compact 6144B 缩页重算游标（不含完整 V/Q）。 */
+/** view='case_list'：支持 projectId / projectPath 过滤、compact 6144B 缩页重算游标（不含完整 V/Q）。 */
 export function queryCaseListView(
   db: SqliteDatabaseLike,
   options: QueryCaseListOptions = {},
@@ -345,44 +395,93 @@ export function queryCaseListView(
   readonly nextCursor: string | null;
   readonly blockedBy: readonly string[];
 } {
+  if (options.projectId && options.projectPath) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'projectId 与 projectPath 互斥，禁止同时传入。',
+      { reason: 'conflicting_workspace_selectors' },
+    );
+  }
   const detail = options.detail ?? 'compact';
   const limit = normalizeViewListLimit(detail, options.limit);
   const cursor = decodeViewCursor(options.cursor);
   const asOf = options.now ?? new Date().toISOString();
 
-  const conds: string[] = [];
-  const params: unknown[] = [];
+  const normalizedProjectPath = options.projectPath
+    ? decodeLocalPathOrFileUri(options.projectPath)
+    : undefined;
+  const matchPaths = normalizedProjectPath
+    ? resolveBoardWorkspaceMatchPaths(db, { projectPath: normalizedProjectPath })
+    : [];
+  const hasPathFilter = matchPaths.length > 0;
+  const matchPathSet = new Set(matchPaths);
+
+  const baseConds: string[] = [];
+  const baseParams: unknown[] = [];
   if (options.projectId) {
-    conds.push('project_id = ?');
-    params.push(options.projectId);
+    baseConds.push('project_id = ?');
+    baseParams.push(options.projectId);
   }
   if (options.conversationId) {
-    conds.push('conversation_id = ?');
-    params.push(options.conversationId);
+    baseConds.push('conversation_id = ?');
+    baseParams.push(options.conversationId);
   }
   if (options.state) {
-    conds.push('state = ?');
-    params.push(options.state);
+    baseConds.push('state = ?');
+    baseParams.push(options.state);
   }
   if (options.template) {
-    conds.push('template = ?');
-    params.push(options.template);
-  }
-  if (cursor) {
-    conds.push('(updated_at < ? OR (updated_at = ? AND id > ?))');
-    params.push(cursor.updatedAt, cursor.updatedAt, cursor.id);
+    baseConds.push('template = ?');
+    baseParams.push(options.template);
   }
 
-  const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
-  const rows = db
-    .prepare(`SELECT id FROM cases ${where} ORDER BY updated_at DESC, id ASC LIMIT ?`)
-    .all(...params, limit + 1) as Array<{ id: string }>;
+  const batchSize = hasPathFilter ? Math.max(PATH_FILTER_BATCH_MIN, limit + 1) : limit + 1;
+  const matchedIds: string[] = [];
+  let scanCursor: ViewCursor | null = cursor;
 
-  const hadMoreFromDb = rows.length > limit;
-  const sliced = hadMoreFromDb ? rows.slice(0, limit) : rows;
+  while (matchedIds.length < limit + 1) {
+    const conds = [...baseConds];
+    const params = [...baseParams];
+    if (scanCursor) {
+      conds.push('(updated_at < ? OR (updated_at = ? AND id > ?))');
+      params.push(scanCursor.updatedAt, scanCursor.updatedAt, scanCursor.id);
+    }
+    const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    const batch = db
+      .prepare(
+        `SELECT id, updated_at, project_root, config_json
+         FROM cases ${where}
+         ORDER BY updated_at DESC, id ASC
+         LIMIT ?`,
+      )
+      .all(...params, batchSize) as Array<{
+      id: string;
+      updated_at: string;
+      project_root: string;
+      config_json: string | null;
+    }>;
+
+    if (batch.length === 0) break;
+
+    for (const c of batch) {
+      if (hasPathFilter) {
+        const cPaths = collectCaseCandidatePaths(c.project_root, c.config_json);
+        if (!cPaths.some((f) => matchPathSet.has(f))) continue;
+      }
+      matchedIds.push(c.id);
+      if (matchedIds.length >= limit + 1) break;
+    }
+
+    if (batch.length < batchSize) break;
+    const lastScanned = batch[batch.length - 1]!;
+    scanCursor = { updatedAt: lastScanned.updated_at, id: lastScanned.id };
+  }
+
+  const hadMoreFromDb = matchedIds.length > limit;
+  const sliced = hadMoreFromDb ? matchedIds.slice(0, limit) : matchedIds;
 
   const mapped = sliced
-    .map((r) => queryCaseStatusRead(db, r.id))
+    .map((id) => queryCaseStatusRead(db, id))
     .filter((item): item is CaseStatusView => item !== null)
     .map((full) => {
       if (detail === 'full') return full;
@@ -455,10 +554,30 @@ export function queryRunDetailView(
   };
 }
 
-/** view='projects'：projects[] + workspaces[]，includeActivity 附计数统计，includeWorkers 透传外部快照。 */
+function workspaceMatchesPathSet(w: WorkspaceView, matchSet: ReadonlySet<string>): boolean {
+  if (matchSet.has(decodeAndFoldBoardPath(w.checkoutRoot))) return true;
+  if (
+    typeof w.lifecycle['sourceCheckoutRoot'] === 'string' &&
+    w.lifecycle['sourceCheckoutRoot'].length > 0 &&
+    matchSet.has(decodeAndFoldBoardPath(w.lifecycle['sourceCheckoutRoot']))
+  ) {
+    return true;
+  }
+  if (
+    typeof w.lifecycle['worktreeCwd'] === 'string' &&
+    w.lifecycle['worktreeCwd'].length > 0 &&
+    matchSet.has(decodeAndFoldBoardPath(w.lifecycle['worktreeCwd']))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** view='projects'：projects[] + workspaces[]，支持按 projectPath 筛选、includeActivity 附计数统计与 includeWorkers 快照。 */
 export function queryProjectsView(
   db: SqliteDatabaseLike,
   options?: {
+    readonly projectPath?: string;
     readonly includeActivity?: boolean;
     readonly includeWorkers?: boolean;
     readonly workersSnapshot?: Readonly<Record<string, unknown>>;
@@ -468,6 +587,7 @@ export function queryProjectsView(
 ): {
   readonly projects: readonly ProjectSummaryView[];
   readonly workspaces: readonly WorkspaceView[];
+  readonly focusPath?: string;
   readonly asOf?: string;
   readonly activeRuns?: number;
   readonly activeCases?: number;
@@ -476,11 +596,11 @@ export function queryProjectsView(
   readonly worktreeBuffer?: Readonly<Record<string, unknown>>;
   readonly workers?: Readonly<Record<string, unknown>>;
 } {
-  const projects = listProjectsRead(db);
+  let projects = listProjectsRead(db);
   const wsRows = db
     .prepare(`SELECT * FROM workspaces ORDER BY updated_at DESC, id ASC`)
     .all() as Array<Record<string, unknown>>;
-  const workspaces: WorkspaceView[] = wsRows.map((row) => ({
+  let workspaces: WorkspaceView[] = wsRows.map((row) => ({
     id: String(row['id']),
     checkoutKey: String(row['checkout_key']),
     checkoutRoot: String(row['checkout_root']),
@@ -492,290 +612,103 @@ export function queryProjectsView(
     lifecycle: parseJsonObject(row['lifecycle_json'] as string),
   }));
 
+  let focusPath: string | undefined;
+  let matchSet: ReadonlySet<string> | null = null;
+  if (options?.projectPath) {
+    const localPath = decodeLocalPathOrFileUri(options.projectPath);
+    focusPath = realpathSafe(localPath);
+    const matchPaths = resolveBoardWorkspaceMatchPaths(db, { projectPath: localPath });
+    matchSet = new Set(matchPaths);
+    projects = projects.filter((p) => matchSet!.has(decodeAndFoldBoardPath(p.projectRoot)));
+    workspaces = workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!));
+  }
+
   let activityExtra: Record<string, unknown> = {};
   if (options?.includeActivity) {
-    const counts = getActivityCountsRead(db);
+    let activeRuns = 0;
+    let activeCases = 0;
+    let waitingCases = 0;
+    if (matchSet) {
+      const caseRows = db
+        .prepare(`SELECT id, state, project_root, config_json FROM cases WHERE state IN ('running', 'waiting')`)
+        .all() as Array<{ id: string; state: string; project_root: string; config_json: string | null }>;
+      for (const c of caseRows) {
+        if (collectCaseCandidatePaths(c.project_root, c.config_json).some((f) => matchSet!.has(f))) {
+          if (c.state === 'running') activeCases += 1;
+          else if (c.state === 'waiting') waitingCases += 1;
+        }
+      }
+      const runRows = db
+        .prepare(
+          `SELECT r.id, c.project_root, c.config_json, w.checkout_root, w.lifecycle_json
+           FROM runs r
+           JOIN cases c ON c.id = r.case_id
+           LEFT JOIN workspaces w ON w.id = r.workspace_id
+           WHERE r.status IN ('starting', 'running', 'stopping')`,
+        )
+        .all() as Array<{
+        id: string;
+        project_root: string;
+        config_json: string | null;
+        checkout_root: string | null;
+        lifecycle_json: string | null;
+      }>;
+      for (const r of runRows) {
+        if (
+          rowMatchesWorkspacePaths(
+            r.project_root,
+            r.config_json,
+            r.checkout_root,
+            r.lifecycle_json,
+            matchSet,
+          )
+        ) {
+          activeRuns += 1;
+        }
+      }
+    } else {
+      const counts = getActivityCountsRead(db);
+      activeRuns = counts.activeRuns;
+      activeCases = counts.activeCases;
+      waitingCases = counts.waitingCases;
+    }
+
     const worktreeCount = workspaces.filter((w) => w.kind === 'worktree').length;
     activityExtra = {
       asOf: options.now ?? new Date().toISOString(),
-      activeRuns: counts.activeRuns,
-      activeCases: counts.activeCases,
-      waitingCases: counts.waitingCases,
+      activeRuns,
+      activeCases,
+      waitingCases,
       worktreeCount,
-      worktreeBuffer: options.worktreeBuffer ?? { total: worktreeCount },
+      worktreeBuffer: options.worktreeBuffer ?? {
+        total: worktreeCount,
+        ...(focusPath ? { focusPath } : {}),
+      },
     };
   }
 
   return {
     projects,
     workspaces,
+    ...(focusPath ? { focusPath } : {}),
     ...activityExtra,
     ...(options?.includeWorkers && options.workersSnapshot ? options.workersSnapshot : {}),
   };
 }
 
-export interface QueryArtifactInput {
-  readonly runId?: string;
-  readonly postId?: number;
-  readonly kind?: 'report' | 'diff';
-  readonly offset?: number;
-  readonly limit?: number;
-  readonly viewer?: VisibilityViewer;
-  /** 可选自定义磁盘读取器（用于测试验证盲审拦截绝不触发读盘）。 */
-  readonly readFileBytes?: (filePath: string) => Uint8Array;
-}
-
-export interface QueryArtifactViewResult {
-  readonly runId: string | null;
-  readonly postId: number | null;
-  readonly kind: 'report' | 'diff';
-  readonly content: string | null;
-  readonly offset: number | null;
-  readonly nextOffset: number | null;
-  readonly totalBytes: number | null;
-  readonly hasMore: boolean;
-  readonly hidden: boolean;
-  readonly blindPending: boolean;
-  readonly reason: string | null;
-}
-
-/**
- * view='artifact'：支持 runId 或 postId 二选一、UTF-8 字节分页（offset 默认 0、limit 默认 4096、范围 4..65536）；
- * 严守硬不变量：在磁盘读取前先经单一盲审过滤器拦截，屏蔽态绝不触发文件 I/O！
- */
-export function queryArtifactView(
-  db: SqliteDatabaseLike,
-  input: QueryArtifactInput,
-): QueryArtifactViewResult {
-  const hasRunId = typeof input.runId === 'string' && input.runId.trim().length > 0;
-  const hasPostId = typeof input.postId === 'number';
-  if (hasRunId === hasPostId) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'artifact 查询必须且仅能提供 runId 或 postId 之一。', {
-      reason: 'invalid_artifact_selector',
-    });
-  }
-  const kind = input.kind ?? 'report';
-  if (kind !== 'report' && kind !== 'diff') {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `无效 artifact kind：${String(kind)}`);
-  }
-  const offset = input.offset ?? 0;
-  if (!Number.isInteger(offset) || offset < 0) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'artifact.offset 必须为非负整数。');
-  }
-  const limit = input.limit ?? ARTIFACT_DEFAULT_LIMIT;
-  if (!Number.isInteger(limit) || limit < ARTIFACT_MIN_LIMIT || limit > ARTIFACT_MAX_LIMIT) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `artifact.limit 必须为 ${ARTIFACT_MIN_LIMIT}–${ARTIFACT_MAX_LIMIT} 的整数。`,
-    );
-  }
-  const viewer = input.viewer ?? 'external';
-
-  let caseId: string;
-  let resolvedRunId: string | null = null;
-  let resolvedPostId: number | null = null;
-  let filePath: string | null = null;
-
-  if (hasRunId) {
-    const runId = input.runId!.trim();
-    const row = db
-      .prepare(`SELECT id, case_id, result_json FROM runs WHERE id = ?`)
-      .get(runId) as { id: string; case_id: string; result_json: string | null } | undefined;
-    if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`);
-    caseId = row.case_id;
-    resolvedRunId = row.id;
-    const res = parseJsonObject(row.result_json);
-    if (kind === 'diff') {
-      filePath = typeof res['diffPath'] === 'string' ? res['diffPath'] : null;
-    } else {
-      filePath =
-        typeof res['reportPath'] === 'string'
-          ? res['reportPath']
-          : typeof res['artifactPath'] === 'string'
-            ? res['artifactPath']
-            : null;
-    }
-  } else {
-    const postId = input.postId!;
-    if (!Number.isSafeInteger(postId) || postId < 1) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'artifact.postId 必须为正整数。');
-    }
-    const row = db
-      .prepare(`SELECT id, case_id, source_run_id, payload_json FROM posts WHERE id = ?`)
-      .get(postId) as { id: number; case_id: string; source_run_id: string | null; payload_json: string } | undefined;
-    if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到帖子：${postId}`);
-    caseId = row.case_id;
-    resolvedPostId = row.id;
-    resolvedRunId = row.source_run_id;
-    const payload = parseJsonObject(row.payload_json);
-    if (kind === 'diff') {
-      filePath = typeof payload['diffPath'] === 'string' ? payload['diffPath'] : null;
-    } else {
-      filePath =
-        typeof payload['reportPath'] === 'string'
-          ? payload['reportPath']
-          : typeof payload['artifactPath'] === 'string'
-            ? payload['artifactPath']
-            : null;
-    }
-    if (!filePath && resolvedRunId) {
-      const rRow = db.prepare(`SELECT result_json FROM runs WHERE id = ?`).get(resolvedRunId) as
-        | { result_json: string | null }
-        | undefined;
-      const rObj = parseJsonObject(rRow?.result_json);
-      if (kind === 'diff') {
-        filePath = typeof rObj['diffPath'] === 'string' ? rObj['diffPath'] : null;
-      } else {
-        filePath =
-          typeof rObj['reportPath'] === 'string'
-            ? rObj['reportPath']
-            : typeof rObj['artifactPath'] === 'string'
-              ? rObj['artifactPath']
-              : null;
-      }
-    }
-  }
-
-  // 磁盘读取前强制盲审拦截！
-  const vis = buildBlindVisibilityContext(db, caseId);
-  const blocked = checkArtifactBlindBlock(vis, { runId: resolvedRunId, postId: resolvedPostId }, viewer);
-  if (blocked) {
-    return {
-      runId: resolvedRunId,
-      postId: resolvedPostId,
-      kind,
-      content: null,
-      offset: null,
-      nextOffset: null,
-      totalBytes: null,
-      hasMore: false,
-      hidden: true,
-      blindPending: true,
-      reason: blocked.reason,
-    };
-  }
-
-  if (!filePath) {
-    throw new ContractError(ERROR_CODES.NOT_FOUND, `未找到 ${kind} 产物路径。`, {
-      reason: 'artifact_not_found',
-    });
-  }
-
-  const reader = input.readFileBytes ?? ((p: string) => fs.readFileSync(p));
-  const buf = Buffer.from(reader(filePath));
-  const totalBytes = buf.byteLength;
-  const start = Math.min(offset, totalBytes);
-  const rawEnd = Math.min(start + limit, totalBytes);
-  // 对齐 UTF-8 码点边界，避免将多字节字符拆断产生 U+FFFD 乱码（limit >= 4 保证必能推进）
-  const end = alignUtf8End(buf, start, rawEnd);
-  const slice = buf.subarray(start, end);
-  const hasMore = end < totalBytes;
-
-  return {
-    runId: resolvedRunId,
-    postId: resolvedPostId,
-    kind,
-    content: slice.toString('utf8'),
-    offset: start,
-    nextOffset: hasMore ? end : null,
-    totalBytes,
-    hasMore,
-    hidden: false,
-    blindPending: false,
-    reason: null,
-  };
-}
-
-/** view='reconcile' 读侧目标核验：仅持久化且已有线程绑定的 codex-gpt 允许对账；未公开盲审隐藏 Run 严禁对外泄漏 threadId/turnId。 */
-export function queryReconcileTargetRead(
-  db: SqliteDatabaseLike,
-  runId: string,
-  viewer: VisibilityViewer = 'external',
-): {
-  readonly runId: string;
-  readonly caseId: string;
-  readonly threadId: string;
-  readonly turnId: string | null;
-  readonly status: RunStatus;
-  readonly hiddenByBlind: boolean;
-  readonly cwd: string;
-  readonly binding: Readonly<Record<string, unknown>>;
-  readonly input: Readonly<Record<string, unknown>>;
-} {
-  const row = db
-    .prepare(
-      `SELECT r.id, r.case_id, r.adapter, r.status, r.turn_id, r.input_json, r.binding_json,
-              c.project_root, w.checkout_root, w.lifecycle_json
-       FROM runs r
-       JOIN cases c ON c.id = r.case_id
-       LEFT JOIN workspaces w ON w.id = r.workspace_id
-       WHERE r.id = ?`,
-    )
-    .get(runId) as
-    | {
-        id: string; case_id: string; adapter: string; status: RunStatus;
-        turn_id: string | null; input_json: string; binding_json: string;
-        project_root: string; checkout_root: string | null; lifecycle_json: string | null;
-      }
-    | undefined;
-  if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`);
-
-  const vis = buildBlindVisibilityContext(db, row.case_id);
-  const hiddenByBlind = vis.hiddenRunIds.has(row.id);
-  if (hiddenByBlind && viewer !== 'internal_gather') {
-    throw new ContractError(
-      ERROR_CODES.STALE_CONTROL,
-      `运行 ${runId} 处于未公开盲审屏蔽状态，禁止对外读取线程关联进行 reconcile。`,
-      { reason: 'blind_review_pending' },
-    );
-  }
-  if (row.adapter !== 'codex-gpt') {
-    throw new ContractError(ERROR_CODES.UNSUPPORTED, 'reconcile 仅支持持久化 codex-gpt 运行。', {
-      reason: 'reconcile_unsupported_adapter',
-    });
-  }
-  const inp = parseJsonObject(row.input_json);
-  const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, row);
-  if (isEphemeral) {
-    throw new ContractError(ERROR_CODES.UNSUPPORTED, 'reconcile 仅支持非临时（persistent）codex-gpt 运行。', {
-      reason: 'reconcile_ephemeral_unsupported',
-    });
-  }
-  const threadId = typeof binding['threadId'] === 'string' ? binding['threadId'].trim() : '';
-  if (!threadId) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `运行 ${runId} 尚未绑定外部 threadId，无法 reconcile。`, {
-      reason: 'thread_not_bound',
-    });
-  }
-  const bindingTurnId =
-    typeof binding['turnId'] === 'string' && binding['turnId'].trim().length > 0
-      ? binding['turnId'].trim()
-      : null;
-  const lc = row.lifecycle_json ? parseJsonObject(row.lifecycle_json) : {};
-  const cwd =
-    typeof lc['worktreeCwd'] === 'string' && lc['worktreeCwd'].length > 0
-      ? lc['worktreeCwd']
-      : (row.checkout_root ?? row.project_root);
-
-  return {
-    runId: row.id,
-    caseId: row.case_id,
-    threadId,
-    turnId: bindingTurnId ?? row.turn_id,
-    status: row.status,
-    hiddenByBlind,
-    cwd,
-    binding,
-    input: inp,
-  };
-}
-
 export {
+  ARTIFACT_DEFAULT_LIMIT,
+  ARTIFACT_MAX_LIMIT,
+  ARTIFACT_MIN_LIMIT,
+  queryArtifactView,
   queryCaseDetailRead as queryCaseDetailView,
   queryCaseStatusRead as queryCaseStatusView,
+  queryReconcileTargetRead,
   queryRequestRead as queryRequestView,
   type CaseDetailReadOptions,
   type CaseDetailView,
   type CaseStatusView,
+  type QueryArtifactInput,
+  type QueryArtifactViewResult,
   type RequestQueryView,
 };

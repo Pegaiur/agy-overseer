@@ -12,6 +12,7 @@ import {
 } from '@ovsr/protocol';
 import {
   STARTUP_GUARD_CODES,
+  assertNoActiveLegacySidecar,
   createRuntimeLayout,
   createSignalsStore,
   formatStartupGuardMessage,
@@ -23,7 +24,12 @@ import {
   type RuntimeMode,
   type SidecarRuntimeInfo,
 } from '@ovsr/platform';
-import { openStore, type StoreHandle, type WorktreeRetentionVerifier } from '@ovsr/store';
+import {
+  assertNoActiveLegacySidecarLock,
+  openStore,
+  type StoreHandle,
+  type WorktreeRetentionVerifier,
+} from '@ovsr/store';
 import {
   DriverRegistry,
   createDefaultDriverRegistry,
@@ -130,6 +136,8 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 
   readValidatedRuntimeState(layout);
+  await assertNoActiveLegacySidecar(layout.pluginDataDir);
+  await assertNoActiveLegacySidecarLock(layout.pluginDataDir);
 
   const lockResult = await acquireSingleFlightLock(layout, instanceId, waitLockTimeoutMs);
   if (!lockResult.acquired) {
@@ -219,6 +227,8 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
 
   try {
     readValidatedRuntimeState(layout);
+    await assertNoActiveLegacySidecar(layout.pluginDataDir);
+    await assertNoActiveLegacySidecarLock(layout.pluginDataDir);
     try {
       store = await openStore(layout.dbPath);
     } catch (openErr) {

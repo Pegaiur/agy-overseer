@@ -1,8 +1,8 @@
 {
   "name": "agy-overseer-next",
   "displayName": "AGY Overseer (Next)",
-  "description": "v0.1.0 Multi-agent heterogeneous orchestration plugin for Antigravity Desktop (clean-room next channel).",
-  "version": "0.1.0",
+  "description": "v5.0.0 Multi-agent heterogeneous orchestration plugin for Antigravity Desktop (clean-room next channel).",
+  "version": "5.0.0",
   "author": "Pegaiur",
   "homepage": "https://github.com/Pegaiur/agy-overseer#readme",
   "repository": "https://github.com/Pegaiur/agy-overseer",
