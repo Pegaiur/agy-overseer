@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ERROR_CODES, SUGGESTED_ACTION_LABELS } from '@ovsr/protocol';
-import { createRuntimeLayout } from '@ovsr/platform';
+import { createRuntimeLayout, realpathSafe } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { startSidecar, type OpenTargetRequest } from '@ovsr/sidecar';
@@ -16,7 +16,16 @@ import { createNonWorkerEnv } from '../support/test-env.ts';
 import { MemDocument, MemWindow, findAll } from '../support/mem-dom.ts';
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 5_000, msg = '等待超时'): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(msg);
 }
 
 async function callMcpTool(
@@ -183,7 +192,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-ruling',
     )[0]!;
     selectRulingBtn.click();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => calledTools.includes('overseer_board_detail'), 5_000, '等待选中 case-ruling 详情加载超时');
     assert.equal(root.collectText().includes('SECRET_BLIND_POST_BODY'), false);
     const rulingDetailResp = await callMcpTool(mcp, 48, 'overseer_board_detail', { caseId: 'case-ruling' });
     const rulingEmbeddedRuns = (rulingDetailResp.structuredContent?.['data'] as { runs: Array<Record<string, unknown>> }).runs;
@@ -195,7 +204,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-fault',
     )[0]!;
     selectFaultBtn.click();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => root.collectText().includes('未停稳占位 1 项'), 5_000, '等待 case-fault 占位区渲染超时');
     const faultText = root.collectText();
     assert.ok(faultText.includes('未停稳占位 1 项'));
     assert.ok(faultText.includes('run-unk-1'));
@@ -208,7 +217,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       (el) => el.getAttribute('data-action') === 'open-scene-case' && el.getAttribute('data-case-id') === 'case-conv',
     )[0]!;
     sceneBtn.click();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => opened.length === 1, 5_000, '等待打开现场回调超时');
     assert.equal(opened.length, 1);
     assert.equal(opened[0]!.kind, 'workspace');
 
@@ -218,7 +227,11 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       (el) => el.getAttribute('data-action') === 'stop-case' && el.getAttribute('data-case-id') === 'case-interrupted',
     )[0]!;
     stopCaseBtn.click();
-    await new Promise((r) => setTimeout(r, 80));
+    await waitUntil(
+      () => calledTools.includes('overseer_stop') && root.collectText().includes('已提交停止协作：case-interrupted'),
+      5_000,
+      '等待停止协作回执渲染超时',
+    );
     assert.equal(calledTools.includes('overseer_stop'), true, 'UI 停止操作必须真实调用 MCP overseer_stop');
     assert.ok(root.collectText().includes('已提交停止协作：case-interrupted'));
 

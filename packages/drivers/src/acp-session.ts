@@ -22,6 +22,7 @@ export interface AcpSessionState {
   promptCapabilities: Readonly<Record<string, unknown>>;
   sessionId: string | null;
   sessionResumed: boolean;
+  configOptionsReceived: boolean;
   configOptions: readonly AcpConfigOption[];
   readonly configRequested: Record<string, string | null | undefined>;
   readonly configObserved: Record<string, string | null | undefined>;
@@ -45,6 +46,7 @@ export function createAcpSessionState(): AcpSessionState {
     promptCapabilities: Object.freeze({}),
     sessionId: null,
     sessionResumed: false,
+    configOptionsReceived: false,
     configOptions: [],
     configRequested: {},
     configObserved: {},
@@ -296,6 +298,7 @@ export async function openAcpSession(
     state.sessionId = returnedId ?? targetResumeId;
     state.sessionResumed = true;
     if (Array.isArray(rec['configOptions'])) {
+      state.configOptionsReceived = true;
       recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
     }
     options.onRawOpenResult?.(rec);
@@ -329,6 +332,7 @@ export async function openAcpSession(
   state.sessionId = newId;
   state.sessionResumed = false;
   if (Array.isArray(rec['configOptions'])) {
+    state.configOptionsReceived = true;
     recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
   }
   options.onRawOpenResult?.(rec);
@@ -340,12 +344,50 @@ export interface ApplyConfigOptionsInput {
   readonly thoughtLevel?: string;
   readonly mode?: string;
   readonly timeoutMs?: number;
+  /**
+   * 强校验可执行模型已就绪（供 agy-acp 开启，默认 false）：
+   * - session/set_config_option(model) 报 RPC 错误，或 session/new（含显式返回 configOptions 的 resume）缺少可用 model / 最终 observed.model 为空时抛 AcpSessionError('model_unavailable')；
+   * - session/resume 省略 configOptions 或 thought_level/mode 降级仍保持 best-effort。
+   */
+  readonly requireModelReady?: boolean;
+}
+
+/** 校验 ACP 会话模型就绪状态（供 agy-acp 启前 Fail-Closed 门禁复用）。 */
+export function assertAcpModelReady(state: AcpSessionState, modelSetError?: unknown): void {
+  if (modelSetError !== undefined) {
+    const detail = modelSetError instanceof Error ? modelSetError.message : String(modelSetError);
+    throw new AcpSessionError('model_unavailable', `设置 ACP 模型选项失败：${detail}`, modelSetError);
+  }
+
+  const enforcePresence = !state.sessionResumed || state.configOptionsReceived;
+  if (!enforcePresence) return;
+
+  const observedModel = nonEmptyString(state.configObserved['model']);
+  const modelOption = findMatchingOption(state.configOptions, 'model');
+  if (!modelOption && !observedModel) {
+    if (!state.configWarnings.includes('config_option_missing:model')) {
+      state.configWarnings.push('config_option_missing:model');
+    }
+    throw new AcpSessionError(
+      'model_unavailable',
+      'ACP 会话缺少可用 model 配置选项（服务端模型列表可能因启动期网络异常未就绪），已阻断发送 prompt。',
+    );
+  }
+  if (!observedModel) {
+    if (!state.configWarnings.includes('config_observed_missing:model')) {
+      state.configWarnings.push('config_observed_missing:model');
+    }
+    throw new AcpSessionError(
+      'model_unavailable',
+      'ACP 会话未观察到有效模型（observed.model 为空），已阻断发送 prompt。',
+    );
+  }
 }
 
 /**
  * 按 model -> thought_level -> mode（默认 'auto'）顺序尝试 session/set_config_option：
  * - 跳过不存在或明确不支持的值；
- * - 设置失败记录警告并继续执行；
+ * - 设置失败记录警告并继续执行（requireModelReady 开启时对 model 就绪态与设置失败执行 Fail-Closed）；
  * - 如实分离记录 requested 与 observed，严禁伪造已生效配置。
  */
 export async function applyAcpSessionConfig(
@@ -364,44 +406,51 @@ export async function applyAcpSessionConfig(
   ];
 
   for (const item of desired) {
-    if (!item.value) continue;
-    state.configRequested[item.key] = item.value;
+    let modelSetError: unknown;
+    if (item.value) {
+      state.configRequested[item.key] = item.value;
 
-    const option = findMatchingOption(state.configOptions, item.key);
-    if (!option) {
-      state.configWarnings.push(`config_option_missing:${item.key}`);
-      continue;
-    }
-
-    const allowedValues = flattenConfigOptionValues(option.options);
-    if (allowedValues.length > 0 && !allowedValues.includes(item.value)) {
-      state.configWarnings.push(`config_value_unsupported:${item.key}=${item.value}`);
-      continue;
-    }
-
-    try {
-      const res = await transport.request<unknown>(
-        'session/set_config_option',
-        {
-          sessionId: state.sessionId,
-          configId: option.id,
-          value: item.value,
-        },
-        { timeoutMs: input.timeoutMs },
-      );
-      const rec = asRecord(res);
-      if (rec && Array.isArray(rec['configOptions'])) {
-        recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
-      } else if (rec) {
-        applyObservedConfigUpdate(state, {
-          configId: option.id,
-          value: nonEmptyString(rec['value']) ?? nonEmptyString(rec['currentValue']) ?? undefined,
-        });
+      const option = findMatchingOption(state.configOptions, item.key);
+      if (!option) {
+        state.configWarnings.push(`config_option_missing:${item.key}`);
+      } else {
+        const allowedValues = flattenConfigOptionValues(option.options);
+        if (allowedValues.length > 0 && !allowedValues.includes(item.value)) {
+          state.configWarnings.push(`config_value_unsupported:${item.key}=${item.value}`);
+        } else {
+          try {
+            const res = await transport.request<unknown>(
+              'session/set_config_option',
+              {
+                sessionId: state.sessionId,
+                configId: option.id,
+                value: item.value,
+              },
+              { timeoutMs: input.timeoutMs },
+            );
+            const rec = asRecord(res);
+            if (rec && Array.isArray(rec['configOptions'])) {
+              recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
+            } else if (rec) {
+              applyObservedConfigUpdate(state, {
+                configId: option.id,
+                value: nonEmptyString(rec['value']) ?? nonEmptyString(rec['currentValue']) ?? undefined,
+              });
+            }
+          } catch (err) {
+            state.configWarnings.push(
+              `config_set_failed:${item.key}:${err instanceof Error ? err.message : String(err)}`,
+            );
+            if (item.key === 'model') {
+              modelSetError = err;
+            }
+          }
+        }
       }
-    } catch (err) {
-      state.configWarnings.push(
-        `config_set_failed:${item.key}:${err instanceof Error ? err.message : String(err)}`,
-      );
+    }
+
+    if (item.key === 'model' && input.requireModelReady === true) {
+      assertAcpModelReady(state, modelSetError);
     }
   }
 

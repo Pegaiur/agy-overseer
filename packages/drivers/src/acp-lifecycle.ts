@@ -11,10 +11,7 @@ import type {
   ProcessTreePort,
   StopEvidence,
 } from '@ovsr/protocol';
-import {
-  createProcessTreeController,
-  type ProcessLike,
-} from '@ovsr/platform';
+import { createProcessTreeController, type ProcessLike } from '@ovsr/platform';
 import {
   AcpTransport,
   DEFAULT_ACP_RPC_TIMEOUT_MS,
@@ -37,6 +34,7 @@ import {
   buildDeliveredMetaBindingPatch,
   createUnstartedStopEvidence,
   matchNarrowPermissionApproval,
+  mergeAcpResultWarnings,
   upsertToolEvent,
   type AcpToolEvent,
   type PromptWriteState,
@@ -746,8 +744,10 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
     const deliveryConfirmed = promptWriteState === 'confirmed' || promptTerminalReceived;
     const finalBinding = buildBaseSessionBinding(deliveryConfirmed);
     const extras = options.collectResultExtras?.();
+    const mergedWarnings = mergeAcpResultWarnings(extras?.['warnings'], sessionState.configWarnings);
     const mergedResult: Record<string, unknown> = {
       ...(extras ?? {}),
+      ...(mergedWarnings ? { warnings: mergedWarnings } : {}),
       ...(toolEvents.length > 0 ? { toolEvents: [...toolEvents] } : {}),
       config: getAcpConfigSnapshot(sessionState),
     };
@@ -785,14 +785,8 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   return {
     runId: options.runId,
     capabilities: options.capabilities,
-    get endTurnReceived(): boolean {
-      return endTurnLatched;
-    },
-    stop(cause: string): Promise<StopEvidence | null> {
-      return requestStop(cause);
-    },
-    wait(): Promise<DriverRunOutcomePort> {
-      return waitPromise;
-    },
+    get endTurnReceived(): boolean { return endTurnLatched; },
+    stop: (cause: string): Promise<StopEvidence | null> => requestStop(cause),
+    wait: (): Promise<DriverRunOutcomePort> => waitPromise,
   };
 }

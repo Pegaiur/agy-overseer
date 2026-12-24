@@ -351,6 +351,12 @@ export function wrapSourceContextSections(
   return `${header}\n\n${nonEmptySections.join('\n\n')}\n\n=== 参考材料结束；以下为本次任务指令 ===`;
 }
 
+function canonicalizeCheckoutRoot(rawPath: string, platform: NodeJS.Platform): string {
+  const candidate =
+    platform === process.platform && fs.existsSync(rawPath) ? realpathSafe(rawPath) : rawPath;
+  return foldPathKey(normalizeWinPath(candidate), platform);
+}
+
 function checkCheckoutCompatibility(input: ResolveSourceRunInput): boolean {
   const platform = input.platform ?? process.platform;
   const { sourceRun, targetCheckoutRoot, targetCheckoutKey } = input;
@@ -366,8 +372,8 @@ function checkCheckoutCompatibility(input: ResolveSourceRunInput): boolean {
   }
   if (sourceRun.checkoutRoot && targetCheckoutRoot) {
     return (
-      foldPathKey(normalizeWinPath(sourceRun.checkoutRoot), platform) ===
-      foldPathKey(normalizeWinPath(targetCheckoutRoot), platform)
+      canonicalizeCheckoutRoot(sourceRun.checkoutRoot, platform) ===
+      canonicalizeCheckoutRoot(targetCheckoutRoot, platform)
     );
   }
   return false;

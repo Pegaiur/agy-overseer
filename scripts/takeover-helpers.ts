@@ -174,7 +174,7 @@ export function computeDirectoryDigestManifest(rootDir: string): readonly FileDi
       const full = path.join(dir, name);
       const lstat = fs.lstatSync(full);
       if (lstat.isSymbolicLink()) {
-        throw new Error(`[rehearsal] 演练目录严禁包含符号链接：${full}`);
+        throw new ContractError(ERROR_CODES.INVALID_ARGUMENT, `[rehearsal] 演练目录严禁包含符号链接：${full}`, { reason: 'rehearsal_symlink_rejected' });
       }
       if (lstat.isDirectory()) {
         walk(full);
@@ -241,7 +241,7 @@ export function copyDirectoryTreeStrict(srcDir: string, destDir: string): void {
     const destPath = path.join(destDir, name);
     const lstat = fs.lstatSync(srcPath);
     if (lstat.isSymbolicLink()) {
-      throw new Error(`[rehearsal] 拒绝复制符号链接：${srcPath}`);
+      throw new ContractError(ERROR_CODES.INVALID_ARGUMENT, `[rehearsal] 拒绝复制符号链接：${srcPath}`, { reason: 'rehearsal_symlink_rejected' });
     }
     if (lstat.isDirectory()) {
       copyDirectoryTreeStrict(srcPath, destPath);

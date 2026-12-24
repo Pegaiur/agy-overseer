@@ -20,7 +20,7 @@ import {
   type WorkspaceProbeResult,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import type { StartMultiCaseResult, StoreHandle } from '@ovsr/store';
 import type { CaseEngine } from './case-engine.ts';
 import {
@@ -171,10 +171,11 @@ export async function handleMultiTemplateCaseStart(params: {
       typeof existingReq.payload['canonicalIntent'] === 'string'
         ? existingReq.payload['canonicalIntent']
         : '';
-    const storedCwd =
-      typeof existingReq.payload['frozenCwd'] === 'string'
-        ? foldPathKey(existingReq.payload['frozenCwd'])
-        : '';
+    const rawStoredCwd =
+      typeof existingReq.payload['frozenCwd'] === 'string' ? existingReq.payload['frozenCwd'] : '';
+    const storedCwd = rawStoredCwd
+      ? foldPathKey(fs.existsSync(rawStoredCwd) ? realpathSafe(rawStoredCwd) : rawStoredCwd)
+      : '';
     const origIntentObj =
       existingReq.payload['intent'] && typeof existingReq.payload['intent'] === 'object'
         ? (existingReq.payload['intent'] as Record<string, unknown>)

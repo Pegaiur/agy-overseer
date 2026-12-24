@@ -17,6 +17,7 @@ import {
   createRuntimeLayout,
   createSignalsStore,
   foldPathKey,
+  realpathSafe,
 } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import {
@@ -40,7 +41,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const FAKE_ACP_WORKER = path.join(REPO_ROOT, 'tests', 'support', 'fake-acp-worker.ts');
 
 function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function createFakeAgyBinDir(baseDir: string): string {

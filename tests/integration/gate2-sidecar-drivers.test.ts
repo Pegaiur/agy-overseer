@@ -300,6 +300,45 @@ test('Gate 2 接缝 1/2/4：真实 agy-acp 单发（entryPaths/imagePaths/Wire u
     assert.equal(parsedLog2.methods.includes('session/resume'), true);
     assert.equal(parsedLog2.methods.includes('session/new'), false, 'resume 失败严禁降级 session/new');
 
+    // --- 接缝 2B：session/new 缺失 model 选项 -> blocked/model_unavailable + preStartBlocked + 退预算 + 零 delivery/零 prompt ---
+    const log2b = path.join(dir, 'acp-log-2b.json');
+    fs.writeFileSync(
+      scenarioFile,
+      JSON.stringify({
+        logPath: log2b,
+        configOptions: [{ id: 'mode', category: 'mode', currentValue: 'auto', options: [{ value: 'auto' }] }],
+        promptReplyText: '⚠ failed to construct executor: plan model not specified; you must specify a valid model',
+      }),
+      'utf8',
+    );
+    const d2b = await callMcpTool(mcp, 21, 'overseer_dispatch', {
+      requestId: 'req-g2-model-unavailable',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      brief: 'missing model should block pre-send',
+      projectPath: workspaceDir,
+      model: 'claude-opus-5-5',
+      entryPaths: ['AGENTS.md'],
+    });
+    assert.equal(d2b.structuredContent.ok, true);
+    const { caseId: c2b, runId: r2b } = d2b.structuredContent.data as { caseId: string; runId: string };
+    const st2b = await waitForRunTerminal(sidecar, r2b);
+    assert.equal(st2b.status, 'blocked');
+    assert.equal(st2b.reason, 'model_unavailable');
+    assert.equal(st2b.sendState, 'none', 'model_unavailable 属于启前阻断，严禁改写 send_state');
+    const c2bSt = sidecar.store!.queryCaseStatus(c2b)!;
+    assert.equal(c2bSt.state, 'waiting');
+    assert.equal(c2bSt.exit?.exitClass, 'fault');
+    assert.equal(c2bSt.exit?.reason, 'run_blocked');
+    assert.equal(c2bSt.remainingRuns, 1, 'model_unavailable 必须精确退还 remainingRuns');
+    const detail2b = sidecar.store!.queryRunDetail(r2b)!;
+    assert.equal('deliveredEntryPaths' in detail2b.binding, false, '启前阻断严禁落账 deliveredEntryPaths');
+    assert.ok(((detail2b.result?.['warnings'] as string[] | undefined) ?? []).includes('config_option_missing:model'));
+    const c2bDetail = sidecar.store!.queryCaseDetail(c2b)!;
+    assert.equal(c2bDetail.posts.some((p) => p.kind === 'delivery'), false, '启前阻断严禁产生假 delivery 帖');
+    const parsedLog2b = JSON.parse(fs.readFileSync(log2b, 'utf8')) as { methods: string[] };
+    assert.equal(parsedLog2b.methods.includes('session/prompt'), false, '缺失 model 时严禁发送 session/prompt');
+
     // --- 接缝 4A：真实可控 ACP 子进程经 overseer_stop 优雅取消 ---
     fs.writeFileSync(
       scenarioFile,
