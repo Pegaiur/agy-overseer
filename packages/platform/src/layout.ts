@@ -68,6 +68,23 @@ export function decodeLocalPathOrFileUri(rawPath: string): string {
   }
 }
 
+/** 校验并解码外部 projectPath：必须为本地绝对路径或合法 file:// URI，拒绝 "." 等相对路径避免误选工作区。 */
+export function assertAbsoluteLocalPathOrFileUri(
+  rawPath: string,
+  fieldName: string = 'projectPath',
+): string {
+  const decoded = decodeLocalPathOrFileUri(rawPath);
+  const isAbs = path.isAbsolute(decoded) || /^[A-Za-z]:[\\/]/.test(decoded) || decoded.startsWith('/');
+  if (!isAbs) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `字段 ${fieldName} 必须为本地绝对路径或 file:// URI，禁止相对路径：${rawPath}`,
+      { reason: 'relative_project_path' },
+    );
+  }
+  return decoded;
+}
+
 /**
  * 唯一安全路径规范化出口：
  * 循环向上定位最近已存在的祖先目录并执行 realpathSync.native，再拼回尚未创建的尾部路径段，

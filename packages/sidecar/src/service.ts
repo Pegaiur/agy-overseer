@@ -14,7 +14,12 @@ import {
   type WorkerSlotSpec,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { decodeLocalPathOrFileUri, foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
+import {
+  assertAbsoluteLocalPathOrFileUri,
+  foldPathKey,
+  probeWorkspace,
+  realpathSafe,
+} from '@ovsr/platform';
 import type { ReconcileCodexOptions } from '@ovsr/drivers';
 import type { WorktreeRetentionVerifier } from '@ovsr/store';
 import {
@@ -28,6 +33,7 @@ import {
   parseSingleDispatchPlan,
   type WorktreeManager,
 } from './dispatch-context.ts';
+import { resolveDispatchReplayOverrides } from './dispatch-parse.ts';
 import { handleOpenScene, type OpenTargetExecutor } from './scene.ts';
 import {
   handleFullQueryView,
@@ -231,7 +237,7 @@ export class SidecarService {
     const { explicitPath, explicitProjectId } = validateWorkspaceSelectors(input);
 
     if (explicitPath) {
-      return { cwd: realpathSafe(decodeLocalPathOrFileUri(explicitPath)) };
+      return { cwd: realpathSafe(assertAbsoluteLocalPathOrFileUri(explicitPath, 'projectPath')) };
     }
     if (explicitProjectId) {
       const projects = this.#store.listProjects();
@@ -299,6 +305,18 @@ export class SidecarService {
       explicitProjectId = resolved.explicitProjectId;
     }
 
+    const rawWorkerId = asOptionalString(input['workerId']);
+    const rawProfile = asOptionalString(input['profile']);
+    const rawExplicitAdapter = asOptionalString(input['adapter']);
+    const rawExplicitPurpose = asOptionalString(input['purpose']);
+    const inferredDefaultSlotId =
+      !rawWorkerId &&
+      !rawProfile &&
+      !rawExplicitAdapter &&
+      (rawExplicitPurpose === 'review' || rawExplicitPurpose === 'research')
+        ? 'gpt-expert'
+        : undefined;
+
     // 先于最新 workers.json 校验、驱动探测与建树检查既有 requestId 控制帖：
     // 先从原控制帖恢复生效 adapter 再比对原规范意图（含缺失 ephemeralTriState 的旧帖兼容）
     const existingReq = this.#store.queryRequest(requestId, 'internal_gather');
@@ -312,46 +330,17 @@ export class SidecarService {
           ? foldPathKey(existingReq.payload['frozenCwd'])
           : '';
       const foldedCwd = foldPathKey(cwd);
-      const origIntentObj =
-        existingReq.payload['intent'] &&
-        typeof existingReq.payload['intent'] === 'object' &&
-        !Array.isArray(existingReq.payload['intent'])
-          ? (existingReq.payload['intent'] as Record<string, unknown>)
-          : undefined;
-      const origMembers = Array.isArray(origIntentObj?.['members'])
-        ? (origIntentObj!['members'] as Array<Record<string, unknown>>)
-        : undefined;
-      let storedAdapter: string | undefined =
-        typeof origIntentObj?.['adapter'] === 'string'
-          ? (origIntentObj['adapter'] as string)
-          : typeof origMembers?.[0]?.['adapter'] === 'string'
-            ? (origMembers[0]!['adapter'] as string)
-            : undefined;
-      if (!storedAdapter && storedIntent) {
-        try {
-          const parsedStored = JSON.parse(storedIntent) as Record<string, unknown>;
-          if (typeof parsedStored['adapter'] === 'string') {
-            storedAdapter = parsedStored['adapter'];
-          }
-        } catch {
-          // 忽略解析异常
-        }
-      }
-
-      const incomingRawAdapter = asOptionalString(input['adapter']);
-      const hasRecordedExplicitAdapter =
-        origIntentObj !== undefined && Object.prototype.hasOwnProperty.call(origIntentObj, 'explicitAdapter');
-      const recordedExplicitAdapter = hasRecordedExplicitAdapter
-        ? (typeof origIntentObj!['explicitAdapter'] === 'string' ? origIntentObj!['explicitAdapter'] : undefined)
-        : undefined;
-      const canRestoreStoredAdapter =
-        Boolean(storedAdapter) &&
-        (hasRecordedExplicitAdapter
-          ? incomingRawAdapter === recordedExplicitAdapter
-          : !incomingRawAdapter);
-
+      const replayOverrides = resolveDispatchReplayOverrides({
+        payload: existingReq.payload,
+        storedIntent,
+        rawExplicitAdapter,
+        rawExplicitPurpose,
+        rawProfile,
+        rawWorkerId,
+      });
       const replayParsed = parseSingleDispatchPlan(input, actor, {
-        ...(canRestoreStoredAdapter ? { adapterOverride: storedAdapter } : {}),
+        ...replayOverrides,
+        ...(inferredDefaultSlotId ? { inferredSlotId: inferredDefaultSlotId } : {}),
       });
       const intentMatches = isLegacyCompatibleCanonicalIntent(
         storedIntent,
@@ -384,8 +373,6 @@ export class SidecarService {
 
     // 单次 start 按需异步热读并固定同一不可变 workers.json 快照
     const loadedWorkers = await this.#workersLoader.loadHot();
-    const rawWorkerId = asOptionalString(input['workerId']);
-    const rawProfile = asOptionalString(input['profile']);
     if (rawWorkerId && rawProfile && rawWorkerId !== rawProfile) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
@@ -393,7 +380,7 @@ export class SidecarService {
         { reason: 'profile_worker_mismatch' },
       );
     }
-    const requestedSlotId = rawWorkerId ?? rawProfile;
+    const requestedSlotId = rawWorkerId ?? rawProfile ?? inferredDefaultSlotId;
     let resolvedSlot: WorkerSlotSpec | undefined;
     let executionSnapshot: WorkerExecutionSnapshot | undefined;
 
@@ -433,6 +420,7 @@ export class SidecarService {
 
     const { plan, inputPayload, commonLaunchMeta } = parseSingleDispatchPlan(input, actor, {
       resolvedSlot,
+      ...(inferredDefaultSlotId ? { inferredSlotId: inferredDefaultSlotId } : {}),
     });
 
     const rawEphemeral = typeof input['ephemeral'] === 'boolean' ? input['ephemeral'] : undefined;

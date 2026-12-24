@@ -104,7 +104,7 @@ export function canonicalIntent(input: Readonly<Record<string, unknown>>): strin
 export type WorkspaceDispatchMode = 'direct' | 'worktree' | 'reuse';
 
 export interface WorkspaceDispatchOption {
-  readonly mode: WorkspaceDispatchMode;
+  readonly mode?: WorkspaceDispatchMode;
   readonly workspaceId?: string;
   readonly scope?: readonly string[];
 }
@@ -418,14 +418,19 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   }
   if (input.workspace !== undefined) {
     const wsMode = input.workspace.mode;
-    if (wsMode !== 'direct' && wsMode !== 'worktree' && wsMode !== 'reuse') {
+    if (
+      wsMode !== undefined &&
+      wsMode !== 'direct' &&
+      wsMode !== 'worktree' &&
+      wsMode !== 'reuse'
+    ) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
         `无效的 workspace.mode：${String(wsMode)}（仅支持 direct / worktree / reuse）。`,
         { reason: 'invalid_workspace_mode' },
       );
     }
-    if (input.isolation !== undefined && input.isolation !== wsMode) {
+    if (wsMode !== undefined && input.isolation !== undefined && input.isolation !== wsMode) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
         `isolation=${input.isolation} 与 workspace.mode=${wsMode} 冲突。`,

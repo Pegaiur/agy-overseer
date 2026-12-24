@@ -9,34 +9,40 @@ export interface CoreToolInputSchema {
   readonly anyOf?: readonly Readonly<Record<string, unknown>>[];
 }
 
-const WORKSPACE_OPTION_SCHEMA = Object.freeze({
+export const WORKSPACE_OPTION_SCHEMA = Object.freeze({
   type: 'object',
   properties: Object.freeze({
-    mode: Object.freeze({ type: 'string', enum: ['direct', 'worktree', 'reuse'] }),
+    mode: Object.freeze({ type: 'string', enum: ['direct', 'worktree', 'reuse'], default: 'direct' }),
     workspaceId: Object.freeze({ type: 'string', minLength: 1 }),
     scope: Object.freeze({ type: 'array', items: Object.freeze({ type: 'string', minLength: 1 }) }),
   }),
-  required: Object.freeze(['mode']),
   additionalProperties: false,
 });
 
-const CASE_MEMBER_SCHEMA = Object.freeze({
+export const CASE_MEMBER_SCHEMA = Object.freeze({
   type: 'object',
   properties: Object.freeze({
     id: Object.freeze({ type: 'string', minLength: 1, maxLength: 64 }),
     alias: Object.freeze({ type: 'string', minLength: 1, maxLength: 32 }),
     role: Object.freeze({ type: 'string', enum: ['worker', 'author', 'reviewer', 'peer', 'advisor', 'expert'] }),
     access: Object.freeze({ type: 'string', enum: ['read', 'write'] }),
-    purpose: Object.freeze({ type: 'string', enum: ['research', 'implement', 'review', 'consult'] }),
+    purpose: Object.freeze({ type: 'string', minLength: 1 }),
     adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'] }),
     profile: Object.freeze({ type: 'string', minLength: 1 }),
     workerId: Object.freeze({ type: 'string', minLength: 1 }),
     ephemeral: Object.freeze({ type: 'boolean' }),
+    ephemeralTriState: Object.freeze({ type: 'string', enum: ['ephemeral', 'persistent', 'unspecified'] }),
     threadId: Object.freeze({ type: 'string', minLength: 1, maxLength: 128 }),
     inlinePeer: Object.freeze({ type: 'boolean' }),
+    model: Object.freeze({ type: 'string', minLength: 1 }),
+    thoughtLevel: Object.freeze({ type: 'string', minLength: 1 }),
+    mode: Object.freeze({ type: 'string', minLength: 1 }),
+    resumeSessionId: Object.freeze({ type: 'string', minLength: 1 }),
+    sessionId: Object.freeze({ type: 'string', minLength: 1 }),
     memoryScope: Object.freeze({ type: ['string', 'null'] }),
     memoryKey: Object.freeze({ type: 'string', minLength: 1, maxLength: 256 }),
     sessionKey: Object.freeze({ type: 'string', minLength: 1, maxLength: 256 }),
+    hermesHome: Object.freeze({ type: 'string', minLength: 1 }),
     canAsk: Object.freeze({
       anyOf: Object.freeze([
         Object.freeze({ type: 'boolean' }),
@@ -50,7 +56,7 @@ const CASE_MEMBER_SCHEMA = Object.freeze({
       ]),
     }),
   }),
-  additionalProperties: true,
+  additionalProperties: false,
 });
 
 export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
@@ -129,7 +135,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         independentReview: Object.freeze({ type: 'boolean' }),
         peerMode: Object.freeze({ type: 'string', enum: ['inline', 'end_turn'] }),
         salonEnd: Object.freeze({ type: 'string', enum: ['unanimous', 'explicit'] }),
-        maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64 }),
+        maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
         maxReworks: Object.freeze({ type: 'integer', minimum: 0, maximum: 16 }),
         maxRounds: Object.freeze({ type: ['integer', 'null'], minimum: 1, maximum: 32 }),
         codexDefaultEphemeral: Object.freeze({ type: 'boolean' }),

@@ -48,7 +48,7 @@ export function parseCodexRegPackageKeys(stdout: string): readonly string[] {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => /^HKEY_/i.test(line) && /\\OpenAI\.Codex_/i.test(line));
-  return keys.sort((a, b) => b.localeCompare(a));
+  return keys.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
 }
 
 /** 从 `reg.exe query <key> /v PackageRootFolder` 输出提取安装根目录。 */
@@ -144,9 +144,13 @@ function collectWindowsLocalCodexCandidates(
         const dirs = fs
           .readdirSync(extRoot)
           .filter((name) => name.toLowerCase().startsWith('openai.chatgpt-'))
-          .sort((a, b) => b.localeCompare(a));
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        const archOrder =
+          process.arch === 'arm64'
+            ? (['windows-arm64', 'windows-x86_64'] as const)
+            : (['windows-x86_64', 'windows-arm64'] as const);
         for (const dir of dirs) {
-          for (const archDir of ['windows-x86_64', 'windows-arm64']) {
+          for (const archDir of archOrder) {
             candidates.push(path.win32.join(extRoot, dir, 'bin', archDir, 'codex.exe'));
           }
         }

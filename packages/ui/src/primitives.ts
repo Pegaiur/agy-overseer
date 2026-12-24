@@ -644,18 +644,19 @@ export function formatCaseTemplateLabel(template: string): string {
 }
 
 const EPOCH_MS_STRING_RE = /^\d{11,16}$/;
+const MAX_SAFE_DATE_MS = 8_640_000_000_000_000;
 
 /** 解析时间戳字符串为毫秒值，同时兼容 ISO-8601 与 SQLite 历史行输出的纯数字 epoch 毫秒串。 */
 export function parseTimestampMs(raw: string | number | null | undefined): number {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? raw : Number.NaN;
+    return Number.isFinite(raw) && Math.abs(raw) <= MAX_SAFE_DATE_MS ? raw : Number.NaN;
   }
   if (typeof raw !== 'string') return Number.NaN;
   const trimmed = raw.trim();
   if (trimmed.length === 0) return Number.NaN;
   if (EPOCH_MS_STRING_RE.test(trimmed)) {
     const asNum = Number(trimmed);
-    return Number.isFinite(asNum) ? asNum : Number.NaN;
+    return Number.isFinite(asNum) && Math.abs(asNum) <= MAX_SAFE_DATE_MS ? asNum : Number.NaN;
   }
   return Date.parse(trimmed);
 }

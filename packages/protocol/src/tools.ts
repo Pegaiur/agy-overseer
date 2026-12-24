@@ -2,11 +2,13 @@
 
 import { resolvePluginIdentity, type PluginProfile } from './identity.ts';
 import {
+  CASE_MEMBER_SCHEMA,
   CASE_TOOL_SCHEMA,
   DISPATCH_TOOL_SCHEMA,
   QUERY_TOOL_SCHEMA,
   STOP_TOOL_SCHEMA,
   WAIT_TOOL_SCHEMA,
+  WORKSPACE_OPTION_SCHEMA,
 } from './tool-schemas.ts';
 
 /** 5 个无头核心工具 + 5 个 Desktop 增配工具 = 精确 10 个规范 MCP 工具。 */
@@ -111,9 +113,8 @@ const TIMEOUT_SEC_PROP = Object.freeze({
   maximum: 600,
 });
 
-const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
+const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
   brief: Object.freeze({ type: 'string', minLength: 1 }),
-  prompt: Object.freeze({ type: 'string', minLength: 1 }),
   adapter: Object.freeze({ type: 'string' }),
   workerId: Object.freeze({ type: 'string' }),
   profile: Object.freeze({ type: 'string' }),
@@ -129,16 +130,7 @@ const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   sourceRunId: Object.freeze({ type: 'string' }),
   sourceMode: Object.freeze({ type: 'string', enum: ['default', 'changes'] }),
   isolation: Object.freeze({ type: 'string', enum: ['direct', 'worktree'] }),
-  workspace: Object.freeze({
-    type: 'object',
-    properties: Object.freeze({
-      mode: Object.freeze({ type: 'string', enum: ['direct', 'worktree', 'reuse'] }),
-      workspaceId: Object.freeze({ type: 'string' }),
-      scope: Object.freeze({ type: 'array', items: Object.freeze({ type: 'string' }) }),
-    }),
-    required: Object.freeze(['mode']),
-    additionalProperties: false,
-  }),
+  workspace: WORKSPACE_OPTION_SCHEMA,
   resumeSessionId: Object.freeze({ type: 'string' }),
   sessionId: Object.freeze({ type: 'string' }),
   keepSessionDir: Object.freeze({ type: 'boolean' }),
@@ -151,6 +143,11 @@ const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   actorSubject: Object.freeze({ type: 'string' }),
   conversationId: Object.freeze({ type: 'string' }),
   timeoutSec: TIMEOUT_SEC_PROP,
+});
+
+const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
+  ...SUBMIT_WAIT_SHARED_PROPS,
+  prompt: Object.freeze({ type: 'string', minLength: 1 }),
 });
 
 const DISPATCH_BRIEF_OR_PROMPT_ANY_OF = Object.freeze([
@@ -201,14 +198,14 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
-    // 5. case start
+    // 5. case start（不含 dispatch 专属别名 prompt，members 复用 CASE_MEMBER_SCHEMA）
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
+        ...SUBMIT_WAIT_SHARED_PROPS,
         action: Object.freeze({ const: 'start' }),
         template: Object.freeze({ type: 'string', enum: ['single', 'consult', 'review_loop', 'salon'] }),
-        members: Object.freeze({ type: 'array', minItems: 1, maxItems: 8 }),
+        members: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: CASE_MEMBER_SCHEMA }),
         config: Object.freeze({ type: 'object' }),
         protocolVersion: Object.freeze({ type: ['integer', 'null'] }),
         maxReworks: Object.freeze({ type: 'integer', minimum: 0, maximum: 16 }),

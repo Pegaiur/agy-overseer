@@ -201,6 +201,7 @@ export function compileCasePlan(
       );
     }
     if (
+      wsRecord['mode'] !== undefined &&
       wsRecord['mode'] !== 'direct' &&
       wsRecord['mode'] !== 'worktree' &&
       wsRecord['mode'] !== 'reuse'
@@ -224,7 +225,7 @@ export function compileCasePlan(
       reason: 'invalid_workspace_mode',
     });
   }
-  if (wsOpt && isoOpt && wsOpt.mode !== isoOpt) {
+  if (wsOpt?.mode !== undefined && isoOpt && wsOpt.mode !== isoOpt) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'isolation 与 workspace.mode 冲突。', { reason: 'conflicting_workspace_mode' });
   }
   const workspaceMode: WorkspaceDispatchMode = wsOpt?.mode ?? isoOpt ?? 'direct';

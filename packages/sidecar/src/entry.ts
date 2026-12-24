@@ -25,8 +25,9 @@ import {
   type SidecarRuntimeInfo,
 } from '@ovsr/platform';
 import {
-  assertNoActiveLegacySidecarLock,
+  acquireLegacySidecarLockGuard,
   openStore,
+  type LegacySidecarLockGuard,
   type StoreHandle,
   type WorktreeRetentionVerifier,
 } from '@ovsr/store';
@@ -137,7 +138,6 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
 
   readValidatedRuntimeState(layout);
   await assertNoActiveLegacySidecar(layout.pluginDataDir);
-  await assertNoActiveLegacySidecarLock(layout.pluginDataDir);
 
   const lockResult = await acquireSingleFlightLock(layout, instanceId, waitLockTimeoutMs);
   if (!lockResult.acquired) {
@@ -169,6 +169,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
     });
 
   let store: StoreHandle | null = null;
+  let legacyLockGuard: LegacySidecarLockGuard | null = null;
   let httpHandle: SidecarHttpServerHandle | null = null;
   let engine: CaseEngine | null = null;
   let closePromise: Promise<void> | null = null;
@@ -218,6 +219,15 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
         store = null;
       }
 
+      if (legacyLockGuard) {
+        try {
+          legacyLockGuard.release();
+        } catch {
+          // 忽略旧版锁释放异常
+        }
+        legacyLockGuard = null;
+      }
+
       cleanupOwnedLockFile(layout, instanceId);
       await mutex.release();
       options.onShutdown?.();
@@ -228,7 +238,9 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
   try {
     readValidatedRuntimeState(layout);
     await assertNoActiveLegacySidecar(layout.pluginDataDir);
-    await assertNoActiveLegacySidecarLock(layout.pluginDataDir);
+    legacyLockGuard = await acquireLegacySidecarLockGuard(layout.pluginDataDir, {
+      createIfMissing: layout.profile === 'release',
+    });
     try {
       store = await openStore(layout.dbPath);
     } catch (openErr) {

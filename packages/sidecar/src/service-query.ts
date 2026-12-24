@@ -9,7 +9,7 @@ import {
   type RunStatus,
   type StorePort,
 } from '@ovsr/protocol';
-import { decodeLocalPathOrFileUri } from '@ovsr/platform';
+import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import { reconcileCodexRun, type ReconcileCodexOptions } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 import { WorkersConfigLoader } from './workers.ts';
@@ -67,7 +67,7 @@ function resolveQueryProjectPath(input: Record<string, unknown>, view: string): 
       { reason: 'conflicting_workspace_selectors' },
     );
   }
-  return decodeLocalPathOrFileUri(projectPath);
+  return assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath');
 }
 
 /** 统一处理全部 10 个 overseer_query 视图（全出口经单一盲审过滤器输出，含热读 workers.json 与真实离线 reconcile）。 */
@@ -237,6 +237,7 @@ export async function handleFullQueryView(params: {
           ? ((await loader.buildCatalogProjection(drivers)) as unknown as Readonly<Record<string, unknown>>)
           : undefined;
         return fullStore.queryProjectsView({
+          projectId: asOptStr(input['projectId']),
           projectPath,
           includeActivity: asOptBool(input['includeActivity']),
           includeWorkers,

@@ -2,6 +2,11 @@
 
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
+import {
+  assertNativeV5SchemaColumns,
+  isLegacyV43Schema,
+  migrateLegacyV43Schema,
+} from './migrate-v43.ts';
 
 export const STORE_SCHEMA_VERSION = 5 as const;
 
@@ -25,7 +30,7 @@ export const EXPECTED_INDEXES = Object.freeze([
   'posts_case_idx',
 ] as const);
 
-const SCHEMA_DDL = `
+export const SCHEMA_DDL = `
 CREATE TABLE cases (
   id TEXT PRIMARY KEY,
   template TEXT NOT NULL CHECK(template IN ('single', 'consult', 'review_loop', 'salon')),
@@ -192,10 +197,26 @@ function listMainTableStrictFlags(db: SqliteDatabaseLike): Map<string, boolean> 
 /**
  * 配置连接 PRAGMA 并初始化/核验 4 表 STRICT Schema + 10 索引：
  * - 空库建表检查与 DDL 执行包入同一 BEGIN IMMEDIATE 事务，防止并发建库竞态；
- * - 已有库严格核验 user_version === 5、4 张表均为 STRICT（PRAGMA table_list strict = 1）与全部 10 个索引名，不符即抛 INVALID_INPUT。
+ * - 命中现役 v4.3.0 账本（INTEGER 时间戳 + solicit/broadcast）时先冷备再原子迁移至 v5 规范 DDL；
+ * - 已有库严格核验 user_version === 5、4 张表均为 STRICT、规范列类型与全部 10 个索引名，不符即抛 INVALID_INPUT。
  */
-export function initializeAndVerifySchema(db: SqliteDatabaseLike): void {
+export function initializeAndVerifySchema(
+  db: SqliteDatabaseLike,
+  dbPath: string = ':memory:',
+): void {
   applyConnectionPragmas(db);
+
+  // 预检现役 v4.3.0 账本：必须在事务外切换 PRAGMA foreign_keys=OFF 后再原子重建迁移
+  const initialVersion = readUserVersion(db);
+  const initialTables = listUserObjects(db, 'table');
+  const initialTableSet = new Set(initialTables);
+  if (
+    initialVersion === STORE_SCHEMA_VERSION &&
+    EXPECTED_TABLES.every((t) => initialTableSet.has(t)) &&
+    isLegacyV43Schema(db)
+  ) {
+    migrateLegacyV43Schema(db, dbPath, SCHEMA_DDL, STORE_SCHEMA_VERSION);
+  }
 
   runImmediateTransaction(db, () => {
     const userVersion = readUserVersion(db);
@@ -234,6 +255,8 @@ export function initializeAndVerifySchema(db: SqliteDatabaseLike): void {
         { details: { nonStrictTables } },
       );
     }
+
+    assertNativeV5SchemaColumns(db);
 
     const indexSet = new Set(listUserObjects(db, 'index'));
     const missingIndexes = EXPECTED_INDEXES.filter((name) => !indexSet.has(name));

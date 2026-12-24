@@ -21,6 +21,7 @@ export const MEMBER_ROLES = Object.freeze([
   'author',
   'reviewer',
   'peer',
+  'expert',
 ] as const);
 export type MemberRole = (typeof MEMBER_ROLES)[number];
 
@@ -55,13 +56,14 @@ export const ALLOWED_CONFIG_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export const ALLOWED_MEMBER_KEYS: ReadonlySet<string> = new Set([
-  'id', 'role', 'profile', 'workerId', 'adapter', 'purpose', 'access', 'inlinePeer',
+  'id', 'alias', 'role', 'profile', 'workerId', 'adapter', 'purpose', 'access', 'inlinePeer',
   'canAsk', 'canHandover', 'model', 'thoughtLevel', 'mode', 'ephemeral', 'ephemeralTriState',
   'threadId', 'resumeSessionId', 'sessionId', 'sessionKey', 'memoryKey', 'memoryScope', 'hermesHome',
 ]);
 
 export interface RawCaseMemberInput {
   readonly id?: string;
+  readonly alias?: string;
   readonly role?: string;
   readonly profile?: string;
   readonly workerId?: string;
@@ -87,6 +89,7 @@ export interface RawCaseMemberInput {
 
 export interface CompiledCaseMember {
   readonly id: string;
+  readonly alias?: string;
   readonly role: MemberRole;
   readonly profile: string;
   readonly workerId: string;
@@ -129,7 +132,7 @@ export interface RawCasePlanInput {
   readonly salonEnd?: SalonEndMode;
   readonly maxRounds?: number | null;
   readonly workspace?: {
-    readonly mode: WorkspaceDispatchMode;
+    readonly mode?: WorkspaceDispatchMode;
     readonly workspaceId?: string;
     readonly scope?: readonly string[];
   };

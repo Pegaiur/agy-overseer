@@ -54,7 +54,26 @@ function defaultRoleForTemplate(template: CaseTemplate, index: number): MemberRo
 function defaultPurposeForRole(role: MemberRole): string {
   if (role === 'author') return 'implement';
   if (role === 'reviewer') return 'review';
+  if (role === 'expert') return 'research';
   return 'consult';
+}
+
+function normalizeOptionalAlias(raw: unknown, memberId: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `成员 ${memberId} 的 alias 必须为字符串。`, {
+      reason: 'invalid_member_alias',
+    });
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < 1 || trimmed.length > 32 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `成员 ${memberId} 的 alias 长度必须为 1–32 且不含控制字符。`,
+      { reason: 'invalid_member_alias' },
+    );
+  }
+  return trimmed;
 }
 
 export function normalizePermissionList(
@@ -175,6 +194,7 @@ export function compileCaseMembers(input: {
     const resolvedWorker = profileTrim || workerTrim || adapterTrim;
     const adapter = adapterTrim || resolvedWorker;
 
+    const alias = normalizeOptionalAlias(m.alias, id);
     const roleRaw = m.role ?? defaultRoleForTemplate(template, i);
     if (!MEMBER_ROLES.includes(roleRaw as MemberRole)) {
       throw new ContractError(ERROR_CODES.INVALID_INPUT, `成员 ${id} 角色非法：${String(roleRaw)}`, {
@@ -209,7 +229,7 @@ export function compileCaseMembers(input: {
         reason: 'ephemeral_thread_conflict',
       });
     }
-    return { raw: m, id, role, profile: resolvedWorker, workerId: resolvedWorker, adapter, purpose, access, ephemeralTriState };
+    return { raw: m, id, alias, role, profile: resolvedWorker, workerId: resolvedWorker, adapter, purpose, access, ephemeralTriState };
   });
 
   const memberIds = Object.freeze(prelim.map((p) => p.id));
@@ -217,6 +237,7 @@ export function compileCaseMembers(input: {
 
   const members: CompiledCaseMember[] = prelim.map((p) => ({
     id: p.id,
+    ...(p.alias ? { alias: p.alias } : {}),
     role: p.role,
     profile: p.profile,
     workerId: p.workerId,

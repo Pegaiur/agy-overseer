@@ -16,7 +16,11 @@ import {
 } from '@ovsr/protocol';
 import { realpathSafe } from '@ovsr/platform';
 import type { NodeSqliteModuleLike } from './db-types.ts';
-import { assertNoActiveLegacySidecarLock } from './legacy-lock.ts';
+import {
+  acquireLegacySidecarLockGuard,
+  assertNoActiveLegacySidecarLock,
+  type LegacySidecarLockGuard,
+} from './legacy-lock.ts';
 import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
@@ -228,6 +232,7 @@ export {
   FULL_DEFAULT_LIMIT,
   LIST_MAX_LIMIT,
   STORE_SCHEMA_VERSION,
+  acquireLegacySidecarLockGuard,
   assertNoActiveLegacySidecarLock,
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
@@ -285,6 +290,7 @@ export type {
   CompactRunListItem,
   FinalizeStopInput,
   KeysetPage,
+  LegacySidecarLockGuard,
   ListBoardOptions,
   ListBoardResult,
   ListCasesOptions,
@@ -477,7 +483,7 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
 
   const db = new sqliteMod.DatabaseSync(normalizedPath);
   try {
-    initializeAndVerifySchema(db);
+    initializeAndVerifySchema(db, normalizedPath);
   } catch (err) {
     try {
       db.close();

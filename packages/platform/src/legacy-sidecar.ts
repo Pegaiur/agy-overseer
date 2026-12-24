@@ -276,11 +276,22 @@ export async function drainLegacySidecar(
       },
     );
   }
+  if (resp && resp.statusCode !== 200 && resp.statusCode !== 202) {
+    throw new ContractError(
+      ERROR_CODES.SIDECAR_PROTOCOL,
+      `旧版 Sidecar 排空响应异常（HTTP ${resp.statusCode}）。`,
+      {
+        reason: 'legacy_sidecar_reload_unexpected',
+        details: { legacyInstanceId: probe.instanceId, legacyPort: probe.port, statusCode: resp.statusCode },
+      },
+    );
+  }
 
   const deadline = Date.now() + totalTimeoutMs;
   while (Date.now() < deadline) {
     const check = await probeActiveLegacySidecar(pluginDataDir, { timeoutMs: 500 });
     if (!check.active) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
       return {
         hadLegacy: true,
         drained: true,

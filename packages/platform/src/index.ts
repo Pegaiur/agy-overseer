@@ -1,6 +1,7 @@
 // packages/platform/src/index.ts — @ovsr/platform 主入口（仅依赖 @ovsr/protocol + node:*）
 
 export {
+  assertAbsoluteLocalPathOrFileUri,
   assertIsolatedNextDataDir,
   createRuntimeLayout,
   decodeLocalPathOrFileUri,

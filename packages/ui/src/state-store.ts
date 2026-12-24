@@ -725,6 +725,11 @@ export function deriveBoardLanes(state: BoardState): DerivedBoardLanes {
     const priB = itemPriorityRank(b);
     if (priA !== priB) return priA - priB;
 
+    const tsA = parseTimestampMs(itemUpdatedAt(a));
+    const tsB = parseTimestampMs(itemUpdatedAt(b));
+    if (Number.isFinite(tsA) && Number.isFinite(tsB) && tsA !== tsB) {
+      return tsB - tsA;
+    }
     return itemUpdatedAt(b).localeCompare(itemUpdatedAt(a));
   };
 

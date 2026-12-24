@@ -7,6 +7,7 @@ import {
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
 } from '@ovsr/protocol';
+import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import {
   InvalidParamsError,
   assertClosedKeys,
@@ -106,10 +107,16 @@ function assertValidatedWorkspaceAndSource(
     }
     const wsObj = obj['workspace'] as Record<string, unknown>;
     assertClosedKeys(wsObj, WORKSPACE_OPTION_KEYS, 'workspace');
-    const wsMode = assertRequiredString(wsObj['mode'], 'workspace.mode');
-    if (wsMode !== 'direct' && wsMode !== 'worktree' && wsMode !== 'reuse') {
+    const rawWsMode = assertOptionalString(wsObj['mode'], 'workspace.mode');
+    if (
+      rawWsMode !== undefined &&
+      rawWsMode !== 'direct' &&
+      rawWsMode !== 'worktree' &&
+      rawWsMode !== 'reuse'
+    ) {
       throw new InvalidParamsError('字段 workspace.mode 仅允许 direct、worktree 或 reuse。');
     }
+    const wsMode = rawWsMode ?? isolation ?? 'direct';
     const wsId = assertOptionalString(wsObj['workspaceId'], 'workspace.workspaceId');
     if (wsMode === 'reuse' && !wsId) {
       throw new InvalidParamsError("workspace.mode='reuse' 必须提供 workspace.workspaceId。");
@@ -117,8 +124,8 @@ function assertValidatedWorkspaceAndSource(
     if (wsMode !== 'reuse' && wsId !== undefined) {
       throw new InvalidParamsError('仅 reuse 模式允许提供 workspace.workspaceId。');
     }
-    if (isolation !== undefined && isolation !== wsMode) {
-      throw new InvalidParamsError(`isolation=${isolation} 与 workspace.mode=${wsMode} 冲突。`);
+    if (rawWsMode !== undefined && isolation !== undefined && isolation !== rawWsMode) {
+      throw new InvalidParamsError(`isolation=${isolation} 与 workspace.mode=${rawWsMode} 冲突。`);
     }
     effectiveWorkspaceMode = wsMode;
     const wsScope = assertValidatedScope(wsObj['scope'], 'workspace.scope');
@@ -132,7 +139,16 @@ function assertValidatedWorkspaceAndSource(
   }
 
   if (enforceSinglePurpose) {
-    const purpose = assertOptionalString(obj['purpose'], 'purpose') ?? 'consult';
+    const explicitPurpose = assertOptionalString(obj['purpose'], 'purpose');
+    const slotId =
+      assertOptionalString(obj['workerId'], 'workerId') ??
+      assertOptionalString(obj['profile'], 'profile');
+    const explicitAdapter = assertOptionalString(obj['adapter'], 'adapter');
+    const purpose =
+      explicitPurpose ??
+      (slotId && slotId !== 'gpt-expert' && explicitAdapter !== 'codex-gpt'
+        ? 'implement'
+        : 'consult');
     if (effectiveWorkspaceMode === 'worktree' && purpose !== 'implement') {
       throw new InvalidParamsError(
         "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",
@@ -380,6 +396,9 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   assertOptionalString(obj['sessionKey'], 'sessionKey');
   assertOptionalString(obj['memoryKey'], 'memoryKey');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
+  if (projectPath !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
+  }
   const cwd = assertOptionalString(obj['cwd'], 'cwd');
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   assertExclusiveWorkspaceSelectors(projectPath, cwd, projectId);
@@ -415,6 +434,9 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
   assertOptionalBoolean(obj['confirmedStopped'], 'confirmedStopped');
   assertOptionalString(obj['reason'], 'reason');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
+  if (projectPath !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
+  }
   const cwd = assertOptionalString(obj['cwd'], 'cwd');
   const workspacePath = assertOptionalString(obj['workspacePath'], 'workspacePath');
   const targetPath = assertOptionalString(obj['targetPath'], 'targetPath');
@@ -576,6 +598,9 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
   }
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
+  if (projectPath !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
+  }
   assertExclusiveWorkspaceSelectors(projectPath, undefined, projectId);
   if (projectPath !== undefined && !QUERY_PROJECT_PATH_VIEWS.has(view)) {
     throw new InvalidParamsError(`overseer_query(${view}) 不支持 projectPath 字段。`, {

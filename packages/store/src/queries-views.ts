@@ -283,8 +283,15 @@ export function queryListRunsView(
         ctx = buildBlindVisibilityContext(db, caseId);
         visCache.set(caseId, ctx);
       }
-      if (options.threadId && viewer !== 'internal_gather' && ctx.hiddenRunIds.has(String(r['id']))) {
-        continue;
+      if (options.threadId && viewer !== 'internal_gather') {
+        if (ctx.hiddenRunIds.has(String(r['id']))) continue;
+        const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
+          case_id: caseId,
+          adapter: String(r['adapter']),
+          input_json: r['input_json'] as string,
+          binding_json: r['binding_json'] as string,
+        });
+        if (isEphemeral) continue;
       }
       visibleRows.push(r);
       if (visibleRows.length >= limit + 1) break;
@@ -577,6 +584,7 @@ function workspaceMatchesPathSet(w: WorkspaceView, matchSet: ReadonlySet<string>
 export function queryProjectsView(
   db: SqliteDatabaseLike,
   options?: {
+    readonly projectId?: string;
     readonly projectPath?: string;
     readonly includeActivity?: boolean;
     readonly includeWorkers?: boolean;
@@ -621,6 +629,15 @@ export function queryProjectsView(
     matchSet = new Set(matchPaths);
     projects = projects.filter((p) => matchSet!.has(decodeAndFoldBoardPath(p.projectRoot)));
     workspaces = workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!));
+  } else if (options?.projectId) {
+    const targetPid = options.projectId;
+    projects = projects.filter((p) => p.projectId === targetPid);
+    const matchPaths = resolveBoardWorkspaceMatchPaths(db, { projectId: targetPid });
+    matchSet = new Set(matchPaths);
+    workspaces =
+      matchPaths.length > 0
+        ? workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!))
+        : [];
   }
 
   let activityExtra: Record<string, unknown> = {};

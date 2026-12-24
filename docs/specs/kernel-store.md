@@ -7,10 +7,10 @@
 1. **纯竞态内核与事务无外部 I/O 红线**：
    - 目录访问、文件读写与工具审批归宿主 Harness；OVSR 仅守并发写锁、会话/记忆键互斥、状态真实性、防递归与本地 IPC 防串台。
    - `@ovsr/store` 全部写方法严格在单事务 `BEGIN IMMEDIATE` 内同步完成，任何子进程、Git 探测、文件写入或网络 I/O 必须严格置于事务之外。
-   - `@ovsr/store` 严禁静态导入或同步 `require('node:sqlite')`，仅允许在 `packages/store/src/index.ts#openStore` 内动态 `await import('node:sqlite')`。
-2. **Schema 零漂移与 Fail-Closed 核验红线**：
+   - `@ovsr/store` 严禁静态导入或同步 `require('node:sqlite')`，仅允许在 `packages/store/src/index.ts#openStore` 与 `packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard` 内动态 `await import('node:sqlite')`。
+2. **Schema 零漂移、v4.3.0 原子迁移与 Fail-Closed 核验红线**：
    - 连接必须强制开启 `foreign_keys = ON`、`busy_timeout = 2000`、`journal_mode = WAL`、`synchronous = FULL`。
-   - 仅当数据库无任何用户表且 `user_version === 0` 时自动建表；已有库必须严格核验 `user_version === 5`、4 张 `STRICT` 表与全部 10 个索引名，任何缺失或不符立即抛 `ContractError(INVALID_INPUT)` 拒绝启动。
+   - 空库（无表且 `user_version === 0`）自动建表；命中现役 v4.3.0 账本（`INTEGER STRICT` 时间列 + `posts.kind` 含 `solicit`/`broadcast`）时由 `packages/store/src/migrate-v43.ts#migrateLegacyV43Schema` 先冷备再单事务原子迁移至 v5 规范 DDL（保留未公开盲审语义并核验外键与完整性）；其他已有库严格核验 `user_version === 5`、4 张 `STRICT` 表、规范列类型与全部 10 个索引名，不符即抛 `ContractError(INVALID_INPUT)`。
 3. **写锁与 `unknown` 占位诚实性红线**：
    - 同检出双写或物理路径祖先/子孙重叠（含 `gitState = 'unknown'` 的 `gitProbeAnchor` 重叠）一律报 `BUSY/workspace_busy`，**严禁静默建树**。
    - Run 落 `unknown` 或非 `cancelled_before_send` 存在未停稳 `stopEvidence` 时，强制降 `unknown`、**保留 `writer_run_id` / `session_key` / `memory_key` 占位、保持 `released_at = NULL`、严禁退款**，仅可由显式 `release` 解除。
@@ -33,7 +33,7 @@
 - 进程停稳、信号与 IPC：`packages/platform/src/process-tree.ts#createProcessTreeController`、`packages/platform/src/signals.ts#writeDoneSignal`、`packages/platform/src/ipc.ts#IpcClient`
 
 ### SQLite 账本、驱动与 Sidecar 编排（`@ovsr/store` / `@ovsr/drivers` / `@ovsr/sidecar`）
-- Schema 与动态入口：`packages/store/src/schema.ts#initializeAndVerifySchema`、`packages/store/src/index.ts#openStore`
+- Schema、迁移与动态入口：`packages/store/src/schema.ts#initializeAndVerifySchema`、`packages/store/src/migrate-v43.ts#migrateLegacyV43Schema`、`packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard`、`packages/store/src/index.ts#openStore`
 - 写路径与投影：`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/writes-case-multi.ts#startMultiMemberCaseTx`、`packages/store/src/writes-advance.ts#settleRunAndAdvanceWithSavepointTx`、`packages/store/src/writes-resume.ts#resumeCaseTx`、`packages/store/src/writes-case-reserve.ts#reserveCaseRunsTx`、`packages/store/src/writes-case-reserve.ts#reserveInlinePeerAskTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`、`packages/store/src/visibility.ts#buildBlindVisibilityContext`、`packages/store/src/return-holds.ts#consumeReturnHold`、`packages/store/src/queries-views.ts#queryArtifactView`
 - 驱动抽象与注册表：`packages/drivers/src/types.ts#DriverAdapter`、`packages/drivers/src/fake-driver.ts#createFakeDriver`、`packages/drivers/src/registry.ts#DriverRegistry`
 - Sidecar 引擎与 HTTP IPC：`packages/sidecar/src/case-engine.ts#CaseEngine`、`packages/sidecar/src/service.ts#SidecarService`、`packages/sidecar/src/http-server.ts#createSidecarHttpServer`、`packages/sidecar/src/lock.ts#acquireSingleFlightLock`、`packages/sidecar/src/entry.ts#startSidecar`
@@ -147,7 +147,7 @@
 - **单事务 + `SAVEPOINT ovsr_advance_sp` 边界**：外层 `BEGIN IMMEDIATE` 结算 Run 终态、释放写锁、落盘 reply/delivery、执行 `planAdvance` 与广播写入；仅后继预留包入 `SAVEPOINT ovsr_advance_sp`，遇可恢复错误（`BUSY`/`REQUEST_CONFLICT`/`budget_exhausted`/`return_hold_insufficient`）局部回滚消除半批 Run/孤儿帖/部分扣款，同时保留已成立交付与广播并切入 `waiting`；`publishBroadcastAndReserveTx` 与 `reserveCaseRunsTx` / `reserveInlinePeerAskTx` 各自使用独立原子事务。
 - **`visibility.ts` 单一盲审过滤**：`buildBlindVisibilityContext` 全案扫描构造隐藏集与 `blockingBlind` 三态，覆盖帖子/Run/Case/10 视图/看板/`artifact`（读盘前拦截）/`reconcile`；`internal_gather` 仅限内部齐卷使用。
 - **`return_holds_json` 防双退不变量**：`ask_peer` 原子预扣 `N+1` 并登记 `return_holds_json[askPostId]=1`；`ask_return` 消耗 hold 不二次扣款，发送前失败恢复 hold 且幂等防双退；轮内 `peer-ask` 仅扣 1 预算且不写 `returnHold`。
-- **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 为全仓唯一加载 `node:sqlite` 的动态入口；`run-mcp.mjs`（含 `peer-server.ts`）与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
+- **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 与 `packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard` 为全仓唯二动态 `await import('node:sqlite')` 入口；`run-mcp.mjs`（含 `peer-server.ts`）与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
 
 ### 8. Sidecar HTTP IPC 原子排空与 5 态 `overseer_wait` 契约（W1B）
 
@@ -168,4 +168,4 @@
 - **单文件精炼拆分**：将 `@ovsr/store` 写路径拆分为 `writes-start-run.ts`、`writes-settle.ts` 与 `writes-control.ts`，全仓单文件严格控制在 600 行以内，远低于 800 行硬上限。
 
 ### 待偿债务（随后续波次清偿）
-- **Desktop 增配其余 5 个 MCP 工具**：位置 `packages/mcp/src/entry.ts#createMcpServer`（Wave 1–3 已贯通 5 个无头核心工具全量 4 模板 / 5 动作 / 10 视图与 `--mode=peer`，其余 5 个工具规范列出并诚实返 `UNSUPPORTED`）；偿还条件：Wave 5 补齐 10 工具完整 MCP 业务链路后删行。
+- 当前域在 Wave 5 闭环与 v4.3.0 原子迁移落地后无活跃未清偿债务。

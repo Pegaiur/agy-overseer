@@ -62,7 +62,8 @@ export interface BlockedArtifactProjection {
 }
 
 function isSolicitPost(post: RawPostVisibilityRow, payload: Record<string, unknown>): boolean {
-  if (post.kind !== 'question') return false;
+  const kind = post.kind as string;
+  if (kind !== 'question' && kind !== 'solicit') return false;
   if (payload['independentReview'] !== true) return false;
   const subKind = payload['kind'];
   // 排除 ask / handover / ask_return 派生帖，仅顶层独立征询 Q 形成盲审根
@@ -70,7 +71,8 @@ function isSolicitPost(post: RawPostVisibilityRow, payload: Record<string, unkno
 }
 
 function isPublishedGatherBroadcast(post: RawPostVisibilityRow, payload: Record<string, unknown>): boolean {
-  if (post.kind !== 'gather') return false;
+  const kind = post.kind as string;
+  if (kind !== 'gather' && kind !== 'broadcast') return false;
   if (post.ref_post_id === null) return false;
   // ask_gather 绝不解封主盲审征询 Q
   return payload['kind'] !== 'ask_gather';
@@ -120,7 +122,8 @@ function computeBlindVisibilityContextFromRows(
       }
     }
     for (const p of posts) {
-      if (p.ref_post_id !== null && unpublishedSolicitIds.has(p.ref_post_id) && p.kind !== 'gather') {
+      const pKind = p.kind as string;
+      if (p.ref_post_id !== null && unpublishedSolicitIds.has(p.ref_post_id) && pKind !== 'gather' && pKind !== 'broadcast') {
         hiddenPostIds.add(p.id);
         if (p.source_run_id) hiddenRunIds.add(p.source_run_id);
       }
@@ -165,8 +168,12 @@ function computeBlindVisibilityContextFromRows(
         const refHidden = p.ref_post_id !== null && hiddenPostIds.has(p.ref_post_id);
         const parentHidden = parentRunId !== null && hiddenRunIds.has(parentRunId);
         const originHidden = tcOriginRunId !== null && hiddenRunIds.has(tcOriginRunId);
+        const pKind = p.kind as string;
         const solicitHidden =
-          p.kind !== 'gather' && tcSolicitPostId !== null && unpublishedSolicitIds.has(tcSolicitPostId);
+          pKind !== 'gather' &&
+          pKind !== 'broadcast' &&
+          tcSolicitPostId !== null &&
+          unpublishedSolicitIds.has(tcSolicitPostId);
 
         if (sourceHidden || refHidden || parentHidden || originHidden || solicitHidden) {
           hiddenPostIds.add(p.id);
