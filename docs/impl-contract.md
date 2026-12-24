@@ -1,7 +1,7 @@
 # AGY Overseer v4.0 工程实现契约
 
 > **定位**：面向 **Antigravity Desktop App** 的单人开发者本地异构团队协作层——保留 v3.0 底层竞态护城河（SQLite 单写、幂等、8s 停稳取证、分段等待、11 文件纯静态包），重构领域模型为 **`Case + Workspace + Run + Post` 四表三态**。  
-> **版本状态**：v4.0 精简协作架构已合入 `main`，现行版本 **`4.4.0`**（`package.json`、`src/shared/primitives.mjs`、`plugin/plugin.json` 三处通过 `scripts/version.mjs` 保持严格一致）。
+> **版本状态**：v4.0 精简协作架构已合入 `main`，现行版本 **`4.4.1`**（`package.json`、`src/shared/primitives.mjs`、`plugin/plugin.json` 三处通过 `scripts/version.mjs` 保持严格一致）。
 > **契约规模**：**3 个注册驱动（`agy-acp` / `codex-gpt` / `hermes-acp`）、10 个全量暴露 MCP 工具（`overseer_case` 替代 `overseer_salon`）、8 个业务 IPC `OPS`（`READ_OPS` 4 / `WRITE_OPS` 4）、10 个 `overseer_query` 视图、独立 `overseer-v4.sqlite` 四表（`SCHEMA_VERSION = 5`）**。  
 > **平台与验证声明**：Windows Antigravity Desktop App 为首要验证平台；**非 Windows 平台尚未实机验证**。**Hermes ACP 驱动已完成 Windows 实机与全链路验证（默认继承用户 Hermes home + 注入 `HERMES_IGNORE_RULES=1` / `HERMES_ACCEPT_HOOKS=1` 会话级隔离与逻辑 `memoryKey` 互斥，仅显式指定 `hermesHome` 时覆写 `HERMES_HOME`）**（本机缺失可执行文件时诚实返回 `available: false / executable_not_found`）。
 

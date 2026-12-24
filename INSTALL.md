@@ -4,7 +4,7 @@
 
 > - 官方仓库：[github.com/Pegaiur/agy-overseer](https://github.com/Pegaiur/agy-overseer)
 > - 发行页面：[GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)
-> - 下方 `<version>` 代表你下载的发行包版本号（如 `4.4.0`）。
+> - 下方 `<version>` 代表你下载的发行包版本号（如 `4.4.1`）。
 
 ## 1. 环境要求与目录位置
 
@@ -29,10 +29,10 @@
 
    > **注意**：请不要下载 GitHub 自动生成的 `Source code (zip)` 或 `Source code (tar.gz)`，源码包未预构建，无法直接作为插件加载。
 
-2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `4.4.0` 替换为你实际下载的版本号）：
+2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `4.4.1` 替换为你实际下载的版本号）：
 
 ```powershell
-$version = '4.4.0'
+$version = '4.4.1'
 $zip = Join-Path $HOME "Downloads\agy-overseer-v$version-win-local.zip"
 $sum = "$zip.sha256"
 

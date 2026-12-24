@@ -1,8 +1,8 @@
 {
   "name": "agy-overseer",
   "displayName": "AGY Overseer",
-  "description": "v4.4.0 在 Antigravity Desktop 编排多代理异构协作并查看实况看板，支持单发派单、征询、原树返工盲审闭环、多席研讨、成员求助/交棒及 AGY/Codex/Hermes 能力驱动。",
-  "version": "4.4.0",
+  "description": "v4.4.1 在 Antigravity Desktop 编排多代理异构协作并查看实况看板，支持单发派单、征询、原树返工盲审闭环、多席研讨、成员求助/交棒及 AGY/Codex/Hermes 能力驱动。",
+  "version": "4.4.1",
   "author": "Pegaiur",
   "homepage": "https://github.com/Pegaiur/agy-overseer#readme",
   "repository": "https://github.com/Pegaiur/agy-overseer",

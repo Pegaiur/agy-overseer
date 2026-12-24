@@ -1,6 +1,6 @@
 // 零 Node 依赖共享原语叶模块：纯词法/值判定、常量、展示正则与敏感信息脱敏（供 shared/ui/platform 及上层共同安全导入）。
 
-export const OVERSEER_VERSION = '4.4.0';
+export const OVERSEER_VERSION = '4.4.1';
 
 export const ACTIVE_RUN_STATUSES = Object.freeze([
   'starting',

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.4.1]
+
+### Fixed
+- **Respect User `PATH` Before Fallback CLI Locations**: Updated executable discovery for Hermes, Antigravity (`agy`), and Git to search `PATH`/`PATHEXT` before hardcoded fallback install directories (while keeping explicit `HERMES_CLI_PATH` / `AGY_EXE` / `GIT_EXE` overrides highest priority), preventing stale default installs such as `%USERPROFILE%\.hermes\bin\hermes.exe` from shadowing newer CLIs in `PATH` (for example Hermes Desktop).
+- **Filter Non-Executable Windows Script Extensions**: Restricted Windows `PATHEXT`, bare-command, and `where.exe` auto-discovery (including Codex `where.exe` fallback) to directly spawnable executable extensions (`.exe`, `.cmd`, `.bat`, `.com`), preventing `.js`/`.vbs` scripts in `PATH` from hijacking valid binaries.
+- **Honest Timeout Reporting & Codex `PATH` Priority**: Prevented `ETIMEDOUT` errors on slow `PATH` entries from silently falling back to stale default installs across Hermes, Git, AGY, and Codex; updated AGY driver probing to report `agy_probe_failed` instead of `agy_not_installed` on timeouts; and prioritized `PATH` ahead of legacy static/extension directories for Codex while preserving Codex Desktop `bin\<hash>` priority and avoiding extension-directory `readdir` delays when higher-priority candidates already match.
+
+### Changed
+- **Streamlined User-Facing Documentation**: Simplified bilingual READMEs, `INSTALL.md`, `CHANGELOG.md`, `SECURITY.md`, `workers-config.md`, bundled plugin README, and contributor templates around product workflows and verified runtime behavior.
+
 ## [4.4.0]
 
 ### Added
@@ -86,7 +96,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.4.0...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v4.4.1...HEAD
+[4.4.1]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.1
 [4.4.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.0
 [4.3.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.3.0
 [4.2.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.2.0
