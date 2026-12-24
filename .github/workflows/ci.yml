@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+    branches: [main, next]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (full suite + Unicode path)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: 'ci workspace 中文'
+    steps:
+      - name: Checkout into path with spaces and Chinese characters
+        uses: actions/checkout@v4
+        with:
+          path: 'ci workspace 中文'
+
+      # 检出位于子目录，仓库根无 package.json，故显式指定与 packageManager 一致的 pnpm 版本
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+
+      - name: Setup Node.js (>=22.18.0)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: 'ci workspace 中文/pnpm-lock.yaml'
+
+      - name: Verify Node.js >= 22.18.0
+        run: |
+          node -e "const [maj,min]=process.versions.node.split('.').map(Number); if (maj < 22 || (maj === 22 && min < 18)) { console.error('Requires Node >= 22.18.0, got ' + process.version); process.exit(1); } console.log('Node ' + process.version);"
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: pnpm run typecheck
+
+      - name: Check version sync
+        run: pnpm run version:check
+
+      - name: Run full offline test suite
+        run: pnpm run test:all
+
+      - name: Build static bundle
+        run: pnpm run build
+
+      - name: Assemble and verify release archive
+        run: pnpm run release
+
+      - name: Ensure tracked files are clean
+        run: git diff --exit-code
+
+  # 轻量独立非 Windows 烟测 Job（仅覆盖明确跨平台的纯逻辑单测、类型校验与静态构建，不扩建跨平台矩阵）
+  ubuntu-check:
+    name: Ubuntu (pure logic + build smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js (>=22.18.0)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Verify Node.js >= 22.18.0
+        run: |
+          node -e "const [maj,min]=process.versions.node.split('.').map(Number); if (maj < 22 || (maj === 22 && min < 18)) { console.error('Requires Node >= 22.18.0, got ' + process.version); process.exit(1); } console.log('Node ' + process.version);"
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: pnpm run typecheck
+
+      - name: Check version sync
+        run: pnpm run version:check
+
+      - name: Run cross-platform pure logic unit tests
+        run: pnpm run test:portable
+
+      - name: Build static bundle
+        run: pnpm run build

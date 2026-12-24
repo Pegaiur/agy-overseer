@@ -45,6 +45,15 @@ export interface WaitOrchestratorOptions {
   readonly signalsDir?: string;
   readonly pollFallbackMs?: number;
   readonly nowMs?: () => number;
+  readonly signal?: AbortSignal;
+}
+
+/** 外部取消信号触发：立即停止等待并由 MCP 层抑制回包。 */
+export class WaitCancelledError extends Error {
+  constructor() {
+    super('overseer_wait 已收到外部取消信号。');
+    this.name = 'WaitCancelledError';
+  }
 }
 
 interface TrackedTarget {
@@ -555,20 +564,38 @@ export async function runWaitOrchestrator(
 
   try {
     const loopDeadline = Math.min(waitDeadline, hardDeadline);
+    if (options.signal?.aborted) {
+      throw new WaitCancelledError();
+    }
+
     let items = await pollOnce(loopDeadline, false);
 
     while (true) {
       while (!isWaitSatisfied(items, input.mode)) {
+        if (options.signal?.aborted) {
+          throw new WaitCancelledError();
+        }
         const remaining = loopDeadline - nowMs();
         if (remaining <= 0) break;
-        await watcher.waitForSignal(Math.min(remaining, pollFallbackMs));
+        await watcher.waitForSignal(Math.min(remaining, pollFallbackMs), options.signal);
+        if (options.signal?.aborted) {
+          throw new WaitCancelledError();
+        }
         if (nowMs() >= loopDeadline) break;
         items = await pollOnce(loopDeadline, false);
+      }
+
+      if (options.signal?.aborted) {
+        throw new WaitCancelledError();
       }
 
       // 7. 强制绕过缓存执行权威终核：超时或预算耗尽必须显式落 error，严禁沿用旧缓存伪造终态；
       //    若终核恢复为 pending 且仍在等待预算内（nowMs() < loopDeadline），须继续等待直至满足条件或真正到期
       items = await pollOnce(finalVerifyDeadline, true);
+
+      if (options.signal?.aborted) {
+        throw new WaitCancelledError();
+      }
 
       const satisfied = isWaitSatisfied(items, input.mode);
       if (satisfied || nowMs() >= loopDeadline) {

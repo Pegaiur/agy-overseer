@@ -25,6 +25,7 @@ export type BoardToolName = (typeof BOARD_TOOL_NAMES)[keyof typeof BOARD_TOOL_NA
 export type EphemeralTriState = 'ephemeral' | 'persistent' | 'unspecified';
 
 export interface EphemeralRunLike {
+  readonly adapter?: string | null;
   readonly ephemeral?: boolean | null;
   readonly ephemeralTriState?: EphemeralTriState;
   readonly binding?: {
@@ -38,12 +39,21 @@ export interface EphemeralRunLike {
 
 /**
  * 纯函数判定某次运行是否属于临时隔离运行（ephemeral）：
- * 优先认 binding.ephemeral === false 为持久，
+ * 非 codex-gpt 驱动（显式传入非空 adapter 且不等于 'codex-gpt'）恒返回 false，
+ * 避免 AGY/Hermes 隔离轮被误标临时轮或阻断打开现场；
+ * Codex 优先认 binding.ephemeral === false 为持久，
  * 其后依次检查 binding.ephemeral === true、binding.sessionMode === 'ephemeral'、
  * input.ephemeral === true、显式 ephemeralTriState、顶层 ephemeral === true。
  */
 export function isEphemeralRun(run: EphemeralRunLike | null | undefined): boolean {
   if (!run) return false;
+  if (
+    typeof run.adapter === 'string' &&
+    run.adapter.trim().length > 0 &&
+    run.adapter.trim() !== 'codex-gpt'
+  ) {
+    return false;
+  }
   if (run.binding && typeof run.binding === 'object') {
     if (run.binding.ephemeral === false) return false;
     if (run.binding.ephemeral === true) return true;

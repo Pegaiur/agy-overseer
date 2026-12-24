@@ -2,7 +2,12 @@
 
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import type { WorkspaceProbeResult } from '@ovsr/protocol';
+import type { StopEvidence, WorkspaceProbeResult } from '@ovsr/protocol';
+import {
+  resolveExecutable,
+  type ExecutableFsLike,
+  type ProbeStopInfo,
+} from './executable.ts';
 import { realpathSafe } from './layout.ts';
 
 /**
@@ -70,12 +75,53 @@ export function isWithinRootWin(candidatePath: string, rootPath: string): boolea
   return cand.startsWith(`${root}/`);
 }
 
+export interface ResolveGitExecutableOptions {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly cwd?: string;
+  readonly fsOps?: ExecutableFsLike;
+  readonly onTimeout?: (info: ProbeStopInfo) => void;
+  /** 探测超时或中止时默认抛带 code='ETIMEDOUT'|'ABORTED' 的错误，禁止静默降级或误报缺失。 */
+  readonly throwOnTimeout?: boolean;
+}
+
+/** 经 PATH 定位本机 git 可执行文件；遇 ETIMEDOUT / ABORTED 传播停止错误，严禁静默降级。 */
+export function resolveGitExecutable(
+  options: ResolveGitExecutableOptions = {},
+): string | null {
+  let stopInfo: ProbeStopInfo | null = null;
+  const exe = resolveExecutable('git', {
+    env: options.env,
+    platform: options.platform,
+    cwd: options.cwd,
+    fsOps: options.fsOps,
+    onTimeout: (info) => {
+      if (!stopInfo) {
+        stopInfo = info;
+        options.onTimeout?.(info);
+      }
+    },
+  });
+  if (exe) return exe;
+  const stop = stopInfo as ProbeStopInfo | null;
+  if (stop !== null && options.throwOnTimeout !== false) {
+    const code = stop.aborted ? 'ABORTED' : 'ETIMEDOUT';
+    const err = new Error(`探测 git 可执行文件超时或中止（${code}）。`) as NodeJS.ErrnoException;
+    err.code = code;
+    throw err;
+  }
+  return null;
+}
+
 export interface GitExecResult {
   readonly ok: boolean;
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number | null;
   readonly errorCode?: string;
+  readonly timedOut?: boolean;
+  readonly stopEvidence?: StopEvidence;
+  readonly stopConfirmed?: boolean;
 }
 
 export type GitProbeExecutor = (
@@ -98,9 +144,24 @@ function defaultExecGit(
   args: readonly string[],
   timeoutMs: number,
 ): Promise<GitExecResult> {
+  let gitExe: string;
+  try {
+    gitExe = resolveGitExecutable() ?? 'git';
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    const errorCode = code === 'ABORTED' ? 'ABORTED' : 'ETIMEDOUT';
+    return Promise.resolve({
+      ok: false,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+      exitCode: null,
+      errorCode,
+      timedOut: errorCode === 'ETIMEDOUT',
+    });
+  }
   return new Promise((resolve) => {
     execFile(
-      'git',
+      gitExe,
       ['-C', cwd, ...args],
       {
         windowsHide: true,
@@ -122,13 +183,26 @@ function defaultExecGit(
           });
           return;
         }
-        const execErr = err as NodeJS.ErrnoException & { code?: string | number };
+        const execErr = err as NodeJS.ErrnoException & {
+          code?: string | number;
+          killed?: boolean;
+          signal?: string | null;
+        };
+        const timedOut =
+          execErr.killed === true ||
+          execErr.code === 'ETIMEDOUT' ||
+          execErr.signal === 'SIGTERM';
         resolve({
           ok: false,
           stdout: String(stdout ?? ''),
           stderr: String(stderr ?? ''),
           exitCode: typeof execErr.code === 'number' ? execErr.code : null,
-          errorCode: typeof execErr.code === 'string' ? execErr.code : undefined,
+          errorCode: timedOut
+            ? 'ETIMEDOUT'
+            : typeof execErr.code === 'string'
+              ? execErr.code
+              : undefined,
+          ...(timedOut ? { timedOut: true } : {}),
         });
       },
     );

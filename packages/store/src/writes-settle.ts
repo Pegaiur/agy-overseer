@@ -23,7 +23,9 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { recordDeferredPeerFailure } from './writes-case-reserve.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
+import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface CommitSettlementInput extends StoreSettlementPortInput {
@@ -79,7 +81,7 @@ export function commitRunSettlementAndAdvanceTx(
     const run = db
       .prepare(
         `SELECT id, case_id, segment, workspace_id, member_id, adapter, instance_id, status,
-                send_state, started_at, turn_id, binding_json, result_json
+                send_state, started_at, turn_id, session_key, input_json, execution_json, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
@@ -95,6 +97,9 @@ export function commitRunSettlementAndAdvanceTx(
           send_state: SendState;
           started_at: string | null;
           turn_id: string | null;
+          session_key: string | null;
+          input_json: string;
+          execution_json: string;
           binding_json: string;
           result_json: string | null;
         }
@@ -167,8 +172,8 @@ export function commitRunSettlementAndAdvanceTx(
       run.send_state === 'none' || isPreStartBlocked
         ? stripDeliveredBindingKeys(input.bindingPatch)
         : input.bindingPatch;
-    const mergedBinding = mergePatchObject(
-      parseJsonObject(run.binding_json),
+    const mergedBinding = cleanPendingThreadOnRealBind(
+      mergePatchObject(parseJsonObject(run.binding_json), effectiveBindingPatch),
       effectiveBindingPatch,
     );
     const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
@@ -179,13 +184,20 @@ export function commitRunSettlementAndAdvanceTx(
 
     const isUnknown = effectiveStatus === 'unknown';
     const releasedAt = isUnknown ? null : now;
+    const synced = syncRunBindingColumns(db, run, mergedBinding, {
+      enforceConflictCheck: isUnknown,
+      skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
+    });
 
     db.prepare(
       `UPDATE runs
        SET status = ?,
            reason = ?,
            activity_text = ?,
+           execution_json = ?,
            binding_json = ?,
+           session_key = ?,
+           turn_id = ?,
            result_json = ?,
            updated_at = ?,
            ended_at = ?,
@@ -195,7 +207,10 @@ export function commitRunSettlementAndAdvanceTx(
       effectiveStatus,
       effectiveReason,
       formatTerminalRunActivityText(effectiveStatus, run.adapter),
+      synced.executionJson,
       JSON.stringify(mergedBinding),
+      synced.sessionKey,
+      synced.turnId,
       JSON.stringify(mergedResult),
       now,
       now,
@@ -627,5 +642,34 @@ export function clearPendingWakesTx(
       now,
       input.caseId,
     );
+  });
+}
+
+/** 独立单事务记录延迟同伴动作失败（用于非盲 consult 交棒预检失败且仍有兄弟在途时统一收敛）。 */
+export function recordDeferredPeerFailureTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly caseId: string;
+    readonly segment: number;
+    readonly solicitPostId?: number;
+    readonly reason: string;
+    readonly sourceRunId?: string;
+    readonly askerMemberIds?: readonly string[];
+    readonly questionPostIds?: readonly number[];
+    readonly now?: string;
+  },
+): void {
+  runImmediateTransaction(db, () => {
+    const row = db
+      .prepare(`SELECT segment, current_q, config_json FROM cases WHERE id = ?`)
+      .get(input.caseId) as { segment: number; current_q: number; config_json: string } | undefined;
+    if (!row || row.segment !== input.segment) return;
+    recordDeferredPeerFailure(db, input.caseId, row.config_json, input.reason, input.now ?? new Date().toISOString(), {
+      segment: input.segment,
+      solicitPostId: input.solicitPostId ?? row.current_q,
+      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+      ...(input.askerMemberIds ? { askerMemberIds: input.askerMemberIds } : {}),
+      ...(input.questionPostIds ? { questionPostIds: input.questionPostIds } : {}),
+    });
   });
 }

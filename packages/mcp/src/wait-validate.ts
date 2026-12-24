@@ -269,7 +269,7 @@ export function runWithDeadline<T>(
 }
 
 export function createSignalDirectoryWatcher(signalsDir: string | undefined): {
-  waitForSignal(timeoutMs: number): Promise<void>;
+  waitForSignal(timeoutMs: number, signal?: AbortSignal): Promise<void>;
   close(): void;
 } {
   let watcher: fs.FSWatcher | null = null;
@@ -301,25 +301,28 @@ export function createSignalDirectoryWatcher(signalsDir: string | undefined): {
   }
 
   return {
-    waitForSignal(timeoutMs: number): Promise<void> {
+    waitForSignal(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return Promise.resolve();
       if (pendingWake) {
         pendingWake = false;
         return Promise.resolve();
       }
       if (timeoutMs <= 0) return Promise.resolve();
       return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          if (wakeWaiter === onWake) {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (wakeWaiter === finish) {
             wakeWaiter = null;
           }
-          resolve();
-        }, timeoutMs);
-
-        const onWake = () => {
-          clearTimeout(timer);
+          signal?.removeEventListener('abort', finish);
           resolve();
         };
-        wakeWaiter = onWake;
+        const timer = setTimeout(finish, timeoutMs);
+        wakeWaiter = finish;
+        signal?.addEventListener('abort', finish, { once: true });
       });
     },
     close(): void {

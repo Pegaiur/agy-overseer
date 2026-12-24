@@ -12,6 +12,9 @@ import {
 import {
   buildWorkerEnv,
   createProcessTreeController,
+  foldPathKey,
+  isWithinRootWin,
+  realpathSafe,
   type ProcessLike,
 } from '@ovsr/platform';
 import {
@@ -234,6 +237,16 @@ export async function listAllDesktopProjects(
   return projects;
 }
 
+function isSafeSingleRunSegment(runId: string): boolean {
+  return (
+    typeof runId === 'string' &&
+    runId.length > 0 &&
+    runId !== '.' &&
+    runId !== '..' &&
+    !/[\\/\x00-\x1f\x7f]/.test(runId)
+  );
+}
+
 export function buildCodexCompletedOutcome(params: {
   readonly runId: string;
   readonly runsDir?: string;
@@ -253,9 +266,29 @@ export function buildCodexCompletedOutcome(params: {
   let reportPath: string | undefined;
   if (nonEmptyString(params.runsDir)) {
     try {
-      const runDir = path.join(params.runsDir!, params.runId);
-      fs.mkdirSync(runDir, { recursive: true });
-      reportPath = path.join(runDir, 'report.md');
+      if (!isSafeSingleRunSegment(params.runId)) {
+        throw new Error(`非法 runId，拒绝写入越界报告产物：${JSON.stringify(params.runId)}`);
+      }
+      const realRunsRoot = realpathSafe(params.runsDir!);
+      const expectedRunDir = path.join(realRunsRoot, params.runId);
+      if (
+        !isWithinRootWin(expectedRunDir, realRunsRoot) ||
+        foldPathKey(expectedRunDir) === foldPathKey(realRunsRoot)
+      ) {
+        throw new Error('报告目录超出 runsDir 边界，已拒绝写入。');
+      }
+      if (fs.existsSync(expectedRunDir) && fs.lstatSync(expectedRunDir).isSymbolicLink()) {
+        throw new Error('报告 runDir 不得为符号链接或 Junction。');
+      }
+      fs.mkdirSync(expectedRunDir, { recursive: true });
+      const realRunDir = realpathSafe(expectedRunDir);
+      if (foldPathKey(realRunDir) !== foldPathKey(expectedRunDir)) {
+        throw new Error('报告目录真实路径偏离预期 runsDir 边界，已拒绝写入。');
+      }
+      reportPath = path.join(realRunDir, 'report.md');
+      if (fs.existsSync(reportPath) && fs.lstatSync(reportPath).isSymbolicLink()) {
+        throw new Error('report.md 不得为符号链接。');
+      }
       fs.writeFileSync(reportPath, trimmed, 'utf8');
     } catch (err) {
       return {

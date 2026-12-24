@@ -153,10 +153,19 @@ export function decideReviewGather(input: ReviewGatherDecisionInput): ReviewGath
   return { kind: 'wait', exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'review_unverified', anchor: baseAnchor }) };
 }
 
+export type PeerActionFailureSample =
+  | string
+  | {
+      readonly reason: string;
+      readonly askerMemberIds?: readonly string[];
+      readonly questionPostIds?: readonly number[];
+      readonly sourceRunId?: string;
+    };
+
 /** Consult 齐卷仲裁：依次处理动作错误、直连失败、ask_human，正常落 waiting/converged/consult_gathered。 */
 export function decideConsultGather(input: {
   readonly replies: readonly GatherReplySample[];
-  readonly peerActionFailures?: readonly string[];
+  readonly peerActionFailures?: readonly PeerActionFailureSample[];
   readonly solicitPostId?: number;
   readonly broadcastPostId?: number;
 }): { readonly exitFact: ProtocolExitFact } {
@@ -184,7 +193,43 @@ export function decideConsultGather(input: {
     };
   }
   if (input.peerActionFailures && input.peerActionFailures.length > 0) {
-    return { exitFact: buildProtocolExitFact({ class: 'fault', reason: input.peerActionFailures[0]!, anchor: baseAnchor }) };
+    const first = input.peerActionFailures[0]!;
+    const firstReason = typeof first === 'string' ? first : first.reason;
+    const isNeedsRuling =
+      firstReason === 'budget_exhausted' ||
+      firstReason === 'ask_human' ||
+      firstReason === 'invalid_action' ||
+      firstReason === 'action_parse_incomplete' ||
+      firstReason === 'blind_review_pending';
+    const mergedAskers: string[] = [];
+    const mergedQIds: number[] = [];
+    let firstSourceRunId: string | undefined;
+    const relevantEntries =
+      firstReason === 'ask_human'
+        ? input.peerActionFailures.filter((item) => typeof item !== 'string' && item.reason === 'ask_human')
+        : [first];
+    for (const entry of relevantEntries) {
+      if (typeof entry === 'string') continue;
+      if (!firstSourceRunId && entry.sourceRunId) firstSourceRunId = entry.sourceRunId;
+      for (const m of entry.askerMemberIds ?? []) {
+        if (m && !mergedAskers.includes(m)) mergedAskers.push(m);
+      }
+      for (const qid of entry.questionPostIds ?? []) {
+        if (!mergedQIds.includes(qid)) mergedQIds.push(qid);
+      }
+    }
+    return {
+      exitFact: buildProtocolExitFact({
+        class: isNeedsRuling ? 'needs_ruling' : 'fault',
+        reason: firstReason,
+        anchor: {
+          ...baseAnchor,
+          ...(firstSourceRunId ? { sourceRunId: firstSourceRunId } : {}),
+          ...(mergedAskers.length > 0 ? { askerMemberIds: mergedAskers } : {}),
+          ...(mergedQIds.length > 0 ? { questionPostIds: mergedQIds } : {}),
+        },
+      }),
+    };
   }
 
   const questionPostIds: number[] = [];

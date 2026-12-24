@@ -69,8 +69,8 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
        ) VALUES (?, 'single', ?, ?, ?, 'brief', '{}', '[]', ?, NULL, 1, 1, 2, '{}', 0, 0, ?, ?, ?)`,
     ).run(
       'case-v43',
-      'agy-overseer-next',
-      'W:\\dev\\repos\\agy-overseer-next',
+      'sample-repo',
+      'C:\\work\\sample-repo',
       'Legacy v4.3 case',
       'closed',
       '2026-01-01T00:00:00.000Z',
@@ -86,7 +86,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     ).run(
       'case-v50',
       'proj-fece7d0cdbbe',
-      'W:/dev/repos/agy-overseer-next',
+      'C:/work/sample-repo',
       'Split v5.0 case',
       'waiting',
       '2026-01-03T00:00:00.000Z',
@@ -100,9 +100,9 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
        ) VALUES (?, ?, ?, ?, 'direct', NULL, NULL, NULL, '{}', ?, ?)`,
     ).run(
       'ws-v43-direct',
-      'git:W:\\dev\\repos\\agy-overseer-next',
-      'W:\\dev\\repos\\agy-overseer-next',
-      'git:W:\\dev\\repos\\agy-overseer-next\\.git',
+      'git:C:\\work\\sample-repo',
+      'C:\\work\\sample-repo',
+      'git:C:\\work\\sample-repo\\.git',
       '2026-01-01T00:00:00.000Z',
       '2026-01-02T00:00:00.000Z',
     );
@@ -110,7 +110,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     // 1. queryProjectsView 自动按规范化路径合并聚合（优先非 proj- 可读 ID，累加计数、取最新更新时间）
     const pvAll = store.queryProjectsView();
     assert.equal(pvAll.projects.length, 1);
-    assert.equal(pvAll.projects[0]!.projectId, 'agy-overseer-next');
+    assert.equal(pvAll.projects[0]!.projectId, 'sample-repo');
     assert.equal(pvAll.projects[0]!.caseCount, 2);
     assert.equal(pvAll.projects[0]!.activeCaseCount, 1);
     assert.equal(pvAll.projects[0]!.lastUpdatedAt, '2026-01-05T00:00:00.000Z');
@@ -118,39 +118,39 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     // 按历史 hash projectId 查询也能命中合并项目
     const pvByHash = store.queryProjectsView({ projectId: 'proj-fece7d0cdbbe' });
     assert.equal(pvByHash.projects.length, 1);
-    assert.equal(pvByHash.projects[0]!.projectId, 'agy-overseer-next');
+    assert.equal(pvByHash.projects[0]!.projectId, 'sample-repo');
     assert.equal(pvByHash.projects[0]!.caseCount, 2);
 
     // 2. resolveProjectIdForRepo：复用已有非 proj- ID；全新仓库生成可读 slug；同名不同路径加短 hash 消歧
     assert.equal(
       resolveProjectIdForRepo({
         store,
-        repoKey: 'git:w:/dev/repos/agy-overseer-next/.git',
-        projectRoot: 'W:/dev/repos/agy-overseer-next',
+        repoKey: 'git:c:/work/sample-repo/.git',
+        projectRoot: 'C:/work/sample-repo',
       }),
-      'agy-overseer-next',
+      'sample-repo',
     );
     assert.equal(
       resolveProjectIdForRepo({
         store,
-        repoKey: 'git:w:/dev/repos/brand-new-repo/.git',
-        projectRoot: 'W:/dev/repos/brand-new-repo',
+        repoKey: 'git:c:/work/brand-new-repo/.git',
+        projectRoot: 'C:/work/brand-new-repo',
       }),
       'brand-new-repo',
     );
     const disambiguated = resolveProjectIdForRepo({
       store,
-      repoKey: 'git:d:/other/agy-overseer-next/.git',
-      projectRoot: 'D:/other/agy-overseer-next',
+      repoKey: 'git:d:/other/sample-repo/.git',
+      projectRoot: 'D:/other/sample-repo',
     });
-    assert.match(disambiguated, /^agy-overseer-next-[0-9a-f]{6}$/);
+    assert.match(disambiguated, /^sample-repo-[0-9a-f]{6}$/);
 
     // 中文仓库保留可读 basename，仅同名不同路径冲突时追加短 hash 消歧
     assert.equal(
       resolveProjectIdForRepo({
         store,
-        repoKey: 'git:w:/dev/repos/中文项目/.git',
-        projectRoot: 'W:/dev/repos/中文项目',
+        repoKey: 'git:c:/work/中文项目/.git',
+        projectRoot: 'C:/work/中文项目',
       }),
       '中文项目',
     );
@@ -160,7 +160,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
           listProjects: () => [
             {
               projectId: '中文项目',
-              projectRoot: 'W:/dev/repos/中文项目',
+              projectRoot: 'C:/work/中文项目',
               caseCount: 1,
               activeCaseCount: 0,
               lastUpdatedAt: '2026-01-01T00:00:00.000Z',
@@ -173,14 +173,14 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       /^中文项目-[0-9a-f]{6}$/,
     );
     assert.equal(
-      normalizeRepoIdentity('git-common:W:\\dev\\repos\\agy-overseer-next\\.git'),
-      normalizeRepoIdentity('git:w:/dev/repos/agy-overseer-next/.git'),
+      normalizeRepoIdentity('git-common:C:\\work\\sample-repo\\.git'),
+      normalizeRepoIdentity('git:c:/work/sample-repo/.git'),
     );
     assert.equal(
       collectRepoProjectIdAliases({
         store,
-        repoKey: 'git-common:W:\\dev\\repos\\agy-overseer-next\\.git',
-        projectRoot: 'W:/dev/repos/agy-overseer-next',
+        repoKey: 'git-common:C:\\work\\sample-repo\\.git',
+        projectRoot: 'C:/work/sample-repo',
       }).has('proj-fece7d0cdbbe'),
       true,
     );
@@ -189,9 +189,9 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     store.startCase({
       requestId: 'req-reuse-ws-single',
       instanceId: 'inst-1',
-      projectId: 'agy-overseer-next',
-      projectRoot: 'W:/dev/repos/agy-overseer-next',
-      frozenCwd: 'w:/dev/repos/agy-overseer-next',
+      projectId: 'sample-repo',
+      projectRoot: 'C:/work/sample-repo',
+      frozenCwd: 'c:/work/sample-repo',
       title: 'Reuse direct ws',
       brief: 'test',
       canonicalIntent: 'single:reuse-ws',
@@ -199,10 +199,10 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       purpose: 'research',
       access: 'read',
       workspace: {
-        cwd: 'w:/dev/repos/agy-overseer-next',
-        checkoutRoot: 'W:/dev/repos/agy-overseer-next',
-        checkoutKey: 'git:w:/dev/repos/agy-overseer-next',
-        repoKey: 'git:w:/dev/repos/agy-overseer-next/.git',
+        cwd: 'c:/work/sample-repo',
+        checkoutRoot: 'C:/work/sample-repo',
+        checkoutKey: 'git:c:/work/sample-repo',
+        repoKey: 'git:c:/work/sample-repo/.git',
         cwdRel: '.',
         gitState: 'git',
       },
@@ -216,7 +216,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
 
     // 4. 跨版本多成员 workspace reuse：旧 git-common: + 反斜杠 repoKey 与历史 hash projectId 均应正常重挂
     rawDb.prepare(`UPDATE workspaces SET repo_key = ? WHERE id = ?`).run(
-      'git-common:w:\\dev\\repos\\agy-overseer-next\\.git',
+      'git-common:c:\\work\\sample-repo\\.git',
       'ws-v43-direct',
     );
     const stubReg = new DriverRegistry();
@@ -276,17 +276,17 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       engine,
       drivers: stubReg,
       probeWorkspaceFn: async () => ({
-        cwd: 'W:/dev/repos/agy-overseer-next',
-        checkoutRoot: 'W:/dev/repos/agy-overseer-next',
-        checkoutKey: 'git:w:/dev/repos/agy-overseer-next',
-        repoKey: 'git:w:/dev/repos/agy-overseer-next/.git',
+        cwd: 'C:/work/sample-repo',
+        checkoutRoot: 'C:/work/sample-repo',
+        checkoutKey: 'git:c:/work/sample-repo',
+        repoKey: 'git:c:/work/sample-repo/.git',
         cwdRel: '.',
         gitState: 'git',
       }),
       assertNotDraining: () => {},
     });
     assert.equal(reused.accepted, true);
-    assert.equal(store.queryCaseStatus(reused.caseId)!.projectId, 'agy-overseer-next');
+    assert.equal(store.queryCaseStatus(reused.caseId)!.projectId, 'sample-repo');
     for (let i = 0; i < 100; i += 1) {
       const done = reused.runIds.every((id) => {
         const st = store.queryRunStatus(id)?.status;

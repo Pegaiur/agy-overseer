@@ -1,11 +1,14 @@
 // packages/mcp/src/index.ts — @ovsr/mcp 主入口（纯库重导，零自启）
 
 export {
+  DEFAULT_IPC_PROBE_HEADROOM_MS,
   DEFAULT_IPC_READ_TIMEOUT_MS,
+  DEFAULT_IPC_RECONCILE_TIMEOUT_MS,
   DEFAULT_IPC_STOP_TIMEOUT_MS,
   DEFAULT_IPC_WRITE_TIMEOUT_MS,
   attachStdioTransport,
   createMcpServer,
+  resolveIpcTimeoutMs,
   runMcpCli,
   type JsonRpcRequest,
   type JsonRpcResponse,

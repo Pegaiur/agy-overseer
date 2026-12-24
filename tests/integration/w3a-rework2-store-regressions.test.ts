@@ -473,10 +473,10 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
         },
       }),
     });
-    assert.throws(
-      () => store.resumeCase({ requestId: 'r3-sb-res', caseId: sb.caseId, expectedRevision: sbFail.revision }),
-      (e: unknown) => e instanceof ContractError && e.code === ERROR_CODES.STALE_CONTROL && e.reason === 'blind_review_incomplete',
-    );
+    const sbRes = store.resumeCase({ requestId: 'r3-sb-res', caseId: sb.caseId, expectedRevision: sbFail.revision });
+    assert.equal(sbRes.plan.kind, 'review');
+    assert.equal(sbRes.plan.stage, 'salon_blind', 'blind_parallel 首轮部分失败恢复应重开隔离盲写征询，绝不直接进入公开轮');
+    assert.deepEqual(sbRes.plan.targetMembers, ['p1', 'p2']);
 
     // 4. P2#6 & P2#8：未齐卷返航 hold 在崩溃恢复后绝不当可消费 hold，退还预算并清除；且 peer_ask_incomplete / SAVEPOINT 回滚重试原席
     const ws4 = makeWs('C:/RepoR3HoldExp');

@@ -27,6 +27,7 @@ import {
   normalizeMemoryResourceKey,
   normalizeSessionResourceKey,
 } from './session-keys.ts';
+import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
 
 export interface StartCaseInput extends StoreStartCasePortInput {
   readonly caseId?: string;
@@ -63,6 +64,8 @@ interface RunLifecycleRow {
   readonly status: string;
   readonly send_state: SendState;
   readonly started_at: string | null;
+  readonly turn_id: string | null;
+  readonly input_json: string;
   readonly binding_json: string;
   readonly execution_json: string;
   readonly session_key: string | null;
@@ -87,21 +90,6 @@ export function stripDeliveredBindingKeys(
     out[key] = value;
   }
   return out;
-}
-
-function cleanPendingThreadOnRealBind(
-  mergedBinding: Record<string, unknown>,
-  patch: Readonly<Record<string, unknown>> | undefined,
-): Record<string, unknown> {
-  const tid = mergedBinding['threadId'];
-  if (
-    typeof tid === 'string' &&
-    tid.trim().length > 0 &&
-    !(patch && Object.prototype.hasOwnProperty.call(patch, 'pendingThreadId'))
-  ) {
-    delete mergedBinding['pendingThreadId'];
-  }
-  return mergedBinding;
 }
 
 function hasPathOverlap(
@@ -531,10 +519,10 @@ function loadActiveOwnedRun(
   runId: string,
   instanceId: string,
 ): RunLifecycleRow {
-    const row = db
+  const row = db
     .prepare(
       `SELECT id, case_id, member_id, adapter, instance_id, status, send_state, started_at,
-              binding_json, execution_json, session_key, memory_key
+              turn_id, input_json, binding_json, execution_json, session_key, memory_key
        FROM runs WHERE id = ?`,
     )
     .get(runId) as RunLifecycleRow | undefined;
@@ -631,12 +619,23 @@ export function updateRunBindingTx(
       mergePatchObject(parseJsonObject(row.binding_json), sanitized),
       sanitized,
     );
+    const synced = syncRunBindingColumns(db, row, mergedBinding);
     db.prepare(
       `UPDATE runs
        SET binding_json = ?,
+           execution_json = ?,
+           session_key = ?,
+           turn_id = ?,
            updated_at = ?
        WHERE id = ?`,
-    ).run(JSON.stringify(mergedBinding), now, row.id);
+    ).run(
+      JSON.stringify(mergedBinding),
+      synced.executionJson,
+      synced.sessionKey,
+      synced.turnId,
+      now,
+      row.id,
+    );
   });
 }
 
@@ -658,9 +657,12 @@ export function markBeforeSendTx(
       mergePatchObject(parseJsonObject(row.binding_json), sanitizedBinding),
       sanitizedBinding,
     );
+    const synced = syncRunBindingColumns(db, row, mergedBinding, {
+      explicitTurnId: input.turnId,
+    });
     const hasBinding =
       Object.values(mergedBinding).some((v) => v !== null && v !== undefined && v !== '') ||
-      Boolean(input.turnId);
+      Boolean(synced.turnId);
     const nextSendState: SendState =
       row.send_state === 'bound' || hasBinding ? 'bound' : 'sending';
 
@@ -668,10 +670,20 @@ export function markBeforeSendTx(
       `UPDATE runs
        SET send_state = ?,
            binding_json = ?,
-           turn_id = COALESCE(?, turn_id),
+           execution_json = ?,
+           session_key = ?,
+           turn_id = ?,
            updated_at = ?
        WHERE id = ?`,
-    ).run(nextSendState, JSON.stringify(mergedBinding), input.turnId ?? null, now, row.id);
+    ).run(
+      nextSendState,
+      JSON.stringify(mergedBinding),
+      synced.executionJson,
+      synced.sessionKey,
+      synced.turnId,
+      now,
+      row.id,
+    );
 
     return { sendState: nextSendState };
   });
@@ -700,23 +712,10 @@ export function markStartedTx(
           input.binding,
         )
       : parseJsonObject(row.binding_json);
-
-    const bindingObserved =
-      mergedBinding['observed'] && typeof mergedBinding['observed'] === 'object'
-        ? { observed: mergedBinding['observed'] }
-        : undefined;
-    const mergedExec = mergePatchObject(
-      mergePatchObject(parseJsonObject(row.execution_json), bindingObserved),
-      input.execution,
-    );
-    const bindingTurnId =
-      typeof mergedBinding['turnId'] === 'string' && mergedBinding['turnId'].trim().length > 0
-        ? mergedBinding['turnId'].trim()
-        : null;
-    const effectiveTurnId =
-      typeof input.turnId === 'string' && input.turnId.trim().length > 0
-        ? input.turnId.trim()
-        : bindingTurnId;
+    const synced = syncRunBindingColumns(db, row, mergedBinding, {
+      explicitExecution: input.execution,
+      explicitTurnId: input.turnId,
+    });
 
     db.prepare(
       `UPDATE runs
@@ -725,16 +724,18 @@ export function markStartedTx(
            activity_text = COALESCE(?, activity_text),
            execution_json = ?,
            binding_json = ?,
-           turn_id = COALESCE(?, turn_id),
+           session_key = ?,
+           turn_id = ?,
            updated_at = ?
        WHERE id = ?`,
     ).run(
       nextStatus,
       nextStartedAt,
       input.activityText ?? null,
-      JSON.stringify(mergedExec),
+      synced.executionJson,
       JSON.stringify(mergedBinding),
-      effectiveTurnId,
+      synced.sessionKey,
+      synced.turnId,
       now,
       row.id,
     );

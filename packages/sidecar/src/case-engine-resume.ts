@@ -109,20 +109,22 @@ export function buildReserveInputForResumePlan(params: {
   }
 
   const isReviewSolicit = plan.kind === 'review';
-  const isBlindConsultRetry =
-    compiled.template === 'consult' &&
-    compiled.independentReview === true &&
-    plan.stage === 'consult' &&
-    (plan.kind === 'retry' || plan.kind === 'continue');
   const isBlindSalonRetry =
     compiled.template === 'salon' &&
     (plan.stage === 'salon_blind' || plan.kind === 'review') &&
     (plan.kind === 'review' || plan.kind === 'retry');
-  const isBlindSolicit = isReviewSolicit || isBlindConsultRetry || isBlindSalonRetry;
+  // 盲咨恢复规划已由 resolveResumePlan 显式映射为 plan.kind === 'review'，普通 continue/answer_human/retry 绝不沿用初始 independentReview 强建盲审帖
+  const isBlindSolicit = isReviewSolicit || isBlindSalonRetry;
+  const stage: TurnStage = plan.stage;
+  // 非盲 consult 的 continue/answer_human/retry（非 ask_return）需建立新的非盲 solicit 帖并推进 current_q，避免继续指向旧盲审 Q
+  const isConsultOpenSolicit =
+    compiled.template === 'consult' &&
+    stage === 'consult' &&
+    !isBlindSolicit &&
+    !plan.consumeReturnHoldAskPostId;
+  const isNewSolicit = isBlindSolicit || isConsultOpenSolicit;
   const isNonFormalReviewLoopReadOnly =
     compiled.template === 'review_loop' && !plan.writesWorkspace && plan.kind !== 'review';
-
-  const stage: TurnStage = plan.stage;
   const triggerPayload: Record<string, unknown> = isBlindSolicit
     ? {
         kind: 'solicit',
@@ -133,14 +135,23 @@ export function buildReserveInputForResumePlan(params: {
         ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
         ...(message ? { message } : {}),
       }
-    : {
-        kind: 'resume_turn',
-        resumeKind: plan.kind,
-        stage,
-        ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
-        ...(plan.round !== undefined ? { round: plan.round } : {}),
-        ...(message ? { message } : {}),
-      };
+    : isConsultOpenSolicit
+      ? {
+          kind: 'solicit',
+          resumeKind: plan.kind,
+          stage,
+          independentReview: false,
+          ...(message ? { message } : {}),
+        }
+      : {
+          kind: 'resume_turn',
+          resumeKind: plan.kind,
+          stage,
+          independentReview: false,
+          ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
+          ...(plan.round !== undefined ? { round: plan.round } : {}),
+          ...(message ? { message } : {}),
+        };
 
   const runs: ReserveRunSpec[] = plan.targetMembers.map((memberId) => {
     const member = memberById.get(memberId)!;
@@ -161,7 +172,7 @@ export function buildReserveInputForResumePlan(params: {
       ...(plan.round !== undefined ? { round: plan.round } : {}),
       ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
       ...(plan.broadcastPostId ? { broadcastPostId: plan.broadcastPostId } : {}),
-      ...(plan.solicitPostId && !isBlindSolicit && !isNonFormalReviewLoopReadOnly
+      ...(plan.solicitPostId && !isNewSolicit && !isNonFormalReviewLoopReadOnly
         ? { solicitPostId: plan.solicitPostId }
         : {}),
     };
@@ -203,7 +214,7 @@ export function buildReserveInputForResumePlan(params: {
     };
   });
 
-  const triggerPost: ReserveCaseRunsInput['triggerPost'] = isBlindSolicit
+  const triggerPost: ReserveCaseRunsInput['triggerPost'] = isNewSolicit
     ? {
         kind: 'question',
         toMembers: [...plan.targetMembers],
@@ -223,7 +234,7 @@ export function buildReserveInputForResumePlan(params: {
     stage,
     cycle: plan.cycle,
     triggerPost,
-    setCurrentQ: isBlindSolicit,
+    setCurrentQ: isNewSolicit,
     independentReview: isBlindSolicit,
     consumeReturnHoldAskPostId: plan.consumeReturnHoldAskPostId,
     runs,

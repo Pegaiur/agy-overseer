@@ -7,8 +7,7 @@
   "homepage": "https://github.com/Pegaiur/agy-overseer#readme",
   "repository": "https://github.com/Pegaiur/agy-overseer",
   "suggestedPrompts": [
-    "打开 AGY Overseer 协作看板查看当前运行与待决策任务",
-    "发起一个多席盲审协作（review_loop）审查当前工作区改动",
-    "并行咨询多个异构 Worker 并汇总结论"
+    "列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。",
+    "用 OVSR 查看现有委托与运行的进度、暂停待决策项和遗留未核实占用，不派发新任务。"
   ]
 }

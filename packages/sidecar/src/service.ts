@@ -767,6 +767,7 @@ export class SidecarService {
       drivers: this.#drivers,
       workersLoader: this.#workersLoader,
       reconcileOptions: this.#reconcileOptions,
+      runsDir: this.#runsDir,
     });
   }
 }

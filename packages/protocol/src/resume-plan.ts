@@ -223,14 +223,107 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
   if (input.next === 'rework') return validateReworkPlan(input, targets, false, extraRuns);
 
   const blindOrMultiAsk = isBlindOrMultiAskHuman(input);
+  const isInterrupted = exit?.class === 'interrupted';
+  const isFault = exit?.class === 'fault';
+  // 人工 pause（interrupted）或故障（fault）绝非齐卷裁决出点，严禁自定义 pause reason（如 review_approved / ask_human / no_gather_broadcast）遮蔽恢复路由
   const isAmbiguous =
-    AMBIGUOUS_REASONS.has(reason) ||
-    (reason === 'rework_completed' && stage === 'review') ||
-    blindOrMultiAsk;
+    !isInterrupted &&
+    !isFault &&
+    (AMBIGUOUS_REASONS.has(reason) ||
+      (reason === 'rework_completed' && stage === 'review') ||
+      blindOrMultiAsk);
+  const isRealAskHuman = reason === 'ask_human' && !isInterrupted && !isFault;
+
+  // 解析当前 Q 是否为未公开的独立盲审 consult（区分盲咨三态，防止历史 failed_incomplete 污染后续已公开或开放 Q）
+  const bb = input.blockingBlind;
+  const isCurrentConsultBlind =
+    input.plan.template === 'consult' &&
+    stage === 'consult' &&
+    (typeof input.currentSolicitBlind === 'boolean'
+      ? input.currentSolicitBlind
+      : input.isBlindConsult === true);
+  const isCurrentSolicitPublished =
+    typeof input.currentSolicitPublished === 'boolean'
+      ? input.currentSolicitPublished
+      : exit?.anchor.broadcastPostId !== undefined;
+  const failedIncompleteMatchesCurrent = (() => {
+    if (bb?.state !== 'failed_incomplete') return false;
+    if (isCurrentSolicitPublished) return false;
+    if (input.currentSolicitBlind === false) return false;
+    if (exit?.anchor.solicitPostId !== undefined && bb.solicitPostId !== null) {
+      return exit.anchor.solicitPostId === bb.solicitPostId;
+    }
+    if (exit?.anchor.solicitPostId === undefined && exit?.anchor.broadcastPostId === undefined) {
+      return true;
+    }
+    return isCurrentConsultBlind || stage === 'salon_blind' || stage === 'review';
+  })();
+
+  const resolveBlindConsultRecovery = (autoDerived: boolean): ResolvedResumePlan | null => {
+    if (input.plan.template !== 'consult' || stage !== 'consult') return null;
+    const hasUnpublished = Boolean(
+      bb?.blocked ||
+        bb?.state === 'in_flight' ||
+        bb?.state === 'ready_to_publish' ||
+        failedIncompleteMatchesCurrent,
+    );
+    if (!hasUnpublished || (!isCurrentConsultBlind && !bb?.blocked)) return null;
+    const isRecoveryExit =
+      isFault || isInterrupted || reason === 'budget_exhausted' || reason === 'blind_review_pending';
+    if (!isRecoveryExit) return null;
+    if (bb?.state === 'in_flight' || bb?.state === 'ready_to_publish' || bb?.blocked) {
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        bb?.state === 'ready_to_publish'
+          ? '盲审 consult 已齐卷待公开，请先执行 publish 后再继续。'
+          : '存在在途未公开盲审 consult，禁止并发重开。',
+        { reason: 'blind_review_pending', details: { solicitPostId: bb?.solicitPostId ?? null } },
+      );
+    }
+    if (failedIncompleteMatchesCurrent) {
+      return {
+        kind: 'review',
+        next: 'review',
+        stage: 'consult',
+        writesWorkspace: false,
+        autoDerived,
+        targetMembers: Object.freeze([...(targets ?? input.plan.memberIds)]),
+        extraRuns,
+      };
+    }
+    return null;
+  };
+
+  const resolveBlindSalonRecovery = (autoDerived: boolean): ResolvedResumePlan | null => {
+    if (input.plan.template !== 'salon') return null;
+    const isSalonBlindContext =
+      stage === 'salon_blind' || input.salon?.blindPendingUnpublished === true;
+    if (!isSalonBlindContext) return null;
+    const isRecoveryExit =
+      isFault ||
+      isInterrupted ||
+      reason === 'budget_exhausted' ||
+      reason === 'blind_review_pending' ||
+      reason === 'partial_failure';
+    if (!isRecoveryExit) return null;
+    if (bb?.state === 'in_flight' || bb?.state === 'ready_to_publish' || bb?.blocked) {
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        bb?.state === 'ready_to_publish'
+          ? '圆桌盲写已齐卷待公开，请先执行 publish 后再继续。'
+          : '存在在途未公开圆桌盲写，禁止并发重开。',
+        { reason: 'blind_review_pending', details: { solicitPostId: bb?.solicitPostId ?? null } },
+      );
+    }
+    if (failedIncompleteMatchesCurrent || input.salon?.blindPendingUnpublished === true) {
+      return validateReviewPlan(input, targets, autoDerived, extraRuns);
+    }
+    return null;
+  };
 
   // 若存在待返航 hold 且未指定目标、非人类答复，默认回到原提问者；ask_reply 失败回溯原提问者而非答疑席
   const defaultHoldTarget =
-    !targets && input.pendingReturnHold && reason !== 'ask_human'
+    !targets && input.pendingReturnHold && !isRealAskHuman
       ? [input.pendingReturnHold.askerMemberId]
       : undefined;
   const defaultLastMember =
@@ -239,7 +332,12 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       : input.lastRun?.memberId;
 
   if (input.next === undefined) {
-    if (reason === 'no_gather_broadcast') {
+    const blindConsultAuto = resolveBlindConsultRecovery(true);
+    if (blindConsultAuto) return blindConsultAuto;
+    const blindSalonAuto = resolveBlindSalonRecovery(true);
+    if (blindSalonAuto) return blindSalonAuto;
+
+    if (!isInterrupted && reason === 'no_gather_broadcast') {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, '缺少有效评审 gather 广播，禁止自动重试无广播返工。', {
         reason: 'no_gather_broadcast',
       });
@@ -247,11 +345,17 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     if (isAmbiguous) {
       throwRulingDirectionRequired(input, `退出原因 ${reason} 存在多个合法方向，必须显式指定 next。`);
     }
-    if (reason === 'ask_human') {
+    if (isRealAskHuman) {
+      if (input.plan.template === 'salon') {
+        return resolveSalonPublicTurn(input, targets, true, extraRuns, stage, {
+          planKind: 'answer_human',
+          defaultAskerId: exit?.anchor.askerMemberIds?.[0] ?? defaultLastMember ?? input.plan.memberIds[0],
+        });
+      }
       const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [defaultLastMember ?? input.plan.memberIds[0]!]);
       return buildControlledWriteContinuation({ input, kind: 'answer_human', stage, targets: asker, autoDerived: true, extraRuns });
     }
-    if (stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
+    if (!isInterrupted && stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
       const hasValidGather = hasValidGatherForCurrentV(input);
       if (hasValidGather) {
         if (!targets || (targets.length === 1 && input.plan.producers.includes(targets[0]!))) {
@@ -265,9 +369,8 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       return { kind: 'continue', next: 'continue', stage, writesWorkspace: false, autoDerived: true, targetMembers: Object.freeze([...targets]), extraRuns };
     }
     if (
-      reason === 'review_incomplete' ||
-      reason === 'review_unverified' ||
-      (input.plan.template === 'review_loop' && stage === 'review' && (exit?.class === 'fault' || exit?.class === 'interrupted'))
+      (!isInterrupted && (reason === 'review_incomplete' || reason === 'review_unverified')) ||
+      (input.plan.template === 'review_loop' && stage === 'review' && (isFault || isInterrupted))
     ) {
       if (!targets || targets.every((id) => input.plan.reviewers.includes(id))) {
         return validateReviewPlan(input, targets, true, extraRuns);
@@ -277,7 +380,7 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     if (reason === 'salon_turn_ready' || reason === 'salon_continue' || reason === 'salon_round_incomplete') {
       return resolveSalonPublicTurn(input, targets, true, extraRuns, stage);
     }
-    if (exit?.class === 'fault' || exit?.class === 'interrupted') {
+    if (isFault || isInterrupted) {
       if (input.plan.template === 'salon' && (stage === 'salon_turn' || stage === 'salon_blind')) {
         return resolveSalonPublicTurn(input, targets, true, extraRuns, stage);
       }
@@ -321,21 +424,31 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     throwRulingDirectionRequired(input, `无法为当前退出状态（reason=${reason || 'unknown'}）自动推导唯一后继，请显式指定 next。`);
   }
 
-  // 显式 next === 'continue'：依次映射受控答复、圆桌、待评审、重试、预算恢复，兜底分支严格只读！
+  // 显式 next === 'continue'：依次映射盲咨三态、受控答复、圆桌、待评审、重试、预算恢复，兜底分支严格只读！
   const nextAction: ResumeNextAction = 'continue';
-  if (reason === 'ask_human' && !blindOrMultiAsk) {
+  const blindConsultExplicit = resolveBlindConsultRecovery(false);
+  if (blindConsultExplicit) return blindConsultExplicit;
+  const blindSalonExplicit = resolveBlindSalonRecovery(false);
+  if (blindSalonExplicit) return blindSalonExplicit;
+
+  if (isRealAskHuman && !blindOrMultiAsk) {
+    if (input.plan.template === 'salon') {
+      return resolveSalonPublicTurn(input, targets, false, extraRuns, stage, {
+        planKind: 'answer_human',
+        defaultAskerId: exit?.anchor.askerMemberIds?.[0] ?? defaultLastMember ?? input.plan.memberIds[0],
+      });
+    }
     const asker = targets ?? (exit?.anchor.askerMemberIds?.length ? [exit.anchor.askerMemberIds[0]!] : [defaultLastMember ?? input.plan.memberIds[0]!]);
     return buildControlledWriteContinuation({ input, kind: 'answer_human', stage, targets: asker, autoDerived: false, extraRuns });
   }
-  // salon 覆盖 salon_turn 与 salon_blind（统一守住未公开盲审拦截，已公开后正常切入公开第 2 轮）
+  // salon 覆盖 salon_turn 与 salon_blind（统一守住未公开盲审拦截，已公开后正常切入公开下一轮）
   if (input.plan.template === 'salon' && (stage === 'salon_turn' || stage === 'salon_blind')) {
     return resolveSalonPublicTurn(input, targets, false, extraRuns, stage);
   }
   // 待评审路由（与省略 next 对齐，避免把 author 错派进 review 且强制检 blockingBlind.blocked）
   if (
-    reason === 'review_incomplete' ||
-    reason === 'review_unverified' ||
-    (input.plan.template === 'review_loop' && stage === 'review' && (exit?.class === 'fault' || exit?.class === 'interrupted'))
+    (!isInterrupted && (reason === 'review_incomplete' || reason === 'review_unverified')) ||
+    (input.plan.template === 'review_loop' && stage === 'review' && (isFault || isInterrupted))
   ) {
     if (!targets || targets.every((id) => input.plan.reviewers.includes(id))) {
       return validateReviewPlan(input, targets, false, extraRuns);
@@ -350,7 +463,7 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       extraRuns,
     };
   }
-  if (stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
+  if (!isInterrupted && stage === 'review' && (reason === 'budget_exhausted' || reason === 'max_reworks_reached')) {
     const hasValidGather = hasValidGatherForCurrentV(input);
     if (!hasValidGather && (!targets || targets.every((id) => input.plan.reviewers.includes(id)))) {
       return validateReviewPlan(input, targets, false, extraRuns);
@@ -367,7 +480,7 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       extraRuns,
     };
   }
-  if ((exit?.class === 'fault' || exit?.class === 'interrupted') && !isAmbiguous) {
+  if ((isFault || isInterrupted) && !isAmbiguous) {
     const retryTargets = targets ?? defaultHoldTarget ?? (defaultLastMember ? [defaultLastMember] : [input.plan.memberIds[0]!]);
     return buildControlledWriteContinuation({ input, kind: 'retry', stage, targets: retryTargets, autoDerived: false, extraRuns });
   }

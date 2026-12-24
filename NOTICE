@@ -1,30 +1,102 @@
-AGY Overseer
-Copyright (c) 2026 Pegaiur
+# Third-Party Notices
 
-This distribution contains server runtime bundles (`runtime/run-mcp.mjs` and
-`runtime/run-sidecar.mjs`) with zero third-party runtime dependencies (Node.js
-built-in `node:*` modules only), and a single-file browser board bundle
-(`dist/board.html`) that statically inlines the following third-party software
-verified from `pnpm-lock.yaml` and the `esbuild` build metafile:
+AGY Overseer (MIT License, Copyright (c) 2026 Pegaiur)
 
-================================================================================
-1. @modelcontextprotocol/ext-apps (version 1.7.5)
-Repository: https://github.com/modelcontextprotocol/ext-apps
-License: Apache-2.0 / MIT (full license notice reproduced from package LICENSE)
-================================================================================
+## 第三方商标与非隶属免责声明
 
-The MCP project is undergoing a licensing transition from the MIT License to
-the Apache License, Version 2.0 ("Apache-2.0"). All new code and specification
-contributions to the project are licensed under Apache-2.0. Documentation
-contributions (excluding specifications) are licensed under CC-BY-4.0.
+AGY Overseer 是**独立第三方开源项目**，非官方发行物，与 Google、OpenAI、Anthropic 及 Hermes 等公司、组织或项目均无隶属、赞助、背书或授权关系。以下名称均为其各自所有者的商标、注册商标或产品名称，仅用于兼容性说明与识别：
 
-Contributions for which relicensing consent has been obtained are licensed
-under Apache-2.0. Contributions made by authors who originally licensed their
-work under the MIT License and who have not yet granted explicit permission to
-relicense remain licensed under the MIT License.
+- Google、Antigravity 与 Gemini（Google LLC）
+- OpenAI 与 Codex（OpenAI）
+- Anthropic（Anthropic, PBC）
+- Hermes（其各自权利人）
+- Model Context Protocol (MCP)（Model Context Protocol a Series of LF Projects, LLC）
 
-No rights beyond those granted by the applicable original license are conveyed
-for such contributions.
+## 服务端运行期依赖
+
+发行包内的服务端运行入口（`runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs`）为自包含 ESM 产物，**仅使用 Node.js 内置模块（`node:*`），运行期零 `node_modules` 第三方依赖**。
+
+## UI 看板构建与内联依赖
+
+发行包内的单文件看板 `dist/board.html` 在维护者构建阶段经 `esbuild` 打包生成。通过 `pnpm-lock.yaml` 与 `esbuild` metafile 实测，以下 **4 个第三方软件包**被实际内联至 `dist/board.html` 产物中：
+
+| 软件包 | 实测版本 | 实际许可 | 上游版权 / 说明 |
+|---|---|---|---|
+| `zod` | `3.25.76` | MIT | Copyright (c) 2025 Colin McDonnell；看板输入输出契约校验 |
+| `@modelcontextprotocol/sdk` | `1.32.2` | MIT | Copyright (c) 2024 Anthropic, PBC；MCP 协议与类型/校验实现 |
+| `@modelcontextprotocol/ext-apps` | `1.7.5` | Apache-2.0 / MIT（过渡说明；文档为 CC-BY-4.0） | Model Context Protocol a Series of LF Projects, LLC；MCP Apps UI 宿主桥接客户端（`package.json` 标注 MIT，随包 `LICENSE` 含 Apache-2.0 与 MIT 过渡条款，按随包 `LICENSE` 从严再分发） |
+| `zod-to-json-schema` | `3.25.2` | ISC | Copyright (c) 2020, Stefan Terdell；由 `@modelcontextprotocol/sdk` 间接引入的 Schema 转换逻辑 |
+
+另注：`esbuild`（`0.25.12`，MIT，Copyright (c) 2020 Evan Wallace）仅在构建期用于打包与压缩单文件看板 `dist/board.html` 以及服务端运行入口 `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs`，本身不被内联进发行产物，也不随运行期执行。
+
+以下按原样附列上述 4 个实际内联依赖的随包版权声明与适用许可文本，以满足 MIT、ISC 及 Apache-2.0 第四条的再分发义务。
+
+---
+
+## 1. `zod` (`3.25.76`) — MIT License
+
+```text
+MIT License
+
+Copyright (c) 2025 Colin McDonnell
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 2. `@modelcontextprotocol/sdk` (`1.32.2`) — MIT License
+
+```text
+MIT License
+
+Copyright (c) 2024 Anthropic, PBC
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 3. `@modelcontextprotocol/ext-apps` (`1.7.5`) — Apache-2.0 / MIT Transition License
+
+```text
+The MCP project is undergoing a licensing transition from the MIT License to the Apache License, Version 2.0 ("Apache-2.0"). All new code and specification contributions to the project are licensed under Apache-2.0. Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
+
+Contributions for which relicensing consent has been obtained are licensed under Apache-2.0. Contributions made by authors who originally licensed their work under the MIT License and who have not yet granted explicit permission to relicense remain licensed under the MIT License.
+
+No rights beyond those granted by the applicable original license are conveyed for such contributions.
 
 ---
 
@@ -236,31 +308,26 @@ Creative Commons Attribution 4.0 International (CC-BY-4.0)
 Documentation in this project (excluding specifications) is licensed under
 CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
+```
 
-================================================================================
-2. zod (version 3.25.76)
-Repository: https://github.com/colinhacks/zod
-License: MIT
-================================================================================
+---
 
-MIT License
+## 4. `zod-to-json-schema` (`3.25.2`) — ISC License
 
-Copyright (c) 2025 Colin McDonnell
+```text
+ISC License
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Copyright (c) 2020, Stefan Terdell
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```

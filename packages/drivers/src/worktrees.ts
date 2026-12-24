@@ -1,7 +1,6 @@
 // packages/drivers/src/worktrees.ts — Git Worktree 创建、原树重挂校验、scope 裁剪与冻结归档
 
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,12 +16,14 @@ import {
   type WorktreeScopeGap,
 } from '@ovsr/protocol';
 import {
+  classifyProbeStopError,
   foldPathKey,
   isWithinRootWin,
   normalizeWinPath,
   realpathSafe,
   resolveExecutable,
   type GitExecResult,
+  type ProbeStopInfo,
 } from '@ovsr/platform';
 import {
   detectImageMimeFromMagic,
@@ -39,6 +40,11 @@ import {
   translateScopeToCheckout,
   truncateUtf8Safe,
 } from './worktree-diff-parse.ts';
+import {
+  execGitManaged,
+  resolveAnchoredRunArchiveDir,
+  writeAtomicArchiveFile as writeAtomicFile,
+} from './worktree-git-exec.ts';
 import {
   buildFrozenReviewBasis,
   type FrozenDeliveryRef,
@@ -57,7 +63,10 @@ export interface WorktreeManagerOptions {
   readonly baseTempDir?: string;
   readonly runsDir?: string;
   readonly execGit?: WorktreeGitExecutor;
-  readonly resolveExe?: (cmd: string) => string | null;
+  readonly resolveExe?: (
+    cmd: string,
+    opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void },
+  ) => string | null;
   readonly gitTimeoutMs?: number;
   readonly maxDiffBytes?: number;
   readonly platform?: NodeJS.Platform;
@@ -117,44 +126,6 @@ export interface FreezeDeliveryInput {
   readonly gitExe?: string;
 }
 
-function defaultExecGit(
-  cwd: string,
-  args: readonly string[],
-  options: { readonly gitExe: string; readonly timeoutMs: number },
-): Promise<GitExecResult> {
-  return new Promise((resolve) => {
-    execFile(
-      options.gitExe,
-      ['-C', cwd, ...args],
-      {
-        windowsHide: true,
-        timeout: options.timeoutMs,
-        maxBuffer: 32 * 1024 * 1024,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_TERMINAL_PROMPT: '0',
-        },
-      },
-      (err, stdout, stderr) => {
-        if (!err) {
-          resolve({ ok: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode: 0 });
-          return;
-        }
-        const execErr = err as NodeJS.ErrnoException & { code?: string | number };
-        resolve({
-          ok: false,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-          exitCode: typeof execErr.code === 'number' ? execErr.code : null,
-          errorCode: typeof execErr.code === 'string' ? execErr.code : undefined,
-        });
-      },
-    );
-  });
-}
-
 function assertValidBaselineCommit(commit: string): string {
   if (
     typeof commit !== 'string' ||
@@ -202,25 +173,54 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-function writeAtomicFile(filePath: string, data: string | Uint8Array): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, filePath);
-}
-
 export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
-  const baseTempDir = options.baseTempDir ?? path.join(os.tmpdir(), 'agy-overseer-next-worktrees');
+  // 展开 Windows 8.3 短路径（如 RUNNER~1），确保工作树基目录与真实路径始终一致
+  const baseTempDir = realpathSafe(
+    options.baseTempDir ?? path.join(os.tmpdir(), 'agy-overseer-next-worktrees'),
+  );
   const defaultRunsDir = options.runsDir;
-  const execGit = options.execGit ?? defaultExecGit;
-  const resolveExe = options.resolveExe ?? resolveExecutable;
+  const platform = options.platform ?? process.platform;
+  const execGit: WorktreeGitExecutor =
+    options.execGit ??
+    ((cwd, args, opts) => execGitManaged(cwd, args, { ...opts, platform }));
+  const resolveExe =
+    options.resolveExe ??
+    ((cmd: string, opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void }) =>
+      resolveExecutable(cmd, {
+        platform,
+        ...(opts?.onTimeout ? { onTimeout: opts.onTimeout } : {}),
+      }));
   const gitTimeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   const maxDiffBytes = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
-  const platform = options.platform ?? process.platform;
 
   const getGitExe = (override?: string): string => {
     if (override) return override;
-    return resolveExe('git') ?? 'git';
+    let stopInfo: ProbeStopInfo | null = null;
+    try {
+      const found = resolveExe('git', {
+        onTimeout: (info) => {
+          if (!stopInfo) stopInfo = info;
+        },
+      });
+      if (found) return found;
+    } catch (err) {
+      const stop = classifyProbeStopError(err);
+      if (stop) {
+        stopInfo = stop;
+      } else {
+        throw err;
+      }
+    }
+    const stop = stopInfo as ProbeStopInfo | null;
+    if (stop !== null) {
+      const code = stop.aborted ? 'ABORTED' : 'ETIMEDOUT';
+      throw new ContractError(
+        ERROR_CODES.INTERNAL_ERROR,
+        `探测 git 可执行文件超时或中止（${code}），已拒绝静默降级。`,
+        { reason: code, details: { errorCode: code } },
+      );
+    }
+    return 'git';
   };
 
   const gitTopAndCommon = async (
@@ -633,8 +633,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
         });
 
     const realWtPath = realpathSafe(input.worktreePath);
-    const runDir = path.join(runsDir, input.runId);
-    fs.mkdirSync(runDir, { recursive: true });
+    const runDir = resolveAnchoredRunArchiveDir(runsDir, input.runId, platform);
 
     const diffPath = path.join(runDir, 'diff.patch');
     writeAtomicFile(diffPath, inspected.diffText);

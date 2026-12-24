@@ -203,6 +203,14 @@ export {
 } from './worktree-review-basis.ts';
 
 export {
+  DEFAULT_GIT_MAX_STDERR_BYTES,
+  DEFAULT_GIT_MAX_STDOUT_BYTES,
+  DEFAULT_GIT_STOP_BUDGET_MS,
+  execGitManaged,
+  type ManagedGitExecOptions,
+} from './worktree-git-exec.ts';
+
+export {
   MAX_FROZEN_ADDED_FILE_BYTES,
   createWorktreeManager,
   type AttachExistingWorktreeInput,
@@ -235,6 +243,7 @@ export {
 
 export type {
   DriverAdapter,
+  DriverAdapterProbeOptions,
   DriverCapabilities,
   DriverRunHandle,
   DriverRunOutcome,

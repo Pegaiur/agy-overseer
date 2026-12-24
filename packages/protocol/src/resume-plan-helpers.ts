@@ -50,10 +50,13 @@ export interface LastRunResumeHint {
 
 export interface SalonResumeHint {
   readonly currentRound: number;
+  readonly maxSalonTurnRound?: number;
   readonly lastMemberId?: string;
+  readonly lastSeatIndex?: number;
   readonly incompleteMemberId?: string;
   readonly isActionErrorRetry?: boolean;
   readonly blindPendingUnpublished?: boolean;
+  readonly pendingBlindBroadcastPostId?: number | null;
 }
 
 export interface PendingReturnHoldHint {
@@ -86,6 +89,8 @@ export interface ResolveResumePlanInput {
   readonly pendingReturnHold?: PendingReturnHoldHint | null;
   readonly nextReworkCycle?: number;
   readonly isBlindConsult?: boolean;
+  readonly currentSolicitBlind?: boolean;
+  readonly currentSolicitPublished?: boolean;
 }
 
 export interface ResolvedResumePlan {
@@ -136,8 +141,15 @@ export function normalizeTargetMembers(
 export function isBlindOrMultiAskHuman(input: ResolveResumePlanInput): boolean {
   const exit = input.exitFact;
   if (!exit || exit.reason !== 'ask_human') return false;
+  if (exit.class === 'interrupted' || exit.class === 'fault') return false;
   if (exit.anchor.stage === 'review' || exit.anchor.stage === 'salon_blind') return true;
-  if (input.isBlindConsult === true) return true;
+  if (input.plan.template === 'consult' && exit.anchor.stage === 'consult') {
+    const effectiveBlindConsult =
+      typeof input.currentSolicitBlind === 'boolean'
+        ? input.currentSolicitBlind
+        : input.isBlindConsult === true;
+    if (effectiveBlindConsult) return true;
+  }
   if ((exit.anchor.questionPostIds?.length ?? 0) > 1) return true;
   if ((exit.anchor.askerMemberIds?.length ?? 0) > 1) return true;
   return false;
@@ -331,16 +343,21 @@ export function validateReviewPlan(
     };
   }
 
-  const isSalonBlindRetry =
-    plan.template === 'salon' &&
-    (input.exitFact?.anchor.stage === 'salon_blind' || input.salon?.blindPendingUnpublished === true);
+  const reviewStage: TurnStage =
+    plan.template === 'salon'
+      ? 'salon_blind'
+      : plan.template === 'consult'
+        ? 'consult'
+        : 'review';
+  const defaultTargets =
+    plan.template === 'salon' && plan.participants.length > 0 ? plan.participants : plan.memberIds;
   return {
     kind: 'review',
     next: 'review',
-    stage: isSalonBlindRetry ? 'salon_blind' : 'review',
+    stage: reviewStage,
     writesWorkspace: false,
     autoDerived,
-    targetMembers: Object.freeze([...(targets ?? plan.memberIds)]),
+    targetMembers: Object.freeze([...(targets ?? defaultTargets)]),
     ...(lastDelivery ? { deliveryPostId: lastDelivery.postId } : {}),
     extraRuns,
   };
@@ -352,8 +369,19 @@ export function resolveSalonPublicTurn(
   autoDerived: boolean,
   extraRuns: number,
   fromStage?: TurnStage,
+  options?: {
+    readonly planKind?: 'salon_next_turn' | 'answer_human';
+    readonly defaultAskerId?: string;
+  },
 ): ResolvedResumePlan {
   const { plan, blockingBlind, salon } = input;
+  if (targets && targets.length > 1) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顺序公开圆桌（salon_turn）为单席顺序轮转模型，禁止在 targetMembers 中同时指定多个成员。',
+      { reason: 'salon_single_target_only', details: { targetMembers: [...targets] } },
+    );
+  }
   if (blockingBlind?.blocked) {
     throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审首轮仍有未公开征询，禁止直接切入公开圆桌轮。', {
       reason: 'blind_review_pending',
@@ -366,35 +394,77 @@ export function resolveSalonPublicTurn(
       details: { solicitPostId: blockingBlind?.solicitPostId ?? null },
     });
   }
+
   const participants = plan.participants;
-  const fromBlind = fromStage === 'salon_blind';
+  const planKind = options?.planKind ?? 'salon_next_turn';
+  const pendingBlindBcId =
+    typeof salon?.pendingBlindBroadcastPostId === 'number' && salon.pendingBlindBroadcastPostId >= 1
+      ? salon.pendingBlindBroadcastPostId
+      : fromStage === 'salon_blind' && input.exitFact?.anchor.broadcastPostId !== undefined
+        ? input.exitFact.anchor.broadcastPostId
+        : undefined;
+  const fromBlind = fromStage === 'salon_blind' || pendingBlindBcId !== undefined;
+  const maxPublicRound = salon?.maxSalonTurnRound;
   const currentRound = fromBlind
-    ? Math.max(2, salon?.currentRound ?? 2)
+    ? Math.max(1, maxPublicRound ?? 1) + 1
     : (salon?.currentRound ?? (plan.startMode === 'blind_parallel' ? 2 : 1));
 
-  // 检查兼容本公开轮的待返航 hold（优先恢复待返航席并消费其 hold，绝不跳过待返航席）
+  // 检查兼容本公开轮的待返航 hold（answer_human 绝不消费旧 returnHold；fromBlind 切新轮也不沿用盲写前旧 hold）
   const hold = input.pendingReturnHold;
   const compatibleHold =
     !fromBlind &&
+    planKind !== 'answer_human' &&
     hold != null &&
     hold.stage === 'salon_turn' &&
     (hold.round === undefined || hold.round === currentRound)
       ? hold
       : null;
 
+  const refSeatIdx = (() => {
+    if (fromBlind) return -1;
+    if (
+      typeof salon?.lastSeatIndex === 'number' &&
+      Number.isSafeInteger(salon.lastSeatIndex) &&
+      salon.lastSeatIndex >= 0 &&
+      salon.lastSeatIndex < participants.length
+    ) {
+      return salon.lastSeatIndex;
+    }
+    return salon?.lastMemberId ? participants.indexOf(salon.lastMemberId) : -1;
+  })();
+  const refIncomplete = Boolean(
+    !fromBlind && (salon?.incompleteMemberId || salon?.isActionErrorRetry || compatibleHold != null),
+  );
+
   let target: string;
   let nextRound = currentRound;
   let consumeReturnHoldAskPostId: number | undefined;
 
-  if (targets && targets.length > 0) {
+  if (planKind === 'answer_human') {
+    target =
+      targets?.[0] ??
+      options?.defaultAskerId ??
+      input.exitFact?.anchor.askerMemberIds?.[0] ??
+      salon?.lastMemberId ??
+      participants[0]!;
+    if (!fromBlind && targets && targets.length === 1 && refSeatIdx >= 0) {
+      const targetIdx = participants.indexOf(target);
+      if (targetIdx >= 0 && targetIdx < refSeatIdx) {
+        nextRound = currentRound + 1;
+      }
+    }
+  } else if (targets && targets.length === 1) {
     target = targets[0]!;
     if (compatibleHold && compatibleHold.askerMemberId === target) {
       consumeReturnHoldAskPostId = compatibleHold.askPostId;
-    } else if (!fromBlind && !salon?.incompleteMemberId && !salon?.isActionErrorRetry && salon?.lastMemberId) {
-      const lastIdx = participants.indexOf(salon.lastMemberId);
+    } else if (!fromBlind && refSeatIdx >= 0) {
       const targetIdx = participants.indexOf(target);
-      // 本轮最后一席已完成或显式指定已发言过的席位 -> 必须进入下一轮并受 maxRounds 约束，严禁绕过轮限
-      if (lastIdx >= 0 && (lastIdx === participants.length - 1 || (targetIdx >= 0 && targetIdx <= lastIdx))) {
+      // 未完成/重试态允许重跑同席或向后推进，但显式回绕至前席（targetIdx < refSeatIdx）必推进到下一轮；
+      // 已完成态在末席或显式指定不晚于当前席（targetIdx <= refSeatIdx）时均推进到下一轮并受 maxRounds 约束
+      const wrapsToNextRound = refIncomplete
+        ? targetIdx >= 0 && targetIdx < refSeatIdx
+        : refSeatIdx === participants.length - 1 || (targetIdx >= 0 && targetIdx <= refSeatIdx);
+      if (wrapsToNextRound) {
         nextRound = currentRound + 1;
       }
     }
@@ -405,10 +475,9 @@ export function resolveSalonPublicTurn(
     target = salon.incompleteMemberId;
   } else if (!fromBlind && salon?.isActionErrorRetry && salon.lastMemberId) {
     target = salon.lastMemberId;
-  } else if (!fromBlind && salon?.lastMemberId) {
-    const idx = participants.indexOf(salon.lastMemberId);
-    const nextIdx = idx >= 0 ? (idx + 1) % participants.length : 0;
-    if (idx >= 0 && nextIdx === 0) nextRound = currentRound + 1;
+  } else if (!fromBlind && refSeatIdx >= 0) {
+    const nextIdx = (refSeatIdx + 1) % participants.length;
+    if (nextIdx === 0) nextRound = currentRound + 1;
     target = participants[nextIdx]!;
   } else {
     target = participants[0]!;
@@ -420,14 +489,16 @@ export function resolveSalonPublicTurn(
     });
   }
 
+  const broadcastPostId = pendingBlindBcId ?? input.exitFact?.anchor.broadcastPostId;
   return {
-    kind: 'salon_next_turn',
+    kind: planKind,
     next: 'continue',
     stage: 'salon_turn',
     writesWorkspace: false,
     autoDerived,
     targetMembers: Object.freeze([target]),
     round: nextRound,
+    ...(broadcastPostId !== undefined ? { broadcastPostId } : {}),
     ...(consumeReturnHoldAskPostId !== undefined ? { consumeReturnHoldAskPostId } : {}),
     extraRuns,
   };

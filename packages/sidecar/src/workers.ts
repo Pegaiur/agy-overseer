@@ -58,6 +58,7 @@ export interface WorkersCatalogProjection {
   readonly workersSource: WorkersConfigSource;
   readonly workersStatus: WorkersConfigStatus;
   readonly driverPriority: readonly CanonicalDriverId[];
+  readonly probeTimeoutMs?: number;
   readonly workers: readonly WorkerCatalogEntry[];
   readonly workerWarnings?: readonly string[];
 }
@@ -234,12 +235,15 @@ export class WorkersConfigLoader {
     });
   }
 
-  /** 装配 projects(includeWorkers:true) 目录视图：按 driverPriority 稳定排序并按需探测 Hermes（2500ms 预算）。 */
+  /** 装配 projects(includeWorkers:true) 目录视图：按 driverPriority 稳定排序并按配置超时预算按需探测驱动。 */
   async buildCatalogProjection(drivers: DriverRegistryPort): Promise<WorkersCatalogProjection> {
     const loaded = await this.loadHot();
     const sorted = listWorkersSortedByPriority(loaded.config);
     const enabledAdapters = [...new Set(sorted.filter((w) => w.enabled).map((w) => w.adapter))];
-    const probeMap = await probeCanonicalDrivers(drivers, enabledAdapters, { catalogMode: true });
+    const probeMap = await probeCanonicalDrivers(drivers, enabledAdapters, {
+      catalogMode: true,
+      timeoutMs: loaded.config.probeTimeoutMs ?? undefined,
+    });
 
     const workers: WorkerCatalogEntry[] = sorted.map((w) => {
       const hasAdapter = drivers.hasAdapter(w.adapter);
@@ -275,6 +279,7 @@ export class WorkersConfigLoader {
       workersSource: loaded.source,
       workersStatus: loaded.status,
       driverPriority: loaded.config.driverPriority,
+      ...(loaded.config.probeTimeoutMs !== null ? { probeTimeoutMs: loaded.config.probeTimeoutMs } : {}),
       workers,
       ...(loaded.workerWarnings.length > 0 ? { workerWarnings: loaded.workerWarnings } : {}),
     };
@@ -284,10 +289,11 @@ export class WorkersConfigLoader {
 export async function probeCanonicalDrivers(
   drivers: DriverRegistryPort,
   enabledAdapters: readonly string[],
-  options: { readonly catalogMode?: boolean } = {},
+  options: { readonly catalogMode?: boolean; readonly timeoutMs?: number } = {},
 ): Promise<Readonly<Record<string, DriverProbeResult>>> {
   const fullReg = drivers as Partial<DriverRegistry>;
   const results: Record<string, DriverProbeResult> = {};
+  const probeOpts = options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined;
   await Promise.all(
     CANONICAL_DRIVER_IDS.map(async (id) => {
       if (!drivers.hasAdapter(id)) {
@@ -312,7 +318,7 @@ export async function probeCanonicalDrivers(
       }
       if (id === 'hermes-acp' && options.catalogMode) {
         if (typeof fullReg.probeHermesForCatalog === 'function') {
-          const hermesProbe = await fullReg.probeHermesForCatalog(enabledAdapters);
+          const hermesProbe = await fullReg.probeHermesForCatalog(enabledAdapters, probeOpts);
           if (hermesProbe) {
             results[id] = hermesProbe;
           }
@@ -321,7 +327,7 @@ export async function probeCanonicalDrivers(
         if (!enabledAdapters.includes('hermes-acp')) return;
       }
       if (typeof drivers.probe === 'function') {
-        results[id] = await drivers.probe(id);
+        results[id] = await drivers.probe(id, probeOpts);
       }
     }),
   );
@@ -337,7 +343,11 @@ export async function computeAvailableWorkerAlternatives(
 ): Promise<readonly string[]> {
   const sorted = listWorkersSortedByPriority(config);
   const enabledAdapters = [...new Set(sorted.filter((w) => w.enabled).map((w) => w.adapter))];
-  const probeMap = knownProbes ?? (await probeCanonicalDrivers(drivers, enabledAdapters));
+  const probeMap =
+    knownProbes ??
+    (await probeCanonicalDrivers(drivers, enabledAdapters, {
+      timeoutMs: config.probeTimeoutMs ?? undefined,
+    }));
   const availability: Record<string, boolean> = {};
   for (const id of CANONICAL_DRIVER_IDS) {
     const p = probeMap[id];
@@ -367,16 +377,30 @@ export async function resolveWorkerAndBuildSnapshot(params: {
     readonly supportsWorktree?: boolean;
     readonly resumeSession?: boolean;
   };
+  /** 可选调用级探测缓存：多成员 start 共享单次 probe 结果，避免同适配器双倍探测。 */
+  readonly probeCache?: Map<string, DriverProbeResult | undefined>;
 }): Promise<{
   readonly slot: WorkerSlotSpec;
   readonly executionSnapshot: WorkerExecutionSnapshot;
 }> {
-  const { loaded, workerId, drivers, overrides, requiredCapabilities } = params;
+  const { loaded, workerId, drivers, overrides, requiredCapabilities, probeCache } = params;
   // 先查槽位存在性与禁用状态（已禁用优先报 INVALID_INPUT/worker_disabled，缺失 custom-* 报 worker_preset_missing）
   const slot = resolveWorkerSlot(loaded.config, workerId);
 
   const hasAdapter = drivers.hasAdapter(slot.adapter);
-  const probeResult = hasAdapter && drivers.probe ? await drivers.probe(slot.adapter) : undefined;
+  const configuredTimeoutMs = loaded.config.probeTimeoutMs ?? undefined;
+  let probeResult: DriverProbeResult | undefined;
+  if (hasAdapter && drivers.probe) {
+    if (probeCache && probeCache.has(slot.adapter)) {
+      probeResult = probeCache.get(slot.adapter);
+    } else {
+      probeResult = await drivers.probe(
+        slot.adapter,
+        configuredTimeoutMs !== undefined ? { timeoutMs: configuredTimeoutMs } : undefined,
+      );
+      probeCache?.set(slot.adapter, probeResult);
+    }
+  }
   const effective = drivers.resolveEffectiveCapabilities
     ? drivers.resolveEffectiveCapabilities(slot.adapter, {
         ...(probeResult ? { probeResult } : {}),

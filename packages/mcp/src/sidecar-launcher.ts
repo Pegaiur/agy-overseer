@@ -20,11 +20,55 @@ export interface SidecarLauncherOptions {
   readonly spawnSidecar?: (entryPath: string, args: readonly string[]) => void;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-async function probeRuntime(layout: RuntimeLayout): Promise<SidecarRuntimeInfo | null> {
+function makeAbortedLaunchError(): ContractError {
+  return new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, '等待 Sidecar 启动已取消。', {
+    reason: 'aborted',
+    retryable: false,
+    details: { aborted: true, attempted: false },
+  });
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(makeAbortedLaunchError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeAbortedLaunchError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function probeRuntime(
+  layout: RuntimeLayout,
+  signal?: AbortSignal,
+): Promise<SidecarRuntimeInfo | null> {
+  if (signal?.aborted) throw makeAbortedLaunchError();
   let state: SidecarRuntimeInfo | null;
   try {
     state = readRuntimeState(layout.runtimeStatePath);
@@ -53,7 +97,7 @@ async function probeRuntime(layout: RuntimeLayout): Promise<SidecarRuntimeInfo |
     timeoutMs: 1_500,
   });
   try {
-    const health = await client.health();
+    const health = await client.health(undefined, signal);
     if (
       health.ok &&
       health.ready !== false &&
@@ -66,6 +110,9 @@ async function probeRuntime(layout: RuntimeLayout): Promise<SidecarRuntimeInfo |
     }
     return null;
   } catch (err) {
+    if (err instanceof ContractError && err.reason === 'aborted') {
+      throw err;
+    }
     if (
       err instanceof ContractError &&
       (err.code === ERROR_CODES.SIDECAR_PROTOCOL || err.code === ERROR_CODES.INSTANCE_MISMATCH)
@@ -102,14 +149,16 @@ export class SidecarLauncher {
       });
   }
 
-  /** 单飞互斥：并发调用共享同一个拉起 Promise，避免同进程重复拉起。 */
-  ensureSidecar(): Promise<SidecarRuntimeInfo> {
-    if (this.#inFlight) return this.#inFlight;
-    const task = this.#ensureSidecarInternal().finally(() => {
-      this.#inFlight = null;
-    });
-    this.#inFlight = task;
-    return task;
+  /** 单飞互斥：并发调用共享同一个拉起 Promise；调用方传入 signal 时支持取消自身等待而不破坏其他并发调用。 */
+  ensureSidecar(signal?: AbortSignal): Promise<SidecarRuntimeInfo> {
+    if (signal?.aborted) return Promise.reject(makeAbortedLaunchError());
+    if (!this.#inFlight) {
+      const task = this.#ensureSidecarInternal().finally(() => {
+        this.#inFlight = null;
+      });
+      this.#inFlight = task;
+    }
+    return raceWithAbort(this.#inFlight, signal);
   }
 
   async #ensureSidecarInternal(): Promise<SidecarRuntimeInfo> {

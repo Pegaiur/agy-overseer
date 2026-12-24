@@ -73,7 +73,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     projectPath: Object.freeze({ type: 'string', description: '目标工作区绝对路径或 file:// URI（与 projectId 互斥）。' }),
     cwd: Object.freeze({ type: 'string', description: '目标工作目录绝对路径（与 projectId 互斥）。' }),
     projectId: Object.freeze({ type: 'string', description: '已登记项目短 ID（与 projectPath/cwd 互斥）。' }),
-    ephemeral: Object.freeze({ type: 'boolean', description: '仅 codex-gpt 生效（与 threadId 互斥）；single 默认 true。' }),
+    ephemeral: Object.freeze({ type: 'boolean', description: '仅 codex-gpt 生效（ephemeral: true 与 threadId 互斥，ephemeral: false 可与 threadId 同传）；single 默认 true。' }),
     threadId: Object.freeze({ type: 'string', description: 'Codex 续聊线程 ID（与 ephemeral=true 互斥）。' }),
     memoryScope: Object.freeze({ type: ['string', 'null'] }),
     hermesHome: Object.freeze({ type: 'string' }),

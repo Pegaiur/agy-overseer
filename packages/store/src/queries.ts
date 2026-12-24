@@ -43,6 +43,7 @@ import {
   inferLegacyWaitingStage,
   resolveRunBindingAndEphemeralOnRead,
 } from './queries-legacy-helpers.ts';
+import { resolveCurrentSolicitFlags } from './writes-resume-context.ts';
 import type {
   CaseDetailReadOptions,
   CaseDetailView,
@@ -223,10 +224,13 @@ export function resolveCaseExitEnvelope(
       };
     }
 
+    const solicitFlags = resolveCurrentSolicitFlags(db, caseId, currentQ, effectiveFact);
     const isBlindConsultAsk =
       effectiveFact.reason === 'ask_human' &&
+      effectiveFact.class !== 'interrupted' &&
+      effectiveFact.class !== 'fault' &&
       template === 'consult' &&
-      config['independentReview'] === true;
+      (solicitFlags.currentSolicitBlind ?? config['independentReview'] === true);
     const env = buildProtocolExitEnvelope({
       fact: effectiveFact,
       segment,

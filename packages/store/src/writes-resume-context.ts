@@ -327,7 +327,92 @@ export function loadLastFailedReviewMembers(
   return list.length > 0 ? list : undefined;
 }
 
-/** 装配 Salon 恢复上下文（公开轮次、上席、未完成席/待返航席/回滚席、动作错误重试与当前未公开盲轮阻断）。 */
+/**
+ * 按当前实际征询帖解析盲审与公开标记（禁止仅用静态 config.independentReview 猜测，支持开放/盲审动态切换）。
+ */
+export function resolveCurrentSolicitFlags(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  currentQ: number,
+  exitFact: ProtocolExitFact | null,
+): {
+  readonly solicitPostId?: number;
+  readonly currentSolicitBlind?: boolean;
+  readonly currentSolicitPublished?: boolean;
+} {
+  let solicitPostId = exitFact?.anchor.solicitPostId;
+  if (!solicitPostId && exitFact?.anchor.broadcastPostId) {
+    const bc = db
+      .prepare(
+        `SELECT ref_post_id FROM posts WHERE id = ? AND case_id = ? AND kind = 'gather'
+           AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'`,
+      )
+      .get(exitFact.anchor.broadcastPostId, caseId) as { ref_post_id: number | null } | undefined;
+    if (bc?.ref_post_id && bc.ref_post_id >= 1) solicitPostId = bc.ref_post_id;
+  }
+  // 无显式 solicitPostId/broadcastPostId 时先核验触发本轮的 sourceRunId：若其触发帖为非盲续谈（如 resume_turn note），绝不回退旧盲审 currentQ
+  if (!solicitPostId && exitFact?.anchor.sourceRunId) {
+    const srcRun = db
+      .prepare(`SELECT trigger_post_id, input_json FROM runs WHERE id = ? AND case_id = ?`)
+      .get(exitFact.anchor.sourceRunId, caseId) as
+      | { trigger_post_id: number | null; input_json: string }
+      | undefined;
+    if (srcRun) {
+      const srcInput = parseJsonObject(srcRun.input_json);
+      if (srcRun.trigger_post_id) {
+        const trig = db
+          .prepare(`SELECT id, kind, payload_json FROM posts WHERE id = ? AND case_id = ?`)
+          .get(srcRun.trigger_post_id, caseId) as
+          | { id: number; kind: string; payload_json: string }
+          | undefined;
+        if (trig) {
+          const tp = parseJsonObject(trig.payload_json);
+          if (
+            (trig.kind === 'question' || trig.kind === 'solicit') &&
+            tp['kind'] !== 'ask' &&
+            tp['kind'] !== 'handover' &&
+            tp['kind'] !== 'ask_return'
+          ) {
+            solicitPostId = trig.id;
+          } else if (trig.kind === 'note' || tp['kind'] === 'resume_turn') {
+            return { currentSolicitBlind: false, currentSolicitPublished: true };
+          }
+        }
+      } else if (srcInput['resumeKind'] === 'continue' || srcInput['resumeKind'] === 'answer_human') {
+        return { currentSolicitBlind: false, currentSolicitPublished: true };
+      }
+    }
+  }
+  if (!solicitPostId && currentQ > 0) solicitPostId = currentQ;
+  if (!solicitPostId) return {};
+
+  const solRow = db
+    .prepare(`SELECT id, kind, payload_json FROM posts WHERE id = ? AND case_id = ?`)
+    .get(solicitPostId, caseId) as { id: number; kind: string; payload_json: string } | undefined;
+  if (!solRow || (solRow.kind !== 'question' && solRow.kind !== 'solicit')) return {};
+  const sp = parseJsonObject(solRow.payload_json);
+  const subKind = sp['kind'];
+  if (subKind === 'ask' || subKind === 'handover' || subKind === 'ask_return') return {};
+
+  const isBlind = sp['independentReview'] === true;
+  const hasBroadcast = Boolean(
+    db
+      .prepare(
+        `SELECT id FROM posts
+         WHERE case_id = ? AND kind IN ('gather', 'broadcast') AND ref_post_id = ?
+           AND COALESCE(json_extract(payload_json, '$.kind'), 'gather') != 'ask_gather'
+         LIMIT 1`,
+      )
+      .get(caseId, solRow.id),
+  );
+  return {
+    solicitPostId: solRow.id,
+    currentSolicitBlind: isBlind,
+    currentSolicitPublished: hasBroadcast,
+  };
+}
+
+/** 装配 Salon 恢复上下文（公开轮次、最大公开轮次、席位游标、未完成席/待返航席/回滚席、盲写后新轮与未公开盲轮阻断）。 */
 export function buildSalonResumeHint(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -341,8 +426,12 @@ export function buildSalonResumeHint(
   if (plan.template !== 'salon') return null;
 
   let currentRound = plan.startMode === 'blind_parallel' ? 2 : 1;
+  let maxSalonTurnRound: number | undefined;
   let lastMemberId: string | undefined;
+  let lastSeatIndex: number | undefined;
   let incompleteMemberId: string | undefined;
+  let latestSalonTurnRunId: string | undefined;
+  let latestSalonTurnTriggerPostId = 0;
   let sawPublicTurn = false;
 
   for (const r of allRuns) {
@@ -353,23 +442,68 @@ export function buildSalonResumeHint(
     sawPublicTurn = true;
     const round = typeof tc['round'] === 'number' && tc['round'] >= 1 ? tc['round'] : currentRound;
     if (round >= currentRound) currentRound = round;
+    if (maxSalonTurnRound === undefined || round > maxSalonTurnRound) {
+      maxSalonTurnRound = round;
+    }
     lastMemberId = r.member_id;
+    latestSalonTurnRunId = r.id;
+    if (typeof r.trigger_post_id === 'number' && r.trigger_post_id > latestSalonTurnTriggerPostId) {
+      latestSalonTurnTriggerPostId = r.trigger_post_id;
+    }
+    const explicitSeat = tc['seatIndex'];
+    if (
+      typeof explicitSeat === 'number' &&
+      Number.isSafeInteger(explicitSeat) &&
+      explicitSeat >= 0 &&
+      explicitSeat < plan.participants.length
+    ) {
+      lastSeatIndex = explicitSeat;
+    } else {
+      const partIdx = plan.participants.indexOf(r.member_id);
+      if (partIdx >= 0) {
+        lastSeatIndex = partIdx;
+      }
+    }
     incompleteMemberId = r.status === 'completed' ? undefined : r.member_id;
   }
 
-  // 1. 存在兼容本公开轮的待返航 hold -> 优先恢复该待返航席
+  // 检测已公开的 salon_blind 广播是否尚未被后续 salon_turn 消费（用于圆桌中段盲写齐卷后切入新公开轮次）
+  let pendingBlindBroadcastPostId: number | null = null;
+  const gatherRows = db
+    .prepare(
+      `SELECT g.id AS gather_id, g.ref_post_id, q.payload_json AS q_payload
+       FROM posts g
+       JOIN posts q ON q.id = g.ref_post_id AND q.case_id = g.case_id
+       WHERE g.case_id = ? AND g.kind = 'gather'
+         AND COALESCE(json_extract(g.payload_json, '$.kind'), 'gather') != 'ask_gather'
+       ORDER BY g.id DESC LIMIT 5`,
+    )
+    .all(caseId) as Array<{ gather_id: number; ref_post_id: number; q_payload: string }>;
+  for (const g of gatherRows) {
+    const qp = parseJsonObject(g.q_payload);
+    if (qp['independentReview'] === true || qp['stage'] === 'salon_blind') {
+      if (!sawPublicTurn || g.gather_id > latestSalonTurnTriggerPostId) {
+        pendingBlindBroadcastPostId = g.gather_id;
+      }
+      break;
+    }
+  }
+
+  // 1. 存在兼容本公开轮且未被后续公开席推进覆盖的待返航 hold -> 优先恢复该待返航席
   if (
     !incompleteMemberId &&
+    pendingBlindBroadcastPostId === null &&
     pendingReturnHold &&
     pendingReturnHold.stage === 'salon_turn' &&
-    (pendingReturnHold.round === undefined || pendingReturnHold.round === currentRound)
+    (pendingReturnHold.round === undefined || pendingReturnHold.round === currentRound) &&
+    (!sawPublicTurn || pendingReturnHold.askPostId >= latestSalonTurnTriggerPostId || pendingReturnHold.askerMemberId === lastMemberId)
   ) {
     incompleteMemberId = pendingReturnHold.askerMemberId;
   }
 
   // 2. 仅直连失败/回滚（peer_ask_incomplete、return_hold_insufficient 或 savepoint_rollback 的 ask_peer/handover）回溯原提问席；
-  // 若已完成席在预留下一席（reserveKind === 'turn'）时回滚，绝不重跑已完成席，正常推进下一席并检查 maxRounds
-  if (!incompleteMemberId && sawPublicTurn && exitFact) {
+  // 严防旧段/过期 ask_peer 迟答或退款回滚已推进的新公开席位
+  if (!incompleteMemberId && pendingBlindBroadcastPostId === null && sawPublicTurn && exitFact) {
     const srcRun = exitFact.anchor.sourceRunId
       ? allRuns.find((r) => r.id === exitFact.anchor.sourceRunId)
       : undefined;
@@ -408,22 +542,36 @@ export function buildSalonResumeHint(
     ) {
       if (failedAskReplyRun?.trigger_post_id) {
         const askRow = db
-          .prepare(`SELECT from_member FROM posts WHERE id = ? AND case_id = ?`)
-          .get(failedAskReplyRun.trigger_post_id, caseId) as { from_member: string | null } | undefined;
-        if (askRow?.from_member && plan.participants.includes(askRow.from_member)) {
+          .prepare(`SELECT id, from_member, source_run_id FROM posts WHERE id = ? AND case_id = ?`)
+          .get(failedAskReplyRun.trigger_post_id, caseId) as
+          | { id: number; from_member: string | null; source_run_id: string | null }
+          | undefined;
+        const belongsToCurrentSeat =
+          askRow != null &&
+          (askRow.source_run_id === latestSalonTurnRunId ||
+            askRow.id >= latestSalonTurnTriggerPostId ||
+            askRow.from_member === lastMemberId);
+        if (belongsToCurrentSeat && askRow.from_member && plan.participants.includes(askRow.from_member)) {
           incompleteMemberId = askRow.from_member;
         }
       } else if (srcRun && srcTc?.['stage'] === 'salon_turn' && plan.participants.includes(srcRun.member_id)) {
-        incompleteMemberId = srcRun.member_id;
+        if (!latestSalonTurnRunId || srcRun.id === latestSalonTurnRunId) {
+          incompleteMemberId = srcRun.member_id;
+        }
       } else if (exitFact.reason === 'peer_ask_incomplete') {
         const latestAsk = db
           .prepare(
-            `SELECT from_member FROM posts
+            `SELECT id, from_member, source_run_id FROM posts
              WHERE case_id = ? AND kind = 'question' AND json_extract(payload_json, '$.kind') = 'ask'
              ORDER BY id DESC LIMIT 1`,
           )
-          .get(caseId) as { from_member: string | null } | undefined;
-        if (latestAsk?.from_member && plan.participants.includes(latestAsk.from_member)) {
+          .get(caseId) as { id: number; from_member: string | null; source_run_id: string | null } | undefined;
+        const belongsToCurrentSeat =
+          latestAsk != null &&
+          (latestAsk.source_run_id === latestSalonTurnRunId ||
+            latestAsk.id >= latestSalonTurnTriggerPostId ||
+            latestAsk.from_member === lastMemberId);
+        if (belongsToCurrentSeat && latestAsk.from_member && plan.participants.includes(latestAsk.from_member)) {
           incompleteMemberId = latestAsk.from_member;
         }
       }
@@ -432,18 +580,21 @@ export function buildSalonResumeHint(
 
   const isActionErrorRetry =
     sawPublicTurn &&
+    pendingBlindBroadcastPostId === null &&
     (exitFact?.reason === 'invalid_action' || exitFact?.reason === 'action_parse_incomplete');
 
-  // 区分当前盲轮 currentQ 与历史失败遗卷：若当前盲轮 Q 尚未广播（含 failed_incomplete），绝不允许直接切入公开第 2 轮！
-  const currentBlindUnpublished =
-    plan.startMode === 'blind_parallel' && currentQ > 0 && vis.unpublishedSolicitIds.has(currentQ);
+  // 区分当前盲轮 currentQ 与历史失败遗卷：无论初始 blind_parallel 还是中段 salon_blind，当前盲轮 Q 未广播（含 failed_incomplete）时绝不直接切入公开轮
+  const currentBlindUnpublished = currentQ > 0 && vis.unpublishedSolicitIds.has(currentQ);
 
   return {
     currentRound,
+    ...(maxSalonTurnRound !== undefined ? { maxSalonTurnRound } : {}),
     ...(lastMemberId ? { lastMemberId } : {}),
+    ...(lastSeatIndex !== undefined ? { lastSeatIndex } : {}),
     ...(incompleteMemberId ? { incompleteMemberId } : {}),
     isActionErrorRetry,
     blindPendingUnpublished: vis.blockingBlind.blocked || currentBlindUnpublished,
+    ...(pendingBlindBroadcastPostId !== null ? { pendingBlindBroadcastPostId } : {}),
   };
 }
 

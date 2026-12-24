@@ -8,6 +8,7 @@ import type {
 import { renderSafeMarkdown } from './markdown.ts';
 import {
   BLIND_MASK_NOTICE,
+  collectRunWarnings,
   createEl,
   formatBytes,
   formatClockOrDate,
@@ -412,15 +413,83 @@ export function renderRunDetailPanel(
     panel.appendChild(seSection);
   }
 
-  // 证据统计
-  if (run.beforeCount > 0 || run.afterCount > 0) {
+  // 运行告警（盲审防泄之后才渲染）
+  const warnings = collectRunWarnings(run);
+  if (warnings.length > 0) {
+    const warnSection = createEl(doc, 'section', {
+      class: 'ov-detail-section',
+      'data-section': 'warnings',
+    });
+    warnSection.appendChild(createEl(doc, 'h4', undefined, `告警（${warnings.length}）`));
+    const warnList = createEl(doc, 'ul', { class: 'ov-detail-list' });
+    for (const w of warnings) {
+      warnList.appendChild(createEl(doc, 'li', { class: 'ov-badge ov-badge--warn' }, w));
+    }
+    warnSection.appendChild(warnList);
+    panel.appendChild(warnSection);
+  }
+
+  // 工具调用记录（盲审防泄之后才渲染）
+  const rawToolEvents = Array.isArray(run.result?.['toolEvents'])
+    ? (run.result!['toolEvents'] as readonly unknown[])
+    : [];
+  if (rawToolEvents.length > 0) {
+    const toolSection = createEl(doc, 'section', {
+      class: 'ov-detail-section',
+      'data-section': 'tool-events',
+    });
+    toolSection.appendChild(createEl(doc, 'h4', undefined, `工具调用记录（${rawToolEvents.length}）`));
+    const toolList = createEl(doc, 'ul', { class: 'ov-detail-list' });
+    for (const rawEv of rawToolEvents) {
+      if (!rawEv || typeof rawEv !== 'object') continue;
+      const ev = rawEv as Record<string, unknown>;
+      const title =
+        typeof ev['title'] === 'string' && ev['title'].trim().length > 0
+          ? ev['title'].trim()
+          : typeof ev['toolName'] === 'string' && ev['toolName'].trim().length > 0
+            ? ev['toolName'].trim()
+            : typeof ev['kind'] === 'string'
+              ? ev['kind']
+              : 'tool';
+      const status = typeof ev['status'] === 'string' && ev['status'].length > 0 ? ` [${ev['status']}]` : '';
+      toolList.appendChild(createEl(doc, 'li', undefined, `${title}${status}`));
+    }
+    toolSection.appendChild(toolList);
+    panel.appendChild(toolSection);
+  }
+
+  // 证据统计与结构化证据条目（盲审防泄之后才渲染）
+  const rawEvidenceItems = Array.isArray(run.result?.['evidence'])
+    ? (run.result!['evidence'] as readonly unknown[])
+    : [];
+  if (run.beforeCount > 0 || run.afterCount > 0 || rawEvidenceItems.length > 0) {
     const evSection = createEl(doc, 'section', {
       class: 'ov-detail-section',
       'data-section': 'evidence',
     });
-    evSection.appendChild(
-      createEl(doc, 'h4', undefined, `图像/视觉证据（前 ${run.beforeCount} / 后 ${run.afterCount}）`),
-    );
+    const heading =
+      run.beforeCount > 0 || run.afterCount > 0
+        ? `图像/视觉证据（前 ${run.beforeCount} / 后 ${run.afterCount}${rawEvidenceItems.length > 0 ? ` · 条目 ${rawEvidenceItems.length}` : ''}）`
+        : `证据条目（${rawEvidenceItems.length}）`;
+    evSection.appendChild(createEl(doc, 'h4', undefined, heading));
+    if (rawEvidenceItems.length > 0) {
+      const evList = createEl(doc, 'ul', { class: 'ov-detail-list' });
+      for (const rawItem of rawEvidenceItems) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const kind = typeof item['kind'] === 'string' ? item['kind'] : 'evidence';
+        const label =
+          typeof item['uri'] === 'string'
+            ? item['uri']
+            : typeof item['label'] === 'string'
+              ? item['label']
+              : typeof item['path'] === 'string'
+                ? item['path']
+                : '';
+        evList.appendChild(createEl(doc, 'li', undefined, label ? `${kind}: ${label}` : kind));
+      }
+      evSection.appendChild(evList);
+    }
     panel.appendChild(evSection);
   }
 

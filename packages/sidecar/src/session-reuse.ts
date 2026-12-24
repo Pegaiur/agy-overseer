@@ -2,29 +2,14 @@
 
 import fs from 'node:fs';
 import {
-  CODEX_ADAPTER_ID,
-  ContractError,
-  ERROR_CODES,
-  isActiveRunStatus,
-  isEphemeralRun,
-  resolveCodexEphemeralPolicy,
-  type CaseTemplate,
-  type CompiledCasePlan,
-  type ProtocolTurnContext,
-  type RunAccess,
+  CODEX_ADAPTER_ID, ContractError, ERROR_CODES, isActiveRunStatus, isEphemeralRun,
+  resolveCodexEphemeralPolicy, type CaseTemplate, type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
 } from '@ovsr/protocol';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
 import {
-  computePersistentGeminiDir,
-  computePersistentSessionKey,
-} from '@ovsr/drivers';
-import {
-  CODEX_THREAD_KEY_PREFIX,
-  normalizeSessionResourceKey,
-  type CaseDetailView,
-  type PostView,
-  type RunDetailView,
-  type StoreHandle,
+  CODEX_THREAD_KEY_PREFIX, normalizeSessionResourceKey,
+  type CaseDetailView, type PostView, type RunDetailView, type StoreHandle,
 } from '@ovsr/store';
 
 export interface SessionFingerprint {
@@ -353,16 +338,37 @@ export function planMemberSessionReuse(
   );
   const caseThreadId = nonEmpty(caseConfig['threadId']);
 
-  // 1. Codex ephemeral 三态策略判定
+  // 1. Codex ephemeral 三态策略判定（ask_return / handover 等派生帖若未显式写 independentReview，按 originSolicitPostId / turnContext.solicitPostId 回溯原征询帖）
+  const runTcObj =
+    input.runInput['turnContext'] && typeof input.runInput['turnContext'] === 'object'
+      ? (input.runInput['turnContext'] as Record<string, unknown>)
+      : undefined;
+  const originSolicitRef =
+    stage === 'consult'
+      ? (typeof input.triggerPost?.payload['originSolicitPostId'] === 'number'
+          ? (input.triggerPost.payload['originSolicitPostId'] as number)
+          : typeof input.runInput['originSolicitPostId'] === 'number'
+            ? (input.runInput['originSolicitPostId'] as number)
+            : typeof runTcObj?.['solicitPostId'] === 'number'
+              ? (runTcObj['solicitPostId'] as number)
+              : undefined)
+      : undefined;
+  const originSolicitPost =
+    typeof input.triggerPost?.payload['independentReview'] === 'boolean' || !originSolicitRef
+      ? undefined
+      : input.caseDetail.posts.find((p) => p.id === originSolicitRef);
+  const triggerIndependentReview =
+    typeof input.triggerPost?.payload['independentReview'] === 'boolean'
+      ? (input.triggerPost.payload['independentReview'] as boolean)
+      : typeof originSolicitPost?.payload['independentReview'] === 'boolean'
+        ? (originSolicitPost.payload['independentReview'] as boolean)
+        : undefined;
   const codexPolicy = resolveCodexEphemeralPolicy({
     adapter,
     template,
     stage,
     via,
-    independentReview:
-      typeof input.triggerPost?.payload['independentReview'] === 'boolean'
-        ? (input.triggerPost.payload['independentReview'] as boolean)
-        : undefined,
+    independentReview: triggerIndependentReview,
     explicitReviewRetry: input.runInput['explicitReviewRetry'] === true,
     triggerPost: input.triggerPost
       ? {
@@ -421,8 +427,11 @@ export function planMemberSessionReuse(
       stage === 'review' ||
       input.runInput['inlinePeerAsk'] === true ||
       (stage === 'consult' &&
-        (input.triggerPost?.payload['independentReview'] === true ||
-          caseConfig['independentReview'] === true)) ||
+        input.runInput['resumeKind'] !== 'continue' &&
+        input.runInput['resumeKind'] !== 'answer_human' &&
+        (typeof triggerIndependentReview === 'boolean'
+          ? triggerIndependentReview
+          : caseConfig['independentReview'] === true)) ||
       (stage === 'salon_blind' &&
         (input.runInput['explicitReviewRetry'] === true ||
           input.triggerPost?.payload['explicitReviewRetry'] === true)));

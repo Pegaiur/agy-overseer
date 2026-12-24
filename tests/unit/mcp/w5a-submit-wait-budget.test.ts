@@ -590,8 +590,8 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
   );
 
   // 3. RootsManager 在途跨代 list_changed 最多重拉一次并返回新根
-  const dirOld = path.resolve('W:/dev/repos');
-  const dirNew = path.resolve('W:/dev/repos/agy-overseer-next');
+  const dirOld = path.resolve('C:/work');
+  const dirNew = path.resolve('C:/work/sample-repo');
   let rootCalls = 0;
   let releaseFirst!: () => void;
   const firstGate = new Promise<void>((r) => {

@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, verify, and publish Windows release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js (>=22.18.0)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Verify Node.js >= 22.18.0
+        run: |
+          node -e "const [maj,min]=process.versions.node.split('.').map(Number); if (maj < 22 || (maj === 22 && min < 18)) { console.error('Requires Node >= 22.18.0, got ' + process.version); process.exit(1); } console.log('Node ' + process.version);"
+
+      # scripts/version.ts 顶层静态导入 @ovsr/protocol，必须先安装 workspace 依赖再校验 Tag
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate release tag matches package.json version
+        id: meta
+        run: |
+          @'
+          import fs from 'node:fs';
+          import { isValidSemver } from './scripts/version.ts';
+
+          const tag = process.env.GITHUB_REF_NAME ?? '';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const version = pkg?.version;
+          if (typeof version !== 'string' || !isValidSemver(version)) {
+            throw new Error(`Invalid package.json version: ${String(version)}`);
+          }
+          const expectedTag = `v${version}`;
+          if (tag !== expectedTag) {
+            throw new Error(`Tag mismatch: expected ${expectedTag}, got ${tag}`);
+          }
+          const archiveName = `agy-overseer-v${version}-win-local.zip`;
+          const sumsName = `${archiveName}.sha256`;
+          const prerelease = version.includes('-') ? 'true' : 'false';
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            [
+              `version=${version}`,
+              `tag=${expectedTag}`,
+              `archive_path=dist/release/${archiveName}`,
+              `sums_path=dist/release/${sumsName}`,
+              `prerelease=${prerelease}`,
+              '',
+            ].join('\n'),
+            'utf8',
+          );
+          console.log(`Validated release tag ${expectedTag} -> ${archiveName}`);
+          '@ | node --input-type=module
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: TypeScript typecheck
+        run: pnpm run typecheck
+
+      - name: Check version sync
+        run: pnpm run version:check
+
+      - name: Run full offline test suite
+        run: pnpm run test:all
+
+      - name: Build static bundle
+        run: pnpm run build
+
+      - name: Assemble and verify release archive
+        run: pnpm run release
+
+      - name: Ensure tracked files are clean
+        run: git diff --exit-code
+
+      # 仅上传本次版本对应的 .zip 与 .sha256 精确文件，严禁通配 dist/release/
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE_PATH: ${{ steps.meta.outputs.archive_path }}
+          SUMS_PATH: ${{ steps.meta.outputs.sums_path }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if (-not (Test-Path -LiteralPath $env:ARCHIVE_PATH -PathType Leaf)) {
+            throw "Missing release archive: $env:ARCHIVE_PATH"
+          }
+          if (-not (Test-Path -LiteralPath $env:SUMS_PATH -PathType Leaf)) {
+            throw "Missing checksum file: $env:SUMS_PATH"
+          }
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG --json tagName 1>$null 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($releaseExists) {
+            gh release upload $env:RELEASE_TAG $env:ARCHIVE_PATH $env:SUMS_PATH --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @('release', 'create', $env:RELEASE_TAG, $env:ARCHIVE_PATH, $env:SUMS_PATH, '--verify-tag', '--title', $env:RELEASE_TAG, '--generate-notes')
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

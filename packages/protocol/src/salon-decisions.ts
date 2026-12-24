@@ -61,6 +61,7 @@ export function decideSalonTurn(input: {
   readonly stage: 'salon_blind' | 'salon_turn';
   readonly currentRound: number;
   readonly currentMemberId?: string;
+  readonly lastSeatIndex?: number;
   readonly parsedAction?: OvsrActionParseResult;
   readonly historyInRound?: readonly SalonRoundReplyRecord[];
   readonly lastPublicRound?: number;
@@ -163,7 +164,17 @@ export function decideSalonTurn(input: {
     }
   }
 
-  const curIdx = participants.indexOf(memberId);
+  const directIdx = participants.indexOf(memberId);
+  // 顾问席发言时保留上一次参与席的 seatIndex 游标，严禁把轮转重置回 participants[0]
+  const curIdx =
+    directIdx >= 0
+      ? directIdx
+      : typeof input.lastSeatIndex === 'number' &&
+          Number.isSafeInteger(input.lastSeatIndex) &&
+          input.lastSeatIndex >= 0 &&
+          input.lastSeatIndex < participants.length
+        ? input.lastSeatIndex
+        : -1;
   const nextIdx = curIdx >= 0 ? (curIdx + 1) % participants.length : 0;
   const wrappedRound = curIdx >= 0 && nextIdx === 0;
   const nextRound = wrappedRound ? currentRound + 1 : currentRound;

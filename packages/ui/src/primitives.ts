@@ -722,6 +722,27 @@ export function isEphemeralBoardRun(run: BoardRunProjection | BoardEmbeddedCaseR
   return isEphemeralRun(run);
 }
 
+/** 收集单次 Run 的可读警告列表（合并 result.warnings 与 execution.warnings 并去重）。 */
+export function collectRunWarnings(
+  run: Pick<BoardRunProjection, 'result' | 'execution'>,
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushList = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (trimmed.length === 0 || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  };
+  pushList(run.result?.['warnings']);
+  pushList(run.execution?.['warnings']);
+  return out;
+}
+
 export function makeUiRequestId(prefix = 'ui'): string {
   const rand =
     typeof globalThis.crypto?.randomUUID === 'function'

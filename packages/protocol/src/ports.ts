@@ -490,10 +490,15 @@ export interface DriverPort {
   dispose?(): Promise<void> | void;
 }
 
+export interface DriverProbeOptionsPort {
+  readonly bypassCache?: boolean;
+  readonly timeoutMs?: number;
+}
+
 export interface DriverRegistryPort {
   getAdapter(id: string): DriverPort;
   hasAdapter(id: string): boolean;
-  probe?(id: string): Promise<DriverProbeResult>;
+  probe?(id: string, options?: DriverProbeOptionsPort): Promise<DriverProbeResult>;
   probeAll?(): Promise<Readonly<Record<string, DriverProbeResult>>>;
   resolveEffectiveCapabilities?(
     id: string,

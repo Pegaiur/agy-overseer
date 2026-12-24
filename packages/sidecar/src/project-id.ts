@@ -2,8 +2,9 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { StorePort } from '@ovsr/protocol';
+import type { StorePort, WorkspaceSnapshotPort } from '@ovsr/protocol';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
+import type { StoreHandle } from '@ovsr/store';
 
 export function deriveProjectId(repoKey: string): string {
   const hash = crypto.createHash('sha256').update(repoKey).digest('hex').slice(0, 12);
@@ -133,4 +134,92 @@ export function collectRepoProjectIdAliases(params: {
     }
   }
   return aliases;
+}
+
+/**
+ * 为 reuse 场景解析工作区的来源检出根（优先持久化 lifecycle.sourceCheckoutRoot；
+ * 若旧版 v4.4.x worktree 缺失该字段，仅从可确定归属的 ownerCaseId / 历史 direct 工作区 / 关联项目根恢复，严禁放松跨仓拦截）。
+ */
+export function resolveReuseWorkspaceSourceRoot(params: {
+  readonly store: StorePort;
+  readonly workspace: WorkspaceSnapshotPort;
+}): string {
+  const { store, workspace: ws } = params;
+  const persisted =
+    typeof ws.lifecycle['sourceCheckoutRoot'] === 'string'
+      ? ws.lifecycle['sourceCheckoutRoot'].trim()
+      : '';
+  if (persisted.length > 0) return persisted;
+  if (ws.kind !== 'worktree') return ws.checkoutRoot;
+
+  const wtFold = foldPathKey(ws.checkoutRoot);
+  const fullStore = store as Partial<StoreHandle>;
+  if (ws.ownerCaseId) {
+    let ownerRoot = '';
+    if (typeof fullStore.queryCaseDetail === 'function') {
+      const detail = fullStore.queryCaseDetail(ws.ownerCaseId, { viewer: 'internal_gather', limit: 1 });
+      const wsCfg = detail?.config['workspace'];
+      if (wsCfg && typeof wsCfg === 'object' && !Array.isArray(wsCfg)) {
+        const cfgRoot = (wsCfg as Record<string, unknown>)['checkoutRoot'];
+        if (typeof cfgRoot === 'string' && cfgRoot.trim().length > 0) {
+          ownerRoot = cfgRoot.trim();
+        }
+      }
+      if (!ownerRoot && detail?.projectRoot) {
+        ownerRoot = detail.projectRoot.trim();
+      }
+    }
+    if (!ownerRoot) {
+      ownerRoot = store.queryCaseStatus(ws.ownerCaseId)?.projectRoot?.trim() ?? '';
+    }
+    if (ownerRoot.length > 0 && foldPathKey(ownerRoot) !== wtFold) {
+      return ownerRoot;
+    }
+  }
+
+  const targetRepoNorm = normalizeRepoIdentity(ws.repoKey);
+  if (typeof fullStore.listBoardWorkspaces === 'function') {
+    const directMatches = new Map<string, string>();
+    for (const candidate of fullStore.listBoardWorkspaces()) {
+      if (candidate.kind !== 'direct') continue;
+      if (normalizeRepoIdentity(candidate.repoKey) !== targetRepoNorm) continue;
+      const root = candidate.checkoutRoot.trim();
+      if (!root) continue;
+      const folded = foldPathKey(root);
+      if (folded !== wtFold && !directMatches.has(folded)) {
+        directMatches.set(folded, root);
+      }
+    }
+    if (directMatches.size === 1) {
+      return [...directMatches.values()][0]!;
+    }
+  }
+
+  const repoPathMatch = /^(?:git-common|git):(.+)$/i.exec(ws.repoKey.trim());
+  if (repoPathMatch) {
+    const normCommon = normalizeWinPath(repoPathMatch[1]!);
+    if (/\/\.git$/i.test(normCommon)) {
+      const derivedRepoRoot = normCommon.replace(/\/\.git$/i, '');
+      const candidateRootFold = foldPathKey(derivedRepoRoot);
+      if (candidateRootFold !== wtFold) {
+        let hasSubdirMatch = false;
+        for (const proj of store.listProjects()) {
+          const root = typeof proj.projectRoot === 'string' ? proj.projectRoot.trim() : '';
+          if (!root) continue;
+          const projFold = foldPathKey(root);
+          if (projFold === candidateRootFold) {
+            return root;
+          }
+          if (projFold.startsWith(`${candidateRootFold}/`)) {
+            hasSubdirMatch = true;
+          }
+        }
+        if (hasSubdirMatch) {
+          return derivedRepoRoot;
+        }
+      }
+    }
+  }
+
+  return ws.checkoutRoot;
 }

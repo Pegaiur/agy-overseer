@@ -1,6 +1,6 @@
 // packages/store/src/session-keys.ts — 资源互斥键规范化（codex-thread:<id> 等价）、双键/待绑定线程核验与跨案线程保护
 
-import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { ContractError, ERROR_CODES, isEphemeralRun } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 
@@ -140,14 +140,14 @@ export function checkSessionAndMemoryConflicts(
       seenMemoryKeys.add(memoryKey);
     }
 
-    // 2. 活跃或未释放 Run（released_at IS NULL）
+    // 2. 活跃或未释放 Run（released_at IS NULL；临时 ephemeral 轮按隔离语义不抢占持久线程归属）
     if (normSessionKey) {
       const bareFromKey = extractCodexThreadIdFromKey(normSessionKey, item.adapter);
-      const activeRows = (
+      const rawActiveRows = (
         bareFromKey
           ? db
               .prepare(
-                `SELECT id FROM runs
+                `SELECT id, adapter, session_key, input_json, binding_json FROM runs
                  WHERE released_at IS NULL
                    AND (
                      session_key = ?
@@ -164,13 +164,29 @@ export function checkSessionAndMemoryConflicts(
               )
           : db
               .prepare(
-                `SELECT id FROM runs
+                `SELECT id, adapter, session_key, input_json, binding_json FROM runs
                  WHERE released_at IS NULL
                    AND session_key = ?
                    ${excludeRunId ? 'AND id != ?' : ''}`,
               )
               .all(...(excludeRunId ? [normSessionKey, excludeRunId] : [normSessionKey]))
-      ) as Array<{ id: string }>;
+      ) as Array<{
+        id: string;
+        adapter: string;
+        session_key: string | null;
+        input_json: string;
+        binding_json: string;
+      }>;
+      const activeRows = bareFromKey
+        ? rawActiveRows.filter((r) => {
+            if (r.session_key === normSessionKey || r.session_key === bareFromKey) return true;
+            return !isEphemeralRun({
+              adapter: r.adapter,
+              input: parseJsonObject(r.input_json),
+              binding: parseJsonObject(r.binding_json),
+            });
+          })
+        : rawActiveRows;
       if (activeRows.length > 0) {
         throwSessionBusy(`session_key 已被未释放运行占用：${normSessionKey}`, {
           sessionKey: normSessionKey,
@@ -181,9 +197,9 @@ export function checkSessionAndMemoryConflicts(
 
     for (const tid of threadIds) {
       const canonicalTidKey = `${CODEX_THREAD_KEY_PREFIX}${tid}`;
-      const activeTidRows = db
+      const rawTidRows = db
         .prepare(
-          `SELECT id FROM runs
+          `SELECT id, adapter, session_key, input_json, binding_json FROM runs
            WHERE released_at IS NULL
              AND (
                session_key = ?
@@ -197,7 +213,21 @@ export function checkSessionAndMemoryConflicts(
           ...(excludeRunId
             ? [canonicalTidKey, tid, tid, tid, excludeRunId]
             : [canonicalTidKey, tid, tid, tid]),
-        ) as Array<{ id: string }>;
+        ) as Array<{
+        id: string;
+        adapter: string;
+        session_key: string | null;
+        input_json: string;
+        binding_json: string;
+      }>;
+      const activeTidRows = rawTidRows.filter((r) => {
+        if (r.session_key === canonicalTidKey || r.session_key === tid) return true;
+        return !isEphemeralRun({
+          adapter: r.adapter,
+          input: parseJsonObject(r.input_json),
+          binding: parseJsonObject(r.binding_json),
+        });
+      });
       if (activeTidRows.length > 0) {
         throwSessionBusy(`Codex 线程已被未释放运行占用：${tid}`, {
           sessionKey: canonicalTidKey,

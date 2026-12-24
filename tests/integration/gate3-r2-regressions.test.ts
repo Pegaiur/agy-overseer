@@ -240,7 +240,7 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
   const { repoDir, store, startedList, enqueueForMember, service, cleanup } =
     await setupEnv('ovsr-r2-nonrl-rev-');
   try {
-    // 1. consult(maxReworks=1) 齐卷后 resume(next='review') 返回 changes_requested -> 平稳落 waiting/review_completed
+    // 1. consult 齐卷后显式 resume(next='review') -> 派发隔离盲咨 stage='consult'，普通答卷正常落 waiting/consult_gathered
     enqueueForMember('c1', { autoSettle: true, outcome: { status: 'completed', summary: 'c1', reportText: 'c1', endTurnReceived: true } });
     const cc = (await service.handleCall({
       op: 'case',
@@ -261,8 +261,8 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
       autoSettle: true,
       outcome: {
         status: 'completed',
-        summary: 'rev changes',
-        reportText: 'changes\n```ovsr-action\n{"action":"complete","outcome":"changes_requested"}\n```',
+        summary: 'blind consult reply',
+        reportText: '独立会诊意见\n```ovsr-action\n{"action":"complete"}\n```',
         endTurnReceived: true,
       },
     });
@@ -277,10 +277,10 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
       },
     })) as { runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(cc.caseId)?.state === 'waiting');
-    assert.equal(store.queryCaseStatus(cc.caseId)?.exit?.reason, 'review_changes_requested');
+    assert.equal(store.queryCaseStatus(cc.caseId)?.exit?.reason, 'consult_gathered');
     const revCap = startedList.find((s) => s.ctx.runId === revCc.runIds[0])!;
-    assert.equal(revCap.ctx.resumeSessionId, undefined, '独立盲审绝不可传递旧 resumeSessionId');
-    assert.equal(revCap.ctx.sessionId, undefined, '独立盲审绝不可传递旧 sessionId');
+    assert.equal(revCap.ctx.resumeSessionId, undefined, '独立盲咨绝不可传递旧 resumeSessionId');
+    assert.equal(revCap.ctx.sessionId, undefined, '独立盲咨绝不可传递旧 sessionId');
 
     // 2. single 经 ask_human 暂停后 resume(next='review') 返回 approve -> 正常走盲审齐卷落 review_approved
     enqueueForMember('solo', {

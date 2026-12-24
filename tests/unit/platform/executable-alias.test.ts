@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import {
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   DEFAULT_HERMES_PROBE_TIMEOUT_MS,
   isExecutableFile,
   resolveExecutable,
@@ -30,8 +31,9 @@ function makeErrno(code: string): NodeJS.ErrnoException {
   return err;
 }
 
-test('DEFAULT_HERMES_PROBE_TIMEOUT_MS 保持 2500ms 契约不变', () => {
-  assert.equal(DEFAULT_HERMES_PROBE_TIMEOUT_MS, 2_500);
+test('DEFAULT_HERMES_PROBE_TIMEOUT_MS 与统一默认探测超时（15000ms）保持对齐', () => {
+  assert.equal(DEFAULT_HERMES_PROBE_TIMEOUT_MS, DEFAULT_DRIVER_PROBE_TIMEOUT_MS);
+  assert.equal(DEFAULT_HERMES_PROBE_TIMEOUT_MS, 15_000);
 });
 
 test('win32 App Execution Alias：statSync 报 EACCES 且 lstatSync 为非目录重解析点时放行（覆盖 .exe/.cmd 与 HERMES_CLI_PATH）', () => {
@@ -130,4 +132,95 @@ test('负向用例：目录链接、普通悬空链接(ENOENT)、非链接 EACCE
   assert.equal(isExecutableFile(nonExeAlias, { platform: 'win32', env: {}, fsOps: mockFs }), false);
   assert.equal(isExecutableFile(posixAlias, { platform: 'linux', env: {}, fsOps: mockFs }), false);
   assert.equal(isExecutableFile(posixNoExec, { platform: 'linux', env: {}, fsOps: mockFs }), false);
+});
+
+test('v4.4.1 CLI 发现回归：Hermes 遵循 HERMES_CLI_PATH -> PATH -> commonPaths，Windows 自动发现拒收 .js/.vbs', () => {
+  const pathHermes = 'C:\\HermesDesktop\\bin\\hermes.exe';
+  const oldCommonHermes = 'C:\\Users\\demo\\.hermes\\bin\\hermes.exe';
+  const explicitHermes = 'C:\\Custom\\hermes.cmd';
+  const agyJsDir = 'C:\\FirstDir';
+  const agyExeDir = 'C:\\SecondDir';
+  const agyJs = `${agyJsDir}\\agy.js`;
+  const agyVbs = `${agyJsDir}\\agy.vbs`;
+  const agyExe = `${agyExeDir}\\agy.exe`;
+
+  const existing = new Set(
+    [pathHermes, oldCommonHermes, explicitHermes, agyJs, agyVbs, agyExe].map((p) => p.toLowerCase()),
+  );
+  const mockFs: ExecutableFsLike = {
+    statSync(p) {
+      if (existing.has(p.toLowerCase())) {
+        return makeStats({ isFile: true, isDirectory: false, isSymbolicLink: false });
+      }
+      throw makeErrno('ENOENT');
+    },
+    lstatSync(p) {
+      if (existing.has(p.toLowerCase())) {
+        return makeStats({ isFile: true, isDirectory: false, isSymbolicLink: false });
+      }
+      throw makeErrno('ENOENT');
+    },
+    accessSync() {},
+  };
+
+  // 1. 新旧 Hermes 并存时，PATH 优先于 commonPaths；显式 HERMES_CLI_PATH 仍最高优先
+  assert.equal(
+    resolveHermesExecutable({
+      platform: 'win32',
+      env: {
+        PATH: 'C:\\HermesDesktop\\bin',
+        USERPROFILE: 'C:\\Users\\demo',
+      },
+      commonPaths: [oldCommonHermes],
+      fsOps: mockFs,
+    }),
+    pathHermes,
+  );
+  assert.equal(
+    resolveHermesExecutable({
+      platform: 'win32',
+      env: {
+        HERMES_CLI_PATH: explicitHermes,
+        PATH: 'C:\\HermesDesktop\\bin',
+      },
+      commonPaths: [oldCommonHermes],
+      fsOps: mockFs,
+    }),
+    explicitHermes,
+  );
+  // PATH 无命中时仍回退 commonPaths
+  assert.equal(
+    resolveHermesExecutable({
+      platform: 'win32',
+      env: { PATH: 'C:\\EmptyDir' },
+      commonPaths: [oldCommonHermes],
+      fsOps: mockFs,
+    }),
+    oldCommonHermes,
+  );
+
+  // 2. Windows 自动发现：前序目录存在 agy.js / agy.vbs、后序目录存在 agy.exe 时，跳过脚本命中 .exe
+  assert.equal(
+    resolveExecutable('agy', {
+      platform: 'win32',
+      env: {
+        PATH: `${agyJsDir};${agyExeDir}`,
+        PATHEXT: '.JS;.VBS;.COM;.EXE;.BAT;.CMD',
+      },
+      fsOps: mockFs,
+    }),
+    agyExe,
+  );
+  // 即使 PATHEXT 仅含非可执行脚本扩展名，仍回落白名单命中 .exe 而不命中 .js/.vbs
+  assert.equal(
+    resolveExecutable('agy', {
+      platform: 'win32',
+      env: {
+        PATH: `${agyJsDir};${agyExeDir}`,
+        PATHEXT: '.JS;.VBS',
+      },
+      fsOps: mockFs,
+    }),
+    agyExe,
+  );
 });

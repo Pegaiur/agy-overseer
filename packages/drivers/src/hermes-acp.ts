@@ -13,6 +13,7 @@ import {
 } from '@ovsr/protocol';
 import {
   buildHermesWorkerEnv,
+  classifyProbeStopError,
   foldPathKey,
   probeHermesCli,
   probeWorkspace,
@@ -20,6 +21,7 @@ import {
   resolveHermesExecutable,
   resolveHermesMemoryKey,
   type HermesProbeExecutor,
+  type ProbeStopInfo,
 } from '@ovsr/platform';
 import { startAcpLifecycle } from './acp-lifecycle.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
@@ -52,7 +54,7 @@ export interface HermesSpawnSpec {
 export interface HermesAcpDriverOptions {
   readonly executable?: string;
   readonly hermesHome?: string;
-  readonly resolveExe?: () => string | null;
+  readonly resolveExe?: (opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void }) => string | null;
   readonly execProbe?: HermesProbeExecutor;
   readonly probeTimeoutMs?: number;
   readonly homeDir?: string;
@@ -118,14 +120,15 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
   const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_HERMES_RPC_TIMEOUT_MS;
   const stringEnv = extractStringEnv(options.baseEnv);
 
-  const resolveExeFn = (): string | null => {
-    if (options.resolveExe) return options.resolveExe();
+  const resolveExeFn = (opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void }): string | null => {
+    if (options.resolveExe) return options.resolveExe(opts);
     if (options.executable) return options.executable;
     return resolveHermesExecutable({
       env: stringEnv,
       platform,
       homeDir: options.homeDir,
       commonPaths: options.commonPaths,
+      onTimeout: opts?.onTimeout,
     });
   };
 
@@ -146,14 +149,14 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
     implemented: true,
     capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
 
-    async probe(): Promise<DriverProbeResult> {
+    async probe(probeOptions): Promise<DriverProbeResult> {
       const cliProbe = await probeHermesCli({
         env: stringEnv,
         platform,
         homeDir: options.homeDir,
         commonPaths: options.commonPaths,
-        timeoutMs: options.probeTimeoutMs,
-        resolveExe: () => resolveExeFn(),
+        timeoutMs: probeOptions?.timeoutMs ?? options.probeTimeoutMs,
+        resolveExe: (opts) => resolveExeFn(opts),
         execProbe: options.execProbe,
       });
 
@@ -269,9 +272,48 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         });
       }
 
-      // 3. 检查 Hermes CLI 存在性（缺 CLI 诚实返回 blocked/executable_not_found + preStartBlocked:true）
-      const resolvedCmd = options.buildSpawnSpec ? (options.executable ?? 'hermes') : resolveExeFn();
+      // 3. 检查 Hermes CLI 存在性（超时/中止严禁降级为未安装，缺 CLI 返回 executable_not_found + preStartBlocked:true）
+      let resolveStop: ProbeStopInfo | null = null;
+      let resolvedCmd: string | null = null;
+      if (options.buildSpawnSpec) {
+        resolvedCmd = options.executable ?? 'hermes';
+      } else {
+        try {
+          resolvedCmd = resolveExeFn({
+            onTimeout: (info) => {
+              if (!resolveStop) resolveStop = info;
+            },
+          });
+        } catch (err) {
+          const stop = classifyProbeStopError(err);
+          if (stop) {
+            resolveStop = stop;
+          } else {
+            return createImmediateBlockedHandle(context.runId, {
+              status: 'blocked',
+              reason: 'hermes_probe_failed',
+              message: `解析 hermes 可执行文件失败：${err instanceof Error ? err.message : String(err)}`,
+              preStartBlocked: true,
+              stopEvidence: createUnstartedStopEvidence(),
+              result: { warnings: ['hermes_probe_failed'] },
+            });
+          }
+        }
+      }
       if (!resolvedCmd) {
+        const stop = resolveStop as ProbeStopInfo | null;
+        if (stop !== null) {
+          return createImmediateBlockedHandle(context.runId, {
+            status: 'blocked',
+            reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
+            message: stop.aborted
+              ? '解析 hermes 可执行文件已取消，已阻断启动。'
+              : '解析 hermes 可执行文件超时，已阻断启动，禁止降级为未安装。',
+            preStartBlocked: true,
+            stopEvidence: createUnstartedStopEvidence(),
+            result: { warnings: ['hermes_probe_failed'] },
+          });
+        }
         return createImmediateBlockedHandle(context.runId, {
           status: 'blocked',
           reason: 'executable_not_found',

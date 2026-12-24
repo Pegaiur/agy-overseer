@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   type RunStatus,
 } from '@ovsr/protocol';
+import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
@@ -35,6 +36,8 @@ export interface QueryArtifactInput {
   readonly offset?: number;
   readonly limit?: number;
   readonly viewer?: VisibilityViewer;
+  /** 可选归档根目录约束：提供时严格锚定产物路径在 runsDir 内并拒绝符号链接逃逸。 */
+  readonly runsDir?: string;
   /** 可选自定义磁盘读取器（用于测试验证盲审拦截绝不触发读盘）。 */
   readonly readFileBytes?: (filePath: string) => Uint8Array;
 }
@@ -175,28 +178,94 @@ export function queryArtifactView(
     });
   }
 
-  const reader = input.readFileBytes ?? ((p: string) => fs.readFileSync(p));
-  const buf = Buffer.from(reader(filePath));
-  const totalBytes = buf.byteLength;
-  const start = Math.min(offset, totalBytes);
-  const rawEnd = Math.min(start + limit, totalBytes);
-  const end = alignUtf8End(buf, start, rawEnd);
-  const slice = buf.subarray(start, end);
-  const hasMore = end < totalBytes;
+  if (input.readFileBytes) {
+    const buf = Buffer.from(input.readFileBytes(filePath));
+    const totalBytes = buf.byteLength;
+    const start = Math.min(offset, totalBytes);
+    const rawEnd = Math.min(start + limit, totalBytes);
+    const end = alignUtf8End(buf, start, rawEnd);
+    const slice = buf.subarray(start, end);
+    const hasMore = end < totalBytes;
 
-  return {
-    runId: resolvedRunId,
-    postId: resolvedPostId,
-    kind,
-    content: slice.toString('utf8'),
-    offset: start,
-    nextOffset: hasMore ? end : null,
-    totalBytes,
-    hasMore,
-    hidden: false,
-    blindPending: false,
-    reason: null,
-  };
+    return {
+      runId: resolvedRunId,
+      postId: resolvedPostId,
+      kind,
+      content: slice.toString('utf8'),
+      offset: start,
+      nextOffset: hasMore ? end : null,
+      totalBytes,
+      hasMore,
+      hidden: false,
+      blindPending: false,
+      reason: null,
+    };
+  }
+
+  if (input.runsDir) {
+    const realRunsRoot = realpathSafe(input.runsDir);
+    let isSymlink = false;
+    try {
+      isSymlink = fs.lstatSync(filePath).isSymbolicLink();
+    } catch {
+      // 交由后续 openSync 报缺失
+    }
+    const realTarget = realpathSafe(filePath);
+    if (
+      isSymlink ||
+      !isWithinRootWin(realTarget, realRunsRoot) ||
+      foldPathKey(realTarget) === foldPathKey(realRunsRoot)
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '产物路径越界或为符号链接，已拒绝读取。',
+        { reason: 'artifact_path_escape' },
+      );
+    }
+  }
+
+  // 有界窗口读取：仅从 offset 起读取最多 limit+4 字节，严禁将超大产物整文件载入内存
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new ContractError(ERROR_CODES.NOT_FOUND, `产物目标不是普通文件：${kind}`, {
+        reason: 'artifact_not_found',
+      });
+    }
+    const totalBytes = stat.size;
+    const start = Math.min(offset, totalBytes);
+    const wantBytes = Math.min(limit + 4, Math.max(0, totalBytes - start));
+    const windowBuf = Buffer.allocUnsafe(Math.max(1, wantBytes));
+    let bytesRead = 0;
+    while (bytesRead < wantBytes) {
+      const n = fs.readSync(fd, windowBuf, bytesRead, wantBytes - bytesRead, start + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+    const loaded = windowBuf.subarray(0, bytesRead);
+    const rawRelEnd = Math.min(limit, bytesRead);
+    const relEnd = alignUtf8End(loaded, 0, rawRelEnd);
+    const slice = loaded.subarray(0, relEnd);
+    const end = start + relEnd;
+    const hasMore = end < totalBytes;
+
+    return {
+      runId: resolvedRunId,
+      postId: resolvedPostId,
+      kind,
+      content: slice.toString('utf8'),
+      offset: start,
+      nextOffset: hasMore ? end : null,
+      totalBytes,
+      hasMore,
+      hidden: false,
+      blindPending: false,
+      reason: null,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** view='reconcile' 读侧目标核验：仅持久化且已有线程绑定的 codex-gpt 允许对账；未公开盲审隐藏 Run 严禁对外泄漏 threadId/turnId。 */

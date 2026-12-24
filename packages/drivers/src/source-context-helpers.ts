@@ -22,10 +22,40 @@ export const MAX_REPLIES_TOTAL_CHARS = 24_576;
 export const MAX_ACP_DEFAULT_REPORT_BYTES = 6_144;
 export const MAX_GPT_DEFAULT_REPORT_BYTES = 12_288;
 export const MAX_CHANGES_MANIFEST_BYTES = 256 * 1024;
+export const MAX_CHANGES_DIFF_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_CHANGES_DIFF_BYTES = 16_384;
 export const MAX_CHANGES_ADDED_FILES = 8;
 export const MAX_CHANGES_ADDED_FILE_BYTES = 3_072;
 export const MAX_CHANGES_ADDED_TOTAL_CHARS = 12_288;
+
+/** 有界读取文件前 maxBytes+4 字节并安全按 UTF-8 截断至 maxBytes，防止超大归档文件耗尽内存。 */
+export function readBoundedUtf8FileSync(
+  filePath: string,
+  maxBytes: number,
+): { readonly text: string; readonly truncated: boolean; readonly rawSample: Buffer } {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const probeBytes = limit + 4;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(Math.max(1, probeBytes));
+    let totalRead = 0;
+    while (totalRead < probeBytes) {
+      const n = fs.readSync(fd, buf, totalRead, probeBytes - totalRead, totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    const slice = buf.subarray(0, totalRead);
+    const exceeded = totalRead > limit;
+    const clipped = truncateUtf8Safe(slice.toString('utf8'), limit);
+    return {
+      text: clipped.text,
+      truncated: exceeded || clipped.truncated,
+      rawSample: slice,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 /** 规范化并校验 entryPaths（0–16 条合法相对路径，每项 1–512 字符，去重保序）。 */
 export function normalizeEntryPaths(raw: readonly string[] | undefined): string[] {
@@ -338,6 +368,17 @@ export function loadFrozenChangesSections(input: {
 
   let diffText: string;
   try {
+    const diffSt = fs.statSync(realDiffPath);
+    if (!diffSt.isFile()) {
+      return { ok: false, reason: 'changes_diff_unreadable', message: 'diff.patch 不是普通文件。' };
+    }
+    if (diffSt.size > MAX_CHANGES_DIFF_FILE_BYTES) {
+      return {
+        ok: false,
+        reason: 'changes_diff_too_large',
+        message: `diff.patch 大小 ${diffSt.size} B 超过安全读取上限 ${MAX_CHANGES_DIFF_FILE_BYTES} B。`,
+      };
+    }
     diffText = fs.readFileSync(realDiffPath, 'utf8');
   } catch {
     return { ok: false, reason: 'changes_diff_unreadable', message: '无法读取 diff.patch。' };
@@ -478,15 +519,14 @@ export function loadFrozenChangesSections(input: {
           continue;
         }
 
-        const rawBuf = fs.readFileSync(entry.frozenPath);
-        if (isBinaryBuffer(rawBuf)) {
+        const bounded = readBoundedUtf8FileSync(entry.frozenPath, MAX_CHANGES_ADDED_FILE_BYTES);
+        if (isBinaryBuffer(bounded.rawSample)) {
           completeForAccounting = false;
           disclosures.push(`- ${relPath}: 二进制文件（${entry.bytes} B），已省略正文。`);
           continue;
         }
 
-        const byteClipped = truncateUtf8Safe(rawBuf.toString('utf8'), MAX_CHANGES_ADDED_FILE_BYTES);
-        if (byteClipped.truncated) {
+        if (bounded.truncated) {
           completeForAccounting = false;
         }
 
@@ -497,14 +537,14 @@ export function loadFrozenChangesSections(input: {
           continue;
         }
 
-        const charClipped = truncateUtf16Safe(byteClipped.text, remainingChars);
+        const charClipped = truncateUtf16Safe(bounded.text, remainingChars);
         if (charClipped.truncated) {
           completeForAccounting = false;
         }
 
         totalChars += charClipped.text.length;
         excerptedCount += 1;
-        const wasTruncated = entry.truncated || byteClipped.truncated || charClipped.truncated;
+        const wasTruncated = entry.truncated || bounded.truncated || charClipped.truncated;
         if (wasTruncated) {
           gaps.push(`新增文件 ${relPath} 正文已被截断。`);
         }
@@ -641,7 +681,10 @@ export function isReplyHidden(reply: ReplyPostLike): boolean {
   return Boolean(p && (p['hidden'] === true || p['blindPending'] === true || p['masked'] === true));
 }
 
-export function resolveReplyBody(reply: ReplyPostLike): {
+export function resolveReplyBody(
+  reply: ReplyPostLike,
+  runsDir?: string,
+): {
   readonly text: string | null;
   readonly previewOnly: boolean;
   readonly truncated: boolean;
@@ -666,9 +709,24 @@ export function resolveReplyBody(reply: ReplyPostLike): {
 
   if (reportPath !== undefined) {
     try {
-      const raw = fs.readFileSync(reportPath, 'utf8');
-      const clipped = truncateUtf8Safe(raw, MAX_REPLY_REPORT_BYTES);
-      return { text: clipped.text, previewOnly: false, truncated: clipped.truncated };
+      if (runsDir) {
+        const realRunsRoot = realpathSafe(runsDir);
+        const realReport = realpathSafe(reportPath);
+        if (
+          !isWithinRootWin(realReport, realRunsRoot) ||
+          foldPathKey(realReport) === foldPathKey(realRunsRoot) ||
+          fs.lstatSync(reportPath).isSymbolicLink()
+        ) {
+          return {
+            text: null,
+            previewOnly: false,
+            truncated: false,
+            gap: `答卷 #${String(reply.id ?? '?')} 归档报告越界或为符号链接，已拒绝读取。`,
+          };
+        }
+      }
+      const bounded = readBoundedUtf8FileSync(reportPath, MAX_REPLY_REPORT_BYTES);
+      return { text: bounded.text, previewOnly: false, truncated: bounded.truncated };
     } catch {
       return {
         text: null,

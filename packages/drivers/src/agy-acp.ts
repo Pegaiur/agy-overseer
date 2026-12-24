@@ -15,11 +15,13 @@ import type {
 } from '@ovsr/protocol';
 import {
   buildWorkerEnv,
+  classifyProbeStopError,
   foldPathKey,
   isStopEvidenceSettled,
   probeWorkspace,
   realpathSafe,
   resolveExecutable,
+  type ProbeStopInfo,
 } from '@ovsr/platform';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
@@ -51,7 +53,10 @@ export interface AgySpawnSpec {
 export interface AgyAcpDriverOptions {
   readonly baseTempDir?: string;
   readonly executable?: string;
-  readonly resolveExe?: (cmd: string) => string | null;
+  readonly resolveExe?: (
+    cmd: string,
+    opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void },
+  ) => string | null;
   readonly buildSpawnSpec?: (params: {
     readonly defaultCommand: string;
     readonly defaultArgs: readonly string[];
@@ -73,7 +78,7 @@ export interface AgyAcpDriverOptions {
   readonly platform?: NodeJS.Platform;
 }
 
-/** 计算持久 AGY 会话目录：`<baseTempDir>/gemini-case-<caseId>-m<slot>`。 */
+/** 计算持久 AGY 会话目录：`<realpath(baseTempDir)>/gemini-case-<caseId>-m<slot>`（展开 Windows 8.3 短路径）。 */
 export function computePersistentGeminiDir(
   baseTempDir: string,
   caseId: string,
@@ -81,7 +86,7 @@ export function computePersistentGeminiDir(
 ): string {
   const safeCase = caseId.replace(/[^A-Za-z0-9._-]/g, '_');
   const slot = Math.max(1, Math.min(8, Math.floor(memberSlot)));
-  return path.join(baseTempDir, `gemini-case-${safeCase}-m${slot}`);
+  return path.join(realpathSafe(baseTempDir), `gemini-case-${safeCase}-m${slot}`);
 }
 
 /** 计算持久 AGY 会话锁键：`agy-dir:<caseId>:m<slot>`。 */
@@ -274,7 +279,10 @@ function createImmediateBlockedHandle(
 }
 
 export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAdapter {
-  const baseTempDir = options.baseTempDir ?? path.join(os.tmpdir(), 'agy-overseer-next-worktrees');
+  // 启动时展开 Windows 8.3 短路径（如 RUNNER~1），防止与 verifyPersistentDirOwnership 真实路径失配
+  const baseTempDir = realpathSafe(
+    options.baseTempDir ?? path.join(os.tmpdir(), 'agy-overseer-next-worktrees'),
+  );
   const executable = options.executable ?? 'agy';
   const platform = options.platform ?? process.platform;
   const resolveEnv: Record<string, string | undefined> | undefined = options.baseEnv
@@ -286,10 +294,11 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
     : undefined;
   const resolveExe =
     options.resolveExe ??
-    ((cmd: string) =>
+    ((cmd: string, opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void }) =>
       resolveExecutable(cmd, {
         platform,
         ...(resolveEnv ? { env: resolveEnv } : {}),
+        ...(opts?.onTimeout ? { onTimeout: opts.onTimeout } : {}),
       }));
   const spawnFn =
     options.spawnFn ??
@@ -309,13 +318,44 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
     capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
 
     async probe(): Promise<DriverProbeResult> {
-      const resolved = resolveExe(executable);
+      let stopInfo: ProbeStopInfo | null = null;
+      let resolved: string | null = null;
+      try {
+        resolved = resolveExe(executable, {
+          onTimeout: (info) => {
+            if (!stopInfo) stopInfo = info;
+          },
+        });
+      } catch (err) {
+        const stop = classifyProbeStopError(err);
+        if (stop) {
+          stopInfo = stop;
+        } else {
+          return {
+            id: 'agy-acp',
+            available: false,
+            reason: 'agy_probe_failed',
+            warnings: ['agy_probe_failed'],
+            capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
+          };
+        }
+      }
       if (!resolved) {
+        const stop = stopInfo as ProbeStopInfo | null;
+        if (stop !== null) {
+          return {
+            id: 'agy-acp',
+            available: false,
+            reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
+            warnings: ['agy_probe_failed'],
+            capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
+          };
+        }
         return {
           id: 'agy-acp',
           available: false,
           reason: 'executable_not_found',
-          warnings: [],
+          warnings: ['agy_not_installed'],
           capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
         };
       }
@@ -484,6 +524,48 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         wrappedContext: wrappedExtra,
       });
 
+      // 在创建目录与拉起子进程前预解析可执行文件：探测超时/中止立即 preStartBlocked，绝不回落裸命令强行 spawn
+      let preResolvedCmd = executable;
+      if (!options.buildSpawnSpec) {
+        let resolveStop: ProbeStopInfo | null = null;
+        let resolved: string | null = null;
+        try {
+          resolved = resolveExe(executable, {
+            onTimeout: (info) => {
+              if (!resolveStop) resolveStop = info;
+            },
+          });
+        } catch (err) {
+          const stop = classifyProbeStopError(err);
+          if (stop) {
+            resolveStop = stop;
+          } else {
+            return createImmediateBlockedHandle(context.runId, {
+              status: 'blocked',
+              reason: 'agy_probe_failed',
+              message: `解析 AGY 可执行文件失败：${err instanceof Error ? err.message : String(err)}`,
+              preStartBlocked: true,
+              stopEvidence: createUnstartedStopEvidence(),
+              result: { warnings: ['agy_probe_failed'] },
+            });
+          }
+        }
+        const stop = resolveStop as ProbeStopInfo | null;
+        if (!resolved && stop !== null) {
+          return createImmediateBlockedHandle(context.runId, {
+            status: 'blocked',
+            reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
+            message: stop.aborted
+              ? '解析 AGY 可执行文件已取消，已阻断启动。'
+              : '解析 AGY 可执行文件超时，已阻断启动，禁止回落裸命令拉起。',
+            preStartBlocked: true,
+            stopEvidence: createUnstartedStopEvidence(),
+            result: { warnings: ['agy_probe_failed'] },
+          });
+        }
+        preResolvedCmd = resolved ?? executable;
+      }
+
       if (isResuming && isPersistent) {
         let dirExists = false;
         try {
@@ -569,7 +651,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         spawnProcess: () => {
           const cleanEnv = buildWorkerEnv(options.baseEnv ?? process.env, 'acp');
           const defaultArgs = buildAgyAcpArgs(geminiDir);
-          const resolvedCmd = options.buildSpawnSpec ? executable : (resolveExe(executable) ?? executable);
+          const resolvedCmd = options.buildSpawnSpec ? executable : preResolvedCmd;
           const spec: AgySpawnSpec = options.buildSpawnSpec
             ? options.buildSpawnSpec({
                 defaultCommand: resolvedCmd,

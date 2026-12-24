@@ -98,7 +98,7 @@ function makeApp(
             ok: true,
             data: {
               ...hit,
-              projectRoot: 'W:/dev/repos/agy-overseer-next',
+              projectRoot: 'C:/work/sample-repo',
               caseState: 'closed',
               workspace: null,
             },
@@ -328,7 +328,7 @@ test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡
     caseId,
     template: 'review_loop',
     projectId: 'agy-overseer-next',
-    projectRoot: 'W:/dev/repos/agy-overseer-next',
+    projectRoot: 'C:/work/sample-repo',
     title: caseId,
     state: 'waiting',
     reason: 'ask_human',
@@ -421,7 +421,7 @@ test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡
               ok: true,
               data: {
                 ...embeddedRun,
-                projectRoot: 'W:/dev/repos/agy-overseer-next',
+                projectRoot: 'C:/work/sample-repo',
                 caseState: 'waiting',
                 workspace: null,
               },
@@ -489,7 +489,7 @@ test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时
     caseId: 'case-mixed-1',
     template: 'review_loop',
     projectId: 'agy-overseer-next',
-    projectRoot: 'W:/dev/repos/agy-overseer-next',
+    projectRoot: 'C:/work/sample-repo',
     title: 'case-mixed-1',
     state: 'waiting',
     reason: 'ask_human',
@@ -577,7 +577,7 @@ test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时
           return {
             structuredContent: {
               ok: true,
-              data: { ...historyRun, projectRoot: 'W:/dev/repos/agy-overseer-next', caseState: 'waiting', workspace: null },
+              data: { ...historyRun, projectRoot: 'C:/work/sample-repo', caseState: 'waiting', workspace: null },
             },
           };
         }
@@ -628,6 +628,68 @@ test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时
     assert.equal(histChildren[0]!.getAttribute('data-run-id'), 'run-hist-1');
     assert.equal(histChildren[1]!.getAttribute('data-inline-for'), 'run:run-hist-1');
     assert.equal(histChildren[1]!.getAttribute('data-inline-anchor'), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test('Run 详情正确渲染嵌套 result.warnings/toolEvents/evidence，盲审隐藏态严格零渲染', async () => {
+  const doc = new MemDocument();
+  const win = new MemWindow(1200);
+  const root = doc.createElement('main');
+  root.setAttribute('id', 'overseer-root');
+
+  const visibleRun: BoardRunProjection = {
+    ...makeRun('run-nested-vis', 'case-nested-1', '2026-12-24T06:00:00.000Z'),
+    execution: { warnings: ['exec_warn_dup', 'exec_warn_only'] },
+    result: {
+      warnings: ['result_warn_1', 'exec_warn_dup'],
+      toolEvents: [{ title: 'read_file', status: 'ok' }],
+      evidence: [{ kind: 'after', label: 'screenshot-after.png' }],
+    },
+  };
+  const blindRun: BoardRunProjection = {
+    ...visibleRun,
+    id: 'run-nested-blind',
+    runId: 'run-nested-blind',
+    hidden: true,
+    blindPending: true,
+  };
+
+  const app = makeApp([visibleRun, blindRun]);
+  const cleanup = await mountBoard({ app, root, doc, win });
+  try {
+    // 1) 公开 Run 渲染 warnings（去重）、toolEvents 与 evidence 三区块
+    findAll(
+      root,
+      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-nested-vis',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const textOf = (el: MemElement): string =>
+      (el.textContent ?? '') +
+      el.childNodes.map((c) => (c instanceof MemElement ? textOf(c) : (c.textContent ?? ''))).join(' ');
+
+    const warnSec = findAll(root, (el) => el.getAttribute('data-section') === 'warnings');
+    const toolSec = findAll(root, (el) => el.getAttribute('data-section') === 'tool-events');
+    const evSec = findAll(root, (el) => el.getAttribute('data-section') === 'evidence');
+    assert.equal(warnSec.length, 1);
+    assert.match(textOf(warnSec[0]!), /告警（3）/);
+    assert.equal(toolSec.length, 1);
+    assert.match(textOf(toolSec[0]!), /read_file \[ok\]/);
+    assert.equal(evSec.length, 1);
+    assert.match(textOf(evSec[0]!), /after: screenshot-after\.png/);
+
+    // 2) 盲审隐藏 Run 绝不渲染任何 warnings / toolEvents / evidence 区块
+    findAll(
+      root,
+      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-nested-blind',
+    )[0]!.click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(findAll(root, (el) => el.getAttribute('data-section') === 'warnings').length, 0);
+    assert.equal(findAll(root, (el) => el.getAttribute('data-section') === 'tool-events').length, 0);
+    assert.equal(findAll(root, (el) => el.getAttribute('data-section') === 'evidence').length, 0);
   } finally {
     cleanup();
   }

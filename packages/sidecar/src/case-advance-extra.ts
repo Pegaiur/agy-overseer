@@ -13,7 +13,10 @@ import type { AdvancePlanOutcome } from '@ovsr/store';
 import {
   buildAskPeerReservation,
   buildHandoverOutcome,
+  collectDirectAskHumanReplies,
+  filterScopedPeerFailures,
   isInlinePeerChildRun,
+  mergeScopedPeerFailureAnchor,
   parseReplyPostAction,
   type MultiSettlementPlanContext,
 } from './case-advance-helpers.ts';
@@ -107,6 +110,8 @@ export function planReadOnlyContinuationAdvance(
             payload: { question: act.question, ...(act.options ? { options: act.options } : {}) },
           };
         });
+      // 有派生 askHumanPosts 时以新写入的权威 question 帖 ID 为准，剔除 dec.exitFact.anchor 中同 Run 的 reply ID 避免单人求助被双计
+      const { questionPostIds: _replyAskIds, ...anchorWithoutReplyIds } = dec.exitFact.anchor;
       return {
         ...(askHumanPosts.length > 0 ? { askHumanPosts } : {}),
         transitionToWaiting: {
@@ -114,7 +119,7 @@ export function planReadOnlyContinuationAdvance(
             class: dec.exitFact.class,
             reason: dec.exitFact.reason,
             anchor: {
-              ...dec.exitFact.anchor,
+              ...(askHumanPosts.length > 0 ? anchorWithoutReplyIds : dec.exitFact.anchor),
               stage: tc.stage,
               ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
               sourceRunId: ctx.runDetail.runId,
@@ -170,16 +175,32 @@ export function planAskReplyAdvance(
     return rd?.triggerPostId === askPostId && rd.input['inlinePeerAsk'] !== true;
   });
 
+  const ap = askPost.payload;
+  const originSolicitPostId =
+    typeof ap['originSolicitPostId'] === 'number'
+      ? ap['originSolicitPostId']
+      : typeof askPost.refPostId === 'number' && ctx.caseDetail.template === 'consult'
+        ? askPost.refPostId
+        : tc.solicitPostId;
+  const consultSolicitPost =
+    ctx.caseDetail.template === 'consult'
+      ? fresh.posts.find((p) => p.id === (originSolicitPostId ?? fresh.currentQ))
+      : undefined;
+  const isCurrentConsultBlind =
+    consultSolicitPost && typeof consultSolicitPost.payload['independentReview'] === 'boolean'
+      ? consultSolicitPost.payload['independentReview'] === true
+      : ctx.plan.independentReview;
   const hasNonBlindConsultSiblings =
     ctx.caseDetail.template === 'consult' &&
-    !ctx.plan.independentReview &&
-    fresh.runs.some(
+    !isCurrentConsultBlind &&
+    (fresh.runs.some(
       (r) =>
         r.runId !== ctx.runDetail.runId &&
         r.segment === segment &&
         isActiveRunStatus(r.status) &&
         !isInlinePeerChildRun(ctx.store, r.runId),
-    );
+    ) ||
+      ctx.hasPendingHandover?.(ctx.caseDetail.caseId, ctx.runDetail.runId) === true);
   const originSourceRunId = askPost.sourceRunId ?? ctx.runDetail.runId;
 
   if (!allReplied) {
@@ -222,14 +243,29 @@ export function planAskReplyAdvance(
   });
   if (badReply) {
     const badParsed = parseReplyPostAction(badReply);
+    const badReason =
+      badParsed.errorCode === 'action_parse_incomplete' ? 'action_parse_incomplete' : 'invalid_action';
+    if (hasNonBlindConsultSiblings) {
+      return {
+        broadcast: broadcastSpec,
+        refundAskPostIds: [askPostId],
+        recordDeferredPeerFailureReason: badReason,
+        recordDeferredPeerFailureMeta: { sourceRunId: badReply.sourceRunId ?? ctx.runDetail.runId },
+      };
+    }
     return {
       broadcast: broadcastSpec,
       refundAskPostIds: [askPostId],
       transitionToWaiting: {
         exitFact: buildProtocolExitFact({
           class: 'needs_ruling',
-          reason: badParsed.errorCode === 'action_parse_incomplete' ? 'action_parse_incomplete' : 'invalid_action',
-          anchor: { stage: tc.stage, ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}), sourceRunId: badReply.sourceRunId ?? ctx.runDetail.runId },
+          reason: badReason,
+          anchor: {
+            stage: tc.stage,
+            ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
+            ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
+            sourceRunId: badReply.sourceRunId ?? ctx.runDetail.runId,
+          },
         }),
       },
     };
@@ -239,17 +275,48 @@ export function planAskReplyAdvance(
     .map((r) => ({ reply: r, parsed: parseReplyPostAction(r) }))
     .filter((item) => item.parsed.ok && item.parsed.action?.action === 'ask_human');
   if (askHumanReplies.length > 0) {
+    const askHumanPosts = askHumanReplies.map(({ reply, parsed }) => {
+      const act = parsed.action as { readonly action: 'ask_human'; readonly question: string; readonly options?: readonly string[] };
+      return {
+        fromMember: reply.fromMember ?? ctx.runDetail.memberId,
+        sourceRunId: reply.sourceRunId ?? ctx.runDetail.runId,
+        payload: { question: act.question, ...(act.options ? { options: act.options } : {}) },
+      };
+    });
+    const currentAskers = askHumanReplies
+      .map(({ reply }) => reply.fromMember)
+      .filter((m): m is string => Boolean(m));
+    if (hasNonBlindConsultSiblings) {
+      return {
+        broadcast: broadcastSpec,
+        refundAskPostIds: [askPostId],
+        askHumanPosts,
+        recordDeferredPeerFailureReason: 'ask_human',
+        recordDeferredPeerFailureMeta: {
+          askerMemberIds: currentAskers,
+          sourceRunId: askHumanReplies[0]!.reply.sourceRunId ?? ctx.runDetail.runId,
+        },
+      };
+    }
+    // 合并同 Q 下先完成的并行顾问延迟 ask_human 与已落账普通成员直接 ask_human，避免遗漏普通成员或只留最后完成者
+    const priorScoped =
+      ctx.caseDetail.template === 'consult'
+        ? filterScopedPeerFailures(fresh.config['peerActionFailures'], segment, originSolicitPostId ?? fresh.currentQ)
+        : undefined;
+    const priorAskOnly = priorScoped?.filter((f) => typeof f !== 'string' && f.reason === 'ask_human');
+    const directAsk =
+      ctx.caseDetail.template === 'consult'
+        ? collectDirectAskHumanReplies(fresh.posts, originSolicitPostId ?? fresh.currentQ)
+        : { askerMemberIds: [], questionPostIds: [] };
+    const mergedPrior = mergeScopedPeerFailureAnchor(
+      priorAskOnly,
+      [...directAsk.askerMemberIds, ...currentAskers],
+      directAsk.questionPostIds,
+    );
     return {
       broadcast: broadcastSpec,
       refundAskPostIds: [askPostId],
-      askHumanPosts: askHumanReplies.map(({ reply, parsed }) => {
-        const act = parsed.action as { readonly action: 'ask_human'; readonly question: string; readonly options?: readonly string[] };
-        return {
-          fromMember: reply.fromMember ?? ctx.runDetail.memberId,
-          sourceRunId: reply.sourceRunId ?? ctx.runDetail.runId,
-          payload: { question: act.question, ...(act.options ? { options: act.options } : {}) },
-        };
-      }),
+      askHumanPosts,
       transitionToWaiting: {
         exitFact: buildProtocolExitFact({
           class: 'needs_ruling',
@@ -257,18 +324,26 @@ export function planAskReplyAdvance(
           anchor: {
             stage: tc.stage,
             ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
-            sourceRunId: askHumanReplies[0]!.reply.sourceRunId ?? ctx.runDetail.runId,
-            askerMemberIds: askHumanReplies.map(({ reply }) => reply.fromMember).filter((m): m is string => Boolean(m)),
+            ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
+            sourceRunId: mergedPrior.sourceRunId ?? askHumanReplies[0]!.reply.sourceRunId ?? ctx.runDetail.runId,
+            ...(mergedPrior.askerMemberIds ? { askerMemberIds: mergedPrior.askerMemberIds } : { askerMemberIds: currentAskers }),
+            ...(mergedPrior.questionPostIds ? { questionPostIds: mergedPrior.questionPostIds } : {}),
           },
         }),
       },
     };
   }
 
-  const ap = askPost.payload;
   const askerId = askPost.fromMember ?? (ctx.runDetail.input['originMemberId'] as string);
   const asker = ctx.plan.members.find((m) => m.id === askerId);
   if (!asker) {
+    if (hasNonBlindConsultSiblings) {
+      return {
+        broadcast: broadcastSpec,
+        refundAskPostIds: [askPostId],
+        recordDeferredPeerFailureReason: 'peer_ask_incomplete',
+      };
+    }
     return {
       broadcast: broadcastSpec,
       refundAskPostIds: [askPostId],
@@ -276,7 +351,11 @@ export function planAskReplyAdvance(
         exitFact: buildProtocolExitFact({
           class: 'fault',
           reason: 'peer_ask_incomplete',
-          anchor: { stage: tc.stage, sourceRunId: ctx.runDetail.runId },
+          anchor: {
+            stage: tc.stage,
+            ...(originSolicitPostId ? { solicitPostId: originSolicitPostId } : {}),
+            sourceRunId: ctx.runDetail.runId,
+          },
         }),
       },
     };
@@ -289,7 +368,18 @@ export function planAskReplyAdvance(
   const originStage: TurnStage = typeof ap['stage'] === 'string' ? (ap['stage'] as TurnStage) : tc.stage;
   const originCycle = typeof ap['cycle'] === 'number' ? ap['cycle'] : tc.cycle;
   const originRound = typeof ap['round'] === 'number' ? ap['round'] : tc.round;
-  const originSolicitPostId = typeof ap['originSolicitPostId'] === 'number' ? ap['originSolicitPostId'] : undefined;
+  const originRunDetail = askPost.sourceRunId ? ctx.store.queryRunDetail(askPost.sourceRunId, 'internal_gather') : null;
+  const originResumeMessage =
+    typeof originRunDetail?.input['resumeMessage'] === 'string' ? originRunDetail.input['resumeMessage'] : undefined;
+  const originResumeKind =
+    typeof originRunDetail?.input['resumeKind'] === 'string' ? originRunDetail.input['resumeKind'] : undefined;
+  const originSolicitPost = originSolicitPostId ? fresh.posts.find((p) => p.id === originSolicitPostId) : undefined;
+  const originSolicitBlind =
+    originSolicitPost && typeof originSolicitPost.payload['independentReview'] === 'boolean'
+      ? originSolicitPost.payload['independentReview'] === true
+      : originStage === 'consult'
+        ? ctx.plan.independentReview
+        : false;
 
   const askReturnTc: ProtocolTurnContext = {
     stage: originStage,
@@ -305,6 +395,7 @@ export function planAskReplyAdvance(
     kind: 'ask_return',
     askPostId,
     stage: originStage,
+    independentReview: originSolicitBlind,
     ...(originCycle !== undefined ? { cycle: originCycle } : {}),
     ...(originRound !== undefined ? { round: originRound } : {}),
     ...(originSolicitPostId ? { originSolicitPostId } : {}),
@@ -317,11 +408,13 @@ export function planAskReplyAdvance(
     access: originAccess,
     purpose: originPurpose,
     turnContext: askReturnTc,
-    independentBlind: false,
+    independentBlind: originSolicitBlind,
     triggerPostPayload: askReturnTriggerPayload,
     baseInputPayload: {
       askPostId,
       ...(originSolicitPostId ? { originSolicitPostId } : {}),
+      ...(originResumeMessage ? { resumeMessage: originResumeMessage } : {}),
+      ...(originResumeKind ? { resumeKind: originResumeKind } : {}),
       brief: ctx.plan.brief,
     },
     worktreesDir: ctx.worktreesDir,

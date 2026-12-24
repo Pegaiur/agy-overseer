@@ -77,8 +77,9 @@ export async function handleFullQueryView(params: {
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly reconcileOptions?: ReconcileCodexOptions;
+  readonly runsDir?: string;
 }): Promise<unknown> {
-  const { input, store, drivers, workersLoader, reconcileOptions } = params;
+  const { input, store, drivers, workersLoader, reconcileOptions, runsDir } = params;
   const fullStore = store as Partial<StoreHandle>;
   const view = asOptStr(input['view']) ?? 'projects';
   const detailMode = resolveQueryDetailMode(input);
@@ -226,6 +227,7 @@ export async function handleFullQueryView(params: {
         offset: asOptNum(input['offset']),
         limit: asOptNum(input['limit']),
         viewer: 'external',
+        runsDir,
       });
     }
 

@@ -22,6 +22,8 @@ import {
   parsePluginCliPaths,
   parseProfileFlag,
   readCliFlag,
+  readWorkersProbeTimeoutMsSync,
+  resolveDriverProbeTimeoutMs,
   type RuntimeLayout,
   type RuntimeMode,
   type SidecarRuntimeInfo,
@@ -60,7 +62,7 @@ import {
   type McpToolCallResult,
 } from './validation.ts';
 import { enforceNormalRpcBudget, fitWaitOutputToBudget } from './wait-budget.ts';
-import { runWaitOrchestrator, type WaitQueryBackend } from './wait-orchestrator.ts';
+import { WaitCancelledError, runWaitOrchestrator, type WaitQueryBackend } from './wait-orchestrator.ts';
 
 export interface JsonRpcRequest {
   readonly jsonrpc: '2.0';
@@ -83,6 +85,8 @@ export interface JsonRpcResponse {
 export const DEFAULT_IPC_READ_TIMEOUT_MS = 5_000;
 export const DEFAULT_IPC_WRITE_TIMEOUT_MS = 10_000;
 export const DEFAULT_IPC_STOP_TIMEOUT_MS = 20_000;
+export const DEFAULT_IPC_PROBE_HEADROOM_MS = 5_000;
+export const DEFAULT_IPC_RECONCILE_TIMEOUT_MS = 20_000;
 
 export interface McpIpcTimeouts {
   readonly defaultMs?: number;
@@ -154,18 +158,42 @@ function parseSidecarErrorFromBody(body: unknown): ContractError {
   return new ContractError(code, message, { reason, details });
 }
 
-function resolveIpcTimeoutMs(
+export function resolveIpcTimeoutMs(
   op: string,
   isWrite: boolean,
   timeouts?: McpIpcTimeouts,
+  context?: {
+    readonly input?: Readonly<Record<string, unknown>>;
+    readonly workersConfigPath?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
 ): number {
   if (op === 'stop') {
     return timeouts?.stopMs ?? DEFAULT_IPC_STOP_TIMEOUT_MS;
   }
+  const computeProbeBackedTimeoutMs = (baseMs: number): number => {
+    const workersTimeoutMs = readWorkersProbeTimeoutMsSync(context?.workersConfigPath);
+    const probeMs = resolveDriverProbeTimeoutMs({
+      explicitMs: workersTimeoutMs,
+      env: context?.env,
+    });
+    return Math.max(baseMs, probeMs + DEFAULT_IPC_PROBE_HEADROOM_MS);
+  };
   if (isWrite) {
-    return timeouts?.writeMs ?? DEFAULT_IPC_WRITE_TIMEOUT_MS;
+    if (timeouts?.writeMs !== undefined) return timeouts.writeMs;
+    return computeProbeBackedTimeoutMs(DEFAULT_IPC_WRITE_TIMEOUT_MS);
   }
-  return timeouts?.defaultMs ?? DEFAULT_IPC_READ_TIMEOUT_MS;
+  if (timeouts?.defaultMs !== undefined) return timeouts.defaultMs;
+  if (op === 'query') {
+    const view = context?.input?.['view'];
+    if (view === 'projects' && context?.input?.['includeWorkers'] === true) {
+      return computeProbeBackedTimeoutMs(DEFAULT_IPC_READ_TIMEOUT_MS);
+    }
+    if (view === 'reconcile') {
+      return Math.max(DEFAULT_IPC_READ_TIMEOUT_MS, DEFAULT_IPC_RECONCILE_TIMEOUT_MS);
+    }
+  }
+  return DEFAULT_IPC_READ_TIMEOUT_MS;
 }
 
 export function createMcpServer(options: McpServerOptions = {}): McpServerInstance {
@@ -201,6 +229,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       readonly sessionRoot?: string;
       readonly actor?: Readonly<Record<string, unknown>>;
       readonly allowReconnect?: boolean;
+      readonly signal?: AbortSignal;
       readonly beforeSendCheck?: () => void;
     },
   ): Promise<unknown> {
@@ -212,11 +241,16 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         : undefined;
     const effectiveInput =
       effectiveRequestId !== undefined ? { ...input, requestId: effectiveRequestId } : input;
-    const timeoutMs = resolveIpcTimeoutMs(op, opts.isWrite, options.ipcTimeouts);
+    const timeoutMs = resolveIpcTimeoutMs(op, opts.isWrite, options.ipcTimeouts, {
+      input: effectiveInput,
+      workersConfigPath: layout.workersConfigPath,
+      env,
+    });
+    const readSignal = !opts.isWrite ? opts.signal : undefined;
 
     opts.beforeSendCheck?.();
 
-    const runtime = await launcher.ensureSidecar();
+    const runtime = await launcher.ensureSidecar(readSignal);
 
     // 在真正发出写请求前再次复核外部取消与等待截止线：启动 Sidecar 期间取消或超时均绝不发出派发！
     opts.beforeSendCheck?.();
@@ -230,7 +264,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       ...(opts.allowReconnect !== false
         ? {
             reconnect: async () => {
-              const refreshed = await launcher.ensureSidecar();
+              const refreshed = await launcher.ensureSidecar(readSignal);
               return {
                 host: refreshed.host,
                 port: refreshed.port,
@@ -252,6 +286,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         path: '/v1/call',
         isWrite: opts.isWrite,
         timeoutMs,
+        ...(readSignal ? { signal: readSignal } : {}),
         body: {
           op,
           input: effectiveInput,
@@ -287,50 +322,52 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
     }
   }
 
-  const waitBackend: WaitQueryBackend = {
-    async queryRequest(requestId: string): Promise<RequestSnapshotPort | null> {
-      try {
-        return (await callSidecar(
-          'query',
-          { view: 'request', requestId },
-          { isWrite: false },
-        )) as RequestSnapshotPort;
-      } catch (err) {
-        if (err instanceof ContractError && err.code === ERROR_CODES.NOT_FOUND) {
-          return null;
+  function makeWaitBackend(signal?: AbortSignal): WaitQueryBackend {
+    return {
+      async queryRequest(requestId: string): Promise<RequestSnapshotPort | null> {
+        try {
+          return (await callSidecar(
+            'query',
+            { view: 'request', requestId },
+            { isWrite: false, signal },
+          )) as RequestSnapshotPort;
+        } catch (err) {
+          if (err instanceof ContractError && err.code === ERROR_CODES.NOT_FOUND) {
+            return null;
+          }
+          throw err;
         }
-        throw err;
-      }
-    },
-    async queryRunStatus(runId: string): Promise<RunStatusSnapshotPort | null> {
-      try {
-        return (await callSidecar(
-          'query',
-          { view: 'status', runId },
-          { isWrite: false },
-        )) as RunStatusSnapshotPort;
-      } catch (err) {
-        if (err instanceof ContractError && err.code === ERROR_CODES.NOT_FOUND) {
-          return null;
+      },
+      async queryRunStatus(runId: string): Promise<RunStatusSnapshotPort | null> {
+        try {
+          return (await callSidecar(
+            'query',
+            { view: 'status', runId },
+            { isWrite: false, signal },
+          )) as RunStatusSnapshotPort;
+        } catch (err) {
+          if (err instanceof ContractError && err.code === ERROR_CODES.NOT_FOUND) {
+            return null;
+          }
+          throw err;
         }
-        throw err;
-      }
-    },
-    async queryCaseStatus(caseId: string): Promise<CaseStatusSnapshotPort | null> {
-      try {
-        return (await callSidecar(
-          'query',
-          { view: 'case_status', caseId },
-          { isWrite: false },
-        )) as CaseStatusSnapshotPort;
-      } catch (err) {
-        if (err instanceof ContractError && err.code === ERROR_CODES.NOT_FOUND) {
-          return null;
+      },
+      async queryCaseStatus(caseId: string): Promise<CaseStatusSnapshotPort | null> {
+        try {
+          return (await callSidecar(
+            'query',
+            { view: 'case_status', caseId },
+            { isWrite: false, signal },
+          )) as CaseStatusSnapshotPort;
+        } catch (err) {
+          if (err instanceof ContractError && err.code === ERROR_CODES.NOT_FOUND) {
+            return null;
+          }
+          throw err;
         }
-        throw err;
-      }
-    },
-  };
+      },
+    };
+  }
 
   function resolveActorFromParams(params: Record<string, unknown>): Readonly<Record<string, unknown>> | undefined {
     const meta =
@@ -394,9 +431,12 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_query': {
         const input = validateQueryInput(rawArgs);
         try {
-          const data = await callSidecar('query', input, { isWrite: false });
+          const data = await callSidecar('query', input, { isWrite: false, signal });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
+          if (signal?.aborted && err instanceof ContractError && err.reason === 'aborted') {
+            return null;
+          }
           return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
         }
       }
@@ -414,15 +454,17 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_wait': {
         try {
           const output = await runWaitOrchestrator(rawArgs, {
-            backend: waitBackend,
+            backend: makeWaitBackend(signal),
             signalsDir: layout.signalsDir,
             pollFallbackMs: options.waitPollFallbackMs,
+            signal,
           });
           return fitWaitOutputToBudget(output, {
             maxBytes: options.maxWaitRpcBytes,
             rpcId,
           });
         } catch (err) {
+          if (err instanceof WaitCancelledError) return null;
           if (err instanceof InvalidParamsError) throw err;
           return wrapBusinessError(err);
         }
@@ -430,7 +472,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
 
       case 'overseer_submit_wait': {
         const submitWaitBackend: SubmitWaitBackend = {
-          ...waitBackend,
+          ...makeWaitBackend(signal),
           async submitWrite(op, payload, sessionRoot, beforeSendCheck) {
             // submit_wait 严格单次提交：透传本轮 actor、禁用自动重连重投、写前复检取消与等待截止线
             const data = await callSidecar(op, payload, {
@@ -470,7 +512,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         const input = validateOpenBoardInput(rawArgs);
         try {
           const sessionRoot = await roots.resolveUniqueRoot().catch(() => undefined);
-          const data = await callSidecar('open_board', input, { isWrite: false, sessionRoot, actor });
+          const data = await callSidecar('open_board', input, { isWrite: false, sessionRoot, actor, signal });
           const structuredContent = { ok: true as const, data };
           const result: McpToolCallResult = {
             structuredContent,
@@ -485,7 +527,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_board_list': {
         const input = validateBoardListInput(rawArgs);
         try {
-          const data = await callSidecar('board_list', input, { isWrite: false, actor });
+          const data = await callSidecar('board_list', input, { isWrite: false, actor, signal });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
           return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
@@ -495,7 +537,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_board_detail': {
         const input = validateBoardDetailInput(rawArgs);
         try {
-          const data = await callSidecar('board_detail', input, { isWrite: false });
+          const data = await callSidecar('board_detail', input, { isWrite: false, signal });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
           return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);

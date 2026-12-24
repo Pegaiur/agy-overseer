@@ -39,6 +39,7 @@ import {
 import {
   clearPendingWakesTx,
   commitRunSettlementAndAdvanceTx,
+  recordDeferredPeerFailureTx,
   recoverTx,
   type CommitSettlementInput,
 } from './writes-settle.ts';
@@ -401,6 +402,15 @@ export interface StoreHandle extends StorePort {
   ): { readonly transitioned: boolean; readonly revision: number };
   publishBroadcastAndReserve(input: PublishBroadcastInput): PublishBroadcastResult;
   settleRunAndAdvanceWithSavepoint(input: SettleAndAdvanceInput): SettleAndAdvanceResult;
+  recordDeferredPeerFailure(input: {
+    readonly caseId: string;
+    readonly segment: number;
+    readonly solicitPostId?: number;
+    readonly reason: string;
+    readonly sourceRunId?: string;
+    readonly askerMemberIds?: readonly string[];
+    readonly questionPostIds?: readonly number[];
+  }): void;
   getBlindVisibilityContext(caseId: string): BlindVisibilityContext;
   queryRequest(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
   queryRunStatus(runId: string, viewer?: VisibilityViewer): RunStatusView | null;
@@ -572,6 +582,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     settleRunAndAdvanceWithSavepoint(input: SettleAndAdvanceInput): SettleAndAdvanceResult {
       return settleRunAndAdvanceWithSavepointTx(db, input);
+    },
+    recordDeferredPeerFailure(input) {
+      recordDeferredPeerFailureTx(db, input);
     },
     getBlindVisibilityContext(caseId: string): BlindVisibilityContext {
       return buildBlindVisibilityContext(db, caseId);

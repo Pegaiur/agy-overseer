@@ -10,7 +10,16 @@ import {
   type EphemeralRunLike,
   type StopEvidence,
 } from '@ovsr/protocol';
-import { foldPathKey, probeWorkspace, realpathSafe, resolveCodexExecutable } from '@ovsr/platform';
+import {
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
+  classifyProbeStopError,
+  foldPathKey,
+  probeWorkspace,
+  realpathSafe,
+  resolveCodexExecutable,
+  resolveDriverProbeTimeoutMs,
+  type ProbeStopInfo,
+} from '@ovsr/platform';
 import { AcpRpcError } from './acp-transport.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
@@ -40,7 +49,7 @@ import {
 } from './codex-gpt-session.ts';
 import type { CodexConnectionHandle } from './codex-gpt-connection.ts';
 
-export const DEFAULT_CODEX_PROBE_TIMEOUT_MS = 2_500;
+export const DEFAULT_CODEX_PROBE_TIMEOUT_MS = DEFAULT_DRIVER_PROBE_TIMEOUT_MS;
 
 export interface CodexProbeExecResult {
   readonly ok: boolean;
@@ -60,7 +69,10 @@ export type CodexProbeExecutor = (
 
 export interface CodexGptDriverOptions extends CodexSessionTimings {
   readonly executable?: string;
-  readonly resolveExe?: (cmd: string) => string | null;
+  readonly resolveExe?: (
+    cmd: string,
+    opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void },
+  ) => string | null;
   readonly commonPaths?: readonly string[];
   readonly homeDir?: string;
   readonly execProbe?: CodexProbeExecutor;
@@ -154,7 +166,7 @@ function buildDefaultResolveExe(
   baseEnv?: Readonly<Record<string, unknown>>,
   commonPaths?: readonly string[],
   homeDir?: string,
-): (cmd: string) => string | null {
+): (cmd: string, opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void }) => string | null {
   const resolveEnv: Record<string, string | undefined> | undefined = baseEnv
     ? Object.fromEntries(
         Object.entries(baseEnv).filter(
@@ -162,13 +174,14 @@ function buildDefaultResolveExe(
         ),
       )
     : undefined;
-  return (cmd: string) =>
+  return (cmd: string, opts?: { readonly onTimeout?: (info: ProbeStopInfo) => void }) =>
     resolveCodexExecutable({
       cmd,
       platform,
       ...(resolveEnv ? { env: resolveEnv } : {}),
       ...(commonPaths !== undefined ? { commonPaths } : {}),
       ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(opts?.onTimeout ? { onTimeout: opts.onTimeout } : {}),
     });
 }
 
@@ -442,9 +455,44 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
     implemented: true,
     capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
 
-    async probe(): Promise<DriverProbeResult> {
-      const resolved = options.buildSpawnSpec ? executable : resolveExe(executable);
+    async probe(probeOptions): Promise<DriverProbeResult> {
+      let resolveStop: ProbeStopInfo | null = null;
+      let resolved: string | null = null;
+      if (options.buildSpawnSpec) {
+        resolved = executable;
+      } else {
+        try {
+          resolved = resolveExe(executable, {
+            onTimeout: (info) => {
+              if (!resolveStop) resolveStop = info;
+            },
+          });
+        } catch (err) {
+          const stop = classifyProbeStopError(err);
+          if (stop) {
+            resolveStop = stop;
+          } else {
+            return {
+              id: 'codex-gpt',
+              available: false,
+              reason: 'codex_probe_failed',
+              warnings: ['codex_probe_failed'],
+              capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
+            };
+          }
+        }
+      }
       if (!resolved) {
+        const stop = resolveStop as ProbeStopInfo | null;
+        if (stop !== null) {
+          return {
+            id: 'codex-gpt',
+            available: false,
+            reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
+            warnings: ['codex_probe_failed'],
+            capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
+          };
+        }
         return {
           id: 'codex-gpt',
           available: false,
@@ -453,7 +501,11 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
           capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
         };
       }
-      const timeoutMs = options.probeTimeoutMs ?? DEFAULT_CODEX_PROBE_TIMEOUT_MS;
+      const timeoutMs = resolveDriverProbeTimeoutMs({
+        explicitMs: probeOptions?.timeoutMs ?? options.probeTimeoutMs,
+        env: baseEnv,
+        fallbackMs: DEFAULT_CODEX_PROBE_TIMEOUT_MS,
+      });
       const runHandshake: CodexProbeExecutor =
         options.execProbe ??
         (async (exe, probeOpts) => {
@@ -582,9 +634,48 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
         });
       }
 
-      // 2. 校验可执行文件存在性
-      const resolvedCmd = options.buildSpawnSpec ? executable : resolveExe(executable);
+      // 2. 校验可执行文件存在性（超时/中止严禁降级为 executable_not_found）
+      let resolveStop: ProbeStopInfo | null = null;
+      let resolvedCmd: string | null = null;
+      if (options.buildSpawnSpec) {
+        resolvedCmd = executable;
+      } else {
+        try {
+          resolvedCmd = resolveExe(executable, {
+            onTimeout: (info) => {
+              if (!resolveStop) resolveStop = info;
+            },
+          });
+        } catch (err) {
+          const stop = classifyProbeStopError(err);
+          if (stop) {
+            resolveStop = stop;
+          } else {
+            return createImmediateBlockedHandle(context.runId, {
+              status: 'blocked',
+              reason: 'codex_probe_failed',
+              message: `解析 codex 可执行文件失败：${err instanceof Error ? err.message : String(err)}`,
+              preStartBlocked: true,
+              stopEvidence: createUnstartedStopEvidence(),
+              result: { warnings: ['codex_probe_failed'] },
+            });
+          }
+        }
+      }
       if (!resolvedCmd) {
+        const stop = resolveStop as ProbeStopInfo | null;
+        if (stop !== null) {
+          return createImmediateBlockedHandle(context.runId, {
+            status: 'blocked',
+            reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
+            message: stop.aborted
+              ? '解析 codex 可执行文件已取消，已阻断启动。'
+              : '解析 codex 可执行文件超时，已阻断启动，禁止降级为未安装。',
+            preStartBlocked: true,
+            stopEvidence: createUnstartedStopEvidence(),
+            result: { warnings: ['codex_probe_failed'] },
+          });
+        }
         return createImmediateBlockedHandle(context.runId, {
           status: 'blocked',
           reason: 'executable_not_found',

@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report unexpected behavior, a crash, or a packaging issue in AGY Overseer
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy & Secret Safety Warning / 隐私与凭据安全提醒**
+        > Never paste API keys, `~/.codex/auth.json`, `ANTIGRAVITY_CSRF_TOKEN`, Bearer tokens, or raw unredacted logs/personal file paths.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the issue and what you were doing (e.g., single task, blind review loop, roundtable discussion, live board, workers.json setup, v4.4.x -> v5.0.0 upgrade).
+      placeholder: Describe the unexpected behavior...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Configure ...
+        2. Run / prompt ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What you expected to happen and what actually happened.
+    validations:
+      required: true
+
+  - type: input
+    id: ovsr_version
+    attributes:
+      label: AGY Overseer Version
+      placeholder: "e.g. 5.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (OS, Node.js, Antigravity Desktop)
+      description: Windows + Antigravity Desktop is currently the primary verified platform (runtime requires Node >= 22.13.0; dev/CI requires Node >= 22.18.0).
+      placeholder: "e.g. Windows 11, Node v22.22.0, Antigravity Desktop ..."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: drivers
+    attributes:
+      label: Components Involved
+      options:
+        - label: Antigravity (agy-acp)
+        - label: OpenAI Codex (codex-gpt)
+        - label: Hermes Agent (hermes-acp)
+        - label: Live Board (MCP App)
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Error Message / Diagnostic Output
+      description: Paste only redacted error snippets or `overseer_query` / doctor output. Remove any private paths or tokens.
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checklist
+      options:
+        - label: I have removed all API keys, auth.json contents, tokens, and personal/private file paths from this report.
+          required: true

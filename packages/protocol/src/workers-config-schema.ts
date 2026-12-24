@@ -32,6 +32,16 @@ export const DEFAULT_DRIVER_PRIORITY: readonly CanonicalDriverId[] = Object.free
 
 export const MAX_CUSTOM_PRESETS = 16;
 
+export const DEFAULT_DRIVER_PROBE_TIMEOUT_MS = 15_000;
+export const MIN_DRIVER_PROBE_TIMEOUT_MS = 1_000;
+export const MAX_DRIVER_PROBE_TIMEOUT_MS = 60_000;
+
+export function parseConfiguredProbeTimeoutMs(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) return null;
+  if (value < MIN_DRIVER_PROBE_TIMEOUT_MS || value > MAX_DRIVER_PROBE_TIMEOUT_MS) return null;
+  return value;
+}
+
 export const CUSTOM_PRESET_ID_RE = /^custom-[a-z0-9][a-z0-9-]{0,24}$/;
 const AGY_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const GENERIC_EFFORT_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -41,6 +51,7 @@ export const V2_TOP_LEVEL_KEYS = new Set([
   'schemaVersion',
   'revision',
   'driverPriority',
+  'probeTimeoutMs',
   'slots',
   'presets',
 ]);
@@ -169,6 +180,7 @@ export interface WorkersConfigSnapshot {
   readonly revision: number;
   readonly normalizedFromV1: boolean;
   readonly driverPriority: readonly CanonicalDriverId[];
+  readonly probeTimeoutMs: number | null;
   readonly slots: Readonly<Record<BuiltinSlotId, WorkerSlotSpec>>;
   readonly presets: readonly WorkerSlotSpec[];
   readonly workerWarnings: readonly string[];
@@ -298,6 +310,7 @@ export function createDefaultWorkersConfig(
     revision: 0,
     normalizedFromV1: false,
     driverPriority: DEFAULT_DRIVER_PRIORITY,
+    probeTimeoutMs: null,
     slots: Object.freeze({
       worker: buildBuiltinDefaultSpec('worker'),
       'heavy-worker': buildBuiltinDefaultSpec('heavy-worker'),

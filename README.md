@@ -1,17 +1,105 @@
-# agy-overseer-next
+English | [简体中文](./README.zh-CN.md)
 
-`Pegaiur/agy-overseer` 仓库 `next` 独立空历史（orphan）分支的净室 TypeScript + pnpm workspace 重写工作区，与现役 `agy-overseer`（`main` 分支）并行推进、互不干扰。
+# AGY Overseer (OVSR)
 
-> 当前处于建仓骨架阶段：具体重写计划、包拆分方案与首批域 Spec 待后续 3+1 沙龙定稿后落盘。
+[![Latest Release](https://img.shields.io/github/v/release/Pegaiur/agy-overseer)](https://github.com/Pegaiur/agy-overseer/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js Runtime](https://img.shields.io/badge/Runtime-Node.js%20%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#platform--compatibility)
 
-## 代理与协作入口
+A local multi-agent collaboration plugin for **Antigravity Desktop** — orchestrate **Antigravity, OpenAI Codex, and Hermes Agent** together from one chat, with independent blind reviews, safe workspace concurrency protection, and a built-in zero-framework live board.
 
-- 规则、硬红线与活体 Spec 索引见 [AGENTS.md](./AGENTS.md)。
+**v5.0.0** is a clean-room TypeScript 7-package workspace rewrite that preserves the zero-`node_modules` 11-file static plugin distribution and atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers.
 
-## 常用命令
+---
 
-```bash
-pnpm typecheck   # 全仓 TypeScript 类型校验（tsc --noEmit）
-pnpm test        # 运行测试（Node 22 原生类型擦除直跑 .ts）
-pnpm test:spec   # 运行轻量 Spec 索引与路径守卫
+## What You Can Do
+
+- **Mix the Best Models for Each Role**: Pair Antigravity (`agy-acp`), OpenAI Codex (`codex-gpt`), and Hermes Agent (`hermes-acp`) in the same workflow. Customize built-in slots, custom presets, and `driverPriority` anytime via `workers.json` without restarting — OVSR never silently downgrades your model or switches drivers behind your back.
+- **Run True Independent Blind Reviews**: Keep implementation and review cleanly separated. Reviewers start in fresh isolated sessions to inspect actual changes (from live workspace edits or frozen worktree diffs), never see each other's replies before broadcast, and support opt-in automatic rework & re-review loops (`maxReworks > 0` when remaining run budget satisfies `1 + reviewers.length`).
+- **Collaborate Safely on Your Local Repo**: All file access and command approvals stay in your host harness. Concurrent writes in the same checkout return `BUSY` instead of overwriting each other, Git worktrees are never created without your explicit approval, and OVSR never runs `git merge` or `git push` automatically.
+- **Track Everything on a Live Visual Board**: Open the built-in single-file MCP App board to inspect active runs, multi-round timelines, diffs, reports, and decisions waiting for you — with one-click jumps to your workspace (and to Codex threads when a persistent session is available).
+
+---
+
+## Collaboration Modes
+
+Describe what you want in plain language — OVSR selects and coordinates the right pattern:
+
+| Mode | Best For | How It Works |
+| :--- | :--- | :--- |
+| **Single Task** (`single`) | Focused tasks | Delegate one research, implementation, or review task to a chosen worker. |
+| **Multi-Agent Consult** (`consult`) | Comparing options | Ask multiple workers in parallel (optionally blind) and gather all answers together. |
+| **Blind Review Loop** (`review_loop`) | Shipping reliable code | Author implements → independent blind reviewer checks → optional automatic rework & re-review (`maxReworks > 0`) until approved or ready for your ruling. |
+| **Roundtable Salon** (`salon`) | Deep design debates | Multi-seat discussion (sequential or blind-first) that converges on unanimous agreement or pauses at the round limit for your decision. |
+
+---
+
+## Quick Start (3 Steps)
+
+**End-user runtime requirements**: Windows, **Antigravity Desktop App**, and **Node.js `>= 22.13.0`** (optional: `codex`, `hermes`, and `git` for cross-engine workers and worktree isolation).
+**Development / CI requirements**: **Node.js `>= 22.18.0`** (native TypeScript Type Stripping), `pnpm`, and `typescript >= 5.8`.
+
+### 1. Download the Release Bundle
+
+Go to [Latest Release](https://github.com/Pegaiur/agy-overseer/releases/latest) and download **`agy-overseer-v<version>-win-local.zip`** and its matching **`.sha256`** file.
+
+> Download the prebuilt `*-win-local.zip` asset — **not** GitHub's *Source code (zip)*.
+
+### 2. Verify & Extract
+
+Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.0.0`):
+
+```powershell
+$zip = "agy-overseer-v<version>-win-local.zip"
+(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+Get-Content "$zip.sha256"
 ```
+
+After confirming the SHA-256 hashes match, extract into your plugins folder (for an automated verification script and the **`v4.4.x → v5.0.0` upgrade & rollback redlines**, see [INSTALL.md](./INSTALL.md)):
+
+```powershell
+$pluginsDir = Join-Path $env:USERPROFILE ".gemini\config\plugins"
+New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
+Expand-Archive -Path $zip -DestinationPath $pluginsDir -Force
+```
+
+Verify that `%USERPROFILE%\.gemini\config\plugins\agy-overseer\plugin.json` exists directly inside `agy-overseer\`.
+
+### 3. Enable & Try Your First Prompt
+
+1. Open **Antigravity Desktop App** → **Installed** plugins and enable **AGY Overseer**.
+2. Run a safe read-only check in chat:
+
+   > "Open the Overseer board and show my workspace and available workers without running a task."
+
+3. Ready to collaborate? Try prompts like:
+   - *"Use OVSR to implement this fix and run an independent blind review before finishing."*
+   - *"Use OVSR to ask two different models to compare migration options in parallel without seeing each other's answers."*
+   - *"Use OVSR to do a read-only deep dive into why this module fails and summarize the root cause."*
+
+Need upgrade/rollback steps or custom worker/model routing? See [INSTALL.md](./INSTALL.md) and [workers-config.md](./plugin/skills/overseer/workers-config.md).
+
+---
+
+## Platform & Compatibility
+
+- **Platform**: Verified end-to-end on **Windows with Antigravity Desktop** (Windows-only primary target). **macOS and Linux are not live-verified** (only cross-platform pure logic unit tests and static build smoke checks run on Linux CI).
+- **Node.js Baselines**:
+  - **End-user static plugin runtime**: Targets **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, zero runtime `node_modules`; verified on **Node.js 22.22.x**; standalone `22.13.x` live regression is tracked in [runtime-packaging.md](./docs/specs/runtime-packaging.md)).
+  - **Source development & CI**: Requires **Node.js `>= 22.18.0`** (native unflagged TypeScript Type Stripping + `node:test`).
+- **Optional Engines**: Works out of the box in AGY-only mode. **Codex** (`gpt-expert`) works once `codex` CLI is available (`CODEX_CLI_PATH` or `PATH` / Codex Desktop auto-discovery). **Hermes Agent** is supported as a verified Windows worker once `hermes` CLI is installed and configured in [workers-config.md](./plugin/skills/overseer/workers-config.md) (standalone Hermes coordinator mode is not live-verified).
+- **UI Language**: The built-in live board and bundled prompts are currently **Chinese-first** (`zh-CN`). Community i18n contributions are welcome.
+- **Self-Contained & Non-Intrusive**: Ships as an 11-file prebuilt static bundle with zero runtime `node_modules` and never modifies your existing `~/.codex` or global Antigravity config.
+
+---
+
+## Docs & License
+
+- **Users**: [Installation, Upgrade & Rollback](./INSTALL.md) · [Worker & Model Configuration](./plugin/skills/overseer/workers-config.md) · [Changelog](./CHANGELOG.md)
+- **Developers & Architecture**: [Runtime & Packaging Spec](./docs/specs/runtime-packaging.md) · [Kernel & Store Spec](./docs/specs/kernel-store.md) · [Drivers Spec](./docs/specs/drivers.md) · [Case Protocol Spec](./docs/specs/case-protocol.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
+- **License**: [MIT](./LICENSE) · [Third-Party Notices](./NOTICE)
+
+*AGY Overseer is an independent, unofficial open-source project and is not affiliated with, endorsed by, or sponsored by Google (Antigravity / Gemini), OpenAI (Codex / GPT), Nous Research (Hermes Agent), or the Model Context Protocol maintainers.*
+
+<!-- For coding agents: see AGENTS.md (development) or INSTALL.md (release installation) -->

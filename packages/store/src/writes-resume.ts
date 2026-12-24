@@ -39,6 +39,7 @@ import {
   loadLastFailedReviewMembers,
   loadLatestSegmentExitFact,
   loadSegmentConfirmedResumePlan,
+  resolveCurrentSolicitFlags,
   type ResumeRunRow,
 } from './writes-resume-context.ts';
 
@@ -266,6 +267,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         preRefundForPlan += currentHoldsMap[String(id)] ?? 0;
       }
     }
+    const solicitFlags = resolveCurrentSolicitFlags(db, caseId, caseRow.current_q, exitFact);
     const basePlanArgs = {
       plan,
       caseState: caseRow.state,
@@ -284,7 +286,15 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       lastRun: lastRunHint,
       salon: salonHint,
       nextReworkCycle: cycleStats.nextCycle,
-      isBlindConsult: caseRow.template === 'consult' && plan.independentReview,
+      isBlindConsult:
+        caseRow.template === 'consult' &&
+        (solicitFlags.currentSolicitBlind ?? plan.independentReview),
+      ...(solicitFlags.currentSolicitBlind !== undefined
+        ? { currentSolicitBlind: solicitFlags.currentSolicitBlind }
+        : {}),
+      ...(solicitFlags.currentSolicitPublished !== undefined
+        ? { currentSolicitPublished: solicitFlags.currentSolicitPublished }
+        : {}),
     };
 
     let resolvedPlan: ResolvedResumePlan;

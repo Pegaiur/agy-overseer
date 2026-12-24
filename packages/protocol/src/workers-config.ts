@@ -7,7 +7,10 @@ import {
   BUILTIN_SLOT_IDS,
   CUSTOM_PRESET_ID_RE,
   DEFAULT_DRIVER_PRIORITY,
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   MAX_CUSTOM_PRESETS,
+  MAX_DRIVER_PROBE_TIMEOUT_MS,
+  MIN_DRIVER_PROBE_TIMEOUT_MS,
   V1_PRESET_ALLOWED_KEYS,
   V1_SLOT_ALLOWED_KEYS,
   V1_TOP_LEVEL_KEYS,
@@ -25,6 +28,7 @@ import {
   isValidWorkerModelSlug,
   normalizeDriverPriority,
   normalizeLabelOrHint,
+  parseConfiguredProbeTimeoutMs,
   type BuiltinSlotId,
   type WorkerExecutionSnapshot,
   type WorkerMemoryScope,
@@ -36,7 +40,10 @@ export {
   BUILTIN_SLOT_DEFAULTS,
   BUILTIN_SLOT_IDS,
   DEFAULT_DRIVER_PRIORITY,
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   MAX_CUSTOM_PRESETS,
+  MAX_DRIVER_PROBE_TIMEOUT_MS,
+  MIN_DRIVER_PROBE_TIMEOUT_MS,
   WORKER_DRIVER_META,
   WORKER_MEMORY_SCOPES,
   createDefaultWorkersConfig,
@@ -44,6 +51,7 @@ export {
   isValidWorkerEffort,
   isValidWorkerModelSlug,
   normalizeDriverPriority,
+  parseConfiguredProbeTimeoutMs,
   type BuiltinSlotId,
   type WorkerExecutionSnapshot,
   type WorkerMemoryScope,
@@ -276,11 +284,11 @@ function parseV1ConfigToV2InMemory(
   const warnings: string[] = [];
   for (const key of Object.keys(raw)) {
     if (!V1_TOP_LEVEL_KEYS.has(key)) {
-      if (key === 'driverPriority') {
+      if (key === 'driverPriority' || key === 'probeTimeoutMs') {
         const fb = previous ?? createDefaultWorkersConfig();
         return Object.freeze({
           ...fb,
-          workerWarnings: Object.freeze([...fb.workerWarnings, 'v1_rejects_v2_field:driverPriority']),
+          workerWarnings: Object.freeze([...fb.workerWarnings, `v1_rejects_v2_field:${key}`]),
         });
       }
       warnings.push(`unknown_top_level_field:${key}`);
@@ -378,6 +386,7 @@ function parseV1ConfigToV2InMemory(
     revision,
     normalizedFromV1: true,
     driverPriority: DEFAULT_DRIVER_PRIORITY,
+    probeTimeoutMs: null,
     slots: Object.freeze(slotMap),
     presets: Object.freeze(presets),
     workerWarnings: Object.freeze(warnings),
@@ -417,6 +426,15 @@ export function parseWorkersConfig(
   }
 
   const driverPriority = normalizeDriverPriority(raw['driverPriority'], warnings);
+  let probeTimeoutMs: number | null = null;
+  if (raw['probeTimeoutMs'] !== undefined) {
+    const parsedTimeout = parseConfiguredProbeTimeoutMs(raw['probeTimeoutMs']);
+    if (parsedTimeout === null) {
+      warnings.push('invalid_probe_timeout_ms:fallback_default');
+    } else {
+      probeTimeoutMs = parsedTimeout;
+    }
+  }
   const slotMap: Record<BuiltinSlotId, WorkerSlotSpec> = {
     worker: buildBuiltinDefaultSpec('worker'),
     'heavy-worker': buildBuiltinDefaultSpec('heavy-worker'),
@@ -477,6 +495,7 @@ export function parseWorkersConfig(
     revision,
     normalizedFromV1: false,
     driverPriority,
+    probeTimeoutMs,
     slots: Object.freeze(slotMap),
     presets: Object.freeze(presets),
     workerWarnings: Object.freeze(warnings),

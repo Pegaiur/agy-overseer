@@ -6,8 +6,7 @@ import type {
   DeliveredContextMetadata,
   SourceContextMode,
 } from '@ovsr/protocol';
-import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
-import { truncateUtf8Safe } from './worktree-diff-parse.ts';
+import { foldPathKey, isWithinRootWin, normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import {
   extractDeliveryBasis,
   inspectFrozenArchiveGapsForGptDefault,
@@ -18,6 +17,7 @@ import {
   MAX_REPLIES_TOTAL_CHARS,
   nonEmptyStr as nonEmpty,
   normalizeEntryPaths,
+  readBoundedUtf8FileSync,
   resolveReplyBody,
   sameStringList,
   truncateUtf16Safe,
@@ -231,7 +231,7 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
     const visibleReplies = input.replies.filter((r) => !isReplyHidden(r));
     if (visibleReplies.length > 0) {
       const resolved = visibleReplies.map((reply, originalIndex) => {
-        const body = resolveReplyBody(reply);
+        const body = resolveReplyBody(reply, input.runsDir);
         if (body.gap) {
           gaps.push(body.gap);
           incomplete = true;
@@ -451,8 +451,23 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
   let reportClipped: { readonly text: string; readonly truncated: boolean } | null = null;
   if (hasReportFile && reportPath) {
     try {
-      const rawReport = fs.readFileSync(reportPath, 'utf8').trim();
-      reportClipped = truncateUtf8Safe(rawReport, maxBytes);
+      if (effectiveRunsDir) {
+        const realRunsRoot = realpathSafe(effectiveRunsDir);
+        const realReport = realpathSafe(reportPath);
+        if (
+          !isWithinRootWin(realReport, realRunsRoot) ||
+          foldPathKey(realReport) === foldPathKey(realRunsRoot) ||
+          fs.lstatSync(reportPath).isSymbolicLink()
+        ) {
+          return {
+            ok: false,
+            reason: 'source_report_escape',
+            message: `上游来源报告路径越界或为符号链接，已拒绝读取：${sourceRun.runId}`,
+          };
+        }
+      }
+      const bounded = readBoundedUtf8FileSync(reportPath, maxBytes);
+      reportClipped = { text: bounded.text.trim(), truncated: bounded.truncated };
     } catch (err) {
       return {
         ok: false,

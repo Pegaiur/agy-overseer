@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { foldPathKey } from '@ovsr/platform';
 import { parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 
 export type OpenReadOnlyDb = (filePath: string) => SqliteDatabaseLike;
@@ -409,6 +410,99 @@ function readPostsSequence(db: SqliteDatabaseLike): number {
   }
 }
 
+function normalizeLegacyRepoKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  const match = /^([a-z0-9_-]+):(.*)$/i.exec(trimmed);
+  if (match) {
+    const prefix = match[1]!.toLowerCase() === 'git-common' ? 'git' : match[1]!.toLowerCase();
+    return `${prefix}:${foldPathKey(match[2]!)}`;
+  }
+  return foldPathKey(trimmed);
+}
+
+/** 优先从旧案 config_json.workspace.checkoutRoot 提取真实检出根（v4.4.1 子目录发起时 project_root 为子目录 frozenCwd）。 */
+function extractLegacyCaseCheckoutRoot(row: {
+  readonly config_json?: unknown;
+  readonly project_root?: unknown;
+}): string | null {
+  if (typeof row.config_json === 'string' && row.config_json.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(row.config_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const ws = (parsed as Record<string, unknown>)['workspace'];
+        if (ws && typeof ws === 'object' && !Array.isArray(ws)) {
+          const wsRoot = (ws as Record<string, unknown>)['checkoutRoot'];
+          if (typeof wsRoot === 'string' && wsRoot.trim().length > 0) {
+            return wsRoot.trim();
+          }
+        }
+      }
+    } catch {
+      // 旧配置无法解析时回退 project_root
+    }
+  }
+  const projectRoot = typeof row.project_root === 'string' ? row.project_root.trim() : '';
+  return projectRoot.length > 0 ? projectRoot : null;
+}
+
+/** 从历史 owner_case_id / runs->cases 关联或同 repo_key direct 工作区确定性恢复旧 worktree 缺失的 sourceCheckoutRoot。 */
+function recoverLegacyWorktreeSourceRoot(
+  db: SqliteDatabaseLike,
+  row: Record<string, unknown>,
+  directRootsByRepo: ReadonlyMap<string, ReadonlyMap<string, string>>,
+): string | null {
+  const checkoutRoot = typeof row['checkout_root'] === 'string' ? row['checkout_root'].trim() : '';
+  const wtFold = checkoutRoot.length > 0 ? foldPathKey(checkoutRoot) : '';
+
+  const ownerCaseId = typeof row['owner_case_id'] === 'string' ? row['owner_case_id'].trim() : '';
+  if (ownerCaseId.length > 0) {
+    const ownerRow = db
+      .prepare(`SELECT project_root, config_json FROM _v43_cases WHERE id = ?`)
+      .get(ownerCaseId) as { project_root?: unknown; config_json?: unknown } | undefined;
+    const ownerRoot = ownerRow ? extractLegacyCaseCheckoutRoot(ownerRow) : null;
+    if (ownerRoot && foldPathKey(ownerRoot) !== wtFold) {
+      return ownerRoot;
+    }
+  }
+
+  const wsId = typeof row['id'] === 'string' ? row['id'] : '';
+  if (wsId.length > 0) {
+    const runCaseRows = db
+      .prepare(
+        `SELECT DISTINCT c.project_root, c.config_json
+         FROM _v43_runs r
+         JOIN _v43_cases c ON c.id = r.case_id
+         WHERE r.workspace_id = ?`,
+      )
+      .all(wsId) as Array<{ project_root?: unknown; config_json?: unknown }>;
+    const uniqueByFold = new Map<string, string>();
+    for (const r of runCaseRows) {
+      const root = extractLegacyCaseCheckoutRoot(r);
+      if (!root) continue;
+      const folded = foldPathKey(root);
+      if (folded !== wtFold && !uniqueByFold.has(folded)) {
+        uniqueByFold.set(folded, root);
+      }
+    }
+    if (uniqueByFold.size === 1) {
+      return [...uniqueByFold.values()][0]!;
+    }
+  }
+
+  const rawRepoKey = typeof row['repo_key'] === 'string' ? row['repo_key'].trim() : '';
+  if (rawRepoKey.length > 0) {
+    const directCandidates = directRootsByRepo.get(normalizeLegacyRepoKey(rawRepoKey));
+    if (directCandidates) {
+      const filtered = [...directCandidates.entries()].filter(([folded]) => folded !== wtFold);
+      if (filtered.length === 1) {
+        return filtered[0]![1];
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * 将现役 v4.3.0 SQLite 账本原子迁移为 v5 规范 DDL：
  * 1. 先强检受支持的 v4.3.0 DDL（精确 4 表 STRICT、全部 INTEGER 时间列、合法 posts.kind 枚举与行）；
@@ -481,12 +575,55 @@ export function migrateLegacyV43Schema(
           owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const row of db.prepare('SELECT * FROM _v43_workspaces').all() as Array<Record<string, unknown>>) {
+      const legacyWorkspaces = db
+        .prepare('SELECT * FROM _v43_workspaces')
+        .all() as Array<Record<string, unknown>>;
+      const directRootsByRepo = new Map<string, Map<string, string>>();
+      for (const row of legacyWorkspaces) {
+        if (row['kind'] !== 'direct') continue;
+        const rk =
+          typeof row['repo_key'] === 'string' && row['repo_key'].trim().length > 0
+            ? row['repo_key'].trim()
+            : typeof row['checkout_key'] === 'string'
+              ? row['checkout_key'].trim()
+              : '';
+        const cr = typeof row['checkout_root'] === 'string' ? row['checkout_root'].trim() : '';
+        if (!rk || !cr) continue;
+        const normRk = normalizeLegacyRepoKey(rk);
+        let bucket = directRootsByRepo.get(normRk);
+        if (!bucket) {
+          bucket = new Map<string, string>();
+          directRootsByRepo.set(normRk, bucket);
+        }
+        const foldedCr = foldPathKey(cr);
+        if (!bucket.has(foldedCr)) bucket.set(foldedCr, cr);
+      }
+      for (const row of legacyWorkspaces) {
+        const rawLifecycle =
+          typeof row['lifecycle_json'] === 'string' && row['lifecycle_json'].length > 0
+            ? row['lifecycle_json']
+            : '{}';
+        let lifecycleJson = rawLifecycle;
+        if (row['kind'] === 'worktree') {
+          const parsedLifecycle = parseJsonObject(rawLifecycle);
+          const hasSourceRoot =
+            typeof parsedLifecycle['sourceCheckoutRoot'] === 'string' &&
+            parsedLifecycle['sourceCheckoutRoot'].trim().length > 0;
+          if (!hasSourceRoot) {
+            const recoveredRoot = recoverLegacyWorktreeSourceRoot(db, row, directRootsByRepo);
+            if (recoveredRoot) {
+              lifecycleJson = JSON.stringify({
+                ...parsedLifecycle,
+                sourceCheckoutRoot: recoveredRoot,
+              });
+            }
+          }
+        }
         insertWs.run(
           row['id'], row['checkout_key'], row['checkout_root'],
           typeof row['repo_key'] === 'string' && row['repo_key'].length > 0 ? row['repo_key'] : row['checkout_key'],
           row['kind'], row['base_commit'] ?? null, row['owner_case_id'] ?? null, row['writer_run_id'] ?? null,
-          typeof row['lifecycle_json'] === 'string' && row['lifecycle_json'].length > 0 ? row['lifecycle_json'] : '{}',
+          lifecycleJson,
           toIsoTimestamp(row['created_at'], fallbackIso),
           toIsoTimestamp(row['updated_at'], fallbackIso),
         );

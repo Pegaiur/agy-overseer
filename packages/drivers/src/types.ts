@@ -26,13 +26,19 @@ export type {
 
 export interface DriverRunHandle extends DriverRunHandlePort {}
 
+export interface DriverAdapterProbeOptions {
+  readonly timeoutMs?: number;
+}
+
 export interface DriverAdapter extends DriverPort {
   readonly id: string;
   readonly label: string;
   readonly transport: 'acp' | 'stdio' | 'fake';
   readonly implemented: boolean;
   readonly capabilities: DriverCapabilitiesPort & PartialDriverCapabilities;
-  probe?(): Promise<Partial<DriverProbeResult> & { readonly available: boolean }> | (Partial<DriverProbeResult> & { readonly available: boolean });
+  probe?(
+    options?: DriverAdapterProbeOptions,
+  ): Promise<Partial<DriverProbeResult> & { readonly available: boolean }> | (Partial<DriverProbeResult> & { readonly available: boolean });
   start(context: DriverStartContextPort): Promise<DriverRunHandle>;
   dispose?(): Promise<void> | void;
 }

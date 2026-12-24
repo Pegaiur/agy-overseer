@@ -7,12 +7,18 @@ import path from 'node:path';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { buildWorkerEnv } from './env.ts';
 import {
+  classifyProbeStopError,
   isExecutableFile,
   resolveExecutable,
   type ExecutableFsLike,
+  type ProbeStopInfo,
 } from './executable.ts';
+import {
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
+  resolveDriverProbeTimeoutMs,
+} from './probe-config.ts';
 
-export const DEFAULT_HERMES_PROBE_TIMEOUT_MS = 2_500;
+export const DEFAULT_HERMES_PROBE_TIMEOUT_MS = DEFAULT_DRIVER_PROBE_TIMEOUT_MS;
 
 export type HermesMemoryScope = 'run' | 'case' | 'project' | 'worker';
 
@@ -23,6 +29,7 @@ export interface ResolveHermesExecutableOptions {
   readonly homeDir?: string;
   readonly commonPaths?: readonly string[];
   readonly fsOps?: ExecutableFsLike;
+  readonly onTimeout?: (info: ProbeStopInfo) => void;
 }
 
 export interface HermesCliProbeResult {
@@ -125,9 +132,9 @@ function buildDefaultCommonHermesPaths(
 
 /**
  * 解析 Hermes CLI 可执行文件：
- * 1. 优先 HERMES_CLI_PATH；
- * 2. 常见安装路径（若显式传入 commonPaths 则按其覆盖，未传自定义 env 时回退 os.homedir()）；
- * 3. PATH 扫描。
+ * 1. 优先显式 HERMES_CLI_PATH；
+ * 2. PATH 扫描；
+ * 3. 常见安装路径（若显式传入 commonPaths 则按其覆盖，未传自定义 env 时回退 os.homedir()）。
  */
 export function resolveHermesExecutable(
   options: ResolveHermesExecutableOptions = {},
@@ -135,10 +142,19 @@ export function resolveHermesExecutable(
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
 
+  let stopInfo: ProbeStopInfo | null = null;
+  const markStop = (info: ProbeStopInfo) => {
+    if (!stopInfo) {
+      stopInfo = info;
+      options.onTimeout?.(info);
+    }
+  };
+
   const explicit = getEnvCaseInsensitive(env, 'HERMES_CLI_PATH')?.trim();
   const exeCheckOpts = {
     env,
     platform,
+    onTimeout: markStop,
     ...(options.fsOps ? { fsOps: options.fsOps } : {}),
   };
   if (explicit && explicit.length > 0) {
@@ -147,9 +163,18 @@ export function resolveHermesExecutable(
       cwd: options.cwd,
     });
     if (resolvedExplicit) return resolvedExplicit;
+    if (stopInfo) return null;
     if (isExecutableFile(explicit, exeCheckOpts)) return explicit;
     return null;
   }
+
+  const fromPath = resolveExecutable('hermes', {
+    ...exeCheckOpts,
+    cwd: options.cwd,
+  });
+  if (fromPath) return fromPath;
+  // PATH 阶段遇超时/中止严禁继续降级到常见安装路径旧副本
+  if (stopInfo) return null;
 
   const fallbackHome = options.env ? undefined : os.homedir();
   const candidates =
@@ -163,12 +188,10 @@ export function resolveHermesExecutable(
     if (isExecutableFile(trimmed, exeCheckOpts)) {
       return trimmed;
     }
+    if (stopInfo) return null;
   }
 
-  return resolveExecutable('hermes', {
-    ...exeCheckOpts,
-    cwd: options.cwd,
-  });
+  return null;
 }
 
 function defaultExecHermesProbe(
@@ -255,12 +278,59 @@ function defaultExecHermesProbe(
 export async function probeHermesCli(
   options: ProbeHermesCliOptions = {},
 ): Promise<HermesCliProbeResult> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_HERMES_PROBE_TIMEOUT_MS;
+  if (options.signal?.aborted) {
+    return {
+      available: false,
+      exe: null,
+      reason: 'ABORTED',
+      warnings: ['hermes_probe_failed'],
+    };
+  }
+
   const env = options.env ?? process.env;
+  const timeoutMs = resolveDriverProbeTimeoutMs({
+    explicitMs: options.timeoutMs,
+    env,
+  });
   const resolveFn = options.resolveExe ?? resolveHermesExecutable;
-  const exe = resolveFn(options);
+  let resolveStop: ProbeStopInfo | null = null;
+  const callerOnTimeout = options.onTimeout;
+  const onResolveTimeout = (info: ProbeStopInfo) => {
+    if (!resolveStop) resolveStop = info;
+    callerOnTimeout?.(info);
+  };
+
+  let exe: string | null = null;
+  try {
+    exe = resolveFn({
+      ...options,
+      onTimeout: onResolveTimeout,
+    });
+  } catch (err) {
+    const stop = classifyProbeStopError(err);
+    if (stop) {
+      onResolveTimeout(stop);
+    } else {
+      return {
+        available: false,
+        exe: null,
+        reason: 'hermes_probe_failed',
+        warnings: ['hermes_probe_failed'],
+      };
+    }
+  }
 
   if (!exe) {
+    const stop = resolveStop as ProbeStopInfo | null;
+    if (stop !== null || options.signal?.aborted) {
+      const timedOut = Boolean(stop?.timedOut) && !options.signal?.aborted;
+      return {
+        available: false,
+        exe: null,
+        reason: timedOut ? 'ETIMEDOUT' : 'ABORTED',
+        warnings: ['hermes_probe_failed'],
+      };
+    }
     return {
       available: false,
       exe: null,

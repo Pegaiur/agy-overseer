@@ -259,7 +259,7 @@ export class AgyWireUsageTracker {
       }
     }
 
-    // 检测终帧是否存在未观测尾步
+    // 检测终帧是否存在未观测尾步（含 trusted 缺失该字段但终帧出现正值的情形）
     let hasUnobservedTail = false;
     if (hasFinal) {
       if (!hasObserved) {
@@ -268,8 +268,8 @@ export class AgyWireUsageTracker {
         hasUnobservedTail = STEP_DELTA_KEYS.some(
           (k) =>
             finalCum[k] !== undefined &&
-            this.#trusted[k] !== undefined &&
-            finalCum[k]! > this.#trusted[k]!,
+            ((this.#trusted[k] === undefined && finalCum[k]! > 0) ||
+              (this.#trusted[k] !== undefined && finalCum[k]! > this.#trusted[k]!)),
         );
       }
     }

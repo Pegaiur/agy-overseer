@@ -25,7 +25,7 @@ import type {
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
-import { isStopEvidenceSettled } from '@ovsr/platform';
+import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 
 export const SUMMARY_PREVIEW_LIMIT = 180;
 export const REPORT_PREVIEW_LIMIT = 400;
@@ -41,6 +41,32 @@ export class CancelledBeforeSendAbort extends Error {
 
 export interface RunArtifactWriter {
   writeReport(runId: string, content: string): Promise<string | null> | string | null;
+}
+
+export interface EngineActivityCounts {
+  readonly activeRuns: number;
+  readonly activeCases: number;
+  readonly waitingCases: number;
+  readonly inFlightTasks: number;
+}
+
+export interface EngineRuntimeCounts {
+  readonly activeHandles: number;
+  readonly runTasks: number;
+  readonly runQueues: number;
+  readonly pendingHandovers: number;
+  readonly peerGrants: number;
+  readonly peerChildWaiters: number;
+  readonly peerChildToParent: number;
+}
+
+export interface MultiSettlementExtras {
+  readonly artifactPath: string | null;
+  readonly artifactWriteFailed: boolean;
+  readonly artifactErrorMsg: string | undefined;
+  readonly freezeResult: WorktreeFreezeResult | null;
+  readonly reviewBasis: ReviewBasis | null;
+  readonly rawReport: string | undefined;
 }
 
 export function truncateText(text: string | undefined, maxChars: number): string | undefined {
@@ -89,11 +115,37 @@ export function raceWithTimeout(
 }
 
 export function createFsArtifactWriter(runsDir: string): RunArtifactWriter {
+  const realRunsRoot = realpathSafe(runsDir);
   return {
     writeReport(runId: string, content: string): string {
-      const dir = path.join(runsDir, runId);
-      fs.mkdirSync(dir, { recursive: true });
+      if (
+        typeof runId !== 'string' ||
+        runId.length === 0 ||
+        runId === '.' ||
+        runId === '..' ||
+        /[\\/\x00-\x1f\x7f]/.test(runId)
+      ) {
+        throw new Error(`非法 runId，拒绝越界写入报告：${JSON.stringify(runId)}`);
+      }
+      const expectedDir = path.join(realRunsRoot, runId);
+      if (
+        !isWithinRootWin(expectedDir, realRunsRoot) ||
+        foldPathKey(expectedDir) === foldPathKey(realRunsRoot)
+      ) {
+        throw new Error('报告目录超出 runsDir 边界，已拒绝写入。');
+      }
+      if (fs.existsSync(expectedDir) && fs.lstatSync(expectedDir).isSymbolicLink()) {
+        throw new Error('报告目录不得为符号链接或 Junction。');
+      }
+      fs.mkdirSync(expectedDir, { recursive: true });
+      const dir = realpathSafe(expectedDir);
+      if (foldPathKey(dir) !== foldPathKey(expectedDir)) {
+        throw new Error('报告目录真实路径偏离预期 runsDir 边界，已拒绝写入。');
+      }
       const filePath = path.join(dir, 'report.md');
+      if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
+        throw new Error('report.md 不得为符号链接。');
+      }
       const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(tmpPath, content, 'utf8');
       fs.renameSync(tmpPath, filePath);

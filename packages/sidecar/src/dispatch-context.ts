@@ -44,24 +44,14 @@ import type {
   StartSingleCaseLaunchMeta,
 } from './dispatch-parse.ts';
 
-export {
-  parseSingleDispatchPlan,
-  type LaunchRunRequest,
-  type StartSingleCaseLaunchMeta,
-} from './dispatch-parse.ts';
-
+export { parseSingleDispatchPlan, type LaunchRunRequest, type StartSingleCaseLaunchMeta } from './dispatch-parse.ts';
 import {
-  collectRepoProjectIdAliases,
-  deriveProjectId,
-  normalizeRepoIdentity,
-  resolveProjectIdForRepo,
+  collectRepoProjectIdAliases, deriveProjectId, normalizeRepoIdentity,
+  resolveProjectIdForRepo, resolveReuseWorkspaceSourceRoot,
 } from './project-id.ts';
-
 export {
-  collectRepoProjectIdAliases,
-  deriveProjectId,
-  normalizeRepoIdentity,
-  resolveProjectIdForRepo,
+  collectRepoProjectIdAliases, deriveProjectId, normalizeRepoIdentity,
+  resolveProjectIdForRepo, resolveReuseWorkspaceSourceRoot,
 };
 
 export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
@@ -160,10 +150,11 @@ export async function dispatchSingleByWorkspaceMode(params: {
       );
     }
 
+    const recoveredSourceRoot = resolveReuseWorkspaceSourceRoot({ store, workspace: existingWs });
     let expectedCheckoutRoot: string | undefined =
-      typeof existingWs.lifecycle['sourceCheckoutRoot'] === 'string' &&
-      existingWs.lifecycle['sourceCheckoutRoot'].length > 0
-        ? existingWs.lifecycle['sourceCheckoutRoot']
+      existingWs.kind === 'worktree' &&
+      foldPathKey(recoveredSourceRoot) !== foldPathKey(existingWs.checkoutRoot)
+        ? recoveredSourceRoot
         : undefined;
     let projectRoot = expectedCheckoutRoot ?? existingWs.checkoutRoot;
     let projectId = resolveProjectIdForRepo({
@@ -488,7 +479,11 @@ export function prepareSingleDispatchPromptContext(params: {
     typeof params.resumeMessage === 'string' && params.resumeMessage.trim().length > 0
       ? `[协调者补充指令]\n${params.resumeMessage.trim()}`
       : '';
-  const bodyParts = [wrappedCase, params.brief, resumeBlock].filter((s) => s.length > 0);
+  // wrappedCase 已包含 [委托简报]，首轮不再重复拼接整段 params.brief
+  const tailInstruction =
+    resumeBlock ||
+    (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
+  const bodyParts = [wrappedCase, tailInstruction].filter((s) => s.length > 0);
   const rawPrompt = bodyParts.join('\n\n');
   const images: readonly ImageAttachmentSpec[] | undefined =
     effectiveImagePaths && effectiveImagePaths.length > 0
@@ -702,7 +697,9 @@ export async function prepareRunBeforeDriverStart(params: {
       const sameRoot =
         foldPathKey(resolvedWorktree.checkoutRoot) ===
         foldPathKey(req.expectedLockedCheckout.checkoutRoot);
-      const sameKey = resolvedWorktree.checkoutKey === req.expectedLockedCheckout.checkoutKey;
+      const sameKey =
+        normalizeRepoIdentity(resolvedWorktree.checkoutKey) ===
+        normalizeRepoIdentity(req.expectedLockedCheckout.checkoutKey);
       if (!sameRoot || !sameKey) {
         return {
           ok: false,

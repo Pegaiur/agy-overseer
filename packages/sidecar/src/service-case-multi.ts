@@ -27,6 +27,7 @@ import {
   collectRepoProjectIdAliases,
   normalizeRepoIdentity,
   resolveProjectIdForRepo,
+  resolveReuseWorkspaceSourceRoot,
   type WorktreeManager,
 } from './dispatch-context.ts';
 import { handleFullQueryView } from './service-query.ts';
@@ -257,6 +258,10 @@ export async function handleMultiTemplateCaseStart(params: {
     effectiveIsoEarly === 'worktree' ||
     (rawWsObj?.['mode'] === 'reuse' && reuseWsEarly?.kind === 'worktree');
 
+  const probeCache = new Map<
+    string,
+    Awaited<ReturnType<NonNullable<DriverRegistryPort['probe']>>> | undefined
+  >();
   const resolvedMembers: RawCaseMemberInput[] = [];
   const intentMembers: RawCaseMemberInput[] = [];
   const explicitAdapterByMember: Record<string, string | null> = {};
@@ -270,6 +275,7 @@ export async function handleMultiTemplateCaseStart(params: {
         loaded: loadedWorkers,
         workerId: slotSelector,
         drivers,
+        probeCache,
         overrides: {
           ...(m.model ? { model: m.model } : {}),
           ...(m.thoughtLevel ? { thoughtLevel: m.thoughtLevel } : {}),
@@ -356,7 +362,6 @@ export async function handleMultiTemplateCaseStart(params: {
   const needsWorktreeCap =
     compiled.workspaceMode === 'worktree' ||
     (compiled.workspaceMode === 'reuse' && reuseWs?.kind === 'worktree');
-  const probeCache = new Map<string, Awaited<ReturnType<NonNullable<DriverRegistryPort['probe']>>>>();
   for (const m of compiled.members) {
     if (executionSnapshotsByMember[m.id]) continue;
     if (!drivers.hasAdapter(m.adapter)) {
@@ -551,10 +556,7 @@ export async function handleMultiTemplateCaseStart(params: {
         reason: 'workspace_not_found',
       });
     }
-    const sourceRoot =
-      typeof ws.lifecycle['sourceCheckoutRoot'] === 'string' && ws.lifecycle['sourceCheckoutRoot'].length > 0
-        ? ws.lifecycle['sourceCheckoutRoot']
-        : ws.checkoutRoot;
+    const sourceRoot = resolveReuseWorkspaceSourceRoot({ store, workspace: ws });
     const wsProjectId = resolveProjectIdForRepo({
       store,
       repoKey: ws.repoKey,
@@ -575,11 +577,16 @@ export async function handleMultiTemplateCaseStart(params: {
         { reason: 'source_checkout_mismatch' },
       );
     }
-    let effectiveCwd = ws.checkoutRoot;
     let effectiveCwdRel =
       ws.kind === 'worktree' && typeof ws.lifecycle['cwdRel'] === 'string' && ws.lifecycle['cwdRel'].length > 0
         ? (ws.lifecycle['cwdRel'] as string)
         : '.';
+    let effectiveCwd =
+      ws.kind === 'worktree' &&
+      typeof ws.lifecycle['worktreeCwd'] === 'string' &&
+      ws.lifecycle['worktreeCwd'].length > 0
+        ? (ws.lifecycle['worktreeCwd'] as string)
+        : ws.checkoutRoot;
     if (resolvedWorkspace.hasCallerPath) {
       const callerProbe = await probeWorkspaceFn(cwd);
       const callerRoot = foldPathKey(callerProbe.checkoutRoot);
@@ -598,12 +605,6 @@ export async function handleMultiTemplateCaseStart(params: {
         effectiveCwd = callerProbe.cwd;
         effectiveCwdRel = callerProbe.cwdRel;
       }
-    } else if (
-      ws.kind === 'worktree' &&
-      typeof ws.lifecycle['worktreeCwd'] === 'string' &&
-      ws.lifecycle['worktreeCwd'].length > 0
-    ) {
-      effectiveCwd = ws.lifecycle['worktreeCwd'] as string;
     }
 
     assertNotDraining();

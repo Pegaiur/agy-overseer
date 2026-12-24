@@ -133,22 +133,23 @@ function buildActionGuide(params: {
   const isDepth0 = via !== 'ask_reply' && via !== 'handover';
   if (isBlindTurn) {
     // 盲审回合（review / salon_blind / 盲 consult）严格隔离协作者名册与临时直连指引
-  } else if (isDepth0 && inlinePeerActive && allowedAskTargets.length > 0) {
-    lines.push(
-      `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询。`,
-    );
-  } else if (isDepth0 && member) {
-    if (member.canAsk.length > 0) {
+  } else if (isDepth0) {
+    if (inlinePeerActive && allowedAskTargets.length > 0) {
+      lines.push(
+        `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询。`,
+      );
+    } else if (member && member.canAsk.length > 0) {
       lines.push(
         `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${member.canAsk.join(', ')}]）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
       );
     }
-    if (member.canHandover.length > 0) {
+    // handover 仅支持回合末 ovsr-action，即使启用轮内直连也必须向具备 canHandover 的成员暴露交接指引
+    if (member && member.canHandover.length > 0) {
       lines.push(
         `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${member.canHandover.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
       );
     }
-  } else if (!isDepth0) {
+  } else {
     lines.push('当前为深度 1 只读/接手回合，禁止继续发起 ask_peer 或 handover。');
   }
 
@@ -327,12 +328,24 @@ export function buildMultiMemberPromptBundle(params: {
       ? findDeliveryForReview(caseDetail, turnContext)
       : null;
 
+  const consultSolicitPost =
+    stage === 'consult' && turnContext?.solicitPostId && caseDetail
+      ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
+      : undefined;
+  const isConsultBlind =
+    stage === 'consult' &&
+    runInput['resumeKind'] !== 'continue' &&
+    runInput['resumeKind'] !== 'answer_human' &&
+    (consultSolicitPost
+      ? consultSolicitPost.payload['independentReview'] === true
+      : runInput['independentBlind'] === true ||
+        (runInput['independentBlind'] !== false && independentReview));
   const isFormalBlind =
     (stage === 'review' &&
       runInput['resumeKind'] !== 'continue' &&
       (params.plan?.template !== 'review_loop' || params.plan.reviewers.includes(params.memberId))) ||
     stage === 'salon_blind' ||
-    (stage === 'consult' && independentReview);
+    isConsultBlind;
 
   // 先解析全部候选答卷，再对 delta 连续链已读集做精确差集（保留无有效 postId 的答卷，合法空差集保持为空）
   const candidateReplies = caseDetail
@@ -392,6 +405,11 @@ export function buildMultiMemberPromptBundle(params: {
   });
   if (actionGuide) staticGuides.push(actionGuide);
 
+  const priorityReplyPostId =
+    (via === 'ask_return' || stage === 'salon_turn') && replies.length > 0
+      ? replies[replies.length - 1]?.id
+      : undefined;
+
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -407,6 +425,7 @@ export function buildMultiMemberPromptBundle(params: {
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
     runsDir: params.runsDir,
+    ...(typeof priorityReplyPostId === 'number' ? { priorityReplyPostId } : {}),
     ...(isDelta
       ? {
           isDelta: true,
@@ -424,7 +443,7 @@ export function buildMultiMemberPromptBundle(params: {
 
   const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
 
-  // 构造本回合具体任务指令（ask_reply / handover / resume message / 默认 brief）
+  // 构造本回合具体任务指令（ask_reply / handover / resume message / 首轮简短导语，避免与 wrappedCase 重复注入整段简报）
   const instructionParts: string[] = [`[成员身份] 你是成员 ${params.memberId}（stage=${stage}${via ? `, via=${via}` : ''}）。`];
   if (via === 'ask_reply' && typeof runInput['question'] === 'string') {
     instructionParts.push(`[同伴问询]\n${runInput['question']}`);
@@ -442,6 +461,8 @@ export function buildMultiMemberPromptBundle(params: {
         ? '请基于以上新增评审意见与本轮上下文继续修订并交付更新。'
         : '请基于以上新增材料继续本轮协作。',
     );
+  } else if (wrappedCase.length > 0) {
+    instructionParts.push('请按以上委托简报与协作上下文完成本轮任务。');
   } else {
     instructionParts.push(params.brief);
   }

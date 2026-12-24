@@ -11,10 +11,17 @@ export {
   CaseEngine,
   type CaseEngineOptions,
   type EngineActivityCounts,
+  type EngineRuntimeCounts,
   type LaunchRunRequest,
   type RunArtifactWriter,
   type StopOrchestrationInput,
 } from './case-engine.ts';
+
+export {
+  cleanupClosedCaseAgySessionDirs,
+  sanitizeEngineLogText,
+  type AgySessionCleanupResult,
+} from './agy-session-cleanup.ts';
 
 export {
   SidecarService,

@@ -313,7 +313,7 @@ function validateMcpConfigContent(rawText: string, expectedServerName: string): 
 }
 
 /**
- * 严格校验发行 ZIP 与同名 .zip.sha256（完整落实 dev-temp/contracts/w5-contracts.md §4.3 全部 10 项门禁）。
+ * 严格校验发行 ZIP 与同名 .zip.sha256（完整落实 10 项发行归档与安全门禁）。
  */
 export function verifyReleaseArchive(
   options: VerifyReleaseArchiveOptions,

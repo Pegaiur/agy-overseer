@@ -145,8 +145,8 @@ test('waitId 严格校验与外部边界封闭输入 / salon. 前缀 / 防递归
 });
 
 test('双向 roots/list：500ms 超时、同代单飞、listChanged 缓存与失效、唯一去重本地根判定', async () => {
-  const dirA = path.resolve('W:/dev/repos/agy-overseer-next');
-  const dirB = path.resolve('W:/dev/repos');
+  const dirA = path.resolve('C:/work/sample-repo');
+  const dirB = path.resolve('C:/work');
   let sendCount = 0;
   let rootsToReturn: Array<{ uri: string }> = [
     { uri: pathToFileURL(dirA).href },

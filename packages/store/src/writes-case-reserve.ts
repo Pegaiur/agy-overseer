@@ -2,29 +2,13 @@
 
 import crypto from 'node:crypto';
 import {
-  ContractError,
-  ERROR_CODES,
-  buildProtocolExitFact,
-  isActiveRunStatus,
-  type CaseTemplate,
-  type ProtocolExitFact,
-  type ProtocolTurnContext,
-  type RunAccess,
-  type TurnStage,
-  type WorkspaceProbeResult,
+  ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
+  type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
+  type RunAccess, type TurnStage, type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import {
-  parseJsonArray,
-  parseJsonObject,
-  runImmediateTransaction,
-  type SqliteDatabaseLike,
-} from './db-types.ts';
+import { parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './return-holds.ts';
-import {
-  checkSessionAndMemoryConflicts,
-  normalizeMemoryResourceKey,
-  normalizeSessionResourceKey,
-} from './session-keys.ts';
+import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { assertWriteLockAvailable } from './writes-case-multi.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
@@ -177,12 +161,30 @@ export function loadWorkspaceProbeById(
 
 export function hasActiveSiblingsInNonBlindConsult(
   db: SqliteDatabaseLike,
-  caseRow: { readonly id: string; readonly template: CaseTemplate; readonly segment: number; readonly config_json: string },
+  caseRow: {
+    readonly id: string;
+    readonly template: CaseTemplate;
+    readonly segment: number;
+    readonly current_q?: number;
+    readonly config_json: string;
+  },
   excludeRunId: string,
 ): boolean {
   if (caseRow.template !== 'consult') return false;
-  const cfg = parseJsonObject(caseRow.config_json);
-  if (cfg['independentReview'] === true) return false;
+  let isCurrentBlind: boolean;
+  const curQRow =
+    caseRow.current_q && caseRow.current_q > 0
+      ? (db.prepare(`SELECT payload_json FROM posts WHERE id = ? AND case_id = ?`).get(caseRow.current_q, caseRow.id) as
+          | { payload_json: string }
+          | undefined)
+      : undefined;
+  const curQPayload = curQRow ? parseJsonObject(curQRow.payload_json) : null;
+  if (curQPayload && typeof curQPayload['independentReview'] === 'boolean') {
+    isCurrentBlind = curQPayload['independentReview'] === true;
+  } else {
+    isCurrentBlind = parseJsonObject(caseRow.config_json)['independentReview'] === true;
+  }
+  if (isCurrentBlind) return false;
   const rows = db
     .prepare(
       `SELECT input_json FROM runs
@@ -196,6 +198,9 @@ export interface DeferredPeerFailureEntry {
   readonly segment: number;
   readonly solicitPostId: number;
   readonly reason: string;
+  readonly askerMemberIds?: readonly string[];
+  readonly questionPostIds?: readonly number[];
+  readonly sourceRunId?: string;
 }
 
 export function recordDeferredPeerFailure(
@@ -204,13 +209,20 @@ export function recordDeferredPeerFailure(
   configJson: string,
   reason: string,
   now: string,
-  scope?: { readonly segment: number; readonly solicitPostId: number },
+  scope?: Omit<DeferredPeerFailureEntry, 'reason'>,
 ): void {
   const cfg = parseJsonObject(configJson);
   const existing = Array.isArray(cfg['peerActionFailures']) ? [...(cfg['peerActionFailures'] as unknown[])] : [];
   existing.push(
     scope
-      ? { segment: scope.segment, solicitPostId: scope.solicitPostId, reason }
+      ? {
+          segment: scope.segment,
+          solicitPostId: scope.solicitPostId,
+          reason,
+          ...(scope.askerMemberIds?.length ? { askerMemberIds: [...scope.askerMemberIds] } : {}),
+          ...(scope.questionPostIds?.length ? { questionPostIds: [...scope.questionPostIds] } : {}),
+          ...(scope.sourceRunId ? { sourceRunId: scope.sourceRunId } : {}),
+        }
       : reason,
   );
   db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
@@ -331,10 +343,8 @@ export function reserveCaseRunsInCurrentTx(
   }
 
   if (input.setCurrentQ && triggerPostId) {
-    const canUpdateQ =
-      !bbBefore.blocked &&
-      (bbBefore.state !== 'failed_incomplete' || input.independentReview === true);
-    if (canUpdateQ) {
+    const currentQFailed = bbBefore.state === 'failed_incomplete' && bbBefore.solicitPostId === caseRow.current_q;
+    if (!bbBefore.blocked && (!currentQFailed || input.independentReview === true)) {
       nextQ = triggerPostId;
     }
   }

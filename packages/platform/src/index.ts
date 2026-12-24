@@ -32,6 +32,8 @@ export {
   type IpcReconnectHandler,
   type IpcReconnectReason,
   type IpcReconnectTarget,
+  type IpcReloadOptions,
+  type IpcReloadResult,
   type IpcRequestOptions,
   type IpcResponse,
   type SidecarHealthPayload,
@@ -52,9 +54,11 @@ export {
   isWithinRootWin,
   normalizeWinPath,
   probeWorkspace,
+  resolveGitExecutable,
   type GitExecResult,
   type GitProbeExecutor,
   type ProbeWorkspaceOptions,
+  type ResolveGitExecutableOptions,
 } from './workspace.ts';
 
 export {
@@ -82,17 +86,34 @@ export {
   parseCodexPackageRootFolder,
   parseCodexRegPackageKeys,
   resolveCodexExecutable,
+  type CodexExecutableFsLike,
   type ResolveCodexExecutableOptions,
 } from './codex-exe.ts';
 
 export {
+  SUPPORTED_WIN_EXECUTABLE_EXTS,
+  classifyProbeStopError,
   isExecutableFile,
+  isSupportedWindowsExecutableExt,
   resolveExecutable,
   type ExecutableFsLike,
   type ExecutableFsStatsLike,
   type IsExecutableFileOptions,
+  type ProbeStopInfo,
   type ResolveExecutableOptions,
 } from './executable.ts';
+
+export {
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
+  DRIVER_PROBE_TIMEOUT_ENV_KEY,
+  MAX_DRIVER_PROBE_TIMEOUT_MS,
+  MIN_DRIVER_PROBE_TIMEOUT_MS,
+  parseConfiguredProbeTimeoutMs,
+  parseEnvDriverProbeTimeoutMs,
+  readWorkersProbeTimeoutMsSync,
+  resolveDriverProbeTimeoutMs,
+  type ResolveDriverProbeTimeoutOptions,
+} from './probe-config.ts';
 
 export {
   DEFAULT_HERMES_PROBE_TIMEOUT_MS,

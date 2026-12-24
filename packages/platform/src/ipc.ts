@@ -81,7 +81,24 @@ export interface IpcRequestOptions {
   readonly expectedProfile?: PluginProfile;
   readonly isWrite?: boolean;
   readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
   readonly reconnect?: IpcReconnectHandler;
+}
+
+export interface IpcReloadOptions {
+  readonly ifInstanceId?: string;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export interface IpcReloadResult {
+  readonly ok: boolean;
+  readonly attempted: boolean;
+  readonly aborted?: boolean;
+  readonly reloadState: 'accepted' | 'not_attempted' | 'rejected' | 'unknown';
+  readonly statusCode?: number;
+  readonly body?: unknown;
+  readonly message: string;
 }
 
 export interface IpcResponse<T = unknown> {
@@ -243,6 +260,14 @@ export class IpcClient {
   }
 
   async request<T = unknown>(options: IpcRequestOptions): Promise<IpcResponse<T>> {
+    if (options.signal?.aborted) {
+      throw new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 请求在发送前已取消。', {
+        reason: 'aborted',
+        retryable: false,
+        details: { aborted: true, attempted: false },
+      });
+    }
+
     const reconnect = options.reconnect ?? this.#reconnect;
     const initialExpectedInstanceId = options.expectedInstanceId ?? this.expectedInstanceId;
     const initialExpectedProfile = options.expectedProfile ?? this.expectedProfile;
@@ -255,6 +280,9 @@ export class IpcClient {
         expectedProfile: initialExpectedProfile,
       });
     } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
       const reconnectReason = extractReconnectReason(err);
       if (!reconnect || !reconnectReason) {
         throw err;
@@ -263,6 +291,13 @@ export class IpcClient {
       const refreshed = await reconnect(reconnectReason);
       if (!refreshed) {
         throw err;
+      }
+      if (options.signal?.aborted) {
+        throw new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 重连前请求已取消。', {
+          reason: 'aborted',
+          retryable: false,
+          details: { aborted: true, attempted: false },
+        });
       }
 
       // 严禁重连回调跨 profile 切换通道；始终保持首次请求的 expectedProfile 隔离
@@ -339,31 +374,79 @@ export class IpcClient {
     }
 
     return new Promise<IpcResponse<T>>((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(
+          new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 请求在发送前已取消。', {
+            reason: 'aborted',
+            retryable: false,
+            details: { aborted: true, attempted: false },
+          }),
+        );
+        return;
+      }
+
       let settled = false;
       let requestDispatched = false;
       let boundSocket: Socket | null = null;
+      let activeReq: http.ClientRequest | null = null;
       const onConnect = () => {
         requestDispatched = true;
       };
 
-      const cleanupSocketListener = () => {
+      const onAbort = () => {
+        try {
+          activeReq?.destroy();
+        } catch {
+          // 忽略销毁异常
+        }
+        if (options.isWrite && requestDispatched) {
+          fail(
+            new ContractError(
+              ERROR_CODES.WRITE_UNCERTAIN,
+              '写请求发出后被取消，状态待核实，严禁自动重投；请改用只读查询确认。',
+              {
+                reason: 'aborted',
+                retryable: false,
+                details: {
+                  aborted: true,
+                  attempted: true,
+                  deliveryDisposition: 'uncertain' satisfies IpcDeliveryDisposition,
+                },
+              },
+            ),
+          );
+          return;
+        }
+        fail(
+          new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 请求已取消。', {
+            reason: 'aborted',
+            retryable: false,
+            details: { aborted: true, attempted: requestDispatched },
+          }),
+        );
+      };
+
+      const cleanupListeners = () => {
         if (boundSocket) {
           boundSocket.off('connect', onConnect);
           boundSocket = null;
+        }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onAbort);
         }
       };
 
       const succeed = (response: IpcResponse<T>) => {
         if (settled) return;
         settled = true;
-        cleanupSocketListener();
+        cleanupListeners();
         resolve(response);
       };
 
       const fail = (err: ContractError) => {
         if (settled) return;
         settled = true;
-        cleanupSocketListener();
+        cleanupListeners();
         reject(err);
       };
 
@@ -542,6 +625,15 @@ export class IpcClient {
         },
       );
 
+      activeReq = req;
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       req.on('socket', (socket) => {
         if (req.reusedSocket || (!socket.connecting && Boolean(socket.remoteAddress))) {
           requestDispatched = true;
@@ -617,11 +709,12 @@ export class IpcClient {
     });
   }
 
-  async health(expectedInstanceId?: string): Promise<SidecarHealthPayload> {
+  async health(expectedInstanceId?: string, signal?: AbortSignal): Promise<SidecarHealthPayload> {
     const res = await this.request<SidecarHealthPayload>({
       method: 'GET',
       path: '/v1/health',
       expectedInstanceId,
+      signal,
     });
     if (res.statusCode !== 200 || res.body.ok !== true) {
       throw new ContractError(
@@ -630,5 +723,66 @@ export class IpcClient {
       );
     }
     return res.body;
+  }
+
+  /** 请求 Sidecar 有界重载：预取消时诚实返回 attempted=false / not_attempted，绝不发起网络请求。 */
+  async requestReload(options: IpcReloadOptions = {}): Promise<IpcReloadResult> {
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        attempted: false,
+        aborted: true,
+        reloadState: 'not_attempted',
+        message: 'Sidecar 重载请求在发送前已取消。',
+      };
+    }
+    const ifInstanceId = options.ifInstanceId ?? this.expectedInstanceId;
+    try {
+      const res = await this.request({
+        method: 'POST',
+        path: '/v1/admin/reload',
+        body: ifInstanceId ? { ifInstanceId } : {},
+        expectedInstanceId: ifInstanceId,
+        isWrite: true,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+      });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return {
+          ok: true,
+          attempted: true,
+          reloadState: 'accepted',
+          statusCode: res.statusCode,
+          body: res.body,
+          message: 'Sidecar 已受理重载请求。',
+        };
+      }
+      return {
+        ok: false,
+        attempted: true,
+        reloadState: 'rejected',
+        statusCode: res.statusCode,
+        body: res.body,
+        message: `Sidecar 拒绝了重载请求（HTTP ${res.statusCode}）。`,
+      };
+    } catch (err) {
+      if (err instanceof ContractError) {
+        const aborted = err.reason === 'aborted' || err.details?.['aborted'] === true;
+        const attempted = err.details?.['attempted'] !== false;
+        return {
+          ok: false,
+          attempted,
+          ...(aborted ? { aborted: true } : {}),
+          reloadState: !attempted ? 'not_attempted' : 'unknown',
+          message: err.message,
+        };
+      }
+      return {
+        ok: false,
+        attempted: true,
+        reloadState: 'unknown',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 }

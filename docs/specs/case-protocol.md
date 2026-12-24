@@ -39,7 +39,7 @@
 - Sidecar 编排与看板服务：`packages/sidecar/src/case-engine.ts#CaseEngine`、`packages/sidecar/src/case-advance.ts#buildMultiSettlementPlan`、`packages/sidecar/src/case-prompt.ts#buildMultiMemberPromptBundle`、`packages/sidecar/src/peer-inline.ts#PeerInlineHub`、`packages/sidecar/src/board-service.ts#handleOpenBoard`、`packages/sidecar/src/board-service.ts#handleBoardList`、`packages/sidecar/src/board-service.ts#handleBoardDetail`、`packages/sidecar/src/scene.ts#handleOpenScene`
 - MCP 10 工具与预算：`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/board-mcp.ts#readBoardHtmlResource`、`packages/mcp/src/submit-wait.ts#runSubmitWaitOrchestrator`、`packages/mcp/src/wait-budget.ts#fitWaitOutputToBudget`、`packages/mcp/src/wait-budget.ts#enforceNormalRpcBudget`、`packages/mcp/src/peer-server.ts#createPeerMcpServer`
 - 纯浏览器看板 UI：`packages/ui/src/index.ts#mountBoard`、`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/state-store.ts#compareCaseAuthority`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/case-card.ts#renderCaseDetailPanel`、`packages/ui/src/run-card.ts#renderRunDetailPanel`、`packages/ui/src/markdown.ts#renderSafeMarkdown`
-- 分级测试套件：`tests/unit/protocol/w3a-collaboration-protocol.test.ts`、`tests/integration/gate3-collaboration-kernel.test.ts`、`tests/system/gate3-peer-mcp-and-bundle.test.ts`、`tests/unit/mcp/w5a-submit-wait-budget.test.ts`、`tests/integration/w5a-board-projection-and-mcp.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate5-board-ui-and-projection.test.ts`
+- 分级测试套件：`tests/unit/protocol/w3a-collaboration-protocol.test.ts`、`tests/unit/protocol/blind-resume-and-salon-continuity.test.ts`、`tests/integration/gate3-collaboration-kernel.test.ts`、`tests/integration/debt-audit-sidecar-store.test.ts`、`tests/system/gate3-peer-mcp-and-bundle.test.ts`、`tests/unit/mcp/w5a-submit-wait-budget.test.ts`、`tests/integration/w5a-board-projection-and-mcp.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate5-board-ui-and-projection.test.ts`
 
 ## 核心契约表
 
@@ -61,7 +61,7 @@
 | `suggestedActions`（`converged`） | `review_approved` / 其他收敛 | `close, resume:rework`；其余收敛为 `close, resume`（存在未释放 `unknown` 时先插 `release` 再截断 `<= 3`） |
 | `suggestedActions`（`needs_ruling`） | 返工争议/无变化/缺 `outcome`/多人 `ask_human`；`review_incomplete`/`review_unverified`；`blind_review_pending` | 依次为 `resume:rework, resume:review, close`、`resume:review, close`、`resume:publish, close`（可公开时）；其余 `resume, close` |
 | `suggestedActions`（`fault`/`interrupted`） | 故障、取消与暂停 | `resume, close`；`wait` 精简投影仅保留 `class, reason, anchor, suggestedActions`，旧段 `superseded` 绝不借用新段 `exit` |
-| `blockingBlind` 三态 | `in_flight`（`blocked=true`）/ `ready_to_publish`（`blocked=true`）/ `failed_incomplete`（`blocked=false`） | `failed_incomplete` 持续封存旧答卷，但不禁言后续顾问与新独立评审；仅 `ready_to_publish` 允许 `next='publish'` |
+| `blockingBlind` 三态 | `in_flight`（`blocked=true`）/ `ready_to_publish`（`blocked=true`）/ `failed_incomplete`（`blocked=false`） | 按当前实际征询帖判定盲审与公开标记；`failed_incomplete` 持续封存旧答卷但不污染后续公开/开放 Q；仅 `ready_to_publish` 允许 `next='publish'`；`salon` 顾问席保留 `lastSeatIndex` 且中段盲写后切入 `maxSalonTurnRound + 1` |
 | Review 1 级 | 任一回复 `actionError` | `needs_ruling / action_parse_incomplete`（优先）或 `invalid_action` |
 | Review 2 级 | 任一有效 `ask_human` | `needs_ruling / ask_human`（锚点仅收集 `questionPostIds` 与 `askerMemberIds`） |
 | Review 3 级 | 空答卷、缺/非法 `outcome` 或 `unverified` | `needs_ruling / review_unverified` |

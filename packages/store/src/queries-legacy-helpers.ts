@@ -186,7 +186,7 @@ export function resolveRunBindingAndEphemeralOnRead(
   if (!caseRow) {
     return {
       binding: rawBinding,
-      isEphemeral: isEphemeralRun({ input, binding: rawBinding }),
+      isEphemeral: isEphemeralRun({ adapter: runRow.adapter, input, binding: rawBinding }),
     };
   }
 
@@ -228,7 +228,7 @@ export function resolveRunBindingAndEphemeralOnRead(
 
   return {
     binding: normalizedBinding,
-    isEphemeral: isEphemeralRun({ input, binding: normalizedBinding }),
+    isEphemeral: isEphemeralRun({ adapter: runRow.adapter, input, binding: normalizedBinding }),
   };
 }
 

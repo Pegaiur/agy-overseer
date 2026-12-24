@@ -3,6 +3,7 @@
 import path from 'node:path';
 import {
   ContractError,
+  ERROR_CODES,
   buildProtocolExitFact,
   isActiveRunStatus,
   type DriverRegistryPort,
@@ -111,21 +112,30 @@ export function buildLaunchRequestForStoredRun(params: {
   }
 
   const isInlineChild = runDetail.input['inlinePeerAsk'] === true;
+  const triggerPostForSession = runDetail.triggerPostId
+    ? caseDetail.posts.find((p) => p.id === runDetail.triggerPostId)
+    : undefined;
   const solicitPostForSession = tc.solicitPostId
     ? caseDetail.posts.find((p) => p.id === tc.solicitPostId)
-    : undefined;
+    : triggerPostForSession;
   // 盲审（review / salon_blind / 盲 consult）与 ask_reply 强制独立会话，严禁继承 resumeSessionId/sessionId 绕读旧线程
   const isFormalReviewTurn =
     tc.stage === 'review' &&
     runDetail.input['resumeKind'] !== 'continue' &&
     (caseDetail.template !== 'review_loop' || plan.reviewers.includes(runDetail.memberId));
+  const isConsultTurnBlind =
+    tc.stage === 'consult' &&
+    runDetail.input['resumeKind'] !== 'continue' &&
+    runDetail.input['resumeKind'] !== 'answer_human' &&
+    (solicitPostForSession
+      ? solicitPostForSession.payload['independentReview'] === true
+      : runDetail.input['independentBlind'] === true);
   const forceIndependentSession =
     isInlineChild ||
     tc.via === 'ask_reply' ||
     isFormalReviewTurn ||
     tc.stage === 'salon_blind' ||
-    (tc.stage === 'consult' &&
-      (solicitPostForSession?.payload['independentReview'] === true || plan.independentReview === true));
+    isConsultTurnBlind;
 
   const peerPrep = isInlineChild
     ? { inlinePeerActive: false, allowedTargets: [] as readonly string[] }
@@ -326,6 +336,8 @@ export async function settleMultiMemberRun(params: {
   readonly worktreesDir?: string;
   readonly stoppedDuringSettlement: boolean;
   readonly isCaseStoppedOrFrozen: (runId: string) => boolean;
+  readonly pendingHandoverByCase?: Map<string, Set<string>>;
+  readonly onCaseClosed?: (caseId: string) => void;
   readonly enqueueRunOp: <T>(runId: string, op: () => Promise<T> | T) => Promise<T>;
   readonly trackSignal: (p: Promise<unknown>) => void;
   readonly launchStoredRun: (runId: string) => void;
@@ -334,6 +346,7 @@ export async function settleMultiMemberRun(params: {
     req,
     instanceId,
     store,
+    drivers,
     signals,
     peerInline,
     outcome,
@@ -348,6 +361,8 @@ export async function settleMultiMemberRun(params: {
     worktreesDir,
     stoppedDuringSettlement,
     isCaseStoppedOrFrozen,
+    pendingHandoverByCase,
+    onCaseClosed,
     enqueueRunOp,
     trackSignal,
     launchStoredRun,
@@ -432,6 +447,12 @@ export async function settleMultiMemberRun(params: {
       resultPayload['filesPath'] = freezeResult.filesPath;
       resultPayload['diffPath'] = freezeResult.diffPath;
       resultPayload['manifest'] = freezeResult.manifest;
+      if (freezeResult.beforeImages.length > 0) {
+        resultPayload['beforeImages'] = freezeResult.beforeImages;
+      }
+      if (freezeResult.afterImages.length > 0) {
+        resultPayload['afterImages'] = freezeResult.afterImages;
+      }
     }
     if (artifactWriteFailed) {
       resultPayload['artifactError'] = truncateText(artifactErrorMsg, REPORT_PREVIEW_LIMIT);
@@ -456,8 +477,26 @@ export async function settleMultiMemberRun(params: {
       preview,
       artifactPath,
       worktreesDir,
+      hasPendingHandover: pendingHandoverByCase
+        ? (cid, excludeRunId) => {
+            const set = pendingHandoverByCase.get(cid);
+            if (!set || set.size === 0) return false;
+            for (const id of set) {
+              if (id !== excludeRunId) return true;
+            }
+            return false;
+          }
+        : undefined,
       onPendingHandover: (ho) => {
         pendingHandover = ho;
+        if (pendingHandoverByCase) {
+          let set = pendingHandoverByCase.get(ho.caseId);
+          if (!set) {
+            set = new Set<string>();
+            pendingHandoverByCase.set(ho.caseId, set);
+          }
+          set.add(ho.fromRunId);
+        }
       },
     });
 
@@ -486,7 +525,15 @@ export async function settleMultiMemberRun(params: {
     });
   });
 
-  if (!settled) return;
+  if (!settled) {
+    if (pendingHandover && pendingHandoverByCase) {
+      const ho = pendingHandover as PendingHandoverPlan;
+      const set = pendingHandoverByCase.get(ho.caseId);
+      set?.delete(ho.fromRunId);
+      if (set && set.size === 0) pendingHandoverByCase.delete(ho.caseId);
+    }
+    return;
+  }
 
   // 若为轮内 peer-ask 子 Run，立即通知等待者（绝不推进 Case）
   if (inlineParentRunId) {
@@ -502,120 +549,205 @@ export async function settleMultiMemberRun(params: {
     peerInline.cleanupParent(req.runId);
   }
 
-  // handover 停稳后复核与原子移交（紧接前任释放同步执行、零异步空窗；复核被阻断时将空闲 running 案切入 waiting）
+  // handover 停稳后复核与原子移交（紧接前任释放同步执行、含目标驱动 capability 预检；finally 清理 pendingHandover 占位防同侪假判 partial_failure）
   let handoverReservedRunIds: readonly string[] = [];
   let handoverWaited = false;
-  if (pendingHandover && settled.runStatus === 'completed' && settled.caseState === 'running') {
+  if (pendingHandover) {
     const ho: PendingHandoverPlan = pendingHandover;
-    const transitionBlockedHandover = (
-      exitClass: 'interrupted' | 'needs_ruling' | 'fault',
-      reason: string,
-    ): void => {
-      const tr = store.transitionIdleCaseToWaiting({
-        caseId: ho.caseId,
-        segment: ho.segment,
-        sourceTag: 'handover_blocked',
-        exitFact: buildProtocolExitFact({
-          class: exitClass,
-          reason,
-          anchor: {
-            stage: ho.stage,
-            ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
-            sourceRunId: ho.fromRunId,
-          },
-        }),
-      });
-      if (tr.transitioned) handoverWaited = true;
-    };
-
-    if (isCaseStoppedOrFrozen(ho.fromRunId)) {
-      transitionBlockedHandover('interrupted', 'case_stopped');
-    } else {
-      const latestCase = store.queryCaseStatus(ho.caseId);
-      if (!latestCase || latestCase.state !== 'running' || latestCase.segment !== ho.segment) {
-        // Case 已非当前 running 段，不再交接
-      } else if (latestCase.unresolvedRunIds.length > 0) {
-        transitionBlockedHandover('fault', 'unresolved_runs');
-      } else {
-        try {
-          const hoCaseDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 500 })!;
-          const hoTc: ProtocolTurnContext = {
-            stage: ho.stage,
-            via: 'handover',
-            originRunId: ho.fromRunId,
-            ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
-            ...(ho.round !== undefined ? { round: ho.round } : {}),
-            ...(ho.originSolicitPostId ? { solicitPostId: ho.originSolicitPostId } : {}),
-          };
-          const hoPrep = prepareReservationSessionAndKeys({
-            store,
-            caseDetail: hoCaseDetail,
-            member: ho.toMember,
-            access: ho.access,
-            purpose: ho.purpose,
-            turnContext: hoTc,
-            independentBlind: false,
-            worktreesDir,
-            baseInputPayload: {
-              nextStep: ho.nextStep,
-              ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
-              originMemberId: ho.fromMemberId,
-              ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
-            },
-          });
-          const reserved = store.reserveCaseRuns({
+    try {
+      if (settled.runStatus === 'completed' && settled.caseState === 'running') {
+        const transitionBlockedHandover = (
+          exitClass: 'interrupted' | 'needs_ruling' | 'fault',
+          reason: string,
+        ): void => {
+          const tr = store.transitionIdleCaseToWaiting({
             caseId: ho.caseId,
             segment: ho.segment,
-            instanceId,
-            kind: 'handover',
-            stage: ho.stage,
-            cycle: ho.cycle,
-            requirePredecessorSettledRunId: ho.fromRunId,
-            triggerPost: {
-              kind: 'question',
-              fromMember: ho.fromMemberId,
-              toMembers: [ho.toMember.id],
-              refPostId: ho.originSolicitPostId ?? null,
-              sourceRunId: ho.fromRunId,
-              payload: {
+            sourceTag: 'handover_blocked',
+            exitFact: buildProtocolExitFact({
+              class: exitClass,
+              reason,
+              anchor: {
+                stage: ho.stage,
+                ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
+                sourceRunId: ho.fromRunId,
+              },
+            }),
+          });
+          if (tr.transitioned) handoverWaited = true;
+        };
+
+        if (isCaseStoppedOrFrozen(ho.fromRunId)) {
+          transitionBlockedHandover('interrupted', 'case_stopped');
+        } else {
+          const latestCase = store.queryCaseStatus(ho.caseId);
+          if (!latestCase || latestCase.state !== 'running' || latestCase.segment !== ho.segment) {
+            // Case 已非当前 running 段，不再交接
+          } else if (latestCase.unresolvedRunIds.length > 0) {
+            transitionBlockedHandover('fault', 'unresolved_runs');
+          } else {
+            try {
+              const hoCaseDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 500 })!;
+              // handover 目标驱动能力预检（含 worktree/reuse 写能力与 imagePaths 图片能力）
+              if (drivers.resolveEffectiveCapabilities) {
+                const wsCfg = hoCaseDetail.config['workspace'] as Record<string, unknown> | undefined;
+                const wsMode = typeof wsCfg?.['mode'] === 'string' ? wsCfg['mode'] : undefined;
+                const wsRow = ho.workspaceId ? store.queryWorkspace(ho.workspaceId) : null;
+                const needsWorktree =
+                  ho.access === 'write' &&
+                  (wsMode === 'worktree' || (wsMode === 'reuse' && wsRow?.kind === 'worktree') || wsRow?.kind === 'worktree');
+                const hasImages =
+                  Array.isArray(hoCaseDetail.config['imagePaths']) &&
+                  (hoCaseDetail.config['imagePaths'] as unknown[]).length > 0;
+                const requiredCaps = {
+                  ...(needsWorktree ? { supportsWorktree: true as const } : {}),
+                  ...(hasImages ? { supportsImages: true as const } : {}),
+                };
+                if (Object.keys(requiredCaps).length > 0) {
+                  const probeRes = drivers.probe ? await drivers.probe(ho.toMember.adapter) : undefined;
+                  const eff = drivers.resolveEffectiveCapabilities(ho.toMember.adapter, {
+                    ...(probeRes ? { probeResult: probeRes } : {}),
+                    required: requiredCaps,
+                  });
+                  if (!eff.ok) {
+                    throw new ContractError(
+                      eff.reason === 'driver_unavailable' ? ERROR_CODES.DRIVER_UNAVAILABLE : ERROR_CODES.UNSUPPORTED,
+                      `交接目标成员 ${ho.toMember.id} 驱动 ${ho.toMember.adapter} 不满足能力要求：${eff.unsatisfied.join(', ')}`,
+                      { reason: eff.reason ?? 'capability_unsupported' },
+                    );
+                  }
+                }
+              }
+
+              const hoTc: ProtocolTurnContext = {
+                stage: ho.stage,
+                via: 'handover',
+                originRunId: ho.fromRunId,
+                ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
+                ...(ho.round !== undefined ? { round: ho.round } : {}),
+                ...(ho.originSolicitPostId ? { solicitPostId: ho.originSolicitPostId } : {}),
+              };
+              const hoOriginSolicit = ho.originSolicitPostId
+                ? hoCaseDetail.posts.find((p) => p.id === ho.originSolicitPostId)
+                : undefined;
+              const hoOriginBlind =
+                hoOriginSolicit && typeof hoOriginSolicit.payload['independentReview'] === 'boolean'
+                  ? hoOriginSolicit.payload['independentReview'] === true
+                  : false;
+              const hoTriggerPayload = {
                 kind: 'handover',
                 nextStep: ho.nextStep,
                 ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
                 stage: ho.stage,
+                independentReview: hoOriginBlind,
                 ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
                 ...(ho.round !== undefined ? { round: ho.round } : {}),
                 ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
-              },
-            },
-            runs: [
-              {
-                runId: hoPrep.runId,
-                memberId: ho.toMember.id,
-                adapter: ho.toMember.adapter,
-                purpose: ho.purpose,
+              };
+              const hoPrep = prepareReservationSessionAndKeys({
+                store,
+                caseDetail: hoCaseDetail,
+                member: ho.toMember,
                 access: ho.access,
-                workspaceId: ho.workspaceId,
-                sessionKey: hoPrep.sessionKey,
-                pendingThreadId: hoPrep.pendingThreadId,
-                memoryKey: hoPrep.memoryKey,
-                inputPayload: hoPrep.inputPayload,
-                initialBinding: hoPrep.initialBinding,
+                purpose: ho.purpose,
                 turnContext: hoTc,
-              },
-            ],
-          });
-          if (reserved.ok) {
-            handoverReservedRunIds = reserved.reservedRunIds;
-          } else if (reserved.caseState === 'waiting') {
-            handoverWaited = true;
+                independentBlind: hoOriginBlind,
+                triggerPostPayload: hoTriggerPayload,
+                worktreesDir,
+                baseInputPayload: {
+                  nextStep: ho.nextStep,
+                  ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
+                  originMemberId: ho.fromMemberId,
+                  ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
+                },
+              });
+              const reserved = store.reserveCaseRuns({
+                caseId: ho.caseId,
+                segment: ho.segment,
+                instanceId,
+                kind: 'handover',
+                stage: ho.stage,
+                cycle: ho.cycle,
+                requirePredecessorSettledRunId: ho.fromRunId,
+                triggerPost: {
+                  kind: 'question',
+                  fromMember: ho.fromMemberId,
+                  toMembers: [ho.toMember.id],
+                  refPostId: ho.originSolicitPostId ?? null,
+                  sourceRunId: ho.fromRunId,
+                  payload: hoTriggerPayload,
+                },
+                runs: [
+                  {
+                    runId: hoPrep.runId,
+                    memberId: ho.toMember.id,
+                    adapter: ho.toMember.adapter,
+                    purpose: ho.purpose,
+                    access: ho.access,
+                    workspaceId: ho.workspaceId,
+                    sessionKey: hoPrep.sessionKey,
+                    pendingThreadId: hoPrep.pendingThreadId,
+                    memoryKey: hoPrep.memoryKey,
+                    inputPayload: hoPrep.inputPayload,
+                    initialBinding: hoPrep.initialBinding,
+                    turnContext: hoTc,
+                  },
+                ],
+              });
+              if (reserved.ok) {
+                handoverReservedRunIds = reserved.reservedRunIds;
+              } else if (reserved.caseState === 'waiting') {
+                handoverWaited = true;
+              }
+            } catch (err) {
+              const reason = err instanceof ContractError && err.reason ? err.reason : 'handover_rejected';
+              const exitClass =
+                reason === 'blind_review_pending' || reason === 'budget_exhausted'
+                  ? 'needs_ruling'
+                  : 'fault';
+              const curDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 200 });
+              const curSolicit = curDetail?.posts.find(
+                (p) => p.id === (ho.originSolicitPostId ?? curDetail.currentQ),
+              );
+              const isCurConsultBlind =
+                curSolicit && typeof curSolicit.payload['independentReview'] === 'boolean'
+                  ? curSolicit.payload['independentReview'] === true
+                  : curDetail?.config['independentReview'] === true;
+              const hasActiveSiblings =
+                curDetail?.template === 'consult' &&
+                !isCurConsultBlind &&
+                curDetail.runs.some(
+                  (r) =>
+                    r.runId !== ho.fromRunId &&
+                    r.segment === ho.segment &&
+                    isActiveRunStatus(r.status),
+                );
+              if (hasActiveSiblings) {
+                store.recordDeferredPeerFailure({
+                  caseId: ho.caseId,
+                  segment: ho.segment,
+                  solicitPostId: ho.originSolicitPostId,
+                  reason,
+                  sourceRunId: ho.fromRunId,
+                });
+              } else {
+                transitionBlockedHandover(exitClass, reason);
+              }
+            }
           }
-        } catch (err) {
-          const reason = err instanceof ContractError && err.reason ? err.reason : 'handover_rejected';
-          const exitClass = reason === 'blind_review_pending' ? 'needs_ruling' : 'fault';
-          transitionBlockedHandover(exitClass, reason);
         }
       }
+    } finally {
+      if (pendingHandoverByCase) {
+        const set = pendingHandoverByCase.get(ho.caseId);
+        set?.delete(ho.fromRunId);
+        if (set && set.size === 0) pendingHandoverByCase.delete(ho.caseId);
+      }
     }
+  }
+
+  if (settled.caseState === 'closed') {
+    onCaseClosed?.(settled.caseId);
   }
 
   await emitMultiSettlementSignals(signals, settled, req.segment, trackSignal);

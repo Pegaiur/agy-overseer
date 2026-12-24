@@ -20,10 +20,15 @@ import {
   buildPlannedAdvanceRunSpec,
   buildReplyPayload,
   buildReviewSolicitReservation,
+  collectDirectAskHumanReplies,
+  extractLastSalonSeatIndex,
+  extractMaxSalonPublicRound,
   extractRunTurnContext,
   extractSalonHistory,
+  filterScopedPeerFailures,
   isCurrentTurnBlind,
   isInlinePeerChildRun,
+  mergeScopedPeerFailureAnchor,
   parseReplyPostAction,
   validatePeerActionEligibility,
   type MultiSettlementPlanContext,
@@ -51,29 +56,6 @@ interface TxPlanContext {
   readonly deliveryPostId: number | null;
   readonly replyPostId: number | null;
   readonly effectiveStatus: TerminalRunStatus;
-}
-
-function filterScopedPeerFailures(
-  raw: unknown,
-  segment: number,
-  solicitPostId: number,
-): readonly string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string') {
-      out.push(item);
-    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-      const obj = item as Record<string, unknown>;
-      const reason = typeof obj['reason'] === 'string' ? obj['reason'] : null;
-      const seg = typeof obj['segment'] === 'number' ? obj['segment'] : null;
-      const qId = typeof obj['solicitPostId'] === 'number' ? obj['solicitPostId'] : null;
-      if (reason && (seg === segment || (qId !== null && qId === solicitPostId))) {
-        out.push(reason);
-      }
-    }
-  }
-  return out.length > 0 ? out : undefined;
 }
 
 function planProductionStageAdvance(
@@ -270,23 +252,40 @@ function planGatherStageAdvance(
       : undefined;
 
   if (!allReplied) {
-    if (activeSegRuns.length > 0) return null;
-    const failReason =
-      tc.stage === 'review'
-        ? 'review_incomplete'
-        : scopedPeerFailures && scopedPeerFailures.length > 0
-          ? scopedPeerFailures[0]!
-          : 'partial_failure';
+    if (activeSegRuns.length > 0 || ctx.hasPendingHandover?.(txCtx.caseId, ctx.runDetail.runId)) {
+      return null;
+    }
+    const firstPeerReason =
+      scopedPeerFailures && scopedPeerFailures.length > 0
+        ? (typeof scopedPeerFailures[0]! === 'string' ? scopedPeerFailures[0]! : scopedPeerFailures[0]!.reason)
+        : null;
+    const directAsk =
+      tc.stage === 'consult' && firstPeerReason === 'ask_human'
+        ? collectDirectAskHumanReplies(fresh.posts, solicitPostId)
+        : { askerMemberIds: [], questionPostIds: [] };
+    const mergedFail = mergeScopedPeerFailureAnchor(
+      scopedPeerFailures,
+      directAsk.askerMemberIds,
+      directAsk.questionPostIds,
+    );
+    const failReason = tc.stage === 'review' ? 'review_incomplete' : (mergedFail.reason ?? 'partial_failure');
+    const failClass =
+      failReason === 'budget_exhausted' || failReason === 'ask_human' || failReason === 'invalid_action' || failReason === 'action_parse_incomplete' || failReason === 'blind_review_pending'
+        ? 'needs_ruling'
+        : 'fault';
     return {
       transitionToWaiting: {
         exitFact: buildProtocolExitFact({
-          class: failReason === 'budget_exhausted' ? 'needs_ruling' : 'fault',
+          class: failClass,
           reason: failReason,
           anchor: {
             stage: tc.stage,
             ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
             ...(tc.deliveryPostId ? { deliveryPostId: tc.deliveryPostId } : {}),
             solicitPostId,
+            ...(mergedFail.sourceRunId ? { sourceRunId: mergedFail.sourceRunId } : {}),
+            ...(mergedFail.askerMemberIds ? { askerMemberIds: mergedFail.askerMemberIds } : {}),
+            ...(mergedFail.questionPostIds ? { questionPostIds: mergedFail.questionPostIds } : {}),
           },
         }),
       },
@@ -456,8 +455,7 @@ function planGatherStageAdvance(
     };
   }
 
-  const existingPublicRounds = extractSalonHistory(fresh.posts).map((h) => h.round);
-  const lastPublicRound = existingPublicRounds.length > 0 ? Math.max(...existingPublicRounds) : 1;
+  const lastPublicRound = extractMaxSalonPublicRound(fresh.posts, 1);
   const salonDecision = decideSalonTurn({
     plan: ctx.plan,
     stage: 'salon_blind',
@@ -638,8 +636,9 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
 
     const isBlind = isCurrentTurnBlind(
       tc.stage,
-      solicitPost?.payload['independentReview'] === true ||
-        (tc.stage === 'consult' && ctx.plan.independentReview === true),
+      solicitPost
+        ? solicitPost.payload['independentReview'] === true
+        : tc.stage === 'consult' && ctx.plan.independentReview === true,
     );
     const rawPeerAct =
       ctx.effectiveStatus === 'completed' &&
@@ -723,14 +722,15 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       }
 
       const fresh = ctx.store.queryCaseDetail(txCtx.caseId, { viewer: 'internal_gather', limit: 500 })!;
-      const historyWithoutCurrent = extractSalonHistory(
-        fresh.posts.filter((p) => p.id !== txCtx.replyPostId),
-      );
+      const priorPosts = fresh.posts.filter((p) => p.id !== txCtx.replyPostId);
+      const historyWithoutCurrent = extractSalonHistory(priorPosts);
+      const lastSeatIndex = extractLastSalonSeatIndex(priorPosts, ctx.plan.participants);
       const decision = decideSalonTurn({
         plan: ctx.plan,
         stage: 'salon_turn',
         currentRound: salonRound,
         currentMemberId: ctx.runDetail.memberId,
+        ...(lastSeatIndex !== undefined ? { lastSeatIndex } : {}),
         parsedAction: ctx.parsedAction,
         historyInRound: historyWithoutCurrent,
         sourceRunId: ctx.runDetail.runId,

@@ -4,10 +4,25 @@
   "private": true,
   "license": "MIT",
   "author": "Pegaiur",
-  "description": "Clean-room TypeScript rewrite workspace for AGY Overseer (next branch).",
+  "description": "Concurrency-safe multi-agent collaboration plugin for Antigravity Desktop on Windows (AGY / Codex / Hermes drivers, live MCP App board).",
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-apps",
+    "multi-agent",
+    "orchestration",
+    "acp",
+    "codex",
+    "hermes",
+    "windows"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/Pegaiur/agy-overseer.git"
+  },
+  "homepage": "https://github.com/Pegaiur/agy-overseer#readme",
+  "bugs": {
+    "url": "https://github.com/Pegaiur/agy-overseer/issues"
   },
   "type": "module",
   "packageManager": "pnpm@11.28.5",

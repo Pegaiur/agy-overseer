@@ -138,7 +138,7 @@ export interface PeerInlineHubOptions {
     readonly workspaceId: string | null;
     readonly brief: string;
     readonly parentRunId: string;
-  }) => void;
+  }) => boolean | void | Promise<boolean | void>;
   readonly cancelChildRun: (childRunId: string, cause: string) => void;
   readonly defaultWaitMs?: number;
 }
@@ -260,6 +260,7 @@ export class PeerInlineHub {
           `--instance-id=${this.#instanceId}`,
           `--profile=${this.#endpoint.profile}`,
         ],
+        env: [],
       },
     ];
 
@@ -453,16 +454,69 @@ export class PeerInlineHub {
       };
       this.#childWaiters.set(reserved.childRunId, waiter);
 
-      // 脱离父队列异步拉起只读子 Run
-      this.#launchChildRun({
-        childRunId: reserved.childRunId,
-        caseId: grant.caseId,
-        segment: grant.segment,
-        member: targetMember,
-        workspaceId: grant.workspaceId,
-        brief,
-        parentRunId,
-      });
+      // 脱离父队列异步拉起只读子 Run；同步/异步拉起失败时立即结算 starting 子 Run、退还预算并清理 waiter/索引
+      const failChildLaunch = (launchErr: unknown) => {
+        const w = this.#childWaiters.get(reserved.childRunId);
+        if (w && w.settled) return;
+        if (w) {
+          w.settled = true;
+          clearTimeout(w.timer);
+          this.#childWaiters.delete(reserved.childRunId);
+        }
+        grant.activeChildRunIds.delete(reserved.childRunId);
+        this.#childToParent.delete(reserved.childRunId);
+        let settledOk = false;
+        try {
+          this.#store.settleRunAndAdvanceWithSavepoint({
+            runId: reserved.childRunId,
+            instanceId: this.#instanceId,
+            status: 'blocked',
+            reason: 'launch_failed',
+            preStartBlocked: true,
+            refundBudget: true,
+            result: {
+              launchError: launchErr instanceof Error ? launchErr.message : String(launchErr),
+            },
+          });
+          settledOk = true;
+        } catch {
+          settledOk = false;
+        }
+        reject(
+          new ContractError(
+            ERROR_CODES.INTERNAL_ERROR,
+            `轮内同伴子运行 ${reserved.childRunId} 启动失败：${launchErr instanceof Error ? launchErr.message : String(launchErr)}`,
+            {
+              reason: settledOk ? 'LAUNCH_FAILED' : 'LAUNCH_FAILED_UNSETTLED',
+              details: { childRunId: reserved.childRunId, askPostId: reserved.askPostId },
+            },
+          ),
+        );
+      };
+
+      try {
+        const launched = this.#launchChildRun({
+          childRunId: reserved.childRunId,
+          caseId: grant.caseId,
+          segment: grant.segment,
+          member: targetMember,
+          workspaceId: grant.workspaceId,
+          brief,
+          parentRunId,
+        });
+        if (launched === false) {
+          failChildLaunch(new Error('无法构造或拉起轮内子运行。'));
+        } else if (launched && typeof (launched as Promise<unknown>).then === 'function') {
+          void Promise.resolve(launched).then(
+            (ok) => {
+              if (ok === false) failChildLaunch(new Error('无法构造或拉起轮内子运行。'));
+            },
+            (err) => failChildLaunch(err),
+          );
+        }
+      } catch (launchErr) {
+        failChildLaunch(launchErr);
+      }
     });
   }
 
@@ -553,11 +607,31 @@ export class PeerInlineHub {
     return childRunIds;
   }
 
-  /** 父 Run 正常结束后回收凭据。 */
+  /** 父 Run 正常结束后回收凭据与已终态子运行反向映射。 */
   cleanupParent(parentRunId: string): void {
     const grant = this.#grants.get(parentRunId);
     if (!grant) return;
     grant.revoked = true;
     this.#grants.delete(parentRunId);
+    for (const childRunId of [...grant.activeChildRunIds]) {
+      const snap = this.#store.queryRunStatus(childRunId, 'internal_gather');
+      if (!snap || !isActiveRunStatus(snap.status)) {
+        grant.activeChildRunIds.delete(childRunId);
+        this.#childToParent.delete(childRunId);
+      }
+    }
+  }
+
+  /** 只读诊断计数：供泄漏监测测试与运行时审计核查 grants / waiters / childToParent 归零。 */
+  getRuntimeCounts(): {
+    readonly grants: number;
+    readonly childWaiters: number;
+    readonly childToParent: number;
+  } {
+    return {
+      grants: this.#grants.size,
+      childWaiters: this.#childWaiters.size,
+      childToParent: this.#childToParent.size,
+    };
   }
 }

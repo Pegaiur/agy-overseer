@@ -4,12 +4,17 @@ import {
   ContractError,
   ERROR_CODES,
   type DriverCapabilitiesRequirement,
+  type DriverProbeOptionsPort,
   type DriverProbeResult,
   type DriverRegistryPort,
   type DriverStaticCapabilities,
   type EffectiveCapabilitiesResult,
   type PartialDriverCapabilities,
 } from '@ovsr/protocol';
+import {
+  DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
+  resolveDriverProbeTimeoutMs,
+} from '@ovsr/platform';
 import { createAgyAcpDriver, type AgyAcpDriverOptions } from './agy-acp.ts';
 import { DRIVER_IDS, STATIC_DRIVER_CAPABILITIES, type DriverId } from './capabilities.ts';
 import { createCodexGptDriver, type CodexGptDriverOptions } from './codex-gpt.ts';
@@ -21,18 +26,17 @@ export { DRIVER_IDS, STATIC_DRIVER_CAPABILITIES, type DriverId };
 
 export const PROBE_CACHE_SUCCESS_TTL_MS = 60_000;
 export const PROBE_CACHE_FAILURE_TTL_MS = 5_000;
-export const HERMES_CATALOG_PROBE_BUDGET_MS = 2_500;
+export const HERMES_CATALOG_PROBE_BUDGET_MS = DEFAULT_DRIVER_PROBE_TIMEOUT_MS;
 
 const CACHED_PROBE_DRIVER_IDS: ReadonlySet<string> = new Set(['codex-gpt', 'hermes-acp']);
 
 export interface DriverRegistryOptions {
   readonly now?: () => number;
   readonly enableProbeCache?: boolean;
+  readonly env?: Readonly<Record<string, unknown>>;
 }
 
-export interface ProbeOptions {
-  readonly bypassCache?: boolean;
-}
+export interface ProbeOptions extends DriverProbeOptionsPort {}
 
 export interface DefaultDriverRegistryOptions extends DriverRegistryOptions {
   /** 设为 true 时注入全部三平级真实驱动（agy-acp / codex-gpt / hermes-acp）；默认 false 保持纯静态描述符注册表兼容。 */
@@ -221,17 +225,38 @@ function assertValidDriverId(id: string): string {
   return id.trim();
 }
 
+interface ProbeCacheEntry {
+  readonly result: DriverProbeResult;
+  readonly expiresAt: number;
+  readonly timeoutMs?: number;
+}
+
+function isStaleShortTimeoutFailure(
+  cached: ProbeCacheEntry,
+  requestedTimeoutMs: number | undefined,
+): boolean {
+  return (
+    cached.result.available === false &&
+    cached.result.reason === 'ETIMEDOUT' &&
+    requestedTimeoutMs !== undefined &&
+    cached.timeoutMs !== undefined &&
+    requestedTimeoutMs > cached.timeoutMs
+  );
+}
+
 export class DriverRegistry implements DriverRegistryPort {
   readonly #drivers = new Map<DriverId, DriverDescriptor>();
   readonly #adapters = new Map<string, DriverAdapter>();
-  readonly #probeCache = new Map<string, { readonly result: DriverProbeResult; readonly expiresAt: number }>();
+  readonly #probeCache = new Map<string, ProbeCacheEntry>();
   readonly #probeGen = new Map<string, number>();
   readonly #now: () => number;
   readonly #enableProbeCache: boolean;
+  readonly #env?: Readonly<Record<string, unknown>>;
 
   constructor(options: DriverRegistryOptions = {}) {
     this.#now = options.now ?? (() => Date.now());
     this.#enableProbeCache = options.enableProbeCache !== false;
+    this.#env = options.env;
   }
 
   clearProbeCache(id?: string): void {
@@ -340,9 +365,19 @@ export class DriverRegistry implements DriverRegistryPort {
   async probe(id: string, options: ProbeOptions = {}): Promise<DriverProbeResult> {
     const cleanId = assertValidDriverId(id);
     const shouldCache = this.#enableProbeCache && CACHED_PROBE_DRIVER_IDS.has(cleanId);
+    const effectiveTimeoutMs =
+      options.timeoutMs !== undefined
+        ? Math.max(1, Math.floor(options.timeoutMs))
+        : CACHED_PROBE_DRIVER_IDS.has(cleanId)
+          ? resolveDriverProbeTimeoutMs({ env: this.#env })
+          : undefined;
     if (shouldCache && options.bypassCache !== true) {
       const cached = this.#probeCache.get(cleanId);
-      if (cached && this.#now() < cached.expiresAt) {
+      if (
+        cached &&
+        this.#now() < cached.expiresAt &&
+        !isStaleShortTimeoutFailure(cached, effectiveTimeoutMs)
+      ) {
         return cached.result;
       }
     }
@@ -385,7 +420,11 @@ export class DriverRegistry implements DriverRegistryPort {
     const storeCache = (res: DriverProbeResult): DriverProbeResult => {
       if (shouldCache && this.#probeGen.get(cleanId) === gen) {
         const ttl = res.available ? PROBE_CACHE_SUCCESS_TTL_MS : PROBE_CACHE_FAILURE_TTL_MS;
-        this.#probeCache.set(cleanId, { result: res, expiresAt: this.#now() + ttl });
+        this.#probeCache.set(cleanId, {
+          result: res,
+          expiresAt: this.#now() + ttl,
+          ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+        });
       }
       return res;
     };
@@ -401,7 +440,9 @@ export class DriverRegistry implements DriverRegistryPort {
     }
 
     try {
-      const raw = await adapter.probe();
+      const raw = await adapter.probe(
+        options.timeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : undefined,
+      );
       const intersected = intersectCapabilities(staticCaps, raw.capabilities);
       const warnings = [
         ...(Array.isArray(raw.warnings) ? raw.warnings : []),
@@ -428,7 +469,7 @@ export class DriverRegistry implements DriverRegistryPort {
     }
   }
 
-  /** Hermes 目录探测仅在存在已启用 hermes-acp 槽位时执行，默认预算 2500ms；超时写入失败缓存并作废迟到探测结果。 */
+  /** Hermes 目录探测仅在存在已启用 hermes-acp 槽位时执行，预算遵循配置/环境变量/默认值（15000ms）；超时写入失败缓存并作废迟到探测结果。 */
   async probeHermesForCatalog(
     enabledAdapters: readonly string[],
     options: { readonly timeoutMs?: number; readonly bypassCache?: boolean } = {},
@@ -437,18 +478,29 @@ export class DriverRegistry implements DriverRegistryPort {
       return null;
     }
     const cleanId = 'hermes-acp';
+    const budgetMs = resolveDriverProbeTimeoutMs({
+      explicitMs: options.timeoutMs,
+      env: this.#env,
+      fallbackMs: HERMES_CATALOG_PROBE_BUDGET_MS,
+    });
     const shouldCache = this.#enableProbeCache && CACHED_PROBE_DRIVER_IDS.has(cleanId);
     if (shouldCache && options.bypassCache !== true) {
       const cached = this.#probeCache.get(cleanId);
-      if (cached && this.#now() < cached.expiresAt) {
+      if (
+        cached &&
+        this.#now() < cached.expiresAt &&
+        !isStaleShortTimeoutFailure(cached, budgetMs)
+      ) {
         return cached.result;
       }
     }
-    const budgetMs = options.timeoutMs ?? HERMES_CATALOG_PROBE_BUDGET_MS;
     const staticCaps = this.getCapabilities(cleanId);
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const probePromise = this.probe(cleanId, { bypassCache: options.bypassCache });
+      const probePromise = this.probe(cleanId, {
+        bypassCache: options.bypassCache,
+        timeoutMs: budgetMs,
+      });
       const activeGen = this.#probeGen.get(cleanId) ?? 0;
       const timeoutPromise = new Promise<DriverProbeResult>((resolve) => {
         timer = setTimeout(() => {
@@ -466,11 +518,13 @@ export class DriverRegistry implements DriverRegistryPort {
               this.#probeCache.set(cleanId, {
                 result: timeoutRes,
                 expiresAt: this.#now() + PROBE_CACHE_FAILURE_TTL_MS,
+                timeoutMs: budgetMs,
               });
             }
           }
           resolve(timeoutRes);
         }, Math.max(1, Math.floor(budgetMs)));
+        timer.unref?.();
       });
       return await Promise.race([probePromise, timeoutPromise]);
     } finally {
@@ -584,6 +638,7 @@ export function createDefaultDriverRegistry(
   const registry = new DriverRegistry({
     now: options?.now,
     enableProbeCache: options?.enableProbeCache,
+    env: options?.baseEnv,
   })
     .register({
       id: 'agy-acp',

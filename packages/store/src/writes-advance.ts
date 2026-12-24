@@ -2,49 +2,27 @@
 
 import crypto from 'node:crypto';
 import {
-  ContractError,
-  ERROR_CODES,
-  buildProtocolExitFact,
-  isActiveRunStatus,
-  type CaseTemplate,
-  type ProtocolExitFact,
-  type ProtocolTurnContext,
-  type RunAccess,
-  type SendState,
-  type StopEvidence,
-  type TerminalRunStatus,
+  ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
+  type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
+  type RunAccess, type SendState, type StopEvidence, type TerminalRunStatus,
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
-  mergePatchObject,
-  parseJsonArray,
-  parseJsonObject,
-  runImmediateTransaction,
-  type SqliteDatabaseLike,
+  mergePatchObject, parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike,
 } from './db-types.ts';
 import {
-  consumeReturnHold,
-  parseReturnHolds,
-  refundReturnHold,
-  reserveReturnHold,
-  restoreReturnHoldOnPreSendFailure,
-  serializeReturnHolds,
+  consumeReturnHold, parseReturnHolds, refundReturnHold, reserveReturnHold,
+  restoreReturnHoldOnPreSendFailure, serializeReturnHolds,
 } from './return-holds.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
-import {
-  checkSessionAndMemoryConflicts,
-  normalizeMemoryResourceKey,
-  normalizeSessionResourceKey,
-} from './session-keys.ts';
+import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { assertWriteLockAvailable } from './writes-case-multi.ts';
 import {
-  hasActiveSiblingsInNonBlindConsult,
-  isRecoverableReservationError,
-  loadWorkspaceProbeById,
-  recordDeferredPeerFailure,
-  resolveRunStageFromInput,
+  hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError, loadWorkspaceProbeById,
+  recordDeferredPeerFailure, resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
 import { formatTerminalRunActivityText } from './writes-settle.ts';
+import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface AdvanceBroadcastSpec {
@@ -104,6 +82,7 @@ export interface AdvancePlanOutcome {
   readonly askHumanPosts?: readonly AskHumanPostSpec[];
   readonly refundAskPostIds?: readonly number[];
   readonly recordDeferredPeerFailureReason?: string;
+  readonly recordDeferredPeerFailureMeta?: { readonly askerMemberIds?: readonly string[]; readonly sourceRunId?: string };
   readonly isIntermediatePeerAction?: boolean;
   readonly reserve?: AdvanceReservationPlan;
   readonly transitionToWaiting?: { readonly exitFact: ProtocolExitFact };
@@ -204,15 +183,15 @@ export function settleRunAndAdvanceWithSavepointTx(
     const run = db
       .prepare(
         `SELECT id, case_id, segment, workspace_id, member_id, adapter, purpose, instance_id, status,
-                send_state, started_at, turn_id, input_json, binding_json, result_json
+                send_state, started_at, turn_id, session_key, input_json, execution_json, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
       | {
           id: string; case_id: string; segment: number; workspace_id: string | null;
           member_id: string; adapter: string; purpose: string; instance_id: string; status: string;
-          send_state: SendState; started_at: string | null; turn_id: string | null;
-          input_json: string; binding_json: string; result_json: string | null;
+          send_state: SendState; started_at: string | null; turn_id: string | null; session_key: string | null;
+          input_json: string; execution_json: string; binding_json: string; result_json: string | null;
         }
       | undefined;
 
@@ -275,16 +254,27 @@ export function settleRunAndAdvanceWithSavepointTx(
       run.send_state === 'none' || isPreStartBlocked
         ? stripDeliveredBindingKeys(input.bindingPatch)
         : input.bindingPatch;
-    const mergedBinding = mergePatchObject(parseJsonObject(run.binding_json), effBinding);
+    const mergedBinding = cleanPendingThreadOnRealBind(
+      mergePatchObject(parseJsonObject(run.binding_json), effBinding),
+      effBinding,
+    );
+    const synced = syncRunBindingColumns(db, run, mergedBinding, {
+      enforceConflictCheck: isUnknown,
+      skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
+    });
     const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
       ...(input.result ?? {}),
       ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
     });
 
     db.prepare(
-      `UPDATE runs SET status = ?, reason = ?, activity_text = ?, binding_json = ?, result_json = ?,
-       updated_at = ?, ended_at = ?, released_at = ? WHERE id = ?`,
-    ).run(effectiveStatus, effectiveReason, formatTerminalRunActivityText(effectiveStatus, run.adapter), JSON.stringify(mergedBinding), JSON.stringify(mergedResult), now, now, isUnknown ? null : now, run.id);
+      `UPDATE runs SET status = ?, reason = ?, activity_text = ?, execution_json = ?, binding_json = ?,
+       session_key = ?, turn_id = ?, result_json = ?, updated_at = ?, ended_at = ?, released_at = ? WHERE id = ?`,
+    ).run(
+      effectiveStatus, effectiveReason, formatTerminalRunActivityText(effectiveStatus, run.adapter),
+      synced.executionJson, JSON.stringify(mergedBinding), synced.sessionKey, synced.turnId,
+      JSON.stringify(mergedResult), now, now, isUnknown ? null : now, run.id,
+    );
 
     if (!isUnknown && run.workspace_id) {
       db.prepare(`UPDATE workspaces SET writer_run_id = NULL, updated_at = ? WHERE id = ? AND writer_run_id = ?`)
@@ -485,13 +475,6 @@ export function settleRunAndAdvanceWithSavepointTx(
       }
     }
 
-    if (plan.recordDeferredPeerFailureReason) {
-      recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, plan.recordDeferredPeerFailureReason, now, {
-        segment: caseRow.segment,
-        solicitPostId: caseRow.current_q,
-      });
-    }
-
     let broadcastPostId: number | null = null;
     if (plan.broadcast) {
       const bIns = db
@@ -501,11 +484,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     }
 
     const askHumanSpecs: readonly AskHumanPostSpec[] =
-      plan.askHumanPosts && plan.askHumanPosts.length > 0
-        ? plan.askHumanPosts
-        : plan.askHumanPost
-          ? [plan.askHumanPost]
-          : [];
+      plan.askHumanPosts && plan.askHumanPosts.length > 0 ? plan.askHumanPosts : plan.askHumanPost ? [plan.askHumanPost] : [];
     const createdAskHumanPostIds: number[] = [];
     for (const qSpec of askHumanSpecs) {
       const qIns = db
@@ -514,22 +493,33 @@ export function settleRunAndAdvanceWithSavepointTx(
       createdAskHumanPostIds.push(Number(qIns.lastInsertRowid));
     }
 
+    if (plan.recordDeferredPeerFailureReason) {
+      recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, plan.recordDeferredPeerFailureReason, now, {
+        segment: caseRow.segment, solicitPostId: caseRow.current_q,
+        ...(plan.recordDeferredPeerFailureMeta?.askerMemberIds ? { askerMemberIds: plan.recordDeferredPeerFailureMeta.askerMemberIds } : {}),
+        ...(createdAskHumanPostIds.length > 0 ? { questionPostIds: createdAskHumanPostIds } : {}),
+        ...(plan.recordDeferredPeerFailureMeta?.sourceRunId ? { sourceRunId: plan.recordDeferredPeerFailureMeta.sourceRunId } : {}),
+      });
+    }
+
     if (!plan.reserve) {
       if (plan.transitionToWaiting || plan.transitionToClosed) {
         const targetState = plan.transitionToClosed ? 'closed' : 'waiting';
         const rawFact = (plan.transitionToClosed ?? plan.transitionToWaiting)!.exitFact;
-        const mergedQIds =
-          createdAskHumanPostIds.length > 0
-            ? createdAskHumanPostIds
-            : rawFact.anchor.questionPostIds;
+        const mergedQIds = [
+          ...(rawFact.anchor.questionPostIds ?? []),
+          ...createdAskHumanPostIds,
+        ].filter((id, idx, arr) => arr.indexOf(id) === idx);
+        const anchorBroadcastId =
+          broadcastPostId !== null && plan.broadcast?.kind !== 'ask_gather' ? broadcastPostId : null;
         const fact = buildProtocolExitFact({
           class: rawFact.class,
           reason: rawFact.reason,
           anchor: {
             ...rawFact.anchor,
             ...(deliveryPostId && !rawFact.anchor.deliveryPostId ? { deliveryPostId } : {}),
-            ...(broadcastPostId && !rawFact.anchor.broadcastPostId ? { broadcastPostId } : {}),
-            ...(mergedQIds && mergedQIds.length > 0 ? { questionPostIds: mergedQIds } : {}),
+            ...(anchorBroadcastId && !rawFact.anchor.broadcastPostId ? { broadcastPostId: anchorBroadcastId } : {}),
+            ...(mergedQIds.length > 0 ? { questionPostIds: mergedQIds } : {}),
           },
         });
         const nextRev = caseRow.revision + 1;
@@ -639,10 +629,8 @@ export function settleRunAndAdvanceWithSavepointTx(
       // 保护 current_q：仅当无阻断盲审（且遇失败旧卷时须为新独立评审）且非 ask_return 才更新 current_q
       let nextQ = recheck.current_q;
       if (resPlan.setCurrentQ && triggerPostId) {
-        const canUpdateQ =
-          !bbBefore.blocked &&
-          (bbBefore.state !== 'failed_incomplete' || resPlan.independentReview === true);
-        if (canUpdateQ && resPlan.kind !== 'ask_return') {
+        const currentQFailed = bbBefore.state === 'failed_incomplete' && bbBefore.solicitPostId === recheck.current_q;
+        if (!bbBefore.blocked && (!currentQFailed || resPlan.independentReview === true) && resPlan.kind !== 'ask_return') {
           nextQ = triggerPostId;
         }
       }
