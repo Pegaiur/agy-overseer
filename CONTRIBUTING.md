@@ -35,6 +35,9 @@ pnpm run test:all        # Full offline suite (architecture + unit + integration
 # Build runtime bundles, board.html, and 11-file static bundle (defaults to next profile)
 pnpm run build
 
+# Generate offline board prototype preview (dev-temp/board-preview.html, powered by mountBoard)
+pnpm run ui:preview
+
 # Assemble verified release ZIP + .sha256 in dist/release/ (release profile)
 pnpm run release
 
