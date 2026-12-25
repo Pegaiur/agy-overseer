@@ -133,7 +133,7 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
     assert.equal(replayData.replayed, true);
     assert.equal(fakeDriver.startedRuns.length, 1, '幂等重放严禁二次启动驱动');
 
-    // 3. 相同 requestId 换意图或换 maxRuns -> REQUEST_CONFLICT（13 字段错误包装）
+    // 3. 相同 requestId 换意图或换 maxRuns -> REQUEST_CONFLICT（14 字段错误包装）
     const d1Conflict = await callMcpTool(mcp, 3, 'overseer_dispatch', {
       requestId: 'req-write-1',
       adapter: 'fake',
@@ -165,7 +165,9 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
     });
     assert.equal(d2Busy.isError, true);
     assert.equal(d2Busy.structuredContent.error?.['code'], ERROR_CODES.BUSY);
+    assert.equal(d2Busy.structuredContent.error?.['next'], 'wait');
     assert.deepEqual(d2Busy.structuredContent.error?.['conflictingRunIds'], [data1.runId]);
+    assert.deepEqual(d2Busy.structuredContent.error?.['conflictingCaseIds'], [data1.caseId]);
     assert.equal(fs.existsSync(layout.worktreesDir), false, '同检出双写冲突严禁静默建 worktree');
 
     // 5. 同检出只读 consult 可并存放行

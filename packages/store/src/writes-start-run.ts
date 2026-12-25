@@ -13,7 +13,7 @@ import {
   type StoreStartCasePortResult,
   type WorkspaceKind,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin } from '@ovsr/platform';
+import { foldPathKey } from '@ovsr/platform';
 import {
   mergePatchObject,
   parseJsonObject,
@@ -22,6 +22,7 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { findExistingWorkspaceRow } from './workspace-lookup.ts';
+import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -90,30 +91,6 @@ export function stripDeliveredBindingKeys(
     out[key] = value;
   }
   return out;
-}
-
-function hasPathOverlap(
-  candRoot: string,
-  candAnchor: string | undefined,
-  heldRow: WorkspaceLockRow,
-): boolean {
-  const heldLifecycle = parseJsonObject(heldRow.lifecycle_json);
-  const heldAnchor =
-    typeof heldLifecycle['gitProbeAnchor'] === 'string'
-      ? heldLifecycle['gitProbeAnchor']
-      : undefined;
-
-  const candPaths = [candRoot, ...(candAnchor ? [candAnchor] : [])];
-  const heldPaths = [heldRow.checkout_root, ...(heldAnchor ? [heldAnchor] : [])];
-
-  for (const a of candPaths) {
-    for (const b of heldPaths) {
-      if (isWithinRootWin(a, b) || isWithinRootWin(b, a)) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function ensureWorkspaceRow(
@@ -282,49 +259,12 @@ export function startCaseTx(
     // 3. 登记/核验 workspace 与写锁冲突（含 gitState=unknown 祖先重叠检测，严禁静默建树）
     const workspaceRow = ensureWorkspaceRow(db, input, now);
     if (access === 'write') {
-      const heldRows = db
-        .prepare(
-          `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
-           FROM workspaces
-           WHERE writer_run_id IS NOT NULL OR (owner_case_id IS NOT NULL AND owner_case_id != ?)`,
-        )
-        .all(caseId) as WorkspaceLockRow[];
-
-      const conflictingRunIds: string[] = [];
-      const conflictingCaseIds: string[] = [];
-      for (const held of heldRows) {
-        const sameKey = held.checkout_key === input.workspace.checkoutKey;
-        const overlap =
-          sameKey ||
-          hasPathOverlap(
-            input.workspace.checkoutRoot,
-            input.workspace.gitProbeAnchor,
-            held,
-          );
-        if (overlap) {
-          if (held.writer_run_id) {
-            conflictingRunIds.push(held.writer_run_id);
-          } else if (held.owner_case_id) {
-            conflictingCaseIds.push(held.owner_case_id);
-          }
-        }
-      }
-
-      if (conflictingRunIds.length > 0 || conflictingCaseIds.length > 0) {
-        throw new ContractError(
-          ERROR_CODES.BUSY,
-          `工作区写锁冲突（${input.workspace.checkoutRoot}），严禁静默建树。`,
-          {
-            reason: 'workspace_busy',
-            details: {
-              reason: 'workspace_busy',
-              checkoutRoot: input.workspace.checkoutRoot,
-              conflictingRunIds,
-              ...(conflictingCaseIds.length > 0 ? { conflictingCaseIds } : {}),
-            },
-          },
-        );
-      }
+      assertWriteLockAvailable(db, caseId, {
+        workspaceId: workspaceRow.id,
+        checkoutKey: input.workspace.checkoutKey,
+        checkoutRoot: input.workspace.checkoutRoot,
+        gitProbeAnchor: input.workspace.gitProbeAnchor,
+      });
     }
 
     // 4. 最小写入 1 Case + 1 control(start) + 1 Run
@@ -487,24 +427,13 @@ export function startCaseTx(
 
     // 5. 写锁精确原子更新校验
     if (access === 'write') {
-      const lockRes = db
-        .prepare(
-          `UPDATE workspaces
-           SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-           WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-        )
-        .run(runId, caseId, now, workspaceRow.id, caseId);
-
-      if (Number(lockRes.changes) !== 1) {
-        throw new ContractError(
-          ERROR_CODES.BUSY,
-          `工作区写锁竞争失败（${input.workspace.checkoutRoot}）。`,
-          {
-            reason: 'workspace_busy',
-            details: { reason: 'workspace_busy', checkoutRoot: input.workspace.checkoutRoot },
-          },
-        );
-      }
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: workspaceRow.id,
+        caseId,
+        runId,
+        now,
+        workspace: input.workspace,
+      });
     }
 
     return {

@@ -16,9 +16,9 @@ import {
 } from './return-holds.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
-import { assertWriteLockAvailable } from './writes-case-multi.ts';
+import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import {
-  hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError, loadWorkspaceProbeById,
+  hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError,
   recordDeferredPeerFailure, resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
 import { formatTerminalRunActivityText } from './writes-settle.ts';
@@ -659,15 +659,12 @@ export function settleRunAndAdvanceWithSavepointTx(
         const memoryKey = normalizedAdvBatch[i]!.memoryKey;
         const wsId = spec.workspaceId ?? run.workspace_id;
         if (spec.access === 'write' && wsId) {
-          const wsProbe = loadWorkspaceProbeById(db, wsId);
-          if (wsProbe) assertWriteLockAvailable(db, caseRow.id, wsProbe);
-          const lockRes = db
-            .prepare(
-              `UPDATE workspaces SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-               WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-            )
-            .run(newRunId, caseRow.id, now, wsId, caseRow.id);
-          if (Number(lockRes.changes) !== 1) throw new ContractError(ERROR_CODES.BUSY, '后继预留写锁冲突。', { reason: 'workspace_busy' });
+          acquireWorkspaceWriteLock(db, {
+            workspaceId: wsId,
+            caseId: caseRow.id,
+            runId: newRunId,
+            now,
+          });
         }
 
         const resolvedTurnContext = spec.turnContext

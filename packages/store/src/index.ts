@@ -187,6 +187,12 @@ import {
   normalizeSessionResourceKey,
 } from './session-keys.ts';
 import {
+  acquireWorkspaceWriteLock,
+  assertWriteLockAvailable,
+  type AcquireWorkspaceWriteLockInput,
+  type WorkspaceWriteLockTarget,
+} from './workspace-locks.ts';
+import {
   getActivityCountsRead,
   listCasesRead,
   listPendingWakesRead,
@@ -234,7 +240,9 @@ export {
   LIST_MAX_LIMIT,
   STORE_SCHEMA_VERSION,
   acquireLegacySidecarLockGuard,
+  acquireWorkspaceWriteLock,
   assertNoActiveLegacySidecarLock,
+  assertWriteLockAvailable,
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
   checkSessionAndMemoryConflicts,
@@ -273,6 +281,7 @@ export {
 };
 
 export type {
+  AcquireWorkspaceWriteLockInput,
   AdvanceBroadcastSpec,
   AdvancePlanOutcome,
   AdvanceReservationPlan,
@@ -329,6 +338,7 @@ export type {
   TransitionIdleCaseToWaitingInput,
   VisibilityViewer,
   WorkspaceView,
+  WorkspaceWriteLockTarget,
   WorktreeRetentionVerifier,
 };
 

@@ -18,7 +18,7 @@ import {
   normalizeSingleDispatch,
 } from '@ovsr/protocol';
 
-test('公开 11 错误码、映射与封闭 13 字段 buildMcpErrorResultBranch', () => {
+test('公开 11 错误码、映射与封闭 14 字段 buildMcpErrorResultBranch', () => {
   assert.equal(Object.keys(PUBLIC_ERROR_CODES).length, 11);
   assert.equal(mapToPublicErrorCode(ERROR_CODES.INVALID_ARGUMENT), 'INVALID_INPUT');
   assert.equal(mapToPublicErrorCode(ERROR_CODES.SIDECAR_UNAVAILABLE), 'SIDECAR_OFFLINE');
@@ -39,6 +39,7 @@ test('公开 11 错误码、映射与封闭 13 字段 buildMcpErrorResultBranch'
     accepted: false,
     candidates: ['a', 'a', 'b'],
     conflictingRunIds: ['run-1', 'run-1'],
+    conflictingCaseIds: ['case-1', 'case-2', 'case-1'],
     alternatives: ['read-only'],
     suggestedActions: ['wait', 'wait', 'invalid_action', 'query_status', 'stop', 'release'],
     unresolvedRunIds: ['run-u1'],
@@ -46,11 +47,12 @@ test('公开 11 错误码、映射与封闭 13 字段 buildMcpErrorResultBranch'
   });
 
   const keys = Object.keys(branch);
-  assert.equal(keys.length, 13);
+  assert.equal(keys.length, 14);
   assert.equal('leakedSecret' in branch, false);
   assert.equal('preview' in branch, false);
   assert.deepEqual(branch.candidates, ['a', 'b']);
   assert.deepEqual(branch.conflictingRunIds, ['run-1']);
+  assert.deepEqual(branch.conflictingCaseIds, ['case-1', 'case-2']);
   assert.deepEqual(branch.suggestedActions, ['wait', 'query_status', 'stop']);
   assert.deepEqual(branch.unresolvedRunIds, ['run-u1']);
 });

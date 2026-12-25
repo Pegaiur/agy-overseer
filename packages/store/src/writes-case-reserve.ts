@@ -10,7 +10,7 @@ import { parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDa
 import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './return-holds.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
-import { assertWriteLockAvailable } from './writes-case-multi.ts';
+import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
 
 export interface ReserveRunSpec {
@@ -365,17 +365,12 @@ export function reserveCaseRunsInCurrentTx(
     const memoryKey = normalizedBatch[i]!.memoryKey;
     const wsId = spec.workspaceId ?? null;
     if (spec.access === 'write' && wsId) {
-      const wsProbe = loadWorkspaceProbeById(db, wsId);
-      if (wsProbe) assertWriteLockAvailable(db, caseRow.id, wsProbe);
-      const lockRes = db
-        .prepare(
-          `UPDATE workspaces SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-           WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-        )
-        .run(newRunId, caseRow.id, now, wsId, caseRow.id);
-      if (Number(lockRes.changes) !== 1) {
-        throw new ContractError(ERROR_CODES.BUSY, '工作区写锁竞争失败。', { reason: 'workspace_busy' });
-      }
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: wsId,
+        caseId: caseRow.id,
+        runId: newRunId,
+        now,
+      });
     }
     const runInput = {
       ...(spec.inputPayload ?? {}),

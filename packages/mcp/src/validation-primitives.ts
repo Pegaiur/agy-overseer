@@ -104,6 +104,7 @@ export function wrapBusinessError(err: unknown): McpToolCallResult {
       accepted: typeof details['accepted'] === 'boolean' ? details['accepted'] : undefined,
       candidates: extractStringArray(details['candidates']),
       conflictingRunIds: extractStringArray(details['conflictingRunIds']),
+      conflictingCaseIds: extractStringArray(details['conflictingCaseIds']),
       alternatives: extractStringArray(details['alternatives']),
       suggestedActions: extractStringArray(details['suggestedActions']),
       unresolvedRunIds: extractStringArray(details['unresolvedRunIds']),

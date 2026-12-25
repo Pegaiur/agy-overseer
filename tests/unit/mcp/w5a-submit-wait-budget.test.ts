@@ -1,4 +1,4 @@
-// tests/unit/mcp/w5a-submit-wait-budget.test.ts — Wave 5A submit_wait 校验零 IPC、512 KiB Step 4 保底回执、13 字段错误透传与旧段防串台单测
+// tests/unit/mcp/w5a-submit-wait-budget.test.ts — Wave 5A submit_wait 校验零 IPC、512 KiB Step 4 保底回执、14 字段错误透传与旧段防串台单测
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -339,7 +339,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
     error: 1,
   });
 
-  // 4. 普通工具 512 KiB 门禁超限返回 13 字段 TOO_LARGE / next: "refresh"
+  // 4. 普通工具 512 KiB 门禁超限返回 14 字段 TOO_LARGE / next: "refresh"
   const normalBig = buildMcpSuccessResult({ blob: 'z'.repeat(2048) });
   const gated = enforceNormalRpcBudget(normalBig, { maxBytes: 512, rpcId: 11 });
   assert.equal(gated.isError, true);
@@ -348,7 +348,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
   assert.equal(gatedErr['next'], 'refresh');
 });
 
-test('13 字段封闭错误透传：保留全部 13 授权键、截断建议动作<=3 并剥离越界未知键', () => {
+test('14 字段封闭错误透传：保留全部 14 授权键、截断建议动作<=3 并剥离越界未知键', () => {
   const err = new ContractError(ERROR_CODES.BUSY, '检出写锁被占用', {
     reason: 'workspace_busy',
     details: {
@@ -359,6 +359,7 @@ test('13 字段封闭错误透传：保留全部 13 授权键、截断建议动�
       accepted: false,
       candidates: ['C:/repo', 'C:/repo'],
       conflictingRunIds: ['run-1', 'run-2', 'run-1'],
+      conflictingCaseIds: ['case-1', 'case-2', 'case-1'],
       alternatives: ['codex-gpt', 'hermes-acp'],
       suggestedActions: ['wait', 'stop', 'release', 'close', 'wait'],
       unresolvedRunIds: ['run-u1', 'run-u1'],
@@ -380,12 +381,13 @@ test('13 字段封闭错误透传：保留全部 13 授权键、截断建议动�
   assert.equal(branch['accepted'], false);
   assert.deepEqual(branch['candidates'], ['C:/repo']);
   assert.deepEqual(branch['conflictingRunIds'], ['run-1', 'run-2']);
+  assert.deepEqual(branch['conflictingCaseIds'], ['case-1', 'case-2']);
   assert.deepEqual(branch['alternatives'], ['codex-gpt', 'hermes-acp']);
   assert.deepEqual(branch['suggestedActions'], ['wait', 'stop', 'release']);
   assert.deepEqual(branch['unresolvedRunIds'], ['run-u1']);
   assert.equal('secretLeakField' in branch, false);
   assert.equal('internalStack' in branch, false);
-  assert.equal(Object.keys(branch).length, 13);
+  assert.equal(Object.keys(branch).length, 14);
 });
 
 test('overseer_submit_wait 旧段 superseded 防串台与写后取消隔离（不中止在途写、不启动新终核、抑制回包）', async () => {

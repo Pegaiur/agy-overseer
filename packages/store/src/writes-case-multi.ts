@@ -14,7 +14,7 @@ import {
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin } from '@ovsr/platform';
+import { foldPathKey } from '@ovsr/platform';
 import {
   parseJsonArray,
   parseJsonObject,
@@ -23,6 +23,7 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { findExistingWorkspaceRow } from './workspace-lookup.ts';
+import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -155,41 +156,6 @@ function ensureWorkspaceForMulti(
     writer_run_id: null,
     lifecycle_json: JSON.stringify(lifecycle),
   };
-}
-
-export function assertWriteLockAvailable(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  workspace: WorkspaceProbeResult,
-): void {
-  const heldRows = db
-    .prepare(
-      `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
-       FROM workspaces
-       WHERE writer_run_id IS NOT NULL OR (owner_case_id IS NOT NULL AND owner_case_id != ?)`,
-    )
-    .all(caseId) as WorkspaceLockRow[];
-
-  for (const held of heldRows) {
-    const heldLifecycle = parseJsonObject(held.lifecycle_json);
-    const heldAnchor = typeof heldLifecycle['gitProbeAnchor'] === 'string' ? heldLifecycle['gitProbeAnchor'] : undefined;
-    const candPaths = [workspace.checkoutRoot, ...(workspace.gitProbeAnchor ? [workspace.gitProbeAnchor] : [])];
-    const heldPaths = [held.checkout_root, ...(heldAnchor ? [heldAnchor] : [])];
-    const sameKey = held.checkout_key === workspace.checkoutKey;
-    const overlap =
-      sameKey ||
-      candPaths.some((a) => heldPaths.some((b) => isWithinRootWin(a, b) || isWithinRootWin(b, a)));
-    if (overlap) {
-      throw new ContractError(ERROR_CODES.BUSY, `工作区写锁冲突（${workspace.checkoutRoot}）。`, {
-        reason: 'workspace_busy',
-        details: {
-          reason: 'workspace_busy',
-          checkoutRoot: workspace.checkoutRoot,
-          ...(held.writer_run_id ? { conflictingRunIds: [held.writer_run_id] } : {}),
-        },
-      });
-    }
-  }
 }
 
 /** 4 模板原子建案：单事务写入 Case + control(start) + 初始 solicit + N Runs + 写锁与预算扣减。 */
@@ -358,10 +324,21 @@ export function startMultiMemberCaseTx(
     );
     const writers = launchSpecs.filter((s) => s.access === 'write');
     if (writers.length > 1) {
-      throw new ContractError(ERROR_CODES.BUSY, '同案同检出禁止并发多写。', { reason: 'workspace_busy' });
+      throw new ContractError(ERROR_CODES.BUSY, '同案同检出禁止并发多写。', {
+        reason: 'workspace_busy',
+        details: {
+          reason: 'workspace_busy',
+          checkoutRoot: input.workspace.checkoutRoot,
+        },
+      });
     }
     if (writers.length === 1) {
-      assertWriteLockAvailable(db, caseId, input.workspace);
+      assertWriteLockAvailable(db, caseId, {
+        workspaceId: wsRow.id,
+        checkoutKey: input.workspace.checkoutKey,
+        checkoutRoot: input.workspace.checkoutRoot,
+        gitProbeAnchor: input.workspace.gitProbeAnchor,
+      });
     }
 
     const configPayload = {
@@ -577,16 +554,13 @@ export function startMultiMemberCaseTx(
     }
 
     if (writers.length === 1) {
-      const lockRes = db
-        .prepare(
-          `UPDATE workspaces
-           SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-           WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-        )
-        .run(writers[0]!.runId, caseId, now, wsRow.id, caseId);
-      if (Number(lockRes.changes) !== 1) {
-        throw new ContractError(ERROR_CODES.BUSY, '工作区写锁竞争失败。', { reason: 'workspace_busy' });
-      }
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: wsRow.id,
+        caseId,
+        runId: writers[0]!.runId,
+        now,
+        workspace: input.workspace,
+      });
     }
 
     return {

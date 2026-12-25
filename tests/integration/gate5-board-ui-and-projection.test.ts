@@ -1,4 +1,4 @@
-// tests/integration/gate5-board-ui-and-projection.test.ts — Gate 5 端到端闭环：真实 Sidecar -> MCP 10 工具 -> React 19 BoardApp + controller/lifecycle、4 类出点、盲审/临时遮罩、wait superseded 与 13 字段错误透传
+// tests/integration/gate5-board-ui-and-projection.test.ts — Gate 5 端到端闭环：真实 Sidecar -> MCP 10 工具 -> React 19 BoardApp + controller/lifecycle、4 类出点、盲审/临时遮罩、wait superseded 与 14 字段错误透传
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -368,8 +368,8 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     assert.equal(waitData.items[0]?.['state'], 'superseded');
     assert.equal(waitData.items[0]?.['exit'], undefined, 'superseded 旧段绝不得串入新段 exit');
 
-    // 6. 验证封闭 13 字段错误透传契约
-    const allowed13ErrorKeys = new Set([
+    // 6. 验证封闭 14 字段错误透传契约
+    const allowed14ErrorKeys = new Set([
       'code',
       'message',
       'next',
@@ -380,6 +380,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
       'accepted',
       'candidates',
       'conflictingRunIds',
+      'conflictingCaseIds',
       'alternatives',
       'suggestedActions',
       'unresolvedRunIds',
@@ -392,9 +393,9 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     assert.equal(typeof errObj['next'], 'string');
     assert.equal(errObj['reason'], 'run_not_found');
     assert.deepEqual(
-      Object.keys(errObj).filter((k) => !allowed13ErrorKeys.has(k)),
+      Object.keys(errObj).filter((k) => !allowed14ErrorKeys.has(k)),
       [],
-      '错误对象严禁出现 13 封闭字段外的越界键',
+      '错误对象严禁出现 14 封闭字段外的越界键',
     );
 
     const unresolvedErrRes = await callMcpTool(mcp, 52, 'overseer_case', {
@@ -410,9 +411,9 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     assert.equal(unresolvedErr['reason'], 'unresolved_runs');
     assert.deepEqual(unresolvedErr['unresolvedRunIds'], ['run-unk-1']);
     assert.deepEqual(
-      Object.keys(unresolvedErr).filter((k) => !allowed13ErrorKeys.has(k)),
+      Object.keys(unresolvedErr).filter((k) => !allowed14ErrorKeys.has(k)),
       [],
-      'STALE_CONTROL 错误对象严禁出现 13 封闭字段外的越界键',
+      'STALE_CONTROL 错误对象严禁出现 14 封闭字段外的越界键',
     );
   } finally {
     cleanup?.();
