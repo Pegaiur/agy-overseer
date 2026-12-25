@@ -11,6 +11,7 @@
 ## 待办
 
 <!-- 在此追加尚未立项的新需求或痛点 -->
+- [2026-12-25] 读取 Antigravity 宿主主题配置并跟随当前主题（含自定义主题色板、语义变量与明暗切换）自动联动渲染（涉及 `packages/ui/src/board.css`、`packages/ui/src/index.ts#applyHostThemeAndStyles`）
 
 ## 暂缓
 
