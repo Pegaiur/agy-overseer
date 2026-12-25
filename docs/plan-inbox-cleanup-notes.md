@@ -12,6 +12,11 @@
   - 针对 Wave 2 补齐 `live` 区分写/只读、Diff Tab 顶部常驻 `ReviewBasis` 状态条 + 0 B `diff.patch` 三路分流、`CaseDetailView` 对齐 `loadEffectiveDeliveryForCase` 语义（兼容 `single` 计数 `currentV` 与 `effective: false` 交付）以及 `@ovsr/protocol/ui` 导出 `ReviewBasis` 类型。
   - 针对 Wave 3 补齐静态预剪枝 + 调用级原始 `probeCache` 复用（避免部分缓存跳过未探候选与 `agy-acp` 重复探活）、同步过滤 `eff.candidates` 口径、下沉共享纯能力校验逻辑至 `@ovsr/protocol` 并抽离非槽位校验函数至 `packages/sidecar/src/workers.ts`。
 
+- **Wave 4 异构复审闭环（`case-8c45833f-429b-4280-8954-8c33c3b37f7d`，`gpt-expert`）**：
+  - 实跑档位：`gpt-expert`（`requested: null/null` → `observed: gpt-6.3-astra/xhigh`，`ephemeral: true`）。
+  - 检出 6 项 P1（历史失败盲审误遮后续公开线程冲突、`postsIncomplete`/`detailStale` 门禁滞后、`single` 递增计数与历史 Post ID 碰撞、补丁缺失/矛盾误报 `no_baseline_changes`、未生效返工裁决原因需回溯结算 `control` 帖、成员诊断 ID 覆写 `m.id` 破坏重放）与 3 项 P2（`candidates` 按 `driverPriority` 排序、静态/实探求交集收拢单一真相源、清理失效 `loadWorkspaceProbeById` 与同事务重复写锁预检）。
+  - 已全部核实并一次性修复（提交 `af16cd3`），同步将 `packages/ui/src/review-basis.ts` 拆分为无环双文件 `review-basis.ts` + `review-basis-delivery.ts`，新增 `tests/unit/ui/review-basis-regressions.test.ts` 与 `tests/integration/inbox-cleanup-wave4-regressions.test.ts` 回归锁定。
+
 ## 债务记录
 
 <!-- 仅记录本次新增或待偿债务，附 文件#符号 锚点与偿还条件 -->

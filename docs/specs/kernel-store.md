@@ -1,6 +1,6 @@
 # kernel-store — 协议核心、SQLite 4 表账本与进程停稳契约
 
-> 覆盖域：核心错误码与封闭 13 字段错误分支、`canonicalIntent` / `ExitFact` / `ExitEnvelope`、`overseer-v4.sqlite`（`user_version = 5`）4 表 `STRICT` Schema 与 10 索引、单事务 `BEGIN IMMEDIATE` + `SAVEPOINT ovsr_advance_sp`、`visibility.ts` 单一盲审过滤、`return_holds_json`、写锁与 `unknown`/`release`、`recover()`、8s 停稳、环境清洗、`.done` 信号与 `IpcClient` 重连边界。
+> 覆盖域：核心错误码与封闭 14 字段错误分支、`canonicalIntent` / `ExitFact` / `ExitEnvelope`、`overseer-v4.sqlite`（`user_version = 5`）4 表 `STRICT` Schema 与 10 索引、单事务 `BEGIN IMMEDIATE` + `SAVEPOINT ovsr_advance_sp`、`visibility.ts` 单一盲审过滤、`return_holds_json`、统一 4 态写锁诊断与 `unknown`/`release`、`recover()`、8s 停稳、环境清洗、`.done` 信号与 `IpcClient` 重连边界。
 
 ## 边界红线
 
@@ -12,8 +12,8 @@
    - 连接必须强制开启 `foreign_keys = ON`、`busy_timeout = 2000`、`journal_mode = WAL`、`synchronous = FULL`。
    - 空库（无表且 `user_version === 0`）自动建表；命中现役 v4.3.0 账本（`INTEGER STRICT` 时间列 + `posts.kind` 含 `solicit`/`broadcast`）时由 `packages/store/src/migrate-v43.ts#migrateLegacyV43Schema` 先冷备再单事务原子迁移至 v5 规范 DDL（保留未公开盲审语义并核验外键与完整性）；其他已有库严格核验 `user_version === 5`、4 张 `STRICT` 表、规范列类型与全部 10 个索引名，不符即抛 `ContractError(INVALID_INPUT)`。
 3. **写锁与 `unknown` 占位诚实性红线**：
-   - 同检出双写或物理路径祖先/子孙重叠（含 `gitState = 'unknown'` 的 `gitProbeAnchor` 重叠）一律报 `BUSY/workspace_busy`，**严禁静默建树**。
-   - Run 落 `unknown` 或非 `cancelled_before_send` 存在未停稳 `stopEvidence` 时，强制降 `unknown`、**保留 `writer_run_id` / `session_key` / `memory_key` 占位、保持 `released_at = NULL`、严禁退款**，仅可由显式 `release` 解除。
+   - 同检出双写或物理路径祖先/子孙重叠（含 `gitState = 'unknown'` 的 `gitProbeAnchor` 重叠）一律由 `packages/store/src/workspace-locks.ts#assertWriteLockAvailable` 与 `#acquireWorkspaceWriteLock` 统一检出并报 `BUSY/workspace_busy`（工作区行缺失报 `NOT_FOUND` 而非误报 `BUSY`），全量遍历全部重叠工作区（`ORDER BY w.id ASC`）区分 4 态占位性质（活跃写 / 未释放 `unknown` / 遗留写锁占位 / 等待归属），分别收集 `r.case_id` 与 `w.owner_case_id` 入 `conflictingCaseIds`；仅未释放 `unknown` 进入 `unresolvedRunIds`，遗留写锁占位 Fail-Closed 报 `BUSY` 但绝不入 `unresolvedRunIds`；`next` 按含活跃写 `'wait'` / 纯未释放 `unknown` `'release'` / 其余 `'query_status'` 推导，**严禁静默建树、严禁自动释放或跨案派生 `close`/`stop`**。
+   - Run 落 `unknown` 或非 `cancelled_before_send` 存在未停稳 `stopEvidence` 时，强制降 `unknown`、**保留 `writer_run_id` / `session_key` / `memory_key` 占位、保持 `released_at = NULL`、严禁退款**，仅可由显式 `release` 解除；`packages/store/src/session-keys.ts#checkSessionAndMemoryConflicts` 在透出 `conflictingCaseIds`/`conflictingRunIds` 前经 `buildBlindVisibilityContext` 核验公开资格（名册按盲审成员保护，历史持久 Run 按命中 Run 自身隐藏态判定），阻断跨案盲审侧信道。
 4. **8s 停稳与 `endTurnReceived` 锁存红线**：
    - `stop()` 单次共享 Promise 并锁存首次 `cause`；原进程已退出时严禁按 PID 调用 `taskkill` / `kill` 追杀。
    - Windows `taskkill /PID <pid> /T /F` 退出码 `0` 或 `128` 均不能证明后代停稳；主动销毁管道触发的 `close` 严禁计入自然 `closeSeen`；`endTurnReceived` 同步锁存后严禁再发协议 cancel，迟到 `stop` 不得覆盖完成事实。
@@ -34,15 +34,15 @@
 
 ### SQLite 账本、驱动与 Sidecar 编排（`@ovsr/store` / `@ovsr/drivers` / `@ovsr/sidecar`）
 - Schema、迁移与动态入口：`packages/store/src/schema.ts#initializeAndVerifySchema`、`packages/store/src/migrate-v43.ts#migrateLegacyV43Schema`、`packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard`、`packages/store/src/index.ts#openStore`
-- 写路径与投影：`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/binding-sync.ts#syncRunBindingColumns`、`packages/store/src/writes-case-multi.ts#startMultiMemberCaseTx`、`packages/store/src/writes-advance.ts#settleRunAndAdvanceWithSavepointTx`、`packages/store/src/writes-resume.ts#resumeCaseTx`、`packages/store/src/writes-case-reserve.ts#reserveCaseRunsTx`、`packages/store/src/writes-case-reserve.ts#reserveInlinePeerAskTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`、`packages/store/src/visibility.ts#buildBlindVisibilityContext`、`packages/store/src/return-holds.ts#consumeReturnHold`、`packages/store/src/queries-views.ts#queryArtifactView`
+- 写路径与投影：`packages/store/src/workspace-locks.ts#assertWriteLockAvailable`、`packages/store/src/workspace-locks.ts#acquireWorkspaceWriteLock`、`packages/store/src/session-keys.ts#checkSessionAndMemoryConflicts`、`packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/binding-sync.ts#syncRunBindingColumns`、`packages/store/src/writes-case-multi.ts#startMultiMemberCaseTx`、`packages/store/src/writes-advance.ts#settleRunAndAdvanceWithSavepointTx`、`packages/store/src/writes-resume.ts#resumeCaseTx`、`packages/store/src/writes-case-reserve.ts#reserveCaseRunsTx`、`packages/store/src/writes-case-reserve.ts#reserveInlinePeerAskTx`、`packages/store/src/writes-settle.ts#recoverTx`、`packages/store/src/writes-control.ts#reserveStopControlTx`、`packages/store/src/writes-control.ts#releaseRunTx`、`packages/store/src/visibility.ts#buildBlindVisibilityContext`、`packages/store/src/return-holds.ts#consumeReturnHold`、`packages/store/src/queries-views.ts#queryArtifactView`
 - 驱动抽象与注册表：`packages/drivers/src/types.ts#DriverAdapter`、`packages/drivers/src/fake-driver.ts#createFakeDriver`、`packages/drivers/src/registry.ts#DriverRegistry`
 - Sidecar 引擎与 HTTP IPC：`packages/sidecar/src/case-engine.ts#CaseEngine`、`packages/sidecar/src/service.ts#SidecarService`、`packages/sidecar/src/http-server.ts#createSidecarHttpServer`、`packages/sidecar/src/lock.ts#acquireSingleFlightLock`、`packages/sidecar/src/entry.ts#startSidecar`
 
 ### 无头 MCP、5 态 Wait 与 Gate 1 测试锚点（`@ovsr/mcp` / `tests/`）
 - MCP 服务端与边界：`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/validation.ts#validateDispatchInput`、`packages/mcp/src/roots.ts#RootsManager`、`packages/mcp/src/sidecar-launcher.ts#SidecarLauncher`
 - 5 态 Wait 与预算裁剪：`packages/mcp/src/wait-orchestrator.ts#runWaitOrchestrator`、`packages/mcp/src/wait-budget.ts#fitWaitOutputToBudget`
-- 单元测试套件：`tests/unit/protocol/protocol-w1a.test.ts`、`tests/unit/platform/platform-w1a.test.ts`、`tests/unit/store/store-w1a.test.ts`、`tests/unit/sidecar/case-engine.test.ts`、`tests/unit/mcp/wait-and-mcp.test.ts`
-- 集成与系统套件：`tests/integration/w1a-platform-process.test.ts`、`tests/integration/gate1-sidecar-mcp.test.ts`、`tests/system/gate1-crash-and-bundle.test.ts`
+- 单元测试套件：`tests/unit/protocol/protocol-w1a.test.ts`、`tests/unit/platform/platform-w1a.test.ts`、`tests/unit/store/store-w1a.test.ts`、`tests/unit/store/workspace-locks.test.ts`、`tests/unit/sidecar/case-engine.test.ts`、`tests/unit/mcp/wait-and-mcp.test.ts`
+- 集成与系统套件：`tests/integration/w1a-platform-process.test.ts`、`tests/integration/gate1-sidecar-mcp.test.ts`、`tests/integration/inbox-cleanup-wave1.test.ts`、`tests/integration/inbox-cleanup-wave4-regressions.test.ts`、`tests/system/gate1-crash-and-bundle.test.ts`
 
 ## 核心契约表
 
@@ -102,9 +102,9 @@
 | `stopEvidence`（精确 6 键） | `{ protocolStop, forced, killExit, exitSeen, closeSeen, residualRisk }` | 风险优先级：`kill_timeout` → `process_still_alive` → `pipe_open_after_exit` → `kill_failed` → `descendants_unverified`；主动毁管不计自然 `closeSeen` |
 | `.done` 信号 | `<id>.done`，载荷 `{ v: 1, runId, status, endedAt }`，默认落 `RuntimeLayout.signalsDir` | ID 匹配 `[a-zA-Z0-9._-]{1,128}` 且不含 `..`；读上限 512B（超限 `TOO_LARGE`）；同目录 `wx` + 原子 `rename`；退避 20/50/120ms；默认保留 7 天 / 1000 文件 |
 | `IpcClient` 重连边界 | `not_delivered_offline`（建连前拒连 / `503 + SIDECAR_OFFLINE`）；`not_delivered_stale`（`409` + 明确失配证据）；`health`/`requestReload` 支持 `AbortSignal` | 仅上述两类明确未投递允许重连重试最多 1 次；写后断线/超时（`WRITE_UNCERTAIN`）、畸形响应与业务 `409` 严禁自动重投；预取消诚实返 `not_attempted` 零网络请求 |
-| 公开 11 错误码与 13 字段分支 | 必填 `code`/`message`/`next` + 10 可选字段（`suggestedActions` 去重 `<=3`） | `buildMcpErrorResultBranch` 封闭输出 13 键白名单，`ExitFact` 严禁正文/路径/预览/问题 |
+| 公开 11 错误码与 14 字段分支 | 必填 `code`/`message`/`next` + 11 可选字段（含 `conflictingCaseIds`，`suggestedActions` 去重 `<=3`） | `buildMcpErrorResultBranch` 与 `wrapBusinessError` 封闭输出 14 键白名单，`ExitFact` 严禁正文/路径/预览/问题 |
 
-### 5. 公开 11 错误码、内部契约码映射与封闭 13 字段
+### 5. 公开 11 错误码、内部契约码映射与封闭 14 字段
 
 | 内部 / 传输错误码 | 映射公开错误码 | 典型触发场景 |
 | :--- | :--- | :--- |
@@ -115,9 +115,9 @@
 | `WRITE_UNCERTAIN` | `INTERNAL_ERROR` | 写请求发出后断线或超时（严禁自动重投，引导只读核实） |
 
 - **公开 11 错误码全集**：`WORKSPACE_REQUIRED`、`WORKSPACE_AMBIGUOUS`、`NOT_FOUND`、`REQUEST_CONFLICT`、`STALE_CONTROL`、`BUSY`、`SIDECAR_OFFLINE`、`UNSUPPORTED`、`TOO_LARGE`、`INVALID_INPUT`、`INTERNAL_ERROR`。
-- **封闭 13 字段白名单**：
+- **封闭 14 字段白名单**：
   - 必填（3）：`code`、`message`、`next`；
-  - 可选（10）：`requestId`、`reason`、`projectId`、`checkoutRoot`、`accepted`、`candidates`、`conflictingRunIds`、`alternatives`、`suggestedActions`（去重且 `<= 3` 枚举）、`unresolvedRunIds`。
+  - 可选（11）：`requestId`、`reason`、`projectId`、`checkoutRoot`、`accepted`、`candidates`、`conflictingRunIds`、`conflictingCaseIds`、`alternatives`、`suggestedActions`（去重且 `<= 3` 枚举）、`unresolvedRunIds`。
 - **幂等意图与 `ephemeral` 三态契约**：
   - `canonicalIntent` 对对象键按字典序递归排序、数组严格保序；
   - 顶层剥离展示/会话/路径/等待键（`actor` / `actorSubject` / `conversation` / `conversationId` / `wait*` / `title` / `cwd` / `targetPath` / `workspacePath` / `projectRoot` / `projectId` / `requestId`）；
@@ -165,7 +165,7 @@
 - **会话/记忆互斥以 `released_at IS NULL` 为唯一真相**：部分唯一索引 `runs_active_session_uq` 与 `runs_active_memory_uq` 统一使用 `released_at IS NULL`，使“在途 Run”与“未显式 `release` 的 `unknown` Run”在数据库索引层天然同口径互斥，`releaseRun` 写入 `released_at` 即原子解锁。
 - **退出信封溯源过滤非退出控制帖**：`queryCaseStatus` 溯源最近一条携带 `exitFact` 的 `control` 帖并用实时 `unresolvedRunIds` 刷新，避免后续 `control(stop)` 或 `control(release)` 帖遮挡结构化退出事实。
 - **结算期停止不误伤正常 `stop` 路径**：`stoppedDuringSettlement` 仅由显式结算期停止标记驱动，避免普通 `markStopping -> cancelled` 流程被误判为 `stopped_during_settlement` 而丢失 `run_cancelled` 语义。
-- **单文件精炼拆分**：将 `@ovsr/store` 写路径拆分为 `writes-start-run.ts`、`writes-settle.ts` 与 `writes-control.ts`，全仓单文件严格控制在 600 行以内，远低于 800 行硬上限。
+- **单文件精炼拆分与统一写锁诊断（v5 收尾）**：将 `@ovsr/store` 写路径拆分为 `writes-start-run.ts`、`writes-settle.ts` 与 `writes-control.ts`，并抽离 `packages/store/src/workspace-locks.ts` 统一单发/多成员/恢复/预留/自动推进全部写锁预检与精确原子加锁（4 态占位分类 + 14 字段错误白名单透出 `conflictingCaseIds` + `session-keys.ts` 盲审公开资格核验）；外层 `start`/`resume` 事务直抛结构化 `BUSY`，`SAVEPOINT` 局部回滚落 `waiting/fault/workspace_busy` 保持封闭 `ExitFact` 8 键零污染，全仓单文件严格守在 800 行硬上限内。
 
 ### 待偿债务（随后续波次清偿）
 - 当前域在 Wave 5 闭环与 v4.3.0 原子迁移落地后无活跃未清偿债务。

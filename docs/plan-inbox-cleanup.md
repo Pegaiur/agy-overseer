@@ -59,7 +59,7 @@
 - [x] Wave 1：抽离 `packages/store/src/workspace-locks.ts`，落地 `BUSY` 写锁 4 态分类、14 字段 MCP 错误投影白名单与 `session-keys.ts` 盲审去侧信道，更新 3 处既有测试并新增独立单测/集成测试
 - [x] Wave 2：在 `@ovsr/protocol/ui` 导出 `ReviewBasis` 类型，新增 `packages/ui/src/review-basis.ts` 与 `packages/ui/src/components/ReviewBasisSection.tsx`，更新 `RunDetailView.tsx` / `CaseDetailView.tsx` 与 `scripts/ui-preview-scenarios.ts`，运行 `pnpm run ui:preview` 看样确认并补齐可移植单测与 React 集成测试
 - [x] Wave 3：下沉共享能力校验至 `@ovsr/protocol`，升级 `recommendWorkerAlternatives` / `computeAvailableWorkerAlternatives` / `resolveWorkerAndBuildSnapshot` 并统一全仓 7 处调用点与 `candidates` 口径，补齐单测与集成回归测试
-- [ ] Wave 4：由 `gpt-expert` 对完整分支 diff 做只读异构代码审查，清零待跟进项，回写 `docs/specs/kernel-store.md`、`docs/specs/drivers.md`、`docs/specs/case-protocol.md`，清理 [docs/inbox.md](inbox.md)，运行全量门禁后独立收尾提交 `git rm` 关闭本计划
+- [x] Wave 4：由 `gpt-expert` 对完整分支 diff 做只读异构代码审查，清零待跟进项，回写 `docs/specs/kernel-store.md`、`docs/specs/drivers.md`、`docs/specs/case-protocol.md`，清理 [docs/inbox.md](inbox.md)，运行全量门禁后独立收尾提交 `git rm` 关闭本计划
 
 ## 验收标准
 

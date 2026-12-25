@@ -6,7 +6,7 @@
 
 1. **三平级驱动严禁静默降档与 `workers.json` v2 只读热加载红线**：
    - `agy-acp`、`codex-gpt`、`hermes-acp` 三驱动平级管理；有效能力由静态声明与探测结果求交集（布尔能力只收窄不放宽，`stop` 冲突取 `null`，`memoryIsolation` 冲突取 `none` 并同步清零 `defaultMemoryScope`）。
-   - 请求能力不满足或驱动不可用时返回 `UNSUPPORTED` 并附按 `driverPriority` 稳定排序的可用 `alternatives`/`candidates`（仅供报错提示），**严禁自动替换其他驱动**。
+   - 请求能力不满足或驱动不可用时返回 `UNSUPPORTED` 并附按 `driverPriority` 稳定排序且通过 `requiredCapabilities × 实探有效能力` 交集过滤的可用 `alternatives`/`candidates`（仅供报错提示；多成员报错在 `message` 中明确具体 `memberId` 与缺失能力名），**严禁自动替换其他驱动**。
    - `workerId`/`profile` 命中已禁用槽位优先报 `INVALID_INPUT/worker_disabled`，缺失 `custom-*` 报 `INVALID_INPUT/worker_preset_missing`。
    - `<pluginDataDir>/workers.json` 按需异步单飞热读（无 mtime/TTL 缓存）；缺失回退默认四槽 `revision: 0`，损坏/不可读/非普通文件/超 `1 MiB`/顶层非法回退上一有效快照或默认并附 `workerWarnings`。
    - v1 仅内存归一化为 v2 **绝不写回磁盘**；单次 `start` 固定不可变快照并将冻结 `snapshotVersion: 1` 落盘 `runs.execution_json`，历史 Run 不随热改漂移。
@@ -35,9 +35,9 @@
 ## 权威代码与测试锚点
 
 ### 协议契约、三态策略与 `workers.json` v2（`@ovsr/protocol` / `@ovsr/platform`）
-- 驱动与能力基线：`packages/protocol/src/drivers.ts#CANONICAL_DRIVER_IDS`、`packages/protocol/src/ports.ts#DriverStartContextPort`、`packages/protocol/src/intent.ts#normalizeSingleDispatch`
+- 驱动与能力基线：`packages/protocol/src/drivers.ts#CANONICAL_DRIVER_IDS`、`packages/protocol/src/drivers.ts#narrowDriverCapabilitiesWithWarnings`、`packages/protocol/src/drivers.ts#narrowDriverCapabilities`、`packages/protocol/src/drivers.ts#checkDriverCapabilityRequirements`、`packages/protocol/src/ports.ts#DriverStartContextPort`、`packages/protocol/src/intent.ts#normalizeSingleDispatch`
 - Codex 三态与历史兼容：`packages/protocol/src/codex-policy.ts#resolveCodexEphemeralPolicy`、`packages/protocol/src/legacy-compat.ts#normalizeLegacySingleBinding`、`packages/protocol/src/legacy-compat.ts#isLegacyCompatibleCanonicalIntent`
-- Workers v2 与冻结快照：`packages/protocol/src/workers-config.ts#parseWorkersConfig`、`packages/protocol/src/workers-config.ts#buildWorkerExecutionSnapshot`、`packages/protocol/src/workers-config-schema.ts#BUILTIN_SLOT_DEFAULTS`
+- Workers v2 与冻结快照：`packages/protocol/src/workers-config.ts#parseWorkersConfig`、`packages/protocol/src/workers-config.ts#recommendWorkerAlternatives`、`packages/protocol/src/workers-config.ts#buildWorkerExecutionSnapshot`、`packages/protocol/src/workers-config-schema.ts#BUILTIN_SLOT_DEFAULTS`
 - 可执行与 Hermes/Codex 底座：`packages/platform/src/executable.ts#resolveExecutable`、`packages/platform/src/codex-exe.ts#resolveCodexExecutable`、`packages/platform/src/hermes-exe.ts#probeHermesCli`、`packages/platform/src/hermes-exe.ts#resolveHermesMemoryKey`、`packages/platform/src/hermes-exe.ts#buildHermesWorkerEnv`
 
 ### 驱动注册表、`./probe`、公共 ACP 与三平级真实驱动（`@ovsr/drivers`）
@@ -50,13 +50,13 @@
 ### Worktrees、统一 `source-context`、热读与会话规划（`@ovsr/drivers` / `@ovsr/sidecar` / `@ovsr/store`）
 - Worktrees 与评审依据：`packages/drivers/src/worktrees.ts#createWorktreeManager`、`packages/drivers/src/worktree-git-exec.ts#execGitManaged`、`packages/drivers/src/worktree-diff-parse.ts#filterUnifiedDiffByScope`、`packages/drivers/src/worktree-review-basis.ts#buildFrozenReviewBasis`、`packages/drivers/src/worktree-review-basis.ts#compareFrozenDeliveries`
 - 唯一上下文装配：`packages/drivers/src/source-context.ts#prepareCaseContext`、`packages/drivers/src/source-context.ts#resolveUnifiedContext`、`packages/drivers/src/source-context.ts#wrapSourceContextSections`、`packages/drivers/src/source-context-helpers.ts#loadFrozenChangesSections`
-- 热读与会话规划：`packages/sidecar/src/workers.ts#WorkersConfigLoader`、`packages/sidecar/src/workers.ts#resolveWorkerAndBuildSnapshot`、`packages/sidecar/src/session-reuse.ts#planMemberSessionReuse`、`packages/sidecar/src/session-reuse.ts#collectResumeDeltaChain`、`packages/sidecar/src/session-wiring.ts#computeHermesReservationMemoryKey`、`packages/sidecar/src/agy-session-cleanup.ts#cleanupClosedCaseAgySessionDirs`
+- 热读与会话规划：`packages/sidecar/src/workers.ts#WorkersConfigLoader`、`packages/sidecar/src/workers.ts#computeAvailableWorkerAlternatives`、`packages/sidecar/src/workers.ts#assertDirectAdapterCapabilitiesAndThrow`、`packages/sidecar/src/workers.ts#resolveWorkerAndBuildSnapshot`、`packages/sidecar/src/session-reuse.ts#planMemberSessionReuse`、`packages/sidecar/src/session-reuse.ts#collectResumeDeltaChain`、`packages/sidecar/src/session-wiring.ts#computeHermesReservationMemoryKey`、`packages/sidecar/src/agy-session-cleanup.ts#cleanupClosedCaseAgySessionDirs`
 - Sidecar/Store/MCP 贯通：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/service-query.ts#handleFullQueryView`、`packages/sidecar/src/dispatch-context.ts#prepareSingleDispatchPromptContext`、`packages/store/src/session-keys.ts#normalizeSessionResourceKey`、`packages/store/src/writes-start-run.ts#updateRunBindingTx`、`packages/mcp/src/validation.ts#validateDispatchInput`
 
 ### 分层验证套件（`tests/`）
 - 驱动与策略单测：`tests/unit/protocol/w4a-codex-workers-policy.test.ts`、`tests/unit/platform/probe-timeout-and-priority.test.ts`、`tests/unit/drivers/registry-and-usage.test.ts`、`tests/unit/drivers/acp-core-and-images.test.ts`、`tests/unit/drivers/source-context.test.ts`、`tests/unit/drivers/debt-audit-regressions.test.ts`、`tests/unit/drivers/acp-rework2-regressions.test.ts`、`tests/unit/drivers/acp-rework3-regressions.test.ts`、`tests/unit/drivers/w2a-r4-regressions.test.ts`
 - Wave 2 集成与系统：`tests/integration/w2a-agy-acp.test.ts`、`tests/integration/w2a-worktrees.test.ts`、`tests/integration/gate2-sidecar-drivers.test.ts`、`tests/integration/gate2-rework-regressions.test.ts`、`tests/system/gate2-bundle-acp.test.ts`
-- Wave 4 驱动与 Gate 4：`tests/integration/w4a-codex-gpt.test.ts`、`tests/integration/w4a-hermes-acp.test.ts`、`tests/integration/w4a-r3-regressions.test.ts`、`tests/integration/gate4-session-reuse.test.ts`、`tests/integration/gate4-workers-ephemeral.test.ts`、`tests/integration/gate4-legacy-compat.test.ts`、`tests/integration/gate4-rework-regressions.test.ts`、`tests/integration/gate4-r2-regressions.test.ts`
+- Wave 4 驱动与 Gate 4：`tests/integration/w4a-codex-gpt.test.ts`、`tests/integration/w4a-hermes-acp.test.ts`、`tests/integration/w4a-r3-regressions.test.ts`、`tests/integration/gate4-session-reuse.test.ts`、`tests/integration/gate4-workers-ephemeral.test.ts`、`tests/integration/gate4-legacy-compat.test.ts`、`tests/integration/gate4-rework-regressions.test.ts`、`tests/integration/gate4-r2-regressions.test.ts`、`tests/integration/inbox-cleanup-wave3.test.ts`、`tests/integration/inbox-cleanup-wave4-regressions.test.ts`
 
 ## 核心契约表
 
@@ -94,7 +94,7 @@
 | :--- | :--- | :--- |
 | 单飞热读与回退 | `packages/sidecar/src/workers.ts#WorkersConfigLoader` | 按需异步读盘、同轮并发合并单飞、完即释放零 mtime/TTL 缓存；文件缺失→默认四槽 `revision: 0`；损坏/不可读/非普通文件/超 `1 MiB`/顶层非法→回退上一有效快照或默认 + `workerWarnings` |
 | v1 归一化与局部隔离 | `packages/protocol/src/workers-config.ts#parseWorkersConfig` | v1 仅内存归一化为 v2 **绝不写回磁盘**；单槽字段错、坏 `custom-*` 预设、坏 `driverPriority` 局部隔离并记录 `workerWarnings`，不拖垮其余有效槽位 |
-| 派发解析与目录投影 | `resolveWorkerAndBuildSnapshot` / `handleFullQueryView(projects)` | 禁用槽优先 `INVALID_INPUT/worker_disabled`，缺失 `custom-*` 报 `worker_preset_missing`，驱动不可用报 `UNSUPPORTED` + 按 `driverPriority` 稳定排序 `alternatives`；同号重放先自原控制帖恢复生效 `adapter` |
+| 派发解析与目录投影 | `resolveWorkerAndBuildSnapshot` / `computeAvailableWorkerAlternatives` / `assertDirectAdapterCapabilitiesAndThrow` / `handleFullQueryView(projects)` | 禁用槽优先 `INVALID_INPUT/worker_disabled`，缺失 `custom-*` 报 `worker_preset_missing`；驱动不可用或能力失配报 `UNSUPPORTED`（多成员在 `message` 中明确 `memberId` 与缺失能力名），经静态预剪枝 + 调用级原始 `probeCache` + `probeTimeoutMs` 透传实探收窄后输出按 `driverPriority` 稳定排序且满足 `requiredCapabilities` 交集的 `alternatives`/`candidates`（零自动换驱动）；同号重放先自原控制帖恢复生效 `adapter` 且成员诊断 ID 绝不覆写原始 `m.id` 校验语义 |
 | 冻结快照 | `buildWorkerExecutionSnapshot` → `runs.execution_json` | 单次 `start` 固定同一不可变快照并将 `snapshotVersion: 1` 落盘 `runs.execution_json`，历史 Run 永不随配置热改漂移 |
 
 ### 5. 共享会话归属规划器、双键互斥、跨轮 `delta` 与投递后记账契约
@@ -116,7 +116,7 @@
 | `worktree` | 于 `layout.worktreesDir` 建树并 `freezeDelivery`（diff `<= 4 MiB` / 新增单 `<= 1 MiB` / `report.md`） | 入账失败或排空立即回滚清理新建工作树；持久会话目录基于可信基目录 `realpathSafe` 核验归属拒符号链接/Junction |
 | `reuse` | 经 `attachExistingWorktree` 纯只读双向核验既有树（`.git`/`gitdir`/`commondir`/反向 `gitdir`） | 严禁新建树、严禁 `add/reset/clean`；异步重挂完成后复核 Case `running` 与 `segment`；隔离树缺基线落 `unknown/missing_baseline_commit` |
 | `scope` 裁剪 | 按 `cwdRel` 转 checkout 坐标、Windows 折叠大小写、`--literal-pathspecs --no-renames` + 二次 diff 段过滤 | 范围外仅在 `outOfScope` 披露路径；跨范围 rename/copy 丢弃补丁段并记入 `scopeGaps` |
-| `ReviewBasis` | `live` / `frozen`（`filesPath`/`diffPath`/`hasChanges`/三类计数）/ `unavailable`（`reason`） | rework 对比顺序：三类路径数组 → diff 截断 → diff 逐字节 → 新增文件元数据/长度/逐字节，缺件或截断返 `unavailable` |
+| `ReviewBasis` | `live` / `frozen`（`filesPath`/`diffPath`/`hasChanges`/相对基线三类计数/`comparedToRunId`）/ `unavailable`（`reason`） | `frozen` 的三类文件计数恒相对 `baseCommit` 基线，`hasChanges` 在存在 `comparedToRunId` 时表达相对上版交付差异；rework 对比顺序：三类路径数组 → diff 截断 → diff 逐字节 → 新增文件元数据/长度/逐字节，缺件或截断返 `unavailable` |
 
 ### 7. 统一 `source-context` 装配、预算与 MCP/Store 透传字段
 
@@ -158,6 +158,7 @@
 - **单飞热读与冻结快照分离**：`WorkersConfigLoader` 按需异步单飞热读 `workers.json` 并将生效配置冻结为 `snapshotVersion: 1` 写入 `runs.execution_json`，兼顾热改即生效与历史 Run 不可变性；单槽/坏预设/坏优先级局部隔离告警，不拖垮全局可用槽位。
 - **共享规划器与双端写后记账防御**：会话归属规划与连续链 `delta` 统一收口于 `session-reuse.ts` + `session-wiring.ts`，Store 在预留事务内同步核验显式键、绑定线程、`pendingThreadId` 与 `memory_key`；`onBound`/`onBeforeSend`/启前失败纵深剥离 `delivered*`，仅 `onStarted` 落账。
 - **历史兼容严守读边界**：旧持久 `single` 剥离误标 `sessionMode:'ephemeral'`、缺 `ephemeralTriState` 控制帖跨端幂等、旧 `waiting`/`review_completed` 保守投影全部收拢在 `packages/protocol/src/legacy-compat.ts`（`<= 80` 行），写路径始终输出最新规范结构。
+- **能力收窄与候选资格单一真相源（v5 收尾）**：将静态 × 实探能力求交集（`narrowDriverCapabilitiesWithWarnings` / `narrowDriverCapabilities`）与 6 项需求校验（`checkDriverCapabilityRequirements`）下沉至 `@ovsr/protocol/drivers.ts`，由 `recommendWorkerAlternatives` 与 `DriverRegistry#intersectCapabilities` 共同复用；Sidecar `computeAvailableWorkerAlternatives` 与 `assertDirectAdapterCapabilitiesAndThrow` 统一静态预剪枝、调用级原始 `probeCache` 复用与 `driverPriority` 稳定排序，消除 `candidates` 与 `alternatives` 口径漂移与冗余探活。
 
 ### 待偿债务（随后续波次清偿）
 - 当前无活跃待偿债务；Wave 2/3 记录的「`codex-gpt`/`hermes-acp` 真实驱动与共享会话归属规划器」及「多代理协作跨轮 `delta` 去重与盲审可见性联动」两项债务已随 Wave 4 全部清偿。
