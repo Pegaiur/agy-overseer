@@ -1,10 +1,9 @@
 // packages/ui/src/components/CaseDetailView.tsx — Case 详情（窄栏防失明返回条、4 语义 Tab、等待/占位红框与盲审闭环遮罩）
 
 import { useMemo } from 'react';
-import {
-  isTerminalRunStatus,
-  type BoardCaseDetailProjection,
-  type BoardCompactCaseProjection,
+import type {
+  BoardCaseDetailProjection,
+  BoardCompactCaseProjection,
 } from '@ovsr/protocol/ui';
 import {
   BLIND_MASK_NOTICE,
@@ -19,6 +18,7 @@ import {
   formatCaseTemplateLabel,
   formatRunStatusLabel,
   resolveCaseExitDisplay,
+  resolveCaseOccupancySummary,
   resolveUnresolvedRunIds,
 } from '../formatters.ts';
 import type { BoardCaseTab, BoardViewSnapshot } from '../state-store.ts';
@@ -90,28 +90,20 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
   const suggested = extractSuggestedActions(compact);
   const postsIncomplete = snapshot.incompleteCaseDetailIds.includes(caseId);
 
-  const activeRunIdSet = new Set<string>(
-    snapshot.runs.filter((r) => !isTerminalRunStatus(r.status)).map((r) => r.runId),
-  );
-  if (full) {
-    for (const r of full.runs) {
-      if (!isTerminalRunStatus(r.status)) activeRunIdSet.add(r.runId);
-    }
-  }
-  const caseRunIdSet = new Set(full ? full.runs.map((r) => r.runId) : []);
-  const unknownRuns = full ? full.runs.filter((r) => r.status === 'unknown' && !r.releasedAt) : [];
-  const unknownRunIdSet = new Set(unknownRuns.map((r) => r.runId));
   const unresolvedIdSet = new Set(unresolvedIds);
-  const extraUnresolvedIds = unresolvedIds.filter((id) => !unknownRunIdSet.has(id));
-  const legacyWriterWorkspaces = full
-    ? full.workspaces.filter((w) => {
-        const wid = typeof w.writerRunId === 'string' ? w.writerRunId.trim() : '';
-        if (wid.length === 0 || activeRunIdSet.has(wid)) return false;
-        return caseRunIdSet.has(wid) || unresolvedIdSet.has(wid) || w.ownerCaseId === compact.caseId;
-      })
-    : [];
-  const showOccupancy =
-    unknownRuns.length > 0 || extraUnresolvedIds.length > 0 || legacyWriterWorkspaces.length > 0;
+  const occupancy = resolveCaseOccupancySummary({
+    caseId: compact.caseId,
+    unresolvedRunIds: unresolvedIds,
+    caseRuns: full ? full.runs : [],
+    caseWorkspaces: full ? full.workspaces : [],
+    globalRuns: snapshot.runs,
+  });
+  const {
+    unknownRuns,
+    extraUnresolvedIds,
+    legacyWriterWorkspaces,
+    hasOccupancy: showOccupancy,
+  } = occupancy;
 
   const askHumanQuestion =
     full && !postsIncomplete ? extractLatestVisibleAskHumanQuestion(full.posts, compact, full.runs) : null;

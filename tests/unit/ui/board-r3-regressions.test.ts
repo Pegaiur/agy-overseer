@@ -1,4 +1,4 @@
-// tests/unit/ui/board-r3-regressions.test.ts — Wave 5B R3 双盲审 4 项阻塞 + 1 项提示保留纯内存回归测试
+// tests/unit/ui/board-r3-regressions.test.ts — Wave 5B R3 双盲审 4 项阻塞 + epoch 时间戳纯内存回归测试
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -7,16 +7,19 @@ import type {
   BoardCompactCaseProjection,
   BoardPostProjection,
 } from '@ovsr/protocol/ui';
-import { mountBoard, type McpAppLike } from '@ovsr/ui';
 import {
+  attachBoardLifecycle,
+  createBoardController,
+  createInitialBoardState,
+  type McpAppLike,
+} from '@ovsr/ui';
+import {
+  computeBlindHiddenSets,
   extractLatestVisibleAskHumanQuestion,
-  renderCaseDetailPanel,
-} from '../../../packages/ui/src/case-card.ts';
-import {
-  MemDocument,
-  MemWindow,
-  findAll,
-} from '../../support/mem-dom.ts';
+  isPostBlindHidden,
+  isRunBlindHidden,
+} from '../../../packages/ui/src/blind-visibility.ts';
+import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
 
 function makeCase(overrides: Partial<BoardCompactCaseProjection> = {}): BoardCompactCaseProjection {
   return {
@@ -88,6 +91,32 @@ function makePost(
   };
 }
 
+function createHarness(app: McpAppLike, width = 1200) {
+  const doc = new MemDocument();
+  const win = new MemWindow(width);
+  const root = doc.createElement('main');
+  root.setAttribute('id', 'overseer-root');
+  const state = createInitialBoardState();
+  let disposed = false;
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: () => {},
+    isDisposed: () => disposed,
+  });
+  const attach = () =>
+    attachBoardLifecycle({
+      env: { doc, win, root, app },
+      state,
+      controller,
+      isDisposed: () => disposed,
+      markDisposed: () => {
+        disposed = true;
+      },
+    });
+  return { doc, win, root, state, controller, attach };
+}
+
 test('W5B-R3-1：未公开盲审 Q -> 隐藏 ask -> 子 Run -> 子回复缺显式 hidden 时，UI 传递屏蔽时间线、等待面板与关联 Run', () => {
   const c = makeCase();
   const posts: BoardPostProjection[] = [
@@ -113,41 +142,29 @@ test('W5B-R3-1：未公开盲审 Q -> 隐藏 ask -> 子 Run -> 子回复缺显�
   // 1. 等待面板提问提取必须过滤 post 12
   assert.equal(extractLatestVisibleAskHumanQuestion(posts, c, runs), null);
 
-  // 2. 渲染完整详情面板：post 11/12 均须屏蔽，run-child-ask 须标盲审屏蔽，绝不泄露原文
-  const doc = new MemDocument();
-  const panel = renderCaseDetailPanel(
-    doc,
-    makeCaseDetail(c, posts, runs),
-    Date.parse('2026-12-23T10:02:00.000Z'),
-    {
-      onSelectCase: () => {},
-      onSelectRun: () => {},
-      onStopCase: () => {},
-      onOpenSceneCase: () => {},
-    },
+  // 2. 传递隐藏闭包：post 11/12 与 run-child-ask 均须标盲审屏蔽
+  const blindSets = computeBlindHiddenSets(posts, runs, c);
+  assert.equal(
+    isPostBlindHidden(posts[1]!, c, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
+    true,
   );
-  const fullText = (panel as unknown as { collectText(): string }).collectText();
-  assert.equal(fullText.includes('绝密问询正文11'), false);
-  assert.equal(fullText.includes('绝密子答卷正文12'), false);
-  assert.equal(fullText.includes('绝密子提问12'), false);
-
-  const p11 = findAll(panel as never, (el) => el.getAttribute('data-post-id') === '11')[0];
-  const p12 = findAll(panel as never, (el) => el.getAttribute('data-post-id') === '12')[0];
-  const childRunEl = findAll(panel as never, (el) => el.getAttribute('data-embedded-run-id') === 'run-child-ask')[0];
-  assert.equal(p11?.getAttribute('data-blind-hidden'), 'true');
-  assert.equal(p12?.getAttribute('data-blind-hidden'), 'true');
-  assert.equal(childRunEl?.getAttribute('data-blind-hidden'), 'true');
+  assert.equal(
+    isPostBlindHidden(posts[2]!, c, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
+    true,
+  );
+  assert.equal(blindSets.hiddenRunIds.has('run-child-ask'), true);
+  assert.equal(
+    blindSets.hiddenRunIds.has('run-child-ask') || isRunBlindHidden(runs[1]!, c, blindSets.unpublishedSolicitIds),
+    true,
+  );
 });
 
 test('W5B-R3-2：筛选切换后旧详情绝不跨会话回流，且留存选中 Case 版本升级时自动重拉最新详情', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1200);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
   const otherCase = makeCase({ caseId: 'case-other-conv', conversationId: 'conv-other', revision: 2 });
   let releaseOldDetail!: () => void;
-  const oldDetailGate = new Promise<void>((r) => { releaseOldDetail = r; });
+  const oldDetailGate = new Promise<void>((r) => {
+    releaseOldDetail = r;
+  });
 
   let phase: 'all' | 'conv_empty' | 'rev3' = 'all';
   let detailCalls = 0;
@@ -156,7 +173,7 @@ test('W5B-R3-2：筛选切换后旧详情绝不跨会话回流，且留存选中
     async connect() {},
     getHostCapabilities: () => ({ serverTools: {} }),
     getHostContext: () => ({ theme: 'light' }),
-    async callServerTool({ name, arguments: args }) {
+    async callServerTool({ name }) {
       if (name === 'overseer_board_list') {
         if (phase === 'conv_empty') {
           return { structuredContent: { ok: true, data: { runs: [], cases: [], nextCursor: null, casesNextCursor: null } } };
@@ -167,7 +184,15 @@ test('W5B-R3-2：筛选切换后旧详情绝不跨会话回流，且留存选中
             ok: true,
             data: {
               runs: [],
-              cases: [makeCase({ caseId: 'case-other-conv', conversationId: 'conv-other', revision: rev, blindReviewPending: false, blockingBlind: { blocked: false, state: null, solicitPostId: null } })],
+              cases: [
+                makeCase({
+                  caseId: 'case-other-conv',
+                  conversationId: 'conv-other',
+                  revision: rev,
+                  blindReviewPending: false,
+                  blockingBlind: { blocked: false, state: null, solicitPostId: null },
+                }),
+              ],
               nextCursor: null,
               casesNextCursor: null,
             },
@@ -209,61 +234,53 @@ test('W5B-R3-2：筛选切换后旧详情绝不跨会话回流，且留存选中
           },
         };
       }
-      void args;
       return { structuredContent: { ok: true, data: {} } };
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, attach } = createHarness(app, 1200);
+  const cleanup = await attach();
   try {
     // 1. 选中 case-other-conv（其详情挂起在 oldDetailGate）
-    const selectBtn = findAll(root, (el) => el.getAttribute('data-action') === 'select-case')[0];
-    assert.ok(selectBtn);
-    selectBtn.click();
+    const slowSelect = controller.selectCase('case-other-conv');
     await new Promise((r) => setTimeout(r, 10));
 
     // 2. 切换 scope=conversation 返回空列表
     phase = 'conv_empty';
-    const scopeConvBtn = findAll(root, (el) => el.getAttribute('data-filter-scope') === 'conversation')[0];
-    assert.ok(scopeConvBtn);
-    scopeConvBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await controller.updateFilters({ scope: 'conversation' });
 
-    // 3. 放行旧详情响应 -> 绝不允许旧 Case 或其停止按钮重新出现
+    // 3. 放行旧详情响应 -> 绝不允许旧 Case 回流选中或写入 caseDetails
     releaseOldDetail();
-    await new Promise((r) => setTimeout(r, 20));
-    const detailTextAfterEmpty = root.collectText();
-    assert.equal(detailTextAfterEmpty.includes('旧会话旧提问rev2'), false);
-    assert.equal(findAll(root, (el) => el.getAttribute('data-action') === 'detail-stop-case').length, 0);
+    await slowSelect;
+    assert.equal(controller.getSnapshot().selected, null);
+    assert.equal(controller.getSnapshot().caseDetails['case-other-conv'], undefined);
 
-    // 4. 切回 all 且版本为 rev2 -> 先选中并加载 rev2，再切换状态筛选返回同一 Case 但版本升至 rev3 -> 必须自动重拉详情展现 rev3 新问题
+    // 4. 切回 all 加载 rev2，再切换状态筛选返回同一 Case 但版本升至 rev3 -> 自动重拉详情展现 rev3 新问题
     phase = 'all';
-    const scopeAllBtn = findAll(root, (el) => el.getAttribute('data-filter-scope') === 'all')[0];
-    scopeAllBtn?.click();
-    await new Promise((r) => setTimeout(r, 20));
-    findAll(root, (el) => el.getAttribute('data-action') === 'select-case')[0]?.click();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(root.collectText().includes('旧版本提问rev2'));
+    await controller.updateFilters({ scope: 'all' });
+    await controller.selectCase('case-other-conv');
+    const rev2Detail = controller.getSnapshot().caseDetails['case-other-conv']!;
+    assert.equal(
+      extractLatestVisibleAskHumanQuestion(rev2Detail.posts, rev2Detail, rev2Detail.runs),
+      '旧版本提问rev2',
+    );
 
     phase = 'rev3';
-    const statusSel = findAll(root, (el) => el.getAttribute('data-filter') === 'status')[0];
-    assert.ok(statusSel);
-    statusSel.value = 'waiting';
-    for (const fn of statusSel.listeners.get('change') ?? []) fn({});
-    await new Promise((r) => setTimeout(r, 30));
-
-    assert.ok(root.collectText().includes('最新版本新提问rev3'), '筛选命中 rev3 升级后应自动刷新详情展示最新问题');
+    await controller.updateFilters({ status: 'waiting' });
+    await new Promise((r) => setTimeout(r, 20));
+    const rev3Detail = controller.getSnapshot().caseDetails['case-other-conv']!;
+    assert.equal(rev3Detail.revision, 3);
+    assert.equal(
+      extractLatestVisibleAskHumanQuestion(rev3Detail.posts, rev3Detail, rev3Detail.runs),
+      '最新版本新提问rev3',
+      '筛选命中 rev3 升级后应自动刷新详情展示最新问题',
+    );
   } finally {
     cleanup();
   }
 });
 
-test('W5B-R3-3：Case 详情续页遇 TOO_LARGE 自适应缩页读到末页，且不可恢复失败时不把旧问题当最新提问', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1200);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
+test('W5B-R3-3：Case 详情续页遇 TOO_LARGE 自适应缩页读到末页，且不可恢复失败时标记 incompleteCaseDetailIds 并保留错误条', async () => {
   const baseCase = makeCase({
     caseId: 'case-paged',
     blindReviewPending: false,
@@ -293,7 +310,6 @@ test('W5B-R3-3：Case 详情续页遇 TOO_LARGE 自适应缩页读到末页，�
         const a = args ?? {};
         const afterPostId = typeof a['afterPostId'] === 'number' ? a['afterPostId'] : 0;
         const limit = typeof a['limit'] === 'number' ? a['limit'] : 100;
-        // 首屏 >30 返回 TOO_LARGE，续页 >15 返回 TOO_LARGE（模拟 555 KiB 超限）
         if (afterPostId === 0 && limit > 30) {
           return { isError: true, structuredContent: { ok: false, error: { code: 'TOO_LARGE', message: 'too large' } } };
         }
@@ -309,37 +325,41 @@ test('W5B-R3-3：Case 详情续页遇 TOO_LARGE 自适应缩页读到末页，�
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, attach } = createHarness(app, 1200);
+  const cleanup = await attach();
   try {
     // 1. 续页遇 TOO_LARGE 自适应缩页 30 -> 15，最终读到第 60 帖最新问题
-    findAll(root, (el) => el.getAttribute('data-action') === 'select-case')[0]?.click();
-    await new Promise((r) => setTimeout(r, 40));
-    assert.ok(root.collectText().includes('最新末页问题P60'), '自适应缩页后必须显示第 60 帖最新问题');
-    assert.equal(findAll(root, (el) => el.getAttribute('data-posts-incomplete') === 'true').length, 0);
+    await controller.selectCase('case-paged');
+    const snapOk = controller.getSnapshot();
+    assert.equal(snapOk.incompleteCaseDetailIds.includes('case-paged'), false);
+    const fullDetail = snapOk.caseDetails['case-paged']!;
+    assert.equal(
+      extractLatestVisibleAskHumanQuestion(fullDetail.posts, fullDetail, fullDetail.runs),
+      '最新末页问题P60',
+      '自适应缩页后必须读到第 60 帖最新问题',
+    );
 
-    // 2. 续页即使缩至 1 仍失败 -> 绝不把第 1 帖旧问题当最新问题展示，并保留错误提示条
+    // 2. 续页即使缩至 1 仍失败 -> 标记 incompleteCaseDetailIds 并保留错误提示条
     failContinuationEvenAt1 = true;
-    findAll(root, (el) => el.getAttribute('data-action') === 'select-case')[0]?.click();
-    await new Promise((r) => setTimeout(r, 40));
-    const askBoxes = findAll(root, (el) => el.getAttribute('data-ask-human-question') === 'true');
-    assert.equal(askBoxes.length, 0, '续页未达末页时严禁把部分历史旧提问呈现为最新提问');
-    assert.equal(findAll(root, (el) => el.getAttribute('data-posts-incomplete') === 'true').length, 1);
-    const errBanners = findAll(root, (el) => el.getAttribute('class')?.includes('ov-banner-error') === true);
-    assert.equal(errBanners.length, 1);
+    await controller.selectCase('case-paged');
+    const snapFail = controller.getSnapshot();
+    assert.equal(
+      snapFail.incompleteCaseDetailIds.includes('case-paged'),
+      true,
+      '续页未达末页时必须标记 incompleteCaseDetailIds 禁止把部分旧提问当最新提问',
+    );
+    assert.ok(snapFail.errorBanner && snapFail.errorBanner.length > 0);
   } finally {
     cleanup();
   }
 });
 
 test('W5B-R3-4 & 5：慢列表响应不被 3s 静默轮询持续淘汰，且 STALE_CONTROL 刷新后保留错误提示不自动重发', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1200);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
   let listCallCount = 0;
   let releaseFirstList!: () => void;
-  const firstListGate = new Promise<void>((r) => { releaseFirstList = r; });
+  const firstListGate = new Promise<void>((r) => {
+    releaseFirstList = r;
+  });
   let stopCallCount = 0;
   const slowCase = makeCase({
     caseId: 'case-slow',
@@ -374,8 +394,9 @@ test('W5B-R3-4 & 5：慢列表响应不被 3s 静默轮询持续淘汰，且 STA
     },
   };
 
-  // mountBoard 内部 await refreshList()，在其挂起期间连续触发 5 轮 3s 轮询
-  const mountPromise = mountBoard({ app, root, doc, win });
+  const { win, controller, attach } = createHarness(app, 1200);
+  // attachBoardLifecycle 内部 await refreshList()，在其挂起期间连续触发 5 轮 3s 轮询
+  const attachPromise = attach();
   await new Promise((r) => setTimeout(r, 15));
   for (let i = 0; i < 5; i += 1) {
     win.fireIntervals(3_000);
@@ -383,18 +404,17 @@ test('W5B-R3-4 & 5：慢列表响应不被 3s 静默轮询持续淘汰，且 STA
   assert.equal(listCallCount, 1, '同代慢列表请求在途时，3s 静默轮询必须礼让而非抢占淘汰');
 
   releaseFirstList();
-  const cleanup = await mountPromise;
+  const cleanup = await attachPromise;
   try {
-    assert.ok(root.collectText().includes('慢响应成功渲染'), '慢列表响应最终应成功渲染至看板');
+    assert.equal(controller.getSnapshot().cases[0]?.title, '慢响应成功渲染');
 
     // 触发 stopCase -> STALE_CONTROL 仅刷新不自动重发，且保留错误提示条
-    findAll(root, (el) => el.getAttribute('data-action') === 'stop-case')[0]?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await controller.stopCase('case-slow');
     assert.equal(stopCallCount, 1, 'STALE_CONTROL 严禁自动重发 stop');
-    const errText = findAll(root, (el) => el.getAttribute('class')?.includes('ov-banner-error') === true)
-      .map((e) => e.collectText())
-      .join('');
-    assert.ok(errText.includes('STALE_CONTROL'), 'STALE_CONTROL 刷新后应保留错误提示条');
+    assert.ok(
+      controller.getSnapshot().errorBanner?.includes('STALE_CONTROL'),
+      'STALE_CONTROL 刷新后应保留错误提示条',
+    );
   } finally {
     cleanup();
   }

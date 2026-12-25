@@ -1,4 +1,4 @@
-// packages/ui/src/formatters.ts — 纯 DOM 节点辅助、Case 出点/建议动作/占位解析、状态与时间/字节格式化
+// packages/ui/src/formatters.ts — Case 出点/建议动作/占位解析、状态与时间/字节格式化
 
 import {
   BOARD_EXIT_CLASS_META,
@@ -13,7 +13,6 @@ import {
   type BoardSuggestedAction,
   type BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
-import type { UiDocumentLike, UiElementLike } from './host-bridge.ts';
 
 const VALID_EXIT_CLASS_SET: ReadonlySet<string> = new Set<BoardCaseExitClass>([
   'converged',
@@ -31,34 +30,57 @@ const VALID_SUGGESTED_ACTION_SET: ReadonlySet<string> = new Set<BoardSuggestedAc
   'release',
 ]);
 
-export function createEl(
-  doc: UiDocumentLike,
-  tag: string,
-  attrs?: Readonly<Record<string, string | undefined | null>>,
-  text?: string,
-): UiElementLike {
-  const el = doc.createElement(tag);
-  if (attrs) {
-    for (const [key, val] of Object.entries(attrs)) {
-      if (val !== undefined && val !== null) {
-        el.setAttribute(key, val);
-      }
-    }
-  }
-  if (text !== undefined) {
-    el.textContent = text;
-  }
-  return el;
+export interface CaseOccupancySummary {
+  readonly unknownRuns: readonly BoardEmbeddedCaseRun[];
+  readonly extraUnresolvedIds: readonly string[];
+  readonly legacyWriterWorkspaces: readonly BoardWorkspaceProjection[];
+  readonly hasOccupancy: boolean;
 }
 
-export function appendText(doc: UiDocumentLike, parent: UiElementLike, text: string): void {
-  if (doc.createTextNode) {
-    parent.appendChild(doc.createTextNode(text));
-    return;
+/**
+ * 统一解析 Case 未停稳 / 写锁占位核查清单（供 CaseDetailView 与纯单测共享）：
+ * - 排除任何处于活跃非终态的 writerRunId（避免误报正在正常写入的 Run）；
+ * - 仅纳入归属当前 Case（属于本 Case runs、unresolvedRunIds 或 ownerCaseId === caseId）的遗留写锁，
+ *   严禁将共享工作区上其他 Case 的正常写锁误报到只读 Case。
+ */
+export function resolveCaseOccupancySummary(params: {
+  readonly caseId: string;
+  readonly unresolvedRunIds: readonly string[];
+  readonly caseRuns: readonly BoardEmbeddedCaseRun[];
+  readonly caseWorkspaces: readonly BoardWorkspaceProjection[];
+  readonly globalRuns?: readonly Pick<BoardRunProjection, 'runId' | 'status'>[];
+}): CaseOccupancySummary {
+  const activeRunIdSet = new Set<string>();
+  if (params.globalRuns) {
+    for (const r of params.globalRuns) {
+      if (!isTerminalRunStatus(r.status)) activeRunIdSet.add(r.runId);
+    }
   }
-  const span = doc.createElement('span');
-  span.textContent = text;
-  parent.appendChild(span);
+  const caseRunIdSet = new Set<string>();
+  const unknownRuns: BoardEmbeddedCaseRun[] = [];
+  const unknownRunIdSet = new Set<string>();
+  for (const r of params.caseRuns) {
+    caseRunIdSet.add(r.runId);
+    if (!isTerminalRunStatus(r.status)) activeRunIdSet.add(r.runId);
+    if (r.status === 'unknown' && !r.releasedAt) {
+      unknownRuns.push(r);
+      unknownRunIdSet.add(r.runId);
+    }
+  }
+  const unresolvedIdSet = new Set(params.unresolvedRunIds);
+  const extraUnresolvedIds = params.unresolvedRunIds.filter((id) => !unknownRunIdSet.has(id));
+  const legacyWriterWorkspaces = params.caseWorkspaces.filter((w) => {
+    const wid = typeof w.writerRunId === 'string' ? w.writerRunId.trim() : '';
+    if (wid.length === 0 || activeRunIdSet.has(wid)) return false;
+    return caseRunIdSet.has(wid) || unresolvedIdSet.has(wid) || w.ownerCaseId === params.caseId;
+  });
+  return {
+    unknownRuns,
+    extraUnresolvedIds,
+    legacyWriterWorkspaces,
+    hasOccupancy:
+      unknownRuns.length > 0 || extraUnresolvedIds.length > 0 || legacyWriterWorkspaces.length > 0,
+  };
 }
 
 export interface ResolvedCaseExitDisplay {

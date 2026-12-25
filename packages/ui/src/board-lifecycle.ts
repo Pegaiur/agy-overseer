@@ -1,10 +1,9 @@
-// packages/ui/src/board-lifecycle.ts — 统一收敛 index.ts 与 react-mount.tsx 的宿主回调、轮询、布局断点与清理生命周期
+// packages/ui/src/board-lifecycle.ts — 统一看板宿主回调、轮询、布局断点与清理生命周期
 
 import type { BoardController } from './controller.ts';
 import {
   WIDE_LAYOUT_BREAKPOINT_PX,
   applyHostThemeAndStyles,
-  canUseAuxPane,
   type HostContextLike,
   type McpAppLike,
   type UiDocumentLike,
@@ -119,15 +118,14 @@ export async function attachBoardLifecycle(
 
   app.onhostcontextchanged = (ctx) => {
     if (isDisposed()) return;
-    // 合并宿主已缓存上下文与增量通知，防止局部变更（如仅 { theme: 'dark' }）覆写 availableDisplayModes / canAuxPane
+    // 合并宿主已缓存上下文与增量通知，防止局部变更（如仅 { theme: 'dark' }）丢失既有容器尺寸等上下文
     const mergedCtx: HostContextLike = {
       ...(app.getHostContext?.() ?? {}),
       ...(ctx ?? {}),
     };
     applyHostThemeAndStyles(mergedCtx, doc);
-    const nextAux = canUseAuxPane(app, mergedCtx);
     const nextWide = readViewportWidth(win, doc, root, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
-    controller.syncHostState({ canAuxPane: nextAux, isWideLayout: nextWide });
+    controller.syncHostState({ isWideLayout: nextWide });
   };
 
   const onVisibilityChange = (): void => {
@@ -210,7 +208,6 @@ export async function attachBoardLifecycle(
   }
   const synced = controller.syncHostState({
     hasServerTools: Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function',
-    canAuxPane: canUseAuxPane(app, hostCtx),
     isWideLayout: readViewportWidth(win, doc, root, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX,
   });
   if (!synced) {

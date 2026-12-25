@@ -1,4 +1,4 @@
-// tests/unit/ui/board-state-and-cards.test.ts — 双游标分页防截断、请求竞态与回滚、盲审强制屏蔽、4 类 data-exit-class、建议动作、版本防倒退与独立占位区纯内存单测
+// tests/unit/ui/board-state-and-cards.test.ts — 双游标分页防截断、请求竞态与回滚、盲审强制屏蔽、4 类 data-exit-class、建议动作、版本防倒退与控制器切片/停案纯内存单测
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -9,10 +9,21 @@ import {
   type BoardCompactCaseProjection,
   type BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import { mountBoard, type McpAppLike, type McpToolResultLike } from '@ovsr/ui';
+import {
+  attachBoardLifecycle,
+  createBoardController,
+  createInitialBoardState,
+  type McpAppLike,
+  type McpToolResultLike,
+} from '@ovsr/ui';
+import {
+  computeBlindHiddenSets,
+  extractLatestVisibleAskHumanQuestion,
+  isPostBlindHidden,
+  isRunBlindHidden,
+} from '../../../packages/ui/src/blind-visibility.ts';
 import {
   compareCaseAuthority,
-  createInitialBoardState,
   deriveBoardLanes,
   mergeBoardSnapshot,
   mergeCaseProjection,
@@ -22,10 +33,11 @@ import {
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
 } from '../../../packages/ui/src/primitives.ts';
-import { renderCaseDetailPanel } from '../../../packages/ui/src/case-card.ts';
-import { MemDocument, MemElement, MemWindow, findAll } from '../../support/mem-dom.ts';
+import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
 
-function makeRun(overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string }): BoardRunProjection {
+function makeRun(
+  overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
+): BoardRunProjection {
   const ts = overrides.updatedAt ?? '2026-01-02T00:00:00.000Z';
   return {
     id: overrides.runId,
@@ -100,6 +112,31 @@ function makeCase(
     closedAt: null,
     ...overrides,
   };
+}
+
+async function createAttachedHarness(app: McpAppLike, width = 1024) {
+  const doc = new MemDocument();
+  const win = new MemWindow(width);
+  const root = doc.createElement('main');
+  root.setAttribute('id', 'overseer-root');
+  const state = createInitialBoardState();
+  let disposed = false;
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: () => {},
+    isDisposed: () => disposed,
+  });
+  const cleanup = await attachBoardLifecycle({
+    env: { doc, win, root, app },
+    state,
+    controller,
+    isDisposed: () => disposed,
+    markDisposed: () => {
+      disposed = true;
+    },
+  });
+  return { doc, win, root, state, controller, cleanup };
 }
 
 test('双游标独立合并、轮询防截断、确认无续页丢弃尾页、迟到 bootstrap 忽略与单选泳道折叠', () => {
@@ -314,8 +351,7 @@ test('4 类 data-exit-class 精确徽章/时间前缀/等待面板标题、保�
   assert.equal(merged.exit?.class, 'converged');
 });
 
-test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_human.question）与 .ov-case-occupancy 独立占位区', () => {
-  const doc = new MemDocument();
+test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_human.question）与未停稳占位解析', () => {
   const detail: BoardCaseDetailProjection = {
     ...makeCase({
       caseId: 'case-blind-ui',
@@ -419,34 +455,32 @@ test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_h
     ],
   };
 
-  const panel = renderCaseDetailPanel(doc, detail, Date.now(), {
-    onSelectCase: () => {},
-    onSelectRun: () => {},
-    onStopCase: () => {},
-    onOpenSceneCase: () => {},
-  }) as MemElement;
-
-  const fullText = panel.collectText();
-  assert.equal(fullText.includes('SECRET_BLIND_ANSWER_LEAK'), false, '缺 hidden 标记的盲审关联答卷仍必须强制屏蔽');
-  assert.equal(fullText.includes('SECRET_BLIND_QUESTION'), false, '等待面板绝不得提取盲审隐藏帖的 ask_human.question');
-  assert.ok(fullText.includes('VISIBLE_HUMAN_QUESTION'), '等待面板应提取最新可见的 ask_human.question');
-
-  const occ = findAll(panel, (el) => el.getAttribute('data-occupancy-section') === 'true')[0];
-  assert.ok(occ, '必须渲染独立占位区 .ov-case-occupancy');
-  const occText = occ.collectText();
-  assert.ok(occText.includes('run-unk-1'));
-  assert.ok(occText.includes('run-extra-2'));
-  assert.ok(occText.includes('run-writer-legacy'));
-  assert.ok(occText.includes('release'));
-  assert.equal(findAll(occ, (el) => el.tagName === 'button').length, 0, '占位区严禁自动清除按钮');
+  const blindSets = computeBlindHiddenSets(detail.posts, detail.runs, detail);
+  assert.equal(blindSets.unpublishedSolicitIds.has(10), true);
+  assert.equal(
+    isPostBlindHidden(
+      detail.posts[2]!,
+      detail,
+      blindSets.unpublishedSolicitIds,
+      blindSets.hiddenRunIds,
+      blindSets.hiddenPostIds,
+    ),
+    true,
+    '缺 hidden 标记的盲审关联答卷仍必须强制屏蔽',
+  );
+  assert.equal(
+    isRunBlindHidden(detail.runs[1]!, detail, blindSets.unpublishedSolicitIds),
+    true,
+  );
+  assert.equal(
+    extractLatestVisibleAskHumanQuestion(detail.posts, detail, detail.runs),
+    'VISIBLE_HUMAN_QUESTION',
+    '等待面板应提取最新可见的 ask_human.question 并跳过隐藏帖',
+  );
+  assert.deepEqual(resolveUnresolvedRunIds(detail), ['run-unk-1', 'run-extra-2']);
 });
 
 test('控制器端到端交互：筛选失败回滚、双游标独立发参、32KiB 产物切片追加、Case 停止 STALE_CONTROL 不重发与 closed 禁停', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1024);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let failNextAdapterFilter = true;
   let stopCaseAttempts = 0;
@@ -482,7 +516,12 @@ test('控制器端到端交互：筛选失败回滚、双游标独立发参、32
           return {
             structuredContent: {
               ok: true,
-              data: { runs: [], cases: [makeCase({ caseId: 'case-p2', state: 'closed' })], nextCursor: null, casesNextCursor: null },
+              data: {
+                runs: [],
+                cases: [makeCase({ caseId: 'case-p2', state: 'closed' })],
+                nextCursor: null,
+                casesNextCursor: null,
+              },
             },
           };
         }
@@ -589,68 +628,53 @@ test('控制器端到端交互：筛选失败回滚、双游标独立发参、32
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, cleanup } = await createAttachedHarness(app, 1024);
   try {
     // 1. 筛选失败回滚
-    const adapterSelect = findAll(root, (el) => el.getAttribute('data-filter') === 'adapter')[0]!;
-    adapterSelect.value = 'codex-gpt';
-    for (const fn of adapterSelect.listeners.get('change') ?? []) fn({});
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(adapterSelect.value, '', '筛选失败必须自动回滚到之前的值');
+    const filterOk = await controller.updateFilters({ adapter: 'codex-gpt' });
+    assert.equal(filterOk, false);
+    assert.equal(controller.getSnapshot().filters.adapter, '', '筛选失败必须自动回滚到之前的值');
+    assert.ok(controller.getSnapshot().errorBanner?.includes('筛选失败'));
 
     // 2. 双游标独立分页：加载更多运行仅发 cursor，加载更多协作仅发 casesCursor
-    const moreRunsBtn = findAll(root, (el) => el.getAttribute('data-action') === 'load-more-runs')[0]!;
-    moreRunsBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await controller.loadMoreRuns();
     const runPageCall = calls.find((c) => c.args['cursor'] === 'run-c1')!;
     assert.equal('casesCursor' in runPageCall.args, false);
+    assert.deepEqual(
+      controller.getSnapshot().runs.map((r) => r.runId),
+      ['run-p1', 'run-p2'],
+    );
 
-    const moreCasesBtn = findAll(root, (el) => el.getAttribute('data-action') === 'load-more-cases')[0]!;
-    moreCasesBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await controller.loadMoreCases();
     const casePageCall = calls.find((c) => c.args['casesCursor'] === 'case-c1')!;
     assert.equal('cursor' in casePageCall.args, false);
+    assert.deepEqual(
+      controller.getSnapshot().cases.map((c) => c.caseId),
+      ['case-open', 'case-closed', 'case-p2'],
+    );
 
     // 3. 选中 Run 并按 32 KiB 切片连续加载拼接报告
-    const selectRunBtn = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-p1',
-    )[0]!;
-    selectRunBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
-
-    const loadRep1 = findAll(root, (el) => el.getAttribute('data-action') === 'load-report')[0]!;
-    loadRep1.click();
-    await new Promise((r) => setTimeout(r, 15));
-
-    const loadRep2 = findAll(root, (el) => el.getAttribute('data-action') === 'load-report')[0]!;
-    loadRep2.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await controller.selectRun('run-p1');
+    await controller.loadArtifactSlice('run-p1', 'report');
+    await controller.loadArtifactSlice('run-p1', 'report');
 
     const artCalls = calls.filter((c) => c.args['artifactKind'] === 'report');
     assert.equal(artCalls.length, 2);
     assert.equal(artCalls[0]!.args['offset'], 0);
     assert.equal(artCalls[0]!.args['limit'], 32768);
     assert.equal(artCalls[1]!.args['offset'], 32768);
-    assert.ok(root.collectText().includes('PART1_PART2'));
+    assert.equal(controller.getSnapshot().artifactBuffers['run-p1:report']?.content, 'PART1_PART2');
 
-    // 4. closed Case 不渲染停止按钮；open Case 停止遇 STALE_CONTROL 刷新且绝不自动重发
-    const closedStopBtns = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'stop-case' && el.getAttribute('data-case-id') === 'case-closed',
-    );
-    assert.equal(closedStopBtns.length, 0, 'closed Case 必须禁停');
+    // 4. closed Case 禁发 stop；open Case 停止遇 STALE_CONTROL 刷新且绝不自动重发
+    await controller.stopCase('case-closed');
+    assert.equal(stopCaseAttempts, 0, 'closed Case 必须禁停');
 
-    const openStopBtn = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'stop-case' && el.getAttribute('data-case-id') === 'case-open',
-    )[0]!;
-    openStopBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await controller.stopCase('case-open');
     assert.equal(stopCaseAttempts, 1, 'STALE_CONTROL 仅刷新状态，绝不自动重发 stop');
     const stopCall = calls.find((c) => c.name === 'overseer_stop')!;
     assert.equal(typeof stopCall.args['requestId'], 'string');
     assert.equal(stopCall.args['expectedRevision'], 4);
+    assert.ok(controller.getSnapshot().errorBanner?.includes('STALE_CONTROL'));
   } finally {
     cleanup();
   }

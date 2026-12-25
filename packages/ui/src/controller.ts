@@ -77,7 +77,7 @@ export interface BoardControllerOptions {
 }
 
 export type BoardHostStatePatch = Partial<
-  Pick<BoardState, 'hasServerTools' | 'canAuxPane' | 'isWideLayout'>
+  Pick<BoardState, 'hasServerTools' | 'isWideLayout'>
 >;
 
 export interface BoardController {
@@ -115,7 +115,6 @@ export interface BoardController {
   goBackNarrow(): void;
   notifyStatus(message: string | null): void;
   dismissBanner(kind: 'error' | 'status'): void;
-  requestAuxPane(): Promise<void>;
 }
 
 export function createBoardController(options: BoardControllerOptions): BoardController {
@@ -154,10 +153,6 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     let changed = false;
     if (patch.hasServerTools !== undefined && patch.hasServerTools !== state.hasServerTools) {
       state.hasServerTools = patch.hasServerTools;
-      changed = true;
-    }
-    if (patch.canAuxPane !== undefined && patch.canAuxPane !== state.canAuxPane) {
-      state.canAuxPane = patch.canAuxPane;
       changed = true;
     }
     if (patch.isWideLayout !== undefined && patch.isWideLayout !== state.isWideLayout) {
@@ -239,6 +234,5 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     goBackNarrow: actions.goBackNarrow,
     notifyStatus: actions.notifyStatus,
     dismissBanner: actions.dismissBanner,
-    requestAuxPane: actions.requestAuxPane,
   };
 }

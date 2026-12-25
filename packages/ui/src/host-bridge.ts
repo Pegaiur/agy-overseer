@@ -1,4 +1,4 @@
-// packages/ui/src/host-bridge.ts — 纯浏览器 DOM/宿主接口契约、宿主主题应用、辅助面板判定与本地 file:/// URI 规范化
+// packages/ui/src/host-bridge.ts — 纯浏览器 DOM/宿主接口契约、宿主主题应用、侧栏文件视图与本地 file:/// URI 规范化
 
 import { z } from 'zod';
 
@@ -105,7 +105,6 @@ export interface McpAppLike {
     },
     resultSchema?: unknown,
   ): Promise<unknown>;
-  requestDisplayMode?(params: { readonly mode: string }): Promise<unknown>;
 }
 
 export interface OpenAuxFileViewResult {
@@ -242,31 +241,6 @@ export function applyHostThemeAndStyles(
       activeDoc.head.appendChild(styleEl);
     }
   }
-}
-
-/** 判断宿主是否支持辅助面板 / 扩展展示模式切换。 */
-export function canUseAuxPane(
-  appOrCapabilities?: McpAppLike | HostCapabilitiesLike | null,
-  hostContext?: HostContextLike | null,
-): boolean {
-  const ctx =
-    hostContext ??
-    (appOrCapabilities && 'getHostContext' in appOrCapabilities
-      ? appOrCapabilities.getHostContext?.()
-      : undefined);
-  const caps =
-    appOrCapabilities && 'getHostCapabilities' in appOrCapabilities
-      ? appOrCapabilities.getHostCapabilities?.()
-      : (appOrCapabilities as HostCapabilitiesLike | undefined | null);
-
-  const modes = ctx?.availableDisplayModes ?? caps?.displayModes;
-  if (Array.isArray(modes)) {
-    return modes.includes('fullscreen') || modes.includes('pip');
-  }
-  if (appOrCapabilities && 'requestDisplayMode' in appOrCapabilities) {
-    return typeof appOrCapabilities.requestDisplayMode === 'function' && Boolean(ctx?.displayMode);
-  }
-  return false;
 }
 
 /** 将本地 Windows / POSIX 路径纯字符串规范化为安全 file:/// URI。 */

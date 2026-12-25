@@ -317,13 +317,21 @@ function bootstrapPreviewBrowser(
 
     const applyTheme = (theme: 'light' | 'dark'): void => {
       activeTheme = theme;
+      doc.documentElement?.setAttribute('data-theme', theme);
+      if (doc.documentElement?.style) {
+        doc.documentElement.style.colorScheme = theme;
+        doc.documentElement.style.setProperty?.('color-scheme', theme);
+      }
       syncTopbarUi();
       currentApp?.onhostcontextchanged?.(getHostContext());
     };
 
     const applyWidth = (widthPx: number): void => {
       activeWidthPx = widthPx;
-      if (stageEl.style) { stageEl.style.width = `${widthPx}px`; stageEl.style.maxWidth = `${widthPx}px`; }
+      if (stageEl.style) {
+        stageEl.style.width = `min(100%, ${widthPx}px)`;
+        stageEl.style.maxWidth = '100%';
+      }
       stageEl.setAttribute('data-preview-width', String(widthPx));
       syncTopbarUi();
       if (typeof win.dispatchEvent === 'function' && typeof win.Event === 'function') win.dispatchEvent(new win.Event('resize'));
@@ -408,8 +416,8 @@ const PREVIEW_CHROME_CSS = [
   '.ov-preview-btn, .ov-preview-select { font: inherit; font-size: 0.82rem; padding: 4px 9px; border-radius: 7px; border: 1px solid var(--ov-border); background: var(--ov-surface-alt); color: var(--ov-text); cursor: pointer; }',
   '.ov-preview-btn[aria-pressed="true"] { border-color: var(--ov-accent); background: color-mix(in srgb, var(--ov-accent) 16%, var(--ov-surface)); font-weight: 600; }',
   '.ov-preview-hint { margin: 0; font-size: 0.82rem; color: var(--ov-text-muted); }',
-  '.ov-preview-viewport { flex: 1 1 auto; overflow-x: auto; padding: 10px 12px 16px; }',
-  '.ov-preview-stage { margin: 0 auto; border: 1px dashed var(--ov-border); border-radius: var(--ov-radius); overflow: hidden; transition: width 120ms ease; }',
+  '.ov-preview-viewport { flex: 1 1 auto; overflow-x: auto; padding: 10px 12px 16px; max-width: 100%; box-sizing: border-box; }',
+  '.ov-preview-stage { width: 100%; max-width: 100%; box-sizing: border-box; margin: 0 auto; border: 1px dashed var(--ov-border); border-radius: var(--ov-radius); overflow: hidden; transition: width 120ms ease; }',
   '.ov-preview-stage .ov-board { min-height: calc(100vh - 132px); height: calc(100vh - 132px); max-height: calc(100vh - 132px); }',
 ].join('\n');
 

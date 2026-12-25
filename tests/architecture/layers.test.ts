@@ -347,6 +347,26 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
   violations.push(...validateProtocolUiClosure(protocolFiles));
   violations.push(...validateUiAcyclic(uiFiles));
 
+  // 校验 UI_ENTRY_FILES 仅包含真实存在的入口文件，且 packages/ui/src/index.ts 不含 .tsx 静态导入与副作用
+  for (const entryRel of UI_ENTRY_FILES) {
+    assert.ok(
+      fs.existsSync(path.join(REPO_ROOT, entryRel)),
+      `UI_ENTRY_FILES 包含不存在的文件：${entryRel}`,
+    );
+  }
+  const uiIndexContent = uiFiles.get('packages/ui/src/index.ts');
+  assert.ok(uiIndexContent, '缺少 packages/ui/src/index.ts');
+  const uiIndexAst = inspectLayerAst('packages/ui/src/index.ts', uiIndexContent);
+  for (const spec of uiIndexAst.specifiers) {
+    assert.equal(
+      spec.specifier.endsWith('.tsx'),
+      false,
+      `packages/ui/src/index.ts 严禁静态导入 .tsx（以兼容 Node 22 test:portable）：${spec.specifier}`,
+    );
+  }
+  assert.equal(uiIndexAst.hasSetInterval, false, 'packages/ui/src/index.ts 导入零副作用，严禁直接创建 setInterval');
+  assert.equal(uiIndexAst.hasMountRootLookup, false, 'packages/ui/src/index.ts 导入零副作用，严禁直接查找 #overseer-root');
+
   // 校验 board.css 必留选择器与禁用 .ov-salon-
   const boardCss = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'ui', 'src', 'board.css'), 'utf8');
   assert.equal(boardCss.includes('.ov-salon-'), false, 'board.css 严禁包含 .ov-salon-');

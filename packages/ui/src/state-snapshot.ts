@@ -41,7 +41,6 @@ export interface BoardViewSnapshot {
   readonly bootstrapReceived: boolean;
   readonly fullListReceived: boolean;
   readonly hasServerTools: boolean;
-  readonly canAuxPane: boolean;
   readonly isWideLayout: boolean;
   readonly showAllHistory: boolean;
   readonly unknownLoadedOnly: boolean;
@@ -324,7 +323,6 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     bootstrapReceived: state.bootstrapReceived,
     fullListReceived: state.fullListReceived,
     hasServerTools: state.hasServerTools,
-    canAuxPane: state.canAuxPane,
     isWideLayout: state.isWideLayout,
     showAllHistory: state.showAllHistory,
     unknownLoadedOnly: state.unknownLoadedOnly,

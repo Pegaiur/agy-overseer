@@ -81,16 +81,6 @@ export class MemElement implements UiElementLike {
       fn({});
     }
   }
-
-  collectText(): string {
-    const parts: string[] = [];
-    if (typeof this.textContent === 'string') parts.push(this.textContent);
-    for (const child of this.childNodes) {
-      if (child instanceof MemElement) parts.push(child.collectText());
-      else if (typeof child.textContent === 'string') parts.push(child.textContent);
-    }
-    return parts.join('');
-  }
 }
 
 export class MemDocument implements UiDocumentLike {
@@ -187,16 +177,4 @@ export class MemWindow implements UiWindowLike {
       }
     }
   }
-}
-
-export function findAll(root: MemElement, pred: (el: MemElement) => boolean): MemElement[] {
-  const out: MemElement[] = [];
-  const walk = (node: MemElement): void => {
-    if (pred(node)) out.push(node);
-    for (const child of node.childNodes) {
-      if (child instanceof MemElement) walk(child);
-    }
-  };
-  walk(root);
-  return out;
 }

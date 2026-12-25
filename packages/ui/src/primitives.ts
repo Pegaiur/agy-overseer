@@ -3,7 +3,6 @@
 export {
   WIDE_LAYOUT_BREAKPOINT_PX,
   applyHostThemeAndStyles,
-  canUseAuxPane,
   openAuxFileView,
   toFileUri,
   type HostCapabilitiesLike,
@@ -31,9 +30,7 @@ export {
 } from './blind-visibility.ts';
 
 export {
-  appendText,
   collectRunWarnings,
-  createEl,
   extractSuggestedActions,
   formatBytes,
   formatCaseTemplateLabel,
@@ -46,9 +43,11 @@ export {
   normalizeProjectPathForMatch,
   parseTimestampMs,
   resolveCaseExitDisplay,
+  resolveCaseOccupancySummary,
   resolveRunExecutionSpecs,
   resolveUnresolvedRunIds,
   workspaceMatchesProjectPath,
+  type CaseOccupancySummary,
   type ResolvedCaseExitDisplay,
   type ResolvedSuggestedAction,
   type RunExecutionSpecs,

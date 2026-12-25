@@ -53,7 +53,6 @@ export interface BoardActionHandlers {
   goBackNarrow(): void;
   notifyStatus(message: string | null): void;
   dismissBanner(kind: 'error' | 'status'): void;
-  requestAuxPane(): Promise<void>;
 }
 
 /** 创建列表、筛选、分页、选中、停止与现场动作处理器集合。 */
@@ -679,15 +678,6 @@ export function createBoardActionHandlers(
     commitState();
   }
 
-  async function requestAuxPane(): Promise<void> {
-    if (isDisposed() || typeof app.requestDisplayMode !== 'function') return;
-    try {
-      await app.requestDisplayMode({ mode: 'fullscreen' });
-    } catch {
-      // 忽略宿主不支持的展示模式切换异常
-    }
-  }
-
   return {
     refreshList,
     updateFilters,
@@ -709,6 +699,5 @@ export function createBoardActionHandlers(
     goBackNarrow,
     notifyStatus,
     dismissBanner,
-    requestAuxPane,
   };
 }

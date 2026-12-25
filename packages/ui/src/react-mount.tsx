@@ -14,7 +14,7 @@ import type { MountBoardOptions } from './index.ts';
 import { createInitialBoardState } from './state-store.ts';
 
 /**
- * 使用 React 19 createRoot 挂载完整双形态 <BoardApp />，与 mountBoard 共享统一 board-lifecycle.ts：
+ * 使用 React 19 createRoot 挂载完整双形态 <BoardApp />，复用统一 board-lifecycle.ts：
  * - 注册 ontoolinput / ontoolresult / onhostcontextchanged；
  * - connect() 后同步宿主能力与主题、拉取初始列表；
  * - 维护 3s 可见轮询、1s 叶子级局部耗时 tick、visibilitychange 刷新与 resize / ResizeObserver 断点监听；

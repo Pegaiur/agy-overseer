@@ -1,6 +1,6 @@
 // packages/ui/src/components/DiffViewer.tsx — 分文件可折叠着色 Diff 查看器（基于 @ovsr/protocol/ui#parseUnifiedDiff）
 
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   parseUnifiedDiff,
   type BoardRunProjection,
@@ -40,10 +40,12 @@ function DiffFileCard({
   file,
   collapsed,
   onToggle,
+  cardRef,
 }: {
   readonly file: UnifiedDiffFile;
   readonly collapsed: boolean;
   readonly onToggle: () => void;
+  readonly cardRef?: (node: HTMLDivElement | null) => void;
 }) {
   const tag = statusShortTag(file.status);
   const pathTitle =
@@ -52,7 +54,12 @@ function DiffFileCard({
       : file.displayPath || '(未命名路径)';
 
   return (
-    <div className="ov-diff-file" data-diff-file={file.displayPath} data-diff-status={file.status}>
+    <div
+      ref={cardRef}
+      className="ov-diff-file"
+      data-diff-file={file.displayPath}
+      data-diff-status={file.status}
+    >
       <button
         type="button"
         className="ov-diff-file-head"
@@ -134,6 +141,7 @@ export function DiffViewer({
   onLoadMore,
 }: DiffViewerProps) {
   const [collapsedSet, setCollapsedSet] = useState<ReadonlySet<string>>(() => new Set());
+  const fileNodeMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const parsed = useMemo(
     () => parseUnifiedDiff(content, { hasMore }),
@@ -167,6 +175,19 @@ export function DiffViewer({
       else next.add(fileKey);
       return next;
     });
+  };
+
+  const jumpToFile = (fileKey: string): void => {
+    setCollapsedSet((prev) => {
+      if (!prev.has(fileKey)) return prev;
+      const next = new Set(prev);
+      next.delete(fileKey);
+      return next;
+    });
+    const node = fileNodeMapRef.current.get(fileKey);
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   const showSourceTruncated =
@@ -310,7 +331,9 @@ export function DiffViewer({
                   key={fileKey}
                   type="button"
                   className="ov-chip ov-diff-index-btn"
-                  onClick={() => toggleFile(fileKey)}
+                  data-diff-index-target={file.displayPath}
+                  title={`跳转到 ${file.displayPath}`}
+                  onClick={() => jumpToFile(fileKey)}
                 >
                   [{tag.label}] {file.displayPath} (+{file.additions}/-{file.deletions})
                 </button>
@@ -326,6 +349,10 @@ export function DiffViewer({
                   file={file}
                   collapsed={collapsedSet.has(fileKey)}
                   onToggle={() => toggleFile(fileKey)}
+                  cardRef={(node) => {
+                    if (node) fileNodeMapRef.current.set(fileKey, node);
+                    else fileNodeMapRef.current.delete(fileKey);
+                  }}
                 />
               );
             })}

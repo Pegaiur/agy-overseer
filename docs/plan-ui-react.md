@@ -70,7 +70,7 @@
   - 修复 `packages/sidecar/src/workers.ts` 省略空 `workerWarnings` 导致前端旧告警残留的 bug
   - 将纯字符串 Git Diff 路径解析子集下沉至 `@ovsr/protocol/ui`（零 `Buffer` / 零 `node:*`），驱动侧复用
   - 通过单盲审与全量离线测试后原子提交
-- [ ] **Batch 2B（双形态 React 19 看板 MVP + 全量 UI 测试迁移 + `ui:preview` 升级与实测）**：
+- [x] **Batch 2B（双形态 React 19 看板 MVP + 全量 UI 测试迁移 + `ui:preview` 升级与实测）**：
   - 并发 `tools/call <= 4` 保守调度；P0 保持 `loadCaseDetail` 全拉避免同段盲审解封卡死
   - 顶部 KPI 状态脉冲条（红灯占位点击仅在已加载范围定位并显式标注「已加载范围」）+ 项目（`projectId`）/驱动/状态筛选 + Workers & Workspaces 可折叠抽屉（Workspace 按 `projectPath` 过滤）
   - `global` `>= 920px` `38%/62%` 双栏主从 + `aux_pane` `< 920px` 推入式 Drill-down 详情（粘性返回栏附 `待决 N / ⚠ 占位 M` 防失明徽章、保留滚动与焦点、移除死 `fullscreen` 按钮与旧原地内联补丁）

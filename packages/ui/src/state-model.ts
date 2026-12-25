@@ -64,7 +64,6 @@ export interface BoardState {
   bootstrapReceived: boolean;
   fullListReceived: boolean;
   hasServerTools: boolean;
-  canAuxPane: boolean;
   isWideLayout: boolean;
   showAllHistory: boolean;
   unknownLoadedOnly: boolean;
@@ -133,7 +132,6 @@ export function createInitialBoardState(): BoardState {
     bootstrapReceived: false,
     fullListReceived: false,
     hasServerTools: false,
-    canAuxPane: false,
     isWideLayout: false,
     showAllHistory: false,
     unknownLoadedOnly: false,

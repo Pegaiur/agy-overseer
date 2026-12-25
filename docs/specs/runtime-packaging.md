@@ -13,10 +13,10 @@
    - `@ovsr/platform` 仅依赖 `@ovsr/protocol` 与 `node:*`，严禁反向依赖 `store`/`drivers`/`sidecar`；驱动探活须经外部 `DoctorProbe` 注入。
    - `@ovsr/store` 仅依赖 `@ovsr/protocol`、`@ovsr/platform` 与 `node:*`（`node:sqlite` 严禁顶层静态导入或同步 `require`/`createRequire`，仅允许动态 `await import('node:sqlite')`）。
    - `@ovsr/mcp` 仅依赖 `protocol`（含 `./tools`）、`platform`（含 `./ipc`）与 `node:*`，物理封死 `store`/`drivers`/`sidecar`/`ui`，严禁任何形式引用 `node:sqlite`。
-   - `@ovsr/ui` 仅依赖 `@ovsr/protocol/ui`、`@modelcontextprotocol/ext-apps`（含 `/app-with-deps`）与 `zod`，`packages/ui/tsconfig.json` 保持 `types: []` 零 `@types/node`。
-   - `@ovsr/ui` 内部 8 核心模块（`index`/`state-store`/`controller`/`shell`/`run-card`/`case-card`/`primitives`/`markdown`）+ `boot` 依赖严格无环，严禁 `node:*`、`innerHTML`/`outerHTML`/`insertAdjacentHTML` 与 5 个主持工具令牌；非 `index.ts`/`boot.ts` 严禁创建 `setInterval` 或查找 `#overseer-root`；`board.css` 保留 `.ov-case-waiting`/`.ov-case-occupancy`/`.ov-case-post-list` 与 460px 容器查询，严禁 `.ov-salon-`。
+   - `@ovsr/ui` 仅依赖 `@ovsr/protocol/ui`、`@modelcontextprotocol/ext-apps`（含 `/app-with-deps`）、`react`、`react-dom` 与 `zod`，`packages/ui/tsconfig.json` 保持 `types: []` 零 `@types/node`。
+   - `@ovsr/ui` 内部模块（纯 `.ts` 状态/控制器/生命周期/Markdown AST + React 19 `.tsx` 双形态组件）+ `boot` 依赖严格无环，严禁 `node:*`、`innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML` 与 5 个主持工具令牌；非 `UI_ENTRY_FILES` 严禁创建 `setInterval` 或查找 `#overseer-root`；`board.css` 保留 `.ov-case-waiting`/`.ov-case-occupancy`/`.ov-case-post-list` 与 460px 容器查询，严禁 `.ov-salon-`。
 3. **双入口零自启与零正则 Hack 静态包装配**：
-   - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯库挂载（`src/index.ts#mountBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离，导入纯库入口严格零副作用。
+   - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯 `.ts` 零副作用逻辑导出面（`src/index.ts`）、React 19 挂载入口（`src/react-mount.tsx#mountReactBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离，导入纯库入口严格零副作用。
    - `scripts/build.ts` 入口首步执行 `checkVersionSync`，直打 `bin.ts`/`boot.ts`；在同卷暂存目录原子装配精确 11 文件单层静态包（零符号链接、零禁用路径、核验白名单精确相等后再 `renameSync` 切换，失败自动恢复旧目录）。
 4. **运行期零 `node_modules`、体积与诊断守卫**：
    - `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs` 均 `0 < bytes < 16 MiB`，外部仅 `node:*`，在仓外无 `node_modules` 目录由 Node.js `>=22.13.0` 直启；双入口支持 `--plugin-root=` 与 `--plugin-data=`，必含 `PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE` 启动诊断标识，严禁 `repo-root.json`/`DEV_LOCATOR_MISSING`。
@@ -38,8 +38,8 @@
 ### 服务端双入口与 `@ovsr/ui` 8+1 模块
 - 存储与驱动：`packages/store/src/index.ts#openStore`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/codex-gpt.ts#createCodexGptDriver`、`packages/drivers/src/hermes-acp.ts#createHermesAcpDriver`
 - Sidecar 与 MCP 双入口：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/entry.ts#runSidecarCli`、`packages/sidecar/src/bin.ts`、`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/entry.ts#runMcpCli`、`packages/mcp/src/bin.ts`
-- UI 装配与唯一自动挂载：`packages/ui/src/index.ts#mountBoard`、`packages/ui/src/index.ts#applyHostThemeAndStyles`、`packages/ui/src/index.ts#canUseAuxPane`、`packages/ui/src/index.ts#toFileUri`、`packages/ui/src/boot.ts`
-- UI 内部模块：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/shell.ts#createBoardShell`、`packages/ui/src/run-card.ts#renderRunDetailPanel`、`packages/ui/src/case-card.ts#renderCaseDetailPanel`、`packages/ui/src/primitives.ts#resolveCaseExitDisplay`、`packages/ui/src/markdown.ts#renderSafeMarkdown`
+- UI 装配与唯一自动挂载：`packages/ui/src/index.ts`、`packages/ui/src/react-mount.tsx#mountReactBoard`、`packages/ui/src/board-lifecycle.ts#attachBoardLifecycle`、`packages/ui/src/host-bridge.ts#applyHostThemeAndStyles`、`packages/ui/src/host-bridge.ts#openAuxFileView`、`packages/ui/src/host-bridge.ts#toFileUri`、`packages/ui/src/boot.ts`
+- UI 内部模块：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/BoardApp.tsx#BoardApp`、`packages/ui/src/components/CaseDetailView.tsx#CaseDetailView`、`packages/ui/src/components/RunDetailView.tsx#RunDetailView`、`packages/ui/src/primitives.ts#resolveCaseExitDisplay`、`packages/ui/src/markdown-ast.ts#parseMarkdownAst`、`packages/ui/src/components/SafeMarkdown.tsx#SafeMarkdown`
 
 ### 11 文件静态包、配置与守卫测试
 - 白名单与静态构建：`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build.ts#buildBundledRulesAgents`、`scripts/build-guards.ts#assertNodeBundleIsolation`、`scripts/build-guards.ts#assertRuntimeBundleCodeAst`、`scripts/build-guards.ts#assertBoardHtmlIsolation`、`scripts/version.ts#checkVersionSync`
@@ -95,10 +95,10 @@ flowchart LR
 
 | UI 模块 | 职责边界 |
 | :--- | :--- |
-| `index.ts` / `boot.ts` | `index.ts` 零副作用导出 4 API（`mountBoard`/`applyHostThemeAndStyles`/`canUseAuxPane`/`toFileUri`）；`boot.ts` 唯一浏览器自动挂载 |
-| `state-store.ts` / `controller.ts` | 纯状态、双游标防截断合并、Case 权威版本比较、4 看板工具调用、请求竞态与筛选回滚、32 KiB 切片与 Case 停止 |
-| `shell.ts` / `run-card.ts` / `case-card.ts` | 持久外壳与双泳道、焦点滚动恢复、Run 卡片复用与 `stopEvidence`、Case 4 类出点/等待面板/独立占位区/盲审屏蔽 |
-| `primitives.ts` / `markdown.ts` | 纯 DOM 原语、宿主主题与能力判断、路径 `file://` URI、零外部依赖安全有界 DOM Markdown（溢出降级纯文本） |
+| `index.ts` / `react-mount.tsx` / `boot.ts` | `index.ts` 纯 `.ts` 零副作用导出 7 运行时 API（`attachBoardLifecycle`/`createBoardController`/`createInitialBoardState`/`applyHostThemeAndStyles`/`toFileUri`/`openAuxFileView`/`parseMarkdownAst`）；`react-mount.tsx#mountReactBoard` 负责 React 19 挂载；`boot.ts` 唯一浏览器自动挂载 |
+| `state-store.ts` / `controller.ts` | 纯状态、不可变视图快照、双游标防截断合并、Case 权威版本比较、4 看板工具调用、请求竞态与筛选回滚、32 KiB 切片与 Case 停止 |
+| `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down、TopBar/抽屉、Case 4 类出点/等待面板/独立占位区/盲审屏蔽、Run 详情/着色 Diff 与 SafeMarkdown |
+| `host-bridge.ts` / `primitives.ts` / `markdown-ast.ts` | 宿主主题与侧栏 fileView 桥接、路径 `file://` URI、盲审传递闭包与零外部依赖安全有界 Markdown AST（溢出降级纯文本） |
 
 ### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
 
