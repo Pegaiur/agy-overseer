@@ -9,17 +9,21 @@ import {
   type BoardRunProjection,
   type BoardWorkspaceProjection,
   type CaseState,
+  type CaseTemplate,
   type PostKind,
   type RunStatus,
 } from '@ovsr/protocol';
 import {
+  computeBoardCounts,
+  matchesBoardCasePathFilter,
+  matchesBoardRunPostFilter,
+} from './board-counts.ts';
+import {
   BOARD_MAX_CURSOR_LENGTH,
-  collectCaseCandidatePaths,
   computeBoardFilterHash,
   decodeAndVerifyBoardCursor,
   encodeBoardCursor,
   resolveBoardWorkspaceMatchPaths,
-  rowMatchesWorkspacePaths,
   type BoardCursorPayload,
 } from './board-cursor.ts';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
@@ -40,7 +44,6 @@ import {
   projectEmbeddedCaseRun,
   type WorktreeRetentionVerifier,
 } from './board-projection.ts';
-import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import type { PostView } from './queries-types.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import {
@@ -88,6 +91,8 @@ export interface ListBoardResult {
   readonly activeCaseCount: number;
   readonly waitingCaseCount: number;
   readonly unresolvedUnknownCount: number;
+  readonly totalRunCount: number;
+  readonly totalCaseCount: number;
   readonly blockedBy: readonly string[];
 }
 
@@ -169,6 +174,8 @@ export function listBoardRead(
     options.conversationId.trim().length > 0
       ? options.conversationId.trim()
       : null;
+  const effectiveScope: 'all' | 'conversation' =
+    effectiveConversationId !== null ? 'conversation' : 'all';
 
   const workspaceMatchPaths = resolveBoardWorkspaceMatchPaths(db, {
     projectId: options.projectId,
@@ -181,7 +188,7 @@ export function listBoardRead(
 
   const runFilterHash = computeBoardFilterHash({
     board: true,
-    scope,
+    scope: effectiveScope,
     conversationId: effectiveConversationId,
     projectId: options.projectId ?? null,
     workspaceMatchPaths,
@@ -191,7 +198,7 @@ export function listBoardRead(
   });
   const caseFilterHash = computeBoardFilterHash({
     boardCases: true,
-    scope,
+    scope: effectiveScope,
     conversationId: effectiveConversationId,
     projectId: options.projectId ?? null,
     workspaceMatchPaths,
@@ -255,6 +262,14 @@ export function listBoardRead(
     ? { updatedAt: runCursor.updatedAt, id: runCursor.id }
     : null;
 
+  const postFilterCtx = {
+    db,
+    hasPathFilter,
+    matchPathSet,
+    threadId: options.threadId,
+    getVis,
+  };
+
   while (matchedRunRows.length < limit + 1) {
     const conds = [...runBaseConds];
     const params = [...runBaseParams];
@@ -270,6 +285,8 @@ export function listBoardRead(
                 c.project_root AS _case_project_root,
                 c.config_json AS _case_config_json,
                 c.conversation_id AS _case_conversation_id,
+                c.template AS _case_template,
+                c.title AS _case_title,
                 w.checkout_root AS _ws_checkout_root,
                 w.lifecycle_json AS _ws_lifecycle_json
          FROM runs r
@@ -288,27 +305,7 @@ export function listBoardRead(
     }
 
     for (const r of batch) {
-      if (hasPathFilter) {
-        const okPath = rowMatchesWorkspacePaths(
-          String(r['_case_project_root']),
-          (r['_case_config_json'] as string | null) ?? null,
-          (r['_ws_checkout_root'] as string | null) ?? null,
-          (r['_ws_lifecycle_json'] as string | null) ?? null,
-          matchPathSet,
-        );
-        if (!okPath) continue;
-      }
-      if (options.threadId) {
-        const ctx = getVis(String(r['case_id']));
-        if (ctx.hiddenRunIds.has(String(r['id']))) continue;
-        const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
-          case_id: String(r['case_id']),
-          adapter: String(r['adapter']),
-          input_json: r['input_json'] as string,
-          binding_json: r['binding_json'] as string,
-        });
-        if (isEphemeral) continue;
-      }
+      if (!matchesBoardRunPostFilter(r, postFilterCtx)) continue;
       matchedRunRows.push(r);
       if (matchedRunRows.length >= limit + 1) break;
     }
@@ -368,14 +365,8 @@ export function listBoardRead(
     if (batch.length === 0) break;
 
     for (const c of batch) {
-      if (hasPathFilter) {
-        const cPaths = collectCaseCandidatePaths(
-          String(c['project_root']),
-          (c['config_json'] as string | null) ?? null,
-        );
-        if (!cPaths.some((f) => matchPathSet.has(f))) {
-          continue;
-        }
+      if (!matchesBoardCasePathFilter(c, hasPathFilter, matchPathSet)) {
+        continue;
       }
       matchedCaseRows.push(c);
       if (matchedCaseRows.length >= limit + 1) break;
@@ -428,6 +419,8 @@ export function listBoardRead(
       projectId: String(r['_case_project_id']),
       projectRoot: String(r['_case_project_root']),
       conversationId: (r['_case_conversation_id'] as string | null) ?? null,
+      caseTemplate: r['_case_template'] as CaseTemplate | undefined,
+      caseTitle: (r['_case_title'] as string | null) ?? null,
       workspace: wsId ? (wsMap.get(wsId) ?? null) : null,
       vis: getVis(caseId),
       viewer: 'external',
@@ -441,110 +434,19 @@ export function listBoardRead(
     projectCompactCase(db, c, getVis(String(c['id']))),
   );
 
-  // --- 4. 独立于分页与 status 状态筛选的全局范围计数（遵循 scope/project/adapter/threadId）---
-  let activeRunCount = 0;
-  let unresolvedUnknownCount = 0;
-  const runCountConds = [
-    ...runScopeConds,
-    "(r.status IN ('starting', 'running', 'stopping') OR (r.status = 'unknown' AND r.released_at IS NULL))",
-  ];
-  const runCountWhere = `WHERE ${runCountConds.join(' AND ')}`;
-  if (!needsRunPostFilter) {
-    const runCountRow = db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN r.status IN ('starting', 'running', 'stopping') THEN 1 ELSE 0 END), 0) AS active_runs,
-           COALESCE(SUM(CASE WHEN r.status = 'unknown' AND r.released_at IS NULL THEN 1 ELSE 0 END), 0) AS unresolved_unknowns
-         FROM runs r
-         JOIN cases c ON c.id = r.case_id
-         ${runCountWhere}`,
-      )
-      .get(...runScopeParams) as { active_runs?: number; unresolved_unknowns?: number } | undefined;
-    activeRunCount = Number(runCountRow?.active_runs ?? 0);
-    unresolvedUnknownCount = Number(runCountRow?.unresolved_unknowns ?? 0);
-  } else {
-    const candidateRunRows = db
-      .prepare(
-        `SELECT r.id, r.case_id, r.adapter, r.status, r.released_at, r.input_json, r.binding_json,
-                c.project_root AS _case_project_root,
-                c.config_json AS _case_config_json,
-                w.checkout_root AS _ws_checkout_root,
-                w.lifecycle_json AS _ws_lifecycle_json
-         FROM runs r
-         JOIN cases c ON c.id = r.case_id
-         LEFT JOIN workspaces w ON w.id = r.workspace_id
-         ${runCountWhere}`,
-      )
-      .all(...runScopeParams) as Array<Record<string, unknown>>;
-    if (options.threadId && candidateRunRows.length > 0) {
-      ensureBatchVis(candidateRunRows.map((r) => String(r['case_id'])));
-    }
-    for (const r of candidateRunRows) {
-      if (hasPathFilter) {
-        const okPath = rowMatchesWorkspacePaths(
-          String(r['_case_project_root']),
-          (r['_case_config_json'] as string | null) ?? null,
-          (r['_ws_checkout_root'] as string | null) ?? null,
-          (r['_ws_lifecycle_json'] as string | null) ?? null,
-          matchPathSet,
-        );
-        if (!okPath) continue;
-      }
-      if (options.threadId) {
-        const ctx = getVis(String(r['case_id']));
-        if (ctx.hiddenRunIds.has(String(r['id']))) continue;
-        const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
-          case_id: String(r['case_id']),
-          adapter: String(r['adapter']),
-          input_json: r['input_json'] as string,
-          binding_json: r['binding_json'] as string,
-        });
-        if (isEphemeral) continue;
-      }
-      const st = String(r['status']);
-      if (st === 'starting' || st === 'running' || st === 'stopping') {
-        activeRunCount += 1;
-      } else if (st === 'unknown' && (r['released_at'] === null || r['released_at'] === undefined)) {
-        unresolvedUnknownCount += 1;
-      }
-    }
-  }
-
-  let activeCaseCount = 0;
-  let waitingCaseCount = 0;
-  const caseCountConds = [...caseScopeConds, "c.state IN ('running', 'waiting')"];
-  const caseCountWhere = `WHERE ${caseCountConds.join(' AND ')}`;
-  if (!hasPathFilter) {
-    const caseCountRow = db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN c.state = 'running' THEN 1 ELSE 0 END), 0) AS active_cases,
-           COALESCE(SUM(CASE WHEN c.state = 'waiting' THEN 1 ELSE 0 END), 0) AS waiting_cases
-         FROM cases c
-         ${caseCountWhere}`,
-      )
-      .get(...caseScopeParams) as { active_cases?: number; waiting_cases?: number } | undefined;
-    activeCaseCount = Number(caseCountRow?.active_cases ?? 0);
-    waitingCaseCount = Number(caseCountRow?.waiting_cases ?? 0);
-  } else {
-    const candidateCaseRows = db
-      .prepare(
-        `SELECT c.state, c.project_root, c.config_json
-         FROM cases c
-         ${caseCountWhere}`,
-      )
-      .all(...caseScopeParams) as Array<Record<string, unknown>>;
-    for (const c of candidateCaseRows) {
-      const cPaths = collectCaseCandidatePaths(
-        String(c['project_root']),
-        (c['config_json'] as string | null) ?? null,
-      );
-      if (!cPaths.some((f) => matchPathSet.has(f))) continue;
-      const st = String(c['state']);
-      if (st === 'running') activeCaseCount += 1;
-      else if (st === 'waiting') waitingCaseCount += 1;
-    }
-  }
+  // --- 4. 全局范围计数（独立于 status）与同筛选口径分页总数 ---
+  const counts = computeBoardCounts({
+    ...postFilterCtx,
+    runScopeConds,
+    runScopeParams,
+    runBaseConds,
+    runBaseParams,
+    caseScopeConds,
+    caseScopeParams,
+    caseBaseConds,
+    caseBaseParams,
+    ensureBatchVis,
+  });
 
   const lastRun = runs[runs.length - 1];
   const lastCase = cases[cases.length - 1];
@@ -558,10 +460,12 @@ export function listBoardRead(
       casesHasMore && lastCase
         ? encodeBoardCursor(lastCase.updatedAt, lastCase.caseId, caseFilterHash)
         : null,
-    activeRunCount,
-    activeCaseCount,
-    waitingCaseCount,
-    unresolvedUnknownCount,
+    activeRunCount: counts.activeRunCount,
+    activeCaseCount: counts.activeCaseCount,
+    waitingCaseCount: counts.waitingCaseCount,
+    unresolvedUnknownCount: counts.unresolvedUnknownCount,
+    totalRunCount: counts.totalRunCount,
+    totalCaseCount: counts.totalCaseCount,
     blockedBy: [],
   };
 }
@@ -582,6 +486,8 @@ export function queryBoardRunDetailRead(
               c.project_id AS _case_project_id,
               c.project_root AS _case_project_root,
               c.conversation_id AS _case_conversation_id,
+              c.template AS _case_template,
+              c.title AS _case_title,
               c.state AS _case_state
        FROM runs r
        JOIN cases c ON c.id = r.case_id
@@ -608,6 +514,8 @@ export function queryBoardRunDetailRead(
     projectId: String(row['_case_project_id']),
     projectRoot,
     conversationId: (row['_case_conversation_id'] as string | null) ?? null,
+    caseTemplate: row['_case_template'] as CaseTemplate | undefined,
+    caseTitle: (row['_case_title'] as string | null) ?? null,
     workspace,
     vis,
     viewer: options.viewer ?? 'external',

@@ -333,13 +333,18 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     assert.equal(openData['nextCursor'], null);
     assert.equal('casesNextCursor' in openData, false, 'open_board 不得返回 casesNextCursor');
     assert.equal(openData['instanceId'], sidecar.runtime.instanceId);
+    assert.equal(openData['conversationId'], 'conv-1');
+    assert.equal(openData['totalRunCount'], 5);
+    assert.equal(openData['totalCaseCount'], 3);
     assert.equal((openData['runs'] as unknown[]).length, 3);
     assert.equal((openData['cases'] as unknown[]).length, 3);
     assert.ok(openRes.content[0].text.includes('AGY Overseer 看板已打开'));
 
-    // 校验 open_board 出口中盲审与临时轮遮罩
+    // 校验 open_board 出口中盲审与临时轮遮罩（含 caseTemplate / 非盲审 caseTitle 与盲审强制 null）
     const openRuns = openData['runs'] as Array<Record<string, unknown>>;
     const obNormal = openRuns.find((r) => r['runId'] === 'run-normal-1')!;
+    assert.equal(obNormal['caseTemplate'], 'single');
+    assert.equal(obNormal['caseTitle'], 'Alpha 持久运行');
     assert.equal(obNormal['ephemeral'], undefined, '历史持久 single 误标必须被纠正');
     assert.equal(obNormal['threadId'], 'thr_legacy_ok_1234');
     assert.equal(obNormal['hasScene'], true);
@@ -354,6 +359,8 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     assert.equal(obNormal['reportBytes'], Buffer.byteLength('预览摘要', 'utf8'));
 
     const obBlind = openRuns.find((r) => r['runId'] === 'run-blind-1')!;
+    assert.equal(obBlind['caseTemplate'], 'consult');
+    assert.equal(obBlind['caseTitle'], null, '盲审隐藏 Run 严禁透出 caseTitle');
     assert.equal(obBlind['hidden'], true);
     assert.equal(obBlind['blindPending'], true);
     assert.equal(obBlind['visibilityReason'], 'blind_review_pending');
@@ -387,6 +394,9 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     assert.equal(page1.structuredContent.ok, true);
     const p1 = page1.structuredContent.data!;
     assert.equal('instanceId' in p1, false, 'board_list 不得额外补顶层 instanceId');
+    assert.equal(p1['conversationId'], 'conv-1');
+    assert.equal(p1['totalRunCount'], 5);
+    assert.equal(p1['totalCaseCount'], 3);
     assert.equal((p1['runs'] as unknown[]).length, 2);
     assert.equal((p1['cases'] as unknown[]).length, 2);
     assert.equal(typeof p1['nextCursor'], 'string');
@@ -475,10 +485,17 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     // C. overseer_board_detail：Run 详情实读文件字节、UTF-8 码点对齐切片、盲审零读盘、Case 详情成员剥离与内嵌 runs 临时清洗、跨分支拒绝
     const runDetRes = await callTool(mcp, 22, 'overseer_board_detail', { runId: 'run-normal-1' });
     const runDet = runDetRes.structuredContent.data!;
+    assert.equal(runDet['caseTemplate'], 'single');
+    assert.equal(runDet['caseTitle'], 'Alpha 持久运行');
     assert.equal(runDet['reportBytes'], Buffer.byteLength('中文多字节切片验证😀测试内容结束', 'utf8'));
     assert.ok((runDet['diffBytes'] as number) > 0);
     assert.equal(runDet['projectRoot'], repoA);
     assert.equal(runDet['caseState'], 'closed');
+
+    const blindRunDet = (await callTool(mcp, 221, 'overseer_board_detail', { runId: 'run-blind-1' }))
+      .structuredContent.data!;
+    assert.equal(blindRunDet['caseTemplate'], 'consult');
+    assert.equal(blindRunDet['caseTitle'], null, '盲审 Run 详情亦必须强制置 caseTitle 为 null');
 
     // UTF-8 码点对齐切片（limit=7 落在多字节汉字/4 字节 emoji 边界绝不产生 U+FFFD）
     const slice1 = (await callTool(mcp, 23, 'overseer_board_detail', {

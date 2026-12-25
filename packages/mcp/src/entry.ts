@@ -122,6 +122,44 @@ export interface McpServerInstance {
 }
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+const META_CONVERSATION_ID_KEYS = [
+  'antigravity.google/root_conversation_id',
+  'antigravity.google/conversation_id',
+  'antigravity.google/parent_conversation_id',
+  'conversationId',
+] as const;
+const META_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+
+function sanitizeMetaConversationId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || META_CONTROL_CHAR_RE.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 256 || /\s/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** 按 Antigravity 实机 _meta 优先级安全提取会话标识，静默忽略未知键并拒绝控制字符与内部空白。 */
+export function resolveActorFromParams(
+  params: Record<string, unknown>,
+  baseActor?: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> | undefined {
+  const meta =
+    params['_meta'] && typeof params['_meta'] === 'object' && !Array.isArray(params['_meta'])
+      ? (params['_meta'] as Record<string, unknown>)
+      : undefined;
+  let metaConv: string | undefined;
+  if (meta) {
+    for (const key of META_CONVERSATION_ID_KEYS) {
+      const candidate = sanitizeMetaConversationId(meta[key]);
+      if (candidate !== undefined) {
+        metaConv = candidate;
+        break;
+      }
+    }
+  }
+  if (baseActor && metaConv) return { ...baseActor, conversationId: metaConv };
+  if (metaConv) return { conversationId: metaConv };
+  return baseActor;
+}
 
 function makeErrorResponse(
   id: string | number | null,
@@ -369,22 +407,6 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
     };
   }
 
-  function resolveActorFromParams(params: Record<string, unknown>): Readonly<Record<string, unknown>> | undefined {
-    const meta =
-      params['_meta'] && typeof params['_meta'] === 'object' && !Array.isArray(params['_meta'])
-        ? (params['_meta'] as Record<string, unknown>)
-        : undefined;
-    const metaConv =
-      typeof meta?.['conversationId'] === 'string' && meta['conversationId'].trim().length > 0
-        ? meta['conversationId'].trim()
-        : undefined;
-    if (options.actor && metaConv) {
-      return { ...options.actor, conversationId: metaConv };
-    }
-    if (metaConv) return { conversationId: metaConv };
-    return options.actor;
-  }
-
   async function handleToolCall(
     params: Record<string, unknown>,
     rpcId: string | number | null,
@@ -397,7 +419,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
 
     const rawArgs = params['arguments'];
     const normalBudgetOpts = { maxBytes: options.maxNormalRpcBytes, rpcId };
-    const actor = resolveActorFromParams(params);
+    const actor = resolveActorFromParams(params, options.actor);
 
     switch (toolName) {
       case 'overseer_dispatch': {

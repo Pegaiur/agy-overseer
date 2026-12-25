@@ -122,6 +122,8 @@ export interface BoardController {
   attachModelContext(draft: HostContextDraft): Promise<HostModelContextOpResult>;
   clearModelContext(): Promise<HostModelContextOpResult>;
   toggleShowAllHistory(): void;
+  toggleHistoryLane(domKey: string): void;
+  setHistoryLaneMode(domKey: string, mode: 'all' | 'recent'): void;
   toggleUnknownLoadedOnly(force?: boolean): void;
   setActiveDrawer(drawer: BoardDrawerKind): void;
   setCaseTab(tab: BoardCaseTab): void;
@@ -337,6 +339,8 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     attachModelContext,
     clearModelContext,
     toggleShowAllHistory: actions.toggleShowAllHistory,
+    toggleHistoryLane: actions.toggleHistoryLane,
+    setHistoryLaneMode: actions.setHistoryLaneMode,
     toggleUnknownLoadedOnly: actions.toggleUnknownLoadedOnly,
     setActiveDrawer: actions.setActiveDrawer,
     setCaseTab: actions.setCaseTab,

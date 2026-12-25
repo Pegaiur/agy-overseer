@@ -215,6 +215,8 @@ export interface BoardRunProjection {
   readonly id: string;
   readonly runId: string;
   readonly caseId: string;
+  readonly caseTemplate?: 'single' | 'consult' | 'review_loop' | 'salon';
+  readonly caseTitle?: string | null;
   readonly segment: number;
   readonly triggerPostId: number | null;
   readonly memberId: string;
@@ -388,6 +390,8 @@ export interface BoardListPayload {
   readonly activeCaseCount?: number;
   readonly waitingCaseCount?: number;
   readonly unresolvedUnknownCount?: number;
+  readonly totalRunCount?: number;
+  readonly totalCaseCount?: number;
   readonly hasConversationContext?: boolean;
   readonly blockedBy?: readonly string[];
 }

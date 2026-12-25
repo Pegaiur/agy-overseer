@@ -35,7 +35,7 @@
 
 - [x] **Wave 0 · 审批与探针实证**：已完成实机探针采样、批准本 Plan 切为「施工中」并建立配对 `docs/plan-ui-ux-polish-notes.md`。
 - [x] **Wave 1 · Antigravity 宿主主题全联动**：经 OVSR `heavy-worker` 实现 `host-bridge.ts`、`board.css`、`board-lifecycle.ts`、`ui-preview.ts` 与对应单测/集成回归，随后派 `gpt-expert` 独立只读盲审并闭环整改（含 42% 混色与无过渡闪屏微调，浏览器 5 主题实测通过）。
-- [ ] **Wave 2 · 会话透传、分页剩余计数、根会话泳道与 Run 归属跳转**：经 OVSR `heavy-worker` 实现 `protocol`/`mcp`/`store`/`sidecar`/`ui` 跨层改造与全套单测/集成/预览更新，随后派 `gpt-expert` 独立只读盲审并闭环整改。
+- [x] **Wave 2 · 会话透传、分页剩余计数、根会话泳道与 Run 归属跳转**：经 OVSR `heavy-worker` 实现 `protocol`/`mcp`/`store`/`sidecar`/`ui` 跨层改造与全套单测/集成/预览更新，随后派 `gpt-expert` 独立只读盲审两轮并闭环整改全部 P1/P2（含会话丢失时前后端 `scope` 同步降级与游标一致、运行视图活跃泳道头未停稳计数去重），经内置浏览器宽/窄屏与 3 套主题实测通过。
 - [ ] **Wave 3 · 活体 Spec 回写、全量离线验证与收尾**：同步更新 `docs/specs/case-protocol.md`、`docs/specs/runtime-packaging.md`、清除 `docs/inbox.md` 对应两条已完工待办；通过全量离线测试与打包验包后，经独立收尾提交 `git rm` 关闭 Plan/Notes。
 
 ## 验收标准

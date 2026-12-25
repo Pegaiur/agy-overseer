@@ -1,24 +1,20 @@
-// packages/ui/src/components/MasterList.tsx — 活跃/历史双泳道列表（整卡选中、键盘导航、盲审遮罩、双游标分页与局部 1s 耗时）
+// packages/ui/src/components/MasterList.tsx — 活跃全展置顶泳道、历史根会话可折叠泳道、键盘导航与分页剩余计数
 
 import { useMemo, type KeyboardEvent, type RefObject } from 'react';
-import type { BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/protocol/ui';
 import {
-  BLIND_MASK_NOTICE,
   computeBlindHiddenSets,
   isRunBlindHiddenWithDetail,
   type UiBlindHiddenSets,
 } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
 import {
-  extractSuggestedActions,
-  formatCaseTemplateLabel,
-  formatRunStatusLabel,
-  isEphemeralBoardRun,
-  resolveCaseExitDisplay,
-  resolveUnresolvedRunIds,
-} from '../formatters.ts';
-import type { BoardLaneItem, BoardViewSnapshot } from '../state-store.ts';
-import { LiveElapsed, LiveTime } from './live-clock.tsx';
+  HISTORY_RECENT_WINDOW,
+  type ActiveConversationLane,
+  type BoardLaneItem,
+  type BoardViewSnapshot,
+  type HistoryConversationLane,
+} from '../state-store.ts';
+import { CaseCardItem, RunCardItem } from './MasterListCards.tsx';
 
 export interface MasterListProps {
   readonly snapshot: BoardViewSnapshot;
@@ -26,217 +22,54 @@ export interface MasterListProps {
   readonly listRef: RefObject<HTMLDivElement | null>;
 }
 
-function CaseCardItem({
-  caseItem,
-  selected,
-  isHistory,
-  onSelect,
-  onStop,
-  onKeyDown,
-}: {
-  readonly caseItem: BoardCompactCaseProjection;
-  readonly selected: boolean;
-  readonly isHistory: boolean;
-  readonly onSelect: () => void;
-  readonly onStop: () => void;
-  readonly onKeyDown: (ev: KeyboardEvent<HTMLElement>) => void;
-}) {
-  const exitDisplay = resolveCaseExitDisplay(caseItem);
-  const unresolved = resolveUnresolvedRunIds(caseItem);
-  const suggested = extractSuggestedActions(caseItem);
-  const timePrefix =
-    caseItem.state === 'closed' ? '结案' : exitDisplay ? exitDisplay.timePrefix : '更新';
-  const timeIso = caseItem.closedAt ?? caseItem.updatedAt;
-
-  return (
-    <article
-      className={`ov-card ov-case-card ov-case-state-${caseItem.state}${selected ? ' is-selected' : ''}${isHistory ? ' is-history' : ''}`}
-      data-card-key={`case:${caseItem.caseId}`}
-      data-case-id={caseItem.caseId}
-      data-case-state={caseItem.state}
-      data-revision={String(caseItem.revision)}
-      data-exit-class={exitDisplay?.exitClass}
-      tabIndex={0}
-      aria-selected={selected}
-      onClick={onSelect}
-      onKeyDown={onKeyDown}
-    >
-      <div className="ov-card-header">
-        <div className="ov-card-title-wrap">
-          <span className="ov-card-title">{caseItem.title || caseItem.caseId}</span>
-          <span className="ov-badge ov-badge-template">
-            {formatCaseTemplateLabel(caseItem.template)}
-          </span>
-          {caseItem.state === 'running' ? (
-            <span className="ov-badge ov-tone-info">
-              <span className="ov-pulse-dot" aria-hidden="true" />
-              运行中
-            </span>
-          ) : exitDisplay ? (
-            <span
-              className={`ov-badge ov-exit-badge ov-tone-${exitDisplay.meta.tone}`}
-              data-exit-class={exitDisplay.exitClass}
-            >
-              {exitDisplay.meta.badge}
-            </span>
-          ) : caseItem.state === 'closed' ? (
-            <span className="ov-badge ov-tone-neutral">已结案</span>
-          ) : null}
-          {caseItem.blindReviewPending ? (
-            <span className="ov-badge ov-badge-blind">🔒 盲审保护</span>
-          ) : null}
-        </div>
-        <div className="ov-card-meta">
-          <LiveTime iso={timeIso} prefix={timePrefix} />
-        </div>
-      </div>
-
-      <p className="ov-card-summary">
-        {exitDisplay
-          ? `出点原因：${exitDisplay.reason}`
-          : caseItem.reason
-            ? `状态说明：${caseItem.reason}`
-            : `项目 ${caseItem.projectId} · rev=${caseItem.revision} · segment=${caseItem.segment}`}
-      </p>
-
-      <div className="ov-card-footer">
-        <div className="ov-chips">
-          <span className="ov-chip">{caseItem.projectId}</span>
-          <span className="ov-chip">
-            rev={caseItem.revision} · 剩余 {caseItem.remainingRuns}
-          </span>
-          {unresolved.length > 0 ? (
-            <span className="ov-badge ov-tone-red" data-unresolved-count={String(unresolved.length)}>
-              ⚠ 未停稳占位 {unresolved.length}
-            </span>
-          ) : null}
-          {suggested.slice(0, 2).map((act) => (
-            <span
-              key={act.action}
-              className="ov-badge ov-suggested-badge"
-              data-suggested-action={act.action}
-            >
-              {act.label}
-            </span>
-          ))}
-        </div>
-
-        {caseItem.state !== 'closed' ? (
-          <button
-            type="button"
-            className="ov-btn ov-btn-danger"
-            data-action="stop-case"
-            data-case-id={caseItem.caseId}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onStop();
-            }}
-          >
-            停止协作
-          </button>
-        ) : null}
-      </div>
-    </article>
-  );
+function formatPagerLabel(
+  noun: '运行' | '协作',
+  loading: boolean,
+  loadedCount: number,
+  totalCount: number | null,
+): string {
+  if (loading) return '加载中…';
+  if (totalCount !== null && totalCount > loadedCount) {
+    const remaining = totalCount - loadedCount;
+    return `加载更多${noun}（剩余 ${remaining} 条 · 已加载 ${loadedCount}/${totalCount}）`;
+  }
+  return `加载更多${noun}（已加载 ${loadedCount} 条）`;
 }
 
-function RunCardItem({
-  run,
-  blindHidden,
-  selected,
-  isHistory,
-  onSelect,
-  onStop,
-  onKeyDown,
+function ConversationLaneTitle({
+  lane,
 }: {
-  readonly run: BoardRunProjection;
-  readonly blindHidden: boolean;
-  readonly selected: boolean;
-  readonly isHistory: boolean;
-  readonly onSelect: () => void;
-  readonly onStop: () => void;
-  readonly onKeyDown: (ev: KeyboardEvent<HTMLElement>) => void;
+  readonly lane: Pick<
+    ActiveConversationLane | HistoryConversationLane,
+    'conversationId' | 'isCurrentConv' | 'tagLabel' | 'derivedTitle' | 'displayTitle' | 'shortId' | 'tooltip'
+  >;
 }) {
-  const ephemeral = isEphemeralBoardRun(run);
-  const statusTone =
-    run.status === 'running' || run.status === 'starting' || run.status === 'stopping'
-      ? 'ov-tone-info'
-      : run.status === 'completed'
-        ? 'ov-tone-green'
-        : run.status === 'unknown' || run.status === 'failed'
-          ? 'ov-tone-red'
-          : 'ov-tone-amber';
-
+  const isFallbackShortId =
+    lane.conversationId !== null && lane.derivedTitle === null && lane.shortId !== null;
   return (
-    <article
-      className={`ov-card ov-run-card${selected ? ' is-selected' : ''}${blindHidden ? ' is-blind-hidden' : ''}${isHistory ? ' is-history' : ''}`}
-      data-card-key={`run:${run.runId}`}
-      data-run-id={run.runId}
-      data-status={run.status}
-      data-ephemeral={String(ephemeral)}
-      data-blind-hidden={String(blindHidden)}
-      tabIndex={0}
-      aria-selected={selected}
-      onClick={onSelect}
-      onKeyDown={onKeyDown}
-    >
-      <div className="ov-card-header">
-        <div className="ov-card-title-wrap">
-          <span className="ov-card-title">
-            {run.memberId} · {run.adapter}
-          </span>
-          <span className={`ov-badge ${statusTone}`} data-status-badge={run.status}>
-            {formatRunStatusLabel(run.status)}
-          </span>
-          {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
-          {blindHidden ? <span className="ov-badge ov-badge-blind">🔒 盲审屏蔽</span> : null}
-        </div>
-        <div className="ov-card-meta">
-          <LiveElapsed startedAt={run.startedAt} endedAt={run.endedAt} />
-          <span aria-hidden="true">·</span>
-          <LiveTime iso={run.updatedAt} />
-        </div>
-      </div>
-
-      {blindHidden ? (
-        <p className="ov-blind-notice">{BLIND_MASK_NOTICE}</p>
+    <span className="ov-conv-lane-ident" title={lane.tooltip}>
+      {lane.tagLabel ? (
+        <span
+          className={`ov-badge ${lane.isCurrentConv ? 'ov-conv-tag-current' : 'ov-conv-tag-ovsr'}`}
+          data-conv-tag={lane.tagLabel}
+        >
+          {lane.tagLabel}
+        </span>
+      ) : null}
+      {isFallbackShortId ? (
+        <span className="ov-conv-lane-title ov-conv-fallback-id" title={lane.conversationId!}>
+          {' · '}
+          {lane.shortId}
+        </span>
       ) : (
-        <>
-          <p className="ov-card-summary">
-            {run.activityText ?? run.preview ?? `${run.purpose} (${run.access})`}
-          </p>
-          <div className="ov-card-footer">
-            <div className="ov-chips">
-              <span className="ov-chip">
-                {run.purpose}/{run.access}
-              </span>
-              {typeof run.changedCount === 'number' ? (
-                <span className="ov-chip">
-                  变更 {run.changedCount} 文件 (+{run.addedCount ?? 0}/-{run.deletedCount ?? 0})
-                </span>
-              ) : null}
-              {run.worktreeState ? (
-                <span className="ov-chip">worktree:{run.worktreeState}</span>
-              ) : null}
-            </div>
-            {run.canStop ? (
-              <button
-                type="button"
-                className="ov-btn ov-btn-danger"
-                data-action="stop-run"
-                data-run-id={run.runId}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onStop();
-                }}
-              >
-                停止
-              </button>
-            ) : null}
-          </div>
-        </>
+        <span className="ov-conv-lane-title">{lane.displayTitle}</span>
       )}
-    </article>
+      {lane.conversationId !== null && lane.derivedTitle !== null && lane.shortId ? (
+        <span className="ov-chip ov-conv-short-id" title={lane.conversationId}>
+          #{lane.shortId}
+        </span>
+      ) : null}
+    </span>
   );
 }
 
@@ -261,8 +94,19 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
     [snapshot.lanes.active, snapshot.lanes.history],
   );
 
-  const handleCardKeyDown = (index: number, item: BoardLaneItem) => (ev: KeyboardEvent<HTMLElement>): void => {
+  const flatIndexByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    flatItems.forEach((it, idx) => {
+      map.set(`${it.kind}:${it.id}`, idx);
+    });
+    return map;
+  }, [flatItems]);
+
+  const handleCardKeyDown = (item: BoardLaneItem) => (ev: KeyboardEvent<HTMLElement>): void => {
+    const cardKey = `${item.kind}:${item.id}`;
+    const index = flatIndexByKey.get(cardKey) ?? -1;
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      if (index < 0) return;
       ev.preventDefault();
       const delta = ev.key === 'ArrowDown' ? 1 : -1;
       const nextIdx = Math.max(0, Math.min(flatItems.length - 1, index + delta));
@@ -274,6 +118,7 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
       return;
     }
     if (ev.key === 'Enter' || ev.key === ' ') {
+      if (ev.target !== ev.currentTarget) return;
       ev.preventDefault();
       if (item.kind === 'run') {
         void controller.selectRun(item.run.runId);
@@ -288,70 +133,62 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
     }
   };
 
-  const renderLaneItems = (
-    items: readonly BoardLaneItem[],
-    offset: number,
-    isHistory: boolean,
-  ) => {
-    if (items.length === 0) {
-      return (
-        <div className="ov-empty-box">
-          {snapshot.unknownLoadedOnly
-            ? '当前已加载范围内暂无未停稳占位条目。'
-            : isHistory
-              ? '暂无历史记录。'
-              : '当前筛选条件下暂无活跃任务或待决策项。'}
-        </div>
-      );
-    }
-    return (
-      <div className="ov-card-list">
-        {items.map((item, idx) => {
-          const flatIdx = offset + idx;
-          if (item.kind === 'case') {
-            const selected =
-              snapshot.selected?.kind === 'case' && snapshot.selected.id === item.caseItem.caseId;
-            return (
-              <CaseCardItem
-                key={`case:${item.caseItem.caseId}`}
-                caseItem={item.caseItem}
-                selected={selected}
-                isHistory={isHistory}
-                onSelect={() => void controller.selectCase(item.caseItem.caseId)}
-                onStop={() => void controller.stopCase(item.caseItem.caseId)}
-                onKeyDown={handleCardKeyDown(flatIdx, item)}
-              />
-            );
-          }
+  const renderCardList = (items: readonly BoardLaneItem[], isHistory: boolean) => (
+    <div className="ov-card-list">
+      {items.map((item) => {
+        if (item.kind === 'case') {
           const selected =
-            snapshot.selected?.kind === 'run' && snapshot.selected.id === item.run.runId;
-          const parentCase = caseById.get(item.run.caseId);
-          const parentDetail = snapshot.caseDetails[item.run.caseId] ?? null;
-          const blindHidden = isRunBlindHiddenWithDetail(
-            item.run,
-            parentCase,
-            parentDetail,
-            blindSetsByCaseId.get(item.run.caseId) ?? null,
-          );
+            snapshot.selected?.kind === 'case' && snapshot.selected.id === item.caseItem.caseId;
           return (
-            <RunCardItem
-              key={`run:${item.run.runId}`}
-              run={item.run}
-              blindHidden={blindHidden}
+            <CaseCardItem
+              key={`case:${item.caseItem.caseId}`}
+              caseItem={item.caseItem}
               selected={selected}
               isHistory={isHistory}
-              onSelect={() => void controller.selectRun(item.run.runId)}
-              onStop={() => void controller.stopRun(item.run.runId)}
-              onKeyDown={handleCardKeyDown(flatIdx, item)}
+              onSelect={() => void controller.selectCase(item.caseItem.caseId)}
+              onStop={() => void controller.stopCase(item.caseItem.caseId)}
+              onKeyDown={handleCardKeyDown(item)}
             />
           );
-        })}
-      </div>
-    );
-  };
+        }
+        const selected =
+          snapshot.selected?.kind === 'run' && snapshot.selected.id === item.run.runId;
+        const parentCase = caseById.get(item.run.caseId);
+        const parentDetail = snapshot.caseDetails[item.run.caseId] ?? null;
+        const blindHidden = isRunBlindHiddenWithDetail(
+          item.run,
+          parentCase,
+          parentDetail,
+          blindSetsByCaseId.get(item.run.caseId) ?? null,
+        );
+        return (
+          <RunCardItem
+            key={`run:${item.run.runId}`}
+            run={item.run}
+            parentCase={parentCase}
+            blindHidden={blindHidden}
+            selected={selected}
+            isHistory={isHistory}
+            onSelect={() => void controller.selectRun(item.run.runId)}
+            onStop={() => void controller.stopRun(item.run.runId)}
+            onOpenParentCase={() => void controller.selectCase(item.run.caseId)}
+            onKeyDown={handleCardKeyDown(item)}
+          />
+        );
+      })}
+    </div>
+  );
 
   const showLoadMoreRuns = snapshot.filters.viewMode !== 'cases' && Boolean(snapshot.nextCursor);
   const showLoadMoreCases = snapshot.filters.viewMode !== 'runs' && Boolean(snapshot.casesNextCursor);
+  const loadedRunCount = snapshot.runs.length;
+  const loadedCaseCount = snapshot.cases.length;
+  const totalRunCount = snapshot.totalRunCount;
+  const totalCaseCount = snapshot.totalCaseCount;
+  const remainingRunCount =
+    totalRunCount !== null ? Math.max(0, totalRunCount - loadedRunCount) : null;
+  const remainingCaseCount =
+    totalCaseCount !== null ? Math.max(0, totalCaseCount - loadedCaseCount) : null;
 
   return (
     <div ref={listRef} className="ov-list-pane" data-pane="master-list">
@@ -375,14 +212,53 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
         <div className="ov-lane-head">
           <h2>活跃任务与待决策（{snapshot.lanes.active.length}）</h2>
         </div>
-        {renderLaneItems(snapshot.lanes.active, 0, false)}
+        {snapshot.lanes.activeLanes.length === 0 ? (
+          <div className="ov-empty-box">
+            {snapshot.unknownLoadedOnly
+              ? '当前已加载范围内暂无未停稳占位条目。'
+              : '当前筛选条件下暂无活跃任务或待决策项。'}
+          </div>
+        ) : (
+          <div className="ov-conv-lane-stack">
+            {snapshot.lanes.activeLanes.map((lane) => (
+              <div
+                key={lane.domKey}
+                className={`ov-conv-lane ov-active-conv-lane${lane.isCurrentConv ? ' is-current-conv' : ''}`}
+                data-active-lane={lane.domKey}
+                data-current-conv={String(lane.isCurrentConv)}
+              >
+                <div className="ov-conv-lane-head">
+                  <ConversationLaneTitle lane={lane} />
+                  <div className="ov-conv-lane-stats">
+                    {lane.runningCount > 0 ? (
+                      <span className="ov-badge ov-tone-info">运行中 {lane.runningCount}</span>
+                    ) : null}
+                    {lane.waitingCount > 0 ? (
+                      <span className="ov-badge ov-tone-amber">待决策 {lane.waitingCount}</span>
+                    ) : null}
+                    {lane.unknownCount > 0 ? (
+                      <span className="ov-badge ov-tone-red">未停稳 {lane.unknownCount}</span>
+                    ) : null}
+                  </div>
+                </div>
+                {renderCardList(lane.items, false)}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="ov-lane" data-lane="history">
         <div className="ov-lane-head">
-          <h2>历史记录（{snapshot.lanes.history.length}）</h2>
-          {snapshot.lanes.hiddenHistoryCount > 0 ||
-          (snapshot.showAllHistory && snapshot.lanes.totalHistoryCount > 5) ? (
+          <h2>
+            历史记录（{snapshot.lanes.history.length}
+            {snapshot.lanes.totalHistoryCount > snapshot.lanes.history.length
+              ? `/${snapshot.lanes.totalHistoryCount}`
+              : ''}
+            ）
+          </h2>
+          {snapshot.lanes.totalHistoryCount > 0 &&
+          (snapshot.lanes.hiddenHistoryCount > 0 || snapshot.showAllHistory) ? (
             <button
               type="button"
               className="ov-link-btn"
@@ -390,12 +266,92 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
               onClick={() => controller.toggleShowAllHistory()}
             >
               {snapshot.showAllHistory
-                ? '仅显示最近 5 条'
-                : `展开其余 ${snapshot.lanes.hiddenHistoryCount} 条`}
+                ? '恢复默认折叠'
+                : `展开全部历史（其余 ${snapshot.lanes.hiddenHistoryCount} 条）`}
             </button>
           ) : null}
         </div>
-        {renderLaneItems(snapshot.lanes.history, snapshot.lanes.active.length, true)}
+        {snapshot.lanes.historyLanes.length === 0 ? (
+          <div className="ov-empty-box">
+            {snapshot.unknownLoadedOnly
+              ? '当前已加载范围内暂无历史未停稳条目。'
+              : '暂无历史记录。'}
+          </div>
+        ) : (
+          <div className="ov-conv-lane-stack">
+            {snapshot.lanes.historyLanes.map((lane) => {
+              const isExpanded = lane.mode !== 'collapsed';
+              return (
+                <div
+                  key={lane.domKey}
+                  className={`ov-conv-lane ov-history-conv-lane${lane.isCurrentConv ? ' is-current-conv' : ''}${isExpanded ? ' is-expanded' : ' is-collapsed'}`}
+                  data-history-lane={lane.domKey}
+                  data-current-conv={String(lane.isCurrentConv)}
+                  data-lane-mode={lane.mode}
+                >
+                  <button
+                    type="button"
+                    className="ov-conv-lane-toggle"
+                    data-action="toggle-history-lane"
+                    data-lane-key={lane.domKey}
+                    aria-expanded={isExpanded}
+                    onClick={() => controller.toggleHistoryLane(lane.domKey)}
+                  >
+                    <span className="ov-conv-lane-chevron" aria-hidden="true">
+                      {isExpanded ? '▾' : '▸'}
+                    </span>
+                    <ConversationLaneTitle lane={lane} />
+                    <span className="ov-conv-lane-stats">
+                      <span className="ov-chip">{lane.totalCount} 项</span>
+                      {lane.closedCount > 0 ? (
+                        <span className="ov-badge ov-tone-neutral">已结案 {lane.closedCount}</span>
+                      ) : null}
+                      {lane.completedCount > 0 ? (
+                        <span className="ov-badge ov-tone-green">完成 {lane.completedCount}</span>
+                      ) : null}
+                      {lane.failedOrBlockedCount > 0 ? (
+                        <span className="ov-badge ov-tone-red">
+                          异常 {lane.failedOrBlockedCount}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+
+                  {isExpanded ? (
+                    <div className="ov-conv-lane-body">
+                      {renderCardList(lane.items, true)}
+                      {lane.mode === 'recent' && lane.hiddenCount > 0 ? (
+                        <div className="ov-conv-lane-foot">
+                          <button
+                            type="button"
+                            className="ov-link-btn"
+                            data-action="expand-history-lane"
+                            data-lane-key={lane.domKey}
+                            onClick={() => controller.setHistoryLaneMode(lane.domKey, 'all')}
+                          >
+                            展开其余 {lane.hiddenCount} 条
+                          </button>
+                        </div>
+                      ) : lane.mode === 'all' && lane.totalCount > HISTORY_RECENT_WINDOW ? (
+                        <div className="ov-conv-lane-foot">
+                          <button
+                            type="button"
+                            className="ov-link-btn"
+                            data-action="collapse-history-lane-recent"
+                            data-lane-key={lane.domKey}
+                            onClick={() => controller.setHistoryLaneMode(lane.domKey, 'recent')}
+                          >
+                            收起至最近 {HISTORY_RECENT_WINDOW} 条
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {showLoadMoreRuns || showLoadMoreCases ? (
@@ -405,10 +361,15 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
               type="button"
               className="ov-btn"
               data-action="load-more-runs"
+              data-loaded-count={String(loadedRunCount)}
+              data-total-count={totalRunCount !== null ? String(totalRunCount) : undefined}
+              data-remaining-count={
+                remainingRunCount !== null ? String(remainingRunCount) : undefined
+              }
               disabled={snapshot.loadingMoreRuns}
               onClick={() => void controller.loadMoreRuns()}
             >
-              {snapshot.loadingMoreRuns ? '加载中…' : '加载更多运行'}
+              {formatPagerLabel('运行', snapshot.loadingMoreRuns, loadedRunCount, totalRunCount)}
             </button>
           ) : null}
           {showLoadMoreCases ? (
@@ -416,10 +377,15 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
               type="button"
               className="ov-btn"
               data-action="load-more-cases"
+              data-loaded-count={String(loadedCaseCount)}
+              data-total-count={totalCaseCount !== null ? String(totalCaseCount) : undefined}
+              data-remaining-count={
+                remainingCaseCount !== null ? String(remainingCaseCount) : undefined
+              }
               disabled={snapshot.loadingMoreCases}
               onClick={() => void controller.loadMoreCases()}
             >
-              {snapshot.loadingMoreCases ? '加载中…' : '加载更多协作'}
+              {formatPagerLabel('协作', snapshot.loadingMoreCases, loadedCaseCount, totalCaseCount)}
             </button>
           ) : null}
         </div>

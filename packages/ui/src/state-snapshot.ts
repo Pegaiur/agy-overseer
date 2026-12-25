@@ -7,30 +7,39 @@ import type {
   BoardRunProjection,
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
-import { isActiveRun, parseTimestampMs, resolveUnresolvedRunIds } from './formatters.ts';
-import type { AttachedModelContextCapsule, HostContextDraft } from './host-context.ts';
 import {
-  HISTORY_RECENT_WINDOW,
-  type ArtifactBufferState,
-  type BoardCaseTab,
-  type BoardDrawerKind,
-  type BoardFilters,
-  type BoardProjectOption,
-  type BoardRunTab,
-  type BoardSelection,
-  type BoardState,
+  deriveBoardLanes,
+  normalizeConversationId,
+  toConversationDomKey,
+  type ActiveConversationLane,
+  type BoardLaneItem,
+  type DerivedBoardLanes,
+  type HistoryConversationLane,
+  type LaneDerivationInput,
+} from './conversation-lanes.ts';
+import type { AttachedModelContextCapsule, HostContextDraft } from './host-context.ts';
+import type {
+  ArtifactBufferState,
+  BoardCaseTab,
+  BoardDrawerKind,
+  BoardFilters,
+  BoardProjectOption,
+  BoardRunTab,
+  BoardSelection,
+  BoardState,
+  HistoryLaneMode,
 } from './state-model.ts';
 
-export type BoardLaneItem =
-  | { readonly kind: 'run'; readonly id: string; readonly run: BoardRunProjection }
-  | { readonly kind: 'case'; readonly id: string; readonly caseItem: BoardCompactCaseProjection };
-
-export interface DerivedBoardLanes {
-  readonly active: readonly BoardLaneItem[];
-  readonly history: readonly BoardLaneItem[];
-  readonly totalHistoryCount: number;
-  readonly hiddenHistoryCount: number;
-}
+export {
+  deriveBoardLanes,
+  normalizeConversationId,
+  toConversationDomKey,
+  type ActiveConversationLane,
+  type BoardLaneItem,
+  type DerivedBoardLanes,
+  type HistoryConversationLane,
+  type LaneDerivationInput,
+};
 
 export interface BoardViewSnapshot {
   readonly version: number;
@@ -47,6 +56,7 @@ export interface BoardViewSnapshot {
   readonly attachedContext: AttachedModelContextCapsule | null;
   readonly pendingContextDraft: HostContextDraft | null;
   readonly showAllHistory: boolean;
+  readonly historyLaneOverrides: Readonly<Record<string, HistoryLaneMode>>;
   readonly unknownLoadedOnly: boolean;
   readonly activeDrawer: BoardDrawerKind;
   readonly activeCaseTab: BoardCaseTab;
@@ -69,6 +79,8 @@ export interface BoardViewSnapshot {
   readonly activeCaseCount: number | null;
   readonly waitingCaseCount: number | null;
   readonly unresolvedUnknownCount: number | null;
+  readonly totalRunCount: number | null;
+  readonly totalCaseCount: number | null;
   readonly hasConversationContext: boolean | null;
   readonly hasLoadedRunTail: boolean;
   readonly hasLoadedCaseTail: boolean;
@@ -83,127 +95,6 @@ export interface BoardViewSnapshot {
   readonly incompleteCaseDetailIds: readonly string[];
   readonly artifactBuffers: Readonly<Record<string, ArtifactBufferState>>;
   readonly lanes: DerivedBoardLanes;
-}
-
-type LaneInputState = {
-  readonly runs: readonly BoardRunProjection[];
-  readonly cases: readonly BoardCompactCaseProjection[];
-  readonly filters: BoardFilters;
-  readonly selected: BoardSelection;
-  readonly conversationId: string | null;
-  readonly showAllHistory: boolean;
-  readonly unknownLoadedOnly?: boolean;
-};
-
-function itemConversationRank(
-  conversationId: string | null,
-  currentConversationId: string | null,
-): number {
-  if (!currentConversationId || !conversationId) return 1;
-  return conversationId === currentConversationId ? 0 : 1;
-}
-
-function itemPriorityRank(item: BoardLaneItem): number {
-  if (item.kind === 'case' && item.caseItem.state === 'waiting') return 0;
-  if (item.kind === 'run' && isActiveRun(item.run)) return 1;
-  if (item.kind === 'case' && item.caseItem.state === 'running') return 1;
-  return 2;
-}
-
-function itemUpdatedAt(item: BoardLaneItem): string {
-  return item.kind === 'run' ? item.run.updatedAt : item.caseItem.updatedAt;
-}
-
-/**
- * 派生活跃与历史双泳道：
- * - 混合视图：已由 Run 展示的 single Case 自然折叠，选中或 waiting 例外；
- * - 委托视图：展示全部 Case；
- * - 排序：当前会话优先 -> waiting 优先 -> updatedAt 倒序；
- * - 历史泳道默认保留最近 5 条（除非 showAllHistory=true）。
- */
-export function deriveBoardLanes(state: LaneInputState): DerivedBoardLanes {
-  const runCaseIds = new Set(state.runs.map((r) => r.caseId));
-  const selectedCaseId = state.selected?.kind === 'case' ? state.selected.id : null;
-  const unknownOnly = state.unknownLoadedOnly === true;
-
-  const active: BoardLaneItem[] = [];
-  const allHistory: BoardLaneItem[] = [];
-
-  if (state.filters.viewMode === 'mixed' || state.filters.viewMode === 'runs') {
-    for (const run of state.runs) {
-      if (unknownOnly && !(run.status === 'unknown' && !run.releasedAt)) {
-        continue;
-      }
-      const item: BoardLaneItem = Object.freeze({ kind: 'run', id: run.runId, run });
-      if (isActiveRun(run) || (unknownOnly && run.status === 'unknown' && !run.releasedAt)) {
-        active.push(item);
-      } else {
-        allHistory.push(item);
-      }
-    }
-  }
-
-  if (state.filters.viewMode === 'mixed' || state.filters.viewMode === 'cases') {
-    for (const c of state.cases) {
-      const hasUnresolved = resolveUnresolvedRunIds(c).length > 0;
-      if (unknownOnly && !hasUnresolved) {
-        continue;
-      }
-      if (
-        !unknownOnly &&
-        state.filters.viewMode === 'mixed' &&
-        c.template === 'single' &&
-        runCaseIds.has(c.caseId) &&
-        c.state !== 'waiting' &&
-        c.caseId !== selectedCaseId
-      ) {
-        continue;
-      }
-      const item: BoardLaneItem = Object.freeze({ kind: 'case', id: c.caseId, caseItem: c });
-      if (c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved)) {
-        active.push(item);
-      } else {
-        allHistory.push(item);
-      }
-    }
-  }
-
-  const compareItems = (a: BoardLaneItem, b: BoardLaneItem): number => {
-    const convA =
-      a.kind === 'run'
-        ? itemConversationRank(a.run.conversationId, state.conversationId)
-        : itemConversationRank(a.caseItem.conversationId, state.conversationId);
-    const convB =
-      b.kind === 'run'
-        ? itemConversationRank(b.run.conversationId, state.conversationId)
-        : itemConversationRank(b.caseItem.conversationId, state.conversationId);
-    if (convA !== convB) return convA - convB;
-
-    const priA = itemPriorityRank(a);
-    const priB = itemPriorityRank(b);
-    if (priA !== priB) return priA - priB;
-
-    const tsA = parseTimestampMs(itemUpdatedAt(a));
-    const tsB = parseTimestampMs(itemUpdatedAt(b));
-    if (Number.isFinite(tsA) && Number.isFinite(tsB) && tsA !== tsB) {
-      return tsB - tsA;
-    }
-    return itemUpdatedAt(b).localeCompare(itemUpdatedAt(a));
-  };
-
-  active.sort(compareItems);
-  allHistory.sort(compareItems);
-
-  const visibleHistory = state.showAllHistory
-    ? allHistory
-    : allHistory.slice(0, HISTORY_RECENT_WINDOW);
-
-  return Object.freeze({
-    active: Object.freeze(active),
-    history: Object.freeze(visibleHistory),
-    totalHistoryCount: allHistory.length,
-    hiddenHistoryCount: Math.max(0, allHistory.length - visibleHistory.length),
-  });
 }
 
 function freezeCloneValue<T>(value: T): T {
@@ -304,6 +195,8 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
   const selected: BoardSelection = state.selected ? Object.freeze({ ...state.selected }) : null;
   const runs = freezeCloneValue(state.runs);
   const cases = freezeCloneValue(state.cases);
+  const caseDetails = mapToFrozenRecord(state.caseDetails);
+  const historyLaneOverrides = mapToFrozenRecord(state.historyLaneOverrides);
 
   const lanes = deriveBoardLanes({
     runs,
@@ -313,6 +206,8 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     conversationId: state.conversationId,
     showAllHistory: state.showAllHistory,
     unknownLoadedOnly: state.unknownLoadedOnly,
+    historyLaneOverrides,
+    caseDetails,
   });
 
   const projectOptions = deriveProjectOptions(state);
@@ -332,6 +227,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     attachedContext: state.attachedContext ? freezeCloneValue(state.attachedContext) : null,
     pendingContextDraft: state.pendingContextDraft ? freezeCloneValue(state.pendingContextDraft) : null,
     showAllHistory: state.showAllHistory,
+    historyLaneOverrides,
     unknownLoadedOnly: state.unknownLoadedOnly,
     activeDrawer: state.activeDrawer,
     activeCaseTab: state.activeCaseTab,
@@ -354,6 +250,8 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     activeCaseCount: state.activeCaseCount,
     waitingCaseCount: state.waitingCaseCount,
     unresolvedUnknownCount: state.unresolvedUnknownCount,
+    totalRunCount: state.totalRunCount,
+    totalCaseCount: state.totalCaseCount,
     hasConversationContext: state.hasConversationContext,
     hasLoadedRunTail: state.hasLoadedRunTail,
     hasLoadedCaseTail: state.hasLoadedCaseTail,
@@ -363,7 +261,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     workersStatus: state.workersStatus,
     selected,
     runDetails: mapToFrozenRecord(state.runDetails),
-    caseDetails: mapToFrozenRecord(state.caseDetails),
+    caseDetails,
     staleCaseDetailIds: Object.freeze([...state.staleCaseDetailIds]),
     incompleteCaseDetailIds: Object.freeze([...state.incompleteCaseDetailIds]),
     artifactBuffers: mapToFrozenRecord(state.artifactBuffers),

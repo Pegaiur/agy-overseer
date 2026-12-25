@@ -14,6 +14,7 @@ export type BoardViewMode = 'mixed' | 'cases' | 'runs';
 export type BoardDrawerKind = 'none' | 'workers' | 'workspaces';
 export type BoardCaseTab = 'overview' | 'timeline' | 'runs' | 'workspace';
 export type BoardRunTab = 'overview' | 'report' | 'diff' | 'workspace';
+export type HistoryLaneMode = 'collapsed' | 'recent' | 'all';
 
 export interface BoardProjectOption {
   readonly projectId: string;
@@ -51,6 +52,7 @@ export interface BoardState {
   stateVersion: number;
   instanceId: string | null;
   conversationId: string | null;
+  conversationContextEstablished: boolean;
   asOf: string | null;
   filters: BoardFilters;
   committedFilters: BoardFilters;
@@ -71,6 +73,7 @@ export interface BoardState {
   attachedContext: AttachedModelContextCapsule | null;
   pendingContextDraft: HostContextDraft | null;
   showAllHistory: boolean;
+  historyLaneOverrides: Map<string, HistoryLaneMode>;
   unknownLoadedOnly: boolean;
   activeDrawer: BoardDrawerKind;
   activeCaseTab: BoardCaseTab;
@@ -92,6 +95,8 @@ export interface BoardState {
   activeCaseCount: number | null;
   waitingCaseCount: number | null;
   unresolvedUnknownCount: number | null;
+  totalRunCount: number | null;
+  totalCaseCount: number | null;
   hasConversationContext: boolean | null;
   hasLoadedRunTail: boolean;
   hasLoadedCaseTail: boolean;
@@ -124,6 +129,7 @@ export function createInitialBoardState(): BoardState {
     stateVersion: 0,
     instanceId: null,
     conversationId: null,
+    conversationContextEstablished: false,
     asOf: null,
     filters: { ...initialFilters },
     committedFilters: { ...initialFilters },
@@ -144,6 +150,7 @@ export function createInitialBoardState(): BoardState {
     attachedContext: null,
     pendingContextDraft: null,
     showAllHistory: false,
+    historyLaneOverrides: new Map(),
     unknownLoadedOnly: false,
     activeDrawer: 'none',
     activeCaseTab: 'overview',
@@ -165,6 +172,8 @@ export function createInitialBoardState(): BoardState {
     activeCaseCount: null,
     waitingCaseCount: null,
     unresolvedUnknownCount: null,
+    totalRunCount: null,
+    totalCaseCount: null,
     hasConversationContext: null,
     hasLoadedRunTail: false,
     hasLoadedCaseTail: false,

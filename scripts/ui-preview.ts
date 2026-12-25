@@ -161,7 +161,7 @@ function bootstrapPreviewBrowser(
         return Boolean(parent?.blockingBlind?.blocked && typeof r.triggerPostId === 'number' && r.triggerPostId === parent.blockingBlind.solicitPostId);
       };
       const maskBlindRun = <T extends BoardRunProjection>(r: T): T => ({
-        ...r, hidden: true, blindPending: true, visibilityReason: 'blind_review_pending',
+        ...r, caseTitle: null, hidden: true, blindPending: true, visibilityReason: 'blind_review_pending',
         preview: null, reportPreview: null, reportPath: null, diffPath: null, canOpenScene: false,
       });
       const guardListRuns = (runs: readonly BoardRunProjection[], returnedCaseIds: ReadonlySet<string>): BoardRunProjection[] =>
@@ -177,13 +177,15 @@ function bootstrapPreviewBrowser(
       const listOk = (
         nowIso: string, runs: BoardRunProjection[], cases: BoardCompactCaseProjection[],
         nextCursor: string | null, casesNextCursor: string | null, warnings?: readonly string[],
-        includeCatalog = true,
+        includeCatalog = true, totalRunCount?: number, totalCaseCount?: number,
       ): McpToolResultLike =>
         okRes({
           instanceId: cloned.instanceId, conversationId: cloned.conversationId || null, asOf: nowIso,
           runs, cases, nextCursor, casesNextCursor,
           activeRunCount: cloned.activeRunCount, activeCaseCount: cloned.activeCaseCount,
           waitingCaseCount: cloned.waitingCaseCount, unresolvedUnknownCount: cloned.unresolvedUnknownCount,
+          ...(typeof totalRunCount === 'number' ? { totalRunCount } : {}),
+          ...(typeof totalCaseCount === 'number' ? { totalCaseCount } : {}),
           hasConversationContext: cloned.hasConversationContext,
           ...(includeCatalog
             ? {
@@ -241,21 +243,21 @@ function bootstrapPreviewBrowser(
                 errorLatched = { code: 'PREVIEW_REFRESH_FAILED', message: '模拟服务端离线，刷新看板列表失败（点击「重置状态」可恢复空态）' };
                 return errRes(errorLatched.code, errorLatched.message);
               }
-              return errorLatched ? errRes(errorLatched.code, errorLatched.message) : listOk(nowIso, [], [], null, null, cloned.workerWarnings, includeCatalog);
+              return errorLatched ? errRes(errorLatched.code, errorLatched.message) : listOk(nowIso, [], [], null, null, cloned.workerWarnings, includeCatalog, 0, 0);
             }
             const matchedRuns = filterRuns(cloned.runPages.flatMap((p) => p), args);
             const matchedCases = filterCases(cloned.casePages.flatMap((p) => p), args);
             if (typeof args['cursor'] === 'string') {
               const { page, nextCursor } = slicePage(matchedRuns, Number(args['cursor'].replace('runs-page-', '')) - 1, runPageSize, 'runs-page-');
-              return listOk(nowIso, guardListRuns(page, new Set()), [], nextCursor, null, undefined, includeCatalog);
+              return listOk(nowIso, guardListRuns(page, new Set()), [], nextCursor, null, undefined, includeCatalog, matchedRuns.length, matchedCases.length);
             }
             if (typeof args['casesCursor'] === 'string') {
               const { page, nextCursor } = slicePage(matchedCases, Number(args['casesCursor'].replace('cases-page-', '')) - 1, casePageSize, 'cases-page-');
-              return listOk(nowIso, [], page, null, nextCursor, undefined, includeCatalog);
+              return listOk(nowIso, [], page, null, nextCursor, undefined, includeCatalog, matchedRuns.length, matchedCases.length);
             }
             const rFirst = slicePage(matchedRuns, 0, runPageSize, 'runs-page-');
             const cFirst = slicePage(matchedCases, 0, casePageSize, 'cases-page-');
-            return listOk(nowIso, guardListRuns(rFirst.page, new Set(cFirst.page.map((c) => c.caseId))), cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings, includeCatalog);
+            return listOk(nowIso, guardListRuns(rFirst.page, new Set(cFirst.page.map((c) => c.caseId))), cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings, includeCatalog, matchedRuns.length, matchedCases.length);
           }
 
           if (name === 'overseer_board_detail') {

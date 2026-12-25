@@ -17,6 +17,7 @@ import {
   DEFAULT_BOARD_LIST_LIMIT,
   buildBoardListParams,
   compareCaseAuthority,
+  getBoardViewSnapshot,
   mergeBoardSnapshot,
   pruneSelectionAfterFilter,
   shouldRefreshSelectedDetail,
@@ -45,6 +46,8 @@ export interface BoardActionHandlers {
   openScene(target: { readonly runId: string } | { readonly caseId: string }): Promise<void>;
   openFileView(runId: string, kind: 'report' | 'diff'): Promise<void>;
   toggleShowAllHistory(): void;
+  toggleHistoryLane(domKey: string): void;
+  setHistoryLaneMode(domKey: string, mode: 'all' | 'recent'): void;
   toggleUnknownLoadedOnly(force?: boolean): void;
   setActiveDrawer(drawer: BoardDrawerKind): void;
   setCaseTab(tab: BoardCaseTab): void;
@@ -632,6 +635,27 @@ export function createBoardActionHandlers(
   function toggleShowAllHistory(): void {
     if (isDisposed()) return;
     state.showAllHistory = !state.showAllHistory;
+    state.historyLaneOverrides.clear();
+    commitState();
+  }
+
+  function toggleHistoryLane(domKey: string): void {
+    if (isDisposed() || typeof domKey !== 'string' || domKey.length === 0) return;
+    const lane = getBoardViewSnapshot(state).lanes.historyLanes.find((l) => l.domKey === domKey);
+    const currentMode = lane?.mode ?? state.historyLaneOverrides.get(domKey) ?? 'collapsed';
+    const nextMode =
+      currentMode === 'collapsed' ? (state.showAllHistory ? 'all' : 'recent') : 'collapsed';
+    state.historyLaneOverrides.set(domKey, nextMode);
+    commitState();
+  }
+
+  function setHistoryLaneMode(domKey: string, mode: 'all' | 'recent'): void {
+    if (isDisposed() || typeof domKey !== 'string' || domKey.length === 0) return;
+    if (state.historyLaneOverrides.get(domKey) === mode) {
+      const lane = getBoardViewSnapshot(state).lanes.historyLanes.find((l) => l.domKey === domKey);
+      if (lane?.mode === mode) return;
+    }
+    state.historyLaneOverrides.set(domKey, mode);
     commitState();
   }
 
@@ -715,6 +739,8 @@ export function createBoardActionHandlers(
     openScene,
     openFileView,
     toggleShowAllHistory,
+    toggleHistoryLane,
+    setHistoryLaneMode,
     toggleUnknownLoadedOnly,
     setActiveDrawer,
     setCaseTab,

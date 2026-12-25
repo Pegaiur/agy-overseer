@@ -363,6 +363,12 @@ function applyBoardSummaryFields(
   if (isFullReplace || payload.unresolvedUnknownCount !== undefined) {
     state.unresolvedUnknownCount = readOptionalCount(payload.unresolvedUnknownCount);
   }
+  if (isFullReplace || payload.totalRunCount !== undefined) {
+    state.totalRunCount = readOptionalCount(payload.totalRunCount);
+  }
+  if (isFullReplace || payload.totalCaseCount !== undefined) {
+    state.totalCaseCount = readOptionalCount(payload.totalCaseCount);
+  }
   if (typeof payload.hasConversationContext === 'boolean') {
     state.hasConversationContext = payload.hasConversationContext;
   } else if (isFullReplace) {
@@ -386,6 +392,14 @@ export function mergeBoardSnapshot(
     return { applied: false, contextChanged: false };
   }
 
+  const hasExplicitConversationField =
+    Object.prototype.hasOwnProperty.call(payload, 'conversationId') &&
+    payload.conversationId !== undefined;
+  const incomingConversationId =
+    typeof payload.conversationId === 'string' && payload.conversationId.trim().length > 0
+      ? payload.conversationId.trim()
+      : null;
+
   let contextChanged = false;
   if (
     typeof payload.instanceId === 'string' &&
@@ -395,17 +409,30 @@ export function mergeBoardSnapshot(
   ) {
     contextChanged = true;
   }
+  const hasEstablishedConversation =
+    state.conversationContextEstablished || state.conversationId !== null;
   if (
-    typeof payload.conversationId === 'string' &&
-    payload.conversationId.length > 0 &&
-    state.conversationId !== null &&
-    state.conversationId !== payload.conversationId
+    hasExplicitConversationField &&
+    hasEstablishedConversation &&
+    state.conversationId !== incomingConversationId
   ) {
     contextChanged = true;
   }
 
-  // 分页尾页请求（more_runs / more_cases）严禁切回旧实例或旧会话：检测到上下文不匹配直接丢弃！
-  if (contextChanged && (mode === 'more_runs' || mode === 'more_cases')) {
+  const isPaginationTail = mode === 'more_runs' || mode === 'more_cases';
+  const lostConversationContext =
+    payload.hasConversationContext === false ||
+    (hasExplicitConversationField &&
+      incomingConversationId === null &&
+      payload.hasConversationContext !== true);
+  const scopeDowngraded =
+    !isPaginationTail && state.filters.scope === 'conversation' && lostConversationContext;
+
+  // 分页尾页请求（more_runs / more_cases）严禁切回旧实例/旧会话，也不得将丢失会话上下文降级为 all 的尾页混入 conversation 列表
+  if (
+    isPaginationTail &&
+    (contextChanged || (state.filters.scope === 'conversation' && lostConversationContext))
+  ) {
     return { applied: false, contextChanged: false };
   }
 
@@ -414,6 +441,8 @@ export function mergeBoardSnapshot(
     state.runPageEpoch += 1;
     state.casePageEpoch += 1;
     state.boardListLimit = DEFAULT_BOARD_LIST_LIMIT;
+    state.conversationId = null;
+    state.conversationContextEstablished = false;
     state.runs = [];
     state.cases = [];
     state.nextCursor = null;
@@ -422,9 +451,12 @@ export function mergeBoardSnapshot(
     state.activeCaseCount = null;
     state.waitingCaseCount = null;
     state.unresolvedUnknownCount = null;
+    state.totalRunCount = null;
+    state.totalCaseCount = null;
     state.hasConversationContext = null;
     state.hasLoadedRunTail = false;
     state.hasLoadedCaseTail = false;
+    state.historyLaneOverrides.clear();
     state.runDetails.clear();
     state.caseDetails.clear();
     state.staleCaseDetailIds.clear();
@@ -441,14 +473,31 @@ export function mergeBoardSnapshot(
     state.pendingContextDraft = null;
   }
 
+  // 会话上下文丢失时服务端会降级返回全部会话（effectiveScope='all'），前端同步将 scope 回落到 'all' 并失效旧 conversation 尾页游标，避免错标「当前对话」
+  if (scopeDowngraded) {
+    state.filters = { ...state.filters, scope: 'all' };
+    state.committedFilters = { ...state.committedFilters, scope: 'all' };
+    if (!contextChanged) {
+      state.filterGeneration += 1;
+      state.runPageEpoch += 1;
+      state.casePageEpoch += 1;
+      state.runs = [];
+      state.cases = [];
+      state.nextCursor = null;
+      state.casesNextCursor = null;
+      state.hasLoadedRunTail = false;
+      state.hasLoadedCaseTail = false;
+    }
+  }
+
   if (typeof payload.instanceId === 'string' && payload.instanceId.length > 0) {
     state.instanceId = payload.instanceId;
   }
-  if (typeof payload.conversationId === 'string' && payload.conversationId.length > 0) {
-    state.conversationId = payload.conversationId;
+  if (hasExplicitConversationField && !isPaginationTail) {
+    state.conversationId = incomingConversationId;
+    state.conversationContextEstablished = true;
   }
   // 分页尾页请求（more_runs / more_cases）仅用于追加对应泳道尾页与游标，严禁覆盖更新轮询已写入的全局 KPI、告警、目录与 asOf
-  const isPaginationTail = mode === 'more_runs' || mode === 'more_cases';
   if (!isPaginationTail) {
     if (typeof payload.asOf === 'string') {
       state.asOf = payload.asOf;

@@ -73,7 +73,7 @@ function makeRun(
     sessionKey: `sess-${overrides.runId}`, memoryKey: null, turnId: `turn-${overrides.runId}`,
     reason: null, sendState: 'bound', activityText: null, result: null,
     createdAt, startedAt: createdAt, updatedAt: overrides.updatedAt ?? isoAt(nowMs, -15),
-    endedAt: null, releasedAt: null, projectId: 'proj-demo', conversationId: 'conv-demo-01',
+    endedAt: null, releasedAt: null, projectId: 'proj-demo', conversationId: 'a01680b6-demo-01',
     isolation: 'worktree', canStop: false, hasScene: true, canOpenScene: true,
     preview: null, reportPreview: null, reportTruncated: false, hasReport: false, hasDiff: false,
     reportBytes: 0, diffBytes: 0, reportPath: null, diffPath: null, beforeCount: 0, afterCount: 0,
@@ -98,7 +98,7 @@ function makeCase(
     blockingBlind: { blocked: false, state: null, solicitPostId: null },
     unresolvedRunIds: [], exit: null,
     activeRunCount: overrides.state === 'running' ? 1 : 0,
-    conversationId: 'conv-demo-01', createdAt: isoAt(nowMs, -900), updatedAt,
+    conversationId: 'a01680b6-demo-01', createdAt: isoAt(nowMs, -900), updatedAt,
     closedAt: overrides.state === 'closed' ? updatedAt : null,
     ...overrides,
   };
@@ -193,32 +193,38 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   const s1WsAudio = makeWs('ws-s1-audio', '/demo-workspace/audio-lab', audioRepo, 'case-audio-01', null, 'direct', nowMs);
 
   const s1RunImpl1 = makeRun(nowMs, {
-    runId: 'run-dual-s1-impl', caseId: 'case-dual-01', segment: 1, triggerPostId: 101,
+    runId: 'run-dual-s1-impl', caseId: 'case-dual-01', caseTemplate: 'review_loop', caseTitle: 'React 19 双形态看板 MVP 与双游标联调', segment: 1, triggerPostId: 101,
     memberId: 'author', adapter: 'agy-acp', purpose: 'implement', access: 'write', status: 'completed',
     startedAt: isoAt(nowMs, -300), endedAt: isoAt(nowMs, -240), updatedAt: isoAt(nowMs, -240),
     preview: 'Segment 1 初稿实现完成，提交评审',
   });
   const s1RunRev1 = makeRun(nowMs, {
-    runId: 'run-dual-s1-rev', caseId: 'case-dual-01', segment: 1, triggerPostId: 1025,
+    runId: 'run-dual-s1-rev', caseId: 'case-dual-01', caseTemplate: 'review_loop', caseTitle: 'React 19 双形态看板 MVP 与双游标联调', segment: 1, triggerPostId: 1025,
     memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed',
     ephemeral: true, canOpenScene: false,
     startedAt: isoAt(nowMs, -230), endedAt: isoAt(nowMs, -180), updatedAt: isoAt(nowMs, -180),
     preview: 'Segment 1 独立复核：发现尾页告警未清除，建议返工',
   });
   const s1Run1 = makeRun(nowMs, {
-    runId: 'run-dual-active-1', caseId: 'case-dual-01', segment: 2, triggerPostId: 104, memberId: 'author', adapter: 'agy-acp', status: 'running',
+    runId: 'run-dual-active-1', caseId: 'case-dual-01', caseTemplate: 'review_loop', caseTitle: 'React 19 双形态看板 MVP 与双游标联调', segment: 2, triggerPostId: 104, memberId: 'author', adapter: 'agy-acp', status: 'running',
     canStop: true, activityText: '正在装配双泳道列表与独立游标分页校验…',
     startedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -3),
     changedCount: 4, addedCount: 2, deletedCount: 1, beforeCount: 1, afterCount: 2, worktreeState: 'available',
     worktreeRetentionItem: { group: 'active', state: 'available', path: s1WsWt.checkoutRoot, verifiedWorktreePath: s1WsWt.checkoutRoot },
   });
   const s1Run2 = makeRun(nowMs, {
-    runId: 'run-dual-active-2', caseId: 'case-dual-01', segment: 2, triggerPostId: 106, memberId: 'reviewer', adapter: 'codex-gpt',
+    runId: 'run-dual-active-2', caseId: 'case-dual-01', caseTemplate: 'review_loop', caseTitle: 'React 19 双形态看板 MVP 与双游标联调', segment: 2, triggerPostId: 106, memberId: 'reviewer', adapter: 'codex-gpt',
     purpose: 'review', access: 'read', status: 'starting', ephemeral: true, canStop: true, canOpenScene: false,
     activityText: '正在准备只读评审上下文…', startedAt: isoAt(nowMs, -22), updatedAt: isoAt(nowMs, -2),
   });
+  const s1RunOtherAct = makeRun(nowMs, {
+    runId: 'run-other-conv-active', caseId: 'case-other-conv-act', caseTemplate: 'consult', caseTitle: '另一根会话实时诊断与状态聚合', segment: 1,
+    memberId: 'analyst', adapter: 'agy-acp', purpose: 'consult', access: 'read', status: 'running',
+    conversationId: 'b42e91f0-demo-02', canStop: true, activityText: '正在交叉核验另一根会话工作树状态…',
+    startedAt: isoAt(nowMs, -48), updatedAt: isoAt(nowMs, -8),
+  });
   const s1Hist1 = makeRun(nowMs, {
-    runId: 'run-dual-hist-1', caseId: 'case-audio-01', projectId: 'proj-audio', memberId: 'analyst', adapter: 'hermes-acp',
+    runId: 'run-dual-hist-1', caseId: 'case-audio-01', caseTemplate: 'consult', caseTitle: '音频谱面管线性能会诊（跨项目示例）', projectId: 'proj-audio', memberId: 'analyst', adapter: 'hermes-acp',
     purpose: 'consult', access: 'read', status: 'completed',
     startedAt: isoAt(nowMs, -1800), endedAt: isoAt(nowMs, -1520), updatedAt: isoAt(nowMs, -1520),
     hasReport: true, reportBytes: 1280, reportPath: '/demo-workspace/audio-lab/runs/run-dual-hist-1/report.md',
@@ -230,29 +236,44 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       endTurnReceived: true,
     },
   });
-  const s1Hist2 = makeRun(nowMs, { runId: 'run-dual-hist-2', caseId: 'case-dual-hist-2', memberId: 'author', adapter: 'agy-acp', status: 'completed', conversationId: 'conv-demo-02', startedAt: isoAt(nowMs, -3600), endedAt: isoAt(nowMs, -3320), updatedAt: isoAt(nowMs, -3320), preview: '第二页历史 Run 归档' });
-  const s1Hist3 = makeRun(nowMs, { runId: 'run-dual-hist-3', caseId: 'case-dual-hist-3', memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'cancelled', ephemeral: true, canOpenScene: false, conversationId: 'conv-demo-02', startedAt: isoAt(nowMs, -5400), endedAt: isoAt(nowMs, -5100), updatedAt: isoAt(nowMs, -5100), preview: '历史评审运行已取消' });
+  const s1HistOther = makeRun(nowMs, {
+    runId: 'run-dual-hist-2', caseId: 'case-dual-hist-2', caseTemplate: 'salon', caseTitle: '双游标合并策略讨论', memberId: 'author', adapter: 'agy-acp', status: 'completed',
+    conversationId: 'b42e91f0-demo-02', startedAt: isoAt(nowMs, -3600), endedAt: isoAt(nowMs, -3320), updatedAt: isoAt(nowMs, -3320), preview: '另一会话历史沙龙归档',
+  });
+  const s1HistEarlier = makeRun(nowMs, {
+    runId: 'run-dual-hist-earlier', caseId: 'case-dual-earlier', caseTemplate: 'single', caseTitle: '更早历史会话：发布校验归档', memberId: 'author', adapter: 'agy-acp', status: 'completed',
+    conversationId: 'c78d14a2-demo-03', startedAt: isoAt(nowMs, -4600), endedAt: isoAt(nowMs, -4300), updatedAt: isoAt(nowMs, -4300), preview: '更早历史会话默认折叠，点击泳道头可展开',
+  });
+  const s1HistUnknown = makeRun(nowMs, {
+    runId: 'run-dual-hist-unknown', caseId: 'case-dual-unknown', caseTemplate: 'single', caseTitle: '缺少会话标识的历史孤儿记录', memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed',
+    ephemeral: true, canOpenScene: false, conversationId: null, startedAt: isoAt(nowMs, -6400), endedAt: isoAt(nowMs, -6100), updatedAt: isoAt(nowMs, -6100), preview: '无 conversationId 记录归入底部「其他记录」泳道',
+  });
+  const s1Hist2 = makeRun(nowMs, { runId: 'run-dual-hist-p2a', caseId: 'case-dual-hist-3', caseTemplate: 'review_loop', caseTitle: '静态包 11 文件白名单核对（第 2 页）', memberId: 'author', adapter: 'agy-acp', status: 'completed', conversationId: 'b42e91f0-demo-02', startedAt: isoAt(nowMs, -5200), endedAt: isoAt(nowMs, -4900), updatedAt: isoAt(nowMs, -4900), preview: '第二页历史 Run 归档' });
+  const s1Hist3 = makeRun(nowMs, { runId: 'run-dual-hist-3', caseId: 'case-dual-hist-4', caseTemplate: 'consult', caseTitle: '旧会话中断归档（第 2 页）', memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'cancelled', ephemeral: true, canOpenScene: false, conversationId: 'b42e91f0-demo-02', startedAt: isoAt(nowMs, -5400), endedAt: isoAt(nowMs, -5100), updatedAt: isoAt(nowMs, -5100), preview: '历史评审运行已取消' });
 
   const s1CaseAct = makeCase(nowMs, { caseId: 'case-dual-01', template: 'review_loop', title: 'React 19 双形态看板 MVP 与双游标联调', state: 'running', revision: 3, segment: 2, activeRunCount: 2, updatedAt: isoAt(nowMs, -5) });
+  const s1CaseOtherAct = makeCase(nowMs, { caseId: 'case-other-conv-act', template: 'consult', title: '另一根会话实时诊断与状态聚合', state: 'running', revision: 2, segment: 1, activeRunCount: 1, conversationId: 'b42e91f0-demo-02', updatedAt: isoAt(nowMs, -10) });
   const s1CaseAudio = makeCase(nowMs, { caseId: 'case-audio-01', projectId: 'proj-audio', projectRoot: '/demo-workspace/audio-lab', template: 'consult', title: '音频谱面管线性能会诊（跨项目示例）', state: 'waiting', revision: 4, exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume', 'close'] }, updatedAt: isoAt(nowMs, -120) });
-  const s1CaseH2 = makeCase(nowMs, { caseId: 'case-dual-hist-2', template: 'salon', title: '双游标合并策略讨论', state: 'closed', revision: 5, segment: 2, exit: { class: 'converged', reason: 'salon_converged', suggestedActions: [] }, updatedAt: isoAt(nowMs, -3200) });
+  const s1CaseH2 = makeCase(nowMs, { caseId: 'case-dual-hist-2', template: 'salon', title: '双游标合并策略讨论', state: 'closed', revision: 5, segment: 2, conversationId: 'b42e91f0-demo-02', exit: { class: 'converged', reason: 'salon_converged', suggestedActions: [] }, updatedAt: isoAt(nowMs, -3200) });
+  const s1CaseEarlier = makeCase(nowMs, { caseId: 'case-dual-earlier', template: 'single', title: '更早历史会话：发布校验归档', state: 'closed', revision: 2, segment: 1, conversationId: 'c78d14a2-demo-03', exit: { class: 'converged', reason: 'single_completed', suggestedActions: [] }, updatedAt: isoAt(nowMs, -4300) });
+  const s1CaseUnknown = makeCase(nowMs, { caseId: 'case-dual-unknown', template: 'single', title: '缺少会话标识的历史孤儿记录', state: 'closed', revision: 1, segment: 1, conversationId: null, exit: { class: 'converged', reason: 'single_completed', suggestedActions: [] }, updatedAt: isoAt(nowMs, -6100) });
   const s1SalonRunArch = makeRun(nowMs, {
-    runId: 'run-salon-arch-2', caseId: s1CaseH2.caseId, segment: 2, memberId: 'architect', adapter: 'agy-acp',
-    purpose: 'consult', access: 'read', status: 'completed',
+    runId: 'run-salon-arch-2', caseId: s1CaseH2.caseId, caseTemplate: 'salon', caseTitle: s1CaseH2.title, segment: 2, memberId: 'architect', adapter: 'agy-acp',
+    purpose: 'consult', access: 'read', status: 'completed', conversationId: 'b42e91f0-demo-02',
     startedAt: isoAt(nowMs, -3500), endedAt: isoAt(nowMs, -3380), updatedAt: isoAt(nowMs, -3380),
   });
   const s1SalonRunRev = makeRun(nowMs, {
-    runId: 'run-salon-rev-2', caseId: s1CaseH2.caseId, segment: 2, memberId: 'reviewer', adapter: 'codex-gpt',
-    purpose: 'consult', access: 'read', status: 'completed', ephemeral: true, canOpenScene: false,
+    runId: 'run-salon-rev-2', caseId: s1CaseH2.caseId, caseTemplate: 'salon', caseTitle: s1CaseH2.title, segment: 2, memberId: 'reviewer', adapter: 'codex-gpt',
+    purpose: 'consult', access: 'read', status: 'completed', ephemeral: true, canOpenScene: false, conversationId: 'b42e91f0-demo-02',
     startedAt: isoAt(nowMs, -3460), endedAt: isoAt(nowMs, -3340), updatedAt: isoAt(nowMs, -3340),
   });
   const s1SalonRunOps = makeRun(nowMs, {
-    runId: 'run-salon-ops-2', caseId: s1CaseH2.caseId, segment: 2, memberId: 'ops', adapter: 'hermes-acp',
-    purpose: 'consult', access: 'read', status: 'completed',
+    runId: 'run-salon-ops-2', caseId: s1CaseH2.caseId, caseTemplate: 'salon', caseTitle: s1CaseH2.title, segment: 2, memberId: 'ops', adapter: 'hermes-acp',
+    purpose: 'consult', access: 'read', status: 'completed', conversationId: 'b42e91f0-demo-02',
     startedAt: isoAt(nowMs, -3420), endedAt: isoAt(nowMs, -3300), updatedAt: isoAt(nowMs, -3300),
   });
-  const s1CaseH3 = makeCase(nowMs, { caseId: 'case-dual-hist-3', template: 'review_loop', title: '静态包 11 文件白名单核对（第 2 页）', state: 'closed', revision: 6, conversationId: 'conv-demo-02', exit: { class: 'converged', reason: 'review_approved', suggestedActions: [] }, updatedAt: isoAt(nowMs, -5000) });
-  const s1CaseH4 = makeCase(nowMs, { caseId: 'case-dual-hist-4', template: 'consult', title: '旧会话中断归档（第 2 页）', state: 'closed', revision: 2, conversationId: 'conv-demo-02', exit: { class: 'interrupted', reason: 'user_cancelled', suggestedActions: [] }, updatedAt: isoAt(nowMs, -7200) });
+  const s1CaseH3 = makeCase(nowMs, { caseId: 'case-dual-hist-3', template: 'review_loop', title: '静态包 11 文件白名单核对（第 2 页）', state: 'closed', revision: 6, conversationId: 'b42e91f0-demo-02', exit: { class: 'converged', reason: 'review_approved', suggestedActions: [] }, updatedAt: isoAt(nowMs, -5000) });
+  const s1CaseH4 = makeCase(nowMs, { caseId: 'case-dual-hist-4', template: 'consult', title: '旧会话中断归档（第 2 页）', state: 'closed', revision: 2, conversationId: 'b42e91f0-demo-02', exit: { class: 'interrupted', reason: 'user_cancelled', suggestedActions: [] }, updatedAt: isoAt(nowMs, -7200) });
 
   // 2. 盲审屏蔽待决策（awaiting_human）
   const s2Ws = makeWs('ws-s2', '/demo-workspace/worktrees/case-blind-01', demoRepo, 'case-blind-01', null, 'worktree', nowMs);
@@ -263,9 +284,9 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     exit: { class: 'needs_ruling', reason: 'awaiting_human', segment: 2, revision: 4, activeRunCount: 0, suggestedActions: ['resume:publish', 'resume:rework', 'close'] },
     updatedAt: isoAt(nowMs, -40),
   });
-  const s2RunPub = makeRun(nowMs, { runId: 'run-blind-author-1', caseId: s2Case.caseId, segment: 1, triggerPostId: 201, memberId: 'author', adapter: 'agy-acp', status: 'completed', startedAt: isoAt(nowMs, -600), endedAt: isoAt(nowMs, -320), updatedAt: isoAt(nowMs, -320), preview: '已完成初稿实现并交付独立盲审' });
-  const s2RunBlindA = makeRun(nowMs, { runId: 'run-blind-review-a', caseId: s2Case.caseId, segment: 2, triggerPostId: 202, memberId: 'reviewer-a', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', hidden: true, blindPending: true, visibilityReason: 'blind_review_pending', hasReport: true, reportBytes: 4096, reportPath: '/demo-workspace/secret/blind-a.md', preview: '[敏感盲审正文：不应在齐卷公开前暴露]', startedAt: isoAt(nowMs, -260), endedAt: isoAt(nowMs, -120), updatedAt: isoAt(nowMs, -120) });
-  const s2RunBlindB = makeRun(nowMs, { runId: 'run-blind-review-b', caseId: s2Case.caseId, segment: 2, triggerPostId: 202, memberId: 'reviewer-b', adapter: 'hermes-acp', purpose: 'review', access: 'read', status: 'completed', hasReport: true, reportBytes: 3200, reportPath: '/demo-workspace/secret/blind-b.md', preview: '[靠 triggerPostId=202 关联屏蔽的盲审正文]', startedAt: isoAt(nowMs, -250), endedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -95) });
+  const s2RunPub = makeRun(nowMs, { runId: 'run-blind-author-1', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: s2Case.title, segment: 1, triggerPostId: 201, memberId: 'author', adapter: 'agy-acp', status: 'completed', startedAt: isoAt(nowMs, -600), endedAt: isoAt(nowMs, -320), updatedAt: isoAt(nowMs, -320), preview: '已完成初稿实现并交付独立盲审' });
+  const s2RunBlindA = makeRun(nowMs, { runId: 'run-blind-review-a', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: null, segment: 2, triggerPostId: 202, memberId: 'reviewer-a', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', hidden: true, blindPending: true, visibilityReason: 'blind_review_pending', hasReport: true, reportBytes: 4096, reportPath: '/demo-workspace/secret/blind-a.md', preview: '[敏感盲审正文：不应在齐卷公开前暴露]', startedAt: isoAt(nowMs, -260), endedAt: isoAt(nowMs, -120), updatedAt: isoAt(nowMs, -120) });
+  const s2RunBlindB = makeRun(nowMs, { runId: 'run-blind-review-b', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: null, segment: 2, triggerPostId: 202, memberId: 'reviewer-b', adapter: 'hermes-acp', purpose: 'review', access: 'read', status: 'completed', hasReport: true, reportBytes: 3200, reportPath: '/demo-workspace/secret/blind-b.md', preview: '[靠 triggerPostId=202 关联屏蔽的盲审正文]', startedAt: isoAt(nowMs, -250), endedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -95) });
   const s2Posts: readonly BoardPostProjection[] = [
     makePost(nowMs, { id: 201, caseId: s2Case.caseId, segment: 1, kind: 'brief', toMembers: ['author'], createdAt: isoAt(nowMs, -610), payload: { text: '先提交实现方案，再由 `reviewer-a` 与 `reviewer-b` 开展独立盲审。' } }),
     makePost(nowMs, { id: 2011, caseId: s2Case.caseId, segment: 1, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -580), payload: { action: 'dispatch', text: '系统控制记录：Segment #1 派发 author 开始初稿实现。' } }),
@@ -288,7 +309,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   });
   const s3Ws = makeWs('ws-unknown-01', '/demo-workspace/worktrees/case-unknown-01', audioRepo, s3Case.caseId, 'run-unknown-01', 'worktree', nowMs);
   const s3RunUnknown = makeRun(nowMs, {
-    runId: 'run-unknown-01', caseId: s3Case.caseId, projectId: 'proj-audio', segment: 2, memberId: 'author', adapter: 'agy-acp',
+    runId: 'run-unknown-01', caseId: s3Case.caseId, caseTemplate: 'review_loop', caseTitle: s3Case.title, projectId: 'proj-audio', segment: 2, memberId: 'author', adapter: 'agy-acp',
     status: 'unknown', reason: 'stop_window_expired', canStop: false, releasedAt: null,
     startedAt: isoAt(nowMs, -420), endedAt: isoAt(nowMs, -80), updatedAt: isoAt(nowMs, -75),
     preview: '8s 停稳窗口内未观测到彻底退出，保留写锁占位等待人工 release',
@@ -306,7 +327,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   const diffBytes = Buffer.byteLength(largeDiff, 'utf8');
   const s4Ws = makeWs('ws-artifact-01', '/demo-workspace/worktrees/case-artifact-01', demoRepo, 'case-artifact-01', null, 'worktree', nowMs);
   const s4Run = makeRun(nowMs, {
-    runId: 'run-artifact-01', caseId: 'case-artifact-01', memberId: 'author', adapter: 'agy-acp', status: 'completed',
+    runId: 'run-artifact-01', caseId: 'case-artifact-01', caseTemplate: 'single', caseTitle: '32 KiB+ GFM 报告与多文件着色 Diff 审阅演练', memberId: 'author', adapter: 'agy-acp', status: 'completed',
     startedAt: isoAt(nowMs, -520), endedAt: isoAt(nowMs, -60), updatedAt: isoAt(nowMs, -60),
     hasReport: true, hasDiff: true, reportTruncated: true, reportBytes, diffBytes,
     reportPath: '/demo-workspace/runs/run-artifact-01/report.md',
@@ -364,19 +385,29 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
 
   return [
     {
-      id: 'dual-lane-paging', label: '1. 活跃双泳道与多项目分页',
-      hint: '验证顶部 KPI 脉冲、Workers/Workspaces 抽屉、projectId 与 Workspaces projectPath 联动过滤及双游标分页。',
-      instanceId: 'preview-inst-dual', conversationId: 'conv-demo-01', hasConversationContext: true,
-      activeRunCount: 2, activeCaseCount: 1, waitingCaseCount: 1, unresolvedUnknownCount: 0,
+      id: 'dual-lane-paging', label: '1. 活跃置顶、根会话泳道与分页剩余数',
+      hint: '验证本会话活跃高亮置顶、多根会话历史折叠（含更早会话与「其他记录」）、Run 卡模板/轮段/归属跳转及分页剩余条数。',
+      instanceId: 'preview-inst-dual', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
+      activeRunCount: 3, activeCaseCount: 2, waitingCaseCount: 1, unresolvedUnknownCount: 0,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s1WsMain, s1WsWt, s1WsAudio],
-      runPages: [[s1Run1, s1Run2, s1Hist1], [s1Hist2, s1Hist3]],
-      casePages: [[s1CaseAct, s1CaseAudio, s1CaseH2], [s1CaseH3, s1CaseH4]],
+      runPages: [
+        [s1Run1, s1Run2, s1RunOtherAct, s1Hist1, s1HistOther, s1HistEarlier, s1HistUnknown],
+        [s1Hist2, s1Hist3],
+      ],
+      casePages: [
+        [s1CaseAct, s1CaseOtherAct, s1CaseAudio, s1CaseH2, s1CaseEarlier, s1CaseUnknown],
+        [s1CaseH3, s1CaseH4],
+      ],
       runDetails: {
         [s1RunImpl1.runId]: makeRunDetail(s1RunImpl1, 'running', s1WsWt),
         [s1RunRev1.runId]: makeRunDetail(s1RunRev1, 'running', s1WsWt),
         [s1Run1.runId]: makeRunDetail(s1Run1, 'running', s1WsWt),
         [s1Run2.runId]: makeRunDetail(s1Run2, 'running', s1WsWt),
+        [s1RunOtherAct.runId]: makeRunDetail(s1RunOtherAct, 'running', s1WsMain),
         [s1Hist1.runId]: makeRunDetail(s1Hist1, 'waiting', s1WsAudio, '/demo-workspace/audio-lab'),
+        [s1HistOther.runId]: makeRunDetail(s1HistOther, 'closed'),
+        [s1HistEarlier.runId]: makeRunDetail(s1HistEarlier, 'closed'),
+        [s1HistUnknown.runId]: makeRunDetail(s1HistUnknown, 'closed'),
         [s1Hist2.runId]: makeRunDetail(s1Hist2, 'closed'),
         [s1Hist3.runId]: makeRunDetail(s1Hist3, 'closed'),
         [s1SalonRunArch.runId]: makeRunDetail(s1SalonRunArch, 'closed', s1WsMain),
@@ -435,7 +466,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     {
       id: 'blind-review', label: '2. 盲审屏蔽待决策',
       hint: '点开 Case 详情切换时间线与运行 Tab：#203/#204 与盲审 Run 全出口严格遮罩（含 fileView/report/diff 禁止），可见 #205 ask_human 正常展示。',
-      instanceId: 'preview-inst-blind', conversationId: 'conv-demo-01', hasConversationContext: true,
+      instanceId: 'preview-inst-blind', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
       activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 1, unresolvedUnknownCount: 0,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s2Ws],
       runPages: [[s2RunBlindA, s2RunBlindB, s2RunPub]], casePages: [[s2Case]],
@@ -457,7 +488,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     {
       id: 'unknown-stale', label: '3. unknown 占位与 STALE_CONTROL',
       hint: '点击顶部红色「⚠ 未停稳 1（已加载范围）」体验已加载范围定位；在 Case 详情核查 .ov-case-occupancy 红框与首次 STALE_CONTROL 冲突保护。',
-      instanceId: 'preview-inst-unknown', conversationId: 'conv-demo-01', hasConversationContext: true,
+      instanceId: 'preview-inst-unknown', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
       activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 1, unresolvedUnknownCount: 1,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s3Ws],
       runPages: [[s3RunUnknown]], casePages: [[s3Case]],
@@ -478,7 +509,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     {
       id: 'large-artifact', label: '4. GFM 报告与多文件着色 Diff',
       hint: '点开 run-artifact-01，切换「报告」「变更 Diff」Tab 体验 GFM 表格、代码块复制、多文件着色 Diff、未追踪 addedFiles/outOfScope 披露与 toggle-aux-pane(fileView) 模拟。',
-      instanceId: 'preview-inst-artifact', conversationId: 'conv-demo-01', hasConversationContext: true,
+      instanceId: 'preview-inst-artifact', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
       activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 0, unresolvedUnknownCount: 0,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s4Ws],
       runPages: [[s4Run]], casePages: [[s4Case]],

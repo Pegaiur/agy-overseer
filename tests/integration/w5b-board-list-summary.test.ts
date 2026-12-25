@@ -106,23 +106,44 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
     insRun.run('run-live-2', 'case-live-tmp', 'ws-a', 'codex-gpt', '{"ephemeral":false}', JSON.stringify({ ephemeral: false, threadId: 'thr_keep_unk_1' }), 'running', null, '2026-01-01T00:07:02.000Z', null, null);
     insRun.run('run-live-3', 'case-live-tmp', 'ws-b', 'hermes-acp', '{}', '{}', 'stopping', null, '2026-01-01T00:07:03.000Z', null, null);
 
-    // limit=1 且 status='completed'：分页与状态筛选均不得影响 4 项全局计数
+    // limit=1 且 status='completed'：分页与状态筛选均不得影响 4 项全局计数，且 totalRunCount/totalCaseCount 严格对齐同筛选口径
     const preAll = seed.listBoard({ limit: 1, status: 'completed', runsDir: layout.runsDir });
     assert.equal(preAll.runs.length, 1);
     assert.equal(preAll.runs[0]!.runId, 'run-done-a');
+    assert.equal(preAll.totalRunCount, 1, 'status=completed 仅匹配 1 条已完成 Run');
+    assert.equal(preAll.totalCaseCount, 4, 'Case 侧不受 Run 专属 status=completed 过滤，应计全部 4 条 Case');
     assert.equal(preAll.activeRunCount, 3, 'starting+running+stopping 应共 3 条');
     assert.equal(preAll.activeCaseCount, 1, 'running Case 应为 1 条');
     assert.equal(preAll.waitingCaseCount, 2, 'waiting Case 应为 2 条（不受 status=completed 归零）');
     assert.equal(preAll.unresolvedUnknownCount, 3, '仅计未释放 unknown，绝不计入 run-unk-released-a');
 
-    // 按 threadId 筛选时：仅统计非临时且非盲审隐藏的匹配 Run（run-live-2 活跃 + run-unk-open-b 未释放，排除临时 run-unk-ephem-b）
+    // 预置盲审隐藏 Run 绑定同 threadId，验证按 threadId 筛选时 totalRunCount 严禁产生盲审/临时轮侧信道泄漏
+    insCase.run('case-blind-thr', 'proj-b', repoB, 'B 盲审线程', 'conv-2', 'waiting', 'blind_review_pending', '2026-01-01T00:08:00.000Z', null);
+    const blindThrSolicitId = Number(
+      db
+        .prepare(
+          `INSERT INTO posts (case_id, segment, kind, from_member, to_members_json, ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at)
+           VALUES ('case-blind-thr', 1, 'question', 'host', '["m1"]', NULL, NULL, NULL, '{"independentReview":true,"question":"secret"}', NULL, '2026-01-01T00:08:01.000Z')`,
+        )
+        .run().lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO runs (id, case_id, segment, trigger_post_id, member_id, workspace_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, session_key, memory_key, turn_id, status, reason, send_state, activity_text, result_json, created_at, started_at, updated_at, ended_at, released_at)
+       VALUES ('run-blind-thr', 'case-blind-thr', 1, ?, 'm1', 'ws-b', 'codex-gpt', 'review', 'read', 'sc-seed', '{"ephemeral":false}', '{}', ?, NULL, NULL, NULL, 'completed', NULL, 'bound', 'act', '{"preview":"secret"}', '2026-01-01T00:08:02.000Z', '2026-01-01T00:08:02.000Z', '2026-01-01T00:08:03.000Z', '2026-01-01T00:08:03.000Z', '2026-01-01T00:08:03.000Z')`,
+    ).run(blindThrSolicitId, JSON.stringify({ ephemeral: false, threadId: 'thr_keep_unk_1' }));
+
+    // 按 threadId 筛选时：仅统计非临时且非盲审隐藏的匹配 Run（排除临时 run-unk-ephem-b 与盲审 run-blind-thr）
     const preThread = seed.listBoard({ threadId: 'thr_keep_unk_1', status: 'completed', runsDir: layout.runsDir });
     assert.equal(preThread.activeRunCount, 1);
     assert.equal(preThread.unresolvedUnknownCount, 1);
+    assert.equal(preThread.totalRunCount, 0, 'threadId+completed 必须排除盲审隐藏的 run-blind-thr 防止侧信道泄漏');
+    const preThreadAll = seed.listBoard({ threadId: 'thr_keep_unk_1', runsDir: layout.runsDir });
+    assert.equal(preThreadAll.totalRunCount, 2, 'threadId 仅计非盲审且非临时的 run-live-2 与 run-unk-open-b');
 
-    // 清理临时活跃行以免 Sidecar 启动 recover() 改写
-    db.prepare(`DELETE FROM runs WHERE id IN ('run-live-1', 'run-live-2', 'run-live-3')`).run();
-    db.prepare(`DELETE FROM cases WHERE id = 'case-live-tmp'`).run();
+    // 清理临时活跃与盲审测试行以免影响下方 Sidecar 测试基线
+    db.prepare(`DELETE FROM runs WHERE id IN ('run-live-1', 'run-live-2', 'run-live-3', 'run-blind-thr')`).run();
+    db.prepare(`DELETE FROM posts WHERE case_id = 'case-blind-thr'`).run();
+    db.prepare(`DELETE FROM cases WHERE id IN ('case-live-tmp', 'case-blind-thr')`).run();
   } finally {
     db.close();
     seed.close();
@@ -165,6 +186,10 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
       limit: 1,
     });
     assert.equal((allCompleted['runs'] as unknown[]).length, 1);
+    assert.equal(allCompleted['conversationId'], 'conv-1');
+    assert.equal('instanceId' in allCompleted, false, 'board_list 严禁下发顶层 instanceId');
+    assert.equal(allCompleted['totalRunCount'], 1);
+    assert.equal(allCompleted['totalCaseCount'], 3);
     assert.equal(allCompleted['activeRunCount'], 0);
     assert.equal(allCompleted['activeCaseCount'], 0);
     assert.equal(allCompleted['waitingCaseCount'], 2, '筛选 completed 时 waitingCaseCount 不得归零');
@@ -172,33 +197,102 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
     assert.equal(allCompleted['hasConversationContext'], true, 'scope=all 且存在 conversationId 时必须为 true');
     assert.deepEqual(allCompleted['workerWarnings'], [], '无告警时必须显式下发空数组 []');
 
-    // B. 无 conversationId 与空白 conversationId -> hasConversationContext === false；带 _meta.conversationId 覆盖 -> true
+    // B. 无 conversationId 与空白 conversationId -> hasConversationContext === false 且 conversationId === null；
+    //    Antigravity 实机 _meta 优先级提取（root -> conversation -> parent -> legacy）与非法控制字符/内部空白拒绝
     const noConvData = await callToolData(mcpNoConv, 2, 'overseer_board_list', { scope: 'all' });
     assert.equal(noConvData['hasConversationContext'], false);
+    assert.equal(noConvData['conversationId'], null);
     const openNoConv = await callToolData(mcpNoConv, 3, 'overseer_open_board', {});
     assert.equal(openNoConv['hasConversationContext'], false);
+    assert.equal(openNoConv['conversationId'], null);
+    assert.equal(openNoConv['totalRunCount'], 5);
+    assert.equal(openNoConv['totalCaseCount'], 3);
     assert.equal(openNoConv['unresolvedUnknownCount'], 3);
     assert.deepEqual(openNoConv['workerWarnings'], []);
 
     const blankConvData = await callToolData(mcpBlankConv, 4, 'overseer_board_list', { scope: 'all' });
     assert.equal(blankConvData['hasConversationContext'], false);
+    assert.equal(blankConvData['conversationId'], null);
 
     const metaConvData = await callToolData(
       mcpNoConv,
       5,
       'overseer_board_list',
       { scope: 'all' },
-      { conversationId: 'conv-meta-9' },
+      { conversationId: 'conv-meta-9', 'unknown.vendor/extra': { nested: true } },
     );
     assert.equal(metaConvData['hasConversationContext'], true);
+    assert.equal(metaConvData['conversationId'], 'conv-meta-9');
 
-    // C. scope='conversation' / projectPath / adapter 过滤同步作用于计数（仍独立于 status='closed'）
+    // Antigravity _meta 优先级：root_conversation_id > conversation_id > parent_conversation_id > conversationId
+    const agyRootMeta = await callToolData(
+      mcpNoConv,
+      51,
+      'overseer_board_list',
+      { scope: 'all' },
+      {
+        'antigravity.google/root_conversation_id': '  11111111-2222-3333-4444-555555555555  ',
+        'antigravity.google/conversation_id': '22222222-2222-3333-4444-555555555555',
+        'antigravity.google/parent_conversation_id': '33333333-2222-3333-4444-555555555555',
+        conversationId: 'conv-legacy',
+        'antigravity.google/unrelated_key': 'ignore-me',
+      },
+    );
+    assert.equal(agyRootMeta['conversationId'], '11111111-2222-3333-4444-555555555555');
+    assert.equal(agyRootMeta['hasConversationContext'], true);
+
+    const agyConvFallback = await callToolData(
+      mcpNoConv,
+      52,
+      'overseer_open_board',
+      {},
+      {
+        'antigravity.google/root_conversation_id': 'bad\ncontrol',
+        'antigravity.google/conversation_id': 'conv-1',
+        'antigravity.google/parent_conversation_id': 'conv-parent',
+      },
+    );
+    assert.equal(agyConvFallback['conversationId'], 'conv-1');
+    assert.equal(agyConvFallback['hasConversationContext'], true);
+
+    const agyParentFallback = await callToolData(
+      mcpNoConv,
+      53,
+      'overseer_board_list',
+      { scope: 'all' },
+      {
+        'antigravity.google/root_conversation_id': '   ',
+        'antigravity.google/conversation_id': 'has internal space',
+        'antigravity.google/parent_conversation_id': 'conv-parent-ok',
+      },
+    );
+    assert.equal(agyParentFallback['conversationId'], 'conv-parent-ok');
+    assert.equal(agyParentFallback['hasConversationContext'], true);
+
+    const agyAllInvalid = await callToolData(
+      mcpNoConv,
+      54,
+      'overseer_board_list',
+      { scope: 'all' },
+      {
+        'antigravity.google/root_conversation_id': 'a\x00b',
+        'antigravity.google/conversation_id': 'bad id',
+        'antigravity.google/parent_conversation_id': 'tab\tid',
+        conversationId: 'newline\nid',
+      },
+    );
+    assert.equal(agyAllInvalid['conversationId'], null);
+    assert.equal(agyAllInvalid['hasConversationContext'], false);
+
+    // C. scope='conversation' / projectPath / adapter 过滤同步作用于计数与同筛选总数
     const convScoped = await callToolData(mcpWithConv, 6, 'overseer_board_list', {
       scope: 'conversation',
       status: 'closed',
     });
     assert.equal(convScoped['waitingCaseCount'], 1, 'conv-1 仅含 case-a-wait');
     assert.equal(convScoped['unresolvedUnknownCount'], 1, 'conv-1 仅含 run-unk-open-a，排除已 release 的 run-unk-released-a');
+    assert.equal(convScoped['totalRunCount'], 3, 'conv-1 全部 3 条 Run（status=closed 仅筛 Case）');
+    assert.equal(convScoped['totalCaseCount'], 1, 'conv-1 下 closed Case 仅 1 条');
     assert.equal(convScoped['hasConversationContext'], true);
 
     const pathScoped = await callToolData(mcpWithConv, 7, 'overseer_board_list', {
@@ -207,6 +301,8 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
     });
     assert.equal(pathScoped['waitingCaseCount'], 1);
     assert.equal(pathScoped['unresolvedUnknownCount'], 2);
+    assert.equal(pathScoped['totalRunCount'], 0, 'repoB 下无 completed Run');
+    assert.equal(pathScoped['totalCaseCount'], 1, 'repoB 下含 1 条 Case');
 
     const adapterScoped = await callToolData(mcpWithConv, 8, 'overseer_board_list', {
       adapter: 'agy-acp',
@@ -214,6 +310,8 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
     });
     assert.equal(adapterScoped['unresolvedUnknownCount'], 1, '仅计 agy-acp 未释放 run-unk-open-a');
     assert.equal(adapterScoped['waitingCaseCount'], 2, 'Case 侧计数不受 Run 专属 adapter 筛选缩小');
+    assert.equal(adapterScoped['totalRunCount'], 1, 'agy-acp + completed 仅匹配 run-done-a');
+    assert.equal(adapterScoped['totalCaseCount'], 3);
 
     // D. workerWarnings 损坏 -> 修复清除闭环（Sidecar + MCP + UI state-merge & BoardViewSnapshot）
     const uiState = createInitialBoardState();

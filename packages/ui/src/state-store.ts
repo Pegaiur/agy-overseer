@@ -17,6 +17,7 @@ export {
   type BoardSelection,
   type BoardState,
   type BoardViewMode,
+  type HistoryLaneMode,
 } from './state-model.ts';
 
 export {
@@ -39,7 +40,12 @@ export {
   createBoardViewSnapshot,
   deriveBoardLanes,
   getBoardViewSnapshot,
+  normalizeConversationId,
+  toConversationDomKey,
+  type ActiveConversationLane,
   type BoardLaneItem,
   type BoardViewSnapshot,
   type DerivedBoardLanes,
+  type HistoryConversationLane,
+  type LaneDerivationInput,
 } from './state-snapshot.ts';

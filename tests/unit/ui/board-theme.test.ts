@@ -87,11 +87,18 @@ test('board.css 完整消费宿主语义变量、拆分品牌主色与信息蓝�
   assert.ok(mediaRootIdx > mediaIdx, '深色媒体查询必须限定 :root:not([data-theme="light"])');
   assert.ok(explicitDarkIdx > mediaRootIdx, '显式 :root[data-theme="dark"] 须位于媒体查询之后且具同级特异性');
 
-  // 5. 架构门禁选择器保留与禁词
+  // 5. 架构门禁选择器保留与禁词 + 本会话徽章层叠顺序（严禁被 .ov-badge 中性色覆盖）
   assert.equal(css.includes('.ov-salon-'), false);
   for (const required of ['.ov-case-waiting', '.ov-case-occupancy', '.ov-case-post-list', 'max-width: 460px']) {
     assert.ok(css.includes(required));
   }
+  const badgeBaseIdx = css.indexOf('.ov-badge, .ov-chip');
+  const currentConvTagIdx = css.indexOf('.ov-badge.ov-conv-tag-current');
+  assert.ok(badgeBaseIdx >= 0 && currentConvTagIdx > badgeBaseIdx, '.ov-badge.ov-conv-tag-current 必须晚于 .ov-badge 声明且具更高特异性');
+  assert.match(
+    css,
+    /\.ov-badge\.ov-conv-tag-current\s*\{[^}]*background:\s*var\(--ov-accent-solid\)[^}]*color:\s*var\(--ov-accent-on-solid\)/,
+  );
 });
 
 function parseHexRgb(hex: string): readonly [number, number, number] {
