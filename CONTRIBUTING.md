@@ -27,7 +27,7 @@ pnpm run typecheck
 pnpm run version:check
 
 # 4 offline test tiers:
-pnpm run test:spec       # Living spec index & path-anchor guard only
+pnpm run test:spec       # Living spec index, active plan/notes, and path/link guards (specs, AGENTS.md, inbox.md)
 pnpm run test:portable   # Cross-platform pure unit tests (protocol + ui, zero Node I/O)
 pnpm test                # Architecture guards + all unit tests (offline)
 pnpm run test:all        # Full offline suite (architecture + unit + integration + system)
