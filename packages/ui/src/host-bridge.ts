@@ -4,6 +4,7 @@ import { z } from 'zod';
 
 export interface UiStyleLike {
   setProperty?(name: string, value: string): void;
+  removeProperty?(name: string): string | void;
   colorScheme?: string;
 }
 
@@ -21,6 +22,8 @@ export interface UiElementLike {
   getAttribute?(name: string): string | null;
   removeAttribute?(name: string): void;
   appendChild(child: UiElementLike | UiTextNodeLike): unknown;
+  removeChild?(child: UiElementLike | UiTextNodeLike): unknown;
+  remove?(): void;
   replaceChildren(...nodes: Array<UiElementLike | UiTextNodeLike>): void;
   addEventListener?(type: string, listener: (ev: unknown) => void): void;
   removeEventListener?(type: string, listener: (ev: unknown) => void): void;
@@ -227,7 +230,195 @@ export async function openAuxFileView(
 
 export const WIDE_LAYOUT_BREAKPOINT_PX = 920 as const;
 
-/** 将宿主主题、CSS 变量与字体安全应用到文档根元素（纯 DOM，零原始 HTML 写入）。 */
+const HOST_FONTS_STYLE_ID = 'ovsr-host-fonts';
+const DERIVED_ACCENT_ON_SOLID_VAR = '--ov-accent-on-solid';
+const WCAG_AA_CONTRAST_MIN = 4.5;
+const WCAG_THEME_LUMINANCE_THRESHOLD = 0.1791;
+const SOLID_WHITE_HEX = '#ffffff';
+const SOLID_DARK_INK_HEX = '#0f172a';
+const SOLID_PURE_BLACK_HEX = '#000000';
+
+interface HostElementThemeState {
+  readonly vars: Set<string>;
+  themeSource: 'explicit' | 'inferred' | null;
+}
+
+/** 按文档根元素弱引用追踪宿主注入的 --* 自定义属性集合与主题来源，防止切主题残留、避免内存泄漏并区分显式/推断主题。 */
+const hostThemeStateByElement = new WeakMap<UiElementLike, HostElementThemeState>();
+
+function getOrCreateHostThemeState(docEl: UiElementLike): HostElementThemeState {
+  let state = hostThemeStateByElement.get(docEl);
+  if (!state) {
+    state = { vars: new Set<string>(), themeSource: null };
+    hostThemeStateByElement.set(docEl, state);
+  }
+  return state;
+}
+
+interface RgbColor {
+  readonly r: number;
+  readonly g: number;
+  readonly b: number;
+}
+
+function clampByte(n: number): number {
+  return Math.min(255, Math.max(0, n));
+}
+
+function parseRgbChannelToken(token: string): number | null {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct)) return null;
+    return clampByte((pct / 100) * 255);
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return null;
+  return clampByte(num);
+}
+
+function parseAlphaToken(token: string): number | null {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct) || pct < 0) return null;
+    return Math.min(1, pct / 100);
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.min(1, num);
+}
+
+/**
+ * 解析不透明/近似不透明的 CSS 十六进制（#rgb/#rgba/#rrggbb/#rrggbbaa）与 rgb()/rgba() 颜色；
+ * 遇到 color-mix()、var()、半透明或非法输入安全返回 null，绝不抛错。
+ */
+function parseOpaqueCssRgb(raw: string | undefined): RgbColor | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+
+  if (trimmed.startsWith('#')) {
+    const hex = trimmed.slice(1);
+    if (!/^[0-9a-f]+$/i.test(hex)) return null;
+    if (hex.length === 3 || hex.length === 4) {
+      const r = Number.parseInt(hex[0]! + hex[0]!, 16);
+      const g = Number.parseInt(hex[1]! + hex[1]!, 16);
+      const b = Number.parseInt(hex[2]! + hex[2]!, 16);
+      if (hex.length === 4) {
+        const alpha = Number.parseInt(hex[3]! + hex[3]!, 16) / 255;
+        if (alpha < 0.9) return null;
+      }
+      return { r, g, b };
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = Number.parseInt(hex.slice(0, 2), 16);
+      const g = Number.parseInt(hex.slice(2, 4), 16);
+      const b = Number.parseInt(hex.slice(4, 6), 16);
+      if (hex.length === 8) {
+        const alpha = Number.parseInt(hex.slice(6, 8), 16) / 255;
+        if (alpha < 0.9) return null;
+      }
+      return { r, g, b };
+    }
+    return null;
+  }
+
+  const fnMatch = /^rgba?\(\s*([^()]+?)\s*\)$/i.exec(trimmed);
+  if (!fnMatch) return null;
+  const body = fnMatch[1]!;
+
+  if (body.includes(',')) {
+    if (body.includes('/')) return null;
+    const parts = body.split(',');
+    if (parts.length !== 3 && parts.length !== 4) return null;
+    const r = parseRgbChannelToken(parts[0]!);
+    const g = parseRgbChannelToken(parts[1]!);
+    const b = parseRgbChannelToken(parts[2]!);
+    if (r === null || g === null || b === null) return null;
+    if (parts.length === 4) {
+      const alpha = parseAlphaToken(parts[3]!);
+      if (alpha === null || alpha < 0.9) return null;
+    }
+    return { r, g, b };
+  }
+
+  const slashParts = body.split('/');
+  if (slashParts.length > 2) return null;
+  const rgbTokens = slashParts[0]!.trim().split(/\s+/).filter(Boolean);
+  if (rgbTokens.length !== 3) return null;
+  const r = parseRgbChannelToken(rgbTokens[0]!);
+  const g = parseRgbChannelToken(rgbTokens[1]!);
+  const b = parseRgbChannelToken(rgbTokens[2]!);
+  if (r === null || g === null || b === null) return null;
+  if (slashParts.length === 2) {
+    const alpha = parseAlphaToken(slashParts[1]!);
+    if (alpha === null || alpha < 0.9) return null;
+  }
+  return { r, g, b };
+}
+
+function srgbChannelToLinear(channel255: number): number {
+  const c = Math.min(1, Math.max(0, channel255 / 255));
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+function computeRelativeLuminance(rgb: RgbColor): number {
+  return (
+    0.2126 * srgbChannelToLinear(rgb.r) +
+    0.7152 * srgbChannelToLinear(rgb.g) +
+    0.0722 * srgbChannelToLinear(rgb.b)
+  );
+}
+
+function computeContrastRatio(lumA: number, lumB: number): number {
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+const SOLID_DARK_INK_LUMINANCE = computeRelativeLuminance({ r: 15, g: 23, b: 42 });
+
+/** 按背景相对亮度兜底推断明暗主题（仅在 context.theme 缺失或非 light/dark 时启用）。 */
+function inferThemeFromBackground(bgValue: string | undefined): 'light' | 'dark' | null {
+  const rgb = parseOpaqueCssRgb(bgValue);
+  if (!rgb) return null;
+  return computeRelativeLuminance(rgb) < WCAG_THEME_LUMINANCE_THRESHOLD ? 'dark' : 'light';
+}
+
+/**
+ * 为实心主色背景（--color-ring-primary）计算严格满足 WCAG AA（>= 4.5:1）的前景色：
+ * 优先在纯白与深岩墨（#0f172a）间择优，中亮度窄带回退纯黑以保证全 sRGB 色域 >= 4.5:1。
+ */
+function computeAccentOnSolid(accentValue: string | undefined): string | null {
+  const rgb = parseOpaqueCssRgb(accentValue);
+  if (!rgb) return null;
+  const accentLum = computeRelativeLuminance(rgb);
+  const whiteContrast = computeContrastRatio(accentLum, 1);
+  const darkInkContrast = computeContrastRatio(accentLum, SOLID_DARK_INK_LUMINANCE);
+  if (whiteContrast >= WCAG_AA_CONTRAST_MIN && whiteContrast >= darkInkContrast) {
+    return SOLID_WHITE_HEX;
+  }
+  if (darkInkContrast >= WCAG_AA_CONTRAST_MIN) {
+    return SOLID_DARK_INK_HEX;
+  }
+  if (whiteContrast >= WCAG_AA_CONTRAST_MIN) {
+    return SOLID_WHITE_HEX;
+  }
+  return SOLID_PURE_BLACK_HEX;
+}
+
+function removeStylePropertySafe(style: UiStyleLike, name: string): void {
+  if (typeof style.removeProperty === 'function') {
+    style.removeProperty(name);
+  } else if (typeof style.setProperty === 'function') {
+    style.setProperty(name, '');
+  }
+}
+
+/** 将宿主主题、CSS 变量与字体安全应用到文档根元素（纯 DOM，零原始 HTML 写入，差量清理防主题串色）。 */
 export function applyHostThemeAndStyles(
   context: HostContextLike | undefined | null,
   doc?: UiDocumentLike | null,
@@ -238,33 +429,130 @@ export function applyHostThemeAndStyles(
 
   const docEl = activeDoc.documentElement;
   if (docEl) {
+    const prevAttr = docEl.getAttribute?.('data-theme');
+    const prevTheme: 'light' | 'dark' | null =
+      prevAttr === 'light' || prevAttr === 'dark' ? prevAttr : null;
+    const elemState = hostThemeStateByElement.get(docEl);
+
+    const hasStylesObject =
+      context.styles !== undefined && context.styles !== null && typeof context.styles === 'object';
+    const hasVariablesKey = hasStylesObject && 'variables' in context.styles;
+    const rawVars = hasStylesObject ? context.styles.variables : undefined;
+    const hasValidVarsObject =
+      rawVars !== undefined && rawVars !== null && typeof rawVars === 'object';
+
+    let nextTheme: 'light' | 'dark' | null = null;
+    let nextThemeSource: 'explicit' | 'inferred' | null = null;
     if (context.theme === 'dark' || context.theme === 'light') {
-      docEl.setAttribute('data-theme', context.theme);
-      if (docEl.style) {
-        docEl.style.colorScheme = context.theme;
-        docEl.style.setProperty?.('color-scheme', context.theme);
+      nextTheme = context.theme;
+      nextThemeSource = 'explicit';
+    } else if (
+      context.theme !== undefined ||
+      prevTheme === null ||
+      elemState?.themeSource === 'inferred'
+    ) {
+      // 显式非标准 theme、首次建立主题或此前由亮度兜底推断的主题，均允许按新背景色重新推断；
+      // 宿主显式指定 light/dark 后的同模式 styles 增量则严格保留既有 data-theme
+      const inferred = inferThemeFromBackground(
+        hasValidVarsObject ? rawVars['--color-background-primary'] : undefined,
+      );
+      if (inferred !== null) {
+        nextTheme = inferred;
+        nextThemeSource = 'inferred';
       }
     }
-    const vars = context.styles?.variables;
-    if (vars && typeof vars === 'object' && docEl.style?.setProperty) {
-      for (const [key, value] of Object.entries(vars)) {
-        if (key.startsWith('--') && typeof value === 'string' && value.length > 0) {
-          docEl.style.setProperty(key, value);
+
+    if (nextTheme !== null) {
+      docEl.setAttribute('data-theme', nextTheme);
+      if (docEl.style) {
+        docEl.style.colorScheme = nextTheme;
+        docEl.style.setProperty?.('color-scheme', nextTheme);
+      }
+      if (nextThemeSource !== null) {
+        getOrCreateHostThemeState(docEl).themeSource = nextThemeSource;
+      }
+    }
+
+    const themeChanged = nextTheme !== null && nextTheme !== prevTheme;
+
+    if (docEl.style) {
+      let tracked = hostThemeStateByElement.get(docEl)?.vars;
+      if (hasValidVarsObject) {
+        const nextEntries: Array<readonly [string, string]> = [];
+        const nextKeys = new Set<string>();
+        for (const [key, value] of Object.entries(rawVars)) {
+          if (
+            key.startsWith('--') &&
+            key !== DERIVED_ACCENT_ON_SOLID_VAR &&
+            typeof value === 'string' &&
+            value.trim().length > 0
+          ) {
+            nextEntries.push([key, value]);
+            nextKeys.add(key);
+          }
         }
+
+        if (tracked) {
+          for (const prevKey of [...tracked]) {
+            if (!nextKeys.has(prevKey)) {
+              removeStylePropertySafe(docEl.style, prevKey);
+              tracked.delete(prevKey);
+            }
+          }
+        }
+
+        if (nextEntries.length > 0 && docEl.style.setProperty) {
+          if (!tracked) {
+            tracked = getOrCreateHostThemeState(docEl).vars;
+          }
+          for (const [key, value] of nextEntries) {
+            docEl.style.setProperty(key, value);
+            tracked.add(key);
+          }
+        }
+
+        const accentOnSolid = computeAccentOnSolid(rawVars['--color-ring-primary']);
+        if (accentOnSolid && docEl.style.setProperty) {
+          docEl.style.setProperty(DERIVED_ACCENT_ON_SOLID_VAR, accentOnSolid);
+        } else {
+          removeStylePropertySafe(docEl.style, DERIVED_ACCENT_ON_SOLID_VAR);
+        }
+      } else if (
+        themeChanged ||
+        hasVariablesKey ||
+        ('styles' in context && context.styles === undefined)
+      ) {
+        if (tracked) {
+          for (const prevKey of [...tracked]) {
+            removeStylePropertySafe(docEl.style, prevKey);
+          }
+          tracked.clear();
+        }
+        removeStylePropertySafe(docEl.style, DERIVED_ACCENT_ON_SOLID_VAR);
       }
     }
   }
 
-  const fontCss = context.styles?.css?.fonts;
-  if (typeof fontCss === 'string' && fontCss.trim().length > 0 && activeDoc.head) {
-    const existing = activeDoc.getElementById?.('ovsr-host-fonts');
-    if (existing) {
-      existing.textContent = fontCss;
-    } else {
-      const styleEl = activeDoc.createElement('style');
-      styleEl.setAttribute('id', 'ovsr-host-fonts');
-      styleEl.textContent = fontCss;
-      activeDoc.head.appendChild(styleEl);
+  if ('styles' in context) {
+    const fontCss = context.styles?.css?.fonts;
+    const existing = activeDoc.getElementById?.(HOST_FONTS_STYLE_ID) ?? null;
+    if (typeof fontCss === 'string' && fontCss.trim().length > 0) {
+      if (existing) {
+        existing.textContent = fontCss;
+      } else if (activeDoc.head) {
+        const styleEl = activeDoc.createElement('style');
+        styleEl.setAttribute('id', HOST_FONTS_STYLE_ID);
+        styleEl.textContent = fontCss;
+        activeDoc.head.appendChild(styleEl);
+      }
+    } else if (existing) {
+      if (typeof existing.remove === 'function') {
+        existing.remove();
+      } else if (typeof activeDoc.head?.removeChild === 'function') {
+        activeDoc.head.removeChild(existing);
+      } else {
+        existing.textContent = '';
+      }
     }
   }
 }

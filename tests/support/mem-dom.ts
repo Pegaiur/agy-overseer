@@ -20,10 +20,17 @@ export class MemElement implements UiElementLike {
   readonly childNodes: Array<MemElement | MemTextNode> = [];
   readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
   readonly styleProps = new Map<string, string>();
+  parentNode: MemElement | null = null;
+  onDetach?: (el: MemElement) => void;
   readonly style = {
     colorScheme: '',
     setProperty: (k: string, v: string) => {
       this.styleProps.set(k, v);
+    },
+    removeProperty: (k: string) => {
+      const prev = this.styleProps.get(k) ?? '';
+      this.styleProps.delete(k);
+      return prev;
     },
   };
   textContent: string | null = null;
@@ -52,13 +59,43 @@ export class MemElement implements UiElementLike {
   }
 
   appendChild(child: UiElementLike | UiTextNodeLike): UiElementLike | UiTextNodeLike {
+    if (child instanceof MemElement) {
+      child.parentNode = this;
+    }
     this.childNodes.push(child as MemElement | MemTextNode);
     return child;
   }
 
+  removeChild(child: UiElementLike | UiTextNodeLike): UiElementLike | UiTextNodeLike {
+    const idx = this.childNodes.indexOf(child as MemElement | MemTextNode);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      if (child instanceof MemElement) {
+        child.parentNode = null;
+        child.onDetach?.(child);
+      }
+    }
+    return child;
+  }
+
+  remove(): void {
+    if (this.parentNode) {
+      this.parentNode.removeChild(this);
+    } else {
+      this.onDetach?.(this);
+    }
+  }
+
   replaceChildren(...nodes: Array<UiElementLike | UiTextNodeLike>): void {
+    for (const prev of [...this.childNodes]) {
+      if (prev instanceof MemElement) {
+        prev.parentNode = null;
+        prev.onDetach?.(prev);
+      }
+    }
     this.childNodes.length = 0;
     for (const n of nodes) {
+      if (n instanceof MemElement) n.parentNode = this;
       this.childNodes.push(n as MemElement | MemTextNode);
     }
   }
@@ -93,6 +130,12 @@ export class MemDocument implements UiDocumentLike {
 
   createElement(tagName: string): MemElement {
     const el = new MemElement(tagName);
+    el.onDetach = (detached) => {
+      const id = detached.getAttribute('id');
+      if (id && this.elementsById.get(id) === detached) {
+        this.elementsById.delete(id);
+      }
+    };
     const origSetAttr = el.setAttribute.bind(el);
     el.setAttribute = (name: string, value: string) => {
       origSetAttr(name, value);

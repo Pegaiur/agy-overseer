@@ -133,12 +133,18 @@ export async function attachBoardLifecycle(
 
   app.onhostcontextchanged = (ctx) => {
     if (isDisposed()) return;
-    // 合并宿主已缓存上下文与增量通知，防止局部变更（如仅 { theme: 'dark' }）丢失既有容器尺寸等上下文
+    const cachedCtx = app.getHostContext?.();
+    // 主题与样式严格按增量 ctx 应用，避免被宿主 SDK 浅合并缓存中的旧 styles 污染（如仅翻转 theme 时误重放旧色板变量）
+    if (ctx) {
+      applyHostThemeAndStyles(ctx, doc);
+    } else if (cachedCtx) {
+      applyHostThemeAndStyles(cachedCtx, doc);
+    }
+    // 容器尺寸等布局上下文仍与宿主缓存合并，防止局部变更（如仅 { theme: 'dark' }）丢失既有容器尺寸
     const mergedCtx: HostContextLike = {
-      ...(app.getHostContext?.() ?? {}),
+      ...(cachedCtx ?? {}),
       ...(ctx ?? {}),
     };
-    applyHostThemeAndStyles(mergedCtx, doc);
     const nextWide = readViewportWidth(win, doc, root, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
     controller.syncHostState({
       isWideLayout: nextWide,

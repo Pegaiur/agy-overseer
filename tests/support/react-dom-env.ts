@@ -166,13 +166,18 @@ export class MiniNode {
     return newChild;
   }
 
-  removeChild<T extends MiniNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
+  removeChild<T extends MiniNode | UiElementLike | UiTextNodeLike>(child: T): T {
+    const node = child as unknown as MiniNode;
+    const idx = this.childNodes.indexOf(node);
     if (idx >= 0) {
       this.childNodes.splice(idx, 1);
-      child.parentNode = null;
+      node.parentNode = null;
     }
     return child;
+  }
+
+  remove(): void {
+    this.parentNode?.removeChild(this);
   }
 
   replaceChild<T extends MiniNode>(newChild: MiniNode, oldChild: T): T {
@@ -343,7 +348,7 @@ export class MiniElement extends MiniNode implements UiElementLike {
   readonly style: Record<string, unknown> & {
     colorScheme: string;
     setProperty: (k: string, v: string) => void;
-    removeProperty: (k: string) => void;
+    removeProperty: (k: string) => string;
     getPropertyValue: (k: string) => string;
   };
   readonly scrollIntoViewCalls: unknown[] = [];
@@ -380,7 +385,9 @@ export class MiniElement extends MiniNode implements UiElementLike {
         props.set(k, String(v));
       },
       removeProperty: (k: string) => {
+        const prev = props.get(k) ?? '';
         props.delete(k);
+        return prev;
       },
       getPropertyValue: (k: string) => props.get(k) ?? '',
     };
