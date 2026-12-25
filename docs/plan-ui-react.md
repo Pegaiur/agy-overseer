@@ -79,10 +79,10 @@
   - 通过单盲审、全量测试与构建后原子提交
 
 ### Wave 3 · 审阅深化、宿主上下文联动与轮询减负（P1）
-- [ ] Case 协作时间线升级：按 `segment`/轮次分组、默认折叠 `control` 帖、结构化渲染 `parsedAction`/`outcome`/`actionError` 与可见 `ask_human.options`、成员席位角色卡
-- [ ] 宿主上下文联动（**永久禁用 `sendMessage`**）：`aux_pane` 显式预览后的 `updateModelContext` 挂载胶囊与一键复制（`global` 纯复制；盲审隐藏项零注入、零 `HOST_ONLY_TOOL_NAMES`、`release` 仅停稳核查提示；`aux_pane` 默认 `scope: 'all'`，仅 `hasConversationContext === false` 禁用「当前对话」）
-- [ ] 实测 3s 轮询成本后按实证落地减负：可选只读 `includeCatalog?: boolean`、无活跃任务 3s→10s 退避、盲审同段公开安全回退全拉的 `afterPostId` 增量续拉
-- [ ] 通过单盲审、全量测试与 `ui:preview` 验证后原子提交
+- [x] Case 协作时间线升级：按 `segment`/轮次分组、默认折叠 `control` 帖、结构化渲染 `parsedAction`/`outcome`/`actionError` 与可见 `ask_human.options`、成员席位角色卡
+- [x] 宿主上下文联动（**永久禁用 `sendMessage`**）：`aux_pane` 显式预览后的 `updateModelContext` 挂载胶囊与一键复制（`global` 纯复制；盲审隐藏项零注入、零 `HOST_ONLY_TOOL_NAMES`、`release` 仅停稳核查提示；`aux_pane` 默认 `scope: 'all'`，仅 `hasConversationContext === false` 禁用「当前对话」）
+- [x] 实测 3s 轮询成本后按实证落地减负：可选只读 `includeCatalog?: boolean`、无活跃任务 3s→10s 退避、盲审同段公开安全回退全拉的 `afterPostId` 增量续拉
+- [x] 通过单盲审、全量测试与 `ui:preview` 验证后原子提交
 
 ### Wave 4 · 模板可观测性打磨、全量验包与 Tier 2 收尾（P2 & Closure）
 - [ ] 补齐模板微图（`review_loop` 阶段轨、`salon` 席位矩阵、`blockingBlind` 齐卷三态进度条）、`toolEvents` 归类折叠轨迹与 `agy-acp` `result.usageSummary` 单行只读摘要（保留 `acp_wire_partial`）

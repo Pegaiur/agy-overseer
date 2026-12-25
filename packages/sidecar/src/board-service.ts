@@ -32,6 +32,7 @@ const BOARD_LIST_ALLOWED_KEYS = new Set([
   'cursor',
   'casesCursor',
   'limit',
+  'includeCatalog',
 ]);
 const BOARD_DETAIL_RUN_KEYS = new Set(['runId']);
 const BOARD_DETAIL_ARTIFACT_KEYS = new Set(['runId', 'artifactKind', 'offset', 'limit']);
@@ -95,6 +96,14 @@ function asOptionalStrictInt(
       ERROR_CODES.INVALID_INPUT,
       `字段 ${field} 必须为 [${min}, ${max}] 范围内的整数。`,
     );
+  }
+  return raw;
+}
+
+function asOptionalStrictBoolean(raw: unknown, field: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'boolean') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `字段 ${field} 必须为布尔值。`);
   }
   return raw;
 }
@@ -233,6 +242,7 @@ export async function handleBoardList(params: {
   const limit =
     asOptionalStrictInt(input['limit'], 'limit', BOARD_MIN_LIMIT, BOARD_MAX_LIMIT) ??
     BOARD_DEFAULT_LIMIT;
+  const includeCatalog = asOptionalStrictBoolean(input['includeCatalog'], 'includeCatalog') ?? true;
 
   const rawActorConversationId =
     typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
@@ -240,10 +250,18 @@ export async function handleBoardList(params: {
   const actorConversationId =
     rawScope === 'conversation' && hasConversationContext ? rawActorConversationId : undefined;
 
-  const [wsBundle, workersCatalog] = await Promise.all([
-    Promise.resolve(loadBoardWorkspacesWithFocus(fullStore)),
-    workersLoader.buildCatalogProjection(drivers),
-  ]);
+  const catalogFields = includeCatalog
+    ? await (async () => {
+        const [wsBundle, workersCatalog] = await Promise.all([
+          Promise.resolve(loadBoardWorkspacesWithFocus(fullStore)),
+          workersLoader.buildCatalogProjection(drivers),
+        ]);
+        return {
+          workspaces: wsBundle.workspaces,
+          ...workersCatalog,
+        };
+      })()
+    : null;
 
   const board = fullStore.listBoard({
     scope: rawScope,
@@ -271,8 +289,7 @@ export async function handleBoardList(params: {
     unresolvedUnknownCount: board.unresolvedUnknownCount,
     hasConversationContext,
     blockedBy: board.blockedBy,
-    workspaces: wsBundle.workspaces,
-    ...workersCatalog,
+    ...(catalogFields ?? {}),
   };
 }
 

@@ -2,6 +2,7 @@
 
 export {
   attachBoardLifecycle,
+  hasActiveBoardWork,
   type AttachBoardLifecycleParams,
   type BoardMountEnvOptions,
   type BoardMountEnvOptions as MountBoardOptions,
@@ -15,10 +16,14 @@ export {
 } from './controller.ts';
 export {
   applyHostThemeAndStyles,
+  hasUpdateModelContextCapability,
   openAuxFileView,
   toFileUri,
   type HostCapabilitiesLike,
   type HostContextLike,
+  type HostModelContextTextBlock,
+  type HostModelContextUiMeta,
+  type HostUpdateModelContextParams,
   type McpAppLike,
   type McpToolResultLike,
   type OpenAuxFileViewResult,
@@ -28,6 +33,19 @@ export {
   type UiTextNodeLike,
   type UiWindowLike,
 } from './host-bridge.ts';
+export {
+  attachHostModelContext,
+  buildAskHumanContextDraft,
+  buildCaseActionContextDraft,
+  buildRunSummaryContextDraft,
+  clearHostModelContext,
+  containsInternalToolToken,
+  validateHostContextDraft,
+  type AttachedModelContextCapsule,
+  type HostContextBuildResult,
+  type HostContextDraft,
+  type HostModelContextOpResult,
+} from './host-context.ts';
 export {
   parseMarkdownAst,
   type MarkdownBlockNode,

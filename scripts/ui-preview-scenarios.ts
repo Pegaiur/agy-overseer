@@ -239,11 +239,14 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   const s2RunBlindA = makeRun(nowMs, { runId: 'run-blind-review-a', caseId: s2Case.caseId, segment: 2, triggerPostId: 202, memberId: 'reviewer-a', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', hidden: true, blindPending: true, visibilityReason: 'blind_review_pending', hasReport: true, reportBytes: 4096, reportPath: '/demo-workspace/secret/blind-a.md', preview: '[敏感盲审正文：不应在齐卷公开前暴露]', startedAt: isoAt(nowMs, -260), endedAt: isoAt(nowMs, -120), updatedAt: isoAt(nowMs, -120) });
   const s2RunBlindB = makeRun(nowMs, { runId: 'run-blind-review-b', caseId: s2Case.caseId, segment: 2, triggerPostId: 202, memberId: 'reviewer-b', adapter: 'hermes-acp', purpose: 'review', access: 'read', status: 'completed', hasReport: true, reportBytes: 3200, reportPath: '/demo-workspace/secret/blind-b.md', preview: '[靠 triggerPostId=202 关联屏蔽的盲审正文]', startedAt: isoAt(nowMs, -250), endedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -95) });
   const s2Posts: readonly BoardPostProjection[] = [
-    makePost(nowMs, { id: 201, caseId: s2Case.caseId, kind: 'brief', toMembers: ['author'], createdAt: isoAt(nowMs, -610), payload: { text: '先提交实现方案，再由 `reviewer-a` 与 `reviewer-b` 开展独立盲审。' } }),
+    makePost(nowMs, { id: 201, caseId: s2Case.caseId, segment: 1, kind: 'brief', toMembers: ['author'], createdAt: isoAt(nowMs, -610), payload: { text: '先提交实现方案，再由 `reviewer-a` 与 `reviewer-b` 开展独立盲审。' } }),
+    makePost(nowMs, { id: 2011, caseId: s2Case.caseId, segment: 1, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -580), payload: { action: 'dispatch', text: '系统控制记录：Segment #1 派发 author 开始初稿实现。' } }),
+    makePost(nowMs, { id: 2012, caseId: s2Case.caseId, segment: 1, kind: 'reply', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -320), payload: { text: '已完成初稿实现并自测通过。', parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approved' } } } }),
     makePost(nowMs, { id: 202, caseId: s2Case.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer-a', 'reviewer-b'], createdAt: isoAt(nowMs, -280), payload: { independentReview: true, text: '已发起独立盲审征询（齐卷广播前所有答卷严格屏蔽）。' } }),
-    makePost(nowMs, { id: 203, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-a', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindA.runId, hidden: true, blindPending: true, createdAt: isoAt(nowMs, -120), payload: { text: '【机密盲审意见 A：未广播前严禁展示】' } }),
-    makePost(nowMs, { id: 204, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-b', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindB.runId, createdAt: isoAt(nowMs, -95), payload: { text: '【机密盲审意见 B：无显式 hidden 也须关联屏蔽】' } }),
-    makePost(nowMs, { id: 205, caseId: s2Case.caseId, segment: 2, kind: 'question', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -45), payload: { kind: 'ask_human', question: '两位评审均已提交独立盲审答卷。是否立即执行 **公开答卷（publish）**，或在公开前先补充边界用例？' } }),
+    makePost(nowMs, { id: 2021, caseId: s2Case.caseId, segment: 2, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -275), payload: { action: 'solicit_dispatched', text: '系统控制记录：Segment #2 独立盲审征询已投递至两位评审席。' } }),
+    makePost(nowMs, { id: 203, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-a', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindA.runId, hidden: true, blindPending: true, createdAt: isoAt(nowMs, -120), payload: { text: '【机密盲审意见 A：未广播前严禁展示】', parsedAction: { ok: true, action: { action: 'review', outcome: 'changes_requested' } } } }),
+    makePost(nowMs, { id: 204, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-b', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindB.runId, createdAt: isoAt(nowMs, -95), payload: { text: '【机密盲审意见 B：无显式 hidden 也须关联屏蔽】', parsedAction: { ok: true, action: { action: 'ask_human', question: '【机密盲审提问】', options: ['绝不泄露选项'] } } } }),
+    makePost(nowMs, { id: 205, caseId: s2Case.caseId, segment: 2, kind: 'question', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -45), payload: { kind: 'ask_human', question: '两位评审均已提交独立盲审答卷。是否立即执行 **公开答卷（publish）**，或在公开前先补充边界用例？', options: [{ label: '立即公开盲审答卷', description: '广播两位评审意见并进入汇总结算' }, { label: '先补充边界单测再公开', description: '在当前工作树补齐回归用例后复核' }, '暂缓公开，等待人工补充需求'] } }),
   ];
 
   // 3. unknown 未停稳占位 + STALE_CONTROL 停案演练
@@ -326,8 +329,17 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       caseDetails: {
         [s1CaseAct.caseId]: makeCaseDetail(s1CaseAct, {
           brief: '验证活跃双泳道、当前对话优先排序、以及 cursor / casesCursor 双游标独立加载更多。',
-          members: [{ id: 'author', role: '实现者', adapter: 'agy-acp', access: 'write' }, { id: 'reviewer', role: '复核者', adapter: 'codex-gpt', access: 'read' }],
-          posts: [makePost(nowMs, { id: 101, caseId: s1CaseAct.caseId, kind: 'brief', toMembers: ['author', 'reviewer'], createdAt: isoAt(nowMs, -300), payload: { text: '已启动双泳道与双游标分页联调，请分别点击分页按钮验证互不干扰。' } })],
+          members: [
+            { id: 'author', alias: '主实现席', role: 'author', workerId: 'heavy-worker', adapter: 'agy-acp', model: 'gemini-neon', thoughtLevel: 'high', access: 'write', inlinePeer: true },
+            { id: 'reviewer', alias: '独立复核席', role: 'reviewer', workerId: 'gpt-expert', adapter: 'codex-gpt', model: 'gpt-5-codex', thoughtLevel: 'high', access: 'read', inlinePeer: false },
+          ],
+          posts: [
+            makePost(nowMs, { id: 101, caseId: s1CaseAct.caseId, segment: 1, kind: 'brief', toMembers: ['author', 'reviewer'], createdAt: isoAt(nowMs, -300), payload: { text: '已启动双泳道与双游标分页联调，请分别点击分页按钮验证互不干扰。' } }),
+            makePost(nowMs, { id: 102, caseId: s1CaseAct.caseId, segment: 1, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -260), payload: { action: 'dispatch', text: '系统控制记录：Segment #1 派发 author 写入隔离工作树。' } }),
+            makePost(nowMs, { id: 103, caseId: s1CaseAct.caseId, segment: 1, kind: 'reply', fromMember: 'reviewer', toMembers: ['author'], refPostId: 101, createdAt: isoAt(nowMs, -180), payload: { text: '第 1 轮核验发现分页尾页偶发告警未清除，请返工补齐。', parsedAction: { ok: true, implicit: false, action: { action: 'review', outcome: 'changes_requested' } } } }),
+            makePost(nowMs, { id: 104, caseId: s1CaseAct.caseId, segment: 2, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -110), payload: { action: 'rework', text: '系统控制记录：切入 Segment #2 执行原树返工。' } }),
+            makePost(nowMs, { id: 105, caseId: s1CaseAct.caseId, segment: 2, kind: 'reply', fromMember: 'author', toMembers: ['reviewer'], refPostId: 103, sourceRunId: s1Run1.runId, createdAt: isoAt(nowMs, -25), payload: { text: '已补齐目录跳过与退避复位，进入复审。', parsedAction: { ok: true, implicit: true, action: { action: 'complete', outcome: 'approved' } }, actionError: { code: 'WARN_TAIL', message: '示例动作提示：旧游标已在切换筛选时重置' } } }),
+          ],
           runs: [toEmbeddedRun(s1Run1), toEmbeddedRun(s1Run2)], workspaces: [s1WsWt], currentV: 2,
         }),
         [s1CaseAudio.caseId]: makeCaseDetail(s1CaseAudio, {
@@ -352,7 +364,11 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
         [s2Case.caseId]: makeCaseDetail(s2Case, {
           brief: '验证 waiting + blockingBlind 活跃态盲审遮罩、关联 triggerPostId 隐藏与可见 ask_human 提问展示。',
           config: { blindReview: true },
-          members: [{ id: 'author', role: '实现者', adapter: 'agy-acp', access: 'write' }, { id: 'reviewer-a', role: '盲审席 A', adapter: 'codex-gpt', access: 'read' }, { id: 'reviewer-b', role: '盲审席 B', adapter: 'hermes-acp', access: 'read' }],
+          members: [
+            { id: 'author', alias: '主写作者', role: 'author', workerId: 'heavy-worker', adapter: 'agy-acp', model: 'gemini-neon', thoughtLevel: 'high', access: 'write', inlinePeer: true },
+            { id: 'reviewer-a', alias: '盲审席 A', role: 'reviewer', workerId: 'gpt-expert', adapter: 'codex-gpt', model: 'gpt-5-codex', thoughtLevel: 'high', access: 'read', inlinePeer: false },
+            { id: 'reviewer-b', alias: '盲审席 B', role: 'reviewer', workerId: 'hermes-alt', adapter: 'hermes-acp', model: 'hermes-fast', thoughtLevel: 'medium', access: 'read', inlinePeer: false },
+          ],
           posts: s2Posts, runs: [toEmbeddedRun(s2RunPub), toEmbeddedRun(s2RunBlindA), toEmbeddedRun(s2RunBlindB)], workspaces: [s2Ws], currentQ: 202,
         }),
       },
@@ -369,10 +385,10 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       caseDetails: {
         [s3Case.caseId]: makeCaseDetail(s3Case, {
           brief: '点击「停止协作」首次将返回 STALE_CONTROL 并推进服务端 revision 至 6，自动刷新且保留冲突提示条；确认后再点一次可完成停止。',
-          config: { stopGraceMs: 8000 }, members: [{ id: 'author', role: '写作者', adapter: 'agy-acp', access: 'write' }],
+          config: { stopGraceMs: 8000 }, members: [{ id: 'author', alias: '写作者', role: 'author', workerId: 'worker', adapter: 'agy-acp', model: 'gemini-helium', thoughtLevel: 'high', access: 'write', inlinePeer: true }],
           posts: [
             makePost(nowMs, { id: 301, caseId: s3Case.caseId, segment: 2, kind: 'brief', toMembers: ['author'], createdAt: isoAt(nowMs, -400), payload: { text: '执行写操作时遭遇停稳超时，已记录 `run-unknown-01` 占位。' } }),
-            makePost(nowMs, { id: 302, caseId: s3Case.caseId, segment: 2, kind: 'system', fromMember: null, sourceRunId: s3RunUnknown.runId, requestId: null, createdAt: isoAt(nowMs, -75), payload: { text: '当前 `revision=5`。点击「停止协作」验证首次 `STALE_CONTROL` 冲突告警与版本自动推进。' } }),
+            makePost(nowMs, { id: 302, caseId: s3Case.caseId, segment: 2, kind: 'control', fromMember: null, sourceRunId: s3RunUnknown.runId, requestId: null, createdAt: isoAt(nowMs, -75), payload: { text: '当前 `revision=5`。点击「停止协作」验证首次 `STALE_CONTROL` 冲突告警与版本自动推进。', parsedAction: { ok: false, error: { code: 'STOP_WINDOW_EXPIRED', message: '停稳窗口超时，需人工核实后 release' } } } }),
           ],
           runs: [toEmbeddedRun(s3RunUnknown)], workspaces: [s3Ws], currentV: 2,
         }),

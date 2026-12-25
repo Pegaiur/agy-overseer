@@ -76,6 +76,7 @@ function bootstrapPreviewBrowser(
     let activeScenarioId = scenarios[0]!.id;
     let activeTheme: 'light' | 'dark' = 'dark';
     let activeWidthPx = 1280;
+    let activeContextMode: 'aux_pane' | 'global' = 'aux_pane';
     let currentCleanup: (() => void) | null = null;
     let currentApp: McpAppLike | null = null;
     let mountPromise: Promise<(() => void) | null> | null = null;
@@ -156,20 +157,43 @@ function bootstrapPreviewBrowser(
       const listOk = (
         nowIso: string, runs: BoardRunProjection[], cases: BoardCompactCaseProjection[],
         nextCursor: string | null, casesNextCursor: string | null, warnings?: readonly string[],
+        includeCatalog = true,
       ): McpToolResultLike =>
         okRes({
           instanceId: cloned.instanceId, conversationId: cloned.conversationId || null, asOf: nowIso,
           runs, cases, nextCursor, casesNextCursor,
-          workspaces: cloned.workspaces, workers: cloned.workers, workersStatus: cloned.workersStatus,
           activeRunCount: cloned.activeRunCount, activeCaseCount: cloned.activeCaseCount,
           waitingCaseCount: cloned.waitingCaseCount, unresolvedUnknownCount: cloned.unresolvedUnknownCount,
-          hasConversationContext: cloned.hasConversationContext, workerWarnings: warnings ?? [],
+          hasConversationContext: cloned.hasConversationContext,
+          ...(includeCatalog
+            ? {
+                workspaces: cloned.workspaces,
+                workers: cloned.workers,
+                workersStatus: cloned.workersStatus,
+                workerWarnings: warnings ?? [],
+              }
+            : {}),
         } satisfies BoardListPayload);
 
       return {
         async connect() { return { preview: true }; },
-        getHostCapabilities() { return { serverTools: {} }; },
+        getHostCapabilities() {
+          return activeContextMode === 'aux_pane'
+            ? { serverTools: {}, updateModelContext: {} }
+            : { serverTools: {} };
+        },
         getHostContext,
+        async updateModelContext(params) {
+          const blocks = Array.isArray(params?.content) ? params.content : [];
+          if (blocks.length === 0) {
+            hintEl.textContent = '[模拟宿主 updateModelContext] 已显式清除对话上下文（content: []）。';
+          } else {
+            const first = blocks[0];
+            const label = first?._meta?.['com.google.antigravity/ui']?.label ?? '未命名胶囊';
+            hintEl.textContent = `[模拟宿主 updateModelContext] 已挂载上下文胶囊：${label}`;
+          }
+          return { ok: true };
+        },
         async request(req) {
           if (req.method === 'com.google.antigravity/toggle-aux-pane') {
             const uri = typeof req.params?.['uri'] === 'string' ? req.params['uri'] : '';
@@ -185,6 +209,7 @@ function bootstrapPreviewBrowser(
           const nowIso = new Date().toISOString();
 
           if (name === 'overseer_board_list') {
+            const includeCatalog = args['includeCatalog'] !== false;
             const hasFilter = (typeof args['scope'] === 'string' && args['scope'] !== 'all') || Boolean(args['adapter'] || args['status'] || args['projectId'] || args['threadId']);
             if (cloned.failOnFilterOrRefresh) {
               if (hasFilter) {
@@ -196,21 +221,21 @@ function bootstrapPreviewBrowser(
                 errorLatched = { code: 'PREVIEW_REFRESH_FAILED', message: '模拟服务端离线，刷新看板列表失败（点击「重置状态」可恢复空态）' };
                 return errRes(errorLatched.code, errorLatched.message);
               }
-              return errorLatched ? errRes(errorLatched.code, errorLatched.message) : listOk(nowIso, [], [], null, null, cloned.workerWarnings);
+              return errorLatched ? errRes(errorLatched.code, errorLatched.message) : listOk(nowIso, [], [], null, null, cloned.workerWarnings, includeCatalog);
             }
             const matchedRuns = filterRuns(cloned.runPages.flatMap((p) => p), args);
             const matchedCases = filterCases(cloned.casePages.flatMap((p) => p), args);
             if (typeof args['cursor'] === 'string') {
               const { page, nextCursor } = slicePage(matchedRuns, Number(args['cursor'].replace('runs-page-', '')) - 1, runPageSize, 'runs-page-');
-              return listOk(nowIso, guardListRuns(page, new Set()), [], nextCursor, null);
+              return listOk(nowIso, guardListRuns(page, new Set()), [], nextCursor, null, undefined, includeCatalog);
             }
             if (typeof args['casesCursor'] === 'string') {
               const { page, nextCursor } = slicePage(matchedCases, Number(args['casesCursor'].replace('cases-page-', '')) - 1, casePageSize, 'cases-page-');
-              return listOk(nowIso, [], page, null, nextCursor);
+              return listOk(nowIso, [], page, null, nextCursor, undefined, includeCatalog);
             }
             const rFirst = slicePage(matchedRuns, 0, runPageSize, 'runs-page-');
             const cFirst = slicePage(matchedCases, 0, casePageSize, 'cases-page-');
-            return listOk(nowIso, guardListRuns(rFirst.page, new Set(cFirst.page.map((c) => c.caseId))), cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings);
+            return listOk(nowIso, guardListRuns(rFirst.page, new Set(cFirst.page.map((c) => c.caseId))), cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings, includeCatalog);
           }
 
           if (name === 'overseer_board_detail') {
@@ -312,7 +337,15 @@ function bootstrapPreviewBrowser(
       darkBtn.setAttribute('aria-pressed', String(activeTheme === 'dark'));
       wideBtn.setAttribute('aria-pressed', String(activeWidthPx >= 920));
       narrowBtn.setAttribute('aria-pressed', String(activeWidthPx < 920));
+      auxCtxBtn.setAttribute('aria-pressed', String(activeContextMode === 'aux_pane'));
+      globalCtxBtn.setAttribute('aria-pressed', String(activeContextMode === 'global'));
       hintEl.textContent = scenarios.find((s) => s.id === activeScenarioId)?.hint ?? '';
+    };
+
+    const applyContextMode = (mode: 'aux_pane' | 'global'): void => {
+      activeContextMode = mode;
+      syncTopbarUi();
+      currentApp?.onhostcontextchanged?.(getHostContext());
     };
 
     const applyTheme = (theme: 'light' | 'dark'): void => {
@@ -387,9 +420,11 @@ function bootstrapPreviewBrowser(
     const darkBtn = makeBtn({ 'data-preview-theme': 'dark' }, '深色', () => applyTheme('dark'));
     const wideBtn = makeBtn({ 'data-preview-width-btn': '1280' }, '宽屏 1280px', () => applyWidth(1280));
     const narrowBtn = makeBtn({ 'data-preview-width-btn': '420' }, '窄栏 420px', () => applyWidth(420));
+    const auxCtxBtn = makeBtn({ 'data-preview-context-mode': 'aux_pane' }, 'aux_pane (可挂载)', () => applyContextMode('aux_pane'));
+    const globalCtxBtn = makeBtn({ 'data-preview-context-mode': 'global' }, 'global (仅复制)', () => applyContextMode('global'));
     const resetBtn = makeBtn({ 'data-preview-action': 'reset' }, '重置状态', () => { void mountScenario(activeScenarioId); });
     const controlsGroup = el('div', { class: 'ov-preview-actions' });
-    for (const ctrl of [scenarioSelect, lightBtn, darkBtn, wideBtn, narrowBtn, resetBtn]) controlsGroup.appendChild(ctrl);
+    for (const ctrl of [scenarioSelect, lightBtn, darkBtn, wideBtn, narrowBtn, auxCtxBtn, globalCtxBtn, resetBtn]) controlsGroup.appendChild(ctrl);
     topRow.appendChild(controlsGroup);
 
     const hintEl = el('p', { class: 'ov-preview-hint', 'data-preview-hint': 'true' }, '');

@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { CaseDetailView } from './components/CaseDetailView.tsx';
 import { CatalogDrawers } from './components/CatalogDrawers.tsx';
+import { ContextPreviewModal } from './components/ContextPreviewModal.tsx';
 import { LiveClockContext, createLiveClock, type LiveClockStore } from './components/live-clock.tsx';
 import { MasterList } from './components/MasterList.tsx';
 import { RunDetailView } from './components/RunDetailView.tsx';
@@ -64,9 +65,11 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
     };
   }, [narrowView]);
 
-  // 窄栏详情态按 Esc 快速退回所属协作或列表
+  const hasPreviewModal = snapshot.canUpdateModelContext && snapshot.pendingContextDraft !== null;
+
+  // Esc 优先关闭上下文预览弹窗，其次在窄栏详情态退回所属协作或列表
   useEffect(() => {
-    if (snapshot.isWideLayout || narrowView !== 'detail') return;
+    if (!hasPreviewModal && (snapshot.isWideLayout || narrowView !== 'detail')) return;
     const doc = (
       globalThis as unknown as {
         readonly document?: {
@@ -78,14 +81,18 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
     if (!doc?.addEventListener) return;
     const onKeyDown = (ev: KeyboardEvent): void => {
       if (ev.key === 'Escape') {
-        controller.goBackNarrow();
+        if (hasPreviewModal) {
+          controller.closeContextPreview();
+        } else {
+          controller.goBackNarrow();
+        }
       }
     };
     doc.addEventListener('keydown', onKeyDown);
     return () => {
       doc.removeEventListener?.('keydown', onKeyDown);
     };
-  }, [controller, snapshot.isWideLayout, narrowView]);
+  }, [controller, hasPreviewModal, snapshot.isWideLayout, narrowView]);
 
   const clock = liveClock ?? DEFAULT_SSR_CLOCK;
 
@@ -96,6 +103,7 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
         data-renderer="react19"
         data-snapshot-version={String(snapshot.version)}
         data-layout={snapshot.isWideLayout ? 'wide' : 'narrow'}
+        data-context-capable={String(snapshot.canUpdateModelContext)}
         data-narrow-view={narrowView}
         data-scope={snapshot.filters.scope}
         data-view-mode={snapshot.filters.viewMode}
@@ -130,6 +138,8 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
             )}
           </aside>
         </div>
+
+        <ContextPreviewModal snapshot={snapshot} controller={controller} />
       </section>
     </LiveClockContext.Provider>
   );

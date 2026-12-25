@@ -22,6 +22,8 @@ export {
 export {
   applyArtifactSliceToBuffer,
   compareCaseAuthority,
+  invalidateStalePendingContextDraft,
+  isContextDraftStillValid,
   isRunDetailStale,
   mergeBoardSnapshot,
   mergeCaseDetailProjection,

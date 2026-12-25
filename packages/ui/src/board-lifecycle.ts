@@ -1,9 +1,11 @@
 // packages/ui/src/board-lifecycle.ts — 统一看板宿主回调、轮询、布局断点与清理生命周期
 
 import type { BoardController } from './controller.ts';
+import { isActiveRun } from './formatters.ts';
 import {
   WIDE_LAYOUT_BREAKPOINT_PX,
   applyHostThemeAndStyles,
+  hasUpdateModelContextCapability,
   type HostContextLike,
   type McpAppLike,
   type UiDocumentLike,
@@ -15,6 +17,19 @@ import type { BoardState } from './state-store.ts';
 
 export const BOARD_POLL_INTERVAL_MS = 3_000;
 export const BOARD_TICK_INTERVAL_MS = 1_000;
+export const IDLE_POLL_SKIP_TICKS = 2;
+
+/** 纯判定当前看板是否存在活跃任务（运行中 Run 或进行中 Case），用于 3s ↔ ~9s 空闲退避决策。 */
+export function hasActiveBoardWork(
+  state: Pick<BoardState, 'activeRunCount' | 'activeCaseCount' | 'runs' | 'cases'>,
+): boolean {
+  return (
+    (typeof state.activeRunCount === 'number' && state.activeRunCount > 0) ||
+    (typeof state.activeCaseCount === 'number' && state.activeCaseCount > 0) ||
+    state.runs.some((r) => isActiveRun(r)) ||
+    state.cases.some((c) => c.state === 'running')
+  );
+}
 
 export interface ResolvedBoardMountEnv {
   readonly doc: UiDocumentLike;
@@ -125,12 +140,20 @@ export async function attachBoardLifecycle(
     };
     applyHostThemeAndStyles(mergedCtx, doc);
     const nextWide = readViewportWidth(win, doc, root, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
-    controller.syncHostState({ isWideLayout: nextWide });
+    controller.syncHostState({
+      isWideLayout: nextWide,
+      canUpdateModelContext: hasUpdateModelContextCapability(app),
+    });
   };
+
+  let idleSkippedTicks = 0;
+  let seenResetSeq = state.pollBackoffResetSeq;
 
   const onVisibilityChange = (): void => {
     if (isDisposed()) return;
     if (doc.visibilityState !== 'hidden' && state.hasServerTools) {
+      idleSkippedTicks = 0;
+      seenResetSeq = state.pollBackoffResetSeq;
       void controller.refreshList({ silent: true });
     }
   };
@@ -166,6 +189,20 @@ export async function attachBoardLifecycle(
   const pollTimer = scheduleInterval(() => {
     if (isDisposed()) return;
     if (doc.visibilityState === 'hidden' || !state.hasServerTools) return;
+    if (state.pollBackoffResetSeq !== seenResetSeq) {
+      seenResetSeq = state.pollBackoffResetSeq;
+      idleSkippedTicks = 0;
+    }
+    if (hasActiveBoardWork(state)) {
+      idleSkippedTicks = 0;
+      void controller.refreshList({ silent: true });
+      return;
+    }
+    if (idleSkippedTicks < IDLE_POLL_SKIP_TICKS) {
+      idleSkippedTicks += 1;
+      return;
+    }
+    idleSkippedTicks = 0;
     void controller.refreshList({ silent: true });
   }, BOARD_POLL_INTERVAL_MS);
 
@@ -208,6 +245,7 @@ export async function attachBoardLifecycle(
   }
   const synced = controller.syncHostState({
     hasServerTools: Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function',
+    canUpdateModelContext: hasUpdateModelContextCapability(app),
     isWideLayout: readViewportWidth(win, doc, root, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX,
   });
   if (!synced) {

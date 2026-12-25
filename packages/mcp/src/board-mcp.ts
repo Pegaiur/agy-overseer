@@ -6,6 +6,7 @@ import type { RuntimeLayout } from '@ovsr/platform';
 import {
   InvalidParamsError,
   assertClosedKeys,
+  assertOptionalBoolean,
   assertOptionalPositiveInt,
   assertOptionalString,
   assertPlainObject,
@@ -29,6 +30,7 @@ const BOARD_LIST_KEYS = new Set([
   'cursor',
   'casesCursor',
   'limit',
+  'includeCatalog',
 ]);
 const BOARD_DETAIL_RUN_KEYS = new Set(['runId']);
 const BOARD_DETAIL_ARTIFACT_KEYS = new Set(['runId', 'artifactKind', 'offset', 'limit']);
@@ -182,6 +184,7 @@ export function validateBoardListInput(raw: unknown): Record<string, unknown> {
     }
   }
   assertOptionalPositiveInt(obj['limit'], 'limit', 1, 50);
+  assertOptionalBoolean(obj['includeCatalog'], 'includeCatalog');
   return obj;
 }
 

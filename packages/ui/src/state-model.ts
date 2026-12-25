@@ -7,6 +7,7 @@ import type {
   BoardRunProjection,
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
+import type { AttachedModelContextCapsule, HostContextDraft } from './host-context.ts';
 
 export type BoardScope = 'all' | 'conversation';
 export type BoardViewMode = 'mixed' | 'cases' | 'runs';
@@ -64,7 +65,11 @@ export interface BoardState {
   bootstrapReceived: boolean;
   fullListReceived: boolean;
   hasServerTools: boolean;
+  canUpdateModelContext: boolean;
   isWideLayout: boolean;
+  pollBackoffResetSeq: number;
+  attachedContext: AttachedModelContextCapsule | null;
+  pendingContextDraft: HostContextDraft | null;
   showAllHistory: boolean;
   unknownLoadedOnly: boolean;
   activeDrawer: BoardDrawerKind;
@@ -98,6 +103,7 @@ export interface BoardState {
   runDetails: Map<string, BoardRunDetailProjection>;
   caseDetails: Map<string, BoardCaseDetailProjection>;
   staleCaseDetailIds: Set<string>;
+  forceFullCaseDetailIds: Set<string>;
   incompleteCaseDetailIds: Set<string>;
   artifactBuffers: Map<string, ArtifactBufferState>;
 }
@@ -132,7 +138,11 @@ export function createInitialBoardState(): BoardState {
     bootstrapReceived: false,
     fullListReceived: false,
     hasServerTools: false,
+    canUpdateModelContext: false,
     isWideLayout: false,
+    pollBackoffResetSeq: 0,
+    attachedContext: null,
+    pendingContextDraft: null,
     showAllHistory: false,
     unknownLoadedOnly: false,
     activeDrawer: 'none',
@@ -166,6 +176,7 @@ export function createInitialBoardState(): BoardState {
     runDetails: new Map(),
     caseDetails: new Map(),
     staleCaseDetailIds: new Set(),
+    forceFullCaseDetailIds: new Set(),
     incompleteCaseDetailIds: new Set(),
     artifactBuffers: new Map(),
   };
@@ -184,6 +195,7 @@ export function buildBoardListParams(
     readonly cursor?: string | null;
     readonly casesCursor?: string | null;
     readonly limit?: number;
+    readonly includeCatalog?: boolean;
   } = {},
 ): Record<string, unknown> {
   const params: Record<string, unknown> = {
@@ -201,6 +213,9 @@ export function buildBoardListParams(
   }
   if (typeof options.limit === 'number' && Number.isInteger(options.limit)) {
     params['limit'] = options.limit;
+  }
+  if (typeof options.includeCatalog === 'boolean') {
+    params['includeCatalog'] = options.includeCatalog;
   }
   return params;
 }

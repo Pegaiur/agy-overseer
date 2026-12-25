@@ -75,10 +75,28 @@ export interface HostContextLike {
   };
 }
 
+export interface HostModelContextUiMeta {
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface HostModelContextTextBlock {
+  readonly type: 'text';
+  readonly text: string;
+  readonly _meta?: {
+    readonly 'com.google.antigravity/ui'?: HostModelContextUiMeta;
+  };
+}
+
+export interface HostUpdateModelContextParams {
+  readonly content: readonly HostModelContextTextBlock[];
+}
+
 export interface HostCapabilitiesLike {
   readonly serverTools?: unknown;
   readonly openLinks?: unknown;
   readonly displayModes?: readonly string[];
+  readonly updateModelContext?: unknown;
 }
 
 export interface McpToolResultLike {
@@ -98,6 +116,7 @@ export interface McpAppLike {
     readonly name: string;
     readonly arguments?: Readonly<Record<string, unknown>>;
   }): Promise<McpToolResultLike>;
+  updateModelContext?(params: HostUpdateModelContextParams): Promise<unknown>;
   request?(
     req: {
       readonly method: string;
@@ -105,6 +124,13 @@ export interface McpAppLike {
     },
     resultSchema?: unknown,
   ): Promise<unknown>;
+}
+
+/** 独立检测当前宿主是否开放 updateModelContext 能力（严格与 920px 宽窄布局解耦）。 */
+export function hasUpdateModelContextCapability(app: McpAppLike | null | undefined): boolean {
+  if (!app || typeof app.updateModelContext !== 'function') return false;
+  const caps = app.getHostCapabilities?.();
+  return Boolean(caps?.updateModelContext);
 }
 
 export interface OpenAuxFileViewResult {

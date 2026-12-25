@@ -509,7 +509,23 @@ export class MiniElement extends MiniNode implements UiElementLike {
   }
 
   querySelectorAll(selector: string): MiniElement[] {
-    const parts = selector.trim().split(/\s+/).filter(Boolean);
+    const parts: string[] = [];
+    let cur = '';
+    let inQuotes = false;
+    for (const ch of selector.trim()) {
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        cur += ch;
+      } else if (!inQuotes && /\s/.test(ch)) {
+        if (cur.length > 0) {
+          parts.push(cur);
+          cur = '';
+        }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.length > 0) parts.push(cur);
     if (parts.length === 0) return [];
     let roots: MiniElement[] = [this];
     for (const part of parts) {

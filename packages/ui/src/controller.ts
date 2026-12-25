@@ -10,10 +10,18 @@ import {
   type ParsedToolResponse,
 } from './controller-detail.ts';
 import type { McpAppLike, McpToolResultLike } from './host-bridge.ts';
+import {
+  attachHostModelContext,
+  clearHostModelContext,
+  validateHostContextDraft,
+  type HostContextDraft,
+  type HostModelContextOpResult,
+} from './host-context.ts';
 import { createBoardRpcQueue } from './rpc-queue.ts';
 import {
   bumpBoardStateVersion,
   getBoardViewSnapshot,
+  isContextDraftStillValid,
   mergeBoardSnapshot,
   type BoardCaseTab,
   type BoardDrawerKind,
@@ -77,7 +85,7 @@ export interface BoardControllerOptions {
 }
 
 export type BoardHostStatePatch = Partial<
-  Pick<BoardState, 'hasServerTools' | 'isWideLayout'>
+  Pick<BoardState, 'hasServerTools' | 'canUpdateModelContext' | 'isWideLayout'>
 >;
 
 export interface BoardController {
@@ -106,6 +114,13 @@ export interface BoardController {
   stopCase(caseId: string): Promise<void>;
   openScene(target: { readonly runId: string } | { readonly caseId: string }): Promise<void>;
   openFileView(runId: string, kind: 'report' | 'diff'): Promise<void>;
+  openContextPreview(draft: HostContextDraft): boolean;
+  closeContextPreview(): void;
+  validateContextDraftForUse(
+    draft: HostContextDraft,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: string };
+  attachModelContext(draft: HostContextDraft): Promise<HostModelContextOpResult>;
+  clearModelContext(): Promise<HostModelContextOpResult>;
   toggleShowAllHistory(): void;
   toggleUnknownLoadedOnly(force?: boolean): void;
   setActiveDrawer(drawer: BoardDrawerKind): void;
@@ -153,6 +168,17 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     let changed = false;
     if (patch.hasServerTools !== undefined && patch.hasServerTools !== state.hasServerTools) {
       state.hasServerTools = patch.hasServerTools;
+      changed = true;
+    }
+    if (
+      patch.canUpdateModelContext !== undefined &&
+      patch.canUpdateModelContext !== state.canUpdateModelContext
+    ) {
+      state.canUpdateModelContext = patch.canUpdateModelContext;
+      if (!patch.canUpdateModelContext) {
+        // 仅关闭未确认预览弹窗，保留 attachedContext 以便切回具备能力的视图时仍可显式清除宿主胶囊
+        state.pendingContextDraft = null;
+      }
       changed = true;
     }
     if (patch.isWideLayout !== undefined && patch.isWideLayout !== state.isWideLayout) {
@@ -208,6 +234,86 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     }
   }
 
+  function validateContextDraftForUse(
+    draft: HostContextDraft,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+    const checked = validateHostContextDraft(draft);
+    if (!checked.ok) {
+      state.pendingContextDraft = null;
+      state.errorBanner = checked.reason;
+      commitState();
+      return checked;
+    }
+    if (!isContextDraftStillValid(state, draft)) {
+      const targetLabel = draft.sourceCaseId ?? draft.label;
+      const reason = `协作 ${targetLabel} 状态或详情完整性已变化，过期草稿不可使用，请刷新详情后重试。`;
+      state.pendingContextDraft = null;
+      state.errorBanner = reason;
+      commitState();
+      return { ok: false, reason };
+    }
+    return { ok: true };
+  }
+
+  function openContextPreview(draft: HostContextDraft): boolean {
+    if (isDisposed()) return false;
+    const checked = validateContextDraftForUse(draft);
+    if (!checked.ok) {
+      return false;
+    }
+    if (!state.canUpdateModelContext) {
+      state.statusBanner = '当前宿主视图不支持挂载对话上下文，可使用纯文本复制。';
+      commitState();
+      return false;
+    }
+    state.pendingContextDraft = draft;
+    commitState();
+    return true;
+  }
+
+  function closeContextPreview(): void {
+    if (isDisposed() || state.pendingContextDraft === null) return;
+    state.pendingContextDraft = null;
+    commitState();
+  }
+
+  async function attachModelContext(draft: HostContextDraft): Promise<HostModelContextOpResult> {
+    if (isDisposed()) return { ok: false, reason: '看板已卸载。' };
+    const checked = validateContextDraftForUse(draft);
+    if (!checked.ok) {
+      return checked;
+    }
+    const result = await attachHostModelContext(app, draft);
+    if (isDisposed()) return result;
+    if (result.ok && result.capsule) {
+      state.attachedContext = result.capsule;
+      state.pendingContextDraft = null;
+      state.errorBanner = null;
+      state.statusBanner = `已挂载上下文胶囊：${result.capsule.label}`;
+      commitState();
+      return result;
+    }
+    state.errorBanner = result.ok ? null : result.reason;
+    commitState();
+    return result;
+  }
+
+  async function clearModelContext(): Promise<HostModelContextOpResult> {
+    if (isDisposed()) return { ok: false, reason: '看板已卸载。' };
+    const result = await clearHostModelContext(app);
+    if (isDisposed()) return result;
+    if (result.ok) {
+      state.attachedContext = null;
+      state.errorBanner = null;
+      state.statusBanner = '已清除挂载的对话上下文。';
+      commitState();
+      return result;
+    }
+    state.errorBanner = result.reason;
+    commitState();
+    return result;
+  }
+
   return {
     subscribe,
     getSnapshot,
@@ -225,6 +331,11 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     stopCase: actions.stopCase,
     openScene: actions.openScene,
     openFileView: actions.openFileView,
+    openContextPreview,
+    closeContextPreview,
+    validateContextDraftForUse,
+    attachModelContext,
+    clearModelContext,
     toggleShowAllHistory: actions.toggleShowAllHistory,
     toggleUnknownLoadedOnly: actions.toggleUnknownLoadedOnly,
     setActiveDrawer: actions.setActiveDrawer,

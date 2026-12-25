@@ -1,15 +1,15 @@
-// packages/ui/src/components/CaseDetailView.tsx — Case 详情（窄栏防失明返回条、4 语义 Tab、等待/占位红框与盲审闭环遮罩）
+// packages/ui/src/components/CaseDetailView.tsx — Case 详情（窄栏防失明返回条、4 语义 Tab、席位角色卡、时间线、占位红框与上下文联动）
 
 import { useMemo } from 'react';
 import type {
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
+  BoardSuggestedAction,
 } from '@ovsr/protocol/ui';
 import {
   BLIND_MASK_NOTICE,
   computeBlindHiddenSets,
-  extractLatestVisibleAskHumanQuestion,
-  isPostBlindHidden,
+  extractLatestVisibleAskHuman,
   isRunBlindHidden,
 } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
@@ -21,8 +21,15 @@ import {
   resolveCaseOccupancySummary,
   resolveUnresolvedRunIds,
 } from '../formatters.ts';
-import type { BoardCaseTab, BoardViewSnapshot } from '../state-store.ts';
-import { LiveTime, NarrowDrillBar } from './live-clock.tsx';
+import {
+  buildAskHumanContextDraft,
+  buildCaseActionContextDraft,
+  type HostContextBuildResult,
+} from '../host-context.ts';
+import { compareCaseAuthority, type BoardCaseTab, type BoardViewSnapshot } from '../state-store.ts';
+import { CaseSeatCards } from './CaseSeatCards.tsx';
+import { CaseTimeline } from './CaseTimeline.tsx';
+import { LiveTime, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
 export interface CaseDetailViewProps {
@@ -31,18 +38,12 @@ export interface CaseDetailViewProps {
   readonly controller: BoardController;
 }
 
-function readPostBodyText(payload: Readonly<Record<string, unknown>>): string {
-  for (const key of ['text', 'summary', 'question', 'message', 'activityText'] as const) {
-    const val = payload[key];
-    if (typeof val === 'string' && val.length > 0) return val;
-  }
-  return '';
-}
-
 export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewProps) {
   const full: BoardCaseDetailProjection | null = snapshot.caseDetails[caseId] ?? null;
+  const listCase: BoardCompactCaseProjection | null =
+    snapshot.cases.find((c) => c.caseId === caseId) ?? null;
   const compact: BoardCompactCaseProjection | null =
-    full ?? snapshot.cases.find((c) => c.caseId === caseId) ?? null;
+    listCase && full ? (compareCaseAuthority(listCase, full) > 0 ? listCase : full) : (full ?? listCase);
 
   const blindSets = useMemo(() => {
     if (!full) {
@@ -74,7 +75,11 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
             {snapshot.detailError ? '协作详情加载失败，请返回列表或重试。' : '协作详情加载中…'}
             {snapshot.detailError ? (
               <div style={{ marginTop: 8 }}>
-                <button type="button" className="ov-btn" onClick={() => void controller.selectCase(caseId)}>
+                <button
+                  type="button"
+                  className="ov-btn"
+                  onClick={() => void controller.selectCase(caseId)}
+                >
                   重试加载
                 </button>
               </div>
@@ -89,6 +94,13 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
   const unresolvedIds = resolveUnresolvedRunIds(compact);
   const suggested = extractSuggestedActions(compact);
   const postsIncomplete = snapshot.incompleteCaseDetailIds.includes(caseId);
+  const detailStale =
+    snapshot.staleCaseDetailIds.includes(caseId) ||
+    (full !== null &&
+      listCase !== null &&
+      (compareCaseAuthority(listCase, full) > 0 ||
+        listCase.revision !== full.revision ||
+        listCase.segment !== full.segment));
 
   const unresolvedIdSet = new Set(unresolvedIds);
   const occupancy = resolveCaseOccupancySummary({
@@ -105,8 +117,53 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
     hasOccupancy: showOccupancy,
   } = occupancy;
 
-  const askHumanQuestion =
-    full && !postsIncomplete ? extractLatestVisibleAskHumanQuestion(full.posts, compact, full.runs) : null;
+  const askHumanInfo =
+    full && !postsIncomplete && !detailStale
+      ? extractLatestVisibleAskHuman(full.posts, compact, full.runs)
+      : null;
+
+  const deliverContextDraft = (built: HostContextBuildResult): void => {
+    if (!built.ok) {
+      controller.notifyStatus(built.reason);
+      return;
+    }
+    if (snapshot.canUpdateModelContext) {
+      controller.openContextPreview(built.draft);
+      return;
+    }
+    void copyPlainText(built.draft.text).then((ok) => {
+      controller.notifyStatus(
+        ok
+          ? `已复制自然语言参考：${built.draft.label}`
+          : `自然语言参考已就绪（${built.draft.label}），当前环境不支持自动写入剪贴板。`,
+      );
+    });
+  };
+
+  const handleSuggestedAction = (action: BoardSuggestedAction): void => {
+    deliverContextDraft(
+      buildCaseActionContextDraft({
+        caseItem: compact,
+        action,
+        caseDetail: full,
+        globalRuns: snapshot.runs,
+      }),
+    );
+  };
+
+  const handleAskHumanOption = (postId?: number, optionLabel?: string): void => {
+    if (!full) return;
+    deliverContextDraft(
+      buildAskHumanContextDraft({
+        caseItem: compact,
+        caseDetail: full,
+        postsIncomplete,
+        detailStale,
+        postId,
+        selectedOption: optionLabel,
+      }),
+    );
+  };
 
   const tabs: readonly { readonly id: BoardCaseTab; readonly label: string; readonly count: number | null }[] = [
     { id: 'overview', label: '概览', count: null },
@@ -148,6 +205,16 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           </div>
 
           <div className="ov-detail-actions">
+            {showOccupancy ? (
+              <button
+                type="button"
+                className="ov-btn"
+                data-action={snapshot.canUpdateModelContext ? 'attach-release-checklist' : 'copy-release-checklist'}
+                onClick={() => handleSuggestedAction('release')}
+              >
+                {snapshot.canUpdateModelContext ? '挂载停稳核查清单' : '复制停稳核查清单'}
+              </button>
+            ) : null}
             <button
               type="button"
               className="ov-btn"
@@ -197,23 +264,68 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           >
             <h4>{exitDisplay.meta.waitingPanelTitle}</h4>
             <p className="ov-waiting-reason">原因：{exitDisplay.reason}</p>
-            {full && postsIncomplete ? (
-              <p className="ov-waiting-incomplete" data-posts-incomplete="true">
-                协作时间线续页未完整加载至末页，暂不展示可能已过期的历史提问，请刷新重试。
+            {full && (postsIncomplete || detailStale) ? (
+              <p
+                className="ov-waiting-incomplete"
+                data-posts-incomplete={postsIncomplete ? 'true' : undefined}
+                data-detail-stale={detailStale ? 'true' : undefined}
+              >
+                {postsIncomplete
+                  ? '协作时间线续页未完整加载至末页，暂不展示可能已过期的历史提问，请刷新重试。'
+                  : '协作状态已更新，详情尚未同步至最新版本，暂不展示可能已过期的历史提问与选项，请刷新重试。'}
               </p>
-            ) : askHumanQuestion ? (
+            ) : askHumanInfo ? (
               <div className="ov-ask-box" data-ask-human-question="true">
-                <strong>待人工回复的问题：</strong>
-                <SafeMarkdown source={askHumanQuestion} />
+                <div className="ov-section-head">
+                  <strong>待人工回复的问题：</strong>
+                  <button
+                    type="button"
+                    className="ov-btn ov-btn-ghost"
+                    data-action={snapshot.canUpdateModelContext ? 'attach-ask-human-draft' : 'copy-ask-human-draft'}
+                    onClick={() => handleAskHumanOption(askHumanInfo.postId)}
+                  >
+                    {snapshot.canUpdateModelContext ? '挂载回复草稿' : '复制回复草稿'}
+                  </button>
+                </div>
+                <SafeMarkdown source={askHumanInfo.question} />
+                {askHumanInfo.options.length > 0 ? (
+                  <div className="ov-ask-options" data-waiting-ask-options="true">
+                    <span className="ov-subtle">
+                      候选方案（只读草稿，点击{snapshot.canUpdateModelContext ? '预览挂载' : '复制纯文本'}）：
+                    </span>
+                    <div className="ov-ask-option-list">
+                      {askHumanInfo.options.map((opt) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          className="ov-ask-option-btn"
+                          data-waiting-ask-option={opt.label}
+                          onClick={() => handleAskHumanOption(askHumanInfo.postId, opt.label)}
+                        >
+                          <strong>{opt.label}</strong>
+                          {opt.description ? <span className="ov-subtle">{opt.description}</span> : null}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
             {suggested.length > 0 ? (
               <div className="ov-suggested-actions">
-                <span className="ov-muted">主对话建议动作：</span>
+                <span className="ov-muted">
+                  主对话建议动作（点击{snapshot.canUpdateModelContext ? '预览挂载上下文' : '复制自然语言提示'}）：
+                </span>
                 {suggested.map((act) => (
-                  <span key={act.action} className="ov-badge ov-suggested-badge" data-suggested-action={act.action}>
+                  <button
+                    key={act.action}
+                    type="button"
+                    className="ov-badge ov-suggested-badge ov-suggested-btn"
+                    data-suggested-action={act.action}
+                    onClick={() => handleSuggestedAction(act.action)}
+                  >
                     {act.label}
-                  </span>
+                  </button>
                 ))}
               </div>
             ) : null}
@@ -275,75 +387,27 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               </section>
             ) : null}
 
-            {full && full.members.length > 0 ? (
-              <section className="ov-section">
-                <h4>协作席位（{full.members.length}）</h4>
-                <div className="ov-seat-grid">
-                  {full.members.map((m, idx) => {
-                    const id = String(m['id'] ?? `seat-${idx + 1}`);
-                    return (
-                      <div key={id} className="ov-seat-card">
-                        <strong>{id}</strong>
-                        <span className="ov-subtle ov-mono">
-                          {String(m['role'] ?? 'member')} · {String(m['adapter'] ?? '默认')} ({String(m['access'] ?? 'read')})
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            ) : null}
+            {full ? <CaseSeatCards compact={compact} full={full} blindSets={blindSets} /> : null}
           </>
         ) : null}
 
         {snapshot.activeCaseTab === 'timeline' ? (
-          <section className="ov-section">
-            <h4>协作时间线（{full ? full.posts.length : 0}）</h4>
-            {!full || full.posts.length === 0 ? (
+          full ? (
+            <CaseTimeline
+              caseItem={full}
+              blindSets={blindSets}
+              postsIncomplete={postsIncomplete}
+              detailStale={detailStale}
+              canUpdateModelContext={snapshot.canUpdateModelContext}
+              onSelectRun={(runId) => void controller.selectRun(runId, { fromCaseId: compact.caseId })}
+              onSelectAskOption={(postId, optionLabel) => handleAskHumanOption(postId, optionLabel)}
+            />
+          ) : (
+            <section className="ov-section">
+              <h4>协作时间线（0）</h4>
               <p className="ov-muted">暂无时间线记录。</p>
-            ) : (
-              <ol className="ov-case-post-list">
-                {full.posts.map((post) => {
-                  const blind = isPostBlindHidden(
-                    post, compact, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds,
-                  );
-                  const bodyText = blind ? '' : readPostBodyText(post.payload);
-                  return (
-                    <li
-                      key={post.id}
-                      className={`ov-post-item${blind ? ' is-blind-hidden' : ''}`}
-                      data-post-id={String(post.id)}
-                      data-post-kind={post.kind}
-                      data-blind-hidden={String(blind)}
-                    >
-                      <div className="ov-post-head">
-                        <span className="ov-post-meta">
-                          #{post.id} · seg {post.segment} · {post.kind} · {post.fromMember ?? 'system'}
-                        </span>
-                        <div className="ov-chips">
-                          {post.sourceRunId ? (
-                            <button
-                              type="button"
-                              className="ov-link-btn"
-                              onClick={() => void controller.selectRun(post.sourceRunId!, { fromCaseId: compact.caseId })}
-                            >
-                              {post.sourceRunId}
-                            </button>
-                          ) : null}
-                          <LiveTime iso={post.createdAt} className="ov-post-meta" />
-                        </div>
-                      </div>
-                      {blind ? (
-                        <p className="ov-blind-notice">{BLIND_MASK_NOTICE}</p>
-                      ) : bodyText.length > 0 ? (
-                        <SafeMarkdown source={bodyText} />
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ol>
-            )}
-          </section>
+            </section>
+          )
         ) : null}
 
         {snapshot.activeCaseTab === 'runs' ? (

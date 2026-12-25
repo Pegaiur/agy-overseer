@@ -11,6 +11,7 @@ import {
   isEphemeralBoardRun,
   resolveRunExecutionSpecs,
 } from '../formatters.ts';
+import { buildRunSummaryContextDraft } from '../host-context.ts';
 import { artifactBufferKey, type BoardRunTab, type BoardViewSnapshot } from '../state-store.ts';
 import { DiffViewer } from './DiffViewer.tsx';
 import { LiveElapsed, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
@@ -148,6 +149,29 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
     });
   };
 
+  const handleRunContextAction = (): void => {
+    const built = buildRunSummaryContextDraft({
+      run,
+      parentCase,
+      parentCaseDetail,
+    });
+    if (!built.ok) {
+      controller.notifyStatus(built.reason);
+      return;
+    }
+    if (snapshot.canUpdateModelContext) {
+      controller.openContextPreview(built.draft);
+      return;
+    }
+    void copyPlainText(built.draft.text).then((ok) => {
+      controller.notifyStatus(
+        ok
+          ? `已复制运行摘要参考：${run.runId}`
+          : `运行摘要参考已就绪（${run.runId}），当前环境不支持自动写入剪贴板。`,
+      );
+    });
+  };
+
   return (
     <div className="ov-run-detail" data-detail-run-id={run.runId} data-blind-hidden={String(blindHidden)}>
       {drillBar}
@@ -168,6 +192,29 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
           </div>
 
           <div className="ov-detail-actions">
+            {!blindHidden ? (
+              snapshot.canUpdateModelContext ? (
+                <button
+                  type="button"
+                  className="ov-btn"
+                  data-action="attach-run-context"
+                  data-run-id={run.runId}
+                  onClick={handleRunContextAction}
+                >
+                  挂载到对话上下文
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ov-btn ov-btn-ghost"
+                  data-action="copy-run-context"
+                  data-run-id={run.runId}
+                  onClick={handleRunContextAction}
+                >
+                  复制运行摘要
+                </button>
+              )
+            ) : null}
             {!blindHidden && !ephemeral && run.canOpenScene ? (
               <button
                 type="button"

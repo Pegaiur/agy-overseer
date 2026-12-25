@@ -8,6 +8,7 @@ import type {
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
 import { isActiveRun, parseTimestampMs, resolveUnresolvedRunIds } from './formatters.ts';
+import type { AttachedModelContextCapsule, HostContextDraft } from './host-context.ts';
 import {
   HISTORY_RECENT_WINDOW,
   type ArtifactBufferState,
@@ -41,7 +42,10 @@ export interface BoardViewSnapshot {
   readonly bootstrapReceived: boolean;
   readonly fullListReceived: boolean;
   readonly hasServerTools: boolean;
+  readonly canUpdateModelContext: boolean;
   readonly isWideLayout: boolean;
+  readonly attachedContext: AttachedModelContextCapsule | null;
+  readonly pendingContextDraft: HostContextDraft | null;
   readonly showAllHistory: boolean;
   readonly unknownLoadedOnly: boolean;
   readonly activeDrawer: BoardDrawerKind;
@@ -323,7 +327,10 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     bootstrapReceived: state.bootstrapReceived,
     fullListReceived: state.fullListReceived,
     hasServerTools: state.hasServerTools,
+    canUpdateModelContext: state.canUpdateModelContext,
     isWideLayout: state.isWideLayout,
+    attachedContext: state.attachedContext ? freezeCloneValue(state.attachedContext) : null,
+    pendingContextDraft: state.pendingContextDraft ? freezeCloneValue(state.pendingContextDraft) : null,
     showAllHistory: state.showAllHistory,
     unknownLoadedOnly: state.unknownLoadedOnly,
     activeDrawer: state.activeDrawer,

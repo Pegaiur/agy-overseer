@@ -429,16 +429,25 @@ test('createBoardController 的 subscribe / 退订 / getSnapshot 覆盖全量提
   }
 });
 
-test('@ovsr/ui 导出纯 .ts 逻辑面并保持零运行期副作用（精确 7 个运行时导出）', async () => {
+test('@ovsr/ui 导出纯 .ts 逻辑面并保持零运行期副作用（精确 16 个运行时导出）', async () => {
   const uiMod = await import('@ovsr/ui');
   assert.deepEqual(Object.keys(uiMod).sort(), [
     'applyHostThemeAndStyles',
     'attachBoardLifecycle',
+    'attachHostModelContext',
+    'buildAskHumanContextDraft',
+    'buildCaseActionContextDraft',
+    'buildRunSummaryContextDraft',
+    'clearHostModelContext',
+    'containsInternalToolToken',
     'createBoardController',
     'createInitialBoardState',
+    'hasActiveBoardWork',
+    'hasUpdateModelContextCapability',
     'openAuxFileView',
     'parseMarkdownAst',
     'toFileUri',
+    'validateHostContextDraft',
   ]);
 });
 

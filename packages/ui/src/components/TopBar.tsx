@@ -296,6 +296,27 @@ export function TopBar({ snapshot, controller }: TopBarProps) {
         </div>
       </header>
 
+      {snapshot.canUpdateModelContext && snapshot.attachedContext ? (
+        <div className="ov-context-capsule-bar" data-attached-context="true" role="status">
+          <div className="ov-context-capsule-info">
+            <span className="ov-badge ov-tone-info">
+              📎 已挂载上下文：{snapshot.attachedContext.label}
+            </span>
+            {snapshot.attachedContext.description ? (
+              <span className="ov-subtle">{snapshot.attachedContext.description}</span>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className="ov-btn ov-btn-ghost"
+            data-action="clear-model-context"
+            onClick={() => void controller.clearModelContext()}
+          >
+            清除上下文
+          </button>
+        </div>
+      ) : null}
+
       {snapshot.errorBanner || snapshot.statusBanner || snapshot.workerWarnings.length > 0 ? (
         <div className="ov-banners">
           {snapshot.errorBanner ? (

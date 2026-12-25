@@ -64,6 +64,8 @@ export function createBoardActionHandlers(
 
   let inFlightListCount = 0;
   let inFlightListGen = -1;
+  let silentCatalogSkipCount = 0;
+  const SILENT_CATALOG_SYNC_INTERVAL = 5;
 
   /**
    * 调用 overseer_board_list 并在触发 512 KiB TOO_LARGE 门禁时自适应折半降低 limit 重试（30 -> 15 -> 7 -> 3 -> 1），
@@ -71,7 +73,11 @@ export function createBoardActionHandlers(
    */
   async function callBoardListWithAdaptiveLimit(
     filters: BoardFilters,
-    cursorOpts: { readonly cursor?: string | null; readonly casesCursor?: string | null } = {},
+    listOpts: {
+      readonly cursor?: string | null;
+      readonly casesCursor?: string | null;
+      readonly includeCatalog?: boolean;
+    } = {},
     isStillCurrent?: () => boolean,
   ): Promise<ParsedToolResponse<BoardListPayload>> {
     let limit = Math.max(1, Math.min(50, state.boardListLimit));
@@ -79,7 +85,7 @@ export function createBoardActionHandlers(
 
     while (true) {
       const params = buildBoardListParams(filters, {
-        ...cursorOpts,
+        ...listOpts,
         ...(explicitLimit ? { limit } : {}),
       });
       const res = await callBoardTool<BoardListPayload>(BOARD_TOOL_NAMES.list, params);
@@ -178,8 +184,24 @@ export function createBoardActionHandlers(
     const targetFilters: BoardFilters = { ...state.filters };
 
     if (!opts.silent) {
+      state.pollBackoffResetSeq += 1;
       state.loading = true;
       commitState();
+    }
+
+    // 首屏拉取、手动刷新、抽屉打开态或每 5 次静默轮询同步一次完整目录；其余抽屉关闭时的静默轮询跳过目录探测
+    let includeCatalogOpt: boolean | undefined;
+    if (!opts.silent || !state.fullListReceived || state.activeDrawer !== 'none') {
+      silentCatalogSkipCount = 0;
+      includeCatalogOpt = undefined;
+    } else {
+      silentCatalogSkipCount += 1;
+      if (silentCatalogSkipCount >= SILENT_CATALOG_SYNC_INTERVAL) {
+        silentCatalogSkipCount = 0;
+        includeCatalogOpt = undefined;
+      } else {
+        includeCatalogOpt = false;
+      }
     }
 
     inFlightListCount += 1;
@@ -187,7 +209,7 @@ export function createBoardActionHandlers(
     try {
       const res = await callBoardListWithAdaptiveLimit(
         targetFilters,
-        {},
+        includeCatalogOpt === false ? { includeCatalog: false } : {},
         () => gen === state.filterGeneration && seq === state.latestListSeq,
       );
       if (isDisposed()) return false;
@@ -264,12 +286,14 @@ export function createBoardActionHandlers(
       prevFilters.viewMode !== nextFilters.viewMode;
 
     state.filters = nextFilters;
+    state.pollBackoffResetSeq += 1;
     if (onlyViewModeChanged) {
       state.committedFilters = { ...state.committedFilters, viewMode: nextFilters.viewMode };
       commitState();
       return true;
     }
 
+    silentCatalogSkipCount = 0;
     const gen = ++state.filterGeneration;
     const seq = ++state.requestSeq;
     state.latestListSeq = seq;

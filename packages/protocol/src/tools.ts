@@ -90,6 +90,7 @@ const BOARD_LIST_SCHEMA: ToolInputSchema = Object.freeze({
     cursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 512 }),
     casesCursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 512 }),
     limit: Object.freeze({ type: 'integer', minimum: 1, maximum: 50 }),
+    includeCatalog: Object.freeze({ type: 'boolean' }),
   }),
   additionalProperties: false,
 });

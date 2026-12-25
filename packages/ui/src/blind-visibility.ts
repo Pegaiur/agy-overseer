@@ -293,6 +293,83 @@ export function isRunBlindHiddenWithDetail(
   return false;
 }
 
+export interface AskHumanOption {
+  readonly label: string;
+  readonly description: string | null;
+}
+
+export interface VisibleAskHumanInfo {
+  readonly postId: number;
+  readonly question: string;
+  readonly options: readonly AskHumanOption[];
+}
+
+function normalizeAskHumanOptions(raw: unknown): readonly AskHumanOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AskHumanOption[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const label = item.trim();
+      if (label.length > 0 && !seen.has(label)) {
+        seen.add(label);
+        out.push({ label, description: null });
+      }
+      continue;
+    }
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      const rawLabel = typeof obj['label'] === 'string' ? obj['label'].trim() : '';
+      if (rawLabel.length > 0 && !seen.has(rawLabel)) {
+        seen.add(rawLabel);
+        const rawDesc = typeof obj['description'] === 'string' ? obj['description'].trim() : '';
+        out.push({ label: rawLabel, description: rawDesc.length > 0 ? rawDesc : null });
+      }
+    }
+  }
+  return out;
+}
+
+function readAskHumanOptionsFromPayload(
+  payload: Readonly<Record<string, unknown>>,
+): readonly AskHumanOption[] {
+  const parsedAction =
+    payload['parsedAction'] && typeof payload['parsedAction'] === 'object'
+      ? (payload['parsedAction'] as Record<string, unknown>)
+      : null;
+  if (parsedAction && parsedAction['ok'] !== false) {
+    const inner =
+      parsedAction['action'] && typeof parsedAction['action'] === 'object'
+        ? (parsedAction['action'] as Record<string, unknown>)
+        : null;
+    if (inner?.['action'] === 'ask_human') {
+      const opts = normalizeAskHumanOptions(inner['options']);
+      if (opts.length > 0) return opts;
+    }
+  }
+
+  const topOpts = normalizeAskHumanOptions(payload['options']);
+  if (topOpts.length > 0) return topOpts;
+
+  const action =
+    payload['action'] && typeof payload['action'] === 'object'
+      ? (payload['action'] as Record<string, unknown>)
+      : null;
+  if (action?.['action'] === 'ask_human') {
+    const opts = normalizeAskHumanOptions(action['options']);
+    if (opts.length > 0) return opts;
+  }
+
+  const askHuman =
+    payload['ask_human'] && typeof payload['ask_human'] === 'object'
+      ? (payload['ask_human'] as Record<string, unknown>)
+      : null;
+  if (askHuman) {
+    return normalizeAskHumanOptions(askHuman['options']);
+  }
+  return [];
+}
+
 function readAskHumanQuestionFromPayload(
   payload: Readonly<Record<string, unknown>>,
 ): string | null {
@@ -335,12 +412,27 @@ function readAskHumanQuestionFromPayload(
   return null;
 }
 
-/** 提取最新可见的 ask_human.question（严格跳过一切盲审隐藏帖及传递关联答卷/派生帖）。 */
-export function extractLatestVisibleAskHumanQuestion(
+/** 从单条非盲审帖中提取可见的 ask_human 提问与只读选项列表（盲审隐藏帖一律短路返回 null）。 */
+export function extractVisibleAskHumanFromPost(
+  post: BoardPostProjection,
+  isBlind: boolean,
+): VisibleAskHumanInfo | null {
+  if (isBlind) return null;
+  const question = readAskHumanQuestionFromPayload(post.payload);
+  if (!question) return null;
+  return {
+    postId: post.id,
+    question,
+    options: readAskHumanOptionsFromPayload(post.payload),
+  };
+}
+
+/** 提取最新可见的 ask_human 提问与只读选项列表（严格跳过一切盲审隐藏帖及传递关联答卷/派生帖）。 */
+export function extractLatestVisibleAskHuman(
   posts: readonly BoardPostProjection[],
   caseItem: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
   runs: readonly BoardEmbeddedCaseRun[] = [],
-): string | null {
+): VisibleAskHumanInfo | null {
   const { unpublishedSolicitIds, hiddenPostIds, hiddenRunIds } = computeBlindHiddenSets(
     posts,
     runs,
@@ -348,11 +440,24 @@ export function extractLatestVisibleAskHumanQuestion(
   );
   for (let i = posts.length - 1; i >= 0; i -= 1) {
     const post = posts[i]!;
-    if (isPostBlindHidden(post, caseItem, unpublishedSolicitIds, hiddenRunIds, hiddenPostIds)) {
-      continue;
-    }
-    const question = readAskHumanQuestionFromPayload(post.payload);
-    if (question) return question;
+    const blind = isPostBlindHidden(
+      post,
+      caseItem,
+      unpublishedSolicitIds,
+      hiddenRunIds,
+      hiddenPostIds,
+    );
+    const info = extractVisibleAskHumanFromPost(post, blind);
+    if (info) return info;
   }
   return null;
+}
+
+/** 提取最新可见的 ask_human.question（严格跳过一切盲审隐藏帖及传递关联答卷/派生帖）。 */
+export function extractLatestVisibleAskHumanQuestion(
+  posts: readonly BoardPostProjection[],
+  caseItem: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
+  runs: readonly BoardEmbeddedCaseRun[] = [],
+): string | null {
+  return extractLatestVisibleAskHuman(posts, caseItem, runs)?.question ?? null;
 }

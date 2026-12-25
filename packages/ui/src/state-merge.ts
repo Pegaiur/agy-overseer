@@ -10,6 +10,7 @@ import type {
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
 import { parseTimestampMs } from './formatters.ts';
+import type { HostContextDraft } from './host-context.ts';
 import {
   DEFAULT_BOARD_LIST_LIMIT,
   artifactBufferKey,
@@ -329,11 +330,11 @@ function dedupeCasesWithAuthority(
     byId.set(c.caseId, merged);
   }
   for (const c of tail) {
+    const prev = byId.get(c.caseId) ?? existingMap.get(c.caseId);
     if (!byId.has(c.caseId)) {
-      const prev = existingMap.get(c.caseId);
       order.push(c.caseId);
-      byId.set(c.caseId, mergeCaseProjection(prev, c));
     }
+    byId.set(c.caseId, mergeCaseProjection(prev, c));
   }
   return order.map((id) => byId.get(id)!);
 }
@@ -427,6 +428,7 @@ export function mergeBoardSnapshot(
     state.runDetails.clear();
     state.caseDetails.clear();
     state.staleCaseDetailIds.clear();
+    state.forceFullCaseDetailIds.clear();
     state.incompleteCaseDetailIds.clear();
     state.artifactBuffers.clear();
     state.selected = null;
@@ -435,6 +437,8 @@ export function mergeBoardSnapshot(
     state.detailError = null;
     state.narrowDetailOpen = false;
     state.unknownLoadedOnly = false;
+    state.attachedContext = null;
+    state.pendingContextDraft = null;
   }
 
   if (typeof payload.instanceId === 'string' && payload.instanceId.length > 0) {
@@ -495,6 +499,7 @@ export function mergeBoardSnapshot(
             r.triggerPostId === cachedParent.blockingBlind.solicitPostId));
       if (visibilityFlipped || parentStillHoldsBlind) {
         state.staleCaseDetailIds.add(r.caseId);
+        state.forceFullCaseDetailIds.add(r.caseId);
       }
     }
   };
@@ -525,6 +530,7 @@ export function mergeBoardSnapshot(
     state.casesNextCursor =
       typeof payload.casesNextCursor === 'string' ? payload.casesNextCursor : null;
     state.hasLoadedCaseTail = true;
+    syncCachedCaseDetailsFromList(state);
     bumpBoardStateVersion(state);
     return { applied: true, contextChanged };
   }
@@ -574,20 +580,70 @@ export function mergeBoardSnapshot(
     }
   }
 
-  // 同步用更新后的列表 Case 更新已缓存详情中的权威字段、盲审可见性与占位清除，并标记帖子需重拉
-  for (const c of state.cases) {
-    const cachedDetail = state.caseDetails.get(c.caseId);
-    if (
-      cachedDetail &&
-      (compareCaseAuthority(c, cachedDetail) > 0 || hasCaseBlindVisibilityChanged(c, cachedDetail))
-    ) {
-      state.caseDetails.set(c.caseId, syncAuthoritativeCaseToDetail(cachedDetail, c));
-      state.staleCaseDetailIds.add(c.caseId);
-    }
-  }
+  syncCachedCaseDetailsFromList(state);
 
   bumpBoardStateVersion(state);
   return { applied: true, contextChanged };
+}
+
+/** 统一判定上下文草稿是否仍与当前最新协作状态及详情一致性相符。 */
+export function isContextDraftStillValid(state: BoardState, draft: HostContextDraft): boolean {
+  const cid = draft.sourceCaseId;
+  if (!cid) return true;
+  const listCase = state.cases.find((c) => c.caseId === cid);
+  const detail = state.caseDetails.get(cid);
+  let authCase: BoardCompactCaseProjection | undefined = listCase ?? detail;
+  if (listCase && detail) {
+    authCase = compareCaseAuthority(listCase, detail) > 0 ? listCase : detail;
+  }
+  if (authCase) {
+    if (draft.sourceRevision !== undefined && authCase.revision !== draft.sourceRevision) {
+      return false;
+    }
+    if (draft.sourceSegment !== undefined && authCase.segment !== draft.sourceSegment) {
+      return false;
+    }
+  }
+  if (draft.key.startsWith('ask:')) {
+    if (state.staleCaseDetailIds.has(cid) || state.incompleteCaseDetailIds.has(cid)) {
+      return false;
+    }
+    if (listCase && detail && (listCase.revision !== detail.revision || listCase.segment !== detail.segment)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 若已打开的上下文预览草稿已过期或对应详情不再完整，立即关闭弹窗并给出提示。 */
+export function invalidateStalePendingContextDraft(state: BoardState): boolean {
+  const pending = state.pendingContextDraft;
+  if (!pending) return false;
+  if (isContextDraftStillValid(state, pending)) return false;
+  const targetLabel = pending.sourceCaseId ?? pending.label;
+  state.pendingContextDraft = null;
+  state.statusBanner = `协作 ${targetLabel} 状态或详情完整性已变化，已关闭过期草稿预览，请核对最新详情后重新操作。`;
+  return true;
+}
+
+function syncCachedCaseDetailsFromList(state: BoardState): void {
+  // 普通同段非盲审版本推进仅记 staleCaseDetailIds（允许增量 afterPostId 续拉），
+  // 盲审可见性变化或段跳则额外记入 forceFullCaseDetailIds 强制全量重拉。
+  for (const c of state.cases) {
+    const cachedDetail = state.caseDetails.get(c.caseId);
+    if (!cachedDetail) continue;
+    const blindChanged = hasCaseBlindVisibilityChanged(c, cachedDetail);
+    const segmentChanged = c.segment !== cachedDetail.segment;
+    const authorityAdvanced = compareCaseAuthority(c, cachedDetail) > 0;
+    if (authorityAdvanced || blindChanged) {
+      state.caseDetails.set(c.caseId, syncAuthoritativeCaseToDetail(cachedDetail, c));
+      state.staleCaseDetailIds.add(c.caseId);
+      if (blindChanged || segmentChanged) {
+        state.forceFullCaseDetailIds.add(c.caseId);
+      }
+    }
+  }
+  invalidateStalePendingContextDraft(state);
 }
 
 export function applyArtifactSliceToBuffer(
