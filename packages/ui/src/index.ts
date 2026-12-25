@@ -28,7 +28,13 @@ export type {
   UiTextNodeLike,
   UiWindowLike,
 } from './primitives.ts';
-export type { BoardFilters, BoardScope, BoardState, BoardViewMode } from './state-store.ts';
+export type {
+  BoardFilters,
+  BoardScope,
+  BoardState,
+  BoardViewMode,
+  BoardViewSnapshot,
+} from './state-store.ts';
 
 export interface MountBoardOptions {
   readonly app?: McpAppLike;
@@ -163,11 +169,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     applyHostThemeAndStyles(mergedCtx, doc);
     const nextAux = canUseAuxPane(app, mergedCtx);
     const nextWide = readViewportWidth(win, doc, root, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
-    if (nextAux !== state.canAuxPane || nextWide !== state.isWideLayout) {
-      state.canAuxPane = nextAux;
-      state.isWideLayout = nextWide;
-      renderNow();
-    }
+    controller.syncHostState({ canAuxPane: nextAux, isWideLayout: nextWide });
   };
 
   // 初次渲染空壳
@@ -185,10 +187,7 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
     const nextWide =
       readViewportWidth(win, doc, root, app.getHostContext?.()) >=
       WIDE_LAYOUT_BREAKPOINT_PX;
-    if (nextWide !== state.isWideLayout) {
-      state.isWideLayout = nextWide;
-      renderNow();
-    }
+    controller.syncHostState({ isWideLayout: nextWide });
   };
 
   doc.addEventListener?.('visibilitychange', onVisibilityChange);
@@ -254,13 +253,14 @@ export async function mountBoard(options: MountBoardOptions = {}): Promise<() =>
   if (hostCtx) {
     applyHostThemeAndStyles(hostCtx, doc);
   }
-  state.hasServerTools = Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function';
-  state.canAuxPane = canUseAuxPane(app, hostCtx);
-  const initialWide = readViewportWidth(win, doc, root, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
-  if (initialWide !== state.isWideLayout) {
-    state.isWideLayout = initialWide;
+  const synced = controller.syncHostState({
+    hasServerTools: Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function',
+    canAuxPane: canUseAuxPane(app, hostCtx),
+    isWideLayout: readViewportWidth(win, doc, root, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX,
+  });
+  if (!synced) {
+    renderNow();
   }
-  renderNow();
 
   if (state.hasServerTools) {
     await controller.refreshList();

@@ -1,0 +1,325 @@
+// packages/ui/src/formatters.ts — 纯 DOM 节点辅助、Case 出点/建议动作/占位解析、状态与时间/字节格式化
+
+import {
+  BOARD_EXIT_CLASS_META,
+  SUGGESTED_ACTION_LABELS,
+  isEphemeralRun,
+  isTerminalRunStatus,
+  type BoardCaseExitClass,
+  type BoardCompactCaseProjection,
+  type BoardEmbeddedCaseRun,
+  type BoardExitClassMeta,
+  type BoardRunProjection,
+  type BoardSuggestedAction,
+} from '@ovsr/protocol/ui';
+import type { UiDocumentLike, UiElementLike } from './host-bridge.ts';
+
+const VALID_EXIT_CLASS_SET: ReadonlySet<string> = new Set<BoardCaseExitClass>([
+  'converged',
+  'needs_ruling',
+  'fault',
+  'interrupted',
+]);
+
+const VALID_SUGGESTED_ACTION_SET: ReadonlySet<string> = new Set<BoardSuggestedAction>([
+  'close',
+  'resume',
+  'resume:rework',
+  'resume:review',
+  'resume:publish',
+  'release',
+]);
+
+export function createEl(
+  doc: UiDocumentLike,
+  tag: string,
+  attrs?: Readonly<Record<string, string | undefined | null>>,
+  text?: string,
+): UiElementLike {
+  const el = doc.createElement(tag);
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val !== undefined && val !== null) {
+        el.setAttribute(key, val);
+      }
+    }
+  }
+  if (text !== undefined) {
+    el.textContent = text;
+  }
+  return el;
+}
+
+export function appendText(doc: UiDocumentLike, parent: UiElementLike, text: string): void {
+  if (doc.createTextNode) {
+    parent.appendChild(doc.createTextNode(text));
+    return;
+  }
+  const span = doc.createElement('span');
+  span.textContent = text;
+  parent.appendChild(span);
+}
+
+export interface ResolvedCaseExitDisplay {
+  readonly exitClass: BoardCaseExitClass;
+  readonly meta: BoardExitClassMeta;
+  readonly reason: string;
+  readonly timePrefix: string;
+  readonly isFallback: boolean;
+}
+
+/**
+ * 解析 Case 展示出点：
+ * - running：清除旧出点（返回 null）；
+ * - waiting：优先可信结构化 exit.class，缺失或非法（含旧 review_completed/published）保守回退 needs_ruling；
+ * - closed：仅具备合法结构化 exit 才展示分类与徽章，时间前缀始终保留「结案」。
+ */
+export function resolveCaseExitDisplay(
+  caseItem: Pick<BoardCompactCaseProjection, 'state' | 'reason' | 'exit'>,
+): ResolvedCaseExitDisplay | null {
+  if (caseItem.state === 'running') {
+    return null;
+  }
+
+  const rawExit = caseItem.exit;
+  const hasValidExit =
+    rawExit !== null &&
+    rawExit !== undefined &&
+    typeof rawExit === 'object' &&
+    typeof rawExit.class === 'string' &&
+    VALID_EXIT_CLASS_SET.has(rawExit.class);
+
+  if (hasValidExit) {
+    const exitClass = rawExit.class as BoardCaseExitClass;
+    const meta = BOARD_EXIT_CLASS_META[exitClass];
+    const reason =
+      typeof rawExit.reason === 'string' && rawExit.reason.trim().length > 0
+        ? rawExit.reason.trim()
+        : (caseItem.reason ?? exitClass);
+    return {
+      exitClass,
+      meta,
+      reason,
+      timePrefix: caseItem.state === 'closed' ? '结案' : meta.timePrefix,
+      isFallback: false,
+    };
+  }
+
+  if (caseItem.state === 'waiting') {
+    const meta = BOARD_EXIT_CLASS_META.needs_ruling;
+    const reason =
+      typeof caseItem.reason === 'string' && caseItem.reason.trim().length > 0
+        ? caseItem.reason.trim()
+        : 'needs_ruling';
+    return {
+      exitClass: 'needs_ruling',
+      meta,
+      reason,
+      timePrefix: meta.timePrefix,
+      isFallback: true,
+    };
+  }
+
+  // closed 且无结构化 exit：不伪造分类徽章
+  return null;
+}
+
+export interface ResolvedSuggestedAction {
+  readonly action: BoardSuggestedAction;
+  readonly label: string;
+}
+
+/** 从结构化 exit.suggestedActions 提取合法枚举、按顺序去重、最多 3 项，映射精确中文文案。 */
+export function extractSuggestedActions(
+  caseItem: Pick<BoardCompactCaseProjection, 'state' | 'exit'>,
+): readonly ResolvedSuggestedAction[] {
+  if (caseItem.state === 'running') return [];
+  const raw = caseItem.exit?.suggestedActions;
+  if (!Array.isArray(raw)) return [];
+
+  const result: ResolvedSuggestedAction[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !VALID_SUGGESTED_ACTION_SET.has(item)) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    const action = item as BoardSuggestedAction;
+    result.push({ action, label: SUGGESTED_ACTION_LABELS[action] });
+    if (result.length >= 3) break;
+  }
+  return result;
+}
+
+/**
+ * 提取未停稳占位 unresolvedRunIds：
+ * 优先顶层数组（空数组 [] 具有明确清除语义，严禁回退 exit.unresolvedRunIds），
+ * 仅顶层非数组时回退 exit.unresolvedRunIds。
+ */
+export function resolveUnresolvedRunIds(
+  caseItem: {
+    readonly unresolvedRunIds?: readonly string[] | null;
+    readonly exit?: { readonly unresolvedRunIds?: readonly string[] | null } | null;
+  },
+): readonly string[] {
+  const source = Array.isArray(caseItem.unresolvedRunIds)
+    ? caseItem.unresolvedRunIds
+    : Array.isArray(caseItem.exit?.unresolvedRunIds)
+      ? caseItem.exit.unresolvedRunIds
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of source) {
+    if (typeof id !== 'string') continue;
+    const trimmed = id.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function isActiveRun(run: Pick<BoardRunProjection, 'status'>): boolean {
+  return !isTerminalRunStatus(run.status);
+}
+
+export function formatRunStatusLabel(status: string): string {
+  switch (status) {
+    case 'starting':
+      return '启动中';
+    case 'running':
+      return '运行中';
+    case 'stopping':
+      return '停稳中';
+    case 'completed':
+      return '已完成';
+    case 'blocked':
+      return '已阻断';
+    case 'failed':
+      return '已失败';
+    case 'cancelled':
+      return '已取消';
+    case 'unknown':
+      return '未停稳';
+    default:
+      return status;
+  }
+}
+
+export function formatCaseTemplateLabel(template: string): string {
+  switch (template) {
+    case 'single':
+      return '单次委托';
+    case 'consult':
+      return '会诊咨询';
+    case 'review_loop':
+      return '评审闭环';
+    case 'salon':
+      return '多席沙龙';
+    default:
+      return template;
+  }
+}
+
+const EPOCH_MS_STRING_RE = /^\d{11,16}$/;
+const MAX_SAFE_DATE_MS = 8_640_000_000_000_000;
+
+/** 解析时间戳字符串为毫秒值，同时兼容 ISO-8601 与 SQLite 历史行输出的纯数字 epoch 毫秒串。 */
+export function parseTimestampMs(raw: string | number | null | undefined): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && Math.abs(raw) <= MAX_SAFE_DATE_MS ? raw : Number.NaN;
+  }
+  if (typeof raw !== 'string') return Number.NaN;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return Number.NaN;
+  if (EPOCH_MS_STRING_RE.test(trimmed)) {
+    const asNum = Number(trimmed);
+    return Number.isFinite(asNum) && Math.abs(asNum) <= MAX_SAFE_DATE_MS ? asNum : Number.NaN;
+  }
+  return Date.parse(trimmed);
+}
+
+export function formatElapsed(
+  startedAt: string | null | undefined,
+  endedAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!startedAt) return '—';
+  const startMs = parseTimestampMs(startedAt);
+  if (!Number.isFinite(startMs)) return '—';
+  const endMs = endedAt ? parseTimestampMs(endedAt) : nowMs;
+  const diffSec = Math.max(
+    0,
+    Math.floor(((Number.isFinite(endMs) ? endMs : nowMs) - startMs) / 1000),
+  );
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${String(remMins).padStart(2, '0')}m`;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** 格式化时间戳：当日显示 HH:mm:ss，跨午夜非当日显示 MM-DD HH:mm。 */
+export function formatClockOrDate(
+  iso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!iso) return '—';
+  const ts = parseTimestampMs(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+export function isEphemeralBoardRun(run: BoardRunProjection | BoardEmbeddedCaseRun): boolean {
+  return isEphemeralRun(run);
+}
+
+/** 收集单次 Run 的可读警告列表（合并 result.warnings 与 execution.warnings 并去重）。 */
+export function collectRunWarnings(
+  run: Pick<BoardRunProjection, 'result' | 'execution'>,
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushList = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (trimmed.length === 0 || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  };
+  pushList(run.result?.['warnings']);
+  pushList(run.execution?.['warnings']);
+  return out;
+}
+
+export function makeUiRequestId(prefix = 'ui'): string {
+  const rand =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${rand}`;
+}

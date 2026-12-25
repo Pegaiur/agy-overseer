@@ -53,7 +53,7 @@
 - [x] 用户审阅原型并拍板确认按该视觉与交互基线推进实施
 
 ### Wave 1 · 拆超长文件 + React 19 工程底座、安全门禁与测试分层
-- [ ] **Batch 1A（纯 `.ts` 拆分与不可变快照，零行为回归）**：
+- [x] **Batch 1A（纯 `.ts` 拆分与不可变快照，零行为回归）**：
   - 拆分 `packages/ui/src/controller.ts`（780 行）、`packages/ui/src/primitives.ts`（742 行）、`packages/ui/src/state-store.ts`（724 行，补充缓存不可变视图快照出口）与 `tests/architecture/layers.test.ts`（756 行，抽离公共 TS AST 辅助模块）
   - 通过单盲审、全量测试与构建后原子提交
 - [ ] **Batch 1B（React 19 底座、构建/安全门禁、`NOTICE`、`ui:preview` 适配与测试分层）**：

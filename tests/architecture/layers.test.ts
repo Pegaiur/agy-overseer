@@ -5,8 +5,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
 import { HOST_ONLY_TOOL_NAMES } from '@ovsr/protocol/tools';
+import {
+  buildRelativeImportGraph,
+  collectSourceFiles,
+  detectImportCycles,
+  extractPackageRoot,
+  inspectTsFileAst,
+  resolveRelativePosix,
+  validateMaxFileLines,
+  validateRelativeExtensions,
+  type SourceViolation,
+} from '../support/ts-ast.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -16,15 +26,7 @@ const MAX_FILE_LINES = 800;
 const FORBIDDEN_DOM_HTML_APIS = ['innerHTML', 'outerHTML', 'insertAdjacentHTML'] as const;
 const UI_ENTRY_FILES = new Set(['packages/ui/src/index.ts', 'packages/ui/src/boot.ts']);
 
-const EXPECTED_PACKAGES = [
-  'drivers',
-  'mcp',
-  'platform',
-  'protocol',
-  'sidecar',
-  'store',
-  'ui',
-] as const;
+const EXPECTED_PACKAGES = ['drivers', 'mcp', 'platform', 'protocol', 'sidecar', 'store', 'ui'] as const;
 
 type PackageDir = (typeof EXPECTED_PACKAGES)[number];
 
@@ -48,215 +50,19 @@ const ALLOWED_EXTERNAL_DEPS: Readonly<Record<PackageDir, readonly string[]>> = {
   ui: ['@modelcontextprotocol/ext-apps', 'zod'],
 };
 
-const NODE_ALLOWED_PACKAGES = new Set<PackageDir>([
-  'platform',
-  'store',
-  'drivers',
-  'sidecar',
-  'mcp',
-]);
+const NODE_ALLOWED_PACKAGES = new Set<PackageDir>(['platform', 'store', 'drivers', 'sidecar', 'mcp']);
 
-interface SourceViolation {
-  readonly file: string;
-  readonly rule: string;
-  readonly detail: string;
-}
+const LAYER_AST_OPTIONS = {
+  forbiddenDomHtmlApis: FORBIDDEN_DOM_HTML_APIS,
+  hostOnlyToolNames: HOST_ONLY_TOOL_NAMES,
+} as const;
 
-interface ExtractedSpecifier {
-  readonly specifier: string;
-  readonly kind: 'static' | 'dynamic' | 'require' | 'type-import';
-}
-
-function extractPackageRoot(specifier: string): string {
-  if (specifier.startsWith('@')) {
-    const parts = specifier.split('/');
-    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : specifier;
-  }
-  return specifier.split('/')[0] ?? specifier;
-}
-
-function countLines(content: string): number {
-  if (content.length === 0) return 0;
-  return content.split(/\r?\n/).length;
-}
-
-function collectTsFiles(dirPath: string): string[] {
-  if (!fs.existsSync(dirPath)) return [];
-  const files: string[] = [];
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'runtime') {
-      continue;
-    }
-    const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...collectTsFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
-      files.push(full);
-    }
-  }
-  return files.sort();
-}
-
-function inspectFileAst(filePath: string, content: string): {
-  readonly specifiers: readonly ExtractedSpecifier[];
-  readonly nonLiteralModuleLoads: readonly string[];
-  readonly forbiddenDomHtmlApis: readonly string[];
-  readonly foundHostToolTokens: readonly string[];
-  readonly hasSetInterval: boolean;
-  readonly hasMountRootLookup: boolean;
-} {
-  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS);
-  const specifiers: ExtractedSpecifier[] = [];
-  const nonLiteralModuleLoads: string[] = [];
-  const forbiddenDomHtmlSet = new Set<string>();
-  const hostToolSet = new Set<string>();
-  let hasSetInterval = false;
-  let hasMountRootLookup = false;
-
-  const checkHostTools = (text: string): void => {
-    for (const toolName of HOST_ONLY_TOOL_NAMES) {
-      if (text.includes(toolName)) {
-        hostToolSet.add(toolName);
-      }
-    }
-  };
-  const checkForbiddenHtmlApi = (text: string): void => {
-    for (const api of FORBIDDEN_DOM_HTML_APIS) {
-      if (text.includes(api)) {
-        forbiddenDomHtmlSet.add(api);
-      }
-    }
-  };
-
-  const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push({ specifier: node.moduleSpecifier.text, kind: 'static' });
-    } else if (
-      ts.isExportDeclaration(node) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    ) {
-      specifiers.push({ specifier: node.moduleSpecifier.text, kind: 'static' });
-    } else if (ts.isImportTypeNode(node)) {
-      if (
-        ts.isLiteralTypeNode(node.argument) &&
-        ts.isStringLiteralLike(node.argument.literal)
-      ) {
-        specifiers.push({ specifier: node.argument.literal.text, kind: 'type-import' });
-      }
-    } else if (ts.isCallExpression(node)) {
-      const expr = node.expression;
-      const firstArg = node.arguments[0];
-      if (expr.kind === ts.SyntaxKind.ImportKeyword) {
-        if (firstArg && ts.isStringLiteralLike(firstArg)) {
-          specifiers.push({ specifier: firstArg.text, kind: 'dynamic' });
-        } else {
-          nonLiteralModuleLoads.push('import(non-literal)');
-        }
-      } else if (ts.isIdentifier(expr) && expr.text === 'require') {
-        if (firstArg && ts.isStringLiteralLike(firstArg)) {
-          specifiers.push({ specifier: firstArg.text, kind: 'require' });
-        } else {
-          nonLiteralModuleLoads.push('require(non-literal)');
-        }
-      } else if (
-        (ts.isIdentifier(expr) && expr.text === 'createRequire') ||
-        (ts.isPropertyAccessExpression(expr) &&
-          (expr.name.text === 'createRequire' || expr.name.text === 'getBuiltinModule'))
-      ) {
-        nonLiteralModuleLoads.push('createRequire/getBuiltinModule');
-      } else if (firstArg && ts.isStringLiteralLike(firstArg) && firstArg.text === 'node:sqlite') {
-        specifiers.push({ specifier: firstArg.text, kind: 'require' });
-      }
-      if (
-        (ts.isIdentifier(expr) && expr.text === 'setInterval') ||
-        (ts.isPropertyAccessExpression(expr) && expr.name.text === 'setInterval')
-      ) {
-        hasSetInterval = true;
-      }
-      if (
-        ts.isPropertyAccessExpression(expr) &&
-        (expr.name.text === 'getElementById' || expr.name.text === 'querySelector') &&
-        firstArg &&
-        ts.isStringLiteralLike(firstArg) &&
-        firstArg.text.includes('overseer-root')
-      ) {
-        hasMountRootLookup = true;
-      }
-    } else if (ts.isPropertyAccessExpression(node)) {
-      if ((FORBIDDEN_DOM_HTML_APIS as readonly string[]).includes(node.name.text)) {
-        forbiddenDomHtmlSet.add(node.name.text);
-      }
-    } else if (
-      ts.isElementAccessExpression(node) &&
-      node.argumentExpression &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
-      (FORBIDDEN_DOM_HTML_APIS as readonly string[]).includes(node.argumentExpression.text)
-    ) {
-      forbiddenDomHtmlSet.add(node.argumentExpression.text);
-    } else if (ts.isIdentifier(node)) {
-      if ((FORBIDDEN_DOM_HTML_APIS as readonly string[]).includes(node.text)) {
-        forbiddenDomHtmlSet.add(node.text);
-      }
-      checkHostTools(node.text);
-    } else if (
-      ts.isStringLiteralLike(node) ||
-      ts.isTemplateHead(node) ||
-      ts.isTemplateMiddle(node) ||
-      ts.isTemplateTail(node)
-    ) {
-      checkForbiddenHtmlApi(node.text);
-      checkHostTools(node.text);
-    }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sf);
-  return {
-    specifiers,
-    nonLiteralModuleLoads,
-    forbiddenDomHtmlApis: [...forbiddenDomHtmlSet],
-    foundHostToolTokens: [...hostToolSet],
-    hasSetInterval,
-    hasMountRootLookup,
-  };
-}
-
-function validateRelativeTsExtension(relFile: string, specifiers: readonly ExtractedSpecifier[]): SourceViolation[] {
-  const violations: SourceViolation[] = [];
-  for (const item of specifiers) {
-    const spec = item.specifier;
-    if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
-    const ext = path.posix.extname(spec);
-    if (ext === '.json' || ext === '.css') continue;
-    if (ext !== '.ts') {
-      violations.push({
-        file: relFile,
-        rule: 'relative-ts-extension',
-        detail: `相对导入必须显式使用 .ts 后缀：${spec}`,
-      });
-    }
-  }
-  return violations;
+function inspectLayerAst(filePath: string, content: string) {
+  return inspectTsFileAst(filePath, content, LAYER_AST_OPTIONS);
 }
 
 function validateLineLimit(relFile: string, content: string): SourceViolation[] {
-  const lines = countLines(content);
-  if (lines > MAX_FILE_LINES) {
-    return [
-      {
-        file: relFile,
-        rule: 'max-file-lines',
-        detail: `文件行数 ${lines} 超过硬上限 ${MAX_FILE_LINES} 行。`,
-      },
-    ];
-  }
-  return [];
-}
-
-function resolveRelativePosix(relFile: string, spec: string): string {
-  return path.posix.normalize(path.posix.join(path.posix.dirname(relFile), spec));
+  return validateMaxFileLines(relFile, content, MAX_FILE_LINES);
 }
 
 function validatePackageSource(
@@ -267,8 +73,8 @@ function validatePackageSource(
   const violations: SourceViolation[] = [];
   violations.push(...validateLineLimit(relFile, content));
 
-  const ast = inspectFileAst(relFile, content);
-  violations.push(...validateRelativeTsExtension(relFile, ast.specifiers));
+  const ast = inspectLayerAst(relFile, content);
+  violations.push(...validateRelativeExtensions(relFile, ast.specifiers));
 
   const allowedWorkspace = new Set(ALLOWED_WORKSPACE_DEPS[pkgDir]);
   const allowedExternal = new Set(ALLOWED_EXTERNAL_DEPS[pkgDir]);
@@ -286,7 +92,11 @@ function validatePackageSource(
         });
         continue;
       }
-      if (pkgDir === 'protocol' && relFile === 'packages/protocol/src/ui.ts' && target.endsWith('/tools.ts')) {
+      if (
+        pkgDir === 'protocol' &&
+        relFile === 'packages/protocol/src/ui.ts' &&
+        target.endsWith('/tools.ts')
+      ) {
         violations.push({
           file: relFile,
           rule: 'protocol-ui-whitelist',
@@ -395,47 +205,12 @@ function validatePackageSource(
 
 /** 校验 @ovsr/ui 内部模块依赖严格无环（DFS 有向环检测）。 */
 function validateUiAcyclic(uiFiles: ReadonlyMap<string, string>): SourceViolation[] {
-  const graph = new Map<string, string[]>();
-  for (const [relFile, content] of uiFiles.entries()) {
-    const ast = inspectFileAst(relFile, content);
-    const deps: string[] = [];
-    for (const item of ast.specifiers) {
-      if (!item.specifier.startsWith('./') && !item.specifier.startsWith('../')) continue;
-      const target = resolveRelativePosix(relFile, item.specifier);
-      if (uiFiles.has(target)) deps.push(target);
-    }
-    graph.set(relFile, deps);
-  }
-
-  const state = new Map<string, 'visiting' | 'visited'>();
-  const stack: string[] = [];
-  const violations: SourceViolation[] = [];
-
-  const dfs = (node: string): void => {
-    state.set(node, 'visiting');
-    stack.push(node);
-    for (const next of graph.get(node) ?? []) {
-      const nextState = state.get(next);
-      if (nextState === 'visiting') {
-        const startIdx = stack.indexOf(next);
-        const cycle = [...stack.slice(startIdx), next].join(' -> ');
-        violations.push({
-          file: node,
-          rule: 'ui-internal-cycle',
-          detail: `@ovsr/ui 存在内部循环依赖：${cycle}`,
-        });
-      } else if (!nextState) {
-        dfs(next);
-      }
-    }
-    stack.pop();
-    state.set(node, 'visited');
-  };
-
-  for (const node of [...graph.keys()].sort()) {
-    if (!state.has(node)) dfs(node);
-  }
-  return violations;
+  const graph = buildRelativeImportGraph(uiFiles, LAYER_AST_OPTIONS);
+  return detectImportCycles(graph).map((cycle) => ({
+    file: cycle[0]!,
+    rule: 'ui-internal-cycle',
+    detail: `@ovsr/ui 存在内部循环依赖：${cycle.join(' -> ')}`,
+  }));
 }
 
 /** 递归校验 @ovsr/protocol/ui 可达模块闭包：严禁直接或间接引入 tools.ts 或主持工具令牌。 */
@@ -453,7 +228,7 @@ function validateProtocolUiClosure(fileMap: ReadonlyMap<string, string>): Source
     const content = fileMap.get(current);
     if (content === undefined) continue;
 
-    const ast = inspectFileAst(current, content);
+    const ast = inspectLayerAst(current, content);
     for (const token of ast.foundHostToolTokens) {
       violations.push({
         file: current,
@@ -538,7 +313,7 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
 
   for (const pkgDir of EXPECTED_PACKAGES) {
     const srcDir = path.join(REPO_ROOT, 'packages', pkgDir, 'src');
-    for (const filePath of collectTsFiles(srcDir)) {
+    for (const filePath of collectSourceFiles(srcDir)) {
       const relFile = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
       const content = fs.readFileSync(filePath, 'utf8');
       if (pkgDir === 'protocol') {
@@ -566,12 +341,12 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
   }
 
   for (const extraDir of ['scripts', 'tests']) {
-    for (const filePath of collectTsFiles(path.join(REPO_ROOT, extraDir))) {
+    for (const filePath of collectSourceFiles(path.join(REPO_ROOT, extraDir))) {
       const relFile = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
       const content = fs.readFileSync(filePath, 'utf8');
       violations.push(...validateLineLimit(relFile, content));
-      const ast = inspectFileAst(relFile, content);
-      violations.push(...validateRelativeTsExtension(relFile, ast.specifiers));
+      const ast = inspectLayerAst(relFile, content);
+      violations.push(...validateRelativeExtensions(relFile, ast.specifiers));
     }
   }
 
