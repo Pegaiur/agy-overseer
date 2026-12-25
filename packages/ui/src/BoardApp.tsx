@@ -1,123 +1,136 @@
-// packages/ui/src/BoardApp.tsx — React 19 根组件（订阅不可变 BoardViewSnapshot，Batch 1B 过渡期托管既有 BoardShell）
+// packages/ui/src/BoardApp.tsx — React 19 双形态协作看板根组件（宽屏 38/62 双栏 + 窄栏推入式 Drill-down）
 
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { CaseDetailView } from './components/CaseDetailView.tsx';
+import { CatalogDrawers } from './components/CatalogDrawers.tsx';
+import { LiveClockContext, createLiveClock, type LiveClockStore } from './components/live-clock.tsx';
+import { MasterList } from './components/MasterList.tsx';
+import { RunDetailView } from './components/RunDetailView.tsx';
+import { TopBar } from './components/TopBar.tsx';
 import type { BoardController } from './controller.ts';
-import type { UiDocumentLike, UiElementLike } from './primitives.ts';
-import { createBoardShell, type BoardShell, type BoardShellCallbacks } from './shell.ts';
-import type { BoardState } from './state-store.ts';
 
 export interface BoardAppProps {
   readonly controller: BoardController;
-  readonly state?: BoardState;
-  readonly doc?: UiDocumentLike;
-  readonly onShellReady?: (shell: BoardShell | null) => void;
+  readonly liveClock?: LiveClockStore;
 }
 
-function buildShellCallbacks(controller: BoardController): BoardShellCallbacks {
-  return {
-    onUpdateFilters: (patch) => {
-      void controller.updateFilters(patch);
-    },
-    onRefresh: () => {
-      void controller.refreshList();
-    },
-    onLoadMoreRuns: () => {
-      void controller.loadMoreRuns();
-    },
-    onLoadMoreCases: () => {
-      void controller.loadMoreCases();
-    },
-    onSelectRun: (runId) => {
-      void controller.selectRun(runId);
-    },
-    onSelectCase: (caseId) => {
-      void controller.selectCase(caseId);
-    },
-    onClearSelection: () => {
-      controller.clearSelection();
-    },
-    onStopRun: (runId) => {
-      void controller.stopRun(runId);
-    },
-    onStopCase: (caseId) => {
-      void controller.stopCase(caseId);
-    },
-    onOpenSceneRun: (runId) => {
-      void controller.openScene({ runId });
-    },
-    onOpenSceneCase: (caseId) => {
-      void controller.openScene({ caseId });
-    },
-    onLoadArtifact: (runId, kind, reset) => {
-      void controller.loadArtifactSlice(runId, kind, reset);
-    },
-    onToggleShowAllHistory: () => {
-      controller.toggleShowAllHistory();
-    },
-    onRequestAuxPane: () => {
-      void controller.requestAuxPane();
-    },
-  };
-}
+const DEFAULT_SSR_CLOCK = createLiveClock();
 
 /**
- * React 19 看板根组件：
- * - 通过 useSyncExternalStore 订阅不可变 BoardViewSnapshot（支持浏览器与 renderToStaticMarkup）；
- * - Batch 1B 过渡期在 .ov-react-root 根容器内经 ref + useEffect 托管既有 createBoardShell，保持功能零回归；
- * - Wave 2B 将在此组件树内直接替换为完整双形态 JSX 视图。
+ * React 19 双形态协作看板根组件：
+ * - 通过 useSyncExternalStore 订阅缓存不可变 BoardViewSnapshot（支持浏览器与 renderToStaticMarkup）；
+ * - 宽屏（>= 920px）：TopBar + 互斥抽屉 + 38%/62% 双栏主从（独立滚动）；
+ * - 窄栏（< 920px）：单列 MasterList ↔ 推入式 Drill-down 详情，返回列表时精准恢复 listScrollTop。
  */
-export function BoardApp({ controller, state, doc, onShellReady }: BoardAppProps) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const shellRef = useRef<BoardShell | null>(null);
-  const lastRenderedVersionRef = useRef<number>(-1);
-  const onShellReadyRef = useRef(onShellReady);
-  onShellReadyRef.current = onShellReady;
-
+export function BoardApp({ controller, liveClock }: BoardAppProps) {
   const snapshot = useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
     controller.getSnapshot,
   );
 
+  const listPaneRef = useRef<HTMLDivElement | null>(null);
+  const savedListScrollTopRef = useRef<number>(0);
+  const prevNarrowViewRef = useRef<'list' | 'detail'>('list');
+
+  const narrowView: 'list' | 'detail' =
+    !snapshot.isWideLayout && snapshot.narrowDetailOpen && snapshot.selected !== null
+      ? 'detail'
+      : 'list';
+
+  // 窄栏推入详情前记录列表滚动位，返回列表时立即恢复 listScrollTop
+  useLayoutEffect(() => {
+    const prev = prevNarrowViewRef.current;
+    prevNarrowViewRef.current = narrowView;
+    const listEl = listPaneRef.current;
+    if (!listEl) return;
+    if (prev === 'detail' && narrowView === 'list') {
+      listEl.scrollTop = savedListScrollTopRef.current;
+    }
+  }, [narrowView]);
+
+  // 持续捕获列表滚动位置（窄栏切入详情时 DOM 会隐藏，需提前记下 scrollTop）
   useEffect(() => {
-    const hostEl = hostRef.current;
-    if (!hostEl || !state) return;
-
-    const targetDoc = doc ?? (hostEl.ownerDocument as unknown as UiDocumentLike);
-    const shell = createBoardShell(
-      targetDoc,
-      hostEl as unknown as UiElementLike,
-      buildShellCallbacks(controller),
-    );
-    shellRef.current = shell;
-    lastRenderedVersionRef.current = -1;
-    onShellReadyRef.current?.(shell);
-
-    return () => {
-      onShellReadyRef.current?.(null);
-      shellRef.current = null;
-      lastRenderedVersionRef.current = -1;
+    const listEl = listPaneRef.current;
+    if (!listEl) return;
+    const onScroll = (): void => {
+      if (narrowView === 'list') {
+        savedListScrollTopRef.current = listEl.scrollTop;
+      }
     };
-  }, [controller, state, doc]);
+    listEl.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      listEl.removeEventListener('scroll', onScroll);
+    };
+  }, [narrowView]);
 
+  // 窄栏详情态按 Esc 快速退回所属协作或列表
   useEffect(() => {
-    if (!state || !shellRef.current) return;
-    if (lastRenderedVersionRef.current === snapshot.version) return;
-    lastRenderedVersionRef.current = snapshot.version;
-    shellRef.current.render(state);
-  }, [snapshot, state]);
+    if (snapshot.isWideLayout || narrowView !== 'detail') return;
+    const doc = (
+      globalThis as unknown as {
+        readonly document?: {
+          addEventListener?(type: string, listener: (ev: KeyboardEvent) => void): void;
+          removeEventListener?(type: string, listener: (ev: KeyboardEvent) => void): void;
+        };
+      }
+    ).document;
+    if (!doc?.addEventListener) return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') {
+        controller.goBackNarrow();
+      }
+    };
+    doc.addEventListener('keydown', onKeyDown);
+    return () => {
+      doc.removeEventListener?.('keydown', onKeyDown);
+    };
+  }, [controller, snapshot.isWideLayout, narrowView]);
+
+  const clock = liveClock ?? DEFAULT_SSR_CLOCK;
 
   return (
-    <div
-      ref={hostRef}
-      className="ov-react-root"
-      data-renderer="react19"
-      data-snapshot-version={String(snapshot.version)}
-      data-layout={snapshot.isWideLayout ? 'wide' : 'narrow'}
-      data-scope={snapshot.filters.scope}
-      data-view-mode={snapshot.filters.viewMode}
-      data-active-count={String(snapshot.lanes.active.length)}
-      data-history-count={String(snapshot.lanes.history.length)}
-    />
+    <LiveClockContext.Provider value={clock}>
+      <section
+        className="ov-react-root ov-board"
+        data-renderer="react19"
+        data-snapshot-version={String(snapshot.version)}
+        data-layout={snapshot.isWideLayout ? 'wide' : 'narrow'}
+        data-narrow-view={narrowView}
+        data-scope={snapshot.filters.scope}
+        data-view-mode={snapshot.filters.viewMode}
+        data-active-count={String(snapshot.lanes.active.length)}
+        data-history-count={String(snapshot.lanes.history.length)}
+      >
+        <TopBar snapshot={snapshot} controller={controller} />
+        <CatalogDrawers snapshot={snapshot} controller={controller} />
+
+        <div className="ov-main">
+          <MasterList snapshot={snapshot} controller={controller} listRef={listPaneRef} />
+
+          <aside className="ov-detail-pane" data-pane="detail">
+            {snapshot.selected?.kind === 'case' ? (
+              <CaseDetailView
+                caseId={snapshot.selected.id}
+                snapshot={snapshot}
+                controller={controller}
+              />
+            ) : snapshot.selected?.kind === 'run' ? (
+              <RunDetailView
+                runId={snapshot.selected.id}
+                snapshot={snapshot}
+                controller={controller}
+              />
+            ) : (
+              <div className="ov-detail-body">
+                <div className="ov-empty-box ov-detail-empty">
+                  选择左侧任意协作或运行卡片查看详情、时间线、报告与着色 Diff。
+                </div>
+              </div>
+            )}
+          </aside>
+        </div>
+      </section>
+    </LiveClockContext.Provider>
   );
 }

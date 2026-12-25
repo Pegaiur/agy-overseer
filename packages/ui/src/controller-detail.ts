@@ -7,7 +7,7 @@ import {
   type BoardRunDetailProjection,
   type BoardToolName,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHidden } from './blind-visibility.ts';
+import { isRunBlindHiddenWithDetail } from './blind-visibility.ts';
 import type { McpAppLike } from './host-bridge.ts';
 import {
   applyArtifactSliceToBuffer,
@@ -83,11 +83,50 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       const existing = state.runDetails.get(runId);
       const listRun = state.runs.find((r) => r.runId === runId);
       if (isRunDetailStale(res.data, existing, listRun)) return;
+      const wasBlind = Boolean(
+        existing?.hidden ||
+          existing?.blindPending ||
+          existing?.visibilityReason === 'blind_review_pending',
+      );
+      const isNowBlind = Boolean(
+        res.data.hidden ||
+          res.data.blindPending ||
+          res.data.visibilityReason === 'blind_review_pending',
+      );
       state.runDetails.set(runId, res.data);
+      if (state.selected?.kind === 'run' && state.selected.id === runId) {
+        state.detailError = null;
+      }
       state.errorBanner = null;
+      const runData = res.data;
+      const cachedParent = state.caseDetails.get(runData.caseId);
+      const cachedEmbedded = cachedParent?.runs.find((er) => er.runId === runData.runId);
+      const parentCacheStaleBlind =
+        !isNowBlind &&
+        cachedParent !== undefined &&
+        (cachedParent.blockingBlind.blocked || cachedParent.blindReviewPending) &&
+        (Boolean(
+          cachedEmbedded &&
+            (cachedEmbedded.hidden ||
+              cachedEmbedded.blindPending ||
+              cachedEmbedded.visibilityReason === 'blind_review_pending'),
+        ) ||
+          (cachedParent.blockingBlind.solicitPostId !== null &&
+            runData.triggerPostId === cachedParent.blockingBlind.solicitPostId));
+      // 即使父 Case 被当前列表筛选排除或该 Run 为首次选中，Run 已解封而父 Case 缓存仍处盲审锁定时亦主动重拉父 Case 详情
+      if ((wasBlind && !isNowBlind && cachedParent) || parentCacheStaleBlind) {
+        state.staleCaseDetailIds.add(runData.caseId);
+        commitState();
+        void loadCaseDetail(runData.caseId);
+        return;
+      }
       commitState();
     } else if (seq === detailReqSeq && res.errorMessage) {
-      state.errorBanner = `加载运行详情失败：${res.errorMessage}`;
+      const msg = `加载运行详情失败：${res.errorMessage}`;
+      state.errorBanner = msg;
+      if (state.selected?.kind === 'run' && state.selected.id === runId) {
+        state.detailError = msg;
+      }
       commitState();
     }
   }
@@ -142,7 +181,11 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     if (!isContextValid()) return null;
     if (!first.res.ok || !first.res.data) {
       if (seq === detailReqSeq && first.res.errorMessage) {
-        state.errorBanner = `加载协作详情失败：${first.res.errorMessage}`;
+        const msg = `加载协作详情失败：${first.res.errorMessage}`;
+        state.errorBanner = msg;
+        if (state.selected?.kind === 'case' && state.selected.id === caseId) {
+          state.detailError = msg;
+        }
         commitState();
       }
       return null;
@@ -211,6 +254,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     } else if (!opts.preserveErrorBanner) {
       state.errorBanner = null;
     }
+    if (state.selected?.kind === 'case' && state.selected.id === caseId) {
+      state.detailError = null;
+    }
     commitState();
     return merged;
   }
@@ -222,11 +268,11 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
   ): Promise<void> {
     if (isDisposed() || !state.hasServerTools) return;
     const runObj = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
+    const parentDetail = runObj ? state.caseDetails.get(runObj.caseId) : undefined;
     const parentCase = runObj
-      ? (state.caseDetails.get(runObj.caseId) ??
-        state.cases.find((c) => c.caseId === runObj.caseId))
+      ? (state.cases.find((c) => c.caseId === runObj.caseId) ?? parentDetail)
       : undefined;
-    if (runObj && isRunBlindHidden(runObj, parentCase)) {
+    if (runObj && isRunBlindHiddenWithDetail(runObj, parentCase, parentDetail)) {
       return;
     }
 

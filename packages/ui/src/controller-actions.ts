@@ -5,12 +5,14 @@ import {
   type BoardListPayload,
   type BoardSceneResult,
 } from '@ovsr/protocol/ui';
+import { isRunBlindHiddenWithDetail } from './blind-visibility.ts';
 import type {
   BoardControllerContext,
   BoardDetailLoader,
   ParsedToolResponse,
 } from './controller-detail.ts';
 import { makeUiRequestId } from './formatters.ts';
+import { openAuxFileView } from './host-bridge.ts';
 import {
   DEFAULT_BOARD_LIST_LIMIT,
   buildBoardListParams,
@@ -18,7 +20,10 @@ import {
   mergeBoardSnapshot,
   pruneSelectionAfterFilter,
   shouldRefreshSelectedDetail,
+  type BoardCaseTab,
+  type BoardDrawerKind,
   type BoardFilters,
+  type BoardRunTab,
 } from './state-store.ts';
 
 export interface BoardActionHandlers {
@@ -29,13 +34,25 @@ export interface BoardActionHandlers {
   updateFilters(patch: Partial<BoardFilters>): Promise<boolean>;
   loadMoreRuns(): Promise<boolean>;
   loadMoreCases(): Promise<boolean>;
-  selectRun(runId: string): Promise<void>;
-  selectCase(caseId: string): Promise<void>;
+  selectRun(runId: string, options?: { readonly fromCaseId?: string }): Promise<void>;
+  selectCase(
+    caseId: string,
+    options?: { readonly preserveTab?: BoardCaseTab | null },
+  ): Promise<void>;
   clearSelection(): void;
   stopRun(runId: string): Promise<void>;
   stopCase(caseId: string): Promise<void>;
   openScene(target: { readonly runId: string } | { readonly caseId: string }): Promise<void>;
+  openFileView(runId: string, kind: 'report' | 'diff'): Promise<void>;
   toggleShowAllHistory(): void;
+  toggleUnknownLoadedOnly(force?: boolean): void;
+  setActiveDrawer(drawer: BoardDrawerKind): void;
+  setCaseTab(tab: BoardCaseTab): void;
+  setRunTab(tab: BoardRunTab): void;
+  setNarrowDetailOpen(open: boolean): void;
+  goBackNarrow(): void;
+  notifyStatus(message: string | null): void;
+  dismissBanner(kind: 'error' | 'status'): void;
   requestAuxPane(): Promise<void>;
 }
 
@@ -80,6 +97,67 @@ export function createBoardActionHandlers(
         continue;
       }
       return res;
+    }
+  }
+
+  function refreshSelectedRunParentCaseIfNeeded(
+    runId: string,
+    prevRuns: readonly {
+      readonly runId: string;
+      readonly caseId: string;
+      readonly status: string;
+      readonly hidden?: boolean;
+      readonly blindPending?: boolean;
+      readonly visibilityReason?: string | null;
+    }[],
+    prevCases: readonly {
+      readonly caseId: string;
+      readonly revision: number;
+      readonly segment: number;
+      readonly blindReviewPending: boolean;
+      readonly blockingBlind: {
+        readonly blocked: boolean;
+        readonly state: string | null;
+        readonly solicitPostId: number | null;
+      };
+    }[],
+    preserveErrorBanner?: boolean,
+  ): void {
+    const runObj = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
+    if (!runObj) return;
+    const caseId = runObj.caseId;
+    if (state.staleCaseDetailIds.has(caseId)) {
+      void detailLoader.loadCaseDetail(caseId, { preserveErrorBanner });
+      return;
+    }
+    if (!state.caseDetails.has(caseId)) return;
+
+    const prevRun = prevRuns.find((r) => r.runId === runId);
+    const nextRun = state.runs.find((r) => r.runId === runId);
+    const runVisibilityChanged =
+      prevRun !== undefined &&
+      nextRun !== undefined &&
+      (prevRun.hidden !== nextRun.hidden ||
+        prevRun.blindPending !== nextRun.blindPending ||
+        prevRun.visibilityReason !== nextRun.visibilityReason ||
+        prevRun.status !== nextRun.status);
+    if (runVisibilityChanged) {
+      void detailLoader.loadCaseDetail(caseId, { preserveErrorBanner });
+      return;
+    }
+
+    const prevParent = prevCases.find((c) => c.caseId === caseId);
+    const nextParent = state.cases.find((c) => c.caseId === caseId);
+    if (
+      prevParent &&
+      nextParent &&
+      (prevParent.revision !== nextParent.revision ||
+        prevParent.segment !== nextParent.segment ||
+        prevParent.blindReviewPending !== nextParent.blindReviewPending ||
+        prevParent.blockingBlind.blocked !== nextParent.blockingBlind.blocked ||
+        prevParent.blockingBlind.solicitPostId !== nextParent.blockingBlind.solicitPostId)
+    ) {
+      void detailLoader.loadCaseDetail(caseId, { preserveErrorBanner });
     }
   }
 
@@ -154,6 +232,12 @@ export function createBoardActionHandlers(
       if (shouldRefreshSelectedDetail(state, prevRuns, prevCases)) {
         if (state.selected?.kind === 'run') {
           void detailLoader.loadRunDetail(state.selected.id);
+          refreshSelectedRunParentCaseIfNeeded(
+            state.selected.id,
+            prevRuns,
+            prevCases,
+            opts.preserveErrorBanner,
+          );
         } else if (state.selected?.kind === 'case') {
           void detailLoader.loadCaseDetail(state.selected.id, {
             preserveErrorBanner: opts.preserveErrorBanner,
@@ -245,6 +329,7 @@ export function createBoardActionHandlers(
       if (shouldRefreshSelectedDetail(state, prevRuns, prevCases)) {
         if (state.selected?.kind === 'run') {
           void detailLoader.loadRunDetail(state.selected.id);
+          refreshSelectedRunParentCaseIfNeeded(state.selected.id, prevRuns, prevCases);
         } else if (state.selected?.kind === 'case') {
           void detailLoader.loadCaseDetail(state.selected.id);
         }
@@ -302,19 +387,66 @@ export function createBoardActionHandlers(
   const loadMoreRuns = (): Promise<boolean> => loadMorePaged('runs');
   const loadMoreCases = (): Promise<boolean> => loadMorePaged('cases');
 
-  async function selectRun(runId: string): Promise<void> {
+  async function selectRun(
+    runId: string,
+    opts?: { readonly fromCaseId?: string; readonly fromCaseTab?: BoardCaseTab | null },
+  ): Promise<void> {
     if (isDisposed()) return;
+    const isDifferentRun = state.selected?.kind !== 'run' || state.selected.id !== runId;
+    const fromCaseId = opts?.fromCaseId ?? null;
+    // 从 Case 钻入子 Run 或重试时保留原 activeCaseTab，供「返回所属协作」完整恢复
+    const savedCaseTab =
+      opts?.fromCaseTab !== undefined
+        ? opts.fromCaseTab
+        : fromCaseId
+          ? state.activeCaseTab
+          : null;
     // Run / Case 单选互斥
     state.selected = { kind: 'run', id: runId };
+    state.originCaseId = fromCaseId;
+    state.originCaseTab = savedCaseTab;
+    state.narrowDetailOpen = true;
+    state.detailError = null;
+    if (isDifferentRun) {
+      state.activeRunTab = 'overview';
+    }
     state.statusBanner = null;
     commitState();
+    const knownRun = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
+    const staleCaseIdBefore =
+      knownRun && state.staleCaseDetailIds.has(knownRun.caseId) ? knownRun.caseId : null;
+    if (staleCaseIdBefore) {
+      await Promise.all([
+        detailLoader.loadRunDetail(runId),
+        detailLoader.loadCaseDetail(staleCaseIdBefore),
+      ]);
+      return;
+    }
     await detailLoader.loadRunDetail(runId);
+    if (isDisposed()) return;
+    const resolvedRun = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
+    if (resolvedRun && state.staleCaseDetailIds.has(resolvedRun.caseId)) {
+      await detailLoader.loadCaseDetail(resolvedRun.caseId);
+    }
   }
 
-  async function selectCase(caseId: string): Promise<void> {
+  async function selectCase(
+    caseId: string,
+    opts?: { readonly preserveTab?: BoardCaseTab | null },
+  ): Promise<void> {
     if (isDisposed()) return;
+    const isDifferentCase = state.selected?.kind !== 'case' || state.selected.id !== caseId;
     // Run / Case 单选互斥
     state.selected = { kind: 'case', id: caseId };
+    state.originCaseId = null;
+    state.originCaseTab = null;
+    state.narrowDetailOpen = true;
+    state.detailError = null;
+    if (opts?.preserveTab) {
+      state.activeCaseTab = opts.preserveTab;
+    } else if (isDifferentCase) {
+      state.activeCaseTab = 'overview';
+    }
     state.statusBanner = null;
     commitState();
     await detailLoader.loadCaseDetail(caseId);
@@ -323,6 +455,10 @@ export function createBoardActionHandlers(
   function clearSelection(): void {
     if (isDisposed() || state.selected === null) return;
     state.selected = null;
+    state.originCaseId = null;
+    state.originCaseTab = null;
+    state.narrowDetailOpen = false;
+    state.detailError = null;
     commitState();
   }
 
@@ -440,9 +576,106 @@ export function createBoardActionHandlers(
     commitState();
   }
 
+  async function openFileView(runId: string, kind: 'report' | 'diff'): Promise<void> {
+    if (isDisposed()) return;
+    const runObj = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
+    if (!runObj) return;
+
+    const parentDetail = state.caseDetails.get(runObj.caseId);
+    const parentCase = state.cases.find((c) => c.caseId === runObj.caseId) ?? parentDetail;
+    // 盲审硬拦截：统一走传递隐藏闭包，盲审隐藏 Run 严禁触发 fileView 或暴露路径
+    if (isRunBlindHiddenWithDetail(runObj, parentCase, parentDetail)) {
+      return;
+    }
+
+    const authorizedPath = kind === 'report' ? runObj.reportPath : runObj.diffPath;
+    if (typeof authorizedPath !== 'string' || authorizedPath.trim().length === 0) {
+      state.statusBanner = `当前运行暂无已授权的${kind === 'report' ? '报告' : 'Diff'}文件路径。`;
+      commitState();
+      return;
+    }
+
+    const result = await openAuxFileView(app, authorizedPath);
+    if (isDisposed()) return;
+    if (result.opened) {
+      state.statusBanner = `已在侧栏打开${kind === 'report' ? '报告' : 'Diff'}文件：${authorizedPath}`;
+      state.errorBanner = null;
+    } else {
+      state.statusBanner = `${result.reason ?? '无法在侧栏打开文件视图。'} 路径：${authorizedPath}`;
+    }
+    commitState();
+  }
+
   function toggleShowAllHistory(): void {
     if (isDisposed()) return;
     state.showAllHistory = !state.showAllHistory;
+    commitState();
+  }
+
+  function toggleUnknownLoadedOnly(force?: boolean): void {
+    if (isDisposed()) return;
+    const next = typeof force === 'boolean' ? force : !state.unknownLoadedOnly;
+    if (next === state.unknownLoadedOnly) return;
+    // 严格仅筛选已加载范围：绝不修改 filters.status，绝不遍历历史分页
+    state.unknownLoadedOnly = next;
+    commitState();
+  }
+
+  function setActiveDrawer(drawer: BoardDrawerKind): void {
+    if (isDisposed()) return;
+    const next: BoardDrawerKind = state.activeDrawer === drawer ? 'none' : drawer;
+    if (next === state.activeDrawer) return;
+    state.activeDrawer = next;
+    commitState();
+  }
+
+  function setCaseTab(tab: BoardCaseTab): void {
+    if (isDisposed() || state.activeCaseTab === tab) return;
+    state.activeCaseTab = tab;
+    commitState();
+  }
+
+  function setRunTab(tab: BoardRunTab): void {
+    if (isDisposed() || state.activeRunTab === tab) return;
+    state.activeRunTab = tab;
+    commitState();
+  }
+
+  function setNarrowDetailOpen(open: boolean): void {
+    if (isDisposed() || state.narrowDetailOpen === open) return;
+    state.narrowDetailOpen = open;
+    commitState();
+  }
+
+  function goBackNarrow(): void {
+    if (isDisposed()) return;
+    if (state.selected?.kind === 'run' && state.originCaseId) {
+      const targetCaseId = state.originCaseId;
+      const restoreTab = state.originCaseTab;
+      void selectCase(targetCaseId, { preserveTab: restoreTab });
+      return;
+    }
+    if (state.narrowDetailOpen) {
+      state.narrowDetailOpen = false;
+      commitState();
+    }
+  }
+
+  function notifyStatus(message: string | null): void {
+    if (isDisposed()) return;
+    state.statusBanner = message;
+    commitState();
+  }
+
+  function dismissBanner(kind: 'error' | 'status'): void {
+    if (isDisposed()) return;
+    if (kind === 'error') {
+      if (state.errorBanner === null) return;
+      state.errorBanner = null;
+    } else {
+      if (state.statusBanner === null) return;
+      state.statusBanner = null;
+    }
     commitState();
   }
 
@@ -466,7 +699,16 @@ export function createBoardActionHandlers(
     stopRun,
     stopCase,
     openScene,
+    openFileView,
     toggleShowAllHistory,
+    toggleUnknownLoadedOnly,
+    setActiveDrawer,
+    setCaseTab,
+    setRunTab,
+    setNarrowDetailOpen,
+    goBackNarrow,
+    notifyStatus,
+    dismissBanner,
     requestAuxPane,
   };
 }

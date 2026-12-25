@@ -9,7 +9,15 @@ import type {
 } from '@ovsr/protocol/ui';
 
 export type BoardScope = 'all' | 'conversation';
-export type BoardViewMode = 'mixed' | 'cases';
+export type BoardViewMode = 'mixed' | 'cases' | 'runs';
+export type BoardDrawerKind = 'none' | 'workers' | 'workspaces';
+export type BoardCaseTab = 'overview' | 'timeline' | 'runs' | 'workspace';
+export type BoardRunTab = 'overview' | 'report' | 'diff' | 'workspace';
+
+export interface BoardProjectOption {
+  readonly projectId: string;
+  readonly projectRoot: string | null;
+}
 
 export interface BoardFilters {
   readonly scope: BoardScope;
@@ -59,10 +67,18 @@ export interface BoardState {
   canAuxPane: boolean;
   isWideLayout: boolean;
   showAllHistory: boolean;
+  unknownLoadedOnly: boolean;
+  activeDrawer: BoardDrawerKind;
+  activeCaseTab: BoardCaseTab;
+  activeRunTab: BoardRunTab;
+  narrowDetailOpen: boolean;
+  originCaseId: string | null;
+  originCaseTab: BoardCaseTab | null;
   loading: boolean;
   loadingMoreRuns: boolean;
   loadingMoreCases: boolean;
   errorBanner: string | null;
+  detailError: string | null;
   statusBanner: string | null;
   runs: BoardRunProjection[];
   cases: BoardCompactCaseProjection[];
@@ -120,10 +136,18 @@ export function createInitialBoardState(): BoardState {
     canAuxPane: false,
     isWideLayout: false,
     showAllHistory: false,
+    unknownLoadedOnly: false,
+    activeDrawer: 'none',
+    activeCaseTab: 'overview',
+    activeRunTab: 'overview',
+    narrowDetailOpen: false,
+    originCaseId: null,
+    originCaseTab: null,
     loading: false,
     loadingMoreRuns: false,
     loadingMoreCases: false,
     errorBanner: null,
+    detailError: null,
     statusBanner: null,
     runs: [],
     cases: [],

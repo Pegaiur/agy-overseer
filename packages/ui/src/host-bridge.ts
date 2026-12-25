@@ -1,5 +1,7 @@
 // packages/ui/src/host-bridge.ts — 纯浏览器 DOM/宿主接口契约、宿主主题应用、辅助面板判定与本地 file:/// URI 规范化
 
+import { z } from 'zod';
+
 export interface UiStyleLike {
   setProperty?(name: string, value: string): void;
   colorScheme?: string;
@@ -96,7 +98,106 @@ export interface McpAppLike {
     readonly name: string;
     readonly arguments?: Readonly<Record<string, unknown>>;
   }): Promise<McpToolResultLike>;
+  request?(
+    req: {
+      readonly method: string;
+      readonly params?: Readonly<Record<string, unknown>>;
+    },
+    resultSchema?: unknown,
+  ): Promise<unknown>;
   requestDisplayMode?(params: { readonly mode: string }): Promise<unknown>;
+}
+
+export interface OpenAuxFileViewResult {
+  readonly opened: boolean;
+  readonly uri: string | null;
+  readonly reason?: string;
+}
+
+const AUX_FILE_VIEW_RESULT_SCHEMA = z
+  .object({
+    isError: z.boolean().optional(),
+  })
+  .passthrough();
+
+function isValidAbsoluteFilePath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return false;
+  if (/^file:\/\/\//i.test(trimmed)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return true;
+  if (/^(?:\\\\|\/\/)[^\\/\s]+[\\/][^\\/\s]+/.test(trimmed)) return true;
+  if (trimmed.startsWith('/')) return true;
+  return false;
+}
+
+/**
+ * 通过 Antigravity 宿主扩展 com.google.antigravity/toggle-aux-pane 在侧栏打开已授权本地文件视图：
+ * - 仅接受有效绝对路径并经 toFileUri 转换；
+ * - 宿主返回 { isError: true } 或 -32601（不支持该方法）时优雅返回 { opened: false, reason } 供 UI 复制路径兜底。
+ */
+export async function openAuxFileView(
+  app: McpAppLike | null | undefined,
+  filePath: string | null | undefined,
+): Promise<OpenAuxFileViewResult> {
+  if (typeof filePath !== 'string' || !isValidAbsoluteFilePath(filePath)) {
+    return {
+      opened: false,
+      uri: null,
+      reason: '缺少有效的本地绝对路径，无法在侧栏打开文件视图。',
+    };
+  }
+  const uri = toFileUri(filePath);
+  if (!uri || !/^file:\/\//i.test(uri)) {
+    return {
+      opened: false,
+      uri: null,
+      reason: '文件路径无法规范化为安全 file:/// URI。',
+    };
+  }
+  if (typeof app?.request !== 'function') {
+    return {
+      opened: false,
+      uri,
+      reason: '当前宿主未暴露侧栏文件视图能力（toggle-aux-pane），可复制路径手动打开。',
+    };
+  }
+
+  try {
+    const raw = await app.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri },
+      },
+      AUX_FILE_VIEW_RESULT_SCHEMA,
+    );
+    const parsed = AUX_FILE_VIEW_RESULT_SCHEMA.safeParse(raw);
+    if (parsed.success && parsed.data.isError === true) {
+      return {
+        opened: false,
+        uri,
+        reason: '宿主返回错误，未能打开侧栏文件视图，可复制路径手动打开。',
+      };
+    }
+    return { opened: true, uri };
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? (err as { readonly code?: unknown }).code
+        : undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === -32601 || msg.includes('-32601')) {
+      return {
+        opened: false,
+        uri,
+        reason: '当前宿主不支持 toggle-aux-pane(fileView) 扩展（-32601），可复制路径手动打开。',
+      };
+    }
+    return {
+      opened: false,
+      uri,
+      reason: `打开侧栏文件视图失败：${msg}`,
+    };
+  }
 }
 
 export const WIDE_LAYOUT_BREAKPOINT_PX = 920 as const;
@@ -116,6 +217,7 @@ export function applyHostThemeAndStyles(
       docEl.setAttribute('data-theme', context.theme);
       if (docEl.style) {
         docEl.style.colorScheme = context.theme;
+        docEl.style.setProperty?.('color-scheme', context.theme);
       }
     }
     const vars = context.styles?.variables;

@@ -199,7 +199,19 @@ export function isRunDetailStale(
   return false;
 }
 
-/** 校验新列表或详情到达时，已选中详情是否需要刷新（版本/更新时间/状态变化）。 */
+function hasCaseBlindVisibilityChanged(
+  a: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
+  b: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
+): boolean {
+  return (
+    a.blindReviewPending !== b.blindReviewPending ||
+    a.blockingBlind.blocked !== b.blockingBlind.blocked ||
+    a.blockingBlind.state !== b.blockingBlind.state ||
+    a.blockingBlind.solicitPostId !== b.blockingBlind.solicitPostId
+  );
+}
+
+/** 校验新列表或详情到达时，已选中详情是否需要刷新（含盲审可见性变化与父 Case 变更联动）。 */
 export function shouldRefreshSelectedDetail(
   state: BoardState,
   prevRuns: readonly BoardRunProjection[],
@@ -210,9 +222,30 @@ export function shouldRefreshSelectedDetail(
     const id = state.selected.id;
     const prev = prevRuns.find((r) => r.runId === id);
     const next = state.runs.find((r) => r.runId === id);
+    const parentCaseId = next?.caseId ?? state.runDetails.get(id)?.caseId ?? null;
+    if (parentCaseId) {
+      if (state.staleCaseDetailIds.has(parentCaseId)) return true;
+      const prevParent = prevCases.find((c) => c.caseId === parentCaseId);
+      const nextParent = state.cases.find((c) => c.caseId === parentCaseId);
+      if (
+        nextParent &&
+        prevParent &&
+        (prevParent.revision !== nextParent.revision ||
+          prevParent.segment !== nextParent.segment ||
+          hasCaseBlindVisibilityChanged(prevParent, nextParent))
+      ) {
+        return true;
+      }
+    }
     if (!next) return false;
     if (!prev) return true;
-    return prev.updatedAt !== next.updatedAt || prev.status !== next.status;
+    return (
+      prev.updatedAt !== next.updatedAt ||
+      prev.status !== next.status ||
+      prev.hidden !== next.hidden ||
+      prev.blindPending !== next.blindPending ||
+      prev.visibilityReason !== next.visibilityReason
+    );
   }
   const id = state.selected.id;
   const prev = prevCases.find((c) => c.caseId === id);
@@ -224,7 +257,8 @@ export function shouldRefreshSelectedDetail(
     prev.revision !== next.revision ||
     prev.segment !== next.segment ||
     prev.updatedAt !== next.updatedAt ||
-    prev.state !== next.state
+    prev.state !== next.state ||
+    hasCaseBlindVisibilityChanged(prev, next)
   );
 }
 
@@ -234,12 +268,19 @@ export function pruneSelectionAfterFilter(state: BoardState): void {
   if (state.selected.kind === 'run') {
     if (!state.runs.some((r) => r.runId === state.selected!.id)) {
       state.selected = null;
+      state.originCaseId = null;
+      state.originCaseTab = null;
+      state.narrowDetailOpen = false;
       bumpBoardStateVersion(state);
     }
     return;
   }
   if (!state.cases.some((c) => c.caseId === state.selected!.id)) {
     state.selected = null;
+    state.originCaseId = null;
+    state.originCaseTab = null;
+    state.detailError = null;
+    state.narrowDetailOpen = false;
     bumpBoardStateVersion(state);
   }
 }
@@ -389,6 +430,11 @@ export function mergeBoardSnapshot(
     state.incompleteCaseDetailIds.clear();
     state.artifactBuffers.clear();
     state.selected = null;
+    state.originCaseId = null;
+    state.originCaseTab = null;
+    state.detailError = null;
+    state.narrowDetailOpen = false;
+    state.unknownLoadedOnly = false;
   }
 
   if (typeof payload.instanceId === 'string' && payload.instanceId.length > 0) {
@@ -422,7 +468,36 @@ export function mergeBoardSnapshot(
 
   const incomingRuns = Array.isArray(payload.runs) ? payload.runs : [];
   const incomingCases = Array.isArray(payload.cases) ? payload.cases : [];
+  const existingRunMap = new Map(state.runs.map((r) => [r.runId, r]));
   const existingCaseMap = new Map(state.cases.map((c) => [c.caseId, c]));
+
+  const isRunExplicitlyBlind = (r: {
+    readonly hidden?: boolean;
+    readonly blindPending?: boolean;
+    readonly visibilityReason?: string | null;
+  }): boolean =>
+    Boolean(r.hidden || r.blindPending || r.visibilityReason === 'blind_review_pending');
+
+  const markParentCaseStaleIfRunUnmasked = (runsToCheck: readonly BoardRunProjection[]): void => {
+    for (const r of runsToCheck) {
+      const cachedParent = state.caseDetails.get(r.caseId);
+      if (!cachedParent) continue;
+      const prevRun = existingRunMap.get(r.runId);
+      const runNowVisible = !isRunExplicitlyBlind(r);
+      const visibilityFlipped =
+        prevRun !== undefined && isRunExplicitlyBlind(prevRun) !== isRunExplicitlyBlind(r);
+      const cachedEmbedded = cachedParent.runs.find((er) => er.runId === r.runId);
+      const parentStillHoldsBlind =
+        runNowVisible &&
+        (cachedParent.blockingBlind.blocked || cachedParent.blindReviewPending) &&
+        (Boolean(cachedEmbedded && isRunExplicitlyBlind(cachedEmbedded)) ||
+          (cachedParent.blockingBlind.solicitPostId !== null &&
+            r.triggerPostId === cachedParent.blockingBlind.solicitPostId));
+      if (visibilityFlipped || parentStillHoldsBlind) {
+        state.staleCaseDetailIds.add(r.caseId);
+      }
+    }
+  };
 
   if (mode === 'bootstrap') {
     state.bootstrapReceived = true;
@@ -438,6 +513,7 @@ export function mergeBoardSnapshot(
 
   if (mode === 'more_runs') {
     state.runs = dedupeRunsByOrder(state.runs, incomingRuns);
+    markParentCaseStaleIfRunUnmasked(incomingRuns);
     state.nextCursor = typeof payload.nextCursor === 'string' ? payload.nextCursor : null;
     state.hasLoadedRunTail = true;
     bumpBoardStateVersion(state);
@@ -483,18 +559,28 @@ export function mergeBoardSnapshot(
     }
   }
 
-  // 同步用更新后的列表 Run 校验已缓存 Run 详情，防止详情缓存落后于已终态的列表状态
+  // 同步用更新后的列表 Run 校验已缓存 Run 详情：覆盖终态前进或盲审解封变化，并标脏已缓存但可能被列表筛选排除的父 Case
+  markParentCaseStaleIfRunUnmasked(state.runs);
   for (const r of state.runs) {
     const cachedRun = state.runDetails.get(r.runId);
-    if (cachedRun && isRunDetailStale(cachedRun, r, null)) {
+    if (
+      cachedRun &&
+      (isRunDetailStale(cachedRun, r, null) ||
+        cachedRun.hidden !== r.hidden ||
+        cachedRun.blindPending !== r.blindPending ||
+        cachedRun.visibilityReason !== r.visibilityReason)
+    ) {
       state.runDetails.set(r.runId, { ...cachedRun, ...r });
     }
   }
 
-  // 同步用更新后的列表 Case 更新已缓存详情中的权威字段与占位清除（不倒退），并标记帖子需重拉
+  // 同步用更新后的列表 Case 更新已缓存详情中的权威字段、盲审可见性与占位清除，并标记帖子需重拉
   for (const c of state.cases) {
     const cachedDetail = state.caseDetails.get(c.caseId);
-    if (cachedDetail && compareCaseAuthority(c, cachedDetail) > 0) {
+    if (
+      cachedDetail &&
+      (compareCaseAuthority(c, cachedDetail) > 0 || hasCaseBlindVisibilityChanged(c, cachedDetail))
+    ) {
       state.caseDetails.set(c.caseId, syncAuthoritativeCaseToDetail(cachedDetail, c));
       state.staleCaseDetailIds.add(c.caseId);
     }

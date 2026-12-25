@@ -33,6 +33,7 @@ const UI_ENTRY_FILES = new Set([
   'packages/ui/src/index.ts',
   'packages/ui/src/boot.ts',
   'packages/ui/src/react-mount.tsx',
+  'packages/ui/src/board-lifecycle.ts',
 ]);
 
 const EXPECTED_PACKAGES = ['drivers', 'mcp', 'platform', 'protocol', 'sidecar', 'store', 'ui'] as const;

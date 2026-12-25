@@ -1,6 +1,7 @@
 // packages/ui/src/blind-visibility.ts — 盲审遮罩文案、未公开征询收集、Run/Post 可见性判定与传递隐藏闭包
 
 import type {
+  BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardEmbeddedCaseRun,
   BoardPostProjection,
@@ -233,4 +234,125 @@ export function computeBlindHiddenSets(
   }
 
   return { unpublishedSolicitIds, hiddenPostIds, hiddenRunIds };
+}
+
+/**
+ * 统一判定某次 Run 是否处于盲审隐藏保护期（覆盖主列表、关联运行、Run 详情、产物切片与 fileView 全部出口）：
+ * - 先检查显式 hidden / blindPending / visibilityReason / triggerPostId 命中未公开征询；
+ * - 若所属 Case 存在已缓存完整详情或预计算隐藏闭包，严格消费完整传递隐藏闭包（computeBlindHiddenSets），
+ *   阻断「未公开征询 -> 隐藏提问 -> 无显式 hidden 标记子 Run」在任何出口泄漏。
+ */
+export function isRunBlindHiddenWithDetail(
+  run: Pick<
+    BoardRunProjection | BoardEmbeddedCaseRun,
+    'runId' | 'hidden' | 'blindPending' | 'visibilityReason' | 'triggerPostId' | 'purpose'
+  > & { readonly input?: Readonly<Record<string, unknown>> },
+  parentCase?: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'> | null,
+  parentCaseDetail?: Pick<
+    BoardCaseDetailProjection,
+    'blindReviewPending' | 'blockingBlind' | 'posts' | 'runs'
+  > | null,
+  precomputedSets?: UiBlindHiddenSets | null,
+): boolean {
+  const effectiveCase = parentCase ?? parentCaseDetail ?? null;
+  const sets =
+    precomputedSets ??
+    (parentCaseDetail
+      ? computeBlindHiddenSets(parentCaseDetail.posts, parentCaseDetail.runs, effectiveCase)
+      : null);
+
+  if (isRunBlindHidden(run, effectiveCase, sets?.unpublishedSolicitIds)) {
+    return true;
+  }
+  if (!sets) {
+    return false;
+  }
+  if (sets.hiddenRunIds.has(run.runId)) {
+    return true;
+  }
+  if (typeof run.triggerPostId === 'number' && sets.hiddenPostIds.has(run.triggerPostId)) {
+    return true;
+  }
+  const inp = run.input && typeof run.input === 'object' && !Array.isArray(run.input) ? run.input : null;
+  const parentRunId = typeof inp?.['parentRunId'] === 'string' ? inp['parentRunId'] : null;
+  if (parentRunId !== null && sets.hiddenRunIds.has(parentRunId)) {
+    return true;
+  }
+  const tc =
+    inp?.['turnContext'] && typeof inp['turnContext'] === 'object' && !Array.isArray(inp['turnContext'])
+      ? (inp['turnContext'] as Record<string, unknown>)
+      : null;
+  const originRunId = typeof tc?.['originRunId'] === 'string' ? tc['originRunId'] : null;
+  if (originRunId !== null && sets.hiddenRunIds.has(originRunId)) {
+    return true;
+  }
+  const solicitPostId = typeof tc?.['solicitPostId'] === 'number' ? tc['solicitPostId'] : null;
+  if (solicitPostId !== null && sets.unpublishedSolicitIds.has(solicitPostId)) {
+    return true;
+  }
+  return false;
+}
+
+function readAskHumanQuestionFromPayload(
+  payload: Readonly<Record<string, unknown>>,
+): string | null {
+  const parsedAction =
+    payload['parsedAction'] && typeof payload['parsedAction'] === 'object'
+      ? (payload['parsedAction'] as Record<string, unknown>)
+      : null;
+  if (parsedAction && parsedAction['ok'] !== false) {
+    const inner =
+      parsedAction['action'] && typeof parsedAction['action'] === 'object'
+        ? (parsedAction['action'] as Record<string, unknown>)
+        : null;
+    if (inner?.['action'] === 'ask_human' && typeof inner['question'] === 'string') {
+      const q = inner['question'].trim();
+      if (q.length > 0) return q;
+    }
+  }
+
+  if (payload['kind'] === 'ask_human' && typeof payload['question'] === 'string') {
+    const q = payload['question'].trim();
+    if (q.length > 0) return q;
+  }
+
+  const action =
+    payload['action'] && typeof payload['action'] === 'object'
+      ? (payload['action'] as Record<string, unknown>)
+      : null;
+  if (action?.['action'] === 'ask_human' && typeof action['question'] === 'string') {
+    const q = action['question'].trim();
+    if (q.length > 0) return q;
+  }
+
+  const askHuman =
+    payload['ask_human'] && typeof payload['ask_human'] === 'object'
+      ? (payload['ask_human'] as Record<string, unknown>)
+      : null;
+  if (typeof askHuman?.['question'] === 'string' && askHuman['question'].trim().length > 0) {
+    return askHuman['question'].trim();
+  }
+  return null;
+}
+
+/** 提取最新可见的 ask_human.question（严格跳过一切盲审隐藏帖及传递关联答卷/派生帖）。 */
+export function extractLatestVisibleAskHumanQuestion(
+  posts: readonly BoardPostProjection[],
+  caseItem: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
+  runs: readonly BoardEmbeddedCaseRun[] = [],
+): string | null {
+  const { unpublishedSolicitIds, hiddenPostIds, hiddenRunIds } = computeBlindHiddenSets(
+    posts,
+    runs,
+    caseItem,
+  );
+  for (let i = posts.length - 1; i >= 0; i -= 1) {
+    const post = posts[i]!;
+    if (isPostBlindHidden(post, caseItem, unpublishedSolicitIds, hiddenRunIds, hiddenPostIds)) {
+      continue;
+    }
+    const question = readAskHumanQuestionFromPayload(post.payload);
+    if (question) return question;
+  }
+  return null;
 }

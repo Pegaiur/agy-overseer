@@ -10,11 +10,15 @@ import {
   type ParsedToolResponse,
 } from './controller-detail.ts';
 import type { McpAppLike, McpToolResultLike } from './host-bridge.ts';
+import { createBoardRpcQueue } from './rpc-queue.ts';
 import {
   bumpBoardStateVersion,
   getBoardViewSnapshot,
   mergeBoardSnapshot,
+  type BoardCaseTab,
+  type BoardDrawerKind,
   type BoardFilters,
+  type BoardRunTab,
   type BoardState,
   type BoardViewSnapshot,
 } from './state-store.ts';
@@ -88,20 +92,36 @@ export interface BoardController {
   updateFilters(patch: Partial<BoardFilters>): Promise<boolean>;
   loadMoreRuns(): Promise<boolean>;
   loadMoreCases(): Promise<boolean>;
-  selectRun(runId: string): Promise<void>;
-  selectCase(caseId: string): Promise<void>;
+  selectRun(
+    runId: string,
+    options?: { readonly fromCaseId?: string; readonly fromCaseTab?: BoardCaseTab | null },
+  ): Promise<void>;
+  selectCase(
+    caseId: string,
+    options?: { readonly preserveTab?: BoardCaseTab | null },
+  ): Promise<void>;
   clearSelection(): void;
   loadArtifactSlice(runId: string, kind: 'report' | 'diff', reset?: boolean): Promise<void>;
   stopRun(runId: string): Promise<void>;
   stopCase(caseId: string): Promise<void>;
   openScene(target: { readonly runId: string } | { readonly caseId: string }): Promise<void>;
+  openFileView(runId: string, kind: 'report' | 'diff'): Promise<void>;
   toggleShowAllHistory(): void;
+  toggleUnknownLoadedOnly(force?: boolean): void;
+  setActiveDrawer(drawer: BoardDrawerKind): void;
+  setCaseTab(tab: BoardCaseTab): void;
+  setRunTab(tab: BoardRunTab): void;
+  setNarrowDetailOpen(open: boolean): void;
+  goBackNarrow(): void;
+  notifyStatus(message: string | null): void;
+  dismissBanner(kind: 'error' | 'status'): void;
   requestAuxPane(): Promise<void>;
 }
 
 export function createBoardController(options: BoardControllerOptions): BoardController {
   const { app, state, onRender, isDisposed } = options;
   const listeners = new Set<() => void>();
+  const rpcQueue = createBoardRpcQueue(app);
 
   function commitState(): void {
     if (isDisposed()) return;
@@ -158,7 +178,7 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
       return { ok: false, errorCode: 'UNSUPPORTED', errorMessage: '当前宿主不支持工具调用。' };
     }
     try {
-      const raw = await app.callServerTool({ name: toolName, arguments: args });
+      const raw = await rpcQueue.callServerTool(toolName, args);
       return parseStructuredToolResult<T>(raw);
     } catch (err) {
       return {
@@ -209,7 +229,16 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     stopRun: actions.stopRun,
     stopCase: actions.stopCase,
     openScene: actions.openScene,
+    openFileView: actions.openFileView,
     toggleShowAllHistory: actions.toggleShowAllHistory,
+    toggleUnknownLoadedOnly: actions.toggleUnknownLoadedOnly,
+    setActiveDrawer: actions.setActiveDrawer,
+    setCaseTab: actions.setCaseTab,
+    setRunTab: actions.setRunTab,
+    setNarrowDetailOpen: actions.setNarrowDetailOpen,
+    goBackNarrow: actions.goBackNarrow,
+    notifyStatus: actions.notifyStatus,
+    dismissBanner: actions.dismissBanner,
     requestAuxPane: actions.requestAuxPane,
   };
 }

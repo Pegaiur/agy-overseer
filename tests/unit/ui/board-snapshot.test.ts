@@ -640,3 +640,116 @@ test('迟到的分页尾页响应在保留新尾页追加的同时，绝不覆�
   assert.deepEqual(snap.workerWarnings, []);
   assert.equal(snap.asOf, '2026-12-25T10:00:05.000Z');
 });
+
+test('父 Case 被筛选排除时同段 publish 仍联动刷新父 Case 缓存解封 Run；详情失败重试保留来源且不被轮询清除', async () => {
+  const state = createInitialBoardState();
+  state.hasServerTools = true;
+  let published = false;
+  let failMissingRun = true;
+  let caseDetailFetches = 0;
+
+  const blindCase = makeCase({
+    caseId: 'case-filtered-pub',
+    state: 'waiting',
+    revision: 2,
+    segment: 1,
+    blindReviewPending: true,
+    blockingBlind: { blocked: true, state: 'ready_to_publish', solicitPostId: 901 },
+  });
+  const blindRun = (isPublished: boolean) =>
+    makeRun({
+      runId: 'run-filtered-pub',
+      caseId: 'case-filtered-pub',
+      status: 'completed',
+      triggerPostId: 901,
+      hidden: !isPublished,
+      blindPending: !isPublished,
+      visibilityReason: isPublished ? undefined : 'blind_review_pending',
+      preview: isPublished ? 'PUBLISHED_VISIBLE_TEXT' : null,
+    });
+
+  const app: McpAppLike = {
+    async callServerTool({ name, arguments: args }) {
+      if (name === 'overseer_board_list') {
+        const statusFilter = args?.['status'];
+        // 模拟筛选 status=closed 时父 waiting Case 被排除在列表之外
+        const cases = statusFilter === 'closed' ? [] : [
+          published
+            ? { ...blindCase, revision: 3, blindReviewPending: false, blockingBlind: { blocked: false, state: null, solicitPostId: null } }
+            : blindCase,
+        ];
+        return {
+          structuredContent: {
+            ok: true,
+            data: { instanceId: 'inst-pub', conversationId: 'conv-pub', runs: [blindRun(published)], cases, nextCursor: null, casesNextCursor: null },
+          },
+        };
+      }
+      if (name === 'overseer_board_detail' && args?.['caseId'] === 'case-filtered-pub') {
+        caseDetailFetches += 1;
+        const c = published
+          ? { ...blindCase, revision: 3, blindReviewPending: false, blockingBlind: { blocked: false, state: null, solicitPostId: null } }
+          : blindCase;
+        return {
+          structuredContent: {
+            ok: true,
+            data: {
+              ...c, id: c.caseId, brief: 'b', actorSubject: 'host', config: {}, members: [], returnHolds: {}, currentV: 1, currentQ: 901,
+              posts: [
+                { id: 901, caseId: c.caseId, segment: 1, kind: 'solicit', fromMember: 'host', toMembers: ['rev'], refPostId: null, sourceRunId: null, requestId: null, receipt: null, createdAt: '2026-12-25T00:00:00.000Z', payload: { independentReview: true } },
+                ...(published ? [{ id: 902, caseId: c.caseId, segment: 1, kind: 'gather', fromMember: null, toMembers: null, refPostId: 901, sourceRunId: null, requestId: null, receipt: null, createdAt: '2026-12-25T00:00:01.000Z', payload: { replies: [] } }] : []),
+              ],
+              runs: [blindRun(published)],
+              workspaces: [],
+            },
+          },
+        };
+      }
+      if (name === 'overseer_board_detail' && args?.['runId'] === 'run-filtered-pub') {
+        return { structuredContent: { ok: true, data: { ...blindRun(published), projectRoot: '/demo', caseState: 'waiting', workspace: null } } };
+      }
+      if (name === 'overseer_board_detail' && args?.['runId'] === 'run-fail-retry') {
+        if (failMissingRun) {
+          return { structuredContent: { ok: false, error: { code: 'NOT_FOUND', message: 'not ready' } } };
+        }
+        return { structuredContent: { ok: true, data: { ...makeRun({ runId: 'run-fail-retry', caseId: 'case-filtered-pub' }), projectRoot: '/demo', caseState: 'waiting', workspace: null } } };
+      }
+      return { structuredContent: { ok: false, error: { code: 'UNKNOWN', message: 'unknown' } } };
+    },
+  };
+
+  const controller = createBoardController({ app, state, onRender: () => {}, isDisposed: () => false });
+  await controller.refreshList();
+  // 1. 仅查看并缓存盲审父 Case，不提前选中子 Run
+  await controller.selectCase('case-filtered-pub');
+  assert.equal(caseDetailFetches, 1);
+  // 2. 切换 status=closed 排除父 Case，随后同段 publish 并轮询，再首次选中该 Run
+  await controller.updateFilters({ status: 'closed' });
+  assert.equal(controller.getSnapshot().cases.length, 0);
+  published = true;
+  await controller.refreshList({ silent: true });
+  assert.ok(controller.getSnapshot().staleCaseDetailIds.includes('case-filtered-pub'));
+  await controller.selectRun('run-filtered-pub');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(caseDetailFetches >= 2, '父 Case 被筛选排除后首次选中已公开 Run 必须联动重拉父 Case 详情解封');
+  assert.equal(controller.getSnapshot().caseDetails['case-filtered-pub']?.blockingBlind.blocked, false);
+  assert.equal(controller.getSnapshot().runDetails['run-filtered-pub']?.preview, 'PUBLISHED_VISIBLE_TEXT');
+
+  // 从 Case runs Tab 钻入失败 Run：后台轮询成功清 errorBanner 后 detailError 保留，且带来源重试保留 originCaseId/originCaseTab
+  await controller.selectCase('case-filtered-pub');
+  controller.setCaseTab('runs');
+  await controller.selectRun('run-fail-retry', { fromCaseId: 'case-filtered-pub' });
+  assert.ok(controller.getSnapshot().detailError?.includes('not ready'));
+  await controller.refreshList({ silent: true });
+  assert.equal(controller.getSnapshot().errorBanner, null);
+  assert.ok(controller.getSnapshot().detailError?.includes('not ready'));
+
+  failMissingRun = false;
+  await controller.selectRun('run-fail-retry', {
+    fromCaseId: controller.getSnapshot().originCaseId!,
+    fromCaseTab: controller.getSnapshot().originCaseTab,
+  });
+  assert.equal(controller.getSnapshot().detailError, null);
+  assert.equal(controller.getSnapshot().originCaseId, 'case-filtered-pub');
+  assert.equal(controller.getSnapshot().originCaseTab, 'runs');
+});

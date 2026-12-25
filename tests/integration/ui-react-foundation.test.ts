@@ -114,15 +114,20 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
     isDisposed: () => false,
   });
 
-  // 1. 初始快照渲染
+  // 1. 初始快照渲染（验证双形态外壳、KPI 脉冲条、零 fullscreen 死按钮）
   const initialHtml = mod.renderBoardAppHtml(controller);
-  assert.ok(initialHtml.includes('class="ov-react-root"'));
+  assert.ok(initialHtml.includes('ov-react-root'));
   assert.ok(initialHtml.includes('data-renderer="react19"'));
   assert.ok(initialHtml.includes('data-snapshot-version="0"'));
   assert.ok(initialHtml.includes('data-layout="narrow"'));
+  assert.ok(initialHtml.includes('data-narrow-view="list"'));
   assert.ok(initialHtml.includes('data-active-count="0"'));
+  assert.ok(initialHtml.includes('data-kpi="active-runs"'));
+  assert.ok(initialHtml.includes('data-kpi="waiting-cases"'));
+  assert.equal(initialHtml.includes('data-action="aux-pane"'), false, '必须彻底移除死 fullscreen/aux-pane 按钮');
+  assert.equal(initialHtml.includes('sendMessage'), false, '永久禁止 sendMessage');
 
-  // 2. 通过 controller 推进状态并验证 BoardApp 读取新不可变快照
+  // 2. 通过 controller 推进状态并验证双形态切换、4 语义 Tab、盲审遮罩与 Diff 披露渲染
   controller.syncHostState({ isWideLayout: true });
   controller.handleBootstrapResult({
     structuredContent: {
@@ -131,6 +136,11 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
         bootstrapOnly: true,
         instanceId: 'inst-react19',
         conversationId: 'conv-react19',
+        activeRunCount: 1,
+        activeCaseCount: 1,
+        waitingCaseCount: 1,
+        unresolvedUnknownCount: 1,
+        hasConversationContext: false,
         runs: [
           {
             id: 'run-r19-1',
@@ -144,9 +154,9 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
             purpose: 'implement',
             access: 'write',
             instanceId: 'inst-react19',
-            input: {},
-            execution: {},
-            binding: {},
+            input: { model: 'gemini-neon', reasoningEffort: 'high' },
+            execution: { model: 'gemini-neon' },
+            binding: { requested: { model: 'gemini-neon', reasoningEffort: 'high' } },
             sessionKey: null,
             memoryKey: null,
             turnId: null,
@@ -154,7 +164,33 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
             reason: null,
             sendState: 'bound',
             activityText: 'working',
-            result: null,
+            result: {
+              manifest: {
+                changed: ['packages/ui/src/controller.ts'],
+                added: ['packages/ui/src/untracked.ts'],
+                deleted: [],
+                addedFiles: [
+                  {
+                    path: 'packages/ui/src/untracked.ts',
+                    frozenPath: 'added/untracked.ts',
+                    truncated: false,
+                    bytes: 512,
+                  },
+                ],
+                outOfScope: ['scripts/extra.ts'],
+                scopeGaps: [
+                  {
+                    kind: 'rename',
+                    oldPath: 'scripts/a.ts',
+                    newPath: 'packages/ui/src/a.ts',
+                    oldInScope: false,
+                    newInScope: true,
+                    direction: 'out_to_in',
+                    reason: '跨范围重命名裁剪',
+                  },
+                ],
+              },
+            },
             createdAt: '2026-12-25T00:00:00.000Z',
             startedAt: '2026-12-25T00:00:00.000Z',
             updatedAt: '2026-12-25T00:00:01.000Z',
@@ -166,19 +202,45 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
             hasScene: false,
             canOpenScene: false,
             preview: 'working',
-            reportPreview: null,
+            reportPreview: '| 列 A | 列 B |\n| :--- | ---: |\n| ok | 1 |',
             reportTruncated: false,
-            hasReport: false,
-            hasDiff: false,
-            reportBytes: 0,
-            diffBytes: 0,
-            reportPath: null,
-            diffPath: null,
+            hasReport: true,
+            hasDiff: true,
+            reportBytes: 120,
+            diffBytes: 80,
+            reportPath: '/demo/report.md',
+            diffPath: '/demo/changes.diff',
+            changedCount: 2,
+            addedCount: 1,
+            deletedCount: 0,
             beforeCount: 0,
             afterCount: 0,
           },
         ],
-        cases: [],
+        cases: [
+          {
+            caseId: 'case-r19-1',
+            template: 'review_loop',
+            projectId: 'proj-1',
+            projectRoot: '/demo/repo',
+            title: 'React 19 协作示例',
+            state: 'waiting',
+            reason: 'ask_human',
+            revision: 2,
+            segment: 1,
+            waitId: 'w-1',
+            remainingRuns: 3,
+            blindReviewPending: false,
+            blockingBlind: { blocked: false, state: null, solicitPostId: null },
+            unresolvedRunIds: ['run-unk-r19'],
+            exit: { class: 'needs_ruling', reason: 'ask_human', suggestedActions: ['resume', 'close'] },
+            activeRunCount: 1,
+            conversationId: 'conv-react19',
+            createdAt: '2026-12-25T00:00:00.000Z',
+            updatedAt: '2026-12-25T00:00:01.000Z',
+            closedAt: null,
+          },
+        ],
         nextCursor: null,
         casesNextCursor: null,
       },
@@ -188,9 +250,224 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
   const updatedHtml = mod.renderBoardAppHtml(controller);
   assert.ok(updatedHtml.includes('data-renderer="react19"'));
   assert.ok(updatedHtml.includes('data-layout="wide"'));
-  assert.ok(updatedHtml.includes('data-active-count="1"'));
+  assert.ok(updatedHtml.includes('data-active-count="2"'));
+  assert.ok(updatedHtml.includes('data-kpi="unresolved-unknown"'));
+  assert.ok(updatedHtml.includes('已加载范围'));
   assert.ok(updatedHtml.includes(`data-snapshot-version="${controller.getSnapshot().version}"`));
   assert.ok(controller.getSnapshot().version >= 2);
+
+  // 3. 选中 Case 验证 4 语义 Tab、.ov-case-waiting 与 .ov-case-occupancy
+  await controller.selectCase('case-r19-1');
+  const caseHtml = mod.renderBoardAppHtml(controller);
+  for (const tab of ['overview', 'timeline', 'runs', 'workspace']) {
+    assert.ok(caseHtml.includes(`data-case-tab="${tab}"`), `Case 详情应渲染语义 Tab：${tab}`);
+  }
+  assert.ok(caseHtml.includes('ov-case-waiting'));
+  assert.ok(caseHtml.includes('ov-case-occupancy'));
+
+  // 4. 选中 Run 验证 4 语义 Tab、GFM 报告表格与真实协议对象结构 Diff 披露（区分切片未载完 vs 已载完）
+  await controller.selectRun('run-r19-1');
+  controller.setRunTab('report');
+  const runReportHtml = mod.renderBoardAppHtml(controller);
+  for (const tab of ['overview', 'report', 'diff', 'workspace']) {
+    assert.ok(runReportHtml.includes(`data-run-tab="${tab}"`), `Run 详情应渲染语义 Tab：${tab}`);
+  }
+  assert.ok(runReportHtml.includes('ov-md-table'), '报告 Tab 应渲染 GFM 表格');
+
+  controller.setRunTab('diff');
+  // 4a. 尚未加载切片时区分显示 added-pending-slices 而非误判未入 patch
+  const runDiffPendingHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(runDiffPendingHtml.includes('manifest 文件数'));
+  assert.ok(runDiffPendingHtml.includes('data-diff-disclosure="added-pending-slices"'));
+  assert.ok(runDiffPendingHtml.includes('packages/ui/src/untracked.ts'));
+  assert.ok(runDiffPendingHtml.includes('data-diff-disclosure="out-of-scope"'));
+  assert.ok(runDiffPendingHtml.includes('data-diff-disclosure="scope-gaps"'));
+  assert.ok(runDiffPendingHtml.includes('跨范围重命名裁剪'));
+
+  // 4b. 全部切片加载完毕后仍未入 diff.patch 的文件归入 untracked-added
+  state.artifactBuffers.set('run-r19-1:diff', {
+    kind: 'diff',
+    runId: 'run-r19-1',
+    content: 'diff --git a/packages/ui/src/controller.ts b/packages/ui/src/controller.ts\n--- a/packages/ui/src/controller.ts\n+++ b/packages/ui/src/controller.ts\n@@ -1,1 +1,1 @@\n-old\n+new\n',
+    nextOffset: null,
+    totalBytes: 120,
+    hasMore: false,
+    hidden: false,
+    loading: false,
+    error: null,
+  });
+  state.stateVersion += 1;
+  const runDiffLoadedHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(runDiffLoadedHtml.includes('data-diff-disclosure="untracked-added"'));
+  assert.ok(runDiffLoadedHtml.includes('packages/ui/src/untracked.ts'));
+
+  // 5. P0 回归：主列表严格消费传递盲审闭包，未公开征询 -> 隐藏提问 -> 无显式 hidden 子 Run 零正文泄漏
+  state.caseDetails.set('case-blind-trans', {
+    id: 'case-blind-trans',
+    caseId: 'case-blind-trans',
+    template: 'review_loop',
+    projectId: 'proj-1',
+    projectRoot: '/demo/repo',
+    title: '传递盲审回归',
+    state: 'running',
+    reason: null,
+    revision: 2,
+    segment: 1,
+    waitId: 'w-bt',
+    remainingRuns: 3,
+    blindReviewPending: true,
+    blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 501 },
+    unresolvedRunIds: [],
+    exit: null,
+    activeRunCount: 1,
+    conversationId: 'conv-react19',
+    createdAt: '2026-12-25T00:00:00.000Z',
+    updatedAt: '2026-12-25T00:00:01.000Z',
+    closedAt: null,
+    brief: 'brief',
+    actorSubject: 'host',
+    config: {},
+    members: [],
+    returnHolds: {},
+    currentV: 1,
+    currentQ: 501,
+    posts: [
+      {
+        id: 501, caseId: 'case-blind-trans', segment: 1, kind: 'solicit', fromMember: 'host',
+        toMembers: ['rev'], refPostId: null, sourceRunId: null, requestId: null,
+        payload: { independentReview: true, text: '征询' }, receipt: null, createdAt: '2026-12-25T00:00:00.000Z',
+      },
+      {
+        id: 502, caseId: 'case-blind-trans', segment: 1, kind: 'question', fromMember: 'rev',
+        toMembers: ['helper'], refPostId: 501, sourceRunId: null, requestId: null,
+        payload: { kind: 'ask', text: '隐藏提问' }, receipt: null, createdAt: '2026-12-25T00:00:00.000Z',
+      },
+    ],
+    runs: [{ runId: 'run-trans-child', memberId: 'helper', adapter: 'agy-acp', status: 'running', triggerPostId: 502 }],
+    workspaces: [],
+  });
+  state.runs.push({
+    ...state.runs[0]!,
+    id: 'run-trans-child',
+    runId: 'run-trans-child',
+    caseId: 'case-blind-trans',
+    triggerPostId: 502,
+    activityText: 'SECRET_TRANSITIVE_ACTIVITY_SHOULD_NEVER_LEAK',
+    preview: 'SECRET_TRANSITIVE_PREVIEW',
+  });
+  state.stateVersion += 1;
+  const masterBlindHtml = mod.renderBoardAppHtml(controller);
+  assert.equal(masterBlindHtml.includes('SECRET_TRANSITIVE_ACTIVITY_SHOULD_NEVER_LEAK'), false, '主列表绝不可泄漏传递盲审子 Run 正文');
+  assert.equal(masterBlindHtml.includes('SECRET_TRANSITIVE_PREVIEW'), false);
+
+  // 6. P1 回归：窄栏跳转到未加载详情（加载中/失败态）仍必须保留粘性返回栏与防失明徽章，且后台轮询清 errorBanner 时 detailError 不丢失重试按钮
+  controller.syncHostState({ isWideLayout: false });
+  state.selected = { kind: 'run', id: 'run-missing-404' };
+  state.narrowDetailOpen = true;
+  state.errorBanner = null;
+  state.detailError = '加载运行详情失败：NOT_FOUND';
+  state.stateVersion += 1;
+  const narrowFailRunHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(narrowFailRunHtml.includes('data-drill-bar="run"'));
+  assert.ok(narrowFailRunHtml.includes('data-action="narrow-back"'));
+  assert.ok(narrowFailRunHtml.includes('重试加载'));
+  assert.ok(narrowFailRunHtml.includes('待决 1'));
+
+  state.selected = { kind: 'case', id: 'case-missing-404' };
+  state.stateVersion += 1;
+  const narrowFailCaseHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(narrowFailCaseHtml.includes('data-drill-bar="case"'));
+  assert.ok(narrowFailCaseHtml.includes('data-action="narrow-back"'));
+  assert.ok(narrowFailCaseHtml.includes('重试加载'));
+
+  // 6b. P1 回归：空补丁加载完毕不误报「尚未加载 Diff 切片」；201 文件超出解析上限时第 201 文件不误报为未追踪新增文件
+  const baseRun = state.runs[0]!;
+  state.selected = { kind: 'run', id: 'run-diff-edge' };
+  state.activeRunTab = 'diff';
+  state.detailError = null;
+  state.runDetails.set('run-diff-edge', {
+    ...baseRun,
+    id: 'run-diff-edge',
+    runId: 'run-diff-edge',
+    caseId: 'case-diff-edge',
+    hasDiff: true,
+    diffBytes: 0,
+    projectRoot: '/demo',
+    caseState: 'closed',
+    workspace: null,
+    result: {
+      manifest: {
+        addedFiles: [{ path: 'untracked-only.ts', frozenPath: null, truncated: false, bytes: 42 }],
+      },
+    },
+  });
+  state.artifactBuffers.set('run-diff-edge:diff', {
+    kind: 'diff',
+    runId: 'run-diff-edge',
+    content: '',
+    nextOffset: null,
+    totalBytes: 0,
+    hasMore: false,
+    hidden: false,
+    loading: false,
+    error: null,
+  });
+  state.stateVersion += 1;
+  const emptyLoadedDiffHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(emptyLoadedDiffHtml.includes('data-diff-empty="loaded-empty"'));
+  assert.ok(emptyLoadedDiffHtml.includes('data-diff-disclosure="untracked-added"'));
+  assert.equal(emptyLoadedDiffHtml.includes('尚未加载 Diff 切片'), false);
+
+  const patch201 = Array.from({ length: 201 }, (_, idx) =>
+    `diff --git a/f${idx}.ts b/f${idx}.ts\nnew file mode 100644\n--- /dev/null\n+++ b/f${idx}.ts\n@@ -0,0 +1 @@\n+export const n = ${idx};`,
+  ).join('\n');
+  state.runDetails.set('run-diff-edge', {
+    ...state.runDetails.get('run-diff-edge')!,
+    diffBytes: Buffer.byteLength(patch201, 'utf8'),
+    result: {
+      manifest: {
+        addedFiles: [{ path: 'f200.ts', frozenPath: null, truncated: false, bytes: 20 }],
+      },
+    },
+  });
+  state.artifactBuffers.set('run-diff-edge:diff', {
+    kind: 'diff',
+    runId: 'run-diff-edge',
+    content: patch201,
+    nextOffset: null,
+    totalBytes: Buffer.byteLength(patch201, 'utf8'),
+    hasMore: false,
+    hidden: false,
+    loading: false,
+    error: null,
+  });
+  state.stateVersion += 1;
+  const cap201Html = mod.renderBoardAppHtml(controller);
+  assert.ok(cap201Html.includes('data-diff-disclosure="added-parse-truncated"'));
+  assert.equal(cap201Html.includes('data-diff-disclosure="untracked-added"'), false);
+
+  // 7. 偏差回归：项目筛选无 projectRoot 时 Workspaces 抽屉绝不混入其他项目工作区
+  state.workspaces = [
+    {
+      id: 'ws-other-proj',
+      checkoutKey: 'ck-other',
+      checkoutRoot: '/other/repo',
+      repoKey: 'git:/other/repo/.git',
+      kind: 'direct',
+      baseCommit: 'abc',
+      ownerCaseId: 'case-other',
+      writerRunId: null,
+      lifecycle: {},
+      createdAt: '2026-12-25T00:00:00.000Z',
+      updatedAt: '2026-12-25T00:00:00.000Z',
+    },
+  ];
+  state.filters = { ...state.filters, projectId: 'proj-unresolved-root' };
+  state.activeDrawer = 'workspaces';
+  state.stateVersion += 1;
+  const wsUnresolvedHtml = mod.renderBoardAppHtml(controller);
+  assert.equal(wsUnresolvedHtml.includes('/other/repo'), false, '未解析 projectRoot 时绝不得混入其他项目工作区');
+  assert.ok(wsUnresolvedHtml.includes('该项目根路径尚未解析，暂不混入其他项目工作区'));
 });
 
 test('assertBoardHtmlIsolation 负向门禁：拦截自有 .tsx/.ts HTML 注入、非白名单第三方包与开发版 React 运行时', () => {

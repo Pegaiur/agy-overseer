@@ -5,9 +5,9 @@
 ## 待跟进
 
 <!-- 施工期非阻塞审查意见与待收口事项的唯一清算口 -->
-- [Wave 2B] 收敛 `packages/ui/src/react-mount.tsx` 与 `packages/ui/src/index.ts` 中重复的宿主回调、轮询、布局与清理生命周期逻辑，消除双份漂移风险。
-- [Wave 2B] 在 UI 交互测试迁移中补齐 React 真实挂载、订阅状态更新与卸载（`root.unmount()`）交互测试覆盖（当前 Batch 1B 已验证 SSR 快照读取与静态门禁）。
-- [Wave 2/4] 收拢 `scripts/build-guards.ts#evaluateStaticStringExpression` 与 `tests/support/ts-ast.ts` 同名静态字符串求值辅助，避免门禁规则双写漂移。
+- ~~[Wave 2B] 收敛 `packages/ui/src/react-mount.tsx` 与 `packages/ui/src/index.ts` 中重复的宿主回调、轮询、布局与清理生命周期逻辑~~（已在 Batch 2B-1 抽离 `packages/ui/src/board-lifecycle.ts` 清算）
+- [Wave 2B-2] 在 UI 交互测试迁移中补齐 React 真实挂载、订阅状态更新与卸载（`root.unmount()`）交互测试覆盖（并清理旧命令式 `shell.ts`/`case-card.ts`/`run-card.ts`/`markdown.ts`）。
+- [Wave 4] 收拢 `scripts/build-guards.ts#evaluateStaticStringExpression` 与 `tests/support/ts-ast.ts` 同名静态字符串求值辅助，避免门禁规则双写漂移。
 
 ## 偏离与调整
 

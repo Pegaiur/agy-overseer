@@ -7,11 +7,15 @@ import type {
   BoardRunProjection,
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
-import { isActiveRun, parseTimestampMs } from './formatters.ts';
+import { isActiveRun, parseTimestampMs, resolveUnresolvedRunIds } from './formatters.ts';
 import {
   HISTORY_RECENT_WINDOW,
   type ArtifactBufferState,
+  type BoardCaseTab,
+  type BoardDrawerKind,
   type BoardFilters,
+  type BoardProjectOption,
+  type BoardRunTab,
   type BoardSelection,
   type BoardState,
 } from './state-model.ts';
@@ -40,10 +44,19 @@ export interface BoardViewSnapshot {
   readonly canAuxPane: boolean;
   readonly isWideLayout: boolean;
   readonly showAllHistory: boolean;
+  readonly unknownLoadedOnly: boolean;
+  readonly activeDrawer: BoardDrawerKind;
+  readonly activeCaseTab: BoardCaseTab;
+  readonly activeRunTab: BoardRunTab;
+  readonly narrowDetailOpen: boolean;
+  readonly originCaseId: string | null;
+  readonly originCaseTab: BoardCaseTab | null;
+  readonly projectOptions: readonly BoardProjectOption[];
   readonly loading: boolean;
   readonly loadingMoreRuns: boolean;
   readonly loadingMoreCases: boolean;
   readonly errorBanner: string | null;
+  readonly detailError: string | null;
   readonly statusBanner: string | null;
   readonly runs: readonly BoardRunProjection[];
   readonly cases: readonly BoardCompactCaseProjection[];
@@ -76,6 +89,7 @@ type LaneInputState = {
   readonly selected: BoardSelection;
   readonly conversationId: string | null;
   readonly showAllHistory: boolean;
+  readonly unknownLoadedOnly?: boolean;
 };
 
 function itemConversationRank(
@@ -107,14 +121,18 @@ function itemUpdatedAt(item: BoardLaneItem): string {
 export function deriveBoardLanes(state: LaneInputState): DerivedBoardLanes {
   const runCaseIds = new Set(state.runs.map((r) => r.caseId));
   const selectedCaseId = state.selected?.kind === 'case' ? state.selected.id : null;
+  const unknownOnly = state.unknownLoadedOnly === true;
 
   const active: BoardLaneItem[] = [];
   const allHistory: BoardLaneItem[] = [];
 
-  if (state.filters.viewMode === 'mixed') {
+  if (state.filters.viewMode === 'mixed' || state.filters.viewMode === 'runs') {
     for (const run of state.runs) {
+      if (unknownOnly && !(run.status === 'unknown' && !run.releasedAt)) {
+        continue;
+      }
       const item: BoardLaneItem = Object.freeze({ kind: 'run', id: run.runId, run });
-      if (isActiveRun(run)) {
+      if (isActiveRun(run) || (unknownOnly && run.status === 'unknown' && !run.releasedAt)) {
         active.push(item);
       } else {
         allHistory.push(item);
@@ -122,21 +140,28 @@ export function deriveBoardLanes(state: LaneInputState): DerivedBoardLanes {
     }
   }
 
-  for (const c of state.cases) {
-    if (
-      state.filters.viewMode === 'mixed' &&
-      c.template === 'single' &&
-      runCaseIds.has(c.caseId) &&
-      c.state !== 'waiting' &&
-      c.caseId !== selectedCaseId
-    ) {
-      continue;
-    }
-    const item: BoardLaneItem = Object.freeze({ kind: 'case', id: c.caseId, caseItem: c });
-    if (c.state === 'running' || c.state === 'waiting') {
-      active.push(item);
-    } else {
-      allHistory.push(item);
+  if (state.filters.viewMode === 'mixed' || state.filters.viewMode === 'cases') {
+    for (const c of state.cases) {
+      const hasUnresolved = resolveUnresolvedRunIds(c).length > 0;
+      if (unknownOnly && !hasUnresolved) {
+        continue;
+      }
+      if (
+        !unknownOnly &&
+        state.filters.viewMode === 'mixed' &&
+        c.template === 'single' &&
+        runCaseIds.has(c.caseId) &&
+        c.state !== 'waiting' &&
+        c.caseId !== selectedCaseId
+      ) {
+        continue;
+      }
+      const item: BoardLaneItem = Object.freeze({ kind: 'case', id: c.caseId, caseItem: c });
+      if (c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved)) {
+        active.push(item);
+      } else {
+        allHistory.push(item);
+      }
     }
   }
 
@@ -227,6 +252,48 @@ function mapToFrozenRecord<V>(map: ReadonlyMap<string, V>): Readonly<Record<stri
   return Object.freeze(out);
 }
 
+function deriveProjectOptions(state: BoardState): readonly BoardProjectOption[] {
+  const byId = new Map<string, string | null>();
+  for (const c of state.cases) {
+    const pid = typeof c.projectId === 'string' ? c.projectId.trim() : '';
+    if (!pid) continue;
+    const root = typeof c.projectRoot === 'string' && c.projectRoot.trim().length > 0 ? c.projectRoot.trim() : null;
+    if (!byId.has(pid) || (byId.get(pid) === null && root !== null)) {
+      byId.set(pid, root);
+    }
+  }
+  for (const detail of state.caseDetails.values()) {
+    const pid = typeof detail.projectId === 'string' ? detail.projectId.trim() : '';
+    if (!pid) continue;
+    const root =
+      typeof detail.projectRoot === 'string' && detail.projectRoot.trim().length > 0
+        ? detail.projectRoot.trim()
+        : null;
+    if (!byId.has(pid) || (byId.get(pid) === null && root !== null)) {
+      byId.set(pid, root);
+    }
+  }
+  for (const r of state.runs) {
+    const pid = typeof r.projectId === 'string' ? r.projectId.trim() : '';
+    if (!pid) continue;
+    const detailRoot = state.runDetails.get(r.runId)?.projectRoot ?? null;
+    const root =
+      typeof detailRoot === 'string' && detailRoot.trim().length > 0 ? detailRoot.trim() : null;
+    if (!byId.has(pid) || (byId.get(pid) === null && root !== null)) {
+      byId.set(pid, root);
+    }
+  }
+  const activeFilterProject = state.filters.projectId.trim();
+  if (activeFilterProject.length > 0 && !byId.has(activeFilterProject)) {
+    byId.set(activeFilterProject, null);
+  }
+  return Object.freeze(
+    [...byId.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([projectId, projectRoot]) => Object.freeze({ projectId, projectRoot })),
+  );
+}
+
 /** 从当前 BoardState 深拷贝并冻结出一份完全隔离的不可变视图快照（零 Map/Set/可变数组暴露）。 */
 export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
   const filters: BoardFilters = Object.freeze({ ...state.filters });
@@ -242,7 +309,10 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     selected,
     conversationId: state.conversationId,
     showAllHistory: state.showAllHistory,
+    unknownLoadedOnly: state.unknownLoadedOnly,
   });
+
+  const projectOptions = deriveProjectOptions(state);
 
   return Object.freeze({
     version: state.stateVersion,
@@ -257,10 +327,19 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     canAuxPane: state.canAuxPane,
     isWideLayout: state.isWideLayout,
     showAllHistory: state.showAllHistory,
+    unknownLoadedOnly: state.unknownLoadedOnly,
+    activeDrawer: state.activeDrawer,
+    activeCaseTab: state.activeCaseTab,
+    activeRunTab: state.activeRunTab,
+    narrowDetailOpen: state.narrowDetailOpen,
+    originCaseId: state.originCaseId,
+    originCaseTab: state.originCaseTab,
+    projectOptions,
     loading: state.loading,
     loadingMoreRuns: state.loadingMoreRuns,
     loadingMoreCases: state.loadingMoreCases,
     errorBanner: state.errorBanner,
+    detailError: state.detailError,
     statusBanner: state.statusBanner,
     runs,
     cases,
