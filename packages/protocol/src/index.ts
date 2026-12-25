@@ -181,6 +181,7 @@ export {
   resolveWorkerSlot,
   type BuiltinSlotId,
   type ParseWorkersConfigOptions,
+  type RecommendWorkerAlternativesOptions,
   type WorkerExecutionSnapshot,
   type WorkerMemoryScope,
   type WorkerSlotSpec,
@@ -314,6 +315,8 @@ export {
 
 export {
   CANONICAL_DRIVER_IDS,
+  checkDriverCapabilityRequirements,
+  narrowDriverCapabilities,
   type AcpConfigSnapshot,
   type BeforeImageEvidence,
   type CanonicalDriverId,

@@ -228,3 +228,78 @@ export interface PeerToolApprovalRule {
 }
 
 export type SourceContextMode = 'case' | 'changes' | 'default';
+
+/**
+ * 静态能力 × 实探能力切片求交集（纯函数，只收窄不放宽）：
+ * - 布尔能力严守 static && (probed !== false)；
+ * - stop 冲突取 null；
+ * - memoryIsolation 冲突取 'none'（并同步将 defaultMemoryScope 置 null）。
+ */
+export function narrowDriverCapabilities(
+  staticCaps: DriverStaticCapabilities,
+  probedCaps?: Partial<DriverStaticCapabilities>,
+): DriverStaticCapabilities {
+  if (!probedCaps) return staticCaps;
+  const stop =
+    probedCaps.stop !== undefined && probedCaps.stop !== staticCaps.stop
+      ? null
+      : staticCaps.stop;
+  const memoryIsolation =
+    probedCaps.memoryIsolation !== undefined &&
+    probedCaps.memoryIsolation !== staticCaps.memoryIsolation
+      ? 'none'
+      : staticCaps.memoryIsolation;
+  const defaultMemoryScope =
+    memoryIsolation === 'none'
+      ? null
+      : probedCaps.defaultMemoryScope !== undefined &&
+          probedCaps.defaultMemoryScope !== staticCaps.defaultMemoryScope
+        ? null
+        : staticCaps.defaultMemoryScope;
+
+  return Object.freeze({
+    adapter: staticCaps.adapter,
+    role: staticCaps.role,
+    stop,
+    inlinePeer: Boolean(staticCaps.inlinePeer) && probedCaps.inlinePeer !== false,
+    resumeSession: Boolean(staticCaps.resumeSession) && probedCaps.resumeSession !== false,
+    supportsImages: Boolean(staticCaps.supportsImages) && probedCaps.supportsImages !== false,
+    supportsWorktree: Boolean(staticCaps.supportsWorktree) && probedCaps.supportsWorktree !== false,
+    memoryIsolation,
+    defaultMemoryScope,
+  });
+}
+
+/**
+ * 校验有效驱动能力是否满足全部 6 项需求约束，返回不满足的能力名列表（空数组表示全部满足）。
+ * 供 @ovsr/protocol 与 @ovsr/drivers 共用，杜绝两套能力校验规则漂移。
+ */
+export function checkDriverCapabilityRequirements(
+  caps: DriverStaticCapabilities,
+  required?: DriverCapabilitiesRequirement,
+): string[] {
+  if (!required) return [];
+  const unsatisfied: string[] = [];
+  if (required.inlinePeer === true && !caps.inlinePeer) {
+    unsatisfied.push('inlinePeer');
+  }
+  if (required.resumeSession === true && !caps.resumeSession) {
+    unsatisfied.push('resumeSession');
+  }
+  if (required.supportsImages === true && !caps.supportsImages) {
+    unsatisfied.push('supportsImages');
+  }
+  if (required.supportsWorktree === true && !caps.supportsWorktree) {
+    unsatisfied.push('supportsWorktree');
+  }
+  if (required.stop !== undefined && caps.stop !== required.stop) {
+    unsatisfied.push(`stop:${required.stop}`);
+  }
+  if (
+    required.memoryIsolation !== undefined &&
+    caps.memoryIsolation !== required.memoryIsolation
+  ) {
+    unsatisfied.push(`memoryIsolation:${required.memoryIsolation}`);
+  }
+  return unsatisfied;
+}

@@ -3,6 +3,7 @@
 import {
   ContractError,
   ERROR_CODES,
+  checkDriverCapabilityRequirements,
   type DriverCapabilitiesRequirement,
   type DriverProbeOptionsPort,
   type DriverProbeResult,
@@ -186,36 +187,6 @@ export function intersectCapabilities(
   });
 
   return { capabilities, warnings };
-}
-
-function checkRequirements(
-  caps: DriverStaticCapabilities,
-  required?: DriverCapabilitiesRequirement,
-): string[] {
-  if (!required) return [];
-  const unsatisfied: string[] = [];
-  if (required.inlinePeer === true && !caps.inlinePeer) {
-    unsatisfied.push('inlinePeer');
-  }
-  if (required.resumeSession === true && !caps.resumeSession) {
-    unsatisfied.push('resumeSession');
-  }
-  if (required.supportsImages === true && !caps.supportsImages) {
-    unsatisfied.push('supportsImages');
-  }
-  if (required.supportsWorktree === true && !caps.supportsWorktree) {
-    unsatisfied.push('supportsWorktree');
-  }
-  if (required.stop !== undefined && caps.stop !== required.stop) {
-    unsatisfied.push(`stop:${required.stop}`);
-  }
-  if (
-    required.memoryIsolation !== undefined &&
-    caps.memoryIsolation !== required.memoryIsolation
-  ) {
-    unsatisfied.push(`memoryIsolation:${required.memoryIsolation}`);
-  }
-  return unsatisfied;
 }
 
 function assertValidDriverId(id: string): string {
@@ -563,7 +534,7 @@ export class DriverRegistry implements DriverRegistryPort {
         if (candProbe && !candProbe.available) continue;
         const candStatic = this.getCapabilities(candidateId);
         const candEffective = intersectCapabilities(candStatic, candProbe?.capabilities).capabilities;
-        if (checkRequirements(candEffective, options.required).length === 0) {
+        if (checkDriverCapabilityRequirements(candEffective, options.required).length === 0) {
           candidates.push(candidateId);
         }
       }
@@ -594,7 +565,7 @@ export class DriverRegistry implements DriverRegistryPort {
       };
     }
 
-    const unsatisfied = checkRequirements(intersected.capabilities, options.required);
+    const unsatisfied = checkDriverCapabilityRequirements(intersected.capabilities, options.required);
     if (unsatisfied.length > 0) {
       const candidates = findCandidates();
       return {

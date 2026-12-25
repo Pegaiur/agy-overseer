@@ -9,6 +9,8 @@ import {
   isLegacyCompatibleCanonicalIntent,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
+  type DriverCapabilitiesRequirement,
+  type DriverProbeResult,
   type DriverRegistryPort,
   type StorePort,
   type WorkerExecutionSnapshot,
@@ -44,7 +46,7 @@ import {
 import { evaluateInitialCodexEphemeral } from './session-wiring.ts';
 import {
   WorkersConfigLoader,
-  computeAvailableWorkerAlternatives,
+  assertDirectAdapterCapabilitiesAndThrow,
   isWorkerSlotSelector,
   resolveWorkerAndBuildSnapshot,
 } from './workers.ts';
@@ -381,6 +383,7 @@ export class SidecarService {
       );
     }
     const requestedSlotId = rawWorkerId ?? rawProfile ?? inferredDefaultSlotId;
+    const probeCache = new Map<string, DriverProbeResult | undefined>();
     let resolvedSlot: WorkerSlotSpec | undefined;
     let executionSnapshot: WorkerExecutionSnapshot | undefined;
 
@@ -396,6 +399,7 @@ export class SidecarService {
         loaded: loadedWorkers,
         workerId: requestedSlotId,
         drivers: this.#drivers,
+        probeCache,
         overrides: {
           ...(asOptionalString(input['model']) ? { model: asOptionalString(input['model']) } : {}),
           ...(asOptionalString(input['thoughtLevel'])
@@ -457,94 +461,24 @@ export class SidecarService {
     }
 
     if (!resolvedSlot) {
-      if (!this.#drivers.hasAdapter(plan.adapter)) {
-        const alternatives = await computeAvailableWorkerAlternatives(
-          loadedWorkers.config,
-          plan.workerId ?? '',
-          this.#drivers,
-        );
-        throw new ContractError(
-          ERROR_CODES.DRIVER_UNAVAILABLE,
-          `驱动 ${plan.adapter} 尚未就绪或未注册。`,
-          {
-            reason: 'driver_unavailable',
-            details: { adapter: plan.adapter, ...(alternatives.length > 0 ? { alternatives } : {}) },
-          },
-        );
-      }
-
       const hasImages = Boolean(plan.imagePaths && plan.imagePaths.length > 0);
       const needsWorktreeCap =
         plan.workspaceMode === 'worktree' ||
         (plan.workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
       const needsResumeCap = Boolean(plan.resumeSessionId || plan.sessionId);
-      const probeResult = this.#drivers.probe ? await this.#drivers.probe(plan.adapter) : undefined;
-      if (this.#drivers.resolveEffectiveCapabilities) {
-        const required = {
-          ...(hasImages ? { supportsImages: true } : {}),
-          ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
-          ...(needsResumeCap ? { resumeSession: true } : {}),
-        };
-        const eff = this.#drivers.resolveEffectiveCapabilities(plan.adapter, {
-          ...(probeResult ? { probeResult } : {}),
-          ...(Object.keys(required).length > 0 ? { required } : {}),
-        });
-        if (!eff.ok) {
-          const alternatives = await computeAvailableWorkerAlternatives(
-            loadedWorkers.config,
-            plan.workerId ?? '',
-            this.#drivers,
-          );
-          if (eff.reason === 'driver_unavailable') {
-            throw new ContractError(
-              ERROR_CODES.DRIVER_UNAVAILABLE,
-              `驱动 ${plan.adapter} 实时探测不可用：${probeResult?.reason ?? eff.unsatisfied.join(', ')}`,
-              {
-                reason: probeResult?.reason ?? 'driver_unavailable',
-                details: {
-                  adapter: plan.adapter,
-                  unsatisfied: eff.unsatisfied,
-                  warnings: eff.warnings,
-                  ...(eff.candidates ? { candidates: eff.candidates } : {}),
-                  ...(alternatives.length > 0 ? { alternatives } : {}),
-                },
-              },
-            );
-          }
-          throw new ContractError(
-            ERROR_CODES.UNSUPPORTED,
-            `驱动 ${plan.adapter} 不满足派发能力要求：${eff.unsatisfied.join(', ')}`,
-            {
-              reason: eff.reason ?? 'capability_unsupported',
-              details: {
-                adapter: plan.adapter,
-                unsatisfied: eff.unsatisfied,
-                warnings: eff.warnings,
-                ...(eff.candidates ? { candidates: eff.candidates } : {}),
-                ...(alternatives.length > 0 ? { alternatives } : {}),
-              },
-            },
-          );
-        }
-      } else if (probeResult && !probeResult.available) {
-        const alternatives = await computeAvailableWorkerAlternatives(
-          loadedWorkers.config,
-          plan.workerId ?? '',
-          this.#drivers,
-        );
-        throw new ContractError(
-          ERROR_CODES.DRIVER_UNAVAILABLE,
-          `驱动 ${plan.adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
-          {
-            reason: probeResult.reason ?? 'driver_unavailable',
-            details: {
-              adapter: plan.adapter,
-              warnings: probeResult.warnings,
-              ...(alternatives.length > 0 ? { alternatives } : {}),
-            },
-          },
-        );
-      }
+      const requiredCapabilities: DriverCapabilitiesRequirement = {
+        ...(hasImages ? { supportsImages: true } : {}),
+        ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
+        ...(needsResumeCap ? { resumeSession: true } : {}),
+      };
+      await assertDirectAdapterCapabilitiesAndThrow({
+        config: loadedWorkers.config,
+        drivers: this.#drivers,
+        adapter: plan.adapter,
+        excludeWorkerId: plan.workerId ?? '',
+        requiredCapabilities,
+        probeCache,
+      });
     }
 
     const codexDefaultEphemeral = shouldPersistCodexDefaultEphemeral({

@@ -72,9 +72,11 @@ export { buildMultiMemberPromptBundle } from './case-prompt.ts';
 export {
   MAX_WORKERS_CONFIG_BYTES,
   WorkersConfigLoader,
+  assertDirectAdapterCapabilitiesAndThrow,
   computeAvailableWorkerAlternatives,
   isWorkerSlotSelector,
   resolveWorkerAndBuildSnapshot,
+  type ComputeWorkerAlternativesOptions,
   type WorkerCatalogEntry,
   type WorkersCatalogProjection,
   type WorkersConfigSource,

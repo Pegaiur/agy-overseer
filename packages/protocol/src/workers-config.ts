@@ -1,7 +1,13 @@
 // packages/protocol/src/workers-config.ts — workers.json v2 解析、四槽改绑重算、v1 仅内存归一化与冻结快照（零 node:*、零 DOM）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
-import type { CanonicalDriverId } from './drivers.ts';
+import {
+  checkDriverCapabilityRequirements,
+  narrowDriverCapabilities,
+  type CanonicalDriverId,
+  type DriverCapabilitiesRequirement,
+  type DriverStaticCapabilities,
+} from './drivers.ts';
 import {
   BUILTIN_SLOT_DEFAULTS,
   BUILTIN_SLOT_IDS,
@@ -520,13 +526,42 @@ export function listWorkersSortedByPriority(
     .map((entry) => entry.item);
 }
 
+export interface RecommendWorkerAlternativesOptions {
+  readonly requiredCapabilities?: DriverCapabilitiesRequirement;
+  readonly driverCapabilities?: Readonly<
+    Record<string, Partial<DriverStaticCapabilities> | undefined>
+  >;
+}
+
+/**
+ * 按 driverPriority 稳定排序推荐可用替代 Worker 槽位（仅作报错建议，严禁自动换驱动）：
+ * - 省略第 4 参时与历史 3 参行为 100% 兼容；
+ * - 传入 requiredCapabilities 时对全部 6 项能力执行静态 × 实探交集过滤（布尔项只收窄不放宽），
+ *   且 requiredCapabilities.inlinePeer === true 时同步要求槽位自身 w.inlinePeer === true。
+ */
 export function recommendWorkerAlternatives(
   config: WorkersConfigSnapshot,
   excludeWorkerId: string,
   driverAvailable: Readonly<Record<string, boolean>>,
+  options?: RecommendWorkerAlternativesOptions,
 ): readonly string[] {
+  const required = options?.requiredCapabilities;
+  const driverCapabilities = options?.driverCapabilities;
   return listWorkersSortedByPriority(config)
-    .filter((w) => w.id !== excludeWorkerId && w.enabled && driverAvailable[w.adapter] !== false)
+    .filter((w) => {
+      if (w.id === excludeWorkerId || !w.enabled || driverAvailable[w.adapter] === false) {
+        return false;
+      }
+      if (!required) return true;
+      if (required.inlinePeer === true && w.inlinePeer !== true) {
+        return false;
+      }
+      const effectiveCaps = narrowDriverCapabilities(
+        w.capabilities,
+        driverCapabilities?.[w.adapter],
+      );
+      return checkDriverCapabilityRequirements(effectiveCaps, required).length === 0;
+    })
     .map((w) => w.id);
 }
 
