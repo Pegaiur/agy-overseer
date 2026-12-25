@@ -1,6 +1,6 @@
 # case-protocol — 4 模板协作状态机、盲审隔离、Desktop 10 工具与看板投影契约
 
-> 覆盖域：`CasePlan` 4 模板状态机（`single` / `consult` / `review_loop` / `salon`）、`TurnContext` 与逻辑返工周期、`ReviewBasis` 三态、`ExitFact` / `ExitEnvelope` 与建议动作表、Review 5 级仲裁、Salon 轮转收敛、完整报告 `ovsr-action` / `ask_peer` / `handover` / 轮内 `peer-mcp`、唯一 `resolveResumePlan`、`overseer_case` 5 动作、`overseer_query` 10 视图、Desktop 增配 5 工具（合共 10 工具）、`submit_wait` 512 KiB 4 步裁剪、Store 看板双重遮罩/双游标投影及纯浏览器零框架 UI 交互契约。
+> 覆盖域：`CasePlan` 4 模板状态机（`single` / `consult` / `review_loop` / `salon`）、`TurnContext` 与逻辑返工周期、`ReviewBasis` 三态、`ExitFact` / `ExitEnvelope` 与建议动作表、Review 5 级仲裁、Salon 轮转收敛、完整报告 `ovsr-action` / `ask_peer` / `handover` / 轮内 `peer-mcp`、唯一 `resolveResumePlan`、`overseer_case` 5 动作、`overseer_query` 10 视图、Desktop 增配 5 工具（合共 10 工具）、`submit_wait` 512 KiB 4 步裁剪、Store 看板双重遮罩/双游标投影及 React 19 纯浏览器看板 UI 交互契约。
 
 ## 边界红线
 
@@ -28,7 +28,7 @@
 - 计划与回合：`packages/protocol/src/case-plan.ts#compileCasePlan`、`packages/protocol/src/case-plan-members.ts#compileCaseMembers`、`packages/protocol/src/turn-context.ts#computeReworkCycleStats`、`packages/protocol/src/turn-context.ts#inheritTurnContext`
 - 动作与退出：`packages/protocol/src/ovsr-action.ts#parseOvsrAction`、`packages/protocol/src/ovsr-action.ts#createOvsrActionScanner`、`packages/protocol/src/exit-boundary.ts#buildProtocolExitFact`、`packages/protocol/src/exit-boundary.ts#buildProtocolExitEnvelope`、`packages/protocol/src/exit-boundary.ts#computeProtocolSuggestedActions`
 - 仲裁与恢复：`packages/protocol/src/protocol-decisions.ts#decideReviewGather`、`packages/protocol/src/protocol-decisions.ts#decideConsultGather`、`packages/protocol/src/protocol-decisions.ts#decideReworkSettlement`、`packages/protocol/src/salon-decisions.ts#decideSalonTurn`、`packages/protocol/src/resume-plan.ts#resolveResumePlan`
-- 工具与 UI 白名单：`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/tool-schemas.ts#QUERY_TOOL_SCHEMA`、`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`
+- 工具与 UI 白名单：`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/tool-schemas.ts#QUERY_TOOL_SCHEMA`、`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/ui.ts#parseUnifiedDiff`、`packages/protocol/src/ui.ts#reconstructSalonRoundVotes`、`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`
 
 ### 存储写路径、盲审过滤与双游标看板查询（`@ovsr/store`）
 - 多代理写路径：`packages/store/src/writes-case-multi.ts#startMultiMemberCaseTx`、`packages/store/src/writes-advance.ts#settleRunAndAdvanceWithSavepointTx`、`packages/store/src/writes-resume.ts#resumeCaseTx`、`packages/store/src/writes-case-reserve.ts#reserveCaseRunsTx`、`packages/store/src/writes-case-reserve.ts#reserveInlinePeerAskTx`
@@ -38,8 +38,8 @@
 ### Sidecar 编排、MCP 10 工具、看板 UI 与 Gate 3 / Gate 5 测试
 - Sidecar 编排与看板服务：`packages/sidecar/src/case-engine.ts#CaseEngine`、`packages/sidecar/src/case-advance.ts#buildMultiSettlementPlan`、`packages/sidecar/src/case-prompt.ts#buildMultiMemberPromptBundle`、`packages/sidecar/src/peer-inline.ts#PeerInlineHub`、`packages/sidecar/src/board-service.ts#handleOpenBoard`、`packages/sidecar/src/board-service.ts#handleBoardList`、`packages/sidecar/src/board-service.ts#handleBoardDetail`、`packages/sidecar/src/scene.ts#handleOpenScene`
 - MCP 10 工具与预算：`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/board-mcp.ts#readBoardHtmlResource`、`packages/mcp/src/submit-wait.ts#runSubmitWaitOrchestrator`、`packages/mcp/src/wait-budget.ts#fitWaitOutputToBudget`、`packages/mcp/src/wait-budget.ts#enforceNormalRpcBudget`、`packages/mcp/src/peer-server.ts#createPeerMcpServer`
-- 纯浏览器看板 UI：`packages/ui/src/react-mount.tsx#mountReactBoard`、`packages/ui/src/board-lifecycle.ts#attachBoardLifecycle`、`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/state-store.ts#compareCaseAuthority`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/components/CaseDetailView.tsx#CaseDetailView`、`packages/ui/src/components/RunDetailView.tsx#RunDetailView`、`packages/ui/src/markdown-ast.ts#parseMarkdownAst`
-- 分级测试套件：`tests/unit/protocol/w3a-collaboration-protocol.test.ts`、`tests/unit/protocol/blind-resume-and-salon-continuity.test.ts`、`tests/integration/gate3-collaboration-kernel.test.ts`、`tests/integration/debt-audit-sidecar-store.test.ts`、`tests/system/gate3-peer-mcp-and-bundle.test.ts`、`tests/unit/mcp/w5a-submit-wait-budget.test.ts`、`tests/integration/w5a-board-projection-and-mcp.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate5-board-ui-and-projection.test.ts`
+- 纯浏览器看板 UI：`packages/ui/src/react-mount.tsx#mountReactBoard`、`packages/ui/src/board-lifecycle.ts#attachBoardLifecycle`、`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/state-store.ts#compareCaseAuthority`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/rpc-queue.ts#createBoardRpcQueue`、`packages/ui/src/host-context.ts#attachHostModelContext`、`packages/ui/src/template-visuals.ts#deriveBlockingBlindVisual`、`packages/ui/src/review-loop-visuals.ts#deriveReviewLoopRail`、`packages/ui/src/salon-visuals.ts#deriveSalonConsensusMatrix`、`packages/ui/src/run-observability.ts#deriveToolEventsSummary`、`packages/ui/src/run-observability.ts#deriveAgyUsageSummaryDisplay`、`packages/ui/src/components/CaseDetailView.tsx#CaseDetailView`、`packages/ui/src/components/CaseTemplateVisuals.tsx#CaseTemplateVisuals`、`packages/ui/src/components/RunDetailView.tsx#RunDetailView`、`packages/ui/src/components/DiffViewer.tsx#DiffViewer`、`packages/ui/src/markdown-ast.ts#parseMarkdownAst`
+- 分级测试套件：`tests/unit/protocol/w3a-collaboration-protocol.test.ts`、`tests/unit/protocol/blind-resume-and-salon-continuity.test.ts`、`tests/integration/gate3-collaboration-kernel.test.ts`、`tests/integration/debt-audit-sidecar-store.test.ts`、`tests/system/gate3-peer-mcp-and-bundle.test.ts`、`tests/unit/mcp/w5a-submit-wait-budget.test.ts`、`tests/integration/w5a-board-projection-and-mcp.test.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/unit/ui/wave4-observability.test.ts`、`tests/unit/ui/wave4-template-regressions.test.ts`、`tests/integration/ui-react-board.test.ts`、`tests/integration/ui-react-wave4.test.ts`、`tests/integration/gate5-board-ui-and-projection.test.ts`
 
 ## 核心契约表
 
@@ -99,7 +99,7 @@
 | :--- | :--- | :--- |
 | `overseer_open_board` | `["model","app"]` / IPC 读 | 严格 `{}`；`entrypoints` 含 `global`/`aux_pane`（`hideFloatingComposer:true`）；固定 `limit:3`、`bootstrapOnly:true`、`nextCursor:null`、不含 `casesNextCursor` |
 | `overseer_submit_wait` | `["model"]` / MCP 编排 | 复用 dispatch 4 分支 + case `start`/`resume` 2 分支 + `timeoutSec(1..600)`；单次提交禁重试；硬截止 640 s；5 态映射（旧段 `superseded` 禁串入新段 `exit`） |
-| `overseer_board_list` | `["app"]` / IPC 读 | 双游标独立分页（`cursor -> nextCursor` / `casesCursor -> casesNextCursor`），`limit=1..50` 默认 30；filterHash 不含 limit，错侧/改条件报 `STALE_CONTROL`，损坏报 `INVALID_INPUT` |
+| `overseer_board_list` | `["app"]` / IPC 读 | 双游标独立分页（`cursor -> nextCursor` / `casesCursor -> casesNextCursor`），`limit=1..50` 默认 30；可选 `includeCatalog?: boolean`（默认 `true`，静默轮询抽屉关闭时跳过 `workers.json`/驱动探活）；返回全局计数（`activeRunCount`/`activeCaseCount`/`waitingCaseCount`/`unresolvedUnknownCount` 严格 `status='unknown' AND released_at IS NULL`）与独立于 `scope` 的 `hasConversationContext`；filterHash 不含 limit，错侧/改条件报 `STALE_CONTROL`，损坏报 `INVALID_INPUT` |
 | `overseer_board_detail` | `["app"]` / IPC 读 | 严格三分支 `{runId}` / `{runId,artifactKind,offset?,limit?}`（UTF-8 码点对齐切片、盲审零读盘）/ `{caseId,afterPostId?,limit?}`（成员剥离敏感键、内嵌 runs 双重清洗） |
 | `overseer_open_scene` | `["app"]` / IPC 写 | 严格 `{runId}` 或 `{caseId}`；Codex 持久线程唤起 `codex://threads/<id>`，临时轮禁唤起；缺失/未核实 worktree 严禁回退项目根 |
 | 双重遮罩硬顺序 | Store `projectBoardRun` | **先盲审白名单重建 → 再 `sanitizeEphemeralBoardRun`（删顶层与嵌套 `binding.threadId` 及 `codex-thread:` 键）→ 最后展开看板装饰**，覆盖 `open_board`/`board_list`/`board_detail` 全出口 |
@@ -122,11 +122,11 @@
 
 | UI 交互与状态维度 | 强制契约与防竞态语义 |
 | :--- | :--- |
-| 工具白名单与宿主协议 | 仅调用 `overseer_board_list`/`overseer_board_detail`/`overseer_stop`/`overseer_open_scene`；连接后具备 `serverTools` 才主动拉取列表 |
-| 定时器与响应式断点 | 可见且有工具时 3s 轮询、重见立即刷新；1s 原地更新耗时/跨午夜日期；仅跨越 `>= 920px` 双栏重排；`cleanup` 清双定时器与监听 |
-| 泳道折叠与双游标分页 | 默认「全部对话」，混合视图折叠已由 Run 展示的 `single` Case（选中/`waiting` 例外）；普通加载仅发 `cursor`、`caseOnly` 仅发 `casesCursor`，轮询不截断已加载尾页 |
-| 竞态隔离、切片与停止 | 请求序号/筛选代次/实例与会话变化隔离陈旧响应，筛选失败回滚，完整列表到达后忽略迟到 bootstrap；产物 32 KiB 按 `nextOffset` 追加；Case 停止带新 `requestId` 与有效 `expectedRevision`（`STALE_CONTROL` 刷新不重发、`closed` 禁停） |
-| 安全 DOM 与独立占位区 | 零外部依赖安全 DOM Markdown（超限降级纯文本）；`.ov-case-occupancy` 展示未释放 `unknown`/额外 `unresolvedRunIds`/遗留 `writerRunId`，仅提示主对话 `release` 绝不自动清除 |
+| 工具白名单与宿主协议 | 仅调用 `overseer_board_list`/`overseer_board_detail`/`overseer_stop`/`overseer_open_scene`（并发调度峰值 `<= 4`，`overseer_stop` 高优不饿死）；授权 `toggle-aux-pane(fileView)` + `toFileUri`；`aux_pane` 仅提供显式预览后的 `updateModelContext` 挂载胶囊与复制（`global` 纯复制，**永久禁止 `sendMessage`**，零 `HOST_ONLY_TOOL_NAMES`，盲审隐藏项零注入，`release` 仅提供停稳核查清单）；连接后具备 `serverTools` 才主动拉取列表 |
+| 定时器、退避与双形态布局 | 可见且有工具时活跃态 3s 轮询、无活跃任务自动退避至 ~9s，重见立即刷新，盲审安全 `afterPostId` 增量续拉（跨段/盲审解封自动回退全拉）；1s 局部更新耗时/跨午夜日期（不破坏划词选区与焦点）；宽屏 `>= 920px` `38%/62%` 双栏主从，窄栏 `< 920px` 推入式 Drill-down 附防失明粘性返回栏；`cleanup` 清双定时器与监听 |
+| 泳道折叠、KPI 脉冲与双游标分页 | 默认「全部对话」（仅 `hasConversationContext === false` 禁用「当前对话」）；顶部 KPI 脉冲条与 Workers/Workspaces 抽屉（Workspace 按 `projectPath` 过滤；红灯占位点击仅在已加载范围定位并显式标注）；混合视图折叠已由 Run 展示的 `single` Case（选中/`waiting` 例外）；普通加载仅发 `cursor`、`caseOnly` 仅发 `casesCursor`，轮询不截断已加载尾页 |
+| 竞态隔离、切片与停止 | 请求序号/筛选代次/实例与会话变化隔离陈旧响应，筛选失败回滚，完整列表到达后忽略迟到 bootstrap；版本/段号变化或续页不完整时自动失效过期上下文草稿与 `ask_human` 选项；产物 32 KiB 按 `nextOffset` 追加；Case 停止带新 `requestId` 与有效 `expectedRevision`（`STALE_CONTROL` 刷新不重发、`closed` 禁停） |
+| 审阅视图、模板微图与可观测性 | 4 语义 Tab、分文件可折叠着色 `DiffViewer`（复用 `@ovsr/protocol/ui#parseUnifiedDiff` 标示 `addedFiles`/`outOfScope`/`scopeGaps`/二进制）、安全有界 GFM Markdown 表格与代码块复制、按 `segment` 分组时间线（默认折叠 `control`）与席位角色卡；3 类模板微图（`blockingBlind` 三态进度条、`review_loop` 阶段轨对齐 `decideReviewGather`、`salon` 共识矩阵复用 `reconstructSalonRoundVotes` 并严格按 `blocked \|\| currentQUnpublished` 隔离历史失败盲卷）；Run 详情 `toolEvents` 5 类归类与 `> 5` 默认折叠、`agy-acp` 专属 `result.usageSummary` 单行只读摘要（显式保留 `acp_wire_partial`，绝不伪造 0 或费用）；`.ov-case-occupancy` 零 `<button>` 绝不自动清除 |
 
 ### 6. Gate 3 / Gate 5 必打穿事故接缝清单
 
@@ -146,6 +146,7 @@
 - **窄权限放行支持白名单目标校验**：`PeerToolApprovalRule` 在保留 `expectedArgs` 精确深度比对的同时扩展 `allowedTargets` 封闭白名单校验，使真实 ACP 驱动在轮内动态问询时仍严守最小权限放行。
 - **看板双重遮罩硬顺序与前端二次防泄（Wave 5A + 5B）**：Store 侧固定先盲审白名单再 `sanitizeEphemeralBoardRun` 再展开看板装饰，避免局部置空后展开原对象泄漏 `binding.threadId` 或 `codex-thread:` 键；UI 侧即便遇到缺 `hidden` 标记的未公开盲审关联答卷同样基于 `blockingBlind.solicitPostId` 与未广播 `solicit` 强制屏蔽。
 - **`submit_wait` 保底回执优先于普通 512 KiB 门禁（Wave 5A）**：普通工具出口由 `enforceNormalRpcBudget` 把关 512 KiB，而 `overseer_submit_wait` 仅由 `fitWaitOutputToBudget` 4 步裁剪，确保已受理事实绝不被外层普通 `TOO_LARGE` 覆盖。
+- **React 19 看板 UI/UX 全面升级、永久禁 `sendMessage` 与协议单一真相源对齐**：保留 `state-store`/`controller` 纯 `.ts` 竞态内核与 10 工具/UI 4 工具白名单，补齐 `overseer_board_list` 全局计数、`hasConversationContext` 与可选 `includeCatalog`；以显式预览的 `updateModelContext` 与复制替代任何消息直发能力（永久禁止 `sendMessage`）；将统一 Diff 解析（`parseUnifiedDiff`）与沙龙轮票重建（`reconstructSalonRoundVotes`）通过 `@ovsr/protocol/ui` 单一真相源直供 UI，模板微图严格对齐 `decideReviewGather` 与 `writes-resume-context` 盲卷语义；AGY 宿主深层主题色板读取独立排入 `docs/inbox.md` 后续排期。
 
 ### 待偿债务（随后续波次清偿）
 - 当前域在 Wave 5 闭环后无活跃未清偿债务（Wave 5 Desktop 10 工具、看板投影、双游标分页与纯浏览器 UI 均已全量落地并通过 Gate 5 验证）。

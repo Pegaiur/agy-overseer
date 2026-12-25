@@ -13,6 +13,11 @@ export { PLUGIN_IDENTITY, OVERSEER_VERSION, isPluginProfile, resolvePluginIdenti
 export type { PluginIdentity, PluginProfile };
 
 export {
+  reconstructSalonRoundVotes,
+  type SalonRoundReplyRecord,
+} from './salon-decisions.ts';
+
+export {
   DEFAULT_DIFF_MAX_FILES,
   DEFAULT_DIFF_MAX_LINES,
   extractDiffSectionPaths,

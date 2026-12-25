@@ -17,8 +17,7 @@
 5. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
 6. **TypeScript 原生擦除与单文件纪律**：
    - 启用 `strict`、`noEmit`、`erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`；
-   - 禁 `enum`、参数属性、运行期 `namespace` 与自定义路径别名；相对导入一律写磁盘真实 `.ts` 后缀；
-   - 浏览器 UI 代码（`packages/ui`）使用独立浏览器 `tsconfig`（`types: []`，禁隐式 `@types/node` 泄漏）；
+   - 禁 `enum`、参数属性、运行期 `namespace` 与自定义路径别名；其余 6 包与 Node 侧保持纯 `.ts` 且相对导入写磁盘真实 `.ts` 后缀，`@ovsr/ui` 启用 `jsx: "react-jsx"`（保持 `types: []`，禁隐式 `@types/node` 泄漏）并允许显式 `.tsx` 相对导入；
    - 生产与测试单文件硬上限 `<= 800` 行。
 
 ## 活体 Spec 索引
@@ -66,7 +65,7 @@
 
 > 与文档 Tier 解耦，按改动性质按需触发。
 
-- **UI 改动（布局 / 信息架构 / 新交互决策）**：强制先看样确认。常态 UI 迭代运行 `pnpm run ui:preview`（`scripts/ui-preview.ts`）生成 `dev-temp/board-preview.html`，基于正式 `mountBoard` 离线 Mock 看样验证；颠覆性新布局或 A-B 方向探索允许在 `dev-temp/ui-prototypes/<topic>.html` 写一次性单文件 HTML 样板，拍板转正式代码后即废弃，不建常驻 `docs/ui-prototypes/`。
+- **UI 改动（布局 / 信息架构 / 新交互决策）**：强制先看样确认。常态 UI 迭代运行 `pnpm run ui:preview`（`scripts/ui-preview.ts`）生成 `dev-temp/board-preview.html`，基于正式 `mountReactBoard` 离线 Mock 看样验证；颠覆性新布局或 A-B 方向探索允许在 `dev-temp/ui-prototypes/<topic>.html` 写一次性单文件 HTML 样板，拍板转正式代码后即废弃，不建常驻 `docs/ui-prototypes/`。
 - **非 UI 协议 / 状态机改动**：先写「输入 / 预期转移 / 禁止行为」契约表（内联进 Plan 或 `dev-temp/contracts/`）并配合 `node:test` 单测预审。
 
 ## 目录结构
@@ -89,7 +88,7 @@ agy-overseer/
 │   ├── drivers/              # @ovsr/drivers（agy-acp / codex-gpt / hermes-acp / worktrees / source-context）
 │   ├── sidecar/              # @ovsr/sidecar（CaseEngine / SidecarService / peer-inline / entry & bin）
 │   ├── mcp/                  # @ovsr/mcp（stdio MCP Server / wait / submit_wait / peer-server / entry & bin）
-│   └── ui/                   # @ovsr/ui（8+1 纯浏览器零框架看板，独立 browser tsconfig）
+│   └── ui/                   # @ovsr/ui（React 19 最小渲染层 + 纯 .ts 逻辑内核，独立 browser tsconfig）
 ├── scripts/                  # build.ts / ui-preview.ts / release.ts / version.ts / zip.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
 └── tests/                    # architecture / unit / integration / system / live / support
 ```
@@ -104,7 +103,7 @@ pnpm run test:portable  # 跨平台纯逻辑单测（protocol + ui）
 pnpm test               # 架构守卫 + 全部单元测试（离线）
 pnpm run test:all       # 全量离线测试（architecture + unit + integration + system）
 pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
-pnpm run ui:preview     # 基于正式 mountBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
+pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
 pnpm run live           # 隔离实机联调（仅 --profile=next，独立于离线 CI）
 ```

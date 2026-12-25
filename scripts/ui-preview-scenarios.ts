@@ -192,15 +192,28 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   const s1WsWt = makeWs('ws-s1-wt', '/demo-workspace/worktrees/case-dual-01', demoRepo, 'case-dual-01', 'run-dual-active-1', 'worktree', nowMs);
   const s1WsAudio = makeWs('ws-s1-audio', '/demo-workspace/audio-lab', audioRepo, 'case-audio-01', null, 'direct', nowMs);
 
+  const s1RunImpl1 = makeRun(nowMs, {
+    runId: 'run-dual-s1-impl', caseId: 'case-dual-01', segment: 1, triggerPostId: 101,
+    memberId: 'author', adapter: 'agy-acp', purpose: 'implement', access: 'write', status: 'completed',
+    startedAt: isoAt(nowMs, -300), endedAt: isoAt(nowMs, -240), updatedAt: isoAt(nowMs, -240),
+    preview: 'Segment 1 初稿实现完成，提交评审',
+  });
+  const s1RunRev1 = makeRun(nowMs, {
+    runId: 'run-dual-s1-rev', caseId: 'case-dual-01', segment: 1, triggerPostId: 1025,
+    memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed',
+    ephemeral: true, canOpenScene: false,
+    startedAt: isoAt(nowMs, -230), endedAt: isoAt(nowMs, -180), updatedAt: isoAt(nowMs, -180),
+    preview: 'Segment 1 独立复核：发现尾页告警未清除，建议返工',
+  });
   const s1Run1 = makeRun(nowMs, {
-    runId: 'run-dual-active-1', caseId: 'case-dual-01', memberId: 'author', adapter: 'agy-acp', status: 'running',
+    runId: 'run-dual-active-1', caseId: 'case-dual-01', segment: 2, triggerPostId: 104, memberId: 'author', adapter: 'agy-acp', status: 'running',
     canStop: true, activityText: '正在装配双泳道列表与独立游标分页校验…',
     startedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -3),
     changedCount: 4, addedCount: 2, deletedCount: 1, beforeCount: 1, afterCount: 2, worktreeState: 'available',
     worktreeRetentionItem: { group: 'active', state: 'available', path: s1WsWt.checkoutRoot, verifiedWorktreePath: s1WsWt.checkoutRoot },
   });
   const s1Run2 = makeRun(nowMs, {
-    runId: 'run-dual-active-2', caseId: 'case-dual-01', memberId: 'reviewer', adapter: 'codex-gpt',
+    runId: 'run-dual-active-2', caseId: 'case-dual-01', segment: 2, triggerPostId: 106, memberId: 'reviewer', adapter: 'codex-gpt',
     purpose: 'review', access: 'read', status: 'starting', ephemeral: true, canStop: true, canOpenScene: false,
     activityText: '正在准备只读评审上下文…', startedAt: isoAt(nowMs, -22), updatedAt: isoAt(nowMs, -2),
   });
@@ -222,7 +235,22 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
 
   const s1CaseAct = makeCase(nowMs, { caseId: 'case-dual-01', template: 'review_loop', title: 'React 19 双形态看板 MVP 与双游标联调', state: 'running', revision: 3, segment: 2, activeRunCount: 2, updatedAt: isoAt(nowMs, -5) });
   const s1CaseAudio = makeCase(nowMs, { caseId: 'case-audio-01', projectId: 'proj-audio', projectRoot: '/demo-workspace/audio-lab', template: 'consult', title: '音频谱面管线性能会诊（跨项目示例）', state: 'waiting', revision: 4, exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume', 'close'] }, updatedAt: isoAt(nowMs, -120) });
-  const s1CaseH2 = makeCase(nowMs, { caseId: 'case-dual-hist-2', template: 'salon', title: '双游标合并策略讨论', state: 'closed', revision: 5, exit: { class: 'converged', reason: 'salon_converged', suggestedActions: [] }, updatedAt: isoAt(nowMs, -3200) });
+  const s1CaseH2 = makeCase(nowMs, { caseId: 'case-dual-hist-2', template: 'salon', title: '双游标合并策略讨论', state: 'closed', revision: 5, segment: 2, exit: { class: 'converged', reason: 'salon_converged', suggestedActions: [] }, updatedAt: isoAt(nowMs, -3200) });
+  const s1SalonRunArch = makeRun(nowMs, {
+    runId: 'run-salon-arch-2', caseId: s1CaseH2.caseId, segment: 2, memberId: 'architect', adapter: 'agy-acp',
+    purpose: 'consult', access: 'read', status: 'completed',
+    startedAt: isoAt(nowMs, -3500), endedAt: isoAt(nowMs, -3380), updatedAt: isoAt(nowMs, -3380),
+  });
+  const s1SalonRunRev = makeRun(nowMs, {
+    runId: 'run-salon-rev-2', caseId: s1CaseH2.caseId, segment: 2, memberId: 'reviewer', adapter: 'codex-gpt',
+    purpose: 'consult', access: 'read', status: 'completed', ephemeral: true, canOpenScene: false,
+    startedAt: isoAt(nowMs, -3460), endedAt: isoAt(nowMs, -3340), updatedAt: isoAt(nowMs, -3340),
+  });
+  const s1SalonRunOps = makeRun(nowMs, {
+    runId: 'run-salon-ops-2', caseId: s1CaseH2.caseId, segment: 2, memberId: 'ops', adapter: 'hermes-acp',
+    purpose: 'consult', access: 'read', status: 'completed',
+    startedAt: isoAt(nowMs, -3420), endedAt: isoAt(nowMs, -3300), updatedAt: isoAt(nowMs, -3300),
+  });
   const s1CaseH3 = makeCase(nowMs, { caseId: 'case-dual-hist-3', template: 'review_loop', title: '静态包 11 文件白名单核对（第 2 页）', state: 'closed', revision: 6, conversationId: 'conv-demo-02', exit: { class: 'converged', reason: 'review_approved', suggestedActions: [] }, updatedAt: isoAt(nowMs, -5000) });
   const s1CaseH4 = makeCase(nowMs, { caseId: 'case-dual-hist-4', template: 'consult', title: '旧会话中断归档（第 2 页）', state: 'closed', revision: 2, conversationId: 'conv-demo-02', exit: { class: 'interrupted', reason: 'user_cancelled', suggestedActions: [] }, updatedAt: isoAt(nowMs, -7200) });
 
@@ -308,7 +336,25 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
           },
         ],
       },
-      toolEvents: [{ title: 'write_file packages/ui/src/components/DiffViewer.tsx', status: 'completed' }, { title: 'run_command pnpm run typecheck', status: 'completed' }],
+      usageSummary: {
+        source: 'acp_wire_partial',
+        inputTokens: 18420,
+        cachedReadTokens: 48600,
+        outputTokens: 3120,
+        totalTokens: 70140,
+        maxContextTokens: 82400,
+        steps: 6,
+        cacheHitRate: 0.7252,
+      },
+      toolEvents: [
+        { title: 'read_file packages/ui/src/components/RunDetailView.tsx', status: 'completed' },
+        { title: 'write_file packages/ui/src/components/DiffViewer.tsx', status: 'completed' },
+        { title: 'grep_search DiffViewer packages/ui/src', status: 'completed' },
+        { title: 'find_by_name *.tsx packages/ui/src', status: 'completed' },
+        { title: 'run_command pnpm run typecheck', status: 'completed' },
+        { title: 'mcp:ovsr-peer/ask_peer reviewer', status: 'completed' },
+        { title: 'custom_metric_snapshot', status: 'running' },
+      ],
       evidence: [{ kind: 'screenshot', label: 'demo-workspace/evidence/before-narrow.png' }, { kind: 'screenshot', label: 'demo-workspace/evidence/after-wide.png' }],
       stopEvidence: { protocolStop: false, forced: false, killExit: null, exitSeen: true, closeSeen: true, residualRisk: false },
       endTurnReceived: true,
@@ -325,7 +371,18 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s1WsMain, s1WsWt, s1WsAudio],
       runPages: [[s1Run1, s1Run2, s1Hist1], [s1Hist2, s1Hist3]],
       casePages: [[s1CaseAct, s1CaseAudio, s1CaseH2], [s1CaseH3, s1CaseH4]],
-      runDetails: { [s1Run1.runId]: makeRunDetail(s1Run1, 'running', s1WsWt), [s1Run2.runId]: makeRunDetail(s1Run2, 'running', s1WsWt), [s1Hist1.runId]: makeRunDetail(s1Hist1, 'waiting', s1WsAudio, '/demo-workspace/audio-lab'), [s1Hist2.runId]: makeRunDetail(s1Hist2, 'closed'), [s1Hist3.runId]: makeRunDetail(s1Hist3, 'closed') },
+      runDetails: {
+        [s1RunImpl1.runId]: makeRunDetail(s1RunImpl1, 'running', s1WsWt),
+        [s1RunRev1.runId]: makeRunDetail(s1RunRev1, 'running', s1WsWt),
+        [s1Run1.runId]: makeRunDetail(s1Run1, 'running', s1WsWt),
+        [s1Run2.runId]: makeRunDetail(s1Run2, 'running', s1WsWt),
+        [s1Hist1.runId]: makeRunDetail(s1Hist1, 'waiting', s1WsAudio, '/demo-workspace/audio-lab'),
+        [s1Hist2.runId]: makeRunDetail(s1Hist2, 'closed'),
+        [s1Hist3.runId]: makeRunDetail(s1Hist3, 'closed'),
+        [s1SalonRunArch.runId]: makeRunDetail(s1SalonRunArch, 'closed', s1WsMain),
+        [s1SalonRunRev.runId]: makeRunDetail(s1SalonRunRev, 'closed', s1WsMain),
+        [s1SalonRunOps.runId]: makeRunDetail(s1SalonRunOps, 'closed', s1WsMain),
+      },
       caseDetails: {
         [s1CaseAct.caseId]: makeCaseDetail(s1CaseAct, {
           brief: '验证活跃双泳道、当前对话优先排序、以及 cursor / casesCursor 双游标独立加载更多。',
@@ -336,17 +393,40 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
           posts: [
             makePost(nowMs, { id: 101, caseId: s1CaseAct.caseId, segment: 1, kind: 'brief', toMembers: ['author', 'reviewer'], createdAt: isoAt(nowMs, -300), payload: { text: '已启动双泳道与双游标分页联调，请分别点击分页按钮验证互不干扰。' } }),
             makePost(nowMs, { id: 102, caseId: s1CaseAct.caseId, segment: 1, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -260), payload: { action: 'dispatch', text: '系统控制记录：Segment #1 派发 author 写入隔离工作树。' } }),
-            makePost(nowMs, { id: 103, caseId: s1CaseAct.caseId, segment: 1, kind: 'reply', fromMember: 'reviewer', toMembers: ['author'], refPostId: 101, createdAt: isoAt(nowMs, -180), payload: { text: '第 1 轮核验发现分页尾页偶发告警未清除，请返工补齐。', parsedAction: { ok: true, implicit: false, action: { action: 'review', outcome: 'changes_requested' } } } }),
+            makePost(nowMs, { id: 1025, caseId: s1CaseAct.caseId, segment: 1, kind: 'solicit', toMembers: ['reviewer'], createdAt: isoAt(nowMs, -235), payload: { text: 'Segment #1 初稿已完成，发起首轮评审。' } }),
+            makePost(nowMs, { id: 103, caseId: s1CaseAct.caseId, segment: 1, kind: 'reply', fromMember: 'reviewer', toMembers: ['author'], refPostId: 1025, sourceRunId: s1RunRev1.runId, createdAt: isoAt(nowMs, -180), payload: { stage: 'review', cycle: 0, text: '第 1 轮核验发现分页尾页偶发告警未清除，请返工补齐。', parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'changes_requested' } } } }),
             makePost(nowMs, { id: 104, caseId: s1CaseAct.caseId, segment: 2, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -110), payload: { action: 'rework', text: '系统控制记录：切入 Segment #2 执行原树返工。' } }),
             makePost(nowMs, { id: 105, caseId: s1CaseAct.caseId, segment: 2, kind: 'reply', fromMember: 'author', toMembers: ['reviewer'], refPostId: 103, sourceRunId: s1Run1.runId, createdAt: isoAt(nowMs, -25), payload: { text: '已补齐目录跳过与退避复位，进入复审。', parsedAction: { ok: true, implicit: true, action: { action: 'complete', outcome: 'approved' } }, actionError: { code: 'WARN_TAIL', message: '示例动作提示：旧游标已在切换筛选时重置' } } }),
+            makePost(nowMs, { id: 106, caseId: s1CaseAct.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer'], createdAt: isoAt(nowMs, -24), payload: { text: 'Segment #2 返工已交付，进入第 2 轮复核。' } }),
           ],
-          runs: [toEmbeddedRun(s1Run1), toEmbeddedRun(s1Run2)], workspaces: [s1WsWt], currentV: 2,
+          runs: [toEmbeddedRun(s1RunImpl1), toEmbeddedRun(s1RunRev1), toEmbeddedRun(s1Run1), toEmbeddedRun(s1Run2)], workspaces: [s1WsWt], currentV: 2,
         }),
         [s1CaseAudio.caseId]: makeCaseDetail(s1CaseAudio, {
           brief: '跨项目音频管线会诊，用于在项目筛选器中验证 Workspaces 按 projectPath 过滤。',
           members: [{ id: 'analyst', role: '分析者', adapter: 'hermes-acp', access: 'read' }],
           posts: [makePost(nowMs, { id: 111, caseId: s1CaseAudio.caseId, kind: 'question', fromMember: 'analyst', createdAt: isoAt(nowMs, -140), payload: { kind: 'ask_human', question: '是否优先优化频谱缓存切片大小？' } })],
           runs: [toEmbeddedRun(s1Hist1)], workspaces: [s1WsAudio], currentV: 1,
+        }),
+        [s1CaseH2.caseId]: makeCaseDetail(s1CaseH2, {
+          brief: '三席多轮沙龙讨论双游标合并与切换筛选复位策略，验证全员一致共识矩阵。',
+          config: { salonEnd: 'unanimous' },
+          members: [
+            { id: 'architect', alias: '架构席', role: 'architect', workerId: 'heavy-worker', adapter: 'agy-acp', model: 'gemini-neon', access: 'read', inlinePeer: true },
+            { id: 'reviewer', alias: '复核席', role: 'reviewer', workerId: 'gpt-expert', adapter: 'codex-gpt', model: 'gpt-5-codex', access: 'read', inlinePeer: false },
+            { id: 'ops', alias: '运维席', role: 'ops', workerId: 'hermes-alt', adapter: 'hermes-acp', model: 'hermes-fast', access: 'read', inlinePeer: false },
+          ],
+          posts: [
+            makePost(nowMs, { id: 121, caseId: s1CaseH2.caseId, segment: 1, kind: 'brief', toMembers: ['architect', 'reviewer', 'ops'], createdAt: isoAt(nowMs, -4200), payload: { text: '讨论双游标分页在多项目筛选切换时的合并与复位边界。' } }),
+            makePost(nowMs, { id: 122, caseId: s1CaseH2.caseId, segment: 1, kind: 'reply', fromMember: 'architect', createdAt: isoAt(nowMs, -4000), payload: { stage: 'salon_turn', round: 1, explicitComplete: false, text: '建议 `runs` 与 `cases` 保持独立游标，切换筛选条件时清零双游标。', parsedAction: { ok: true, implicit: true, action: { action: 'complete' } } } }),
+            makePost(nowMs, { id: 123, caseId: s1CaseH2.caseId, segment: 1, kind: 'reply', fromMember: 'reviewer', createdAt: isoAt(nowMs, -3900), payload: { stage: 'salon_turn', round: 1, explicitComplete: false, text: '同意独立游标，同时需对已缓存 Case 详情在尾页推进版本时标脏。', parsedAction: { ok: true, implicit: true, action: { action: 'complete' } } } }),
+            makePost(nowMs, { id: 124, caseId: s1CaseH2.caseId, segment: 1, kind: 'reply', fromMember: 'ops', createdAt: isoAt(nowMs, -3800), payload: { stage: 'salon_turn', round: 1, explicitComplete: false, text: '建议补齐离线预览双游标场景与退避复位回归单测。', parsedAction: { ok: true, implicit: true, action: { action: 'complete' } } } }),
+            makePost(nowMs, { id: 125, caseId: s1CaseH2.caseId, segment: 2, kind: 'reply', fromMember: 'architect', sourceRunId: s1SalonRunArch.runId, createdAt: isoAt(nowMs, -3380), payload: { stage: 'salon_turn', round: 2, explicitComplete: true, text: '已吸纳标脏与单测建议，方案达成一致。', parsedAction: { ok: true, implicit: false, action: { action: 'complete' } } } }),
+            makePost(nowMs, { id: 126, caseId: s1CaseH2.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer', sourceRunId: s1SalonRunRev.runId, createdAt: isoAt(nowMs, -3340), payload: { stage: 'salon_turn', round: 2, explicitComplete: true, text: '确认无遗留风险，同意结案。', parsedAction: { ok: true, implicit: false, action: { action: 'complete' } } } }),
+            makePost(nowMs, { id: 127, caseId: s1CaseH2.caseId, segment: 2, kind: 'reply', fromMember: 'ops', sourceRunId: s1SalonRunOps.runId, createdAt: isoAt(nowMs, -3300), payload: { stage: 'salon_turn', round: 2, explicitComplete: true, text: '确认可落地，同意结案。', parsedAction: { ok: true, implicit: false, action: { action: 'complete' } } } }),
+          ],
+          runs: [toEmbeddedRun(s1SalonRunArch), toEmbeddedRun(s1SalonRunRev), toEmbeddedRun(s1SalonRunOps)],
+          workspaces: [s1WsMain],
+          currentV: 2,
         }),
       },
       artifacts: { [s1Hist1.runId]: { report: '### 会诊完整报告\n\n已确认 7 包单向 DAG、三层 tsconfig 与 11 文件静态包边界隔离。\n' } },

@@ -410,6 +410,51 @@ html, body {
 .ov-code-pre, .ov-md-pre, .ov-diff-pre, .ov-md-plain { margin: 0; padding: 9px 11px; overflow-x: auto; font-family: var(--ov-font-mono); font-size: 11.5px; background: var(--ov-surface); white-space: pre; }
 .ov-md-plain { white-space: pre-wrap; word-break: break-word; border: 1px solid var(--ov-border); border-radius: 6px; }
 
+/* 模板微图（blockingBlind 齐卷进度 / review_loop 阶段轨 / 多席共识矩阵）与 Run 可观测性 */
+.ov-tpl-visual { gap: 8px; }
+.ov-blind-steps { display: flex; flex-wrap: wrap; gap: 6px; }
+.ov-blind-step {
+  font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+  background: var(--ov-surface-alt); color: var(--ov-text-muted); border: 1px solid var(--ov-border);
+}
+.ov-blind-step.is-active { border-color: currentColor; }
+.ov-blind-progress-meta { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+.ov-blind-bar {
+  height: 7px; border-radius: 999px; background: var(--ov-surface-alt);
+  border: 1px solid var(--ov-border-soft); overflow: hidden;
+}
+.ov-blind-fill { height: 100%; border-radius: 999px; transition: width 160ms ease; background: var(--ov-accent-solid); }
+.ov-blind-fill.ov-tone-green { background: var(--ov-green); }
+.ov-blind-fill.ov-tone-red { background: var(--ov-red); }
+.ov-blind-fill.ov-tone-info { background: var(--ov-accent-solid); }
+
+.ov-rail-track { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; }
+.ov-rail-step { display: inline-flex; align-items: center; gap: 6px; }
+.ov-rail-arrow { color: var(--ov-text-subtle); font-weight: 700; user-select: none; }
+.ov-rail-node {
+  padding: 7px 10px; border-radius: 8px; background: var(--ov-surface-alt);
+  border: 1px solid var(--ov-border); display: flex; flex-direction: column; gap: 4px; min-width: 104px;
+}
+.ov-rail-node.is-blind { border-style: dashed; border-color: color-mix(in srgb, var(--ov-amber) 55%, var(--ov-border)); }
+.ov-rail-node-head, .ov-rail-node-meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+
+.ov-matrix-wrap { overflow-x: auto; max-width: 100%; }
+.ov-matrix-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ov-matrix-table th, .ov-matrix-table td { padding: 6px 8px; border-bottom: 1px solid var(--ov-border-soft); text-align: left; }
+.ov-matrix-table th { color: var(--ov-text-muted); font-weight: 600; background: var(--ov-surface-alt); }
+.ov-matrix-seat-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.ov-usage-bar { padding: 9px 12px; }
+.ov-usage-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ov-tool-groups { display: flex; flex-direction: column; gap: 8px; }
+.ov-tool-group {
+  padding: 7px 10px; border-radius: 8px; background: var(--ov-surface-alt);
+  border: 1px solid var(--ov-border-soft); display: flex; flex-direction: column; gap: 5px;
+}
+.ov-tool-group-title { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--ov-text); }
+.ov-tool-list { list-style: none; padding-left: 0; gap: 4px; }
+.ov-tool-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
 /* 辅助文本与空态 */
 .ov-mono { font-family: var(--ov-font-mono); font-size: 11.5px; }
 .ov-muted, .ov-empty { margin: 0; font-size: 12px; color: var(--ov-text-muted); }

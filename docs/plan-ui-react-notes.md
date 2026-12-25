@@ -7,7 +7,7 @@
 <!-- 施工期非阻塞审查意见与待收口事项的唯一清算口 -->
 - ~~[Wave 2B] 收敛 `packages/ui/src/react-mount.tsx` 与 `packages/ui/src/index.ts` 中重复的宿主回调、轮询、布局与清理生命周期逻辑~~（已在 Batch 2B-1 抽离 `packages/ui/src/board-lifecycle.ts` 清算）
 - ~~[Wave 2B-2] 在 UI 交互测试迁移中补齐 React 真实挂载、订阅状态更新与卸载（`root.unmount()`）交互测试覆盖（并清理旧命令式视图文件）~~（已在 Batch 2B-2 完成全量 UI 单测/Gate 5 迁移、以 `mountReactBoard` + 零依赖 DOM 适配器实现真实 `createRoot` 挂载/`useSyncExternalStore` 驱动更新/点击交互/`root.unmount()` 回归并彻底清理 4 个旧命令式视图文件与死 `fullscreen` 路径）
-- [Wave 4] 收拢 `scripts/build-guards.ts#evaluateStaticStringExpression` 与 `tests/support/ts-ast.ts` 同名静态字符串求值辅助，避免门禁规则双写漂移。
+- ~~[Wave 4] 收拢 `scripts/build-guards.ts#evaluateStaticStringExpression` 与 `tests/support/ts-ast.ts` 同名静态字符串求值辅助，避免门禁规则双写漂移。~~（已在 Wave 4 改为由 `tests/support/ts-ast.ts` 直接导入复用 `scripts/build-guards.ts#evaluateStaticStringExpression` 清算）
 
 ## 偏离与调整
 

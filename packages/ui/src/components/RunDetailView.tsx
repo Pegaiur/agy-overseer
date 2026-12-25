@@ -1,6 +1,6 @@
 // packages/ui/src/components/RunDetailView.tsx — Run 详情（窄栏防失明返回条、盲审全出口遮罩、4 语义 Tab、fileView 与 Diff）
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { BoardRunDetailProjection, BoardRunProjection } from '@ovsr/protocol/ui';
 import { BLIND_MASK_NOTICE, isRunBlindHiddenWithDetail } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
@@ -12,6 +12,11 @@ import {
   resolveRunExecutionSpecs,
 } from '../formatters.ts';
 import { buildRunSummaryContextDraft } from '../host-context.ts';
+import {
+  deriveAgyUsageSummaryDisplay,
+  deriveToolEventsSummary,
+  type ToolEventStatusBucket,
+} from '../run-observability.ts';
 import { artifactBufferKey, type BoardRunTab, type BoardViewSnapshot } from '../state-store.ts';
 import { DiffViewer } from './DiffViewer.tsx';
 import { LiveElapsed, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
@@ -31,19 +36,30 @@ const RUN_TABS: readonly { readonly id: BoardRunTab; readonly label: string }[] 
   { id: 'workspace', label: '工作区' },
 ];
 
-function formatToolEventLine(rawEv: unknown): string | null {
-  if (!rawEv || typeof rawEv !== 'object') return null;
-  const ev = rawEv as Record<string, unknown>;
-  const title =
-    typeof ev['title'] === 'string' && ev['title'].trim()
-      ? ev['title'].trim()
-      : typeof ev['toolName'] === 'string' && ev['toolName'].trim()
-        ? ev['toolName'].trim()
-        : typeof ev['kind'] === 'string'
-          ? ev['kind']
-          : 'tool';
-  const st = typeof ev['status'] === 'string' && ev['status'] ? ` [${ev['status']}]` : '';
-  return `${title}${st}`;
+function toolStatusBadgeTone(bucket: ToolEventStatusBucket): string {
+  switch (bucket) {
+    case 'completed':
+      return 'ov-tone-green';
+    case 'running':
+      return 'ov-tone-info';
+    case 'failed':
+      return 'ov-tone-red';
+    default:
+      return 'ov-tone-neutral';
+  }
+}
+
+function toolStatusBucketLabel(bucket: ToolEventStatusBucket): string {
+  switch (bucket) {
+    case 'completed':
+      return '完成';
+    case 'running':
+      return '进行中';
+    case 'failed':
+      return '失败';
+    default:
+      return '已记录';
+  }
 }
 
 function formatEvidenceLine(rawItem: unknown): string | null {
@@ -75,6 +91,13 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
     if (!run) return false;
     return isRunBlindHiddenWithDetail(run, parentCase, parentCaseDetail);
   }, [run, parentCase, parentCaseDetail]);
+
+  const [prevRunId, setPrevRunId] = useState<string>(runId);
+  const [toolEventsOverride, setToolEventsOverride] = useState<boolean | null>(null);
+  if (prevRunId !== runId) {
+    setPrevRunId(runId);
+    setToolEventsOverride(null);
+  }
 
   const drillBar = (
     <NarrowDrillBar
@@ -129,9 +152,9 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
         ? (run.execution['stopEvidence'] as Record<string, unknown>)
         : null;
   const warnings = blindHidden ? [] : collectRunWarnings(run);
-  const toolLines = !blindHidden && Array.isArray(run.result?.['toolEvents'])
-    ? (run.result!['toolEvents'] as readonly unknown[]).map(formatToolEventLine).filter((x): x is string => x !== null)
-    : [];
+  const toolSummary = deriveToolEventsSummary(run, blindHidden);
+  const usageDisplay = deriveAgyUsageSummaryDisplay(run, blindHidden);
+  const toolEventsExpanded = toolEventsOverride ?? !toolSummary.defaultCollapsed;
   const evidenceLines = !blindHidden && Array.isArray(run.result?.['evidence'])
     ? (run.result!['evidence'] as readonly unknown[]).map(formatEvidenceLine).filter((x): x is string => x !== null)
     : [];
@@ -307,6 +330,33 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                 </dl>
               </section>
 
+              {usageDisplay ? (
+                <section
+                  className="ov-section ov-usage-bar"
+                  data-section="usage-summary"
+                  data-usage-source={usageDisplay.source}
+                  data-usage-partial={usageDisplay.isPartial ? 'true' : undefined}
+                >
+                  <div className="ov-usage-row">
+                    <span
+                      className={`ov-badge ${usageDisplay.isPartial ? 'ov-tone-amber' : 'ov-tone-info'}`}
+                      data-usage-partial={usageDisplay.isPartial ? 'true' : undefined}
+                    >
+                      {usageDisplay.badgeLabel}
+                    </span>
+                    {usageDisplay.metrics.map((metric) => (
+                      <span
+                        key={metric.key}
+                        className="ov-chip"
+                        data-usage-metric={metric.key}
+                      >
+                        {metric.label} {metric.valueText}
+                      </span>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
+
               {stopEvidence ? (
                 <section className="ov-section" data-section="stop-evidence">
                   <h4>停稳证据（stopEvidence）</h4>
@@ -337,12 +387,71 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                 </section>
               ) : null}
 
-              {toolLines.length > 0 ? (
+              {toolSummary.totalCount > 0 ? (
                 <section className="ov-section" data-section="tool-events">
-                  <h4>工具调用记录（{toolLines.length}）</h4>
-                  <ul className="ov-detail-list">
-                    {toolLines.map((line, idx) => <li key={`te-${idx}`} className="ov-mono">{line}</li>)}
-                  </ul>
+                  <div className="ov-section-head">
+                    <h4>工具调用轨迹（{toolSummary.totalCount}）</h4>
+                    <button
+                      type="button"
+                      className="ov-btn ov-btn-ghost"
+                      data-action="toggle-tool-events"
+                      aria-expanded={toolEventsExpanded}
+                      onClick={() => setToolEventsOverride(!toolEventsExpanded)}
+                    >
+                      {toolEventsExpanded
+                        ? '收起工具轨迹'
+                        : `展开全部 ${toolSummary.totalCount} 条轨迹`}
+                    </button>
+                  </div>
+                  <div className="ov-chips" data-tool-summary="true">
+                    {toolSummary.completedCount > 0 ? (
+                      <span className="ov-badge ov-tone-green">完成 {toolSummary.completedCount}</span>
+                    ) : null}
+                    {toolSummary.runningCount > 0 ? (
+                      <span className="ov-badge ov-tone-info">进行中 {toolSummary.runningCount}</span>
+                    ) : null}
+                    {toolSummary.failedCount > 0 ? (
+                      <span className="ov-badge ov-tone-red">失败 {toolSummary.failedCount}</span>
+                    ) : null}
+                    {toolSummary.groups.map((grp) => (
+                      <span
+                        key={grp.category}
+                        className="ov-chip"
+                        data-tool-category-chip={grp.category}
+                      >
+                        {grp.label} {grp.count}
+                      </span>
+                    ))}
+                  </div>
+                  {toolEventsExpanded ? (
+                    <div className="ov-tool-groups" data-tool-events-expanded="true">
+                      {toolSummary.groups.map((grp) => (
+                        <div
+                          key={grp.category}
+                          className="ov-tool-group"
+                          data-tool-category={grp.category}
+                        >
+                          <div className="ov-tool-group-title">
+                            <span>{grp.label}</span>
+                            <span className="ov-subtle ov-mono">({grp.count})</span>
+                          </div>
+                          <ul className="ov-detail-list ov-tool-list">
+                            {grp.events.map((ev) => (
+                              <li key={`te-${ev.index}`} className="ov-tool-item">
+                                <span className="ov-mono">
+                                  {ev.title}
+                                  {ev.status ? ` [${ev.status}]` : ''}
+                                </span>
+                                <span className={`ov-badge ${toolStatusBadgeTone(ev.statusBucket)}`}>
+                                  {toolStatusBucketLabel(ev.statusBucket)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
                 </section>
               ) : null}
 

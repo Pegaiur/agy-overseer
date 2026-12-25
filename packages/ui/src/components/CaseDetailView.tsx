@@ -28,6 +28,7 @@ import {
 } from '../host-context.ts';
 import { compareCaseAuthority, type BoardCaseTab, type BoardViewSnapshot } from '../state-store.ts';
 import { CaseSeatCards } from './CaseSeatCards.tsx';
+import { CaseTemplateVisuals } from './CaseTemplateVisuals.tsx';
 import { CaseTimeline } from './CaseTimeline.tsx';
 import { LiveTime, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
@@ -379,6 +380,8 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
                 <dd><LiveTime iso={compact.closedAt ?? compact.updatedAt} /></dd>
               </dl>
             </section>
+
+            <CaseTemplateVisuals compact={compact} full={full} blindSets={blindSets} />
 
             {full?.brief ? (
               <section className="ov-section">

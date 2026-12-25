@@ -85,10 +85,10 @@
 - [x] 通过单盲审、全量测试与 `ui:preview` 验证后原子提交
 
 ### Wave 4 · 模板可观测性打磨、全量验包与 Tier 2 收尾（P2 & Closure）
-- [ ] 补齐模板微图（`review_loop` 阶段轨、`salon` 席位矩阵、`blockingBlind` 齐卷三态进度条）、`toolEvents` 归类折叠轨迹与 `agy-acp` `result.usageSummary` 单行只读摘要（保留 `acp_wire_partial`）
-- [ ] 全量发布门禁验证：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run test:all`、`pnpm run build`、`pnpm run release`（核验 11 文件白名单、`dist/board.html <= 900 KiB`、ZIP `<= 600 KiB`、零路径泄漏、双入口 AST 零 `node_modules`）
-- [ ] 停止 Wave 0 原型预览服务并废弃 `dev-temp/ui-prototypes/ui-react-overhaul.html`；将最终架构决策与活跃待偿债务回写 `docs/specs/runtime-packaging.md`、`docs/specs/case-protocol.md`、`AGENTS.md`、`README.md`、`README.zh-CN.md`
-- [ ] 经独立收尾提交 `git rm docs/plan-ui-react.md docs/plan-ui-react-notes.md`（commit body 简记 3–5 行交付结论、关键偏离与迁出项）
+- [x] 补齐模板微图（`review_loop` 阶段轨、`salon` 席位矩阵、`blockingBlind` 齐卷三态进度条）、`toolEvents` 归类折叠轨迹与 `agy-acp` `result.usageSummary` 单行只读摘要（保留 `acp_wire_partial`）
+- [x] 全量发布门禁验证：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run test:all`、`pnpm run build`、`pnpm run release`（核验 11 文件白名单、`dist/board.html <= 900 KiB`、ZIP `<= 600 KiB`、零路径泄漏、双入口 AST 零 `node_modules`）
+- [x] 停止 Wave 0 原型预览服务并废弃 `dev-temp/ui-prototypes/ui-react-overhaul.html`；将最终架构决策与活跃待偿债务回写 `docs/specs/runtime-packaging.md`、`docs/specs/case-protocol.md`、`AGENTS.md`、`README.md`、`README.zh-CN.md`
+- [x] 经独立收尾提交 `git rm docs/plan-ui-react.md docs/plan-ui-react-notes.md`（commit body 简记 3–5 行交付结论、关键偏离与迁出项）
 
 ---
 

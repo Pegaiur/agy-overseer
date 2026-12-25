@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { evaluateStaticStringExpression } from '../../scripts/build-guards.ts';
 
 export interface SourceViolation {
   readonly file: string;
@@ -242,30 +243,6 @@ export function inspectTsFileAst(
     hasSetInterval,
     hasMountRootLookup,
   };
-}
-
-function evaluateStaticStringExpression(expr: ts.Expression): string | null {
-  if (ts.isParenthesizedExpression(expr)) {
-    return evaluateStaticStringExpression(expr.expression);
-  }
-  if (ts.isStringLiteralLike(expr)) {
-    return expr.text;
-  }
-  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evaluateStaticStringExpression(expr.left);
-    const right = evaluateStaticStringExpression(expr.right);
-    return left !== null && right !== null ? left + right : null;
-  }
-  if (ts.isTemplateExpression(expr)) {
-    let out = expr.head.text;
-    for (const span of expr.templateSpans) {
-      const part = evaluateStaticStringExpression(span.expression);
-      if (part === null) return null;
-      out += part + span.literal.text;
-    }
-    return out;
-  }
-  return null;
 }
 
 function extractStaticPropertyName(name: ts.PropertyName): string | null {
