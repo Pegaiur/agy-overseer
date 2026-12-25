@@ -65,7 +65,7 @@
   - 通过单盲审、`typecheck`、`version:check`、`test:portable`、`test:all`、`build`、`ui:preview`（`dist/board.html <= 900 KiB`）后原子提交
 
 ### Wave 2 · 后端最小只读扩展 + 缺陷修复 + 双形态 React 看板 MVP（P0）
-- [ ] **Batch 2A（后端最小只读补齐 + 协议 Diff 解析下沉 + 缺陷修复）**：
+- [x] **Batch 2A（后端最小只读补齐 + 协议 Diff 解析下沉 + 缺陷修复）**：
   - `packages/protocol/src/ui.ts`、`packages/store/src/board-queries.ts`、`packages/sidecar/src/board-service.ts` 向后兼容补齐 `overseer_board_list` 全局计数（`activeRunCount`、`activeCaseCount`、`waitingCaseCount`、`unresolvedUnknownCount` 严格 `status='unknown' AND released_at IS NULL`）与独立于 `scope` 的 `hasConversationContext`
   - 修复 `packages/sidecar/src/workers.ts` 省略空 `workerWarnings` 导致前端旧告警残留的 bug
   - 将纯字符串 Git Diff 路径解析子集下沉至 `@ovsr/protocol/ui`（零 `Buffer` / 零 `node:*`），驱动侧复用

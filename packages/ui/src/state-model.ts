@@ -68,6 +68,11 @@ export interface BoardState {
   cases: BoardCompactCaseProjection[];
   nextCursor: string | null;
   casesNextCursor: string | null;
+  activeRunCount: number | null;
+  activeCaseCount: number | null;
+  waitingCaseCount: number | null;
+  unresolvedUnknownCount: number | null;
+  hasConversationContext: boolean | null;
   hasLoadedRunTail: boolean;
   hasLoadedCaseTail: boolean;
   workspaces: BoardWorkspaceProjection[];
@@ -124,6 +129,11 @@ export function createInitialBoardState(): BoardState {
     cases: [],
     nextCursor: null,
     casesNextCursor: null,
+    activeRunCount: null,
+    activeCaseCount: null,
+    waitingCaseCount: null,
+    unresolvedUnknownCount: null,
+    hasConversationContext: null,
     hasLoadedRunTail: false,
     hasLoadedCaseTail: false,
     workspaces: [],

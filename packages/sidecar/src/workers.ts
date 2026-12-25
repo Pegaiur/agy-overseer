@@ -60,7 +60,7 @@ export interface WorkersCatalogProjection {
   readonly driverPriority: readonly CanonicalDriverId[];
   readonly probeTimeoutMs?: number;
   readonly workers: readonly WorkerCatalogEntry[];
-  readonly workerWarnings?: readonly string[];
+  readonly workerWarnings: readonly string[];
 }
 
 const TOP_LEVEL_FALLBACK_PREFIXES = [
@@ -281,7 +281,7 @@ export class WorkersConfigLoader {
       driverPriority: loaded.config.driverPriority,
       ...(loaded.config.probeTimeoutMs !== null ? { probeTimeoutMs: loaded.config.probeTimeoutMs } : {}),
       workers,
-      ...(loaded.workerWarnings.length > 0 ? { workerWarnings: loaded.workerWarnings } : {}),
+      workerWarnings: loaded.workerWarnings,
     };
   }
 }

@@ -299,6 +299,35 @@ function dedupeCasesWithAuthority(
 
 export type SnapshotMergeMode = 'bootstrap' | 'refresh' | 'more_runs' | 'more_cases';
 
+function readOptionalCount(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : null;
+}
+
+function applyBoardSummaryFields(
+  state: BoardState,
+  payload: BoardListPayload,
+  mode: SnapshotMergeMode,
+): void {
+  const isFullReplace = mode === 'bootstrap' || mode === 'refresh';
+  if (isFullReplace || payload.activeRunCount !== undefined) {
+    state.activeRunCount = readOptionalCount(payload.activeRunCount);
+  }
+  if (isFullReplace || payload.activeCaseCount !== undefined) {
+    state.activeCaseCount = readOptionalCount(payload.activeCaseCount);
+  }
+  if (isFullReplace || payload.waitingCaseCount !== undefined) {
+    state.waitingCaseCount = readOptionalCount(payload.waitingCaseCount);
+  }
+  if (isFullReplace || payload.unresolvedUnknownCount !== undefined) {
+    state.unresolvedUnknownCount = readOptionalCount(payload.unresolvedUnknownCount);
+  }
+  if (typeof payload.hasConversationContext === 'boolean') {
+    state.hasConversationContext = payload.hasConversationContext;
+  } else if (isFullReplace) {
+    state.hasConversationContext = null;
+  }
+}
+
 /**
  * 合并服务端快照：
  * - 完整列表到达后直接忽略迟到 bootstrap；
@@ -347,6 +376,11 @@ export function mergeBoardSnapshot(
     state.cases = [];
     state.nextCursor = null;
     state.casesNextCursor = null;
+    state.activeRunCount = null;
+    state.activeCaseCount = null;
+    state.waitingCaseCount = null;
+    state.unresolvedUnknownCount = null;
+    state.hasConversationContext = null;
     state.hasLoadedRunTail = false;
     state.hasLoadedCaseTail = false;
     state.runDetails.clear();
@@ -363,20 +397,27 @@ export function mergeBoardSnapshot(
   if (typeof payload.conversationId === 'string' && payload.conversationId.length > 0) {
     state.conversationId = payload.conversationId;
   }
-  if (typeof payload.asOf === 'string') {
-    state.asOf = payload.asOf;
-  }
-  if (Array.isArray(payload.workspaces)) {
-    state.workspaces = [...payload.workspaces];
-  }
-  if (Array.isArray(payload.workers)) {
-    state.workers = [...payload.workers];
-  }
-  if (Array.isArray(payload.workerWarnings)) {
-    state.workerWarnings = payload.workerWarnings.filter((w): w is string => typeof w === 'string');
-  }
-  if (typeof payload.workersStatus === 'string') {
-    state.workersStatus = payload.workersStatus;
+  // 分页尾页请求（more_runs / more_cases）仅用于追加对应泳道尾页与游标，严禁覆盖更新轮询已写入的全局 KPI、告警、目录与 asOf
+  const isPaginationTail = mode === 'more_runs' || mode === 'more_cases';
+  if (!isPaginationTail) {
+    if (typeof payload.asOf === 'string') {
+      state.asOf = payload.asOf;
+    }
+    if (Array.isArray(payload.workspaces)) {
+      state.workspaces = [...payload.workspaces];
+    }
+    if (Array.isArray(payload.workers)) {
+      state.workers = [...payload.workers];
+    }
+    if (Array.isArray(payload.workerWarnings)) {
+      state.workerWarnings = payload.workerWarnings.filter((w): w is string => typeof w === 'string');
+    } else if (payload.workersStatus === 'ok') {
+      state.workerWarnings = [];
+    }
+    if (typeof payload.workersStatus === 'string') {
+      state.workersStatus = payload.workersStatus;
+    }
+    applyBoardSummaryFields(state, payload, mode);
   }
 
   const incomingRuns = Array.isArray(payload.runs) ? payload.runs : [];

@@ -438,3 +438,205 @@ test('@ovsr/ui 导出 BoardViewSnapshot 类型保持零运行期副作用（精�
     'toFileUri',
   ]);
 });
+
+test('BoardViewSnapshot 承接全局计数、hasConversationContext 与 workerWarnings 清除/旧后端 null 回退', () => {
+  const state = createInitialBoardState();
+  const sInit = getBoardViewSnapshot(state);
+  assert.equal(sInit.activeRunCount, null);
+  assert.equal(sInit.activeCaseCount, null);
+  assert.equal(sInit.waitingCaseCount, null);
+  assert.equal(sInit.unresolvedUnknownCount, null);
+  assert.equal(sInit.hasConversationContext, null);
+
+  mergeBoardSnapshot(
+    state,
+    {
+      instanceId: 'sc-1',
+      runs: [],
+      cases: [],
+      activeRunCount: 2,
+      activeCaseCount: 1,
+      waitingCaseCount: 3,
+      unresolvedUnknownCount: 4,
+      hasConversationContext: false,
+      workersStatus: 'fallback',
+      workerWarnings: ['corrupt'],
+    },
+    'refresh',
+  );
+  const s1 = getBoardViewSnapshot(state);
+  assert.equal(s1.activeRunCount, 2);
+  assert.equal(s1.activeCaseCount, 1);
+  assert.equal(s1.waitingCaseCount, 3);
+  assert.equal(s1.unresolvedUnknownCount, 4);
+  assert.equal(s1.hasConversationContext, false);
+  assert.deepEqual(s1.workerWarnings, ['corrupt']);
+
+  // 分页尾页省略计数时保留当前首屏计数，不误覆盖为 null
+  mergeBoardSnapshot(state, { runs: [], nextCursor: null }, 'more_runs');
+  const sMore = getBoardViewSnapshot(state);
+  assert.equal(sMore.unresolvedUnknownCount, 4);
+  assert.equal(sMore.hasConversationContext, false);
+
+  // 新后端显式返回 0 与 [] 清空旧告警
+  mergeBoardSnapshot(
+    state,
+    {
+      runs: [],
+      cases: [],
+      activeRunCount: 0,
+      activeCaseCount: 0,
+      waitingCaseCount: 0,
+      unresolvedUnknownCount: 0,
+      hasConversationContext: true,
+      workersStatus: 'ok',
+      workerWarnings: [],
+    },
+    'refresh',
+  );
+  const sZero = getBoardViewSnapshot(state);
+  assert.equal(sZero.activeRunCount, 0);
+  assert.equal(sZero.unresolvedUnknownCount, 0);
+  assert.equal(sZero.hasConversationContext, true);
+  assert.deepEqual(sZero.workerWarnings, []);
+
+  // 旧后端省略 workerWarnings 且 workersStatus === 'ok' 时仍清空告警，省略计数/hasConversationContext 回退 null
+  mergeBoardSnapshot(
+    state,
+    { runs: [], cases: [], workersStatus: 'degraded', workerWarnings: ['stale_warn'] },
+    'refresh',
+  );
+  assert.deepEqual(getBoardViewSnapshot(state).workerWarnings, ['stale_warn']);
+
+  mergeBoardSnapshot(state, { runs: [], cases: [], workersStatus: 'ok' }, 'refresh');
+  const sOldBackend = getBoardViewSnapshot(state);
+  assert.deepEqual(sOldBackend.workerWarnings, []);
+  assert.equal(sOldBackend.activeRunCount, null);
+  assert.equal(sOldBackend.activeCaseCount, null);
+  assert.equal(sOldBackend.waitingCaseCount, null);
+  assert.equal(sOldBackend.unresolvedUnknownCount, null);
+  assert.equal(sOldBackend.hasConversationContext, null);
+});
+
+test('迟到的分页尾页响应在保留新尾页追加的同时，绝不覆盖更新轮询的 KPI、告警与 asOf', async () => {
+  const state = createInitialBoardState();
+  state.hasServerTools = true;
+  state.filters = { ...state.filters, status: 'completed' };
+
+  const slowPage2Slot: { resolve: ((value: McpToolResultLike) => void) | null } = { resolve: null };
+  let refreshCount = 0;
+
+  const app: McpAppLike = {
+    async callServerTool({ name, arguments: args }) {
+      assert.equal(name, 'overseer_board_list');
+      if (typeof args?.['cursor'] === 'string') {
+        return await new Promise<McpToolResultLike>((resolve) => {
+          slowPage2Slot.resolve = resolve;
+        });
+      }
+      refreshCount += 1;
+      if (refreshCount === 1) {
+        return {
+          structuredContent: {
+            ok: true,
+            data: {
+              instanceId: 'inst-race',
+              conversationId: 'conv-race',
+              asOf: '2026-12-25T10:00:00.000Z',
+              runs: [makeRun({ runId: 'run-page-1' })],
+              cases: [],
+              nextCursor: 'cursor-page-2',
+              casesNextCursor: null,
+              activeRunCount: 0,
+              activeCaseCount: 0,
+              waitingCaseCount: 0,
+              unresolvedUnknownCount: 0,
+              hasConversationContext: true,
+              workersStatus: 'degraded',
+              workerWarnings: ['broken'],
+            },
+          },
+        };
+      }
+      return {
+        structuredContent: {
+          ok: true,
+          data: {
+            instanceId: 'inst-race',
+            conversationId: 'conv-race',
+            asOf: '2026-12-25T10:00:05.000Z',
+            runs: [makeRun({ runId: 'run-page-1' })],
+            cases: [],
+            nextCursor: 'cursor-page-2',
+            casesNextCursor: null,
+            activeRunCount: 1,
+            activeCaseCount: 1,
+            waitingCaseCount: 1,
+            unresolvedUnknownCount: 1,
+            hasConversationContext: true,
+            workersStatus: 'ok',
+            workerWarnings: [],
+          },
+        },
+      };
+    },
+  };
+
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: () => {},
+    isDisposed: () => false,
+  });
+
+  // 1. 首屏到达（带告警、0 waiting / 0 unknown）
+  await controller.refreshList();
+  assert.equal(controller.getSnapshot().waitingCaseCount, 0);
+  assert.deepEqual(controller.getSnapshot().workerWarnings, ['broken']);
+
+  // 2. 发起慢速分页尾页请求
+  const morePromise = controller.loadMoreRuns();
+  assert.ok(slowPage2Slot.resolve);
+
+  // 3. 更新轮询先一步返回（waiting=1, unresolvedUnknown=1, warnings=[]）
+  await controller.refreshList({ silent: true });
+  assert.equal(controller.getSnapshot().waitingCaseCount, 1);
+  assert.equal(controller.getSnapshot().unresolvedUnknownCount, 1);
+  assert.deepEqual(controller.getSnapshot().workerWarnings, []);
+
+  // 4. 迟到的旧分页尾页到达（携带旧的 waiting=0 / unknown=0 / ['broken'] 与旧 asOf）
+  slowPage2Slot.resolve!({
+    structuredContent: {
+      ok: true,
+      data: {
+        instanceId: 'inst-race',
+        conversationId: 'conv-race',
+        asOf: '2026-12-25T10:00:01.000Z',
+        runs: [makeRun({ runId: 'run-page-2' })],
+        cases: [],
+        nextCursor: null,
+        casesNextCursor: null,
+        activeRunCount: 0,
+        activeCaseCount: 0,
+        waitingCaseCount: 0,
+        unresolvedUnknownCount: 0,
+        hasConversationContext: false,
+        workersStatus: 'degraded',
+        workerWarnings: ['broken'],
+      },
+    },
+  });
+  await morePromise;
+
+  const snap = controller.getSnapshot();
+  assert.deepEqual(
+    snap.runs.map((r) => r.runId),
+    ['run-page-1', 'run-page-2'],
+  );
+  assert.equal(snap.waitingCaseCount, 1);
+  assert.equal(snap.unresolvedUnknownCount, 1);
+  assert.equal(snap.activeRunCount, 1);
+  assert.equal(snap.hasConversationContext, true);
+  assert.deepEqual(snap.workerWarnings, []);
+  assert.equal(snap.asOf, '2026-12-25T10:00:05.000Z');
+});

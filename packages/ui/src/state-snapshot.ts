@@ -49,6 +49,11 @@ export interface BoardViewSnapshot {
   readonly cases: readonly BoardCompactCaseProjection[];
   readonly nextCursor: string | null;
   readonly casesNextCursor: string | null;
+  readonly activeRunCount: number | null;
+  readonly activeCaseCount: number | null;
+  readonly waitingCaseCount: number | null;
+  readonly unresolvedUnknownCount: number | null;
+  readonly hasConversationContext: boolean | null;
   readonly hasLoadedRunTail: boolean;
   readonly hasLoadedCaseTail: boolean;
   readonly workspaces: readonly BoardWorkspaceProjection[];
@@ -261,6 +266,11 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     cases,
     nextCursor: state.nextCursor,
     casesNextCursor: state.casesNextCursor,
+    activeRunCount: state.activeRunCount,
+    activeCaseCount: state.activeCaseCount,
+    waitingCaseCount: state.waitingCaseCount,
+    unresolvedUnknownCount: state.unresolvedUnknownCount,
+    hasConversationContext: state.hasConversationContext,
     hasLoadedRunTail: state.hasLoadedRunTail,
     hasLoadedCaseTail: state.hasLoadedCaseTail,
     workspaces: freezeCloneValue(state.workspaces),

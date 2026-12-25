@@ -3,8 +3,13 @@
 import {
   ContractError,
   ERROR_CODES,
+  extractDiffSectionPaths,
+  resolveUnifiedDiffSectionPaths,
+  type DiffSectionPathPair,
   type WorktreeScopeGap,
 } from '@ovsr/protocol';
+
+export { extractDiffSectionPaths, type DiffSectionPathPair };
 
 export const DEFAULT_MAX_DIFF_BYTES = 4 * 1024 * 1024;
 
@@ -304,147 +309,6 @@ export function classifyWorktreeChanges(input: {
   };
 }
 
-function unquoteGitPath(raw: string): string {
-  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
-  const inner = raw.slice(1, -1);
-  const bytes: number[] = [];
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!;
-    if (ch !== '\\') {
-      // 按 Unicode 码点推进，避免引号路径中 4 字节字符（如 emoji）代理对被切裂
-      const cp = inner.codePointAt(i)!;
-      const str = String.fromCodePoint(cp);
-      const encoded = Buffer.from(str, 'utf8');
-      for (const b of encoded) bytes.push(b);
-      if (cp > 0xffff) {
-        i += 1;
-      }
-      continue;
-    }
-    const next = inner[i + 1];
-    if (next === undefined) break;
-    if (next >= '0' && next <= '7') {
-      const oct = inner.slice(i + 1, i + 4);
-      bytes.push(Number.parseInt(oct, 8));
-      i += 3;
-    } else if (next === 't') {
-      bytes.push(0x09);
-      i += 1;
-    } else if (next === 'n') {
-      bytes.push(0x0a);
-      i += 1;
-    } else if (next === 'r') {
-      bytes.push(0x0d);
-      i += 1;
-    } else {
-      bytes.push(next.charCodeAt(0));
-      i += 1;
-    }
-  }
-  return Buffer.from(bytes).toString('utf8');
-}
-
-function stripDiffPrefix(p: string, expectedSide: 'a' | 'b'): string {
-  const unquoted = unquoteGitPath(p);
-  if (unquoted.startsWith(`${expectedSide}/`)) {
-    return unquoted.slice(2);
-  }
-  // 兼容外部传入的 mnemonicPrefix（i/w/c/o）
-  if (/^[aiwco]\//.test(unquoted)) {
-    return unquoted.slice(2);
-  }
-  return unquoted;
-}
-
-function findQuotedEnd(text: string, startQuoteIdx: number): number {
-  let idx = startQuoteIdx + 1;
-  while (idx < text.length) {
-    if (text[idx] === '\\') {
-      idx += 2;
-      continue;
-    }
-    if (text[idx] === '"') return idx;
-    idx += 1;
-  }
-  return -1;
-}
-
-function stripTrailingCr(text: string): string {
-  return text.endsWith('\r') ? text.slice(0, -1) : text;
-}
-
-function parseDiffGitHeaderPaths(headerLine: string): { readonly oldPath: string; readonly newPath: string } | null {
-  // 仅剥离 CR，严禁 trimEnd 截断合法带尾随空格的 Git 文件路径（如 "pkg/file "）
-  const rest = stripTrailingCr(headerLine.slice('diff --git '.length));
-  if (rest.length === 0) return null;
-
-  // 1. 旧路径带引号（新路径可带或不带引号）
-  if (rest.startsWith('"')) {
-    const endA = findQuotedEnd(rest, 0);
-    if (endA === -1 || rest[endA + 1] !== ' ') return null;
-    const rawA = rest.slice(0, endA + 1);
-    const rawB = rest.slice(endA + 2);
-    if (!rawA || !rawB) return null;
-    return {
-      oldPath: stripDiffPrefix(rawA, 'a'),
-      newPath: stripDiffPrefix(rawB, 'b'),
-    };
-  }
-
-  // 2. 旧路径不带引号、新路径带引号
-  if (rest.endsWith('"')) {
-    const quoteB = rest.indexOf(' "');
-    if (quoteB !== -1) {
-      const rawA = rest.slice(0, quoteB);
-      const rawB = rest.slice(quoteB + 1);
-      if (rawA && rawB) {
-        return {
-          oldPath: stripDiffPrefix(rawA, 'a'),
-          newPath: stripDiffPrefix(rawB, 'b'),
-        };
-      }
-    }
-  }
-
-  // 3. 两侧均不带引号：优先识别对称相同路径（兼容路径本身含 " b/"，如 pkg/a b/f.ts）
-  const mid = Math.floor(rest.length / 2);
-  if (rest.length % 2 === 1 && rest[mid] === ' ') {
-    const left = rest.slice(0, mid);
-    const right = rest.slice(mid + 1);
-    const normLeft = stripDiffPrefix(left, 'a');
-    const normRight = stripDiffPrefix(right, 'b');
-    if (normLeft.length > 0 && normLeft === normRight) {
-      return {
-        oldPath: normLeft,
-        newPath: normRight,
-      };
-    }
-  }
-
-  // 4. 两侧路径不同的非引号情况：寻找标准 " b/" 边界
-  const marker = ' b/';
-  const splitIdx = rest.lastIndexOf(marker);
-  if (splitIdx !== -1) {
-    const rawA = rest.slice(0, splitIdx);
-    const rawB = rest.slice(splitIdx + 1);
-    if (rawA.length > 0 && rawB.length > 0) {
-      return {
-        oldPath: stripDiffPrefix(rawA, 'a'),
-        newPath: stripDiffPrefix(rawB, 'b'),
-      };
-    }
-  }
-
-  return null;
-}
-
-function parseUnifiedMinusPlusPath(line: string, expectedSide: 'a' | 'b'): string | null {
-  // 仅剥离 CR 与可选制表符时间戳，保留文件名合法尾随空格
-  const raw = stripTrailingCr(line.slice(4)).replace(/\t.*$/, '');
-  if (raw === '/dev/null' || raw.length === 0) return null;
-  return stripDiffPrefix(raw, expectedSide);
-}
-
 /**
  * 对 unified diff 按文件段执行二次过滤：
  * - 核查新旧两侧路径是否均落在 scope 内；
@@ -482,61 +346,27 @@ export function filterUnifiedDiffByScope(
   const scopeGaps: WorktreeScopeGap[] = [];
 
   for (const section of sections) {
-    const firstNewline = section.indexOf('\n');
-    const header = firstNewline === -1 ? section : section.slice(0, firstNewline);
+    const sectionLines = section.split('\n');
+    const header = sectionLines[0] ?? '';
     if (!header.startsWith('diff --git ')) {
       continue;
     }
 
-    let parsed = parseDiffGitHeaderPaths(header);
-    let renameFrom: string | null = null;
-    let renameTo: string | null = null;
-    let copyFrom: string | null = null;
-    let copyTo: string | null = null;
-    let minusPath: string | null = null;
-    let plusPath: string | null = null;
-
-    for (const rawLine of section.split('\n').slice(1, 16)) {
-      const line = stripTrailingCr(rawLine);
-      if (line.startsWith('rename from ')) renameFrom = unquoteGitPath(line.slice(12));
-      else if (line.startsWith('rename to ')) renameTo = unquoteGitPath(line.slice(10));
-      else if (line.startsWith('copy from ')) copyFrom = unquoteGitPath(line.slice(10));
-      else if (line.startsWith('copy to ')) copyTo = unquoteGitPath(line.slice(8));
-      else if (line.startsWith('--- ')) minusPath = parseUnifiedMinusPlusPath(line, 'a');
-      else if (line.startsWith('+++ ')) plusPath = parseUnifiedMinusPlusPath(line, 'b');
-      else if (line.startsWith('@@ ')) break;
-    }
-
-    if (renameFrom && renameTo) {
-      parsed = { oldPath: renameFrom, newPath: renameTo };
-    } else if (copyFrom && copyTo) {
-      parsed = { oldPath: copyFrom, newPath: copyTo };
-    } else if (minusPath || plusPath) {
-      // 非重命名/复制段以明确的 --- / +++ 头交叉消歧，避免路径含 " b/" 时被误拆
-      const sameNonRename =
-        (minusPath !== null && plusPath !== null && minusPath === plusPath) ||
-        (minusPath === null && plusPath !== null) ||
-        (minusPath !== null && plusPath === null);
-      if (sameNonRename || !parsed) {
-        const fallbackPath = plusPath ?? minusPath!;
-        parsed = { oldPath: minusPath ?? fallbackPath, newPath: plusPath ?? fallbackPath };
-      }
-    }
+    const parsed = resolveUnifiedDiffSectionPaths(header, sectionLines.slice(1, 17));
     if (!parsed) continue;
 
     const oldIn = isPathInScope(parsed.oldPath, checkoutScopes, platform);
     const newIn = isPathInScope(parsed.newPath, checkoutScopes, platform);
 
     if (parsed.oldPath !== parsed.newPath && oldIn !== newIn) {
-      const isCopy = Boolean(copyFrom && copyTo);
       scopeGaps.push({
-        kind: isCopy ? 'copy' : 'rename',
+        kind: parsed.isCopy ? 'copy' : 'rename',
         oldPath: parsed.oldPath,
         newPath: parsed.newPath,
         oldInScope: oldIn,
         newInScope: newIn,
         direction: oldIn ? 'in_to_out' : 'out_to_in',
-        reason: isCopy
+        reason: parsed.isCopy
           ? oldIn
             ? 'copy_left_scope'
             : 'copy_entered_scope'
@@ -556,70 +386,6 @@ export function filterUnifiedDiffByScope(
     diffText: kept.join('\n'),
     scopeGaps,
   };
-}
-
-export interface DiffSectionPathPair {
-  readonly oldPath: string;
-  readonly newPath: string;
-}
-
-/** 提取 unified diff 中全部文件段的路径对（供 changes 归档一致性校验与二次范围过滤复用）。 */
-export function extractDiffSectionPaths(rawDiff: string): DiffSectionPathPair[] {
-  if (rawDiff.trim().length === 0) return [];
-  const sections: string[] = [];
-  let current: string[] = [];
-  for (const line of rawDiff.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      if (current.length > 0) sections.push(current.join('\n'));
-      current = [line];
-    } else if (current.length > 0) {
-      current.push(line);
-    }
-  }
-  if (current.length > 0) sections.push(current.join('\n'));
-
-  const pairs: DiffSectionPathPair[] = [];
-  for (const section of sections) {
-    const firstNl = section.indexOf('\n');
-    const header = firstNl === -1 ? section : section.slice(0, firstNl);
-    let parsed = parseDiffGitHeaderPaths(header);
-    let renameFrom: string | null = null;
-    let renameTo: string | null = null;
-    let copyFrom: string | null = null;
-    let copyTo: string | null = null;
-    let minusPath: string | null = null;
-    let plusPath: string | null = null;
-
-    for (const rawLine of section.split('\n').slice(1, 16)) {
-      const line = stripTrailingCr(rawLine);
-      if (line.startsWith('rename from ')) renameFrom = unquoteGitPath(line.slice(12));
-      else if (line.startsWith('rename to ')) renameTo = unquoteGitPath(line.slice(10));
-      else if (line.startsWith('copy from ')) copyFrom = unquoteGitPath(line.slice(10));
-      else if (line.startsWith('copy to ')) copyTo = unquoteGitPath(line.slice(8));
-      else if (line.startsWith('--- ')) minusPath = parseUnifiedMinusPlusPath(line, 'a');
-      else if (line.startsWith('+++ ')) plusPath = parseUnifiedMinusPlusPath(line, 'b');
-      else if (line.startsWith('@@ ')) break;
-    }
-
-    if (renameFrom && renameTo) {
-      parsed = { oldPath: renameFrom, newPath: renameTo };
-    } else if (copyFrom && copyTo) {
-      parsed = { oldPath: copyFrom, newPath: copyTo };
-    } else if (minusPath || plusPath) {
-      const sameNonRename =
-        (minusPath !== null && plusPath !== null && minusPath === plusPath) ||
-        (minusPath === null && plusPath !== null) ||
-        (minusPath !== null && plusPath === null);
-      if (sameNonRename || !parsed) {
-        const fallbackPath = plusPath ?? minusPath!;
-        parsed = { oldPath: minusPath ?? fallbackPath, newPath: plusPath ?? fallbackPath };
-      }
-    }
-    if (parsed) {
-      pairs.push(parsed);
-    }
-  }
-  return pairs;
 }
 
 /** UTF-8 字节安全截断（绝不切裂多字节字符或代理对）。 */

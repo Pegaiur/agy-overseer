@@ -190,6 +190,7 @@ export class SidecarService {
       case 'open_board':
         return await handleOpenBoard({
           input,
+          actor: req.actor,
           sessionRoot: req.sessionRoot,
           instanceId: this.#engine.instanceId,
           store: this.#store,

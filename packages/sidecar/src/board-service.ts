@@ -142,6 +142,7 @@ function loadBoardWorkspacesWithFocus(
 /** 处理 open_board：严格 {} 输入，并行加载工作区与公开 Worker 目录，固定 listBoard({ scope: 'all', limit: 3 })，不返回 casesNextCursor。 */
 export async function handleOpenBoard(params: {
   readonly input: Record<string, unknown>;
+  readonly actor?: Readonly<Record<string, unknown>>;
   readonly sessionRoot?: string;
   readonly instanceId: string;
   readonly store: StorePort;
@@ -149,13 +150,16 @@ export async function handleOpenBoard(params: {
   readonly workersLoader: WorkersConfigLoader;
   readonly runsDir?: string;
 }): Promise<Record<string, unknown>> {
-  const { input, sessionRoot, instanceId, store, drivers, workersLoader, runsDir } = params;
+  const { input, actor, sessionRoot, instanceId, store, drivers, workersLoader, runsDir } = params;
   assertClosedKeys(input, new Set<string>(), 'open_board');
 
   const fullStore = store as Partial<StoreHandle>;
   if (!fullStore.listBoard) {
     throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板查询。');
   }
+
+  const hasConversationContext =
+    typeof actor?.['conversationId'] === 'string' && actor['conversationId'].trim().length > 0;
 
   const [wsBundle, workersCatalog] = await Promise.all([
     Promise.resolve(loadBoardWorkspacesWithFocus(fullStore, sessionRoot)),
@@ -175,6 +179,8 @@ export async function handleOpenBoard(params: {
     activeRunCount: counts.activeRuns,
     activeCaseCount: counts.activeCases,
     waitingCaseCount: counts.waitingCases,
+    unresolvedUnknownCount: board.unresolvedUnknownCount,
+    hasConversationContext,
     runs: board.runs,
     cases: board.cases,
     bootstrapOnly: true,
@@ -228,10 +234,11 @@ export async function handleBoardList(params: {
     asOptionalStrictInt(input['limit'], 'limit', BOARD_MIN_LIMIT, BOARD_MAX_LIMIT) ??
     BOARD_DEFAULT_LIMIT;
 
+  const rawActorConversationId =
+    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
+  const hasConversationContext = rawActorConversationId.length > 0;
   const actorConversationId =
-    rawScope === 'conversation' && typeof actor?.['conversationId'] === 'string'
-      ? actor['conversationId'].trim() || undefined
-      : undefined;
+    rawScope === 'conversation' && hasConversationContext ? rawActorConversationId : undefined;
 
   const [wsBundle, workersCatalog] = await Promise.all([
     Promise.resolve(loadBoardWorkspacesWithFocus(fullStore)),
@@ -258,6 +265,11 @@ export async function handleBoardList(params: {
     cases: board.cases,
     nextCursor: board.nextCursor,
     casesNextCursor: board.casesNextCursor,
+    activeRunCount: board.activeRunCount,
+    activeCaseCount: board.activeCaseCount,
+    waitingCaseCount: board.waitingCaseCount,
+    unresolvedUnknownCount: board.unresolvedUnknownCount,
+    hasConversationContext,
     blockedBy: board.blockedBy,
     workspaces: wsBundle.workspaces,
     ...workersCatalog,
