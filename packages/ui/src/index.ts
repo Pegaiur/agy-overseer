@@ -54,6 +54,24 @@ export {
   type ParseMarkdownAstOptions,
 } from './markdown-ast.ts';
 export {
+  deriveCaseDeliverySummary,
+  deriveRunDiffTabMode,
+  deriveRunReviewBasis,
+  formatDeliveryAttemptReason,
+  formatReviewBasisDisplay,
+  formatUnavailableReviewBasisReason,
+  parseReviewBasis,
+  type CaseDeliveryAttemptInfo,
+  type CaseDeliverySummary,
+  type DeriveCaseDeliverySummaryInput,
+  type ReviewBasisDisplay,
+  type ReviewBasisTone,
+  type RunDiffEmptyReason,
+  type RunDiffTabMode,
+  type RunDiffTabModeInput,
+  type RunNoDiffArtifactReason,
+} from './review-basis.ts';
+export {
   deriveAgyUsageSummaryDisplay,
   deriveToolEventsSummary,
   TOOL_EVENTS_COLLAPSE_THRESHOLD,

@@ -11,6 +11,7 @@ import { OVERSEER_VERSION } from './version.ts';
 
 export { PLUGIN_IDENTITY, OVERSEER_VERSION, isPluginProfile, resolvePluginIdentity };
 export type { PluginIdentity, PluginProfile };
+export type { ReviewBasis, WorktreeScopeGap } from './drivers.ts';
 
 export {
   reconstructSalonRoundVotes,

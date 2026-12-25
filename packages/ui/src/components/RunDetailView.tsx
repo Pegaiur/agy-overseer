@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react';
 import type { BoardRunDetailProjection, BoardRunProjection } from '@ovsr/protocol/ui';
 import { BLIND_MASK_NOTICE, isRunBlindHiddenWithDetail } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
+import { extractManifestDisclosure } from '../diff-manifest.ts';
 import {
   collectRunWarnings,
   formatBytes,
@@ -12,6 +13,7 @@ import {
   resolveRunExecutionSpecs,
 } from '../formatters.ts';
 import { buildRunSummaryContextDraft } from '../host-context.ts';
+import { deriveRunDiffTabMode, deriveRunReviewBasis } from '../review-basis.ts';
 import {
   deriveAgyUsageSummaryDisplay,
   deriveToolEventsSummary,
@@ -20,6 +22,11 @@ import {
 import { artifactBufferKey, type BoardRunTab, type BoardViewSnapshot } from '../state-store.ts';
 import { DiffViewer } from './DiffViewer.tsx';
 import { LiveElapsed, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
+import {
+  ReviewBasisBadgeBar,
+  ReviewBasisSection,
+  RunDiffEmptyPanel,
+} from './ReviewBasisSection.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
 export interface RunDetailViewProps {
@@ -154,6 +161,8 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   const warnings = blindHidden ? [] : collectRunWarnings(run);
   const toolSummary = deriveToolEventsSummary(run, blindHidden);
   const usageDisplay = deriveAgyUsageSummaryDisplay(run, blindHidden);
+  const reviewBasis = deriveRunReviewBasis(run, blindHidden);
+  const manifestDisclosure = blindHidden ? null : extractManifestDisclosure(run);
   const toolEventsExpanded = toolEventsOverride ?? !toolSummary.defaultCollapsed;
   const evidenceLines = !blindHidden && Array.isArray(run.result?.['evidence'])
     ? (run.result!['evidence'] as readonly unknown[]).map(formatEvidenceLine).filter((x): x is string => x !== null)
@@ -165,6 +174,18 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   const diffTotalBytes = diffBuffer?.totalBytes ?? run.diffBytes;
   const reportLoadedBytes = reportBuffer ? reportBuffer.content.length : 0;
   const diffLoadedBytes = diffBuffer ? diffBuffer.content.length : 0;
+  const diffBufferLoaded = Boolean(diffBuffer && !diffBuffer.loading && !diffBuffer.error);
+  const diffTabMode = blindHidden
+    ? null
+    : deriveRunDiffTabMode({
+        run,
+        runDetailLoaded: runDetail !== null,
+        reviewBasis,
+        diffTotalBytes,
+        diffBufferContent: diffBuffer?.content ?? '',
+        diffBufferLoaded,
+        disclosure: manifestDisclosure,
+      });
 
   const handleCopyPath = (label: string, filePath: string): void => {
     void copyPlainText(filePath).then((ok) => {
@@ -329,6 +350,8 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                   <dd className="ov-mono">{specs.observedModel}{specs.observedEffort ? ` (${specs.observedEffort})` : ''}</dd>
                 </dl>
               </section>
+
+              <ReviewBasisSection basis={reviewBasis} />
 
               {usageDisplay ? (
                 <section
@@ -510,7 +533,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
             </section>
           ) : null}
 
-          {snapshot.activeRunTab === 'diff' ? (
+          {snapshot.activeRunTab === 'diff' && diffTabMode ? (
             <section className="ov-section" data-artifact-kind="diff">
               <div className="ov-section-head">
                 <h4>变更 Diff（{formatBytes(diffTotalBytes)}）</h4>
@@ -525,7 +548,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                       </button>
                     </>
                   ) : null}
-                  {run.hasDiff ? (
+                  {diffTabMode.mode === 'diff_viewer' && run.hasDiff ? (
                     <button
                       type="button"
                       className="ov-btn ov-btn-primary"
@@ -538,20 +561,25 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                   ) : null}
                 </div>
               </div>
+              {reviewBasis ? <ReviewBasisBadgeBar basis={reviewBasis} location="diff-top" /> : null}
               {diffBuffer?.error ? <p className="ov-inline-error">{diffBuffer.error}</p> : null}
-              {run.hasDiff || (diffBuffer && diffBuffer.content.length > 0) || Boolean(diffBuffer && !diffBuffer.loading && !diffBuffer.error) ? (
+              {diffTabMode.mode === 'diff_viewer' ? (
                 <DiffViewer
                   run={run}
                   content={diffBuffer?.content ?? ''}
                   hasMore={diffBuffer?.hasMore ?? false}
-                  sliceLoaded={Boolean(diffBuffer && !diffBuffer.loading && !diffBuffer.error)}
+                  sliceLoaded={diffBufferLoaded}
                   loading={diffBuffer?.loading ?? false}
                   totalBytes={diffTotalBytes}
                   loadedBytes={diffLoadedBytes}
                   onLoadMore={() => void controller.loadArtifactSlice(run.runId, 'diff', false)}
                 />
               ) : (
-                <p className="ov-muted">当前运行无变更 Diff 产物。</p>
+                <RunDiffEmptyPanel
+                  mode={diffTabMode}
+                  reviewBasis={reviewBasis}
+                  disclosure={manifestDisclosure}
+                />
               )}
             </section>
           ) : null}

@@ -9,6 +9,7 @@ import type {
   BoardRunProjection,
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
+import { buildReviewBasisPreviewScenario } from './ui-preview-review-basis.ts';
 
 export interface PreviewArtifactBundle { readonly report?: string; readonly diff?: string; }
 
@@ -526,5 +527,6 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       failOnFilterOrRefresh: true,
       workerWarnings: ['hermes-alt 驱动不可用：未检测到 hermes CLI。', '当前场景无会话上下文，切换筛选将模拟服务端失败回滚。'],
     },
+    buildReviewBasisPreviewScenario(nowMs, defaultWorkers),
   ];
 }

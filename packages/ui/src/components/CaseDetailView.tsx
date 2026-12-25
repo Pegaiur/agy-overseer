@@ -26,11 +26,13 @@ import {
   buildCaseActionContextDraft,
   type HostContextBuildResult,
 } from '../host-context.ts';
+import { deriveCaseDeliverySummary } from '../review-basis.ts';
 import { compareCaseAuthority, type BoardCaseTab, type BoardViewSnapshot } from '../state-store.ts';
 import { CaseSeatCards } from './CaseSeatCards.tsx';
 import { CaseTemplateVisuals } from './CaseTemplateVisuals.tsx';
 import { CaseTimeline } from './CaseTimeline.tsx';
 import { LiveTime, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
+import { CaseDeliverySummarySection } from './ReviewBasisSection.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
 export interface CaseDetailViewProps {
@@ -122,6 +124,15 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
     full && !postsIncomplete && !detailStale
       ? extractLatestVisibleAskHuman(full.posts, compact, full.runs)
       : null;
+  const deliverySummary = deriveCaseDeliverySummary({
+    compact,
+    full,
+    blindSets,
+    postsIncomplete,
+    detailStale,
+    runDetails: snapshot.runDetails,
+    runs: snapshot.runs,
+  });
 
   const deliverContextDraft = (built: HostContextBuildResult): void => {
     if (!built.ok) {
@@ -382,6 +393,13 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
             </section>
 
             <CaseTemplateVisuals compact={compact} full={full} blindSets={blindSets} />
+
+            {deliverySummary ? (
+              <CaseDeliverySummarySection
+                summary={deliverySummary}
+                onSelectRun={(runId) => void controller.selectRun(runId, { fromCaseId: compact.caseId })}
+              />
+            ) : null}
 
             {full?.brief ? (
               <section className="ov-section">

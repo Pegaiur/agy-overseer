@@ -579,6 +579,34 @@ html, body {
 .ov-tool-list { list-style: none; padding-left: 0; gap: 4px; }
 .ov-tool-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
+/* ReviewBasis 三态状态条、Diff 精细空态与 Case 交付摘要 */
+.ov-review-basis-strip {
+  padding: 8px 11px; border-radius: 8px; background: var(--ov-surface-alt);
+  border: 1px solid var(--ov-border); border-left-width: 3px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ov-review-basis-strip.ov-tone-border-green { border-left-color: var(--ov-green); }
+.ov-review-basis-strip.ov-tone-border-amber { border-left-color: var(--ov-amber); }
+.ov-review-basis-strip.ov-tone-border-red { border-left-color: var(--ov-red); }
+.ov-review-basis-strip.ov-tone-border-info { border-left-color: var(--ov-info); }
+.ov-review-basis-strip.ov-tone-border-neutral { border-left-color: var(--ov-text-subtle); }
+.ov-review-basis-strip-head { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.ov-review-basis-summary { margin: 0; font-size: 12px; color: var(--ov-text); overflow-wrap: anywhere; }
+.ov-review-basis-note { margin: 0; font-size: 11.5px; color: var(--ov-text-muted); overflow-wrap: anywhere; }
+.ov-review-basis-disclosures, .ov-diff-empty-panel { display: flex; flex-direction: column; gap: 7px; }
+.ov-diff-empty-desc { margin: 3px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.ov-delivery-summary { gap: 10px; }
+.ov-delivery-block {
+  padding: 9px 11px; border-radius: 8px; background: var(--ov-surface-alt);
+  border: 1px solid var(--ov-border); display: flex; flex-direction: column; gap: 6px;
+}
+.ov-delivery-ineffective {
+  border-style: dashed; border-color: var(--ov-amber-border);
+  background: color-mix(in srgb, var(--ov-amber-bg) 42%, var(--ov-surface));
+}
+.ov-delivery-block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.ov-delivery-reason { margin: 0; font-size: 12px; color: var(--ov-amber); font-weight: 600; overflow-wrap: anywhere; }
+
 /* 辅助文本与空态 */
 .ov-mono { font-family: var(--ov-font-mono); font-size: 11.5px; }
 .ov-muted, .ov-empty { margin: 0; font-size: 12px; color: var(--ov-text-muted); }
