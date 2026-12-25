@@ -11,6 +11,9 @@
 ## 待办
 
 <!-- 在此追加尚未立项的新需求或痛点 -->
+- [2026-12-25] `BUSY` 写锁冲突诊断增强：统一单发与多成员工作区写锁冲突投影，补齐冲突 Case 归属与占位性质（活跃写 / 等待归属 / 未释放 `unknown`），并评估是否同步扩展 MCP 错误投影白名单以透传 `conflictingCaseIds`；严守纯竞态内核，不新增队列、抢锁或自动释放（涉及 `packages/store/src/writes-start-run.ts#startCaseTx`、`packages/store/src/writes-case-multi.ts#assertWriteLockAvailable`、`packages/protocol/src/errors.ts#buildMcpErrorResultBranch`、`packages/mcp/src/validation-primitives.ts#wrapBusinessError`）
+- [2026-12-25] `ReviewBasis` 三态与证据缺口看板可见性：在 Run 详情（概览及无冻结 Diff 空态）与 Case 交付摘要显式区分 `live`（现场未冻结）/ `frozen`（已冻结对比）/ `unavailable`（冻结不可用及原因）并延续 `scopeGaps`/截断提示与盲审遮罩，避免把 `direct` 现场修改误读为零变更（涉及 `packages/ui/src/components/RunDetailView.tsx`、`packages/ui/src/components/CaseDetailView.tsx`）
+- [2026-12-25] 成员能力失配与候选资格诊断修复：`recommendWorkerAlternatives` 与 `computeAvailableWorkerAlternatives` 接入 `requiredCapabilities` 能力交集过滤（避免把不支持 `imagePaths` 等能力的槽位推荐进 `alternatives`），多成员槽位解析报错在 `message` 中补齐具体 `memberId` 与缺失能力名（零扩 MCP 错误字段、严禁自动换驱动；涉及 `packages/protocol/src/workers-config.ts#recommendWorkerAlternatives`、`packages/sidecar/src/workers.ts#resolveWorkerAndBuildSnapshot`、`packages/sidecar/src/service-case-multi.ts`）
 
 ## 暂缓
 
