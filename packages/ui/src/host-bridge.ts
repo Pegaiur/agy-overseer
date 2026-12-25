@@ -1,7 +1,5 @@
 // packages/ui/src/host-bridge.ts — 纯浏览器 DOM/宿主接口契约、宿主主题应用、侧栏文件视图与本地 file:/// URI 规范化
 
-import { z } from 'zod';
-
 export interface UiStyleLike {
   setProperty?(name: string, value: string): void;
   removeProperty?(name: string): string | void;
@@ -142,11 +140,26 @@ export interface OpenAuxFileViewResult {
   readonly reason?: string;
 }
 
-const AUX_FILE_VIEW_RESULT_SCHEMA = z
-  .object({
-    isError: z.boolean().optional(),
-  })
-  .passthrough();
+/** 兼容 @modelcontextprotocol/ext-apps Protocol.request 的零依赖轻量 resultSchema（避免向 dist/board.html 重复打入第二份 zod）。 */
+const AUX_FILE_VIEW_RESULT_SCHEMA = {
+  safeParse(
+    raw: unknown,
+  ):
+    | { readonly success: true; readonly data: Readonly<Record<string, unknown>> & { readonly isError?: boolean } }
+    | { readonly success: false; readonly error: Error } {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { success: false, error: new Error('toggle-aux-pane result must be an object') };
+    }
+    const obj = raw as Record<string, unknown>;
+    if (obj['isError'] !== undefined && typeof obj['isError'] !== 'boolean') {
+      return { success: false, error: new Error('toggle-aux-pane isError must be a boolean') };
+    }
+    return {
+      success: true,
+      data: obj as Readonly<Record<string, unknown>> & { readonly isError?: boolean },
+    };
+  },
+};
 
 function isValidAbsoluteFilePath(rawPath: string): boolean {
   const trimmed = rawPath.trim();

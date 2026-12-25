@@ -1,7 +1,6 @@
 // packages/ui/src/controller.ts — 看板控制器装配、工具响应解包与 React 19 useSyncExternalStore 订阅/快照出口
 
 import type { BoardListPayload, BoardToolName } from '@ovsr/protocol/ui';
-import { z } from 'zod';
 import { createBoardActionHandlers } from './controller-actions.ts';
 import {
   ARTIFACT_SLICE_LIMIT_BYTES,
@@ -33,18 +32,45 @@ import {
 
 export { ARTIFACT_SLICE_LIMIT_BYTES, type ParsedToolResponse };
 
-const toolEnvelopeSchema = z.object({
-  ok: z.boolean(),
-  data: z.unknown().optional(),
-  error: z
-    .object({
-      code: z.string().optional(),
-      message: z.string().optional(),
-      reason: z.string().optional(),
-    })
-    .passthrough()
-    .optional(),
-});
+interface ParsedToolEnvelope {
+  readonly ok: boolean;
+  readonly data?: unknown;
+  readonly error?: {
+    readonly code?: string;
+    readonly message?: string;
+    readonly reason?: string;
+  };
+}
+
+function parseToolEnvelope(raw: unknown): ParsedToolEnvelope | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj['ok'] !== 'boolean') return null;
+  let errorObj: ParsedToolEnvelope['error'];
+  if (obj['error'] !== undefined) {
+    if (!obj['error'] || typeof obj['error'] !== 'object' || Array.isArray(obj['error'])) {
+      return null;
+    }
+    const rawErr = obj['error'] as Record<string, unknown>;
+    if (
+      (rawErr['code'] !== undefined && typeof rawErr['code'] !== 'string') ||
+      (rawErr['message'] !== undefined && typeof rawErr['message'] !== 'string') ||
+      (rawErr['reason'] !== undefined && typeof rawErr['reason'] !== 'string')
+    ) {
+      return null;
+    }
+    errorObj = {
+      ...(typeof rawErr['code'] === 'string' ? { code: rawErr['code'] } : {}),
+      ...(typeof rawErr['message'] === 'string' ? { message: rawErr['message'] } : {}),
+      ...(typeof rawErr['reason'] === 'string' ? { reason: rawErr['reason'] } : {}),
+    };
+  }
+  return {
+    ok: obj['ok'],
+    ...(Object.prototype.hasOwnProperty.call(obj, 'data') ? { data: obj['data'] } : {}),
+    ...(errorObj !== undefined ? { error: errorObj } : {}),
+  };
+}
 
 export function parseStructuredToolResult<T>(
   raw: McpToolResultLike | null | undefined,
@@ -54,15 +80,15 @@ export function parseStructuredToolResult<T>(
   }
   const sc = raw.structuredContent;
   if (sc && typeof sc === 'object') {
-    const parsed = toolEnvelopeSchema.safeParse(sc);
-    if (parsed.success) {
-      if (parsed.data.ok && !raw.isError) {
-        return { ok: true, data: parsed.data.data as T };
+    const parsed = parseToolEnvelope(sc);
+    if (parsed) {
+      if (parsed.ok && !raw.isError) {
+        return { ok: true, data: parsed.data as T };
       }
       return {
         ok: false,
-        errorCode: parsed.data.error?.code ?? 'TOOL_ERROR',
-        errorMessage: parsed.data.error?.message ?? '工具调用失败。',
+        errorCode: parsed.error?.code ?? 'TOOL_ERROR',
+        errorMessage: parsed.error?.message ?? '工具调用失败。',
       };
     }
   }

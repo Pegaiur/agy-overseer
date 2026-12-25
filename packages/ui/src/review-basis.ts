@@ -329,7 +329,9 @@ export function deriveRunDiffTabMode(input: RunDiffTabModeInput): RunDiffTabMode
 
   const hasNonEmptyContent = diffBufferContent.length > 0;
   const hasDiffError = typeof input.diffBufferError === 'string' && input.diffBufferError.length > 0;
+  // 仅在存在 ReviewBasis 时接管已证实 0B 补丁；无 ReviewBasis 的历史 Run 沿用 DiffViewer（保留 loaded-empty / untracked-added 兼容）
   const confirmedZeroBytePatch =
+    reviewBasis !== null &&
     run.hasDiff &&
     !hasNonEmptyContent &&
     !hasDiffError &&
