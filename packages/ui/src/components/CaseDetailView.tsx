@@ -26,7 +26,7 @@ import {
   buildCaseActionContextDraft,
   type HostContextBuildResult,
 } from '../host-context.ts';
-import { deriveCaseDeliverySummary } from '../review-basis.ts';
+import { deriveCaseDeliverySummary } from '../review-basis-delivery.ts';
 import { compareCaseAuthority, type BoardCaseTab, type BoardViewSnapshot } from '../state-store.ts';
 import { CaseSeatCards } from './CaseSeatCards.tsx';
 import { CaseTemplateVisuals } from './CaseTemplateVisuals.tsx';

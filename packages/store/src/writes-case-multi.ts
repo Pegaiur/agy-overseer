@@ -560,6 +560,7 @@ export function startMultiMemberCaseTx(
         runId: writers[0]!.runId,
         now,
         workspace: input.workspace,
+        skipPrecheck: true,
       });
     }
 

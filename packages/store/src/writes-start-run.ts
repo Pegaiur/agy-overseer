@@ -425,7 +425,7 @@ export function startCaseTx(
       now,
     );
 
-    // 5. 写锁精确原子更新校验
+    // 5. 写锁精确原子更新校验（同事务步骤 3 已完成全表重叠预检，此处跳过重复扫描；竞争失败仍复查）
     if (access === 'write') {
       acquireWorkspaceWriteLock(db, {
         workspaceId: workspaceRow.id,
@@ -433,6 +433,7 @@ export function startCaseTx(
         runId,
         now,
         workspace: input.workspace,
+        skipPrecheck: true,
       });
     }
 

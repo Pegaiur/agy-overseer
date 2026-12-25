@@ -26,6 +26,8 @@ export interface AcquireWorkspaceWriteLockInput {
     WorkspaceProbeResult,
     'checkoutKey' | 'checkoutRoot' | 'gitProbeAnchor'
   >;
+  /** 同一 BEGIN IMMEDIATE 事务内已完成等价 assertWriteLockAvailable 预检时跳过重复全表扫描（竞争失败仍复查）。 */
+  readonly skipPrecheck?: boolean;
 }
 
 interface WorkspaceBasicRow {
@@ -252,7 +254,9 @@ export function acquireWorkspaceWriteLock(
     gitProbeAnchor: input.workspace?.gitProbeAnchor ?? rowAnchor,
   };
 
-  assertWriteLockAvailable(db, input.caseId, target);
+  if (!input.skipPrecheck) {
+    assertWriteLockAvailable(db, input.caseId, target);
+  }
 
   const lockRes = db
     .prepare(

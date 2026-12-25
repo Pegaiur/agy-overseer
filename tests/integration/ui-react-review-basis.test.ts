@@ -222,7 +222,6 @@ test('Wave 2 React 集成：RunDetailView 概览/Diff 顶部条/0B 补丁三路�
             cycle: 1,
             status: 'completed',
             effective: false,
-            reason: 'rework_no_change',
             reviewBasis: {
               kind: 'frozen',
               filesPath: '/demo/f2',
@@ -235,6 +234,21 @@ test('Wave 2 React 集成：RunDetailView 概览/Diff 顶部条/0B 补丁三路�
             },
           },
           { segment: 2, fromMember: 'author', sourceRunId: runUnavailTrunc.runId },
+        ),
+        makePost(
+          103,
+          caseMain.caseId,
+          'control',
+          {
+            action: 'pause',
+            source: 'settlement',
+            exit: {
+              class: 'needs_ruling',
+              reason: 'rework_no_change',
+              anchor: { stage: 'rework', deliveryPostId: 102 },
+            },
+          },
+          { segment: 2, fromMember: null },
         ),
       ],
       runs: [

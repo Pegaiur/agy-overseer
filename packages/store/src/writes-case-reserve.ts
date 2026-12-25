@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
-  type RunAccess, type TurnStage, type WorkspaceProbeResult,
+  type RunAccess, type TurnStage,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './return-holds.ts';
@@ -135,28 +135,6 @@ export function resolveRunStageFromInput(
     return { stage: purpose === 'review' ? 'review' : purpose === 'rework' ? 'rework' : 'implement' };
   }
   return { stage: 'single' };
-}
-
-export function loadWorkspaceProbeById(
-  db: SqliteDatabaseLike,
-  wsId: string,
-): WorkspaceProbeResult | null {
-  const row = db
-    .prepare(`SELECT checkout_key, checkout_root, repo_key, lifecycle_json FROM workspaces WHERE id = ?`)
-    .get(wsId) as
-    | { checkout_key: string; checkout_root: string; repo_key: string; lifecycle_json: string }
-    | undefined;
-  if (!row) return null;
-  const lc = parseJsonObject(row.lifecycle_json);
-  return {
-    cwd: row.checkout_root,
-    checkoutRoot: row.checkout_root,
-    checkoutKey: row.checkout_key,
-    repoKey: row.repo_key,
-    cwdRel: '.',
-    gitState: (lc['gitState'] as WorkspaceProbeResult['gitState']) ?? 'git',
-    ...(typeof lc['gitProbeAnchor'] === 'string' ? { gitProbeAnchor: lc['gitProbeAnchor'] } : {}),
-  };
 }
 
 export function hasActiveSiblingsInNonBlindConsult(

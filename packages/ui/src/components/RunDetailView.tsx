@@ -184,6 +184,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
         diffTotalBytes,
         diffBufferContent: diffBuffer?.content ?? '',
         diffBufferLoaded,
+        diffBufferError: diffBuffer?.error ?? null,
         disclosure: manifestDisclosure,
       });
 
@@ -548,7 +549,10 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                       </button>
                     </>
                   ) : null}
-                  {diffTabMode.mode === 'diff_viewer' && run.hasDiff ? (
+                  {(diffTabMode.mode === 'diff_viewer' ||
+                    (diffTabMode.mode === 'frozen_empty_patch' &&
+                      diffTabMode.emptyReason === 'patch_missing_or_empty')) &&
+                  run.hasDiff ? (
                     <button
                       type="button"
                       className="ov-btn ov-btn-primary"

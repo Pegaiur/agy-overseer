@@ -462,17 +462,18 @@ export async function computeAvailableWorkerAlternatives(
   );
 }
 
-/** 对非槽位报错路径中的候选驱动按需补探入 probeCache，并以完整 probeMap 过滤 candidates 与 alternatives 对齐。 */
+/** 对非槽位报错路径中的候选驱动按需补探入 probeCache，并以完整 probeMap 过滤 candidates 与 alternatives 对齐（按 driverPriority 稳定排序）。 */
 async function resolveAlignedCandidateDrivers(params: {
   readonly adapter: string;
   readonly drivers: DriverRegistryPort;
+  readonly driverPriority?: readonly string[];
   readonly initialCandidates?: readonly string[];
   readonly required?: DriverCapabilitiesRequirement;
   readonly probeCache: Map<string, DriverProbeResult | undefined>;
   readonly probeOpts?: { readonly timeoutMs?: number };
   readonly targetProbeResult?: DriverProbeResult;
 }): Promise<readonly string[]> {
-  const { adapter, drivers, initialCandidates, required, probeCache, probeOpts, targetProbeResult } = params;
+  const { adapter, drivers, driverPriority, initialCandidates, required, probeCache, probeOpts, targetProbeResult } = params;
   if (typeof drivers.resolveEffectiveCapabilities !== 'function') return [];
 
   const targetProbeArg =
@@ -508,7 +509,7 @@ async function resolveAlignedCandidateDrivers(params: {
     probeMap,
     ...(required ? { required } : {}),
   });
-  return (refined.candidates ?? []).filter((candId) => {
+  const filtered = (refined.candidates ?? []).filter((candId) => {
     if (!drivers.hasAdapter(candId)) return false;
     const cp = probeMap[candId];
     if (cp && !cp.available) return false;
@@ -517,6 +518,17 @@ async function resolveAlignedCandidateDrivers(params: {
     }
     return true;
   });
+  if (!driverPriority || driverPriority.length === 0 || filtered.length <= 1) {
+    return filtered;
+  }
+  const rankOf = (id: string): number => {
+    const idx = driverPriority.indexOf(id);
+    return idx >= 0 ? idx : driverPriority.length;
+  };
+  return filtered
+    .map((id, idx) => ({ id, idx, rank: rankOf(id) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+    .map((item) => item.id);
 }
 
 /**
@@ -550,7 +562,9 @@ export async function assertDirectAdapterCapabilitiesAndThrow(params: {
 
   if (!drivers.hasAdapter(adapter)) {
     const alternatives = await computeAvailableWorkerAlternatives(config, excludeWorkerId, drivers, altOpts);
-    const candidates = await resolveAlignedCandidateDrivers({ adapter, drivers, required, probeCache, probeOpts });
+    const candidates = await resolveAlignedCandidateDrivers({
+      adapter, drivers, driverPriority: config.driverPriority, required, probeCache, probeOpts,
+    });
     const message = cleanMemberId
       ? `成员 ${cleanMemberId} 驱动 ${adapter} 不可用。`
       : `驱动 ${adapter} 尚未就绪或未注册。`;
@@ -574,8 +588,8 @@ export async function assertDirectAdapterCapabilitiesAndThrow(params: {
     if (eff.ok) return;
     const alternatives = await computeAvailableWorkerAlternatives(config, excludeWorkerId, drivers, altOpts);
     const candidates = await resolveAlignedCandidateDrivers({
-      adapter, drivers, initialCandidates: eff.candidates, required, probeCache, probeOpts,
-      targetProbeResult: probeResult,
+      adapter, drivers, driverPriority: config.driverPriority, initialCandidates: eff.candidates,
+      required, probeCache, probeOpts, targetProbeResult: probeResult,
     });
     const details = {
       adapter, ...memberDetails, unsatisfied: eff.unsatisfied, warnings: eff.warnings,

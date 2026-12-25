@@ -269,14 +269,16 @@ export async function handleMultiTemplateCaseStart(params: {
   const explicitAdapterByMember: Record<string, string | null> = {};
   for (let i = 0; i < rawMembers.length; i += 1) {
     const m = rawMembers[i]!;
-    const memberId = typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `m${i + 1}`;
-    explicitAdapterByMember[memberId] = m.adapter ?? null;
+    // 诊断用 ID 仅用于报错文案与槽位映射；保留原始 m.id 交由 compileCasePlan 校验，确保首次与同号重放语义严格一致
+    const diagMemberId = typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `m${i + 1}`;
+    const mapMemberKey = m.id === undefined || m.id === null ? `m${i + 1}` : m.id;
+    explicitAdapterByMember[mapMemberKey] = m.adapter ?? null;
     const slotSelector = m.workerId ?? m.profile;
     if (slotSelector && isWorkerSlotSelector(slotSelector)) {
       const resolved = await resolveWorkerAndBuildSnapshot({
         loaded: loadedWorkers,
         workerId: slotSelector,
-        memberId,
+        memberId: diagMemberId,
         drivers,
         probeCache,
         overrides: {
@@ -293,18 +295,16 @@ export async function handleMultiTemplateCaseStart(params: {
         },
       });
       const effectiveInlinePeer = resolved.slot.inlinePeer && m.inlinePeer !== false;
-      executionSnapshotsByMember[memberId] = {
+      executionSnapshotsByMember[mapMemberKey] = {
         ...(resolved.executionSnapshot as unknown as Record<string, unknown>),
         inlinePeer: effectiveInlinePeer,
       };
       intentMembers.push({
         ...m,
-        id: memberId,
         adapter: resolved.slot.adapter,
       });
       resolvedMembers.push({
         ...m,
-        id: memberId,
         adapter: resolved.slot.adapter,
         ...(m.model === undefined && resolved.slot.model ? { model: resolved.slot.model } : {}),
         ...(m.thoughtLevel === undefined && resolved.slot.effort

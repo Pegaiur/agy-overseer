@@ -317,6 +317,7 @@ export {
   CANONICAL_DRIVER_IDS,
   checkDriverCapabilityRequirements,
   narrowDriverCapabilities,
+  narrowDriverCapabilitiesWithWarnings,
   type AcpConfigSnapshot,
   type BeforeImageEvidence,
   type CanonicalDriverId,

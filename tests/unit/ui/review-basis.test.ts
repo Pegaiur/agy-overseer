@@ -311,7 +311,7 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
     'diff_viewer',
   );
 
-  // 路 B-1：rework_no_change
+  // 路 B-1：0 B rework_no_change（相对基线无修改/删除且相对上版无实质变化）
   const ncBasis = deriveRunReviewBasis(
     makeRun({
       runId: 'r-nc',
@@ -321,7 +321,7 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
           filesPath: 'f',
           diffPath: 'd',
           hasChanges: false,
-          changedCount: 2,
+          changedCount: 0,
           addedCount: 0,
           deletedCount: 0,
           comparedToRunId: 'r-v1',
@@ -730,7 +730,6 @@ test('deriveCaseDeliverySummary：盲审双保险遮罩（含仅 payload.runId �
       ],
     }),
     runs: [staleGlobalRun],
-    postsIncomplete: true,
   })!;
 
   // 公开作者交付绝不因整案 blindReviewPending 被误遮
@@ -745,11 +744,24 @@ test('deriveCaseDeliverySummary：盲审双保险遮罩（含仅 payload.runId �
   assert.equal(summary.latestIneffectiveAttempt?.sourceRunId, null);
   assert.equal(summary.latestIneffectiveAttempt?.disclosure, null);
 
-  // postsIncomplete 保护提示
-  assert.equal(summary.incompleteOrStale, true);
-  assert.ok(summary.incompleteNotice?.includes('未完整续页'));
+  // postsIncomplete 完整性门禁优先：未到达末页时绝不把旧帖标为当前有效交付或最近尝试
+  const incompleteOnly = deriveCaseDeliverySummary({
+    compact: blindCase,
+    full: makeDetail(blindCase, {
+      currentV: 100,
+      posts: [
+        makePost(100, 'delivery', { runId: 'run-author-pub', effective: true }, { sourceRunId: 'run-author-pub' }),
+      ],
+      runs: [{ runId: 'run-author-pub', memberId: 'author', adapter: 'agy-acp', status: 'completed' }],
+    }),
+    postsIncomplete: true,
+  })!;
+  assert.equal(incompleteOnly.incompleteOrStale, true);
+  assert.equal(incompleteOnly.currentDelivery, null);
+  assert.equal(incompleteOnly.latestIneffectiveAttempt, null);
+  assert.ok(incompleteOnly.incompleteNotice?.includes('未完整续页'));
 
-  // detailStale 保护提示
+  // detailStale 陈旧门禁优先：详情过期时绝不呈现当前有效交付
   const staleOnly = deriveCaseDeliverySummary({
     compact: blindCase,
     full: makeDetail(blindCase, {
@@ -762,5 +774,7 @@ test('deriveCaseDeliverySummary：盲审双保险遮罩（含仅 payload.runId �
     detailStale: true,
   })!;
   assert.equal(staleOnly.incompleteOrStale, true);
+  assert.equal(staleOnly.currentDelivery, null);
+  assert.equal(staleOnly.latestIneffectiveAttempt, null);
   assert.ok(staleOnly.incompleteNotice?.includes('尚未同步至最新'));
 });

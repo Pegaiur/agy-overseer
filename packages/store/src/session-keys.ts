@@ -477,7 +477,8 @@ export function checkSessionAndMemoryConflicts(
           const rKeyTid = extractCodexThreadIdFromKey(rKey, r.adapter);
 
           if (normSessionKey && rKey && rKey === normSessionKey) {
-            if (isRunBlindHidden(oc.id, r.id) || isRosterMemberBlindProtected(oc.id, r.member_id)) {
+            // 历史持久 Run 按命中 Run 本身的盲审隐藏态判定，避免旧失败盲审误遮同成员后续公开线程
+            if (isRunBlindHidden(oc.id, r.id)) {
               throwSessionBusy('会话资源当前被未公开的盲审运行占用，暂不可复用。', {});
             }
             throwSessionBusy(
@@ -489,7 +490,7 @@ export function checkSessionAndMemoryConflicts(
           }
           for (const tid of threadIds) {
             if (rBoundTid === tid || rPendingTid === tid || rKeyTid === tid) {
-              if (isRunBlindHidden(oc.id, r.id) || isRosterMemberBlindProtected(oc.id, r.member_id)) {
+              if (isRunBlindHidden(oc.id, r.id)) {
                 throwSessionBusy('Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。', {});
               }
               throwSessionBusy(

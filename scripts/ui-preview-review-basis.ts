@@ -184,7 +184,8 @@ export function buildReviewBasisPreviewScenario(
     runId: 'run-rb-rework-nochange', caseId: 'case-rb-rework', caseTemplate: 'review_loop',
     caseTitle: '3) review_loop 返工无实质变化（当前有效交付 + 未生效尝试）', workspaceId: wsRework.id,
     segment: 2, memberId: 'author', adapter: 'agy-acp', purpose: 'rework', access: 'write', status: 'completed',
-    hasDiff: true, diffBytes: 0, diffPath: '/demo-workspace/runs/run-rb-rework-nochange/diff.patch',
+    hasDiff: true, diffBytes: Buffer.byteLength(TRUNCATED_SAMPLE_DIFF, 'utf8'),
+    diffPath: '/demo-workspace/runs/run-rb-rework-nochange/diff.patch',
     changedCount: 2, addedCount: 1, deletedCount: 0, updatedAt: isoAt(nowMs, -40),
     preview: '返工运行：相对基线 2/1/0，但相对上版 run-rb-rework-v1 无实质变化（hasChanges=false）',
     result: {
@@ -337,7 +338,19 @@ export function buildReviewBasisPreviewScenario(
           }),
           makePost(nowMs, {
             id: 703, caseId: caseRework.caseId, segment: 2, kind: 'delivery', fromMember: 'author', sourceRunId: runReworkNoChange.runId,
-            payload: { runId: runReworkNoChange.runId, stage: 'rework', cycle: 1, status: 'completed', effective: false, reason: 'rework_no_change', reviewBasis: runReworkNoChange.result!['reviewBasis'] },
+            payload: { runId: runReworkNoChange.runId, stage: 'rework', cycle: 1, status: 'completed', effective: false, reviewBasis: runReworkNoChange.result!['reviewBasis'] },
+          }),
+          makePost(nowMs, {
+            id: 704, caseId: caseRework.caseId, segment: 2, kind: 'control', fromMember: null,
+            payload: {
+              action: 'pause',
+              source: 'settlement',
+              exit: {
+                class: 'needs_ruling',
+                reason: 'rework_no_change',
+                anchor: { stage: 'rework', deliveryPostId: 703 },
+              },
+            },
           }),
         ],
         runs: [toEmbedded(runReworkV1), toEmbedded(runReworkNoChange)], workspaces: [wsRework], currentV: 701, currentQ: 0,
@@ -352,7 +365,19 @@ export function buildReviewBasisPreviewScenario(
           }),
           makePost(nowMs, {
             id: 802, caseId: caseUnavail.caseId, segment: 2, kind: 'delivery', fromMember: 'author', sourceRunId: runUnavailTrunc.runId,
-            payload: { runId: runUnavailTrunc.runId, stage: 'rework', cycle: 1, status: 'completed', effective: false, reason: 'review_unverified', reviewBasis: runUnavailTrunc.result!['reviewBasis'] },
+            payload: { runId: runUnavailTrunc.runId, stage: 'rework', cycle: 1, status: 'completed', effective: false, reviewBasis: runUnavailTrunc.result!['reviewBasis'] },
+          }),
+          makePost(nowMs, {
+            id: 803, caseId: caseUnavail.caseId, segment: 2, kind: 'control', fromMember: null,
+            payload: {
+              action: 'pause',
+              source: 'settlement',
+              exit: {
+                class: 'needs_ruling',
+                reason: 'review_unverified',
+                anchor: { stage: 'rework', deliveryPostId: 802 },
+              },
+            },
           }),
         ],
         runs: [toEmbedded(runUnavailNoBase), toEmbedded(runUnavailTrunc)], workspaces: [wsUnavail], currentV: 801, currentQ: 0,
@@ -380,7 +405,7 @@ export function buildReviewBasisPreviewScenario(
     },
     artifacts: {
       [runFrozen0b.runId]: { diff: '' },
-      [runReworkNoChange.runId]: { diff: '' },
+      [runReworkNoChange.runId]: { diff: TRUNCATED_SAMPLE_DIFF },
       [runUnavailTrunc.runId]: { diff: TRUNCATED_SAMPLE_DIFF },
       [runReworkV1.runId]: { diff: TRUNCATED_SAMPLE_DIFF },
       [runBlindAuthor.runId]: { diff: TRUNCATED_SAMPLE_DIFF },

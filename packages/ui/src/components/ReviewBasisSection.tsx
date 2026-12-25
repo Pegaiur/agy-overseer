@@ -4,12 +4,14 @@ import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import { formatAddedFileEntry, type ManifestDisclosure } from '../diff-manifest.ts';
 import {
   formatDeliveryAttemptReason,
-  type CaseDeliveryAttemptInfo,
-  type CaseDeliverySummary,
   type ReviewBasisDisplay,
   type ReviewBasisTone,
   type RunDiffTabMode,
 } from '../review-basis.ts';
+import type {
+  CaseDeliveryAttemptInfo,
+  CaseDeliverySummary,
+} from '../review-basis-delivery.ts';
 
 function toneBadgeClass(tone: ReviewBasisTone): string {
   switch (tone) {
@@ -442,8 +444,10 @@ export function CaseDeliverySummarySection({
       ) : (
         <p className="ov-muted" data-delivery-none-effective="true">
           {summary.incompleteOrStale
-            ? '当前已加载范围内未命中生效交付，请刷新同步最新详情。'
-            : '当前尚未形成生效交付（currentV = 0）。'}
+            ? '当前详情尚未同步至最新，暂不展示当前有效交付或最近交付尝试，请刷新同步最新详情。'
+            : summary.currentV === 0
+              ? '当前尚未形成生效交付（currentV = 0）。'
+              : '当前尚未形成有效的完成态交付。'}
         </p>
       )}
 

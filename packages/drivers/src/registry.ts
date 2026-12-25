@@ -4,6 +4,7 @@ import {
   ContractError,
   ERROR_CODES,
   checkDriverCapabilityRequirements,
+  narrowDriverCapabilitiesWithWarnings,
   type DriverCapabilitiesRequirement,
   type DriverProbeOptionsPort,
   type DriverProbeResult,
@@ -121,72 +122,7 @@ export function intersectCapabilities(
   staticCaps: DriverStaticCapabilities,
   probedCaps?: PartialDriverCapabilities,
 ): { readonly capabilities: DriverStaticCapabilities; readonly warnings: readonly string[] } {
-  if (!probedCaps) {
-    return { capabilities: staticCaps, warnings: [] };
-  }
-
-  const warnings: string[] = [];
-
-  const narrowBool = (
-    key: 'inlinePeer' | 'resumeSession' | 'supportsImages' | 'supportsWorktree',
-  ): boolean => {
-    const sVal = staticCaps[key];
-    const pVal = probedCaps[key];
-    if (pVal === undefined) return sVal;
-    if (!sVal && pVal) {
-      warnings.push(`capability_${key}_widening_ignored`);
-      return false;
-    }
-    if (sVal && !pVal) {
-      warnings.push(`capability_${key}_narrowed`);
-      return false;
-    }
-    return sVal && pVal;
-  };
-
-  let stop = staticCaps.stop;
-  if (probedCaps.stop !== undefined && probedCaps.stop !== staticCaps.stop) {
-    stop = null;
-    warnings.push(
-      `capability_stop_conflict:${String(staticCaps.stop)}!=${String(probedCaps.stop)}`,
-    );
-  }
-
-  let memoryIsolation = staticCaps.memoryIsolation;
-  if (
-    probedCaps.memoryIsolation !== undefined &&
-    probedCaps.memoryIsolation !== staticCaps.memoryIsolation
-  ) {
-    memoryIsolation = 'none';
-    warnings.push(
-      `capability_memoryIsolation_conflict:${staticCaps.memoryIsolation}!=${probedCaps.memoryIsolation}`,
-    );
-  }
-
-  let defaultMemoryScope = staticCaps.defaultMemoryScope;
-  if (memoryIsolation === 'none') {
-    defaultMemoryScope = null;
-  } else if (
-    probedCaps.defaultMemoryScope !== undefined &&
-    probedCaps.defaultMemoryScope !== staticCaps.defaultMemoryScope
-  ) {
-    defaultMemoryScope = null;
-    warnings.push('capability_defaultMemoryScope_conflict');
-  }
-
-  const capabilities: DriverStaticCapabilities = Object.freeze({
-    adapter: staticCaps.adapter,
-    role: staticCaps.role,
-    stop,
-    inlinePeer: narrowBool('inlinePeer'),
-    resumeSession: narrowBool('resumeSession'),
-    supportsImages: narrowBool('supportsImages'),
-    supportsWorktree: narrowBool('supportsWorktree'),
-    memoryIsolation,
-    defaultMemoryScope,
-  });
-
-  return { capabilities, warnings };
+  return narrowDriverCapabilitiesWithWarnings(staticCaps, probedCaps);
 }
 
 function assertValidDriverId(id: string): string {

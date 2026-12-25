@@ -1,22 +1,10 @@
 // packages/ui/src/review-basis.ts — ReviewBasis 三态、Diff 空态三路分流与 Case 有效交付纯解析（零 DOM、零 React）
 
 import type {
-  BoardCaseDetailProjection,
-  BoardCompactCaseProjection,
-  BoardEmbeddedCaseRun,
-  BoardPostProjection,
-  BoardRunDetailProjection,
   BoardRunProjection,
   ReviewBasis,
 } from '@ovsr/protocol/ui';
-import {
-  computeBlindHiddenSets,
-  isPostBlindHidden,
-  isRunBlindHidden,
-  isRunBlindHiddenWithDetail,
-  type UiBlindHiddenSets,
-} from './blind-visibility.ts';
-import { extractManifestDisclosure, type ManifestDisclosure } from './diff-manifest.ts';
+import type { ManifestDisclosure } from './diff-manifest.ts';
 
 export type ReviewBasisTone = 'green' | 'amber' | 'red' | 'info' | 'neutral';
 
@@ -50,6 +38,7 @@ export type RunDiffEmptyReason =
   | 'rework_no_change'
   | 'untracked_added_only'
   | 'out_of_scope_or_gaps_only'
+  | 'patch_missing_or_empty'
   | 'no_baseline_changes';
 
 export type RunNoDiffArtifactReason = 'live_write' | 'live_read' | 'unavailable' | 'no_artifact';
@@ -78,46 +67,8 @@ export interface RunDiffTabModeInput {
   readonly diffTotalBytes: number | null;
   readonly diffBufferContent: string;
   readonly diffBufferLoaded: boolean;
+  readonly diffBufferError?: string | null;
   readonly disclosure: ManifestDisclosure | null;
-}
-
-export interface CaseDeliveryAttemptInfo {
-  readonly postId: number;
-  readonly segment: number;
-  readonly fromMember: string | null;
-  readonly sourceRunId: string | null;
-  readonly stage: string | null;
-  readonly cycle: number | null;
-  readonly status: string | null;
-  readonly reason: string | null;
-  readonly blindHidden: boolean;
-  readonly basis: ReviewBasisDisplay | null;
-  readonly disclosure: ManifestDisclosure | null;
-}
-
-export interface CaseDeliverySummary {
-  readonly hasAnyDelivery: boolean;
-  readonly incompleteOrStale: boolean;
-  readonly incompleteNotice: string | null;
-  readonly currentDelivery: CaseDeliveryAttemptInfo | null;
-  readonly currentDeliveryBlindHidden: boolean;
-  readonly latestIneffectiveAttempt: CaseDeliveryAttemptInfo | null;
-}
-
-export interface DeriveCaseDeliverySummaryInput {
-  readonly compact: Pick<
-    BoardCompactCaseProjection,
-    'caseId' | 'template' | 'blindReviewPending' | 'blockingBlind'
-  >;
-  readonly full: Pick<
-    BoardCaseDetailProjection,
-    'caseId' | 'template' | 'currentV' | 'posts' | 'runs' | 'blindReviewPending' | 'blockingBlind'
-  > | null;
-  readonly blindSets?: UiBlindHiddenSets | null;
-  readonly postsIncomplete?: boolean;
-  readonly detailStale?: boolean;
-  readonly runDetails?: Readonly<Record<string, BoardRunDetailProjection>>;
-  readonly runs?: readonly BoardRunProjection[];
 }
 
 const UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze({
@@ -377,34 +328,55 @@ export function deriveRunDiffTabMode(input: RunDiffTabModeInput): RunDiffTabMode
   } = input;
 
   const hasNonEmptyContent = diffBufferContent.length > 0;
+  const hasDiffError = typeof input.diffBufferError === 'string' && input.diffBufferError.length > 0;
   const confirmedZeroBytePatch =
     run.hasDiff &&
     !hasNonEmptyContent &&
+    !hasDiffError &&
     diffTotalBytes === 0 &&
     (runDetailLoaded || diffBufferLoaded);
 
   if (confirmedZeroBytePatch || (!run.hasDiff && reviewBasis?.kind === 'frozen')) {
-    const isReworkNoChange =
-      reviewBasis?.kind === 'frozen' &&
-      Boolean(reviewBasis.comparedToRunId) &&
-      reviewBasis.hasChanges === false;
+    if (reviewBasis?.kind !== 'frozen') {
+      return {
+        mode: 'frozen_empty_patch',
+        emptyReason: 'patch_missing_or_empty',
+        title: '补丁正文为空或不可读（证据不足）',
+        description:
+          reviewBasis?.kind === 'unavailable'
+            ? `${reviewBasis.summary}；补丁文件为空或暂不可读，请重试加载或核查原始产物。`
+            : '当前未读到补丁正文且缺少冻结评审依据，严禁按相对基线无文件变更解读。',
+        tone: 'amber',
+      };
+    }
+
+    const changedCount = reviewBasis.changedCount ?? 0;
+    const addedCount = reviewBasis.addedCount ?? 0;
+    const deletedCount = reviewBasis.deletedCount ?? 0;
+    if (changedCount > 0 || deletedCount > 0) {
+      return {
+        mode: 'frozen_empty_patch',
+        emptyReason: 'patch_missing_or_empty',
+        title: '冻结补丁缺失或不可读（与清单计数不一致）',
+        description: `冻结清单仍记录 ${changedCount} 处修改、${deletedCount} 处删除（另新增 ${addedCount} 项），但当前未读到补丁正文；严禁按相对基线无变更解读，可重试加载或核查原始产物。`,
+        tone: 'amber',
+      };
+    }
+
+    const isReworkNoChange = Boolean(reviewBasis.comparedToRunId) && reviewBasis.hasChanges === false;
     const hasUntrackedAdded =
-      (disclosure !== null && disclosure.addedFilesList.length > 0) ||
-      (reviewBasis?.kind === 'frozen' &&
-        (reviewBasis.addedCount ?? 0) > 0 &&
-        (reviewBasis.changedCount ?? 0) === 0 &&
-        (reviewBasis.deletedCount ?? 0) === 0);
+      (disclosure !== null && disclosure.addedFilesList.length > 0) || addedCount > 0;
     const hasOutOfScopeOrGaps =
       (disclosure !== null &&
         (disclosure.outOfScope.length > 0 || disclosure.scopeGaps.length > 0)) ||
-      (reviewBasis?.kind === 'frozen' &&
-        ((reviewBasis.outOfScopeCount ?? 0) > 0 || (reviewBasis.scopeGapsCount ?? 0) > 0));
+      (reviewBasis.outOfScopeCount ?? 0) > 0 ||
+      (reviewBasis.scopeGapsCount ?? 0) > 0;
 
     if (isReworkNoChange) {
       return {
         mode: 'frozen_empty_patch',
         emptyReason: 'rework_no_change',
-        title: `相对上版交付（${reviewBasis?.comparedToRunId ?? ''}）无实质变化`,
+        title: `相对上版交付（${reviewBasis.comparedToRunId ?? ''}）无实质变化`,
         description:
           '已证实补丁正文为 0 字节且相对上版交付未检出实质差异；下方保留相对基线的清单与证据缺口披露。',
         tone: 'amber',
@@ -427,6 +399,15 @@ export function deriveRunDiffTabMode(input: RunDiffTabModeInput): RunDiffTabMode
         title: '范围内补丁为 0 字节（变更位于范围外或命中裁剪缺口）',
         description:
           '当前范围内未生成补丁行，但存在范围外修改（outOfScope）或跨范围重命名/复制裁剪缺口（scopeGaps），请核查下方披露清单。',
+        tone: 'amber',
+      };
+    }
+    if (reviewBasis.truncated === true) {
+      return {
+        mode: 'frozen_empty_patch',
+        emptyReason: 'patch_missing_or_empty',
+        title: '冻结补丁为空但标记截断（证据不足）',
+        description: '评审依据标记补丁已截断，但当前未读到补丁正文，严禁按相对基线无变更解读。',
         tone: 'amber',
       };
     }
@@ -479,256 +460,5 @@ export function deriveRunDiffTabMode(input: RunDiffTabModeInput): RunDiffTabMode
     title: '当前运行无变更 Diff 产物',
     description: '未生成冻结补丁产物，且未记录评审依据（ReviewBasis）。',
     tone: 'neutral',
-  };
-}
-
-function extractDeliverySourceRunIds(post: BoardPostProjection): readonly string[] {
-  const ids: string[] = [];
-  const primary = readNonEmptyStr(post.sourceRunId);
-  if (primary) ids.push(primary);
-  const fromPayload = readNonEmptyStr(post.payload['runId']);
-  if (fromPayload && !ids.includes(fromPayload)) ids.push(fromPayload);
-  return ids;
-}
-
-function isFailedDeliveryPost(
-  post: BoardPostProjection,
-  embeddedRunById: ReadonlyMap<string, BoardEmbeddedCaseRun>,
-): boolean {
-  const payloadStatus = readNonEmptyStr(post.payload['status']);
-  if (payloadStatus && payloadStatus !== 'completed') return true;
-  for (const rid of extractDeliverySourceRunIds(post)) {
-    const embedded = embeddedRunById.get(rid);
-    if (embedded && embedded.status !== 'completed') return true;
-  }
-  return false;
-}
-
-function isDeliveryPostBlindHidden(params: {
-  readonly post: BoardPostProjection;
-  readonly compact: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>;
-  readonly full: Pick<
-    BoardCaseDetailProjection,
-    'blindReviewPending' | 'blockingBlind' | 'posts' | 'runs'
-  >;
-  readonly blindSets: UiBlindHiddenSets;
-  readonly embeddedRunById: ReadonlyMap<string, BoardEmbeddedCaseRun>;
-  readonly globalRunById: ReadonlyMap<string, BoardRunProjection>;
-}): boolean {
-  const { post, compact, full, blindSets, embeddedRunById, globalRunById } = params;
-  if (
-    isPostBlindHidden(
-      post,
-      compact,
-      blindSets.unpublishedSolicitIds,
-      blindSets.hiddenRunIds,
-      blindSets.hiddenPostIds,
-    )
-  ) {
-    return true;
-  }
-  for (const rid of extractDeliverySourceRunIds(post)) {
-    if (blindSets.hiddenRunIds.has(rid)) return true;
-    const embedded = embeddedRunById.get(rid);
-    if (embedded && isRunBlindHidden(embedded, compact, blindSets.unpublishedSolicitIds)) {
-      return true;
-    }
-    const globalRun = globalRunById.get(rid);
-    if (globalRun && isRunBlindHiddenWithDetail(globalRun, compact, full, blindSets)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function buildDeliveryAttemptInfo(params: {
-  readonly post: BoardPostProjection;
-  readonly blindHidden: boolean;
-  readonly embeddedRunById: ReadonlyMap<string, BoardEmbeddedCaseRun>;
-  readonly globalRunById: ReadonlyMap<string, BoardRunProjection>;
-}): CaseDeliveryAttemptInfo {
-  const { post, blindHidden, embeddedRunById, globalRunById } = params;
-  if (blindHidden) {
-    return {
-      postId: post.id,
-      segment: post.segment,
-      fromMember: null,
-      sourceRunId: null,
-      stage: null,
-      cycle: null,
-      status: null,
-      reason: null,
-      blindHidden: true,
-      basis: null,
-      disclosure: null,
-    };
-  }
-
-  const candidateRunIds = extractDeliverySourceRunIds(post);
-  const sourceRunId = candidateRunIds[0] ?? null;
-  const embeddedRun = sourceRunId ? embeddedRunById.get(sourceRunId) : undefined;
-  const globalRun = sourceRunId ? globalRunById.get(sourceRunId) : undefined;
-  const access: 'read' | 'write' =
-    globalRun?.access === 'read' || embeddedRun?.access === 'read' ? 'read' : 'write';
-
-  const parsedBasis = parseReviewBasis(post.payload['reviewBasis']);
-  const basis = parsedBasis ? formatReviewBasisDisplay(parsedBasis, { access }) : null;
-  const disclosure = globalRun ? extractManifestDisclosure(globalRun) : null;
-
-  const reason =
-    readNonEmptyStr(post.payload['reason']) ??
-    (basis?.kind === 'unavailable' ? (basis.reasonCode ?? null) : null);
-
-  return {
-    postId: post.id,
-    segment: post.segment,
-    fromMember: readNonEmptyStr(post.fromMember),
-    sourceRunId,
-    stage: readNonEmptyStr(post.payload['stage']),
-    cycle: readNonNegativeInt(post.payload['cycle']),
-    status: readNonEmptyStr(post.payload['status']) ?? embeddedRun?.status ?? null,
-    reason,
-    blindHidden: false,
-    basis,
-    disclosure,
-  };
-}
-
-/**
- * 推导 Case 详情概览区的「交付摘要」：
- * - 对齐 writes-resume-context.ts#loadEffectiveDeliveryForCase 权威口径；
- * - 严格先盲审双保险（post + sourceRunId + payload.runId），绝不借全局 Run 缓存绕过遮罩；
- * - 绝不因整案 blindReviewPending 误遮已公开作者交付；
- * - 仅消费命中交付自身的 payload.reviewBasis，绝不借用更早版本依据；
- * - 若最新一条 delivery 为 effective === false，单独呈现「最近一次未生效交付尝试」。
- */
-export function deriveCaseDeliverySummary(
-  input: DeriveCaseDeliverySummaryInput,
-): CaseDeliverySummary | null {
-  const { compact, full, postsIncomplete = false, detailStale = false } = input;
-  if (!full) return null;
-
-  const deliveryPosts = full.posts
-    .filter((p) => p.kind === 'delivery')
-    .sort((a, b) => a.id - b.id);
-  if (deliveryPosts.length === 0) return null;
-
-  const blindSets =
-    input.blindSets ?? computeBlindHiddenSets(full.posts, full.runs, compact);
-
-  const embeddedRunById = new Map<string, BoardEmbeddedCaseRun>();
-  for (const r of full.runs) {
-    embeddedRunById.set(r.runId, r);
-  }
-
-  const globalRunById = new Map<string, BoardRunProjection>();
-  if (input.runs) {
-    for (const r of input.runs) {
-      globalRunById.set(r.runId, r);
-    }
-  }
-  if (input.runDetails) {
-    for (const [rid, detail] of Object.entries(input.runDetails)) {
-      globalRunById.set(rid, detail);
-    }
-  }
-
-  const blindFlagByPostId = new Map<number, boolean>();
-  for (const post of deliveryPosts) {
-    blindFlagByPostId.set(
-      post.id,
-      isDeliveryPostBlindHidden({
-        post,
-        compact,
-        full,
-        blindSets,
-        embeddedRunById,
-        globalRunById,
-      }),
-    );
-  }
-
-  let currentDelivery: CaseDeliveryAttemptInfo | null = null;
-  let currentDeliveryBlindHidden = false;
-
-  if (full.currentV > 0) {
-    const exactPost = deliveryPosts.find((p) => p.id === full.currentV);
-    if (exactPost) {
-      const exactBlind = blindFlagByPostId.get(exactPost.id) === true;
-      if (exactBlind) {
-        currentDeliveryBlindHidden = true;
-      } else if (
-        exactPost.payload['effective'] !== false &&
-        !isFailedDeliveryPost(exactPost, embeddedRunById)
-      ) {
-        currentDelivery = buildDeliveryAttemptInfo({
-          post: exactPost,
-          blindHidden: false,
-          embeddedRunById,
-          globalRunById,
-        });
-      }
-    } else {
-      // 兼容 single 首轮 currentV=1 计数语义：选取最新一条可见有效完成态 delivery 帖
-      let sawHiddenCandidate = false;
-      for (let i = deliveryPosts.length - 1; i >= 0; i -= 1) {
-        const candidate = deliveryPosts[i]!;
-        if (candidate.payload['effective'] === false) continue;
-        if (isFailedDeliveryPost(candidate, embeddedRunById)) continue;
-        if (blindFlagByPostId.get(candidate.id) === true) {
-          sawHiddenCandidate = true;
-          continue;
-        }
-        currentDelivery = buildDeliveryAttemptInfo({
-          post: candidate,
-          blindHidden: false,
-          embeddedRunById,
-          globalRunById,
-        });
-        break;
-      }
-      if (!currentDelivery && sawHiddenCandidate) {
-        currentDeliveryBlindHidden = true;
-      }
-    }
-  }
-
-  let latestIneffectiveAttempt: CaseDeliveryAttemptInfo | null = null;
-  const latestPost = deliveryPosts[deliveryPosts.length - 1]!;
-  if (latestPost.id !== currentDelivery?.postId) {
-    const latestBlind = blindFlagByPostId.get(latestPost.id) === true;
-    if (latestBlind) {
-      if (!currentDeliveryBlindHidden || latestPost.id !== full.currentV) {
-        latestIneffectiveAttempt = buildDeliveryAttemptInfo({
-          post: latestPost,
-          blindHidden: true,
-          embeddedRunById,
-          globalRunById,
-        });
-      }
-    } else if (latestPost.payload['effective'] === false) {
-      latestIneffectiveAttempt = buildDeliveryAttemptInfo({
-        post: latestPost,
-        blindHidden: false,
-        embeddedRunById,
-        globalRunById,
-      });
-    }
-  }
-
-  const incompleteOrStale = postsIncomplete || detailStale;
-  const incompleteNotice = postsIncomplete
-    ? '详情时间线未完整续页至末页，暂不宣称最新交付。'
-    : detailStale
-      ? '协作版本已更新、详情尚未同步至最新，暂不宣称最新交付。'
-      : null;
-
-  return {
-    hasAnyDelivery: true,
-    incompleteOrStale,
-    incompleteNotice,
-    currentDelivery,
-    currentDeliveryBlindHidden,
-    latestIneffectiveAttempt,
   };
 }
