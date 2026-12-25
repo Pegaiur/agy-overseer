@@ -5,6 +5,8 @@ import type { SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import type { BlindVisibilityContext } from './visibility.ts';
 
+const COUNT_SCAN_BATCH_SIZE = 200 as const;
+
 export interface BoardPostFilterContext {
   readonly db: SqliteDatabaseLike;
   readonly hasPathFilter: boolean;
@@ -184,7 +186,7 @@ export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComput
     }
   }
 
-  // --- C. 同筛选口径 Run 总数（与 Run 分页完全一致） ---
+  // --- C. 同筛选口径 Run 总数（与 Run 分页完全一致；后置过滤走有界 Keyset 分批扫描防全表无界拉取） ---
   let totalRunCount = 0;
   const runBaseWhere = runBaseConds.length > 0 ? `WHERE ${runBaseConds.join(' AND ')}` : '';
   if (!needsRunPostFilter) {
@@ -198,29 +200,45 @@ export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComput
       .get(...runBaseParams) as { cnt?: number } | undefined;
     totalRunCount = Number(row?.cnt ?? 0);
   } else {
-    const candidateRows = db
-      .prepare(
-        `SELECT r.id, r.case_id, r.adapter, r.input_json, r.binding_json,
-                c.project_root AS _case_project_root,
-                c.config_json AS _case_config_json,
-                w.checkout_root AS _ws_checkout_root,
-                w.lifecycle_json AS _ws_lifecycle_json
-         FROM runs r
-         JOIN cases c ON c.id = r.case_id
-         LEFT JOIN workspaces w ON w.id = r.workspace_id
-         ${runBaseWhere}`,
-      )
-      .all(...runBaseParams) as Array<Record<string, unknown>>;
-    if (threadId && candidateRows.length > 0) {
-      ensureBatchVis(candidateRows.map((r) => String(r['case_id'])));
-    }
-    for (const r of candidateRows) {
-      if (!matchesBoardRunPostFilter(r, opts)) continue;
-      totalRunCount += 1;
+    let scanCursor: { updatedAt: string; id: string } | null = null;
+    while (true) {
+      const conds = [...runBaseConds];
+      const params = [...runBaseParams];
+      if (scanCursor) {
+        conds.push('(r.updated_at < ? OR (r.updated_at = ? AND r.id > ?))');
+        params.push(scanCursor.updatedAt, scanCursor.updatedAt, scanCursor.id);
+      }
+      const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+      const batch = db
+        .prepare(
+          `SELECT r.id, r.updated_at, r.case_id, r.adapter, r.input_json, r.binding_json,
+                  c.project_root AS _case_project_root,
+                  c.config_json AS _case_config_json,
+                  w.checkout_root AS _ws_checkout_root,
+                  w.lifecycle_json AS _ws_lifecycle_json
+           FROM runs r
+           JOIN cases c ON c.id = r.case_id
+           LEFT JOIN workspaces w ON w.id = r.workspace_id
+           ${where}
+           ORDER BY r.updated_at DESC, r.id ASC
+           LIMIT ?`,
+        )
+        .all(...params, COUNT_SCAN_BATCH_SIZE) as Array<Record<string, unknown>>;
+      if (batch.length === 0) break;
+      if (threadId) {
+        ensureBatchVis(batch.map((r) => String(r['case_id'])));
+      }
+      for (const r of batch) {
+        if (!matchesBoardRunPostFilter(r, opts)) continue;
+        totalRunCount += 1;
+      }
+      if (batch.length < COUNT_SCAN_BATCH_SIZE) break;
+      const last = batch[batch.length - 1]!;
+      scanCursor = { updatedAt: String(last['updated_at']), id: String(last['id']) };
     }
   }
 
-  // --- D. 同筛选口径 Case 总数（与 Case 分页完全一致） ---
+  // --- D. 同筛选口径 Case 总数（与 Case 分页完全一致；路径过滤走有界 Keyset 分批扫描防无界全表预扫） ---
   let totalCaseCount = 0;
   const caseBaseWhere = caseBaseConds.length > 0 ? `WHERE ${caseBaseConds.join(' AND ')}` : '';
   if (!hasPathFilter) {
@@ -229,12 +247,32 @@ export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComput
       .get(...caseBaseParams) as { cnt?: number } | undefined;
     totalCaseCount = Number(row?.cnt ?? 0);
   } else {
-    const candidateCases = db
-      .prepare(`SELECT c.project_root, c.config_json FROM cases c ${caseBaseWhere}`)
-      .all(...caseBaseParams) as Array<Record<string, unknown>>;
-    for (const c of candidateCases) {
-      if (!matchesBoardCasePathFilter(c, hasPathFilter, matchPathSet)) continue;
-      totalCaseCount += 1;
+    let scanCursor: { updatedAt: string; id: string } | null = null;
+    while (true) {
+      const conds = [...caseBaseConds];
+      const params = [...caseBaseParams];
+      if (scanCursor) {
+        conds.push('(c.updated_at < ? OR (c.updated_at = ? AND c.id > ?))');
+        params.push(scanCursor.updatedAt, scanCursor.updatedAt, scanCursor.id);
+      }
+      const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+      const batch = db
+        .prepare(
+          `SELECT c.id, c.updated_at, c.project_root, c.config_json
+           FROM cases c
+           ${where}
+           ORDER BY c.updated_at DESC, c.id ASC
+           LIMIT ?`,
+        )
+        .all(...params, COUNT_SCAN_BATCH_SIZE) as Array<Record<string, unknown>>;
+      if (batch.length === 0) break;
+      for (const c of batch) {
+        if (!matchesBoardCasePathFilter(c, hasPathFilter, matchPathSet)) continue;
+        totalCaseCount += 1;
+      }
+      if (batch.length < COUNT_SCAN_BATCH_SIZE) break;
+      const last = batch[batch.length - 1]!;
+      scanCursor = { updatedAt: String(last['updated_at']), id: String(last['id']) };
     }
   }
 

@@ -96,9 +96,9 @@ flowchart LR
 | UI 模块 | 职责边界 |
 | :--- | :--- |
 | `index.ts` / `react-mount.tsx` / `boot.ts` | `index.ts` 纯 `.ts` 零副作用导出纯逻辑/宿主桥/可观测性推导 API（供 `test:portable` 直跑）；`react-mount.tsx#mountReactBoard` 负责 React 19 `createRoot` 挂载；`boot.ts` 唯一浏览器自动挂载 |
-| `state-store.ts` / `controller.ts` / `rpc-queue.ts` | 纯状态、冻结不可变视图快照、双游标防截断合并、Case 权威版本比较、`<= 4` 并发与高优 `overseer_stop` 队列、无活跃退避与盲审安全 `afterPostId` 续拉、32 KiB 切片与筛选回滚 |
-| `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down（防失明粘性返回条）、TopBar/KPI/抽屉、Case 4 类出点/等待面板/模板微图/席位卡/时间线/独立占位区、Run 详情/归类折叠 `toolEvents`/`agy-acp` 用量摘要/着色 Diff/SafeMarkdown 与 `ContextPreviewModal` |
-| `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | 宿主主题、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审传递闭包、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
+| `state-store.ts` / `conversation-lanes.ts` / `controller.ts` / `rpc-queue.ts` | 纯状态、冻结不可变视图快照、根会话活跃置顶与历史可折叠泳道（含非盲审 OVSR 内部标题与跨视图未停稳计数）、双游标防截断合并与会话丢失降级、Case 权威版本比较、`<= 4` 并发与高优 `overseer_stop` 队列、无活跃退避与盲审安全 `afterPostId` 续拉、32 KiB 切片与筛选回滚 |
+| `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down（防失明粘性返回条）、TopBar/KPI/抽屉、`MasterList.tsx`/`MasterListCards.tsx` 根会话泳道与 Run 归属直达卡、分页剩余计数、Case 4 类出点/等待面板/模板微图/席位卡/时间线/独立占位区、Run 详情/归类折叠 `toolEvents`/`agy-acp` 用量摘要/着色 Diff/SafeMarkdown 与 `ContextPreviewModal` |
+| `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | Antigravity 宿主 32 项语义变量全联动与差量清理（WCAG AA 主色对比度 + 品牌强调/信息蓝分层）、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审传递闭包、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
 
 ### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
 
@@ -157,6 +157,8 @@ flowchart LR
 - **11 文件单层静态包同卷原子装配（Wave 5B）**：`scripts/bundle-manifest.ts` 为单一白名单真相源；`scripts/build.ts` 先执行 `checkVersionSync`，在暂存目录校验无符号链接、零禁用路径与 11 文件精确相等后再 `renameSync` 原子切换，失败自动恢复旧目录；仓根 `NOTICE` 基于 `esbuild` `metafile` 与 `pnpm-lock.yaml` 实测列明 `@modelcontextprotocol/ext-apps@1.7.5` 与 `zod@3.25.76` 完整许可声明且零本机路径泄漏。
 - **双静包规范 CLI 参数与启动诊断守卫（Wave 5B）**：`packages/platform/src/startup-guard.ts` 统一解析 `--plugin-root=`/`--plugin-data=` 与校验 4 类启动守卫标识（`PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE`），文本不硬编码 `node:sqlite`，满足 `run-mcp.mjs` 零 SQLite 引用与双入口统一诊断要求。
 - **React 19 最小渲染层与 AST 分层安全门禁（UI/UX 升级）**：`@ovsr/ui` 仅新增运行期内联依赖 `react` 与 `react-dom`（显式固定 `NODE_ENV="production"` 与 automatic JSX），零重型 UI/路由/状态库，其余 6 包保持纯 `.ts` 与服务端零 `node_modules`；`scripts/build-guards.ts#assertBoardHtmlIsolation` 升级为「自有源码全覆盖 AST 禁 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML` + 第三方来源白名单（仅 `react-dom` 豁免自身内部路径）+ AST `node:*` 检测（规避对象键 `{ node: x }` 误报）」，`tests/support/ts-ast.ts` 直接复用 `scripts/build-guards.ts#evaluateStaticStringExpression` 消除双写漂移；仓根 `NOTICE` 基于 `esbuild` `metafile` 实测列明 `react`、`react-dom`、`scheduler`、`@modelcontextprotocol/ext-apps` 与 `zod` 完整许可声明；Node 22 `.tsx` 集成测试统一使用 `esbuild` `platform: 'node'` + `createRequire` banner + `tests/support/react-dom-env.ts` 真实挂载（规避浏览器版 `scheduler` `MessageChannel` 事件循环挂起）。
+
+- **Antigravity 宿主主题全联动与多色板离线预览（UI/UX 抛光）**：`packages/ui/src/host-bridge.ts` 追踪已应用的宿主 CSS 变量并在切换主题时差量移除旧变量与过期 `#ovsr-host-fonts`、`packages/ui/src/board.css` 去除全部硬编码色并分离主题品牌强调色与语义信息蓝；离线预览 `scripts/ui-preview.ts` 与 `scripts/ui-preview-themes.ts` 内置 Default Dark、Default Light、Solarized Light、Catppuccin Latte、Custom Pastel Accent 5 套实机采样色板与多根会话/分页剩余场景，维持 `dist/board.html` 发行压缩体积 `<= 900 KiB` 与 `@ovsr/ui` 精确 22 项纯 `.ts` 运行时导出。
 
 - **纯 Node 零依赖 ZIP32 发行流水线、隔离实机与离线接管演练（Wave 6）**：`scripts/zip.ts` 仅依赖 `node:*` 实现确定性单卷 ZIP32 打包与严格解析校验；`scripts/release.ts` 集成 `checkVersionSync`、`assembleRelease`（含按 profile 区分纯净 `rules/AGENTS.md`）与 `verifyReleaseArchive`（复跑 `assertRuntimeBundleCodeAst` 与全文本路径泄漏扫描，失败即删归档与摘要）；`scripts/live.ts` 强制 `--profile=next` 隔离执行 `tests/live/`；`scripts/takeover-rehearsal.ts` 在隔离副本上完成排空、未释放 `unknown` 阻断、备份、验包切换与逐字节回退验证，严格止步于 Gate 6 人工 GA 审批点。
 
