@@ -641,7 +641,7 @@ function bootstrapPreviewBrowser(
     const topRow = el('div', { class: 'ov-preview-row' });
     const titleGroup = el('div', { class: 'ov-preview-brand' });
     titleGroup.appendChild(el('strong', {}, 'OVSR 看板离线原型预览'));
-    titleGroup.appendChild(el('span', { class: 'ov-preview-tag' }, `v${overseerVersion} · mountBoard`));
+    titleGroup.appendChild(el('span', { class: 'ov-preview-tag' }, `v${overseerVersion} · mountReactBoard`));
     topRow.appendChild(titleGroup);
 
     const scenarioSelect = el('select', { class: 'ov-preview-select', 'aria-label': '选择预览场景', 'data-preview-control': 'scenario-select' });
@@ -705,17 +705,18 @@ export async function buildUiPreview(options: BuildUiPreviewOptions = {}): Promi
   const scenarios = buildPreviewScenarios();
 
   const stdinContents = [
-    "import { mountBoard } from './packages/ui/src/index.ts';",
+    "import { mountReactBoard } from './packages/ui/src/react-mount.tsx';",
     `const SCENARIOS = ${serializeSafeJson(scenarios)};`,
     `const OVERSEER_VERSION = ${serializeSafeJson(OVERSEER_VERSION)};`,
     `const bootstrapPreviewBrowser = ${bootstrapPreviewBrowser.toString()};`,
-    'bootstrapPreviewBrowser(mountBoard, SCENARIOS, OVERSEER_VERSION);',
+    'bootstrapPreviewBrowser(mountReactBoard, SCENARIOS, OVERSEER_VERSION);',
     '',
   ].join('\n');
 
   const bundled = await esbuild.build({
     stdin: { contents: stdinContents, resolveDir: repoRoot, loader: 'js' },
-    bundle: true, platform: 'browser', format: 'iife', target: 'es2022', write: false,
+    bundle: true, platform: 'browser', format: 'iife', target: 'es2022', jsx: 'automatic',
+    define: { 'process.env.NODE_ENV': '"production"' }, write: false,
   });
 
   const jsOutput = bundled.outputFiles[0];

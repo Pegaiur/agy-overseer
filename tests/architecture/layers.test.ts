@@ -23,8 +23,17 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const MAX_FILE_LINES = 800;
 
-const FORBIDDEN_DOM_HTML_APIS = ['innerHTML', 'outerHTML', 'insertAdjacentHTML'] as const;
-const UI_ENTRY_FILES = new Set(['packages/ui/src/index.ts', 'packages/ui/src/boot.ts']);
+const FORBIDDEN_DOM_HTML_APIS = [
+  'innerHTML',
+  'outerHTML',
+  'insertAdjacentHTML',
+  'dangerouslySetInnerHTML',
+] as const;
+const UI_ENTRY_FILES = new Set([
+  'packages/ui/src/index.ts',
+  'packages/ui/src/boot.ts',
+  'packages/ui/src/react-mount.tsx',
+]);
 
 const EXPECTED_PACKAGES = ['drivers', 'mcp', 'platform', 'protocol', 'sidecar', 'store', 'ui'] as const;
 
@@ -47,7 +56,7 @@ const ALLOWED_EXTERNAL_DEPS: Readonly<Record<PackageDir, readonly string[]>> = {
   drivers: [],
   sidecar: [],
   mcp: [],
-  ui: ['@modelcontextprotocol/ext-apps', 'zod'],
+  ui: ['@modelcontextprotocol/ext-apps', 'react', 'react-dom', 'zod'],
 };
 
 const NODE_ALLOWED_PACKAGES = new Set<PackageDir>(['platform', 'store', 'drivers', 'sidecar', 'mcp']);
@@ -73,8 +82,17 @@ function validatePackageSource(
   const violations: SourceViolation[] = [];
   violations.push(...validateLineLimit(relFile, content));
 
+  if (relFile.endsWith('.tsx') && pkgDir !== 'ui') {
+    violations.push({
+      file: relFile,
+      rule: 'tsx-only-in-ui',
+      detail: `仅允许 @ovsr/ui 使用 .tsx 源码，包 @ovsr/${pkgDir} 严禁引入 .tsx 文件。`,
+    });
+  }
+
   const ast = inspectLayerAst(relFile, content);
-  violations.push(...validateRelativeExtensions(relFile, ast.specifiers));
+  const allowedCodeExtensions = pkgDir === 'ui' ? ['.ts', '.tsx'] : ['.ts'];
+  violations.push(...validateRelativeExtensions(relFile, ast.specifiers, allowedCodeExtensions));
 
   const allowedWorkspace = new Set(ALLOWED_WORKSPACE_DEPS[pkgDir]);
   const allowedExternal = new Set(ALLOWED_EXTERNAL_DEPS[pkgDir]);
@@ -313,7 +331,7 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
 
   for (const pkgDir of EXPECTED_PACKAGES) {
     const srcDir = path.join(REPO_ROOT, 'packages', pkgDir, 'src');
-    for (const filePath of collectSourceFiles(srcDir)) {
+    for (const filePath of collectSourceFiles(srcDir, ['.ts', '.tsx'])) {
       const relFile = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
       const content = fs.readFileSync(filePath, 'utf8');
       if (pkgDir === 'protocol') {
@@ -341,9 +359,16 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
   }
 
   for (const extraDir of ['scripts', 'tests']) {
-    for (const filePath of collectSourceFiles(path.join(REPO_ROOT, extraDir))) {
+    for (const filePath of collectSourceFiles(path.join(REPO_ROOT, extraDir), ['.ts', '.tsx'])) {
       const relFile = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
       const content = fs.readFileSync(filePath, 'utf8');
+      if (relFile.endsWith('.tsx')) {
+        violations.push({
+          file: relFile,
+          rule: 'tsx-only-in-ui',
+          detail: `${extraDir}/ 目录严禁存放 .tsx 文件。`,
+        });
+      }
       violations.push(...validateLineLimit(relFile, content));
       const ast = inspectLayerAst(relFile, content);
       violations.push(...validateRelativeExtensions(relFile, ast.specifiers));
@@ -517,6 +542,57 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
     ['packages/ui/src/b.ts', "import { a } from './a.ts'; export const b = a;\n"],
   ]);
   assert.ok(validateUiAcyclic(cyclicUi).some((v) => v.rule === 'ui-internal-cycle'));
+
+  // 6b. React 19 / .tsx 边界：自有 .tsx 含 dangerouslySetInnerHTML、innerHTML 或静态拼接计算键必被拦截；非 @ovsr/ui .tsx 与 react 依赖必被拦截
+  const badUiTsx = validatePackageSource(
+    'ui',
+    'packages/ui/src/BadView.tsx',
+    [
+      "import { useState } from 'react';",
+      'export function BadView({ html, el }: { html: string; el: Record<string, unknown> }) {',
+      "  const [x] = useState(html); el['innerHTML'] = x;",
+      "  Object.assign(el, { ['outer' + 'HTML']: x });",
+      '  return <div dangerouslySetInnerHTML={{ __html: x }} />;',
+      '}',
+    ].join('\n'),
+  );
+  assert.equal(badUiTsx.filter((v) => v.rule === 'ui-no-inner-html').length, 3);
+
+  assert.deepEqual(
+    validatePackageSource(
+      'ui',
+      'packages/ui/src/OkView.tsx',
+      [
+        "import { useSyncExternalStore } from 'react';",
+        "import { createRoot } from 'react-dom/client';",
+        "import { BoardApp } from './BoardApp.tsx';",
+        'export { useSyncExternalStore, createRoot, BoardApp };',
+      ].join('\n'),
+    ),
+    [],
+  );
+
+  assert.ok(
+    validatePackageSource(
+      'protocol',
+      'packages/protocol/src/Bad.tsx',
+      'export const x = <div />;\n',
+    ).some((v) => v.rule === 'tsx-only-in-ui'),
+  );
+  assert.ok(
+    validatePackageSource(
+      'mcp',
+      'packages/mcp/src/bad-react.ts',
+      "import React from 'react';\nvoid React;\n",
+    ).some((v) => v.rule === 'disallowed-external-dep'),
+  );
+  assert.ok(
+    validatePackageSource(
+      'sidecar',
+      'packages/sidecar/src/bad-tsx-import.ts',
+      "export * from './view.tsx';\n",
+    ).some((v) => v.rule === 'relative-ts-extension'),
+  );
 
   // 7. 相对导入缺失 .ts 后缀与超 800 行
   assert.ok(

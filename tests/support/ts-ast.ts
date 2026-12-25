@@ -171,18 +171,55 @@ export function inspectTsFileAst(
       if (forbiddenApis.includes(node.name.text)) {
         forbiddenDomHtmlSet.add(node.name.text);
       }
+    } else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      const evaluated = evaluateStaticStringExpression(node.argumentExpression);
+      if (evaluated && forbiddenApis.includes(evaluated)) {
+        forbiddenDomHtmlSet.add(evaluated);
+      }
+    } else if (ts.isJsxAttribute(node)) {
+      const attrName = ts.isIdentifier(node.name)
+        ? node.name.text
+        : `${node.name.namespace.text}:${node.name.name.text}`;
+      if (forbiddenApis.includes(attrName)) {
+        forbiddenDomHtmlSet.add(attrName);
+      }
     } else if (
-      ts.isElementAccessExpression(node) &&
-      node.argumentExpression &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
-      forbiddenApis.includes(node.argumentExpression.text)
+      ts.isPropertyAssignment(node) ||
+      ts.isShorthandPropertyAssignment(node) ||
+      ts.isPropertySignature(node) ||
+      ts.isPropertyDeclaration(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node)
     ) {
-      forbiddenDomHtmlSet.add(node.argumentExpression.text);
+      const propText = extractStaticPropertyName(node.name);
+      if (propText && forbiddenApis.includes(propText)) {
+        forbiddenDomHtmlSet.add(propText);
+      }
+    } else if (ts.isBindingElement(node)) {
+      if (node.propertyName) {
+        const propText = extractStaticPropertyName(node.propertyName);
+        if (propText && forbiddenApis.includes(propText)) {
+          forbiddenDomHtmlSet.add(propText);
+        }
+      }
+      if (ts.isIdentifier(node.name) && forbiddenApis.includes(node.name.text)) {
+        forbiddenDomHtmlSet.add(node.name.text);
+      }
     } else if (ts.isIdentifier(node)) {
       if (forbiddenApis.includes(node.text)) {
         forbiddenDomHtmlSet.add(node.text);
       }
       checkHostTools(node.text);
+    } else if (
+      (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
+      ts.isTemplateExpression(node)
+    ) {
+      const evaluated = evaluateStaticStringExpression(node);
+      if (evaluated !== null) {
+        checkForbiddenHtmlApi(evaluated);
+        checkHostTools(evaluated);
+      }
     } else if (
       ts.isStringLiteralLike(node) ||
       ts.isTemplateHead(node) ||
@@ -205,6 +242,40 @@ export function inspectTsFileAst(
     hasSetInterval,
     hasMountRootLookup,
   };
+}
+
+function evaluateStaticStringExpression(expr: ts.Expression): string | null {
+  if (ts.isParenthesizedExpression(expr)) {
+    return evaluateStaticStringExpression(expr.expression);
+  }
+  if (ts.isStringLiteralLike(expr)) {
+    return expr.text;
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = evaluateStaticStringExpression(expr.left);
+    const right = evaluateStaticStringExpression(expr.right);
+    return left !== null && right !== null ? left + right : null;
+  }
+  if (ts.isTemplateExpression(expr)) {
+    let out = expr.head.text;
+    for (const span of expr.templateSpans) {
+      const part = evaluateStaticStringExpression(span.expression);
+      if (part === null) return null;
+      out += part + span.literal.text;
+    }
+    return out;
+  }
+  return null;
+}
+
+function extractStaticPropertyName(name: ts.PropertyName): string | null {
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
+    return name.text;
+  }
+  if (ts.isComputedPropertyName(name)) {
+    return evaluateStaticStringExpression(name.expression);
+  }
+  return null;
 }
 
 /** 通用有向图 DFS 环检测，返回按发现顺序排列的闭合环路径列表。 */

@@ -317,14 +317,17 @@ async function compileStaticOutputs(
 
   const uiResult = await esbuild.build({
     entryPoints: [path.join(repoRoot, 'packages', 'ui', 'src', 'boot.ts')],
+    absWorkingDir: repoRoot,
     bundle: true,
     format: 'iife',
     platform: 'browser',
     target: 'es2022',
+    jsx: 'automatic',
     minify,
     write: false,
     metafile: true,
     define: {
+      'process.env.NODE_ENV': '"production"',
       __OVSR_BUILD_PROFILE__: JSON.stringify(profile),
     },
   });
@@ -337,7 +340,7 @@ async function compileStaticOutputs(
     'utf8',
   );
   const boardHtml = buildBoardHtmlDocument(profile, cssText, uiJsOutput.text);
-  assertBoardHtmlIsolation(boardHtml, uiJsOutput.text, cssText, uiResult.metafile);
+  assertBoardHtmlIsolation(boardHtml, uiJsOutput.text, cssText, uiResult.metafile, { repoRoot });
 
   return {
     mcpCode,

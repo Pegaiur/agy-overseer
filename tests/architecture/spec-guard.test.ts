@@ -21,7 +21,7 @@ const PLAN_NOTES_RE = /^docs\/plan-(.+)-notes\.md$/;
 const PLAN_MAIN_RE = /^docs\/plan-(.+)\.md$/;
 
 const REPO_DIR_PATH_PART =
-  '(?:packages|scripts|tests|docs|plugin|\\.github)\\/[A-Za-z0-9._/-]+\\.(?:ts|mts|mjs|js|json|md|css|yml|yaml)';
+  '(?:packages|scripts|tests|docs|plugin|\\.github)\\/[A-Za-z0-9._/-]+\\.(?:ts|tsx|mts|mjs|js|json|md|css|yml|yaml)';
 const REPO_ROOT_FILE_PART =
   '(?:tsconfig(?:\\.[A-Za-z0-9_-]+)?\\.json|package\\.json|pnpm-(?:workspace|lock)\\.yaml|(?:AGENTS|CONTRIBUTING|README(?:\\.zh-CN)?|INSTALL|CHANGELOG|SECURITY)\\.md)';
 const LOCAL_PATH_RE = new RegExp(

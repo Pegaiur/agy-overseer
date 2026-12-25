@@ -5,6 +5,9 @@
 ## 待跟进
 
 <!-- 施工期非阻塞审查意见与待收口事项的唯一清算口 -->
+- [Wave 2B] 收敛 `packages/ui/src/react-mount.tsx` 与 `packages/ui/src/index.ts` 中重复的宿主回调、轮询、布局与清理生命周期逻辑，消除双份漂移风险。
+- [Wave 2B] 在 UI 交互测试迁移中补齐 React 真实挂载、订阅状态更新与卸载（`root.unmount()`）交互测试覆盖（当前 Batch 1B 已验证 SSR 快照读取与静态门禁）。
+- [Wave 2/4] 收拢 `scripts/build-guards.ts#evaluateStaticStringExpression` 与 `tests/support/ts-ast.ts` 同名静态字符串求值辅助，避免门禁规则双写漂移。
 
 ## 偏离与调整
 
@@ -24,4 +27,5 @@
 
 ## 阻塞根因
 
-<!-- 若出现停滞或连续返工，记录根因与处置方案 -->
+- **React 19 `react-dom-client.production.js` 含 `{ node: node }` 对象字面量**：原最终 HTML 字符串子串检查 `html.includes('node:')` 触发误报，已在 `scripts/build-guards.ts#assertBrowserScriptHasNoNodeBuiltins` 升级为 AST 级 `node:*` 导入/`require`/非字面量动态加载/字符串字面量检测，既放行对象属性键又拦截 ``import(`node:${m}`)``。
+- **Node 中加载 `platform: 'browser'` 打包的 `react-dom/server` 会导致进程不退出**：浏览器版 `scheduler` 模块顶层创建 `new MessageChannel()` 持有活跃事件循环句柄。`tests/integration/ui-react-foundation.test.ts` 改用 `platform: 'node'` + `createRequire` banner 后 1.1s 正常退出（后续所有 Node 侧 `.tsx` SSR 集成测试均须沿用 `platform: 'node'`）。

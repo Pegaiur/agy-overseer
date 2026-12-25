@@ -25,7 +25,7 @@ const LIVE_PROBE_PATHS = [
   'tests/live/a/b/c.test.ts',
 ] as const;
 
-function collectTsFiles(dirPath: string): string[] {
+function collectTsFiles(dirPath: string, extensions: readonly string[] = ['.ts']): string[] {
   if (!fs.existsSync(dirPath)) return [];
   const result: string[] = [];
   for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
@@ -34,8 +34,8 @@ function collectTsFiles(dirPath: string): string[] {
     }
     const full = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
-      result.push(...collectTsFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      result.push(...collectTsFiles(full, extensions));
+    } else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext))) {
       result.push(full);
     }
   }
@@ -43,7 +43,8 @@ function collectTsFiles(dirPath: string): string[] {
 }
 
 function extractImportSpecifiers(filePath: string, content: string): string[] {
-  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS);
+  const scriptKind = filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2022, false, scriptKind);
   const specifiers: string[] = [];
 
   const visit = (node: ts.Node): void => {
@@ -185,13 +186,16 @@ test('tests/support/ 严禁反引测试文件', () => {
   assert.deepEqual(violations, [], `tests/support/ 存在反引测试：\n- ${violations.join('\n- ')}`);
 });
 
-test('生产源码 packages/*/src 严禁引用 tests/', () => {
+test('生产源码 packages/*/src（含 .tsx）严禁引用 tests/', () => {
   const packagesDir = path.join(REPO_ROOT, 'packages');
   const violations: string[] = [];
 
   for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    for (const filePath of collectTsFiles(path.join(packagesDir, entry.name, 'src'))) {
+    for (const filePath of collectTsFiles(path.join(packagesDir, entry.name, 'src'), [
+      '.ts',
+      '.tsx',
+    ])) {
       const rel = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
       const specs = extractImportSpecifiers(filePath, fs.readFileSync(filePath, 'utf8'));
       for (const spec of specs) {

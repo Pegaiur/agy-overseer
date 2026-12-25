@@ -121,11 +121,14 @@ test('仓外零 node_modules 临时目录运行打包后的 run-mcp.mjs 与 run-
     assert.ok(fs.existsSync(runSidecarPath));
     assert.ok(fs.existsSync(boardHtmlPath));
 
-    // 2. 校验 board.html 纯度与体积
+    // 2. 校验 board.html 纯度、React 19 生产态与体积
     const boardHtml = fs.readFileSync(boardHtmlPath, 'utf8');
     assert.ok(Buffer.byteLength(boardHtml, 'utf8') < 10 * 1024 * 1024);
-    assert.equal(boardHtml.includes('node:'), false);
-    assert.equal(boardHtml.includes('innerHTML'), false);
+    assert.equal(/['"`]node:[a-z0-9_/-]+/i.test(boardHtml), false);
+    assert.equal(boardHtml.includes('outerHTML'), false);
+    assert.equal(boardHtml.includes('insertAdjacentHTML'), false);
+    assert.equal(boardHtml.includes('.development.js'), false);
+    assert.ok(boardHtml.includes('react19'));
     for (const tool of HOST_ONLY_TOOL_NAMES) {
       assert.equal(boardHtml.includes(tool), false, `board.html 不得包含 ${tool}`);
     }

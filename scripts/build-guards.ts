@@ -1,5 +1,7 @@
 // scripts/build-guards.ts — 静态包 metafile / AST / HTML 结构与语法门禁断言
 
+import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
 import type { Metafile } from 'esbuild';
 import ts from 'typescript';
@@ -26,7 +28,33 @@ export const FORBIDDEN_DOM_HTML_APIS = Object.freeze([
   'innerHTML',
   'outerHTML',
   'insertAdjacentHTML',
+  'dangerouslySetInnerHTML',
 ] as const);
+
+/** 最终 dist/board.html 中强禁的 DOM HTML API（实测 react-dom 生产运行时不含 outerHTML/insertAdjacentHTML）。 */
+export const FORBIDDEN_FINAL_HTML_DOM_APIS = Object.freeze([
+  'outerHTML',
+  'insertAdjacentHTML',
+] as const);
+
+/** 允许打入 dist/board.html 的第三方 node_modules 包白名单（其余一律拒收）。 */
+export const ALLOWED_BOARD_THIRD_PARTY_PACKAGES: ReadonlySet<string> = new Set([
+  'react',
+  'react-dom',
+  'scheduler',
+  '@modelcontextprotocol/ext-apps',
+  '@modelcontextprotocol/sdk',
+  'zod',
+  'zod-to-json-schema',
+]);
+
+/** 仅允许 react-dom 内部包含 React 自身的 innerHTML / dangerouslySetInnerHTML 路径。 */
+const HTML_API_EXEMPT_THIRD_PARTY_PACKAGES: ReadonlySet<string> = new Set(['react-dom']);
+
+export interface AssertBoardHtmlIsolationOptions {
+  readonly repoRoot?: string;
+  readonly readSource?: (inputPath: string) => string;
+}
 
 interface BundleAstSummary {
   readonly staticImports: readonly string[];
@@ -39,6 +67,172 @@ interface BundleAstSummary {
 
 export function normalizePosix(filePath: string): string {
   return filePath.replaceAll('\\', '/');
+}
+
+const NODE_BUILTIN_SPECIFIER_RE = /^node:[a-z0-9_/-]*$/i;
+
+/** 校验浏览器脚本 AST 中严禁出现任何 node:* 内置模块导入、require、非字面量动态加载或字符串/模板字面量（规避 JS 对象属性名 `{ node: x }` 误报）。 */
+export function assertBrowserScriptHasNoNodeBuiltins(jsCode: string, filename = 'board.bundle.js'): void {
+  const ast = inspectBundleAst(jsCode, filename);
+  for (const spec of [...ast.staticImports, ...ast.dynamicImports, ...ast.requireCalls]) {
+    if (spec.startsWith('node:')) {
+      throw new Error(`[build:board.html] 浏览器看板严禁导入 node:*：${spec}`);
+    }
+  }
+  if (ast.nonLiteralModuleLoads.length > 0) {
+    throw new Error(
+      `[build:board.html] 浏览器看板严禁不可静态判定的模块加载表达式：${[...new Set(ast.nonLiteralModuleLoads)].join(', ')}。`,
+    );
+  }
+  for (const lit of ast.stringLiterals) {
+    if (NODE_BUILTIN_SPECIFIER_RE.test(lit.trim()) || /(?:^|[\s"'`(])node:[a-z0-9_/-]*/i.test(lit)) {
+      throw new Error(`[build:board.html] 浏览器看板脚本包含禁用 node:* 模块令牌：${lit}`);
+    }
+  }
+}
+
+/** 按完整路径段从 esbuild metafile 输入路径解析最后一个 node_modules 下的第三方包名（兼容 pnpm `.pnpm/.../node_modules/<pkg>/...` 与常规布局）。 */
+export function extractNodeModulePackageName(rawInput: string): string | null {
+  const segments = normalizePosix(rawInput).split('/');
+  const lastIdx = segments.lastIndexOf('node_modules');
+  if (lastIdx === -1 || lastIdx + 1 >= segments.length) return null;
+  const first = segments[lastIdx + 1];
+  if (!first) return null;
+  if (first.startsWith('@')) {
+    const second = segments[lastIdx + 2];
+    if (!second) return null;
+    return `${first}/${second}`;
+  }
+  return first;
+}
+
+/** 对编译期可确定的静态字符串拼接/括号/模板字面量求值，防止 `['inner' + 'HTML']` 绕过 AST 门禁。 */
+export function evaluateStaticStringExpression(expr: ts.Expression): string | null {
+  if (ts.isParenthesizedExpression(expr)) {
+    return evaluateStaticStringExpression(expr.expression);
+  }
+  if (ts.isStringLiteralLike(expr)) {
+    return expr.text;
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = evaluateStaticStringExpression(expr.left);
+    const right = evaluateStaticStringExpression(expr.right);
+    return left !== null && right !== null ? left + right : null;
+  }
+  if (ts.isTemplateExpression(expr)) {
+    let out = expr.head.text;
+    for (const span of expr.templateSpans) {
+      const part = evaluateStaticStringExpression(span.expression);
+      if (part === null) return null;
+      out += part + span.literal.text;
+    }
+    return out;
+  }
+  return null;
+}
+
+function resolveScriptKind(filename: string): ts.ScriptKind {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
+    return ts.ScriptKind.TS;
+  }
+  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+function extractPropertyNameText(name: ts.PropertyName): string | null {
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
+    return name.text;
+  }
+  if (ts.isComputedPropertyName(name)) {
+    return evaluateStaticStringExpression(name.expression);
+  }
+  return null;
+}
+
+/**
+ * 基于 TypeScript AST 扫描源码（支持 .ts/.tsx/.js/.jsx）中的禁用 DOM HTML 注入 API：
+ * 覆盖属性访问、下标访问（['innerHTML']）、JSX 属性（dangerouslySetInnerHTML）、对象键、解构、标识符与字符串/模板字面量。
+ */
+export function findForbiddenDomHtmlApisInAst(
+  code: string,
+  filename: string,
+  forbiddenApis: readonly string[] = FORBIDDEN_DOM_HTML_APIS,
+): string[] {
+  const sf = ts.createSourceFile(
+    filename,
+    code,
+    ts.ScriptTarget.ES2022,
+    false,
+    resolveScriptKind(filename),
+  );
+  const forbiddenSet = new Set(forbiddenApis);
+  const found = new Set<string>();
+
+  const checkExact = (name: string | null | undefined): void => {
+    if (name && forbiddenSet.has(name)) {
+      found.add(name);
+    }
+  };
+  const checkContains = (text: string): void => {
+    for (const api of forbiddenApis) {
+      if (text.includes(api)) {
+        found.add(api);
+      }
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAccessExpression(node)) {
+      checkExact(node.name.text);
+    } else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      checkExact(evaluateStaticStringExpression(node.argumentExpression));
+    } else if (ts.isJsxAttribute(node)) {
+      const attrName = ts.isIdentifier(node.name)
+        ? node.name.text
+        : `${node.name.namespace.text}:${node.name.name.text}`;
+      checkExact(attrName);
+    } else if (
+      ts.isPropertyAssignment(node) ||
+      ts.isShorthandPropertyAssignment(node) ||
+      ts.isPropertySignature(node) ||
+      ts.isPropertyDeclaration(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node)
+    ) {
+      checkExact(extractPropertyNameText(node.name));
+    } else if (ts.isBindingElement(node)) {
+      if (node.propertyName) {
+        checkExact(extractPropertyNameText(node.propertyName));
+      }
+      if (ts.isIdentifier(node.name)) {
+        checkExact(node.name.text);
+      }
+    } else if (ts.isIdentifier(node)) {
+      checkExact(node.text);
+    } else if (
+      (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
+      ts.isTemplateExpression(node)
+    ) {
+      const evaluated = evaluateStaticStringExpression(node);
+      if (evaluated !== null) {
+        checkContains(evaluated);
+      }
+    } else if (
+      ts.isStringLiteralLike(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node)
+    ) {
+      checkContains(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return [...found].sort();
 }
 
 function inspectBundleAst(code: string, filename: string): BundleAstSummary {
@@ -306,6 +500,7 @@ export function assertBoardHtmlIsolation(
   jsCode: string,
   cssText: string,
   metafile: Metafile,
+  options: AssertBoardHtmlIsolationOptions = {},
 ): void {
   const byteLength = Buffer.byteLength(html, 'utf8');
   if (byteLength <= 0 || byteLength >= MAX_BOARD_HTML_BYTES) {
@@ -369,19 +564,67 @@ export function assertBoardHtmlIsolation(
     true,
   );
 
-  const ast = inspectBundleAst(jsCode, 'board.bundle.js');
-  for (const spec of [...ast.staticImports, ...ast.dynamicImports]) {
-    if (spec.startsWith('node:')) {
-      throw new Error(`[build:board.html] 浏览器看板严禁导入 node:*：${spec}`);
+  const repoRoot = options.repoRoot ?? process.cwd();
+  const readSource =
+    options.readSource ??
+    ((rawInput: string): string => {
+      const absPath = path.isAbsolute(rawInput) ? rawInput : path.resolve(repoRoot, rawInput);
+      return fs.readFileSync(absPath, 'utf8');
+    });
+
+  for (const rawInput of Object.keys(metafile.inputs)) {
+    const input = normalizePosix(rawInput);
+
+    // 1. 严禁打入 React 等第三方开发版运行时（*.development.js / *.development.mjs / *.development.cjs）
+    if (/\.development\.[cm]?js$/i.test(input) || input.toLowerCase().includes('.development.js')) {
+      throw new Error(`[build:board.html] 禁止打入第三方开发版运行时：${input}`);
+    }
+
+    const thirdPartyPkg = extractNodeModulePackageName(input);
+    const isCodeFile = /\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/i.test(input);
+
+    if (thirdPartyPkg !== null) {
+      // 2. 第三方 node_modules 来源白名单
+      if (!ALLOWED_BOARD_THIRD_PARTY_PACKAGES.has(thirdPartyPkg)) {
+        throw new Error(
+          `[build:board.html] 禁止打入未授权第三方依赖 ${thirdPartyPkg}：${input}`,
+        );
+      }
+      if (!isCodeFile) continue;
+
+      const sourceCode = readSource(rawInput);
+      const apisToForbid = HTML_API_EXEMPT_THIRD_PARTY_PACKAGES.has(thirdPartyPkg)
+        ? FORBIDDEN_FINAL_HTML_DOM_APIS
+        : FORBIDDEN_DOM_HTML_APIS;
+      const thirdPartyHits = findForbiddenDomHtmlApisInAst(sourceCode, input, apisToForbid);
+      if (thirdPartyHits.length > 0) {
+        throw new Error(
+          `[build:board.html] 第三方包 ${thirdPartyPkg}（${input}）包含受禁 DOM HTML API：${thirdPartyHits.join(', ')}。`,
+        );
+      }
+      continue;
+    }
+
+    // 3. 自有源码（非 node_modules/）AST 全覆盖严禁 DOM HTML 注入 API
+    if (!isCodeFile) continue;
+    const ownSource = readSource(rawInput);
+    const ownHits = findForbiddenDomHtmlApisInAst(ownSource, input, FORBIDDEN_DOM_HTML_APIS);
+    if (ownHits.length > 0) {
+      throw new Error(
+        `[build:board.html] 自有源码 ${input} 严禁使用危险 DOM HTML API：${ownHits.join(', ')}。`,
+      );
     }
   }
-  for (const badApi of FORBIDDEN_DOM_HTML_APIS) {
+
+  assertBrowserScriptHasNoNodeBuiltins(jsCode, 'board.bundle.js');
+  const ast = inspectBundleAst(jsCode, 'board.bundle.js');
+  for (const badApi of FORBIDDEN_FINAL_HTML_DOM_APIS) {
     if (ast.propertyNames.includes(badApi)) {
       throw new Error(`[build:board.html] 浏览器看板 AST 检测到非法 DOM HTML API：${badApi}。`);
     }
   }
 
-  const forbiddenTokens = ['node:', ...FORBIDDEN_DOM_HTML_APIS, ...HOST_ONLY_TOOL_NAMES];
+  const forbiddenTokens = [...FORBIDDEN_FINAL_HTML_DOM_APIS, ...HOST_ONLY_TOOL_NAMES];
   for (const token of forbiddenTokens) {
     if (html.includes(token)) {
       throw new Error(`[build:board.html] 浏览器看板产物包含禁用令牌：${token}`);

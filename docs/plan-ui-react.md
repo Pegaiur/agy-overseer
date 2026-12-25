@@ -56,7 +56,7 @@
 - [x] **Batch 1A（纯 `.ts` 拆分与不可变快照，零行为回归）**：
   - 拆分 `packages/ui/src/controller.ts`（780 行）、`packages/ui/src/primitives.ts`（742 行）、`packages/ui/src/state-store.ts`（724 行，补充缓存不可变视图快照出口）与 `tests/architecture/layers.test.ts`（756 行，抽离公共 TS AST 辅助模块）
   - 通过单盲审、全量测试与构建后原子提交
-- [ ] **Batch 1B（React 19 底座、构建/安全门禁、`NOTICE`、`ui:preview` 适配与测试分层）**：
+- [x] **Batch 1B（React 19 底座、构建/安全门禁、`NOTICE`、`ui:preview` 适配与测试分层）**：
   - 为 `@ovsr/ui` 引入最小 React 19 依赖（`react`、`react-dom`、`@types/react`、`@types/react-dom`），更新 `packages/ui/tsconfig.json`（`jsx: "react-jsx"`、`src/**/*.tsx`、保持 `types: []`）
   - 更新 `scripts/build.ts` 与 `scripts/ui-preview.ts` 显式固定 `process.env.NODE_ENV = "production"` 与 automatic JSX
   - 升级 `scripts/build-guards.ts`、`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate5-bundle-11files.test.ts`
