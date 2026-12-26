@@ -4,7 +4,7 @@ import type {
   CaseState,
   CaseTemplate,
   DoneSignalPayload,
-  ExitEnvelope,
+  ExitClass,
   PendingWake,
   PostKind,
   RunAccess,
@@ -16,6 +16,7 @@ import type {
   WorkspaceKind,
   WorkspaceProbeResult,
 } from './domain.ts';
+import type { ProtocolExitEnvelope } from './exit-boundary.ts';
 import type {
   BeforeImageEvidence,
   DeliveredContextMetadata,
@@ -100,13 +101,19 @@ export interface StoreSettlementPortInput {
   readonly deliveryPayload?: Readonly<Record<string, unknown>> | null;
 }
 
+/** 单轨退出信封快照（保留 exitClass / triggerRunId 只读兼容别名）。 */
+export type ExitEnvelopeSnapshotPort = ProtocolExitEnvelope & {
+  readonly exitClass?: ExitClass;
+  readonly triggerRunId?: string;
+};
+
 export interface StoreSettlementPortResult {
   readonly caseId: string;
   readonly runId: string;
   readonly runStatus: TerminalRunStatus;
   readonly caseState: CaseState;
   readonly revision: number;
-  readonly exit: ExitEnvelope;
+  readonly exit: ExitEnvelopeSnapshotPort;
   readonly unresolvedRunIds: readonly string[];
   readonly refunded: boolean;
 }
@@ -199,7 +206,7 @@ export interface CaseStatusSnapshotPort {
   readonly currentQ: number;
   readonly activeRunCount: number;
   readonly unresolvedRunIds: readonly string[];
-  readonly exit: ExitEnvelope | null;
+  readonly exit: ExitEnvelopeSnapshotPort | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;

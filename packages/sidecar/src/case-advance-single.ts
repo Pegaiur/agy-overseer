@@ -61,7 +61,7 @@ export function buildSingleTemplateSettlementPlan(
           reviewBasis: ctx.reviewBasis,
           sameAsPreviousDelivery: ctx.sameAsPreviousDelivery,
           cycle,
-          deliveryPostId: txCtx.deliveryPostId ?? undefined,
+          // wait 分支交付按归档处理（effective: false），仅下方有效交付分支写入 anchor.deliveryPostId
           broadcastPostId: tc.broadcastPostId,
         });
         if (decision.kind === 'peer_action') {

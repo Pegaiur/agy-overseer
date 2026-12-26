@@ -4,6 +4,11 @@
 - 暂无未清算施工期非阻塞审查意见（方案双盲审全部 P0/P1 与高 ROI P2 已在开工前吸收进 `docs/plan-error-communication.md`）。
 
 ## 偏离与调整
+- **Wave 2 独立盲审收口（`gpt-expert`）**：
+  - 修复 P1-1：`case-advance.ts` 移除返工结算预传 `deliveryPostId`，`writes-advance.ts` 同步剔除未生效归档交付的 `deliveryPostId` 锚点，并在 `gate3-collaboration-kernel.test.ts` 补断言；
+  - 修复 P1-2：`exit-control-read.ts` 新增 `resolveVerifiedDeliveryPostId` / `resolveVerifiedSolicitPostId` 校验真实 Post ID，避免历史计数式 `current_v`/`current_q` 误升格为控制帖或其他案件帖 ID；
+  - 修复 P1-3：`wait-validate.ts#buildCompactExit` 优先按 `caseSnap.state === 'closed'` 与 `unresolvedRunIds` 应用闭案动作规则，补混合版本旧 Sidecar 闭案回归；
+  - 吸收 P2：同步更新 `docs/specs/kernel-store.md` 第 78/168 行历史措辞。
 - **Wave 1 独立盲审收口（`gpt-expert`）**：
   - 修复 P1：`acp-lifecycle-helpers.ts` 的 `deliveryUnconfirmed` 与 `deadline_exceeded` 提前返回分支在存在具体 `residualRisk` 时优先落 `resolveUnsettledStopReason({ residualRisk })` 并保留 `originalReason`，同步更新 `wave3-acp-stop-and-arbitration.test.ts` 与 `acp-core-and-images.test.ts`；
   - 吸收 P2：`settlement-diagnostics.ts` 抽共享 `resolveSidecarUnsettledReason` 并对齐 Store 绝不伪造 `originalStatus: 'unknown'`；`reasons.ts` Run 域补 `session_new_failed`、`child_exited_before_send`、`missing_baseline_commit` 并删未消费的 `CONFLICT_REASONS`。

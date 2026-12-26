@@ -359,7 +359,6 @@ export function settleRunAndAdvanceWithSavepointTx(
           stage: runStageInfo.stage,
           ...(runStageInfo.cycle !== undefined ? { cycle: runStageInfo.cycle } : {}),
           sourceRunId: run.id,
-          ...(deliveryPostId ? { deliveryPostId } : {}),
         },
       });
       db.prepare(`UPDATE cases SET state = 'waiting', reason = ?, revision = ?, updated_at = ? WHERE id = ?`)
@@ -378,6 +377,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     }
 
     // 2. 规划期（外层事务内、SAVEPOINT 外）：可恢复错误保留结算与交付事实，不标记 savepointRolledBack
+    let effectiveDeliveryCommitted = false;
     const commitEffectiveDeliveryV = (planOutcome: AdvancePlanOutcome | null | undefined): void => {
       if (!deliveryPostId) return;
       const waitReason = planOutcome?.transitionToWaiting?.exitFact.reason;
@@ -391,6 +391,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       const isValid = effectiveStatus === 'completed' && deliveryRequestedEffective && !invalidated;
       if (isValid && input.delivery) {
         currentV = deliveryPostId;
+        effectiveDeliveryCommitted = true;
         db.prepare(`UPDATE posts SET payload_json = ? WHERE id = ?`).run(
           JSON.stringify({ ...input.delivery.payload, effective: true }),
           deliveryPostId,
@@ -429,7 +430,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           stage: runStageInfo.stage,
           ...(runStageInfo.cycle !== undefined ? { cycle: runStageInfo.cycle } : {}),
           sourceRunId: run.id,
-          ...(deliveryPostId ? { deliveryPostId } : {}),
+          ...(effectiveDeliveryCommitted && deliveryPostId ? { deliveryPostId } : {}),
         },
       });
       db.prepare(`UPDATE cases SET state = 'waiting', reason = ?, revision = ?, updated_at = ? WHERE id = ?`)
@@ -509,12 +510,20 @@ export function settleRunAndAdvanceWithSavepointTx(
         ].filter((id, idx, arr) => arr.indexOf(id) === idx);
         const anchorBroadcastId =
           broadcastPostId !== null && plan.broadcast?.kind !== 'ask_gather' ? broadcastPostId : null;
+        const { deliveryPostId: rawDeliveryPostId, ...restAnchor } = rawFact.anchor;
+        const resolvedAnchorDeliveryId =
+          rawDeliveryPostId && !(deliveryPostId && !effectiveDeliveryCommitted && rawDeliveryPostId === deliveryPostId)
+            ? rawDeliveryPostId
+            : effectiveDeliveryCommitted && deliveryPostId
+              ? deliveryPostId
+              : undefined;
         const fact = buildProtocolExitFact({
           class: rawFact.class,
           reason: rawFact.reason,
           anchor: {
-            ...rawFact.anchor,
-            ...(deliveryPostId && !rawFact.anchor.deliveryPostId ? { deliveryPostId } : {}),
+            ...restAnchor,
+            ...(deliveryPostId && !rawFact.anchor.sourceRunId ? { sourceRunId: run.id } : {}),
+            ...(resolvedAnchorDeliveryId ? { deliveryPostId: resolvedAnchorDeliveryId } : {}),
             ...(anchorBroadcastId && !rawFact.anchor.broadcastPostId ? { broadcastPostId: anchorBroadcastId } : {}),
             ...(mergedQIds.length > 0 ? { questionPostIds: mergedQIds } : {}),
           },
@@ -751,7 +760,11 @@ export function settleRunAndAdvanceWithSavepointTx(
           stage: resPlan.stage,
           ...(resPlan.cycle !== undefined ? { cycle: resPlan.cycle } : {}),
           sourceRunId: run.id,
-          ...(deliveryPostId ?? resPlan.deliveryPostId ? { deliveryPostId: deliveryPostId ?? resPlan.deliveryPostId } : {}),
+          ...(effectiveDeliveryCommitted && deliveryPostId
+            ? { deliveryPostId }
+            : resPlan.deliveryPostId
+              ? { deliveryPostId: resPlan.deliveryPostId }
+              : {}),
           ...(resPlan.solicitPostId ? { solicitPostId: resPlan.solicitPostId } : {}),
           ...(broadcastPostId ? { broadcastPostId } : {}),
         },

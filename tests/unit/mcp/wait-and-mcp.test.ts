@@ -28,6 +28,24 @@ import {
 } from '@ovsr/mcp';
 import { createNonWorkerEnv } from '../../support/test-env.ts';
 
+function makeProtoExit(
+  reason: string,
+  overrides: Partial<NonNullable<CaseStatusSnapshotPort['exit']>> = {},
+): NonNullable<CaseStatusSnapshotPort['exit']> {
+  return {
+    class: 'converged',
+    exitClass: 'converged',
+    reason,
+    anchor: { stage: 'single' },
+    segment: 1,
+    revision: 2,
+    activeRunCount: 0,
+    unresolvedRunIds: [],
+    suggestedActions: [],
+    ...overrides,
+  };
+}
+
 function makeCaseSnap(overrides: Partial<CaseStatusSnapshotPort> = {}): CaseStatusSnapshotPort {
   return {
     caseId: 'case-1',
@@ -224,12 +242,13 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
         segment: 1,
         reason: 'run_unknown',
         unresolvedRunIds: ['run-unknown', 'run-unknown'],
+        // 模拟同 ipcMajor 旧 Sidecar（仅含旧 exitClass、缺 anchor、含 query_detail/retry）
         exit: {
           exitClass: 'fault',
           reason: 'run_unknown',
-          suggestedActions: ['query_detail', 'release', 'close'],
+          suggestedActions: ['query_detail', 'release', 'retry'],
           unresolvedRunIds: ['run-unknown'],
-        },
+        } as unknown as CaseStatusSnapshotPort['exit'],
       }),
     ],
     [
@@ -238,11 +257,7 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
         caseId: 'case-superseded',
         state: 'closed',
         segment: 2,
-        exit: {
-          exitClass: 'converged',
-          reason: 'new_seg_exit_must_not_leak',
-          suggestedActions: ['query_detail'],
-        },
+        exit: makeProtoExit('new_seg_exit_must_not_leak', { segment: 2, anchor: { stage: 'single', sourceRunId: 'run-s2' } }),
       }),
     ],
     [
@@ -251,11 +266,17 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
         caseId: 'case-closed',
         state: 'closed',
         segment: 1,
-        exit: {
-          exitClass: 'converged',
-          reason: 'single_completed',
-          suggestedActions: ['query_detail'],
-        },
+        exit: makeProtoExit('single_completed', { anchor: { stage: 'single', sourceRunId: 'run-closed', deliveryPostId: 9 } }),
+      }),
+    ],
+    [
+      'case-closed-unresolved',
+      makeCaseSnap({
+        caseId: 'case-closed-unresolved',
+        state: 'closed',
+        segment: 1,
+        unresolvedRunIds: ['run-ghost'],
+        exit: makeProtoExit('manual_close', { class: 'interrupted', exitClass: 'interrupted', unresolvedRunIds: ['run-ghost'], suggestedActions: ['release'] }),
       }),
     ],
   ]);
@@ -313,6 +334,7 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
         { kind: 'case', caseId: 'case-future', segment: 3 },
         { kind: 'case', caseId: 'case-missing-lock' },
         { kind: 'case', caseId: 'case-closed' },
+        { kind: 'case', caseId: 'case-closed-unresolved' },
       ],
     },
     { backend, pollFallbackMs: 20 },
@@ -331,11 +353,12 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
   // pending Run -> pending 且进入 nextWait
   assert.equal(byRef.get('run-pending')?.state, 'pending');
   assert.deepEqual(out.nextWait, { targets: [{ kind: 'run', runId: 'run-pending' }] });
-  // fault waiting Case -> awaiting_human，附合法精简 exit 与去重 unresolvedRunIds
+  // fault waiting Case -> awaiting_human，旧 Sidecar 缺 anchor 回退 waitId、剔 query_detail 且 retry -> resume
   const faultItem = byRef.get('case-fault.s1')!;
   assert.equal(faultItem.state, 'awaiting_human');
   assert.equal(faultItem.exit?.class, 'fault');
   assert.equal(faultItem.exit?.anchor, 'case-fault.s1');
+  assert.deepEqual(faultItem.exit?.suggestedActions, ['release', 'resume']);
   assert.deepEqual(faultItem.unresolvedRunIds, ['run-unknown']);
   // curSeg > targetSeg -> superseded，保留目标 waitId，绝不借用新段 exit
   const supItem = byRef.get('case-superseded.s1')!;
@@ -348,9 +371,21 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
   // mode=any 亦先完成全部隐式锁段，失败永久 error 不在终核重绑
   assert.equal(byRef.get('case-missing-lock')?.state, 'error');
   assert.equal(implicitLockCalls, 1, '锁段失败绝不得在终核阶段重查重绑');
-  // 同段 closed Case -> settled 且附精简 exit
-  assert.equal(byRef.get('case-closed.s1')?.state, 'settled');
-  assert.equal(byRef.get('case-closed.s1')?.exit?.class, 'converged');
+  // 同段 closed Case -> settled 且附新路径结构化 anchor，空 suggestedActions 省略键
+  const closedItem = byRef.get('case-closed.s1')!;
+  assert.equal(closedItem.state, 'settled');
+  assert.equal(closedItem.exit?.class, 'converged');
+  assert.deepEqual(closedItem.exit?.anchor, {
+    stage: 'single',
+    sourceRunId: 'run-closed',
+    deliveryPostId: 9,
+  });
+  assert.equal('suggestedActions' in (closedItem.exit ?? {}), false, '闭案空动作必须省略 suggestedActions 键');
+  // 同段带 unresolvedRunIds 的 closed Case -> 仅保留 ['release']
+  const closedUnresolvedItem = byRef.get('case-closed-unresolved.s1')!;
+  assert.equal(closedUnresolvedItem.state, 'settled');
+  assert.deepEqual(closedUnresolvedItem.unresolvedRunIds, ['run-ghost']);
+  assert.deepEqual(closedUnresolvedItem.exit?.suggestedActions, ['release']);
 
   // 终核重查绕过缓存：若终核阶段后端报错，不得拿旧缓存伪造终态
   let callIdx = 0;
@@ -405,7 +440,7 @@ test('overseer_wait 512 KiB 4 步精确 UTF-8 JSON-RPC 字节预算裁剪', () =
         class: 'fault' as const,
         reason: 'run_unknown',
         anchor: `case-${i}.s1`,
-        suggestedActions: ['query_detail', 'release', 'close'] as const,
+        suggestedActions: ['release', 'resume', 'close'] as const,
       },
       unresolvedRunIds: [`run-u-${i}`],
     })),
@@ -524,12 +559,7 @@ test('MCP 边界必填参 -32602、wait 截止线强制终核防旧缓存伪造�
       return null;
     },
     async queryCaseStatus(caseId) {
-      return makeCaseSnap({
-        caseId,
-        state: 'closed',
-        segment: 1,
-        exit: { exitClass: 'converged', reason: 'single_completed', suggestedActions: ['query_detail'] },
-      });
+      return makeCaseSnap({ caseId, state: 'closed', segment: 1, exit: makeProtoExit('single_completed') });
     },
   };
   const dedupOut = await runWaitOrchestrator(
@@ -578,10 +608,7 @@ test('MCP 边界必填参 -32602、wait 截止线强制终核防旧缓存伪造�
         caseId: 'c-future-mix',
         state: current === 1 ? 'running' : 'closed',
         segment: current,
-        exit:
-          current === 2
-            ? { exitClass: 'converged', reason: 'single_completed', suggestedActions: ['query_detail'] }
-            : null,
+        exit: current === 2 ? makeProtoExit('single_completed', { segment: 2 }) : null,
       });
     },
   };

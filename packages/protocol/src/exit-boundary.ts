@@ -1,7 +1,7 @@
 // packages/protocol/src/exit-boundary.ts — 规范 ProtocolExitFact / ProtocolExitEnvelope 与精确 suggestedActions 表（零 node:*、零 DOM）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
-import { isExitClass, type ExitClass } from './domain.ts';
+import { isExitClass, type CaseState, type ExitClass } from './domain.ts';
 import {
   CONVERGED_EXIT_REASON_SET,
   FAULT_EXIT_REASON_SET,
@@ -257,12 +257,19 @@ export function normalizeProtocolSuggestedActions(
  */
 export function computeProtocolSuggestedActions(input: {
   readonly exit: ProtocolExitFact;
+  readonly caseState?: CaseState;
   readonly unresolvedRunIds?: readonly string[];
   readonly blindReadyToPublish?: boolean;
   readonly isBlindOrMultiAskHuman?: boolean;
 }): readonly ProtocolSuggestedAction[] {
   const { exit } = input;
-  const hasUnresolved = Boolean(input.unresolvedRunIds && input.unresolvedRunIds.length > 0);
+  const hasUnresolved = Boolean(
+    input.unresolvedRunIds &&
+      input.unresolvedRunIds.some((id) => typeof id === 'string' && id.trim().length > 0),
+  );
+  if (input.caseState === 'closed') {
+    return hasUnresolved ? Object.freeze(['release'] as const) : Object.freeze([] as const);
+  }
   let base: ProtocolSuggestedAction[];
 
   if (exit.class === 'converged') {
@@ -315,6 +322,7 @@ export function computeProtocolSuggestedActions(input: {
 /** 构造规范 ProtocolExitEnvelope。 */
 export function buildProtocolExitEnvelope(input: {
   readonly fact: ProtocolExitFact;
+  readonly caseState?: CaseState;
   readonly segment: number;
   readonly revision: number;
   readonly activeRunCount: number;
@@ -325,6 +333,7 @@ export function buildProtocolExitEnvelope(input: {
   const unresolvedRunIds = dedupeStrings(input.unresolvedRunIds) ?? Object.freeze([]);
   const suggestedActions = computeProtocolSuggestedActions({
     exit: input.fact,
+    caseState: input.caseState,
     unresolvedRunIds,
     blindReadyToPublish: input.blindReadyToPublish,
     isBlindOrMultiAskHuman: input.isBlindOrMultiAskHuman,

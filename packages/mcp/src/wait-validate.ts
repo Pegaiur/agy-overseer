@@ -3,12 +3,13 @@
 import fs from 'node:fs';
 import {
   PROTOCOL_SUGGESTED_ACTIONS,
-  SUGGESTED_ACTIONS,
+  isExitClass,
+  parseProtocolExitFact,
   parseWaitId,
   type CaseStatusSnapshotPort,
+  type ExitClass,
   type ProtocolExitAnchor,
   type ProtocolSuggestedAction,
-  type SuggestedAction,
   type WaitCompactExit,
   type WaitCounts,
   type WaitItem,
@@ -140,22 +141,22 @@ export function validateWaitInput(raw: unknown): ValidatedWaitInput {
   return { targets, requestIds, mode, timeoutSec };
 }
 
-const ALL_WAIT_SUGGESTED_ACTIONS: ReadonlySet<string> = new Set([
-  ...SUGGESTED_ACTIONS,
-  ...PROTOCOL_SUGGESTED_ACTIONS,
-]);
+const PROTOCOL_WAIT_SUGGESTED_SET: ReadonlySet<string> = new Set(PROTOCOL_SUGGESTED_ACTIONS);
 
+/** 读边界动作归一化：主路径仅输出 PROTOCOL_SUGGESTED_ACTIONS，同 ipcMajor 旧 Sidecar 兼容转译 retry -> resume 并剔除 query_detail。 */
 function normalizeWaitSuggestedActions(
   actions: readonly string[] | undefined,
-): readonly (SuggestedAction | ProtocolSuggestedAction)[] {
+): readonly ProtocolSuggestedAction[] {
   if (!actions || actions.length === 0) return [];
-  const out: Array<SuggestedAction | ProtocolSuggestedAction> = [];
+  const out: ProtocolSuggestedAction[] = [];
   const seen = new Set<string>();
-  for (const a of actions) {
+  for (const raw of actions) {
     if (out.length >= 3) break;
-    if (!ALL_WAIT_SUGGESTED_ACTIONS.has(a) || seen.has(a)) continue;
-    seen.add(a);
-    out.push(a as SuggestedAction | ProtocolSuggestedAction);
+    if (typeof raw !== 'string') continue;
+    const mapped = raw === 'retry' ? 'resume' : raw;
+    if (!PROTOCOL_WAIT_SUGGESTED_SET.has(mapped) || seen.has(mapped)) continue;
+    seen.add(mapped);
+    out.push(mapped as ProtocolSuggestedAction);
   }
   return out;
 }
@@ -165,16 +166,33 @@ export function buildCompactExit(
   anchorWaitId: string,
 ): WaitCompactExit | undefined {
   if (!caseSnap.exit) return undefined;
-  const rawExit = caseSnap.exit as CaseStatusSnapshotPort['exit'] & {
-    readonly class?: CaseStatusSnapshotPort['exit'] extends { exitClass: infer C } ? C : never;
-    readonly anchor?: ProtocolExitAnchor;
-  };
-  const exitClass = rawExit.class ?? caseSnap.exit.exitClass;
-  const actions = normalizeWaitSuggestedActions(caseSnap.exit.suggestedActions);
+  const rawExit = caseSnap.exit as unknown as Record<string, unknown>;
+  const exitClass: ExitClass = isExitClass(rawExit['class'])
+    ? rawExit['class']
+    : isExitClass(rawExit['exitClass'])
+      ? rawExit['exitClass']
+      : 'needs_ruling';
+  const reason = caseSnap.exit.reason;
+  const rawAnchor = rawExit['anchor'];
+  let anchor: string | ProtocolExitAnchor;
+  if (rawAnchor && typeof rawAnchor === 'object' && !Array.isArray(rawAnchor)) {
+    anchor =
+      parseProtocolExitFact({ class: exitClass, reason, anchor: rawAnchor })?.anchor ?? anchorWaitId;
+  } else if (typeof rawAnchor === 'string' && rawAnchor.length > 0) {
+    anchor = rawAnchor;
+  } else {
+    anchor = anchorWaitId;
+  }
+  const actions: readonly ProtocolSuggestedAction[] =
+    caseSnap.state === 'closed'
+      ? caseSnap.unresolvedRunIds.length > 0
+        ? ['release']
+        : []
+      : normalizeWaitSuggestedActions(caseSnap.exit.suggestedActions);
   return {
     class: exitClass,
-    reason: caseSnap.exit.reason,
-    anchor: rawExit.anchor ?? anchorWaitId,
+    reason,
+    anchor,
     ...(actions.length > 0 ? { suggestedActions: actions } : {}),
   };
 }

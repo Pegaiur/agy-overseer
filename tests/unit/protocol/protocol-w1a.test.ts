@@ -7,18 +7,20 @@ import {
   CONVERGED_EXIT_REASON_SET,
   ContractError,
   ERROR_CODES,
-  EXIT_FACT_ALLOWED_KEYS,
   FAULT_EXIT_REASON_SET,
   INTERRUPTED_EXIT_REASON_SET,
   MAX_CONVERSATION_ID_LENGTH,
   POST_KINDS,
+  PROTOCOL_EXIT_ANCHOR_KEYS,
+  PROTOCOL_EXIT_FACT_KEYS,
   PUBLIC_ERROR_CODES,
   assertOptionalConversationId,
-  buildExitEnvelope,
-  buildExitFact,
   buildMcpErrorResultBranch,
+  buildProtocolExitEnvelope,
+  buildProtocolExitFact,
   canonicalIntent,
   classifyExitReason,
+  computeProtocolSuggestedActions,
   decideSingleSettlement,
   extractActorConversationId,
   formatReasonLabel,
@@ -30,10 +32,10 @@ import {
   lookupReviewBasisUnavailableReasonLabel,
   lookupRunReasonLabel,
   mapToPublicErrorCode,
-  normalizeLegacyWaitingExit,
   normalizeSingleDispatch,
   resolveUnsettledStopReason,
   sanitizeConversationId,
+  upgradeLegacyExitFactToProtocol,
 } from '@ovsr/protocol';
 import * as protocolUi from '@ovsr/protocol/ui';
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
@@ -79,33 +81,83 @@ test('公开 11 错误码、映射与封闭 14 字段 buildMcpErrorResultBranch'
   assert.deepEqual(branch.unresolvedRunIds, ['run-u1']);
 });
 
-test('ExitFact 严格白名单键剥离正文/路径/预览/问题且 ExitEnvelope 限 <=3 建议动作', () => {
+test('ProtocolExitFact 严格白名单键剥离正文/路径/预览/问题且 ProtocolExitEnvelope 区分闭案空动作与未释放 unknown', () => {
   assert.equal(POST_KINDS.length, 7);
-  const fact = buildExitFact({
-    exitClass: 'needs_ruling',
+  const fact = buildProtocolExitFact({
+    class: 'needs_ruling',
     reason: 'ask_human',
-    triggerRunId: 'run-1',
-    unresolvedRunIds: ['run-u1', 'run-u1'],
-    ...({
-      body: 'secret text',
-      path: 'C:/secret',
-      preview: 'snippet',
-      question: 'what should I do?',
-    } as Record<string, unknown>),
+    anchor: {
+      stage: 'single',
+      sourceRunId: 'run-1',
+      questionPostIds: [12, 12],
+      askerMemberIds: ['m1', 'm1'],
+      ...({
+        body: 'secret text',
+        path: 'C:/secret',
+        preview: 'snippet',
+        question: 'what should I do?',
+      } as Record<string, unknown>),
+    },
   });
 
   for (const key of Object.keys(fact)) {
-    assert.ok((EXIT_FACT_ALLOWED_KEYS as readonly string[]).includes(key), `越界键：${key}`);
+    assert.ok((PROTOCOL_EXIT_FACT_KEYS as readonly string[]).includes(key), `越界键：${key}`);
   }
-  assert.equal('body' in fact, false);
-  assert.equal('path' in fact, false);
-  assert.equal('preview' in fact, false);
-  assert.equal('question' in fact, false);
-  assert.deepEqual(fact.unresolvedRunIds, ['run-u1']);
+  for (const key of Object.keys(fact.anchor)) {
+    assert.ok((PROTOCOL_EXIT_ANCHOR_KEYS as readonly string[]).includes(key), `越界 anchor 键：${key}`);
+  }
+  assert.equal('body' in fact.anchor, false);
+  assert.equal('path' in fact.anchor, false);
+  assert.equal('preview' in fact.anchor, false);
+  assert.equal('question' in fact.anchor, false);
+  assert.deepEqual(fact.anchor.questionPostIds, [12]);
+  assert.deepEqual(fact.anchor.askerMemberIds, ['m1']);
 
-  const env = buildExitEnvelope(fact, ['query_detail', 'query_detail', 'release', 'resume', 'close']);
-  assert.equal(env.exitClass, 'needs_ruling');
-  assert.deepEqual(env.suggestedActions, ['query_detail', 'release', 'resume']);
+  // waiting + 未释放 unknown -> release 置首且 <=3
+  const envWaiting = buildProtocolExitEnvelope({
+    fact,
+    caseState: 'waiting',
+    segment: 1,
+    revision: 2,
+    activeRunCount: 0,
+    unresolvedRunIds: ['run-u1', 'run-u1'],
+  });
+  assert.equal(envWaiting.class, 'needs_ruling');
+  assert.deepEqual(envWaiting.unresolvedRunIds, ['run-u1']);
+  assert.deepEqual(envWaiting.suggestedActions, ['release', 'resume', 'close']);
+
+  // waiting + converged + single_completed -> 保留 ['close', 'resume']（严禁仅凭 converged 清空动作）
+  const waitingConverged = buildProtocolExitFact({
+    class: 'converged',
+    reason: 'single_completed',
+    anchor: { stage: 'rework', cycle: 1, sourceRunId: 'run-2', deliveryPostId: 20 },
+  });
+  assert.deepEqual(
+    computeProtocolSuggestedActions({ exit: waitingConverged, caseState: 'waiting' }),
+    ['close', 'resume'],
+  );
+
+  // closed 且无未释放 unknown -> 恒返 []
+  const envClosed = buildProtocolExitEnvelope({
+    fact: waitingConverged,
+    caseState: 'closed',
+    segment: 1,
+    revision: 2,
+    activeRunCount: 0,
+  });
+  assert.deepEqual(envClosed.suggestedActions, []);
+
+  // closed 但存在未释放 unknown -> 保留 unresolvedRunIds 且仅返 ['release']（绝不返 close/resume）
+  const envClosedUnresolved = buildProtocolExitEnvelope({
+    fact: waitingConverged,
+    caseState: 'closed',
+    segment: 1,
+    revision: 2,
+    activeRunCount: 0,
+    unresolvedRunIds: ['run-u2', 'run-u2'],
+  });
+  assert.deepEqual(envClosedUnresolved.unresolvedRunIds, ['run-u2']);
+  assert.deepEqual(envClosedUnresolved.suggestedActions, ['release']);
 });
 
 test('canonicalIntent 确定性递归排序、数组保序、剥离展示字段并严格区分 ephemeral 三态', () => {
@@ -183,22 +235,30 @@ test('normalizeSingleDispatch 归一化 single 派发（implement->write 其余 
   assert.equal(consult.ephemeralTriState, 'unspecified');
 });
 
-test('decideSingleSettlement 覆盖全部单任务结算与结算期间停止分支', () => {
-  // completed 无动作 / 合法 complete -> closed / converged / single_completed
-  const ok1 = decideSingleSettlement({ runId: 'r1', runStatus: 'completed' });
+test('decideSingleSettlement 覆盖全部单任务结算、锚点装配与结算期间停止分支', () => {
+  // completed 无动作 / 合法 complete -> closed / converged / single_completed + 关联有效 deliveryPostId
+  const ok1 = decideSingleSettlement({ runId: 'r1', memberId: 'm1', runStatus: 'completed', deliveryPostId: 10 });
   assert.equal(ok1.nextCaseState, 'closed');
   assert.equal(ok1.exitClass, 'converged');
   assert.equal(ok1.reason, 'single_completed');
+  assert.deepEqual(ok1.exit, {
+    class: 'converged',
+    reason: 'single_completed',
+    anchor: { stage: 'single', sourceRunId: 'r1', deliveryPostId: 10 },
+  });
 
   const ok2 = decideSingleSettlement({
     runId: 'r1',
     runStatus: 'completed',
     ovsrAction: { action: 'complete', outcome: 'changed', valid: true },
     stoppedDuringSettlement: true,
+    deliveryPostId: 11,
   });
   assert.equal(ok2.nextCaseState, 'closed', '结算期间收到停止但合法完成仍可关闭');
   assert.equal(ok2.exitClass, 'converged');
   assert.equal(ok2.reason, 'single_completed');
+  assert.equal(ok2.stoppedDuringSettlement, true);
+  assert.equal(ok2.exit.anchor.deliveryPostId, 11);
 
   // cancelled_before_send -> closed / interrupted / cancelled_before_send
   const cbs = decideSingleSettlement({
@@ -209,28 +269,39 @@ test('decideSingleSettlement 覆盖全部单任务结算与结算期间停止分
   assert.equal(cbs.nextCaseState, 'closed');
   assert.equal(cbs.exitClass, 'interrupted');
   assert.equal(cbs.reason, 'cancelled_before_send');
+  assert.equal(cbs.exit.anchor.stage, 'single');
+  assert.equal(cbs.exit.anchor.sourceRunId, 'r2');
 
-  // ask_human / 无效动作 -> waiting / needs_ruling
+  // ask_human -> waiting / needs_ruling / ask_human（挂 questionPostIds & askerMemberIds，不挂归档 deliveryPostId）
   const ask = decideSingleSettlement({
     runId: 'r3',
+    memberId: 'm1',
     runStatus: 'completed',
-    ovsrAction: { action: 'ask_human', valid: true },
+    ovsrAction: { action: 'ask_human', question: '请确认方向', valid: true },
+    deliveryPostId: 12,
+    questionPostId: 13,
   });
   assert.equal(ask.nextCaseState, 'waiting');
   assert.equal(ask.exitClass, 'needs_ruling');
   assert.equal(ask.reason, 'ask_human');
+  assert.deepEqual(ask.exit.anchor, {
+    stage: 'single',
+    sourceRunId: 'r3',
+    questionPostIds: [13],
+    askerMemberIds: ['m1'],
+  });
 
   const badAct = decideSingleSettlement({
     runId: 'r4',
     runStatus: 'completed',
     ovsrAction: { action: 'complete', outcome: 'C:/example/report.txt', valid: false },
+    deliveryPostId: 14,
   });
   assert.equal(badAct.nextCaseState, 'waiting');
   assert.equal(badAct.exitClass, 'needs_ruling');
   assert.equal(badAct.reason, 'invalid_action');
-  assert.equal(badAct.exitFact.action, undefined);
-  assert.equal(badAct.exitFact.outcome, undefined);
-  assert.equal(JSON.stringify(badAct.exitFact).includes('C:/example/report.txt'), false);
+  assert.equal(badAct.exit.anchor.deliveryPostId, undefined);
+  assert.equal(JSON.stringify(badAct.exit).includes('C:/example/report.txt'), false);
 
   // 未验证非枚举 outcome（即使未显式传 valid: false）同样归 invalid_action 且剥离原始文本
   const unverifiedOutcome = decideSingleSettlement({
@@ -239,40 +310,33 @@ test('decideSingleSettlement 覆盖全部单任务结算与结算期间停止分
     ovsrAction: { action: 'complete', outcome: 'C:/example/report.txt' },
   });
   assert.equal(unverifiedOutcome.reason, 'invalid_action');
-  assert.equal(unverifiedOutcome.exitFact.action, undefined);
-  assert.equal(unverifiedOutcome.exitFact.outcome, undefined);
-
-  // buildExitFact 直接拦截非法枚举与 invalid_action 原始动作文本
-  const strippedFact = buildExitFact({
-    exitClass: 'needs_ruling',
-    reason: 'invalid_action',
-    action: 'complete',
-    outcome: 'C:/example/report.txt',
-  });
-  assert.equal(strippedFact.action, undefined);
-  assert.equal(strippedFact.outcome, undefined);
+  assert.equal(JSON.stringify(unverifiedOutcome.exit).includes('C:/example/report.txt'), false);
 
   // blocked / failed / unknown -> waiting / fault / run_<status>
   for (const st of ['blocked', 'failed', 'unknown'] as const) {
-    const res = decideSingleSettlement({ runId: `r-${st}`, runStatus: st });
+    const res = decideSingleSettlement({ runId: `r-${st}`, runStatus: st, deliveryPostId: 99 });
     assert.equal(res.nextCaseState, 'waiting');
     assert.equal(res.exitClass, 'fault');
     assert.equal(res.reason, `run_${st}`);
+    assert.equal(res.exit.anchor.deliveryPostId, undefined);
+    assert.equal(res.exit.anchor.sourceRunId, `r-${st}`);
   }
 
-  // unknown 遇 stoppedDuringSettlement: true 严禁被抢占，恒落 waiting / fault / run_unknown 并保留标记与 unresolvedRunIds
+  // unknown 遇 stoppedDuringSettlement: true 严禁被抢占，恒落 waiting / fault / run_unknown 并保留外围 stoppedDuringSettlement 标记
   const unknownDuringStop = decideSingleSettlement({
     runId: 'r-unk-stop',
     runStatus: 'unknown',
     stoppedDuringSettlement: true,
-    unresolvedRunIds: ['r-unk-stop'],
   });
   assert.equal(unknownDuringStop.nextCaseState, 'waiting');
   assert.equal(unknownDuringStop.exitClass, 'fault');
   assert.equal(unknownDuringStop.reason, 'run_unknown');
-  assert.equal(unknownDuringStop.exitFact.stoppedDuringSettlement, true);
-  assert.deepEqual(unknownDuringStop.exitFact.unresolvedRunIds, ['r-unk-stop']);
-  assert.deepEqual(unknownDuringStop.exitEnvelope.unresolvedRunIds, ['r-unk-stop']);
+  assert.equal(unknownDuringStop.stoppedDuringSettlement, true);
+  assert.deepEqual(unknownDuringStop.exit, {
+    class: 'fault',
+    reason: 'run_unknown',
+    anchor: { stage: 'single', sourceRunId: 'r-unk-stop' },
+  });
 
   // 普通 cancelled -> waiting / interrupted / run_cancelled
   const cancelled = decideSingleSettlement({
@@ -293,20 +357,44 @@ test('decideSingleSettlement 覆盖全部单任务结算与结算期间停止分
   assert.equal(stopMid.nextCaseState, 'waiting');
   assert.equal(stopMid.exitClass, 'interrupted');
   assert.equal(stopMid.reason, 'stopped_during_settlement');
-  assert.equal(stopMid.exitFact.stoppedDuringSettlement, true);
+  assert.equal(stopMid.stoppedDuringSettlement, true);
 });
 
-test('legacy-compat.ts 读边界兼容：旧 waiting 缺 exit 保守 needs_ruling 与缺失 ephemeralTriState 幂等兼容', () => {
-  const legacyWait = normalizeLegacyWaitingExit({ caseReason: 'old_pause_reason' });
-  assert.equal(legacyWait.exitClass, 'needs_ruling');
+test('legacy-compat.ts 读边界兼容：历史 exitFact / 缺失出点升格 ProtocolExitFact 与缺失 ephemeralTriState 幂等兼容', () => {
+  const legacyWait = upgradeLegacyExitFactToProtocol({ caseReason: 'old_pause_reason' });
+  assert.equal(legacyWait.class, 'needs_ruling');
   assert.equal(legacyWait.reason, 'old_pause_reason');
+  assert.deepEqual(legacyWait.anchor, { stage: 'single' });
 
-  const unverifiedReview = normalizeLegacyWaitingExit({
+  const upgradedLegacyFault = upgradeLegacyExitFactToProtocol({
+    rawExit: { v: 1, exitClass: 'fault', reason: 'run_failed', triggerRunId: 'run-legacy-1' },
+    stage: 'single',
+  });
+  assert.deepEqual(upgradedLegacyFault, {
+    class: 'fault',
+    reason: 'run_failed',
+    anchor: { stage: 'single', sourceRunId: 'run-legacy-1' },
+  });
+
+  const unverifiedReview = upgradeLegacyExitFactToProtocol({
     caseReason: 'review_completed',
+    stage: 'review',
     allReviewersExplicitlyApproved: false,
   });
-  assert.equal(unverifiedReview.exitClass, 'needs_ruling');
+  assert.equal(unverifiedReview.class, 'needs_ruling');
   assert.equal(unverifiedReview.reason, 'review_unverified');
+
+  const closedFallback = upgradeLegacyExitFactToProtocol({
+    caseReason: null,
+    stage: 'single',
+    isClosed: true,
+    deliveryPostId: 7,
+  });
+  assert.deepEqual(closedFallback, {
+    class: 'converged',
+    reason: 'closed',
+    anchor: { stage: 'single', deliveryPostId: 7 },
+  });
 
   const legacyStored = JSON.stringify({ action: 'start', brief: 'hello' });
   const incomingUnspecified = canonicalIntent({ action: 'start', brief: 'hello' });

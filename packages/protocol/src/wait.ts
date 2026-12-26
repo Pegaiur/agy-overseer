@@ -1,6 +1,6 @@
 // packages/protocol/src/wait.ts — 5 态 overseer_wait / overseer_submit_wait 类型与 waitId 严格解析（零 node:*、零 DOM）
 
-import { ContractError, ERROR_CODES, type SuggestedAction } from './errors.ts';
+import { ContractError, ERROR_CODES } from './errors.ts';
 import type { ExitClass } from './domain.ts';
 import type { ProtocolExitAnchor, ProtocolSuggestedAction } from './exit-boundary.ts';
 
@@ -32,7 +32,7 @@ export interface WaitCompactExit {
   readonly class: ExitClass;
   readonly reason: string;
   readonly anchor?: string | ProtocolExitAnchor;
-  readonly suggestedActions?: readonly (SuggestedAction | ProtocolSuggestedAction)[];
+  readonly suggestedActions?: readonly ProtocolSuggestedAction[];
 }
 
 export interface WaitItem {

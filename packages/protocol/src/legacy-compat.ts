@@ -1,6 +1,6 @@
 // packages/protocol/src/legacy-compat.ts — 历史缺省读边界兼容（硬上限 <= 80 行，严禁向写路径扩散）
 
-import { buildExitEnvelope, buildExitFact, parseExitFact, type ExitClass, type ExitEnvelope } from './domain.ts';
+import { isExitClass, type ExitClass } from './domain.ts';
 import { buildProtocolExitFact, classifyExitReason, normalizeExitReasonToken, type ProtocolExitFact } from './exit-boundary.ts';
 import type { TurnStage } from './turn-context.ts';
 
@@ -8,26 +8,30 @@ function mapLegacyReason(rawReason: string | null | undefined, approved: boolean
   const raw = typeof rawReason === 'string' ? normalizeExitReasonToken(rawReason, 'legacy_waiting') : 'legacy_waiting';
   if (raw === 'review_completed') return { cls: approved ? 'converged' : 'needs_ruling', reason: approved ? 'review_approved' : 'review_unverified' };
   const reason = raw === 'rework_completed' ? 'rework_outcome_missing' : raw;
-  const cls: ExitClass = reason === 'legacy_waiting' || reason === 'rework_outcome_missing' ? 'needs_ruling' : classifyExitReason(reason);
-  return { cls, reason };
+  return { cls: reason === 'legacy_waiting' || reason === 'rework_outcome_missing' ? 'needs_ruling' : classifyExitReason(reason), reason };
 }
 
-/** 读边界 normalize-on-read：旧 waiting 按原因投影，缺/非法归 legacy_waiting，旧 review_completed / rework_completed 保守映射。 */
-export function normalizeLegacyWaitingExit(input: {
-  readonly rawExit?: unknown; readonly caseReason?: string | null;
-  readonly unresolvedRunIds?: readonly string[]; readonly allReviewersExplicitlyApproved?: boolean;
-}): ExitEnvelope {
-  const parsed = parseExitFact(input.rawExit), ok = input.allReviewersExplicitlyApproved === true;
-  if (parsed) {
-    const unresolved = input.unresolvedRunIds?.length ? input.unresolvedRunIds : parsed.unresolvedRunIds;
-    if (parsed.reason === 'review_completed' || parsed.reason === 'rework_completed') {
-      const m = mapLegacyReason(parsed.reason, ok);
-      return buildExitEnvelope(buildExitFact({ exitClass: m.cls, reason: m.reason, triggerRunId: parsed.triggerRunId, unresolvedRunIds: unresolved }));
-    }
-    return buildExitEnvelope(unresolved ? buildExitFact({ ...parsed, unresolvedRunIds: unresolved }) : parsed);
-  }
-  const m = mapLegacyReason(input.caseReason, ok);
-  return buildExitEnvelope(buildExitFact({ exitClass: m.cls, reason: m.reason, unresolvedRunIds: input.unresolvedRunIds }));
+/** 读边界升格历史 exitFact 或缺失结构化出点为规范 ProtocolExitFact（保留旧 review/rework_completed 兼容语义）。 */
+export function upgradeLegacyExitFactToProtocol(input: {
+  readonly rawExit?: unknown; readonly caseReason?: string | null; readonly stage?: TurnStage; readonly isClosed?: boolean;
+  readonly allReviewersExplicitlyApproved?: boolean; readonly cycle?: number; readonly deliveryPostId?: number; readonly solicitPostId?: number; readonly broadcastPostId?: number;
+}): ProtocolExitFact {
+  const ok = input.allReviewersExplicitlyApproved === true;
+  const raw = input.rawExit && typeof input.rawExit === 'object' && !Array.isArray(input.rawExit) ? (input.rawExit as Record<string, unknown>) : null;
+  let sourceRunId: string | undefined, mapped: { readonly cls: ExitClass; readonly reason: string };
+  if (raw && isExitClass(raw['exitClass']) && typeof raw['reason'] === 'string' && raw['reason'].length > 0) {
+    sourceRunId = typeof raw['triggerRunId'] === 'string' && raw['triggerRunId'].trim().length > 0 ? raw['triggerRunId'].trim() : undefined;
+    mapped = raw['reason'] === 'review_completed' || raw['reason'] === 'rework_completed'
+      ? mapLegacyReason(raw['reason'], ok)
+      : { cls: raw['exitClass'], reason: normalizeExitReasonToken(raw['reason'], 'legacy_waiting') };
+  } else if (input.isClosed) {
+    const reason = typeof input.caseReason === 'string' ? normalizeExitReasonToken(input.caseReason, 'closed') : 'closed';
+    mapped = { cls: classifyExitReason(reason, true), reason };
+  } else mapped = mapLegacyReason(input.caseReason, ok);
+  return buildProtocolExitFact({
+    class: mapped.cls, reason: mapped.reason,
+    anchor: { stage: input.stage ?? 'single', cycle: input.cycle, sourceRunId, deliveryPostId: input.deliveryPostId, solicitPostId: input.solicitPostId, broadcastPostId: input.broadcastPostId },
+  });
 }
 
 /** 读边界归一化历史 waiting / review_completed / rework_completed 为规范 ProtocolExitFact。 */
@@ -35,19 +39,14 @@ export function normalizeLegacyProtocolReason(input: {
   readonly reason: string | null | undefined; readonly stage: TurnStage; readonly allReviewersExplicitlyApproved?: boolean;
   readonly deliveryPostId?: number; readonly solicitPostId?: number; readonly broadcastPostId?: number;
 }): ProtocolExitFact {
-  const m = mapLegacyReason(input.reason, input.allReviewersExplicitlyApproved === true && Boolean(input.broadcastPostId));
-  return buildProtocolExitFact({
-    class: m.cls, reason: m.reason,
-    anchor: { stage: input.stage, deliveryPostId: input.deliveryPostId, solicitPostId: input.solicitPostId, broadcastPostId: input.broadcastPostId },
-  });
+  return upgradeLegacyExitFactToProtocol({ ...input, caseReason: input.reason, allReviewersExplicitlyApproved: input.allReviewersExplicitlyApproved === true && Boolean(input.broadcastPostId) });
 }
 
 /** 读边界跨端幂等兼容：旧控制帖缺 ephemeralTriState 仅对齐 unspecified / persistent，绝不模糊 ephemeral=true。 */
 export function isLegacyCompatibleCanonicalIntent(storedIntentJson: string, incomingIntentJson: string): boolean {
   if (storedIntentJson === incomingIntentJson) return true;
   try {
-    const stored = JSON.parse(storedIntentJson) as Record<string, unknown>;
-    const incoming = JSON.parse(incomingIntentJson) as Record<string, unknown>;
+    const stored = JSON.parse(storedIntentJson) as Record<string, unknown>, incoming = JSON.parse(incomingIntentJson) as Record<string, unknown>;
     if (!stored || typeof stored !== 'object' || !incoming || typeof incoming !== 'object') return false;
     if ('ephemeralTriState' in stored || incoming['ephemeralTriState'] === 'ephemeral') return false;
     const comparable: Record<string, unknown> = {};

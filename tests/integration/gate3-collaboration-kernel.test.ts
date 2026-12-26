@@ -194,6 +194,7 @@ test('Gate3-1：自主 review_loop 全闭环 I1->R1->I2->R2、rework_no_change�
     const st2 = store.queryCaseStatus(started2.caseId)!;
     assert.equal(st2.exit?.exitClass, 'needs_ruling');
     assert.equal(st2.exit?.reason, 'rework_no_change');
+    assert.equal(st2.exit?.anchor.deliveryPostId, undefined, 'rework_no_change 归档交付不得写入 anchor.deliveryPostId');
 
     // 3. direct 模式 live ReviewBasis 返工漏写 outcome -> rework_outcome_missing
     const liveDriver = createFakeDriver({
