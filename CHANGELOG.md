@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [5.2.0]
+
+### Added
+- **Query Conversation Attribution (`callerConversationId` & `conversationId`)**: Propagated read-only MCP actor identity to `overseer_query`, exposing `callerConversationId` on the `projects` view, hoisting `conversationId` onto `CaseStatusView`, projecting blind-safe `conversationId` onto `list` run entries, and preserving untruncated `conversationId` values under `compact` pagination budgets.
+- **Controlled Numeric `refs` Expansion & Full/Delta `ask_human` Guidance**: Allowed non-blind `ask_reply` turns to expand up to 16 same-case visible non-control numeric post references (`#N` / `N`, including `gather` `payload.replyPostIds` with cross-reference deduplication and existing `runsDir`/budget guards), and emitted concise `ask_human` format instructions in both full and delta non-inline multi-member prompts (strictly omitted on inline child turns).
+
+### Changed
+- **Tightened Write-Boundary `conversationId` Validation**: Unified JSON Schema and runtime validation on `dispatch`, `case(start)`, and `submit_wait` using a single-source Unicode code-point rule (`1–256` non-control, non-whitespace code points after trimming outer non-control whitespace); read-only query filters remain permissive for historical values.
+- **Slimmed `ask_reply` Prompts**: Omitted parent full `brief`, parent `imagePaths`/`images`, and duplicate parent `sourceRunId` injection on `via="ask_reply"` turns while attaching a single-line non-blind Case title and self-contained question reminders.
+- **End-to-End Parent/Child `deadlineAt` Alignment**: Computed parent run deadlines from a single source across `CaseEngine`, `PeerInlineHub`, `LaunchRunRequest`, and `driver-start-context.ts`, capped inline child run deadlines to parent `deadlineAt`, removed the 50ms lower clamp in `PeerInlineHub`, and enforced external `context.deadlineAt` across `codex-gpt` pre-send handshakes, paginated `project/list`, `turn/start` confirmation, runtime, silence probes, and empty-output final `thread/read` readbacks without deducting startup time from post-`onStarted` `hardTimeoutMs`.
+
+### Fixed
+- **Authoritative First-Bind `threadId` Conflict Enforcement (`binding-sync`)**: Delegated `syncRunBindingColumns` to `checkSessionAndMemoryConflicts` (covering unclosed cross-case persistent runs, blind-review generic redaction, and explicit custom `session_key` runs binding a new `threadId`), checked dual `threadId` + `sessionKey` candidates in member rosters, and prevented driver failure settlements from writing back `threadId` values rejected by `onBound`/`onBeforeSend`.
+- **Inline `PeerInlineHub` Re-Entrancy, `unknown` Guard, Interruptible Probe & Ordered Shutdown**: Added bidirectional same-case target re-entrancy protection (`BUSY/target_busy`) and blind-redacted `STALE_CONTROL/unresolved_runs` blocking in `reserveInlinePeerAskTx`; enforced a single absolute `askDeadlineAt` across interruptible bounded driver probes, post-reserve wait recomputation, and late-settlement rejection; wired HTTP disconnect (`res.once('close') && !res.writableEnded`) `AbortSignal` cancellation; and drained `PeerInlineHub` (`503 draining`, aborting probes/waiters and cancelling both active `#childWaiters` and late `#childToParent` children with bounded local stop settlement) before closing HTTP/Store during shutdown.
+- **Author Worktree Read-Only Isolation**: Isolated read-only reviewers, `ask_reply`, and inline child runs under case-owned author worktrees (covering `review_loop`, single/multi `workspaceMode="worktree"`, legacy `control(start)` intent fallback, and write-originated asks) back to `sourceCheckoutRoot + caseCwdRel` while preserving explicit read-only `workspace.mode="reuse"` mounts (including scoped consults) and `ReviewBasis: frozen` diffs, and prevented `finalizeRunDeliveryArtifacts` from writing bogus `ReviewBasis: live` while preserving `report.md` archival.
+
 ## [5.1.0]
 
 ### Added
