@@ -20,4 +20,5 @@
 ## 暂缓
 
 <!-- 在此追加当前决定延后的想法 -->
+- [2026-12-26] [跨 AGY 非 OVSR 会话发现 Radar] 针对尚未调用过 OVSR 的纯 AGY 兄弟窗口发现需求暂缓立项：Phase 0 实机已证伪官方 `agy conversations list`（1.6.1 仅返回截至旧日期的存量会话，不覆盖当前 Desktop `.db` 会话），且 `transcript.jsonl` 首步无结构化工作区头，单插件默认扫 `brain/` 实质扩张跨项目隐私边界并缺乏逐请求 Worker 隔离证明；重启前置条件：待宿主提供官方可靠的工作区归属数据源及调用者隔离依据后，再按 Tier 2 结合 `docs/specs/runtime-packaging.md` 重新评估。
 - [2026-12-26] [v4→v5 审计 P2-P3 观察债] 按需随对应模块迭代清偿：ACP 平铺配置更新、Codex `observed` 对象态摘要、AGY Wire 用量回退边界、`createWorktree` 同仓串行锁、`worktree-retention` 只读容量告警与 `dispatch advisories` 决断（`packages/sidecar/src/board-service.ts`）、`runDoctor` 6 项平台只读诊断与 CLI 入口评估（`packages/platform/src/doctor.ts`）、`sidecar-launcher` `cwd: os.tmpdir()` 与 `.git` 祖先锚点、`.done` watcher 过滤与重绑、同代小版本空闲轮换及 UI UTF-8 字节进度与中文映射

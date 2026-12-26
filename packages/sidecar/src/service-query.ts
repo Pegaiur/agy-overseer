@@ -4,6 +4,7 @@ import {
   ContractError,
   ERROR_CODES,
   QUERY_VIEW_LIMIT_BOUNDS,
+  extractActorConversationId,
   findDisallowedQueryKeys,
   isQueryViewName,
   type CaseState,
@@ -84,13 +85,14 @@ function validateSidecarQueryLimit(view: QueryViewName, rawLimit: unknown): void
 /** 统一处理全部 10 个 overseer_query 视图（共用声明式视图参数白名单、全出口盲审过滤、热读 workers.json 与离线 reconcile）。 */
 export async function handleFullQueryView(params: {
   readonly input: Record<string, unknown>;
+  readonly actor?: Readonly<Record<string, unknown>>;
   readonly store: StoreHandle;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly reconcileOptions?: ReconcileCodexOptions;
   readonly runsDir?: string;
 }): Promise<unknown> {
-  const { input, store, drivers, workersLoader, reconcileOptions, runsDir } = params;
+  const { input, actor, store, drivers, workersLoader, reconcileOptions, runsDir } = params;
   const rawView = asOptStr(input['view']) ?? 'projects';
   if (!isQueryViewName(rawView)) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `不支持的 query view=${rawView}。`, {
@@ -247,13 +249,16 @@ export async function handleFullQueryView(params: {
       const workersSnapshot = includeWorkers
         ? ((await loader.buildCatalogProjection(drivers)) as unknown as Readonly<Record<string, unknown>>)
         : undefined;
-      return store.queryProjectsView({
-        projectId: asOptStr(input['projectId']),
-        projectPath,
-        includeActivity: asOptBool(input['includeActivity']),
-        includeWorkers,
-        workersSnapshot,
-      });
+      return {
+        ...store.queryProjectsView({
+          projectId: asOptStr(input['projectId']),
+          projectPath,
+          includeActivity: asOptBool(input['includeActivity']),
+          includeWorkers,
+          workersSnapshot,
+        }),
+        callerConversationId: extractActorConversationId(actor),
+      };
     }
 
     case 'reconcile': {

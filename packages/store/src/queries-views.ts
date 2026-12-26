@@ -167,6 +167,7 @@ export interface QueryListRunsOptions {
 export interface CompactRunListItem {
   readonly runId: string;
   readonly caseId: string;
+  readonly conversationId: string | null;
   readonly segment: number;
   readonly memberId: string;
   readonly adapter: string;
@@ -182,13 +183,18 @@ export interface CompactRunListItem {
   readonly endedAt: string | null;
 }
 
+/** view='list' full 专属投影：在盲审过滤后的 RunStatusView 上附加所属 Case 创建归属，不改动共享 RunStatusView。 */
+export type FullRunListItem = (RunStatusView & { readonly threadId?: string }) & {
+  readonly conversationId: string | null;
+};
+
 /** view='list'：支持 projectId / projectPath 多维度过滤、compact 6144B 缩页重算游标、盲审过滤。 */
 export function queryListRunsView(
   db: SqliteDatabaseLike,
   options: QueryListRunsOptions = {},
 ): {
   readonly asOf: string;
-  readonly runs: readonly (CompactRunListItem | RunStatusView)[];
+  readonly runs: readonly (CompactRunListItem | FullRunListItem)[];
   readonly nextCursor: string | null;
   readonly blockedBy: readonly string[];
 } {
@@ -258,6 +264,7 @@ export function queryListRunsView(
     const batch = db
       .prepare(
         `SELECT r.*,
+                c.conversation_id AS _case_conversation_id,
                 c.project_root AS _case_project_root,
                 c.config_json AS _case_config_json,
                 w.checkout_root AS _ws_checkout_root,
@@ -327,7 +334,11 @@ export function queryListRunsView(
         ? queryRunStatusView(db, String(r['id']), viewer)!
         : queryRunStatusRead(db, String(r['id']), viewer)!;
     const filtered = filterRunStatusForViewer(base, ctx, viewer);
-    if (detail === 'full') return filtered;
+    const conversationId = (r['_case_conversation_id'] as string | null) ?? null;
+    if (detail === 'full') {
+      const fullItem: FullRunListItem = { ...filtered, conversationId };
+      return fullItem;
+    }
 
     const resultObj = typeof r['result_json'] === 'string' ? parseJsonObject(r['result_json']) : null;
     const rawPreview =
@@ -340,6 +351,7 @@ export function queryListRunsView(
     const compactItem: CompactRunListItem = {
       runId: filtered.runId,
       caseId: filtered.caseId,
+      conversationId,
       segment: filtered.segment,
       memberId: filtered.memberId,
       adapter: filtered.adapter,
@@ -387,6 +399,7 @@ export interface CompactCaseListItem {
   readonly caseId: string;
   readonly template: CaseTemplate;
   readonly projectId: string;
+  readonly conversationId: string | null;
   readonly title: string;
   readonly state: CaseState;
   readonly reason: string | null;
@@ -503,6 +516,7 @@ export function queryCaseListView(
         caseId: full.caseId,
         template: full.template,
         projectId: full.projectId,
+        conversationId: full.conversationId,
         title: full.title,
         state: full.state,
         reason: full.reason,

@@ -187,7 +187,7 @@ export class SidecarService {
       case 'stop':
         return await this.#handleStop(input);
       case 'query':
-        return await this.#handleQuery(input);
+        return await this.#handleQuery(input, req.actor);
       case 'open_board':
         return await handleOpenBoard({
           input,
@@ -694,9 +694,13 @@ export class SidecarService {
     });
   }
 
-  async #handleQuery(input: Record<string, unknown>): Promise<unknown> {
+  async #handleQuery(
+    input: Record<string, unknown>,
+    actor?: Readonly<Record<string, unknown>>,
+  ): Promise<unknown> {
     return await handleFullQueryView({
       input,
+      actor,
       store: this.#store,
       drivers: this.#drivers,
       workersLoader: this.#workersLoader,

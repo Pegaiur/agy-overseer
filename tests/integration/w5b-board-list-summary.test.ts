@@ -284,6 +284,66 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
     assert.equal(agyAllInvalid['conversationId'], null);
     assert.equal(agyAllInvalid['hasConversationContext'], false);
 
+    // B2. overseer_query(view='projects') 同 MCP 交替 _meta / baseActor 透传 callerConversationId（零串号、不动参数白名单）
+    const projMetaA = await callToolData(
+      mcpNoConv,
+      55,
+      'overseer_query',
+      { view: 'projects' },
+      { 'antigravity.google/root_conversation_id': '  conv-meta-A  ' },
+    );
+    assert.equal(projMetaA['callerConversationId'], 'conv-meta-A');
+
+    const projMetaB = await callToolData(
+      mcpNoConv,
+      56,
+      'overseer_query',
+      { view: 'projects' },
+      { 'antigravity.google/conversation_id': 'conv-meta-B' },
+    );
+    assert.equal(projMetaB['callerConversationId'], 'conv-meta-B');
+
+    const projNoMeta = await callToolData(mcpNoConv, 57, 'overseer_query', { view: 'projects' });
+    assert.equal(projNoMeta['callerConversationId'], null);
+
+    const projInvalidMeta = await callToolData(
+      mcpNoConv,
+      58,
+      'overseer_query',
+      { view: 'projects' },
+      {
+        'antigravity.google/root_conversation_id': 'bad\nid',
+        'antigravity.google/conversation_id': 'has space',
+        conversationId: 'a\x00b',
+      },
+    );
+    assert.equal(projInvalidMeta['callerConversationId'], null);
+
+    // 合法 baseActor：无 _meta 与全非法 _meta 均安全回退 baseActor；合法 _meta 覆盖 baseActor；空白 baseActor 返 null 不抛错
+    const projBaseDefault = await callToolData(mcpWithConv, 59, 'overseer_query', { view: 'projects' });
+    assert.equal(projBaseDefault['callerConversationId'], 'conv-1');
+
+    const projBaseFallbackInvalidMeta = await callToolData(
+      mcpWithConv,
+      60,
+      'overseer_query',
+      { view: 'projects' },
+      { 'antigravity.google/conversation_id': 'invalid\tid', conversationId: 'bad space' },
+    );
+    assert.equal(projBaseFallbackInvalidMeta['callerConversationId'], 'conv-1');
+
+    const projBaseOverride = await callToolData(
+      mcpWithConv,
+      61,
+      'overseer_query',
+      { view: 'projects' },
+      { 'antigravity.google/conversation_id': 'conv-override' },
+    );
+    assert.equal(projBaseOverride['callerConversationId'], 'conv-override');
+
+    const projBlankBase = await callToolData(mcpBlankConv, 62, 'overseer_query', { view: 'projects' });
+    assert.equal(projBlankBase['callerConversationId'], null);
+
     // C. scope='conversation' / projectPath / adapter 过滤同步作用于计数与同筛选总数
     const convScoped = await callToolData(mcpWithConv, 6, 'overseer_board_list', {
       scope: 'conversation',

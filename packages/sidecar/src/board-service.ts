@@ -3,6 +3,7 @@
 import {
   ContractError,
   ERROR_CODES,
+  extractActorConversationId,
   type BoardWorkspaceProjection,
   type DriverRegistryPort,
 } from '@ovsr/protocol';
@@ -161,9 +162,8 @@ export async function handleOpenBoard(params: {
   const { input, actor, sessionRoot, instanceId, store, drivers, workersLoader, runsDir } = params;
   assertClosedKeys(input, new Set<string>(), 'open_board');
 
-  const rawActorConversationId =
-    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
-  const hasConversationContext = rawActorConversationId.length > 0;
+  const actorConversation = extractActorConversationId(actor);
+  const hasConversationContext = actorConversation !== null;
 
   const [wsBundle, workersCatalog] = await Promise.all([
     Promise.resolve(loadBoardWorkspacesWithFocus(store, sessionRoot)),
@@ -176,7 +176,7 @@ export async function handleOpenBoard(params: {
 
   return {
     instanceId,
-    conversationId: rawActorConversationId || null,
+    conversationId: actorConversation,
     asOf: board.asOf,
     workspaces: wsBundle.workspaces,
     worktreeBuffer: wsBundle.worktreeBuffer,
@@ -237,13 +237,12 @@ export async function handleBoardList(params: {
     BOARD_DEFAULT_LIMIT;
   const includeCatalog = asOptionalStrictBoolean(input['includeCatalog'], 'includeCatalog') ?? true;
 
-  const rawActorConversationId =
-    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
-  const hasConversationContext = rawActorConversationId.length > 0;
+  const actorConversation = extractActorConversationId(actor);
+  const hasConversationContext = actorConversation !== null;
   const effectiveScope: 'all' | 'conversation' =
     rawScope === 'conversation' && hasConversationContext ? 'conversation' : 'all';
   const actorConversationId =
-    effectiveScope === 'conversation' ? rawActorConversationId : undefined;
+    effectiveScope === 'conversation' ? (actorConversation ?? undefined) : undefined;
 
   const catalogFields = includeCatalog
     ? await (async () => {
@@ -273,7 +272,7 @@ export async function handleBoardList(params: {
   });
 
   return {
-    conversationId: rawActorConversationId || null,
+    conversationId: actorConversation,
     asOf: board.asOf,
     runs: board.runs,
     cases: board.cases,

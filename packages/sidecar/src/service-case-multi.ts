@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import {
   ContractError,
   ERROR_CODES,
+  assertOptionalConversationId,
   compileCasePlan,
+  extractActorConversationId,
   isLegacyCompatibleCanonicalIntent,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
@@ -140,7 +142,10 @@ export async function handleMultiTemplateCaseStart(params: {
     codexDefaultEphemeral: codexDefaultEphemeralVal,
     threadId: asOptStr(input['threadId']),
     actorSubject: asOptStr(input['actorSubject']) ?? asOptStr(actorObj['subject']),
-    conversationId: asOptStr(input['conversationId']) ?? asOptStr(actorObj['conversationId']),
+    conversationId:
+      assertOptionalConversationId(input['conversationId'], 'conversationId') ??
+      extractActorConversationId(actor) ??
+      undefined,
   });
 
   const rawConfigObj =

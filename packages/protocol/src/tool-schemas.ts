@@ -1,7 +1,15 @@
 // packages/protocol/src/tool-schemas.ts — 5 个无头核心 MCP 工具的规范 JSON Schema（仅由 tools.ts 消费，严禁 UI 导入）
 
+import { MAX_CONVERSATION_ID_LENGTH } from './conversation-id.ts';
 import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { QUERY_VIEWS, QUERY_VIEW_LIMIT_BOUNDS } from './query-views.ts';
+
+/** 外部写入口（dispatch / case(start) / submit_wait）共享的 conversationId Schema 片段。 */
+export const CONVERSATION_ID_WRITE_SCHEMA = Object.freeze({
+  type: 'string',
+  minLength: 1,
+  maxLength: MAX_CONVERSATION_ID_LENGTH,
+});
 
 const DRIVER_ADAPTER_ENUM = Object.freeze([...CANONICAL_DRIVER_IDS]);
 
@@ -105,7 +113,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     memoryKey: Object.freeze({ type: 'string' }),
     maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
     actorSubject: Object.freeze({ type: 'string' }),
-    conversationId: Object.freeze({ type: 'string' }),
+    conversationId: CONVERSATION_ID_WRITE_SCHEMA,
   }),
   anyOf: Object.freeze([
     Object.freeze({ required: Object.freeze(['brief']) }),
@@ -183,7 +191,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         sessionKey: Object.freeze({ type: 'string' }),
         memoryKey: Object.freeze({ type: 'string' }),
         actorSubject: Object.freeze({ type: 'string' }),
-        conversationId: Object.freeze({ type: 'string' }),
+        conversationId: CONVERSATION_ID_WRITE_SCHEMA,
       }),
       required: Object.freeze(['action', 'requestId', 'brief']),
       additionalProperties: false,

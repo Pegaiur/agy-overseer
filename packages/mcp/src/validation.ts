@@ -5,6 +5,7 @@ import {
   ERROR_CODES,
   QUERY_ALL_KEYS,
   QUERY_VIEW_LIMIT_BOUNDS,
+  assertOptionalConversationId,
   findDisallowedQueryKeys,
   inferDispatchDefaultPurpose,
   isQueryViewName,
@@ -371,7 +372,7 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   assertExclusiveWorkspaceSelectors(projectPath, cwd, projectId);
   assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
   assertOptionalString(obj['actorSubject'], 'actorSubject');
-  assertOptionalString(obj['conversationId'], 'conversationId');
+  wrapProtocolValidation(() => assertOptionalConversationId(obj['conversationId'], 'conversationId'));
 
   if (obj['prompt'] === undefined) {
     return obj;
@@ -485,7 +486,9 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
       assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 64);
     }
     assertOptionalString(obj['actorSubject'], 'actorSubject');
-    assertOptionalString(obj['conversationId'], 'conversationId');
+    wrapProtocolValidation(() =>
+      assertOptionalConversationId(obj['conversationId'], 'conversationId'),
+    );
   } else if (action === 'pause') {
     assertClosedKeys(obj, CASE_PAUSE_KEYS, 'overseer_case(pause)');
     assertRequiredString(obj['caseId'], 'caseId');

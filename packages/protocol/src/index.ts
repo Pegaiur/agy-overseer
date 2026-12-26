@@ -11,6 +11,14 @@ export {
 export { IPC_MAJOR, OVERSEER_VERSION } from './version.ts';
 
 export {
+  CONVERSATION_ID_CONTROL_CHAR_RE,
+  MAX_CONVERSATION_ID_LENGTH,
+  assertOptionalConversationId,
+  extractActorConversationId,
+  sanitizeConversationId,
+} from './conversation-id.ts';
+
+export {
   ContractError,
   ERROR_CODES,
   PUBLIC_ERROR_CODES,

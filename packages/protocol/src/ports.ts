@@ -188,6 +188,7 @@ export interface CaseStatusSnapshotPort {
   readonly template: CaseTemplate;
   readonly projectId: string;
   readonly projectRoot: string;
+  readonly conversationId?: string | null;
   readonly title: string;
   readonly state: CaseState;
   readonly reason: string | null;

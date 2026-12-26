@@ -71,6 +71,7 @@ export interface CaseStatusView {
   readonly template: CaseTemplate;
   readonly projectId: string;
   readonly projectRoot: string;
+  readonly conversationId: string | null;
   readonly title: string;
   readonly state: CaseState;
   readonly reason: string | null;
@@ -136,7 +137,6 @@ export interface PostView {
 export interface CaseDetailView extends CaseStatusView {
   readonly brief: string;
   readonly actorSubject: string | null;
-  readonly conversationId: string | null;
   readonly config: Readonly<Record<string, unknown>>;
   readonly members: readonly Record<string, unknown>[];
   readonly returnHolds: Readonly<Record<string, number>>;

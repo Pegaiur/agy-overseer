@@ -7,6 +7,7 @@ import {
   CASE_RESUME_PROPERTIES,
   CASE_START_COLLAB_PROPERTIES,
   CASE_TOOL_SCHEMA,
+  CONVERSATION_ID_WRITE_SCHEMA,
   DISPATCH_TOOL_SCHEMA,
   QUERY_TOOL_SCHEMA,
   STOP_TOOL_SCHEMA,
@@ -153,7 +154,7 @@ const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
   requestId: Object.freeze({ type: 'string' }),
   maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64 }),
   actorSubject: Object.freeze({ type: 'string' }),
-  conversationId: Object.freeze({ type: 'string' }),
+  conversationId: CONVERSATION_ID_WRITE_SCHEMA,
   timeoutSec: TIMEOUT_SEC_PROP,
 });
 
