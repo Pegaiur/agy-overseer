@@ -48,7 +48,7 @@
 
 ### 第 2 步：校验并解压安装
 
-先在 PowerShell 中校验 SHA-256（将 `<version>` 替换为实际下载版本号，例如 `5.2.1`）：
+先在 PowerShell 中校验 SHA-256（将 `<version>` 替换为实际下载版本号，例如 `5.2.2`）：
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"
