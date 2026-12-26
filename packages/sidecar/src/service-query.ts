@@ -204,9 +204,18 @@ export async function handleFullQueryView(params: {
     }
 
     case 'list': {
+      let strictCaseId: string | undefined;
+      if (Object.prototype.hasOwnProperty.call(input, 'caseId') && input['caseId'] !== undefined) {
+        strictCaseId = asOptStr(input['caseId']);
+        if (!strictCaseId) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(list) 的 caseId 必须为非空字符串。', {
+            reason: 'invalid_case_id',
+          });
+        }
+      }
       if (fullStore.queryListRunsView) {
         return fullStore.queryListRunsView({
-          caseId: asOptStr(input['caseId']),
+          caseId: strictCaseId,
           projectId: asOptStr(input['projectId']),
           projectPath,
           conversationId: asOptStr(input['conversationId']),
@@ -220,7 +229,7 @@ export async function handleFullQueryView(params: {
         });
       }
       return store.listRuns({
-        caseId: asOptStr(input['caseId']),
+        caseId: strictCaseId,
         status: asOptStr(input['status']) as RunStatus | undefined,
         limit: asOptNum(input['limit']),
         cursor: asOptStr(input['cursor']),

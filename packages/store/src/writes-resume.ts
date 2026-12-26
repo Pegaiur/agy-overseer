@@ -73,6 +73,7 @@ export interface ResumeCaseResult {
   readonly waitId: string;
   readonly extraRuns: number;
   readonly next: ResumeNextAction;
+  readonly reason?: string;
   readonly plan: ResolvedResumePlan;
   readonly runIds?: readonly string[];
   readonly broadcastPostId?: number;
@@ -135,6 +136,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         waitId: String(r['waitId'] ?? `${existing.case_id}.s${existing.segment}`),
         extraRuns: Number(r['extraRuns'] ?? 0),
         next: (r['next'] as ResumeNextAction) ?? 'continue',
+        ...(typeof r['reason'] === 'string' && r['reason'].length > 0 ? { reason: r['reason'] } : {}),
         plan: r['plan'] as ResolvedResumePlan,
         ...(Array.isArray(r['runIds']) ? { runIds: r['runIds'] as string[] } : {}),
         ...(typeof r['broadcastPostId'] === 'number' ? { broadcastPostId: r['broadcastPostId'] } : {}),

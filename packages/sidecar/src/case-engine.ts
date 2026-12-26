@@ -412,6 +412,7 @@ export class CaseEngine {
 
   async #executeRun(req: LaunchRunRequest): Promise<void> {
     const { runId, caseId, segment } = req;
+    let runLifecycleClosed = false;
 
     try {
       let handle: DriverRunHandlePort;
@@ -458,9 +459,11 @@ export class CaseEngine {
           enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
           assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
           onActivity: (text, message, kind, meta) => {
+            if (runLifecycleClosed || !this.#runTasks.has(runId)) return;
             this.#activityTracker.record(runId, { text, message, kind, toolEvents: meta?.toolEvents });
           },
           onAfterStarted: (id, startedText) => {
+            if (runLifecycleClosed || !this.#runTasks.has(id)) return;
             this.#activityTracker.reconcileAfterStarted(id, startedText);
           },
         });
@@ -505,6 +508,7 @@ export class CaseEngine {
 
       await this.#settleOutcome(req, resolvedWorktree, outcome);
     } finally {
+      runLifecycleClosed = true;
       await this.#detachHandleAndDrainActiveStop(runId);
     }
   }

@@ -142,6 +142,14 @@ export function mergeListRunIntoCachedDetail(
     delete masked['addedCount'];
     delete masked['deletedCount'];
     applyListAuthoritativeFields(masked, cached, listItem, true);
+    // 进入盲审遮罩时清空敏感载荷，但若已缓存为终态而新收列表项仍为旧活跃态，不倒退生命周期状态与可停标记
+    if (isTerminalRunStatus(cached.status) && !isTerminalRunStatus(listItem.status)) {
+      masked['status'] = cached.status;
+      masked['reason'] = cached.reason;
+      masked['endedAt'] = cached.endedAt;
+      masked['releasedAt'] = cached.releasedAt;
+      masked['canStop'] = false;
+    }
     return masked as unknown as BoardRunDetailProjection;
   }
 

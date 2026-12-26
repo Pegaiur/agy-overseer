@@ -25,7 +25,7 @@ export interface RunActivityTrackerOptions {
 }
 
 interface RunActivityState {
-  lastFlushAt: number | null;
+  lastAttemptAt: number | null;
   lastFlushedFingerprint: string | null;
   latest: ActivitySnapshot | null;
   pending: ActivitySnapshot | null;
@@ -80,7 +80,7 @@ export class RunActivityTracker {
     let state = this.#runs.get(runId);
     if (!state) {
       state = {
-        lastFlushAt: null,
+        lastAttemptAt: null,
         lastFlushedFingerprint: null,
         latest: null,
         pending: null,
@@ -92,6 +92,23 @@ export class RunActivityTracker {
     return state;
   }
 
+  #scheduleTrailing(runId: string, state: RunActivityState, currentNow: number): void {
+    if (state.disposed || state.timer !== null || !state.pending) return;
+    const elapsed = state.lastAttemptAt === null ? this.#intervalMs : currentNow - state.lastAttemptAt;
+    const delayMs = Math.max(1, this.#intervalMs - elapsed);
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      if (state.disposed || !state.pending) return;
+      const pendingSnap = state.pending;
+      state.pending = null;
+      const fp = computeActivityFingerprint(state.latest);
+      if (fp !== state.lastFlushedFingerprint) {
+        this.#flush(runId, state, pendingSnap, fp);
+      }
+    }, delayMs);
+    state.timer.unref?.();
+  }
+
   #flush(
     runId: string,
     state: RunActivityState,
@@ -99,6 +116,9 @@ export class RunActivityTracker {
     fingerprint: string,
   ): void {
     if (state.disposed) return;
+    const attemptNow = this.#now();
+    // 无论成功或失败均推进节流尝试时间，避免 SQLite 锁竞争期间每条 delta 重复冲入同步 BEGIN IMMEDIATE
+    state.lastAttemptAt = attemptNow;
     try {
       this.#store.recordRunActivity({
         runId,
@@ -106,10 +126,15 @@ export class RunActivityTracker {
         ...(snapshot.activityText !== undefined ? { activityText: snapshot.activityText } : {}),
         ...(snapshot.toolEvents !== undefined ? { toolEvents: snapshot.toolEvents } : {}),
       });
-      state.lastFlushAt = this.#now();
       state.lastFlushedFingerprint = fingerprint;
     } catch {
-      // 吞掉 STALE_CONTROL（已终态/旧实例）与其他非致命落盘异常，绝不中断或污染主 Run
+      // 吞掉 STALE_CONTROL（已终态/旧实例）与锁竞争等非致命落盘异常，保留待写快照待下一窗口重试
+      if (!state.disposed && state.latest) {
+        state.pending = state.latest;
+        if (this.#intervalMs > 0) {
+          this.#scheduleTrailing(runId, state, attemptNow);
+        }
+      }
     }
   }
 
@@ -149,9 +174,9 @@ export class RunActivityTracker {
 
     const currentNow = this.#now();
     const canFlushLeading =
-      state.lastFlushAt === null ||
+      state.lastAttemptAt === null ||
       this.#intervalMs === 0 ||
-      currentNow - state.lastFlushAt >= this.#intervalMs;
+      currentNow - state.lastAttemptAt >= this.#intervalMs;
 
     if (canFlushLeading) {
       if (state.timer !== null) {
@@ -192,20 +217,7 @@ export class RunActivityTracker {
         }
       : deltaSnapshot;
 
-    if (state.timer === null) {
-      const delayMs = Math.max(1, this.#intervalMs - (currentNow - state.lastFlushAt!));
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        if (state.disposed || !state.pending) return;
-        const pendingSnap = state.pending;
-        state.pending = null;
-        const fp = computeActivityFingerprint(state.latest);
-        if (fp !== state.lastFlushedFingerprint) {
-          this.#flush(runId, state, pendingSnap, fp);
-        }
-      }, delayMs);
-      state.timer.unref?.();
-    }
+    this.#scheduleTrailing(runId, state, currentNow);
   }
 
   /** onStarted 完成后调用：若内存存在更新活动快照则立即冲刷并对齐去重基线。 */

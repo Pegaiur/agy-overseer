@@ -244,7 +244,7 @@ export function resolveOutcomeSettlement(
     }
   }
   if (artifactWriteFailed) {
-    resultPayload['artifactError'] = truncateSettlementText(
+    resultPayload['artifactError'] = sanitizeDiagnosticMessage(
       artifactErrorMsg,
       SETTLEMENT_REPORT_PREVIEW_LIMIT,
     );
@@ -313,10 +313,11 @@ export function buildEarlyExitSettlementInput(params: {
         ? isPreStartBlocked
         : false);
 
+  const sanitizedMessage = sanitizeDiagnosticMessage(message, DIAGNOSTIC_MESSAGE_MAX_CHARS);
   const resultPayload: Record<string, unknown> = {
-    summary: truncateSettlementText(message, SETTLEMENT_SUMMARY_PREVIEW_LIMIT),
+    summary: truncateSettlementText(sanitizedMessage, SETTLEMENT_SUMMARY_PREVIEW_LIMIT),
     ...(kind !== 'cancelled_before_send'
-      ? { error: truncateSettlementText(message, SETTLEMENT_REPORT_PREVIEW_LIMIT) }
+      ? { error: truncateSettlementText(sanitizedMessage, SETTLEMENT_REPORT_PREVIEW_LIMIT) }
       : {}),
   };
   if (hasUnsettled && (effectiveStatus !== preStatus || effectiveReason !== preReason)) {

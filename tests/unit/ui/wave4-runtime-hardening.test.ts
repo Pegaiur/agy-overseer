@@ -506,3 +506,109 @@ test('deriveRunDiagnostics：提取原始状态/原因/诊断说明并在盲审�
     null,
   );
 });
+
+test('盲审回归（P2-4 / P2-5）：首屏轮询不拿保留旧盲审尾页覆写已解封终态详情，选中 Case 离页仍感知活跃子 Run 进度', () => {
+  // P2-4：尾页保留旧盲审 running 记录，详情已刷新为解封 completed；下一次首屏轮询不含该 Run 时绝不倒覆盖详情
+  const state = createInitialBoardState();
+  const tailBlindRun = makeRun({
+    runId: 'run-tail-1',
+    caseId: 'case-tail',
+    status: 'running',
+    canStop: true,
+    hidden: true,
+    blindPending: true,
+    visibilityReason: 'blind_review_pending',
+    endedAt: null,
+    updatedAt: '2026-12-26T01:00:00.000Z',
+  });
+  const headRun = makeRun({
+    runId: 'run-head-1',
+    caseId: 'case-head',
+    status: 'running',
+    updatedAt: '2026-12-26T01:05:00.000Z',
+    endedAt: null,
+  });
+
+  // 首屏 + 翻尾页
+  mergeBoardSnapshot(
+    state,
+    {
+      runs: [headRun],
+      cases: [],
+      nextCursor: 'cursor-p2',
+      casesNextCursor: null,
+    },
+    'refresh',
+  );
+  mergeBoardSnapshot(
+    state,
+    {
+      runs: [tailBlindRun],
+      cases: [],
+      nextCursor: null,
+      casesNextCursor: null,
+    },
+    'more_runs',
+  );
+
+  // 详情已拉到解封后的 completed 状态
+  const completedDetail = makeDetail({
+    runId: 'run-tail-1',
+    caseId: 'case-tail',
+    status: 'completed',
+    canStop: false,
+    hidden: false,
+    blindPending: false,
+    visibilityReason: undefined,
+    updatedAt: '2026-12-26T01:06:00.000Z',
+    endedAt: '2026-12-26T01:06:00.000Z',
+  });
+  state.runDetails.set('run-tail-1', completedDetail);
+
+  // 无关首屏轮询（保留尾页，但 incomingRuns 仅含 headRun）
+  mergeBoardSnapshot(
+    state,
+    {
+      runs: [{ ...headRun, updatedAt: '2026-12-26T01:06:30.000Z' }],
+      cases: [],
+      nextCursor: 'cursor-p2',
+      casesNextCursor: null,
+    },
+    'refresh',
+  );
+
+  const afterRefresh = state.runDetails.get('run-tail-1')!;
+  assert.equal(afterRefresh.status, 'completed');
+  assert.equal(afterRefresh.canStop, false);
+  assert.equal(afterRefresh.hidden, false);
+  assert.equal(state.staleRunDetailIds.has('run-tail-1'), false);
+
+  // 即便新收列表项将已缓存 completed 遮罩为盲审旧 running，清空敏感字段同时绝不倒退终态与 canStop
+  const maskedDetail = mergeListRunIntoCachedDetail(completedDetail, tailBlindRun);
+  assert.equal(maskedDetail.result, null);
+  assert.equal(maskedDetail.status, 'completed');
+  assert.equal(maskedDetail.canStop, false);
+
+  // P2-5：选中 Case 不在当前 Case 页，但所属活跃子 Run 仍在 Run 页并推进活动，仍须返回 true
+  const s2 = createInitialBoardState();
+  const child1 = makeRun({
+    runId: 'r-offpage-child',
+    caseId: 'case-offpage',
+    status: 'running',
+    activityText: 'step-1',
+    updatedAt: '2026-12-26T01:00:00.000Z',
+    endedAt: null,
+  });
+  const child2 = makeRun({
+    runId: 'r-offpage-child',
+    caseId: 'case-offpage',
+    status: 'running',
+    activityText: 'step-2',
+    updatedAt: '2026-12-26T01:00:05.000Z',
+    endedAt: null,
+  });
+  s2.selected = { kind: 'case', id: 'case-offpage' };
+  s2.cases = []; // 选中 Case 已滑出当前 Case 页
+  s2.runs = [child2];
+  assert.equal(shouldRefreshSelectedDetail(s2, [child1], []), true);
+});

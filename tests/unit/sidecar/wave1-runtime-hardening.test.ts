@@ -431,3 +431,146 @@ test('listAllDesktopProjects 兼容 data/projects/items 与 roots[]/root 及 mat
   });
   assert.equal(explicit?.id, 'p-data-1');
 });
+
+test('盲审回归（P1-1 / P1-2）：诊断脱敏私密绝对路径与 JSON 引号凭据，SQLite 持续锁错时节流窗口仍生效', async () => {
+  const { resolveOutcomeSettlement, buildEarlyExitSettlementInput } = await import(
+    '../../../packages/sidecar/src/settlement-diagnostics.ts'
+  );
+  const { RunActivityTracker } = await import(
+    '../../../packages/sidecar/src/activity-throttle.ts'
+  );
+
+  // P1-1：私密绝对路径、JSON 引号凭据与 artifactError/earlyExit 副本均须脱敏
+  const settled = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-12-26T00:00:00.000Z', turnId: 't-1' },
+    outcome: {
+      status: 'completed',
+      reason: 'end_turn',
+      message: 'Failed at C:\\Users\\alice\\AppData\\Local\\Temp\\gemini-1 with {"password":"super-secret-value","api_key":"sk-123456"}',
+    },
+    recordedStopEvidence: undefined,
+    artifactPath: null,
+    artifactWriteFailed: true,
+    artifactErrorMsg: 'ENOENT /Users/alice/.codex/auth.json {"authorization":"Bearer tok_999999"}',
+  });
+  const diag = String(settled.resultPayload['diagnosticMessage'] ?? '');
+  const artErr = String(settled.resultPayload['artifactError'] ?? '');
+  assert.equal(diag.includes('C:\\Users\\alice'), false);
+  assert.equal(diag.includes('super-secret-value'), false);
+  assert.equal(diag.includes('sk-123456'), false);
+  assert.equal(artErr.includes('/Users/alice'), false);
+  assert.equal(artErr.includes('tok_999999'), false);
+  assert.ok(diag.includes('<redacted-path>') && diag.includes('[REDACTED]'));
+  assert.ok(artErr.includes('<redacted-path>') && artErr.includes('[REDACTED]'));
+
+  const early = buildEarlyExitSettlementInput({
+    runId: 'r-early-redact',
+    instanceId: 'sc-1',
+    current: { sendState: 'none', startedAt: null, turnId: null },
+    kind: 'start_failure',
+    reason: 'adapter_start_error',
+    message: 'open C:\\Users\\bob\\secret.key {"password":"pw-secret"}',
+    stopEvidence: null,
+  });
+  const earlySummary = String((early.result as Record<string, unknown>)['summary'] ?? '');
+  const earlyError = String((early.result as Record<string, unknown>)['error'] ?? '');
+  assert.equal(earlySummary.includes('C:\\Users\\bob'), false);
+  assert.equal(earlyError.includes('pw-secret'), false);
+
+  // P1-2：持续抛出 database is locked 时，同一节流窗口内 50 次调用仅尝试 1 次写库
+  let now = 10_000;
+  let attempts = 0;
+  const tracker = new RunActivityTracker({
+    instanceId: 'sc-lock',
+    intervalMs: 1_500,
+    now: () => now,
+    store: {
+      recordRunActivity() {
+        attempts += 1;
+        throw new Error('database is locked');
+      },
+    },
+  });
+  for (let i = 0; i < 50; i += 1) {
+    tracker.record('r-lock', { text: `step-${i}` });
+  }
+  assert.equal(attempts, 1, '同一节流窗口内持续失败不得重复冲入 BEGIN IMMEDIATE');
+  // 推进时钟跨过节流窗口后再触发，才允许下一次尝试
+  now += 1_600;
+  tracker.record('r-lock', { text: 'step-next-window' });
+  assert.equal(attempts, 2);
+  tracker.disposeAll();
+});
+
+test('盲审回归（P2-2 / P2-3）：resume.reason 幂等重放保留，Sidecar 直连拒绝非法 list.caseId', async () => {
+  const { openStore } = await import('../../../packages/store/src/index.ts');
+  const { handleFullQueryView } = await import('../../../packages/sidecar/src/service-query.ts');
+  const { createDefaultDriverRegistry } = await import('../../../packages/drivers/src/index.ts');
+
+  const store = await openStore(':memory:');
+  try {
+    const started = store.startCase({
+      requestId: 'req-w1-p2-start',
+      instanceId: 'sc-p2',
+      projectId: 'proj-p2',
+      projectRoot: '/tmp/proj-p2',
+      frozenCwd: '/tmp/proj-p2',
+      title: 'p2-title',
+      brief: 'brief',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      access: 'read',
+      workspace: {
+        cwd: '/tmp/proj-p2',
+        checkoutKey: 'git:/tmp/proj-p2',
+        checkoutRoot: '/tmp/proj-p2',
+        repoKey: 'git:/tmp/proj-p2/.git',
+        gitState: 'git',
+        cwdRel: '.',
+        gitProbeAnchor: '/tmp/proj-p2',
+      },
+      canonicalIntent: '{"brief":"brief"}',
+    });
+    store.commitRunSettlementAndAdvance({
+      runId: started.runId,
+      instanceId: 'sc-p2',
+      status: 'failed',
+      reason: 'test_enter_waiting',
+      result: {},
+      stopEvidence: null,
+      deliveryPayload: null,
+    });
+    const r1 = store.resumeCase({
+      requestId: 'req-w1-p2-resume',
+      caseId: started.caseId,
+      expectedRevision: 2,
+      next: 'continue',
+      extraRuns: 1,
+      reason: 'operator_reopen_reason',
+    });
+    assert.equal(r1.reason, 'operator_reopen_reason');
+    const r2 = store.resumeCase({
+      requestId: 'req-w1-p2-resume',
+      caseId: started.caseId,
+      expectedRevision: 2,
+      next: 'continue',
+      extraRuns: 1,
+      reason: 'operator_reopen_reason',
+    });
+    assert.equal(r2.replayed, true);
+    assert.equal(r2.reason, 'operator_reopen_reason', '幂等重放必须恢复已落盘的 reason');
+
+    // P2-3：Sidecar 直连传入空串或非字符串 caseId 必须报 INVALID_INPUT，绝不静默返回全库 Run
+    const drivers = createDefaultDriverRegistry();
+    await assert.rejects(
+      () => handleFullQueryView({ input: { view: 'list', caseId: '' }, store, drivers }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_INPUT',
+    );
+    await assert.rejects(
+      () => handleFullQueryView({ input: { view: 'list', caseId: 5 }, store, drivers }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_INPUT',
+    );
+  } finally {
+    store.close();
+  }
+});

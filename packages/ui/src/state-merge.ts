@@ -260,6 +260,9 @@ export function shouldRefreshSelectedDetail(
     );
   }
   const id = state.selected.id;
+  if (buildActiveCaseRunsFingerprint(prevRuns, id) !== buildActiveCaseRunsFingerprint(state.runs, id)) {
+    return true;
+  }
   const prev = prevCases.find((c) => c.caseId === id);
   const next = state.cases.find((c) => c.caseId === id);
   if (!next) return false;
@@ -270,8 +273,7 @@ export function shouldRefreshSelectedDetail(
     prev.segment !== next.segment ||
     prev.updatedAt !== next.updatedAt ||
     prev.state !== next.state ||
-    hasCaseBlindVisibilityChanged(prev, next) ||
-    buildActiveCaseRunsFingerprint(prevRuns, id) !== buildActiveCaseRunsFingerprint(state.runs, id)
+    hasCaseBlindVisibilityChanged(prev, next)
   );
 }
 
@@ -628,9 +630,9 @@ export function mergeBoardSnapshot(
     }
   }
 
-  // 同步用更新后的列表 Run 校验已缓存 Run 详情：隔离轻重投影字段所有权，盲审切换/进入终态标陈旧交由 loadRunDetail 全量刷新
-  markParentCaseStaleIfRunUnmasked(state.runs);
-  for (const r of state.runs) {
+  // 同步仅用本轮实际收到的 incomingRuns 校验已缓存 Run 详情（严禁拿保留的旧尾页覆盖已更新的详情缓存）
+  markParentCaseStaleIfRunUnmasked(incomingRuns);
+  for (const r of incomingRuns) {
     const cachedRun = state.runDetails.get(r.runId);
     if (!cachedRun) continue;
     const enteringBlind = isRunBlindHidden(r) && !isRunBlindHidden(cachedRun);
