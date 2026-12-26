@@ -3,6 +3,7 @@
 import {
   ContractError,
   ERROR_CODES,
+  QUERY_VIEW_LIMIT_BOUNDS,
   type CaseState,
   type CaseTemplate,
   type RunStatus,
@@ -54,7 +55,7 @@ import {
 export const COMPACT_LIST_BYTE_BUDGET = 6144 as const;
 export const COMPACT_DEFAULT_LIMIT = 12 as const;
 export const FULL_DEFAULT_LIMIT = 30 as const;
-export const LIST_MAX_LIMIT = 50 as const;
+export const LIST_MAX_LIMIT = QUERY_VIEW_LIMIT_BOUNDS.list!.max;
 const PATH_FILTER_BATCH_MIN = 64;
 
 interface ViewCursor {

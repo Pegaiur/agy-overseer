@@ -8,6 +8,7 @@ import {
   IPC_MAJOR,
   OVERSEER_VERSION,
   PLUGIN_IDENTITY,
+  QUERY_ALL_KEYS,
   isContractError,
   isPluginProfile,
   resolvePluginIdentity,
@@ -138,4 +139,26 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(isTerminalRunStatus('completed'), true);
   assert.equal(isTerminalRunStatus('unknown'), true);
   assert.equal(isTerminalRunStatus('running'), false);
+
+  // Wave 2B-1：QUERY_TOOL_SCHEMA 与 QUERY_ALL_KEYS/10 视图及边界严格同步；submit_wait case start 补齐 4 项约束
+  const queryDef = byName.get('overseer_query')!;
+  const queryProps = queryDef.inputSchema.properties ?? {};
+  assert.deepEqual(Object.keys(queryProps).sort(), [...QUERY_ALL_KEYS].sort());
+  assert.deepEqual(queryProps['view']?.['enum'], [
+    'projects', 'list', 'detail', 'status', 'artifact',
+    'request', 'reconcile', 'case_list', 'case_detail', 'case_status',
+  ]);
+  assert.equal(queryProps['limit']?.['minimum'], 1);
+  assert.equal(queryProps['limit']?.['maximum'], 65536);
+
+  const submitWaitDef = byName.get('overseer_submit_wait')!;
+  const caseStartBranch = (submitWaitDef.inputSchema.oneOf ?? [])[4] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  assert.deepEqual(caseStartBranch.properties?.['startMode']?.['enum'], ['blind_parallel', 'sequential']);
+  assert.deepEqual(caseStartBranch.properties?.['peerMode']?.['enum'], ['inline', 'end_turn']);
+  assert.deepEqual(caseStartBranch.properties?.['salonEnd']?.['enum'], ['unanimous', 'explicit']);
+  assert.equal(caseStartBranch.properties?.['maxRounds']?.['minimum'], 1);
+  assert.equal(caseStartBranch.properties?.['maxRounds']?.['maximum'], 32);
+  assert.equal(caseStartBranch.properties?.['mode'], undefined, 'submit_wait 仍保持禁止 mode 语义零漂移');
 });

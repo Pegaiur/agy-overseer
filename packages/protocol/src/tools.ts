@@ -2,8 +2,10 @@
 
 import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { resolvePluginIdentity, type PluginProfile } from './identity.ts';
+import { QUERY_VIEW_LIMIT_BOUNDS } from './query-views.ts';
 import {
-  CASE_MEMBER_SCHEMA,
+  CASE_RESUME_PROPERTIES,
+  CASE_START_COLLAB_PROPERTIES,
   CASE_TOOL_SCHEMA,
   DISPATCH_TOOL_SCHEMA,
   QUERY_TOOL_SCHEMA,
@@ -90,7 +92,11 @@ const BOARD_LIST_SCHEMA: ToolInputSchema = Object.freeze({
     status: Object.freeze({ type: 'string' }),
     cursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 512 }),
     casesCursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 512 }),
-    limit: Object.freeze({ type: 'integer', minimum: 1, maximum: 50 }),
+    limit: Object.freeze({
+      type: 'integer',
+      minimum: QUERY_VIEW_LIMIT_BOUNDS.list!.min,
+      maximum: QUERY_VIEW_LIMIT_BOUNDS.list!.max,
+    }),
     includeCatalog: Object.freeze({ type: 'boolean' }),
   }),
   additionalProperties: false,
@@ -104,7 +110,11 @@ const BOARD_DETAIL_SCHEMA: ToolInputSchema = Object.freeze({
     artifactKind: Object.freeze({ type: 'string', enum: ['report', 'diff'] }),
     offset: Object.freeze({ type: 'integer', minimum: 0 }),
     afterPostId: Object.freeze({ type: 'integer', minimum: 0 }),
-    limit: Object.freeze({ type: 'integer', minimum: 1, maximum: 65536 }),
+    limit: Object.freeze({
+      type: 'integer',
+      minimum: QUERY_VIEW_LIMIT_BOUNDS.case_detail!.min,
+      maximum: QUERY_VIEW_LIMIT_BOUNDS.artifact!.max,
+    }),
   }),
   additionalProperties: false,
 });
@@ -201,23 +211,13 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
-    // 5. case start（不含 dispatch 专属别名 prompt，members 复用 CASE_MEMBER_SCHEMA）
+    // 5. case start（不含 dispatch 专属别名 prompt；复用 CASE_START_COLLAB_PROPERTIES 消除约束漂移）
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
         ...SUBMIT_WAIT_SHARED_PROPS,
         action: Object.freeze({ const: 'start' }),
-        template: Object.freeze({ type: 'string', enum: ['single', 'consult', 'review_loop', 'salon'] }),
-        members: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: CASE_MEMBER_SCHEMA }),
-        config: Object.freeze({ type: 'object' }),
-        protocolVersion: Object.freeze({ type: ['integer', 'null'] }),
-        maxReworks: Object.freeze({ type: 'integer', minimum: 0, maximum: 16 }),
-        startMode: Object.freeze({ type: 'string' }),
-        independentReview: Object.freeze({ type: 'boolean' }),
-        peerMode: Object.freeze({ type: 'string' }),
-        salonEnd: Object.freeze({ type: 'string' }),
-        maxRounds: Object.freeze({ type: ['integer', 'null'] }),
-        codexDefaultEphemeral: Object.freeze({ type: 'boolean' }),
+        ...CASE_START_COLLAB_PROPERTIES,
         projectPath: Object.freeze({ type: 'string' }),
         cwd: Object.freeze({ type: 'string' }),
         workspacePath: Object.freeze({ type: 'string' }),
@@ -227,19 +227,11 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       required: Object.freeze(['action', 'requestId', 'brief']),
       additionalProperties: false,
     }),
-    // 6. case resume
+    // 6. case resume（复用 CASE_RESUME_PROPERTIES + timeoutSec）
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        action: Object.freeze({ const: 'resume' }),
-        requestId: Object.freeze({ type: 'string', minLength: 1 }),
-        caseId: Object.freeze({ type: 'string', minLength: 1 }),
-        expectedRevision: Object.freeze({ type: 'integer', minimum: 1 }),
-        next: Object.freeze({ type: 'string', enum: ['continue', 'review', 'rework', 'publish'] }),
-        message: Object.freeze({ type: 'string', minLength: 1, maxLength: 16384 }),
-        extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32 }),
-        targetMembers: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: Object.freeze({ type: 'string' }) }),
-        reason: Object.freeze({ type: 'string' }),
+        ...CASE_RESUME_PROPERTIES,
         timeoutSec: TIMEOUT_SEC_PROP,
       }),
       required: Object.freeze(['action', 'requestId', 'caseId', 'expectedRevision']),

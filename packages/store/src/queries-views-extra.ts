@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {
   ContractError,
   ERROR_CODES,
+  QUERY_VIEW_LIMIT_BOUNDS,
   type RunStatus,
 } from '@ovsr/protocol';
 import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
@@ -16,8 +17,8 @@ import {
 } from './visibility.ts';
 
 export const ARTIFACT_DEFAULT_LIMIT = 4096 as const;
-export const ARTIFACT_MIN_LIMIT = 4 as const;
-export const ARTIFACT_MAX_LIMIT = 65536 as const;
+export const ARTIFACT_MIN_LIMIT = QUERY_VIEW_LIMIT_BOUNDS.artifact!.min;
+export const ARTIFACT_MAX_LIMIT = QUERY_VIEW_LIMIT_BOUNDS.artifact!.max;
 
 /** 回退到 UTF-8 码点边界：若 buf[rawEnd] 为续字节 (10xxxxxx)，向前退回至起始字节。 */
 export function alignUtf8End(buf: Buffer, start: number, rawEnd: number): number {
