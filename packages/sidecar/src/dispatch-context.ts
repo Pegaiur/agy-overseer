@@ -9,7 +9,6 @@ import type {
   ReviewBasis,
   RunAccess,
   RunStatusSnapshotPort,
-  StorePort,
   StoreStartCasePortInput,
   StoreStartCasePortResult,
   WorkspaceKind,
@@ -28,7 +27,7 @@ import {
   type FrozenDeliveryRef,
   type SourceRunRecordLike,
 } from '@ovsr/drivers';
-import type { CaseDetailView, StoreHandle } from '@ovsr/store';
+import type { StoreHandle } from '@ovsr/store';
 import { compilePlanFromCaseDetail } from './case-advance.ts';
 import { buildMultiMemberPromptBundle } from './case-prompt.ts';
 import {
@@ -71,7 +70,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly commonLaunchMeta: Omit<StartSingleCaseLaunchMeta, 'cwd' | 'cwdRel' | 'worktree' | 'reuseWorktree'>;
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly worktreeManager?: WorktreeManager;
   readonly probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly assertNotDraining: () => void;
@@ -346,7 +345,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
 
 /** 从 Store 读取上游运行记录与检出元数据，供 agy-acp / resolveUnifiedContext 校验同检出与加载归档。 */
 export function resolveSourceRunFromStore(
-  store: StorePort,
+  store: StoreHandle,
   runsDir: string | undefined,
   sourceRunId: string,
 ): SourceRunRecordLike | null {
@@ -439,7 +438,7 @@ export interface PreparedSinglePromptContext {
  * - 返回 rawPrompt、caseContextEmbeddedInRawPrompt: true 与待投递候选 pendingDeliveryMeta。
  */
 export function prepareSingleDispatchPromptContext(params: {
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly caseId: string;
   readonly segment: number;
   readonly brief: string;
@@ -520,7 +519,7 @@ export interface FinalizeDeliveryArtifactsResult {
 export async function finalizeRunDeliveryArtifacts(params: {
   readonly runId: string;
   readonly access: RunAccess;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly current: RunStatusSnapshotPort | null;
   readonly outcome: DriverRunOutcomePort;
   readonly worktree?: WorktreeAttachment;
@@ -667,7 +666,7 @@ export type RunPreStartPreparationResult =
 export async function prepareRunBeforeDriverStart(params: {
   readonly req: LaunchRunRequest;
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly runsDir?: string;
   readonly worktreesDir?: string;
   readonly worktreeManager?: WorktreeManager;
@@ -718,35 +717,31 @@ export async function prepareRunBeforeDriverStart(params: {
   }
 
   let effectiveReq = req;
-  const fullStore = store as Partial<StoreHandle>;
-  if (typeof fullStore.extractExplicitMemberSessionKey === 'function') {
-    try {
-      const planned = applyLaunchTimeSessionPlan({
-        req,
-        finalCwd: resolvedWorktree?.worktreeCwd ?? req.cwd,
-        instanceId,
-        store: fullStore as StoreHandle,
-        worktreesDir,
-      });
-      effectiveReq = planned.effectiveReq;
-    } catch (err) {
-      const reason =
-        err instanceof ContractError && err.reason ? err.reason : 'session_plan_failed';
-      return {
-        ok: false,
-        reason,
-        message: err instanceof Error ? err.message : String(err),
-      };
-    }
+  try {
+    const planned = applyLaunchTimeSessionPlan({
+      req,
+      finalCwd: resolvedWorktree?.worktreeCwd ?? req.cwd,
+      instanceId,
+      store,
+      worktreesDir,
+    });
+    effectiveReq = planned.effectiveReq;
+  } catch (err) {
+    const reason =
+      err instanceof ContractError && err.reason ? err.reason : 'session_plan_failed';
+    return {
+      ok: false,
+      reason,
+      message: err instanceof Error ? err.message : String(err),
+    };
   }
 
   try {
     if (effectiveReq.isMultiMember) {
-      const caseDetail = (
-        fullStore.queryCaseDetailView
-          ? fullStore.queryCaseDetailView(effectiveReq.caseId, { viewer: 'internal_gather', limit: 1 })
-          : store.queryCaseDetail(effectiveReq.caseId)
-      ) as CaseDetailView | null;
+      const caseDetail = store.queryCaseDetailView(effectiveReq.caseId, {
+        viewer: 'internal_gather',
+        limit: 1,
+      });
       const compiledPlan = caseDetail ? compilePlanFromCaseDetail(caseDetail) : undefined;
       const preparedPrompt = buildMultiMemberPromptBundle({
         store,

@@ -12,7 +12,6 @@ import {
   type DriverCapabilitiesRequirement,
   type DriverProbeResult,
   type DriverRegistryPort,
-  type StorePort,
   type WorkerExecutionSnapshot,
   type WorkerSlotSpec,
   type WorkspaceProbeResult,
@@ -24,7 +23,7 @@ import {
   realpathSafe,
 } from '@ovsr/platform';
 import type { ReconcileCodexOptions } from '@ovsr/drivers';
-import type { WorktreeRetentionVerifier } from '@ovsr/store';
+import type { StoreHandle, WorktreeRetentionVerifier } from '@ovsr/store';
 import {
   handleBoardDetail,
   handleBoardList,
@@ -60,7 +59,7 @@ export interface SidecarCallRequest {
 
 export interface SidecarServiceOptions {
   readonly engine: CaseEngine;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly reconcileOptions?: ReconcileCodexOptions;
@@ -135,7 +134,7 @@ function validateWorkspaceSelectors(input: Record<string, unknown>): {
 
 export class SidecarService {
   readonly #engine: CaseEngine;
-  readonly #store: StorePort;
+  readonly #store: StoreHandle;
   readonly #drivers: DriverRegistryPort;
   readonly #workersLoader: WorkersConfigLoader;
   readonly #reconcileOptions?: ReconcileCodexOptions;

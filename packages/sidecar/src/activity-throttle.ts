@@ -1,6 +1,6 @@
 // packages/sidecar/src/activity-throttle.ts — 运行期活动节流器（leading + trailing、指纹去重与终态竞态防护）
 
-import type { StorePort } from '@ovsr/protocol';
+import type { StoreHandle } from '@ovsr/store';
 
 export const DEFAULT_ACTIVITY_THROTTLE_MS = 1_500;
 export const MAX_ACTIVITY_TEXT_CHARS = 256;
@@ -19,7 +19,7 @@ export interface RecordActivityEventInput {
 
 export interface RunActivityTrackerOptions {
   readonly instanceId: string;
-  readonly store: Pick<StorePort, 'recordRunActivity'>;
+  readonly store: Pick<StoreHandle, 'recordRunActivity'>;
   readonly intervalMs?: number;
   readonly now?: () => number;
 }
@@ -64,7 +64,7 @@ function computeActivityFingerprint(snapshot: ActivitySnapshot | null): string {
  */
 export class RunActivityTracker {
   readonly #instanceId: string;
-  readonly #store: Pick<StorePort, 'recordRunActivity'>;
+  readonly #store: Pick<StoreHandle, 'recordRunActivity'>;
   readonly #intervalMs: number;
   readonly #now: () => number;
   readonly #runs = new Map<string, RunActivityState>();

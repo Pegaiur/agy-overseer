@@ -18,7 +18,6 @@ import type {
   RunStatusSnapshotPort,
   SignalsPort,
   StopEvidence,
-  StorePort,
   StoreSettlementPortInput,
   StoreSettlementPortResult,
   WorktreeAttachment,
@@ -26,6 +25,7 @@ import type {
 } from '@ovsr/protocol';
 import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
 import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import type { StoreHandle } from '@ovsr/store';
 import {
   DIAGNOSTIC_MESSAGE_MAX_CHARS,
   SETTLEMENT_REPORT_PREVIEW_LIMIT,
@@ -211,7 +211,7 @@ async function emitSingleWake(signals: SignalsPort, wake: PendingWake): Promise<
 
 /** 补发全部未清除 pendingWakes，仅对发射成功的条目按 caseId 清除。 */
 export async function flushStorePendingWakes(
-  store: StorePort,
+  store: StoreHandle,
   signals: SignalsPort,
 ): Promise<{ readonly emitted: number; readonly failed: number }> {
   const entries = store.listPendingWakes();
@@ -419,7 +419,7 @@ export function buildOutcomeSettlementInput(params: {
  * - external 驱动在等待窗口内自然完成时如实披露 runStates，绝不伪造本地停止成功。
  */
 export function buildFinalStopReceipt(params: {
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly requestId: string;
   readonly caseId: string;
   readonly targetRunIds: readonly string[];
@@ -545,7 +545,7 @@ export interface PreparedPromptBundle {
 export function buildDriverStartContext(params: {
   readonly req: StartContextLaunchMeta;
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly runsDir?: string;
   readonly worktree?: WorktreeAttachment;
   readonly preparedPrompt?: PreparedPromptBundle;

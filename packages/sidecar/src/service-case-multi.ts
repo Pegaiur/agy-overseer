@@ -15,7 +15,6 @@ import {
   type RawCaseMemberInput,
   type RawCasePlanInput,
   type ResumeNextAction,
-  type StorePort,
   type WorkerExecutionSnapshot,
   type WorkspaceKind,
   type WorkspaceProbeResult,
@@ -74,7 +73,7 @@ export async function handleMultiTemplateCaseStart(params: {
     readonly explicitProjectId?: string;
     readonly hasCallerPath: boolean;
   };
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly engine: CaseEngine;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
@@ -461,10 +460,7 @@ export async function handleMultiTemplateCaseStart(params: {
 
   // 若指定了 sourceRunId，启动前严格校验来源存在且未受盲审屏蔽（Fail-Closed）
   if (compiled.sourceRunId) {
-    const fullStore = store as Partial<StoreHandle>;
-    const srcRun = fullStore.queryRunDetailView
-      ? fullStore.queryRunDetailView(compiled.sourceRunId, 'external')
-      : store.queryRunDetail(compiled.sourceRunId);
+    const srcRun = store.queryRunDetailView(compiled.sourceRunId, 'external');
     if (!srcRun) {
       throw new ContractError(
         ERROR_CODES.NOT_FOUND,

@@ -4,8 +4,8 @@ import {
   isActiveRunStatus,
   type DriverRunHandlePort,
   type StopEvidence,
-  type StorePort,
 } from '@ovsr/protocol';
+import type { StoreHandle } from '@ovsr/store';
 import { buildFinalStopReceipt, raceWithTimeout } from './engine-helpers.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 
@@ -19,7 +19,7 @@ export interface StopOrchestrationInput {
 
 export interface StopOrchestrationEnv {
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly peerInline: PeerInlineHub | null;
   readonly stopSettlementWaitMs: number;
   readonly externalStopRuns: ReadonlySet<string>;

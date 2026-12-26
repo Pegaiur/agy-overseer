@@ -3,7 +3,7 @@
 import {
   ContractError, ERROR_CODES, canonicalIntent, isActiveRunStatus,
   type DriverRegistryPort, type DriverRunHandlePort, type DriverRunOutcomePort,
-  type SignalsPort, type StopEvidence, type StoreCaseControlPortResult, type StorePort,
+  type SignalsPort, type StopEvidence, type StoreCaseControlPortResult,
   type StoreRecoverPortResult, type StoreReleaseRunPortResult, type StoreSettlementPortResult,
   type StoreStartCasePortInput, type StoreStartCasePortResult, type WorktreeAttachment,
 } from '@ovsr/protocol';
@@ -43,7 +43,7 @@ export type { StopOrchestrationInput } from './case-engine-stop.ts';
 
 export interface CaseEngineOptions {
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly drivers: DriverRegistryPort;
   readonly signals: SignalsPort;
   readonly runsDir?: string;
@@ -60,7 +60,7 @@ export interface CaseEngineOptions {
 
 export class CaseEngine {
   readonly #instanceId: string;
-  readonly #store: StorePort;
+  readonly #store: StoreHandle;
   readonly #drivers: DriverRegistryPort;
   readonly #signals: SignalsPort;
   readonly #runsDir?: string;
@@ -69,7 +69,7 @@ export class CaseEngine {
   readonly #artifactWriter?: RunArtifactWriter;
   readonly #stopSettlementWaitMs: number;
   readonly #savepointErrorHook?: (runId: string) => (() => void) | undefined;
-  readonly #peerInline: PeerInlineHub | null;
+  readonly #peerInline: PeerInlineHub;
   readonly #activityTracker: RunActivityTracker;
 
   readonly #runQueues = new Map<string, Promise<void>>();
@@ -112,20 +112,16 @@ export class CaseEngine {
       now: options.activityNow,
     });
 
-    const fullStore = options.store as Partial<StoreHandle>;
-    this.#peerInline =
-      typeof fullStore.reserveInlinePeerAsk === 'function'
-        ? new PeerInlineHub({
-            instanceId: this.#instanceId,
-            store: fullStore as StoreHandle,
-            drivers: this.#drivers,
-            defaultWaitMs: options.peerInlineWaitMs,
-            launchChildRun: ({ childRunId }) => this.#launchStoredRun(childRunId),
-            cancelChildRun: (childRunId, cause) => {
-              this.#cancelRunDirectly(childRunId, cause);
-            },
-          })
-        : null;
+    this.#peerInline = new PeerInlineHub({
+      instanceId: this.#instanceId,
+      store: this.#store,
+      drivers: this.#drivers,
+      defaultWaitMs: options.peerInlineWaitMs,
+      launchChildRun: ({ childRunId }) => this.#launchStoredRun(childRunId),
+      cancelChildRun: (childRunId, cause) => {
+        this.#cancelRunDirectly(childRunId, cause);
+      },
+    });
   }
 
   get instanceId(): string {
@@ -291,10 +287,8 @@ export class CaseEngine {
   }
 
   #launchStoredRun(runId: string, worktreeOverride?: WorktreeAttachment): boolean {
-    if (!this.#peerInline) return false;
-    const fullStore = this.#store as StoreHandle;
     const req = buildLaunchRequestForStoredRun({
-      store: fullStore,
+      store: this.#store,
       runId,
       peerInline: this.#peerInline,
       worktreeOverride,
@@ -306,10 +300,9 @@ export class CaseEngine {
   }
 
   #cleanupClosedCaseDirs(caseId: string): void {
-    const fullStore = this.#store as Partial<StoreHandle>;
-    if (!this.#worktreesDir || typeof fullStore.queryCaseDetail !== 'function') return;
+    if (!this.#worktreesDir) return;
     cleanupClosedCaseAgySessionDirs({
-      store: fullStore as StoreHandle,
+      store: this.#store,
       caseId,
       worktreesDir: this.#worktreesDir,
     });
@@ -348,8 +341,7 @@ export class CaseEngine {
     input: StartMultiCaseInput,
     initialWorktree?: WorktreeAttachment,
   ): StartMultiCaseResult {
-    const fullStore = this.#store as StoreHandle;
-    const started = fullStore.startMultiMemberCase(input);
+    const started = this.#store.startMultiMemberCase(input);
     if (!started.replayed) {
       for (const runId of started.runIds) {
         this.#launchStoredRun(runId, initialWorktree);
@@ -360,12 +352,11 @@ export class CaseEngine {
 
   /** 恢复 Case：单事务原子执行控制帖、计划确认与后继 Run 预留（publish 零新 Run，其余按确认计划拉起）。 */
   resumeCase(input: ResumeCaseInput): ResumeCaseResult & { readonly runIds?: readonly string[] } {
-    const fullStore = this.#store as StoreHandle;
-    const resumed = fullStore.resumeCase({
+    const resumed = this.#store.resumeCase({
       ...input,
       buildReserveInput: ({ caseId, segment, plan }) =>
         buildReserveInputForResumePlan({
-          store: fullStore,
+          store: this.#store,
           instanceId: this.#instanceId,
           caseId,
           segment,
@@ -518,11 +509,10 @@ export class CaseEngine {
     outcome: DriverRunOutcomePort,
     extras?: MultiSettlementExtras,
   ): Promise<void> {
-    if (!this.#peerInline) return;
     await settleMultiMemberRun({
       req,
       instanceId: this.#instanceId,
-      store: this.#store as StoreHandle,
+      store: this.#store,
       drivers: this.#drivers,
       signals: this.#signals,
       peerInline: this.#peerInline,
@@ -743,7 +733,7 @@ export class CaseEngine {
     readonly reviewId?: number | string;
     readonly currentV?: number;
   } {
-    const res = (this.#store as StoreHandle).closeCase(input);
+    const res = this.#store.closeCase(input);
     if (!res.replayed) {
       this.#cleanupClosedCaseDirs(res.caseId);
       this.#emitSegmentSignalAsync(res.waitId, res.caseId, 'completed');
@@ -756,7 +746,7 @@ export class CaseEngine {
   }
 
   getRuntimeCounts(): EngineRuntimeCounts {
-    const pc = this.#peerInline?.getRuntimeCounts() ?? { grants: 0, childWaiters: 0, childToParent: 0 };
+    const pc = this.#peerInline.getRuntimeCounts();
     return {
       activeHandles: this.#activeHandles.size,
       runTasks: this.#runTasks.size,
@@ -769,7 +759,7 @@ export class CaseEngine {
   }
 
   releaseRun(input: ReleaseRunInput): StoreReleaseRunPortResult {
-    return (this.#store as StoreHandle).releaseRun(input);
+    return this.#store.releaseRun(input);
   }
 
   getActivityCounts(): EngineActivityCounts {

@@ -5,7 +5,6 @@ import type {
   CompiledCasePlan,
   ImageAttachmentSpec,
   ProtocolTurnContext,
-  StorePort,
 } from '@ovsr/protocol';
 import {
   prepareCaseContext,
@@ -256,7 +255,7 @@ function collectVisibleRepliesForTurn(params: {
  * 当 contextMode === 'delta' 且存在 resumedFromRunId 时启用精确跨轮去重。
  */
 export function buildMultiMemberPromptBundle(params: {
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly caseId: string;
   readonly segment: number;
   readonly runId: string;
@@ -272,29 +271,19 @@ export function buildMultiMemberPromptBundle(params: {
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
 }): PreparedPromptBundle & { readonly skipCaseSourceRun?: boolean } {
-  const fullStore = params.store as Partial<StoreHandle>;
+  const { store } = params;
   // 永远以外部可见性视角（viewer='external'）读取案例详情，从存储层杜绝任何未公开盲审泄漏！
-  const caseDetail = (
-    fullStore.queryCaseDetailView
-      ? fullStore.queryCaseDetailView(params.caseId, { viewer: 'external', limit: 500 })
-      : params.store.queryCaseDetail(params.caseId)
-  ) as CaseDetailView | null;
-
-  const runDetail = fullStore.queryRunDetail
-    ? fullStore.queryRunDetail(params.runId, 'internal_gather')
-    : params.store.queryRunDetail(params.runId);
+  const caseDetail = store.queryCaseDetailView(params.caseId, { viewer: 'external', limit: 500 });
+  const runDetail = store.queryRunDetail(params.runId, 'internal_gather');
 
   // 定向查询全部 reply 帖（绕过默认 100 帖分页）
-  const allVisibleReplies: readonly PostView[] =
-    typeof fullStore.queryAllCaseReplies === 'function'
-      ? fullStore.queryAllCaseReplies(params.caseId, 'external')
-      : (caseDetail?.posts.filter((p) => p.kind === 'reply') ?? []);
+  const allVisibleReplies: readonly PostView[] = store.queryAllCaseReplies(params.caseId, 'external');
 
   const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
   let deltaChain: ResumeDeltaChain | null = null;
-  if (isDelta && params.resumedFromRunId && typeof fullStore.queryRunDetail === 'function') {
+  if (isDelta && params.resumedFromRunId) {
     deltaChain = collectResumeDeltaChain({
-      store: fullStore as StoreHandle,
+      store,
       caseId: params.caseId,
       memberId: params.memberId,
       resumedFromRunId: params.resumedFromRunId,

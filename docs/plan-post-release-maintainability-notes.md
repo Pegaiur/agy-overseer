@@ -10,6 +10,7 @@
 - **Wave 0 核销项**：`v5.1.0` 已落地 `packages/protocol/src/query-views.ts`、`packages/sidecar/src/settlement-diagnostics.ts`、`packages/drivers/src/acp-permission.ts`、`packages/drivers/src/acp-stop-budget.ts`、`packages/drivers/src/codex-gpt-connection.ts` 与 `packages/ui/src/run-merge.ts`，不再重复拆分。
 - **条件项准入**：经 Wave 0 源码实读，`resolveEffectiveRunSettlement`/`applySettledRunRowInTx`（Wave 4C）与 `@ovsr/platform` 纯同步 Git linked worktree 指针核验（Wave C）均无需策略开关即可净删重复实现，正式纳入本计划。
 - **800 行规则拍板**：用户确认采用**路线 A**（保留现行 800 行显式规模政策、不设常驻豁免表，先通过 3 条变更前预检、轻量 `countFileLines` 提示与共享夹具/SSoT 降低摩擦）。
+- **Wave 2C `StorePort` 处置**：全仓核查确认 `packages/protocol/src/ports.ts#StorePort` 仍被 `docs/specs/kernel-store.md` 锚定且作为 `StoreHandle extends StorePort` 最小协议端口基类；本批保留 `StorePort` 不破坏协议导出面，将 `@ovsr/sidecar` 全量切换为 `StoreHandle` / `Pick<StoreHandle, ...>`，实现强转与鸭子探针双清零。
 
 ## 债务记录
 

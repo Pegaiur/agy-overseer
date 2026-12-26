@@ -11,7 +11,6 @@ import {
   type DriverRegistryPort,
   type QueryViewName,
   type RunStatus,
-  type StorePort,
 } from '@ovsr/protocol';
 import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import { reconcileCodexRun, type ReconcileCodexOptions } from '@ovsr/drivers';
@@ -85,14 +84,13 @@ function validateSidecarQueryLimit(view: QueryViewName, rawLimit: unknown): void
 /** 统一处理全部 10 个 overseer_query 视图（共用声明式视图参数白名单、全出口盲审过滤、热读 workers.json 与离线 reconcile）。 */
 export async function handleFullQueryView(params: {
   readonly input: Record<string, unknown>;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly reconcileOptions?: ReconcileCodexOptions;
   readonly runsDir?: string;
 }): Promise<unknown> {
   const { input, store, drivers, workersLoader, reconcileOptions, runsDir } = params;
-  const fullStore = store as Partial<StoreHandle>;
   const rawView = asOptStr(input['view']) ?? 'projects';
   if (!isQueryViewName(rawView)) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `不支持的 query view=${rawView}。`, {
@@ -122,9 +120,7 @@ export async function handleFullQueryView(params: {
       if (!requestId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(request) 必须指定 requestId。');
       }
-      const found = fullStore.queryRequestView
-        ? fullStore.queryRequestView(requestId, 'external')
-        : store.queryRequest(requestId, 'external');
+      const found = store.queryRequestView(requestId, 'external');
       if (!found) {
         throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到请求记录：${requestId}`, {
           reason: 'request_not_found',
@@ -139,9 +135,7 @@ export async function handleFullQueryView(params: {
       if (!runId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(status) 必须指定 runId。');
       }
-      const found = fullStore.queryRunStatusView
-        ? fullStore.queryRunStatusView(runId, 'external')
-        : store.queryRunStatus(runId);
+      const found = store.queryRunStatusView(runId, 'external');
       if (!found) {
         throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`, {
           reason: 'run_not_found',
@@ -155,9 +149,7 @@ export async function handleFullQueryView(params: {
       if (!runId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(detail) 必须指定 runId。');
       }
-      const found = fullStore.queryRunDetailView
-        ? fullStore.queryRunDetailView(runId, 'external')
-        : store.queryRunDetail(runId);
+      const found = store.queryRunDetailView(runId, 'external');
       if (!found) {
         throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`, {
           reason: 'run_not_found',
@@ -171,9 +163,7 @@ export async function handleFullQueryView(params: {
       if (!caseId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_status) 必须指定 caseId。');
       }
-      const found = fullStore.queryCaseStatusView
-        ? fullStore.queryCaseStatusView(caseId)
-        : store.queryCaseStatus(caseId);
+      const found = store.queryCaseStatusView(caseId);
       if (!found) {
         throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
           reason: 'case_not_found',
@@ -187,14 +177,12 @@ export async function handleFullQueryView(params: {
       if (!caseId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(case_detail) 必须指定 caseId。');
       }
-      const found = fullStore.queryCaseDetailView
-        ? fullStore.queryCaseDetailView(caseId, {
-            afterPostId: asOptNum(input['afterPostId']),
-            limit: asOptNum(input['limit']),
-            detail: detailMode,
-            viewer: 'external',
-          })
-        : store.queryCaseDetail(caseId);
+      const found = store.queryCaseDetailView(caseId, {
+        afterPostId: asOptNum(input['afterPostId']),
+        limit: asOptNum(input['limit']),
+        detail: detailMode,
+        viewer: 'external',
+      });
       if (!found) {
         throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
           reason: 'case_not_found',
@@ -213,55 +201,36 @@ export async function handleFullQueryView(params: {
           });
         }
       }
-      if (fullStore.queryListRunsView) {
-        return fullStore.queryListRunsView({
-          caseId: strictCaseId,
-          projectId: asOptStr(input['projectId']),
-          projectPath,
-          conversationId: asOptStr(input['conversationId']),
-          adapter: asOptStr(input['adapter']),
-          status: asOptStr(input['status']) as RunStatus | undefined,
-          threadId: asOptStr(input['threadId']),
-          detail: detailMode,
-          limit: asOptNum(input['limit']),
-          cursor: asOptStr(input['cursor']),
-          viewer: 'external',
-        });
-      }
-      return store.listRuns({
+      return store.queryListRunsView({
         caseId: strictCaseId,
+        projectId: asOptStr(input['projectId']),
+        projectPath,
+        conversationId: asOptStr(input['conversationId']),
+        adapter: asOptStr(input['adapter']),
         status: asOptStr(input['status']) as RunStatus | undefined,
+        threadId: asOptStr(input['threadId']),
+        detail: detailMode,
         limit: asOptNum(input['limit']),
         cursor: asOptStr(input['cursor']),
+        viewer: 'external',
       });
     }
 
     case 'case_list': {
-      if (fullStore.queryCaseListView) {
-        return fullStore.queryCaseListView({
-          projectId: asOptStr(input['projectId']),
-          projectPath,
-          conversationId: asOptStr(input['conversationId']),
-          state: asOptStr(input['state']) as CaseState | undefined,
-          template: asOptStr(input['template']) as CaseTemplate | undefined,
-          detail: detailMode,
-          limit: asOptNum(input['limit']),
-          cursor: asOptStr(input['cursor']),
-        });
-      }
-      return store.listCases({
+      return store.queryCaseListView({
         projectId: asOptStr(input['projectId']),
+        projectPath,
+        conversationId: asOptStr(input['conversationId']),
         state: asOptStr(input['state']) as CaseState | undefined,
+        template: asOptStr(input['template']) as CaseTemplate | undefined,
+        detail: detailMode,
         limit: asOptNum(input['limit']),
         cursor: asOptStr(input['cursor']),
       });
     }
 
     case 'artifact': {
-      if (!fullStore.queryArtifactView) {
-        throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持 artifact 视图。');
-      }
-      return fullStore.queryArtifactView({
+      return store.queryArtifactView({
         runId: asOptStr(input['runId']),
         postId: asOptNum(input['postId']),
         kind: (asOptStr(input['kind']) as 'report' | 'diff' | undefined) ?? 'report',
@@ -273,22 +242,18 @@ export async function handleFullQueryView(params: {
     }
 
     case 'projects': {
-      if (fullStore.queryProjectsView) {
-        const includeWorkers = asOptBool(input['includeWorkers']) === true;
-        const loader = workersLoader ?? new WorkersConfigLoader();
-        const workersSnapshot = includeWorkers
-          ? ((await loader.buildCatalogProjection(drivers)) as unknown as Readonly<Record<string, unknown>>)
-          : undefined;
-        return fullStore.queryProjectsView({
-          projectId: asOptStr(input['projectId']),
-          projectPath,
-          includeActivity: asOptBool(input['includeActivity']),
-          includeWorkers,
-          workersSnapshot,
-        });
-      }
-      const projects = store.listProjects();
-      return { projects, workspaces: [] };
+      const includeWorkers = asOptBool(input['includeWorkers']) === true;
+      const loader = workersLoader ?? new WorkersConfigLoader();
+      const workersSnapshot = includeWorkers
+        ? ((await loader.buildCatalogProjection(drivers)) as unknown as Readonly<Record<string, unknown>>)
+        : undefined;
+      return store.queryProjectsView({
+        projectId: asOptStr(input['projectId']),
+        projectPath,
+        includeActivity: asOptBool(input['includeActivity']),
+        includeWorkers,
+        workersSnapshot,
+      });
     }
 
     case 'reconcile': {
@@ -296,10 +261,7 @@ export async function handleFullQueryView(params: {
       if (!runId) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(reconcile) 必须指定 runId。');
       }
-      if (!fullStore.queryReconcileTarget) {
-        throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持 reconcile 视图。');
-      }
-      const target = fullStore.queryReconcileTarget(runId, 'external');
+      const target = store.queryReconcileTarget(runId, 'external');
       return await reconcileCodexRun(
         {
           runId: target.runId,

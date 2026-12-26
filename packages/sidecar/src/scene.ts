@@ -8,7 +8,6 @@ import {
   ERROR_CODES,
   type BoardSceneResult,
   type BoardWorkspaceProjection,
-  type StorePort,
 } from '@ovsr/protocol';
 import { normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import {
@@ -157,7 +156,7 @@ function resolveDirectRunSceneTarget(
     readonly workspace: BoardWorkspaceProjection | null;
     readonly projectRoot: string;
   },
-  store: StorePort,
+  store: Pick<StoreHandle, 'queryCaseDetail'>,
 ): string {
   // 1. 优先本轮绑定 binding.workspace.cwd
   const boundWs =
@@ -199,7 +198,7 @@ function resolveDirectRunSceneTarget(
 
 export async function handleOpenScene(params: {
   readonly input: Record<string, unknown>;
-  readonly store: StorePort;
+  readonly store: Pick<StoreHandle, 'queryBoardRunDetail' | 'queryBoardCaseDetail' | 'queryCaseDetail'>;
   readonly runsDir?: string;
   readonly worktreeManager?: WorktreeManager;
   readonly openTarget?: OpenTargetExecutor;
@@ -210,7 +209,6 @@ export async function handleOpenScene(params: {
 > {
   const { input, store, runsDir, worktreeManager, retentionVerifier } = params;
   const openTarget = params.openTarget ?? defaultOpenTarget;
-  const fullStore = store as Partial<StoreHandle>;
 
   const keys = Object.keys(input);
   const allowed = new Set(['runId', 'caseId']);
@@ -235,10 +233,7 @@ export async function handleOpenScene(params: {
 
   if (hasRunId) {
     const runId = assertValidSceneId(input['runId'], 'runId');
-    if (!fullStore.queryBoardRunDetail) {
-      throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板 Run 详情查询。');
-    }
-    const run = fullStore.queryBoardRunDetail(runId, {
+    const run = store.queryBoardRunDetail(runId, {
       runsDir,
       viewer: 'external',
       retentionVerifier,
@@ -342,10 +337,7 @@ export async function handleOpenScene(params: {
 
   // Case 现场：优先所属 worktree（缺失或未通过核实严禁回退项目根），否则项目根
   const caseId = assertValidSceneId(input['caseId'], 'caseId');
-  if (!fullStore.queryBoardCaseDetail) {
-    throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板 Case 详情查询。');
-  }
-  const caseDetail = fullStore.queryBoardCaseDetail(caseId, { limit: 1, viewer: 'external' });
+  const caseDetail = store.queryBoardCaseDetail(caseId, { limit: 1, viewer: 'external' });
   if (!caseDetail) {
     throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`, {
       reason: 'case_not_found',
