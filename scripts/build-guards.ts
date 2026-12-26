@@ -6,8 +6,22 @@ import vm from 'node:vm';
 import type { Metafile } from 'esbuild';
 import ts from 'typescript';
 import { HOST_ONLY_TOOL_NAMES } from '@ovsr/protocol/tools';
+import {
+  FORBIDDEN_DOM_HTML_APIS,
+  evaluateStaticStringExpression,
+  findForbiddenDomHtmlApisInAst,
+  scanModuleSecurityAst,
+  type ModuleSecurityAstResult,
+} from './ast-security.ts';
 
-export const MAX_BOARD_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB
+export {
+  FORBIDDEN_DOM_HTML_APIS,
+  evaluateStaticStringExpression,
+  findForbiddenDomHtmlApisInAst,
+};
+
+export const MAX_BOARD_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB（开发非压缩上限）
+export const MAX_MINIFIED_BOARD_HTML_BYTES = 900 * 1024; // 900 KiB（压缩发行 UTF-8 实际字节预算）
 export const MAX_RUNTIME_BUNDLE_BYTES = 16 * 1024 * 1024; // 16 MiB
 
 export const RUNTIME_REQUIRED_TOKENS = Object.freeze([
@@ -22,13 +36,6 @@ export const RUNTIME_REQUIRED_TOKENS = Object.freeze([
 export const RUNTIME_FORBIDDEN_TOKENS = Object.freeze([
   'repo-root.json',
   'DEV_LOCATOR_MISSING',
-] as const);
-
-export const FORBIDDEN_DOM_HTML_APIS = Object.freeze([
-  'innerHTML',
-  'outerHTML',
-  'insertAdjacentHTML',
-  'dangerouslySetInnerHTML',
 ] as const);
 
 /** 最终 dist/board.html 中强禁的 DOM HTML API（实测 react-dom 生产运行时不含 outerHTML/insertAdjacentHTML）。 */
@@ -54,15 +61,10 @@ const HTML_API_EXEMPT_THIRD_PARTY_PACKAGES: ReadonlySet<string> = new Set(['reac
 export interface AssertBoardHtmlIsolationOptions {
   readonly repoRoot?: string;
   readonly readSource?: (inputPath: string) => string;
-}
-
-interface BundleAstSummary {
-  readonly staticImports: readonly string[];
-  readonly dynamicImports: readonly string[];
-  readonly requireCalls: readonly string[];
-  readonly nonLiteralModuleLoads: readonly string[];
-  readonly stringLiterals: readonly string[];
-  readonly propertyNames: readonly string[];
+  /** 为 true 时执行 <= 900 KiB UTF-8 实际字节压缩发行预算门禁；未传或 false 保持开发非压缩 10 MiB 上限。 */
+  readonly minified?: boolean;
+  /** 可选显式最大 UTF-8 字节上限（覆盖默认 minified/dev 阈值）。 */
+  readonly maxBytes?: number;
 }
 
 export function normalizePosix(filePath: string): string {
@@ -106,236 +108,8 @@ export function extractNodeModulePackageName(rawInput: string): string | null {
   return first;
 }
 
-/** 对编译期可确定的静态字符串拼接/括号/模板字面量求值，防止 `['inner' + 'HTML']` 绕过 AST 门禁。 */
-export function evaluateStaticStringExpression(expr: ts.Expression): string | null {
-  if (ts.isParenthesizedExpression(expr)) {
-    return evaluateStaticStringExpression(expr.expression);
-  }
-  if (ts.isStringLiteralLike(expr)) {
-    return expr.text;
-  }
-  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evaluateStaticStringExpression(expr.left);
-    const right = evaluateStaticStringExpression(expr.right);
-    return left !== null && right !== null ? left + right : null;
-  }
-  if (ts.isTemplateExpression(expr)) {
-    let out = expr.head.text;
-    for (const span of expr.templateSpans) {
-      const part = evaluateStaticStringExpression(span.expression);
-      if (part === null) return null;
-      out += part + span.literal.text;
-    }
-    return out;
-  }
-  return null;
-}
-
-function resolveScriptKind(filename: string): ts.ScriptKind {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
-  if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
-    return ts.ScriptKind.TS;
-  }
-  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
-  return ts.ScriptKind.JS;
-}
-
-function extractPropertyNameText(name: ts.PropertyName): string | null {
-  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
-    return name.text;
-  }
-  if (ts.isComputedPropertyName(name)) {
-    return evaluateStaticStringExpression(name.expression);
-  }
-  return null;
-}
-
-/**
- * 基于 TypeScript AST 扫描源码（支持 .ts/.tsx/.js/.jsx）中的禁用 DOM HTML 注入 API：
- * 覆盖属性访问、下标访问（['innerHTML']）、JSX 属性（dangerouslySetInnerHTML）、对象键、解构、标识符与字符串/模板字面量。
- */
-export function findForbiddenDomHtmlApisInAst(
-  code: string,
-  filename: string,
-  forbiddenApis: readonly string[] = FORBIDDEN_DOM_HTML_APIS,
-): string[] {
-  const sf = ts.createSourceFile(
-    filename,
-    code,
-    ts.ScriptTarget.ES2022,
-    false,
-    resolveScriptKind(filename),
-  );
-  const forbiddenSet = new Set(forbiddenApis);
-  const found = new Set<string>();
-
-  const checkExact = (name: string | null | undefined): void => {
-    if (name && forbiddenSet.has(name)) {
-      found.add(name);
-    }
-  };
-  const checkContains = (text: string): void => {
-    for (const api of forbiddenApis) {
-      if (text.includes(api)) {
-        found.add(api);
-      }
-    }
-  };
-
-  const visit = (node: ts.Node): void => {
-    if (ts.isPropertyAccessExpression(node)) {
-      checkExact(node.name.text);
-    } else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
-      checkExact(evaluateStaticStringExpression(node.argumentExpression));
-    } else if (ts.isJsxAttribute(node)) {
-      const attrName = ts.isIdentifier(node.name)
-        ? node.name.text
-        : `${node.name.namespace.text}:${node.name.name.text}`;
-      checkExact(attrName);
-    } else if (
-      ts.isPropertyAssignment(node) ||
-      ts.isShorthandPropertyAssignment(node) ||
-      ts.isPropertySignature(node) ||
-      ts.isPropertyDeclaration(node) ||
-      ts.isMethodDeclaration(node) ||
-      ts.isGetAccessorDeclaration(node) ||
-      ts.isSetAccessorDeclaration(node)
-    ) {
-      checkExact(extractPropertyNameText(node.name));
-    } else if (ts.isBindingElement(node)) {
-      if (node.propertyName) {
-        checkExact(extractPropertyNameText(node.propertyName));
-      }
-      if (ts.isIdentifier(node.name)) {
-        checkExact(node.name.text);
-      }
-    } else if (ts.isIdentifier(node)) {
-      checkExact(node.text);
-    } else if (
-      (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
-      ts.isTemplateExpression(node)
-    ) {
-      const evaluated = evaluateStaticStringExpression(node);
-      if (evaluated !== null) {
-        checkContains(evaluated);
-      }
-    } else if (
-      ts.isStringLiteralLike(node) ||
-      ts.isTemplateHead(node) ||
-      ts.isTemplateMiddle(node) ||
-      ts.isTemplateTail(node)
-    ) {
-      checkContains(node.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sf);
-  return [...found].sort();
-}
-
-function inspectBundleAst(code: string, filename: string): BundleAstSummary {
-  const sourceFile = ts.createSourceFile(
-    filename,
-    code,
-    ts.ScriptTarget.ES2022,
-    false,
-    ts.ScriptKind.JS,
-  );
-  const staticImports: string[] = [];
-  const dynamicImports: string[] = [];
-  const requireCalls: string[] = [];
-  const nonLiteralModuleLoads: string[] = [];
-  const stringLiterals: string[] = [];
-  const propertyNames: string[] = [];
-
-  const FORBIDDEN_LOADER_NAMES = new Set(['createRequire', 'getBuiltinModule']);
-
-  const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      const specText = node.moduleSpecifier.text;
-      staticImports.push(specText);
-      const namedBindings = node.importClause?.namedBindings;
-      if (namedBindings && ts.isNamedImports(namedBindings)) {
-        for (const elem of namedBindings.elements) {
-          const importedName = elem.propertyName?.text ?? elem.name.text;
-          if (FORBIDDEN_LOADER_NAMES.has(importedName)) {
-            nonLiteralModuleLoads.push(`import:${importedName}`);
-          }
-        }
-      }
-    } else if (
-      ts.isExportDeclaration(node) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    ) {
-      staticImports.push(node.moduleSpecifier.text);
-    } else if (ts.isBindingElement(node)) {
-      const propName =
-        node.propertyName && ts.isIdentifier(node.propertyName)
-          ? node.propertyName.text
-          : node.propertyName && ts.isStringLiteralLike(node.propertyName)
-            ? node.propertyName.text
-            : ts.isIdentifier(node.name)
-              ? node.name.text
-              : '';
-      if (FORBIDDEN_LOADER_NAMES.has(propName)) {
-        nonLiteralModuleLoads.push(`destructure:${propName}`);
-      }
-    } else if (ts.isElementAccessExpression(node)) {
-      if (
-        node.argumentExpression &&
-        ts.isStringLiteralLike(node.argumentExpression) &&
-        FORBIDDEN_LOADER_NAMES.has(node.argumentExpression.text)
-      ) {
-        nonLiteralModuleLoads.push(`access:${node.argumentExpression.text}`);
-      }
-    } else if (ts.isCallExpression(node)) {
-      const expr = node.expression;
-      const firstArg = node.arguments[0];
-      if (expr.kind === ts.SyntaxKind.ImportKeyword) {
-        if (firstArg && ts.isStringLiteralLike(firstArg)) {
-          dynamicImports.push(firstArg.text);
-        } else {
-          nonLiteralModuleLoads.push('import(non-literal)');
-        }
-      } else if (ts.isIdentifier(expr) && expr.text === 'require') {
-        if (firstArg && ts.isStringLiteralLike(firstArg)) {
-          requireCalls.push(firstArg.text);
-        } else {
-          nonLiteralModuleLoads.push('require(non-literal)');
-        }
-      } else if (
-        (ts.isIdentifier(expr) && FORBIDDEN_LOADER_NAMES.has(expr.text)) ||
-        (ts.isPropertyAccessExpression(expr) && FORBIDDEN_LOADER_NAMES.has(expr.name.text))
-      ) {
-        nonLiteralModuleLoads.push('createRequire/getBuiltinModule');
-      } else if (firstArg && ts.isStringLiteralLike(firstArg) && firstArg.text === 'node:sqlite') {
-        requireCalls.push(firstArg.text);
-      }
-    } else if (ts.isPropertyAccessExpression(node)) {
-      propertyNames.push(node.name.text);
-      if (FORBIDDEN_LOADER_NAMES.has(node.name.text)) {
-        nonLiteralModuleLoads.push(`property:${node.name.text}`);
-      }
-    } else if (ts.isStringLiteralLike(node)) {
-      stringLiterals.push(node.text);
-    } else if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
-      stringLiterals.push(node.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
-  return {
-    staticImports,
-    dynamicImports,
-    requireCalls,
-    nonLiteralModuleLoads,
-    stringLiterals,
-    propertyNames,
-  };
+function inspectBundleAst(code: string, filename: string): ModuleSecurityAstResult {
+  return scanModuleSecurityAst(code, filename, { scriptKind: ts.ScriptKind.JS });
 }
 
 function assertMetafileInputs(
@@ -503,7 +277,19 @@ export function assertBoardHtmlIsolation(
   options: AssertBoardHtmlIsolationOptions = {},
 ): void {
   const byteLength = Buffer.byteLength(html, 'utf8');
-  if (byteLength <= 0 || byteLength >= MAX_BOARD_HTML_BYTES) {
+  if (options.maxBytes !== undefined) {
+    if (byteLength <= 0 || byteLength > options.maxBytes) {
+      throw new Error(
+        `[build:board.html] 体积非法：${byteLength} bytes（要求 0 < bytes <= ${options.maxBytes}）。`,
+      );
+    }
+  } else if (options.minified === true) {
+    if (byteLength <= 0 || byteLength > MAX_MINIFIED_BOARD_HTML_BYTES) {
+      throw new Error(
+        `[build:board.html] 压缩体积超限：${byteLength} bytes > ${MAX_MINIFIED_BOARD_HTML_BYTES} bytes（900 KiB 预算）。`,
+      );
+    }
+  } else if (byteLength <= 0 || byteLength >= MAX_BOARD_HTML_BYTES) {
     throw new Error(
       `[build:board.html] 体积非法：${byteLength} bytes（要求 0 < bytes < ${MAX_BOARD_HTML_BYTES}）。`,
     );

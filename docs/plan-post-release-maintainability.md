@@ -28,7 +28,7 @@
 ## 分波清单
 
 - [x] **Wave 0**：`v5.1.0` 只读基线复核、核销与条件项评估，建立 `plan/post-release-maintainability` 与本 Plan/Notes
-- [ ] **Wave 1**：发行元数据归口 `scripts/bundle-manifest.ts`；`minify: true` `dist/board.html <= 900 KiB` UTF-8 实际字节门禁入 `build-guards`/`release`；统一 `build-guards` 与 `ts-ast` 安全 AST 扫描内核（补齐 `createRequire`/`getBuiltinModule` 3 类漏检）；`AGENTS.md` 落地 3 条「变更前预检」与轻量 `countFileLines` 非阻塞容量提示
+- [x] **Wave 1**：发行元数据归口 `scripts/bundle-manifest.ts`；`minify: true` `dist/board.html <= 900 KiB` UTF-8 实际字节门禁入 `build-guards`/`release`；统一 `build-guards` 与 `ts-ast` 安全 AST 扫描内核（补齐 `createRequire`/`getBuiltinModule` 3 类漏检）；`AGENTS.md` 落地 3 条「变更前预检」与轻量 `countFileLines` 非阻塞容量提示
 - [ ] **Wave 2A**：`@ovsr/protocol` 单源持有驱动静态能力表与 `CANONICAL_DRIVER_IDS`；UI 经 `@ovsr/protocol/ui` 消费只读驱动列表
 - [ ] **Wave 2B-1**：组合 `submit_wait` Schema 属性片段修复 `maxRounds`/`startMode`/`peerMode`/`salonEnd` 4 项约束漂移；由 `packages/protocol/src/query-views.ts` 派生 `QUERY_TOOL_SCHEMA` 视图枚举与分页边界
 - [ ] **Wave 2B-2**：抽取纯 5 态 `WaitItem` 投影函数供 `packages/mcp/src/wait-orchestrator.ts` 与 `packages/mcp/src/submit-wait.ts` 共享（保留各自锁段、单次提交与 512 KiB 4 步保底裁剪）

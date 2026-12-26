@@ -13,6 +13,7 @@ import {
 } from '@ovsr/protocol';
 import {
   MAX_BOARD_HTML_BYTES,
+  MAX_MINIFIED_BOARD_HTML_BYTES,
   MAX_RUNTIME_BUNDLE_BYTES,
   RUNTIME_FORBIDDEN_TOKENS,
   RUNTIME_REQUIRED_TOKENS,
@@ -22,13 +23,17 @@ import {
 } from './build-guards.ts';
 import {
   FORBIDDEN_BUNDLE_PATHS,
+  FORBIDDEN_README_TOKENS,
+  MCP_SERVER_CONFIG_SPEC,
   PLUGIN_JSON_ALLOWED_KEYS,
+  PLUGIN_METADATA,
   RELEASE_BUNDLE_FILES,
 } from './bundle-manifest.ts';
 import { checkVersionSync } from './version.ts';
 
 export {
   MAX_BOARD_HTML_BYTES,
+  MAX_MINIFIED_BOARD_HTML_BYTES,
   MAX_RUNTIME_BUNDLE_BYTES,
   assertBoardHtmlIsolation,
   assertNodeBundleIsolation,
@@ -36,12 +41,6 @@ export {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
-
-const FORBIDDEN_README_TOKENS = Object.freeze([
-  'reload-dev',
-  'scripts/live',
-  'dev-temp/',
-] as const);
 
 export interface BuildOptions {
   readonly profile?: PluginProfile;
@@ -116,9 +115,9 @@ export function buildPluginJson(profile: PluginProfile): Record<string, unknown>
       ? `v${OVERSEER_VERSION} Multi-agent heterogeneous orchestration plugin for Antigravity Desktop (clean-room next channel).`
       : `v${OVERSEER_VERSION} Multi-agent heterogeneous orchestration plugin for Antigravity Desktop.`,
     version: OVERSEER_VERSION,
-    author: 'Pegaiur',
-    homepage: 'https://github.com/Pegaiur/agy-overseer#readme',
-    repository: 'https://github.com/Pegaiur/agy-overseer',
+    author: PLUGIN_METADATA.author,
+    homepage: PLUGIN_METADATA.homepage,
+    repository: PLUGIN_METADATA.repository,
     suggestedPrompts: [
       '列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。',
       '用 OVSR 查看现有委托与运行的进度、暂停待决策项和遗留未核实占用，不派发新任务。',
@@ -136,24 +135,17 @@ export function buildPluginJson(profile: PluginProfile): Record<string, unknown>
 /** 生成按 profile 规范化的 mcp_config.json 内容。 */
 export function buildMcpConfigJson(profile: PluginProfile): Record<string, unknown> {
   const identity = resolvePluginIdentity(profile);
+  const toolsConfig: Record<string, { readonly background: 'always' }> = {};
+  for (const toolName of MCP_SERVER_CONFIG_SPEC.backgroundTools) {
+    toolsConfig[toolName] = { background: 'always' };
+  }
   return {
     mcpServers: {
       [identity.mcpServerName]: {
-        command: 'node',
-        args: [
-          '${PLUGIN_ROOT}/runtime/run-mcp.mjs',
-          '--plugin-root=${PLUGIN_ROOT}',
-          '--plugin-data=${PLUGIN_DATA}',
-        ],
-        timeoutSeconds: 660,
-        tools: {
-          overseer_wait: {
-            background: 'always',
-          },
-          overseer_submit_wait: {
-            background: 'always',
-          },
-        },
+        command: MCP_SERVER_CONFIG_SPEC.command,
+        args: [...MCP_SERVER_CONFIG_SPEC.args],
+        timeoutSeconds: MCP_SERVER_CONFIG_SPEC.timeoutSeconds,
+        tools: toolsConfig,
       },
     },
   };
@@ -163,7 +155,7 @@ export function buildMcpConfigJson(profile: PluginProfile): Record<string, unkno
 export function buildBundledReadme(profile: PluginProfile = 'release'): string {
   const identity = resolvePluginIdentity(profile);
   const tag = `v${OVERSEER_VERSION}`;
-  const repo = 'https://github.com/Pegaiur/agy-overseer';
+  const repo = PLUGIN_METADATA.repository;
   const readme = [
     `# ${identity.displayName}（Windows · ${tag}）`,
     '',
@@ -343,7 +335,10 @@ async function compileStaticOutputs(
     ? (await esbuild.transform(rawCssText, { loader: 'css', minify: true })).code
     : rawCssText;
   const boardHtml = buildBoardHtmlDocument(profile, cssText, uiJsOutput.text);
-  assertBoardHtmlIsolation(boardHtml, uiJsOutput.text, cssText, uiResult.metafile, { repoRoot });
+  assertBoardHtmlIsolation(boardHtml, uiJsOutput.text, cssText, uiResult.metafile, {
+    repoRoot,
+    minified: minify,
+  });
 
   return {
     mcpCode,

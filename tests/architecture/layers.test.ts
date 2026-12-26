@@ -11,6 +11,7 @@ import {
   collectSourceFiles,
   detectImportCycles,
   extractPackageRoot,
+  inspectFileCapacity,
   inspectTsFileAst,
   resolveRelativePosix,
   validateMaxFileLines,
@@ -533,6 +534,28 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
       "import { createRequire } from 'node:module';\nconst mod = 'node:sqlite';\nexport const db = createRequire(import.meta.url)(mod);\n",
     ).some((v) => v.rule === 'non-literal-module-load'),
   );
+  // 5b. 补齐 3 类 createRequire / getBuiltinModule 绕过形态（别名导入、解构赋值、下标计算访问）
+  assert.ok(
+    validatePackageSource(
+      'store',
+      'packages/store/src/fake-alias-create-require.ts',
+      "import { createRequire as cr } from 'node:module';\nexport const loader = cr;\n",
+    ).some((v) => v.rule === 'non-literal-module-load'),
+  );
+  assert.ok(
+    validatePackageSource(
+      'store',
+      'packages/store/src/fake-destructure-builtin.ts',
+      "const { getBuiltinModule: g } = process as unknown as Record<string, unknown>;\nexport const fn = g;\n",
+    ).some((v) => v.rule === 'non-literal-module-load'),
+  );
+  assert.ok(
+    validatePackageSource(
+      'mcp',
+      'packages/mcp/src/fake-computed-builtin.ts',
+      "const p = process as unknown as Record<string, unknown>;\nexport const fn = p['get' + 'BuiltinModule'];\n",
+    ).some((v) => v.rule === 'non-literal-module-load'),
+  );
 
   // 6. ui 禁用 node:*、innerHTML/outerHTML/insertAdjacentHTML、主持工具名、非入口 setInterval/挂载根与内部环
   const uiViolations = validatePackageSource(
@@ -631,4 +654,11 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
       (v) => v.rule === 'max-file-lines',
     ),
   );
+  // 8. 非阻塞单文件容量提示分级（ok / near_limit / over_limit）
+  assert.equal(inspectFileCapacity('a.ts', 'const a = 1;\n').level, 'ok');
+  assert.equal(
+    inspectFileCapacity('b.ts', Array.from({ length: 700 }, () => '// x').join('\n')).level,
+    'near_limit',
+  );
+  assert.equal(inspectFileCapacity('c.ts', over801).level, 'over_limit');
 });

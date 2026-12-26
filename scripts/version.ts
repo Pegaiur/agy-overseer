@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OVERSEER_VERSION } from '@ovsr/protocol';
+import { PLUGIN_JSON_ALLOWED_KEYS } from './bundle-manifest.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
@@ -70,16 +71,7 @@ export function checkVersionSync(repoRoot: string = REPO_ROOT): VersionSyncResul
   if (Object.prototype.hasOwnProperty.call(pluginJson, 'disabled')) {
     throw new Error('plugin/plugin.json 禁止包含 disabled 字段。');
   }
-  const allowedPluginKeys = new Set([
-    'name',
-    'displayName',
-    'description',
-    'version',
-    'author',
-    'homepage',
-    'repository',
-    'suggestedPrompts',
-  ]);
+  const allowedPluginKeys = new Set<string>(PLUGIN_JSON_ALLOWED_KEYS);
   const extraPluginKeys = Object.keys(pluginJson).filter((k) => !allowedPluginKeys.has(k));
   if (extraPluginKeys.length > 0) {
     throw new Error(`plugin/plugin.json 包含未授权顶层键：${extraPluginKeys.join(', ')}`);

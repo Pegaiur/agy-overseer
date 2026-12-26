@@ -2,18 +2,21 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import ts from 'typescript';
-import { evaluateStaticStringExpression } from '../../scripts/build-guards.ts';
+import type ts from 'typescript';
+import {
+  countFileLines,
+  inspectFileCapacity,
+  scanModuleSecurityAst,
+  type ExtractedSpecifier,
+  type FileCapacityHint,
+} from '../../scripts/ast-security.ts';
+
+export { countFileLines, inspectFileCapacity, type ExtractedSpecifier, type FileCapacityHint };
 
 export interface SourceViolation {
   readonly file: string;
   readonly rule: string;
   readonly detail: string;
-}
-
-export interface ExtractedSpecifier {
-  readonly specifier: string;
-  readonly kind: 'static' | 'dynamic' | 'require' | 'type-import';
 }
 
 export interface InspectTsFileOptions {
@@ -42,12 +45,6 @@ export function extractPackageRoot(specifier: string): string {
   return specifier.split('/')[0] ?? specifier;
 }
 
-/** 精确统计源码文件行数（空文件为 0 行，兼容 LF 与 CRLF）。 */
-export function countFileLines(content: string): number {
-  if (content.length === 0) return 0;
-  return content.split(/\r?\n/).length;
-}
-
 /** 递归收集目录下指定后缀的源码文件（默认仅 .ts，可在后续批次扩展 ['.ts', '.tsx']）。 */
 export function collectSourceFiles(
   dirPath: string,
@@ -74,14 +71,10 @@ export function resolveRelativePosix(relFile: string, specifier: string): string
   return path.posix.normalize(path.posix.join(path.posix.dirname(relFile), specifier));
 }
 
-function resolveDefaultScriptKind(filePath: string): ts.ScriptKind {
-  return filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-}
-
 /**
- * 基于 TypeScript Compiler API 静态扫描单份 .ts/.tsx 文件：
+ * 基于单源 AST 安全扫描内核静态扫描单份 .ts/.tsx 文件：
  * - 提取静态 import/export、ImportTypeNode、动态 import() 与同步 require()；
- * - 拦截不可静态判定的动态加载表达式（non-literal import/require、createRequire/getBuiltinModule）；
+ * - 统一拦截全部 5 类 createRequire/getBuiltinModule 绕过形态及非字面量 import()/require()；
  * - 检测受禁 DOM HTML 注入 API、主持工具令牌、非入口 setInterval 与 #overseer-root 查找。
  */
 export function inspectTsFileAst(
@@ -89,170 +82,15 @@ export function inspectTsFileAst(
   content: string,
   options: InspectTsFileOptions = {},
 ): SourceFileAstInspection {
-  const scriptKind = options.scriptKind ?? resolveDefaultScriptKind(filePath);
-  const forbiddenApis = options.forbiddenDomHtmlApis ?? [];
-  const hostOnlyToolNames = options.hostOnlyToolNames ?? [];
-
-  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2022, false, scriptKind);
-  const specifiers: ExtractedSpecifier[] = [];
-  const nonLiteralModuleLoads: string[] = [];
-  const forbiddenDomHtmlSet = new Set<string>();
-  const hostToolSet = new Set<string>();
-  let hasSetInterval = false;
-  let hasMountRootLookup = false;
-
-  const checkHostTools = (text: string): void => {
-    for (const toolName of hostOnlyToolNames) {
-      if (text.includes(toolName)) {
-        hostToolSet.add(toolName);
-      }
-    }
-  };
-  const checkForbiddenHtmlApi = (text: string): void => {
-    for (const api of forbiddenApis) {
-      if (text.includes(api)) {
-        forbiddenDomHtmlSet.add(api);
-      }
-    }
-  };
-
-  const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push({ specifier: node.moduleSpecifier.text, kind: 'static' });
-    } else if (
-      ts.isExportDeclaration(node) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    ) {
-      specifiers.push({ specifier: node.moduleSpecifier.text, kind: 'static' });
-    } else if (ts.isImportTypeNode(node)) {
-      if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
-        specifiers.push({ specifier: node.argument.literal.text, kind: 'type-import' });
-      }
-    } else if (ts.isCallExpression(node)) {
-      const expr = node.expression;
-      const firstArg = node.arguments[0];
-      if (expr.kind === ts.SyntaxKind.ImportKeyword) {
-        if (firstArg && ts.isStringLiteralLike(firstArg)) {
-          specifiers.push({ specifier: firstArg.text, kind: 'dynamic' });
-        } else {
-          nonLiteralModuleLoads.push('import(non-literal)');
-        }
-      } else if (ts.isIdentifier(expr) && expr.text === 'require') {
-        if (firstArg && ts.isStringLiteralLike(firstArg)) {
-          specifiers.push({ specifier: firstArg.text, kind: 'require' });
-        } else {
-          nonLiteralModuleLoads.push('require(non-literal)');
-        }
-      } else if (
-        (ts.isIdentifier(expr) && expr.text === 'createRequire') ||
-        (ts.isPropertyAccessExpression(expr) &&
-          (expr.name.text === 'createRequire' || expr.name.text === 'getBuiltinModule'))
-      ) {
-        nonLiteralModuleLoads.push('createRequire/getBuiltinModule');
-      } else if (firstArg && ts.isStringLiteralLike(firstArg) && firstArg.text === 'node:sqlite') {
-        specifiers.push({ specifier: firstArg.text, kind: 'require' });
-      }
-      if (
-        (ts.isIdentifier(expr) && expr.text === 'setInterval') ||
-        (ts.isPropertyAccessExpression(expr) && expr.name.text === 'setInterval')
-      ) {
-        hasSetInterval = true;
-      }
-      if (
-        ts.isPropertyAccessExpression(expr) &&
-        (expr.name.text === 'getElementById' || expr.name.text === 'querySelector') &&
-        firstArg &&
-        ts.isStringLiteralLike(firstArg) &&
-        firstArg.text.includes('overseer-root')
-      ) {
-        hasMountRootLookup = true;
-      }
-    } else if (ts.isPropertyAccessExpression(node)) {
-      if (forbiddenApis.includes(node.name.text)) {
-        forbiddenDomHtmlSet.add(node.name.text);
-      }
-    } else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
-      const evaluated = evaluateStaticStringExpression(node.argumentExpression);
-      if (evaluated && forbiddenApis.includes(evaluated)) {
-        forbiddenDomHtmlSet.add(evaluated);
-      }
-    } else if (ts.isJsxAttribute(node)) {
-      const attrName = ts.isIdentifier(node.name)
-        ? node.name.text
-        : `${node.name.namespace.text}:${node.name.name.text}`;
-      if (forbiddenApis.includes(attrName)) {
-        forbiddenDomHtmlSet.add(attrName);
-      }
-    } else if (
-      ts.isPropertyAssignment(node) ||
-      ts.isShorthandPropertyAssignment(node) ||
-      ts.isPropertySignature(node) ||
-      ts.isPropertyDeclaration(node) ||
-      ts.isMethodDeclaration(node) ||
-      ts.isGetAccessorDeclaration(node) ||
-      ts.isSetAccessorDeclaration(node)
-    ) {
-      const propText = extractStaticPropertyName(node.name);
-      if (propText && forbiddenApis.includes(propText)) {
-        forbiddenDomHtmlSet.add(propText);
-      }
-    } else if (ts.isBindingElement(node)) {
-      if (node.propertyName) {
-        const propText = extractStaticPropertyName(node.propertyName);
-        if (propText && forbiddenApis.includes(propText)) {
-          forbiddenDomHtmlSet.add(propText);
-        }
-      }
-      if (ts.isIdentifier(node.name) && forbiddenApis.includes(node.name.text)) {
-        forbiddenDomHtmlSet.add(node.name.text);
-      }
-    } else if (ts.isIdentifier(node)) {
-      if (forbiddenApis.includes(node.text)) {
-        forbiddenDomHtmlSet.add(node.text);
-      }
-      checkHostTools(node.text);
-    } else if (
-      (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
-      ts.isTemplateExpression(node)
-    ) {
-      const evaluated = evaluateStaticStringExpression(node);
-      if (evaluated !== null) {
-        checkForbiddenHtmlApi(evaluated);
-        checkHostTools(evaluated);
-      }
-    } else if (
-      ts.isStringLiteralLike(node) ||
-      ts.isTemplateHead(node) ||
-      ts.isTemplateMiddle(node) ||
-      ts.isTemplateTail(node)
-    ) {
-      checkForbiddenHtmlApi(node.text);
-      checkHostTools(node.text);
-    }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sf);
+  const ast = scanModuleSecurityAst(content, filePath, options);
   return {
-    specifiers,
-    nonLiteralModuleLoads,
-    forbiddenDomHtmlApis: [...forbiddenDomHtmlSet],
-    foundHostToolTokens: [...hostToolSet],
-    hasSetInterval,
-    hasMountRootLookup,
+    specifiers: ast.specifiers,
+    nonLiteralModuleLoads: ast.nonLiteralModuleLoads,
+    forbiddenDomHtmlApis: ast.forbiddenDomHtmlApis,
+    foundHostToolTokens: ast.foundHostToolTokens,
+    hasSetInterval: ast.hasSetInterval,
+    hasMountRootLookup: ast.hasMountRootLookup,
   };
-}
-
-function extractStaticPropertyName(name: ts.PropertyName): string | null {
-  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
-    return name.text;
-  }
-  if (ts.isComputedPropertyName(name)) {
-    return evaluateStaticStringExpression(name.expression);
-  }
-  return null;
 }
 
 /** 通用有向图 DFS 环检测，返回按发现顺序排列的闭合环路径列表。 */
