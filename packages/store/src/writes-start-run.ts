@@ -261,6 +261,7 @@ export function startCaseTx(
       pendingWakes: [],
       caseCwd: input.workspace.cwd,
       caseCwdRel: input.workspace.cwdRel,
+      ...(optInpStr('workspaceMode') ? { workspaceMode: optInpStr('workspaceMode') } : {}),
       ...(input.codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
       ...(typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
       ...(pendingThreadId ? { threadId: pendingThreadId } : {}),

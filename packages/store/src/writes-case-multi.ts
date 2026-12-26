@@ -292,6 +292,7 @@ export function startMultiMemberCaseTx(
       ...(plan.threadId ? { threadId: plan.threadId } : {}),
       caseCwd: input.workspace.cwd,
       caseCwdRel: input.workspace.cwdRel,
+      workspaceMode: plan.workspaceMode,
       pendingWakes: [],
       ...(plan.entryPaths ? { entryPaths: [...plan.entryPaths] } : {}),
       ...(plan.imagePaths ? { imagePaths: [...plan.imagePaths] } : {}),

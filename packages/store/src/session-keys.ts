@@ -488,10 +488,12 @@ export function checkSessionAndMemoryConflicts(
             typeof m['sessionKey'] === 'string' ? m['sessionKey'] : null,
             mAdapter,
           );
-          const mTid =
-            typeof m['threadId'] === 'string' && m['threadId'].trim().length > 0
-              ? m['threadId'].trim()
-              : extractCodexThreadIdFromKey(mKey, mAdapter);
+          const mTids = new Set<string>();
+          if (typeof m['threadId'] === 'string' && m['threadId'].trim().length > 0) {
+            mTids.add(m['threadId'].trim());
+          }
+          const mKeyTid = extractCodexThreadIdFromKey(mKey, mAdapter);
+          if (mKeyTid) mTids.add(mKeyTid);
           if (normSessionKey && mKey && mKey === normSessionKey) {
             if (isRosterMemberBlindProtected(oc.id, mId)) {
               throwSessionBusy('会话资源当前被未公开的盲审协作占用，暂不可复用。', {});
@@ -503,15 +505,16 @@ export function checkSessionAndMemoryConflicts(
               { sessionKey: normSessionKey, conflictingCaseIds: [oc.id] },
             );
           }
-          if (mTid && threadIds.includes(mTid)) {
+          const matchedTid = threadIds.find((tid) => mTids.has(tid));
+          if (matchedTid) {
             if (isRosterMemberBlindProtected(oc.id, mId)) {
               throwSessionBusy('Codex 线程资源当前被未公开的盲审协作占用，暂不可复用。', {});
             }
             throwSessionBusy(
               oc.sameCase
-                ? `Codex 线程归属同案其他成员名册：${mTid}`
-                : `Codex 线程归属其他活跃/未闭案成员名册：${mTid}`,
-              { sessionKey: `${CODEX_THREAD_KEY_PREFIX}${mTid}`, threadId: mTid, conflictingCaseIds: [oc.id] },
+                ? `Codex 线程归属同案其他成员名册：${matchedTid}`
+                : `Codex 线程归属其他活跃/未闭案成员名册：${matchedTid}`,
+              { sessionKey: `${CODEX_THREAD_KEY_PREFIX}${matchedTid}`, threadId: matchedTid, conflictingCaseIds: [oc.id] },
             );
           }
         }

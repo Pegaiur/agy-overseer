@@ -96,15 +96,104 @@ function embeddedGatherReplyToLike(entry: unknown): ReplyPostLike | null {
   };
 }
 
+const ASK_HUMAN_ACTION_HINT =
+  '如遇阻塞需人工拍板，可替代 complete 在末尾输出唯一顶层 ```ovsr-action``` JSON：`{"action":"ask_human","question":"...","options":["..."]}`（question 1–2000 字，options 可选 ≤5 项 × ≤200 字）。';
+
+const ASK_REPLY_TITLE_MAX_CHARS = 120;
+const ASK_REPLY_MAX_NUMERIC_REFS = 16;
+const NUMERIC_REF_RE = /^\s*#?([1-9]\d*)\s*$/;
+
+function sanitizeSingleLineTitle(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.length > ASK_REPLY_TITLE_MAX_CHARS
+    ? `${cleaned.slice(0, ASK_REPLY_TITLE_MAX_CHARS - 1)}…`
+    : cleaned;
+}
+
+function isPostBlindOrHidden(post: PostView): boolean {
+  return post.hidden === true || post.blindPending === true || post.payload['masked'] === true;
+}
+
+function postTextSummaryForRef(post: PostView): string | null {
+  const p = post.payload;
+  for (const key of ['question', 'nextStep', 'message', 'summary', 'text', 'body'] as const) {
+    if (typeof p[key] === 'string' && p[key].trim().length > 0) {
+      return p[key].trim();
+    }
+  }
+  return null;
+}
+
+/** 仅在非盲审 ask_reply 中解析数字 refs（#12 / 12），逐帖核验同案外部可见性并转换为 ReplyPostLike。 */
+function collectReferencedPostsForAskReply(params: {
+  readonly caseDetail: CaseDetailView;
+  readonly allVisibleReplies: readonly PostView[];
+  readonly refs: readonly string[] | undefined;
+}): readonly ReplyPostLike[] {
+  const { caseDetail, allVisibleReplies, refs } = params;
+  if (!refs || refs.length === 0) return [];
+  const postById = new Map<number, PostView>();
+  for (const p of caseDetail.posts) postById.set(p.id, p);
+  for (const p of allVisibleReplies) {
+    if (!postById.has(p.id)) postById.set(p.id, p);
+  }
+
+  const out: ReplyPostLike[] = [];
+  const seenIds = new Set<number>();
+  for (const rawRef of refs) {
+    const m = NUMERIC_REF_RE.exec(rawRef);
+    if (!m) continue;
+    const postId = Number.parseInt(m[1]!, 10);
+    if (!Number.isSafeInteger(postId) || postId <= 0 || seenIds.has(postId)) continue;
+    seenIds.add(postId);
+    if (seenIds.size > ASK_REPLY_MAX_NUMERIC_REFS) break;
+
+    const post = postById.get(postId);
+    if (!post || post.kind === 'control' || isPostBlindOrHidden(post)) continue;
+
+    if (post.kind === 'reply' || post.kind === 'delivery') {
+      out.push(toReplyPostLike(post));
+    } else if (post.kind === 'question' || post.kind === 'note') {
+      const text = postTextSummaryForRef(post);
+      if (text) {
+        out.push({
+          id: post.id,
+          fromMember: post.fromMember ?? undefined,
+          text,
+          payload: post.payload,
+        });
+      }
+    } else if (post.kind === 'gather') {
+      const standalone = post.refPostId
+        ? allVisibleReplies
+            .filter((p) => p.refPostId === post.refPostId && !isPostBlindOrHidden(p))
+            .map(toReplyPostLike)
+        : [];
+      if (standalone.length > 0) {
+        out.push(...standalone);
+      } else if (Array.isArray(post.payload['replies'])) {
+        for (const entry of post.payload['replies']) {
+          const liked = embeddedGatherReplyToLike(entry);
+          if (liked) out.push(liked);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function buildActionGuide(params: {
   readonly stage: ProtocolTurnContext['stage'];
   readonly via?: ProtocolTurnContext['via'];
   readonly member?: CompiledCaseMember;
   readonly isBlindTurn: boolean;
+  readonly isInlineChild: boolean;
   readonly inlinePeerActive: boolean;
   readonly allowedAskTargets: readonly string[];
 }): StaticGuideInput | null {
-  const { stage, via, member, isBlindTurn, inlinePeerActive, allowedAskTargets } = params;
+  const { stage, via, member, isBlindTurn, isInlineChild, inlinePeerActive, allowedAskTargets } = params;
   const lines: string[] = [];
 
   if (stage === 'review' && isBlindTurn) {
@@ -135,11 +224,11 @@ function buildActionGuide(params: {
   } else if (isDepth0) {
     if (inlinePeerActive && allowedAskTargets.length > 0) {
       lines.push(
-        `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询。`,
+        `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询（问题应尽量自足，必要时通过 refs 附文件路径或 #postId）。`,
       );
     } else if (member && member.canAsk.length > 0) {
       lines.push(
-        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${member.canAsk.join(', ')}]）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
+        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${member.canAsk.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
       );
     }
     // handover 仅支持回合末 ovsr-action，即使启用轮内直连也必须向具备 canHandover 的成员暴露交接指引
@@ -148,8 +237,15 @@ function buildActionGuide(params: {
         `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${member.canHandover.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
       );
     }
+  } else if (isInlineChild) {
+    lines.push('当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer、handover 或 ask_human。');
   } else {
     lines.push('当前为深度 1 只读/接手回合，禁止继续发起 ask_peer 或 handover。');
+  }
+
+  // 全部非轮内回合均受状态机支持 ask_human（含盲审回合，且不暴露协作者名册）；轮内子 Run 不推进 Case，禁止下发 ask_human
+  if (!isInlineChild) {
+    lines.push(ASK_HUMAN_ACTION_HINT);
   }
 
   if (lines.length === 0) return null;
@@ -199,9 +295,13 @@ function collectVisibleRepliesForTurn(params: {
     return [];
   }
 
-  // ask_reply：不注入未公开盲审或无关历史，避免侧信道
+  // ask_reply：默认不注入无关历史；仅按显式数字 refs（#N/N）展开同案外部可见非控制帖，复用既有预算与 runsDir 守卫
   if (via === 'ask_reply') {
-    return [];
+    return collectReferencedPostsForAskReply({
+      caseDetail,
+      allVisibleReplies,
+      refs: readStringArray(runInput['refs']),
+    });
   }
 
   // rework：透出对应广播（或最新有效评审 gather）的已公开答卷
@@ -303,12 +403,17 @@ export function buildMultiMemberPromptBundle(params: {
           ? 'salon_turn'
           : 'single');
   const via = turnContext?.via;
+  const isAskReply = via === 'ask_reply';
+  const isInlineChild = runInput['inlinePeerAsk'] === true;
   const config = caseDetail?.config ?? {};
   const independentReview =
     params.plan?.independentReview ?? config['independentReview'] === true;
 
   const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
-  const effectiveImagePaths = readStringArray(config['imagePaths']) ?? params.imagePaths;
+  // ask_reply 瘦身：严禁向答疑子 Run 重复复制父案图片附件（避免流量浪费或触发非图驱动拦截）
+  const effectiveImagePaths = isAskReply
+    ? undefined
+    : (readStringArray(config['imagePaths']) ?? params.imagePaths);
   const effectiveScope = readStringArray(config['scope']) ?? params.scope;
 
   const member = params.plan?.members.find((m) => m.id === params.memberId);
@@ -368,7 +473,7 @@ export function buildMultiMemberPromptBundle(params: {
       deltaChain.chainRunIds.has(delivery.sourceRunId),
   );
 
-  // Case 来源仅当链内已完整交付相同 sourceRunId:sourceMode 且无 Run 显式来源时省略
+  // Case 来源在 ask_reply 或 delta 链内已完整交付相同 sourceRunId:sourceMode 且无 Run 显式来源时省略
   const caseSourceRunId =
     typeof config['sourceRunId'] === 'string' && config['sourceRunId'].trim().length > 0
       ? config['sourceRunId'].trim()
@@ -377,10 +482,11 @@ export function buildMultiMemberPromptBundle(params: {
   const hasExplicitRunSource =
     typeof runInput['sourceRunId'] === 'string' && runInput['sourceRunId'].trim().length > 0;
   const skipCaseSourceRun = Boolean(
-    deltaChain &&
-      caseSourceRunId &&
-      !hasExplicitRunSource &&
-      deltaChain.deliveredSourceKeys.has(`${caseSourceRunId}:${caseSourceMode}`),
+    !hasExplicitRunSource &&
+      (isAskReply ||
+        (deltaChain &&
+          caseSourceRunId &&
+          deltaChain.deliveredSourceKeys.has(`${caseSourceRunId}:${caseSourceMode}`))),
   );
 
   const staticGuides: StaticGuideInput[] = [];
@@ -389,6 +495,7 @@ export function buildMultiMemberPromptBundle(params: {
     via,
     member,
     isBlindTurn: isFormalBlind,
+    isInlineChild,
     inlinePeerActive: params.inlinePeerActive,
     allowedAskTargets: params.allowedAskTargets,
   });
@@ -415,6 +522,7 @@ export function buildMultiMemberPromptBundle(params: {
     entryPaths: effectiveEntryPaths,
     runsDir: params.runsDir,
     ...(typeof priorityReplyPostId === 'number' ? { priorityReplyPostId } : {}),
+    ...(isAskReply ? { omitBrief: true } : {}),
     ...(isDelta
       ? {
           isDelta: true,
@@ -433,8 +541,12 @@ export function buildMultiMemberPromptBundle(params: {
   const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
 
   // 构造本回合具体任务指令（ask_reply / handover / resume message / 首轮简短导语，避免与 wrappedCase 重复注入整段简报）
-  const instructionParts: string[] = [`[成员身份] 你是成员 ${params.memberId}（stage=${stage}${via ? `, via=${via}` : ''}）。`];
-  if (via === 'ask_reply' && typeof runInput['question'] === 'string') {
+  const singleLineTitle =
+    isAskReply && !isFormalBlind ? sanitizeSingleLineTitle(caseDetail?.title) : null;
+  const instructionParts: string[] = [
+    `[成员身份] 你是成员 ${params.memberId}（stage=${stage}${via ? `, via=${via}` : ''}${singleLineTitle ? `，协作主题：${singleLineTitle}` : ''}）。`,
+  ];
+  if (isAskReply && typeof runInput['question'] === 'string') {
     instructionParts.push(`[同伴问询]\n${runInput['question']}`);
     const refs = readStringArray(runInput['refs']);
     if (refs) instructionParts.push(`[相关引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
@@ -454,6 +566,11 @@ export function buildMultiMemberPromptBundle(params: {
     instructionParts.push('请按以上委托简报与协作上下文完成本轮任务。');
   } else {
     instructionParts.push(params.brief);
+  }
+
+  // delta 模式省略静态协作指南时，仍须向非轮内回合透出简洁 ask_human 指引，防止持久续聊丢失人工裁决出口
+  if (isDelta && !isInlineChild) {
+    instructionParts.push(ASK_HUMAN_ACTION_HINT);
   }
 
   const instructionText = instructionParts.join('\n\n');

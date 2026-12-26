@@ -187,7 +187,14 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
   const performOrderedShutdown = async (): Promise<void> => {
     if (closePromise) return closePromise;
     closePromise = (async () => {
-      // 按序关停：IPC -> disposeAll -> signals.flush -> Store -> 内核锁
+      // 按序关停：先排空轮内 /v1/peer-ask -> 关闭 IPC -> disposeAll -> signals.flush -> Store -> 内核锁
+      if (engine) {
+        try {
+          engine.disposeInlinePeerAsks();
+        } catch {
+          // 忽略轮内排空异常
+        }
+      }
       if (httpHandle) {
         try {
           await httpHandle.close();
@@ -294,8 +301,11 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       driverIds,
       service,
       getActivityCounts: () => engine!.getActivityCounts(),
-      onPeerAsk: (body) =>
-        engine!.handleInlinePeerAsk(body, { isDraining: () => httpHandle?.isDraining() === true }),
+      onPeerAsk: (body, ctx) =>
+        engine!.handleInlinePeerAsk(body, {
+          isDraining: () => httpHandle?.isDraining() === true,
+          signal: ctx.signal,
+        }),
       idleTimeoutMs,
       onDrainShutdown: performOrderedShutdown,
     });

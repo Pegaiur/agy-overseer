@@ -22,6 +22,7 @@ import {
 } from './writes-case-reserve.ts';
 import {
   applySettledRunRowInTx,
+  assertTargetMembersNotBusy,
   insertRunRow,
   recordDeferredPeerFailure,
   resolveEffectiveRunSettlement,
@@ -619,6 +620,13 @@ export function settleRunAndAdvanceWithSavepointTx(
         memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
       }));
       checkSessionAndMemoryConflicts(db, normalizedAdvBatch, { currentCaseId: caseRow.id });
+      assertTargetMembersNotBusy(
+        db,
+        caseRow.id,
+        resPlan.runs.map((spec) => spec.memberId),
+        visBefore,
+        { excludeRunId: run.id, onlyInlineChildren: true },
+      );
 
       const caseConfigObj = parseJsonObject(caseRow.config_json);
       const memberSnapshotsObj =

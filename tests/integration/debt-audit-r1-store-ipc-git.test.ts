@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import {
   ContractError,
   ERROR_CODES,
@@ -17,6 +19,7 @@ import {
 } from '@ovsr/protocol';
 import { IpcClient, createSignalsStore } from '@ovsr/platform';
 import { execGitManaged } from '@ovsr/drivers';
+import { startCodexGptSession } from '../../packages/drivers/src/codex-gpt-session.ts';
 import { openStore } from '@ovsr/store';
 import { CaseEngine, SidecarService } from '@ovsr/sidecar';
 import { createSidecarHttpServer } from '../../packages/sidecar/src/http-server.ts';
@@ -380,6 +383,294 @@ test('R1-P2#7：execGitManaged 超时与输出超限统一走进程树强停，�
       child.stderr?.destroy();
     }
     await new Promise((r) => setTimeout(r, 80));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1 P0：binding-sync 委托权威冲突检查、名册双键拦截、盲审零泄漏与驱动拒绝不回写', async () => {
+  const dir = makeTempDir('ovsr-w1-binding-');
+  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
+  try {
+    const ws = makeWs(dir);
+    // 1) 未闭案历史持久 Run 持有 th-hist-owned（即使主 Run 已 completed，Case 仍为 waiting）
+    const histCase = store.startMultiMemberCase({
+      requestId: 'req-w1-hist',
+      caseId: 'case-w1-hist',
+      instanceId: 'sc-1',
+      projectId: 'p1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        title: 'hist',
+        brief: 'hist',
+        maxRuns: 4,
+        independentReview: false,
+        members: [{ id: 'c1', role: 'peer', access: 'read', workerId: 'gpt-expert', adapter: 'codex-gpt', ephemeral: false }],
+      },
+    });
+    store.updateRunBinding({ runId: histCase.runIds[0]!, instanceId: 'sc-1', binding: { threadId: 'th-hist-owned' } });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: histCase.runIds[0]!,
+      instanceId: 'sc-1',
+      status: 'completed',
+      reason: 'completed',
+    });
+
+    // 另一案首次绑定 th-hist-owned -> 必须抛 BUSY/session_busy 且带 conflictingCaseIds
+    store.startCase({
+      requestId: 'req-w1-steal',
+      canonicalIntent: JSON.stringify({ k: 'steal' }),
+      caseId: 'case-w1-steal',
+      runId: 'run-w1-steal',
+      instanceId: 'sc-1',
+      title: 'steal',
+      brief: 'steal',
+      adapter: 'codex-gpt',
+      purpose: 'research',
+      access: 'read',
+      projectId: 'p1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      inputPayload: { ephemeral: false },
+    });
+    assert.throws(
+      () => store.updateRunBinding({ runId: 'run-w1-steal', instanceId: 'sc-1', binding: { threadId: 'th-hist-owned' } }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.BUSY &&
+        err.reason === 'session_busy' &&
+        Array.isArray(err.details?.['conflictingCaseIds']) &&
+        (err.details['conflictingCaseIds'] as string[]).includes('case-w1-hist'),
+    );
+
+    // 2) 未公开盲审 Run 持有持久线程 -> 跨案冲突错误必须脱敏，零泄漏隐藏 runId/threadId/caseId
+    const blindCase = store.startMultiMemberCase({
+      requestId: 'req-w1-blind',
+      caseId: 'case-w1-blind',
+      instanceId: 'sc-1',
+      projectId: 'p1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        title: 'blind',
+        brief: 'blind',
+        maxRuns: 4,
+        independentReview: true,
+        members: [
+          { id: 'r1', role: 'reviewer', access: 'read', workerId: 'gpt-expert', adapter: 'codex-gpt', ephemeral: false },
+          { id: 'r2', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
+        ],
+      },
+    });
+    const blindRunId = blindCase.runIds[0]!;
+    store.updateRunBinding({
+      runId: blindRunId,
+      instanceId: 'sc-1',
+      binding: { threadId: 'th-blind-secret', sessionMode: 'persistent', ephemeral: false },
+    });
+    let blindErr: ContractError | null = null;
+    try {
+      store.updateRunBinding({ runId: 'run-w1-steal', instanceId: 'sc-1', binding: { threadId: 'th-blind-secret' } });
+    } catch (e) {
+      blindErr = e as ContractError;
+    }
+    assert.ok(blindErr instanceof ContractError && blindErr.code === ERROR_CODES.BUSY);
+    const blindErrJson = JSON.stringify({ message: blindErr.message, details: blindErr.details });
+    assert.equal(blindErrJson.includes(blindRunId), false, '盲审冲突错误绝不可泄漏隐藏 runId');
+    assert.equal(blindErrJson.includes('th-blind-secret'), false, '盲审冲突错误绝不可泄漏隐藏 threadId');
+    assert.equal(blindErrJson.includes('case-w1-blind'), false, '盲审冲突错误绝不可泄漏隐藏 caseId');
+
+    // 3) 名册双键（未出场成员同时声明 threadId=B + sessionKey=codex-thread:A）与自定义 sessionKey 首次绑定 A
+    store.startMultiMemberCase({
+      requestId: 'req-w1-roster',
+      caseId: 'case-w1-roster',
+      instanceId: 'sc-1',
+      projectId: 'p1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      planInput: {
+        template: 'salon',
+        startMode: 'sequential',
+        title: 'roster',
+        brief: 'roster',
+        maxRuns: 6,
+        members: [
+          { id: 'p1', role: 'peer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
+          {
+            id: 'p2',
+            role: 'peer',
+            access: 'read',
+            workerId: 'gpt-expert',
+            adapter: 'codex-gpt',
+            ephemeral: false,
+            threadId: 'th-roster-b',
+            sessionKey: 'codex-thread:th-roster-a',
+          },
+        ],
+      },
+    });
+    store.startCase({
+      requestId: 'req-w1-custom',
+      canonicalIntent: JSON.stringify({ k: 'custom' }),
+      caseId: 'case-w1-custom',
+      runId: 'run-w1-custom',
+      instanceId: 'sc-1',
+      title: 'custom',
+      brief: 'custom',
+      adapter: 'codex-gpt',
+      purpose: 'research',
+      access: 'read',
+      projectId: 'p1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      sessionKey: 'custom:foo',
+      inputPayload: { ephemeral: false },
+    });
+    assert.throws(
+      () => store.updateRunBinding({ runId: 'run-w1-custom', instanceId: 'sc-1', binding: { threadId: 'th-roster-a' } }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'session_busy',
+    );
+    // 绑定无冲突新线程时，放行且保留原显式 custom:foo 不覆写
+    store.updateRunBinding({ runId: 'run-w1-custom', instanceId: 'sc-1', binding: { threadId: 'th-custom-ok' } });
+    const customDetail = store.queryRunDetail('run-w1-custom', 'internal_gather')!;
+    assert.equal(customDetail.sessionKey, 'custom:foo');
+    assert.equal(customDetail.binding['threadId'], 'th-custom-ok');
+
+    // 4) 真实 startCodexGptSession 驱动 onBound 拒绝 -> 失败结算不回写被拒 threadId -> status/detail 干净
+    store.startCase({
+      requestId: 'req-w1-drv',
+      canonicalIntent: JSON.stringify({ k: 'drv' }),
+      caseId: 'case-w1-drv',
+      runId: 'run-w1-drv',
+      instanceId: 'sc-1',
+      title: 'drv',
+      brief: 'drv',
+      adapter: 'codex-gpt',
+      purpose: 'research',
+      access: 'read',
+      projectId: 'p1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: ws,
+      inputPayload: { ephemeral: false },
+    });
+    const fakeSpawn = () => {
+      const child = new EventEmitter() as unknown as ChildProcess & {
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        pid: number;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        killed: boolean;
+        kill: () => boolean;
+      };
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.pid = 99991;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.killed = false;
+      child.kill = () => {
+        child.killed = true;
+        if (child.exitCode === null) {
+          child.exitCode = 0;
+          setImmediate(() => {
+            child.emit('exit', 0, null);
+            child.emit('close', 0, null);
+          });
+        }
+        return true;
+      };
+      let buf = '';
+      child.stdin.on('finish', () => {
+        child.kill();
+      });
+      child.stdin.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        let idx = buf.indexOf('\n');
+        while (idx >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string };
+            if (msg.method === 'initialize') {
+              child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+            } else if (msg.method === 'thread/start') {
+              child.stdout.write(
+                `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-hist-owned' } } })}\n`,
+              );
+            } else if (msg.id !== undefined) {
+              child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { data: [] } })}\n`);
+            }
+          }
+          idx = buf.indexOf('\n');
+        }
+      });
+      return child;
+    };
+    const handle = startCodexGptSession({
+      context: {
+        runId: 'run-w1-drv',
+        instanceId: 'sc-1',
+        caseId: 'case-w1-drv',
+        segment: 1,
+        memberId: 'worker',
+        role: 'worker',
+        adapter: 'codex-gpt',
+        runsDir: dir,
+        cwd: dir,
+        cwdRel: '.',
+        brief: 'hello',
+        ephemeralTriState: 'persistent',
+        access: 'read',
+        purpose: 'research',
+        hooks: {
+          onBound: async (binding) => {
+            store.updateRunBinding({ runId: 'run-w1-drv', instanceId: 'sc-1', binding });
+          },
+        },
+      },
+      cwd: dir,
+      promptText: 'hello',
+      ephemeral: false,
+      pendingDeliveryMeta: {},
+      executable: 'codex',
+      baseEnv: {},
+      platform: process.platform,
+      spawnFn: fakeSpawn as unknown as Parameters<typeof startCodexGptSession>[0]['spawnFn'],
+    });
+    const outcome = await handle.wait();
+    assert.equal(outcome.status, 'failed');
+    assert.equal(outcome.preStartBlocked, true);
+    assert.equal(outcome.bindingPatch?.['threadId'], undefined, '被 onBound 拒绝的 threadId 绝不可出现在失败结算 bindingPatch 中');
+
+    store.commitRunSettlementAndAdvance({
+      runId: 'run-w1-drv',
+      instanceId: 'sc-1',
+      status: outcome.status,
+      reason: outcome.reason,
+      preStartBlocked: outcome.preStartBlocked,
+      bindingPatch: outcome.bindingPatch,
+      stopEvidence: outcome.stopEvidence,
+    });
+    const extDetail = store.queryRunDetailView('run-w1-drv')!;
+    assert.equal(extDetail.binding['threadId'], undefined, '外部查询失败 Run 绝不可泄漏被拒 threadId');
+    assert.equal(extDetail.sessionKey, null);
+    // 闭案原案 histCase 后，新案可以正常绑定 th-hist-owned（证明失败的 run-w1-drv 未污染线程归属）
+    store.closeCase({ caseId: 'case-w1-hist', requestId: 'req-w1-close-hist', expectedRevision: 1 });
+    store.updateRunBinding({ runId: 'run-w1-steal', instanceId: 'sc-1', binding: { threadId: 'th-hist-owned' } });
+    assert.equal(store.queryRunDetail('run-w1-steal', 'internal_gather')?.sessionKey, 'codex-thread:th-hist-owned');
+  } finally {
+    store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

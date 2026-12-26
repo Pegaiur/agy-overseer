@@ -628,13 +628,16 @@ export async function finalizeRunDeliveryArtifacts(params: {
     }
   }
 
-  // direct 模式：不建树，写 report.md 并计算 live ReviewBasis
+  // direct 模式：不建树，写 report.md 并计算 live ReviewBasis（已隔离的只读 worktree Run 不得回退误写 live ReviewBasis）
   const reportOut = await writeFrozenReportArtifact(artifactWriter, runId, rawReport);
   const runDetail = store.queryRunDetail(runId);
-  const reviewBasis = buildLiveReviewBasis({
-    workspaceId: runDetail?.workspaceId ?? undefined,
-    scope,
-  });
+  const reviewBasis =
+    access !== 'write' && runDetail?.workspace?.kind === 'worktree'
+      ? null
+      : buildLiveReviewBasis({
+          workspaceId: runDetail?.workspaceId ?? undefined,
+          scope,
+        });
   return {
     artifactPath: reportOut.artifactPath,
     artifactWriteFailed: reportOut.failed,

@@ -12,6 +12,7 @@ import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSe
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import {
+  assertTargetMembersNotBusy,
   insertRunRow,
   queryUnresolvedUnknownRunIds,
   recordDeferredPeerFailure,
@@ -301,6 +302,13 @@ export function reserveCaseRunsInCurrentTx(
     memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
   }));
   checkSessionAndMemoryConflicts(db, normalizedBatch, { currentCaseId: caseRow.id });
+  assertTargetMembersNotBusy(
+    db,
+    caseRow.id,
+    input.runs.map((spec) => spec.memberId),
+    visBefore,
+    { onlyInlineChildren: true },
+  );
 
   for (let i = 0; i < input.runs.length; i += 1) {
     const spec = input.runs[i]!;
@@ -620,6 +628,20 @@ export function reserveInlinePeerAskTx(
       });
     }
 
+    const unresolved = queryUnresolvedUnknownRunIds(db, caseRow.id);
+    if (unresolved.length > 0) {
+      const hasHidden = unresolved.some((rid) => vis.hiddenRunIds.has(rid));
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在未释放的 unknown 运行占位，拒绝轮内问询。', {
+        reason: 'unresolved_runs',
+        details: {
+          reason: 'unresolved_runs',
+          ...(!hasHidden ? { unresolvedRunIds: unresolved } : {}),
+        },
+      });
+    }
+
+    assertTargetMembersNotBusy(db, caseRow.id, [input.toMemberId], vis);
+
     let reservedForReview = 0;
     if (
       caseRow.template === 'review_loop' &&
@@ -639,9 +661,11 @@ export function reserveInlinePeerAskTx(
 
     const sessionKey = normalizeSessionResourceKey(input.sessionKey, input.toAdapter);
     const memoryKey = normalizeMemoryResourceKey(input.memoryKey);
-    checkSessionAndMemoryConflicts(db, [{ adapter: input.toAdapter, sessionKey, memoryKey }], {
-      currentCaseId: caseRow.id,
-    });
+    checkSessionAndMemoryConflicts(
+      db,
+      [{ adapter: input.toAdapter, memberId: input.toMemberId, sessionKey, memoryKey }],
+      { currentCaseId: caseRow.id },
+    );
 
     const askPayload = {
       kind: 'ask',

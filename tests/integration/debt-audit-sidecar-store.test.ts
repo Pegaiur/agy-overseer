@@ -351,6 +351,14 @@ test('PeerInlineHub 启动子运行失败时诚实结算 starting 子 Run、退�
         ],
       },
     });
+    // 先结算 c2 主轮以通过目标席防重入校验，专项验证启动子运行失败时的诚实结算与退预算
+    const c2MainRunId = started.runIds.find((rid) => rid !== 'run-parent-1')!;
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: c2MainRunId,
+      instanceId: 'sc-peer',
+      status: 'completed',
+      reason: 'completed',
+    });
     const budgetBefore = store.queryCaseStatus(started.caseId)!.remainingRuns;
 
     const hub = new PeerInlineHub({

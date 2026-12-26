@@ -156,7 +156,7 @@ export function buildDriverStartContext(params: {
     ...(req.mode ? { mode: req.mode } : {}),
     ...(req.mcpServers && req.mcpServers.length > 0 ? { mcpServers: req.mcpServers } : {}),
     ...(req.peerToolApproval ? { peerToolApproval: req.peerToolApproval } : {}),
-    ...(req.adapter !== 'codex-gpt' && req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
+    ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
     hooks: {
       assertCurrent: async () => {
         await enqueueRunOp(runId, () => {

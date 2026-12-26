@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   OVERSEER_VERSION,
+  type DeliveredContextMetadata,
   type DriverRunOutcomePort,
+  type DriverStartContextPort,
   type ProcessTreePort,
   type StopEvidence,
 } from '@ovsr/protocol';
@@ -13,6 +15,7 @@ import {
   buildWorkerEnv,
   createProcessTreeController,
   foldPathKey,
+  isStopEvidenceSettled,
   isWithinRootWin,
   realpathSafe,
   type ProcessLike,
@@ -26,14 +29,40 @@ import { spawnAgyProcess } from './agy-acp.ts';
 import {
   CODEX_PREVIEW_MAX_CHARS,
   asRecord,
+  buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
   extractThreadIdFromPayload,
+  extractTurnOutcomeFromThread,
   isCodexThreadBusy,
   nonEmptyString,
   parseAgentItemRecord,
   type CodexAgentItemRecord,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
+
+export interface CodexSessionTimings {
+  readonly rpcTimeoutMs?: number;
+  readonly silenceWindowMs?: number;
+  readonly maxSilenceExtensions?: number;
+  readonly hardTimeoutMs?: number;
+  readonly stopBudgetMs?: number;
+  /** 单 Run 当前轮次连续交互拒收熔断上限（默认 8 次，支持测试注入覆盖）。 */
+  readonly maxConsecutiveInteractionDenials?: number;
+  readonly now?: () => number;
+}
+
+export interface CodexSessionOptions extends CodexSessionTimings {
+  readonly context: DriverStartContextPort;
+  readonly cwd: string;
+  readonly promptText: string;
+  readonly ephemeral: boolean;
+  readonly pendingDeliveryMeta: DeliveredContextMetadata;
+  readonly executable: string;
+  readonly baseEnv: Readonly<Record<string, unknown>>;
+  readonly platform: NodeJS.Platform;
+  readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
+  readonly spawnFn?: CodexSpawnFn;
+}
 
 export interface CodexSpawnSpec {
   readonly command: string;
@@ -540,4 +569,214 @@ export async function raceCodexProbeWithWake<T>(
   } finally {
     wakeWaiters.delete(onWake);
   }
+}
+
+/** 计算 Codex 会话绝对硬截止时间戳（受外部 context.deadlineAt 与驱动默认 hardTimeoutMs 双重封顶）。 */
+export function computeCodexHardDeadlineAt(
+  nowMs: number,
+  hardTimeoutMs: number,
+  externalDeadlineAt?: number,
+): number {
+  const localDeadline = nowMs + hardTimeoutMs;
+  if (typeof externalDeadlineAt === 'number' && Number.isFinite(externalDeadlineAt)) {
+    return Math.min(localDeadline, externalDeadlineAt);
+  }
+  return localDeadline;
+}
+
+/** 按绝对截止时间裁剪单次 RPC 超时（已过期返回 0，否则返回 [1, rpcTimeoutMs]）。 */
+export function remainingCodexRpcTimeoutMs(
+  hardDeadlineAt: number,
+  nowMs: number,
+  rpcTimeoutMs: number,
+): number {
+  const remaining = hardDeadlineAt - nowMs;
+  if (remaining <= 0) return 0;
+  return Math.max(1, Math.min(rpcTimeoutMs, Math.floor(remaining)));
+}
+
+/** 按可选外部绝对截止时间裁剪单次 RPC 超时（无外部截止时沿用默认 rpcTimeoutMs，已过期返回 0）。 */
+export function remainingOptionalCodexRpcTimeoutMs(
+  deadlineAt: number | undefined,
+  nowMs: number,
+  rpcTimeoutMs: number,
+): number {
+  if (typeof deadlineAt !== 'number' || !Number.isFinite(deadlineAt)) {
+    return rpcTimeoutMs;
+  }
+  return remainingCodexRpcTimeoutMs(deadlineAt, nowMs, rpcTimeoutMs);
+}
+
+/** 构造 thread/start RPC 入参。 */
+export function buildCodexThreadStartParams(params: {
+  readonly cwd: string;
+  readonly ephemeral: boolean;
+  readonly desktopProjectId: string | null;
+  readonly requestedModel: string | null;
+  readonly requestedEffort: string | null;
+}): Record<string, unknown> {
+  return {
+    cwd: params.cwd,
+    ephemeral: params.ephemeral,
+    threadSource: 'user',
+    ...(params.desktopProjectId ? { projectId: params.desktopProjectId } : {}),
+    ...(params.requestedModel ? { model: params.requestedModel, allowProviderModelFallback: false } : {}),
+    ...(params.requestedEffort ? { config: { model_reasoning_effort: params.requestedEffort } } : {}),
+  };
+}
+
+/** 汇总 Codex 会话退出证据与告警；任一连接未确认停稳时强制降级为 unknown 保留占位。 */
+export function finalizeCodexSessionOutcome(params: {
+  readonly baseOutcome: DriverRunOutcomePort;
+  readonly mainEvidence: StopEvidence;
+  readonly readbackStopEvidence: StopEvidence | null;
+  readonly warnings: readonly string[];
+}): DriverRunOutcomePort {
+  const { baseOutcome, mainEvidence, readbackStopEvidence, warnings } = params;
+  const mainSettled = isStopEvidenceSettled(mainEvidence);
+  const readbackSettled = readbackStopEvidence ? isStopEvidenceSettled(readbackStopEvidence) : true;
+  const mergedResult: Record<string, unknown> = {
+    ...(baseOutcome.result ?? {}),
+    ...(warnings.length > 0 ? { warnings: [...new Set(warnings)] } : {}),
+  };
+
+  if (!mainSettled || !readbackSettled) {
+    return {
+      ...baseOutcome,
+      status: 'unknown',
+      reason: 'process_exit_unverified',
+      preStartBlocked: undefined,
+      stopEvidence: !mainSettled ? mainEvidence : readbackStopEvidence!,
+      result: {
+        ...mergedResult,
+        originalStatus: mergedResult['originalStatus'] ?? baseOutcome.status,
+        originalReason: mergedResult['originalReason'] ?? baseOutcome.reason,
+      },
+    };
+  }
+  return { ...baseOutcome, stopEvidence: mainEvidence, result: mergedResult };
+}
+
+/** 构造发送前即超过执行截止时间的标准阻断结果（preStartBlocked: true）。 */
+export function buildCodexPreStartDeadlineOutcome(
+  bindingPatch: Readonly<Record<string, unknown>>,
+): DriverRunOutcomePort {
+  return {
+    status: 'blocked',
+    reason: 'deadline_exceeded',
+    message: 'Codex 运行在发送前已超过执行截止时间。',
+    preStartBlocked: true,
+    bindingPatch,
+  };
+}
+
+/** 统一响应 Codex App-Server 服务端请求（跨线程校验、无头交互拒收计数与未知方法报错）。 */
+export async function dispatchCodexServerRequest(params: {
+  readonly transport: AcpTransport;
+  readonly req: JsonRpcRequestMessage;
+  readonly threadId: string | null;
+  readonly sentTurnStart: boolean;
+  readonly bufferingBeforeTurnId: boolean;
+  readonly extractScope: (raw: unknown) => { readonly threadId: string | null; readonly turnId: string | null };
+  readonly isInteractive: (method: string) => boolean;
+  readonly onWarning: (warning: string) => void;
+  readonly onBufferInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
+  readonly onRecordInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
+}): Promise<void> {
+  const { transport, req, threadId, sentTurnStart, bufferingBeforeTurnId } = params;
+  const scope = params.extractScope(req.params);
+  if (scope.threadId !== null && threadId !== null && scope.threadId !== threadId) {
+    await transport.sendError(req.id, -32602, 'Invalid params: threadId mismatch').catch(() => {});
+    return;
+  }
+  if (params.isInteractive(req.method)) {
+    params.onWarning(`interaction_unavailable:${req.method}`);
+    if (sentTurnStart && threadId !== null) {
+      if (bufferingBeforeTurnId) {
+        if (scope.threadId === threadId) params.onBufferInteractionDenial(scope);
+      } else {
+        params.onRecordInteractionDenial(scope);
+      }
+    }
+    await transport
+      .sendError(req.id, -32000, 'interaction_unavailable', { reason: 'interaction_unavailable' })
+      .catch(() => {});
+    return;
+  }
+  await transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
+}
+
+/** 归拢 Codex 轮次非正常结束（超硬截止 / 交互熔断 / 外部中断 / 失败）的终态结果与停止原因。 */
+export function resolveCodexNonCompletedOutcome(params: {
+  readonly turnTerminalStatus: string | null;
+  readonly turnTerminalError: string | null;
+  readonly interactionLoopBroken: boolean;
+  readonly consecutiveInteractionDenials: number;
+  readonly maxInteractionDenials: number;
+  readonly bindingPatch: Readonly<Record<string, unknown>>;
+}): { readonly outcome: DriverRunOutcomePort; readonly stopCause: string } | null {
+  const { turnTerminalStatus, turnTerminalError, interactionLoopBroken, bindingPatch } = params;
+  if (turnTerminalStatus === null) {
+    if (interactionLoopBroken) {
+      return {
+        outcome: buildCodexInteractionLimitOutcome({
+          consecutiveDenials: params.consecutiveInteractionDenials,
+          maxDenials: params.maxInteractionDenials,
+          bindingPatch,
+        }),
+        stopCause: 'interaction_unavailable',
+      };
+    }
+    return {
+      outcome: {
+        status: 'unknown',
+        reason: 'turn_timeout',
+        message: '达到 Codex 硬时间上限且未观测到终态。',
+        bindingPatch,
+      },
+      stopCause: 'turn_timeout',
+    };
+  }
+  if (turnTerminalStatus === 'interrupted' || turnTerminalStatus === 'cancelled') {
+    return {
+      outcome: {
+        status: 'cancelled',
+        reason: 'interrupted_in_desktop',
+        message: 'Codex 轮次在外部桌面端被中断。',
+        bindingPatch,
+      },
+      stopCause: 'interrupted',
+    };
+  }
+  if (turnTerminalStatus === 'failed' || turnTerminalStatus === 'error') {
+    return {
+      outcome: {
+        status: 'failed',
+        reason: 'turn_failed',
+        message: turnTerminalError ?? 'Codex 轮次执行失败。',
+        bindingPatch,
+      },
+      stopCause: 'turn_failed',
+    };
+  }
+  return null;
+}
+
+/** 校验只读回读结果的 threadId 一致性并提取目标 turn 的终态文本与完成状态。 */
+export function extractMatchedCodexTurnReadback(params: {
+  readonly rawRead: unknown;
+  readonly expectedThreadId: string | null;
+  readonly targetTurnId: string;
+}): { readonly status: string | null; readonly finalText: string; readonly isTerminal: boolean } | null {
+  const readTid = extractThreadIdFromPayload(params.rawRead);
+  if (readTid && params.expectedThreadId && readTid !== params.expectedThreadId) {
+    return null;
+  }
+  const extracted = extractTurnOutcomeFromThread(params.rawRead, params.targetTurnId);
+  if (!extracted.found) return null;
+  return {
+    status: extracted.status,
+    finalText: extracted.finalText,
+    isTerminal: !extracted.isActive,
+  };
 }

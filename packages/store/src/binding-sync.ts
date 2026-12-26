@@ -1,8 +1,8 @@
 // packages/store/src/binding-sync.ts — 单事务运行绑定列同步（pendingThreadId 清理、execution.observed、turn_id 与 codex-thread session_key）
 
-import { ContractError, ERROR_CODES, isEphemeralRun } from '@ovsr/protocol';
+import { isEphemeralRun } from '@ovsr/protocol';
 import { mergePatchObject, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
-import { normalizeSessionResourceKey } from './session-keys.ts';
+import { checkSessionAndMemoryConflicts, normalizeSessionResourceKey } from './session-keys.ts';
 
 function nonEmptyTrimmed(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -34,6 +34,7 @@ export interface SyncRunBindingColumnsInput {
   readonly session_key: string | null;
   readonly turn_id: string | null;
   readonly input_json: string;
+  readonly binding_json: string;
   readonly execution_json: string;
 }
 
@@ -47,7 +48,7 @@ export interface SyncedRunBindingColumns {
  * 同步 binding_json 中的真相源字段到 runs 一等列（同一 SQLite 事务内）：
  * - binding.observed -> execution_json.observed（确保 model/rerouted 在看板与查询中实时生效）；
  * - binding.turnId -> runs.turn_id（COALESCE 语义，不清空已有 turn_id）；
- * - 非临时 codex-gpt 首次绑定真实 threadId 且 session_key IS NULL -> 派生 codex-thread:<threadId> 并按需校冲突。
+ * - 非临时 codex-gpt 首次绑定真实 threadId（含已持显式 session_key 但新写入真实 threadId）-> 统一委托 checkSessionAndMemoryConflicts 校验冲突（受盲审过滤与未闭案持久线程约束），并在 session_key IS NULL 时派生 codex-thread:<threadId>。
  */
 export function syncRunBindingColumns(
   db: SqliteDatabaseLike,
@@ -77,7 +78,7 @@ export function syncRunBindingColumns(
     run.turn_id;
 
   let effectiveSessionKey = run.session_key;
-  if (!effectiveSessionKey && options.skipSessionKeyDerivation !== true && run.adapter === 'codex-gpt') {
+  if (options.skipSessionKeyDerivation !== true && run.adapter === 'codex-gpt') {
     const threadId = nonEmptyTrimmed(mergedBinding['threadId']);
     if (threadId) {
       const parsedInput = parseJsonObject(run.input_json);
@@ -91,51 +92,25 @@ export function syncRunBindingColumns(
       });
       if (!isEph) {
         const derivedKey = normalizeSessionResourceKey(threadId, run.adapter);
-        if (derivedKey) {
-          if (options.enforceConflictCheck !== false) {
-            // 仅拦截未释放的非临时持久占用（或已显式持锁 session_key），放行活跃 ephemeral 轮隔离语义并避免撞裸 UNIQUE 约束
-            const activeRows = db
-              .prepare(
-                `SELECT id, adapter, session_key, input_json, binding_json FROM runs
-                 WHERE released_at IS NULL AND id != ?
-                   AND (
-                     session_key = ?
-                     OR session_key = ?
-                     OR json_extract(binding_json, '$.threadId') = ?
-                     OR json_extract(binding_json, '$.pendingThreadId') = ?
-                   )`,
-              )
-              .all(run.id, derivedKey, threadId, threadId, threadId) as Array<{
-              id: string;
-              adapter: string;
-              session_key: string | null;
-              input_json: string;
-              binding_json: string;
-            }>;
-            const activeConflict = activeRows.filter((r) => {
-              if (r.session_key === derivedKey || r.session_key === threadId) return true;
-              return !isEphemeralRun({
-                adapter: r.adapter,
-                input: parseJsonObject(r.input_json),
-                binding: parseJsonObject(r.binding_json),
-              });
-            });
-            if (activeConflict.length > 0) {
-              throw new ContractError(
-                ERROR_CODES.BUSY,
-                `Codex 线程已被未释放运行占用：${threadId}`,
-                {
-                  reason: 'session_busy',
-                  details: {
-                    reason: 'session_busy',
-                    sessionKey: derivedKey,
-                    threadId,
-                    conflictingRunIds: activeConflict.map((r) => r.id),
-                  },
-                },
-              );
-            }
-          }
+        const previousThreadId = nonEmptyTrimmed(parseJsonObject(run.binding_json)['threadId']);
+        const needsDerivation = !effectiveSessionKey && Boolean(derivedKey);
+        const isNewThreadBind = previousThreadId !== threadId;
+        if (options.enforceConflictCheck !== false && (needsDerivation || isNewThreadBind)) {
+          // 统一委托权威冲突检查：自定义 session_key 场景同样按 derivedKey + pendingThreadId 双键查重，但落库保留原显式键不覆写
+          checkSessionAndMemoryConflicts(
+            db,
+            [
+              {
+                adapter: run.adapter,
+                memberId: run.member_id,
+                sessionKey: derivedKey,
+                pendingThreadId: threadId,
+              },
+            ],
+            { currentCaseId: run.case_id, excludeRunId: run.id },
+          );
+        }
+        if (needsDerivation && derivedKey) {
           effectiveSessionKey = derivedKey;
         }
       }

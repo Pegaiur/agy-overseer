@@ -53,6 +53,8 @@ export interface CaseEngineOptions {
   readonly artifactWriter?: RunArtifactWriter;
   readonly stopSettlementWaitMs?: number;
   readonly peerInlineWaitMs?: number;
+  readonly runDeadlineMs?: number;
+  readonly now?: () => number;
   readonly activityThrottleMs?: number;
   readonly activityNow?: () => number;
   /** 仅用于测试在指定运行结算时注入 SAVEPOINT 故障。 */
@@ -69,6 +71,8 @@ export class CaseEngine {
   readonly #worktreeManager?: WorktreeManager;
   readonly #artifactWriter?: RunArtifactWriter;
   readonly #stopSettlementWaitMs: number;
+  readonly #runDeadlineMs?: number;
+  readonly #now: () => number;
   readonly #savepointErrorHook?: (runId: string) => (() => void) | undefined;
   readonly #peerInline: PeerInlineHub;
   readonly #activityTracker: RunActivityTracker;
@@ -82,6 +86,7 @@ export class CaseEngine {
   >();
   readonly #pendingSignalPromises = new Set<Promise<unknown>>();
   readonly #pendingWakeFlushPromises = new Set<Promise<unknown>>();
+  readonly #shutdownCancelledRunIds = new Set<string>();
   readonly #pendingHandoverByCase = new Map<string, Set<string>>();
 
   constructor(options: CaseEngineOptions) {
@@ -96,6 +101,8 @@ export class CaseEngine {
       options.artifactWriter ??
       (options.runsDir ? createFsArtifactWriter(options.runsDir) : undefined);
     this.#stopSettlementWaitMs = options.stopSettlementWaitMs ?? STOP_SETTLEMENT_WAIT_MS;
+    this.#runDeadlineMs = options.runDeadlineMs;
+    this.#now = options.now ?? (() => Date.now());
     this.#savepointErrorHook = options.savepointErrorHook;
     this.#activityTracker = new RunActivityTracker({
       instanceId: this.#instanceId,
@@ -109,6 +116,7 @@ export class CaseEngine {
       store: this.#store,
       drivers: this.#drivers,
       defaultWaitMs: options.peerInlineWaitMs,
+      now: this.#now,
       launchChildRun: ({ childRunId }) => this.#launchStoredRun(childRunId),
       cancelChildRun: (childRunId, cause) => {
         this.#cancelRunDirectly(childRunId, cause);
@@ -130,12 +138,19 @@ export class CaseEngine {
 
   async handleInlinePeerAsk(
     body: Record<string, unknown>,
-    opts: { readonly isDraining: () => boolean },
+    opts: { readonly isDraining: () => boolean; readonly signal?: AbortSignal },
   ): Promise<InlinePeerAskSuccessData> {
     if (!this.#peerInline) {
       throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持轮内 peer-ask。');
     }
     return await this.#peerInline.handlePeerAsk(body, opts);
+  }
+
+  /** 排空全部在途轮内预检与等待请求并级联取消子 Run（幂等，供停机先于 httpHandle.close() 调用）。 */
+  disposeInlinePeerAsks(): readonly string[] {
+    const cancelled = this.#peerInline.disposeAll();
+    for (const cid of cancelled) this.#shutdownCancelledRunIds.add(cid);
+    return cancelled;
   }
 
   /** 同 Run 生命周期串行队列：保证同 Run 的状态推进与结算严格按序提交。 */
@@ -246,6 +261,8 @@ export class CaseEngine {
       peerInline: this.#peerInline,
       worktreeOverride,
       injectSavepointError: this.#savepointErrorHook?.(runId),
+      now: this.#now,
+      runDeadlineMs: this.#runDeadlineMs,
     });
     if (!req) return false;
     void this.launchRun(req).catch(() => {});
@@ -720,6 +737,21 @@ export class CaseEngine {
   }
 
   async disposeAll(): Promise<void> {
+    this.disposeInlinePeerAsks();
+    // 对本地可停止的已取消轮内子 Run 有界等待其停止结算完成，避免先于结算关闭 Store；external 驱动不阻塞等待
+    const localSettlingTasks: Promise<unknown>[] = [];
+    for (const runId of this.#shutdownCancelledRunIds) {
+      const handle = this.#runtime.activeHandles.get(runId);
+      const isExternal = handle ? handle.capabilities.stop === 'external' : false;
+      if (!isExternal) {
+        const task = this.#runtime.runTasks.get(runId);
+        if (task) localSettlingTasks.push(task);
+      }
+    }
+    this.#shutdownCancelledRunIds.clear();
+    if (localSettlingTasks.length > 0) {
+      await raceWithTimeout(localSettlingTasks, 5_000);
+    }
     this.#activityTracker.disposeAll();
     await this.#drivers.disposeAll();
   }
