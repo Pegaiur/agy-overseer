@@ -2,7 +2,7 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { StorePort, WorkspaceSnapshotPort } from '@ovsr/protocol';
+import type { WorkspaceSnapshotPort } from '@ovsr/protocol';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import type { StoreHandle } from '@ovsr/store';
 
@@ -57,7 +57,7 @@ function toProjectSlug(rawPathOrKey: string): string {
  * 3. 全新仓库生成可读 basename slug（如 agy-overseer-next），仅在与其他路径冲突时追加 6 位短 hash 消歧。
  */
 export function resolveProjectIdForRepo(params: {
-  readonly store: Pick<StorePort, 'listProjects'>;
+  readonly store: Pick<StoreHandle, 'listProjects'>;
   readonly repoKey: string;
   readonly projectRoot?: string;
   readonly explicitProjectId?: string;
@@ -114,7 +114,7 @@ export function resolveProjectIdForRepo(params: {
 
 /** 收集同规范化仓库路径下全部历史与当前 projectId 别名（含旧版 hash ID），供 reuse 校验接受合并项。 */
 export function collectRepoProjectIdAliases(params: {
-  readonly store: Pick<StorePort, 'listProjects'>;
+  readonly store: Pick<StoreHandle, 'listProjects'>;
   readonly repoKey: string;
   readonly projectRoot?: string;
 }): ReadonlySet<string> {
@@ -141,7 +141,10 @@ export function collectRepoProjectIdAliases(params: {
  * 若旧版 v4.4.x worktree 缺失该字段，仅从可确定归属的 ownerCaseId / 历史 direct 工作区 / 关联项目根恢复，严禁放松跨仓拦截）。
  */
 export function resolveReuseWorkspaceSourceRoot(params: {
-  readonly store: StorePort;
+  readonly store: Pick<
+    StoreHandle,
+    'listProjects' | 'queryCaseDetail' | 'queryCaseStatus' | 'listBoardWorkspaces'
+  >;
   readonly workspace: WorkspaceSnapshotPort;
 }): string {
   const { store, workspace: ws } = params;
@@ -153,21 +156,18 @@ export function resolveReuseWorkspaceSourceRoot(params: {
   if (ws.kind !== 'worktree') return ws.checkoutRoot;
 
   const wtFold = foldPathKey(ws.checkoutRoot);
-  const fullStore = store as Partial<StoreHandle>;
   if (ws.ownerCaseId) {
     let ownerRoot = '';
-    if (typeof fullStore.queryCaseDetail === 'function') {
-      const detail = fullStore.queryCaseDetail(ws.ownerCaseId, { viewer: 'internal_gather', limit: 1 });
-      const wsCfg = detail?.config['workspace'];
-      if (wsCfg && typeof wsCfg === 'object' && !Array.isArray(wsCfg)) {
-        const cfgRoot = (wsCfg as Record<string, unknown>)['checkoutRoot'];
-        if (typeof cfgRoot === 'string' && cfgRoot.trim().length > 0) {
-          ownerRoot = cfgRoot.trim();
-        }
+    const detail = store.queryCaseDetail(ws.ownerCaseId, { viewer: 'internal_gather', limit: 1 });
+    const wsCfg = detail?.config['workspace'];
+    if (wsCfg && typeof wsCfg === 'object' && !Array.isArray(wsCfg)) {
+      const cfgRoot = (wsCfg as Record<string, unknown>)['checkoutRoot'];
+      if (typeof cfgRoot === 'string' && cfgRoot.trim().length > 0) {
+        ownerRoot = cfgRoot.trim();
       }
-      if (!ownerRoot && detail?.projectRoot) {
-        ownerRoot = detail.projectRoot.trim();
-      }
+    }
+    if (!ownerRoot && detail?.projectRoot) {
+      ownerRoot = detail.projectRoot.trim();
     }
     if (!ownerRoot) {
       ownerRoot = store.queryCaseStatus(ws.ownerCaseId)?.projectRoot?.trim() ?? '';
@@ -178,21 +178,19 @@ export function resolveReuseWorkspaceSourceRoot(params: {
   }
 
   const targetRepoNorm = normalizeRepoIdentity(ws.repoKey);
-  if (typeof fullStore.listBoardWorkspaces === 'function') {
-    const directMatches = new Map<string, string>();
-    for (const candidate of fullStore.listBoardWorkspaces()) {
-      if (candidate.kind !== 'direct') continue;
-      if (normalizeRepoIdentity(candidate.repoKey) !== targetRepoNorm) continue;
-      const root = candidate.checkoutRoot.trim();
-      if (!root) continue;
-      const folded = foldPathKey(root);
-      if (folded !== wtFold && !directMatches.has(folded)) {
-        directMatches.set(folded, root);
-      }
+  const directMatches = new Map<string, string>();
+  for (const candidate of store.listBoardWorkspaces()) {
+    if (candidate.kind !== 'direct') continue;
+    if (normalizeRepoIdentity(candidate.repoKey) !== targetRepoNorm) continue;
+    const root = candidate.checkoutRoot.trim();
+    if (!root) continue;
+    const folded = foldPathKey(root);
+    if (folded !== wtFold && !directMatches.has(folded)) {
+      directMatches.set(folded, root);
     }
-    if (directMatches.size === 1) {
-      return [...directMatches.values()][0]!;
-    }
+  }
+  if (directMatches.size === 1) {
+    return [...directMatches.values()][0]!;
   }
 
   const repoPathMatch = /^(?:git-common|git):(.+)$/i.exec(ws.repoKey.trim());

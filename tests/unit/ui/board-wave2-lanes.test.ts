@@ -11,86 +11,32 @@ import {
   normalizeConversationId,
   toConversationDomKey,
 } from '../../../packages/ui/src/state-store.ts';
+import {
+  makeCase as baseMakeCase,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
 ): BoardRunProjection {
   const ts = overrides.updatedAt ?? '2026-12-25T10:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: overrides.caseId ?? 'case-1',
-    caseTemplate: 'review_loop',
-    caseTitle: null,
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'author',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: null,
-    result: null,
-    createdAt: ts,
-    startedAt: ts,
-    updatedAt: ts,
-    endedAt: ts,
-    releasedAt: ts,
-    projectId: 'proj-1',
-    conversationId: 'conv-current-1234',
-    canStop: false,
-    hasScene: true,
-    canOpenScene: true,
-    preview: 'done',
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: false,
-    hasDiff: false,
-    reportBytes: 0,
-    diffBytes: 0,
-    reportPath: null,
-    diffPath: null,
-    beforeCount: 0,
-    afterCount: 0,
+  return baseMakeRun({
+    caseTemplate: 'review_loop', caseTitle: null, memberId: 'author', activityText: null,
+    updatedAt: ts, conversationId: 'conv-current-1234', preview: 'done',
+    hasReport: false, hasDiff: false, reportBytes: 0, diffBytes: 0, reportPath: null, diffPath: null,
     ...overrides,
-  };
+  });
 }
 
 function makeCase(
   overrides: Partial<BoardCompactCaseProjection> & { caseId: string },
 ): BoardCompactCaseProjection {
   const ts = overrides.updatedAt ?? '2026-12-25T10:00:00.000Z';
-  return {
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: '/demo/repo',
-    title: overrides.caseId,
-    state: 'closed',
-    reason: 'done',
-    revision: 2,
-    segment: 1,
-    waitId: `${overrides.caseId}.s1`,
-    remainingRuns: 3,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
+  return baseMakeCase({
+    state: 'closed', reason: 'done',
     exit: { class: 'converged', reason: 'done', suggestedActions: [] },
-    activeRunCount: 0,
-    conversationId: 'conv-current-1234',
-    createdAt: ts,
-    updatedAt: ts,
-    closedAt: ts,
-    ...overrides,
-  };
+    conversationId: 'conv-current-1234', updatedAt: ts, closedAt: ts, ...overrides,
+  });
 }
 
 test('无碰撞泳道键、活跃全展置顶排序与实时状态统计去重', () => {

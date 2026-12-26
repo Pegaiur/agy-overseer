@@ -1,16 +1,22 @@
-// packages/ui/src/state-merge.ts — Case 权威版本比较、防倒退合并、双游标防截断快照合并与产物切片追加
+// packages/ui/src/state-merge.ts — 看板双游标防截断快照合并、详情刷新判定与产物切片追加
 
-import { isTerminalRunStatus } from '@ovsr/protocol/ui';
 import type {
   BoardArtifactSlice,
-  BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardListPayload,
-  BoardPostProjection,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHidden } from './blind-visibility.ts';
-import { parseTimestampMs } from './formatters.ts';
+import {
+  hasCaseBlindVisibilityChanged,
+  isRunBlindHidden,
+  isRunExplicitlyBlind,
+} from './blind-visibility.ts';
+import {
+  compareCaseAuthority,
+  isRunDetailStale,
+  mergeCaseProjection,
+  syncAuthoritativeCaseToDetail,
+} from './case-merge.ts';
 import type { HostContextDraft } from './host-context.ts';
 import {
   buildActiveCaseRunsFingerprint,
@@ -19,207 +25,15 @@ import {
   shouldSyncListRunIntoCachedDetail,
 } from './run-merge.ts';
 import {
-  DEFAULT_BOARD_LIST_LIMIT,
   artifactBufferKey,
   bumpBoardStateVersion,
+  resetBoardSessionState,
+  resetBoardTailPagination,
   type ArtifactBufferState,
   type BoardState,
 } from './state-model.ts';
 
 export { mergeListRunIntoCachedDetail };
-
-/**
- * Case 权威来源严格比较：revision -> segment -> updatedAt。
- * 返回值 > 0 表示 incoming 更权威，< 0 表示 existing 更权威，0 表示版本与时间相等。
- */
-export function compareCaseAuthority(
-  incoming: Pick<BoardCompactCaseProjection, 'revision' | 'segment' | 'updatedAt'>,
-  existing: Pick<BoardCompactCaseProjection, 'revision' | 'segment' | 'updatedAt'>,
-): number {
-  const revA = Number.isFinite(incoming.revision) ? incoming.revision : 0;
-  const revB = Number.isFinite(existing.revision) ? existing.revision : 0;
-  if (revA !== revB) return revA - revB;
-
-  const segA = Number.isFinite(incoming.segment) ? incoming.segment : 0;
-  const segB = Number.isFinite(existing.segment) ? existing.segment : 0;
-  if (segA !== segB) return segA - segB;
-
-  const timeA = parseTimestampMs(incoming.updatedAt);
-  const timeB = parseTimestampMs(existing.updatedAt);
-  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
-    return timeA - timeB;
-  }
-  return (incoming.updatedAt ?? '').localeCompare(existing.updatedAt ?? '');
-}
-
-/**
- * 合并两个同 ID Case 投影：
- * - 严格按 revision -> segment -> updatedAt 选出权威版本；
- * - 禁止从旧版本恢复旧 exit 或已 release 占位（unresolvedRunIds）；
- * - 仅当 revision 相等且 segment 兼容（相等）时才互补可选字段；
- * - running 状态一律清除 exit。
- */
-export function mergeCaseProjection<T extends BoardCompactCaseProjection>(
-  existing: T | undefined,
-  incoming: T,
-): T {
-  if (!existing) {
-    return incoming.state === 'running' ? { ...incoming, exit: null } : incoming;
-  }
-
-  const cmp = compareCaseAuthority(incoming, existing);
-  if (cmp < 0) {
-    // 拒绝陈旧版本覆盖权威新版本
-    return existing;
-  }
-
-  if (cmp > 0) {
-    // 新版本严格胜出：不回填旧 exit、不回填旧 unresolvedRunIds
-    return incoming.state === 'running' ? { ...incoming, exit: null } : incoming;
-  }
-
-  // 版本相等且段兼容：以 incoming 为主，仅在 incoming 明确缺省时保留兼容字段
-  const sameRevAndSeg =
-    existing.revision === incoming.revision && existing.segment === incoming.segment;
-  if (!sameRevAndSeg) {
-    return incoming.state === 'running' ? { ...incoming, exit: null } : incoming;
-  }
-
-  const mergedExit =
-    incoming.state === 'running'
-      ? null
-      : incoming.exit !== null && incoming.exit !== undefined
-        ? incoming.exit
-        : existing.exit;
-
-  // unresolvedRunIds 空数组具有清除语义：只要 incoming 提供了数组就完全采用
-  const mergedUnresolved = Array.isArray(incoming.unresolvedRunIds)
-    ? incoming.unresolvedRunIds
-    : existing.unresolvedRunIds;
-
-  return {
-    ...existing,
-    ...incoming,
-    exit: mergedExit,
-    unresolvedRunIds: mergedUnresolved,
-  };
-}
-
-/**
- * 将更权威的列表紧凑 Case 同步到已缓存详情，防止旧缓存保留已释放占位或旧状态：
- * - 当权威列表 unresolvedRunIds 为空数组 [] 时，同步清理缓存旧 runs 的未释放 unknown 标记与对应遗留 writerRunId；
- * - 同步更新 state / revision / segment / exit / unresolvedRunIds 等全部权威字段。
- */
-export function syncAuthoritativeCaseToDetail(
-  cachedDetail: BoardCaseDetailProjection,
-  authoritative: BoardCompactCaseProjection,
-): BoardCaseDetailProjection {
-  const nextUnresolved = authoritative.unresolvedRunIds;
-  const unresolvedSet = new Set(nextUnresolved);
-  const releasedNow = authoritative.updatedAt;
-
-  // 若权威列表已明确清除某 unknown Run 的占位（或清空全部 unresolvedRunIds），同步更新缓存中的旧 runs 与旧 writerRunId
-  const clearedUnknownIds = new Set<string>();
-  const nextRuns = cachedDetail.runs.map((r) => {
-    if (r.status === 'unknown' && !r.releasedAt && !unresolvedSet.has(r.runId)) {
-      clearedUnknownIds.add(r.runId);
-      return { ...r, releasedAt: releasedNow, isUnresolvedUnknown: false };
-    }
-    return r;
-  });
-
-  const nextWorkspaces = cachedDetail.workspaces.map((w) => {
-    const wid = typeof w.writerRunId === 'string' ? w.writerRunId.trim() : '';
-    if (
-      wid.length > 0 &&
-      (clearedUnknownIds.has(wid) ||
-        (authoritative.state === 'closed' && authoritative.activeRunCount === 0))
-    ) {
-      return { ...w, writerRunId: null };
-    }
-    return w;
-  });
-
-  return {
-    ...cachedDetail,
-    ...authoritative,
-    exit: authoritative.state === 'running' ? null : authoritative.exit,
-    unresolvedRunIds: nextUnresolved,
-    runs: nextRuns,
-    workspaces: nextWorkspaces,
-  };
-}
-
-/** 合并 Case 详情：同时与已有详情及权威列表项比较，拒绝低版本详情倒退覆写高版本状态。 */
-export function mergeCaseDetailProjection(
-  existing: BoardCaseDetailProjection | undefined,
-  incoming: BoardCaseDetailProjection,
-  authoritativeListCase?: BoardCompactCaseProjection,
-): BoardCaseDetailProjection {
-  const normalizedIncoming: BoardCaseDetailProjection =
-    incoming.state === 'running' ? { ...incoming, exit: null } : incoming;
-
-  if (
-    authoritativeListCase &&
-    compareCaseAuthority(authoritativeListCase, normalizedIncoming) > 0
-  ) {
-    // 返回的详情严格旧于当前列表权威版本：保留旧详情基础数据（若有）并强制以更高版本列表状态覆盖权威字段
-    const base = existing ?? normalizedIncoming;
-    return syncAuthoritativeCaseToDetail(base, authoritativeListCase);
-  }
-
-  if (!existing) {
-    return normalizedIncoming;
-  }
-  const cmp = compareCaseAuthority(normalizedIncoming, existing);
-  if (cmp < 0) return existing;
-  if (cmp > 0) {
-    return normalizedIncoming;
-  }
-  const mergedCompact = mergeCaseProjection(existing, normalizedIncoming);
-  return {
-    ...existing,
-    ...normalizedIncoming,
-    ...mergedCompact,
-  };
-}
-
-/**
- * 判断新到达的 Run 详情是否陈旧（防止迟到的旧活跃态详情覆盖已终态或更新时间戳的 Run 状态）。
- */
-export function isRunDetailStale(
-  incoming: Pick<BoardRunProjection, 'status' | 'updatedAt'>,
-  existing?: Pick<BoardRunProjection, 'status' | 'updatedAt'> | null,
-  listRun?: Pick<BoardRunProjection, 'status' | 'updatedAt'> | null,
-): boolean {
-  const incomingTerminal = isTerminalRunStatus(incoming.status);
-  const incomingTime = parseTimestampMs(incoming.updatedAt);
-
-  for (const ref of [existing, listRun]) {
-    if (!ref) continue;
-    // 终态不可倒退回活跃态
-    if (isTerminalRunStatus(ref.status) && !incomingTerminal) {
-      return true;
-    }
-    const refTime = parseTimestampMs(ref.updatedAt);
-    if (Number.isFinite(incomingTime) && Number.isFinite(refTime) && incomingTime < refTime) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasCaseBlindVisibilityChanged(
-  a: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
-  b: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>,
-): boolean {
-  return (
-    a.blindReviewPending !== b.blindReviewPending ||
-    a.blockingBlind.blocked !== b.blockingBlind.blocked ||
-    a.blockingBlind.state !== b.blockingBlind.state ||
-    a.blockingBlind.solicitPostId !== b.blockingBlind.solicitPostId
-  );
-}
 
 /** 校验新列表或详情到达时，已选中详情是否需要刷新（含盲审可见性变化与父 Case 变更联动）。 */
 export function shouldRefreshSelectedDetail(
@@ -298,16 +112,6 @@ export function pruneSelectionAfterFilter(state: BoardState): void {
     state.narrowDetailOpen = false;
     bumpBoardStateVersion(state);
   }
-}
-
-export function mergePostsAscending(
-  existing: readonly BoardPostProjection[],
-  incoming: readonly BoardPostProjection[],
-): BoardPostProjection[] {
-  const byId = new Map<number, BoardPostProjection>();
-  for (const p of existing) byId.set(p.id, p);
-  for (const p of incoming) byId.set(p.id, p);
-  return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
 function dedupeRunsByOrder(
@@ -451,42 +255,7 @@ export function mergeBoardSnapshot(
   }
 
   if (contextChanged) {
-    state.filterGeneration += 1;
-    state.runPageEpoch += 1;
-    state.casePageEpoch += 1;
-    state.boardListLimit = DEFAULT_BOARD_LIST_LIMIT;
-    state.conversationId = null;
-    state.conversationContextEstablished = false;
-    state.runs = [];
-    state.cases = [];
-    state.nextCursor = null;
-    state.casesNextCursor = null;
-    state.activeRunCount = null;
-    state.activeCaseCount = null;
-    state.waitingCaseCount = null;
-    state.unresolvedUnknownCount = null;
-    state.totalRunCount = null;
-    state.totalCaseCount = null;
-    state.hasConversationContext = null;
-    state.hasLoadedRunTail = false;
-    state.hasLoadedCaseTail = false;
-    state.historyLaneOverrides.clear();
-    state.expandedCaseRunIds.clear();
-    state.runDetails.clear();
-    state.caseDetails.clear();
-    state.staleRunDetailIds.clear();
-    state.staleCaseDetailIds.clear();
-    state.forceFullCaseDetailIds.clear();
-    state.incompleteCaseDetailIds.clear();
-    state.artifactBuffers.clear();
-    state.selected = null;
-    state.originCaseId = null;
-    state.originCaseTab = null;
-    state.detailError = null;
-    state.narrowDetailOpen = false;
-    state.unknownLoadedOnly = false;
-    state.attachedContext = null;
-    state.pendingContextDraft = null;
+    resetBoardSessionState(state);
   }
 
   // 会话上下文丢失时服务端会降级返回全部会话（effectiveScope='all'），前端同步将 scope 回落到 'all' 并失效旧 conversation 尾页游标，避免错标「当前对话」
@@ -495,14 +264,9 @@ export function mergeBoardSnapshot(
     state.committedFilters = { ...state.committedFilters, scope: 'all' };
     if (!contextChanged) {
       state.filterGeneration += 1;
-      state.runPageEpoch += 1;
-      state.casePageEpoch += 1;
+      resetBoardTailPagination(state);
       state.runs = [];
       state.cases = [];
-      state.nextCursor = null;
-      state.casesNextCursor = null;
-      state.hasLoadedRunTail = false;
-      state.hasLoadedCaseTail = false;
     }
   }
 
@@ -539,13 +303,6 @@ export function mergeBoardSnapshot(
   const incomingCases = Array.isArray(payload.cases) ? payload.cases : [];
   const existingRunMap = new Map(state.runs.map((r) => [r.runId, r]));
   const existingCaseMap = new Map(state.cases.map((c) => [c.caseId, c]));
-
-  const isRunExplicitlyBlind = (r: {
-    readonly hidden?: boolean;
-    readonly blindPending?: boolean;
-    readonly visibilityReason?: string | null;
-  }): boolean =>
-    Boolean(r.hidden || r.blindPending || r.visibilityReason === 'blind_review_pending');
 
   const markParentCaseStaleIfRunUnmasked = (runsToCheck: readonly BoardRunProjection[]): void => {
     for (const r of runsToCheck) {

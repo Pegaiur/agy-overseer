@@ -5,6 +5,8 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  assertOptionalConversationId,
+  extractActorConversationId,
   inferDispatchDefaultPurpose,
   normalizeSingleDispatch,
   type CaseTemplate,
@@ -390,8 +392,9 @@ export function parseSingleDispatchPlan(
       readStrictOptStr(input, 'actorSubject', { allowEmpty: true }) ??
       readStrictOptStr(actorObj, 'subject', { allowEmpty: true }),
     conversationId:
-      readStrictOptStr(input, 'conversationId', { allowEmpty: true }) ??
-      readStrictOptStr(actorObj, 'conversationId', { allowEmpty: true }),
+      assertOptionalConversationId(input['conversationId'], 'conversationId') ??
+      extractActorConversationId(actor) ??
+      undefined,
   });
 
   const effectiveModel = plan.model ?? (slot?.model ?? undefined);

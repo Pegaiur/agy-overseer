@@ -19,9 +19,10 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
+import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
 
 export interface PauseCaseInput {
   readonly requestId: string;
@@ -331,7 +332,7 @@ export function closeCaseTx(
         const isEffectiveDelivery =
           postRow != null &&
           postRow.kind === 'delivery' &&
-          postPayload['effective'] !== false &&
+          isEffectiveDeliveryPayload(postPayload) &&
           (postRow.run_status === null || postRow.run_status === 'completed');
         if (!isEffectiveDelivery) {
           throw new ContractError(

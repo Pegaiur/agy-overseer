@@ -27,7 +27,7 @@ import {
   cleanupClosedCaseAgySessionDirs,
   sanitizeEngineLogText,
 } from '@ovsr/sidecar';
-import { extractSalonHistory } from '../../packages/sidecar/src/case-advance-helpers.ts';
+import { extractSalonHistory } from '../../packages/sidecar/src/case-advance-history.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -350,6 +350,14 @@ test('PeerInlineHub 启动子运行失败时诚实结算 starting 子 Run、退�
           { id: 'c2', role: 'advisor', access: 'read', workerId: 'agy-expert', adapter: 'agy-acp' },
         ],
       },
+    });
+    // 先结算 c2 主轮以通过目标席防重入校验，专项验证启动子运行失败时的诚实结算与退预算
+    const c2MainRunId = started.runIds.find((rid) => rid !== 'run-parent-1')!;
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: c2MainRunId,
+      instanceId: 'sc-peer',
+      status: 'completed',
+      reason: 'completed',
     });
     const budgetBefore = store.queryCaseStatus(started.caseId)!.remainingRuns;
 

@@ -4,14 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   DeliveredContextMetadata,
+  RunAccess,
   SourceContextMode,
 } from '@ovsr/protocol';
 import { foldPathKey, isWithinRootWin, normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import {
   extractDeliveryBasis,
-  inspectFrozenArchiveGapsForGptDefault,
   isReplyHidden,
   loadFrozenChangesSections,
+  loadFrozenManifestForGptDefault,
   MAX_ACP_DEFAULT_REPORT_BYTES,
   MAX_GPT_DEFAULT_REPORT_BYTES,
   MAX_REPLIES_TOTAL_CHARS,
@@ -86,6 +87,7 @@ export interface PreparedCaseContextResult {
 export interface SourceRunRecordLike {
   readonly runId: string;
   readonly status: string;
+  readonly access?: RunAccess;
   readonly visible?: boolean;
   readonly blindPending?: boolean;
   readonly hidden?: boolean;
@@ -525,17 +527,31 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
     };
   }
 
+  const sections: string[] =
+    reportClipped.text.length > 0
+      ? [`[上游报告 (${sourceRun.runId})]\n${reportClipped.text}`]
+      : [];
   const gaps: string[] = [];
   if (reportClipped.truncated) {
     gaps.push(`上游报告超过 ${maxBytes} B 上限已截断。`);
   }
-  if (profile === 'gpt') {
-    gaps.push(
-      ...inspectFrozenArchiveGapsForGptDefault({
-        runsDir: effectiveRunsDir,
-        runId: sourceRun.runId,
-      }),
-    );
+  if (profile === 'gpt' && reportClipped.text.length > 0) {
+    const manifestRes = loadFrozenManifestForGptDefault({
+      runsDir: effectiveRunsDir,
+      runId: sourceRun.runId,
+    });
+    const isWorktreeWrite =
+      sourceRun.workspaceKind === 'worktree' && sourceRun.access === 'write';
+    if (manifestRes.status === 'ok') {
+      if (manifestRes.section) sections.push(manifestRes.section);
+      gaps.push(...manifestRes.gaps);
+    } else if (isWorktreeWrite) {
+      if (manifestRes.status === 'invalid') {
+        gaps.push(...manifestRes.gaps);
+      } else {
+        gaps.push('上游 worktree 写轮缺少冻结变更清单 files.json。');
+      }
+    }
   }
   const canAccount =
     sourceRun.status === 'completed' &&
@@ -546,10 +562,7 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
   return {
     ok: true,
     mode: 'default',
-    sections:
-      reportClipped.text.length > 0
-        ? [`[上游报告 (${sourceRun.runId})]\n${reportClipped.text}`]
-        : [],
+    sections,
     sourceEvidence: [{ runId: sourceRun.runId, mode: 'default' }],
     gaps,
     incomplete: reportClipped.truncated || gaps.length > 0,

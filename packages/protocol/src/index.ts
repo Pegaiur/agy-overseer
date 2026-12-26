@@ -11,6 +11,15 @@ export {
 export { IPC_MAJOR, OVERSEER_VERSION } from './version.ts';
 
 export {
+  CONVERSATION_ID_CONTROL_CHAR_RE,
+  CONVERSATION_ID_PATTERN,
+  MAX_CONVERSATION_ID_LENGTH,
+  assertOptionalConversationId,
+  extractActorConversationId,
+  sanitizeConversationId,
+} from './conversation-id.ts';
+
+export {
   ContractError,
   ERROR_CODES,
   PUBLIC_ERROR_CODES,
@@ -119,6 +128,8 @@ export {
 } from './domain.ts';
 
 export {
+  MAX_ENTRY_PATHS,
+  MAX_ENTRY_PATH_LENGTH,
   canonicalIntent,
   inferDispatchDefaultPurpose,
   normalizeSingleDispatch,
@@ -315,6 +326,7 @@ export {
 
 export {
   CANONICAL_DRIVER_IDS,
+  STATIC_DRIVER_CAPABILITIES,
   checkDriverCapabilityRequirements,
   narrowDriverCapabilities,
   narrowDriverCapabilitiesWithWarnings,

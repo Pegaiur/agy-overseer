@@ -12,7 +12,6 @@ import {
   type DriverCapabilitiesRequirement,
   type DriverProbeResult,
   type DriverRegistryPort,
-  type StorePort,
   type WorkerExecutionSnapshot,
   type WorkerSlotSpec,
   type WorkspaceProbeResult,
@@ -24,7 +23,7 @@ import {
   realpathSafe,
 } from '@ovsr/platform';
 import type { ReconcileCodexOptions } from '@ovsr/drivers';
-import type { WorktreeRetentionVerifier } from '@ovsr/store';
+import type { StoreHandle, WorktreeRetentionVerifier } from '@ovsr/store';
 import {
   handleBoardDetail,
   handleBoardList,
@@ -60,7 +59,7 @@ export interface SidecarCallRequest {
 
 export interface SidecarServiceOptions {
   readonly engine: CaseEngine;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly reconcileOptions?: ReconcileCodexOptions;
@@ -135,7 +134,7 @@ function validateWorkspaceSelectors(input: Record<string, unknown>): {
 
 export class SidecarService {
   readonly #engine: CaseEngine;
-  readonly #store: StorePort;
+  readonly #store: StoreHandle;
   readonly #drivers: DriverRegistryPort;
   readonly #workersLoader: WorkersConfigLoader;
   readonly #reconcileOptions?: ReconcileCodexOptions;
@@ -188,7 +187,7 @@ export class SidecarService {
       case 'stop':
         return await this.#handleStop(input);
       case 'query':
-        return await this.#handleQuery(input);
+        return await this.#handleQuery(input, req.actor);
       case 'open_board':
         return await handleOpenBoard({
           input,
@@ -314,11 +313,12 @@ export class SidecarService {
     const rawExplicitAdapter = asOptionalString(input['adapter']);
     const rawExplicitPurpose = asOptionalString(input['purpose']);
     const inferredDefaultSlotId =
-      !rawWorkerId &&
-      !rawProfile &&
-      !rawExplicitAdapter &&
-      (rawExplicitPurpose === 'review' || rawExplicitPurpose === 'research')
-        ? 'gpt-expert'
+      !rawWorkerId && !rawProfile && !rawExplicitAdapter
+        ? rawExplicitPurpose === 'review' || rawExplicitPurpose === 'research'
+          ? 'gpt-expert'
+          : rawExplicitPurpose === 'implement'
+            ? 'worker'
+            : undefined
         : undefined;
 
     // 先于最新 workers.json 校验、驱动探测与建树检查既有 requestId 控制帖：
@@ -695,9 +695,13 @@ export class SidecarService {
     });
   }
 
-  async #handleQuery(input: Record<string, unknown>): Promise<unknown> {
+  async #handleQuery(
+    input: Record<string, unknown>,
+    actor?: Readonly<Record<string, unknown>>,
+  ): Promise<unknown> {
     return await handleFullQueryView({
       input,
+      actor,
       store: this.#store,
       drivers: this.#drivers,
       workersLoader: this.#workersLoader,

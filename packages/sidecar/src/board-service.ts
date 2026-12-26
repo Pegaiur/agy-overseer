@@ -3,9 +3,9 @@
 import {
   ContractError,
   ERROR_CODES,
+  extractActorConversationId,
   type BoardWorkspaceProjection,
   type DriverRegistryPort,
-  type StorePort,
 } from '@ovsr/protocol';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import {
@@ -109,13 +109,13 @@ function asOptionalStrictBoolean(raw: unknown, field: string): boolean | undefin
 }
 
 function loadBoardWorkspacesWithFocus(
-  fullStore: Partial<StoreHandle>,
+  store: Pick<StoreHandle, 'listBoardWorkspaces'>,
   focusPath?: string,
 ): {
   readonly workspaces: readonly BoardWorkspaceProjection[];
   readonly worktreeBuffer: { readonly total: number; readonly focusPath?: string };
 } {
-  const rawList = fullStore.listBoardWorkspaces ? fullStore.listBoardWorkspaces() : [];
+  const rawList = store.listBoardWorkspaces();
   let ordered = [...rawList];
   const normalizedFocus =
     typeof focusPath === 'string' && focusPath.trim().length > 0
@@ -154,7 +154,7 @@ export async function handleOpenBoard(params: {
   readonly actor?: Readonly<Record<string, unknown>>;
   readonly sessionRoot?: string;
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: Pick<StoreHandle, 'listBoard' | 'listBoardWorkspaces' | 'getActivityCounts'>;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader: WorkersConfigLoader;
   readonly runsDir?: string;
@@ -162,27 +162,21 @@ export async function handleOpenBoard(params: {
   const { input, actor, sessionRoot, instanceId, store, drivers, workersLoader, runsDir } = params;
   assertClosedKeys(input, new Set<string>(), 'open_board');
 
-  const fullStore = store as Partial<StoreHandle>;
-  if (!fullStore.listBoard) {
-    throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板查询。');
-  }
-
-  const rawActorConversationId =
-    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
-  const hasConversationContext = rawActorConversationId.length > 0;
+  const actorConversation = extractActorConversationId(actor);
+  const hasConversationContext = actorConversation !== null;
 
   const [wsBundle, workersCatalog] = await Promise.all([
-    Promise.resolve(loadBoardWorkspacesWithFocus(fullStore, sessionRoot)),
+    Promise.resolve(loadBoardWorkspacesWithFocus(store, sessionRoot)),
     workersLoader.buildCatalogProjection(drivers),
   ]);
 
-  const board = fullStore.listBoard({ scope: 'all', limit: 3, runsDir });
+  const board = store.listBoard({ scope: 'all', limit: 3, runsDir });
   const counts = store.getActivityCounts();
   const activeCount = counts.activeRuns + counts.activeCases;
 
   return {
     instanceId,
-    conversationId: rawActorConversationId || null,
+    conversationId: actorConversation,
     asOf: board.asOf,
     workspaces: wsBundle.workspaces,
     worktreeBuffer: wsBundle.worktreeBuffer,
@@ -207,18 +201,13 @@ export async function handleOpenBoard(params: {
 export async function handleBoardList(params: {
   readonly input: Record<string, unknown>;
   readonly actor?: Readonly<Record<string, unknown>>;
-  readonly store: StorePort;
+  readonly store: Pick<StoreHandle, 'listBoard' | 'listBoardWorkspaces'>;
   readonly drivers: DriverRegistryPort;
   readonly workersLoader: WorkersConfigLoader;
   readonly runsDir?: string;
 }): Promise<Record<string, unknown>> {
   const { input, actor, store, drivers, workersLoader, runsDir } = params;
   assertClosedKeys(input, BOARD_LIST_ALLOWED_KEYS, 'board_list');
-
-  const fullStore = store as Partial<StoreHandle>;
-  if (!fullStore.listBoard) {
-    throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板列表查询。');
-  }
 
   const rawScope = asOptionalStrictString(input['scope'], 'scope') ?? 'all';
   if (rawScope !== 'all' && rawScope !== 'conversation') {
@@ -248,18 +237,17 @@ export async function handleBoardList(params: {
     BOARD_DEFAULT_LIMIT;
   const includeCatalog = asOptionalStrictBoolean(input['includeCatalog'], 'includeCatalog') ?? true;
 
-  const rawActorConversationId =
-    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
-  const hasConversationContext = rawActorConversationId.length > 0;
+  const actorConversation = extractActorConversationId(actor);
+  const hasConversationContext = actorConversation !== null;
   const effectiveScope: 'all' | 'conversation' =
     rawScope === 'conversation' && hasConversationContext ? 'conversation' : 'all';
   const actorConversationId =
-    effectiveScope === 'conversation' ? rawActorConversationId : undefined;
+    effectiveScope === 'conversation' ? (actorConversation ?? undefined) : undefined;
 
   const catalogFields = includeCatalog
     ? await (async () => {
         const [wsBundle, workersCatalog] = await Promise.all([
-          Promise.resolve(loadBoardWorkspacesWithFocus(fullStore)),
+          Promise.resolve(loadBoardWorkspacesWithFocus(store)),
           workersLoader.buildCatalogProjection(drivers),
         ]);
         return {
@@ -269,7 +257,7 @@ export async function handleBoardList(params: {
       })()
     : null;
 
-  const board = fullStore.listBoard({
+  const board = store.listBoard({
     scope: effectiveScope,
     conversationId: actorConversationId,
     projectId,
@@ -284,7 +272,7 @@ export async function handleBoardList(params: {
   });
 
   return {
-    conversationId: rawActorConversationId || null,
+    conversationId: actorConversation,
     asOf: board.asOf,
     runs: board.runs,
     cases: board.cases,
@@ -305,12 +293,14 @@ export async function handleBoardList(params: {
 /** 处理 board_detail 严格三分支：{ runId } / { runId, artifactKind, offset?, limit? } / { caseId, afterPostId?, limit? }。 */
 export function handleBoardDetail(params: {
   readonly input: Record<string, unknown>;
-  readonly store: StorePort;
+  readonly store: Pick<
+    StoreHandle,
+    'queryBoardArtifactSlice' | 'queryBoardRunDetail' | 'queryBoardCaseDetail'
+  >;
   readonly runsDir?: string;
   readonly retentionVerifier?: WorktreeRetentionVerifier;
 }): unknown {
   const { input, store, runsDir, retentionVerifier } = params;
-  const fullStore = store as Partial<StoreHandle>;
 
   const hasRunId = input['runId'] !== undefined;
   const hasCaseId = input['caseId'] !== undefined;
@@ -343,10 +333,7 @@ export function handleBoardDetail(params: {
           BOARD_ARTIFACT_MIN_LIMIT,
           BOARD_ARTIFACT_MAX_LIMIT,
         ) ?? BOARD_ARTIFACT_DEFAULT_LIMIT;
-      if (!fullStore.queryBoardArtifactSlice) {
-        throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板产物切片查询。');
-      }
-      return fullStore.queryBoardArtifactSlice({
+      return store.queryBoardArtifactSlice({
         runId,
         artifactKind,
         offset,
@@ -357,10 +344,7 @@ export function handleBoardDetail(params: {
     }
 
     assertClosedKeys(input, BOARD_DETAIL_RUN_KEYS, 'board_detail(run)');
-    if (!fullStore.queryBoardRunDetail) {
-      throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板 Run 详情查询。');
-    }
-    const detail = fullStore.queryBoardRunDetail(runId, {
+    const detail = store.queryBoardRunDetail(runId, {
       runsDir,
       viewer: 'external',
       retentionVerifier,
@@ -378,10 +362,7 @@ export function handleBoardDetail(params: {
   const afterPostId =
     asOptionalStrictInt(input['afterPostId'], 'afterPostId', 0, Number.MAX_SAFE_INTEGER) ?? 0;
   const limit = asOptionalStrictInt(input['limit'], 'limit', 1, 500) ?? 100;
-  if (!fullStore.queryBoardCaseDetail) {
-    throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板 Case 详情查询。');
-  }
-  const caseDetail = fullStore.queryBoardCaseDetail(caseId, {
+  const caseDetail = store.queryBoardCaseDetail(caseId, {
     afterPostId,
     limit,
     viewer: 'external',

@@ -6,9 +6,9 @@ import {
   ContractError,
   ERROR_CODES,
   type DriverRegistryPort,
-  type StorePort,
 } from '@ovsr/protocol';
 import { CANONICAL_TOOL_DEFINITIONS } from '@ovsr/protocol/tools';
+import type { StoreHandle } from '@ovsr/store';
 import { validateBoardListInput } from '../../../packages/mcp/src/board-mcp.ts';
 import { InvalidParamsError } from '../../../packages/mcp/src/validation.ts';
 import { handleBoardList } from '../../../packages/sidecar/src/board-service.ts';
@@ -18,7 +18,7 @@ function createFakeStoreAndLoader() {
   let listBoardWorkspacesCalls = 0;
   let buildCatalogCalls = 0;
 
-  const store = {
+  const store: Pick<StoreHandle, 'listBoard' | 'listBoardWorkspaces'> = {
     listBoardWorkspaces() {
       listBoardWorkspacesCalls += 1;
       return [
@@ -48,10 +48,12 @@ function createFakeStoreAndLoader() {
         activeCaseCount: 0,
         waitingCaseCount: 0,
         unresolvedUnknownCount: 0,
+        totalRunCount: 0,
+        totalCaseCount: 0,
         blockedBy: [],
       };
     },
-  } as unknown as StorePort;
+  };
 
   const drivers = {} as unknown as DriverRegistryPort;
   const workersLoader = {

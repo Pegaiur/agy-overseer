@@ -170,6 +170,19 @@ export function assertOptionalString(
   return value.trim();
 }
 
+/** 可选说明字段校验：允许 undefined 或任意字符串（含空串与纯空白串），拒收非字符串类型。 */
+export function assertOptionalAllowEmptyString(
+  value: unknown,
+  fieldName: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new InvalidParamsError(`字段 ${fieldName} 必须为字符串。`);
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function assertRequiredString(value: unknown, fieldName: string): string {
   const s = assertOptionalString(value, fieldName);
   if (!s) {

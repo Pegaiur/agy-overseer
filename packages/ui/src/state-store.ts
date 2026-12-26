@@ -1,4 +1,4 @@
-// packages/ui/src/state-store.ts — 看板纯状态管理统一出口（向后兼容汇聚 state-model / state-merge / state-snapshot）
+// packages/ui/src/state-store.ts — 看板纯状态管理统一出口（向后兼容汇聚 state-model / case-merge / state-merge / state-snapshot）
 
 export {
   DEFAULT_BOARD_LIST_LIMIT,
@@ -7,6 +7,8 @@ export {
   buildBoardListParams,
   bumpBoardStateVersion,
   createInitialBoardState,
+  resetBoardSessionState,
+  resetBoardTailPagination,
   type ArtifactBufferState,
   type BoardCaseTab,
   type BoardDrawerKind,
@@ -21,19 +23,22 @@ export {
 } from './state-model.ts';
 
 export {
-  applyArtifactSliceToBuffer,
   compareCaseAuthority,
-  invalidateStalePendingContextDraft,
-  isContextDraftStillValid,
   isRunDetailStale,
-  mergeBoardSnapshot,
   mergeCaseDetailProjection,
   mergeCaseProjection,
-  mergeListRunIntoCachedDetail,
   mergePostsAscending,
+  syncAuthoritativeCaseToDetail,
+} from './case-merge.ts';
+
+export {
+  applyArtifactSliceToBuffer,
+  invalidateStalePendingContextDraft,
+  isContextDraftStillValid,
+  mergeBoardSnapshot,
+  mergeListRunIntoCachedDetail,
   pruneSelectionAfterFilter,
   shouldRefreshSelectedDetail,
-  syncAuthoritativeCaseToDetail,
   type SnapshotMergeMode,
 } from './state-merge.ts';
 

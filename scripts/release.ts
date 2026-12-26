@@ -14,12 +14,21 @@ import {
 import { assembleRelease, REPO_ROOT } from './build.ts';
 import {
   MAX_BOARD_HTML_BYTES,
+  MAX_MINIFIED_BOARD_HTML_BYTES,
   MAX_RUNTIME_BUNDLE_BYTES,
   RUNTIME_FORBIDDEN_TOKENS,
   RUNTIME_REQUIRED_TOKENS,
   assertRuntimeBundleCodeAst,
 } from './build-guards.ts';
-import { PLUGIN_JSON_ALLOWED_KEYS, RELEASE_BUNDLE_FILES } from './bundle-manifest.ts';
+import {
+  FORBIDDEN_ARCHIVE_BASENAMES,
+  FORBIDDEN_ARCHIVE_DIR_SEGMENTS,
+  FORBIDDEN_README_TOKENS,
+  MCP_SERVER_CONFIG_SPEC,
+  PLUGIN_JSON_ALLOWED_KEYS,
+  PLUGIN_METADATA,
+  RELEASE_BUNDLE_FILES,
+} from './bundle-manifest.ts';
 import { checkVersionSync } from './version.ts';
 import {
   DEFAULT_MAX_ENTRY_UNCOMPRESSED_BYTES,
@@ -29,32 +38,11 @@ import {
   type ZipExtractedEntry,
 } from './zip.ts';
 
-const EXPECTED_AUTHOR = 'Pegaiur';
-const EXPECTED_REPOSITORY = 'https://github.com/Pegaiur/agy-overseer';
-const EXPECTED_HOMEPAGE = 'https://github.com/Pegaiur/agy-overseer#readme';
-const EXPECTED_MCP_ARGS = Object.freeze([
-  '${PLUGIN_ROOT}/runtime/run-mcp.mjs',
-  '--plugin-root=${PLUGIN_ROOT}',
-  '--plugin-data=${PLUGIN_DATA}',
-] as const);
-
-const FORBIDDEN_DIR_SEGMENTS = new Set(['node_modules', 'sidecars', 'src']);
-const FORBIDDEN_BASENAMES = new Set([
-  'repo-root.json',
-  'release-manifest.json',
-  'setup.mjs',
-  'deploy.mjs',
-  'wait-run.mjs',
-]);
+const FORBIDDEN_DIR_SEGMENTS = new Set<string>(FORBIDDEN_ARCHIVE_DIR_SEGMENTS);
+const FORBIDDEN_BASENAMES = new Set<string>(FORBIDDEN_ARCHIVE_BASENAMES);
 
 const TEXT_SCAN_EXTENSIONS = new Set(['.md', '.mjs', '.js', '.json', '.html', '.txt']);
 const TEXT_SCAN_BASENAMES = new Set(['LICENSE', 'NOTICE']);
-
-const README_FORBIDDEN_TOKENS = Object.freeze([
-  'reload-dev',
-  'scripts/live',
-  'dev-temp/',
-] as const);
 
 export interface CreateReleaseArchiveOptions {
   readonly profile?: PluginProfile;
@@ -82,6 +70,8 @@ export interface VerifyReleaseArchiveOptions {
   readonly profile?: PluginProfile;
   readonly expectedVersion?: string;
   readonly homeDir?: string;
+  /** 默认 true（正式发行包按 <= 900 KiB 压缩预算校验）；传 false 时放宽至 10 MiB 开发非压缩上限。 */
+  readonly minified?: boolean;
 }
 
 export interface VerifyReleaseArchiveResult {
@@ -212,19 +202,19 @@ function validatePluginJsonContent(
       `[release:verify] plugin.json version 不匹配：期望 ${expectedVersion}，实际 ${String(parsed['version'])}`,
     );
   }
-  if (parsed['author'] !== EXPECTED_AUTHOR) {
+  if (parsed['author'] !== PLUGIN_METADATA.author) {
     throw new Error(
-      `[release:verify] plugin.json author 不匹配：期望 ${EXPECTED_AUTHOR}，实际 ${String(parsed['author'])}`,
+      `[release:verify] plugin.json author 不匹配：期望 ${PLUGIN_METADATA.author}，实际 ${String(parsed['author'])}`,
     );
   }
-  if (parsed['repository'] !== EXPECTED_REPOSITORY) {
+  if (parsed['repository'] !== PLUGIN_METADATA.repository) {
     throw new Error(
-      `[release:verify] plugin.json repository 不匹配：期望 ${EXPECTED_REPOSITORY}，实际 ${String(parsed['repository'])}`,
+      `[release:verify] plugin.json repository 不匹配：期望 ${PLUGIN_METADATA.repository}，实际 ${String(parsed['repository'])}`,
     );
   }
-  if (parsed['homepage'] !== EXPECTED_HOMEPAGE) {
+  if (parsed['homepage'] !== PLUGIN_METADATA.homepage) {
     throw new Error(
-      `[release:verify] plugin.json homepage 不匹配：期望 ${EXPECTED_HOMEPAGE}，实际 ${String(parsed['homepage'])}`,
+      `[release:verify] plugin.json homepage 不匹配：期望 ${PLUGIN_METADATA.homepage}，实际 ${String(parsed['homepage'])}`,
     );
   }
 
@@ -263,24 +253,24 @@ function validateMcpConfigContent(rawText: string, expectedServerName: string): 
   if (!isPlainObject(server)) {
     throw new Error(`[release:verify] mcp_config.json mcpServers.${expectedServerName} 必须为对象。`);
   }
-  if (server['command'] !== 'node') {
+  if (server['command'] !== MCP_SERVER_CONFIG_SPEC.command) {
     throw new Error(
-      `[release:verify] mcp_config.json command 必须为 "node"，实际为：${String(server['command'])}`,
+      `[release:verify] mcp_config.json command 必须为 "${MCP_SERVER_CONFIG_SPEC.command}"，实际为：${String(server['command'])}`,
     );
   }
   const args = server['args'];
   if (
     !Array.isArray(args) ||
-    args.length !== EXPECTED_MCP_ARGS.length ||
-    args.some((arg, idx) => arg !== EXPECTED_MCP_ARGS[idx])
+    args.length !== MCP_SERVER_CONFIG_SPEC.args.length ||
+    args.some((arg, idx) => arg !== MCP_SERVER_CONFIG_SPEC.args[idx])
   ) {
     throw new Error(
-      `[release:verify] mcp_config.json args 必须精确按序为 ${JSON.stringify(EXPECTED_MCP_ARGS)}，实际为：${JSON.stringify(args)}`,
+      `[release:verify] mcp_config.json args 必须精确按序为 ${JSON.stringify(MCP_SERVER_CONFIG_SPEC.args)}，实际为：${JSON.stringify(args)}`,
     );
   }
-  if (server['timeoutSeconds'] !== 660) {
+  if (server['timeoutSeconds'] !== MCP_SERVER_CONFIG_SPEC.timeoutSeconds) {
     throw new Error(
-      `[release:verify] mcp_config.json timeoutSeconds 必须为 660，实际为：${String(server['timeoutSeconds'])}`,
+      `[release:verify] mcp_config.json timeoutSeconds 必须为 ${MCP_SERVER_CONFIG_SPEC.timeoutSeconds}，实际为：${String(server['timeoutSeconds'])}`,
     );
   }
 
@@ -289,7 +279,7 @@ function validateMcpConfigContent(rawText: string, expectedServerName: string): 
     throw new Error('[release:verify] mcp_config.json 缺少 tools 配置。');
   }
   const toolKeys = Object.keys(tools).sort();
-  const expectedToolKeys = ['overseer_submit_wait', 'overseer_wait'];
+  const expectedToolKeys = [...MCP_SERVER_CONFIG_SPEC.backgroundTools].sort();
   if (
     toolKeys.length !== expectedToolKeys.length ||
     toolKeys.some((k, idx) => k !== expectedToolKeys[idx])
@@ -428,16 +418,23 @@ export function verifyReleaseArchive(
     identity.mcpServerName,
   );
 
-  // 8. dist/board.html 体积 & README.md 禁用开发期令牌
+  // 8. dist/board.html 体积（压缩归档严守 <= 900 KiB UTF-8 实际字节预算）& README.md 禁用开发期令牌
   const boardBytes = entryMap.get('dist/board.html')!.data.length;
-  if (boardBytes <= 0 || boardBytes >= MAX_BOARD_HTML_BYTES) {
+  const minified = options.minified ?? true;
+  if (minified) {
+    if (boardBytes <= 0 || boardBytes > MAX_MINIFIED_BOARD_HTML_BYTES) {
+      throw new Error(
+        `[release:verify] dist/board.html 压缩体积超限：${boardBytes} bytes > ${MAX_MINIFIED_BOARD_HTML_BYTES} bytes（900 KiB 预算）。`,
+      );
+    }
+  } else if (boardBytes <= 0 || boardBytes >= MAX_BOARD_HTML_BYTES) {
     throw new Error(
       `[release:verify] dist/board.html 体积非法：${boardBytes} bytes（要求 0 < bytes < ${MAX_BOARD_HTML_BYTES}）。`,
     );
   }
 
   const readmeText = entryMap.get('README.md')!.data.toString('utf8');
-  for (const badToken of README_FORBIDDEN_TOKENS) {
+  for (const badToken of FORBIDDEN_README_TOKENS) {
     if (readmeText.includes(badToken)) {
       throw new Error(`[release:verify] 随包 README.md 包含禁用开发期令牌：${badToken}`);
     }
@@ -498,9 +495,10 @@ export async function createReleaseArchive(
 
   try {
     const bundleTargetDir = path.join(stagingRoot, identity.pluginName);
+    const minify = options.minify ?? true;
     await assembleRelease({
       profile,
-      minify: options.minify ?? true,
+      minify,
       targetDir: bundleTargetDir,
       repoRoot,
     });
@@ -518,6 +516,7 @@ export async function createReleaseArchive(
       checksumPath,
       profile,
       expectedVersion: version,
+      minified: minify,
     });
 
     return {

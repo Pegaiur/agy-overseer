@@ -246,7 +246,7 @@ export function applyLaunchTimeSessionPlan(params: {
   const { req, finalCwd, instanceId, store, worktreesDir } = params;
   const runDetail = store.queryRunDetail(req.runId, 'internal_gather');
   if (!runDetail) return { effectiveReq: req, sessionPlan: null };
-  const caseDetail = store.queryCaseDetail(req.caseId, { viewer: 'internal_gather', limit: 500 });
+  const caseDetail = store.queryCaseDetailAllPosts(req.caseId, { viewer: 'internal_gather' });
   if (!caseDetail) return { effectiveReq: req, sessionPlan: null };
 
   const triggerPost =

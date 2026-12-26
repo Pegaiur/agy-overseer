@@ -6,9 +6,8 @@ import {
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
   type RunAccess, type SendState, type StopEvidence, type TerminalRunStatus,
 } from '@ovsr/protocol';
-import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
-  mergePatchObject, parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike,
+  parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike,
 } from './db-types.ts';
 import {
   consumeReturnHold, parseReturnHolds, refundReturnHold, reserveReturnHold,
@@ -19,11 +18,15 @@ import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSe
 import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import {
   hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError,
-  recordDeferredPeerFailure, resolveRunStageFromInput,
+  resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
-import { formatTerminalRunActivityText, mergeResultWithForcedUnknownDiagnostics } from './writes-settle.ts';
-import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
-import { stripDeliveredBindingKeys } from './writes-start-run.ts';
+import {
+  applySettledRunRowInTx,
+  assertTargetMembersNotBusy,
+  insertRunRow,
+  recordDeferredPeerFailure,
+  resolveEffectiveRunSettlement,
+} from './writes-primitives.ts';
 
 export interface AdvanceBroadcastSpec {
   readonly kind: 'gather' | 'ask_gather';
@@ -216,23 +219,22 @@ export function settleRunAndAdvanceWithSavepointTx(
       | undefined;
     if (!caseRow) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${run.case_id}`);
 
-    const reqCancelBefore = input.status === 'cancelled' && input.reason === 'cancelled_before_send';
-    const isCancelledBeforeSend = reqCancelBefore && run.send_state === 'none';
-    const isUnstartedBound =
-      run.send_state === 'bound' && run.started_at === null && run.turn_id === null;
-    const isPreStartBlocked =
-      input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
-    const hasUnsettled = input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
-
-    const preReason: string | null =
-      reqCancelBefore && !isCancelledBeforeSend ? 'cancelled_after_send' : (input.reason ?? null);
-    let effectiveStatus: TerminalRunStatus = input.status;
-    let effectiveReason: string | null = preReason;
-    if (hasUnsettled) {
-      effectiveStatus = 'unknown';
-      effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
-    }
-    const isUnknown = effectiveStatus === 'unknown';
+    const settlement = resolveEffectiveRunSettlement({
+      runSendState: run.send_state,
+      runStartedAt: run.started_at,
+      runTurnId: run.turn_id,
+      requestedStatus: input.status,
+      requestedReason: input.reason,
+      preStartBlocked: input.preStartBlocked,
+      stopEvidence: input.stopEvidence,
+    });
+    const {
+      effectiveStatus,
+      effectiveReason,
+      isUnknown,
+      isCancelledBeforeSend,
+      isPreStartBlocked,
+    } = settlement;
 
     // 先算 effectiveStatus 再做相同终态幂等校验，确保未停稳强降 unknown 后的同参重放正常幂等而非误报冲突
     if (!isActiveRunStatus(run.status)) {
@@ -253,43 +255,15 @@ export function settleRunAndAdvanceWithSavepointTx(
       );
     }
 
-    const effBinding =
-      run.send_state === 'none' || isPreStartBlocked
-        ? stripDeliveredBindingKeys(input.bindingPatch)
-        : input.bindingPatch;
-    const mergedBinding = cleanPendingThreadOnRealBind(
-      mergePatchObject(parseJsonObject(run.binding_json), effBinding),
-      effBinding,
-    );
-    const synced = syncRunBindingColumns(db, run, mergedBinding, {
-      enforceConflictCheck: isUnknown,
-      skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
-    });
     const resultPatch = { ...(input.result ?? {}), ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}) };
-    const mergedResult = hasUnsettled && input.status !== 'unknown'
-      ? mergeResultWithForcedUnknownDiagnostics(parseJsonObject(run.result_json), resultPatch, { status: input.status, reason: preReason })
-      : mergePatchObject(parseJsonObject(run.result_json), resultPatch);
-
-    db.prepare(
-      `UPDATE runs SET status = ?, reason = ?, activity_text = ?, execution_json = ?, binding_json = ?,
-       session_key = ?, turn_id = ?, result_json = ?, updated_at = ?, ended_at = ?, released_at = ? WHERE id = ?`,
-    ).run(
-      effectiveStatus, effectiveReason, formatTerminalRunActivityText(effectiveStatus, run.adapter),
-      synced.executionJson, JSON.stringify(mergedBinding), synced.sessionKey, synced.turnId,
-      JSON.stringify(mergedResult), now, now, isUnknown ? null : now, run.id,
-    );
-
-    if (!isUnknown && run.workspace_id) {
-      db.prepare(`UPDATE workspaces SET writer_run_id = NULL, updated_at = ? WHERE id = ? AND writer_run_id = ?`)
-        .run(now, run.workspace_id, run.id);
-      // 在途写者于 Case 关闭后确认停稳：同步清除空闲 owner_case_id，避免已闭案永久霸占工作区写锁（unknown 占位照常保留）
-      if (caseRow.state === 'closed') {
-        db.prepare(
-          `UPDATE workspaces SET owner_case_id = NULL, updated_at = ?
-           WHERE id = ? AND owner_case_id = ? AND writer_run_id IS NULL`,
-        ).run(now, run.workspace_id, caseRow.id);
-      }
-    }
+    applySettledRunRowInTx(db, {
+      run,
+      settlement,
+      bindingPatch: input.bindingPatch,
+      resultPatch,
+      caseState: caseRow.state,
+      now,
+    });
 
     let holds = parseReturnHolds(caseRow.return_holds_json);
     let remainingRuns = caseRow.remaining_runs;
@@ -646,6 +620,13 @@ export function settleRunAndAdvanceWithSavepointTx(
         memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
       }));
       checkSessionAndMemoryConflicts(db, normalizedAdvBatch, { currentCaseId: caseRow.id });
+      assertTargetMembersNotBusy(
+        db,
+        caseRow.id,
+        resPlan.runs.map((spec) => spec.memberId),
+        visBefore,
+        { excludeRunId: run.id, onlyInlineChildren: true },
+      );
 
       const caseConfigObj = parseJsonObject(caseRow.config_json);
       const memberSnapshotsObj =
@@ -693,20 +674,24 @@ export function settleRunAndAdvanceWithSavepointTx(
         };
         const effectiveSnapshot = spec.executionSnapshot ?? memberSnapshotsObj?.[spec.memberId];
         const execJson = effectiveSnapshot ? JSON.stringify(effectiveSnapshot) : '{}';
-        db.prepare(
-          `INSERT INTO runs (
-             id, case_id, segment, trigger_post_id, member_id, workspace_id,
-             adapter, purpose, access, instance_id,
-             input_json, execution_json, binding_json,
-             session_key, memory_key, turn_id,
-             status, reason, send_state, activity_text, result_json,
-             created_at, started_at, updated_at, ended_at, released_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
-        ).run(
-          newRunId, caseRow.id, caseRow.segment, triggerPostId, spec.memberId, wsId,
-          spec.adapter, spec.purpose, spec.access, input.instanceId,
-          JSON.stringify(runInput), execJson, JSON.stringify(initBinding), sessionKey, memoryKey, now, now,
-        );
+        insertRunRow(db, {
+          id: newRunId,
+          caseId: caseRow.id,
+          segment: caseRow.segment,
+          triggerPostId,
+          memberId: spec.memberId,
+          workspaceId: wsId,
+          adapter: spec.adapter,
+          purpose: spec.purpose,
+          access: spec.access,
+          instanceId: input.instanceId,
+          inputJson: JSON.stringify(runInput),
+          executionJson: execJson,
+          bindingJson: JSON.stringify(initBinding),
+          sessionKey,
+          memoryKey,
+          now,
+        });
         reservedRunIds.push(newRunId);
       }
 

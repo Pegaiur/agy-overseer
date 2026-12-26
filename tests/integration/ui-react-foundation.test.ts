@@ -625,6 +625,46 @@ test('assertBoardHtmlIsolation 负向门禁：拦截自有 .tsx/.ts HTML 注入�
       ),
     /不可静态判定|node:/,
   );
+
+  // minified: true 严守 <= 900 KiB UTF-8 实际字节预算（含多字节中文验证），minified: false 保持 10 MiB 开发上限
+  const budgetBase = makeMinimalBoardFixture({});
+  const baseBytes = Buffer.byteLength(budgetBase.html, 'utf8');
+  const exactPadBytes = MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES - baseBytes;
+  // 使用 3 字节中文字符构造：字符数远小于 900 KiB，但 UTF-8 实际字节数精确踩线与超 1 字节
+  const cjkUnit = '中';
+  const cjkCount = Math.floor(exactPadBytes / 3);
+  const exactRemainder = exactPadBytes - cjkCount * 3;
+  const exactPad = `${cjkUnit.repeat(cjkCount)}${'a'.repeat(exactRemainder)}`;
+  const exactHtml = budgetBase.html.replace('</head>', `${exactPad}</head>`);
+  assert.equal(Buffer.byteLength(exactHtml, 'utf8'), MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES);
+  assert.doesNotThrow(() =>
+    assertBoardHtmlIsolation(exactHtml, budgetBase.jsCode, budgetBase.cssText, budgetBase.metafile, {
+      readSource: budgetBase.readSource,
+      minified: true,
+    }),
+  );
+  const overOneByteHtml = `${exactHtml}a`;
+  assert.equal(Buffer.byteLength(overOneByteHtml, 'utf8'), MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES + 1);
+  assert.throws(
+    () =>
+      assertBoardHtmlIsolation(
+        overOneByteHtml,
+        budgetBase.jsCode,
+        budgetBase.cssText,
+        budgetBase.metafile,
+        { readSource: budgetBase.readSource, minified: true },
+      ),
+    /900 KiB 预算/,
+  );
+  assert.doesNotThrow(() =>
+    assertBoardHtmlIsolation(
+      overOneByteHtml,
+      budgetBase.jsCode,
+      budgetBase.cssText,
+      budgetBase.metafile,
+      { readSource: budgetBase.readSource, minified: false },
+    ),
+  );
 });
 
 test('压缩构建 dist/board.html 严守 <= 900 KiB 体积预算且不含开发版运行时', async () => {

@@ -1,20 +1,17 @@
-// packages/drivers/src/codex-gpt-connection.ts — Codex App-Server stdio 连接封装、握手初始化、项目分页与报告落盘
+// packages/drivers/src/codex-gpt-connection.ts — Codex App-Server stdio 连接封装、握手初始化、项目分页与请求分派
 
 import type { ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
 import {
   OVERSEER_VERSION,
+  type DeliveredContextMetadata,
   type DriverRunOutcomePort,
+  type DriverStartContextPort,
   type ProcessTreePort,
   type StopEvidence,
 } from '@ovsr/protocol';
 import {
   buildWorkerEnv,
   createProcessTreeController,
-  foldPathKey,
-  isWithinRootWin,
-  realpathSafe,
   type ProcessLike,
 } from '@ovsr/platform';
 import {
@@ -24,7 +21,6 @@ import {
 } from './acp-transport.ts';
 import { spawnAgyProcess } from './agy-acp.ts';
 import {
-  CODEX_PREVIEW_MAX_CHARS,
   asRecord,
   checkThreadContinuity,
   extractThreadIdFromPayload,
@@ -34,6 +30,43 @@ import {
   type CodexAgentItemRecord,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
+
+export {
+  buildCodexCompletedOutcome,
+  buildCodexPreStartDeadlineOutcome,
+  extractMatchedCodexTurnReadback,
+  finalizeCodexSessionOutcome,
+  isConfirmedCodexTerminalStatus,
+  isSafeSingleRunSegment,
+  normalizeCodexTerminalStatus,
+  resolveCodexCaughtSessionOutcome,
+  resolveCodexNonCompletedOutcome,
+  settleCodexTurnAfterLoop,
+} from './codex-gpt-outcome.ts';
+
+export interface CodexSessionTimings {
+  readonly rpcTimeoutMs?: number;
+  readonly silenceWindowMs?: number;
+  readonly maxSilenceExtensions?: number;
+  readonly hardTimeoutMs?: number;
+  readonly stopBudgetMs?: number;
+  /** 单 Run 当前轮次连续交互拒收熔断上限（默认 8 次，支持测试注入覆盖）。 */
+  readonly maxConsecutiveInteractionDenials?: number;
+  readonly now?: () => number;
+}
+
+export interface CodexSessionOptions extends CodexSessionTimings {
+  readonly context: DriverStartContextPort;
+  readonly cwd: string;
+  readonly promptText: string;
+  readonly ephemeral: boolean;
+  readonly pendingDeliveryMeta: DeliveredContextMetadata;
+  readonly executable: string;
+  readonly baseEnv: Readonly<Record<string, unknown>>;
+  readonly platform: NodeJS.Platform;
+  readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
+  readonly spawnFn?: CodexSpawnFn;
+}
 
 export interface CodexSpawnSpec {
   readonly command: string;
@@ -289,15 +322,17 @@ function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string
 
 export async function listAllDesktopProjects(
   transport: AcpTransport,
-  rpcTimeoutMs: number,
+  rpcTimeoutMs: number | (() => number),
 ): Promise<DesktopProjectCandidate[]> {
   const projects: DesktopProjectCandidate[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < 20; page += 1) {
+    const pageTimeoutMs = typeof rpcTimeoutMs === 'function' ? rpcTimeoutMs() : rpcTimeoutMs;
+    if (pageTimeoutMs <= 0) break;
     const res = await transport.request<unknown>(
       'project/list',
       cursor ? { cursor } : {},
-      { timeoutMs: rpcTimeoutMs },
+      { timeoutMs: pageTimeoutMs },
     );
     const rec = asRecord(res);
     if (!rec) break;
@@ -329,86 +364,6 @@ export async function listAllDesktopProjects(
     cursor = nextCursor;
   }
   return projects;
-}
-
-function isSafeSingleRunSegment(runId: string): boolean {
-  return (
-    typeof runId === 'string' &&
-    runId.length > 0 &&
-    runId !== '.' &&
-    runId !== '..' &&
-    !/[\\/\x00-\x1f\x7f]/.test(runId)
-  );
-}
-
-export function buildCodexCompletedOutcome(params: {
-  readonly runId: string;
-  readonly runsDir?: string;
-  readonly reportText: string;
-  readonly effectiveEphemeral: boolean;
-  readonly threadId: string | null;
-  readonly bindingPatch: Record<string, unknown>;
-}): DriverRunOutcomePort {
-  const trimmed = params.reportText.trim();
-  const preview = trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS);
-  const bytes = Buffer.byteLength(trimmed, 'utf8');
-  const evidence: Record<string, unknown>[] = [];
-  if (!params.effectiveEphemeral && params.threadId) {
-    evidence.push({ kind: 'codex_thread', uri: `codex://threads/${params.threadId}` });
-  }
-
-  let reportPath: string | undefined;
-  if (nonEmptyString(params.runsDir)) {
-    try {
-      if (!isSafeSingleRunSegment(params.runId)) {
-        throw new Error(`非法 runId，拒绝写入越界报告产物：${JSON.stringify(params.runId)}`);
-      }
-      const realRunsRoot = realpathSafe(params.runsDir!);
-      const expectedRunDir = path.join(realRunsRoot, params.runId);
-      if (
-        !isWithinRootWin(expectedRunDir, realRunsRoot) ||
-        foldPathKey(expectedRunDir) === foldPathKey(realRunsRoot)
-      ) {
-        throw new Error('报告目录超出 runsDir 边界，已拒绝写入。');
-      }
-      if (fs.existsSync(expectedRunDir) && fs.lstatSync(expectedRunDir).isSymbolicLink()) {
-        throw new Error('报告 runDir 不得为符号链接或 Junction。');
-      }
-      fs.mkdirSync(expectedRunDir, { recursive: true });
-      const realRunDir = realpathSafe(expectedRunDir);
-      if (foldPathKey(realRunDir) !== foldPathKey(expectedRunDir)) {
-        throw new Error('报告目录真实路径偏离预期 runsDir 边界，已拒绝写入。');
-      }
-      reportPath = path.join(realRunDir, 'report.md');
-      if (fs.existsSync(reportPath) && fs.lstatSync(reportPath).isSymbolicLink()) {
-        throw new Error('report.md 不得为符号链接。');
-      }
-      fs.writeFileSync(reportPath, trimmed, 'utf8');
-    } catch (err) {
-      return {
-        status: 'unknown',
-        reason: 'report_write_failed',
-        message: `写入 Codex 报告失败：${err instanceof Error ? err.message : String(err)}`,
-        bindingPatch: params.bindingPatch,
-        result: { bytes, preview, evidence },
-      };
-    }
-  }
-
-  return {
-    status: 'completed',
-    reason: 'completed',
-    reportText: trimmed,
-    summary: preview || undefined,
-    endTurnReceived: true,
-    bindingPatch: params.bindingPatch,
-    result: {
-      bytes,
-      preview,
-      ...(reportPath ? { reportPath } : {}),
-      evidence,
-    },
-  };
 }
 
 /** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
@@ -483,7 +438,8 @@ export function parseCodexTurnCompletedNotification(params: Readonly<Record<stri
     });
   }
   const outputText = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
-  const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'completed';
+  // turn/completed 通知缺失远端状态不得默认推断 completed，保留 unknown 由终态边界保守占位
+  const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'unknown';
   const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);
   const errorMessage = errRec && typeof errRec['message'] === 'string' ? errRec['message'] : null;
   return { items, outputText, status, errorMessage };
@@ -540,4 +496,58 @@ export async function raceCodexProbeWithWake<T>(
   } finally {
     wakeWaiters.delete(onWake);
   }
+}
+
+/** 构造 thread/start RPC 入参。 */
+export function buildCodexThreadStartParams(params: {
+  readonly cwd: string;
+  readonly ephemeral: boolean;
+  readonly desktopProjectId: string | null;
+  readonly requestedModel: string | null;
+  readonly requestedEffort: string | null;
+}): Record<string, unknown> {
+  return {
+    cwd: params.cwd,
+    ephemeral: params.ephemeral,
+    threadSource: 'user',
+    ...(params.desktopProjectId ? { projectId: params.desktopProjectId } : {}),
+    ...(params.requestedModel ? { model: params.requestedModel, allowProviderModelFallback: false } : {}),
+    ...(params.requestedEffort ? { config: { model_reasoning_effort: params.requestedEffort } } : {}),
+  };
+}
+
+/** 统一响应 Codex App-Server 服务端请求（跨线程校验、无头交互拒收计数与未知方法报错）。 */
+export async function dispatchCodexServerRequest(params: {
+  readonly transport: AcpTransport;
+  readonly req: JsonRpcRequestMessage;
+  readonly threadId: string | null;
+  readonly sentTurnStart: boolean;
+  readonly bufferingBeforeTurnId: boolean;
+  readonly extractScope: (raw: unknown) => { readonly threadId: string | null; readonly turnId: string | null };
+  readonly isInteractive: (method: string) => boolean;
+  readonly onWarning: (warning: string) => void;
+  readonly onBufferInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
+  readonly onRecordInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
+}): Promise<void> {
+  const { transport, req, threadId, sentTurnStart, bufferingBeforeTurnId } = params;
+  const scope = params.extractScope(req.params);
+  if (scope.threadId !== null && threadId !== null && scope.threadId !== threadId) {
+    await transport.sendError(req.id, -32602, 'Invalid params: threadId mismatch').catch(() => {});
+    return;
+  }
+  if (params.isInteractive(req.method)) {
+    params.onWarning(`interaction_unavailable:${req.method}`);
+    if (sentTurnStart && threadId !== null) {
+      if (bufferingBeforeTurnId) {
+        if (scope.threadId === threadId) params.onBufferInteractionDenial(scope);
+      } else {
+        params.onRecordInteractionDenial(scope);
+      }
+    }
+    await transport
+      .sendError(req.id, -32000, 'interaction_unavailable', { reason: 'interaction_unavailable' })
+      .catch(() => {});
+    return;
+  }
+  await transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
 }

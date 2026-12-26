@@ -14,15 +14,30 @@ import {
   type TerminalRunStatus,
   type TurnStage,
 } from '@ovsr/protocol';
+import { DEFAULT_ACP_DEADLINE_MS } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 import { computeHermesReservationMemoryKey } from './session-wiring.ts';
+import {
+  INLINE_PEER_DEFAULT_WAIT_MS,
+  INLINE_PEER_MAX_QUESTION_CHARS,
+  INLINE_PEER_MAX_REFS,
+  INLINE_PEER_MAX_REF_CHARS,
+  INLINE_PEER_MAX_REPLY_BYTES,
+  INLINE_PEER_MAX_TO_CHARS,
+  awaitInlinePeerProbeWithInterrupts,
+  parseInlinePeerAskInput,
+  timingSafeTokenMatch,
+  truncateUtf8Bytes,
+} from './peer-inline-helpers.ts';
 
-export const INLINE_PEER_DEFAULT_WAIT_MS = 90_000;
-export const INLINE_PEER_MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
-export const INLINE_PEER_MAX_QUESTION_CHARS = 4_000;
-export const INLINE_PEER_MAX_TO_CHARS = 64;
-export const INLINE_PEER_MAX_REFS = 16;
-export const INLINE_PEER_MAX_REF_CHARS = 512;
+export {
+  INLINE_PEER_DEFAULT_WAIT_MS,
+  INLINE_PEER_MAX_QUESTION_CHARS,
+  INLINE_PEER_MAX_REFS,
+  INLINE_PEER_MAX_REF_CHARS,
+  INLINE_PEER_MAX_REPLY_BYTES,
+  INLINE_PEER_MAX_TO_CHARS,
+};
 
 export interface PeerServerEndpoint {
   readonly port: number;
@@ -87,6 +102,7 @@ interface InlinePeerGrant {
   inlineSeq: number;
   revoked: boolean;
   readonly activeChildRunIds: Set<string>;
+  readonly pendingProbeAborters: Set<(err: ContractError) => void>;
 }
 
 interface ChildWaiter {
@@ -94,36 +110,12 @@ interface ChildWaiter {
   readonly askPostId: number;
   readonly childRunId: string;
   readonly toMemberId: string;
+  readonly askDeadlineAt: number;
   readonly resolve: (data: InlinePeerAskSuccessData) => void;
   readonly reject: (err: ContractError) => void;
-  readonly timer: NodeJS.Timeout;
+  readonly timer: NodeJS.Timeout | null;
+  readonly cleanupSignal?: () => void;
   settled: boolean;
-}
-
-function truncateUtf8Bytes(text: string, maxBytes: number): {
-  readonly text: string;
-  readonly truncated: boolean;
-  readonly totalBytes: number;
-} {
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.byteLength <= maxBytes) {
-    return { text, truncated: false, totalBytes: buf.byteLength };
-  }
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return {
-    text: buf.subarray(0, end).toString('utf8'),
-    truncated: true,
-    totalBytes: buf.byteLength,
-  };
-}
-
-function timingSafeTokenMatch(expectedBuf: Buffer, candidate: string): boolean {
-  const candBuf = Buffer.from(candidate, 'utf8');
-  if (candBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(expectedBuf, candBuf);
 }
 
 export interface PeerInlineHubOptions {
@@ -141,6 +133,7 @@ export interface PeerInlineHubOptions {
   }) => boolean | void | Promise<boolean | void>;
   readonly cancelChildRun: (childRunId: string, cause: string) => void;
   readonly defaultWaitMs?: number;
+  readonly now?: () => number;
 }
 
 export class PeerInlineHub {
@@ -150,11 +143,14 @@ export class PeerInlineHub {
   readonly #launchChildRun: PeerInlineHubOptions['launchChildRun'];
   readonly #cancelChildRun: PeerInlineHubOptions['cancelChildRun'];
   readonly #defaultWaitMs: number;
+  readonly #now: () => number;
 
   #endpoint: PeerServerEndpoint | null = null;
+  #disposed = false;
   readonly #grants = new Map<string, InlinePeerGrant>();
   readonly #childWaiters = new Map<string, ChildWaiter>();
   readonly #childToParent = new Map<string, string>();
+  readonly #pendingProbeAborters = new Set<(err: ContractError) => void>();
 
   constructor(options: PeerInlineHubOptions) {
     this.#instanceId = options.instanceId;
@@ -163,6 +159,7 @@ export class PeerInlineHub {
     this.#launchChildRun = options.launchChildRun;
     this.#cancelChildRun = options.cancelChildRun;
     this.#defaultWaitMs = options.defaultWaitMs ?? INLINE_PEER_DEFAULT_WAIT_MS;
+    this.#now = options.now ?? (() => Date.now());
   }
 
   setEndpoint(endpoint: PeerServerEndpoint): void {
@@ -175,6 +172,12 @@ export class PeerInlineHub {
 
   getActiveGrantCount(): number {
     return this.#grants.size;
+  }
+
+  /** 读取在途父运行的绝对执行截止时间（供轮内子 Run 封顶对齐）。 */
+  getParentDeadlineAt(parentRunId: string): number | undefined {
+    const grant = this.#grants.get(parentRunId);
+    return grant && !grant.revoked ? grant.deadlineAt : undefined;
   }
 
   /**
@@ -240,10 +243,11 @@ export class PeerInlineHub {
       allowedTargets,
       memberById: new Map(plan.members.map((m) => [m.id, m])),
       tokenBuf: Buffer.from(token, 'utf8'),
-      deadlineAt: params.deadlineAt ?? Date.now() + 1_800_000,
+      deadlineAt: params.deadlineAt ?? this.#now() + DEFAULT_ACP_DEADLINE_MS,
       inlineSeq: 0,
       revoked: false,
       activeChildRunIds: new Set(),
+      pendingProbeAborters: new Set(),
     };
     this.#grants.set(parentRunId, grant);
 
@@ -292,52 +296,23 @@ export class PeerInlineHub {
    */
   async handlePeerAsk(
     raw: Record<string, unknown>,
-    opts: { readonly isDraining: () => boolean },
+    opts: { readonly isDraining: () => boolean; readonly signal?: AbortSignal },
   ): Promise<InlinePeerAskSuccessData> {
-    if (opts.isDraining()) {
+    if (this.#disposed || opts.isDraining()) {
       throw new ContractError(ERROR_CODES.SIDECAR_OFFLINE, 'Sidecar 正在排空关闭，拒绝轮内问询。', {
         reason: 'draining',
       });
     }
-
-    const parentRunId = typeof raw['parentRunId'] === 'string' ? raw['parentRunId'].trim() : '';
-    const token = typeof raw['token'] === 'string' ? raw['token'] : '';
-    const to = typeof raw['to'] === 'string' ? raw['to'].trim() : '';
-    const question = typeof raw['question'] === 'string' ? raw['question'] : '';
-
-    if (!parentRunId || !token) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, '缺少 parentRunId 或临时 token。', {
-        reason: 'missing_peer_credentials',
-      });
-    }
-    if (!to || to.length > INLINE_PEER_MAX_TO_CHARS) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_peer.to 必须为 1–64 字符。', {
-        reason: 'invalid_peer_target',
-      });
-    }
-    if (question.trim().length < 1 || question.length > INLINE_PEER_MAX_QUESTION_CHARS) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_peer.question 必须为 1–4000 字符。', {
-        reason: 'invalid_peer_question',
+    if (opts.signal?.aborted) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端已断开连接。', {
+        reason: 'peer_client_disconnected',
       });
     }
 
-    let refs: string[] | undefined;
-    if (raw['refs'] !== undefined) {
-      if (!Array.isArray(raw['refs']) || raw['refs'].length > INLINE_PEER_MAX_REFS) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_peer.refs 最多 16 项。', {
-          reason: 'invalid_peer_refs',
-        });
-      }
-      refs = [];
-      for (const item of raw['refs']) {
-        if (typeof item !== 'string' || item.length === 0 || item.length > INLINE_PEER_MAX_REF_CHARS) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_peer.refs 每项须为 1–512 字符。', {
-            reason: 'invalid_peer_refs',
-          });
-        }
-        refs.push(item);
-      }
-    }
+    const { parentRunId, token, to, question, refs, requestedTimeoutMs } = parseInlinePeerAskInput(
+      raw,
+      this.#defaultWaitMs,
+    );
 
     const grant = this.#grants.get(parentRunId);
     if (!grant || grant.revoked) {
@@ -370,18 +345,75 @@ export class PeerInlineHub {
       });
     }
 
-    const reqTimeoutRaw = raw['timeoutMs'];
-    const requestedTimeoutMs =
-      typeof reqTimeoutRaw === 'number' && Number.isFinite(reqTimeoutRaw) && reqTimeoutRaw > 0
-        ? Math.min(reqTimeoutRaw, this.#defaultWaitMs)
-        : this.#defaultWaitMs;
-    const parentRemainingMs = Math.max(0, grant.deadlineAt - Date.now());
-    if (parentRemainingMs <= 0) {
+    const requestStartedAt = this.#now();
+    const askDeadlineAt = Math.min(requestStartedAt + requestedTimeoutMs, grant.deadlineAt);
+    const preProbeRemainingMs = askDeadlineAt - this.#now();
+    if (preProbeRemainingMs <= 0) {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行已超过执行期限。', {
         reason: 'PEER_TIMEOUT',
       });
     }
-    const effectiveWaitMs = Math.max(50, Math.min(requestedTimeoutMs, parentRemainingMs));
+
+    // 预留前仅核验目标驱动已注册与可中断有界 probe（不强加多余能力要求），零扣预算/零写库
+    if (!this.#drivers.hasAdapter(targetMember.adapter)) {
+      throw new ContractError(
+        ERROR_CODES.DRIVER_UNAVAILABLE,
+        `目标成员 ${targetMember.id} 绑定的驱动 ${targetMember.adapter} 未注册。`,
+        { reason: 'driver_unregistered', details: { adapter: targetMember.adapter, to: targetMember.id } },
+      );
+    }
+    if (typeof this.#drivers.probe === 'function') {
+      const probeTimeoutMs = Math.max(1, Math.min(15_000, Math.floor(preProbeRemainingMs)));
+      const probeRes = await awaitInlinePeerProbeWithInterrupts({
+        probePromise: this.#drivers.probe(targetMember.adapter, { timeoutMs: probeTimeoutMs }),
+        askDeadlineAt,
+        now: this.#now,
+        isDisposed: () => this.#disposed,
+        isGrantRevoked: () => grant.revoked,
+        signal: opts.signal,
+        globalAborters: this.#pendingProbeAborters,
+        grantAborters: grant.pendingProbeAborters,
+      });
+      if (!probeRes.available) {
+        throw new ContractError(
+          ERROR_CODES.DRIVER_UNAVAILABLE,
+          `目标成员 ${targetMember.id} 的驱动 ${targetMember.adapter} 当前不可用：${probeRes.reason ?? 'driver_unavailable'}`,
+          {
+            reason: probeRes.reason ?? 'driver_unavailable',
+            details: { adapter: targetMember.adapter, to: targetMember.id },
+          },
+        );
+      }
+    }
+
+    // 预检返回后二次复核停机、断连、父运行状态与绝对截止余量
+    if (this.#disposed || opts.isDraining()) {
+      throw new ContractError(ERROR_CODES.SIDECAR_OFFLINE, 'Sidecar 正在排空关闭，拒绝轮内问询。', {
+        reason: 'draining',
+      });
+    }
+    if (opts.signal?.aborted) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端已断开连接。', {
+        reason: 'peer_client_disconnected',
+      });
+    }
+    if (grant.revoked) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行凭据已撤销。', {
+        reason: 'PARENT_STOPPED',
+      });
+    }
+    const postProbeParent = this.#store.queryRunStatus(parentRunId, 'internal_gather');
+    if (!postProbeParent || postProbeParent.status === 'stopping' || !isActiveRunStatus(postProbeParent.status)) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行已停止或已终态。', {
+        reason: 'PARENT_STOPPED',
+      });
+    }
+    const postProbeRemainingMs = askDeadlineAt - this.#now();
+    if (postProbeRemainingMs <= 0) {
+      throw new ContractError(ERROR_CODES.INTERNAL_ERROR, '轮内问询等待期限已耗尽。', {
+        reason: 'PEER_TIMEOUT',
+      });
+    }
 
     grant.inlineSeq += 1;
     const inlineSeq = grant.inlineSeq;
@@ -426,11 +458,19 @@ export class PeerInlineHub {
     const caseDetail = this.#store.queryCaseDetail(grant.caseId, { viewer: 'external', limit: 1 });
     const brief = caseDetail?.brief ?? question;
 
+    // 预留与查询完成后依据绝对 askDeadlineAt 重算真实剩余等待时长，扣除同步事务耗时
+    const remainingAfterReserveMs = askDeadlineAt - this.#now();
+    const effectiveWaitMs = Math.max(0, Math.floor(remainingAfterReserveMs));
+
     return await new Promise<InlinePeerAskSuccessData>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const w = this.#childWaiters.get(reserved.childRunId);
-        if (!w || w.settled) return;
-        w.settled = true;
+      let handedOff = false;
+      let launchFailedHandled = false;
+
+      const rejectTimeout = () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.cleanupSignal?.();
         this.#childWaiters.delete(reserved.childRunId);
         reject(
           new ContractError(
@@ -439,28 +479,57 @@ export class PeerInlineHub {
             { reason: 'PEER_TIMEOUT', details: { askPostId: reserved.askPostId, childRunId: reserved.childRunId } },
           ),
         );
-      }, effectiveWaitMs);
-      timer.unref?.();
+      };
+
+      const onSignalAbort = () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.cleanupSignal?.();
+        this.#childWaiters.delete(reserved.childRunId);
+        this.#cancelChildRun(reserved.childRunId, 'peer_client_disconnected');
+        reject(
+          new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端异常断连，已取消子运行。', {
+            reason: 'peer_client_disconnected',
+            details: { askPostId: reserved.askPostId, childRunId: reserved.childRunId },
+          }),
+        );
+      };
+
+      const timer =
+        effectiveWaitMs > 0
+          ? setTimeout(rejectTimeout, effectiveWaitMs)
+          : null;
+      timer?.unref?.();
+
+      const cleanupSignal = opts.signal
+        ? () => opts.signal!.removeEventListener('abort', onSignalAbort)
+        : undefined;
+      opts.signal?.addEventListener('abort', onSignalAbort, { once: true });
 
       const waiter: ChildWaiter = {
         parentRunId,
         askPostId: reserved.askPostId,
         childRunId: reserved.childRunId,
         toMemberId: targetMember.id,
+        askDeadlineAt,
         resolve,
         reject,
         timer,
+        cleanupSignal,
         settled: false,
       };
       this.#childWaiters.set(reserved.childRunId, waiter);
 
-      // 脱离父队列异步拉起只读子 Run；同步/异步拉起失败时立即结算 starting 子 Run、退还预算并清理 waiter/索引
+      // 区分等待者完成与执行权交接：若启动未成功交接给驱动，即便 waiter 已先超时/撤销也须诚实结算 starting 子 Run 并退还预算
       const failChildLaunch = (launchErr: unknown) => {
-        const w = this.#childWaiters.get(reserved.childRunId);
-        if (w && w.settled) return;
-        if (w) {
-          w.settled = true;
-          clearTimeout(w.timer);
+        if (launchFailedHandled || handedOff) return;
+        launchFailedHandled = true;
+        const waiterAlreadySettled = waiter.settled;
+        if (!waiter.settled) {
+          waiter.settled = true;
+          if (waiter.timer) clearTimeout(waiter.timer);
+          waiter.cleanupSignal?.();
           this.#childWaiters.delete(reserved.childRunId);
         }
         grant.activeChildRunIds.delete(reserved.childRunId);
@@ -482,16 +551,18 @@ export class PeerInlineHub {
         } catch {
           settledOk = false;
         }
-        reject(
-          new ContractError(
-            ERROR_CODES.INTERNAL_ERROR,
-            `轮内同伴子运行 ${reserved.childRunId} 启动失败：${launchErr instanceof Error ? launchErr.message : String(launchErr)}`,
-            {
-              reason: settledOk ? 'LAUNCH_FAILED' : 'LAUNCH_FAILED_UNSETTLED',
-              details: { childRunId: reserved.childRunId, askPostId: reserved.askPostId },
-            },
-          ),
-        );
+        if (!waiterAlreadySettled) {
+          reject(
+            new ContractError(
+              ERROR_CODES.INTERNAL_ERROR,
+              `轮内同伴子运行 ${reserved.childRunId} 启动失败：${launchErr instanceof Error ? launchErr.message : String(launchErr)}`,
+              {
+                reason: settledOk ? 'LAUNCH_FAILED' : 'LAUNCH_FAILED_UNSETTLED',
+                details: { childRunId: reserved.childRunId, askPostId: reserved.askPostId },
+              },
+            ),
+          );
+        }
       };
 
       try {
@@ -510,9 +581,16 @@ export class PeerInlineHub {
           void Promise.resolve(launched).then(
             (ok) => {
               if (ok === false) failChildLaunch(new Error('无法构造或拉起轮内子运行。'));
+              else {
+                handedOff = true;
+                if (effectiveWaitMs <= 0) rejectTimeout();
+              }
             },
             (err) => failChildLaunch(err),
           );
+        } else {
+          handedOff = true;
+          if (effectiveWaitMs <= 0) rejectTimeout();
         }
       } catch (launchErr) {
         failChildLaunch(launchErr);
@@ -530,8 +608,21 @@ export class PeerInlineHub {
     const waiter = this.#childWaiters.get(notice.childRunId);
     if (!waiter || waiter.settled) return;
     waiter.settled = true;
-    clearTimeout(waiter.timer);
+    if (waiter.timer) clearTimeout(waiter.timer);
+    waiter.cleanupSignal?.();
     this.#childWaiters.delete(notice.childRunId);
+
+    // 复核绝对截止时间：已过 askDeadlineAt 的迟到答卷仅归档，不得再以成功返回给父 Run
+    if (this.#now() > waiter.askDeadlineAt) {
+      waiter.reject(
+        new ContractError(
+          ERROR_CODES.INTERNAL_ERROR,
+          '轮内同伴问询答卷抵达时已超过执行期限，迟到答卷将仅归档。',
+          { reason: 'PEER_TIMEOUT', details: { askPostId: waiter.askPostId, childRunId: notice.childRunId } },
+        ),
+      );
+      return;
+    }
 
     if (notice.status === 'completed') {
       const clipped = truncateUtf8Bytes(notice.fullReportText, INLINE_PEER_MAX_REPLY_BYTES);
@@ -578,6 +669,20 @@ export class PeerInlineHub {
     );
   }
 
+  /** 立即中断指定父凭据下全部挂起的驱动预检并释放引用。 */
+  #abortGrantProbes(grant: InlinePeerGrant, parentRunId: string): void {
+    if (grant.pendingProbeAborters.size === 0) return;
+    const err = new ContractError(
+      ERROR_CODES.STALE_CONTROL,
+      `父运行 ${parentRunId} 已结束或停止，轮内问询已终止。`,
+      { reason: 'PARENT_STOPPED', details: { parentRunId } },
+    );
+    for (const abortProbe of [...grant.pendingProbeAborters]) {
+      abortProbe(err);
+    }
+    grant.pendingProbeAborters.clear();
+  }
+
   /**
    * 父 Run 触发停止时同步撤销凭据、立即唤醒所有等待者返回 PARENT_STOPPED，并级联中断在途子 Run。
    */
@@ -586,13 +691,15 @@ export class PeerInlineHub {
     if (!grant) return [];
     grant.revoked = true;
     this.#grants.delete(parentRunId);
+    this.#abortGrantProbes(grant, parentRunId);
 
     const childRunIds = [...grant.activeChildRunIds];
     for (const childRunId of childRunIds) {
       const waiter = this.#childWaiters.get(childRunId);
       if (waiter && !waiter.settled) {
         waiter.settled = true;
-        clearTimeout(waiter.timer);
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.cleanupSignal?.();
         this.#childWaiters.delete(childRunId);
         waiter.reject(
           new ContractError(
@@ -607,12 +714,61 @@ export class PeerInlineHub {
     return childRunIds;
   }
 
-  /** 父 Run 正常结束后回收凭据与已终态子运行反向映射。 */
+  /**
+   * Sidecar 停机排空：幂等拒绝全部在途预检与等待请求（SIDECAR_OFFLINE/draining）、清空全部映射，
+   * 并枚举 #childWaiters、grants 与 #childToParent（含迟到子 Run）级联请求取消，返回被取消的子 Run ID 列表。
+   */
+  disposeAll(): readonly string[] {
+    if (this.#disposed) return [];
+    this.#disposed = true;
+
+    const drainingErr = new ContractError(
+      ERROR_CODES.SIDECAR_OFFLINE,
+      'Sidecar 正在排空关闭，轮内问询已中止。',
+      { reason: 'draining' },
+    );
+    for (const abortProbe of [...this.#pendingProbeAborters]) {
+      abortProbe(drainingErr);
+    }
+    this.#pendingProbeAborters.clear();
+
+    const childrenToCancel = new Set<string>();
+    for (const grant of this.#grants.values()) {
+      grant.revoked = true;
+      grant.pendingProbeAborters.clear();
+      for (const cid of grant.activeChildRunIds) childrenToCancel.add(cid);
+    }
+    for (const [cid, waiter] of this.#childWaiters.entries()) {
+      childrenToCancel.add(cid);
+      if (!waiter.settled) {
+        waiter.settled = true;
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.cleanupSignal?.();
+        waiter.reject(drainingErr);
+      }
+    }
+    for (const cid of this.#childToParent.keys()) {
+      childrenToCancel.add(cid);
+    }
+
+    this.#grants.clear();
+    this.#childWaiters.clear();
+    this.#childToParent.clear();
+
+    const cancelled = [...childrenToCancel];
+    for (const childRunId of cancelled) {
+      this.#cancelChildRun(childRunId, 'sidecar_shutdown');
+    }
+    return cancelled;
+  }
+
+  /** 父 Run 正常结束后回收凭据、中断挂起预检并清理已终态子运行反向映射（保留在途迟到子 Run 归档）。 */
   cleanupParent(parentRunId: string): void {
     const grant = this.#grants.get(parentRunId);
     if (!grant) return;
     grant.revoked = true;
     this.#grants.delete(parentRunId);
+    this.#abortGrantProbes(grant, parentRunId);
     for (const childRunId of [...grant.activeChildRunIds]) {
       const snap = this.#store.queryRunStatus(childRunId, 'internal_gather');
       if (!snap || !isActiveRunStatus(snap.status)) {

@@ -5,7 +5,6 @@ import test from 'node:test';
 import {
   canonicalIntent,
   type DriverRegistryPort,
-  type StorePort,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import type { BoardCaseDetailProjection, BoardRunDetailProjection } from '@ovsr/protocol/ui';
@@ -618,7 +617,7 @@ test('Wave 2 实库闭环：当前会话标识丢失后降级回全部对话且�
           const data = await handleBoardList({
             input: args,
             actor: currentActorConv ? { conversationId: currentActorConv } : {},
-            store: store as unknown as StorePort,
+            store,
             drivers,
             workersLoader,
           });

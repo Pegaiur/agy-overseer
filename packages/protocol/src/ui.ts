@@ -11,7 +11,8 @@ import { OVERSEER_VERSION } from './version.ts';
 
 export { PLUGIN_IDENTITY, OVERSEER_VERSION, isPluginProfile, resolvePluginIdentity };
 export type { PluginIdentity, PluginProfile };
-export type { ReviewBasis, WorktreeScopeGap } from './drivers.ts';
+export { CANONICAL_DRIVER_IDS } from './drivers.ts';
+export type { CanonicalDriverId, ReviewBasis, WorktreeScopeGap } from './drivers.ts';
 
 export {
   reconstructSalonRoundVotes,
@@ -162,6 +163,39 @@ export const SUGGESTED_ACTION_LABELS = Object.freeze({
 
 export type BoardSuggestedAction = keyof typeof SUGGESTED_ACTION_LABELS;
 
+const BOARD_SUGGESTED_ACTION_SET: ReadonlySet<string> = new Set(
+  Object.keys(SUGGESTED_ACTION_LABELS),
+);
+
+/**
+ * 唯一看板建议动作归一化纯函数（由 Store 看板投影与 UI 渲染层共享）：
+ * - 将旧 single 出口的 'retry' 映射为 'resume'；
+ * - 过滤 MCP 专用 'query_detail' 及其他不在 SUGGESTED_ACTION_LABELS 内的动作；
+ * - 若 unresolvedRunIds 非空，确保 'release' 位于队首；
+ * - 保序去重并截断为最多 3 项，返回冻结数组。
+ */
+export function normalizeBoardSuggestedActions(
+  actions: readonly string[] | undefined,
+  unresolvedRunIds?: readonly string[],
+): readonly BoardSuggestedAction[] {
+  const hasUnresolved =
+    Array.isArray(unresolvedRunIds) &&
+    unresolvedRunIds.some((id) => typeof id === 'string' && id.trim().length > 0);
+  const source = Array.isArray(actions) ? actions : [];
+  const combined = hasUnresolved ? ['release', ...source] : source;
+  const out: BoardSuggestedAction[] = [];
+  const seen = new Set<string>();
+  for (const raw of combined) {
+    if (out.length >= 3) break;
+    if (typeof raw !== 'string') continue;
+    const mapped = raw === 'retry' ? 'resume' : raw;
+    if (!BOARD_SUGGESTED_ACTION_SET.has(mapped) || seen.has(mapped)) continue;
+    seen.add(mapped);
+    out.push(mapped as BoardSuggestedAction);
+  }
+  return Object.freeze(out);
+}
+
 export type WorktreeRetentionGroup = 'unknown' | 'active' | 'retained' | 'missing';
 export type WorktreeRetentionState = 'unchecked' | 'available' | 'missing';
 
@@ -187,6 +221,9 @@ export interface BoardCaseExitProjection {
   readonly activeRunCount?: number;
   readonly unresolvedRunIds?: readonly string[];
   readonly suggestedActions?: readonly string[];
+  readonly triggerRunId?: string;
+  readonly triggerRunStatus?: string;
+  readonly triggerRunReason?: string | null;
 }
 
 export interface BoardCompactCaseProjection {

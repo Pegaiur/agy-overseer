@@ -3,11 +3,11 @@
 import {
   isActiveRunStatus,
   type DriverRunHandlePort,
-  type StopEvidence,
-  type StorePort,
 } from '@ovsr/protocol';
+import type { StoreHandle } from '@ovsr/store';
 import { buildFinalStopReceipt, raceWithTimeout } from './engine-helpers.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
+import type { RunRuntimeState } from './run-runtime-state.ts';
 
 export interface StopOrchestrationInput {
   readonly requestId: string;
@@ -19,24 +19,12 @@ export interface StopOrchestrationInput {
 
 export interface StopOrchestrationEnv {
   readonly instanceId: string;
-  readonly store: StorePort;
+  readonly store: StoreHandle;
   readonly peerInline: PeerInlineHub | null;
   readonly stopSettlementWaitMs: number;
-  readonly externalStopRuns: ReadonlySet<string>;
+  readonly runtime: RunRuntimeState;
   readonly activeStopExternalTrackers: Map<Set<string>, ReadonlySet<string>>;
-  readonly frozenRuns: Set<string>;
-  readonly frozenReasons: Map<string, string>;
-  readonly settlingRuns: ReadonlySet<string>;
-  readonly stoppedDuringSettlement: Set<string>;
-  readonly activeHandles: ReadonlyMap<string, DriverRunHandlePort>;
-  readonly runTasks: ReadonlyMap<string, Promise<void>>;
   readonly isAdapterExternal: (adapterId: string) => boolean;
-  readonly dispatchHandleStop: (
-    runId: string,
-    handle: DriverRunHandlePort,
-    cause: string,
-  ) => Promise<StopEvidence | null>;
-  readonly getRecordedStopEvidence: (runId: string) => StopEvidence | undefined;
 }
 
 /** 两事务 stop 编排（含父停同步撤销轮内凭据、唤醒 PARENT_STOPPED 并级联中断在途子 Run）。 */
@@ -51,6 +39,7 @@ export async function executeStopOrchestration(
   const externalBlockedRuns = new Set<string>();
   const targetRunSet = new Set(reserved.targetRunIds);
   env.activeStopExternalTrackers.set(externalBlockedRuns, targetRunSet);
+  const { runtime } = env;
 
   try {
     // 阶段 1（零 await 同步全量冻结）：先撤销全部目标轮内凭据、登记 frozenRuns/stoppedDuringSettlement 并 markStopping，
@@ -64,15 +53,15 @@ export async function executeStopOrchestration(
 
       const snap = env.store.queryRunStatus(targetRunId);
       if (!snap) continue;
-      if (env.externalStopRuns.has(targetRunId) || env.isAdapterExternal(snap.adapter)) {
+      if (runtime.externalStopRuns.has(targetRunId) || env.isAdapterExternal(snap.adapter)) {
         externalBlockedRuns.add(targetRunId);
       }
       if (snap.isUnresolvedUnknown || !isActiveRunStatus(snap.status)) continue;
 
-      env.frozenRuns.add(targetRunId);
-      env.frozenReasons.set(targetRunId, input.reason ?? 'stop_requested');
-      if (env.settlingRuns.has(targetRunId)) {
-        env.stoppedDuringSettlement.add(targetRunId);
+      runtime.frozenRuns.add(targetRunId);
+      runtime.frozenReasons.set(targetRunId, input.reason ?? 'stop_requested');
+      if (runtime.settlingRuns.has(targetRunId)) {
+        runtime.stoppedDuringSettlement.add(targetRunId);
       }
 
       try {
@@ -85,7 +74,7 @@ export async function executeStopOrchestration(
         // 忽略竞态下已终态
       }
 
-      const handle = env.activeHandles.get(targetRunId);
+      const handle = runtime.activeHandles.get(targetRunId);
       if (!handle) continue;
       if (handle.capabilities.stop === 'external') {
         externalBlockedRuns.add(targetRunId);
@@ -97,13 +86,15 @@ export async function executeStopOrchestration(
     // 阶段 2（并发派发停止）：不再逐席串行等待
     if (handlesToStop.length > 0) {
       await Promise.all(
-        handlesToStop.map(({ runId, handle }) => env.dispatchHandleStop(runId, handle, stopCause)),
+        handlesToStop.map(({ runId, handle }) =>
+          runtime.dispatchHandleStop(runId, handle, stopCause),
+        ),
       );
     }
 
     const waitTasks: Array<Promise<void>> = [];
     for (const runId of [...reserved.targetRunIds, ...cascadedChildIds]) {
-      const task = env.runTasks.get(runId);
+      const task = runtime.runTasks.get(runId);
       if (task) waitTasks.push(task);
     }
     if (waitTasks.length > 0) {
@@ -118,7 +109,7 @@ export async function executeStopOrchestration(
       fallbackRevision: reserved.revision,
       externalBlockedRuns,
       isAdapterExternal: env.isAdapterExternal,
-      getRecordedStopEvidence: env.getRecordedStopEvidence,
+      getRecordedStopEvidence: (runId) => runtime.stopEvidenceByRun.get(runId),
     });
 
     return env.store.finalizeStopControl({

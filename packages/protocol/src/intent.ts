@@ -200,8 +200,8 @@ export interface NormalizedSingleDispatch {
   readonly canonicalIntent: string;
 }
 
-const MAX_ENTRY_PATHS = 16;
-const MAX_ENTRY_PATH_LENGTH = 512;
+export const MAX_ENTRY_PATHS = 16;
+export const MAX_ENTRY_PATH_LENGTH = 512;
 const MAX_IMAGE_PATHS = 4;
 const MAX_SCOPE_ITEMS = 32;
 

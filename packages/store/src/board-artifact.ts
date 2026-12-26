@@ -7,7 +7,7 @@ import {
   ERROR_CODES,
   type BoardArtifactSlice,
 } from '@ovsr/protocol';
-import { isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import {
   buildBlindVisibilityContext,
@@ -38,7 +38,17 @@ export function alignUtf8Boundary(buf: Buffer, start: number, rawEnd: number): n
   return end > start ? end : rawEnd;
 }
 
-/** 校验产物路径归属本 Run 授权归档目录且扩展名合法（report 为 .md，diff 为 diff.patch）。 */
+function isValidRunIdSegment(runId: string): boolean {
+  return (
+    typeof runId === 'string' &&
+    runId.length > 0 &&
+    runId !== '.' &&
+    runId !== '..' &&
+    !/[\\/\x00-\x1f\x7f]/.test(runId)
+  );
+}
+
+/** 校验产物路径归属本 Run 授权归档目录（锚定 realpath(runsDir)/runId 并拒绝目录/叶文件符号链接或 Junction）且扩展名合法（report 为 .md，diff 为 diff.patch）。 */
 export function resolveAuthorizedArtifactPath(
   rawPath: unknown,
   kind: 'report' | 'diff',
@@ -56,6 +66,12 @@ export function resolveAuthorizedArtifactPath(
     if (!baseName.endsWith('.md')) return null;
   }
 
+  try {
+    if (fs.lstatSync(trimmed).isSymbolicLink()) return null;
+  } catch {
+    // 文件尚不存在时交由归属校验或后续读取报错
+  }
+
   const resolved = realpathSafe(trimmed);
   const resolvedBase = path.basename(resolved).toLowerCase();
   if (kind === 'diff') {
@@ -63,9 +79,38 @@ export function resolveAuthorizedArtifactPath(
   } else {
     if (!resolvedBase.endsWith('.md')) return null;
   }
+
+  try {
+    if (fs.lstatSync(resolved).isSymbolicLink()) return null;
+  } catch {
+    // 忽略不存在路径
+  }
+
   if (runsDir) {
-    const allowedDir = realpathSafe(path.join(runsDir, runId));
-    if (!isWithinRootWin(resolved, allowedDir)) return null;
+    if (!isValidRunIdSegment(runId)) return null;
+    const realRunsRoot = realpathSafe(runsDir);
+    const expectedRunDir = path.join(realRunsRoot, runId);
+    if (
+      !isWithinRootWin(expectedRunDir, realRunsRoot) ||
+      foldPathKey(expectedRunDir) === foldPathKey(realRunsRoot)
+    ) {
+      return null;
+    }
+    try {
+      const dirStat = fs.lstatSync(expectedRunDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    } catch {
+      // runId 目录不存在时仍以 expectedRunDir 作为严格边界锚点
+    }
+    if (foldPathKey(realpathSafe(expectedRunDir)) !== foldPathKey(expectedRunDir)) {
+      return null;
+    }
+    if (
+      !isWithinRootWin(resolved, expectedRunDir) ||
+      foldPathKey(resolved) === foldPathKey(expectedRunDir)
+    ) {
+      return null;
+    }
   }
   return resolved;
 }

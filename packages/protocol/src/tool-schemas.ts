@@ -1,5 +1,23 @@
 // packages/protocol/src/tool-schemas.ts — 5 个无头核心 MCP 工具的规范 JSON Schema（仅由 tools.ts 消费，严禁 UI 导入）
 
+import { CONVERSATION_ID_PATTERN } from './conversation-id.ts';
+import { CANONICAL_DRIVER_IDS } from './drivers.ts';
+import { QUERY_VIEWS, QUERY_VIEW_LIMIT_BOUNDS } from './query-views.ts';
+
+/** 外部写入口（dispatch / case(start) / submit_wait）共享的 conversationId Schema 片段（与运行时共享单源 pattern）。 */
+export const CONVERSATION_ID_WRITE_SCHEMA = Object.freeze({
+  type: 'string',
+  pattern: CONVERSATION_ID_PATTERN,
+});
+
+const DRIVER_ADAPTER_ENUM = Object.freeze([...CANONICAL_DRIVER_IDS]);
+
+const QUERY_LIMIT_BOUNDS_LIST = Object.values(QUERY_VIEW_LIMIT_BOUNDS).filter(
+  (b): b is NonNullable<typeof b> => b !== undefined,
+);
+const QUERY_LIMIT_OVERALL_MIN = Math.min(...QUERY_LIMIT_BOUNDS_LIST.map((b) => b.min));
+const QUERY_LIMIT_OVERALL_MAX = Math.max(...QUERY_LIMIT_BOUNDS_LIST.map((b) => b.max));
+
 export interface CoreToolInputSchema {
   readonly type: 'object';
   readonly properties?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
@@ -27,7 +45,7 @@ export const CASE_MEMBER_SCHEMA = Object.freeze({
     role: Object.freeze({ type: 'string', enum: ['worker', 'author', 'reviewer', 'peer', 'advisor', 'expert'] }),
     access: Object.freeze({ type: 'string', enum: ['read', 'write'] }),
     purpose: Object.freeze({ type: 'string', minLength: 1 }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'] }),
+    adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM }),
     profile: Object.freeze({ type: 'string', minLength: 1 }),
     workerId: Object.freeze({ type: 'string', minLength: 1 }),
     ephemeral: Object.freeze({ type: 'boolean' }),
@@ -67,7 +85,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     requestId: Object.freeze({ type: 'string', minLength: 1, description: '全局唯一幂等请求号（禁止以 salon. 开头）。' }),
     profile: Object.freeze({ type: 'string', description: 'Worker 预设槽位（worker/heavy-worker/agy-expert/gpt-expert/custom-*）。' }),
     workerId: Object.freeze({ type: 'string', description: 'Worker 预设槽位（与 profile 等价）。' }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'] }),
+    adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM }),
     purpose: Object.freeze({ type: 'string', description: '任务目的（consult/research/review/implement）。' }),
     title: Object.freeze({ type: 'string', description: '短标题。' }),
     projectPath: Object.freeze({ type: 'string', description: '目标工作区绝对路径或 file:// URI（与 projectId 互斥）。' }),
@@ -94,13 +112,41 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     memoryKey: Object.freeze({ type: 'string' }),
     maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
     actorSubject: Object.freeze({ type: 'string' }),
-    conversationId: Object.freeze({ type: 'string' }),
+    conversationId: CONVERSATION_ID_WRITE_SCHEMA,
   }),
   anyOf: Object.freeze([
     Object.freeze({ required: Object.freeze(['brief']) }),
     Object.freeze({ required: Object.freeze(['prompt']) }),
   ]),
   additionalProperties: false,
+});
+
+/** case(start) 与 submit_wait(case start) 共用的多成员协作配置属性片段（防止枚举与范围漂移）。 */
+export const CASE_START_COLLAB_PROPERTIES = Object.freeze({
+  template: Object.freeze({ type: 'string', enum: ['single', 'consult', 'review_loop', 'salon'] }),
+  members: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: CASE_MEMBER_SCHEMA }),
+  config: Object.freeze({ type: 'object' }),
+  protocolVersion: Object.freeze({ type: ['integer', 'null'] }),
+  startMode: Object.freeze({ type: 'string', enum: ['blind_parallel', 'sequential'] }),
+  independentReview: Object.freeze({ type: 'boolean' }),
+  peerMode: Object.freeze({ type: 'string', enum: ['inline', 'end_turn'] }),
+  salonEnd: Object.freeze({ type: 'string', enum: ['unanimous', 'explicit'] }),
+  maxReworks: Object.freeze({ type: 'integer', minimum: 0, maximum: 16 }),
+  maxRounds: Object.freeze({ type: ['integer', 'null'], minimum: 1, maximum: 32 }),
+  codexDefaultEphemeral: Object.freeze({ type: 'boolean' }),
+});
+
+/** case(resume) 与 submit_wait(case resume) 共用的续轮属性片段。 */
+export const CASE_RESUME_PROPERTIES = Object.freeze({
+  action: Object.freeze({ const: 'resume' }),
+  requestId: Object.freeze({ type: 'string', minLength: 1 }),
+  caseId: Object.freeze({ type: 'string', minLength: 1 }),
+  expectedRevision: Object.freeze({ type: 'integer', minimum: 1 }),
+  next: Object.freeze({ type: 'string', enum: ['continue', 'review', 'rework', 'publish'] }),
+  message: Object.freeze({ type: 'string', minLength: 1, maxLength: 16384 }),
+  extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32 }),
+  targetMembers: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: Object.freeze({ type: 'string' }) }),
+  reason: Object.freeze({ type: 'string' }),
 });
 
 export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
@@ -111,11 +157,8 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
       properties: Object.freeze({
         action: Object.freeze({ const: 'start' }),
         requestId: Object.freeze({ type: 'string', minLength: 1 }),
-        template: Object.freeze({ type: 'string', enum: ['single', 'consult', 'review_loop', 'salon'] }),
         brief: Object.freeze({ type: 'string', minLength: 1 }),
-        members: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: CASE_MEMBER_SCHEMA }),
-        config: Object.freeze({ type: 'object' }),
-        protocolVersion: Object.freeze({ type: ['integer', 'null'] }),
+        ...CASE_START_COLLAB_PROPERTIES,
         title: Object.freeze({ type: 'string' }),
         projectPath: Object.freeze({ type: 'string' }),
         cwd: Object.freeze({ type: 'string' }),
@@ -131,14 +174,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         sourceMode: Object.freeze({ type: 'string', enum: ['default', 'changes'] }),
         ephemeral: Object.freeze({ type: 'boolean' }),
         threadId: Object.freeze({ type: 'string' }),
-        startMode: Object.freeze({ type: 'string', enum: ['blind_parallel', 'sequential'] }),
-        independentReview: Object.freeze({ type: 'boolean' }),
-        peerMode: Object.freeze({ type: 'string', enum: ['inline', 'end_turn'] }),
-        salonEnd: Object.freeze({ type: 'string', enum: ['unanimous', 'explicit'] }),
         maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64 }),
-        maxReworks: Object.freeze({ type: 'integer', minimum: 0, maximum: 16 }),
-        maxRounds: Object.freeze({ type: ['integer', 'null'], minimum: 1, maximum: 32 }),
-        codexDefaultEphemeral: Object.freeze({ type: 'boolean' }),
         adapter: Object.freeze({ type: 'string' }),
         workerId: Object.freeze({ type: 'string' }),
         profile: Object.freeze({ type: 'string' }),
@@ -154,7 +190,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         sessionKey: Object.freeze({ type: 'string' }),
         memoryKey: Object.freeze({ type: 'string' }),
         actorSubject: Object.freeze({ type: 'string' }),
-        conversationId: Object.freeze({ type: 'string' }),
+        conversationId: CONVERSATION_ID_WRITE_SCHEMA,
       }),
       required: Object.freeze(['action', 'requestId', 'brief']),
       additionalProperties: false,
@@ -173,17 +209,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     }),
     Object.freeze({
       type: 'object',
-      properties: Object.freeze({
-        action: Object.freeze({ const: 'resume' }),
-        requestId: Object.freeze({ type: 'string', minLength: 1 }),
-        caseId: Object.freeze({ type: 'string', minLength: 1 }),
-        expectedRevision: Object.freeze({ type: 'integer', minimum: 1 }),
-        next: Object.freeze({ type: 'string', enum: ['continue', 'review', 'rework', 'publish'] }),
-        message: Object.freeze({ type: 'string', minLength: 1, maxLength: 16384 }),
-        extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32 }),
-        targetMembers: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: Object.freeze({ type: 'string' }) }),
-        reason: Object.freeze({ type: 'string' }),
-      }),
+      properties: CASE_RESUME_PROPERTIES,
       required: Object.freeze(['action', 'requestId', 'caseId', 'expectedRevision']),
       additionalProperties: false,
     }),
@@ -232,7 +258,7 @@ export const QUERY_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
   properties: Object.freeze({
     view: Object.freeze({
       type: 'string',
-      enum: ['projects', 'list', 'detail', 'status', 'artifact', 'request', 'reconcile', 'case_list', 'case_detail', 'case_status'],
+      enum: Object.freeze([...QUERY_VIEWS]),
       description: '查询视图（默认 projects）。',
     }),
     projectPath: Object.freeze({ type: 'string', description: '按工作区本地绝对路径或 file:// URI 筛选（适用视图：projects / list / case_list，与 projectId 互斥）。' }),
@@ -244,14 +270,19 @@ export const QUERY_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     postId: Object.freeze({ type: 'integer', minimum: 1, description: '帖子 ID（适用视图：artifact，与 runId 二选一）。' }),
     caseId: Object.freeze({ type: 'string', description: '协作 Case ID（适用视图：case_status / case_detail / list）。' }),
     conversationId: Object.freeze({ type: 'string', description: '按对话 ID 筛选（适用视图：list / case_list）。' }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'], description: '按驱动适配器筛选（适用视图：list）。' }),
+    adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM, description: '按驱动适配器筛选（适用视图：list）。' }),
     status: Object.freeze({ type: 'string', enum: ['starting', 'running', 'stopping', 'completed', 'blocked', 'failed', 'cancelled', 'unknown'], description: '按运行状态筛选（适用视图：list）。' }),
     state: Object.freeze({ type: 'string', enum: ['running', 'waiting', 'closed'], description: '按 Case 状态筛选（适用视图：case_list）。' }),
     template: Object.freeze({ type: 'string', enum: ['single', 'consult', 'review_loop', 'salon'], description: '按模板筛选（适用视图：case_list）。' }),
     threadId: Object.freeze({ type: 'string', description: '按持久 Codex 线程 ID 筛选（适用视图：list）。' }),
     kind: Object.freeze({ type: 'string', enum: ['report', 'diff'], description: '产物类型（适用视图：artifact，默认 report）。' }),
     offset: Object.freeze({ type: 'integer', minimum: 0, description: '产物 UTF-8 字节偏移量（适用视图：artifact）。' }),
-    limit: Object.freeze({ type: 'integer', minimum: 1, maximum: 65536, description: '返回条数或字节上限（适用视图：list/case_list 1..50、case_detail 1..500、artifact 4..65536）。' }),
+    limit: Object.freeze({
+      type: 'integer',
+      minimum: QUERY_LIMIT_OVERALL_MIN,
+      maximum: QUERY_LIMIT_OVERALL_MAX,
+      description: `返回条数或字节上限（适用视图：list/case_list ${QUERY_VIEW_LIMIT_BOUNDS.list!.min}..${QUERY_VIEW_LIMIT_BOUNDS.list!.max}、case_detail ${QUERY_VIEW_LIMIT_BOUNDS.case_detail!.min}..${QUERY_VIEW_LIMIT_BOUNDS.case_detail!.max}、artifact ${QUERY_VIEW_LIMIT_BOUNDS.artifact!.min}..${QUERY_VIEW_LIMIT_BOUNDS.artifact!.max}）。`,
+    }),
     cursor: Object.freeze({ type: 'string', description: '键集分页游标（适用视图：list / case_list）。' }),
     afterPostId: Object.freeze({ type: 'integer', minimum: 0, description: '增量拉取该 postId 之后的帖子（适用视图：case_detail）。' }),
     includeActivity: Object.freeze({ type: 'boolean', description: '是否附带活跃运行/Case/工作树计数（适用视图：projects）。' }),

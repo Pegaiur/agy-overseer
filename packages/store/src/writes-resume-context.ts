@@ -2,7 +2,6 @@
 
 import {
   isActiveRunStatus,
-  normalizeLegacyProtocolReason,
   parseProtocolExitFact,
   type CaseTemplate,
   type CompiledCasePlan,
@@ -17,7 +16,12 @@ import {
   type ValidGatherBroadcastRef,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
-import { checkGatherAllExplicitlyApproved } from './queries-legacy-helpers.ts';
+import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
+import {
+  inferLegacyStageFromReason,
+  loadLatestSegmentExitControlFields,
+  normalizeLegacyProtocolExitFactRead,
+} from './exit-control-read.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import type { BlindVisibilityContext } from './visibility.ts';
 
@@ -31,7 +35,7 @@ export interface ResumeRunRow {
   readonly status: string;
 }
 
-/** 读取本段已确认的 resume 控制帖计划（用于 0 孤儿崩溃于恢复间隙时，严禁越段回溯上段写 Run）。 */
+/** 读取本段已确认的 resume 控制帖计划（兼容 v5 `$.plan` 与 v4.3.0 `$.resumePlan`，用于 0 孤儿崩溃于恢复间隙时防越段回溯上段写 Run）。 */
 export function loadSegmentConfirmedResumePlan(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -42,17 +46,26 @@ export function loadSegmentConfirmedResumePlan(
       `SELECT payload_json FROM posts
        WHERE case_id = ? AND segment = ? AND kind = 'control'
          AND json_extract(payload_json, '$.action') = 'resume'
-         AND json_extract(payload_json, '$.plan') IS NOT NULL
+         AND (
+           json_extract(payload_json, '$.plan') IS NOT NULL
+           OR json_extract(payload_json, '$.resumePlan') IS NOT NULL
+         )
        ORDER BY id DESC LIMIT 1`,
     )
     .get(caseId, segment) as { payload_json: string } | undefined;
   if (!row) return null;
   const p = parseJsonObject(row.payload_json);
-  const plan = p['plan'];
-  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return null;
-  const obj = plan as Record<string, unknown>;
+  const candidate =
+    p['plan'] && typeof p['plan'] === 'object' && !Array.isArray(p['plan'])
+      ? p['plan']
+      : p['resumePlan'];
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const obj = candidate as Record<string, unknown>;
   if (typeof obj['stage'] !== 'string' || typeof obj['kind'] !== 'string') return null;
-  return plan as ResolvedResumePlan;
+  if (!Array.isArray(obj['targetMembers'])) {
+    return { ...obj, targetMembers: [] } as unknown as ResolvedResumePlan;
+  }
+  return candidate as ResolvedResumePlan;
 }
 
 /** 还原 Case 当前真实业务阶段与逻辑周期：优先本段非 ask_reply Run，其次本段已确认 resume 计划（防 0 孤儿间隙崩溃越段升写权），最后历史 Run 或模板默认。 */
@@ -120,19 +133,7 @@ export function loadLatestSegmentExitFact(
   template: CaseTemplate,
   config: Readonly<Record<string, unknown>> = {},
 ): ProtocolExitFact | null {
-  const row = db
-    .prepare(
-      `SELECT payload_json, receipt_json FROM posts
-       WHERE case_id = ? AND segment = ? AND kind = 'control'
-         AND (
-           json_extract(payload_json, '$.exit') IS NOT NULL
-           OR json_extract(receipt_json, '$.exit') IS NOT NULL
-           OR json_extract(payload_json, '$.exitFact') IS NOT NULL
-         )
-       ORDER BY id DESC LIMIT 1`,
-    )
-    .get(caseId, segment) as { payload_json: string; receipt_json: string } | undefined;
-
+  const exitFields = loadLatestSegmentExitControlFields(db, caseId, segment);
   const inferred = resolveLatestCaseTurnStage(db, caseId, segment, template, config);
   const caseAnchors = db
     .prepare(`SELECT current_v, current_q FROM cases WHERE id = ?`)
@@ -145,36 +146,22 @@ export function loadLatestSegmentExitFact(
     stage: TurnStage,
     existingBroadcastPostId?: number,
     existingAnchor?: Partial<ProtocolExitFact['anchor']>,
-  ): ProtocolExitFact => {
-    const approveCheck =
-      rawReason === 'review_completed'
-        ? checkGatherAllExplicitlyApproved(db, caseId, segment, existingBroadcastPostId)
-        : { broadcastPostId: existingBroadcastPostId, allApproved: false };
-    const normalized = normalizeLegacyProtocolReason({
+  ): ProtocolExitFact =>
+    normalizeLegacyProtocolExitFactRead(db, {
+      caseId,
+      segment,
       reason: rawReason,
       stage,
-      allReviewersExplicitlyApproved: approveCheck.allApproved,
-      deliveryPostId: existingAnchor?.deliveryPostId ?? deliveryPostId,
-      solicitPostId: existingAnchor?.solicitPostId ?? solicitPostId,
-      broadcastPostId: existingBroadcastPostId ?? approveCheck.broadcastPostId,
+      currentQ: solicitPostId,
+      deliveryPostId,
+      solicitPostId,
+      broadcastPostId: existingBroadcastPostId,
+      existingAnchor,
+      fallbackCycle: inferred.cycle,
     });
-    return {
-      class: normalized.class,
-      reason: normalized.reason,
-      anchor: {
-        ...existingAnchor,
-        ...normalized.anchor,
-        ...(inferred.cycle !== undefined && existingAnchor?.cycle === undefined
-          ? { cycle: inferred.cycle }
-          : {}),
-      },
-    };
-  };
 
-  if (row) {
-    const p = parseJsonObject(row.payload_json);
-    const r = parseJsonObject(row.receipt_json);
-    const parsed = parseProtocolExitFact(p['exit'] ?? r['exit']);
+  if (exitFields) {
+    const parsed = parseProtocolExitFact(exitFields.rawProtocolExit);
     if (parsed) {
       if (parsed.reason === 'review_completed' || parsed.reason === 'rework_completed') {
         return normalizeLegacyIfNeeded(
@@ -186,8 +173,8 @@ export function loadLatestSegmentExitFact(
       }
       return parsed;
     }
-    const w1 = p['exitFact'] as Record<string, unknown> | undefined;
-    if (w1 && typeof w1['reason'] === 'string') {
+    const w1 = exitFields.rawLegacyExit as Record<string, unknown> | undefined;
+    if (w1 && typeof w1 === 'object' && !Array.isArray(w1) && typeof w1['reason'] === 'string') {
       const anchorBase: Partial<ProtocolExitFact['anchor']> = {
         stage: inferred.stage,
         ...(inferred.cycle !== undefined ? { cycle: inferred.cycle } : {}),
@@ -208,17 +195,10 @@ export function loadLatestSegmentExitFact(
     }
   }
   if (!caseReason) return null;
-  const legacyStage: TurnStage =
-    caseReason.startsWith('rework_')
-      ? 'rework'
-      : caseReason.startsWith('review_')
-        ? 'review'
-        : caseReason.startsWith('salon_blind')
-          ? 'salon_blind'
-          : caseReason.startsWith('salon_')
-            ? 'salon_turn'
-            : inferred.stage;
-  return normalizeLegacyIfNeeded(caseReason, legacyStage);
+  return normalizeLegacyIfNeeded(
+    caseReason,
+    inferLegacyStageFromReason(caseReason) ?? inferred.stage,
+  );
 }
 
 /**
@@ -239,7 +219,7 @@ export function loadEffectiveDeliveryForCase(
     .get(currentV, caseId) as { id: number; from_member: string | null; payload_json: string } | undefined;
   if (byId && !vis.hiddenPostIds.has(byId.id)) {
     const p = parseJsonObject(byId.payload_json);
-    if (p['effective'] !== false) {
+    if (isEffectiveDeliveryPayload(p)) {
       return { postId: byId.id, ...(byId.from_member ? { producerId: byId.from_member } : {}) };
     }
   }
@@ -258,7 +238,7 @@ export function loadEffectiveDeliveryForCase(
   for (const r of rows) {
     if (vis.hiddenPostIds.has(r.id)) continue;
     const p = parseJsonObject(r.payload_json);
-    if (p['effective'] === false) continue;
+    if (!isEffectiveDeliveryPayload(p)) continue;
     if (r.run_status !== null && r.run_status !== 'completed') continue;
     return { postId: r.id, ...(r.from_member ? { producerId: r.from_member } : {}) };
   }

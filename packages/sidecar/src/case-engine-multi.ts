@@ -1,6 +1,5 @@
 // packages/sidecar/src/case-engine-multi.ts — CaseEngine 多代理启动、恢复预留、结算推进与停稳后交接编排
 
-import path from 'node:path';
 import {
   ContractError,
   ERROR_CODES,
@@ -15,7 +14,6 @@ import {
   type WorktreeAttachment,
   type WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { normalizeWinPath } from '@ovsr/platform';
 import type {
   RunDetailView,
   SettleAndAdvanceResult,
@@ -28,6 +26,10 @@ import {
   parseFullReportOvsrAction,
   type PendingHandoverPlan,
 } from './case-advance.ts';
+import {
+  resolveRunDeadlineAt,
+  resolveStoredRunLaunchWorkspace,
+} from './case-launch-context.ts';
 import {
   deriveFallbackProjectName,
   resolveRunThreadTitle,
@@ -47,74 +49,46 @@ export {
   findPreviousEffectiveFrozenDelivery,
 } from './case-engine-resume.ts';
 
-/** 从账本还原任意已预留 Run 的 LaunchRunRequest（自动装配 worktree 复用与轮内 peer-mcp 注入）。 */
+/** 从账本还原任意已预留 Run 的 LaunchRunRequest（自动装配 worktree 隔离/复用、deadlineAt 对齐与轮内 peer-mcp 注入）。 */
 export function buildLaunchRequestForStoredRun(params: {
   readonly store: StoreHandle;
   readonly runId: string;
   readonly peerInline: PeerInlineHub;
   readonly worktreeOverride?: WorktreeAttachment;
   readonly injectSavepointError?: () => void;
+  readonly now?: () => number;
+  readonly runDeadlineMs?: number;
 }): LaunchRunRequest | null {
   const { store, runId, peerInline } = params;
   const runDetail = store.queryRunDetail(runId, 'internal_gather');
   if (!runDetail) return null;
-  const caseDetail = store.queryCaseDetail(runDetail.caseId, { viewer: 'internal_gather', limit: 500 });
+  const caseDetail = store.queryCaseDetailAllPosts(runDetail.caseId, { viewer: 'internal_gather' });
   if (!caseDetail) return null;
 
   const plan = compilePlanFromCaseDetail(caseDetail);
   const member = plan.members.find((m) => m.id === runDetail.memberId) ?? plan.members[0]!;
   const tc = extractRunTurnContext(runDetail, caseDetail.template);
-  const ws = runDetail.workspace;
-
-  const lc = ws?.lifecycle ?? {};
-  const checkoutRoot = ws?.checkoutRoot ?? caseDetail.projectRoot;
-  // direct 共享工作区严禁读取全局 lifecycle_json 的 cwdRel/worktreeCwd，一律按 Case 自身冻结坐标还原
-  let cwdRel: string;
-  let cwd: string;
-  if (ws?.kind === 'worktree') {
-    cwdRel = typeof lc['cwdRel'] === 'string' && lc['cwdRel'].length > 0 ? lc['cwdRel'] : '.';
-    cwd =
-      typeof lc['worktreeCwd'] === 'string' && lc['worktreeCwd'].length > 0
-        ? lc['worktreeCwd']
-        : cwdRel === '.'
-          ? checkoutRoot
-          : normalizeWinPath(path.join(checkoutRoot, cwdRel));
-  } else {
-    const caseCwdRel = caseDetail.config['caseCwdRel'];
-    const caseCwd = caseDetail.config['caseCwd'];
-    cwdRel = typeof caseCwdRel === 'string' && caseCwdRel.length > 0 ? caseCwdRel : '.';
-    cwd =
-      typeof caseCwd === 'string' && caseCwd.length > 0
-        ? caseCwd
-        : cwdRel === '.'
-          ? checkoutRoot
-          : normalizeWinPath(path.join(checkoutRoot, cwdRel));
-  }
-
-  let worktree: WorktreeAttachment | undefined = params.worktreeOverride;
-  let reuseWorktree: LaunchRunRequest['reuseWorktree'];
-  let expectedLockedCheckout: LaunchRunRequest['expectedLockedCheckout'];
-
-  if (!worktree && ws && ws.kind === 'worktree') {
-    const sourceCheckoutRoot =
-      typeof lc['sourceCheckoutRoot'] === 'string' && lc['sourceCheckoutRoot'].length > 0
-        ? lc['sourceCheckoutRoot']
-        : caseDetail.projectRoot;
-    reuseWorktree = {
-      worktreePath: ws.checkoutRoot,
-      expectedCheckoutRoot: sourceCheckoutRoot,
-      cwdRel,
-      baselineCommit: ws.baseCommit,
-      scope: plan.scope,
-    };
-    expectedLockedCheckout = {
-      checkoutRoot: ws.checkoutRoot,
-      checkoutKey: ws.checkoutKey,
-      sourceCheckoutRoot,
-    };
-  }
-
   const isInlineChild = runDetail.input['inlinePeerAsk'] === true;
+
+  // 仅 single 模板或缺失 workspaceMode 的历史案回溯首个历史 Run input；多成员严禁跨席借用首条 Run 的 threadId
+  const rawMemberObj = (caseDetail.members.find((m) => m['id'] === member.id) ?? {}) as Record<string, unknown>;
+  const firstRunDetail =
+    caseDetail.runs.length > 0 && caseDetail.runs[0]!.runId !== runDetail.runId
+      ? store.queryRunDetail(caseDetail.runs[0]!.runId, 'internal_gather')
+      : runDetail;
+  const firstRunInputRaw = firstRunDetail?.input ?? {};
+
+  const launchWs = resolveStoredRunLaunchWorkspace({
+    caseDetail,
+    runDetail,
+    plan,
+    firstRunInput: firstRunInputRaw,
+    turnContext: tc,
+    isInlineChild,
+    worktreeOverride: params.worktreeOverride,
+  });
+  const { cwd, cwdRel, worktree, reuseWorktree, expectedLockedCheckout } = launchWs;
+
   const triggerPostForSession = runDetail.triggerPostId
     ? caseDetail.posts.find((p) => p.id === runDetail.triggerPostId)
     : undefined;
@@ -140,6 +114,21 @@ export function buildLaunchRequestForStoredRun(params: {
     tc.stage === 'salon_blind' ||
     isConsultTurnBlind;
 
+  const parentRunIdForInline =
+    isInlineChild && typeof runDetail.input['parentRunId'] === 'string'
+      ? (runDetail.input['parentRunId'] as string)
+      : undefined;
+  const parentDeadlineAt = parentRunIdForInline
+    ? peerInline.getParentDeadlineAt(parentRunIdForInline)
+    : undefined;
+  const deadlineAt = resolveRunDeadlineAt({
+    adapter: runDetail.adapter,
+    nowMs: (params.now ?? (() => Date.now()))(),
+    isInlineChild,
+    parentDeadlineAt,
+    overrideDeadlineMs: params.runDeadlineMs,
+  });
+
   const peerPrep = isInlineChild
     ? { inlinePeerActive: false, allowedTargets: [] as readonly string[] }
     : peerInline.prepareForParentRun({
@@ -150,6 +139,7 @@ export function buildLaunchRequestForStoredRun(params: {
         member,
         turnContext: tc,
         workspaceId: runDetail.workspaceId,
+        deadlineAt,
       });
 
   const cfgSourceRunId =
@@ -161,15 +151,7 @@ export function buildLaunchRequestForStoredRun(params: {
       ? (caseDetail.config['sourceMode'] as 'default' | 'changes')
       : undefined;
 
-  // 仅 single 模板恢复时才回溯首个历史 Run input 还原模型/临时策略/会话坐标；多成员严禁跨席借用首条 Run 的 threadId
-  const rawMemberObj = (caseDetail.members.find((m) => m['id'] === member.id) ?? {}) as Record<string, unknown>;
-  const firstRunDetail =
-    caseDetail.template === 'single' &&
-    caseDetail.runs.length > 0 &&
-    caseDetail.runs[0]!.runId !== runDetail.runId
-      ? store.queryRunDetail(caseDetail.runs[0]!.runId, 'internal_gather')
-      : runDetail;
-  const firstInput = caseDetail.template === 'single' ? (firstRunDetail?.input ?? {}) : {};
+  const firstInput = caseDetail.template === 'single' ? firstRunInputRaw : {};
   const optMetaStr = (key: string): string | undefined => {
     const fromRun = runDetail.input[key];
     if (typeof fromRun === 'string' && fromRun.length > 0) return fromRun;
@@ -255,7 +237,7 @@ export function buildLaunchRequestForStoredRun(params: {
     ...(runDetail.input['independentBlind'] === true || forceIndependentSession
       ? { independentBlind: true }
       : {}),
-    ...(ws?.checkoutKey ? { checkoutKey: ws.checkoutKey } : {}),
+    ...(launchWs.checkoutKey ? { checkoutKey: launchWs.checkoutKey } : {}),
     ...(runOwnThreadId ? { threadId: runOwnThreadId } : {}),
     ...(fallbackProjectName ? { fallbackProjectName } : {}),
     ...(threadTitle ? { threadTitle } : {}),
@@ -289,6 +271,7 @@ export function buildLaunchRequestForStoredRun(params: {
     allowedAskTargets: peerPrep.allowedTargets,
     mcpServers: peerPrep.mcpServers,
     peerToolApproval: peerPrep.peerToolApproval,
+    deadlineAt,
     injectSavepointError: params.injectSavepointError,
   };
 }
@@ -401,9 +384,8 @@ export async function settleMultiMemberRun(params: {
   const settled = await enqueueRunOp(req.runId, () => {
     const runDetail = store.queryRunDetail(req.runId, 'internal_gather') as RunDetailView | null;
     if (!runDetail || !isActiveRunStatus(runDetail.status)) return null;
-    const caseDetail = store.queryCaseDetail(runDetail.caseId, {
+    const caseDetail = store.queryCaseDetailAllPosts(runDetail.caseId, {
       viewer: 'internal_gather',
-      limit: 500,
     });
     if (!caseDetail) return null;
 
@@ -579,7 +561,7 @@ export async function settleMultiMemberRun(params: {
             transitionBlockedHandover('fault', 'unresolved_runs');
           } else {
             try {
-              const hoCaseDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 500 })!;
+              const hoCaseDetail = store.queryCaseDetailAllPosts(ho.caseId, { viewer: 'internal_gather' })!;
               // handover 目标驱动能力预检（含 worktree/reuse 写能力与 imagePaths 图片能力）
               if (drivers.resolveEffectiveCapabilities) {
                 const wsCfg = hoCaseDetail.config['workspace'] as Record<string, unknown> | undefined;
@@ -697,7 +679,9 @@ export async function settleMultiMemberRun(params: {
                 reason === 'blind_review_pending' || reason === 'budget_exhausted'
                   ? 'needs_ruling'
                   : 'fault';
-              const curDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 200 });
+              const curDetail = store.queryCaseDetailAllPosts(ho.caseId, {
+                viewer: 'internal_gather',
+              });
               const curSolicit = curDetail?.posts.find(
                 (p) => p.id === (ho.originSolicitPostId ?? curDetail.currentQ),
               );

@@ -1,7 +1,7 @@
 // packages/mcp/src/board-mcp.ts — Desktop 看板工具校验、MCP App resources/list+read 与 open_board 摘要文本
 
 import fs from 'node:fs';
-import { CASE_STATES, RUN_STATUSES } from '@ovsr/protocol';
+import { CANONICAL_DRIVER_IDS, CASE_STATES, RUN_STATUSES } from '@ovsr/protocol';
 import type { RuntimeLayout } from '@ovsr/platform';
 import {
   InvalidParamsError,
@@ -17,7 +17,7 @@ export const BOARD_RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app' as const;
 export const BOARD_RESOURCE_NAME = 'AGY Overseer' as const;
 
 const BOARD_ID_INVALID_RE = /[\s\x00-\x1f\x7f]/;
-const VALID_BOARD_ADAPTERS = new Set(['agy-acp', 'codex-gpt', 'hermes-acp']);
+const VALID_BOARD_ADAPTERS: ReadonlySet<string> = new Set(CANONICAL_DRIVER_IDS);
 const VALID_BOARD_STATUSES = new Set<string>([...RUN_STATUSES, ...CASE_STATES]);
 
 const BOARD_LIST_KEYS = new Set([

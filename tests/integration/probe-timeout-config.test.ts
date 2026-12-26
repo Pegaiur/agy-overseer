@@ -329,6 +329,65 @@ test('MCP resolveIpcTimeoutMs 对含探测与 reconcile 的调用同步放大 IP
       ),
       250,
     );
+
+    // B3：open_board 与默认带目录探活的 board_list 随探活超时放大；includeCatalog: false 保持 5000ms 快读；defaultMs 最优先
+    assert.equal(
+      resolveIpcTimeoutMs('open_board', false, undefined, {
+        input: {},
+        workersConfigPath: workersPath,
+        env: {},
+      }),
+      40_000,
+    );
+    assert.equal(
+      resolveIpcTimeoutMs('board_list', false, undefined, {
+        workersConfigPath: workersPath,
+        env: {},
+      }),
+      40_000,
+    );
+    assert.equal(
+      resolveIpcTimeoutMs('board_list', false, undefined, {
+        input: { scope: 'all' },
+        workersConfigPath: workersPath,
+        env: {},
+      }),
+      40_000,
+    );
+    assert.equal(
+      resolveIpcTimeoutMs('board_list', false, undefined, {
+        input: { includeCatalog: true },
+        workersConfigPath: workersPath,
+        env: {},
+      }),
+      40_000,
+    );
+    assert.equal(
+      resolveIpcTimeoutMs('board_list', false, undefined, {
+        input: { includeCatalog: false },
+        workersConfigPath: workersPath,
+        env: {},
+      }),
+      DEFAULT_IPC_READ_TIMEOUT_MS,
+    );
+    assert.equal(
+      resolveIpcTimeoutMs(
+        'open_board',
+        false,
+        { defaultMs: 180 },
+        { input: {}, workersConfigPath: workersPath, env: {} },
+      ),
+      180,
+    );
+    assert.equal(
+      resolveIpcTimeoutMs(
+        'board_list',
+        false,
+        { defaultMs: 180 },
+        { input: { includeCatalog: true }, workersConfigPath: workersPath, env: {} },
+      ),
+      180,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

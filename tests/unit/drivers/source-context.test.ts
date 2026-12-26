@@ -395,3 +395,228 @@ test('worktree-diff-parse 支持超长/空格路径、未跟踪覆盖删除、�
   assert.equal(trunc.text, '你好');
   assert.equal(Buffer.byteLength(trunc.text, 'utf8'), 6);
 });
+
+test('GPT default 上游变更清单：区分 direct 只读、worktree 只读重挂与 worktree 写轮（含缺损/超限/不塞 diff）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-gpt-default-manifest-'));
+  try {
+    const runsDir = path.join(dir, 'runs-v4');
+
+    // 1. direct 只读无 files.json -> 零误报 gap，正常记账
+    const directDir = path.join(runsDir, 'run-direct-ro');
+    fs.mkdirSync(directDir, { recursive: true });
+    fs.writeFileSync(path.join(directDir, 'report.md'), 'Direct 只读结论', 'utf8');
+    const directRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-direct-ro', status: 'completed', access: 'read', workspaceKind: 'direct' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(directRes.ok, true);
+    if (directRes.ok) {
+      assert.deepEqual(directRes.gaps, []);
+      assert.equal(directRes.incomplete, false);
+      assert.equal(directRes.sections.length, 1);
+      assert.equal(directRes.sections[0]!.includes('Direct 只读结论'), true);
+      assert.equal(directRes.pendingDeliveryMeta.deliveredSourceRunId, 'run-direct-ro');
+    }
+
+    // 2. worktree 只读重挂无 files.json -> 绝不误报缺清单 gap，正常记账
+    const wtReadDir = path.join(runsDir, 'run-wt-ro');
+    fs.mkdirSync(wtReadDir, { recursive: true });
+    fs.writeFileSync(path.join(wtReadDir, 'report.md'), 'Worktree 只读重挂审查报告', 'utf8');
+    const wtReadRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-ro', status: 'completed', access: 'read', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtReadRes.ok, true);
+    if (wtReadRes.ok) {
+      assert.deepEqual(wtReadRes.gaps, []);
+      assert.equal(wtReadRes.incomplete, false);
+      assert.equal(wtReadRes.sections.some((s) => s.includes('[变更清单]')), false);
+      assert.equal(wtReadRes.pendingDeliveryMeta.deliveredSourceRunId, 'run-wt-ro');
+    }
+
+    // 3. worktree 写轮含合法 files.json 与 diff.patch -> 追加 [变更清单]，严禁塞入全量 diff.patch
+    const wtWriteOkDir = path.join(runsDir, 'run-wt-wr-ok');
+    fs.mkdirSync(wtWriteOkDir, { recursive: true });
+    fs.writeFileSync(path.join(wtWriteOkDir, 'report.md'), '作者实现摘要', 'utf8');
+    fs.writeFileSync(path.join(wtWriteOkDir, 'diff.patch'), 'diff --git a/src/a.ts b/src/a.ts\n+FULL_DIFF_SECRET_LINE\n', 'utf8');
+    fs.writeFileSync(
+      path.join(wtWriteOkDir, 'files.json'),
+      JSON.stringify({
+        changed: ['src/a.ts'],
+        added: ['src/b.ts'],
+        deleted: [],
+        outOfScope: ['docs/note.md'],
+        addedFiles: [],
+        diffTruncated: false,
+      }),
+      'utf8',
+    );
+    const wtWriteOk = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-ok', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtWriteOk.ok, true);
+    if (wtWriteOk.ok) {
+      assert.deepEqual(wtWriteOk.gaps, []);
+      assert.equal(wtWriteOk.incomplete, false);
+      assert.equal(wtWriteOk.sections.length, 2);
+      assert.ok(wtWriteOk.sections[0]!.startsWith('[上游报告 (run-wt-wr-ok)]'));
+      assert.ok(wtWriteOk.sections[1]!.startsWith('[变更清单]'));
+      assert.ok(wtWriteOk.sections[1]!.includes('src/a.ts'));
+      assert.ok(wtWriteOk.sections[1]!.includes('src/b.ts'));
+      assert.ok(wtWriteOk.sections[1]!.includes('docs/note.md'));
+      assert.equal(wtWriteOk.sections.join('\n').includes('FULL_DIFF_SECRET_LINE'), false, 'default 模式严禁塞入全量 diff.patch');
+      assert.equal(wtWriteOk.pendingDeliveryMeta.deliveredSourceRunId, 'run-wt-wr-ok');
+    }
+
+    // 4. worktree 写轮含 scopeGaps 与 diffTruncated -> 追加 [变更清单] 并传播缺口、不记完整投递
+    const wtGapDir = path.join(runsDir, 'run-wt-wr-gap');
+    fs.mkdirSync(wtGapDir, { recursive: true });
+    fs.writeFileSync(path.join(wtGapDir, 'report.md'), '含缺口摘要', 'utf8');
+    fs.writeFileSync(
+      path.join(wtGapDir, 'files.json'),
+      JSON.stringify({
+        changed: ['src/a.ts'],
+        added: [],
+        deleted: [],
+        outOfScope: [],
+        addedFiles: [],
+        diffTruncated: true,
+        scopeGaps: [{ kind: 'rename', oldPath: 'out/x.ts', newPath: 'src/a.ts', oldInScope: false, newInScope: true, direction: 'out_to_in', reason: 'rename_entered_scope' }],
+      }),
+      'utf8',
+    );
+    const wtGapRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-gap', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtGapRes.ok, true);
+    if (wtGapRes.ok) {
+      assert.equal(wtGapRes.incomplete, true);
+      assert.equal(wtGapRes.gaps.length, 2);
+      assert.ok(wtGapRes.sections.some((s) => s.startsWith('[变更清单]') && s.includes('scopeGaps')));
+      assert.equal(wtGapRes.pendingDeliveryMeta.deliveredSourceRunId, undefined);
+    }
+
+    // 5. worktree 写轮缺少 files.json -> 记录明确 gap
+    const wtMissDir = path.join(runsDir, 'run-wt-wr-miss');
+    fs.mkdirSync(wtMissDir, { recursive: true });
+    fs.writeFileSync(path.join(wtMissDir, 'report.md'), '缺清单摘要', 'utf8');
+    const wtMissRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-miss', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtMissRes.ok, true);
+    if (wtMissRes.ok) {
+      assert.equal(wtMissRes.incomplete, true);
+      assert.ok(wtMissRes.gaps.some((g) => g.includes('files.json')));
+      assert.equal(wtMissRes.pendingDeliveryMeta.deliveredSourceRunId, undefined);
+    }
+
+    // 6. worktree 写轮 files.json 损坏或超 256 KiB -> 记录明确 gap（有界读取不崩溃）
+    const wtBadDir = path.join(runsDir, 'run-wt-wr-bad');
+    fs.mkdirSync(wtBadDir, { recursive: true });
+    fs.writeFileSync(path.join(wtBadDir, 'report.md'), '坏清单摘要', 'utf8');
+    fs.writeFileSync(path.join(wtBadDir, 'files.json'), '{broken json', 'utf8');
+    const wtBadRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-bad', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtBadRes.ok, true);
+    if (wtBadRes.ok) {
+      assert.equal(wtBadRes.incomplete, true);
+      assert.ok(wtBadRes.gaps.some((g) => g.includes('files.json')));
+    }
+
+    const wtOversizeDir = path.join(runsDir, 'run-wt-wr-oversize');
+    fs.mkdirSync(wtOversizeDir, { recursive: true });
+    fs.writeFileSync(path.join(wtOversizeDir, 'report.md'), '超大清单摘要', 'utf8');
+    fs.writeFileSync(path.join(wtOversizeDir, 'files.json'), 'x'.repeat(260 * 1024), 'utf8');
+    const wtOversizeRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-oversize', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtOversizeRes.ok, true);
+    if (wtOversizeRes.ok) {
+      assert.equal(wtOversizeRes.incomplete, true);
+      assert.ok(wtOversizeRes.gaps.some((g) => g.includes('超过上限')));
+    }
+
+    // 7. 盲审回归：scopeGaps: [null] 不抛 TypeError、diffTruncated: "true" 判损坏清单；只读轮（direct/worktree）遇损坏清单不误报 gap 且保留完整记账
+    const wtMalformedDir = path.join(runsDir, 'run-wt-wr-malformed');
+    fs.mkdirSync(wtMalformedDir, { recursive: true });
+    fs.writeFileSync(path.join(wtMalformedDir, 'report.md'), '畸形字段摘要', 'utf8');
+    fs.writeFileSync(
+      path.join(wtMalformedDir, 'files.json'),
+      JSON.stringify({ changed: [], added: [], deleted: [], outOfScope: [], scopeGaps: [null], diffTruncated: 'true' }),
+      'utf8',
+    );
+    const wtMalformedRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-malformed', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtMalformedRes.ok, true);
+    if (wtMalformedRes.ok) {
+      assert.equal(wtMalformedRes.incomplete, true);
+      assert.ok(wtMalformedRes.gaps.some((g) => g.includes('结构不合法')));
+      assert.equal(wtMalformedRes.pendingDeliveryMeta.deliveredSourceRunId, undefined);
+    }
+
+    const wtStrBoolDir = path.join(runsDir, 'run-wt-wr-str-bool');
+    fs.mkdirSync(wtStrBoolDir, { recursive: true });
+    fs.writeFileSync(path.join(wtStrBoolDir, 'report.md'), '字符串布尔摘要', 'utf8');
+    fs.writeFileSync(
+      path.join(wtStrBoolDir, 'files.json'),
+      JSON.stringify({ changed: ['src/a.ts'], added: [], deleted: [], outOfScope: [], diffTruncated: 'true' }),
+      'utf8',
+    );
+    const wtStrBoolRes = resolveSourceRunContext({
+      sourceRun: { runId: 'run-wt-wr-str-bool', status: 'completed', access: 'write', workspaceKind: 'worktree' },
+      sourceMode: 'default',
+      driverProfile: 'gpt',
+      runsDir,
+    });
+    assert.equal(wtStrBoolRes.ok, true);
+    if (wtStrBoolRes.ok) {
+      assert.equal(wtStrBoolRes.incomplete, true);
+      assert.equal(wtStrBoolRes.pendingDeliveryMeta.deliveredSourceRunId, undefined);
+    }
+
+    for (const roKind of ['direct', 'worktree'] as const) {
+      const roBadDir = path.join(runsDir, `run-ro-bad-${roKind}`);
+      fs.mkdirSync(roBadDir, { recursive: true });
+      fs.writeFileSync(path.join(roBadDir, 'report.md'), `只读有效报告-${roKind}`, 'utf8');
+      fs.writeFileSync(path.join(roBadDir, 'files.json'), '{broken json', 'utf8');
+      const roBadRes = resolveSourceRunContext({
+        sourceRun: { runId: `run-ro-bad-${roKind}`, status: 'completed', access: 'read', workspaceKind: roKind },
+        sourceMode: 'default',
+        driverProfile: 'gpt',
+        runsDir,
+      });
+      assert.equal(roBadRes.ok, true);
+      if (roBadRes.ok) {
+        assert.deepEqual(roBadRes.gaps, [], `${roKind} 只读轮遇损坏清单不得误报 gap`);
+        assert.equal(roBadRes.incomplete, false);
+        assert.equal(roBadRes.pendingDeliveryMeta.deliveredSourceRunId, `run-ro-bad-${roKind}`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

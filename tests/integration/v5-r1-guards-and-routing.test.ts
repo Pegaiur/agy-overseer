@@ -435,13 +435,14 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
   const iso = createIsolatedOfflineEnv({ rootDir: tmpRoot });
 
   // 1. workers.json v2 将 worker 改绑至 codex-gpt：省略 purpose 仍须解析为 implement/write 且并发写返 BUSY
+  const workersPath = path.join(dataDir, 'workers.json');
   fs.writeFileSync(
-    path.join(dataDir, 'workers.json'),
+    workersPath,
     JSON.stringify({
       schemaVersion: 2,
       revision: 1,
       slots: {
-        worker: { adapter: 'codex-gpt', enabled: true },
+        worker: { adapter: 'codex-gpt', model: 'gpt-5.4-custom', effort: 'high', enabled: true },
       },
     }),
     'utf8',
@@ -488,13 +489,14 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
     assert.equal(st1.data.purpose, 'implement');
     assert.equal(st1.data.access, 'write');
 
-    // 2. 预置基线历史 control(start) 帖：profile:'worker'（原默认 consult）与仅 purpose:'review'（原默认 agy-acp，无 workerId）均幂等重放
+    // 2. 预置基线历史 control(start) 帖：profile:'worker'、仅 purpose:'review' 与仅 purpose:'implement'（无 workerId）均幂等重放
     const rawDb = new DatabaseSync(layout.dbPath);
     try {
       const frozenCwd = foldPathKey(realpathSafe(repoDir));
       const now = '2026-01-01T00:00:00.000Z';
       const wNorm = normalizeSingleDispatch({ brief: 'legacy worker', adapter: 'agy-acp', profile: 'worker' });
       const rvNorm = normalizeSingleDispatch({ brief: 'legacy review', adapter: 'agy-acp', purpose: 'review' });
+      const imNorm = normalizeSingleDispatch({ brief: 'legacy impl', adapter: 'agy-acp', purpose: 'implement' });
       const insCase = rawDb.prepare(
         `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
          VALUES (?, 'single', 'proj-leg', ?, 'Legacy', ?, '{}', '[]', 'closed', 'single_completed', 1, 1, 0, '{}', 1, 0, ?, ?)`,
@@ -517,6 +519,17 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
         JSON.stringify({ accepted: true, requestId: 'req-leg-review', caseId: 'case-leg-review', runId: 'run-leg-r', segment: 1, revision: 1, waitId: 'case-leg-review.s1' }),
         now,
       );
+      insCase.run('case-leg-impl', realpathSafe(repoDir), 'legacy impl', now, now);
+      insPost.run(
+        'case-leg-impl', 'req-leg-impl',
+        JSON.stringify({
+          action: 'start', template: 'single',
+          intent: { adapter: 'agy-acp', explicitAdapter: null, explicitPurpose: 'implement', members: [{ id: 'm1', adapter: 'agy-acp', explicitAdapter: null, explicitPurpose: 'implement' }] },
+          canonicalIntent: imNorm.canonicalIntent, frozenCwd,
+        }),
+        JSON.stringify({ accepted: true, requestId: 'req-leg-impl', caseId: 'case-leg-impl', runId: 'run-leg-i', segment: 1, revision: 1, waitId: 'case-leg-impl.s1' }),
+        now,
+      );
     } finally {
       rawDb.close();
     }
@@ -534,6 +547,85 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
     assert.equal(repR.ok, true, JSON.stringify(repR));
     assert.equal(repR.data.replayed, true);
     assert.equal(repR.data.caseId, 'case-leg-review');
+
+    // B4-1：历史无 workerId 的 implement 旧帖重放兼容，意图变更仍报 REQUEST_CONFLICT
+    const repI = await call('overseer_dispatch', {
+      requestId: 'req-leg-impl', purpose: 'implement', brief: 'legacy impl', projectPath: repoDir,
+    });
+    assert.equal(repI.ok, true, JSON.stringify(repI));
+    assert.equal(repI.data.replayed, true);
+    assert.equal(repI.data.caseId, 'case-leg-impl');
+    const repIConflict = await call('overseer_dispatch', {
+      requestId: 'req-leg-impl', purpose: 'implement', brief: 'legacy impl modified', projectPath: repoDir,
+    });
+    assert.equal(repIConflict.ok, false);
+    assert.equal(repIConflict.error.code, 'REQUEST_CONFLICT');
+
+    // B4-1：省 profile/workerId/adapter 传 purpose: 'implement' 默认走 worker 槽并冻结重绑配置
+    const b41Impl = await call('overseer_dispatch', {
+      requestId: 'req-b41-impl', purpose: 'implement', brief: 'implement via worker slot', projectPath: repoDir,
+    });
+    assert.equal(b41Impl.ok, true, JSON.stringify(b41Impl));
+    await call('overseer_wait', { targets: [{ kind: 'case', caseId: b41Impl.data.caseId }], mode: 'all', timeoutSec: 10 });
+    const b41Det = await call('overseer_query', { view: 'detail', runId: b41Impl.data.runId });
+    assert.equal(b41Det.data.adapter, 'codex-gpt');
+    assert.equal(b41Det.data.purpose, 'implement');
+    assert.equal(b41Det.data.access, 'write');
+    assert.equal(b41Det.data.execution?.workerId, 'worker');
+    assert.equal(b41Det.data.execution?.model, 'gpt-5.4-custom');
+    assert.equal(b41Det.data.execution?.thoughtLevel, 'high');
+    assert.equal(b41Det.data.execution?.mode, null);
+
+    // 省略 purpose 保持原 consult/read/agy-acp 默认语义不变
+    const b41Consult = await call('overseer_dispatch', {
+      requestId: 'req-b41-consult', brief: 'default consult', projectPath: repoDir,
+    });
+    assert.equal(b41Consult.ok, true, JSON.stringify(b41Consult));
+    await call('overseer_wait', { targets: [{ kind: 'case', caseId: b41Consult.data.caseId }], mode: 'all', timeoutSec: 10 });
+    const cDet = await call('overseer_query', { view: 'detail', runId: b41Consult.data.runId });
+    assert.equal(cDet.data.adapter, 'agy-acp');
+    assert.equal(cDet.data.purpose, 'consult');
+    assert.equal(cDet.data.access, 'read');
+
+    // 热重绑 worker 槽至 agy-acp 后旧 requestId 仍无损重放；真实意图变更仍报 REQUEST_CONFLICT
+    fs.writeFileSync(
+      workersPath,
+      JSON.stringify({ schemaVersion: 2, revision: 2, slots: { worker: { adapter: 'agy-acp', model: 'gemini-4-neon', effort: 'high', enabled: true } } }),
+      'utf8',
+    );
+    const replayRebound = await call('overseer_dispatch', {
+      requestId: 'req-b41-impl', purpose: 'implement', brief: 'implement via worker slot', projectPath: repoDir,
+    });
+    assert.equal(replayRebound.ok, true, JSON.stringify(replayRebound));
+    assert.equal(replayRebound.data.replayed, true);
+    assert.equal(replayRebound.data.caseId, b41Impl.data.caseId);
+    const conflictBrief = await call('overseer_dispatch', {
+      requestId: 'req-b41-impl', purpose: 'implement', brief: 'changed brief', projectPath: repoDir,
+    });
+    assert.equal(conflictBrief.ok, false);
+    assert.equal(conflictBrief.error.code, 'REQUEST_CONFLICT');
+    const conflictPurpose = await call('overseer_dispatch', {
+      requestId: 'req-b41-impl', purpose: 'review', brief: 'implement via worker slot', projectPath: repoDir,
+    });
+    assert.equal(conflictPurpose.ok, false);
+    assert.equal(conflictPurpose.error.code, 'REQUEST_CONFLICT');
+
+    // 热禁用 worker 槽后：新 implement 被拦截，已有 requestId 仍可重放
+    fs.writeFileSync(
+      workersPath,
+      JSON.stringify({ schemaVersion: 2, revision: 3, slots: { worker: { adapter: 'agy-acp', model: 'gemini-4-neon', effort: 'high', enabled: false } } }),
+      'utf8',
+    );
+    const disabledRes = await call('overseer_dispatch', {
+      requestId: 'req-b41-disabled', purpose: 'implement', brief: 'should be blocked', projectPath: repoDir,
+    });
+    assert.equal(disabledRes.ok, false, 'worker 槽禁用时省参 implement 必须被拦截');
+    assert.equal(disabledRes.error?.reason, 'worker_disabled');
+    const replayDisabled = await call('overseer_dispatch', {
+      requestId: 'req-b41-impl', purpose: 'implement', brief: 'implement via worker slot', projectPath: repoDir,
+    });
+    assert.equal(replayDisabled.ok, true);
+    assert.equal(replayDisabled.data.replayed, true);
   } finally {
     await sidecar.close();
   }

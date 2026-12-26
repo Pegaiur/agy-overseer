@@ -19,84 +19,30 @@ import {
 import { extractLatestVisibleAskHumanQuestion } from '../../../packages/ui/src/blind-visibility.ts';
 import { resolveCaseOccupancySummary } from '../../../packages/ui/src/formatters.ts';
 import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
+import {
+  makeCase as baseMakeCase,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
 ): BoardRunProjection {
   const ts = overrides.updatedAt ?? '2026-01-02T00:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: overrides.caseId ?? 'case-1',
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'm1',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: 'done',
-    result: null,
-    createdAt: ts,
-    startedAt: ts,
-    updatedAt: ts,
-    endedAt: ts,
-    releasedAt: ts,
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: false,
-    canOpenScene: false,
-    preview: null,
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: false,
-    hasDiff: false,
-    reportBytes: 0,
-    diffBytes: 0,
-    reportPath: null,
-    diffPath: null,
-    beforeCount: 0,
-    afterCount: 0,
+  return baseMakeRun({
+    updatedAt: ts, hasScene: false, canOpenScene: false, preview: null,
+    hasReport: false, hasDiff: false, reportBytes: 0, diffBytes: 0, reportPath: null, diffPath: null,
     ...overrides,
-  };
+  });
 }
 
 function makeCase(
   overrides: Partial<BoardCompactCaseProjection> & { caseId: string },
 ): BoardCompactCaseProjection {
   const ts = overrides.updatedAt ?? '2026-01-02T00:00:00.000Z';
-  return {
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: 'W:/repo',
-    title: overrides.caseId,
-    state: 'waiting',
-    reason: 'ask_human',
-    revision: 1,
-    segment: 1,
-    waitId: `${overrides.caseId}.s1`,
-    remainingRuns: 3,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
-    exit: { class: 'needs_ruling', reason: 'ask_human' },
-    activeRunCount: 0,
-    conversationId: 'conv-1',
-    createdAt: ts,
-    updatedAt: ts,
-    closedAt: null,
-    ...overrides,
-  };
+  return baseMakeCase({
+    projectRoot: 'W:/repo', revision: 1, exit: { class: 'needs_ruling', reason: 'ask_human' },
+    updatedAt: ts, ...overrides,
+  });
 }
 
 async function createAttachedHarness(app: McpAppLike, width = 1024) {

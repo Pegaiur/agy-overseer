@@ -5,6 +5,7 @@ import {
   type BlockingBlindProjection,
   type BlockingBlindStateKind,
   type PostKind,
+  type StopEvidence,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 
@@ -161,12 +162,17 @@ function computeBlindVisibilityContextFromRows(
         if (unpublishedSolicitIds.has(p.id)) continue;
         const payload = postPayloads.get(p.id)!;
         const parentRunId = typeof payload['parentRunId'] === 'string' ? payload['parentRunId'] : null;
+        const returnFromAsk =
+          typeof payload['returnFromAsk'] === 'number' && Number.isSafeInteger(payload['returnFromAsk'])
+            ? payload['returnFromAsk']
+            : null;
         const tc = payload['turnContext'] as Record<string, unknown> | undefined;
         const tcOriginRunId = typeof tc?.['originRunId'] === 'string' ? tc['originRunId'] : null;
         const tcSolicitPostId = typeof tc?.['solicitPostId'] === 'number' ? tc['solicitPostId'] : null;
         const sourceHidden = p.source_run_id !== null && hiddenRunIds.has(p.source_run_id);
         const refHidden = p.ref_post_id !== null && hiddenPostIds.has(p.ref_post_id);
         const parentHidden = parentRunId !== null && hiddenRunIds.has(parentRunId);
+        const returnFromAskHidden = returnFromAsk !== null && hiddenPostIds.has(returnFromAsk);
         const originHidden = tcOriginRunId !== null && hiddenRunIds.has(tcOriginRunId);
         const pKind = p.kind as string;
         const solicitHidden =
@@ -175,7 +181,7 @@ function computeBlindVisibilityContextFromRows(
           tcSolicitPostId !== null &&
           unpublishedSolicitIds.has(tcSolicitPostId);
 
-        if (sourceHidden || refHidden || parentHidden || originHidden || solicitHidden) {
+        if (sourceHidden || refHidden || parentHidden || returnFromAskHidden || originHidden || solicitHidden) {
           hiddenPostIds.add(p.id);
           changed = true;
           if (p.source_run_id && !hiddenRunIds.has(p.source_run_id)) {
@@ -362,7 +368,7 @@ export function filterPostForViewer<T extends {
   };
 }
 
-/** 过滤 Run 状态快照（隐藏时抹去 preview / activityText 明文并附隐藏标记）。 */
+/** 过滤 Run 状态快照（隐藏时抹去 preview / activityText / stopEvidence 明文并附隐藏标记）。 */
 export function filterRunStatusForViewer<T extends {
   readonly runId: string;
   readonly activityText: string | null;
@@ -371,6 +377,7 @@ export function filterRunStatusForViewer<T extends {
   ctx: BlindVisibilityContext,
   viewer: VisibilityViewer = 'external',
 ): T & {
+  readonly stopEvidence?: StopEvidence | null;
   readonly hidden?: boolean;
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;
@@ -389,6 +396,7 @@ export function filterRunStatusForViewer<T extends {
   return {
     ...(safeRun as T),
     turnId: null,
+    stopEvidence: null,
     activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
     hidden: true,
     blindPending: true,
@@ -400,7 +408,7 @@ export function filterRunStatusForViewer<T extends {
   };
 }
 
-/** 过滤 Run 详情（隐藏时彻底剥离 input/binding/threadId/turnId/sessionKey/memoryKey/result/filesPath）。 */
+/** 过滤 Run 详情（隐藏时彻底剥离 input/binding/threadId/turnId/sessionKey/memoryKey/stopEvidence/result/filesPath）。 */
 export function filterRunDetailForViewer<T extends {
   readonly runId: string;
   readonly activityText: string | null;
@@ -416,6 +424,7 @@ export function filterRunDetailForViewer<T extends {
   ctx: BlindVisibilityContext,
   viewer: VisibilityViewer = 'external',
 ): T & {
+  readonly stopEvidence?: StopEvidence | null;
   readonly hidden?: boolean;
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;
@@ -441,6 +450,7 @@ export function filterRunDetailForViewer<T extends {
     sessionKey: null,
     memoryKey: null,
     turnId: null,
+    stopEvidence: null,
     input: {},
     execution: safeExec,
     binding: {},

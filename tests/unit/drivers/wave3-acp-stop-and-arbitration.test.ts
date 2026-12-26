@@ -527,3 +527,222 @@ test('arbitrateAcpOutcome P0-2（空对象 {} vs 崩退 missing_terminal_frame�
   assert.equal(controlledBlocked.status, 'blocked');
   assert.equal(controlledBlocked.reason, 'interaction_unavailable');
 });
+
+test('K-01：ACP 终帧同步锁存防御同 chunk / 分批晚到权限（含白名单禁 allow_once）与晚到正文，保留回合中 fail-closed', async () => {
+  const mkUpdate = (sessionId: string, text: string) =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+    });
+  const mkPerm = (
+    id: number,
+    sessionId: string,
+    whitelisted: boolean,
+  ) =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method: 'session/request_permission',
+      params: {
+        sessionId,
+        toolCall: whitelisted
+          ? {
+              name: 'call_mcp_tool',
+              rawInput: {
+                ServerName: 'ovsr-peer',
+                ToolName: 'ask_peer',
+                Arguments: { to: 'peer-a', question: 'late check?' },
+              },
+            }
+          : { name: 'exec', kind: 'execute' },
+        options: [{ optionId: 'allow-1', kind: 'allow_once' }],
+      },
+    });
+
+  const runCase = async (opts: {
+    readonly runId: string;
+    readonly sessionId: string;
+    readonly onPrompt: (promptId: number, out: PassThrough) => void;
+    readonly peerRule?: boolean;
+    readonly onSessionUpdate?: (update: Readonly<Record<string, unknown>>, accepting: boolean) => void;
+    readonly hooks?: Parameters<typeof startAcpLifecycle>[0]['hooks'];
+  }) => {
+    const out = new PassThrough();
+    const permReplies = new Map<number, Record<string, unknown>>();
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as {
+          id?: number;
+          method?: string;
+          result?: Record<string, unknown>;
+        };
+        if (msg.method === 'initialize') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+        } else if (msg.method === 'session/new') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: opts.sessionId } })}\n`);
+        } else if (msg.method === 'session/prompt' && typeof msg.id === 'number') {
+          opts.onPrompt(msg.id, out);
+        } else if (msg.method === 'session/close') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        } else if (!msg.method && typeof msg.id === 'number' && msg.result) {
+          permReplies.set(msg.id, msg.result);
+        }
+        cb();
+      },
+    });
+    stdin.on('finish', () => child.exitClean(0));
+    child = new MockAcpChild(stdin, out);
+    const handle = startAcpLifecycle({
+      runId: opts.runId,
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 600,
+      ...(opts.peerRule
+        ? {
+            mcpServers: [{ name: 'ovsr-peer', command: 'node', args: [] }],
+            peerToolApproval: {
+              serverName: 'ovsr-peer',
+              toolName: 'ask_peer',
+              allowedTargets: ['peer-a'],
+            },
+          }
+        : {}),
+      onSessionUpdate: opts.onSessionUpdate,
+      hooks: opts.hooks,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'run' }],
+    });
+    const outcome = await handle.wait();
+    return { outcome, permReplies };
+  };
+
+  // 1. 同 stdout chunk：end_turn 后紧跟未授权权限请求 -> 保持 completed/end_turn 且回复 cancelled
+  {
+    const { outcome, permReplies } = await runCase({
+      runId: 'run-k01-same-chunk-unauth',
+      sessionId: 's-k01-1',
+      onPrompt: (promptId, out) => {
+        out.write(
+          [
+            mkUpdate('s-k01-1', 'clean-final'),
+            JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }),
+            mkPerm(801, 's-k01-1', false),
+          ].join('\n') + '\n',
+        );
+      },
+    });
+    assert.equal(outcome.status, 'completed');
+    assert.equal(outcome.reason, 'end_turn');
+    assert.equal(outcome.reportText, 'clean-final');
+    assert.deepEqual(permReplies.get(801), { outcome: { outcome: 'cancelled' } });
+  }
+
+  // 2. 同 stdout chunk：end_turn 后紧跟白名单权限请求 -> 绝不返回 allow_once，保持 completed/end_turn
+  {
+    const { outcome, permReplies } = await runCase({
+      runId: 'run-k01-same-chunk-whitelist',
+      sessionId: 's-k01-2',
+      peerRule: true,
+      onPrompt: (promptId, out) => {
+        out.write(
+          [
+            mkUpdate('s-k01-2', 'whitelist-done'),
+            JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }),
+            mkPerm(802, 's-k01-2', true),
+          ].join('\n') + '\n',
+        );
+      },
+    });
+    assert.equal(outcome.status, 'completed');
+    assert.equal(outcome.reason, 'end_turn');
+    assert.deepEqual(
+      permReplies.get(802),
+      { outcome: { outcome: 'cancelled' } },
+      '锁存终帧后的晚到白名单权限绝不可返回 allow_once',
+    );
+  }
+
+  // 3. 同 stdout chunk：end_turn 后紧跟晚到正文与工具事件 -> 终稿不被追加污染且 onSessionUpdate(accepting=false)
+  {
+    const observedAccepting: Array<{ readonly type: string; readonly accepting: boolean }> = [];
+    const { outcome } = await runCase({
+      runId: 'run-k01-same-chunk-late-text',
+      sessionId: 's-k01-3',
+      onSessionUpdate: (update, accepting) => {
+        observedAccepting.push({ type: String(update['sessionUpdate'] ?? ''), accepting });
+      },
+      onPrompt: (promptId, out) => {
+        out.write(
+          [
+            mkUpdate('s-k01-3', 'good-final'),
+            JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }),
+            mkUpdate('s-k01-3', 'LATE_POLLUTION'),
+            JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 's-k01-3',
+                update: { sessionUpdate: 'tool_call', toolCallId: 'late-tc', title: 'late-tool', status: 'running' },
+              },
+            }),
+          ].join('\n') + '\n',
+        );
+      },
+    });
+    assert.equal(outcome.status, 'completed');
+    assert.equal(outcome.reason, 'end_turn');
+    assert.equal(outcome.reportText, 'good-final');
+    assert.equal(outcome.result?.['toolEvents'], undefined);
+    assert.deepEqual(observedAccepting, [
+      { type: 'agent_message_chunk', accepting: true },
+      { type: 'agent_message_chunk', accepting: false },
+      { type: 'tool_call', accepting: false },
+    ]);
+  }
+
+  // 4. 分批到达：end_turn 先到，异步窗口内晚到权限后到 -> 保持 completed/end_turn
+  {
+    const { outcome, permReplies } = await runCase({
+      runId: 'run-k01-split-late-perm',
+      sessionId: 's-k01-4',
+      hooks: {
+        async onStarted() {
+          await new Promise((r) => setTimeout(r, 40));
+        },
+      },
+      onPrompt: (promptId, out) => {
+        out.write(
+          `${mkUpdate('s-k01-4', 'split-final')}\n${JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } })}\n`,
+        );
+        setTimeout(() => {
+          out.write(`${mkPerm(804, 's-k01-4', false)}\n`);
+        }, 10);
+      },
+    });
+    assert.equal(outcome.status, 'completed');
+    assert.equal(outcome.reason, 'end_turn');
+    assert.equal(outcome.reportText, 'split-final');
+    assert.deepEqual(permReplies.get(804), { outcome: { outcome: 'cancelled' } });
+  }
+
+  // 5. 对照组：未授权权限先于 end_turn 到达（同 chunk）-> 严守 fail-closed 保持 blocked/interaction_unavailable
+  {
+    const { outcome, permReplies } = await runCase({
+      runId: 'run-k01-control-perm-before-end',
+      sessionId: 's-k01-5',
+      onPrompt: (promptId, out) => {
+        out.write(
+          [
+            mkPerm(805, 's-k01-5', false),
+            JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } }),
+          ].join('\n') + '\n',
+        );
+      },
+    });
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.reason, 'interaction_unavailable');
+    assert.deepEqual(permReplies.get(805), { outcome: { outcome: 'cancelled' } });
+  }
+});

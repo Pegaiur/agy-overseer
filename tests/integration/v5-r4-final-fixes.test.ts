@@ -24,7 +24,7 @@ import {
   type DriverAdapter,
   type DriverRunHandle,
 } from '@ovsr/drivers';
-import { openStore } from '@ovsr/store';
+import { openStore, resolveAuthorizedArtifactPath } from '@ovsr/store';
 import { startSidecar } from '@ovsr/sidecar/entry';
 import {
   InvalidParamsError,
@@ -533,6 +533,136 @@ test('边界 3c：sidecar-ipc.json 缺失与损坏严格区分；migrate-v43 以
       checkDb.close();
     }
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('C8-3 跨 Run 产物授权边界：runs/A -> runs/B 符号链接/Junction、跨 Run 路径、非白名单扩展名与缺 source_run_id 均 Fail-Closed 拒读', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-c83-symlink-'));
+  const runsDir = path.join(tmpRoot, 'runs-v4');
+  const runBDir = path.join(runsDir, 'run-b');
+  const runADir = path.join(runsDir, 'run-a');
+  const runCDir = path.join(runsDir, 'run-c');
+  fs.mkdirSync(runBDir, { recursive: true });
+  fs.mkdirSync(runCDir, { recursive: true });
+
+  const runBReport = path.join(runBDir, 'report.md');
+  const runBDiff = path.join(runBDir, 'diff.patch');
+  const runCSecretTxt = path.join(runCDir, 'secret.txt');
+  fs.writeFileSync(runBReport, 'RUN_B_SECRET_REPORT\n', 'utf8');
+  fs.writeFileSync(runBDiff, '--- a/x\n+++ b/x\n', 'utf8');
+  fs.writeFileSync(runCSecretTxt, 'NOT_A_MARKDOWN_FILE\n', 'utf8');
+
+  // 1. 构造 runs/run-a -> runs/run-b 目录 Junction/Symlink（受限沙盒 EPERM 时用 lstatSync + realpathSync.native 精确复现同一路径重定向）
+  let realSymlink = false;
+  try {
+    fs.symlinkSync(runBDir, runADir, process.platform === 'win32' ? 'junction' : 'dir');
+    realSymlink = true;
+  } catch {
+    fs.mkdirSync(runADir, { recursive: true });
+  }
+  const symlinkedRunAReport = path.join(runADir, 'report.md');
+  const origLstat = fs.lstatSync;
+  const origRealpathNative = fs.realpathSync.native;
+  const resolvedRunADir = path.resolve(runADir).toLowerCase();
+  const resolvedSymlinkReport = path.resolve(symlinkedRunAReport).toLowerCase();
+  if (!realSymlink) {
+    (fs as { lstatSync: typeof fs.lstatSync }).lstatSync = ((p: fs.PathLike, opts?: unknown) => {
+      if (path.resolve(String(p)).toLowerCase() === resolvedRunADir) {
+        return { isSymbolicLink: () => true, isDirectory: () => true, isFile: () => false } as fs.Stats;
+      }
+      return origLstat(p, opts as undefined);
+    }) as typeof fs.lstatSync;
+    (fs.realpathSync as { native: typeof fs.realpathSync.native }).native = ((
+      p: fs.PathLike,
+      opts?: unknown,
+    ) => {
+      const key = path.resolve(String(p)).toLowerCase();
+      if (key === resolvedRunADir) return origRealpathNative(runBDir);
+      if (key === resolvedSymlinkReport) return origRealpathNative(runBReport);
+      return origRealpathNative(p, opts as undefined);
+    }) as typeof fs.realpathSync.native;
+  }
+
+  const dbPath = path.join(tmpRoot, 'overseer-v4.sqlite');
+  const store = await openStore(dbPath);
+  const DatabaseSync = await loadSqliteCtor();
+  try {
+    // resolveAuthorizedArtifactPath 直接断言
+    assert.equal(resolveAuthorizedArtifactPath(symlinkedRunAReport, 'report', 'run-a', runsDir), null);
+    assert.equal(resolveAuthorizedArtifactPath(runBReport, 'report', 'run-c', runsDir), null);
+    assert.equal(resolveAuthorizedArtifactPath(runCSecretTxt, 'report', 'run-c', runsDir), null);
+    assert.ok(resolveAuthorizedArtifactPath(runBReport, 'report', 'run-b', runsDir));
+    assert.ok(resolveAuthorizedArtifactPath(runBDiff, 'diff', 'run-b', runsDir));
+
+    // 写入 run-a（指向 runs/run-a/report.md 经 junction 指向 run-b）、run-b（合法）、run-c（非白名单 secret.txt）与缺 source_run_id 帖子
+    const raw = new DatabaseSync(dbPath);
+    const nowIso = '2025-10-10T00:00:00.000Z';
+    try {
+      raw.prepare(`
+        INSERT INTO cases (
+          id, template, project_id, project_root, title, brief,
+          config_json, members_json, state, revision, segment, remaining_runs,
+          return_holds_json, current_v, current_q, created_at, updated_at
+        ) VALUES ('case-c83', 'single', 'proj-c83', ?, 'c83', 'c83', '{}', '[]', 'closed', 1, 1, 0, '{}', 0, 0, ?, ?)
+      `).run(tmpRoot, nowIso, nowIso);
+      const insRun = raw.prepare(`
+        INSERT INTO runs (
+          id, case_id, segment, member_id, adapter, purpose, access, instance_id,
+          input_json, execution_json, binding_json, status, send_state, result_json,
+          created_at, updated_at, ended_at, released_at
+        ) VALUES (?, 'case-c83', 1, 'm1', 'agy-acp', 'consult', 'read', 'sc-1',
+                  '{}', '{}', '{}', 'completed', 'bound', ?, ?, ?, ?, ?)
+      `);
+      insRun.run('run-a', JSON.stringify({ reportPath: symlinkedRunAReport }), nowIso, nowIso, nowIso, nowIso);
+      insRun.run('run-b', JSON.stringify({ reportPath: runBReport, diffPath: runBDiff }), nowIso, nowIso, nowIso, nowIso);
+      insRun.run('run-c', JSON.stringify({ reportPath: runCSecretTxt }), nowIso, nowIso, nowIso, nowIso);
+      raw.prepare(`
+        INSERT INTO posts (id, case_id, segment, kind, from_member, source_run_id, payload_json, created_at)
+        VALUES
+          (501, 'case-c83', 1, 'delivery', 'm1', 'run-b', ?, ?),
+          (502, 'case-c83', 1, 'delivery', 'm1', NULL, ?, ?)
+      `).run(
+        JSON.stringify({ reportPath: runBReport }),
+        nowIso,
+        JSON.stringify({ reportPath: runBReport }),
+        nowIso,
+      );
+    } finally {
+      raw.close();
+    }
+
+    // queryArtifactView：runs/run-a -> runs/run-b junction 跨 Run 拒读
+    assert.throws(
+      () => store.queryArtifactView({ runId: 'run-a', kind: 'report', runsDir }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'artifact_path_escape',
+    );
+    // queryBoardArtifactSlice：同样拒读返回空串 0 字节
+    const boardSlice = store.queryBoardArtifactSlice({ runId: 'run-a', artifactKind: 'report', runsDir });
+    assert.equal(boardSlice.content, '');
+    assert.equal(boardSlice.totalBytes, 0);
+
+    // 非白名单扩展名 secret.txt 拒读
+    assert.throws(
+      () => store.queryArtifactView({ runId: 'run-c', kind: 'report', runsDir }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'artifact_path_escape',
+    );
+
+    // postId 缺 source_run_id（502）Fail-Closed 拒读；有合法 source_run_id（501）成功读取
+    assert.throws(
+      () => store.queryArtifactView({ postId: 502, kind: 'report', runsDir }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'artifact_path_escape',
+    );
+    const okPost = store.queryArtifactView({ postId: 501, kind: 'report', runsDir });
+    assert.equal(okPost.runId, 'run-b');
+    assert.equal(okPost.content, 'RUN_B_SECRET_REPORT\n');
+
+    const okDiff = store.queryArtifactView({ runId: 'run-b', kind: 'diff', runsDir });
+    assert.equal(okDiff.content, '--- a/x\n+++ b/x\n');
+  } finally {
+    (fs as { lstatSync: typeof fs.lstatSync }).lstatSync = origLstat;
+    (fs.realpathSync as { native: typeof fs.realpathSync.native }).native = origRealpathNative;
+    store.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

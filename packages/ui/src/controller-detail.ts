@@ -8,8 +8,13 @@ import {
   type BoardRunDetailProjection,
   type BoardToolName,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHiddenWithDetail } from './blind-visibility.ts';
+import {
+  hasCaseBlindVisibilityChanged,
+  isRunBlindHiddenWithDetail,
+  isRunExplicitlyBlind,
+} from './blind-visibility.ts';
 import type { McpAppLike } from './host-bridge.ts';
+import { captureRequestContext } from './request-guard.ts';
 import {
   applyArtifactSliceToBuffer,
   artifactBufferKey,
@@ -66,18 +71,10 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     if (isDisposed() || !state.hasServerTools) return;
     const seq = ++detailReqSeq;
     runDetailSeqById.set(runId, seq);
-    const startFilterGen = state.filterGeneration;
-    const startInstanceId = state.instanceId;
-    const startConversationId = state.conversationId;
+    const reqCtx = captureRequestContext(state, isDisposed);
 
     const res = await callBoardTool<BoardRunDetailProjection>(BOARD_TOOL_NAMES.detail, { runId });
-    if (isDisposed() || startFilterGen !== state.filterGeneration) return;
-    if (
-      (startInstanceId !== null && state.instanceId !== startInstanceId) ||
-      (startConversationId !== null && state.conversationId !== startConversationId)
-    ) {
-      return;
-    }
+    if (!reqCtx.isFilterAndSessionValid()) return;
     if (runDetailSeqById.get(runId) !== seq) {
       return;
     }
@@ -86,16 +83,8 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       const existing = state.runDetails.get(runId);
       const listRun = state.runs.find((r) => r.runId === runId);
       if (isRunDetailStale(res.data, existing, listRun)) return;
-      const wasBlind = Boolean(
-        existing?.hidden ||
-          existing?.blindPending ||
-          existing?.visibilityReason === 'blind_review_pending',
-      );
-      const isNowBlind = Boolean(
-        res.data.hidden ||
-          res.data.blindPending ||
-          res.data.visibilityReason === 'blind_review_pending',
-      );
+      const wasBlind = isRunExplicitlyBlind(existing);
+      const isNowBlind = isRunExplicitlyBlind(res.data);
       state.runDetails.set(runId, res.data);
       state.staleRunDetailIds.delete(runId);
       if (state.selected?.kind === 'run' && state.selected.id === runId) {
@@ -109,12 +98,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
         !isNowBlind &&
         cachedParent !== undefined &&
         (cachedParent.blockingBlind.blocked || cachedParent.blindReviewPending) &&
-        (Boolean(
-          cachedEmbedded &&
-            (cachedEmbedded.hidden ||
-              cachedEmbedded.blindPending ||
-              cachedEmbedded.visibilityReason === 'blind_review_pending'),
-        ) ||
+        (isRunExplicitlyBlind(cachedEmbedded) ||
           (cachedParent.blockingBlind.solicitPostId !== null &&
             runData.triggerPostId === cachedParent.blockingBlind.solicitPostId));
       // 即使父 Case 被当前列表筛选排除或该 Run 为首次选中，Run 已解封而父 Case 缓存仍处盲审锁定时亦主动全量重拉父 Case 详情
@@ -193,12 +177,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     incrementalPosts: readonly BoardPostProjection[],
   ): boolean {
     if (incoming.segment !== cached.segment) return true;
-    if (
-      incoming.blindReviewPending !== cached.blindReviewPending ||
-      incoming.blockingBlind.blocked !== cached.blockingBlind.blocked ||
-      incoming.blockingBlind.state !== cached.blockingBlind.state ||
-      incoming.blockingBlind.solicitPostId !== cached.blockingBlind.solicitPostId
-    ) {
+    if (hasCaseBlindVisibilityChanged(incoming, cached)) {
       return true;
     }
     return incrementalPosts.some(isPublicDisclosurePost);
@@ -264,10 +243,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
         nextData.revision !== firstData.revision || nextData.updatedAt !== firstData.updatedAt;
       const pageBlindStateChanged =
         nextData.segment !== firstData.segment ||
-        nextData.blindReviewPending !== firstData.blindReviewPending ||
-        nextData.blockingBlind.blocked !== firstData.blockingBlind.blocked ||
-        nextData.blockingBlind.state !== firstData.blockingBlind.state ||
-        nextData.blockingBlind.solicitPostId !== firstData.blockingBlind.solicitPostId;
+        hasCaseBlindVisibilityChanged(nextData, firstData);
       const pageDisclosedAfterVersionMove =
         pageVersionMoved && firstWasBlind && nextData.posts.some(isPublicDisclosurePost);
       if (pageBlindStateChanged || pageDisclosedAfterVersionMove) {
@@ -344,16 +320,10 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     if (isDisposed() || !state.hasServerTools) return null;
     const seq = ++detailReqSeq;
     caseDetailSeqById.set(caseId, seq);
-    const startFilterGen = state.filterGeneration;
-    const startInstanceId = state.instanceId;
-    const startConversationId = state.conversationId;
+    const reqCtx = captureRequestContext(state, isDisposed);
 
     const isContextValid = (): boolean =>
-      !isDisposed() &&
-      startFilterGen === state.filterGeneration &&
-      caseDetailSeqById.get(caseId) === seq &&
-      (startInstanceId === null || state.instanceId === startInstanceId) &&
-      (startConversationId === null || state.conversationId === startConversationId);
+      reqCtx.isFilterAndSessionValid() && caseDetailSeqById.get(caseId) === seq;
 
     const cachedBefore = state.caseDetails.get(caseId);
     const listCaseBefore = state.cases.find((c) => c.caseId === caseId);
@@ -520,8 +490,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     const existing = reset ? undefined : state.artifactBuffers.get(key);
     if (existing?.loading) return;
     const offset = reset || !existing ? 0 : (existing.nextOffset ?? 0);
-    const startInstanceId = state.instanceId;
-    const startConversationId = state.conversationId;
+    const reqCtx = captureRequestContext(state, isDisposed);
 
     state.artifactBuffers.set(key, {
       kind,
@@ -542,11 +511,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       offset,
       limit: ARTIFACT_SLICE_LIMIT_BYTES,
     });
-    if (isDisposed()) return;
-    if (
-      (startInstanceId !== null && state.instanceId !== startInstanceId) ||
-      (startConversationId !== null && state.conversationId !== startConversationId)
-    ) {
+    if (!reqCtx.isSessionValid()) {
       return;
     }
 

@@ -34,7 +34,10 @@ export interface SidecarHttpServerOptions {
   readonly driverIds: readonly string[];
   readonly service: SidecarService;
   readonly getActivityCounts: () => EngineActivityCounts;
-  readonly onPeerAsk?: (body: Record<string, unknown>) => Promise<unknown>;
+  readonly onPeerAsk?: (
+    body: Record<string, unknown>,
+    ctx: { readonly signal: AbortSignal },
+  ) => Promise<unknown>;
   readonly idleTimeoutMs?: number;
   readonly onDrainShutdown: () => Promise<void>;
 }
@@ -466,42 +469,53 @@ export async function createSidecarHttpServer(
         return;
       }
 
+      const abortController = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      res.once('close', onResClose);
       try {
-        const data = await options.onPeerAsk(body);
+        const data = await options.onPeerAsk(body, { signal: abortController.signal });
         if (!draining) armIdleTimer();
-        sendJson(res, 200, {
-          ok: true,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          data,
-        });
-      } catch (err) {
-        if (err instanceof ContractError) {
-          sendJson(res, mapContractErrorToHttpStatus(err.code), {
-            ok: false,
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, 200, {
+            ok: true,
             instanceId,
             profile,
             ipcMajor: IPC_MAJOR,
-            error: {
-              code: err.code,
-              message: err.message,
-              ...(err.reason ? { reason: err.reason } : {}),
-              ...(err.details ? { details: err.details } : {}),
-            },
+            data,
           });
-          return;
         }
-        sendJson(res, 500, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INTERNAL_ERROR,
-            message: err instanceof Error ? err.message : String(err),
-          },
-        });
+      } catch (err) {
+        if (!res.writableEnded && !res.destroyed) {
+          if (err instanceof ContractError) {
+            sendJson(res, mapContractErrorToHttpStatus(err.code), {
+              ok: false,
+              instanceId,
+              profile,
+              ipcMajor: IPC_MAJOR,
+              error: {
+                code: err.code,
+                message: err.message,
+                ...(err.reason ? { reason: err.reason } : {}),
+                ...(err.details ? { details: err.details } : {}),
+              },
+            });
+          } else {
+            sendJson(res, 500, {
+              ok: false,
+              instanceId,
+              profile,
+              ipcMajor: IPC_MAJOR,
+              error: {
+                code: ERROR_CODES.INTERNAL_ERROR,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            });
+          }
+        }
+      } finally {
+        res.off('close', onResClose);
       }
       return;
     }

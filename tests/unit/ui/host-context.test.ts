@@ -22,6 +22,12 @@ import {
   type HostUpdateModelContextParams,
   type McpAppLike,
 } from '@ovsr/ui';
+import {
+  makeCase as baseMakeCase,
+  makeCaseDetail as baseMakeCaseDetail,
+  makePost as baseMakePost,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 const EXTRA_FORBIDDEN_TOOLS = [
   'overseer_query',
@@ -35,49 +41,18 @@ const EXTRA_FORBIDDEN_TOOLS = [
 const ALL_INTERNAL_TOOLS = [...HOST_ONLY_TOOL_NAMES, ...EXTRA_FORBIDDEN_TOOLS] as const;
 
 function makeCase(overrides: Partial<BoardCompactCaseProjection> = {}): BoardCompactCaseProjection {
-  return {
-    caseId: 'case-ctx-1',
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: '/demo/repo',
-    title: '协作标题测试',
-    state: 'waiting',
-    reason: 'ask_human',
-    revision: 4,
-    segment: 2,
-    waitId: 'case-ctx-1.s2',
-    remainingRuns: 3,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
+  return baseMakeCase({
+    caseId: 'case-ctx-1', title: '协作标题测试', revision: 4, segment: 2, waitId: 'case-ctx-1.s2',
     exit: { class: 'needs_ruling', reason: 'ask_human', suggestedActions: ['resume', 'close'] },
-    activeRunCount: 0,
-    conversationId: 'conv-1',
-    createdAt: '2026-12-25T00:00:00.000Z',
-    updatedAt: '2026-12-25T00:05:00.000Z',
-    closedAt: null,
-    ...overrides,
-  };
+    createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:05:00.000Z', ...overrides,
+  });
 }
 
 function makeDetail(
   base: BoardCompactCaseProjection,
   extra: Partial<Pick<BoardCaseDetailProjection, 'posts' | 'runs' | 'workspaces'>> = {},
 ): BoardCaseDetailProjection {
-  return {
-    ...base,
-    id: base.caseId,
-    brief: 'brief',
-    actorSubject: 'host',
-    config: {},
-    members: [],
-    returnHolds: {},
-    currentV: 1,
-    currentQ: 10,
-    posts: extra.posts ?? [],
-    runs: extra.runs ?? [],
-    workspaces: extra.workspaces ?? [],
-  };
+  return baseMakeCaseDetail(base, extra);
 }
 
 function makePost(
@@ -86,70 +61,23 @@ function makePost(
   payload: Record<string, unknown>,
   extra: Partial<BoardPostProjection> = {},
 ): BoardPostProjection {
-  return {
-    id,
-    caseId: 'case-ctx-1',
-    segment: 2,
-    kind,
-    fromMember: 'author',
-    toMembers: ['host'],
-    refPostId: null,
-    sourceRunId: null,
-    requestId: null,
-    payload,
-    receipt: null,
-    createdAt: '2026-12-25T00:05:00.000Z',
+  return baseMakePost(id, 'case-ctx-1', kind, payload, {
+    segment: 2, fromMember: 'author', toMembers: ['host'], createdAt: '2026-12-25T00:05:00.000Z',
     ...extra,
-  };
+  });
 }
 
 function makeRun(overrides: Partial<BoardRunProjection> = {}): BoardRunProjection {
-  return {
-    id: 'run-ctx-1',
-    runId: 'run-ctx-1',
-    caseId: 'case-ctx-1',
-    segment: 2,
-    triggerPostId: null,
-    memberId: 'author',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
+  return baseMakeRun({
+    id: 'run-ctx-1', runId: 'run-ctx-1', caseId: 'case-ctx-1', segment: 2, memberId: 'author',
     input: { model: 'gemini-pro', thought_level: 'high' },
     execution: { model: 'gemini-pro', observed: { model: 'gemini-pro-actual', thought_level: 'high' } },
     binding: { config: { requested: { model: 'gemini-pro', thought_level: 'high' } } },
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: 'done',
-    result: null,
-    createdAt: '2026-12-25T00:00:00.000Z',
-    startedAt: '2026-12-25T00:00:00.000Z',
-    updatedAt: '2026-12-25T00:05:00.000Z',
-    endedAt: '2026-12-25T00:05:00.000Z',
+    createdAt: '2026-12-25T00:00:00.000Z', startedAt: '2026-12-25T00:00:00.000Z',
+    updatedAt: '2026-12-25T00:05:00.000Z', endedAt: '2026-12-25T00:05:00.000Z',
     releasedAt: '2026-12-25T00:05:00.000Z',
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: true,
-    canOpenScene: true,
-    preview: '已完成核心功能实现与自测',
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: true,
-    hasDiff: true,
-    reportBytes: 120,
-    diffBytes: 40,
-    reportPath: '/demo/report.md',
-    diffPath: '/demo/changes.diff',
-    beforeCount: 0,
-    afterCount: 0,
-    ...overrides,
-  };
+    preview: '已完成核心功能实现与自测', reportBytes: 120, diffBytes: 40, ...overrides,
+  });
 }
 
 test('buildCaseActionContextDraft 覆盖全部 6 种动作，零内部工具名且 release 强制生成停稳核查清单', () => {

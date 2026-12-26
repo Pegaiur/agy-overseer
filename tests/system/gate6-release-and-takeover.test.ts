@@ -402,6 +402,31 @@ test('Gate 6 负向篡改验包：损坏 sha256、多/缺文件、disabled:false
       const remaining = fs.existsSync(cleanupOut) ? fs.readdirSync(cleanupOut) : [];
       assert.deepEqual(remaining, [], '验包失败后必须立即删除本次生成的 .zip 与 .zip.sha256');
     }
+
+    // 10. 压缩发行归档 dist/board.html 超 900 KiB UTF-8 实际字节预算被默认拦截，minified: false 放行
+    {
+      const caseDir = path.join(tmpRoot, 'board-over-900kib');
+      fs.mkdirSync(caseDir, { recursive: true });
+      const oversizedBoard = Buffer.concat([
+        Buffer.from('<!doctype html><meta charset="utf-8">', 'utf8'),
+        Buffer.alloc(900 * 1024, 0x61),
+      ]);
+      const entries = toInputEntries().map((e) =>
+        e.name === 'agy-overseer/dist/board.html' ? { name: e.name, data: oversizedBoard } : e,
+      );
+      const { archivePath, checksumPath } = writeTamperedArchiveWithValidChecksum(
+        caseDir,
+        created.archiveName,
+        createZipBuffer(entries),
+      );
+      assert.throws(
+        () => verifyReleaseArchive({ archivePath, checksumPath, profile: 'release' }),
+        /900 KiB 预算/,
+      );
+      assert.doesNotThrow(() =>
+        verifyReleaseArchive({ archivePath, checksumPath, profile: 'release', minified: false }),
+      );
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

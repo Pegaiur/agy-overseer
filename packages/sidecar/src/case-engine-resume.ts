@@ -3,12 +3,10 @@
 import type {
   ProtocolTurnContext,
   ResolvedResumePlan,
-  StorePort,
   TurnStage,
 } from '@ovsr/protocol';
 import type { FrozenDeliveryRef } from '@ovsr/drivers';
 import type {
-  CaseDetailView,
   ReserveCaseRunsInput,
   ReserveRunSpec,
   StoreHandle,
@@ -18,16 +16,11 @@ import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
 /** 查找 review_loop 上一次有效冻结交付（用于 rework 对比判定 rework_no_change）。 */
 export function findPreviousEffectiveFrozenDelivery(
-  store: StorePort,
+  store: StoreHandle,
   caseId: string,
   excludeRunId: string,
 ): FrozenDeliveryRef | null {
-  const fullStore = store as Partial<StoreHandle>;
-  const detail = (
-    fullStore.queryCaseDetailView
-      ? fullStore.queryCaseDetailView(caseId, { viewer: 'internal_gather', limit: 500 })
-      : store.queryCaseDetail(caseId)
-  ) as CaseDetailView | null;
+  const detail = store.queryCaseDetailAllPosts(caseId, { viewer: 'internal_gather' });
   if (!detail) return null;
 
   const candidates = detail.posts
@@ -73,7 +66,7 @@ export function buildReserveInputForResumePlan(params: {
   readonly worktreesDir?: string;
 }): ReserveCaseRunsInput {
   const { store, instanceId, caseId, segment, plan, message, worktreesDir } = params;
-  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 500 })!;
+  const caseDetail = store.queryCaseDetailAllPosts(caseId, { viewer: 'internal_gather' })!;
   const compiled = compilePlanFromCaseDetail(caseDetail);
   const memberById = new Map(compiled.members.map((m) => [m.id, m]));
 

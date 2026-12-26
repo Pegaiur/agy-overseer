@@ -1,6 +1,6 @@
 // packages/ui/src/components/TopBar.tsx — 顶部紧凑 KPI 状态脉冲条、双排筛选控制栏与告警/反馈横幅（零死按钮）
 
-import { OVERSEER_VERSION } from '@ovsr/protocol/ui';
+import { CANONICAL_DRIVER_IDS, OVERSEER_VERSION } from '@ovsr/protocol/ui';
 import type { BoardController } from '../controller.ts';
 import { isActiveRun, resolveUnresolvedRunIds } from '../formatters.ts';
 import type { BoardViewSnapshot } from '../state-store.ts';
@@ -10,7 +10,7 @@ export interface TopBarProps {
   readonly controller: BoardController;
 }
 
-const DEFAULT_ADAPTERS = ['agy-acp', 'codex-gpt', 'hermes-acp'] as const;
+const DEFAULT_ADAPTERS = CANONICAL_DRIVER_IDS;
 
 const STATUS_OPTIONS = [
   ['', '全部状态'],

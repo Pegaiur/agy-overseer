@@ -309,10 +309,10 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     makePost(nowMs, { id: 205, caseId: s2Case.caseId, segment: 2, kind: 'question', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -45), payload: { kind: 'ask_human', question: '两位评审均已提交独立盲审答卷。是否立即执行 **公开答卷（publish）**，或在公开前先补充边界用例？', options: [{ label: '立即公开盲审答卷', description: '广播两位评审意见并进入汇总结算' }, { label: '先补充边界单测再公开', description: '在当前工作树补齐回归用例后复核' }, '暂缓公开，等待人工补充需求'] } }),
   ];
 
-  // 3. unknown 未停稳占位 + STALE_CONTROL 停案演练
+  // 3. unknown 未停稳占位核查演练（零活跃隐藏停止按钮，引导挂载停稳核查清单与 release）
   const s3Case = makeCase(nowMs, {
     caseId: 'case-unknown-01', projectId: 'proj-audio', projectRoot: '/demo-workspace/audio-lab',
-    template: 'review_loop', title: '未停稳占位核查与 STALE_CONTROL 演练',
+    template: 'review_loop', title: '未停稳占位核查与释放占用演练',
     state: 'waiting', reason: 'unverified_stop_hold', revision: 5, segment: 2, activeRunCount: 0,
     unresolvedRunIds: ['run-unknown-01'],
     exit: { class: 'fault', reason: 'unverified_stop_hold', segment: 2, revision: 5, activeRunCount: 0, unresolvedRunIds: ['run-unknown-01'], suggestedActions: ['release', 'close'] },
@@ -502,8 +502,8 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       artifacts: {}, staleControlCases: [],
     },
     {
-      id: 'unknown-stale', label: '3. unknown 占位与 STALE_CONTROL',
-      hint: '点击顶部红色「⚠ 未停稳 1（已加载范围）」体验已加载范围定位；在 Case 详情核查 .ov-case-occupancy 红框与首次 STALE_CONTROL 冲突保护。',
+      id: 'unknown-stale', label: '3. unknown 占位核查与释放',
+      hint: '点击顶部红色「⚠ 未停稳 1（已加载范围）」体验定位；零活跃 waiting 隐藏「停止协作」，在 Case 详情核查 .ov-case-occupancy 红框与「挂载停稳核查清单 / release」。',
       instanceId: 'preview-inst-unknown', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
       activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 1, unresolvedUnknownCount: 1,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s3Ws],
@@ -511,16 +511,16 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       runDetails: { [s3RunUnknown.runId]: makeRunDetail(s3RunUnknown, 'waiting', s3Ws, '/demo-workspace/audio-lab') },
       caseDetails: {
         [s3Case.caseId]: makeCaseDetail(s3Case, {
-          brief: '点击「停止协作」首次将返回 STALE_CONTROL 并推进服务端 revision 至 6，自动刷新且保留冲突提示条；确认后再点一次可完成停止。',
+          brief: '当前无活跃运行（activeRunCount=0），不显示「停止协作」按钮；请通过顶栏「挂载停稳核查清单」或下方「释放占用（release）」完成人工停稳确认。',
           config: { stopGraceMs: 8000 }, members: [{ id: 'author', alias: '写作者', role: 'author', workerId: 'worker', adapter: 'agy-acp', model: 'gemini-helium', thoughtLevel: 'high', access: 'write', inlinePeer: true }],
           posts: [
             makePost(nowMs, { id: 301, caseId: s3Case.caseId, segment: 2, kind: 'brief', toMembers: ['author'], createdAt: isoAt(nowMs, -400), payload: { text: '执行写操作时遭遇停稳超时，已记录 `run-unknown-01` 占位。' } }),
-            makePost(nowMs, { id: 302, caseId: s3Case.caseId, segment: 2, kind: 'control', fromMember: null, sourceRunId: s3RunUnknown.runId, requestId: null, createdAt: isoAt(nowMs, -75), payload: { text: '当前 `revision=5`。点击「停止协作」验证首次 `STALE_CONTROL` 冲突告警与版本自动推进。', parsedAction: { ok: false, error: { code: 'STOP_WINDOW_EXPIRED', message: '停稳窗口超时，需人工核实后 release' } } } }),
+            makePost(nowMs, { id: 302, caseId: s3Case.caseId, segment: 2, kind: 'control', fromMember: null, sourceRunId: s3RunUnknown.runId, requestId: null, createdAt: isoAt(nowMs, -75), payload: { text: '当前 `revision=5`、无活跃运行。请在确认进程已停稳后于主对话执行 `overseer_case(action: "release")`。', parsedAction: { ok: false, error: { code: 'STOP_WINDOW_EXPIRED', message: '停稳窗口超时，需人工核实后 release' } } } }),
           ],
           runs: [toEmbeddedRun(s3RunUnknown)], workspaces: [s3Ws], currentV: 2,
         }),
       },
-      artifacts: {}, staleControlCases: [s3Case.caseId],
+      artifacts: {}, staleControlCases: [],
     },
     {
       id: 'large-artifact', label: '4. GFM 报告与多文件着色 Diff',
@@ -674,5 +674,116 @@ function buildWave4HardeningPreviewScenarios(
       },
       artifacts: {}, staleControlCases: [],
     },
+    buildSettleClarityPreviewScenario(nowMs, defaultWorkers),
   ];
+}
+
+function buildSettleClarityPreviewScenario(
+  nowMs: number,
+  defaultWorkers: readonly Readonly<Record<string, unknown>>[],
+): PreviewScenario {
+  const demoRepo = 'git:/demo-workspace/overseer-demo/.git';
+  const convId = 'd93f20c4-clarity-01';
+  const wsClarity = makeWs('ws-clarity-01', '/demo-workspace/worktrees/case-clarity-01', demoRepo, 'case-clarity-running', 'run-clarity-running', 'worktree', nowMs);
+
+  // 1) 异常阻断含服务端验证同态子因（零活跃无红停按钮、阻断于 HH:MM:SS、静态芯片 vs 详情实线按钮）
+  const cBlocked = makeCase(nowMs, {
+    caseId: 'case-clarity-blocked', template: 'single', title: '异常阻断含触发子因（零活跃无红停）',
+    state: 'waiting', reason: 'run_blocked', revision: 3, segment: 1, activeRunCount: 0, conversationId: convId,
+    updatedAt: isoAt(nowMs, -90),
+    exit: {
+      class: 'fault', reason: 'run_blocked', segment: 1, revision: 3, activeRunCount: 0,
+      triggerRunId: 'run-clarity-blocked', triggerRunStatus: 'blocked', triggerRunReason: 'interaction_unavailable',
+      suggestedActions: ['resume', 'close'],
+    },
+  });
+  const rBlocked = makeRun(nowMs, {
+    runId: 'run-clarity-blocked', caseId: cBlocked.caseId, caseTemplate: 'single', caseTitle: cBlocked.title,
+    memberId: 'author', adapter: 'agy-acp', status: 'blocked', reason: 'interaction_unavailable', canStop: false,
+    conversationId: convId, activityText: '已阻塞', preview: '权限请求被拒：需人工确认放行文件写入',
+    startedAt: isoAt(nowMs, -180), endedAt: isoAt(nowMs, -90), updatedAt: isoAt(nowMs, -90),
+  });
+
+  // 2) 同泳道在途 running（排在静默 waiting/converged 之前，且已完成子 Run 优先展示 preview 而非「执行完成」）
+  const cRunning = makeCase(nowMs, {
+    caseId: 'case-clarity-running', template: 'review_loop', title: '同泳道在途协作（应排在静默收敛前）',
+    state: 'running', revision: 2, segment: 2, activeRunCount: 1, conversationId: convId, updatedAt: isoAt(nowMs, -60),
+  });
+  const rRunning = makeRun(nowMs, {
+    runId: 'run-clarity-running', caseId: cRunning.caseId, caseTemplate: 'review_loop', caseTitle: cRunning.title,
+    segment: 2, memberId: 'author', adapter: 'agy-acp', status: 'running', canStop: true, conversationId: convId,
+    activityText: '正在核验 K-04/K-05 停控门禁与中文原因单测…', startedAt: isoAt(nowMs, -55), updatedAt: isoAt(nowMs, -5),
+  });
+  const rDonePreview = makeRun(nowMs, {
+    runId: 'run-clarity-done', caseId: cRunning.caseId, caseTemplate: 'review_loop', caseTitle: cRunning.title,
+    segment: 1, memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed',
+    reason: 'end_turn', canStop: false, ephemeral: true, canOpenScene: false, conversationId: convId,
+    activityText: '执行完成', preview: '初轮评审已通过：确认未破坏 29 项公开导出与 CSS 守卫',
+    startedAt: isoAt(nowMs, -240), endedAt: isoAt(nowMs, -150), updatedAt: isoAt(nowMs, -150),
+  });
+
+  // 3) 同泳道静默 waiting/converged（更新时间更晚，但按 4 档排序必须排在 running 之后，且零活跃无红停按钮）
+  const cConverged = makeCase(nowMs, {
+    caseId: 'case-clarity-converged', template: 'consult', title: '同泳道静默已收敛（排在在途运行后且无红停）',
+    state: 'waiting', reason: 'consult_gathered', revision: 2, segment: 1, activeRunCount: 0, conversationId: convId,
+    updatedAt: isoAt(nowMs, -12),
+    exit: { class: 'converged', reason: 'consult_gathered', segment: 1, revision: 2, activeRunCount: 0, suggestedActions: ['close', 'resume'] },
+  });
+
+  // 4) 盲审隐藏 Run 无原因泄漏（服务端省略 triggerRunReason，即使旧载荷带 reason 前端也不得渲染）
+  const cBlind = makeCase(nowMs, {
+    caseId: 'case-clarity-blind', template: 'review_loop', title: '盲审异常隐藏对照（零原因泄漏）',
+    state: 'waiting', reason: 'run_failed', revision: 2, segment: 1, activeRunCount: 0, conversationId: convId,
+    blindReviewPending: true, blockingBlind: { blocked: true, state: 'failed_incomplete', solicitPostId: 902 },
+    updatedAt: isoAt(nowMs, -110),
+    exit: { class: 'fault', reason: 'run_failed', segment: 1, revision: 2, activeRunCount: 0, suggestedActions: ['resume', 'close'] },
+  });
+  const rBlind = makeRun(nowMs, {
+    runId: 'run-clarity-blind', caseId: cBlind.caseId, caseTemplate: 'review_loop', caseTitle: null,
+    segment: 1, triggerPostId: 902, memberId: 'reviewer-blind', adapter: 'hermes-acp', purpose: 'review', access: 'read',
+    status: 'failed', reason: 'SECRET_BLIND_REASON_NEVER_LEAK', hidden: true, blindPending: true,
+    visibilityReason: 'blind_review_pending', activityText: 'SECRET_BLIND_ACT', preview: 'SECRET_BLIND_PREVIEW',
+    conversationId: convId, startedAt: isoAt(nowMs, -200), endedAt: isoAt(nowMs, -110), updatedAt: isoAt(nowMs, -110),
+  });
+
+  return {
+    id: 'settle-clarity', label: '9. 结算清晰度、4 档排序与零活跃禁停',
+    hint: '核验：阻断于 HH:MM:SS 与中文主因·子因、零活跃 waiting 无红停、running 排在静默 converged 前、已完成 Run 直出 preview、盲审隐藏 Run 零原因泄漏、列表静态芯片 vs 详情实线按钮。',
+    instanceId: 'preview-inst-clarity', conversationId: convId, hasConversationContext: true,
+    activeRunCount: 1, activeCaseCount: 1, waitingCaseCount: 3, unresolvedUnknownCount: 0,
+    workers: defaultWorkers, workersStatus: 'ok', workspaces: [wsClarity],
+    runPages: [[rRunning, rDonePreview, rBlocked, rBlind]],
+    casePages: [[cConverged, cRunning, cBlocked, cBlind]],
+    runDetails: {
+      [rBlocked.runId]: makeRunDetail(rBlocked, 'waiting', wsClarity),
+      [rRunning.runId]: makeRunDetail(rRunning, 'running', wsClarity),
+      [rDonePreview.runId]: makeRunDetail(rDonePreview, 'running', wsClarity),
+      [rBlind.runId]: makeRunDetail(rBlind, 'waiting', wsClarity),
+    },
+    caseDetails: {
+      [cBlocked.caseId]: makeCaseDetail(cBlocked, {
+        brief: '验证零活跃异常阻断 Case：顶栏与列表卡均不显示红停按钮，等待面板显示「子运行被阻断 · 需人工交互或权限未放行」与实线建议按钮。',
+        members: [{ id: 'author', alias: '执行席', role: 'author', adapter: 'agy-acp', access: 'write' }],
+        posts: [makePost(nowMs, { id: 901, caseId: cBlocked.caseId, kind: 'brief', toMembers: ['author'], payload: { text: '尝试写入工作区时遇到权限交互阻断。' } })],
+        runs: [toEmbeddedRun(rBlocked)], workspaces: [wsClarity], currentV: 0,
+      }),
+      [cRunning.caseId]: makeCaseDetail(cRunning, {
+        brief: '验证同泳道 4 档排序（fault/needs_ruling -> running -> 静默 converged）与已完成 Run 展示 preview。',
+        members: [{ id: 'author', role: 'author', adapter: 'agy-acp', access: 'write' }, { id: 'reviewer', role: 'reviewer', adapter: 'codex-gpt', access: 'read' }],
+        posts: [], runs: [toEmbeddedRun(rDonePreview), toEmbeddedRun(rRunning)], workspaces: [wsClarity], currentV: 1,
+      }),
+      [cConverged.caseId]: makeCaseDetail(cConverged, {
+        brief: '静默已收敛协作：无红停按钮，且即便更新时间最新也排在在途 running 之后。',
+        members: [{ id: 'advisor', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
+        posts: [], runs: [], workspaces: [], currentV: 1,
+      }),
+      [cBlind.caseId]: makeCaseDetail(cBlind, {
+        brief: '盲审隐藏对照：无论列表卡、附庸行还是 RunDetailView 均不暴露隐藏 Run 的 reason。',
+        members: [{ id: 'reviewer-blind', role: 'reviewer', adapter: 'hermes-acp', access: 'read' }],
+        posts: [makePost(nowMs, { id: 902, caseId: cBlind.caseId, kind: 'solicit', toMembers: ['reviewer-blind'], payload: { independentReview: true, text: '独立盲审征询' } })],
+        runs: [toEmbeddedRun(rBlind)], workspaces: [], currentQ: 902,
+      }),
+    },
+    artifacts: {}, staleControlCases: [],
+  };
 }

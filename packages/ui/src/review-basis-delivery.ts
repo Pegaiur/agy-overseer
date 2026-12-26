@@ -168,7 +168,10 @@ function resolveSettlementControlReasonForDelivery(
         ? (rawAnchor as Record<string, unknown>)
         : null;
     const anchorDeliveryId = anchorObj?.['deliveryPostId'];
-    const anchorRunId = readNonEmptyStr(anchorObj?.['triggerRunId']);
+    const anchorRunId =
+      readNonEmptyStr(anchorObj?.['sourceRunId']) ??
+      readNonEmptyStr(anchorObj?.['triggerRunId']);
+    if (anchorRunId !== null && blindSets.hiddenRunIds.has(anchorRunId)) continue;
     const matched =
       anchorDeliveryId === deliveryPostId ||
       (anchorRunId !== null && sourceRunIds.includes(anchorRunId));

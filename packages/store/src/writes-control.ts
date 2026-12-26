@@ -14,7 +14,7 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
+import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
 
 export interface ReserveStopInput {
   readonly requestId: string;

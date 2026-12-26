@@ -14,6 +14,7 @@ import {
 } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
 import {
+  canStopCase,
   extractSuggestedActions,
   formatCaseTemplateLabel,
   formatRunStatusLabel,
@@ -21,6 +22,10 @@ import {
   resolveCaseOccupancySummary,
   resolveUnresolvedRunIds,
 } from '../formatters.ts';
+import {
+  formatCaseExitSummary,
+  formatCaseStateLabel,
+} from '../reason-labels.ts';
 import {
   buildAskHumanContextDraft,
   buildCaseActionContextDraft,
@@ -94,6 +99,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
   }
 
   const exitDisplay = resolveCaseExitDisplay(compact);
+  const exitSummary = formatCaseExitSummary(compact);
   const unresolvedIds = resolveUnresolvedRunIds(compact);
   const suggested = extractSuggestedActions(compact);
   const postsIncomplete = snapshot.incompleteCaseDetailIds.includes(caseId);
@@ -236,7 +242,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
             >
               打开现场
             </button>
-            {compact.state !== 'closed' ? (
+            {canStopCase(compact) ? (
               <button
                 type="button"
                 className="ov-btn ov-btn-danger"
@@ -275,7 +281,9 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
             data-exit-class={exitDisplay.exitClass}
           >
             <h4>{exitDisplay.meta.waitingPanelTitle}</h4>
-            <p className="ov-waiting-reason">原因：{exitDisplay.reason}</p>
+            <p className="ov-waiting-reason" title={exitSummary?.rawTitle ?? exitDisplay.reason}>
+              原因：{exitSummary?.text ?? exitDisplay.reason}
+            </p>
             {full && (postsIncomplete || detailStale) ? (
               <p
                 className="ov-waiting-incomplete"
@@ -332,7 +340,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
                   <button
                     key={act.action}
                     type="button"
-                    className="ov-badge ov-suggested-badge ov-suggested-btn"
+                    className="ov-badge ov-suggested-btn"
                     data-suggested-action={act.action}
                     onClick={() => handleSuggestedAction(act.action)}
                   >
@@ -382,7 +390,9 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               <h4>协作概要</h4>
               <dl className="ov-kv">
                 <dt>模板 / 状态</dt>
-                <dd>{formatCaseTemplateLabel(compact.template)} / {compact.state}</dd>
+                <dd title={compact.state}>
+                  {formatCaseTemplateLabel(compact.template)} / {formatCaseStateLabel(compact.state)}
+                </dd>
                 <dt>版本 / 段号</dt>
                 <dd className="ov-mono">rev={compact.revision} · segment={compact.segment} · 剩余预算={compact.remainingRuns}</dd>
                 <dt>项目根目录</dt>

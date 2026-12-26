@@ -2,52 +2,22 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {
-  ContractError,
-  type DriverRunOutcomePort,
-  type DriverStartContextPort,
-  type WorkspaceProbeResult,
-} from '@ovsr/protocol';
-import { createSignalsStore, foldPathKey, realpathSafe } from '@ovsr/platform';
-import { openStore } from '@ovsr/store';
-import {
-  DriverRegistry,
-  createFakeDriver,
-  type FakeRunController,
-  type FakeRunScript,
-} from '@ovsr/drivers';
-import { CaseEngine, SidecarService } from '@ovsr/sidecar';
+import { ContractError, type WorkspaceProbeResult } from '@ovsr/protocol';
+import { foldPathKey } from '@ovsr/platform';
+import type { FakeRunScript } from '@ovsr/drivers';
 import { createMcpServer } from '@ovsr/mcp';
 import { createNonWorkerEnv } from '../support/test-env.ts';
+import {
+  makeFakeMember as mem,
+  makeGate3TempDir,
+  setupGate3Env,
+  waitUntilCondition as waitUntil,
+} from '../support/gate3-harness.ts';
 
 function makeTempDir(prefix: string): string {
-  return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 6_000, msg = '等待超时'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(msg);
-}
-
-function mem(
-  id: string,
-  role: 'author' | 'reviewer' | 'advisor' | 'participant' | 'worker',
-  access: 'read' | 'write',
-  extra: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return { id, role, profile: 'fake', adapter: 'fake', access, ...extra };
-}
-
-interface CapturedRun {
-  readonly ctrl: FakeRunController;
-  readonly ctx: DriverStartContextPort;
+  return makeGate3TempDir(prefix, true);
 }
 
 async function setupEnv(
@@ -58,93 +28,13 @@ async function setupEnv(
     readonly probeWorkspaceFn?: (cwd: string) => Promise<WorkspaceProbeResult>;
   } = {},
 ) {
-  const dir = makeTempDir(prefix);
-  const repoDir = path.join(dir, 'repo');
-  fs.mkdirSync(repoDir, { recursive: true });
-  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
-  const controllers = new Map<string, CapturedRun>();
-  const startedList: CapturedRun[] = [];
-  const scriptQueue: FakeRunScript[] = [];
-  const memberQueues = new Map<string, FakeRunScript[]>();
-
-  const fake = createFakeDriver({
-    id: 'fake',
+  return await setupGate3Env({
+    prefix,
+    realpathTempDir: true,
     capabilities: { stop: 'process', ...(options.inlinePeerCap ? { inlinePeer: true } : {}) },
-    onStart: async (ctrl, ctx) => {
-      const cap = { ctrl, ctx };
-      controllers.set(ctx.runId, cap);
-      startedList.push(cap);
-      await ctrl.triggerBeforeSend();
-      await ctrl.triggerStarted();
-      const mq = memberQueues.get(ctx.memberId);
-      const script =
-        (mq && mq.length > 0 ? mq.shift() : undefined) ??
-        scriptQueue.shift() ??
-        options.defaultScript ?? { autoSettle: false };
-      if (script.autoSettle && script.outcome) {
-        const out = script.outcome;
-        const finish = () => {
-          if (ctrl.settled) return;
-          ctrl.settle(out);
-        };
-        if (script.settleDelayMs && script.settleDelayMs > 0) {
-          setTimeout(finish, script.settleDelayMs);
-        } else {
-          setImmediate(finish);
-        }
-      }
-    },
-  });
-  const enqueueScript = (script: FakeRunScript) => {
-    scriptQueue.push(script);
-  };
-  const enqueueForMember = (memberId: string, script: FakeRunScript) => {
-    const list = memberQueues.get(memberId) ?? [];
-    list.push(script);
-    memberQueues.set(memberId, list);
-  };
-  const settleRun = (runId: string, outcome: DriverRunOutcomePort) => {
-    const cap = controllers.get(runId);
-    assert.ok(cap, `找不到控制器：${runId}`);
-    cap.ctrl.settle(outcome);
-  };
-
-  const drivers = new DriverRegistry();
-  drivers.registerAdapter(fake);
-  const signals = createSignalsStore(path.join(dir, 'signals'));
-  const engine = new CaseEngine({
-    instanceId: `sc-${prefix}`,
-    store,
-    drivers,
-    signals,
-    runsDir: path.join(dir, 'runs'),
-  });
-  const service = new SidecarService({
-    engine,
-    store,
-    drivers,
+    defaultScript: options.defaultScript,
     probeWorkspaceFn: options.probeWorkspaceFn,
   });
-  const cleanup = async () => {
-    await engine.disposeAll();
-    store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  };
-  return {
-    dir,
-    repoDir,
-    store,
-    fake,
-    controllers,
-    startedList,
-    enqueueScript,
-    enqueueForMember,
-    settleRun,
-    drivers,
-    engine,
-    service,
-    cleanup,
-  };
 }
 
 test('Rework-1：review_loop 生产阶段 handover 不得标记 effective 交付或推进 current_v，交接预算不足回落 waiting 且 close 不可采纳', async () => {

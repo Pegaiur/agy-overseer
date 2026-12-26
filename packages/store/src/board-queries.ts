@@ -1,6 +1,7 @@
 // packages/store/src/board-queries.ts — Store 看板双游标 Keyset 分页（listBoard）与看板详情查询
 
 import {
+  CANONICAL_DRIVER_IDS,
   CASE_STATES,
   ContractError,
   ERROR_CODES,
@@ -27,6 +28,7 @@ import {
   type BoardCursorPayload,
 } from './board-cursor.ts';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { normalizeDeliveryPayloadOnRead } from './legacy-payloads.ts';
 
 export {
   BOARD_MAX_CURSOR_LENGTH,
@@ -37,6 +39,10 @@ export {
   resolveBoardWorkspaceMatchPaths,
   type BoardCursorPayload,
 } from './board-cursor.ts';
+import {
+  buildTriggerRunMapFromRows,
+  projectCompactCasesBatch,
+} from './board-exit-projection.ts';
 import {
   mapBoardWorkspaceRow,
   projectBoardRun,
@@ -63,7 +69,7 @@ const PATH_FILTER_BATCH_MIN = 64;
 
 const RUN_STATUS_SET: ReadonlySet<string> = new Set(RUN_STATUSES);
 const CASE_STATE_SET: ReadonlySet<string> = new Set(CASE_STATES);
-const VALID_ADAPTERS: ReadonlySet<string> = new Set(['agy-acp', 'codex-gpt', 'hermes-acp']);
+const VALID_ADAPTERS: ReadonlySet<string> = new Set(CANONICAL_DRIVER_IDS);
 
 export interface ListBoardOptions {
   readonly scope?: 'all' | 'conversation';
@@ -430,9 +436,7 @@ export function listBoardRead(
     });
   });
 
-  const cases: BoardCompactCaseProjection[] = pageCaseRows.map((c) =>
-    projectCompactCase(db, c, getVis(String(c['id']))),
-  );
+  const cases: BoardCompactCaseProjection[] = projectCompactCasesBatch(db, pageCaseRows, getVis);
 
   // --- 4. 全局范围计数（独立于 status）与同筛选口径分页总数 ---
   const counts = computeBoardCounts({
@@ -559,11 +563,11 @@ export function queryBoardCaseDetailRead(
   }
 
   const vis = buildBlindVisibilityContext(db, caseId);
-  const compact = projectCompactCase(db, row, vis);
-
   const runRows = db
     .prepare(`SELECT * FROM runs WHERE case_id = ? ORDER BY segment ASC, created_at ASC, id ASC`)
     .all(caseId) as Array<Record<string, unknown>>;
+  const triggerRunMap = buildTriggerRunMapFromRows(runRows);
+  const compact = projectCompactCase(db, row, vis, { triggerRunMap });
   const postRows = db
     .prepare(`SELECT * FROM posts WHERE case_id = ? AND id > ? ORDER BY id ASC LIMIT ?`)
     .all(caseId, afterPostId, limit) as Array<Record<string, unknown>>;
@@ -582,7 +586,9 @@ export function queryBoardCaseDetailRead(
     const basePayload =
       viewer !== 'internal_gather' && kind === 'control'
         ? sanitizeControlPayloadForExternal(rawPayload)
-        : rawPayload;
+        : kind === 'delivery'
+          ? normalizeDeliveryPayloadOnRead(rawPayload)
+          : rawPayload;
     return filterPostForViewer(
       {
         id: Number(p['id']),

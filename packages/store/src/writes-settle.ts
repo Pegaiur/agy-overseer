@@ -13,88 +13,30 @@ import {
   type StoreRecoverPortResult,
   type StoreSettlementPortInput,
   type StoreSettlementPortResult,
-  type TerminalRunStatus,
 } from '@ovsr/protocol';
-import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
-  mergePatchObject,
   parseJsonObject,
   requireNonEmptyString,
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { recordDeferredPeerFailure } from './writes-case-reserve.ts';
+import {
+  getPendingWakeLogicalId,
+  normalizePendingWakeEntry,
+  normalizePendingWakesList,
+} from './legacy-payloads.ts';
+import {
+  applySettledRunRowInTx,
+  formatTerminalRunActivityText,
+  mergeResultWithForcedUnknownDiagnostics,
+  queryUnresolvedUnknownRunIds,
+  recordDeferredPeerFailure,
+  resolveEffectiveRunSettlement,
+} from './writes-primitives.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
-import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
-import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface CommitSettlementInput extends StoreSettlementPortInput {
   readonly now?: string;
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-/**
- * Store 独立强降 unknown 时保留既有 result_json，仅在尚未记录 originalStatus 且存在明确前序状态/原因时补记
- * （绝不覆写驱动或 Sidecar 已落盘的最早诊断，也绝不推造无证据的历史）。
- */
-export function mergeResultWithForcedUnknownDiagnostics(
-  baseResult: Readonly<Record<string, unknown>>,
-  patch: Readonly<Record<string, unknown>>,
-  prior: {
-    readonly status?: string | null;
-    readonly reason?: string | null;
-  },
-): Record<string, unknown> {
-  const merged = mergePatchObject(baseResult, patch);
-  const existingOrigStatus = nonEmptyString(merged['originalStatus']);
-  if (!existingOrigStatus) {
-    const priorStatus = nonEmptyString(prior.status);
-    const priorReason = nonEmptyString(prior.reason);
-    const existingOrigReason = nonEmptyString(merged['originalReason']);
-    if (priorStatus) {
-      merged['originalStatus'] = priorStatus;
-    }
-    if (!existingOrigReason && priorReason) {
-      merged['originalReason'] = priorReason;
-    }
-  }
-  return merged;
-}
-
-/** 将 Run 终态收口为可读中文终态文案（盲审未公开屏蔽仍由 visibility.ts 读层统一覆盖）。 */
-export function formatTerminalRunActivityText(
-  status: TerminalRunStatus,
-  adapter: string,
-): string {
-  switch (status) {
-    case 'completed':
-      return adapter === 'codex-gpt' ? 'GPT 回复已完成' : '执行完成';
-    case 'failed':
-      return '执行失败';
-    case 'cancelled':
-      return '已取消';
-    case 'blocked':
-      return '已阻塞';
-    case 'unknown':
-      return '状态待核实';
-  }
-}
-
-export function queryUnresolvedUnknownRunIds(
-  db: SqliteDatabaseLike,
-  caseId: string,
-): string[] {
-  const rows = db
-    .prepare(
-      `SELECT id FROM runs
-       WHERE case_id = ? AND status = 'unknown' AND released_at IS NULL
-       ORDER BY created_at ASC, id ASC`,
-    )
-    .all(caseId) as Array<{ id: string }>;
-  return rows.map((r) => r.id);
 }
 
 /**
@@ -175,107 +117,59 @@ export function commitRunSettlementAndAdvanceTx(
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到所属 Case：${run.case_id}`);
     }
 
-    // cancelled_before_send 仅限 send_state === 'none'；
-    // preStartBlocked 覆盖未发送（none）及已 bound 但未启动（started_at IS NULL && turn_id IS NULL，如 Codex 发前连续性阻断），
-    // 且 unknown 永不退款、不改写 send_state、不同步新派生排他键
-    const requestedCancelledBeforeSend =
-      input.status === 'cancelled' && input.reason === 'cancelled_before_send';
-    const isCancelledBeforeSend =
-      requestedCancelledBeforeSend && run.send_state === 'none';
-    const isUnstartedBound =
-      run.send_state === 'bound' && run.started_at === null && run.turn_id === null;
-    const isPreStartBlocked =
-      input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
-    // 任何非空且未停稳的 stopEvidence 均强制降 unknown 保留占位（未启动证据已由 isStopEvidenceSettled 判为 true，绝不对 cancelled_before_send 豁免）
-    const hasUnsettledEvidence =
-      input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
+    const settlement = resolveEffectiveRunSettlement({
+      runSendState: run.send_state,
+      runStartedAt: run.started_at,
+      runTurnId: run.turn_id,
+      requestedStatus: input.status,
+      requestedReason: input.reason,
+      preStartBlocked: input.preStartBlocked,
+      stopEvidence: input.stopEvidence,
+    });
+    const {
+      effectiveStatus,
+      effectiveReason,
+      isUnknown,
+      isCancelledBeforeSend,
+      isPreStartBlocked,
+    } = settlement;
 
-    const preReason: string | null =
-      requestedCancelledBeforeSend && !isCancelledBeforeSend
-        ? 'cancelled_after_send'
-        : (input.reason ?? null);
-    let effectiveStatus: TerminalRunStatus = input.status;
-    let effectiveReason: string | null = preReason;
-    if (hasUnsettledEvidence) {
-      effectiveStatus = 'unknown';
-      effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
-    }
-
-    const effectiveBindingPatch =
-      run.send_state === 'none' || isPreStartBlocked
-        ? stripDeliveredBindingKeys(input.bindingPatch)
-        : input.bindingPatch;
-    const mergedBinding = cleanPendingThreadOnRealBind(
-      mergePatchObject(parseJsonObject(run.binding_json), effectiveBindingPatch),
-      effectiveBindingPatch,
-    );
     const resultPatch = {
       ...(input.result ?? {}),
       ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
       ...(input.ovsrAction !== undefined ? { ovsrAction: input.ovsrAction } : {}),
     };
-    const mergedResult =
-      hasUnsettledEvidence && input.status !== 'unknown'
-        ? mergeResultWithForcedUnknownDiagnostics(parseJsonObject(run.result_json), resultPatch, {
-            status: input.status,
-            reason: preReason,
-          })
-        : mergePatchObject(parseJsonObject(run.result_json), resultPatch);
-
-    const isUnknown = effectiveStatus === 'unknown';
-    const releasedAt = isUnknown ? null : now;
-    const synced = syncRunBindingColumns(db, run, mergedBinding, {
-      enforceConflictCheck: isUnknown,
-      skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
+    applySettledRunRowInTx(db, {
+      run,
+      settlement,
+      bindingPatch: input.bindingPatch,
+      resultPatch,
+      caseState: caseRow.state,
+      now,
     });
-
-    db.prepare(
-      `UPDATE runs
-       SET status = ?,
-           reason = ?,
-           activity_text = ?,
-           execution_json = ?,
-           binding_json = ?,
-           session_key = ?,
-           turn_id = ?,
-           result_json = ?,
-           updated_at = ?,
-           ended_at = ?,
-           released_at = ?
-       WHERE id = ?`,
-    ).run(
-      effectiveStatus,
-      effectiveReason,
-      formatTerminalRunActivityText(effectiveStatus, run.adapter),
-      synced.executionJson,
-      JSON.stringify(mergedBinding),
-      synced.sessionKey,
-      synced.turnId,
-      JSON.stringify(mergedResult),
-      now,
-      now,
-      releasedAt,
-      run.id,
-    );
-
-    // 资源释放：unknown 严禁释放 writer_run_id / session_key / memory_key 且绝不退款
-    if (!isUnknown && run.workspace_id) {
-      db.prepare(
-        `UPDATE workspaces
-         SET writer_run_id = NULL, updated_at = ?
-         WHERE id = ? AND writer_run_id = ?`,
-      ).run(now, run.workspace_id, run.id);
-    }
 
     const shouldRefund =
       !isUnknown && (input.refundBudget === true || isPreStartBlocked || isCancelledBeforeSend);
     const nextRemainingRuns = shouldRefund ? caseRow.remaining_runs + 1 : caseRow.remaining_runs;
 
+    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
+    const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
+    const decision = decideSingleSettlement({
+      runId: run.id,
+      runStatus: effectiveStatus,
+      runReason: effectiveReason,
+      ovsrAction: input.ovsrAction,
+      stoppedDuringSettlement,
+      unresolvedRunIds,
+    });
+    const isEffectiveSingleDelivery =
+      decision.nextCaseState === 'closed' && decision.reason === 'single_completed';
+
     let nextCurrentV = caseRow.current_v;
     const writeDelivery =
       !isPreStartBlocked &&
-      input.deliveryPayload !== null &&
-      (!isCancelledBeforeSend || input.deliveryPayload !== undefined);
+      !isCancelledBeforeSend &&
+      input.deliveryPayload !== null;
 
     if (writeDelivery) {
       const deliveryBody: Record<string, unknown> = input.deliveryPayload
@@ -283,25 +177,28 @@ export function commitRunSettlementAndAdvanceTx(
             ...input.deliveryPayload,
             runId: run.id,
             status: effectiveStatus,
+            effective: isEffectiveSingleDelivery,
             ...(effectiveReason !== null ? { reason: effectiveReason } : {}),
           }
         : {
             runId: run.id,
             status: effectiveStatus,
             reason: effectiveReason,
+            effective: isEffectiveSingleDelivery,
             ...(input.ovsrAction ? { ovsrAction: input.ovsrAction } : {}),
           };
-      db.prepare(
-        `INSERT INTO posts (
-           case_id, segment, kind, from_member, to_members_json,
-           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-         ) VALUES (?, ?, 'delivery', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
-      ).run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify(deliveryBody), now);
-      nextCurrentV += 1;
+      const dIns = db
+        .prepare(
+          `INSERT INTO posts (
+             case_id, segment, kind, from_member, to_members_json,
+             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+           ) VALUES (?, ?, 'delivery', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
+        )
+        .run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify(deliveryBody), now);
+      if (isEffectiveSingleDelivery) {
+        nextCurrentV = Number(dIns.lastInsertRowid);
+      }
     }
-
-    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
-    const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
 
     // single 模板合法 ask_human：原子落盘 question 帖保留完整问题与选项
     if (
@@ -331,15 +228,6 @@ export function commitRunSettlementAndAdvanceTx(
         now,
       );
     }
-
-    const decision = decideSingleSettlement({
-      runId: run.id,
-      runStatus: effectiveStatus,
-      runReason: effectiveReason,
-      ovsrAction: input.ovsrAction,
-      stoppedDuringSettlement,
-      unresolvedRunIds,
-    });
 
     const nextRevision = caseRow.revision + 1;
     const closedAt = decision.nextCaseState === 'closed' ? now : null;
@@ -475,9 +363,16 @@ export function recoverTx(
 
     const runningCases = db
       .prepare(
-        `SELECT id, template, segment, revision, config_json FROM cases WHERE state = 'running' ORDER BY id ASC`,
+        `SELECT id, template, segment, revision, config_json, updated_at FROM cases WHERE state = 'running' ORDER BY id ASC`,
       )
-      .all() as Array<{ id: string; template: CaseTemplate; segment: number; revision: number; config_json: string }>;
+      .all() as Array<{
+      id: string;
+      template: CaseTemplate;
+      segment: number;
+      revision: number;
+      config_json: string;
+      updated_at: string;
+    }>;
 
     const recoveredCaseIds: string[] = [];
     const emittedWakes: PendingWake[] = [];
@@ -506,43 +401,41 @@ export function recoverTx(
           ...(caseOrphans[0] ? { sourceRunId: caseOrphans[0] } : {}),
         },
       });
-      const existingWakes = Array.isArray(config['pendingWakes'])
-        ? (config['pendingWakes'] as PendingWake[])
-        : [];
-      const existingWakeKeys = new Set(existingWakes.map((w) => w.key));
+      const existingWakes = normalizePendingWakesList(config['pendingWakes'], c.id, c.updated_at);
+      const existingLogicalIds = new Set(existingWakes.map(getPendingWakeLogicalId));
       const newWakes: PendingWake[] = [];
 
       for (const orphanRunId of caseOrphans) {
-        const runWakeKey = `run:${orphanRunId}:unknown`;
-        if (!existingWakeKeys.has(runWakeKey)) {
-          const wake: PendingWake = {
-            key: runWakeKey,
-            scope: 'run',
-            runId: orphanRunId,
-            status: 'unknown',
-            reason: 'handle_lost',
-            createdAt: now,
-          };
+        const wake: PendingWake = {
+          key: `run:${orphanRunId}:unknown`,
+          scope: 'run',
+          runId: orphanRunId,
+          status: 'unknown',
+          reason: 'handle_lost',
+          createdAt: now,
+        };
+        const logicalId = getPendingWakeLogicalId(wake);
+        if (!existingLogicalIds.has(logicalId)) {
           newWakes.push(wake);
-          existingWakeKeys.add(runWakeKey);
+          existingLogicalIds.add(logicalId);
         }
       }
 
       const waitId = `${c.id}.s${c.segment}`;
-      const segWakeKey = `segment:${waitId}:r${nextRevision}`;
-      if (!existingWakeKeys.has(segWakeKey)) {
-        const wake: PendingWake = {
-          key: segWakeKey,
-          scope: 'segment',
-          waitId,
-          caseId: c.id,
-          segment: c.segment,
-          status: 'awaiting_human',
-          reason: caseReason,
-          createdAt: now,
-        };
-        newWakes.push(wake);
-        existingWakeKeys.add(segWakeKey);
+      const segWake: PendingWake = {
+        key: `segment:${waitId}:r${nextRevision}`,
+        scope: 'segment',
+        waitId,
+        caseId: c.id,
+        segment: c.segment,
+        status: 'awaiting_human',
+        reason: caseReason,
+        createdAt: now,
+      };
+      const segLogicalId = getPendingWakeLogicalId(segWake);
+      if (!existingLogicalIds.has(segLogicalId)) {
+        newWakes.push(segWake);
+        existingLogicalIds.add(segLogicalId);
       }
 
       const updatedConfig = {
@@ -602,27 +495,26 @@ export function recoverTx(
     for (const [orphanCaseId, caseOrphans] of orphansByCase.entries()) {
       if (recoveredCaseSet.has(orphanCaseId)) continue;
       const cRow = db
-        .prepare(`SELECT id, config_json FROM cases WHERE id = ?`)
-        .get(orphanCaseId) as { id: string; config_json: string } | undefined;
+        .prepare(`SELECT id, config_json, updated_at FROM cases WHERE id = ?`)
+        .get(orphanCaseId) as { id: string; config_json: string; updated_at: string } | undefined;
       if (!cRow) continue;
       const config = parseJsonObject(cRow.config_json);
-      const existingWakes = Array.isArray(config['pendingWakes'])
-        ? (config['pendingWakes'] as PendingWake[])
-        : [];
-      const existingKeys = new Set(existingWakes.map((w) => w.key));
+      const existingWakes = normalizePendingWakesList(config['pendingWakes'], cRow.id, cRow.updated_at);
+      const existingLogicalIds = new Set(existingWakes.map(getPendingWakeLogicalId));
       const extraWakes: PendingWake[] = [];
       for (const orphanRunId of caseOrphans) {
-        const key = `run:${orphanRunId}:unknown`;
-        if (existingKeys.has(key)) continue;
-        extraWakes.push({
-          key,
+        const wake: PendingWake = {
+          key: `run:${orphanRunId}:unknown`,
           scope: 'run',
           runId: orphanRunId,
           status: 'unknown',
           reason: 'handle_lost',
           createdAt: now,
-        });
-        existingKeys.add(key);
+        };
+        const logicalId = getPendingWakeLogicalId(wake);
+        if (existingLogicalIds.has(logicalId)) continue;
+        extraWakes.push(wake);
+        existingLogicalIds.add(logicalId);
       }
       if (extraWakes.length > 0) {
         db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
@@ -676,19 +568,34 @@ export function clearPendingWakesTx(
   const now = input.now ?? new Date().toISOString();
   runImmediateTransaction(db, () => {
     const row = db
-      .prepare(`SELECT config_json FROM cases WHERE id = ?`)
-      .get(input.caseId) as { config_json: string } | undefined;
+      .prepare(`SELECT config_json, updated_at FROM cases WHERE id = ?`)
+      .get(input.caseId) as { config_json: string; updated_at: string } | undefined;
     if (!row) {
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${input.caseId}`);
     }
     const config = parseJsonObject(row.config_json);
-    const existing = Array.isArray(config['pendingWakes'])
-      ? (config['pendingWakes'] as PendingWake[])
+    const rawExisting = Array.isArray(config['pendingWakes'])
+      ? (config['pendingWakes'] as unknown[])
       : [];
-    const remaining =
-      input.wakeKeys === undefined
-        ? []
-        : existing.filter((w) => !input.wakeKeys!.includes(w.key));
+    let remaining: PendingWake[];
+    if (input.wakeKeys === undefined) {
+      remaining = [];
+    } else {
+      const wakeKeySet = new Set(input.wakeKeys);
+      remaining = [];
+      for (const raw of rawExisting) {
+        const rawKey =
+          raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>)['key'] === 'string'
+            ? ((raw as Record<string, unknown>)['key'] as string)
+            : null;
+        const normalized = normalizePendingWakeEntry(raw, input.caseId, row.updated_at);
+        if (!normalized) continue;
+        if (wakeKeySet.has(normalized.key) || (rawKey !== null && wakeKeySet.has(rawKey))) {
+          continue;
+        }
+        remaining.push(normalized);
+      }
+    }
     const updated = { ...config, pendingWakes: remaining };
     db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
       JSON.stringify(updated),

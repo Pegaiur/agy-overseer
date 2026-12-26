@@ -440,7 +440,7 @@ html, body {
 .ov-tone-red, .ov-badge[data-exit-class="fault"] { color: var(--ov-red); background: var(--ov-red-bg); }
 .ov-tone-info { color: var(--ov-info); background: var(--ov-info-bg); }
 .ov-tone-neutral, .ov-badge[data-exit-class="interrupted"] { color: var(--ov-text-muted); background: var(--ov-neutral-bg); }
-.ov-suggested-badge { border: 1px dashed var(--ov-accent-border); color: var(--ov-accent-text); background: var(--ov-accent-bg); }
+.ov-suggested-chip { border: 1px solid var(--ov-border-soft); color: var(--ov-text-muted); background: var(--ov-surface-alt); font-weight: 500; }
 .ov-badge.ov-conv-tag-current { background: var(--ov-accent-solid); color: var(--ov-accent-on-solid); }
 .ov-badge.ov-conv-tag-ovsr { background: var(--ov-surface); color: var(--ov-text-muted); border: 1px solid var(--ov-border); }
 .ov-chip.ov-conv-short-id, .ov-chip.ov-run-segment { color: var(--ov-text-subtle); }
@@ -507,8 +507,16 @@ html, body {
 .ov-blind-shield { padding: 11px 13px; border-radius: 8px; border: 1px dashed var(--ov-amber-border); background: var(--ov-amber-bg); color: var(--ov-amber); font-size: 12.5px; font-weight: 600; }
 .ov-blind-notice { margin: 0; font-size: 12px; color: var(--ov-amber); font-weight: 600; }
 
-.ov-suggested-btn { cursor: pointer; font: inherit; font-size: 11px; font-weight: 600; }
-.ov-suggested-btn:hover { border-color: var(--ov-accent); box-shadow: 0 0 0 1px var(--ov-accent-border); }
+.ov-suggested-btn {
+  cursor: pointer; font: inherit; font-size: 11px; font-weight: 600;
+  border: 1px solid var(--ov-accent-border); color: var(--ov-accent-text); background: var(--ov-accent-bg);
+  transition: border-color 120ms, background-color 120ms, box-shadow 120ms;
+}
+.ov-suggested-btn:hover {
+  border-color: var(--ov-accent);
+  background: color-mix(in srgb, var(--ov-accent) 20%, transparent);
+  box-shadow: 0 0 0 1px var(--ov-accent-border);
+}
 .ov-timeline-segments { display: flex; flex-direction: column; gap: 12px; }
 .ov-timeline-segment { display: flex; flex-direction: column; gap: 7px; }
 .ov-timeline-seg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 4px; border-bottom: 1px dashed var(--ov-border); }

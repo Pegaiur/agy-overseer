@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   OVERSEER_VERSION,
   buildMcpErrorResultBranch,
+  sanitizeConversationId,
   type CaseStatusSnapshotPort,
   type PluginProfile,
   type RequestSnapshotPort,
@@ -128,14 +129,6 @@ const META_CONVERSATION_ID_KEYS = [
   'antigravity.google/parent_conversation_id',
   'conversationId',
 ] as const;
-const META_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
-
-function sanitizeMetaConversationId(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || META_CONTROL_CHAR_RE.test(raw)) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > 256 || /\s/.test(trimmed)) return undefined;
-  return trimmed;
-}
 
 /** 按 Antigravity 实机 _meta 优先级安全提取会话标识，静默忽略未知键并拒绝控制字符与内部空白。 */
 export function resolveActorFromParams(
@@ -149,7 +142,7 @@ export function resolveActorFromParams(
   let metaConv: string | undefined;
   if (meta) {
     for (const key of META_CONVERSATION_ID_KEYS) {
-      const candidate = sanitizeMetaConversationId(meta[key]);
+      const candidate = sanitizeConversationId(meta[key]);
       if (candidate !== undefined) {
         metaConv = candidate;
         break;
@@ -230,6 +223,9 @@ export function resolveIpcTimeoutMs(
     if (view === 'reconcile') {
       return Math.max(DEFAULT_IPC_READ_TIMEOUT_MS, DEFAULT_IPC_RECONCILE_TIMEOUT_MS);
     }
+  }
+  if (op === 'open_board' || (op === 'board_list' && context?.input?.['includeCatalog'] !== false)) {
+    return computeProbeBackedTimeoutMs(DEFAULT_IPC_READ_TIMEOUT_MS);
   }
   return DEFAULT_IPC_READ_TIMEOUT_MS;
 }
@@ -453,7 +449,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_query': {
         const input = validateQueryInput(rawArgs);
         try {
-          const data = await callSidecar('query', input, { isWrite: false, signal });
+          const data = await callSidecar('query', input, { isWrite: false, signal, actor });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
           if (signal?.aborted && err instanceof ContractError && err.reason === 'aborted') {

@@ -501,3 +501,85 @@ test('agy-acp session/new 缺失 model 选项时启前 Fail-Closed 阻断（bloc
     cleanupDir(dir);
   }
 });
+
+test('C8-4 回归：agy-acp 缺 exe 直接 preStartBlocked 不建目录且零 spawn；onBound 拿到 acpSessionId 前不含 sessionKey', async () => {
+  const dir = makeTempDir('ovsr-acp-c84-');
+  const workDir = path.join(dir, 'work');
+  const baseTemp = path.join(dir, 'wt-base');
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    // 1. 未传 buildSpawnSpec 且 resolveExe 返回 null -> 直接 blocked/executable_not_found + preStartBlocked，不建目录不 spawn
+    let spawnCalled = false;
+    const missingDriver = createAgyAcpDriver({
+      baseTempDir: baseTemp,
+      resolveExe: () => null,
+      spawnFn: (() => {
+        spawnCalled = true;
+        throw new Error('should not spawn when executable missing');
+      }) as never,
+    });
+    const missingHandle = await missingDriver.start(
+      baseContext({
+        runId: 'run-missing-exe-1',
+        caseId: 'case-missing-exe',
+        cwd: workDir,
+        memberSlot: 1,
+        keepSessionDir: true,
+      }),
+    );
+    const missingOut = await missingHandle.wait();
+    assert.equal(spawnCalled, false);
+    assert.equal(missingOut.status, 'blocked');
+    assert.equal(missingOut.reason, 'executable_not_found');
+    assert.equal(missingOut.preStartBlocked, true);
+    assert.deepEqual(missingOut.result?.['warnings'], ['agy_not_installed']);
+    assert.equal(
+      fs.existsSync(computePersistentGeminiDir(baseTemp, 'case-missing-exe', 1)),
+      false,
+      '缺 exe 阻断时严禁提前创建持久目录',
+    );
+    assert.equal(
+      fs.existsSync(computeTempGeminiDir(baseTemp, 'run-missing-exe-1')),
+      false,
+      '缺 exe 阻断时严禁提前创建临时目录',
+    );
+
+    // 2. 正常启动时 onBound 在拿到 acpSessionId 前严禁含 sessionKey；拿到 acpSessionId 后于 beforeSend/started/结算补丁成对写入
+    const stages: Array<{ stage: string; binding: Record<string, unknown> }> = [];
+    const okDriver = makeFakeAgyDriver(baseTemp, { promptReplyText: 'c84 ok' });
+    const expectedKey = computePersistentSessionKey('case-c84-bind', 3);
+    const okHandle = await okDriver.start(
+      baseContext({
+        runId: 'run-c84-bind',
+        caseId: 'case-c84-bind',
+        cwd: workDir,
+        memberSlot: 3,
+        sessionKey: expectedKey,
+        keepSessionDir: true,
+        hooks: {
+          onBound: (b) => { stages.push({ stage: 'bound', binding: { ...b } }); },
+          onBeforeSend: (p) => { stages.push({ stage: 'beforeSend', binding: { ...(p?.binding ?? {}) } }); },
+          onStarted: (p) => { stages.push({ stage: 'started', binding: { ...(p?.binding ?? {}) } }); },
+        },
+      }),
+    );
+    const okOut = await okHandle.wait();
+    assert.equal(okOut.status, 'completed');
+
+    const bound = stages.find((s) => s.stage === 'bound')?.binding ?? {};
+    const beforeSend = stages.find((s) => s.stage === 'beforeSend')?.binding ?? {};
+    const started = stages.find((s) => s.stage === 'started')?.binding ?? {};
+
+    assert.equal('acpSessionId' in bound, false);
+    assert.equal('sessionKey' in bound, false, 'onBound 拿到 acpSessionId 前严禁提前写入 sessionKey');
+    assert.equal(beforeSend['acpSessionId'], 'acp-sess-1');
+    assert.equal(beforeSend['sessionKey'], expectedKey);
+    assert.equal(started['acpSessionId'], 'acp-sess-1');
+    assert.equal(started['sessionKey'], expectedKey);
+    assert.equal(okOut.bindingPatch?.['acpSessionId'], 'acp-sess-1');
+    assert.equal(okOut.bindingPatch?.['sessionKey'], expectedKey);
+  } finally {
+    cleanupDir(dir);
+  }
+});

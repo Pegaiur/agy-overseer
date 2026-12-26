@@ -10,7 +10,12 @@ import {
   isRunBlindHiddenWithDetail,
   type UiBlindHiddenSets,
 } from './blind-visibility.ts';
-import { isActiveRun, parseTimestampMs, resolveUnresolvedRunIds } from './formatters.ts';
+import {
+  isActiveRun,
+  parseTimestampMs,
+  resolveCaseExitDisplay,
+  resolveUnresolvedRunIds,
+} from './formatters.ts';
 import {
   HISTORY_RECENT_WINDOW,
   type BoardFilters,
@@ -157,16 +162,48 @@ function entryConversationId(entry: ConversationLaneEntry): string | null {
   );
 }
 
-function entryPriorityRank(entry: ConversationLaneEntry): number {
-  if (entry.kind === 'case_group') {
-    if (entry.caseItem.state === 'waiting') return 0;
-    if (entry.caseItem.state === 'running' || entry.activeRuns.length > 0) return 1;
+function waitingCasePriorityRank(caseItem: BoardCompactCaseProjection): 0 | 2 {
+  if (resolveUnresolvedRunIds(caseItem).length > 0) return 0;
+  const exitDisplay = resolveCaseExitDisplay(caseItem);
+  if (
+    exitDisplay &&
+    (exitDisplay.exitClass === 'converged' || exitDisplay.exitClass === 'interrupted')
+  ) {
     return 2;
   }
-  if (entry.kind === 'case' && entry.caseItem.state === 'waiting') return 0;
-  if (entry.kind === 'run' && isActiveRun(entry.run)) return 1;
-  if (entry.kind === 'case' && entry.caseItem.state === 'running') return 1;
-  return 2;
+  return 0;
+}
+
+/**
+ * 泳道内 4 档优先级排序：
+ * 0 = waiting 需处置（fault / needs_ruling 或存在未释放 unresolvedRunIds）
+ * 1 = 在途 running（含仍有活跃子运行的 Case）
+ * 2 = 静默 waiting（converged / interrupted 且无未释放占位、无活跃运行）
+ * 3 = 历史终态（closed Case / 终态 Run）
+ */
+function entryPriorityRank(entry: ConversationLaneEntry): number {
+  if (entry.kind === 'case_group') {
+    if (entry.caseItem.state === 'waiting') {
+      const waitRank = waitingCasePriorityRank(entry.caseItem);
+      if (waitRank === 0) return 0;
+      if (entry.caseItem.activeRunCount > 0) return 1;
+      return 2;
+    }
+    if (entry.caseItem.state === 'running' || entry.activeRuns.length > 0) return 1;
+    return 3;
+  }
+  if (entry.kind === 'case') {
+    if (entry.caseItem.state === 'waiting') {
+      const waitRank = waitingCasePriorityRank(entry.caseItem);
+      if (waitRank === 0) return 0;
+      if (entry.caseItem.activeRunCount > 0) return 1;
+      return 2;
+    }
+    if (entry.caseItem.state === 'running') return 1;
+    return 3;
+  }
+  if (isActiveRun(entry.run)) return 1;
+  return 3;
 }
 
 function entryUpdatedAt(entry: ConversationLaneEntry): string {

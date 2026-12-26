@@ -1,6 +1,6 @@
 {
   "name": "agy-overseer-next",
-  "version": "5.1.0",
+  "version": "5.2.2",
   "private": true,
   "license": "MIT",
   "author": "Pegaiur",
@@ -36,6 +36,7 @@
     "release": "node scripts/release.ts",
     "live": "node scripts/live.ts --profile=next",
     "version:check": "node scripts/version.ts --check",
+    "check:capacity": "node scripts/check-capacity.ts",
     "test:spec": "node --test \"tests/architecture/spec-guard.test.ts\"",
     "test:portable": "node --test \"tests/unit/protocol/**/*.test.ts\" \"tests/unit/ui/**/*.test.ts\"",
     "test": "node --test \"tests/architecture/**/*.test.ts\" \"tests/unit/**/*.test.ts\"",

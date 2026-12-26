@@ -22,6 +22,7 @@ import {
   validateCaseInput,
   validateDispatchInput,
   validateQueryInput,
+  validateSubmitWaitInput,
   validateWaitInput,
   type WaitQueryBackend,
 } from '@ovsr/mcp';
@@ -663,4 +664,104 @@ test('缺陷 6 回归：overseer_wait 首查临时离线、终核重连恢复 ru
   assert.equal(out.nextWait, null);
   assert.ok(queryCalls >= 4, `期望经历首查离线 -> 终核恢复 pending -> 续等完成 -> 权威终核，实测 ${queryCalls} 次`);
   assert.ok(elapsed < 2_000, `应在截止线前迅速收敛，实测 ${elapsed}ms`);
+});
+
+test('MCP 写边界 conversationId 统一封口（dispatch / case(start) / submit_wait 拒收非法值，query 筛选放行历史超长串）', () => {
+  const valid256 = 'a'.repeat(256);
+  const validEmoji129 = '🚀'.repeat(129);
+  const validEmoji256 = '🚀'.repeat(256);
+  const over257 = 'a'.repeat(257);
+  const invalidValues: unknown[] = ['', '   ', over257, '🚀'.repeat(257), 'bad id', '\tconv', 'bad\nid', 'bad\x00id', 123];
+
+  // 合法边界（含首尾空白、256 ASCII 与多字节代理对码点）在三类写入口全部放行
+  assert.doesNotThrow(() =>
+    validateDispatchInput({ brief: 'ok', requestId: 'req-conv-d1', conversationId: `  ${valid256}  ` }),
+  );
+  assert.doesNotThrow(() =>
+    validateDispatchInput({ brief: 'ok', requestId: 'req-conv-d2', conversationId: validEmoji129 }),
+  );
+  assert.doesNotThrow(() =>
+    validateCaseInput({ action: 'start', brief: 'ok', requestId: 'req-conv-c1', conversationId: `  ${validEmoji256}  ` }),
+  );
+  assert.doesNotThrow(() =>
+    validateSubmitWaitInput({ brief: 'ok', requestId: 'req-conv-sw1', conversationId: validEmoji129 }),
+  );
+  assert.doesNotThrow(() =>
+    validateSubmitWaitInput({
+      action: 'start',
+      brief: 'ok',
+      requestId: 'req-conv-sw2',
+      conversationId: valid256,
+    }),
+  );
+
+  // 非法值在三类写入口一律抛 InvalidParamsError(-32602, reason=invalid_conversation_id)
+  const isInvalidConvErr = (err: unknown): boolean =>
+    err instanceof InvalidParamsError &&
+    err.code === -32602 &&
+    err.details?.['reason'] === 'invalid_conversation_id';
+
+  for (const bad of invalidValues) {
+    assert.throws(
+      () => validateDispatchInput({ brief: 'ok', requestId: 'req-bad-d', conversationId: bad }),
+      isInvalidConvErr,
+    );
+    assert.throws(
+      () => validateCaseInput({ action: 'start', brief: 'ok', requestId: 'req-bad-c', conversationId: bad }),
+      isInvalidConvErr,
+    );
+    assert.throws(
+      () => validateSubmitWaitInput({ brief: 'ok', requestId: 'req-bad-swd', conversationId: bad }),
+      isInvalidConvErr,
+    );
+    assert.throws(
+      () =>
+        validateSubmitWaitInput({
+          action: 'start',
+          brief: 'ok',
+          requestId: 'req-bad-swc',
+          conversationId: bad,
+        }),
+      isInvalidConvErr,
+    );
+  }
+
+  // query(list / case_list) 筛选入参放行历史超长 conversationId
+  const longLegacy = 'legacy-'.repeat(120);
+  assert.doesNotThrow(() => validateQueryInput({ view: 'list', conversationId: longLegacy }));
+  assert.doesNotThrow(() => validateQueryInput({ view: 'case_list', conversationId: longLegacy }));
+});
+
+test('B5-2：pause/close/release 可选说明字段放行空串与纯空白串，仍拒收非字符串及 release.workspaceId 空串', () => {
+  const basePause = { action: 'pause', requestId: 'req-b52-p', caseId: 'c1', expectedRevision: 1 };
+  const baseClose = { action: 'close', requestId: 'req-b52-c', caseId: 'c1', expectedRevision: 1 };
+  const baseRelease = { action: 'release', requestId: 'req-b52-r', caseId: 'c1', runId: 'r1', expectedRevision: 1 };
+
+  for (const empty of ['', '   \t']) {
+    assert.doesNotThrow(() => validateCaseInput({ ...basePause, reason: empty }));
+    assert.doesNotThrow(() => validateCaseInput({ ...baseClose, reason: empty, summary: empty }));
+    assert.doesNotThrow(() => validateCaseInput({ ...baseRelease, reason: empty, note: empty }));
+    // start / resume 严禁放宽 reason 校验
+    assert.throws(
+      () => validateCaseInput({ action: 'start', requestId: 'req-b52-s', brief: 'hi', reason: empty }),
+      InvalidParamsError,
+    );
+    assert.throws(
+      () => validateCaseInput({ action: 'resume', requestId: 'req-b52-rm', caseId: 'c1', expectedRevision: 1, reason: empty }),
+      InvalidParamsError,
+    );
+    // 硬红线：release.workspaceId 严格保持非空校验
+    assert.throws(
+      () => validateCaseInput({ ...baseRelease, workspaceId: empty }),
+      InvalidParamsError,
+    );
+  }
+
+  for (const bad of [123, null, [], {}, true]) {
+    assert.throws(() => validateCaseInput({ ...basePause, reason: bad }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ ...baseClose, reason: bad }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ ...baseClose, summary: bad }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ ...baseRelease, reason: bad }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ ...baseRelease, note: bad }), InvalidParamsError);
+  }
 });

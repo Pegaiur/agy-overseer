@@ -22,6 +22,14 @@ import {
   type LegacySidecarLockGuard,
 } from './legacy-lock.ts';
 import {
+  getPendingWakeLogicalId,
+  isEffectiveDeliveryPayload,
+  normalizeDeliveryPayloadOnRead,
+  normalizePendingWakeEntry,
+  normalizePendingWakesList,
+  stripEphemeralBindingForExternal,
+} from './legacy-payloads.ts';
+import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
   STORE_SCHEMA_VERSION,
@@ -136,6 +144,7 @@ import {
   queryRunStatusView,
   type CompactCaseListItem,
   type CompactRunListItem,
+  type FullRunListItem,
   type QueryArtifactInput,
   type QueryArtifactViewResult,
   type QueryCaseListOptions,
@@ -199,6 +208,7 @@ import {
   listPendingWakesRead,
   listProjectsRead,
   listRunsRead,
+  queryCaseDetailAllPostsRead,
   queryCaseDetailRead,
   queryCaseStatusRead,
   queryRequestRead,
@@ -257,10 +267,15 @@ export {
   filterPostForViewer,
   filterRunDetailForViewer,
   filterRunStatusForViewer,
+  getPendingWakeLogicalId,
+  isEffectiveDeliveryPayload,
   listBoardRead,
   listBoardWorkspacesRead,
   mapBoardWorkspaceRow,
+  normalizeDeliveryPayloadOnRead,
   normalizeMemoryResourceKey,
+  normalizePendingWakeEntry,
+  normalizePendingWakesList,
   normalizeSessionResourceKey,
   parseReturnHolds,
   projectBoardRun,
@@ -278,6 +293,7 @@ export {
   restoreReturnHoldOnPreSendFailure,
   sanitizeEphemeralBoardRun,
   serializeReturnHolds,
+  stripEphemeralBindingForExternal,
   verifyLinkedWorktreeSync,
 };
 
@@ -300,6 +316,7 @@ export type {
   CompactCaseListItem,
   CompactRunListItem,
   FinalizeStopInput,
+  FullRunListItem,
   KeysetPage,
   LegacySidecarLockGuard,
   ListBoardOptions,
@@ -435,6 +452,10 @@ export interface StoreHandle extends StorePort {
   queryCaseStatus(caseId: string): CaseStatusView | null;
   queryRunDetail(runId: string, viewer?: VisibilityViewer): RunDetailView | null;
   queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
+  queryCaseDetailAllPosts(
+    caseId: string,
+    options?: { readonly viewer?: VisibilityViewer; readonly afterPostId?: number },
+  ): CaseDetailView | null;
   queryWorkspace(workspaceId: string): WorkspaceView | null;
   queryListRunsView(options?: QueryListRunsOptions): ReturnType<typeof queryListRunsView>;
   queryCaseListView(options?: QueryCaseListOptions): ReturnType<typeof queryCaseListView>;
@@ -624,6 +645,12 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null {
       return queryCaseDetailRead(db, caseId, options);
+    },
+    queryCaseDetailAllPosts(
+      caseId: string,
+      options?: { readonly viewer?: VisibilityViewer; readonly afterPostId?: number },
+    ): CaseDetailView | null {
+      return queryCaseDetailAllPostsRead(db, caseId, options);
     },
     queryWorkspace(workspaceId: string): WorkspaceView | null {
       return queryWorkspaceRead(db, workspaceId);

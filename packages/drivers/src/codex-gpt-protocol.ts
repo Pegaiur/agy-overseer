@@ -3,7 +3,44 @@
 import type { DeliveredContextMetadata, DriverRunOutcomePort } from '@ovsr/protocol';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import { buildDeliveredMetaBindingPatch } from './acp-lifecycle-helpers.ts';
+import {
+  asRecord,
+  checkThreadContinuity,
+  collectCodexFinalReport,
+  extractActiveTurnId,
+  extractThreadIdFromPayload,
+  extractThreadObject,
+  extractTurnOutcomeFromThread,
+  extractTurnsArray,
+  isAgentMessageItem,
+  isCodexThreadBusy,
+  mergeCodexAgentItem,
+  nonEmptyString,
+  parseAgentItemRecord,
+  type CodexAgentItemRecord,
+  type CodexContinuityCheckResult,
+  type CodexExtractedTurnOutcome,
+} from './codex-gpt-turn-readback.ts';
 import { truncateUtf8Safe } from './worktree-diff-parse.ts';
+
+export {
+  asRecord,
+  checkThreadContinuity,
+  collectCodexFinalReport,
+  extractActiveTurnId,
+  extractThreadIdFromPayload,
+  extractThreadObject,
+  extractTurnOutcomeFromThread,
+  extractTurnsArray,
+  isAgentMessageItem,
+  isCodexThreadBusy,
+  mergeCodexAgentItem,
+  nonEmptyString,
+  parseAgentItemRecord,
+  type CodexAgentItemRecord,
+  type CodexContinuityCheckResult,
+  type CodexExtractedTurnOutcome,
+};
 
 export const CODEX_DEFAULT_RPC_TIMEOUT_MS = 20_000;
 export const CODEX_DEFAULT_SILENCE_WINDOW_MS = 900_000;
@@ -57,40 +94,6 @@ export interface CodexBindingState {
   readonly pendingDeliveryMeta?: DeliveredContextMetadata;
   readonly deliveredSourceRunId?: string;
   readonly deliveredSourceMode?: 'default' | 'changes';
-}
-
-export interface CodexAgentItemRecord {
-  readonly id: string;
-  readonly phase: string | null;
-  readonly text: string;
-}
-
-export interface CodexContinuityCheckResult {
-  readonly ok: boolean;
-  readonly reason?: 'external_thread_activity';
-  readonly detail?: string;
-  readonly latestTurnId?: string | null;
-}
-
-export interface CodexExtractedTurnOutcome {
-  readonly found: boolean;
-  readonly status: string | null;
-  readonly isActive: boolean;
-  readonly finalText: string;
-  readonly hasFinalReply: boolean;
-  readonly latestTurnId: string | null;
-}
-
-export function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-export function nonEmptyString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** 透传非 undefined 的 sessionMeta 字段，严格过滤全部 11 个保留键及投递记账键。 */
@@ -219,25 +222,6 @@ export function mergeCodexObservedFromPayload(
   if (approvalsReviewer !== undefined) target.approvalsReviewer = approvalsReviewer;
 }
 
-export function extractThreadObject(raw: unknown): Record<string, unknown> | null {
-  const root = asRecord(raw);
-  if (!root) return null;
-  const nested = asRecord(root['thread']);
-  return nested ?? root;
-}
-
-export function extractThreadIdFromPayload(raw: unknown): string | null {
-  const root = asRecord(raw);
-  if (!root) return null;
-  const nested = asRecord(root['thread']);
-  return (
-    nonEmptyString(nested?.['id']) ??
-    nonEmptyString(nested?.['threadId']) ??
-    nonEmptyString(root['threadId']) ??
-    nonEmptyString(root['id'])
-  );
-}
-
 export function extractExplicitEphemeralFlag(raw: unknown): boolean | undefined {
   const root = asRecord(raw);
   if (!root) return undefined;
@@ -252,96 +236,6 @@ export function extractTurnIdFromStartResponse(raw: unknown): string | null {
   if (!root) return null;
   const turn = asRecord(root['turn']);
   return nonEmptyString(turn?.['id']) ?? nonEmptyString(root['turnId']);
-}
-
-export function extractActiveTurnId(raw: unknown): string | null {
-  const thread = extractThreadObject(raw);
-  if (!thread) return null;
-  const direct = nonEmptyString(thread['activeTurnId']) ?? nonEmptyString(thread['active_turn_id']);
-  if (direct) return direct;
-  if (Array.isArray(thread['turns'])) {
-    for (let i = thread['turns'].length - 1; i >= 0; i -= 1) {
-      const t = asRecord(thread['turns'][i]);
-      if (!t) continue;
-      const st = nonEmptyString(t['status']);
-      if (st === 'inProgress' || st === 'running' || st === 'active' || st === 'pending') {
-        const tid = nonEmptyString(t['id']) ?? nonEmptyString(t['turnId']);
-        if (tid) return tid;
-      }
-    }
-  }
-  return null;
-}
-
-export function isCodexThreadBusy(raw: unknown): boolean {
-  const thread = extractThreadObject(raw);
-  if (!thread) return false;
-  if (extractActiveTurnId(thread) !== null) return true;
-  if (thread['busy'] === true || thread['hasActiveWriter'] === true) return true;
-  const st = nonEmptyString(thread['status']);
-  return st === 'inProgress' || st === 'running' || st === 'active' || st === 'busy';
-}
-
-export function extractTurnsArray(raw: unknown): readonly Record<string, unknown>[] | null {
-  const thread = extractThreadObject(raw);
-  if (!thread || !Array.isArray(thread['turns'])) return null;
-  return thread['turns'].filter((item): item is Record<string, unknown> => asRecord(item) !== null);
-}
-
-/**
- * 严格核查线程连续性：
- * - expectedLastTurnId 非空优先：必须存在明确 turns 数组且最后一条轮次 ID 精确相等；
- * - 否则若 expectEmptyThreadHistory === true：必须存在明确 turns 数组且长度为 0（缺数组不能证明为空！）；
- * - 失败返回 external_thread_activity。
- */
-export function checkThreadContinuity(
-  rawThreadRead: unknown,
-  opts: {
-    readonly expectedLastTurnId?: string | null;
-    readonly expectEmptyThreadHistory?: boolean;
-  },
-): CodexContinuityCheckResult {
-  const expected = nonEmptyString(opts.expectedLastTurnId);
-  const expectEmpty = opts.expectEmptyThreadHistory === true;
-  if (!expected && !expectEmpty) {
-    return { ok: true };
-  }
-
-  const turns = extractTurnsArray(rawThreadRead);
-  if (turns === null) {
-    return {
-      ok: false,
-      reason: 'external_thread_activity',
-      detail: 'thread/read 缺少显式 turns 数组，无法证明线程连续性。',
-      latestTurnId: null,
-    };
-  }
-
-  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const latestTurnId = lastTurn ? (nonEmptyString(lastTurn['id']) ?? nonEmptyString(lastTurn['turnId'])) : null;
-
-  if (expected) {
-    if (latestTurnId !== expected) {
-      return {
-        ok: false,
-        reason: 'external_thread_activity',
-        detail: `线程最新轮次（${latestTurnId ?? 'none'}）与预期 expectedLastTurnId（${expected}）不符。`,
-        latestTurnId,
-      };
-    }
-    return { ok: true, latestTurnId };
-  }
-
-  // expectEmptyThreadHistory === true
-  if (turns.length > 0) {
-    return {
-      ok: false,
-      reason: 'external_thread_activity',
-      detail: `预期空线程历史，但检测到 ${turns.length} 条历史轮次（latest=${latestTurnId ?? 'unknown'}）。`,
-      latestTurnId,
-    };
-  }
-  return { ok: true, latestTurnId: null };
 }
 
 export interface DesktopProjectCandidate {
@@ -440,150 +334,6 @@ export function matchDesktopProject(
   }
 
   return null;
-}
-
-function extractTextFromAgentItem(item: Record<string, unknown>): string {
-  if (typeof item['text'] === 'string') return item['text'];
-  if (typeof item['outputText'] === 'string') return item['outputText'];
-  if (Array.isArray(item['content'])) {
-    const parts: string[] = [];
-    for (const block of item['content']) {
-      const rec = asRecord(block);
-      if (!rec) continue;
-      if (typeof rec['text'] === 'string') {
-        parts.push(rec['text']);
-      }
-    }
-    return parts.join('');
-  }
-  const msg = asRecord(item['message']);
-  if (msg) {
-    return extractTextFromAgentItem(msg);
-  }
-  return '';
-}
-
-export function isAgentMessageItem(item: Record<string, unknown>): boolean {
-  const type = nonEmptyString(item['type'])?.toLowerCase() ?? '';
-  const role = nonEmptyString(item['role'])?.toLowerCase() ?? '';
-  if (type === 'agentmessage' || type === 'agent_message' || type === 'assistant_message') {
-    return true;
-  }
-  if (type === 'message' && (role === 'assistant' || role === 'agent' || role === '')) {
-    return true;
-  }
-  if (type === '' && (role === 'assistant' || role === 'agent')) {
-    return true;
-  }
-  return false;
-}
-
-export function parseAgentItemRecord(
-  rawItem: unknown,
-  fallbackId: string,
-): CodexAgentItemRecord | null {
-  const rec = asRecord(rawItem);
-  if (!rec || !isAgentMessageItem(rec)) return null;
-  const id = nonEmptyString(rec['id']) ?? nonEmptyString(rec['itemId']) ?? fallbackId;
-  const phase = nonEmptyString(rec['phase']);
-  const text = extractTextFromAgentItem(rec);
-  return { id, phase, text };
-}
-
-/**
- * 终稿按 agent item ID 去重合并：
- * - 若存在任意带 phase 的 agent item，只收 phase === 'final_answer' | 'finalAnswer'；仅 commentary 不算终稿；
- * - 无 phase 时才使用普通消息正文或 fallbackOutputText。
- */
-export function collectCodexFinalReport(
-  items: readonly CodexAgentItemRecord[],
-  fallbackOutputText?: string | null,
-): string {
-  const deduped = new Map<string, CodexAgentItemRecord>();
-  for (const item of items) {
-    deduped.set(item.id, item);
-  }
-  const ordered = [...deduped.values()];
-
-  const hasAnyPhase = ordered.some((item) => item.phase !== null);
-  if (hasAnyPhase) {
-    const finals = ordered
-      .filter((item) => item.phase === 'final_answer' || item.phase === 'finalAnswer')
-      .map((item) => item.text.trim())
-      .filter((t) => t.length > 0);
-    return finals.join('\n\n').trim();
-  }
-
-  const texts = ordered
-    .map((item) => item.text.trim())
-    .filter((t) => t.length > 0);
-  if (texts.length > 0) {
-    return texts.join('\n\n').trim();
-  }
-  return nonEmptyString(fallbackOutputText) ?? '';
-}
-
-export function extractTurnOutcomeFromThread(
-  rawThreadRead: unknown,
-  targetTurnId: string,
-): CodexExtractedTurnOutcome {
-  const turns = extractTurnsArray(rawThreadRead) ?? [];
-  const activeTurnId = extractActiveTurnId(rawThreadRead);
-  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const latestTurnId = lastTurn
-    ? (nonEmptyString(lastTurn['id']) ?? nonEmptyString(lastTurn['turnId']))
-    : null;
-
-  const target = turns.find(
-    (t) => (nonEmptyString(t['id']) ?? nonEmptyString(t['turnId'])) === targetTurnId,
-  );
-  if (!target) {
-    if (activeTurnId === targetTurnId) {
-      return {
-        found: true,
-        status: 'inProgress',
-        isActive: true,
-        finalText: '',
-        hasFinalReply: false,
-        latestTurnId,
-      };
-    }
-    return {
-      found: false,
-      status: null,
-      isActive: false,
-      finalText: '',
-      hasFinalReply: false,
-      latestTurnId,
-    };
-  }
-
-  const rawStatus = nonEmptyString(target['status']);
-  const isActive =
-    activeTurnId === targetTurnId ||
-    rawStatus === 'inProgress' ||
-    rawStatus === 'running' ||
-    rawStatus === 'pending';
-
-  const items: CodexAgentItemRecord[] = [];
-  if (Array.isArray(target['items'])) {
-    target['items'].forEach((rawItem, idx) => {
-      const parsed = parseAgentItemRecord(rawItem, `turn-item-${idx}`);
-      if (parsed) items.push(parsed);
-    });
-  }
-  const fallbackText =
-    nonEmptyString(target['outputText']) ?? nonEmptyString(target['finalText']) ?? null;
-  const finalText = collectCodexFinalReport(items, fallbackText);
-
-  return {
-    found: true,
-    status: isActive ? 'inProgress' : (rawStatus ?? (finalText.length > 0 ? 'completed' : 'unknown')),
-    isActive,
-    finalText,
-    hasFinalReply: finalText.length > 0,
-    latestTurnId,
-  };
 }
 
 export function isCodexInteractiveMethod(method: string): boolean {
@@ -750,4 +500,40 @@ export function clipReconcileExcerptUtf8(
     truncated: clipped.truncated,
     preview: trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS),
   };
+}
+
+/** 计算 Codex 会话硬截止时刻（取本地 hardTimeoutMs 与外部 context.deadlineAt 较小值）。 */
+export function computeCodexHardDeadlineAt(
+  nowMs: number,
+  hardTimeoutMs: number,
+  externalDeadlineAt?: number,
+): number {
+  const localDeadline = nowMs + hardTimeoutMs;
+  if (typeof externalDeadlineAt === 'number' && Number.isFinite(externalDeadlineAt)) {
+    return Math.min(localDeadline, externalDeadlineAt);
+  }
+  return localDeadline;
+}
+
+/** 按绝对截止时间裁剪单次 RPC 超时（已过期返回 0，否则返回 [1, rpcTimeoutMs]）。 */
+export function remainingCodexRpcTimeoutMs(
+  hardDeadlineAt: number,
+  nowMs: number,
+  rpcTimeoutMs: number,
+): number {
+  const remaining = hardDeadlineAt - nowMs;
+  if (remaining <= 0) return 0;
+  return Math.max(1, Math.min(rpcTimeoutMs, Math.floor(remaining)));
+}
+
+/** 按可选外部绝对截止时间裁剪单次 RPC 超时（无外部截止时沿用默认 rpcTimeoutMs，已过期返回 0）。 */
+export function remainingOptionalCodexRpcTimeoutMs(
+  deadlineAt: number | undefined,
+  nowMs: number,
+  rpcTimeoutMs: number,
+): number {
+  if (typeof deadlineAt !== 'number' || !Number.isFinite(deadlineAt)) {
+    return rpcTimeoutMs;
+  }
+  return remainingCodexRpcTimeoutMs(deadlineAt, nowMs, rpcTimeoutMs);
 }

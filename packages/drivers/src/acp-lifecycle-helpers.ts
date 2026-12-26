@@ -4,11 +4,22 @@ import {
   stripTopLevelOvsrActionFences,
   type DeliveredContextMetadata,
   type DriverRunOutcomePort,
+  type PeerToolApprovalRule,
   type StopEvidence,
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
-import { AcpRpcError } from './acp-transport.ts';
+import {
+  AcpRpcError,
+  type AcpTransport,
+  type JsonRpcRequestMessage,
+} from './acp-transport.ts';
 import { getAcpConfigSnapshot, type AcpSessionState } from './acp-session.ts';
+import {
+  evaluateAcpPermissionRequest,
+  type AcpPermissionDenialTracker,
+  type AcpToolCallMeta,
+} from './acp-permission.ts';
+import { sendBoundedPermissionCancelReply } from './acp-stop-budget.ts';
 
 export {
   hasInjectedPeerMcpServer,
@@ -606,4 +617,102 @@ export function mergeAcpResultWarnings(
   pushList(extrasWarnings);
   pushList(configWarnings);
   return merged.length > 0 ? merged : undefined;
+}
+
+export interface DispatchAcpServerRequestInput {
+  readonly transport: AcpTransport;
+  readonly req: JsonRpcRequestMessage;
+  readonly expectedSessionId: string | null;
+  readonly sessionId: string | null;
+  readonly endTurnLatched: boolean;
+  readonly promptWriteState: PromptWriteState;
+  readonly firstStopCause: string | null;
+  readonly peerToolApproval?: PeerToolApprovalRule;
+  readonly injectedMcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly toolCallMetaById: ReadonlyMap<string, AcpToolCallMeta>;
+  readonly tracker: AcpPermissionDenialTracker;
+  readonly maxDenials?: number;
+  readonly remainingStopBudget: () => number;
+  readonly onRejectOnceActivity: (activityLabel: string) => void;
+  readonly onBlockedCancel: (message: string) => void;
+  readonly onRequestStop: (cause: string) => void;
+}
+
+/**
+ * 统一分派 ACP 服务端入站请求：
+ * - 先校验 sessionId 一致性；
+ * - 若已同步锁存终帧（endTurnLatched），晚到 session/request_permission 在求值前直接走有界取消回复，
+ *   绝不返回 allow_once，亦绝不写入 blockedReason/firstStopCause 或触发强停；
+ * - 回合进行中（!endTurnLatched）保持既有窄放行 / 工具级 reject_once / fail-closed 强停语义。
+ */
+export async function dispatchAcpServerRequest(
+  input: DispatchAcpServerRequestInput,
+): Promise<void> {
+  const { transport, req } = input;
+  const params =
+    req.params && typeof req.params === 'object' && !Array.isArray(req.params)
+      ? (req.params as Record<string, unknown>)
+      : {};
+  const reqSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : null;
+
+  if (reqSessionId && input.expectedSessionId && reqSessionId !== input.expectedSessionId) {
+    await transport.sendError(req.id, -32602, 'Invalid params: sessionId mismatch').catch(() => {});
+    return;
+  }
+
+  if (req.method === 'session/request_permission') {
+    if (input.endTurnLatched) {
+      await sendBoundedPermissionCancelReply({
+        transport,
+        requestId: req.id,
+        remainingBudgetMs: input.remainingStopBudget(),
+      });
+      return;
+    }
+
+    // 在首次 await 前同步完成权限分流与拒绝计数原子占用，杜绝并发穿透熔断上限
+    const decision = evaluateAcpPermissionRequest({
+      params,
+      sessionId: input.sessionId,
+      promptWriteState: input.promptWriteState,
+      firstStopCause: input.firstStopCause,
+      peerToolApproval: input.peerToolApproval,
+      injectedMcpServers: input.injectedMcpServers,
+      toolCallMetaById: input.toolCallMetaById,
+      tracker: input.tracker,
+      maxDenials: input.maxDenials,
+    });
+
+    if (decision.action === 'allow_once') {
+      await transport
+        .sendResponse(req.id, { outcome: { outcome: 'selected', optionId: decision.optionId } })
+        .catch(() => {});
+      return;
+    }
+
+    if (decision.action === 'reject_once') {
+      input.onRejectOnceActivity(decision.activityLabel);
+      await transport
+        .sendResponse(req.id, { outcome: { outcome: 'selected', optionId: decision.optionId } })
+        .catch(() => {});
+      return;
+    }
+
+    const wasStoppedBefore = input.firstStopCause !== null;
+    if (!wasStoppedBefore) {
+      // 同步锁存首因并立即建立唯一单调总停止截止，后续回复切片与停稳共享同一截止
+      input.onBlockedCancel(decision.message);
+    }
+    await sendBoundedPermissionCancelReply({
+      transport,
+      requestId: req.id,
+      remainingBudgetMs: input.remainingStopBudget(),
+    });
+    if (!wasStoppedBefore) {
+      input.onRequestStop('interaction_unavailable');
+    }
+    return;
+  }
+
+  await transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
 }

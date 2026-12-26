@@ -59,16 +59,17 @@ test('R1-1：Codex 经 onBeforeSend 进入 bound（未启动）后 preStartBlock
   let mode: 'bound_prestart_single' | 'bound_prestart_multi' | 'unknown_prestart' = 'bound_prestart_single';
   const registry = new DriverRegistry({ enableProbeCache: false }).registerAdapter(
     createScriptedCodexAdapter(async (ctx) => {
-      await ctx.hooks?.onBeforeSend?.({ binding: { threadId: 'thr-bound-1', ephemeral: false } });
+      const tid = `thr-${mode}`;
+      await ctx.hooks?.onBeforeSend?.({ binding: { threadId: tid, ephemeral: false } });
       if (mode === 'unknown_prestart') {
         return {
           status: 'unknown', reason: 'pre_send_check_failed', preStartBlocked: true,
-          bindingPatch: { threadId: 'thr-bound-1', deliveredSourceRunId: 'leak-src' }, stopEvidence: SETTLED_EV,
+          bindingPatch: { threadId: tid, deliveredSourceRunId: 'leak-src' }, stopEvidence: SETTLED_EV,
         };
       }
       return {
         status: 'blocked', reason: 'external_thread_activity', preStartBlocked: true,
-        bindingPatch: { threadId: 'thr-bound-1', deliveredReplyPostIds: [999], deliveredSourceRunId: 'leak-src' },
+        bindingPatch: { threadId: tid, deliveredReplyPostIds: [999], deliveredSourceRunId: 'leak-src' },
         stopEvidence: SETTLED_EV,
       };
     }),
