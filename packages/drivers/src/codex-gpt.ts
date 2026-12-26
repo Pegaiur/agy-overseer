@@ -4,16 +4,12 @@ import type { ChildProcess } from 'node:child_process';
 import {
   isEphemeralRun,
   type DriverProbeResult,
-  type DriverRunHandlePort,
-  type DriverRunOutcomePort,
   type DriverStartContextPort,
   type EphemeralRunLike,
-  type StopEvidence,
 } from '@ovsr/protocol';
 import {
   DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   classifyProbeStopError,
-  foldPathKey,
   probeWorkspace,
   realpathSafe,
   resolveCodexExecutable,
@@ -24,12 +20,12 @@ import { AcpRpcError } from './acp-transport.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
-  assembleAgyPromptText,
-  normalizeEntryPaths,
-  resolveUnifiedContext,
-  wrapSourceContextSections,
-  type SourceRunRecordLike,
-} from './source-context.ts';
+  assembleDriverPromptAndDeliveryMeta,
+  createImmediateBlockedHandle,
+  resolveDriverSourceContext,
+  resolveWorktreeOriginCheckout,
+} from './driver-source-context.ts';
+import type { SourceRunRecordLike } from './source-context.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
 import {
   CODEX_DEFAULT_ARCHIVE_BUDGET_MS,
@@ -141,25 +137,6 @@ export interface ArchiveCodexThreadResult {
 }
 
 const defaultReconcileInFlight = new Map<string, Promise<ReconcileCodexRunResult>>();
-
-function createImmediateBlockedHandle(
-  runId: string,
-  outcome: DriverRunOutcomePort,
-): DriverRunHandlePort {
-  const settled = Promise.resolve(outcome);
-  const evidence = outcome.stopEvidence ?? createUnstartedStopEvidence();
-  return {
-    runId,
-    capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
-    endTurnReceived: false,
-    async stop(): Promise<StopEvidence | null> {
-      return evidence;
-    },
-    wait(): Promise<DriverRunOutcomePort> {
-      return settled;
-    },
-  };
-}
 
 function buildDefaultResolveExe(
   platform: NodeJS.Platform,
@@ -562,45 +539,15 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
 
     async start(context: DriverStartContextPort): Promise<DriverRunHandle> {
       const workspaceDir = context.worktree?.worktreeCwd ?? context.cwd ?? process.cwd();
-
-      // 1. 先解析统一来源上下文：来源阻断直接返回 blocked + preStartBlocked: true，零连接启动
       const requestedSourceRunId = nonEmptyString(context.sourceRunId) ?? undefined;
-      let sourceRun: SourceRunRecordLike | null = null;
-      if (requestedSourceRunId) {
-        if (!options.resolveSourceRun) {
-          return createImmediateBlockedHandle(context.runId, {
-            status: 'blocked',
-            reason: 'source_resolver_unavailable',
-            message: `已指定上游来源 ${requestedSourceRunId}，但驱动未注入来源解析器。`,
-            preStartBlocked: true,
-            stopEvidence: createUnstartedStopEvidence(),
-          });
-        }
-        sourceRun = options.resolveSourceRun(requestedSourceRunId);
-        if (!sourceRun) {
-          return createImmediateBlockedHandle(context.runId, {
-            status: 'blocked',
-            reason: 'source_run_not_found',
-            message: `找不到上游来源运行：${requestedSourceRunId}`,
-            preStartBlocked: true,
-            stopEvidence: createUnstartedStopEvidence(),
-          });
-        }
-      }
 
+      // 1. 解析统一来源上下文：来源阻断直接返回 blocked + preStartBlocked: true，零连接启动
       let targetCheckoutRoot = realpathSafe(workspaceDir);
       let targetCheckoutKey: string | undefined;
       if (context.worktree) {
-        const rawOrigin = nonEmptyString(context.worktree.sourceCheckoutRoot);
-        if (rawOrigin) {
-          targetCheckoutRoot = realpathSafe(rawOrigin);
-          targetCheckoutKey = context.worktree.checkoutKey.startsWith('git:')
-            ? `git:${foldPathKey(targetCheckoutRoot, platform)}`
-            : context.worktree.checkoutKey;
-        } else {
-          targetCheckoutRoot = context.worktree.checkoutRoot;
-          targetCheckoutKey = context.worktree.checkoutKey;
-        }
+        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
+        targetCheckoutRoot = origin.checkoutRoot;
+        targetCheckoutKey = origin.checkoutKey;
       } else if (requestedSourceRunId) {
         try {
           const probed = await probeWorkspace(workspaceDir, { platform });
@@ -611,28 +558,17 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
         }
       }
 
-      const unified = resolveUnifiedContext({
-        caseContextEmbeddedInRawPrompt: context.caseContextEmbeddedInRawPrompt,
-        sourceRun,
-        requestedSourceRunId,
-        sourceMode: context.sourceMode,
+      const sourceCtx = resolveDriverSourceContext({
+        driverId: 'codex-gpt',
         driverProfile: 'gpt',
-        runsDir: context.runsDir,
+        context,
+        resolveSourceRun: options.resolveSourceRun,
         targetCheckoutRoot,
         targetCheckoutKey,
         platform,
-        existingPendingMeta: context.pendingDeliveryMeta,
       });
-
-      if (!unified.ok) {
-        return createImmediateBlockedHandle(context.runId, {
-          status: 'blocked',
-          reason: unified.reason,
-          message: unified.message,
-          preStartBlocked: true,
-          stopEvidence: createUnstartedStopEvidence(),
-        });
-      }
+      if (!sourceCtx.ok) return sourceCtx.blocked;
+      const { unified } = sourceCtx;
 
       // 2. 校验可执行文件存在性（超时/中止严禁降级为 executable_not_found）
       let resolveStop: ProbeStopInfo | null = null;
@@ -651,7 +587,7 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
           if (stop) {
             resolveStop = stop;
           } else {
-            return createImmediateBlockedHandle(context.runId, {
+            return createImmediateBlockedHandle('codex-gpt', context.runId, {
               status: 'blocked',
               reason: 'codex_probe_failed',
               message: `解析 codex 可执行文件失败：${err instanceof Error ? err.message : String(err)}`,
@@ -665,7 +601,7 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
       if (!resolvedCmd) {
         const stop = resolveStop as ProbeStopInfo | null;
         if (stop !== null) {
-          return createImmediateBlockedHandle(context.runId, {
+          return createImmediateBlockedHandle('codex-gpt', context.runId, {
             status: 'blocked',
             reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
             message: stop.aborted
@@ -676,7 +612,7 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
             result: { warnings: ['codex_probe_failed'] },
           });
         }
-        return createImmediateBlockedHandle(context.runId, {
+        return createImmediateBlockedHandle('codex-gpt', context.runId, {
           status: 'blocked',
           reason: 'executable_not_found',
           message: '未找到 codex 可执行文件，无法启动 Codex 会话。',
@@ -686,26 +622,10 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
       }
 
       // 3. 装配提示词与待投递元数据候选
-      const hasRawPrompt = nonEmptyString(context.rawPrompt) !== null;
-      const directEntryPaths =
-        !hasRawPrompt && context.entryPaths && context.entryPaths.length > 0
-          ? normalizeEntryPaths(context.entryPaths)
-          : undefined;
-      const wrappedExtra = wrapSourceContextSections(unified.sections, unified.mode);
-      const promptText = assembleAgyPromptText({
-        rawPrompt: hasRawPrompt ? context.rawPrompt : undefined,
-        prompt: context.prompt,
-        brief: context.brief,
-        scope: hasRawPrompt ? undefined : context.scope,
-        entryPaths: directEntryPaths,
-        wrappedContext: wrappedExtra,
-        access: context.access,
-      });
-
-      const pendingDeliveryMeta =
-        directEntryPaths && !unified.pendingDeliveryMeta.deliveredEntryPaths
-          ? { ...unified.pendingDeliveryMeta, deliveredEntryPaths: directEntryPaths }
-          : unified.pendingDeliveryMeta;
+      const { promptText, pendingDeliveryMeta } = assembleDriverPromptAndDeliveryMeta(
+        context,
+        unified,
+      );
 
       const ephemeral =
         typeof context.ephemeral === 'boolean'

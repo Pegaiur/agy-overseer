@@ -5,6 +5,9 @@ import path from 'node:path';
 import {
   ContractError,
   ERROR_CODES,
+  MAX_ENTRY_PATHS,
+  MAX_ENTRY_PATH_LENGTH,
+  normalizeValidatedEntryPaths,
   type ReviewBasis,
   type WorktreeFilesManifest,
 } from '@ovsr/protocol';
@@ -15,8 +18,7 @@ import {
   truncateUtf8Safe,
 } from './worktree-diff-parse.ts';
 
-export const MAX_ENTRY_PATHS = 16;
-export const MAX_ENTRY_PATH_LENGTH = 512;
+export { MAX_ENTRY_PATHS, MAX_ENTRY_PATH_LENGTH };
 export const MAX_REPLY_REPORT_BYTES = 16_384;
 export const MAX_REPLIES_TOTAL_CHARS = 24_576;
 export const MAX_ACP_DEFAULT_REPORT_BYTES = 6_144;
@@ -57,45 +59,10 @@ export function readBoundedUtf8FileSync(
   }
 }
 
-/** 规范化并校验 entryPaths（0–16 条合法相对路径，每项 1–512 字符，去重保序）。 */
+/** 规范化并校验 entryPaths（委托 @ovsr/protocol 单源契约；缺省或空数组返回空数组）。 */
 export function normalizeEntryPaths(raw: readonly string[] | undefined): string[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
-  if (raw.length > MAX_ENTRY_PATHS) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `entryPaths 最多允许 ${MAX_ENTRY_PATHS} 项，当前为 ${raw.length} 项。`,
-    );
-  }
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'entryPaths 每项必须为字符串。');
-    }
-    const trimmed = item.trim();
-    if (trimmed.length === 0 || trimmed.length > MAX_ENTRY_PATH_LENGTH) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `entryPaths 条目长度必须在 1–${MAX_ENTRY_PATH_LENGTH} 字符内：${JSON.stringify(item)}`,
-      );
-    }
-    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `entryPaths 含非法控制字符：${item}`);
-    }
-    const norm = trimmed.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-    if (norm.length === 0 || norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `entryPaths 必须为相对路径：${item}`);
-    }
-    const segs = norm.split('/');
-    if (segs.some((s) => s === '..' || s === '.' || s.length === 0)) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `entryPaths 含非法路径段：${item}`);
-    }
-    if (!seen.has(norm)) {
-      seen.add(norm);
-      out.push(norm);
-    }
-  }
-  return out;
+  return [...(normalizeValidatedEntryPaths(raw) ?? [])];
 }
 
 export function sameStringList(

@@ -6,9 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   BeforeImageEvidence,
-  DeliveredContextMetadata,
   DriverProbeResult,
-  DriverRunHandlePort,
   DriverRunOutcomePort,
   DriverStartContextPort,
   StopEvidence,
@@ -37,12 +35,12 @@ import {
 } from './agy-acp-images.ts';
 import { AgyWireUsageTracker } from './agy-acp-usage.ts';
 import {
-  assembleAgyPromptText,
-  normalizeEntryPaths,
-  resolveUnifiedContext,
-  wrapSourceContextSections,
-  type SourceRunRecordLike,
-} from './source-context.ts';
+  assembleDriverPromptAndDeliveryMeta,
+  createImmediateBlockedHandle,
+  resolveDriverSourceContext,
+  resolveWorktreeOriginCheckout,
+} from './driver-source-context.ts';
+import type { SourceRunRecordLike } from './source-context.ts';
 import { normalizeCwdRel } from './worktree-diff-parse.ts';
 
 export interface AgySpawnSpec {
@@ -260,25 +258,6 @@ function verifyPersistentDirOwnership(input: {
   return { ok: true, geminiDir: '', sessionKey: effectiveSessionKey };
 }
 
-function createImmediateBlockedHandle(
-  runId: string,
-  outcome: DriverRunOutcomePort,
-): DriverRunHandlePort {
-  const settled = Promise.resolve(outcome);
-  const evidence = outcome.stopEvidence ?? createUnstartedStopEvidence();
-  return {
-    runId,
-    capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
-    endTurnReceived: false,
-    async stop(): Promise<StopEvidence | null> {
-      return evidence;
-    },
-    wait(): Promise<DriverRunOutcomePort> {
-      return settled;
-    },
-  };
-}
-
 export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAdapter {
   // 启动时展开 Windows 8.3 短路径（如 RUNNER~1），防止与 verifyPersistentDirOwnership 真实路径失配
   const baseTempDir = realpathSafe(
@@ -375,53 +354,18 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       const isResuming =
         (typeof context.resumeSessionId === 'string' && context.resumeSessionId.trim().length > 0) ||
         (typeof context.sessionId === 'string' && context.sessionId.trim().length > 0);
-
-      // 1. 存在显式 sourceRunId 时必须解析（未注入解析器或找不到/ID 不符一律 Fail-Closed）
       const requestedSourceRunId =
         typeof context.sourceRunId === 'string' && context.sourceRunId.trim().length > 0
           ? context.sourceRunId.trim()
           : undefined;
-      let sourceRun: SourceRunRecordLike | null = null;
-      if (requestedSourceRunId) {
-        if (!options.resolveSourceRun) {
-          return createImmediateBlockedHandle(context.runId, {
-            status: 'blocked',
-            reason: 'source_resolver_unavailable',
-            message: `已指定上游来源 ${requestedSourceRunId}，但驱动未注入来源解析器，拒绝静默跳过。`,
-            preStartBlocked: true,
-            stopEvidence: createUnstartedStopEvidence(),
-          });
-        }
-        sourceRun = options.resolveSourceRun(requestedSourceRunId);
-        if (!sourceRun) {
-          return createImmediateBlockedHandle(context.runId, {
-            status: 'blocked',
-            reason: 'source_run_not_found',
-            message: `找不到上游来源运行：${requestedSourceRunId}`,
-            preStartBlocked: true,
-            stopEvidence: createUnstartedStopEvidence(),
-          });
-        }
-      }
 
-      // 存在 worktree 且携带宿主 sourceCheckoutRoot 时，按宿主物理检出身份做同检出校验（贯通 worktree <-> direct 与 worktree <-> worktree）
+      // 1. 计算 agy-acp 检出坐标（非 worktree 且 git 不可用时按 cwdRel 层级向上还原逻辑检出根）并解析统一来源上下文
       let targetCheckoutRoot: string;
       let targetCheckoutKey: string | undefined;
       if (context.worktree) {
-        const rawOrigin =
-          typeof context.worktree.sourceCheckoutRoot === 'string' &&
-          context.worktree.sourceCheckoutRoot.trim().length > 0
-            ? realpathSafe(context.worktree.sourceCheckoutRoot)
-            : undefined;
-        if (rawOrigin) {
-          targetCheckoutRoot = rawOrigin;
-          targetCheckoutKey = context.worktree.checkoutKey.startsWith('git:')
-            ? `git:${foldPathKey(rawOrigin, platform)}`
-            : context.worktree.checkoutKey;
-        } else {
-          targetCheckoutRoot = context.worktree.checkoutRoot;
-          targetCheckoutKey = context.worktree.checkoutKey;
-        }
+        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
+        targetCheckoutRoot = origin.checkoutRoot;
+        targetCheckoutKey = origin.checkoutKey;
       } else {
         targetCheckoutRoot = realpathSafe(workspaceDir);
         targetCheckoutKey = undefined;
@@ -455,28 +399,17 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         }
       }
 
-      const unified = resolveUnifiedContext({
-        caseContextEmbeddedInRawPrompt: context.caseContextEmbeddedInRawPrompt,
-        sourceRun,
-        requestedSourceRunId,
-        sourceMode: context.sourceMode,
+      const sourceCtx = resolveDriverSourceContext({
+        driverId: 'agy-acp',
         driverProfile: 'acp',
-        runsDir: context.runsDir,
+        context,
+        resolveSourceRun: options.resolveSourceRun,
         targetCheckoutRoot,
         targetCheckoutKey,
         platform,
-        existingPendingMeta: context.pendingDeliveryMeta,
       });
-
-      if (!unified.ok) {
-        return createImmediateBlockedHandle(context.runId, {
-          status: 'blocked',
-          reason: unified.reason,
-          message: unified.message,
-          preStartBlocked: true,
-          stopEvidence: createUnstartedStopEvidence(),
-        });
-      }
+      if (!sourceCtx.ok) return sourceCtx.blocked;
+      const { unified } = sourceCtx;
 
       // 2. 统一持久性判定与目录归属核验（涵盖 memberSlot / agy-dir: sessionKey / 非空 sessionDir）
       const explicitSessionDir =
@@ -494,7 +427,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       });
 
       if (!ownership.ok) {
-        return createImmediateBlockedHandle(context.runId, {
+        return createImmediateBlockedHandle('agy-acp', context.runId, {
           status: 'blocked',
           reason: isResuming ? 'resume_failed' : 'session_dir_mismatch',
           message: ownership.message,
@@ -509,22 +442,10 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       const effectiveSessionKey = ownership.sessionKey;
 
       // 在创建目录前完成 prompt / entryPaths 预校验，防止非法入参抛错遗留空临时目录
-      const hasRawPrompt =
-        typeof context.rawPrompt === 'string' && context.rawPrompt.trim().length > 0;
-      const directEntryPaths =
-        !hasRawPrompt && context.entryPaths && context.entryPaths.length > 0
-          ? normalizeEntryPaths(context.entryPaths)
-          : undefined;
-      const wrappedExtra = wrapSourceContextSections(unified.sections, unified.mode);
-      const promptText = assembleAgyPromptText({
-        rawPrompt: hasRawPrompt ? context.rawPrompt : undefined,
-        prompt: context.prompt,
-        brief: context.brief,
-        scope: hasRawPrompt ? undefined : context.scope,
-        entryPaths: directEntryPaths,
-        wrappedContext: wrappedExtra,
-        access: context.access,
-      });
+      const { promptText, pendingDeliveryMeta } = assembleDriverPromptAndDeliveryMeta(
+        context,
+        unified,
+      );
 
       // 在创建目录与拉起子进程前预解析可执行文件：探测超时/中止立即 preStartBlocked，绝不回落裸命令强行 spawn
       let preResolvedCmd = executable;
@@ -542,7 +463,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           if (stop) {
             resolveStop = stop;
           } else {
-            return createImmediateBlockedHandle(context.runId, {
+            return createImmediateBlockedHandle('agy-acp', context.runId, {
               status: 'blocked',
               reason: 'agy_probe_failed',
               message: `解析 AGY 可执行文件失败：${err instanceof Error ? err.message : String(err)}`,
@@ -554,7 +475,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         }
         const stop = resolveStop as ProbeStopInfo | null;
         if (!resolved && stop !== null) {
-          return createImmediateBlockedHandle(context.runId, {
+          return createImmediateBlockedHandle('agy-acp', context.runId, {
             status: 'blocked',
             reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
             message: stop.aborted
@@ -576,7 +497,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           dirExists = false;
         }
         if (!dirExists) {
-          return createImmediateBlockedHandle(context.runId, {
+          return createImmediateBlockedHandle('agy-acp', context.runId, {
             status: 'blocked',
             reason: 'resume_failed',
             message: `续聊持久目录不存在或不可访问：${geminiDir}`,
@@ -591,7 +512,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             throw new Error(`目标路径不是目录：${geminiDir}`);
           }
         } catch (err) {
-          return createImmediateBlockedHandle(context.runId, {
+          return createImmediateBlockedHandle('agy-acp', context.runId, {
             status: 'blocked',
             reason: isResuming ? 'resume_failed' : 'session_dir_prepare_failed',
             message: `AGY 会话目录准备失败（${geminiDir}）：${err instanceof Error ? err.message : String(err)}`,
@@ -601,11 +522,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         }
       }
 
-      // 3. 准备待投递元数据候选与图片/用量状态
-      const pendingDeliveryMeta: DeliveredContextMetadata =
-        directEntryPaths && !unified.pendingDeliveryMeta.deliveredEntryPaths
-          ? { ...unified.pendingDeliveryMeta, deliveredEntryPaths: directEntryPaths }
-          : unified.pendingDeliveryMeta;
+      // 3. 准备图片与用量状态
       const imageSpecs = extractImageSpecs({
         images: context.images,
         imagePaths: context.imagePaths,

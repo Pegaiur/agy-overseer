@@ -119,6 +119,8 @@ export {
 } from './domain.ts';
 
 export {
+  MAX_ENTRY_PATHS,
+  MAX_ENTRY_PATH_LENGTH,
   canonicalIntent,
   inferDispatchDefaultPurpose,
   normalizeSingleDispatch,

@@ -4,9 +4,7 @@ import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import {
   ContractError,
-  type DeliveredContextMetadata,
   type DriverProbeResult,
-  type DriverRunHandlePort,
   type DriverRunOutcomePort,
   type DriverStartContextPort,
   type StopEvidence,
@@ -14,7 +12,6 @@ import {
 import {
   buildHermesWorkerEnv,
   classifyProbeStopError,
-  foldPathKey,
   probeHermesCli,
   probeWorkspace,
   realpathSafe,
@@ -37,12 +34,12 @@ import {
 } from './hermes-acp-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
-  assembleAgyPromptText,
-  normalizeEntryPaths,
-  resolveUnifiedContext,
-  wrapSourceContextSections,
-  type SourceRunRecordLike,
-} from './source-context.ts';
+  assembleDriverPromptAndDeliveryMeta,
+  createImmediateBlockedHandle,
+  resolveDriverSourceContext,
+  resolveWorktreeOriginCheckout,
+} from './driver-source-context.ts';
+import type { SourceRunRecordLike } from './source-context.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
 
 export interface HermesSpawnSpec {
@@ -83,25 +80,6 @@ function nonEmpty(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function createImmediateBlockedHandle(
-  runId: string,
-  outcome: DriverRunOutcomePort,
-): DriverRunHandlePort {
-  const settled = Promise.resolve(outcome);
-  const evidence = outcome.stopEvidence ?? createUnstartedStopEvidence();
-  return {
-    runId,
-    capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
-    endTurnReceived: false,
-    async stop(): Promise<StopEvidence | null> {
-      return evidence;
-    },
-    wait(): Promise<DriverRunOutcomePort> {
-      return settled;
-    },
-  };
 }
 
 function extractStringEnv(
@@ -172,45 +150,15 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
 
     async start(context: DriverStartContextPort): Promise<DriverRunHandle> {
       const workspaceDir = context.worktree?.worktreeCwd ?? context.cwd ?? process.cwd();
-
-      // 1. 解析统一来源上下文（阻断直接 preStartBlocked:true，零进程启动）
       const requestedSourceRunId = nonEmpty(context.sourceRunId) ?? undefined;
-      let sourceRun: SourceRunRecordLike | null = null;
-      if (requestedSourceRunId) {
-        if (!options.resolveSourceRun) {
-          return createImmediateBlockedHandle(context.runId, {
-            status: 'blocked',
-            reason: 'source_resolver_unavailable',
-            message: `已指定上游来源 ${requestedSourceRunId}，但驱动未注入来源解析器。`,
-            preStartBlocked: true,
-            stopEvidence: createUnstartedStopEvidence(),
-          });
-        }
-        sourceRun = options.resolveSourceRun(requestedSourceRunId);
-        if (!sourceRun) {
-          return createImmediateBlockedHandle(context.runId, {
-            status: 'blocked',
-            reason: 'source_run_not_found',
-            message: `找不到上游来源运行：${requestedSourceRunId}`,
-            preStartBlocked: true,
-            stopEvidence: createUnstartedStopEvidence(),
-          });
-        }
-      }
 
+      // 1. 计算检出坐标（承接 context.checkoutKey 供 memoryKey 4 域计算）并解析统一来源上下文
       let targetCheckoutRoot = realpathSafe(workspaceDir);
       let targetCheckoutKey: string | undefined = nonEmpty(context.checkoutKey) ?? undefined;
       if (context.worktree) {
-        const rawOrigin = nonEmpty(context.worktree.sourceCheckoutRoot);
-        if (rawOrigin) {
-          targetCheckoutRoot = realpathSafe(rawOrigin);
-          targetCheckoutKey = context.worktree.checkoutKey.startsWith('git:')
-            ? `git:${foldPathKey(targetCheckoutRoot, platform)}`
-            : context.worktree.checkoutKey;
-        } else {
-          targetCheckoutRoot = context.worktree.checkoutRoot;
-          targetCheckoutKey = context.worktree.checkoutKey;
-        }
+        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
+        targetCheckoutRoot = origin.checkoutRoot;
+        targetCheckoutKey = origin.checkoutKey;
       } else if (requestedSourceRunId) {
         try {
           const probed = await probeWorkspace(workspaceDir, { platform });
@@ -221,28 +169,17 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         }
       }
 
-      const unified = resolveUnifiedContext({
-        caseContextEmbeddedInRawPrompt: context.caseContextEmbeddedInRawPrompt,
-        sourceRun,
-        requestedSourceRunId,
-        sourceMode: context.sourceMode,
+      const sourceCtx = resolveDriverSourceContext({
+        driverId: 'hermes-acp',
         driverProfile: 'acp',
-        runsDir: context.runsDir,
+        context,
+        resolveSourceRun: options.resolveSourceRun,
         targetCheckoutRoot,
         targetCheckoutKey,
         platform,
-        existingPendingMeta: context.pendingDeliveryMeta,
       });
-
-      if (!unified.ok) {
-        return createImmediateBlockedHandle(context.runId, {
-          status: 'blocked',
-          reason: unified.reason,
-          message: unified.message,
-          preStartBlocked: true,
-          stopEvidence: createUnstartedStopEvidence(),
-        });
-      }
+      if (!sourceCtx.ok) return sourceCtx.blocked;
+      const { unified } = sourceCtx;
 
       // 2. 校验显式 hermesHome（优先级：context.hermesHome -> context.hermes.hermesHome -> options.hermesHome）
       const explicitHermesHome =
@@ -263,7 +200,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
       } catch (err) {
         const reason =
           err instanceof ContractError && err.reason ? err.reason : 'invalid_hermes_home';
-        return createImmediateBlockedHandle(context.runId, {
+        return createImmediateBlockedHandle('hermes-acp', context.runId, {
           status: 'blocked',
           reason,
           message: err instanceof Error ? err.message : String(err),
@@ -289,7 +226,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
           if (stop) {
             resolveStop = stop;
           } else {
-            return createImmediateBlockedHandle(context.runId, {
+            return createImmediateBlockedHandle('hermes-acp', context.runId, {
               status: 'blocked',
               reason: 'hermes_probe_failed',
               message: `解析 hermes 可执行文件失败：${err instanceof Error ? err.message : String(err)}`,
@@ -303,7 +240,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
       if (!resolvedCmd) {
         const stop = resolveStop as ProbeStopInfo | null;
         if (stop !== null) {
-          return createImmediateBlockedHandle(context.runId, {
+          return createImmediateBlockedHandle('hermes-acp', context.runId, {
             status: 'blocked',
             reason: stop.aborted ? 'ABORTED' : 'ETIMEDOUT',
             message: stop.aborted
@@ -314,7 +251,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
             result: { warnings: ['hermes_probe_failed'] },
           });
         }
-        return createImmediateBlockedHandle(context.runId, {
+        return createImmediateBlockedHandle('hermes-acp', context.runId, {
           status: 'blocked',
           reason: 'executable_not_found',
           message: '未检测到 hermes CLI，请先安装 Hermes 或配置 HERMES_CLI_PATH。',
@@ -329,7 +266,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         try {
           fs.mkdirSync(resolvedHermesHome, { recursive: true });
         } catch (err) {
-          return createImmediateBlockedHandle(context.runId, {
+          return createImmediateBlockedHandle('hermes-acp', context.runId, {
             status: 'blocked',
             reason: 'hermes_home_prepare_failed',
             message: `无法准备显式 hermesHome 目录（${resolvedHermesHome}）：${err instanceof Error ? err.message : String(err)}`,
@@ -358,26 +295,10 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
       const effectiveMemoryScope = resolvedMemory.memoryScope;
 
       // 5. 装配提示词与待投递元数据候选
-      const hasRawPrompt = nonEmpty(context.rawPrompt) !== null;
-      const directEntryPaths =
-        !hasRawPrompt && context.entryPaths && context.entryPaths.length > 0
-          ? normalizeEntryPaths(context.entryPaths)
-          : undefined;
-      const wrappedExtra = wrapSourceContextSections(unified.sections, unified.mode);
-      const promptText = assembleAgyPromptText({
-        rawPrompt: hasRawPrompt ? context.rawPrompt : undefined,
-        prompt: context.prompt,
-        brief: context.brief,
-        scope: hasRawPrompt ? undefined : context.scope,
-        entryPaths: directEntryPaths,
-        wrappedContext: wrappedExtra,
-        access: context.access,
-      });
-
-      const pendingDeliveryMeta: DeliveredContextMetadata =
-        directEntryPaths && !unified.pendingDeliveryMeta.deliveredEntryPaths
-          ? { ...unified.pendingDeliveryMeta, deliveredEntryPaths: directEntryPaths }
-          : unified.pendingDeliveryMeta;
+      const { promptText, pendingDeliveryMeta } = assembleDriverPromptAndDeliveryMeta(
+        context,
+        unified,
+      );
 
       const readonlyTask = isHermesReadonlyTask({
         access: context.access,
