@@ -17,6 +17,45 @@ const BLIND_DERIVED_QUESTION_KINDS: ReadonlySet<string> = new Set([
   'ask_return',
 ]);
 
+/** 判断 Run 是否携带显式盲审隐藏标记（归口 state-merge / controller-detail / blind-visibility 单源判定）。 */
+export function isRunExplicitlyBlind(
+  run: Pick<BoardRunProjection | BoardEmbeddedCaseRun, 'hidden' | 'blindPending' | 'visibilityReason'> | null | undefined,
+): boolean {
+  if (!run) return false;
+  return (
+    run.hidden === true ||
+    run.blindPending === true ||
+    run.visibilityReason === 'blind_review_pending'
+  );
+}
+
+/** 比较两次 Case 投影的盲审可见性边界是否发生翻转或征询切换。 */
+export function hasCaseBlindVisibilityChanged(
+  a: {
+    readonly blindReviewPending: boolean;
+    readonly blockingBlind: {
+      readonly blocked: boolean;
+      readonly state: string | null;
+      readonly solicitPostId: number | null;
+    };
+  },
+  b: {
+    readonly blindReviewPending: boolean;
+    readonly blockingBlind: {
+      readonly blocked: boolean;
+      readonly state: string | null;
+      readonly solicitPostId: number | null;
+    };
+  },
+): boolean {
+  return (
+    a.blindReviewPending !== b.blindReviewPending ||
+    a.blockingBlind.blocked !== b.blockingBlind.blocked ||
+    a.blockingBlind.state !== b.blockingBlind.state ||
+    a.blockingBlind.solicitPostId !== b.blockingBlind.solicitPostId
+  );
+}
+
 /** 判断 Run 是否处于盲审隐藏保护期（精确按未公开征询 triggerPostId 比对，不误伤已公开历史轮次）。 */
 export function isRunBlindHidden(
   run: Pick<
@@ -26,11 +65,7 @@ export function isRunBlindHidden(
   parentCase?: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'> | null,
   unpublishedSolicitIds?: ReadonlySet<number>,
 ): boolean {
-  if (
-    run.hidden === true ||
-    run.blindPending === true ||
-    run.visibilityReason === 'blind_review_pending'
-  ) {
+  if (isRunExplicitlyBlind(run)) {
     return true;
   }
   if (!parentCase && (!unpublishedSolicitIds || unpublishedSolicitIds.size === 0)) {

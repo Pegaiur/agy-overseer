@@ -201,6 +201,54 @@ export function bumpBoardStateVersion(state: BoardState): number {
   return state.stateVersion;
 }
 
+/** 统一清空双侧分页尾页状态并推进分页代次，令在途迟到尾页自动作废。 */
+export function resetBoardTailPagination(state: BoardState): void {
+  state.hasLoadedRunTail = false;
+  state.hasLoadedCaseTail = false;
+  state.nextCursor = null;
+  state.casesNextCursor = null;
+  state.runPageEpoch += 1;
+  state.casePageEpoch += 1;
+}
+
+/**
+ * 实例或会话上下文切换时单点重置全部会话态缓存、计数、选中态与 9 个内部集合，
+ * 保留宿主能力/布局标志（hasServerTools / canUpdateModelContext / isWideLayout），杜绝手工漏清字段。
+ */
+export function resetBoardSessionState(state: BoardState): void {
+  state.filterGeneration += 1;
+  resetBoardTailPagination(state);
+  state.boardListLimit = DEFAULT_BOARD_LIST_LIMIT;
+  state.conversationId = null;
+  state.conversationContextEstablished = false;
+  state.runs = [];
+  state.cases = [];
+  state.activeRunCount = null;
+  state.activeCaseCount = null;
+  state.waitingCaseCount = null;
+  state.unresolvedUnknownCount = null;
+  state.totalRunCount = null;
+  state.totalCaseCount = null;
+  state.hasConversationContext = null;
+  state.historyLaneOverrides.clear();
+  state.expandedCaseRunIds.clear();
+  state.runDetails.clear();
+  state.caseDetails.clear();
+  state.staleRunDetailIds.clear();
+  state.staleCaseDetailIds.clear();
+  state.forceFullCaseDetailIds.clear();
+  state.incompleteCaseDetailIds.clear();
+  state.artifactBuffers.clear();
+  state.selected = null;
+  state.originCaseId = null;
+  state.originCaseTab = null;
+  state.detailError = null;
+  state.narrowDetailOpen = false;
+  state.unknownLoadedOnly = false;
+  state.attachedContext = null;
+  state.pendingContextDraft = null;
+}
+
 /** 构造 overseer_board_list 查询入参：普通加载更多仅发 cursor，委托加载更多仅发 casesCursor。 */
 export function buildBoardListParams(
   filters: BoardFilters,
