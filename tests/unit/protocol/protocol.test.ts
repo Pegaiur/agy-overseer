@@ -29,7 +29,7 @@ import {
 } from '@ovsr/protocol/tools';
 
 test('PLUGIN_IDENTITY 严格区隔 next 与 release 双 profile', () => {
-  assert.equal(OVERSEER_VERSION, '5.2.2');
+  assert.equal(OVERSEER_VERSION, '5.3.0');
   assert.equal(IPC_MAJOR, 4);
 
   const nextId = resolvePluginIdentity('next');
