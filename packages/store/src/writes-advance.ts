@@ -21,7 +21,7 @@ import {
   hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError,
   recordDeferredPeerFailure, resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
-import { formatTerminalRunActivityText } from './writes-settle.ts';
+import { formatTerminalRunActivityText, mergeResultWithForcedUnknownDiagnostics } from './writes-settle.ts';
 import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
@@ -224,9 +224,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
     const hasUnsettled = input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
 
-    let effectiveStatus: TerminalRunStatus = input.status;
-    let effectiveReason: string | null =
+    const preReason: string | null =
       reqCancelBefore && !isCancelledBeforeSend ? 'cancelled_after_send' : (input.reason ?? null);
+    let effectiveStatus: TerminalRunStatus = input.status;
+    let effectiveReason: string | null = preReason;
     if (hasUnsettled) {
       effectiveStatus = 'unknown';
       effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
@@ -264,10 +265,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       enforceConflictCheck: isUnknown,
       skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
     });
-    const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
-      ...(input.result ?? {}),
-      ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
-    });
+    const resultPatch = { ...(input.result ?? {}), ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}) };
+    const mergedResult = hasUnsettled && input.status !== 'unknown'
+      ? mergeResultWithForcedUnknownDiagnostics(parseJsonObject(run.result_json), resultPatch, { status: input.status, reason: preReason })
+      : mergePatchObject(parseJsonObject(run.result_json), resultPatch);
 
     db.prepare(
       `UPDATE runs SET status = ?, reason = ?, activity_text = ?, execution_json = ?, binding_json = ?,

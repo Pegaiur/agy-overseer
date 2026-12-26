@@ -91,8 +91,8 @@ export function wrapBusinessError(err: unknown): McpToolCallResult {
       code: err.code,
       message: err.message,
       next:
-        typeof details['next'] === 'string' && details['next'].length > 0
-          ? details['next']
+        typeof details['next'] === 'string' && details['next'].trim().length > 0
+          ? details['next'].trim()
           : defaultNextActionForError(err.code),
       requestId: typeof details['requestId'] === 'string' ? details['requestId'] : undefined,
       reason:

@@ -1,6 +1,6 @@
 // packages/store/src/session-keys.ts — 资源互斥键规范化（codex-thread:<id> 等价）、双键/待绑定线程核验与跨案线程保护
 
-import { ContractError, ERROR_CODES, isEphemeralRun } from '@ovsr/protocol';
+import { ContractError, ERROR_CODES, isActiveRunStatus, isEphemeralRun } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import { buildBlindVisibilityContext, type BlindVisibilityContext } from './visibility.ts';
@@ -105,6 +105,49 @@ function dedupeNonEmpty(values: readonly (string | null | undefined)[]): string[
     out.push(val);
   }
   return out;
+}
+
+interface ActiveConflictRow {
+  readonly id: string;
+  readonly case_id: string;
+  readonly status: string;
+}
+
+/**
+ * 参照 workspace-locks.ts 分类未释放冲突行（仅在非盲审隐藏分支调用）：
+ * - 含任一非 unknown 活跃运行（starting/running/stopping） -> next: 'wait'；
+ * - 全部冲突行均为未释放 unknown 占位（无活跃运行且无其他异常终态） -> next: 'release'；
+ * - 其余混合/遗留异常态 -> next: 'query_status'。
+ */
+function classifyActiveConflictRows(rows: readonly ActiveConflictRow[]): {
+  readonly conflictingRunIds: readonly string[];
+  readonly conflictingCaseIds: readonly string[];
+  readonly unresolvedRunIds: readonly string[];
+  readonly pureUnresolvedUnknown: boolean;
+  readonly next: 'wait' | 'release' | 'query_status';
+} {
+  const conflictingRunIds = dedupeNonEmpty(rows.map((r) => r.id));
+  const conflictingCaseIds = dedupeNonEmpty(rows.map((r) => r.case_id));
+  const unresolvedRunIds = dedupeNonEmpty(
+    rows.filter((r) => r.status === 'unknown').map((r) => r.id),
+  );
+  const hasActiveRun = rows.some((r) => isActiveRunStatus(r.status));
+  const pureUnresolvedUnknown =
+    !hasActiveRun &&
+    unresolvedRunIds.length > 0 &&
+    unresolvedRunIds.length === conflictingRunIds.length;
+  const next: 'wait' | 'release' | 'query_status' = hasActiveRun
+    ? 'wait'
+    : pureUnresolvedUnknown
+      ? 'release'
+      : 'query_status';
+  return {
+    conflictingRunIds,
+    conflictingCaseIds,
+    unresolvedRunIds,
+    pureUnresolvedUnknown,
+    next,
+  };
 }
 
 function collectBlindProtectedMemberIds(
@@ -243,7 +286,7 @@ export function checkSessionAndMemoryConflicts(
         bareFromKey
           ? db
               .prepare(
-                `SELECT id, case_id, adapter, session_key, input_json, binding_json FROM runs
+                `SELECT id, case_id, adapter, session_key, status, input_json, binding_json FROM runs
                  WHERE released_at IS NULL
                    AND (
                      session_key = ?
@@ -261,7 +304,7 @@ export function checkSessionAndMemoryConflicts(
               )
           : db
               .prepare(
-                `SELECT id, case_id, adapter, session_key, input_json, binding_json FROM runs
+                `SELECT id, case_id, adapter, session_key, status, input_json, binding_json FROM runs
                  WHERE released_at IS NULL
                    AND session_key = ?
                    ${excludeRunId ? 'AND id != ?' : ''}
@@ -273,6 +316,7 @@ export function checkSessionAndMemoryConflicts(
         case_id: string;
         adapter: string;
         session_key: string | null;
+        status: string;
         input_json: string;
         binding_json: string;
       }>;
@@ -290,13 +334,25 @@ export function checkSessionAndMemoryConflicts(
         if (activeRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
           throwSessionBusy('会话资源当前被未公开的盲审运行占用，暂不可复用。', {});
         }
-        const conflictingRunIds = dedupeNonEmpty(activeRows.map((r) => r.id));
-        const conflictingCaseIds = dedupeNonEmpty(activeRows.map((r) => r.case_id));
-        throwSessionBusy(`session_key 已被未释放运行占用：${normSessionKey}`, {
-          sessionKey: normSessionKey,
-          ...(conflictingRunIds.length > 0 ? { conflictingRunIds } : {}),
-          ...(conflictingCaseIds.length > 0 ? { conflictingCaseIds } : {}),
-        });
+        const classified = classifyActiveConflictRows(activeRows);
+        throwSessionBusy(
+          classified.pureUnresolvedUnknown
+            ? `session_key 当前仅被未释放 unknown 占位：${normSessionKey}；请先核实停稳后显式 release 再复用。`
+            : `session_key 已被未释放运行占用：${normSessionKey}`,
+          {
+            sessionKey: normSessionKey,
+            next: classified.next,
+            ...(classified.conflictingRunIds.length > 0
+              ? { conflictingRunIds: classified.conflictingRunIds }
+              : {}),
+            ...(classified.conflictingCaseIds.length > 0
+              ? { conflictingCaseIds: classified.conflictingCaseIds }
+              : {}),
+            ...(classified.unresolvedRunIds.length > 0
+              ? { unresolvedRunIds: classified.unresolvedRunIds }
+              : {}),
+          },
+        );
       }
     }
 
@@ -304,7 +360,7 @@ export function checkSessionAndMemoryConflicts(
       const canonicalTidKey = `${CODEX_THREAD_KEY_PREFIX}${tid}`;
       const rawTidRows = db
         .prepare(
-          `SELECT id, case_id, adapter, session_key, input_json, binding_json FROM runs
+          `SELECT id, case_id, adapter, session_key, status, input_json, binding_json FROM runs
            WHERE released_at IS NULL
              AND (
                session_key = ?
@@ -324,6 +380,7 @@ export function checkSessionAndMemoryConflicts(
         case_id: string;
         adapter: string;
         session_key: string | null;
+        status: string;
         input_json: string;
         binding_json: string;
       }>;
@@ -339,40 +396,61 @@ export function checkSessionAndMemoryConflicts(
         if (activeTidRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
           throwSessionBusy('Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。', {});
         }
-        const conflictingRunIds = dedupeNonEmpty(activeTidRows.map((r) => r.id));
-        const conflictingCaseIds = dedupeNonEmpty(activeTidRows.map((r) => r.case_id));
-        throwSessionBusy(`Codex 线程已被未释放运行占用：${tid}`, {
-          sessionKey: canonicalTidKey,
-          threadId: tid,
-          ...(conflictingRunIds.length > 0 ? { conflictingRunIds } : {}),
-          ...(conflictingCaseIds.length > 0 ? { conflictingCaseIds } : {}),
-        });
+        const classified = classifyActiveConflictRows(activeTidRows);
+        throwSessionBusy(
+          classified.pureUnresolvedUnknown
+            ? `Codex 线程当前仅被未释放 unknown 占位：${tid}；请先核实停稳后显式 release 再复用。`
+            : `Codex 线程已被未释放运行占用：${tid}`,
+          {
+            sessionKey: canonicalTidKey,
+            threadId: tid,
+            next: classified.next,
+            ...(classified.conflictingRunIds.length > 0
+              ? { conflictingRunIds: classified.conflictingRunIds }
+              : {}),
+            ...(classified.conflictingCaseIds.length > 0
+              ? { conflictingCaseIds: classified.conflictingCaseIds }
+              : {}),
+            ...(classified.unresolvedRunIds.length > 0
+              ? { unresolvedRunIds: classified.unresolvedRunIds }
+              : {}),
+          },
+        );
       }
     }
 
     if (memoryKey) {
       const activeMemRows = db
         .prepare(
-          `SELECT id, case_id FROM runs
+          `SELECT id, case_id, status FROM runs
            WHERE memory_key = ? AND released_at IS NULL
              ${excludeRunId ? 'AND id != ?' : ''}
            ORDER BY id ASC`,
         )
-        .all(...(excludeRunId ? [memoryKey, excludeRunId] : [memoryKey])) as Array<{
-        id: string;
-        case_id: string;
-      }>;
+        .all(...(excludeRunId ? [memoryKey, excludeRunId] : [memoryKey])) as ActiveConflictRow[];
       if (activeMemRows.length > 0) {
         if (activeMemRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
           throwMemoryBusy('记忆资源当前被未公开的盲审运行占用，暂不可复用。', {});
         }
-        const conflictingRunIds = dedupeNonEmpty(activeMemRows.map((r) => r.id));
-        const conflictingCaseIds = dedupeNonEmpty(activeMemRows.map((r) => r.case_id));
-        throwMemoryBusy(`memory_key 已被未释放运行占用：${memoryKey}`, {
-          memoryKey,
-          ...(conflictingRunIds.length > 0 ? { conflictingRunIds } : {}),
-          ...(conflictingCaseIds.length > 0 ? { conflictingCaseIds } : {}),
-        });
+        const classified = classifyActiveConflictRows(activeMemRows);
+        throwMemoryBusy(
+          classified.pureUnresolvedUnknown
+            ? `memory_key 当前仅被未释放 unknown 占位：${memoryKey}；请先核实停稳后显式 release 再复用。`
+            : `memory_key 已被未释放运行占用：${memoryKey}`,
+          {
+            memoryKey,
+            next: classified.next,
+            ...(classified.conflictingRunIds.length > 0
+              ? { conflictingRunIds: classified.conflictingRunIds }
+              : {}),
+            ...(classified.conflictingCaseIds.length > 0
+              ? { conflictingCaseIds: classified.conflictingCaseIds }
+              : {}),
+            ...(classified.unresolvedRunIds.length > 0
+              ? { unresolvedRunIds: classified.unresolvedRunIds }
+              : {}),
+          },
+        );
       }
     }
 
@@ -443,7 +521,7 @@ export function checkSessionAndMemoryConflicts(
         // 3b. 历史持久 Run（与查询共用历史持久语义，含旧持久 single 误标归一化）
         const otherRuns = db
           .prepare(
-            `SELECT id, member_id, adapter, session_key, input_json, binding_json FROM runs
+            `SELECT id, member_id, adapter, session_key, status, released_at, input_json, binding_json FROM runs
              WHERE case_id = ? ${excludeRunId ? 'AND id != ?' : ''}
              ORDER BY id ASC`,
           )
@@ -452,6 +530,8 @@ export function checkSessionAndMemoryConflicts(
           member_id: string;
           adapter: string;
           session_key: string | null;
+          status: string;
+          released_at: string | null;
           input_json: string;
           binding_json: string;
         }>;
@@ -475,6 +555,12 @@ export function checkSessionAndMemoryConflicts(
               ? bind['pendingThreadId'].trim()
               : null;
           const rKeyTid = extractCodexThreadIdFromKey(rKey, r.adapter);
+          const isUnresolvedUnknown = r.status === 'unknown' && r.released_at === null;
+          const histNext: 'wait' | 'release' | 'query_status' = isActiveRunStatus(r.status)
+            ? 'wait'
+            : isUnresolvedUnknown
+              ? 'release'
+              : 'query_status';
 
           if (normSessionKey && rKey && rKey === normSessionKey) {
             // 历史持久 Run 按命中 Run 本身的盲审隐藏态判定，避免旧失败盲审误遮同成员后续公开线程
@@ -482,10 +568,18 @@ export function checkSessionAndMemoryConflicts(
               throwSessionBusy('会话资源当前被未公开的盲审运行占用，暂不可复用。', {});
             }
             throwSessionBusy(
-              oc.sameCase
-                ? `session_key 已被同案其他成员持久运行占用：${normSessionKey}`
-                : `session_key 已被其他未闭案持久运行占用：${normSessionKey}`,
-              { sessionKey: normSessionKey, conflictingRunIds: [r.id], conflictingCaseIds: [oc.id] },
+              isUnresolvedUnknown
+                ? `session_key 当前仅被未释放 unknown 占位：${normSessionKey}；请先核实停稳后显式 release 再复用。`
+                : oc.sameCase
+                  ? `session_key 已被同案其他成员持久运行占用：${normSessionKey}`
+                  : `session_key 已被其他未闭案持久运行占用：${normSessionKey}`,
+              {
+                sessionKey: normSessionKey,
+                next: histNext,
+                conflictingRunIds: [r.id],
+                conflictingCaseIds: [oc.id],
+                ...(isUnresolvedUnknown ? { unresolvedRunIds: [r.id] } : {}),
+              },
             );
           }
           for (const tid of threadIds) {
@@ -494,14 +588,18 @@ export function checkSessionAndMemoryConflicts(
                 throwSessionBusy('Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。', {});
               }
               throwSessionBusy(
-                oc.sameCase
-                  ? `Codex 线程 ${tid} 已被同案其他成员持久运行占用。`
-                  : `Codex 线程 ${tid} 已被其他未闭案持久运行占用。`,
+                isUnresolvedUnknown
+                  ? `Codex 线程当前仅被未释放 unknown 占位：${tid}；请先核实停稳后显式 release 再复用。`
+                  : oc.sameCase
+                    ? `Codex 线程 ${tid} 已被同案其他成员持久运行占用。`
+                    : `Codex 线程 ${tid} 已被其他未闭案持久运行占用。`,
                 {
                   sessionKey: `${CODEX_THREAD_KEY_PREFIX}${tid}`,
                   threadId: tid,
+                  next: histNext,
                   conflictingRunIds: [r.id],
                   conflictingCaseIds: [oc.id],
+                  ...(isUnresolvedUnknown ? { unresolvedRunIds: [r.id] } : {}),
                 },
               );
             }

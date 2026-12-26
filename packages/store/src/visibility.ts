@@ -382,8 +382,12 @@ export function filterRunStatusForViewer<T extends {
   if (viewer === 'internal_gather' || !ctx.hiddenRunIds.has(run.runId)) {
     return run;
   }
+  const { originalStatus: _os, originalReason: _or, ...safeRun } = run as T & {
+    readonly originalStatus?: string | null;
+    readonly originalReason?: string | null;
+  };
   return {
-    ...run,
+    ...(safeRun as T),
     turnId: null,
     activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
     hidden: true,
@@ -427,8 +431,12 @@ export function filterRunDetailForViewer<T extends {
   for (const k of ['progress', 'phase', 'stage', 'inlinePeerActive']) {
     if (detail.execution[k] !== undefined) safeExec[k] = detail.execution[k];
   }
+  const { originalStatus: _os, originalReason: _or, ...safeDetail } = detail as T & {
+    readonly originalStatus?: string | null;
+    readonly originalReason?: string | null;
+  };
   return {
-    ...detail,
+    ...(safeDetail as T),
     activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
     sessionKey: null,
     memoryKey: null,

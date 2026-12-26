@@ -32,6 +32,38 @@ export interface CommitSettlementInput extends StoreSettlementPortInput {
   readonly now?: string;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+/**
+ * Store 独立强降 unknown 时保留既有 result_json，仅在尚未记录 originalStatus 且存在明确前序状态/原因时补记
+ * （绝不覆写驱动或 Sidecar 已落盘的最早诊断，也绝不推造无证据的历史）。
+ */
+export function mergeResultWithForcedUnknownDiagnostics(
+  baseResult: Readonly<Record<string, unknown>>,
+  patch: Readonly<Record<string, unknown>>,
+  prior: {
+    readonly status?: string | null;
+    readonly reason?: string | null;
+  },
+): Record<string, unknown> {
+  const merged = mergePatchObject(baseResult, patch);
+  const existingOrigStatus = nonEmptyString(merged['originalStatus']);
+  if (!existingOrigStatus) {
+    const priorStatus = nonEmptyString(prior.status);
+    const priorReason = nonEmptyString(prior.reason);
+    const existingOrigReason = nonEmptyString(merged['originalReason']);
+    if (priorStatus) {
+      merged['originalStatus'] = priorStatus;
+    }
+    if (!existingOrigReason && priorReason) {
+      merged['originalReason'] = priorReason;
+    }
+  }
+  return merged;
+}
+
 /** 将 Run 终态收口为可读中文终态文案（盲审未公开屏蔽仍由 visibility.ts 读层统一覆盖）。 */
 export function formatTerminalRunActivityText(
   status: TerminalRunStatus,
@@ -158,11 +190,12 @@ export function commitRunSettlementAndAdvanceTx(
     const hasUnsettledEvidence =
       input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
 
-    let effectiveStatus: TerminalRunStatus = input.status;
-    let effectiveReason: string | null =
+    const preReason: string | null =
       requestedCancelledBeforeSend && !isCancelledBeforeSend
         ? 'cancelled_after_send'
         : (input.reason ?? null);
+    let effectiveStatus: TerminalRunStatus = input.status;
+    let effectiveReason: string | null = preReason;
     if (hasUnsettledEvidence) {
       effectiveStatus = 'unknown';
       effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
@@ -176,11 +209,18 @@ export function commitRunSettlementAndAdvanceTx(
       mergePatchObject(parseJsonObject(run.binding_json), effectiveBindingPatch),
       effectiveBindingPatch,
     );
-    const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
+    const resultPatch = {
       ...(input.result ?? {}),
       ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
       ...(input.ovsrAction !== undefined ? { ovsrAction: input.ovsrAction } : {}),
-    });
+    };
+    const mergedResult =
+      hasUnsettledEvidence && input.status !== 'unknown'
+        ? mergeResultWithForcedUnknownDiagnostics(parseJsonObject(run.result_json), resultPatch, {
+            status: input.status,
+            reason: preReason,
+          })
+        : mergePatchObject(parseJsonObject(run.result_json), resultPatch);
 
     const isUnknown = effectiveStatus === 'unknown';
     const releasedAt = isUnknown ? null : now;
@@ -393,26 +433,39 @@ export function recoverTx(
   return runImmediateTransaction(db, () => {
     const orphanRuns = db
       .prepare(
-        `SELECT id, case_id, segment FROM runs
+        `SELECT id, case_id, segment, status, reason, result_json FROM runs
          WHERE status IN ('starting', 'running', 'stopping') AND instance_id != ?
          ORDER BY created_at ASC, id ASC`,
       )
-      .all(instanceId) as Array<{ id: string; case_id: string; segment: number }>;
+      .all(instanceId) as Array<{
+      id: string;
+      case_id: string;
+      segment: number;
+      status: string;
+      reason: string | null;
+      result_json: string | null;
+    }>;
 
     const orphansByCase = new Map<string, string[]>();
     const recoveredRunIds: string[] = [];
 
     for (const run of orphanRuns) {
+      const mergedResult = mergeResultWithForcedUnknownDiagnostics(
+        parseJsonObject(run.result_json),
+        {},
+        { status: run.status, reason: run.reason },
+      );
       db.prepare(
         `UPDATE runs
          SET status = 'unknown',
              reason = 'handle_lost',
              activity_text = ?,
+             result_json = ?,
              updated_at = ?,
              ended_at = ?,
              released_at = NULL
          WHERE id = ?`,
-      ).run(formatTerminalRunActivityText('unknown', ''), now, now, run.id);
+      ).run(formatTerminalRunActivityText('unknown', ''), JSON.stringify(mergedResult), now, now, run.id);
 
       recoveredRunIds.push(run.id);
       const list = orphansByCase.get(run.case_id) ?? [];

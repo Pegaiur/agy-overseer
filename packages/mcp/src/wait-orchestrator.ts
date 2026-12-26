@@ -34,6 +34,41 @@ import {
 
 export { validateWaitInput, type ValidatedWaitInput } from './wait-validate.ts';
 
+type RunStatusWithOriginal = RunStatusSnapshotPort & {
+  readonly originalStatus?: string | null;
+  readonly originalReason?: string | null;
+};
+
+/**
+ * 仅为可见且未释放 unknown Run 生成精简短原因码链（如 descendants_unverified（原：blocked/interaction_unavailable））。
+ * 严禁透传长 diagnosticMessage 正文；盲审隐藏态恒返回 undefined。
+ */
+export function formatUnresolvedUnknownSummary(
+  run: RunStatusSnapshotPort,
+  isBlindHidden: boolean,
+): string | undefined {
+  if (isBlindHidden || run.status !== 'unknown' || !run.isUnresolvedUnknown) {
+    return undefined;
+  }
+  const extra = run as RunStatusWithOriginal;
+  const origStatus =
+    typeof extra.originalStatus === 'string' && extra.originalStatus.trim().length > 0
+      ? extra.originalStatus.trim()
+      : undefined;
+  const origReason =
+    typeof extra.originalReason === 'string' && extra.originalReason.trim().length > 0
+      ? extra.originalReason.trim()
+      : undefined;
+  if (!origStatus && !origReason) {
+    return undefined;
+  }
+  const originPart =
+    origStatus && origReason ? `${origStatus}/${origReason}` : (origStatus ?? origReason!);
+  const head =
+    typeof run.reason === 'string' && run.reason.trim().length > 0 ? run.reason.trim() : 'unknown';
+  return `${head}（原：${originPart}）`;
+}
+
 export interface WaitQueryBackend {
   queryRequest(requestId: string): Promise<RequestSnapshotPort | null>;
   queryRunStatus(runId: string): Promise<RunStatusSnapshotPort | null>;
@@ -441,6 +476,7 @@ export async function runWaitOrchestrator(
           };
         }
         if (isTerminalRunStatus(run.status)) {
+          const unknownSummary = formatUnresolvedUnknownSummary(run, isBlindHidden);
           return {
             ref: t.ref,
             kind: 'run',
@@ -450,6 +486,7 @@ export async function runWaitOrchestrator(
             segment: run.segment,
             status: run.status,
             ...(run.reason ? { reason: run.reason } : {}),
+            ...(unknownSummary ? { summary: unknownSummary } : {}),
             ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
           };
         }

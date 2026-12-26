@@ -114,6 +114,10 @@ function mapRunRowToStatus(row: Record<string, unknown>): RunStatusView {
     rawEvidence && typeof rawEvidence === 'object' ? (rawEvidence as StopEvidence) : null;
   const status = row['status'] as RunStatus;
   const releasedAt = (row['released_at'] as string | null) ?? null;
+  const rawOrigStatus = resultObj?.['originalStatus'];
+  const rawOrigReason = resultObj?.['originalReason'];
+  const originalStatus = typeof rawOrigStatus === 'string' && rawOrigStatus.trim().length > 0 ? rawOrigStatus.trim() : null;
+  const originalReason = typeof rawOrigReason === 'string' && rawOrigReason.trim().length > 0 ? rawOrigReason.trim() : null;
 
   return {
     runId: String(row['id']),
@@ -131,6 +135,8 @@ function mapRunRowToStatus(row: Record<string, unknown>): RunStatusView {
     activityText: (row['activity_text'] as string | null) ?? null,
     isUnresolvedUnknown: status === 'unknown' && releasedAt === null,
     stopEvidence,
+    ...(originalStatus ? { originalStatus } : {}),
+    ...(originalReason ? { originalReason } : {}),
     createdAt: String(row['created_at']),
     startedAt: (row['started_at'] as string | null) ?? null,
     updatedAt: String(row['updated_at']),

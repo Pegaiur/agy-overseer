@@ -42,6 +42,8 @@ export interface RunStatusView {
   readonly activityText: string | null;
   readonly isUnresolvedUnknown: boolean;
   readonly stopEvidence: StopEvidence | null;
+  readonly originalStatus?: string | null;
+  readonly originalReason?: string | null;
   readonly createdAt: string;
   readonly startedAt: string | null;
   readonly updatedAt: string;
