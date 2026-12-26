@@ -537,6 +537,42 @@ test('Wave 1 P0：binding-sync 委托权威冲突检查、名册双键拦截、�
       () => store.updateRunBinding({ runId: 'run-w1-custom', instanceId: 'sc-1', binding: { threadId: 'th-roster-a' } }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'session_busy',
     );
+    // P2-4：调用方显式 sessionKey（custom:bar）与名册 sessionKey（codex-thread:th-roster-a）不等时，仍须经名册第二候选集合 mTids 命中 threadId 冲突
+    assert.throws(
+      () =>
+        store.startMultiMemberCase({
+          requestId: 'req-w1-roster-mkey',
+          caseId: 'case-w1-roster-mkey',
+          instanceId: 'sc-1',
+          projectId: 'p1',
+          projectRoot: dir,
+          frozenCwd: dir,
+          workspace: ws,
+          planInput: {
+            template: 'consult',
+            title: 'roster-mkey',
+            brief: 'roster-mkey',
+            maxRuns: 4,
+            members: [
+              {
+                id: 'p1',
+                role: 'advisor',
+                access: 'read',
+                workerId: 'gpt-expert',
+                adapter: 'codex-gpt',
+                ephemeral: false,
+                sessionKey: 'custom:bar',
+                threadId: 'th-roster-a',
+              },
+            ],
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.BUSY &&
+        err.reason === 'session_busy' &&
+        err.details?.['threadId'] === 'th-roster-a',
+    );
     // 绑定无冲突新线程时，放行且保留原显式 custom:foo 不覆写
     store.updateRunBinding({ runId: 'run-w1-custom', instanceId: 'sc-1', binding: { threadId: 'th-custom-ok' } });
     const customDetail = store.queryRunDetail('run-w1-custom', 'internal_gather')!;

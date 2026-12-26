@@ -1,7 +1,7 @@
 # plan-worker-communication-notes
 
 ## 待跟进
-- （空：方案单盲评审全部 2 P0 / 6 P1 / 4 P2 已于开工前吸收进 `docs/plan-worker-communication.md`）
+- （空：方案单盲评审全部 2 P0 / 6 P1 / 4 P2 及代码增量单盲评审 `case-82f01717-4b9f-4cd8-aa2f-e91538396fc2` 全部 0 P0 / 4 P1 / 6 P2 均已闭环修缮并补齐回归测试）
 
 ## 偏离与调整
 - 开工前单盲评审（`case-76b0f482-aeac-4eca-abd9-d6b6836a6700`）吸收修订：
@@ -12,6 +12,11 @@
   - P1-5：工作树只读隔离覆盖单发 `implement` 恢复评审，取消误杀显式只读 `reuse` 的“盲审+scope”条件，并保留 `caseCwdRel`。
   - P1-6：`codex-gpt-session.ts` 启动阶段即建 `hardDeadlineAt`，覆盖 `turn/start` 确权与终稿只读 `thread/read`。
   - P2-1..P2-4：收窄 `waiter.settled` 防御、补齐 delta 模式 `ask_human` 提示、移除多余能力预检、对齐既有 `debt-audit-sidecar-store.test.ts` 夹具与发行包文件名 `agy-overseer-v5.2.0-win-local.zip`。
+- 施工后代码增量单盲评审（`case-82f01717-4b9f-4cd8-aa2f-e91538396fc2`）修缮：
+  - P1-1/P1-2：`codex-gpt-session.ts` 发送前阶段受外部 `context.deadlineAt` 触发的 RPC `ETIMEDOUT` 统一归一为 `blocked/deadline_exceeded` + `preStartBlocked: true`；`spawnCodexConnection` 后重算握手剩余时间；`listAllDesktopProjects` 改为按页动态求剩余时间并在归零后提前止步。
+  - P1-3：`case-launch-context.ts` 新增 `extractWorkspaceModeFromStartControlPost` 兜底旧版 `members` 风格 `single + worktree` 历史案件。
+  - P1-4：`PeerInlineHub` 预留后重算 `effectiveWaitMs` 扣除同步写库耗时，并在 `notifyInlineChildSettled` 复核 `now() > waiter.askDeadlineAt` 拒收过线迟到答卷。
+  - P2-1..P2-6：`cleanupParent` 同步中断挂起预检；`collectReferencedPostsForAskReply` 优先按 `gather.payload.replyPostIds` 展开并跨引用去重；初始盲审 `consult` 广播后 `ask_reply` 不再误判盲审（含 `reserveInlinePeerAskTx` 显式标 `independentBlind: false`）；`DEFAULT_ACP_DEADLINE_MS` 收敛至 `@ovsr/drivers` 单源导出；全量补齐 10 项回归覆盖并将测试按职责拆入 `worker-comm-peer-shutdown.test.ts` 与 `worker-comm-codex-deadline.test.ts` 守住 800 行上限。
 
 ## 债务记录
 - 本波严守范围边界，未改动的三驱动底层 `dispose()`、v4.3 迁移读路径、Windows 平台发现等仍留存 `docs/inbox.md`。

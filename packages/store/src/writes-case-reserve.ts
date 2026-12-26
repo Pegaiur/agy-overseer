@@ -708,6 +708,7 @@ export function reserveInlinePeerAskTx(
     const isCodexInline = input.toAdapter === 'codex-gpt';
     const childInput = {
       inlinePeerAsk: true,
+      independentBlind: false,
       parentRunId: input.parentRunId,
       inlineSeq: input.inlineSeq,
       askPostId,

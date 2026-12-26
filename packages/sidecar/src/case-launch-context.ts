@@ -6,13 +6,39 @@ import {
   type ProtocolTurnContext,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
-import { CODEX_DEFAULT_HARD_TIMEOUT_MS } from '@ovsr/drivers';
+import { CODEX_DEFAULT_HARD_TIMEOUT_MS, DEFAULT_ACP_DEADLINE_MS } from '@ovsr/drivers';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import type { CaseDetailView, RunDetailView } from '@ovsr/store';
 import type { LaunchRunRequest } from './dispatch-parse.ts';
 
-/** ACP 驱动（agy-acp / hermes-acp）默认执行期限（30 分钟）。 */
-export const DEFAULT_ACP_DEADLINE_MS = 1_800_000;
+export { DEFAULT_ACP_DEADLINE_MS };
+
+/** 从历史案件建案 control(start) 帖的 canonicalIntent 恢复原始工作区创建模式（兼容旧版带 members 建案）。 */
+function extractWorkspaceModeFromStartControlPost(caseDetail: CaseDetailView): string | undefined {
+  const startPost = caseDetail.posts.find(
+    (p) => p.kind === 'control' && p.payload['action'] === 'start',
+  );
+  if (!startPost) return undefined;
+  const rawIntent = startPost.payload['canonicalIntent'];
+  if (typeof rawIntent !== 'string' || rawIntent.length === 0) return undefined;
+  try {
+    const parsed = JSON.parse(rawIntent) as Record<string, unknown>;
+    if (typeof parsed['workspaceMode'] === 'string' && parsed['workspaceMode'].length > 0) {
+      return parsed['workspaceMode'];
+    }
+    const wsObj = parsed['workspace'];
+    if (wsObj && typeof wsObj === 'object' && !Array.isArray(wsObj)) {
+      const mode = (wsObj as Record<string, unknown>)['mode'];
+      if (typeof mode === 'string' && mode.length > 0) return mode;
+    }
+    if (typeof parsed['isolation'] === 'string' && parsed['isolation'].length > 0) {
+      return parsed['isolation'];
+    }
+  } catch {
+    // 忽略损坏历史意图文本
+  }
+  return undefined;
+}
 
 export interface ResolvedStoredRunLaunchWorkspace {
   readonly cwd: string;
@@ -51,7 +77,8 @@ export function shouldIsolateReadOnlyFromWorktree(params: {
     typeof firstRunInput?.['workspaceMode'] === 'string'
       ? (firstRunInput['workspaceMode'] as string)
       : undefined;
-  const effectiveWorkspaceMode = configWsMode ?? firstRunWsMode;
+  const effectiveWorkspaceMode =
+    configWsMode ?? firstRunWsMode ?? extractWorkspaceModeFromStartControlPost(caseDetail);
   if (effectiveWorkspaceMode === 'worktree') return true;
 
   if ((isInlineChild || turnContext.via === 'ask_reply') && runDetail.input['originAccess'] === 'write') {

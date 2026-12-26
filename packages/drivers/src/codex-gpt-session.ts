@@ -17,7 +17,6 @@ import {
   buildCodexCompletedOutcome,
   buildCodexPreStartDeadlineOutcome,
   buildCodexThreadStartParams,
-  computeCodexHardDeadlineAt,
   dispatchCodexServerRequest,
   extractMatchedCodexTurnReadback,
   finalizeCodexSessionOutcome,
@@ -26,8 +25,7 @@ import {
   parseCodexTurnCompletedNotification,
   performCodexReadOnlyThreadRead,
   raceCodexProbeWithWake,
-  remainingCodexRpcTimeoutMs,
-  remainingOptionalCodexRpcTimeoutMs,
+  resolveCodexCaughtSessionOutcome,
   resolveCodexNonCompletedOutcome,
   spawnCodexConnection,
   validateCodexThreadReadState,
@@ -47,6 +45,7 @@ import {
   buildCodexCurrentBinding,
   classifyCodexNotificationActivity,
   collectCodexFinalReport,
+  computeCodexHardDeadlineAt,
   extractCodexRequestScopeIds,
   extractExplicitEphemeralFlag,
   extractThreadIdFromPayload,
@@ -58,6 +57,8 @@ import {
   mergeCodexObservedFromPayload,
   nonEmptyString,
   parseAgentItemRecord,
+  remainingCodexRpcTimeoutMs,
+  remainingOptionalCodexRpcTimeoutMs,
   type CodexAgentItemRecord,
   type CodexObservedState,
 } from './codex-gpt-protocol.ts';
@@ -296,15 +297,26 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       typeof context.deadlineAt === 'number' && Number.isFinite(context.deadlineAt)
         ? context.deadlineAt
         : undefined;
-    const preSendRpcTimeoutMs = (): number =>
-      remainingOptionalCodexRpcTimeoutMs(externalDeadlineAt, now(), rpcTimeoutMs);
+    let lastPreSendCappedByDeadline = false;
+    const preSendRpcTimeoutMs = (): number => {
+      const currentNow = now();
+      const t = remainingOptionalCodexRpcTimeoutMs(externalDeadlineAt, currentNow, rpcTimeoutMs);
+      lastPreSendCappedByDeadline =
+        externalDeadlineAt !== undefined && externalDeadlineAt - currentNow <= rpcTimeoutMs;
+      return t;
+    };
+    const isPreSendExternalTimeout = (err: unknown): boolean =>
+      !sentTurnStart &&
+      externalDeadlineAt !== undefined &&
+      err instanceof AcpRpcError &&
+      err.code === 'ETIMEDOUT' &&
+      (lastPreSendCappedByDeadline || now() >= externalDeadlineAt);
     const finishPreStartDeadline = (): Promise<DriverRunOutcomePort> =>
       finish(buildCodexPreStartDeadlineOutcome(currentBinding(false)), 'deadline_exceeded');
 
     try {
       await context.hooks?.assertCurrent?.();
-      const initTimeoutMs = preSendRpcTimeoutMs();
-      if (initTimeoutMs <= 0) return await finishPreStartDeadline();
+      if (preSendRpcTimeoutMs() <= 0) return await finishPreStartDeadline();
 
       mainConn = spawnCodexConnection({
         executable: options.executable,
@@ -324,6 +336,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         },
       });
 
+      // 进程启动完成后重算握手剩余时间，避免启动耗时叠加突破外部期限
+      const initTimeoutMs = preSendRpcTimeoutMs();
+      if (initTimeoutMs <= 0) return await finishPreStartDeadline();
       await initializeCodexTransport(mainConn.transport, initTimeoutMs);
 
       if (resumeThreadId) {
@@ -338,6 +353,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
               { timeoutMs: preReadTimeoutMs },
             );
           } catch (err) {
+            if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
             return await finish(
               {
                 status: 'blocked',
@@ -367,6 +383,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         try {
           resumeRes = await mainConn.transport.request('thread/resume', { threadId: resumeThreadId }, { timeoutMs: resumeTimeoutMs });
         } catch (err) {
+          if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
           if (isCodexActiveWriterError(err)) {
             return await finish(
               { status: 'blocked', reason: 'busy', message: `thread/resume 遇活跃写者冲突：${err instanceof Error ? err.message : String(err)}`, preStartBlocked: true, bindingPatch: currentBinding(false) },
@@ -394,10 +411,10 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         mergeCodexObservedFromPayload(observed, resumeRes);
       } else {
         if (!effectiveEphemeral) {
-          const projTimeoutMs = preSendRpcTimeoutMs();
-          if (projTimeoutMs <= 0) return await finishPreStartDeadline();
+          if (preSendRpcTimeoutMs() <= 0) return await finishPreStartDeadline();
           try {
-            const projects = await listAllDesktopProjects(mainConn.transport, projTimeoutMs);
+            const projects = await listAllDesktopProjects(mainConn.transport, preSendRpcTimeoutMs);
+            if (preSendRpcTimeoutMs() <= 0) return await finishPreStartDeadline();
             const projectMatchCwd =
               nonEmptyString(context.worktree?.sourceCheckoutRoot) ?? options.cwd;
             const matched = matchDesktopProject(projects, {
@@ -408,7 +425,8 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
             });
             if (matched) desktopProjectId = matched.id;
             else warnings.push('desktop_project_unmatched');
-          } catch {
+          } catch (err) {
+            if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
             warnings.push('desktop_project_list_failed');
           }
         }
@@ -508,6 +526,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
           { timeoutMs: finalPreReadTimeoutMs },
         );
       } catch (err) {
+        if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
         if (continuityRequired) {
           return await finish(
             { status: 'blocked', reason: 'external_thread_activity', message: `投递前 thread/read 失败：${err instanceof Error ? err.message : String(err)}`, preStartBlocked: true, bindingPatch: currentBinding(false) },
@@ -740,27 +759,13 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         'completed',
       );
     } catch (err) {
-      if (!sentTurnStart && err instanceof Error && err.name === 'CancelledBeforeSendAbort') {
-        return await finish(
-          {
-            status: 'cancelled',
-            reason: 'cancelled_before_send',
-            message: err.message,
-            bindingPatch: currentBinding(false),
-          },
-          'cancelled',
-        );
-      }
-      return await finish(
-        {
-          status: sentTurnStart ? 'unknown' : 'failed',
-          reason: sentTurnStart ? 'connection_lost' : 'codex_session_error',
-          message: err instanceof Error ? err.message : String(err),
-          preStartBlocked: !sentTurnStart ? true : undefined,
-          bindingPatch: currentBinding(sentTurnStart),
-        },
-        'error',
-      );
+      if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
+      const caught = resolveCodexCaughtSessionOutcome({
+        err,
+        sentTurnStart,
+        bindingPatch: currentBinding(sentTurnStart),
+      });
+      return await finish(caught.outcome, caught.stopCause);
     }
   };
 

@@ -751,3 +751,39 @@ export function clipReconcileExcerptUtf8(
     preview: trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS),
   };
 }
+
+/** 计算 Codex 会话硬截止时刻（取本地 hardTimeoutMs 与外部 context.deadlineAt 较小值）。 */
+export function computeCodexHardDeadlineAt(
+  nowMs: number,
+  hardTimeoutMs: number,
+  externalDeadlineAt?: number,
+): number {
+  const localDeadline = nowMs + hardTimeoutMs;
+  if (typeof externalDeadlineAt === 'number' && Number.isFinite(externalDeadlineAt)) {
+    return Math.min(localDeadline, externalDeadlineAt);
+  }
+  return localDeadline;
+}
+
+/** 按绝对截止时间裁剪单次 RPC 超时（已过期返回 0，否则返回 [1, rpcTimeoutMs]）。 */
+export function remainingCodexRpcTimeoutMs(
+  hardDeadlineAt: number,
+  nowMs: number,
+  rpcTimeoutMs: number,
+): number {
+  const remaining = hardDeadlineAt - nowMs;
+  if (remaining <= 0) return 0;
+  return Math.max(1, Math.min(rpcTimeoutMs, Math.floor(remaining)));
+}
+
+/** 按可选外部绝对截止时间裁剪单次 RPC 超时（无外部截止时沿用默认 rpcTimeoutMs，已过期返回 0）。 */
+export function remainingOptionalCodexRpcTimeoutMs(
+  deadlineAt: number | undefined,
+  nowMs: number,
+  rpcTimeoutMs: number,
+): number {
+  if (typeof deadlineAt !== 'number' || !Number.isFinite(deadlineAt)) {
+    return rpcTimeoutMs;
+  }
+  return remainingCodexRpcTimeoutMs(deadlineAt, nowMs, rpcTimeoutMs);
+}

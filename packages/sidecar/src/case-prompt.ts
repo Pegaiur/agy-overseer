@@ -141,45 +141,74 @@ function collectReferencedPostsForAskReply(params: {
   }
 
   const out: ReplyPostLike[] = [];
-  const seenIds = new Set<number>();
-  for (const rawRef of refs) {
-    const m = NUMERIC_REF_RE.exec(rawRef);
-    if (!m) continue;
-    const postId = Number.parseInt(m[1]!, 10);
-    if (!Number.isSafeInteger(postId) || postId <= 0 || seenIds.has(postId)) continue;
-    seenIds.add(postId);
-    if (seenIds.size > ASK_REPLY_MAX_NUMERIC_REFS) break;
-
-    const post = postById.get(postId);
-    if (!post || post.kind === 'control' || isPostBlindOrHidden(post)) continue;
-
+  const seenRefIds = new Set<number>();
+  const emittedPostIds = new Set<number>();
+  const pushUnique = (item: ReplyPostLike): void => {
+    if (typeof item.id === 'number' && Number.isSafeInteger(item.id) && item.id > 0) {
+      if (emittedPostIds.has(item.id)) return;
+      emittedPostIds.add(item.id);
+    }
+    out.push(item);
+  };
+  const appendPost = (post: PostView | undefined): void => {
+    if (!post || post.kind === 'control' || isPostBlindOrHidden(post)) return;
     if (post.kind === 'reply' || post.kind === 'delivery') {
-      out.push(toReplyPostLike(post));
+      pushUnique(toReplyPostLike(post));
     } else if (post.kind === 'question' || post.kind === 'note') {
       const text = postTextSummaryForRef(post);
       if (text) {
-        out.push({
+        pushUnique({
           id: post.id,
           fromMember: post.fromMember ?? undefined,
           text,
           payload: post.payload,
         });
       }
-    } else if (post.kind === 'gather') {
-      const standalone = post.refPostId
-        ? allVisibleReplies
-            .filter((p) => p.refPostId === post.refPostId && !isPostBlindOrHidden(p))
-            .map(toReplyPostLike)
-        : [];
-      if (standalone.length > 0) {
-        out.push(...standalone);
-      } else if (Array.isArray(post.payload['replies'])) {
-        for (const entry of post.payload['replies']) {
-          const liked = embeddedGatherReplyToLike(entry);
-          if (liked) out.push(liked);
+    }
+  };
+
+  for (const rawRef of refs) {
+    const m = NUMERIC_REF_RE.exec(rawRef);
+    if (!m) continue;
+    const postId = Number.parseInt(m[1]!, 10);
+    if (!Number.isSafeInteger(postId) || postId <= 0 || seenRefIds.has(postId)) continue;
+    seenRefIds.add(postId);
+    if (seenRefIds.size > ASK_REPLY_MAX_NUMERIC_REFS) break;
+
+    const post = postById.get(postId);
+    if (!post || post.kind === 'control' || isPostBlindOrHidden(post)) continue;
+
+    if (post.kind === 'gather') {
+      const rawIds = post.payload['replyPostIds'];
+      let expandedFromIds = false;
+      if (Array.isArray(rawIds) && rawIds.length > 0) {
+        for (const rawRid of rawIds) {
+          if (typeof rawRid !== 'number' || !Number.isSafeInteger(rawRid) || rawRid <= 0) continue;
+          const child = postById.get(rawRid);
+          if (child && !isPostBlindOrHidden(child) && child.kind !== 'control') {
+            appendPost(child);
+            expandedFromIds = true;
+          }
         }
       }
+      if (!expandedFromIds && post.refPostId) {
+        for (const rep of allVisibleReplies) {
+          if (rep.refPostId === post.refPostId && !isPostBlindOrHidden(rep)) {
+            pushUnique(toReplyPostLike(rep));
+            expandedFromIds = true;
+          }
+        }
+      }
+      if (!expandedFromIds && Array.isArray(post.payload['replies'])) {
+        for (const entry of post.payload['replies']) {
+          const liked = embeddedGatherReplyToLike(entry);
+          if (liked) pushUnique(liked);
+        }
+      }
+      continue;
     }
+
+    appendPost(post);
   }
   return out;
 }
@@ -430,10 +459,13 @@ export function buildMultiMemberPromptBundle(params: {
     stage === 'consult' &&
     runInput['resumeKind'] !== 'continue' &&
     runInput['resumeKind'] !== 'answer_human' &&
-    (consultSolicitPost
-      ? consultSolicitPost.payload['independentReview'] === true
-      : runInput['independentBlind'] === true ||
-        (runInput['independentBlind'] !== false && independentReview));
+    (isAskReply
+      ? runInput['independentBlind'] === true ||
+        (consultSolicitPost ? consultSolicitPost.payload['independentReview'] === true : false)
+      : consultSolicitPost
+        ? consultSolicitPost.payload['independentReview'] === true
+        : runInput['independentBlind'] === true ||
+          (runInput['independentBlind'] !== false && independentReview));
   const isFormalBlind =
     (stage === 'review' &&
       runInput['resumeKind'] !== 'continue' &&

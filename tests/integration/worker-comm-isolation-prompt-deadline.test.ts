@@ -1,15 +1,11 @@
-// tests/integration/worker-comm-isolation-prompt-deadline.test.ts — Wave 3–5 worktree 只读隔离、ask_reply/ask_human 与 deadlineAt 对齐集成回归
+// tests/integration/worker-comm-isolation-prompt-deadline.test.ts — Wave 3–4 worktree 只读隔离与 ask_reply/ask_human 上下文集成回归
 
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
-  ContractError,
   compileCasePlan,
   type DriverPort,
   type DriverRegistryPort,
@@ -22,11 +18,9 @@ import { STATIC_DRIVER_CAPABILITIES } from '@ovsr/drivers';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { PeerInlineHub } from '@ovsr/sidecar';
-import { startCodexGptSession } from '../../packages/drivers/src/codex-gpt-session.ts';
 import { buildLaunchRequestForStoredRun } from '../../packages/sidecar/src/case-engine-multi.ts';
 import { buildMultiMemberPromptBundle } from '../../packages/sidecar/src/case-prompt.ts';
 import { finalizeRunDeliveryArtifacts } from '../../packages/sidecar/src/dispatch-context.ts';
-import { buildDriverStartContext } from '../../packages/sidecar/src/driver-start-context.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -191,6 +185,100 @@ test('Wave 3：worktree 本案只读隔离（含单发恢复评审与 caseCwdRel
     assert.equal(fin.reviewBasis, null, '已隔离的只读 worktree Run 绝不可误写 live ReviewBasis');
     assert.equal(writtenPaths.length, 1, '已隔离只读 Run 仍须保留 report.md 落盘');
 
+    // 1b) P2-5：review_loop 冻结 ReviewBasis 交付后，被隔离至源仓的盲审 reviewer 仍能完整接收冻结 diff 正文
+    const authorRunDir = path.join(runsDir, 'run-w3-author');
+    fs.mkdirSync(authorRunDir, { recursive: true });
+    const frozenFilesPath = path.join(authorRunDir, 'files.json');
+    const frozenDiffPath = path.join(authorRunDir, 'diff.patch');
+    fs.writeFileSync(
+      frozenFilesPath,
+      JSON.stringify({
+        changed: ['packages/sub/demo.ts'],
+        added: [],
+        deleted: [],
+        outOfScope: [],
+        addedFiles: [],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      frozenDiffPath,
+      'diff --git a/packages/sub/demo.ts b/packages/sub/demo.ts\n--- a/packages/sub/demo.ts\n+++ b/packages/sub/demo.ts\n@@ -1 +1 @@\n-old\n+FROZEN_WORKTREE_DIFF_TOKEN\n',
+      'utf8',
+    );
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-w3-author',
+      instanceId: 'sc-w3',
+      status: 'completed',
+      reason: 'completed',
+      delivery: {
+        effective: true,
+        payload: {
+          summary: 'author frozen delivery',
+          reviewBasis: {
+            kind: 'frozen',
+            filesPath: frozenFilesPath,
+            diffPath: frozenDiffPath,
+            hasChanges: true,
+            changedCount: 1,
+            addedCount: 0,
+            deletedCount: 0,
+          },
+        },
+      },
+      planAdvance: ({ deliveryPostId }) => ({
+        reserve: {
+          kind: 'solicit',
+          stage: 'review',
+          setCurrentQ: true,
+          independentReview: true,
+          triggerPost: { kind: 'question', payload: { kind: 'solicit', independentReview: true } },
+          runs: [
+            {
+              runId: 'run-w3-rev-frozen',
+              memberId: 'rev',
+              adapter: 'agy-acp',
+              purpose: 'review',
+              access: 'read',
+              workspaceId: wsId,
+              turnContext: { stage: 'review', deliveryPostId: deliveryPostId ?? undefined },
+            },
+          ],
+        },
+      }),
+    });
+    const revFrozenReq = buildLaunchRequestForStoredRun({ store, runId: 'run-w3-rev-frozen', peerInline: hub })!;
+    assert.equal(normalizeWinPath(revFrozenReq.cwd), normalizeWinPath(path.join(sourceRoot, 'packages', 'sub')));
+    assert.equal(revFrozenReq.reuseWorktree, undefined, 'review_loop 盲审 reviewer 必须隔离回源仓');
+    const rlPlan = compileCasePlan({
+      template: 'review_loop',
+      title: 'w3-rl',
+      brief: 'w3-rl',
+      maxRuns: 8,
+      workspace: { mode: 'worktree', scope: ['packages/sub'] },
+      members: [
+        { id: 'author', role: 'author', access: 'write', workerId: 'agy-acp', adapter: 'agy-acp', canAsk: ['adv'] },
+        { id: 'adv', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
+        { id: 'rev', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
+      ],
+    });
+    const revFrozenPrompt = buildMultiMemberPromptBundle({
+      store,
+      caseId: rl.caseId,
+      segment: 1,
+      runId: 'run-w3-rev-frozen',
+      memberId: 'rev',
+      brief: rlPlan.brief,
+      plan: rlPlan,
+      runsDir,
+      inlinePeerActive: false,
+      allowedAskTargets: [],
+    });
+    assert.ok(
+      revFrozenPrompt.rawPrompt.includes('FROZEN_WORKTREE_DIFF_TOKEN'),
+      '目录隔离不得破坏 review_loop 冻结 ReviewBasis diff 注入',
+    );
+
     // 2) 单发 implement 以 workspaceMode='worktree' 建树后恢复只读评审 -> 同样隔离回 sourceCheckoutRoot（P1-5 漏判回归）
     const wtSingleRoot = path.join(dir, 'wt-single');
     fs.mkdirSync(path.join(wtSingleRoot, 'packages', 'sub'), { recursive: true });
@@ -264,6 +352,78 @@ test('Wave 3：worktree 本案只读隔离（含单发恢复评审与 caseCwdRel
     const singleRevReq = buildLaunchRequestForStoredRun({ store, runId: 'run-w3-single-rev', peerInline: hub })!;
     assert.equal(normalizeWinPath(singleRevReq.cwd), normalizeWinPath(path.join(sourceRoot, 'packages', 'sub')));
     assert.equal(singleRevReq.reuseWorktree, undefined, '单发 worktree 恢复的只读评审必须隔离回源仓');
+
+    // 2b) P1-3：旧版 members 风格 single+worktree（无 config.workspaceMode 与首轮 input.workspaceMode，仅 control(start).canonicalIntent 含 workspaceMode:'worktree'）
+    const wtLegacyRoot = path.join(dir, 'wt-legacy-single');
+    fs.mkdirSync(path.join(wtLegacyRoot, 'packages', 'sub'), { recursive: true });
+    const wtLegacyWs = {
+      cwd: normalizeWinPath(path.join(wtLegacyRoot, 'packages', 'sub')),
+      checkoutRoot: wtLegacyRoot,
+      checkoutKey: `git:${foldPathKey(wtLegacyRoot)}`,
+      repoKey: `git:${foldPathKey(sourceRoot)}/.git`,
+      cwdRel: 'packages/sub',
+      gitState: 'git' as const,
+    };
+    store.startCase({
+      requestId: 'req-w3-legacy-single',
+      canonicalIntent: JSON.stringify({ template: 'single', workspaceMode: 'worktree', members: [{ id: 'worker' }] }),
+      caseId: 'case-w3-legacy-single',
+      runId: 'run-w3-legacy-1',
+      instanceId: 'sc-w3',
+      title: 'legacy-single-wt',
+      brief: 'legacy-single-wt',
+      adapter: 'agy-acp',
+      purpose: 'implement',
+      access: 'write',
+      projectId: 'p1',
+      projectRoot: sourceRoot,
+      frozenCwd: wtLegacyWs.cwd,
+      workspace: wtLegacyWs,
+      workspaceKind: 'worktree',
+      workspaceLifecycleExtra: {
+        worktreePath: wtLegacyRoot,
+        worktreeCwd: wtLegacyWs.cwd,
+        cwdRel: 'packages/sub',
+        sourceCheckoutRoot: sourceRoot,
+      },
+      baseCommit: 'abc1234',
+      inputPayload: {},
+    });
+    store.commitRunSettlementAndAdvance({
+      runId: 'run-w3-legacy-1',
+      instanceId: 'sc-w3',
+      status: 'blocked',
+      reason: 'need_review',
+    });
+    const legacyWsId = store.queryRunDetail('run-w3-legacy-1', 'internal_gather')!.workspaceId;
+    store.resumeCase({
+      caseId: 'case-w3-legacy-single',
+      requestId: 'req-w3-legacy-rev',
+      expectedRevision: 2,
+      next: 'review',
+      extraRuns: 1,
+      buildReserveInput: ({ caseId, segment }) => ({
+        caseId,
+        segment,
+        instanceId: 'sc-w3',
+        kind: 'resume',
+        stage: 'review',
+        runs: [
+          {
+            runId: 'run-w3-legacy-rev',
+            memberId: 'worker',
+            adapter: 'agy-acp',
+            purpose: 'review',
+            access: 'read',
+            workspaceId: legacyWsId,
+            turnContext: { stage: 'review' },
+          },
+        ],
+      }),
+    });
+    const legacyRevReq = buildLaunchRequestForStoredRun({ store, runId: 'run-w3-legacy-rev', peerInline: hub })!;
+    assert.equal(normalizeWinPath(legacyRevReq.cwd), normalizeWinPath(path.join(sourceRoot, 'packages', 'sub')));
+    assert.equal(legacyRevReq.reuseWorktree, undefined, '旧版仅记录在 control(start) canonicalIntent 的 single worktree 也须隔离回源仓');
 
     // 3) 显式 reuse 已有工作树 + 带 scope 的独立只读 consult -> 必须保留复用工作树挂载（P1-5 误判回归）
     const reuseConsult = store.startMultiMemberCase({
@@ -480,209 +640,146 @@ test('Wave 4：ask_reply 瘦身、数字 refs 展开与盲审屏蔽、full/delta
     assert.equal(inlineAskBundle.rawPrompt.includes('"action":"ask_human"'), false, '轮内子 Run 严禁下发 ask_human 指引');
     assert.ok(inlineAskBundle.rawPrompt.includes('VISIBLE_POST_BODY_TOKEN'));
     assert.equal(inlineAskBundle.rawPrompt.includes('TOP_SECRET_BLIND_BODY_TOKEN'), false);
-  } finally {
-    store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
 
-test('Wave 5：父/子 deadlineAt 单源对齐、<50ms 不越界、driver-start-context 透传与 codex-gpt 启动/确权全窗口截断', async () => {
-  const dir = makeTempDir('ovsr-w5-deadline-');
-  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
-  let virtualNow = 1_000_000;
-  const hub = new PeerInlineHub({
-    instanceId: 'sc-w5',
-    store,
-    drivers: makeRegistry([makeStubDriver('agy-acp'), makeStubDriver('codex-gpt')]),
-    launchChildRun: () => true,
-    cancelChildRun: () => {},
-    now: () => virtualNow,
-  });
-  hub.setEndpoint({ port: 12345, profile: 'next', mcpEntryPath: 'fake' });
+    // P2-2 & P2-3：初始盲审 consult 公开齐卷广播后，open continue 中的 ask_reply（回合末 + 轮内）不误判盲审，且 gather 展开 replyPostIds 保留 handover 答卷并按帖去重
+    const directReport = path.join(runsDir, 'run-c-direct', 'report.md');
+    const handoverReport = path.join(runsDir, 'run-c-handover', 'report.md');
+    fs.mkdirSync(path.dirname(directReport), { recursive: true });
+    fs.mkdirSync(path.dirname(handoverReport), { recursive: true });
+    fs.writeFileSync(directReport, 'GATHER_DIRECT_REPLY_TOKEN', 'utf8');
+    fs.writeFileSync(handoverReport, 'GATHER_HANDOVER_REPLY_TOKEN', 'utf8');
 
-  try {
-    const ws = makeWs(dir);
-    const started = store.startMultiMemberCase({
-      requestId: 'req-w5-1',
-      caseId: 'case-w5-1',
-      instanceId: 'sc-w5',
+    const consultPlanInput = {
+      template: 'consult' as const,
+      title: '盲后公开咨询主题',
+      brief: 'CONSULT_BRIEF_OMIT',
+      maxRuns: 10,
+      independentReview: true,
+      members: [
+        { id: 'c1', role: 'advisor' as const, access: 'read' as const, workerId: 'agy-acp', adapter: 'agy-acp' as const, canAsk: ['c2'] },
+        { id: 'c2', role: 'advisor' as const, access: 'read' as const, workerId: 'agy-acp', adapter: 'agy-acp' as const },
+      ],
+    };
+    const cStarted = store.startMultiMemberCase({
+      requestId: 'req-w4-consult',
+      caseId: 'case-w4-consult',
+      instanceId: 'sc-w4',
       projectId: 'p1',
       projectRoot: dir,
       frozenCwd: dir,
       workspace: ws,
-      runIdsByMember: { m1: 'run-w5-parent' },
-      planInput: {
-        template: 'review_loop',
-        title: 'w5-dl',
-        brief: 'w5-dl',
-        maxRuns: 8,
-        peerMode: 'inline',
-        members: [
-          { id: 'm1', role: 'author', access: 'write', workerId: 'agy-acp', adapter: 'agy-acp', canAsk: ['gpt', 'adv'] },
-          { id: 'gpt', role: 'advisor', access: 'read', workerId: 'gpt-expert', adapter: 'codex-gpt' },
-          { id: 'adv', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'rev', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
-        ],
-      },
+      runIdsByMember: { c1: 'run-c-1', c2: 'run-c-2' },
+      planInput: consultPlanInput,
     });
-    const parentReq = buildLaunchRequestForStoredRun({
+    const consultPlan = compileCasePlan(consultPlanInput);
+    const c1Settled = store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-c-1',
+      instanceId: 'sc-w4',
+      status: 'completed',
+      reason: 'completed',
+      reply: { refPostId: cStarted.solicitPostId!, payload: { summary: 'direct', reportPath: directReport } },
+    });
+    const directId = c1Settled.replyPostId!;
+    const c2Settled = store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-c-2',
+      instanceId: 'sc-w4',
+      status: 'completed',
+      reason: 'completed',
+      reply: { refPostId: directId, payload: { summary: 'handover', reportPath: handoverReport } },
+      planAdvance: ({ replyPostId }) => ({
+        broadcast: {
+          kind: 'gather',
+          refPostId: cStarted.solicitPostId!,
+          payload: {
+            kind: 'gather',
+            replyPostIds: [directId, replyPostId!],
+          },
+        },
+        reserve: {
+          kind: 'turn',
+          stage: 'consult',
+          runs: [
+            {
+              runId: 'run-c-parent',
+              memberId: 'c1',
+              adapter: 'agy-acp',
+              purpose: 'consult',
+              access: 'read',
+              inputPayload: { resumeKind: 'continue', turnContext: { stage: 'consult' } },
+            },
+            {
+              runId: 'run-c-ask-end',
+              memberId: 'c2',
+              adapter: 'agy-acp',
+              purpose: 'consult',
+              access: 'read',
+              inputPayload: {
+                question: '对照汇总结论',
+                refs: [`#${directId}`],
+                turnContext: { stage: 'consult', via: 'ask_reply' },
+              },
+            },
+          ],
+        },
+      }),
+    });
+    const gatherPostId = c2Settled.broadcastPostId!;
+    assert.ok(gatherPostId > 0);
+
+    const endConsultBundle = buildMultiMemberPromptBundle({
       store,
-      runId: 'run-w5-parent',
-      peerInline: hub,
-      now: () => virtualNow,
-      runDeadlineMs: 20_000,
-    })!;
-    assert.equal(parentReq.deadlineAt, 1_020_000);
-    assert.equal(hub.getParentDeadlineAt('run-w5-parent'), 1_020_000);
-
-    // 剩余 20ms 时 PeerInlineHub 等待不得按旧 50ms 下界越界（保活句柄防 unref 定时器导致事件循环提前退出）
-    virtualNow = 1_019_980;
-    const token = hub.getParentTokenForTest('run-w5-parent')!;
-    let timeoutMsg = '';
-    const keepAlive = setTimeout(() => {}, 500);
-    try {
-      await hub.handlePeerAsk(
-        { parentRunId: 'run-w5-parent', token, to: 'adv', question: 'tight deadline', timeoutMs: 5_000 },
-        { isDraining: () => false },
-      );
-    } catch (err) {
-      assert.ok(err instanceof ContractError && err.reason === 'PEER_TIMEOUT');
-      timeoutMsg = err.message;
-    } finally {
-      clearTimeout(keepAlive);
-    }
-    assert.ok(timeoutMsg.includes('20ms'), `剩余 20ms 绝不可向上钳制至 50ms，实际：${timeoutMsg}`);
-
-    // 子 Run 为 codex-gpt（默认 7,200,000ms），但必须受父 Run deadlineAt(1_020_000) 封顶
-    virtualNow = 1_015_000;
-    const child = store.reserveInlinePeerAsk({
-      childRunId: 'run-w5-child-gpt',
-      caseId: started.caseId,
+      caseId: cStarted.caseId,
       segment: 1,
-      parentRunId: 'run-w5-parent',
-      parentMemberId: 'm1',
-      instanceId: 'sc-w5',
-      toMemberId: 'gpt',
-      toAdapter: 'codex-gpt',
+      runId: 'run-c-ask-end',
+      memberId: 'c2',
+      brief: consultPlan.brief,
+      plan: consultPlan,
+      runsDir,
+      inlinePeerActive: false,
+      allowedAskTargets: [],
+    });
+    assert.ok(endConsultBundle.rawPrompt.includes('盲后公开咨询主题'), '广播公开后回合末 ask_reply 绝不可被误判为盲审');
+    assert.ok(endConsultBundle.rawPrompt.includes('GATHER_DIRECT_REPLY_TOKEN'));
+
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-c-ask-end',
+      instanceId: 'sc-w4',
+      status: 'completed',
+      reason: 'completed',
+    });
+
+    const inlineConsultAsk = store.reserveInlinePeerAsk({
+      childRunId: 'run-c-ask-inline',
+      caseId: cStarted.caseId,
+      segment: 1,
+      parentRunId: 'run-c-parent',
+      parentMemberId: 'c1',
+      instanceId: 'sc-w4',
+      toMemberId: 'c2',
+      toAdapter: 'agy-acp',
       workspaceId: null,
-      question: 'quick check',
-      inlineSeq: 2,
-      parentStage: 'implement',
+      question: '轮内展开汇总与去重',
+      refs: [`#${gatherPostId}`, `#${directId}`],
+      inlineSeq: 1,
+      parentStage: 'consult',
     });
-    const childReq = buildLaunchRequestForStoredRun({
+
+    const inlineConsultBundle = buildMultiMemberPromptBundle({
       store,
-      runId: child.childRunId,
-      peerInline: hub,
-      now: () => virtualNow,
-    })!;
-    assert.equal(childReq.deadlineAt, 1_020_000);
-
-    const startCtx = buildDriverStartContext({
-      req: childReq,
-      instanceId: 'sc-w5',
-      store,
-      enqueueRunOp: async (_id, op) => op(),
-      assertEligible: () => {},
+      caseId: cStarted.caseId,
+      segment: 1,
+      runId: inlineConsultAsk.childRunId,
+      memberId: 'c2',
+      brief: consultPlan.brief,
+      plan: consultPlan,
+      runsDir,
+      inlinePeerActive: false,
+      allowedAskTargets: [],
     });
-    assert.equal(startCtx.deadlineAt, 1_020_000);
-
-    let turnStartCalled = false;
-    const makeFakeCodexSpawn = (hangTurnStart: boolean) => () => {
-      const proc = new EventEmitter() as unknown as ChildProcess & {
-        stdin: PassThrough;
-        stdout: PassThrough;
-        stderr: PassThrough;
-        pid: number;
-        exitCode: number | null;
-        signalCode: NodeJS.Signals | null;
-        killed: boolean;
-        kill: () => boolean;
-      };
-      proc.stdin = new PassThrough();
-      proc.stdout = new PassThrough();
-      proc.stderr = new PassThrough();
-      proc.pid = 88881;
-      proc.exitCode = null;
-      proc.signalCode = null;
-      proc.killed = false;
-      proc.kill = () => {
-        proc.killed = true;
-        if (proc.exitCode === null) {
-          proc.exitCode = 0;
-          setImmediate(() => {
-            proc.emit('exit', 0, null);
-            proc.emit('close', 0, null);
-          });
-        }
-        return true;
-      };
-      let buf = '';
-      proc.stdin.on('finish', () => proc.kill());
-      proc.stdin.on('data', (chunk: Buffer) => {
-        buf += chunk.toString('utf8');
-        let idx = buf.indexOf('\n');
-        while (idx >= 0) {
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (line) {
-            const msg = JSON.parse(line) as { id?: number; method?: string };
-            if (msg.method === 'initialize') {
-              proc.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
-            } else if (msg.method === 'thread/start') {
-              proc.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-dl-1' } } })}\n`);
-            } else if (msg.method === 'thread/read') {
-              proc.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-dl-1', turns: [] } } })}\n`);
-            } else if (msg.method === 'turn/start') {
-              turnStartCalled = true;
-              if (!hangTurnStart) {
-                proc.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-1' } } })}\n`);
-              }
-            } else if (msg.id !== undefined) {
-              proc.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
-            }
-          }
-          idx = buf.indexOf('\n');
-        }
-      });
-      return proc;
-    };
-
-    const expiredHandle = startCodexGptSession({
-      context: { ...startCtx, runsDir: dir, deadlineAt: Date.now() - 10 },
-      cwd: dir,
-      promptText: 'hi',
-      ephemeral: true,
-      pendingDeliveryMeta: {},
-      executable: 'codex',
-      baseEnv: {},
-      platform: process.platform,
-      spawnFn: makeFakeCodexSpawn(false) as unknown as Parameters<typeof startCodexGptSession>[0]['spawnFn'],
-    });
-    const expiredOut = await expiredHandle.wait();
-    assert.equal(expiredOut.status, 'blocked');
-    assert.equal(expiredOut.reason, 'deadline_exceeded');
-    assert.equal(expiredOut.preStartBlocked, true);
-    assert.equal(turnStartCalled, false);
-
-    const tStart = Date.now();
-    const hangStartHandle = startCodexGptSession({
-      context: { ...startCtx, runsDir: dir, deadlineAt: Date.now() + 120 },
-      cwd: dir,
-      promptText: 'hi',
-      ephemeral: true,
-      pendingDeliveryMeta: {},
-      executable: 'codex',
-      baseEnv: {},
-      platform: process.platform,
-      rpcTimeoutMs: 30_000,
-      spawnFn: makeFakeCodexSpawn(true) as unknown as Parameters<typeof startCodexGptSession>[0]['spawnFn'],
-    });
-    const hangOut = await hangStartHandle.wait();
-    const hangElapsed = Date.now() - tStart;
-    assert.equal(turnStartCalled, true);
-    assert.equal(hangOut.status, 'unknown');
-    assert.equal(hangOut.reason, 'turn_start_failed');
-    assert.ok(hangElapsed < 2_000, `turn/start 确权等待须受 context.deadlineAt 裁剪，实测 ${hangElapsed}ms`);
+    assert.ok(inlineConsultBundle.rawPrompt.includes('盲后公开咨询主题'), '广播公开后轮内 ask_reply 绝不可被误判为盲审');
+    assert.ok(inlineConsultBundle.rawPrompt.includes('GATHER_HANDOVER_REPLY_TOKEN'), 'gather 须按 replyPostIds 展开 handover 答卷');
+    const directMatches = inlineConsultBundle.rawPrompt.match(/GATHER_DIRECT_REPLY_TOKEN/g) ?? [];
+    assert.equal(directMatches.length, 1, 'gather 展开与直接数字引用命中同一帖时必须去重仅注入一次');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

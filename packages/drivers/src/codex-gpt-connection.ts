@@ -318,15 +318,17 @@ function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string
 
 export async function listAllDesktopProjects(
   transport: AcpTransport,
-  rpcTimeoutMs: number,
+  rpcTimeoutMs: number | (() => number),
 ): Promise<DesktopProjectCandidate[]> {
   const projects: DesktopProjectCandidate[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < 20; page += 1) {
+    const pageTimeoutMs = typeof rpcTimeoutMs === 'function' ? rpcTimeoutMs() : rpcTimeoutMs;
+    if (pageTimeoutMs <= 0) break;
     const res = await transport.request<unknown>(
       'project/list',
       cursor ? { cursor } : {},
-      { timeoutMs: rpcTimeoutMs },
+      { timeoutMs: pageTimeoutMs },
     );
     const rec = asRecord(res);
     if (!rec) break;
@@ -571,42 +573,6 @@ export async function raceCodexProbeWithWake<T>(
   }
 }
 
-/** 计算 Codex 会话绝对硬截止时间戳（受外部 context.deadlineAt 与驱动默认 hardTimeoutMs 双重封顶）。 */
-export function computeCodexHardDeadlineAt(
-  nowMs: number,
-  hardTimeoutMs: number,
-  externalDeadlineAt?: number,
-): number {
-  const localDeadline = nowMs + hardTimeoutMs;
-  if (typeof externalDeadlineAt === 'number' && Number.isFinite(externalDeadlineAt)) {
-    return Math.min(localDeadline, externalDeadlineAt);
-  }
-  return localDeadline;
-}
-
-/** 按绝对截止时间裁剪单次 RPC 超时（已过期返回 0，否则返回 [1, rpcTimeoutMs]）。 */
-export function remainingCodexRpcTimeoutMs(
-  hardDeadlineAt: number,
-  nowMs: number,
-  rpcTimeoutMs: number,
-): number {
-  const remaining = hardDeadlineAt - nowMs;
-  if (remaining <= 0) return 0;
-  return Math.max(1, Math.min(rpcTimeoutMs, Math.floor(remaining)));
-}
-
-/** 按可选外部绝对截止时间裁剪单次 RPC 超时（无外部截止时沿用默认 rpcTimeoutMs，已过期返回 0）。 */
-export function remainingOptionalCodexRpcTimeoutMs(
-  deadlineAt: number | undefined,
-  nowMs: number,
-  rpcTimeoutMs: number,
-): number {
-  if (typeof deadlineAt !== 'number' || !Number.isFinite(deadlineAt)) {
-    return rpcTimeoutMs;
-  }
-  return remainingCodexRpcTimeoutMs(deadlineAt, nowMs, rpcTimeoutMs);
-}
-
 /** 构造 thread/start RPC 入参。 */
 export function buildCodexThreadStartParams(params: {
   readonly cwd: string;
@@ -667,6 +633,37 @@ export function buildCodexPreStartDeadlineOutcome(
     message: 'Codex 运行在发送前已超过执行截止时间。',
     preStartBlocked: true,
     bindingPatch,
+  };
+}
+
+/** 归拢 Codex 会话顶层 catch 异常的终态结果与停止原因（发送前取消 / 未知断连 / 启动失败）。 */
+export function resolveCodexCaughtSessionOutcome(params: {
+  readonly err: unknown;
+  readonly sentTurnStart: boolean;
+  readonly bindingPatch: Readonly<Record<string, unknown>>;
+}): { readonly outcome: DriverRunOutcomePort; readonly stopCause: string } {
+  const { err, sentTurnStart, bindingPatch } = params;
+  const message = err instanceof Error ? err.message : String(err);
+  if (!sentTurnStart && err instanceof Error && err.name === 'CancelledBeforeSendAbort') {
+    return {
+      outcome: {
+        status: 'cancelled',
+        reason: 'cancelled_before_send',
+        message,
+        bindingPatch,
+      },
+      stopCause: 'cancelled',
+    };
+  }
+  return {
+    outcome: {
+      status: sentTurnStart ? 'unknown' : 'failed',
+      reason: sentTurnStart ? 'connection_lost' : 'codex_session_error',
+      message,
+      preStartBlocked: !sentTurnStart ? true : undefined,
+      bindingPatch,
+    },
+    stopCause: 'error',
   };
 }
 

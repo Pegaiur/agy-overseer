@@ -126,7 +126,7 @@
 
 #### Wave 6（收口、清理 inbox 与 `v5.2.0` 发版）
 - [x] 回写 `docs/specs/kernel-store.md`、`docs/specs/drivers.md`、`docs/specs/case-protocol.md` 并按第 4.2 节精确清理 `docs/inbox.md`（严禁误删未完成子项）。
-- [ ] 运行全量离线门禁、执行增量代码单盲评审与按需修缮、按 Tier 2 收尾 `git rm` 本 `plan` 与配对 `notes`、合并至 `next`。
+- [x] 运行全量离线门禁、执行增量代码单盲评审与按需修缮、按 Tier 2 收尾 `git rm` 本 `plan` 与配对 `notes`、合并至 `next`。
 - [ ] 同步升版至 **`v5.2.0`**（10 处版本文件 + `CHANGELOG.md`，发布说明如实披露 Layer 1 `conversationId` 写边界校验收紧），运行全量门禁与 `pnpm run release` 校验发行产物（目标：`dist/release/agy-overseer-v5.2.0-win-local.zip` 与 `.sha256`）。
 
 ---
