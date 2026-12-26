@@ -56,11 +56,11 @@
 
 ## 5. 分波清单
 
-- [ ] **Wave 1 · 无破坏性基础拆分：会话标签子模块、包内私有几何引擎与便携单测**（不破坏现有公共契约与消费点，本波独立过 `typecheck` + `test:portable` + `test`）
-  - [ ] 拆分 `packages/ui/src/conversation-lane-labels.ts`（拟新增）承接 `conversation-lanes.ts` 中的会话 ID 规范化、DOM 键、标签元信息与非遮罩标题派生；`conversation-lanes.ts` 改为内部引用，行为零回退。
-  - [ ] 新增包内私有纯函数模块 `packages/ui/src/popover-geometry.ts`（拟新增，不改 `packages/ui/src/index.ts` 29 项导出面）：实现全宽边距（`< 520px` 为 `6px`，其余 `12px`）、`arrowX` 钳制、`bottom`/`top`/`floating` 判定、中部微滚目标 `scrollTop`、`maxHeight` 与 `evenodd` 镂空多边形坐标计算。
-  - [ ] 新增 `tests/unit/ui/popover-geometry.test.ts`（拟新增）与独立轻量 DOM 几何夹具 `tests/support/popover-dom-fixture.ts`（拟新增，不触碰 783 行的 `react-dom-env.ts`），覆盖 `1440/1200/760/420/340px`、底部向上翻转、中部微滚扩高、超高卡/缺锚降级 `floating` 及镂空多边形钳制。
-  - [ ] 通过 Wave 1 门禁：`pnpm run typecheck`、`pnpm run test:portable`、`pnpm test`。
+- [x] **Wave 1 · 无破坏性基础拆分：会话标签子模块、包内私有几何引擎与便携单测**（不破坏现有公共契约与消费点，本波独立过 `typecheck` + `test:portable` + `test`）
+  - [x] 拆分 `packages/ui/src/conversation-lane-labels.ts`（拟新增）承接 `conversation-lanes.ts` 中的会话 ID 规范化、DOM 键、标签元信息与非遮罩标题派生；`conversation-lanes.ts` 改为内部引用，行为零回退。
+  - [x] 新增包内私有纯函数模块 `packages/ui/src/popover-geometry.ts`（拟新增，不改 `packages/ui/src/index.ts` 29 项导出面）：实现全宽边距（`< 520px` 为 `6px`，其余 `12px`）、`arrowX` 钳制、`bottom`/`top`/`floating` 判定、中部微滚目标 `scrollTop`、`maxHeight` 与 `evenodd` 镂空多边形坐标计算。
+  - [x] 新增 `tests/unit/ui/popover-geometry.test.ts`（拟新增）与独立轻量 DOM 几何夹具 `tests/support/popover-dom-fixture.ts`（拟新增，不触碰 783 行的 `react-dom-env.ts`），覆盖 `1440/1200/760/420/340px`、底部向上翻转、中部微滚扩高、超高卡/缺锚降级 `floating` 及镂空多边形钳制。
+  - [x] 通过 Wave 1 门禁：`pnpm run typecheck`、`pnpm run test:portable`、`pnpm test`。
 
 - [ ] **Wave 2 · 统一架构原子切换：状态/派生清理、多列网格画布、全宽锚定 Popover、样式与全量测试同步**（在独立 `worktree` 内原子完成破坏性契约清理与全部消费点迁移，零临时兼容层）
   - [ ] 重构 `packages/ui/src/conversation-lanes.ts`：活跃区输出跨会话平铺 `activeCards`（严格 `本会话` 置顶 → 其他 `OVSR` → `其他记录`，同级复用 `entryPriorityRank` 与 `entryUpdatedAt` 倒序），移除 `activeLanes` 与 `ActiveConversationLane`，保留 `historyLanes`；将 `detailAnchorKey` 纳入 `selectedCaseId`、`entryHasSelected` 与历史窗口/子 Run 折叠保活。
