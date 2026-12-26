@@ -1,10 +1,10 @@
 # AGY Overseer 安装、升级与回退指南
 
-本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v5.2.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
+本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v5.2.1** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
 
 > - 官方仓库：[github.com/Pegaiur/agy-overseer](https://github.com/Pegaiur/agy-overseer)
 > - 发行页面：[GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)
-> - 下方 `<version>` 代表你下载的发行包版本号（如 `5.2.0`）。
+> - 下方 `<version>` 代表你下载的发行包版本号（如 `5.2.1`）。
 
 ## 1. 环境要求与目录位置
 
@@ -32,10 +32,10 @@
 
    > **注意**：请不要下载 GitHub 自动生成的 `Source code (zip)` 或 `Source code (tar.gz)`，源码包未预构建，无法直接作为插件加载。
 
-2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `5.2.0` 替换为你实际下载的版本号）：
+2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `5.2.1` 替换为你实际下载的版本号）：
 
 ```powershell
-$version = '5.2.0'
+$version = '5.2.1'
 $zip = Join-Path $HOME "Downloads\agy-overseer-v$version-win-local.zip"
 $sum = "$zip.sha256"
 
