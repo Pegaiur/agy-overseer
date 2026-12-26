@@ -1,0 +1,27 @@
+# plan-post-release-maintainability-notes
+
+## 待跟进
+
+<!-- 施工期非阻塞审查意见唯一清算口；逐条处理完毕后标注结果 -->
+- 待 Wave 4B/4C 解开 `@ovsr/store` 现存 2 处双向值导入环后，单独评估其余 6 包是否仅针对运行时值导入边（排除 `import type`）增设查环守卫。
+
+## 偏离与调整
+
+- **Wave 0 核销项**：`v5.1.0` 已落地 `packages/protocol/src/query-views.ts`、`packages/sidecar/src/settlement-diagnostics.ts`、`packages/drivers/src/acp-permission.ts`、`packages/drivers/src/acp-stop-budget.ts`、`packages/drivers/src/codex-gpt-connection.ts` 与 `packages/ui/src/run-merge.ts`，不再重复拆分。
+- **条件项准入**：经 Wave 0 源码实读，`resolveEffectiveRunSettlement`/`applySettledRunRowInTx`（Wave 4C）与 `@ovsr/platform` 纯同步 Git linked worktree 指针核验（Wave C）均无需策略开关即可净删重复实现，正式纳入本计划。
+- **800 行规则拍板**：用户确认采用**路线 A**（保留现行 800 行显式规模政策、不设常驻豁免表，先通过 3 条变更前预检、轻量 `countFileLines` 提示与共享夹具/SSoT 降低摩擦）。
+
+## 债务记录
+
+<!-- 完工需回写所属域 Spec 的未偿残债，附 文件#符号 与偿还条件 -->
+- 持久化退出事实双契约单轨迁移（`packages/protocol/src/domain.ts#decideSingleSettlement` 与 `packages/protocol/src/exit-boundary.ts` 存在 `single` 收敛 `suggestedActions` 语义分叉，且 `queryRequest` 直接回吐回执）：移出本重构计划，需独立契约迁移评审后偿还。
+
+## 意外发现
+
+- `v5.1.0` 基线下，`@ovsr/sidecar` 实际存在 **22 处** `StoreHandle` 强转（`12 × as Partial<StoreHandle>` + `10 × as StoreHandle`，覆盖 9 文件）与 **6 处**鸭子探针，超出初次 grep 粗计。
+- `tests/unit/ui/` 复制 `makeRun` 的单测文件已由审计时的 12 份增长至 **13 份**（12 份复制 `makeCase`）；`@ovsr/sidecar` 内部硬编码 `limit: 500` 实测共 **12 处**（分布于 7 文件）。
+
+## 阻塞根因
+
+<!-- 若施工期触发阻塞或止损回退，记录真实根因 -->
+- 暂无。
