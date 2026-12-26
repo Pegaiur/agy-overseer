@@ -142,7 +142,8 @@ test('阶段 1 切片预算、唯一停止截止、deliveryUnconfirmed 提前 en
     const outcome = await handle.wait();
     assert.equal(stdinEndCalled, true, 'deliveryUnconfirmed 路径进入 processTree.stop 前必须显式调用 endStdin()');
     assert.equal(outcome.status, 'unknown');
-    assert.equal(outcome.reason, 'prompt_delivery_unconfirmed');
+    assert.equal(outcome.reason, 'process_still_alive');
+    assert.equal(outcome.result?.['originalReason'], 'prompt_delivery_unconfirmed');
   }
 
   // 4. stdout EOF 早于 prompt 写回调到达且进程仍存活 -> 触发 stdout_eof 收敛，绝不空挂 30 分钟

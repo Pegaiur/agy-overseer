@@ -15,6 +15,17 @@ export { CANONICAL_DRIVER_IDS } from './drivers.ts';
 export type { CanonicalDriverId, ReviewBasis, WorktreeScopeGap } from './drivers.ts';
 
 export {
+  formatReasonLabel,
+  lookupCaseExitReasonLabel,
+  lookupControlReasonLabel,
+  lookupDeliveryReasonLabel,
+  lookupReasonLabel,
+  lookupReviewBasisUnavailableReasonLabel,
+  lookupRunReasonLabel,
+  type ReasonDisplayDomain,
+} from './reasons.ts';
+
+export {
   reconstructSalonRoundVotes,
   type SalonRoundReplyRecord,
 } from './salon-decisions.ts';

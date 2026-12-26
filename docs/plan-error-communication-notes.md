@@ -4,6 +4,9 @@
 - 暂无未清算施工期非阻塞审查意见（方案双盲审全部 P0/P1 与高 ROI P2 已在开工前吸收进 `docs/plan-error-communication.md`）。
 
 ## 偏离与调整
+- **Wave 1 独立盲审收口（`gpt-expert`）**：
+  - 修复 P1：`acp-lifecycle-helpers.ts` 的 `deliveryUnconfirmed` 与 `deadline_exceeded` 提前返回分支在存在具体 `residualRisk` 时优先落 `resolveUnsettledStopReason({ residualRisk })` 并保留 `originalReason`，同步更新 `wave3-acp-stop-and-arbitration.test.ts` 与 `acp-core-and-images.test.ts`；
+  - 吸收 P2：`settlement-diagnostics.ts` 抽共享 `resolveSidecarUnsettledReason` 并对齐 Store 绝不伪造 `originalStatus: 'unknown'`；`reasons.ts` Run 域补 `session_new_failed`、`child_exited_before_send`、`missing_baseline_commit` 并删未消费的 `CONFLICT_REASONS`。
 - **方案双盲审吸收（开工前定稿）**：
   - `rev-gpt`（`codex-gpt` / `gpt-6.3-astra` `xhigh`）与 `rev-agy`（`heavy-worker` / `gemini-4-neon` `high`）独立双盲审均认可五波方向与顺序，并指出多处关键契约闭环问题，已全部吸收：
     1. `stdio-transport.ts` 区分输入 EOF（停止读新帧、清 `roots/list` 等待者、允许已受理请求完成回包）与输出关闭/错误；单帧 4 MiB 护栏补齐同步恢复策略。

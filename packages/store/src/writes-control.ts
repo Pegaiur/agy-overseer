@@ -158,7 +158,10 @@ export function reserveStopControlTx(
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
         `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        { details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision } },
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
+        },
       );
     }
 
@@ -378,7 +381,10 @@ export function releaseRunTx(
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
         `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        { details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision } },
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
+        },
       );
     }
     if (isActiveRunStatus(run.status)) {

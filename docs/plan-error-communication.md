@@ -65,7 +65,7 @@
 
 ## 分波清单
 
-- [ ] **Wave 1 · 错误语义、单源原因字典与停稳兜底词统一**
+- [x] **Wave 1 · 错误语义、单源原因字典与停稳兜底词统一**
   - **目标**：在 `errors.ts` 增补内部 `DEADLINE_EXCEEDED`/`CANCELLED` 并同步补齐 `mapToPublicErrorCode`、`http-server.ts#mapContractErrorToHttpStatus`（504/409）与 `validation-primitives.ts#defaultNextActionForError`（含 `WRITE_UNCERTAIN` 有无 `requestId` 分流）；新建 `packages/protocol/src/reasons.ts`（拟新增，分离浏览器安全标签表与服务端集合，全文件零 `HOST_ONLY_TOOL_NAMES` 令牌）及共享停稳函数 `resolveUnsettledStopReason`；统一 Driver / Sidecar / Store 三层停稳原因优先级（覆盖 `run-runtime-state.ts`、ACP 取消分支不跳过 `residualRisk`、Store 不覆写上层具体原因）；补齐 `revision_mismatch` 与统一写侧 `unresolved_runs`（同步更新 `p0-settle-and-v43-migration.test.ts`）；在 `@ovsr/protocol/ui` 暴露安全原因标签查询；同步更新 `docs/specs/kernel-store.md` 与 `docs/specs/drivers.md`。
   - **核心改动文件**：`packages/protocol/src/errors.ts`、`packages/protocol/src/reasons.ts`（拟新增）、`packages/protocol/src/index.ts`、`packages/protocol/src/ui.ts`、`packages/protocol/src/exit-boundary.ts`、`packages/sidecar/src/http-server.ts`、`packages/mcp/src/validation-primitives.ts`、`packages/drivers/src/acp-lifecycle-helpers.ts`、`packages/drivers/src/codex-gpt-outcome.ts`、`packages/sidecar/src/settlement-diagnostics.ts`、`packages/sidecar/src/run-runtime-state.ts`、`packages/store/src/writes-primitives.ts`、`packages/store/src/writes-control.ts`、`packages/store/src/writes-case-control.ts`、`packages/store/src/writes-resume.ts`、`packages/store/src/writes-case-multi.ts`、`tests/integration/p0-settle-and-v43-migration.test.ts`、对应单测与 Spec。
   - **定向验证**：`node --test tests/unit/protocol/protocol-w1a.test.ts tests/unit/sidecar/wave1-runtime-hardening.test.ts tests/unit/drivers/codex-gpt-outcome.test.ts tests/integration/p0-settle-and-v43-migration.test.ts` + 共同门禁。

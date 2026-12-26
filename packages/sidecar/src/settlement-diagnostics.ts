@@ -1,13 +1,14 @@
 // packages/sidecar/src/settlement-diagnostics.ts — 统一终态降级裁决、未启动绑定判定与脱敏限长诊断落盘
 
-import type {
-  DriverRunOutcomePort,
-  ReviewBasis,
-  RunStatusSnapshotPort,
-  StopEvidence,
-  StoreSettlementPortInput,
-  TerminalRunStatus,
-  WorktreeFreezeResult,
+import {
+  resolveUnsettledStopReason,
+  type DriverRunOutcomePort,
+  type ReviewBasis,
+  type RunStatusSnapshotPort,
+  type StopEvidence,
+  type StoreSettlementPortInput,
+  type TerminalRunStatus,
+  type WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 import { sanitizeEngineLogText } from './agy-session-cleanup.ts';
@@ -162,7 +163,12 @@ export function resolveOutcomeSettlement(
 
   if (hasUnsettledEvidence) {
     effectiveStatus = 'unknown';
-    effectiveReason = mergedEvidence?.residualRisk ?? 'stop_failed';
+    effectiveReason = resolveSidecarUnsettledReason(
+      preStatus,
+      preReason,
+      mergedEvidence,
+      hasStopError,
+    );
     sidecarDegraded = true;
   } else if (artifactWriteFailed && effectiveStatus === 'completed') {
     effectiveStatus = 'failed';
@@ -191,8 +197,10 @@ export function resolveOutcomeSettlement(
     resultPayload['originalReason'].trim().length > 0;
   const didDegrade =
     sidecarDegraded && (effectiveStatus !== preStatus || effectiveReason !== preReason);
-  if (didDegrade && !hasExistingOriginalStatus) {
-    resultPayload['originalStatus'] = preStatus;
+  if (didDegrade) {
+    if (!hasExistingOriginalStatus && preStatus !== 'unknown') {
+      resultPayload['originalStatus'] = preStatus;
+    }
     if (!hasExistingOriginalReason && preReason !== null) {
       resultPayload['originalReason'] = preReason;
     }
@@ -263,6 +271,31 @@ export function resolveOutcomeSettlement(
   };
 }
 
+function resolveSidecarUnsettledReason(
+  preStatus: TerminalRunStatus,
+  preReason: string | null,
+  evidence: StopEvidence | null,
+  hasStopError: boolean,
+): string {
+  const normalizedResidualRisk =
+    typeof evidence?.residualRisk === 'string' && evidence.residualRisk.trim().length > 0
+      ? evidence.residualRisk.trim()
+      : null;
+  const normalizedPreReason =
+    typeof preReason === 'string' && preReason.trim().length > 0 ? preReason.trim() : null;
+  const preserveUpperUnknownReason =
+    preStatus === 'unknown' &&
+    normalizedResidualRisk === null &&
+    normalizedPreReason !== null &&
+    !(hasStopError && normalizedPreReason === 'stop_proof_incomplete');
+  return preserveUpperUnknownReason
+    ? normalizedPreReason
+    : resolveUnsettledStopReason({
+        residualRisk: normalizedResidualRisk,
+        stopErrored: hasStopError,
+      });
+}
+
 /** 构造 single Run 早退结算事务载荷（含 stopError 降级、脱敏 diagnosticMessage 与最后活动快照补存）。 */
 export function buildEarlyExitSettlementInput(params: {
   readonly runId: string;
@@ -293,14 +326,15 @@ export function buildEarlyExitSettlementInput(params: {
       : reason;
 
   const sanitizedStopError = sanitizeDiagnosticMessage(stopError);
+  const hasStopError = Boolean(sanitizedStopError);
   const hasUnsettled =
-    Boolean(sanitizedStopError) || (stopEvidence !== null && !isStopEvidenceSettled(stopEvidence));
+    hasStopError || (stopEvidence !== null && !isStopEvidenceSettled(stopEvidence));
 
   let effectiveStatus: TerminalRunStatus = preStatus;
   let effectiveReason = preReason;
   if (hasUnsettled) {
     effectiveStatus = 'unknown';
-    effectiveReason = stopEvidence?.residualRisk ?? 'stop_failed';
+    effectiveReason = resolveSidecarUnsettledReason(preStatus, preReason, stopEvidence, hasStopError);
   }
 
   const isPreStartBlocked =
@@ -321,7 +355,9 @@ export function buildEarlyExitSettlementInput(params: {
       : {}),
   };
   if (hasUnsettled && (effectiveStatus !== preStatus || effectiveReason !== preReason)) {
-    resultPayload['originalStatus'] = preStatus;
+    if (preStatus !== 'unknown') {
+      resultPayload['originalStatus'] = preStatus;
+    }
     resultPayload['originalReason'] = preReason;
   }
   const diagnosticMessage = composeDiagnosticMessage([message, sanitizedStopError]);

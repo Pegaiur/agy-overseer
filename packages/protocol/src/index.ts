@@ -37,6 +37,31 @@ export {
 } from './errors.ts';
 
 export {
+  CASE_EXIT_REASON_LABELS,
+  CONTROL_REASON_LABELS,
+  CONVERGED_EXIT_REASONS,
+  CONVERGED_EXIT_REASON_SET,
+  DELIVERY_REASON_LABELS,
+  FAULT_EXIT_REASONS,
+  FAULT_EXIT_REASON_SET,
+  INTERRUPTED_EXIT_REASONS,
+  INTERRUPTED_EXIT_REASON_SET,
+  REVIEW_BASIS_UNAVAILABLE_REASON_LABELS,
+  RUN_REASON_LABELS,
+  UNSETTLED_STOP_FALLBACK_REASONS,
+  formatReasonLabel,
+  lookupCaseExitReasonLabel,
+  lookupControlReasonLabel,
+  lookupDeliveryReasonLabel,
+  lookupReasonLabel,
+  lookupReviewBasisUnavailableReasonLabel,
+  lookupRunReasonLabel,
+  resolveUnsettledStopReason,
+  type ReasonDisplayDomain,
+  type ResolveUnsettledStopReasonInput,
+} from './reasons.ts';
+
+export {
   BOARD_EXIT_CLASS_META,
   BOARD_TOOL_NAMES,
   DEFAULT_DIFF_MAX_FILES,

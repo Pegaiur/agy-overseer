@@ -4,9 +4,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CONVERSATION_ID_PATTERN,
+  CONVERGED_EXIT_REASON_SET,
   ContractError,
   ERROR_CODES,
   EXIT_FACT_ALLOWED_KEYS,
+  FAULT_EXIT_REASON_SET,
+  INTERRUPTED_EXIT_REASON_SET,
   MAX_CONVERSATION_ID_LENGTH,
   POST_KINDS,
   PUBLIC_ERROR_CODES,
@@ -15,14 +18,24 @@ import {
   buildExitFact,
   buildMcpErrorResultBranch,
   canonicalIntent,
+  classifyExitReason,
   decideSingleSettlement,
   extractActorConversationId,
+  formatReasonLabel,
   isLegacyCompatibleCanonicalIntent,
+  lookupCaseExitReasonLabel,
+  lookupControlReasonLabel,
+  lookupDeliveryReasonLabel,
+  lookupReasonLabel,
+  lookupReviewBasisUnavailableReasonLabel,
+  lookupRunReasonLabel,
   mapToPublicErrorCode,
   normalizeLegacyWaitingExit,
   normalizeSingleDispatch,
+  resolveUnsettledStopReason,
   sanitizeConversationId,
 } from '@ovsr/protocol';
+import * as protocolUi from '@ovsr/protocol/ui';
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 
 test('公开 11 错误码、映射与封闭 14 字段 buildMcpErrorResultBranch', () => {
@@ -32,6 +45,8 @@ test('公开 11 错误码、映射与封闭 14 字段 buildMcpErrorResultBranch'
   assert.equal(mapToPublicErrorCode(ERROR_CODES.SIDECAR_PROTOCOL), 'SIDECAR_OFFLINE');
   assert.equal(mapToPublicErrorCode(ERROR_CODES.INSTANCE_MISMATCH), 'STALE_CONTROL');
   assert.equal(mapToPublicErrorCode(ERROR_CODES.WRITE_UNCERTAIN), 'INTERNAL_ERROR');
+  assert.equal(mapToPublicErrorCode(ERROR_CODES.DEADLINE_EXCEEDED), 'INTERNAL_ERROR');
+  assert.equal(mapToPublicErrorCode(ERROR_CODES.CANCELLED), 'STALE_CONTROL');
   assert.equal(mapToPublicErrorCode(ERROR_CODES.RECURSION_BLOCKED), 'UNSUPPORTED');
   assert.equal(mapToPublicErrorCode(ERROR_CODES.BUSY), 'BUSY');
 
@@ -399,4 +414,89 @@ test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema patt
   assert.equal(extractActorConversationId({ conversationId: '   ' }), null);
   assert.equal(extractActorConversationId({ conversationId: 'bad id' }), null);
   assert.equal(extractActorConversationId({ conversationId: '  conv-actor  ' }), 'conv-actor');
+});
+
+test('Wave 1：resolveUnsettledStopReason 三态优先级、单源 reasons.ts 字典与 @ovsr/protocol/ui 安全边界', () => {
+  // 1. resolveUnsettledStopReason 严格优先级：residualRisk > stopErrored ? stop_failed : stop_proof_incomplete
+  assert.equal(
+    resolveUnsettledStopReason({ residualRisk: 'descendants_unverified', stopErrored: true }),
+    'descendants_unverified',
+  );
+  assert.equal(
+    resolveUnsettledStopReason({ residualRisk: '  kill_timeout  ', stopErrored: false }),
+    'kill_timeout',
+  );
+  assert.equal(
+    resolveUnsettledStopReason({ residualRisk: null, stopErrored: true }),
+    'stop_failed',
+  );
+  assert.equal(
+    resolveUnsettledStopReason({ residualRisk: '   ', stopErrored: true }),
+    'stop_failed',
+  );
+  assert.equal(
+    resolveUnsettledStopReason({ residualRisk: null, stopErrored: false }),
+    'stop_proof_incomplete',
+  );
+  assert.equal(resolveUnsettledStopReason({}), 'stop_proof_incomplete');
+
+  // 2. 跨层原因字典覆盖此前漏配码与历史只读别名，且保留展示域差异
+  const mustExistRunOrControl = [
+    'missing_stop_reason',
+    'model_unavailable',
+    'readonly_policy_downgrade_failed',
+    'image_unsupported',
+    'invalid_image',
+    'adapter_start_error',
+    'launch_failed',
+    'stop_failed',
+    'stop_proof_incomplete',
+    'write_uncertain',
+    'revision_mismatch',
+    'unresolved_runs',
+    'PEER_TIMEOUT',
+    'PEER_CANCELLED',
+    'PARENT_STOPPED',
+    'peer_client_disconnected',
+    'query_timeout',
+    'final_verify_timeout',
+    'process_exit_unverified',
+    'unsettled_process',
+    'unresolved_unknown_runs',
+  ] as const;
+  for (const code of mustExistRunOrControl) {
+    const label = lookupReasonLabel(code);
+    assert.ok(label && label.length > 0, `reasons.ts 必须覆盖原因码：${code}`);
+  }
+  assert.equal(lookupCaseExitReasonLabel('ask_human'), '等待人工回复');
+  assert.equal(lookupDeliveryReasonLabel('ask_human'), '触发人工介入');
+  assert.equal(lookupCaseExitReasonLabel('invalid_action'), '结束动作格式无效');
+  assert.equal(lookupDeliveryReasonLabel('invalid_action'), '结束动作非法');
+  assert.ok(lookupReviewBasisUnavailableReasonLabel('missing_baseline_commit'));
+  assert.equal(lookupReviewBasisUnavailableReasonLabel('unknown_basis_code'), null);
+  assert.equal(lookupControlReasonLabel('revision_mismatch'), '协作版本（revision）已变更，请刷新后重试');
+  assert.equal(lookupRunReasonLabel('missing_stop_reason'), '协议响应缺少终帧 stopReason');
+  assert.equal(formatReasonLabel('custom_unknown_code'), 'custom_unknown_code');
+
+  // 3. classifyExitReason 与 reasons.ts 分类集合同源
+  assert.ok(CONVERGED_EXIT_REASON_SET.has('review_approved'));
+  assert.ok(INTERRUPTED_EXIT_REASON_SET.has('stopped_during_settlement'));
+  assert.ok(FAULT_EXIT_REASON_SET.has('workspace_busy'));
+  assert.equal(classifyExitReason('review_approved'), 'converged');
+  assert.equal(classifyExitReason('stopped_during_settlement'), 'interrupted');
+  assert.equal(classifyExitReason('workspace_busy'), 'fault');
+  assert.equal(classifyExitReason('ask_human'), 'needs_ruling');
+
+  // 4. @ovsr/protocol/ui 仅暴露浏览器安全标签查询函数，严禁带入服务端集合与停稳函数
+  assert.equal(typeof protocolUi.lookupReasonLabel, 'function');
+  assert.equal(typeof protocolUi.lookupCaseExitReasonLabel, 'function');
+  assert.equal(typeof protocolUi.lookupRunReasonLabel, 'function');
+  assert.equal(typeof protocolUi.lookupDeliveryReasonLabel, 'function');
+  assert.equal(typeof protocolUi.lookupReviewBasisUnavailableReasonLabel, 'function');
+  assert.equal(typeof protocolUi.lookupControlReasonLabel, 'function');
+  assert.equal(typeof protocolUi.formatReasonLabel, 'function');
+  assert.equal('resolveUnsettledStopReason' in protocolUi, false);
+  assert.equal('CONVERGED_EXIT_REASON_SET' in protocolUi, false);
+  assert.equal('INTERRUPTED_EXIT_REASON_SET' in protocolUi, false);
+  assert.equal('FAULT_EXIT_REASON_SET' in protocolUi, false);
 });

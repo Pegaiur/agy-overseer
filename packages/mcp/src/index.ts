@@ -32,6 +32,7 @@ export {
   InvalidParamsError,
   buildMcpErrorResult,
   buildMcpSuccessResult,
+  defaultNextActionForError,
   validateCaseInput,
   validateDispatchInput,
   validateQueryInput,

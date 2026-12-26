@@ -53,7 +53,7 @@ function isLoopbackAddress(remoteAddress: string | undefined): boolean {
   return remoteAddress === '127.0.0.1' || remoteAddress === '::ffff:127.0.0.1';
 }
 
-function mapContractErrorToHttpStatus(code: ErrorCode): number {
+export function mapContractErrorToHttpStatus(code: ErrorCode): number {
   switch (code) {
     case ERROR_CODES.INVALID_INPUT:
     case ERROR_CODES.INVALID_ARGUMENT:
@@ -66,12 +66,15 @@ function mapContractErrorToHttpStatus(code: ErrorCode): number {
     case ERROR_CODES.STALE_CONTROL:
     case ERROR_CODES.BUSY:
     case ERROR_CODES.INSTANCE_MISMATCH:
+    case ERROR_CODES.CANCELLED:
       return 409;
     case ERROR_CODES.TOO_LARGE:
       return 413;
     case ERROR_CODES.SIDECAR_OFFLINE:
     case ERROR_CODES.SIDECAR_UNAVAILABLE:
       return 503;
+    case ERROR_CODES.DEADLINE_EXCEEDED:
+      return 504;
     case ERROR_CODES.UNSUPPORTED:
     case ERROR_CODES.DRIVER_UNAVAILABLE:
     case ERROR_CODES.RECURSION_BLOCKED:

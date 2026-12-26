@@ -53,7 +53,7 @@ export function buildMcpErrorResult(branch: McpErrorResultBranch): McpToolCallRe
   };
 }
 
-function defaultNextActionForError(code: ErrorCode): string {
+export function defaultNextActionForError(code: ErrorCode, requestId?: string): string {
   switch (code) {
     case ERROR_CODES.WORKSPACE_REQUIRED:
       return 'provide_workspace';
@@ -62,10 +62,15 @@ function defaultNextActionForError(code: ErrorCode): string {
     case ERROR_CODES.BUSY:
       return 'wait';
     case ERROR_CODES.REQUEST_CONFLICT:
-    case ERROR_CODES.WRITE_UNCERTAIN:
       return 'query_request';
+    case ERROR_CODES.WRITE_UNCERTAIN:
+      return typeof requestId === 'string' && requestId.trim().length > 0
+        ? 'query_request'
+        : 'query_status';
     case ERROR_CODES.STALE_CONTROL:
     case ERROR_CODES.INSTANCE_MISMATCH:
+    case ERROR_CODES.DEADLINE_EXCEEDED:
+    case ERROR_CODES.CANCELLED:
       return 'query_status';
     case ERROR_CODES.SIDECAR_OFFLINE:
     case ERROR_CODES.SIDECAR_UNAVAILABLE:
@@ -87,14 +92,16 @@ function extractStringArray(value: unknown): readonly string[] | undefined {
 export function wrapBusinessError(err: unknown): McpToolCallResult {
   if (err instanceof ContractError) {
     const details = err.details ?? {};
+    const requestId =
+      typeof details['requestId'] === 'string' ? details['requestId'] : undefined;
     const branch = buildMcpErrorResultBranch({
       code: err.code,
       message: err.message,
       next:
         typeof details['next'] === 'string' && details['next'].trim().length > 0
           ? details['next'].trim()
-          : defaultNextActionForError(err.code),
-      requestId: typeof details['requestId'] === 'string' ? details['requestId'] : undefined,
+          : defaultNextActionForError(err.code, requestId),
+      requestId,
       reason:
         err.reason ??
         (typeof details['reason'] === 'string' ? details['reason'] : undefined),

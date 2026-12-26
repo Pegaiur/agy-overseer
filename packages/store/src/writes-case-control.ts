@@ -127,7 +127,10 @@ export function pauseCaseTx(
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
         `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        { details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision } },
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
+        },
       );
     }
     if (caseRow.state === 'closed') {
@@ -263,7 +266,10 @@ export function closeCaseTx(
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
         `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        { details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision } },
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
+        },
       );
     }
     if (caseRow.state === 'closed') {
@@ -297,7 +303,7 @@ export function closeCaseTx(
         ERROR_CODES.STALE_CONTROL,
         `Case ${caseId} 存在未释放的 unknown 运行占位，必须先显式 release。`,
         {
-          reason: 'unresolved_unknown_runs',
+          reason: 'unresolved_runs',
           details: { unresolvedRunIds },
         },
       );

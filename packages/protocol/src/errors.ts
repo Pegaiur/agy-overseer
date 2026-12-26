@@ -17,7 +17,7 @@ export const PUBLIC_ERROR_CODES = Object.freeze({
 
 export type PublicErrorCode = (typeof PUBLIC_ERROR_CODES)[keyof typeof PUBLIC_ERROR_CODES];
 
-/** 全仓统一错误码（包含核心 11 公开码与 Wave 0 内部 IPC/通道诊断码）。 */
+/** 全仓统一错误码（包含核心 11 公开码与内部 IPC/通道/编排诊断码）。 */
 export const ERROR_CODES = Object.freeze({
   ...PUBLIC_ERROR_CODES,
   INVALID_ARGUMENT: 'INVALID_ARGUMENT',
@@ -27,6 +27,8 @@ export const ERROR_CODES = Object.freeze({
   WRITE_UNCERTAIN: 'WRITE_UNCERTAIN',
   RECURSION_BLOCKED: 'RECURSION_BLOCKED',
   DRIVER_UNAVAILABLE: 'DRIVER_UNAVAILABLE',
+  DEADLINE_EXCEEDED: 'DEADLINE_EXCEEDED',
+  CANCELLED: 'CANCELLED',
 } as const);
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
@@ -52,11 +54,13 @@ export function mapToPublicErrorCode(code: ErrorCode): PublicErrorCode {
     case ERROR_CODES.SIDECAR_PROTOCOL:
       return PUBLIC_ERROR_CODES.SIDECAR_OFFLINE;
     case ERROR_CODES.INSTANCE_MISMATCH:
+    case ERROR_CODES.CANCELLED:
       return PUBLIC_ERROR_CODES.STALE_CONTROL;
     case ERROR_CODES.RECURSION_BLOCKED:
     case ERROR_CODES.DRIVER_UNAVAILABLE:
       return PUBLIC_ERROR_CODES.UNSUPPORTED;
     case ERROR_CODES.WRITE_UNCERTAIN:
+    case ERROR_CODES.DEADLINE_EXCEEDED:
       return PUBLIC_ERROR_CODES.INTERNAL_ERROR;
   }
 }

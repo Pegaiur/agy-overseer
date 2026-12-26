@@ -192,7 +192,7 @@ test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含
       );
     }
 
-    // 4. unknown 占位：先报 unresolved_unknown_runs，release 后报 invalid_accept_version；字符串 Run ID 独立核验
+    // 4. unknown 占位：先报 unresolved_runs，release 后报 invalid_accept_version；字符串 Run ID 独立核验
     const unkCase = startSingle(store, 'a1-unknown', 'C:/RepoP0/unknown');
     store.markBeforeSend({ runId: unkCase.runId, instanceId: 'sc-p0' });
     const unkRes = store.commitRunSettlementAndAdvance({
@@ -211,7 +211,7 @@ test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含
     assert.throws(
       () => store.closeCase({ requestId: 'close-unk-before-release', caseId: unkCase.caseId, acceptVersion: unkDel.id }),
       (err: unknown) =>
-        err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL && err.reason === 'unresolved_unknown_runs',
+        err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL && err.reason === 'unresolved_runs',
     );
     store.releaseRun({ requestId: 'rel-unk-a1', runId: unkCase.runId, caseId: unkCase.caseId, confirmedStopped: true });
     assertInvalidAcceptVersion(() =>
@@ -592,5 +592,75 @@ test('A2-1 ~ A2-4（已迁移存量库读兼容）：模拟 v5.0-v5.2.0 已迁�
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Wave 1：Store 停稳二次校验落 stop_proof_incomplete/不覆写上层具体原因，全部 expectedRevision 冲突显性报 revision_mismatch', async () => {
+  const store = await openStore(':memory:');
+  const unsettledNoRisk = {
+    protocolStop: false,
+    forced: false,
+    killExit: null,
+    exitSeen: false,
+    closeSeen: false,
+    residualRisk: null,
+  } as const;
+
+  try {
+    // 1. Store 独立降级：停写 unsettled_process 改落 stop_proof_incomplete，保留锁与 originalStatus/originalReason
+    const c1 = startSingle(store, 'w1-unsettled-default', 'C:/RepoP0/w1-unsettled-default');
+    store.markBeforeSend({ runId: c1.runId, instanceId: 'sc-p0' });
+    const s1 = store.commitRunSettlementAndAdvance({
+      runId: c1.runId,
+      instanceId: 'sc-p0',
+      status: 'completed',
+      reason: 'end_turn',
+      stopEvidence: unsettledNoRisk,
+      deliveryPayload: null,
+    });
+    assert.equal(s1.runStatus, 'unknown');
+    assert.equal(s1.refunded, false);
+    const d1 = store.queryRunDetail(c1.runId, 'internal_gather')!;
+    assert.equal(d1.status, 'unknown');
+    assert.equal(d1.reason, 'stop_proof_incomplete');
+    assert.equal(d1.releasedAt, null);
+    assert.equal(d1.result?.['originalStatus'], 'completed');
+    assert.equal(d1.result?.['originalReason'], 'end_turn');
+
+    // 2. 上层已明确 unknown 具体原因（如 stop_failed）且无 residualRisk 时，Store 二次校验不得盲目覆盖
+    const c2 = startSingle(store, 'w1-preserve-upper', 'C:/RepoP0/w1-preserve-upper');
+    store.markBeforeSend({ runId: c2.runId, instanceId: 'sc-p0' });
+    store.commitRunSettlementAndAdvance({
+      runId: c2.runId,
+      instanceId: 'sc-p0',
+      status: 'unknown',
+      reason: 'stop_failed',
+      stopEvidence: unsettledNoRisk,
+      deliveryPayload: null,
+    });
+    const d2 = store.queryRunDetail(c2.runId, 'internal_gather')!;
+    assert.equal(d2.status, 'unknown');
+    assert.equal(d2.reason, 'stop_failed');
+    assert.equal(d2.releasedAt, null);
+
+    // 3. 全部 6 处控制写路径 expectedRevision 冲突均显性落 STALE_CONTROL + reason: 'revision_mismatch'
+    for (const fn of [
+      () => store.pauseCase({ requestId: 'w1-rev-pause', caseId: c1.caseId, expectedRevision: 99 }),
+      () => store.closeCase({ requestId: 'w1-rev-close', caseId: c1.caseId, expectedRevision: 99 }),
+      () => store.resumeCase({ requestId: 'w1-rev-resume', caseId: c1.caseId, expectedRevision: 99 }),
+      () => store.reserveStopControl({ requestId: 'w1-rev-stop', caseId: c1.caseId, expectedRevision: 99 }),
+      () => store.releaseRun({ requestId: 'w1-rev-release', runId: c1.runId, caseId: c1.caseId, expectedRevision: 99 }),
+      () => store.publishBroadcastAndReserve({ requestId: 'w1-rev-pub', caseId: c1.caseId, expectedRevision: 99 }),
+    ]) {
+      assert.throws(
+        fn,
+        (err: unknown) =>
+          err instanceof ContractError &&
+          err.code === ERROR_CODES.STALE_CONTROL &&
+          err.reason === 'revision_mismatch',
+      );
+    }
+  } finally {
+    store.close();
   }
 });

@@ -2,6 +2,11 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import { isExitClass, type ExitClass } from './domain.ts';
+import {
+  CONVERGED_EXIT_REASON_SET,
+  FAULT_EXIT_REASON_SET,
+  INTERRUPTED_EXIT_REASON_SET,
+} from './reasons.ts';
 import { isTurnStage, type TurnStage } from './turn-context.ts';
 
 export const PROTOCOL_EXIT_FACT_KEYS = Object.freeze(['class', 'reason', 'anchor'] as const);
@@ -205,48 +210,15 @@ export function parseProtocolExitFact(raw: unknown): ProtocolExitFact | null {
   }
 }
 
-const CONVERGED_REASONS: ReadonlySet<string> = new Set([
-  'single_completed',
-  'consult_gathered',
-  'review_approved',
-  'salon_completed',
-  'salon_converged',
-  'closed',
-  'manual_close',
-]);
-
-const INTERRUPTED_REASONS: ReadonlySet<string> = new Set([
-  'paused',
-  'manual_pause',
-  'cancelled_before_send',
-  'run_cancelled',
-  'stopped_during_settlement',
-  'user_stop',
-]);
-
-const FAULT_REASONS: ReadonlySet<string> = new Set([
-  'handle_lost',
-  'sidecar_crashed_mid_transition',
-  'workspace_busy',
-  'session_busy',
-  'memory_busy',
-  'reservation_failed',
-  'partial_failure',
-  'peer_ask_incomplete',
-  'run_failed',
-  'run_blocked',
-  'run_unknown',
-]);
-
-/** 根据原因令牌推导 ExitClass。 */
+/** 根据原因令牌推导 ExitClass（由单源 reasons.ts 原因分类集合派生）。 */
 export function classifyExitReason(reason: string, isClosed = false): ExitClass {
-  if (isClosed && !INTERRUPTED_REASONS.has(reason) && !reason.endsWith('_cancelled')) {
+  if (isClosed && !INTERRUPTED_EXIT_REASON_SET.has(reason) && !reason.endsWith('_cancelled')) {
     return 'converged';
   }
-  if (CONVERGED_REASONS.has(reason)) return 'converged';
-  if (INTERRUPTED_REASONS.has(reason) || reason.endsWith('_cancelled')) return 'interrupted';
+  if (CONVERGED_EXIT_REASON_SET.has(reason)) return 'converged';
+  if (INTERRUPTED_EXIT_REASON_SET.has(reason) || reason.endsWith('_cancelled')) return 'interrupted';
   if (
-    FAULT_REASONS.has(reason) ||
+    FAULT_EXIT_REASON_SET.has(reason) ||
     reason.endsWith('_failed') ||
     reason.endsWith('_blocked') ||
     reason.endsWith('_unknown')

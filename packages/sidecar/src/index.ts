@@ -86,6 +86,7 @@ export {
   DEFAULT_IDLE_TIMEOUT_MS,
   MAX_IPC_BODY_BYTES,
   SIDECAR_FEATURES,
+  mapContractErrorToHttpStatus,
 } from './http-server.ts';
 
 export {
