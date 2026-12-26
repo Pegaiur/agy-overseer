@@ -212,7 +212,7 @@ function planGatherStageAdvance(
   }
 
   if (!solicitPostId) return null;
-  const fresh = ctx.store.queryCaseDetail(txCtx.caseId, { viewer: 'internal_gather', limit: 500 })!;
+  const fresh = ctx.store.queryCaseDetailAllPosts(txCtx.caseId, { viewer: 'internal_gather' })!;
   const solicitPost = fresh.posts.find((p) => p.id === solicitPostId);
   if (!solicitPost) return null;
   const requiredMembers = solicitPost.toMembers ?? [];
@@ -721,7 +721,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         };
       }
 
-      const fresh = ctx.store.queryCaseDetail(txCtx.caseId, { viewer: 'internal_gather', limit: 500 })!;
+      const fresh = ctx.store.queryCaseDetailAllPosts(txCtx.caseId, { viewer: 'internal_gather' })!;
       const priorPosts = fresh.posts.filter((p) => p.id !== txCtx.replyPostId);
       const historyWithoutCurrent = extractSalonHistory(priorPosts);
       const lastSeatIndex = extractLastSalonSeatIndex(priorPosts, ctx.plan.participants);

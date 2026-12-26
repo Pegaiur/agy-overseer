@@ -58,7 +58,7 @@ export function buildLaunchRequestForStoredRun(params: {
   const { store, runId, peerInline } = params;
   const runDetail = store.queryRunDetail(runId, 'internal_gather');
   if (!runDetail) return null;
-  const caseDetail = store.queryCaseDetail(runDetail.caseId, { viewer: 'internal_gather', limit: 500 });
+  const caseDetail = store.queryCaseDetailAllPosts(runDetail.caseId, { viewer: 'internal_gather' });
   if (!caseDetail) return null;
 
   const plan = compilePlanFromCaseDetail(caseDetail);
@@ -401,9 +401,8 @@ export async function settleMultiMemberRun(params: {
   const settled = await enqueueRunOp(req.runId, () => {
     const runDetail = store.queryRunDetail(req.runId, 'internal_gather') as RunDetailView | null;
     if (!runDetail || !isActiveRunStatus(runDetail.status)) return null;
-    const caseDetail = store.queryCaseDetail(runDetail.caseId, {
+    const caseDetail = store.queryCaseDetailAllPosts(runDetail.caseId, {
       viewer: 'internal_gather',
-      limit: 500,
     });
     if (!caseDetail) return null;
 
@@ -579,7 +578,7 @@ export async function settleMultiMemberRun(params: {
             transitionBlockedHandover('fault', 'unresolved_runs');
           } else {
             try {
-              const hoCaseDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 500 })!;
+              const hoCaseDetail = store.queryCaseDetailAllPosts(ho.caseId, { viewer: 'internal_gather' })!;
               // handover 目标驱动能力预检（含 worktree/reuse 写能力与 imagePaths 图片能力）
               if (drivers.resolveEffectiveCapabilities) {
                 const wsCfg = hoCaseDetail.config['workspace'] as Record<string, unknown> | undefined;
@@ -697,7 +696,9 @@ export async function settleMultiMemberRun(params: {
                 reason === 'blind_review_pending' || reason === 'budget_exhausted'
                   ? 'needs_ruling'
                   : 'fault';
-              const curDetail = store.queryCaseDetail(ho.caseId, { viewer: 'internal_gather', limit: 200 });
+              const curDetail = store.queryCaseDetailAllPosts(ho.caseId, {
+                viewer: 'internal_gather',
+              });
               const curSolicit = curDetail?.posts.find(
                 (p) => p.id === (ho.originSolicitPostId ?? curDetail.currentQ),
               );

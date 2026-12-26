@@ -16,10 +16,7 @@ import {
   type PendingWakeEntryPort,
   type PostKind,
   type ProtocolSuggestedAction,
-  type RunAccess,
   type RunStatus,
-  type SendState,
-  type StopEvidence,
   type StoreActivityCountsPort,
 } from '@ovsr/protocol';
 import {
@@ -44,6 +41,7 @@ import {
   resolveRunBindingAndEphemeralOnRead,
 } from './queries-legacy-helpers.ts';
 import { resolveCurrentSolicitFlags } from './writes-resume-context.ts';
+import { mapRunRowToStatus, mapWorkspaceRow } from './queries-row-mappers.ts';
 import type {
   CaseDetailReadOptions,
   CaseDetailView,
@@ -104,59 +102,6 @@ function normalizeLimit(limit: number | undefined): number {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, '分页 limit 必须为 1–100 的整数。');
   }
   return limit;
-}
-
-function mapRunRowToStatus(row: Record<string, unknown>): RunStatusView {
-  const resultObj =
-    typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null;
-  const rawEvidence = resultObj?.['stopEvidence'];
-  const stopEvidence =
-    rawEvidence && typeof rawEvidence === 'object' ? (rawEvidence as StopEvidence) : null;
-  const status = row['status'] as RunStatus;
-  const releasedAt = (row['released_at'] as string | null) ?? null;
-  const rawOrigStatus = resultObj?.['originalStatus'];
-  const rawOrigReason = resultObj?.['originalReason'];
-  const originalStatus = typeof rawOrigStatus === 'string' && rawOrigStatus.trim().length > 0 ? rawOrigStatus.trim() : null;
-  const originalReason = typeof rawOrigReason === 'string' && rawOrigReason.trim().length > 0 ? rawOrigReason.trim() : null;
-
-  return {
-    runId: String(row['id']),
-    caseId: String(row['case_id']),
-    segment: Number(row['segment']),
-    memberId: String(row['member_id']),
-    adapter: String(row['adapter']),
-    purpose: String(row['purpose']),
-    access: row['access'] as RunAccess,
-    instanceId: String(row['instance_id']),
-    status,
-    reason: (row['reason'] as string | null) ?? null,
-    sendState: row['send_state'] as SendState,
-    turnId: (row['turn_id'] as string | null) ?? null,
-    activityText: (row['activity_text'] as string | null) ?? null,
-    isUnresolvedUnknown: status === 'unknown' && releasedAt === null,
-    stopEvidence,
-    ...(originalStatus ? { originalStatus } : {}),
-    ...(originalReason ? { originalReason } : {}),
-    createdAt: String(row['created_at']),
-    startedAt: (row['started_at'] as string | null) ?? null,
-    updatedAt: String(row['updated_at']),
-    endedAt: (row['ended_at'] as string | null) ?? null,
-    releasedAt,
-  };
-}
-
-function mapWorkspaceRow(row: Record<string, unknown>): WorkspaceView {
-  return {
-    id: String(row['id']),
-    checkoutKey: String(row['checkout_key']),
-    checkoutRoot: String(row['checkout_root']),
-    repoKey: String(row['repo_key']),
-    kind: String(row['kind']),
-    baseCommit: (row['base_commit'] as string | null) ?? null,
-    ownerCaseId: (row['owner_case_id'] as string | null) ?? null,
-    writerRunId: (row['writer_run_id'] as string | null) ?? null,
-    lifecycle: parseJsonObject(row['lifecycle_json'] as string),
-  };
 }
 
 export function resolveCaseExitEnvelope(
@@ -526,25 +471,18 @@ export function queryWorkspaceRead(
   return row ? mapWorkspaceRow(row) : null;
 }
 
-export function queryCaseDetailRead(
+function readCaseDetailInternal(
   db: SqliteDatabaseLike,
   caseId: string,
-  options?: CaseDetailReadOptions,
+  viewer: VisibilityViewer,
+  afterPostId: number,
+  postLimit: number | null,
+  detail?: 'compact' | 'full',
 ): CaseDetailView | null {
   const row = db
     .prepare(`SELECT * FROM cases WHERE id = ?`)
     .get(caseId) as Record<string, unknown> | undefined;
   if (!row) return null;
-
-  const viewer: VisibilityViewer = options?.viewer ?? 'external';
-  const afterPostId = options?.afterPostId ?? 0;
-  if (!Number.isInteger(afterPostId) || afterPostId < 0) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'afterPostId 必须为非负整数。');
-  }
-  const postLimit = options?.limit ?? 100;
-  if (!Number.isInteger(postLimit) || postLimit < 1 || postLimit > 500) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case_detail limit 必须为 1–500 整数。');
-  }
 
   // 单一盲审上下文必须基于完整 Case 构造，绝不依赖分页切片
   const vis = buildBlindVisibilityContext(db, caseId);
@@ -552,9 +490,15 @@ export function queryCaseDetailRead(
   const runRows = db
     .prepare(`SELECT * FROM runs WHERE case_id = ? ORDER BY segment ASC, created_at ASC, id ASC`)
     .all(caseId) as Array<Record<string, unknown>>;
-  const postRows = db
-    .prepare(`SELECT * FROM posts WHERE case_id = ? AND id > ? ORDER BY id ASC LIMIT ?`)
-    .all(caseId, afterPostId, postLimit) as Array<Record<string, unknown>>;
+  const postRows = (
+    postLimit === null
+      ? db
+          .prepare(`SELECT * FROM posts WHERE case_id = ? AND id > ? ORDER BY id ASC`)
+          .all(caseId, afterPostId)
+      : db
+          .prepare(`SELECT * FROM posts WHERE case_id = ? AND id > ? ORDER BY id ASC LIMIT ?`)
+          .all(caseId, afterPostId, postLimit)
+  ) as Array<Record<string, unknown>>;
   const wsRows = db
     .prepare(
       `SELECT DISTINCT w.* FROM workspaces w
@@ -597,7 +541,7 @@ export function queryCaseDetailRead(
 
   // compact 模式取当前分页结果末 12 帖
   const finalPosts =
-    options?.detail === 'compact' && mappedPosts.length > 12
+    detail === 'compact' && mappedPosts.length > 12
       ? mappedPosts.slice(mappedPosts.length - 12)
       : mappedPosts;
 
@@ -619,6 +563,35 @@ export function queryCaseDetailRead(
     posts: finalPosts,
     workspaces: wsRows.map(mapWorkspaceRow),
   };
+}
+
+export function queryCaseDetailRead(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  options?: CaseDetailReadOptions,
+): CaseDetailView | null {
+  const afterPostId = options?.afterPostId ?? 0;
+  if (!Number.isInteger(afterPostId) || afterPostId < 0) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'afterPostId 必须为非负整数。');
+  }
+  const postLimit = options?.limit ?? 100;
+  if (!Number.isInteger(postLimit) || postLimit < 1 || postLimit > 500) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case_detail limit 必须为 1–500 整数。');
+  }
+  return readCaseDetailInternal(db, caseId, options?.viewer ?? 'external', afterPostId, postLimit, options?.detail);
+}
+
+/** 内部状态机完整 Case 读取（不受外部 500 帖分页上限静默截断，仍严格经单一盲审上下文过滤）。 */
+export function queryCaseDetailAllPostsRead(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  options?: { readonly viewer?: VisibilityViewer; readonly afterPostId?: number },
+): CaseDetailView | null {
+  const afterPostId = options?.afterPostId ?? 0;
+  if (!Number.isInteger(afterPostId) || afterPostId < 0) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'afterPostId 必须为非负整数。');
+  }
+  return readCaseDetailInternal(db, caseId, options?.viewer ?? 'external', afterPostId, null);
 }
 
 export function listRunsRead(

@@ -40,7 +40,7 @@ export function planReadOnlyContinuationAdvance(
   }
 
   const triggerId = ctx.runDetail.triggerPostId;
-  const fresh = ctx.store.queryCaseDetail(ctx.caseDetail.caseId, { viewer: 'internal_gather', limit: 500 })!;
+  const fresh = ctx.store.queryCaseDetailAllPosts(ctx.caseDetail.caseId, { viewer: 'internal_gather' })!;
   const activeSiblings = fresh.runs.filter(
     (r) =>
       r.runId !== ctx.runDetail.runId &&
@@ -160,7 +160,7 @@ export function planAskReplyAdvance(
   segment: number,
 ): AdvancePlanOutcome | null {
   if (!askPostId) return null;
-  const fresh = ctx.store.queryCaseDetail(ctx.caseDetail.caseId, { viewer: 'internal_gather', limit: 500 })!;
+  const fresh = ctx.store.queryCaseDetailAllPosts(ctx.caseDetail.caseId, { viewer: 'internal_gather' })!;
   const askPost = fresh.posts.find((p) => p.id === askPostId);
   if (!askPost) return null;
   const required = askPost.toMembers ?? [];

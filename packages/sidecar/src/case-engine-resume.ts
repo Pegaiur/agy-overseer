@@ -20,7 +20,7 @@ export function findPreviousEffectiveFrozenDelivery(
   caseId: string,
   excludeRunId: string,
 ): FrozenDeliveryRef | null {
-  const detail = store.queryCaseDetailView(caseId, { viewer: 'internal_gather', limit: 500 });
+  const detail = store.queryCaseDetailAllPosts(caseId, { viewer: 'internal_gather' });
   if (!detail) return null;
 
   const candidates = detail.posts
@@ -66,7 +66,7 @@ export function buildReserveInputForResumePlan(params: {
   readonly worktreesDir?: string;
 }): ReserveCaseRunsInput {
   const { store, instanceId, caseId, segment, plan, message, worktreesDir } = params;
-  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 500 })!;
+  const caseDetail = store.queryCaseDetailAllPosts(caseId, { viewer: 'internal_gather' })!;
   const compiled = compilePlanFromCaseDetail(caseDetail);
   const memberById = new Map(compiled.members.map((m) => [m.id, m]));
 

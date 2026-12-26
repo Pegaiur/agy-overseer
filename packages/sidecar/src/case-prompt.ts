@@ -273,7 +273,7 @@ export function buildMultiMemberPromptBundle(params: {
 }): PreparedPromptBundle & { readonly skipCaseSourceRun?: boolean } {
   const { store } = params;
   // 永远以外部可见性视角（viewer='external'）读取案例详情，从存储层杜绝任何未公开盲审泄漏！
-  const caseDetail = store.queryCaseDetailView(params.caseId, { viewer: 'external', limit: 500 });
+  const caseDetail = store.queryCaseDetailAllPosts(params.caseId, { viewer: 'external' });
   const runDetail = store.queryRunDetail(params.runId, 'internal_gather');
 
   // 定向查询全部 reply 帖（绕过默认 100 帖分页）

@@ -58,7 +58,7 @@ export function cleanupClosedCaseAgySessionDirs(params: {
     return { removedDirs: [], skippedDirs: [] };
   }
 
-  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 500 });
+  const caseDetail = store.queryCaseDetail(caseId, { viewer: 'internal_gather', limit: 1 });
   if (!caseDetail || caseDetail.state !== 'closed') {
     return { removedDirs: [], skippedDirs: [] };
   }

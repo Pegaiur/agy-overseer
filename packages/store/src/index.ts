@@ -199,6 +199,7 @@ import {
   listPendingWakesRead,
   listProjectsRead,
   listRunsRead,
+  queryCaseDetailAllPostsRead,
   queryCaseDetailRead,
   queryCaseStatusRead,
   queryRequestRead,
@@ -435,6 +436,10 @@ export interface StoreHandle extends StorePort {
   queryCaseStatus(caseId: string): CaseStatusView | null;
   queryRunDetail(runId: string, viewer?: VisibilityViewer): RunDetailView | null;
   queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
+  queryCaseDetailAllPosts(
+    caseId: string,
+    options?: { readonly viewer?: VisibilityViewer; readonly afterPostId?: number },
+  ): CaseDetailView | null;
   queryWorkspace(workspaceId: string): WorkspaceView | null;
   queryListRunsView(options?: QueryListRunsOptions): ReturnType<typeof queryListRunsView>;
   queryCaseListView(options?: QueryCaseListOptions): ReturnType<typeof queryCaseListView>;
@@ -624,6 +629,12 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null {
       return queryCaseDetailRead(db, caseId, options);
+    },
+    queryCaseDetailAllPosts(
+      caseId: string,
+      options?: { readonly viewer?: VisibilityViewer; readonly afterPostId?: number },
+    ): CaseDetailView | null {
+      return queryCaseDetailAllPostsRead(db, caseId, options);
     },
     queryWorkspace(workspaceId: string): WorkspaceView | null {
       return queryWorkspaceRead(db, workspaceId);
