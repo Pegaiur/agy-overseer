@@ -523,6 +523,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         scope: hasRawPrompt ? undefined : context.scope,
         entryPaths: directEntryPaths,
         wrappedContext: wrappedExtra,
+        access: context.access,
       });
 
       // 在创建目录与拉起子进程前预解析可执行文件：探测超时/中止立即 preStartBlocked，绝不回落裸命令强行 spawn
@@ -752,7 +753,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             ...(tempDirCleanupError ? { tempSessionDirCleanupError: tempDirCleanupError } : {}),
           };
 
-          // 契约 §2.1：隔离 attached worktree 缺基线时，ACP 完成仲裁为 unknown/missing_baseline_commit
+          // 契约 §2.1：隔离 attached worktree 缺基线时，ACP 完成仲裁为 unknown/missing_baseline_commit（补录原始完成诊断）
           const finalOutcome: DriverRunOutcomePort =
             isMissingIsolatedBaseline && outcome.status === 'completed'
               ? {
@@ -762,7 +763,19 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
                   message: '隔离 worktree 缺少基线提交（baseline.commitRef），无法建立可信变更依据。',
                   ...(usageSummary ? { usageSummary } : {}),
                   ...(beforeImages.length > 0 ? { beforeImages } : {}),
-                  result: patchedResult,
+                  result: {
+                    ...patchedResult,
+                    originalStatus:
+                      typeof patchedResult['originalStatus'] === 'string' &&
+                      patchedResult['originalStatus'].length > 0
+                        ? patchedResult['originalStatus']
+                        : 'completed',
+                    originalReason:
+                      typeof patchedResult['originalReason'] === 'string' &&
+                      patchedResult['originalReason'].length > 0
+                        ? patchedResult['originalReason']
+                        : (outcome.reason ?? 'end_turn'),
+                  },
                 }
               : {
                   ...outcome,

@@ -12,11 +12,10 @@ import {
   type ReviewBasis,
   type SignalsPort,
   type StopEvidence,
-  type TerminalRunStatus,
   type WorktreeAttachment,
   type WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { isStopEvidenceSettled, normalizeWinPath } from '@ovsr/platform';
+import { normalizeWinPath } from '@ovsr/platform';
 import type {
   RunDetailView,
   SettleAndAdvanceResult,
@@ -29,13 +28,17 @@ import {
   parseFullReportOvsrAction,
   type PendingHandoverPlan,
 } from './case-advance.ts';
-import type { LaunchRunRequest } from './dispatch-parse.ts';
+import {
+  deriveFallbackProjectName,
+  resolveRunThreadTitle,
+  type LaunchRunRequest,
+} from './dispatch-parse.ts';
 import {
   REPORT_PREVIEW_LIMIT,
   SUMMARY_PREVIEW_LIMIT,
-  mergeStopEvidence,
   truncateText,
 } from './engine-helpers.ts';
+import { resolveOutcomeSettlement } from './settlement-diagnostics.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
@@ -215,6 +218,21 @@ export function buildLaunchRequestForStoredRun(params: {
     member.memoryScope;
   const resolvedHermesHome =
     optMetaStr('hermesHome') ?? member.hermesHome;
+  const isBlindTurn =
+    isFormalReviewTurn ||
+    tc.stage === 'salon_blind' ||
+    isConsultTurnBlind ||
+    runDetail.input['independentBlind'] === true;
+  const threadTitle = resolveRunThreadTitle({
+    caseTitle: caseDetail.title,
+    brief: caseDetail.brief,
+    caseId: caseDetail.caseId,
+    template: caseDetail.template,
+    alias: member.alias,
+    memberId: runDetail.memberId,
+    isBlindTurn,
+  });
+  const fallbackProjectName = deriveFallbackProjectName(caseDetail.projectRoot);
 
   return {
     runId: runDetail.runId,
@@ -239,6 +257,8 @@ export function buildLaunchRequestForStoredRun(params: {
       : {}),
     ...(ws?.checkoutKey ? { checkoutKey: ws.checkoutKey } : {}),
     ...(runOwnThreadId ? { threadId: runOwnThreadId } : {}),
+    ...(fallbackProjectName ? { fallbackProjectName } : {}),
+    ...(threadTitle ? { threadTitle } : {}),
     ...(typeof runDetail.input['ephemeral'] === 'boolean'
       ? { ephemeral: runDetail.input['ephemeral'] as boolean }
       : {}),
@@ -326,13 +346,15 @@ export async function settleMultiMemberRun(params: {
   readonly peerInline: PeerInlineHub;
   readonly outcome: DriverRunOutcomePort;
   readonly recordedStopEvidence: StopEvidence | undefined;
-  readonly stopErrored: boolean;
+  readonly stopErrored?: boolean;
+  readonly stopError?: string | null;
   readonly artifactPath: string | null;
   readonly artifactWriteFailed: boolean;
   readonly artifactErrorMsg: string | undefined;
   readonly freezeResult: WorktreeFreezeResult | null;
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
+  readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
   readonly worktreesDir?: string;
   readonly stoppedDuringSettlement: boolean;
   readonly isCaseStoppedOrFrozen: (runId: string) => boolean;
@@ -352,12 +374,14 @@ export async function settleMultiMemberRun(params: {
     outcome,
     recordedStopEvidence,
     stopErrored,
+    stopError,
     artifactPath,
     artifactWriteFailed,
     artifactErrorMsg,
     freezeResult,
     reviewBasis,
     rawReport,
+    fallbackToolEvents,
     worktreesDir,
     stoppedDuringSettlement,
     isCaseStoppedOrFrozen,
@@ -388,29 +412,30 @@ export async function settleMultiMemberRun(params: {
       inlineParentRunId = runDetail.input['parentRunId'];
     }
 
-    const isUnstartedBound =
-      runDetail.sendState === 'bound' && runDetail.startedAt === null && runDetail.turnId === null;
-    const isPreStartBlocked =
-      outcome.preStartBlocked === true && (runDetail.sendState === 'none' || isUnstartedBound);
-    const isCancelledBeforeSend =
-      outcome.status === 'cancelled' &&
-      outcome.reason === 'cancelled_before_send' &&
-      runDetail.sendState === 'none';
-    const mergedEvidence = mergeStopEvidence(recordedStopEvidence, outcome.stopEvidence);
-    const hasUnsettled =
-      stopErrored || (mergedEvidence !== null && !isStopEvidenceSettled(mergedEvidence));
-
-    let effectiveStatus: TerminalRunStatus = outcome.status;
-    let effectiveReason: string | null = isPreStartBlocked
-      ? (outcome.reason ?? 'pre_start_blocked')
-      : (outcome.reason ?? null);
-    if (hasUnsettled) {
-      effectiveStatus = 'unknown';
-      effectiveReason = mergedEvidence?.residualRisk ?? 'stop_failed';
-    } else if (artifactWriteFailed && effectiveStatus === 'completed') {
-      effectiveStatus = 'failed';
-      effectiveReason = 'artifact_write_failed';
-    }
+    const resolved = resolveOutcomeSettlement({
+      current: runDetail,
+      outcome,
+      recordedStopEvidence,
+      stopErrored,
+      stopError,
+      artifactPath,
+      artifactWriteFailed,
+      artifactErrorMsg,
+      freezeResult,
+      reviewBasis,
+      summary,
+      preview,
+      includeReportPathAlias: true,
+      fallbackToolEvents,
+    });
+    const {
+      isPreStartBlocked,
+      mergedEvidence,
+      effectiveStatus,
+      effectiveReason,
+      refundBudget,
+      resultPayload,
+    } = resolved;
 
     const plan = compilePlanFromCaseDetail(caseDetail);
     const tc = extractRunTurnContext(runDetail, caseDetail.template);
@@ -424,39 +449,6 @@ export async function settleMultiMemberRun(params: {
             turnContext: tc,
           })
         : { ok: true as const, implicit: true, action: { action: 'complete' as const } };
-
-    const resultPayload: Record<string, unknown> = {};
-    if (outcome.result) {
-      for (const [k, v] of Object.entries(outcome.result)) {
-        if (k === 'reportText' || k === 'stopEvidence' || k === 'ovsrAction') continue;
-        if (v !== undefined) resultPayload[k] = v;
-      }
-    }
-    if (outcome.usageSummary && resultPayload['usageSummary'] === undefined) {
-      resultPayload['usageSummary'] = outcome.usageSummary;
-    }
-    if (summary !== undefined) resultPayload['summary'] = summary;
-    if (preview !== undefined) resultPayload['preview'] = preview;
-    if (artifactPath !== null) {
-      resultPayload['artifactPath'] = artifactPath;
-      resultPayload['reportPath'] = artifactPath;
-    }
-    if (outcome.endTurnReceived === true) resultPayload['endTurnReceived'] = true;
-    if (reviewBasis) resultPayload['reviewBasis'] = reviewBasis;
-    if (freezeResult) {
-      resultPayload['filesPath'] = freezeResult.filesPath;
-      resultPayload['diffPath'] = freezeResult.diffPath;
-      resultPayload['manifest'] = freezeResult.manifest;
-      if (freezeResult.beforeImages.length > 0) {
-        resultPayload['beforeImages'] = freezeResult.beforeImages;
-      }
-      if (freezeResult.afterImages.length > 0) {
-        resultPayload['afterImages'] = freezeResult.afterImages;
-      }
-    }
-    if (artifactWriteFailed) {
-      resultPayload['artifactError'] = truncateText(artifactErrorMsg, REPORT_PREVIEW_LIMIT);
-    }
 
     const sameAsPrev =
       reviewBasis?.kind === 'frozen' &&
@@ -516,7 +508,7 @@ export async function settleMultiMemberRun(params: {
       stopEvidence: mergedEvidence,
       stoppedDuringSettlement: effectiveStoppedDuringSettlement,
       preStartBlocked: isPreStartBlocked,
-      refundBudget: !hasUnsettled && (isPreStartBlocked || isCancelledBeforeSend),
+      refundBudget,
       usedReturnHoldAskPostId: multiPlan.usedReturnHoldAskPostId,
       reply: multiPlan.reply,
       delivery: multiPlan.delivery,
@@ -535,13 +527,13 @@ export async function settleMultiMemberRun(params: {
     return;
   }
 
-  // 若为轮内 peer-ask 子 Run，立即通知等待者（绝不推进 Case）
+  // 若为轮内 peer-ask 子 Run，立即通知等待者（绝不推进 Case；统一使用最终有效结算状态与原因）
   if (inlineParentRunId) {
     peerInline.notifyInlineChildSettled({
       childRunId: settled.runId,
       parentRunId: inlineParentRunId,
       status: settled.runStatus,
-      reason: outcome.reason ?? null,
+      reason: settled.reason,
       replyPostId: settled.replyPostId,
       fullReportText: rawReport ?? outcome.summary ?? '',
     });

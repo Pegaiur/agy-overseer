@@ -4,13 +4,13 @@ import crypto from 'node:crypto';
 import {
   ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
-  type RunAccess, type TurnStage, type WorkspaceProbeResult,
+  type RunAccess, type TurnStage,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './return-holds.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
-import { assertWriteLockAvailable } from './writes-case-multi.ts';
+import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
 
 export interface ReserveRunSpec {
@@ -135,28 +135,6 @@ export function resolveRunStageFromInput(
     return { stage: purpose === 'review' ? 'review' : purpose === 'rework' ? 'rework' : 'implement' };
   }
   return { stage: 'single' };
-}
-
-export function loadWorkspaceProbeById(
-  db: SqliteDatabaseLike,
-  wsId: string,
-): WorkspaceProbeResult | null {
-  const row = db
-    .prepare(`SELECT checkout_key, checkout_root, repo_key, lifecycle_json FROM workspaces WHERE id = ?`)
-    .get(wsId) as
-    | { checkout_key: string; checkout_root: string; repo_key: string; lifecycle_json: string }
-    | undefined;
-  if (!row) return null;
-  const lc = parseJsonObject(row.lifecycle_json);
-  return {
-    cwd: row.checkout_root,
-    checkoutRoot: row.checkout_root,
-    checkoutKey: row.checkout_key,
-    repoKey: row.repo_key,
-    cwdRel: '.',
-    gitState: (lc['gitState'] as WorkspaceProbeResult['gitState']) ?? 'git',
-    ...(typeof lc['gitProbeAnchor'] === 'string' ? { gitProbeAnchor: lc['gitProbeAnchor'] } : {}),
-  };
 }
 
 export function hasActiveSiblingsInNonBlindConsult(
@@ -365,17 +343,12 @@ export function reserveCaseRunsInCurrentTx(
     const memoryKey = normalizedBatch[i]!.memoryKey;
     const wsId = spec.workspaceId ?? null;
     if (spec.access === 'write' && wsId) {
-      const wsProbe = loadWorkspaceProbeById(db, wsId);
-      if (wsProbe) assertWriteLockAvailable(db, caseRow.id, wsProbe);
-      const lockRes = db
-        .prepare(
-          `UPDATE workspaces SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-           WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-        )
-        .run(newRunId, caseRow.id, now, wsId, caseRow.id);
-      if (Number(lockRes.changes) !== 1) {
-        throw new ContractError(ERROR_CODES.BUSY, '工作区写锁竞争失败。', { reason: 'workspace_busy' });
-      }
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: wsId,
+        caseId: caseRow.id,
+        runId: newRunId,
+        now,
+      });
     }
     const runInput = {
       ...(spec.inputPayload ?? {}),

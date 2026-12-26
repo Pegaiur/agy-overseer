@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [5.1.0]
+
+### Added
+- **React 19 Live Board Overhaul & Host Theme Synchronization**: Upgraded the single-file MCP App board (`@ovsr/ui`) to React 19 with split-pane / narrow drill-down layouts, full Antigravity host theme CSS variable synchronization, root conversation swimlanes with OVSR-derived titles and live status summaries, compact Case-grouped worker sub-lists with pure SVG stop icons, template micro-visuals (`review_loop` rail, `salon` consensus matrix, `blockingBlind` progress bar), collapsible `toolEvents` trajectories, `agy-acp` wire usage summaries, and explicit-preview `updateModelContext` mounting (permanently prohibiting `sendMessage`).
+- **3-State `ReviewBasis` & Diff Gap Visibility**: Surfaced `live` / `frozen` / `unavailable` review-basis cards, relative-baseline vs `comparedToRunId` indicators, zero-byte patch disambiguation (`patch_missing_or_empty` retry vs verified zero-change), and blind-safe Case delivery summaries on the live board.
+- **Throttled Live Activity Tracking (`hooks.onActivity`, Zero Schema Drift)**: Connected `agy-acp`, `hermes-acp`, and `codex-gpt` runtime activity hooks via leading+trailing 1500ms throttling (`RunActivityTracker`) and single-transaction `StorePort.recordRunActivity` (reusing existing `runs.activity_text`, `runs.updated_at`, and bounded `result_json.toolEvents` with startup anti-overwrite and slow-lock backoff), plus live activity and original diagnostic display in `RunDetailView`.
+- **Two-Tier ACP Permission Handling & Read-Only Guard Hardening**: Verified via isolated live probes against `hermes-agent 1.1.1` and `Antigravity ACP Server 1.6.1` that replying `selected(reject_once)` prevents writes while allowing agents to recover cleanly to `end_turn`. Added `acp-permission.ts` with tightened narrow allowlisting (supporting real AGY `call_mcp_tool` nested payloads and private bounded `toolCallMetaById` lookup, blocking `edit`/`delete`/`move`/`execute` kinds), in-flight `reject_once`-only local denial with a synchronous atomic cap of 5, `hermes-acp` read-only `mode` bypass prevention (including default-access `consult`), and read-only boundary hints in `source-context.ts`.
+- **Declarative `overseer_query` Validation, `list.caseId` & `case(resume).reason`**: Centralized allowed keys across all 10 `overseer_query` views in `packages/protocol/src/query-views.ts` (Fail-Closed `-32602` on misplaced view parameters such as `includeActivity` outside `projects`), wired SQL-level `list.caseId` filtering, and persisted optional `overseer_case(resume).reason` with idempotent replay recovery.
+- **Structured 4-State `BUSY` Lock & Unresolved `unknown` Diagnostics**: Unified workspace write-lock conflict classification (4 occupancy states + `conflictingCaseIds` in the closed 14-field MCP error whitelist) and `session_busy`/`memory_busy` classification (distinguishing active runs `next: "wait"` from pure unreleased `unknown` holds `next: "release"` with `unresolvedRunIds`), while piping compact symbolic original-reason chains into visible `overseer_wait` / `overseer_submit_wait` summaries (strictly masked on blind-hidden runs).
+
+### Changed
+- **Single-Source Capability Narrowing & Candidate Filtering**: Moved static × probed capability intersection and 6-way requirement checks into `@ovsr/protocol/drivers.ts` so `recommendWorkerAlternatives`, `DriverRegistry`, and Sidecar `candidates`/`alternatives` share one canonical eligibility filter.
+- **Unified Settlement Diagnostics & UI Light/Heavy Field Ownership**: Consolidated single-run and multi-member settlement degradation, `isUnstartedBoundRun`, and redacted diagnostic persistence into `settlement-diagnostics.ts`; isolated list vs detail field ownership in `packages/ui/src/run-merge.ts#mergeListRunIntoCachedDetail` so polling updates never clobber verified `worktreeState`/`diffBytes` or leak newly hidden blind-review caches.
+- **Blind-Safe Codex Thread Titles & Desktop Project Resolution**: Routed single and multi-member Codex persistent threads through `resolveRunThreadTitle` (using neutral `OVSR · <template> · <case8> · <memberId>` titles on blind turns), expanded `listAllDesktopProjects` for `data`/`roots[]`/`root` payloads, and mapped worktree runs back to `sourceCheckoutRoot` before project matching.
+
+### Fixed
+- **ACP Stop Budget, Uncontrolled Crash Lock Retention & Original Diagnostics**: Unified monotonic 8-second stop deadlines across permission cancellation and Phase 1–3 (`acp-stop-budget.ts`), fixed unreachable `endStdin()` on `deliveryUnconfirmed`, added `stdoutEofSeen` convergence guarding across `pending`/`confirmed`, forced confirmed prompts that exit without a normal RPC response (including `stdin_error` and uncontrolled `blockedReason` crashes without `protocolStop: true`, while keeping empty `{}` → `failed/missing_stop_reason` and prioritizing unsettled `descendants_unverified`) to settle as `unknown/missing_terminal_frame`, and preserved `originalStatus`/`originalReason`/`diagnosticMessage` end-to-end across drivers, Store, Sidecar, Wait, and UI.
+- **Codex Interaction Denial Breaker & Session Continuity**: Added `-32602` mismatch rejection on server requests with wrong `threadId`, ordered pre-`turnId` buffering, real-progress-only denial counter resets (ignoring declined/started tool lifecycle chatter), silence-probe wake racing so breaker trips do not misreport `turn_timeout`, lock-preserving `unknown/interaction_unavailable` settlement when already dispatched without a terminal frame, and `mode`-insensitive Codex fingerprint matching for historical persistent threads.
+- **Redaction Hardening**: Extended `sanitizeEngineLogText` to cover quoted multi-word secrets/Bearer tokens and quoted/spaced Windows & POSIX paths across both single and multi-member early exits.
+
 ## [5.0.0]
 
 ### Changed
@@ -123,7 +143,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v5.1.0...HEAD
+[5.1.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.0.0...v5.1.0
 [5.0.0]: https://github.com/Pegaiur/agy-overseer/compare/v4.4.1...v5.0.0
 [4.4.1]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.1
 [4.4.0]: https://github.com/Pegaiur/agy-overseer/releases/tag/v4.4.0

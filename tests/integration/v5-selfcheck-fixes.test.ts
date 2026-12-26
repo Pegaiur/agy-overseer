@@ -42,13 +42,13 @@ async function loadSqliteCtor(): Promise<SqliteDbCtor> {
   return mod.DatabaseSync;
 }
 
-test('board.css 包含宽屏双栏独立滚动、窄屏内联详情与 >=920px 媒体查询协同规则', () => {
+test('board.css 包含宽屏双栏独立滚动、窄栏 Drill-down 返回条与 >=920px 媒体查询协同规则', () => {
   const css = fs.readFileSync(path.join(REPO_ROOT, 'packages/ui/src/board.css'), 'utf8');
   assert.ok(css.includes('height: 100vh;'));
   assert.ok(css.includes('max-height: 100vh;'));
-  assert.ok(css.includes('minmax(360px, 1.05fr) minmax(380px, 1fr)'));
+  assert.ok(css.includes('grid-template-columns: 38% 62%;'));
   assert.ok(css.includes('overflow-y: auto;'));
-  assert.ok(css.includes('.ov-inline-detail'));
+  assert.ok(css.includes('.ov-drill-bar'));
   assert.ok(css.includes('@media (min-width: 920px)'));
 });
 

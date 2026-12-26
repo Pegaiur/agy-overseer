@@ -20,7 +20,12 @@ import {
   buildCodexCompletedOutcome,
   initializeCodexTransport,
   listAllDesktopProjects,
+  parseCodexTurnCompletedNotification,
+  performCodexReadOnlyThreadRead,
+  raceCodexProbeWithWake,
   spawnCodexConnection,
+  validateCodexThreadReadState,
+  waitForCodexWakeOrTimeout,
   type CodexBuildSpawnSpecFn,
   type CodexConnectionHandle,
   type CodexSpawnFn,
@@ -28,20 +33,22 @@ import {
 } from './codex-gpt-connection.ts';
 import {
   CODEX_DEFAULT_HARD_TIMEOUT_MS,
+  CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS,
   CODEX_DEFAULT_RPC_TIMEOUT_MS,
   CODEX_DEFAULT_SILENCE_WINDOW_MS,
   asRecord,
   buildCodexCurrentBinding,
-  checkThreadContinuity,
+  buildCodexInteractionLimitOutcome,
+  classifyCodexNotificationActivity,
   collectCodexFinalReport,
+  extractCodexRequestScopeIds,
   extractExplicitEphemeralFlag,
   extractThreadIdFromPayload,
   extractTurnIdFromStartResponse,
   extractTurnOutcomeFromThread,
   isCodexActiveWriterError,
   isCodexInteractiveMethod,
-  isCodexThreadBusy,
   matchDesktopProject,
   mergeCodexObservedFromPayload,
   nonEmptyString,
@@ -58,6 +65,8 @@ export interface CodexSessionTimings {
   readonly maxSilenceExtensions?: number;
   readonly hardTimeoutMs?: number;
   readonly stopBudgetMs?: number;
+  /** 单 Run 当前轮次连续交互拒收熔断上限（默认 8 次，支持测试注入覆盖）。 */
+  readonly maxConsecutiveInteractionDenials?: number;
   readonly now?: () => number;
 }
 
@@ -81,6 +90,10 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
   const maxSilenceExtensions = options.maxSilenceExtensions ?? CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS;
   const hardTimeoutMs = options.hardTimeoutMs ?? CODEX_DEFAULT_HARD_TIMEOUT_MS;
   const stopBudgetMs = options.stopBudgetMs ?? 8_000;
+  const maxInteractionDenials = Math.max(
+    1,
+    Math.floor(options.maxConsecutiveInteractionDenials ?? CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS),
+  );
   const now = options.now ?? (() => Date.now());
 
   const requestedModel = nonEmptyString(context.model);
@@ -103,11 +116,16 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
   let turnTerminalError: string | null = null;
   let turnFallbackOutputText: string | null = null;
   const agentItems: CodexAgentItemRecord[] = [];
-  const bufferedNotifications: JsonRpcNotificationMessage[] = [];
+  const bufferedPreTurnEvents: Array<
+    | { readonly kind: 'notification'; readonly msg: JsonRpcNotificationMessage }
+    | { readonly kind: 'interaction_denial'; readonly scope: { readonly threadId: string | null; readonly turnId: string | null } }
+  > = [];
   let bufferingBeforeTurnId = false;
 
   let activityVersion = 0;
   let disconnected = false;
+  let consecutiveInteractionDenials = 0;
+  let interactionLoopBroken = false;
   const wakeWaiters = new Set<() => void>();
   const bumpActivity = (isRealActivity: boolean): void => {
     if (isRealActivity) activityVersion += 1;
@@ -158,7 +176,11 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         reason: 'process_exit_unverified',
         preStartBlocked: undefined,
         stopEvidence: !mainSettled ? mainEvidence : readbackStopEvidence!,
-        result: { ...mergedResult, originalStatus: baseOutcome.status, originalReason: baseOutcome.reason },
+        result: {
+          ...mergedResult,
+          originalStatus: mergedResult['originalStatus'] ?? baseOutcome.status,
+          originalReason: mergedResult['originalReason'] ?? baseOutcome.reason,
+        },
       };
     }
     return { ...baseOutcome, stopEvidence: mainEvidence, result: mergedResult };
@@ -177,7 +199,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       return;
     }
     if (bufferingBeforeTurnId) {
-      bufferedNotifications.push(msg);
+      bufferedPreTurnEvents.push({ kind: 'notification', msg });
       return;
     }
 
@@ -202,46 +224,56 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     }
     if (msgTurnId && turnId && msgTurnId !== turnId) return;
 
-    if (msg.method === 'item/completed' || msg.method === 'item/updated' || msg.method === 'agent/message') {
-      const parsed = parseAgentItemRecord(params['item'] ?? params, `item-${agentItems.length}`);
-      if (parsed) agentItems.push(parsed);
-      bumpActivity(true);
-      context.hooks?.onActivity?.('codex_item', undefined, msg.method);
-      return;
-    }
     if (msg.method === 'turn/completed') {
-      const turnRec = asRecord(params['turn']) ?? params;
-      if (Array.isArray(turnRec['items'])) {
-        turnRec['items'].forEach((rawItem, idx) => {
-          const parsed = parseAgentItemRecord(rawItem, `turn-complete-item-${idx}`);
-          if (parsed) agentItems.push(parsed);
-        });
-      }
-      const outTxt = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
-      if (outTxt) turnFallbackOutputText = outTxt;
-      turnTerminalStatus = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'completed';
-      const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);
-      if (errRec && typeof errRec['message'] === 'string') turnTerminalError = errRec['message'];
+      const done = parseCodexTurnCompletedNotification(params);
+      agentItems.push(...done.items);
+      if (done.outputText) turnFallbackOutputText = done.outputText;
+      turnTerminalStatus = done.status;
+      if (done.errorMessage !== null) turnTerminalError = done.errorMessage;
       bumpActivity(true);
       return;
     }
-    if (
-      msg.method === 'turn/started' ||
-      msg.method === 'turn/progress' ||
-      msg.method.startsWith('item/') ||
-      msg.method.startsWith('agent/') ||
-      msg.method.endsWith('/delta') ||
-      msg.method.endsWith('Delta')
-    ) {
+
+    const parsedAgentItem =
+      msg.method === 'item/completed' || msg.method === 'item/updated' || msg.method === 'agent/message'
+        ? parseAgentItemRecord(params['item'] ?? params, `item-${agentItems.length}`)
+        : null;
+    if (parsedAgentItem) agentItems.push(parsedAgentItem);
+    const classified = classifyCodexNotificationActivity(msg.method, params, parsedAgentItem);
+    if (classified.resetsInteractionDenials) consecutiveInteractionDenials = 0;
+    if (classified.countsAsActivity) {
       bumpActivity(true);
-      context.hooks?.onActivity?.(msg.method, undefined, msg.method);
+      if (classified.activityLabel) context.hooks?.onActivity?.(classified.activityLabel, undefined, msg.method);
+    }
+  };
+
+  const recordInteractionDenial = (scope: { readonly threadId: string | null; readonly turnId: string | null }): void => {
+    if (sentTurnStart && threadId !== null && turnId !== null && scope.threadId === threadId && scope.turnId === turnId) {
+      consecutiveInteractionDenials += 1;
+      if (consecutiveInteractionDenials >= maxInteractionDenials && !interactionLoopBroken) {
+        interactionLoopBroken = true;
+        warnings.push('interaction_denial_limit_exceeded');
+        bumpActivity(false);
+      }
     }
   };
 
   const handleServerRequest = async (req: JsonRpcRequestMessage): Promise<void> => {
     if (!mainConn) return;
+    const scope = extractCodexRequestScopeIds(req.params);
+    if (scope.threadId !== null && threadId !== null && scope.threadId !== threadId) {
+      await mainConn.transport.sendError(req.id, -32602, 'Invalid params: threadId mismatch').catch(() => {});
+      return;
+    }
     if (isCodexInteractiveMethod(req.method)) {
       warnings.push(`interaction_unavailable:${req.method}`);
+      if (sentTurnStart && threadId !== null) {
+        if (bufferingBeforeTurnId) {
+          if (scope.threadId === threadId) bufferedPreTurnEvents.push({ kind: 'interaction_denial', scope });
+        } else {
+          recordInteractionDenial(scope);
+        }
+      }
       await mainConn.transport
         .sendError(req.id, -32000, 'interaction_unavailable', { reason: 'interaction_unavailable' })
         .catch(() => {});
@@ -250,54 +282,33 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     await mainConn.transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
   };
 
-  const waitUntilWakeOrTimeout = (ms: number): Promise<void> => {
-    if (ms <= 0 || turnTerminalStatus !== null || disconnected) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let done = false;
-      const doneFn = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        wakeWaiters.delete(doneFn);
-        resolve();
-      };
-      const timer = setTimeout(doneFn, Math.max(1, Math.floor(ms)));
-      wakeWaiters.add(doneFn);
-    });
-  };
+  const waitUntilWakeOrTimeout = (ms: number): Promise<void> =>
+    waitForCodexWakeOrTimeout(ms, wakeWaiters, () => turnTerminalStatus !== null || disconnected || interactionLoopBroken);
 
   const performReadOnlyThreadRead = async (
     targetThreadId: string,
     hardDeadlineAt: number,
   ): Promise<unknown> => {
-    const remBeforeSpawn = hardDeadlineAt - now();
-    if (remBeforeSpawn <= 0) {
-      throw new Error('hard_deadline_exceeded');
-    }
-    const conn = spawnCodexConnection({
-      executable: options.executable,
-      cwd: options.cwd,
-      baseEnv: options.baseEnv,
-      platform: options.platform,
-      rpcTimeoutMs: Math.min(rpcTimeoutMs, Math.max(1, remBeforeSpawn)),
-      stopBudgetMs,
-      mode: 'readback',
-      buildSpawnSpec: options.buildSpawnSpec,
-      spawnFn: options.spawnFn,
-    });
     try {
-      const remInit = hardDeadlineAt - now();
-      if (remInit <= 0) throw new Error('hard_deadline_exceeded');
-      await initializeCodexTransport(conn.transport, Math.min(rpcTimeoutMs, Math.max(1, remInit)));
-      const remRead = hardDeadlineAt - now();
-      if (remRead <= 0) throw new Error('hard_deadline_exceeded');
-      return await conn.transport.request(
-        'thread/read',
-        { threadId: targetThreadId, includeTurns: true },
-        { timeoutMs: Math.min(rpcTimeoutMs, Math.max(1, remRead)) },
-      );
-    } finally {
-      readbackStopEvidence = await conn.closeAndVerify('readback_done');
+      const res = await performCodexReadOnlyThreadRead({
+        targetThreadId,
+        hardDeadlineAt,
+        now,
+        executable: options.executable,
+        cwd: options.cwd,
+        baseEnv: options.baseEnv,
+        platform: options.platform,
+        rpcTimeoutMs,
+        stopBudgetMs,
+        buildSpawnSpec: options.buildSpawnSpec,
+        spawnFn: options.spawnFn,
+      });
+      readbackStopEvidence = res.stopEvidence;
+      return res.rawRead;
+    } catch (err) {
+      const ev = (err as { readbackStopEvidence?: StopEvidence } | null)?.readbackStopEvidence;
+      if (ev) readbackStopEvidence = ev;
+      throw err;
     }
   };
 
@@ -362,26 +373,16 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
               'pre_resume_read_failed',
             );
           }
-          const preReadTid = extractThreadIdFromPayload(preRead);
-          if (!preReadTid || preReadTid !== resumeThreadId) {
-            return await finish(
-              { status: 'unknown', reason: 'thread_mismatch', message: `续聊前 thread/read 线程不匹配（expected=${resumeThreadId}, actual=${preReadTid ?? 'none'}）。`, bindingPatch: currentBinding(false) },
-              'thread_mismatch',
-            );
-          }
-          if (externalActivityBeforeSend || isCodexThreadBusy(preRead)) {
-            return await finish(
-              { status: 'blocked', reason: 'busy', message: '续聊前首次 thread/read 检测到目标线程繁忙，拒绝干扰外部写者。', preStartBlocked: true, bindingPatch: currentBinding(false) },
-              'busy',
-            );
-          }
-          const check = checkThreadContinuity(preRead, { expectedLastTurnId, expectEmptyThreadHistory });
-          if (!check.ok) {
-            return await finish(
-              { status: 'blocked', reason: 'external_thread_activity', message: check.detail, preStartBlocked: true, bindingPatch: currentBinding(false) },
-              'external_thread_activity',
-            );
-          }
+          const preCheck = validateCodexThreadReadState({
+            rawRead: preRead,
+            expectedThreadId: resumeThreadId,
+            externalActivityBeforeSend,
+            expectedLastTurnId,
+            expectEmptyThreadHistory,
+            bindingPatch: currentBinding(false),
+            stageLabel: '续聊前首次',
+          });
+          if (!preCheck.ok) return await finish(preCheck.outcome, preCheck.stopCause);
         }
 
         let resumeRes: unknown;
@@ -417,9 +418,12 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         if (!effectiveEphemeral) {
           try {
             const projects = await listAllDesktopProjects(mainConn.transport, rpcTimeoutMs);
+            const projectMatchCwd =
+              nonEmptyString(context.worktree?.sourceCheckoutRoot) ?? options.cwd;
             const matched = matchDesktopProject(projects, {
-              cwd: options.cwd,
+              cwd: projectMatchCwd,
               explicitProject: context.projectName,
+              fallbackProjectName: context.fallbackProjectName,
               platform: options.platform,
             });
             if (matched) desktopProjectId = matched.id;
@@ -517,26 +521,16 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       }
 
       if (!readUnsupported) {
-        const readThreadId = extractThreadIdFromPayload(finalRead);
-        if (!readThreadId || readThreadId !== threadId) {
-          return await finish(
-            { status: 'unknown', reason: 'thread_mismatch', message: `最终 thread/read 线程不匹配（expected=${threadId}, actual=${readThreadId ?? 'none'}）。`, bindingPatch: currentBinding(false) },
-            'thread_mismatch',
-          );
-        }
-        if (externalActivityBeforeSend || isCodexThreadBusy(finalRead)) {
-          return await finish(
-            { status: 'blocked', reason: 'busy', message: '目标 Codex 线程当前繁忙或存在外部活动。', preStartBlocked: true, bindingPatch: currentBinding(false) },
-            'busy',
-          );
-        }
-        const cont = checkThreadContinuity(finalRead, { expectedLastTurnId, expectEmptyThreadHistory });
-        if (!cont.ok) {
-          return await finish(
-            { status: 'blocked', reason: 'external_thread_activity', message: cont.detail, preStartBlocked: true, bindingPatch: currentBinding(false) },
-            'external_thread_activity',
-          );
-        }
+        const finalCheck = validateCodexThreadReadState({
+          rawRead: finalRead,
+          expectedThreadId: threadId,
+          externalActivityBeforeSend,
+          expectedLastTurnId,
+          expectEmptyThreadHistory,
+          bindingPatch: currentBinding(false),
+          stageLabel: '最终',
+        });
+        if (!finalCheck.ok) return await finish(finalCheck.outcome, finalCheck.stopCause);
         mergeCodexObservedFromPayload(observed, finalRead);
       } else if (externalActivityBeforeSend) {
         return await finish(
@@ -571,7 +565,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
           { timeoutMs: rpcTimeoutMs },
         );
       } catch (err) {
-        const sawTurnStarted = bufferedNotifications.some((n) => n.method === 'turn/started');
+        const sawTurnStarted = bufferedPreTurnEvents.some(
+          (ev) => ev.kind === 'notification' && ev.msg.method === 'turn/started',
+        );
         if (isCodexActiveWriterError(err) && !sawTurnStarted) {
           return await finish(
             { status: 'blocked', reason: 'busy', message: `turn/start 遇活跃写者拒绝：${err instanceof Error ? err.message : String(err)}`, preStartBlocked: true, bindingPatch: currentBinding(false) },
@@ -594,8 +590,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
 
       turnId = confirmedTurnId;
       bufferingBeforeTurnId = false;
-      for (const buffered of bufferedNotifications.splice(0, bufferedNotifications.length)) {
-        processNotification(buffered);
+      for (const buffered of bufferedPreTurnEvents.splice(0, bufferedPreTurnEvents.length)) {
+        if (buffered.kind === 'notification') processNotification(buffered.msg);
+        else recordInteractionDenial(buffered.scope);
       }
 
       // ⑤ onStarted(currentBinding(true))
@@ -619,7 +616,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       let lastActivityAt = now();
       let seenVersion = activityVersion;
 
-      while (turnTerminalStatus === null) {
+      while (turnTerminalStatus === null && !interactionLoopBroken) {
         const currentNow = now();
         if (currentNow >= hardDeadlineAt) break;
 
@@ -655,18 +652,20 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
           }
           const probeTimeoutMs = Math.min(rpcTimeoutMs, Math.max(1, hardDeadlineAt - now()));
           let stillActive = false;
-          try {
-            const probeRes = await mainConn.transport.request('thread/read', { threadId, includeTurns: true }, { timeoutMs: probeTimeoutMs });
-            if (adoptReadbackFinal(probeRes, turnId)) break;
-            const probeTid = extractThreadIdFromPayload(probeRes);
+          const raceResult = await raceCodexProbeWithWake(
+            mainConn.transport.request('thread/read', { threadId, includeTurns: true }, { timeoutMs: probeTimeoutMs }),
+            wakeWaiters,
+            () => turnTerminalStatus !== null || disconnected || interactionLoopBroken || activityVersion !== seenVersion,
+          );
+          if (raceResult.kind === 'probe' && raceResult.ok) {
+            if (adoptReadbackFinal(raceResult.res, turnId)) break;
+            const probeTid = extractThreadIdFromPayload(raceResult.res);
             stillActive =
               (!probeTid || probeTid === threadId) &&
-              extractTurnOutcomeFromThread(probeRes, turnId).isActive;
-          } catch {
-            stillActive = false;
+              extractTurnOutcomeFromThread(raceResult.res, turnId).isActive;
           }
-          // 探活期间若已收到真实终帧、发生断线或收到同轮新活动，优先按真实状态推进，绝不误报 turn_timeout
-          if (turnTerminalStatus !== null) break;
+          // 探活期间若已收到真实终帧、触发交互拒收熔断、发生断线或收到同轮新活动，优先按真实状态推进，绝不误报 turn_timeout
+          if (turnTerminalStatus !== null || interactionLoopBroken) break;
           if (disconnected) continue;
           if (activityVersion !== seenVersion) {
             seenVersion = activityVersion;
@@ -690,6 +689,16 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       }
 
       if (turnTerminalStatus === null) {
+        if (interactionLoopBroken) {
+          return await finish(
+            buildCodexInteractionLimitOutcome({
+              consecutiveDenials: consecutiveInteractionDenials,
+              maxDenials: maxInteractionDenials,
+              bindingPatch: currentBinding(true),
+            }),
+            'interaction_unavailable',
+          );
+        }
         return await finish(
           { status: 'unknown', reason: 'turn_timeout', message: '达到 Codex 硬时间上限且未观测到终态。', bindingPatch: currentBinding(true) },
           'turn_timeout',

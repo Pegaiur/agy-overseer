@@ -10,6 +10,7 @@ import {
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
   type CaseTemplate,
+  type DriverCapabilitiesRequirement,
   type DriverRegistryPort,
   type RawCaseMemberInput,
   type RawCasePlanInput,
@@ -37,7 +38,7 @@ import {
 } from './session-wiring.ts';
 import {
   WorkersConfigLoader,
-  computeAvailableWorkerAlternatives,
+  assertDirectAdapterCapabilitiesAndThrow,
   isWorkerSlotSelector,
   resolveWorkerAndBuildSnapshot,
 } from './workers.ts';
@@ -268,13 +269,16 @@ export async function handleMultiTemplateCaseStart(params: {
   const explicitAdapterByMember: Record<string, string | null> = {};
   for (let i = 0; i < rawMembers.length; i += 1) {
     const m = rawMembers[i]!;
-    const memberId = m.id ?? `m${i + 1}`;
-    explicitAdapterByMember[memberId] = m.adapter ?? null;
+    // 诊断用 ID 仅用于报错文案与槽位映射；保留原始 m.id 交由 compileCasePlan 校验，确保首次与同号重放语义严格一致
+    const diagMemberId = typeof m.id === 'string' && m.id.trim().length > 0 ? m.id.trim() : `m${i + 1}`;
+    const mapMemberKey = m.id === undefined || m.id === null ? `m${i + 1}` : m.id;
+    explicitAdapterByMember[mapMemberKey] = m.adapter ?? null;
     const slotSelector = m.workerId ?? m.profile;
     if (slotSelector && isWorkerSlotSelector(slotSelector)) {
       const resolved = await resolveWorkerAndBuildSnapshot({
         loaded: loadedWorkers,
         workerId: slotSelector,
+        memberId: diagMemberId,
         drivers,
         probeCache,
         overrides: {
@@ -291,18 +295,16 @@ export async function handleMultiTemplateCaseStart(params: {
         },
       });
       const effectiveInlinePeer = resolved.slot.inlinePeer && m.inlinePeer !== false;
-      executionSnapshotsByMember[memberId] = {
+      executionSnapshotsByMember[mapMemberKey] = {
         ...(resolved.executionSnapshot as unknown as Record<string, unknown>),
         inlinePeer: effectiveInlinePeer,
       };
       intentMembers.push({
         ...m,
-        id: memberId,
         adapter: resolved.slot.adapter,
       });
       resolvedMembers.push({
         ...m,
-        id: memberId,
         adapter: resolved.slot.adapter,
         ...(m.model === undefined && resolved.slot.model ? { model: resolved.slot.model } : {}),
         ...(m.thoughtLevel === undefined && resolved.slot.effort
@@ -365,92 +367,21 @@ export async function handleMultiTemplateCaseStart(params: {
     (compiled.workspaceMode === 'reuse' && reuseWs?.kind === 'worktree');
   for (const m of compiled.members) {
     if (executionSnapshotsByMember[m.id]) continue;
-    if (!drivers.hasAdapter(m.adapter)) {
-      const alternatives = await computeAvailableWorkerAlternatives(
-        loadedWorkers.config,
-        m.workerId,
-        drivers,
-      );
-      throw new ContractError(ERROR_CODES.DRIVER_UNAVAILABLE, `成员 ${m.id} 驱动 ${m.adapter} 不可用。`, {
-        reason: 'driver_unavailable',
-        details: { adapter: m.adapter, memberId: m.id, ...(alternatives.length > 0 ? { alternatives } : {}) },
-      });
-    }
-    let probeResult = probeCache.get(m.adapter);
-    if (!probeCache.has(m.adapter) && drivers.probe) {
-      probeResult = await drivers.probe(m.adapter);
-      probeCache.set(m.adapter, probeResult);
-    }
     const needsResumeCap = Boolean(m.resumeSessionId || m.sessionId);
-    if (drivers.resolveEffectiveCapabilities) {
-      const required = {
-        ...(hasImages ? { supportsImages: true } : {}),
-        ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
-        ...(needsResumeCap ? { resumeSession: true } : {}),
-      };
-      const eff = drivers.resolveEffectiveCapabilities(m.adapter, {
-        ...(probeResult ? { probeResult } : {}),
-        ...(Object.keys(required).length > 0 ? { required } : {}),
-      });
-      if (!eff.ok) {
-        const alternatives = await computeAvailableWorkerAlternatives(
-          loadedWorkers.config,
-          m.workerId,
-          drivers,
-        );
-        if (eff.reason === 'driver_unavailable') {
-          throw new ContractError(
-            ERROR_CODES.DRIVER_UNAVAILABLE,
-            `成员 ${m.id} 驱动 ${m.adapter} 实时探测不可用：${probeResult?.reason ?? eff.unsatisfied.join(', ')}`,
-            {
-              reason: probeResult?.reason ?? 'driver_unavailable',
-              details: {
-                adapter: m.adapter,
-                memberId: m.id,
-                unsatisfied: eff.unsatisfied,
-                warnings: eff.warnings,
-                ...(eff.candidates ? { candidates: eff.candidates } : {}),
-                ...(alternatives.length > 0 ? { alternatives } : {}),
-              },
-            },
-          );
-        }
-        throw new ContractError(
-          ERROR_CODES.UNSUPPORTED,
-          `成员 ${m.id} 驱动 ${m.adapter} 不满足能力要求：${eff.unsatisfied.join(', ')}`,
-          {
-            reason: eff.reason ?? 'capability_unsupported',
-            details: {
-              adapter: m.adapter,
-              memberId: m.id,
-              unsatisfied: eff.unsatisfied,
-              warnings: eff.warnings,
-              ...(eff.candidates ? { candidates: eff.candidates } : {}),
-              ...(alternatives.length > 0 ? { alternatives } : {}),
-            },
-          },
-        );
-      }
-    } else if (probeResult && !probeResult.available) {
-      const alternatives = await computeAvailableWorkerAlternatives(
-        loadedWorkers.config,
-        m.workerId,
-        drivers,
-      );
-      throw new ContractError(
-        ERROR_CODES.DRIVER_UNAVAILABLE,
-        `成员 ${m.id} 驱动 ${m.adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
-        {
-          reason: probeResult.reason ?? 'driver_unavailable',
-          details: {
-            adapter: m.adapter,
-            memberId: m.id,
-            warnings: probeResult.warnings,
-            ...(alternatives.length > 0 ? { alternatives } : {}),
-          },
-        },
-      );
-    }
+    const requiredCapabilities: DriverCapabilitiesRequirement = {
+      ...(hasImages ? { supportsImages: true } : {}),
+      ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
+      ...(needsResumeCap ? { resumeSession: true } : {}),
+    };
+    await assertDirectAdapterCapabilitiesAndThrow({
+      config: loadedWorkers.config,
+      drivers,
+      adapter: m.adapter,
+      excludeWorkerId: m.workerId,
+      memberId: m.id,
+      requiredCapabilities,
+      probeCache,
+    });
   }
 
   // 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey（独立盲审强制 run 域）
@@ -745,6 +676,7 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly message?: string;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
+  readonly reason?: string;
 } {
   const requestId = asOptStr(input['requestId']) ?? `req-${crypto.randomUUID()}`;
   const caseId = asOptStr(input['caseId']);
@@ -763,5 +695,6 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
     message: typeof input['message'] === 'string' ? input['message'] : undefined,
     extraRuns: asOptNum(input['extraRuns']),
     targetMembers: asOptStrArr(input['targetMembers']),
+    reason: asOptStr(input['reason']),
   };
 }

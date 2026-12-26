@@ -169,6 +169,7 @@ export interface RunStatusSnapshotPort {
   readonly status: RunStatus;
   readonly reason: string | null;
   readonly sendState: SendState;
+  readonly turnId?: string | null;
   readonly activityText: string | null;
   readonly isUnresolvedUnknown: boolean;
   readonly stopEvidence: StopEvidence | null;
@@ -321,6 +322,12 @@ export interface StorePort {
     readonly binding?: Readonly<Record<string, unknown>>;
     readonly turnId?: string;
   }): void;
+  recordRunActivity(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string | null;
+    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+  }): void;
   markStopping(input: {
     readonly runId: string;
     readonly instanceId: string;
@@ -385,6 +392,10 @@ export interface StorePort {
   close(): void;
 }
 
+export interface DriverActivityMetaPort {
+  readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+}
+
 export interface DriverStartHooksPort {
   onBound?(binding: Readonly<Record<string, unknown>>): Promise<void> | void;
   onBeforeSend?(patch?: {
@@ -399,7 +410,12 @@ export interface DriverStartHooksPort {
     readonly binding?: Readonly<Record<string, unknown>>;
   }): Promise<void> | void;
   assertCurrent?(): Promise<void> | void;
-  onActivity?(text: string, message?: string, kind?: string): void;
+  onActivity?(
+    text: string,
+    message?: string,
+    kind?: string,
+    meta?: DriverActivityMetaPort,
+  ): void;
 }
 
 export interface DriverStartContextPort extends TurnContext {
@@ -440,6 +456,7 @@ export interface DriverStartContextPort extends TurnContext {
   readonly expectEmptyThreadHistory?: boolean;
   readonly ephemeral?: boolean;
   readonly projectName?: string;
+  readonly fallbackProjectName?: string;
   readonly threadTitle?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
   readonly workerId?: string;

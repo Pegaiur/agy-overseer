@@ -1,4 +1,4 @@
-// tests/unit/ui/board-rework2-regressions.test.ts — Wave 5B 第二轮盲审返工精准回归测试（零 Node I/O）
+// tests/unit/ui/board-rework2-regressions.test.ts — Wave 5B 第二轮盲审返工精准纯逻辑与控制器回归测试（零 Node I/O）
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -9,9 +9,16 @@ import type {
   BoardRunDetailProjection,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import { mountBoard, type McpAppLike, type McpToolResultLike } from '@ovsr/ui';
-import { renderCaseDetailPanel } from '../../../packages/ui/src/case-card.ts';
-import { MemDocument, MemElement, MemWindow, findAll } from '../../support/mem-dom.ts';
+import {
+  attachBoardLifecycle,
+  createBoardController,
+  createInitialBoardState,
+  type McpAppLike,
+  type McpToolResultLike,
+} from '@ovsr/ui';
+import { extractLatestVisibleAskHumanQuestion } from '../../../packages/ui/src/blind-visibility.ts';
+import { resolveCaseOccupancySummary } from '../../../packages/ui/src/formatters.ts';
+import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
@@ -92,12 +99,32 @@ function makeCase(
   };
 }
 
-test('R2-1：列表触发 512 KiB TOO_LARGE 后自动折半降 limit 恢复展示并保留分页入口', async () => {
+async function createAttachedHarness(app: McpAppLike, width = 1024) {
   const doc = new MemDocument();
-  const win = new MemWindow(1024);
+  const win = new MemWindow(width);
   const root = doc.createElement('main');
   root.setAttribute('id', 'overseer-root');
+  const state = createInitialBoardState();
+  let disposed = false;
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: () => {},
+    isDisposed: () => disposed,
+  });
+  const cleanup = await attachBoardLifecycle({
+    env: { doc, win, root, app },
+    state,
+    controller,
+    isDisposed: () => disposed,
+    markDisposed: () => {
+      disposed = true;
+    },
+  });
+  return { doc, win, root, state, controller, cleanup };
+}
 
+test('R2-1：列表触发 512 KiB TOO_LARGE 后自动折半降 limit 恢复展示并保留分页入口', async () => {
   const seenLimits: Array<number | undefined> = [];
   const app: McpAppLike = {
     async connect() {
@@ -134,35 +161,28 @@ test('R2-1：列表触发 512 KiB TOO_LARGE 后自动折半降 limit 恢复展�
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, cleanup } = await createAttachedHarness(app, 1024);
   try {
     assert.deepEqual(seenLimits, [undefined, 15], '首屏遇 TOO_LARGE 必须折半降为 limit=15 重试恢复');
-    assert.equal(
-      findAll(root, (el) => el.tagName === 'article' && el.getAttribute('data-run-id') === 'run-page-1').length,
-      1,
+    assert.deepEqual(
+      controller.getSnapshot().runs.map((r) => r.runId),
+      ['run-page-1'],
     );
-    const loadMoreBtn = findAll(root, (el) => el.getAttribute('data-action') === 'load-more-runs')[0];
-    assert.ok(loadMoreBtn, '降档恢复后必须保留加载更多分页按钮');
+    assert.equal(controller.getSnapshot().nextCursor, 'cur-15', '降档恢复后必须保留加载更多游标');
 
     // 后续翻页直接复用已收敛的安全 limit=15，不再重复撞墙 TOO_LARGE
-    loadMoreBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await controller.loadMoreRuns();
     assert.deepEqual(seenLimits, [undefined, 15, 15]);
-    assert.equal(
-      findAll(root, (el) => el.tagName === 'article' && el.getAttribute('data-run-id') === 'run-page-2').length,
-      1,
+    assert.deepEqual(
+      controller.getSnapshot().runs.map((r) => r.runId),
+      ['run-page-1', 'run-page-2'],
     );
   } finally {
     cleanup();
   }
 });
 
-test('R2-2：迟到的旧 starting Run 详情绝不覆盖已完成 Run 详情，也不重新显示停止按钮', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1024);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
+test('R2-2：迟到的旧 starting Run 详情绝不覆盖已完成 Run 详情，也不重新开放停止权限', async () => {
   let settled = false;
   let detailCalls = 0;
   const slowStartingHolder: { resolve: ((v: McpToolResultLike) => void) | null } = { resolve: null };
@@ -198,12 +218,10 @@ test('R2-2：迟到的旧 starting Run 详情绝不覆盖已完成 Run 详情，
       if (name === 'overseer_board_detail') {
         detailCalls += 1;
         if (detailCalls === 1) {
-          // 第 1 次详情请求挂起，模拟慢响应 starting
           return await new Promise<McpToolResultLike>((r) => {
             slowStartingHolder.resolve = r;
           });
         }
-        // 第 2 次详情请求立刻返回 completed
         const completedDetail: BoardRunDetailProjection = {
           ...makeRun({
             runId: 'run-race-1',
@@ -221,10 +239,10 @@ test('R2-2：迟到的旧 starting Run 详情绝不覆盖已完成 Run 详情，
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { win, controller, cleanup } = await createAttachedHarness(app, 1024);
   try {
     // 1. 选中 run-race-1（发起第 1 次慢请求）
-    findAll(root, (el) => el.getAttribute('data-action') === 'select-run')[0]!.click();
+    const slowSelect = controller.selectRun('run-race-1');
     await Promise.resolve();
     assert.ok(slowStartingHolder.resolve);
 
@@ -250,27 +268,17 @@ test('R2-2：迟到的旧 starting Run 详情绝不覆盖已完成 Run 详情，
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await slowSelect;
 
-    const detailPanel = findAll(root, (el) => el.getAttribute('data-detail-run-id') === 'run-race-1')[0]!;
-    assert.ok(detailPanel.collectText().includes('已完成'));
-    assert.equal(detailPanel.collectText().includes('启动中'), false, '迟到 starting 详情绝不可倒退覆盖已完成状态');
-    assert.equal(
-      findAll(detailPanel, (el) => el.getAttribute('data-action') === 'detail-stop-run').length,
-      0,
-      '已完成 Run 详情绝不可重新出现停止按钮',
-    );
+    const detail = controller.getSnapshot().runDetails['run-race-1']!;
+    assert.equal(detail.status, 'completed', '迟到 starting 详情绝不可倒退覆盖已完成状态');
+    assert.equal(detail.canStop, false, '已完成 Run 详情绝不可重新开放停止权限');
   } finally {
     cleanup();
   }
 });
 
 test('R2-3：首屏确认无续页后迟到第二页被丢弃；切换筛选期间手动刷新双失败仍回滚已确认筛选', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1024);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
   let hasMoreRuns = true;
   let failConversationAndRefresh = false;
   const slowPage2Holder: { resolve: ((v: McpToolResultLike) => void) | null } = { resolve: null };
@@ -315,10 +323,10 @@ test('R2-3：首屏确认无续页后迟到第二页被丢弃；切换筛选期�
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { win, controller, cleanup } = await createAttachedHarness(app, 1024);
   try {
     // 路径 A：挂起第 2 页加载 -> 轮询确认无续页（nextCursor: null）-> 迟到第 2 页返回必须被丢弃
-    findAll(root, (el) => el.getAttribute('data-action') === 'load-more-runs')[0]!.click();
+    const slowMore = controller.loadMoreRuns();
     await Promise.resolve();
     assert.ok(slowPage2Holder.resolve);
 
@@ -337,36 +345,37 @@ test('R2-3：首屏确认无续页后迟到第二页被丢弃；切换筛选期�
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await slowMore;
     assert.equal(
-      findAll(root, (el) => el.tagName === 'article' && el.getAttribute('data-run-id') === 'run-stale-page2').length,
-      0,
+      controller.getSnapshot().runs.some((r) => r.runId === 'run-stale-page2'),
+      false,
       '首屏确认 nextCursor=null 后，迟到第 2 页绝不得重新追加',
     );
 
     // 路径 B：切换 conversation 期间点击手动刷新，两者均失败 -> scope 必须回滚为已确认的 all！
     failConversationAndRefresh = true;
-    findAll(root, (el) => el.getAttribute('data-filter-scope') === 'conversation')[0]!.click();
+    const convPromise = controller.updateFilters({ scope: 'conversation' });
     await Promise.resolve();
     assert.ok(slowConvHolder.resolve);
 
-    findAll(root, (el) => el.getAttribute('data-action') === 'refresh')[0]!.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await controller.refreshList();
     slowConvHolder.resolve!({
       isError: true,
       structuredContent: { ok: false, error: { code: 'INTERNAL_ERROR', message: 'conv fail' } },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await convPromise;
 
-    const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
-    assert.equal(boardEl.getAttribute('data-scope'), 'all', '筛选与手动刷新双失败后必须回滚到已确认筛选 all');
+    assert.equal(
+      controller.getSnapshot().filters.scope,
+      'all',
+      '筛选与手动刷新双失败后必须回滚到已确认筛选 all',
+    );
   } finally {
     cleanup();
   }
 });
 
 test('R2-4：跨 Case 共享工作区上其他 Case 的正常写锁绝不在当前只读 Case 误报为遗留写锁', () => {
-  const doc = new MemDocument();
   const caseBDetail: BoardCaseDetailProjection = {
     ...makeCase({ caseId: 'case-B-readonly', state: 'waiting', unresolvedRunIds: [] }),
     id: 'case-B-readonly',
@@ -404,26 +413,21 @@ test('R2-4：跨 Case 共享工作区上其他 Case 的正常写锁绝不在当�
     ],
   };
 
-  const panel = renderCaseDetailPanel(doc, caseBDetail, Date.now(), {
-    onSelectCase: () => {},
-    onSelectRun: () => {},
-    onStopCase: () => {},
-    onOpenSceneCase: () => {},
-  }) as MemElement;
-
+  const occupancy = resolveCaseOccupancySummary({
+    caseId: caseBDetail.caseId,
+    unresolvedRunIds: caseBDetail.unresolvedRunIds,
+    caseRuns: caseBDetail.runs,
+    caseWorkspaces: caseBDetail.workspaces,
+  });
   assert.equal(
-    findAll(panel, (el) => el.getAttribute('data-occupancy-section') === 'true').length,
+    occupancy.legacyWriterWorkspaces.length,
     0,
     '属于其他 Case 的共享工作区写锁绝不得在只读 Case B 误报为遗留占位',
   );
+  assert.equal(occupancy.hasOccupancy, false, '跨 Case 正常写锁绝不可在只读 Case B 触发占位红框');
 });
 
-test('R2-5：超过 100/500 帖时自动沿 afterPostId 续拉末尾帖子，等待面板展示最新可见 ask_human.question', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1024);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
+test('R2-5：超过 100/500 帖时自动沿 afterPostId 续拉末尾帖子，等待面板提取最新可见 ask_human.question', async () => {
   const allPosts: BoardPostProjection[] = [];
   for (let i = 1; i <= 505; i += 1) {
     const payload: Record<string, unknown> =
@@ -502,19 +506,20 @@ test('R2-5：超过 100/500 帖时自动沿 afterPostId 续拉末尾帖子，等
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, cleanup } = await createAttachedHarness(app, 1024);
   try {
-    findAll(root, (el) => el.getAttribute('data-action') === 'select-case')[0]!.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await controller.selectCase('case-many-posts');
 
     assert.deepEqual(detailCalls, [
       { afterPostId: 0, limit: 500 },
       { afterPostId: 500, limit: 500 },
     ]);
-    const qBox = findAll(root, (el) => el.getAttribute('data-ask-human-question') === 'true')[0]!;
-    assert.ok(qBox, '等待面板必须渲染最新提问框');
-    assert.ok(qBox.collectText().includes('LATEST_QUESTION_AT_POST_505'));
-    assert.equal(qBox.collectText().includes('OLD_QUESTION_AT_POST_1'), false);
+    const loadedDetail = controller.getSnapshot().caseDetails['case-many-posts']!;
+    assert.equal(loadedDetail.posts.length, 505);
+    assert.equal(
+      extractLatestVisibleAskHumanQuestion(loadedDetail.posts, loadedDetail, loadedDetail.runs),
+      'LATEST_QUESTION_AT_POST_505',
+    );
   } finally {
     cleanup();
   }

@@ -1,4 +1,4 @@
-// tests/unit/ui/board-rework-regressions.test.ts — Wave 5B 盲审返工全量回归测试（零 Node I/O）
+// tests/unit/ui/board-rework-regressions.test.ts — Wave 5B 盲审返工全量纯逻辑与控制器回归测试（零 Node I/O）
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -8,13 +8,25 @@ import type {
   BoardRunDetailProjection,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import { mountBoard, type HostContextLike, type McpAppLike, type McpToolResultLike } from '@ovsr/ui';
-import { renderRunDetailPanel } from '../../../packages/ui/src/run-card.ts';
 import {
+  attachBoardLifecycle,
+  createBoardController,
+  createInitialBoardState,
+  type HostContextLike,
+  type McpAppLike,
+  type McpToolResultLike,
+} from '@ovsr/ui';
+import {
+  computeBlindHiddenSets,
   extractLatestVisibleAskHumanQuestion,
-  renderCaseDetailPanel,
-} from '../../../packages/ui/src/case-card.ts';
-import { MemDocument, MemElement, MemWindow, findAll } from '../../support/mem-dom.ts';
+  isPostBlindHidden,
+  isRunBlindHidden,
+} from '../../../packages/ui/src/blind-visibility.ts';
+import {
+  resolveCaseOccupancySummary,
+  resolveRunExecutionSpecs,
+} from '../../../packages/ui/src/formatters.ts';
+import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
@@ -95,59 +107,72 @@ function makeCase(
   };
 }
 
-test('回归 1：Run 详情 requested/observed 模型严格分离不伪造 + 规范 6 键 stopEvidence 全量渲染', () => {
+async function createAttachedHarness(app: McpAppLike, width = 1024) {
   const doc = new MemDocument();
-  const callbacks = {
-    onSelectRun: () => {},
-    onStopRun: () => {},
-    onOpenScene: () => {},
-    onLoadArtifact: () => {},
-  };
+  const win = new MemWindow(width);
+  const root = doc.createElement('main');
+  root.setAttribute('id', 'overseer-root');
+  const state = createInitialBoardState();
+  let disposed = false;
+  let commitCount = 0;
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: () => {
+      commitCount += 1;
+    },
+    isDisposed: () => disposed,
+  });
+  const cleanup = await attachBoardLifecycle({
+    env: { doc, win, root, app },
+    state,
+    controller,
+    isDisposed: () => disposed,
+    markDisposed: () => {
+      disposed = true;
+    },
+  });
+  return { doc, win, root, state, controller, cleanup, getCommitCount: () => commitCount };
+}
 
+test('回归 1：Run requested/observed 模型与 thought_level 严格分离不伪造', () => {
   // 1a. workerId 槽位派发：input.model 缺省、execution.model 为请求快照、无 observed -> 严禁伪造 observed
   const reqOnlyRun: BoardRunDetailProjection = {
     ...makeRun({
       runId: 'run-req-only',
-      input: { workerId: 'agy-expert' },
+      input: { workerId: 'agy-expert', thought_level: 'high' },
       execution: { model: 'gemini-3-pro' },
       binding: {},
-      result: {
-        endTurnReceived: false,
-        stopEvidence: {
-          protocolStop: 'sent',
-          forced: true,
-          killExit: 0,
-          exitSeen: true,
-          closeSeen: false,
-          residualRisk: 'close_not_seen',
-        },
-      },
     }),
     projectRoot: 'W:/repo',
     caseState: 'waiting',
     workspace: null,
   };
+  const spec1 = resolveRunExecutionSpecs(reqOnlyRun);
+  assert.equal(spec1.requestedModel, 'gemini-3-pro');
+  assert.equal(spec1.observedModel, '—', '缺 observed 时绝不得以 requested 冒充 observed');
+  assert.equal(spec1.requestedEffort, 'high');
+  assert.equal(spec1.observedEffort, null);
 
-  const p1 = renderRunDetailPanel(doc, reqOnlyRun, undefined, new Map(), Date.now(), callbacks) as MemElement;
-  const text1 = p1.collectText();
-  assert.ok(text1.includes('requested: gemini-3-pro / observed: —'), `不应伪造 observed，实得：${text1}`);
-  for (const key of ['protocolStop', 'forced', 'killExit', 'exitSeen', 'closeSeen', 'residualRisk', 'endTurnReceived']) {
-    assert.ok(text1.includes(key), `stopEvidence 必须展示规范键 ${key}`);
-  }
-  assert.ok(text1.includes('close_not_seen'));
-
-  // 1b. 具备真实 execution.observed / binding.config.observed 时精确展示 observed
+  // 1b. 具备真实 execution.observed / binding.config.observed 时精确展示 observed 与 thought_level
   const obsRun = makeRun({
     runId: 'run-obs-1',
-    execution: { model: 'req-slot-model', observed: { model: 'actual-served-model' } },
-    binding: { config: { requested: { model: 'req-acp' }, observed: { model: 'obs-acp' } } },
+    execution: { model: 'req-slot-model', observed: { model: 'actual-served-model', thought_level: 'medium' } },
+    binding: {
+      config: {
+        requested: { model: 'req-acp', thought_level: 'high' },
+        observed: { model: 'obs-acp', thought_level: 'low' },
+      },
+    },
   });
-  const p2 = renderRunDetailPanel(doc, obsRun, undefined, new Map(), Date.now(), callbacks) as MemElement;
-  assert.ok(p2.collectText().includes('requested: req-acp / observed: actual-served-model'));
+  const spec2 = resolveRunExecutionSpecs(obsRun);
+  assert.equal(spec2.requestedModel, 'req-acp');
+  assert.equal(spec2.observedModel, 'actual-served-model');
+  assert.equal(spec2.requestedEffort, 'high');
+  assert.equal(spec2.observedEffort, 'medium');
 });
 
 test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery、R2 不误伤已公开 R1、且提取真实 parsedAction.action.question', () => {
-  const doc = new MemDocument();
   const detail: BoardCaseDetailProjection = {
     ...makeCase({
       caseId: 'case-r2-blind',
@@ -165,7 +190,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
     currentV: 1,
     currentQ: 20,
     runs: [
-      // R1 历史评审 Run（triggerPostId=10 已广播公开）-> 绝不可被 R2 盲审误伤！
       {
         runId: 'run-r1-public',
         memberId: 'rev1',
@@ -174,7 +198,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         triggerPostId: 10,
         status: 'completed',
       },
-      // R2 当前盲审 Run（triggerPostId=20 未广播）-> 即使缺 hidden 标记也必须屏蔽！
       {
         runId: 'run-r2-blind',
         memberId: 'rev1',
@@ -199,7 +222,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         receipt: null,
         createdAt: '2026-01-02T00:00:00.000Z',
       },
-      // R1 真实后端 buildReplyPayload 落账的 parsedAction.action 提问帖（随后经 gather 广播公开）
       {
         id: 11,
         caseId: 'case-r2-blind',
@@ -235,7 +257,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         receipt: null,
         createdAt: '2026-01-02T00:02:00.000Z',
       },
-      // R2 未公开盲审征询（id=20，无对应 gather）
       {
         id: 20,
         caseId: 'case-r2-blind',
@@ -250,7 +271,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         receipt: null,
         createdAt: '2026-01-02T00:03:00.000Z',
       },
-      // R2 盲审派生 question(kind:'ask_human') 缺 hidden 标记 -> 必须屏蔽！
       {
         id: 21,
         caseId: 'case-r2-blind',
@@ -265,7 +285,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         receipt: null,
         createdAt: '2026-01-02T00:04:00.000Z',
       },
-      // R2 盲审无 refPostId 的 delivery 帖（仅靠 sourceRunId=run-r2-blind 关联）-> 必须屏蔽！
       {
         id: 22,
         caseId: 'case-r2-blind',
@@ -289,34 +308,37 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
     'REAL_PARSED_ACTION_QUESTION_R1',
   );
 
-  const panel = renderCaseDetailPanel(doc, detail, Date.now(), {
-    onSelectCase: () => {},
-    onSelectRun: () => {},
-    onStopCase: () => {},
-    onOpenSceneCase: () => {},
-  }) as MemElement;
+  const blindSets = computeBlindHiddenSets(detail.posts, detail.runs, detail);
+  assert.equal(blindSets.unpublishedSolicitIds.has(10), false, 'R1 已 gather 公开，绝不可误伤');
+  assert.equal(blindSets.unpublishedSolicitIds.has(20), true);
 
-  const txt = panel.collectText();
-  assert.ok(txt.includes('REAL_PARSED_ACTION_QUESTION_R1'));
-  assert.ok(txt.includes('R1_PUBLIC_SUMMARY'));
-  assert.equal(txt.includes('SECRET_R2_ASK_HUMAN_LEAK'), false);
-  assert.equal(txt.includes('SECRET_R2_DELIVERY_LEAK'), false);
+  const p11 = detail.posts.find((p) => p.id === 11)!;
+  const p21 = detail.posts.find((p) => p.id === 21)!;
+  const p22 = detail.posts.find((p) => p.id === 22)!;
+  assert.equal(
+    isPostBlindHidden(p11, detail, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
+    false,
+  );
+  assert.equal(
+    isPostBlindHidden(p21, detail, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
+    true,
+  );
+  assert.equal(
+    isPostBlindHidden(p22, detail, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
+    true,
+  );
 
-  const r1Li = findAll(panel, (el) => el.getAttribute('data-embedded-run-id') === 'run-r1-public')[0]!;
-  const r2Li = findAll(panel, (el) => el.getAttribute('data-embedded-run-id') === 'run-r2-blind')[0]!;
-  assert.equal(r1Li.getAttribute('data-blind-hidden'), 'false', 'R2 盲审严禁误伤已公开 R1 评审 Run');
-  assert.equal(r2Li.getAttribute('data-blind-hidden'), 'true');
+  assert.equal(
+    isRunBlindHidden(detail.runs[0]!, detail, blindSets.unpublishedSolicitIds),
+    false,
+    'R2 盲审严禁误伤已公开 R1 评审 Run',
+  );
+  assert.equal(isRunBlindHidden(detail.runs[1]!, detail, blindSets.unpublishedSolicitIds), true);
 });
 
-test('回归 3：onhostcontextchanged 增量切主题保留 canAuxPane，且同侧容器尺寸变更不触发无谓重排', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(800);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
+test('回归 3：onhostcontextchanged 增量切主题与同侧容器尺寸变更不触发无谓重排，仅跨 920px 断点提交状态', async () => {
   let storedHostCtx: HostContextLike = {
     theme: 'light',
-    availableDisplayModes: ['inline', 'fullscreen'],
     containerDimensions: { width: 800 },
   };
   const app: McpAppLike = {
@@ -331,44 +353,35 @@ test('回归 3：onhostcontextchanged 增量切主题保留 canAuxPane，且同�
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { doc, win, controller, cleanup, getCommitCount } = await createAttachedHarness(app, 800);
   try {
-    const auxBtn = findAll(root, (el) => el.getAttribute('data-action') === 'aux-pane')[0]!;
-    assert.equal(auxBtn.getAttribute('data-available'), 'true');
+    const commitsAfterMount = getCommitCount();
+    const snapBefore = controller.getSnapshot();
 
-    // 拦截 listPane.replaceChildren 观察是否触发了不必要的全树重绘
-    const listPane = findAll(root, (el) => el.getAttribute('class') === 'ov-list-pane')[0]!;
-    let listRepaints = 0;
-    const origReplace = listPane.replaceChildren.bind(listPane);
-    listPane.replaceChildren = (...nodes) => {
-      listRepaints += 1;
-      origReplace(...nodes);
-    };
-
-    // 宿主仅发增量 { theme: 'dark' }（不含 availableDisplayModes）
+    // 宿主仅发增量 { theme: 'dark' }
     storedHostCtx = { ...storedHostCtx, theme: 'dark' };
     app.onhostcontextchanged?.({ theme: 'dark' });
     assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark');
-    assert.equal(auxBtn.getAttribute('data-available'), 'true', '增量切主题严禁覆写 canAuxPane 为 false');
-    assert.equal(listRepaints, 0, '纯主题变更原地更新，无需全树重排');
+    assert.equal(getCommitCount(), commitsAfterMount, '纯主题变更原地更新，无需触发控制器状态提交');
+    assert.equal(Object.is(controller.getSnapshot(), snapBefore), true);
 
     // 同侧宽度缩放（800 -> 860，未跨 920px 断点）不重排
     storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 860 } };
     app.onhostcontextchanged?.({ containerDimensions: { width: 860 } });
-    assert.equal(listRepaints, 0, '同侧宽度变化不得触发重排');
+    assert.equal(getCommitCount(), commitsAfterMount, '同侧宽度变化不得触发重排');
 
-    // 跨越 920px 断点时才重排
+    // 跨越 920px 断点时才提交并切宽屏
     win.innerWidth = 980;
     storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 980 } };
     app.onhostcontextchanged?.({ containerDimensions: { width: 980 } });
-    assert.equal(listRepaints, 1, '跨越 >=920px 断点才触发布局重排');
+    assert.equal(getCommitCount(), commitsAfterMount + 1, '跨越 >=920px 断点才触发布局重排');
+    assert.equal(controller.getSnapshot().isWideLayout, true);
   } finally {
     cleanup();
   }
 });
 
-test('回归 4：.ov-case-occupancy 排除活跃运行中的正常 writerRunId，绝不误报遗留写锁', () => {
-  const doc = new MemDocument();
+test('回归 4：占位判定排除活跃运行中的正常 writerRunId，绝不误报遗留写锁', () => {
   const activeDetail: BoardCaseDetailProjection = {
     ...makeCase({ caseId: 'case-active-write', state: 'running', activeRunCount: 1 }),
     id: 'case-active-write',
@@ -406,26 +419,17 @@ test('回归 4：.ov-case-occupancy 排除活跃运行中的正常 writerRunId�
     ],
   };
 
-  const panel = renderCaseDetailPanel(doc, activeDetail, Date.now(), {
-    onSelectCase: () => {},
-    onSelectRun: () => {},
-    onStopCase: () => {},
-    onOpenSceneCase: () => {},
-  }) as MemElement;
-
-  assert.equal(
-    findAll(panel, (el) => el.getAttribute('data-occupancy-section') === 'true').length,
-    0,
-    '活跃写 Run 正常持锁绝不可误报为遗留写锁',
-  );
+  const occupancy = resolveCaseOccupancySummary({
+    caseId: activeDetail.caseId,
+    unresolvedRunIds: activeDetail.unresolvedRunIds,
+    caseRuns: activeDetail.runs,
+    caseWorkspaces: activeDetail.workspaces,
+  });
+  assert.equal(occupancy.legacyWriterWorkspaces.length, 0, '活跃写 Run 正常持锁绝不可误报为遗留写锁');
+  assert.equal(occupancy.hasOccupancy, false, '正常活跃写锁绝不可触发占位红框');
 });
 
 test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾页绝不切回旧实例', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1024);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
   let resolveConvFilter!: (v: McpToolResultLike) => void;
   let resolveStaleMoreRuns!: (v: McpToolResultLike) => void;
   let listCallIdx = 0;
@@ -442,7 +446,6 @@ test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾
       const args = (rawArgs ?? {}) as Record<string, unknown>;
       listCallIdx += 1;
 
-      // 第 1 次：初始首屏（all，instance sc-1）
       if (listCallIdx === 1) {
         return {
           structuredContent: {
@@ -458,7 +461,6 @@ test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾
           },
         };
       }
-      // 第 2 次：加载 all 尾页
       if (args['cursor'] === 'cur-all-1') {
         return {
           structuredContent: {
@@ -473,19 +475,16 @@ test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾
           },
         };
       }
-      // 第 3 次：切换到 conversation（挂起等待期间触发 3s 轮询！）
       if (listCallIdx === 3 && args['scope'] === 'conversation' && !args['cursor']) {
         return await new Promise<McpToolResultLike>((r) => {
           resolveConvFilter = r;
         });
       }
-      // 第 4 次：发起的旧实例尾页加载（在切到新实例 sc-2 后才迟到返回）
       if (args['cursor'] === 'cur-conv-1') {
         return await new Promise<McpToolResultLike>((r) => {
           resolveStaleMoreRuns = r;
         });
       }
-      // 第 5 次：手动刷新返回新实例 sc-2
       return {
         structuredContent: {
           ok: true,
@@ -501,18 +500,17 @@ test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾
     },
   };
 
-  const hasRunCard = (id: string): boolean =>
-    findAll(root, (el) => el.tagName === 'article' && el.getAttribute('data-run-id') === id).length === 1;
+  const { win, controller, cleanup } = await createAttachedHarness(app, 1024);
+  const hasRun = (id: string): boolean =>
+    controller.getSnapshot().runs.some((r) => r.runId === id);
 
-  const cleanup = await mountBoard({ app, root, doc, win });
   try {
     // 1. 先加载 all 尾页 -> [run-all-p1, run-all-p2]
-    findAll(root, (el) => el.getAttribute('data-action') === 'load-more-runs')[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(hasRunCard('run-all-p2'), true);
+    await controller.loadMoreRuns();
+    assert.equal(hasRun('run-all-p2'), true);
 
-    // 2. 切换「当前对话」，在筛选返回前触发 3s 静默轮询（轮询必须被挂起筛选阻断，不抢占 latestListSeq）
-    findAll(root, (el) => el.getAttribute('data-filter-scope') === 'conversation')[0]!.click();
+    // 2. 切换「当前对话」，在筛选返回前触发 3s 静默轮询（必须礼让）
+    const filterPromise = controller.updateFilters({ scope: 'conversation' });
     const callsBeforePoll = listCallIdx;
     win.fireIntervals(3_000);
     await Promise.resolve();
@@ -531,16 +529,15 @@ test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(hasRunCard('run-conv-p1'), true);
-    assert.equal(hasRunCard('run-all-p2'), false, '切换筛选后绝不可残留旧会话尾页');
+    await filterPromise;
+    assert.equal(hasRun('run-conv-p1'), true);
+    assert.equal(hasRun('run-all-p2'), false, '切换筛选后绝不可残留旧会话尾页');
 
-    // 4. 发起旧实例 sc-1 尾页加载，期间刷新切到新实例 sc-2，再让旧实例尾页迟到返回 -> 必须丢弃，绝不切回 sc-1！
-    findAll(root, (el) => el.getAttribute('data-action') === 'load-more-runs')[0]!.click();
+    // 4. 发起旧实例 sc-1 尾页加载，期间刷新切到新实例 sc-2，再让旧实例尾页迟到返回 -> 必须丢弃
+    const staleMorePromise = controller.loadMoreRuns();
     await Promise.resolve();
-    findAll(root, (el) => el.getAttribute('data-action') === 'refresh')[0]!.click();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(hasRunCard('run-sc2-fresh'), true);
+    await controller.refreshList();
+    assert.equal(hasRun('run-sc2-fresh'), true);
 
     resolveStaleMoreRuns({
       structuredContent: {
@@ -554,20 +551,16 @@ test('回归 5：筛选在途时轮询不抢占尾页重置 + 迟到旧实例尾
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(hasRunCard('run-sc2-fresh'), true);
-    assert.equal(hasRunCard('run-old-instance-tail'), false, '旧实例迟到分页绝不得切回或混入新实例');
+    await staleMorePromise;
+    assert.equal(hasRun('run-sc2-fresh'), true);
+    assert.equal(hasRun('run-old-instance-tail'), false, '旧实例迟到分页绝不得切回或混入新实例');
+    assert.equal(controller.getSnapshot().instanceId, 'sc-2');
   } finally {
     cleanup();
   }
 });
 
 test('回归 6：迟到旧版 waiting 详情不覆盖新版 closed 且禁发 stop；release 后列表清空占位即使详情失败也不恢复旧占位', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1024);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
   let phase: 'initial' | 'released_fail_detail' | 'closed' = 'initial';
   const slowDetailHolder: { resolve: ((v: McpToolResultLike) => void) | null } = { resolve: null };
   let stopCalls = 0;
@@ -708,27 +701,33 @@ test('回归 6：迟到旧版 waiting 详情不覆盖新版 closed 且禁发 sto
     },
   };
 
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, cleanup } = await createAttachedHarness(app, 1024);
   try {
-    // 1. 选中 c-life（rev=2，有未释放 unknown 占位）-> 展示独立占位区
-    findAll(root, (el) => el.getAttribute('data-action') === 'select-case')[0]!.click();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(findAll(root, (el) => el.getAttribute('data-occupancy-section') === 'true').length, 1);
+    // 1. 选中 c-life（rev=2，有未释放 unknown 占位）
+    await controller.selectCase('c-life');
+    assert.deepEqual(controller.getSnapshot().caseDetails['c-life']?.unresolvedRunIds, ['run-unk-old']);
 
-    // 2. release 后列表更新 rev=3 + unresolvedRunIds: []，且自动触发的详情刷新失败 -> 占位区必须立即清零！
+    // 2. release 后列表更新 rev=3 + unresolvedRunIds: []，且自动触发的详情刷新失败 -> 占位必须立即清零！
     phase = 'released_fail_detail';
-    findAll(root, (el) => el.getAttribute('data-action') === 'refresh')[0]!.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await controller.refreshList();
+    await new Promise((r) => setTimeout(r, 15));
+    const afterRelease = controller.getSnapshot().caseDetails['c-life']!;
+    assert.equal(afterRelease.revision, 3);
+    assert.deepEqual(afterRelease.unresolvedRunIds, []);
     assert.equal(
-      findAll(root, (el) => el.getAttribute('data-occupancy-section') === 'true').length,
-      0,
-      'release 后列表返回 unresolvedRunIds:[]，即使详情刷新失败也绝不得从旧缓存恢复占位区',
+      afterRelease.runs.some((r) => r.status === 'unknown' && !r.releasedAt),
+      false,
+      'release 后列表返回 unresolvedRunIds:[]，即使详情刷新失败也绝不得从旧缓存恢复 unknown 占位',
+    );
+    assert.equal(
+      afterRelease.workspaces.some((w) => w.writerRunId === 'run-unk-old'),
+      false,
     );
 
-    // 3. 发起详情请求，期间列表更新到 rev=4 closed，然后迟到的旧 rev=2 waiting 详情返回 -> 绝不倒退且详情禁停！
+    // 3. 列表更新到 rev=4 closed，然后迟到的旧 rev=2 waiting 详情返回 -> 绝不倒退且禁发 stop！
     phase = 'closed';
-    findAll(root, (el) => el.getAttribute('data-action') === 'refresh')[0]!.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await controller.refreshList();
+    await new Promise((r) => setTimeout(r, 15));
     assert.ok(slowDetailHolder.resolve, '应已发起 rev=4 对应的详情刷新');
     slowDetailHolder.resolve({
       structuredContent: {
@@ -749,16 +748,13 @@ test('回归 6：迟到旧版 waiting 详情不覆盖新版 closed 且禁发 sto
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 15));
 
-    const detailPanel = findAll(root, (el) => el.getAttribute('data-detail-case-id') === 'c-life')[0]!;
-    assert.equal(detailPanel.getAttribute('data-case-state'), 'closed', '迟到旧详情绝不得将已结案详情倒退回 waiting');
-    assert.equal(
-      findAll(detailPanel, (el) => el.getAttribute('data-action') === 'detail-stop-case').length,
-      0,
-      '已结案 Case 详情严禁展示停止按钮',
-    );
-    assert.equal(stopCalls, 0);
+    const detailAfterStale = controller.getSnapshot().caseDetails['c-life']!;
+    assert.equal(detailAfterStale.state, 'closed', '迟到旧详情绝不得将已结案详情倒退回 waiting');
+    assert.equal(detailAfterStale.revision, 4);
+    await controller.stopCase('c-life');
+    assert.equal(stopCalls, 0, '已结案 Case 严禁发出 stop 请求');
   } finally {
     cleanup();
   }

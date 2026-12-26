@@ -20,10 +20,17 @@ export class MemElement implements UiElementLike {
   readonly childNodes: Array<MemElement | MemTextNode> = [];
   readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
   readonly styleProps = new Map<string, string>();
+  parentNode: MemElement | null = null;
+  onDetach?: (el: MemElement) => void;
   readonly style = {
     colorScheme: '',
     setProperty: (k: string, v: string) => {
       this.styleProps.set(k, v);
+    },
+    removeProperty: (k: string) => {
+      const prev = this.styleProps.get(k) ?? '';
+      this.styleProps.delete(k);
+      return prev;
     },
   };
   textContent: string | null = null;
@@ -52,13 +59,43 @@ export class MemElement implements UiElementLike {
   }
 
   appendChild(child: UiElementLike | UiTextNodeLike): UiElementLike | UiTextNodeLike {
+    if (child instanceof MemElement) {
+      child.parentNode = this;
+    }
     this.childNodes.push(child as MemElement | MemTextNode);
     return child;
   }
 
+  removeChild(child: UiElementLike | UiTextNodeLike): UiElementLike | UiTextNodeLike {
+    const idx = this.childNodes.indexOf(child as MemElement | MemTextNode);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      if (child instanceof MemElement) {
+        child.parentNode = null;
+        child.onDetach?.(child);
+      }
+    }
+    return child;
+  }
+
+  remove(): void {
+    if (this.parentNode) {
+      this.parentNode.removeChild(this);
+    } else {
+      this.onDetach?.(this);
+    }
+  }
+
   replaceChildren(...nodes: Array<UiElementLike | UiTextNodeLike>): void {
+    for (const prev of [...this.childNodes]) {
+      if (prev instanceof MemElement) {
+        prev.parentNode = null;
+        prev.onDetach?.(prev);
+      }
+    }
     this.childNodes.length = 0;
     for (const n of nodes) {
+      if (n instanceof MemElement) n.parentNode = this;
       this.childNodes.push(n as MemElement | MemTextNode);
     }
   }
@@ -81,16 +118,6 @@ export class MemElement implements UiElementLike {
       fn({});
     }
   }
-
-  collectText(): string {
-    const parts: string[] = [];
-    if (typeof this.textContent === 'string') parts.push(this.textContent);
-    for (const child of this.childNodes) {
-      if (child instanceof MemElement) parts.push(child.collectText());
-      else if (typeof child.textContent === 'string') parts.push(child.textContent);
-    }
-    return parts.join('');
-  }
 }
 
 export class MemDocument implements UiDocumentLike {
@@ -103,6 +130,12 @@ export class MemDocument implements UiDocumentLike {
 
   createElement(tagName: string): MemElement {
     const el = new MemElement(tagName);
+    el.onDetach = (detached) => {
+      const id = detached.getAttribute('id');
+      if (id && this.elementsById.get(id) === detached) {
+        this.elementsById.delete(id);
+      }
+    };
     const origSetAttr = el.setAttribute.bind(el);
     el.setAttribute = (name: string, value: string) => {
       origSetAttr(name, value);
@@ -187,16 +220,4 @@ export class MemWindow implements UiWindowLike {
       }
     }
   }
-}
-
-export function findAll(root: MemElement, pred: (el: MemElement) => boolean): MemElement[] {
-  const out: MemElement[] = [];
-  const walk = (node: MemElement): void => {
-    if (pred(node)) out.push(node);
-    for (const child of node.childNodes) {
-      if (child instanceof MemElement) walk(child);
-    }
-  };
-  walk(root);
-  return out;
 }

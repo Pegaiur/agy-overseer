@@ -8,9 +8,11 @@ import {
   DEFAULT_DRIVER_PRIORITY,
   ERROR_CODES,
   buildWorkerExecutionSnapshot,
+  checkDriverCapabilityRequirements,
   createDefaultWorkersConfig,
   isEphemeralRun,
   listWorkersSortedByPriority,
+  narrowDriverCapabilities,
   normalizeLegacySingleBinding,
   parseWorkersConfig,
   recommendWorkerAlternatives,
@@ -606,4 +608,115 @@ test('Rework 回归：codex-policy 对齐真实 TurnContext(via:ask_reply)、pos
   assert.equal(blindConsultByPost.forcedIsolated, true);
   assert.equal(blindConsultByPost.ephemeral, true);
   assert.equal(blindConsultByPost.reason, 'forced_independent_consult');
+});
+
+test('Wave 3：checkDriverCapabilityRequirements / narrowDriverCapabilities 与 recommendWorkerAlternatives 4 参能力交集过滤', () => {
+  const cfg = parseWorkersConfig({
+    schemaVersion: 2,
+    revision: 8,
+    driverPriority: ['hermes-acp', 'codex-gpt', 'agy-acp'],
+    slots: {
+      worker: { inlinePeer: false }, // 槽位级关闭 inlinePeer（即使 agy-acp 驱动支持）
+    },
+    presets: [
+      { id: 'custom-hermes-peer', adapter: 'hermes-acp', inlinePeer: true },
+      { id: 'custom-hermes-nopeer', adapter: 'hermes-acp', inlinePeer: false },
+    ],
+  });
+  const allAvailable = { 'agy-acp': true, 'codex-gpt': true, 'hermes-acp': true };
+
+  // 1. 保持旧 3 参 100% 行为兼容与 driverPriority 稳定排序
+  assert.deepEqual(recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable), [
+    'custom-hermes-peer',
+    'custom-hermes-nopeer',
+    'worker',
+    'heavy-worker',
+    'agy-expert',
+  ]);
+
+  // 2. supportsImages：仅保留 agy-acp 槽位；实探企图放宽 codex-gpt 必须被忽略；实探收窄 agy-acp 返回空数组
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { supportsImages: true },
+      driverCapabilities: { 'codex-gpt': { supportsImages: true }, 'hermes-acp': { supportsImages: true } },
+    }),
+    ['worker', 'heavy-worker', 'agy-expert'],
+  );
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { supportsImages: true },
+      driverCapabilities: { 'agy-acp': { supportsImages: false } },
+    }),
+    [],
+  );
+
+  // 3. supportsWorktree / resumeSession 实探收窄过滤
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { supportsWorktree: true },
+      driverCapabilities: { 'hermes-acp': { supportsWorktree: false } },
+    }),
+    ['worker', 'heavy-worker', 'agy-expert'],
+  );
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'worker', allAvailable, {
+      requiredCapabilities: { resumeSession: true },
+      driverCapabilities: { 'agy-acp': { resumeSession: false } },
+    }),
+    ['custom-hermes-peer', 'custom-hermes-nopeer', 'gpt-expert'],
+  );
+
+  // 4. inlinePeer 同步校验槽位自身 w.inlinePeer === true 与驱动实探收窄
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { inlinePeer: true },
+    }),
+    ['custom-hermes-peer', 'heavy-worker', 'agy-expert'],
+  );
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { inlinePeer: true },
+      driverCapabilities: { 'hermes-acp': { inlinePeer: false } },
+    }),
+    ['heavy-worker', 'agy-expert'],
+  );
+
+  // 5. stop 与 memoryIsolation 冲突收窄校验（冲突归 null / 'none'，严禁放宽）
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { stop: 'protocol', memoryIsolation: 'session_rules' },
+    }),
+    ['custom-hermes-peer', 'custom-hermes-nopeer'],
+  );
+  assert.deepEqual(
+    recommendWorkerAlternatives(cfg, 'gpt-expert', allAvailable, {
+      requiredCapabilities: { stop: 'protocol', memoryIsolation: 'session_rules' },
+      driverCapabilities: { 'hermes-acp': { stop: 'process' }, 'agy-acp': { stop: 'protocol', memoryIsolation: 'session_rules' } },
+    }),
+    [],
+  );
+
+  // 6. checkDriverCapabilityRequirements / narrowDriverCapabilities 纯函数直接断言
+  const narrowed = narrowDriverCapabilities(cfg.slots['gpt-expert'].capabilities, {
+    supportsImages: true,
+    resumeSession: false,
+    stop: 'process',
+    memoryIsolation: 'session_rules',
+  });
+  assert.equal(narrowed.supportsImages, false);
+  assert.equal(narrowed.resumeSession, false);
+  assert.equal(narrowed.stop, null);
+  assert.equal(narrowed.memoryIsolation, 'none');
+  assert.equal(narrowed.defaultMemoryScope, null);
+  assert.deepEqual(
+    checkDriverCapabilityRequirements(narrowed, {
+      inlinePeer: true,
+      resumeSession: true,
+      supportsImages: true,
+      supportsWorktree: true,
+      stop: 'external',
+      memoryIsolation: 'session_rules',
+    }),
+    ['inlinePeer', 'resumeSession', 'supportsImages', 'stop:external', 'memoryIsolation:session_rules'],
+  );
 });

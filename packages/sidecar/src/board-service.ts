@@ -32,6 +32,7 @@ const BOARD_LIST_ALLOWED_KEYS = new Set([
   'cursor',
   'casesCursor',
   'limit',
+  'includeCatalog',
 ]);
 const BOARD_DETAIL_RUN_KEYS = new Set(['runId']);
 const BOARD_DETAIL_ARTIFACT_KEYS = new Set(['runId', 'artifactKind', 'offset', 'limit']);
@@ -99,6 +100,14 @@ function asOptionalStrictInt(
   return raw;
 }
 
+function asOptionalStrictBoolean(raw: unknown, field: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'boolean') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `字段 ${field} 必须为布尔值。`);
+  }
+  return raw;
+}
+
 function loadBoardWorkspacesWithFocus(
   fullStore: Partial<StoreHandle>,
   focusPath?: string,
@@ -142,6 +151,7 @@ function loadBoardWorkspacesWithFocus(
 /** 处理 open_board：严格 {} 输入，并行加载工作区与公开 Worker 目录，固定 listBoard({ scope: 'all', limit: 3 })，不返回 casesNextCursor。 */
 export async function handleOpenBoard(params: {
   readonly input: Record<string, unknown>;
+  readonly actor?: Readonly<Record<string, unknown>>;
   readonly sessionRoot?: string;
   readonly instanceId: string;
   readonly store: StorePort;
@@ -149,13 +159,17 @@ export async function handleOpenBoard(params: {
   readonly workersLoader: WorkersConfigLoader;
   readonly runsDir?: string;
 }): Promise<Record<string, unknown>> {
-  const { input, sessionRoot, instanceId, store, drivers, workersLoader, runsDir } = params;
+  const { input, actor, sessionRoot, instanceId, store, drivers, workersLoader, runsDir } = params;
   assertClosedKeys(input, new Set<string>(), 'open_board');
 
   const fullStore = store as Partial<StoreHandle>;
   if (!fullStore.listBoard) {
     throw new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Store 不支持看板查询。');
   }
+
+  const rawActorConversationId =
+    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
+  const hasConversationContext = rawActorConversationId.length > 0;
 
   const [wsBundle, workersCatalog] = await Promise.all([
     Promise.resolve(loadBoardWorkspacesWithFocus(fullStore, sessionRoot)),
@@ -168,6 +182,7 @@ export async function handleOpenBoard(params: {
 
   return {
     instanceId,
+    conversationId: rawActorConversationId || null,
     asOf: board.asOf,
     workspaces: wsBundle.workspaces,
     worktreeBuffer: wsBundle.worktreeBuffer,
@@ -175,6 +190,10 @@ export async function handleOpenBoard(params: {
     activeRunCount: counts.activeRuns,
     activeCaseCount: counts.activeCases,
     waitingCaseCount: counts.waitingCases,
+    unresolvedUnknownCount: board.unresolvedUnknownCount,
+    totalRunCount: board.totalRunCount,
+    totalCaseCount: board.totalCaseCount,
+    hasConversationContext,
     runs: board.runs,
     cases: board.cases,
     bootstrapOnly: true,
@@ -184,7 +203,7 @@ export async function handleOpenBoard(params: {
   };
 }
 
-/** 处理 board_list：封闭入参校验、双游标 Keyset 分页，补齐 workspaces 与公开 Worker 目录（不附顶层 instanceId/conversationId）。 */
+/** 处理 board_list：封闭入参校验、双游标 Keyset 分页，透传只读 conversationId 与同筛选总数（严禁下发顶层 instanceId）。 */
 export async function handleBoardList(params: {
   readonly input: Record<string, unknown>;
   readonly actor?: Readonly<Record<string, unknown>>;
@@ -227,19 +246,31 @@ export async function handleBoardList(params: {
   const limit =
     asOptionalStrictInt(input['limit'], 'limit', BOARD_MIN_LIMIT, BOARD_MAX_LIMIT) ??
     BOARD_DEFAULT_LIMIT;
+  const includeCatalog = asOptionalStrictBoolean(input['includeCatalog'], 'includeCatalog') ?? true;
 
+  const rawActorConversationId =
+    typeof actor?.['conversationId'] === 'string' ? actor['conversationId'].trim() : '';
+  const hasConversationContext = rawActorConversationId.length > 0;
+  const effectiveScope: 'all' | 'conversation' =
+    rawScope === 'conversation' && hasConversationContext ? 'conversation' : 'all';
   const actorConversationId =
-    rawScope === 'conversation' && typeof actor?.['conversationId'] === 'string'
-      ? actor['conversationId'].trim() || undefined
-      : undefined;
+    effectiveScope === 'conversation' ? rawActorConversationId : undefined;
 
-  const [wsBundle, workersCatalog] = await Promise.all([
-    Promise.resolve(loadBoardWorkspacesWithFocus(fullStore)),
-    workersLoader.buildCatalogProjection(drivers),
-  ]);
+  const catalogFields = includeCatalog
+    ? await (async () => {
+        const [wsBundle, workersCatalog] = await Promise.all([
+          Promise.resolve(loadBoardWorkspacesWithFocus(fullStore)),
+          workersLoader.buildCatalogProjection(drivers),
+        ]);
+        return {
+          workspaces: wsBundle.workspaces,
+          ...workersCatalog,
+        };
+      })()
+    : null;
 
   const board = fullStore.listBoard({
-    scope: rawScope,
+    scope: effectiveScope,
     conversationId: actorConversationId,
     projectId,
     projectPath,
@@ -253,14 +284,21 @@ export async function handleBoardList(params: {
   });
 
   return {
+    conversationId: rawActorConversationId || null,
     asOf: board.asOf,
     runs: board.runs,
     cases: board.cases,
     nextCursor: board.nextCursor,
     casesNextCursor: board.casesNextCursor,
+    activeRunCount: board.activeRunCount,
+    activeCaseCount: board.activeCaseCount,
+    waitingCaseCount: board.waitingCaseCount,
+    unresolvedUnknownCount: board.unresolvedUnknownCount,
+    totalRunCount: board.totalRunCount,
+    totalCaseCount: board.totalCaseCount,
+    hasConversationContext,
     blockedBy: board.blockedBy,
-    workspaces: wsBundle.workspaces,
-    ...workersCatalog,
+    ...(catalogFields ?? {}),
   };
 }
 

@@ -9,17 +9,21 @@ import {
   type BoardRunProjection,
   type BoardWorkspaceProjection,
   type CaseState,
+  type CaseTemplate,
   type PostKind,
   type RunStatus,
 } from '@ovsr/protocol';
 import {
+  computeBoardCounts,
+  matchesBoardCasePathFilter,
+  matchesBoardRunPostFilter,
+} from './board-counts.ts';
+import {
   BOARD_MAX_CURSOR_LENGTH,
-  collectCaseCandidatePaths,
   computeBoardFilterHash,
   decodeAndVerifyBoardCursor,
   encodeBoardCursor,
   resolveBoardWorkspaceMatchPaths,
-  rowMatchesWorkspacePaths,
   type BoardCursorPayload,
 } from './board-cursor.ts';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
@@ -40,7 +44,6 @@ import {
   projectEmbeddedCaseRun,
   type WorktreeRetentionVerifier,
 } from './board-projection.ts';
-import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import type { PostView } from './queries-types.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import {
@@ -84,6 +87,12 @@ export interface ListBoardResult {
   readonly cases: readonly BoardCompactCaseProjection[];
   readonly nextCursor: string | null;
   readonly casesNextCursor: string | null;
+  readonly activeRunCount: number;
+  readonly activeCaseCount: number;
+  readonly waitingCaseCount: number;
+  readonly unresolvedUnknownCount: number;
+  readonly totalRunCount: number;
+  readonly totalCaseCount: number;
   readonly blockedBy: readonly string[];
 }
 
@@ -165,6 +174,8 @@ export function listBoardRead(
     options.conversationId.trim().length > 0
       ? options.conversationId.trim()
       : null;
+  const effectiveScope: 'all' | 'conversation' =
+    effectiveConversationId !== null ? 'conversation' : 'all';
 
   const workspaceMatchPaths = resolveBoardWorkspaceMatchPaths(db, {
     projectId: options.projectId,
@@ -177,7 +188,7 @@ export function listBoardRead(
 
   const runFilterHash = computeBoardFilterHash({
     board: true,
-    scope,
+    scope: effectiveScope,
     conversationId: effectiveConversationId,
     projectId: options.projectId ?? null,
     workspaceMatchPaths,
@@ -187,7 +198,7 @@ export function listBoardRead(
   });
   const caseFilterHash = computeBoardFilterHash({
     boardCases: true,
-    scope,
+    scope: effectiveScope,
     conversationId: effectiveConversationId,
     projectId: options.projectId ?? null,
     workspaceMatchPaths,
@@ -219,24 +230,26 @@ export function listBoardRead(
   };
 
   // --- 1. Run 侧 Keyset 分页（updated_at DESC, id ASC）---
-  const runBaseConds: string[] = [];
-  const runBaseParams: unknown[] = [];
+  const runScopeConds: string[] = [];
+  const runScopeParams: unknown[] = [];
   if (effectiveConversationId) {
-    runBaseConds.push('c.conversation_id = ?');
-    runBaseParams.push(effectiveConversationId);
+    runScopeConds.push('c.conversation_id = ?');
+    runScopeParams.push(effectiveConversationId);
   }
   if (effectiveProjectId) {
-    runBaseConds.push('c.project_id = ?');
-    runBaseParams.push(effectiveProjectId);
+    runScopeConds.push('c.project_id = ?');
+    runScopeParams.push(effectiveProjectId);
   }
   if (options.adapter) {
-    runBaseConds.push('r.adapter = ?');
-    runBaseParams.push(options.adapter);
+    runScopeConds.push('r.adapter = ?');
+    runScopeParams.push(options.adapter);
   }
   if (options.threadId) {
-    runBaseConds.push("json_extract(r.binding_json, '$.threadId') = ?");
-    runBaseParams.push(options.threadId);
+    runScopeConds.push("json_extract(r.binding_json, '$.threadId') = ?");
+    runScopeParams.push(options.threadId);
   }
+  const runBaseConds = [...runScopeConds];
+  const runBaseParams = [...runScopeParams];
   if (runStatus) {
     runBaseConds.push('r.status = ?');
     runBaseParams.push(runStatus);
@@ -248,6 +261,14 @@ export function listBoardRead(
   let scanRunCursor: { updatedAt: string; id: string } | null = runCursor
     ? { updatedAt: runCursor.updatedAt, id: runCursor.id }
     : null;
+
+  const postFilterCtx = {
+    db,
+    hasPathFilter,
+    matchPathSet,
+    threadId: options.threadId,
+    getVis,
+  };
 
   while (matchedRunRows.length < limit + 1) {
     const conds = [...runBaseConds];
@@ -264,6 +285,8 @@ export function listBoardRead(
                 c.project_root AS _case_project_root,
                 c.config_json AS _case_config_json,
                 c.conversation_id AS _case_conversation_id,
+                c.template AS _case_template,
+                c.title AS _case_title,
                 w.checkout_root AS _ws_checkout_root,
                 w.lifecycle_json AS _ws_lifecycle_json
          FROM runs r
@@ -282,27 +305,7 @@ export function listBoardRead(
     }
 
     for (const r of batch) {
-      if (hasPathFilter) {
-        const okPath = rowMatchesWorkspacePaths(
-          String(r['_case_project_root']),
-          (r['_case_config_json'] as string | null) ?? null,
-          (r['_ws_checkout_root'] as string | null) ?? null,
-          (r['_ws_lifecycle_json'] as string | null) ?? null,
-          matchPathSet,
-        );
-        if (!okPath) continue;
-      }
-      if (options.threadId) {
-        const ctx = getVis(String(r['case_id']));
-        if (ctx.hiddenRunIds.has(String(r['id']))) continue;
-        const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
-          case_id: String(r['case_id']),
-          adapter: String(r['adapter']),
-          input_json: r['input_json'] as string,
-          binding_json: r['binding_json'] as string,
-        });
-        if (isEphemeral) continue;
-      }
+      if (!matchesBoardRunPostFilter(r, postFilterCtx)) continue;
       matchedRunRows.push(r);
       if (matchedRunRows.length >= limit + 1) break;
     }
@@ -319,16 +322,18 @@ export function listBoardRead(
   const pageRunRows = runsHasMore ? matchedRunRows.slice(0, limit) : matchedRunRows;
 
   // --- 2. Case 侧 Keyset 分页（updated_at DESC, id ASC）---
-  const caseBaseConds: string[] = [];
-  const caseBaseParams: unknown[] = [];
+  const caseScopeConds: string[] = [];
+  const caseScopeParams: unknown[] = [];
   if (effectiveConversationId) {
-    caseBaseConds.push('c.conversation_id = ?');
-    caseBaseParams.push(effectiveConversationId);
+    caseScopeConds.push('c.conversation_id = ?');
+    caseScopeParams.push(effectiveConversationId);
   }
   if (effectiveProjectId) {
-    caseBaseConds.push('c.project_id = ?');
-    caseBaseParams.push(effectiveProjectId);
+    caseScopeConds.push('c.project_id = ?');
+    caseScopeParams.push(effectiveProjectId);
   }
+  const caseBaseConds = [...caseScopeConds];
+  const caseBaseParams = [...caseScopeParams];
   if (caseState) {
     caseBaseConds.push('c.state = ?');
     caseBaseParams.push(caseState);
@@ -360,14 +365,8 @@ export function listBoardRead(
     if (batch.length === 0) break;
 
     for (const c of batch) {
-      if (hasPathFilter) {
-        const cPaths = collectCaseCandidatePaths(
-          String(c['project_root']),
-          (c['config_json'] as string | null) ?? null,
-        );
-        if (!cPaths.some((f) => matchPathSet.has(f))) {
-          continue;
-        }
+      if (!matchesBoardCasePathFilter(c, hasPathFilter, matchPathSet)) {
+        continue;
       }
       matchedCaseRows.push(c);
       if (matchedCaseRows.length >= limit + 1) break;
@@ -420,6 +419,8 @@ export function listBoardRead(
       projectId: String(r['_case_project_id']),
       projectRoot: String(r['_case_project_root']),
       conversationId: (r['_case_conversation_id'] as string | null) ?? null,
+      caseTemplate: r['_case_template'] as CaseTemplate | undefined,
+      caseTitle: (r['_case_title'] as string | null) ?? null,
       workspace: wsId ? (wsMap.get(wsId) ?? null) : null,
       vis: getVis(caseId),
       viewer: 'external',
@@ -433,6 +434,20 @@ export function listBoardRead(
     projectCompactCase(db, c, getVis(String(c['id']))),
   );
 
+  // --- 4. 全局范围计数（独立于 status）与同筛选口径分页总数 ---
+  const counts = computeBoardCounts({
+    ...postFilterCtx,
+    runScopeConds,
+    runScopeParams,
+    runBaseConds,
+    runBaseParams,
+    caseScopeConds,
+    caseScopeParams,
+    caseBaseConds,
+    caseBaseParams,
+    ensureBatchVis,
+  });
+
   const lastRun = runs[runs.length - 1];
   const lastCase = cases[cases.length - 1];
 
@@ -445,6 +460,12 @@ export function listBoardRead(
       casesHasMore && lastCase
         ? encodeBoardCursor(lastCase.updatedAt, lastCase.caseId, caseFilterHash)
         : null,
+    activeRunCount: counts.activeRunCount,
+    activeCaseCount: counts.activeCaseCount,
+    waitingCaseCount: counts.waitingCaseCount,
+    unresolvedUnknownCount: counts.unresolvedUnknownCount,
+    totalRunCount: counts.totalRunCount,
+    totalCaseCount: counts.totalCaseCount,
     blockedBy: [],
   };
 }
@@ -465,6 +486,8 @@ export function queryBoardRunDetailRead(
               c.project_id AS _case_project_id,
               c.project_root AS _case_project_root,
               c.conversation_id AS _case_conversation_id,
+              c.template AS _case_template,
+              c.title AS _case_title,
               c.state AS _case_state
        FROM runs r
        JOIN cases c ON c.id = r.case_id
@@ -491,6 +514,8 @@ export function queryBoardRunDetailRead(
     projectId: String(row['_case_project_id']),
     projectRoot,
     conversationId: (row['_case_conversation_id'] as string | null) ?? null,
+    caseTemplate: row['_case_template'] as CaseTemplate | undefined,
+    caseTitle: (row['_case_title'] as string | null) ?? null,
     workspace,
     vis,
     viewer: options.viewer ?? 'external',

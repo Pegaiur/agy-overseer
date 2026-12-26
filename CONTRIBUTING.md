@@ -27,13 +27,16 @@ pnpm run typecheck
 pnpm run version:check
 
 # 4 offline test tiers:
-pnpm run test:spec       # Living spec index & path-anchor guard only
+pnpm run test:spec       # Living spec index, active plan/notes, and path/link guards (specs, AGENTS.md, inbox.md)
 pnpm run test:portable   # Cross-platform pure unit tests (protocol + ui, zero Node I/O)
 pnpm test                # Architecture guards + all unit tests (offline)
 pnpm run test:all        # Full offline suite (architecture + unit + integration + system)
 
 # Build runtime bundles, board.html, and 11-file static bundle (defaults to next profile)
 pnpm run build
+
+# Generate offline board prototype preview (dev-temp/board-preview.html, powered by mountReactBoard)
+pnpm run ui:preview
 
 # Assemble verified release ZIP + .sha256 in dist/release/ (release profile)
 pnpm run release
@@ -45,7 +48,7 @@ pnpm run live
 ### Pull Request Checklist
 
 - **Version Isolation**: `packages/protocol/src/version.ts`, root `package.json`, `plugin/plugin.json`, and all 7 `packages/*/package.json` files must stay synchronized (verified by `pnpm run version:check`). Routine feature, bug-fix, and doc PRs **must not bump version numbers**.
-- **TypeScript Native Type Stripping Discipline**: Keep `strict`, `noEmit`, `erasableSyntaxOnly`, `verbatimModuleSyntax`, and `allowImportingTsExtensions` green — no `enum`, no parameter properties, no runtime `namespace`, no custom path aliases, and always include explicit `.ts` extensions on relative imports.
+- **TypeScript Native Type Stripping Discipline**: Keep `strict`, `noEmit`, `erasableSyntaxOnly`, `verbatimModuleSyntax`, and `allowImportingTsExtensions` green — no `enum`, no parameter properties, no runtime `namespace`, no custom path aliases; keep all 6 non-UI packages pure `.ts` with explicit `.ts` relative extensions (while `@ovsr/ui` additionally enables `jsx: "react-jsx"` with `types: []` and explicit `.tsx` relative imports).
 - **Single-File Size Limit**: Keep every production and test source file `<= 800` lines (enforced by architecture tests).
 - **Commit Messages**: Use Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `perf:`). Clear Chinese or English descriptions are welcome.
 - **Verification**: Before opening a PR, run `pnpm run typecheck`, `pnpm run version:check`, `pnpm run test:all`, and `pnpm run build`.
@@ -75,7 +78,7 @@ All workspace packages under `packages/` form a strict **7-package acyclic one-w
   │     ├── @ovsr/drivers  (agy-acp, codex-gpt, hermes-acp, worktrees, source-context)
   │     │     └── @ovsr/sidecar  (depends on protocol, platform, store, drivers)
   │     └── @ovsr/mcp      (depends ONLY on protocol & platform; zero store/drivers/sidecar/ui/sqlite)
-  └── @ovsr/ui        (browser-only, types: [], depends ONLY on @ovsr/protocol/ui + ext-apps + zod)
+  └── @ovsr/ui        (browser-only, types: [], depends ONLY on @ovsr/protocol/ui + react + react-dom + ext-apps + zod)
 ```
 
 - Place shared contracts in the lowest layer permitted by this DAG rather than duplicating code across packages.

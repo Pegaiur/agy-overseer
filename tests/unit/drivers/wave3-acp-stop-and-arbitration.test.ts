@@ -1,0 +1,529 @@
+// tests/unit/drivers/wave3-acp-stop-and-arbitration.test.ts — Wave 3A 阶段 1 预算、唯一截止、EOF 收敛与 P0-2 仲裁单测
+
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import test from 'node:test';
+import type { StopEvidence } from '@ovsr/protocol';
+import {
+  AcpRpcError,
+  AcpTransport,
+  arbitrateAcpOutcome,
+  computePhase1SliceBudgets,
+  createUnstartedStopEvidence,
+  runPhase1GracefulStop,
+  startAcpLifecycle,
+} from '@ovsr/drivers';
+
+class MockAcpChild extends EventEmitter {
+  pid: number | undefined = undefined;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  stdin: Writable;
+  stdout: PassThrough;
+  stderr = new PassThrough();
+
+  constructor(stdin: Writable, stdout: PassThrough) {
+    super();
+    this.stdin = stdin;
+    this.stdout = stdout;
+  }
+
+  exitClean(code = 0): void {
+    if (this.exitCode !== null) return;
+    this.exitCode = code;
+    this.stdout.end();
+    this.stderr.end();
+    this.emit('exit', code, null);
+    this.emit('close', code, null);
+  }
+}
+
+type ChildFactory = Parameters<typeof startAcpLifecycle>[0]['spawnProcess'];
+
+test('阶段 1 切片预算、唯一停止截止、deliveryUnconfirmed 提前 endStdin、EOF 收敛与无换行尾帧', async () => {
+  // 1. 纯函数 computePhase1SliceBudgets 比例与约束校验
+  const full = computePhase1SliceBudgets(4_000);
+  assert.ok(full.closeReserveMs <= 700);
+  assert.ok(full.exitMarginMs >= 1_800);
+  assert.equal(full.cancelBudgetMs + full.closeReserveMs + full.exitMarginMs, 4_000);
+  const scaled = computePhase1SliceBudgets(400);
+  assert.equal(scaled.cancelBudgetMs + scaled.closeReserveMs + scaled.exitMarginMs, 400);
+  assert.ok(scaled.cancelBudgetMs > 0 && scaled.closeReserveMs > 0 && scaled.exitMarginMs > 0);
+  assert.deepEqual(computePhase1SliceBudgets(0), { phase1Ms: 0, cancelBudgetMs: 0, closeReserveMs: 0, exitMarginMs: 0 });
+
+  // 2. 唯一单调停止截止：权限取消回复写挂起被短切片截断，共享同一 240ms stopBudgetMs 绝不重启 8s
+  {
+    const out = new PassThrough();
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+        if (msg.method === 'initialize') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          cb();
+        } else if (msg.method === 'session/new') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-shared-dl' } })}\n`);
+          cb();
+        } else if (msg.method === 'session/prompt') {
+          cb();
+          out.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 501,
+            method: 'session/request_permission',
+            params: { sessionId: 's-shared-dl', toolCall: { name: 'exec' }, options: [{ optionId: 'a', kind: 'allow_once' }] },
+          })}\n`);
+        } else if (msg.id === 501) {
+          // 刻意悬挂 sendResponse(cancelled) 写回调，测试共享截止按剩余预算收口
+        } else {
+          cb();
+        }
+      },
+    });
+    child = new MockAcpChild(stdin, out);
+    const t0 = performance.now();
+    const handle = startAcpLifecycle({
+      runId: 'run-shared-deadline',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 240,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'hi' }],
+    });
+    const outcome = await handle.wait();
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 700, `权限回复与停机必须共享同一 240ms 截止，实际 ${elapsed}ms`);
+    assert.equal(outcome.status, 'unknown');
+    assert.equal(outcome.result?.['originalStatus'], 'blocked');
+    assert.equal(outcome.result?.['originalReason'], 'interaction_unavailable');
+  }
+
+  // 3. deliveryUnconfirmed 路径修复：skipGracefulWait=true 前显式调用 transport.endStdin()
+  {
+    const out = new PassThrough();
+    let promptEntered!: () => void;
+    const promptReady = new Promise<void>((r) => {
+      promptEntered = r;
+    });
+    let stdinEndCalled = false;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+        if (msg.method === 'initialize') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          cb();
+        } else if (msg.method === 'session/new') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-unconf' } })}\n`);
+          cb();
+        } else if (msg.method === 'session/prompt') {
+          promptEntered();
+          // 悬挂写回调触发 deliveryUnconfirmed
+        } else {
+          cb();
+        }
+      },
+    });
+    const origEnd = stdin.end.bind(stdin);
+    stdin.end = ((...args: unknown[]) => {
+      stdinEndCalled = true;
+      return origEnd(...(args as []));
+    }) as typeof stdin.end;
+    const child = new MockAcpChild(stdin, out);
+    const handle = startAcpLifecycle({
+      runId: 'run-unconf-endstdin',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 180,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'hi' }],
+    });
+    await promptReady;
+    await handle.stop('cancelled');
+    const outcome = await handle.wait();
+    assert.equal(stdinEndCalled, true, 'deliveryUnconfirmed 路径进入 processTree.stop 前必须显式调用 endStdin()');
+    assert.equal(outcome.status, 'unknown');
+    assert.equal(outcome.reason, 'prompt_delivery_unconfirmed');
+  }
+
+  // 4. stdout EOF 早于 prompt 写回调到达且进程仍存活 -> 触发 stdout_eof 收敛，绝不空挂 30 分钟
+  {
+    const out = new PassThrough();
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+        if (msg.method === 'initialize') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          cb();
+        } else if (msg.method === 'session/new') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-eof-early' } })}\n`);
+          cb();
+        } else if (msg.method === 'session/prompt') {
+          out.end();
+          setTimeout(() => cb(), 30);
+        } else {
+          cb();
+        }
+      },
+    });
+    stdin.on('finish', () => child.exitClean(0));
+    child = new MockAcpChild(stdin, out);
+    const t0 = performance.now();
+    const handle = startAcpLifecycle({
+      runId: 'run-eof-before-write',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      deadlineAt: Date.now() + 60_000,
+      stdoutEofConvergeMs: 50,
+      stopBudgetMs: 600,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'hi' }],
+    });
+    const outcome = await handle.wait();
+    assert.ok(performance.now() - t0 < 1_000, 'EOF 早于写回调到达必须经排空收敛守卫快速收口');
+    assert.equal(outcome.status, 'unknown');
+    assert.equal(outcome.reason, 'missing_terminal_frame');
+    assert.equal(outcome.result?.['originalReason'], 'stdout_eof');
+  }
+
+  // 5. 无换行合法尾帧 + 紧随 stdout EOF -> 正常解析终帧、撤销 EOF 守卫并结为 completed/end_turn
+  {
+    const out = new PassThrough();
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+        if (msg.method === 'initialize') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+        } else if (msg.method === 'session/new') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-tail-no-nl' } })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-tail-no-nl', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tail-ok' } } } })}\n`);
+          out.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+          out.end();
+        }
+        cb();
+      },
+    });
+    stdin.on('finish', () => child.exitClean(0));
+    child = new MockAcpChild(stdin, out);
+    const handle = startAcpLifecycle({
+      runId: 'run-tail-no-newline',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stdoutEofConvergeMs: 30,
+      stopBudgetMs: 600,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'hi' }],
+    });
+    const outcome = await handle.wait();
+    assert.equal(outcome.status, 'completed');
+    assert.equal(outcome.reason, 'end_turn');
+    assert.equal(outcome.reportText, 'tail-ok');
+  }
+
+  // 6. 保护已锁存 blockedReason 不被异步 onStarted 异常覆写
+  {
+    const out = new PassThrough();
+    let child!: MockAcpChild;
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+        if (msg.method === 'initialize') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+        } else if (msg.method === 'session/new') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-latch' } })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          setTimeout(() => {
+            out.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 711,
+              method: 'session/request_permission',
+              params: { sessionId: 's-latch', toolCall: { name: 'exec' }, options: [{ optionId: 'a', kind: 'allow_once' }] },
+            })}\n`);
+          }, 10);
+        }
+        cb();
+      },
+    });
+    stdin.on('finish', () => child.exitClean(0));
+    child = new MockAcpChild(stdin, out);
+    const handle = startAcpLifecycle({
+      runId: 'run-protect-blocked',
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      stopBudgetMs: 600,
+      hooks: {
+        async onStarted() {
+          await new Promise((r) => setTimeout(r, 40));
+          throw new Error('late onStarted boom');
+        },
+      },
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'hi' }],
+    });
+    const outcome = await handle.wait();
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.reason, 'interaction_unavailable', '异步 onStarted 异常绝不得覆写已锁存的 blockedReason');
+  }
+});
+
+test('runPhase1GracefulStop: session/cancel 写入超时立即推进 endStdin 且迟到回调零后续协议操作', async () => {
+  const seenMethods: string[] = [];
+  const releaseHolder: { fn: (() => void) | null } = { fn: null };
+  let stdinEndCalled = false;
+  const stdin = new Writable({
+    write(chunk, _enc, cb) {
+      const msg = JSON.parse(chunk.toString('utf8')) as { method?: string };
+      if (msg.method) seenMethods.push(msg.method);
+      if (msg.method === 'session/cancel') {
+        releaseHolder.fn = () => cb();
+        return;
+      }
+      cb();
+    },
+  });
+  const origEnd = stdin.end.bind(stdin);
+  stdin.end = ((...args: unknown[]) => {
+    stdinEndCalled = true;
+    return origEnd(...(args as []));
+  }) as typeof stdin.end;
+
+  const stdout = new PassThrough();
+  const transport = new AcpTransport({ stdin, stdout, defaultTimeoutMs: 500 });
+  try {
+    const t0 = performance.now();
+    const sent = await runPhase1GracefulStop({
+      transport,
+      sessionId: 's-cancel-hang',
+      promptWriteState: 'confirmed',
+      isPromptTerminalReceived: () => false,
+      isChildAlive: () => true,
+      deliveryUnconfirmed: false,
+      phase1Ms: 120,
+      phase1Deadline: t0 + 120,
+      monotonicNow: () => performance.now(),
+      promptResponsePromise: new Promise(() => {}),
+      childExitPromise: new Promise(() => {}),
+    });
+    const elapsed = performance.now() - t0;
+    assert.equal(sent, false);
+    assert.equal(stdinEndCalled, true, 'session/cancel 写入超时后必须立即推进 endStdin()');
+    assert.ok(elapsed < 250, `阶段 1 取消切片超时必须及时收敛，实际 ${elapsed}ms`);
+    assert.equal(seenMethods.includes('session/close'), false, '取消写超时后绝不可继续发 session/close');
+
+    releaseHolder.fn?.();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(seenMethods, ['session/cancel']);
+  } finally {
+    transport.close();
+  }
+});
+
+test('arbitrateAcpOutcome P0-2（空对象 {} vs 崩退 missing_terminal_frame）与全路径 originalStatus/originalReason', () => {
+  const cleanEv = {
+    protocolStop: true,
+    forced: false,
+    killExit: null,
+    exitSeen: true,
+    closeSeen: true,
+    residualRisk: null,
+  } as const;
+  const forcedUnverifiedEv = {
+    protocolStop: false,
+    forced: true,
+    killExit: 0,
+    exitSeen: true,
+    closeSeen: true,
+    residualRisk: 'descendants_unverified' as const,
+  };
+
+  // 1. P0-2：已收到正常 RPC 空对象 {} -> 保持既有 failed/missing_stop_reason
+  const emptyObj = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: true,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(emptyObj.status, 'failed');
+  assert.equal(emptyObj.reason, 'missing_stop_reason');
+
+  // 2. P0-2：已确认送达但无正常 RPC 响应且非 AcpRpcError -> 强制 unknown/missing_terminal_frame 留锁
+  const crashNoResp = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'cleanup',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: new Error('ACP 进程在返回 prompt 终帧前已退出。'),
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(crashNoResp.status, 'unknown');
+  assert.equal(crashNoResp.reason, 'missing_terminal_frame');
+  assert.equal(crashNoResp.result?.['originalStatus'], 'failed');
+  assert.equal(crashNoResp.result?.['originalReason'], 'prompt_failed');
+
+  // 3. 服务端显式 JSON-RPC 错误（数字错误码 AcpRpcError）-> 仍归 failed/prompt_failed
+  const serverRpcErr = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: new AcpRpcError(-32000, 'invalid prompt'),
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(serverRpcErr.status, 'failed');
+  assert.equal(serverRpcErr.reason, 'prompt_failed');
+
+  // 4. 所有未停稳/强杀 unknown 降级均写入 originalStatus/originalReason，且严守 6 键 StopEvidence 与不虚构 cancelled
+  const blockedDegraded = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'interaction_unavailable',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'interaction_unavailable',
+    stopEvidence: forcedUnverifiedEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(blockedDegraded.status, 'unknown');
+  assert.equal(blockedDegraded.reason, 'descendants_unverified');
+  assert.equal(blockedDegraded.result?.['originalStatus'], 'blocked');
+  assert.equal(blockedDegraded.result?.['originalReason'], 'interaction_unavailable');
+  assert.deepEqual(Object.keys(blockedDegraded.stopEvidence!).sort(), [
+    'closeSeen',
+    'exitSeen',
+    'forced',
+    'killExit',
+    'protocolStop',
+    'residualRisk',
+  ]);
+
+  const stdinDegraded = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'stdin_error',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: new Error('EPIPE'),
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: forcedUnverifiedEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(stdinDegraded.status, 'unknown');
+  assert.equal(stdinDegraded.result?.['originalStatus'], 'failed');
+  assert.equal(stdinDegraded.result?.['originalReason'], 'stdin_error');
+
+  const cancelWithoutTerminal = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'user_stop',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: forcedUnverifiedEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(cancelWithoutTerminal.status, 'unknown');
+  assert.notEqual(cancelWithoutTerminal.result?.['originalStatus'], 'cancelled', '无取消终帧绝不虚构 originalStatus=cancelled');
+  assert.equal(cancelWithoutTerminal.result?.['originalReason'], 'user_stop');
+
+  const deadlineDegraded = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'deadline_exceeded',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: createUnstartedStopEvidence(),
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(deadlineDegraded.status, 'unknown');
+  assert.equal(deadlineDegraded.reason, 'deadline_exceeded');
+  assert.equal(deadlineDegraded.result?.['originalReason'], 'deadline_exceeded');
+
+  // 5. 盲审回归（P0-1）：promptWriteState==='confirmed' 且无终帧时，stdin_error 或非受控停机 blockedReason 绝不可早退解锁
+  const crashEv: StopEvidence = {
+    protocolStop: false,
+    forced: false,
+    killExit: null,
+    exitSeen: true,
+    closeSeen: true,
+    residualRisk: null,
+  };
+  const confirmedStdinCrash = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'stdin_error',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: new Error('EPIPE'),
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: crashEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(confirmedStdinCrash.status, 'unknown');
+  assert.equal(confirmedStdinCrash.reason, 'missing_terminal_frame');
+  assert.equal(confirmedStdinCrash.result?.['originalStatus'], 'failed');
+  assert.equal(confirmedStdinCrash.result?.['originalReason'], 'stdin_error');
+
+  const confirmedBlockedCrash = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'interaction_unavailable',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'interaction_unavailable',
+    stopEvidence: crashEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(confirmedBlockedCrash.status, 'unknown');
+  assert.equal(confirmedBlockedCrash.reason, 'missing_terminal_frame');
+  assert.equal(confirmedBlockedCrash.result?.['originalStatus'], 'blocked');
+  assert.equal(confirmedBlockedCrash.result?.['originalReason'], 'interaction_unavailable');
+
+  // 受控 protocolStop===true 停机下的 blockedReason 保持 blocked，保留既有受控阻断语义
+  const controlledBlocked = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'interaction_unavailable',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'interaction_unavailable',
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(controlledBlocked.status, 'blocked');
+  assert.equal(controlledBlocked.reason, 'interaction_unavailable');
+});

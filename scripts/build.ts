@@ -317,14 +317,17 @@ async function compileStaticOutputs(
 
   const uiResult = await esbuild.build({
     entryPoints: [path.join(repoRoot, 'packages', 'ui', 'src', 'boot.ts')],
+    absWorkingDir: repoRoot,
     bundle: true,
     format: 'iife',
     platform: 'browser',
     target: 'es2022',
+    jsx: 'automatic',
     minify,
     write: false,
     metafile: true,
     define: {
+      'process.env.NODE_ENV': '"production"',
       __OVSR_BUILD_PROFILE__: JSON.stringify(profile),
     },
   });
@@ -332,12 +335,15 @@ async function compileStaticOutputs(
   if (!uiJsOutput) {
     throw new Error('[build:board.html] esbuild 未生成浏览器脚本输出。');
   }
-  const cssText = fs.readFileSync(
+  const rawCssText = fs.readFileSync(
     path.join(repoRoot, 'packages', 'ui', 'src', 'board.css'),
     'utf8',
   );
+  const cssText = minify
+    ? (await esbuild.transform(rawCssText, { loader: 'css', minify: true })).code
+    : rawCssText;
   const boardHtml = buildBoardHtmlDocument(profile, cssText, uiJsOutput.text);
-  assertBoardHtmlIsolation(boardHtml, uiJsOutput.text, cssText, uiResult.metafile);
+  assertBoardHtmlIsolation(boardHtml, uiJsOutput.text, cssText, uiResult.metafile, { repoRoot });
 
   return {
     mcpCode,

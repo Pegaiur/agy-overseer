@@ -7,7 +7,7 @@
 [![Node.js 运行基线](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E5%9F%BA%E7%BA%BF-Node.js%20%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#支持范围)
 
-面向 **Antigravity Desktop** 的本地多代理协作插件——让你在一个对话里同时指挥 **Antigravity、OpenAI Codex 与 Hermes Agent**，自带独立盲审返工、多模型研讨、并发防冲突保护与零框架单文件实况看板。
+面向 **Antigravity Desktop** 的本地多代理协作插件——让你在一个对话里同时指挥 **Antigravity、OpenAI Codex 与 Hermes Agent**，自带独立盲审返工、多模型研讨、并发防冲突保护与单文件 React 19 实况看板。
 
 **v5.0.0** 采用 7 包 TypeScript workspace 净室重写，保持服务端运行期零 `node_modules` 的 11 文件纯静态插件分发形态，并支持从现役 `overseer-v4.sqlite` 账本原子原地迁移。
 
@@ -48,7 +48,7 @@
 
 ### 第 2 步：校验并解压安装
 
-先在 PowerShell 中校验 SHA-256（将 `<version>` 替换为实际下载版本号，例如 `5.0.0`）：
+先在 PowerShell 中校验 SHA-256（将 `<version>` 替换为实际下载版本号，例如 `5.1.0`）：
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"

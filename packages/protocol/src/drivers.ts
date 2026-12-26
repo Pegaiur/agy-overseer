@@ -228,3 +228,123 @@ export interface PeerToolApprovalRule {
 }
 
 export type SourceContextMode = 'case' | 'changes' | 'default';
+
+/**
+ * 静态能力 × 实探能力切片求交集并输出告警（单一真相源，供 @ovsr/protocol 与 @ovsr/drivers 共用）：
+ * - 布尔能力只允许收窄（static && probed），探测企图放宽时保持 false 并记录 warning；
+ * - stop 冲突取 null；
+ * - memoryIsolation 冲突取 'none'（并同步将 defaultMemoryScope 置 null）。
+ */
+export function narrowDriverCapabilitiesWithWarnings(
+  staticCaps: DriverStaticCapabilities,
+  probedCaps?: Partial<DriverStaticCapabilities>,
+): { readonly capabilities: DriverStaticCapabilities; readonly warnings: readonly string[] } {
+  if (!probedCaps) {
+    return { capabilities: staticCaps, warnings: [] };
+  }
+
+  const warnings: string[] = [];
+
+  const narrowBool = (
+    key: 'inlinePeer' | 'resumeSession' | 'supportsImages' | 'supportsWorktree',
+  ): boolean => {
+    const sVal = Boolean(staticCaps[key]);
+    const pVal = probedCaps[key];
+    if (pVal === undefined) return sVal;
+    if (!sVal && pVal) {
+      warnings.push(`capability_${key}_widening_ignored`);
+      return false;
+    }
+    if (sVal && !pVal) {
+      warnings.push(`capability_${key}_narrowed`);
+      return false;
+    }
+    return sVal && pVal;
+  };
+
+  let stop = staticCaps.stop;
+  if (probedCaps.stop !== undefined && probedCaps.stop !== staticCaps.stop) {
+    stop = null;
+    warnings.push(
+      `capability_stop_conflict:${String(staticCaps.stop)}!=${String(probedCaps.stop)}`,
+    );
+  }
+
+  let memoryIsolation = staticCaps.memoryIsolation;
+  if (
+    probedCaps.memoryIsolation !== undefined &&
+    probedCaps.memoryIsolation !== staticCaps.memoryIsolation
+  ) {
+    memoryIsolation = 'none';
+    warnings.push(
+      `capability_memoryIsolation_conflict:${staticCaps.memoryIsolation}!=${probedCaps.memoryIsolation}`,
+    );
+  }
+
+  let defaultMemoryScope = staticCaps.defaultMemoryScope;
+  if (memoryIsolation === 'none') {
+    defaultMemoryScope = null;
+  } else if (
+    probedCaps.defaultMemoryScope !== undefined &&
+    probedCaps.defaultMemoryScope !== staticCaps.defaultMemoryScope
+  ) {
+    defaultMemoryScope = null;
+    warnings.push('capability_defaultMemoryScope_conflict');
+  }
+
+  const capabilities: DriverStaticCapabilities = Object.freeze({
+    adapter: staticCaps.adapter,
+    role: staticCaps.role,
+    stop,
+    inlinePeer: narrowBool('inlinePeer'),
+    resumeSession: narrowBool('resumeSession'),
+    supportsImages: narrowBool('supportsImages'),
+    supportsWorktree: narrowBool('supportsWorktree'),
+    memoryIsolation,
+    defaultMemoryScope,
+  });
+
+  return { capabilities, warnings };
+}
+
+/** 静态能力 × 实探能力切片求交集（纯函数，只收窄不放宽，直接复用单一真相源）。 */
+export function narrowDriverCapabilities(
+  staticCaps: DriverStaticCapabilities,
+  probedCaps?: Partial<DriverStaticCapabilities>,
+): DriverStaticCapabilities {
+  return narrowDriverCapabilitiesWithWarnings(staticCaps, probedCaps).capabilities;
+}
+
+/**
+ * 校验有效驱动能力是否满足全部 6 项需求约束，返回不满足的能力名列表（空数组表示全部满足）。
+ * 供 @ovsr/protocol 与 @ovsr/drivers 共用，杜绝两套能力校验规则漂移。
+ */
+export function checkDriverCapabilityRequirements(
+  caps: DriverStaticCapabilities,
+  required?: DriverCapabilitiesRequirement,
+): string[] {
+  if (!required) return [];
+  const unsatisfied: string[] = [];
+  if (required.inlinePeer === true && !caps.inlinePeer) {
+    unsatisfied.push('inlinePeer');
+  }
+  if (required.resumeSession === true && !caps.resumeSession) {
+    unsatisfied.push('resumeSession');
+  }
+  if (required.supportsImages === true && !caps.supportsImages) {
+    unsatisfied.push('supportsImages');
+  }
+  if (required.supportsWorktree === true && !caps.supportsWorktree) {
+    unsatisfied.push('supportsWorktree');
+  }
+  if (required.stop !== undefined && caps.stop !== required.stop) {
+    unsatisfied.push(`stop:${required.stop}`);
+  }
+  if (
+    required.memoryIsolation !== undefined &&
+    caps.memoryIsolation !== required.memoryIsolation
+  ) {
+    unsatisfied.push(`memoryIsolation:${required.memoryIsolation}`);
+  }
+  return unsatisfied;
+}

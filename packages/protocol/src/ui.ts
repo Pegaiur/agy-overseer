@@ -11,6 +11,33 @@ import { OVERSEER_VERSION } from './version.ts';
 
 export { PLUGIN_IDENTITY, OVERSEER_VERSION, isPluginProfile, resolvePluginIdentity };
 export type { PluginIdentity, PluginProfile };
+export type { ReviewBasis, WorktreeScopeGap } from './drivers.ts';
+
+export {
+  reconstructSalonRoundVotes,
+  type SalonRoundReplyRecord,
+} from './salon-decisions.ts';
+
+export {
+  DEFAULT_DIFF_MAX_FILES,
+  DEFAULT_DIFF_MAX_LINES,
+  extractDiffSectionPaths,
+  parseDiffGitHeaderPaths,
+  parseUnifiedDiff,
+  parseUnifiedMinusPlusPath,
+  resolveUnifiedDiffSectionPaths,
+  stripDiffPathPrefix,
+  unquoteGitPath,
+  type DiffSectionPathPair,
+  type ParseUnifiedDiffOptions,
+  type ParsedUnifiedDiff,
+  type ResolvedDiffSectionPaths,
+  type UnifiedDiffFile,
+  type UnifiedDiffFileStatus,
+  type UnifiedDiffHunk,
+  type UnifiedDiffLine,
+  type UnifiedDiffLineKind,
+} from './diff-parser.ts';
 
 /** 看板 UI 唯一允许调用的 4 个工具名。 */
 export const BOARD_TOOL_NAMES = Object.freeze({
@@ -189,6 +216,8 @@ export interface BoardRunProjection {
   readonly id: string;
   readonly runId: string;
   readonly caseId: string;
+  readonly caseTemplate?: 'single' | 'consult' | 'review_loop' | 'salon';
+  readonly caseTitle?: string | null;
   readonly segment: number;
   readonly triggerPostId: number | null;
   readonly memberId: string;
@@ -361,5 +390,9 @@ export interface BoardListPayload {
   readonly activeRunCount?: number;
   readonly activeCaseCount?: number;
   readonly waitingCaseCount?: number;
+  readonly unresolvedUnknownCount?: number;
+  readonly totalRunCount?: number;
+  readonly totalCaseCount?: number;
+  readonly hasConversationContext?: boolean;
   readonly blockedBy?: readonly string[];
 }

@@ -31,6 +31,7 @@ import {
   markBeforeSendTx,
   markStartedTx,
   markStoppingTx,
+  recordRunActivityTx,
   reserveKeysTx,
   startCaseTx,
   updateRunBindingTx,
@@ -187,6 +188,12 @@ import {
   normalizeSessionResourceKey,
 } from './session-keys.ts';
 import {
+  acquireWorkspaceWriteLock,
+  assertWriteLockAvailable,
+  type AcquireWorkspaceWriteLockInput,
+  type WorkspaceWriteLockTarget,
+} from './workspace-locks.ts';
+import {
   getActivityCountsRead,
   listCasesRead,
   listPendingWakesRead,
@@ -234,7 +241,9 @@ export {
   LIST_MAX_LIMIT,
   STORE_SCHEMA_VERSION,
   acquireLegacySidecarLockGuard,
+  acquireWorkspaceWriteLock,
   assertNoActiveLegacySidecarLock,
+  assertWriteLockAvailable,
   buildBlindVisibilityContext,
   checkArtifactBlindBlock,
   checkSessionAndMemoryConflicts,
@@ -273,6 +282,7 @@ export {
 };
 
 export type {
+  AcquireWorkspaceWriteLockInput,
   AdvanceBroadcastSpec,
   AdvancePlanOutcome,
   AdvanceReservationPlan,
@@ -329,6 +339,7 @@ export type {
   TransitionIdleCaseToWaitingInput,
   VisibilityViewer,
   WorkspaceView,
+  WorkspaceWriteLockTarget,
   WorktreeRetentionVerifier,
 };
 
@@ -368,6 +379,13 @@ export interface StoreHandle extends StorePort {
     readonly execution?: Readonly<Record<string, unknown>>;
     readonly binding?: Readonly<Record<string, unknown>>;
     readonly turnId?: string;
+    readonly now?: string;
+  }): void;
+  recordRunActivity(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string | null;
+    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
     readonly now?: string;
   }): void;
   markStopping(input: {
@@ -531,6 +549,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     markStarted(input) {
       markStartedTx(db, input);
+    },
+    recordRunActivity(input) {
+      recordRunActivityTx(db, input);
     },
     markStopping(input) {
       markStoppingTx(db, input);

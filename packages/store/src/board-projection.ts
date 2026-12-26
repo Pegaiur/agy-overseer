@@ -276,6 +276,8 @@ export interface ProjectBoardRunOptions {
   readonly projectId: string;
   readonly projectRoot: string;
   readonly conversationId: string | null;
+  readonly caseTemplate?: CaseTemplate;
+  readonly caseTitle?: string | null;
   readonly workspace: BoardWorkspaceProjection | null;
   readonly vis: BlindVisibilityContext;
   readonly viewer?: VisibilityViewer;
@@ -284,6 +286,13 @@ export interface ProjectBoardRunOptions {
   readonly retentionVerifier?: WorktreeRetentionVerifier;
   readonly runsDir?: string;
 }
+
+const VALID_CASE_TEMPLATE_SET: ReadonlySet<string> = new Set([
+  'single',
+  'consult',
+  'review_loop',
+  'salon',
+]);
 
 /**
  * 完整看板 Run 投影，严格遵守双重遮罩硬顺序：
@@ -311,8 +320,16 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
   const status = String(row['status']) as RunStatus;
   const canStop = !isTerminalRunStatus(status);
   const rawExecution = parseJsonObject(row['execution_json'] as string);
+  const rawCaseTemplate = options.caseTemplate ?? row['_case_template'];
+  const caseTemplate: CaseTemplate | undefined =
+    typeof rawCaseTemplate === 'string' && VALID_CASE_TEMPLATE_SET.has(rawCaseTemplate)
+      ? (rawCaseTemplate as CaseTemplate)
+      : undefined;
+  const rawCaseTitle = options.caseTitle !== undefined ? options.caseTitle : row['_case_title'];
+  const nonBlindCaseTitle: string | null =
+    typeof rawCaseTitle === 'string' && rawCaseTitle.trim().length > 0 ? rawCaseTitle.trim() : null;
 
-  // Step 1: 盲审未公开 Run 严格白名单重建（零磁盘读取）
+  // Step 1: 盲审未公开 Run 严格白名单重建（零磁盘读取，caseTitle 强制置 null 防泄漏）
   if (viewer !== 'internal_gather' && vis.hiddenRunIds.has(runId)) {
     const safeExec: Record<string, unknown> = {};
     for (const k of ['progress', 'phase', 'stage', 'inlinePeerActive']) {
@@ -322,6 +339,8 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       id: runId,
       runId,
       caseId: String(row['case_id']),
+      ...(caseTemplate ? { caseTemplate } : {}),
+      caseTitle: null,
       segment: Number(row['segment']),
       triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
       memberId: String(row['member_id']),
@@ -507,6 +526,8 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
     id: runId,
     runId,
     caseId: String(row['case_id']),
+    ...(caseTemplate ? { caseTemplate } : {}),
+    caseTitle: nonBlindCaseTitle,
     segment: Number(row['segment']),
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     memberId: String(row['member_id']),

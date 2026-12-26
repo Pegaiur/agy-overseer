@@ -17,8 +17,7 @@
 5. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
 6. **TypeScript 原生擦除与单文件纪律**：
    - 启用 `strict`、`noEmit`、`erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`；
-   - 禁 `enum`、参数属性、运行期 `namespace` 与自定义路径别名；相对导入一律写磁盘真实 `.ts` 后缀；
-   - 浏览器 UI 代码（`packages/ui`）使用独立浏览器 `tsconfig`（`types: []`，禁隐式 `@types/node` 泄漏）；
+   - 禁 `enum`、参数属性、运行期 `namespace` 与自定义路径别名；其余 6 包与 Node 侧保持纯 `.ts` 且相对导入写磁盘真实 `.ts` 后缀，`@ovsr/ui` 启用 `jsx: "react-jsx"`（保持 `types: []`，禁隐式 `@types/node` 泄漏）并允许显式 `.tsx` 相对导入；
    - 生产与测试单文件硬上限 `<= 800` 行。
 
 ## 活体 Spec 索引
@@ -35,21 +34,39 @@
 
 ## 轻量文档准入（Tier 0 / 1 / 2）
 
+- **需求入口**：尚未立项的新需求、痛点与延后想法统一记入 [docs/inbox.md](docs/inbox.md)（仅分 `待办` / `暂缓`，不维护现状副本，立项转入 Plan 或完工即删）。
+- **分支节奏（面向 `next` 主线）**：仅 Tier 2 多波 / 跨层 / 跨会话任务在 `next` 之上建立 `plan/<topic>` 分支（与 `docs/plan-<topic>.md` 同名）；Tier 0 / Tier 1 小修直接提交 `next`。
 - **Tier 0 · 日常小修**（单模块 bugfix / 补测试）：**零文档仪式**，不改 Spec、不建 `plan/notes`。
-- **Tier 1 · 单波契约改动**：同提交更新对应 1 份域 Spec，并全查所有同类消费点。
-- **Tier 2 · 多波跨层改造**：创建 `docs/plan-<topic>.md` 与流式笔记 `docs/plan-<topic>-notes.md`；完工回写所属域 Spec 后 `git rm` 二者（确未清偿的活跃残债附位置锚点与偿还条件迁入对应 Spec 文末 `## 变更决策与待偿债务`，清偿即删行）。
+- **Tier 1 · 单波契约改动**：同提交更新 1 份对应域 Spec，并全查所有同类消费点。
+- **Tier 2 · 多波跨层 / 跨会话 / 需分阶段审批**：
+  - 立项先建 `docs/plan-<topic>.md`（约定 `topic` 不以 `-notes` 结尾），正文含**唯一**整行状态声明 `> 状态：评审中` 或 `> 状态：施工中`、目标与非目标、分波清单（checkbox）、验收标准（自动验证与人工确认单列）。
+  - 批准开工切换为 `> 状态：施工中` 后，再建配对 `docs/plan-<topic>-notes.md`（顶部 `## 待跟进` 作为施工期非阻塞审查意见唯一清算口，下接原有 4 段：`## 偏离与调整`、`## 债务记录`、`## 意外发现`、`## 阻塞根因`）。
+  - 活动 `plan` 与 `notes` 的状态及配对由 [spec-guard.test.ts](tests/architecture/spec-guard.test.ts) 校验；不设 `docs/rules/`、`docs/templates/`、`docs/adr/`、`docs/archive/`。
+- **收口与追溯**：自动验证与约定人工确认均通过后，将长期架构决策与未偿残债（附 `文件#符号` 锚点与偿还条件）回写所属域 Spec 文末 `## 变更决策与待偿债务`；确认施工正文已入 Git 历史后，通过**独立收尾提交** `git rm` 删除 `plan` 与 `notes`（commit body 简记 3–5 行交付结论 / 关键偏离 / 迁出项；历史正文经 `git log --diff-filter=D -- "docs/plan-*.md"` 与 `git show <删除提交>^:<路径>` 查回；若采用 squash 合并须留意保留过程记录）。
 
 ```markdown
 <!-- Tier 2 plan/notes 最小骨架（按需选用） -->
 # plan-<topic>
-- 目标与范围 / 验收标准 / 分波清单（checkbox）
+> 状态：评审中
 
-# plan-<topic>-notes（仅 4 段，流式追加，完工回写 Spec 后 git rm）
+## 目标与非目标
+## 分波清单（checkbox）
+## 验收标准（自动验证 / 人工确认单列）
+
+# plan-<topic>-notes（开工切为「施工中」后创建，完工回写 Spec 后 git rm）
+## 待跟进
 ## 偏离与调整
 ## 债务记录（文件#符号 + 偿还条件）
 ## 意外发现
 ## 阻塞根因
 ```
+
+## 原型预审触发线
+
+> 与文档 Tier 解耦，按改动性质按需触发。
+
+- **UI 改动（布局 / 信息架构 / 新交互决策）**：强制先看样确认。常态 UI 迭代运行 `pnpm run ui:preview`（`scripts/ui-preview.ts`）生成 `dev-temp/board-preview.html`，基于正式 `mountReactBoard` 离线 Mock 看样验证；颠覆性新布局或 A-B 方向探索允许在 `dev-temp/ui-prototypes/<topic>.html` 写一次性单文件 HTML 样板，拍板转正式代码后即废弃，不建常驻 `docs/ui-prototypes/`。
+- **非 UI 协议 / 状态机改动**：先写「输入 / 预期转移 / 禁止行为」契约表（内联进 Plan 或 `dev-temp/contracts/`）并配合 `node:test` 单测预审。
 
 ## 目录结构
 
@@ -62,7 +79,7 @@ agy-overseer/
 ├── pnpm-workspace.yaml       # packages/* 工作区声明
 ├── tsconfig.base.json / tsconfig.node.json / tsconfig.json
 ├── .github/                  # CI、Release 工作流与 Issue/PR 模板
-├── docs/specs/               # 4 份活体域 Spec（与本表双向守卫）
+├── docs/                     # inbox.md（需求收件箱）与 specs/（4 份活体域 Spec，与本表双向守卫）
 ├── plugin/                   # 插件静态源资产（plugin.json / mcp_config.json / rules / skills）
 ├── packages/                 # 7 包单向 DAG workspace
 │   ├── protocol/             # @ovsr/protocol（零 node:* / 零 DOM；含 ./ui 与 ./tools）
@@ -71,8 +88,8 @@ agy-overseer/
 │   ├── drivers/              # @ovsr/drivers（agy-acp / codex-gpt / hermes-acp / worktrees / source-context）
 │   ├── sidecar/              # @ovsr/sidecar（CaseEngine / SidecarService / peer-inline / entry & bin）
 │   ├── mcp/                  # @ovsr/mcp（stdio MCP Server / wait / submit_wait / peer-server / entry & bin）
-│   └── ui/                   # @ovsr/ui（8+1 纯浏览器零框架看板，独立 browser tsconfig）
-├── scripts/                  # build.ts / release.ts / version.ts / zip.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
+│   └── ui/                   # @ovsr/ui（React 19 最小渲染层 + 纯 .ts 逻辑内核，独立 browser tsconfig）
+├── scripts/                  # build.ts / ui-preview.ts / release.ts / version.ts / zip.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
 └── tests/                    # architecture / unit / integration / system / live / support
 ```
 
@@ -81,11 +98,12 @@ agy-overseer/
 ```bash
 pnpm run typecheck      # 三分层 tsc --noEmit 全仓类型检查
 pnpm run version:check  # 根/协议/7 子包/plugin.json 版本同步与规范键校验
-pnpm run test:spec      # 仅运行 Spec 索引与路径守卫
+pnpm run test:spec      # 活体 Spec 索引、活动 Plan/Notes 与路径/链接守卫
 pnpm run test:portable  # 跨平台纯逻辑单测（protocol + ui）
 pnpm test               # 架构守卫 + 全部单元测试（离线）
 pnpm run test:all       # 全量离线测试（architecture + unit + integration + system）
 pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
+pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
 pnpm run live           # 隔离实机联调（仅 --profile=next，独立于离线 CI）
 ```

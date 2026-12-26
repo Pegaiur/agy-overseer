@@ -3,6 +3,8 @@
 import {
   ContractError,
   ERROR_CODES,
+  checkDriverCapabilityRequirements,
+  narrowDriverCapabilitiesWithWarnings,
   type DriverCapabilitiesRequirement,
   type DriverProbeOptionsPort,
   type DriverProbeResult,
@@ -120,102 +122,7 @@ export function intersectCapabilities(
   staticCaps: DriverStaticCapabilities,
   probedCaps?: PartialDriverCapabilities,
 ): { readonly capabilities: DriverStaticCapabilities; readonly warnings: readonly string[] } {
-  if (!probedCaps) {
-    return { capabilities: staticCaps, warnings: [] };
-  }
-
-  const warnings: string[] = [];
-
-  const narrowBool = (
-    key: 'inlinePeer' | 'resumeSession' | 'supportsImages' | 'supportsWorktree',
-  ): boolean => {
-    const sVal = staticCaps[key];
-    const pVal = probedCaps[key];
-    if (pVal === undefined) return sVal;
-    if (!sVal && pVal) {
-      warnings.push(`capability_${key}_widening_ignored`);
-      return false;
-    }
-    if (sVal && !pVal) {
-      warnings.push(`capability_${key}_narrowed`);
-      return false;
-    }
-    return sVal && pVal;
-  };
-
-  let stop = staticCaps.stop;
-  if (probedCaps.stop !== undefined && probedCaps.stop !== staticCaps.stop) {
-    stop = null;
-    warnings.push(
-      `capability_stop_conflict:${String(staticCaps.stop)}!=${String(probedCaps.stop)}`,
-    );
-  }
-
-  let memoryIsolation = staticCaps.memoryIsolation;
-  if (
-    probedCaps.memoryIsolation !== undefined &&
-    probedCaps.memoryIsolation !== staticCaps.memoryIsolation
-  ) {
-    memoryIsolation = 'none';
-    warnings.push(
-      `capability_memoryIsolation_conflict:${staticCaps.memoryIsolation}!=${probedCaps.memoryIsolation}`,
-    );
-  }
-
-  let defaultMemoryScope = staticCaps.defaultMemoryScope;
-  if (memoryIsolation === 'none') {
-    defaultMemoryScope = null;
-  } else if (
-    probedCaps.defaultMemoryScope !== undefined &&
-    probedCaps.defaultMemoryScope !== staticCaps.defaultMemoryScope
-  ) {
-    defaultMemoryScope = null;
-    warnings.push('capability_defaultMemoryScope_conflict');
-  }
-
-  const capabilities: DriverStaticCapabilities = Object.freeze({
-    adapter: staticCaps.adapter,
-    role: staticCaps.role,
-    stop,
-    inlinePeer: narrowBool('inlinePeer'),
-    resumeSession: narrowBool('resumeSession'),
-    supportsImages: narrowBool('supportsImages'),
-    supportsWorktree: narrowBool('supportsWorktree'),
-    memoryIsolation,
-    defaultMemoryScope,
-  });
-
-  return { capabilities, warnings };
-}
-
-function checkRequirements(
-  caps: DriverStaticCapabilities,
-  required?: DriverCapabilitiesRequirement,
-): string[] {
-  if (!required) return [];
-  const unsatisfied: string[] = [];
-  if (required.inlinePeer === true && !caps.inlinePeer) {
-    unsatisfied.push('inlinePeer');
-  }
-  if (required.resumeSession === true && !caps.resumeSession) {
-    unsatisfied.push('resumeSession');
-  }
-  if (required.supportsImages === true && !caps.supportsImages) {
-    unsatisfied.push('supportsImages');
-  }
-  if (required.supportsWorktree === true && !caps.supportsWorktree) {
-    unsatisfied.push('supportsWorktree');
-  }
-  if (required.stop !== undefined && caps.stop !== required.stop) {
-    unsatisfied.push(`stop:${required.stop}`);
-  }
-  if (
-    required.memoryIsolation !== undefined &&
-    caps.memoryIsolation !== required.memoryIsolation
-  ) {
-    unsatisfied.push(`memoryIsolation:${required.memoryIsolation}`);
-  }
-  return unsatisfied;
+  return narrowDriverCapabilitiesWithWarnings(staticCaps, probedCaps);
 }
 
 function assertValidDriverId(id: string): string {
@@ -563,7 +470,7 @@ export class DriverRegistry implements DriverRegistryPort {
         if (candProbe && !candProbe.available) continue;
         const candStatic = this.getCapabilities(candidateId);
         const candEffective = intersectCapabilities(candStatic, candProbe?.capabilities).capabilities;
-        if (checkRequirements(candEffective, options.required).length === 0) {
+        if (checkDriverCapabilityRequirements(candEffective, options.required).length === 0) {
           candidates.push(candidateId);
         }
       }
@@ -594,7 +501,7 @@ export class DriverRegistry implements DriverRegistryPort {
       };
     }
 
-    const unsatisfied = checkRequirements(intersected.capabilities, options.required);
+    const unsatisfied = checkDriverCapabilityRequirements(intersected.capabilities, options.required);
     if (unsatisfied.length > 0) {
       const candidates = findCandidates();
       return {

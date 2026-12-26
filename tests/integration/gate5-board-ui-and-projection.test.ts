@@ -1,31 +1,58 @@
-// tests/integration/gate5-board-ui-and-projection.test.ts — Gate 5 端到端闭环：真实 Sidecar -> MCP 10 工具 -> 真实 mountBoard、4 类出点、盲审/临时遮罩、wait superseded 与 13 字段错误透传
+// tests/integration/gate5-board-ui-and-projection.test.ts — Gate 5 端到端闭环：真实 Sidecar -> MCP 10 工具 -> React 19 BoardApp + controller/lifecycle、4 类出点、盲审/临时遮罩、wait superseded 与 14 字段错误透传
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
 import { ERROR_CODES, SUGGESTED_ACTION_LABELS } from '@ovsr/protocol';
 import { createRuntimeLayout, realpathSafe } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { DriverRegistry, createFakeDriver } from '@ovsr/drivers';
 import { startSidecar, type OpenTargetRequest } from '@ovsr/sidecar';
 import { createMcpServer } from '@ovsr/mcp';
-import { mountBoard, type McpAppLike, type McpToolResultLike } from '@ovsr/ui';
+import type { McpAppLike, McpToolResultLike, MountBoardOptions } from '@ovsr/ui';
 import { createNonWorkerEnv } from '../support/test-env.ts';
-import { MemDocument, MemWindow, findAll } from '../support/mem-dom.ts';
+import {
+  createReactDomTestEnv,
+  flushReactDom,
+  waitForDomCondition,
+} from '../support/react-dom-env.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_PKG_DIR = path.resolve(__dirname, '..', '..', 'packages', 'ui');
 
 function makeTempDir(prefix: string): string {
   return realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-async function waitUntil(pred: () => boolean, timeoutMs = 5_000, msg = '等待超时'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(msg);
+async function loadMountReactBoard(): Promise<(options?: MountBoardOptions) => Promise<() => void>> {
+  const bundled = await esbuild.build({
+    stdin: {
+      contents: "export { mountReactBoard } from './src/react-mount.tsx';",
+      resolveDir: UI_PKG_DIR,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    jsx: 'automatic',
+    banner: {
+      js: `import { createRequire as __ovsrReq } from 'node:module'; const require = __ovsrReq(${JSON.stringify(pathToFileURL(path.join(UI_PKG_DIR, 'package.json')).href)});`,
+    },
+    define: { 'process.env.NODE_ENV': '"production"' },
+    write: false,
+  });
+  const compiledJs = bundled.outputFiles[0]?.text ?? '';
+  assert.ok(compiledJs.length > 0, 'esbuild 应输出 Gate 5 mountReactBoard 模块');
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(compiledJs, 'utf8').toString('base64')}`;
+  const mod = (await import(dataUrl)) as {
+    mountReactBoard: (options?: MountBoardOptions) => Promise<() => void>;
+  };
+  return mod.mountReactBoard;
 }
 
 async function callMcpTool(
@@ -44,7 +71,10 @@ async function callMcpTool(
   return resp.result as McpToolResultLike;
 }
 
-test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏蔽、临时线程遮罩、4 类 data-exit-class、unresolvedRunIds 与 open_scene/stop）', async () => {
+test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard 真实挂载与交互点击（盲审屏蔽、临时线程遮罩、4 类 data-exit-class、unresolvedRunIds 与 open_scene/stop）', async () => {
+  const domEnv = createReactDomTestEnv(1200);
+  const mountReactBoard = await loadMountReactBoard();
+
   const dir = makeTempDir('ovsr-gate5-int-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -82,7 +112,6 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       `INSERT INTO posts (case_id, segment, kind, from_member, to_members_json, ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at)
        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '2026-01-01T00:02:00.000Z')`,
     );
-    // 4 类结构化 exit 写入各自当前段 control 帖（满足 CHECK: control 必带 request_id 与 receipt_json）
     insPost.run('case-conv', 1, 'control', 'host', null, null, 'req-seed-conv', JSON.stringify({ exit: { class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult' } } }), '{}');
     const solicitId = Number(
       insPost.run('case-ruling', 1, 'question', 'host', null, null, null, JSON.stringify({ independentReview: true, question: '请盲审' }), null).lastInsertRowid,
@@ -129,6 +158,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
   });
 
   let rpcId = 100;
+  const calledToolInvocations: Array<{ name: string; args: Record<string, unknown> }> = [];
   const calledTools: string[] = [];
   const bridgeApp: McpAppLike = {
     async connect() {
@@ -138,28 +168,39 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       return { serverTools: {} };
     },
     getHostContext() {
-      return { theme: 'dark', availableDisplayModes: ['inline', 'fullscreen'] };
+      return { theme: 'dark' };
     },
     async callServerTool({ name, arguments: args }) {
+      const normalizedArgs = (args ?? {}) as Record<string, unknown>;
       calledTools.push(name);
-      return await callMcpTool(mcp, ++rpcId, name, (args ?? {}) as Record<string, unknown>);
+      calledToolInvocations.push({ name, args: normalizedArgs });
+      return await callMcpTool(mcp, ++rpcId, name, normalizedArgs);
     },
   };
 
-  const doc = new MemDocument();
-  const win = new MemWindow(1200);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
   let cleanup: (() => void) | undefined;
 
   try {
-    // 1. 先经真实 MCP open_board 获取 bootstrap 并通过 mountBoard 挂载真实 UI
+    // 1. 经真实 MCP open_board 获取 bootstrap 并调用真实 mountReactBoard 挂载 React 19 <BoardApp />
     const bootRes = await callMcpTool(mcp, 1, 'overseer_open_board', {});
-    cleanup = await mountBoard({ app: bridgeApp, root, doc, win });
+    cleanup = await mountReactBoard({
+      app: bridgeApp,
+      doc: domEnv.doc,
+      win: domEnv.win,
+      root: domEnv.root,
+    });
     bridgeApp.ontoolresult?.(bootRes);
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector('article[data-case-id="case-interrupted"]')),
+      '初始渲染 4 类 Case 卡片',
+    );
 
     // 验证 UI 仅调用合法看板工具
     assert.equal(calledTools.includes('overseer_board_list'), true);
+
+    const boardEl = domEnv.root.querySelector('[data-renderer="react19"]');
+    assert.ok(boardEl, '必须通过 mountReactBoard 真实渲染 data-renderer="react19"');
+    assert.equal(boardEl.getAttribute('data-layout'), 'wide');
 
     // 验证 4 类 data-exit-class 卡片全部正确渲染
     for (const [cid, expectedClass] of [
@@ -168,74 +209,162 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       ['case-fault', 'fault'],
       ['case-interrupted', 'interrupted'],
     ] as const) {
-      const card = findAll(root, (el) => el.getAttribute('data-case-id') === cid)[0];
+      const card = domEnv.root.querySelector(`article[data-case-id="${cid}"]`);
       assert.ok(card, `应渲染 Case 卡片 ${cid}`);
       assert.equal(card.getAttribute('data-exit-class'), expectedClass);
     }
 
     // 验证全屏文本绝不泄露盲审正文或临时线程 ID
-    const initialText = root.collectText();
+    const initialText = domEnv.root.collectText();
     assert.equal(initialText.includes('SECRET_BLIND_PREVIEW'), false);
     assert.equal(initialText.includes('SECRET_ACTIVITY_TEXT'), false);
     assert.equal(initialText.includes('thr_ephem_hidden_9999'), false);
 
-    // 验证临时线程 Run 卡不亮现场按钮
-    const ephemSceneBtns = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'open-scene-run' && el.getAttribute('data-run-id') === 'run-ephem-g5',
+    // 验证真实展开母协作已结束运行折叠条后，点击嵌套临时线程 Run 详情切换到 run-ephem-g5、渲染「临时轮」徽章且绝不亮「打开现场」按钮、绝不暴露 threadId
+    const toggleConvRunsBtn = domEnv.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-conv"]');
+    assert.ok(toggleConvRunsBtn, 'case-conv 必须渲染下属已结束运行折叠条');
+    toggleConvRunsBtn.click();
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector('article[data-run-id="run-ephem-g5"]')),
+      '展开 case-conv 折叠条渲染临时线程 Run 行',
     );
-    assert.equal(ephemSceneBtns.length, 0);
+    const ephemCard = domEnv.root.querySelector('article[data-run-id="run-ephem-g5"]');
+    assert.ok(ephemCard, '列表必须渲染临时线程 Run 卡片');
+    assert.equal(ephemCard.getAttribute('data-nested-run'), 'true');
+    ephemCard.click();
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector('[data-detail-run-id="run-ephem-g5"]')),
+      '点击选中 run-ephem-g5 详情',
+    );
+    const ephemDetail = domEnv.root.querySelector('[data-detail-run-id="run-ephem-g5"]')!;
+    const ephemDetailText = ephemDetail.collectText();
+    assert.ok(ephemDetailText.includes('临时轮'));
+    assert.equal(
+      ephemDetail.querySelector('[data-action="detail-open-scene"]'),
+      null,
+      '临时线程 Run 绝不得亮打开现场按钮',
+    );
+    assert.equal(ephemDetailText.includes('thr_ephem_hidden_9999'), false);
 
-    // 2. 点击选中 case-ruling（盲审）验证详情时间线绝不泄露答卷正文，且内嵌 Run 携带精确 triggerPostId
-    const selectRulingBtn = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-ruling',
-    )[0]!;
-    selectRulingBtn.click();
-    await waitUntil(() => calledTools.includes('overseer_board_detail'), 5_000, '等待选中 case-ruling 详情加载超时');
-    assert.equal(root.collectText().includes('SECRET_BLIND_POST_BODY'), false);
+    // 2. 真实点击 case-ruling（盲审）验证概览、时间线与运行 Tab 真实切换、内容节点就绪且绝不泄露答卷正文
+    const rulingCard = domEnv.root.querySelector('article[data-case-id="case-ruling"]');
+    assert.ok(rulingCard);
+    rulingCard.click();
+    await waitForDomCondition(
+      () =>
+        Boolean(domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')) &&
+        calledTools.includes('overseer_board_detail'),
+      '点击选中 case-ruling 详情',
+    );
+    const tabExpectations: ReadonlyArray<{
+      readonly tab: 'overview' | 'timeline' | 'runs';
+      readonly ready: () => boolean;
+    }> = [
+      {
+        tab: 'overview',
+        ready: () =>
+          (domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')?.collectText() ?? '').includes('协作概要'),
+      },
+      {
+        tab: 'timeline',
+        ready: () =>
+          Boolean(domEnv.root.querySelector('[data-detail-case-id="case-ruling"] .ov-case-post-list')) &&
+          (domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')?.collectText() ?? '').includes('请盲审'),
+      },
+      {
+        tab: 'runs',
+        ready: () =>
+          domEnv.root
+            .querySelector('[data-detail-case-id="case-ruling"] [data-embedded-run-id="run-blind-g5"]')
+            ?.getAttribute('data-blind-hidden') === 'true',
+      },
+    ];
+    for (const { tab, ready } of tabExpectations) {
+      const tabBtn = domEnv.root.querySelector(`button[data-case-tab="${tab}"]`);
+      assert.ok(tabBtn, `盲审 Case 详情应存在 ${tab} Tab`);
+      tabBtn.click();
+      await waitForDomCondition(
+        () => tabBtn.getAttribute('aria-selected') === 'true' && ready(),
+        `切换 case-ruling ${tab} Tab 并渲染对应内容`,
+      );
+      const detailText = domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')!.collectText();
+      assert.equal(detailText.includes('SECRET_BLIND_POST_BODY'), false, `盲审 Case(${tab}) 绝不得泄露答卷正文`);
+      assert.equal(detailText.includes('SECRET_BLIND_PREVIEW'), false);
+    }
     const rulingDetailResp = await callMcpTool(mcp, 48, 'overseer_board_detail', { caseId: 'case-ruling' });
-    const rulingEmbeddedRuns = (rulingDetailResp.structuredContent?.['data'] as { runs: Array<Record<string, unknown>> }).runs;
-    assert.equal(typeof rulingEmbeddedRuns[0]?.['triggerPostId'], 'number', 'board_detail({caseId}).runs[] 必须携带 triggerPostId');
+    const rulingEmbeddedRuns = (
+      rulingDetailResp.structuredContent?.['data'] as { runs: Array<Record<string, unknown>> }
+    ).runs;
+    assert.equal(
+      typeof rulingEmbeddedRuns[0]?.['triggerPostId'],
+      'number',
+      'board_detail({caseId}).runs[] 必须携带 triggerPostId',
+    );
 
-    // 3. 点击选中 case-fault 验证 unresolvedRunIds、建议动作中文徽章与 .ov-case-occupancy 独立占位区
-    const selectFaultBtn = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-fault',
-    )[0]!;
-    selectFaultBtn.click();
-    await waitUntil(() => root.collectText().includes('未停稳占位 1 项'), 5_000, '等待 case-fault 占位区渲染超时');
-    const faultText = root.collectText();
-    assert.ok(faultText.includes('未停稳占位 1 项'));
+    // 3. 真实点击 case-fault 验证 unresolvedRunIds、建议动作中文徽章与 .ov-case-occupancy 独立占位区（无自动清除按钮）
+    const faultCard = domEnv.root.querySelector('article[data-case-id="case-fault"]');
+    assert.ok(faultCard);
+    faultCard.click();
+    await waitForDomCondition(
+      () =>
+        Boolean(domEnv.root.querySelector('[data-detail-case-id="case-fault"]')) &&
+        Boolean(domEnv.root.querySelector('section[data-occupancy-section="true"]')),
+      '点击选中 case-fault 详情与占位区',
+    );
+    const faultDetail = domEnv.root.querySelector('[data-detail-case-id="case-fault"]')!;
+    const faultText = faultDetail.collectText();
     assert.ok(faultText.includes('run-unk-1'));
     assert.ok(faultText.includes(SUGGESTED_ACTION_LABELS.release));
-    assert.ok(findAll(root, (el) => el.getAttribute('data-occupancy-section') === 'true').length >= 1);
+    assert.ok(domEnv.root.collectText().includes('未停稳占位 1'));
+    const occSection = faultDetail.querySelector('section[data-occupancy-section="true"]');
+    assert.ok(occSection, '必须渲染独立占位区 .ov-case-occupancy');
+    assert.equal(occSection.querySelectorAll('button').length, 0, '占位区严禁自动清除按钮');
 
-    // 4. 点击打开现场（case-conv）验证真实打通 MCP overseer_open_scene -> Sidecar openTarget
-    const sceneBtn = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'open-scene-case' && el.getAttribute('data-case-id') === 'case-conv',
-    )[0]!;
-    sceneBtn.click();
-    await waitUntil(() => opened.length === 1, 5_000, '等待打开现场回调超时');
-    assert.equal(opened.length, 1);
-    assert.equal(opened[0]!.kind, 'workspace');
-
-    // 4b. 点击停止协作（case-interrupted）验证真实 UI -> MCP overseer_stop -> Sidecar 完整停止闭环
-    const stopCaseBtn = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'stop-case' && el.getAttribute('data-case-id') === 'case-interrupted',
-    )[0]!;
-    stopCaseBtn.click();
-    await waitUntil(
-      () => calledTools.includes('overseer_stop') && root.collectText().includes('已提交停止协作：case-interrupted'),
-      5_000,
-      '等待停止协作回执渲染超时',
+    // 4. 真实点击 case-conv 卡片与详情「打开现场」按钮，验证 UI -> MCP overseer_open_scene(case-conv) -> Sidecar openTarget
+    const convCard = domEnv.root.querySelector('article[data-case-id="case-conv"]');
+    assert.ok(convCard);
+    convCard.click();
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector('[data-detail-case-id="case-conv"]')),
+      '点击选中 case-conv 详情',
     );
-    assert.equal(calledTools.includes('overseer_stop'), true, 'UI 停止操作必须真实调用 MCP overseer_stop');
-    assert.ok(root.collectText().includes('已提交停止协作：case-interrupted'));
+    const openSceneBtn = domEnv.root.querySelector(
+      '[data-detail-case-id="case-conv"] button[data-action="detail-open-scene-case"]',
+    );
+    assert.ok(openSceneBtn, 'case-conv 详情必须渲染可点击的「打开现场」按钮');
+    assert.equal(openSceneBtn.getAttribute('data-case-id'), 'case-conv');
+    openSceneBtn.click();
+    await waitForDomCondition(() => opened.length === 1, '等待 overseer_open_scene 到达 openTarget');
+    assert.equal(opened[0]!.kind, 'workspace');
+    assert.ok(
+      calledToolInvocations.some((c) => c.name === 'overseer_open_scene' && c.args['caseId'] === 'case-conv'),
+      '点击打开现场必须精确向 MCP 传入目标 caseId=case-conv',
+    );
 
-    // 5. 验证 overseer_wait 旧段 superseded 不串入新段 exit（case-fault 当前 segment=2，查询 .s1 必返 superseded 且无新段 exit）
+    // 4b. 真实点击 case-interrupted 卡片与详情「停止协作」按钮，验证 UI -> MCP overseer_stop(case-interrupted) -> Sidecar 完整停止闭环
+    const interruptedCard = domEnv.root.querySelector('article[data-case-id="case-interrupted"]');
+    assert.ok(interruptedCard);
+    interruptedCard.click();
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector('[data-detail-case-id="case-interrupted"]')),
+      '点击选中 case-interrupted 详情',
+    );
+    const stopCaseBtn = domEnv.root.querySelector(
+      '[data-detail-case-id="case-interrupted"] button[data-action="detail-stop-case"]',
+    );
+    assert.ok(stopCaseBtn, 'case-interrupted 详情必须渲染可点击的「停止协作」按钮');
+    assert.equal(stopCaseBtn.getAttribute('data-case-id'), 'case-interrupted');
+    stopCaseBtn.click();
+    await waitForDomCondition(
+      () => domEnv.root.collectText().includes('已提交停止协作：case-interrupted'),
+      '等待 overseer_stop 反馈横幅',
+    );
+    assert.ok(
+      calledToolInvocations.some((c) => c.name === 'overseer_stop' && c.args['caseId'] === 'case-interrupted'),
+      '点击 UI 停止按钮必须真实向 MCP overseer_stop 传入 caseId=case-interrupted',
+    );
+
+    // 5. 验证 overseer_wait 旧段 superseded 不串入新段 exit
     const waitOldSeg = await callMcpTool(mcp, 50, 'overseer_wait', {
       targets: [{ kind: 'case', caseId: 'case-fault', waitId: 'case-fault.s1' }],
       mode: 'any',
@@ -247,8 +376,8 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
     assert.equal(waitData.items[0]?.['state'], 'superseded');
     assert.equal(waitData.items[0]?.['exit'], undefined, 'superseded 旧段绝不得串入新段 exit');
 
-    // 6. 验证封闭 13 字段错误透传契约（仅允许 13 规范字段，严禁越界键，且透传 unresolvedRunIds/reason/next）
-    const allowed13ErrorKeys = new Set([
+    // 6. 验证封闭 14 字段错误透传契约
+    const allowed14ErrorKeys = new Set([
       'code',
       'message',
       'next',
@@ -259,6 +388,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
       'accepted',
       'candidates',
       'conflictingRunIds',
+      'conflictingCaseIds',
       'alternatives',
       'suggestedActions',
       'unresolvedRunIds',
@@ -271,9 +401,9 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
     assert.equal(typeof errObj['next'], 'string');
     assert.equal(errObj['reason'], 'run_not_found');
     assert.deepEqual(
-      Object.keys(errObj).filter((k) => !allowed13ErrorKeys.has(k)),
+      Object.keys(errObj).filter((k) => !allowed14ErrorKeys.has(k)),
       [],
-      '错误对象严禁出现 13 封闭字段外的越界键',
+      '错误对象严禁出现 14 封闭字段外的越界键',
     );
 
     const unresolvedErrRes = await callMcpTool(mcp, 52, 'overseer_case', {
@@ -289,12 +419,14 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> mountBoard（盲审屏�
     assert.equal(unresolvedErr['reason'], 'unresolved_runs');
     assert.deepEqual(unresolvedErr['unresolvedRunIds'], ['run-unk-1']);
     assert.deepEqual(
-      Object.keys(unresolvedErr).filter((k) => !allowed13ErrorKeys.has(k)),
+      Object.keys(unresolvedErr).filter((k) => !allowed14ErrorKeys.has(k)),
       [],
-      'STALE_CONTROL 错误对象严禁出现 13 封闭字段外的越界键',
+      'STALE_CONTROL 错误对象严禁出现 14 封闭字段外的越界键',
     );
   } finally {
     cleanup?.();
+    await flushReactDom(1);
+    domEnv.restoreGlobals();
     await sidecar.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

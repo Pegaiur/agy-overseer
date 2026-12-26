@@ -24,7 +24,10 @@ import {
   validateCaseInput,
   validateDispatchInput,
 } from './validation.ts';
-import type { WaitQueryBackend } from './wait-orchestrator.ts';
+import {
+  formatUnresolvedUnknownSummary,
+  type WaitQueryBackend,
+} from './wait-orchestrator.ts';
 import {
   DEFAULT_POLL_FALLBACK_MS,
   DEFAULT_TIMEOUT_SEC,
@@ -229,6 +232,7 @@ function evaluateRunTargetItem(
     };
   }
   if (isTerminalRunStatus(run.status)) {
+    const unknownSummary = formatUnresolvedUnknownSummary(run, isBlindHidden);
     return {
       ref: runId,
       kind: 'run',
@@ -238,6 +242,7 @@ function evaluateRunTargetItem(
       segment: run.segment,
       status: run.status,
       ...(run.reason ? { reason: run.reason } : {}),
+      ...(unknownSummary ? { summary: unknownSummary } : {}),
       ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
     };
   }

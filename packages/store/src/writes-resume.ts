@@ -51,6 +51,7 @@ export interface ResumeCaseInput {
   readonly message?: string;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
+  readonly reason?: string;
   /** 可选单事务后继预留构建器：与 resumeCaseTx 共用同一 BEGIN IMMEDIATE 事务，失败整笔回滚零副作用。 */
   readonly buildReserveInput?: (ctx: {
     readonly caseId: string;
@@ -72,6 +73,7 @@ export interface ResumeCaseResult {
   readonly waitId: string;
   readonly extraRuns: number;
   readonly next: ResumeNextAction;
+  readonly reason?: string;
   readonly plan: ResolvedResumePlan;
   readonly runIds?: readonly string[];
   readonly broadcastPostId?: number;
@@ -88,6 +90,10 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
   const requestId = requireNonEmptyString(input.requestId, 'requestId');
   const caseId = requireNonEmptyString(input.caseId, 'caseId');
   const now = input.now ?? new Date().toISOString();
+  const normalizedReason =
+    typeof input.reason === 'string' && input.reason.trim().length > 0
+      ? input.reason.trim()
+      : undefined;
 
   if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'resume 必须提供 expectedRevision >= 1。', {
@@ -130,6 +136,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         waitId: String(r['waitId'] ?? `${existing.case_id}.s${existing.segment}`),
         extraRuns: Number(r['extraRuns'] ?? 0),
         next: (r['next'] as ResumeNextAction) ?? 'continue',
+        ...(typeof r['reason'] === 'string' && r['reason'].length > 0 ? { reason: r['reason'] } : {}),
         plan: r['plan'] as ResolvedResumePlan,
         ...(Array.isArray(r['runIds']) ? { runIds: r['runIds'] as string[] } : {}),
         ...(typeof r['broadcastPostId'] === 'number' ? { broadcastPostId: r['broadcastPostId'] } : {}),
@@ -406,6 +413,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         next: 'publish' as const,
         plan: pubPlan,
         broadcastPostId,
+        ...(normalizedReason ? { reason: normalizedReason } : {}),
         exit: pubExit,
       };
       db.prepare(
@@ -418,7 +426,13 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         caseRow.segment,
         broadcastPostId,
         requestId,
-        JSON.stringify({ action: 'resume', canonicalIntent: intentStr, plan: pubPlan, exit: pubExit }),
+        JSON.stringify({
+          action: 'resume',
+          canonicalIntent: intentStr,
+          ...(normalizedReason ? { reason: normalizedReason } : {}),
+          plan: pubPlan,
+          exit: pubExit,
+        }),
         JSON.stringify(pubReceipt),
         now,
       );
@@ -495,6 +509,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       extraRuns: resolvedPlan.extraRuns,
       next: resolvedPlan.next,
       plan: resolvedPlan,
+      ...(normalizedReason ? { reason: normalizedReason } : {}),
       ...(reservedRunIds !== undefined ? { runIds: reservedRunIds } : {}),
     };
 
@@ -511,6 +526,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         action: 'resume',
         canonicalIntent: intentStr,
         ...(input.message ? { message: input.message } : {}),
+        ...(normalizedReason ? { reason: normalizedReason } : {}),
         plan: resolvedPlan,
       }),
       JSON.stringify(receipt),

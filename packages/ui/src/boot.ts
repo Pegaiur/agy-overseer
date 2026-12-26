@@ -2,7 +2,8 @@
 
 import { App } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import { OVERSEER_VERSION, resolvePluginIdentity, type PluginProfile } from '@ovsr/protocol/ui';
-import { mountBoard, type McpAppLike, type UiDocumentLike, type UiElementLike, type UiWindowLike } from './index.ts';
+import type { McpAppLike, UiDocumentLike, UiElementLike, UiWindowLike } from './index.ts';
+import { mountReactBoard } from './react-mount.tsx';
 
 declare const __OVSR_BUILD_PROFILE__: PluginProfile | undefined;
 
@@ -22,7 +23,7 @@ function bootBoard(): void {
     version: OVERSEER_VERSION,
   });
 
-  void mountBoard({
+  void mountReactBoard({
     app: app as unknown as McpAppLike,
     root: root as unknown as UiElementLike,
     doc: document as unknown as UiDocumentLike,

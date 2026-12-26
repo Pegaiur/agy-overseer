@@ -173,6 +173,10 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
       assert.ok(notice.includes('Version 2.0, January 2004'));
       assert.ok(notice.includes('END OF TERMS AND CONDITIONS'));
       assert.ok(notice.includes('zod'));
+      assert.ok(notice.includes('`react`'));
+      assert.ok(notice.includes('`react-dom`'));
+      assert.ok(notice.includes('`scheduler`'));
+      assert.ok(notice.includes('Meta Platforms, Inc.'));
       assert.equal(notice.includes('W:/dev'), false);
       assert.equal(notice.includes('C:\\Users'), false);
 
@@ -194,14 +198,15 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
       assert.ok(html.includes(`data-profile="${profile}"`));
       assert.ok(html.includes(`data-resource-uri="${identity.boardResourceUri}"`));
       assert.ok(scripts[0]![1]!.includes('overseer_board_list'));
+      assert.ok(scripts[0]![1]!.includes('react19'));
       assert.equal(scripts[0]![1]!.includes('<!--'), false);
       assert.equal(styles[0]![1]!.includes('.ov-salon-'), false);
       new vm.Script(scripts[0]![1]!, { filename: `gate5-${profile}-board.js` });
+      assert.equal(/['"`]node:[a-z0-9_/-]+/i.test(html), false, 'board.html 严禁包含 node:* 模块字面量');
       for (const badToken of [
-        'node:',
-        'innerHTML',
         'outerHTML',
         'insertAdjacentHTML',
+        '.development.js',
         ...HOST_ONLY_TOOL_NAMES,
       ]) {
         assert.equal(html.includes(badToken), false, `board.html 严禁包含 ${badToken}`);

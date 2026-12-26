@@ -26,7 +26,12 @@ import { spawnAgyProcess } from './agy-acp.ts';
 import {
   CODEX_PREVIEW_MAX_CHARS,
   asRecord,
+  checkThreadContinuity,
+  extractThreadIdFromPayload,
+  isCodexThreadBusy,
   nonEmptyString,
+  parseAgentItemRecord,
+  type CodexAgentItemRecord,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
 
@@ -198,6 +203,90 @@ export async function initializeCodexTransport(
   await transport.sendNotification('initialized', {});
 }
 
+/** 独立只读补读单次连接（受共享硬截止约束，始终返回停稳证据）。 */
+export async function performCodexReadOnlyThreadRead(params: {
+  readonly targetThreadId: string;
+  readonly hardDeadlineAt: number;
+  readonly now: () => number;
+  readonly executable: string;
+  readonly cwd: string;
+  readonly baseEnv: Readonly<Record<string, unknown>>;
+  readonly platform: NodeJS.Platform;
+  readonly rpcTimeoutMs: number;
+  readonly stopBudgetMs: number;
+  readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
+  readonly spawnFn?: CodexSpawnFn;
+}): Promise<{ readonly rawRead: unknown; readonly stopEvidence: StopEvidence }> {
+  const remBeforeSpawn = params.hardDeadlineAt - params.now();
+  if (remBeforeSpawn <= 0) {
+    throw new Error('hard_deadline_exceeded');
+  }
+  const conn = spawnCodexConnection({
+    executable: params.executable,
+    cwd: params.cwd,
+    baseEnv: params.baseEnv,
+    platform: params.platform,
+    rpcTimeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remBeforeSpawn)),
+    stopBudgetMs: params.stopBudgetMs,
+    mode: 'readback',
+    buildSpawnSpec: params.buildSpawnSpec,
+    spawnFn: params.spawnFn,
+  });
+  let rawRead: unknown;
+  let readErr: unknown;
+  try {
+    const remInit = params.hardDeadlineAt - params.now();
+    if (remInit <= 0) throw new Error('hard_deadline_exceeded');
+    await initializeCodexTransport(conn.transport, Math.min(params.rpcTimeoutMs, Math.max(1, remInit)));
+    const remRead = params.hardDeadlineAt - params.now();
+    if (remRead <= 0) throw new Error('hard_deadline_exceeded');
+    rawRead = await conn.transport.request(
+      'thread/read',
+      { threadId: params.targetThreadId, includeTurns: true },
+      { timeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remRead)) },
+    );
+  } catch (err) {
+    readErr = err;
+  }
+  const stopEvidence = await conn.closeAndVerify('readback_done');
+  if (readErr !== undefined) {
+    throw Object.assign(readErr instanceof Error ? readErr : new Error(String(readErr)), {
+      readbackStopEvidence: stopEvidence,
+    });
+  }
+  return { rawRead, stopEvidence };
+}
+
+function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string[] {
+  const roots: string[] = [];
+  const pushUnique = (raw: unknown): void => {
+    const val = nonEmptyString(raw);
+    if (val && !roots.includes(val)) {
+      roots.push(val);
+    }
+  };
+  if (Array.isArray(p['roots'])) {
+    for (const entry of p['roots']) {
+      if (typeof entry === 'string') {
+        pushUnique(entry);
+      } else {
+        const rec = asRecord(entry);
+        if (rec) {
+          pushUnique(rec['path']);
+          pushUnique(rec['root']);
+          pushUnique(rec['rootPath']);
+          pushUnique(rec['cwd']);
+        }
+      }
+    }
+  }
+  pushUnique(p['root']);
+  pushUnique(p['rootPath']);
+  pushUnique(p['cwd']);
+  pushUnique(p['path']);
+  return roots;
+}
+
 export async function listAllDesktopProjects(
   transport: AcpTransport,
   rpcTimeoutMs: number,
@@ -212,19 +301,24 @@ export async function listAllDesktopProjects(
     );
     const rec = asRecord(res);
     if (!rec) break;
-    const rawItems = Array.isArray(rec['projects'])
-      ? rec['projects']
-      : Array.isArray(rec['items'])
-        ? rec['items']
-        : [];
+    const rawItems = Array.isArray(rec['data'])
+      ? rec['data']
+      : Array.isArray(rec['projects'])
+        ? rec['projects']
+        : Array.isArray(rec['items'])
+          ? rec['items']
+          : [];
     for (const item of rawItems) {
       const p = asRecord(item);
       if (!p) continue;
       const id = nonEmptyString(p['id']) ?? nonEmptyString(p['projectId']);
       if (!id) continue;
+      const roots = extractDesktopProjectRoots(p);
       projects.push({
         id,
         name: nonEmptyString(p['name']) ?? undefined,
+        ...(roots.length > 0 ? { roots } : {}),
+        root: nonEmptyString(p['root']) ?? undefined,
         rootPath: nonEmptyString(p['rootPath']) ?? undefined,
         cwd: nonEmptyString(p['cwd']) ?? undefined,
         path: nonEmptyString(p['path']) ?? undefined,
@@ -315,4 +409,135 @@ export function buildCodexCompletedOutcome(params: {
       evidence,
     },
   };
+}
+
+/** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
+export function validateCodexThreadReadState(params: {
+  readonly rawRead: unknown;
+  readonly expectedThreadId: string;
+  readonly externalActivityBeforeSend: boolean;
+  readonly expectedLastTurnId?: string | null;
+  readonly expectEmptyThreadHistory?: boolean;
+  readonly bindingPatch: Record<string, unknown>;
+  readonly stageLabel: string;
+}): { readonly ok: true } | { readonly ok: false; readonly outcome: DriverRunOutcomePort; readonly stopCause: string } {
+  const readTid = extractThreadIdFromPayload(params.rawRead);
+  if (!readTid || readTid !== params.expectedThreadId) {
+    return {
+      ok: false,
+      stopCause: 'thread_mismatch',
+      outcome: {
+        status: 'unknown',
+        reason: 'thread_mismatch',
+        message: `${params.stageLabel} thread/read 线程不匹配（expected=${params.expectedThreadId}, actual=${readTid ?? 'none'}）。`,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  if (params.externalActivityBeforeSend || isCodexThreadBusy(params.rawRead)) {
+    return {
+      ok: false,
+      stopCause: 'busy',
+      outcome: {
+        status: 'blocked',
+        reason: 'busy',
+        message: `${params.stageLabel}检测到目标 Codex 线程繁忙或存在外部活动，拒绝干扰外部写者。`,
+        preStartBlocked: true,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  const cont = checkThreadContinuity(params.rawRead, {
+    expectedLastTurnId: params.expectedLastTurnId,
+    expectEmptyThreadHistory: params.expectEmptyThreadHistory,
+  });
+  if (!cont.ok) {
+    return {
+      ok: false,
+      stopCause: 'external_thread_activity',
+      outcome: {
+        status: 'blocked',
+        reason: 'external_thread_activity',
+        message: cont.detail,
+        preStartBlocked: true,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  return { ok: true };
+}
+
+/** 提取 turn/completed 通知中的终稿项、兜底文本、终态与错误消息。 */
+export function parseCodexTurnCompletedNotification(params: Readonly<Record<string, unknown>>): {
+  readonly items: readonly CodexAgentItemRecord[];
+  readonly outputText: string | null;
+  readonly status: string;
+  readonly errorMessage: string | null;
+} {
+  const turnRec = asRecord(params['turn']) ?? params;
+  const items: CodexAgentItemRecord[] = [];
+  if (Array.isArray(turnRec['items'])) {
+    turnRec['items'].forEach((rawItem, idx) => {
+      const parsed = parseAgentItemRecord(rawItem, `turn-complete-item-${idx}`);
+      if (parsed) items.push(parsed);
+    });
+  }
+  const outputText = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
+  const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'completed';
+  const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);
+  const errorMessage = errRec && typeof errRec['message'] === 'string' ? errRec['message'] : null;
+  return { items, outputText, status, errorMessage };
+}
+
+/** 等待唤醒集合触发或超时，并在返回时清理定时器与监听。 */
+export function waitForCodexWakeOrTimeout(
+  ms: number,
+  wakeWaiters: Set<() => void>,
+  isAlreadyAwake: () => boolean,
+): Promise<void> {
+  if (ms <= 0 || isAlreadyAwake()) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const doneFn = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      wakeWaiters.delete(doneFn);
+      resolve();
+    };
+    const timer = setTimeout(doneFn, Math.max(1, Math.floor(ms)));
+    wakeWaiters.add(doneFn);
+  });
+}
+
+/** 探活期间并发竞速 thread/read 与实时唤醒信号（终帧/断线/熔断/新活动），并保证无泄漏监听与未捕获拒绝。 */
+export async function raceCodexProbeWithWake<T>(
+  probePromise: Promise<T>,
+  wakeWaiters: Set<() => void>,
+  isAlreadyAwake: () => boolean,
+): Promise<{ readonly kind: 'probe'; readonly ok: true; readonly res: T } | { readonly kind: 'probe'; readonly ok: false } | { readonly kind: 'wake' }> {
+  if (isAlreadyAwake()) {
+    void probePromise.catch(() => {});
+    return { kind: 'wake' };
+  }
+  let resolveWake: ((value: { readonly kind: 'wake' }) => void) | null = null;
+  const wakePromise = new Promise<{ readonly kind: 'wake' }>((resolve) => {
+    resolveWake = resolve;
+  });
+  const onWake = (): void => {
+    wakeWaiters.delete(onWake);
+    resolveWake?.({ kind: 'wake' });
+  };
+  wakeWaiters.add(onWake);
+  try {
+    return await Promise.race([
+      probePromise.then(
+        (res) => ({ kind: 'probe' as const, ok: true as const, res }),
+        () => ({ kind: 'probe' as const, ok: false as const }),
+      ),
+      wakePromise,
+    ]);
+  } finally {
+    wakeWaiters.delete(onWake);
+  }
 }

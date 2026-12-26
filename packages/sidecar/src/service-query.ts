@@ -3,9 +3,13 @@
 import {
   ContractError,
   ERROR_CODES,
+  QUERY_VIEW_LIMIT_BOUNDS,
+  findDisallowedQueryKeys,
+  isQueryViewName,
   type CaseState,
   type CaseTemplate,
   type DriverRegistryPort,
+  type QueryViewName,
   type RunStatus,
   type StorePort,
 } from '@ovsr/protocol';
@@ -29,8 +33,6 @@ function asOptBool(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
 }
 
-const QUERY_PROJECT_PATH_VIEWS = new Set(['projects', 'list', 'case_list']);
-
 function resolveQueryDetailMode(input: Record<string, unknown>): 'compact' | 'full' | undefined {
   const detail = asOptStr(input['detail']);
   const projection = asOptStr(input['projection']);
@@ -50,16 +52,9 @@ function resolveQueryDetailMode(input: Record<string, unknown>): 'compact' | 'fu
   return detail ?? projection;
 }
 
-function resolveQueryProjectPath(input: Record<string, unknown>, view: string): string | undefined {
+function resolveQueryProjectPath(input: Record<string, unknown>): string | undefined {
   const projectPath = asOptStr(input['projectPath']);
   if (projectPath === undefined) return undefined;
-  if (!QUERY_PROJECT_PATH_VIEWS.has(view)) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `query(${view}) 不支持 projectPath 筛选参数。`,
-      { reason: 'unsupported_project_path_view', details: { view } },
-    );
-  }
   if (asOptStr(input['projectId'])) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
@@ -70,7 +65,24 @@ function resolveQueryProjectPath(input: Record<string, unknown>, view: string): 
   return assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath');
 }
 
-/** 统一处理全部 10 个 overseer_query 视图（全出口经单一盲审过滤器输出，含热读 workers.json 与真实离线 reconcile）。 */
+function validateSidecarQueryLimit(view: QueryViewName, rawLimit: unknown): void {
+  if (rawLimit === undefined) return;
+  const bounds = QUERY_VIEW_LIMIT_BOUNDS[view];
+  if (!bounds) return;
+  if (
+    typeof rawLimit !== 'number' ||
+    !Number.isSafeInteger(rawLimit) ||
+    rawLimit < bounds.min ||
+    rawLimit > bounds.max
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `query(${view}) 的 limit 必须为 [${bounds.min}, ${bounds.max}] 范围内的整数。`,
+    );
+  }
+}
+
+/** 统一处理全部 10 个 overseer_query 视图（共用声明式视图参数白名单、全出口盲审过滤、热读 workers.json 与离线 reconcile）。 */
 export async function handleFullQueryView(params: {
   readonly input: Record<string, unknown>;
   readonly store: StorePort;
@@ -81,9 +93,28 @@ export async function handleFullQueryView(params: {
 }): Promise<unknown> {
   const { input, store, drivers, workersLoader, reconcileOptions, runsDir } = params;
   const fullStore = store as Partial<StoreHandle>;
-  const view = asOptStr(input['view']) ?? 'projects';
+  const rawView = asOptStr(input['view']) ?? 'projects';
+  if (!isQueryViewName(rawView)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `不支持的 query view=${rawView}。`, {
+      reason: 'unsupported_query_view',
+      details: { view: rawView },
+    });
+  }
+  const view = rawView;
+  const disallowedKeys = findDisallowedQueryKeys(view, input);
+  if (disallowedKeys.length > 0) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `query(${view}) 不支持参数：${disallowedKeys.join(', ')}`,
+      {
+        reason: 'unsupported_query_param',
+        details: { view, unknownKeys: disallowedKeys },
+      },
+    );
+  }
+  validateSidecarQueryLimit(view, input['limit']);
   const detailMode = resolveQueryDetailMode(input);
-  const projectPath = resolveQueryProjectPath(input, view);
+  const projectPath = resolveQueryProjectPath(input);
 
   switch (view) {
     case 'request': {
@@ -173,8 +204,18 @@ export async function handleFullQueryView(params: {
     }
 
     case 'list': {
+      let strictCaseId: string | undefined;
+      if (Object.prototype.hasOwnProperty.call(input, 'caseId') && input['caseId'] !== undefined) {
+        strictCaseId = asOptStr(input['caseId']);
+        if (!strictCaseId) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'query(list) 的 caseId 必须为非空字符串。', {
+            reason: 'invalid_case_id',
+          });
+        }
+      }
       if (fullStore.queryListRunsView) {
         return fullStore.queryListRunsView({
+          caseId: strictCaseId,
           projectId: asOptStr(input['projectId']),
           projectPath,
           conversationId: asOptStr(input['conversationId']),
@@ -188,7 +229,7 @@ export async function handleFullQueryView(params: {
         });
       }
       return store.listRuns({
-        caseId: asOptStr(input['caseId']),
+        caseId: strictCaseId,
         status: asOptStr(input['status']) as RunStatus | undefined,
         limit: asOptNum(input['limit']),
         cursor: asOptStr(input['cursor']),

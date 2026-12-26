@@ -16,12 +16,12 @@ import {
 } from './return-holds.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
-import { assertWriteLockAvailable } from './writes-case-multi.ts';
+import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import {
-  hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError, loadWorkspaceProbeById,
+  hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError,
   recordDeferredPeerFailure, resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
-import { formatTerminalRunActivityText } from './writes-settle.ts';
+import { formatTerminalRunActivityText, mergeResultWithForcedUnknownDiagnostics } from './writes-settle.ts';
 import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
 import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
@@ -126,6 +126,7 @@ export interface SettleAndAdvanceResult {
   readonly caseId: string;
   readonly runId: string;
   readonly runStatus: TerminalRunStatus;
+  readonly reason: string | null;
   readonly caseState: string;
   readonly revision: number;
   readonly currentV: number;
@@ -182,14 +183,14 @@ export function settleRunAndAdvanceWithSavepointTx(
   return runImmediateTransaction(db, () => {
     const run = db
       .prepare(
-        `SELECT id, case_id, segment, workspace_id, member_id, adapter, purpose, instance_id, status,
+        `SELECT id, case_id, segment, workspace_id, member_id, adapter, purpose, instance_id, status, reason,
                 send_state, started_at, turn_id, session_key, input_json, execution_json, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
       | {
           id: string; case_id: string; segment: number; workspace_id: string | null;
-          member_id: string; adapter: string; purpose: string; instance_id: string; status: string;
+          member_id: string; adapter: string; purpose: string; instance_id: string; status: string; reason: string | null;
           send_state: SendState; started_at: string | null; turn_id: string | null; session_key: string | null;
           input_json: string; execution_json: string; binding_json: string; result_json: string | null;
         }
@@ -223,9 +224,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
     const hasUnsettled = input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
 
-    let effectiveStatus: TerminalRunStatus = input.status;
-    let effectiveReason: string | null =
+    const preReason: string | null =
       reqCancelBefore && !isCancelledBeforeSend ? 'cancelled_after_send' : (input.reason ?? null);
+    let effectiveStatus: TerminalRunStatus = input.status;
+    let effectiveReason: string | null = preReason;
     if (hasUnsettled) {
       effectiveStatus = 'unknown';
       effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
@@ -237,6 +239,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       if (run.status === effectiveStatus) {
         return {
           caseId: caseRow.id, runId: run.id, runStatus: run.status as TerminalRunStatus,
+          reason: run.reason,
           caseState: caseRow.state, revision: caseRow.revision, currentV: caseRow.current_v,
           currentQ: caseRow.current_q, remainingRuns: caseRow.remaining_runs,
           deliveryPostId: null, replyPostId: null, broadcastPostId: null,
@@ -262,10 +265,10 @@ export function settleRunAndAdvanceWithSavepointTx(
       enforceConflictCheck: isUnknown,
       skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
     });
-    const mergedResult = mergePatchObject(parseJsonObject(run.result_json), {
-      ...(input.result ?? {}),
-      ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
-    });
+    const resultPatch = { ...(input.result ?? {}), ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}) };
+    const mergedResult = hasUnsettled && input.status !== 'unknown'
+      ? mergeResultWithForcedUnknownDiagnostics(parseJsonObject(run.result_json), resultPatch, { status: input.status, reason: preReason })
+      : mergePatchObject(parseJsonObject(run.result_json), resultPatch);
 
     db.prepare(
       `UPDATE runs SET status = ?, reason = ?, activity_text = ?, execution_json = ?, binding_json = ?,
@@ -328,7 +331,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     // 轮内 peer-ask 子 Run 结算绝不独立推进或改写 Case 状态（含 stoppedDuringSettlement 隔离）
     if (isInlinePeerChild || !isCurrentRunningSegment) {
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -348,7 +351,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       ).some((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] !== true);
       if (otherUnstoppedSiblings) {
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
           savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -373,7 +376,7 @@ export function settleRunAndAdvanceWithSavepointTx(
         { caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: stopFact }, now,
       );
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'waiting',
         revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: stopFact, idempotentReplay: false,
@@ -418,7 +421,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           solicitPostId: caseRow.current_q,
         });
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'running',
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
           savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -443,7 +446,7 @@ export function settleRunAndAdvanceWithSavepointTx(
         { caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: planErrFact }, now,
       );
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'waiting',
         revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: planErrFact, idempotentReplay: false,
@@ -454,7 +457,7 @@ export function settleRunAndAdvanceWithSavepointTx(
 
     if (!plan) {
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -536,14 +539,14 @@ export function settleRunAndAdvanceWithSavepointTx(
           { caseId: caseRow.id, state: targetState, revision: nextRev, exit: fact }, now,
         );
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: targetState,
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: targetState,
           revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
           savepointRolledBack: false, exitFact: fact, idempotentReplay: false,
         };
       }
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
         savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -659,15 +662,12 @@ export function settleRunAndAdvanceWithSavepointTx(
         const memoryKey = normalizedAdvBatch[i]!.memoryKey;
         const wsId = spec.workspaceId ?? run.workspace_id;
         if (spec.access === 'write' && wsId) {
-          const wsProbe = loadWorkspaceProbeById(db, wsId);
-          if (wsProbe) assertWriteLockAvailable(db, caseRow.id, wsProbe);
-          const lockRes = db
-            .prepare(
-              `UPDATE workspaces SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-               WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-            )
-            .run(newRunId, caseRow.id, now, wsId, caseRow.id);
-          if (Number(lockRes.changes) !== 1) throw new ContractError(ERROR_CODES.BUSY, '后继预留写锁冲突。', { reason: 'workspace_busy' });
+          acquireWorkspaceWriteLock(db, {
+            workspaceId: wsId,
+            caseId: caseRow.id,
+            runId: newRunId,
+            now,
+          });
         }
 
         const resolvedTurnContext = spec.turnContext
@@ -732,7 +732,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           solicitPostId: caseRow.current_q,
         });
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'running',
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
           savepointRolledBack: true, exitFact: null, idempotentReplay: false,
@@ -761,7 +761,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       );
 
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'waiting',
         revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
         savepointRolledBack: true, exitFact: waitFact, idempotentReplay: false,
@@ -769,7 +769,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     }
 
     return {
-      caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
+      caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'running',
       revision: caseRow.revision, currentV, currentQ, remainingRuns,
       deliveryPostId, replyPostId, broadcastPostId, reservedRunIds,
       savepointRolledBack: false, exitFact: null, idempotentReplay: false,

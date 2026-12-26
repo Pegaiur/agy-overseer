@@ -32,6 +32,10 @@ export {
   type ReplyPostLike,
 } from './source-context-helpers.ts';
 
+export const READONLY_TASK_BOUNDARY_HEADER = '[只读任务边界]';
+export const READONLY_TASK_BOUNDARY_SECTION =
+  `${READONLY_TASK_BOUNDARY_HEADER}\n当前任务为只读（access=read）：请仅执行读取、检索与分析，严禁修改工作区文件，避免执行写入操作或需要人工审批的命令。`;
+
 export type StaticGuideInput =
   | string
   | { readonly label?: string; readonly title?: string; readonly text: string };
@@ -63,6 +67,8 @@ export interface PrepareCaseContextInput {
   readonly omitStaticGuides?: boolean;
   readonly omitDeliveryPatchBody?: boolean;
   readonly deltaHeader?: string;
+  /** 任务访问权限：为 'read' 时在中性协作上下文中注入简洁的只读任务边界说明。 */
+  readonly access?: 'read' | 'write';
 }
 
 export interface PreparedCaseContextResult {
@@ -132,6 +138,11 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
   if (input.caseRecord.template) metaParts.push(`template=${input.caseRecord.template}`);
   if (input.caseRecord.segment !== undefined) metaParts.push(`segment=${input.caseRecord.segment}`);
   sections.push(`[协作上下文] ${metaParts.join(' · ')}`);
+
+  // 1b. 只读任务边界声明（提醒避免文件修改与需审批命令）
+  if (input.access === 'read') {
+    sections.push(READONLY_TASK_BOUNDARY_SECTION);
+  }
 
   // 2. 增量提示
   if (nonEmpty(input.deltaHeader)) {
@@ -662,7 +673,23 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
   };
 }
 
-/** 按 AGY 规则拼接最终提示词：有 rawPrompt 时前置剩余来源材料；无 rawPrompt 时按参考路径、来源材料、prompt/brief 拼接。 */
+const CONTEXT_END_MARKER = '=== 参考材料结束；以下为本次任务指令 ===';
+
+/** 幂等向中性/协作上下文注入只读任务边界说明（已存在则不重复注入）。 */
+export function injectReadonlyTaskBoundary(text: string): string {
+  if (text.includes(READONLY_TASK_BOUNDARY_HEADER)) return text;
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return READONLY_TASK_BOUNDARY_SECTION;
+  const markerIdx = text.indexOf(CONTEXT_END_MARKER);
+  if (markerIdx !== -1) {
+    const before = text.slice(0, markerIdx).replace(/\s+$/, '');
+    const after = text.slice(markerIdx);
+    return `${before}\n\n${READONLY_TASK_BOUNDARY_SECTION}\n\n${after}`;
+  }
+  return `${READONLY_TASK_BOUNDARY_SECTION}\n\n${text}`;
+}
+
+/** 按 AGY 规则拼接最终提示词：有 rawPrompt 时前置剩余来源材料；无 rawPrompt 时按参考路径、来源材料、prompt/brief 拼接；access==='read' 注入只读边界。 */
 export function assembleAgyPromptText(input: {
   readonly rawPrompt?: string;
   readonly prompt?: string;
@@ -670,26 +697,29 @@ export function assembleAgyPromptText(input: {
   readonly scope?: readonly string[];
   readonly entryPaths?: readonly string[];
   readonly wrappedContext?: string;
+  readonly access?: 'read' | 'write';
 }): string {
   const wrapped = input.wrappedContext?.trim() ?? '';
+  let assembled: string;
   if (typeof input.rawPrompt === 'string' && input.rawPrompt.trim().length > 0) {
-    return wrapped.length > 0 ? `${wrapped}\n\n${input.rawPrompt}` : input.rawPrompt;
+    assembled = wrapped.length > 0 ? `${wrapped}\n\n${input.rawPrompt}` : input.rawPrompt;
+  } else {
+    const parts: string[] = [];
+    if (Array.isArray(input.scope) && input.scope.length > 0) {
+      parts.push(`[参考路径]\n${input.scope.map((s) => `- ${s}`).join('\n')}`);
+    }
+    const entries = normalizeEntryPaths(input.entryPaths);
+    if (entries.length > 0) {
+      parts.push(`[必读契约与入口]\n${entries.join('\n')}`);
+    }
+    if (wrapped.length > 0) {
+      parts.push(wrapped);
+    }
+    const instruction = nonEmpty(input.prompt) ?? nonEmpty(input.brief) ?? '';
+    if (instruction.length > 0) {
+      parts.push(instruction);
+    }
+    assembled = parts.join('\n\n');
   }
-
-  const parts: string[] = [];
-  if (Array.isArray(input.scope) && input.scope.length > 0) {
-    parts.push(`[参考路径]\n${input.scope.map((s) => `- ${s}`).join('\n')}`);
-  }
-  const entries = normalizeEntryPaths(input.entryPaths);
-  if (entries.length > 0) {
-    parts.push(`[必读契约与入口]\n${entries.join('\n')}`);
-  }
-  if (wrapped.length > 0) {
-    parts.push(wrapped);
-  }
-  const instruction = nonEmpty(input.prompt) ?? nonEmpty(input.brief) ?? '';
-  if (instruction.length > 0) {
-    parts.push(instruction);
-  }
-  return parts.join('\n\n');
+  return input.access === 'read' ? injectReadonlyTaskBoundary(assembled) : assembled;
 }

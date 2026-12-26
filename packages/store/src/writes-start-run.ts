@@ -13,7 +13,7 @@ import {
   type StoreStartCasePortResult,
   type WorkspaceKind,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin } from '@ovsr/platform';
+import { foldPathKey } from '@ovsr/platform';
 import {
   mergePatchObject,
   parseJsonObject,
@@ -22,6 +22,7 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { findExistingWorkspaceRow } from './workspace-lookup.ts';
+import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -65,11 +66,49 @@ interface RunLifecycleRow {
   readonly send_state: SendState;
   readonly started_at: string | null;
   readonly turn_id: string | null;
+  readonly activity_text: string | null;
   readonly input_json: string;
   readonly binding_json: string;
   readonly execution_json: string;
+  readonly result_json: string | null;
   readonly session_key: string | null;
   readonly memory_key: string | null;
+}
+
+export const MAX_STORE_ACTIVITY_TEXT_CHARS = 256;
+const MAX_STORE_TOOL_EVENTS = 64;
+const DEFAULT_START_ACTIVITY_TEXTS: ReadonlySet<string> = new Set([
+  'prompt_sent',
+  'turn_started',
+  'starting',
+]);
+
+function normalizeStoreActivityText(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').trim();
+  if (cleaned.length === 0) return null;
+  if (cleaned.length <= MAX_STORE_ACTIVITY_TEXT_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_STORE_ACTIVITY_TEXT_CHARS - 1)}…`;
+}
+
+function sanitizeStoreToolEvents(
+  events: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  const sliced = events.length > MAX_STORE_TOOL_EVENTS
+    ? events.slice(events.length - MAX_STORE_TOOL_EVENTS)
+    : events;
+  return sliced.map((ev) => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ev)) {
+      if (typeof v === 'string') {
+        const cleaned = v.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').trim();
+        out[k] = cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+      } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+        out[k] = v;
+      }
+    }
+    return out;
+  });
 }
 
 export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
@@ -90,30 +129,6 @@ export function stripDeliveredBindingKeys(
     out[key] = value;
   }
   return out;
-}
-
-function hasPathOverlap(
-  candRoot: string,
-  candAnchor: string | undefined,
-  heldRow: WorkspaceLockRow,
-): boolean {
-  const heldLifecycle = parseJsonObject(heldRow.lifecycle_json);
-  const heldAnchor =
-    typeof heldLifecycle['gitProbeAnchor'] === 'string'
-      ? heldLifecycle['gitProbeAnchor']
-      : undefined;
-
-  const candPaths = [candRoot, ...(candAnchor ? [candAnchor] : [])];
-  const heldPaths = [heldRow.checkout_root, ...(heldAnchor ? [heldAnchor] : [])];
-
-  for (const a of candPaths) {
-    for (const b of heldPaths) {
-      if (isWithinRootWin(a, b) || isWithinRootWin(b, a)) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function ensureWorkspaceRow(
@@ -282,49 +297,12 @@ export function startCaseTx(
     // 3. 登记/核验 workspace 与写锁冲突（含 gitState=unknown 祖先重叠检测，严禁静默建树）
     const workspaceRow = ensureWorkspaceRow(db, input, now);
     if (access === 'write') {
-      const heldRows = db
-        .prepare(
-          `SELECT id, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
-           FROM workspaces
-           WHERE writer_run_id IS NOT NULL OR (owner_case_id IS NOT NULL AND owner_case_id != ?)`,
-        )
-        .all(caseId) as WorkspaceLockRow[];
-
-      const conflictingRunIds: string[] = [];
-      const conflictingCaseIds: string[] = [];
-      for (const held of heldRows) {
-        const sameKey = held.checkout_key === input.workspace.checkoutKey;
-        const overlap =
-          sameKey ||
-          hasPathOverlap(
-            input.workspace.checkoutRoot,
-            input.workspace.gitProbeAnchor,
-            held,
-          );
-        if (overlap) {
-          if (held.writer_run_id) {
-            conflictingRunIds.push(held.writer_run_id);
-          } else if (held.owner_case_id) {
-            conflictingCaseIds.push(held.owner_case_id);
-          }
-        }
-      }
-
-      if (conflictingRunIds.length > 0 || conflictingCaseIds.length > 0) {
-        throw new ContractError(
-          ERROR_CODES.BUSY,
-          `工作区写锁冲突（${input.workspace.checkoutRoot}），严禁静默建树。`,
-          {
-            reason: 'workspace_busy',
-            details: {
-              reason: 'workspace_busy',
-              checkoutRoot: input.workspace.checkoutRoot,
-              conflictingRunIds,
-              ...(conflictingCaseIds.length > 0 ? { conflictingCaseIds } : {}),
-            },
-          },
-        );
-      }
+      assertWriteLockAvailable(db, caseId, {
+        workspaceId: workspaceRow.id,
+        checkoutKey: input.workspace.checkoutKey,
+        checkoutRoot: input.workspace.checkoutRoot,
+        gitProbeAnchor: input.workspace.gitProbeAnchor,
+      });
     }
 
     // 4. 最小写入 1 Case + 1 control(start) + 1 Run
@@ -485,26 +463,16 @@ export function startCaseTx(
       now,
     );
 
-    // 5. 写锁精确原子更新校验
+    // 5. 写锁精确原子更新校验（同事务步骤 3 已完成全表重叠预检，此处跳过重复扫描；竞争失败仍复查）
     if (access === 'write') {
-      const lockRes = db
-        .prepare(
-          `UPDATE workspaces
-           SET writer_run_id = ?, owner_case_id = ?, updated_at = ?
-           WHERE id = ? AND writer_run_id IS NULL AND (owner_case_id IS NULL OR owner_case_id = ?)`,
-        )
-        .run(runId, caseId, now, workspaceRow.id, caseId);
-
-      if (Number(lockRes.changes) !== 1) {
-        throw new ContractError(
-          ERROR_CODES.BUSY,
-          `工作区写锁竞争失败（${input.workspace.checkoutRoot}）。`,
-          {
-            reason: 'workspace_busy',
-            details: { reason: 'workspace_busy', checkoutRoot: input.workspace.checkoutRoot },
-          },
-        );
-      }
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: workspaceRow.id,
+        caseId,
+        runId,
+        now,
+        workspace: input.workspace,
+        skipPrecheck: true,
+      });
     }
 
     return {
@@ -522,7 +490,7 @@ function loadActiveOwnedRun(
   const row = db
     .prepare(
       `SELECT id, case_id, member_id, adapter, instance_id, status, send_state, started_at,
-              turn_id, input_json, binding_json, execution_json, session_key, memory_key
+              turn_id, activity_text, input_json, binding_json, execution_json, result_json, session_key, memory_key
        FROM runs WHERE id = ?`,
     )
     .get(runId) as RunLifecycleRow | undefined;
@@ -717,11 +685,26 @@ export function markStartedTx(
       explicitTurnId: input.turnId,
     });
 
+    // 启动期防倒覆盖：仅当 activity_text 为空或初始默认态时才填入默认 prompt_sent/turn_started，严禁覆写启动前已到达的真实活动
+    const existingActivity =
+      typeof row.activity_text === 'string' ? row.activity_text.trim() : '';
+    const isExistingInitial =
+      existingActivity.length === 0 || DEFAULT_START_ACTIVITY_TEXTS.has(existingActivity);
+    const incomingActivity = normalizeStoreActivityText(input.activityText);
+    const isIncomingDefault =
+      incomingActivity !== null && DEFAULT_START_ACTIVITY_TEXTS.has(incomingActivity);
+    const nextActivityText =
+      incomingActivity === null
+        ? row.activity_text
+        : isIncomingDefault && !isExistingInitial
+          ? row.activity_text
+          : incomingActivity;
+
     db.prepare(
       `UPDATE runs
        SET status = ?,
            started_at = ?,
-           activity_text = COALESCE(?, activity_text),
+           activity_text = ?,
            execution_json = ?,
            binding_json = ?,
            session_key = ?,
@@ -731,7 +714,7 @@ export function markStartedTx(
     ).run(
       nextStatus,
       nextStartedAt,
-      input.activityText ?? null,
+      nextActivityText,
       synced.executionJson,
       JSON.stringify(mergedBinding),
       synced.sessionKey,
@@ -739,6 +722,41 @@ export function markStartedTx(
       now,
       row.id,
     );
+  });
+}
+
+/** 单事务运行期活动落盘（强校验 instance_id 与活跃态，裁剪 activity_text <= 256 字符并按需合并 result_json.toolEvents）。 */
+export function recordRunActivityTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string | null;
+    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly now?: string;
+  },
+): void {
+  const now = input.now ?? new Date().toISOString();
+  runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    const normalizedText =
+      input.activityText !== undefined ? normalizeStoreActivityText(input.activityText) : null;
+    const nextActivityText = normalizedText ?? row.activity_text;
+    let nextResultJson = row.result_json;
+    if (input.toolEvents !== undefined) {
+      const mergedResult = mergePatchObject(parseJsonObject(row.result_json), {
+        toolEvents: sanitizeStoreToolEvents(input.toolEvents),
+      });
+      nextResultJson = JSON.stringify(mergedResult);
+    }
+
+    db.prepare(
+      `UPDATE runs
+       SET activity_text = ?,
+           result_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextActivityText, nextResultJson, now, row.id);
   });
 }
 

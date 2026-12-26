@@ -1,17 +1,25 @@
-// tests/unit/ui/board-layout-regressions.test.ts — 看板响应式双栏、窄屏原地内联详情与视口宽度探测回归（零 Node I/O）
+// tests/unit/ui/board-layout-regressions.test.ts — 双形态响应式（窄栏 <920px 推入式 Drill-down / 宽屏 >=920px 双栏主从）、originCaseTab 返回恢复、视口宽度回退与 ResizeObserver 回归（零 Node I/O）
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BoardCaseDetailProjection, BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/protocol/ui';
+import type {
+  BoardCaseDetailProjection,
+  BoardCompactCaseProjection,
+  BoardRunProjection,
+} from '@ovsr/protocol/ui';
 import {
-  mountBoard,
+  attachBoardLifecycle,
+  createBoardController,
+  createInitialBoardState,
   type HostContextLike,
   type McpAppLike,
   type McpToolResultLike,
   type UiElementLike,
   type UiResizeObserverLike,
 } from '@ovsr/ui';
-import { MemDocument, MemElement, MemWindow, findAll } from '../../support/mem-dom.ts';
+import { isRunBlindHiddenWithDetail } from '../../../packages/ui/src/blind-visibility.ts';
+import { collectRunWarnings } from '../../../packages/ui/src/formatters.ts';
+import { MemDocument, MemElement, MemWindow } from '../../support/mem-dom.ts';
 
 function makeRun(runId: string, caseId: string, updatedAt: string): BoardRunProjection {
   return {
@@ -61,10 +69,7 @@ function makeRun(runId: string, caseId: string, updatedAt: string): BoardRunProj
   };
 }
 
-function makeApp(
-  runs: readonly BoardRunProjection[],
-  hostCtx?: HostContextLike,
-): McpAppLike {
+function makeApp(runs: readonly BoardRunProjection[], hostCtx?: HostContextLike): McpAppLike {
   return {
     async connect() {
       return {};
@@ -92,7 +97,9 @@ function makeApp(
       }
       if (name === 'overseer_board_detail') {
         const runId = (args as Record<string, unknown>)['runId'] as string;
-        const hit = runs.find((r) => r.runId === runId) ?? makeRun(runId, 'case-embed', '2026-12-24T05:00:00.000Z');
+        const hit =
+          runs.find((r) => r.runId === runId) ??
+          makeRun(runId, 'case-embed', '2026-12-24T05:00:00.000Z');
         return {
           structuredContent: {
             ok: true,
@@ -110,7 +117,33 @@ function makeApp(
   };
 }
 
-test('窄屏下选中卡片原地内联详情，切宽屏自动回到右侧固定详情栏', async () => {
+async function mountLifecycle(
+  app: McpAppLike,
+  doc: MemDocument,
+  win: MemWindow,
+  root: MemElement,
+) {
+  const state = createInitialBoardState();
+  let disposed = false;
+  const controller = createBoardController({
+    app,
+    state,
+    onRender: () => {},
+    isDisposed: () => disposed,
+  });
+  const cleanup = await attachBoardLifecycle({
+    env: { app, doc, win, root },
+    state,
+    controller,
+    isDisposed: () => disposed,
+    markDisposed: () => {
+      disposed = true;
+    },
+  });
+  return { state, controller, cleanup };
+}
+
+test('窄栏 <920px 推入式 Drill-down 详情，切宽屏 >=920px 自动切双栏主从并保持选中态', async () => {
   const doc = new MemDocument();
   const win = new MemWindow(760);
   const root = doc.createElement('main');
@@ -118,63 +151,38 @@ test('窄屏下选中卡片原地内联详情，切宽屏自动回到右侧固�
 
   const r1 = makeRun('run-1', 'case-1', '2026-12-24T05:02:00.000Z');
   const r2 = makeRun('run-2', 'case-2', '2026-12-24T05:01:00.000Z');
-  const cleanup = await mountBoard({ app: makeApp([r1, r2]), root, doc, win });
+  const { controller, cleanup } = await mountLifecycle(makeApp([r1, r2]), doc, win, root);
 
   try {
-    const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
-    const detailPane = findAll(root, (el) => el.getAttribute('class') === 'ov-detail-pane')[0]!;
-    assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
-    assert.equal(detailPane.childNodes.length, 0);
+    assert.equal(controller.getSnapshot().isWideLayout, false);
+    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
+    assert.equal(controller.getSnapshot().selected, null);
 
-    // 点击第 1 张卡片 -> .ov-inline-detail 紧邻在 run-1 卡片正下方
-    const btn1 = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-1',
-    )[0]!;
-    btn1.click();
-    await new Promise((r) => setTimeout(r, 10));
+    // 窄栏选中第 1 张卡片 -> 推入 Drill-down 详情视图
+    await controller.selectRun('run-1');
+    assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-1' });
+    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
+    assert.equal(controller.getSnapshot().activeRunTab, 'overview');
+    assert.equal(controller.getSnapshot().runDetails['run-1']?.runId, 'run-1');
 
-    let cardList = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list')[1]!;
-    let children = cardList.childNodes as MemElement[];
-    assert.equal(children[0]!.getAttribute('data-run-id'), 'run-1');
-    assert.equal(children[1]!.getAttribute('class'), 'ov-inline-detail');
-    assert.equal(children[1]!.getAttribute('data-inline-for'), 'run:run-1');
-    assert.equal(children[2]!.getAttribute('data-run-id'), 'run-2');
-    assert.equal(detailPane.childNodes.length, 0);
-    assert.equal(detailPane.getAttribute('data-fallback'), null);
+    // 切换第 2 张卡片 -> 更新选中目标并保持 Drill-down 展开
+    controller.setRunTab('diff');
+    await controller.selectRun('run-2');
+    assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-2' });
+    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
+    assert.equal(controller.getSnapshot().activeRunTab, 'overview', '切换不同 Run 应重置 Tab 为 overview');
 
-    // 点击第 2 张卡片 -> 原地内联详情移动到 run-2 正下方
-    const btn2 = findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-2',
-    )[0]!;
-    btn2.click();
-    await new Promise((r) => setTimeout(r, 10));
-
-    cardList = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list')[1]!;
-    children = cardList.childNodes as MemElement[];
-    assert.equal(children[0]!.getAttribute('data-run-id'), 'run-1');
-    assert.equal(children[1]!.getAttribute('data-run-id'), 'run-2');
-    assert.equal(children[2]!.getAttribute('class'), 'ov-inline-detail');
-    assert.equal(children[2]!.getAttribute('data-inline-for'), 'run:run-2');
-
-    // 切宽屏 -> 详情回到右侧固定 .ov-detail-pane，列表移除 .ov-inline-detail
+    // 切宽屏 >= 920px -> 自动切双栏主从，选中项完整保留
     win.dispatchResize(1100);
-    assert.equal(boardEl.getAttribute('data-layout'), 'wide');
-    assert.equal(findAll(root, (el) => el.getAttribute('class') === 'ov-inline-detail').length, 0);
-    assert.equal(
-      findAll(detailPane, (el) => el.getAttribute('data-detail-run-id') === 'run-2').length,
-      1,
-    );
+    assert.equal(controller.getSnapshot().isWideLayout, true);
+    assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-2' });
 
-    // 再切回窄屏 -> 详情重新回到 run-2 卡片正下方
+    // 再切回窄屏 -> 回到窄栏态，且 goBackNarrow 可退回列表
     win.dispatchResize(700);
-    assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
-    assert.equal(detailPane.childNodes.length, 0);
-    assert.equal(
-      findAll(root, (el) => el.getAttribute('data-inline-for') === 'run:run-2').length,
-      1,
-    );
+    assert.equal(controller.getSnapshot().isWideLayout, false);
+    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
+    controller.goBackNarrow();
+    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
   } finally {
     cleanup();
   }
@@ -189,10 +197,9 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     root.setAttribute('id', 'overseer-root');
     root.clientWidth = 1080;
 
-    const cleanup = await mountBoard({ app: makeApp([]), root, doc, win });
+    const { controller, cleanup } = await mountLifecycle(makeApp([]), doc, win, root);
     try {
-      const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
-      assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+      assert.equal(controller.getSnapshot().isWideLayout, true);
     } finally {
       cleanup();
     }
@@ -207,10 +214,9 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     root.setAttribute('id', 'overseer-root');
     root.clientWidth = 0;
 
-    const cleanup = await mountBoard({ app: makeApp([]), root, doc, win });
+    const { controller, cleanup } = await mountLifecycle(makeApp([]), doc, win, root);
     try {
-      const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
-      assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+      assert.equal(controller.getSnapshot().isWideLayout, true);
     } finally {
       cleanup();
     }
@@ -243,26 +249,25 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     root.setAttribute('id', 'overseer-root');
     root.clientWidth = 0;
 
-    const cleanup = await mountBoard({
-      app: makeApp([], { containerDimensions: { width: 1200 } }),
-      root,
+    const { controller, cleanup } = await mountLifecycle(
+      makeApp([], { containerDimensions: { width: 1200 } }),
       doc,
       win,
-    });
+      root,
+    );
 
-    const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
-    assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+    assert.equal(controller.getSnapshot().isWideLayout, true);
     assert.equal(observedTarget, root);
 
     // 容器缩小至 640px，不触发 window.resize，仅触发 ResizeObserver
     root.clientWidth = 640;
     observerRef.cb?.();
-    assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
+    assert.equal(controller.getSnapshot().isWideLayout, false);
 
     // 容器放大至 960px，重新切回宽屏
     root.clientWidth = 960;
     observerRef.cb?.();
-    assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+    assert.equal(controller.getSnapshot().isWideLayout, true);
 
     cleanup();
     assert.equal(disconnected, true);
@@ -270,7 +275,7 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     // cleanup 后即使触发 ResizeObserver 也不再切换
     root.clientWidth = 500;
     observerRef.cb?.();
-    assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+    assert.equal(controller.getSnapshot().isWideLayout, true);
   }
 
   // 4. 窗口 innerWidth 非零且保持不变（700px），根容器跨 920px 断点仍由 ResizeObserver 驱动切换
@@ -298,22 +303,21 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
     root.clientWidth = 700;
 
     const app = makeApp([]);
-    const cleanup = await mountBoard({ app, root, doc, win });
+    const { controller, cleanup } = await mountLifecycle(app, doc, win, root);
     try {
-      const boardEl = findAll(root, (el) => el.getAttribute('class') === 'ov-board')[0]!;
-      assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
+      assert.equal(controller.getSnapshot().isWideLayout, false);
 
       root.clientWidth = 1100;
       observerRef.cb?.();
-      assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+      assert.equal(controller.getSnapshot().isWideLayout, true);
 
       // 仅切换宿主主题时，仍按容器实际宽度保持双栏，不得闪回单列
       app.onhostcontextchanged?.({ theme: 'dark' });
-      assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+      assert.equal(controller.getSnapshot().isWideLayout, true);
 
       root.clientWidth = 700;
       observerRef.cb?.();
-      assert.equal(boardEl.getAttribute('data-layout'), 'narrow');
+      assert.equal(controller.getSnapshot().isWideLayout, false);
     } finally {
       cleanup();
     }
@@ -321,7 +325,7 @@ test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，Resi
   }
 });
 
-test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡片正下方，不回落整页底部', async () => {
+test('窄栏委托视图从 Case 钻入关联 Run 时保留 originCaseId 与 originCaseTab，返回所属协作精准恢复原 Tab', async () => {
   const ts1 = '2026-12-24T05:02:00.000Z';
   const ts2 = '2026-12-24T05:01:00.000Z';
   const makeCase = (caseId: string, updatedAt: string): BoardCompactCaseProjection => ({
@@ -401,13 +405,7 @@ test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡
         return {
           structuredContent: {
             ok: true,
-            data: {
-              asOf: ts1,
-              runs: [],
-              cases: [c1, c2],
-              nextCursor: null,
-              casesNextCursor: null,
-            },
+            data: { asOf: ts1, runs: [], cases: [c1, c2], nextCursor: null, casesNextCursor: null },
           },
         };
       }
@@ -437,53 +435,40 @@ test('窄屏委托视图点击关联 Run 时详情继续锚定在来源 Case 卡
   const win = new MemWindow(700);
   const root = doc.createElement('main');
   root.setAttribute('id', 'overseer-root');
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, cleanup } = await mountLifecycle(app, doc, win, root);
   try {
-    // 切到委托视图（仅展示 Case 卡片）
-    findAll(root, (el) => el.getAttribute('data-view-mode') === 'cases')[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
+    await controller.updateFilters({ viewMode: 'cases' });
+    await controller.selectCase('case-anchor-1');
+    controller.setCaseTab('runs');
+    assert.equal(controller.getSnapshot().activeCaseTab, 'runs');
 
-    // 展开第一张 Case 卡片
-    findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-anchor-1',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
+    // 从 Case 的 runs Tab 钻入关联 Run
+    await controller.selectRun('run-embed-1', { fromCaseId: 'case-anchor-1' });
+    const drilled = controller.getSnapshot();
+    assert.deepEqual(drilled.selected, { kind: 'run', id: 'run-embed-1' });
+    assert.equal(drilled.narrowDetailOpen, true);
+    assert.equal(drilled.originCaseId, 'case-anchor-1');
+    assert.equal(drilled.originCaseTab, 'runs');
 
-    // 点击卡片内的关联 Run
-    findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-embedded-run' && el.getAttribute('data-run-id') === 'run-embed-1',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
+    // 点击「← 返回所属协作」回到 Case 详情，且精准恢复 activeCaseTab='runs'
+    controller.goBackNarrow();
+    await new Promise((r) => setTimeout(r, 15));
+    const backToCase = controller.getSnapshot();
+    assert.deepEqual(backToCase.selected, { kind: 'case', id: 'case-anchor-1' });
+    assert.equal(backToCase.narrowDetailOpen, true);
+    assert.equal(backToCase.activeCaseTab, 'runs');
+    assert.equal(backToCase.originCaseId, null);
+    assert.equal(backToCase.originCaseTab, null);
 
-    const detailPane = findAll(root, (el) => el.getAttribute('class') === 'ov-detail-pane')[0]!;
-    assert.equal(detailPane.childNodes.length, 0);
-    assert.equal(detailPane.getAttribute('data-fallback'), null);
-
-    const activeList = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list')[0]!;
-    const children = activeList.childNodes as MemElement[];
-    assert.equal(children[0]!.getAttribute('data-case-id'), 'case-anchor-1');
-    assert.equal(children[1]!.getAttribute('class'), 'ov-inline-detail');
-    assert.equal(children[1]!.getAttribute('data-inline-for'), 'run:run-embed-1');
-    assert.equal(children[1]!.getAttribute('data-inline-anchor'), 'case:case-anchor-1');
-    assert.equal(children[2]!.getAttribute('data-case-id'), 'case-anchor-2');
-    assert.equal(
-      findAll(children[1]!, (el) => el.getAttribute('data-detail-run-id') === 'run-embed-1').length,
-      1,
-    );
-
-    // 点击「返回所属协作」回到 Case 详情，仍原地锚定在 case-anchor-1 正下方
-    findAll(children[1]!, (el) => el.getAttribute('data-action') === 'back-to-case')[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
-    const backInline = findAll(root, (el) => el.getAttribute('data-inline-for') === 'case:case-anchor-1');
-    assert.equal(backInline.length, 1);
+    // 再次返回 -> 退出详情回到列表
+    controller.goBackNarrow();
+    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
   } finally {
     cleanup();
   }
 });
 
-test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时保留来源 Case 锚点，直接点 Run 卡片则展开在 Run 下方', async () => {
+test('窄栏混合视图从活跃 Case 钻入历史 Run 保留来源 Case，直接选中 Run 则清空 originCaseId 返回列表', async () => {
   const ts1 = '2026-12-24T05:02:00.000Z';
   const c1: BoardCompactCaseProjection = {
     caseId: 'case-mixed-1',
@@ -559,13 +544,7 @@ test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时
         return {
           structuredContent: {
             ok: true,
-            data: {
-              asOf: ts1,
-              runs: [historyRun],
-              cases: [c1],
-              nextCursor: null,
-              casesNextCursor: null,
-            },
+            data: { asOf: ts1, runs: [historyRun], cases: [c1], nextCursor: null, casesNextCursor: null },
           },
         };
       }
@@ -577,7 +556,12 @@ test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时
           return {
             structuredContent: {
               ok: true,
-              data: { ...historyRun, projectRoot: 'C:/work/sample-repo', caseState: 'waiting', workspace: null },
+              data: {
+                ...historyRun,
+                projectRoot: 'C:/work/sample-repo',
+                caseState: 'waiting',
+                workspace: null,
+              },
             },
           };
         }
@@ -590,55 +574,27 @@ test('窄屏混合视图从活跃 Case 点击位于历史泳道的关联 Run 时
   const win = new MemWindow(700);
   const root = doc.createElement('main');
   root.setAttribute('id', 'overseer-root');
-  const cleanup = await mountBoard({ app, root, doc, win });
+  const { controller, cleanup } = await mountLifecycle(app, doc, win, root);
   try {
-    // 默认混合视图：活跃泳道有 case-mixed-1，历史泳道有 run-hist-1
-    findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-case' && el.getAttribute('data-case-id') === 'case-mixed-1',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
+    await controller.selectCase('case-mixed-1');
+    controller.setCaseTab('timeline');
+    await controller.selectRun('run-hist-1', { fromCaseId: 'case-mixed-1' });
+    assert.equal(controller.getSnapshot().originCaseId, 'case-mixed-1');
+    assert.equal(controller.getSnapshot().originCaseTab, 'timeline');
+    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
 
-    // 从活跃 Case 详情内点关联 Run，详情仍锚定在活跃 Case 卡片下方，并附返回按钮
-    findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-embedded-run' && el.getAttribute('data-run-id') === 'run-hist-1',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
-
-    const lists = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list');
-    const activeChildren = lists[0]!.childNodes as MemElement[];
-    assert.equal(activeChildren[0]!.getAttribute('data-case-id'), 'case-mixed-1');
-    assert.equal(activeChildren[1]!.getAttribute('data-inline-for'), 'run:run-hist-1');
-    assert.equal(activeChildren[1]!.getAttribute('data-inline-anchor'), 'case:case-mixed-1');
-    assert.equal(
-      findAll(activeChildren[1]!, (el) => el.getAttribute('data-action') === 'back-to-case').length,
-      1,
-    );
-
-    // 直接点击历史泳道的 Run 卡片，则锚定到历史 Run 卡片自身下方（无返回协作锚点）
-    findAll(
-      lists[1]!,
-      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-hist-1',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 10));
-
-    const updatedLists = findAll(root, (el) => el.getAttribute('class') === 'ov-card-list');
-    const histChildren = updatedLists[1]!.childNodes as MemElement[];
-    assert.equal(histChildren[0]!.getAttribute('data-run-id'), 'run-hist-1');
-    assert.equal(histChildren[1]!.getAttribute('data-inline-for'), 'run:run-hist-1');
-    assert.equal(histChildren[1]!.getAttribute('data-inline-anchor'), null);
+    // 直接选中历史泳道的 Run（无 fromCaseId）-> 清除 originCaseId，goBackNarrow 直接回列表
+    await controller.selectRun('run-hist-1');
+    assert.equal(controller.getSnapshot().originCaseId, null);
+    assert.equal(controller.getSnapshot().originCaseTab, null);
+    controller.goBackNarrow();
+    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
   } finally {
     cleanup();
   }
 });
 
-test('Run 详情正确渲染嵌套 result.warnings/toolEvents/evidence，盲审隐藏态严格零渲染', async () => {
-  const doc = new MemDocument();
-  const win = new MemWindow(1200);
-  const root = doc.createElement('main');
-  root.setAttribute('id', 'overseer-root');
-
+test('Run 嵌套 result.warnings/execution.warnings 去重聚合与盲审隐藏态判定', () => {
   const visibleRun: BoardRunProjection = {
     ...makeRun('run-nested-vis', 'case-nested-1', '2026-12-24T06:00:00.000Z'),
     execution: { warnings: ['exec_warn_dup', 'exec_warn_only'] },
@@ -656,41 +612,11 @@ test('Run 详情正确渲染嵌套 result.warnings/toolEvents/evidence，盲审�
     blindPending: true,
   };
 
-  const app = makeApp([visibleRun, blindRun]);
-  const cleanup = await mountBoard({ app, root, doc, win });
-  try {
-    // 1) 公开 Run 渲染 warnings（去重）、toolEvents 与 evidence 三区块
-    findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-nested-vis',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 15));
-
-    const textOf = (el: MemElement): string =>
-      (el.textContent ?? '') +
-      el.childNodes.map((c) => (c instanceof MemElement ? textOf(c) : (c.textContent ?? ''))).join(' ');
-
-    const warnSec = findAll(root, (el) => el.getAttribute('data-section') === 'warnings');
-    const toolSec = findAll(root, (el) => el.getAttribute('data-section') === 'tool-events');
-    const evSec = findAll(root, (el) => el.getAttribute('data-section') === 'evidence');
-    assert.equal(warnSec.length, 1);
-    assert.match(textOf(warnSec[0]!), /告警（3）/);
-    assert.equal(toolSec.length, 1);
-    assert.match(textOf(toolSec[0]!), /read_file \[ok\]/);
-    assert.equal(evSec.length, 1);
-    assert.match(textOf(evSec[0]!), /after: screenshot-after\.png/);
-
-    // 2) 盲审隐藏 Run 绝不渲染任何 warnings / toolEvents / evidence 区块
-    findAll(
-      root,
-      (el) => el.getAttribute('data-action') === 'select-run' && el.getAttribute('data-run-id') === 'run-nested-blind',
-    )[0]!.click();
-    await new Promise((r) => setTimeout(r, 15));
-
-    assert.equal(findAll(root, (el) => el.getAttribute('data-section') === 'warnings').length, 0);
-    assert.equal(findAll(root, (el) => el.getAttribute('data-section') === 'tool-events').length, 0);
-    assert.equal(findAll(root, (el) => el.getAttribute('data-section') === 'evidence').length, 0);
-  } finally {
-    cleanup();
-  }
+  assert.deepEqual(collectRunWarnings(visibleRun), [
+    'result_warn_1',
+    'exec_warn_dup',
+    'exec_warn_only',
+  ]);
+  assert.equal(isRunBlindHiddenWithDetail(visibleRun, null, null), false);
+  assert.equal(isRunBlindHiddenWithDetail(blindRun, null, null), true);
 });

@@ -1,0 +1,238 @@
+// packages/ui/src/state-model.ts — 看板核心状态模型、版本计数、查询参数构造与产物缓存键
+
+import type {
+  BoardCaseDetailProjection,
+  BoardCompactCaseProjection,
+  BoardRunDetailProjection,
+  BoardRunProjection,
+  BoardWorkspaceProjection,
+} from '@ovsr/protocol/ui';
+import type { AttachedModelContextCapsule, HostContextDraft } from './host-context.ts';
+
+export type BoardScope = 'all' | 'conversation';
+export type BoardViewMode = 'mixed' | 'cases' | 'runs';
+export type BoardDrawerKind = 'none' | 'workers' | 'workspaces';
+export type BoardCaseTab = 'overview' | 'timeline' | 'runs' | 'workspace';
+export type BoardRunTab = 'overview' | 'report' | 'diff' | 'workspace';
+export type HistoryLaneMode = 'collapsed' | 'recent' | 'all';
+
+export interface BoardProjectOption {
+  readonly projectId: string;
+  readonly projectRoot: string | null;
+}
+
+export interface BoardFilters {
+  readonly scope: BoardScope;
+  readonly viewMode: BoardViewMode;
+  readonly projectId: string;
+  readonly adapter: string;
+  readonly status: string;
+  readonly threadId: string;
+}
+
+export type BoardSelection =
+  | { readonly kind: 'run'; readonly id: string }
+  | { readonly kind: 'case'; readonly id: string }
+  | null;
+
+export interface ArtifactBufferState {
+  readonly kind: 'report' | 'diff';
+  readonly runId: string;
+  readonly content: string;
+  readonly nextOffset: number | null;
+  readonly totalBytes: number | null;
+  readonly hasMore: boolean;
+  readonly hidden: boolean;
+  readonly loading: boolean;
+  readonly error: string | null;
+}
+
+export interface BoardState {
+  /** 单调递增的状态提交修订号，用于不可变视图快照缓存失效判定。 */
+  stateVersion: number;
+  instanceId: string | null;
+  conversationId: string | null;
+  conversationContextEstablished: boolean;
+  asOf: string | null;
+  filters: BoardFilters;
+  committedFilters: BoardFilters;
+  pendingFilterOps: number;
+  needsTailReset: boolean;
+  filterGeneration: number;
+  boardListLimit: number;
+  runPageEpoch: number;
+  casePageEpoch: number;
+  latestListSeq: number;
+  requestSeq: number;
+  bootstrapReceived: boolean;
+  fullListReceived: boolean;
+  hasServerTools: boolean;
+  canUpdateModelContext: boolean;
+  isWideLayout: boolean;
+  pollBackoffResetSeq: number;
+  attachedContext: AttachedModelContextCapsule | null;
+  pendingContextDraft: HostContextDraft | null;
+  showAllHistory: boolean;
+  historyLaneOverrides: Map<string, HistoryLaneMode>;
+  expandedCaseRunIds: Set<string>;
+  unknownLoadedOnly: boolean;
+  activeDrawer: BoardDrawerKind;
+  activeCaseTab: BoardCaseTab;
+  activeRunTab: BoardRunTab;
+  narrowDetailOpen: boolean;
+  originCaseId: string | null;
+  originCaseTab: BoardCaseTab | null;
+  loading: boolean;
+  loadingMoreRuns: boolean;
+  loadingMoreCases: boolean;
+  errorBanner: string | null;
+  detailError: string | null;
+  statusBanner: string | null;
+  runs: BoardRunProjection[];
+  cases: BoardCompactCaseProjection[];
+  nextCursor: string | null;
+  casesNextCursor: string | null;
+  activeRunCount: number | null;
+  activeCaseCount: number | null;
+  waitingCaseCount: number | null;
+  unresolvedUnknownCount: number | null;
+  totalRunCount: number | null;
+  totalCaseCount: number | null;
+  hasConversationContext: boolean | null;
+  hasLoadedRunTail: boolean;
+  hasLoadedCaseTail: boolean;
+  workspaces: BoardWorkspaceProjection[];
+  workers: Readonly<Record<string, unknown>>[];
+  workerWarnings: string[];
+  workersStatus: string | null;
+  selected: BoardSelection;
+  runDetails: Map<string, BoardRunDetailProjection>;
+  caseDetails: Map<string, BoardCaseDetailProjection>;
+  staleRunDetailIds: Set<string>;
+  staleCaseDetailIds: Set<string>;
+  forceFullCaseDetailIds: Set<string>;
+  incompleteCaseDetailIds: Set<string>;
+  artifactBuffers: Map<string, ArtifactBufferState>;
+}
+
+export const HISTORY_RECENT_WINDOW = 5 as const;
+export const DEFAULT_BOARD_LIST_LIMIT = 30 as const;
+
+export function createInitialBoardState(): BoardState {
+  const initialFilters: BoardFilters = {
+    scope: 'all',
+    viewMode: 'mixed',
+    projectId: '',
+    adapter: '',
+    status: '',
+    threadId: '',
+  };
+  return {
+    stateVersion: 0,
+    instanceId: null,
+    conversationId: null,
+    conversationContextEstablished: false,
+    asOf: null,
+    filters: { ...initialFilters },
+    committedFilters: { ...initialFilters },
+    pendingFilterOps: 0,
+    needsTailReset: false,
+    filterGeneration: 0,
+    boardListLimit: DEFAULT_BOARD_LIST_LIMIT,
+    runPageEpoch: 0,
+    casePageEpoch: 0,
+    latestListSeq: 0,
+    requestSeq: 0,
+    bootstrapReceived: false,
+    fullListReceived: false,
+    hasServerTools: false,
+    canUpdateModelContext: false,
+    isWideLayout: false,
+    pollBackoffResetSeq: 0,
+    attachedContext: null,
+    pendingContextDraft: null,
+    showAllHistory: false,
+    historyLaneOverrides: new Map(),
+    expandedCaseRunIds: new Set(),
+    unknownLoadedOnly: false,
+    activeDrawer: 'none',
+    activeCaseTab: 'overview',
+    activeRunTab: 'overview',
+    narrowDetailOpen: false,
+    originCaseId: null,
+    originCaseTab: null,
+    loading: false,
+    loadingMoreRuns: false,
+    loadingMoreCases: false,
+    errorBanner: null,
+    detailError: null,
+    statusBanner: null,
+    runs: [],
+    cases: [],
+    nextCursor: null,
+    casesNextCursor: null,
+    activeRunCount: null,
+    activeCaseCount: null,
+    waitingCaseCount: null,
+    unresolvedUnknownCount: null,
+    totalRunCount: null,
+    totalCaseCount: null,
+    hasConversationContext: null,
+    hasLoadedRunTail: false,
+    hasLoadedCaseTail: false,
+    workspaces: [],
+    workers: [],
+    workerWarnings: [],
+    workersStatus: null,
+    selected: null,
+    runDetails: new Map(),
+    caseDetails: new Map(),
+    staleRunDetailIds: new Set(),
+    staleCaseDetailIds: new Set(),
+    forceFullCaseDetailIds: new Set(),
+    incompleteCaseDetailIds: new Set(),
+    artifactBuffers: new Map(),
+  };
+}
+
+/** 推进状态修订号，通知不可变视图快照缓存在下次读取时重新物化。 */
+export function bumpBoardStateVersion(state: BoardState): number {
+  state.stateVersion += 1;
+  return state.stateVersion;
+}
+
+/** 构造 overseer_board_list 查询入参：普通加载更多仅发 cursor，委托加载更多仅发 casesCursor。 */
+export function buildBoardListParams(
+  filters: BoardFilters,
+  options: {
+    readonly cursor?: string | null;
+    readonly casesCursor?: string | null;
+    readonly limit?: number;
+    readonly includeCatalog?: boolean;
+  } = {},
+): Record<string, unknown> {
+  const params: Record<string, unknown> = {
+    scope: filters.scope,
+  };
+  if (filters.projectId.trim().length > 0) params['projectId'] = filters.projectId.trim();
+  if (filters.adapter.trim().length > 0) params['adapter'] = filters.adapter.trim();
+  if (filters.status.trim().length > 0) params['status'] = filters.status.trim();
+  if (filters.threadId.trim().length > 0) params['threadId'] = filters.threadId.trim();
+  if (typeof options.cursor === 'string' && options.cursor.length > 0) {
+    params['cursor'] = options.cursor;
+  }
+  if (typeof options.casesCursor === 'string' && options.casesCursor.length > 0) {
+    params['casesCursor'] = options.casesCursor;
+  }
+  if (typeof options.limit === 'number' && Number.isInteger(options.limit)) {
+    params['limit'] = options.limit;
+  }
+  if (typeof options.includeCatalog === 'boolean') {
+    params['includeCatalog'] = options.includeCatalog;
+  }
+  return params;
+}
+
+export function artifactBufferKey(runId: string, kind: 'report' | 'diff'): string {
+  return `${runId}:${kind}`;
+}

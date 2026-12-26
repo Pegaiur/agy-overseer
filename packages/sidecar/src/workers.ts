@@ -6,15 +6,20 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  WORKER_DRIVER_META,
   buildWorkerExecutionSnapshot,
+  checkDriverCapabilityRequirements,
   createDefaultWorkersConfig,
   listWorkersSortedByPriority,
+  narrowDriverCapabilities,
   parseWorkersConfig,
   recommendWorkerAlternatives,
   resolveWorkerSlot,
   type CanonicalDriverId,
+  type DriverCapabilitiesRequirement,
   type DriverProbeResult,
   type DriverRegistryPort,
+  type DriverStaticCapabilities,
   type WorkerExecutionSnapshot,
   type WorkerMemoryScope,
   type WorkerSlotSpec,
@@ -60,7 +65,7 @@ export interface WorkersCatalogProjection {
   readonly driverPriority: readonly CanonicalDriverId[];
   readonly probeTimeoutMs?: number;
   readonly workers: readonly WorkerCatalogEntry[];
-  readonly workerWarnings?: readonly string[];
+  readonly workerWarnings: readonly string[];
 }
 
 const TOP_LEVEL_FALLBACK_PREFIXES = [
@@ -281,9 +286,59 @@ export class WorkersConfigLoader {
       driverPriority: loaded.config.driverPriority,
       ...(loaded.config.probeTimeoutMs !== null ? { probeTimeoutMs: loaded.config.probeTimeoutMs } : {}),
       workers,
-      ...(loaded.workerWarnings.length > 0 ? { workerWarnings: loaded.workerWarnings } : {}),
+      workerWarnings: loaded.workerWarnings,
     };
   }
+}
+
+function buildFallbackCapabilities(id: string): DriverStaticCapabilities {
+  const canonicalMeta = WORKER_DRIVER_META[id as CanonicalDriverId];
+  if (canonicalMeta) return canonicalMeta.capabilities;
+  return Object.freeze({
+    adapter: id, role: 'acp', stop: 'process', inlinePeer: false, resumeSession: false,
+    supportsImages: false, supportsWorktree: false, memoryIsolation: 'none', defaultMemoryScope: null,
+  });
+}
+
+function buildUnregisteredProbeResult(id: string, drivers: DriverRegistryPort): DriverProbeResult {
+  const fullReg = drivers as Partial<DriverRegistry>;
+  return {
+    id, available: false, reason: 'driver_not_registered', warnings: [],
+    capabilities: fullReg.getCapabilities ? fullReg.getCapabilities(id) : buildFallbackCapabilities(id),
+  };
+}
+
+function hasAnyRequiredCapability(
+  req?: DriverCapabilitiesRequirement,
+): req is DriverCapabilitiesRequirement {
+  return Boolean(
+    req &&
+      (req.supportsImages === true ||
+        req.supportsWorktree === true ||
+        req.resumeSession === true ||
+        req.inlinePeer === true ||
+        req.stop !== undefined ||
+        req.memoryIsolation !== undefined),
+  );
+}
+
+async function probeAdapterWithCache(
+  adapter: string,
+  drivers: DriverRegistryPort,
+  probeCache: Map<string, DriverProbeResult | undefined> | undefined,
+  probeOpts?: { readonly timeoutMs?: number },
+  knownProbes?: Readonly<Record<string, DriverProbeResult>>,
+): Promise<DriverProbeResult | undefined> {
+  if (probeCache && probeCache.has(adapter)) return probeCache.get(adapter);
+  if (knownProbes && Object.prototype.hasOwnProperty.call(knownProbes, adapter)) {
+    const known = knownProbes[adapter];
+    probeCache?.set(adapter, known);
+    return known;
+  }
+  if (typeof drivers.probe !== 'function') return undefined;
+  const probed = await drivers.probe(adapter, probeOpts);
+  probeCache?.set(adapter, probed);
+  return probed;
 }
 
 export async function probeCanonicalDrivers(
@@ -297,31 +352,13 @@ export async function probeCanonicalDrivers(
   await Promise.all(
     CANONICAL_DRIVER_IDS.map(async (id) => {
       if (!drivers.hasAdapter(id)) {
-        results[id] = {
-          id,
-          available: false,
-          reason: 'driver_not_registered',
-          warnings: [],
-          capabilities: fullReg.getCapabilities ? fullReg.getCapabilities(id) : {
-            adapter: id,
-            role: id === 'codex-gpt' ? 'gpt' : id === 'hermes-acp' ? 'hermes' : 'acp',
-            stop: id === 'codex-gpt' ? 'external' : id === 'hermes-acp' ? 'protocol' : 'process',
-            inlinePeer: id !== 'codex-gpt',
-            resumeSession: true,
-            supportsImages: id === 'agy-acp',
-            supportsWorktree: true,
-            memoryIsolation: id === 'hermes-acp' ? 'session_rules' : 'none',
-            defaultMemoryScope: id === 'hermes-acp' ? 'case' : null,
-          },
-        };
+        results[id] = buildUnregisteredProbeResult(id, drivers);
         return;
       }
       if (id === 'hermes-acp' && options.catalogMode) {
         if (typeof fullReg.probeHermesForCatalog === 'function') {
           const hermesProbe = await fullReg.probeHermesForCatalog(enabledAdapters, probeOpts);
-          if (hermesProbe) {
-            results[id] = hermesProbe;
-          }
+          if (hermesProbe) results[id] = hermesProbe;
           return;
         }
         if (!enabledAdapters.includes('hermes-acp')) return;
@@ -334,107 +371,383 @@ export async function probeCanonicalDrivers(
   return results;
 }
 
-/** 计算按 driverPriority 稳定排序的可用替代 Worker 列表（严禁自动换驱动，仅作报错推荐）。 */
+export interface ComputeWorkerAlternativesOptions {
+  readonly requiredCapabilities?: DriverCapabilitiesRequirement;
+  readonly probeCache?: Map<string, DriverProbeResult | undefined>;
+  readonly knownProbes?: Readonly<Record<string, DriverProbeResult>>;
+}
+
+function isComputeAlternativesOptions(
+  value: ComputeWorkerAlternativesOptions | Readonly<Record<string, DriverProbeResult>> | undefined,
+): value is ComputeWorkerAlternativesOptions {
+  if (!value || typeof value !== 'object') return false;
+  if ('requiredCapabilities' in value || 'probeCache' in value || 'knownProbes' in value) {
+    return true;
+  }
+  return Object.keys(value).length === 0;
+}
+
+/**
+ * 计算按 driverPriority 稳定排序且满足能力交集的可用替代 Worker 列表（严禁自动换驱动，仅作报错推荐）：
+ * 1. 静态预剪枝：仅保留已启用、非排除、已注册适配器且静态能力（含槽位 inlinePeer）满足需求的候选；
+ * 2. 按需补探：仅对未命中 probeCache/knownProbes 的候选驱动调用 probe(id, timeoutOpts) 并回写原始缓存；
+ * 3. 实探交集过滤：结合有效能力交集与槽位设置输出最终 alternatives。
+ */
 export async function computeAvailableWorkerAlternatives(
   config: WorkersConfigSnapshot,
   excludeWorkerId: string,
   drivers: DriverRegistryPort,
-  knownProbes?: Readonly<Record<string, DriverProbeResult>>,
+  optionsOrKnownProbes?: ComputeWorkerAlternativesOptions | Readonly<Record<string, DriverProbeResult>>,
 ): Promise<readonly string[]> {
+  const opts: ComputeWorkerAlternativesOptions =
+    optionsOrKnownProbes === undefined
+      ? {}
+      : isComputeAlternativesOptions(optionsOrKnownProbes)
+        ? optionsOrKnownProbes
+        : { knownProbes: optionsOrKnownProbes };
+  const required = hasAnyRequiredCapability(opts.requiredCapabilities)
+    ? opts.requiredCapabilities
+    : undefined;
+
   const sorted = listWorkersSortedByPriority(config);
-  const enabledAdapters = [...new Set(sorted.filter((w) => w.enabled).map((w) => w.adapter))];
-  const probeMap =
-    knownProbes ??
-    (await probeCanonicalDrivers(drivers, enabledAdapters, {
-      timeoutMs: config.probeTimeoutMs ?? undefined,
-    }));
+  const staticCandidates = sorted.filter((w) => {
+    if (w.id === excludeWorkerId || !w.enabled || !drivers.hasAdapter(w.adapter)) return false;
+    if (!required) return true;
+    if (required.inlinePeer === true && w.inlinePeer !== true) return false;
+    return checkDriverCapabilityRequirements(w.capabilities, required).length === 0;
+  });
+  const candidateAdapters = [...new Set(staticCandidates.map((w) => w.adapter))];
+  if (candidateAdapters.length === 0) return [];
+
+  const probeOpts = config.probeTimeoutMs !== null ? { timeoutMs: config.probeTimeoutMs } : undefined;
+  const resolvedProbes = new Map<string, DriverProbeResult | undefined>();
+  await Promise.all(
+    candidateAdapters.map(async (id) => {
+      const probed = await probeAdapterWithCache(id, drivers, opts.probeCache, probeOpts, opts.knownProbes);
+      resolvedProbes.set(id, probed);
+    }),
+  );
+
+  const candidateSet = new Set<string>(candidateAdapters);
   const availability: Record<string, boolean> = {};
-  for (const id of CANONICAL_DRIVER_IDS) {
-    const p = probeMap[id];
-    availability[id] = drivers.hasAdapter(id) && (p ? p.available : true);
+  const driverCapabilities: Record<string, Partial<DriverStaticCapabilities> | undefined> = {};
+  for (const id of new Set<string>([...CANONICAL_DRIVER_IDS, ...sorted.map((w) => w.adapter)])) {
+    if (!candidateSet.has(id) || !drivers.hasAdapter(id)) {
+      availability[id] = false;
+      continue;
+    }
+    const probeResult = resolvedProbes.get(id);
+    if (probeResult && !probeResult.available) {
+      availability[id] = false;
+      continue;
+    }
+    if (typeof drivers.resolveEffectiveCapabilities === 'function') {
+      const eff = drivers.resolveEffectiveCapabilities(id, {
+        ...(probeResult ? { probeResult } : {}),
+        ...(required ? { required } : {}),
+      });
+      availability[id] = eff.ok;
+      driverCapabilities[id] = eff.capabilities;
+    } else {
+      availability[id] = true;
+      if (probeResult?.capabilities) driverCapabilities[id] = probeResult.capabilities;
+    }
   }
-  return recommendWorkerAlternatives(config, excludeWorkerId, availability);
+
+  return recommendWorkerAlternatives(
+    config,
+    excludeWorkerId,
+    availability,
+    required ? { requiredCapabilities: required, driverCapabilities } : { driverCapabilities },
+  );
+}
+
+/** 对非槽位报错路径中的候选驱动按需补探入 probeCache，并以完整 probeMap 过滤 candidates 与 alternatives 对齐（按 driverPriority 稳定排序）。 */
+async function resolveAlignedCandidateDrivers(params: {
+  readonly adapter: string;
+  readonly drivers: DriverRegistryPort;
+  readonly driverPriority?: readonly string[];
+  readonly initialCandidates?: readonly string[];
+  readonly required?: DriverCapabilitiesRequirement;
+  readonly probeCache: Map<string, DriverProbeResult | undefined>;
+  readonly probeOpts?: { readonly timeoutMs?: number };
+  readonly targetProbeResult?: DriverProbeResult;
+}): Promise<readonly string[]> {
+  const { adapter, drivers, driverPriority, initialCandidates, required, probeCache, probeOpts, targetProbeResult } = params;
+  if (typeof drivers.resolveEffectiveCapabilities !== 'function') return [];
+
+  const targetProbeArg =
+    targetProbeResult !== undefined
+      ? { probeResult: targetProbeResult }
+      : !drivers.hasAdapter(adapter)
+        ? { probeResult: buildUnregisteredProbeResult(adapter, drivers) }
+        : {};
+  const seedCandidates =
+    initialCandidates ??
+    drivers.resolveEffectiveCapabilities(adapter, { ...targetProbeArg, ...(required ? { required } : {}) })
+      .candidates ??
+    [];
+  if (seedCandidates.length === 0) return [];
+
+  const probeMap: Record<string, DriverProbeResult> = {};
+  if (targetProbeResult) probeMap[adapter] = targetProbeResult;
+  else if (!drivers.hasAdapter(adapter)) probeMap[adapter] = buildUnregisteredProbeResult(adapter, drivers);
+
+  await Promise.all(
+    seedCandidates.map(async (candId) => {
+      if (!drivers.hasAdapter(candId)) {
+        probeMap[candId] = buildUnregisteredProbeResult(candId, drivers);
+        return;
+      }
+      const candProbe = await probeAdapterWithCache(candId, drivers, probeCache, probeOpts);
+      if (candProbe) probeMap[candId] = candProbe;
+    }),
+  );
+
+  const refined = drivers.resolveEffectiveCapabilities(adapter, {
+    ...targetProbeArg,
+    probeMap,
+    ...(required ? { required } : {}),
+  });
+  const filtered = (refined.candidates ?? []).filter((candId) => {
+    if (!drivers.hasAdapter(candId)) return false;
+    const cp = probeMap[candId];
+    if (cp && !cp.available) return false;
+    if (cp && required && checkDriverCapabilityRequirements(cp.capabilities, required).length > 0) {
+      return false;
+    }
+    return true;
+  });
+  if (!driverPriority || driverPriority.length === 0 || filtered.length <= 1) {
+    return filtered;
+  }
+  const rankOf = (id: string): number => {
+    const idx = driverPriority.indexOf(id);
+    return idx >= 0 ? idx : driverPriority.length;
+  };
+  return filtered
+    .map((id, idx) => ({ id, idx, rank: rankOf(id) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+    .map((item) => item.id);
+}
+
+/**
+ * 统一收拢单发与多成员非槽位（直传 adapter）的驱动注册、实时探活与能力交集校验：
+ * - 共享调用级原始 probeCache 并透传 config.probeTimeoutMs；
+ * - 报错时同步对齐 candidates（驱动 ID）与 alternatives（槽位 ID）实探过滤口径，严禁自动换驱动。
+ */
+export async function assertDirectAdapterCapabilitiesAndThrow(params: {
+  readonly config: WorkersConfigSnapshot;
+  readonly drivers: DriverRegistryPort;
+  readonly adapter: string;
+  readonly excludeWorkerId?: string;
+  readonly memberId?: string;
+  readonly requiredCapabilities?: DriverCapabilitiesRequirement;
+  readonly probeCache?: Map<string, DriverProbeResult | undefined>;
+}): Promise<void> {
+  const { config, drivers, adapter } = params;
+  const required = hasAnyRequiredCapability(params.requiredCapabilities)
+    ? params.requiredCapabilities
+    : undefined;
+  const probeCache = params.probeCache ?? new Map<string, DriverProbeResult | undefined>();
+  const probeOpts = config.probeTimeoutMs !== null ? { timeoutMs: config.probeTimeoutMs } : undefined;
+  const excludeWorkerId = params.excludeWorkerId ?? '';
+  const cleanMemberId =
+    typeof params.memberId === 'string' && params.memberId.trim().length > 0
+      ? params.memberId.trim()
+      : undefined;
+  const memberPrefix = cleanMemberId ? `成员 ${cleanMemberId} ` : '';
+  const memberDetails = cleanMemberId ? { memberId: cleanMemberId } : {};
+  const altOpts = { ...(required ? { requiredCapabilities: required } : {}), probeCache };
+
+  if (!drivers.hasAdapter(adapter)) {
+    const alternatives = await computeAvailableWorkerAlternatives(config, excludeWorkerId, drivers, altOpts);
+    const candidates = await resolveAlignedCandidateDrivers({
+      adapter, drivers, driverPriority: config.driverPriority, required, probeCache, probeOpts,
+    });
+    const message = cleanMemberId
+      ? `成员 ${cleanMemberId} 驱动 ${adapter} 不可用。`
+      : `驱动 ${adapter} 尚未就绪或未注册。`;
+    throw new ContractError(ERROR_CODES.DRIVER_UNAVAILABLE, message, {
+      reason: 'driver_unavailable',
+      details: {
+        adapter, ...memberDetails,
+        ...(candidates.length > 0 ? { candidates } : {}),
+        ...(alternatives.length > 0 ? { alternatives } : {}),
+      },
+    });
+  }
+
+  const probeResult = await probeAdapterWithCache(adapter, drivers, probeCache, probeOpts);
+
+  if (typeof drivers.resolveEffectiveCapabilities === 'function') {
+    const eff = drivers.resolveEffectiveCapabilities(adapter, {
+      ...(probeResult ? { probeResult } : {}),
+      ...(required ? { required } : {}),
+    });
+    if (eff.ok) return;
+    const alternatives = await computeAvailableWorkerAlternatives(config, excludeWorkerId, drivers, altOpts);
+    const candidates = await resolveAlignedCandidateDrivers({
+      adapter, drivers, driverPriority: config.driverPriority, initialCandidates: eff.candidates,
+      required, probeCache, probeOpts, targetProbeResult: probeResult,
+    });
+    const details = {
+      adapter, ...memberDetails, unsatisfied: eff.unsatisfied, warnings: eff.warnings,
+      ...(candidates.length > 0 ? { candidates } : {}),
+      ...(alternatives.length > 0 ? { alternatives } : {}),
+    };
+    if (eff.reason === 'driver_unavailable') {
+      throw new ContractError(
+        ERROR_CODES.DRIVER_UNAVAILABLE,
+        `${memberPrefix}驱动 ${adapter} 实时探测不可用：${probeResult?.reason ?? eff.unsatisfied.join(', ')}`,
+        { reason: probeResult?.reason ?? 'driver_unavailable', details },
+      );
+    }
+    const capMsg = cleanMemberId
+      ? `成员 ${cleanMemberId} 驱动 ${adapter} 不满足能力要求：${eff.unsatisfied.join(', ')}`
+      : `驱动 ${adapter} 不满足派发能力要求：${eff.unsatisfied.join(', ')}`;
+    throw new ContractError(ERROR_CODES.UNSUPPORTED, capMsg, {
+      reason: eff.reason ?? 'capability_unsupported',
+      details,
+    });
+  }
+
+  if (probeResult && !probeResult.available) {
+    const alternatives = await computeAvailableWorkerAlternatives(config, excludeWorkerId, drivers, altOpts);
+    throw new ContractError(
+      ERROR_CODES.DRIVER_UNAVAILABLE,
+      `${memberPrefix}驱动 ${adapter} 实时探测不可用：${probeResult.reason ?? 'driver_unavailable'}`,
+      {
+        reason: probeResult.reason ?? 'driver_unavailable',
+        details: {
+          adapter, ...memberDetails, warnings: probeResult.warnings,
+          ...(alternatives.length > 0 ? { alternatives } : {}),
+        },
+      },
+    );
+  }
+
+  if (required && probeResult?.capabilities) {
+    const unsatisfied = checkDriverCapabilityRequirements(probeResult.capabilities, required);
+    if (unsatisfied.length > 0) {
+      const alternatives = await computeAvailableWorkerAlternatives(config, excludeWorkerId, drivers, altOpts);
+      const capMsg = cleanMemberId
+        ? `成员 ${cleanMemberId} 驱动 ${adapter} 不满足能力要求：${unsatisfied.join(', ')}`
+        : `驱动 ${adapter} 不满足派发能力要求：${unsatisfied.join(', ')}`;
+      throw new ContractError(ERROR_CODES.UNSUPPORTED, capMsg, {
+        reason: 'capability_unsupported',
+        details: {
+          adapter, ...memberDetails, unsatisfied, warnings: probeResult.warnings,
+          ...(alternatives.length > 0 ? { alternatives } : {}),
+        },
+      });
+    }
+  }
 }
 
 /**
  * 解析指定 workerId/profile 并构建冻结执行快照（snapshotVersion: 1）：
  * - 已禁用槽位优先报 INVALID_INPUT/worker_disabled；
  * - 缺失 custom-* 报 INVALID_INPUT/worker_preset_missing；
- * - 驱动不可用报 UNSUPPORTED 并附按 driverPriority 稳定排序的可用 alternatives（严禁自动降档换驱动）。
+ * - 驱动不可用或能力失配报 UNSUPPORTED 并附按 driverPriority 稳定排序且满足能力交集的 alternatives（严禁自动降档换驱动）。
  */
 export async function resolveWorkerAndBuildSnapshot(params: {
   readonly loaded: WorkersHotLoadResult;
   readonly workerId: string;
   readonly drivers: DriverRegistryPort;
+  readonly memberId?: string;
   readonly overrides?: {
     readonly model?: string | null;
     readonly thoughtLevel?: string | null;
     readonly memoryScope?: WorkerMemoryScope;
     readonly inlinePeer?: boolean;
   };
-  readonly requiredCapabilities?: {
-    readonly supportsImages?: boolean;
-    readonly supportsWorktree?: boolean;
-    readonly resumeSession?: boolean;
-  };
+  readonly requiredCapabilities?: DriverCapabilitiesRequirement;
   /** 可选调用级探测缓存：多成员 start 共享单次 probe 结果，避免同适配器双倍探测。 */
   readonly probeCache?: Map<string, DriverProbeResult | undefined>;
-}): Promise<{
-  readonly slot: WorkerSlotSpec;
-  readonly executionSnapshot: WorkerExecutionSnapshot;
-}> {
-  const { loaded, workerId, drivers, overrides, requiredCapabilities, probeCache } = params;
+}): Promise<{ readonly slot: WorkerSlotSpec; readonly executionSnapshot: WorkerExecutionSnapshot }> {
+  const { loaded, workerId, drivers, memberId, overrides, requiredCapabilities, probeCache } = params;
   // 先查槽位存在性与禁用状态（已禁用优先报 INVALID_INPUT/worker_disabled，缺失 custom-* 报 worker_preset_missing）
   const slot = resolveWorkerSlot(loaded.config, workerId);
 
   const hasAdapter = drivers.hasAdapter(slot.adapter);
-  const configuredTimeoutMs = loaded.config.probeTimeoutMs ?? undefined;
-  let probeResult: DriverProbeResult | undefined;
-  if (hasAdapter && drivers.probe) {
-    if (probeCache && probeCache.has(slot.adapter)) {
-      probeResult = probeCache.get(slot.adapter);
-    } else {
-      probeResult = await drivers.probe(
-        slot.adapter,
-        configuredTimeoutMs !== undefined ? { timeoutMs: configuredTimeoutMs } : undefined,
-      );
-      probeCache?.set(slot.adapter, probeResult);
-    }
-  }
+  const probeOpts = loaded.config.probeTimeoutMs !== null ? { timeoutMs: loaded.config.probeTimeoutMs } : undefined;
+  const effectiveProbeCache = probeCache ?? new Map<string, DriverProbeResult | undefined>();
+  const probeResult = hasAdapter
+    ? await probeAdapterWithCache(slot.adapter, drivers, effectiveProbeCache, probeOpts)
+    : undefined;
+  const required = hasAnyRequiredCapability(requiredCapabilities) ? requiredCapabilities : undefined;
   const effective = drivers.resolveEffectiveCapabilities
     ? drivers.resolveEffectiveCapabilities(slot.adapter, {
         ...(probeResult ? { probeResult } : {}),
-        ...(requiredCapabilities && Object.keys(requiredCapabilities).length > 0
-          ? { required: requiredCapabilities }
-          : {}),
+        ...(required ? { required } : {}),
       })
     : null;
 
-  if (!hasAdapter || (probeResult && !probeResult.available) || (effective && !effective.ok)) {
-    const alternatives = await computeAvailableWorkerAlternatives(
-      loaded.config,
-      slot.id,
-      drivers,
-    );
-    const reason = !hasAdapter
-      ? 'driver_not_registered'
-      : probeResult && !probeResult.available
-        ? (probeResult.reason ?? 'driver_unavailable')
-        : (effective?.reason ?? 'capability_unsupported');
+  const isDriverUnavailable =
+    !hasAdapter ||
+    (probeResult !== undefined && !probeResult.available) ||
+    (effective !== null && !effective.ok && effective.reason === 'driver_unavailable');
+  const slotInlinePeerUnsatisfied = required?.inlinePeer === true && slot.inlinePeer !== true;
+  const fallbackUnsatisfied =
+    !effective && required
+      ? checkDriverCapabilityRequirements(
+          narrowDriverCapabilities(slot.capabilities, probeResult?.capabilities),
+          required,
+        )
+      : [];
+  const mergedUnsatisfied = [
+    ...new Set([
+      ...(effective?.unsatisfied ?? []),
+      ...fallbackUnsatisfied,
+      ...(slotInlinePeerUnsatisfied ? ['inlinePeer'] : []),
+    ]),
+  ];
+  const isCapabilityUnsupported =
+    !isDriverUnavailable &&
+    ((effective !== null && !effective.ok) || fallbackUnsatisfied.length > 0 || slotInlinePeerUnsatisfied);
+
+  if (isDriverUnavailable || isCapabilityUnsupported) {
+    const alternatives = await computeAvailableWorkerAlternatives(loaded.config, slot.id, drivers, {
+      ...(required ? { requiredCapabilities: required } : {}),
+      probeCache: effectiveProbeCache,
+    });
+    const cleanMemberId =
+      typeof memberId === 'string' && memberId.trim().length > 0 ? memberId.trim() : undefined;
+    const prefix = cleanMemberId ? `成员 ${cleanMemberId} 的 ` : '';
+    const details = {
+      workerId: slot.id,
+      adapter: slot.adapter,
+      alternatives,
+      ...(mergedUnsatisfied.length > 0 ? { unsatisfied: mergedUnsatisfied } : {}),
+      ...(effective?.warnings?.length ? { warnings: effective.warnings } : {}),
+      ...(probeResult?.warnings?.length ? { probeWarnings: probeResult.warnings } : {}),
+    };
+
+    if (isDriverUnavailable) {
+      const reason = !hasAdapter
+        ? 'driver_not_registered'
+        : probeResult && !probeResult.available
+          ? (probeResult.reason ?? 'driver_unavailable')
+          : (effective?.reason ?? 'driver_unavailable');
+      const unavailReason = !hasAdapter
+        ? 'driver_not_registered'
+        : probeResult && !probeResult.available
+          ? (probeResult.reason ?? 'driver_unavailable')
+          : (effective?.unsatisfied?.[0] ?? effective?.reason ?? 'driver_unavailable');
+      throw new ContractError(
+        ERROR_CODES.UNSUPPORTED,
+        `${prefix}Worker ${slot.id}（驱动 ${slot.adapter}）当前不可用：${unavailReason}`,
+        { reason, details },
+      );
+    }
+
+    const reason = effective?.reason ?? 'capability_unsupported';
+    const unsatisfiedList = mergedUnsatisfied.length > 0 ? mergedUnsatisfied.join(', ') : reason;
     throw new ContractError(
       ERROR_CODES.UNSUPPORTED,
-      `Worker ${slot.id}（驱动 ${slot.adapter}）当前不可用或不满足能力要求：${reason}`,
-      {
-        reason,
-        details: {
-          workerId: slot.id,
-          adapter: slot.adapter,
-          alternatives,
-          ...(effective?.unsatisfied?.length ? { unsatisfied: effective.unsatisfied } : {}),
-          ...(effective?.warnings?.length ? { warnings: effective.warnings } : {}),
-          ...(probeResult?.warnings?.length ? { probeWarnings: probeResult.warnings } : {}),
-        },
-      },
+      `${prefix}Worker ${slot.id}（驱动 ${slot.adapter}）不满足能力要求（缺失：${unsatisfiedList}）`,
+      { reason, details },
     );
   }
 

@@ -55,7 +55,7 @@ export function measureRpcBytes(result: McpToolCallResult, rpcId: string | numbe
   return Buffer.byteLength(JSON.stringify(envelope), 'utf8');
 }
 
-/** 普通工具统一 512 KiB 响应门禁（超限返 13 字段 TOO_LARGE / next: "refresh"；绝不用于覆盖 submit_wait 保底回执）。 */
+/** 普通工具统一 512 KiB 响应门禁（超限返 14 字段 TOO_LARGE / next: "refresh"；绝不用于覆盖 submit_wait 保底回执）。 */
 export function enforceNormalRpcBudget(
   result: McpToolCallResult,
   options: { readonly maxBytes?: number; readonly rpcId?: string | number | null } = {},
@@ -169,7 +169,7 @@ function omitAdvisories(output: WaitOutput): WaitOutput {
  * - Step 2：aliases=[]、删 advisories/summary/reason，依次尝试完整 exit -> { class, reason } -> 同删 exit 与 unresolvedRunIds；
  * - Step 3：每项仅留 { ref, kind, state }，保留 counts、合法 nextWait 与最小 receipt；
  * - Step 4：
- *   - overseer_wait 返回 13 字段 TOO_LARGE / next: 'refresh'；
+ *   - overseer_wait 返回 14 字段 TOO_LARGE / next: 'refresh'；
  *   - overseer_submit_wait 依次尝试 最小 receipt -> 必要 receipt { requestId, runId?, caseId? } -> 无回执仅 requestId 项，
  *     候选全部超预算仍返回最后一个候选（绝不丢弃已受理事实）。
  */
@@ -304,7 +304,7 @@ export function fitWaitOutputToBudget(
     }
   }
 
-  // 通用 Step 4: 返回 13 字段 TOO_LARGE, next: 'refresh'
+  // 通用 Step 4: 返回 14 字段 TOO_LARGE, next: 'refresh'
   return buildMcpErrorResult(
     buildMcpErrorResultBranch({
       code: ERROR_CODES.TOO_LARGE,

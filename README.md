@@ -7,7 +7,7 @@ English | [简体中文](./README.zh-CN.md)
 [![Node.js Runtime](https://img.shields.io/badge/Runtime-Node.js%20%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#platform--compatibility)
 
-A local multi-agent collaboration plugin for **Antigravity Desktop** — orchestrate **Antigravity, OpenAI Codex, and Hermes Agent** together from one chat, with independent blind reviews, safe workspace concurrency protection, and a built-in zero-framework live board.
+A local multi-agent collaboration plugin for **Antigravity Desktop** — orchestrate **Antigravity, OpenAI Codex, and Hermes Agent** together from one chat, with independent blind reviews, safe workspace concurrency protection, and a built-in single-file React 19 live board.
 
 **v5.0.0** is a clean-room TypeScript 7-package workspace rewrite that preserves the zero-`node_modules` 11-file static plugin distribution and atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers.
 
@@ -48,7 +48,7 @@ Go to [Latest Release](https://github.com/Pegaiur/agy-overseer/releases/latest) 
 
 ### 2. Verify & Extract
 
-Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.0.0`):
+Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.1.0`):
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"

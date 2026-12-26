@@ -7,18 +7,30 @@ import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 
-const AUTH_SCHEME_RE = /\b(authorization\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest)\s+[^\s"',;}\]\r\n]+/gi;
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const AUTH_SCHEME_RE =
+  /((?:["']?authorization["']?)\s*[:=]\s*)(?:"(?:Bearer|Basic|Token|Digest)\s+[^"\r\n]*"|'(?:Bearer|Basic|Token|Digest)\s+[^'\r\n]*'|(?:Bearer|Basic|Token|Digest)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;}\]\r\n]+))/gi;
+const BEARER_RE = /\bBearer\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9._~+/=-]{6,})/gi;
 const SENSITIVE_KV_RE =
-  /\b((?:ANTIGRAVITY_[A-Z0-9_]+|[A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|csrf[_-]?token|peer[_-]?token|secret|password|passwd))\s*[:=]\s*["']?)[^\s"',;}\]\r\n]+/gi;
+  /((?:["']?(?:ANTIGRAVITY_[A-Z0-9_]+|[A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|csrf[_-]?token|peer[_-]?token|secret|password|passwd))["']?)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;}\]\r\n]+)/gi;
+const QUOTED_WIN_PATH_RE = /(["'])[A-Za-z]:(?:\\|\/)[^"'\r\n<>|]+\1/g;
+const QUOTED_POSIX_PATH_RE = /(["'])\/(?:Users|home|root|var|tmp|private|etc|opt)\/[^"'\r\n<>|]+\1/g;
+const WIN_ABS_PATH_RE = /(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|\/)[^\s"',;}\]\r\n<>|]+(?:\s+(?:Files(?:\s*\(x86\))?|Data|Documents|Settings|Local|Roaming)[^\s"',;}\]\r\n<>|]*)*/g;
+const UNC_PATH_RE = /\\\\[A-Za-z0-9._-]+\\[^\s"',;}\]\r\n<>|]+/g;
+const POSIX_PRIVATE_PATH_RE =
+  /(?<![A-Za-z0-9_:/])\/(?:Users|home|root|var|tmp|private|etc|opt)\/[^\s"',;}\]\r\n<>|]+/g;
 
-/** 脱敏启动/结算异常日志（剥离控制字符并遮蔽凭据与敏感环境变量值）。 */
+/** 脱敏启动/结算异常日志（剥离控制字符、遮蔽含空格引号凭据与本机绝对路径）。 */
 export function sanitizeEngineLogText(raw: unknown, maxChars = 200): string {
   const text = raw instanceof Error ? raw.message : String(raw ?? '');
   return text
     .replace(AUTH_SCHEME_RE, '$1[REDACTED]')
     .replace(BEARER_RE, 'Bearer [REDACTED]')
     .replace(SENSITIVE_KV_RE, '$1[REDACTED]')
+    .replace(QUOTED_WIN_PATH_RE, '$1<redacted-path>$1')
+    .replace(QUOTED_POSIX_PATH_RE, '$1<redacted-path>$1')
+    .replace(UNC_PATH_RE, '<redacted-path>')
+    .replace(WIN_ABS_PATH_RE, '<redacted-path>')
+    .replace(POSIX_PRIVATE_PATH_RE, '<redacted-path>')
     .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
     .trim()
     .slice(0, maxChars);

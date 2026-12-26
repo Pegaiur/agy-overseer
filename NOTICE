@@ -18,18 +18,33 @@ AGY Overseer 是**独立第三方开源项目**，非官方发行物，与 Googl
 
 ## UI 看板构建与内联依赖
 
-发行包内的单文件看板 `dist/board.html` 在维护者构建阶段经 `esbuild` 打包生成。通过 `pnpm-lock.yaml` 与 `esbuild` metafile 实测，以下 **4 个第三方软件包**被实际内联至 `dist/board.html` 产物中：
+发行包内的单文件看板 `dist/board.html` 在维护者构建阶段经 `esbuild` 打包生成。按实际打包来源区分如下：
 
-| 软件包 | 实测版本 | 实际许可 | 上游版权 / 说明 |
+### 1. 本仓 `esbuild` metafile 直接贡献代码的 5 个第三方软件包（`bytesInOutput > 0`）
+
+以下版本均由 `pnpm-lock.yaml` 与 `esbuild` 压缩构建 `metafile` 实测确认：
+
+| 软件包 | 实测版本（metafile + lockfile） | 实际许可 | 上游版权 / 说明 |
 |---|---|---|---|
-| `zod` | `3.25.76` | MIT | Copyright (c) 2025 Colin McDonnell；看板输入输出契约校验 |
-| `@modelcontextprotocol/sdk` | `1.32.2` | MIT | Copyright (c) 2024 Anthropic, PBC；MCP 协议与类型/校验实现 |
-| `@modelcontextprotocol/ext-apps` | `1.7.5` | Apache-2.0 / MIT（过渡说明；文档为 CC-BY-4.0） | Model Context Protocol a Series of LF Projects, LLC；MCP Apps UI 宿主桥接客户端（`package.json` 标注 MIT，随包 `LICENSE` 含 Apache-2.0 与 MIT 过渡条款，按随包 `LICENSE` 从严再分发） |
-| `zod-to-json-schema` | `3.25.2` | ISC | Copyright (c) 2020, Stefan Terdell；由 `@modelcontextprotocol/sdk` 间接引入的 Schema 转换逻辑 |
+| `zod` | `3.25.76` | MIT | Copyright (c) 2025 Colin McDonnell；看板协议输入输出契约校验（本仓直接打包） |
+| `@modelcontextprotocol/ext-apps` | `1.7.5` | Apache-2.0 / MIT（过渡说明；文档为 CC-BY-4.0） | Model Context Protocol a Series of LF Projects, LLC；MCP Apps UI 宿主桥接客户端（入口 `dist/src/app-with-deps.js` 含上游预打包依赖；`package.json` 标注 MIT，随包 `LICENSE` 含 Apache-2.0 与 MIT 过渡条款，按随包 `LICENSE` 从严再分发） |
+| `react` | `19.3.1` | MIT | Copyright (c) Meta Platforms, Inc. and affiliates.；React 19 声明式视图与 `useSyncExternalStore` 渲染底座 |
+| `react-dom` | `19.3.1` | MIT | Copyright (c) Meta Platforms, Inc. and affiliates.；React 19 浏览器 DOM 挂载（`createRoot`）生产运行时 |
+| `scheduler` | `0.28.0` | MIT | Copyright (c) Meta Platforms, Inc. and affiliates.；由 `react-dom` 引入的协同调度器生产运行时 |
+
+### 2. 由 `@modelcontextprotocol/ext-apps`（`1.7.5`）上游预打包随附的内联依赖
+
+`@modelcontextprotocol/ext-apps` 的 `dist/src/app-with-deps.js` 为上游预打包单文件，其在最终 `dist/board.html` 中额外随附以下第三方组件（一并保留上游版权与许可声明以履行再分发义务）：
+
+| 软件包 | 证据来源 / 观测版本 | 实际许可 | 上游版权 / 说明 |
+|---|---|---|---|
+| `zod`（上游预打包副本） | `4.3.5`（实测产物内 `_zod.version`） | MIT | Copyright (c) 2025 Colin McDonnell；由 `@modelcontextprotocol/ext-apps` 上游预打包进 `app-with-deps.js`（与本仓直接依赖 `zod@3.25.76` 共用同一 MIT 许可与版权人） |
+| `@modelcontextprotocol/sdk` | 上游预打包内置（本仓 lockfile 对应 `1.32.2`） | MIT | Copyright (c) 2024 Anthropic, PBC；由 `@modelcontextprotocol/ext-apps` 随包内置的 MCP 协议与类型/校验实现 |
+| `zod-to-json-schema` | 上游传递引用（本仓 lockfile 对应 `3.25.2`） | ISC | Copyright (c) 2020, Stefan Terdell；MCP SDK 生态配套的 Schema 转换逻辑 |
 
 另注：`esbuild`（`0.25.12`，MIT，Copyright (c) 2020 Evan Wallace）仅在构建期用于打包与压缩单文件看板 `dist/board.html` 以及服务端运行入口 `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs`，本身不被内联进发行产物，也不随运行期执行。
 
-以下按原样附列上述 4 个实际内联依赖的随包版权声明与适用许可文本，以满足 MIT、ISC 及 Apache-2.0 第四条的再分发义务。
+以下按原样附列上述全部 7 份独立第三方许可与版权正文（其中 `zod@3.25.76` 与上游预打包 `zod@4.3.5` 适用同一份 MIT 许可），以满足 MIT、ISC 及 Apache-2.0 第四条的再分发义务。
 
 ---
 
@@ -330,4 +345,88 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+---
+
+## 5. `react` (`19.3.1`) — MIT License
+
+```text
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 6. `react-dom` (`19.3.1`) — MIT License
+
+```text
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 7. `scheduler` (`0.28.0`) — MIT License
+
+```text
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

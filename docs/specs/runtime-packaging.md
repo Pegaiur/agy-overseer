@@ -1,6 +1,6 @@
 # runtime-packaging — 运行时布局、7 包隔离与 11 文件纯静态打包契约
 
-> 覆盖域：`PLUGIN_IDENTITY` 双 profile 物理隔离、精确 7 包扁平单向 DAG、TS 配置三分层、`RuntimeLayout`、双入口零自启、`@ovsr/ui` 8 模块无环浏览器隔离、11 文件纯静态单层插件包原子装配与 `metafile` / AST / `vm.Script` 门禁。
+> 覆盖域：`PLUGIN_IDENTITY` 双 profile 物理隔离、精确 7 包扁平单向 DAG、TS 配置三分层、`RuntimeLayout`、双入口零自启、`@ovsr/ui` React 19 最小渲染层与无环浏览器隔离、11 文件纯静态单层插件包原子装配与 `metafile` / AST / `vm.Script` 门禁。
 
 ## 边界红线
 
@@ -13,16 +13,16 @@
    - `@ovsr/platform` 仅依赖 `@ovsr/protocol` 与 `node:*`，严禁反向依赖 `store`/`drivers`/`sidecar`；驱动探活须经外部 `DoctorProbe` 注入。
    - `@ovsr/store` 仅依赖 `@ovsr/protocol`、`@ovsr/platform` 与 `node:*`（`node:sqlite` 严禁顶层静态导入或同步 `require`/`createRequire`，仅允许动态 `await import('node:sqlite')`）。
    - `@ovsr/mcp` 仅依赖 `protocol`（含 `./tools`）、`platform`（含 `./ipc`）与 `node:*`，物理封死 `store`/`drivers`/`sidecar`/`ui`，严禁任何形式引用 `node:sqlite`。
-   - `@ovsr/ui` 仅依赖 `@ovsr/protocol/ui`、`@modelcontextprotocol/ext-apps`（含 `/app-with-deps`）与 `zod`，`packages/ui/tsconfig.json` 保持 `types: []` 零 `@types/node`。
-   - `@ovsr/ui` 内部 8 核心模块（`index`/`state-store`/`controller`/`shell`/`run-card`/`case-card`/`primitives`/`markdown`）+ `boot` 依赖严格无环，严禁 `node:*`、`innerHTML`/`outerHTML`/`insertAdjacentHTML` 与 5 个主持工具令牌；非 `index.ts`/`boot.ts` 严禁创建 `setInterval` 或查找 `#overseer-root`；`board.css` 保留 `.ov-case-waiting`/`.ov-case-occupancy`/`.ov-case-post-list` 与 460px 容器查询，严禁 `.ov-salon-`。
+   - `@ovsr/ui` 仅依赖 `@ovsr/protocol/ui`、`@modelcontextprotocol/ext-apps`（含 `/app-with-deps`）、`react`、`react-dom` 与 `zod`，`packages/ui/tsconfig.json` 保持 `types: []` 零 `@types/node`。
+   - `@ovsr/ui` 内部模块（纯 `.ts` 状态/控制器/生命周期/Markdown AST + React 19 `.tsx` 双形态组件）+ `boot` 依赖严格无环，严禁 `node:*`、`innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML` 与 5 个主持工具令牌；非 `UI_ENTRY_FILES` 严禁创建 `setInterval` 或查找 `#overseer-root`；`board.css` 保留 `.ov-case-waiting`/`.ov-case-occupancy`/`.ov-case-post-list` 与 460px 容器查询，严禁 `.ov-salon-`。
 3. **双入口零自启与零正则 Hack 静态包装配**：
-   - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯库挂载（`src/index.ts#mountBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离，导入纯库入口严格零副作用。
+   - 服务端双包将纯库逻辑（`src/entry.ts`）与 CLI 自启（`src/bin.ts`）物理拆离；UI 包将纯 `.ts` 零副作用逻辑导出面（`src/index.ts`）、React 19 挂载入口（`src/react-mount.tsx#mountReactBoard`）与浏览器自动挂载（`src/boot.ts`）物理拆离，导入纯库入口严格零副作用。
    - `scripts/build.ts` 入口首步执行 `checkVersionSync`，直打 `bin.ts`/`boot.ts`；在同卷暂存目录原子装配精确 11 文件单层静态包（零符号链接、零禁用路径、核验白名单精确相等后再 `renameSync` 切换，失败自动恢复旧目录）。
 4. **运行期零 `node_modules`、体积与诊断守卫**：
    - `runtime/run-mcp.mjs` 与 `runtime/run-sidecar.mjs` 均 `0 < bytes < 16 MiB`，外部仅 `node:*`，在仓外无 `node_modules` 目录由 Node.js `>=22.13.0` 直启；双入口支持 `--plugin-root=` 与 `--plugin-data=`，必含 `PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE` 启动诊断标识，严禁 `repo-root.json`/`DEV_LOCATOR_MISSING`。
    - `dist/board.html` 使用 `esbuild` 浏览器 IIFE 内联单 `<style>` 与单 `<script>`，体积 `< 10 MiB`、前 1024 B 声明 UTF-8、含 `#overseer-root`（保留 `data-profile`/`data-resource-uri`）与 `overseer_board_list`、禁 `<!--` 与裸闭合标签、通过 `node:vm` `Script` 语法检验。
 5. **代码擦除、单文件上限与测试卫生**：
-   - 启用 `strict`/`noEmit`/`erasableSyntaxOnly`/`verbatimModuleSyntax`/`allowImportingTsExtensions`/`preserveSymlinks: false`，相对导入必带 `.ts`；生产与测试单文件硬上限 `≤ 800` 行；`tests/unit/` 禁 `node:child_process` 与构建脚本；离线测试命令强排 `tests/live/`。
+   - 启用 `strict`/`noEmit`/`erasableSyntaxOnly`/`verbatimModuleSyntax`/`allowImportingTsExtensions`/`preserveSymlinks: false`；其余 6 包与 Node 侧保持纯 `.ts` 且相对导入必带 `.ts` 后缀，`@ovsr/ui` 额外启用 `jsx: "react-jsx"`（保持 `types: []`）并允许显式 `.tsx` 相对导入；生产与测试单文件硬上限 `≤ 800` 行；`tests/unit/` 禁 `node:child_process` 与构建脚本；离线测试命令强排 `tests/live/`。
 6. **本地 IPC 单飞互斥与写投递红线**：
    - Sidecar HTTP 仅绑 `127.0.0.1`，OS 内核排他端点保障单飞零双启动；`ipcMajor !== 4` 一律 Fail-Closed 报 `SIDECAR_PROTOCOL`；`instanceId`/`profile` 不匹配由 HTTP `409` 与客户端全链路拒收（`INSTANCE_MISMATCH`）；写后断线或超时一律报 `WRITE_UNCERTAIN`（`retryable: false`），严禁自动重投。
 
@@ -35,17 +35,17 @@
 - 路径布局与启动守卫：`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/layout.ts#assertIsolatedNextDataDir`、`packages/platform/src/layout.ts#decodeLocalPathOrFileUri`、`packages/platform/src/layout.ts#realpathSafe`、`packages/platform/src/startup-guard.ts#assertRuntimeStartupGuards`、`packages/platform/src/startup-guard.ts#parsePluginCliPaths`
 - 统一 IPC、旧版共存守卫与诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/ipc.ts#readRuntimeState`、`packages/platform/src/legacy-sidecar.ts#assertNoActiveLegacySidecar`、`packages/platform/src/legacy-sidecar.ts#drainLegacySidecar`、`packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard`、`packages/platform/src/doctor.ts#runDoctor`
 
-### 服务端双入口与 `@ovsr/ui` 8+1 模块
+### 服务端双入口与 `@ovsr/ui` React 19 模块
 - 存储与驱动：`packages/store/src/index.ts#openStore`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/codex-gpt.ts#createCodexGptDriver`、`packages/drivers/src/hermes-acp.ts#createHermesAcpDriver`
 - Sidecar 与 MCP 双入口：`packages/sidecar/src/entry.ts#startSidecar`、`packages/sidecar/src/entry.ts#runSidecarCli`、`packages/sidecar/src/bin.ts`、`packages/mcp/src/entry.ts#createMcpServer`、`packages/mcp/src/entry.ts#runMcpCli`、`packages/mcp/src/bin.ts`
-- UI 装配与唯一自动挂载：`packages/ui/src/index.ts#mountBoard`、`packages/ui/src/index.ts#applyHostThemeAndStyles`、`packages/ui/src/index.ts#canUseAuxPane`、`packages/ui/src/index.ts#toFileUri`、`packages/ui/src/boot.ts`
-- UI 内部模块：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/shell.ts#createBoardShell`、`packages/ui/src/run-card.ts#renderRunDetailPanel`、`packages/ui/src/case-card.ts#renderCaseDetailPanel`、`packages/ui/src/primitives.ts#resolveCaseExitDisplay`、`packages/ui/src/markdown.ts#renderSafeMarkdown`
+- UI 装配与唯一自动挂载：`packages/ui/src/index.ts`、`packages/ui/src/react-mount.tsx#mountReactBoard`、`packages/ui/src/board-lifecycle.ts#attachBoardLifecycle`、`packages/ui/src/host-bridge.ts#applyHostThemeAndStyles`、`packages/ui/src/host-bridge.ts#openAuxFileView`、`packages/ui/src/host-bridge.ts#toFileUri`、`packages/ui/src/host-context.ts#attachHostModelContext`、`packages/ui/src/boot.ts`
+- UI 纯逻辑内核与组件：`packages/ui/src/state-store.ts#mergeBoardSnapshot`、`packages/ui/src/controller.ts#createBoardController`、`packages/ui/src/rpc-queue.ts#createBoardRpcQueue`、`packages/ui/src/markdown-ast.ts#parseMarkdownAst`、`packages/ui/src/template-visuals.ts#deriveBlockingBlindVisual`、`packages/ui/src/review-loop-visuals.ts#deriveReviewLoopRail`、`packages/ui/src/salon-visuals.ts#deriveSalonConsensusMatrix`、`packages/ui/src/run-observability.ts#deriveToolEventsSummary`、`packages/ui/src/run-observability.ts#deriveAgyUsageSummaryDisplay`、`packages/ui/src/BoardApp.tsx#BoardApp`、`packages/ui/src/components/CaseDetailView.tsx#CaseDetailView`、`packages/ui/src/components/CaseTemplateVisuals.tsx#CaseTemplateVisuals`、`packages/ui/src/components/RunDetailView.tsx#RunDetailView`、`packages/ui/src/components/DiffViewer.tsx#DiffViewer`、`packages/ui/src/components/ContextPreviewModal.tsx#ContextPreviewModal`、`packages/ui/src/components/SafeMarkdown.tsx#SafeMarkdown`
 
 ### 11 文件静态包、配置与守卫测试
 - 白名单与静态构建：`scripts/bundle-manifest.ts#RELEASE_BUNDLE_FILES`、`scripts/bundle-manifest.ts#STATIC_RUNTIME_REQUIRED_FILES`、`scripts/bundle-manifest.ts#FORBIDDEN_BUNDLE_PATHS`、`scripts/build.ts#buildAll`、`scripts/build.ts#assembleRelease`、`scripts/build.ts#buildBundledReadme`、`scripts/build.ts#buildBundledRulesAgents`、`scripts/build-guards.ts#assertNodeBundleIsolation`、`scripts/build-guards.ts#assertRuntimeBundleCodeAst`、`scripts/build-guards.ts#assertBoardHtmlIsolation`、`scripts/version.ts#checkVersionSync`
 - 发行归档、实机隔离与接管演练：`scripts/zip.ts#createZipFromDirectory`、`scripts/zip.ts#readZipEntries`、`scripts/zip.ts#extractZipToDirectory`、`scripts/release.ts#createReleaseArchive`、`scripts/release.ts#verifyReleaseArchive`、`scripts/live.ts#assertLiveIsolation`、`scripts/live.ts#runIsolatedLiveTests`、`scripts/replica-audit.ts#runReplicaAudit`、`scripts/takeover-rehearsal.ts#assertRehearsalPathIsolated`、`scripts/takeover-rehearsal.ts#assertRehearsalPathsIsolated`、`scripts/takeover-rehearsal.ts#checkUnreleasedUnknownRuns`、`scripts/takeover-rehearsal.ts#checkIncompleteActiveRuns`、`scripts/takeover-rehearsal.ts#runTakeoverRehearsal`
 - TS 三分层配置：`packages/protocol/tsconfig.json`、`packages/ui/tsconfig.json`（配合仓根 `tsconfig.base.json`、`tsconfig.node.json`）
-- 守卫与测试套件：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`、`tests/support/mem-dom.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts`、`tests/system/gate6-release-and-takeover.test.ts`、`tests/system/gate6-rework-regressions.test.ts`、`tests/live/isolated-live-harness.test.ts`
+- 守卫与测试套件：`tests/architecture/layers.test.ts`、`tests/architecture/test-hygiene.test.ts`、`tests/architecture/spec-guard.test.ts`、`tests/support/ts-ast.ts`、`tests/support/mem-dom.ts`、`tests/support/react-dom-env.ts`、`tests/unit/ui/board.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/unit/ui/wave4-observability.test.ts`、`tests/unit/ui/wave4-template-regressions.test.ts`、`tests/integration/ui-react-board.test.ts`、`tests/integration/ui-react-wave4.test.ts`、`tests/integration/gate0-workspace.test.ts`、`tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts`、`tests/system/gate6-release-and-takeover.test.ts`、`tests/system/gate6-rework-regressions.test.ts`、`tests/live/isolated-live-harness.test.ts`
 
 ## 核心契约表
 
@@ -83,22 +83,22 @@ flowchart LR
 | `@ovsr/drivers` | `.` / `./probe` | `protocol`/`platform` | 仅 `node:*` | 三平级驱动注册表与可注入 `./probe` |
 | `@ovsr/sidecar` | `.` / `./entry` | `protocol`/`platform`/`store`/`drivers` | 仅 `node:*` | `entry.ts` 零自启、`bin.ts` 唯一自启 |
 | `@ovsr/mcp` | `.` / `./entry` | `protocol`/`platform` | 仅 `node:*` | 封死 `store`/`drivers`/`sidecar`/`ui` 与 `node:sqlite` |
-| `@ovsr/ui` | `.` / `./boot` | 仅 `@ovsr/protocol/ui` | `@modelcontextprotocol/ext-apps`、`zod` | 零 `node:*`、零 DOM HTML 注入、内部无环 |
+| `@ovsr/ui` | `.` / `./boot` | 仅 `@ovsr/protocol/ui` | `@modelcontextprotocol/ext-apps`、`react`、`react-dom`、`zod` | 零 `node:*`、自有源码零 DOM HTML 注入、内部无环 |
 
-### 2. TS 三分层配置与 `@ovsr/ui` 8+1 模块职责矩阵
+### 2. TS 三分层配置与 `@ovsr/ui` React 19 模块职责矩阵
 
 | 配置文件 | `types` / `lib` | 校验范围 | 隔离目标 |
 | :--- | :--- | :--- | :--- |
 | `packages/protocol/tsconfig.json` | `types: []` / `ES2022` | `packages/protocol/src/**/*.ts` | 零 Node、零 DOM 类型污染 |
 | `tsconfig.node.json` | `types: ["node"]` / `ES2022` | 5 个 Node 包 + `scripts/` + `tests/` | Node 22 原生擦除直跑校验 |
-| `packages/ui/tsconfig.json` | `types: []` / `ES2022, DOM, DOM.Iterable` | `packages/ui/src/**/*.ts` | 纯浏览器环境，零 `@types/node` |
+| `packages/ui/tsconfig.json` | `types: []` / `ES2022, DOM, DOM.Iterable` / `jsx: "react-jsx"` | `packages/ui/src/**/*.ts` + `src/**/*.tsx` | 纯浏览器 React 19 环境，零 `@types/node` |
 
 | UI 模块 | 职责边界 |
 | :--- | :--- |
-| `index.ts` / `boot.ts` | `index.ts` 零副作用导出 4 API（`mountBoard`/`applyHostThemeAndStyles`/`canUseAuxPane`/`toFileUri`）；`boot.ts` 唯一浏览器自动挂载 |
-| `state-store.ts` / `controller.ts` | 纯状态、双游标防截断合并、Case 权威版本比较、4 看板工具调用、请求竞态与筛选回滚、32 KiB 切片与 Case 停止 |
-| `shell.ts` / `run-card.ts` / `case-card.ts` | 持久外壳与双泳道、焦点滚动恢复、Run 卡片复用与 `stopEvidence`、Case 4 类出点/等待面板/独立占位区/盲审屏蔽 |
-| `primitives.ts` / `markdown.ts` | 纯 DOM 原语、宿主主题与能力判断、路径 `file://` URI、零外部依赖安全有界 DOM Markdown（溢出降级纯文本） |
+| `index.ts` / `react-mount.tsx` / `boot.ts` | `index.ts` 纯 `.ts` 零副作用导出纯逻辑/宿主桥/可观测性推导 API（供 `test:portable` 直跑）；`react-mount.tsx#mountReactBoard` 负责 React 19 `createRoot` 挂载；`boot.ts` 唯一浏览器自动挂载 |
+| `state-store.ts` / `conversation-lanes.ts` / `controller.ts` / `rpc-queue.ts` | 纯状态、冻结不可变视图快照、根会话活跃置顶与历史可折叠泳道（含非盲审 OVSR 内部标题与跨视图未停稳计数）、双游标防截断合并与会话丢失降级、Case 权威版本比较、`<= 4` 并发与高优 `overseer_stop` 队列、无活跃退避与盲审安全 `afterPostId` 续拉、32 KiB 切片与筛选回滚 |
+| `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down（防失明粘性返回条）、TopBar/KPI/抽屉、`MasterList.tsx`/`MasterListCaseGroup.tsx`/`MasterListCards.tsx`/`MasterListIcons.tsx` 根会话泳道、方案 B Case 聚合下属 Worker 紧凑清单（历史折叠去重与零汉字纯 SVG 停止图标）与 Run 归属直达卡、分页剩余计数、Case 4 类出点/等待面板/模板微图/席位卡/时间线/独立占位区、Run 详情/归类折叠 `toolEvents`/`agy-acp` 用量摘要/着色 Diff/SafeMarkdown 与 `ContextPreviewModal` |
+| `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | Antigravity 宿主 32 项语义变量全联动与差量清理（WCAG AA 主色对比度 + 品牌强调/信息蓝分层）、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审传递闭包、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
 
 ### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
 
@@ -111,7 +111,7 @@ flowchart LR
 | `mcp_config.json` 规范 | `mcpServers[identity.mcpServerName]` 具备 `command: "node"`、`args: ["${PLUGIN_ROOT}/runtime/run-mcp.mjs", "--plugin-root=${PLUGIN_ROOT}", "--plugin-data=${PLUGIN_DATA}"]`、`timeoutSeconds: 660`、双后台等待工具 |
 | `run-mcp.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `store/drivers/sidecar/ui`、零 `node:sqlite`、必含 `peer-server.ts`、4 守卫标识与 `--plugin-root=`/`--plugin-data=`、禁 `repo-root.json`/`DEV_LOCATOR_MISSING` |
 | `run-sidecar.mjs` 门禁 | `< 16 MiB`、零 `node_modules/`、零 `mcp/ui`、必含 `agy-acp.ts`/`codex-gpt.ts`/`hermes-acp.ts`/`worktrees.ts`/`source-context.ts`、禁静态 `node:sqlite`、含 4 守卫标识 |
-| `dist/board.html` 门禁 | `< 10 MiB`、IIFE、`vm.Script` 语法合法、前 1024 B UTF-8、单 `<style>`/单 `<script>`、含 `#overseer-root` 与 `overseer_board_list`、零 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`node:`/5 主持工具令牌/裸闭合/`<!--`/`.ov-salon-` |
+| `dist/board.html` 门禁 | `< 10 MiB`（发行压缩预算 `<= 900 KiB`）、`NODE_ENV="production"` IIFE、禁第三方 `*.development.*`、第三方来源白名单 `ALLOWED_BOARD_THIRD_PARTY_PACKAGES`（仅 `react`/`react-dom`/`scheduler`/`@modelcontextprotocol/ext-apps`/`@modelcontextprotocol/sdk`/`zod`/`zod-to-json-schema`）、`vm.Script` 语法合法、前 1024 B UTF-8、单 `<style>`/单 `<script>`、含 `#overseer-root` 与 `overseer_board_list`、自有源码 AST 严禁 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML`、最终产物严禁 `outerHTML`/`insertAdjacentHTML`/AST `node:*` 导入或字面量/5 主持工具令牌/裸闭合/`<!--`/`.ov-salon-` |
 | 发行 ZIP32 与 `verifyReleaseArchive` | 单卷确定性 ZIP32（`<pluginName>-v<version>-win-local.zip` + 唯一行 `.zip.sha256`）、头一致性/无跨卷/无 ZIP64/Store&Deflate/无符号链接/32 MiB 单项 & 64 MiB 总计/CRC32 核验、唯一 `<pluginName>/` 根精确 11 文件、全文本零本机路径泄漏、重复执行双运行包 AST 安全导入断言，验包失败立即删除本次 `.zip` 与 `.zip.sha256` |
 | 离线接管与回退演练门禁 | `scripts/takeover-rehearsal.ts` 全分步强拦截现役/正式默认/仓内路径并限定隔离临时目录，校验 OS 内核单飞锁归属防误触外部实例；按序执行排空预检 → 只读双门禁（未释放 `unknown` + 未终态在途 Run）→ 停旧与备份 → 验包切换与精确历史点查（异常自动停新回退）→ 逐字节摘要回退与旧版复启 |
 
@@ -156,7 +156,9 @@ flowchart LR
 - **根 `devDependencies` 链接 7 包与三重显式隔离防线**：通过 `packages/*/package.json` 依赖校验 + `tests/architecture/layers.test.ts`（含 `ImportTypeNode`、跨包相对路径阻断、`@ovsr/protocol/ui` 可达闭包与 UI 无环校验）+ `scripts/build-guards.ts`（`metafile`/AST/`vm.Script` 断言）三层联防。
 - **11 文件单层静态包同卷原子装配（Wave 5B）**：`scripts/bundle-manifest.ts` 为单一白名单真相源；`scripts/build.ts` 先执行 `checkVersionSync`，在暂存目录校验无符号链接、零禁用路径与 11 文件精确相等后再 `renameSync` 原子切换，失败自动恢复旧目录；仓根 `NOTICE` 基于 `esbuild` `metafile` 与 `pnpm-lock.yaml` 实测列明 `@modelcontextprotocol/ext-apps@1.7.5` 与 `zod@3.25.76` 完整许可声明且零本机路径泄漏。
 - **双静包规范 CLI 参数与启动诊断守卫（Wave 5B）**：`packages/platform/src/startup-guard.ts` 统一解析 `--plugin-root=`/`--plugin-data=` 与校验 4 类启动守卫标识（`PLATFORM_UNSUPPORTED`/`WORKER_CONTEXT`/`NODE_UNSUPPORTED`/`SQLITE_UNAVAILABLE`），文本不硬编码 `node:sqlite`，满足 `run-mcp.mjs` 零 SQLite 引用与双入口统一诊断要求。
-- **纯浏览器零框架看板 8+1 模块化与 IIFE 内联（Wave 5B）**：`@ovsr/ui` 拆分为严格无环的 8 核心模块 + 唯一自动挂载 `boot.ts`；`index.ts` 仅暴露 4 个运行时导出且导入零副作用；`dist/board.html` 采用 `esbuild` `iife/es2022` 并通过 `node:vm` `Script` 与三重 DOM HTML API 拦截校验。
+- **React 19 最小渲染层与 AST 分层安全门禁（UI/UX 升级）**：`@ovsr/ui` 仅新增运行期内联依赖 `react` 与 `react-dom`（显式固定 `NODE_ENV="production"` 与 automatic JSX），零重型 UI/路由/状态库，其余 6 包保持纯 `.ts` 与服务端零 `node_modules`；`scripts/build-guards.ts#assertBoardHtmlIsolation` 升级为「自有源码全覆盖 AST 禁 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML` + 第三方来源白名单（仅 `react-dom` 豁免自身内部路径）+ AST `node:*` 检测（规避对象键 `{ node: x }` 误报）」，`tests/support/ts-ast.ts` 直接复用 `scripts/build-guards.ts#evaluateStaticStringExpression` 消除双写漂移；仓根 `NOTICE` 基于 `esbuild` `metafile` 实测列明 `react`、`react-dom`、`scheduler`、`@modelcontextprotocol/ext-apps` 与 `zod` 完整许可声明；Node 22 `.tsx` 集成测试统一使用 `esbuild` `platform: 'node'` + `createRequire` banner + `tests/support/react-dom-env.ts` 真实挂载（规避浏览器版 `scheduler` `MessageChannel` 事件循环挂起）。
+
+- **Antigravity 宿主主题全联动与多色板离线预览（UI/UX 抛光）**：`packages/ui/src/host-bridge.ts` 追踪已应用的宿主 CSS 变量并在切换主题时差量移除旧变量与过期 `#ovsr-host-fonts`、`packages/ui/src/board.css` 去除全部硬编码色并分离主题品牌强调色与语义信息蓝；离线预览 `scripts/ui-preview.ts` 与 `scripts/ui-preview-themes.ts` 内置 Default Dark、Default Light、Solarized Light、Catppuccin Latte、Custom Pastel Accent 5 套实机采样色板与多根会话/分页剩余场景，维持 `dist/board.html` 发行压缩体积 `<= 900 KiB` 与 `@ovsr/ui` 精确 22 项纯 `.ts` 运行时导出。
 
 - **纯 Node 零依赖 ZIP32 发行流水线、隔离实机与离线接管演练（Wave 6）**：`scripts/zip.ts` 仅依赖 `node:*` 实现确定性单卷 ZIP32 打包与严格解析校验；`scripts/release.ts` 集成 `checkVersionSync`、`assembleRelease`（含按 profile 区分纯净 `rules/AGENTS.md`）与 `verifyReleaseArchive`（复跑 `assertRuntimeBundleCodeAst` 与全文本路径泄漏扫描，失败即删归档与摘要）；`scripts/live.ts` 强制 `--profile=next` 隔离执行 `tests/live/`；`scripts/takeover-rehearsal.ts` 在隔离副本上完成排空、未释放 `unknown` 阻断、备份、验包切换与逐字节回退验证，严格止步于 Gate 6 人工 GA 审批点。
 

@@ -1,4 +1,4 @@
-// packages/protocol/src/errors.ts — 跨边界稳定错误码、ContractError 与封闭 13 字段 MCP 错误分支
+// packages/protocol/src/errors.ts — 跨边界稳定错误码、ContractError 与封闭 14 字段 MCP 错误分支
 
 /** 核心公开 11 错误码（对外协议契约稳定集）。 */
 export const PUBLIC_ERROR_CODES = Object.freeze({
@@ -102,7 +102,7 @@ export function normalizeSuggestedActions(
   return result;
 }
 
-/** 封闭 13 字段 MCP 错误分支（必填 3 字段 + 可选 10 字段，严禁附带越界键）。 */
+/** 封闭 14 字段 MCP 错误分支（必填 3 字段 + 可选 11 字段，严禁附带越界键）。 */
 export interface McpErrorResultBranch {
   readonly code: PublicErrorCode;
   readonly message: string;
@@ -114,6 +114,7 @@ export interface McpErrorResultBranch {
   readonly accepted?: boolean;
   readonly candidates?: readonly string[];
   readonly conflictingRunIds?: readonly string[];
+  readonly conflictingCaseIds?: readonly string[];
   readonly alternatives?: readonly string[];
   readonly suggestedActions?: readonly SuggestedAction[];
   readonly unresolvedRunIds?: readonly string[];
@@ -130,6 +131,7 @@ export interface BuildMcpErrorBranchInput {
   readonly accepted?: boolean;
   readonly candidates?: readonly string[];
   readonly conflictingRunIds?: readonly string[];
+  readonly conflictingCaseIds?: readonly string[];
   readonly alternatives?: readonly string[];
   readonly suggestedActions?: readonly string[];
   readonly unresolvedRunIds?: readonly string[];
@@ -147,7 +149,7 @@ function dedupeNonEmptyStrings(items: readonly string[] | undefined): readonly s
   return out.length > 0 ? out : undefined;
 }
 
-/** 构造封闭 13 字段 MCP 错误分支对象：自动映射公开错误码、去重截断 suggestedActions (<=3)、剥离一切未知键。 */
+/** 构造封闭 14 字段 MCP 错误分支对象：自动映射公开错误码、去重截断 suggestedActions (<=3)、剥离一切未知键。 */
 export function buildMcpErrorResultBranch(input: BuildMcpErrorBranchInput): McpErrorResultBranch {
   const code = mapToPublicErrorCode(input.code);
   const branch: {
@@ -161,6 +163,7 @@ export function buildMcpErrorResultBranch(input: BuildMcpErrorBranchInput): McpE
     accepted?: boolean;
     candidates?: readonly string[];
     conflictingRunIds?: readonly string[];
+    conflictingCaseIds?: readonly string[];
     alternatives?: readonly string[];
     suggestedActions?: readonly SuggestedAction[];
     unresolvedRunIds?: readonly string[];
@@ -192,6 +195,10 @@ export function buildMcpErrorResultBranch(input: BuildMcpErrorBranchInput): McpE
   const conflictingRunIds = dedupeNonEmptyStrings(input.conflictingRunIds);
   if (conflictingRunIds) {
     branch.conflictingRunIds = conflictingRunIds;
+  }
+  const conflictingCaseIds = dedupeNonEmptyStrings(input.conflictingCaseIds);
+  if (conflictingCaseIds) {
+    branch.conflictingCaseIds = conflictingCaseIds;
   }
   const alternatives = dedupeNonEmptyStrings(input.alternatives);
   if (alternatives) {
