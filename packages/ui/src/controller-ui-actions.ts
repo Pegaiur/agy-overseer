@@ -6,7 +6,7 @@ import {
 } from '@ovsr/protocol/ui';
 import { isRunBlindHiddenWithDetail } from './blind-visibility.ts';
 import type { BoardControllerContext, BoardDetailLoader } from './controller-detail.ts';
-import { makeUiRequestId } from './formatters.ts';
+import { canStopCase, makeUiRequestId } from './formatters.ts';
 import { openAuxFileView } from './host-bridge.ts';
 import {
   compareCaseAuthority,
@@ -97,11 +97,12 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed() || !state.hasServerTools) return;
     let current = getAuthoritativeCase(caseId);
 
-    if (current?.state === 'closed') {
+    // 统一按唯一权威停控谓词早退（closed 及零活跃 waiting 直接禁停，绝不回退尾页 runs 缓存）
+    if (current && !canStopCase(current)) {
       return;
     }
 
-    // 缺少有效 expectedRevision 时先刷新 Case 详情再发停止
+    // 缺少有效 expectedRevision 时先刷新 Case 详情再重新按 canStopCase 判定
     let revision =
       current && Number.isInteger(current.revision) && current.revision >= 1
         ? current.revision
@@ -110,9 +111,9 @@ export function createBoardControlAndViewHandlers(
       await detailLoader.loadCaseDetail(caseId);
       if (isDisposed()) return;
       current = getAuthoritativeCase(caseId);
-      if (current?.state === 'closed') return;
+      if (!current || !canStopCase(current)) return;
       revision =
-        current && Number.isInteger(current.revision) && current.revision >= 1
+        Number.isInteger(current.revision) && current.revision >= 1
           ? current.revision
           : null;
     }

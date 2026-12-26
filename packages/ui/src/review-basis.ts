@@ -5,6 +5,11 @@ import type {
   ReviewBasis,
 } from '@ovsr/protocol/ui';
 import type { ManifestDisclosure } from './diff-manifest.ts';
+import {
+  DELIVERY_REASON_LABELS,
+  UNAVAILABLE_REASON_LABELS,
+  formatRunReasonLabel,
+} from './reason-labels.ts';
 
 export type ReviewBasisTone = 'green' | 'amber' | 'red' | 'info' | 'neutral';
 
@@ -71,29 +76,6 @@ export interface RunDiffTabModeInput {
   readonly disclosure: ManifestDisclosure | null;
 }
 
-const UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  missing_baseline_commit: '缺少基准提交（baseline commit），无法生成冻结 Diff 快照',
-  worktree_freeze_unavailable: '工作树冻结服务不可用，未能生成冻结 Diff 快照',
-  freeze_delivery_failed: '工作树交付冻结失败，未能产出完整 Diff 快照',
-  comparison_diff_truncated: '补丁超出大小上限被截断，无法可靠验证与上版交付是否一致',
-  comparison_manifest_unreadable: '无法读取交付清单（files.json），无法与上版交付对比',
-  comparison_diff_unreadable: '无法读取冻结补丁（diff.patch），无法与上版交付对比',
-  comparison_added_file_missing: '新增文件归档缺失，无法与上版交付逐项核验',
-  comparison_added_file_truncated: '新增文件归档被截断，无法与上版交付逐字节对比',
-  comparison_added_file_unreadable: '新增文件归档不可读，无法与上版交付对比',
-  comparison_unavailable: '与上一有效交付对比不可用',
-});
-
-const DELIVERY_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  rework_no_change: '返工未检出实质变化（rework_no_change）',
-  rework_outcome_missing: '返工缺少显式变更声明（rework_outcome_missing）',
-  rework_disputed: '返工存在争议（rework_disputed）',
-  review_unverified: '评审依据不可用或待核实（review_unverified）',
-  ask_human: '触发人工介入（ask_human）',
-  invalid_action: '结束动作非法（invalid_action）',
-  action_parse_incomplete: '报告解析不完整（action_parse_incomplete）',
-});
-
 function readNonEmptyStr(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -123,12 +105,16 @@ export function formatUnavailableReviewBasisReason(reason: string): string {
   return UNAVAILABLE_REASON_LABELS[trimmed] ?? '冻结评审依据不可用';
 }
 
-/** 格式化未生效交付尝试的原因说明。 */
+/** 格式化未生效交付尝试的原因说明（优先交付/不可用字典，再回退单源 Run 原因中文映射）。 */
 export function formatDeliveryAttemptReason(reason: string | null): string | null {
   if (!reason) return null;
   const trimmed = reason.trim();
   if (!trimmed) return null;
-  return DELIVERY_REASON_LABELS[trimmed] ?? UNAVAILABLE_REASON_LABELS[trimmed] ?? trimmed;
+  return (
+    DELIVERY_REASON_LABELS[trimmed] ??
+    UNAVAILABLE_REASON_LABELS[trimmed] ??
+    formatRunReasonLabel(trimmed)
+  );
 }
 
 /** 严格解析规范 ReviewBasis 三态；缺失或结构非法返回 null，绝不伪造推断。 */

@@ -5,6 +5,7 @@ import {
   SUGGESTED_ACTION_LABELS,
   isEphemeralRun,
   isTerminalRunStatus,
+  normalizeBoardSuggestedActions,
   type BoardCaseExitClass,
   type BoardCompactCaseProjection,
   type BoardEmbeddedCaseRun,
@@ -21,14 +22,18 @@ const VALID_EXIT_CLASS_SET: ReadonlySet<string> = new Set<BoardCaseExitClass>([
   'interrupted',
 ]);
 
-const VALID_SUGGESTED_ACTION_SET: ReadonlySet<string> = new Set<BoardSuggestedAction>([
-  'close',
-  'resume',
-  'resume:rework',
-  'resume:review',
-  'resume:publish',
-  'release',
-]);
+/**
+ * 唯一权威停控谓词：仅当 Case 处于 running，或 waiting 且仍有活跃运行（activeRunCount > 0）时允许停止。
+ * 严禁回退检查前端缓存尾页 runs（陈旧 running Run 会破坏零活跃禁停契约）。
+ */
+export function canStopCase(
+  caseItem: Pick<BoardCompactCaseProjection, 'state' | 'activeRunCount'>,
+): boolean {
+  return (
+    caseItem.state === 'running' ||
+    (caseItem.state === 'waiting' && caseItem.activeRunCount > 0)
+  );
+}
 
 export interface CaseOccupancySummary {
   readonly unknownRuns: readonly BoardEmbeddedCaseRun[];
@@ -152,25 +157,16 @@ export interface ResolvedSuggestedAction {
   readonly label: string;
 }
 
-/** 从结构化 exit.suggestedActions 提取合法枚举、按顺序去重、最多 3 项，映射精确中文文案。 */
+/** 复用协议唯一归一化函数提取合法建议动作（兼容旧快照 'retry' -> 'resume'），按顺序去重最多 3 项。 */
 export function extractSuggestedActions(
   caseItem: Pick<BoardCompactCaseProjection, 'state' | 'exit'>,
 ): readonly ResolvedSuggestedAction[] {
   if (caseItem.state === 'running') return [];
-  const raw = caseItem.exit?.suggestedActions;
-  if (!Array.isArray(raw)) return [];
-
-  const result: ResolvedSuggestedAction[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (typeof item !== 'string' || !VALID_SUGGESTED_ACTION_SET.has(item)) continue;
-    if (seen.has(item)) continue;
-    seen.add(item);
-    const action = item as BoardSuggestedAction;
-    result.push({ action, label: SUGGESTED_ACTION_LABELS[action] });
-    if (result.length >= 3) break;
-  }
-  return result;
+  const normalized = normalizeBoardSuggestedActions(caseItem.exit?.suggestedActions);
+  return normalized.map((action) => ({
+    action,
+    label: SUGGESTED_ACTION_LABELS[action],
+  }));
 }
 
 /**
@@ -305,6 +301,15 @@ export function formatClockOrDate(
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   }
   return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** 格式化完整本地日期时间（YYYY-MM-DD HH:mm:ss），供时间元素 title 悬浮展示。 */
+export function formatLocalDateTime(iso: string | null | undefined): string | undefined {
+  if (!iso) return undefined;
+  const ts = parseTimestampMs(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

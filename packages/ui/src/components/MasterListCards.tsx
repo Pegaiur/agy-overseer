@@ -4,6 +4,7 @@ import type { KeyboardEvent } from 'react';
 import type { BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/protocol/ui';
 import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import {
+  canStopCase,
   extractSuggestedActions,
   formatCaseTemplateLabel,
   formatRunStatusLabel,
@@ -11,6 +12,11 @@ import {
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
 } from '../formatters.ts';
+import {
+  formatCaseExitReasonLabel,
+  formatCaseExitSummary,
+  formatRunCardSummary,
+} from '../reason-labels.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
 import { AlertIcon, ArrowUpRightIcon, LockIcon, StopIcon } from './MasterListIcons.tsx';
 
@@ -32,6 +38,9 @@ export function CaseCardItem({
   onKeyDown,
 }: CaseCardItemProps) {
   const exitDisplay = resolveCaseExitDisplay(caseItem);
+  const exitSummary = formatCaseExitSummary(caseItem);
+  const caseReasonLabel =
+    !exitSummary && caseItem.reason ? formatCaseExitReasonLabel(caseItem.reason) : null;
   const unresolved = resolveUnresolvedRunIds(caseItem);
   const suggested = extractSuggestedActions(caseItem);
   const timePrefix =
@@ -83,7 +92,7 @@ export function CaseCardItem({
           <div className="ov-card-meta">
             <LiveTime iso={timeIso} prefix={timePrefix} />
           </div>
-          {caseItem.state !== 'closed' ? (
+          {canStopCase(caseItem) ? (
             <button
               type="button"
               className="ov-btn ov-btn-danger ov-btn-icon"
@@ -102,11 +111,14 @@ export function CaseCardItem({
         </div>
       </div>
 
-      <p className="ov-card-summary">
-        {exitDisplay
-          ? `出点原因：${exitDisplay.reason}`
-          : caseItem.reason
-            ? `状态说明：${caseItem.reason}`
+      <p
+        className="ov-card-summary"
+        title={exitSummary ? exitSummary.rawTitle : (caseItem.reason ?? undefined)}
+      >
+        {exitSummary
+          ? `出点原因：${exitSummary.text}`
+          : caseReasonLabel
+            ? `状态说明：${caseReasonLabel}`
             : `项目 ${caseItem.projectId} · rev=${caseItem.revision} · segment=${caseItem.segment}`}
       </p>
 
@@ -125,7 +137,7 @@ export function CaseCardItem({
           {suggested.slice(0, 2).map((act) => (
             <span
               key={act.action}
-              className="ov-badge ov-suggested-badge"
+              className="ov-badge ov-suggested-chip"
               data-suggested-action={act.action}
             >
               {act.label}
@@ -170,6 +182,13 @@ export function RunCardItem({
       : typeof parentCase?.title === 'string' && parentCase.title.trim().length > 0
         ? parentCase.title.trim()
         : null;
+
+  const runSummary = formatRunCardSummary(run, blindHidden);
+  const runSummaryTitle = blindHidden
+    ? undefined
+    : run.reason && !runSummary.includes(run.reason)
+      ? `${runSummary} (${run.reason})`
+      : runSummary;
 
   const statusTone =
     run.status === 'running' || run.status === 'starting' || run.status === 'stopping'
@@ -278,8 +297,8 @@ export function RunCardItem({
         </>
       ) : (
         <>
-          <p className="ov-card-summary">
-            {run.activityText ?? run.preview ?? `${run.purpose} (${run.access})`}
+          <p className="ov-card-summary" title={runSummaryTitle}>
+            {runSummary}
           </p>
           <div className="ov-card-footer">
             <div className="ov-chips">

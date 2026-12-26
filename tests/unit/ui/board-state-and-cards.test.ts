@@ -475,7 +475,7 @@ test('控制器端到端交互：筛选失败回滚、双游标独立发参、32
             data: {
               runs: [makeRun({ runId: 'run-p1', canStop: true })],
               cases: [
-                makeCase({ caseId: 'case-open', state: 'waiting', revision: 4 }),
+                makeCase({ caseId: 'case-open', state: 'waiting', revision: 4, activeRunCount: 1 }),
                 makeCase({ caseId: 'case-closed', state: 'closed', revision: 2 }),
               ],
               nextCursor: 'run-c1',
@@ -540,7 +540,7 @@ test('控制器端到端交互：筛选失败回滚、双游标独立发参、32
           structuredContent: {
             ok: true,
             data: {
-              ...makeCase({ caseId: 'case-open', state: 'waiting', revision: 5 }),
+              ...makeCase({ caseId: 'case-open', state: 'waiting', revision: 5, activeRunCount: 1 }),
               id: 'case-open',
               brief: 'b',
               actorSubject: null,

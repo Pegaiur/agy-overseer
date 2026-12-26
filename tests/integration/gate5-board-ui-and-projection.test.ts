@@ -138,7 +138,23 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
   }
 
   const opened: OpenTargetRequest[] = [];
-  const registry = new DriverRegistry().registerAdapter(createFakeDriver({ id: 'fake' }));
+  const fakeScript = {
+    autoSettle: false,
+    onStop: (_cause: string, ctrl: { settle(o: { status: 'cancelled'; reason: string }): void }) => {
+      ctrl.settle({ status: 'cancelled', reason: 'user_stop' });
+      return {
+        protocolStop: true,
+        forced: false,
+        killExit: null,
+        exitSeen: true,
+        closeSeen: true,
+        residualRisk: null,
+      };
+    },
+  };
+  const registry = new DriverRegistry()
+    .registerAdapter(createFakeDriver({ id: 'fake', defaultScript: fakeScript }))
+    .registerAdapter(createFakeDriver({ id: 'agy-acp', defaultScript: fakeScript }));
   const sidecar = await startSidecar({
     layout,
     onExisting: 'error',
@@ -181,6 +197,21 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
   let cleanup: (() => void) | undefined;
 
   try {
+    // 0. 启动一个真实在途活跃 Case（用于验证 UI -> MCP overseer_stop -> Sidecar 完整停止闭环）
+    const activeStartedRes = await callMcpTool(mcp, 0, 'overseer_case', {
+      requestId: 'req-g5-active-stop',
+      action: 'start',
+      template: 'consult',
+      projectPath: repoDir,
+      title: '运行中可停协作',
+      brief: '验证真实在途 Case 停止闭环',
+      members: [{ id: 'm1', profile: 'worker', role: 'advisor', access: 'read' }],
+    });
+    const activeCaseId = String(
+      (activeStartedRes.structuredContent?.['data'] as { caseId?: string } | undefined)?.caseId ?? '',
+    );
+    assert.ok(activeCaseId.length > 0, `必须成功启动在途可停 Case：${JSON.stringify(activeStartedRes)}`);
+
     // 1. 经真实 MCP open_board 获取 bootstrap 并调用真实 mountReactBoard 挂载 React 19 <BoardApp />
     const bootRes = await callMcpTool(mcp, 1, 'overseer_open_board', {});
     cleanup = await mountReactBoard({
@@ -341,27 +372,45 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
       '点击打开现场必须精确向 MCP 传入目标 caseId=case-conv',
     );
 
-    // 4b. 真实点击 case-interrupted 卡片与详情「停止协作」按钮，验证 UI -> MCP overseer_stop(case-interrupted) -> Sidecar 完整停止闭环
+    // 4b. 零活跃 waiting（case-interrupted）禁停反例 + 真实活跃 Case（case-active-stop）保留 UI -> MCP overseer_stop -> Sidecar 完整停止闭环
     const interruptedCard = domEnv.root.querySelector('article[data-case-id="case-interrupted"]');
     assert.ok(interruptedCard);
+    assert.equal(
+      interruptedCard.querySelector('button[data-action="stop-case"]'),
+      null,
+      '零活跃 waiting Case（case-interrupted）列表卡严禁渲染停止按钮',
+    );
     interruptedCard.click();
     await waitForDomCondition(
       () => Boolean(domEnv.root.querySelector('[data-detail-case-id="case-interrupted"]')),
       '点击选中 case-interrupted 详情',
     );
-    const stopCaseBtn = domEnv.root.querySelector(
-      '[data-detail-case-id="case-interrupted"] button[data-action="detail-stop-case"]',
+    assert.equal(
+      domEnv.root.querySelector('[data-detail-case-id="case-interrupted"] button[data-action="detail-stop-case"]'),
+      null,
+      '零活跃 waiting Case（case-interrupted）详情顶栏严禁渲染停止按钮',
     );
-    assert.ok(stopCaseBtn, 'case-interrupted 详情必须渲染可点击的「停止协作」按钮');
-    assert.equal(stopCaseBtn.getAttribute('data-case-id'), 'case-interrupted');
+
+    const activeStopCard = domEnv.root.querySelector(`article[data-case-id="${activeCaseId}"]`);
+    assert.ok(activeStopCard, '应渲染活跃运行中的在途可停 Case 卡片');
+    activeStopCard.click();
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector(`[data-detail-case-id="${activeCaseId}"]`)),
+      '点击选中在途可停 Case 详情',
+    );
+    const stopCaseBtn = domEnv.root.querySelector(
+      `[data-detail-case-id="${activeCaseId}"] button[data-action="detail-stop-case"]`,
+    );
+    assert.ok(stopCaseBtn, '活跃 running Case 详情必须渲染可点击的「停止协作」按钮');
+    assert.equal(stopCaseBtn.getAttribute('data-case-id'), activeCaseId);
     stopCaseBtn.click();
     await waitForDomCondition(
-      () => domEnv.root.collectText().includes('已提交停止协作：case-interrupted'),
+      () => domEnv.root.collectText().includes(`已提交停止协作：${activeCaseId}`),
       '等待 overseer_stop 反馈横幅',
     );
     assert.ok(
-      calledToolInvocations.some((c) => c.name === 'overseer_stop' && c.args['caseId'] === 'case-interrupted'),
-      '点击 UI 停止按钮必须真实向 MCP overseer_stop 传入 caseId=case-interrupted',
+      calledToolInvocations.some((c) => c.name === 'overseer_stop' && c.args['caseId'] === activeCaseId),
+      '点击 UI 停止按钮必须真实向 MCP overseer_stop 传入活跃 caseId',
     );
 
     // 5. 验证 overseer_wait 旧段 superseded 不串入新段 exit

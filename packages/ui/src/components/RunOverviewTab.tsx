@@ -2,6 +2,7 @@
 
 import type { BoardRunProjection } from '@ovsr/protocol/ui';
 import { formatRunStatusLabel, type RunExecutionSpecs } from '../formatters.ts';
+import { formatRunReasonLabel } from '../reason-labels.ts';
 import type { ReviewBasisDisplay } from '../review-basis.ts';
 import type {
   AgyUsageSummaryDisplay,
@@ -88,9 +89,9 @@ export function RunOverviewTab({
             {run.memberId} / {run.adapter}
           </dd>
           <dt>状态</dt>
-          <dd>
+          <dd title={run.reason ?? undefined}>
             {formatRunStatusLabel(run.status)}
-            {run.reason ? ` (${run.reason})` : ''}
+            {run.reason ? ` · ${formatRunReasonLabel(run.reason)}` : ''}
           </dd>
           <dt>所属协作</dt>
           <dd className="ov-mono">
@@ -180,7 +181,11 @@ export function RunOverviewTab({
               {diagnostics.originalStatus ? (
                 <>
                   <dt>原始状态</dt>
-                  <dd className="ov-mono" data-field="original-status">
+                  <dd
+                    className="ov-mono"
+                    data-field="original-status"
+                    title={diagnostics.originalStatus}
+                  >
                     {formatRunStatusLabel(diagnostics.originalStatus)}
                     {formatRunStatusLabel(diagnostics.originalStatus) !== diagnostics.originalStatus
                       ? ` (${diagnostics.originalStatus})`
@@ -191,8 +196,12 @@ export function RunOverviewTab({
               {diagnostics.originalReason ? (
                 <>
                   <dt>原始原因</dt>
-                  <dd className="ov-mono" data-field="original-reason">
-                    {diagnostics.originalReason}
+                  <dd
+                    className="ov-mono"
+                    data-field="original-reason"
+                    title={diagnostics.originalReason}
+                  >
+                    {formatRunReasonLabel(diagnostics.originalReason)}
                   </dd>
                 </>
               ) : null}

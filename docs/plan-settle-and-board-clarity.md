@@ -54,12 +54,12 @@
 - [x] **2.3** 投影回归与 1v1 盲审：新增 `tests/integration/board-exit-projection.test.ts`，覆盖批量归因、多人异态不误归因、盲审隐藏 `reason: null` 与 `hiddenRunIds` 精确屏蔽、`retry -> resume` 归一化且不改 `overseer_wait` 契约。
 
 ### Wave 3 · Track C：UI 原型看样前置 + 看板交互、停控门禁与中文原因落地（`@ovsr/ui`）
-- [ ] **3.1（前置样板）** 更新 `scripts/ui-preview-scenarios.ts` 补充异常阻断含触发子因、同泳道静默等待与运行中并列、盲审隐藏 Run 无原因泄漏及零活跃 `waiting` 无红停按钮样例。
-- [ ] **3.2（正式实现）** 新建私有 `packages/ui/src/reason-labels.ts`（拟新增，合并 `packages/ui/src/review-basis.ts` 字典）；`packages/ui/src/formatters.ts` 新增 `canStopCase` 并复用 `normalizeBoardSuggestedActions`；修正 `packages/ui/src/review-basis-delivery.ts` 优先读 `sourceRunId`；3 处 `stop-case` 与 `controller-ui-actions.ts` 接入 `canStopCase`；`RunDetailView.tsx` 隐藏分支移除 `reason` 输出；`live-clock.tsx` 渲染 `${prefix}于 `；`conversation-lanes.ts` 实施 4 档排序；`board.css` 分离 `.ov-suggested-chip` 与 `.ov-suggested-btn`。
-- [ ] **3.3（UI 回归与 1v1 盲审）** 校准 `tests/integration/gate5-board-ui-and-projection.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/unit/ui/board-r3-regressions.test.ts`、`tests/unit/ui/board-snapshot.test.ts` 及受影响的文案测试（保留 `board-rework-regressions.test.ts` 不动）；新增 `tests/unit/ui/board-settle-clarity.test.ts`（拟新增）与 `tests/integration/board-exit-projection-and-stop-guard.test.ts`（拟新增）。
+- [x] **3.1（前置样板）** 更新 `scripts/ui-preview-scenarios.ts` 补充异常阻断含触发子因、同泳道静默等待与运行中并列、盲审隐藏 Run 无原因泄漏及零活跃 `waiting` 无红停按钮样例。
+- [x] **3.2（正式实现）** 新建私有 `packages/ui/src/reason-labels.ts`（合并 `packages/ui/src/review-basis.ts` 字典）；`packages/ui/src/formatters.ts` 新增 `canStopCase` 并复用 `normalizeBoardSuggestedActions`；修正 `packages/ui/src/review-basis-delivery.ts` 优先读 `sourceRunId`；3 处 `stop-case` 与 `controller-ui-actions.ts` 接入 `canStopCase`；`RunDetailView.tsx` 隐藏分支移除 `reason` 输出；`live-clock.tsx` 渲染 `${prefix}于 `；`conversation-lanes.ts` 按权威 `activeRunCount` 实施 4 档排序；`board.css` 分离 `.ov-suggested-chip` 与 `.ov-suggested-btn`。
+- [x] **3.3（UI 回归与 1v1 盲审）** 校准 `tests/integration/gate5-board-ui-and-projection.test.ts`、`tests/unit/ui/board-state-and-cards.test.ts`、`tests/unit/ui/board-r3-regressions.test.ts`、`tests/unit/ui/board-snapshot.test.ts` 及受影响的文案测试（保留 `board-rework-regressions.test.ts` 不动）；新增 `tests/unit/ui/board-settle-clarity.test.ts` 与 `tests/integration/board-exit-projection-and-stop-guard.test.ts`。
 
 ### Wave 4 · 活体 Spec 回写、原型确认与全量离线门禁
-- [ ] **4.1** 回写 `docs/specs/drivers.md`、`docs/specs/case-protocol.md` 与 `docs/specs/kernel-store.md`。
+- [x] **4.1** 回写 `docs/specs/drivers.md`、`docs/specs/case-protocol.md` 与 `docs/specs/kernel-store.md`。
 - [ ] **4.2** 运行 `pnpm run ui:preview` 生成离线预览页，完成人工看样确认。
 - [ ] **4.3** 运行全仓离线门禁验证（`typecheck` / `version:check` / `check:capacity` / `test:spec` / `test:portable` / `test:all` / `build`），按人工拍板决定 `v5.2.2` 发版与 Plan/Notes 收尾。
 
@@ -68,9 +68,9 @@
 ## 4. 验收标准（自动验证 / 人工确认单列）
 
 ### 自动验证（全部离线可执行，退出码 0）
-- 驱动新增/更新回归：`wave3-acp-stop-and-arbitration.test.ts`、`debt-audit-regressions.test.ts`；
-- 协议与投影回归：`board-exit-projection.test.ts`（拟新增）、`wait-and-mcp.test.ts`、`protocol-w1a.test.ts`；
-- 看板与守卫回归：`board-settle-clarity.test.ts`（拟新增）、`board-exit-projection-and-stop-guard.test.ts`（拟新增）、`layers.test.ts`、`spec-guard.test.ts`、`board-snapshot.test.ts`（29 项公开导出不变）；
+- 驱动新增/更新回归：`wave3-acp-stop-and-arbitration.test.ts`、`debt-audit-regressions.test.ts`、`codex-gpt-outcome.test.ts`；
+- 协议与投影回归：`board-exit-projection.test.ts`、`wait-and-mcp.test.ts`、`protocol-w1a.test.ts`；
+- 看板与守卫回归：`board-settle-clarity.test.ts`、`board-exit-projection-and-stop-guard.test.ts`、`layers.test.ts`、`spec-guard.test.ts`、`board-snapshot.test.ts`（29 项公开导出不变）；
 - 全仓命令：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run check:capacity`、`pnpm run test:spec`、`pnpm run test:portable`、`pnpm run test:all`、`pnpm run build`。
 
 ### 人工确认

@@ -291,7 +291,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
               <dt>成员 / 驱动</dt>
               <dd>{run.memberId} / {run.adapter}</dd>
               <dt>状态</dt>
-              <dd>{formatRunStatusLabel(run.status)}{run.reason ? ` (${run.reason})` : ''}</dd>
+              <dd>{formatRunStatusLabel(run.status)}</dd>
               <dt>所属协作</dt>
               <dd className="ov-mono">{run.caseId} (segment {run.segment})</dd>
               <dt>耗时</dt>

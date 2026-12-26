@@ -327,6 +327,7 @@ test('W5B-R3-4 & 5：慢列表响应不被 3s 静默轮询持续淘汰，且 STA
   const slowCase = makeCase({
     caseId: 'case-slow',
     title: '慢响应成功渲染',
+    activeRunCount: 1,
     blindReviewPending: false,
     blockingBlind: { blocked: false, state: null, solicitPostId: null },
   });

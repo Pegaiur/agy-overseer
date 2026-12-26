@@ -1,7 +1,12 @@
 // packages/ui/src/components/live-clock.tsx — 1s 轻量级叶子时间订阅、窄栏防失明返回条与安全剪贴板复制辅助
 
 import { createContext, useContext, useSyncExternalStore } from 'react';
-import { formatClockOrDate, formatElapsed, resolveUnresolvedRunIds } from '../formatters.ts';
+import {
+  formatClockOrDate,
+  formatElapsed,
+  formatLocalDateTime,
+  resolveUnresolvedRunIds,
+} from '../formatters.ts';
 import type { BoardViewSnapshot } from '../state-store.ts';
 
 export interface LiveClockStore {
@@ -71,13 +76,27 @@ export interface LiveTimeProps {
   readonly className?: string;
 }
 
-/** 支持跨午夜自然日期切换的轻量级时间节点。 */
+/** 支持跨午夜自然日期切换的轻量级时间节点（非空前缀统一渲染为「${prefix}于 」并附完整本地日期时间 title）。 */
 export function LiveTime({ iso, prefix = '', className = 'ov-time' }: LiveTimeProps) {
   const nowMs = useLiveNow(Boolean(iso));
   const formatted = formatClockOrDate(iso, nowMs);
+  const fullLocal = formatLocalDateTime(iso);
+  const displayPrefix = prefix.length > 0 ? (prefix.endsWith('于') ? prefix : `${prefix}于`) : '';
+  const text = displayPrefix.length > 0 ? `${displayPrefix} ${formatted}` : formatted;
+  const titleText =
+    fullLocal !== undefined
+      ? displayPrefix.length > 0
+        ? `${displayPrefix} ${fullLocal}`
+        : fullLocal
+      : undefined;
   return (
-    <span className={className} data-live-time={iso ?? ''} data-time-prefix={prefix}>
-      {prefix.length > 0 ? `${prefix} ${formatted}` : formatted}
+    <span
+      className={className}
+      data-live-time={iso ?? ''}
+      data-time-prefix={prefix}
+      title={titleText}
+    >
+      {text}
     </span>
   );
 }

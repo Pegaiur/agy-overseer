@@ -4,6 +4,7 @@ import type { KeyboardEvent } from 'react';
 import type { BoardRunProjection } from '@ovsr/protocol/ui';
 import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import {
+  canStopCase,
   extractSuggestedActions,
   formatCaseTemplateLabel,
   formatRunStatusLabel,
@@ -12,6 +13,11 @@ import {
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
 } from '../formatters.ts';
+import {
+  formatCaseExitReasonLabel,
+  formatCaseExitSummary,
+  formatRunCardSummary,
+} from '../reason-labels.ts';
 import type { CaseGroupEntry } from '../state-store.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
 import { AlertIcon, ChevronIcon, LockIcon, StopIcon } from './MasterListIcons.tsx';
@@ -71,7 +77,12 @@ function NestedRunRow({
 }: NestedRunRowProps) {
   const ephemeral = isEphemeralBoardRun(run);
   const statusTone = resolveRunStatusTone(run.status);
-  const summaryText = run.activityText ?? run.preview ?? `${run.purpose}/${run.access}`;
+  const summaryText = formatRunCardSummary(run, blindHidden);
+  const summaryTitle = blindHidden
+    ? undefined
+    : run.reason && !summaryText.includes(run.reason)
+      ? `${summaryText} (${run.reason})`
+      : summaryText;
 
   return (
     <article
@@ -118,7 +129,7 @@ function NestedRunRow({
         {blindHidden ? (
           <div className="ov-roster-line2 ov-blind-notice">{BLIND_MASK_NOTICE}</div>
         ) : (
-          <div className="ov-roster-line2" title={summaryText}>
+          <div className="ov-roster-line2" title={summaryTitle}>
             {summaryText}
           </div>
         )}
@@ -165,19 +176,23 @@ export function CaseGroupCard({
 }: CaseGroupCardProps) {
   const { caseItem, activeRuns, historicalRuns, historicalExpanded, totalRunCount } = entry;
   const exitDisplay = resolveCaseExitDisplay(caseItem);
+  const exitSummary = formatCaseExitSummary(caseItem);
+  const caseReasonLabel =
+    !exitSummary && caseItem.reason ? formatCaseExitReasonLabel(caseItem.reason) : null;
   const unresolved = resolveUnresolvedRunIds(caseItem);
   const suggested = extractSuggestedActions(caseItem);
   const timePrefix =
     caseItem.state === 'closed' ? '结案' : exitDisplay ? exitDisplay.timePrefix : '更新';
   const timeIso = caseItem.closedAt ?? caseItem.updatedAt;
   const hasRoster = activeRuns.length > 0 || historicalRuns.length > 0;
-  const summaryLine = exitDisplay
-    ? `出点原因：${exitDisplay.reason}`
-    : caseItem.reason
-      ? `状态说明：${caseItem.reason}`
+  const summaryLine = exitSummary
+    ? `出点原因：${exitSummary.text}`
+    : caseReasonLabel
+      ? `状态说明：${caseReasonLabel}`
       : hasRoster
         ? null
         : `项目 ${caseItem.projectId} · rev=${caseItem.revision} · segment=${caseItem.segment}`;
+  const summaryTitle = exitSummary ? exitSummary.rawTitle : (caseItem.reason ?? undefined);
 
   return (
     <div
@@ -231,7 +246,7 @@ export function CaseGroupCard({
             <span className="ov-card-meta">
               <LiveTime iso={timeIso} prefix={timePrefix} />
             </span>
-            {caseItem.state !== 'closed' ? (
+            {canStopCase(caseItem) ? (
               <button
                 type="button"
                 className="ov-btn ov-btn-danger ov-btn-icon"
@@ -250,7 +265,11 @@ export function CaseGroupCard({
           </div>
         </div>
 
-        {summaryLine ? <p className="ov-card-summary">{summaryLine}</p> : null}
+        {summaryLine ? (
+          <p className="ov-card-summary" title={summaryTitle}>
+            {summaryLine}
+          </p>
+        ) : null}
 
         <div className="ov-case-group-meta">
           <div className="ov-chips">
@@ -277,7 +296,7 @@ export function CaseGroupCard({
             {suggested.slice(0, 2).map((act) => (
               <span
                 key={act.action}
-                className="ov-badge ov-suggested-badge"
+                className="ov-badge ov-suggested-chip"
                 data-suggested-action={act.action}
               >
                 {act.label}

@@ -180,7 +180,7 @@ test('createBoardController 的 subscribe / 退订 / getSnapshot 覆盖全量提
   let renderCount = 0;
 
   const run1 = makeRun({ runId: 'run-1', caseId: 'case-1', status: 'running', canStop: true });
-  const case1 = makeCase({ caseId: 'case-1', state: 'waiting', revision: 3 });
+  const case1 = makeCase({ caseId: 'case-1', state: 'waiting', revision: 3, activeRunCount: 1 });
 
   const run1Detail: BoardRunDetailProjection = {
     ...run1,
