@@ -35,7 +35,7 @@
 - [x] **Wave 2C**：`@ovsr/sidecar` 强类型消费 `StoreHandle` / `Pick<StoreHandle, ...>`，清零 9 文件 22 处强转与 6 处鸭子探针，复核全部消费点后定夺 `StorePort` 去留
 - [x] **Wave 3**：抽取零 Node I/O 的 `tests/support/ui-fixtures.ts`（拟新增）消除 13 份 UI 单测重复构造器；提取轻薄 Gate 3 / MCP 测试环境辅助；将 `scripts/ui-preview.ts` 的 `.toString()` 拼接改为独立浏览器入口 `scripts/ui-preview-browser.ts`（拟新增）
 - [x] **Wave 4A**：修复 `@ovsr/sidecar` 7 文件 12 处内部状态机读取 `limit: 500` 静默截断（外部分页契约不变），补跨 500 帖齐卷/沙龙投票/交棒回归测试
-- [ ] **Wave 4B**：收拢 `@ovsr/store` 重复退出控制帖定位与读解析（保留双契约写入/建议动作/回执零漂移），并顺手解开 `queries-legacy-helpers.ts` ↔ `writes-resume-context.ts` 双向值导入环
+- [x] **Wave 4B**：收拢 `@ovsr/store` 重复退出控制帖定位与读解析（保留双契约写入/建议动作/回执零漂移），并顺手解开 `queries-legacy-helpers.ts` ↔ `writes-resume-context.ts` 双向值导入环
 - [ ] **Wave 4C**：抽取无开关 `insertRunRow`/`ensureWorkspaceRow` 与 `resolveEffectiveRunSettlement`/`applySettledRunRowInTx`，顺手解开 `writes-settle.ts` ↔ `writes-case-reserve.ts` 双向值导入环
 - [ ] **Wave 5A**：仅将 `CaseEngine` 中 `launchRun().finally()` 同生命周期清理的 per-run 集合归组为 `RunRuntimeState`；按真实变化原因梳理 `engine-helpers.ts` 与 `case-advance*.ts`
 - [ ] **Wave 5B**：统一 `entryPaths` 规范化，按合法差异契约表抽取三驱动公共 `source-context` 前置装配（保留各自检出坐标、探测与 `onStarted` 记账边界）

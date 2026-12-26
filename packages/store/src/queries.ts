@@ -5,7 +5,6 @@ import {
   ERROR_CODES,
   buildExitEnvelope,
   buildProtocolExitEnvelope,
-  normalizeLegacyProtocolReason,
   normalizeLegacyWaitingExit,
   parseExitFact,
   parseProtocolExitFact,
@@ -37,6 +36,10 @@ import {
 } from './visibility.ts';
 import {
   checkGatherAllExplicitlyApproved,
+  loadLatestSegmentExitControlFields,
+  normalizeLegacyProtocolExitFactRead,
+} from './exit-control-read.ts';
+import {
   inferLegacyWaitingStage,
   resolveRunBindingAndEphemeralOnRead,
 } from './queries-legacy-helpers.ts';
@@ -122,59 +125,25 @@ export function resolveCaseExitEnvelope(
   if (state === 'running') return null;
 
   // 严格限定本 segment 最近携带 exit 的控制帖，严禁跨 segment 串台
-  const latestExitControl = db
-    .prepare(
-      `SELECT payload_json, receipt_json FROM posts
-       WHERE case_id = ? AND segment = ? AND kind = 'control'
-         AND (
-           json_extract(payload_json, '$.exit') IS NOT NULL
-           OR json_extract(receipt_json, '$.exit') IS NOT NULL
-           OR json_extract(payload_json, '$.exitFact') IS NOT NULL
-           OR json_extract(receipt_json, '$.exitFact') IS NOT NULL
-         )
-       ORDER BY id DESC LIMIT 1`,
-    )
-    .get(caseId, segment) as { payload_json: string; receipt_json: string } | undefined;
-
-  let rawExit: unknown;
-  let rawProtocolExit: unknown;
-  if (latestExitControl) {
-    const payload = parseJsonObject(latestExitControl.payload_json);
-    const receipt = parseJsonObject(latestExitControl.receipt_json);
-    rawExit = payload['exitFact'] ?? receipt['exitFact'];
-    rawProtocolExit = payload['exit'] ?? receipt['exit'];
-  }
+  const exitFields = loadLatestSegmentExitControlFields(db, caseId, segment);
+  const rawExit = exitFields?.rawLegacyExit;
+  const rawProtocolExit = exitFields?.rawProtocolExit;
 
   const parsedProto = parseProtocolExitFact(rawProtocolExit);
   if (parsedProto) {
-    // 历史 review_completed / rework_completed 统一经 legacy-compat.ts 读边界归一化并核验 gather 广播全员显式 approve
-    let effectiveFact = parsedProto;
-    if (parsedProto.reason === 'review_completed' || parsedProto.reason === 'rework_completed') {
-      const approveCheck =
-        parsedProto.reason === 'review_completed'
-          ? checkGatherAllExplicitlyApproved(
-              db,
-              caseId,
-              segment,
-              parsedProto.anchor.broadcastPostId,
-              currentQ,
-            )
-          : { broadcastPostId: parsedProto.anchor.broadcastPostId, allApproved: false };
-      const normalized = normalizeLegacyProtocolReason({
-        reason: parsedProto.reason,
-        stage: parsedProto.anchor.stage,
-        allReviewersExplicitlyApproved: approveCheck.allApproved,
-        broadcastPostId: parsedProto.anchor.broadcastPostId ?? approveCheck.broadcastPostId,
-      });
-      effectiveFact = {
-        class: normalized.class,
-        reason: normalized.reason,
-        anchor: {
-          ...parsedProto.anchor,
-          ...(normalized.anchor.broadcastPostId ? { broadcastPostId: normalized.anchor.broadcastPostId } : {}),
-        },
-      };
-    }
+    // 历史 review_completed / rework_completed 统一经读边界归一化并核验 gather 广播全员显式 approve
+    const effectiveFact =
+      parsedProto.reason === 'review_completed' || parsedProto.reason === 'rework_completed'
+        ? normalizeLegacyProtocolExitFactRead(db, {
+            caseId,
+            segment,
+            reason: parsedProto.reason,
+            stage: parsedProto.anchor.stage,
+            currentQ,
+            broadcastPostId: parsedProto.anchor.broadcastPostId,
+            existingAnchor: parsedProto.anchor,
+          })
+        : parsedProto;
 
     const solicitFlags = resolveCurrentSolicitFlags(db, caseId, currentQ, effectiveFact);
     const isBlindConsultAsk =
@@ -238,18 +207,15 @@ export function resolveCaseExitEnvelope(
   }
 
   if (state === 'waiting') {
-    const approveCheck =
-      reason === 'review_completed'
-        ? checkGatherAllExplicitlyApproved(db, caseId, segment, undefined, currentQ)
-        : { broadcastPostId: undefined, allApproved: false };
     const stage = inferLegacyWaitingStage(db, caseId, segment, template, config, reason);
-    const fact = normalizeLegacyProtocolReason({
+    const fact = normalizeLegacyProtocolExitFactRead(db, {
+      caseId,
+      segment,
       reason,
       stage,
-      allReviewersExplicitlyApproved: approveCheck.allApproved,
+      currentQ,
       deliveryPostId: currentV > 0 ? currentV : undefined,
       solicitPostId: currentQ > 0 ? currentQ : undefined,
-      broadcastPostId: approveCheck.broadcastPostId,
     });
     const env = buildProtocolExitEnvelope({
       fact,
