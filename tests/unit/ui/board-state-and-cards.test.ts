@@ -34,84 +34,28 @@ import {
   resolveUnresolvedRunIds,
 } from '../../../packages/ui/src/primitives.ts';
 import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
+import {
+  makeCase as baseMakeCase,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
 ): BoardRunProjection {
   const ts = overrides.updatedAt ?? '2026-01-02T00:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: overrides.caseId ?? 'case-1',
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'm1',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: 'done',
-    result: null,
-    createdAt: ts,
-    startedAt: ts,
-    updatedAt: ts,
-    endedAt: ts,
-    releasedAt: ts,
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: true,
-    canOpenScene: true,
-    preview: 'preview text',
-    reportPreview: 'report preview',
-    reportTruncated: false,
-    hasReport: true,
-    hasDiff: true,
-    reportBytes: 120,
-    diffBytes: 40,
-    reportPath: 'report.md',
-    diffPath: 'diff.patch',
-    beforeCount: 0,
-    afterCount: 0,
-    ...overrides,
-  };
+  return baseMakeRun({
+    updatedAt: ts, reportPreview: 'report preview', reportBytes: 120, diffBytes: 40,
+    reportPath: 'report.md', diffPath: 'diff.patch', ...overrides,
+  });
 }
 
 function makeCase(
   overrides: Partial<BoardCompactCaseProjection> & { caseId: string },
 ): BoardCompactCaseProjection {
   const ts = overrides.updatedAt ?? '2026-01-02T00:00:00.000Z';
-  return {
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: 'W:/repo',
-    title: overrides.caseId,
-    state: 'waiting',
-    reason: 'review_approved',
-    revision: 1,
-    segment: 1,
-    waitId: `${overrides.caseId}.s1`,
-    remainingRuns: 3,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
-    exit: null,
-    activeRunCount: 0,
-    conversationId: 'conv-1',
-    createdAt: ts,
-    updatedAt: ts,
-    closedAt: null,
-    ...overrides,
-  };
+  return baseMakeCase({
+    projectRoot: 'W:/repo', reason: 'review_approved', revision: 1, updatedAt: ts, ...overrides,
+  });
 }
 
 async function createAttachedHarness(app: McpAppLike, width = 1024) {

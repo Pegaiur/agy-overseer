@@ -19,56 +19,22 @@ import {
   shouldRefreshSelectedDetail,
 } from '../../../packages/ui/src/state-merge.ts';
 import { buildActiveCaseRunsFingerprint } from '../../../packages/ui/src/run-merge.ts';
+import {
+  makeCase as baseMakeCase,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
 ): BoardRunProjection {
   const ts = overrides.updatedAt ?? '2026-12-26T01:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: overrides.caseId ?? 'case-w4h',
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'author',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: null,
-    result: null,
-    createdAt: '2026-12-26T00:55:00.000Z',
-    startedAt: '2026-12-26T00:55:10.000Z',
-    updatedAt: ts,
-    endedAt: ts,
-    releasedAt: null,
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: true,
-    canOpenScene: true,
-    preview: 'preview',
-    reportPreview: 'report preview',
-    reportTruncated: false,
-    hasReport: true,
-    hasDiff: true,
-    reportBytes: 120,
-    diffBytes: 0,
-    reportPath: '/demo/report.md',
-    diffPath: '/demo/diff.patch',
-    beforeCount: 0,
-    afterCount: 0,
-    ...overrides,
-  };
+  return baseMakeRun({
+    caseId: overrides.caseId ?? 'case-w4h', memberId: 'author', activityText: null,
+    createdAt: '2026-12-26T00:55:00.000Z', startedAt: '2026-12-26T00:55:10.000Z',
+    updatedAt: ts, endedAt: ts, releasedAt: null,
+    preview: 'preview', reportPreview: 'report preview', reportBytes: 120, diffBytes: 0,
+    diffPath: '/demo/diff.patch', ...overrides,
+  });
 }
 
 function makeDetail(
@@ -87,28 +53,10 @@ function makeCase(
   overrides: Partial<BoardCompactCaseProjection> & { caseId: string },
 ): BoardCompactCaseProjection {
   const ts = overrides.updatedAt ?? '2026-12-26T01:00:00.000Z';
-  return {
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: '/demo/repo',
-    title: overrides.caseId,
-    state: 'running',
-    reason: null,
-    revision: 2,
-    segment: 1,
-    waitId: `${overrides.caseId}.s1`,
-    remainingRuns: 4,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
-    exit: null,
-    activeRunCount: 1,
-    conversationId: 'conv-1',
-    createdAt: '2026-12-26T00:50:00.000Z',
-    updatedAt: ts,
-    closedAt: null,
-    ...overrides,
-  };
+  return baseMakeCase({
+    state: 'running', reason: null, remainingRuns: 4, activeRunCount: 1,
+    createdAt: '2026-12-26T00:50:00.000Z', updatedAt: ts, ...overrides,
+  });
 }
 
 test('mergeListRunIntoCachedDetail：保留详情权威重核验字段且列表 diffBytes: 0 不触发 confirmedZeroBytePatch 误判', () => {

@@ -17,84 +17,30 @@ import {
   getBoardViewSnapshot,
   mergeBoardSnapshot,
 } from '../../../packages/ui/src/state-store.ts';
+import {
+  makeCase as baseMakeCase,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { runId: string; caseId?: string },
 ): BoardRunProjection {
-  const ts = overrides.updatedAt ?? '2026-12-25T00:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: overrides.caseId ?? 'case-1',
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'm1',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'running',
-    reason: null,
-    sendState: 'bound',
-    activityText: 'working',
-    result: null,
-    createdAt: ts,
-    startedAt: ts,
-    updatedAt: ts,
-    endedAt: null,
-    releasedAt: null,
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: true,
-    hasScene: true,
-    canOpenScene: true,
-    preview: 'preview',
-    reportPreview: 'report preview',
-    reportTruncated: false,
-    hasReport: true,
-    hasDiff: true,
-    reportBytes: 120,
-    diffBytes: 40,
-    reportPath: 'report.md',
-    diffPath: 'diff.patch',
-    beforeCount: 0,
-    afterCount: 0,
+  return baseMakeRun({
+    status: 'running', activityText: 'working', endedAt: null, releasedAt: null,
+    canStop: true, preview: 'preview', reportPreview: 'report preview',
+    reportBytes: 120, diffBytes: 40, reportPath: 'report.md', diffPath: 'diff.patch',
     ...overrides,
-  };
+  });
 }
 
 function makeCase(
   overrides: Partial<BoardCompactCaseProjection> & { caseId: string },
 ): BoardCompactCaseProjection {
-  const ts = overrides.updatedAt ?? '2026-12-25T00:00:00.000Z';
-  return {
-    template: 'review_loop',
-    projectId: 'proj-1',
+  return baseMakeCase({
     projectRoot: 'W:/repo',
-    title: overrides.caseId,
-    state: 'waiting',
-    reason: 'ask_human',
-    revision: 2,
-    segment: 1,
-    waitId: `${overrides.caseId}.s1`,
-    remainingRuns: 3,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
     exit: { class: 'needs_ruling', reason: 'ask_human', suggestedActions: ['resume', 'close'] },
-    activeRunCount: 0,
-    conversationId: 'conv-1',
-    createdAt: ts,
-    updatedAt: ts,
-    closedAt: null,
     ...overrides,
-  };
+  });
 }
 
 test('BoardViewSnapshot 引用稳定性（Object.is）、零 Map/Set/可变数组泄漏与旧快照防污染', () => {

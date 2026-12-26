@@ -15,105 +15,36 @@ import {
   deriveRunReviewBasis,
   parseReviewBasis,
 } from '@ovsr/ui';
+import {
+  makeCase as baseMakeCase,
+  makeCaseDetail as baseMakeCaseDetail,
+  makePost as baseMakePost,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
 
 function makeRun(
   overrides: Partial<BoardRunProjection> & { readonly runId: string },
 ): BoardRunProjection {
-  const ts = '2026-12-25T00:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: 'case-1',
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'author',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'inst-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: null,
-    result: null,
-    createdAt: ts,
-    startedAt: ts,
-    updatedAt: ts,
-    endedAt: ts,
-    releasedAt: ts,
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: true,
-    canOpenScene: true,
-    preview: null,
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: true,
-    hasDiff: false,
-    reportBytes: 128,
-    diffBytes: 0,
-    reportPath: '/demo/report.md',
-    diffPath: null,
-    beforeCount: 0,
-    afterCount: 0,
-    ...overrides,
-  };
+  return baseMakeRun({
+    memberId: 'author', instanceId: 'inst-1', activityText: null, preview: null,
+    hasDiff: false, diffBytes: 0, diffPath: null, ...overrides,
+  });
 }
 
 function makeCase(
   overrides: Partial<BoardCompactCaseProjection> = {},
 ): BoardCompactCaseProjection {
-  const ts = '2026-12-25T00:00:00.000Z';
-  return {
-    caseId: 'case-1',
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: '/demo/repo',
-    title: 'Case 1',
-    state: 'waiting',
-    reason: null,
-    revision: 2,
-    segment: 1,
-    waitId: 'case-1.s1',
-    remainingRuns: 3,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
-    exit: null,
-    activeRunCount: 0,
-    conversationId: 'conv-1',
-    createdAt: ts,
-    updatedAt: ts,
-    closedAt: null,
-    ...overrides,
-  };
+  return baseMakeCase({ title: 'Case 1', reason: null, ...overrides });
 }
 
 function makeDetail(
   base: BoardCompactCaseProjection,
   extra: Partial<Pick<BoardCaseDetailProjection, 'currentV' | 'currentQ' | 'posts' | 'runs'>> = {},
 ): BoardCaseDetailProjection {
-  return {
-    ...base,
-    id: base.caseId,
-    brief: 'brief',
-    actorSubject: 'host',
-    config: {},
-    members: [],
-    returnHolds: {},
-    currentV: extra.currentV ?? 0,
-    currentQ: extra.currentQ ?? 0,
-    posts: extra.posts ?? [],
-    runs: extra.runs ?? [],
-    workspaces: [],
-  };
+  return baseMakeCaseDetail(base, {
+    currentV: extra.currentV ?? 0, currentQ: extra.currentQ ?? 0,
+    posts: extra.posts ?? [], runs: extra.runs ?? [],
+  });
 }
 
 function makePost(
@@ -122,21 +53,7 @@ function makePost(
   payload: Record<string, unknown>,
   extra: Partial<BoardPostProjection> = {},
 ): BoardPostProjection {
-  return {
-    id,
-    caseId: 'case-1',
-    segment: 1,
-    kind,
-    fromMember: 'author',
-    toMembers: null,
-    refPostId: null,
-    sourceRunId: null,
-    requestId: null,
-    payload,
-    receipt: null,
-    createdAt: '2026-12-25T00:00:00.000Z',
-    ...extra,
-  };
+  return baseMakePost(id, 'case-1', kind, payload, { fromMember: 'author', ...extra });
 }
 
 test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、live 写/只读分流、frozen 基线与上版分离、unavailable 中文说明与缺失不伪造', () => {

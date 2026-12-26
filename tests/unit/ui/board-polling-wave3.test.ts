@@ -18,6 +18,12 @@ import {
   type McpToolResultLike,
 } from '@ovsr/ui';
 import { MemDocument, MemElement, MemWindow } from '../../support/mem-dom.ts';
+import {
+  makeCase as baseMakeCase,
+  makePost as baseMakePost,
+  makeRun as baseMakeRun,
+  makeWs as baseMakeWs,
+} from '../../support/ui-fixtures.ts';
 
 async function flushMicrotasks(rounds = 6): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
@@ -37,78 +43,16 @@ async function waitUntil(pred: () => boolean, label: string, timeoutMs = 1500): 
 }
 
 function makeRun(overrides: Partial<BoardRunProjection> & { runId: string }): BoardRunProjection {
-  const ts = overrides.updatedAt ?? '2026-12-25T00:00:00.000Z';
-  return {
-    id: overrides.runId,
-    caseId: overrides.caseId ?? 'case-1',
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'author',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: null,
-    result: null,
-    createdAt: ts,
-    startedAt: ts,
-    updatedAt: ts,
-    endedAt: ts,
-    releasedAt: ts,
-    projectId: 'proj-1',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: true,
-    canOpenScene: true,
-    preview: 'done',
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: false,
-    hasDiff: false,
-    reportBytes: 0,
-    diffBytes: 0,
-    reportPath: null,
-    diffPath: null,
-    beforeCount: 0,
-    afterCount: 0,
+  return baseMakeRun({
+    memberId: 'author', activityText: null, preview: 'done',
+    hasReport: false, hasDiff: false, reportBytes: 0, diffBytes: 0, reportPath: null, diffPath: null,
     ...overrides,
-  };
+  });
 }
 
 function makeCase(overrides: Partial<BoardCompactCaseProjection> & { caseId: string }): BoardCompactCaseProjection {
   const ts = overrides.updatedAt ?? '2026-12-25T00:00:00.000Z';
-  return {
-    template: 'review_loop',
-    projectId: 'proj-1',
-    projectRoot: '/demo/repo',
-    title: overrides.caseId,
-    state: 'closed',
-    reason: null,
-    revision: 2,
-    segment: 1,
-    waitId: `${overrides.caseId}.s1`,
-    remainingRuns: 2,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
-    exit: null,
-    activeRunCount: 0,
-    conversationId: 'conv-1',
-    createdAt: ts,
-    updatedAt: ts,
-    closedAt: ts,
-    ...overrides,
-  };
+  return baseMakeCase({ state: 'closed', reason: null, remainingRuns: 2, closedAt: ts, ...overrides });
 }
 
 function makePost(
@@ -118,37 +62,11 @@ function makePost(
   payload: Record<string, unknown>,
   extra: Partial<BoardPostProjection> = {},
 ): BoardPostProjection {
-  return {
-    id,
-    caseId,
-    segment: 1,
-    kind,
-    fromMember: 'author',
-    toMembers: null,
-    refPostId: null,
-    sourceRunId: null,
-    requestId: null,
-    payload,
-    receipt: null,
-    createdAt: '2026-12-25T00:00:00.000Z',
-    ...extra,
-  };
+  return baseMakePost(id, caseId, kind, payload, { fromMember: 'author', ...extra });
 }
 
 function makeWs(id: string): BoardWorkspaceProjection {
-  return {
-    id,
-    checkoutKey: `k-${id}`,
-    checkoutRoot: `/demo/${id}`,
-    repoKey: `r-${id}`,
-    kind: 'direct',
-    baseCommit: 'abc',
-    ownerCaseId: null,
-    writerRunId: null,
-    lifecycle: {},
-    createdAt: '2026-12-25T00:00:00.000Z',
-    updatedAt: '2026-12-25T00:00:00.000Z',
-  };
+  return { ...baseMakeWs(id, '', null, `/demo/${id}`), baseCommit: 'abc', ownerCaseId: null };
 }
 
 test('抽屉关闭时静默轮询传 includeCatalog: false 并保留目录缓存，第 5 次/打开抽屉/手动刷新同步目录且正确清空 workerWarnings: []', async () => {

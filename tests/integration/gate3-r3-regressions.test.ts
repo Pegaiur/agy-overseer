@@ -3,115 +3,30 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { DriverRegistry, createFakeDriver, type FakeRunScript } from '@ovsr/drivers';
 import {
-  ContractError,
-  ERROR_CODES,
-  type DriverRunOutcomePort,
-  type DriverStartContextPort,
-} from '@ovsr/protocol';
-import { createSignalsStore } from '@ovsr/platform';
-import { openStore } from '@ovsr/store';
-import {
-  DriverRegistry,
-  createFakeDriver,
-  type FakeRunController,
-  type FakeRunScript,
-} from '@ovsr/drivers';
-import { CaseEngine, SidecarService } from '@ovsr/sidecar';
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 6_000, msg = '等待超时'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(msg);
-}
-
-function mem(
-  id: string,
-  role: 'author' | 'reviewer' | 'advisor' | 'peer' | 'worker',
-  access: 'read' | 'write',
-  extra: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return { id, role, profile: 'fake', adapter: 'fake', access, ...extra };
-}
-
-interface CapturedRun {
-  readonly ctrl: FakeRunController;
-  readonly ctx: DriverStartContextPort;
-}
+  makeFakeMember as mem,
+  setupGate3Env,
+  waitUntilCondition as waitUntil,
+  type CapturedGate3Run as CapturedRun,
+} from '../support/gate3-harness.ts';
 
 async function setupEnv(prefix: string, extraDrivers?: (reg: DriverRegistry) => void) {
-  const dir = makeTempDir(prefix);
-  const repoDir = path.join(dir, 'repo');
-  fs.mkdirSync(repoDir, { recursive: true });
-  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
-  const controllers = new Map<string, CapturedRun>();
-  const startedList: CapturedRun[] = [];
-  const memberQueues = new Map<string, FakeRunScript[]>();
-
-  const fake = createFakeDriver({
-    id: 'fake',
-    capabilities: { stop: 'process', inlinePeer: true, resumeSession: true, supportsImages: true, supportsWorktree: true },
-    onStart: async (ctrl, ctx) => {
-      const cap = { ctrl, ctx };
-      controllers.set(ctx.runId, cap);
-      startedList.push(cap);
-      await ctrl.triggerBeforeSend();
-      await ctrl.triggerStarted();
-      const mq = memberQueues.get(ctx.memberId);
-      const script = mq && mq.length > 0 ? mq.shift()! : { autoSettle: false };
-      if (script.autoSettle && script.outcome) {
-        const out = script.outcome;
-        const finish = () => {
-          if (!ctrl.settled) ctrl.settle(out);
-        };
-        if (script.settleDelayMs && script.settleDelayMs > 0) {
-          setTimeout(finish, script.settleDelayMs);
-        } else {
-          setImmediate(finish);
-        }
-      }
+  return await setupGate3Env({
+    prefix,
+    capabilities: {
+      stop: 'process',
+      inlinePeer: true,
+      resumeSession: true,
+      supportsImages: true,
+      supportsWorktree: true,
     },
+    extraDrivers,
+    peerServerPort: 45123,
   });
-
-  const enqueueForMember = (memberId: string, script: FakeRunScript) => {
-    const list = memberQueues.get(memberId) ?? [];
-    list.push(script);
-    memberQueues.set(memberId, list);
-  };
-  const settleRun = (runId: string, outcome: DriverRunOutcomePort) => {
-    const cap = controllers.get(runId);
-    assert.ok(cap, `找不到控制器：${runId}`);
-    cap.ctrl.settle(outcome);
-  };
-
-  const drivers = new DriverRegistry().registerAdapter(fake);
-  if (extraDrivers) extraDrivers(drivers);
-  const signals = createSignalsStore(path.join(dir, 'signals'));
-  const engine = new CaseEngine({
-    instanceId: `sc-${prefix}`,
-    store,
-    drivers,
-    signals,
-    runsDir: path.join(dir, 'runs'),
-  });
-  engine.setPeerServerEndpoint({ port: 45123, mcpEntryPath: process.execPath, profile: 'next' });
-  const service = new SidecarService({ engine, store, drivers });
-  const cleanup = async () => {
-    await engine.disposeAll();
-    store.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  };
-  return { dir, repoDir, store, controllers, startedList, enqueueForMember, settleRun, engine, service, cleanup };
 }
 
 test('R3-1：endTurnReceived=false 的截断评审报告严禁触发 review_approved，必须判为 action_parse_incomplete/review_unverified', async () => {

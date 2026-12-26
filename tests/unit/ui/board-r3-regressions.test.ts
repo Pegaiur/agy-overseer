@@ -20,31 +20,21 @@ import {
   isRunBlindHidden,
 } from '../../../packages/ui/src/blind-visibility.ts';
 import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
+import {
+  makeCase as baseMakeCase,
+  makeCaseDetail as baseMakeCaseDetail,
+  makePost as baseMakePost,
+} from '../../support/ui-fixtures.ts';
 
 function makeCase(overrides: Partial<BoardCompactCaseProjection> = {}): BoardCompactCaseProjection {
-  return {
-    caseId: 'case-r3-1',
-    template: 'review_loop',
-    projectId: 'p1',
-    projectRoot: 'W:/repo',
-    title: 'R3 回归委托',
-    state: 'waiting',
-    reason: 'ask_human',
-    revision: 2,
-    segment: 1,
-    waitId: 'case-r3-1.s1',
-    remainingRuns: 4,
-    blindReviewPending: true,
+  return baseMakeCase({
+    caseId: 'case-r3-1', projectId: 'p1', projectRoot: 'W:/repo', title: 'R3 回归委托',
+    waitId: 'case-r3-1.s1', remainingRuns: 4, blindReviewPending: true,
     blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 10 },
-    unresolvedRunIds: [],
     exit: { class: 'needs_ruling', reason: 'ask_human', suggestedActions: ['resume', 'close'] },
-    activeRunCount: 0,
-    conversationId: 'conv-other',
-    createdAt: '2026-12-23T10:00:00.000Z',
-    updatedAt: '2026-12-23T10:01:00.000Z',
-    closedAt: null,
+    conversationId: 'conv-other', createdAt: '2026-12-23T10:00:00.000Z', updatedAt: '2026-12-23T10:01:00.000Z',
     ...overrides,
-  };
+  });
 }
 
 function makeCaseDetail(
@@ -52,20 +42,7 @@ function makeCaseDetail(
   posts: readonly BoardPostProjection[],
   runs: BoardCaseDetailProjection['runs'] = [],
 ): BoardCaseDetailProjection {
-  return {
-    ...base,
-    id: base.caseId,
-    brief: 'brief',
-    actorSubject: null,
-    config: {},
-    members: [],
-    returnHolds: {},
-    currentV: 1,
-    currentQ: 10,
-    posts,
-    runs,
-    workspaces: [],
-  };
+  return { ...baseMakeCaseDetail(base, { posts, runs }), actorSubject: null };
 }
 
 function makePost(
@@ -74,21 +51,7 @@ function makePost(
   payload: Record<string, unknown>,
   extra: Partial<BoardPostProjection> = {},
 ): BoardPostProjection {
-  return {
-    id,
-    caseId: 'case-r3-1',
-    segment: 1,
-    kind,
-    fromMember: 'rev1',
-    toMembers: null,
-    refPostId: null,
-    sourceRunId: null,
-    requestId: null,
-    payload,
-    receipt: null,
-    createdAt: '2026-12-23T10:00:00.000Z',
-    ...extra,
-  };
+  return baseMakePost(id, 'case-r3-1', kind, payload, { createdAt: '2026-12-23T10:00:00.000Z', ...extra });
 }
 
 function createHarness(app: McpAppLike, width = 1200) {

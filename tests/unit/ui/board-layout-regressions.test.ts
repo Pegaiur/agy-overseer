@@ -20,53 +20,14 @@ import {
 import { isRunBlindHiddenWithDetail } from '../../../packages/ui/src/blind-visibility.ts';
 import { collectRunWarnings } from '../../../packages/ui/src/formatters.ts';
 import { MemDocument, MemElement, MemWindow } from '../../support/mem-dom.ts';
+import { makeRun as baseMakeRun } from '../../support/ui-fixtures.ts';
 
 function makeRun(runId: string, caseId: string, updatedAt: string): BoardRunProjection {
-  return {
-    id: runId,
-    runId,
-    caseId,
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'm1',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: '执行完成',
-    result: null,
-    createdAt: updatedAt,
-    startedAt: updatedAt,
-    updatedAt,
-    endedAt: updatedAt,
-    releasedAt: updatedAt,
-    projectId: 'agy-overseer-next',
-    conversationId: 'conv-1',
-    canStop: false,
-    hasScene: false,
-    canOpenScene: false,
-    preview: 'done',
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: false,
-    hasDiff: false,
-    reportBytes: 0,
-    diffBytes: 0,
-    reportPath: null,
-    diffPath: null,
-    beforeCount: 0,
-    afterCount: 0,
-  };
+  return baseMakeRun({
+    runId, caseId, updatedAt, activityText: '执行完成', projectId: 'agy-overseer-next',
+    hasScene: false, canOpenScene: false, preview: 'done',
+    hasReport: false, hasDiff: false, reportBytes: 0, diffBytes: 0, reportPath: null, diffPath: null,
+  });
 }
 
 function makeApp(runs: readonly BoardRunProjection[], hostCtx?: HostContextLike): McpAppLike {

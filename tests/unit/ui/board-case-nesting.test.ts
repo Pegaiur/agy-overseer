@@ -6,81 +6,32 @@ import type { BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/proto
 import { createBoardController, createInitialBoardState, type McpAppLike } from '@ovsr/ui';
 import { deriveBoardLanes, mergeBoardSnapshot } from '../../../packages/ui/src/state-store.ts';
 
+import {
+  makeCase as baseMakeCase,
+  makeRun as baseMakeRun,
+} from '../../support/ui-fixtures.ts';
+
 function makeRun(
   overrides: Partial<BoardRunProjection> & Pick<BoardRunProjection, 'runId' | 'caseId'>,
 ): BoardRunProjection {
-  return {
-    id: overrides.runId,
-    segment: 1,
-    triggerPostId: null,
-    memberId: 'worker',
-    workspaceId: 'ws-1',
-    adapter: 'agy-acp',
-    purpose: 'implement',
-    access: 'write',
-    instanceId: 'sc-1',
-    input: {},
-    execution: {},
-    binding: {},
-    sessionKey: null,
-    memoryKey: null,
-    turnId: null,
-    status: 'completed',
-    reason: null,
-    sendState: 'bound',
-    activityText: null,
-    result: null,
-    createdAt: '2026-12-26T00:00:00.000Z',
-    startedAt: '2026-12-26T00:00:00.000Z',
-    updatedAt: '2026-12-26T00:01:00.000Z',
-    endedAt: '2026-12-26T00:01:00.000Z',
-    releasedAt: null,
-    projectId: 'proj-a',
-    conversationId: 'conv-a',
-    isolation: 'worktree',
-    canStop: false,
-    hasScene: false,
-    canOpenScene: false,
-    preview: null,
-    reportPreview: null,
-    reportTruncated: false,
-    hasReport: false,
-    hasDiff: false,
-    reportBytes: 0,
-    diffBytes: 0,
-    reportPath: null,
-    diffPath: null,
-    beforeCount: 0,
-    afterCount: 0,
-    ...overrides,
-  };
+  return baseMakeRun({
+    memberId: 'worker', activityText: null,
+    createdAt: '2026-12-26T00:00:00.000Z', startedAt: '2026-12-26T00:00:00.000Z',
+    updatedAt: '2026-12-26T00:01:00.000Z', endedAt: '2026-12-26T00:01:00.000Z', releasedAt: null,
+    projectId: 'proj-a', conversationId: 'conv-a', isolation: 'worktree',
+    hasScene: false, canOpenScene: false, preview: null, hasReport: false, hasDiff: false,
+    reportBytes: 0, diffBytes: 0, reportPath: null, diffPath: null, ...overrides,
+  });
 }
 
 function makeCase(
   overrides: Partial<BoardCompactCaseProjection> & Pick<BoardCompactCaseProjection, 'caseId'>,
 ): BoardCompactCaseProjection {
-  return {
-    template: 'review_loop',
-    projectId: 'proj-a',
-    projectRoot: '/demo/proj-a',
-    title: overrides.caseId,
-    state: 'running',
-    reason: null,
-    revision: 1,
-    segment: 1,
-    waitId: 'wait-1',
-    remainingRuns: 5,
-    blindReviewPending: false,
-    blockingBlind: { blocked: false, state: null, solicitPostId: null },
-    unresolvedRunIds: [],
-    exit: null,
-    activeRunCount: 0,
-    conversationId: 'conv-a',
-    createdAt: '2026-12-26T00:00:00.000Z',
-    updatedAt: '2026-12-26T00:01:00.000Z',
-    closedAt: null,
-    ...overrides,
-  };
+  return baseMakeCase({
+    projectId: 'proj-a', projectRoot: '/demo/proj-a', state: 'running', reason: null,
+    revision: 1, waitId: 'wait-1', remainingRuns: 5, conversationId: 'conv-a',
+    createdAt: '2026-12-26T00:00:00.000Z', updatedAt: '2026-12-26T00:01:00.000Z', ...overrides,
+  });
 }
 
 const DEFAULT_FILTERS = createInitialBoardState().filters;
