@@ -53,6 +53,7 @@ import {
   extractTurnOutcomeFromThread,
   isCodexActiveWriterError,
   isCodexInteractiveMethod,
+  isCodexThreadBusy,
   matchDesktopProject,
   mergeCodexObservedFromPayload,
   nonEmptyString,
@@ -313,6 +314,11 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       (lastPreSendCappedByDeadline || now() >= externalDeadlineAt);
     const finishPreStartDeadline = (): Promise<DriverRunOutcomePort> =>
       finish(buildCodexPreStartDeadlineOutcome(currentBinding(false)), 'deadline_exceeded');
+    const finishPreStartBusy = (message: string): Promise<DriverRunOutcomePort> =>
+      finish(
+        { status: 'blocked', reason: 'busy', message, preStartBlocked: true, bindingPatch: currentBinding(false) },
+        'busy',
+      );
 
     try {
       await context.hooks?.assertCurrent?.();
@@ -409,6 +415,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         }
         threadId = returnedId ?? resumeThreadId;
         mergeCodexObservedFromPayload(observed, resumeRes);
+        if (externalActivityBeforeSend || isCodexThreadBusy(resumeRes)) {
+          return await finishPreStartBusy('thread/resume 返回目标 Codex 线程繁忙或检测到外部活动，拒绝干扰外部写者。');
+        }
       } else {
         if (!effectiveEphemeral) {
           if (preSendRpcTimeoutMs() <= 0) return await finishPreStartDeadline();
@@ -491,6 +500,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       } else if (resumeThreadId) {
         if ((requestedModel !== null && observed.model !== requestedModel) || (requestedEffort !== null && observed.effort !== requestedEffort)) {
           await context.hooks?.assertCurrent?.();
+          if (externalActivityBeforeSend) {
+            return await finishPreStartBusy('thread/settings/update 前检测到外部 turn 活动，拒绝改写活跃线程设置。');
+          }
           const settingsTimeoutMs = preSendRpcTimeoutMs();
           if (settingsTimeoutMs <= 0) return await finishPreStartDeadline();
           await mainConn.transport
@@ -550,20 +562,14 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         if (!finalCheck.ok) return await finish(finalCheck.outcome, finalCheck.stopCause);
         mergeCodexObservedFromPayload(observed, finalRead);
       } else if (externalActivityBeforeSend) {
-        return await finish(
-          { status: 'blocked', reason: 'busy', message: '发送前检测到外部 turn 活动。', preStartBlocked: true, bindingPatch: currentBinding(false) },
-          'busy',
-        );
+        return await finishPreStartBusy('发送前检测到外部 turn 活动。');
       }
 
       await context.hooks?.assertCurrent?.();
 
       // 最终异步等待后、发送 turn/start 前再次复核外部活动与绝对执行截止，封堵抢占与超期发单窗口
       if (externalActivityBeforeSend) {
-        return await finish(
-          { status: 'blocked', reason: 'busy', message: '发送前最终核查检测到外部 turn 活动，拒绝投递。', preStartBlocked: true, bindingPatch: currentBinding(false) },
-          'busy',
-        );
+        return await finishPreStartBusy('发送前最终核查检测到外部 turn 活动，拒绝投递。');
       }
       const turnStartTimeoutMs = preSendRpcTimeoutMs();
       if (turnStartTimeoutMs <= 0) return await finishPreStartDeadline();

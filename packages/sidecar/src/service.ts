@@ -313,11 +313,12 @@ export class SidecarService {
     const rawExplicitAdapter = asOptionalString(input['adapter']);
     const rawExplicitPurpose = asOptionalString(input['purpose']);
     const inferredDefaultSlotId =
-      !rawWorkerId &&
-      !rawProfile &&
-      !rawExplicitAdapter &&
-      (rawExplicitPurpose === 'review' || rawExplicitPurpose === 'research')
-        ? 'gpt-expert'
+      !rawWorkerId && !rawProfile && !rawExplicitAdapter
+        ? rawExplicitPurpose === 'review' || rawExplicitPurpose === 'research'
+          ? 'gpt-expert'
+          : rawExplicitPurpose === 'implement'
+            ? 'worker'
+            : undefined
         : undefined;
 
     // 先于最新 workers.json 校验、驱动探测与建树检查既有 requestId 控制帖：

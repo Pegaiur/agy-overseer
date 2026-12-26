@@ -486,7 +486,17 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             result: { warnings: ['agy_probe_failed'] },
           });
         }
-        preResolvedCmd = resolved ?? executable;
+        if (!resolved) {
+          return createImmediateBlockedHandle('agy-acp', context.runId, {
+            status: 'blocked',
+            reason: 'executable_not_found',
+            message: `未找到 AGY 可执行文件（${executable}），已阻断启动。`,
+            preStartBlocked: true,
+            stopEvidence: createUnstartedStopEvidence(),
+            result: { warnings: ['agy_not_installed'] },
+          });
+        }
+        preResolvedCmd = resolved;
       }
 
       if (isResuming && isPersistent) {
@@ -537,7 +547,6 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       const baseBinding: Record<string, unknown> = {
         geminiDir,
         keepSessionDir: isPersistent,
-        ...(effectiveSessionKey ? { sessionKey: effectiveSessionKey } : {}),
       };
 
       const isMissingIsolatedBaseline =

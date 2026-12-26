@@ -21,6 +21,11 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import {
+  getPendingWakeLogicalId,
+  normalizePendingWakeEntry,
+  normalizePendingWakesList,
+} from './legacy-payloads.ts';
+import {
   applySettledRunRowInTx,
   formatTerminalRunActivityText,
   mergeResultWithForcedUnknownDiagnostics,
@@ -147,11 +152,24 @@ export function commitRunSettlementAndAdvanceTx(
       !isUnknown && (input.refundBudget === true || isPreStartBlocked || isCancelledBeforeSend);
     const nextRemainingRuns = shouldRefund ? caseRow.remaining_runs + 1 : caseRow.remaining_runs;
 
+    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
+    const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
+    const decision = decideSingleSettlement({
+      runId: run.id,
+      runStatus: effectiveStatus,
+      runReason: effectiveReason,
+      ovsrAction: input.ovsrAction,
+      stoppedDuringSettlement,
+      unresolvedRunIds,
+    });
+    const isEffectiveSingleDelivery =
+      decision.nextCaseState === 'closed' && decision.reason === 'single_completed';
+
     let nextCurrentV = caseRow.current_v;
     const writeDelivery =
       !isPreStartBlocked &&
-      input.deliveryPayload !== null &&
-      (!isCancelledBeforeSend || input.deliveryPayload !== undefined);
+      !isCancelledBeforeSend &&
+      input.deliveryPayload !== null;
 
     if (writeDelivery) {
       const deliveryBody: Record<string, unknown> = input.deliveryPayload
@@ -159,25 +177,28 @@ export function commitRunSettlementAndAdvanceTx(
             ...input.deliveryPayload,
             runId: run.id,
             status: effectiveStatus,
+            effective: isEffectiveSingleDelivery,
             ...(effectiveReason !== null ? { reason: effectiveReason } : {}),
           }
         : {
             runId: run.id,
             status: effectiveStatus,
             reason: effectiveReason,
+            effective: isEffectiveSingleDelivery,
             ...(input.ovsrAction ? { ovsrAction: input.ovsrAction } : {}),
           };
-      db.prepare(
-        `INSERT INTO posts (
-           case_id, segment, kind, from_member, to_members_json,
-           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-         ) VALUES (?, ?, 'delivery', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
-      ).run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify(deliveryBody), now);
-      nextCurrentV += 1;
+      const dIns = db
+        .prepare(
+          `INSERT INTO posts (
+             case_id, segment, kind, from_member, to_members_json,
+             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+           ) VALUES (?, ?, 'delivery', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
+        )
+        .run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify(deliveryBody), now);
+      if (isEffectiveSingleDelivery) {
+        nextCurrentV = Number(dIns.lastInsertRowid);
+      }
     }
-
-    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
-    const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
 
     // single 模板合法 ask_human：原子落盘 question 帖保留完整问题与选项
     if (
@@ -207,15 +228,6 @@ export function commitRunSettlementAndAdvanceTx(
         now,
       );
     }
-
-    const decision = decideSingleSettlement({
-      runId: run.id,
-      runStatus: effectiveStatus,
-      runReason: effectiveReason,
-      ovsrAction: input.ovsrAction,
-      stoppedDuringSettlement,
-      unresolvedRunIds,
-    });
 
     const nextRevision = caseRow.revision + 1;
     const closedAt = decision.nextCaseState === 'closed' ? now : null;
@@ -351,9 +363,16 @@ export function recoverTx(
 
     const runningCases = db
       .prepare(
-        `SELECT id, template, segment, revision, config_json FROM cases WHERE state = 'running' ORDER BY id ASC`,
+        `SELECT id, template, segment, revision, config_json, updated_at FROM cases WHERE state = 'running' ORDER BY id ASC`,
       )
-      .all() as Array<{ id: string; template: CaseTemplate; segment: number; revision: number; config_json: string }>;
+      .all() as Array<{
+      id: string;
+      template: CaseTemplate;
+      segment: number;
+      revision: number;
+      config_json: string;
+      updated_at: string;
+    }>;
 
     const recoveredCaseIds: string[] = [];
     const emittedWakes: PendingWake[] = [];
@@ -382,43 +401,41 @@ export function recoverTx(
           ...(caseOrphans[0] ? { sourceRunId: caseOrphans[0] } : {}),
         },
       });
-      const existingWakes = Array.isArray(config['pendingWakes'])
-        ? (config['pendingWakes'] as PendingWake[])
-        : [];
-      const existingWakeKeys = new Set(existingWakes.map((w) => w.key));
+      const existingWakes = normalizePendingWakesList(config['pendingWakes'], c.id, c.updated_at);
+      const existingLogicalIds = new Set(existingWakes.map(getPendingWakeLogicalId));
       const newWakes: PendingWake[] = [];
 
       for (const orphanRunId of caseOrphans) {
-        const runWakeKey = `run:${orphanRunId}:unknown`;
-        if (!existingWakeKeys.has(runWakeKey)) {
-          const wake: PendingWake = {
-            key: runWakeKey,
-            scope: 'run',
-            runId: orphanRunId,
-            status: 'unknown',
-            reason: 'handle_lost',
-            createdAt: now,
-          };
+        const wake: PendingWake = {
+          key: `run:${orphanRunId}:unknown`,
+          scope: 'run',
+          runId: orphanRunId,
+          status: 'unknown',
+          reason: 'handle_lost',
+          createdAt: now,
+        };
+        const logicalId = getPendingWakeLogicalId(wake);
+        if (!existingLogicalIds.has(logicalId)) {
           newWakes.push(wake);
-          existingWakeKeys.add(runWakeKey);
+          existingLogicalIds.add(logicalId);
         }
       }
 
       const waitId = `${c.id}.s${c.segment}`;
-      const segWakeKey = `segment:${waitId}:r${nextRevision}`;
-      if (!existingWakeKeys.has(segWakeKey)) {
-        const wake: PendingWake = {
-          key: segWakeKey,
-          scope: 'segment',
-          waitId,
-          caseId: c.id,
-          segment: c.segment,
-          status: 'awaiting_human',
-          reason: caseReason,
-          createdAt: now,
-        };
-        newWakes.push(wake);
-        existingWakeKeys.add(segWakeKey);
+      const segWake: PendingWake = {
+        key: `segment:${waitId}:r${nextRevision}`,
+        scope: 'segment',
+        waitId,
+        caseId: c.id,
+        segment: c.segment,
+        status: 'awaiting_human',
+        reason: caseReason,
+        createdAt: now,
+      };
+      const segLogicalId = getPendingWakeLogicalId(segWake);
+      if (!existingLogicalIds.has(segLogicalId)) {
+        newWakes.push(segWake);
+        existingLogicalIds.add(segLogicalId);
       }
 
       const updatedConfig = {
@@ -478,27 +495,26 @@ export function recoverTx(
     for (const [orphanCaseId, caseOrphans] of orphansByCase.entries()) {
       if (recoveredCaseSet.has(orphanCaseId)) continue;
       const cRow = db
-        .prepare(`SELECT id, config_json FROM cases WHERE id = ?`)
-        .get(orphanCaseId) as { id: string; config_json: string } | undefined;
+        .prepare(`SELECT id, config_json, updated_at FROM cases WHERE id = ?`)
+        .get(orphanCaseId) as { id: string; config_json: string; updated_at: string } | undefined;
       if (!cRow) continue;
       const config = parseJsonObject(cRow.config_json);
-      const existingWakes = Array.isArray(config['pendingWakes'])
-        ? (config['pendingWakes'] as PendingWake[])
-        : [];
-      const existingKeys = new Set(existingWakes.map((w) => w.key));
+      const existingWakes = normalizePendingWakesList(config['pendingWakes'], cRow.id, cRow.updated_at);
+      const existingLogicalIds = new Set(existingWakes.map(getPendingWakeLogicalId));
       const extraWakes: PendingWake[] = [];
       for (const orphanRunId of caseOrphans) {
-        const key = `run:${orphanRunId}:unknown`;
-        if (existingKeys.has(key)) continue;
-        extraWakes.push({
-          key,
+        const wake: PendingWake = {
+          key: `run:${orphanRunId}:unknown`,
           scope: 'run',
           runId: orphanRunId,
           status: 'unknown',
           reason: 'handle_lost',
           createdAt: now,
-        });
-        existingKeys.add(key);
+        };
+        const logicalId = getPendingWakeLogicalId(wake);
+        if (existingLogicalIds.has(logicalId)) continue;
+        extraWakes.push(wake);
+        existingLogicalIds.add(logicalId);
       }
       if (extraWakes.length > 0) {
         db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
@@ -552,19 +568,34 @@ export function clearPendingWakesTx(
   const now = input.now ?? new Date().toISOString();
   runImmediateTransaction(db, () => {
     const row = db
-      .prepare(`SELECT config_json FROM cases WHERE id = ?`)
-      .get(input.caseId) as { config_json: string } | undefined;
+      .prepare(`SELECT config_json, updated_at FROM cases WHERE id = ?`)
+      .get(input.caseId) as { config_json: string; updated_at: string } | undefined;
     if (!row) {
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${input.caseId}`);
     }
     const config = parseJsonObject(row.config_json);
-    const existing = Array.isArray(config['pendingWakes'])
-      ? (config['pendingWakes'] as PendingWake[])
+    const rawExisting = Array.isArray(config['pendingWakes'])
+      ? (config['pendingWakes'] as unknown[])
       : [];
-    const remaining =
-      input.wakeKeys === undefined
-        ? []
-        : existing.filter((w) => !input.wakeKeys!.includes(w.key));
+    let remaining: PendingWake[];
+    if (input.wakeKeys === undefined) {
+      remaining = [];
+    } else {
+      const wakeKeySet = new Set(input.wakeKeys);
+      remaining = [];
+      for (const raw of rawExisting) {
+        const rawKey =
+          raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>)['key'] === 'string'
+            ? ((raw as Record<string, unknown>)['key'] as string)
+            : null;
+        const normalized = normalizePendingWakeEntry(raw, input.caseId, row.updated_at);
+        if (!normalized) continue;
+        if (wakeKeySet.has(normalized.key) || (rawKey !== null && wakeKeySet.has(rawKey))) {
+          continue;
+        }
+        remaining.push(normalized);
+      }
+    }
     const updated = { ...config, pendingWakes: remaining };
     db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
       JSON.stringify(updated),

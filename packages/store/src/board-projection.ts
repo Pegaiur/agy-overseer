@@ -22,9 +22,9 @@ import {
   resolveAuthorizedArtifactPath,
 } from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { stripEphemeralBindingForExternal } from './legacy-payloads.ts';
 import { resolveCaseExitEnvelope } from './queries.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
-import { CODEX_THREAD_KEY_PREFIX } from './session-keys.ts';
 import {
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
@@ -80,26 +80,20 @@ export function sanitizeEphemeralBoardRun<T extends Record<string, unknown>>(
   const copy: Record<string, unknown> = { ...run, ephemeral: true };
   delete copy['threadId'];
 
-  const rawBinding = copy['binding'];
-  if (rawBinding && typeof rawBinding === 'object' && !Array.isArray(rawBinding)) {
-    const cleanBinding: Record<string, unknown> = {
-      ...(rawBinding as Record<string, unknown>),
-    };
-    delete cleanBinding['threadId'];
-    if (
-      typeof cleanBinding['sessionKey'] === 'string' &&
-      cleanBinding['sessionKey'].startsWith(CODEX_THREAD_KEY_PREFIX)
-    ) {
-      delete cleanBinding['sessionKey'];
+  const rawBinding =
+    copy['binding'] && typeof copy['binding'] === 'object' && !Array.isArray(copy['binding'])
+      ? (copy['binding'] as Record<string, unknown>)
+      : null;
+  const rawTopSessionKey = typeof copy['sessionKey'] === 'string' ? copy['sessionKey'] : null;
+  if (rawBinding) {
+    const stripped = stripEphemeralBindingForExternal(rawBinding, rawTopSessionKey);
+    copy['binding'] = stripped.binding;
+    if ('sessionKey' in copy) {
+      copy['sessionKey'] = stripped.sessionKey;
     }
-    copy['binding'] = cleanBinding;
-  }
-
-  if (
-    typeof copy['sessionKey'] === 'string' &&
-    copy['sessionKey'].startsWith(CODEX_THREAD_KEY_PREFIX)
-  ) {
-    copy['sessionKey'] = null;
+  } else if (typeof copy['sessionKey'] === 'string') {
+    const stripped = stripEphemeralBindingForExternal({}, rawTopSessionKey);
+    copy['sessionKey'] = stripped.sessionKey;
   }
 
   if ('hasScene' in copy) copy['hasScene'] = false;

@@ -15,6 +15,7 @@ import {
 import { resolveSourceRunContext } from '@ovsr/drivers';
 import { COMPACT_LIST_BYTE_BUDGET, openStore } from '@ovsr/store';
 import { resolveSourceRunFromStore } from '../../packages/sidecar/src/dispatch-context.ts';
+import { buildFinalStopReceipt } from '../../packages/sidecar/src/engine-helpers.ts';
 
 function makeWs(root: string): WorkspaceProbeResult {
   const norm = root.replaceAll('\\', '/');
@@ -518,6 +519,205 @@ test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/s
     const compactCases = store.queryCaseListView({ projectId: 'proj-res', detail: 'compact', limit: 12 });
     const bytes = Buffer.byteLength(JSON.stringify(compactCases), 'utf8');
     assert.ok(bytes <= COMPACT_LIST_BYTE_BUDGET, `compact 首项超长标题页 ${bytes}B 必须 <= 6144B`);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 3.3 边界加固（C8-1/C8-2/C8-3）：盲审 stopEvidence:null 与内部停止回执、query(detail) 剥离临时轮键、artifact 任意中文 offset 零乱码与 postId 回查', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-w33-store-boundaries-'));
+  const runsDir = path.join(dir, 'runs-v4');
+  const store = await openStore(':memory:');
+  try {
+    const ws = makeWs(dir);
+
+    // --- C8-1: 盲审未公开 Run 外部投影 stopEvidence: null + 内存清理后 buildFinalStopReceipt 仍归入 stoppedRunIds ---
+    const blindCase = store.startMultiMemberCase({
+      requestId: 'c81-blind-stop',
+      instanceId: 'sc-1',
+      projectId: 'proj-c8',
+      projectRoot: ws.checkoutRoot,
+      frozenCwd: ws.cwd,
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        protocolVersion: PROTOCOL_VERSION,
+        brief: '盲审停止回执与 stopEvidence 脱敏',
+        independentReview: true,
+        members: [
+          { id: 'r1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' },
+          { id: 'r2', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+        ],
+      },
+    });
+    const [blindRunId] = blindCase.runIds as [string, string];
+    store.markBeforeSend({ runId: blindRunId, instanceId: 'sc-1' });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: blindRunId,
+      instanceId: 'sc-1',
+      status: 'cancelled',
+      reason: 'user_stop',
+      stopEvidence: {
+        protocolStop: true,
+        forced: false,
+        killExit: null,
+        exitSeen: true,
+        closeSeen: true,
+        residualRisk: null,
+      },
+    });
+
+    // 外部视图严格输出 stopEvidence: null
+    const extStatus = store.queryRunStatus(blindRunId)!;
+    const extStatusView = store.queryRunStatusView(blindRunId)!;
+    const extDetail = store.queryRunDetail(blindRunId)!;
+    const extDetailView = store.queryRunDetailView(blindRunId)!;
+    assert.equal(extStatus.hidden, true);
+    assert.equal(extStatus.stopEvidence, null);
+    assert.equal(extStatusView.stopEvidence, null);
+    assert.equal(extDetail.hidden, true);
+    assert.equal(extDetail.stopEvidence, null);
+    assert.equal(extDetailView.stopEvidence, null);
+
+    // 内部视角保留真实 stopEvidence
+    const intStatus = store.queryRunStatus(blindRunId, 'internal_gather')!;
+    assert.equal(intStatus.stopEvidence?.protocolStop, true);
+
+    // 盲审隐藏态本地停稳并清理内存记录（getRecordedStopEvidence 返回 undefined）后，buildFinalStopReceipt 必须归入 stoppedRunIds 而非 unresolvedRunIds，且绝不透出 stopEvidence
+    const stopReceipt = buildFinalStopReceipt({
+      store,
+      requestId: 'stop-req-blind-c81',
+      caseId: blindCase.caseId,
+      targetRunIds: [blindRunId],
+      fallbackRevision: 1,
+      externalBlockedRuns: new Set(),
+      getRecordedStopEvidence: () => undefined,
+    });
+    assert.deepEqual(stopReceipt['stoppedRunIds'], [blindRunId]);
+    assert.deepEqual(stopReceipt['unresolvedRunIds'], []);
+    assert.equal('stopEvidence' in stopReceipt, false);
+    assert.equal(JSON.stringify(stopReceipt).includes('protocolStop'), false);
+
+    // --- C8-2: query(detail) 外部视图剥离临时轮 binding.threadId 与 codex-thread: 键（持久轮与 internal_gather 保留） ---
+    const ephCase = store.startMultiMemberCase({
+      requestId: 'c82-ephemeral-detail',
+      instanceId: 'sc-1',
+      projectId: 'proj-c8',
+      projectRoot: ws.checkoutRoot,
+      frozenCwd: ws.cwd,
+      workspace: ws,
+      planInput: {
+        template: 'consult',
+        protocolVersion: PROTOCOL_VERSION,
+        brief: '临时轮 detail 脱敏回归',
+        independentReview: false,
+        members: [
+          { id: 'ep', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 'ps', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+        ],
+      },
+    });
+    const [ephRunId, persRunId] = ephCase.runIds as [string, string];
+    store.reserveKeys({
+      runId: ephRunId,
+      instanceId: 'sc-1',
+      sessionKey: 'codex-thread:thr-eph-secret',
+      bindingPatch: {
+        ephemeral: true,
+        threadId: 'thr-eph-secret',
+        sessionKey: 'codex-thread:thr-eph-secret',
+        keepMe: 'ok',
+      },
+    });
+    store.reserveKeys({
+      runId: persRunId,
+      instanceId: 'sc-1',
+      sessionKey: 'codex-thread:thr-pers-visible',
+      bindingPatch: {
+        ephemeral: false,
+        threadId: 'thr-pers-visible',
+        sessionKey: 'codex-thread:thr-pers-visible',
+      },
+    });
+
+    const ephExtDetail = store.queryRunDetailView(ephRunId)!;
+    assert.equal('threadId' in ephExtDetail.binding, false, '临时轮外部 detail 不得暴露 binding.threadId');
+    assert.equal('sessionKey' in ephExtDetail.binding, false, '临时轮外部 detail 不得暴露 codex-thread: binding.sessionKey');
+    assert.equal(ephExtDetail.binding['keepMe'], 'ok');
+    assert.equal(ephExtDetail.sessionKey, null, '临时轮外部 detail 顶层 codex-thread: sessionKey 必须置 null');
+
+    const ephIntDetail = store.queryRunDetailView(ephRunId, 'internal_gather')!;
+    assert.equal(ephIntDetail.binding['threadId'], 'thr-eph-secret');
+    assert.equal(ephIntDetail.sessionKey, 'codex-thread:thr-eph-secret');
+
+    const persExtDetail = store.queryRunDetailView(persRunId)!;
+    assert.equal(persExtDetail.binding['threadId'], 'thr-pers-visible');
+    assert.equal(persExtDetail.sessionKey, 'codex-thread:thr-pers-visible');
+
+    // --- C8-3: queryArtifactView 任意中文/Emoji offset 零 U+FFFD + postId 回查 source_run_id 成功与缺 source_run_id Fail-Closed ---
+    const utf8Text = '你好世界😀测试中文边界';
+    const utf8Bytes = Buffer.byteLength(utf8Text, 'utf8');
+    const artDir = path.join(runsDir, persRunId);
+    fs.mkdirSync(artDir, { recursive: true });
+    const artPath = path.join(artDir, 'report.md');
+    fs.writeFileSync(artPath, utf8Text, 'utf8');
+
+    const settledArt = store.settleRunAndAdvanceWithSavepoint({
+      runId: persRunId,
+      instanceId: 'sc-1',
+      status: 'completed',
+      result: { reportPath: artPath },
+      delivery: { payload: { summary: 'utf8 delivery', reportPath: artPath } },
+    });
+    assert.ok(settledArt.deliveryPostId);
+
+    // 遍历每个字节偏移（0..utf8Bytes），磁盘分窗与 readFileBytes 回调均严禁出现 U+FFFD
+    for (let off = 0; off <= utf8Bytes; off += 1) {
+      const diskPage = store.queryArtifactView({
+        runId: persRunId,
+        kind: 'report',
+        offset: off,
+        limit: 4,
+        runsDir,
+      });
+      assert.equal(diskPage.content?.includes('\uFFFD'), false, `磁盘读取 offset=${off} 产生 U+FFFD`);
+      assert.ok((diskPage.offset ?? 0) >= off || off === utf8Bytes);
+
+      const memPage = store.queryArtifactView({
+        runId: persRunId,
+        kind: 'report',
+        offset: off,
+        limit: 4,
+        runsDir,
+        readFileBytes: (p) => fs.readFileSync(p),
+      });
+      assert.equal(memPage.content?.includes('\uFFFD'), false, `回调读取 offset=${off} 产生 U+FFFD`);
+      assert.equal(memPage.content, diskPage.content);
+      assert.equal(memPage.offset, diskPage.offset);
+      assert.equal(memPage.nextOffset, diskPage.nextOffset);
+    }
+
+    // postId -> source_run_id 成功路径
+    const byPost = store.queryArtifactView({
+      postId: settledArt.deliveryPostId,
+      kind: 'report',
+      runsDir,
+    });
+    assert.equal(byPost.runId, persRunId);
+    assert.equal(byPost.postId, settledArt.deliveryPostId);
+    assert.equal(byPost.content, utf8Text);
+
+    // 缺少 source_run_id 的帖子（如无归属 Run 的控制/征询帖携带伪造 reportPath）必须 Fail-Closed
+    assert.throws(
+      () =>
+        store.queryArtifactView({
+          postId: ephCase.solicitPostId!,
+          kind: 'report',
+          runsDir,
+        }),
+      (err: unknown) => err instanceof ContractError,
+    );
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

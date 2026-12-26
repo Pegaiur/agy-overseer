@@ -713,3 +713,40 @@ test('Rework 回归：codex-gpt 完整投递记账、Windows 祖先匹配、抢�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('C7-1 集成回归：无 expectedLastTurnId 续聊 thread/resume 返回忙态（activeWriter / status.type）直接阻断且零 settings/update', async () => {
+  const dir = withTempDir('ovsr-w4a-codex-resume-busy-');
+  try {
+    const busyObservedList: Array<Record<string, unknown>> = [
+      { activeWriter: 'desktop-1', model: 'old-m', reasoningEffort: 'low' },
+      { status: { type: 'active', activeFlags: [] }, model: 'old-m', reasoningEffort: 'low' },
+    ];
+    for (const [idx, resumeObserved] of busyObservedList.entries()) {
+      const logPath = path.join(dir, `resume-busy-${idx}.json`);
+      let boundCalled = false;
+      const d = createCodexGptDriver({
+        ...makeFakeCodexSpawnSpec({ logPath, resumeObserved }, dir),
+      });
+      const out = await (
+        await d.start(
+          baseContext({
+            cwd: dir,
+            threadId: `thr-busy-${idx}`,
+            model: 'gpt-5-codex',
+            thoughtLevel: 'high',
+            hooks: { onBound: () => { boundCalled = true; } },
+          }),
+        )
+      ).wait();
+      assert.equal(out.status, 'blocked');
+      assert.equal(out.reason, 'busy');
+      assert.equal(out.preStartBlocked, true);
+      assert.equal(boundCalled, false, 'thread/resume 返回忙态必须在 onBound 前阻断');
+      const rec = JSON.parse(fs.readFileSync(logPath, 'utf8')) as { methods: string[] };
+      assert.equal(rec.methods.includes('thread/settings/update'), false);
+      assert.equal(rec.methods.includes('turn/start'), false);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

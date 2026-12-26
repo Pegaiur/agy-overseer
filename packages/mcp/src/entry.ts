@@ -224,6 +224,9 @@ export function resolveIpcTimeoutMs(
       return Math.max(DEFAULT_IPC_READ_TIMEOUT_MS, DEFAULT_IPC_RECONCILE_TIMEOUT_MS);
     }
   }
+  if (op === 'open_board' || (op === 'board_list' && context?.input?.['includeCatalog'] !== false)) {
+    return computeProbeBackedTimeoutMs(DEFAULT_IPC_READ_TIMEOUT_MS);
+  }
   return DEFAULT_IPC_READ_TIMEOUT_MS;
 }
 

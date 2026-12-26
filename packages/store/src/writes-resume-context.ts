@@ -16,6 +16,7 @@ import {
   type ValidGatherBroadcastRef,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
 import {
   inferLegacyStageFromReason,
   loadLatestSegmentExitControlFields,
@@ -34,7 +35,7 @@ export interface ResumeRunRow {
   readonly status: string;
 }
 
-/** 读取本段已确认的 resume 控制帖计划（用于 0 孤儿崩溃于恢复间隙时，严禁越段回溯上段写 Run）。 */
+/** 读取本段已确认的 resume 控制帖计划（兼容 v5 `$.plan` 与 v4.3.0 `$.resumePlan`，用于 0 孤儿崩溃于恢复间隙时防越段回溯上段写 Run）。 */
 export function loadSegmentConfirmedResumePlan(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -45,17 +46,26 @@ export function loadSegmentConfirmedResumePlan(
       `SELECT payload_json FROM posts
        WHERE case_id = ? AND segment = ? AND kind = 'control'
          AND json_extract(payload_json, '$.action') = 'resume'
-         AND json_extract(payload_json, '$.plan') IS NOT NULL
+         AND (
+           json_extract(payload_json, '$.plan') IS NOT NULL
+           OR json_extract(payload_json, '$.resumePlan') IS NOT NULL
+         )
        ORDER BY id DESC LIMIT 1`,
     )
     .get(caseId, segment) as { payload_json: string } | undefined;
   if (!row) return null;
   const p = parseJsonObject(row.payload_json);
-  const plan = p['plan'];
-  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return null;
-  const obj = plan as Record<string, unknown>;
+  const candidate =
+    p['plan'] && typeof p['plan'] === 'object' && !Array.isArray(p['plan'])
+      ? p['plan']
+      : p['resumePlan'];
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const obj = candidate as Record<string, unknown>;
   if (typeof obj['stage'] !== 'string' || typeof obj['kind'] !== 'string') return null;
-  return plan as ResolvedResumePlan;
+  if (!Array.isArray(obj['targetMembers'])) {
+    return { ...obj, targetMembers: [] } as unknown as ResolvedResumePlan;
+  }
+  return candidate as ResolvedResumePlan;
 }
 
 /** 还原 Case 当前真实业务阶段与逻辑周期：优先本段非 ask_reply Run，其次本段已确认 resume 计划（防 0 孤儿间隙崩溃越段升写权），最后历史 Run 或模板默认。 */
@@ -209,7 +219,7 @@ export function loadEffectiveDeliveryForCase(
     .get(currentV, caseId) as { id: number; from_member: string | null; payload_json: string } | undefined;
   if (byId && !vis.hiddenPostIds.has(byId.id)) {
     const p = parseJsonObject(byId.payload_json);
-    if (p['effective'] !== false) {
+    if (isEffectiveDeliveryPayload(p)) {
       return { postId: byId.id, ...(byId.from_member ? { producerId: byId.from_member } : {}) };
     }
   }
@@ -228,7 +238,7 @@ export function loadEffectiveDeliveryForCase(
   for (const r of rows) {
     if (vis.hiddenPostIds.has(r.id)) continue;
     const p = parseJsonObject(r.payload_json);
-    if (p['effective'] === false) continue;
+    if (!isEffectiveDeliveryPayload(p)) continue;
     if (r.run_status !== null && r.run_status !== 'completed') continue;
     return { postId: r.id, ...(r.from_member ? { producerId: r.from_member } : {}) };
   }

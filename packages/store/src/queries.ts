@@ -11,11 +11,9 @@ import {
   type BlockingBlindProjection,
   type CaseState,
   type CaseTemplate,
-  type PendingWake,
   type PendingWakeEntryPort,
   type PostKind,
   type ProtocolSuggestedAction,
-  type RunStatus,
   type StoreActivityCountsPort,
 } from '@ovsr/protocol';
 import {
@@ -23,6 +21,11 @@ import {
   parseJsonObject,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import {
+  normalizeDeliveryPayloadOnRead,
+  normalizePendingWakesList,
+  stripEphemeralBindingForExternal,
+} from './legacy-payloads.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import {
   buildBlindVisibilityContext,
@@ -408,16 +411,22 @@ export function queryRunDetailRead(
     binding_json: row['binding_json'] as string,
   });
 
+  const rawTopSessionKey = (row['session_key'] as string | null) ?? null;
+  const externalSafeBinding =
+    viewer !== 'internal_gather' && bindingState.isEphemeral
+      ? stripEphemeralBindingForExternal(bindingState.binding, rawTopSessionKey)
+      : { binding: bindingState.binding, sessionKey: rawTopSessionKey };
+
   const rawDetail: RunDetailView = {
     ...statusView,
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     workspaceId,
-    sessionKey: (row['session_key'] as string | null) ?? null,
+    sessionKey: externalSafeBinding.sessionKey,
     memoryKey: (row['memory_key'] as string | null) ?? null,
     turnId: (row['turn_id'] as string | null) ?? null,
     input: parseJsonObject(row['input_json'] as string),
     execution: parseJsonObject(row['execution_json'] as string),
-    binding: bindingState.binding,
+    binding: externalSafeBinding.binding,
     result:
       typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null,
     workspace,
@@ -481,7 +490,9 @@ function readCaseDetailInternal(
     const basePayload =
       viewer !== 'internal_gather' && kind === 'control'
         ? sanitizeControlPayloadForExternal(rawPayload)
-        : rawPayload;
+        : kind === 'delivery'
+          ? normalizeDeliveryPayloadOnRead(rawPayload)
+          : rawPayload;
     return filterPostForViewer(
       {
         id: Number(p['id']),
@@ -675,23 +686,18 @@ export function listProjectsRead(db: SqliteDatabaseLike): readonly ProjectSummar
   }));
 }
 
-/** 扫描所有 Case 中尚未清除的 pendingWakes（供 Sidecar 启动补发 .done 信号）。 */
+/** 扫描所有 Case 中尚未清除的 pendingWakes（兼容 v4/v5 形状，供 Sidecar 启动补发 .done 信号）。 */
 export function listPendingWakesRead(db: SqliteDatabaseLike): readonly PendingWakeEntryPort[] {
   const rows = db
-    .prepare(`SELECT id, config_json FROM cases ORDER BY updated_at ASC, id ASC`)
-    .all() as Array<{ id: string; config_json: string }>;
+    .prepare(`SELECT id, config_json, updated_at FROM cases ORDER BY updated_at ASC, id ASC`)
+    .all() as Array<{ id: string; config_json: string; updated_at: string }>;
 
   const entries: PendingWakeEntryPort[] = [];
   for (const row of rows) {
     const config = parseJsonObject(row.config_json);
-    const wakes = config['pendingWakes'];
-    if (!Array.isArray(wakes)) continue;
-    for (const raw of wakes) {
-      if (!raw || typeof raw !== 'object') continue;
-      const obj = raw as Partial<PendingWake>;
-      if (typeof obj.key === 'string' && (obj.scope === 'run' || obj.scope === 'segment')) {
-        entries.push({ caseId: row.id, wake: obj as PendingWake });
-      }
+    const wakes = normalizePendingWakesList(config['pendingWakes'], row.id, row.updated_at);
+    for (const wake of wakes) {
+      entries.push({ caseId: row.id, wake });
     }
   }
   return entries;

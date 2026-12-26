@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { foldPathKey } from '@ovsr/platform';
 import { parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
+import {
+  normalizeDeliveryPayloadOnRead,
+  normalizePendingWakesList,
+} from './legacy-payloads.ts';
 
 export type OpenReadOnlyDb = (filePath: string) => SqliteDatabaseLike;
 
@@ -308,7 +312,35 @@ function mapLegacyPostKindAndPayload(
       parsed['kind'] === legacyKind ? parsed : { ...parsed, kind: legacyKind };
     return { kind: 'question', payloadJson: JSON.stringify(enriched) };
   }
-  if (legacyKind === 'control' || legacyKind === 'delivery' || legacyKind === 'reply') {
+  if (legacyKind === 'delivery') {
+    const parsed = parseJsonObject(rawPayloadJson);
+    const normalized = normalizeDeliveryPayloadOnRead(parsed);
+    return {
+      kind: 'delivery',
+      payloadJson: normalized === parsed ? rawPayloadJson : JSON.stringify(normalized),
+    };
+  }
+  if (legacyKind === 'control') {
+    const parsed = parseJsonObject(rawPayloadJson);
+    if (
+      parsed['action'] === 'resume' &&
+      parsed['plan'] == null &&
+      parsed['resumePlan'] &&
+      typeof parsed['resumePlan'] === 'object' &&
+      !Array.isArray(parsed['resumePlan'])
+    ) {
+      const planObj = parsed['resumePlan'] as Record<string, unknown>;
+      const normalizedPlan = Array.isArray(planObj['targetMembers'])
+        ? planObj
+        : { ...planObj, targetMembers: [] };
+      return {
+        kind: 'control',
+        payloadJson: JSON.stringify({ ...parsed, plan: normalizedPlan }),
+      };
+    }
+    return { kind: 'control', payloadJson: rawPayloadJson };
+  }
+  if (legacyKind === 'reply') {
     return { kind: legacyKind, payloadJson: rawPayloadJson };
   }
   throw new ContractError(
@@ -556,15 +588,30 @@ export function migrateLegacyV43Schema(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const row of db.prepare('SELECT * FROM _v43_cases').all() as Array<Record<string, unknown>>) {
+        const createdAtIso = toIsoTimestamp(row['created_at'], fallbackIso);
+        const updatedAtIso = toIsoTimestamp(row['updated_at'], fallbackIso);
+        const rawConfigJson = String(row['config_json']);
+        const parsedConfig = parseJsonObject(rawConfigJson);
+        const migratedConfigJson =
+          Array.isArray(parsedConfig['pendingWakes']) && parsedConfig['pendingWakes'].length > 0
+            ? JSON.stringify({
+                ...parsedConfig,
+                pendingWakes: normalizePendingWakesList(
+                  parsedConfig['pendingWakes'],
+                  String(row['id']),
+                  updatedAtIso,
+                ),
+              })
+            : rawConfigJson;
         insertCase.run(
           row['id'], row['template'], row['project_id'], row['project_root'],
           row['title'], row['brief'], row['actor_subject'] ?? null, row['conversation_id'] ?? null,
-          row['config_json'], row['members_json'], row['state'], row['reason'] ?? null,
+          migratedConfigJson, row['members_json'], row['state'], row['reason'] ?? null,
           row['revision'], row['segment'], row['remaining_runs'], row['return_holds_json'] ?? '{}',
           typeof row['current_v'] === 'number' ? row['current_v'] : 0,
           typeof row['current_q'] === 'number' ? row['current_q'] : 0,
-          toIsoTimestamp(row['created_at'], fallbackIso),
-          toIsoTimestamp(row['updated_at'], fallbackIso),
+          createdAtIso,
+          updatedAtIso,
           toNullableIsoTimestamp(row['closed_at']),
         );
       }

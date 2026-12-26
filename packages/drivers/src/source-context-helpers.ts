@@ -3,8 +3,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  ContractError,
-  ERROR_CODES,
   MAX_ENTRY_PATHS,
   MAX_ENTRY_PATH_LENGTH,
   normalizeValidatedEntryPaths,
@@ -118,30 +116,15 @@ export interface FailedChangesArchive {
   readonly message: string;
 }
 
-/**
- * 读取并严格校验 `<runsDir>/<runId>` 下的 changes 归档（files.json / diff.patch / added/）：
- * - 严格锚定在 runDir 内，拒绝路径穿越；
- * - 校验清单结构、addedFiles 一一映射及冻结字节一致性；
- * - 绝不暴露作者报告正文、归档物理路径或 evidence；
- * - 仅在零截断、零二进制省略、零预算跳过、零未摘录新增文件且零 scopeGaps 时允许 completeForAccounting=true。
- */
-export function loadFrozenChangesSections(input: {
-  readonly runsDir: string;
-  readonly runId: string;
-  readonly omitPatchBody?: boolean;
-  readonly allowEmptyWorktree?: boolean;
-}): ParsedChangesArchive | FailedChangesArchive {
-  const rawRunId = typeof input.runId === 'string' ? input.runId.trim() : '';
-  if (
-    rawRunId.length === 0 ||
-    rawRunId === '.' ||
-    rawRunId === '..' ||
-    /[\\/\x00]/.test(rawRunId)
-  ) {
-    return { ok: false, reason: 'invalid_archive_path', message: `非法 runId：${JSON.stringify(input.runId)}` };
+function resolveAnchoredRunDir(
+  runsDir: string,
+  runId: string,
+): { readonly ok: true; readonly realRunsDir: string; readonly expectedRunDir: string } | FailedChangesArchive {
+  const rawRunId = typeof runId === 'string' ? runId.trim() : '';
+  if (rawRunId.length === 0 || rawRunId === '.' || rawRunId === '..' || /[\\/\x00]/.test(rawRunId)) {
+    return { ok: false, reason: 'invalid_archive_path', message: `非法 runId：${JSON.stringify(runId)}` };
   }
-
-  const realRunsDir = realpathSafe(input.runsDir);
+  const realRunsDir = realpathSafe(runsDir);
   // 基于可信 realRunsDir 构造预期物理路径（绝不对预期叶目录先 realpathSafe，防止 Junction/Symlink 跨 Run 串用）
   const expectedRunDir = path.join(realRunsDir, rawRunId);
   if (fs.existsSync(expectedRunDir)) {
@@ -161,92 +144,138 @@ export function loadFrozenChangesSections(input: {
   ) {
     return { ok: false, reason: 'invalid_archive_path', message: '归档路径逃逸或指向非预期 Run 目录。' };
   }
+  return { ok: true, realRunsDir, expectedRunDir };
+}
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isValidScopeGapItem(item: unknown): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const rec = item as Record<string, unknown>;
+  return (
+    typeof rec['kind'] === 'string' &&
+    typeof rec['oldPath'] === 'string' &&
+    typeof rec['newPath'] === 'string' &&
+    typeof rec['direction'] === 'string'
+  );
+}
+
+/** 共享锚定、有界读取（<= 256 KiB）并校验 `<expectedRunDir>/files.json` 结构。 */
+function readAnchoredFrozenManifest(
+  expectedRunDir: string,
+  requireAddedFiles: boolean,
+): { readonly ok: true; readonly manifest: WorktreeFilesManifest } | FailedChangesArchive {
   const filesPath = path.join(expectedRunDir, 'files.json');
-  const diffPath = path.join(expectedRunDir, 'diff.patch');
-  const expectedAddedRoot = path.join(expectedRunDir, 'added');
-
-  if (!fs.existsSync(filesPath) || !fs.existsSync(diffPath)) {
-    return {
-      ok: false,
-      reason: 'changes_archive_missing',
-      message: `缺少必要的 changes 归档文件（files.json 或 diff.patch）。`,
-    };
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(filesPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { ok: false, reason: 'changes_archive_missing', message: '缺少冻结变更清单 files.json。' };
+    }
+    return { ok: false, reason: 'changes_archive_unreadable', message: `无法读取 files.json：${err instanceof Error ? err.message : String(err)}` };
   }
-
-  // 严格锚定 files.json、diff.patch 与 added/ 的物理路径位于 expectedRunDir 内（拦截符号链接/Junction 跨 Run 串读）
   const realFilesPath = realpathSafe(filesPath);
-  const realDiffPath = realpathSafe(diffPath);
-  if (
-    foldPathKey(realFilesPath) !== foldPathKey(filesPath) ||
-    foldPathKey(realDiffPath) !== foldPathKey(diffPath)
-  ) {
-    return {
-      ok: false,
-      reason: 'changes_archive_escape',
-      message: 'files.json 或 diff.patch 符号链接逃逸出预期 runDir。',
-    };
+  if (lstat.isSymbolicLink() || foldPathKey(realFilesPath) !== foldPathKey(filesPath)) {
+    return { ok: false, reason: 'changes_archive_escape', message: 'files.json 符号链接逃逸出预期 runDir。' };
   }
-  if (fs.existsSync(expectedAddedRoot)) {
-    try {
-      if (fs.lstatSync(expectedAddedRoot).isSymbolicLink()) {
-        return {
-          ok: false,
-          reason: 'changes_archive_escape',
-          message: 'added 目录不得为符号链接或 Junction。',
-        };
-      }
-    } catch {
-      // 交由下方 realpathSafe 核验
-    }
-    if (foldPathKey(realpathSafe(expectedAddedRoot)) !== foldPathKey(expectedAddedRoot)) {
-      return {
-        ok: false,
-        reason: 'changes_archive_escape',
-        message: 'added 目录真实路径偏离预期 runDir/added。',
-      };
-    }
-  }
-
-  let manifestRaw: Buffer;
+  let manifestText: string;
   try {
     const st = fs.statSync(realFilesPath);
-    if (!st.isFile()) {
-      return { ok: false, reason: 'changes_archive_invalid', message: 'files.json 不是普通文件。' };
-    }
+    if (!st.isFile()) return { ok: false, reason: 'changes_archive_invalid', message: 'files.json 不是普通文件。' };
     if (st.size > MAX_CHANGES_MANIFEST_BYTES) {
-      return {
-        ok: false,
-        reason: 'changes_manifest_too_large',
-        message: `files.json 大小 ${st.size} B 超过上限 ${MAX_CHANGES_MANIFEST_BYTES} B。`,
-      };
+      return { ok: false, reason: 'changes_manifest_too_large', message: `files.json 大小 ${st.size} B 超过上限 ${MAX_CHANGES_MANIFEST_BYTES} B。` };
     }
-    manifestRaw = fs.readFileSync(realFilesPath);
+    const bounded = readBoundedUtf8FileSync(realFilesPath, MAX_CHANGES_MANIFEST_BYTES);
+    if (bounded.truncated) {
+      return { ok: false, reason: 'changes_manifest_too_large', message: `files.json 超过上限 ${MAX_CHANGES_MANIFEST_BYTES} B。` };
+    }
+    manifestText = bounded.text;
   } catch (err) {
-    return {
-      ok: false,
-      reason: 'changes_archive_unreadable',
-      message: `无法读取 files.json：${err instanceof Error ? err.message : String(err)}`,
-    };
+    return { ok: false, reason: 'changes_archive_unreadable', message: `无法读取 files.json：${err instanceof Error ? err.message : String(err)}` };
   }
-
-  let manifest: WorktreeFilesManifest;
   try {
-    const parsed = JSON.parse(manifestRaw.toString('utf8')) as WorktreeFilesManifest;
+    const parsed = JSON.parse(manifestText) as Partial<WorktreeFilesManifest>;
+    const addedFilesOk = requireAddedFiles
+      ? Array.isArray(parsed?.addedFiles)
+      : parsed?.addedFiles === undefined || Array.isArray(parsed.addedFiles);
     if (
       !parsed ||
       typeof parsed !== 'object' ||
-      !Array.isArray(parsed.changed) ||
-      !Array.isArray(parsed.added) ||
-      !Array.isArray(parsed.deleted) ||
-      !Array.isArray(parsed.outOfScope) ||
-      !Array.isArray(parsed.addedFiles)
+      !isStringArray(parsed.changed) ||
+      !isStringArray(parsed.added) ||
+      !isStringArray(parsed.deleted) ||
+      !isStringArray(parsed.outOfScope) ||
+      !addedFilesOk ||
+      (parsed.diffTruncated !== undefined && typeof parsed.diffTruncated !== 'boolean') ||
+      (parsed.scopeGaps !== undefined &&
+        (!Array.isArray(parsed.scopeGaps) || !parsed.scopeGaps.every(isValidScopeGapItem)))
     ) {
       return { ok: false, reason: 'changes_manifest_invalid', message: 'files.json 结构不合法。' };
     }
-    manifest = parsed;
+    return { ok: true, manifest: { ...parsed, addedFiles: parsed.addedFiles ?? [] } as WorktreeFilesManifest };
   } catch {
     return { ok: false, reason: 'changes_manifest_invalid', message: 'files.json JSON 解析失败。' };
+  }
+}
+
+/** 共享格式化冻结清单 `[变更清单]` 段落（供 changes 与 GPT default 复用）。 */
+export function formatFrozenManifestSection(manifest: WorktreeFilesManifest): string {
+  const summaryLines = [
+    '[变更清单]',
+    `- changed (${manifest.changed.length}): ${manifest.changed.join(', ') || '(无)'}`,
+    `- added (${manifest.added.length}): ${manifest.added.join(', ') || '(无)'}`,
+    `- deleted (${manifest.deleted.length}): ${manifest.deleted.join(', ') || '(无)'}`,
+  ];
+  if (manifest.outOfScope.length > 0) {
+    summaryLines.push(`- outOfScope (${manifest.outOfScope.length}，仅披露路径): ${manifest.outOfScope.join(', ')}`);
+  }
+  if (manifest.scopeGaps && manifest.scopeGaps.length > 0) {
+    summaryLines.push(
+      `- scopeGaps (${manifest.scopeGaps.length}): ${manifest.scopeGaps.map((g) => `${g.kind} ${g.oldPath} -> ${g.newPath} (${g.direction})`).join('; ')}`,
+    );
+  }
+  return summaryLines.join('\n');
+}
+
+/**
+ * 读取并严格校验 `<runsDir>/<runId>` 下的 changes 归档（files.json / diff.patch / added/）：
+ * - 严格锚定在 runDir 内，拒绝路径穿越；
+ * - 校验清单结构、addedFiles 一一映射及冻结字节一致性；
+ * - 绝不暴露作者报告正文、归档物理路径或 evidence；
+ * - 仅在零截断、零二进制省略、零预算跳过、零未摘录新增文件且零 scopeGaps 时允许 completeForAccounting=true。
+ */
+export function loadFrozenChangesSections(input: {
+  readonly runsDir: string;
+  readonly runId: string;
+  readonly omitPatchBody?: boolean;
+  readonly allowEmptyWorktree?: boolean;
+}): ParsedChangesArchive | FailedChangesArchive {
+  const anchored = resolveAnchoredRunDir(input.runsDir, input.runId);
+  if (!anchored.ok) return anchored;
+  const { expectedRunDir } = anchored;
+
+  const diffPath = path.join(expectedRunDir, 'diff.patch');
+  const expectedAddedRoot = path.join(expectedRunDir, 'added');
+  const manifestLoaded = readAnchoredFrozenManifest(expectedRunDir, true);
+  if (!manifestLoaded.ok) return manifestLoaded;
+  const manifest = manifestLoaded.manifest;
+
+  if (!fs.existsSync(diffPath)) {
+    return { ok: false, reason: 'changes_archive_missing', message: '缺少必要的 changes 归档文件（files.json 或 diff.patch）。' };
+  }
+
+  // 严格锚定 diff.patch 与 added/ 的物理路径位于 expectedRunDir 内（拦截符号链接/Junction 跨 Run 串读）
+  const realDiffPath = realpathSafe(diffPath);
+  if (foldPathKey(realDiffPath) !== foldPathKey(diffPath)) {
+    return { ok: false, reason: 'changes_archive_escape', message: 'files.json 或 diff.patch 符号链接逃逸出预期 runDir。' };
+  }
+  if (fs.existsSync(expectedAddedRoot)) {
+    if (fs.lstatSync(expectedAddedRoot).isSymbolicLink() || foldPathKey(realpathSafe(expectedAddedRoot)) !== foldPathKey(expectedAddedRoot)) {
+      return { ok: false, reason: 'changes_archive_escape', message: 'added 目录不得为符号链接或偏离预期 runDir/added。' };
+    }
   }
 
   // 校验 manifest.added 与 addedFiles 严格一一映射、精确锚定预期物理路径 expectedAddedRoot/<entry.path> 与冻结长度一致性
@@ -421,23 +450,11 @@ export function loadFrozenChangesSections(input: {
   const gaps: string[] = [];
   let completeForAccounting = true;
 
-  const summaryLines = [
-    '[变更清单]',
-    `- changed (${manifest.changed.length}): ${manifest.changed.join(', ') || '(无)'}`,
-    `- added (${manifest.added.length}): ${manifest.added.join(', ') || '(无)'}`,
-    `- deleted (${manifest.deleted.length}): ${manifest.deleted.join(', ') || '(无)'}`,
-  ];
-  if (manifest.outOfScope.length > 0) {
-    summaryLines.push(`- outOfScope (${manifest.outOfScope.length}，仅披露路径): ${manifest.outOfScope.join(', ')}`);
-  }
+  sections.push(formatFrozenManifestSection(manifest));
   if (manifest.scopeGaps && manifest.scopeGaps.length > 0) {
     completeForAccounting = false;
     gaps.push(`存在 ${manifest.scopeGaps.length} 项跨 scope 重命名/复制缺口。`);
-    summaryLines.push(
-      `- scopeGaps (${manifest.scopeGaps.length}): ${manifest.scopeGaps.map((g) => `${g.kind} ${g.oldPath} -> ${g.newPath} (${g.direction})`).join('; ')}`,
-    );
   }
-  sections.push(summaryLines.join('\n'));
 
   if (manifest.diffTruncated) {
     completeForAccounting = false;
@@ -549,36 +566,37 @@ export type GptDefaultFallbackResult =
     }
   | { readonly ok: false };
 
+export interface GptDefaultManifestResult {
+  readonly status: 'ok' | 'missing' | 'invalid';
+  readonly section?: string;
+  readonly gaps: readonly string[];
+}
+
 /**
- * GPT default 有 report.md 时仍须检查同运行冻结清单的 scopeGaps/截断状态（§3.2），
- * 防止工作树跨范围重命名缺口被 report.md 掩盖而误记完整交付。
+ * GPT default 有 report.md 时单次有界读取（<= 256 KiB）并格式化 `<runsDir>/<runId>/files.json`：
+ * 锚定物理路径防符号链接逃逸，收集 scopeGaps / diffTruncated 缺口并复用 `[变更清单]` 排版。
  */
-export function inspectFrozenArchiveGapsForGptDefault(input: {
+export function loadFrozenManifestForGptDefault(input: {
   readonly runsDir: string | undefined;
   readonly runId: string;
-}): readonly string[] {
-  if (!input.runsDir) return [];
-  const realRunsDir = realpathSafe(input.runsDir);
-  const expectedRunRoot = path.join(realRunsDir, input.runId);
-  const expectedFilesPath = path.join(expectedRunRoot, 'files.json');
-  if (!fs.existsSync(expectedFilesPath)) return [];
-  const realFilesPath = realpathSafe(expectedFilesPath);
-  if (foldPathKey(realFilesPath) !== foldPathKey(expectedFilesPath)) {
-    return ['冻结清单 files.json 路径偏离预期运行目录。'];
+}): GptDefaultManifestResult {
+  if (!input.runsDir) return { status: 'missing', gaps: [] };
+  const anchored = resolveAnchoredRunDir(input.runsDir, input.runId);
+  if (!anchored.ok) return { status: 'invalid', gaps: [anchored.message] };
+  const loaded = readAnchoredFrozenManifest(anchored.expectedRunDir, false);
+  if (!loaded.ok) {
+    return loaded.reason === 'changes_archive_missing'
+      ? { status: 'missing', gaps: [] }
+      : { status: 'invalid', gaps: [loaded.message] };
   }
-  try {
-    const raw = JSON.parse(fs.readFileSync(realFilesPath, 'utf8')) as Partial<WorktreeFilesManifest>;
-    const gaps: string[] = [];
-    if (Array.isArray(raw.scopeGaps) && raw.scopeGaps.length > 0) {
-      gaps.push(`上游冻结清单存在 ${raw.scopeGaps.length} 项跨 scope 重命名/复制缺口。`);
-    }
-    if (raw.diffTruncated === true) {
-      gaps.push('上游冻结 diff.patch 已被截断。');
-    }
-    return gaps;
-  } catch {
-    return ['上游冻结清单 files.json 无法解析。'];
+  const gaps: string[] = [];
+  if (Array.isArray(loaded.manifest.scopeGaps) && loaded.manifest.scopeGaps.length > 0) {
+    gaps.push(`上游冻结清单存在 ${loaded.manifest.scopeGaps.length} 项跨 scope 重命名/复制缺口。`);
   }
+  if (loaded.manifest.diffTruncated === true) {
+    gaps.push('上游冻结 diff.patch 已被截断。');
+  }
+  return { status: 'ok', section: formatFrozenManifestSection(loaded.manifest), gaps };
 }
 
 /** GPT default 无 report.md 时回退检查合规冻结补丁或纯新增归档（§3.2）。 */

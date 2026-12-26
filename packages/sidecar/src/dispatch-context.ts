@@ -403,6 +403,7 @@ export function resolveSourceRunFromStore(
   return {
     runId: detail.runId,
     status: detail.status,
+    access: detail.access,
     workspaceKind,
     checkoutRoot: effectiveCheckoutRoot,
     checkoutKey: effectiveCheckoutKey,

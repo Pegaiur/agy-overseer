@@ -28,6 +28,7 @@ import {
   type BoardCursorPayload,
 } from './board-cursor.ts';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { normalizeDeliveryPayloadOnRead } from './legacy-payloads.ts';
 
 export {
   BOARD_MAX_CURSOR_LENGTH,
@@ -583,7 +584,9 @@ export function queryBoardCaseDetailRead(
     const basePayload =
       viewer !== 'internal_gather' && kind === 'control'
         ? sanitizeControlPayloadForExternal(rawPayload)
-        : rawPayload;
+        : kind === 'delivery'
+          ? normalizeDeliveryPayloadOnRead(rawPayload)
+          : rawPayload;
     return filterPostForViewer(
       {
         id: Number(p['id']),

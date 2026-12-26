@@ -436,7 +436,8 @@ export function buildFinalStopReceipt(params: {
   const runStates: Record<string, string> = {};
 
   for (const targetRunId of targetRunIds) {
-    const latest = store.queryRunStatus(targetRunId);
+    // 内部视角读取真实停稳证据参与本地停稳判定，严禁向最终回执透出原始 stopEvidence 或盲审敏感字段
+    const latest = store.queryRunStatus(targetRunId, 'internal_gather');
     if (!latest) continue;
     runStates[targetRunId] = latest.status;
 

@@ -7,7 +7,11 @@ import {
   QUERY_VIEW_LIMIT_BOUNDS,
   type RunStatus,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import {
+  alignUtf8Boundary,
+  alignUtf8Start,
+  resolveAuthorizedArtifactPath,
+} from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
@@ -20,15 +24,7 @@ export const ARTIFACT_DEFAULT_LIMIT = 4096 as const;
 export const ARTIFACT_MIN_LIMIT = QUERY_VIEW_LIMIT_BOUNDS.artifact!.min;
 export const ARTIFACT_MAX_LIMIT = QUERY_VIEW_LIMIT_BOUNDS.artifact!.max;
 
-/** 回退到 UTF-8 码点边界：若 buf[rawEnd] 为续字节 (10xxxxxx)，向前退回至起始字节。 */
-export function alignUtf8End(buf: Buffer, start: number, rawEnd: number): number {
-  if (rawEnd >= buf.byteLength || rawEnd <= start) return rawEnd;
-  let end = rawEnd;
-  while (end > start && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return end > start ? end : rawEnd;
-}
+export { alignUtf8Boundary as alignUtf8End };
 
 export interface QueryArtifactInput {
   readonly runId?: string;
@@ -179,12 +175,38 @@ export function queryArtifactView(
     });
   }
 
+  if (!resolvedRunId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '产物缺少所属运行标识，已拒绝读取。',
+      { reason: 'artifact_path_escape' },
+    );
+  }
+
+  let authorizedPath = filePath;
+  if (input.runsDir) {
+    const resolved = resolveAuthorizedArtifactPath(
+      filePath,
+      kind,
+      resolvedRunId,
+      input.runsDir,
+    );
+    if (!resolved) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '产物路径越界、扩展名不合法或包含符号链接，已拒绝读取。',
+        { reason: 'artifact_path_escape' },
+      );
+    }
+    authorizedPath = resolved;
+  }
+
   if (input.readFileBytes) {
-    const buf = Buffer.from(input.readFileBytes(filePath));
+    const buf = Buffer.from(input.readFileBytes(authorizedPath));
     const totalBytes = buf.byteLength;
-    const start = Math.min(offset, totalBytes);
+    const start = alignUtf8Start(buf, offset);
     const rawEnd = Math.min(start + limit, totalBytes);
-    const end = alignUtf8End(buf, start, rawEnd);
+    const end = alignUtf8Boundary(buf, start, rawEnd);
     const slice = buf.subarray(start, end);
     const hasMore = end < totalBytes;
 
@@ -203,30 +225,8 @@ export function queryArtifactView(
     };
   }
 
-  if (input.runsDir) {
-    const realRunsRoot = realpathSafe(input.runsDir);
-    let isSymlink = false;
-    try {
-      isSymlink = fs.lstatSync(filePath).isSymbolicLink();
-    } catch {
-      // 交由后续 openSync 报缺失
-    }
-    const realTarget = realpathSafe(filePath);
-    if (
-      isSymlink ||
-      !isWithinRootWin(realTarget, realRunsRoot) ||
-      foldPathKey(realTarget) === foldPathKey(realRunsRoot)
-    ) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        '产物路径越界或为符号链接，已拒绝读取。',
-        { reason: 'artifact_path_escape' },
-      );
-    }
-  }
-
-  // 有界窗口读取：仅从 offset 起读取最多 limit+4 字节，严禁将超大产物整文件载入内存
-  const fd = fs.openSync(filePath, 'r');
+  // 有界窗口读取：仅从 offset 起读取最多 limit+8 字节并双边界对齐 UTF-8 码点，严禁将超大产物整文件载入内存
+  const fd = fs.openSync(authorizedPath, 'r');
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
@@ -235,20 +235,22 @@ export function queryArtifactView(
       });
     }
     const totalBytes = stat.size;
-    const start = Math.min(offset, totalBytes);
-    const wantBytes = Math.min(limit + 4, Math.max(0, totalBytes - start));
+    const rawStart = Math.min(offset, totalBytes);
+    const wantBytes = Math.min(limit + 8, Math.max(0, totalBytes - rawStart));
     const windowBuf = Buffer.allocUnsafe(Math.max(1, wantBytes));
     let bytesRead = 0;
     while (bytesRead < wantBytes) {
-      const n = fs.readSync(fd, windowBuf, bytesRead, wantBytes - bytesRead, start + bytesRead);
+      const n = fs.readSync(fd, windowBuf, bytesRead, wantBytes - bytesRead, rawStart + bytesRead);
       if (n <= 0) break;
       bytesRead += n;
     }
     const loaded = windowBuf.subarray(0, bytesRead);
-    const rawRelEnd = Math.min(limit, bytesRead);
-    const relEnd = alignUtf8End(loaded, 0, rawRelEnd);
-    const slice = loaded.subarray(0, relEnd);
-    const end = start + relEnd;
+    const relStart = alignUtf8Start(loaded, 0);
+    const start = rawStart + relStart;
+    const rawRelEnd = Math.min(relStart + limit, bytesRead);
+    const relEnd = alignUtf8Boundary(loaded, relStart, rawRelEnd);
+    const slice = loaded.subarray(relStart, relEnd);
+    const end = rawStart + relEnd;
     const hasMore = end < totalBytes;
 
     return {

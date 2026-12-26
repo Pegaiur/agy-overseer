@@ -22,6 +22,14 @@ import {
   type LegacySidecarLockGuard,
 } from './legacy-lock.ts';
 import {
+  getPendingWakeLogicalId,
+  isEffectiveDeliveryPayload,
+  normalizeDeliveryPayloadOnRead,
+  normalizePendingWakeEntry,
+  normalizePendingWakesList,
+  stripEphemeralBindingForExternal,
+} from './legacy-payloads.ts';
+import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
   STORE_SCHEMA_VERSION,
@@ -259,10 +267,15 @@ export {
   filterPostForViewer,
   filterRunDetailForViewer,
   filterRunStatusForViewer,
+  getPendingWakeLogicalId,
+  isEffectiveDeliveryPayload,
   listBoardRead,
   listBoardWorkspacesRead,
   mapBoardWorkspaceRow,
+  normalizeDeliveryPayloadOnRead,
   normalizeMemoryResourceKey,
+  normalizePendingWakeEntry,
+  normalizePendingWakesList,
   normalizeSessionResourceKey,
   parseReturnHolds,
   projectBoardRun,
@@ -280,6 +293,7 @@ export {
   restoreReturnHoldOnPreSendFailure,
   sanitizeEphemeralBoardRun,
   serializeReturnHolds,
+  stripEphemeralBindingForExternal,
   verifyLinkedWorktreeSync,
 };
 

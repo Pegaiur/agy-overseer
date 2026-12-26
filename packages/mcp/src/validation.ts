@@ -19,6 +19,7 @@ import {
   assertClosedKeys,
   assertExclusiveWorkspaceSelectors,
   assertExternalWriteRequestId,
+  assertOptionalAllowEmptyString,
   assertOptionalBoolean,
   assertOptionalPositiveInt,
   assertOptionalString,
@@ -37,6 +38,7 @@ export {
   InvalidParamsError,
   assertClosedKeys,
   assertExternalWriteRequestId,
+  assertOptionalAllowEmptyString,
   assertOptionalBoolean,
   assertOptionalPositiveInt,
   assertOptionalString,
@@ -400,7 +402,12 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
   assertOptionalString(obj['runId'], 'runId');
   assertOptionalPositiveInt(obj['expectedRevision'], 'expectedRevision', 1);
   assertOptionalBoolean(obj['confirmedStopped'], 'confirmedStopped');
-  assertOptionalString(obj['reason'], 'reason');
+  // pause / close / release 的可选说明字段允许空串与纯空白串，其余 action（如 start / resume）维持严格非空校验
+  if (action === 'pause' || action === 'close' || action === 'release') {
+    assertOptionalAllowEmptyString(obj['reason'], 'reason');
+  } else {
+    assertOptionalString(obj['reason'], 'reason');
+  }
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
   if (projectPath !== undefined) {
     wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
@@ -523,7 +530,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     if (obj['expectedRevision'] === undefined) {
       throw new InvalidParamsError('case close 必须提供 expectedRevision >= 1。');
     }
-    assertOptionalString(obj['summary'], 'summary');
+    assertOptionalAllowEmptyString(obj['summary'], 'summary');
     if (obj['acceptVersion'] !== undefined) {
       const av = obj['acceptVersion'];
       const validNum = typeof av === 'number' && Number.isSafeInteger(av) && av >= 1;
@@ -548,7 +555,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
       throw new InvalidParamsError('case release 必须提供 expectedRevision >= 1。');
     }
     assertOptionalString(obj['workspaceId'], 'workspaceId');
-    assertOptionalString(obj['note'], 'note');
+    assertOptionalAllowEmptyString(obj['note'], 'note');
   }
   return obj;
 }
