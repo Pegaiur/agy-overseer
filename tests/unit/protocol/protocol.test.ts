@@ -18,6 +18,7 @@ import {
   SUGGESTED_ACTION_LABELS,
   isEphemeralRun,
   isTerminalRunStatus,
+  normalizeBoardSuggestedActions,
 } from '@ovsr/protocol/ui';
 import {
   CANONICAL_TOOL_DEFINITIONS,
@@ -161,4 +162,51 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(caseStartBranch.properties?.['maxRounds']?.['minimum'], 1);
   assert.equal(caseStartBranch.properties?.['maxRounds']?.['maximum'], 32);
   assert.equal(caseStartBranch.properties?.['mode'], undefined, 'submit_wait 仍保持禁止 mode 语义零漂移');
+});
+
+test('normalizeBoardSuggestedActions 归一化旧 retry、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {
+  // 旧 single fault 出口：['query_detail', 'retry', 'close'] -> ['resume', 'close']
+  const singleFault = normalizeBoardSuggestedActions(['query_detail', 'retry', 'close']);
+  assert.deepEqual([...singleFault], ['resume', 'close']);
+  assert.equal(Object.isFrozen(singleFault), true);
+
+  // 带未释放占位：确保 release 位于队首且保留合法后续动作（<= 3）
+  const singleUnknown = normalizeBoardSuggestedActions(
+    ['query_detail', 'release', 'close'],
+    ['run-unk-1'],
+  );
+  assert.deepEqual([...singleUnknown], ['release', 'close']);
+  assert.equal(Object.isFrozen(singleUnknown), true);
+
+  const prependedRelease = normalizeBoardSuggestedActions(
+    ['resume:rework', 'resume:review', 'close'],
+    ['run-unk-1'],
+  );
+  assert.deepEqual([...prependedRelease], ['release', 'resume:rework', 'resume:review']);
+
+  const reorderedRelease = normalizeBoardSuggestedActions(['close', 'release'], ['run-unk-1']);
+  assert.deepEqual([...reorderedRelease], ['release', 'close']);
+
+  // retry 与 resume 同时出现时保序去重，并过滤未知/MCP 专用动作与原型属性键
+  const deduped = normalizeBoardSuggestedActions([
+    'query_detail',
+    'wait',
+    'retry',
+    'resume',
+    'toString',
+    '__proto__',
+    'resume:publish',
+    'close',
+  ]);
+  assert.deepEqual([...deduped], ['resume', 'resume:publish', 'close']);
+
+  // 空输入与空白 unresolvedRunIds 安全处理
+  assert.deepEqual([...normalizeBoardSuggestedActions(undefined)], []);
+  assert.deepEqual([...normalizeBoardSuggestedActions([], ['', '   '])], []);
+  assert.deepEqual([...normalizeBoardSuggestedActions(undefined, ['run-unk-2'])], ['release']);
+
+  // SUGGESTED_ACTION_LABELS 既有文案保持零改动
+  assert.equal(SUGGESTED_ACTION_LABELS.resume, '继续恢复（resume）');
+  assert.equal(SUGGESTED_ACTION_LABELS.release, '释放占用（release）');
+  assert.equal(SUGGESTED_ACTION_LABELS.close, '结案（close）');
 });

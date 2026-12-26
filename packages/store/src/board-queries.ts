@@ -40,6 +40,10 @@ export {
   type BoardCursorPayload,
 } from './board-cursor.ts';
 import {
+  buildTriggerRunMapFromRows,
+  projectCompactCasesBatch,
+} from './board-exit-projection.ts';
+import {
   mapBoardWorkspaceRow,
   projectBoardRun,
   projectCompactCase,
@@ -432,9 +436,7 @@ export function listBoardRead(
     });
   });
 
-  const cases: BoardCompactCaseProjection[] = pageCaseRows.map((c) =>
-    projectCompactCase(db, c, getVis(String(c['id']))),
-  );
+  const cases: BoardCompactCaseProjection[] = projectCompactCasesBatch(db, pageCaseRows, getVis);
 
   // --- 4. 全局范围计数（独立于 status）与同筛选口径分页总数 ---
   const counts = computeBoardCounts({
@@ -561,11 +563,11 @@ export function queryBoardCaseDetailRead(
   }
 
   const vis = buildBlindVisibilityContext(db, caseId);
-  const compact = projectCompactCase(db, row, vis);
-
   const runRows = db
     .prepare(`SELECT * FROM runs WHERE case_id = ? ORDER BY segment ASC, created_at ASC, id ASC`)
     .all(caseId) as Array<Record<string, unknown>>;
+  const triggerRunMap = buildTriggerRunMapFromRows(runRows);
+  const compact = projectCompactCase(db, row, vis, { triggerRunMap });
   const postRows = db
     .prepare(`SELECT * FROM posts WHERE case_id = ? AND id > ? ORDER BY id ASC LIMIT ?`)
     .all(caseId, afterPostId, limit) as Array<Record<string, unknown>>;

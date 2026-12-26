@@ -29,6 +29,8 @@ export interface StartRpcOptions {
   readonly timeoutMs?: number | null;
   /** prompt RPC 在 stdout EOF 时保留给退出排空与终态仲裁，不被立即拒绝。 */
   readonly isPrompt?: boolean;
+  /** 匹配到该请求成功 JSON-RPC 响应时同步触发（早于 Promise 微任务及同块后续行解析）。 */
+  readonly onResponse?: (result: unknown) => void;
 }
 
 export interface StartedRpcHandle<T = unknown> {
@@ -65,6 +67,7 @@ interface PendingRpcEntry {
   readonly method: string;
   readonly isPrompt: boolean;
   readonly timer: ReturnType<typeof setTimeout> | null;
+  readonly onResponse?: (result: unknown) => void;
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
 }
@@ -219,6 +222,7 @@ export class AcpTransport {
       method,
       isPrompt,
       timer,
+      onResponse: options.onResponse,
       resolve: (val) => resolveResp(val as T),
       reject: (err) => rejectResp(err),
     };
@@ -416,6 +420,13 @@ export class AcpTransport {
           typeof errObj['message'] === 'string' ? errObj['message'] : 'ACP JSON-RPC 错误';
         entry.reject(new AcpRpcError(code, msg, errObj['data']));
       } else {
+        if (entry.onResponse) {
+          try {
+            entry.onResponse(obj['result']);
+          } catch {
+            // 同步响应钩子异常绝不中断后续 resolve 或同一 stdout chunk 的行处理循环
+          }
+        }
         entry.resolve(obj['result']);
       }
       return;

@@ -348,11 +348,13 @@ export function extractTurnOutcomeFromThread(
   }
 
   const rawStatus = nonEmptyString(target['status']);
+  const normalizedRawStatus = rawStatus?.toLowerCase() ?? null;
   const isActive =
     activeTurnId === targetTurnId ||
-    rawStatus === 'inProgress' ||
-    rawStatus === 'running' ||
-    rawStatus === 'pending';
+    normalizedRawStatus === 'inprogress' ||
+    normalizedRawStatus === 'running' ||
+    normalizedRawStatus === 'active' ||
+    normalizedRawStatus === 'pending';
 
   const items: CodexAgentItemRecord[] = [];
   if (Array.isArray(target['items'])) {
@@ -367,7 +369,8 @@ export function extractTurnOutcomeFromThread(
 
   return {
     found: true,
-    status: isActive ? 'inProgress' : (rawStatus ?? (finalText.length > 0 ? 'completed' : 'unknown')),
+    // 缺失远端状态不得凭非空正文自行推断 completed，统一保持 unknown 防误释放占位
+    status: isActive ? 'inProgress' : (rawStatus ?? 'unknown'),
     isActive,
     finalText,
     hasFinalReply: finalText.length > 0,

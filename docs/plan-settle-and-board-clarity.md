@@ -44,14 +44,14 @@
 ## 3. 分波实施清单（checkbox）
 
 ### Wave 1 · Track A：驱动结算竞态与锁释放（`@ovsr/drivers`）
-- [ ] **1.1** `packages/drivers/src/acp-transport.ts` + `packages/drivers/src/acp-lifecycle.ts` + `packages/drivers/src/acp-lifecycle-helpers.ts`：先拆权限辅助降容量（`acp-lifecycle.ts` 当前 771/800），再落地目标 prompt 成功响应同步锁存终帧、冻结正文/工具更新及权限前守卫。
-- [ ] **1.2** `packages/drivers/src/codex-gpt-outcome.ts`（拟新增）+ `packages/drivers/src/codex-gpt-connection.ts` + `packages/drivers/src/codex-gpt-session.ts`：先拆出完成收尾与终态分流释放两文件容量（当前 780/800 与 793/800），严格收紧仅规范化 `completed` 进报告写盘，确认远端完成后写失败落 `failed/artifact_write_failed` 并经外层双进程停稳核验。
-- [ ] **1.3** 驱动回归与 1v1 盲审：更新 `tests/unit/drivers/debt-audit-regressions.test.ts` 与 `tests/unit/drivers/wave3-acp-stop-and-arbitration.test.ts`（覆盖同批帧/分批帧/先拒后终帧、`unknown` 禁入报告路径、远端完成后写失败释放占位及进程未停稳降 `unknown`）。
+- [x] **1.1** `packages/drivers/src/acp-transport.ts` + `packages/drivers/src/acp-lifecycle.ts` + `packages/drivers/src/acp-lifecycle-helpers.ts`：先拆权限辅助降容量（`acp-lifecycle.ts` 当前 771/800），再落地目标 prompt 成功响应同步锁存终帧、冻结正文/工具更新及权限前守卫。
+- [x] **1.2** `packages/drivers/src/codex-gpt-outcome.ts` + `packages/drivers/src/codex-gpt-connection.ts` + `packages/drivers/src/codex-gpt-session.ts`：先拆出完成收尾与终态分流释放两文件容量（当前 780/800 与 793/800），严格收紧仅规范化 `completed` 进报告写盘，确认远端完成后写失败落 `failed/artifact_write_failed` 并经外层双进程停稳核验。
+- [x] **1.3** 驱动回归与 1v1 盲审：更新 `tests/unit/drivers/debt-audit-regressions.test.ts` 与 `tests/unit/drivers/wave3-acp-stop-and-arbitration.test.ts` 并新增 `tests/unit/drivers/codex-gpt-outcome.test.ts`（覆盖同批帧/分批帧/先拒后终帧、缺失远端状态/`unknown` 禁入报告路径、远端完成后写失败释放占位及进程未停稳降 `unknown`）。
 
 ### Wave 2 · Track B：协议归一化与看板投影脱敏/批量归因（`@ovsr/protocol` → `@ovsr/store`）
-- [ ] **2.1** `packages/protocol/src/ui.ts`：`BoardCaseExitProjection` 增可选 `triggerRunId`/`triggerRunStatus`/`triggerRunReason`；导出 `normalizeBoardSuggestedActions`。
-- [ ] **2.2** `packages/store/src/board-projection.ts`（必要时拆出 `packages/store/src/board-exit-projection.ts`（拟新增））+ `packages/store/src/board-queries.ts`：按页批量回填匹配同态的 `triggerRunStatus`/`triggerRunReason`（详情复用 `runRows`）；两处盲审隐藏 Run 投影强制 `reason: null`；异常 Run `preview` 兜底 `diagnosticMessage`；使用 `normalizeBoardSuggestedActions`。
-- [ ] **2.3** 投影回归与 1v1 盲审：新增 `tests/integration/board-exit-projection.test.ts`（拟新增），覆盖批量归因、多人异态不误归因、盲审隐藏 `reason: null` 与 `hiddenRunIds` 精确屏蔽、`retry -> resume` 归一化且不改 `overseer_wait` 契约。
+- [x] **2.1** `packages/protocol/src/ui.ts`：`BoardCaseExitProjection` 增可选 `triggerRunId`/`triggerRunStatus`/`triggerRunReason`；导出 `normalizeBoardSuggestedActions`。
+- [x] **2.2** `packages/store/src/board-projection.ts` + `packages/store/src/board-exit-projection.ts` + `packages/store/src/board-queries.ts`：按页批量回填匹配同态的 `triggerRunStatus`/`triggerRunReason`（详情复用 `runRows`）；两处盲审隐藏 Run 投影强制 `reason: null`；异常 Run `preview` 兜底 `diagnosticMessage`；使用 `normalizeBoardSuggestedActions`。
+- [x] **2.3** 投影回归与 1v1 盲审：新增 `tests/integration/board-exit-projection.test.ts`，覆盖批量归因、多人异态不误归因、盲审隐藏 `reason: null` 与 `hiddenRunIds` 精确屏蔽、`retry -> resume` 归一化且不改 `overseer_wait` 契约。
 
 ### Wave 3 · Track C：UI 原型看样前置 + 看板交互、停控门禁与中文原因落地（`@ovsr/ui`）
 - [ ] **3.1（前置样板）** 更新 `scripts/ui-preview-scenarios.ts` 补充异常阻断含触发子因、同泳道静默等待与运行中并列、盲审隐藏 Run 无原因泄漏及零活跃 `waiting` 无红停按钮样例。

@@ -14,19 +14,13 @@ import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
   CODEX_APP_SERVER_ARGS,
-  buildCodexCompletedOutcome,
-  buildCodexPreStartDeadlineOutcome,
   buildCodexThreadStartParams,
   dispatchCodexServerRequest,
-  extractMatchedCodexTurnReadback,
-  finalizeCodexSessionOutcome,
   initializeCodexTransport,
   listAllDesktopProjects,
   parseCodexTurnCompletedNotification,
   performCodexReadOnlyThreadRead,
   raceCodexProbeWithWake,
-  resolveCodexCaughtSessionOutcome,
-  resolveCodexNonCompletedOutcome,
   spawnCodexConnection,
   validateCodexThreadReadState,
   waitForCodexWakeOrTimeout,
@@ -36,6 +30,14 @@ import {
   type CodexSpawnSpec,
 } from './codex-gpt-connection.ts';
 import {
+  buildCodexPreStartDeadlineOutcome,
+  extractMatchedCodexTurnReadback,
+  finalizeCodexSessionOutcome,
+  normalizeCodexTerminalStatus,
+  resolveCodexCaughtSessionOutcome,
+  settleCodexTurnAfterLoop,
+} from './codex-gpt-outcome.ts';
+import {
   CODEX_DEFAULT_HARD_TIMEOUT_MS,
   CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS,
@@ -44,7 +46,6 @@ import {
   asRecord,
   buildCodexCurrentBinding,
   classifyCodexNotificationActivity,
-  collectCodexFinalReport,
   computeCodexHardDeadlineAt,
   extractCodexRequestScopeIds,
   extractExplicitEphemeralFlag,
@@ -283,7 +284,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     const matched = extractMatchedCodexTurnReadback({ rawRead, expectedThreadId: threadId, targetTurnId });
     if (!matched || !matched.isTerminal) return false;
     turnTerminalStatus = matched.status;
-    if (matched.finalText.length > 0) {
+    if (normalizeCodexTerminalStatus(matched.status) === 'completed' && matched.finalText.length > 0) {
       agentItems.length = 0;
       agentItems.push({ id: '__readback_final__', phase: 'final_answer', text: matched.finalText });
       turnFallbackOutputText = matched.finalText;
@@ -713,22 +714,24 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         await waitUntilWakeOrTimeout(Math.min(hardDeadlineAt - currentNow, silenceWindowMs - silenceElapsed));
       }
 
-      const nonCompleted = resolveCodexNonCompletedOutcome({
+      const confirmedTurnIdForFallback = turnId;
+      const settledTurn = await settleCodexTurnAfterLoop({
+        runId: context.runId,
+        runsDir: context.runsDir,
+        effectiveEphemeral,
+        threadId,
         turnTerminalStatus,
         turnTerminalError,
         interactionLoopBroken,
         consecutiveInteractionDenials,
         maxInteractionDenials,
+        agentItems,
+        turnFallbackOutputText,
         bindingPatch: currentBinding(true),
-      });
-      if (nonCompleted) {
-        return await finish(nonCompleted.outcome, nonCompleted.stopCause);
-      }
-
-      let finalReport = collectCodexFinalReport(agentItems, turnFallbackOutputText);
-      if (finalReport.length === 0 && !effectiveEphemeral && mainConn && !disconnected) {
-        const finalReadTimeoutMs = remainingCodexRpcTimeoutMs(hardDeadlineAt, now(), rpcTimeoutMs);
-        if (finalReadTimeoutMs > 0) {
+        readFallbackFinalText: async () => {
+          if (effectiveEphemeral || !mainConn || disconnected || !confirmedTurnIdForFallback) return null;
+          const finalReadTimeoutMs = remainingCodexRpcTimeoutMs(hardDeadlineAt, now(), rpcTimeoutMs);
+          if (finalReadTimeoutMs <= 0) return null;
           try {
             const readRes = await mainConn.transport.request(
               'thread/read',
@@ -738,32 +741,18 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
             const matched = extractMatchedCodexTurnReadback({
               rawRead: readRes,
               expectedThreadId: threadId,
-              targetTurnId: turnId,
+              targetTurnId: confirmedTurnIdForFallback,
             });
-            if (matched && matched.finalText.length > 0) finalReport = matched.finalText;
+            if (matched && normalizeCodexTerminalStatus(matched.status) === 'completed' && matched.finalText.length > 0) {
+              return matched.finalText;
+            }
           } catch {
             // 交由 empty_output 兜底
           }
-        }
-      }
-      if (finalReport.length === 0) {
-        return await finish(
-          { status: 'unknown', reason: 'empty_output', message: 'Codex 轮次完成但未产出有效终稿。', bindingPatch: currentBinding(true) },
-          'empty_output',
-        );
-      }
-
-      return await finish(
-        buildCodexCompletedOutcome({
-          runId: context.runId,
-          runsDir: context.runsDir,
-          reportText: finalReport,
-          effectiveEphemeral,
-          threadId,
-          bindingPatch: currentBinding(true),
-        }),
-        'completed',
-      );
+          return null;
+        },
+      });
+      return await finish(settledTurn.outcome, settledTurn.stopCause);
     } catch (err) {
       if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
       const caught = resolveCodexCaughtSessionOutcome({
@@ -780,7 +769,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     runId: context.runId,
     capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
     get endTurnReceived(): boolean {
-      return turnTerminalStatus === 'completed';
+      return normalizeCodexTerminalStatus(turnTerminalStatus) === 'completed';
     },
     async stop(): Promise<StopEvidence | null> {
       return null;

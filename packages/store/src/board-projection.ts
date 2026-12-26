@@ -4,11 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   isTerminalRunStatus,
-  type BoardCaseExitProjection,
-  type BoardCompactCaseProjection,
   type BoardRunProjection,
   type BoardWorkspaceProjection,
-  type CaseState,
   type CaseTemplate,
   type RunAccess,
   type RunStatus,
@@ -23,12 +20,10 @@ import {
 } from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { stripEphemeralBindingForExternal } from './legacy-payloads.ts';
-import { resolveCaseExitEnvelope } from './queries.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
-  buildBlindVisibilityContext,
   type BlindVisibilityContext,
   type VisibilityViewer,
 } from './visibility.ts';
@@ -40,6 +35,11 @@ export {
   queryBoardArtifactSliceRead,
   resolveAuthorizedArtifactPath,
 } from './board-artifact.ts';
+export {
+  projectCompactCase,
+  type ProjectCompactCaseOptions,
+  type TriggerRunLookupRow,
+} from './board-exit-projection.ts';
 
 export type WorktreeRetentionVerifier = (input: {
   readonly runId: string;
@@ -252,6 +252,14 @@ const VALID_CASE_TEMPLATE_SET: ReadonlySet<string> = new Set([
   'salon',
 ]);
 
+/** 非盲审异常终态 Run 集合：preview 为空时允许兜底展示脱敏诊断摘要。 */
+const ABNORMAL_TERMINAL_RUN_STATUS_SET: ReadonlySet<string> = new Set([
+  'blocked',
+  'failed',
+  'unknown',
+  'cancelled',
+]);
+
 /**
  * 完整看板 Run 投影，严格遵守双重遮罩硬顺序：
  * 1. 先盲审白名单投影（屏蔽时绝不读盘、清空正文/绑定/锁键/产物/现场，保留 canStop）；
@@ -314,7 +322,8 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       memoryKey: null,
       turnId: null,
       status,
-      reason: (row['reason'] as string | null) ?? null,
+      // 盲审隐藏 Run 的 reason 非封闭枚举，强制置 null 防止泄漏停止备注或协议终止文本
+      reason: null,
       sendState: String(row['send_state']) as SendState,
       activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
       result: null,
@@ -424,12 +433,29 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       : typeof result?.['preview'] === 'string'
         ? result['preview']
         : null;
+  const nonEmptyPreview =
+    typeof result?.['preview'] === 'string' && result['preview'].trim().length > 0
+      ? result['preview']
+      : typeof result?.['summary'] === 'string' && result['summary'].trim().length > 0
+        ? result['summary']
+        : typeof reportPreview === 'string' && reportPreview.trim().length > 0
+          ? reportPreview
+          : null;
+  const diagnosticFallback =
+    nonEmptyPreview === null &&
+    ABNORMAL_TERMINAL_RUN_STATUS_SET.has(status) &&
+    typeof result?.['diagnosticMessage'] === 'string' &&
+    result['diagnosticMessage'].trim().length > 0
+      ? result['diagnosticMessage'].trim()
+      : null;
   const preview =
-    typeof result?.['preview'] === 'string'
+    nonEmptyPreview ??
+    diagnosticFallback ??
+    (typeof result?.['preview'] === 'string'
       ? result['preview']
       : typeof result?.['summary'] === 'string'
         ? result['summary']
-        : reportPreview;
+        : reportPreview);
 
   const previewBytes = reportPreview ? Buffer.byteLength(reportPreview, 'utf8') : 0;
   let reportBytes = previewBytes;
@@ -563,7 +589,8 @@ export function projectEmbeddedCaseRun(
       access: String(row['access']),
       instanceId: String(row['instance_id']),
       status,
-      reason: (row['reason'] as string | null) ?? null,
+      // 盲审隐藏 Run 的 reason 非封闭枚举，强制置 null 防止泄漏停止备注或协议终止文本
+      reason: null,
       sendState: String(row['send_state']),
       activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
       binding: {},
@@ -620,92 +647,4 @@ export function projectEmbeddedCaseRun(
   };
 
   return sanitizeEphemeralBoardRun(rawEmbedded, isEphemeral);
-}
-
-/** 看板 Case 列表紧凑投影（projectCompactCase），支持页级复用 BlindVisibilityContext。 */
-export function projectCompactCase(
-  db: SqliteDatabaseLike,
-  row: Record<string, unknown>,
-  vis?: BlindVisibilityContext,
-): BoardCompactCaseProjection {
-  const caseId = String(row['id']);
-  const state = row['state'] as CaseState;
-  const reason = (row['reason'] as string | null) ?? null;
-  const segment = Number(row['segment']);
-  const revision = Number(row['revision']);
-  const template = row['template'] as CaseTemplate;
-  const config = parseJsonObject(row['config_json'] as string);
-
-  const activeCountRow = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM runs
-       WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')`,
-    )
-    .get(caseId) as { cnt?: number } | undefined;
-  const activeRunCount = Number(activeCountRow?.cnt ?? 0);
-
-  const unresolvedRows = db
-    .prepare(
-      `SELECT id FROM runs
-       WHERE case_id = ? AND status = 'unknown' AND released_at IS NULL
-       ORDER BY created_at ASC, id ASC`,
-    )
-    .all(caseId) as Array<{ id: string }>;
-  const unresolvedRunIds = unresolvedRows.map((r) => r.id);
-
-  const effectiveVis = vis ?? buildBlindVisibilityContext(db, caseId);
-  const rawExit = resolveCaseExitEnvelope(
-    db,
-    caseId,
-    template,
-    config,
-    segment,
-    revision,
-    Number(row['current_v']),
-    Number(row['current_q']),
-    activeRunCount,
-    state,
-    reason,
-    unresolvedRunIds,
-    effectiveVis.blockingBlind,
-  );
-
-  let boardExit: BoardCaseExitProjection | null = null;
-  if (rawExit && state !== 'running') {
-    boardExit = {
-      class: rawExit.class ?? rawExit.exitClass,
-      reason: rawExit.reason,
-      ...(rawExit.anchor !== undefined
-        ? { anchor: rawExit.anchor as unknown as Readonly<Record<string, unknown>> }
-        : {}),
-      segment: rawExit.segment ?? segment,
-      revision: rawExit.revision ?? revision,
-      activeRunCount: rawExit.activeRunCount ?? activeRunCount,
-      unresolvedRunIds: rawExit.unresolvedRunIds ?? unresolvedRunIds,
-      suggestedActions: rawExit.suggestedActions,
-    };
-  }
-
-  return {
-    caseId,
-    template,
-    projectId: String(row['project_id']),
-    projectRoot: String(row['project_root']),
-    title: String(row['title']),
-    state,
-    reason,
-    revision,
-    segment,
-    waitId: `${caseId}.s${segment}`,
-    remainingRuns: Number(row['remaining_runs']),
-    blindReviewPending: effectiveVis.blindReviewPending,
-    blockingBlind: effectiveVis.blockingBlind,
-    unresolvedRunIds,
-    exit: boardExit,
-    activeRunCount,
-    conversationId: (row['conversation_id'] as string | null) ?? null,
-    createdAt: String(row['created_at']),
-    updatedAt: String(row['updated_at']),
-    closedAt: (row['closed_at'] as string | null) ?? null,
-  };
 }

@@ -1,8 +1,6 @@
-// packages/drivers/src/codex-gpt-connection.ts — Codex App-Server stdio 连接封装、握手初始化、项目分页与报告落盘
+// packages/drivers/src/codex-gpt-connection.ts — Codex App-Server stdio 连接封装、握手初始化、项目分页与请求分派
 
 import type { ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
 import {
   OVERSEER_VERSION,
   type DeliveredContextMetadata,
@@ -14,10 +12,6 @@ import {
 import {
   buildWorkerEnv,
   createProcessTreeController,
-  foldPathKey,
-  isStopEvidenceSettled,
-  isWithinRootWin,
-  realpathSafe,
   type ProcessLike,
 } from '@ovsr/platform';
 import {
@@ -27,18 +21,28 @@ import {
 } from './acp-transport.ts';
 import { spawnAgyProcess } from './agy-acp.ts';
 import {
-  CODEX_PREVIEW_MAX_CHARS,
   asRecord,
-  buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
   extractThreadIdFromPayload,
-  extractTurnOutcomeFromThread,
   isCodexThreadBusy,
   nonEmptyString,
   parseAgentItemRecord,
   type CodexAgentItemRecord,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
+
+export {
+  buildCodexCompletedOutcome,
+  buildCodexPreStartDeadlineOutcome,
+  extractMatchedCodexTurnReadback,
+  finalizeCodexSessionOutcome,
+  isConfirmedCodexTerminalStatus,
+  isSafeSingleRunSegment,
+  normalizeCodexTerminalStatus,
+  resolveCodexCaughtSessionOutcome,
+  resolveCodexNonCompletedOutcome,
+  settleCodexTurnAfterLoop,
+} from './codex-gpt-outcome.ts';
 
 export interface CodexSessionTimings {
   readonly rpcTimeoutMs?: number;
@@ -362,86 +366,6 @@ export async function listAllDesktopProjects(
   return projects;
 }
 
-function isSafeSingleRunSegment(runId: string): boolean {
-  return (
-    typeof runId === 'string' &&
-    runId.length > 0 &&
-    runId !== '.' &&
-    runId !== '..' &&
-    !/[\\/\x00-\x1f\x7f]/.test(runId)
-  );
-}
-
-export function buildCodexCompletedOutcome(params: {
-  readonly runId: string;
-  readonly runsDir?: string;
-  readonly reportText: string;
-  readonly effectiveEphemeral: boolean;
-  readonly threadId: string | null;
-  readonly bindingPatch: Record<string, unknown>;
-}): DriverRunOutcomePort {
-  const trimmed = params.reportText.trim();
-  const preview = trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS);
-  const bytes = Buffer.byteLength(trimmed, 'utf8');
-  const evidence: Record<string, unknown>[] = [];
-  if (!params.effectiveEphemeral && params.threadId) {
-    evidence.push({ kind: 'codex_thread', uri: `codex://threads/${params.threadId}` });
-  }
-
-  let reportPath: string | undefined;
-  if (nonEmptyString(params.runsDir)) {
-    try {
-      if (!isSafeSingleRunSegment(params.runId)) {
-        throw new Error(`非法 runId，拒绝写入越界报告产物：${JSON.stringify(params.runId)}`);
-      }
-      const realRunsRoot = realpathSafe(params.runsDir!);
-      const expectedRunDir = path.join(realRunsRoot, params.runId);
-      if (
-        !isWithinRootWin(expectedRunDir, realRunsRoot) ||
-        foldPathKey(expectedRunDir) === foldPathKey(realRunsRoot)
-      ) {
-        throw new Error('报告目录超出 runsDir 边界，已拒绝写入。');
-      }
-      if (fs.existsSync(expectedRunDir) && fs.lstatSync(expectedRunDir).isSymbolicLink()) {
-        throw new Error('报告 runDir 不得为符号链接或 Junction。');
-      }
-      fs.mkdirSync(expectedRunDir, { recursive: true });
-      const realRunDir = realpathSafe(expectedRunDir);
-      if (foldPathKey(realRunDir) !== foldPathKey(expectedRunDir)) {
-        throw new Error('报告目录真实路径偏离预期 runsDir 边界，已拒绝写入。');
-      }
-      reportPath = path.join(realRunDir, 'report.md');
-      if (fs.existsSync(reportPath) && fs.lstatSync(reportPath).isSymbolicLink()) {
-        throw new Error('report.md 不得为符号链接。');
-      }
-      fs.writeFileSync(reportPath, trimmed, 'utf8');
-    } catch (err) {
-      return {
-        status: 'unknown',
-        reason: 'report_write_failed',
-        message: `写入 Codex 报告失败：${err instanceof Error ? err.message : String(err)}`,
-        bindingPatch: params.bindingPatch,
-        result: { bytes, preview, evidence },
-      };
-    }
-  }
-
-  return {
-    status: 'completed',
-    reason: 'completed',
-    reportText: trimmed,
-    summary: preview || undefined,
-    endTurnReceived: true,
-    bindingPatch: params.bindingPatch,
-    result: {
-      bytes,
-      preview,
-      ...(reportPath ? { reportPath } : {}),
-      evidence,
-    },
-  };
-}
-
 /** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
 export function validateCodexThreadReadState(params: {
   readonly rawRead: unknown;
@@ -514,7 +438,8 @@ export function parseCodexTurnCompletedNotification(params: Readonly<Record<stri
     });
   }
   const outputText = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
-  const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'completed';
+  // turn/completed 通知缺失远端状态不得默认推断 completed，保留 unknown 由终态边界保守占位
+  const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'unknown';
   const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);
   const errorMessage = errRec && typeof errRec['message'] === 'string' ? errRec['message'] : null;
   return { items, outputText, status, errorMessage };
@@ -591,82 +516,6 @@ export function buildCodexThreadStartParams(params: {
   };
 }
 
-/** 汇总 Codex 会话退出证据与告警；任一连接未确认停稳时强制降级为 unknown 保留占位。 */
-export function finalizeCodexSessionOutcome(params: {
-  readonly baseOutcome: DriverRunOutcomePort;
-  readonly mainEvidence: StopEvidence;
-  readonly readbackStopEvidence: StopEvidence | null;
-  readonly warnings: readonly string[];
-}): DriverRunOutcomePort {
-  const { baseOutcome, mainEvidence, readbackStopEvidence, warnings } = params;
-  const mainSettled = isStopEvidenceSettled(mainEvidence);
-  const readbackSettled = readbackStopEvidence ? isStopEvidenceSettled(readbackStopEvidence) : true;
-  const mergedResult: Record<string, unknown> = {
-    ...(baseOutcome.result ?? {}),
-    ...(warnings.length > 0 ? { warnings: [...new Set(warnings)] } : {}),
-  };
-
-  if (!mainSettled || !readbackSettled) {
-    return {
-      ...baseOutcome,
-      status: 'unknown',
-      reason: 'process_exit_unverified',
-      preStartBlocked: undefined,
-      stopEvidence: !mainSettled ? mainEvidence : readbackStopEvidence!,
-      result: {
-        ...mergedResult,
-        originalStatus: mergedResult['originalStatus'] ?? baseOutcome.status,
-        originalReason: mergedResult['originalReason'] ?? baseOutcome.reason,
-      },
-    };
-  }
-  return { ...baseOutcome, stopEvidence: mainEvidence, result: mergedResult };
-}
-
-/** 构造发送前即超过执行截止时间的标准阻断结果（preStartBlocked: true）。 */
-export function buildCodexPreStartDeadlineOutcome(
-  bindingPatch: Readonly<Record<string, unknown>>,
-): DriverRunOutcomePort {
-  return {
-    status: 'blocked',
-    reason: 'deadline_exceeded',
-    message: 'Codex 运行在发送前已超过执行截止时间。',
-    preStartBlocked: true,
-    bindingPatch,
-  };
-}
-
-/** 归拢 Codex 会话顶层 catch 异常的终态结果与停止原因（发送前取消 / 未知断连 / 启动失败）。 */
-export function resolveCodexCaughtSessionOutcome(params: {
-  readonly err: unknown;
-  readonly sentTurnStart: boolean;
-  readonly bindingPatch: Readonly<Record<string, unknown>>;
-}): { readonly outcome: DriverRunOutcomePort; readonly stopCause: string } {
-  const { err, sentTurnStart, bindingPatch } = params;
-  const message = err instanceof Error ? err.message : String(err);
-  if (!sentTurnStart && err instanceof Error && err.name === 'CancelledBeforeSendAbort') {
-    return {
-      outcome: {
-        status: 'cancelled',
-        reason: 'cancelled_before_send',
-        message,
-        bindingPatch,
-      },
-      stopCause: 'cancelled',
-    };
-  }
-  return {
-    outcome: {
-      status: sentTurnStart ? 'unknown' : 'failed',
-      reason: sentTurnStart ? 'connection_lost' : 'codex_session_error',
-      message,
-      preStartBlocked: !sentTurnStart ? true : undefined,
-      bindingPatch,
-    },
-    stopCause: 'error',
-  };
-}
-
 /** 统一响应 Codex App-Server 服务端请求（跨线程校验、无头交互拒收计数与未知方法报错）。 */
 export async function dispatchCodexServerRequest(params: {
   readonly transport: AcpTransport;
@@ -701,79 +550,4 @@ export async function dispatchCodexServerRequest(params: {
     return;
   }
   await transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
-}
-
-/** 归拢 Codex 轮次非正常结束（超硬截止 / 交互熔断 / 外部中断 / 失败）的终态结果与停止原因。 */
-export function resolveCodexNonCompletedOutcome(params: {
-  readonly turnTerminalStatus: string | null;
-  readonly turnTerminalError: string | null;
-  readonly interactionLoopBroken: boolean;
-  readonly consecutiveInteractionDenials: number;
-  readonly maxInteractionDenials: number;
-  readonly bindingPatch: Readonly<Record<string, unknown>>;
-}): { readonly outcome: DriverRunOutcomePort; readonly stopCause: string } | null {
-  const { turnTerminalStatus, turnTerminalError, interactionLoopBroken, bindingPatch } = params;
-  if (turnTerminalStatus === null) {
-    if (interactionLoopBroken) {
-      return {
-        outcome: buildCodexInteractionLimitOutcome({
-          consecutiveDenials: params.consecutiveInteractionDenials,
-          maxDenials: params.maxInteractionDenials,
-          bindingPatch,
-        }),
-        stopCause: 'interaction_unavailable',
-      };
-    }
-    return {
-      outcome: {
-        status: 'unknown',
-        reason: 'turn_timeout',
-        message: '达到 Codex 硬时间上限且未观测到终态。',
-        bindingPatch,
-      },
-      stopCause: 'turn_timeout',
-    };
-  }
-  if (turnTerminalStatus === 'interrupted' || turnTerminalStatus === 'cancelled') {
-    return {
-      outcome: {
-        status: 'cancelled',
-        reason: 'interrupted_in_desktop',
-        message: 'Codex 轮次在外部桌面端被中断。',
-        bindingPatch,
-      },
-      stopCause: 'interrupted',
-    };
-  }
-  if (turnTerminalStatus === 'failed' || turnTerminalStatus === 'error') {
-    return {
-      outcome: {
-        status: 'failed',
-        reason: 'turn_failed',
-        message: turnTerminalError ?? 'Codex 轮次执行失败。',
-        bindingPatch,
-      },
-      stopCause: 'turn_failed',
-    };
-  }
-  return null;
-}
-
-/** 校验只读回读结果的 threadId 一致性并提取目标 turn 的终态文本与完成状态。 */
-export function extractMatchedCodexTurnReadback(params: {
-  readonly rawRead: unknown;
-  readonly expectedThreadId: string | null;
-  readonly targetTurnId: string;
-}): { readonly status: string | null; readonly finalText: string; readonly isTerminal: boolean } | null {
-  const readTid = extractThreadIdFromPayload(params.rawRead);
-  if (readTid && params.expectedThreadId && readTid !== params.expectedThreadId) {
-    return null;
-  }
-  const extracted = extractTurnOutcomeFromThread(params.rawRead, params.targetTurnId);
-  if (!extracted.found) return null;
-  return {
-    status: extracted.status,
-    finalText: extracted.finalText,
-    isTerminal: !extracted.isActive,
-  };
 }

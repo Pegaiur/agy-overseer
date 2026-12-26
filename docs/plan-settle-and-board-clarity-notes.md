@@ -2,7 +2,9 @@
 
 ## 待跟进
 
-<!-- 施工期非阻塞审查意见唯一清算口 -->
+- Track B 盲审提示：`board-exit-projection.ts` 保留 `anchor.sourceRunId` 供既有协议锚点兼容（新增 `triggerRunId` 已被盲审隐藏集合屏蔽），属预期内非阻塞项。
+- Track B 盲审另提 `projectEmbeddedCaseRun` 隐藏分支无 `preview: null`：经源码核实可见/隐藏态内嵌 Run 结构均无 `preview`/`result` 字段、零泄漏，已补 `'preview' in embedded === false` 断言。
+- Track A 盲审 P1（`codex-gpt-turn-readback.ts` 与 `codex-gpt-connection.ts` 缺远端 `status` 时凭正文推断 `completed`）已在集成时就地收口并新增 `tests/unit/drivers/codex-gpt-outcome.test.ts` 回归锁定。
 
 ## 偏离与调整
 

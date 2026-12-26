@@ -750,3 +750,38 @@ test('C7-1 集成回归：无 expectedLastTurnId 续聊 thread/resume 返回忙�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('K-02 集成回归：远端 unknown 禁滑入写盘；确认完成后本地写 report.md 失败且进程停稳落 failed/artifact_write_failed', async () => {
+  const dir = withTempDir('ovsr-w4a-codex-k02-');
+  const runsDir = path.join(dir, 'runs');
+  try {
+    // 1. 远端 turn/completed 返回 status='unknown'（即使流式已产生 final_answer）-> 保持 unknown 且不写盘
+    const dUnknown = createCodexGptDriver({
+      ...makeFakeCodexSpawnSpec(
+        {
+          agentItems: [{ id: 'a1', type: 'agentMessage', phase: 'final_answer', text: '绝不可写盘的正文' }],
+          turnCompleteStatus: 'unknown',
+        },
+        dir,
+      ),
+    });
+    const outUnknown = await (await dUnknown.start(baseContext({ runId: 'run-k02-unknown', cwd: dir, runsDir }))).wait();
+    assert.equal(outUnknown.status, 'unknown');
+    assert.equal(outUnknown.reason, 'turn_status_unknown');
+    assert.equal(fs.existsSync(path.join(runsDir, 'run-k02-unknown', 'report.md')), false);
+
+    // 2. 远端确认 completed + 本地写 report.md 失败（目标路径预占目录触发 EISDIR）+ 双进程停稳 -> failed/artifact_write_failed
+    fs.mkdirSync(path.join(runsDir, 'run-k02-writefail', 'report.md'), { recursive: true });
+    const dWriteFail = createCodexGptDriver({ ...makeFakeCodexSpawnSpec({}, dir) });
+    const outWriteFail = await (
+      await dWriteFail.start(baseContext({ runId: 'run-k02-writefail', cwd: dir, runsDir }))
+    ).wait();
+    assert.equal(outWriteFail.status, 'failed');
+    assert.equal(outWriteFail.reason, 'artifact_write_failed');
+    assert.equal(outWriteFail.result?.['originalStatus'], 'completed');
+    assert.equal(outWriteFail.result?.['originalReason'], 'completed');
+    assert.equal('artifactWriteFailed' in (outWriteFail.result ?? {}), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

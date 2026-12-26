@@ -34,13 +34,13 @@ import {
   arbitrateAcpOutcome,
   buildAcpSessionBinding,
   createUnstartedStopEvidence,
+  dispatchAcpServerRequest,
   mergeAcpResultWarnings,
   upsertToolEvent,
   type AcpToolEvent,
   type PromptWriteState,
 } from './acp-lifecycle-helpers.ts';
 import {
-  evaluateAcpPermissionRequest,
   upsertToolCallMeta,
   type AcpPermissionDenialTracker,
   type AcpToolCallMeta,
@@ -50,7 +50,6 @@ import {
   createStdoutEofConvergenceGuard,
   raceWithBoundedTimeout,
   runPhase1GracefulStop,
-  sendBoundedPermissionCancelReply,
   type StdoutEofConvergenceGuard,
 } from './acp-stop-budget.ts';
 
@@ -267,68 +266,37 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
 
   const handleServerRequest = async (req: JsonRpcRequestMessage): Promise<void> => {
     if (!transport) return;
-    const params = asRecord(req.params) ?? {};
-    const reqSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : null;
-    const expectedSid = getExpectedSessionId();
-
-    if (reqSessionId && expectedSid && reqSessionId !== expectedSid) {
-      await transport.sendError(req.id, -32602, 'Invalid params: sessionId mismatch').catch(() => {});
-      return;
-    }
-
-    if (req.method === 'session/request_permission') {
-      // 在首次 await 前同步完成权限分流与拒绝计数原子占用，杜绝并发穿透熔断上限
-      const decision = evaluateAcpPermissionRequest({
-        params,
-        sessionId: sessionState.sessionId,
-        promptWriteState,
-        firstStopCause,
-        peerToolApproval: options.peerToolApproval,
-        injectedMcpServers: effectiveMcpServers,
-        toolCallMetaById,
-        tracker: permissionTracker,
-        maxDenials: options.maxPermissionDenials,
-      });
-
-      if (decision.action === 'allow_once') {
-        await transport
-          .sendResponse(req.id, { outcome: { outcome: 'selected', optionId: decision.optionId } })
-          .catch(() => {});
-        return;
-      }
-
-      if (decision.action === 'reject_once') {
-        options.hooks?.onActivity?.(decision.activityLabel, undefined, 'permission_denied', {
+    await dispatchAcpServerRequest({
+      transport,
+      req,
+      expectedSessionId: getExpectedSessionId(),
+      sessionId: sessionState.sessionId,
+      endTurnLatched,
+      promptWriteState,
+      firstStopCause,
+      peerToolApproval: options.peerToolApproval,
+      injectedMcpServers: effectiveMcpServers,
+      toolCallMetaById,
+      tracker: permissionTracker,
+      maxDenials: options.maxPermissionDenials,
+      remainingStopBudget,
+      onRejectOnceActivity: (activityLabel) => {
+        options.hooks?.onActivity?.(activityLabel, undefined, 'permission_denied', {
           toolEvents: toolEvents.map((ev) => ({ ...ev })),
         });
-        await transport
-          .sendResponse(req.id, { outcome: { outcome: 'selected', optionId: decision.optionId } })
-          .catch(() => {});
-        return;
-      }
-
-      const wasStoppedBefore = firstStopCause !== null;
-      if (!wasStoppedBefore && !blockedReason) {
-        blockedReason = 'interaction_unavailable';
-        blockedMessage = decision.message;
-      }
-      if (!wasStoppedBefore) {
-        // 同步锁存首因并立即建立唯一单调总停止截止，后续回复切片与停稳共享同一截止
+      },
+      onBlockedCancel: (message) => {
+        if (!blockedReason) {
+          blockedReason = 'interaction_unavailable';
+          blockedMessage = message;
+        }
         latchStopCause('interaction_unavailable');
         ensureStopDeadline();
-      }
-      await sendBoundedPermissionCancelReply({
-        transport,
-        requestId: req.id,
-        remainingBudgetMs: remainingStopBudget(),
-      });
-      if (!wasStoppedBefore) {
-        void requestStop('interaction_unavailable');
-      }
-      return;
-    }
-
-    await transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
+      },
+      onRequestStop: (cause) => {
+        void requestStop(cause);
+      },
+    });
   };
 
   const requestStop = (cause: string): Promise<StopEvidence | null> => {
@@ -600,13 +568,35 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
           promptAcceptingUpdates = true;
           promptWriteState = 'pending';
 
+          const latchPromptSuccessSync = (promptRes: unknown): void => {
+            if (promptRpcResponded) return;
+            promptRpcResponded = true;
+            promptTerminalReceived = true;
+            promptAcceptingUpdates = false;
+            eofGuard?.cancel();
+            const rec = asRecord(promptRes) ?? {};
+            const rawStopReason =
+              typeof rec['stopReason'] === 'string' && rec['stopReason'].trim().length > 0
+                ? rec['stopReason'].trim()
+                : null;
+            promptStopReason = rawStopReason;
+            if (rawStopReason === 'end_turn' && !promptError) {
+              endTurnLatched = true;
+              processTree?.markEndTurnReceived();
+            }
+          };
+
           const promptHandle = transport.startRpc<unknown>(
             'session/prompt',
             {
               sessionId: sessionState.sessionId,
               prompt: [...promptBlocks],
             },
-            { timeoutMs: null, isPrompt: true },
+            {
+              timeoutMs: null,
+              isPrompt: true,
+              onResponse: latchPromptSuccessSync,
+            },
           );
           eofGuard.onPromptInFlight();
 
@@ -631,20 +621,8 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
 
           const promptObserved = promptHandle.promise.then(
             (promptRes) => {
-              promptRpcResponded = true;
-              promptTerminalReceived = true;
-              eofGuard?.cancel();
-              const rec = asRecord(promptRes) ?? {};
-              const rawStopReason =
-                typeof rec['stopReason'] === 'string' && rec['stopReason'].trim().length > 0
-                  ? rec['stopReason'].trim()
-                  : null;
-              promptStopReason = rawStopReason;
-              options.onPromptResult?.(rec);
-              if (rawStopReason === 'end_turn' && !promptError) {
-                endTurnLatched = true;
-                processTree?.markEndTurnReceived();
-              }
+              latchPromptSuccessSync(promptRes);
+              options.onPromptResult?.(asRecord(promptRes) ?? {});
             },
             (err: unknown) => {
               if (!promptTerminalReceived) {
