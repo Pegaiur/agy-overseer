@@ -1,0 +1,23 @@
+# plan-error-communication-notes
+
+## 待跟进
+- 暂无未清算施工期非阻塞审查意见（方案双盲审全部 P0/P1 与高 ROI P2 已在开工前吸收进 `docs/plan-error-communication.md`）。
+
+## 偏离与调整
+- **方案双盲审吸收（开工前定稿）**：
+  - `rev-gpt`（`codex-gpt` / `gpt-6.3-astra` `xhigh`）与 `rev-agy`（`heavy-worker` / `gemini-4-neon` `high`）独立双盲审均认可五波方向与顺序，并指出多处关键契约闭环问题，已全部吸收：
+    1. `stdio-transport.ts` 区分输入 EOF（停止读新帧、清 `roots/list` 等待者、允许已受理请求完成回包）与输出关闭/错误；单帧 4 MiB 护栏补齐同步恢复策略。
+    2. W1 提前收口 `http-server.ts`（504/409）与 `validation-primitives.ts#defaultNextActionForError`（含 `WRITE_UNCERTAIN` 有无 `requestId` 分流），并补入 `run-runtime-state.ts` 与 `p0-settle-and-v43-migration.test.ts`（`unresolved_unknown_runs` → `unresolved_runs`）。
+    3. W2 明确 `writes-settle.ts` 先插 `delivery`/`question` 拿真实 Post ID 再装配 `ProtocolExitFact`、`computeProtocolSuggestedActions` 接收 `caseState`（闭案无未释放 `unknown` 恒返 `[]`，有未释放 `unknown` 保留 `unresolvedRunIds` 且仅返 `['release']`）、`legacy-compat.ts` 原地替换旧函数严守 `<= 80` 行、`writes-advance.ts` 与 `case-advance-single.ts` 纳入范围。
+    4. W3 明确区分 `IpcClient` 单次读超时（保留 `SIDECAR_UNAVAILABLE` + `retryable: true`）与业务总截止（`DEADLINE_EXCEEDED` + `retryable: false`），覆盖全部 6 处 `PEER_TIMEOUT`、Store 两处 `PARENT_STOPPED`、`open_scene` 无 `requestId` 写操作、混合版本旧 Sidecar 兼容，以及公开投影统一 `reason: 'write_uncertain'`；Wait 瞬时错识别前置到公开映射之前，终核严禁复用旧缓存。
+    5. W4 诊断环独立落 `packages/sidecar/src/diagnostics-ring.ts` 且只存 `{ source, reason, count, lastAt }` 稳定结构（零原始报文/异常文本）；Codex 回读先存 `stopEvidence` 再判成败。
+    6. W5 `ParsedToolResponse<T>.error` 放宽为 `Partial<McpErrorResultBranch>` 兼容精简测试 mock；`loadArtifactSlice` 以缓存槽加载对象身份作凭据；`stale_cursor` 同步清尾页标志并推分页代次；保留 `formatDeliveryAttemptReason` 括号后缀与 29 项公开导出。
+
+## 债务记录
+- 暂未新增长期残债；既有 `kernel-store.md` 退出事实双契约残债将于 W2 清偿并同步移除。
+
+## 意外发现
+- 方案盲审前核查显示全仓 6 个核心触及文件接近单文件上限（`writes-resume-context.ts` 795、`codex-gpt-session.ts` 793、`peer-inline.ts` 793、`ipc.ts` 788、`entry.ts` 776、`legacy-compat.ts` 78/80），已在 Plan 中逐一预设净减/拆出落位策略。
+
+## 阻塞根因
+- 暂无阻塞。
