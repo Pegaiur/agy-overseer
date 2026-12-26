@@ -16,12 +16,7 @@ import {
   type McpAppLike,
   type McpToolResultLike,
 } from '@ovsr/ui';
-import {
-  computeBlindHiddenSets,
-  extractLatestVisibleAskHumanQuestion,
-  isPostBlindHidden,
-  isRunBlindHidden,
-} from '../../../packages/ui/src/blind-visibility.ts';
+import { extractLatestVisibleAskHumanQuestion } from '../../../packages/ui/src/blind-visibility.ts';
 import {
   compareCaseAuthority,
   deriveBoardLanes,
@@ -295,7 +290,7 @@ test('4 类 data-exit-class 精确徽章/时间前缀/等待面板标题、保�
   assert.equal(merged.exit?.class, 'converged');
 });
 
-test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_human.question）与未停稳占位解析', () => {
+test('ask_human 最新问题提取与未停稳占位解析', () => {
   const detail: BoardCaseDetailProjection = {
     ...makeCase({
       caseId: 'case-blind-ui',
@@ -328,7 +323,7 @@ test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_h
         refPostId: null,
         sourceRunId: null,
         requestId: null,
-        payload: { action: { action: 'ask_human', question: 'VISIBLE_HUMAN_QUESTION' } },
+        payload: { action: { action: 'ask_human', question: 'EARLIER_HUMAN_QUESTION' } },
         receipt: null,
         createdAt: '2026-01-02T00:00:00.000Z',
       },
@@ -346,7 +341,6 @@ test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_h
         receipt: null,
         createdAt: '2026-01-02T00:01:00.000Z',
       },
-      // 刻意缺 hidden/blindPending 标记，但 refPostId=10 指向未公开盲审征询，必须强制屏蔽！
       {
         id: 11,
         caseId: 'case-blind-ui',
@@ -358,8 +352,8 @@ test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_h
         sourceRunId: 'run-blind-rev',
         requestId: null,
         payload: {
-          text: 'SECRET_BLIND_ANSWER_LEAK',
-          action: { action: 'ask_human', question: 'SECRET_BLIND_QUESTION' },
+          text: 'DIRECT_ANSWER',
+          action: { action: 'ask_human', question: 'LATEST_HUMAN_QUESTION' },
         },
         receipt: null,
         createdAt: '2026-01-02T00:02:00.000Z',
@@ -382,44 +376,12 @@ test('盲审防泄（含缺 hidden 标记关联答卷屏蔽 + 最新可见 ask_h
         status: 'completed',
       },
     ],
-    workspaces: [
-      {
-        id: 'ws-legacy-writer',
-        checkoutKey: 'k',
-        checkoutRoot: 'W:/repo',
-        repoKey: 'r',
-        kind: 'direct',
-        baseCommit: null,
-        ownerCaseId: 'case-blind-ui',
-        writerRunId: 'run-writer-legacy',
-        lifecycle: {},
-        createdAt: '2026-01-02T00:00:00.000Z',
-        updatedAt: '2026-01-02T00:00:00.000Z',
-      },
-    ],
+    workspaces: [],
   };
 
-  const blindSets = computeBlindHiddenSets(detail.posts, detail.runs, detail);
-  assert.equal(blindSets.unpublishedSolicitIds.has(10), true);
   assert.equal(
-    isPostBlindHidden(
-      detail.posts[2]!,
-      detail,
-      blindSets.unpublishedSolicitIds,
-      blindSets.hiddenRunIds,
-      blindSets.hiddenPostIds,
-    ),
-    true,
-    '缺 hidden 标记的盲审关联答卷仍必须强制屏蔽',
-  );
-  assert.equal(
-    isRunBlindHidden(detail.runs[1]!, detail, blindSets.unpublishedSolicitIds),
-    true,
-  );
-  assert.equal(
-    extractLatestVisibleAskHumanQuestion(detail.posts, detail, detail.runs),
-    'VISIBLE_HUMAN_QUESTION',
-    '等待面板应提取最新可见的 ask_human.question 并跳过隐藏帖',
+    extractLatestVisibleAskHumanQuestion(detail.posts),
+    'LATEST_HUMAN_QUESTION',
   );
   assert.deepEqual(resolveUnresolvedRunIds(detail), ['run-unk-1', 'run-extra-2']);
 });

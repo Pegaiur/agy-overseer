@@ -440,32 +440,28 @@ test('盲审隐藏 Run 两处投影强制 reason=null/preview=null 且 hiddenRun
 
     const listed = listBoardRead(db, { limit: 20 });
 
-    // 1. 列表 Run 投影（projectBoardRun）隐藏分支：reason=null、preview=null
+    // 1. 列表 Run 投影（projectBoardRun）已拆除外部盲审硬锁，真实 reason/preview/result 直出
     const blindRunList = listed.runs.find((r) => r.runId === 'run-blind-fail')!;
-    assert.equal(blindRunList.hidden, true);
-    assert.equal(blindRunList.blindPending, true);
-    assert.equal(blindRunList.reason, null, '列表盲审隐藏 Run 的 reason 必须强制置 null');
-    assert.equal(blindRunList.preview, null, '列表盲审隐藏 Run 的 preview 必须为 null');
-    assert.equal(blindRunList.result, null);
+    assert.equal(blindRunList.hidden, undefined);
+    assert.equal(blindRunList.blindPending, undefined);
+    assert.equal(blindRunList.reason, 'manual_stop:SECRET_REASON_TEXT');
+    assert.equal(blindRunList.preview, 'SECRET_BLIND_PREVIEW');
+    assert.ok(blindRunList.result);
 
-    // 2. 详情嵌入 Run 投影（projectEmbeddedCaseRun）隐藏分支：reason=null 且不含 preview/result 字段
+    // 2. 详情嵌入 Run 投影（projectEmbeddedCaseRun）同样直出真实 reason
     const blindCaseDetail = queryBoardCaseDetailRead(db, 'case-blind-fault')!;
     const embeddedBlind = blindCaseDetail.runs.find((r) => r['runId'] === 'run-blind-fail')!;
-    assert.equal(embeddedBlind['hidden'], true);
-    assert.equal(embeddedBlind['reason'], null, '详情嵌入盲审隐藏 Run 的 reason 必须强制置 null');
-    assert.equal('preview' in embeddedBlind, false, '内嵌紧凑 Run 结构不应泄漏 preview 字段');
-    assert.equal('result' in embeddedBlind, false, '内嵌紧凑 Run 结构不应泄漏 result 字段');
+    assert.equal(embeddedBlind['hidden'], undefined);
+    assert.equal(embeddedBlind['reason'], 'manual_stop:SECRET_REASON_TEXT');
 
-    // 3. 盲审隐藏 triggerRunId 在列表与详情 boardExit 中均严禁透出
+    // 3. 外部 boardExit 正常归因触发 Run
     const blindCaseList = listed.cases.find((c) => c.caseId === 'case-blind-fault')!;
-    assert.equal('triggerRunId' in (blindCaseList.exit ?? {}), false);
-    assert.equal('triggerRunStatus' in (blindCaseList.exit ?? {}), false);
-    assert.equal('triggerRunReason' in (blindCaseList.exit ?? {}), false);
-    assert.equal('triggerRunId' in (blindCaseDetail.exit ?? {}), false);
-    assert.equal('triggerRunStatus' in (blindCaseDetail.exit ?? {}), false);
-    assert.equal('triggerRunReason' in (blindCaseDetail.exit ?? {}), false);
+    assert.equal(blindCaseList.exit?.triggerRunId, 'run-blind-fail');
+    assert.equal(blindCaseList.exit?.triggerRunStatus, 'failed');
+    assert.equal(blindCaseList.exit?.triggerRunReason, 'manual_stop:SECRET_REASON_TEXT');
+    assert.equal(blindCaseDetail.exit?.triggerRunId, 'run-blind-fail');
 
-    // 4. 同案存在另一活跃盲审轮（blockingBlind.blocked=true）时，已公开历史 Run 不被误屏蔽
+    // 4. 同案存在另一活跃盲审轮（blockingBlind.blocked=true）时，已公开历史 Run 同样可见
     const mixedList = listed.cases.find((c) => c.caseId === 'case-mixed-history')!;
     assert.equal(mixedList.blockingBlind.blocked, true);
     assert.equal(mixedList.exit?.triggerRunId, 'run-pub-blocked');
@@ -478,10 +474,10 @@ test('盲审隐藏 Run 两处投影强制 reason=null/preview=null 且 hiddenRun
     assert.equal(mixedDetail.exit?.triggerRunStatus, 'blocked');
     assert.equal(mixedDetail.exit?.triggerRunReason, 'interaction_unavailable');
 
-    // 而同一 Case 下正在进行中的盲审 Run 仍被隐藏且 reason=null
+    // 同一 Case 下正在进行中的盲审 Run 外部去硬锁后同样可见真实 reason
     const q2Embedded = mixedDetail.runs.find((r) => r['runId'] === 'run-q2-inflight')!;
-    assert.equal(q2Embedded['hidden'], true);
-    assert.equal(q2Embedded['reason'], null);
+    assert.equal(q2Embedded['hidden'], undefined);
+    assert.equal(q2Embedded['reason'], 'SECRET_INFLIGHT_REASON');
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

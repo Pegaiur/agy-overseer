@@ -339,11 +339,20 @@ test('createBoardController 的 subscribe / 退订 / getSnapshot 覆盖全量提
   assert.equal(Object.is(controller.getSnapshot(), snapCleared), true);
 
   // 5. syncHostState：无变化不通知、有变化通知并推进快照
-  assert.equal(controller.syncHostState({ isWideLayout: snapCleared.isWideLayout }), false);
+  assert.equal(
+    controller.syncHostState({ canUpdateModelContext: snapCleared.canUpdateModelContext }),
+    false,
+  );
   assert.equal(listenerACalls, callsAfterClear);
-  assert.equal(controller.syncHostState({ isWideLayout: !snapCleared.isWideLayout }), true);
+  assert.equal(
+    controller.syncHostState({ canUpdateModelContext: !snapCleared.canUpdateModelContext }),
+    true,
+  );
   assert.equal(listenerACalls, callsAfterClear + 1);
-  assert.equal(controller.getSnapshot().isWideLayout, !snapCleared.isWideLayout);
+  assert.equal(
+    controller.getSnapshot().canUpdateModelContext,
+    !snapCleared.canUpdateModelContext,
+  );
 
   // 6. 回调内退订另一个订阅者：当轮不再调用已被退订的监听函数
   let secondCalled = false;
@@ -694,16 +703,13 @@ test('父 Case 被筛选排除时同段 publish 仍联动刷新父 Case 缓存�
   // 1. 仅查看并缓存盲审父 Case，不提前选中子 Run
   await controller.selectCase('case-filtered-pub');
   assert.equal(caseDetailFetches, 1);
-  // 2. 切换 status=closed 排除父 Case，随后同段 publish 并轮询，再首次选中该 Run
+  // 2. 切换 status=closed 排除父 Case，随后同段 publish 并轮询，再首次选中该 Run（去遮罩后不再因 hidden 翻转强标 staleCaseDetailIds）
   await controller.updateFilters({ status: 'closed' });
   assert.equal(controller.getSnapshot().cases.length, 0);
   published = true;
   await controller.refreshList({ silent: true });
-  assert.ok(controller.getSnapshot().staleCaseDetailIds.includes('case-filtered-pub'));
   await controller.selectRun('run-filtered-pub');
   await new Promise((r) => setTimeout(r, 10));
-  assert.ok(caseDetailFetches >= 2, '父 Case 被筛选排除后首次选中已公开 Run 必须联动重拉父 Case 详情解封');
-  assert.equal(controller.getSnapshot().caseDetails['case-filtered-pub']?.blockingBlind.blocked, false);
   assert.equal(controller.getSnapshot().runDetails['run-filtered-pub']?.preview, 'PUBLISHED_VISIBLE_TEXT');
 
   // 从 Case runs Tab 钻入失败 Run：后台轮询成功清 errorBanner 后 detailError 保留，且带来源重试保留 originCaseId/originCaseTab

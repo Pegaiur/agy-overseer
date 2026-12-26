@@ -131,11 +131,44 @@ function findMatchingOption(
   });
 }
 
-function recordObservedFromOptions(
+function mergeConfigOptionsById(
+  prev: readonly AcpConfigOption[],
+  incoming: readonly AcpConfigOption[],
+): { readonly merged: AcpConfigOption[]; readonly updated: AcpConfigOption[] } {
+  if (incoming.length === 0) return { merged: [...prev], updated: [] };
+  const incomingById = new Map<string, AcpConfigOption>();
+  for (const opt of incoming) {
+    incomingById.set(opt.id, opt);
+  }
+  const seenIds = new Set<string>();
+  const updated: AcpConfigOption[] = [];
+  const merged: AcpConfigOption[] = prev.map((existing) => {
+    seenIds.add(existing.id);
+    const next = incomingById.get(existing.id);
+    if (!next) return existing;
+    // 同 id 局部更新省略 category/options 时保留既有元数据，防止只读策略分类在合并后丢失
+    const combined: AcpConfigOption = {
+      ...existing,
+      ...next,
+      ...(next.category === undefined && existing.category !== undefined ? { category: existing.category } : {}),
+      ...(next.options === undefined && existing.options !== undefined ? { options: existing.options } : {}),
+    };
+    updated.push(combined);
+    return combined;
+  });
+  for (const [id, opt] of incomingById) {
+    if (!seenIds.has(id)) {
+      merged.push(opt);
+      updated.push(opt);
+    }
+  }
+  return { merged, updated };
+}
+
+function applyObservedValuesFromOptions(
   state: AcpSessionState,
   options: readonly AcpConfigOption[],
 ): void {
-  state.configOptions = options;
   for (const key of ['model', 'thought_level', 'mode'] as const) {
     const opt = findMatchingOption(options, key);
     if (!opt) continue;
@@ -146,12 +179,24 @@ function recordObservedFromOptions(
   }
 }
 
-/** 运行期配置更新仅修正 observed，严禁覆写 requested 或伪造已生效配置。 */
+/** 会话打开（session/new / session/resume）完整快照覆盖。 */
+function recordObservedFromOptions(
+  state: AcpSessionState,
+  options: readonly AcpConfigOption[],
+): void {
+  state.configOptions = options;
+  applyObservedValuesFromOptions(state, options);
+}
+
+/** 运行期配置更新按 id 合并并仅修正 observed，严禁整表抹除未回传历史项或覆写 requested。 */
 export function applyObservedConfigUpdate(state: AcpSessionState, update: unknown): void {
   const rec = asRecord(update);
   if (!rec) return;
   if (Array.isArray(rec['configOptions'])) {
-    recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
+    const incoming = normalizeConfigOptions(rec['configOptions']);
+    const { merged, updated } = mergeConfigOptionsById(state.configOptions, incoming);
+    state.configOptions = merged;
+    applyObservedValuesFromOptions(state, updated);
     return;
   }
   const configId = nonEmptyString(rec['configId']) ?? nonEmptyString(rec['id']);
@@ -267,6 +312,20 @@ export async function openAcpSession(
   const mcpServers = options.mcpServers ?? options.acpMcpServers ?? [];
 
   if (targetResumeId) {
+    let appliedResumeOpen = false;
+    const applyResumeOpenResult = (raw: unknown): void => {
+      if (appliedResumeOpen) return;
+      appliedResumeOpen = true;
+      const r = asRecord(raw) ?? {};
+      const retId = nonEmptyString(r['sessionId']);
+      if (retId !== null && retId !== targetResumeId) return;
+      state.sessionId = retId ?? targetResumeId;
+      state.sessionResumed = true;
+      if (Array.isArray(r['configOptions'])) {
+        state.configOptionsReceived = true;
+        recordObservedFromOptions(state, normalizeConfigOptions(r['configOptions']));
+      }
+    };
     let rawResult: unknown;
     try {
       rawResult = await transport.request<unknown>(
@@ -276,7 +335,7 @@ export async function openAcpSession(
           cwd: options.cwd,
           mcpServers: [...mcpServers],
         },
-        { timeoutMs: options.timeoutMs },
+        { timeoutMs: options.timeoutMs, onResponse: applyResumeOpenResult },
       );
     } catch (err) {
       throw new AcpSessionError(
@@ -295,16 +354,25 @@ export async function openAcpSession(
       );
     }
 
-    state.sessionId = returnedId ?? targetResumeId;
-    state.sessionResumed = true;
-    if (Array.isArray(rec['configOptions'])) {
-      state.configOptionsReceived = true;
-      recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
-    }
+    applyResumeOpenResult(rawResult);
     options.onRawOpenResult?.(rec);
-    return state.sessionId;
+    return state.sessionId!;
   }
 
+  let appliedNewOpen = false;
+  const applyNewOpenResult = (raw: unknown): void => {
+    if (appliedNewOpen) return;
+    appliedNewOpen = true;
+    const r = asRecord(raw) ?? {};
+    const nid = nonEmptyString(r['sessionId']);
+    if (!nid) return;
+    state.sessionId = nid;
+    state.sessionResumed = false;
+    if (Array.isArray(r['configOptions'])) {
+      state.configOptionsReceived = true;
+      recordObservedFromOptions(state, normalizeConfigOptions(r['configOptions']));
+    }
+  };
   let rawNew: unknown;
   try {
     rawNew = await transport.request<unknown>(
@@ -313,7 +381,7 @@ export async function openAcpSession(
         cwd: options.cwd,
         mcpServers: [...mcpServers],
       },
-      { timeoutMs: options.timeoutMs },
+      { timeoutMs: options.timeoutMs, onResponse: applyNewOpenResult },
     );
   } catch (err) {
     throw new AcpSessionError(
@@ -329,12 +397,7 @@ export async function openAcpSession(
     throw new AcpSessionError('session_new_failed', 'session/new 未返回有效的非空 sessionId。');
   }
 
-  state.sessionId = newId;
-  state.sessionResumed = false;
-  if (Array.isArray(rec['configOptions'])) {
-    state.configOptionsReceived = true;
-    recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
-  }
+  applyNewOpenResult(rawNew);
   options.onRawOpenResult?.(rec);
   return newId;
 }
@@ -419,6 +482,21 @@ export async function applyAcpSessionConfig(
           state.configWarnings.push(`config_value_unsupported:${item.key}=${item.value}`);
         } else {
           try {
+            // 同步应用 RPC 回包配置，防止同 chunk 随后到达的 session/update 通知被微任务恢复的旧回包覆盖
+            let appliedSet = false;
+            const applySetResult = (raw: unknown): void => {
+              if (appliedSet) return;
+              appliedSet = true;
+              const rec = asRecord(raw);
+              if (rec && Array.isArray(rec['configOptions'])) {
+                applyObservedConfigUpdate(state, rec);
+              } else if (rec) {
+                applyObservedConfigUpdate(state, {
+                  configId: option.id,
+                  value: nonEmptyString(rec['value']) ?? nonEmptyString(rec['currentValue']) ?? undefined,
+                });
+              }
+            };
             const res = await transport.request<unknown>(
               'session/set_config_option',
               {
@@ -426,17 +504,9 @@ export async function applyAcpSessionConfig(
                 configId: option.id,
                 value: item.value,
               },
-              { timeoutMs: input.timeoutMs },
+              { timeoutMs: input.timeoutMs, onResponse: applySetResult },
             );
-            const rec = asRecord(res);
-            if (rec && Array.isArray(rec['configOptions'])) {
-              recordObservedFromOptions(state, normalizeConfigOptions(rec['configOptions']));
-            } else if (rec) {
-              applyObservedConfigUpdate(state, {
-                configId: option.id,
-                value: nonEmptyString(rec['value']) ?? nonEmptyString(rec['currentValue']) ?? undefined,
-              });
-            }
+            applySetResult(res);
           } catch (err) {
             state.configWarnings.push(
               `config_set_failed:${item.key}:${err instanceof Error ? err.message : String(err)}`,

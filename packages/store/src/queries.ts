@@ -25,16 +25,13 @@ import {
   normalizeDeliveryPayloadOnRead,
   normalizePendingWakesList,
   stripEphemeralBindingForExternal,
+  stripEphemeralInputForExternal,
 } from './legacy-payloads.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import {
   buildBlindVisibilityContext,
-  filterPostForViewer,
-  filterRunDetailForViewer,
-  filterRunStatusForViewer,
   sanitizeControlPayloadForExternal,
   sanitizeMemberForExternal,
-  type BlindVisibilityContext,
   type VisibilityViewer,
 } from './visibility.ts';
 import {
@@ -273,7 +270,7 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
     .all(caseId) as Array<{ id: string }>;
 
   const unresolvedRunIds = unresolvedRows.map((r) => r.id);
-  const vis = buildBlindVisibilityContext(db, caseId);
+  const vis = buildBlindVisibilityContext(db, caseId, state);
   const template = row['template'] as CaseTemplate;
   const config = parseJsonObject(row['config_json'] as string);
   const exit = resolveCaseExitEnvelope(
@@ -362,16 +359,13 @@ export function queryRequestRead(
 export function queryRunStatusRead(
   db: SqliteDatabaseLike,
   runId: string,
-  viewer: VisibilityViewer = 'external',
+  _viewer: VisibilityViewer = 'external',
 ): RunStatusView | null {
   const row = db
     .prepare(`SELECT * FROM runs WHERE id = ?`)
     .get(runId) as Record<string, unknown> | undefined;
   if (!row) return null;
-  const view = mapRunRowToStatus(row);
-  if (viewer === 'internal_gather') return view;
-  const ctx = buildBlindVisibilityContext(db, view.caseId);
-  return filterRunStatusForViewer(view, ctx, viewer);
+  return mapRunRowToStatus(row);
 }
 
 export function queryCaseStatusRead(
@@ -412,10 +406,14 @@ export function queryRunDetailRead(
   });
 
   const rawTopSessionKey = (row['session_key'] as string | null) ?? null;
-  const externalSafeBinding =
-    viewer !== 'internal_gather' && bindingState.isEphemeral
-      ? stripEphemeralBindingForExternal(bindingState.binding, rawTopSessionKey)
-      : { binding: bindingState.binding, sessionKey: rawTopSessionKey };
+  const rawInput = parseJsonObject(row['input_json'] as string);
+  const isExternalEphemeral = viewer !== 'internal_gather' && bindingState.isEphemeral;
+  const externalSafeBinding = isExternalEphemeral
+    ? stripEphemeralBindingForExternal(bindingState.binding, rawTopSessionKey)
+    : { binding: bindingState.binding, sessionKey: rawTopSessionKey };
+  const externalSafeInput = isExternalEphemeral
+    ? stripEphemeralInputForExternal(rawInput)
+    : rawInput;
 
   const rawDetail: RunDetailView = {
     ...statusView,
@@ -424,7 +422,7 @@ export function queryRunDetailRead(
     sessionKey: externalSafeBinding.sessionKey,
     memoryKey: (row['memory_key'] as string | null) ?? null,
     turnId: (row['turn_id'] as string | null) ?? null,
-    input: parseJsonObject(row['input_json'] as string),
+    input: externalSafeInput,
     execution: parseJsonObject(row['execution_json'] as string),
     binding: externalSafeBinding.binding,
     result:
@@ -432,9 +430,7 @@ export function queryRunDetailRead(
     workspace,
   };
 
-  if (viewer === 'internal_gather') return rawDetail;
-  const ctx = buildBlindVisibilityContext(db, statusView.caseId);
-  return filterRunDetailForViewer(rawDetail, ctx, viewer);
+  return rawDetail;
 }
 
 export function queryWorkspaceRead(
@@ -460,8 +456,6 @@ function readCaseDetailInternal(
     .get(caseId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
-  // 单一盲审上下文必须基于完整 Case 构造，绝不依赖分页切片
-  const vis = buildBlindVisibilityContext(db, caseId);
   const statusView = mapCaseRowToStatus(db, row);
   const runRows = db
     .prepare(`SELECT * FROM runs WHERE case_id = ? ORDER BY segment ASC, created_at ASC, id ASC`)
@@ -493,28 +487,24 @@ function readCaseDetailInternal(
         : kind === 'delivery'
           ? normalizeDeliveryPayloadOnRead(rawPayload)
           : rawPayload;
-    return filterPostForViewer(
-      {
-        id: Number(p['id']),
-        caseId: String(p['case_id']),
-        segment: Number(p['segment']),
-        kind,
-        fromMember: (p['from_member'] as string | null) ?? null,
-        toMembers:
-          typeof p['to_members_json'] === 'string'
-            ? parseJsonArray<string>(p['to_members_json'])
-            : null,
-        refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
-        sourceRunId: (p['source_run_id'] as string | null) ?? null,
-        requestId: (p['request_id'] as string | null) ?? null,
-        payload: basePayload,
-        receipt:
-          typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
-        createdAt: String(p['created_at']),
-      },
-      vis,
-      viewer,
-    );
+    return {
+      id: Number(p['id']),
+      caseId: String(p['case_id']),
+      segment: Number(p['segment']),
+      kind,
+      fromMember: (p['from_member'] as string | null) ?? null,
+      toMembers:
+        typeof p['to_members_json'] === 'string'
+          ? parseJsonArray<string>(p['to_members_json'])
+          : null,
+      refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
+      sourceRunId: (p['source_run_id'] as string | null) ?? null,
+      requestId: (p['request_id'] as string | null) ?? null,
+      payload: basePayload,
+      receipt:
+        typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
+      createdAt: String(p['created_at']),
+    };
   });
 
   // compact 模式取当前分页结果末 12 帖
@@ -536,7 +526,7 @@ function readCaseDetailInternal(
     config: parseJsonObject(row['config_json'] as string),
     members: filteredMembers,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
-    runs: runRows.map((r) => filterRunStatusForViewer(mapRunRowToStatus(r), vis, viewer)),
+    runs: runRows.map((r) => mapRunRowToStatus(r)),
     posts: finalPosts,
     workspaces: wsRows.map(mapWorkspaceRow),
   };
@@ -600,16 +590,7 @@ export function listRunsRead(
 
   const hasMore = rows.length > limit;
   const sliced = hasMore ? rows.slice(0, limit) : rows;
-  const visCache = new Map<string, BlindVisibilityContext>();
-  const items = sliced.map((r) => {
-    const view = mapRunRowToStatus(r);
-    let ctx = visCache.get(view.caseId);
-    if (!ctx) {
-      ctx = buildBlindVisibilityContext(db, view.caseId);
-      visCache.set(view.caseId, ctx);
-    }
-    return filterRunStatusForViewer(view, ctx, 'external');
-  });
+  const items = sliced.map((r) => mapRunRowToStatus(r));
   const last = items[items.length - 1];
 
   return {

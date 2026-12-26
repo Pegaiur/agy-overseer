@@ -455,8 +455,12 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
 
     const failedStatus = store.queryCaseStatusView(failedBlind.caseId)!;
     assert.equal(failedStatus.conversationId, 'conv-blind-failed');
-    assert.equal(failedStatus.blindReviewPending, true);
+    // B4 三态分离：failed_incomplete 不再置外部 blindReviewPending=true，Worker 隔离仍独立保留
+    assert.equal(failedStatus.blindReviewPending, false);
     assert.equal(failedStatus.blockingBlind.state, 'failed_incomplete');
+    assert.equal(failedStatus.blockingBlind.blocked, false);
+    assert.equal(store.checkRunEligibleForWorkerSource(runBlindA1).eligible, false);
+    assert.equal(store.checkRunEligibleForWorkerSource(runBlindF1).eligible, false);
 
     const compactCasesPayload = store.queryCaseListView({ projectId: 'proj-blind', detail: 'compact' });
     const fullCasesPayload = store.queryCaseListView({ projectId: 'proj-blind', detail: 'full' });
@@ -470,49 +474,31 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
 
     const compactRunsPayload = store.queryListRunsView({ projectId: 'proj-blind', detail: 'compact' });
     const compactRuns = compactRunsPayload.runs as readonly CompactRunListItem[];
-    for (const [rid, conv] of [
-      [runBlindA1, 'conv-blind-active'],
-      [runBlindF1, 'conv-blind-failed'],
+    for (const [rid, conv, expectedPreview] of [
+      [runBlindA1, 'conv-blind-active', '敏感盲审预览'],
+      [runBlindF1, 'conv-blind-failed', '历史失败卷敏感预览'],
     ] as const) {
       const item = compactRuns.find((r) => r.runId === rid)!;
       assert.equal(item.conversationId, conv);
-      assert.equal(item.hidden, true);
-      assert.equal(item.preview, null);
+      assert.equal(item.hidden, false);
+      assert.equal(item.preview, expectedPreview);
     }
 
     const fullRunsPayload = store.queryListRunsView({ projectId: 'proj-blind', detail: 'full' });
     const fullRuns = fullRunsPayload.runs as readonly FullRunListItem[];
-    for (const [rid, conv] of [
-      [runBlindA1, 'conv-blind-active'],
-      [runBlindF1, 'conv-blind-failed'],
+    for (const [rid, conv, expectedThreadId] of [
+      [runBlindA1, 'conv-blind-active', 'thr-secret-blind-1'],
+      [runBlindF1, 'conv-blind-failed', 'thr-secret-blind-f1'],
     ] as const) {
       const item = fullRuns.find((r) => r.runId === rid)!;
       assert.equal(item.conversationId, conv);
-      assert.equal(item.hidden, true);
-      assert.equal(item.threadId, undefined);
-      assert.equal(item.preview, null);
+      assert.equal(item.hidden, undefined);
+      assert.equal(item.threadId, expectedThreadId);
     }
 
-    // 序列化全量载荷不得泄漏任何预置敏感标记或隐藏 threadId
-    const sensitiveTokens = [
-      '机密盲审正文',
-      '敏感盲审预览',
-      '敏感盲审摘要',
-      '历史失败卷敏感预览',
-      '历史失败卷摘要',
-      'thr-secret-blind-1',
-      'thr-secret-blind-f1',
-    ];
-    for (const payload of [compactCasesPayload, fullCasesPayload, compactRunsPayload, fullRunsPayload]) {
-      const serialized = JSON.stringify(payload);
-      for (const token of sensitiveTokens) {
-        assert.equal(serialized.includes(token), false, `盲审列表投影不得泄漏敏感标记 ${token}`);
-      }
-    }
-
-    // threadId 筛选继续排除在途与历史失败隐藏盲审 Run（防侧信道）
-    assert.equal(store.queryListRunsView({ threadId: 'thr-secret-blind-1', detail: 'full' }).runs.length, 0);
-    assert.equal(store.queryListRunsView({ threadId: 'thr-secret-blind-f1', detail: 'full' }).runs.length, 0);
+    // 外部去敌手硬锁后 threadId 筛选可命中非临时盲审 Run
+    assert.equal(store.queryListRunsView({ threadId: 'thr-secret-blind-1', detail: 'full' }).runs.length, 1);
+    assert.equal(store.queryListRunsView({ threadId: 'thr-secret-blind-f1', detail: 'full' }).runs.length, 1);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -134,11 +134,6 @@ function resolveTriggerRunAttribution(input: {
   const candidateRunId = extractCandidateTriggerRunId(input.rawExit);
   if (!candidateRunId) return {};
 
-  // 严格按盲审传递闭包 hiddenRunIds 精确屏蔽，绝不暴露隐藏 Run ID，也不对 blockingBlind.blocked 一刀切误伤已公开历史
-  if (input.effectiveVis.hiddenRunIds.has(candidateRunId)) {
-    return {};
-  }
-
   let triggerRun: TriggerRunLookupRow | undefined;
   if (input.triggerRunMap !== undefined) {
     triggerRun = input.triggerRunMap.get(candidateRunId);
@@ -204,7 +199,7 @@ function prepareCompactCase(
     .all(caseId) as Array<{ id: string }>;
   const unresolvedRunIds = unresolvedRows.map((r) => r.id);
 
-  const effectiveVis = vis ?? buildBlindVisibilityContext(db, caseId);
+  const effectiveVis = vis ?? buildBlindVisibilityContext(db, caseId, state);
   const rawExit = resolveCaseExitEnvelope(
     db,
     caseId,
@@ -330,18 +325,15 @@ export function projectCompactCase(
 export function projectCompactCasesBatch(
   db: SqliteDatabaseLike,
   rows: readonly Record<string, unknown>[],
-  getVis: (caseId: string) => BlindVisibilityContext,
+  getVis: (caseId: string, caseState: string) => BlindVisibilityContext,
 ): BoardCompactCaseProjection[] {
   if (rows.length === 0) return [];
   const preparedList = rows.map((row) =>
-    prepareCompactCase(db, row, getVis(String(row['id']))),
+    prepareCompactCase(db, row, getVis(String(row['id']), String(row['state']))),
   );
   const candidateIds: string[] = [];
   for (const item of preparedList) {
-    if (
-      item.candidateTriggerRunId &&
-      !item.effectiveVis.hiddenRunIds.has(item.candidateTriggerRunId)
-    ) {
+    if (item.candidateTriggerRunId) {
       candidateIds.push(item.candidateTriggerRunId);
     }
   }

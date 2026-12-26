@@ -1,17 +1,11 @@
-// packages/ui/src/components/CaseDetailView.tsx — Case 详情（窄栏防失明返回条、4 语义 Tab、席位角色卡、时间线、占位红框与上下文联动）
+// packages/ui/src/components/CaseDetailView.tsx — Case 详情（4 语义 Tab、席位角色卡、时间线、占位红框与上下文联动）
 
-import { useMemo } from 'react';
 import type {
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardSuggestedAction,
 } from '@ovsr/protocol/ui';
-import {
-  BLIND_MASK_NOTICE,
-  computeBlindHiddenSets,
-  extractLatestVisibleAskHuman,
-  isRunBlindHidden,
-} from '../blind-visibility.ts';
+import { extractLatestVisibleAskHuman } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
 import {
   canStopCase,
@@ -36,7 +30,7 @@ import { compareCaseAuthority, type BoardCaseTab, type BoardViewSnapshot } from 
 import { CaseSeatCards } from './CaseSeatCards.tsx';
 import { CaseTemplateVisuals } from './CaseTemplateVisuals.tsx';
 import { CaseTimeline } from './CaseTimeline.tsx';
-import { LiveTime, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
+import { LiveTime, copyPlainText } from './live-clock.tsx';
 import { CaseDeliverySummarySection } from './ReviewBasisSection.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
@@ -53,34 +47,12 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
   const compact: BoardCompactCaseProjection | null =
     listCase && full ? (compareCaseAuthority(listCase, full) > 0 ? listCase : full) : (full ?? listCase);
 
-  const blindSets = useMemo(() => {
-    if (!full) {
-      return {
-        unpublishedSolicitIds: new Set<number>(),
-        hiddenPostIds: new Set<number>(),
-        hiddenRunIds: new Set<string>(),
-      };
-    }
-    return computeBlindHiddenSets(full.posts, full.runs, full);
-  }, [full]);
-
-  const drillBar = (
-    <NarrowDrillBar
-      kind="case"
-      backLabel="← 返回列表"
-      crumb={caseId}
-      snapshot={snapshot}
-      onBack={() => controller.goBackNarrow()}
-    />
-  );
-
   if (!compact) {
     return (
       <div className="ov-case-detail" data-detail-case-id={caseId}>
-        {drillBar}
         <div className="ov-detail-body">
           <div className="ov-detail-empty">
-            {snapshot.detailError ? '协作详情加载失败，请返回列表或重试。' : '协作详情加载中…'}
+            {snapshot.detailError ? '协作详情加载失败，请关闭浮层或重试。' : '协作详情加载中…'}
             {snapshot.detailError ? (
               <div style={{ marginTop: 8 }}>
                 <button
@@ -128,12 +100,11 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
 
   const askHumanInfo =
     full && !postsIncomplete && !detailStale
-      ? extractLatestVisibleAskHuman(full.posts, compact, full.runs)
+      ? extractLatestVisibleAskHuman(full.posts, compact)
       : null;
   const deliverySummary = deriveCaseDeliverySummary({
     compact,
     full,
-    blindSets,
     postsIncomplete,
     detailStale,
     runDetails: snapshot.runDetails,
@@ -197,9 +168,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
       data-case-state={compact.state}
       data-exit-class={exitDisplay?.exitClass}
     >
-      {drillBar}
-
-      <div className="ov-detail-sticky">
+      <div className="ov-detail-head">
         <div className="ov-detail-top">
           <div className="ov-detail-title-group">
             <div className="ov-detail-title-line">
@@ -212,9 +181,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
                 >
                   {exitDisplay.meta.badge}
                 </span>
-              ) : null}
-              {compact.blindReviewPending ? (
-                <span className="ov-badge ov-badge-blind">🔒 盲审保护</span>
               ) : null}
             </div>
             <span className="ov-subtle ov-mono">
@@ -255,23 +221,23 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
             ) : null}
           </div>
         </div>
+      </div>
 
-        <div className="ov-tabbar" role="tablist" aria-label="协作详情视图">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={snapshot.activeCaseTab === tab.id}
-              data-case-tab={tab.id}
-              className={`ov-tab-item${snapshot.activeCaseTab === tab.id ? ' is-active' : ''}`}
-              onClick={() => controller.setCaseTab(tab.id)}
-            >
-              <span>{tab.label}</span>
-              {tab.count !== null ? <span className="ov-tab-count">{tab.count}</span> : null}
-            </button>
-          ))}
-        </div>
+      <div className="ov-tabbar" role="tablist" aria-label="协作详情视图">
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={snapshot.activeCaseTab === tab.id}
+            data-case-tab={tab.id}
+            className={`ov-tab-item${snapshot.activeCaseTab === tab.id ? ' is-active' : ''}`}
+            onClick={() => controller.setCaseTab(tab.id)}
+          >
+            <span>{tab.label}</span>
+            {tab.count !== null ? <span className="ov-tab-count">{tab.count}</span> : null}
+          </button>
+        ))}
       </div>
 
       <div className="ov-detail-body">
@@ -378,12 +344,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           </section>
         ) : null}
 
-        {compact.blockingBlind.blocked ? (
-          <div className="ov-blind-shield" data-blind-blocking="true">
-            🔒 {BLIND_MASK_NOTICE}（当前盲审态：{compact.blockingBlind.state ?? 'pending'}）
-          </div>
-        ) : null}
-
         {snapshot.activeCaseTab === 'overview' ? (
           <>
             <section className="ov-section">
@@ -402,7 +362,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               </dl>
             </section>
 
-            <CaseTemplateVisuals compact={compact} full={full} blindSets={blindSets} />
+            <CaseTemplateVisuals compact={compact} full={full} />
 
             {deliverySummary ? (
               <CaseDeliverySummarySection
@@ -418,7 +378,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               </section>
             ) : null}
 
-            {full ? <CaseSeatCards compact={compact} full={full} blindSets={blindSets} /> : null}
+            {full ? <CaseSeatCards full={full} /> : null}
           </>
         ) : null}
 
@@ -426,7 +386,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           full ? (
             <CaseTimeline
               caseItem={full}
-              blindSets={blindSets}
               postsIncomplete={postsIncomplete}
               detailStale={detailStale}
               canUpdateModelContext={snapshot.canUpdateModelContext}
@@ -448,34 +407,27 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               <p className="ov-muted">暂无关联运行记录。</p>
             ) : (
               <div className="ov-card-list">
-                {full.runs.map((r) => {
-                  const blind =
-                    blindSets.hiddenRunIds.has(r.runId) ||
-                    isRunBlindHidden(r, compact, blindSets.unpublishedSolicitIds);
-                  return (
-                    <button
-                      key={r.runId}
-                      type="button"
-                      className="ov-env-card ov-run-link-card"
-                      data-embedded-run-id={r.runId}
-                      data-blind-hidden={String(blind)}
-                      data-action="select-embedded-run"
-                      data-run-id={r.runId}
-                      onClick={() => void controller.selectRun(r.runId, { fromCaseId: compact.caseId })}
-                    >
-                      <div className="ov-env-card-top">
-                        <strong className="ov-mono">{r.runId} · {r.memberId}</strong>
-                        <div className="ov-chips">
-                          <span className="ov-badge">{formatRunStatusLabel(r.status)}</span>
-                          {blind ? <span className="ov-badge ov-badge-blind">🔒 盲审屏蔽</span> : null}
-                        </div>
+                {full.runs.map((r) => (
+                  <button
+                    key={r.runId}
+                    type="button"
+                    className="ov-env-card ov-run-link-card"
+                    data-embedded-run-id={r.runId}
+                    data-action="select-embedded-run"
+                    data-run-id={r.runId}
+                    onClick={() => void controller.selectRun(r.runId, { fromCaseId: compact.caseId })}
+                  >
+                    <div className="ov-env-card-top">
+                      <strong className="ov-mono">{r.runId} · {r.memberId}</strong>
+                      <div className="ov-chips">
+                        <span className="ov-badge">{formatRunStatusLabel(r.status)}</span>
                       </div>
-                      <span className="ov-subtle ov-mono">
-                        {r.adapter}{r.purpose ? ` · ${r.purpose}/${r.access ?? 'read'}` : ''}
-                      </span>
-                    </button>
-                  );
-                })}
+                    </div>
+                    <span className="ov-subtle ov-mono">
+                      {r.adapter}{r.purpose ? ` · ${r.purpose}/${r.access ?? 'read'}` : ''}
+                    </span>
+                  </button>
+                ))}
               </div>
             )}
           </section>

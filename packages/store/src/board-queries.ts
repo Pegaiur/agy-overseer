@@ -55,7 +55,6 @@ import { parseReturnHolds } from './return-holds.ts';
 import {
   buildBlindVisibilityContext,
   buildBlindVisibilityContextBatch,
-  filterPostForViewer,
   sanitizeControlPayloadForExternal,
   sanitizeMemberForExternal,
   type BlindVisibilityContext,
@@ -216,21 +215,24 @@ export function listBoardRead(
   const asOf = options.now ?? new Date().toISOString();
 
   const visCache = new Map<string, BlindVisibilityContext>();
-  const ensureBatchVis = (caseIds: Iterable<string>): void => {
+  const ensureBatchVis = (
+    caseIds: Iterable<string>,
+    caseStatesById?: ReadonlyMap<string, string>,
+  ): void => {
     const missing: string[] = [];
     for (const cid of caseIds) {
       if (!visCache.has(cid)) missing.push(cid);
     }
     if (missing.length === 0) return;
-    const batchMap = buildBlindVisibilityContextBatch(db, missing);
+    const batchMap = buildBlindVisibilityContextBatch(db, missing, caseStatesById);
     for (const [cid, ctx] of batchMap.entries()) {
       visCache.set(cid, ctx);
     }
   };
-  const getVis = (caseId: string): BlindVisibilityContext => {
+  const getVis = (caseId: string, caseState: string): BlindVisibilityContext => {
     const cached = visCache.get(caseId);
     if (cached) return cached;
-    const ctx = buildBlindVisibilityContext(db, caseId);
+    const ctx = buildBlindVisibilityContext(db, caseId, caseState);
     visCache.set(caseId, ctx);
     return ctx;
   };
@@ -273,7 +275,6 @@ export function listBoardRead(
     hasPathFilter,
     matchPathSet,
     threadId: options.threadId,
-    getVis,
   };
 
   while (matchedRunRows.length < limit + 1) {
@@ -293,6 +294,7 @@ export function listBoardRead(
                 c.conversation_id AS _case_conversation_id,
                 c.template AS _case_template,
                 c.title AS _case_title,
+                c.state AS _case_state,
                 w.checkout_root AS _ws_checkout_root,
                 w.lifecycle_json AS _ws_lifecycle_json
          FROM runs r
@@ -305,10 +307,6 @@ export function listBoardRead(
       .all(...params, runBatchSize) as Array<Record<string, unknown>>;
 
     if (batch.length === 0) break;
-
-    if (options.threadId) {
-      ensureBatchVis(batch.map((r) => String(r['case_id'])));
-    }
 
     for (const r of batch) {
       if (!matchesBoardRunPostFilter(r, postFilterCtx)) continue;
@@ -389,19 +387,24 @@ export function listBoardRead(
   const casesHasMore = matchedCaseRows.length > limit;
   const pageCaseRows = casesHasMore ? matchedCaseRows.slice(0, limit) : matchedCaseRows;
 
-  // --- 3. 页级合并两侧 Case ID 批量加载盲审可见性（恒仅 2 条 SQL）与关联工作区 ---
+  // --- 3. 页级合并两侧 Case ID 与既有 caseState 批量加载盲审上下文（恒仅 2 条 SQL，零额外查 state）与关联工作区 ---
   const pageCaseIds = new Set<string>();
+  const pageCaseStates = new Map<string, string>();
   const wsIds = new Set<string>();
   for (const r of pageRunRows) {
-    pageCaseIds.add(String(r['case_id']));
+    const cid = String(r['case_id']);
+    pageCaseIds.add(cid);
+    if (typeof r['_case_state'] === 'string') pageCaseStates.set(cid, r['_case_state']);
     if (typeof r['workspace_id'] === 'string' && r['workspace_id'].length > 0) {
       wsIds.add(r['workspace_id']);
     }
   }
   for (const c of pageCaseRows) {
-    pageCaseIds.add(String(c['id']));
+    const cid = String(c['id']);
+    pageCaseIds.add(cid);
+    if (typeof c['state'] === 'string') pageCaseStates.set(cid, c['state']);
   }
-  ensureBatchVis(pageCaseIds);
+  ensureBatchVis(pageCaseIds, pageCaseStates);
 
   const wsMap = new Map<string, BoardWorkspaceProjection>();
   if (wsIds.size > 0) {
@@ -428,7 +431,7 @@ export function listBoardRead(
       caseTemplate: r['_case_template'] as CaseTemplate | undefined,
       caseTitle: (r['_case_title'] as string | null) ?? null,
       workspace: wsId ? (wsMap.get(wsId) ?? null) : null,
-      vis: getVis(caseId),
+      vis: getVis(caseId, String(r['_case_state'])),
       viewer: 'external',
       readDiskSizes: false,
       verifyWorktreeRetention: false,
@@ -449,7 +452,6 @@ export function listBoardRead(
     caseScopeParams,
     caseBaseConds,
     caseBaseParams,
-    ensureBatchVis,
   });
 
   const lastRun = runs[runs.length - 1];
@@ -510,7 +512,8 @@ export function queryBoardRunDetailRead(
   }
 
   const caseId = String(row['case_id']);
-  const vis = buildBlindVisibilityContext(db, caseId);
+  const caseState = row['_case_state'] as CaseState;
+  const vis = buildBlindVisibilityContext(db, caseId, caseState);
   const projectRoot = String(row['_case_project_root']);
   const projected = projectBoardRun({
     db,
@@ -532,7 +535,7 @@ export function queryBoardRunDetailRead(
   return {
     ...projected,
     projectRoot,
-    caseState: row['_case_state'] as CaseState,
+    caseState,
     workspace,
   };
 }
@@ -562,7 +565,7 @@ export function queryBoardCaseDetailRead(
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'board_detail case limit 必须为 1–500 整数。');
   }
 
-  const vis = buildBlindVisibilityContext(db, caseId);
+  const vis = buildBlindVisibilityContext(db, caseId, row['state'] as CaseState);
   const runRows = db
     .prepare(`SELECT * FROM runs WHERE case_id = ? ORDER BY segment ASC, created_at ASC, id ASC`)
     .all(caseId) as Array<Record<string, unknown>>;
@@ -589,28 +592,24 @@ export function queryBoardCaseDetailRead(
         : kind === 'delivery'
           ? normalizeDeliveryPayloadOnRead(rawPayload)
           : rawPayload;
-    return filterPostForViewer(
-      {
-        id: Number(p['id']),
-        caseId: String(p['case_id']),
-        segment: Number(p['segment']),
-        kind,
-        fromMember: (p['from_member'] as string | null) ?? null,
-        toMembers:
-          typeof p['to_members_json'] === 'string'
-            ? parseJsonArray<string>(p['to_members_json'])
-            : null,
-        refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
-        sourceRunId: (p['source_run_id'] as string | null) ?? null,
-        requestId: (p['request_id'] as string | null) ?? null,
-        payload: basePayload,
-        receipt:
-          typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
-        createdAt: String(p['created_at']),
-      },
-      vis,
-      viewer,
-    );
+    return {
+      id: Number(p['id']),
+      caseId: String(p['case_id']),
+      segment: Number(p['segment']),
+      kind,
+      fromMember: (p['from_member'] as string | null) ?? null,
+      toMembers:
+        typeof p['to_members_json'] === 'string'
+          ? parseJsonArray<string>(p['to_members_json'])
+          : null,
+      refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
+      sourceRunId: (p['source_run_id'] as string | null) ?? null,
+      requestId: (p['request_id'] as string | null) ?? null,
+      payload: basePayload,
+      receipt:
+        typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
+      createdAt: String(p['created_at']),
+    };
   });
 
   const rawMembers = parseJsonArray<Record<string, unknown>>(row['members_json'] as string);

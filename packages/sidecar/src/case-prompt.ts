@@ -13,7 +13,7 @@ import {
   type ReplyPostLike,
   type StaticGuideInput,
 } from '@ovsr/drivers';
-import type { CaseDetailView, PostView, StoreHandle } from '@ovsr/store';
+import type { BlindVisibilityContext, CaseDetailView, PostView, StoreHandle } from '@ovsr/store';
 import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
 
@@ -126,13 +126,14 @@ function postTextSummaryForRef(post: PostView): string | null {
   return null;
 }
 
-/** 仅在非盲审 ask_reply 中解析数字 refs（#12 / 12），逐帖核验同案外部可见性并转换为 ReplyPostLike。 */
+/** 仅在非盲审 ask_reply 中解析数字 refs（#12 / 12），逐帖核验同案 Worker 可见性并转换为 ReplyPostLike。 */
 function collectReferencedPostsForAskReply(params: {
   readonly caseDetail: CaseDetailView;
   readonly allVisibleReplies: readonly PostView[];
   readonly refs: readonly string[] | undefined;
+  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
 }): readonly ReplyPostLike[] {
-  const { caseDetail, allVisibleReplies, refs } = params;
+  const { caseDetail, allVisibleReplies, refs, isWorkerHidden } = params;
   if (!refs || refs.length === 0) return [];
   const postById = new Map<number, PostView>();
   for (const p of caseDetail.posts) postById.set(p.id, p);
@@ -144,6 +145,7 @@ function collectReferencedPostsForAskReply(params: {
   const seenRefIds = new Set<number>();
   const emittedPostIds = new Set<number>();
   const pushUnique = (item: ReplyPostLike): void => {
+    if (isWorkerHidden(item.id)) return;
     if (typeof item.id === 'number' && Number.isSafeInteger(item.id) && item.id > 0) {
       if (emittedPostIds.has(item.id)) return;
       emittedPostIds.add(item.id);
@@ -151,7 +153,7 @@ function collectReferencedPostsForAskReply(params: {
     out.push(item);
   };
   const appendPost = (post: PostView | undefined): void => {
-    if (!post || post.kind === 'control' || isPostBlindOrHidden(post)) return;
+    if (!post || post.kind === 'control' || isPostBlindOrHidden(post) || isWorkerHidden(post.id)) return;
     if (post.kind === 'reply' || post.kind === 'delivery') {
       pushUnique(toReplyPostLike(post));
     } else if (post.kind === 'question' || post.kind === 'note') {
@@ -176,7 +178,7 @@ function collectReferencedPostsForAskReply(params: {
     if (seenRefIds.size > ASK_REPLY_MAX_NUMERIC_REFS) break;
 
     const post = postById.get(postId);
-    if (!post || post.kind === 'control' || isPostBlindOrHidden(post)) continue;
+    if (!post || post.kind === 'control' || isPostBlindOrHidden(post) || isWorkerHidden(post.id)) continue;
 
     if (post.kind === 'gather') {
       const rawIds = post.payload['replyPostIds'];
@@ -185,15 +187,15 @@ function collectReferencedPostsForAskReply(params: {
         for (const rawRid of rawIds) {
           if (typeof rawRid !== 'number' || !Number.isSafeInteger(rawRid) || rawRid <= 0) continue;
           const child = postById.get(rawRid);
-          if (child && !isPostBlindOrHidden(child) && child.kind !== 'control') {
+          if (child && !isPostBlindOrHidden(child) && !isWorkerHidden(child.id) && child.kind !== 'control') {
             appendPost(child);
             expandedFromIds = true;
           }
         }
       }
-      if (!expandedFromIds && post.refPostId) {
+      if (!expandedFromIds && post.refPostId && !isWorkerHidden(post.refPostId)) {
         for (const rep of allVisibleReplies) {
-          if (rep.refPostId === post.refPostId && !isPostBlindOrHidden(rep)) {
+          if (rep.refPostId === post.refPostId && !isPostBlindOrHidden(rep) && !isWorkerHidden(rep.id)) {
             pushUnique(toReplyPostLike(rep));
             expandedFromIds = true;
           }
@@ -202,7 +204,7 @@ function collectReferencedPostsForAskReply(params: {
       if (!expandedFromIds && Array.isArray(post.payload['replies'])) {
         for (const entry of post.payload['replies']) {
           const liked = embeddedGatherReplyToLike(entry);
-          if (liked) pushUnique(liked);
+          if (liked && !isWorkerHidden(liked.id)) pushUnique(liked);
         }
       }
       continue;
@@ -284,15 +286,64 @@ function buildActionGuide(params: {
 function findDeliveryForReview(
   caseDetail: CaseDetailView,
   turnContext: ProtocolTurnContext | undefined,
+  isWorkerHidden: (postId: number | undefined | null) => boolean,
 ): DeliveryContextLike | null {
   const targetId = turnContext?.deliveryPostId ?? (caseDetail.currentV > 0 ? caseDetail.currentV : undefined);
-  if (!targetId) return null;
+  if (!targetId || isWorkerHidden(targetId)) return null;
   const post = caseDetail.posts.find((p) => p.id === targetId && p.kind === 'delivery');
-  if (!post) return null;
+  if (!post || isWorkerHidden(post.id)) return null;
   return {
     sourceRunId: post.sourceRunId ?? undefined,
     payload: post.payload,
   };
+}
+
+/** 按单个 gather 广播精确解析选中答卷（replyPostIds 优先 -> 独立 reply -> 历史仅内嵌 payload.replies）。 */
+function resolveGatherBroadcastReplies(params: {
+  readonly gatherPost: PostView;
+  readonly postById: ReadonlyMap<number, PostView>;
+  readonly allVisibleReplies: readonly PostView[];
+  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
+}): readonly ReplyPostLike[] {
+  const { gatherPost, postById, allVisibleReplies, isWorkerHidden } = params;
+  const rawIds = gatherPost.payload['replyPostIds'];
+  if (Array.isArray(rawIds) && rawIds.length > 0) {
+    const selected: ReplyPostLike[] = [];
+    const seen = new Set<number>();
+    for (const rawId of rawIds) {
+      if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0 || seen.has(rawId)) continue;
+      seen.add(rawId);
+      const post = postById.get(rawId);
+      if (post && !post.hidden && !post.blindPending && !isWorkerHidden(post.id)) {
+        selected.push(toReplyPostLike(post));
+      }
+    }
+    return selected;
+  }
+
+  const standalone = gatherPost.refPostId
+    ? allVisibleReplies
+        .filter(
+          (p) =>
+            p.refPostId === gatherPost.refPostId &&
+            !p.hidden &&
+            !p.blindPending &&
+            !isWorkerHidden(p.id),
+        )
+        .map(toReplyPostLike)
+    : [];
+  if (standalone.length > 0) {
+    return standalone;
+  }
+
+  // 兼容样本 B 等仅在 gather.payload.replies 保存公开评审意见的历史案（保留无有效 postId 的答卷）
+  const embeddedRaw = gatherPost.payload['replies'];
+  if (Array.isArray(embeddedRaw) && embeddedRaw.length > 0) {
+    return embeddedRaw
+      .map((entry) => embeddedGatherReplyToLike(entry))
+      .filter((item): item is ReplyPostLike => item !== null && !isWorkerHidden(item.id));
+  }
+  return [];
 }
 
 function collectVisibleRepliesForTurn(params: {
@@ -303,8 +354,10 @@ function collectVisibleRepliesForTurn(params: {
   readonly turnContext?: ProtocolTurnContext;
   readonly runInput: Record<string, unknown>;
   readonly isFormalBlind: boolean;
+  readonly workerVis: BlindVisibilityContext;
+  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
 }): readonly ReplyPostLike[] {
-  const { caseDetail, allVisibleReplies, stage, via, turnContext, runInput, isFormalBlind } = params;
+  const { caseDetail, allVisibleReplies, stage, via, turnContext, runInput, isFormalBlind, workerVis, isWorkerHidden } = params;
 
   // ask_return：优先透出对应 askPostId 的已公开 ask_gather 回复（合法发起 ask_peer 的回合绝非正式盲审）
   if (via === 'ask_return') {
@@ -314,7 +367,7 @@ function collectVisibleRepliesForTurn(params: {
         : turnContext?.solicitPostId;
     if (askPostId) {
       return allVisibleReplies
-        .filter((p) => p.refPostId === askPostId && !p.hidden && !p.blindPending)
+        .filter((p) => p.refPostId === askPostId && !p.hidden && !p.blindPending && !isWorkerHidden(p.id))
         .map(toReplyPostLike);
     }
   }
@@ -324,16 +377,23 @@ function collectVisibleRepliesForTurn(params: {
     return [];
   }
 
-  // ask_reply：默认不注入无关历史；仅按显式数字 refs（#N/N）展开同案外部可见非控制帖，复用既有预算与 runsDir 守卫
+  // ask_reply：默认不注入无关历史；仅按显式数字 refs（#N/N）展开同案 Worker 可见非控制帖
   if (via === 'ask_reply') {
     return collectReferencedPostsForAskReply({
       caseDetail,
       allVisibleReplies,
       refs: readStringArray(runInput['refs']),
+      isWorkerHidden,
     });
   }
 
-  // rework：透出对应广播（或最新有效评审 gather）的已公开答卷
+  const postById = new Map<number, PostView>();
+  for (const p of caseDetail.posts) postById.set(p.id, p);
+  for (const p of allVisibleReplies) {
+    if (!postById.has(p.id)) postById.set(p.id, p);
+  }
+
+  // rework：精确消费广播 gather 选中集（杜绝被替代旧答卷混入返工）与历史仅内嵌 replies 兼容路径
   if (stage === 'rework') {
     const broadcastId =
       turnContext?.broadcastPostId ??
@@ -343,36 +403,58 @@ function collectVisibleRepliesForTurn(params: {
       : [...caseDetail.posts]
           .reverse()
           .find((p) => p.kind === 'gather' && p.payload['kind'] !== 'ask_gather');
-    if (gatherPost) {
-      const standalone = gatherPost.refPostId
-        ? allVisibleReplies
-            .filter(
-              (p) =>
-                p.refPostId === gatherPost.refPostId &&
-                !p.hidden &&
-                !p.blindPending,
-            )
-            .map(toReplyPostLike)
-        : [];
-      if (standalone.length > 0) {
-        return standalone;
-      }
-      // 兼容样本 B 等仅在 gather.payload.replies 保存公开评审意见的历史案（保留无有效 postId 的答卷）
-      const embeddedRaw = gatherPost.payload['replies'];
-      if (Array.isArray(embeddedRaw) && embeddedRaw.length > 0) {
-        return embeddedRaw
-          .map((entry) => embeddedGatherReplyToLike(entry))
-          .filter((item): item is ReplyPostLike => item !== null);
-      }
-    }
-    return [];
+    return gatherPost
+      ? resolveGatherBroadcastReplies({ gatherPost, postById, allVisibleReplies, isWorkerHidden })
+      : [];
   }
 
-  // salon_turn / 持久非盲 consult 续聊：透出全部已公开（非隐藏）的回复（绕过 100 帖分页）
+  // salon_turn / 持久非盲 consult 续聊：按真实时间线合并广播选中集与公开回复（保序防旧发言挤出最新广播），并显式过滤未广播盲卷
   if (stage === 'salon_turn' || stage === 'consult') {
-    return allVisibleReplies
-      .filter((p) => !p.hidden && !p.blindPending)
-      .map(toReplyPostLike);
+    const latestGatherBySolicit = new Map<number, PostView>();
+    for (const p of caseDetail.posts) {
+      if (p.kind !== 'gather' || p.payload['kind'] === 'ask_gather' || p.refPostId === null) continue;
+      latestGatherBySolicit.set(p.refPostId, p);
+    }
+
+    const timeline: Array<{ readonly order: number; readonly subOrder: number; readonly item: ReplyPostLike }> = [];
+    const orderedGathers = [...latestGatherBySolicit.values()].sort((a, b) => a.id - b.id);
+    for (const gatherPost of orderedGathers) {
+      if (gatherPost.refPostId !== null && workerVis.unpublishedSolicitIds.has(gatherPost.refPostId)) {
+        continue;
+      }
+      const selected = resolveGatherBroadcastReplies({
+        gatherPost,
+        postById,
+        allVisibleReplies,
+        isWorkerHidden,
+      });
+      for (let idx = 0; idx < selected.length; idx += 1) {
+        timeline.push({ order: gatherPost.id, subOrder: idx, item: selected[idx]! });
+      }
+    }
+
+    for (const p of allVisibleReplies) {
+      if (p.hidden || p.blindPending || isWorkerHidden(p.id)) continue;
+      if (p.refPostId !== null) {
+        if (workerVis.unpublishedSolicitIds.has(p.refPostId)) continue;
+        if (latestGatherBySolicit.has(p.refPostId)) continue;
+      }
+      timeline.push({ order: p.id, subOrder: 0, item: toReplyPostLike(p) });
+    }
+
+    timeline.sort((a, b) => a.order - b.order || a.subOrder - b.subOrder);
+    const result: ReplyPostLike[] = [];
+    const seenIds = new Set<number>();
+    for (const entry of timeline) {
+      const id = entry.item.id;
+      if (typeof id === 'number') {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      result.push(entry.item);
+    }
+
+    return result;
   }
 
   return [];
@@ -399,9 +481,13 @@ export function buildMultiMemberPromptBundle(params: {
   readonly allowedAskTargets: readonly string[];
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
+  readonly access?: 'read' | 'write';
 }): PreparedPromptBundle & { readonly skipCaseSourceRun?: boolean } {
   const { store } = params;
-  // 永远以外部可见性视角（viewer='external'）读取案例详情，从存储层杜绝任何未公开盲审泄漏！
+  // B1 显式 Worker 盲审隔离上下文（不依赖外部视图 hidden 标志！）
+  const workerVis = store.getBlindVisibilityContext(params.caseId);
+  const isWorkerHidden = (postId: number | undefined | null): boolean =>
+    typeof postId === 'number' && !store.isPostVisibleToWorker(workerVis, postId);
   const caseDetail = store.queryCaseDetailAllPosts(params.caseId, { viewer: 'external' });
   const runDetail = store.queryRunDetail(params.runId, 'internal_gather');
 
@@ -448,7 +534,7 @@ export function buildMultiMemberPromptBundle(params: {
   const member = params.plan?.members.find((m) => m.id === params.memberId);
   const delivery =
     caseDetail && (stage === 'review' || stage === 'rework')
-      ? findDeliveryForReview(caseDetail, turnContext)
+      ? findDeliveryForReview(caseDetail, turnContext, isWorkerHidden)
       : null;
 
   const consultSolicitPost =
@@ -483,6 +569,8 @@ export function buildMultiMemberPromptBundle(params: {
         turnContext,
         runInput,
         isFormalBlind,
+        workerVis,
+        isWorkerHidden,
       })
     : [];
 
@@ -534,10 +622,13 @@ export function buildMultiMemberPromptBundle(params: {
   if (actionGuide) staticGuides.push(actionGuide);
 
   const priorityReplyPostId =
-    (via === 'ask_return' || stage === 'salon_turn') && replies.length > 0
-      ? replies[replies.length - 1]?.id
+    (via === 'ask_return' || stage === 'salon_turn' || stage === 'consult') && replies.length > 0
+      ? [...replies].reverse().find((r) => typeof r.id === 'number')?.id
       : undefined;
 
+  const effectiveAccess =
+    params.access ??
+    (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -547,6 +638,7 @@ export function buildMultiMemberPromptBundle(params: {
       title: caseDetail?.title,
       config,
     },
+    ...(effectiveAccess ? { access: effectiveAccess } : {}),
     delivery,
     replies,
     staticGuides,

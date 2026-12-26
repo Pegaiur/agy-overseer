@@ -11,7 +11,7 @@ import {
   deriveBoardLanes,
   normalizeConversationId,
   toConversationDomKey,
-  type ActiveConversationLane,
+  type ActiveFlatCard,
   type BoardLaneItem,
   type CaseGroupEntry,
   type ConversationLaneEntry,
@@ -36,7 +36,7 @@ export {
   deriveBoardLanes,
   normalizeConversationId,
   toConversationDomKey,
-  type ActiveConversationLane,
+  type ActiveFlatCard,
   type BoardLaneItem,
   type CaseGroupEntry,
   type ConversationLaneEntry,
@@ -56,7 +56,6 @@ export interface BoardViewSnapshot {
   readonly fullListReceived: boolean;
   readonly hasServerTools: boolean;
   readonly canUpdateModelContext: boolean;
-  readonly isWideLayout: boolean;
   readonly attachedContext: AttachedModelContextCapsule | null;
   readonly pendingContextDraft: HostContextDraft | null;
   readonly showAllHistory: boolean;
@@ -66,7 +65,7 @@ export interface BoardViewSnapshot {
   readonly activeDrawer: BoardDrawerKind;
   readonly activeCaseTab: BoardCaseTab;
   readonly activeRunTab: BoardRunTab;
-  readonly narrowDetailOpen: boolean;
+  readonly detailAnchorKey: string | null;
   readonly originCaseId: string | null;
   readonly originCaseTab: BoardCaseTab | null;
   readonly projectOptions: readonly BoardProjectOption[];
@@ -210,6 +209,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     cases,
     filters,
     selected,
+    detailAnchorKey: state.detailAnchorKey,
     conversationId: state.conversationId,
     showAllHistory: state.showAllHistory,
     unknownLoadedOnly: state.unknownLoadedOnly,
@@ -231,7 +231,6 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     fullListReceived: state.fullListReceived,
     hasServerTools: state.hasServerTools,
     canUpdateModelContext: state.canUpdateModelContext,
-    isWideLayout: state.isWideLayout,
     attachedContext: state.attachedContext ? freezeCloneValue(state.attachedContext) : null,
     pendingContextDraft: state.pendingContextDraft ? freezeCloneValue(state.pendingContextDraft) : null,
     showAllHistory: state.showAllHistory,
@@ -241,7 +240,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     activeDrawer: state.activeDrawer,
     activeCaseTab: state.activeCaseTab,
     activeRunTab: state.activeRunTab,
-    narrowDetailOpen: state.narrowDetailOpen,
+    detailAnchorKey: state.detailAnchorKey,
     originCaseId: state.originCaseId,
     originCaseTab: state.originCaseTab,
     projectOptions,

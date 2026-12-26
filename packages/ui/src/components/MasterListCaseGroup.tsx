@@ -2,7 +2,6 @@
 
 import type { KeyboardEvent } from 'react';
 import type { BoardRunProjection } from '@ovsr/protocol/ui';
-import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import {
   canStopCase,
   extractSuggestedActions,
@@ -20,14 +19,17 @@ import {
 } from '../reason-labels.ts';
 import type { CaseGroupEntry } from '../state-store.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
-import { AlertIcon, ChevronIcon, LockIcon, StopIcon } from './MasterListIcons.tsx';
+import { ActiveCardEyebrow, type ActiveCardEyebrowMeta } from './MasterListCards.tsx';
+import { AlertIcon, ChevronIcon, StopIcon } from './MasterListIcons.tsx';
 
 export interface CaseGroupCardProps {
   readonly entry: CaseGroupEntry;
   readonly caseSelected: boolean;
+  readonly caseIsAnchor: boolean;
+  readonly activeAnchorKey: string | null;
   readonly selectedRunId: string | null;
   readonly isHistory: boolean;
-  readonly isRunBlindHidden: (run: BoardRunProjection) => boolean;
+  readonly eyebrow?: ActiveCardEyebrowMeta;
   readonly onSelectCase: () => void;
   readonly onStopCase: () => void;
   readonly onCaseKeyDown: (ev: KeyboardEvent<HTMLElement>) => void;
@@ -57,8 +59,8 @@ function resolveRunDotClass(run: BoardRunProjection): string {
 interface NestedRunRowProps {
   readonly run: BoardRunProjection;
   readonly parentCaseId: string;
-  readonly blindHidden: boolean;
   readonly selected: boolean;
+  readonly isAnchor: boolean;
   readonly isHistoryRow: boolean;
   readonly onSelect: () => void;
   readonly onStop: () => void;
@@ -68,8 +70,8 @@ interface NestedRunRowProps {
 function NestedRunRow({
   run,
   parentCaseId,
-  blindHidden,
   selected,
+  isAnchor,
   isHistoryRow,
   onSelect,
   onStop,
@@ -77,23 +79,23 @@ function NestedRunRow({
 }: NestedRunRowProps) {
   const ephemeral = isEphemeralBoardRun(run);
   const statusTone = resolveRunStatusTone(run.status);
-  const summaryText = formatRunCardSummary(run, blindHidden);
-  const summaryTitle = blindHidden
-    ? undefined
-    : run.reason && !summaryText.includes(run.reason)
+  const summaryText = formatRunCardSummary(run);
+  const summaryTitle =
+    run.reason && !summaryText.includes(run.reason)
       ? `${summaryText} (${run.reason})`
       : summaryText;
+  const anchorKey = `run:${run.runId}`;
 
   return (
     <article
-      className={`ov-roster-row${selected ? ' is-selected' : ''}${blindHidden ? ' is-blind-hidden' : ''}${isHistoryRow ? ' is-history' : ''}`}
-      data-card-key={`run:${run.runId}`}
+      className={`ov-roster-row${selected ? ' is-selected' : ''}${isAnchor ? ' is-popover-anchor' : ''}${isHistoryRow ? ' is-history' : ''}`}
+      data-card-key={anchorKey}
+      data-anchor-key={anchorKey}
       data-run-id={run.runId}
       data-nested-run="true"
       data-parent-case-id={parentCaseId}
       data-status={run.status}
       data-ephemeral={String(ephemeral)}
-      data-blind-hidden={String(blindHidden)}
       tabIndex={0}
       aria-selected={selected}
       onClick={onSelect}
@@ -114,25 +116,15 @@ function NestedRunRow({
             {formatRunStatusLabel(run.status)}
           </span>
           {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
-          {blindHidden ? (
-            <span className="ov-badge ov-badge-blind">
-              <LockIcon />
-              盲审
-            </span>
-          ) : null}
-          {!blindHidden && typeof run.changedCount === 'number' && run.changedCount > 0 ? (
+          {typeof run.changedCount === 'number' && run.changedCount > 0 ? (
             <span className="ov-chip">
               {run.changedCount} 文件 (+{run.addedCount ?? 0}/-{run.deletedCount ?? 0})
             </span>
           ) : null}
         </div>
-        {blindHidden ? (
-          <div className="ov-roster-line2 ov-blind-notice">{BLIND_MASK_NOTICE}</div>
-        ) : (
-          <div className="ov-roster-line2" title={summaryTitle}>
-            {summaryText}
-          </div>
-        )}
+        <div className="ov-roster-line2" title={summaryTitle}>
+          {summaryText}
+        </div>
       </div>
 
       <div className="ov-roster-right">
@@ -163,9 +155,11 @@ function NestedRunRow({
 export function CaseGroupCard({
   entry,
   caseSelected,
+  caseIsAnchor,
+  activeAnchorKey,
   selectedRunId,
   isHistory,
-  isRunBlindHidden,
+  eyebrow,
   onSelectCase,
   onStopCase,
   onCaseKeyDown,
@@ -193,17 +187,20 @@ export function CaseGroupCard({
         ? null
         : `项目 ${caseItem.projectId} · rev=${caseItem.revision} · segment=${caseItem.segment}`;
   const summaryTitle = exitSummary ? exitSummary.rawTitle : (caseItem.reason ?? undefined);
+  const caseAnchorKey = `case:${caseItem.caseId}`;
 
   return (
     <div
-      className={`ov-case-group ov-case-state-${caseItem.state}${caseSelected ? ' has-head-selected' : ''}${entry.hasSelectedChild ? ' has-child-selected' : ''}${isHistory ? ' is-history' : ''}`}
+      className={`ov-case-group ov-case-state-${caseItem.state}${caseSelected ? ' has-head-selected' : ''}${entry.hasSelectedChild ? ' has-child-selected' : ''}${eyebrow?.isCurrentConv ? ' is-current-conv' : ''}${isHistory ? ' is-history' : ''}`}
       data-case-group={caseItem.caseId}
       data-case-state={caseItem.state}
       data-exit-class={exitDisplay?.exitClass}
+      data-current-conv={eyebrow ? String(eyebrow.isCurrentConv) : undefined}
     >
       <article
-        className={`ov-case-group-head${caseSelected ? ' is-selected' : ''}`}
-        data-card-key={`case:${caseItem.caseId}`}
+        className={`ov-case-group-head${caseSelected ? ' is-selected' : ''}${caseIsAnchor ? ' is-popover-anchor' : ''}`}
+        data-card-key={caseAnchorKey}
+        data-anchor-key={caseAnchorKey}
         data-case-id={caseItem.caseId}
         data-case-state={caseItem.state}
         data-revision={String(caseItem.revision)}
@@ -213,6 +210,7 @@ export function CaseGroupCard({
         onClick={onSelectCase}
         onKeyDown={onCaseKeyDown}
       >
+        {eyebrow ? <ActiveCardEyebrow card={eyebrow} /> : null}
         <div className="ov-case-group-top">
           <div className="ov-card-title-wrap">
             <span className="ov-card-title">{caseItem.title || caseItem.caseId}</span>
@@ -233,12 +231,6 @@ export function CaseGroupCard({
               </span>
             ) : caseItem.state === 'closed' ? (
               <span className="ov-badge ov-tone-neutral">已结案</span>
-            ) : null}
-            {caseItem.blindReviewPending ? (
-              <span className="ov-badge ov-badge-blind">
-                <LockIcon />
-                盲审保护
-              </span>
             ) : null}
           </div>
 
@@ -313,8 +305,8 @@ export function CaseGroupCard({
               key={run.runId}
               run={run}
               parentCaseId={caseItem.caseId}
-              blindHidden={isRunBlindHidden(run)}
               selected={selectedRunId === run.runId}
+              isAnchor={activeAnchorKey === `run:${run.runId}`}
               isHistoryRow={false}
               onSelect={() => onSelectRun(run.runId)}
               onStop={() => onStopRun(run.runId)}
@@ -330,7 +322,10 @@ export function CaseGroupCard({
                 data-action="toggle-case-runs"
                 data-case-id={caseItem.caseId}
                 aria-expanded={historicalExpanded}
-                onClick={onToggleHistoricalRuns}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleHistoricalRuns();
+                }}
               >
                 <span className="ov-roster-fold-left">
                   <ChevronIcon expanded={historicalExpanded} size={11} />
@@ -347,8 +342,8 @@ export function CaseGroupCard({
                       key={run.runId}
                       run={run}
                       parentCaseId={caseItem.caseId}
-                      blindHidden={isRunBlindHidden(run)}
                       selected={selectedRunId === run.runId}
+                      isAnchor={activeAnchorKey === `run:${run.runId}`}
                       isHistoryRow={true}
                       onSelect={() => onSelectRun(run.runId)}
                       onStop={() => onStopRun(run.runId)}

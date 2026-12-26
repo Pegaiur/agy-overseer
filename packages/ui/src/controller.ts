@@ -111,7 +111,7 @@ export interface BoardControllerOptions {
 }
 
 export type BoardHostStatePatch = Partial<
-  Pick<BoardState, 'hasServerTools' | 'canUpdateModelContext' | 'isWideLayout'>
+  Pick<BoardState, 'hasServerTools' | 'canUpdateModelContext'>
 >;
 
 export interface BoardController {
@@ -155,8 +155,8 @@ export interface BoardController {
   setActiveDrawer(drawer: BoardDrawerKind): void;
   setCaseTab(tab: BoardCaseTab): void;
   setRunTab(tab: BoardRunTab): void;
-  setNarrowDetailOpen(open: boolean): void;
-  goBackNarrow(): void;
+  closeDetail(): void;
+  goBackDetail(): void;
   notifyStatus(message: string | null): void;
   dismissBanner(kind: 'error' | 'status'): void;
 }
@@ -208,10 +208,6 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
         // 仅关闭未确认预览弹窗，保留 attachedContext 以便切回具备能力的视图时仍可显式清除宿主胶囊
         state.pendingContextDraft = null;
       }
-      changed = true;
-    }
-    if (patch.isWideLayout !== undefined && patch.isWideLayout !== state.isWideLayout) {
-      state.isWideLayout = patch.isWideLayout;
       changed = true;
     }
     if (changed) {
@@ -373,8 +369,8 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     setActiveDrawer: actions.setActiveDrawer,
     setCaseTab: actions.setCaseTab,
     setRunTab: actions.setRunTab,
-    setNarrowDetailOpen: actions.setNarrowDetailOpen,
-    goBackNarrow: actions.goBackNarrow,
+    closeDetail: actions.closeDetail,
+    goBackDetail: actions.goBackDetail,
     notifyStatus: actions.notifyStatus,
     dismissBanner: actions.dismissBanner,
   };

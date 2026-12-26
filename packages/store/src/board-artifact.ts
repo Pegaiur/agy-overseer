@@ -9,11 +9,7 @@ import {
 } from '@ovsr/protocol';
 import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
-import {
-  buildBlindVisibilityContext,
-  checkArtifactBlindBlock,
-  type VisibilityViewer,
-} from './visibility.ts';
+import { type VisibilityViewer } from './visibility.ts';
 
 export const BOARD_ARTIFACT_DEFAULT_LIMIT = 24_576 as const;
 export const BOARD_ARTIFACT_MIN_LIMIT = 4 as const;
@@ -165,25 +161,6 @@ export function queryBoardArtifactSliceRead(
     throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`, {
       reason: 'run_not_found',
     });
-  }
-
-  // 磁盘读取前必须先过盲审拦截！
-  const vis = buildBlindVisibilityContext(db, row.case_id);
-  const blocked = checkArtifactBlindBlock(vis, { runId: row.id }, viewer);
-  if (blocked) {
-    return {
-      kind: artifactKind,
-      runId: row.id,
-      status: row.status,
-      hidden: true,
-      blindPending: true,
-      offset: null,
-      nextOffset: null,
-      totalBytes: null,
-      hasMore: false,
-      content: null,
-      reason: blocked.reason,
-    };
   }
 
   const result = parseJsonObject(row.result_json);

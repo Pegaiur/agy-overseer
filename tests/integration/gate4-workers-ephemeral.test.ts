@@ -425,13 +425,11 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
     await waitUntil(() => store.queryRunStatus(blindSalon.runIds[0]!, 'internal_gather')?.status === 'completed');
     const p1Detail = store.queryRunDetail(blindSalon.runIds[0]!, 'internal_gather')!;
     assert.equal(p1Detail.binding['ephemeral'], false, '正常 salon_blind 首轮应为持久 seed');
-    await assert.rejects(
-      () => service.handleCall({ op: 'query', input: { view: 'reconcile', runId: blindSalon.runIds[0]! } }),
-      (err: unknown) =>
-        err instanceof ContractError &&
-        err.code === ERROR_CODES.STALE_CONTROL &&
-        err.reason === 'blind_review_pending',
-    );
+    const blindRec = (await service.handleCall({
+      op: 'query',
+      input: { view: 'reconcile', runId: blindSalon.runIds[0]! },
+    })) as { observedStatus: string };
+    assert.equal(blindRec.observedStatus, 'completed', '外部去硬锁后持久 salon_blind seed 允许离线 reconcile');
 
     // 6. Hermes memoryKey 互斥（同 project 域 BUSY/memory_busy）+ 独立盲审强制 run 域不冲突
     const h1 = (await service.handleCall({

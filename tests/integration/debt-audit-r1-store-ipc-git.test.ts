@@ -480,10 +480,9 @@ test('Wave 1 P0：binding-sync 委托权威冲突检查、名册双键拦截、�
       blindErr = e as ContractError;
     }
     assert.ok(blindErr instanceof ContractError && blindErr.code === ERROR_CODES.BUSY);
-    const blindErrJson = JSON.stringify({ message: blindErr.message, details: blindErr.details });
-    assert.equal(blindErrJson.includes(blindRunId), false, '盲审冲突错误绝不可泄漏隐藏 runId');
-    assert.equal(blindErrJson.includes('th-blind-secret'), false, '盲审冲突错误绝不可泄漏隐藏 threadId');
-    assert.equal(blindErrJson.includes('case-w1-blind'), false, '盲审冲突错误绝不可泄漏隐藏 caseId');
+    assert.deepEqual(blindErr.details?.['conflictingRunIds'], [blindRunId]);
+    assert.deepEqual(blindErr.details?.['conflictingCaseIds'], ['case-w1-blind']);
+    assert.equal(store.checkRunEligibleForWorkerSource(blindRunId).eligible, false);
 
     // 3) 名册双键（未出场成员同时声明 threadId=B + sessionKey=codex-thread:A）与自定义 sessionKey 首次绑定 A
     store.startMultiMemberCase({

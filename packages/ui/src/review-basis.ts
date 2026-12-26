@@ -283,14 +283,12 @@ export function formatReviewBasisDisplay(
 
 /**
  * 解析单条 Run 的 ReviewBasis 展示对象：
- * - blindHidden === true 严格短路返回 null（零计数/路径/reason/scopeGaps）；
  * - 缺失或非法 reviewBasis 返回 null，严禁伪造推断。
  */
 export function deriveRunReviewBasis(
   run: Pick<BoardRunProjection, 'access' | 'result'> | null | undefined,
-  blindHidden: boolean,
 ): ReviewBasisDisplay | null {
-  if (blindHidden || !run) return null;
+  if (!run) return null;
   const parsed = parseReviewBasis(run.result?.['reviewBasis']);
   if (!parsed) return null;
   return formatReviewBasisDisplay(parsed, { access: run.access });

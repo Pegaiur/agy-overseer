@@ -283,7 +283,7 @@ test('version.ts 严格校验 SemVer 2.0（禁纯数字预发布前导零）并�
   assert.equal(isValidSemver('01.2.3'), false);
 
   const synced = checkVersionSync();
-  assert.equal(synced.version, '5.2.2');
+  assert.equal(synced.version, '5.3.0');
 
   const brokenRepo = withTempDir('ovsr-bad-version-');
   try {

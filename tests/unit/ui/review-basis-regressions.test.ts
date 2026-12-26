@@ -101,7 +101,6 @@ test('P1-2 回归：postsIncomplete / detailStale 门禁优先，绝不将未同
   assert.equal(incompleteSummary.incompleteOrStale, true);
   assert.equal(incompleteSummary.currentDelivery, null);
   assert.equal(incompleteSummary.latestIneffectiveAttempt, null);
-  assert.equal(incompleteSummary.currentDeliveryBlindHidden, false);
   assert.ok(incompleteSummary.incompleteNotice?.includes('未完整续页'));
 
   const staleDetail = makeDetail(rl, {
@@ -244,7 +243,6 @@ test('P1-4 回归：补丁缺失/不可读或与清单计数矛盾时返回 patc
         },
       },
     }),
-    false,
   );
   const m1 = deriveRunDiffTabMode({
     run: { hasDiff: true, access: 'write' },
@@ -274,7 +272,6 @@ test('P1-4 回归：补丁缺失/不可读或与清单计数矛盾时返回 patc
         },
       },
     }),
-    false,
   );
   const m2 = deriveRunDiffTabMode({
     run: { hasDiff: false, access: 'write' },
@@ -293,7 +290,6 @@ test('P1-4 回归：补丁缺失/不可读或与清单计数矛盾时返回 patc
       runId: 'r-ua-empty',
       result: { reviewBasis: { kind: 'unavailable', reason: 'comparison_diff_unreadable' } },
     }),
-    false,
   );
   const m3 = deriveRunDiffTabMode({
     run: { hasDiff: true, access: 'write' },
@@ -323,7 +319,6 @@ test('P1-4 回归：补丁缺失/不可读或与清单计数矛盾时返回 patc
         },
       },
     }),
-    false,
   );
   const m4 = deriveRunDiffTabMode({
     run: { hasDiff: true, access: 'write' },
@@ -352,7 +347,6 @@ test('P1-4 回归：补丁缺失/不可读或与清单计数矛盾时返回 patc
         },
       },
     }),
-    false,
   );
   const m5 = deriveRunDiffTabMode({
     run: { hasDiff: true, access: 'write' },

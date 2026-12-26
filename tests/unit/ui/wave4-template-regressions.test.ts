@@ -244,14 +244,21 @@ test('回归 3（P1）：salon 隐式完成清票、已广播盲写不混入公�
   assert.equal(crossSeg.rows.find((r) => r.memberId === 'p2')?.status, 'spoken');
   assert.equal(crossSeg.rows.find((r) => r.memberId === 'adv')?.consented, false);
 
-  // 3c. 盲写首轮（尚无任何 salon_turn）-> phase='salon_blind' 且公开共识恒为 0
-  const blindFirstCase = makeCompactCase({ template: 'salon', segment: 1, blindReviewPending: false });
+  // 3c. 盲写首轮（活跃 blockingBlind.state='in_flight' 且尚无任何 salon_turn）-> phase='salon_blind' 且公开共识恒为 0
+  const blindFirstCase = makeCompactCase({
+    template: 'salon',
+    segment: 1,
+    blindReviewPending: true,
+    blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 29 },
+  });
   const blindFirst = deriveSalonConsensusMatrix(
     blindFirstCase,
     makeDetail(blindFirstCase, {
       members,
+      currentQ: 29,
       posts: [
-        makePost(30, blindFirstCase.caseId, 'reply', { stage: 'salon_blind', round: 1, explicitComplete: true, parsedAction: { ok: true, implicit: false, action: { action: 'complete' } } }, { segment: 1, fromMember: 'p1' }),
+        makePost(29, blindFirstCase.caseId, 'question', { kind: 'solicit', stage: 'salon_blind', independentReview: true }, { segment: 1, toMembers: ['p1', 'p2'] }),
+        makePost(30, blindFirstCase.caseId, 'reply', { stage: 'salon_blind', round: 1, explicitComplete: true, parsedAction: { ok: true, implicit: false, action: { action: 'complete' } } }, { segment: 1, fromMember: 'p1', refPostId: 29 }),
       ],
     }),
   );
@@ -303,13 +310,12 @@ test('回归 3（P1）：salon 隐式完成清票、已广播盲写不混入公�
     }),
   );
   assert.ok(pausedBeforePublic);
-  assert.equal(pausedBeforePublic.phase, 'salon_blind');
+  assert.equal(pausedBeforePublic.phase, 'salon_turn');
   assert.equal(pausedBeforePublic.consentedCount, 0);
   assert.deepEqual(
-    pausedBeforePublic.rows.map((r) => [r.memberId, r.status, r.blindMasked]),
-    [['p1', 'waiting', false], ['p2', 'waiting', false]],
+    pausedBeforePublic.rows.map((r) => [r.memberId, r.status]),
+    [['p1', 'waiting'], ['p2', 'waiting']],
   );
-  assert.equal(JSON.stringify(pausedBeforePublic).includes('SEALED_FAILED_BLIND_P1'), false);
 
   // 阶段 2：首轮失败重试广播后公开第 2 轮收敛 -> 真实 Store 仍保留旧卷 Q100 的 failed_incomplete，须正确显示 2/2（历史 Q100 不遮蔽、不泄漏）
   const retryCase = makeCompactCase({
@@ -323,8 +329,8 @@ test('回归 3（P1）：salon 隐式完成清票、已广播盲写不混入公�
   assert.equal(retryConverged.currentRound, 2);
   assert.equal(retryConverged.consentedCount, 2);
   assert.deepEqual(
-    retryConverged.rows.map((r) => [r.memberId, r.status, r.blindMasked, r.publicPostCount]),
-    [['p1', 'consented', false, 2], ['p2', 'consented', false, 2]],
+    retryConverged.rows.map((r) => [r.memberId, r.status, r.publicPostCount]),
+    [['p1', 'consented', 1], ['p2', 'consented', 1]],
   );
   assert.equal(JSON.stringify(retryConverged).includes('SEALED_FAILED_BLIND_P1'), false);
 
@@ -346,10 +352,53 @@ test('回归 3（P1）：salon 隐式完成清票、已广播盲写不混入公�
   assert.equal(midFailed.roundLabel, '中段盲写（未公开）');
   assert.equal(midFailed.consentedCount, 0);
   assert.deepEqual(
-    midFailed.rows.map((r) => [r.memberId, r.status, r.blindMasked]),
-    [['p1', 'blind_masked', true], ['p2', 'blind_masked', true]],
+    midFailed.rows.map((r) => [r.memberId, r.status]),
+    [['p1', 'waiting'], ['p2', 'error']],
   );
-  assert.equal(JSON.stringify(midFailed).includes('SEALED_MID_Q300_P1'), false);
+  // 闭案或 blockingBlind.state === null 且无活跃 salon_blind 运行时，绝不从历史未广播集合重新推导活跃盲写提示
+  const closedWithHistBlind = makeCompactCase({
+    template: 'salon',
+    state: 'closed',
+    segment: 3,
+    blockingBlind: { blocked: false, state: null, solicitPostId: null },
+  });
+  const closedMatrix = deriveSalonConsensusMatrix(
+    closedWithHistBlind,
+    makeDetail(closedWithHistBlind, {
+      config: { salonEnd: 'unanimous' },
+      currentQ: 300,
+      members: twoPeers,
+      posts: [
+        makePost(300, c.caseId, 'question', { kind: 'solicit', stage: 'salon_blind', independentReview: true }, { segment: 3, toMembers: ['p1', 'p2'] }),
+      ],
+      runs: [
+        { runId: 'r-old-blind', memberId: 'p1', adapter: 'agy-acp', segment: 3, triggerPostId: 300, status: 'completed' },
+      ],
+    }),
+  );
+  assert.ok(closedMatrix);
+  assert.equal(closedMatrix.phase, 'salon_turn');
+  assert.equal(closedMatrix.roundLabel, '已结案（无公开轮）');
+  assert.equal(closedMatrix.rows.some((r) => r.status === 'waiting'), true);
+
+  const nullStateActiveCase = makeCompactCase({
+    template: 'salon',
+    state: 'waiting',
+    segment: 3,
+    blockingBlind: { blocked: false, state: null, solicitPostId: null },
+  });
+  const nullStateMatrix = deriveSalonConsensusMatrix(
+    nullStateActiveCase,
+    makeDetail(nullStateActiveCase, {
+      config: { salonEnd: 'unanimous' },
+      currentQ: 300,
+      members: twoPeers,
+      posts: midPosts,
+      runs: midRuns,
+    }),
+  );
+  assert.ok(nullStateMatrix);
+  assert.equal(nullStateMatrix.phase, 'salon_turn');
 
   // 阶段 4：再次重开 Q400 广播并公开第 3 轮收敛 -> 真实 Store 仍保留旧卷 Q300 的 failed_incomplete，须恢复 2/2 且 Q100/Q300 保持封存
   const recCase = makeCompactCase({
@@ -379,7 +428,7 @@ test('回归 3（P1）：salon 隐式完成清票、已广播盲写不混入公�
   assert.equal(midRecovered.currentRound, 3);
   assert.equal(midRecovered.consentedCount, 2);
   assert.deepEqual(
-    midRecovered.rows.map((r) => [r.memberId, r.status, r.blindMasked, r.publicPostCount]),
-    [['p1', 'consented', false, 4], ['p2', 'consented', false, 4]],
+    midRecovered.rows.map((r) => [r.memberId, r.status, r.publicPostCount]),
+    [['p1', 'consented', 2], ['p2', 'consented', 2]],
   );
 });

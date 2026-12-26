@@ -361,7 +361,7 @@ test('Gate3-2：盲审齐卷前全 10 个 query 视图与 overseer_wait 零泄�
     const adv1ReplyPost = internalDetail.posts.find((p) => p.kind === 'reply' && p.fromMember === 'adv1')!;
     assert.ok(adv1ReplyPost);
 
-    // 逐一核验全 10 个 query 视图零泄漏
+    // 逐一核验全 10 个 query 视图去敌手硬锁后外部直接可见，同时保留 Worker 独立来源隔离
     const qProjects = await service.handleCall({ op: 'query', input: { view: 'projects', includeActivity: true, includeWorkers: true } });
     const qList = await service.handleCall({ op: 'query', input: { view: 'list', detail: 'compact' } });
     const qStatus = await service.handleCall({ op: 'query', input: { view: 'status', runId: adv1Ctrl.runId } });
@@ -376,67 +376,49 @@ test('Gate3-2：盲审齐卷前全 10 个 query 视图与 overseer_wait 零泄�
     const serializedAll = JSON.stringify({
       qProjects, qList, qStatus, qDetail, qArtByRun, qArtByPost, qReq, qCaseList, qCaseStatus, qCaseDetail,
     });
-    assert.equal(serializedAll.includes('TOP_SECRET_BLIND_ANSWER_ADV1'), false, '全部查询视图严禁泄漏盲审正文');
-    assert.equal(serializedAll.includes('SECRET_ACTIVITY_adv1'), false, '严禁泄漏盲审活动原文');
-    assert.equal(qArtByRun['hidden'], true);
-    assert.equal(qArtByRun['content'], null);
-    assert.equal(qArtByPost['hidden'], true);
-    assert.equal(qArtByPost['content'], null);
+    assert.equal(serializedAll.includes('TOP_SECRET_BLIND_ANSWER_ADV1'), true, '外部视图去硬锁后应直接返回盲审报告正文');
+    assert.equal(serializedAll.includes('SECRET_ACTIVITY_adv2'), true, '外部视图去硬锁后应直接返回在途盲审实时活动');
+    assert.equal(qArtByRun['hidden'], false);
+    assert.equal(String(qArtByRun['content'] ?? '').includes('TOP_SECRET_BLIND_ANSWER_ADV1'), true);
+    assert.equal(qArtByPost['hidden'], false);
+    assert.equal(String(qArtByPost['content'] ?? '').includes('TOP_SECRET_BLIND_ANSWER_ADV1'), true);
     assert.equal(qCaseStatus['blindReviewPending'], true);
     assert.equal((qCaseStatus['blockingBlind'] as { blocked?: boolean; state?: string })?.blocked, true);
     assert.equal((qCaseStatus['blockingBlind'] as { state?: string })?.state, 'in_flight');
+    // Worker 来源资格判定独立拦截未广播盲审 Run
+    assert.equal(store.checkRunEligibleForWorkerSource(adv1Ctrl.runId).eligible, false);
 
-    // reconcile 对隐藏盲审 Run 亦拒绝（STALE_CONTROL / blind_review_pending）
+    // reconcile 不再因盲审报 blind_review_pending（本例 fake 驱动仍报不支持适配器）
     await assert.rejects(
       () => service.handleCall({ op: 'query', input: { view: 'reconcile', runId: adv1Ctrl.runId } }),
-      (err: unknown) => err instanceof ContractError && err.reason === 'blind_review_pending',
+      (err: unknown) => err instanceof ContractError && err.reason !== 'blind_review_pending',
     );
 
-    // overseer_wait 在盲审未公开期间绝不泄露正文/预览
-    const waitBackend: WaitQueryBackend = {
-      async queryRequest(id) { return store.queryRequest(id); },
-      async queryRunStatus(id) { return store.queryRunStatus(id); },
-      async queryCaseStatus(id) { return store.queryCaseStatus(id); },
-    };
+    // overseer_wait 在盲审在途期间保留轻提示
     const waitRes = await runWaitOrchestrator(
       { targets: [{ kind: 'run', runId: adv1Ctrl.runId }, { kind: 'run', runId: adv2Ctrl.runId }], mode: 'any', timeoutSec: 1 },
-      { backend: waitBackend, signalsDir },
+      { backend: { queryRequest: async (id) => store.queryRequest(id), queryRunStatus: async (id) => store.queryRunStatus(id), queryCaseStatus: async (id) => store.queryCaseStatus(id) }, signalsDir },
     );
-    assert.equal(JSON.stringify(waitRes).includes('TOP_SECRET_BLIND_ANSWER_ADV1'), false);
-    assert.equal(JSON.stringify(waitRes).includes('SECRET_ACTIVITY_'), false);
-
-    // adv2 失败 -> 形成历史失败盲审（failed_incomplete）：持续封存，但 blockingBlind.blocked === false，不禁言后续顾问恢复！
+    assert.ok(waitRes);
+    // adv2 失败 -> failed_incomplete：外部 blindReviewPending=false/blocked=false，Worker 仍隔离
     adv2Ctrl.fail('network_error');
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
-
     const failedStatus = store.queryCaseStatus(started.caseId)!;
-    assert.equal(failedStatus.blindReviewPending, true, '失败盲审遗卷仍持续封存');
+    assert.equal(failedStatus.blindReviewPending, false);
     assert.equal(failedStatus.blockingBlind.state, 'failed_incomplete');
-    assert.equal(failedStatus.blockingBlind.blocked, false, '失败盲审遗卷绝不阻断后续顾问');
-
-    // 仍读取不到旧失败盲审的 adv1 产物
-    const artStillBlocked = (await service.handleCall({
-      op: 'query',
-      input: { view: 'artifact', runId: adv1Ctrl.runId },
-    })) as Record<string, unknown>;
-    assert.equal(artStillBlocked['hidden'], true);
-    assert.equal(artStillBlocked['content'], null);
-
-    // 可正常恢复后续顾问续谈（不受历史失败盲审禁言）
+    assert.equal(failedStatus.blockingBlind.blocked, false);
+    assert.equal(store.checkRunEligibleForWorkerSource(adv1Ctrl.runId).eligible, false);
+    const artVisible = (await service.handleCall({ op: 'query', input: { view: 'artifact', runId: adv1Ctrl.runId } })) as Record<string, unknown>;
+    assert.equal(artVisible['hidden'], false);
+    assert.equal(String(artVisible['content'] ?? '').includes('TOP_SECRET_BLIND_ANSWER_ADV1'), true);
     const resumed = (await service.handleCall({
       op: 'case',
-      input: {
-        action: 'resume',
-        requestId: 'req-g3-blind-resume',
-        caseId: started.caseId,
-        expectedRevision: failedStatus.revision,
-        next: 'continue',
-        targetMembers: ['adv2'],
-        message: 'follow up after failed blind consult',
-      },
-    })) as { state: string; runIds?: string[] };
+      input: { action: 'resume', requestId: 'req-g3-blind-resume', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], message: 'follow up after failed blind consult' },
+    })) as { state: string; runIds?: string[]; plan?: { reuseSolicitPostId?: number; kind?: string } };
     assert.equal(resumed.state, 'running');
     assert.equal(resumed.runIds?.length, 1);
+    assert.equal(resumed.plan?.kind, 'review');
+    assert.equal(resumed.plan?.reuseSolicitPostId, started.solicitPostId);
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

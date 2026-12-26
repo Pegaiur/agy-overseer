@@ -125,11 +125,9 @@ test('方案 B 混合视图：母 Case 聚合活跃/历史下属 Worker、历史
     showAllHistory: false,
   });
 
-  // 活跃泳道应含 4 条顶层条目：case-rev-1（聚合 runChildActive + 折叠 runChildDone）、runSingle、runOrphan、runClosedStrayActive
-  assert.equal(lanes.activeLanes.length, 1);
-  // 在途运行计数按实际在途下属 Worker 计（不把 running 母 Case 与其 activeRuns 叠加翻倍）：stray(1) + childAct(1) + single(1) + orphan(1) = 4
-  assert.equal(lanes.activeLanes[0]!.runningCount, 4);
-  const actEntries = lanes.activeLanes[0]!.entries;
+  // 活跃区平铺应含 4 张顶层卡片：case-rev-1（聚合 runChildActive + 折叠 runChildDone）、runSingle、runOrphan、runClosedStrayActive
+  assert.equal(lanes.activeCards.length, 4);
+  const actEntries = lanes.activeCards.map((c) => c.entry);
   assert.deepEqual(
     actEntries.map((e) => `${e.kind}:${e.id}`),
     [
@@ -175,7 +173,7 @@ test('方案 B 混合视图：母 Case 聚合活跃/历史下属 Worker、历史
     conversationId: 'conv-a',
     showAllHistory: false,
   });
-  assert.ok(runsOnly.activeLanes.every((l) => l.entries.every((e) => e.kind === 'run')));
+  assert.ok(runsOnly.activeCards.every((c) => c.entry.kind === 'run'));
   assert.ok(runsOnly.historyLanes.every((l) => l.entries.every((e) => e.kind === 'run')));
   assert.equal(runsOnly.totalHistoryCount, 2);
 });

@@ -7,11 +7,10 @@ import { resetBoardSessionState } from '../../../packages/ui/src/state-model.ts'
 import { captureRequestContext } from '../../../packages/ui/src/request-guard.ts';
 import { makeCase, makeCaseDetail, makeRun } from '../../support/ui-fixtures.ts';
 
-test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合，保留宿主能力与布局标志', () => {
+test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合，保留宿主能力标志', () => {
   const state = createInitialBoardState();
   state.hasServerTools = true;
   state.canUpdateModelContext = true;
-  state.isWideLayout = true;
   state.instanceId = 'sc-1';
   state.conversationId = 'conv-a';
   state.conversationContextEstablished = true;
@@ -54,10 +53,10 @@ test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合�
     error: null,
   });
   state.selected = { kind: 'run', id: 'r1' };
+  state.detailAnchorKey = 'case:c1';
   state.originCaseId = 'c1';
   state.originCaseTab = 'runs';
   state.detailError = 'boom';
-  state.narrowDetailOpen = true;
   state.unknownLoadedOnly = true;
   state.attachedContext = {
     key: 'run:r1',
@@ -93,17 +92,16 @@ test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合�
   assert.equal(state.incompleteCaseDetailIds.size, 0);
   assert.equal(state.artifactBuffers.size, 0);
   assert.equal(state.selected, null);
+  assert.equal(state.detailAnchorKey, null);
   assert.equal(state.originCaseId, null);
   assert.equal(state.originCaseTab, null);
   assert.equal(state.detailError, null);
-  assert.equal(state.narrowDetailOpen, false);
   assert.equal(state.unknownLoadedOnly, false);
   assert.equal(state.attachedContext, null);
   assert.equal(state.pendingContextDraft, null);
-  // 宿主能力与布局标志不受会话重置破坏
+  // 宿主能力标志不受会话重置破坏
   assert.equal(state.hasServerTools, true);
   assert.equal(state.canUpdateModelContext, true);
-  assert.equal(state.isWideLayout, true);
 });
 
 test('captureRequestContext：精确隔离 disposed / instanceId / conversationId / filterGeneration / 双侧分页代次', () => {

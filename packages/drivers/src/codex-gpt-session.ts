@@ -46,6 +46,7 @@ import {
   asRecord,
   buildCodexCurrentBinding,
   classifyCodexNotificationActivity,
+  classifyCodexRequestScope,
   computeCodexHardDeadlineAt,
   extractCodexRequestScopeIds,
   extractExplicitEphemeralFlag,
@@ -216,7 +217,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         : null;
     if (parsedAgentItem) agentItems.push(parsedAgentItem);
     const classified = classifyCodexNotificationActivity(msg.method, params, parsedAgentItem);
-    if (classified.resetsInteractionDenials) consecutiveInteractionDenials = 0;
+    if (classified.resetsInteractionDenials && !interactionLoopBroken) consecutiveInteractionDenials = 0;
     if (classified.countsAsActivity) {
       bumpActivity(true);
       if (classified.activityLabel) context.hooks?.onActivity?.(classified.activityLabel, undefined, msg.method);
@@ -224,7 +225,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
   };
 
   const recordInteractionDenial = (scope: { readonly threadId: string | null; readonly turnId: string | null }): void => {
-    if (sentTurnStart && threadId !== null && turnId !== null && scope.threadId === threadId && scope.turnId === turnId) {
+    if (sentTurnStart && threadId !== null && turnId !== null && classifyCodexRequestScope(scope, { threadId, turnId }) === 'match') {
       consecutiveInteractionDenials += 1;
       if (consecutiveInteractionDenials >= maxInteractionDenials && !interactionLoopBroken) {
         interactionLoopBroken = true;
@@ -240,6 +241,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       transport: mainConn.transport,
       req,
       threadId,
+      turnId,
       sentTurnStart,
       bufferingBeforeTurnId,
       extractScope: extractCodexRequestScopeIds,
@@ -575,9 +577,10 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       const turnStartTimeoutMs = preSendRpcTimeoutMs();
       if (turnStartTimeoutMs <= 0) return await finishPreStartDeadline();
 
-      // ④ turn/start（仅凭 RPC 响应确认 turnId；确权等待同样受外部 context.deadlineAt 裁剪）
+      // ④ turn/start（同步 onResponse 锁存 turnId 拦截同 chunk 错轮请求，同时保持缓冲直到按序排空）
       sentTurnStart = true;
       bufferingBeforeTurnId = true;
+      let confirmedTurnIdFromHook: string | null = null;
       let turnStartRes: unknown;
       try {
         turnStartRes = await mainConn.transport.request(
@@ -588,7 +591,16 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
             ...(requestedModel ? { model: requestedModel } : {}),
             ...(requestedEffort ? { effort: requestedEffort } : {}),
           },
-          { timeoutMs: turnStartTimeoutMs },
+          {
+            timeoutMs: turnStartTimeoutMs,
+            onResponse: (rawRes) => {
+              const cid = extractTurnIdFromStartResponse(rawRes);
+              if (cid && turnId === null) {
+                confirmedTurnIdFromHook = cid;
+                turnId = cid;
+              }
+            },
+          },
         );
       } catch (err) {
         const sawTurnStarted = bufferedPreTurnEvents.some(
@@ -606,7 +618,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         );
       }
 
-      const confirmedTurnId = extractTurnIdFromStartResponse(turnStartRes);
+      const confirmedTurnId = confirmedTurnIdFromHook ?? extractTurnIdFromStartResponse(turnStartRes);
       if (!confirmedTurnId) {
         return await finish(
           { status: 'unknown', reason: 'missing_turn_id', message: 'turn/start RPC 响应缺少 turnId，禁止凭通知冒认。', bindingPatch: currentBinding(false) },

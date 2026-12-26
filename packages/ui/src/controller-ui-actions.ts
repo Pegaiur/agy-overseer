@@ -4,7 +4,6 @@ import {
   BOARD_TOOL_NAMES,
   type BoardSceneResult,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHiddenWithDetail } from './blind-visibility.ts';
 import type { BoardControllerContext, BoardDetailLoader } from './controller-detail.ts';
 import { canStopCase, makeUiRequestId } from './formatters.ts';
 import { openAuxFileView } from './host-bridge.ts';
@@ -30,8 +29,8 @@ export interface BoardControlAndViewHandlers {
   setActiveDrawer(drawer: BoardDrawerKind): void;
   setCaseTab(tab: BoardCaseTab): void;
   setRunTab(tab: BoardRunTab): void;
-  setNarrowDetailOpen(open: boolean): void;
-  goBackNarrow(): void;
+  closeDetail(): void;
+  goBackDetail(): void;
   notifyStatus(message: string | null): void;
   dismissBanner(kind: 'error' | 'status'): void;
 }
@@ -53,14 +52,27 @@ export function createBoardControlAndViewHandlers(
 ): BoardControlAndViewHandlers {
   const { app, state, isDisposed, commitState, callBoardTool } = ctx;
 
-  function clearSelection(): void {
-    if (isDisposed() || state.selected === null) return;
+  function closeDetail(): void {
+    if (
+      isDisposed() ||
+      (state.selected === null &&
+        state.detailAnchorKey === null &&
+        state.originCaseId === null &&
+        state.originCaseTab === null &&
+        state.detailError === null)
+    ) {
+      return;
+    }
     state.selected = null;
+    state.detailAnchorKey = null;
     state.originCaseId = null;
     state.originCaseTab = null;
-    state.narrowDetailOpen = false;
     state.detailError = null;
     commitState();
+  }
+
+  function clearSelection(): void {
+    closeDetail();
   }
 
   async function stopRun(runId: string): Promise<void> {
@@ -183,13 +195,6 @@ export function createBoardControlAndViewHandlers(
     const runObj = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
     if (!runObj) return;
 
-    const parentDetail = state.caseDetails.get(runObj.caseId);
-    const parentCase = state.cases.find((c) => c.caseId === runObj.caseId) ?? parentDetail;
-    // 盲审硬拦截：统一走传递隐藏闭包，盲审隐藏 Run 严禁触发 fileView 或暴露路径
-    if (isRunBlindHiddenWithDetail(runObj, parentCase, parentDetail)) {
-      return;
-    }
-
     const authorizedPath = kind === 'report' ? runObj.reportPath : runObj.diffPath;
     if (typeof authorizedPath !== 'string' || authorizedPath.trim().length === 0) {
       state.statusBanner = `当前运行暂无已授权的${kind === 'report' ? '报告' : 'Diff'}文件路径。`;
@@ -274,24 +279,17 @@ export function createBoardControlAndViewHandlers(
     commitState();
   }
 
-  function setNarrowDetailOpen(open: boolean): void {
-    if (isDisposed() || state.narrowDetailOpen === open) return;
-    state.narrowDetailOpen = open;
-    commitState();
-  }
-
-  function goBackNarrow(): void {
+  function goBackDetail(): void {
     if (isDisposed()) return;
     if (state.selected?.kind === 'run' && state.originCaseId) {
       const targetCaseId = state.originCaseId;
       const restoreTab = state.originCaseTab;
+      state.originCaseId = null;
+      state.originCaseTab = null;
       void deps.selectCase(targetCaseId, { preserveTab: restoreTab });
       return;
     }
-    if (state.narrowDetailOpen) {
-      state.narrowDetailOpen = false;
-      commitState();
-    }
+    closeDetail();
   }
 
   function notifyStatus(message: string | null): void {
@@ -326,8 +324,8 @@ export function createBoardControlAndViewHandlers(
     setActiveDrawer,
     setCaseTab,
     setRunTab,
-    setNarrowDetailOpen,
-    goBackNarrow,
+    closeDetail,
+    goBackDetail,
     notifyStatus,
     dismissBanner,
   };

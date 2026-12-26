@@ -3,7 +3,6 @@
 import { ContractError, ERROR_CODES, isActiveRunStatus, isEphemeralRun } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
-import { buildBlindVisibilityContext, type BlindVisibilityContext } from './visibility.ts';
 
 export const CODEX_THREAD_KEY_PREFIX = 'codex-thread:' as const;
 
@@ -150,58 +149,11 @@ function classifyActiveConflictRows(rows: readonly ActiveConflictRow[]): {
   };
 }
 
-function collectBlindProtectedMemberIds(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  vis: BlindVisibilityContext,
-): ReadonlySet<string> {
-  const protectedMembers = new Set<string>();
-  if (!vis.blindReviewPending && !vis.blockingBlind.blocked) {
-    return protectedMembers;
-  }
-
-  const solicitIds = [...vis.unpublishedSolicitIds];
-  if (solicitIds.length > 0) {
-    const placeholders = solicitIds.map(() => '?').join(', ');
-    const solicitRows = db
-      .prepare(
-        `SELECT to_members_json FROM posts
-         WHERE case_id = ? AND id IN (${placeholders})`,
-      )
-      .all(caseId, ...solicitIds) as Array<{ to_members_json: string | null }>;
-    for (const row of solicitRows) {
-      for (const mId of parseJsonArray<string>(row.to_members_json)) {
-        if (typeof mId === 'string' && mId.length > 0) {
-          protectedMembers.add(mId);
-        }
-      }
-    }
-  }
-
-  const hiddenRunIds = [...vis.hiddenRunIds];
-  if (hiddenRunIds.length > 0) {
-    const placeholders = hiddenRunIds.map(() => '?').join(', ');
-    const hiddenRuns = db
-      .prepare(
-        `SELECT member_id FROM runs
-         WHERE case_id = ? AND id IN (${placeholders})`,
-      )
-      .all(caseId, ...hiddenRunIds) as Array<{ member_id: string }>;
-    for (const r of hiddenRuns) {
-      if (typeof r.member_id === 'string' && r.member_id.length > 0) {
-        protectedMembers.add(r.member_id);
-      }
-    }
-  }
-
-  return protectedMembers;
-}
-
 /**
  * 统一核验显式 sessionKey、已绑定 threadId、pendingThreadId 与 memoryKey 互斥：
  * 1. 同批重复校验（含裸键与 codex-thread:<id> 等价）；
- * 2. 活跃及未释放 Run（released_at IS NULL）冲突校验（同步查 case_id，盲审未公开 Run 抑制跨案关联与键回显）；
- * 3. 跨案保护：其他未闭案或含未释放 unknown 的闭案之持久历史 Run 与成员名册占用校验（透出前统一经盲审可见性核验公开资格）。
+ * 2. 活跃及未释放 Run（released_at IS NULL）冲突校验；
+ * 3. 跨案保护：其他未闭案或含未释放 unknown 的闭案之持久历史 Run 与成员名册占用校验。
  */
 export function checkSessionAndMemoryConflicts(
   db: SqliteDatabaseLike,
@@ -214,43 +166,6 @@ export function checkSessionAndMemoryConflicts(
 
   const excludeRunId = options.excludeRunId;
   const currentCaseId = options.currentCaseId;
-
-  const blindVisCache = new Map<string, BlindVisibilityContext>();
-  const blindMemberCache = new Map<string, ReadonlySet<string>>();
-
-  const getBlindVis = (targetCaseId: string): BlindVisibilityContext => {
-    let ctx = blindVisCache.get(targetCaseId);
-    if (!ctx) {
-      ctx = buildBlindVisibilityContext(db, targetCaseId);
-      blindVisCache.set(targetCaseId, ctx);
-    }
-    return ctx;
-  };
-
-  const isRunBlindHidden = (targetCaseId: string, runId: string): boolean => {
-    const vis = getBlindVis(targetCaseId);
-    return vis.hiddenRunIds.has(runId);
-  };
-
-  const isRosterMemberBlindProtected = (
-    targetCaseId: string,
-    memberId: string | undefined,
-  ): boolean => {
-    const vis = getBlindVis(targetCaseId);
-    if (!vis.blindReviewPending && !vis.blockingBlind.blocked) {
-      return false;
-    }
-    let protectedSet = blindMemberCache.get(targetCaseId);
-    if (!protectedSet) {
-      protectedSet = collectBlindProtectedMemberIds(db, targetCaseId, vis);
-      blindMemberCache.set(targetCaseId, protectedSet);
-    }
-    if (typeof memberId === 'string' && memberId.length > 0 && protectedSet.has(memberId)) {
-      return true;
-    }
-    // 兜底：若存在阻断盲审但征询未指定成员名单，保守保护整案名册不外泄
-    return protectedSet.size === 0 && vis.blockingBlind.blocked;
-  };
 
   for (const item of items) {
     const { normSessionKey, threadIds, requiresCrossCaseCheck } = collectThreadCandidates(item);
@@ -378,14 +293,6 @@ export function checkSessionAndMemoryConflicts(
 
     if (mergedSessionConflicts.size > 0) {
       const allConflictRows = [...mergedSessionConflicts.values()];
-      if (allConflictRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
-        throwSessionBusy(
-          firstSessionKeyHit
-            ? '会话资源当前被未公开的盲审运行占用，暂不可复用。'
-            : 'Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。',
-          {},
-        );
-      }
       const classified = classifyActiveConflictRows(allConflictRows);
       const effectiveSessionKey =
         firstSessionKeyHit ?? `${CODEX_THREAD_KEY_PREFIX}${firstThreadIdHit!}`;
@@ -427,9 +334,6 @@ export function checkSessionAndMemoryConflicts(
         )
         .all(...(excludeRunId ? [memoryKey, excludeRunId] : [memoryKey])) as ActiveConflictRow[];
       if (activeMemRows.length > 0) {
-        if (activeMemRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
-          throwMemoryBusy('记忆资源当前被未公开的盲审运行占用，暂不可复用。', {});
-        }
         const classified = classifyActiveConflictRows(activeMemRows);
         throwMemoryBusy(
           classified.pureUnresolvedUnknown
@@ -495,9 +399,6 @@ export function checkSessionAndMemoryConflicts(
           const mKeyTid = extractCodexThreadIdFromKey(mKey, mAdapter);
           if (mKeyTid) mTids.add(mKeyTid);
           if (normSessionKey && mKey && mKey === normSessionKey) {
-            if (isRosterMemberBlindProtected(oc.id, mId)) {
-              throwSessionBusy('会话资源当前被未公开的盲审协作占用，暂不可复用。', {});
-            }
             throwSessionBusy(
               oc.sameCase
                 ? `session_key 归属同案其他成员名册：${normSessionKey}`
@@ -507,9 +408,6 @@ export function checkSessionAndMemoryConflicts(
           }
           const matchedTid = threadIds.find((tid) => mTids.has(tid));
           if (matchedTid) {
-            if (isRosterMemberBlindProtected(oc.id, mId)) {
-              throwSessionBusy('Codex 线程资源当前被未公开的盲审协作占用，暂不可复用。', {});
-            }
             throwSessionBusy(
               oc.sameCase
                 ? `Codex 线程归属同案其他成员名册：${matchedTid}`
@@ -564,10 +462,6 @@ export function checkSessionAndMemoryConflicts(
               : 'query_status';
 
           if (normSessionKey && rKey && rKey === normSessionKey) {
-            // 历史持久 Run 按命中 Run 本身的盲审隐藏态判定，避免旧失败盲审误遮同成员后续公开线程
-            if (isRunBlindHidden(oc.id, r.id)) {
-              throwSessionBusy('会话资源当前被未公开的盲审运行占用，暂不可复用。', {});
-            }
             throwSessionBusy(
               isUnresolvedUnknown
                 ? `session_key 当前仅被未释放 unknown 占位：${normSessionKey}；请先核实停稳后显式 release 再复用。`
@@ -585,9 +479,6 @@ export function checkSessionAndMemoryConflicts(
           }
           for (const tid of threadIds) {
             if (rBoundTid === tid || rPendingTid === tid || rKeyTid === tid) {
-              if (isRunBlindHidden(oc.id, r.id)) {
-                throwSessionBusy('Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。', {});
-              }
               throwSessionBusy(
                 isUnresolvedUnknown
                   ? `Codex 线程当前仅被未释放 unknown 占位：${tid}；请先核实停稳后显式 release 再复用。`

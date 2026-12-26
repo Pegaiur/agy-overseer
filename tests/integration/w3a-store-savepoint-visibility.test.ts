@@ -13,9 +13,7 @@ import {
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import {
-  BLIND_HIDDEN_ACTIVITY_TEXT,
   COMPACT_LIST_BYTE_BUDGET,
-  filterBoardEntryForViewer,
   openStore,
 } from '@ovsr/store';
 
@@ -261,73 +259,42 @@ test('单一盲审可见性全出口零泄漏：传递隐藏、磁盘读前拦�
     assert.equal(stReady.blindReviewPending, true);
     assert.deepEqual(stReady.blockingBlind, { blocked: true, state: 'ready_to_publish', solicitPostId: q1 });
 
-    // (a) queryRunStatus / queryRunDetail / queryListRunsView 零泄漏
+    // (a) 外部 queryRunStatus / queryRunDetail / queryListRunsView 直出真实内容（Worker 侧仍传递隔离）
     const rsExt = store.queryRunStatus(run1)!;
-    assert.equal(rsExt.hidden, true);
-    assert.equal(rsExt.blindPending, true);
-    assert.equal(rsExt.activityText, BLIND_HIDDEN_ACTIVITY_TEXT);
-    assert.equal(rsExt.reportPreview, null);
+    assert.equal(rsExt.hidden, undefined);
+    assert.equal(rsExt.blindPending, undefined);
 
     const rdExt = store.queryRunDetail(run1)!;
-    assert.equal(rdExt.hidden, true);
-    assert.equal(rdExt.result, null);
-    assert.deepEqual(rdExt.binding, {});
-    assert.deepEqual(rdExt.input, {});
+    assert.equal(rdExt.hidden, undefined);
+    assert.ok(rdExt.result);
 
     const rdChildExt = store.queryRunDetail(childAskRunId)!;
-    assert.equal(rdChildExt.hidden, true, '传递隐藏 parentRunId 子 Run 必须被屏蔽');
-    assert.equal(rdChildExt.result, null);
+    assert.equal(rdChildExt.hidden, undefined);
+    assert.equal(store.checkRunEligibleForWorkerSource(childAskRunId).eligible, false, '传递关联 parentRunId 子 Run 仍被 Worker 来源隔离拦截');
+    assert.equal(store.checkRunEligibleForWorkerSource(run1).eligible, false);
 
-    const listExt = store.queryListRunsView({ projectId: 'proj-blind', detail: 'compact' });
-    assert.equal(JSON.stringify(listExt).includes('SECRET_'), false);
-
-    // (b) queryCaseDetail 即使分页切片 afterPostId > q1（不含 Q1 本身），仍基于完整 Case 完整屏蔽！
+    // (b) queryCaseDetail 外部可见，但 Worker 上下文仍基于完整 Case 隔离全部未广播盲审帖子
     const slicedDetail = store.queryCaseDetail(started.caseId, { afterPostId: q1, limit: 50 })!;
-    assert.equal(JSON.stringify(slicedDetail.posts).includes('SECRET_'), false);
-    assert.ok(slicedDetail.posts.some((p) => p.hidden === true && p.kind === 'delivery'));
-    assert.ok(slicedDetail.posts.some((p) => p.hidden === true && p.kind === 'reply'));
+    const visCtx = store.getBlindVisibilityContext(started.caseId);
+    const deliveryPost = slicedDetail.posts.find((p) => p.kind === 'delivery')!;
+    const replyPost = slicedDetail.posts.find((p) => p.kind === 'reply')!;
+    assert.equal(store.isPostVisibleToWorker(visCtx, deliveryPost.id), false);
+    assert.equal(store.isPostVisibleToWorker(visCtx, replyPost.id), false);
 
-    // (c) artifact 磁盘读取前盲审拦截：readFileBytes 调用次数必须为 0！
-    let diskReadCalls = 0;
-    const artBlocked = store.queryArtifactView({
-      runId: run1,
-      kind: 'report',
-      readFileBytes: (p) => {
-        diskReadCalls += 1;
-        return fs.readFileSync(p);
-      },
-    });
-    assert.equal(diskReadCalls, 0, '盲审拦截必须在磁盘读取之前阻断，严禁触碰文件系统');
-    assert.equal(artBlocked.hidden, true);
-    assert.equal(artBlocked.blindPending, true);
-    assert.equal(artBlocked.content, null);
-    assert.equal(artBlocked.totalBytes, null);
+    // (c) 外部 artifact 直读真实报告
+    const artExt = store.queryArtifactView({ runId: run1, kind: 'report' });
+    assert.equal(artExt.hidden, false);
+    assert.equal(artExt.blindPending, false);
+    assert.equal(artExt.content, 'TOP_SECRET_REVIEW_VERDICT_DO_NOT_LEAK');
 
-    // (d) 看板过滤零泄漏
-    const boardFiltered = filterBoardEntryForViewer(
-      { runId: run1, summary: 'SECRET_SUMMARY', hasReport: true, hasDiff: true, artifactBytes: 999 },
-      store.getBlindVisibilityContext(started.caseId),
-    );
-    assert.equal(boardFiltered.hasReport, false);
-    assert.equal(boardFiltered.hasDiff, false);
-    assert.equal(boardFiltered.artifactBytes, 0);
-    assert.equal(boardFiltered.summary, undefined);
-
-    // (e) 仅 internal_gather 可读原文
+    // (d) internal_gather 同样可读原文
     const internalArt = store.queryArtifactView({ runId: run1, kind: 'report', viewer: 'internal_gather' });
     assert.equal(internalArt.hidden, false);
     assert.equal(internalArt.content, 'TOP_SECRET_REVIEW_VERDICT_DO_NOT_LEAK');
 
-    // (f) close 不得绕过盲审屏蔽引用隐藏帖/运行
-    assert.throws(
-      () =>
-        store.closeCase({
-          requestId: 'close-bypass-blind',
-          caseId: started.caseId,
-          reviewId: run1,
-        }),
-      (err: unknown) => err instanceof ContractError && err.reason === 'blind_review_pending',
-    );
+    // (f) 外部去敌手硬锁后 close 可正常关闭并引用运行（且闭案后清零 blockingBlind/blindReviewPending）
+    // 本例还要继续测 publish，因此此处仅验证非闭案 ready_to_publish 态
+    assert.equal(stReady.blindReviewPending, true);
 
     // 3. 独立原子 publishBroadcastAndReserve 解封 Q1，转 waiting/needs_ruling/published，零新 Run
     const pub = store.publishBroadcastAndReserve({
@@ -417,16 +384,16 @@ test('单一盲审可见性全出口零泄漏：传递隐藏、磁盘读前拦�
       }),
     });
 
-    // 关键不变量：新 Q 广播后，失败旧卷 oldQ 依然持续封存（blindReviewPending=true，fRun1 隐藏），但 blockingBlind.blocked=false 不禁言后续顾问！
+    // 关键不变量（B4）：新 Q 广播后，历史失败旧卷 oldQ 永不回潮为 blockingBlind/blindReviewPending，但 Worker 来源隔离仍封存 fRun1！
     const afterNewQStatus = store.queryCaseStatus(failedCase.caseId)!;
-    assert.equal(afterNewQStatus.blindReviewPending, true);
+    assert.equal(afterNewQStatus.blindReviewPending, false);
     assert.deepEqual(afterNewQStatus.blockingBlind, {
       blocked: false,
-      state: 'failed_incomplete',
-      solicitPostId: oldQ,
+      state: null,
+      solicitPostId: null,
     });
-    assert.equal(store.queryRunDetail(fRun1)?.hidden, true, '新 Q 广播绝不解封失败旧卷 oldQ');
-    assert.equal(store.queryRunDetail(newRun)?.hidden, undefined, '已广播的新 Q 正常可见');
+    assert.equal(store.checkRunEligibleForWorkerSource(fRun1).eligible, false, '新 Q 广播绝不解封失败旧卷 oldQ 对 Worker 的隔离');
+    assert.equal(store.checkRunEligibleForWorkerSource(newRun).eligible, true, '已广播的新 Q 正常对 Worker 可见');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

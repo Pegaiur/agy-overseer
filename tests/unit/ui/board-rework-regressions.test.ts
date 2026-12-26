@@ -16,12 +16,7 @@ import {
   type McpAppLike,
   type McpToolResultLike,
 } from '@ovsr/ui';
-import {
-  computeBlindHiddenSets,
-  extractLatestVisibleAskHumanQuestion,
-  isPostBlindHidden,
-  isRunBlindHidden,
-} from '../../../packages/ui/src/blind-visibility.ts';
+import { extractLatestVisibleAskHumanQuestion } from '../../../packages/ui/src/blind-visibility.ts';
 import {
   resolveCaseOccupancySummary,
   resolveRunExecutionSpecs,
@@ -117,7 +112,7 @@ test('回归 1：Run requested/observed 模型与 thought_level 严格分离不�
   assert.equal(spec2.observedEffort, 'medium');
 });
 
-test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery、R2 不误伤已公开 R1、且提取真实 parsedAction.action.question', () => {
+test('回归 2：去遮罩后直接提取最新 ask_human.question（含 parsedAction 与 question 派生帖）', () => {
   const detail: BoardCaseDetailProjection = {
     ...makeCase({
       caseId: 'case-r2-blind',
@@ -134,39 +129,8 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
     returnHolds: {},
     currentV: 1,
     currentQ: 20,
-    runs: [
-      {
-        runId: 'run-r1-public',
-        memberId: 'rev1',
-        adapter: 'agy-acp',
-        purpose: 'review',
-        triggerPostId: 10,
-        status: 'completed',
-      },
-      {
-        runId: 'run-r2-blind',
-        memberId: 'rev1',
-        adapter: 'agy-acp',
-        purpose: 'review',
-        triggerPostId: 20,
-        status: 'completed',
-      },
-    ],
+    runs: [],
     posts: [
-      {
-        id: 10,
-        caseId: 'case-r2-blind',
-        segment: 1,
-        kind: 'question',
-        fromMember: 'host',
-        toMembers: ['rev1'],
-        refPostId: null,
-        sourceRunId: null,
-        requestId: null,
-        payload: { independentReview: true, question: 'R1 征询' },
-        receipt: null,
-        createdAt: '2026-01-02T00:00:00.000Z',
-      },
       {
         id: 11,
         caseId: 'case-r2-blind',
@@ -189,34 +153,6 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         createdAt: '2026-01-02T00:01:00.000Z',
       },
       {
-        id: 12,
-        caseId: 'case-r2-blind',
-        segment: 1,
-        kind: 'gather',
-        fromMember: 'host',
-        toMembers: null,
-        refPostId: 10,
-        sourceRunId: null,
-        requestId: null,
-        payload: { kind: 'review_gather' },
-        receipt: null,
-        createdAt: '2026-01-02T00:02:00.000Z',
-      },
-      {
-        id: 20,
-        caseId: 'case-r2-blind',
-        segment: 1,
-        kind: 'question',
-        fromMember: 'host',
-        toMembers: ['rev1'],
-        refPostId: null,
-        sourceRunId: null,
-        requestId: null,
-        payload: { independentReview: true, question: 'R2 征询' },
-        receipt: null,
-        createdAt: '2026-01-02T00:03:00.000Z',
-      },
-      {
         id: 21,
         caseId: 'case-r2-blind',
         segment: 1,
@@ -226,75 +162,42 @@ test('回归 2：盲审屏蔽真实 question 派生帖与无 refPostId delivery�
         refPostId: 20,
         sourceRunId: 'run-r2-blind',
         requestId: null,
-        payload: { kind: 'ask_human', question: 'SECRET_R2_ASK_HUMAN_LEAK' },
+        payload: { kind: 'ask_human', question: 'LATEST_R2_ASK_HUMAN' },
         receipt: null,
         createdAt: '2026-01-02T00:04:00.000Z',
-      },
-      {
-        id: 22,
-        caseId: 'case-r2-blind',
-        segment: 1,
-        kind: 'delivery',
-        fromMember: 'rev1',
-        toMembers: null,
-        refPostId: null,
-        sourceRunId: 'run-r2-blind',
-        requestId: null,
-        payload: { summary: 'SECRET_R2_DELIVERY_LEAK' },
-        receipt: null,
-        createdAt: '2026-01-02T00:05:00.000Z',
       },
     ],
     workspaces: [],
   };
 
   assert.equal(
-    extractLatestVisibleAskHumanQuestion(detail.posts, detail, detail.runs),
+    extractLatestVisibleAskHumanQuestion(detail.posts),
+    'LATEST_R2_ASK_HUMAN',
+  );
+  assert.equal(
+    extractLatestVisibleAskHumanQuestion([detail.posts[0]!]),
     'REAL_PARSED_ACTION_QUESTION_R1',
   );
-
-  const blindSets = computeBlindHiddenSets(detail.posts, detail.runs, detail);
-  assert.equal(blindSets.unpublishedSolicitIds.has(10), false, 'R1 已 gather 公开，绝不可误伤');
-  assert.equal(blindSets.unpublishedSolicitIds.has(20), true);
-
-  const p11 = detail.posts.find((p) => p.id === 11)!;
-  const p21 = detail.posts.find((p) => p.id === 21)!;
-  const p22 = detail.posts.find((p) => p.id === 22)!;
-  assert.equal(
-    isPostBlindHidden(p11, detail, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
-    false,
-  );
-  assert.equal(
-    isPostBlindHidden(p21, detail, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
-    true,
-  );
-  assert.equal(
-    isPostBlindHidden(p22, detail, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
-    true,
-  );
-
-  assert.equal(
-    isRunBlindHidden(detail.runs[0]!, detail, blindSets.unpublishedSolicitIds),
-    false,
-    'R2 盲审严禁误伤已公开 R1 评审 Run',
-  );
-  assert.equal(isRunBlindHidden(detail.runs[1]!, detail, blindSets.unpublishedSolicitIds), true);
 });
 
-test('回归 3：onhostcontextchanged 增量切主题与同侧容器尺寸变更不触发无谓重排，仅跨 920px 断点提交状态', async () => {
+test('回归 3：onhostcontextchanged 增量切主题与容器尺寸变更原地生效不触发无谓重排，仅宿主能力变化提交状态', async () => {
   let storedHostCtx: HostContextLike = {
     theme: 'light',
     containerDimensions: { width: 800 },
   };
+  let allowModelContext = false;
   const app: McpAppLike = {
     async connect() {
       return {};
     },
     getHostCapabilities() {
-      return {};
+      return allowModelContext ? { updateModelContext: {} } : {};
     },
     getHostContext() {
       return storedHostCtx;
+    },
+    async updateModelContext() {
+      return { ok: true };
     },
   };
 
@@ -310,17 +213,19 @@ test('回归 3：onhostcontextchanged 增量切主题与同侧容器尺寸变更
     assert.equal(getCommitCount(), commitsAfterMount, '纯主题变更原地更新，无需触发控制器状态提交');
     assert.equal(Object.is(controller.getSnapshot(), snapBefore), true);
 
-    // 同侧宽度缩放（800 -> 860，未跨 920px 断点）不重排
+    // 任意容器宽度缩放（800 -> 860 -> 1280）由 CSS Grid 与 Popover 局部几何响应，不触发控制器状态提交
     storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 860 } };
     app.onhostcontextchanged?.({ containerDimensions: { width: 860 } });
-    assert.equal(getCommitCount(), commitsAfterMount, '同侧宽度变化不得触发重排');
+    win.innerWidth = 1280;
+    storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 1280 } };
+    app.onhostcontextchanged?.({ containerDimensions: { width: 1280 } });
+    assert.equal(getCommitCount(), commitsAfterMount, '纯容器宽度缩放不得触发控制器重排');
 
-    // 跨越 920px 断点时才提交并切宽屏
-    win.innerWidth = 980;
-    storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 980 } };
-    app.onhostcontextchanged?.({ containerDimensions: { width: 980 } });
-    assert.equal(getCommitCount(), commitsAfterMount + 1, '跨越 >=920px 断点才触发布局重排');
-    assert.equal(controller.getSnapshot().isWideLayout, true);
+    // 宿主 updateModelContext 能力变化时才提交状态
+    allowModelContext = true;
+    app.onhostcontextchanged?.({ containerDimensions: { width: 1280 } });
+    assert.equal(getCommitCount(), commitsAfterMount + 1, '宿主能力变化时才提交状态');
+    assert.equal(controller.getSnapshot().canUpdateModelContext, true);
   } finally {
     cleanup();
   }

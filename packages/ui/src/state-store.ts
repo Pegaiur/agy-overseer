@@ -48,7 +48,7 @@ export {
   getBoardViewSnapshot,
   normalizeConversationId,
   toConversationDomKey,
-  type ActiveConversationLane,
+  type ActiveFlatCard,
   type BoardLaneItem,
   type BoardViewSnapshot,
   type CaseGroupEntry,

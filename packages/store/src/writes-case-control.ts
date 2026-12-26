@@ -20,7 +20,6 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
-import { buildBlindVisibilityContext } from './visibility.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
 
@@ -304,19 +303,13 @@ export function closeCaseTx(
       );
     }
 
-    // 校验 acceptVersion 与 reviewId（绝不绕过盲审屏蔽；仅同案可见有效 delivery Post 更新 currentV，Run 引用不改 V）
-    const vis = buildBlindVisibilityContext(db, caseId);
+    // 校验 acceptVersion 与 reviewId（外部已去敌手硬锁，不再因盲审阻断闭案；仅同案有效 delivery Post 更新 currentV，Run 引用不改 V）
     let nextCurrentV = caseRow.current_v;
     let acceptedVersion: number | string | undefined;
     if (input.acceptVersion !== undefined) {
       if (typeof input.acceptVersion === 'number') {
         if (!Number.isSafeInteger(input.acceptVersion) || input.acceptVersion < 1) {
           throw new ContractError(ERROR_CODES.INVALID_INPUT, 'acceptVersion 若为数字必须为正安全整数。');
-        }
-        if (vis.hiddenPostIds.has(input.acceptVersion)) {
-          throw new ContractError(ERROR_CODES.STALE_CONTROL, 'acceptVersion 指向未公开盲审屏蔽帖，禁止绕过盲审。', {
-            reason: 'blind_review_pending',
-          });
         }
         const postRow = db
           .prepare(
@@ -345,11 +338,6 @@ export function closeCaseTx(
         acceptedVersion = postRow.id;
       } else if (typeof input.acceptVersion === 'string' && input.acceptVersion.trim().length > 0) {
         const refRunId = input.acceptVersion.trim();
-        if (vis.hiddenRunIds.has(refRunId)) {
-          throw new ContractError(ERROR_CODES.STALE_CONTROL, 'acceptVersion 指向未公开盲审屏蔽运行，禁止绕过盲审。', {
-            reason: 'blind_review_pending',
-          });
-        }
         const runRow = db
           .prepare(`SELECT id FROM runs WHERE id = ? AND case_id = ?`)
           .get(refRunId, caseId) as { id: string } | undefined;
@@ -371,11 +359,6 @@ export function closeCaseTx(
         if (!Number.isSafeInteger(input.reviewId) || input.reviewId < 1) {
           throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reviewId 若为数字必须为正安全整数。');
         }
-        if (vis.hiddenPostIds.has(input.reviewId) || vis.unpublishedSolicitIds.has(input.reviewId)) {
-          throw new ContractError(ERROR_CODES.STALE_CONTROL, 'reviewId 指向未公开盲审屏蔽帖，禁止绕过盲审。', {
-            reason: 'blind_review_pending',
-          });
-        }
         const revPost = db.prepare(`SELECT id FROM posts WHERE id = ? AND case_id = ?`).get(input.reviewId, caseId);
         if (!revPost) {
           throw new ContractError(ERROR_CODES.INVALID_INPUT, `reviewId=${input.reviewId} 不属于当前 Case。`);
@@ -383,11 +366,6 @@ export function closeCaseTx(
         reviewId = input.reviewId;
       } else if (typeof input.reviewId === 'string' && input.reviewId.trim().length > 0) {
         const revRunId = input.reviewId.trim();
-        if (vis.hiddenRunIds.has(revRunId)) {
-          throw new ContractError(ERROR_CODES.STALE_CONTROL, 'reviewId 指向未公开盲审屏蔽运行，禁止绕过盲审。', {
-            reason: 'blind_review_pending',
-          });
-        }
         const revRun = db.prepare(`SELECT id FROM runs WHERE id = ? AND case_id = ?`).get(revRunId, caseId);
         if (!revRun) {
           throw new ContractError(ERROR_CODES.INVALID_INPUT, `reviewId=${revRunId} 不属于当前 Case。`);

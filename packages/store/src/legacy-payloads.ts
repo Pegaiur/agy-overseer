@@ -203,3 +203,21 @@ export function stripEphemeralBindingForExternal(
     sessionKey: cleanSessionKey,
   };
 }
+
+/**
+ * 外部视角临时轮 input 剥离（单源复用：`queries.ts#queryRunDetailRead` 与 `board-projection.ts`）：
+ * 仅剥离 `input.threadId` 与 `codex-thread:` 前缀的 `input.sessionKey`，保留内部库值供规划器读取。
+ */
+export function stripEphemeralInputForExternal(
+  input: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const clean: Record<string, unknown> = { ...input };
+  delete clean['threadId'];
+  if (
+    typeof clean['sessionKey'] === 'string' &&
+    clean['sessionKey'].startsWith(CODEX_THREAD_KEY_PREFIX)
+  ) {
+    delete clean['sessionKey'];
+  }
+  return clean;
+}

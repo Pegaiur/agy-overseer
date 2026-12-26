@@ -395,24 +395,24 @@ test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、
       toolEvents: [{ id: 'tc-secret', title: 'read secret.env', status: 'running' }],
     });
 
-    // 外部 status / detail / list / case_detail 全部掩蔽盲审活动、toolEvents、turnId
+    // 外部 status / detail 已拆除盲审硬锁，真实活动、turnId 与诊断信息直出（Worker 隔离由独立入口把关）
     const extStatus = (await service.handleCall({
       op: 'query',
       input: { view: 'status', runId: blindRun1 },
     })) as Record<string, unknown>;
-    assert.equal(extStatus['hidden'], true);
-    assert.equal(extStatus['turnId'], null);
-    assert.equal(String(extStatus['activityText']).includes('绝密'), false);
+    assert.notEqual(extStatus['hidden'], true);
+    assert.equal(extStatus['turnId'], 'secret-turn-1');
+    assert.equal(String(extStatus['activityText']).includes('绝密'), true);
 
     const extDetail = (await service.handleCall({
       op: 'query',
       input: { view: 'detail', runId: blindRun1 },
     })) as Record<string, unknown>;
-    assert.equal(extDetail['hidden'], true);
-    assert.equal(extDetail['result'], null);
-    assert.equal(extDetail['turnId'], null);
+    assert.notEqual(extDetail['hidden'], true);
+    assert.equal(extDetail['turnId'], 'secret-turn-1');
+    assert.equal(store.checkRunEligibleForWorkerSource(blindRun1).eligible, false);
 
-    // 令 m1 带诊断信息失败，确认外部 detail 仍零泄漏 diagnosticMessage / originalReason
+    // 令 m1 带诊断信息失败，确认外部 detail 直出诊断信息
     fakeAgy.getController(blindRun1)!.settle({
       status: 'failed',
       reason: 'prompt_failed',
@@ -423,8 +423,7 @@ test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、
       op: 'query',
       input: { view: 'detail', runId: blindRun1 },
     })) as Record<string, unknown>;
-    assert.equal(extDetailAfterFail['result'], null);
-    assert.equal(JSON.stringify(extDetailAfterFail).includes('绝密失败诊断'), false);
+    assert.equal(JSON.stringify(extDetailAfterFail).includes('绝密失败诊断'), true);
 
     // 令 m2 完成使 Case 进入 waiting
     fakeAgy.getController(blindRun2)!.settle({ status: 'completed', reason: 'end_turn', reportText: 'm2 报告' });

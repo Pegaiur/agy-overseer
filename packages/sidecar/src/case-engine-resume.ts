@@ -101,11 +101,16 @@ export function buildReserveInputForResumePlan(params: {
     }
   }
 
-  const isReviewSolicit = plan.kind === 'review';
+  const reuseSolicitPostId =
+    typeof plan.reuseSolicitPostId === 'number' && plan.reuseSolicitPostId >= 1
+      ? plan.reuseSolicitPostId
+      : undefined;
+  const isReuseSolicit = reuseSolicitPostId !== undefined;
+  const isReviewSolicit = plan.kind === 'review' || isReuseSolicit;
   const isBlindSalonRetry =
     compiled.template === 'salon' &&
     (plan.stage === 'salon_blind' || plan.kind === 'review') &&
-    (plan.kind === 'review' || plan.kind === 'retry');
+    (plan.kind === 'review' || plan.kind === 'retry' || isReuseSolicit);
   // 盲咨恢复规划已由 resolveResumePlan 显式映射为 plan.kind === 'review'，普通 continue/answer_human/retry 绝不沿用初始 independentReview 强建盲审帖
   const isBlindSolicit = isReviewSolicit || isBlindSalonRetry;
   const stage: TurnStage = plan.stage;
@@ -115,9 +120,10 @@ export function buildReserveInputForResumePlan(params: {
     stage === 'consult' &&
     !isBlindSolicit &&
     !plan.consumeReturnHoldAskPostId;
-  const isNewSolicit = isBlindSolicit || isConsultOpenSolicit;
+  // B3：原 Q1 补缺卷绝不新建 triggerPost，亦不改写 current_q
+  const isNewSolicit = !isReuseSolicit && (isBlindSolicit || isConsultOpenSolicit);
   const isNonFormalReviewLoopReadOnly =
-    compiled.template === 'review_loop' && !plan.writesWorkspace && plan.kind !== 'review';
+    compiled.template === 'review_loop' && !plan.writesWorkspace && plan.kind !== 'review' && !isReuseSolicit;
   const triggerPayload: Record<string, unknown> = isBlindSolicit
     ? {
         kind: 'solicit',
@@ -126,6 +132,7 @@ export function buildReserveInputForResumePlan(params: {
         ...(isBlindSalonRetry ? { explicitReviewRetry: true } : {}),
         ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
         ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
+        ...(plan.round !== undefined ? { round: plan.round } : {}),
         ...(message ? { message } : {}),
       }
     : isConsultOpenSolicit
@@ -158,6 +165,11 @@ export function buildReserveInputForResumePlan(params: {
           : stage === 'implement'
             ? 'implement'
             : member.purpose;
+    const effectiveSolicitPostId = isReuseSolicit
+      ? reuseSolicitPostId
+      : plan.solicitPostId && !isNewSolicit && !isNonFormalReviewLoopReadOnly
+        ? plan.solicitPostId
+        : undefined;
     const turnContext: ProtocolTurnContext = {
       stage,
       ...(plan.consumeReturnHoldAskPostId ? { via: 'ask_return' as const } : {}),
@@ -165,9 +177,7 @@ export function buildReserveInputForResumePlan(params: {
       ...(plan.round !== undefined ? { round: plan.round } : {}),
       ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
       ...(plan.broadcastPostId ? { broadcastPostId: plan.broadcastPostId } : {}),
-      ...(plan.solicitPostId && !isNewSolicit && !isNonFormalReviewLoopReadOnly
-        ? { solicitPostId: plan.solicitPostId }
-        : {}),
+      ...(effectiveSolicitPostId !== undefined ? { solicitPostId: effectiveSolicitPostId } : {}),
     };
     const priorKeys = priorKeysByMember.get(member.id);
     const prep = prepareReservationSessionAndKeys({
@@ -185,6 +195,7 @@ export function buildReserveInputForResumePlan(params: {
       baseInputPayload: {
         brief: compiled.brief,
         resumeKind: plan.kind,
+        ...(isBlindSalonRetry ? { explicitReviewRetry: true } : {}),
         ...(message ? { resumeMessage: message } : {}),
         ...(plan.consumeReturnHoldAskPostId ? { askPostId: plan.consumeReturnHoldAskPostId } : {}),
       },
@@ -206,6 +217,22 @@ export function buildReserveInputForResumePlan(params: {
       turnContext,
     };
   });
+
+  if (isReuseSolicit) {
+    return {
+      caseId,
+      segment,
+      instanceId,
+      kind: 'resume',
+      stage,
+      cycle: plan.cycle,
+      existingTriggerPostId: reuseSolicitPostId,
+      setCurrentQ: false,
+      independentReview: true,
+      consumeReturnHoldAskPostId: plan.consumeReturnHoldAskPostId,
+      runs,
+    };
+  }
 
   const triggerPost: ReserveCaseRunsInput['triggerPost'] = isNewSolicit
     ? {

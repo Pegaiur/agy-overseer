@@ -23,6 +23,7 @@ import { spawnAgyProcess } from './agy-acp.ts';
 import {
   asRecord,
   checkThreadContinuity,
+  classifyCodexRequestScope,
   extractThreadIdFromPayload,
   isCodexThreadBusy,
   nonEmptyString,
@@ -516,11 +517,12 @@ export function buildCodexThreadStartParams(params: {
   };
 }
 
-/** 统一响应 Codex App-Server 服务端请求（跨线程校验、无头交互拒收计数与未知方法报错）。 */
+/** 统一响应 Codex App-Server 服务端请求（跨线程/跨轮校验、无头交互拒收计数与未知方法报错）。 */
 export async function dispatchCodexServerRequest(params: {
   readonly transport: AcpTransport;
   readonly req: JsonRpcRequestMessage;
   readonly threadId: string | null;
+  readonly turnId: string | null;
   readonly sentTurnStart: boolean;
   readonly bufferingBeforeTurnId: boolean;
   readonly extractScope: (raw: unknown) => { readonly threadId: string | null; readonly turnId: string | null };
@@ -529,17 +531,22 @@ export async function dispatchCodexServerRequest(params: {
   readonly onBufferInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
   readonly onRecordInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
 }): Promise<void> {
-  const { transport, req, threadId, sentTurnStart, bufferingBeforeTurnId } = params;
+  const { transport, req, threadId, turnId, sentTurnStart, bufferingBeforeTurnId } = params;
   const scope = params.extractScope(req.params);
-  if (scope.threadId !== null && threadId !== null && scope.threadId !== threadId) {
+  const scopeMatch = classifyCodexRequestScope(scope, { threadId, turnId });
+  if (scopeMatch === 'mismatch_thread') {
     await transport.sendError(req.id, -32602, 'Invalid params: threadId mismatch').catch(() => {});
+    return;
+  }
+  if (scopeMatch === 'mismatch_turn') {
+    await transport.sendError(req.id, -32602, 'Invalid params: turnId mismatch').catch(() => {});
     return;
   }
   if (params.isInteractive(req.method)) {
     params.onWarning(`interaction_unavailable:${req.method}`);
     if (sentTurnStart && threadId !== null) {
       if (bufferingBeforeTurnId) {
-        if (scope.threadId === threadId) params.onBufferInteractionDenial(scope);
+        params.onBufferInteractionDenial(scope);
       } else {
         params.onRecordInteractionDenial(scope);
       }

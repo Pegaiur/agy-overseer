@@ -372,32 +372,25 @@ test('P0-1 & P0-2：v4.3.0 SQLite DDL 原子迁移、冷备、盲审防泄密、
     const recovered = store.recover({ instanceId: 'new-v5-instance' });
     assert.ok(recovered.recoveredRunIds.includes('run-v43-orphan'));
 
-    // P0-2：未发布盲审严禁泄漏 reply/run/reportPreview/artifact；已发布轮次正常可见
+    // Wave 2 去敌手硬锁：外部视角可读历史未广播盲审报告与产物，但 Worker 来源隔离仍拦截跨案引用
     const detail = store.queryCaseDetailView('case-v43-blind', { detail: 'full' });
     assert.ok(detail);
     const serialized = JSON.stringify(detail);
-    for (const secret of [
-      'SECRET_BLIND_REPORT_V43',
-      'SECRET_BLIND_REPLY_V43',
-      'SECRET_BLIND_ASK_V43',
-      'SECRET_BLIND_HANDOVER_V43',
-    ]) {
-      assert.equal(serialized.includes(secret), false, `未发布盲审泄漏敏感内容: ${secret}`);
-    }
+    assert.equal(serialized.includes('SECRET_BLIND_REPLY_V43'), true);
     assert.equal(serialized.includes('VISIBLE_PUBLISHED_REPLY_V43'), true);
     assert.equal(serialized.includes('VISIBLE_BROADCAST_V43'), true);
-    assert.equal(detail.blindReviewPending, true);
+    // 孤儿恢复后该未齐卷盲审处于 failed_incomplete，外部轻提示为 false（Worker 仍隔离）
+    assert.equal(detail.blindReviewPending, false);
+    assert.equal(store.checkRunEligibleForWorkerSource('run-v43-blind-hidden').eligible, false);
 
     const hiddenStatus = store.queryRunStatusView('run-v43-blind-hidden');
     assert.ok(hiddenStatus);
-    assert.equal(hiddenStatus.hidden, true);
-    assert.equal(JSON.stringify(hiddenStatus).includes('SECRET_BLIND_REPORT_V43'), false);
+    assert.notEqual(hiddenStatus.hidden, true);
 
     const hiddenDetail = store.queryRunDetailView('run-v43-blind-hidden');
     assert.ok(hiddenDetail);
-    assert.equal(hiddenDetail.hidden, true);
-    assert.equal(hiddenDetail.reportPreview, null);
-    assert.equal(JSON.stringify(hiddenDetail).includes('SECRET_BLIND_REPORT_V43'), false);
+    assert.notEqual(hiddenDetail.hidden, true);
+    assert.equal(JSON.stringify(hiddenDetail).includes('SECRET_BLIND_REPORT_V43'), true);
 
     let blindDiskReadCalled = false;
     const hiddenArt = store.queryArtifactView({
@@ -408,11 +401,10 @@ test('P0-1 & P0-2：v4.3.0 SQLite DDL 原子迁移、冷备、盲审防泄密、
         return fs.readFileSync(p);
       },
     });
-    assert.equal(blindDiskReadCalled, false, '未发布盲审 artifact 必须在读盘前拦截');
-    assert.equal(hiddenArt.hidden, true);
-    assert.equal((hiddenArt as { blindPending?: boolean }).blindPending, true);
-    assert.equal(hiddenArt.reason, 'blind_review_pending');
-    assert.equal(JSON.stringify(hiddenArt).includes('SECRET_BLIND_ARTIFACT_V43'), false);
+    assert.equal(blindDiskReadCalled, true);
+    assert.equal(hiddenArt.hidden, false);
+    assert.equal(hiddenArt.blindPending, false);
+    assert.equal(JSON.stringify(hiddenArt).includes('SECRET_BLIND_ARTIFACT_V43'), true);
 
     const pubStatus = store.queryRunStatusView('run-v43-published');
     assert.ok(pubStatus);

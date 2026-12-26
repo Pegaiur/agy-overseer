@@ -606,8 +606,11 @@ test('R4-P1：盲咨一席 ask_human 另一席 failed 时保持 fault/partial_fa
     const res = engine.resumeCase({ requestId: 'req-r4-retry', caseId: bc.caseId, expectedRevision: st.revision });
     assert.equal(res.plan.kind, 'review');
     assert.equal(res.plan.stage, 'consult');
+    assert.equal(res.plan.reuseSolicitPostId, bc.solicitPostId);
+    assert.deepEqual(res.plan.targetMembers, ['c2']);
     await waitUntil(() => store.queryCaseStatus(bc.caseId)?.state === 'waiting');
-    assert.equal(store.queryCaseStatus(bc.caseId)?.exit?.reason, 'consult_gathered');
+    // 原 Q1 补跑保留 c1 既有的 ask_human 答卷，c2 补齐后齐卷收敛为 ask_human 裁决
+    assert.equal(store.queryCaseStatus(bc.caseId)?.exit?.reason, 'ask_human');
   } finally {
     await engine.disposeAll();
     store.close();

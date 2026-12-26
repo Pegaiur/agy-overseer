@@ -67,6 +67,8 @@ interface MutableScenario {
   workerWarnings?: string[];
 }
 
+const PREVIEW_WIDTH_PRESETS = [1440, 1200, 760, 420, 340] as const;
+
 /** 浏览器端离线预览引导入口（由 scripts/ui-preview.ts 经 esbuild 静态导入打包，零服务零持久化）。 */
 export function bootstrapPreviewBrowser(
   mountBoardFn: (options?: MountBoardOptions) => Promise<() => void>,
@@ -87,7 +89,7 @@ export function bootstrapPreviewBrowser(
 
     let activeScenarioId = scenarios[0]!.id;
     let activePresetId = themePresets[0]!.id;
-    let activeWidthPx = 1280;
+    let activeWidthPx: number = 1200;
     let activeContextMode: 'aux_pane' | 'global' = 'aux_pane';
     let currentCleanup: (() => void) | null = null;
     let currentApp: McpAppLike | null = null;
@@ -157,16 +159,6 @@ export function bootstrapPreviewBrowser(
       };
       const findRun = (id: string): BoardRunProjection | null => cloned.runPages.flatMap((p) => p).find((r) => r.runId === id) ?? null;
       const findCase = (id: string): BoardCompactCaseProjection | null => cloned.casePages.flatMap((p) => p).find((c) => c.caseId === id) ?? null;
-      const isLinkedBlindRun = (r: BoardRunProjection): boolean => {
-        const parent = findCase(r.caseId);
-        return Boolean(parent?.blockingBlind?.blocked && typeof r.triggerPostId === 'number' && r.triggerPostId === parent.blockingBlind.solicitPostId);
-      };
-      const maskBlindRun = <T extends BoardRunProjection>(r: T): T => ({
-        ...r, caseTitle: null, hidden: true, blindPending: true, visibilityReason: 'blind_review_pending',
-        preview: null, reportPreview: null, reportPath: null, diffPath: null, canOpenScene: false,
-      });
-      const guardListRuns = (runs: readonly BoardRunProjection[], returnedCaseIds: ReadonlySet<string>): BoardRunProjection[] =>
-        runs.map((r) => (isLinkedBlindRun(r) && !returnedCaseIds.has(r.caseId) ? maskBlindRun(r) : r));
       const slicePage = <T>(items: readonly T[], pageIdx: number, size: number, prefix: string) => {
         const startIdx = Math.max(0, pageIdx) * size;
         const endIdx = startIdx + size;
@@ -250,7 +242,7 @@ export function bootstrapPreviewBrowser(
             const matchedCases = filterCases(cloned.casePages.flatMap((p) => p), args);
             if (typeof args['cursor'] === 'string') {
               const { page, nextCursor } = slicePage(matchedRuns, Number(args['cursor'].replace('runs-page-', '')) - 1, runPageSize, 'runs-page-');
-              return listOk(nowIso, guardListRuns(page, new Set()), [], nextCursor, null, undefined, includeCatalog, matchedRuns.length, matchedCases.length);
+              return listOk(nowIso, page, [], nextCursor, null, undefined, includeCatalog, matchedRuns.length, matchedCases.length);
             }
             if (typeof args['casesCursor'] === 'string') {
               const { page, nextCursor } = slicePage(matchedCases, Number(args['casesCursor'].replace('cases-page-', '')) - 1, casePageSize, 'cases-page-');
@@ -258,7 +250,7 @@ export function bootstrapPreviewBrowser(
             }
             const rFirst = slicePage(matchedRuns, 0, runPageSize, 'runs-page-');
             const cFirst = slicePage(matchedCases, 0, casePageSize, 'cases-page-');
-            return listOk(nowIso, guardListRuns(rFirst.page, new Set(cFirst.page.map((c) => c.caseId))), cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings, includeCatalog, matchedRuns.length, matchedCases.length);
+            return listOk(nowIso, rFirst.page, cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings, includeCatalog, matchedRuns.length, matchedCases.length);
           }
 
           if (name === 'overseer_board_detail') {
@@ -267,8 +259,6 @@ export function bootstrapPreviewBrowser(
               const runId = typeof args['runId'] === 'string' ? args['runId'] : '';
               const targetRun = cloned.runDetails[runId] ?? findRun(runId);
               if (!targetRun) return errRes('NOT_FOUND', `未找到运行：${runId}`);
-              const isBlind = Boolean(targetRun.hidden || targetRun.blindPending || targetRun.visibilityReason === 'blind_review_pending' || isLinkedBlindRun(targetRun));
-              if (isBlind) return okRes({ kind: artifactKind, runId, hidden: true, blindPending: true, offset: null, nextOffset: null, totalBytes: null, hasMore: false, content: null } satisfies BoardArtifactSlice);
               const bytes = encoder.encode(cloned.artifacts[runId]?.[artifactKind] ?? '');
               const totalBytes = bytes.byteLength;
               const startOffset = Math.max(0, Math.min(totalBytes, typeof args['offset'] === 'number' ? Math.floor(args['offset']) : 0));
@@ -283,8 +273,7 @@ export function bootstrapPreviewBrowser(
                 return compact ? ({ ...compact, projectRoot: '/demo-workspace/overseer-demo', caseState: 'running', workspace: null } satisfies BoardRunDetailProjection) : null;
               })();
               if (!resolved) return errRes('NOT_FOUND', `未找到运行详情：${runId}`);
-              const needMask = Boolean(resolved.hidden || resolved.blindPending || resolved.visibilityReason === 'blind_review_pending' || isLinkedBlindRun(resolved));
-              return okRes(needMask ? maskBlindRun(resolved) : resolved);
+              return okRes(resolved);
             }
             if (typeof args['caseId'] === 'string') {
               const caseId = args['caseId'];
@@ -357,13 +346,12 @@ export function bootstrapPreviewBrowser(
       scenarioSelect.value = activeScenarioId;
       for (const [id, btn] of scenarioBtns.entries()) btn.setAttribute('aria-pressed', String(id === activeScenarioId));
       for (const [id, btn] of themeBtns.entries()) btn.setAttribute('aria-pressed', String(id === activePresetId));
-      wideBtn.setAttribute('aria-pressed', String(activeWidthPx >= 920));
-      narrowBtn.setAttribute('aria-pressed', String(activeWidthPx < 920));
+      for (const [widthPx, btn] of widthBtns.entries()) btn.setAttribute('aria-pressed', String(activeWidthPx === widthPx));
       auxCtxBtn.setAttribute('aria-pressed', String(activeContextMode === 'aux_pane'));
       globalCtxBtn.setAttribute('aria-pressed', String(activeContextMode === 'global'));
       const scHint = scenarios.find((s) => s.id === activeScenarioId)?.hint ?? '';
       const preset = getActivePreset();
-      hintEl.textContent = `[主题：${preset.description}] ${scHint}`;
+      hintEl.textContent = `[主题：${preset.description} · 视口 ${activeWidthPx}px] ${scHint}`;
     };
 
     const applyContextMode = (mode: 'aux_pane' | 'global'): void => {
@@ -466,13 +454,18 @@ export function bootstrapPreviewBrowser(
       themeBar.appendChild(btn);
     }
 
-    const wideBtn = makeBtn({ 'data-preview-width-btn': '1280' }, '宽屏 1280px', () => applyWidth(1280));
-    const narrowBtn = makeBtn({ 'data-preview-width-btn': '420' }, '窄栏 420px', () => applyWidth(420));
+    const widthBtns = new Map<number, PreviewEl>();
+    const widthBar = el('div', { class: 'ov-preview-actions', role: 'group', 'aria-label': '视口宽度预设' });
+    for (const widthPx of PREVIEW_WIDTH_PRESETS) {
+      const btn = makeBtn({ 'data-preview-width-btn': String(widthPx) }, `${widthPx}px`, () => applyWidth(widthPx));
+      widthBtns.set(widthPx, btn);
+      widthBar.appendChild(btn);
+    }
     const auxCtxBtn = makeBtn({ 'data-preview-context-mode': 'aux_pane' }, 'aux_pane (可挂载)', () => applyContextMode('aux_pane'));
     const globalCtxBtn = makeBtn({ 'data-preview-context-mode': 'global' }, 'global (仅复制)', () => applyContextMode('global'));
     const resetBtn = makeBtn({ 'data-preview-action': 'reset' }, '重置状态', () => { void mountScenario(activeScenarioId); });
     const controlsGroup = el('div', { class: 'ov-preview-actions' });
-    for (const ctrl of [scenarioSelect, wideBtn, narrowBtn, auxCtxBtn, globalCtxBtn, resetBtn]) controlsGroup.appendChild(ctrl);
+    for (const ctrl of [scenarioSelect, widthBar, auxCtxBtn, globalCtxBtn, resetBtn]) controlsGroup.appendChild(ctrl);
     topRow.appendChild(controlsGroup);
 
     const hintEl = el('p', { class: 'ov-preview-hint', 'data-preview-hint': 'true' }, '');

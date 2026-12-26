@@ -463,20 +463,20 @@ export async function handleMultiTemplateCaseStart(params: {
     })),
   };
 
-  // 若指定了 sourceRunId，启动前严格校验来源存在且未受盲审屏蔽（Fail-Closed）
+  // 若指定了 sourceRunId，启动前经 @ovsr/store 单源 Worker 来源资格判定拒绝未广播盲审来源（B1）
   if (compiled.sourceRunId) {
-    const srcRun = store.queryRunDetailView(compiled.sourceRunId, 'external');
-    if (!srcRun) {
-      throw new ContractError(
-        ERROR_CODES.NOT_FOUND,
-        `找不到指定的 sourceRunId：${compiled.sourceRunId}`,
-        { reason: 'source_run_not_found', details: { sourceRunId: compiled.sourceRunId } },
-      );
-    }
-    if (srcRun.hidden || srcRun.blindPending) {
+    const eligibility = store.checkRunEligibleForWorkerSource(compiled.sourceRunId);
+    if (!eligibility.eligible) {
+      if (eligibility.reason === 'source_run_not_found') {
+        throw new ContractError(
+          ERROR_CODES.NOT_FOUND,
+          `找不到指定的 sourceRunId：${compiled.sourceRunId}`,
+          { reason: 'source_run_not_found', details: { sourceRunId: compiled.sourceRunId } },
+        );
+      }
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
-        `来源运行 ${compiled.sourceRunId} 处于未公开盲审保护期，禁止引用。`,
+        `来源运行 ${compiled.sourceRunId} 归属未公开盲审征询，禁止作为 Worker 来源引用。`,
         { reason: 'blind_review_pending', details: { sourceRunId: compiled.sourceRunId } },
       );
     }

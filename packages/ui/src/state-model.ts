@@ -68,7 +68,6 @@ export interface BoardState {
   fullListReceived: boolean;
   hasServerTools: boolean;
   canUpdateModelContext: boolean;
-  isWideLayout: boolean;
   pollBackoffResetSeq: number;
   attachedContext: AttachedModelContextCapsule | null;
   pendingContextDraft: HostContextDraft | null;
@@ -79,7 +78,7 @@ export interface BoardState {
   activeDrawer: BoardDrawerKind;
   activeCaseTab: BoardCaseTab;
   activeRunTab: BoardRunTab;
-  narrowDetailOpen: boolean;
+  detailAnchorKey: string | null;
   originCaseId: string | null;
   originCaseTab: BoardCaseTab | null;
   loading: boolean;
@@ -147,7 +146,6 @@ export function createInitialBoardState(): BoardState {
     fullListReceived: false,
     hasServerTools: false,
     canUpdateModelContext: false,
-    isWideLayout: false,
     pollBackoffResetSeq: 0,
     attachedContext: null,
     pendingContextDraft: null,
@@ -158,7 +156,7 @@ export function createInitialBoardState(): BoardState {
     activeDrawer: 'none',
     activeCaseTab: 'overview',
     activeRunTab: 'overview',
-    narrowDetailOpen: false,
+    detailAnchorKey: null,
     originCaseId: null,
     originCaseTab: null,
     loading: false,
@@ -213,7 +211,7 @@ export function resetBoardTailPagination(state: BoardState): void {
 
 /**
  * 实例或会话上下文切换时单点重置全部会话态缓存、计数、选中态与 9 个内部集合，
- * 保留宿主能力/布局标志（hasServerTools / canUpdateModelContext / isWideLayout），杜绝手工漏清字段。
+ * 保留宿主能力标志（hasServerTools / canUpdateModelContext），杜绝手工漏清字段。
  */
 export function resetBoardSessionState(state: BoardState): void {
   state.filterGeneration += 1;
@@ -240,10 +238,10 @@ export function resetBoardSessionState(state: BoardState): void {
   state.incompleteCaseDetailIds.clear();
   state.artifactBuffers.clear();
   state.selected = null;
+  state.detailAnchorKey = null;
   state.originCaseId = null;
   state.originCaseTab = null;
   state.detailError = null;
-  state.narrowDetailOpen = false;
   state.unknownLoadedOnly = false;
   state.attachedContext = null;
   state.pendingContextDraft = null;

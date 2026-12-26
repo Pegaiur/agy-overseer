@@ -1,6 +1,5 @@
 // packages/ui/src/components/ReviewBasisSection.tsx — ReviewBasis 三态展示条/概览卡、Diff 空态分流面板与 Case 交付摘要共享组件
 
-import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import { formatAddedFileEntry, type ManifestDisclosure } from '../diff-manifest.ts';
 import {
   formatDeliveryAttemptReason,
@@ -298,20 +297,6 @@ function DeliveryAttemptCard({
     ? { 'data-delivery-ineffective': 'true' }
     : { 'data-delivery-current': 'true' };
 
-  if (attempt.blindHidden) {
-    return (
-      <div
-        className={`ov-delivery-block${isIneffective ? ' ov-delivery-ineffective' : ''}`}
-        {...blockAttr}
-        data-blind-masked="true"
-      >
-        <div className="ov-blind-shield">
-          🔒 {BLIND_MASK_NOTICE}（{isIneffective ? '最近一次未生效交付尝试' : '当前交付'}已屏蔽计数、路径与评审依据）
-        </div>
-      </div>
-    );
-  }
-
   const reasonText = formatDeliveryAttemptReason(attempt.reason);
   const stageMeta = [
     `#${attempt.postId}`,
@@ -429,13 +414,7 @@ export function CaseDeliverySummarySection({
         </div>
       ) : null}
 
-      {summary.currentDeliveryBlindHidden ? (
-        <div className="ov-delivery-block" data-delivery-current="true" data-blind-masked="true">
-          <div className="ov-blind-shield">
-            🔒 {BLIND_MASK_NOTICE}（当前有效交付已屏蔽计数、路径与评审依据）
-          </div>
-        </div>
-      ) : summary.currentDelivery ? (
+      {summary.currentDelivery ? (
         <DeliveryAttemptCard
           attempt={summary.currentDelivery}
           variant="current"

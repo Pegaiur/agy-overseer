@@ -1,4 +1,4 @@
-// packages/ui/src/components/MasterListIcons.tsx — 主列表零 emoji 内联矢量图标（停止、折叠箭头、盲审锁、告警与外链箭头）
+// packages/ui/src/components/MasterListIcons.tsx — 主列表零 emoji 内联矢量图标（停止、折叠箭头、告警与外链箭头）
 
 export function StopIcon({ size = 12 }: { readonly size?: number }) {
   return (
@@ -39,36 +39,6 @@ export function ChevronIcon({
         strokeWidth="1.75"
         strokeLinecap="round"
         strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
-export function LockIcon({ size = 11 }: { readonly size?: number }) {
-  return (
-    <svg
-      className="ov-icon ov-icon-lock"
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <rect
-        x="3.25"
-        y="7.25"
-        width="9.5"
-        height="6.5"
-        rx="1.5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-      />
-      <path
-        d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
       />
     </svg>
   );

@@ -1,12 +1,9 @@
 // tests/integration/wave2-3-drivers-hardening.test.ts — Wave 2 + Wave 3A 驱动侧与会话复用端到端集成回归
 
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import type { DriverStartContextPort } from '@ovsr/protocol';
 import {
@@ -16,80 +13,13 @@ import {
   createHermesAcpDriver,
 } from '@ovsr/drivers';
 import { openStore } from '@ovsr/store';
-import { fingerprintsEqual, planMemberSessionReuse } from '@ovsr/sidecar';
-
-interface InProcessChildApi {
-  readonly proc: ChildProcess;
-  readonly send: (msg: Record<string, unknown>) => void;
-  readonly exitClean: (code?: number) => void;
-}
-
-function createInProcessChild(
-  onMessage: (msg: Record<string, unknown>, api: InProcessChildApi) => void,
-): InProcessChildApi {
-  const stdin = new PassThrough();
-  const stdout = new PassThrough();
-  const stderr = new PassThrough();
-  const ee = new EventEmitter() as EventEmitter & {
-    stdin: PassThrough;
-    stdout: PassThrough;
-    stderr: PassThrough;
-    pid: number | undefined;
-    exitCode: number | null;
-    signalCode: NodeJS.Signals | null;
-    killed: boolean;
-    kill: () => boolean;
-  };
-  ee.stdin = stdin;
-  ee.stdout = stdout;
-  ee.stderr = stderr;
-  ee.pid = undefined;
-  ee.exitCode = null;
-  ee.signalCode = null;
-  ee.killed = false;
-
-  let closed = false;
-  const exitClean = (code = 0) => {
-    if (closed) return;
-    closed = true;
-    ee.exitCode = code;
-    stdout.end();
-    stderr.end();
-    queueMicrotask(() => {
-      ee.emit('exit', code, null);
-      ee.emit('close', code, null);
-    });
-  };
-  ee.kill = () => {
-    ee.killed = true;
-    exitClean(0);
-    return true;
-  };
-
-  const api: InProcessChildApi = {
-    proc: ee as unknown as ChildProcess,
-    send(msg) {
-      if (!closed) stdout.write(`${JSON.stringify(msg)}\n`);
-    },
-    exitClean,
-  };
-
-  let buf = '';
-  stdin.on('data', (chunk: Buffer) => {
-    buf += chunk.toString('utf8');
-    let nl = buf.indexOf('\n');
-    while (nl !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line.length > 0) {
-        onMessage(JSON.parse(line) as Record<string, unknown>, api);
-      }
-      nl = buf.indexOf('\n');
-    }
-  });
-  stdin.on('end', () => exitClean(0));
-  return api;
-}
+import {
+  buildMultiMemberPromptBundle,
+  fingerprintsEqual,
+  planMemberSessionReuse,
+  prepareSingleDispatchPromptContext,
+} from '@ovsr/sidecar';
+import { createInProcessChild, type InProcessChildApi } from '../support/in-process-child.ts';
 
 function makeBaseContext(
   adapter: 'agy-acp' | 'hermes-acp' | 'codex-gpt',
@@ -386,7 +316,9 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
     assert.ok(typeof outBreak.result?.['diagnosticMessage'] === 'string' && outBreak.result['diagnosticMessage'].length > 0);
     assert.ok(((outBreak.result?.['warnings'] as string[]) ?? []).includes('interaction_denial_limit_exceeded'));
     const wrongThreadResp = clientReplies.find((r) => r.id === 601);
+    const wrongTurnResp = clientReplies.find((r) => r.id === 602);
     assert.equal(wrongThreadResp?.error?.code, -32602, 'threadId 不一致必须回复 -32602');
+    assert.equal(wrongTurnResp?.error?.code, -32602, 'turnId 不一致必须回复 -32602');
 
     // 2. 进展重置计数 + 正常完成：2 次拒收 -> item/agentMessage/delta 重置 -> 再 2 次拒收（仍 < 3）-> turn/completed 正常完成
     const drvReset = createCodexGptDriver({
@@ -695,8 +627,159 @@ test('session-reuse 集成：Codex 历史非 auto 指纹忽略 mode 差异正常
     assert.equal(plan.contextMode, 'delta');
     assert.equal(plan.threadId, 'thr-legacy-1');
     assert.equal(plan.resumedFromRunId, 'run-legacy-mode');
+
+    // D-04 Sidecar 双入口显式透传 access 至 prepareCaseContext
+    const multiRo = buildMultiMemberPromptBundle({ store, caseId: started.caseId, segment: 1, runId: 'run-legacy-mode', memberId: 'm1', brief: 'ro', inlinePeerActive: false, allowedAskTargets: [], access: 'read' });
+    const multiWr = buildMultiMemberPromptBundle({ store, caseId: started.caseId, segment: 1, runId: 'run-legacy-mode', memberId: 'm1', brief: 'wr', inlinePeerActive: false, allowedAskTargets: [], access: 'write' });
+    const singleRo = prepareSingleDispatchPromptContext({ store, caseId: started.caseId, segment: 1, brief: 'ro', access: 'read' });
+    const singleWr = prepareSingleDispatchPromptContext({ store, caseId: started.caseId, segment: 1, brief: 'wr', access: 'write' });
+    assert.ok(multiRo.rawPrompt.includes(READONLY_TASK_BOUNDARY_HEADER));
+    assert.equal(multiWr.rawPrompt.includes(READONLY_TASK_BOUNDARY_HEADER), false);
+    assert.ok(singleRo.rawPrompt.includes(READONLY_TASK_BOUNDARY_HEADER));
+    assert.equal(singleWr.rawPrompt.includes(READONLY_TASK_BOUNDARY_HEADER), false);
   } finally {
     store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D-03 codex-gpt 作用域收口：错 turnId 回 -32602 无 warning、缺 ID 无冲突熔断、单边冲突拒收不计与缓冲保序终帧优先', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-d03-codex-'));
+  const runScope = async (
+    runId: string,
+    maxDenials: number,
+    onTurnStart: (api: InProcessChildApi, rpcId: unknown) => void,
+  ) => {
+    const replies: Array<{ id?: number; error?: { code?: number } }> = [];
+    const drv = createCodexGptDriver({
+      executable: '/mock/codex', resolveExe: () => '/mock/codex',
+      maxConsecutiveInteractionDenials: maxDenials, silenceWindowMs: 5_000, hardTimeoutMs: 5_000,
+      spawnFn: () => createInProcessChild((msg, api) => {
+        const m = String(msg['method'] ?? '');
+        if (!m && msg['id'] !== undefined) { replies.push(msg as { id?: number; error?: { code?: number } }); return; }
+        if (m === 'initialize') api.send({ jsonrpc: '2.0', id: msg['id'], result: {} });
+        else if (m === 'thread/start') api.send({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 't1', ephemeral: true } } });
+        else if (m === 'thread/read') api.send({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 't1', turns: [] } } });
+        else if (m === 'turn/start') onTurnStart(api, msg['id']);
+      }).proc,
+    });
+    const out = await (await drv.start(makeBaseContext('codex-gpt', dir, { runId, ephemeral: true, ephemeralTriState: 'ephemeral' }))).wait();
+    return { out, replies };
+  };
+  const sendReq = (api: InProcessChildApi, id: number, params: Record<string, unknown>) =>
+    api.send({ jsonrpc: '2.0', id, method: 'item/commandExecution/requestApproval', params });
+  const sendDone = (api: InProcessChildApi, text: string) => {
+    api.send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: 't1', turnId: 'u1', item: { id: 'a1', type: 'agentMessage', phase: 'final_answer', text } } });
+    api.send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 't1', turnId: 'u1', turn: { id: 'u1', status: 'completed' } } });
+  };
+  try {
+    // 1. 已确认轮错 turnId 与单边明确冲突（缺一 ID 另一 ID 不匹配）均回 -32602，零 warning 且不计入熔断
+    const r1 = await runScope('d03-mismatch', 2, (api, id) => {
+      api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } });
+      setImmediate(() => {
+        sendReq(api, 1, { threadId: 't1', turnId: 'u-other' });
+        sendReq(api, 2, { turnId: 'u-other' });
+        sendReq(api, 3, { threadId: 't-other' });
+        sendDone(api, 'clean');
+      });
+    });
+    assert.equal(r1.out.status, 'completed');
+    assert.deepEqual(r1.replies.map((r) => r.error?.code), [-32602, -32602, -32602]);
+    assert.equal((r1.out.result?.['warnings'] as string[] | undefined) ?? undefined, undefined);
+
+    // 2. 确权前 / 确权后：缺 threadId、缺 turnId、两者均缺且无冲突均纳入当前活跃轮熔断
+    for (const phase of ['pre', 'post'] as const) {
+      for (const [label, params] of [
+        ['no-thread', { turnId: 'u1' }],
+        ['no-turn', { threadId: 't1' }],
+        ['empty', {}],
+      ] as const) {
+        const res = await runScope(`d03-${phase}-${label}`, 2, (api, id) => {
+          const fire = () => { sendReq(api, 11, { ...params }); sendReq(api, 12, { ...params }); };
+          if (phase === 'pre') { fire(); api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } }); }
+          else { api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } }); setImmediate(fire); }
+        });
+        assert.equal(res.out.status, 'unknown', `${phase}/${label} 必须触发熔断`);
+        assert.equal(res.out.reason, 'interaction_unavailable', `${phase}/${label} reason`);
+      }
+    }
+
+    // 3. 缓冲拒收与真实进展交错保序（拒收 -> delta -> 拒收 不触达上限 2）且终帧优先（达上限后同批 turn/completed 胜出）
+    const rOrder = await runScope('d03-buf-order', 2, (api, id) => {
+      sendReq(api, 21, {});
+      api.send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'p' } });
+      sendReq(api, 22, { threadId: 't1' });
+      sendDone(api, 'ordered ok');
+      api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } });
+    });
+    assert.equal(rOrder.out.status, 'completed');
+    assert.equal(rOrder.out.reportText, 'ordered ok');
+    assert.equal(((rOrder.out.result?.['warnings'] as string[]) ?? []).includes('interaction_denial_limit_exceeded'), false);
+
+    const rTerm = await runScope('d03-buf-term', 2, (api, id) => {
+      sendReq(api, 31, {});
+      sendReq(api, 32, {});
+      sendDone(api, 'term wins');
+      api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } });
+    });
+    assert.equal(rTerm.out.status, 'completed');
+    assert.equal(rTerm.out.reportText, 'term wins');
+    assert.ok(((rTerm.out.result?.['warnings'] as string[]) ?? []).includes('interaction_denial_limit_exceeded'));
+
+    // 4. 同 chunk 回归：turn/start 确权响应与错 turnId 请求在同一 stdout 数据块到达 -> 同步锁存 turnId 回 -32602 且零 warning
+    const rSameChunk = await runScope('d03-same-chunk', 2, (api, id) => {
+      const chunk = [
+        JSON.stringify({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 41, method: 'item/commandExecution/requestApproval', params: { threadId: 't1', turnId: 'u-other' } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'item/commandExecution/requestApproval', params: { turnId: 'u-other' } }),
+        JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: 't1', turnId: 'u1', item: { id: 'a1', type: 'agentMessage', phase: 'final_answer', text: 'same chunk ok' } } }),
+        JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 't1', turnId: 'u1', turn: { id: 'u1', status: 'completed' } } }),
+      ].join('\n');
+      api.sendRaw(`${chunk}\n`);
+    });
+    assert.equal(rSameChunk.out.status, 'completed');
+    assert.equal(rSameChunk.out.reportText, 'same chunk ok');
+    assert.deepEqual(rSameChunk.replies.map((r) => r.error?.code), [-32602, -32602]);
+    assert.equal((rSameChunk.out.result?.['warnings'] as string[] | undefined) ?? undefined, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D-01 返工回归：hermes-acp 同 stdout chunk 交错（set_config_option ask 回包 -> workspace_session 变更 -> 省略策略局部数组）必然阻断', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-d01-chunk-'));
+  try {
+    const methods: string[] = [];
+    const driver = createHermesAcpDriver({
+      executable: '/mock/hermes',
+      spawnFn: () => createInProcessChild((msg, api) => {
+        const m = String(msg['method'] ?? '');
+        methods.push(m);
+        if (m === 'initialize') api.send({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 1, agentCapabilities: {} } });
+        else if (m === 'session/new') {
+          api.send({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'h-chunk', configOptions: [
+            { id: 'model', category: 'model', currentValue: 'anthropic:claude', options: [{ value: 'anthropic:claude' }] },
+            { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'workspace_session', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+          ] } });
+        } else if (m === 'session/set_config_option') {
+          const chunk = [
+            JSON.stringify({ jsonrpc: '2.0', id: msg['id'], result: { configOptions: [{ id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'ask', options: [{ value: 'ask' }, { value: 'workspace_session' }] }] } }),
+            JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'h-chunk', update: { sessionUpdate: 'config_option_update', configId: 'edit_approval_policy', value: 'workspace_session' } } }),
+            JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'h-chunk', update: { sessionUpdate: 'config_option_update', configOptions: [{ id: 'model', category: 'model', currentValue: 'anthropic:claude' }] } } }),
+          ].join('\n');
+          api.sendRaw(`${chunk}\n`);
+        } else if (m === 'session/close') {
+          api.send({ jsonrpc: '2.0', id: msg['id'], result: {} });
+          api.exitClean(0);
+        }
+      }).proc,
+    });
+    const out = await (await driver.start(makeBaseContext('hermes-acp', dir, { runId: 'run-d01-chunk', access: 'read', purpose: 'review' }))).wait();
+    assert.equal(out.status, 'blocked');
+    assert.equal(out.reason, 'readonly_policy_downgrade_failed');
+    assert.equal(out.preStartBlocked, true);
+    assert.equal(methods.includes('session/prompt'), false);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

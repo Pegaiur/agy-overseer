@@ -5,7 +5,6 @@ import type {
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
 } from '@ovsr/protocol/ui';
-import type { UiBlindHiddenSets } from '../blind-visibility.ts';
 import {
   deriveBlockingBlindVisual,
   deriveReviewLoopRail,
@@ -15,21 +14,20 @@ import {
 export interface CaseTemplateVisualsProps {
   readonly compact: BoardCompactCaseProjection;
   readonly full: BoardCaseDetailProjection | null;
-  readonly blindSets: UiBlindHiddenSets;
 }
 
-export function CaseTemplateVisuals({ compact, full, blindSets }: CaseTemplateVisualsProps) {
+export function CaseTemplateVisuals({ compact, full }: CaseTemplateVisualsProps) {
   const blindVisual = useMemo(
     () => deriveBlockingBlindVisual(compact, full),
     [compact, full],
   );
   const reviewRail = useMemo(
-    () => (full ? deriveReviewLoopRail(compact, full, blindSets) : null),
-    [compact, full, blindSets],
+    () => (full ? deriveReviewLoopRail(compact, full) : null),
+    [compact, full],
   );
   const salonMatrix = useMemo(
-    () => (full ? deriveSalonConsensusMatrix(compact, full, blindSets) : null),
-    [compact, full, blindSets],
+    () => (full ? deriveSalonConsensusMatrix(compact, full) : null),
+    [compact, full],
   );
 
   if (!blindVisual && !reviewRail && !salonMatrix) {
@@ -45,7 +43,7 @@ export function CaseTemplateVisuals({ compact, full, blindSets }: CaseTemplateVi
           data-blind-state={blindVisual.state}
         >
           <div className="ov-section-head">
-            <h4>🔒 盲审齐卷进度</h4>
+            <h4>盲审齐卷进度</h4>
             <span className={`ov-badge ov-tone-${blindVisual.stateTone}`}>
               {blindVisual.stateLabel}
             </span>
@@ -106,7 +104,7 @@ export function CaseTemplateVisuals({ compact, full, blindSets }: CaseTemplateVi
                   data-blind-seat={seat.memberId}
                   data-blind-seat-status={seat.status}
                 >
-                  🔒 {seat.memberId} · {seat.label}
+                  {seat.memberId} · {seat.label}
                 </span>
               ))}
             </div>
@@ -132,10 +130,9 @@ export function CaseTemplateVisuals({ compact, full, blindSets }: CaseTemplateVi
                     <span className="ov-rail-arrow" aria-hidden="true">→</span>
                   ) : null}
                   <div
-                    className={`ov-rail-node${node.blindHidden ? ' is-blind' : ''}`}
+                    className="ov-rail-node"
                     data-rail-node={node.code}
                     data-rail-kind={node.kind}
-                    data-blind-hidden={String(node.blindHidden)}
                   >
                     <div className="ov-rail-node-head">
                       <strong className="ov-mono">{node.code}</strong>
@@ -150,14 +147,13 @@ export function CaseTemplateVisuals({ compact, full, blindSets }: CaseTemplateVi
                           {node.seatCount} 席
                         </span>
                       ) : null}
-                      {node.blindHidden ? <span aria-label="盲审屏蔽">🔒</span> : null}
                     </div>
                     <div className="ov-rail-node-meta">
                       <span className="ov-seat-status">
                         <span className={`ov-status-dot ${node.dotClass}`} aria-hidden="true" />
                         <span>{node.statusLabel}</span>
                       </span>
-                      {!node.blindHidden && node.verdict && node.verdictLabel && node.verdictTone ? (
+                      {node.verdict && node.verdictLabel && node.verdictTone ? (
                         <span
                           className={`ov-badge ov-tone-${node.verdictTone}`}
                           data-rail-verdict={node.verdict}

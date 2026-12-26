@@ -559,6 +559,7 @@ export function buildPlannedAdvanceRunSpec(params: {
   readonly workspaceId: string | null;
   readonly turnContext: ProtocolTurnContext;
   readonly publishingSolicitPostId?: number;
+  readonly publishingSelectedRunIds?: ReadonlySet<string>;
 }): AdvanceRunReservationSpec {
   const prep = prepareReservationSessionAndKeys({
     store: params.ctx.store,
@@ -571,6 +572,7 @@ export function buildPlannedAdvanceRunSpec(params: {
     independentBlind: false,
     worktreesDir: params.ctx.worktreesDir,
     publishingSolicitPostId: params.publishingSolicitPostId,
+    publishingSelectedRunIds: params.publishingSelectedRunIds,
     baseInputPayload: { brief: params.ctx.plan.brief },
   });
   return {

@@ -24,6 +24,7 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { parseReturnHolds, refundReturnHold, serializeReturnHolds } from './return-holds.ts';
+import { publishBlindSolicitInTx } from './gather-broadcast.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import {
   reserveCaseRunsInCurrentTx,
@@ -36,6 +37,7 @@ import {
   findValidReviewGatherForDelivery,
   inspectPendingReturnHolds,
   loadEffectiveDeliveryForCase,
+  loadIncompleteBlindSolicit,
   loadLastFailedReviewMembers,
   loadLatestSegmentExitFact,
   loadSegmentConfirmedResumePlan,
@@ -77,6 +79,8 @@ export interface ResumeCaseResult {
   readonly plan: ResolvedResumePlan;
   readonly runIds?: readonly string[];
   readonly broadcastPostId?: number;
+  readonly incomplete?: boolean;
+  readonly missingMembers?: readonly string[];
   readonly replayed: boolean;
 }
 
@@ -140,6 +144,10 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         plan: r['plan'] as ResolvedResumePlan,
         ...(Array.isArray(r['runIds']) ? { runIds: r['runIds'] as string[] } : {}),
         ...(typeof r['broadcastPostId'] === 'number' ? { broadcastPostId: r['broadcastPostId'] } : {}),
+        ...(r['incomplete'] === true ? { incomplete: true } : {}),
+        ...(Array.isArray(r['missingMembers'])
+          ? { missingMembers: r['missingMembers'] as string[] }
+          : {}),
         replayed: true,
       };
     }
@@ -193,11 +201,21 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
     );
 
     const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, caseId);
-    const vis = buildBlindVisibilityContext(db, caseId);
+    const vis = buildBlindVisibilityContext(db, caseId, caseRow.state);
     const exitFact = loadLatestSegmentExitFact(db, caseId, caseRow.segment, caseRow.reason, caseRow.template, config);
     const lastDelivery = loadEffectiveDeliveryForCase(db, caseId, caseRow.current_v, vis);
     const validGatherForCurrentV = findValidReviewGatherForDelivery(db, caseId, lastDelivery?.postId ?? null);
     const lastFailedReviewMembers = loadLastFailedReviewMembers(db, caseId, lastDelivery?.postId ?? null, vis);
+    const solicitFlags = resolveCurrentSolicitFlags(db, caseId, caseRow.current_q, exitFact);
+    const incompleteBlindSolicit = loadIncompleteBlindSolicit(
+      db,
+      caseId,
+      vis,
+      exitFact,
+      lastDelivery,
+      caseRow.current_q,
+      solicitFlags,
+    );
 
     const allRuns = db
       .prepare(
@@ -274,7 +292,6 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         preRefundForPlan += currentHoldsMap[String(id)] ?? 0;
       }
     }
-    const solicitFlags = resolveCurrentSolicitFlags(db, caseId, caseRow.current_q, exitFact);
     const basePlanArgs = {
       plan,
       caseState: caseRow.state,
@@ -284,6 +301,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       unresolvedRunIds,
       exitFact,
       blockingBlind: vis.blockingBlind,
+      incompleteBlindSolicit,
       next: input.next,
       targetMembers: input.targetMembers,
       message: input.message,
@@ -331,72 +349,21 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       });
     }
 
-    // 2. publish 路径：在同笔原子事务内完成广播公开、转 waiting/needs_ruling/published，零新 Run
+    // 2. publish 路径：委托唯一事务内执行器 publishBlindSolicitInTx（核查零活跃直接 Run 与至少 1 份有效回复，支持局部公开）
     if (resolvedPlan.kind === 'publish' && resolvedPlan.solicitPostId) {
       const targetQ = resolvedPlan.solicitPostId;
-      const solicitRow = db
-        .prepare(`SELECT id, to_members_json, payload_json FROM posts WHERE id = ? AND case_id = ?`)
-        .get(targetQ, caseId) as { id: number; to_members_json: string | null; payload_json: string } | undefined;
-      if (!solicitRow) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到征询帖：${targetQ}`);
-      const sp = parseJsonObject(solicitRow.payload_json);
-      const deliveryPostId = typeof sp['deliveryPostId'] === 'number' ? sp['deliveryPostId'] : undefined;
-      const rawStage = typeof sp['stage'] === 'string' ? sp['stage'] : resolvedPlan.stage;
-      const pubStage: TurnStage =
-        rawStage === 'salon_blind' || rawStage === 'consult' || rawStage === 'review' ? rawStage : 'review';
-
-      const replyRows = db
-        .prepare(
-          `SELECT id, from_member, source_run_id, payload_json FROM posts
-           WHERE case_id = ? AND kind = 'reply' AND ref_post_id = ? ORDER BY id ASC`,
-        )
-        .all(caseId, targetQ) as Array<{ id: number; from_member: string; source_run_id: string | null; payload_json: string }>;
-
-      const replyPostIds = replyRows.map((r) => r.id);
-      const replies = replyRows.map((r) => ({
-        postId: r.id,
-        memberId: r.from_member,
-        runId: r.source_run_id,
-        payload: parseJsonObject(r.payload_json),
-      }));
-
-      const gatherRes = db
-        .prepare(
-          `INSERT INTO posts (
-             case_id, segment, kind, from_member, to_members_json,
-             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-           ) VALUES (?, ?, 'gather', NULL, ?, ?, NULL, NULL, ?, NULL, ?)`,
-        )
-        .run(
-          caseId,
-          caseRow.segment,
-          JSON.stringify(parseJsonArray<string>(solicitRow.to_members_json)),
-          targetQ,
-          JSON.stringify({
-            kind: 'gather',
-            solicitPostId: targetQ,
-            ...(deliveryPostId ? { deliveryPostId } : {}),
-            independentReview: true,
-            replyPostIds,
-            replies,
-          }),
-          now,
-        );
-      const broadcastPostId = Number(gatherRes.lastInsertRowid);
-      const nextRevision = caseRow.revision + 1;
-      const pubPlan: ResolvedResumePlan = { ...resolvedPlan, stage: pubStage, broadcastPostId };
-      const pubExit = buildProtocolExitFact({
-        class: 'needs_ruling',
-        reason: 'published',
-        anchor: {
-          stage: pubStage,
-          ...(deliveryPostId ? { deliveryPostId } : {}),
-          solicitPostId: targetQ,
-          broadcastPostId,
-        },
+      const published = publishBlindSolicitInTx(db, {
+        caseId,
+        segment: caseRow.segment,
+        revision: caseRow.revision,
+        solicitPostId: targetQ,
+        now,
       });
-
-      db.prepare(`UPDATE cases SET state = 'waiting', reason = 'published', revision = ?, updated_at = ? WHERE id = ?`)
-        .run(nextRevision, now, caseId);
+      const pubPlan: ResolvedResumePlan = {
+        ...resolvedPlan,
+        stage: published.stage,
+        broadcastPostId: published.broadcastPostId,
+      };
 
       const waitId = `${caseId}.s${caseRow.segment}`;
       const pubReceipt = {
@@ -405,16 +372,19 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         caseId,
         action: 'resume' as const,
         state: 'waiting' as const,
-        revision: nextRevision,
+        revision: published.nextRevision,
         segment: caseRow.segment,
         previousSegment: caseRow.segment,
         waitId,
         extraRuns: 0,
         next: 'publish' as const,
         plan: pubPlan,
-        broadcastPostId,
+        broadcastPostId: published.broadcastPostId,
+        ...(published.incomplete
+          ? { incomplete: true, missingMembers: published.missingMembers }
+          : {}),
         ...(normalizedReason ? { reason: normalizedReason } : {}),
-        exit: pubExit,
+        exit: published.exitFact,
       };
       db.prepare(
         `INSERT INTO posts (
@@ -424,14 +394,14 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       ).run(
         caseId,
         caseRow.segment,
-        broadcastPostId,
+        published.broadcastPostId,
         requestId,
         JSON.stringify({
           action: 'resume',
           canonicalIntent: intentStr,
           ...(normalizedReason ? { reason: normalizedReason } : {}),
           plan: pubPlan,
-          exit: pubExit,
+          exit: published.exitFact,
         }),
         JSON.stringify(pubReceipt),
         now,

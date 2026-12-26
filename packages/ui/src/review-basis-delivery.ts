@@ -1,4 +1,4 @@
-// packages/ui/src/review-basis-delivery.ts — Case 详情交付摘要纯解析（完整性门禁、盲审双保险、single 计数防碰撞与结算控制帖原因回溯）
+// packages/ui/src/review-basis-delivery.ts — Case 详情交付摘要纯解析（完整性门禁、single 计数防碰撞与结算控制帖原因回溯）
 
 import type {
   BoardCaseDetailProjection,
@@ -8,13 +8,6 @@ import type {
   BoardRunDetailProjection,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import {
-  computeBlindHiddenSets,
-  isPostBlindHidden,
-  isRunBlindHidden,
-  isRunBlindHiddenWithDetail,
-  type UiBlindHiddenSets,
-} from './blind-visibility.ts';
 import { extractManifestDisclosure, type ManifestDisclosure } from './diff-manifest.ts';
 import {
   formatReviewBasisDisplay,
@@ -31,7 +24,6 @@ export interface CaseDeliveryAttemptInfo {
   readonly cycle: number | null;
   readonly status: string | null;
   readonly reason: string | null;
-  readonly blindHidden: boolean;
   readonly basis: ReviewBasisDisplay | null;
   readonly disclosure: ManifestDisclosure | null;
 }
@@ -42,7 +34,6 @@ export interface CaseDeliverySummary {
   readonly incompleteOrStale: boolean;
   readonly incompleteNotice: string | null;
   readonly currentDelivery: CaseDeliveryAttemptInfo | null;
-  readonly currentDeliveryBlindHidden: boolean;
   readonly latestIneffectiveAttempt: CaseDeliveryAttemptInfo | null;
 }
 
@@ -55,7 +46,6 @@ export interface DeriveCaseDeliverySummaryInput {
     BoardCaseDetailProjection,
     'caseId' | 'template' | 'currentV' | 'posts' | 'runs' | 'blindReviewPending' | 'blockingBlind'
   > | null;
-  readonly blindSets?: UiBlindHiddenSets | null;
   readonly postsIncomplete?: boolean;
   readonly detailStale?: boolean;
   readonly runDetails?: Readonly<Record<string, BoardRunDetailProjection>>;
@@ -97,52 +87,14 @@ function isFailedDeliveryPost(
   return false;
 }
 
-function isDeliveryPostBlindHidden(params: {
-  readonly post: BoardPostProjection;
-  readonly compact: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>;
-  readonly full: Pick<
-    BoardCaseDetailProjection,
-    'blindReviewPending' | 'blockingBlind' | 'posts' | 'runs'
-  >;
-  readonly blindSets: UiBlindHiddenSets;
-  readonly embeddedRunById: ReadonlyMap<string, BoardEmbeddedCaseRun>;
-  readonly globalRunById: ReadonlyMap<string, BoardRunProjection>;
-}): boolean {
-  const { post, compact, full, blindSets, embeddedRunById, globalRunById } = params;
-  if (
-    isPostBlindHidden(
-      post,
-      compact,
-      blindSets.unpublishedSolicitIds,
-      blindSets.hiddenRunIds,
-      blindSets.hiddenPostIds,
-    )
-  ) {
-    return true;
-  }
-  for (const rid of extractDeliverySourceRunIds(post)) {
-    if (blindSets.hiddenRunIds.has(rid)) return true;
-    const embedded = embeddedRunById.get(rid);
-    if (embedded && isRunBlindHidden(embedded, compact, blindSets.unpublishedSolicitIds)) {
-      return true;
-    }
-    const globalRun = globalRunById.get(rid);
-    if (globalRun && isRunBlindHiddenWithDetail(globalRun, compact, full, blindSets)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function findExplicitAcceptedDeliveryPostId(
   posts: readonly BoardPostProjection[],
   currentV: number,
-  blindSets: UiBlindHiddenSets,
 ): number | null {
   if (currentV <= 0) return null;
   for (let i = posts.length - 1; i >= 0; i -= 1) {
     const p = posts[i]!;
-    if (p.kind !== 'control' || p.hidden === true || blindSets.hiddenPostIds.has(p.id)) continue;
+    if (p.kind !== 'control') continue;
     if (p.payload['action'] !== 'close') continue;
     const av = p.payload['acceptedVersion'];
     if (typeof av === 'number' && Number.isSafeInteger(av) && av === currentV) return av;
@@ -154,11 +106,10 @@ function resolveSettlementControlReasonForDelivery(
   posts: readonly BoardPostProjection[],
   deliveryPostId: number,
   sourceRunIds: readonly string[],
-  blindSets: UiBlindHiddenSets,
 ): string | null {
   for (let i = posts.length - 1; i >= 0; i -= 1) {
     const p = posts[i]!;
-    if (p.kind !== 'control' || p.hidden === true || blindSets.hiddenPostIds.has(p.id)) continue;
+    if (p.kind !== 'control') continue;
     const rawExit = p.payload['exit'];
     if (!rawExit || typeof rawExit !== 'object' || Array.isArray(rawExit)) continue;
     const exitObj = rawExit as Record<string, unknown>;
@@ -171,7 +122,6 @@ function resolveSettlementControlReasonForDelivery(
     const anchorRunId =
       readNonEmptyStr(anchorObj?.['sourceRunId']) ??
       readNonEmptyStr(anchorObj?.['triggerRunId']);
-    if (anchorRunId !== null && blindSets.hiddenRunIds.has(anchorRunId)) continue;
     const matched =
       anchorDeliveryId === deliveryPostId ||
       (anchorRunId !== null && sourceRunIds.includes(anchorRunId));
@@ -184,29 +134,11 @@ function resolveSettlementControlReasonForDelivery(
 
 function buildDeliveryAttemptInfo(params: {
   readonly post: BoardPostProjection;
-  readonly blindHidden: boolean;
   readonly posts: readonly BoardPostProjection[];
-  readonly blindSets: UiBlindHiddenSets;
   readonly embeddedRunById: ReadonlyMap<string, BoardEmbeddedCaseRun>;
   readonly globalRunById: ReadonlyMap<string, BoardRunProjection>;
 }): CaseDeliveryAttemptInfo {
-  const { post, blindHidden, posts, blindSets, embeddedRunById, globalRunById } = params;
-  if (blindHidden) {
-    return {
-      postId: post.id,
-      segment: post.segment,
-      fromMember: null,
-      sourceRunId: null,
-      stage: null,
-      cycle: null,
-      status: null,
-      reason: null,
-      blindHidden: true,
-      basis: null,
-      disclosure: null,
-    };
-  }
-
+  const { post, posts, embeddedRunById, globalRunById } = params;
   const candidateRunIds = extractDeliverySourceRunIds(post);
   const sourceRunId = candidateRunIds[0] ?? null;
   const embeddedRun = sourceRunId ? embeddedRunById.get(sourceRunId) : undefined;
@@ -221,7 +153,7 @@ function buildDeliveryAttemptInfo(params: {
   // 真实生产链路由结算控制帖写入裁决原因，unavailable.reason 独立留在 basis 证据区不混写
   const reason =
     readNonEmptyStr(post.payload['reason']) ??
-    resolveSettlementControlReasonForDelivery(posts, post.id, candidateRunIds, blindSets);
+    resolveSettlementControlReasonForDelivery(posts, post.id, candidateRunIds);
 
   return {
     postId: post.id,
@@ -232,7 +164,6 @@ function buildDeliveryAttemptInfo(params: {
     cycle: readNonNegativeInt(post.payload['cycle']),
     status: readNonEmptyStr(post.payload['status']) ?? embeddedRun?.status ?? null,
     reason,
-    blindHidden: false,
     basis,
     disclosure,
   };
@@ -242,13 +173,12 @@ function buildDeliveryAttemptInfo(params: {
  * 推导 Case 详情概览区的「交付摘要」：
  * - 先执行 postsIncomplete / detailStale 完整性门禁，未确认最新详情时绝不将旧帖标为当前有效交付或最近尝试；
  * - 区分 single 递增计数语义与显式 numeric acceptVersion 重采纳，消除整数碰撞错选；
- * - 严格先盲审双保险（post + sourceRunId + payload.runId），绝不借全局 Run 缓存绕过遮罩；
- * - 仅消费命中交付自身的 payload.reviewBasis，结算裁决原因自可见 control 帖回溯。
+ * - 仅消费命中交付自身的 payload.reviewBasis，结算裁决原因自 control 帖回溯。
  */
 export function deriveCaseDeliverySummary(
   input: DeriveCaseDeliverySummaryInput,
 ): CaseDeliverySummary | null {
-  const { compact, full, postsIncomplete = false, detailStale = false } = input;
+  const { full, postsIncomplete = false, detailStale = false } = input;
   if (!full) return null;
 
   const deliveryPosts = full.posts
@@ -273,13 +203,9 @@ export function deriveCaseDeliverySummary(
       incompleteOrStale: true,
       incompleteNotice,
       currentDelivery: null,
-      currentDeliveryBlindHidden: false,
       latestIneffectiveAttempt: null,
     };
   }
-
-  const blindSets =
-    input.blindSets ?? computeBlindHiddenSets(full.posts, full.runs, compact);
 
   const embeddedRunById = new Map<string, BoardEmbeddedCaseRun>();
   for (const r of full.runs) {
@@ -298,105 +224,54 @@ export function deriveCaseDeliverySummary(
     }
   }
 
-  const blindFlagByPostId = new Map<number, boolean>();
-  for (const post of deliveryPosts) {
-    blindFlagByPostId.set(
-      post.id,
-      isDeliveryPostBlindHidden({
-        post,
-        compact,
-        full,
-        blindSets,
-        embeddedRunById,
-        globalRunById,
-      }),
-    );
-  }
-
   let currentDelivery: CaseDeliveryAttemptInfo | null = null;
-  let currentDeliveryBlindHidden = false;
 
   if (full.currentV > 0) {
-    const explicitAcceptedId = findExplicitAcceptedDeliveryPostId(
-      full.posts,
-      full.currentV,
-      blindSets,
-    );
+    const explicitAcceptedId = findExplicitAcceptedDeliveryPostId(full.posts, full.currentV);
     const useSingleCounterSemantics =
       full.template === 'single' && explicitAcceptedId === null;
 
     if (useSingleCounterSemantics) {
       // single 递增计数语义（失败归档也会递增 current_v）：绝不按 post.id === currentV 碰撞匹配
-      let sawHiddenCandidate = false;
       for (let i = deliveryPosts.length - 1; i >= 0; i -= 1) {
         const candidate = deliveryPosts[i]!;
         if (candidate.payload['effective'] === false) continue;
         if (isFailedDeliveryPost(candidate, embeddedRunById)) continue;
-        if (blindFlagByPostId.get(candidate.id) === true) {
-          sawHiddenCandidate = true;
-          continue;
-        }
         currentDelivery = buildDeliveryAttemptInfo({
           post: candidate,
-          blindHidden: false,
           posts: full.posts,
-          blindSets,
           embeddedRunById,
           globalRunById,
         });
         break;
       }
-      if (!currentDelivery && sawHiddenCandidate) {
-        currentDeliveryBlindHidden = true;
-      }
     } else {
       const targetPostId = explicitAcceptedId ?? full.currentV;
       const exactPost = deliveryPosts.find((p) => p.id === targetPostId);
-      if (exactPost) {
-        if (blindFlagByPostId.get(exactPost.id) === true) {
-          currentDeliveryBlindHidden = true;
-        } else if (
-          exactPost.payload['effective'] !== false &&
-          !isFailedDeliveryPost(exactPost, embeddedRunById)
-        ) {
-          currentDelivery = buildDeliveryAttemptInfo({
-            post: exactPost,
-            blindHidden: false,
-            posts: full.posts,
-            blindSets,
-            embeddedRunById,
-            globalRunById,
-          });
-        }
+      if (
+        exactPost &&
+        exactPost.payload['effective'] !== false &&
+        !isFailedDeliveryPost(exactPost, embeddedRunById)
+      ) {
+        currentDelivery = buildDeliveryAttemptInfo({
+          post: exactPost,
+          posts: full.posts,
+          embeddedRunById,
+          globalRunById,
+        });
       }
     }
   }
 
   let latestIneffectiveAttempt: CaseDeliveryAttemptInfo | null = null;
   const latestPost = deliveryPosts[deliveryPosts.length - 1]!;
-  if (latestPost.id !== currentDelivery?.postId) {
-    const latestBlind = blindFlagByPostId.get(latestPost.id) === true;
-    if (latestBlind) {
-      if (!currentDeliveryBlindHidden || latestPost.id !== full.currentV) {
-        latestIneffectiveAttempt = buildDeliveryAttemptInfo({
-          post: latestPost,
-          blindHidden: true,
-          posts: full.posts,
-          blindSets,
-          embeddedRunById,
-          globalRunById,
-        });
-      }
-    } else if (latestPost.payload['effective'] === false) {
-      latestIneffectiveAttempt = buildDeliveryAttemptInfo({
-        post: latestPost,
-        blindHidden: false,
-        posts: full.posts,
-        blindSets,
-        embeddedRunById,
-        globalRunById,
-      });
-    }
+  if (latestPost.id !== currentDelivery?.postId && latestPost.payload['effective'] === false) {
+    latestIneffectiveAttempt = buildDeliveryAttemptInfo({
+      post: latestPost,
+      posts: full.posts,
+      embeddedRunById,
+      globalRunById,
+    });
   }
 
   return {
@@ -405,7 +280,6 @@ export function deriveCaseDeliverySummary(
     incompleteOrStale: false,
     incompleteNotice: null,
     currentDelivery,
-    currentDeliveryBlindHidden,
     latestIneffectiveAttempt,
   };
 }

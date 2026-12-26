@@ -152,7 +152,7 @@ test('mergeListRunIntoCachedDetail：保留详情权威重核验字段且列表 
   assert.deepEqual(merged.input, { prompt: 'detailed prompt' });
 
   // deriveRunDiffTabMode 绝不误判为 confirmedZeroBytePatch / frozen_empty_patch
-  const basis = deriveRunReviewBasis(merged, false);
+  const basis = deriveRunReviewBasis(merged);
   const diffMode = deriveRunDiffTabMode({
     run: merged,
     runDetailLoaded: true,
@@ -224,81 +224,48 @@ test('mergeListRunIntoCachedDetail：运行期 startedAt/canStop 更新、isUnre
   assert.equal(mergedUnk.isUnresolvedUnknown, false);
 });
 
-test('mergeListRunIntoCachedDetail：进入盲审隐藏态立即清空敏感缓存；解除盲审显式清除 visibilityReason 与隐藏标记', () => {
+test('mergeListRunIntoCachedDetail：保留详情重核验字段，列表可见性字段按权威同步与清除', () => {
   const visibleCached = makeDetail({
     runId: 'run-blind-flip',
     status: 'completed',
-    input: { brief: 'SECRET_INPUT' },
-    binding: { threadId: 'SECRET_THREAD' },
-    result: {
-      summary: 'SECRET_SUMMARY',
-      originalReason: 'SECRET_REASON',
-      diagnosticMessage: 'SECRET_DIAG',
-      stopEvidence: { protocolStop: true, forced: false, killExit: null, exitSeen: true, closeSeen: true, residualRisk: false },
-    },
-    execution: { phase: 'done', warnings: ['SECRET_WARN'] },
+    input: { brief: 'INPUT' },
+    binding: { threadId: 'THREAD' },
+    result: { summary: 'SUMMARY' },
     reportBytes: 1024,
     diffBytes: 2048,
-    reportPath: '/secret/report.md',
-    diffPath: '/secret/diff.patch',
-    preview: 'SECRET_PREVIEW',
-    reportPreview: 'SECRET_REPORT_PREVIEW',
-    caseTitle: 'SECRET_TITLE',
-    worktreeState: 'available',
-    worktreeRetentionItem: { group: 'retained', state: 'available', path: '/secret/wt', verifiedWorktreePath: '/secret/wt' },
-    sessionKey: 'codex-thread:SECRET',
-    threadId: 'SECRET_THREAD',
+    reportPath: '/report.md',
+    diffPath: '/diff.patch',
   });
 
-  const enteringBlindItem = makeRun({
+  const withFlags = makeRun({
     runId: 'run-blind-flip',
     status: 'completed',
     updatedAt: '2026-12-26T01:05:00.000Z',
-    activityText: '盲审进行中',
+    activityText: '盲审齐卷中',
     hidden: true,
     blindPending: true,
     visibilityReason: 'blind_review_pending',
-    input: {},
-    binding: {},
-    result: null,
-    execution: { phase: 'done' },
   });
 
-  const masked = mergeListRunIntoCachedDetail(visibleCached, enteringBlindItem);
-  assert.equal(masked.hidden, true);
-  assert.equal(masked.blindPending, true);
-  assert.equal(masked.visibilityReason, 'blind_review_pending');
-  assert.equal(masked.result, null);
-  assert.deepEqual(masked.binding, {});
-  assert.deepEqual(masked.input, {});
-  assert.equal(masked.reportPath, null);
-  assert.equal(masked.diffPath, null);
-  assert.equal(masked.reportBytes, 0);
-  assert.equal(masked.diffBytes, 0);
-  assert.equal(masked.preview, null);
-  assert.equal(masked.reportPreview, null);
-  assert.equal(masked.caseTitle, null);
-  assert.equal(masked.sessionKey, null);
-  assert.equal('threadId' in masked, false);
-  assert.equal('worktreeState' in masked, false);
-  assert.equal('worktreeRetentionItem' in masked, false);
-  assert.deepEqual(masked.execution, { phase: 'done' });
+  const updated = mergeListRunIntoCachedDetail(visibleCached, withFlags);
+  assert.equal(updated.hidden, true);
+  assert.equal(updated.blindPending, true);
+  assert.equal(updated.visibilityReason, 'blind_review_pending');
+  assert.deepEqual(updated.result, { summary: 'SUMMARY' });
+  assert.equal(updated.reportBytes, 1024);
+  assert.equal(updated.diffBytes, 2048);
 
-  // 解除盲审：listItem 不再携带 hidden / blindPending / visibilityReason
-  const unmaskedItem = makeRun({
+  const clearedItem = makeRun({
     runId: 'run-blind-flip',
     status: 'completed',
     updatedAt: '2026-12-26T01:10:00.000Z',
     activityText: '已公开',
-    preview: '公开摘要',
-    reportBytes: 0,
-    diffBytes: 0,
   });
-  const unmasked = mergeListRunIntoCachedDetail(masked, unmaskedItem);
-  assert.equal('hidden' in unmasked, false);
-  assert.equal('blindPending' in unmasked, false);
-  assert.equal('visibilityReason' in unmasked, false);
-  assert.equal(unmasked.activityText, '已公开');
+  const cleared = mergeListRunIntoCachedDetail(updated, clearedItem);
+  assert.equal('hidden' in cleared, false);
+  assert.equal('blindPending' in cleared, false);
+  assert.equal('visibilityReason' in cleared, false);
+  assert.equal(cleared.activityText, '已公开');
 });
 
 test('mergeBoardSnapshot：进入终态与盲审切换标记 staleRunDetailIds，防未核验 diffBytes:0 误判且在进入隐藏态时无视旧时间戳立即清缓存', () => {
@@ -341,14 +308,14 @@ test('mergeBoardSnapshot：进入终态与盲审切换标记 staleRunDetailIds�
   assert.equal(state.runDetails.get('run-trans-1')?.status, 'completed');
   assert.equal(state.runDetails.get('run-trans-1')?.canStop, false);
 
-  // 2. 已缓存明文详情即使列表时间戳未前进，进入盲审隐藏态也必须立即清缓存并标陈旧
+  // 2. 已拆除盲审清缓存墙：旧时间戳列表项不得覆盖较新的已缓存详情
   const visRun = makeDetail({
     runId: 'run-sec-1',
     status: 'completed',
     updatedAt: '2026-12-26T01:05:00.000Z',
-    result: { diagnosticMessage: 'SENSITIVE' },
-    input: { brief: 'SENSITIVE' },
-    binding: { threadId: 'SENSITIVE' },
+    result: { diagnosticMessage: 'FRESH_DIAG' },
+    input: { brief: 'FRESH_BRIEF' },
+    binding: { threadId: 'FRESH_THREAD' },
   });
   state.runDetails.set('run-sec-1', visRun);
   mergeBoardSnapshot(
@@ -371,10 +338,7 @@ test('mergeBoardSnapshot：进入终态与盲审切换标记 staleRunDetailIds�
     },
     'refresh',
   );
-  assert.equal(state.staleRunDetailIds.has('run-sec-1'), true);
-  assert.equal(state.runDetails.get('run-sec-1')?.result, null);
-  assert.deepEqual(state.runDetails.get('run-sec-1')?.input, {});
-  assert.deepEqual(state.runDetails.get('run-sec-1')?.binding, {});
+  assert.deepEqual(state.runDetails.get('run-sec-1')?.result, { diagnosticMessage: 'FRESH_DIAG' });
 });
 
 test('shouldRefreshSelectedDetail：感知 Run activityText、staleRunDetailIds 及 Case 多活跃子 Run 指纹推进', () => {
@@ -419,40 +383,22 @@ test('shouldRefreshSelectedDetail：感知 Run activityText、staleRunDetailIds 
   );
 });
 
-test('deriveRunDiagnostics：提取原始状态/原因/诊断说明并在盲审隐藏时强制短路返回 null', () => {
-  assert.equal(deriveRunDiagnostics({ result: null }, false), null);
-  assert.equal(deriveRunDiagnostics({ result: { originalStatus: '   ', originalReason: '', diagnosticMessage: ' ' } }, false), null);
+test('deriveRunDiagnostics：提取原始状态/原因/诊断说明', () => {
+  assert.equal(deriveRunDiagnostics({ result: null }), null);
+  assert.equal(deriveRunDiagnostics({ result: { originalStatus: '   ', originalReason: '', diagnosticMessage: ' ' } }), null);
 
-  const diag = deriveRunDiagnostics(
-    {
-      result: {
-        originalStatus: ' blocked ',
-        originalReason: 'interaction_unavailable',
-        diagnosticMessage: 'taskkill returned 0 but descendants unverified',
-      },
+  const diag = deriveRunDiagnostics({
+    result: {
+      originalStatus: ' blocked ',
+      originalReason: 'interaction_unavailable',
+      diagnosticMessage: 'taskkill returned 0 but descendants unverified',
     },
-    false,
-  );
+  });
   assert.deepEqual(diag, {
     originalStatus: 'blocked',
     originalReason: 'interaction_unavailable',
     diagnosticMessage: 'taskkill returned 0 but descendants unverified',
   });
-
-  // 盲审隐藏必须返回 null
-  assert.equal(
-    deriveRunDiagnostics(
-      {
-        result: {
-          originalStatus: 'blocked',
-          originalReason: 'interaction_unavailable',
-          diagnosticMessage: 'SECRET',
-        },
-      },
-      true,
-    ),
-    null,
-  );
 });
 
 test('盲审回归（P2-4 / P2-5）：首屏轮询不拿保留旧盲审尾页覆写已解封终态详情，选中 Case 离页仍感知活跃子 Run 进度', () => {
@@ -531,11 +477,10 @@ test('盲审回归（P2-4 / P2-5）：首屏轮询不拿保留旧盲审尾页覆
   assert.equal(afterRefresh.hidden, false);
   assert.equal(state.staleRunDetailIds.has('run-tail-1'), false);
 
-  // 即便新收列表项将已缓存 completed 遮罩为盲审旧 running，清空敏感字段同时绝不倒退终态与 canStop
-  const maskedDetail = mergeListRunIntoCachedDetail(completedDetail, tailBlindRun);
-  assert.equal(maskedDetail.result, null);
-  assert.equal(maskedDetail.status, 'completed');
-  assert.equal(maskedDetail.canStop, false);
+  // 直接调用 mergeListRunIntoCachedDetail 时按列表权威字段更新状态并保留详情权威 result（陈旧倒退拦截由 state-merge#isRunDetailStale 负责）
+  const updatedDetail = mergeListRunIntoCachedDetail(completedDetail, tailBlindRun);
+  assert.deepEqual(updatedDetail.result, completedDetail.result);
+  assert.equal(updatedDetail.status, 'running');
 
   // P2-5：选中 Case 不在当前 Case 页，但所属活跃子 Run 仍在 Run 页并推进活动，仍须返回 true
   const s2 = createInitialBoardState();

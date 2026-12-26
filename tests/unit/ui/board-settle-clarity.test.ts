@@ -16,7 +16,6 @@ import {
   type McpAppLike,
   type McpToolResultLike,
 } from '@ovsr/ui';
-import { BLIND_MASK_NOTICE } from '../../../packages/ui/src/blind-visibility.ts';
 import { deriveBoardLanes } from '../../../packages/ui/src/conversation-lanes.ts';
 import {
   canStopCase,
@@ -219,20 +218,7 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
   assert.equal(convergedExit.rawTitle, 'consult_gathered');
   assert.equal(formatCaseExitSummary(makeCase({ caseId: 'c-run', state: 'running' })), null);
 
-  // formatRunCardSummary 四态规则
-  assert.equal(
-    formatRunCardSummary(
-      makeRun({
-        runId: 'r-blind',
-        status: 'failed',
-        reason: 'SECRET_REASON',
-        activityText: 'SECRET_ACT',
-        preview: 'SECRET_PREVIEW',
-      }),
-      true,
-    ),
-    BLIND_MASK_NOTICE,
-  );
+  // formatRunCardSummary 四态规则（已拆除盲审遮罩墙，直接展示真实摘要）
   assert.equal(
     formatRunCardSummary(
       makeRun({
@@ -241,7 +227,6 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
         activityText: '正在运行全量单测',
         preview: '旧预览',
       }),
-      false,
     ),
     '正在运行全量单测',
   );
@@ -253,7 +238,6 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
         activityText: '执行完成',
         preview: '已完成 K-04/K-05 实现并通过回归',
       }),
-      false,
     ),
     '已完成 K-04/K-05 实现并通过回归',
   );
@@ -265,7 +249,6 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
         activityText: 'GPT 回复已完成',
         preview: '   ',
       }),
-      false,
     ),
     'GPT 回复已完成',
   );
@@ -278,7 +261,6 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
         activityText: '已阻塞',
         preview: '需放行目录写入权限',
       }),
-      false,
     ),
     '需人工交互或权限未放行 · 需放行目录写入权限',
   );
@@ -291,7 +273,6 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
         activityText: '执行失败',
         preview: '执行失败',
       }),
-      false,
     ),
     '本地产物写入失败',
   );
@@ -304,7 +285,6 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
         activityText: '自定义异常活动',
         preview: null,
       }),
-      false,
     ),
     '自定义异常活动',
   );
@@ -351,7 +331,7 @@ test('K-05：extractSuggestedActions 兼容旧 retry -> resume 与 review-basis-
   const summary = deriveCaseDeliverySummary({ compact: cMain, full: detail });
   assert.equal(summary?.latestIneffectiveAttempt?.reason, 'rework_no_change');
 
-  // 若 anchor.sourceRunId 属于盲审隐藏 Run，严禁回填其原因
+  // 已拆除盲审遮罩墙：anchor.sourceRunId 对应的交付原因直出
   const cBlind = makeCase({
     caseId: 'c-deliv-blind',
     template: 'review_loop',
@@ -370,7 +350,7 @@ test('K-05：extractSuggestedActions 兼容旧 retry -> resume 与 review-basis-
       makePost(22, cBlind.caseId, 'control', {
         exit: {
           class: 'needs_ruling',
-          reason: 'SECRET_BLIND_DELIVERY_REASON',
+          reason: 'DIRECT_DELIVERY_REASON',
           anchor: { stage: 'review', sourceRunId: 'run-blind-deliv' },
         },
       }),
@@ -386,8 +366,7 @@ test('K-05：extractSuggestedActions 兼容旧 retry -> resume 与 review-basis-
     ],
   });
   const blindSummary = deriveCaseDeliverySummary({ compact: cBlind, full: blindDetail });
-  assert.equal(blindSummary?.latestIneffectiveAttempt?.blindHidden, true);
-  assert.equal(blindSummary?.latestIneffectiveAttempt?.reason, null);
+  assert.equal(blindSummary?.latestIneffectiveAttempt?.reason, 'DIRECT_DELIVERY_REASON');
 });
 
 test('A-06：entryPriorityRank 4 档泳道排序（需处置 waiting=0 -> running=1 -> 静默 waiting=2 -> 历史=3）', () => {
@@ -472,7 +451,7 @@ test('A-06：entryPriorityRank 4 档泳道排序（需处置 waiting=0 -> runnin
       showAllHistory: false,
     });
     assert.deepEqual(
-      lanes.activeLanes[0]!.entries.map((e) => e.id),
+      lanes.activeCards.map((c) => c.entry.id),
       ['c-conv-with-unk', 'c-needs-ruling', 'c-fault', 'c-running', 'c-conv-quiet', 'c-int-quiet'],
       `${viewMode} 视图必须严格遵守 4 档排序：需处置 waiting -> running -> 静默 waiting`,
     );
@@ -487,7 +466,6 @@ test('A-06：entryPriorityRank 4 档泳道排序（需处置 waiting=0 -> runnin
 test('A-05 / C-03 / B-05(UI)：LiveTime「前缀于」与 title、静态芯片与详情按钮分离、零活跃停控隐藏及盲审 Run 详情零 reason 泄漏', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const nowIso = '2026-12-26T03:38:14.000Z';
   const liveClock = ui.createLiveClock(Date.parse(nowIso));
 
@@ -560,14 +538,13 @@ test('A-05 / C-03 / B-05(UI)：LiveTime「前缀于」与 title、静态芯片�
   assert.ok(casesOnlyHtml.includes('class="ov-badge ov-suggested-chip" data-suggested-action="resume"'));
   assert.equal(casesOnlyHtml.includes('data-action="stop-case"'), false);
 
-  // 3. 选中盲审隐藏 Run 详情：严禁在正文、摘要或 title 透出隐藏 run.reason
+  // 3. 选中盲审 Run 详情：已拆除遮罩墙，直接展示状态与原因
   state.selected = { kind: 'run', id: blindRunDetail.runId };
   state.stateVersion += 1;
   const blindRunHtml = ui.renderBoardApp(controller, liveClock);
-  assert.ok(blindRunHtml.includes('data-blind-masked="true"'));
+  assert.equal(blindRunHtml.includes('data-blind-masked="true"'), false);
   assert.ok(blindRunHtml.includes('已失败'));
-  assert.equal(blindRunHtml.includes('SECRET_BLIND_REASON_TOKEN'), false, '盲审隐藏 Run 严禁泄漏 reason');
-  assert.equal(blindRunHtml.includes('SECRET_BLIND_PREVIEW_TOKEN'), false, '盲审隐藏 Run 严禁泄漏 preview');
+  assert.ok(blindRunHtml.includes('SECRET_BLIND_REASON_TOKEN'));
 });
 
 test('盲审补测：陈旧尾页 running Run 不得在 mixed 视图把静默 waiting 提升至 running 之上，且未生效交付原因回退中文映射', () => {
@@ -609,7 +586,7 @@ test('盲审补测：陈旧尾页 running Run 不得在 mixed 视图把静默 wa
       showAllHistory: false,
     });
     assert.deepEqual(
-      lanes.activeLanes[0]!.entries.map((e) => e.id),
+      lanes.activeCards.map((c) => c.entry.id),
       [liveRunningCase.caseId, quietWaitingCase.caseId],
       `${viewMode} 视图必须统一按权威 activeRunCount 分档，陈旧尾页 running Run 不可将静默 waiting 升到 running 之上`,
     );

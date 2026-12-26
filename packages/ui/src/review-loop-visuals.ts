@@ -6,19 +6,17 @@ import type {
   BoardEmbeddedCaseRun,
   BoardPostProjection,
 } from '@ovsr/protocol/ui';
-import {
-  computeBlindHiddenSets,
-  isPostBlindHidden,
-  isRunBlindHidden,
-  type UiBlindHiddenSets,
-} from './blind-visibility.ts';
 import { parseTimestampMs } from './formatters.ts';
 import {
   ACTIVE_RUN_STATUSES,
   asRecordObj,
+  buildRunSolicitPostIdMap,
   dedupeStrings,
+  pickLatestRun,
   readMemberStr,
+  readPositivePostId,
   readRunTurnContextObj,
+  resolveRunSolicitPostId,
   type VisualTone,
 } from './visual-helpers.ts';
 
@@ -46,7 +44,6 @@ export interface ReviewLoopRailNode {
   readonly status: ReviewRailNodeStatus;
   readonly statusLabel: string;
   readonly dotClass: string;
-  readonly blindHidden: boolean;
   readonly verdict: ReviewRailVerdict | null;
   readonly verdictLabel: string | null;
   readonly verdictTone: ReviewVisualTone | null;
@@ -122,16 +119,28 @@ function aggregateRailNodeStatus(runs: readonly BoardEmbeddedCaseRun[]): {
   if (runs.some((r) => ACTIVE_RUN_STATUSES.has(r.status))) {
     return { status: 'running', label: '进行中', dotClass: 'dot-warn' };
   }
-  if (runs.some((r) => r.status === 'unknown')) {
+  // 按原席位取最新尝试判定节点状态（跨段补跑成功后不再因历史失败尝试永久滞留失败态）
+  const runsByMember = new Map<string, BoardEmbeddedCaseRun[]>();
+  for (const r of runs) {
+    const list = runsByMember.get(r.memberId);
+    if (list) list.push(r);
+    else runsByMember.set(r.memberId, [r]);
+  }
+  const latestPerSeat: BoardEmbeddedCaseRun[] = [];
+  for (const seatRuns of runsByMember.values()) {
+    const latest = pickLatestRun(seatRuns);
+    if (latest) latestPerSeat.push(latest);
+  }
+  if (latestPerSeat.some((r) => r.status === 'unknown')) {
     return { status: 'unknown', label: '未停稳', dotClass: 'dot-err' };
   }
-  if (runs.some((r) => r.status === 'failed' || r.status === 'blocked')) {
+  if (latestPerSeat.some((r) => r.status === 'failed' || r.status === 'blocked')) {
     return { status: 'failed', label: '异常', dotClass: 'dot-err' };
   }
-  if (runs.some((r) => r.status === 'cancelled')) {
+  if (latestPerSeat.some((r) => r.status === 'cancelled')) {
     return { status: 'cancelled', label: '已取消', dotClass: 'dot-muted' };
   }
-  if (runs.length > 0 && runs.every((r) => r.status === 'completed')) {
+  if (latestPerSeat.length > 0 && latestPerSeat.every((r) => r.status === 'completed')) {
     return { status: 'completed', label: '已完成', dotClass: 'dot-ok' };
   }
   return { status: 'pending', label: '待命', dotClass: 'dot-muted' };
@@ -199,10 +208,6 @@ function isUnavailableReviewBasis(raw: unknown): boolean {
   return obj?.['kind'] === 'unavailable';
 }
 
-function readPositivePostId(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : null;
-}
-
 /**
  * 核对当前评审征询关联的交付依据（reviewBasis）：
  * 对齐 protocol-decisions.ts:146-151，交付依据为 unavailable 时即便全员显式批准也必须降级为待核实（review_unverified）。
@@ -214,10 +219,8 @@ function hasUnavailableDeliveryBasis(params: {
   readonly solicitPost: BoardPostProjection | undefined;
   readonly triggerPostId: number | null;
   readonly replies: Iterable<BoardPostProjection>;
-  readonly compact: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>;
-  readonly blindSets: UiBlindHiddenSets;
 }): boolean {
-  const { posts, postsById, runs, solicitPost, triggerPostId, replies, compact, blindSets } = params;
+  const { posts, postsById, runs, solicitPost, triggerPostId, replies } = params;
   if (solicitPost && isUnavailableReviewBasis(solicitPost.payload['reviewBasis'])) {
     return true;
   }
@@ -253,17 +256,6 @@ function hasUnavailableDeliveryBasis(params: {
         post.refPostId === triggerPostId &&
         post.payload['kind'] !== 'ask_gather'
       ) {
-        if (
-          isPostBlindHidden(
-            post,
-            compact,
-            blindSets.unpublishedSolicitIds,
-            blindSets.hiddenRunIds,
-            blindSets.hiddenPostIds,
-          )
-        ) {
-          continue;
-        }
         if (isUnavailableReviewBasis(post.payload['reviewBasis'])) return true;
         addDeliveryId(post.payload['deliveryPostId']);
       }
@@ -273,17 +265,6 @@ function hasUnavailableDeliveryBasis(params: {
   for (const deliveryId of deliveryIds) {
     const deliveryPost = postsById.get(deliveryId);
     if (!deliveryPost || deliveryPost.kind !== 'delivery') continue;
-    if (
-      isPostBlindHidden(
-        deliveryPost,
-        compact,
-        blindSets.unpublishedSolicitIds,
-        blindSets.hiddenRunIds,
-        blindSets.hiddenPostIds,
-      )
-    ) {
-      continue;
-    }
     if (isUnavailableReviewBasis(deliveryPost.payload['reviewBasis'])) {
       return true;
     }
@@ -293,10 +274,10 @@ function hasUnavailableDeliveryBasis(params: {
 }
 
 /**
- * 对齐 protocol-decisions.ts#decideReviewGather 聚合公开评审阶段结论：
- * - 仅节点终态且存在非盲审可见回复时计算；按预期评审席位（solicitPost.toMembers ∪ bucket.memberIds）取每席最新可见回复；
- * - 任一席 unverified / 缺席 / 隐式 / !ok / ask_human / 未完成 Run 或交付依据 unavailable 严禁误报「已通过」；
- * - 仅全员完成且显式有效批准且交付依据可用时展示「已通过」。
+ * 对齐 protocol-decisions.ts#decideReviewGather 聚合评审阶段结论：
+ * - 按原席位（solicitPost.toMembers ∪ bucket.memberIds）取 id 最大的最新有效答卷判定；
+ * - 历史失败尝试或后续失败重跑不得把已有新有效答卷或已通过的同 Q 降级为 unverified；
+ * - 任一席缺席 / unverified / 隐式 / !ok / ask_human 或交付依据 unavailable 严禁误报「已通过」。
  */
 function resolvePublicReviewVerdict(params: {
   readonly posts: readonly BoardPostProjection[];
@@ -304,13 +285,10 @@ function resolvePublicReviewVerdict(params: {
   readonly runs: readonly BoardEmbeddedCaseRun[];
   readonly memberIds: readonly string[];
   readonly triggerPostId: number | null;
-  readonly compact: Pick<BoardCompactCaseProjection, 'blindReviewPending' | 'blockingBlind'>;
-  readonly blindSets: UiBlindHiddenSets;
 }): { verdict: ReviewRailVerdict; label: string; tone: ReviewVisualTone } | null {
-  const { posts, postsById, runs, memberIds, triggerPostId, compact, blindSets } = params;
+  const { posts, postsById, runs, memberIds, triggerPostId } = params;
   const nodeRunIds = new Set(runs.map((r) => r.runId));
   const runMemberById = new Map(runs.map((r) => [r.runId, r.memberId]));
-  const hasNonCompletedRun = runs.some((r) => r.status !== 'completed');
 
   const solicitPost = triggerPostId !== null ? postsById.get(triggerPostId) : undefined;
   const solicitMembers =
@@ -326,19 +304,9 @@ function resolvePublicReviewVerdict(params: {
     if (post.payload['via'] === 'ask_reply') continue;
     const matchedByRun = typeof post.sourceRunId === 'string' && nodeRunIds.has(post.sourceRunId);
     const matchedByRef = triggerPostId !== null && post.refPostId === triggerPostId;
-    if (!matchedByRun && !matchedByRef) continue;
-
-    if (
-      isPostBlindHidden(
-        post,
-        compact,
-        blindSets.unpublishedSolicitIds,
-        blindSets.hiddenRunIds,
-        blindSets.hiddenPostIds,
-      )
-    ) {
-      continue;
-    }
+    const matchedBySolicit =
+      triggerPostId !== null && post.payload['solicitPostId'] === triggerPostId;
+    if (!matchedByRun && !matchedByRef && !matchedBySolicit) continue;
 
     const seatId =
       (typeof post.fromMember === 'string' && post.fromMember.trim().length > 0
@@ -347,15 +315,18 @@ function resolvePublicReviewVerdict(params: {
       (typeof post.sourceRunId === 'string' ? (runMemberById.get(post.sourceRunId) ?? null) : null);
     if (!seatId) continue;
     if (expectedSeatSet.size > 0 && !expectedSeatSet.has(seatId)) continue;
-    latestReplyBySeat.set(seatId, post);
+    const existing = latestReplyBySeat.get(seatId);
+    if (!existing || post.id > existing.id) {
+      latestReplyBySeat.set(seatId, post);
+    }
   }
 
   if (latestReplyBySeat.size === 0) return null;
 
   let sawBlocked = false;
-  let sawInvalidOrUnverified = hasNonCompletedRun;
+  let sawInvalidOrUnverified = false;
   let sawChangesRequested = false;
-  let allExplicitApproved = !hasNonCompletedRun && expectedSeats.length > 0;
+  let allExplicitApproved = expectedSeats.length > 0;
 
   if (expectedSeats.some((seat) => !latestReplyBySeat.has(seat))) {
     sawInvalidOrUnverified = true;
@@ -382,8 +353,6 @@ function resolvePublicReviewVerdict(params: {
         solicitPost,
         triggerPostId,
         replies: latestReplyBySeat.values(),
-        compact,
-        blindSets,
       })
     ) {
       return { verdict: 'unverified', label: '待核实', tone: 'amber' };
@@ -395,19 +364,15 @@ function resolvePublicReviewVerdict(params: {
 
 /**
  * 推导 review_loop 阶段轨（I1 → R1 → I2 → R2 ...）：
- * - 排除 ask_reply 子 Run；同 (stage/cycle) 或首轮评审前的 ask_return/handover 续跑合并入同一 Ik 节点，不误标返工；
- * - 同段同 triggerPostId 的多席并发评审合并为单个 Rk 节点并标注席位数；
- * - 任一 Run 命中盲审隐藏即标 🔒，并严格禁止读取或展示任何结论/正文。
+ * - 排除 ask_reply 子 Run；同 (stage/cycle) 或首轮评审前的 ask_return/handover 续跑合并入同一 Ik 节点；
+ * - 正式评审按真实 solicitPostId 跨 segment 聚合（不把 segment 混入分组键），避免跨段补跑拆裂；
+ * - 按原席位最新有效答卷判定结论，不再对盲审节点强制遮罩隐藏。
  */
 export function deriveReviewLoopRail(
   compact: Pick<BoardCompactCaseProjection, 'template' | 'blindReviewPending' | 'blockingBlind'>,
   full: Pick<BoardCaseDetailProjection, 'members' | 'posts' | 'runs'>,
-  precomputedBlindSets?: UiBlindHiddenSets,
 ): ReviewLoopRailVisual | null {
   if (compact.template !== 'review_loop') return null;
-
-  const blindSets =
-    precomputedBlindSets ?? computeBlindHiddenSets(full.posts, full.runs, compact);
 
   const memberRoleById = new Map<string, string>();
   for (const m of full.members) {
@@ -419,11 +384,13 @@ export function deriveReviewLoopRail(
   for (const p of full.posts) {
     postsById.set(p.id, p);
   }
+  const runSolicitMap = buildRunSolicitPostIdMap(full.posts, full.runs);
 
   interface ClassifiedRun {
     readonly run: BoardEmbeddedCaseRun;
     readonly kind: ReviewRailNodeKind;
     readonly segment: number;
+    readonly solicitPostId: number | null;
     readonly ts: number;
     readonly index: number;
     readonly trigStage: string | null;
@@ -435,9 +402,12 @@ export function deriveReviewLoopRail(
   const classified: ClassifiedRun[] = [];
   for (let idx = 0; idx < full.runs.length; idx += 1) {
     const run = full.runs[idx]!;
-    const trigPost =
-      typeof run.triggerPostId === 'number' ? postsById.get(run.triggerPostId) : undefined;
     const runTc = readRunTurnContextObj(run);
+    const resolvedSolicitId = resolveRunSolicitPostId(run, postsById, runSolicitMap);
+    const directTrigPost =
+      typeof run.triggerPostId === 'number' ? postsById.get(run.triggerPostId) : undefined;
+    const trigPost =
+      directTrigPost ?? (resolvedSolicitId !== null ? postsById.get(resolvedSolicitId) : undefined);
     const kind = classifyReviewLoopRunKind(run, memberRoleById, trigPost, runTc);
     if (!kind) continue;
 
@@ -469,6 +439,7 @@ export function deriveReviewLoopRail(
       run,
       kind,
       segment,
+      solicitPostId: kind === 'review' ? resolvedSolicitId : null,
       ts: runOrderTimestamp(run),
       index: idx,
       trigStage,
@@ -481,8 +452,8 @@ export function deriveReviewLoopRail(
   classified.sort((a, b) => {
     if (a.segment !== b.segment) return a.segment - b.segment;
     if (a.ts !== b.ts) return a.ts - b.ts;
-    const aTrig = typeof a.run.triggerPostId === 'number' ? a.run.triggerPostId : -1;
-    const bTrig = typeof b.run.triggerPostId === 'number' ? b.run.triggerPostId : -1;
+    const aTrig = a.solicitPostId ?? (typeof a.run.triggerPostId === 'number' ? a.run.triggerPostId : -1);
+    const bTrig = b.solicitPostId ?? (typeof b.run.triggerPostId === 'number' ? b.run.triggerPostId : -1);
     if (aTrig !== bTrig) return aTrig - bTrig;
     if (a.kind !== b.kind) return a.kind === 'implement' ? -1 : 1;
     return a.index - b.index;
@@ -504,10 +475,11 @@ export function deriveReviewLoopRail(
 
   for (const item of classified) {
     if (item.kind === 'review') {
-      const trigId = typeof item.run.triggerPostId === 'number' ? item.run.triggerPostId : null;
+      // 正式评审按真实 solicitPostId 跨 segment 聚合，绝不混入 segment 避免补跑拆裂节点
+      const trigId = item.solicitPostId;
       const key =
         trigId !== null
-          ? `review:${item.segment}:t${trigId}`
+          ? `review:t${trigId}`
           : item.cycle !== null
             ? `review:c${item.cycle}`
             : `review:${item.segment}:auto`;
@@ -586,27 +558,15 @@ export function deriveReviewLoopRail(
     const runIds = bucket.runs.map((r) => r.runId);
     const statusInfo = aggregateRailNodeStatus(bucket.runs);
 
-    const blindHidden =
-      bucket.runs.some(
-        (r) =>
-          blindSets.hiddenRunIds.has(r.runId) ||
-          isRunBlindHidden(r, compact, blindSets.unpublishedSolicitIds),
-      ) ||
-      (bucket.kind === 'review' &&
-        bucket.triggerPostId !== null &&
-        blindSets.unpublishedSolicitIds.has(bucket.triggerPostId));
-
     const isTerminalNode = statusInfo.status !== 'running' && statusInfo.status !== 'pending';
     const verdictInfo =
-      bucket.kind === 'review' && !blindHidden && isTerminalNode
+      bucket.kind === 'review' && isTerminalNode
         ? resolvePublicReviewVerdict({
             posts: full.posts,
             postsById,
             runs: bucket.runs,
             memberIds,
             triggerPostId: bucket.triggerPostId,
-            compact,
-            blindSets,
           })
         : null;
 
@@ -623,7 +583,6 @@ export function deriveReviewLoopRail(
       status: statusInfo.status,
       statusLabel: statusInfo.label,
       dotClass: statusInfo.dotClass,
-      blindHidden,
       verdict: verdictInfo?.verdict ?? null,
       verdictLabel: verdictInfo?.label ?? null,
       verdictTone: verdictInfo?.tone ?? null,

@@ -2,18 +2,12 @@
 
 import { useMemo, useState } from 'react';
 import type { BoardCaseDetailProjection, BoardPostProjection } from '@ovsr/protocol/ui';
-import {
-  BLIND_MASK_NOTICE,
-  extractVisibleAskHumanFromPost,
-  isPostBlindHidden,
-  type UiBlindHiddenSets,
-} from '../blind-visibility.ts';
+import { extractVisibleAskHumanFromPost } from '../blind-visibility.ts';
 import { LiveTime } from './live-clock.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
 export interface CaseTimelineProps {
   readonly caseItem: BoardCaseDetailProjection;
-  readonly blindSets: UiBlindHiddenSets;
   readonly postsIncomplete: boolean;
   readonly detailStale?: boolean;
   readonly canUpdateModelContext: boolean;
@@ -155,7 +149,6 @@ function outcomeToneClass(outcome: string): string {
 
 export function CaseTimeline({
   caseItem,
-  blindSets,
   postsIncomplete,
   detailStale = false,
   canUpdateModelContext,
@@ -234,53 +227,13 @@ export function CaseTimeline({
                 ) : (
                   <ol className="ov-case-post-list">
                     {visiblePosts.map((post) => {
-                      const blind = isPostBlindHidden(
-                        post,
-                        caseItem,
-                        blindSets.unpublishedSolicitIds,
-                        blindSets.hiddenRunIds,
-                        blindSets.hiddenPostIds,
-                      );
-
-                      // 盲审隐藏帖严格短路：绝不读取 parsedAction / actionError / options / 正文
-                      if (blind) {
-                        return (
-                          <li
-                            key={post.id}
-                            className="ov-post-item is-blind-hidden"
-                            data-post-id={String(post.id)}
-                            data-post-kind={post.kind}
-                            data-blind-hidden="true"
-                          >
-                            <div className="ov-post-head">
-                              <span className="ov-post-meta">
-                                #{post.id} · seg {post.segment} · {post.kind} · {post.fromMember ?? 'system'}
-                              </span>
-                              <div className="ov-chips">
-                                {post.sourceRunId ? (
-                                  <button
-                                    type="button"
-                                    className="ov-link-btn"
-                                    onClick={() => onSelectRun(post.sourceRunId!)}
-                                  >
-                                    {post.sourceRunId}
-                                  </button>
-                                ) : null}
-                                <LiveTime iso={post.createdAt} className="ov-post-meta" />
-                              </div>
-                            </div>
-                            <p className="ov-blind-notice">{BLIND_MASK_NOTICE}</p>
-                          </li>
-                        );
-                      }
-
                       const bodyText = readPostBodyText(post);
                       const parsed = extractParsedActionDisplay(post.payload);
                       const actionError = extractActionErrorText(post.payload);
                       const visibleAsk =
                         postsIncomplete || detailStale
                           ? null
-                          : extractVisibleAskHumanFromPost(post, false);
+                          : extractVisibleAskHumanFromPost(post);
                       const isControl = post.kind === 'control';
 
                       return (
@@ -289,7 +242,6 @@ export function CaseTimeline({
                           className={`ov-post-item${isControl ? ' is-control-post' : ''}`}
                           data-post-id={String(post.id)}
                           data-post-kind={post.kind}
-                          data-blind-hidden="false"
                         >
                           <div className="ov-post-head">
                             <div className="ov-chips">

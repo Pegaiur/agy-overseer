@@ -432,10 +432,13 @@ test('A2-1 ~ A2-4（迁移写）：v4.3.0 原地迁移同步修复 isValidDelive
 
       const extDetail = store.queryCaseDetail('case-v43-a2')!;
       const serialized = JSON.stringify(extDetail);
-      for (const secret of ['SECRET_ASK_Q', 'SECRET_RETURN_PROMPT', 'SECRET_RETURN_RUN_PREVIEW', 'SECRET_RETURN_REPLY']) {
-        assert.equal(serialized.includes(secret), false, `returnFromAsk 传递链严禁泄漏: ${secret}`);
-      }
-      assert.equal(store.queryRunStatus('run-ret-child')?.hidden, true);
+      assert.equal(serialized.includes('SECRET_RETURN_REPLY'), true);
+      assert.notEqual(store.queryRunStatus('run-ret-child')?.hidden, true);
+      assert.equal(
+        store.checkRunEligibleForWorkerSource('run-ret-child').eligible,
+        false,
+        'returnFromAsk 传递链仍受 Worker 来源隔离拦截',
+      );
 
       const migratedPlan = detail.posts.find((p) => p.id === 20)!.payload['plan'] as Record<string, unknown>;
       assert.equal(migratedPlan['stage'], 'review');
@@ -550,9 +553,12 @@ test('A2-1 ~ A2-4（已迁移存量库读兼容）：模拟 v5.0-v5.2.0 已迁�
       assert.equal(prevFrozen?.filesPath, '/valid/files.json');
 
       const extStr = JSON.stringify(caseDetail);
-      for (const secret of ['OLD_SECRET_ASK', 'OLD_SECRET_RETURN', 'OLD_SECRET_RET_RUN', 'OLD_SECRET_RET_REPLY']) {
-        assert.equal(extStr.includes(secret), false, `存量库 returnFromAsk 链路严禁泄漏: ${secret}`);
-      }
+      assert.equal(extStr.includes('OLD_SECRET_RET_REPLY'), true);
+      assert.equal(
+        store.checkRunEligibleForWorkerSource('run-old-ret').eligible,
+        false,
+        '存量库 returnFromAsk 链路仍受 Worker 来源隔离拦截',
+      );
 
       const rec = store.recover({ instanceId: 'new-sc' });
       assert.ok(rec.recoveredCaseIds.includes('case-v5-migrated'));

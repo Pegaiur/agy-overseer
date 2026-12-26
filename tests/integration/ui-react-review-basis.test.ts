@@ -517,14 +517,14 @@ test('Wave 2 React 集成：RunDetailView 概览/Diff 顶部条/0B 补丁三路�
     assert.equal(diffSectionText.split('UNIQUE_OOS_TOKEN_42.md').length - 1, 1);
     assert.equal(diffSectionText.split('UNIQUE_GAP_NEW.ts').length - 1, 1);
 
-    // 5. 盲审屏蔽 Run：绝不渲染 review-basis 或泄漏 reason
+    // 5. 去遮罩后盲审 Run 正常渲染 review-basis 与 reason
     env.root.querySelector(`article[data-run-id="${runBlindSecret.runId}"]`)!.click();
     await waitForDomCondition(
       () => env.root.querySelector('[data-detail-run-id="run-rb-blind-sec"]') !== null,
       '切换至盲审 Run',
     );
-    assert.equal(env.root.querySelector('[data-section="review-basis"]'), null);
-    assert.equal(env.root.collectText().includes('SECRET_BLIND_RUN_REASON'), false);
+    assert.ok(env.root.querySelector('[data-section="review-basis"]'));
+    assert.ok(env.root.collectText().includes('SECRET_BLIND_RUN_REASON'));
 
     // 6. CaseDetailView：consult 无交付不渲染空卡片
     env.root.querySelector(`article[data-case-id="${caseConsult.caseId}"]`)!.click();
@@ -534,7 +534,7 @@ test('Wave 2 React 集成：RunDetailView 概览/Diff 顶部条/0B 补丁三路�
     );
     assert.equal(env.root.querySelector('[data-section="case-delivery-summary"]'), null);
 
-    // 7. CaseDetailView：盲审案（公开作者交付可见 + 缺 hidden 盲审交付零泄漏）
+    // 7. CaseDetailView：盲审案去遮罩后直接展示当前交付与最新未生效交付尝试
     env.root.querySelector(`article[data-case-id="${caseBlind.caseId}"]`)!.click();
     await waitForDomCondition(
       () => env.root.querySelector('[data-detail-case-id="case-rb-blind"]') !== null,
@@ -542,13 +542,14 @@ test('Wave 2 React 集成：RunDetailView 概览/Diff 顶部条/0B 补丁三路�
     );
     const blindSummaryBox = env.root.querySelector('[data-section="case-delivery-summary"]')!;
     assert.ok(blindSummaryBox.querySelector('[data-delivery-current="true"]'));
+    assert.ok(blindSummaryBox.querySelector('[data-delivery-ineffective="true"]'));
     assert.equal(
       blindSummaryBox.querySelector('[data-delivery-ineffective="true"]')?.getAttribute('data-blind-masked'),
-      'true',
+      null,
     );
     const blindCaseText = env.root.collectText();
-    assert.equal(blindCaseText.includes('SECRET_DELIVERY_LEAK_REASON'), false);
-    assert.equal(blindCaseText.includes('SECRET_DELIVERY_BASIS_CODE'), false);
+    assert.ok(blindCaseText.includes('SECRET_DELIVERY_LEAK_REASON'));
+    assert.ok(blindCaseText.includes('SECRET_DELIVERY_BASIS_CODE'));
 
     // 8. CaseDetailView：主案（当前有效交付 + 最近未生效交付尝试 + 点击来源 Run 直达）
     env.root.querySelector(`article[data-case-id="${caseMain.caseId}"]`)!.click();

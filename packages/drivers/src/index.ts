@@ -71,10 +71,13 @@ export {
 
 export {
   DEFAULT_MAX_ACP_PERMISSION_DENIALS,
+  DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS,
   MAX_PERMISSION_WARNING_LABEL_CHARS,
   evaluateAcpPermissionRequest,
+  extractAcpAgentMessageText,
   hasInjectedPeerMcpServer,
   matchNarrowPermissionApproval,
+  shouldResetAcpPermissionDenials,
   upsertToolCallMeta,
   type AcpPermissionDecision,
   type AcpPermissionDenialTracker,
@@ -152,6 +155,7 @@ export {
   buildCodexCurrentBinding,
   buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
+  classifyCodexRequestScope,
   clipReconcileExcerptUtf8,
   collectCodexFinalReport,
   extractCodexRequestScopeIds,
@@ -165,6 +169,7 @@ export {
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
   type CodexObservedState,
+  type CodexRequestScopeMatch,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
 

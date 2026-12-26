@@ -463,7 +463,7 @@ test('R2-5：超过 100/500 帖时自动沿 afterPostId 续拉末尾帖子，等
     const loadedDetail = controller.getSnapshot().caseDetails['case-many-posts']!;
     assert.equal(loadedDetail.posts.length, 505);
     assert.equal(
-      extractLatestVisibleAskHumanQuestion(loadedDetail.posts, loadedDetail, loadedDetail.runs),
+      extractLatestVisibleAskHumanQuestion(loadedDetail.posts),
       'LATEST_QUESTION_AT_POST_505',
     );
   } finally {

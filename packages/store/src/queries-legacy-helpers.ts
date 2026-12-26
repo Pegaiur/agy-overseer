@@ -11,11 +11,7 @@ import {
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { inferLegacyStageFromReason } from './exit-control-read.ts';
 import type { PostView } from './queries-types.ts';
-import {
-  buildBlindVisibilityContext,
-  filterPostForViewer,
-  type VisibilityViewer,
-} from './visibility.ts';
+import { type VisibilityViewer } from './visibility.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
 
 /** 推断历史无 ExitFact waiting Case 的阶段锚点。 */
@@ -108,35 +104,28 @@ export function resolveRunBindingAndEphemeralOnRead(
 export function queryAllCaseRepliesRead(
   db: SqliteDatabaseLike,
   caseId: string,
-  viewer: VisibilityViewer = 'external',
+  _viewer: VisibilityViewer = 'external',
 ): readonly PostView[] {
-  const vis = buildBlindVisibilityContext(db, caseId);
   const rows = db
     .prepare(`SELECT * FROM posts WHERE case_id = ? AND kind = 'reply' ORDER BY id ASC`)
     .all(caseId) as Array<Record<string, unknown>>;
 
-  return rows.map((p) =>
-    filterPostForViewer(
-      {
-        id: Number(p['id']),
-        caseId: String(p['case_id']),
-        segment: Number(p['segment']),
-        kind: p['kind'] as PostKind,
-        fromMember: (p['from_member'] as string | null) ?? null,
-        toMembers:
-          typeof p['to_members_json'] === 'string'
-            ? parseJsonArray<string>(p['to_members_json'])
-            : null,
-        refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
-        sourceRunId: (p['source_run_id'] as string | null) ?? null,
-        requestId: (p['request_id'] as string | null) ?? null,
-        payload: parseJsonObject(p['payload_json'] as string),
-        receipt:
-          typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
-        createdAt: String(p['created_at']),
-      },
-      vis,
-      viewer,
-    ),
-  );
+  return rows.map((p) => ({
+    id: Number(p['id']),
+    caseId: String(p['case_id']),
+    segment: Number(p['segment']),
+    kind: p['kind'] as PostKind,
+    fromMember: (p['from_member'] as string | null) ?? null,
+    toMembers:
+      typeof p['to_members_json'] === 'string'
+        ? parseJsonArray<string>(p['to_members_json'])
+        : null,
+    refPostId: p['ref_post_id'] !== null ? Number(p['ref_post_id']) : null,
+    sourceRunId: (p['source_run_id'] as string | null) ?? null,
+    requestId: (p['request_id'] as string | null) ?? null,
+    payload: parseJsonObject(p['payload_json'] as string),
+    receipt:
+      typeof p['receipt_json'] === 'string' ? parseJsonObject(p['receipt_json']) : null,
+    createdAt: String(p['created_at']),
+  }));
 }

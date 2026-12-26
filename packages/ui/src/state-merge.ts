@@ -6,11 +6,7 @@ import type {
   BoardListPayload,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import {
-  hasCaseBlindVisibilityChanged,
-  isRunBlindHidden,
-  isRunExplicitlyBlind,
-} from './blind-visibility.ts';
+import { hasCaseBlindVisibilityChanged } from './blind-visibility.ts';
 import {
   compareCaseAuthority,
   isRunDetailStale,
@@ -97,19 +93,20 @@ export function pruneSelectionAfterFilter(state: BoardState): void {
   if (state.selected.kind === 'run') {
     if (!state.runs.some((r) => r.runId === state.selected!.id)) {
       state.selected = null;
+      state.detailAnchorKey = null;
       state.originCaseId = null;
       state.originCaseTab = null;
-      state.narrowDetailOpen = false;
+      state.detailError = null;
       bumpBoardStateVersion(state);
     }
     return;
   }
   if (!state.cases.some((c) => c.caseId === state.selected!.id)) {
     state.selected = null;
+    state.detailAnchorKey = null;
     state.originCaseId = null;
     state.originCaseTab = null;
     state.detailError = null;
-    state.narrowDetailOpen = false;
     bumpBoardStateVersion(state);
   }
 }
@@ -301,30 +298,7 @@ export function mergeBoardSnapshot(
 
   const incomingRuns = Array.isArray(payload.runs) ? payload.runs : [];
   const incomingCases = Array.isArray(payload.cases) ? payload.cases : [];
-  const existingRunMap = new Map(state.runs.map((r) => [r.runId, r]));
   const existingCaseMap = new Map(state.cases.map((c) => [c.caseId, c]));
-
-  const markParentCaseStaleIfRunUnmasked = (runsToCheck: readonly BoardRunProjection[]): void => {
-    for (const r of runsToCheck) {
-      const cachedParent = state.caseDetails.get(r.caseId);
-      if (!cachedParent) continue;
-      const prevRun = existingRunMap.get(r.runId);
-      const runNowVisible = !isRunExplicitlyBlind(r);
-      const visibilityFlipped =
-        prevRun !== undefined && isRunExplicitlyBlind(prevRun) !== isRunExplicitlyBlind(r);
-      const cachedEmbedded = cachedParent.runs.find((er) => er.runId === r.runId);
-      const parentStillHoldsBlind =
-        runNowVisible &&
-        (cachedParent.blockingBlind.blocked || cachedParent.blindReviewPending) &&
-        (Boolean(cachedEmbedded && isRunExplicitlyBlind(cachedEmbedded)) ||
-          (cachedParent.blockingBlind.solicitPostId !== null &&
-            r.triggerPostId === cachedParent.blockingBlind.solicitPostId));
-      if (visibilityFlipped || parentStillHoldsBlind) {
-        state.staleCaseDetailIds.add(r.caseId);
-        state.forceFullCaseDetailIds.add(r.caseId);
-      }
-    }
-  };
 
   if (mode === 'bootstrap') {
     state.bootstrapReceived = true;
@@ -340,7 +314,6 @@ export function mergeBoardSnapshot(
 
   if (mode === 'more_runs') {
     state.runs = dedupeRunsByOrder(state.runs, incomingRuns);
-    markParentCaseStaleIfRunUnmasked(incomingRuns);
     state.nextCursor = typeof payload.nextCursor === 'string' ? payload.nextCursor : null;
     state.hasLoadedRunTail = true;
     bumpBoardStateVersion(state);
@@ -388,13 +361,11 @@ export function mergeBoardSnapshot(
   }
 
   // 同步仅用本轮实际收到的 incomingRuns 校验已缓存 Run 详情（严禁拿保留的旧尾页覆盖已更新的详情缓存）
-  markParentCaseStaleIfRunUnmasked(incomingRuns);
   for (const r of incomingRuns) {
     const cachedRun = state.runDetails.get(r.runId);
     if (!cachedRun) continue;
-    const enteringBlind = isRunBlindHidden(r) && !isRunBlindHidden(cachedRun);
-    if (!enteringBlind && isRunDetailStale(r, cachedRun, null)) continue;
-    if (enteringBlind || shouldSyncListRunIntoCachedDetail(cachedRun, r)) {
+    if (isRunDetailStale(r, cachedRun, null)) continue;
+    if (shouldSyncListRunIntoCachedDetail(cachedRun, r)) {
       if (shouldMarkRunDetailStaleAfterMerge(cachedRun, r)) {
         state.staleRunDetailIds.add(r.runId);
       }
@@ -475,17 +446,15 @@ export function applyArtifactSliceToBuffer(
 ): ArtifactBufferState {
   const key = artifactBufferKey(slice.runId, slice.kind);
   const prev = reset ? undefined : state.artifactBuffers.get(key);
-  const nextContent = slice.hidden
-    ? ''
-    : `${prev?.content ?? ''}${typeof slice.content === 'string' ? slice.content : ''}`;
+  const nextContent = `${prev?.content ?? ''}${typeof slice.content === 'string' ? slice.content : ''}`;
   const updated: ArtifactBufferState = {
     kind: slice.kind,
     runId: slice.runId,
     content: nextContent,
     nextOffset: slice.nextOffset ?? null,
     totalBytes: slice.totalBytes ?? null,
-    hasMore: slice.hidden ? false : slice.hasMore === true,
-    hidden: slice.hidden === true || slice.blindPending === true,
+    hasMore: slice.hasMore === true,
+    hidden: false,
     loading: false,
     error: null,
   };

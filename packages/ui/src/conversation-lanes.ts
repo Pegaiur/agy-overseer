@@ -1,4 +1,4 @@
-// packages/ui/src/conversation-lanes.ts — 根会话泳道分组、OVSR 内部标题派生（盲审零泄漏）、活跃置顶与历史折叠保活
+// packages/ui/src/conversation-lanes.ts — 活跃跨会话平铺排序、历史根会话折叠泳道与双向钻取锚点保活
 
 import type {
   BoardCaseDetailProjection,
@@ -6,13 +6,15 @@ import type {
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
 import {
-  computeBlindHiddenSets,
-  isRunBlindHiddenWithDetail,
-  type UiBlindHiddenSets,
-} from './blind-visibility.ts';
+  buildConversationLabelMeta,
+  compareDescTimestamp,
+  createConversationTitleResolver,
+  normalizeConversationId,
+  sortLaneGroups,
+  toConversationDomKey,
+} from './conversation-lane-labels.ts';
 import {
   isActiveRun,
-  parseTimestampMs,
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
 } from './formatters.ts';
@@ -22,6 +24,8 @@ import {
   type BoardSelection,
   type HistoryLaneMode,
 } from './state-model.ts';
+
+export { normalizeConversationId, toConversationDomKey } from './conversation-lane-labels.ts';
 
 export type BoardLaneItem =
   | { readonly kind: 'run'; readonly id: string; readonly run: BoardRunProjection }
@@ -43,7 +47,8 @@ export type ConversationLaneEntry =
   | { readonly kind: 'case'; readonly id: string; readonly caseItem: BoardCompactCaseProjection }
   | { readonly kind: 'run'; readonly id: string; readonly run: BoardRunProjection };
 
-export interface ActiveConversationLane {
+export interface ActiveFlatCard {
+  readonly entry: ConversationLaneEntry;
   readonly domKey: string;
   readonly conversationId: string | null;
   readonly shortId: string | null;
@@ -52,12 +57,6 @@ export interface ActiveConversationLane {
   readonly derivedTitle: string | null;
   readonly displayTitle: string;
   readonly tooltip: string;
-  readonly latestUpdatedAt: string;
-  readonly runningCount: number;
-  readonly waitingCount: number;
-  readonly unknownCount: number;
-  readonly entries: readonly ConversationLaneEntry[];
-  readonly items: readonly BoardLaneItem[];
 }
 
 export interface HistoryConversationLane {
@@ -85,7 +84,7 @@ export interface HistoryConversationLane {
 export interface DerivedBoardLanes {
   readonly active: readonly BoardLaneItem[];
   readonly history: readonly BoardLaneItem[];
-  readonly activeLanes: readonly ActiveConversationLane[];
+  readonly activeCards: readonly ActiveFlatCard[];
   readonly historyLanes: readonly HistoryConversationLane[];
   readonly totalHistoryCount: number;
   readonly hiddenHistoryCount: number;
@@ -96,44 +95,13 @@ export interface LaneDerivationInput {
   readonly cases: readonly BoardCompactCaseProjection[];
   readonly filters: BoardFilters;
   readonly selected: BoardSelection;
+  readonly detailAnchorKey?: string | null;
   readonly conversationId: string | null;
   readonly showAllHistory: boolean;
   readonly unknownLoadedOnly?: boolean;
   readonly historyLaneOverrides?: ReadonlyMap<string, HistoryLaneMode> | Readonly<Record<string, HistoryLaneMode>>;
   readonly expandedCaseRunIds?: ReadonlySet<string> | readonly string[];
   readonly caseDetails?: ReadonlyMap<string, BoardCaseDetailProjection> | Readonly<Record<string, BoardCaseDetailProjection>>;
-}
-
-export function normalizeConversationId(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-export function toConversationDomKey(convId: string | null): string {
-  return convId === null ? 'unknown' : `conv:${convId}`;
-}
-
-function compareDescTimestamp(aIso: string, aId: string, bIso: string, bId: string): number {
-  const tsA = parseTimestampMs(aIso);
-  const tsB = parseTimestampMs(bIso);
-  if (Number.isFinite(tsA) && Number.isFinite(tsB) && tsA !== tsB) {
-    return tsB - tsA;
-  }
-  const strCmp = bIso.localeCompare(aIso);
-  if (strCmp !== 0) return strCmp;
-  return aId.localeCompare(bId);
-}
-
-function readCaseDetail(
-  caseDetails: LaneDerivationInput['caseDetails'],
-  caseId: string,
-): BoardCaseDetailProjection | null {
-  if (!caseDetails) return null;
-  if (caseDetails instanceof Map) {
-    return caseDetails.get(caseId) ?? null;
-  }
-  return (caseDetails as Readonly<Record<string, BoardCaseDetailProjection>>)[caseId] ?? null;
 }
 
 function readLaneOverride(
@@ -246,118 +214,25 @@ function flattenEntryVisibleItems(entry: ConversationLaneEntry): BoardLaneItem[]
   return out;
 }
 
-function entryHasSelected(entry: ConversationLaneEntry, selected: BoardSelection): boolean {
-  if (!selected) return false;
-  if (entry.kind === 'run') return selected.kind === 'run' && selected.id === entry.id;
-  if (entry.kind === 'case') return selected.kind === 'case' && selected.id === entry.id;
-  return (
-    (selected.kind === 'case' && selected.id === entry.id) || entry.hasSelectedChild
-  );
-}
-
-function isCaseBlindPending(c: BoardCompactCaseProjection): boolean {
-  return Boolean(c.blindReviewPending || c.blockingBlind?.blocked);
-}
-
-interface TitleCandidate {
-  readonly title: string;
-  readonly updatedAt: string;
-  readonly kindRank: 0 | 1;
-  readonly id: string;
-}
-
-function pickBestCandidate(candidates: readonly TitleCandidate[]): string | null {
-  if (candidates.length === 0) return null;
-  const sorted = [...candidates].sort((a, b) => {
-    const timeCmp = compareDescTimestamp(a.updatedAt, a.id, b.updatedAt, b.id);
-    if (timeCmp !== 0) return timeCmp;
-    if (a.kindRank !== b.kindRank) return a.kindRank - b.kindRank;
-    return a.id.localeCompare(b.id);
-  });
-  return sorted[0]?.title ?? null;
-}
-
-function buildConversationLabelMeta(
-  convId: string | null,
-  isCurrentConv: boolean,
-  derivedTitle: string | null,
-): {
-  readonly shortId: string | null;
-  readonly tagLabel: '本会话' | 'OVSR' | null;
-  readonly displayTitle: string;
-  readonly tooltip: string;
-} {
-  if (convId === null) {
-    return {
-      shortId: null,
-      tagLabel: null,
-      displayTitle: '其他记录',
-      tooltip: '其他记录（缺少会话标识）',
-    };
+function parseDetailAnchorKey(raw: string | null | undefined): BoardSelection {
+  if (typeof raw !== 'string') return null;
+  if (raw.startsWith('case:') && raw.length > 5) {
+    return { kind: 'case', id: raw.slice(5) };
   }
-  const shortId = convId.slice(0, 8);
-  const tagLabel: '本会话' | 'OVSR' = isCurrentConv ? '本会话' : 'OVSR';
-  const displayTitle = derivedTitle ?? `${tagLabel} · ${shortId}`;
-  const tooltip = derivedTitle
-    ? `${tagLabel} · ${derivedTitle} (${convId})`
-    : `${tagLabel} (${convId})`;
-  return { shortId, tagLabel, displayTitle, tooltip };
-}
-
-function sortLaneGroups<
-  T extends { readonly domKey: string; readonly conversationId: string | null; readonly isCurrentConv: boolean; readonly latestUpdatedAt: string },
->(groups: T[]): T[] {
-  return groups.sort((a, b) => {
-    const rankA = a.isCurrentConv ? 0 : a.conversationId !== null ? 1 : 2;
-    const rankB = b.isCurrentConv ? 0 : b.conversationId !== null ? 1 : 2;
-    if (rankA !== rankB) return rankA - rankB;
-    return compareDescTimestamp(a.latestUpdatedAt, a.domKey, b.latestUpdatedAt, b.domKey);
-  });
-}
-
-function computeActiveLaneCounts(
-  entries: readonly ConversationLaneEntry[],
-  convUnresolvedIds?: ReadonlySet<string>,
-): {
-  readonly runningCount: number;
-  readonly waitingCount: number;
-  readonly unknownCount: number;
-} {
-  let runningCount = 0;
-  let waitingCount = 0;
-  const unresolvedIds = new Set<string>(convUnresolvedIds ?? []);
-  for (const entry of entries) {
-    if (entry.kind === 'run') {
-      if (isActiveRun(entry.run)) runningCount += 1;
-      if (entry.run.status === 'unknown' && !entry.run.releasedAt) {
-        unresolvedIds.add(entry.run.runId);
-      }
-    } else if (entry.kind === 'case') {
-      if (entry.caseItem.state === 'running') runningCount += 1;
-      else if (entry.caseItem.state === 'waiting') waitingCount += 1;
-      for (const id of resolveUnresolvedRunIds(entry.caseItem)) {
-        unresolvedIds.add(id);
-      }
-    } else {
-      if (entry.caseItem.state === 'waiting') {
-        waitingCount += 1;
-      }
-      if (entry.activeRuns.length > 0) {
-        for (const r of entry.activeRuns) {
-          if (isActiveRun(r)) runningCount += 1;
-          if (r.status === 'unknown' && !r.releasedAt) {
-            unresolvedIds.add(r.runId);
-          }
-        }
-      } else if (entry.caseItem.state === 'running') {
-        runningCount += 1;
-      }
-      for (const id of resolveUnresolvedRunIds(entry.caseItem)) {
-        unresolvedIds.add(id);
-      }
-    }
+  if (raw.startsWith('run:') && raw.length > 4) {
+    return { kind: 'run', id: raw.slice(4) };
   }
-  return { runningCount, waitingCount, unknownCount: unresolvedIds.size };
+  return null;
+}
+
+function entryHasSelected(
+  entry: ConversationLaneEntry,
+  pinnedCaseIds: ReadonlySet<string>,
+  pinnedRunIds: ReadonlySet<string>,
+): boolean {
+  if (entry.kind === 'run') return pinnedRunIds.has(entry.id);
+  if (entry.kind === 'case') return pinnedCaseIds.has(entry.id);
+  return pinnedCaseIds.has(entry.id) || entry.hasSelectedChild;
 }
 
 function computeHistoryLaneCounts(entries: readonly ConversationLaneEntry[]): {
@@ -385,83 +260,25 @@ function computeHistoryLaneCounts(entries: readonly ConversationLaneEntry[]): {
 }
 
 /**
- * 派生双泳道与根会话分组：
- * - 活跃区：全部活跃项完整展开，按根会话分组且本会话高亮置顶，泳道头展示 OVSR 内部标题与实时状态摘要；
- * - 历史区：按根会话分组为可折叠泳道（本会话置顶 -> 非空 OVSR 按最新更新时间倒序 -> 其他记录置底），
- *   支持默认策略、单独覆写与选中项自动展开保活；
- * - 盲审红线：严禁从盲审隐藏 Run 或盲审保护中 Case 提取任何内部标题。
+ * 派生统一多列画布条目：
+ * - 活跃区：跨会话平铺为 activeCards，严格按「本会话(0) → 其他 OVSR(1) → 其他记录(2)」→ entryPriorityRank(0..3) → entryUpdatedAt 倒序 → id 升序排列；
+ * - 历史区：保留按根会话分组的可折叠泳道（本会话置顶 -> 非空 OVSR 按最新更新时间倒序 -> 其他记录置底）；
+ * - 双向钻取保活：同时合并 selected 与 detailAnchorKey 纳入 single 母 Case 保留、历史子运行展开与历史泳道自动展开保活。
  */
 export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes {
   const currentConvId = normalizeConversationId(state.conversationId);
   const runCaseIds = new Set(state.runs.map((r) => r.caseId));
-  const caseById = new Map(state.cases.map((c) => [c.caseId, c]));
-  const selectedCaseId = state.selected?.kind === 'case' ? state.selected.id : null;
+  const anchorTarget = parseDetailAnchorKey(state.detailAnchorKey);
+  const pinnedCaseIds = new Set<string>();
+  const pinnedRunIds = new Set<string>();
+  for (const target of [state.selected, anchorTarget]) {
+    if (!target) continue;
+    if (target.kind === 'case') pinnedCaseIds.add(target.id);
+    else pinnedRunIds.add(target.id);
+  }
   const unknownOnly = state.unknownLoadedOnly === true;
 
-  // 为已缓存完整详情预计算传递盲审隐藏集合，用于标题派生严格防泄
-  const blindSetsByCaseId = new Map<string, UiBlindHiddenSets>();
-  if (state.caseDetails) {
-    const entries =
-      state.caseDetails instanceof Map
-        ? [...state.caseDetails.entries()]
-        : Object.entries(state.caseDetails);
-    for (const [caseId, detail] of entries) {
-      const authCase = caseById.get(caseId) ?? detail;
-      blindSetsByCaseId.set(caseId, computeBlindHiddenSets(detail.posts, detail.runs, authCase));
-    }
-  }
-
-  // 预收集每个非空根会话下的全部非盲审标题候选（活跃 Case / 全部 Case / 非盲审 Run）
-  const activeCaseTitlesByConv = new Map<string, TitleCandidate[]>();
-  const allNonBlindTitlesByConv = new Map<string, TitleCandidate[]>();
-  const pushCandidate = (map: Map<string, TitleCandidate[]>, convId: string, cand: TitleCandidate): void => {
-    let list = map.get(convId);
-    if (!list) {
-      list = [];
-      map.set(convId, list);
-    }
-    list.push(cand);
-  };
-
-  for (const c of state.cases) {
-    const convId = normalizeConversationId(c.conversationId);
-    if (convId === null || isCaseBlindPending(c)) continue;
-    const title = typeof c.title === 'string' ? c.title.trim() : '';
-    if (title.length === 0) continue;
-    const cand: TitleCandidate = { title, updatedAt: c.updatedAt, kindRank: 0, id: c.caseId };
-    pushCandidate(allNonBlindTitlesByConv, convId, cand);
-    if (c.state === 'running' || c.state === 'waiting') {
-      pushCandidate(activeCaseTitlesByConv, convId, cand);
-    }
-  }
-
-  for (const run of state.runs) {
-    const convId = normalizeConversationId(run.conversationId);
-    if (convId === null) continue;
-    const parentCase = caseById.get(run.caseId);
-    const parentDetail = readCaseDetail(state.caseDetails, run.caseId);
-    const blindSets = blindSetsByCaseId.get(run.caseId) ?? null;
-    if (isRunBlindHiddenWithDetail(run, parentCase, parentDetail, blindSets)) {
-      continue;
-    }
-    const rawTitle = typeof run.caseTitle === 'string' ? run.caseTitle.trim() : '';
-    if (rawTitle.length === 0) continue;
-    pushCandidate(allNonBlindTitlesByConv, convId, {
-      title: rawTitle,
-      updatedAt: run.updatedAt,
-      kindRank: 1,
-      id: run.runId,
-    });
-  }
-
-  const deriveConvTitle = (convId: string | null, preferActive: boolean): string | null => {
-    if (convId === null) return null;
-    if (preferActive) {
-      const activeTitle = pickBestCandidate(activeCaseTitlesByConv.get(convId) ?? []);
-      if (activeTitle !== null) return activeTitle;
-    }
-    return pickBestCandidate(allNonBlindTitlesByConv.get(convId) ?? []);
-  };
+  const deriveConvTitle = createConversationTitleResolver(state.cases, state.runs);
 
   // --- 1. 收集活跃与历史候选条目（混合视图按 Case 聚合下属 Worker，单任务/孤儿 Run 保持独立） ---
   const activeEntries: ConversationLaneEntry[] = [];
@@ -492,7 +309,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
         c.template === 'single' &&
         runCaseIds.has(c.caseId) &&
         c.state !== 'waiting' &&
-        c.caseId !== selectedCaseId
+        !pinnedCaseIds.has(c.caseId)
       ) {
         continue;
       }
@@ -522,11 +339,8 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
         compareDescTimestamp(a.updatedAt, a.runId, b.updatedAt, b.runId),
       );
 
-      const selectedActiveChild =
-        state.selected?.kind === 'run' && activeRuns.some((r) => r.runId === state.selected!.id);
-      const selectedHistChild =
-        state.selected?.kind === 'run' &&
-        historicalRuns.some((r) => r.runId === state.selected!.id);
+      const selectedActiveChild = activeRuns.some((r) => pinnedRunIds.has(r.runId));
+      const selectedHistChild = historicalRuns.some((r) => pinnedRunIds.has(r.runId));
       const historicalExpanded =
         historicalRuns.length > 0 &&
         (isCaseRunsExpanded(state.expandedCaseRunIds, c.caseId) || selectedHistChild);
@@ -587,79 +401,50 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     }
   }
 
-  // 预统计各根会话下已加载的未释放 unknown 占位（跨混合/协作/运行视图一致去重，避免运行视图下漏计历史区 unknown Run）
-  const unresolvedIdsByDomKey = new Map<string, Set<string>>();
-  const recordConvUnresolved = (convId: string | null, runId: string): void => {
-    const key = toConversationDomKey(convId);
-    let set = unresolvedIdsByDomKey.get(key);
-    if (!set) {
-      set = new Set<string>();
-      unresolvedIdsByDomKey.set(key, set);
-    }
-    set.add(runId);
-  };
-  for (const run of state.runs) {
-    if (run.status === 'unknown' && !run.releasedAt) {
-      recordConvUnresolved(normalizeConversationId(run.conversationId), run.runId);
-    }
-  }
-  for (const c of state.cases) {
-    const convId = normalizeConversationId(c.conversationId);
-    for (const id of resolveUnresolvedRunIds(c)) {
-      recordConvUnresolved(convId, id);
-    }
-  }
-
-  // --- 2. 活跃区按根会话分组并完整展开（本会话高亮置顶） ---
-  const activeByKey = new Map<
+  // --- 2. 活跃区跨会话平铺（本会话严格置顶 → 其他 OVSR → 其他记录，同级复用 entryPriorityRank 与更新时间倒序） ---
+  const activeMetaByDomKey = new Map<
     string,
-    { conversationId: string | null; entries: ConversationLaneEntry[] }
+    {
+      readonly derivedTitle: string | null;
+      readonly labelMeta: ReturnType<typeof buildConversationLabelMeta>;
+    }
   >();
-  for (const entry of activeEntries) {
+
+  const activeCardDrafts: ActiveFlatCard[] = activeEntries.map((entry) => {
     const convId = entryConversationId(entry);
     const domKey = toConversationDomKey(convId);
-    let bucket = activeByKey.get(domKey);
-    if (!bucket) {
-      bucket = { conversationId: convId, entries: [] };
-      activeByKey.set(domKey, bucket);
+    const isCurrentConv = convId !== null && convId === currentConvId;
+    let cached = activeMetaByDomKey.get(domKey);
+    if (!cached) {
+      const derivedTitle = deriveConvTitle(convId, true);
+      const labelMeta = buildConversationLabelMeta(convId, isCurrentConv, derivedTitle);
+      cached = { derivedTitle, labelMeta };
+      activeMetaByDomKey.set(domKey, cached);
     }
-    bucket.entries.push(entry);
-  }
-
-  const activeLaneDrafts = [...activeByKey.entries()].map(([domKey, bucket]) => {
-    bucket.entries.sort(compareLaneEntries);
-    const isCurrentConv = bucket.conversationId !== null && bucket.conversationId === currentConvId;
-    const latestUpdatedAt = bucket.entries.reduce(
-      (best, entry) =>
-        compareDescTimestamp(entryUpdatedAt(entry), entry.id, best, '') < 0
-          ? entryUpdatedAt(entry)
-          : best,
-      entryUpdatedAt(bucket.entries[0]!),
-    );
-    const derivedTitle = deriveConvTitle(bucket.conversationId, true);
-    const labelMeta = buildConversationLabelMeta(bucket.conversationId, isCurrentConv, derivedTitle);
-    const counts = computeActiveLaneCounts(bucket.entries, unresolvedIdsByDomKey.get(domKey));
-    const flatItems = bucket.entries.flatMap(flattenEntryVisibleItems);
-    return {
+    return Object.freeze({
+      entry,
       domKey,
-      conversationId: bucket.conversationId,
-      shortId: labelMeta.shortId,
+      conversationId: convId,
+      shortId: cached.labelMeta.shortId,
       isCurrentConv,
-      tagLabel: labelMeta.tagLabel,
-      derivedTitle,
-      displayTitle: labelMeta.displayTitle,
-      tooltip: labelMeta.tooltip,
-      latestUpdatedAt,
-      runningCount: counts.runningCount,
-      waitingCount: counts.waitingCount,
-      unknownCount: counts.unknownCount,
-      entries: Object.freeze(bucket.entries),
-      items: Object.freeze(flatItems),
-    } satisfies ActiveConversationLane;
+      tagLabel: cached.labelMeta.tagLabel,
+      derivedTitle: cached.derivedTitle,
+      displayTitle: cached.labelMeta.displayTitle,
+      tooltip: cached.labelMeta.tooltip,
+    });
   });
-  sortLaneGroups(activeLaneDrafts);
-  const activeLanes = Object.freeze(activeLaneDrafts.map((lane) => Object.freeze(lane)));
-  const flatActive = Object.freeze(activeLanes.flatMap((lane) => lane.items));
+
+  activeCardDrafts.sort((a, b) => {
+    const rankA = a.isCurrentConv ? 0 : a.conversationId !== null ? 1 : 2;
+    const rankB = b.isCurrentConv ? 0 : b.conversationId !== null ? 1 : 2;
+    if (rankA !== rankB) return rankA - rankB;
+    return compareLaneEntries(a.entry, b.entry);
+  });
+
+  const activeCards = Object.freeze(activeCardDrafts);
+  const flatActive = Object.freeze(
+    activeCards.flatMap((card) => flattenEntryVisibleItems(card.entry)),
+  );
 
   // --- 3. 历史区按根会话分组为可折叠泳道 ---
   const historyByKey = new Map<
@@ -714,12 +499,15 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     const override = readLaneOverride(state.historyLaneOverrides, group.domKey);
     let mode: HistoryLaneMode = override ?? defaultMode;
 
-    const selectedIndex = group.allEntries.findIndex((entry) =>
-      entryHasSelected(entry, state.selected),
-    );
-    const hasSelected = selectedIndex >= 0;
+    const pinnedIndices: number[] = [];
+    group.allEntries.forEach((entry, idx) => {
+      if (entryHasSelected(entry, pinnedCaseIds, pinnedRunIds)) {
+        pinnedIndices.push(idx);
+      }
+    });
+    const hasSelected = pinnedIndices.length > 0;
 
-    // 选中项（含嵌套历史子 Run）所在历史泳道自动展开并保活对应条目
+    // 选中项或钻取源锚点（含嵌套历史子 Run）所在历史泳道自动展开并保活对应条目
     if (hasSelected && mode === 'collapsed') {
       mode = 'recent';
     }
@@ -731,10 +519,10 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
       visibleEntries = group.allEntries;
     } else {
       const recent = group.allEntries.slice(0, HISTORY_RECENT_WINDOW);
-      visibleEntries =
-        hasSelected && selectedIndex >= HISTORY_RECENT_WINDOW
-          ? [...recent, group.allEntries[selectedIndex]!]
-          : recent;
+      const extraPinned = pinnedIndices
+        .filter((idx) => idx >= HISTORY_RECENT_WINDOW)
+        .map((idx) => group.allEntries[idx]!);
+      visibleEntries = extraPinned.length > 0 ? [...recent, ...extraPinned] : recent;
     }
 
     const derivedTitle = deriveConvTitle(group.conversationId, false);
@@ -773,7 +561,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   return Object.freeze({
     active: flatActive,
     history: Object.freeze(flatVisibleHistory),
-    activeLanes,
+    activeCards,
     historyLanes: Object.freeze(historyLanes),
     totalHistoryCount: allHistoryEntries.length,
     hiddenHistoryCount: Math.max(0, allHistoryEntries.length - visibleHistoryEntryCount),

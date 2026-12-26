@@ -455,6 +455,26 @@ export function extractCodexRequestScopeIds(rawParams: unknown): {
   };
 }
 
+export type CodexRequestScopeMatch = 'mismatch_thread' | 'mismatch_turn' | 'match';
+
+/**
+ * 判定 Codex 服务端请求/交互拒收的作用域归属（与当前已确认 threadId / turnId 比对）：
+ * - 任一已提供 ID 与当前已知值明确冲突时分别返回 mismatch_thread / mismatch_turn；
+ * - 缺 threadId、缺 turnId 或两者均缺且无明确冲突时视为归属当前活跃轮（返回 match）。
+ */
+export function classifyCodexRequestScope(
+  scope: { readonly threadId: string | null; readonly turnId: string | null },
+  active: { readonly threadId: string | null; readonly turnId: string | null },
+): CodexRequestScopeMatch {
+  if (scope.threadId !== null && active.threadId !== null && scope.threadId !== active.threadId) {
+    return 'mismatch_thread';
+  }
+  if (scope.turnId !== null && active.turnId !== null && scope.turnId !== active.turnId) {
+    return 'mismatch_turn';
+  }
+  return 'match';
+}
+
 /** 构造 Codex 连续交互拒收熔断且已投递无终帧时的 unknown 留锁终态（绝不退款、绝不伪造取消）。 */
 export function buildCodexInteractionLimitOutcome(params: {
   readonly consecutiveDenials: number;

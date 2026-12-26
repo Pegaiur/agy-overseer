@@ -417,7 +417,11 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
     );
 
     const listRes = filterStore.queryListRunsView({ threadId: tid, limit: 20 });
-    assert.deepEqual(listRes.runs.map((r) => r.runId), ['run-thr-visible']);
+    assert.deepEqual(
+      listRes.runs.map((r) => r.runId).sort(),
+      ['run-thr-blind-hidden', 'run-thr-visible'],
+      '非临时盲审 Run 外部可见，临时 Run 仍被严格排除',
+    );
   } finally {
     rawDb.close();
     filterStore.close();

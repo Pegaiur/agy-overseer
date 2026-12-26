@@ -292,7 +292,7 @@ test('端到端回归：真实 Store 投影 + React 19 mountReactBoard 验证零
     await waitForDomCondition(() => stopCalls.length === 1, '在途 running Case 停止按钮触发 overseer_stop');
     assert.equal(stopCalls[0]!['caseId'], activeCaseId);
 
-    // 4. 盲审隐藏 Run：展开盲审案已结束运行并点开 Run 详情，全屏绝不泄漏隐藏 reason 或诊断文本
+    // 4. 盲审 Run 去遮罩直出：展开盲审案已结束运行并点开 Run 详情，直接可见真实原因/活动/诊断与预览（无盲审遮罩墙）
     const blindGroup = env.root.querySelector(`[data-case-group="${blindCaseId}"]`)!;
     blindGroup.querySelector('button[data-action="toggle-case-runs"]')!.click();
     await waitForDomCondition(
@@ -302,20 +302,18 @@ test('端到端回归：真实 Store 投影 + React 19 mountReactBoard 验证零
     blindGroup.querySelector(`article[data-run-id="${blindRunId}"]`)!.click();
     await waitForDomCondition(
       () => Boolean(env.root.querySelector(`[data-detail-run-id="${blindRunId}"]`)),
-      '打开盲审隐藏 Run 详情',
+      '打开盲审 Run 详情',
     );
-    const fullScreenText = env.root.collectText();
-    for (const secret of [
-      'SECRET_BLIND_REASON_E2E',
-      'SECRET_BLIND_ACTIVITY_E2E',
-      'SECRET_BLIND_DIAG_E2E',
-      'SECRET_BLIND_PREVIEW_E2E',
-    ]) {
-      assert.equal(fullScreenText.includes(secret), false, `全屏文本严禁泄漏盲审敏感字段 ${secret}`);
-    }
     const blindDetailEl = env.root.querySelector(`[data-detail-run-id="${blindRunId}"]`)!;
-    assert.equal(blindDetailEl.getAttribute('data-blind-hidden'), 'true');
-    assert.ok(blindDetailEl.querySelector('[data-blind-masked="true"]'));
+    assert.equal(blindDetailEl.getAttribute('data-blind-hidden'), null);
+    assert.equal(blindDetailEl.querySelector('[data-blind-masked="true"]'), null);
+    const blindDetailText = blindDetailEl.collectText();
+    assert.ok(
+      blindDetailText.includes('SECRET_BLIND_REASON_E2E') ||
+        blindDetailText.includes('SECRET_BLIND_DIAG_E2E') ||
+        blindDetailText.includes('SECRET_BLIND_PREVIEW_E2E'),
+      `去遮罩后盲审 Run 详情应直接可见诊断与预览，实得：${blindDetailText}`,
+    );
   } finally {
     cleanup?.();
     await flushReactDom(1);

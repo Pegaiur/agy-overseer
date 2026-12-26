@@ -42,14 +42,23 @@ async function loadSqliteCtor(): Promise<SqliteDbCtor> {
   return mod.DatabaseSync;
 }
 
-test('board.css 包含宽屏双栏独立滚动、窄栏 Drill-down 返回条与 >=920px 媒体查询协同规则', () => {
+test('board.css 包含统一多列网格画布与全宽锚定 Popover 独立滚动规则，且无旧双栏/窄栏残留', () => {
   const css = fs.readFileSync(path.join(REPO_ROOT, 'packages/ui/src/board.css'), 'utf8');
   assert.ok(css.includes('height: 100vh;'));
   assert.ok(css.includes('max-height: 100vh;'));
-  assert.ok(css.includes('grid-template-columns: 38% 62%;'));
+  assert.ok(css.includes('.ov-canvas-stage'));
+  assert.ok(css.includes('.ov-card-grid'));
+  assert.ok(css.includes('minmax(min(100%, 300px), 1fr)'));
+  assert.ok(css.includes('.ov-popover-backdrop'));
+  assert.ok(css.includes('.ov-popover-shell'));
+  assert.ok(css.includes('.ov-popover-bar'));
+  assert.ok(css.includes('.ov-popover-scroll'));
   assert.ok(css.includes('overflow-y: auto;'));
-  assert.ok(css.includes('.ov-drill-bar'));
-  assert.ok(css.includes('@media (min-width: 920px)'));
+  assert.equal(css.includes('grid-template-columns: 38% 62%;'), false);
+  assert.equal(css.includes('.ov-detail-pane'), false);
+  assert.equal(css.includes('.ov-drill-bar'), false);
+  assert.equal(css.includes('@media (min-width: 920px)'), false);
+  assert.equal(css.includes('[data-layout="narrow"]'), false);
 });
 
 test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspace 去重与 queryProjectsView 聚合合并', async () => {
@@ -407,8 +416,8 @@ test('Run 终态落库统一收口 activityText（single / multi / recover），
       status: 'completed',
       reply: { refPostId: multiStarted.solicitPostId!, payload: { summary: 'codex done' } },
     });
-    // 齐卷前外部视图仍被盲审屏蔽；内部视图已是终态可读文案
-    assert.equal(store.queryRunStatus(rCodex!, 'external')!.activityText, BLIND_HIDDEN_ACTIVITY_TEXT);
+    // Wave 2 去敌手硬锁：外部与内部视图均直出终态可读文案
+    assert.equal(store.queryRunStatus(rCodex!, 'external')!.activityText, 'GPT 回复已完成');
     assert.equal(store.queryRunStatus(rCodex!, 'internal_gather')!.activityText, 'GPT 回复已完成');
 
     store.settleRunAndAdvanceWithSavepoint({

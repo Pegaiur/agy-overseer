@@ -9,7 +9,6 @@ import {
   type BoardRunProjection,
   type BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHiddenWithDetail } from '../../../packages/ui/src/blind-visibility.ts';
 import { createBoardController } from '../../../packages/ui/src/controller.ts';
 import {
   resolveRunExecutionSpecs,
@@ -278,13 +277,13 @@ test('controller.openFileView 盲审硬拦截、unknownLoadedOnly 仅过滤已�
   await controller.refreshList();
   assert.equal(listCalls.length, 1);
 
-  // 1. 盲审隐藏 Run 严禁触发 openFileView
+  // 1. 已拆除前端盲审拦截 wall：授权路径均可直接触发 openFileView
   await controller.openFileView('run-blind-1', 'report');
-  assert.equal(requestCalls.length, 0, '盲审隐藏 Run 绝不得触发 toggle-aux-pane');
+  assert.equal(requestCalls.length, 1);
 
   // 2. 非盲审授权路径正常触发 openFileView
   await controller.openFileView('run-unk-1', 'report');
-  assert.equal(requestCalls.length, 1);
+  assert.equal(requestCalls.length, 2);
 
   // 3. unknownLoadedOnly 仅过滤当前已加载范围，绝不改 filters.status 且绝不触发翻页请求
   controller.toggleUnknownLoadedOnly(true);
@@ -522,42 +521,24 @@ test('传递盲审统一判定、同段 publish 自动解封 Run 详情、返回
   controller.setCaseTab('timeline');
   await controller.selectRun('run-child-1', { fromCaseId: 'case-pub-1' });
 
-  const snapBlind = controller.getSnapshot();
-  assert.equal(
-    isRunBlindHiddenWithDetail(
-      snapBlind.runs[0]!,
-      snapBlind.cases[0],
-      snapBlind.caseDetails['case-pub-1'],
-    ),
-    true,
-    '未公开前传递盲审子 Run 必须被统一闭包判为隐藏',
-  );
-
-  // 盲审期 loadArtifactSlice 亦必须走传递闭包硬拦截
+  // 已拆除前端盲审拦截 wall：loadArtifactSlice 直接拉取报告切片
   await controller.loadArtifactSlice('run-child-1', 'report');
-  assert.equal(artifactCalls.length, 0, '传递盲审子 Run 严禁拉取产物切片');
+  assert.equal(artifactCalls.length, 1);
 
-  // 2. 同段 publish 公开后，静默刷新列表必须自动联动刷新父 Case 详情，Run 自动解封无需重新进入 Case
+  // 2. 同段 publish 公开后，静默刷新列表正常更新父 Case 详情
   published = true;
   await controller.refreshList({ silent: true });
   await new Promise((r) => setTimeout(r, 20));
 
   const snapPub = controller.getSnapshot();
   assert.equal(snapPub.caseDetails['case-pub-1']?.revision, 3);
-  assert.equal(
-    isRunBlindHiddenWithDetail(
-      snapPub.runDetails['run-child-1'] ?? snapPub.runs[0]!,
-      snapPub.cases[0],
-      snapPub.caseDetails['case-pub-1'],
-    ),
-    false,
-    '同段 publish 后已选中的 Run 必须自动解封',
-  );
 
-  // 3. 点击「返回所属协作」必须保留离开 Case 前的 timeline Tab，而非重置为 overview
-  controller.goBackNarrow();
+  // 3. 点击「返回所属协作」必须保留离开 Case 前的 timeline Tab，而非重置为 overview，且锚点保持在原 Case
+  assert.equal(snapPub.detailAnchorKey, 'case:case-pub-1');
+  controller.goBackDetail();
   await new Promise((r) => setTimeout(r, 20));
   const snapBack = controller.getSnapshot();
   assert.deepEqual(snapBack.selected, { kind: 'case', id: 'case-pub-1' });
+  assert.equal(snapBack.detailAnchorKey, 'case:case-pub-1');
   assert.equal(snapBack.activeCaseTab, 'timeline');
 });

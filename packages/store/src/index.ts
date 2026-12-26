@@ -28,6 +28,7 @@ import {
   normalizePendingWakeEntry,
   normalizePendingWakesList,
   stripEphemeralBindingForExternal,
+  stripEphemeralInputForExternal,
 } from './legacy-payloads.ts';
 import {
   EXPECTED_INDEXES,
@@ -102,18 +103,25 @@ import {
   type TransitionIdleCaseToWaitingInput,
 } from './writes-case-reserve.ts';
 import {
+  buildGatherBroadcastPayload,
+  hasActiveDirectRunForSolicit,
+  isDirectSolicitAttemptRunRow,
+  loadAndBuildGatherBroadcastForSolicit,
+  publishBlindSolicitInTx,
+  selectLatestRepliesForSolicit,
+  type ReplyCandidateLike,
+  type SelectedGatherBroadcast,
+} from './gather-broadcast.ts';
+import {
   BLIND_HIDDEN_ACTIVITY_TEXT,
   BLIND_VISIBILITY_REASON,
   buildBlindVisibilityContext,
   buildBlindVisibilityContextBatch,
-  checkArtifactBlindBlock,
-  filterBoardEntryForViewer,
-  filterPostForViewer,
-  filterRunDetailForViewer,
-  filterRunStatusForViewer,
+  checkRunEligibleForWorkerSource,
+  isPostVisibleToWorker,
   type BlindVisibilityContext,
-  type BlockedArtifactProjection,
   type VisibilityViewer,
+  type WorkerSourceEligibility,
 } from './visibility.ts';
 import {
   consumeReturnHold,
@@ -255,18 +263,21 @@ export {
   assertNoActiveLegacySidecarLock,
   assertWriteLockAvailable,
   buildBlindVisibilityContext,
-  checkArtifactBlindBlock,
+  buildGatherBroadcastPayload,
+  checkRunEligibleForWorkerSource,
   checkSessionAndMemoryConflicts,
+  hasActiveDirectRunForSolicit,
+  isDirectSolicitAttemptRunRow,
+  isPostVisibleToWorker,
+  loadAndBuildGatherBroadcastForSolicit,
+  publishBlindSolicitInTx,
+  selectLatestRepliesForSolicit,
   computeBoardFilterHash,
   consumeReturnHold,
   decodeAndVerifyBoardCursor,
   encodeBoardCursor,
   extractCodexThreadIdFromKey,
   extractExplicitSessionKeyFromStartPost,
-  filterBoardEntryForViewer,
-  filterPostForViewer,
-  filterRunDetailForViewer,
-  filterRunStatusForViewer,
   getPendingWakeLogicalId,
   isEffectiveDeliveryPayload,
   listBoardRead,
@@ -294,6 +305,7 @@ export {
   sanitizeEphemeralBoardRun,
   serializeReturnHolds,
   stripEphemeralBindingForExternal,
+  stripEphemeralInputForExternal,
   verifyLinkedWorktreeSync,
 };
 
@@ -304,7 +316,6 @@ export type {
   AdvanceReservationPlan,
   AdvanceRunReservationSpec,
   BlindVisibilityContext,
-  BlockedArtifactProjection,
   BoardCaseDetailResult,
   BoardCursorPayload,
   BoardRunDetailResult,
@@ -335,6 +346,7 @@ export type {
   QueryListRunsOptions,
   ReleaseRunInput,
   ReleaseRunResult,
+  ReplyCandidateLike,
   RequestQueryView,
   ReserveCaseRunsInput,
   ReserveCaseRunsResult,
@@ -348,6 +360,7 @@ export type {
   ReturnHoldsMap,
   RunDetailView,
   RunStatusView,
+  SelectedGatherBroadcast,
   SettleAndAdvanceInput,
   SettleAndAdvanceResult,
   StartCaseInput,
@@ -355,6 +368,7 @@ export type {
   StartMultiCaseResult,
   TransitionIdleCaseToWaitingInput,
   VisibilityViewer,
+  WorkerSourceEligibility,
   WorkspaceView,
   WorkspaceWriteLockTarget,
   WorktreeRetentionVerifier,
@@ -447,6 +461,9 @@ export interface StoreHandle extends StorePort {
     readonly questionPostIds?: readonly number[];
   }): void;
   getBlindVisibilityContext(caseId: string): BlindVisibilityContext;
+  checkRunEligibleForWorkerSource(runId: string): WorkerSourceEligibility;
+  isPostVisibleToWorker(ctx: BlindVisibilityContext, postId: number): boolean;
+  hasActiveDirectRunForSolicit(caseId: string, solicitPostId: number, excludeRunId?: string): boolean;
   queryRequest(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
   queryRunStatus(runId: string, viewer?: VisibilityViewer): RunStatusView | null;
   queryCaseStatus(caseId: string): CaseStatusView | null;
@@ -629,7 +646,19 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
       recordDeferredPeerFailureTx(db, input);
     },
     getBlindVisibilityContext(caseId: string): BlindVisibilityContext {
-      return buildBlindVisibilityContext(db, caseId);
+      const row = db.prepare(`SELECT state FROM cases WHERE id = ?`).get(caseId) as
+        | { state: string }
+        | undefined;
+      return buildBlindVisibilityContext(db, caseId, row?.state ?? 'waiting');
+    },
+    checkRunEligibleForWorkerSource(runId: string): WorkerSourceEligibility {
+      return checkRunEligibleForWorkerSource(db, runId);
+    },
+    isPostVisibleToWorker(ctx: BlindVisibilityContext, postId: number): boolean {
+      return isPostVisibleToWorker(ctx, postId);
+    },
+    hasActiveDirectRunForSolicit(caseId: string, solicitPostId: number, excludeRunId?: string): boolean {
+      return hasActiveDirectRunForSolicit(db, caseId, solicitPostId, excludeRunId);
     },
     queryRequest(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null {
       return queryRequestRead(db, requestId, viewer);

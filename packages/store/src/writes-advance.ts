@@ -281,6 +281,26 @@ export function settleRunAndAdvanceWithSavepointTx(
 
     let replyPostId: number | null = null;
     if (input.reply) {
+      // 零 DDL 约束 posts_reply_uq(ref_post_id, from_member) WHERE kind='reply'：
+      // 主动重跑产出新有效答卷时，将同席同 Q 的旧 reply 归档为 note（保留原 id/source_run_id/正文供审计追溯），再写入新 reply 获得更大 id
+      const prevReply = db
+        .prepare(
+          `SELECT id, payload_json FROM posts
+           WHERE ref_post_id = ? AND from_member = ? AND kind = 'reply'
+           LIMIT 1`,
+        )
+        .get(input.reply.refPostId, run.member_id) as { id: number; payload_json: string } | undefined;
+      if (prevReply) {
+        const prevPayload = parseJsonObject(prevReply.payload_json);
+        db.prepare(`UPDATE posts SET kind = 'note', payload_json = ? WHERE id = ?`).run(
+          JSON.stringify({
+            ...prevPayload,
+            supersededReply: true,
+            supersededByRunId: run.id,
+          }),
+          prevReply.id,
+        );
+      }
       const rIns = db
         .prepare(`INSERT INTO posts (case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at) VALUES (?, ?, 'reply', ?, ?, ?, ?, ?)`)
         .run(run.case_id, run.segment, run.member_id, input.reply.refPostId, run.id, JSON.stringify(input.reply.payload), now);
@@ -541,7 +561,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       }
 
       // 在 INSERT 新 triggerPost 之前读取盲审上下文，防止把刚插入且无 Run 的新 Q 误判为 failed_incomplete
-      const visBefore = buildBlindVisibilityContext(db, caseRow.id);
+      const visBefore = buildBlindVisibilityContext(db, caseRow.id, recheck.state);
       const bbBefore = visBefore.blockingBlind;
 
       let spRemaining = recheck.remaining_runs;
