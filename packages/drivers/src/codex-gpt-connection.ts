@@ -26,7 +26,12 @@ import { spawnAgyProcess } from './agy-acp.ts';
 import {
   CODEX_PREVIEW_MAX_CHARS,
   asRecord,
+  checkThreadContinuity,
+  extractThreadIdFromPayload,
+  isCodexThreadBusy,
   nonEmptyString,
+  parseAgentItemRecord,
+  type CodexAgentItemRecord,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
 
@@ -404,4 +409,135 @@ export function buildCodexCompletedOutcome(params: {
       evidence,
     },
   };
+}
+
+/** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
+export function validateCodexThreadReadState(params: {
+  readonly rawRead: unknown;
+  readonly expectedThreadId: string;
+  readonly externalActivityBeforeSend: boolean;
+  readonly expectedLastTurnId?: string | null;
+  readonly expectEmptyThreadHistory?: boolean;
+  readonly bindingPatch: Record<string, unknown>;
+  readonly stageLabel: string;
+}): { readonly ok: true } | { readonly ok: false; readonly outcome: DriverRunOutcomePort; readonly stopCause: string } {
+  const readTid = extractThreadIdFromPayload(params.rawRead);
+  if (!readTid || readTid !== params.expectedThreadId) {
+    return {
+      ok: false,
+      stopCause: 'thread_mismatch',
+      outcome: {
+        status: 'unknown',
+        reason: 'thread_mismatch',
+        message: `${params.stageLabel} thread/read 线程不匹配（expected=${params.expectedThreadId}, actual=${readTid ?? 'none'}）。`,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  if (params.externalActivityBeforeSend || isCodexThreadBusy(params.rawRead)) {
+    return {
+      ok: false,
+      stopCause: 'busy',
+      outcome: {
+        status: 'blocked',
+        reason: 'busy',
+        message: `${params.stageLabel}检测到目标 Codex 线程繁忙或存在外部活动，拒绝干扰外部写者。`,
+        preStartBlocked: true,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  const cont = checkThreadContinuity(params.rawRead, {
+    expectedLastTurnId: params.expectedLastTurnId,
+    expectEmptyThreadHistory: params.expectEmptyThreadHistory,
+  });
+  if (!cont.ok) {
+    return {
+      ok: false,
+      stopCause: 'external_thread_activity',
+      outcome: {
+        status: 'blocked',
+        reason: 'external_thread_activity',
+        message: cont.detail,
+        preStartBlocked: true,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  return { ok: true };
+}
+
+/** 提取 turn/completed 通知中的终稿项、兜底文本、终态与错误消息。 */
+export function parseCodexTurnCompletedNotification(params: Readonly<Record<string, unknown>>): {
+  readonly items: readonly CodexAgentItemRecord[];
+  readonly outputText: string | null;
+  readonly status: string;
+  readonly errorMessage: string | null;
+} {
+  const turnRec = asRecord(params['turn']) ?? params;
+  const items: CodexAgentItemRecord[] = [];
+  if (Array.isArray(turnRec['items'])) {
+    turnRec['items'].forEach((rawItem, idx) => {
+      const parsed = parseAgentItemRecord(rawItem, `turn-complete-item-${idx}`);
+      if (parsed) items.push(parsed);
+    });
+  }
+  const outputText = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
+  const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'completed';
+  const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);
+  const errorMessage = errRec && typeof errRec['message'] === 'string' ? errRec['message'] : null;
+  return { items, outputText, status, errorMessage };
+}
+
+/** 等待唤醒集合触发或超时，并在返回时清理定时器与监听。 */
+export function waitForCodexWakeOrTimeout(
+  ms: number,
+  wakeWaiters: Set<() => void>,
+  isAlreadyAwake: () => boolean,
+): Promise<void> {
+  if (ms <= 0 || isAlreadyAwake()) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const doneFn = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      wakeWaiters.delete(doneFn);
+      resolve();
+    };
+    const timer = setTimeout(doneFn, Math.max(1, Math.floor(ms)));
+    wakeWaiters.add(doneFn);
+  });
+}
+
+/** 探活期间并发竞速 thread/read 与实时唤醒信号（终帧/断线/熔断/新活动），并保证无泄漏监听与未捕获拒绝。 */
+export async function raceCodexProbeWithWake<T>(
+  probePromise: Promise<T>,
+  wakeWaiters: Set<() => void>,
+  isAlreadyAwake: () => boolean,
+): Promise<{ readonly kind: 'probe'; readonly ok: true; readonly res: T } | { readonly kind: 'probe'; readonly ok: false } | { readonly kind: 'wake' }> {
+  if (isAlreadyAwake()) {
+    void probePromise.catch(() => {});
+    return { kind: 'wake' };
+  }
+  let resolveWake: ((value: { readonly kind: 'wake' }) => void) | null = null;
+  const wakePromise = new Promise<{ readonly kind: 'wake' }>((resolve) => {
+    resolveWake = resolve;
+  });
+  const onWake = (): void => {
+    wakeWaiters.delete(onWake);
+    resolveWake?.({ kind: 'wake' });
+  };
+  wakeWaiters.add(onWake);
+  try {
+    return await Promise.race([
+      probePromise.then(
+        (res) => ({ kind: 'probe' as const, ok: true as const, res }),
+        () => ({ kind: 'probe' as const, ok: false as const }),
+      ),
+      wakePromise,
+    ]);
+  } finally {
+    wakeWaiters.delete(onWake);
+  }
 }

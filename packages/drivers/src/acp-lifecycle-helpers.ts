@@ -253,8 +253,29 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
     summarySource.length > 0 && summarySource !== reportText.trim()
       ? summarySource
       : undefined;
+  const missingNormalRpcResponse =
+    input.promptRpcResponded === false ||
+    (input.promptRpcResponded === undefined &&
+      (promptError !== null || meaningfulStopCause !== null));
+  const isConfirmedMissingTerminal =
+    promptWriteState === 'confirmed' &&
+    !promptStopReason &&
+    !endTurnReceived &&
+    !isServerAcpRpcError(promptError) &&
+    missingNormalRpcResponse;
 
   if (firstStopCause === 'stdin_error') {
+    if (!settled) {
+      return {
+        status: 'unknown',
+        reason: stopEvidence.residualRisk ?? 'stdin_error',
+        message: message ?? promptError?.message ?? 'ACP stdin 写入失败。',
+        stopEvidence,
+        endTurnReceived,
+        bindingPatch,
+        result: withOriginalDiagnostics(resultExtras, 'failed', 'stdin_error'),
+      };
+    }
     if (input.gatewayEvidence === true && promptWriteState !== 'not_called') {
       return {
         status: 'unknown',
@@ -266,22 +287,42 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
         result: withOriginalDiagnostics(resultExtras, 'failed', 'stdin_error'),
       };
     }
+    if (isConfirmedMissingTerminal) {
+      return {
+        status: 'unknown',
+        reason: 'missing_terminal_frame',
+        message: message ?? promptError?.message ?? '已确认送达后发生 stdin 异常且缺少协议终帧，保留占位待核实。',
+        stopEvidence,
+        endTurnReceived,
+        bindingPatch,
+        result: withOriginalDiagnostics(resultExtras, 'failed', 'stdin_error'),
+      };
+    }
     return {
-      status: settled ? 'failed' : 'unknown',
-      reason: settled ? 'stdin_error' : (stopEvidence.residualRisk ?? 'stdin_error'),
+      status: 'failed',
+      reason: 'stdin_error',
       message: message ?? promptError?.message ?? 'ACP stdin 写入失败。',
       stopEvidence,
       endTurnReceived,
       bindingPatch,
-      result: settled
-        ? resultExtras
-        : withOriginalDiagnostics(resultExtras, 'failed', 'stdin_error'),
+      result: resultExtras,
     };
   }
 
   // 显式阻断（仅限 PRE_START_BLOCKED_REASONS；绝不被随后到达的 end_turn 覆写）
-  // 若已尝试投递且存在 Gateway 证据但无完整终帧，严禁退化为 blocked 提前放锁，必须保持 unknown 占位
+  // 优先级：未停稳风险（如 descendants_unverified） > Gateway 未静默 > 送达后非受控退出缺终帧 > 受控阻断 blocked
   if (blockedReason) {
+    if (!settled) {
+      return {
+        status: 'unknown',
+        reason: stopEvidence.residualRisk ?? blockedReason,
+        message: message ?? `ACP 运行受阻：${blockedReason}`,
+        stopEvidence,
+        endTurnReceived,
+        bindingPatch,
+        result: withOriginalDiagnostics(resultExtras, 'blocked', blockedReason),
+      };
+    }
     if (input.gatewayEvidence === true && promptWriteState !== 'not_called' && !endTurnReceived) {
       return {
         status: 'unknown',
@@ -295,19 +336,30 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
         }),
       };
     }
+    if (isConfirmedMissingTerminal && stopEvidence.protocolStop !== true) {
+      return {
+        status: 'unknown',
+        reason: 'missing_terminal_frame',
+        message:
+          message ??
+          `已确认送达后受阻（${blockedReason}）且进程未经受控协议停止即异常退出、缺少终帧，保留占位待核实。`,
+        stopEvidence,
+        endTurnReceived,
+        bindingPatch,
+        result: withOriginalDiagnostics(resultExtras, 'blocked', blockedReason),
+      };
+    }
     const preStartBlocked =
       PRE_START_BLOCKED_REASONS.has(blockedReason) && promptWriteState === 'not_called';
     return {
-      status: settled ? 'blocked' : 'unknown',
-      reason: settled ? blockedReason : (stopEvidence.residualRisk ?? blockedReason),
+      status: 'blocked',
+      reason: blockedReason,
       message: message ?? `ACP 运行受阻：${blockedReason}`,
       stopEvidence,
       endTurnReceived,
-      preStartBlocked: settled && preStartBlocked ? true : undefined,
+      preStartBlocked: preStartBlocked ? true : undefined,
       bindingPatch,
-      result: settled
-        ? resultExtras
-        : withOriginalDiagnostics(resultExtras, 'blocked', blockedReason),
+      result: resultExtras,
     };
   }
 
@@ -503,16 +555,7 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
   }
 
   // P0-2：已确认送达 session/prompt，但未收到正常 JSON-RPC 响应且非服务端 RPC 错误 -> 强制落 unknown/missing_terminal_frame 留锁
-  const missingNormalRpcResponse =
-    input.promptRpcResponded === false ||
-    (input.promptRpcResponded === undefined &&
-      (promptError !== null || meaningfulStopCause !== null));
-  if (
-    promptWriteState === 'confirmed' &&
-    !promptStopReason &&
-    !isServerAcpRpcError(promptError) &&
-    missingNormalRpcResponse
-  ) {
+  if (isConfirmedMissingTerminal) {
     const origReason =
       meaningfulStopCause ?? (promptError ? 'prompt_failed' : 'missing_terminal_frame');
     return {

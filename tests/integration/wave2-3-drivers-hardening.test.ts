@@ -468,6 +468,137 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
     ).wait();
     assert.equal(outTermWin.status, 'completed');
     assert.equal(outTermWin.reportText, 'terminal wins');
+
+    // 4. 盲审回归（P1-1）：item/started 与拒收态 item/completed(declined) 交织绝不得清零连续拒收计数或续期静默窗
+    const drvDeclinedLoop = createCodexGptDriver({
+      executable: '/mock/codex',
+      resolveExe: () => '/mock/codex',
+      maxConsecutiveInteractionDenials: 3,
+      spawnFn: () =>
+        createInProcessChild((msg, api) => {
+          const method = String(msg['method'] ?? '');
+          const id = msg['id'];
+          if (method === 'initialize') api.send({ jsonrpc: '2.0', id, result: {} });
+          else if (method === 'thread/start') api.send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-decl', ephemeral: true } } });
+          else if (method === 'thread/read') api.send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-decl', turns: [] } } });
+          else if (method === 'turn/start') {
+            api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn-decl-1' } } });
+            setImmediate(() => {
+              for (const idx of [1, 2, 3]) {
+                api.send({
+                  jsonrpc: '2.0',
+                  method: 'item/started',
+                  params: { threadId: 'thr-decl', turnId: 'turn-decl-1', item: { id: `cmd-${idx}`, type: 'commandExecution', status: 'inProgress' } },
+                });
+                api.send({
+                  jsonrpc: '2.0',
+                  id: 900 + idx,
+                  method: 'item/commandExecution/requestApproval',
+                  params: { threadId: 'thr-decl', turnId: 'turn-decl-1' },
+                });
+                api.send({
+                  jsonrpc: '2.0',
+                  method: 'item/completed',
+                  params: { threadId: 'thr-decl', turnId: 'turn-decl-1', item: { id: `cmd-${idx}`, type: 'commandExecution', status: 'declined' } },
+                });
+              }
+            });
+          }
+        }).proc,
+    });
+    const outDeclinedLoop = await (
+      await drvDeclinedLoop.start(
+        makeBaseContext('codex-gpt', dir, { runId: 'run-codex-declined-loop', ephemeral: true, ephemeralTriState: 'ephemeral' }),
+      )
+    ).wait();
+    assert.equal(outDeclinedLoop.status, 'unknown');
+    assert.equal(outDeclinedLoop.reason, 'interaction_unavailable');
+    assert.equal(outDeclinedLoop.result?.['originalReason'], 'interaction_unavailable');
+
+    // 5. 盲审回归（P2-2a）：同帧 chunk 内先于 turn/start 响应确认到达的交互审批请求必须按序缓冲并在确认 turnId 后补计触发熔断
+    const drvBufferedDenials = createCodexGptDriver({
+      executable: '/mock/codex',
+      resolveExe: () => '/mock/codex',
+      maxConsecutiveInteractionDenials: 3,
+      spawnFn: () =>
+        createInProcessChild((msg, api) => {
+          const method = String(msg['method'] ?? '');
+          const id = msg['id'];
+          if (method === 'initialize') api.send({ jsonrpc: '2.0', id, result: {} });
+          else if (method === 'thread/start') api.send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-buf', ephemeral: true } } });
+          else if (method === 'thread/read') api.send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-buf', turns: [] } } });
+          else if (method === 'turn/start') {
+            // 先于 turn/start 响应在同一同步批次发出 3 次审批请求，再回 turn/start 响应
+            for (const reqId of [951, 952, 953]) {
+              api.send({
+                jsonrpc: '2.0',
+                id: reqId,
+                method: 'item/commandExecution/requestApproval',
+                params: { threadId: 'thr-buf', turnId: 'turn-buf-1' },
+              });
+            }
+            api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn-buf-1' } } });
+          }
+        }).proc,
+    });
+    const outBuffered = await (
+      await drvBufferedDenials.start(
+        makeBaseContext('codex-gpt', dir, { runId: 'run-codex-buffered-denials', ephemeral: true, ephemeralTriState: 'ephemeral' }),
+      )
+    ).wait();
+    assert.equal(outBuffered.status, 'unknown');
+    assert.equal(outBuffered.reason, 'interaction_unavailable');
+
+    // 6. 盲审回归（P2-2b）：静默探活 thread/read 挂起期间触发交互拒收熔断，必须立刻唤醒并返回 interaction_unavailable 而非 turn_timeout
+    let probeReadCount = 0;
+    const drvProbeWake = createCodexGptDriver({
+      executable: '/mock/codex',
+      resolveExe: () => '/mock/codex',
+      rpcTimeoutMs: 5_000,
+      silenceWindowMs: 40,
+      maxSilenceExtensions: 1,
+      hardTimeoutMs: 5_000,
+      maxConsecutiveInteractionDenials: 2,
+      spawnFn: () =>
+        createInProcessChild((msg, api) => {
+          const method = String(msg['method'] ?? '');
+          const id = msg['id'];
+          if (method === 'initialize') api.send({ jsonrpc: '2.0', id, result: {} });
+          else if (method === 'project/list') api.send({ jsonrpc: '2.0', id, result: { data: [] } });
+          else if (method === 'thread/start') api.send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-prb', ephemeral: false } } });
+          else if (method === 'thread/name/set') api.send({ jsonrpc: '2.0', id, result: {} });
+          else if (method === 'thread/read') {
+            probeReadCount += 1;
+            if (probeReadCount === 1) {
+              api.send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr-prb', turns: [] } } });
+            } else {
+              // 静默探活故意不回包，模拟挂起期间连续到达交互请求触发熔断
+              setTimeout(() => {
+                api.send({ jsonrpc: '2.0', id: 981, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-prb', turnId: 'turn-prb-1' } });
+                api.send({ jsonrpc: '2.0', id: 982, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-prb', turnId: 'turn-prb-1' } });
+              }, 15);
+            }
+          } else if (method === 'turn/start') {
+            api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn-prb-1' } } });
+          }
+        }).proc,
+    });
+    const probeStartAt = Date.now();
+    const outProbeWake = await (
+      await drvProbeWake.start(
+        makeBaseContext('codex-gpt', dir, {
+          runId: 'run-codex-probe-wake',
+          ephemeral: false,
+          ephemeralTriState: 'persistent',
+          threadTitle: 'probe-wake',
+        }),
+      )
+    ).wait();
+    const probeElapsedMs = Date.now() - probeStartAt;
+    assert.equal(outProbeWake.status, 'unknown');
+    assert.equal(outProbeWake.reason, 'interaction_unavailable');
+    assert.equal(outProbeWake.result?.['originalReason'], 'interaction_unavailable');
+    assert.ok(probeElapsedMs < 2_500, `熔断应立刻唤醒挂起探活，不应空等 rpcTimeoutMs（实际 ${probeElapsedMs}ms）`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -280,6 +280,20 @@ export function checkSessionAndMemoryConflicts(
     }
 
     // 2. 活跃或未释放 Run（released_at IS NULL；临时 ephemeral 轮按隔离语义不抢占持久线程归属）
+    // 合并同一请求项在 session_key 与全部候选 threadId 命中的所有冲突行，统一做盲审隐藏与活跃/纯 unknown 分类
+    type SessionConflictRow = {
+      id: string;
+      case_id: string;
+      adapter: string;
+      session_key: string | null;
+      status: string;
+      input_json: string;
+      binding_json: string;
+    };
+    const mergedSessionConflicts = new Map<string, SessionConflictRow>();
+    let firstSessionKeyHit: string | null = null;
+    let firstThreadIdHit: string | null = null;
+
     if (normSessionKey) {
       const bareFromKey = extractCodexThreadIdFromKey(normSessionKey, item.adapter);
       const rawActiveRows = (
@@ -311,15 +325,7 @@ export function checkSessionAndMemoryConflicts(
                  ORDER BY id ASC`,
               )
               .all(...(excludeRunId ? [normSessionKey, excludeRunId] : [normSessionKey]))
-      ) as Array<{
-        id: string;
-        case_id: string;
-        adapter: string;
-        session_key: string | null;
-        status: string;
-        input_json: string;
-        binding_json: string;
-      }>;
+      ) as SessionConflictRow[];
       const activeRows = bareFromKey
         ? rawActiveRows.filter((r) => {
             if (r.session_key === normSessionKey || r.session_key === bareFromKey) return true;
@@ -331,28 +337,8 @@ export function checkSessionAndMemoryConflicts(
           })
         : rawActiveRows;
       if (activeRows.length > 0) {
-        if (activeRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
-          throwSessionBusy('会话资源当前被未公开的盲审运行占用，暂不可复用。', {});
-        }
-        const classified = classifyActiveConflictRows(activeRows);
-        throwSessionBusy(
-          classified.pureUnresolvedUnknown
-            ? `session_key 当前仅被未释放 unknown 占位：${normSessionKey}；请先核实停稳后显式 release 再复用。`
-            : `session_key 已被未释放运行占用：${normSessionKey}`,
-          {
-            sessionKey: normSessionKey,
-            next: classified.next,
-            ...(classified.conflictingRunIds.length > 0
-              ? { conflictingRunIds: classified.conflictingRunIds }
-              : {}),
-            ...(classified.conflictingCaseIds.length > 0
-              ? { conflictingCaseIds: classified.conflictingCaseIds }
-              : {}),
-            ...(classified.unresolvedRunIds.length > 0
-              ? { unresolvedRunIds: classified.unresolvedRunIds }
-              : {}),
-          },
-        );
+        firstSessionKeyHit = normSessionKey;
+        for (const r of activeRows) mergedSessionConflicts.set(r.id, r);
       }
     }
 
@@ -375,15 +361,7 @@ export function checkSessionAndMemoryConflicts(
           ...(excludeRunId
             ? [canonicalTidKey, tid, tid, tid, excludeRunId]
             : [canonicalTidKey, tid, tid, tid]),
-        ) as Array<{
-        id: string;
-        case_id: string;
-        adapter: string;
-        session_key: string | null;
-        status: string;
-        input_json: string;
-        binding_json: string;
-      }>;
+        ) as SessionConflictRow[];
       const activeTidRows = rawTidRows.filter((r) => {
         if (r.session_key === canonicalTidKey || r.session_key === tid) return true;
         return !isEphemeralRun({
@@ -393,30 +371,50 @@ export function checkSessionAndMemoryConflicts(
         });
       });
       if (activeTidRows.length > 0) {
-        if (activeTidRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
-          throwSessionBusy('Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。', {});
-        }
-        const classified = classifyActiveConflictRows(activeTidRows);
+        if (firstThreadIdHit === null) firstThreadIdHit = tid;
+        for (const r of activeTidRows) mergedSessionConflicts.set(r.id, r);
+      }
+    }
+
+    if (mergedSessionConflicts.size > 0) {
+      const allConflictRows = [...mergedSessionConflicts.values()];
+      if (allConflictRows.some((r) => isRunBlindHidden(r.case_id, r.id))) {
         throwSessionBusy(
-          classified.pureUnresolvedUnknown
-            ? `Codex 线程当前仅被未释放 unknown 占位：${tid}；请先核实停稳后显式 release 再复用。`
-            : `Codex 线程已被未释放运行占用：${tid}`,
-          {
-            sessionKey: canonicalTidKey,
-            threadId: tid,
-            next: classified.next,
-            ...(classified.conflictingRunIds.length > 0
-              ? { conflictingRunIds: classified.conflictingRunIds }
-              : {}),
-            ...(classified.conflictingCaseIds.length > 0
-              ? { conflictingCaseIds: classified.conflictingCaseIds }
-              : {}),
-            ...(classified.unresolvedRunIds.length > 0
-              ? { unresolvedRunIds: classified.unresolvedRunIds }
-              : {}),
-          },
+          firstSessionKeyHit
+            ? '会话资源当前被未公开的盲审运行占用，暂不可复用。'
+            : 'Codex 线程资源当前被未公开的盲审运行占用，暂不可复用。',
+          {},
         );
       }
+      const classified = classifyActiveConflictRows(allConflictRows);
+      const effectiveSessionKey =
+        firstSessionKeyHit ?? `${CODEX_THREAD_KEY_PREFIX}${firstThreadIdHit!}`;
+      const msg =
+        firstSessionKeyHit && firstThreadIdHit
+          ? classified.pureUnresolvedUnknown
+            ? `session_key（${firstSessionKeyHit}）与 Codex 线程（${firstThreadIdHit}）当前仅被未释放 unknown 占位；请先核实停稳后显式 release 再复用。`
+            : `session_key（${firstSessionKeyHit}）或 Codex 线程（${firstThreadIdHit}）已被未释放运行占用`
+          : firstSessionKeyHit
+            ? classified.pureUnresolvedUnknown
+              ? `session_key 当前仅被未释放 unknown 占位：${firstSessionKeyHit}；请先核实停稳后显式 release 再复用。`
+              : `session_key 已被未释放运行占用：${firstSessionKeyHit}`
+            : classified.pureUnresolvedUnknown
+              ? `Codex 线程当前仅被未释放 unknown 占位：${firstThreadIdHit!}；请先核实停稳后显式 release 再复用。`
+              : `Codex 线程已被未释放运行占用：${firstThreadIdHit!}`;
+      throwSessionBusy(msg, {
+        sessionKey: effectiveSessionKey,
+        ...(firstThreadIdHit ? { threadId: firstThreadIdHit } : {}),
+        next: classified.next,
+        ...(classified.conflictingRunIds.length > 0
+          ? { conflictingRunIds: classified.conflictingRunIds }
+          : {}),
+        ...(classified.conflictingCaseIds.length > 0
+          ? { conflictingCaseIds: classified.conflictingCaseIds }
+          : {}),
+        ...(classified.unresolvedRunIds.length > 0
+          ? { unresolvedRunIds: classified.unresolvedRunIds }
+          : {}),
+      });
     }
 
     if (memoryKey) {

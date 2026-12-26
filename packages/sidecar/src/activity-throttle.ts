@@ -116,9 +116,6 @@ export class RunActivityTracker {
     fingerprint: string,
   ): void {
     if (state.disposed) return;
-    const attemptNow = this.#now();
-    // 无论成功或失败均推进节流尝试时间，避免 SQLite 锁竞争期间每条 delta 重复冲入同步 BEGIN IMMEDIATE
-    state.lastAttemptAt = attemptNow;
     try {
       this.#store.recordRunActivity({
         runId,
@@ -126,13 +123,16 @@ export class RunActivityTracker {
         ...(snapshot.activityText !== undefined ? { activityText: snapshot.activityText } : {}),
         ...(snapshot.toolEvents !== undefined ? { toolEvents: snapshot.toolEvents } : {}),
       });
+      state.lastAttemptAt = this.#now();
       state.lastFlushedFingerprint = fingerprint;
     } catch {
-      // 吞掉 STALE_CONTROL（已终态/旧实例）与锁竞争等非致命落盘异常，保留待写快照待下一窗口重试
+      // 在同步 SQLite 锁等待（如 busy_timeout=2000ms）返回后重新记录尝试时间，避免下一条积压活动立刻再次同步冲库
+      const failedNow = this.#now();
+      state.lastAttemptAt = failedNow;
       if (!state.disposed && state.latest) {
         state.pending = state.latest;
         if (this.#intervalMs > 0) {
-          this.#scheduleTrailing(runId, state, attemptNow);
+          this.#scheduleTrailing(runId, state, failedNow);
         }
       }
     }

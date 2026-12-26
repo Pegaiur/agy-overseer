@@ -238,6 +238,10 @@ function validateClosedCallMcpPayload(payload: unknown): Record<string, unknown>
  * 2. 标准直连 MCP 形态：先将 3 种精确工具名归一再比对 name/toolName/title 与 serverName，任何冲突即拒；
  * 两类形态均显式拒绝 toolCall.kind ∈ {edit, delete, move, execute}。
  */
+function exactNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
 function extractVerifiedPeerArgs(toolCall: Record<string, unknown>): {
   readonly ok: true;
   readonly peerArgs: unknown;
@@ -247,10 +251,11 @@ function extractVerifiedPeerArgs(toolCall: Record<string, unknown>): {
     return { ok: false };
   }
 
-  const name = nonEmptyString(toolCall['name']);
-  const toolName = nonEmptyString(toolCall['toolName']);
-  const title = nonEmptyString(toolCall['title']);
-  const serverName = nonEmptyString(toolCall['serverName']);
+  // 名称与服务标识严格使用原始字符串精确匹配（禁止 trim 放宽前后空白）
+  const name = exactNonEmptyString(toolCall['name']);
+  const toolName = exactNonEmptyString(toolCall['toolName']);
+  const title = exactNonEmptyString(toolCall['title']);
+  const serverName = exactNonEmptyString(toolCall['serverName']);
 
   // 形态 ①：真实 AGY CLI call_mcp_tool 嵌套形态
   if (name === AGY_CALL_MCP_TOOL_NAME) {
@@ -285,20 +290,23 @@ function extractVerifiedPeerArgs(toolCall: Record<string, unknown>): {
     }
   }
 
-  const candidateArgPayloads = [
+  // 直连形态仅认既有参数源（rawInput / arguments / input）；额外出现的 args 仅作深度一致性核验，不单独放行
+  const primaryArgPayloads = [
     toolCall['rawInput'],
     toolCall['arguments'],
     toolCall['input'],
-    toolCall['args'],
   ].filter((v) => v !== undefined);
-  if (candidateArgPayloads.length === 0) {
+  if (primaryArgPayloads.length === 0) {
     return { ok: false };
   }
-  const firstPayload = candidateArgPayloads[0];
-  for (let i = 1; i < candidateArgPayloads.length; i += 1) {
-    if (!deepEqualJson(firstPayload, candidateArgPayloads[i])) {
+  const firstPayload = primaryArgPayloads[0];
+  for (let i = 1; i < primaryArgPayloads.length; i += 1) {
+    if (!deepEqualJson(firstPayload, primaryArgPayloads[i])) {
       return { ok: false };
     }
+  }
+  if (toolCall['args'] !== undefined && !deepEqualJson(firstPayload, toolCall['args'])) {
+    return { ok: false };
   }
   return { ok: true, peerArgs: firstPayload };
 }

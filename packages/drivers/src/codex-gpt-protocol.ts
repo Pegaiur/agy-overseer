@@ -598,6 +598,101 @@ export function isCodexInteractiveMethod(method: string): boolean {
   );
 }
 
+const DECLINED_OR_FAILED_ITEM_STATUSES = new Set([
+  'declined',
+  'denied',
+  'rejected',
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'aborted',
+  'blocked',
+  'interrupted',
+]);
+
+const COMPLETED_ITEM_STATUSES = new Set(['completed', 'succeeded', 'ok', 'done']);
+
+export interface CodexNotificationActivityClassification {
+  readonly countsAsActivity: boolean;
+  readonly resetsInteractionDenials: boolean;
+  readonly activityLabel: string | null;
+}
+
+/**
+ * 分类 Codex 轮内通知的真实业务进展属性：
+ * - 拒收/失败/取消/审批中工具生命周期通知以及非 agentMessage 的 item/started 均不视为真实进展（既不清零连续拒收计数，也不无限续期静默窗）；
+ * - 仅真实 agentMessage/流式 delta/非拒收完成项/turn/progress 清零 consecutiveInteractionDenials 并刷新活跃度。
+ */
+export function classifyCodexNotificationActivity(
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+  parsedAgentItem: CodexAgentItemRecord | null,
+): CodexNotificationActivityClassification {
+  const itemRec = asRecord(params['item']) ?? params;
+  const rawStatus = (nonEmptyString(itemRec['status']) ?? nonEmptyString(params['status']) ?? '').toLowerCase();
+  const rawType = (nonEmptyString(itemRec['type']) ?? nonEmptyString(params['type']) ?? '').toLowerCase();
+  const lowerMethod = method.toLowerCase();
+
+  const isDeclinedOrFailed =
+    DECLINED_OR_FAILED_ITEM_STATUSES.has(rawStatus) ||
+    itemRec['error'] !== undefined ||
+    itemRec['declined'] === true ||
+    itemRec['rejected'] === true ||
+    itemRec['denied'] === true ||
+    lowerMethod.includes('declin') ||
+    lowerMethod.includes('reject') ||
+    lowerMethod.includes('fail') ||
+    lowerMethod.includes('cancel') ||
+    lowerMethod.includes('abort');
+
+  const isInteractive =
+    isCodexInteractiveMethod(method) ||
+    isCodexInteractiveMethod(rawType) ||
+    rawStatus.includes('approval') ||
+    rawStatus.includes('permission') ||
+    rawStatus.includes('pending') ||
+    rawStatus.includes('waiting');
+
+  if (isDeclinedOrFailed || isInteractive) {
+    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
+  }
+
+  if (method === 'agent/message') {
+    return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: 'codex_item' };
+  }
+  if (method === 'item/completed') {
+    if (parsedAgentItem !== null || rawStatus.length === 0 || COMPLETED_ITEM_STATUSES.has(rawStatus)) {
+      return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: 'codex_item' };
+    }
+    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
+  }
+  if (method === 'item/updated') {
+    if (parsedAgentItem !== null || COMPLETED_ITEM_STATUSES.has(rawStatus)) {
+      return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: 'codex_item' };
+    }
+    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
+  }
+  if (method === 'item/started') {
+    if (isAgentMessageItem(itemRec)) {
+      return { countsAsActivity: true, resetsInteractionDenials: false, activityLabel: 'item/started' };
+    }
+    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
+  }
+  if (method === 'turn/started') {
+    return { countsAsActivity: true, resetsInteractionDenials: false, activityLabel: 'turn/started' };
+  }
+  if (
+    method === 'turn/progress' ||
+    method.startsWith('agent/') ||
+    method.endsWith('/delta') ||
+    method.endsWith('Delta')
+  ) {
+    return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: method };
+  }
+  return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
+}
+
 /** 提取 Codex 服务端请求/通知参数中的 threadId 与 turnId。 */
 export function extractCodexRequestScopeIds(rawParams: unknown): {
   readonly threadId: string | null;
@@ -608,62 +703,6 @@ export function extractCodexRequestScopeIds(rawParams: unknown): {
     threadId: nonEmptyString(params['threadId']) ?? nonEmptyString(asRecord(params['thread'])?.['id']),
     turnId: nonEmptyString(params['turnId']) ?? nonEmptyString(asRecord(params['turn'])?.['id']),
   };
-}
-
-/** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
-export function validateCodexThreadReadState(params: {
-  readonly rawRead: unknown;
-  readonly expectedThreadId: string;
-  readonly externalActivityBeforeSend: boolean;
-  readonly expectedLastTurnId?: string | null;
-  readonly expectEmptyThreadHistory?: boolean;
-  readonly bindingPatch: Record<string, unknown>;
-  readonly stageLabel: string;
-}): { readonly ok: true } | { readonly ok: false; readonly outcome: DriverRunOutcomePort; readonly stopCause: string } {
-  const readTid = extractThreadIdFromPayload(params.rawRead);
-  if (!readTid || readTid !== params.expectedThreadId) {
-    return {
-      ok: false,
-      stopCause: 'thread_mismatch',
-      outcome: {
-        status: 'unknown',
-        reason: 'thread_mismatch',
-        message: `${params.stageLabel} thread/read 线程不匹配（expected=${params.expectedThreadId}, actual=${readTid ?? 'none'}）。`,
-        bindingPatch: params.bindingPatch,
-      },
-    };
-  }
-  if (params.externalActivityBeforeSend || isCodexThreadBusy(params.rawRead)) {
-    return {
-      ok: false,
-      stopCause: 'busy',
-      outcome: {
-        status: 'blocked',
-        reason: 'busy',
-        message: `${params.stageLabel}检测到目标 Codex 线程繁忙或存在外部活动，拒绝干扰外部写者。`,
-        preStartBlocked: true,
-        bindingPatch: params.bindingPatch,
-      },
-    };
-  }
-  const cont = checkThreadContinuity(params.rawRead, {
-    expectedLastTurnId: params.expectedLastTurnId,
-    expectEmptyThreadHistory: params.expectEmptyThreadHistory,
-  });
-  if (!cont.ok) {
-    return {
-      ok: false,
-      stopCause: 'external_thread_activity',
-      outcome: {
-        status: 'blocked',
-        reason: 'external_thread_activity',
-        message: cont.detail,
-        preStartBlocked: true,
-        bindingPatch: params.bindingPatch,
-      },
-    };
-  }
-  return { ok: true };
 }
 
 /** 构造 Codex 连续交互拒收熔断且已投递无终帧时的 unknown 留锁终态（绝不退款、绝不伪造取消）。 */

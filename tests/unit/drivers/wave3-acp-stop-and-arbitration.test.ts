@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
+import type { StopEvidence } from '@ovsr/protocol';
 import {
   AcpRpcError,
   AcpTransport,
@@ -463,4 +464,66 @@ test('arbitrateAcpOutcome P0-2（空对象 {} vs 崩退 missing_terminal_frame�
   assert.equal(deadlineDegraded.status, 'unknown');
   assert.equal(deadlineDegraded.reason, 'deadline_exceeded');
   assert.equal(deadlineDegraded.result?.['originalReason'], 'deadline_exceeded');
+
+  // 5. 盲审回归（P0-1）：promptWriteState==='confirmed' 且无终帧时，stdin_error 或非受控停机 blockedReason 绝不可早退解锁
+  const crashEv: StopEvidence = {
+    protocolStop: false,
+    forced: false,
+    killExit: null,
+    exitSeen: true,
+    closeSeen: true,
+    residualRisk: null,
+  };
+  const confirmedStdinCrash = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'stdin_error',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: new Error('EPIPE'),
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: crashEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(confirmedStdinCrash.status, 'unknown');
+  assert.equal(confirmedStdinCrash.reason, 'missing_terminal_frame');
+  assert.equal(confirmedStdinCrash.result?.['originalStatus'], 'failed');
+  assert.equal(confirmedStdinCrash.result?.['originalReason'], 'stdin_error');
+
+  const confirmedBlockedCrash = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'interaction_unavailable',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'interaction_unavailable',
+    stopEvidence: crashEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(confirmedBlockedCrash.status, 'unknown');
+  assert.equal(confirmedBlockedCrash.reason, 'missing_terminal_frame');
+  assert.equal(confirmedBlockedCrash.result?.['originalStatus'], 'blocked');
+  assert.equal(confirmedBlockedCrash.result?.['originalReason'], 'interaction_unavailable');
+
+  // 受控 protocolStop===true 停机下的 blockedReason 保持 blocked，保留既有受控阻断语义
+  const controlledBlocked = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'interaction_unavailable',
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptRpcResponded: false,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: 'interaction_unavailable',
+    stopEvidence: cleanEv,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(controlledBlocked.status, 'blocked');
+  assert.equal(controlledBlocked.reason, 'interaction_unavailable');
 });

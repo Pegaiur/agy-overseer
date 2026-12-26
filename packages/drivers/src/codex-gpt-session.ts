@@ -20,8 +20,12 @@ import {
   buildCodexCompletedOutcome,
   initializeCodexTransport,
   listAllDesktopProjects,
+  parseCodexTurnCompletedNotification,
   performCodexReadOnlyThreadRead,
+  raceCodexProbeWithWake,
   spawnCodexConnection,
+  validateCodexThreadReadState,
+  waitForCodexWakeOrTimeout,
   type CodexBuildSpawnSpecFn,
   type CodexConnectionHandle,
   type CodexSpawnFn,
@@ -36,6 +40,7 @@ import {
   asRecord,
   buildCodexCurrentBinding,
   buildCodexInteractionLimitOutcome,
+  classifyCodexNotificationActivity,
   collectCodexFinalReport,
   extractCodexRequestScopeIds,
   extractExplicitEphemeralFlag,
@@ -48,7 +53,6 @@ import {
   mergeCodexObservedFromPayload,
   nonEmptyString,
   parseAgentItemRecord,
-  validateCodexThreadReadState,
   type CodexAgentItemRecord,
   type CodexObservedState,
 } from './codex-gpt-protocol.ts';
@@ -112,7 +116,10 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
   let turnTerminalError: string | null = null;
   let turnFallbackOutputText: string | null = null;
   const agentItems: CodexAgentItemRecord[] = [];
-  const bufferedNotifications: JsonRpcNotificationMessage[] = [];
+  const bufferedPreTurnEvents: Array<
+    | { readonly kind: 'notification'; readonly msg: JsonRpcNotificationMessage }
+    | { readonly kind: 'interaction_denial'; readonly scope: { readonly threadId: string | null; readonly turnId: string | null } }
+  > = [];
   let bufferingBeforeTurnId = false;
 
   let activityVersion = 0;
@@ -192,7 +199,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       return;
     }
     if (bufferingBeforeTurnId) {
-      bufferedNotifications.push(msg);
+      bufferedPreTurnEvents.push({ kind: 'notification', msg });
       return;
     }
 
@@ -217,43 +224,37 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     }
     if (msgTurnId && turnId && msgTurnId !== turnId) return;
 
-    if (msg.method === 'item/completed' || msg.method === 'item/updated' || msg.method === 'agent/message') {
-      const parsed = parseAgentItemRecord(params['item'] ?? params, `item-${agentItems.length}`);
-      if (parsed) agentItems.push(parsed);
-      consecutiveInteractionDenials = 0;
-      bumpActivity(true);
-      context.hooks?.onActivity?.('codex_item', undefined, msg.method);
-      return;
-    }
     if (msg.method === 'turn/completed') {
-      const turnRec = asRecord(params['turn']) ?? params;
-      if (Array.isArray(turnRec['items'])) {
-        turnRec['items'].forEach((rawItem, idx) => {
-          const parsed = parseAgentItemRecord(rawItem, `turn-complete-item-${idx}`);
-          if (parsed) agentItems.push(parsed);
-        });
-      }
-      const outTxt = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
-      if (outTxt) turnFallbackOutputText = outTxt;
-      turnTerminalStatus = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'completed';
-      const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);
-      if (errRec && typeof errRec['message'] === 'string') turnTerminalError = errRec['message'];
+      const done = parseCodexTurnCompletedNotification(params);
+      agentItems.push(...done.items);
+      if (done.outputText) turnFallbackOutputText = done.outputText;
+      turnTerminalStatus = done.status;
+      if (done.errorMessage !== null) turnTerminalError = done.errorMessage;
       bumpActivity(true);
       return;
     }
-    if (
-      msg.method === 'turn/started' ||
-      msg.method === 'turn/progress' ||
-      msg.method.startsWith('item/') ||
-      msg.method.startsWith('agent/') ||
-      msg.method.endsWith('/delta') ||
-      msg.method.endsWith('Delta')
-    ) {
-      if (msg.method !== 'turn/started' && !isCodexInteractiveMethod(msg.method)) {
-        consecutiveInteractionDenials = 0;
-      }
+
+    const parsedAgentItem =
+      msg.method === 'item/completed' || msg.method === 'item/updated' || msg.method === 'agent/message'
+        ? parseAgentItemRecord(params['item'] ?? params, `item-${agentItems.length}`)
+        : null;
+    if (parsedAgentItem) agentItems.push(parsedAgentItem);
+    const classified = classifyCodexNotificationActivity(msg.method, params, parsedAgentItem);
+    if (classified.resetsInteractionDenials) consecutiveInteractionDenials = 0;
+    if (classified.countsAsActivity) {
       bumpActivity(true);
-      context.hooks?.onActivity?.(msg.method, undefined, msg.method);
+      if (classified.activityLabel) context.hooks?.onActivity?.(classified.activityLabel, undefined, msg.method);
+    }
+  };
+
+  const recordInteractionDenial = (scope: { readonly threadId: string | null; readonly turnId: string | null }): void => {
+    if (sentTurnStart && threadId !== null && turnId !== null && scope.threadId === threadId && scope.turnId === turnId) {
+      consecutiveInteractionDenials += 1;
+      if (consecutiveInteractionDenials >= maxInteractionDenials && !interactionLoopBroken) {
+        interactionLoopBroken = true;
+        warnings.push('interaction_denial_limit_exceeded');
+        bumpActivity(false);
+      }
     }
   };
 
@@ -266,12 +267,11 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     }
     if (isCodexInteractiveMethod(req.method)) {
       warnings.push(`interaction_unavailable:${req.method}`);
-      if (sentTurnStart && threadId !== null && turnId !== null && scope.threadId === threadId && scope.turnId === turnId) {
-        consecutiveInteractionDenials += 1;
-        if (consecutiveInteractionDenials >= maxInteractionDenials && !interactionLoopBroken) {
-          interactionLoopBroken = true;
-          warnings.push('interaction_denial_limit_exceeded');
-          bumpActivity(false);
+      if (sentTurnStart && threadId !== null) {
+        if (bufferingBeforeTurnId) {
+          if (scope.threadId === threadId) bufferedPreTurnEvents.push({ kind: 'interaction_denial', scope });
+        } else {
+          recordInteractionDenial(scope);
         }
       }
       await mainConn.transport
@@ -282,21 +282,8 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     await mainConn.transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
   };
 
-  const waitUntilWakeOrTimeout = (ms: number): Promise<void> => {
-    if (ms <= 0 || turnTerminalStatus !== null || disconnected || interactionLoopBroken) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let done = false;
-      const doneFn = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        wakeWaiters.delete(doneFn);
-        resolve();
-      };
-      const timer = setTimeout(doneFn, Math.max(1, Math.floor(ms)));
-      wakeWaiters.add(doneFn);
-    });
-  };
+  const waitUntilWakeOrTimeout = (ms: number): Promise<void> =>
+    waitForCodexWakeOrTimeout(ms, wakeWaiters, () => turnTerminalStatus !== null || disconnected || interactionLoopBroken);
 
   const performReadOnlyThreadRead = async (
     targetThreadId: string,
@@ -578,7 +565,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
           { timeoutMs: rpcTimeoutMs },
         );
       } catch (err) {
-        const sawTurnStarted = bufferedNotifications.some((n) => n.method === 'turn/started');
+        const sawTurnStarted = bufferedPreTurnEvents.some(
+          (ev) => ev.kind === 'notification' && ev.msg.method === 'turn/started',
+        );
         if (isCodexActiveWriterError(err) && !sawTurnStarted) {
           return await finish(
             { status: 'blocked', reason: 'busy', message: `turn/start 遇活跃写者拒绝：${err instanceof Error ? err.message : String(err)}`, preStartBlocked: true, bindingPatch: currentBinding(false) },
@@ -601,8 +590,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
 
       turnId = confirmedTurnId;
       bufferingBeforeTurnId = false;
-      for (const buffered of bufferedNotifications.splice(0, bufferedNotifications.length)) {
-        processNotification(buffered);
+      for (const buffered of bufferedPreTurnEvents.splice(0, bufferedPreTurnEvents.length)) {
+        if (buffered.kind === 'notification') processNotification(buffered.msg);
+        else recordInteractionDenial(buffered.scope);
       }
 
       // ⑤ onStarted(currentBinding(true))
@@ -662,18 +652,20 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
           }
           const probeTimeoutMs = Math.min(rpcTimeoutMs, Math.max(1, hardDeadlineAt - now()));
           let stillActive = false;
-          try {
-            const probeRes = await mainConn.transport.request('thread/read', { threadId, includeTurns: true }, { timeoutMs: probeTimeoutMs });
-            if (adoptReadbackFinal(probeRes, turnId)) break;
-            const probeTid = extractThreadIdFromPayload(probeRes);
+          const raceResult = await raceCodexProbeWithWake(
+            mainConn.transport.request('thread/read', { threadId, includeTurns: true }, { timeoutMs: probeTimeoutMs }),
+            wakeWaiters,
+            () => turnTerminalStatus !== null || disconnected || interactionLoopBroken || activityVersion !== seenVersion,
+          );
+          if (raceResult.kind === 'probe' && raceResult.ok) {
+            if (adoptReadbackFinal(raceResult.res, turnId)) break;
+            const probeTid = extractThreadIdFromPayload(raceResult.res);
             stillActive =
               (!probeTid || probeTid === threadId) &&
-              extractTurnOutcomeFromThread(probeRes, turnId).isActive;
-          } catch {
-            stillActive = false;
+              extractTurnOutcomeFromThread(raceResult.res, turnId).isActive;
           }
-          // 探活期间若已收到真实终帧、发生断线或收到同轮新活动，优先按真实状态推进，绝不误报 turn_timeout
-          if (turnTerminalStatus !== null) break;
+          // 探活期间若已收到真实终帧、触发交互拒收熔断、发生断线或收到同轮新活动，优先按真实状态推进，绝不误报 turn_timeout
+          if (turnTerminalStatus !== null || interactionLoopBroken) break;
           if (disconnected) continue;
           if (activityVersion !== seenVersion) {
             seenVersion = activityVersion;

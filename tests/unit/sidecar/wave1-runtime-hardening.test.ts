@@ -574,3 +574,106 @@ test('盲审回归（P2-2 / P2-3）：resume.reason 幂等重放保留，Sidecar
     store.close();
   }
 });
+
+test('盲审回归（P1-2 / P1-3）：含空格引文密钥/路径脱敏、多成员早退脱敏与慢锁退避节流', async () => {
+  const { sanitizeEngineLogText } = await import('../../../packages/sidecar/src/agy-session-cleanup.ts');
+  const { openStore } = await import('../../../packages/store/src/index.ts');
+  const { CaseEngine } = await import('../../../packages/sidecar/src/case-engine.ts');
+
+  // P1-2a：带空格的引文凭据与引文/含空格路径均不得泄出尾段
+  const rawLeak =
+    'err "password":"secret_head secret_tail" Authorization: Bearer "tok_part1 tok_part2" path="C:\\Program Files\\Secret Dir\\cred.json" posix="/Users/alice/My Private Docs/key.pem"';
+  const cleaned = sanitizeEngineLogText(rawLeak, 512);
+  for (const forbidden of ['secret_head', 'secret_tail', 'tok_part1', 'tok_part2', 'Secret Dir', 'cred.json', 'My Private Docs', 'key.pem']) {
+    assert.equal(cleaned.includes(forbidden), false, `脱敏文本不得残留敏感片段：${forbidden}（实际：${cleaned}）`);
+  }
+
+  // P1-3：recordRunActivity 同步耗时跨过节流窗口（模拟 SQLite busy_timeout=2000ms）时，必须按结束时刻记录退避，严禁下一次 record 立刻再次同步阻塞
+  let now = 10_000;
+  let slowAttempts = 0;
+  const slowTracker = new RunActivityTracker({
+    instanceId: 'sc-slow-lock',
+    intervalMs: 1_500,
+    now: () => now,
+    store: {
+      recordRunActivity: () => {
+        slowAttempts += 1;
+        now += 2_000;
+        throw new Error('database is locked');
+      },
+    },
+  });
+  for (let i = 0; i < 5; i += 1) {
+    slowTracker.record('r-slow-lock', { text: `step-${i}` });
+  }
+  assert.equal(slowAttempts, 1, '慢锁返回后应按结束时刻退避，同窗口后续 4 次事件不得继续同步冲入');
+  now += 1_500;
+  slowTracker.record('r-slow-lock', { text: 'after-cooldown' });
+  assert.equal(slowAttempts, 2);
+  slowTracker.disposeAll();
+
+  // P1-2b：多成员早退（start 抛含密钥与路径错误）落盘的 summary / preview / diagnosticMessage 均已脱敏
+  const store = await openStore(':memory:');
+  const engine = new CaseEngine({
+    store,
+    instanceId: 'sc-early-redact',
+    runsDir: '/tmp/runs-early-redact',
+    worktreesDir: '/tmp/wt-early-redact',
+    signals: { writeDone: async () => {}, prune: () => {} } as never,
+    drivers: {
+      hasAdapter: () => true,
+      getAdapter: () => ({
+        adapter: 'agy-acp',
+        capabilities: { stop: 'process' },
+        start: async () => {
+          throw new Error('spawn failed "api_key":"top secret val" at "C:\\Program Files\\Vault Dir\\secret.env"');
+        },
+      }),
+      disposeAll: async () => {},
+    } as never,
+  });
+  try {
+    const started = engine.startMultiMemberCase({
+      requestId: 'req-early-multi-redact',
+      caseId: 'case-early-multi-redact',
+      instanceId: 'sc-early-redact',
+      frozenCwd: '/tmp/proj-early',
+      projectId: 'proj-early',
+      projectRoot: '/tmp/proj-early',
+      workspace: {
+        cwd: '/tmp/proj-early',
+        checkoutRoot: '/tmp/proj-early',
+        checkoutKey: 'dir:/tmp/proj-early',
+        repoKey: 'dir:/tmp/proj-early',
+        cwdRel: '.',
+        gitState: 'non_git',
+      },
+      workspaceKind: 'direct',
+      planInput: {
+        template: 'consult',
+        title: 'early redact test',
+        brief: 'check early exit redaction',
+        maxRuns: 2,
+        independentReview: false,
+        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' }],
+      },
+      runIdsByMember: { m1: 'run-early-m1' },
+    });
+    // 等待异步早退结算完成
+    for (let i = 0; i < 40; i += 1) {
+      const snap = store.queryRunStatus('run-early-m1');
+      if (snap && snap.status !== 'starting' && snap.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const detail = store.queryRunDetail('run-early-m1', 'internal_gather')!;
+    assert.equal(detail.status, 'unknown');
+    const serialized = JSON.stringify(detail.result);
+    for (const forbidden of ['top secret val', 'Vault Dir', 'secret.env']) {
+      assert.equal(serialized.includes(forbidden), false, `多成员早退落盘结果不得泄露：${forbidden}`);
+    }
+    assert.ok(started.caseId === 'case-early-multi-redact');
+  } finally {
+    await engine.disposeAll();
+    store.close();
+  }
+});

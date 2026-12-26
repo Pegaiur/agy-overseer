@@ -39,9 +39,11 @@ type RunStatusWithOriginal = RunStatusSnapshotPort & {
   readonly originalReason?: string | null;
 };
 
+const SYMBOLIC_REASON_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
 /**
  * 仅为可见且未释放 unknown Run 生成精简短原因码链（如 descendants_unverified（原：blocked/interaction_unavailable））。
- * 严禁透传长 diagnosticMessage 正文；盲审隐藏态恒返回 undefined。
+ * 严禁透传长 diagnosticMessage 或自由文本停止备注（仅允许有限长度符号原因码）；盲审隐藏态恒返回 undefined。
  */
 export function formatUnresolvedUnknownSummary(
   run: RunStatusSnapshotPort,
@@ -52,13 +54,11 @@ export function formatUnresolvedUnknownSummary(
   }
   const extra = run as RunStatusWithOriginal;
   const origStatus =
-    typeof extra.originalStatus === 'string' && extra.originalStatus.trim().length > 0
+    typeof extra.originalStatus === 'string' && SYMBOLIC_REASON_CODE_RE.test(extra.originalStatus.trim())
       ? extra.originalStatus.trim()
       : undefined;
-  const origReason =
-    typeof extra.originalReason === 'string' && extra.originalReason.trim().length > 0
-      ? extra.originalReason.trim()
-      : undefined;
+  const rawReason = typeof extra.originalReason === 'string' ? extra.originalReason.trim() : '';
+  const origReason = SYMBOLIC_REASON_CODE_RE.test(rawReason) ? rawReason : undefined;
   if (!origStatus && !origReason) {
     return undefined;
   }

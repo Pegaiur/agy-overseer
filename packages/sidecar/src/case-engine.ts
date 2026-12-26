@@ -553,15 +553,16 @@ export class CaseEngine {
     reason: string,
     message: string,
   ): Promise<void> {
+    const safeMessage = sanitizeEngineLogText(message, 512) || reason;
     const lastActivity = this.#activityTracker.takeAndDispose(req.runId);
     await this.#detachHandleAndDrainActiveStop(req.runId);
     if (req.isMultiMember && this.#peerInline) {
       const outcome: DriverRunOutcomePort =
         kind === 'cancelled_before_send'
-          ? { status: 'cancelled', reason: 'cancelled_before_send', summary: message, message }
+          ? { status: 'cancelled', reason: 'cancelled_before_send', summary: safeMessage, message: safeMessage }
           : kind === 'pre_start_blocked'
-            ? { status: 'blocked', reason, summary: message, message, preStartBlocked: true }
-            : { status: 'unknown', reason, summary: message, message };
+            ? { status: 'blocked', reason, summary: safeMessage, message: safeMessage, preStartBlocked: true }
+            : { status: 'unknown', reason, summary: safeMessage, message: safeMessage };
       await this.#runMultiSettlement(req, outcome, {
         artifactPath: null,
         artifactWriteFailed: false,

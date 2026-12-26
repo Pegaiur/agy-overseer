@@ -536,3 +536,52 @@ test('hermes-acp 只读封口（含 consult 与显式 mode 拦截）及 source-c
   const assembledWrite = assembleAgyPromptText({ brief: 'edit code', access: 'write' });
   assert.equal(assembledWrite.includes(READONLY_TASK_BOUNDARY_HEADER), false);
 });
+
+test('盲审回归（P2-1）：直调白名单拒绝 args 孤立顶替主参数及空白填充工具名/服务名', () => {
+  const peer = { serverName: 'ovsr-peer', toolName: 'ask_peer', allowedTargets: ['m2'] };
+  const peerServers = [{ name: 'ovsr-peer', type: 'http' as const, url: 'http://127.0.0.1:41234/peer' }];
+  const opts = [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }];
+
+  // 仅带 title + args（缺少 rawInput/arguments/input）必须拒绝放行
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        sessionId: 'sess-p21',
+        toolCall: { title: 'ovsr-peer/ask_peer', args: { to: 'm2', question: 'hi' } },
+        options: opts,
+      },
+      peer,
+      peerServers,
+      { expectedSessionId: 'sess-p21' },
+    ),
+    null,
+  );
+
+  // 带空白填充的工具名或服务名必须严格拒绝
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        sessionId: 'sess-p21',
+        toolCall: { toolName: ' ovsr-peer/ask_peer ', rawInput: { to: 'm2', question: 'hi' } },
+        options: opts,
+      },
+      peer,
+      peerServers,
+      { expectedSessionId: 'sess-p21' },
+    ),
+    null,
+  );
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        sessionId: 'sess-p21',
+        toolCall: { server: ' ovsr-peer ', name: 'ask_peer', rawInput: { to: 'm2', question: 'hi' } },
+        options: opts,
+      },
+      peer,
+      peerServers,
+      { expectedSessionId: 'sess-p21' },
+    ),
+    null,
+  );
+});

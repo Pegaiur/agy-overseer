@@ -693,6 +693,90 @@ test('Wave 3B.3：overseer_wait 与 overseer_submit_wait 对可见未释放 unkn
       { backend, pollFallbackMs: 20 },
     );
     assert.equal(waitAfterRel.items[0]?.summary, undefined, '已释放 unknown 不再呈现未释放原因链');
+
+    // 盲审回归（P2-4）：recoverTx 保留的自由文本停止备注不得原样拼入 wait 短 summary，仅保留 origStatus
+    const freeTextUnk = store.startCase({
+      requestId: 'req-w3b-w-freetext',
+      instanceId: 'inst-w3b',
+      projectId: 'proj-w3b-wait',
+      projectRoot: 'C:/Repo-W3B-Wait',
+      frozenCwd: 'C:/Repo-W3B-Wait',
+      title: 'free text origReason',
+      brief: 'brief',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      access: 'read',
+      workspace: makeWs('C:/Repo-W3B-Wait'),
+      canonicalIntent: '{"brief":"freetext"}',
+    });
+    db.prepare(`UPDATE runs SET status = 'unknown', reason = 'handle_lost', released_at = NULL, result_json = ? WHERE id = ?`).run(
+      JSON.stringify({ originalStatus: 'stopping', originalReason: '操作员手动停止：因构建超时请稍后人工排查详情' }),
+      freeTextUnk.runId,
+    );
+    const waitFree = await runWaitOrchestrator(
+      { mode: 'all', timeoutSec: 2, targets: [{ kind: 'run', runId: freeTextUnk.runId }] },
+      { backend, pollFallbackMs: 20 },
+    );
+    assert.equal(waitFree.items[0]?.summary, 'handle_lost（原：stopping）');
+    assert.equal(JSON.stringify(waitFree.items[0]).includes('操作员手动停止'), false);
+
+    // 盲审回归（P2-3）：同一请求项的 sessionKey 命中未释放 unknown、pendingThreadId 命中活跃 running 时，合并判定必须返回 next='wait'
+    const unkKeyCase = store.startCase({
+      requestId: 'req-w3b-p23-unk',
+      instanceId: 'inst-w3b',
+      projectId: 'proj-w3b-p23',
+      projectRoot: 'C:/Repo-W3B-P23',
+      frozenCwd: 'C:/Repo-W3B-P23',
+      title: 'p23 unk',
+      brief: 'brief',
+      adapter: 'codex-gpt',
+      purpose: 'consult',
+      access: 'read',
+      sessionKey: 'custom:p23-slot',
+      workspace: makeWs('C:/Repo-W3B-P23'),
+      canonicalIntent: '{"brief":"p23-unk"}',
+    });
+    db.prepare(`UPDATE runs SET status = 'unknown', reason = 'handle_lost', released_at = NULL WHERE id = ?`).run(unkKeyCase.runId);
+
+    const activeTidCase = store.startCase({
+      requestId: 'req-w3b-p23-run',
+      instanceId: 'inst-w3b',
+      projectId: 'proj-w3b-p23-b',
+      projectRoot: 'C:/Repo-W3B-P23-B',
+      frozenCwd: 'C:/Repo-W3B-P23-B',
+      title: 'p23 run',
+      brief: 'brief',
+      adapter: 'codex-gpt',
+      purpose: 'consult',
+      access: 'read',
+      sessionKey: 'codex-thread:thr-p23-live',
+      workspace: makeWs('C:/Repo-W3B-P23-B'),
+      canonicalIntent: '{"brief":"p23-run"}',
+    });
+    store.markStarted({
+      runId: activeTidCase.runId,
+      instanceId: 'inst-w3b',
+      binding: { threadId: 'thr-p23-live' },
+    });
+
+    assert.throws(
+      () =>
+        checkSessionAndMemoryConflicts(db, [
+          { adapter: 'codex-gpt', sessionKey: 'custom:p23-slot', pendingThreadId: 'thr-p23-live' },
+        ]),
+      (err: unknown) => {
+        if (!(err instanceof ContractError) || err.code !== ERROR_CODES.BUSY) return false;
+        const d = err.details as Record<string, unknown>;
+        return (
+          d['next'] === 'wait' &&
+          Array.isArray(d['conflictingRunIds']) &&
+          (d['conflictingRunIds'] as string[]).includes(activeTidCase.runId) &&
+          Array.isArray(d['unresolvedRunIds']) &&
+          (d['unresolvedRunIds'] as string[]).includes(unkKeyCase.runId)
+        );
+      },
+      '合并 sessionKey(unknown) 与 pendingThreadId(running) 冲突时必须输出 next=wait 并同时列出两类冲突 ID',
+    );
   } finally {
     db.close();
     store.close();
