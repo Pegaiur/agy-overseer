@@ -39,7 +39,7 @@
 - [x] **Wave 4C**：抽取无开关 `insertRunRow`/`ensureWorkspaceRow` 与 `resolveEffectiveRunSettlement`/`applySettledRunRowInTx`，顺手解开 `writes-settle.ts` ↔ `writes-case-reserve.ts` 双向值导入环
 - [x] **Wave 5A**：仅将 `CaseEngine` 中 `launchRun().finally()` 同生命周期清理的 per-run 集合归组为 `RunRuntimeState`；按真实变化原因梳理 `engine-helpers.ts` 与 `case-advance*.ts`
 - [x] **Wave 5B**：统一 `entryPaths` 规范化，按合法差异契约表抽取三驱动公共 `source-context` 前置装配（保留各自检出坐标、探测与 `onStarted` 记账边界）
-- [ ] **Wave C**：抽离纯同步只读 Git linked worktree 指针核验至 `@ovsr/platform`，消去 `worktrees.ts` 与 `board-projection.ts` 重复解析（Store 保持零 Git 调用）
+- [x] **Wave C**：抽离纯同步只读 Git linked worktree 指针核验至 `@ovsr/platform`，消去 `worktrees.ts` 与 `board-projection.ts` 重复解析（Store 保持零 Git 调用）
 - [ ] **Wave 6**：`@ovsr/ui` 抽取纯 TS `resetBoardSessionState`、统一 `captureRequestContext` 竞态守卫、盲审逻辑归口 `blind-visibility.ts`、`TopBar` 经 `@ovsr/protocol/ui` 消费驱动列表并按正交职责拆分超线文件
 - [ ] **收口**：全量门禁通过、同步回写 4 份活体 Spec（`docs/specs/*.md`）与 `## 变更决策与待偿债务`，经用户确认合入 `next` 并通过独立收尾提交 `git rm` 关闭本 Plan 与 Notes
 

@@ -16,7 +16,7 @@ import {
   type WorktreeRetentionItem,
   type WorktreeRetentionState,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import { foldPathKey, inspectLinkedWorktreePointersSync, realpathSafe } from '@ovsr/platform';
 import {
   readAuthorizedFileSize,
   resolveAuthorizedArtifactPath,
@@ -175,19 +175,16 @@ export function verifyLinkedWorktreeSync(
   sourceCheckoutRoot?: string | null,
 ): WorktreeRetentionItem {
   try {
-    const resolved = realpathSafe(worktreePath);
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      return {
-        group: 'missing',
-        state: 'missing',
-        path: worktreePath,
-        verifiedWorktreePath: null,
-      };
-    }
-
-    const dotGitPath = path.join(resolved, '.git');
-    if (!fs.existsSync(dotGitPath) || !fs.lstatSync(dotGitPath).isFile()) {
-      // 普通目录或缺少 linked .git 指针：绝不可伪造 available/retained！
+    const inspected = inspectLinkedWorktreePointersSync(worktreePath);
+    if (!inspected.ok) {
+      if (inspected.code === 'missing_dir') {
+        return {
+          group: 'missing',
+          state: 'missing',
+          path: worktreePath,
+          verifiedWorktreePath: null,
+        };
+      }
       return {
         group: 'unknown',
         state: 'unchecked',
@@ -196,49 +193,16 @@ export function verifyLinkedWorktreeSync(
       };
     }
 
-    const dotGitText = fs.readFileSync(dotGitPath, 'utf8').trim();
-    const match = /^gitdir:\s*(.+)$/i.exec(dotGitText);
-    if (!match) {
-      return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
-    }
-    const rawGitDir = match[1]!.trim();
-    const absGitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(resolved, rawGitDir);
-    if (!fs.existsSync(absGitDir) || !fs.statSync(absGitDir).isDirectory()) {
-      return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
-    }
-    const realGitDir = realpathSafe(absGitDir);
-
-    const commondirFile = path.join(realGitDir, 'commondir');
-    const backGitDirFile = path.join(realGitDir, 'gitdir');
-    if (!fs.existsSync(commondirFile) || !fs.existsSync(backGitDirFile)) {
-      return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
-    }
-
-    const rawCommon = fs.readFileSync(commondirFile, 'utf8').trim();
-    const absCommon = path.isAbsolute(rawCommon) ? rawCommon : path.resolve(realGitDir, rawCommon);
-    if (!fs.existsSync(absCommon) || !fs.statSync(absCommon).isDirectory()) {
-      return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
-    }
-    const realCommon = realpathSafe(absCommon);
-    const worktreesAdminRoot = realpathSafe(path.join(realCommon, 'worktrees'));
-    if (
-      !isWithinRootWin(realGitDir, worktreesAdminRoot) ||
-      foldPathKey(realGitDir) === foldPathKey(worktreesAdminRoot)
-    ) {
-      return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
-    }
-
-    const rawBack = fs.readFileSync(backGitDirFile, 'utf8').trim();
-    const absBack = path.isAbsolute(rawBack) ? rawBack : path.resolve(realGitDir, rawBack);
-    if (foldPathKey(realpathSafe(absBack)) !== foldPathKey(realpathSafe(dotGitPath))) {
-      return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
-    }
-
     if (typeof sourceCheckoutRoot === 'string' && sourceCheckoutRoot.trim().length > 0) {
       const srcDotGit = path.join(realpathSafe(sourceCheckoutRoot.trim()), '.git');
       if (fs.existsSync(srcDotGit) && fs.lstatSync(srcDotGit).isDirectory()) {
-        if (foldPathKey(realpathSafe(srcDotGit)) !== foldPathKey(realCommon)) {
-          return { group: 'unknown', state: 'unchecked', path: worktreePath, verifiedWorktreePath: null };
+        if (foldPathKey(realpathSafe(srcDotGit)) !== foldPathKey(inspected.commonDir)) {
+          return {
+            group: 'unknown',
+            state: 'unchecked',
+            path: worktreePath,
+            verifiedWorktreePath: null,
+          };
         }
       }
     }
@@ -247,7 +211,7 @@ export function verifyLinkedWorktreeSync(
       group: 'retained',
       state: 'available',
       path: worktreePath,
-      verifiedWorktreePath: resolved,
+      verifiedWorktreePath: inspected.worktreePath,
     };
   } catch {
     return {

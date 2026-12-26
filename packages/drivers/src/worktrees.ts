@@ -18,6 +18,7 @@ import {
 import {
   classifyProbeStopError,
   foldPathKey,
+  inspectLinkedWorktreePointersSync,
   isWithinRootWin,
   normalizeWinPath,
   realpathSafe,
@@ -375,48 +376,12 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
 
     let kind: 'worktree' | 'direct';
     if (dotGitStat.isFile()) {
-      const content = fs.readFileSync(dotGitPath, 'utf8').trim();
-      const match = /^gitdir:\s*(.+)$/i.exec(content);
-      if (!match) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, `工作树 .git 文件缺少 gitdir 指针：${dotGitPath}`);
-      }
-      const rawGitDir = match[1]!.trim();
-      const absGitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(realWtPath, rawGitDir);
-      const realGitDir = normalizeWinPath(realpathSafe(absGitDir));
-      const worktreesAdminRoot = normalizeWinPath(path.join(commonDir, 'worktrees'));
-      if (!isWithinRootWin(realGitDir, worktreesAdminRoot) || foldPathKey(realGitDir, platform) === foldPathKey(worktreesAdminRoot, platform)) {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `工作树 gitdir 未归属 <common>/worktrees/<admin>：${realGitDir}`,
-        );
-      }
-
-      const commondirFile = path.join(realGitDir, 'commondir');
-      if (!fs.existsSync(commondirFile)) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, `工作树管理目录缺少 commondir：${realGitDir}`);
-      }
-      const rawCommonRef = fs.readFileSync(commondirFile, 'utf8').trim();
-      const resolvedCommonRef = normalizeWinPath(
-        realpathSafe(path.isAbsolute(rawCommonRef) ? rawCommonRef : path.resolve(realGitDir, rawCommonRef)),
-      );
-      if (foldPathKey(resolvedCommonRef, platform) !== foldPathKey(commonDir, platform)) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, '工作树 commondir 指向与仓库 commonDir 不一致。');
-      }
-
-      const backGitDirFile = path.join(realGitDir, 'gitdir');
-      if (!fs.existsSync(backGitDirFile)) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, `工作树管理目录缺少反向 gitdir：${realGitDir}`);
-      }
-      const rawBack = fs.readFileSync(backGitDirFile, 'utf8').trim();
-      const resolvedBack = normalizeWinPath(
-        realpathSafe(path.isAbsolute(rawBack) ? rawBack : path.resolve(realGitDir, rawBack)),
-      );
-      const expectedDotGit = normalizeWinPath(realpathSafe(dotGitPath));
-      if (foldPathKey(resolvedBack, platform) !== foldPathKey(expectedDotGit, platform)) {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `工作树反向 gitdir 未指回本树 .git（expected=${expectedDotGit}, actual=${resolvedBack}）。`,
-        );
+      const inspected = inspectLinkedWorktreePointersSync(realWtPath, {
+        platform,
+        expectedCommonDir: commonDir,
+      });
+      if (!inspected.ok) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, inspected.message);
       }
       kind = 'worktree';
     } else if (dotGitStat.isDirectory()) {

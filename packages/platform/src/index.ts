@@ -62,6 +62,13 @@ export {
 } from './workspace.ts';
 
 export {
+  inspectLinkedWorktreePointersSync,
+  type InspectLinkedWorktreeOptions,
+  type LinkedWorktreePointerFailureCode,
+  type LinkedWorktreePointerInspection,
+} from './linked-worktree.ts';
+
+export {
   WORKER_ROLE_ENV_KEY,
   buildWorkerEnv,
   hasWorkerRoleEnv,
