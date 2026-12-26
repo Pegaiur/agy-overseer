@@ -22,7 +22,6 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { findExistingWorkspaceRow } from './workspace-lookup.ts';
 import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
 import {
   checkSessionAndMemoryConflicts,
@@ -30,7 +29,11 @@ import {
   normalizeSessionResourceKey,
 } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
+import {
+  ensureWorkspaceRow,
+  insertRunRow,
+  queryUnresolvedUnknownRunIds,
+} from './writes-primitives.ts';
 
 export interface StartMultiCaseInput {
   readonly requestId: string;
@@ -91,71 +94,6 @@ export interface PublishBroadcastResult {
   readonly broadcastPostId: number;
   readonly replyPostIds: readonly number[];
   readonly replayed: boolean;
-}
-
-interface WorkspaceLockRow {
-  readonly id: string;
-  readonly checkout_key: string;
-  readonly checkout_root: string;
-  readonly owner_case_id: string | null;
-  readonly writer_run_id: string | null;
-  readonly lifecycle_json: string;
-}
-
-function ensureWorkspaceForMulti(
-  db: SqliteDatabaseLike,
-  workspace: WorkspaceProbeResult,
-  workspaceKind: WorkspaceKind,
-  baseCommit: string | null,
-  lifecycleExtra: Readonly<Record<string, unknown>> | undefined,
-  now: string,
-): WorkspaceLockRow {
-  const existing = findExistingWorkspaceRow(db, workspace, workspaceKind);
-  if (existing) {
-    // 严禁在 direct 共享工作区覆写 lifecycle_json（避免并发 Case 互相篡改 cwdRel / worktreeCwd）
-    if (workspaceKind === 'worktree' && lifecycleExtra && Object.keys(lifecycleExtra).length > 0) {
-      const merged = { ...parseJsonObject(existing.lifecycle_json), ...lifecycleExtra };
-      const mergedJson = JSON.stringify(merged);
-      db.prepare(`UPDATE workspaces SET lifecycle_json = ?, updated_at = ? WHERE id = ?`).run(
-        mergedJson,
-        now,
-        existing.id,
-      );
-      return { ...existing, lifecycle_json: mergedJson };
-    }
-    return existing;
-  }
-
-  const wsId = `ws-${crypto.randomUUID()}`;
-  const lifecycle = {
-    gitState: workspace.gitState,
-    ...(workspace.gitProbeAnchor ? { gitProbeAnchor: workspace.gitProbeAnchor } : {}),
-    ...(lifecycleExtra ?? {}),
-  };
-  db.prepare(
-    `INSERT INTO workspaces (
-       id, checkout_key, checkout_root, repo_key, kind, base_commit,
-       owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
-  ).run(
-    wsId,
-    workspace.checkoutKey,
-    workspace.checkoutRoot,
-    workspace.repoKey,
-    workspaceKind,
-    baseCommit,
-    JSON.stringify(lifecycle),
-    now,
-    now,
-  );
-  return {
-    id: wsId,
-    checkout_key: workspace.checkoutKey,
-    checkout_root: workspace.checkoutRoot,
-    owner_case_id: null,
-    writer_run_id: null,
-    lifecycle_json: JSON.stringify(lifecycle),
-  };
 }
 
 /** 4 模板原子建案：单事务写入 Case + control(start) + 初始 solicit + N Runs + 写锁与预算扣减。 */
@@ -314,14 +252,13 @@ export function startMultiMemberCaseTx(
       }));
     checkSessionAndMemoryConflicts(db, [...launchSpecs, ...deferredConflictItems], { currentCaseId: caseId });
 
-    const wsRow = ensureWorkspaceForMulti(
-      db,
-      input.workspace,
-      input.workspaceKind ?? 'direct',
-      input.baseCommit ?? null,
-      input.workspaceLifecycleExtra,
+    const wsRow = ensureWorkspaceRow(db, {
+      workspace: input.workspace,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      baseCommit: input.baseCommit ?? null,
+      lifecycleExtra: input.workspaceLifecycleExtra,
       now,
-    );
+    });
     const writers = launchSpecs.filter((s) => s.access === 'write');
     if (writers.length > 1) {
       throw new ContractError(ERROR_CODES.BUSY, '同案同检出禁止并发多写。', {
@@ -524,33 +461,24 @@ export function startMultiMemberCaseTx(
       const initBindingJson = spec.pendingThreadId
         ? JSON.stringify({ pendingThreadId: spec.pendingThreadId })
         : '{}';
-      db.prepare(
-        `INSERT INTO runs (
-           id, case_id, segment, trigger_post_id, member_id, workspace_id,
-           adapter, purpose, access, instance_id,
-           input_json, execution_json, binding_json,
-           session_key, memory_key, turn_id,
-           status, reason, send_state, activity_text, result_json,
-           created_at, started_at, updated_at, ended_at, released_at
-         ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
-      ).run(
-        spec.runId,
+      insertRunRow(db, {
+        id: spec.runId,
         caseId,
+        segment: 1,
         triggerPostId,
-        spec.member.id,
-        wsRow.id,
-        spec.member.adapter,
-        spec.purpose,
-        spec.access,
+        memberId: spec.member.id,
+        workspaceId: wsRow.id,
+        adapter: spec.member.adapter,
+        purpose: spec.purpose,
+        access: spec.access,
         instanceId,
-        JSON.stringify(runInputPayload),
-        execJson,
-        initBindingJson,
-        spec.sessionKey,
-        spec.memoryKey,
+        inputJson: JSON.stringify(runInputPayload),
+        executionJson: execJson,
+        bindingJson: initBindingJson,
+        sessionKey: spec.sessionKey,
+        memoryKey: spec.memoryKey,
         now,
-        now,
-      );
+      });
     }
 
     if (writers.length === 1) {

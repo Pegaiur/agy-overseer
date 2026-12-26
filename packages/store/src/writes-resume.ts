@@ -29,7 +29,7 @@ import {
   reserveCaseRunsInCurrentTx,
   type ReserveCaseRunsInput,
 } from './writes-case-reserve.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
+import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
 import {
   buildLastRunResumeHint,
   buildSalonResumeHint,

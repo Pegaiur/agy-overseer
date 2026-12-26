@@ -13,88 +13,25 @@ import {
   type StoreRecoverPortResult,
   type StoreSettlementPortInput,
   type StoreSettlementPortResult,
-  type TerminalRunStatus,
 } from '@ovsr/protocol';
-import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
-  mergePatchObject,
   parseJsonObject,
   requireNonEmptyString,
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { recordDeferredPeerFailure } from './writes-case-reserve.ts';
+import {
+  applySettledRunRowInTx,
+  formatTerminalRunActivityText,
+  mergeResultWithForcedUnknownDiagnostics,
+  queryUnresolvedUnknownRunIds,
+  recordDeferredPeerFailure,
+  resolveEffectiveRunSettlement,
+} from './writes-primitives.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
-import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
-import { stripDeliveredBindingKeys } from './writes-start-run.ts';
 
 export interface CommitSettlementInput extends StoreSettlementPortInput {
   readonly now?: string;
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-/**
- * Store 独立强降 unknown 时保留既有 result_json，仅在尚未记录 originalStatus 且存在明确前序状态/原因时补记
- * （绝不覆写驱动或 Sidecar 已落盘的最早诊断，也绝不推造无证据的历史）。
- */
-export function mergeResultWithForcedUnknownDiagnostics(
-  baseResult: Readonly<Record<string, unknown>>,
-  patch: Readonly<Record<string, unknown>>,
-  prior: {
-    readonly status?: string | null;
-    readonly reason?: string | null;
-  },
-): Record<string, unknown> {
-  const merged = mergePatchObject(baseResult, patch);
-  const existingOrigStatus = nonEmptyString(merged['originalStatus']);
-  if (!existingOrigStatus) {
-    const priorStatus = nonEmptyString(prior.status);
-    const priorReason = nonEmptyString(prior.reason);
-    const existingOrigReason = nonEmptyString(merged['originalReason']);
-    if (priorStatus) {
-      merged['originalStatus'] = priorStatus;
-    }
-    if (!existingOrigReason && priorReason) {
-      merged['originalReason'] = priorReason;
-    }
-  }
-  return merged;
-}
-
-/** 将 Run 终态收口为可读中文终态文案（盲审未公开屏蔽仍由 visibility.ts 读层统一覆盖）。 */
-export function formatTerminalRunActivityText(
-  status: TerminalRunStatus,
-  adapter: string,
-): string {
-  switch (status) {
-    case 'completed':
-      return adapter === 'codex-gpt' ? 'GPT 回复已完成' : '执行完成';
-    case 'failed':
-      return '执行失败';
-    case 'cancelled':
-      return '已取消';
-    case 'blocked':
-      return '已阻塞';
-    case 'unknown':
-      return '状态待核实';
-  }
-}
-
-export function queryUnresolvedUnknownRunIds(
-  db: SqliteDatabaseLike,
-  caseId: string,
-): string[] {
-  const rows = db
-    .prepare(
-      `SELECT id FROM runs
-       WHERE case_id = ? AND status = 'unknown' AND released_at IS NULL
-       ORDER BY created_at ASC, id ASC`,
-    )
-    .all(caseId) as Array<{ id: string }>;
-  return rows.map((r) => r.id);
 }
 
 /**
@@ -175,97 +112,36 @@ export function commitRunSettlementAndAdvanceTx(
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到所属 Case：${run.case_id}`);
     }
 
-    // cancelled_before_send 仅限 send_state === 'none'；
-    // preStartBlocked 覆盖未发送（none）及已 bound 但未启动（started_at IS NULL && turn_id IS NULL，如 Codex 发前连续性阻断），
-    // 且 unknown 永不退款、不改写 send_state、不同步新派生排他键
-    const requestedCancelledBeforeSend =
-      input.status === 'cancelled' && input.reason === 'cancelled_before_send';
-    const isCancelledBeforeSend =
-      requestedCancelledBeforeSend && run.send_state === 'none';
-    const isUnstartedBound =
-      run.send_state === 'bound' && run.started_at === null && run.turn_id === null;
-    const isPreStartBlocked =
-      input.preStartBlocked === true && (run.send_state === 'none' || isUnstartedBound);
-    // 任何非空且未停稳的 stopEvidence 均强制降 unknown 保留占位（未启动证据已由 isStopEvidenceSettled 判为 true，绝不对 cancelled_before_send 豁免）
-    const hasUnsettledEvidence =
-      input.stopEvidence != null && !isStopEvidenceSettled(input.stopEvidence);
+    const settlement = resolveEffectiveRunSettlement({
+      runSendState: run.send_state,
+      runStartedAt: run.started_at,
+      runTurnId: run.turn_id,
+      requestedStatus: input.status,
+      requestedReason: input.reason,
+      preStartBlocked: input.preStartBlocked,
+      stopEvidence: input.stopEvidence,
+    });
+    const {
+      effectiveStatus,
+      effectiveReason,
+      isUnknown,
+      isCancelledBeforeSend,
+      isPreStartBlocked,
+    } = settlement;
 
-    const preReason: string | null =
-      requestedCancelledBeforeSend && !isCancelledBeforeSend
-        ? 'cancelled_after_send'
-        : (input.reason ?? null);
-    let effectiveStatus: TerminalRunStatus = input.status;
-    let effectiveReason: string | null = preReason;
-    if (hasUnsettledEvidence) {
-      effectiveStatus = 'unknown';
-      effectiveReason = input.stopEvidence?.residualRisk ?? 'unsettled_process';
-    }
-
-    const effectiveBindingPatch =
-      run.send_state === 'none' || isPreStartBlocked
-        ? stripDeliveredBindingKeys(input.bindingPatch)
-        : input.bindingPatch;
-    const mergedBinding = cleanPendingThreadOnRealBind(
-      mergePatchObject(parseJsonObject(run.binding_json), effectiveBindingPatch),
-      effectiveBindingPatch,
-    );
     const resultPatch = {
       ...(input.result ?? {}),
       ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
       ...(input.ovsrAction !== undefined ? { ovsrAction: input.ovsrAction } : {}),
     };
-    const mergedResult =
-      hasUnsettledEvidence && input.status !== 'unknown'
-        ? mergeResultWithForcedUnknownDiagnostics(parseJsonObject(run.result_json), resultPatch, {
-            status: input.status,
-            reason: preReason,
-          })
-        : mergePatchObject(parseJsonObject(run.result_json), resultPatch);
-
-    const isUnknown = effectiveStatus === 'unknown';
-    const releasedAt = isUnknown ? null : now;
-    const synced = syncRunBindingColumns(db, run, mergedBinding, {
-      enforceConflictCheck: isUnknown,
-      skipSessionKeyDerivation: isPreStartBlocked || (!isUnknown && isCancelledBeforeSend),
+    applySettledRunRowInTx(db, {
+      run,
+      settlement,
+      bindingPatch: input.bindingPatch,
+      resultPatch,
+      caseState: caseRow.state,
+      now,
     });
-
-    db.prepare(
-      `UPDATE runs
-       SET status = ?,
-           reason = ?,
-           activity_text = ?,
-           execution_json = ?,
-           binding_json = ?,
-           session_key = ?,
-           turn_id = ?,
-           result_json = ?,
-           updated_at = ?,
-           ended_at = ?,
-           released_at = ?
-       WHERE id = ?`,
-    ).run(
-      effectiveStatus,
-      effectiveReason,
-      formatTerminalRunActivityText(effectiveStatus, run.adapter),
-      synced.executionJson,
-      JSON.stringify(mergedBinding),
-      synced.sessionKey,
-      synced.turnId,
-      JSON.stringify(mergedResult),
-      now,
-      now,
-      releasedAt,
-      run.id,
-    );
-
-    // 资源释放：unknown 严禁释放 writer_run_id / session_key / memory_key 且绝不退款
-    if (!isUnknown && run.workspace_id) {
-      db.prepare(
-        `UPDATE workspaces
-         SET writer_run_id = NULL, updated_at = ?
-         WHERE id = ? AND writer_run_id = ?`,
-      ).run(now, run.workspace_id, run.id);
-    }
 
     const shouldRefund =
       !isUnknown && (input.refundBudget === true || isPreStartBlocked || isCancelledBeforeSend);

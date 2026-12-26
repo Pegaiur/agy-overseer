@@ -21,7 +21,6 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { findExistingWorkspaceRow } from './workspace-lookup.ts';
 import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
 import {
   checkSessionAndMemoryConflicts,
@@ -29,6 +28,11 @@ import {
   normalizeSessionResourceKey,
 } from './session-keys.ts';
 import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
+import {
+  ensureWorkspaceRow,
+  insertRunRow,
+  stripDeliveredBindingKeys,
+} from './writes-primitives.ts';
 
 export interface StartCaseInput extends StoreStartCasePortInput {
   readonly caseId?: string;
@@ -45,15 +49,6 @@ interface ExistingControlPostRow {
   readonly case_id: string;
   readonly payload_json: string;
   readonly receipt_json: string;
-}
-
-interface WorkspaceLockRow {
-  readonly id: string;
-  readonly checkout_key: string;
-  readonly checkout_root: string;
-  readonly owner_case_id: string | null;
-  readonly writer_run_id: string | null;
-  readonly lifecycle_json: string;
 }
 
 interface RunLifecycleRow {
@@ -109,105 +104,6 @@ function sanitizeStoreToolEvents(
     }
     return out;
   });
-}
-
-export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
-  'deliveredReplyPostIds',
-  'deliveredSourceRunId',
-  'deliveredSourceMode',
-  'deliveredEntryPaths',
-]);
-
-/** 剥离仅允许在 prompt 实际投递确认后落账的 delivered* 元数据键（纵深防早写泄漏）。 */
-export function stripDeliveredBindingKeys(
-  patch: Readonly<Record<string, unknown>> | undefined,
-): Readonly<Record<string, unknown>> | undefined {
-  if (!patch) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(patch)) {
-    if (DELIVERED_BINDING_KEYS.has(key)) continue;
-    out[key] = value;
-  }
-  return out;
-}
-
-function ensureWorkspaceRow(
-  db: SqliteDatabaseLike,
-  input: StartCaseInput,
-  now: string,
-): WorkspaceLockRow {
-  const existing = findExistingWorkspaceRow(db, input.workspace, input.workspaceKind ?? 'direct');
-
-  if (existing) {
-    const currentLifecycle = parseJsonObject(existing.lifecycle_json);
-    const needAnchorUpdate =
-      Boolean(input.workspace.gitProbeAnchor) &&
-      currentLifecycle['gitProbeAnchor'] !== input.workspace.gitProbeAnchor;
-    // 仅补充缺失的扩展字段，严禁无关 direct 派发覆写既有工作区的 cwdRel / worktreeCwd / sourceCheckoutRoot 坐标
-    const missingExtras: Record<string, unknown> = {};
-    if (input.workspaceLifecycleExtra) {
-      for (const [k, v] of Object.entries(input.workspaceLifecycleExtra)) {
-        if (v !== undefined && currentLifecycle[k] === undefined) {
-          missingExtras[k] = v;
-        }
-      }
-    }
-    const hasMissingExtra = Object.keys(missingExtras).length > 0;
-    if (needAnchorUpdate || hasMissingExtra) {
-      const mergedLifecycle = {
-        ...currentLifecycle,
-        ...missingExtras,
-        ...(needAnchorUpdate
-          ? {
-              gitState: input.workspace.gitState,
-              gitProbeAnchor: input.workspace.gitProbeAnchor,
-            }
-          : {}),
-      };
-      const mergedStr = JSON.stringify(mergedLifecycle);
-      db.prepare(`UPDATE workspaces SET lifecycle_json = ?, updated_at = ? WHERE id = ?`).run(
-        mergedStr,
-        now,
-        existing.id,
-      );
-      return { ...existing, lifecycle_json: mergedStr };
-    }
-    return existing;
-  }
-
-  const wsId = `ws-${crypto.randomUUID()}`;
-  const kind: WorkspaceKind = input.workspaceKind ?? 'direct';
-  const lifecycle = {
-    ...(input.workspaceLifecycleExtra ?? {}),
-    gitState: input.workspace.gitState,
-    ...(input.workspace.gitProbeAnchor ? { gitProbeAnchor: input.workspace.gitProbeAnchor } : {}),
-  };
-
-  db.prepare(
-    `INSERT INTO workspaces (
-       id, checkout_key, checkout_root, repo_key, kind, base_commit,
-       owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
-  ).run(
-    wsId,
-    input.workspace.checkoutKey,
-    input.workspace.checkoutRoot,
-    input.workspace.repoKey,
-    kind,
-    input.baseCommit ?? null,
-    JSON.stringify(lifecycle),
-    now,
-    now,
-  );
-
-  return {
-    id: wsId,
-    checkout_key: input.workspace.checkoutKey,
-    checkout_root: input.workspace.checkoutRoot,
-    owner_case_id: null,
-    writer_run_id: null,
-    lifecycle_json: JSON.stringify(lifecycle),
-  };
 }
 
 /**
@@ -295,7 +191,13 @@ export function startCaseTx(
     );
 
     // 3. 登记/核验 workspace 与写锁冲突（含 gitState=unknown 祖先重叠检测，严禁静默建树）
-    const workspaceRow = ensureWorkspaceRow(db, input, now);
+    const workspaceRow = ensureWorkspaceRow(db, {
+      workspace: input.workspace,
+      workspaceKind: input.workspaceKind,
+      baseCommit: input.baseCommit,
+      lifecycleExtra: input.workspaceLifecycleExtra,
+      now,
+    });
     if (access === 'write') {
       assertWriteLockAvailable(db, caseId, {
         workspaceId: workspaceRow.id,
@@ -435,33 +337,24 @@ export function startCaseTx(
       ? JSON.stringify({ pendingThreadId })
       : '{}';
 
-    db.prepare(
-      `INSERT INTO runs (
-         id, case_id, segment, trigger_post_id, member_id, workspace_id,
-         adapter, purpose, access, instance_id,
-         input_json, execution_json, binding_json,
-         session_key, memory_key, turn_id,
-         status, reason, send_state, activity_text, result_json,
-         created_at, started_at, updated_at, ended_at, released_at
-       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
-    ).run(
-      runId,
+    insertRunRow(db, {
+      id: runId,
       caseId,
+      segment: 1,
       triggerPostId,
-      baseMember.id,
-      workspaceRow.id,
-      input.adapter,
-      input.purpose,
+      memberId: baseMember.id,
+      workspaceId: workspaceRow.id,
+      adapter: input.adapter,
+      purpose: input.purpose,
       access,
       instanceId,
-      JSON.stringify(input.inputPayload ?? { brief: input.brief }),
-      initialExecution,
-      initialBinding,
+      inputJson: JSON.stringify(input.inputPayload ?? { brief: input.brief }),
+      executionJson: initialExecution,
+      bindingJson: initialBinding,
       sessionKey,
       memoryKey,
       now,
-      now,
-    );
+    });
 
     // 5. 写锁精确原子更新校验（同事务步骤 3 已完成全表重叠预检，此处跳过重复扫描；竞争失败仍复查）
     if (access === 'write') {

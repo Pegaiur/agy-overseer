@@ -21,7 +21,7 @@ import {
 } from './db-types.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
+import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
 
 export interface PauseCaseInput {
   readonly requestId: string;

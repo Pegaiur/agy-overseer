@@ -11,7 +11,11 @@ import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './ret
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-settle.ts';
+import {
+  insertRunRow,
+  queryUnresolvedUnknownRunIds,
+  recordDeferredPeerFailure,
+} from './writes-primitives.ts';
 
 export interface ReserveRunSpec {
   readonly runId?: string;
@@ -172,44 +176,6 @@ export function hasActiveSiblingsInNonBlindConsult(
   return rows.some((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] !== true);
 }
 
-export interface DeferredPeerFailureEntry {
-  readonly segment: number;
-  readonly solicitPostId: number;
-  readonly reason: string;
-  readonly askerMemberIds?: readonly string[];
-  readonly questionPostIds?: readonly number[];
-  readonly sourceRunId?: string;
-}
-
-export function recordDeferredPeerFailure(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  configJson: string,
-  reason: string,
-  now: string,
-  scope?: Omit<DeferredPeerFailureEntry, 'reason'>,
-): void {
-  const cfg = parseJsonObject(configJson);
-  const existing = Array.isArray(cfg['peerActionFailures']) ? [...(cfg['peerActionFailures'] as unknown[])] : [];
-  existing.push(
-    scope
-      ? {
-          segment: scope.segment,
-          solicitPostId: scope.solicitPostId,
-          reason,
-          ...(scope.askerMemberIds?.length ? { askerMemberIds: [...scope.askerMemberIds] } : {}),
-          ...(scope.questionPostIds?.length ? { questionPostIds: [...scope.questionPostIds] } : {}),
-          ...(scope.sourceRunId ? { sourceRunId: scope.sourceRunId } : {}),
-        }
-      : reason,
-  );
-  db.prepare(`UPDATE cases SET config_json = ?, updated_at = ? WHERE id = ?`).run(
-    JSON.stringify({ ...cfg, peerActionFailures: existing }),
-    now,
-    caseId,
-  );
-}
-
 export interface CaseRowForReserve {
   readonly id: string;
   readonly template: CaseTemplate;
@@ -368,20 +334,24 @@ export function reserveCaseRunsInCurrentTx(
       ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
     };
     const execJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, spec.memberId, spec.executionSnapshot);
-    db.prepare(
-      `INSERT INTO runs (
-         id, case_id, segment, trigger_post_id, member_id, workspace_id,
-         adapter, purpose, access, instance_id,
-         input_json, execution_json, binding_json,
-         session_key, memory_key, turn_id,
-         status, reason, send_state, activity_text, result_json,
-         created_at, started_at, updated_at, ended_at, released_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
-    ).run(
-      newRunId, caseRow.id, caseRow.segment, triggerPostId, spec.memberId, wsId,
-      spec.adapter, spec.purpose, spec.access, input.instanceId,
-      JSON.stringify(runInput), execJson, JSON.stringify(initBinding), sessionKey, memoryKey, now, now,
-    );
+    insertRunRow(db, {
+      id: newRunId,
+      caseId: caseRow.id,
+      segment: caseRow.segment,
+      triggerPostId,
+      memberId: spec.memberId,
+      workspaceId: wsId,
+      adapter: spec.adapter,
+      purpose: spec.purpose,
+      access: spec.access,
+      instanceId: input.instanceId,
+      inputJson: JSON.stringify(runInput),
+      executionJson: execJson,
+      bindingJson: JSON.stringify(initBinding),
+      sessionKey,
+      memoryKey,
+      now,
+    });
     reservedRunIds.push(newRunId);
   }
 
@@ -726,20 +696,24 @@ export function reserveInlinePeerAskTx(
     };
     const inlineExecJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, input.toMemberId);
     const inlineBindingJson = isCodexInline ? JSON.stringify({ sessionMode: 'ephemeral' }) : '{}';
-    db.prepare(
-      `INSERT INTO runs (
-         id, case_id, segment, trigger_post_id, member_id, workspace_id,
-         adapter, purpose, access, instance_id,
-         input_json, execution_json, binding_json,
-         session_key, memory_key, turn_id,
-         status, reason, send_state, activity_text, result_json,
-         created_at, started_at, updated_at, ended_at, released_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'consult', 'read', ?, ?, ?, ?, ?, ?, NULL, 'starting', NULL, 'none', NULL, NULL, ?, NULL, ?, NULL, NULL)`,
-    ).run(
-      childRunId, caseRow.id, caseRow.segment, askPostId, input.toMemberId, input.workspaceId,
-      input.toAdapter, input.instanceId, JSON.stringify(childInput), inlineExecJson,
-      inlineBindingJson, sessionKey, memoryKey, now, now,
-    );
+    insertRunRow(db, {
+      id: childRunId,
+      caseId: caseRow.id,
+      segment: caseRow.segment,
+      triggerPostId: askPostId,
+      memberId: input.toMemberId,
+      workspaceId: input.workspaceId,
+      adapter: input.toAdapter,
+      purpose: 'consult',
+      access: 'read',
+      instanceId: input.instanceId,
+      inputJson: JSON.stringify(childInput),
+      executionJson: inlineExecJson,
+      bindingJson: inlineBindingJson,
+      sessionKey,
+      memoryKey,
+      now,
+    });
 
     const nextRemaining = caseRow.remaining_runs - 1;
     db.prepare(`UPDATE cases SET remaining_runs = ?, updated_at = ? WHERE id = ?`).run(
