@@ -8,11 +8,8 @@ import {
   type BoardSuggestedAction,
 } from '@ovsr/protocol/ui';
 import {
-  computeBlindHiddenSets,
   extractLatestVisibleAskHuman,
   extractVisibleAskHumanFromPost,
-  isPostBlindHidden,
-  isRunBlindHiddenWithDetail,
 } from './blind-visibility.ts';
 import {
   formatCaseTemplateLabel,
@@ -108,7 +105,7 @@ function finalizeDraft(draft: HostContextDraft): HostContextBuildResult {
  * 构造 Case 建议动作的纯自然语言上下文草稿：
  * - 支持 close / resume / resume:rework / resume:review / resume:publish / release；
  * - release 强制使用停稳核查清单专用文案（列明未停稳 runId 与遗留 writerRunId，绝不自动清除或跳过停稳核查）；
- * - 严禁包含内部工具名，绝不读取盲审隐藏正文。
+ * - 严禁包含内部工具名。
  */
 export function buildCaseActionContextDraft(params: {
   readonly caseItem: BoardCompactCaseProjection;
@@ -206,8 +203,8 @@ export function buildCaseActionContextDraft(params: {
 }
 
 /**
- * 构造可见 ask_human 人工回复草稿：
- * - 若续页不完整（postsIncomplete=true）或对应提问处于盲审未公开态，严格拒绝返回 { ok: false, reason }；
+ * 构造 ask_human 人工回复草稿：
+ * - 若续页不完整（postsIncomplete=true）或详情过期（detailStale=true），严格拒绝返回 { ok: false, reason }；
  * - 可选携带用户点选的只读选项标签。
  */
 export function buildAskHumanContextDraft(params: {
@@ -236,32 +233,21 @@ export function buildAskHumanContextDraft(params: {
     };
   }
 
-  const blindSets = computeBlindHiddenSets(caseDetail.posts, caseDetail.runs, caseItem);
   let visibleInfo = null;
   if (typeof postId === 'number') {
     const targetPost = caseDetail.posts.find((p) => p.id === postId) ?? null;
     if (!targetPost) {
       return { ok: false, reason: `未找到指定提问记录 #${postId}。` };
     }
-    const blind = isPostBlindHidden(
-      targetPost,
-      caseItem,
-      blindSets.unpublishedSolicitIds,
-      blindSets.hiddenRunIds,
-      blindSets.hiddenPostIds,
-    );
-    if (blind) {
-      return { ok: false, reason: '该提问归属盲审未公开范围，齐卷公开前严禁注入上下文或复制。' };
-    }
-    visibleInfo = extractVisibleAskHumanFromPost(targetPost, false);
+    visibleInfo = extractVisibleAskHumanFromPost(targetPost);
   } else {
-    visibleInfo = extractLatestVisibleAskHuman(caseDetail.posts, caseItem, caseDetail.runs);
+    visibleInfo = extractLatestVisibleAskHuman(caseDetail.posts, caseItem);
   }
 
   if (!visibleInfo) {
     return {
       ok: false,
-      reason: '当前没有已公开可见的人工提问，无法构造回复草稿。',
+      reason: '当前没有可见的人工提问，无法构造回复草稿。',
     };
   }
 
@@ -295,21 +281,14 @@ export function buildAskHumanContextDraft(params: {
 }
 
 /**
- * 构造非盲审 Run 摘要参考草稿：
- * - 严格经 isRunBlindHiddenWithDetail 拦截盲审隐藏运行，绝不泄露任何正文/路径/摘要。
+ * 构造 Run 摘要参考草稿（供挂载到宿主对话上下文或纯文本复制）。
  */
 export function buildRunSummaryContextDraft(params: {
   readonly run: BoardRunProjection;
   readonly parentCase?: BoardCompactCaseProjection | null;
   readonly parentCaseDetail?: BoardCaseDetailProjection | null;
 }): HostContextBuildResult {
-  const { run, parentCase, parentCaseDetail } = params;
-  if (isRunBlindHiddenWithDetail(run, parentCase, parentCaseDetail)) {
-    return {
-      ok: false,
-      reason: '该运行处于盲审保护期，齐卷公开前严禁注入对话上下文或复制摘要。',
-    };
-  }
+  const { run } = params;
 
   const specs = resolveRunExecutionSpecs(run);
   const statusLabel = formatRunStatusLabel(run.status);

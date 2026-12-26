@@ -301,14 +301,14 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
   assert.ok(runDiffLoadedHtml.includes('data-diff-disclosure="untracked-added"'));
   assert.ok(runDiffLoadedHtml.includes('packages/ui/src/untracked.ts'));
 
-  // 5. P0 回归：主列表严格消费传递盲审闭包，未公开征询 -> 隐藏提问 -> 无显式 hidden 子 Run 零正文泄漏
+  // 5. 去遮罩回归：主列表不再遮罩盲审子 Run 的实时活动文本与预览
   state.caseDetails.set('case-blind-trans', {
     id: 'case-blind-trans',
     caseId: 'case-blind-trans',
     template: 'review_loop',
     projectId: 'proj-1',
     projectRoot: '/demo/repo',
-    title: '传递盲审回归',
+    title: '去遮罩主列表回归',
     state: 'running',
     reason: null,
     revision: 2,
@@ -337,13 +337,8 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
         toMembers: ['rev'], refPostId: null, sourceRunId: null, requestId: null,
         payload: { independentReview: true, text: '征询' }, receipt: null, createdAt: '2026-12-25T00:00:00.000Z',
       },
-      {
-        id: 502, caseId: 'case-blind-trans', segment: 1, kind: 'question', fromMember: 'rev',
-        toMembers: ['helper'], refPostId: 501, sourceRunId: null, requestId: null,
-        payload: { kind: 'ask', text: '隐藏提问' }, receipt: null, createdAt: '2026-12-25T00:00:00.000Z',
-      },
     ],
-    runs: [{ runId: 'run-trans-child', memberId: 'helper', adapter: 'agy-acp', status: 'running', triggerPostId: 502 }],
+    runs: [{ runId: 'run-trans-child', memberId: 'helper', adapter: 'agy-acp', status: 'running', triggerPostId: 501 }],
     workspaces: [],
   });
   state.runs.push({
@@ -351,14 +346,13 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
     id: 'run-trans-child',
     runId: 'run-trans-child',
     caseId: 'case-blind-trans',
-    triggerPostId: 502,
-    activityText: 'SECRET_TRANSITIVE_ACTIVITY_SHOULD_NEVER_LEAK',
-    preview: 'SECRET_TRANSITIVE_PREVIEW',
+    triggerPostId: 501,
+    activityText: 'DIRECT_BLIND_ACTIVITY_VISIBLE',
+    preview: 'DIRECT_BLIND_PREVIEW_VISIBLE',
   });
   state.stateVersion += 1;
   const masterBlindHtml = mod.renderBoardAppHtml(controller);
-  assert.equal(masterBlindHtml.includes('SECRET_TRANSITIVE_ACTIVITY_SHOULD_NEVER_LEAK'), false, '主列表绝不可泄漏传递盲审子 Run 正文');
-  assert.equal(masterBlindHtml.includes('SECRET_TRANSITIVE_PREVIEW'), false);
+  assert.ok(masterBlindHtml.includes('DIRECT_BLIND_ACTIVITY_VISIBLE'), '主列表应直出盲审子 Run 实时活动');
 
   // 6. P1 回归：窄栏跳转到未加载详情（加载中/失败态）仍必须保留粘性返回栏与防失明徽章，且后台轮询清 errorBanner 时 detailError 不丢失重试按钮
   controller.syncHostState({ isWideLayout: false });

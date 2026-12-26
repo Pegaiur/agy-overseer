@@ -135,7 +135,7 @@ test('buildCaseActionContextDraft 覆盖全部 6 种动作，零内部工具名�
   }
 });
 
-test('buildAskHumanContextDraft 与 buildRunSummaryContextDraft 盲审零泄露硬拦截与可见草稿构造', () => {
+test('buildAskHumanContextDraft 与 buildRunSummaryContextDraft：postsIncomplete 拒绝、盲审去遮罩直出与工具名脱敏', () => {
   const blindCase = makeCase({
     blindReviewPending: true,
     blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 10 },
@@ -154,7 +154,7 @@ test('buildAskHumanContextDraft 与 buildRunSummaryContextDraft 盲审零泄露�
         {
           parsedAction: {
             ok: true,
-            action: { action: 'ask_human', question: 'SECRET_BLIND_QUESTION', options: ['SECRET_OPT'] },
+            action: { action: 'ask_human', question: 'LATEST_ASK_QUESTION', options: ['OPT_1'] },
           },
         },
         { refPostId: 10, sourceRunId: 'run-blind-rev' },
@@ -171,45 +171,52 @@ test('buildAskHumanContextDraft 与 buildRunSummaryContextDraft 盲审零泄露�
   });
   assert.equal(incompleteRes.ok, false);
 
-  // 2. 指定盲审隐藏帖 #11 严格拒绝，绝不泄露问题或选项
-  const blindPostRes = buildAskHumanContextDraft({
+  // 2. 指定帖 #5 正常提取并携带选项标签
+  const post5Res = buildAskHumanContextDraft({
     caseItem: blindCase,
     caseDetail: detail,
     postsIncomplete: false,
-    postId: 11,
-    selectedOption: 'SECRET_OPT',
-  });
-  assert.equal(blindPostRes.ok, false);
-
-  // 3. 最新可见提问自动跳过 #11 命中可见 #5，并携带用户选择的选项标签
-  const visibleAskRes = buildAskHumanContextDraft({
-    caseItem: blindCase,
-    caseDetail: detail,
-    postsIncomplete: false,
+    postId: 5,
     selectedOption: '采用方案 A',
   });
-  assert.equal(visibleAskRes.ok, true);
-  if (visibleAskRes.ok) {
-    assert.ok(visibleAskRes.draft.text.includes('是否采用方案 A？'));
-    assert.ok(visibleAskRes.draft.text.includes('采用方案 A'));
-    assert.equal(visibleAskRes.draft.text.includes('SECRET_BLIND_QUESTION'), false);
-    assert.equal(containsInternalToolToken(visibleAskRes.draft.text), false);
+  assert.equal(post5Res.ok, true);
+  if (post5Res.ok) {
+    assert.ok(post5Res.draft.text.includes('是否采用方案 A？'));
+    assert.ok(post5Res.draft.text.includes('采用方案 A'));
+    assert.equal(containsInternalToolToken(post5Res.draft.text), false);
   }
 
-  // 4. 盲审隐藏 Run（含传递关联未显式标 hidden）严格拒绝构造 Run 摘要
+  // 3. 最新提问直出命中 #11（不再受盲审遮罩墙拦截）
+  const latestAskRes = buildAskHumanContextDraft({
+    caseItem: blindCase,
+    caseDetail: detail,
+    postsIncomplete: false,
+    selectedOption: 'OPT_1',
+  });
+  assert.equal(latestAskRes.ok, true);
+  if (latestAskRes.ok) {
+    assert.ok(latestAskRes.draft.text.includes('LATEST_ASK_QUESTION'));
+    assert.ok(latestAskRes.draft.text.includes('OPT_1'));
+    assert.equal(containsInternalToolToken(latestAskRes.draft.text), false);
+  }
+
+  // 4. 盲审 Run 去遮罩后允许构造摘要草稿
   const blindRun = makeRun({
     runId: 'run-blind-rev',
     triggerPostId: 10,
-    preview: 'SECRET_BLIND_RUN_PREVIEW',
+    preview: 'BLIND_RUN_DIRECT_PREVIEW',
   });
   const blindRunRes = buildRunSummaryContextDraft({
     run: blindRun,
     parentCase: blindCase,
     parentCaseDetail: detail,
   });
-  assert.equal(blindRunRes.ok, false);
+  assert.equal(blindRunRes.ok, true);
+  if (blindRunRes.ok) {
+    assert.ok(blindRunRes.draft.text.includes('BLIND_RUN_DIRECT_PREVIEW'));
+  }
 
-  // 5. 非盲审 Run 正常构造摘要并分离 Requested / Observed 模型，同时脱敏内部工具名
+  // 5. 普通 Run 正常构造摘要并分离 Requested / Observed 模型，同时脱敏内部工具名
   const publicRun = makeRun({
     runId: 'run-pub-1',
     preview: '已修复 overseer_submit_wait 边界问题',

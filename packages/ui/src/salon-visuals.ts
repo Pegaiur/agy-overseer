@@ -1,19 +1,12 @@
-// packages/ui/src/salon-visuals.ts — Salon 席位共识矩阵纯逻辑（对齐 protocol/salon-decisions 与 case-plan-members；零 DOM、零 React、严守盲审零泄漏）
+// packages/ui/src/salon-visuals.ts — Salon 席位共识矩阵纯逻辑（对齐 protocol/salon-decisions 与 case-plan-members；零 DOM、零 React、闭案不回潮盲写提示）
 
 import {
   reconstructSalonRoundVotes,
   type BoardCaseDetailProjection,
   type BoardCompactCaseProjection,
   type BoardEmbeddedCaseRun,
-  type BoardPostProjection,
   type SalonRoundReplyRecord,
 } from '@ovsr/protocol/ui';
-import {
-  computeBlindHiddenSets,
-  isPostBlindHidden,
-  isRunBlindHidden,
-  type UiBlindHiddenSets,
-} from './blind-visibility.ts';
 import {
   ACTIVE_RUN_STATUSES,
   INCOMPLETE_RUN_STATUSES,
@@ -32,7 +25,6 @@ export type SalonSeatRoundStatus =
   | 'consented'
   | 'spoken'
   | 'speaking'
-  | 'blind_masked'
   | 'waiting'
   | 'error';
 
@@ -45,7 +37,6 @@ export interface SalonSeatMatrixRow {
   readonly statusLabel: string;
   readonly statusTone: SalonVisualTone;
   readonly consented: boolean;
-  readonly blindMasked: boolean;
   readonly publicPostCount: number;
 }
 
@@ -106,95 +97,22 @@ function parseSalonReplyActionMeta(payload: Readonly<Record<string, unknown>>): 
   return { isAskHuman, explicitComplete };
 }
 
-/** 收集隶属于指定活跃盲审征询帖的闭环隐藏帖与 Run ID，将当前在途盲审与历史已封存失败盲卷严格隔离。 */
-function collectScopedBlindIds(
-  posts: readonly BoardPostProjection[],
-  runs: readonly BoardEmbeddedCaseRun[],
-  activeSolicitId: number,
-): { readonly postIds: ReadonlySet<number>; readonly runIds: ReadonlySet<string> } {
-  const postIds = new Set<number>();
-  const runIds = new Set<string>();
-
-  for (const r of runs) {
-    const tc = readRunTurnContextObj(r);
-    if (r.triggerPostId === activeSolicitId || tc?.['solicitPostId'] === activeSolicitId) {
-      runIds.add(r.runId);
-    }
-  }
-  for (const p of posts) {
-    if (
-      (p.refPostId === activeSolicitId || p.payload['solicitPostId'] === activeSolicitId) &&
-      p.kind !== 'broadcast' &&
-      (p.kind !== 'gather' || p.payload['kind'] === 'ask_gather')
-    ) {
-      postIds.add(p.id);
-      if (typeof p.sourceRunId === 'string' && p.sourceRunId.length > 0) {
-        runIds.add(p.sourceRunId);
-      }
-    }
-  }
-
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const r of runs) {
-      if (runIds.has(r.runId)) continue;
-      const inp = asRecordObj((r as { readonly input?: unknown }).input);
-      const parentRunId = typeof inp?.['parentRunId'] === 'string' ? inp['parentRunId'] : null;
-      const tc = asRecordObj(inp?.['turnContext']);
-      const originRunId = typeof tc?.['originRunId'] === 'string' ? tc['originRunId'] : null;
-      if (
-        (typeof r.triggerPostId === 'number' && postIds.has(r.triggerPostId)) ||
-        (parentRunId !== null && runIds.has(parentRunId)) ||
-        (originRunId !== null && runIds.has(originRunId))
-      ) {
-        runIds.add(r.runId);
-        changed = true;
-      }
-    }
-    for (const p of posts) {
-      if (postIds.has(p.id) || p.id === activeSolicitId) continue;
-      const parentRunId =
-        typeof p.payload['parentRunId'] === 'string' ? p.payload['parentRunId'] : null;
-      const originRunId =
-        typeof p.payload['originRunId'] === 'string' ? p.payload['originRunId'] : null;
-      const askPostId = typeof p.payload['askPostId'] === 'number' ? p.payload['askPostId'] : null;
-      if (
-        (typeof p.sourceRunId === 'string' && runIds.has(p.sourceRunId)) ||
-        (p.refPostId !== null && postIds.has(p.refPostId)) ||
-        (parentRunId !== null && runIds.has(parentRunId)) ||
-        (originRunId !== null && runIds.has(originRunId)) ||
-        (askPostId !== null && postIds.has(askPostId))
-      ) {
-        postIds.add(p.id);
-        if (typeof p.sourceRunId === 'string' && p.sourceRunId.length > 0 && !runIds.has(p.sourceRunId)) {
-          runIds.add(p.sourceRunId);
-        }
-        changed = true;
-      }
-    }
-  }
-
-  return { postIds, runIds };
-}
-
 /**
  * 推导 salon 席位共识矩阵（单一真相源对齐 protocol/salon-decisions#reconstructSalonRoundVotes）：
  * - 参与席按 case-plan-members 规则排除 role==='advisor' && access==='read'（全员顾问则全转参与席）；
- * - 公开轮次完全按 payload.stage==='salon_turn' 的 payload.round 跨 segment 聚合，绝不以 segment 当轮次；
- * - 严格保持历史失败盲卷封存不泄漏，同时仅按当前轮/当前活跃盲审态判定席位 blindMasked，避免历史失败盲卷永久遮蔽后续公开轮共识。
+ * - 公开轮次按 payload.stage==='salon_turn' 的 payload.round 跨 segment 聚合，绝不以 segment 当轮次；
+ * - 当 Case 已 closed 或 blockingBlind.state === null 且无活跃 salon_blind 运行时，绝不从历史未广播集合回潮推导活跃盲写提示；
+ * - 所有席位直出真实状态。
  */
 export function deriveSalonConsensusMatrix(
-  compact: Pick<BoardCompactCaseProjection, 'template' | 'segment' | 'blindReviewPending' | 'blockingBlind'>,
+  compact: Pick<BoardCompactCaseProjection, 'template' | 'segment' | 'blindReviewPending' | 'blockingBlind'> & {
+    readonly state?: string;
+  },
   full: Pick<BoardCaseDetailProjection, 'config' | 'members' | 'posts' | 'runs'> & {
     readonly currentQ?: number;
   },
-  precomputedBlindSets?: UiBlindHiddenSets,
 ): SalonConsensusMatrixVisual | null {
   if (compact.template !== 'salon') return null;
-
-  const blindSets =
-    precomputedBlindSets ?? computeBlindHiddenSets(full.posts, full.runs, compact);
 
   const mode: SalonConsensusMode =
     full.config['salonEnd'] === 'explicit' ? 'explicit' : 'unanimous';
@@ -248,7 +166,7 @@ export function deriveSalonConsensusMatrix(
     }
   }
 
-  // 对齐 case-plan-members.ts:299-305 区分参与席与顾问席（不计票）
+  // 对齐 case-plan-members 区分参与席与顾问席（不计票）
   const nonAdvisors: string[] = [];
   for (const seat of seats) {
     if (!(seat.role === 'advisor' && seat.access === 'read')) {
@@ -258,23 +176,22 @@ export function deriveSalonConsensusMatrix(
   const participants = nonAdvisors.length > 0 ? nonAdvisors : seats.map((s) => s.memberId);
   const participantSet = new Set(participants);
 
-  // 1. 计算真实公开轮次（对齐 case-advance-history.ts#extractMaxSalonPublicRound 与 writes-resume-context.ts:587-596）
+  const publishedSolicitIds = new Set<number>();
+  for (const post of full.posts) {
+    if (
+      (post.kind === 'broadcast' || post.kind === 'gather') &&
+      post.payload['kind'] !== 'ask_gather' &&
+      typeof post.refPostId === 'number'
+    ) {
+      publishedSolicitIds.add(post.refPostId);
+    }
+  }
+
+  // 1. 计算真实公开轮次（salon_blind 帖不计入公开共识）
   let hasPublicSalonTurnPost = false;
   let maxPublicRound = 0;
-  let hasSalonBlindSignal = compact.blockingBlind.blocked === true;
 
   for (const post of full.posts) {
-    const blind = isPostBlindHidden(
-      post,
-      compact,
-      blindSets.unpublishedSolicitIds,
-      blindSets.hiddenRunIds,
-      blindSets.hiddenPostIds,
-    );
-    if (post.payload['stage'] === 'salon_blind') {
-      hasSalonBlindSignal = true;
-    }
-    if (blind) continue;
     if (post.payload['stage'] !== 'salon_turn' || post.payload['via'] === 'ask_reply') continue;
     if (post.kind !== 'reply' && post.kind !== 'note' && post.kind !== 'question') continue;
     hasPublicSalonTurnPost = true;
@@ -282,99 +199,75 @@ export function deriveSalonConsensusMatrix(
     if (round > maxPublicRound) maxPublicRound = round;
   }
 
-  // 严格对齐 writes-resume-context.ts:587-596：仅以 blocked || currentQUnpublished 判定当前未公开盲写，
-  // 绝不回退激活 visibility.ts:323-328 保留的历史 failed_incomplete 旧卷
+  const isClosed = compact.state === 'closed';
   const currentQ =
     typeof full.currentQ === 'number' && Number.isSafeInteger(full.currentQ) && full.currentQ > 0
       ? full.currentQ
       : null;
-  const currentQUnpublished = currentQ !== null && blindSets.unpublishedSolicitIds.has(currentQ);
-  const blindPendingUnpublished = compact.blockingBlind.blocked || currentQUnpublished;
-  const activeBlindSolicitId: number | null =
-    (compact.blockingBlind.blocked ? compact.blockingBlind.solicitPostId : null) ??
-    (currentQUnpublished ? currentQ : null);
+  const blockingSolicitId = compact.blockingBlind.solicitPostId ?? null;
+  const hasActiveSalonBlindRun =
+    !isClosed &&
+    full.runs.some(
+      (r) => ACTIVE_RUN_STATUSES.has(r.status) && readRunTurnContextObj(r)?.['stage'] === 'salon_blind',
+    );
+  const isActiveBlockingBlind =
+    !isClosed &&
+    (compact.blockingBlind.blocked === true ||
+      compact.blockingBlind.state === 'in_flight' ||
+      compact.blockingBlind.state === 'ready_to_publish');
+  const isCurrentFailedBlindSolicit =
+    !isClosed &&
+    compact.blockingBlind.state === 'failed_incomplete' &&
+    blockingSolicitId !== null &&
+    currentQ === blockingSolicitId &&
+    !publishedSolicitIds.has(blockingSolicitId);
 
+  const activeBlindSolicitId = isActiveBlockingBlind
+    ? (blockingSolicitId ?? currentQ)
+    : isCurrentFailedBlindSolicit
+      ? blockingSolicitId
+      : null;
   const activeBlindSolicitPost =
     activeBlindSolicitId !== null
       ? full.posts.find((p) => p.id === activeBlindSolicitId)
       : undefined;
   const isActiveMidSessionSalonBlind =
-    blindPendingUnpublished &&
-    activeBlindSolicitId !== null &&
-    activeBlindSolicitPost?.payload['stage'] === 'salon_blind';
+    !isClosed &&
+    (hasActiveSalonBlindRun ||
+      (activeBlindSolicitId !== null &&
+        !publishedSolicitIds.has(activeBlindSolicitId) &&
+        activeBlindSolicitPost?.payload['stage'] === 'salon_blind'));
 
   const phase: SalonPhase =
-    (!hasPublicSalonTurnPost && (hasSalonBlindSignal || blindPendingUnpublished)) ||
-    isActiveMidSessionSalonBlind
-      ? 'salon_blind'
-      : 'salon_turn';
-  const currentRound = phase === 'salon_blind' ? 0 : Math.max(1, maxPublicRound);
+    isClosed
+      ? 'salon_turn'
+      : (!hasPublicSalonTurnPost &&
+            (isActiveBlockingBlind || isCurrentFailedBlindSolicit || hasActiveSalonBlindRun)) ||
+          isActiveMidSessionSalonBlind
+        ? 'salon_blind'
+        : 'salon_turn';
+  const currentRound = phase === 'salon_blind' ? 0 : maxPublicRound > 0 ? maxPublicRound : isClosed ? 0 : 1;
   const roundLabel =
     phase === 'salon_blind'
       ? hasPublicSalonTurnPost
         ? '中段盲写（未公开）'
         : '盲写首轮'
-      : `公开第 ${currentRound} 轮`;
+      : isClosed && maxPublicRound === 0
+        ? '已结案（无公开轮）'
+        : `公开第 ${currentRound} 轮`;
 
-  const activeBlindScope =
-    activeBlindSolicitId !== null
-      ? collectScopedBlindIds(full.posts, full.runs, activeBlindSolicitId)
-      : null;
-
-  const isPostBlindInCurrentRound = (post: BoardPostProjection): boolean => {
-    if (activeBlindScope) {
-      if (activeBlindScope.postIds.has(post.id)) return true;
-      if (typeof post.sourceRunId === 'string' && activeBlindScope.runIds.has(post.sourceRunId)) {
-        return true;
-      }
-      return false;
-    }
-    if (blindPendingUnpublished) {
-      return post.segment === latestSegment;
-    }
-    return (
-      post.payload['stage'] === 'salon_turn' &&
-      readPositiveRound(post.payload['round']) === currentRound
-    );
-  };
-
-  const isRunBlindInCurrentRound = (run: BoardEmbeddedCaseRun): boolean => {
-    if (activeBlindScope) {
-      return activeBlindScope.runIds.has(run.runId);
-    }
-    if (blindPendingUnpublished) {
-      return run.segment === undefined || run.segment === latestSegment;
-    }
-    if (ACTIVE_RUN_STATUSES.has(run.status)) return true;
-    const tc = readRunTurnContextObj(run);
-    return (
-      tc?.['stage'] === 'salon_turn' && readPositiveRound(tc['round']) === currentRound
-    );
-  };
-
-  // 2. 提取非盲审可见的 salon_turn 回复历史并复用 protocol#reconstructSalonRoundVotes
+  // 2. 提取公开 salon_turn 回复历史并复用 protocol#reconstructSalonRoundVotes（绝不把 salon_blind 计入共识票）
   const history: SalonRoundReplyRecord[] = [];
   const currentRoundSpokenBySeat = new Set<string>();
   const publicSpeechCountBySeat = new Map<string, number>();
-  const currentBlindSeatSet = new Set<string>();
 
   for (const post of full.posts) {
-    const blind = isPostBlindHidden(
-      post,
-      compact,
-      blindSets.unpublishedSolicitIds,
-      blindSets.hiddenRunIds,
-      blindSets.hiddenPostIds,
-    );
     const fromMember = post.fromMember;
-    if (blind) {
-      // 历史封存盲帖继续严格跳过公开计数与共识投票，仅当归属当前轮/当前活跃盲审时标示席位遮罩
-      if (fromMember && isPostBlindInCurrentRound(post)) {
-        currentBlindSeatSet.add(fromMember);
-      }
-      continue;
-    }
-    if (fromMember && !NON_SPEECH_POST_KINDS.has(post.kind)) {
+    if (
+      fromMember &&
+      !NON_SPEECH_POST_KINDS.has(post.kind) &&
+      post.payload['stage'] !== 'salon_blind'
+    ) {
       publicSpeechCountBySeat.set(fromMember, (publicSpeechCountBySeat.get(fromMember) ?? 0) + 1);
     }
     if (
@@ -401,7 +294,7 @@ export function deriveSalonConsensusMatrix(
   }
 
   const votedSeatSet = new Set<string>();
-  if (phase === 'salon_turn') {
+  if (phase === 'salon_turn' && currentRound > 0) {
     if (mode === 'unanimous') {
       for (const id of reconstructSalonRoundVotes(participants, currentRound, history)) {
         votedSeatSet.add(id);
@@ -418,26 +311,7 @@ export function deriveSalonConsensusMatrix(
   const rows: SalonSeatMatrixRow[] = seats.map((seat) => {
     const isParticipant = participantSet.has(seat.memberId);
     const seatRuns = full.runs.filter((r) => r.memberId === seat.memberId);
-    const visibleOrCurrentRuns: BoardEmbeddedCaseRun[] = [];
-    let hasCurrentBlindRun = false;
-
-    for (const r of seatRuns) {
-      const blindRun =
-        blindSets.hiddenRunIds.has(r.runId) ||
-        isRunBlindHidden(r, compact, blindSets.unpublishedSolicitIds);
-      if (blindRun) {
-        if (isRunBlindInCurrentRound(r)) {
-          hasCurrentBlindRun = true;
-          visibleOrCurrentRuns.push(r);
-        }
-        // 历史已封存的失败盲审 Run 不参与当前公开轮状态判定
-        continue;
-      }
-      visibleOrCurrentRuns.push(r);
-    }
-
-    const latestRun = pickLatestRun(visibleOrCurrentRuns);
-    const blindMasked = currentBlindSeatSet.has(seat.memberId) || hasCurrentBlindRun;
+    const latestRun: BoardEmbeddedCaseRun | null = pickLatestRun(seatRuns);
     const hasSpokenInCurrentRound = currentRoundSpokenBySeat.has(seat.memberId);
     const publicPostCount = publicSpeechCountBySeat.get(seat.memberId) ?? 0;
 
@@ -446,11 +320,7 @@ export function deriveSalonConsensusMatrix(
     let statusTone: SalonVisualTone;
     let consented = false;
 
-    if (blindMasked) {
-      status = 'blind_masked';
-      statusLabel = '🔒 盲审屏蔽';
-      statusTone = 'amber';
-    } else if (latestRun && ACTIVE_RUN_STATUSES.has(latestRun.status)) {
+    if (latestRun && ACTIVE_RUN_STATUSES.has(latestRun.status)) {
       status = 'speaking';
       statusLabel = '发言中';
       statusTone = 'info';
@@ -487,7 +357,6 @@ export function deriveSalonConsensusMatrix(
       statusLabel,
       statusTone,
       consented,
-      blindMasked,
       publicPostCount,
     };
   });

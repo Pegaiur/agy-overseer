@@ -8,9 +8,11 @@ import type {
 import {
   ACTIVE_RUN_STATUSES,
   INCOMPLETE_RUN_STATUSES,
+  buildRunSolicitPostIdMap,
   dedupeStrings,
   pickLatestRun,
   readMemberStr,
+  resolveRunSolicitPostId,
   type VisualTone,
 } from './visual-helpers.ts';
 
@@ -68,42 +70,60 @@ export interface BlockingBlindVisual {
 function resolveBlockingBlindMeta(state: BlockingBlindState): { label: string; tone: VisualTone } {
   switch (state) {
     case 'in_flight':
-      return { label: '征询中等待齐卷', tone: 'info' };
+      return { label: '盲审齐卷中（在途轻提示）', tone: 'info' };
     case 'ready_to_publish':
       return { label: '已齐卷待主对话 publish', tone: 'green' };
     case 'failed_incomplete':
-      return { label: '未齐卷存在失败/中断席位', tone: 'red' };
+      return { label: '缺卷可补跑或显式公开', tone: 'amber' };
   }
 }
 
-function mapNeutralBlindSeatStatus(run: BoardEmbeddedCaseRun | null): {
+function mapBlindSeatStatus(
+  latestRun: BoardEmbeddedCaseRun | null,
+  hasValidSubmission: boolean,
+  hasActiveRun: boolean,
+): {
   status: BlindSeatSubmissionStatus;
   label: string;
   tone: VisualTone;
 } {
-  if (!run) {
-    return { status: 'pending', label: '待命', tone: 'neutral' };
-  }
-  if (run.status === 'completed') {
+  if (hasValidSubmission) {
+    if (hasActiveRun || (latestRun && ACTIVE_RUN_STATUSES.has(latestRun.status))) {
+      return { status: 'submitted', label: '已交卷（重跑中）', tone: 'info' };
+    }
+    if (latestRun && INCOMPLETE_RUN_STATUSES.has(latestRun.status)) {
+      return { status: 'submitted', label: '已交卷（最新尝试异常）', tone: 'amber' };
+    }
     return { status: 'submitted', label: '已交卷', tone: 'green' };
   }
-  if (ACTIVE_RUN_STATUSES.has(run.status)) {
+  if (hasActiveRun) {
     return { status: 'reviewing', label: '评审中', tone: 'info' };
   }
-  if (INCOMPLETE_RUN_STATUSES.has(run.status)) {
+  if (!latestRun) {
+    return { status: 'pending', label: '待命', tone: 'neutral' };
+  }
+  if (latestRun.status === 'completed') {
+    return { status: 'submitted', label: '已交卷', tone: 'green' };
+  }
+  if (INCOMPLETE_RUN_STATUSES.has(latestRun.status)) {
     return { status: 'incomplete', label: '未完成', tone: 'red' };
   }
   return { status: 'pending', label: '待命', tone: 'neutral' };
 }
 
 /**
- * 推导 blockingBlind 齐卷三态进度条（严守盲审零泄漏：仅读取 memberId 与运行中性状态，
- * 绝不读取任何盲审帖正文、preview、outcome、verdict 或 ask_human 选项）。
+ * 推导 blockingBlind 齐卷三态轻提示进度条：
+ * - Case 已结案（closed）或无活跃/未广播阻塞态时返回 null；
+ * - 复用 buildRunSolicitPostIdMap 跨 segment 聚合（兼容无 input 且 triggerPostId: null 的补跑投影）；
+ * - 严格区分「实际交卷态」与「最新尝试状态」：在途重跑显式显示 reviewing/重跑中，已交卷成员主动重跑失败时保持 submitted 并附注最新尝试异常。
  */
 export function deriveBlockingBlindVisual(
-  compact: Pick<BoardCompactCaseProjection, 'blockingBlind' | 'segment'>,
+  compact: Pick<BoardCompactCaseProjection, 'blockingBlind' | 'segment'> & {
+    readonly state?: string;
+  },
   full?: Pick<BoardCaseDetailProjection, 'members' | 'posts' | 'runs'> | null,
 ): BlockingBlindVisual | null {
+  if (compact.state === 'closed') return null;
   const rawState = compact.blockingBlind.state;
   const active = compact.blockingBlind.blocked || rawState !== null;
   if (!active) return null;
@@ -116,11 +136,13 @@ export function deriveBlockingBlindVisual(
   const posts = full?.posts ?? [];
   const members = full?.members ?? [];
   const runs = full?.runs ?? [];
+  const postsById = new Map(posts.map((p) => [p.id, p]));
+  const runSolicitMap = buildRunSolicitPostIdMap(posts, runs);
 
-  // 目标评审席位优先级：solicitPost.toMembers -> role === 'reviewer' 成员 -> triggerPostId === solicitPostId 的 runs
+  // 目标评审席位优先级：solicitPost.toMembers -> role === 'reviewer' 成员 -> solicitPostId 匹配 runs
   let targetSeats: readonly string[] = [];
   if (solicitPostId !== null) {
-    const solicitPost = posts.find((p) => p.id === solicitPostId);
+    const solicitPost = postsById.get(solicitPostId);
     if (solicitPost && Array.isArray(solicitPost.toMembers) && solicitPost.toMembers.length > 0) {
       targetSeats = dedupeStrings(
         solicitPost.toMembers.filter((m): m is string => typeof m === 'string'),
@@ -137,17 +159,29 @@ export function deriveBlockingBlindVisual(
   if (targetSeats.length === 0) {
     const fallbackRuns =
       solicitPostId !== null
-        ? runs.filter((r) => r.triggerPostId === solicitPostId)
+        ? runs.filter((r) => resolveRunSolicitPostId(r, postsById, runSolicitMap) === solicitPostId)
         : runs.filter((r) => r.purpose === 'review');
     targetSeats = dedupeStrings(fallbackRuns.map((r) => r.memberId));
   }
+
+  const solicitReplyPosts =
+    solicitPostId !== null
+      ? posts.filter(
+          (p) =>
+            p.kind === 'reply' &&
+            p.payload['via'] !== 'ask_reply' &&
+            (p.refPostId === solicitPostId || p.payload['solicitPostId'] === solicitPostId),
+        )
+      : [];
+  const solicitHasReplyPosts = solicitReplyPosts.length > 0;
 
   const seats: BlockingBlindSeatProgress[] = targetSeats.map((memberId) => {
     const matchingRuns = runs.filter((r) => {
       if (r.memberId !== memberId) return false;
       if (solicitPostId !== null) {
-        if (typeof r.triggerPostId === 'number') {
-          return r.triggerPostId === solicitPostId;
+        const runSolicitId = resolveRunSolicitPostId(r, postsById, runSolicitMap);
+        if (runSolicitId !== null) {
+          return runSolicitId === solicitPostId;
         }
         return (
           (r.segment === undefined || r.segment === compact.segment) &&
@@ -159,8 +193,26 @@ export function deriveBlockingBlindVisual(
         (r.purpose === 'review' || r.blindPending === true || r.hidden === true)
       );
     });
-    const latestRun = pickLatestRun(matchingRuns);
-    const mapped = mapNeutralBlindSeatStatus(latestRun);
+    const matchingRunIds = new Set(matchingRuns.map((r) => r.runId));
+    const hasReplyPost =
+      solicitPostId !== null &&
+      posts.some(
+        (p) =>
+          p.kind === 'reply' &&
+          p.payload['via'] !== 'ask_reply' &&
+          (p.refPostId === solicitPostId ||
+            p.payload['solicitPostId'] === solicitPostId ||
+            (typeof p.sourceRunId === 'string' && matchingRunIds.has(p.sourceRunId))) &&
+          (p.fromMember === memberId ||
+            (typeof p.sourceRunId === 'string' && matchingRunIds.has(p.sourceRunId))),
+      );
+    const hasCompletedRun = matchingRuns.some((r) => r.status === 'completed');
+    // 若存在答卷帖则以真实有效答卷帖为准；若为纯 runs 轻夹具无答卷帖，则回退 completed 尝试保交卷态
+    const hasValidSubmission = hasReplyPost || (!solicitHasReplyPosts && hasCompletedRun);
+
+    const activeRun = matchingRuns.find((r) => ACTIVE_RUN_STATUSES.has(r.status)) ?? null;
+    const latestRun = activeRun ?? pickLatestRun(matchingRuns);
+    const mapped = mapBlindSeatStatus(latestRun, hasValidSubmission, activeRun !== null);
     return {
       memberId,
       status: mapped.status,
@@ -179,9 +231,9 @@ export function deriveBlockingBlindVisual(
   const meta = resolveBlockingBlindMeta(state);
 
   const steps: readonly BlockingBlindStageStep[] = [
-    { state: 'in_flight', label: '征询中', active: state === 'in_flight' },
+    { state: 'in_flight', label: '盲审齐卷中', active: state === 'in_flight' },
     { state: 'ready_to_publish', label: '已齐卷待 publish', active: state === 'ready_to_publish' },
-    { state: 'failed_incomplete', label: '未齐卷异常', active: state === 'failed_incomplete' },
+    { state: 'failed_incomplete', label: '缺卷可补跑/公开', active: state === 'failed_incomplete' },
   ];
 
   return {

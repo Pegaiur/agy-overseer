@@ -124,9 +124,9 @@
 - [x] **2.4（协议/存储/集成回归校准与 1v1 盲审）** 校准受替代断言并补齐四大核心验收场景（跨案 `sourceRunId` 隔离、`[A, B]` 并发重跑不提前齐卷、`Q1` 失败 → `Q2` 广播后 `Q1` 永不复活、局部 `publish` 后 Worker 仅消费广播选中集 + `salon_blind` 被替代 seed 禁复用 + 临时轮 `input.threadId` 脱敏），完成 Wave 2 的 `gpt-expert` 1v1 盲审。
 
 ### Wave 3 · Track C：看板 UI 瘦身、评审轨跨段修复与原型看样（`@ovsr/ui` + `scripts/ui-preview-scenarios.ts`）
-- [ ] **3.1（前置样板与契约校准）** 确认去遮罩仅复用既有 Run/Case 详情与卡片布局（不引入新布局范式），先更新 `scripts/ui-preview-scenarios.ts` 补齐盲审在途轻提示与 `failed_incomplete` 缺卷直出报告/失败子因场景；提取/独立保留 `blind-visibility.ts:368-498` 的 `ask_human` 解析逻辑。
-- [ ] **3.2（UI 去敌手遮罩瘦身 + 跨段评审轨修复）** 瘦身 `packages/ui/src/blind-visibility.ts` 并清理全部 21 处消费方中的盲审隐藏遮罩分支；修复 `packages/ui/src/review-loop-visuals.ts` 按 `solicitPostId` 聚合跨段评审节点、修复 `packages/ui/src/template-visuals.ts` 区分最新尝试与已交卷态、确保 `packages/ui/src/salon-visuals.ts` 闭案后不回溯活跃盲写提示；严守 `packages/ui/src/index.ts` 精确 29 项公开导出不变。
-- [ ] **3.3（UI 回归、看样预览与 1v1 盲审）** 校准全部受影响 UI 单测与集成测试，运行 `pnpm run ui:preview` 生成 `dev-temp/board-preview.html`（拟新增），完成 Wave 3 的 `gpt-expert` 1v1 盲审。
+- [x] **3.1（前置样板与契约校准）** 确认去遮罩仅复用既有 Run/Case 详情与卡片布局（不引入新布局范式），先更新 `scripts/ui-preview-scenarios.ts` 补齐盲审在途轻提示与 `failed_incomplete` 缺卷直出报告/失败子因场景；提取/独立保留 `blind-visibility.ts:368-498` 的 `ask_human` 解析逻辑。
+- [x] **3.2（UI 去敌手遮罩瘦身 + 跨段评审轨修复）** 瘦身 `packages/ui/src/blind-visibility.ts` 并清理全部 21 处消费方中的盲审隐藏遮罩分支；修复 `packages/ui/src/review-loop-visuals.ts` 按 `solicitPostId` 聚合跨段评审节点、修复 `packages/ui/src/template-visuals.ts` 区分最新尝试与已交卷态、确保 `packages/ui/src/salon-visuals.ts` 闭案后不回溯活跃盲写提示；严守 `packages/ui/src/index.ts` 精确 29 项公开导出不变。
+- [x] **3.3（UI 回归、看样预览与 1v1 盲审）** 校准全部受影响 UI 单测与集成测试，运行 `pnpm run ui:preview` 生成 `dev-temp/board-preview.html`（拟新增），完成 Wave 3 的 `gpt-expert` 1v1 盲审。
 
 ### Wave 4 · Track D：手册规则、4 份活体 Spec 回写与全量门禁
 - [ ] **4.1** 更新 `plugin/rules/AGENTS.md`、`plugin/skills/overseer/SKILL.md` 及 4 份活体 Spec：`docs/specs/drivers.md`、`docs/specs/case-protocol.md`、`docs/specs/kernel-store.md`、`docs/specs/runtime-packaging.md`（含文末 `## 变更决策与待偿债务`）。

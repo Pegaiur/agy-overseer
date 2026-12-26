@@ -5,7 +5,6 @@ import {
   type BoardCompactCaseProjection,
   type BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import { BLIND_MASK_NOTICE } from './blind-visibility.ts';
 import { resolveCaseExitDisplay } from './formatters.ts';
 
 /** 冻结评审依据 unavailable 原因唯一权威映射表（供 review-basis.ts 复用）。 */
@@ -57,7 +56,7 @@ export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> = Object.
   rework_disputed: '返工存在争议',
   ask_human: '等待人工回复',
   awaiting_human: '等待人工决策',
-  blind_review_pending: '盲审未公开，等待齐卷或人工决策',
+  blind_review_pending: '盲审齐卷中，等待齐卷或人工决策',
   invalid_action: '结束动作格式无效',
   action_parse_incomplete: '结束动作解析不完整',
   max_reworks_reached: '已达返工次数上限',
@@ -233,17 +232,13 @@ export function formatCaseExitSummary(
 
 /**
  * 格式化主列表/附庸行 Run 卡片摘要：
- * - blindHidden === true 时恒返回 BLIND_MASK_NOTICE（零 reason/preview/activity 泄漏）；
  * - 活跃 Run 优先 activityText ?? preview；
  * - 终态 completed 优先非空 preview（解除 Store 泛化「执行完成」短路），为空再回退 activityText；
  * - 终态异常（blocked/failed/cancelled/unknown）优先「中文 run.reason + 非泛化 preview」，缺失时回退 activityText。
  */
 export function formatRunCardSummary(
   run: Pick<BoardRunProjection, 'status' | 'reason' | 'activityText' | 'preview' | 'purpose' | 'access'>,
-  blindHidden: boolean,
 ): string {
-  if (blindHidden) return BLIND_MASK_NOTICE;
-
   const activity =
     typeof run.activityText === 'string' && run.activityText.trim().length > 0
       ? run.activityText.trim()

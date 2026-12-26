@@ -117,13 +117,13 @@ test('无碰撞泳道键、活跃全展置顶排序与实时状态统计去重',
   assert.equal(unknownLane.tooltip, '其他记录（缺少会话标识）');
 });
 
-test('OVSR 内部标题派生严禁从盲审隐藏 Run 提取，无非盲审标题时回退短 ID 格式', () => {
+test('OVSR 内部标题派生直接读取 Case/Run 标题（已拆除盲审标题遮罩），缺省时回退短 ID 格式', () => {
   const state = createInitialBoardState();
   state.conversationId = 'aaaaaaaa-1111-2222-3333-444444444444';
   state.cases = [
     makeCase({
       caseId: 'c-blind-only',
-      title: 'BLIND_CASE_SHOULD_NOT_DERIVE',
+      title: 'DIRECT_BLIND_CASE_TITLE',
       state: 'waiting',
       blindReviewPending: true,
       blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 50 },
@@ -132,20 +132,10 @@ test('OVSR 内部标题派生严禁从盲审隐藏 Run 提取，无非盲审标�
   ];
   state.runs = [
     makeRun({
-      runId: 'r-blind-explicit',
-      caseId: 'c-blind-only',
-      status: 'running',
-      hidden: true,
-      blindPending: true,
-      caseTitle: 'SECRET_BLIND_EXPLICIT_TITLE',
-      conversationId: 'aaaaaaaa-1111-2222-3333-444444444444',
-    }),
-    makeRun({
-      runId: 'r-blind-linked',
-      caseId: 'c-blind-only',
-      triggerPostId: 50,
+      runId: 'r-no-title',
+      caseId: 'c-no-title',
       status: 'completed',
-      caseTitle: 'SECRET_BLIND_LINKED_TITLE',
+      caseTitle: null,
       conversationId: 'bbbbbbbb-9999-8888-7777-666666666666',
     }),
     makeRun({
@@ -159,12 +149,12 @@ test('OVSR 内部标题派生严禁从盲审隐藏 Run 提取，无非盲审标�
 
   const lanes = deriveBoardLanes(state);
   const currActive = lanes.activeLanes.find((l) => l.domKey === 'conv:aaaaaaaa-1111-2222-3333-444444444444')!;
-  assert.equal(currActive.derivedTitle, null);
-  assert.equal(currActive.displayTitle, '本会话 · aaaaaaaa');
+  assert.equal(currActive.derivedTitle, 'DIRECT_BLIND_CASE_TITLE');
+  assert.equal(currActive.displayTitle, 'DIRECT_BLIND_CASE_TITLE');
 
-  const linkedHist = lanes.historyLanes.find((l) => l.domKey === 'conv:bbbbbbbb-9999-8888-7777-666666666666')!;
-  assert.equal(linkedHist.derivedTitle, null, '关联 triggerPostId 盲审隐藏 Run 严禁泄漏 caseTitle');
-  assert.equal(linkedHist.displayTitle, 'OVSR · bbbbbbbb');
+  const noTitleHist = lanes.historyLanes.find((l) => l.domKey === 'conv:bbbbbbbb-9999-8888-7777-666666666666')!;
+  assert.equal(noTitleHist.derivedTitle, null);
+  assert.equal(noTitleHist.displayTitle, 'OVSR · bbbbbbbb');
 
   const pubHist = lanes.historyLanes.find((l) => l.domKey === 'conv:cccccccc-0000-0000-0000-000000000000')!;
   assert.equal(pubHist.derivedTitle, '非盲审 Run 派生标题');

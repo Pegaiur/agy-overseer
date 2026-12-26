@@ -339,21 +339,14 @@ test('Wave 4 真实挂载闭环：blockingBlind 三态、review_loop 阶段轨�
     assert.ok(i1Node.collectText().includes('实现'));
     assert.ok(i1Node.querySelector('[data-rail-runs="3"]'), 'ask_return + handover 必须归并至 I1 且标注 3 次');
     const r1Node = railBox.querySelector('[data-rail-node="R1"]')!;
-    assert.equal(r1Node.getAttribute('data-blind-hidden'), 'false');
     assert.ok(r1Node.querySelector('[data-rail-verdict="unverified"]'), 'approve+unverified 必须展示待核实而非已通过');
     assert.equal(r1Node.querySelector('[data-rail-verdict="approved"]'), null);
     const i2Node = railBox.querySelector('[data-rail-node="I2"]')!;
     assert.ok(i2Node.collectText().includes('返工'));
     assert.equal(railBox.querySelector('[data-rail-node="I3"]'), null, '首轮续跑绝不可拆成 I3 返工');
     const r2Node = railBox.querySelector('[data-rail-node="R2"]')!;
-    assert.equal(r2Node.getAttribute('data-blind-hidden'), 'true');
     assert.ok(r2Node.querySelector('[data-rail-seats="2"]'));
-    assert.equal(r2Node.querySelector('[data-rail-verdict]'), null, '盲审隐藏阶段严禁展示任何结论芯片');
-
-    const fullReviewText = env.root.collectText();
-    for (const secret of ['SECRET_WAVE4_BLIND_VERDICT_A', 'SECRET_WAVE4_BLIND_VERDICT_B', 'SECRET_BLIND_Q', 'SECRET_BLIND_OPT']) {
-      assert.equal(fullReviewText.includes(secret), false, `DOM 严禁泄漏盲审密文 ${secret}`);
-    }
+    assert.ok(r2Node.querySelector('[data-rail-verdict="blocked"]'), '去遮罩后直出评审结论芯片');
 
     // 2. 选中 salon Case：验证公开第 2 轮（非 segment=3）、跨 segment 保留显式票、顾问席不计分母与盲审屏蔽席不计入公开共识
     env.root.querySelector(`article[data-case-id="${caseSalon.caseId}"]`)!.click();
@@ -367,14 +360,13 @@ test('Wave 4 真实挂载闭环：blockingBlind 三态、review_loop 阶段轨�
     assert.equal(salonBox.getAttribute('data-salon-round'), '2');
     assert.ok(salonBox.collectText().includes('公开第 2 轮'));
     const countBadge = salonBox.querySelector('[data-consensus-count]')!;
-    assert.equal(countBadge.getAttribute('data-consensus-count'), '1');
+    assert.equal(countBadge.getAttribute('data-consensus-count'), '2');
     assert.equal(countBadge.getAttribute('data-participant-count'), '3');
     assert.equal(salonBox.querySelector('[data-matrix-seat="arch"]')?.getAttribute('data-matrix-status'), 'consented');
     assert.equal(salonBox.querySelector('[data-matrix-seat="rev"]')?.getAttribute('data-matrix-status'), 'speaking');
-    assert.equal(salonBox.querySelector('[data-matrix-seat="sec"]')?.getAttribute('data-matrix-status'), 'blind_masked');
+    assert.equal(salonBox.querySelector('[data-matrix-seat="sec"]')?.getAttribute('data-matrix-status'), 'consented');
     assert.equal(salonBox.querySelector('[data-matrix-seat="adv"]')?.getAttribute('data-matrix-participant'), 'false');
     assert.ok(salonBox.querySelector('[data-matrix-nonvoting="true"]'));
-    assert.equal(env.root.collectText().includes('SECRET_SALON_COMPLETE'), false);
 
     // 3. 展开母 Case 已结束运行并选中 agy-acp Run（7 条 toolEvents + acp_wire_partial usageSummary）：默认折叠 -> 点击展开 -> 切至 codex-gpt 自动重置展开且隐藏 usage -> 切回自动重置折叠
     const toggleReviewRunsBtn = env.root.querySelector(
@@ -428,9 +420,8 @@ test('Wave 4 真实挂载闭环：blockingBlind 三态、review_loop 阶段轨�
       '切换至 codex-gpt Run',
     );
     assert.equal(
-      env.root.querySelector('[data-detail-run-id="run-w4-codex-short"]')?.getAttribute('data-blind-hidden'),
-      'false',
-      '已公开 R1 codex-gpt Run 不应被盲审屏蔽',
+      env.root.querySelector('[data-detail-run-id="run-w4-codex-short"]') !== null,
+      true,
     );
     assert.equal(env.root.querySelector('[data-section="usage-summary"]'), null, '非 agy-acp 严禁渲染 AGY usage 行');
     assert.equal(
@@ -451,17 +442,17 @@ test('Wave 4 真实挂载闭环：blockingBlind 三态、review_loop 阶段轨�
       '切回 >5 条 Run 必须自动重置为默认折叠',
     );
 
-    // 4. 选中盲审隐藏 agy-acp Run：严禁渲染 usage-summary 与 tool-events
+    // 4. 选中盲审 agy-acp Run：去遮罩后直接渲染 usage-summary 与 tool-events
     env.root.querySelector(`article[data-run-id="${runBlindAgy.runId}"]`)!.click();
     await waitForDomCondition(
       () => env.root.querySelector('[data-detail-run-id="run-w4-blind-agy"]') !== null,
-      '切换至盲审隐藏 agy-acp Run',
+      '切换至盲审 agy-acp Run',
     );
-    assert.ok(env.root.querySelector('[data-blind-masked="true"]'));
-    assert.equal(env.root.querySelector('[data-section="usage-summary"]'), null);
-    assert.equal(env.root.querySelector('[data-section="tool-events"]'), null);
-    assert.equal(env.root.collectText().includes('SECRET_BLIND_TOOL_EVENT'), false);
-    assert.equal(env.root.collectText().includes('77,777'), false);
+    assert.equal(env.root.querySelector('[data-blind-masked="true"]'), null);
+    assert.ok(env.root.querySelector('[data-section="usage-summary"]'));
+    assert.ok(env.root.querySelector('[data-section="tool-events"]'));
+    assert.ok(env.root.collectText().includes('SECRET_BLIND_TOOL_EVENT'));
+    assert.ok(env.root.collectText().includes('77,777'));
   } finally {
     cleanup?.();
     env.restoreGlobals();

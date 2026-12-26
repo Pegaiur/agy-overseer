@@ -152,13 +152,11 @@ function emptyToolEventsSummary(): ToolEventsSummary {
 }
 
 /**
- * 归类并汇总单次 Run 的 toolEvents（盲审隐藏时强制返回空；>5 条默认折叠）。
+ * 归类并汇总单次 Run 的 toolEvents（>5 条默认折叠）。
  */
 export function deriveToolEventsSummary(
   run: Pick<BoardRunProjection, 'result'>,
-  blindHidden: boolean,
 ): ToolEventsSummary {
-  if (blindHidden) return emptyToolEventsSummary();
   const rawList = run.result?.['toolEvents'];
   if (!Array.isArray(rawList) || rawList.length === 0) {
     return emptyToolEventsSummary();
@@ -275,14 +273,13 @@ const RATE_METRIC_SPECS: ReadonlyArray<{
 
 /**
  * 推导 agy-acp 的 result.usageSummary 单行只读摘要：
- * - 严格仅当 !blindHidden && run.adapter === 'agy-acp' 且 source 为 acp_wire / acp_wire_partial 时生效；
+ * - 仅当 run.adapter === 'agy-acp' 且 source 为 acp_wire / acp_wire_partial 时生效；
  * - 严格保留 acp_wire_partial 披露，仅渲染实有的有限非负数值字段，缺失一律省略，绝不伪造 0 或美元费用。
  */
 export function deriveAgyUsageSummaryDisplay(
   run: Pick<BoardRunProjection, 'adapter' | 'result'>,
-  blindHidden: boolean,
 ): AgyUsageSummaryDisplay | null {
-  if (blindHidden || run.adapter !== 'agy-acp') return null;
+  if (run.adapter !== 'agy-acp') return null;
   const rawUsage = run.result?.['usageSummary'];
   if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) {
     return null;
@@ -337,13 +334,12 @@ function readOptionalTrimmedString(
 }
 
 /**
- * 提取 Run 降级前的原始状态、原始原因与诊断说明（盲审隐藏时强制短路返回 null）。
+ * 提取 Run 降级前的原始状态、原始原因与诊断说明。
  */
 export function deriveRunDiagnostics(
   run: Pick<BoardRunProjection, 'result'>,
-  blindHidden: boolean,
 ): RunDiagnosticsDisplay | null {
-  if (blindHidden || !run.result) return null;
+  if (!run.result) return null;
   const originalStatus = readOptionalTrimmedString(run.result, 'originalStatus');
   const originalReason = readOptionalTrimmedString(run.result, 'originalReason');
   const diagnosticMessage = readOptionalTrimmedString(run.result, 'diagnosticMessage');

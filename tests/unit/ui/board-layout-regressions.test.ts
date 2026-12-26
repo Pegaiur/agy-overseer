@@ -17,7 +17,6 @@ import {
   type UiElementLike,
   type UiResizeObserverLike,
 } from '@ovsr/ui';
-import { isRunBlindHiddenWithDetail } from '../../../packages/ui/src/blind-visibility.ts';
 import { collectRunWarnings } from '../../../packages/ui/src/formatters.ts';
 import { MemDocument, MemElement, MemWindow } from '../../support/mem-dom.ts';
 import { makeRun as baseMakeRun } from '../../support/ui-fixtures.ts';
@@ -555,7 +554,7 @@ test('窄栏混合视图从活跃 Case 钻入历史 Run 保留来源 Case，直�
   }
 });
 
-test('Run 嵌套 result.warnings/execution.warnings 去重聚合与盲审隐藏态判定', () => {
+test('Run 嵌套 result.warnings/execution.warnings 去重聚合', () => {
   const visibleRun: BoardRunProjection = {
     ...makeRun('run-nested-vis', 'case-nested-1', '2026-12-24T06:00:00.000Z'),
     execution: { warnings: ['exec_warn_dup', 'exec_warn_only'] },
@@ -565,19 +564,10 @@ test('Run 嵌套 result.warnings/execution.warnings 去重聚合与盲审隐藏�
       evidence: [{ kind: 'after', label: 'screenshot-after.png' }],
     },
   };
-  const blindRun: BoardRunProjection = {
-    ...visibleRun,
-    id: 'run-nested-blind',
-    runId: 'run-nested-blind',
-    hidden: true,
-    blindPending: true,
-  };
 
   assert.deepEqual(collectRunWarnings(visibleRun), [
     'result_warn_1',
     'exec_warn_dup',
     'exec_warn_only',
   ]);
-  assert.equal(isRunBlindHiddenWithDetail(visibleRun, null, null), false);
-  assert.equal(isRunBlindHiddenWithDetail(blindRun, null, null), true);
 });

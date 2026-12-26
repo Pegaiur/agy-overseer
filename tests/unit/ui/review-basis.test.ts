@@ -56,28 +56,16 @@ function makePost(
   return baseMakePost(id, 'case-1', kind, payload, { fromMember: 'author', ...extra });
 }
 
-test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、live 写/只读分流、frozen 基线与上版分离、unavailable 中文说明与缺失不伪造', () => {
+test('parseReviewBasis 与 deriveRunReviewBasis：live 写/只读分流、frozen 基线与上版分离、unavailable 中文说明与缺失不伪造', () => {
   assert.equal(parseReviewBasis(null), null);
   assert.equal(parseReviewBasis({ kind: 'unknown' }), null);
   assert.equal(parseReviewBasis({ kind: 'frozen', changedCount: 1 }), null);
 
   // 1. 缺失 reviewBasis 不伪造推断
   const missingRun = makeRun({ runId: 'r-miss', result: {} });
-  assert.equal(deriveRunReviewBasis(missingRun, false), null);
+  assert.equal(deriveRunReviewBasis(missingRun), null);
 
-  // 2. blindHidden === true 严格短路返回 null
-  const blindRun = makeRun({
-    runId: 'r-blind',
-    result: {
-      reviewBasis: {
-        kind: 'unavailable',
-        reason: 'SECRET_REASON',
-      },
-    },
-  });
-  assert.equal(deriveRunReviewBasis(blindRun, true), null);
-
-  // 3. live 写运行 vs 只读运行
+  // 2. live 写运行 vs 只读运行
   const liveWriteRun = makeRun({
     runId: 'r-live-w',
     access: 'write',
@@ -90,7 +78,7 @@ test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、liv
       },
     },
   });
-  const liveWrite = deriveRunReviewBasis(liveWriteRun, false)!;
+  const liveWrite = deriveRunReviewBasis(liveWriteRun)!;
   assert.equal(liveWrite.kind, 'live');
   assert.equal(liveWrite.access, 'write');
   assert.equal(liveWrite.tone, 'amber');
@@ -111,7 +99,7 @@ test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、liv
       },
     },
   });
-  const liveRead = deriveRunReviewBasis(liveReadRun, false)!;
+  const liveRead = deriveRunReviewBasis(liveReadRun)!;
   assert.equal(liveRead.kind, 'live');
   assert.equal(liveRead.access, 'read');
   assert.equal(liveRead.tone, 'info');
@@ -139,7 +127,6 @@ test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、liv
         },
       },
     }),
-    false,
   )!;
   assert.equal(frozenNoChange.kind, 'frozen');
   assert.equal(frozenNoChange.tone, 'amber');
@@ -170,7 +157,6 @@ test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、liv
         },
       },
     }),
-    false,
   )!;
   assert.equal(frozenChanged.tone, 'green');
   assert.equal(frozenChanged.comparisonLabel, '相对上版存在实质变化');
@@ -178,7 +164,6 @@ test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、liv
   // 5. unavailable：不同规范 reason 映射与红/琥珀色区分
   const unavailBase = deriveRunReviewBasis(
     makeRun({ runId: 'r-ua-1', result: { reviewBasis: { kind: 'unavailable', reason: 'missing_baseline_commit' } } }),
-    false,
   )!;
   assert.equal(unavailBase.kind, 'unavailable');
   assert.equal(unavailBase.tone, 'red');
@@ -187,7 +172,6 @@ test('parseReviewBasis 与 deriveRunReviewBasis：blindHidden 严格短路、liv
 
   const unavailTrunc = deriveRunReviewBasis(
     makeRun({ runId: 'r-ua-2', result: { reviewBasis: { kind: 'unavailable', reason: 'comparison_diff_truncated' } } }),
-    false,
   )!;
   assert.equal(unavailTrunc.kind, 'unavailable');
   assert.equal(unavailTrunc.tone, 'amber');
@@ -199,7 +183,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
   // 路 A：unavailable + hasDiff=true + diffBytes > 0 -> 保留 DiffViewer
   const uaBasis = deriveRunReviewBasis(
     makeRun({ runId: 'r1', result: { reviewBasis: { kind: 'unavailable', reason: 'comparison_diff_truncated' } } }),
-    false,
   );
   assert.equal(
     deriveRunDiffTabMode({
@@ -245,7 +228,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
         },
       },
     }),
-    false,
   );
   const b1 = deriveRunDiffTabMode({
     run: { hasDiff: true, access: 'write' },
@@ -275,7 +257,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
         },
       },
     }),
-    false,
   );
   const b2 = deriveRunDiffTabMode({
     run: { hasDiff: true, access: 'write' },
@@ -317,7 +298,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
           },
         },
       }),
-      false,
     ),
     diffTotalBytes: 0,
     diffBufferContent: '',
@@ -354,7 +334,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
           },
         },
       }),
-      false,
     ),
     diffTotalBytes: 0,
     diffBufferContent: '',
@@ -370,7 +349,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
     runDetailLoaded: true,
     reviewBasis: deriveRunReviewBasis(
       makeRun({ runId: 'lw', access: 'write', result: { reviewBasis: { kind: 'live' } } }),
-      false,
     ),
     diffTotalBytes: 0,
     diffBufferContent: '',
@@ -385,7 +363,6 @@ test('deriveRunDiffTabMode：严格三路分流（路 A 可读补丁/未证实 0
     runDetailLoaded: true,
     reviewBasis: deriveRunReviewBasis(
       makeRun({ runId: 'lr', access: 'read', result: { reviewBasis: { kind: 'live' } } }),
-      false,
     ),
     diffTotalBytes: 0,
     diffBufferContent: '',
@@ -650,16 +627,13 @@ test('deriveCaseDeliverySummary：盲审双保险遮罩（含仅 payload.runId �
   })!;
 
   // 公开作者交付绝不因整案 blindReviewPending 被误遮
-  assert.equal(summary.currentDeliveryBlindHidden, false);
   assert.equal(summary.currentDelivery?.postId, 100);
   assert.equal(summary.currentDelivery?.basis?.changedCount, 2);
 
-  // 盲审交付（仅 payload.runId 命中）必须被彻底遮罩，零泄漏
-  assert.equal(summary.latestIneffectiveAttempt?.blindHidden, true);
-  assert.equal(summary.latestIneffectiveAttempt?.basis, null);
-  assert.equal(summary.latestIneffectiveAttempt?.reason, null);
-  assert.equal(summary.latestIneffectiveAttempt?.sourceRunId, null);
-  assert.equal(summary.latestIneffectiveAttempt?.disclosure, null);
+  // 盲审交付去遮罩直出（不再屏蔽 reason / basis / disclosure）
+  assert.equal(summary.latestIneffectiveAttempt?.basis?.kind, 'unavailable');
+  assert.equal(summary.latestIneffectiveAttempt?.reason, 'SECRET_BLIND_REASON');
+  assert.equal(summary.latestIneffectiveAttempt?.sourceRunId, 'run-blind-x');
 
   // postsIncomplete 完整性门禁优先：未到达末页时绝不把旧帖标为当前有效交付或最近尝试
   const incompleteOnly = deriveCaseDeliverySummary({

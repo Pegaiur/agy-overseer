@@ -7,6 +7,11 @@
 
 ## 偏离与调整
 
+- **Wave 3（`case-1372a2a4-6e3c-41c0-b88c-d68af09cd361`，隔离 worktree `wt-abec0b82309d` 并行施工，合流后已立刻删除清理）**：经 2 轮 `gpt-expert`（`codex-gpt` / `gpt-6.3-astra/xhigh`）1v1 盲审收敛并合流至主分支（`worker`：`agy-acp` / `gemini-helium/high`）——
+  - 拆除 `packages/ui` 全量盲审二次遮罩墙、保留并加固 `ask_human` 问题/选项提取，修复 `review-loop-visuals.ts` 跨段无 `input` 补跑 `solicitPostId` 聚合、`template-visuals.ts` 重跑保留已交卷态与 `salon-visuals.ts` 闭案不回溯活跃盲写提示，严守 `packages/ui/src/index.ts` 精确 29 项纯 `.ts` 导出不变；
+  - 合流后就地收口复审遗留 3 项：`blind-visibility.ts` + `CaseDetailView.tsx` + `host-context.ts` 排除 `supersededReply` 并将等待面板 `ask_human` 严格限定于当前活跃 `ask_human` 出点与 `exit.anchor.questionPostIds`（补单测）；`scripts/ui-preview-browser.ts` 拆除离线预览旧遮罩并补齐场景 2 席 A 完整报告产物；清理 `state-merge.ts` 死 `slice.hidden` 分支与 `board.css` 遗留 `.ov-rail-node.is-blind`；
+  - 校准 3 份 Store+UI 联调集成测试（`gate5-board-ui-and-projection.test.ts`、`board-exit-projection-and-stop-guard.test.ts`、`ui-react-wave2-lanes.test.ts`，严格保留临时线程脱敏断言），125/125 UI/联调/架构测试与三层 `typecheck` 全绿，全部文件 `<= 800` 行。
+
 - **Wave 2（`case-508092d3-6c99-4906-8e14-07d69ff30691`）**：经 2 轮 `gpt-expert`（`codex-gpt` / `gpt-6.3-astra/xhigh`）1v1 盲审与最终定点收口完成（`worker`：`agy-acp` / `gemini-helium/high`）——
   - 第 1 轮返工修复普通 `consult` 缺卷等待 `ask_reply`、双 `publish` 入口强绑当前实际 Q/阶段/有效 V、`salon_turn`/`consult` 历史内嵌 `gather.payload.replies` 兼容、消除 `visibility.ts` 逐案 `SELECT state` 与死透传过滤器、双 `publish` 幂等重放保留 `incomplete/missingMembers` 及清完剩余 7 份非 UI 集成测试；
   - 第 2 轮就地收口 `case-prompt.ts` 按真实时间线合并广播选中集与历史公开发言（防止旧长发言挤出最新广播并补 24,576 字符预算回归）、清理 `board-queries.ts`/`board-counts.ts` 筛选期遗留 `ensureBatchVis` 死调用、修正 `wave2-rework-regressions.test.ts` 原 Q 补卷仲裁测试合法 `outcome: "approve"` 并强断言 `rework` `cycle === 1`；

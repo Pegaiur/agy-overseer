@@ -123,21 +123,14 @@ test('Wave 4 加固 1：RunDetailView 渲染非盲审当前活动与原始诊断
   assert.ok(diagOnlyHtml.includes('data-section="run-diagnostics"'));
   assert.ok(diagOnlyHtml.includes('已送达 prompt 但未收到终帧。'));
 
-  // 3. 盲审隐藏 Run 二次屏蔽：严禁渲染 activityText 与任何原始诊断字段
+  // 3. 盲审 Run 去遮罩后直接渲染 activityText 与原始诊断字段
   state.selected = { kind: 'run', id: blindDiagRun.runId };
   state.stateVersion += 1;
   const blindHtml = ui.renderBoardApp(controller);
-  assert.ok(blindHtml.includes('data-blind-masked="true"'));
-  for (const secret of [
-    'SECRET_BLIND_ACTIVITY',
-    'SECRET_BLIND_ORIG_REASON',
-    'SECRET_BLIND_DIAG_MSG',
-    'data-field="activity-text"',
-    'data-section="run-diagnostics"',
-    'data-section="stop-evidence"',
-  ]) {
-    assert.equal(blindHtml.includes(secret), false, `盲审隐藏 Run 严禁渲染 ${secret}`);
-  }
+  assert.equal(blindHtml.includes('data-blind-masked="true"'), false);
+  assert.ok(blindHtml.includes('SECRET_BLIND_ACTIVITY'));
+  assert.ok(blindHtml.includes('SECRET_BLIND_DIAG_MSG'));
+  assert.ok(blindHtml.includes('data-section="run-diagnostics"'));
 
   // 4. Case 占位区 .ov-case-occupancy 保持零 <button>
   state.selected = { kind: 'case', id: occCase.caseId };

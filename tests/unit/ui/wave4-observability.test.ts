@@ -138,6 +138,7 @@ test('blockingBlind 三态进度条：覆盖 in_flight / ready_to_publish / fail
   const vInFlight = deriveBlockingBlindVisual(inFlightCase, inFlightDetail);
   assert.ok(vInFlight);
   assert.equal(vInFlight.state, 'in_flight');
+  assert.equal(vInFlight.stateLabel, '盲审齐卷中（在途轻提示）');
   assert.equal(vInFlight.totalSeats, 3);
   assert.equal(vInFlight.submittedCount, 1);
   assert.equal(vInFlight.inFlightCount, 1);
@@ -154,7 +155,7 @@ test('blockingBlind 三态进度条：覆盖 in_flight / ready_to_publish / fail
   );
   const serialized = JSON.stringify(vInFlight);
   for (const secret of ['SECRET_BLIND_BODY_A', 'SECRET_BLIND_PREVIEW', 'SECRET_Q', 'SECRET_OPT', 'changes_requested']) {
-    assert.equal(serialized.includes(secret), false, `盲审进度条严禁泄漏 ${secret}`);
+    assert.equal(serialized.includes(secret), false, `盲审进度条不混入正文 ${secret}`);
   }
 
   // 2. ready_to_publish：无 toMembers 时回退至 role === 'reviewer' 成员
@@ -196,6 +197,7 @@ test('blockingBlind 三态进度条：覆盖 in_flight / ready_to_publish / fail
   const vFail = deriveBlockingBlindVisual(failCase, failDetail);
   assert.ok(vFail);
   assert.equal(vFail.state, 'failed_incomplete');
+  assert.equal(vFail.stateLabel, '缺卷可补跑或显式公开');
   assert.equal(vFail.submittedCount, 1);
   assert.equal(vFail.incompleteCount, 2);
   assert.equal(vFail.totalSeats, 3);
@@ -207,6 +209,38 @@ test('blockingBlind 三态进度条：覆盖 in_flight / ready_to_publish / fail
       ['rev-z', 'incomplete'],
     ],
   );
+
+  // 4. 闭案返回 null；已交卷成员主动重跑失败时保留 submitted 并附注最新尝试异常，不误降为未交卷
+  assert.equal(
+    deriveBlockingBlindVisual(
+      makeCompactCase({
+        state: 'closed',
+        blindReviewPending: true,
+        blockingBlind: { blocked: true, state: 'failed_incomplete', solicitPostId: 401 },
+      }),
+      failDetail,
+    ),
+    null,
+  );
+  const retryFailDetail = makeDetail(failCase, {
+    posts: [
+      makePost(401, failCase.caseId, 'solicit', { independentReview: true }, { segment: 1, toMembers: ['rev-a', 'rev-b'] }),
+      makePost(402, failCase.caseId, 'reply', { text: 'valid reply from a' }, { segment: 1, fromMember: 'rev-a', refPostId: 401, sourceRunId: 'ra-1' }),
+    ],
+    runs: [
+      { runId: 'ra-1', memberId: 'rev-a', adapter: 'codex-gpt', segment: 1, purpose: 'review', triggerPostId: 401, status: 'completed', updatedAt: '2026-12-25T00:01:00.000Z' },
+      { runId: 'ra-2', memberId: 'rev-a', adapter: 'codex-gpt', segment: 2, purpose: 'review', triggerPostId: 401, status: 'failed', updatedAt: '2026-12-25T00:02:00.000Z' },
+      { runId: 'rb-1', memberId: 'rev-b', adapter: 'hermes-acp', segment: 1, purpose: 'review', triggerPostId: 401, status: 'running', updatedAt: '2026-12-25T00:02:10.000Z' },
+    ],
+  });
+  const vRetryFail = deriveBlockingBlindVisual(failCase, retryFailDetail);
+  assert.ok(vRetryFail);
+  assert.equal(vRetryFail.submittedCount, 1);
+  assert.equal(vRetryFail.incompleteCount, 0);
+  const seatA = vRetryFail.seats.find((s) => s.memberId === 'rev-a')!;
+  assert.equal(seatA.status, 'submitted');
+  assert.equal(seatA.label, '已交卷（最新尝试异常）');
+  assert.equal(seatA.runStatus, 'failed');
 });
 
 test('review_loop 阶段轨：推导 I1→R1→I2→R2、合并同段多席并发评审、展示非盲结论芯片并严格屏蔽盲审阶段结论', () => {
@@ -272,24 +306,150 @@ test('review_loop 阶段轨：推导 I1→R1→I2→R2、合并同段多席并�
 
   const [i1, r1, i2, r2] = rail.nodes;
   assert.equal(i1!.label, '实现');
-  assert.equal(i1!.blindHidden, false);
 
   // R1 已通过 gather 公开：2 席合并，approve + changes_requested 保守合并为需返工
   assert.equal(r1!.seatCount, 2);
-  assert.equal(r1!.blindHidden, false);
   assert.equal(r1!.verdict, 'changes_requested');
   assert.equal(r1!.verdictLabel, '需返工');
 
   assert.equal(i2!.label, '返工');
-  assert.equal(i2!.blindHidden, false);
 
-  // R2 处于盲审保护期：2 席合并，带 🔒 且严禁暴露任何 verdict/结论
+  // R2 已拆除盲审遮罩墙：2 席合并，直接展示待核实（缺 rev-b 回复）
   assert.equal(r2!.seatCount, 2);
-  assert.equal(r2!.blindHidden, true);
-  assert.equal(r2!.verdict, null);
-  assert.equal(r2!.verdictLabel, null);
-  assert.equal(JSON.stringify(r2).includes('SECRET_R2_TEXT'), false);
-  assert.equal(JSON.stringify(r2).includes('changes_requested'), false);
+  assert.equal(r2!.verdict, 'unverified');
+  assert.equal(r2!.verdictLabel, '待核实');
+});
+
+test('review_loop 真实跨段补跑形态（无 input、triggerPostId=null）：经 control(resume) 与 note 映射不拆裂且交卷进度显示重跑中', () => {
+  const c = makeCompactCase({
+    template: 'review_loop',
+    segment: 2,
+    state: 'running',
+    activeRunCount: 1,
+    blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 10 },
+  });
+  const detail = makeDetail(c, {
+    members: [
+      { id: 'author', role: 'author' },
+      { id: 'rev-a', role: 'reviewer' },
+      { id: 'rev-b', role: 'reviewer' },
+    ],
+    posts: [
+      makePost(10, c.caseId, 'solicit', { stage: 'review', independentReview: true }, { segment: 1, toMembers: ['rev-a', 'rev-b'] }),
+      makePost(
+        11,
+        c.caseId,
+        'reply',
+        { parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approve' } } },
+        { segment: 1, fromMember: 'rev-a', refPostId: 10, sourceRunId: 'run-a-ok' },
+      ),
+      makePost(
+        15,
+        c.caseId,
+        'control',
+        { action: 'resume', plan: { reuseSolicitPostId: 10 } },
+        { segment: 2, fromMember: null, receipt: { runIds: ['run-b-retry-live'] } },
+      ),
+      makePost(16, c.caseId, 'note', { reuseSolicitPostId: 10 }, { segment: 2, fromMember: 'host' }),
+    ],
+    runs: [
+      { runId: 'run-i1', memberId: 'author', adapter: 'agy-acp', segment: 1, purpose: 'implement', status: 'completed', createdAt: '2026-12-25T00:01:00.000Z' },
+      { runId: 'run-a-ok', memberId: 'rev-a', adapter: 'codex-gpt', segment: 1, purpose: 'review', triggerPostId: 10, status: 'completed', createdAt: '2026-12-25T00:02:00.000Z' },
+      { runId: 'run-b-fail', memberId: 'rev-b', adapter: 'hermes-acp', segment: 1, purpose: 'review', triggerPostId: 10, status: 'failed', createdAt: '2026-12-25T00:02:05.000Z' },
+      // 真实投影：无 input、triggerPostId=null（经 control(resume) receipt.runIds 归属原 Q10）
+      { runId: 'run-b-retry-live', memberId: 'rev-b', adapter: 'hermes-acp', segment: 2, purpose: 'review', triggerPostId: null, status: 'running', createdAt: '2026-12-25T00:04:00.000Z' },
+    ],
+  });
+
+  // 1) 阶段轨不拆裂为 R1/R2，保持单一 R1 节点且处于 running
+  const railInFlight = deriveReviewLoopRail(c, detail)!;
+  assert.deepEqual(railInFlight.nodes.map((n) => n.code), ['I1', 'R1']);
+  assert.equal(railInFlight.nodes[1]!.runCount, 3);
+  assert.equal(railInFlight.nodes[1]!.status, 'running');
+
+  // 2) 交卷进度将正在重跑的 rev-b 准确显示为 reviewing（而非误停留在 incomplete）
+  const blindInFlight = deriveBlockingBlindVisual(c, detail)!;
+  const seatB = blindInFlight.seats.find((s) => s.memberId === 'rev-b')!;
+  assert.equal(seatB.status, 'reviewing');
+  assert.equal(seatB.label, '评审中');
+  assert.equal(seatB.runStatus, 'running');
+
+  // 3) 若补跑完成并交回 approve（仍无 input、triggerPostId=null，仅经 reply refPostId=10 / note 关联）
+  const settledCase = makeCompactCase({
+    template: 'review_loop',
+    segment: 2,
+    state: 'waiting',
+    blockingBlind: { blocked: false, state: 'ready_to_publish', solicitPostId: 10 },
+  });
+  const settledDetail = makeDetail(settledCase, {
+    ...detail,
+    posts: [
+      ...detail.posts,
+      makePost(
+        18,
+        c.caseId,
+        'reply',
+        { parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approve' } } },
+        { segment: 2, fromMember: 'rev-b', refPostId: 10, sourceRunId: 'run-b-retry-live' },
+      ),
+    ],
+    runs: [
+      detail.runs[0]!,
+      detail.runs[1]!,
+      detail.runs[2]!,
+      { runId: 'run-b-retry-live', memberId: 'rev-b', adapter: 'hermes-acp', segment: 2, purpose: 'review', triggerPostId: null, status: 'completed', createdAt: '2026-12-25T00:04:00.000Z' },
+      // 模拟经 note 帖（triggerPostId=16）发起的 rev-a 主动重跑失败，不得降级已有效 approve
+      { runId: 'run-a-note-fail', memberId: 'rev-a', adapter: 'codex-gpt', segment: 2, purpose: 'review', triggerPostId: 16, status: 'failed', createdAt: '2026-12-25T00:05:00.000Z' },
+    ],
+  });
+  const railSettled = deriveReviewLoopRail(settledCase, settledDetail)!;
+  assert.deepEqual(railSettled.nodes.map((n) => n.code), ['I1', 'R1']);
+  assert.equal(railSettled.nodes[1]!.runCount, 4);
+  assert.equal(railSettled.nodes[1]!.verdict, 'approved');
+});
+
+test('review_loop 跨段同 solicitPostId 聚合不拆裂，历史失败 Run 不得降级已有有效答卷或已通过同 Q', () => {
+  const c = makeCompactCase({ template: 'review_loop', segment: 2 });
+  const detail = makeDetail(c, {
+    members: [
+      { id: 'author', role: 'author' },
+      { id: 'rev-a', role: 'reviewer' },
+      { id: 'rev-b', role: 'reviewer' },
+    ],
+    posts: [
+      makePost(10, c.caseId, 'solicit', { stage: 'review', independentReview: true }, { segment: 1, toMembers: ['rev-a', 'rev-b'] }),
+      makePost(
+        11,
+        c.caseId,
+        'reply',
+        { parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approve' } } },
+        { segment: 1, fromMember: 'rev-a', refPostId: 10, sourceRunId: 'run-a-ok' },
+      ),
+      makePost(
+        12,
+        c.caseId,
+        'reply',
+        { parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approve' } } },
+        { segment: 2, fromMember: 'rev-b', refPostId: 10, sourceRunId: 'run-b-retry-ok' },
+      ),
+    ],
+    runs: [
+      { runId: 'run-i1', memberId: 'author', adapter: 'agy-acp', segment: 1, purpose: 'implement', status: 'completed', createdAt: '2026-12-25T00:01:00.000Z' },
+      { runId: 'run-a-ok', memberId: 'rev-a', adapter: 'codex-gpt', segment: 1, purpose: 'review', triggerPostId: 10, status: 'completed', createdAt: '2026-12-25T00:02:00.000Z', updatedAt: '2026-12-25T00:02:30.000Z' },
+      { runId: 'run-b-fail', memberId: 'rev-b', adapter: 'hermes-acp', segment: 1, purpose: 'review', triggerPostId: 10, status: 'failed', createdAt: '2026-12-25T00:02:05.000Z', updatedAt: '2026-12-25T00:02:20.000Z' },
+      // 跨段 seg=2 原 Q10 补跑成功（rev-b）与主动重跑失败（rev-a，不产生新答卷，旧 approve 仍有效）
+      { runId: 'run-b-retry-ok', memberId: 'rev-b', adapter: 'hermes-acp', segment: 2, purpose: 'review', triggerPostId: 10, status: 'completed', createdAt: '2026-12-25T00:04:00.000Z', updatedAt: '2026-12-25T00:04:30.000Z', input: { turnContext: { solicitPostId: 10 } } } as BoardCaseDetailProjection['runs'][number],
+      { runId: 'run-a-retry-fail', memberId: 'rev-a', adapter: 'codex-gpt', segment: 2, purpose: 'review', triggerPostId: 10, status: 'failed', createdAt: '2026-12-25T00:04:05.000Z', updatedAt: '2026-12-25T00:04:20.000Z', input: { turnContext: { solicitPostId: 10 } } } as BoardCaseDetailProjection['runs'][number],
+    ],
+  });
+
+  const rail = deriveReviewLoopRail(c, detail)!;
+  assert.deepEqual(rail.nodes.map((n) => n.code), ['I1', 'R1']);
+  const r1 = rail.nodes[1]!;
+  assert.equal(r1.seatCount, 2);
+  assert.equal(r1.runCount, 4);
+  assert.equal(r1.verdict, 'approved');
+  assert.equal(r1.verdictLabel, '已通过');
 });
 
 test('salon 席位共识矩阵：区分 unanimous/explicit、统计最新段与公开帖数并阻断盲审帖计入公开共识', () => {
@@ -348,16 +508,16 @@ test('salon 席位共识矩阵：区分 unanimous/explicit、统计最新段与�
   assert.equal(matrix.currentRound, 2);
   assert.equal(matrix.roundLabel, '公开第 2 轮');
   assert.equal(matrix.totalParticipants, 5);
-  assert.equal(matrix.consentedCount, 1, '盲审隐藏帖的 complete 绝不可计入公开共识数');
+  assert.equal(matrix.consentedCount, 2);
 
   const byId = new Map(matrix.rows.map((r) => [r.memberId, r]));
   assert.equal(byId.get('arch')?.status, 'consented');
   assert.equal(byId.get('arch')?.publicPostCount, 2);
   assert.equal(byId.get('rev')?.status, 'spoken');
   assert.equal(byId.get('ops')?.status, 'speaking');
-  assert.equal(byId.get('sec')?.status, 'blind_masked');
-  assert.equal(byId.get('sec')?.consented, false);
-  assert.equal(byId.get('sec')?.publicPostCount, 0);
+  assert.equal(byId.get('sec')?.status, 'consented');
+  assert.equal(byId.get('sec')?.consented, true);
+  assert.equal(byId.get('sec')?.publicPostCount, 1);
   assert.equal(byId.get('qa')?.status, 'error');
 
   // 默认配置缺省时为全员一致 (unanimous)
@@ -369,7 +529,7 @@ test('salon 席位共识矩阵：区分 unanimous/explicit、统计最新段与�
   assert.equal(defaultSalon?.rows[0]?.status, 'waiting');
 });
 
-test('toolEvents 归类折叠轨迹：5 类稳定归类、防路径误判、>5 默认折叠阈值与盲审强制置空', () => {
+test('toolEvents 归类折叠轨迹：5 类稳定归类、防路径误判与 >5 默认折叠阈值', () => {
   assert.equal(TOOL_EVENTS_COLLAPSE_THRESHOLD, 5);
 
   const fiveEvents = [
@@ -379,7 +539,7 @@ test('toolEvents 归类折叠轨迹：5 类稳定归类、防路径误判、>5 �
     { title: 'mcp:ovsr-peer/ask_peer reviewer', status: 'failed' },
     { title: 'custom_telemetry_flush', status: 'ok' },
   ];
-  const sum5 = deriveToolEventsSummary(makeRunSlice({ result: { toolEvents: fiveEvents } }), false);
+  const sum5 = deriveToolEventsSummary(makeRunSlice({ result: { toolEvents: fiveEvents } }));
   assert.equal(sum5.totalCount, 5);
   assert.equal(sum5.defaultCollapsed, false, '5 条及以下默认展开');
   assert.equal(sum5.completedCount, 3);
@@ -399,17 +559,12 @@ test('toolEvents 归类折叠轨迹：5 类稳定归类、防路径误判、>5 �
   assert.equal(sum5.groups.find((g) => g.category === 'file')?.events[0]?.title, 'read_file packages/mcp/src/server.ts');
 
   const sixEvents = [...fiveEvents, { title: 'write_file packages/ui/src/a.ts', status: 'completed' }];
-  const sum6 = deriveToolEventsSummary(makeRunSlice({ result: { toolEvents: sixEvents } }), false);
+  const sum6 = deriveToolEventsSummary(makeRunSlice({ result: { toolEvents: sixEvents } }));
   assert.equal(sum6.totalCount, 6);
   assert.equal(sum6.defaultCollapsed, true, '超过 5 条默认折叠');
-
-  // 盲审隐藏强制返回空
-  const sumBlind = deriveToolEventsSummary(makeRunSlice({ result: { toolEvents: sixEvents } }), true);
-  assert.equal(sumBlind.totalCount, 0);
-  assert.deepEqual(sumBlind.groups, []);
 });
 
-test('agy-acp usageSummary：严守适配器与盲审门槛、突出 acp_wire_partial、真实 0 保留且缺省严禁伪造 0 或费用', () => {
+test('agy-acp usageSummary：严守适配器门槛、突出 acp_wire_partial、真实 0 保留且缺省严禁伪造 0 或费用', () => {
   const partialUsage = {
     source: 'acp_wire_partial',
     inputTokens: 12000,
@@ -422,7 +577,6 @@ test('agy-acp usageSummary：严守适配器与盲审门槛、突出 acp_wire_pa
 
   const display = deriveAgyUsageSummaryDisplay(
     makeRunSlice({ adapter: 'agy-acp', result: { usageSummary: partialUsage } }),
-    false,
   );
   assert.ok(display);
   assert.equal(display.source, 'acp_wire_partial');
@@ -454,7 +608,6 @@ test('agy-acp usageSummary：严守适配器与盲审门槛、突出 acp_wire_pa
         },
       },
     }),
-    false,
   );
   assert.ok(fullDisplay);
   assert.equal(fullDisplay.isPartial, false);
@@ -462,25 +615,21 @@ test('agy-acp usageSummary：严守适配器与盲审门槛、突出 acp_wire_pa
   assert.ok(fullDisplay.metrics.some((m) => m.key === 'firstStepCacheHitRate' && m.valueText === '50.0%'));
   assert.ok(fullDisplay.metrics.some((m) => m.key === 'cacheDropCount' && m.valueText === '0'));
 
-  // 非 agy-acp、盲审隐藏、非法 source、非法/空字段一律返回 null
+  // 非 agy-acp、非法 source、非法/空字段一律返回 null
   assert.equal(
-    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'codex-gpt', result: { usageSummary: partialUsage } }), false),
+    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'codex-gpt', result: { usageSummary: partialUsage } })),
     null,
   );
   assert.equal(
-    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'hermes-acp', result: { usageSummary: partialUsage } }), false),
+    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'hermes-acp', result: { usageSummary: partialUsage } })),
     null,
   );
   assert.equal(
-    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'agy-acp', result: { usageSummary: partialUsage } }), true),
+    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'agy-acp', result: { usageSummary: { source: 'estimated', inputTokens: 10 } } })),
     null,
   );
   assert.equal(
-    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'agy-acp', result: { usageSummary: { source: 'estimated', inputTokens: 10 } } }), false),
-    null,
-  );
-  assert.equal(
-    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'agy-acp', result: { usageSummary: { source: 'acp_wire', inputTokens: -5, cacheHitRate: 1.5 } } }), false),
+    deriveAgyUsageSummaryDisplay(makeRunSlice({ adapter: 'agy-acp', result: { usageSummary: { source: 'acp_wire', inputTokens: -5, cacheHitRate: 1.5 } } })),
     null,
   );
 });

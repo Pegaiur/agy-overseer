@@ -2,16 +2,12 @@
 
 import type {
   BoardCaseDetailProjection,
-  BoardCompactCaseProjection,
   BoardEmbeddedCaseRun,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHidden, type UiBlindHiddenSets } from '../blind-visibility.ts';
 import { formatRunStatusLabel, parseTimestampMs } from '../formatters.ts';
 
 export interface CaseSeatCardsProps {
-  readonly compact: BoardCompactCaseProjection;
   readonly full: BoardCaseDetailProjection;
-  readonly blindSets: UiBlindHiddenSets;
 }
 
 function readSeatStr(m: Readonly<Record<string, unknown>>, keys: readonly string[]): string | null {
@@ -50,7 +46,7 @@ function seatStatusDotClass(status: string | null): string {
   return 'dot-muted';
 }
 
-export function CaseSeatCards({ compact, full, blindSets }: CaseSeatCardsProps) {
+export function CaseSeatCards({ full }: CaseSeatCardsProps) {
   if (full.members.length === 0) return null;
 
   return (
@@ -69,10 +65,6 @@ export function CaseSeatCards({ compact, full, blindSets }: CaseSeatCardsProps) 
           const inlinePeer = m['inlinePeer'] === true;
           const latestRun = resolveLatestMemberRun(full.runs, id);
           const latestStatus = latestRun?.status ?? null;
-          const latestBlind = latestRun
-            ? blindSets.hiddenRunIds.has(latestRun.runId) ||
-              isRunBlindHidden(latestRun, compact, blindSets.unpublishedSolicitIds)
-            : false;
 
           return (
             <div key={id} className="ov-seat-card" data-seat-id={id}>
@@ -84,7 +76,6 @@ export function CaseSeatCards({ compact, full, blindSets }: CaseSeatCardsProps) 
                 <span className="ov-seat-status" data-seat-status={latestStatus ?? 'idle'}>
                   <span className={`ov-status-dot ${seatStatusDotClass(latestStatus)}`} aria-hidden="true" />
                   <span>{latestStatus ? formatRunStatusLabel(latestStatus) : '待命'}</span>
-                  {latestBlind ? <span aria-label="盲审屏蔽">🔒</span> : null}
                 </span>
               </div>
               <div className="ov-chips">

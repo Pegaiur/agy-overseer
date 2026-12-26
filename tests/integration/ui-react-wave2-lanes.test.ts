@@ -230,7 +230,7 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
     assert.equal(env.root.querySelector(`article[data-case-id="${olderHistCase.caseId}"]`), null, '更早历史泳道默认折叠');
     assert.equal(env.root.querySelector(`article[data-case-id="${unknownHistCase.caseId}"]`), null, '其他记录默认折叠');
 
-    // 3. 盲审 Run 双重封堵：混合视图下折叠于母 Case 附庸清单内零泄漏，切运行视图独立卡片同样零标题泄漏且保留公开模板徽章与 sN
+    // 3. 盲审 Run 去遮罩直出：混合视图折叠于母 Case 附庸清单、运行视图独立卡片均直接展示标题与公开模板徽章与 s2，无 data-blind-hidden 遮罩墙
     const toggleBlindRunsBtn = env.root.querySelector(
       `button[data-action="toggle-case-runs"][data-case-id="${blindCase.caseId}"]`,
     )!;
@@ -242,13 +242,11 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
     );
     const nestedBlindRow = env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)!;
     assert.equal(nestedBlindRow.getAttribute('data-nested-run'), 'true');
-    assert.equal(nestedBlindRow.getAttribute('data-blind-hidden'), 'true');
+    assert.equal(nestedBlindRow.getAttribute('data-blind-hidden'), null);
     const nestedBlindText = nestedBlindRow.collectText();
     assert.ok(nestedBlindText.includes('s2'));
-    assert.equal(nestedBlindText.includes('SECRET_BLIND_CASE_TITLE_NEVER_RENDER'), false);
-    assert.equal(nestedBlindText.includes('SHOULD_NOT_LEAK_ON_BLIND_RUN_CARD'), false);
 
-    // 切至纯「运行」视图验证独立 Run 卡仍保留公开模板徽章与 s2 且零标题泄漏，再切回「混合」视图
+    // 切至纯「运行」视图验证独立盲审 Run 卡直接展示模板徽章、s2 与归属协作标题，再切回「混合」视图
     env.root.querySelector('button[data-view-mode="runs"]')!.click();
     await waitForDomCondition(
       () =>
@@ -257,12 +255,10 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
       '切换运行视图渲染独立盲审 Run 卡',
     );
     const blindRunCard = env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)!;
-    assert.equal(blindRunCard.getAttribute('data-blind-hidden'), 'true');
+    assert.equal(blindRunCard.getAttribute('data-blind-hidden'), null);
     const blindCardText = blindRunCard.collectText();
     assert.ok(blindCardText.includes('评审闭环') && blindCardText.includes('s2'));
-    assert.equal(blindCardText.includes('SECRET_BLIND_CASE_TITLE_NEVER_RENDER'), false);
-    assert.equal(blindCardText.includes('SHOULD_NOT_LEAK_ON_BLIND_RUN_CARD'), false);
-    assert.equal(blindRunCard.querySelector('[data-run-case-title="true"]'), null);
+    assert.ok(blindRunCard.querySelector('[data-run-case-title="true"]'));
     env.root.querySelector('button[data-view-mode="mixed"]')!.click();
     await waitForDomCondition(
       () => Boolean(env.root.querySelector(`article[data-case-id="${activeCurrCase.caseId}"]`)),

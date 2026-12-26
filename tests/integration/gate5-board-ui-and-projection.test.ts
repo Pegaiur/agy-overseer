@@ -245,10 +245,8 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
       assert.equal(card.getAttribute('data-exit-class'), expectedClass);
     }
 
-    // 验证全屏文本绝不泄露盲审正文或临时线程 ID
+    // 独立验证临时线程 ID 绝不泄露（盲审去遮罩不影响临时线程脱敏）
     const initialText = domEnv.root.collectText();
-    assert.equal(initialText.includes('SECRET_BLIND_PREVIEW'), false);
-    assert.equal(initialText.includes('SECRET_ACTIVITY_TEXT'), false);
     assert.equal(initialText.includes('thr_ephem_hidden_9999'), false);
 
     // 验证真实展开母协作已结束运行折叠条后，点击嵌套临时线程 Run 详情切换到 run-ephem-g5、渲染「临时轮」徽章且绝不亮「打开现场」按钮、绝不暴露 threadId
@@ -277,7 +275,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     );
     assert.equal(ephemDetailText.includes('thr_ephem_hidden_9999'), false);
 
-    // 2. 真实点击 case-ruling（盲审）验证概览、时间线与运行 Tab 真实切换、内容节点就绪且绝不泄露答卷正文
+    // 2. 真实点击 case-ruling（盲审去遮罩）验证概览、时间线与运行 Tab 真实切换、正文与预览直出且保留 triggerPostId
     const rulingCard = domEnv.root.querySelector('article[data-case-id="case-ruling"]');
     assert.ok(rulingCard);
     rulingCard.click();
@@ -300,14 +298,14 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
         tab: 'timeline',
         ready: () =>
           Boolean(domEnv.root.querySelector('[data-detail-case-id="case-ruling"] .ov-case-post-list')) &&
-          (domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')?.collectText() ?? '').includes('请盲审'),
+          (domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')?.collectText() ?? '').includes('SECRET_BLIND_POST_BODY'),
       },
       {
         tab: 'runs',
-        ready: () =>
-          domEnv.root
-            .querySelector('[data-detail-case-id="case-ruling"] [data-embedded-run-id="run-blind-g5"]')
-            ?.getAttribute('data-blind-hidden') === 'true',
+        ready: () => {
+          const el = domEnv.root.querySelector('[data-detail-case-id="case-ruling"] [data-embedded-run-id="run-blind-g5"]');
+          return Boolean(el) && el!.getAttribute('data-blind-hidden') === null;
+        },
       },
     ];
     for (const { tab, ready } of tabExpectations) {
@@ -318,9 +316,6 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
         () => tabBtn.getAttribute('aria-selected') === 'true' && ready(),
         `切换 case-ruling ${tab} Tab 并渲染对应内容`,
       );
-      const detailText = domEnv.root.querySelector('[data-detail-case-id="case-ruling"]')!.collectText();
-      assert.equal(detailText.includes('SECRET_BLIND_POST_BODY'), false, `盲审 Case(${tab}) 绝不得泄露答卷正文`);
-      assert.equal(detailText.includes('SECRET_BLIND_PREVIEW'), false);
     }
     const rulingDetailResp = await callMcpTool(mcp, 48, 'overseer_board_detail', { caseId: 'case-ruling' });
     const rulingEmbeddedRuns = (

@@ -286,27 +286,25 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   const s1CaseH3 = makeCase(nowMs, { caseId: 'case-dual-hist-3', template: 'review_loop', title: '静态包 11 文件白名单核对（第 2 页）', state: 'closed', revision: 6, conversationId: 'b42e91f0-demo-02', exit: { class: 'converged', reason: 'review_approved', suggestedActions: [] }, updatedAt: isoAt(nowMs, -5000) });
   const s1CaseH4 = makeCase(nowMs, { caseId: 'case-dual-hist-4', template: 'consult', title: '旧会话中断归档（第 2 页）', state: 'closed', revision: 2, conversationId: 'b42e91f0-demo-02', exit: { class: 'interrupted', reason: 'user_cancelled', suggestedActions: [] }, updatedAt: isoAt(nowMs, -7200) });
 
-  // 2. 盲审屏蔽待决策（awaiting_human）
+  // 2. 盲审在途轻提示（进度条轻提示 + 已完成成员报告直出 + 在途成员实时活动/工具轨迹直出）
   const s2Ws = makeWs('ws-s2', '/demo-workspace/worktrees/case-blind-01', demoRepo, 'case-blind-01', null, 'worktree', nowMs);
   const s2Case = makeCase(nowMs, {
-    caseId: 'case-blind-01', template: 'review_loop', title: '独立双盲审对齐与待人工决策',
-    state: 'waiting', reason: 'awaiting_human', revision: 4, segment: 2, activeRunCount: 0,
-    blindReviewPending: true, blockingBlind: { blocked: true, state: 'ready_to_publish', solicitPostId: 202 },
-    exit: { class: 'needs_ruling', reason: 'awaiting_human', segment: 2, revision: 4, activeRunCount: 0, suggestedActions: ['resume:publish', 'resume:rework', 'close'] },
+    caseId: 'case-blind-01', template: 'review_loop', title: '独立双盲审齐卷中（轻提示直出）',
+    state: 'running', reason: null, revision: 4, segment: 2, activeRunCount: 1,
+    blindReviewPending: true, blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 202 },
     updatedAt: isoAt(nowMs, -40),
   });
   const s2RunPub = makeRun(nowMs, { runId: 'run-blind-author-1', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: s2Case.title, segment: 1, triggerPostId: 201, memberId: 'author', adapter: 'agy-acp', status: 'completed', startedAt: isoAt(nowMs, -600), endedAt: isoAt(nowMs, -320), updatedAt: isoAt(nowMs, -320), preview: '已完成初稿实现并交付独立盲审' });
-  const s2RunBlindA = makeRun(nowMs, { runId: 'run-blind-review-a', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: null, segment: 2, triggerPostId: 202, memberId: 'reviewer-a', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', hidden: true, blindPending: true, visibilityReason: 'blind_review_pending', hasReport: true, reportBytes: 4096, reportPath: '/demo-workspace/secret/blind-a.md', preview: '[敏感盲审正文：不应在齐卷公开前暴露]', startedAt: isoAt(nowMs, -260), endedAt: isoAt(nowMs, -120), updatedAt: isoAt(nowMs, -120) });
-  const s2RunBlindB = makeRun(nowMs, { runId: 'run-blind-review-b', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: null, segment: 2, triggerPostId: 202, memberId: 'reviewer-b', adapter: 'hermes-acp', purpose: 'review', access: 'read', status: 'completed', hasReport: true, reportBytes: 3200, reportPath: '/demo-workspace/secret/blind-b.md', preview: '[靠 triggerPostId=202 关联屏蔽的盲审正文]', startedAt: isoAt(nowMs, -250), endedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -95) });
+  const s2RunBlindA = makeRun(nowMs, { runId: 'run-blind-review-a', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: s2Case.title, segment: 2, triggerPostId: 202, memberId: 'reviewer-a', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', ephemeral: true, canOpenScene: false, hasReport: true, reportBytes: 1280, reportPath: '/demo-workspace/runs/run-blind-review-a/report.md', reportPreview: '### 盲审席 A 评审报告\n- 核心边界检查通过，建议补充跨段重试单测。', preview: '已完成独立评审：建议补充跨段重试单测', startedAt: isoAt(nowMs, -260), endedAt: isoAt(nowMs, -120), updatedAt: isoAt(nowMs, -120) });
+  const s2RunBlindB = makeRun(nowMs, { runId: 'run-blind-review-b', caseId: s2Case.caseId, caseTemplate: 'review_loop', caseTitle: s2Case.title, segment: 2, triggerPostId: 202, memberId: 'reviewer-b', adapter: 'hermes-acp', purpose: 'review', access: 'read', status: 'running', ephemeral: true, canStop: true, canOpenScene: false, activityText: '正在核验 template-visuals 交卷态与跨段聚合逻辑…', preview: '在途评审中：已读取 3 份核心模块', result: { toolEvents: [{ title: 'read_file packages/ui/src/template-visuals.ts', status: 'completed' }, { title: 'read_file packages/ui/src/review-loop-visuals.ts', status: 'running' }] }, startedAt: isoAt(nowMs, -120), updatedAt: isoAt(nowMs, -10) });
   const s2Posts: readonly BoardPostProjection[] = [
     makePost(nowMs, { id: 201, caseId: s2Case.caseId, segment: 1, kind: 'brief', toMembers: ['author'], createdAt: isoAt(nowMs, -610), payload: { text: '先提交实现方案，再由 `reviewer-a` 与 `reviewer-b` 开展独立盲审。' } }),
     makePost(nowMs, { id: 2011, caseId: s2Case.caseId, segment: 1, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -580), payload: { action: 'dispatch', text: '系统控制记录：Segment #1 派发 author 开始初稿实现。' } }),
     makePost(nowMs, { id: 2012, caseId: s2Case.caseId, segment: 1, kind: 'reply', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -320), payload: { text: '已完成初稿实现并自测通过。', parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approved' } } } }),
-    makePost(nowMs, { id: 202, caseId: s2Case.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer-a', 'reviewer-b'], createdAt: isoAt(nowMs, -280), payload: { independentReview: true, text: '已发起独立盲审征询（齐卷广播前所有答卷严格屏蔽）。' } }),
+    makePost(nowMs, { id: 202, caseId: s2Case.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer-a', 'reviewer-b'], createdAt: isoAt(nowMs, -280), payload: { independentReview: true, text: '已发起独立盲审征询（Worker 侧物理隔离，看板直接展示进度与报告）。' } }),
     makePost(nowMs, { id: 2021, caseId: s2Case.caseId, segment: 2, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -275), payload: { action: 'solicit_dispatched', text: '系统控制记录：Segment #2 独立盲审征询已投递至两位评审席。' } }),
-    makePost(nowMs, { id: 203, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-a', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindA.runId, hidden: true, blindPending: true, createdAt: isoAt(nowMs, -120), payload: { text: '【机密盲审意见 A：未广播前严禁展示】', parsedAction: { ok: true, action: { action: 'review', outcome: 'changes_requested' } } } }),
-    makePost(nowMs, { id: 204, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-b', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindB.runId, createdAt: isoAt(nowMs, -95), payload: { text: '【机密盲审意见 B：无显式 hidden 也须关联屏蔽】', parsedAction: { ok: true, action: { action: 'ask_human', question: '【机密盲审提问】', options: ['绝不泄露选项'] } } } }),
-    makePost(nowMs, { id: 205, caseId: s2Case.caseId, segment: 2, kind: 'question', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -45), payload: { kind: 'ask_human', question: '两位评审均已提交独立盲审答卷。是否立即执行 **公开答卷（publish）**，或在公开前先补充边界用例？', options: [{ label: '立即公开盲审答卷', description: '广播两位评审意见并进入汇总结算' }, { label: '先补充边界单测再公开', description: '在当前工作树补齐回归用例后复核' }, '暂缓公开，等待人工补充需求'] } }),
+    makePost(nowMs, { id: 203, caseId: s2Case.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-a', toMembers: ['host'], refPostId: 202, sourceRunId: s2RunBlindA.runId, createdAt: isoAt(nowMs, -120), payload: { text: '席 A 报告直出：核心边界检查通过，建议补充跨段同 `solicitPostId` 重试单测。', parsedAction: { ok: true, action: { action: 'complete', outcome: 'changes_requested' } } } }),
+    makePost(nowMs, { id: 205, caseId: s2Case.caseId, segment: 2, kind: 'question', fromMember: 'author', toMembers: ['host'], refPostId: 201, sourceRunId: s2RunPub.runId, createdAt: isoAt(nowMs, -45), payload: { kind: 'ask_human', question: '席 A 已提交报告、席 B 仍在评审中。齐卷后是否立即执行 **公开答卷（publish）**？', options: [{ label: '齐卷后立即公开', description: '广播两位评审意见并进入汇总结算' }, { label: '先补充边界单测再公开', description: '在当前工作树补齐回归用例后复核' }, '暂缓公开，等待人工补充需求'] } }),
   ];
 
   // 3. unknown 未停稳占位核查演练（零活跃隐藏停止按钮，引导挂载停稳核查清单与 release）
@@ -480,16 +478,16 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       staleControlCases: [],
     },
     {
-      id: 'blind-review', label: '2. 盲审屏蔽待决策',
-      hint: '点开 Case 详情切换时间线与运行 Tab：#203/#204 与盲审 Run 全出口严格遮罩（含 fileView/report/diff 禁止），可见 #205 ask_human 正常展示。',
+      id: 'blind-review', label: '2. 盲审在途轻提示（报告直出）',
+      hint: '点开 Case 详情核验：进度条轻提示「盲审齐卷中（在途轻提示）」、席 A 报告与 #203 直出、席 B 在途活动与工具轨迹直出（临时轮仍禁打开现场）。',
       instanceId: 'preview-inst-blind', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
-      activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 1, unresolvedUnknownCount: 0,
+      activeRunCount: 1, activeCaseCount: 1, waitingCaseCount: 0, unresolvedUnknownCount: 0,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s2Ws],
       runPages: [[s2RunBlindA, s2RunBlindB, s2RunPub]], casePages: [[s2Case]],
-      runDetails: { [s2RunPub.runId]: makeRunDetail(s2RunPub, 'waiting'), [s2RunBlindA.runId]: makeRunDetail(s2RunBlindA, 'waiting'), [s2RunBlindB.runId]: makeRunDetail(s2RunBlindB, 'waiting') },
+      runDetails: { [s2RunPub.runId]: makeRunDetail(s2RunPub, 'running'), [s2RunBlindA.runId]: makeRunDetail(s2RunBlindA, 'running'), [s2RunBlindB.runId]: makeRunDetail(s2RunBlindB, 'running') },
       caseDetails: {
         [s2Case.caseId]: makeCaseDetail(s2Case, {
-          brief: '验证 waiting + blockingBlind 活跃态盲审遮罩、关联 triggerPostId 隐藏与可见 ask_human 提问展示。',
+          brief: '验证盲审去遮罩后的在途轻提示进度条、已完成成员报告直出与在途成员实时活动/工具轨迹直出。',
           config: { blindReview: true },
           members: [
             { id: 'author', alias: '主写作者', role: 'author', workerId: 'heavy-worker', adapter: 'agy-acp', model: 'gemini-neon', thoughtLevel: 'high', access: 'write', inlinePeer: true },
@@ -499,7 +497,13 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
           posts: s2Posts, runs: [toEmbeddedRun(s2RunPub), toEmbeddedRun(s2RunBlindA), toEmbeddedRun(s2RunBlindB)], workspaces: [s2Ws], currentQ: 202,
         }),
       },
-      artifacts: {}, staleControlCases: [],
+      artifacts: {
+        [s2RunBlindA.runId]: {
+          report:
+            '### 盲审席 A 评审报告（齐卷前直出）\n\n- 核心边界检查通过，Worker 侧仍严格保持物理隔离。\n- 建议补充跨段同 `solicitPostId` 补跑单测，并验证闭案后清零 `blockingBlind`。\n',
+        },
+      },
+      staleControlCases: [],
     },
     {
       id: 'unknown-stale', label: '3. unknown 占位核查与释放',
@@ -547,10 +551,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   ];
 }
 
-function buildWave4HardeningPreviewScenarios(
-  nowMs: number,
-  defaultWorkers: readonly Readonly<Record<string, unknown>>[],
-): readonly PreviewScenario[] {
+function buildWave4HardeningPreviewScenarios(nowMs: number, defaultWorkers: readonly Readonly<Record<string, unknown>>[]): readonly PreviewScenario[] {
   const demoRepo = 'git:/demo-workspace/overseer-demo/.git';
 
   // 7. 运行中长时任务：实时 activityText + 进行中 toolEvents 轨迹 + 多活跃子 Run
@@ -587,15 +588,10 @@ function buildWave4HardeningPreviewScenarios(
     result: { toolEvents: [{ title: 'read_file docs/specs/case-protocol.md', status: 'completed' }, { title: 'read_file packages/ui/src/blind-visibility.ts', status: 'running' }] },
   });
 
-  // 8. Windows 强杀降级 unknown/descendants_unverified 诊断展示 + 盲审隐藏对照
+  // 8. Windows 强杀降级 unknown/descendants_unverified 诊断展示 + 缺卷双席直出
   const s8WsKill = makeWs('ws-win-kill-01', '/demo-workspace/worktrees/case-win-kill-01', demoRepo, 'case-win-kill-01', 'run-win-kill-unknown', 'worktree', nowMs);
   const s8WsBlind = makeWs('ws-win-kill-blind', '/demo-workspace/worktrees/case-win-kill-blind', demoRepo, 'case-win-kill-blind', 'run-win-kill-blind', 'worktree', nowMs);
-  const s8CaseKill = makeCase(nowMs, {
-    caseId: 'case-win-kill-01', template: 'review_loop', title: 'Windows 强杀降级 unknown 诊断核查',
-    state: 'waiting', reason: 'descendants_unverified', revision: 4, segment: 2, activeRunCount: 0,
-    unresolvedRunIds: ['run-win-kill-unknown'], updatedAt: isoAt(nowMs, -25),
-    exit: { class: 'fault', reason: 'descendants_unverified', segment: 2, revision: 4, activeRunCount: 0, unresolvedRunIds: ['run-win-kill-unknown'], suggestedActions: ['release', 'close'] },
-  });
+  const s8CaseKill = makeCase(nowMs, { caseId: 'case-win-kill-01', template: 'review_loop', title: 'Windows 强杀降级 unknown 诊断核查', state: 'waiting', reason: 'descendants_unverified', revision: 4, segment: 2, activeRunCount: 0, unresolvedRunIds: ['run-win-kill-unknown'], updatedAt: isoAt(nowMs, -25), exit: { class: 'fault', reason: 'descendants_unverified', segment: 2, revision: 4, activeRunCount: 0, unresolvedRunIds: ['run-win-kill-unknown'], suggestedActions: ['release', 'close'] } });
   const s8RunKill = makeRun(nowMs, {
     runId: 'run-win-kill-unknown', caseId: s8CaseKill.caseId, caseTemplate: 'review_loop', caseTitle: s8CaseKill.title,
     workspaceId: s8WsKill.id, segment: 2, memberId: 'author', adapter: 'hermes-acp', status: 'unknown', reason: 'descendants_unverified',
@@ -611,21 +607,27 @@ function buildWave4HardeningPreviewScenarios(
     },
   });
   const s8CaseBlind = makeCase(nowMs, {
-    caseId: 'case-win-kill-blind', template: 'review_loop', title: '盲审未公开 unknown 诊断遮罩对照',
-    state: 'waiting', reason: 'blind_review_pending', revision: 3, segment: 2, activeRunCount: 0,
-    blindReviewPending: true, blockingBlind: { blocked: true, state: 'failed_incomplete', solicitPostId: 802 },
+    caseId: 'case-win-kill-blind', template: 'review_loop', title: '盲审缺卷诊断直出（可补跑或显式公开）',
+    state: 'waiting', reason: 'run_unknown', revision: 3, segment: 2, activeRunCount: 0,
+    blindReviewPending: false, blockingBlind: { blocked: false, state: 'failed_incomplete', solicitPostId: 802 },
     unresolvedRunIds: ['run-win-kill-blind'], updatedAt: isoAt(nowMs, -55),
     exit: { class: 'fault', reason: 'descendants_unverified', segment: 2, revision: 3, activeRunCount: 0, unresolvedRunIds: ['run-win-kill-blind'], suggestedActions: ['release', 'close'] },
   });
+  const s8RunBlindOkReport = '### 席 A 评审报告（已交卷直出）\n\n- 核心停稳边界与释放路径校验通过。\n- 席 B 遭遇强杀降级，建议人工核实后补跑或显式公开。';
+  const s8RunBlindOk = makeRun(nowMs, {
+    runId: 'run-win-kill-blind-ok', caseId: s8CaseBlind.caseId, caseTemplate: 'review_loop', caseTitle: s8CaseBlind.title, workspaceId: s8WsBlind.id, segment: 2, triggerPostId: 802, memberId: 'reviewer-ok', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', ephemeral: true, canOpenScene: false,
+    hasReport: true, reportBytes: Buffer.byteLength(s8RunBlindOkReport, 'utf8'), reportPath: '/demo-workspace/runs/run-win-kill-blind-ok/report.md', reportPreview: s8RunBlindOkReport, preview: '已交卷：核心停稳边界校验通过，等待缺卷席补跑或显式公开', startedAt: isoAt(nowMs, -220), endedAt: isoAt(nowMs, -95), updatedAt: isoAt(nowMs, -95),
+  });
   const s8RunBlind = makeRun(nowMs, {
-    runId: 'run-win-kill-blind', caseId: s8CaseBlind.caseId, caseTemplate: 'review_loop', caseTitle: null,
+    runId: 'run-win-kill-blind', caseId: s8CaseBlind.caseId, caseTemplate: 'review_loop', caseTitle: s8CaseBlind.title,
     workspaceId: s8WsBlind.id, segment: 2, triggerPostId: 802, memberId: 'reviewer-blind', adapter: 'hermes-acp',
     purpose: 'review', access: 'read', status: 'unknown', reason: 'descendants_unverified',
-    canStop: false, releasedAt: null, hidden: true, blindPending: true, visibilityReason: 'blind_review_pending',
-    activityText: 'SECRET_BLIND_ACTIVITY_NEVER_LEAK', startedAt: isoAt(nowMs, -210), endedAt: isoAt(nowMs, -55), updatedAt: isoAt(nowMs, -55),
-    preview: 'SECRET_BLIND_PREVIEW_NEVER_LEAK',
+    ephemeral: true, canStop: false, canOpenScene: false, releasedAt: null,
+    activityText: '进程树强杀后等待人工核实退出并 release', startedAt: isoAt(nowMs, -210), endedAt: isoAt(nowMs, -55), updatedAt: isoAt(nowMs, -55),
+    preview: '缺卷席位异常原因与工具轨迹直出，便于协调者补跑或显式公开',
     result: {
-      originalStatus: 'blocked', originalReason: 'SECRET_ORIGINAL_REASON_NEVER_LEAK', diagnosticMessage: 'SECRET_DIAGNOSTIC_MESSAGE_NEVER_LEAK',
+      originalStatus: 'blocked', originalReason: 'interaction_unavailable', diagnosticMessage: '权限交互不可用，强杀后保留占位等待人工确认停稳。',
+      toolEvents: [{ title: 'read_file packages/ui/src/blind-visibility.ts', status: 'completed' }, { title: 'run_command pnpm run typecheck', status: 'failed' }],
       stopEvidence: { protocolStop: 'cancelled', forced: true, killExit: 0, exitSeen: true, closeSeen: false, residualRisk: 'descendants_unverified' },
     },
   });
@@ -651,13 +653,13 @@ function buildWave4HardeningPreviewScenarios(
       staleControlCases: [],
     },
     {
-      id: 'windows-kill-diagnostics', label: '8. Windows 强杀 unknown 诊断与盲审遮罩',
-      hint: '点开 run-win-kill-unknown 核查原始状态（blocked）、原始原因（interaction_unavailable）与诊断说明；点开 run-win-kill-blind 验证盲审二次屏蔽零泄漏且占位红框零按钮。',
+      id: 'windows-kill-diagnostics', label: '8. Windows 强杀 unknown 与缺卷直出',
+      hint: '核查 failed_incomplete 进度条轻提示：run-win-kill-blind-ok 已完成报告与 run-win-kill-blind 原始状态/原因/诊断及工具轨迹同时直出，临时轮仍禁打开现场。',
       instanceId: 'preview-inst-win-kill', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
       activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 2, unresolvedUnknownCount: 2,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s8WsKill, s8WsBlind],
-      runPages: [[s8RunKill, s8RunBlind]], casePages: [[s8CaseKill, s8CaseBlind]],
-      runDetails: { [s8RunKill.runId]: makeRunDetail(s8RunKill, 'waiting', s8WsKill), [s8RunBlind.runId]: makeRunDetail(s8RunBlind, 'waiting', s8WsBlind) },
+      runPages: [[s8RunKill, s8RunBlindOk, s8RunBlind]], casePages: [[s8CaseKill, s8CaseBlind]],
+      runDetails: { [s8RunKill.runId]: makeRunDetail(s8RunKill, 'waiting', s8WsKill), [s8RunBlindOk.runId]: makeRunDetail(s8RunBlindOk, 'waiting', s8WsBlind), [s8RunBlind.runId]: makeRunDetail(s8RunBlind, 'waiting', s8WsBlind) },
       caseDetails: {
         [s8CaseKill.caseId]: makeCaseDetail(s8CaseKill, {
           brief: 'Windows taskkill /T /F 返回退出码 0 仍标记 descendants_unverified，保留原始阻断状态/原因与诊断说明等待人工 release。',
@@ -666,22 +668,19 @@ function buildWave4HardeningPreviewScenarios(
           runs: [toEmbeddedRun(s8RunKill)], workspaces: [s8WsKill], currentV: 1,
         }),
         [s8CaseBlind.caseId]: makeCaseDetail(s8CaseBlind, {
-          brief: '对照验证：未公开盲审 Run 即使携带 originalStatus/originalReason/diagnosticMessage/activityText，UI 仍严格二次屏蔽零泄漏。',
-          members: [{ id: 'reviewer-blind', alias: '盲审席', role: 'reviewer', adapter: 'hermes-acp', access: 'read' }],
-          posts: [makePost(nowMs, { id: 802, caseId: s8CaseBlind.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer-blind'], payload: { independentReview: true, text: '独立盲审征询（齐卷前屏蔽）。' } })],
-          runs: [toEmbeddedRun(s8RunBlind)], workspaces: [s8WsBlind], currentQ: 802,
+          brief: '缺卷（failed_incomplete）轻提示：已完成席 A 报告与缺卷席 B 原始状态/原因/诊断及工具轨迹同时直出，便于补跑或显式公开。',
+          members: [{ id: 'reviewer-ok', alias: '盲审席 A', role: 'reviewer', adapter: 'codex-gpt', access: 'read' }, { id: 'reviewer-blind', alias: '盲审席 B', role: 'reviewer', adapter: 'hermes-acp', access: 'read' }],
+          posts: [makePost(nowMs, { id: 802, caseId: s8CaseBlind.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer-ok', 'reviewer-blind'], payload: { independentReview: true, text: '独立盲审征询（缺卷可补跑或显式公开）。' } }), makePost(nowMs, { id: 803, caseId: s8CaseBlind.caseId, segment: 2, kind: 'reply', fromMember: 'reviewer-ok', toMembers: ['host'], refPostId: 802, sourceRunId: s8RunBlindOk.runId, createdAt: isoAt(nowMs, -95), payload: { text: '席 A 报告直出：核心停稳边界校验通过。', parsedAction: { ok: true, action: { action: 'complete', outcome: 'approved' } } } })],
+          runs: [toEmbeddedRun(s8RunBlindOk), toEmbeddedRun(s8RunBlind)], workspaces: [s8WsBlind], currentQ: 802,
         }),
       },
-      artifacts: {}, staleControlCases: [],
+      artifacts: { [s8RunBlindOk.runId]: { report: s8RunBlindOkReport } }, staleControlCases: [],
     },
     buildSettleClarityPreviewScenario(nowMs, defaultWorkers),
   ];
 }
 
-function buildSettleClarityPreviewScenario(
-  nowMs: number,
-  defaultWorkers: readonly Readonly<Record<string, unknown>>[],
-): PreviewScenario {
+function buildSettleClarityPreviewScenario(nowMs: number, defaultWorkers: readonly Readonly<Record<string, unknown>>[]): PreviewScenario {
   const demoRepo = 'git:/demo-workspace/overseer-demo/.git';
   const convId = 'd93f20c4-clarity-01';
   const wsClarity = makeWs('ws-clarity-01', '/demo-workspace/worktrees/case-clarity-01', demoRepo, 'case-clarity-running', 'run-clarity-running', 'worktree', nowMs);
@@ -691,11 +690,7 @@ function buildSettleClarityPreviewScenario(
     caseId: 'case-clarity-blocked', template: 'single', title: '异常阻断含触发子因（零活跃无红停）',
     state: 'waiting', reason: 'run_blocked', revision: 3, segment: 1, activeRunCount: 0, conversationId: convId,
     updatedAt: isoAt(nowMs, -90),
-    exit: {
-      class: 'fault', reason: 'run_blocked', segment: 1, revision: 3, activeRunCount: 0,
-      triggerRunId: 'run-clarity-blocked', triggerRunStatus: 'blocked', triggerRunReason: 'interaction_unavailable',
-      suggestedActions: ['resume', 'close'],
-    },
+    exit: { class: 'fault', reason: 'run_blocked', segment: 1, revision: 3, activeRunCount: 0, triggerRunId: 'run-clarity-blocked', triggerRunStatus: 'blocked', triggerRunReason: 'interaction_unavailable', suggestedActions: ['resume', 'close'] },
   });
   const rBlocked = makeRun(nowMs, {
     runId: 'run-clarity-blocked', caseId: cBlocked.caseId, caseTemplate: 'single', caseTitle: cBlocked.title,
@@ -730,35 +725,39 @@ function buildSettleClarityPreviewScenario(
     exit: { class: 'converged', reason: 'consult_gathered', segment: 1, revision: 2, activeRunCount: 0, suggestedActions: ['close', 'resume'] },
   });
 
-  // 4) 盲审隐藏 Run 无原因泄漏（服务端省略 triggerRunReason，即使旧载荷带 reason 前端也不得渲染）
+  // 4) 缺卷失败 Run 原因直出对照（无遮罩墙，直接呈现 failure reason 与 preview）
   const cBlind = makeCase(nowMs, {
-    caseId: 'case-clarity-blind', template: 'review_loop', title: '盲审异常隐藏对照（零原因泄漏）',
+    caseId: 'case-clarity-blind', template: 'review_loop', title: '盲审缺卷异常直出对照',
     state: 'waiting', reason: 'run_failed', revision: 2, segment: 1, activeRunCount: 0, conversationId: convId,
-    blindReviewPending: true, blockingBlind: { blocked: true, state: 'failed_incomplete', solicitPostId: 902 },
+    blindReviewPending: false, blockingBlind: { blocked: false, state: 'failed_incomplete', solicitPostId: 902 },
     updatedAt: isoAt(nowMs, -110),
-    exit: { class: 'fault', reason: 'run_failed', segment: 1, revision: 2, activeRunCount: 0, suggestedActions: ['resume', 'close'] },
+    exit: { class: 'fault', reason: 'run_failed', segment: 1, revision: 2, activeRunCount: 0, triggerRunId: 'run-clarity-blind', triggerRunStatus: 'failed', triggerRunReason: 'turn_timeout', suggestedActions: ['resume', 'close'] },
+  });
+  const rBlindOkReport = '### 席 A 评审报告（已交卷直出）\n\n- 4 档排序与零活跃禁停断言通过。\n- 缺卷席 B 因 `turn_timeout` 失败，可原地补跑或显式公开已交卷部分。';
+  const rBlindOk = makeRun(nowMs, {
+    runId: 'run-clarity-blind-ok', caseId: cBlind.caseId, caseTemplate: 'review_loop', caseTitle: cBlind.title, segment: 1, triggerPostId: 902, memberId: 'reviewer-ok', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed', ephemeral: true, canOpenScene: false,
+    hasReport: true, reportBytes: Buffer.byteLength(rBlindOkReport, 'utf8'), reportPath: '/demo-workspace/runs/run-clarity-blind-ok/report.md', reportPreview: rBlindOkReport, preview: '已交卷：4 档排序与零活跃禁停校验通过', conversationId: convId, startedAt: isoAt(nowMs, -210), endedAt: isoAt(nowMs, -135), updatedAt: isoAt(nowMs, -135),
   });
   const rBlind = makeRun(nowMs, {
-    runId: 'run-clarity-blind', caseId: cBlind.caseId, caseTemplate: 'review_loop', caseTitle: null,
+    runId: 'run-clarity-blind', caseId: cBlind.caseId, caseTemplate: 'review_loop', caseTitle: cBlind.title,
     segment: 1, triggerPostId: 902, memberId: 'reviewer-blind', adapter: 'hermes-acp', purpose: 'review', access: 'read',
-    status: 'failed', reason: 'SECRET_BLIND_REASON_NEVER_LEAK', hidden: true, blindPending: true,
-    visibilityReason: 'blind_review_pending', activityText: 'SECRET_BLIND_ACT', preview: 'SECRET_BLIND_PREVIEW',
+    status: 'failed', reason: 'turn_timeout', ephemeral: true, canOpenScene: false,
+    activityText: '回合静默超时', preview: '缺卷席位超时失败，可原地补跑或显式公开已交卷部分',
+    result: { originalReason: 'turn_timeout', diagnosticMessage: '超过回合静默阈值未返回终态回复，保留已完成席 A 报告直出。' },
     conversationId: convId, startedAt: isoAt(nowMs, -200), endedAt: isoAt(nowMs, -110), updatedAt: isoAt(nowMs, -110),
   });
 
   return {
     id: 'settle-clarity', label: '9. 结算清晰度、4 档排序与零活跃禁停',
-    hint: '核验：阻断于 HH:MM:SS 与中文主因·子因、零活跃 waiting 无红停、running 排在静默 converged 前、已完成 Run 直出 preview、盲审隐藏 Run 零原因泄漏、列表静态芯片 vs 详情实线按钮。',
+    hint: '核验：阻断于 HH:MM:SS 与中文主因·子因、零活跃 waiting 无红停、running 排在静默 converged 前、已完成 Run 直出 preview、缺卷进度条轻提示及席 A 报告与席 B 失败子因同时直出。',
     instanceId: 'preview-inst-clarity', conversationId: convId, hasConversationContext: true,
     activeRunCount: 1, activeCaseCount: 1, waitingCaseCount: 3, unresolvedUnknownCount: 0,
     workers: defaultWorkers, workersStatus: 'ok', workspaces: [wsClarity],
-    runPages: [[rRunning, rDonePreview, rBlocked, rBlind]],
+    runPages: [[rRunning, rDonePreview, rBlocked, rBlindOk, rBlind]],
     casePages: [[cConverged, cRunning, cBlocked, cBlind]],
     runDetails: {
-      [rBlocked.runId]: makeRunDetail(rBlocked, 'waiting', wsClarity),
-      [rRunning.runId]: makeRunDetail(rRunning, 'running', wsClarity),
-      [rDonePreview.runId]: makeRunDetail(rDonePreview, 'running', wsClarity),
-      [rBlind.runId]: makeRunDetail(rBlind, 'waiting', wsClarity),
+      [rBlocked.runId]: makeRunDetail(rBlocked, 'waiting', wsClarity), [rRunning.runId]: makeRunDetail(rRunning, 'running', wsClarity),
+      [rDonePreview.runId]: makeRunDetail(rDonePreview, 'running', wsClarity), [rBlindOk.runId]: makeRunDetail(rBlindOk, 'waiting', wsClarity), [rBlind.runId]: makeRunDetail(rBlind, 'waiting', wsClarity),
     },
     caseDetails: {
       [cBlocked.caseId]: makeCaseDetail(cBlocked, {
@@ -778,12 +777,15 @@ function buildSettleClarityPreviewScenario(
         posts: [], runs: [], workspaces: [], currentV: 1,
       }),
       [cBlind.caseId]: makeCaseDetail(cBlind, {
-        brief: '盲审隐藏对照：无论列表卡、附庸行还是 RunDetailView 均不暴露隐藏 Run 的 reason。',
-        members: [{ id: 'reviewer-blind', role: 'reviewer', adapter: 'hermes-acp', access: 'read' }],
-        posts: [makePost(nowMs, { id: 902, caseId: cBlind.caseId, kind: 'solicit', toMembers: ['reviewer-blind'], payload: { independentReview: true, text: '独立盲审征询' } })],
-        runs: [toEmbeddedRun(rBlind)], workspaces: [], currentQ: 902,
+        brief: '缺卷直出对照：进度条轻提示「缺卷可补跑或显式公开」，同时直出席 A 已交卷报告与席 B 失败子因（turn_timeout）。',
+        members: [{ id: 'reviewer-ok', alias: '盲审席 A', role: 'reviewer', adapter: 'codex-gpt', access: 'read' }, { id: 'reviewer-blind', alias: '盲审席 B', role: 'reviewer', adapter: 'hermes-acp', access: 'read' }],
+        posts: [
+          makePost(nowMs, { id: 902, caseId: cBlind.caseId, kind: 'solicit', toMembers: ['reviewer-ok', 'reviewer-blind'], payload: { independentReview: true, text: '独立盲审征询（缺卷可补跑或显式公开）' } }),
+          makePost(nowMs, { id: 903, caseId: cBlind.caseId, kind: 'reply', fromMember: 'reviewer-ok', toMembers: ['host'], refPostId: 902, sourceRunId: rBlindOk.runId, createdAt: isoAt(nowMs, -135), payload: { text: '席 A 报告直出：4 档排序与零活跃禁停校验通过。', parsedAction: { ok: true, action: { action: 'complete', outcome: 'approved' } } } }),
+        ],
+        runs: [toEmbeddedRun(rBlindOk), toEmbeddedRun(rBlind)], workspaces: [], currentQ: 902,
       }),
     },
-    artifacts: {}, staleControlCases: [],
+    artifacts: { [rBlindOk.runId]: { report: rBlindOkReport } }, staleControlCases: [],
   };
 }

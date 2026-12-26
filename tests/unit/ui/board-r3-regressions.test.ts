@@ -14,10 +14,9 @@ import {
   type McpAppLike,
 } from '@ovsr/ui';
 import {
-  computeBlindHiddenSets,
+  extractLatestVisibleAskHuman,
   extractLatestVisibleAskHumanQuestion,
-  isPostBlindHidden,
-  isRunBlindHidden,
+  extractVisibleAskHumanFromPost,
 } from '../../../packages/ui/src/blind-visibility.ts';
 import { MemDocument, MemWindow } from '../../support/mem-dom.ts';
 import {
@@ -80,45 +79,93 @@ function createHarness(app: McpAppLike, width = 1200) {
   return { doc, win, root, state, controller, attach };
 }
 
-test('W5B-R3-1：未公开盲审 Q -> 隐藏 ask -> 子 Run -> 子回复缺显式 hidden 时，UI 传递屏蔽时间线、等待面板与关联 Run', () => {
-  const c = makeCase();
+test('W5B-R3-1：ask_human 问题与只读选项提取完整保留（覆盖 4 种载荷形态、去重与 ok:false 拦截）', () => {
   const posts: BoardPostProjection[] = [
-    makePost(10, 'question', { kind: 'solicit', independentReview: true }),
-    // post 11: 直接关联未公开 Q=10 的 ask（刻意不带 hidden/blindPending）
-    makePost(11, 'question', { kind: 'ask', text: '绝密问询正文11' }, { refPostId: 10, sourceRunId: 'run-rev-parent' }),
-    // post 12: 子回复仅通过 refPostId=11 与子 Run 间接关联（同样不带 hidden/blindPending）
-    makePost(
-      12,
-      'reply',
-      {
-        text: '绝密子答卷正文12',
-        parsedAction: { ok: true, action: { action: 'ask_human', question: '绝密子提问12' } },
+    makePost(10, 'question', {
+      kind: 'ask_human',
+      question: '直出问题',
+      options: ['选项A', { label: '选项B', description: '说明B' }, '选项A'],
+    }),
+    makePost(11, 'reply', {
+      parsedAction: {
+        ok: false,
+        action: { action: 'ask_human', question: '解析失败不应提取', options: ['X'] },
       },
-      { refPostId: 11, sourceRunId: 'run-child-ask' },
-    ),
-  ];
-  const runs: BoardCaseDetailProjection['runs'] = [
-    { runId: 'run-rev-parent', memberId: 'rev1', adapter: 'agy-acp', status: 'completed', triggerPostId: 10 },
-    { runId: 'run-child-ask', memberId: 'advisor', adapter: 'agy-acp', status: 'completed', triggerPostId: 11 },
+    }),
+    makePost(12, 'reply', {
+      action: { action: 'ask_human', question: 'action 形态问题', options: ['方案1'] },
+    }),
+    makePost(13, 'reply', {
+      ask_human: { question: 'ask_human 嵌套问题', options: [{ label: '嵌套选项', description: 'desc' }] },
+    }),
+    makePost(14, 'reply', {
+      parsedAction: {
+        ok: true,
+        action: {
+          action: 'ask_human',
+          question: '最新 parsedAction 问题',
+          options: [{ label: '继续', description: '推进流程' }, '继续', '中止'],
+        },
+      },
+    }),
   ];
 
-  // 1. 等待面板提问提取必须过滤 post 12
-  assert.equal(extractLatestVisibleAskHumanQuestion(posts, c, runs), null);
+  // 单帖提取覆盖全部 4 种形态及 ok:false 拒绝
+  assert.deepEqual(extractVisibleAskHumanFromPost(posts[0]!), {
+    postId: 10,
+    question: '直出问题',
+    options: [
+      { label: '选项A', description: null },
+      { label: '选项B', description: '说明B' },
+    ],
+  });
+  assert.equal(extractVisibleAskHumanFromPost(posts[1]!), null);
+  assert.equal(extractVisibleAskHumanFromPost(posts[2]!)?.question, 'action 形态问题');
+  assert.deepEqual(extractVisibleAskHumanFromPost(posts[3]!)?.options, [
+    { label: '嵌套选项', description: 'desc' },
+  ]);
 
-  // 2. 传递隐藏闭包：post 11/12 与 run-child-ask 均须标盲审屏蔽
-  const blindSets = computeBlindHiddenSets(posts, runs, c);
+  // 最新提取与去重
+  assert.deepEqual(extractLatestVisibleAskHuman(posts), {
+    postId: 14,
+    question: '最新 parsedAction 问题',
+    options: [
+      { label: '继续', description: '推进流程' },
+      { label: '中止', description: null },
+    ],
+  });
+  assert.equal(extractLatestVisibleAskHumanQuestion(posts), '最新 parsedAction 问题');
+  assert.equal(extractLatestVisibleAskHumanQuestion([posts[1]!]), null);
+
+  // 排除 supersededReply，并在传入 caseItem 时严守当前活跃 ask_human 出点与 anchor.questionPostIds
+  const supersededPost = makePost(15, 'reply', {
+    supersededReply: true,
+    parsedAction: { ok: true, action: { action: 'ask_human', question: '已替代旧提问' } },
+  });
+  assert.equal(extractVisibleAskHumanFromPost(supersededPost), null);
+  assert.equal(extractLatestVisibleAskHuman([...posts, supersededPost])?.postId, 14);
   assert.equal(
-    isPostBlindHidden(posts[1]!, c, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
-    true,
+    extractLatestVisibleAskHuman(posts, {
+      state: 'waiting',
+      reason: 'review_approved',
+      exit: { class: 'converged', reason: 'review_approved', suggestedActions: ['close'] },
+    }),
+    null,
+    '非 ask_human 等待态绝不展示历史旧提问',
   );
   assert.equal(
-    isPostBlindHidden(posts[2]!, c, blindSets.unpublishedSolicitIds, blindSets.hiddenRunIds, blindSets.hiddenPostIds),
-    true,
-  );
-  assert.equal(blindSets.hiddenRunIds.has('run-child-ask'), true);
-  assert.equal(
-    blindSets.hiddenRunIds.has('run-child-ask') || isRunBlindHidden(runs[1]!, c, blindSets.unpublishedSolicitIds),
-    true,
+    extractLatestVisibleAskHuman(posts, {
+      state: 'waiting',
+      reason: 'ask_human',
+      exit: {
+        class: 'needs_ruling',
+        reason: 'ask_human',
+        anchor: { stage: 'review', questionPostIds: [12] },
+        suggestedActions: ['resume', 'close'],
+      },
+    })?.postId,
+    12,
+    'exit.anchor.questionPostIds 存在时精确绑定对应提问帖',
   );
 });
 
@@ -224,7 +271,7 @@ test('W5B-R3-2：筛选切换后旧详情绝不跨会话回流，且留存选中
     await controller.selectCase('case-other-conv');
     const rev2Detail = controller.getSnapshot().caseDetails['case-other-conv']!;
     assert.equal(
-      extractLatestVisibleAskHumanQuestion(rev2Detail.posts, rev2Detail, rev2Detail.runs),
+      extractLatestVisibleAskHumanQuestion(rev2Detail.posts),
       '旧版本提问rev2',
     );
 
@@ -234,7 +281,7 @@ test('W5B-R3-2：筛选切换后旧详情绝不跨会话回流，且留存选中
     const rev3Detail = controller.getSnapshot().caseDetails['case-other-conv']!;
     assert.equal(rev3Detail.revision, 3);
     assert.equal(
-      extractLatestVisibleAskHumanQuestion(rev3Detail.posts, rev3Detail, rev3Detail.runs),
+      extractLatestVisibleAskHumanQuestion(rev3Detail.posts),
       '最新版本新提问rev3',
       '筛选命中 rev3 升级后应自动刷新详情展示最新问题',
     );
@@ -297,7 +344,7 @@ test('W5B-R3-3：Case 详情续页遇 TOO_LARGE 自适应缩页读到末页，�
     assert.equal(snapOk.incompleteCaseDetailIds.includes('case-paged'), false);
     const fullDetail = snapOk.caseDetails['case-paged']!;
     assert.equal(
-      extractLatestVisibleAskHumanQuestion(fullDetail.posts, fullDetail, fullDetail.runs),
+      extractLatestVisibleAskHumanQuestion(fullDetail.posts),
       '最新末页问题P60',
       '自适应缩页后必须读到第 60 帖最新问题',
     );

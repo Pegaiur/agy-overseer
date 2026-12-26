@@ -1,17 +1,11 @@
 // packages/ui/src/components/CaseDetailView.tsx — Case 详情（窄栏防失明返回条、4 语义 Tab、席位角色卡、时间线、占位红框与上下文联动）
 
-import { useMemo } from 'react';
 import type {
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardSuggestedAction,
 } from '@ovsr/protocol/ui';
-import {
-  BLIND_MASK_NOTICE,
-  computeBlindHiddenSets,
-  extractLatestVisibleAskHuman,
-  isRunBlindHidden,
-} from '../blind-visibility.ts';
+import { extractLatestVisibleAskHuman } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
 import {
   canStopCase,
@@ -52,17 +46,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
     snapshot.cases.find((c) => c.caseId === caseId) ?? null;
   const compact: BoardCompactCaseProjection | null =
     listCase && full ? (compareCaseAuthority(listCase, full) > 0 ? listCase : full) : (full ?? listCase);
-
-  const blindSets = useMemo(() => {
-    if (!full) {
-      return {
-        unpublishedSolicitIds: new Set<number>(),
-        hiddenPostIds: new Set<number>(),
-        hiddenRunIds: new Set<string>(),
-      };
-    }
-    return computeBlindHiddenSets(full.posts, full.runs, full);
-  }, [full]);
 
   const drillBar = (
     <NarrowDrillBar
@@ -128,12 +111,11 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
 
   const askHumanInfo =
     full && !postsIncomplete && !detailStale
-      ? extractLatestVisibleAskHuman(full.posts, compact, full.runs)
+      ? extractLatestVisibleAskHuman(full.posts, compact)
       : null;
   const deliverySummary = deriveCaseDeliverySummary({
     compact,
     full,
-    blindSets,
     postsIncomplete,
     detailStale,
     runDetails: snapshot.runDetails,
@@ -212,9 +194,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
                 >
                   {exitDisplay.meta.badge}
                 </span>
-              ) : null}
-              {compact.blindReviewPending ? (
-                <span className="ov-badge ov-badge-blind">🔒 盲审保护</span>
               ) : null}
             </div>
             <span className="ov-subtle ov-mono">
@@ -378,12 +357,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           </section>
         ) : null}
 
-        {compact.blockingBlind.blocked ? (
-          <div className="ov-blind-shield" data-blind-blocking="true">
-            🔒 {BLIND_MASK_NOTICE}（当前盲审态：{compact.blockingBlind.state ?? 'pending'}）
-          </div>
-        ) : null}
-
         {snapshot.activeCaseTab === 'overview' ? (
           <>
             <section className="ov-section">
@@ -402,7 +375,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               </dl>
             </section>
 
-            <CaseTemplateVisuals compact={compact} full={full} blindSets={blindSets} />
+            <CaseTemplateVisuals compact={compact} full={full} />
 
             {deliverySummary ? (
               <CaseDeliverySummarySection
@@ -418,7 +391,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               </section>
             ) : null}
 
-            {full ? <CaseSeatCards compact={compact} full={full} blindSets={blindSets} /> : null}
+            {full ? <CaseSeatCards full={full} /> : null}
           </>
         ) : null}
 
@@ -426,7 +399,6 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           full ? (
             <CaseTimeline
               caseItem={full}
-              blindSets={blindSets}
               postsIncomplete={postsIncomplete}
               detailStale={detailStale}
               canUpdateModelContext={snapshot.canUpdateModelContext}
@@ -448,34 +420,27 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               <p className="ov-muted">暂无关联运行记录。</p>
             ) : (
               <div className="ov-card-list">
-                {full.runs.map((r) => {
-                  const blind =
-                    blindSets.hiddenRunIds.has(r.runId) ||
-                    isRunBlindHidden(r, compact, blindSets.unpublishedSolicitIds);
-                  return (
-                    <button
-                      key={r.runId}
-                      type="button"
-                      className="ov-env-card ov-run-link-card"
-                      data-embedded-run-id={r.runId}
-                      data-blind-hidden={String(blind)}
-                      data-action="select-embedded-run"
-                      data-run-id={r.runId}
-                      onClick={() => void controller.selectRun(r.runId, { fromCaseId: compact.caseId })}
-                    >
-                      <div className="ov-env-card-top">
-                        <strong className="ov-mono">{r.runId} · {r.memberId}</strong>
-                        <div className="ov-chips">
-                          <span className="ov-badge">{formatRunStatusLabel(r.status)}</span>
-                          {blind ? <span className="ov-badge ov-badge-blind">🔒 盲审屏蔽</span> : null}
-                        </div>
+                {full.runs.map((r) => (
+                  <button
+                    key={r.runId}
+                    type="button"
+                    className="ov-env-card ov-run-link-card"
+                    data-embedded-run-id={r.runId}
+                    data-action="select-embedded-run"
+                    data-run-id={r.runId}
+                    onClick={() => void controller.selectRun(r.runId, { fromCaseId: compact.caseId })}
+                  >
+                    <div className="ov-env-card-top">
+                      <strong className="ov-mono">{r.runId} · {r.memberId}</strong>
+                      <div className="ov-chips">
+                        <span className="ov-badge">{formatRunStatusLabel(r.status)}</span>
                       </div>
-                      <span className="ov-subtle ov-mono">
-                        {r.adapter}{r.purpose ? ` · ${r.purpose}/${r.access ?? 'read'}` : ''}
-                      </span>
-                    </button>
-                  );
-                })}
+                    </div>
+                    <span className="ov-subtle ov-mono">
+                      {r.adapter}{r.purpose ? ` · ${r.purpose}/${r.access ?? 'read'}` : ''}
+                    </span>
+                  </button>
+                ))}
               </div>
             )}
           </section>

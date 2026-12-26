@@ -4,7 +4,6 @@ import {
   BOARD_TOOL_NAMES,
   type BoardSceneResult,
 } from '@ovsr/protocol/ui';
-import { isRunBlindHiddenWithDetail } from './blind-visibility.ts';
 import type { BoardControllerContext, BoardDetailLoader } from './controller-detail.ts';
 import { canStopCase, makeUiRequestId } from './formatters.ts';
 import { openAuxFileView } from './host-bridge.ts';
@@ -182,13 +181,6 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
     const runObj = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
     if (!runObj) return;
-
-    const parentDetail = state.caseDetails.get(runObj.caseId);
-    const parentCase = state.cases.find((c) => c.caseId === runObj.caseId) ?? parentDetail;
-    // 盲审硬拦截：统一走传递隐藏闭包，盲审隐藏 Run 严禁触发 fileView 或暴露路径
-    if (isRunBlindHiddenWithDetail(runObj, parentCase, parentDetail)) {
-      return;
-    }
 
     const authorizedPath = kind === 'report' ? runObj.reportPath : runObj.diffPath;
     if (typeof authorizedPath !== 'string' || authorizedPath.trim().length === 0) {

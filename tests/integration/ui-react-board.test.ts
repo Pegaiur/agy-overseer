@@ -74,13 +74,13 @@ test('React 19 视图回归 1：4 类 data-exit-class 徽章/等待面板标题�
   assert.ok(legacyHtml.includes('待裁决'));
 });
 
-test('React 19 视图回归 2：盲审防泄全闭环、R2 不误伤已公开 R1、Run 详情零泄漏、SafeMarkdown 与 DiffViewer 渲染', async () => {
+test('React 19 视图回归 2：去遮罩全直出、Run 详情全出口展示、SafeMarkdown 与 DiffViewer 渲染', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
   state.isWideLayout = true;
   const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
 
-  // 2a. 缺 hidden 标记关联答卷 + 传递隐藏闭包（Q=10 -> ask=11 -> child Run -> reply=12）+ 最新可见 ask_human.question
+  // 2a. 去遮罩后时间线与最新 ask_human 均直接渲染
   const transCase = makeCase({
     caseId: 'case-blind-trans',
     state: 'waiting',
@@ -92,12 +92,12 @@ test('React 19 视图回归 2：盲审防泄全闭环、R2 不误伤已公开 R1
     posts: [
       makePost(5, transCase.caseId, 'reply', { action: { action: 'ask_human', question: 'VISIBLE_HUMAN_QUESTION' } }, { fromMember: 'author' }),
       makePost(10, transCase.caseId, 'question', { kind: 'solicit', independentReview: true }, { fromMember: 'host' }),
-      makePost(11, transCase.caseId, 'question', { kind: 'ask', text: 'SECRET_ASK_11' }, { refPostId: 10, sourceRunId: 'run-rev-parent' }),
+      makePost(11, transCase.caseId, 'question', { kind: 'ask', text: 'DIRECT_ASK_11' }, { refPostId: 10, sourceRunId: 'run-rev-parent' }),
       makePost(
         12,
         transCase.caseId,
         'reply',
-        { text: 'SECRET_CHILD_REPLY_12', parsedAction: { ok: true, action: { action: 'ask_human', question: 'SECRET_CHILD_QUESTION_12' } } },
+        { text: 'DIRECT_CHILD_REPLY_12', parsedAction: { ok: true, action: { action: 'ask_human', question: 'LATEST_CHILD_QUESTION_12' } } },
         { refPostId: 11, sourceRunId: 'run-child-ask' },
       ),
     ],
@@ -113,18 +113,16 @@ test('React 19 视图回归 2：盲审防泄全闭环、R2 不误伤已公开 R1
   state.stateVersion += 1;
 
   const transTimelineHtml = ui.renderBoardApp(controller);
-  assert.ok(transTimelineHtml.includes('VISIBLE_HUMAN_QUESTION'));
-  assert.equal(transTimelineHtml.includes('SECRET_ASK_11'), false);
-  assert.equal(transTimelineHtml.includes('SECRET_CHILD_REPLY_12'), false);
-  assert.equal(transTimelineHtml.includes('SECRET_CHILD_QUESTION_12'), false);
-  assert.match(transTimelineHtml, /data-post-id="11"[^>]*data-blind-hidden="true"/);
-  assert.match(transTimelineHtml, /data-post-id="12"[^>]*data-blind-hidden="true"/);
+  assert.ok(transTimelineHtml.includes('DIRECT_ASK_11'));
+  assert.ok(transTimelineHtml.includes('DIRECT_CHILD_REPLY_12'));
+  assert.ok(transTimelineHtml.includes('LATEST_CHILD_QUESTION_12'));
+  assert.equal(transTimelineHtml.includes('data-blind-hidden="true"'), false);
 
   state.activeCaseTab = 'runs';
   state.stateVersion += 1;
-  assert.match(ui.renderBoardApp(controller), /data-embedded-run-id="run-child-ask"[^>]*data-blind-hidden="true"/);
+  assert.equal(ui.renderBoardApp(controller).includes('data-blind-hidden="true"'), false);
 
-  // 续页不完整时抑制旧提问并展示 data-posts-incomplete="true"
+  // 续页不完整时仍抑制旧提问并展示 data-posts-incomplete="true"
   state.incompleteCaseDetailIds.add(transCase.caseId);
   state.stateVersion += 1;
   const incompleteHtml = ui.renderBoardApp(controller);
@@ -132,45 +130,7 @@ test('React 19 视图回归 2：盲审防泄全闭环、R2 不误伤已公开 R1
   assert.equal(incompleteHtml.includes('data-ask-human-question="true"'), false);
   state.incompleteCaseDetailIds.clear();
 
-  // 2b. R2 未公开盲审绝不误伤已 gather 公开的 R1 评审 Run 与答卷
-  const r2Case = makeCase({
-    caseId: 'case-r2',
-    state: 'waiting',
-    blindReviewPending: true,
-    blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 20 },
-    exit: { class: 'needs_ruling', reason: 'ask_human' },
-  });
-  const r2Detail = makeCaseDetail(r2Case, {
-    posts: [
-      makePost(10, r2Case.caseId, 'question', { independentReview: true, question: 'R1' }, { fromMember: 'host' }),
-      makePost(11, r2Case.caseId, 'reply', { summary: 'R1_PUBLIC_SUMMARY', parsedAction: { ok: true, action: { action: 'ask_human', question: 'R1_VISIBLE_Q' } } }, { refPostId: 10, sourceRunId: 'run-r1-pub' }),
-      makePost(12, r2Case.caseId, 'gather', { kind: 'review_gather' }, { refPostId: 10, fromMember: 'host' }),
-      makePost(20, r2Case.caseId, 'question', { independentReview: true, question: 'R2' }, { fromMember: 'host' }),
-      makePost(21, r2Case.caseId, 'delivery', { summary: 'SECRET_R2_DELIVERY' }, { sourceRunId: 'run-r2-blind' }),
-    ],
-    runs: [
-      { runId: 'run-r1-pub', memberId: 'rev1', adapter: 'agy-acp', purpose: 'review', triggerPostId: 10, status: 'completed' },
-      { runId: 'run-r2-blind', memberId: 'rev1', adapter: 'agy-acp', purpose: 'review', triggerPostId: 20, status: 'completed' },
-    ],
-  });
-  state.cases = [r2Case];
-  state.caseDetails.set(r2Case.caseId, r2Detail);
-  state.selected = { kind: 'case', id: r2Case.caseId };
-  state.activeCaseTab = 'timeline';
-  state.stateVersion += 1;
-
-  const r2TimelineHtml = ui.renderBoardApp(controller);
-  assert.ok(r2TimelineHtml.includes('R1_VISIBLE_Q'));
-  assert.ok(r2TimelineHtml.includes('R1_PUBLIC_SUMMARY'));
-  assert.equal(r2TimelineHtml.includes('SECRET_R2_DELIVERY'), false);
-
-  state.activeCaseTab = 'runs';
-  state.stateVersion += 1;
-  const r2RunsHtml = ui.renderBoardApp(controller);
-  assert.match(r2RunsHtml, /data-embedded-run-id="run-r1-pub"[^>]*data-blind-hidden="false"/);
-  assert.match(r2RunsHtml, /data-embedded-run-id="run-r2-blind"[^>]*data-blind-hidden="true"/);
-
-  // 2c. Run 详情：公开 Run 渲染 warnings/toolEvents/evidence/fileView；盲审隐藏 Run 全出口严格零渲染
+  // 2b. Run 详情：所有 Run 均按既有布局直出 warnings/toolEvents/evidence/fileView（不再被盲审标记短路）
   const visibleRun: BoardRunDetailProjection = {
     ...makeRun({
       runId: 'run-vis',
@@ -206,7 +166,6 @@ test('React 19 视图回归 2：盲审防泄全闭环、R2 不误伤已公开 R1
   assert.ok(visRunHtml.includes('data-section="evidence"') && visRunHtml.includes('after: screenshot-after.png'));
   assert.ok(visRunHtml.includes('data-action="detail-open-scene"'));
 
-  // 公开 Run 切换 report / diff Tab 时必须真实渲染 fileView 按钮（确保盲审断言非空验证）
   state.activeRunTab = 'report';
   state.stateVersion += 1;
   assert.ok(ui.renderBoardApp(controller).includes('data-action="open-file-report"'));
@@ -215,24 +174,14 @@ test('React 19 视图回归 2：盲审防泄全闭环、R2 不误伤已公开 R1
   assert.ok(ui.renderBoardApp(controller).includes('data-action="open-file-diff"'));
 
   state.selected = { kind: 'run', id: blindRun.runId };
-  for (const runTab of ['overview', 'report', 'diff'] as const) {
-    state.activeRunTab = runTab;
-    state.stateVersion += 1;
-    const blindRunHtml = ui.renderBoardApp(controller);
-    assert.ok(blindRunHtml.includes('data-blind-masked="true"'));
-    for (const forbidden of [
-      'data-section="warnings"',
-      'data-section="tool-events"',
-      'data-section="evidence"',
-      'data-action="open-file-report"',
-      'data-action="open-file-diff"',
-      'data-action="detail-open-scene"',
-    ]) {
-      assert.equal(blindRunHtml.includes(forbidden), false, `盲审隐藏 Run(${runTab}) 严禁渲染 ${forbidden}`);
-    }
-  }
+  state.activeRunTab = 'overview';
+  state.stateVersion += 1;
+  const blindRunHtml = ui.renderBoardApp(controller);
+  assert.equal(blindRunHtml.includes('data-blind-masked="true"'), false);
+  assert.ok(blindRunHtml.includes('data-section="warnings"'));
+  assert.ok(blindRunHtml.includes('data-section="tool-events"'));
 
-  // 2d. SafeMarkdown 与 DiffViewer 直接 JSX 渲染断言
+  // 2c. SafeMarkdown 与 DiffViewer 直接 JSX 渲染断言
   const mdHtml = ui.renderSafeMarkdown(
     '# 标题\n\n[ok](https://example.com) [bad](javascript:alert(1))\n\n- [x] done <script>alert(1)</script>\n\n| A | B |\n| :--- | ---: |\n| 1 | 2 |',
   );

@@ -19,14 +19,8 @@ export {
 } from './host-bridge.ts';
 
 export {
-  BLIND_MASK_NOTICE,
-  collectUnpublishedBlindSolicitIds,
-  computeBlindHiddenSets,
   extractLatestVisibleAskHumanQuestion,
-  isPostBlindHidden,
-  isRunBlindHidden,
-  isRunBlindHiddenWithDetail,
-  type UiBlindHiddenSets,
+  hasCaseBlindVisibilityChanged,
 } from './blind-visibility.ts';
 
 export {

@@ -8,11 +8,7 @@ import {
   type BoardRunDetailProjection,
   type BoardToolName,
 } from '@ovsr/protocol/ui';
-import {
-  hasCaseBlindVisibilityChanged,
-  isRunBlindHiddenWithDetail,
-  isRunExplicitlyBlind,
-} from './blind-visibility.ts';
+import { hasCaseBlindVisibilityChanged } from './blind-visibility.ts';
 import type { McpAppLike } from './host-bridge.ts';
 import { captureRequestContext } from './request-guard.ts';
 import {
@@ -59,7 +55,7 @@ export interface BoardDetailLoader {
   loadArtifactSlice(runId: string, kind: 'report' | 'diff', reset?: boolean): Promise<void>;
 }
 
-/** 创建详情与产物切片加载器（负责请求序号隔离、上下文校验、续页缩页与盲审保护）。 */
+/** 创建详情与产物切片加载器（负责请求序号隔离、上下文校验与续页缩页）。 */
 export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetailLoader {
   const { state, isDisposed, commitState, callBoardTool } = ctx;
 
@@ -83,32 +79,12 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       const existing = state.runDetails.get(runId);
       const listRun = state.runs.find((r) => r.runId === runId);
       if (isRunDetailStale(res.data, existing, listRun)) return;
-      const wasBlind = isRunExplicitlyBlind(existing);
-      const isNowBlind = isRunExplicitlyBlind(res.data);
       state.runDetails.set(runId, res.data);
       state.staleRunDetailIds.delete(runId);
       if (state.selected?.kind === 'run' && state.selected.id === runId) {
         state.detailError = null;
       }
       state.errorBanner = null;
-      const runData = res.data;
-      const cachedParent = state.caseDetails.get(runData.caseId);
-      const cachedEmbedded = cachedParent?.runs.find((er) => er.runId === runData.runId);
-      const parentCacheStaleBlind =
-        !isNowBlind &&
-        cachedParent !== undefined &&
-        (cachedParent.blockingBlind.blocked || cachedParent.blindReviewPending) &&
-        (isRunExplicitlyBlind(cachedEmbedded) ||
-          (cachedParent.blockingBlind.solicitPostId !== null &&
-            runData.triggerPostId === cachedParent.blockingBlind.solicitPostId));
-      // 即使父 Case 被当前列表筛选排除或该 Run 为首次选中，Run 已解封而父 Case 缓存仍处盲审锁定时亦主动全量重拉父 Case 详情
-      if ((wasBlind && !isNowBlind && cachedParent) || parentCacheStaleBlind) {
-        state.staleCaseDetailIds.add(runData.caseId);
-        state.forceFullCaseDetailIds.add(runData.caseId);
-        commitState();
-        void loadCaseDetail(runData.caseId);
-        return;
-      }
       commitState();
     } else if (seq === detailReqSeq && res.errorMessage) {
       const msg = `加载运行详情失败：${res.errorMessage}`;
@@ -477,14 +453,6 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     reset = false,
   ): Promise<void> {
     if (isDisposed() || !state.hasServerTools) return;
-    const runObj = state.runDetails.get(runId) ?? state.runs.find((r) => r.runId === runId);
-    const parentDetail = runObj ? state.caseDetails.get(runObj.caseId) : undefined;
-    const parentCase = runObj
-      ? (state.cases.find((c) => c.caseId === runObj.caseId) ?? parentDetail)
-      : undefined;
-    if (runObj && isRunBlindHiddenWithDetail(runObj, parentCase, parentDetail)) {
-      return;
-    }
 
     const key = artifactBufferKey(runId, kind);
     const existing = reset ? undefined : state.artifactBuffers.get(key);

@@ -2,7 +2,6 @@
 
 import type { KeyboardEvent } from 'react';
 import type { BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/protocol/ui';
-import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import {
   canStopCase,
   extractSuggestedActions,
@@ -18,7 +17,7 @@ import {
   formatRunCardSummary,
 } from '../reason-labels.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
-import { AlertIcon, ArrowUpRightIcon, LockIcon, StopIcon } from './MasterListIcons.tsx';
+import { AlertIcon, ArrowUpRightIcon, StopIcon } from './MasterListIcons.tsx';
 
 export interface CaseCardItemProps {
   readonly caseItem: BoardCompactCaseProjection;
@@ -80,12 +79,6 @@ export function CaseCardItem({
             </span>
           ) : caseItem.state === 'closed' ? (
             <span className="ov-badge ov-tone-neutral">已结案</span>
-          ) : null}
-          {caseItem.blindReviewPending ? (
-            <span className="ov-badge ov-badge-blind">
-              <LockIcon />
-              盲审保护
-            </span>
           ) : null}
         </div>
         <div className="ov-card-meta-actions">
@@ -152,7 +145,6 @@ export function CaseCardItem({
 export interface RunCardItemProps {
   readonly run: BoardRunProjection;
   readonly parentCase?: BoardCompactCaseProjection;
-  readonly blindHidden: boolean;
   readonly selected: boolean;
   readonly isHistory: boolean;
   readonly onSelect: () => void;
@@ -164,7 +156,6 @@ export interface RunCardItemProps {
 export function RunCardItem({
   run,
   parentCase,
-  blindHidden,
   selected,
   isHistory,
   onSelect,
@@ -174,19 +165,16 @@ export function RunCardItem({
 }: RunCardItemProps) {
   const ephemeral = isEphemeralBoardRun(run);
   const resolvedTemplate = run.caseTemplate ?? parentCase?.template;
-  // 盲审双重封堵：盲审隐藏 Run 严禁展示 run.caseTitle 或回退 parentCase.title
-  const visibleCaseTitle = blindHidden
-    ? null
-    : typeof run.caseTitle === 'string' && run.caseTitle.trim().length > 0
+  const visibleCaseTitle =
+    typeof run.caseTitle === 'string' && run.caseTitle.trim().length > 0
       ? run.caseTitle.trim()
       : typeof parentCase?.title === 'string' && parentCase.title.trim().length > 0
         ? parentCase.title.trim()
         : null;
 
-  const runSummary = formatRunCardSummary(run, blindHidden);
-  const runSummaryTitle = blindHidden
-    ? undefined
-    : run.reason && !runSummary.includes(run.reason)
+  const runSummary = formatRunCardSummary(run);
+  const runSummaryTitle =
+    run.reason && !runSummary.includes(run.reason)
       ? `${runSummary} (${run.reason})`
       : runSummary;
 
@@ -201,12 +189,11 @@ export function RunCardItem({
 
   return (
     <article
-      className={`ov-card ov-run-card${selected ? ' is-selected' : ''}${blindHidden ? ' is-blind-hidden' : ''}${isHistory ? ' is-history' : ''}`}
+      className={`ov-card ov-run-card${selected ? ' is-selected' : ''}${isHistory ? ' is-history' : ''}`}
       data-card-key={`run:${run.runId}`}
       data-run-id={run.runId}
       data-status={run.status}
       data-ephemeral={String(ephemeral)}
-      data-blind-hidden={String(blindHidden)}
       tabIndex={0}
       aria-selected={selected}
       onClick={onSelect}
@@ -232,12 +219,6 @@ export function RunCardItem({
             {formatRunStatusLabel(run.status)}
           </span>
           {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
-          {blindHidden ? (
-            <span className="ov-badge ov-badge-blind">
-              <LockIcon />
-              盲审屏蔽
-            </span>
-          ) : null}
         </div>
         <div className="ov-card-meta-actions">
           <div className="ov-card-meta">
@@ -264,79 +245,50 @@ export function RunCardItem({
         </div>
       </div>
 
-      {!blindHidden && visibleCaseTitle ? (
+      {visibleCaseTitle ? (
         <div className="ov-run-case-ref" data-run-case-title="true" title={visibleCaseTitle}>
           {visibleCaseTitle}
         </div>
       ) : null}
 
-      {blindHidden ? (
-        <>
-          <p className="ov-blind-notice">{BLIND_MASK_NOTICE}</p>
-          <div className="ov-card-footer">
-            <div className="ov-chips">
-              <span className="ov-chip">{run.caseId}</span>
-            </div>
-            <div className="ov-card-actions">
-              <button
-                type="button"
-                className="ov-btn ov-btn-ghost ov-btn-xs"
-                data-action="open-parent-case"
-                data-case-id={run.caseId}
-                title={`前往所属协作 ${run.caseId}`}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onOpenParentCase();
-                }}
-              >
-                <span>所属协作</span>
-                <ArrowUpRightIcon />
-              </button>
-            </div>
-          </div>
-        </>
-      ) : (
-        <>
-          <p className="ov-card-summary" title={runSummaryTitle}>
-            {runSummary}
-          </p>
-          <div className="ov-card-footer">
-            <div className="ov-chips">
-              <span className="ov-chip">
-                {run.purpose}/{run.access}
-              </span>
-              {typeof run.changedCount === 'number' ? (
-                <span className="ov-chip">
-                  变更 {run.changedCount} 文件 (+{run.addedCount ?? 0}/-{run.deletedCount ?? 0})
-                </span>
-              ) : null}
-              {run.worktreeState ? (
-                <span className="ov-chip">worktree:{run.worktreeState}</span>
-              ) : null}
-            </div>
-            <div className="ov-card-actions">
-              <button
-                type="button"
-                className="ov-btn ov-btn-ghost ov-btn-xs"
-                data-action="open-parent-case"
-                data-case-id={run.caseId}
-                title={
-                  visibleCaseTitle
-                    ? `前往所属协作：${visibleCaseTitle}`
-                    : `前往所属协作 ${run.caseId}`
-                }
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onOpenParentCase();
-                }}
-              >
-                <span>所属协作</span>
-                <ArrowUpRightIcon />
-              </button>
-            </div>
-          </div>
-        </>
-      )}
+      <p className="ov-card-summary" title={runSummaryTitle}>
+        {runSummary}
+      </p>
+      <div className="ov-card-footer">
+        <div className="ov-chips">
+          <span className="ov-chip">
+            {run.purpose}/{run.access}
+          </span>
+          {typeof run.changedCount === 'number' ? (
+            <span className="ov-chip">
+              变更 {run.changedCount} 文件 (+{run.addedCount ?? 0}/-{run.deletedCount ?? 0})
+            </span>
+          ) : null}
+          {run.worktreeState ? (
+            <span className="ov-chip">worktree:{run.worktreeState}</span>
+          ) : null}
+        </div>
+        <div className="ov-card-actions">
+          <button
+            type="button"
+            className="ov-btn ov-btn-ghost ov-btn-xs"
+            data-action="open-parent-case"
+            data-case-id={run.caseId}
+            title={
+              visibleCaseTitle
+                ? `前往所属协作：${visibleCaseTitle}`
+                : `前往所属协作 ${run.caseId}`
+            }
+            onClick={(ev) => {
+              ev.stopPropagation();
+              onOpenParentCase();
+            }}
+          >
+            <span>所属协作</span>
+            <ArrowUpRightIcon />
+          </button>
+        </div>
+      </div>
     </article>
   );
 }

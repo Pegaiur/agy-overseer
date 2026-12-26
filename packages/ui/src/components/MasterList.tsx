@@ -1,11 +1,6 @@
 // packages/ui/src/components/MasterList.tsx — 活跃全展置顶泳道、历史根会话可折叠泳道、键盘导航与分页剩余计数
 
 import { useMemo, type KeyboardEvent, type RefObject } from 'react';
-import {
-  computeBlindHiddenSets,
-  isRunBlindHiddenWithDetail,
-  type UiBlindHiddenSets,
-} from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
 import {
   HISTORY_RECENT_WINDOW,
@@ -82,16 +77,6 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
     [snapshot.cases],
   );
 
-  // 为已缓存完整 Case 详情预计算传递盲审隐藏闭包，与详情/产物出口完全统一
-  const blindSetsByCaseId = useMemo(() => {
-    const out = new Map<string, UiBlindHiddenSets>();
-    for (const [caseId, detail] of Object.entries(snapshot.caseDetails)) {
-      const authoritativeCase = caseById.get(caseId) ?? detail;
-      out.set(caseId, computeBlindHiddenSets(detail.posts, detail.runs, authoritativeCase));
-    }
-    return out;
-  }, [snapshot.caseDetails, caseById]);
-
   const flatItems = useMemo<readonly BoardLaneItem[]>(
     () => [...snapshot.lanes.active, ...snapshot.lanes.history],
     [snapshot.lanes.active, snapshot.lanes.history],
@@ -138,17 +123,6 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
 
   const selectedRunId = snapshot.selected?.kind === 'run' ? snapshot.selected.id : null;
 
-  const isRunBlindHidden = (run: (typeof snapshot.runs)[number]): boolean => {
-    const parentCase = caseById.get(run.caseId);
-    const parentDetail = snapshot.caseDetails[run.caseId] ?? null;
-    return isRunBlindHiddenWithDetail(
-      run,
-      parentCase,
-      parentDetail,
-      blindSetsByCaseId.get(run.caseId) ?? null,
-    );
-  };
-
   const renderEntryList = (entries: readonly ConversationLaneEntry[], isHistory: boolean) => (
     <div className="ov-card-list">
       {entries.map((entry) => {
@@ -162,7 +136,6 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
               caseSelected={caseSelected}
               selectedRunId={selectedRunId}
               isHistory={isHistory}
-              isRunBlindHidden={isRunBlindHidden}
               onSelectCase={() => void controller.selectCase(entry.caseItem.caseId)}
               onStopCase={() => void controller.stopCase(entry.caseItem.caseId)}
               onCaseKeyDown={handleCardKeyDown({
@@ -203,7 +176,6 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
             key={`run:${entry.run.runId}`}
             run={entry.run}
             parentCase={parentCase}
-            blindHidden={isRunBlindHidden(entry.run)}
             selected={selected}
             isHistory={isHistory}
             onSelect={() => void controller.selectRun(entry.run.runId)}

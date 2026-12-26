@@ -1,15 +1,10 @@
-// packages/ui/src/conversation-lanes.ts — 根会话泳道分组、OVSR 内部标题派生（盲审零泄漏）、活跃置顶与历史折叠保活
+// packages/ui/src/conversation-lanes.ts — 根会话泳道分组、OVSR 内部标题派生、活跃置顶与历史折叠保活
 
 import type {
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
-import {
-  computeBlindHiddenSets,
-  isRunBlindHiddenWithDetail,
-  type UiBlindHiddenSets,
-} from './blind-visibility.ts';
 import {
   isActiveRun,
   parseTimestampMs,
@@ -123,17 +118,6 @@ function compareDescTimestamp(aIso: string, aId: string, bIso: string, bId: stri
   const strCmp = bIso.localeCompare(aIso);
   if (strCmp !== 0) return strCmp;
   return aId.localeCompare(bId);
-}
-
-function readCaseDetail(
-  caseDetails: LaneDerivationInput['caseDetails'],
-  caseId: string,
-): BoardCaseDetailProjection | null {
-  if (!caseDetails) return null;
-  if (caseDetails instanceof Map) {
-    return caseDetails.get(caseId) ?? null;
-  }
-  return (caseDetails as Readonly<Record<string, BoardCaseDetailProjection>>)[caseId] ?? null;
 }
 
 function readLaneOverride(
@@ -253,10 +237,6 @@ function entryHasSelected(entry: ConversationLaneEntry, selected: BoardSelection
   return (
     (selected.kind === 'case' && selected.id === entry.id) || entry.hasSelectedChild
   );
-}
-
-function isCaseBlindPending(c: BoardCompactCaseProjection): boolean {
-  return Boolean(c.blindReviewPending || c.blockingBlind?.blocked);
 }
 
 interface TitleCandidate {
@@ -388,32 +368,17 @@ function computeHistoryLaneCounts(entries: readonly ConversationLaneEntry[]): {
  * 派生双泳道与根会话分组：
  * - 活跃区：全部活跃项完整展开，按根会话分组且本会话高亮置顶，泳道头展示 OVSR 内部标题与实时状态摘要；
  * - 历史区：按根会话分组为可折叠泳道（本会话置顶 -> 非空 OVSR 按最新更新时间倒序 -> 其他记录置底），
- *   支持默认策略、单独覆写与选中项自动展开保活；
- * - 盲审红线：严禁从盲审隐藏 Run 或盲审保护中 Case 提取任何内部标题。
+ *   支持默认策略、单独覆写与选中项自动展开保活。
  */
 export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes {
   const currentConvId = normalizeConversationId(state.conversationId);
   const runCaseIds = new Set(state.runs.map((r) => r.caseId));
-  const caseById = new Map(state.cases.map((c) => [c.caseId, c]));
   const selectedCaseId = state.selected?.kind === 'case' ? state.selected.id : null;
   const unknownOnly = state.unknownLoadedOnly === true;
 
-  // 为已缓存完整详情预计算传递盲审隐藏集合，用于标题派生严格防泄
-  const blindSetsByCaseId = new Map<string, UiBlindHiddenSets>();
-  if (state.caseDetails) {
-    const entries =
-      state.caseDetails instanceof Map
-        ? [...state.caseDetails.entries()]
-        : Object.entries(state.caseDetails);
-    for (const [caseId, detail] of entries) {
-      const authCase = caseById.get(caseId) ?? detail;
-      blindSetsByCaseId.set(caseId, computeBlindHiddenSets(detail.posts, detail.runs, authCase));
-    }
-  }
-
-  // 预收集每个非空根会话下的全部非盲审标题候选（活跃 Case / 全部 Case / 非盲审 Run）
+  // 预收集每个非空根会话下的全部标题候选（活跃 Case / 全部 Case / Run）
   const activeCaseTitlesByConv = new Map<string, TitleCandidate[]>();
-  const allNonBlindTitlesByConv = new Map<string, TitleCandidate[]>();
+  const allTitlesByConv = new Map<string, TitleCandidate[]>();
   const pushCandidate = (map: Map<string, TitleCandidate[]>, convId: string, cand: TitleCandidate): void => {
     let list = map.get(convId);
     if (!list) {
@@ -425,11 +390,11 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
 
   for (const c of state.cases) {
     const convId = normalizeConversationId(c.conversationId);
-    if (convId === null || isCaseBlindPending(c)) continue;
+    if (convId === null) continue;
     const title = typeof c.title === 'string' ? c.title.trim() : '';
     if (title.length === 0) continue;
     const cand: TitleCandidate = { title, updatedAt: c.updatedAt, kindRank: 0, id: c.caseId };
-    pushCandidate(allNonBlindTitlesByConv, convId, cand);
+    pushCandidate(allTitlesByConv, convId, cand);
     if (c.state === 'running' || c.state === 'waiting') {
       pushCandidate(activeCaseTitlesByConv, convId, cand);
     }
@@ -438,15 +403,9 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   for (const run of state.runs) {
     const convId = normalizeConversationId(run.conversationId);
     if (convId === null) continue;
-    const parentCase = caseById.get(run.caseId);
-    const parentDetail = readCaseDetail(state.caseDetails, run.caseId);
-    const blindSets = blindSetsByCaseId.get(run.caseId) ?? null;
-    if (isRunBlindHiddenWithDetail(run, parentCase, parentDetail, blindSets)) {
-      continue;
-    }
     const rawTitle = typeof run.caseTitle === 'string' ? run.caseTitle.trim() : '';
     if (rawTitle.length === 0) continue;
-    pushCandidate(allNonBlindTitlesByConv, convId, {
+    pushCandidate(allTitlesByConv, convId, {
       title: rawTitle,
       updatedAt: run.updatedAt,
       kindRank: 1,
@@ -460,7 +419,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
       const activeTitle = pickBestCandidate(activeCaseTitlesByConv.get(convId) ?? []);
       if (activeTitle !== null) return activeTitle;
     }
-    return pickBestCandidate(allNonBlindTitlesByConv.get(convId) ?? []);
+    return pickBestCandidate(allTitlesByConv.get(convId) ?? []);
   };
 
   // --- 1. 收集活跃与历史候选条目（混合视图按 Case 聚合下属 Worker，单任务/孤儿 Run 保持独立） ---

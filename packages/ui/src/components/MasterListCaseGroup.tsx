@@ -2,7 +2,6 @@
 
 import type { KeyboardEvent } from 'react';
 import type { BoardRunProjection } from '@ovsr/protocol/ui';
-import { BLIND_MASK_NOTICE } from '../blind-visibility.ts';
 import {
   canStopCase,
   extractSuggestedActions,
@@ -20,14 +19,13 @@ import {
 } from '../reason-labels.ts';
 import type { CaseGroupEntry } from '../state-store.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
-import { AlertIcon, ChevronIcon, LockIcon, StopIcon } from './MasterListIcons.tsx';
+import { AlertIcon, ChevronIcon, StopIcon } from './MasterListIcons.tsx';
 
 export interface CaseGroupCardProps {
   readonly entry: CaseGroupEntry;
   readonly caseSelected: boolean;
   readonly selectedRunId: string | null;
   readonly isHistory: boolean;
-  readonly isRunBlindHidden: (run: BoardRunProjection) => boolean;
   readonly onSelectCase: () => void;
   readonly onStopCase: () => void;
   readonly onCaseKeyDown: (ev: KeyboardEvent<HTMLElement>) => void;
@@ -57,7 +55,6 @@ function resolveRunDotClass(run: BoardRunProjection): string {
 interface NestedRunRowProps {
   readonly run: BoardRunProjection;
   readonly parentCaseId: string;
-  readonly blindHidden: boolean;
   readonly selected: boolean;
   readonly isHistoryRow: boolean;
   readonly onSelect: () => void;
@@ -68,7 +65,6 @@ interface NestedRunRowProps {
 function NestedRunRow({
   run,
   parentCaseId,
-  blindHidden,
   selected,
   isHistoryRow,
   onSelect,
@@ -77,23 +73,21 @@ function NestedRunRow({
 }: NestedRunRowProps) {
   const ephemeral = isEphemeralBoardRun(run);
   const statusTone = resolveRunStatusTone(run.status);
-  const summaryText = formatRunCardSummary(run, blindHidden);
-  const summaryTitle = blindHidden
-    ? undefined
-    : run.reason && !summaryText.includes(run.reason)
+  const summaryText = formatRunCardSummary(run);
+  const summaryTitle =
+    run.reason && !summaryText.includes(run.reason)
       ? `${summaryText} (${run.reason})`
       : summaryText;
 
   return (
     <article
-      className={`ov-roster-row${selected ? ' is-selected' : ''}${blindHidden ? ' is-blind-hidden' : ''}${isHistoryRow ? ' is-history' : ''}`}
+      className={`ov-roster-row${selected ? ' is-selected' : ''}${isHistoryRow ? ' is-history' : ''}`}
       data-card-key={`run:${run.runId}`}
       data-run-id={run.runId}
       data-nested-run="true"
       data-parent-case-id={parentCaseId}
       data-status={run.status}
       data-ephemeral={String(ephemeral)}
-      data-blind-hidden={String(blindHidden)}
       tabIndex={0}
       aria-selected={selected}
       onClick={onSelect}
@@ -114,25 +108,15 @@ function NestedRunRow({
             {formatRunStatusLabel(run.status)}
           </span>
           {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
-          {blindHidden ? (
-            <span className="ov-badge ov-badge-blind">
-              <LockIcon />
-              盲审
-            </span>
-          ) : null}
-          {!blindHidden && typeof run.changedCount === 'number' && run.changedCount > 0 ? (
+          {typeof run.changedCount === 'number' && run.changedCount > 0 ? (
             <span className="ov-chip">
               {run.changedCount} 文件 (+{run.addedCount ?? 0}/-{run.deletedCount ?? 0})
             </span>
           ) : null}
         </div>
-        {blindHidden ? (
-          <div className="ov-roster-line2 ov-blind-notice">{BLIND_MASK_NOTICE}</div>
-        ) : (
-          <div className="ov-roster-line2" title={summaryTitle}>
-            {summaryText}
-          </div>
-        )}
+        <div className="ov-roster-line2" title={summaryTitle}>
+          {summaryText}
+        </div>
       </div>
 
       <div className="ov-roster-right">
@@ -165,7 +149,6 @@ export function CaseGroupCard({
   caseSelected,
   selectedRunId,
   isHistory,
-  isRunBlindHidden,
   onSelectCase,
   onStopCase,
   onCaseKeyDown,
@@ -233,12 +216,6 @@ export function CaseGroupCard({
               </span>
             ) : caseItem.state === 'closed' ? (
               <span className="ov-badge ov-tone-neutral">已结案</span>
-            ) : null}
-            {caseItem.blindReviewPending ? (
-              <span className="ov-badge ov-badge-blind">
-                <LockIcon />
-                盲审保护
-              </span>
             ) : null}
           </div>
 
@@ -313,7 +290,6 @@ export function CaseGroupCard({
               key={run.runId}
               run={run}
               parentCaseId={caseItem.caseId}
-              blindHidden={isRunBlindHidden(run)}
               selected={selectedRunId === run.runId}
               isHistoryRow={false}
               onSelect={() => onSelectRun(run.runId)}
@@ -347,7 +323,6 @@ export function CaseGroupCard({
                       key={run.runId}
                       run={run}
                       parentCaseId={caseItem.caseId}
-                      blindHidden={isRunBlindHidden(run)}
                       selected={selectedRunId === run.runId}
                       isHistoryRow={true}
                       onSelect={() => onSelectRun(run.runId)}

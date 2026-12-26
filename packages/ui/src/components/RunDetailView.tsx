@@ -1,8 +1,7 @@
-// packages/ui/src/components/RunDetailView.tsx — Run 详情（窄栏防失明返回条、盲审全出口遮罩、4 语义 Tab、fileView 与 Diff）
+// packages/ui/src/components/RunDetailView.tsx — Run 详情（窄栏防失明返回条、4 语义 Tab、fileView 与 Diff）
 
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import type { BoardRunDetailProjection, BoardRunProjection } from '@ovsr/protocol/ui';
-import { BLIND_MASK_NOTICE, isRunBlindHiddenWithDetail } from '../blind-visibility.ts';
 import type { BoardController } from '../controller.ts';
 import { extractManifestDisclosure } from '../diff-manifest.ts';
 import {
@@ -67,11 +66,6 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
     ? (snapshot.cases.find((c) => c.caseId === run.caseId) ?? parentCaseDetail)
     : null;
 
-  const blindHidden = useMemo(() => {
-    if (!run) return false;
-    return isRunBlindHiddenWithDetail(run, parentCase, parentCaseDetail);
-  }, [run, parentCase, parentCaseDetail]);
-
   const [prevRunId, setPrevRunId] = useState<string>(runId);
   const [toolEventsOverride, setToolEventsOverride] = useState<boolean | null>(null);
   if (prevRunId !== runId) {
@@ -131,18 +125,18 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
       : run.execution['stopEvidence'] && typeof run.execution['stopEvidence'] === 'object'
         ? (run.execution['stopEvidence'] as Record<string, unknown>)
         : null;
-  const warnings = blindHidden ? [] : collectRunWarnings(run);
-  const toolSummary = deriveToolEventsSummary(run, blindHidden);
-  const usageDisplay = deriveAgyUsageSummaryDisplay(run, blindHidden);
-  const diagnostics = deriveRunDiagnostics(run, blindHidden);
+  const warnings = collectRunWarnings(run);
+  const toolSummary = deriveToolEventsSummary(run);
+  const usageDisplay = deriveAgyUsageSummaryDisplay(run);
+  const diagnostics = deriveRunDiagnostics(run);
   const activityText =
-    !blindHidden && typeof run.activityText === 'string' && run.activityText.trim().length > 0
+    typeof run.activityText === 'string' && run.activityText.trim().length > 0
       ? run.activityText.trim()
       : null;
-  const reviewBasis = deriveRunReviewBasis(run, blindHidden);
-  const manifestDisclosure = blindHidden ? null : extractManifestDisclosure(run);
+  const reviewBasis = deriveRunReviewBasis(run);
+  const manifestDisclosure = extractManifestDisclosure(run);
   const toolEventsExpanded = toolEventsOverride ?? !toolSummary.defaultCollapsed;
-  const evidenceLines = !blindHidden && Array.isArray(run.result?.['evidence'])
+  const evidenceLines = Array.isArray(run.result?.['evidence'])
     ? (run.result!['evidence'] as readonly unknown[]).map(formatEvidenceLine).filter((x): x is string => x !== null)
     : [];
 
@@ -154,18 +148,16 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   const diffLoadedBytes = diffBuffer ? diffBuffer.content.length : 0;
   const diffBufferLoaded = Boolean(diffBuffer && !diffBuffer.loading && !diffBuffer.error);
   const runDetailVerified = runDetail !== null && !snapshot.staleRunDetailIds.includes(runId);
-  const diffTabMode = blindHidden
-    ? null
-    : deriveRunDiffTabMode({
-        run,
-        runDetailLoaded: runDetailVerified,
-        reviewBasis,
-        diffTotalBytes,
-        diffBufferContent: diffBuffer?.content ?? '',
-        diffBufferLoaded,
-        diffBufferError: diffBuffer?.error ?? null,
-        disclosure: manifestDisclosure,
-      });
+  const diffTabMode = deriveRunDiffTabMode({
+    run,
+    runDetailLoaded: runDetailVerified,
+    reviewBasis,
+    diffTotalBytes,
+    diffBufferContent: diffBuffer?.content ?? '',
+    diffBufferLoaded,
+    diffBufferError: diffBuffer?.error ?? null,
+    disclosure: manifestDisclosure,
+  });
 
   const handleCopyPath = (label: string, filePath: string): void => {
     void copyPlainText(filePath).then((ok) => {
@@ -197,7 +189,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   };
 
   return (
-    <div className="ov-run-detail" data-detail-run-id={run.runId} data-blind-hidden={String(blindHidden)}>
+    <div className="ov-run-detail" data-detail-run-id={run.runId}>
       {drillBar}
 
       <div className="ov-detail-sticky">
@@ -207,7 +199,6 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
               <h3>Run · {run.runId}</h3>
               <span className="ov-badge">{formatRunStatusLabel(run.status)}</span>
               {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
-              {blindHidden ? <span className="ov-badge ov-badge-blind">🔒 盲审屏蔽</span> : null}
             </div>
             <span className="ov-subtle ov-mono">
               {run.memberId} · {run.adapter} · {run.purpose}/{run.access} · 耗时{' '}
@@ -216,30 +207,28 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
           </div>
 
           <div className="ov-detail-actions">
-            {!blindHidden ? (
-              snapshot.canUpdateModelContext ? (
-                <button
-                  type="button"
-                  className="ov-btn"
-                  data-action="attach-run-context"
-                  data-run-id={run.runId}
-                  onClick={handleRunContextAction}
-                >
-                  挂载到对话上下文
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="ov-btn ov-btn-ghost"
-                  data-action="copy-run-context"
-                  data-run-id={run.runId}
-                  onClick={handleRunContextAction}
-                >
-                  复制运行摘要
-                </button>
-              )
-            ) : null}
-            {!blindHidden && !ephemeral && run.canOpenScene ? (
+            {snapshot.canUpdateModelContext ? (
+              <button
+                type="button"
+                className="ov-btn"
+                data-action="attach-run-context"
+                data-run-id={run.runId}
+                onClick={handleRunContextAction}
+              >
+                挂载到对话上下文
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ov-btn ov-btn-ghost"
+                data-action="copy-run-context"
+                data-run-id={run.runId}
+                onClick={handleRunContextAction}
+              >
+                复制运行摘要
+              </button>
+            )}
+            {!ephemeral && run.canOpenScene ? (
               <button
                 type="button"
                 className="ov-btn"
@@ -264,48 +253,24 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
           </div>
         </div>
 
-        {!blindHidden ? (
-          <div className="ov-tabbar" role="tablist" aria-label="运行详情视图">
-            {RUN_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={snapshot.activeRunTab === tab.id}
-                data-run-tab={tab.id}
-                className={`ov-tab-item${snapshot.activeRunTab === tab.id ? ' is-active' : ''}`}
-                onClick={() => controller.setRunTab(tab.id)}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        ) : null}
+        <div className="ov-tabbar" role="tablist" aria-label="运行详情视图">
+          {RUN_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={snapshot.activeRunTab === tab.id}
+              data-run-tab={tab.id}
+              className={`ov-tab-item${snapshot.activeRunTab === tab.id ? ' is-active' : ''}`}
+              onClick={() => controller.setRunTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* 盲审隐藏 Run 全出口严格短路：零正文/报告/Diff/fileView/open_scene/warnings/toolEvents/evidence */}
-      {blindHidden ? (
-        <div className="ov-detail-body">
-          <section className="ov-section">
-            <dl className="ov-kv">
-              <dt>成员 / 驱动</dt>
-              <dd>{run.memberId} / {run.adapter}</dd>
-              <dt>状态</dt>
-              <dd>{formatRunStatusLabel(run.status)}</dd>
-              <dt>所属协作</dt>
-              <dd className="ov-mono">{run.caseId} (segment {run.segment})</dd>
-              <dt>耗时</dt>
-              <dd><LiveElapsed startedAt={run.startedAt} endedAt={run.endedAt} /></dd>
-              <dt>投递阶段</dt>
-              <dd>{run.sendState}</dd>
-            </dl>
-          </section>
-          <section className="ov-blind-shield" data-blind-masked="true">
-            🔒 {BLIND_MASK_NOTICE}（正文、报告、Diff、文件路径、现场入口、告警与工具轨迹均已屏蔽）
-          </section>
-        </div>
-      ) : (
-        <div className="ov-detail-body">
+      <div className="ov-detail-body">
           {snapshot.activeRunTab === 'overview' ? (
             <RunOverviewTab
               run={run}
@@ -363,7 +328,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
             </section>
           ) : null}
 
-          {snapshot.activeRunTab === 'diff' && diffTabMode ? (
+          {snapshot.activeRunTab === 'diff' ? (
             <section className="ov-section" data-artifact-kind="diff">
               <div className="ov-section-head">
                 <h4>变更 Diff（{formatBytes(diffTotalBytes)}）</h4>
@@ -455,7 +420,6 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
             </section>
           ) : null}
         </div>
-      )}
     </div>
   );
 }
