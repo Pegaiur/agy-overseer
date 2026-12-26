@@ -149,6 +149,7 @@ function shrinkCompactPage<T extends { readonly updatedAt: string }>(
 }
 
 export interface QueryListRunsOptions {
+  readonly caseId?: string;
   readonly projectId?: string;
   readonly projectPath?: string;
   readonly conversationId?: string;
@@ -214,6 +215,10 @@ export function queryListRunsView(
 
   const baseConds: string[] = [];
   const baseParams: unknown[] = [];
+  if (options.caseId) {
+    baseConds.push('r.case_id = ?');
+    baseParams.push(options.caseId);
+  }
   if (options.projectId) {
     baseConds.push('c.project_id = ?');
     baseParams.push(options.projectId);

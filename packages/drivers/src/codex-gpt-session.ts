@@ -417,9 +417,12 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         if (!effectiveEphemeral) {
           try {
             const projects = await listAllDesktopProjects(mainConn.transport, rpcTimeoutMs);
+            const projectMatchCwd =
+              nonEmptyString(context.worktree?.sourceCheckoutRoot) ?? options.cwd;
             const matched = matchDesktopProject(projects, {
-              cwd: options.cwd,
+              cwd: projectMatchCwd,
               explicitProject: context.projectName,
+              fallbackProjectName: context.fallbackProjectName,
               platform: options.platform,
             });
             if (matched) desktopProjectId = matched.id;

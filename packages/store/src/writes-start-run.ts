@@ -66,11 +66,49 @@ interface RunLifecycleRow {
   readonly send_state: SendState;
   readonly started_at: string | null;
   readonly turn_id: string | null;
+  readonly activity_text: string | null;
   readonly input_json: string;
   readonly binding_json: string;
   readonly execution_json: string;
+  readonly result_json: string | null;
   readonly session_key: string | null;
   readonly memory_key: string | null;
+}
+
+export const MAX_STORE_ACTIVITY_TEXT_CHARS = 256;
+const MAX_STORE_TOOL_EVENTS = 64;
+const DEFAULT_START_ACTIVITY_TEXTS: ReadonlySet<string> = new Set([
+  'prompt_sent',
+  'turn_started',
+  'starting',
+]);
+
+function normalizeStoreActivityText(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').trim();
+  if (cleaned.length === 0) return null;
+  if (cleaned.length <= MAX_STORE_ACTIVITY_TEXT_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_STORE_ACTIVITY_TEXT_CHARS - 1)}…`;
+}
+
+function sanitizeStoreToolEvents(
+  events: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  const sliced = events.length > MAX_STORE_TOOL_EVENTS
+    ? events.slice(events.length - MAX_STORE_TOOL_EVENTS)
+    : events;
+  return sliced.map((ev) => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ev)) {
+      if (typeof v === 'string') {
+        const cleaned = v.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').trim();
+        out[k] = cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+      } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+        out[k] = v;
+      }
+    }
+    return out;
+  });
 }
 
 export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
@@ -452,7 +490,7 @@ function loadActiveOwnedRun(
   const row = db
     .prepare(
       `SELECT id, case_id, member_id, adapter, instance_id, status, send_state, started_at,
-              turn_id, input_json, binding_json, execution_json, session_key, memory_key
+              turn_id, activity_text, input_json, binding_json, execution_json, result_json, session_key, memory_key
        FROM runs WHERE id = ?`,
     )
     .get(runId) as RunLifecycleRow | undefined;
@@ -647,11 +685,26 @@ export function markStartedTx(
       explicitTurnId: input.turnId,
     });
 
+    // 启动期防倒覆盖：仅当 activity_text 为空或初始默认态时才填入默认 prompt_sent/turn_started，严禁覆写启动前已到达的真实活动
+    const existingActivity =
+      typeof row.activity_text === 'string' ? row.activity_text.trim() : '';
+    const isExistingInitial =
+      existingActivity.length === 0 || DEFAULT_START_ACTIVITY_TEXTS.has(existingActivity);
+    const incomingActivity = normalizeStoreActivityText(input.activityText);
+    const isIncomingDefault =
+      incomingActivity !== null && DEFAULT_START_ACTIVITY_TEXTS.has(incomingActivity);
+    const nextActivityText =
+      incomingActivity === null
+        ? row.activity_text
+        : isIncomingDefault && !isExistingInitial
+          ? row.activity_text
+          : incomingActivity;
+
     db.prepare(
       `UPDATE runs
        SET status = ?,
            started_at = ?,
-           activity_text = COALESCE(?, activity_text),
+           activity_text = ?,
            execution_json = ?,
            binding_json = ?,
            session_key = ?,
@@ -661,7 +714,7 @@ export function markStartedTx(
     ).run(
       nextStatus,
       nextStartedAt,
-      input.activityText ?? null,
+      nextActivityText,
       synced.executionJson,
       JSON.stringify(mergedBinding),
       synced.sessionKey,
@@ -669,6 +722,41 @@ export function markStartedTx(
       now,
       row.id,
     );
+  });
+}
+
+/** 单事务运行期活动落盘（强校验 instance_id 与活跃态，裁剪 activity_text <= 256 字符并按需合并 result_json.toolEvents）。 */
+export function recordRunActivityTx(
+  db: SqliteDatabaseLike,
+  input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string | null;
+    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly now?: string;
+  },
+): void {
+  const now = input.now ?? new Date().toISOString();
+  runImmediateTransaction(db, () => {
+    const row = loadActiveOwnedRun(db, input.runId, input.instanceId);
+    const normalizedText =
+      input.activityText !== undefined ? normalizeStoreActivityText(input.activityText) : null;
+    const nextActivityText = normalizedText ?? row.activity_text;
+    let nextResultJson = row.result_json;
+    if (input.toolEvents !== undefined) {
+      const mergedResult = mergePatchObject(parseJsonObject(row.result_json), {
+        toolEvents: sanitizeStoreToolEvents(input.toolEvents),
+      });
+      nextResultJson = JSON.stringify(mergedResult);
+    }
+
+    db.prepare(
+      `UPDATE runs
+       SET activity_text = ?,
+           result_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextActivityText, nextResultJson, now, row.id);
   });
 }
 

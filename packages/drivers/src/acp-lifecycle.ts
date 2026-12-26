@@ -258,11 +258,15 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
         title: update['title'] ?? update['name'],
         status: update['status'],
       });
-      options.hooks?.onActivity?.(
-        typeof update['title'] === 'string' ? update['title'] : 'tool_call',
-        undefined,
-        updateType,
-      );
+      const actLabel =
+        typeof update['title'] === 'string' && update['title'].trim().length > 0
+          ? update['title']
+          : typeof update['name'] === 'string' && update['name'].trim().length > 0
+            ? update['name']
+            : 'tool_call';
+      options.hooks?.onActivity?.(actLabel, undefined, updateType, {
+        toolEvents: toolEvents.map((ev) => ({ ...ev })),
+      });
     }
 
     options.onSessionUpdate?.(update, true);

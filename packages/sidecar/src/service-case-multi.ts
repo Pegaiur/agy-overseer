@@ -676,6 +676,7 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly message?: string;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
+  readonly reason?: string;
 } {
   const requestId = asOptStr(input['requestId']) ?? `req-${crypto.randomUUID()}`;
   const caseId = asOptStr(input['caseId']);
@@ -694,5 +695,6 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
     message: typeof input['message'] === 'string' ? input['message'] : undefined,
     extraRuns: asOptNum(input['extraRuns']),
     targetMembers: asOptStrArr(input['targetMembers']),
+    reason: asOptStr(input['reason']),
   };
 }

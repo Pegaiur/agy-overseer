@@ -10,6 +10,9 @@ import {
 import { isStopEvidenceSettled } from '@ovsr/platform';
 
 export const MAX_TOOL_EVENTS = 64;
+export const MAX_TOOL_EVENT_ID_CHARS = 128;
+export const MAX_TOOL_EVENT_TITLE_CHARS = 160;
+export const MAX_TOOL_EVENT_STATUS_CHARS = 64;
 
 const ALLOWED_PEER_SERVER = 'ovsr-peer';
 const ALLOWED_PEER_TOOL = 'ask_peer';
@@ -65,16 +68,22 @@ export function buildDeliveredMetaBindingPatch(
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
-/** 合并工具事件（按 ID 覆盖并最多保留最近 64 项）。 */
+function clipBoundedInlineField(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+/** 合并工具事件（入口统一裁剪单条字段长度并按 ID 覆盖，最多保留最近 64 项有界安全快照）。 */
 export function upsertToolEvent(
   events: AcpToolEvent[],
   incoming: { readonly id?: unknown; readonly title?: unknown; readonly status?: unknown },
 ): void {
-  const id =
-    typeof incoming.id === 'string' && incoming.id.trim().length > 0 ? incoming.id.trim() : null;
-  if (!id) return;
-  const title = typeof incoming.title === 'string' ? incoming.title : '';
-  const status = typeof incoming.status === 'string' ? incoming.status : 'running';
+  const id = clipBoundedInlineField(incoming.id, MAX_TOOL_EVENT_ID_CHARS);
+  if (id.length === 0) return;
+  const title = clipBoundedInlineField(incoming.title, MAX_TOOL_EVENT_TITLE_CHARS);
+  const status = clipBoundedInlineField(incoming.status, MAX_TOOL_EVENT_STATUS_CHARS);
 
   const existingIdx = events.findIndex((item) => item.id === id);
   if (existingIdx !== -1) {
@@ -85,7 +94,7 @@ export function upsertToolEvent(
       status: status.length > 0 ? status : prev.status,
     };
   } else {
-    events.push({ id, title, status });
+    events.push({ id, title, status: status.length > 0 ? status : 'running' });
   }
   while (events.length > MAX_TOOL_EVENTS) {
     events.shift();

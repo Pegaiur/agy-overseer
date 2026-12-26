@@ -31,6 +31,7 @@ import {
   markBeforeSendTx,
   markStartedTx,
   markStoppingTx,
+  recordRunActivityTx,
   reserveKeysTx,
   startCaseTx,
   updateRunBindingTx,
@@ -380,6 +381,13 @@ export interface StoreHandle extends StorePort {
     readonly turnId?: string;
     readonly now?: string;
   }): void;
+  recordRunActivity(input: {
+    readonly runId: string;
+    readonly instanceId: string;
+    readonly activityText?: string | null;
+    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly now?: string;
+  }): void;
   markStopping(input: {
     readonly runId: string;
     readonly instanceId: string;
@@ -541,6 +549,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     markStarted(input) {
       markStartedTx(db, input);
+    },
+    recordRunActivity(input) {
+      recordRunActivityTx(db, input);
     },
     markStopping(input) {
       markStoppingTx(db, input);

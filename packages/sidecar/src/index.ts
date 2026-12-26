@@ -18,6 +18,35 @@ export {
 } from './case-engine.ts';
 
 export {
+  DEFAULT_ACTIVITY_THROTTLE_MS,
+  MAX_ACTIVITY_TEXT_CHARS,
+  RunActivityTracker,
+  normalizeThrottleActivityText,
+  type ActivitySnapshot,
+  type RecordActivityEventInput,
+  type RunActivityTrackerOptions,
+} from './activity-throttle.ts';
+
+export {
+  DIAGNOSTIC_MESSAGE_MAX_CHARS,
+  buildEarlyExitSettlementInput,
+  composeDiagnosticMessage,
+  isUnstartedBoundRun,
+  mergeStopEvidence,
+  resolveOutcomeSettlement,
+  sanitizeDiagnosticMessage,
+  type ResolveOutcomeSettlementInput,
+  type ResolvedOutcomeSettlement,
+} from './settlement-diagnostics.ts';
+
+export {
+  MAX_THREAD_TITLE_CHARS,
+  deriveFallbackProjectName,
+  resolveRunThreadTitle,
+  type ResolveRunThreadTitleInput,
+} from './dispatch-parse.ts';
+
+export {
   cleanupClosedCaseAgySessionDirs,
   sanitizeEngineLogText,
   type AgySessionCleanupResult,

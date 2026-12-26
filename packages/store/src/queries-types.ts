@@ -38,6 +38,7 @@ export interface RunStatusView {
   readonly status: RunStatus;
   readonly reason: string | null;
   readonly sendState: SendState;
+  readonly turnId?: string | null;
   readonly activityText: string | null;
   readonly isUnresolvedUnknown: boolean;
   readonly stopEvidence: StopEvidence | null;

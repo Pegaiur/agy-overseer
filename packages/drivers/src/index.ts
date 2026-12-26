@@ -71,6 +71,9 @@ export {
 
 export {
   MAX_TOOL_EVENTS,
+  MAX_TOOL_EVENT_ID_CHARS,
+  MAX_TOOL_EVENT_STATUS_CHARS,
+  MAX_TOOL_EVENT_TITLE_CHARS,
   PRE_START_BLOCKED_REASONS,
   arbitrateAcpOutcome,
   buildDeliveredMetaBindingPatch,
@@ -141,6 +144,8 @@ export {
   type CodexSessionTimings,
   type CodexSpawnSpec,
 } from './codex-gpt-session.ts';
+
+export { listAllDesktopProjects } from './codex-gpt-connection.ts';
 
 export {
   DEFAULT_CODEX_PROBE_TIMEOUT_MS,

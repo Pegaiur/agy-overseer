@@ -384,6 +384,7 @@ export function filterRunStatusForViewer<T extends {
   }
   return {
     ...run,
+    turnId: null,
     activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
     hidden: true,
     blindPending: true,

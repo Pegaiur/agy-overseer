@@ -126,6 +126,7 @@ export interface SettleAndAdvanceResult {
   readonly caseId: string;
   readonly runId: string;
   readonly runStatus: TerminalRunStatus;
+  readonly reason: string | null;
   readonly caseState: string;
   readonly revision: number;
   readonly currentV: number;
@@ -182,14 +183,14 @@ export function settleRunAndAdvanceWithSavepointTx(
   return runImmediateTransaction(db, () => {
     const run = db
       .prepare(
-        `SELECT id, case_id, segment, workspace_id, member_id, adapter, purpose, instance_id, status,
+        `SELECT id, case_id, segment, workspace_id, member_id, adapter, purpose, instance_id, status, reason,
                 send_state, started_at, turn_id, session_key, input_json, execution_json, binding_json, result_json
          FROM runs WHERE id = ?`,
       )
       .get(input.runId) as
       | {
           id: string; case_id: string; segment: number; workspace_id: string | null;
-          member_id: string; adapter: string; purpose: string; instance_id: string; status: string;
+          member_id: string; adapter: string; purpose: string; instance_id: string; status: string; reason: string | null;
           send_state: SendState; started_at: string | null; turn_id: string | null; session_key: string | null;
           input_json: string; execution_json: string; binding_json: string; result_json: string | null;
         }
@@ -237,6 +238,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       if (run.status === effectiveStatus) {
         return {
           caseId: caseRow.id, runId: run.id, runStatus: run.status as TerminalRunStatus,
+          reason: run.reason,
           caseState: caseRow.state, revision: caseRow.revision, currentV: caseRow.current_v,
           currentQ: caseRow.current_q, remainingRuns: caseRow.remaining_runs,
           deliveryPostId: null, replyPostId: null, broadcastPostId: null,
@@ -328,7 +330,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     // 轮内 peer-ask 子 Run 结算绝不独立推进或改写 Case 状态（含 stoppedDuringSettlement 隔离）
     if (isInlinePeerChild || !isCurrentRunningSegment) {
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -348,7 +350,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       ).some((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] !== true);
       if (otherUnstoppedSiblings) {
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
           savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -373,7 +375,7 @@ export function settleRunAndAdvanceWithSavepointTx(
         { caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: stopFact }, now,
       );
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'waiting',
         revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: stopFact, idempotentReplay: false,
@@ -418,7 +420,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           solicitPostId: caseRow.current_q,
         });
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'running',
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
           savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -443,7 +445,7 @@ export function settleRunAndAdvanceWithSavepointTx(
         { caseId: caseRow.id, state: 'waiting', revision: nextRev, exit: planErrFact }, now,
       );
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'waiting',
         revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: planErrFact, idempotentReplay: false,
@@ -454,7 +456,7 @@ export function settleRunAndAdvanceWithSavepointTx(
 
     if (!plan) {
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
         savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -536,14 +538,14 @@ export function settleRunAndAdvanceWithSavepointTx(
           { caseId: caseRow.id, state: targetState, revision: nextRev, exit: fact }, now,
         );
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: targetState,
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: targetState,
           revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
           savepointRolledBack: false, exitFact: fact, idempotentReplay: false,
         };
       }
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: caseRow.state,
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
         revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
         savepointRolledBack: false, exitFact: null, idempotentReplay: false,
@@ -729,7 +731,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           solicitPostId: caseRow.current_q,
         });
         return {
-          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
+          caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'running',
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
           deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
           savepointRolledBack: true, exitFact: null, idempotentReplay: false,
@@ -758,7 +760,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       );
 
       return {
-        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'waiting',
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'waiting',
         revision: nextRev, currentV, currentQ: caseRow.current_q, remainingRuns,
         deliveryPostId, replyPostId, broadcastPostId, reservedRunIds: [],
         savepointRolledBack: true, exitFact: waitFact, idempotentReplay: false,
@@ -766,7 +768,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     }
 
     return {
-      caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, caseState: 'running',
+      caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: 'running',
       revision: caseRow.revision, currentV, currentQ, remainingRuns,
       deliveryPostId, replyPostId, broadcastPostId, reservedRunIds,
       savepointRolledBack: false, exitFact: null, idempotentReplay: false,

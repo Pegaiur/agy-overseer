@@ -346,22 +346,42 @@ export function checkThreadContinuity(
 export interface DesktopProjectCandidate {
   readonly id: string;
   readonly name?: string;
+  readonly roots?: readonly string[];
+  readonly root?: string;
   readonly rootPath?: string;
   readonly cwd?: string;
   readonly path?: string;
 }
 
+function collectCandidateRoots(proj: DesktopProjectCandidate): readonly string[] {
+  const roots: string[] = [];
+  const add = (raw: string | undefined): void => {
+    const cleaned = nonEmptyString(raw);
+    if (cleaned && !roots.includes(cleaned)) roots.push(cleaned);
+  };
+  if (Array.isArray(proj.roots)) {
+    for (const r of proj.roots) add(r);
+  }
+  add(proj.root);
+  add(proj.rootPath);
+  add(proj.cwd);
+  add(proj.path);
+  return roots;
+}
+
 /**
  * 新持久线程项目匹配优先级：
- * 1. 显式项目名 / ID 匹配；
- * 2. 精确根目录匹配；
- * 3. 最长祖先根目录匹配（Windows 大小写折叠）。
+ * 1. 显式项目名 / ID 匹配（explicitProject）；
+ * 2. 精确根目录匹配（遍历项目全部 roots[] / root / rootPath / cwd / path）；
+ * 3. 最长祖先根目录匹配（Windows 大小写折叠）；
+ * 4. 推导目录名兜底匹配（fallbackProjectName）：仅在前三步均未命中且命中唯一项目时兜底，防跨盘同名误配。
  */
 export function matchDesktopProject(
   projects: readonly DesktopProjectCandidate[],
   opts: {
     readonly cwd: string;
     readonly explicitProject?: string | null;
+    readonly fallbackProjectName?: string | null;
     readonly platform?: NodeJS.Platform;
   },
 ): DesktopProjectCandidate | null {
@@ -384,23 +404,41 @@ export function matchDesktopProject(
   let bestAncestor: { readonly project: DesktopProjectCandidate; readonly len: number } | null = null;
 
   for (const proj of projects) {
-    const rawRoot = nonEmptyString(proj.rootPath) ?? nonEmptyString(proj.cwd) ?? nonEmptyString(proj.path);
-    if (!rawRoot) continue;
-    const normRoot = foldPathKey(normalizeWinPath(rawRoot), platform).replace(/\/+$/, '');
-    if (normRoot.length === 0) continue;
+    const candidateRoots = collectCandidateRoots(proj);
+    for (const rawRoot of candidateRoots) {
+      const normRoot = foldPathKey(normalizeWinPath(rawRoot), platform).replace(/\/+$/, '');
+      if (normRoot.length === 0) continue;
 
-    if (normCwd === normRoot) {
-      exactRootMatch = proj;
-      break;
-    }
-    if (normCwd.startsWith(`${normRoot}/`)) {
-      if (!bestAncestor || normRoot.length > bestAncestor.len) {
-        bestAncestor = { project: proj, len: normRoot.length };
+      if (normCwd === normRoot) {
+        exactRootMatch = proj;
+        break;
       }
+      if (normCwd.startsWith(`${normRoot}/`)) {
+        if (!bestAncestor || normRoot.length > bestAncestor.len) {
+          bestAncestor = { project: proj, len: normRoot.length };
+        }
+      }
+    }
+    if (exactRootMatch) break;
+  }
+
+  if (exactRootMatch) return exactRootMatch;
+  if (bestAncestor) return bestAncestor.project;
+
+  const fallbackName = nonEmptyString(opts.fallbackProjectName);
+  if (fallbackName) {
+    const lowerFallback = fallbackName.toLowerCase();
+    const matchedByName = projects.filter(
+      (p) =>
+        p.id === fallbackName ||
+        (typeof p.name === 'string' && p.name.trim().toLowerCase() === lowerFallback),
+    );
+    if (matchedByName.length === 1) {
+      return matchedByName[0]!;
     }
   }
 
-  return exactRootMatch ?? bestAncestor?.project ?? null;
+  return null;
 }
 
 function extractTextFromAgentItem(item: Record<string, unknown>): string {

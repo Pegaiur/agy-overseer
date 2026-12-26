@@ -35,6 +35,7 @@ import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
 } from './engine-helpers.ts';
+import { isUnstartedBoundRun } from './settlement-diagnostics.ts';
 import {
   applyLaunchTimeSessionPlan,
   computeHermesReservationMemoryKey,
@@ -545,8 +546,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
     previousDelivery,
   } = params;
 
-  const isUnstartedBound =
-    current !== null && current !== undefined && current.sendState === 'bound' && current.startedAt === null;
+  const isUnstartedBound = isUnstartedBoundRun(current);
   const isPreStartBlocked =
     outcome.preStartBlocked === true &&
     ((current?.sendState ?? 'none') === 'none' || isUnstartedBound);

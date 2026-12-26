@@ -344,9 +344,23 @@ export {
   type WorktreeScopeGap,
 } from './drivers.ts';
 
+export {
+  QUERY_ALL_KEYS,
+  QUERY_PROJECTION_VIEWS,
+  QUERY_PROJECT_PATH_VIEWS,
+  QUERY_VIEWS,
+  QUERY_VIEW_ALLOWED_KEYS,
+  QUERY_VIEW_LIMIT_BOUNDS,
+  findDisallowedQueryKeys,
+  isQueryViewName,
+  type QueryLimitBounds,
+  type QueryViewName,
+} from './query-views.ts';
+
 export type {
   CaseDetailSnapshotPort,
   CaseStatusSnapshotPort,
+  DriverActivityMetaPort,
   DriverCapabilitiesPort,
   DriverPort,
   DriverProbeOptionsPort,

@@ -3,7 +3,11 @@
 import {
   ContractError,
   ERROR_CODES,
+  QUERY_ALL_KEYS,
+  QUERY_VIEW_LIMIT_BOUNDS,
+  findDisallowedQueryKeys,
   inferDispatchDefaultPurpose,
+  isQueryViewName,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
@@ -311,45 +315,6 @@ const CASE_START_FORBIDDEN_KEYS = new Set([
   'caseId', 'runId', 'expectedRevision', 'confirmedStopped', 'next', 'message', 'extraRuns', 'targetMembers', 'summary', 'acceptVersion', 'reviewId', 'note',
 ]);
 
-const QUERY_KEYS = new Set([
-  'view',
-  'requestId',
-  'runId',
-  'postId',
-  'caseId',
-  'projectId',
-  'projectPath',
-  'conversationId',
-  'adapter',
-  'status',
-  'state',
-  'template',
-  'threadId',
-  'kind',
-  'offset',
-  'limit',
-  'cursor',
-  'detail',
-  'projection',
-  'afterPostId',
-  'includeActivity',
-  'includeWorkers',
-]);
-
-const VALID_QUERY_VIEWS = new Set([
-  'projects',
-  'list',
-  'detail',
-  'status',
-  'artifact',
-  'request',
-  'reconcile',
-  'case_list',
-  'case_detail',
-  'case_status',
-]);
-
-const QUERY_PROJECT_PATH_VIEWS = new Set(['projects', 'list', 'case_list']);
 const VALID_CASE_ACTIONS = new Set(['start', 'pause', 'resume', 'close', 'release']);
 const VALID_RESUME_NEXT = new Set(['continue', 'review', 'rework', 'publish']);
 
@@ -587,10 +552,22 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
 
 export function validateQueryInput(raw: unknown): Record<string, unknown> {
   const obj = assertPlainObject(raw, 'overseer_query');
-  assertClosedKeys(obj, QUERY_KEYS, 'overseer_query');
-  const view = assertOptionalString(obj['view'], 'view') ?? 'projects';
-  if (!VALID_QUERY_VIEWS.has(view)) {
-    throw new InvalidParamsError(`无效的 overseer_query.view：${view}`);
+  assertClosedKeys(obj, QUERY_ALL_KEYS, 'overseer_query');
+  const rawView = assertOptionalString(obj['view'], 'view') ?? 'projects';
+  if (!isQueryViewName(rawView)) {
+    throw new InvalidParamsError(`无效的 overseer_query.view：${rawView}`);
+  }
+  const view = rawView;
+  const disallowedKeys = findDisallowedQueryKeys(view, obj);
+  if (disallowedKeys.length > 0) {
+    throw new InvalidParamsError(
+      `overseer_query(${view}) 不支持参数：${disallowedKeys.join(', ')}`,
+      {
+        code: ERROR_CODES.INVALID_INPUT,
+        reason: 'unsupported_query_param',
+        unknownKeys: disallowedKeys,
+      },
+    );
   }
   for (const k of [
     'requestId', 'runId', 'caseId', 'projectId', 'projectPath', 'conversationId',
@@ -604,11 +581,6 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
     wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
   }
   assertExclusiveWorkspaceSelectors(projectPath, undefined, projectId);
-  if (projectPath !== undefined && !QUERY_PROJECT_PATH_VIEWS.has(view)) {
-    throw new InvalidParamsError(`overseer_query(${view}) 不支持 projectPath 字段。`, {
-      unknownKeys: ['projectPath'],
-    });
-  }
   assertOptionalPositiveInt(obj['postId'], 'postId', 1);
   assertOptionalBoolean(obj['includeActivity'], 'includeActivity');
   assertOptionalBoolean(obj['includeWorkers'], 'includeWorkers');
@@ -634,6 +606,11 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
     assertOptionalPositiveInt(obj['offset'], 'offset', 0);
   }
 
+  const limitBounds = QUERY_VIEW_LIMIT_BOUNDS[view];
+  if (limitBounds) {
+    assertOptionalPositiveInt(obj['limit'], 'limit', limitBounds.min, limitBounds.max);
+  }
+
   if (view === 'artifact') {
     const hasRun = obj['runId'] !== undefined;
     const hasPost = obj['postId'] !== undefined;
@@ -644,22 +621,12 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
     if (kind !== undefined && kind !== 'report' && kind !== 'diff') {
       throw new InvalidParamsError("query(artifact).kind 仅允许 'report' 或 'diff'。");
     }
-    assertOptionalPositiveInt(obj['limit'], 'limit', 4, 65536);
-  } else if (view === 'case_detail') {
+  } else if (view === 'case_detail' || view === 'case_status') {
     assertRequiredString(obj['caseId'], 'caseId');
-    assertOptionalPositiveInt(obj['limit'], 'limit', 1, 500);
-  } else if (view === 'list' || view === 'case_list') {
-    assertOptionalPositiveInt(obj['limit'], 'limit', 1, 50);
-  } else {
-    assertOptionalPositiveInt(obj['limit'], 'limit', 1, 100);
-  }
-
-  if (view === 'request') {
+  } else if (view === 'request') {
     assertRequiredString(obj['requestId'], 'requestId');
   } else if (view === 'status' || view === 'detail' || view === 'reconcile') {
     assertRequiredString(obj['runId'], 'runId');
-  } else if (view === 'case_status') {
-    assertRequiredString(obj['caseId'], 'caseId');
   }
 
   if (projection === undefined) {

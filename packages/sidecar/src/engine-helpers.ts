@@ -8,6 +8,7 @@ import type {
   DriverRunHandlePort,
   DriverRunOutcomePort,
   DriverStartContextPort,
+  DriverStartHooksPort,
   EphemeralTriState,
   ImageAttachmentSpec,
   PeerToolApprovalRule,
@@ -20,17 +21,36 @@ import type {
   StorePort,
   StoreSettlementPortInput,
   StoreSettlementPortResult,
-  TerminalRunStatus,
   WorktreeAttachment,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
 import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import {
+  DIAGNOSTIC_MESSAGE_MAX_CHARS,
+  SETTLEMENT_REPORT_PREVIEW_LIMIT,
+  SETTLEMENT_SUMMARY_PREVIEW_LIMIT,
+  buildEarlyExitSettlementInput,
+  isUnstartedBoundRun,
+  mergeStopEvidence,
+  resolveOutcomeSettlement,
+  sanitizeDiagnosticMessage,
+  truncateSettlementText,
+} from './settlement-diagnostics.ts';
 
-export const SUMMARY_PREVIEW_LIMIT = 180;
-export const REPORT_PREVIEW_LIMIT = 400;
+export const SUMMARY_PREVIEW_LIMIT = SETTLEMENT_SUMMARY_PREVIEW_LIMIT;
+export const REPORT_PREVIEW_LIMIT = SETTLEMENT_REPORT_PREVIEW_LIMIT;
 export const STOP_SETTLEMENT_WAIT_MS = 500;
 export const SHUTDOWN_SIGNAL_WAIT_MS = 200;
+
+export {
+  DIAGNOSTIC_MESSAGE_MAX_CHARS,
+  buildEarlyExitSettlementInput,
+  isUnstartedBoundRun,
+  mergeStopEvidence,
+  resolveOutcomeSettlement,
+  sanitizeDiagnosticMessage,
+};
 
 export class CancelledBeforeSendAbort extends Error {
   constructor(message: string) {
@@ -67,14 +87,11 @@ export interface MultiSettlementExtras {
   readonly freezeResult: WorktreeFreezeResult | null;
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
+  readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
 }
 
 export function truncateText(text: string | undefined, maxChars: number): string | undefined {
-  if (typeof text !== 'string') return undefined;
-  const trimmed = text.trim();
-  if (trimmed.length === 0) return undefined;
-  if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
+  return truncateSettlementText(text, maxChars);
 }
 
 export function isValidDriverHandle(value: unknown): value is DriverRunHandlePort {
@@ -87,16 +104,6 @@ export function isValidDriverHandle(value: unknown): value is DriverRunHandlePor
     obj['capabilities'] !== null &&
     typeof obj['capabilities'] === 'object'
   );
-}
-
-/** 合并来自 handle.stop() 与 handle.wait() 的停稳证据：任何未停稳证据绝对优先，绝不丢弃。 */
-export function mergeStopEvidence(
-  fromStop: StopEvidence | null | undefined,
-  fromOutcome: StopEvidence | null | undefined,
-): StopEvidence | null {
-  if (fromStop && !isStopEvidenceSettled(fromStop)) return fromStop;
-  if (fromOutcome && !isStopEvidenceSettled(fromOutcome)) return fromOutcome;
-  return fromStop ?? fromOutcome ?? null;
 }
 
 export function raceWithTimeout(
@@ -279,58 +286,15 @@ export function buildSettlementSignalTasks(
   return Promise.all(tasks);
 }
 
-/** 构造 single Run 早退结算事务载荷（cancelled_before_send / start_failure / pre_start_blocked）。 */
-export function buildEarlyExitSettlementInput(params: {
-  readonly runId: string;
-  readonly instanceId: string;
-  readonly current: RunStatusSnapshotPort;
-  readonly kind: 'cancelled_before_send' | 'start_failure' | 'pre_start_blocked';
-  readonly reason: string;
-  readonly message: string;
-  readonly stopEvidence: StopEvidence | null;
-}): StoreSettlementPortInput {
-  const { runId, instanceId, current, kind, reason, message, stopEvidence } = params;
-  const isBeforeSend = current.sendState === 'none';
-  const status: TerminalRunStatus =
-    kind === 'cancelled_before_send'
-      ? 'cancelled'
-      : kind === 'pre_start_blocked'
-        ? 'blocked'
-        : 'unknown';
-  const effectiveReason =
-    kind === 'cancelled_before_send'
-      ? isBeforeSend
-        ? 'cancelled_before_send'
-        : 'cancelled_after_send'
-      : reason;
-  const refundBudget = kind === 'start_failure' ? false : isBeforeSend;
-  const resultPayload: Record<string, unknown> = {
-    summary: truncateText(message, SUMMARY_PREVIEW_LIMIT),
-    ...(kind !== 'cancelled_before_send'
-      ? { error: truncateText(message, REPORT_PREVIEW_LIMIT) }
-      : {}),
-  };
-  return {
-    runId,
-    instanceId,
-    status,
-    reason: effectiveReason,
-    ...(kind === 'pre_start_blocked' ? { preStartBlocked: isBeforeSend } : {}),
-    refundBudget,
-    stopEvidence,
-    result: resultPayload,
-    deliveryPayload: null,
-  };
-}
-
-/** 构造 single Run 终态结算事务载荷（统一合并停稳证据、产物写失败降级与预算退还判定）。 */
+/** 构造 single Run 终态结算事务载荷（复用 settlement-diagnostics.ts，保留单发显式 ovsrAction 与 deliveryPayload）。 */
 export function buildOutcomeSettlementInput(params: {
   readonly runId: string;
   readonly instanceId: string;
   readonly current: RunStatusSnapshotPort;
   readonly outcome: DriverRunOutcomePort;
   readonly recordedStopEvidence: StopEvidence | undefined;
-  readonly stopErrored: boolean;
+  readonly stopErrored?: boolean;
+  readonly stopError?: string | null;
   readonly artifactPath: string | null;
   readonly artifactWriteFailed: boolean;
   readonly artifactErrorMsg: string | undefined;
@@ -340,6 +304,7 @@ export function buildOutcomeSettlementInput(params: {
   readonly preview: string | undefined;
   readonly rawReport?: string;
   readonly stoppedDuringSettlement: boolean;
+  readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
 }): StoreSettlementPortInput {
   const {
     runId,
@@ -348,6 +313,7 @@ export function buildOutcomeSettlementInput(params: {
     outcome,
     recordedStopEvidence,
     stopErrored,
+    stopError,
     artifactPath,
     artifactWriteFailed,
     artifactErrorMsg,
@@ -357,72 +323,29 @@ export function buildOutcomeSettlementInput(params: {
     preview,
     rawReport,
     stoppedDuringSettlement,
+    fallbackToolEvents,
   } = params;
 
-  const isUnstartedBound = current.sendState === 'bound' && current.startedAt === null;
-  const isPreStartBlocked =
-    outcome.preStartBlocked === true && (current.sendState === 'none' || isUnstartedBound);
-  const isCancelledBeforeSend =
-    outcome.status === 'cancelled' &&
-    outcome.reason === 'cancelled_before_send' &&
-    current.sendState === 'none';
-
-  // 合并 handle.stop() 与 outcome 停稳证据：任一方存在未停稳证据或停止抛错均强制降 unknown 保留占位（绝不对 cancelled_before_send 豁免）
-  const mergedEvidence = mergeStopEvidence(recordedStopEvidence, outcome.stopEvidence);
-  const hasUnsettledEvidence =
-    stopErrored || (mergedEvidence !== null && !isStopEvidenceSettled(mergedEvidence));
-
-  let targetStatus: TerminalRunStatus = outcome.status;
-  let targetReason: string | null = isPreStartBlocked
-    ? (outcome.reason ?? 'pre_start_blocked')
-    : (outcome.reason ?? null);
-
-  if (hasUnsettledEvidence) {
-    targetStatus = 'unknown';
-    targetReason = mergedEvidence?.residualRisk ?? 'stop_failed';
-  } else if (artifactWriteFailed && targetStatus === 'completed') {
-    targetStatus = 'failed';
-    targetReason = 'artifact_write_failed';
-  }
-
-  const refundBudget = !hasUnsettledEvidence && (isPreStartBlocked || isCancelledBeforeSend);
-
-  // 保留驱动返回的结构化结果（usageSummary / config / toolEvents 等），但绝不将原始 reportText 落库
-  const resultPayload: Record<string, unknown> = {};
-  if (outcome.result) {
-    for (const [key, value] of Object.entries(outcome.result)) {
-      if (key === 'reportText' || key === 'stopEvidence' || key === 'ovsrAction') continue;
-      if (value !== undefined) {
-        resultPayload[key] = value;
-      }
-    }
-  }
-  if (outcome.usageSummary && resultPayload['usageSummary'] === undefined) {
-    resultPayload['usageSummary'] = outcome.usageSummary;
-  }
-  if (summary !== undefined) resultPayload['summary'] = summary;
-  if (preview !== undefined) resultPayload['preview'] = preview;
-  if (artifactPath !== null) resultPayload['artifactPath'] = artifactPath;
-  if (outcome.endTurnReceived === true) resultPayload['endTurnReceived'] = true;
-  if (reviewBasis) resultPayload['reviewBasis'] = reviewBasis;
-  if (freezeResult) {
-    resultPayload['filesPath'] = freezeResult.filesPath;
-    resultPayload['diffPath'] = freezeResult.diffPath;
-    resultPayload['manifest'] = freezeResult.manifest;
-    if (freezeResult.beforeImages.length > 0) {
-      resultPayload['beforeImages'] = freezeResult.beforeImages;
-    }
-    if (freezeResult.afterImages.length > 0) {
-      resultPayload['afterImages'] = freezeResult.afterImages;
-    }
-  }
-  if (artifactWriteFailed) {
-    resultPayload['artifactError'] = truncateText(artifactErrorMsg, REPORT_PREVIEW_LIMIT);
-  }
+  const resolved = resolveOutcomeSettlement({
+    current,
+    outcome,
+    recordedStopEvidence,
+    stopErrored,
+    stopError,
+    artifactPath,
+    artifactWriteFailed,
+    artifactErrorMsg,
+    freezeResult,
+    reviewBasis,
+    summary,
+    preview,
+    includeReportPathAlias: false,
+    fallbackToolEvents,
+  });
 
   // single 模板统一基于完整报告解析 ovsr-action（保留显式 outcome.ovsrAction 以兼容单测注入；endTurnReceived=false 严禁按完整报告裁决）
   let resolvedOvsrAction: StoreSettlementPortInput['ovsrAction'] = null;
-  if (!artifactWriteFailed && !hasUnsettledEvidence && targetStatus === 'completed') {
+  if (!artifactWriteFailed && !resolved.hasUnsettledEvidence && resolved.effectiveStatus === 'completed') {
     if (outcome.endTurnReceived === false) {
       resolvedOvsrAction = { valid: false };
     } else if (outcome.ovsrAction !== undefined) {
@@ -455,22 +378,22 @@ export function buildOutcomeSettlementInput(params: {
   return {
     runId,
     instanceId,
-    status: targetStatus,
-    reason: targetReason,
+    status: resolved.effectiveStatus,
+    reason: resolved.effectiveReason,
     bindingPatch: outcome.bindingPatch,
-    result: resultPayload,
-    stopEvidence: mergedEvidence,
+    result: resolved.resultPayload,
+    stopEvidence: resolved.mergedEvidence,
     ovsrAction: resolvedOvsrAction,
     stoppedDuringSettlement,
-    preStartBlocked: isPreStartBlocked,
-    refundBudget,
+    preStartBlocked: resolved.isPreStartBlocked,
+    refundBudget: resolved.refundBudget,
     deliveryPayload:
-      isCancelledBeforeSend || isPreStartBlocked
+      resolved.isCancelledBeforeSend || resolved.isPreStartBlocked
         ? null
         : {
             runId,
-            status: targetStatus,
-            ...(targetReason !== null ? { reason: targetReason } : {}),
+            status: resolved.effectiveStatus,
+            ...(resolved.effectiveReason !== null ? { reason: resolved.effectiveReason } : {}),
             ...(summary !== undefined ? { summary } : {}),
             ...(preview !== undefined ? { preview } : {}),
             ...(artifactPath !== null ? { artifactPath } : {}),
@@ -594,6 +517,9 @@ export interface StartContextLaunchMeta {
   readonly threadId?: string;
   readonly expectedLastTurnId?: string;
   readonly expectEmptyThreadHistory?: boolean;
+  readonly projectName?: string;
+  readonly fallbackProjectName?: string;
+  readonly threadTitle?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
@@ -625,6 +551,8 @@ export function buildDriverStartContext(params: {
   readonly preparedPrompt?: PreparedPromptBundle;
   readonly enqueueRunOp: <T>(runId: string, op: () => Promise<T> | T) => Promise<T>;
   readonly assertEligible: (runId: string, caseId: string, segment: number) => void;
+  readonly onActivity?: DriverStartHooksPort['onActivity'];
+  readonly onAfterStarted?: (runId: string, startedActivityText?: string) => void;
 }): DriverStartContextPort {
   const {
     req,
@@ -635,6 +563,8 @@ export function buildDriverStartContext(params: {
     preparedPrompt,
     enqueueRunOp,
     assertEligible,
+    onActivity,
+    onAfterStarted,
   } = params;
   const { runId, caseId, segment } = req;
 
@@ -681,6 +611,9 @@ export function buildDriverStartContext(params: {
     ...(req.expectedLastTurnId ? { expectedLastTurnId: req.expectedLastTurnId } : {}),
     ...(req.expectEmptyThreadHistory ? { expectEmptyThreadHistory: true } : {}),
     ...(req.ephemeral !== undefined ? { ephemeral: req.ephemeral } : {}),
+    ...(req.projectName ? { projectName: req.projectName } : {}),
+    ...(req.fallbackProjectName ? { fallbackProjectName: req.fallbackProjectName } : {}),
+    ...(req.threadTitle ? { threadTitle: req.threadTitle } : {}),
     ...(req.sessionMeta ? { sessionMeta: req.sessionMeta } : {}),
     ...(req.workerId ? { workerId: req.workerId } : {}),
     ...(req.memoryKey ? { memoryKey: req.memoryKey } : {}),
@@ -757,8 +690,10 @@ export function buildDriverStartContext(params: {
             binding: patch?.binding,
             ...(bindingTurnId ? { turnId: bindingTurnId } : {}),
           });
+          onAfterStarted?.(runId, patch?.activityText);
         });
       },
+      ...(onActivity ? { onActivity } : {}),
     },
   };
 }

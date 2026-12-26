@@ -127,6 +127,7 @@ function mapRunRowToStatus(row: Record<string, unknown>): RunStatusView {
     status,
     reason: (row['reason'] as string | null) ?? null,
     sendState: row['send_state'] as SendState,
+    turnId: (row['turn_id'] as string | null) ?? null,
     activityText: (row['activity_text'] as string | null) ?? null,
     isUnresolvedUnknown: status === 'unknown' && releasedAt === null,
     stopEvidence,

@@ -1,80 +1,40 @@
 // packages/sidecar/src/case-engine.ts — 多代理 Case 编排引擎（single / consult / review_loop / salon + 轮内 peer-mcp + 停稳控制）
 
 import {
-  ContractError,
-  ERROR_CODES,
-  canonicalIntent,
-  isActiveRunStatus,
-  type DriverRegistryPort,
-  type DriverRunHandlePort,
-  type DriverRunOutcomePort,
-  type SignalsPort,
-  type StopEvidence,
-  type StoreCaseControlPortResult,
-  type StorePort,
-  type StoreRecoverPortResult,
-  type StoreReleaseRunPortResult,
-  type StoreSettlementPortResult,
-  type StoreStartCasePortInput,
-  type StoreStartCasePortResult,
-  type WorktreeAttachment,
+  ContractError, ERROR_CODES, canonicalIntent, isActiveRunStatus,
+  type DriverRegistryPort, type DriverRunHandlePort, type DriverRunOutcomePort,
+  type SignalsPort, type StopEvidence, type StoreCaseControlPortResult, type StorePort,
+  type StoreRecoverPortResult, type StoreReleaseRunPortResult, type StoreSettlementPortResult,
+  type StoreStartCasePortInput, type StoreStartCasePortResult, type WorktreeAttachment,
 } from '@ovsr/protocol';
 import type {
-  CloseCaseInput,
-  ReleaseRunInput,
-  ResumeCaseInput,
-  ResumeCaseResult,
-  StartMultiCaseInput,
-  StartMultiCaseResult,
-  StoreHandle,
+  CloseCaseInput, ReleaseRunInput, ResumeCaseInput, ResumeCaseResult,
+  StartMultiCaseInput, StartMultiCaseResult, StoreHandle,
 } from '@ovsr/store';
+import { RunActivityTracker } from './activity-throttle.ts';
+import { cleanupClosedCaseAgySessionDirs, sanitizeEngineLogText } from './agy-session-cleanup.ts';
 import {
-  cleanupClosedCaseAgySessionDirs,
-  sanitizeEngineLogText,
-} from './agy-session-cleanup.ts';
-import {
-  buildLaunchRequestForStoredRun,
-  buildReserveInputForResumePlan,
-  findPreviousEffectiveFrozenDelivery,
-  settleMultiMemberRun,
+  buildLaunchRequestForStoredRun, buildReserveInputForResumePlan,
+  findPreviousEffectiveFrozenDelivery, settleMultiMemberRun,
 } from './case-engine-multi.ts';
+import { executeStopOrchestration, type StopOrchestrationInput } from './case-engine-stop.ts';
 import {
-  executeStopOrchestration,
-  type StopOrchestrationInput,
-} from './case-engine-stop.ts';
+  deriveFallbackProjectName, resolveRunThreadTitle,
+  type LaunchRunRequest, type StartSingleCaseLaunchMeta,
+} from './dispatch-parse.ts';
 import {
-  finalizeRunDeliveryArtifacts,
-  prepareRunBeforeDriverStart,
-  type LaunchRunRequest,
-  type StartSingleCaseLaunchMeta,
-  type WorktreeManager,
+  finalizeRunDeliveryArtifacts, prepareRunBeforeDriverStart, type WorktreeManager,
 } from './dispatch-context.ts';
 import {
-  CancelledBeforeSendAbort,
-  REPORT_PREVIEW_LIMIT,
-  SHUTDOWN_SIGNAL_WAIT_MS,
-  STOP_SETTLEMENT_WAIT_MS,
-  SUMMARY_PREVIEW_LIMIT,
-  buildDriverStartContext,
-  buildEarlyExitSettlementInput,
-  buildOutcomeSettlementInput,
-  buildSettlementSignalTasks,
-  createFsArtifactWriter,
-  flushStorePendingWakes,
-  isValidDriverHandle,
-  mergeStopEvidence,
-  raceWithTimeout,
-  truncateText,
-  type EngineActivityCounts,
-  type EngineRuntimeCounts,
-  type MultiSettlementExtras,
-  type RunArtifactWriter,
+  CancelledBeforeSendAbort, REPORT_PREVIEW_LIMIT, SHUTDOWN_SIGNAL_WAIT_MS,
+  STOP_SETTLEMENT_WAIT_MS, SUMMARY_PREVIEW_LIMIT,
+  buildDriverStartContext, buildEarlyExitSettlementInput, buildOutcomeSettlementInput,
+  buildSettlementSignalTasks, createFsArtifactWriter,
+  flushStorePendingWakes, isValidDriverHandle, mergeStopEvidence, raceWithTimeout,
+  sanitizeDiagnosticMessage, truncateText,
+  type EngineActivityCounts, type EngineRuntimeCounts, type MultiSettlementExtras, type RunArtifactWriter,
 } from './engine-helpers.ts';
-import {
-  PeerInlineHub,
-  type InlinePeerAskSuccessData,
-  type PeerServerEndpoint,
-} from './peer-inline.ts';
+import { PeerInlineHub, type InlinePeerAskSuccessData, type PeerServerEndpoint } from './peer-inline.ts';
 
 export type { EngineActivityCounts, EngineRuntimeCounts, RunArtifactWriter } from './engine-helpers.ts';
 export type { LaunchRunRequest, StartSingleCaseLaunchMeta } from './dispatch-context.ts';
@@ -92,6 +52,8 @@ export interface CaseEngineOptions {
   readonly artifactWriter?: RunArtifactWriter;
   readonly stopSettlementWaitMs?: number;
   readonly peerInlineWaitMs?: number;
+  readonly activityThrottleMs?: number;
+  readonly activityNow?: () => number;
   /** 仅用于测试在指定运行结算时注入 SAVEPOINT 故障。 */
   readonly savepointErrorHook?: (runId: string) => (() => void) | undefined;
 }
@@ -108,6 +70,7 @@ export class CaseEngine {
   readonly #stopSettlementWaitMs: number;
   readonly #savepointErrorHook?: (runId: string) => (() => void) | undefined;
   readonly #peerInline: PeerInlineHub | null;
+  readonly #activityTracker: RunActivityTracker;
 
   readonly #runQueues = new Map<string, Promise<void>>();
   readonly #activeHandles = new Map<string, DriverRunHandlePort>();
@@ -115,7 +78,7 @@ export class CaseEngine {
   readonly #frozenRuns = new Set<string>();
   readonly #frozenReasons = new Map<string, string>();
   readonly #activeStopPromises = new Map<string, Promise<StopEvidence | null>>();
-  readonly #stopFailedRuns = new Set<string>();
+  readonly #stopErrorsByRun = new Map<string, string>();
   readonly #stopEvidenceByRun = new Map<string, StopEvidence>();
   readonly #externalStopRuns = new Set<string>();
   readonly #activeStopExternalTrackers = new Map<Set<string>, ReadonlySet<string>>();
@@ -142,6 +105,12 @@ export class CaseEngine {
       (options.runsDir ? createFsArtifactWriter(options.runsDir) : undefined);
     this.#stopSettlementWaitMs = options.stopSettlementWaitMs ?? STOP_SETTLEMENT_WAIT_MS;
     this.#savepointErrorHook = options.savepointErrorHook;
+    this.#activityTracker = new RunActivityTracker({
+      instanceId: this.#instanceId,
+      store: this.#store,
+      intervalMs: options.activityThrottleMs,
+      now: options.activityNow,
+    });
 
     const fullStore = options.store as Partial<StoreHandle>;
     this.#peerInline =
@@ -255,8 +224,8 @@ export class CaseEngine {
         const evidence = await handle.stop(cause);
         this.#recordStopEvidence(runId, evidence);
         return evidence;
-      } catch {
-        this.#stopFailedRuns.add(runId);
+      } catch (err) {
+        this.#stopErrorsByRun.set(runId, sanitizeDiagnosticMessage(err) ?? 'stop_failed');
         return null;
       }
     })();
@@ -352,19 +321,20 @@ export class CaseEngine {
   ): StoreStartCasePortResult {
     const started = this.#store.startCase(storeInput);
     if (!started.replayed) {
+      const threadTitle = launchMeta.threadTitle ?? resolveRunThreadTitle({
+        caseTitle: storeInput.title, brief: storeInput.brief, caseId: started.caseId,
+        template: 'single', memberId: 'm1', isBlindTurn: false,
+      });
+      const fallbackProjectName =
+        launchMeta.fallbackProjectName ?? deriveFallbackProjectName(storeInput.projectRoot);
       void this.launchRun({
         ...launchMeta,
-        runId: started.runId,
-        caseId: started.caseId,
-        segment: started.segment,
-        memberId: 'm1',
-        role: 'worker',
-        adapter: storeInput.adapter,
-        purpose: storeInput.purpose,
-        access: storeInput.access,
-        brief: storeInput.brief,
-        sessionKey: storeInput.sessionKey,
-        memoryKey: storeInput.memoryKey,
+        ...(threadTitle ? { threadTitle } : {}),
+        ...(fallbackProjectName ? { fallbackProjectName } : {}),
+        runId: started.runId, caseId: started.caseId, segment: started.segment,
+        memberId: 'm1', role: 'worker', adapter: storeInput.adapter,
+        purpose: storeInput.purpose, access: storeInput.access, brief: storeInput.brief,
+        sessionKey: storeInput.sessionKey, memoryKey: storeInput.memoryKey,
         entryPaths: launchMeta.entryPaths ?? storeInput.entryPaths,
         imagePaths: launchMeta.imagePaths ?? storeInput.imagePaths,
         scope: launchMeta.scope ?? storeInput.scope,
@@ -429,10 +399,11 @@ export class CaseEngine {
       this.#frozenRuns.delete(req.runId);
       this.#frozenReasons.delete(req.runId);
       this.#activeStopPromises.delete(req.runId);
-      this.#stopFailedRuns.delete(req.runId);
+      this.#stopErrorsByRun.delete(req.runId);
       this.#stopEvidenceByRun.delete(req.runId);
       this.#externalStopRuns.delete(req.runId);
       this.#stoppedDuringSettlement.delete(req.runId);
+      this.#activityTracker.cleanup(req.runId);
       this.#peerInline?.cleanupParent(req.runId);
     });
     this.#runTasks.set(req.runId, task);
@@ -486,6 +457,12 @@ export class CaseEngine {
           preparedPrompt: prep.preparedPrompt,
           enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
           assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
+          onActivity: (text, message, kind, meta) => {
+            this.#activityTracker.record(runId, { text, message, kind, toolEvents: meta?.toolEvents });
+          },
+          onAfterStarted: (id, startedText) => {
+            this.#activityTracker.reconcileAfterStarted(id, startedText);
+          },
         });
 
         const adapter = this.#drivers.getAdapter(req.adapter);
@@ -547,13 +524,14 @@ export class CaseEngine {
       peerInline: this.#peerInline,
       outcome,
       recordedStopEvidence: this.#stopEvidenceByRun.get(req.runId),
-      stopErrored: this.#stopFailedRuns.has(req.runId),
+      stopError: this.#stopErrorsByRun.get(req.runId),
       artifactPath: extras?.artifactPath ?? null,
       artifactWriteFailed: extras?.artifactWriteFailed ?? false,
       artifactErrorMsg: extras?.artifactErrorMsg,
       freezeResult: extras?.freezeResult ?? null,
       reviewBasis: extras?.reviewBasis ?? null,
       rawReport: extras?.rawReport,
+      fallbackToolEvents: extras?.fallbackToolEvents,
       worktreesDir: this.#worktreesDir,
       stoppedDuringSettlement: this.#stoppedDuringSettlement.has(req.runId),
       isCaseStoppedOrFrozen: (id) => this.#frozenRuns.has(id),
@@ -571,15 +549,24 @@ export class CaseEngine {
     reason: string,
     message: string,
   ): Promise<void> {
+    const lastActivity = this.#activityTracker.takeAndDispose(req.runId);
     await this.#detachHandleAndDrainActiveStop(req.runId);
     if (req.isMultiMember && this.#peerInline) {
       const outcome: DriverRunOutcomePort =
         kind === 'cancelled_before_send'
-          ? { status: 'cancelled', reason: 'cancelled_before_send', summary: message }
+          ? { status: 'cancelled', reason: 'cancelled_before_send', summary: message, message }
           : kind === 'pre_start_blocked'
-            ? { status: 'blocked', reason, summary: message, preStartBlocked: true }
-            : { status: 'unknown', reason, summary: message };
-      await this.#runMultiSettlement(req, outcome);
+            ? { status: 'blocked', reason, summary: message, message, preStartBlocked: true }
+            : { status: 'unknown', reason, summary: message, message };
+      await this.#runMultiSettlement(req, outcome, {
+        artifactPath: null,
+        artifactWriteFailed: false,
+        artifactErrorMsg: undefined,
+        freezeResult: null,
+        reviewBasis: null,
+        rawReport: undefined,
+        fallbackToolEvents: lastActivity?.toolEvents,
+      });
       return;
     }
 
@@ -595,6 +582,8 @@ export class CaseEngine {
           reason,
           message,
           stopEvidence: this.#stopEvidenceByRun.get(req.runId) ?? null,
+          stopError: this.#stopErrorsByRun.get(req.runId),
+          lastToolEvents: lastActivity?.toolEvents,
         }),
       );
     });
@@ -610,6 +599,7 @@ export class CaseEngine {
     outcome: DriverRunOutcomePort,
   ): Promise<void> {
     const { runId, segment } = req;
+    const lastActivity = this.#activityTracker.takeAndDispose(runId);
     this.#settlingRuns.add(runId);
 
     const pendingStopBeforeArtifact = this.#activeStopPromises.get(runId);
@@ -651,6 +641,7 @@ export class CaseEngine {
         freezeResult,
         reviewBasis,
         rawReport: typeof outcome.reportText === 'string' ? outcome.reportText : undefined,
+        fallbackToolEvents: lastActivity?.toolEvents,
       });
       return;
     }
@@ -669,7 +660,7 @@ export class CaseEngine {
           current,
           outcome,
           recordedStopEvidence: this.#stopEvidenceByRun.get(runId),
-          stopErrored: this.#stopFailedRuns.has(runId),
+          stopError: this.#stopErrorsByRun.get(runId),
           artifactPath,
           artifactWriteFailed,
           artifactErrorMsg,
@@ -679,6 +670,7 @@ export class CaseEngine {
           preview,
           rawReport: typeof outcome.reportText === 'string' ? outcome.reportText : undefined,
           stoppedDuringSettlement: this.#stoppedDuringSettlement.has(runId),
+          fallbackToolEvents: lastActivity?.toolEvents,
         }),
       );
     });
@@ -792,6 +784,7 @@ export class CaseEngine {
   }
 
   async disposeAll(): Promise<void> {
+    this.#activityTracker.disposeAll();
     await this.#drivers.disposeAll();
   }
 }

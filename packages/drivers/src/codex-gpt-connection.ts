@@ -198,6 +198,36 @@ export async function initializeCodexTransport(
   await transport.sendNotification('initialized', {});
 }
 
+function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string[] {
+  const roots: string[] = [];
+  const pushUnique = (raw: unknown): void => {
+    const val = nonEmptyString(raw);
+    if (val && !roots.includes(val)) {
+      roots.push(val);
+    }
+  };
+  if (Array.isArray(p['roots'])) {
+    for (const entry of p['roots']) {
+      if (typeof entry === 'string') {
+        pushUnique(entry);
+      } else {
+        const rec = asRecord(entry);
+        if (rec) {
+          pushUnique(rec['path']);
+          pushUnique(rec['root']);
+          pushUnique(rec['rootPath']);
+          pushUnique(rec['cwd']);
+        }
+      }
+    }
+  }
+  pushUnique(p['root']);
+  pushUnique(p['rootPath']);
+  pushUnique(p['cwd']);
+  pushUnique(p['path']);
+  return roots;
+}
+
 export async function listAllDesktopProjects(
   transport: AcpTransport,
   rpcTimeoutMs: number,
@@ -212,19 +242,24 @@ export async function listAllDesktopProjects(
     );
     const rec = asRecord(res);
     if (!rec) break;
-    const rawItems = Array.isArray(rec['projects'])
-      ? rec['projects']
-      : Array.isArray(rec['items'])
-        ? rec['items']
-        : [];
+    const rawItems = Array.isArray(rec['data'])
+      ? rec['data']
+      : Array.isArray(rec['projects'])
+        ? rec['projects']
+        : Array.isArray(rec['items'])
+          ? rec['items']
+          : [];
     for (const item of rawItems) {
       const p = asRecord(item);
       if (!p) continue;
       const id = nonEmptyString(p['id']) ?? nonEmptyString(p['projectId']);
       if (!id) continue;
+      const roots = extractDesktopProjectRoots(p);
       projects.push({
         id,
         name: nonEmptyString(p['name']) ?? undefined,
+        ...(roots.length > 0 ? { roots } : {}),
+        root: nonEmptyString(p['root']) ?? undefined,
         rootPath: nonEmptyString(p['rootPath']) ?? undefined,
         cwd: nonEmptyString(p['cwd']) ?? undefined,
         path: nonEmptyString(p['path']) ?? undefined,

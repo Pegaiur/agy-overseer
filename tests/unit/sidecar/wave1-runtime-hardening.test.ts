@@ -1,0 +1,433 @@
+// tests/unit/sidecar/wave1-runtime-hardening.test.ts — Wave 1 单元测试（活动节流、统一终态诊断、声明式 Query 校验、Codex 线程命名与项目匹配）
+
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import {
+  ContractError,
+  ERROR_CODES,
+  QUERY_VIEWS,
+  QUERY_VIEW_ALLOWED_KEYS,
+  findDisallowedQueryKeys,
+  type StopEvidence,
+} from '@ovsr/protocol';
+import {
+  AcpTransport,
+  MAX_TOOL_EVENTS,
+  MAX_TOOL_EVENT_TITLE_CHARS,
+  listAllDesktopProjects,
+  matchDesktopProject,
+  upsertToolEvent,
+  type AcpToolEvent,
+} from '@ovsr/drivers';
+import { InvalidParamsError, validateQueryInput } from '@ovsr/mcp';
+import {
+  DIAGNOSTIC_MESSAGE_MAX_CHARS,
+  MAX_THREAD_TITLE_CHARS,
+  RunActivityTracker,
+  buildEarlyExitSettlementInput,
+  deriveFallbackProjectName,
+  isUnstartedBoundRun,
+  resolveOutcomeSettlement,
+  resolveRunThreadTitle,
+} from '@ovsr/sidecar';
+
+const UNSETTLED_EVIDENCE: StopEvidence = {
+  protocolStop: false,
+  forced: true,
+  killExit: 0,
+  exitSeen: true,
+  closeSeen: true,
+  residualRisk: 'descendants_unverified',
+};
+
+const SETTLED_EVIDENCE: StopEvidence = {
+  protocolStop: true,
+  forced: false,
+  killExit: null,
+  exitSeen: true,
+  closeSeen: true,
+  residualRisk: null,
+};
+
+test('声明式 QUERY_VIEW_ALLOWED_KEYS 与 validateQueryInput：跨视图错传 Fail-Closed (-32602)，list(caseId) 与同值 detail/projection 放行', () => {
+  assert.equal(QUERY_VIEWS.length, 10);
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.list.has('caseId'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('includeActivity'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('includeWorkers'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('projectId'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('projectPath'));
+
+  // 跨视图错传参数全部被 Fail-Closed 拦截
+  assert.deepEqual(findDisallowedQueryKeys('status', { view: 'status', runId: 'r1', includeActivity: true }), [
+    'includeActivity',
+  ]);
+  const invalidCases: Array<Record<string, unknown>> = [
+    { view: 'status', runId: 'r1', includeActivity: true },
+    { view: 'status', runId: 'r1', limit: 10 },
+    { view: 'detail', runId: 'r1', detail: 'full' },
+    { view: 'list', includeWorkers: true },
+    { view: 'list', includeActivity: true },
+    { view: 'case_status', caseId: 'c1', detail: 'compact' },
+    { view: 'case_detail', caseId: 'c1', projectPath: '/tmp/repo' },
+    { view: 'projects', limit: 5 },
+    { view: 'artifact', runId: 'r1', detail: 'full' },
+    { view: 'request', requestId: 'req-1', caseId: 'c1' },
+    { view: 'reconcile', runId: 'r1', cursor: 'abc' },
+  ];
+  for (const input of invalidCases) {
+    assert.throws(
+      () => validateQueryInput(input),
+      (err: unknown) => err instanceof InvalidParamsError && err.code === -32602,
+      `应当拒绝跨视图错传：${JSON.stringify(input)}`,
+    );
+  }
+
+  // 合规 list(caseId) 与 detail/projection 同值兼容
+  const listOut = validateQueryInput({
+    view: 'list',
+    caseId: 'case-123',
+    detail: 'full',
+    projection: 'full',
+    limit: 25,
+  });
+  assert.equal(listOut['caseId'], 'case-123');
+  assert.equal(listOut['detail'], 'full');
+  assert.equal(listOut['projection'], undefined);
+
+  // detail 与 projection 冲突拒收
+  assert.throws(
+    () => validateQueryInput({ view: 'case_detail', caseId: 'c1', detail: 'compact', projection: 'full' }),
+    (err: unknown) =>
+      err instanceof InvalidParamsError && err.details?.['reason'] === 'conflicting_projection_detail',
+  );
+
+  // 各视图 limit 边界保持精确
+  assert.throws(() => validateQueryInput({ view: 'list', limit: 51 }), InvalidParamsError);
+  assert.throws(() => validateQueryInput({ view: 'case_list', limit: 51 }), InvalidParamsError);
+  assert.throws(() => validateQueryInput({ view: 'case_detail', caseId: 'c1', limit: 501 }), InvalidParamsError);
+  assert.throws(() => validateQueryInput({ view: 'artifact', runId: 'r1', limit: 3 }), InvalidParamsError);
+  assert.doesNotThrow(() => validateQueryInput({ view: 'case_detail', caseId: 'c1', limit: 500 }));
+  assert.doesNotThrow(() => validateQueryInput({ view: 'artifact', runId: 'r1', limit: 4 }));
+});
+
+test('settlement-diagnostics：共享 isUnstartedBoundRun(turnId)、保留驱动 originalStatus/Reason、Sidecar 降级补录与脱敏限长 diagnosticMessage', () => {
+  // turnId 非空时严禁视为未启动绑定
+  assert.equal(isUnstartedBoundRun({ sendState: 'bound', startedAt: null, turnId: null }), true);
+  assert.equal(isUnstartedBoundRun({ sendState: 'bound', startedAt: null, turnId: undefined }), true);
+  assert.equal(isUnstartedBoundRun({ sendState: 'bound', startedAt: null, turnId: 'turn-1' }), false);
+  assert.equal(isUnstartedBoundRun({ sendState: 'bound', startedAt: '2026-01-01T00:00:00Z', turnId: null }), false);
+
+  // 驱动已有 originalStatus/originalReason 时绝不覆写，且脱敏凭据并截断 <= 512 字符
+  const longSecretMsg = `auth failed Authorization: Bearer sk-secret-999999 ANTIGRAVITY_CSRF_TOKEN=tok-abc ${'x'.repeat(600)}`;
+  const preserved = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00Z', turnId: 't1' },
+    outcome: {
+      status: 'blocked',
+      reason: 'interaction_unavailable',
+      message: longSecretMsg,
+      result: {
+        originalStatus: 'blocked',
+        originalReason: 'driver_first_reason',
+        reportText: '绝不可落库的原文',
+      },
+    },
+    recordedStopEvidence: UNSETTLED_EVIDENCE,
+    stopError: 'handle.stop failed api_key=leak-key-123',
+    artifactPath: null,
+    artifactWriteFailed: false,
+    includeReportPathAlias: true,
+  });
+  assert.equal(preserved.effectiveStatus, 'unknown');
+  assert.equal(preserved.effectiveReason, 'descendants_unverified');
+  assert.equal(preserved.resultPayload['originalStatus'], 'blocked');
+  assert.equal(preserved.resultPayload['originalReason'], 'driver_first_reason');
+  assert.equal(preserved.resultPayload['reportText'], undefined);
+  const diag = String(preserved.resultPayload['diagnosticMessage'] ?? '');
+  assert.ok(diag.length > 0 && diag.length <= DIAGNOSTIC_MESSAGE_MAX_CHARS);
+  assert.equal(diag.includes('sk-secret-999999'), false);
+  assert.equal(diag.includes('tok-abc'), false);
+  assert.equal(diag.includes('leak-key-123'), false);
+
+  // Sidecar 侧发生新降级（artifact_write_failed）且驱动未记录原始状态时补录 originalStatus/Reason
+  const artDegraded = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00Z', turnId: null },
+    outcome: { status: 'completed', reason: 'end_turn', message: '完成但归档将失败' },
+    recordedStopEvidence: SETTLED_EVIDENCE,
+    artifactPath: null,
+    artifactWriteFailed: true,
+    artifactErrorMsg: 'ENOSPC disk full',
+    includeReportPathAlias: false,
+  });
+  assert.equal(artDegraded.effectiveStatus, 'failed');
+  assert.equal(artDegraded.effectiveReason, 'artifact_write_failed');
+  assert.equal(artDegraded.resultPayload['originalStatus'], 'completed');
+  assert.equal(artDegraded.resultPayload['originalReason'], 'end_turn');
+  assert.match(String(artDegraded.resultPayload['diagnosticMessage']), /ENOSPC disk full/);
+
+  // 早退结算贯通 stopError 降级为 unknown 并保留 lastToolEvents 与脱敏诊断
+  const early = buildEarlyExitSettlementInput({
+    runId: 'run-early-1',
+    instanceId: 'inst-1',
+    current: { sendState: 'none', startedAt: null, turnId: null },
+    kind: 'cancelled_before_send',
+    reason: 'cancelled_before_send',
+    message: '用户取消',
+    stopEvidence: null,
+    stopError: 'stop timeout Bearer secret-token-xyz',
+    lastToolEvents: [{ id: 'tc-1', title: 'read_file', status: 'running' }],
+  });
+  assert.equal(early.status, 'unknown');
+  assert.equal(early.reason, 'stop_failed');
+  assert.equal(early.refundBudget, false);
+  assert.equal(early.result?.['originalStatus'], 'cancelled');
+  assert.equal(early.result?.['originalReason'], 'cancelled_before_send');
+  assert.equal(String(early.result?.['diagnosticMessage']).includes('secret-token-xyz'), false);
+  assert.deepEqual(early.result?.['toolEvents'], [{ id: 'tc-1', title: 'read_file', status: 'running' }]);
+});
+
+test('RunActivityTracker：leading+trailing 节流、指纹去重、STALE_CONTROL 吞错、onStarted 冲刷对齐与 takeAndDispose 防倒覆盖', async () => {
+  let fakeNow = 10_000;
+  const calls: Array<{
+    readonly runId: string;
+    readonly activityText?: string | null;
+    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+  }> = [];
+  let throwStale = false;
+
+  const tracker = new RunActivityTracker({
+    instanceId: 'inst-1',
+    intervalMs: 40,
+    now: () => fakeNow,
+    store: {
+      recordRunActivity(input) {
+        if (throwStale) {
+          throw new ContractError(ERROR_CODES.STALE_CONTROL, 'run terminal');
+        }
+        calls.push({
+          runId: input.runId,
+          activityText: input.activityText,
+          toolEvents: input.toolEvents,
+        });
+      },
+    },
+  });
+
+  try {
+    // 1. leading 立即落盘
+    tracker.record('r1', {
+      text: '读取文件 A',
+      toolEvents: [{ id: 't1', title: 'read A', status: 'running' }],
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.activityText, '读取文件 A');
+
+    // 2. 相同负载指纹去重（不重复写入）
+    fakeNow += 100;
+    tracker.record('r1', {
+      text: '读取文件 A',
+      toolEvents: [{ id: 't1', title: 'read A', status: 'running' }],
+    });
+    assert.equal(calls.length, 1);
+
+    // 3. 窗口内快速连续更新合并为单次 trailing，且 onStarted 立即冲刷
+    tracker.record('r1', {
+      text: '读取文件 B',
+      toolEvents: [{ id: 't1', title: 'read A', status: 'completed' }],
+    });
+    assert.equal(calls.length, 2); // 因为 fakeNow 已过 100ms >= 40ms，触发 leading
+    fakeNow += 5;
+    tracker.record('r1', {
+      text: '读取文件 C',
+      toolEvents: [{ id: 't2', title: 'read C', status: 'running' }],
+    });
+    assert.equal(calls.length, 2); // 窗口内挂起
+
+    // onStarted 完成后立即冲刷内存更新快照并对齐去重基线
+    tracker.reconcileAfterStarted('r1', 'prompt_sent');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2]!.activityText, '读取文件 C');
+
+    // 4. 窗口内新事件排入 trailing，但结算前 takeAndDispose 取消挂起定时器并回收最后快照
+    fakeNow += 5;
+    tracker.record('r1', {
+      text: '工具 D',
+      toolEvents: [{ id: 't3', title: 'tool D', status: 'running' }],
+    });
+    assert.equal(calls.length, 3);
+    const recovered = tracker.takeAndDispose('r1');
+    assert.equal(recovered?.activityText, '工具 D');
+    assert.deepEqual(recovered?.toolEvents, [{ id: 't3', title: 'tool D', status: 'running' }]);
+
+    // 等待超过节流窗口 + 迟到 record 均绝不再写入 Store
+    await new Promise((r) => setTimeout(r, 70));
+    tracker.record('r1', { text: '迟到活动' });
+    assert.equal(calls.length, 3);
+
+    // 5. STALE_CONTROL 被吞掉绝不抛错污染主 Run
+    throwStale = true;
+    assert.doesNotThrow(() => tracker.record('r2', { text: '已终态写入' }));
+  } finally {
+    tracker.disposeAll();
+  }
+});
+
+test('upsertToolEvent 在入口统一裁剪字段长度并维持 <= 64 条有界快照', () => {
+  const events: AcpToolEvent[] = [];
+  upsertToolEvent(events, {
+    id: 'tc-long',
+    title: `prefix\n${'A'.repeat(300)}`,
+    status: 'in_progress\r\n' + 'S'.repeat(100),
+  });
+  assert.equal(events.length, 1);
+  assert.ok(events[0]!.title.length <= MAX_TOOL_EVENT_TITLE_CHARS);
+  assert.equal(events[0]!.title.includes('\n'), false);
+  assert.ok(events[0]!.status.length <= 64);
+
+  for (let i = 0; i < MAX_TOOL_EVENTS + 10; i += 1) {
+    upsertToolEvent(events, { id: `ev-${i}`, title: `title-${i}`, status: 'completed' });
+  }
+  assert.equal(events.length, MAX_TOOL_EVENTS);
+  assert.equal(events[events.length - 1]!.id, `ev-${MAX_TOOL_EVENTS + 9}`);
+});
+
+test('resolveRunThreadTitle 与 deriveFallbackProjectName：单发/多成员后缀预留 <= 120 与盲审中性脱敏', () => {
+  const singleTitle = resolveRunThreadTitle({
+    caseTitle: '修复数据库锁竞态问题',
+    brief: '详细简报',
+    caseId: 'case-12345678-aaaa',
+    template: 'single',
+    memberId: 'm1',
+    isBlindTurn: false,
+  });
+  assert.equal(singleTitle, '修复数据库锁竞态问题');
+
+  // 多成员超长主标题先为后缀预留长度，总长严格 <= 120 且完整保留后缀
+  const multiTitle = resolveRunThreadTitle({
+    caseTitle: '超长主标题'.repeat(40),
+    brief: 'ignored',
+    caseId: 'case-12345678-bbbb',
+    template: 'review_loop',
+    alias: 'strict-reviewer',
+    memberId: 'r1',
+    isBlindTurn: false,
+  });
+  assert.ok(multiTitle.length <= MAX_THREAD_TITLE_CHARS);
+  assert.ok(multiTitle.endsWith(' · strict-reviewer'));
+
+  // 盲审轮（含 salon_blind 持久 seed）强制中性脱敏，严禁泄漏 brief 或敏感别名
+  const blindTitle = resolveRunThreadTitle({
+    caseTitle: '机密方案标题',
+    brief: '绝密简报内容不应出现',
+    caseId: 'case-abcdef12-9999',
+    template: 'salon',
+    alias: 'secret-alias',
+    memberId: 'm2',
+    isBlindTurn: true,
+  });
+  assert.equal(blindTitle, 'OVSR · salon · case-abc · m2');
+  assert.equal(blindTitle.includes('机密'), false);
+  assert.equal(blindTitle.includes('secret-alias'), false);
+
+  assert.equal(deriveFallbackProjectName('C:\\Work\\agy-overseer\\'), 'agy-overseer');
+  assert.equal(deriveFallbackProjectName('/srv/repos/demo-app'), 'demo-app');
+});
+
+test('listAllDesktopProjects 兼容 data/projects/items 与 roots[]/root 及 matchDesktopProject 优先级与同名跨盘防误配', async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const transport = new AcpTransport({ stdin, stdout, defaultTimeoutMs: 2_000 });
+
+  stdin.on('data', (chunk) => {
+    const lines = chunk.toString('utf8').split('\n').filter(Boolean);
+    for (const line of lines) {
+      const msg = JSON.parse(line) as { id: number; params?: { cursor?: string } };
+      if (!msg.params?.cursor) {
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              data: [
+                {
+                  id: 'p-data-1',
+                  name: 'agy-overseer',
+                  roots: ['C:\\Repos\\agy-overseer', { path: 'C:\\Repos\\agy-overseer-sub' }],
+                },
+                {
+                  id: 'p-data-2',
+                  name: 'shared-name',
+                  roots: [{ root: 'D:\\Other\\shared-name' }],
+                },
+              ],
+              nextCursor: 'page-2',
+            },
+          })}\n`,
+        );
+      } else {
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  id: 'p-item-3',
+                  name: 'shared-name',
+                  root: 'E:\\Mirror\\shared-name',
+                },
+              ],
+            },
+          })}\n`,
+        );
+      }
+    }
+  });
+
+  const listed = await listAllDesktopProjects(transport, 2_000);
+  transport.close();
+
+  assert.equal(listed.length, 3);
+  assert.deepEqual(listed[0]!.roots, ['C:\\Repos\\agy-overseer', 'C:\\Repos\\agy-overseer-sub']);
+  assert.deepEqual(listed[1]!.roots, ['D:\\Other\\shared-name']);
+  assert.deepEqual(listed[2]!.roots, ['E:\\Mirror\\shared-name']);
+
+  // 精确匹配 roots[] 任一项（Windows 大小写折叠）
+  const exactSub = matchDesktopProject(listed, {
+    cwd: 'c:\\repos\\agy-overseer-sub',
+    platform: 'win32',
+  });
+  assert.equal(exactSub?.id, 'p-data-1');
+
+  // 最长祖先优先于同名 fallbackProjectName
+  const byPathOverFallback = matchDesktopProject(listed, {
+    cwd: 'D:\\Other\\shared-name\\packages\\core',
+    fallbackProjectName: 'agy-overseer',
+    platform: 'win32',
+  });
+  assert.equal(byPathOverFallback?.id, 'p-data-2');
+
+  // 路径未命中时：唯一 fallbackProjectName 可兜底
+  const uniqueFallback = matchDesktopProject(listed, {
+    cwd: 'Z:\\Unmapped\\agy-overseer',
+    fallbackProjectName: 'agy-overseer',
+    platform: 'win32',
+  });
+  assert.equal(uniqueFallback?.id, 'p-data-1');
+
+  // 路径未命中且同名跨盘项目不唯一时，fallbackProjectName 严禁误配（返回 null）
+  const ambiguousFallback = matchDesktopProject(listed, {
+    cwd: 'F:\\Third\\shared-name',
+    fallbackProjectName: 'shared-name',
+    platform: 'win32',
+  });
+  assert.equal(ambiguousFallback, null);
+
+  // 显式 explicitProject 优先级高于路径
+  const explicit = matchDesktopProject(listed, {
+    cwd: 'D:\\Other\\shared-name',
+    explicitProject: 'p-data-1',
+    platform: 'win32',
+  });
+  assert.equal(explicit?.id, 'p-data-1');
+});
