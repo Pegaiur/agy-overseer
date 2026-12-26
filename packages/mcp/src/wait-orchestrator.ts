@@ -3,8 +3,6 @@
 import {
   ContractError,
   ERROR_CODES,
-  isActiveRunStatus,
-  isTerminalRunStatus,
   mapToPublicErrorCode,
   type CaseStatusSnapshotPort,
   type PublicErrorCode,
@@ -17,57 +15,27 @@ import {
 } from '@ovsr/protocol';
 import { InvalidParamsError } from './validation.ts';
 import {
+  formatUnresolvedUnknownSummary,
+  projectCaseWaitItem,
+  projectRunWaitItem,
+  type WaitStatusQueryOutcome,
+} from './wait-projection.ts';
+import {
   DEFAULT_POLL_FALLBACK_MS,
   DeadlineExceededError,
   FINAL_VERIFY_GRACE_MS,
   HARD_DEADLINE_MS,
   MAX_DEDUPED_TARGETS,
-  buildCompactExit,
   computeWaitCounts,
   createSignalDirectoryWatcher,
-  dedupeStrings,
   isWaitSatisfied,
   runWithDeadline,
   validateWaitInput,
   type ValidatedWaitInput,
 } from './wait-validate.ts';
 
+export { formatUnresolvedUnknownSummary };
 export { validateWaitInput, type ValidatedWaitInput } from './wait-validate.ts';
-
-type RunStatusWithOriginal = RunStatusSnapshotPort & {
-  readonly originalStatus?: string | null;
-  readonly originalReason?: string | null;
-};
-
-const SYMBOLIC_REASON_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
-
-/**
- * 仅为可见且未释放 unknown Run 生成精简短原因码链（如 descendants_unverified（原：blocked/interaction_unavailable））。
- * 严禁透传长 diagnosticMessage 或自由文本停止备注（仅允许有限长度符号原因码）；盲审隐藏态恒返回 undefined。
- */
-export function formatUnresolvedUnknownSummary(
-  run: RunStatusSnapshotPort,
-  isBlindHidden: boolean,
-): string | undefined {
-  if (isBlindHidden || run.status !== 'unknown' || !run.isUnresolvedUnknown) {
-    return undefined;
-  }
-  const extra = run as RunStatusWithOriginal;
-  const origStatus =
-    typeof extra.originalStatus === 'string' && SYMBOLIC_REASON_CODE_RE.test(extra.originalStatus.trim())
-      ? extra.originalStatus.trim()
-      : undefined;
-  const rawReason = typeof extra.originalReason === 'string' ? extra.originalReason.trim() : '';
-  const origReason = SYMBOLIC_REASON_CODE_RE.test(rawReason) ? rawReason : undefined;
-  if (!origStatus && !origReason) {
-    return undefined;
-  }
-  const originPart =
-    origStatus && origReason ? `${origStatus}/${origReason}` : (origStatus ?? origReason!);
-  const head =
-    typeof run.reason === 'string' && run.reason.trim().length > 0 ? run.reason.trim() : 'unknown';
-  return `${head}（原：${originPart}）`;
-}
 
 export interface WaitQueryBackend {
   queryRequest(requestId: string): Promise<RequestSnapshotPort | null>;
@@ -435,167 +403,28 @@ export async function runWaitOrchestrator(
       if (t.lockedError) return makeLockedErrorItem(t);
 
       if (t.kind === 'run' && t.runId) {
-        const res = roundRunCache.get(t.runId);
-        if (!res || !res.ok) {
-          return {
-            ref: t.ref,
-            kind: 'run',
-            state: 'error',
-            runId: t.runId,
-            errorCode: res && !res.ok ? res.code : ERROR_CODES.INTERNAL_ERROR,
-            reason:
-              res && !res.ok && res.timedOut
-                ? (isFinalVerify ? 'final_verify_timeout' : 'query_timeout')
-                : 'query_failed',
-          };
-        }
-        if (!res.data) {
-          return {
-            ref: t.ref,
-            kind: 'run',
-            state: 'error',
-            runId: t.runId,
-            errorCode: ERROR_CODES.NOT_FOUND,
-            reason: 'run_not_found',
-          };
-        }
-        const run = res.data;
-        const unresolved = run.isUnresolvedUnknown ? [run.runId] : undefined;
-        const isBlindHidden = run.hidden === true || run.blindPending === true;
-        if (isActiveRunStatus(run.status)) {
-          return {
-            ref: t.ref,
-            kind: 'run',
-            state: 'pending',
-            runId: run.runId,
-            caseId: run.caseId,
-            segment: run.segment,
-            status: run.status,
-            ...(run.reason ? { reason: run.reason } : {}),
-            ...(!isBlindHidden && run.activityText ? { summary: run.activityText } : {}),
-          };
-        }
-        if (isTerminalRunStatus(run.status)) {
-          const unknownSummary = formatUnresolvedUnknownSummary(run, isBlindHidden);
-          return {
-            ref: t.ref,
-            kind: 'run',
-            state: 'settled',
-            runId: run.runId,
-            caseId: run.caseId,
-            segment: run.segment,
-            status: run.status,
-            ...(run.reason ? { reason: run.reason } : {}),
-            ...(unknownSummary ? { summary: unknownSummary } : {}),
-            ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-          };
-        }
-        return {
+        return projectRunWaitItem({
           ref: t.ref,
-          kind: 'run',
-          state: 'error',
-          runId: run.runId,
-          errorCode: ERROR_CODES.INTERNAL_ERROR,
-          reason: 'invalid_run_status',
-        };
+          runId: t.runId,
+          outcome: roundRunCache.get(t.runId) as WaitStatusQueryOutcome<RunStatusSnapshotPort> | undefined,
+          isFinalVerify,
+        });
       }
 
       const caseId = t.caseId!;
       const targetSeg = t.targetSegment!;
       const targetWaitId = t.targetWaitId ?? `${caseId}.s${targetSeg}`;
-      const res = roundCaseCache.get(caseId);
-      if (!res || !res.ok) {
-        return {
-          ref: targetWaitId,
-          kind: 'case',
-          state: 'error',
-          caseId,
-          segment: targetSeg,
-          waitId: targetWaitId,
-          errorCode: res && !res.ok ? res.code : ERROR_CODES.INTERNAL_ERROR,
-          reason:
-            res && !res.ok && res.timedOut
-              ? (isFinalVerify ? 'final_verify_timeout' : 'query_timeout')
-              : 'query_failed',
-        };
-      }
-      if (!res.data) {
-        return {
-          ref: targetWaitId,
-          kind: 'case',
-          state: 'error',
-          caseId,
-          segment: targetSeg,
-          waitId: targetWaitId,
-          errorCode: ERROR_CODES.NOT_FOUND,
-          reason: 'case_not_found',
-        };
-      }
-
-      const c = res.data;
-      const curSeg = c.segment;
-      const unresolved = dedupeStrings(c.unresolvedRunIds);
-
-      if (curSeg < targetSeg) {
-        t.lockedError = { code: ERROR_CODES.INVALID_INPUT, reason: 'future_segment' };
-        return {
-          ref: targetWaitId,
-          kind: 'case',
-          state: 'error',
-          caseId,
-          segment: targetSeg,
-          currentSegment: curSeg,
-          waitId: targetWaitId,
-          errorCode: ERROR_CODES.INVALID_INPUT,
-          reason: 'future_segment',
-        };
-      }
-
-      if (curSeg > targetSeg) {
-        return {
-          ref: targetWaitId,
-          kind: 'case',
-          state: 'superseded',
-          caseId,
-          segment: targetSeg,
-          currentSegment: curSeg,
-          waitId: targetWaitId,
-          status: c.state,
-          reason: 'segment_superseded',
-          ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-        };
-      }
-
-      if (c.state === 'running') {
-        return {
-          ref: targetWaitId,
-          kind: 'case',
-          state: 'pending',
-          caseId,
-          segment: targetSeg,
-          currentSegment: curSeg,
-          waitId: targetWaitId,
-          status: c.state,
-          ...(c.reason ? { reason: c.reason } : {}),
-          ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-        };
-      }
-
-      const compactExit = buildCompactExit(c, targetWaitId);
-      const waitState = c.state === 'closed' ? 'settled' : 'awaiting_human';
-      return {
-        ref: targetWaitId,
-        kind: 'case',
-        state: waitState,
+      const item = projectCaseWaitItem({
         caseId,
-        segment: targetSeg,
-        currentSegment: curSeg,
-        waitId: targetWaitId,
-        status: c.state,
-        ...(c.reason ? { reason: c.reason } : {}),
-        ...(compactExit ? { exit: compactExit } : {}),
-        ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-      };
+        targetSegment: targetSeg,
+        targetWaitId,
+        outcome: roundCaseCache.get(caseId) as WaitStatusQueryOutcome<CaseStatusSnapshotPort> | undefined,
+        isFinalVerify,
+      });
+      if (item.state === 'error' && item.reason === 'future_segment') {
+        t.lockedError = { code: ERROR_CODES.INVALID_INPUT, reason: 'future_segment' };
+      }
+      return item;
     });
   };
 

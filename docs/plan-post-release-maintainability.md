@@ -31,7 +31,7 @@
 - [x] **Wave 1**：发行元数据归口 `scripts/bundle-manifest.ts`；`minify: true` `dist/board.html <= 900 KiB` UTF-8 实际字节门禁入 `build-guards`/`release`；统一 `build-guards` 与 `ts-ast` 安全 AST 扫描内核（补齐 `createRequire`/`getBuiltinModule` 3 类漏检）；`AGENTS.md` 落地 3 条「变更前预检」与轻量 `countFileLines` 非阻塞容量提示
 - [x] **Wave 2A**：`@ovsr/protocol` 单源持有驱动静态能力表与 `CANONICAL_DRIVER_IDS`；UI 经 `@ovsr/protocol/ui` 消费只读驱动列表
 - [x] **Wave 2B-1**：组合 `submit_wait` Schema 属性片段修复 `maxRounds`/`startMode`/`peerMode`/`salonEnd` 4 项约束漂移；由 `packages/protocol/src/query-views.ts` 派生 `QUERY_TOOL_SCHEMA` 视图枚举与分页边界
-- [ ] **Wave 2B-2**：抽取纯 5 态 `WaitItem` 投影函数供 `packages/mcp/src/wait-orchestrator.ts` 与 `packages/mcp/src/submit-wait.ts` 共享（保留各自锁段、单次提交与 512 KiB 4 步保底裁剪）
+- [x] **Wave 2B-2**：抽取纯 5 态 `WaitItem` 投影函数供 `packages/mcp/src/wait-orchestrator.ts` 与 `packages/mcp/src/submit-wait.ts` 共享（保留各自锁段、单次提交与 512 KiB 4 步保底裁剪）
 - [ ] **Wave 2C**：`@ovsr/sidecar` 强类型消费 `StoreHandle` / `Pick<StoreHandle, ...>`，清零 9 文件 22 处强转与 6 处鸭子探针，复核全部消费点后定夺 `StorePort` 去留
 - [ ] **Wave 3**：抽取零 Node I/O 的 `tests/support/ui-fixtures.ts`（拟新增）消除 13 份 UI 单测重复构造器；提取轻薄 Gate 3 / MCP 测试环境辅助；将 `scripts/ui-preview.ts` 的 `.toString()` 拼接改为独立浏览器入口 `scripts/ui-preview-browser.ts`（拟新增）
 - [ ] **Wave 4A**：修复 `@ovsr/sidecar` 7 文件 12 处内部状态机读取 `limit: 500` 静默截断（外部分页契约不变），补跨 500 帖齐卷/沙龙投票/交棒回归测试

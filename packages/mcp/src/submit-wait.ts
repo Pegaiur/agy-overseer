@@ -4,8 +4,6 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
-  isActiveRunStatus,
-  isTerminalRunStatus,
   mapToPublicErrorCode,
   type CaseStatusSnapshotPort,
   type PublicErrorCode,
@@ -24,20 +22,20 @@ import {
   validateCaseInput,
   validateDispatchInput,
 } from './validation.ts';
+import type { WaitQueryBackend } from './wait-orchestrator.ts';
 import {
-  formatUnresolvedUnknownSummary,
-  type WaitQueryBackend,
-} from './wait-orchestrator.ts';
+  projectCaseWaitItem,
+  projectRunWaitItem,
+  type WaitStatusQueryOutcome,
+} from './wait-projection.ts';
 import {
   DEFAULT_POLL_FALLBACK_MS,
   DEFAULT_TIMEOUT_SEC,
   DeadlineExceededError,
   FINAL_VERIFY_GRACE_MS,
   HARD_DEADLINE_MS,
-  buildCompactExit,
   computeWaitCounts,
   createSignalDirectoryWatcher,
-  dedupeStrings,
   runWithDeadline,
 } from './wait-validate.ts';
 
@@ -190,170 +188,24 @@ function waitForAbortOrSignal(
 
 function evaluateRunTargetItem(
   runId: string,
-  res:
-    | { readonly ok: true; readonly data: RunStatusSnapshotPort | null }
-    | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean },
+  res: WaitStatusQueryOutcome<RunStatusSnapshotPort>,
   isFinalVerify: boolean,
 ): WaitItem {
-  if (!res.ok) {
-    return {
-      ref: runId,
-      kind: 'run',
-      state: 'error',
-      runId,
-      errorCode: res.code,
-      reason: res.timedOut ? (isFinalVerify ? 'final_verify_timeout' : 'query_timeout') : 'query_failed',
-    };
-  }
-  if (!res.data) {
-    return {
-      ref: runId,
-      kind: 'run',
-      state: 'error',
-      runId,
-      errorCode: ERROR_CODES.NOT_FOUND,
-      reason: 'run_not_found',
-    };
-  }
-  const run = res.data;
-  const unresolved = run.isUnresolvedUnknown ? [run.runId] : undefined;
-  const isBlindHidden = run.hidden === true || run.blindPending === true;
-  if (isActiveRunStatus(run.status)) {
-    return {
-      ref: runId,
-      kind: 'run',
-      state: 'pending',
-      runId: run.runId,
-      caseId: run.caseId,
-      segment: run.segment,
-      status: run.status,
-      ...(run.reason ? { reason: run.reason } : {}),
-      ...(!isBlindHidden && run.activityText ? { summary: run.activityText } : {}),
-    };
-  }
-  if (isTerminalRunStatus(run.status)) {
-    const unknownSummary = formatUnresolvedUnknownSummary(run, isBlindHidden);
-    return {
-      ref: runId,
-      kind: 'run',
-      state: 'settled',
-      runId: run.runId,
-      caseId: run.caseId,
-      segment: run.segment,
-      status: run.status,
-      ...(run.reason ? { reason: run.reason } : {}),
-      ...(unknownSummary ? { summary: unknownSummary } : {}),
-      ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-    };
-  }
-  return {
-    ref: runId,
-    kind: 'run',
-    state: 'error',
-    runId: run.runId,
-    errorCode: ERROR_CODES.INTERNAL_ERROR,
-    reason: 'invalid_run_status',
-  };
+  return projectRunWaitItem({ ref: runId, runId, outcome: res, isFinalVerify });
 }
 
 function evaluateCaseTargetItem(
   caseId: string,
   requestSegment: number,
-  res:
-    | { readonly ok: true; readonly data: CaseStatusSnapshotPort | null }
-    | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean },
+  res: WaitStatusQueryOutcome<CaseStatusSnapshotPort>,
   isFinalVerify: boolean,
 ): WaitItem {
-  const requestWaitId = `${caseId}.s${requestSegment}`;
-  if (!res.ok) {
-    return {
-      ref: requestWaitId,
-      kind: 'case',
-      state: 'error',
-      caseId,
-      segment: requestSegment,
-      waitId: requestWaitId,
-      errorCode: res.code,
-      reason: res.timedOut ? (isFinalVerify ? 'final_verify_timeout' : 'query_timeout') : 'query_failed',
-    };
-  }
-  if (!res.data) {
-    return {
-      ref: requestWaitId,
-      kind: 'case',
-      state: 'error',
-      caseId,
-      segment: requestSegment,
-      waitId: requestWaitId,
-      errorCode: ERROR_CODES.NOT_FOUND,
-      reason: 'case_not_found',
-    };
-  }
-
-  const c = res.data;
-  const curSeg = c.segment;
-  const unresolved = dedupeStrings(c.unresolvedRunIds);
-
-  if (curSeg < requestSegment) {
-    return {
-      ref: requestWaitId,
-      kind: 'case',
-      state: 'error',
-      caseId,
-      segment: requestSegment,
-      currentSegment: curSeg,
-      waitId: requestWaitId,
-      errorCode: ERROR_CODES.INVALID_INPUT,
-      reason: 'future_segment',
-    };
-  }
-
-  // 旧段 superseded 严禁串入新段 exit！
-  if (curSeg > requestSegment) {
-    return {
-      ref: requestWaitId,
-      kind: 'case',
-      state: 'superseded',
-      caseId,
-      segment: requestSegment,
-      currentSegment: curSeg,
-      waitId: requestWaitId,
-      status: c.state,
-      reason: 'segment_superseded',
-      ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-    };
-  }
-
-  if (c.state === 'running') {
-    return {
-      ref: requestWaitId,
-      kind: 'case',
-      state: 'pending',
-      caseId,
-      segment: requestSegment,
-      currentSegment: curSeg,
-      waitId: requestWaitId,
-      status: c.state,
-      ...(c.reason ? { reason: c.reason } : {}),
-      ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-    };
-  }
-
-  const compactExit = buildCompactExit(c, requestWaitId);
-  const waitState = c.state === 'closed' ? 'settled' : 'awaiting_human';
-  return {
-    ref: requestWaitId,
-    kind: 'case',
-    state: waitState,
+  return projectCaseWaitItem({
     caseId,
-    segment: requestSegment,
-    currentSegment: curSeg,
-    waitId: requestWaitId,
-    status: c.state,
-    ...(c.reason ? { reason: c.reason } : {}),
-    ...(compactExit ? { exit: compactExit } : {}),
-    ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
-  };
+    targetSegment: requestSegment,
+    outcome: res,
+    isFinalVerify,
+  });
 }
 
 /**
