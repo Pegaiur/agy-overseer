@@ -88,6 +88,7 @@ export function prepareReservationSessionAndKeys(params: {
   readonly checkoutKey?: string | null;
   readonly worktreesDir?: string;
   readonly publishingSolicitPostId?: number;
+  readonly publishingSelectedRunIds?: ReadonlySet<string>;
 }): {
   readonly runId: string;
   readonly sessionKey: string | null;
@@ -196,6 +197,7 @@ export function prepareReservationSessionAndKeys(params: {
       explicitThreadId: nonEmpty(mergedInput['threadId']),
       currentTurnContext: turnContext,
       publishingSolicitPostId: params.publishingSolicitPostId,
+      publishingSelectedRunIds: params.publishingSelectedRunIds,
     });
 
     if (reuse.ephemeral && member.adapter === CODEX_ADAPTER_ID) {

@@ -262,15 +262,16 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     assert.equal(preStarting.canStop, true);
     assert.equal(preStarting.hasScene, false);
     assert.equal(preStarting.canOpenScene, false);
-    // 同理验证活跃盲审 Run 保留 canStop=true 且零泄漏，以及 status='running' 同时筛两侧
+    // 同理验证活跃盲审 Run 保留 canStop=true 且外部直出真实活动，以及 status='running' 同时筛两侧
     rawDb.prepare(`UPDATE runs SET status = 'running', ended_at = NULL, released_at = NULL WHERE id = 'run-blind-1'`).run();
     const preBlindBoard = seedStore.listBoard({ limit: 10, runsDir: layout.runsDir });
     const preBlind = preBlindBoard.runs.find((r) => r.runId === 'run-blind-1')!;
     assert.equal(preBlind.status, 'running');
-    assert.equal(preBlind.hidden, true);
-    assert.equal(preBlind.blindPending, true);
+    assert.equal(preBlind.hidden, undefined);
+    assert.equal(preBlind.blindPending, undefined);
     assert.equal(preBlind.canStop, true);
-    assert.equal(preBlind.activityText, '盲审进行中（齐卷广播前已屏蔽内容）');
+    assert.equal(preBlind.activityText, 'SECRET_ACTIVITY');
+    assert.equal(seedStore.checkRunEligibleForWorkerSource('run-blind-1').eligible, false);
     const preRunningOnly = seedStore.listBoard({ status: 'running', limit: 10, runsDir: layout.runsDir });
     assert.deepEqual(preRunningOnly.runs.map((r) => r.runId), ['run-blind-1']);
     assert.deepEqual(preRunningOnly.cases.map((c) => c.caseId), ['case-blind']);
@@ -360,25 +361,13 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
 
     const obBlind = openRuns.find((r) => r['runId'] === 'run-blind-1')!;
     assert.equal(obBlind['caseTemplate'], 'consult');
-    assert.equal(obBlind['caseTitle'], null, '盲审隐藏 Run 严禁透出 caseTitle');
-    assert.equal(obBlind['hidden'], true);
-    assert.equal(obBlind['blindPending'], true);
-    assert.equal(obBlind['visibilityReason'], 'blind_review_pending');
-    assert.equal(obBlind['activityText'], '盲审进行中（齐卷广播前已屏蔽内容）');
-    assert.deepEqual(obBlind['binding'], {});
-    assert.deepEqual(obBlind['input'], {});
-    assert.equal(obBlind['result'], null);
-    assert.equal(obBlind['preview'], null);
-    assert.equal(obBlind['reportPath'], null);
-    assert.equal(obBlind['sessionKey'], null);
-    assert.equal(obBlind['hasScene'], false);
-    assert.equal(obBlind['canOpenScene'], false);
-    assert.equal(obBlind['hasReport'], false);
-    assert.equal(obBlind['hasDiff'], false);
-    assert.equal(obBlind['beforeCount'], 0);
-    assert.equal(obBlind['afterCount'], 0);
-    assert.equal('threadId' in obBlind, false);
-    assert.equal(obBlind['canStop'], false, 'completed 盲审 Run 仍被屏蔽且 canStop=false');
+    assert.equal(obBlind['caseTitle'], '盲审进行中案例');
+    assert.equal(obBlind['hidden'], undefined);
+    assert.equal(obBlind['blindPending'], undefined);
+    assert.equal(obBlind['activityText'], 'SECRET_ACTIVITY');
+    assert.equal(obBlind['preview'], 'SECRET_PREVIEW');
+    assert.equal(obBlind['hasReport'], true);
+    assert.equal(obBlind['canStop'], false);
 
     const obEphem = openRuns.find((r) => r['runId'] === 'run-ephem-bound')!;
     assert.equal(obEphem['ephemeral'], true);
@@ -495,7 +484,7 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     const blindRunDet = (await callTool(mcp, 221, 'overseer_board_detail', { runId: 'run-blind-1' }))
       .structuredContent.data!;
     assert.equal(blindRunDet['caseTemplate'], 'consult');
-    assert.equal(blindRunDet['caseTitle'], null, '盲审 Run 详情亦必须强制置 caseTitle 为 null');
+    assert.equal(blindRunDet['caseTitle'], '盲审进行中案例');
 
     // UTF-8 码点对齐切片（limit=7 落在多字节汉字/4 字节 emoji 边界绝不产生 U+FFFD）
     const slice1 = (await callTool(mcp, 23, 'overseer_board_detail', {
@@ -521,15 +510,14 @@ test('双游标 board_list、盲审+临时线程双重遮罩、open_board、boar
     }
     assert.equal(assembled, '中文多字节切片验证😀测试内容结束');
 
-    // 盲审产物零读盘拦截
+    // 盲审产物外部直读（Worker 仍独立隔离）
     const blindSlice = (await callTool(mcp, 25, 'overseer_board_detail', {
       runId: 'run-blind-1',
       artifactKind: 'report',
     })).structuredContent.data!;
-    assert.equal(blindSlice['hidden'], true);
-    assert.equal(blindSlice['blindPending'], true);
-    assert.equal(blindSlice['content'], null);
-    assert.equal(blindSlice['totalBytes'], null);
+    assert.equal(blindSlice['hidden'], false);
+    assert.equal(blindSlice['blindPending'], false);
+    assert.equal(blindSlice['content'], 'SECRET_BLIND_CONTENT_NEVER_READ');
 
     // 临时轮 board_detail({ runId }) 出口零泄漏
     const ephemRunDet = (await callTool(mcp, 251, 'overseer_board_detail', { runId: 'run-ephem-bound' }))

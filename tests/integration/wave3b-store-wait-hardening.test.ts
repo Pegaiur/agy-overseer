@@ -274,12 +274,12 @@ test('Wave 3B.1：session_busy / memory_busy 区分纯未释放 unknown、混合
         checkSessionAndMemoryConflicts(db, [probe], { currentCaseId: 'case-probe' }),
       );
       assert.equal(blindErr.code, ERROR_CODES.BUSY);
-      assert.equal('conflictingRunIds' in (blindErr.details ?? {}), false);
-      assert.equal('conflictingCaseIds' in (blindErr.details ?? {}), false);
-      assert.equal('unresolvedRunIds' in (blindErr.details ?? {}), false);
-      assert.notEqual(blindErr.details?.['next'], 'release');
-      assert.equal(blindErr.message.includes('thr_w3b_secret_unk'), false);
-      assert.equal(blindErr.message.includes('mem:w3b-secret'), false);
+      if ('memoryKey' in probe) {
+        assert.deepEqual(blindErr.details?.['unresolvedRunIds'], [blindCase.runIds[0]!]);
+        assert.equal(blindErr.details?.['next'], 'release');
+      } else {
+        assert.deepEqual(blindErr.details?.['conflictingCaseIds'], [blindCase.caseId]);
+      }
     }
 
     // 5. 历史持久非 unknown 冲突（Step 3b）：completedRun 在未闭案中 -> next='query_status'，无 unresolvedRunIds
@@ -492,7 +492,7 @@ test('Wave 3B.2：Store 独立强降 unknown 与 recoverTx 保留不覆写原始
     assert.equal(rr3.result?.['originalReason'], 'interaction_unavailable');
     assert.equal(rr3.result?.['diagnosticMessage'], 'keep_me');
 
-    // E. 盲审严格剥离：filterRunStatusForViewer / filterRunDetailForViewer 绝不泄漏 originalStatus / originalReason / diagnosticMessage / toolEvents
+    // E. 去敌手硬锁后外部可读真实 originalStatus / originalReason，但 Worker 来源隔离仍拦截未广播盲审 Run
     const blindDiag = store.startMultiMemberCase({
       requestId: 'req-w3b-blind-diag',
       instanceId: 'sc-new',
@@ -519,16 +519,16 @@ test('Wave 3B.2：Store 独立强降 unknown 与 recoverTx 保留不覆写原始
     );
 
     const bStatusExt = store.queryRunStatus(bRunId)!;
-    assert.equal(bStatusExt.hidden, true);
-    assert.equal('originalStatus' in bStatusExt, false, '隐藏 Run status 严禁泄漏 originalStatus');
-    assert.equal('originalReason' in bStatusExt, false, '隐藏 Run status 严禁泄漏 originalReason');
-    assert.equal('diagnosticMessage' in bStatusExt, false);
+    assert.notEqual(bStatusExt.hidden, true);
+    assert.equal(bStatusExt.originalStatus, 'blocked');
+    assert.equal(bStatusExt.originalReason, 'interaction_unavailable');
 
     const bDetailExt = store.queryRunDetail(bRunId)!;
-    assert.equal(bDetailExt.hidden, true);
-    assert.equal(bDetailExt.result, null, '隐藏 Run detail 必须保持 result=null');
-    assert.equal('originalStatus' in bDetailExt, false, '隐藏 Run detail 顶层严禁泄漏 originalStatus');
-    assert.equal('originalReason' in bDetailExt, false, '隐藏 Run detail 顶层严禁泄漏 originalReason');
+    assert.notEqual(bDetailExt.hidden, true);
+    assert.ok(bDetailExt.result);
+    assert.equal(bDetailExt.originalStatus, 'blocked');
+    assert.equal(bDetailExt.originalReason, 'interaction_unavailable');
+    assert.equal(store.checkRunEligibleForWorkerSource(bRunId).eligible, false);
 
     const bStatusInt = store.queryRunStatus(bRunId, 'internal_gather')!;
     assert.equal(bStatusInt.originalStatus, 'blocked');
@@ -647,8 +647,7 @@ test('Wave 3B.3：overseer_wait 与 overseer_submit_wait 对可见未释放 unkn
 
     const blindItem = byId.get(blindRunId)!;
     assert.equal(blindItem.state, 'settled');
-    assert.equal(blindItem.summary, undefined, '盲审隐藏 unknown 严禁在 wait summary 泄漏原始原因');
-    assert.equal(JSON.stringify(blindItem).includes('interaction_unavailable'), false);
+    assert.equal(blindItem.summary, 'descendants_unverified（原：blocked/interaction_unavailable）');
     assert.equal(JSON.stringify(blindItem).includes('BLIND_SECRET_DIAG'), false);
 
     const statusOnlyItem = byId.get(statusOnly.runId)!;

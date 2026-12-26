@@ -24,13 +24,12 @@ export type WaitStatusQueryOutcome<T> =
 
 /**
  * 仅为可见且未释放 unknown Run 生成精简短原因码链（如 descendants_unverified（原：blocked/interaction_unavailable））。
- * 严禁透传长 diagnosticMessage 或自由文本停止备注（仅允许有限长度符号原因码）；盲审隐藏态恒返回 undefined。
+ * 严禁透传长 diagnosticMessage 或自由文本停止备注（仅允许有限长度符号原因码）。
  */
 export function formatUnresolvedUnknownSummary(
   run: RunStatusSnapshotPort,
-  isBlindHidden: boolean,
 ): string | undefined {
-  if (isBlindHidden || run.status !== 'unknown' || !run.isUnresolvedUnknown) {
+  if (run.status !== 'unknown' || !run.isUnresolvedUnknown) {
     return undefined;
   }
   const extra = run as RunStatusWithOriginal;
@@ -87,7 +86,6 @@ export function projectRunWaitItem(params: {
 
   const run = outcome.data;
   const unresolved = run.isUnresolvedUnknown ? [run.runId] : undefined;
-  const isBlindHidden = run.hidden === true || run.blindPending === true;
 
   if (isActiveRunStatus(run.status)) {
     return {
@@ -99,11 +97,11 @@ export function projectRunWaitItem(params: {
       segment: run.segment,
       status: run.status,
       ...(run.reason ? { reason: run.reason } : {}),
-      ...(!isBlindHidden && run.activityText ? { summary: run.activityText } : {}),
+      ...(run.activityText ? { summary: run.activityText } : {}),
     };
   }
   if (isTerminalRunStatus(run.status)) {
-    const unknownSummary = formatUnresolvedUnknownSummary(run, isBlindHidden);
+    const unknownSummary = formatUnresolvedUnknownSummary(run);
     return {
       ref,
       kind: 'run',

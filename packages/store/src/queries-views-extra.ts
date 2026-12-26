@@ -14,11 +14,7 @@ import {
 } from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
-import {
-  buildBlindVisibilityContext,
-  checkArtifactBlindBlock,
-  type VisibilityViewer,
-} from './visibility.ts';
+import { type VisibilityViewer } from './visibility.ts';
 
 export const ARTIFACT_DEFAULT_LIMIT = 4096 as const;
 export const ARTIFACT_MIN_LIMIT = QUERY_VIEW_LIMIT_BOUNDS.artifact!.min;
@@ -150,25 +146,6 @@ export function queryArtifactView(
     }
   }
 
-  // 磁盘读取前强制盲审拦截！
-  const vis = buildBlindVisibilityContext(db, caseId);
-  const blocked = checkArtifactBlindBlock(vis, { runId: resolvedRunId, postId: resolvedPostId }, viewer);
-  if (blocked) {
-    return {
-      runId: resolvedRunId,
-      postId: resolvedPostId,
-      kind,
-      content: null,
-      offset: null,
-      nextOffset: null,
-      totalBytes: null,
-      hasMore: false,
-      hidden: true,
-      blindPending: true,
-      reason: blocked.reason,
-    };
-  }
-
   if (!filePath) {
     throw new ContractError(ERROR_CODES.NOT_FOUND, `未找到 ${kind} 产物路径。`, {
       reason: 'artifact_not_found',
@@ -271,11 +248,11 @@ export function queryArtifactView(
   }
 }
 
-/** view='reconcile' 读侧目标核验：仅持久化且已有线程绑定的 codex-gpt 允许对账；未公开盲审隐藏 Run 严禁对外泄漏 threadId/turnId。 */
+/** view='reconcile' 读侧目标核验：仅持久化且已有线程绑定的 codex-gpt 允许对账（保留临时轮拒收）。 */
 export function queryReconcileTargetRead(
   db: SqliteDatabaseLike,
   runId: string,
-  viewer: VisibilityViewer = 'external',
+  _viewer: VisibilityViewer = 'external',
 ): {
   readonly runId: string;
   readonly caseId: string;
@@ -305,15 +282,6 @@ export function queryReconcileTargetRead(
     | undefined;
   if (!row) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行：${runId}`);
 
-  const vis = buildBlindVisibilityContext(db, row.case_id);
-  const hiddenByBlind = vis.hiddenRunIds.has(row.id);
-  if (hiddenByBlind && viewer !== 'internal_gather') {
-    throw new ContractError(
-      ERROR_CODES.STALE_CONTROL,
-      `运行 ${runId} 处于未公开盲审屏蔽状态，禁止对外读取线程关联进行 reconcile。`,
-      { reason: 'blind_review_pending' },
-    );
-  }
   if (row.adapter !== 'codex-gpt') {
     throw new ContractError(ERROR_CODES.UNSUPPORTED, 'reconcile 仅支持持久化 codex-gpt 运行。', {
       reason: 'reconcile_unsupported_adapter',
@@ -348,7 +316,7 @@ export function queryReconcileTargetRead(
     threadId,
     turnId: bindingTurnId ?? row.turn_id,
     status: row.status,
-    hiddenByBlind,
+    hiddenByBlind: false,
     cwd,
     binding,
     input: inp,

@@ -90,15 +90,14 @@ test('回归 #4：盲审全出口封堵——source-context 来源绕读、list(
       assert.equal(resolved.reason, 'source_blind_hidden');
     }
 
-    // 2. list(threadId=...) 不得命中或泄露未公开盲审隐藏 Run
+    // 2. 外部去硬锁后 list(threadId) 与 reconcile 均不再因盲审阻断（但 Worker source-context 仍严格拦截未广播盲审）
     const byThread = store.queryListRunsView({ threadId: 'thr-blind-secret' });
-    assert.equal(byThread.runs.length, 0, '盲审未公开 Run 绝不能被 list(threadId) 侧信道探测命中');
+    assert.equal(byThread.runs.length, 1);
 
-    // 3. reconcile 外部视角拦截未公开盲审 Run，绝不返回明文 threadId / turnId
-    assert.throws(
-      () => store.queryReconcileTarget(run1),
-      (err: unknown) => err instanceof ContractError && err.reason === 'blind_review_pending',
-    );
+    // 3. reconcile 外部视角不再因盲审报 blind_review_pending
+    const recTarget = store.queryReconcileTarget(run1);
+    assert.equal(recTarget.threadId, 'thr-blind-secret');
+    assert.equal(recTarget.hiddenByBlind, false);
 
     // 4. case_detail.members 外部视角剥离 sessionKey / memoryKey / threadId
     const detail = store.queryCaseDetail(started.caseId)!;
@@ -568,17 +567,17 @@ test('Wave 3.3 边界加固（C8-1/C8-2/C8-3）：盲审 stopEvidence:null 与�
       },
     });
 
-    // 外部视图严格输出 stopEvidence: null
+    // 外部去敌手硬锁后真实 stopEvidence 对外可见
     const extStatus = store.queryRunStatus(blindRunId)!;
     const extStatusView = store.queryRunStatusView(blindRunId)!;
     const extDetail = store.queryRunDetail(blindRunId)!;
     const extDetailView = store.queryRunDetailView(blindRunId)!;
-    assert.equal(extStatus.hidden, true);
-    assert.equal(extStatus.stopEvidence, null);
-    assert.equal(extStatusView.stopEvidence, null);
-    assert.equal(extDetail.hidden, true);
-    assert.equal(extDetail.stopEvidence, null);
-    assert.equal(extDetailView.stopEvidence, null);
+    assert.equal(extStatus.hidden, undefined);
+    assert.equal(extStatus.stopEvidence?.protocolStop, true);
+    assert.equal(extStatusView.stopEvidence?.protocolStop, true);
+    assert.equal(extDetail.hidden, undefined);
+    assert.equal(extDetail.stopEvidence?.protocolStop, true);
+    assert.equal(extDetailView.stopEvidence?.protocolStop, true);
 
     // 内部视角保留真实 stopEvidence
     const intStatus = store.queryRunStatus(blindRunId, 'internal_gather')!;

@@ -11,7 +11,12 @@ import {
   type TurnStage,
   type TurnVia,
 } from '@ovsr/protocol';
-import type { AdvancePlanOutcome, PostView } from '@ovsr/store';
+import {
+  buildGatherBroadcastPayload,
+  selectLatestRepliesForSolicit,
+  type AdvancePlanOutcome,
+  type ReplyCandidateLike,
+} from '@ovsr/store';
 import {
   buildAskPeerReservation,
   buildHandoverOutcome,
@@ -67,9 +72,16 @@ export function planGatherStageAdvance(
   if (!solicitPost) return null;
   const requiredMembers = solicitPost.toMembers ?? [];
 
-  const repliesForQ = fresh.posts.filter((p) => p.kind === 'reply' && p.refPostId === solicitPostId);
-  const repliedMembers = new Set(repliesForQ.map((r) => r.fromMember).filter((m): m is string => Boolean(m)));
-  const handoverReplies: PostView[] = [];
+  // B2 防提前齐卷竞态：在齐卷广播与仲裁之前，无条件核查同一 solicitPostId 是否仍存在直接在途尝试（不限 segment）
+  if (
+    ctx.store.hasActiveDirectRunForSolicit(txCtx.caseId, solicitPostId, ctx.runDetail.runId) ||
+    ctx.hasPendingHandover?.(txCtx.caseId, ctx.runDetail.runId)
+  ) {
+    return null;
+  }
+
+  const directReplyPosts = fresh.posts.filter((p) => p.kind === 'reply' && p.refPostId === solicitPostId);
+  const handoverReplyCandidates: ReplyCandidateLike[] = [];
   if (tc.stage === 'consult') {
     const handovers = fresh.posts.filter(
       (p) =>
@@ -77,24 +89,45 @@ export function planGatherStageAdvance(
         p.payload['kind'] === 'handover' &&
         p.payload['originSolicitPostId'] === solicitPostId,
     );
+    // 普通 consult 若交接子 Run 仍在途也需等待停稳后再结算
+    const handoverIds = new Set(handovers.map((h) => h.id));
+    if (handoverIds.size > 0) {
+      const hasActiveHandoverChild = fresh.runs.some((r) => {
+        if (r.runId === ctx.runDetail.runId || !isActiveRunStatus(r.status)) return false;
+        if (isInlinePeerChildRun(ctx.store, r.runId)) return false;
+        const rd = ctx.store.queryRunDetail(r.runId, 'internal_gather');
+        return rd?.triggerPostId !== null && rd?.triggerPostId !== undefined && handoverIds.has(rd.triggerPostId);
+      });
+      if (hasActiveHandoverChild) return null;
+    }
     for (const ho of handovers) {
-      const hReply = fresh.posts.find((p) => p.kind === 'reply' && p.refPostId === ho.id);
+      const hReply = [...fresh.posts]
+        .reverse()
+        .find((p) => p.kind === 'reply' && p.refPostId === ho.id);
       if (hReply && ho.fromMember) {
-        repliedMembers.add(ho.fromMember);
-        handoverReplies.push(hReply);
+        handoverReplyCandidates.push({
+          id: hReply.id,
+          memberId: ho.fromMember,
+          sourceRunId: hReply.sourceRunId,
+          payload: hReply.payload,
+        });
       }
     }
   }
 
-  const allReplied = requiredMembers.length > 0 && requiredMembers.every((m) => repliedMembers.has(m));
-  // 排除轮内 peer-ask 子 Run（子结算永不推进 Case，避免迟答导致整案永久滞留 running）
-  const activeSegRuns = fresh.runs.filter(
-    (r) =>
-      r.runId !== ctx.runDetail.runId &&
-      r.segment === txCtx.segment &&
-      isActiveRunStatus(r.status) &&
-      !isInlinePeerChildRun(ctx.store, r.runId),
-  );
+  const selection = selectLatestRepliesForSolicit({
+    requiredMembers,
+    directReplies: directReplyPosts
+      .filter((r) => typeof r.fromMember === 'string' && r.fromMember.length > 0)
+      .map((r) => ({
+        id: r.id,
+        memberId: r.fromMember!,
+        sourceRunId: r.sourceRunId,
+        payload: r.payload,
+      })),
+    handoverReplies: handoverReplyCandidates,
+  });
+  const allReplied = requiredMembers.length > 0 && !selection.incomplete;
 
   const scopedPeerFailures =
     tc.stage === 'consult'
@@ -102,8 +135,16 @@ export function planGatherStageAdvance(
       : undefined;
 
   if (!allReplied) {
-    if (activeSegRuns.length > 0 || ctx.hasPendingHandover?.(txCtx.caseId, ctx.runDetail.runId)) {
-      return null;
+    // 普通 consult 缺卷时仍需等待同段其他在途非轮内兄弟 Run（含 ask_reply），避免 A 发起 ask_peer、B 先答完时提前结算
+    if (tc.stage === 'consult') {
+      const hasActiveNonInlineSibling = fresh.runs.some(
+        (r) =>
+          r.runId !== ctx.runDetail.runId &&
+          r.segment === txCtx.segment &&
+          isActiveRunStatus(r.status) &&
+          !isInlinePeerChildRun(ctx.store, r.runId),
+      );
+      if (hasActiveNonInlineSibling) return null;
     }
     const firstPeerReason =
       scopedPeerFailures && scopedPeerFailures.length > 0
@@ -142,32 +183,29 @@ export function planGatherStageAdvance(
     };
   }
 
-  const allReplies = [...repliesForQ, ...handoverReplies];
+  const selectedPostById = new Map(fresh.posts.map((p) => [p.id, p]));
   const broadcastSpec = {
     kind: 'gather' as const,
     refPostId: solicitPostId,
-    toMembers: requiredMembers,
-    payload: {
-      kind: 'gather',
+    toMembers: selection.requiredMembers,
+    payload: buildGatherBroadcastPayload({
       solicitPostId,
-      ...(tc.deliveryPostId ? { deliveryPostId: tc.deliveryPostId } : {}),
+      deliveryPostId: tc.deliveryPostId,
       independentReview: solicitPost.payload['independentReview'] === true,
-      replyPostIds: allReplies.map((r) => r.id),
-      replies: allReplies.map((r) => ({
-        postId: r.id,
-        memberId: r.fromMember,
-        runId: r.sourceRunId,
-        payload: r.payload,
-      })),
-    },
+      selectedReplies: selection.selectedReplies,
+      missingMembers: selection.missingMembers,
+    }),
   };
 
-  const replySamples = allReplies.map((r) => ({
-    memberId: r.fromMember ?? '',
-    postId: r.id,
-    runId: r.sourceRunId ?? undefined,
-    parsedAction: parseReplyPostAction(r),
-  }));
+  const replySamples = selection.selectedReplies.map((r) => {
+    const post = selectedPostById.get(r.id);
+    return {
+      memberId: r.memberId,
+      postId: r.id,
+      runId: r.sourceRunId ?? undefined,
+      parsedAction: post ? parseReplyPostAction(post) : { ok: false as const, implicit: false, errorCode: 'invalid_action' as const, errorMessage: 'missing reply post' },
+    };
+  });
 
   if (tc.stage === 'consult') {
     const decision = decideConsultGather({
@@ -339,6 +377,11 @@ export function planGatherStageAdvance(
           workspaceId: ctx.runDetail.workspaceId,
           turnContext: { stage: 'salon_turn', round: salonDecision.nextRound },
           publishingSolicitPostId: solicitPostId,
+          publishingSelectedRunIds: new Set(
+            selection.selectedReplies
+              .map((r) => r.sourceRunId)
+              .filter((id): id is string => typeof id === 'string' && id.length > 0),
+          ),
         }),
       ],
     },

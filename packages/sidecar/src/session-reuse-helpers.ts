@@ -1,0 +1,253 @@
+// packages/sidecar/src/session-reuse-helpers.ts — 会话复用纯辅助函数与 salon_blind 广播选中 seed 校验（B6）
+
+import {
+  isEphemeralRun,
+  type CaseTemplate,
+} from '@ovsr/protocol';
+import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import type { CaseDetailView, PostView, RunDetailView } from '@ovsr/store';
+import type { SessionFingerprint } from './session-reuse.ts';
+
+export function nonEmpty(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function extractPriorRunFingerprint(
+  prior: RunDetailView,
+  caseDetail: CaseDetailView,
+): SessionFingerprint | null {
+  const rawFp = prior.binding['fingerprint'];
+  if (rawFp && typeof rawFp === 'object' && !Array.isArray(rawFp)) {
+    const fp = rawFp as Record<string, unknown>;
+    if (
+      typeof fp['adapter'] === 'string' &&
+      typeof fp['cwdFolded'] === 'string' &&
+      fp['cwdFolded'].length > 0 &&
+      (fp['access'] === 'read' || fp['access'] === 'write')
+    ) {
+      return {
+        adapter: fp['adapter'],
+        model: nonEmpty(fp['model']),
+        thoughtLevel: nonEmpty(fp['thoughtLevel']),
+        mode: nonEmpty(fp['mode']) ?? 'auto',
+        access: fp['access'],
+        cwdFolded: fp['cwdFolded'],
+      };
+    }
+  }
+
+  const reqObj =
+    prior.binding['requested'] && typeof prior.binding['requested'] === 'object'
+      ? (prior.binding['requested'] as Record<string, unknown>)
+      : {};
+  const model =
+    nonEmpty(prior.execution['model']) ??
+    nonEmpty(reqObj['model']) ??
+    nonEmpty(prior.input['model']);
+  const thoughtLevel =
+    nonEmpty(prior.execution['thoughtLevel']) ??
+    nonEmpty(reqObj['effort']) ??
+    nonEmpty(prior.input['thoughtLevel']);
+  const mode =
+    nonEmpty(prior.execution['mode']) ??
+    nonEmpty(prior.input['mode']) ??
+    'auto';
+
+  const wsLc = prior.workspace?.lifecycle ?? {};
+  const priorCwd =
+    nonEmpty(prior.input['cwd']) ??
+    (prior.workspace?.kind === 'worktree' ? nonEmpty(wsLc['worktreeCwd']) : null) ??
+    nonEmpty(caseDetail.config['caseCwd']) ??
+    nonEmpty(prior.workspace?.checkoutRoot) ??
+    nonEmpty(caseDetail.projectRoot);
+  if (!priorCwd) return null;
+
+  return {
+    adapter: prior.adapter,
+    model,
+    thoughtLevel,
+    mode,
+    access: prior.access,
+    cwdFolded: foldPathKey(realpathSafe(priorCwd)),
+  };
+}
+
+export function resolveNormalizedStageAndVia(params: {
+  readonly runInput: Readonly<Record<string, unknown>>;
+  readonly triggerPost?: PostView;
+  readonly template: CaseTemplate;
+  readonly purpose: string;
+}): { readonly stage: string; readonly via: string | null } {
+  const tc =
+    params.runInput['turnContext'] && typeof params.runInput['turnContext'] === 'object'
+      ? (params.runInput['turnContext'] as Record<string, unknown>)
+      : undefined;
+  const triggerTc =
+    params.triggerPost?.payload['turnContext'] &&
+    typeof params.triggerPost.payload['turnContext'] === 'object'
+      ? (params.triggerPost.payload['turnContext'] as Record<string, unknown>)
+      : undefined;
+
+  const phase = nonEmpty(params.runInput['phase']) ?? nonEmpty(params.triggerPost?.payload['phase']);
+  let stage =
+    nonEmpty(tc?.['stage']) ??
+    nonEmpty(triggerTc?.['stage']) ??
+    nonEmpty(params.triggerPost?.payload['stage']) ??
+    phase ??
+    (params.template === 'consult'
+      ? 'consult'
+      : params.template === 'review_loop'
+        ? params.purpose === 'review'
+          ? 'review'
+          : params.purpose === 'rework'
+            ? 'rework'
+            : 'implement'
+        : params.template === 'salon'
+          ? 'salon_turn'
+          : 'single');
+
+  // 已公开 phase:'salon_turn' 纠正残留 stage:'salon_blind'
+  if (phase === 'salon_turn' && stage === 'salon_blind') {
+    stage = 'salon_turn';
+  }
+
+  const via =
+    nonEmpty(tc?.['via']) ??
+    nonEmpty(triggerTc?.['via']) ??
+    nonEmpty(params.runInput['via']) ??
+    nonEmpty(params.triggerPost?.payload['via']);
+
+  return { stage, via };
+}
+
+export function isRunExcludedFromPersistentHistory(
+  run: RunDetailView,
+  currentRunId: string,
+): boolean {
+  if (run.runId === currentRunId) return true;
+  if (run.input['inlinePeerAsk'] === true) return true;
+  const tc = run.input['turnContext'] as Record<string, unknown> | undefined;
+  if (tc?.['via'] === 'ask_reply' || tc?.['stage'] === 'ask_reply') return true;
+  if (isEphemeralRun({ input: run.input, binding: run.binding })) return true;
+  return false;
+}
+
+/** 从已落盘的 gather 广播中精确提取选中答卷的来源 Run ID 集合（优先对齐 replyPostIds）。 */
+export function extractGatherSelectedRunIds(
+  gatherPost: PostView,
+  posts: readonly PostView[],
+): ReadonlySet<string> {
+  const runIds = new Set<string>();
+  const rawReplyIds = gatherPost.payload['replyPostIds'];
+  const allowedPostIds = Array.isArray(rawReplyIds)
+    ? new Set(rawReplyIds.filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0))
+    : null;
+
+  const rawReplies = gatherPost.payload['replies'];
+  if (Array.isArray(rawReplies)) {
+    for (const entry of rawReplies) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      const rawPid = obj['postId'] ?? obj['id'];
+      const pid = typeof rawPid === 'number' && Number.isSafeInteger(rawPid) && rawPid > 0 ? rawPid : null;
+      if (allowedPostIds !== null && pid !== null && !allowedPostIds.has(pid)) continue;
+      const rid = nonEmpty(obj['runId']);
+      if (rid) runIds.add(rid);
+    }
+  }
+
+  // 若 replyPostIds 中存在未在 embedded replies 带 runId 的答卷，回查 posts.sourceRunId
+  if (allowedPostIds !== null && allowedPostIds.size > 0) {
+    for (const p of posts) {
+      if (allowedPostIds.has(p.id) && p.sourceRunId) {
+        runIds.add(p.sourceRunId);
+      }
+    }
+  }
+
+  return runIds;
+}
+
+/**
+ * 判定 salon_blind 持久 seed 是否解锁复用（B6）：
+ * - 非 salon_blind 阶段直接放行；
+ * - 正常首轮持久 seed 仅当其 runId 确在对应 gather 广播实际选中的来源 Run 集合中才解锁；
+ * - 被后续临时重跑替代的旧 seed 不解锁，确保自动预留与实际启动采用同一判定！
+ */
+export function checkSalonBlindRunUnlock(
+  prior: RunDetailView,
+  posts: readonly PostView[],
+  publishingSolicitPostId?: number,
+  publishingSelectedRunIds?: ReadonlySet<string>,
+): { readonly unlocked: boolean; readonly reason?: 'prior_blind_unpublished' | 'prior_blind_superseded' } {
+  const tc = prior.input['turnContext'] as Record<string, unknown> | undefined;
+  const priorStage = nonEmpty(tc?.['stage']);
+  if (priorStage !== 'salon_blind') return { unlocked: true };
+  const effectiveSolicitId =
+    prior.triggerPostId ??
+    (typeof tc?.['solicitPostId'] === 'number' && Number.isSafeInteger(tc['solicitPostId'])
+      ? (tc['solicitPostId'] as number)
+      : null);
+  if (effectiveSolicitId === null) {
+    return { unlocked: false, reason: 'prior_blind_unpublished' };
+  }
+
+  // 同事务正在发布的广播尚未落盘：精确核对本次选中的来源 Run ID 集合
+  if (publishingSolicitPostId !== undefined && effectiveSolicitId === publishingSolicitPostId) {
+    if (publishingSelectedRunIds !== undefined) {
+      return publishingSelectedRunIds.has(prior.runId)
+        ? { unlocked: true }
+        : { unlocked: false, reason: 'prior_blind_superseded' };
+    }
+    return { unlocked: true };
+  }
+
+  const gatherPosts = posts.filter(
+    (p) =>
+      p.kind === 'gather' &&
+      p.refPostId === effectiveSolicitId &&
+      p.payload['kind'] !== 'ask_gather',
+  );
+  if (gatherPosts.length === 0) {
+    return { unlocked: false, reason: 'prior_blind_unpublished' };
+  }
+  const latestGather = gatherPosts[gatherPosts.length - 1]!;
+  const selectedRunIds = extractGatherSelectedRunIds(latestGather, posts);
+  if (selectedRunIds.has(prior.runId)) {
+    return { unlocked: true };
+  }
+  return { unlocked: false, reason: 'prior_blind_superseded' };
+}
+
+export function isMemberEligibleForCaseThread(params: {
+  readonly template: CaseTemplate;
+  readonly caseConfig: Readonly<Record<string, unknown>>;
+  readonly rosterMembers: readonly Readonly<Record<string, unknown>>[];
+  readonly memberId: string;
+}): boolean {
+  const { template, caseConfig, rosterMembers, memberId } = params;
+  if (template === 'single') return true;
+  if (template === 'consult') return caseConfig['independentReview'] !== true;
+  if (template === 'review_loop') {
+    const lead =
+      rosterMembers.find((m) => m['role'] === 'author' && m['access'] === 'write') ??
+      rosterMembers.find((m) => m['access'] === 'write') ??
+      rosterMembers[0];
+    return lead?.['id'] === memberId;
+  }
+  if (template === 'salon') {
+    if (caseConfig['startMode'] !== 'sequential') return false;
+    const firstParticipant = rosterMembers.find((m) => m['role'] !== 'advisor');
+    return firstParticipant?.['id'] === memberId;
+  }
+  return false;
+}
+
+export function isStageEligibleForResume(stage: string, via: string | null): boolean {
+  if (stage === 'salon_blind' || stage === 'review') return false;
+  if (via === 'ask_return' || via === 'handover') return true;
+  if (stage === 'implement') return false;
+  return stage === 'rework' || stage === 'salon_turn' || stage === 'consult';
+}

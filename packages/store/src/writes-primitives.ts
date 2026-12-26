@@ -17,7 +17,7 @@ import {
   parseJsonObject,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { buildBlindVisibilityContext, type BlindVisibilityContext } from './visibility.ts';
+import type { BlindVisibilityContext } from './visibility.ts';
 import { findExistingWorkspaceRow } from './workspace-lookup.ts';
 import { cleanPendingThreadOnRealBind, syncRunBindingColumns } from './binding-sync.ts';
 
@@ -472,7 +472,7 @@ export function assertTargetMembersNotBusy(
   db: SqliteDatabaseLike,
   caseId: string,
   memberIds: readonly string[],
-  vis: BlindVisibilityContext,
+  _vis: BlindVisibilityContext,
   options: { readonly excludeRunId?: string; readonly onlyInlineChildren?: boolean } = {},
 ): void {
   const uniqueMembers = [...new Set(memberIds.filter((m) => m.length > 0))];
@@ -495,20 +495,17 @@ export function assertTargetMembersNotBusy(
     ? rows.filter((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] === true)
     : rows;
   if (conflicts.length === 0) return;
-  const hasHidden = conflicts.some((r) => vis.hiddenRunIds.has(r.id));
   const conflictingRunIds = conflicts.map((r) => r.id);
   const busyMembers = [...new Set(conflicts.map((r) => r.member_id))];
   throw new ContractError(
     ERROR_CODES.BUSY,
-    hasHidden
-      ? '目标成员当前已有进行中的同案运行，请等待其结束后再试。'
-      : `目标成员 [${busyMembers.join(', ')}] 当前已有进行中的同案运行，拒绝并发重入。`,
+    `目标成员 [${busyMembers.join(', ')}] 当前已有进行中的同案运行，拒绝并发重入。`,
     {
       reason: 'target_busy',
       details: {
         reason: 'target_busy',
         next: 'wait',
-        ...(!hasHidden ? { conflictingRunIds } : {}),
+        conflictingRunIds,
       },
     },
   );

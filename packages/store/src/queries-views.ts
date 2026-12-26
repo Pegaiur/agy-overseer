@@ -27,12 +27,7 @@ import {
   type QueryArtifactInput,
   type QueryArtifactViewResult,
 } from './queries-views-extra.ts';
-import {
-  buildBlindVisibilityContext,
-  filterRunStatusForViewer,
-  type BlindVisibilityContext,
-  type VisibilityViewer,
-} from './visibility.ts';
+import { type VisibilityViewer } from './visibility.ts';
 import { mergeProjectGroupsByRoot } from './workspace-lookup.ts';
 import {
   getActivityCountsRead,
@@ -249,7 +244,6 @@ export function queryListRunsView(
 
   const needsPostFilter = hasPathFilter || Boolean(options.threadId && viewer !== 'internal_gather');
   const batchSize = needsPostFilter ? Math.max(PATH_FILTER_BATCH_MIN, limit + 1) : limit + 1;
-  const visCache = new Map<string, BlindVisibilityContext>();
   const visibleRows: Array<Record<string, unknown>> = [];
   let scanCursor: ViewCursor | null = cursor;
 
@@ -292,13 +286,7 @@ export function queryListRunsView(
         if (!okPath) continue;
       }
       const caseId = String(r['case_id']);
-      let ctx = visCache.get(caseId);
-      if (!ctx) {
-        ctx = buildBlindVisibilityContext(db, caseId);
-        visCache.set(caseId, ctx);
-      }
       if (options.threadId && viewer !== 'internal_gather') {
-        if (ctx.hiddenRunIds.has(String(r['id']))) continue;
         const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
           case_id: caseId,
           adapter: String(r['adapter']),
@@ -323,20 +311,13 @@ export function queryListRunsView(
   const sliced = hadMoreFromDb ? visibleRows.slice(0, limit) : visibleRows;
 
   const mapped = sliced.map((r) => {
-    const caseId = String(r['case_id']);
-    let ctx = visCache.get(caseId);
-    if (!ctx) {
-      ctx = buildBlindVisibilityContext(db, caseId);
-      visCache.set(caseId, ctx);
-    }
     const base =
       detail === 'full'
         ? queryRunStatusView(db, String(r['id']), viewer)!
         : queryRunStatusRead(db, String(r['id']), viewer)!;
-    const filtered = filterRunStatusForViewer(base, ctx, viewer);
     const conversationId = (r['_case_conversation_id'] as string | null) ?? null;
     if (detail === 'full') {
-      const fullItem: FullRunListItem = { ...filtered, conversationId };
+      const fullItem: FullRunListItem = { ...base, conversationId };
       return fullItem;
     }
 
@@ -347,24 +328,23 @@ export function queryListRunsView(
         : typeof resultObj?.['preview'] === 'string'
           ? resultObj['preview']
           : null;
-    const isHidden = filtered.hidden === true;
     const compactItem: CompactRunListItem = {
-      runId: filtered.runId,
-      caseId: filtered.caseId,
+      runId: base.runId,
+      caseId: base.caseId,
       conversationId,
-      segment: filtered.segment,
-      memberId: filtered.memberId,
-      adapter: filtered.adapter,
-      purpose: filtered.purpose,
-      access: filtered.access,
-      status: filtered.status,
-      reason: filtered.reason,
-      activityText: filtered.activityText,
-      preview: isHidden ? null : rawPreview,
-      hidden: isHidden,
-      blindPending: filtered.blindPending === true,
-      updatedAt: filtered.updatedAt,
-      endedAt: filtered.endedAt,
+      segment: base.segment,
+      memberId: base.memberId,
+      adapter: base.adapter,
+      purpose: base.purpose,
+      access: base.access,
+      status: base.status,
+      reason: base.reason,
+      activityText: base.activityText,
+      preview: rawPreview,
+      hidden: false,
+      blindPending: false,
+      updatedAt: base.updatedAt,
+      endedAt: base.endedAt,
     };
     return compactItem;
   });
@@ -545,7 +525,7 @@ export function queryCaseListView(
   };
 }
 
-/** view='status'：仅可见、非盲审、非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（旧持久 single 剥离历史误标）。 */
+/** view='status'：仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（旧持久 single 剥离历史误标）。 */
 export function queryRunStatusView(
   db: SqliteDatabaseLike,
   runId: string,
@@ -553,7 +533,7 @@ export function queryRunStatusView(
 ): (RunStatusView & { readonly threadId?: string }) | null {
   const status = queryRunStatusRead(db, runId, viewer);
   if (!status) return null;
-  if (status.hidden || status.blindPending || status.adapter !== 'codex-gpt') return status;
+  if (status.adapter !== 'codex-gpt') return status;
   const row = db
     .prepare(`SELECT case_id, adapter, input_json, binding_json FROM runs WHERE id = ?`)
     .get(runId) as { case_id: string; adapter: string; input_json: string; binding_json: string } | undefined;

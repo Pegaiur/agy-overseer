@@ -407,8 +407,8 @@ test('Run 终态落库统一收口 activityText（single / multi / recover），
       status: 'completed',
       reply: { refPostId: multiStarted.solicitPostId!, payload: { summary: 'codex done' } },
     });
-    // 齐卷前外部视图仍被盲审屏蔽；内部视图已是终态可读文案
-    assert.equal(store.queryRunStatus(rCodex!, 'external')!.activityText, BLIND_HIDDEN_ACTIVITY_TEXT);
+    // Wave 2 去敌手硬锁：外部与内部视图均直出终态可读文案
+    assert.equal(store.queryRunStatus(rCodex!, 'external')!.activityText, 'GPT 回复已完成');
     assert.equal(store.queryRunStatus(rCodex!, 'internal_gather')!.activityText, 'GPT 回复已完成');
 
     store.settleRunAndAdvanceWithSavepoint({

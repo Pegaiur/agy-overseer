@@ -293,7 +293,10 @@ test('Store 回归：UTF-8 起点+终点码点对齐、旧 review_completed 严�
     rawDb.prepare(`UPDATE cases SET current_q = ? WHERE id = 'case-q-pin'`).run(q3Id);
 
     const qPinStatus = handle.queryCaseStatus('case-q-pin')!;
-    assert.equal(qPinStatus.blindReviewPending, true);
+    // q3Id 尚无活跃 Run 且无回复 -> failed_incomplete（外部 blindReviewPending=false，Worker 仍独立隔离）
+    assert.equal(qPinStatus.blindReviewPending, false);
+    assert.equal(qPinStatus.blockingBlind.state, 'failed_incomplete');
+    assert.equal(qPinStatus.blockingBlind.solicitPostId, q3Id);
     assert.equal(qPinStatus.exit?.class ?? qPinStatus.exit?.exitClass, 'needs_ruling', '当前 Q3 无广播时绝不可借用旧 Q1 批准投影 converged');
     assert.equal(qPinStatus.exit?.reason, 'review_unverified');
 

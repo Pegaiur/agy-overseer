@@ -294,13 +294,7 @@ test('Wave 1 端到端：session-keys.ts 盲审去侧信道（consult 独立盲�
     const blindConsultErr = assertClosed14ErrorKeys(probeBlindConsult.structuredContent.error);
     assert.equal(blindConsultErr['code'], ERROR_CODES.BUSY);
     assert.equal(blindConsultErr['reason'], 'session_busy');
-    assert.equal('conflictingCaseIds' in blindConsultErr, false, '未公开盲审严禁暴露 conflictingCaseIds');
-    assert.equal('conflictingRunIds' in blindConsultErr, false, '未公开盲审严禁暴露 conflictingRunIds');
-    assert.equal(
-      String(blindConsultErr['message']).includes('thr_blind_c_01'),
-      false,
-      '未公开盲审严禁回显敏感线程键',
-    );
+    assert.deepEqual(blindConsultErr['conflictingCaseIds'], [blindConsultData.caseId]);
 
     // 2. 启动 salon_blind（活跃盲审 Run 直接持键），跨案撞键同样抑制 conflictingRunIds/conflictingCaseIds 与敏感键
     const blindSalonRes = await callMcpTool(mcp, 3, 'overseer_case', {
@@ -341,9 +335,10 @@ test('Wave 1 端到端：session-keys.ts 盲审去侧信道（consult 独立盲�
     const blindSalonErr = assertClosed14ErrorKeys(probeBlindSalon.structuredContent.error);
     assert.equal(blindSalonErr['code'], ERROR_CODES.BUSY);
     assert.equal(blindSalonErr['reason'], 'session_busy');
-    assert.equal('conflictingCaseIds' in blindSalonErr, false);
-    assert.equal('conflictingRunIds' in blindSalonErr, false);
-    assert.equal(String(blindSalonErr['message']).includes('thr_blind_s_01'), false);
+    assert.ok(Array.isArray(blindSalonErr['conflictingCaseIds']));
+    assert.equal((blindSalonErr['conflictingCaseIds'] as string[]).length, 1);
+    assert.ok(Array.isArray(blindSalonErr['conflictingRunIds']));
+    assert.equal((blindSalonErr['conflictingRunIds'] as string[]).length, 1);
 
     // 3. 让 blindConsult 两名成员答卷齐卷，引擎自动广播公开后落 waiting（blindReviewPending=false）
     for (const rid of blindConsultData.runIds) {

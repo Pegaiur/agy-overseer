@@ -5,6 +5,7 @@ import {
   parseProtocolExitFact,
   type CaseTemplate,
   type CompiledCasePlan,
+  type IncompleteBlindSolicitHint,
   type LastRunResumeHint,
   type PendingReturnHoldHint,
   type ProtocolExitFact,
@@ -23,6 +24,7 @@ import {
   normalizeLegacyProtocolExitFactRead,
 } from './exit-control-read.ts';
 import { parseReturnHolds } from './return-holds.ts';
+import { loadAndBuildGatherBroadcastForSolicit } from './gather-broadcast.ts';
 import type { BlindVisibilityContext } from './visibility.ts';
 
 export interface ResumeRunRow {
@@ -305,6 +307,77 @@ export function loadLastFailedReviewMembers(
   }
   const list = parseJsonArray<string>(sol.to_members_json).filter((m) => typeof m === 'string' && m.length > 0);
   return list.length > 0 ? list : undefined;
+}
+
+/**
+ * 严格绑定当前实际 Q、当前退出阶段/锚点与有效交付 V 装配原 Q 补缺卷上下文（B3/B4/P1-2）：
+ * 仅当 vis.blockingBlind 处于未 superseded 的 failed_incomplete、绑定 current_q、
+ * 退出锚点未离开盲审阶段且未指向其他已广播锚点，且 deliveryPostId 与当前 V 兼容时返回。
+ */
+export function loadIncompleteBlindSolicit(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  vis: BlindVisibilityContext,
+  exitFact: ProtocolExitFact | null,
+  lastDelivery: { readonly postId: number; readonly producerId?: string } | null,
+  currentQ: number,
+  solicitFlags?: {
+    readonly solicitPostId?: number;
+    readonly currentSolicitBlind?: boolean;
+    readonly currentSolicitPublished?: boolean;
+  },
+): IncompleteBlindSolicitHint | null {
+  const bb = vis.blockingBlind;
+  if (bb.state !== 'failed_incomplete' || bb.solicitPostId === null) return null;
+  const targetQ = bb.solicitPostId;
+
+  // 若 current_q 已前进或指向其他征询，绝不回潮旧卷
+  if (currentQ > 0 && currentQ !== targetQ) {
+    return null;
+  }
+  // 若退出锚点已进入非盲审阶段（如 rework / implement / salon_turn）或指向已广播锚点/其他 Q，严禁误用旧 Q
+  if (exitFact) {
+    const anchorStage = exitFact.anchor.stage;
+    if (
+      anchorStage !== undefined &&
+      anchorStage !== 'consult' &&
+      anchorStage !== 'review' &&
+      anchorStage !== 'salon_blind'
+    ) {
+      return null;
+    }
+    if (exitFact.anchor.broadcastPostId !== undefined) {
+      return null;
+    }
+    if (exitFact.anchor.solicitPostId !== undefined && exitFact.anchor.solicitPostId !== targetQ) {
+      return null;
+    }
+  }
+  if (solicitFlags?.currentSolicitPublished === true || solicitFlags?.currentSolicitBlind === false) {
+    return null;
+  }
+
+  const broadcast = loadAndBuildGatherBroadcastForSolicit(db, caseId, targetQ);
+  if (!broadcast || !broadcast.independentReview) return null;
+  if (
+    broadcast.deliveryPostId !== undefined &&
+    lastDelivery !== null &&
+    broadcast.deliveryPostId !== lastDelivery.postId
+  ) {
+    return null;
+  }
+
+  return {
+    solicitPostId: targetQ,
+    stage: broadcast.stage,
+    requiredMembers: broadcast.requiredMembers,
+    repliedMembers: broadcast.repliedMembers,
+    missingMembers: broadcast.missingMembers,
+    ...(broadcast.deliveryPostId !== undefined ? { deliveryPostId: broadcast.deliveryPostId } : {}),
+    ...(broadcast.cycle !== undefined ? { cycle: broadcast.cycle } : {}),
+    ...(broadcast.round !== undefined ? { round: broadcast.round } : {}),
+    hasValidReply: broadcast.replyPostIds.length > 0,
+  };
 }
 
 /**

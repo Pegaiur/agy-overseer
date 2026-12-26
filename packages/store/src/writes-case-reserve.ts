@@ -216,7 +216,7 @@ export function reserveCaseRunsInCurrentTx(
   readonly nextRemaining: number;
   readonly nextQ: number;
 } {
-  const visBefore = buildBlindVisibilityContext(db, caseRow.id);
+  const visBefore = buildBlindVisibilityContext(db, caseRow.id, caseRow.state);
   const bbBefore = visBefore.blockingBlind;
   if (input.kind === 'handover' && bbBefore.blocked) {
     throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在阻断盲审，禁止执行 handover。', {
@@ -324,13 +324,25 @@ export function reserveCaseRunsInCurrentTx(
         now,
       });
     }
+    // 复用既有 solicitPostId 重跑同席时，受零 DDL 约束 UNIQUE(trigger_post_id, member_id) 限制：
+    // 若 (triggerPostId, memberId) 已存在历史 Run，则本重试 Run 行 trigger_post_id 置 NULL，原 Q 锚点由 turnContext.solicitPostId 严格承载
+    const runTriggerPostId =
+      triggerPostId !== null && input.existingTriggerPostId !== undefined && !input.triggerPost
+        ? (db
+            .prepare(`SELECT 1 FROM runs WHERE trigger_post_id = ? AND member_id = ? LIMIT 1`)
+            .get(triggerPostId, spec.memberId)
+            ? null
+            : triggerPostId)
+        : triggerPostId;
     const runInput = {
       ...(spec.inputPayload ?? {}),
       ...(spec.turnContext
         ? {
             turnContext: {
               ...spec.turnContext,
-              ...(input.setCurrentQ && triggerPostId && !spec.turnContext.solicitPostId
+              ...((input.setCurrentQ || input.existingTriggerPostId !== undefined) &&
+              triggerPostId &&
+              !spec.turnContext.solicitPostId
                 ? { solicitPostId: triggerPostId }
                 : {}),
             },
@@ -346,7 +358,7 @@ export function reserveCaseRunsInCurrentTx(
       id: newRunId,
       caseId: caseRow.id,
       segment: caseRow.segment,
-      triggerPostId,
+      triggerPostId: runTriggerPostId,
       memberId: spec.memberId,
       workspaceId: wsId,
       adapter: spec.adapter,
@@ -621,7 +633,7 @@ export function reserveInlinePeerAskTx(
       });
     }
 
-    const vis = buildBlindVisibilityContext(db, caseRow.id);
+    const vis = buildBlindVisibilityContext(db, caseRow.id, caseRow.state);
     if (vis.blockingBlind.blocked) {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, '阻断盲审期间禁止轮内问询。', {
         reason: 'blind_review_pending',

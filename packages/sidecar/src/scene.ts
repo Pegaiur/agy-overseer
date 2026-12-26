@@ -243,13 +243,6 @@ export async function handleOpenScene(params: {
         reason: 'run_not_found',
       });
     }
-    if (run.hidden || run.blindPending) {
-      throw new ContractError(
-        ERROR_CODES.STALE_CONTROL,
-        `运行 ${runId} 处于未公开盲审保护期，禁止唤起现场。`,
-        { reason: 'blind_review_pending' },
-      );
-    }
     if (run.ephemeral === true) {
       throw new ContractError(
         ERROR_CODES.UNSUPPORTED,

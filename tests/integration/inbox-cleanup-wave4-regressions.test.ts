@@ -215,9 +215,10 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
     });
 
     assert.notEqual(store.queryRunDetailView(publicRunId, 'external')?.hidden, true);
-    assert.equal(store.queryRunDetailView(failedBlindRunId, 'external')?.hidden, true);
+    assert.notEqual(store.queryRunDetailView(failedBlindRunId, 'external')?.hidden, true);
+    assert.equal(store.checkRunEligibleForWorkerSource(failedBlindRunId).eligible, false);
 
-    // 3a. 其他 Case 尝试复用旧失败盲审线程：必须保持阻断且彻底抑制冲突案号/RunId
+    // 3a. 其他 Case 尝试复用旧失败盲审线程：保持 BUSY 阻断并如实披露冲突案号/RunId（去敌手硬锁）
     let blindErr: unknown = null;
     try {
       store.startCase({
@@ -240,9 +241,8 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
     }
     assert.ok(blindErr instanceof ContractError);
     assert.equal(blindErr.code, ERROR_CODES.BUSY);
-    assert.equal(blindErr.details?.['conflictingCaseIds'], undefined);
-    assert.equal(blindErr.details?.['conflictingRunIds'], undefined);
-    assert.ok(!blindErr.message.includes('thr-blind-failed'));
+    assert.deepEqual(blindErr.details?.['conflictingCaseIds'], [started.caseId]);
+    assert.deepEqual(blindErr.details?.['conflictingRunIds'], [failedBlindRunId]);
 
     // 3b. 其他 Case 尝试复用后续公开线程：必须正常披露 conflictingCaseIds 与 conflictingRunIds
     let publicErr: unknown = null;

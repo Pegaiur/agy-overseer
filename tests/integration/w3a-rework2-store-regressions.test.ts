@@ -87,7 +87,10 @@ test('回归 #8：控制帖/request/members 盲审脱敏、turnContext 传递隐
       }),
     });
     const derivedRun = adv.reservedRunIds[0]!;
-    assert.equal(store.queryRunDetail(derivedRun)?.hidden, true, '经 turnContext.originRunId/solicitPostId 关联的 Run 必须被传递隐藏');
+    // Worker 隔离仍通过 hiddenRunIds / checkRunEligibleForWorkerSource 传递封存派生 Run，外部视图则直接可见
+    assert.equal(store.getBlindVisibilityContext(started.caseId).hiddenRunIds.has(derivedRun), true);
+    assert.equal(store.checkRunEligibleForWorkerSource(derivedRun).eligible, false);
+    assert.equal(store.queryRunDetail(derivedRun)?.hidden, undefined);
 
     // 3. 盲审 consult 单席 ask_human -> case_status.exit.suggestedActions 与 resolveResumePlan 保持一致
     store.settleRunAndAdvanceWithSavepoint({
@@ -104,7 +107,8 @@ test('回归 #8：控制帖/request/members 盲审脱敏、turnContext 传递隐
     const stBlindAsk = store.queryCaseStatus(started.caseId)!;
     assert.deepEqual(stBlindAsk.exit?.suggestedActions, ['resume:rework', 'resume:review', 'close']);
 
-    // 4. 公开后，临时 ephemeral=true 的 codex-gpt 在 status 绝不泄漏 threadId，且 reconcile 拒绝临时运行
+    // 4. 公开前结算派生 ask_return Run；公开后临时 ephemeral=true 的 codex-gpt 在 status 绝不泄漏 threadId，且 reconcile 拒绝临时运行
+    store.settleRunAndAdvanceWithSavepoint({ runId: derivedRun, instanceId: 'sc-1', status: 'completed' });
     store.publishBroadcastAndReserve({ requestId: 'pub-r2', caseId: started.caseId, expectedRevision: stBlindAsk.revision });
     const statusAfterPub = store.queryRunStatusView(r1)!;
     assert.equal(statusAfterPub.threadId, undefined, 'ephemeral=true 的 codex-gpt 绝不在 status 暴露 threadId');
@@ -475,8 +479,9 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
     });
     const sbRes = store.resumeCase({ requestId: 'r3-sb-res', caseId: sb.caseId, expectedRevision: sbFail.revision });
     assert.equal(sbRes.plan.kind, 'review');
-    assert.equal(sbRes.plan.stage, 'salon_blind', 'blind_parallel 首轮部分失败恢复应重开隔离盲写征询，绝不直接进入公开轮');
-    assert.deepEqual(sbRes.plan.targetMembers, ['p1', 'p2']);
+    assert.equal(sbRes.plan.stage, 'salon_blind', 'blind_parallel 首轮部分失败恢复应原 Q1 补缺卷，绝不直接进入公开轮');
+    assert.equal(sbRes.plan.reuseSolicitPostId, sb.solicitPostId);
+    assert.deepEqual(sbRes.plan.targetMembers, ['p2']);
 
     // 4. P2#6 & P2#8：未齐卷返航 hold 在崩溃恢复后绝不当可消费 hold，退还预算并清除；且 peer_ask_incomplete / SAVEPOINT 回滚重试原席
     const ws4 = makeWs('C:/RepoR3HoldExp');

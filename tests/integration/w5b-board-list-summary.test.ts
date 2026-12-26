@@ -132,13 +132,13 @@ test('board_list 全局计数独立于分页与 status 筛选、strict unresolve
        VALUES ('run-blind-thr', 'case-blind-thr', 1, ?, 'm1', 'ws-b', 'codex-gpt', 'review', 'read', 'sc-seed', '{"ephemeral":false}', '{}', ?, NULL, NULL, NULL, 'completed', NULL, 'bound', 'act', '{"preview":"secret"}', '2026-01-01T00:08:02.000Z', '2026-01-01T00:08:02.000Z', '2026-01-01T00:08:03.000Z', '2026-01-01T00:08:03.000Z', '2026-01-01T00:08:03.000Z')`,
     ).run(blindThrSolicitId, JSON.stringify({ ephemeral: false, threadId: 'thr_keep_unk_1' }));
 
-    // 按 threadId 筛选时：仅统计非临时且非盲审隐藏的匹配 Run（排除临时 run-unk-ephem-b 与盲审 run-blind-thr）
+    // 按 threadId 筛选时：仍严格排除临时轮 run-unk-ephem-b，去敌手硬锁后计入非临时盲审 Run run-blind-thr
     const preThread = seed.listBoard({ threadId: 'thr_keep_unk_1', status: 'completed', runsDir: layout.runsDir });
     assert.equal(preThread.activeRunCount, 1);
     assert.equal(preThread.unresolvedUnknownCount, 1);
-    assert.equal(preThread.totalRunCount, 0, 'threadId+completed 必须排除盲审隐藏的 run-blind-thr 防止侧信道泄漏');
+    assert.equal(preThread.totalRunCount, 1, 'threadId+completed 计入非临时盲审 Run run-blind-thr');
     const preThreadAll = seed.listBoard({ threadId: 'thr_keep_unk_1', runsDir: layout.runsDir });
-    assert.equal(preThreadAll.totalRunCount, 2, 'threadId 仅计非盲审且非临时的 run-live-2 与 run-unk-open-b');
+    assert.equal(preThreadAll.totalRunCount, 3, 'threadId 排除临时轮后计入 3 个非临时 Run');
 
     // 清理临时活跃与盲审测试行以免影响下方 Sidecar 测试基线
     db.prepare(`DELETE FROM runs WHERE id IN ('run-live-1', 'run-live-2', 'run-live-3', 'run-blind-thr')`).run();

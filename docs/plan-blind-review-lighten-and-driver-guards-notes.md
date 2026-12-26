@@ -7,6 +7,12 @@
 
 ## 偏离与调整
 
+- **Wave 2（`case-508092d3-6c99-4906-8e14-07d69ff30691`）**：经 2 轮 `gpt-expert`（`codex-gpt` / `gpt-6.3-astra/xhigh`）1v1 盲审与最终定点收口完成（`worker`：`agy-acp` / `gemini-helium/high`）——
+  - 第 1 轮返工修复普通 `consult` 缺卷等待 `ask_reply`、双 `publish` 入口强绑当前实际 Q/阶段/有效 V、`salon_turn`/`consult` 历史内嵌 `gather.payload.replies` 兼容、消除 `visibility.ts` 逐案 `SELECT state` 与死透传过滤器、双 `publish` 幂等重放保留 `incomplete/missingMembers` 及清完剩余 7 份非 UI 集成测试；
+  - 第 2 轮就地收口 `case-prompt.ts` 按真实时间线合并广播选中集与历史公开发言（防止旧长发言挤出最新广播并补 24,576 字符预算回归）、清理 `board-queries.ts`/`board-counts.ts` 筛选期遗留 `ensureBatchVis` 死调用、修正 `wave2-rework-regressions.test.ts` 原 Q 补卷仲裁测试合法 `outcome: "approve"` 并强断言 `rework` `cycle === 1`；
+  - **显式保留行为（不采纳过度收紧）**：`waiting/needs_ruling/published` 省略 `next` 严格拒收 `ruling_direction_required`，但仍允许协调者显式传 `next: 'review'` 发起新一轮盲审（与重构前既有能力一致，避免局部公开后无法重开全员复审，Wave 4 同步澄清 `case-protocol.md` 措辞）。
+  - 拆分新增 `packages/store/src/gather-broadcast.ts`、`packages/sidecar/src/session-reuse-helpers.ts`、`tests/integration/wave2-blind-lighten-and-refill.test.ts`、`tests/integration/wave2-rework-regressions.test.ts`，全部 60 个改动/新增文件 `<= 800` 行，393/393 非 UI 测试与三层 `typecheck` 全绿。
+
 - **Wave 1（`case-1dcd0b5c-2b10-4481-a791-29dbb1be1471`）**：经 1v1 `gpt-expert` 盲审 2 轮收口——第 1 轮修同 stdout chunk 同步 `onResponse` 顺序（D-01/D-03）与 `sessionId` 精确匹配清零（D-02）；第 2 轮就地收口 `mergeConfigOptionsById` 省略 `category/options` 保留原元数据并用合并项更新 `observed` + `codex-gpt-session.ts` 熔断后不再清零诊断计数；抽出 `tests/support/in-process-child.ts` 与 `tests/support/mock-acp-child.ts` 保持所有文件 `<= 800` 行；42/42 定向+架构测试与三层 `typecheck` 全绿。
 
 - **开工前 1v1 方案盲审吸收（`run-bc74e4f5-b55b-4903-8bbc-8e0b9f06d84e`，`gpt-expert` / `gpt-6.3-astra/xhigh`）**：

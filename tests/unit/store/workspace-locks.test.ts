@@ -641,6 +641,7 @@ test('session-keys.ts：Step 2 补齐 conflictingCaseIds 与 Step 2/3a/3b 盲审
       },
     });
 
+    // 外部去敌手硬锁后，盲审名册冲突同样返回真实 conflictingCaseIds 与 sessionKey 诊断
     const blindConsultErr = captureContractError(() =>
       checkSessionAndMemoryConflicts(
         db,
@@ -650,10 +651,7 @@ test('session-keys.ts：Step 2 补齐 conflictingCaseIds 与 Step 2/3a/3b 盲审
     );
     assert.equal(blindConsultErr.code, ERROR_CODES.BUSY);
     assert.equal(blindConsultErr.reason, 'session_busy');
-    assert.equal('conflictingCaseIds' in (blindConsultErr.details ?? {}), false);
-    assert.equal('conflictingRunIds' in (blindConsultErr.details ?? {}), false);
-    assert.equal(blindConsultErr.message.includes('thr_secret_consult_1'), false);
-    assert.equal(JSON.stringify(blindConsultErr.details ?? {}).includes('thr_secret_consult_1'), false);
+    assert.deepEqual(blindConsultErr.details?.['conflictingCaseIds'], [blindConsult.caseId]);
 
     // C. salon_blind 未广播（Step 2 活跃盲审 Run + Step 3a 名册 + Step 3b 历史盲审 Run）
     const salonBlind = store.startMultiMemberCase({
@@ -686,7 +684,7 @@ test('session-keys.ts：Step 2 补齐 conflictingCaseIds 与 Step 2/3a/3b 盲审
       },
     });
 
-    // Step 2: 活跃盲审 Run 抑制 conflictingRunIds / conflictingCaseIds 与敏感键
+    // Step 2: 活跃盲审 Run 正常返回 conflictingRunIds / conflictingCaseIds（仍严格 BUSY 阻断并发抢占）
     const salonActiveErr = captureContractError(() =>
       checkSessionAndMemoryConflicts(
         db,
@@ -696,9 +694,8 @@ test('session-keys.ts：Step 2 补齐 conflictingCaseIds 与 Step 2/3a/3b 盲审
     );
     assert.equal(salonActiveErr.code, ERROR_CODES.BUSY);
     assert.equal(salonActiveErr.reason, 'session_busy');
-    assert.equal('conflictingRunIds' in (salonActiveErr.details ?? {}), false);
-    assert.equal('conflictingCaseIds' in (salonActiveErr.details ?? {}), false);
-    assert.equal(salonActiveErr.message.includes('thr_salon_blind_1'), false);
+    assert.deepEqual(salonActiveErr.details?.['conflictingRunIds'], [salonBlind.runIds[0]!]);
+    assert.deepEqual(salonActiveErr.details?.['conflictingCaseIds'], [salonBlind.caseId]);
 
     // 模拟 p1 写完盲审历史 Run（已 released 但未 publish 广播），且名册不声明 threadId（直接落 Step 3b）
     db.prepare(`UPDATE runs SET status = 'completed', released_at = ?, binding_json = ? WHERE id = ?`).run(
@@ -715,9 +712,8 @@ test('session-keys.ts：Step 2 补齐 conflictingCaseIds 与 Step 2/3a/3b 盲审
     );
     assert.equal(salon3bErr.code, ERROR_CODES.BUSY);
     assert.equal(salon3bErr.reason, 'session_busy');
-    assert.equal('conflictingRunIds' in (salon3bErr.details ?? {}), false);
-    assert.equal('conflictingCaseIds' in (salon3bErr.details ?? {}), false);
-    assert.equal(salon3bErr.message.includes('thr_salon_hist_3b'), false);
+    assert.deepEqual(salon3bErr.details?.['conflictingRunIds'], [salonBlind.runIds[0]!]);
+    assert.deepEqual(salon3bErr.details?.['conflictingCaseIds'], [salonBlind.caseId]);
 
     // 广播公开 blindConsult 后：恢复公开资格，正常透出 conflictingCaseIds
     db.prepare(

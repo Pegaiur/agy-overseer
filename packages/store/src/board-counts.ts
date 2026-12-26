@@ -3,7 +3,6 @@
 import { collectCaseCandidatePaths, rowMatchesWorkspacePaths } from './board-cursor.ts';
 import type { SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
-import type { BlindVisibilityContext } from './visibility.ts';
 
 const COUNT_SCAN_BATCH_SIZE = 200 as const;
 
@@ -12,7 +11,6 @@ export interface BoardPostFilterContext {
   readonly hasPathFilter: boolean;
   readonly matchPathSet: ReadonlySet<string>;
   readonly threadId?: string;
-  readonly getVis: (caseId: string) => BlindVisibilityContext;
 }
 
 /** Run 侧后置过滤统一谓词（分页扫描、全局范围计数与同筛选总数三处复用，防止盲审/临时轮侧信道泄漏）。 */
@@ -31,8 +29,6 @@ export function matchesBoardRunPostFilter(
     if (!okPath) return false;
   }
   if (ctx.threadId) {
-    const vis = ctx.getVis(String(row['case_id']));
-    if (vis.hiddenRunIds.has(String(row['id']))) return false;
     const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(ctx.db, {
       case_id: String(row['case_id']),
       adapter: String(row['adapter']),
@@ -67,7 +63,6 @@ export interface ComputeBoardCountsOptions extends BoardPostFilterContext {
   readonly caseScopeParams: readonly unknown[];
   readonly caseBaseConds: readonly string[];
   readonly caseBaseParams: readonly unknown[];
-  readonly ensureBatchVis: (caseIds: Iterable<string>) => void;
 }
 
 export interface BoardComputedCounts {
@@ -100,7 +95,6 @@ export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComput
     caseScopeParams,
     caseBaseConds,
     caseBaseParams,
-    ensureBatchVis,
   } = opts;
   const needsRunPostFilter = hasPathFilter || Boolean(threadId);
 
@@ -139,9 +133,6 @@ export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComput
          ${runCountWhere}`,
       )
       .all(...runScopeParams) as Array<Record<string, unknown>>;
-    if (threadId && candidateRunRows.length > 0) {
-      ensureBatchVis(candidateRunRows.map((r) => String(r['case_id'])));
-    }
     for (const r of candidateRunRows) {
       if (!matchesBoardRunPostFilter(r, opts)) continue;
       const st = String(r['status']);
@@ -225,9 +216,6 @@ export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComput
         )
         .all(...params, COUNT_SCAN_BATCH_SIZE) as Array<Record<string, unknown>>;
       if (batch.length === 0) break;
-      if (threadId) {
-        ensureBatchVis(batch.map((r) => String(r['case_id'])));
-      }
       for (const r of batch) {
         if (!matchesBoardRunPostFilter(r, opts)) continue;
         totalRunCount += 1;

@@ -4,10 +4,10 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
-  buildProtocolExitFact,
   canonicalIntent,
   compileCasePlan,
   isLegacyCompatibleCanonicalIntent,
+  type CaseTemplate,
   type CompiledCasePlan,
   type ProtocolTurnContext,
   type RawCasePlanInput,
@@ -16,12 +16,12 @@ import {
 } from '@ovsr/protocol';
 import { foldPathKey } from '@ovsr/platform';
 import {
-  parseJsonArray,
   parseJsonObject,
   requireNonEmptyString,
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
+import { publishBlindSolicitInTx } from './gather-broadcast.ts';
 import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
 import {
   checkSessionAndMemoryConflicts,
@@ -29,6 +29,12 @@ import {
   normalizeSessionResourceKey,
 } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
+import {
+  loadEffectiveDeliveryForCase,
+  loadIncompleteBlindSolicit,
+  loadLatestSegmentExitFact,
+  resolveCurrentSolicitFlags,
+} from './writes-resume-context.ts';
 import {
   ensureWorkspaceRow,
   insertRunRow,
@@ -93,6 +99,8 @@ export interface PublishBroadcastResult {
   readonly solicitPostId: number;
   readonly broadcastPostId: number;
   readonly replyPostIds: readonly number[];
+  readonly incomplete?: boolean;
+  readonly missingMembers?: readonly string[];
   readonly replayed: boolean;
 }
 
@@ -545,13 +553,32 @@ export function publishBroadcastAndReserveTx(
         solicitPostId: Number(r['solicitPostId']),
         broadcastPostId: Number(r['broadcastPostId']),
         replyPostIds: Array.isArray(r['replyPostIds']) ? (r['replyPostIds'] as number[]) : [],
+        ...(r['incomplete'] === true ? { incomplete: true } : {}),
+        ...(Array.isArray(r['missingMembers'])
+          ? { missingMembers: r['missingMembers'] as string[] }
+          : {}),
         replayed: true,
       };
     }
 
     const caseRow = db
-      .prepare(`SELECT id, state, segment, revision, current_v FROM cases WHERE id = ?`)
-      .get(caseId) as { id: string; state: string; segment: number; revision: number; current_v: number } | undefined;
+      .prepare(
+        `SELECT id, template, reason, config_json, state, segment, revision, current_v, current_q
+         FROM cases WHERE id = ?`,
+      )
+      .get(caseId) as
+      | {
+          id: string;
+          template: CaseTemplate;
+          reason: string | null;
+          config_json: string;
+          state: string;
+          segment: number;
+          revision: number;
+          current_v: number;
+          current_q: number;
+        }
+      | undefined;
     if (!caseRow) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`);
     if (input.expectedRevision !== undefined && caseRow.revision !== input.expectedRevision) {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, 'expectedRevision 不匹配。', {
@@ -572,16 +599,13 @@ export function publishBroadcastAndReserveTx(
       );
     }
 
-    const vis = buildBlindVisibilityContext(db, caseId);
+    const vis = buildBlindVisibilityContext(db, caseId, caseRow.state);
     const bb = vis.blockingBlind;
     if (bb.state === 'in_flight') {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审仍在途，禁止公开。', { reason: 'blind_review_pending' });
     }
-    if (bb.state === 'failed_incomplete') {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审缺卷未齐，禁止公开。', { reason: 'blind_review_incomplete' });
-    }
-    if (bb.state !== 'ready_to_publish' || bb.solicitPostId === null) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前无待公开的齐卷盲审。', { reason: 'no_ready_blind_review' });
+    if ((bb.state !== 'ready_to_publish' && bb.state !== 'failed_incomplete') || bb.solicitPostId === null) {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前无待公开的盲审征询。', { reason: 'no_ready_blind_review' });
     }
     const targetQ = input.solicitPostId ?? bb.solicitPostId;
     if (targetQ !== bb.solicitPostId) {
@@ -589,71 +613,48 @@ export function publishBroadcastAndReserveTx(
         reason: 'stale_blind_solicit',
       });
     }
-
-    const solicitRow = db
-      .prepare(`SELECT id, to_members_json, payload_json FROM posts WHERE id = ? AND case_id = ?`)
-      .get(targetQ, caseId) as { id: number; to_members_json: string | null; payload_json: string } | undefined;
-    if (!solicitRow) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到征询帖：${targetQ}`);
-    const solicitPayload = parseJsonObject(solicitRow.payload_json);
-    const deliveryPostId = typeof solicitPayload['deliveryPostId'] === 'number' ? solicitPayload['deliveryPostId'] : undefined;
-
-    const replyRows = db
-      .prepare(
-        `SELECT id, from_member, source_run_id, payload_json FROM posts
-         WHERE case_id = ? AND kind = 'reply' AND ref_post_id = ? ORDER BY id ASC`,
-      )
-      .all(caseId, targetQ) as Array<{ id: number; from_member: string; source_run_id: string | null; payload_json: string }>;
-
-    const replyPostIds = replyRows.map((r) => r.id);
-    const replies = replyRows.map((r) => ({
-      postId: r.id,
-      memberId: r.from_member,
-      runId: r.source_run_id,
-      payload: parseJsonObject(r.payload_json),
-    }));
-
-    const gatherRes = db
-      .prepare(
-        `INSERT INTO posts (
-           case_id, segment, kind, from_member, to_members_json,
-           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-         ) VALUES (?, ?, 'gather', NULL, ?, ?, NULL, NULL, ?, NULL, ?)`,
-      )
-      .run(
+    if (bb.state === 'failed_incomplete') {
+      const config = parseJsonObject(caseRow.config_json);
+      const exitFact = loadLatestSegmentExitFact(
+        db,
         caseId,
         caseRow.segment,
-        JSON.stringify(parseJsonArray<string>(solicitRow.to_members_json)),
-        targetQ,
-        JSON.stringify({
-          kind: 'gather',
-          solicitPostId: targetQ,
-          ...(deliveryPostId ? { deliveryPostId } : {}),
-          independentReview: true,
-          replyPostIds,
-          replies,
-        }),
-        now,
+        caseRow.reason,
+        caseRow.template,
+        config,
       );
-    const broadcastPostId = Number(gatherRes.lastInsertRowid);
+      const lastDelivery = loadEffectiveDeliveryForCase(db, caseId, caseRow.current_v, vis);
+      const solicitFlags = resolveCurrentSolicitFlags(db, caseId, caseRow.current_q, exitFact);
+      const incompleteHint = loadIncompleteBlindSolicit(
+        db,
+        caseId,
+        vis,
+        exitFact,
+        lastDelivery,
+        caseRow.current_q,
+        solicitFlags,
+      );
+      if (!incompleteHint || incompleteHint.solicitPostId !== targetQ) {
+        throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前阶段无对应待公开的缺卷盲审。', {
+          reason: 'no_ready_blind_review',
+          details: { solicitPostId: targetQ },
+        });
+      }
+      if (!incompleteHint.hasValidReply) {
+        throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审征询尚无有效回复，无法局部公开。', {
+          reason: 'blind_review_empty',
+          details: { solicitPostId: targetQ },
+        });
+      }
+    }
 
-    const nextRevision = caseRow.revision + 1;
-    const stageRaw = typeof solicitPayload['stage'] === 'string' ? solicitPayload['stage'] : 'review';
-    const exitFact = buildProtocolExitFact({
-      class: 'needs_ruling',
-      reason: 'published',
-      anchor: {
-        stage: stageRaw === 'salon_blind' || stageRaw === 'consult' ? stageRaw : 'review',
-        ...(deliveryPostId ? { deliveryPostId } : {}),
-        solicitPostId: targetQ,
-        broadcastPostId,
-      },
-    });
-
-    db.prepare(`UPDATE cases SET state = 'waiting', reason = 'published', revision = ?, updated_at = ? WHERE id = ?`).run(
-      nextRevision,
-      now,
+    const published = publishBlindSolicitInTx(db, {
       caseId,
-    );
+      segment: caseRow.segment,
+      revision: caseRow.revision,
+      solicitPostId: targetQ,
+      now,
+    });
 
     const waitId = `${caseId}.s${caseRow.segment}`;
     const receipt = {
@@ -662,13 +663,16 @@ export function publishBroadcastAndReserveTx(
       caseId,
       action: 'publish' as const,
       state: 'waiting' as const,
-      revision: nextRevision,
+      revision: published.nextRevision,
       segment: caseRow.segment,
       waitId,
       solicitPostId: targetQ,
-      broadcastPostId,
-      replyPostIds,
-      exit: exitFact,
+      broadcastPostId: published.broadcastPostId,
+      replyPostIds: published.replyPostIds,
+      ...(published.incomplete
+        ? { incomplete: true, missingMembers: published.missingMembers }
+        : {}),
+      exit: published.exitFact,
     };
 
     db.prepare(
@@ -679,9 +683,15 @@ export function publishBroadcastAndReserveTx(
     ).run(
       caseId,
       caseRow.segment,
-      broadcastPostId,
+      published.broadcastPostId,
       requestId,
-      JSON.stringify({ action: 'publish', canonicalIntent: intentStr, solicitPostId: targetQ, broadcastPostId, exit: exitFact }),
+      JSON.stringify({
+        action: 'publish',
+        canonicalIntent: intentStr,
+        solicitPostId: targetQ,
+        broadcastPostId: published.broadcastPostId,
+        exit: published.exitFact,
+      }),
       JSON.stringify(receipt),
       now,
     );

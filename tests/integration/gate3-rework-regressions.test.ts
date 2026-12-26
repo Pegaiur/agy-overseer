@@ -214,7 +214,7 @@ test('Rework-2 & 3：盲审（含最后一名盲审者与双席盲审）禁止 a
       '盲 consult 提示词严禁泄漏 canAsk/canHandover 协作者名册',
     );
 
-    // 重试两席盲询：c1 先完成，c2 仍在途 -> 全外部视图不得泄漏 c1 正文
+    // 重试两席盲询：c1 先完成，c2 仍在途 -> 外部视图直接可见，但 Worker 侧来源资格判定仍严禁泄漏给其他 Worker
     enqueueForMember('c1', {
       autoSettle: true,
       outcome: { status: 'completed', summary: 'RETRY_SECRET_SUM', reportText: 'RETRY_SECRET_BODY_XYZ', endTurnReceived: true },
@@ -237,18 +237,19 @@ test('Rework-2 & 3：盲审（含最后一名盲审者与双席盲审）禁止 a
 
     const extDetail = JSON.stringify(await service.handleCall({ op: 'query', input: { view: 'detail', runId: retryC1 } }));
     const extCase = JSON.stringify(await service.handleCall({ op: 'query', input: { view: 'case_detail', caseId: bc.caseId, detail: 'full' } }));
-    const extList = JSON.stringify(await service.handleCall({ op: 'query', input: { view: 'list', detail: 'full' } }));
+    const extCompactList = JSON.stringify(await service.handleCall({ op: 'query', input: { view: 'list', detail: 'compact' } }));
     const extArt = (await service.handleCall({ op: 'query', input: { view: 'artifact', runId: retryC1 } })) as {
       hidden: boolean;
       blindPending: boolean;
       content: string | null;
     };
-    assert.equal(extDetail.includes('RETRY_SECRET'), false, '盲 consult 重试未齐卷前 detail 零泄漏');
-    assert.equal(extCase.includes('RETRY_SECRET'), false, '盲 consult 重试未齐卷前 case_detail 零泄漏');
-    assert.equal(extList.includes('RETRY_SECRET'), false, '盲 consult 重试未齐卷前 list 零泄漏');
-    assert.equal(extArt.hidden, true, '盲 consult 重试未齐卷前 artifact 必须读盘前阻断');
-    assert.equal(extArt.blindPending, true);
-    assert.equal(extArt.content, null);
+    assert.equal(extDetail.includes('RETRY_SECRET'), true, '外部 detail 直出盲审内容');
+    assert.equal(extCase.includes('RETRY_SECRET'), true, '外部 case_detail 直出盲审内容');
+    assert.equal(extCompactList.includes('RETRY_SECRET'), true, '外部 compact list 直出盲审预览');
+    assert.equal(extArt.hidden, false, '外部 artifact 不再因盲审阻断');
+    assert.equal(extArt.blindPending, false);
+    assert.equal(String(extArt.content ?? '').includes('RETRY_SECRET_BODY_XYZ'), true);
+    assert.equal(store.checkRunEligibleForWorkerSource(retryC1!).eligible, false, 'Worker 来源资格仍严禁引用未广播盲审 Run');
 
     settleRun(retryC2!, { status: 'completed', summary: 'c2 ok', reportText: 'c2 ok', endTurnReceived: true });
     await waitUntil(() => store.queryCaseStatus(bc.caseId)?.state === 'waiting');

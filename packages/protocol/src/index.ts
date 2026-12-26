@@ -296,6 +296,7 @@ export {
   resolveResumePlan,
   type BlockingBlindProjection,
   type BlockingBlindStateKind,
+  type IncompleteBlindSolicitHint,
   type LastRunResumeHint,
   type PendingReturnHoldHint,
   type ResolveResumePlanInput,

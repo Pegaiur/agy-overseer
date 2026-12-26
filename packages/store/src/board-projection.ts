@@ -19,14 +19,12 @@ import {
   resolveAuthorizedArtifactPath,
 } from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
-import { stripEphemeralBindingForExternal } from './legacy-payloads.ts';
-import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
-  BLIND_HIDDEN_ACTIVITY_TEXT,
-  BLIND_VISIBILITY_REASON,
-  type BlindVisibilityContext,
-  type VisibilityViewer,
-} from './visibility.ts';
+  stripEphemeralBindingForExternal,
+  stripEphemeralInputForExternal,
+} from './legacy-payloads.ts';
+import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
+import type { BlindVisibilityContext, VisibilityViewer } from './visibility.ts';
 
 export {
   BOARD_ARTIFACT_DEFAULT_LIMIT,
@@ -69,6 +67,7 @@ export function mapBoardWorkspaceRow(row: Record<string, unknown>): BoardWorkspa
  * - 标 ephemeral: true；
  * - 删除顶层 threadId；
  * - 拷贝 binding 并删除 binding.threadId 与 codex-thread: 前缀 binding.sessionKey；
+ * - 拷贝 input 并删除 input.threadId 与 codex-thread: 前缀 input.sessionKey；
  * - 顶层 codex-thread: 前缀 sessionKey 置 null；
  * - 若对象含现场标志则置 hasScene=canOpenScene=false。
  */
@@ -94,6 +93,10 @@ export function sanitizeEphemeralBoardRun<T extends Record<string, unknown>>(
   } else if (typeof copy['sessionKey'] === 'string') {
     const stripped = stripEphemeralBindingForExternal({}, rawTopSessionKey);
     copy['sessionKey'] = stripped.sessionKey;
+  }
+
+  if (copy['input'] && typeof copy['input'] === 'object' && !Array.isArray(copy['input'])) {
+    copy['input'] = stripEphemeralInputForExternal(copy['input'] as Record<string, unknown>);
   }
 
   if ('hasScene' in copy) copy['hasScene'] = false;
@@ -261,10 +264,9 @@ const ABNORMAL_TERMINAL_RUN_STATUS_SET: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * 完整看板 Run 投影，严格遵守双重遮罩硬顺序：
- * 1. 先盲审白名单投影（屏蔽时绝不读盘、清空正文/绑定/锁键/产物/现场，保留 canStop）；
- * 2. 再经 resolveRunBindingAndEphemeralOnRead + sanitizeEphemeralBoardRun 清洗临时轮；
- * 3. 最后展开看板装饰字段（列表不读磁盘大小，详情读授权文件实际字节与实时复核 worktree）。
+ * 完整看板 Run 投影（已拆除外部敌手盲审硬锁，独立保留并加固临时线程清洗）：
+ * 1. 读边界纠正旧持久 single 误标并执行临时线程清洗（含 input.threadId 剥离）；
+ * 2. 展开看板装饰字段（列表不读磁盘大小，详情读授权文件实际字节与实时复核 worktree）。
  */
 export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjection {
   const {
@@ -274,7 +276,6 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
     projectRoot,
     conversationId,
     workspace,
-    vis,
     viewer = 'external',
     readDiskSizes = false,
     verifyWorktreeRetention = false,
@@ -295,82 +296,26 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
   const nonBlindCaseTitle: string | null =
     typeof rawCaseTitle === 'string' && rawCaseTitle.trim().length > 0 ? rawCaseTitle.trim() : null;
 
-  // Step 1: 盲审未公开 Run 严格白名单重建（零磁盘读取，caseTitle 强制置 null 防泄漏）
-  if (viewer !== 'internal_gather' && vis.hiddenRunIds.has(runId)) {
-    const safeExec: Record<string, unknown> = {};
-    for (const k of ['progress', 'phase', 'stage', 'inlinePeerActive']) {
-      if (rawExecution[k] !== undefined) safeExec[k] = rawExecution[k];
-    }
-    return {
-      id: runId,
-      runId,
-      caseId: String(row['case_id']),
-      ...(caseTemplate ? { caseTemplate } : {}),
-      caseTitle: null,
-      segment: Number(row['segment']),
-      triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
-      memberId: String(row['member_id']),
-      workspaceId: (row['workspace_id'] as string | null) ?? null,
-      adapter: String(row['adapter']),
-      purpose: String(row['purpose']),
-      access: String(row['access']) as RunAccess,
-      instanceId: String(row['instance_id']),
-      input: {},
-      execution: safeExec,
-      binding: {},
-      sessionKey: null,
-      memoryKey: null,
-      turnId: null,
-      status,
-      // 盲审隐藏 Run 的 reason 非封闭枚举，强制置 null 防止泄漏停止备注或协议终止文本
-      reason: null,
-      sendState: String(row['send_state']) as SendState,
-      activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
-      result: null,
-      createdAt: String(row['created_at']),
-      startedAt: (row['started_at'] as string | null) ?? null,
-      updatedAt: String(row['updated_at']),
-      endedAt: (row['ended_at'] as string | null) ?? null,
-      releasedAt: (row['released_at'] as string | null) ?? null,
-      projectId,
-      conversationId,
-      canStop,
-      hasScene: false,
-      canOpenScene: false,
-      preview: null,
-      reportPreview: null,
-      reportTruncated: false,
-      hasReport: false,
-      hasDiff: false,
-      reportBytes: 0,
-      diffBytes: 0,
-      reportPath: null,
-      diffPath: null,
-      beforeCount: 0,
-      afterCount: 0,
-      hidden: true,
-      blindPending: true,
-      visibilityReason: BLIND_VISIBILITY_REASON,
-    };
-  }
-
-  // Step 2: 读边界纠正旧持久 single 误标并执行临时线程清洗
-  const input = parseJsonObject(row['input_json'] as string);
+  // Step 1: 读边界纠正旧持久 single 误标并执行临时线程清洗（剥离 binding/顶层/input.threadId）
+  const rawInput = parseJsonObject(row['input_json'] as string);
   const { binding: resolvedBinding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
     case_id: String(row['case_id']),
     adapter: String(row['adapter']),
     input_json: row['input_json'] as string,
     binding_json: row['binding_json'] as string,
   });
+  const isExternalEphemeral = viewer !== 'internal_gather' && isEphemeral;
 
   const baseForSanitize = {
+    input: rawInput,
     binding: resolvedBinding,
     sessionKey: (row['session_key'] as string | null) ?? null,
     ...(typeof resolvedBinding['threadId'] === 'string' && resolvedBinding['threadId'].trim().length > 0
       ? { threadId: resolvedBinding['threadId'].trim() }
       : {}),
   };
-  const sanitized = sanitizeEphemeralBoardRun(baseForSanitize, isEphemeral);
+  const sanitized = sanitizeEphemeralBoardRun(baseForSanitize, isExternalEphemeral);
+  const input = sanitized.input as Record<string, unknown>;
   const cleanBinding = sanitized.binding as Record<string, unknown>;
   const cleanSessionKey = sanitized.sessionKey as string | null;
   const cleanThreadId =
@@ -564,51 +509,17 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
   return projected;
 }
 
-/** 外部 board_detail({ caseId }).runs[] 内嵌 Run 投影：共享盲审与临时线程清洗，不强行套用完整看板产物装饰。 */
+/** 外部 board_detail({ caseId }).runs[] 内嵌 Run 投影：已拆除盲审硬锁，独立保留临时线程清洗。 */
 export function projectEmbeddedCaseRun(
   db: SqliteDatabaseLike,
   row: Record<string, unknown>,
-  vis: BlindVisibilityContext,
+  _vis: BlindVisibilityContext,
   viewer: VisibilityViewer = 'external',
 ): Record<string, unknown> {
   const runId = String(row['id']);
   const status = String(row['status']) as RunStatus;
   const canStop = !isTerminalRunStatus(status);
   const releasedAt = (row['released_at'] as string | null) ?? null;
-
-  if (viewer !== 'internal_gather' && vis.hiddenRunIds.has(runId)) {
-    return {
-      id: runId,
-      runId,
-      caseId: String(row['case_id']),
-      segment: Number(row['segment']),
-      triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
-      memberId: String(row['member_id']),
-      adapter: String(row['adapter']),
-      purpose: String(row['purpose']),
-      access: String(row['access']),
-      instanceId: String(row['instance_id']),
-      status,
-      // 盲审隐藏 Run 的 reason 非封闭枚举，强制置 null 防止泄漏停止备注或协议终止文本
-      reason: null,
-      sendState: String(row['send_state']),
-      activityText: BLIND_HIDDEN_ACTIVITY_TEXT,
-      binding: {},
-      sessionKey: null,
-      isUnresolvedUnknown: status === 'unknown' && releasedAt === null,
-      canStop,
-      hasScene: false,
-      canOpenScene: false,
-      hidden: true,
-      blindPending: true,
-      visibilityReason: BLIND_VISIBILITY_REASON,
-      createdAt: String(row['created_at']),
-      startedAt: (row['started_at'] as string | null) ?? null,
-      updatedAt: String(row['updated_at']),
-      endedAt: (row['ended_at'] as string | null) ?? null,
-      releasedAt,
-    };
-  }
 
   const { binding: resolvedBinding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
     case_id: String(row['case_id']),
@@ -646,5 +557,5 @@ export function projectEmbeddedCaseRun(
     releasedAt,
   };
 
-  return sanitizeEphemeralBoardRun(rawEmbedded, isEphemeral);
+  return sanitizeEphemeralBoardRun(rawEmbedded, viewer !== 'internal_gather' && isEphemeral);
 }

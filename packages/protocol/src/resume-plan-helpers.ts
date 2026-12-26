@@ -29,6 +29,18 @@ export interface BlockingBlindProjection {
   readonly solicitPostId: number | null;
 }
 
+export interface IncompleteBlindSolicitHint {
+  readonly solicitPostId: number;
+  readonly stage: TurnStage;
+  readonly requiredMembers: readonly string[];
+  readonly repliedMembers: readonly string[];
+  readonly missingMembers: readonly string[];
+  readonly deliveryPostId?: number;
+  readonly cycle?: number;
+  readonly round?: number;
+  readonly hasValidReply: boolean;
+}
+
 export interface ValidGatherBroadcastRef {
   readonly solicitPostId: number;
   readonly broadcastPostId: number;
@@ -78,6 +90,7 @@ export interface ResolveResumePlanInput {
   readonly unresolvedRunIds: readonly string[];
   readonly exitFact: ProtocolExitFact | null;
   readonly blockingBlind?: BlockingBlindProjection | null;
+  readonly incompleteBlindSolicit?: IncompleteBlindSolicitHint | null;
   readonly next?: ResumeNextAction;
   readonly targetMembers?: readonly string[];
   readonly message?: string;
@@ -105,6 +118,7 @@ export interface ResolvedResumePlan {
   readonly sourceRunId?: string;
   readonly deliveryPostId?: number;
   readonly solicitPostId?: number;
+  readonly reuseSolicitPostId?: number;
   readonly broadcastPostId?: number;
   readonly consumeReturnHoldAskPostId?: number;
   readonly extraRuns: number;
@@ -297,6 +311,51 @@ export function validateReworkPlan(
     ...(options?.consumeReturnHoldAskPostId
       ? { consumeReturnHoldAskPostId: options.consumeReturnHoldAskPostId }
       : {}),
+    extraRuns,
+  };
+}
+
+export function validateReuseSolicitPlan(
+  input: ResolveResumePlanInput,
+  targets: readonly string[] | undefined,
+  autoDerived: boolean,
+  extraRuns: number,
+  incomplete: IncompleteBlindSolicitHint,
+): ResolvedResumePlan {
+  const requiredSet = new Set(incomplete.requiredMembers);
+  if (targets) {
+    const invalid = targets.find((id) => !requiredSet.has(id));
+    if (invalid !== undefined) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `targetMembers 包含非原征询 Q${incomplete.solicitPostId} 名册成员：${invalid}`,
+        {
+          reason: 'invalid_target_member',
+          details: { memberId: invalid, solicitPostId: incomplete.solicitPostId },
+        },
+      );
+    }
+  }
+  const chosen = targets ?? incomplete.missingMembers;
+  if (chosen.length === 0) {
+    throw new ContractError(
+      ERROR_CODES.STALE_CONTROL,
+      `原征询 Q${incomplete.solicitPostId} 当前无待补缺成员，请显式指定 targetMembers 或执行 publish。`,
+      { reason: 'no_missing_blind_members', details: { solicitPostId: incomplete.solicitPostId } },
+    );
+  }
+  return {
+    kind: 'review',
+    next: 'continue',
+    stage: incomplete.stage,
+    writesWorkspace: false,
+    autoDerived,
+    targetMembers: Object.freeze([...chosen]),
+    ...(incomplete.deliveryPostId !== undefined ? { deliveryPostId: incomplete.deliveryPostId } : {}),
+    ...(incomplete.cycle !== undefined ? { cycle: incomplete.cycle } : {}),
+    ...(incomplete.round !== undefined ? { round: incomplete.round } : {}),
+    solicitPostId: incomplete.solicitPostId,
+    reuseSolicitPostId: incomplete.solicitPostId,
     extraRuns,
   };
 }

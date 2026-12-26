@@ -8,6 +8,7 @@ import {
   normalizeTargetMembers,
   resolveSalonPublicTurn,
   throwRulingDirectionRequired,
+  validateReuseSolicitPlan,
   validateReviewPlan,
   validateReworkPlan,
   type ResolveResumePlanInput,
@@ -18,6 +19,7 @@ import {
 export type {
   BlockingBlindProjection,
   BlockingBlindStateKind,
+  IncompleteBlindSolicitHint,
   LastRunResumeHint,
   PendingReturnHoldHint,
   ResolveResumePlanInput,
@@ -196,13 +198,69 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
         ? 'consult'
         : 'single');
 
+  const bb = input.blockingBlind;
+  const isCurrentConsultBlind =
+    input.plan.template === 'consult' &&
+    stage === 'consult' &&
+    (typeof input.currentSolicitBlind === 'boolean'
+      ? input.currentSolicitBlind
+      : input.isBlindConsult === true);
+  const isCurrentSolicitPublished =
+    typeof input.currentSolicitPublished === 'boolean'
+      ? input.currentSolicitPublished
+      : exit?.anchor.broadcastPostId !== undefined;
+  // 补跑与局部 publish 共用严格资格判定：绑定当前 Q、当前盲审阶段、无已广播锚点且有效交付 V 兼容
+  const failedIncompleteMatchesCurrent = (() => {
+    if (bb?.state !== 'failed_incomplete' || bb.solicitPostId === null) return false;
+    if (input.currentQ > 0 && input.currentQ !== bb.solicitPostId) return false;
+    if (isCurrentSolicitPublished) return false;
+    if (input.currentSolicitBlind === false) return false;
+    if (exit?.anchor.broadcastPostId !== undefined) return false;
+    if (
+      exit?.anchor.stage !== undefined &&
+      exit.anchor.stage !== 'consult' &&
+      exit.anchor.stage !== 'review' &&
+      exit.anchor.stage !== 'salon_blind'
+    ) {
+      return false;
+    }
+    if (exit?.anchor.solicitPostId !== undefined) {
+      return exit.anchor.solicitPostId === bb.solicitPostId;
+    }
+    return true;
+  })();
+
   if (input.next === 'publish') {
-    const bb = input.blockingBlind;
     if (bb?.state === 'in_flight') {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审仍在途，无法公开广播。', { reason: 'blind_review_pending' });
     }
     if (bb?.state === 'failed_incomplete') {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审缺卷未齐，无法公开广播。', { reason: 'blind_review_incomplete' });
+      const hint = input.incompleteBlindSolicit;
+      if (!failedIncompleteMatchesCurrent || !hint || hint.solicitPostId !== bb.solicitPostId) {
+        throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前阶段无对应待公开的缺卷盲审。', {
+          reason: 'no_ready_blind_review',
+          details: { solicitPostId: bb.solicitPostId },
+        });
+      }
+      if (!hint.hasValidReply) {
+        throw new ContractError(ERROR_CODES.STALE_CONTROL, '盲审征询尚无有效回复，无法局部公开。', {
+          reason: 'blind_review_empty',
+          details: { solicitPostId: bb.solicitPostId },
+        });
+      }
+      return {
+        kind: 'publish',
+        next: 'publish',
+        stage: hint.stage,
+        writesWorkspace: false,
+        autoDerived: false,
+        targetMembers: Object.freeze([]),
+        ...(hint.deliveryPostId !== undefined ? { deliveryPostId: hint.deliveryPostId } : {}),
+        ...(hint.cycle !== undefined ? { cycle: hint.cycle } : {}),
+        ...(hint.round !== undefined ? { round: hint.round } : {}),
+        solicitPostId: bb.solicitPostId,
+        extraRuns,
+      };
     }
     if (!bb || bb.state !== 'ready_to_publish' || !bb.solicitPostId) {
       throw new ContractError(ERROR_CODES.STALE_CONTROL, '当前无待公开的齐卷盲审。', { reason: 'no_ready_blind_review' });
@@ -234,30 +292,19 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       blindOrMultiAsk);
   const isRealAskHuman = reason === 'ask_human' && !isInterrupted && !isFault;
 
-  // 解析当前 Q 是否为未公开的独立盲审 consult（区分盲咨三态，防止历史 failed_incomplete 污染后续已公开或开放 Q）
-  const bb = input.blockingBlind;
-  const isCurrentConsultBlind =
-    input.plan.template === 'consult' &&
-    stage === 'consult' &&
-    (typeof input.currentSolicitBlind === 'boolean'
-      ? input.currentSolicitBlind
-      : input.isBlindConsult === true);
-  const isCurrentSolicitPublished =
-    typeof input.currentSolicitPublished === 'boolean'
-      ? input.currentSolicitPublished
-      : exit?.anchor.broadcastPostId !== undefined;
-  const failedIncompleteMatchesCurrent = (() => {
-    if (bb?.state !== 'failed_incomplete') return false;
-    if (isCurrentSolicitPublished) return false;
-    if (input.currentSolicitBlind === false) return false;
-    if (exit?.anchor.solicitPostId !== undefined && bb.solicitPostId !== null) {
-      return exit.anchor.solicitPostId === bb.solicitPostId;
+  const resolveIncompleteBlindReuse = (autoDerived: boolean): ResolvedResumePlan | null => {
+    const hint = input.incompleteBlindSolicit;
+    if (!hint || !failedIncompleteMatchesCurrent) return null;
+    if (bb?.state !== 'failed_incomplete' || bb.solicitPostId !== hint.solicitPostId) return null;
+    if (
+      hint.stage !== 'consult' &&
+      hint.stage !== 'review' &&
+      hint.stage !== 'salon_blind'
+    ) {
+      return null;
     }
-    if (exit?.anchor.solicitPostId === undefined && exit?.anchor.broadcastPostId === undefined) {
-      return true;
-    }
-    return isCurrentConsultBlind || stage === 'salon_blind' || stage === 'review';
-  })();
+    return validateReuseSolicitPlan(input, targets, autoDerived, extraRuns, hint);
+  };
 
   const resolveBlindConsultRecovery = (autoDerived: boolean): ResolvedResumePlan | null => {
     if (input.plan.template !== 'consult' || stage !== 'consult') return null;
@@ -332,6 +379,8 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       : input.lastRun?.memberId;
 
   if (input.next === undefined) {
+    const reuseBlindAuto = resolveIncompleteBlindReuse(true);
+    if (reuseBlindAuto) return reuseBlindAuto;
     const blindConsultAuto = resolveBlindConsultRecovery(true);
     if (blindConsultAuto) return blindConsultAuto;
     const blindSalonAuto = resolveBlindSalonRecovery(true);
@@ -424,8 +473,10 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     throwRulingDirectionRequired(input, `无法为当前退出状态（reason=${reason || 'unknown'}）自动推导唯一后继，请显式指定 next。`);
   }
 
-  // 显式 next === 'continue'：依次映射盲咨三态、受控答复、圆桌、待评审、重试、预算恢复，兜底分支严格只读！
+  // 显式 next === 'continue'：依次映射原 Q 补缺卷、盲咨三态、受控答复、圆桌、待评审、重试、预算恢复，兜底分支严格只读！
   const nextAction: ResumeNextAction = 'continue';
+  const reuseBlindExplicit = resolveIncompleteBlindReuse(false);
+  if (reuseBlindExplicit) return reuseBlindExplicit;
   const blindConsultExplicit = resolveBlindConsultRecovery(false);
   if (blindConsultExplicit) return blindConsultExplicit;
   const blindSalonExplicit = resolveBlindSalonRecovery(false);

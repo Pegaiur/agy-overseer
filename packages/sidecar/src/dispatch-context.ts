@@ -381,24 +381,9 @@ export function resolveSourceRunFromStore(
       : detail.workspace.checkoutKey;
   }
 
-  const blindPending =
-    detail.blindPending === true ||
-    result['blindPending'] === true ||
-    binding['blindPending'] === true
-      ? true
-      : undefined;
-  const hidden =
-    detail.hidden === true || result['hidden'] === true || binding['hidden'] === true
-      ? true
-      : undefined;
-  const visible =
-    detail.hidden === true ||
-    detail.blindPending === true ||
-    result['visible'] === false ||
-    binding['visible'] === false
-      ? false
-      : undefined;
-  const isBlockedBlind = visible === false || blindPending === true || hidden === true;
+  // B1 单源 Worker 来源资格判定：基于来源 Case 的未广播盲审征询与 gather 广播事实隔离，不依赖外部 hidden 标志
+  const eligibility = store.checkRunEligibleForWorkerSource(sourceRunId);
+  const isBlockedBlind = !eligibility.eligible && eligibility.reason === 'source_blind_unpublished';
 
   return {
     runId: detail.runId,
@@ -409,9 +394,7 @@ export function resolveSourceRunFromStore(
     checkoutKey: effectiveCheckoutKey,
     ...(!isBlockedBlind && reportPath ? { reportPath } : {}),
     ...(!isBlockedBlind && runsDir ? { runsDir } : {}),
-    ...(blindPending !== undefined ? { blindPending } : {}),
-    ...(hidden !== undefined ? { hidden } : {}),
-    ...(visible !== undefined ? { visible } : {}),
+    ...(isBlockedBlind ? { blindPending: true, hidden: true, visible: false } : {}),
   };
 }
 

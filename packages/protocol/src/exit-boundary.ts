@@ -296,7 +296,10 @@ export function computeProtocolSuggestedActions(input: {
   if (exit.class === 'converged') {
     base = exit.reason === 'review_approved' ? ['close', 'resume:rework'] : ['close', 'resume'];
   } else if (exit.class === 'fault' || exit.class === 'interrupted') {
-    base = ['resume', 'close'];
+    base =
+      exit.class === 'fault' && exit.reason === 'review_incomplete'
+        ? ['resume', 'resume:review', 'close']
+        : ['resume', 'close'];
   } else {
     // needs_ruling
     const r = exit.reason;
@@ -315,7 +318,9 @@ export function computeProtocolSuggestedActions(input: {
 
     if (isReworkAmbiguity || isMultiOrBlindAsk) {
       base = ['resume:rework', 'resume:review', 'close'];
-    } else if (r === 'review_incomplete' || r === 'review_unverified') {
+    } else if (r === 'review_incomplete') {
+      base = ['resume', 'resume:review', 'close'];
+    } else if (r === 'review_unverified') {
       base = ['resume:review', 'close'];
     } else if (r === 'invalid_action' || r === 'action_parse_incomplete') {
       if (exit.anchor.stage === 'rework') {
