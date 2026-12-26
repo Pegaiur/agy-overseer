@@ -258,7 +258,7 @@ export function deriveSalonConsensusMatrix(
   const participants = nonAdvisors.length > 0 ? nonAdvisors : seats.map((s) => s.memberId);
   const participantSet = new Set(participants);
 
-  // 1. 计算真实公开轮次（对齐 case-advance-helpers.ts#extractMaxSalonPublicRound 与 writes-resume-context.ts:587-596）
+  // 1. 计算真实公开轮次（对齐 case-advance-history.ts#extractMaxSalonPublicRound 与 writes-resume-context.ts:587-596）
   let hasPublicSalonTurnPost = false;
   let maxPublicRound = 0;
   let hasSalonBlindSignal = compact.blockingBlind.blocked === true;

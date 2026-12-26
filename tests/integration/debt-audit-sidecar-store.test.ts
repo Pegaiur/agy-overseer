@@ -27,7 +27,7 @@ import {
   cleanupClosedCaseAgySessionDirs,
   sanitizeEngineLogText,
 } from '@ovsr/sidecar';
-import { extractSalonHistory } from '../../packages/sidecar/src/case-advance-helpers.ts';
+import { extractSalonHistory } from '../../packages/sidecar/src/case-advance-history.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

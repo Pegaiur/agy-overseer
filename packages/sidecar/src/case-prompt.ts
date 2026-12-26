@@ -14,7 +14,7 @@ import {
   type StaticGuideInput,
 } from '@ovsr/drivers';
 import type { CaseDetailView, PostView, StoreHandle } from '@ovsr/store';
-import type { PreparedPromptBundle } from './engine-helpers.ts';
+import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
 
 function readStringArray(value: unknown): readonly string[] | undefined {

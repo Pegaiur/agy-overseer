@@ -3,7 +3,7 @@
 import {
   ContractError, ERROR_CODES, canonicalIntent, isActiveRunStatus,
   type DriverRegistryPort, type DriverRunHandlePort, type DriverRunOutcomePort,
-  type SignalsPort, type StopEvidence, type StoreCaseControlPortResult,
+  type SignalsPort, type StoreCaseControlPortResult,
   type StoreRecoverPortResult, type StoreReleaseRunPortResult, type StoreSettlementPortResult,
   type StoreStartCasePortInput, type StoreStartCasePortResult, type WorktreeAttachment,
 } from '@ovsr/protocol';
@@ -25,16 +25,17 @@ import {
 import {
   finalizeRunDeliveryArtifacts, prepareRunBeforeDriverStart, type WorktreeManager,
 } from './dispatch-context.ts';
+import { buildDriverStartContext } from './driver-start-context.ts';
 import {
   CancelledBeforeSendAbort, REPORT_PREVIEW_LIMIT, SHUTDOWN_SIGNAL_WAIT_MS,
   STOP_SETTLEMENT_WAIT_MS, SUMMARY_PREVIEW_LIMIT,
-  buildDriverStartContext, buildEarlyExitSettlementInput, buildOutcomeSettlementInput,
+  buildEarlyExitSettlementInput, buildOutcomeSettlementInput,
   buildSettlementSignalTasks, createFsArtifactWriter,
-  flushStorePendingWakes, isValidDriverHandle, mergeStopEvidence, raceWithTimeout,
-  sanitizeDiagnosticMessage, truncateText,
+  flushStorePendingWakes, isValidDriverHandle, raceWithTimeout, truncateText,
   type EngineActivityCounts, type EngineRuntimeCounts, type MultiSettlementExtras, type RunArtifactWriter,
 } from './engine-helpers.ts';
 import { PeerInlineHub, type InlinePeerAskSuccessData, type PeerServerEndpoint } from './peer-inline.ts';
+import { RunRuntimeState } from './run-runtime-state.ts';
 
 export type { EngineActivityCounts, EngineRuntimeCounts, RunArtifactWriter } from './engine-helpers.ts';
 export type { LaunchRunRequest, StartSingleCaseLaunchMeta } from './dispatch-context.ts';
@@ -72,18 +73,9 @@ export class CaseEngine {
   readonly #peerInline: PeerInlineHub;
   readonly #activityTracker: RunActivityTracker;
 
+  readonly #runtime = new RunRuntimeState();
   readonly #runQueues = new Map<string, Promise<void>>();
-  readonly #activeHandles = new Map<string, DriverRunHandlePort>();
-  readonly #runTasks = new Map<string, Promise<void>>();
-  readonly #frozenRuns = new Set<string>();
-  readonly #frozenReasons = new Map<string, string>();
-  readonly #activeStopPromises = new Map<string, Promise<StopEvidence | null>>();
-  readonly #stopErrorsByRun = new Map<string, string>();
-  readonly #stopEvidenceByRun = new Map<string, StopEvidence>();
-  readonly #externalStopRuns = new Set<string>();
   readonly #activeStopExternalTrackers = new Map<Set<string>, ReadonlySet<string>>();
-  readonly #settlingRuns = new Set<string>();
-  readonly #stoppedDuringSettlement = new Set<string>();
   readonly #inFlightStops = new Map<
     string,
     { readonly intent: string; readonly promise: Promise<Readonly<Record<string, unknown>>> }
@@ -169,7 +161,7 @@ export class CaseEngine {
   }
 
   #assertRunEligibleToProceed(runId: string, caseId: string, segment: number): void {
-    if (this.#frozenRuns.has(runId)) throw new CancelledBeforeSendAbort(`运行 ${runId} 已收到停止冻结，取消发送。`);
+    if (this.#runtime.frozenRuns.has(runId)) throw new CancelledBeforeSendAbort(`运行 ${runId} 已收到停止冻结，取消发送。`);
     const run = this.#store.queryRunStatus(runId);
     if (!run) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`);
     if (run.instanceId !== this.#instanceId) {
@@ -184,14 +176,8 @@ export class CaseEngine {
     }
   }
 
-  #recordStopEvidence(runId: string, evidence: StopEvidence | null): void {
-    if (!evidence) return;
-    const merged = mergeStopEvidence(this.#stopEvidenceByRun.get(runId), evidence);
-    if (merged) this.#stopEvidenceByRun.set(runId, merged);
-  }
-
   #markExternalStopRun(runId: string): void {
-    this.#externalStopRuns.add(runId);
+    this.#runtime.externalStopRuns.add(runId);
     for (const [blockedSet, targets] of this.#activeStopExternalTrackers.entries()) {
       if (targets.has(runId)) blockedSet.add(runId);
     }
@@ -206,41 +192,18 @@ export class CaseEngine {
     }
   }
 
-  #dispatchHandleStop(
-    runId: string,
-    handle: DriverRunHandlePort,
-    cause: string,
-  ): Promise<StopEvidence | null> {
-    if (handle.capabilities.stop === 'external') return Promise.resolve(null);
-    const existing = this.#activeStopPromises.get(runId);
-    if (existing) return existing;
-
-    const p = (async (): Promise<StopEvidence | null> => {
-      try {
-        const evidence = await handle.stop(cause);
-        this.#recordStopEvidence(runId, evidence);
-        return evidence;
-      } catch (err) {
-        this.#stopErrorsByRun.set(runId, sanitizeDiagnosticMessage(err) ?? 'stop_failed');
-        return null;
-      }
-    })();
-    this.#activeStopPromises.set(runId, p);
-    return p;
-  }
-
   /** 父停级联中断轮内子 Run（脱离父队列，直接冻结并触发 handle.stop）。 */
   #cancelRunDirectly(runId: string, cause: string): void {
-    this.#frozenRuns.add(runId);
-    this.#frozenReasons.set(runId, cause);
+    this.#runtime.frozenRuns.add(runId);
+    this.#runtime.frozenReasons.set(runId, cause);
     try {
       this.#store.markStopping({ runId, instanceId: this.#instanceId, reason: cause });
     } catch {
       // 忽略已终态
     }
-    const handle = this.#activeHandles.get(runId);
+    const handle = this.#runtime.activeHandles.get(runId);
     if (handle && handle.capabilities.stop !== 'external') {
-      void this.#dispatchHandleStop(runId, handle, 'user_stop');
+      void this.#runtime.dispatchHandleStop(runId, handle, 'user_stop');
     }
   }
 
@@ -254,16 +217,6 @@ export class CaseEngine {
     });
     this.#pendingWakeFlushPromises.add(task);
     return task;
-  }
-
-  async #detachHandleAndDrainActiveStop(runId: string): Promise<void> {
-    this.#activeHandles.delete(runId);
-    while (true) {
-      const pending = this.#activeStopPromises.get(runId);
-      if (!pending) break;
-      await pending;
-      if (this.#activeStopPromises.get(runId) === pending) break;
-    }
   }
 
   #trackSignalEmission(promise: Promise<unknown>): void {
@@ -380,24 +333,15 @@ export class CaseEngine {
   }
 
   launchRun(req: LaunchRunRequest): Promise<void> {
-    const existing = this.#runTasks.get(req.runId);
+    const existing = this.#runtime.runTasks.get(req.runId);
     if (existing) return existing;
 
     const task = this.#executeRun(req).finally(() => {
-      this.#runTasks.delete(req.runId);
-      this.#activeHandles.delete(req.runId);
-      this.#settlingRuns.delete(req.runId);
-      this.#frozenRuns.delete(req.runId);
-      this.#frozenReasons.delete(req.runId);
-      this.#activeStopPromises.delete(req.runId);
-      this.#stopErrorsByRun.delete(req.runId);
-      this.#stopEvidenceByRun.delete(req.runId);
-      this.#externalStopRuns.delete(req.runId);
-      this.#stoppedDuringSettlement.delete(req.runId);
+      this.#runtime.cleanup(req.runId);
       this.#activityTracker.cleanup(req.runId);
       this.#peerInline?.cleanupParent(req.runId);
     });
-    this.#runTasks.set(req.runId, task);
+    this.#runtime.runTasks.set(req.runId, task);
     return task;
   }
 
@@ -450,11 +394,11 @@ export class CaseEngine {
           enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
           assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
           onActivity: (text, message, kind, meta) => {
-            if (runLifecycleClosed || !this.#runTasks.has(runId)) return;
+            if (runLifecycleClosed || !this.#runtime.runTasks.has(runId)) return;
             this.#activityTracker.record(runId, { text, message, kind, toolEvents: meta?.toolEvents });
           },
           onAfterStarted: (id, startedText) => {
-            if (runLifecycleClosed || !this.#runTasks.has(id)) return;
+            if (runLifecycleClosed || !this.#runtime.runTasks.has(id)) return;
             this.#activityTracker.reconcileAfterStarted(id, startedText);
           },
         });
@@ -469,7 +413,7 @@ export class CaseEngine {
           );
         }
         handle = candidate;
-        this.#activeHandles.set(runId, handle);
+        this.#runtime.activeHandles.set(runId, handle);
         if (handle.capabilities.stop === 'external') this.#markExternalStopRun(runId);
       } catch (err) {
         if (err instanceof CancelledBeforeSendAbort) {
@@ -484,9 +428,9 @@ export class CaseEngine {
       if (
         currentAfterStart &&
         isActiveRunStatus(currentAfterStart.status) &&
-        (this.#frozenRuns.has(runId) || currentAfterStart.status === 'stopping')
+        (this.#runtime.frozenRuns.has(runId) || currentAfterStart.status === 'stopping')
       ) {
-        void this.#dispatchHandleStop(runId, handle, 'user_stop');
+        void this.#runtime.dispatchHandleStop(runId, handle, 'user_stop');
       }
 
       let outcome: DriverRunOutcomePort;
@@ -500,7 +444,7 @@ export class CaseEngine {
       await this.#settleOutcome(req, resolvedWorktree, outcome);
     } finally {
       runLifecycleClosed = true;
-      await this.#detachHandleAndDrainActiveStop(runId);
+      await this.#runtime.detachHandleAndDrainActiveStop(runId);
     }
   }
 
@@ -517,8 +461,8 @@ export class CaseEngine {
       signals: this.#signals,
       peerInline: this.#peerInline,
       outcome,
-      recordedStopEvidence: this.#stopEvidenceByRun.get(req.runId),
-      stopError: this.#stopErrorsByRun.get(req.runId),
+      recordedStopEvidence: this.#runtime.stopEvidenceByRun.get(req.runId),
+      stopError: this.#runtime.stopErrorsByRun.get(req.runId),
       artifactPath: extras?.artifactPath ?? null,
       artifactWriteFailed: extras?.artifactWriteFailed ?? false,
       artifactErrorMsg: extras?.artifactErrorMsg,
@@ -527,8 +471,8 @@ export class CaseEngine {
       rawReport: extras?.rawReport,
       fallbackToolEvents: extras?.fallbackToolEvents,
       worktreesDir: this.#worktreesDir,
-      stoppedDuringSettlement: this.#stoppedDuringSettlement.has(req.runId),
-      isCaseStoppedOrFrozen: (id) => this.#frozenRuns.has(id),
+      stoppedDuringSettlement: this.#runtime.stoppedDuringSettlement.has(req.runId),
+      isCaseStoppedOrFrozen: (id) => this.#runtime.frozenRuns.has(id),
       pendingHandoverByCase: this.#pendingHandoverByCase,
       onCaseClosed: (cid) => this.#cleanupClosedCaseDirs(cid),
       enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
@@ -545,7 +489,7 @@ export class CaseEngine {
   ): Promise<void> {
     const safeMessage = sanitizeEngineLogText(message, 512) || reason;
     const lastActivity = this.#activityTracker.takeAndDispose(req.runId);
-    await this.#detachHandleAndDrainActiveStop(req.runId);
+    await this.#runtime.detachHandleAndDrainActiveStop(req.runId);
     if (req.isMultiMember && this.#peerInline) {
       const outcome: DriverRunOutcomePort =
         kind === 'cancelled_before_send'
@@ -576,8 +520,8 @@ export class CaseEngine {
           kind,
           reason,
           message,
-          stopEvidence: this.#stopEvidenceByRun.get(req.runId) ?? null,
-          stopError: this.#stopErrorsByRun.get(req.runId),
+          stopEvidence: this.#runtime.stopEvidenceByRun.get(req.runId) ?? null,
+          stopError: this.#runtime.stopErrorsByRun.get(req.runId),
           lastToolEvents: lastActivity?.toolEvents,
         }),
       );
@@ -595,9 +539,9 @@ export class CaseEngine {
   ): Promise<void> {
     const { runId, segment } = req;
     const lastActivity = this.#activityTracker.takeAndDispose(runId);
-    this.#settlingRuns.add(runId);
+    this.#runtime.settlingRuns.add(runId);
 
-    const pendingStopBeforeArtifact = this.#activeStopPromises.get(runId);
+    const pendingStopBeforeArtifact = this.#runtime.activeStopPromises.get(runId);
     if (pendingStopBeforeArtifact) await pendingStopBeforeArtifact;
 
     const rawReport =
@@ -626,7 +570,7 @@ export class CaseEngine {
         previousDelivery,
       });
 
-    await this.#detachHandleAndDrainActiveStop(runId);
+    await this.#runtime.detachHandleAndDrainActiveStop(runId);
 
     if (req.isMultiMember && this.#peerInline) {
       await this.#runMultiSettlement(req, outcome, {
@@ -654,8 +598,8 @@ export class CaseEngine {
           instanceId: this.#instanceId,
           current,
           outcome,
-          recordedStopEvidence: this.#stopEvidenceByRun.get(runId),
-          stopError: this.#stopErrorsByRun.get(runId),
+          recordedStopEvidence: this.#runtime.stopEvidenceByRun.get(runId),
+          stopError: this.#runtime.stopErrorsByRun.get(runId),
           artifactPath,
           artifactWriteFailed,
           artifactErrorMsg,
@@ -664,7 +608,7 @@ export class CaseEngine {
           summary,
           preview,
           rawReport: typeof outcome.reportText === 'string' ? outcome.reportText : undefined,
-          stoppedDuringSettlement: this.#stoppedDuringSettlement.has(runId),
+          stoppedDuringSettlement: this.#runtime.stoppedDuringSettlement.has(runId),
           fallbackToolEvents: lastActivity?.toolEvents,
         }),
       );
@@ -708,17 +652,9 @@ export class CaseEngine {
       store: this.#store,
       peerInline: this.#peerInline,
       stopSettlementWaitMs: this.#stopSettlementWaitMs,
-      externalStopRuns: this.#externalStopRuns,
+      runtime: this.#runtime,
       activeStopExternalTrackers: this.#activeStopExternalTrackers,
-      frozenRuns: this.#frozenRuns,
-      frozenReasons: this.#frozenReasons,
-      settlingRuns: this.#settlingRuns,
-      stoppedDuringSettlement: this.#stoppedDuringSettlement,
-      activeHandles: this.#activeHandles,
-      runTasks: this.#runTasks,
       isAdapterExternal: (adapterId) => this.#isAdapterExternal(adapterId),
-      dispatchHandleStop: (runId, handle, cause) => this.#dispatchHandleStop(runId, handle, cause),
-      getRecordedStopEvidence: (runId) => this.#stopEvidenceByRun.get(runId),
     });
   }
 
@@ -742,14 +678,14 @@ export class CaseEngine {
   }
 
   hasActiveHandle(runId: string): boolean {
-    return Boolean(runId && this.#activeHandles.has(runId));
+    return Boolean(runId && this.#runtime.activeHandles.has(runId));
   }
 
   getRuntimeCounts(): EngineRuntimeCounts {
     const pc = this.#peerInline.getRuntimeCounts();
     return {
-      activeHandles: this.#activeHandles.size,
-      runTasks: this.#runTasks.size,
+      activeHandles: this.#runtime.activeHandles.size,
+      runTasks: this.#runtime.runTasks.size,
       runQueues: this.#runQueues.size,
       pendingHandovers: this.#pendingHandoverByCase.size,
       peerGrants: pc.grants,
@@ -765,10 +701,15 @@ export class CaseEngine {
   getActivityCounts(): EngineActivityCounts {
     const storeCounts = this.#store.getActivityCounts();
     return {
-      activeRuns: Math.max(storeCounts.activeRuns, this.#runTasks.size, this.#activeHandles.size),
+      activeRuns: Math.max(
+        storeCounts.activeRuns,
+        this.#runtime.runTasks.size,
+        this.#runtime.activeHandles.size,
+      ),
       activeCases: storeCounts.activeCases,
       waitingCases: storeCounts.waitingCases,
-      inFlightTasks: this.#runTasks.size + this.#runQueues.size + this.#pendingWakeFlushPromises.size,
+      inFlightTasks:
+        this.#runtime.runTasks.size + this.#runQueues.size + this.#pendingWakeFlushPromises.size,
     };
   }
 

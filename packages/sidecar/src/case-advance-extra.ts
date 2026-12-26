@@ -13,13 +13,15 @@ import type { AdvancePlanOutcome } from '@ovsr/store';
 import {
   buildAskPeerReservation,
   buildHandoverOutcome,
-  collectDirectAskHumanReplies,
-  filterScopedPeerFailures,
   isInlinePeerChildRun,
-  mergeScopedPeerFailureAnchor,
-  parseReplyPostAction,
   type MultiSettlementPlanContext,
 } from './case-advance-helpers.ts';
+import {
+  collectDirectAskHumanReplies,
+  filterScopedPeerFailures,
+  mergeScopedPeerFailureAnchor,
+  parseReplyPostAction,
+} from './case-advance-history.ts';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
 /** 非正式只读续谈（含多人 continue / review_loop 顾问续谈）：校验同触发帖全体成员齐卷且无失败/unknown，单一来源登记 ask_human 避免重复 questionPostIds。 */
