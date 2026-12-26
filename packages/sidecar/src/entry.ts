@@ -39,6 +39,7 @@ import {
   type SourceRunRecordLike,
 } from '@ovsr/drivers';
 import { CaseEngine } from './case-engine.ts';
+import { SidecarDiagnosticsRing, type SidecarDiagnosticEntry } from './diagnostics-ring.ts';
 import {
   resolveSourceRunFromStore,
   type WorktreeManager,
@@ -80,6 +81,7 @@ export interface StartSidecarOptions {
   readonly reconcileOptions?: ReconcileCodexOptions;
   readonly openTarget?: OpenTargetExecutor;
   readonly retentionVerifier?: WorktreeRetentionVerifier;
+  readonly onDiagnostic?: (entry: SidecarDiagnosticEntry) => void;
   readonly onShutdown?: () => void;
 }
 
@@ -89,6 +91,7 @@ export interface SidecarServerHandle {
   readonly layout: RuntimeLayout;
   readonly store?: StoreHandle;
   readonly engine?: CaseEngine;
+  readonly diagnostics?: SidecarDiagnosticsRing;
   readonly pendingWakeFlush?: Promise<{ readonly emitted: number; readonly failed: number }>;
   close(): Promise<void>;
 }
@@ -160,6 +163,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
 
   const { mutex } = lockResult;
   const startedAt = new Date().toISOString();
+  const diagnostics = new SidecarDiagnosticsRing({ onRecord: options.onDiagnostic });
   const signals = options.signals ?? createSignalsStore(layout.signalsDir);
   const worktreeManager =
     options.worktreeManager ??
@@ -192,14 +196,14 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
         try {
           engine.disposeInlinePeerAsks();
         } catch {
-          // 忽略轮内排空异常
+          diagnostics.record('shutdown', 'dispose_peer_asks_failed');
         }
       }
       if (httpHandle) {
         try {
           await httpHandle.close();
         } catch {
-          // 忽略 IPC 关闭异常
+          diagnostics.record('shutdown', 'http_close_failed');
         }
       }
       cleanupOwnedRuntimeFile(layout, instanceId);
@@ -208,12 +212,12 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
         try {
           await engine.disposeAll();
         } catch {
-          // 忽略驱动释放异常
+          diagnostics.record('shutdown', 'dispose_all_failed');
         }
         try {
           await engine.flushSignals(SHUTDOWN_SIGNAL_WAIT_MS);
         } catch {
-          // 忽略信号刷盘异常
+          diagnostics.record('shutdown', 'flush_signals_failed');
         }
       }
 
@@ -221,7 +225,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
         try {
           store.close();
         } catch {
-          // 忽略数据库关闭异常
+          diagnostics.record('shutdown', 'store_close_failed');
         }
         store = null;
       }
@@ -230,7 +234,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
         try {
           legacyLockGuard.release();
         } catch {
-          // 忽略旧版锁释放异常
+          diagnostics.record('shutdown', 'legacy_lock_release_failed');
         }
         legacyLockGuard = null;
       }
@@ -272,6 +276,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       runsDir: layout.runsDir,
       worktreesDir: layout.worktreesDir,
       worktreeManager,
+      diagnostics,
     });
 
     // 启动先执行 recover({ instanceId }) 再对外发布 HTTP IPC
@@ -301,6 +306,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       driverIds,
       service,
       getActivityCounts: () => engine!.getActivityCounts(),
+      getDiagnostics: () => diagnostics.snapshot(),
       onPeerAsk: (body, ctx) =>
         engine!.handleInlinePeerAsk(body, {
           isDraining: () => httpHandle?.isDraining() === true,
@@ -330,7 +336,10 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
     writeJsonAtomic(layout.runtimeStatePath, runtime);
 
     // 发布后后台异步补发 pendingWakes .done 信号（不阻塞返回 close 句柄与 CLI 信号注册；已计入 inFlightTasks 与关停 200ms 有界等待）
-    const pendingWakeFlush = engine.flushPendingWakes().catch(() => ({ emitted: 0, failed: 0 }));
+    const pendingWakeFlush = engine.flushPendingWakes().catch(() => {
+      diagnostics.record('pending_wakes', 'wake_flush_failed');
+      return { emitted: 0, failed: 0 };
+    });
 
     return {
       reused: false,
@@ -338,6 +347,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       layout,
       store,
       engine,
+      diagnostics,
       pendingWakeFlush,
       close: performOrderedShutdown,
     };

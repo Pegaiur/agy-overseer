@@ -16,7 +16,7 @@ import {
   resolveDriverProbeTimeoutMs,
   type ProbeStopInfo,
 } from '@ovsr/platform';
-import { AcpRpcError } from './acp-transport.ts';
+import { JsonRpcError } from './json-rpc-transport.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
@@ -249,10 +249,10 @@ export function reconcileCodexRun(
       });
 
       const initRem = remainingMs();
-      if (initRem <= 0) throw new AcpRpcError('ETIMEDOUT', 'reconcile 总预算耗尽。');
+      if (initRem <= 0) throw new JsonRpcError('ETIMEDOUT', 'reconcile 总预算耗尽。');
       await initializeCodexTransport(conn.transport, initRem);
       const readRem = remainingMs();
-      if (readRem <= 0) throw new AcpRpcError('ETIMEDOUT', 'reconcile 总预算耗尽。');
+      if (readRem <= 0) throw new JsonRpcError('ETIMEDOUT', 'reconcile 总预算耗尽。');
       const rawRead = await conn.transport.request(
         'thread/read',
         { threadId, includeTurns: true },
@@ -397,10 +397,10 @@ export async function archiveCodexThread(
     });
 
     const initRem = remainingMs();
-    if (initRem <= 0) throw new AcpRpcError('ETIMEDOUT', 'archiveThread 总预算耗尽。');
+    if (initRem <= 0) throw new JsonRpcError('ETIMEDOUT', 'archiveThread 总预算耗尽。');
     await initializeCodexTransport(conn.transport, initRem);
     const archRem = remainingMs();
-    if (archRem <= 0) throw new AcpRpcError('ETIMEDOUT', 'archiveThread 总预算耗尽。');
+    if (archRem <= 0) throw new JsonRpcError('ETIMEDOUT', 'archiveThread 总预算耗尽。');
     await conn.transport.request('thread/archive', { threadId: cleanId }, { timeoutMs: archRem });
     return { ok: true, threadId: cleanId, reason: null };
   } catch (err) {

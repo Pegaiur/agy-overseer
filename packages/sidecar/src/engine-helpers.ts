@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  DoneSignalPayload,
   DriverRunHandlePort,
   DriverRunOutcomePort,
   PendingWake,
@@ -12,12 +13,12 @@ import type {
   SignalsPort,
   StopEvidence,
   StoreSettlementPortInput,
-  StoreSettlementPortResult,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
 import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import type { StoreHandle } from '@ovsr/store';
+import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
 import {
   DIAGNOSTIC_MESSAGE_MAX_CHARS,
   SETTLEMENT_REPORT_PREVIEW_LIMIT,
@@ -201,10 +202,26 @@ async function emitSingleWake(signals: SignalsPort, wake: PendingWake): Promise<
   });
 }
 
+/** 安全发射单条 .done 信号：写入失败时记录诊断环且不阻断上层流程。 */
+export function writeDoneSignalSafe(
+  signals: SignalsPort,
+  id: string,
+  payload: DoneSignalPayload,
+  onDiagnostic?: SidecarDiagnosticRecorder,
+): Promise<void> {
+  return signals.writeDone(id, payload).then(
+    () => undefined,
+    () => {
+      onDiagnostic?.('signals', 'done_signal_write_failed');
+    },
+  );
+}
+
 /** 补发全部未清除 pendingWakes，仅对发射成功的条目按 caseId 清除。 */
 export async function flushStorePendingWakes(
   store: StoreHandle,
   signals: SignalsPort,
+  onDiagnostic?: SidecarDiagnosticRecorder,
 ): Promise<{ readonly emitted: number; readonly failed: number }> {
   const entries = store.listPendingWakes();
   if (entries.length === 0) return { emitted: 0, failed: 0 };
@@ -225,6 +242,7 @@ export async function flushStorePendingWakes(
       emitted += 1;
     } catch {
       failed += 1;
+      onDiagnostic?.('pending_wakes', 'wake_signal_write_failed');
     }
   }
 
@@ -232,29 +250,40 @@ export async function flushStorePendingWakes(
     try {
       store.clearPendingWakes({ caseId, wakeKeys });
     } catch {
-      // 忽略清除失败，留待下次启动重试
+      onDiagnostic?.('pending_wakes', 'clear_pending_wakes_failed');
     }
   }
 
   return { emitted, failed };
 }
 
-/** 发射结算后 Run 级与 Case 段级 .done 信号。 */
+export interface SettlementSignalTarget {
+  readonly runId: string;
+  readonly runStatus: string;
+  readonly caseId: string;
+  readonly caseState: string;
+}
+
+/** 统一发射单发与多成员结算后的 Run 级与 Case 段级 .done 信号。 */
 export function buildSettlementSignalTasks(
   signals: SignalsPort,
-  settled: StoreSettlementPortResult,
+  settled: SettlementSignalTarget,
   segment: number,
+  onDiagnostic?: SidecarDiagnosticRecorder,
 ): Promise<unknown> {
   const endedAt = new Date().toISOString();
   const tasks: Array<Promise<unknown>> = [
-    signals
-      .writeDone(settled.runId, {
+    writeDoneSignalSafe(
+      signals,
+      settled.runId,
+      {
         v: 1,
         runId: settled.runId,
         status: settled.runStatus,
         endedAt,
-      })
-      .catch(() => {}),
+      },
+      onDiagnostic,
+    ),
   ];
 
   const caseSignalStatus =
@@ -265,14 +294,17 @@ export function buildSettlementSignalTasks(
         : null;
   if (caseSignalStatus) {
     tasks.push(
-      signals
-        .writeDone(`${settled.caseId}.s${segment}`, {
+      writeDoneSignalSafe(
+        signals,
+        `${settled.caseId}.s${segment}`,
+        {
           v: 1,
           runId: settled.runId,
           status: caseSignalStatus,
           endedAt,
-        })
-        .catch(() => {}),
+        },
+        onDiagnostic,
+      ),
     );
   }
   return Promise.all(tasks);

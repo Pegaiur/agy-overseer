@@ -38,8 +38,11 @@ import {
 import {
   REPORT_PREVIEW_LIMIT,
   SUMMARY_PREVIEW_LIMIT,
+  buildSettlementSignalTasks,
   truncateText,
+  writeDoneSignalSafe,
 } from './engine-helpers.ts';
+import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
 import { resolveOutcomeSettlement } from './settlement-diagnostics.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
@@ -276,43 +279,15 @@ export function buildLaunchRequestForStoredRun(params: {
   };
 }
 
-/** 发射多成员结算后的 Run 级与段级 .done 信号。 */
+/** 发射多成员结算后的 Run 级与段级 .done 信号（复用 engine-helpers.ts#buildSettlementSignalTasks）。 */
 export async function emitMultiSettlementSignals(
   signals: SignalsPort,
   settled: SettleAndAdvanceResult,
   segment: number,
   track: (p: Promise<unknown>) => void,
+  onDiagnostic?: SidecarDiagnosticRecorder,
 ): Promise<void> {
-  const endedAt = new Date().toISOString();
-  const tasks: Array<Promise<unknown>> = [
-    signals
-      .writeDone(settled.runId, {
-        v: 1,
-        runId: settled.runId,
-        status: settled.runStatus,
-        endedAt,
-      })
-      .catch(() => {}),
-  ];
-  const caseSignalStatus =
-    settled.caseState === 'closed'
-      ? 'completed'
-      : settled.caseState === 'waiting'
-        ? 'awaiting_human'
-        : null;
-  if (caseSignalStatus) {
-    tasks.push(
-      signals
-        .writeDone(`${settled.caseId}.s${segment}`, {
-          v: 1,
-          runId: settled.runId,
-          status: caseSignalStatus,
-          endedAt,
-        })
-        .catch(() => {}),
-    );
-  }
-  const all = Promise.all(tasks);
+  const all = buildSettlementSignalTasks(signals, settled, segment, onDiagnostic);
   track(all);
   await all;
 }
@@ -346,6 +321,7 @@ export async function settleMultiMemberRun(params: {
   readonly enqueueRunOp: <T>(runId: string, op: () => Promise<T> | T) => Promise<T>;
   readonly trackSignal: (p: Promise<unknown>) => void;
   readonly launchStoredRun: (runId: string) => void;
+  readonly onDiagnostic?: SidecarDiagnosticRecorder;
 }): Promise<void> {
   const {
     req,
@@ -373,6 +349,7 @@ export async function settleMultiMemberRun(params: {
     enqueueRunOp,
     trackSignal,
     launchStoredRun,
+    onDiagnostic,
   } = params;
 
   const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
@@ -726,16 +703,19 @@ export async function settleMultiMemberRun(params: {
     onCaseClosed?.(settled.caseId);
   }
 
-  await emitMultiSettlementSignals(signals, settled, req.segment, trackSignal);
+  await emitMultiSettlementSignals(signals, settled, req.segment, trackSignal, onDiagnostic);
   if (handoverWaited) {
-    const sig = signals
-      .writeDone(`${req.caseId}.s${req.segment}`, {
+    const sig = writeDoneSignalSafe(
+      signals,
+      `${req.caseId}.s${req.segment}`,
+      {
         v: 1,
         runId: req.runId,
         status: 'awaiting_human',
         endedAt: new Date().toISOString(),
-      })
-      .catch(() => {});
+      },
+      onDiagnostic,
+    );
     trackSignal(sig);
   }
 

@@ -4,6 +4,8 @@
 - 暂无未清算施工期非阻塞审查意见（方案双盲审全部 P0/P1 与高 ROI P2 已在开工前吸收进 `docs/plan-error-communication.md`）。
 
 ## 偏离与调整
+- **Wave 4 独立盲审收口（`gpt-expert` · 结论 `approve`）**：
+  - 零 P0 / 零 P1；吸收 P2：`wave4-transport-and-diagnostics.test.ts` 改为经真实 `handle.engine.flushSignals()` 触发 `signals.prune()` 抛错端到端验证诊断环与 `/v1/health` 接线。
 - **Wave 3 独立盲审收口（`gpt-expert`）**：
   - 修复 P0：移除 `packages/mcp/src/bin.ts` 对 `process.stdin.once('end', () => transport.close())` 的重复监听，由 `stdio-transport.ts` 独立管理输入 EOF，确保真实 CLI 入口在 stdin EOF 后已受理写请求正常回包；
   - 修复 P1-1：`stdio-transport.ts` 对未收全分隔符的 NDJSON（扣除尾部 `\r`）与 `Content-Length` 帧头（扣除尾部 `\r`/`\r\n`/`\r\n\r`）按有效内容长度校验上限，消除跨分片临界误拒；

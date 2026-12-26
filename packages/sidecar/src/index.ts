@@ -8,6 +8,14 @@ export {
 } from './entry.ts';
 
 export {
+  DEFAULT_SIDECAR_DIAGNOSTICS_CAPACITY,
+  SidecarDiagnosticsRing,
+  type SidecarDiagnosticEntry,
+  type SidecarDiagnosticRecorder,
+  type SidecarDiagnosticsRingOptions,
+} from './diagnostics-ring.ts';
+
+export {
   CaseEngine,
   type CaseEngineOptions,
   type EngineActivityCounts,

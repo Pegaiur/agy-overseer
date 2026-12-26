@@ -10,12 +10,12 @@ import {
   foldPathKey,
   isWithinRootWin,
   realpathSafe,
+  spawnManagedProcess,
   type GitExecResult,
   type PosixGroupKiller,
   type ProcessLike,
   type TaskkillExecutor,
 } from '@ovsr/platform';
-import { spawnAgyProcess } from './agy-acp.ts';
 
 /** 校验 runId 为单段安全目录名并严格锚定于 runsDir 下（拒绝路径穿越与符号链接/Junction）。 */
 export function resolveAnchoredRunArchiveDir(
@@ -129,7 +129,7 @@ export function execGitManaged(
   const stopBudgetMs = Math.max(50, Math.floor(options.stopBudgetMs ?? DEFAULT_GIT_STOP_BUDGET_MS));
   const timeoutMs = Math.max(1, Math.floor(options.timeoutMs));
   const env = buildSafeGitEnv(options.baseEnv);
-  const spawnImpl = options.spawnFn ?? spawnAgyProcess;
+  const spawnImpl = options.spawnFn ?? spawnManagedProcess;
 
   return new Promise<GitExecResult>((resolve) => {
     let child: ChildProcess;

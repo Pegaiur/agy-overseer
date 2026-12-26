@@ -10,7 +10,7 @@ import {
   type ErrorCode,
   type PluginProfile,
 } from '@ovsr/protocol';
-import { INSTANCE_ID_HEADER, PROFILE_HEADER } from '@ovsr/platform';
+import { INSTANCE_ID_HEADER, PROFILE_HEADER, type SidecarDiagnosticEntry } from '@ovsr/platform';
 import { STORE_SCHEMA_VERSION } from '@ovsr/store';
 import type { EngineActivityCounts } from './case-engine.ts';
 import type { SidecarCallRequest, SidecarService } from './service.ts';
@@ -35,6 +35,7 @@ export interface SidecarHttpServerOptions {
   readonly driverIds: readonly string[];
   readonly service: SidecarService;
   readonly getActivityCounts: () => EngineActivityCounts;
+  readonly getDiagnostics?: () => readonly SidecarDiagnosticEntry[];
   readonly onPeerAsk?: (
     body: Record<string, unknown>,
     ctx: { readonly signal: AbortSignal },
@@ -339,6 +340,7 @@ export async function createSidecarHttpServer(
     if (req.method === 'GET' && (urlPath === '/v1/health' || urlPath === '/health')) {
       if (!draining) armIdleTimer();
       const counts = getActivityCounts();
+      const diagnostics = options.getDiagnostics?.();
       sendJson(res, 200, {
         ok: true,
         ready: !draining,
@@ -348,6 +350,7 @@ export async function createSidecarHttpServer(
         waitingCases: counts.waitingCases,
         ipcMajor: IPC_MAJOR,
         features: SIDECAR_FEATURES,
+        ...(diagnostics && diagnostics.length > 0 ? { diagnostics } : {}),
         version: OVERSEER_VERSION,
         instanceId,
         profile,

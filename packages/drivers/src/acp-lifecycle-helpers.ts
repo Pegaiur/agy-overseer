@@ -10,10 +10,10 @@ import {
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
-  AcpRpcError,
-  type AcpTransport,
+  JsonRpcError,
   type JsonRpcRequestMessage,
-} from './acp-transport.ts';
+  type JsonRpcTransport,
+} from './json-rpc-transport.ts';
 import { getAcpConfigSnapshot, type AcpSessionState } from './acp-session.ts';
 import {
   evaluateAcpPermissionRequest,
@@ -182,7 +182,7 @@ function isUserCancelCause(cause: string | null): boolean {
 }
 
 function isServerAcpRpcError(err: Error | null): boolean {
-  return err instanceof AcpRpcError && typeof err.code === 'number';
+  return err instanceof JsonRpcError && typeof err.code === 'number';
 }
 
 function getMeaningfulStopCause(cause: string | null): string | null {
@@ -650,7 +650,7 @@ export function mergeAcpResultWarnings(
 }
 
 export interface DispatchAcpServerRequestInput {
-  readonly transport: AcpTransport;
+  readonly transport: JsonRpcTransport;
   readonly req: JsonRpcRequestMessage;
   readonly expectedSessionId: string | null;
   readonly sessionId: string | null;

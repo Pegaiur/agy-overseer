@@ -47,6 +47,13 @@ export interface SidecarRuntimeInfo {
   readonly startedAt: string;
 }
 
+export interface SidecarDiagnosticEntry {
+  readonly source: string;
+  readonly reason: string;
+  readonly count: number;
+  readonly lastAt: string;
+}
+
 export interface SidecarHealthPayload {
   readonly ok: boolean;
   readonly ready?: boolean;
@@ -55,6 +62,7 @@ export interface SidecarHealthPayload {
   readonly activeCases?: number;
   readonly waitingCases?: number;
   readonly features?: readonly string[];
+  readonly diagnostics?: readonly SidecarDiagnosticEntry[];
   readonly instanceId: string;
   readonly ipcMajor: number;
   readonly profile: PluginProfile;

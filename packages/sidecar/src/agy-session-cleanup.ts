@@ -51,6 +51,7 @@ export function cleanupClosedCaseAgySessionDirs(params: {
   readonly caseId: string;
   readonly worktreesDir?: string;
   readonly platform?: NodeJS.Platform;
+  readonly onCleanupError?: () => void;
 }): AgySessionCleanupResult {
   const { store, caseId, worktreesDir } = params;
   const platform = params.platform ?? process.platform;
@@ -132,6 +133,7 @@ export function cleanupClosedCaseAgySessionDirs(params: {
       removedDirs.push(realDir);
     } catch {
       skippedDirs.push(absDir);
+      params.onCleanupError?.();
     }
   }
 

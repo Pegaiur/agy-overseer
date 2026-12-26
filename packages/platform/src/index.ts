@@ -36,9 +36,15 @@ export {
   type IpcReloadResult,
   type IpcRequestOptions,
   type IpcResponse,
+  type SidecarDiagnosticEntry,
   type SidecarHealthPayload,
   type SidecarRuntimeInfo,
 } from './ipc.ts';
+
+export {
+  spawnManagedProcess,
+  type ManagedSpawnOptions,
+} from './spawn-process.ts';
 
 export {
   runDoctor,

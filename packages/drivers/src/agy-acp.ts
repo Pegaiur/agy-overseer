@@ -1,6 +1,6 @@
 // packages/drivers/src/agy-acp.ts — 首个真实驱动 agy-acp（ACP 握手、Windows .cmd 启动、归属校验、图片与原生 Wire 用量）
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,7 @@ import {
   probeWorkspace,
   realpathSafe,
   resolveExecutable,
+  spawnManagedProcess,
   type ProbeStopInfo,
 } from '@ovsr/platform';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
@@ -112,47 +113,8 @@ export function buildAgyAcpArgs(geminiDir: string): readonly string[] {
   ];
 }
 
-function quoteWinCmdArg(arg: string): string {
-  if (/[\x00\r\n]/.test(arg)) {
-    throw new Error('Windows 批处理启动参数禁止包含 NUL/CR/LF 控制字符。');
-  }
-  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
-  return `"${escaped}"`;
-}
-
-/** Windows Node 22+ 安全拉起 .cmd/.bat 目标：经 cmd.exe /d /s /c 与 windowsVerbatimArguments，兼容 taskkill /T /F。 */
-export function spawnAgyProcess(
-  command: string,
-  args: readonly string[],
-  options: {
-    readonly cwd: string;
-    readonly env: Record<string, string>;
-    readonly windowsHide: boolean;
-    readonly platform?: NodeJS.Platform;
-  },
-): ChildProcess {
-  const platform = options.platform ?? process.platform;
-  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(command)) {
-    const comspec = options.env['ComSpec'] ?? options.env['COMSPEC'] ?? 'cmd.exe';
-    const cmdLine = `"${quoteWinCmdArg(command)}${args.length > 0 ? ` ${args.map(quoteWinCmdArg).join(' ')}` : ''}"`;
-    return spawn(comspec, ['/d', '/s', '/c', cmdLine], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: options.windowsHide,
-      windowsVerbatimArguments: true,
-    });
-  }
-
-  return spawn(command, [...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: options.windowsHide,
-    // POSIX 建立独立进程组，确保 process-tree.ts 的 kill(-pid, ...) 可精准强杀整个进程树
-    detached: platform !== 'win32',
-  });
-}
+/** 兼容别名：指向 @ovsr/platform#spawnManagedProcess（保持 Windows .cmd/.bat 与 POSIX 独立进程组语义完全一致）。 */
+export const spawnAgyProcess = spawnManagedProcess;
 
 function parsePersistentSessionKey(
   sessionKey: string | undefined,
