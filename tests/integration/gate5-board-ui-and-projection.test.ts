@@ -231,7 +231,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
 
     const boardEl = domEnv.root.querySelector('[data-renderer="react19"]');
     assert.ok(boardEl, '必须通过 mountReactBoard 真实渲染 data-renderer="react19"');
-    assert.equal(boardEl.getAttribute('data-layout'), 'wide');
+    assert.ok(domEnv.root.querySelector('[data-active-grid="true"]'), '应渲染活跃多列网格画布');
 
     // 验证 4 类 data-exit-class 卡片全部正确渲染
     for (const [cid, expectedClass] of [

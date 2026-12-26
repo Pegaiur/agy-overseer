@@ -180,20 +180,24 @@ test('回归 2：去遮罩后直接提取最新 ask_human.question（含 parsedA
   );
 });
 
-test('回归 3：onhostcontextchanged 增量切主题与同侧容器尺寸变更不触发无谓重排，仅跨 920px 断点提交状态', async () => {
+test('回归 3：onhostcontextchanged 增量切主题与容器尺寸变更原地生效不触发无谓重排，仅宿主能力变化提交状态', async () => {
   let storedHostCtx: HostContextLike = {
     theme: 'light',
     containerDimensions: { width: 800 },
   };
+  let allowModelContext = false;
   const app: McpAppLike = {
     async connect() {
       return {};
     },
     getHostCapabilities() {
-      return {};
+      return allowModelContext ? { updateModelContext: {} } : {};
     },
     getHostContext() {
       return storedHostCtx;
+    },
+    async updateModelContext() {
+      return { ok: true };
     },
   };
 
@@ -209,17 +213,19 @@ test('回归 3：onhostcontextchanged 增量切主题与同侧容器尺寸变更
     assert.equal(getCommitCount(), commitsAfterMount, '纯主题变更原地更新，无需触发控制器状态提交');
     assert.equal(Object.is(controller.getSnapshot(), snapBefore), true);
 
-    // 同侧宽度缩放（800 -> 860，未跨 920px 断点）不重排
+    // 任意容器宽度缩放（800 -> 860 -> 1280）由 CSS Grid 与 Popover 局部几何响应，不触发控制器状态提交
     storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 860 } };
     app.onhostcontextchanged?.({ containerDimensions: { width: 860 } });
-    assert.equal(getCommitCount(), commitsAfterMount, '同侧宽度变化不得触发重排');
+    win.innerWidth = 1280;
+    storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 1280 } };
+    app.onhostcontextchanged?.({ containerDimensions: { width: 1280 } });
+    assert.equal(getCommitCount(), commitsAfterMount, '纯容器宽度缩放不得触发控制器重排');
 
-    // 跨越 920px 断点时才提交并切宽屏
-    win.innerWidth = 980;
-    storedHostCtx = { ...storedHostCtx, containerDimensions: { width: 980 } };
-    app.onhostcontextchanged?.({ containerDimensions: { width: 980 } });
-    assert.equal(getCommitCount(), commitsAfterMount + 1, '跨越 >=920px 断点才触发布局重排');
-    assert.equal(controller.getSnapshot().isWideLayout, true);
+    // 宿主 updateModelContext 能力变化时才提交状态
+    allowModelContext = true;
+    app.onhostcontextchanged?.({ containerDimensions: { width: 1280 } });
+    assert.equal(getCommitCount(), commitsAfterMount + 1, '宿主能力变化时才提交状态');
+    assert.equal(controller.getSnapshot().canUpdateModelContext, true);
   } finally {
     cleanup();
   }

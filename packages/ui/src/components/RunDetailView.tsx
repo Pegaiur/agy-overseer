@@ -1,4 +1,4 @@
-// packages/ui/src/components/RunDetailView.tsx — Run 详情（窄栏防失明返回条、4 语义 Tab、fileView 与 Diff）
+// packages/ui/src/components/RunDetailView.tsx — Run 详情（4 语义 Tab、fileView 与着色 Diff）
 
 import { useState } from 'react';
 import type { BoardRunDetailProjection, BoardRunProjection } from '@ovsr/protocol/ui';
@@ -20,7 +20,7 @@ import {
 } from '../run-observability.ts';
 import { artifactBufferKey, type BoardRunTab, type BoardViewSnapshot } from '../state-store.ts';
 import { DiffViewer } from './DiffViewer.tsx';
-import { LiveElapsed, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
+import { LiveElapsed, copyPlainText } from './live-clock.tsx';
 import {
   ReviewBasisBadgeBar,
   RunDiffEmptyPanel,
@@ -73,23 +73,12 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
     setToolEventsOverride(null);
   }
 
-  const drillBar = (
-    <NarrowDrillBar
-      kind="run"
-      backLabel={snapshot.originCaseId ? '← 返回所属协作' : '← 返回列表'}
-      crumb={snapshot.originCaseId ? `${snapshot.originCaseId} › ${runId}` : runId}
-      snapshot={snapshot}
-      onBack={() => controller.goBackNarrow()}
-    />
-  );
-
   if (!run) {
     return (
       <div className="ov-run-detail" data-detail-run-id={runId}>
-        {drillBar}
         <div className="ov-detail-body">
           <div className="ov-detail-empty">
-            {snapshot.detailError ? '运行详情加载失败，请返回列表或重试。' : '运行详情加载中…'}
+            {snapshot.detailError ? '运行详情加载失败，请关闭浮层或重试。' : '运行详情加载中…'}
             {snapshot.detailError ? (
               <div style={{ marginTop: 8 }}>
                 <button
@@ -190,9 +179,7 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
 
   return (
     <div className="ov-run-detail" data-detail-run-id={run.runId}>
-      {drillBar}
-
-      <div className="ov-detail-sticky">
+      <div className="ov-detail-head">
         <div className="ov-detail-top">
           <div className="ov-detail-title-group">
             <div className="ov-detail-title-line">
@@ -252,22 +239,22 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
             ) : null}
           </div>
         </div>
+      </div>
 
-        <div className="ov-tabbar" role="tablist" aria-label="运行详情视图">
-          {RUN_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={snapshot.activeRunTab === tab.id}
-              data-run-tab={tab.id}
-              className={`ov-tab-item${snapshot.activeRunTab === tab.id ? ' is-active' : ''}`}
-              onClick={() => controller.setRunTab(tab.id)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+      <div className="ov-tabbar" role="tablist" aria-label="运行详情视图">
+        {RUN_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={snapshot.activeRunTab === tab.id}
+            data-run-tab={tab.id}
+            className={`ov-tab-item${snapshot.activeRunTab === tab.id ? ' is-active' : ''}`}
+            onClick={() => controller.setRunTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
       <div className="ov-detail-body">

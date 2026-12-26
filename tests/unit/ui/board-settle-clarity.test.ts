@@ -451,7 +451,7 @@ test('A-06：entryPriorityRank 4 档泳道排序（需处置 waiting=0 -> runnin
       showAllHistory: false,
     });
     assert.deepEqual(
-      lanes.activeLanes[0]!.entries.map((e) => e.id),
+      lanes.activeCards.map((c) => c.entry.id),
       ['c-conv-with-unk', 'c-needs-ruling', 'c-fault', 'c-running', 'c-conv-quiet', 'c-int-quiet'],
       `${viewMode} 视图必须严格遵守 4 档排序：需处置 waiting -> running -> 静默 waiting`,
     );
@@ -466,7 +466,6 @@ test('A-06：entryPriorityRank 4 档泳道排序（需处置 waiting=0 -> runnin
 test('A-05 / C-03 / B-05(UI)：LiveTime「前缀于」与 title、静态芯片与详情按钮分离、零活跃停控隐藏及盲审 Run 详情零 reason 泄漏', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const nowIso = '2026-12-26T03:38:14.000Z';
   const liveClock = ui.createLiveClock(Date.parse(nowIso));
 
@@ -587,7 +586,7 @@ test('盲审补测：陈旧尾页 running Run 不得在 mixed 视图把静默 wa
       showAllHistory: false,
     });
     assert.deepEqual(
-      lanes.activeLanes[0]!.entries.map((e) => e.id),
+      lanes.activeCards.map((c) => c.entry.id),
       [liveRunningCase.caseId, quietWaitingCase.caseId],
       `${viewMode} 视图必须统一按权威 activeRunCount 分档，陈旧尾页 running Run 不可将静默 waiting 升到 running 之上`,
     );

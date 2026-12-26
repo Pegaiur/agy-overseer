@@ -1,7 +1,6 @@
 // packages/ui/src/primitives.ts — 纯浏览器原语统一出口（向后兼容汇聚 host-bridge / blind-visibility / formatters）
 
 export {
-  WIDE_LAYOUT_BREAKPOINT_PX,
   applyHostThemeAndStyles,
   openAuxFileView,
   toFileUri,

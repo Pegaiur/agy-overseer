@@ -1,16 +1,13 @@
-// packages/ui/src/board-lifecycle.ts — 统一看板宿主回调、轮询、布局断点与清理生命周期
+// packages/ui/src/board-lifecycle.ts — 统一看板宿主回调、轮询与清理生命周期
 
 import type { BoardController } from './controller.ts';
 import { isActiveRun } from './formatters.ts';
 import {
-  WIDE_LAYOUT_BREAKPOINT_PX,
   applyHostThemeAndStyles,
   hasUpdateModelContextCapability,
-  type HostContextLike,
   type McpAppLike,
   type UiDocumentLike,
   type UiElementLike,
-  type UiResizeObserverLike,
   type UiWindowLike,
 } from './host-bridge.ts';
 import type { BoardState } from './state-store.ts';
@@ -43,27 +40,6 @@ export interface BoardMountEnvOptions {
   readonly root?: UiElementLike | null;
   readonly doc?: UiDocumentLike;
   readonly win?: UiWindowLike;
-}
-
-export function readViewportWidth(
-  win: UiWindowLike | undefined,
-  doc: UiDocumentLike | undefined,
-  root: UiElementLike | null | undefined,
-  hostCtx?: HostContextLike,
-): number {
-  const candidates = [
-    root?.clientWidth,
-    win?.innerWidth,
-    doc?.documentElement?.clientWidth,
-    hostCtx?.containerDimensions?.width,
-    hostCtx?.containerDimensions?.maxWidth,
-  ];
-  for (const w of candidates) {
-    if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
-      return w;
-    }
-  }
-  return 0;
 }
 
 /** 解析看板挂载所需的文档、窗口、根元素与宿主应用实例。 */
@@ -102,14 +78,14 @@ export interface AttachBoardLifecycleParams {
 }
 
 /**
- * 统一绑定看板宿主回调、可见性刷新、resize / ResizeObserver 断点监听、3s 轮询与 1s 耗时 tick，
+ * 统一绑定看板宿主回调、可见性刷新、3s 轮询与 1s 耗时 tick，
  * 完成 connect() 与首屏同步后返回幂等 cleanup()，消除 index.ts 与 react-mount.tsx 双份漂移。
  */
 export async function attachBoardLifecycle(
   params: AttachBoardLifecycleParams,
 ): Promise<() => void> {
   const {
-    env: { app, doc, win, root },
+    env: { app, doc, win },
     state,
     controller,
     isDisposed,
@@ -140,14 +116,7 @@ export async function attachBoardLifecycle(
     } else if (cachedCtx) {
       applyHostThemeAndStyles(cachedCtx, doc);
     }
-    // 容器尺寸等布局上下文仍与宿主缓存合并，防止局部变更（如仅 { theme: 'dark' }）丢失既有容器尺寸
-    const mergedCtx: HostContextLike = {
-      ...(cachedCtx ?? {}),
-      ...(ctx ?? {}),
-    };
-    const nextWide = readViewportWidth(win, doc, root, mergedCtx) >= WIDE_LAYOUT_BREAKPOINT_PX;
     controller.syncHostState({
-      isWideLayout: nextWide,
       canUpdateModelContext: hasUpdateModelContextCapability(app),
     });
   };
@@ -164,28 +133,7 @@ export async function attachBoardLifecycle(
     }
   };
 
-  const syncLayoutWidth = (): void => {
-    if (isDisposed()) return;
-    const nextWide =
-      readViewportWidth(win, doc, root, app.getHostContext?.()) >= WIDE_LAYOUT_BREAKPOINT_PX;
-    controller.syncHostState({ isWideLayout: nextWide });
-  };
-
   doc.addEventListener?.('visibilitychange', onVisibilityChange);
-  win?.addEventListener?.('resize', syncLayoutWidth);
-
-  const ResizeObserverCtor =
-    win?.ResizeObserver ??
-    (globalThis as unknown as {
-      ResizeObserver?: new (callback: () => void) => UiResizeObserverLike;
-    }).ResizeObserver;
-  let resizeObserver: UiResizeObserverLike | null = null;
-  if (typeof ResizeObserverCtor === 'function') {
-    resizeObserver = new ResizeObserverCtor(() => {
-      syncLayoutWidth();
-    });
-    resizeObserver.observe(root);
-  }
 
   const scheduleInterval =
     win?.setInterval?.bind(win) ?? globalThis.setInterval.bind(globalThis);
@@ -223,9 +171,6 @@ export async function attachBoardLifecycle(
     cancelInterval(pollTimer as ReturnType<typeof setInterval>);
     cancelInterval(tickTimer as ReturnType<typeof setInterval>);
     doc.removeEventListener?.('visibilitychange', onVisibilityChange);
-    win?.removeEventListener?.('resize', syncLayoutWidth);
-    resizeObserver?.disconnect();
-    resizeObserver = null;
     app.ontoolinput = undefined;
     app.ontoolresult = undefined;
     app.onhostcontextchanged = undefined;
@@ -252,7 +197,6 @@ export async function attachBoardLifecycle(
   const synced = controller.syncHostState({
     hasServerTools: Boolean(hostCaps?.serverTools) && typeof app.callServerTool === 'function',
     canUpdateModelContext: hasUpdateModelContextCapability(app),
-    isWideLayout: readViewportWidth(win, doc, root, hostCtx) >= WIDE_LAYOUT_BREAKPOINT_PX,
   });
   if (!synced) {
     onInitialUnsynced?.();

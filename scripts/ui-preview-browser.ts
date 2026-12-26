@@ -67,6 +67,8 @@ interface MutableScenario {
   workerWarnings?: string[];
 }
 
+const PREVIEW_WIDTH_PRESETS = [1440, 1200, 760, 420, 340] as const;
+
 /** 浏览器端离线预览引导入口（由 scripts/ui-preview.ts 经 esbuild 静态导入打包，零服务零持久化）。 */
 export function bootstrapPreviewBrowser(
   mountBoardFn: (options?: MountBoardOptions) => Promise<() => void>,
@@ -87,7 +89,7 @@ export function bootstrapPreviewBrowser(
 
     let activeScenarioId = scenarios[0]!.id;
     let activePresetId = themePresets[0]!.id;
-    let activeWidthPx = 1280;
+    let activeWidthPx: number = 1200;
     let activeContextMode: 'aux_pane' | 'global' = 'aux_pane';
     let currentCleanup: (() => void) | null = null;
     let currentApp: McpAppLike | null = null;
@@ -344,13 +346,12 @@ export function bootstrapPreviewBrowser(
       scenarioSelect.value = activeScenarioId;
       for (const [id, btn] of scenarioBtns.entries()) btn.setAttribute('aria-pressed', String(id === activeScenarioId));
       for (const [id, btn] of themeBtns.entries()) btn.setAttribute('aria-pressed', String(id === activePresetId));
-      wideBtn.setAttribute('aria-pressed', String(activeWidthPx >= 920));
-      narrowBtn.setAttribute('aria-pressed', String(activeWidthPx < 920));
+      for (const [widthPx, btn] of widthBtns.entries()) btn.setAttribute('aria-pressed', String(activeWidthPx === widthPx));
       auxCtxBtn.setAttribute('aria-pressed', String(activeContextMode === 'aux_pane'));
       globalCtxBtn.setAttribute('aria-pressed', String(activeContextMode === 'global'));
       const scHint = scenarios.find((s) => s.id === activeScenarioId)?.hint ?? '';
       const preset = getActivePreset();
-      hintEl.textContent = `[主题：${preset.description}] ${scHint}`;
+      hintEl.textContent = `[主题：${preset.description} · 视口 ${activeWidthPx}px] ${scHint}`;
     };
 
     const applyContextMode = (mode: 'aux_pane' | 'global'): void => {
@@ -453,13 +454,18 @@ export function bootstrapPreviewBrowser(
       themeBar.appendChild(btn);
     }
 
-    const wideBtn = makeBtn({ 'data-preview-width-btn': '1280' }, '宽屏 1280px', () => applyWidth(1280));
-    const narrowBtn = makeBtn({ 'data-preview-width-btn': '420' }, '窄栏 420px', () => applyWidth(420));
+    const widthBtns = new Map<number, PreviewEl>();
+    const widthBar = el('div', { class: 'ov-preview-actions', role: 'group', 'aria-label': '视口宽度预设' });
+    for (const widthPx of PREVIEW_WIDTH_PRESETS) {
+      const btn = makeBtn({ 'data-preview-width-btn': String(widthPx) }, `${widthPx}px`, () => applyWidth(widthPx));
+      widthBtns.set(widthPx, btn);
+      widthBar.appendChild(btn);
+    }
     const auxCtxBtn = makeBtn({ 'data-preview-context-mode': 'aux_pane' }, 'aux_pane (可挂载)', () => applyContextMode('aux_pane'));
     const globalCtxBtn = makeBtn({ 'data-preview-context-mode': 'global' }, 'global (仅复制)', () => applyContextMode('global'));
     const resetBtn = makeBtn({ 'data-preview-action': 'reset' }, '重置状态', () => { void mountScenario(activeScenarioId); });
     const controlsGroup = el('div', { class: 'ov-preview-actions' });
-    for (const ctrl of [scenarioSelect, wideBtn, narrowBtn, auxCtxBtn, globalCtxBtn, resetBtn]) controlsGroup.appendChild(ctrl);
+    for (const ctrl of [scenarioSelect, widthBar, auxCtxBtn, globalCtxBtn, resetBtn]) controlsGroup.appendChild(ctrl);
     topRow.appendChild(controlsGroup);
 
     const hintEl = el('p', { class: 'ov-preview-hint', 'data-preview-hint': 'true' }, '');

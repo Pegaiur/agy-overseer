@@ -128,7 +128,8 @@ function computeHeightThresholds(stageHeight: number): {
   const viewportCap = Math.max(120, Math.floor(safeH - POPOVER_EDGE_PAD * 2));
   const maxPopH = Math.min(viewportCap, Math.max(240, Math.round(safeH * 0.82)));
   const minTopFlipH = Math.min(240, minComfortH);
-  const minFallbackBottomH = Math.min(160, Math.round(safeH * 0.4));
+  // 矮/窄画布（如 340×400）下避免落入 <220px 的局促窄缝，不足阈值直接降级 floating 获得 ~82% 阅读高度
+  const minFallbackBottomH = Math.min(220, Math.round(safeH * 0.55));
   return { minComfortH, maxPopH, minTopFlipH, minFallbackBottomH };
 }
 

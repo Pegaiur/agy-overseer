@@ -1,13 +1,11 @@
-// packages/ui/src/components/live-clock.tsx — 1s 轻量级叶子时间订阅、窄栏防失明返回条与安全剪贴板复制辅助
+// packages/ui/src/components/live-clock.tsx — 1s 轻量级叶子时间订阅与安全剪贴板复制辅助
 
 import { createContext, useContext, useSyncExternalStore } from 'react';
 import {
   formatClockOrDate,
   formatElapsed,
   formatLocalDateTime,
-  resolveUnresolvedRunIds,
 } from '../formatters.ts';
-import type { BoardViewSnapshot } from '../state-store.ts';
 
 export interface LiveClockStore {
   subscribe(listener: () => void): () => void;
@@ -98,56 +96,6 @@ export function LiveTime({ iso, prefix = '', className = 'ov-time' }: LiveTimePr
     >
       {text}
     </span>
-  );
-}
-
-/** 窄栏推入式详情顶部粘性返回条 + 防失明全局告警徽章（待决 N / ⚠ 占位 M）。 */
-export function NarrowDrillBar({
-  kind,
-  backLabel,
-  crumb,
-  snapshot,
-  onBack,
-}: {
-  readonly kind: 'case' | 'run';
-  readonly backLabel: string;
-  readonly crumb: string;
-  readonly snapshot: BoardViewSnapshot;
-  readonly onBack: () => void;
-}) {
-  if (snapshot.isWideLayout) return null;
-  const waiting =
-    snapshot.waitingCaseCount ?? snapshot.cases.filter((c) => c.state === 'waiting').length;
-  let unknown = snapshot.unresolvedUnknownCount;
-  if (unknown === null) {
-    const ids = new Set<string>();
-    for (const r of snapshot.runs) {
-      if (r.status === 'unknown' && !r.releasedAt) ids.add(r.runId);
-    }
-    for (const c of snapshot.cases) {
-      for (const id of resolveUnresolvedRunIds(c)) ids.add(id);
-    }
-    unknown = ids.size;
-  }
-
-  return (
-    <div className="ov-drill-bar" data-drill-bar={kind}>
-      <div className="ov-drill-left">
-        <button
-          type="button"
-          className="ov-btn ov-btn-ghost ov-back-btn"
-          data-action="narrow-back"
-          onClick={onBack}
-        >
-          {backLabel}
-        </button>
-        <span className="ov-crumb">{crumb}</span>
-      </div>
-      <div className="ov-drill-alerts" title="全局待处理与未停稳占位防失明提示">
-        {waiting > 0 ? <span className="ov-badge ov-tone-amber">待决 {waiting}</span> : null}
-        {unknown > 0 ? <span className="ov-badge ov-tone-red">⚠ 占位 {unknown}</span> : null}
-      </div>
-    </div>
   );
 }
 

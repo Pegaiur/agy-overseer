@@ -533,10 +533,12 @@ test('传递盲审统一判定、同段 publish 自动解封 Run 详情、返回
   const snapPub = controller.getSnapshot();
   assert.equal(snapPub.caseDetails['case-pub-1']?.revision, 3);
 
-  // 3. 点击「返回所属协作」必须保留离开 Case 前的 timeline Tab，而非重置为 overview
-  controller.goBackNarrow();
+  // 3. 点击「返回所属协作」必须保留离开 Case 前的 timeline Tab，而非重置为 overview，且锚点保持在原 Case
+  assert.equal(snapPub.detailAnchorKey, 'case:case-pub-1');
+  controller.goBackDetail();
   await new Promise((r) => setTimeout(r, 20));
   const snapBack = controller.getSnapshot();
   assert.deepEqual(snapBack.selected, { kind: 'case', id: 'case-pub-1' });
+  assert.equal(snapBack.detailAnchorKey, 'case:case-pub-1');
   assert.equal(snapBack.activeCaseTab, 'timeline');
 });

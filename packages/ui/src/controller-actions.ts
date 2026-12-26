@@ -394,11 +394,13 @@ export function createBoardActionHandlers(
         : fromCaseId
           ? state.activeCaseTab
           : null;
-    // Run / Case 单选互斥
+    // Run / Case 单选互斥；从 Case 钻入子 Run 时保持锚点停留在原 Case 卡，防止 Popover 跳动
     state.selected = { kind: 'run', id: runId };
+    state.detailAnchorKey = fromCaseId
+      ? (state.detailAnchorKey ?? `case:${fromCaseId}`)
+      : `run:${runId}`;
     state.originCaseId = fromCaseId;
     state.originCaseTab = savedCaseTab;
-    state.narrowDetailOpen = true;
     state.detailError = null;
     if (isDifferentRun) {
       state.activeRunTab = 'overview';
@@ -431,9 +433,9 @@ export function createBoardActionHandlers(
     const isDifferentCase = state.selected?.kind !== 'case' || state.selected.id !== caseId;
     // Run / Case 单选互斥
     state.selected = { kind: 'case', id: caseId };
+    state.detailAnchorKey = `case:${caseId}`;
     state.originCaseId = null;
     state.originCaseTab = null;
-    state.narrowDetailOpen = true;
     state.detailError = null;
     if (opts?.preserveTab) {
       state.activeCaseTab = opts.preserveTab;

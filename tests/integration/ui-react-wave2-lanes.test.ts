@@ -201,20 +201,24 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
     cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
 
     await waitForDomCondition(
-      () => Boolean(env.root.querySelector(`[data-active-lane="conv:${currConv}"]`)),
-      '渲染活跃根会话泳道',
+      () => Boolean(env.root.querySelector('[data-active-grid="true"]')),
+      '渲染活跃跨会话多列网格',
     );
 
-    // 1. 活跃区：本会话高亮置顶，且泳道头展示 OVSR 内部标题与短 ID
-    const activeLaneEls = env.root.querySelectorAll('[data-active-lane]');
+    // 1. 活跃区：跨会话平铺为 .ov-card-grid，本会话高亮置顶且每卡顶部展示紧凑会话眉标
+    const activeGridEl = env.root.querySelector('[data-active-grid="true"]')!;
+    const activeEyebrows = activeGridEl.querySelectorAll('[data-card-eyebrow]');
+    assert.ok(activeEyebrows.length >= 3);
     assert.deepEqual(
-      activeLaneEls.map((el) => el.getAttribute('data-active-lane')),
-      [`conv:${currConv}`, `conv:${otherConv}`],
+      activeEyebrows.map((el) => el.getAttribute('data-card-eyebrow')),
+      [`conv:${currConv}`, `conv:${currConv}`, `conv:${otherConv}`, `conv:${otherConv}`],
+      '本会话活跃卡片必须严格排在其他 OVSR 会话活跃卡片之前',
     );
-    assert.equal(activeLaneEls[0]!.getAttribute('data-current-conv'), 'true');
-    const currActiveText = activeLaneEls[0]!.collectText();
-    assert.ok(currActiveText.includes('本会话') && currActiveText.includes('本会话活跃评审任务'));
-    assert.ok(currActiveText.includes('#conv-cur') && currActiveText.includes('运行中'));
+    assert.equal(activeEyebrows[0]!.getAttribute('data-current-conv'), 'true');
+    const currEyebrowText = activeEyebrows[0]!.collectText();
+    assert.ok(currEyebrowText.includes('本会话') && currEyebrowText.includes('本会话活跃评审任务'));
+    const otherEyebrowText = activeEyebrows[2]!.collectText();
+    assert.ok(otherEyebrowText.includes('OVSR') && otherEyebrowText.includes('#conv-oth'));
 
     // 2. 历史区：4 个根会话泳道排序与默认折叠态（本会话 recent / 最近 OVSR recent / 更早 OVSR collapsed / 其他记录 collapsed）
     const histLaneEls = env.root.querySelectorAll('[data-history-lane]');

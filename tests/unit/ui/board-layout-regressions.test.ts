@@ -1,4 +1,4 @@
-// tests/unit/ui/board-layout-regressions.test.ts — 双形态响应式（窄栏 <920px 推入式 Drill-down / 宽屏 >=920px 双栏主从）、originCaseTab 返回恢复、视口宽度回退与 ResizeObserver 回归（零 Node I/O）
+// tests/unit/ui/board-layout-regressions.test.ts — 统一 Popover 详情状态（detailAnchorKey / closeDetail / goBackDetail / originCaseTab 保锚与恢复）与 Run 告警去重回归（零 Node I/O）
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -14,8 +14,6 @@ import {
   type HostContextLike,
   type McpAppLike,
   type McpToolResultLike,
-  type UiElementLike,
-  type UiResizeObserverLike,
 } from '@ovsr/ui';
 import { collectRunWarnings } from '../../../packages/ui/src/formatters.ts';
 import { MemDocument, MemElement, MemWindow } from '../../support/mem-dom.ts';
@@ -103,7 +101,7 @@ async function mountLifecycle(
   return { state, controller, cleanup };
 }
 
-test('窄栏 <920px 推入式 Drill-down 详情，切宽屏 >=920px 自动切双栏主从并保持选中态', async () => {
+test('统一 Popover 详情状态：选中同步设置 detailAnchorKey、切换重置 Tab、closeDetail/goBackDetail 干净收起', async () => {
   const doc = new MemDocument();
   const win = new MemWindow(760);
   const root = doc.createElement('main');
@@ -114,178 +112,40 @@ test('窄栏 <920px 推入式 Drill-down 详情，切宽屏 >=920px 自动切双
   const { controller, cleanup } = await mountLifecycle(makeApp([r1, r2]), doc, win, root);
 
   try {
-    assert.equal(controller.getSnapshot().isWideLayout, false);
-    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
     assert.equal(controller.getSnapshot().selected, null);
+    assert.equal(controller.getSnapshot().detailAnchorKey, null);
 
-    // 窄栏选中第 1 张卡片 -> 推入 Drill-down 详情视图
+    // 选中第 1 张卡片 -> 设置 selected 与 detailAnchorKey
     await controller.selectRun('run-1');
     assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-1' });
-    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
+    assert.equal(controller.getSnapshot().detailAnchorKey, 'run:run-1');
     assert.equal(controller.getSnapshot().activeRunTab, 'overview');
     assert.equal(controller.getSnapshot().runDetails['run-1']?.runId, 'run-1');
 
-    // 切换第 2 张卡片 -> 更新选中目标并保持 Drill-down 展开
+    // 同目标再次调用 selectRun（例如重试加载）绝不自动关闭
+    await controller.selectRun('run-1');
+    assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-1' });
+    assert.equal(controller.getSnapshot().detailAnchorKey, 'run:run-1');
+
+    // 切换第 2 张卡片 -> 更新选中目标与锚点并重置 Tab
     controller.setRunTab('diff');
     await controller.selectRun('run-2');
     assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-2' });
-    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
+    assert.equal(controller.getSnapshot().detailAnchorKey, 'run:run-2');
     assert.equal(controller.getSnapshot().activeRunTab, 'overview', '切换不同 Run 应重置 Tab 为 overview');
 
-    // 切宽屏 >= 920px -> 自动切双栏主从，选中项完整保留
+    // 视口缩放不丢失选中与锚点；无 originCaseId 时 goBackDetail 等同 closeDetail
     win.dispatchResize(1100);
-    assert.equal(controller.getSnapshot().isWideLayout, true);
     assert.deepEqual(controller.getSnapshot().selected, { kind: 'run', id: 'run-2' });
-
-    // 再切回窄屏 -> 回到窄栏态，且 goBackNarrow 可退回列表
-    win.dispatchResize(700);
-    assert.equal(controller.getSnapshot().isWideLayout, false);
-    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
-    controller.goBackNarrow();
-    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
+    controller.goBackDetail();
+    assert.equal(controller.getSnapshot().selected, null);
+    assert.equal(controller.getSnapshot().detailAnchorKey, null);
   } finally {
     cleanup();
   }
 });
 
-test('首帧 innerWidth=0 回退 root/documentElement/containerDimensions，ResizeObserver 跨断点重排并在 cleanup 断开', async () => {
-  // 1. win.innerWidth === 0 时回退 root.clientWidth
-  {
-    const doc = new MemDocument();
-    const win = new MemWindow(0);
-    const root = doc.createElement('main') as MemElement & { clientWidth?: number };
-    root.setAttribute('id', 'overseer-root');
-    root.clientWidth = 1080;
-
-    const { controller, cleanup } = await mountLifecycle(makeApp([]), doc, win, root);
-    try {
-      assert.equal(controller.getSnapshot().isWideLayout, true);
-    } finally {
-      cleanup();
-    }
-  }
-
-  // 2. win.innerWidth === 0 且 root.clientWidth === 0 时回退 documentElement.clientWidth
-  {
-    const doc = new MemDocument();
-    (doc.documentElement as MemElement & { clientWidth?: number }).clientWidth = 1024;
-    const win = new MemWindow(0);
-    const root = doc.createElement('main') as MemElement & { clientWidth?: number };
-    root.setAttribute('id', 'overseer-root');
-    root.clientWidth = 0;
-
-    const { controller, cleanup } = await mountLifecycle(makeApp([]), doc, win, root);
-    try {
-      assert.equal(controller.getSnapshot().isWideLayout, true);
-    } finally {
-      cleanup();
-    }
-  }
-
-  // 3. 三者均为 0 时回退 hostCtx.containerDimensions.width；ResizeObserver 跨断点触发且 cleanup 断开
-  {
-    const observerRef: { cb: (() => void) | null } = { cb: null };
-    let observedTarget: UiElementLike | null = null;
-    let disconnected = false;
-
-    class FakeResizeObserver implements UiResizeObserverLike {
-      constructor(cb: () => void) {
-        observerRef.cb = cb;
-      }
-      observe(target: UiElementLike): void {
-        observedTarget = target;
-      }
-      disconnect(): void {
-        disconnected = true;
-      }
-    }
-
-    const doc = new MemDocument();
-    const win = new MemWindow(0) as MemWindow & {
-      ResizeObserver?: new (cb: () => void) => UiResizeObserverLike;
-    };
-    win.ResizeObserver = FakeResizeObserver;
-    const root = doc.createElement('main') as MemElement & { clientWidth?: number };
-    root.setAttribute('id', 'overseer-root');
-    root.clientWidth = 0;
-
-    const { controller, cleanup } = await mountLifecycle(
-      makeApp([], { containerDimensions: { width: 1200 } }),
-      doc,
-      win,
-      root,
-    );
-
-    assert.equal(controller.getSnapshot().isWideLayout, true);
-    assert.equal(observedTarget, root);
-
-    // 容器缩小至 640px，不触发 window.resize，仅触发 ResizeObserver
-    root.clientWidth = 640;
-    observerRef.cb?.();
-    assert.equal(controller.getSnapshot().isWideLayout, false);
-
-    // 容器放大至 960px，重新切回宽屏
-    root.clientWidth = 960;
-    observerRef.cb?.();
-    assert.equal(controller.getSnapshot().isWideLayout, true);
-
-    cleanup();
-    assert.equal(disconnected, true);
-
-    // cleanup 后即使触发 ResizeObserver 也不再切换
-    root.clientWidth = 500;
-    observerRef.cb?.();
-    assert.equal(controller.getSnapshot().isWideLayout, true);
-  }
-
-  // 4. 窗口 innerWidth 非零且保持不变（700px），根容器跨 920px 断点仍由 ResizeObserver 驱动切换
-  {
-    const observerRef: { cb: (() => void) | null } = { cb: null };
-    let disconnected = false;
-
-    class FakeResizeObserver implements UiResizeObserverLike {
-      constructor(cb: () => void) {
-        observerRef.cb = cb;
-      }
-      observe(): void {}
-      disconnect(): void {
-        disconnected = true;
-      }
-    }
-
-    const doc = new MemDocument();
-    const win = new MemWindow(700) as MemWindow & {
-      ResizeObserver?: new (cb: () => void) => UiResizeObserverLike;
-    };
-    win.ResizeObserver = FakeResizeObserver;
-    const root = doc.createElement('main') as MemElement & { clientWidth?: number };
-    root.setAttribute('id', 'overseer-root');
-    root.clientWidth = 700;
-
-    const app = makeApp([]);
-    const { controller, cleanup } = await mountLifecycle(app, doc, win, root);
-    try {
-      assert.equal(controller.getSnapshot().isWideLayout, false);
-
-      root.clientWidth = 1100;
-      observerRef.cb?.();
-      assert.equal(controller.getSnapshot().isWideLayout, true);
-
-      // 仅切换宿主主题时，仍按容器实际宽度保持双栏，不得闪回单列
-      app.onhostcontextchanged?.({ theme: 'dark' });
-      assert.equal(controller.getSnapshot().isWideLayout, true);
-
-      root.clientWidth = 700;
-      observerRef.cb?.();
-      assert.equal(controller.getSnapshot().isWideLayout, false);
-    } finally {
-      cleanup();
-    }
-    assert.equal(disconnected, true);
-  }
-});
-
-test('窄栏委托视图从 Case 钻入关联 Run 时保留 originCaseId 与 originCaseTab，返回所属协作精准恢复原 Tab', async () => {
+test('委托视图从 Case 钻入关联 Run 时保留原 Case 锚点与 originCaseTab，返回所属协作精准恢复原 Tab', async () => {
   const ts1 = '2026-12-24T05:02:00.000Z';
   const ts2 = '2026-12-24T05:01:00.000Z';
   const makeCase = (caseId: string, updatedAt: string): BoardCompactCaseProjection => ({
@@ -401,34 +261,36 @@ test('窄栏委托视图从 Case 钻入关联 Run 时保留 originCaseId 与 ori
     await controller.selectCase('case-anchor-1');
     controller.setCaseTab('runs');
     assert.equal(controller.getSnapshot().activeCaseTab, 'runs');
+    assert.equal(controller.getSnapshot().detailAnchorKey, 'case:case-anchor-1');
 
-    // 从 Case 的 runs Tab 钻入关联 Run
+    // 从 Case 的 runs Tab 钻入关联 Run：保持锚点在原 Case 不跳动
     await controller.selectRun('run-embed-1', { fromCaseId: 'case-anchor-1' });
     const drilled = controller.getSnapshot();
     assert.deepEqual(drilled.selected, { kind: 'run', id: 'run-embed-1' });
-    assert.equal(drilled.narrowDetailOpen, true);
+    assert.equal(drilled.detailAnchorKey, 'case:case-anchor-1');
     assert.equal(drilled.originCaseId, 'case-anchor-1');
     assert.equal(drilled.originCaseTab, 'runs');
 
-    // 点击「← 返回所属协作」回到 Case 详情，且精准恢复 activeCaseTab='runs'
-    controller.goBackNarrow();
+    // 点击「← 返回所属协作」回到 Case 详情，精准恢复 activeCaseTab='runs' 且继续锚定原 Case
+    controller.goBackDetail();
     await new Promise((r) => setTimeout(r, 15));
     const backToCase = controller.getSnapshot();
     assert.deepEqual(backToCase.selected, { kind: 'case', id: 'case-anchor-1' });
-    assert.equal(backToCase.narrowDetailOpen, true);
+    assert.equal(backToCase.detailAnchorKey, 'case:case-anchor-1');
     assert.equal(backToCase.activeCaseTab, 'runs');
     assert.equal(backToCase.originCaseId, null);
     assert.equal(backToCase.originCaseTab, null);
 
-    // 再次返回 -> 退出详情回到列表
-    controller.goBackNarrow();
-    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
+    // 再次返回 -> 关闭 Popover
+    controller.goBackDetail();
+    assert.equal(controller.getSnapshot().selected, null);
+    assert.equal(controller.getSnapshot().detailAnchorKey, null);
   } finally {
     cleanup();
   }
 });
 
-test('窄栏混合视图从活跃 Case 钻入历史 Run 保留来源 Case，直接选中 Run 则清空 originCaseId 返回列表', async () => {
+test('混合视图从活跃 Case 钻入历史 Run 保留原 Case 锚点，直接选中 Run 则切至 Run 锚点并清空 originCaseId', async () => {
   const ts1 = '2026-12-24T05:02:00.000Z';
   const c1: BoardCompactCaseProjection = {
     caseId: 'case-mixed-1',
@@ -539,16 +401,18 @@ test('窄栏混合视图从活跃 Case 钻入历史 Run 保留来源 Case，直�
     await controller.selectCase('case-mixed-1');
     controller.setCaseTab('timeline');
     await controller.selectRun('run-hist-1', { fromCaseId: 'case-mixed-1' });
+    assert.equal(controller.getSnapshot().detailAnchorKey, 'case:case-mixed-1');
     assert.equal(controller.getSnapshot().originCaseId, 'case-mixed-1');
     assert.equal(controller.getSnapshot().originCaseTab, 'timeline');
-    assert.equal(controller.getSnapshot().narrowDetailOpen, true);
 
-    // 直接选中历史泳道的 Run（无 fromCaseId）-> 清除 originCaseId，goBackNarrow 直接回列表
+    // 直接选中历史子 Run（无 fromCaseId）-> 锚点切为 run:run-hist-1 并清除 originCaseId，goBackDetail 直接关闭
     await controller.selectRun('run-hist-1');
+    assert.equal(controller.getSnapshot().detailAnchorKey, 'run:run-hist-1');
     assert.equal(controller.getSnapshot().originCaseId, null);
     assert.equal(controller.getSnapshot().originCaseTab, null);
-    controller.goBackNarrow();
-    assert.equal(controller.getSnapshot().narrowDetailOpen, false);
+    controller.goBackDetail();
+    assert.equal(controller.getSnapshot().selected, null);
+    assert.equal(controller.getSnapshot().detailAnchorKey, null);
   } finally {
     cleanup();
   }

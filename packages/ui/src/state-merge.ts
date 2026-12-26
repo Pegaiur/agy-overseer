@@ -93,19 +93,20 @@ export function pruneSelectionAfterFilter(state: BoardState): void {
   if (state.selected.kind === 'run') {
     if (!state.runs.some((r) => r.runId === state.selected!.id)) {
       state.selected = null;
+      state.detailAnchorKey = null;
       state.originCaseId = null;
       state.originCaseTab = null;
-      state.narrowDetailOpen = false;
+      state.detailError = null;
       bumpBoardStateVersion(state);
     }
     return;
   }
   if (!state.cases.some((c) => c.caseId === state.selected!.id)) {
     state.selected = null;
+    state.detailAnchorKey = null;
     state.originCaseId = null;
     state.originCaseTab = null;
     state.detailError = null;
-    state.narrowDetailOpen = false;
     bumpBoardStateVersion(state);
   }
 }

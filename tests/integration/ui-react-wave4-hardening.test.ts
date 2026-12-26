@@ -23,7 +23,6 @@ import {
 test('Wave 4 加固 1：RunDetailView 渲染非盲审当前活动与原始诊断（含无 stopEvidence 场景），盲审二次屏蔽零泄漏且占位红框零按钮', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
 
   const diagRun: BoardRunDetailProjection = {

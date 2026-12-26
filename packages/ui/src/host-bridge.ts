@@ -127,7 +127,7 @@ export interface McpAppLike {
   ): Promise<unknown>;
 }
 
-/** 独立检测当前宿主是否开放 updateModelContext 能力（严格与 920px 宽窄布局解耦）。 */
+/** 独立检测当前宿主是否开放 updateModelContext 能力（严格与视口宽度解耦）。 */
 export function hasUpdateModelContextCapability(app: McpAppLike | null | undefined): boolean {
   if (!app || typeof app.updateModelContext !== 'function') return false;
   const caps = app.getHostCapabilities?.();
@@ -240,8 +240,6 @@ export async function openAuxFileView(
     };
   }
 }
-
-export const WIDE_LAYOUT_BREAKPOINT_PX = 920 as const;
 
 const HOST_FONTS_STYLE_ID = 'ovsr-host-fonts';
 const DERIVED_ACCENT_ON_SOLID_VAR = '--ov-accent-on-solid';

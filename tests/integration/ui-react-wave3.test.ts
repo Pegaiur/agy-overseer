@@ -367,7 +367,6 @@ test('Wave 3 端到端交互：时间线分组与 control 折叠展开、parsedA
           Boolean(env.root.querySelector('button[data-action="copy-run-context"]')),
         'global 视图隐藏挂载与胶囊按钮并降级纯文本复制',
       );
-      assert.equal(env.root.querySelector('[data-renderer="react19"]')?.getAttribute('data-layout'), 'wide');
       assert.equal(env.root.querySelector('[data-renderer="react19"]')?.getAttribute('data-context-capable'), 'false');
 
       env.root.querySelector('button[data-action="copy-run-context"]')!.click();
@@ -517,7 +516,12 @@ test('Wave 3 回归：详情独立刷新推进版本或标记不完整时关闭�
               },
             };
           }
-          return { structuredContent: { ok: true, data: makeDetailFor(c1, '旧问题 Q1', '旧选项 A1') } };
+          return {
+            structuredContent: {
+              ok: true,
+              data: makeDetailFor(c1, '旧问题 Q1', '旧选项 A1'),
+            },
+          };
         };
         if (holdNextDetail) {
           holdNextDetail = false;
@@ -550,11 +554,16 @@ test('Wave 3 回归：详情独立刷新推进版本或标记不完整时关闭�
       '渲染旧选项 A1',
     );
 
-    // 2. 重选 c1 触发增量请求（先挂起），在返回前打开旧选项 A1 预览弹窗，然后令增量请求失败标记 incomplete -> 弹窗自动关闭且未挂载
+    // 2. 收起后重开 c1 触发增量请求（先挂起），在返回前打开旧选项 A1 预览弹窗，然后令增量请求失败标记 incomplete -> 弹窗自动关闭且未挂载
+    env.root.querySelector('button[data-action="close-detail"]')!.click();
+    await waitForDomCondition(() => env.root.querySelector('[data-popover-shell="true"]') === null, '关闭 Popover');
     holdNextDetail = true;
     detailMode = 'fail_inc';
     env.root.querySelector(`article[data-case-id="${c1.caseId}"]`)!.click();
-    await waitForDomCondition(() => holdDetailResolve !== null, '挂起增量详情请求');
+    await waitForDomCondition(
+      () => holdDetailResolve !== null && Boolean(env.root.querySelector('button[data-waiting-ask-option="旧选项 A1"]')),
+      '挂起增量详情请求并显示缓存旧选项',
+    );
     env.root.querySelector('button[data-waiting-ask-option="旧选项 A1"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('[data-context-preview-modal="true"]')), '打开旧选项预览');
     holdDetailResolve!({ isError: true, structuredContent: { ok: false, error: { code: 'ERR', message: 'inc fail' } } });
@@ -568,15 +577,22 @@ test('Wave 3 回归：详情独立刷新推进版本或标记不完整时关闭�
     assert.equal(contextCalls.length, 0);
 
     // 3. 恢复 ok_rev5 -> 再次在详情请求返回前打开预览，随后详情独立推进至 rev=6 -> 自动关闭 rev=5 预览，剪贴板零旧选项写入
+    env.root.querySelector('button[data-action="close-detail"]')!.click();
+    await waitForDomCondition(() => env.root.querySelector('[data-popover-shell="true"]') === null, '关闭 Popover 以恢复 rev=5');
     detailMode = 'ok_rev5';
     env.root.querySelector(`article[data-case-id="${c1.caseId}"]`)!.click();
     await waitForDomCondition(
       () => Boolean(env.root.querySelector('button[data-waiting-ask-option="旧选项 A1"]')),
       '恢复 rev=5 旧选项 A1',
     );
+    env.root.querySelector('button[data-action="close-detail"]')!.click();
+    await waitForDomCondition(() => env.root.querySelector('[data-popover-shell="true"]') === null, '关闭 Popover 以挂起 rev=6');
     holdNextDetail = true;
     env.root.querySelector(`article[data-case-id="${c1.caseId}"]`)!.click();
-    await waitForDomCondition(() => holdDetailResolve !== null, '挂起 rev=6 详情请求');
+    await waitForDomCondition(
+      () => holdDetailResolve !== null && Boolean(env.root.querySelector('button[data-waiting-ask-option="旧选项 A1"]')),
+      '挂起 rev=6 详情请求',
+    );
     env.root.querySelector('button[data-waiting-ask-option="旧选项 A1"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('[data-context-preview-modal="true"]')), '打开 rev=5 预览');
     holdDetailResolve!({
@@ -683,10 +699,13 @@ test('Wave 3 回归：增量检测到段跳后全量重拉期间及失败后立�
     async callServerTool({ name, arguments: rawArgs }): Promise<McpToolResultLike> {
       const args = (rawArgs ?? {}) as Record<string, unknown>;
       if (name === 'overseer_board_list') {
+        const segCaseItem = triggerSegJumpAndFailFull
+          ? { ...cSeg, updatedAt: '2026-12-25T10:05:00.000Z' }
+          : cSeg;
         return {
           structuredContent: {
             ok: true,
-            data: { instanceId: 'sc-seg', runs: [], cases: [cSeg], nextCursor: null, casesNextCursor: null },
+            data: { instanceId: 'sc-seg', runs: [], cases: [segCaseItem], nextCursor: null, casesNextCursor: null },
           },
         };
       }
@@ -723,9 +742,9 @@ test('Wave 3 回归：增量检测到段跳后全量重拉期间及失败后立�
     env.root.querySelector('button[data-waiting-ask-option="旧段选项 A1"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('[data-context-preview-modal="true"]')), '打开 rev=5 预览');
 
-    // 触发增量返回 segment=2 -> 全量重拉在途即必须立即标脏关闭旧预览并隐藏旧选项
+    // 触发刷新 -> 增量返回 segment=2 -> 全量重拉在途即必须立即标脏关闭旧预览并隐藏旧选项
     triggerSegJumpAndFailFull = true;
-    env.root.querySelector(`article[data-case-id="${cSeg.caseId}"]`)!.click();
+    env.root.querySelector('button[data-action="refresh"]')!.click();
     await waitForDomCondition(
       () =>
         fullFetchCount === 1 &&

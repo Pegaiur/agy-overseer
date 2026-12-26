@@ -354,3 +354,28 @@ test('回归 P2：小数 HiDPI 画布与小数 maxScrollTop 严格钳制不越�
     assert.ok(y >= 0 && y <= stage.height, `y=${y} 越过 stage.height=${stage.height}`);
   }
 });
+
+test('回归 P1：340×400 矮窄画布中部锚点避免 160px 窄缝落位，直接降级 floating 获得 ~328px 充裕阅读高度', () => {
+  const stage = makeStage(340, 400);
+  // relTop=150, height=70 -> spaceBelow=160 (< minFallbackBottomH=220), spaceAbove=130 (< minTopFlipH=224)
+  const cramped = computePopoverLayout({
+    stage,
+    anchor: makeRect(12, 150, 316, 70),
+    scroll: { scrollTop: 0, maxScrollTop: 0 },
+    allowAutoScroll: true,
+  });
+  assert.equal(cramped.placement, 'floating');
+  assert.equal(cramped.maxHeight, 328);
+  assert.equal(cramped.top, 36);
+  assert.equal(cramped.bottom, null);
+  assert.equal(cramped.autoScrollTop, null);
+
+  // 同 340×400 画布顶部锚点（spaceBelow=300 >= 224）仍正常锚定 bottom
+  const topAnchored = computePopoverLayout({
+    stage,
+    anchor: makeRect(12, 10, 316, 70),
+    allowAutoScroll: false,
+  });
+  assert.equal(topAnchored.placement, 'bottom');
+  assert.equal(topAnchored.maxHeight, 300);
+});

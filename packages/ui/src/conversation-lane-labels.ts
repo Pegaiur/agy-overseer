@@ -1,7 +1,7 @@
 // packages/ui/src/conversation-lane-labels.ts — 根会话 ID 规范化、DOM 键、标题候选派生、标签元信息与排序辅助
 
 import type { BoardCompactCaseProjection, BoardRunProjection } from '@ovsr/protocol/ui';
-import { parseTimestampMs, resolveUnresolvedRunIds } from './formatters.ts';
+import { parseTimestampMs } from './formatters.ts';
 
 export interface TitleCandidate {
   readonly title: string;
@@ -146,34 +146,4 @@ export function createConversationTitleResolver(
     }
     return pickBestCandidate(allTitlesByConv.get(convId) ?? []);
   };
-}
-
-/** 预统计各根会话下已加载的未释放 unknown 占位（跨视图一致去重）。 */
-export function collectUnresolvedIdsByDomKey(
-  cases: readonly BoardCompactCaseProjection[],
-  runs: readonly BoardRunProjection[],
-): Map<string, Set<string>> {
-  const unresolvedIdsByDomKey = new Map<string, Set<string>>();
-  const record = (convId: string | null, runId: string): void => {
-    const key = toConversationDomKey(convId);
-    let set = unresolvedIdsByDomKey.get(key);
-    if (!set) {
-      set = new Set<string>();
-      unresolvedIdsByDomKey.set(key, set);
-    }
-    set.add(runId);
-  };
-
-  for (const run of runs) {
-    if (run.status === 'unknown' && !run.releasedAt) {
-      record(normalizeConversationId(run.conversationId), run.runId);
-    }
-  }
-  for (const c of cases) {
-    const convId = normalizeConversationId(c.conversationId);
-    for (const id of resolveUnresolvedRunIds(c)) {
-      record(convId, id);
-    }
-  }
-  return unresolvedIdsByDomKey;
 }

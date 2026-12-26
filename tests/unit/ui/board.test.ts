@@ -1,4 +1,4 @@
-// tests/unit/ui/board.test.ts — @ovsr/ui 宿主协议、fileView 扩展、生命周期、定时器、断点重排与清理纯内存单测（零 Node I/O）
+// tests/unit/ui/board.test.ts — @ovsr/ui 宿主协议、fileView 扩展、生命周期、定时器与清理纯内存单测（零 Node I/O）
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -13,8 +13,6 @@ import {
   type HostContextLike,
   type McpAppLike,
   type McpToolResultLike,
-  type UiElementLike,
-  type UiResizeObserverLike,
 } from '@ovsr/ui';
 import { MemDocument, MemElement, MemWindow } from '../../support/mem-dom.ts';
 
@@ -97,28 +95,9 @@ test('toFileUri / applyHostThemeAndStyles / openAuxFileView / parseMarkdownAst �
   assert.equal(ast.blocks[0]?.kind, 'heading');
 });
 
-test('attachBoardLifecycle 宿主生命周期、主题应用、3s 轮询与可见性刷新、1s tick、>=920px 断点、ResizeObserver 与 cleanup', async () => {
-  const observerRef: { cb: (() => void) | null } = { cb: null };
-  let observedTarget: UiElementLike | null = null;
-  let roDisconnected = false;
-
-  class FakeResizeObserver implements UiResizeObserverLike {
-    constructor(cb: () => void) {
-      observerRef.cb = cb;
-    }
-    observe(target: UiElementLike): void {
-      observedTarget = target;
-    }
-    disconnect(): void {
-      roDisconnected = true;
-    }
-  }
-
+test('attachBoardLifecycle 宿主生命周期、主题应用、3s 轮询与可见性刷新、1s tick 与 cleanup', async () => {
   const doc = new MemDocument();
-  const win = new MemWindow(820) as MemWindow & {
-    ResizeObserver?: new (cb: () => void) => UiResizeObserverLike;
-  };
-  win.ResizeObserver = FakeResizeObserver;
+  const win = new MemWindow(820);
   const root = doc.createElement('main') as MemElement & { clientWidth?: number };
   root.setAttribute('id', 'overseer-root');
   root.clientWidth = 820;
@@ -234,7 +213,6 @@ test('attachBoardLifecycle 宿主生命周期、主题应用、3s 轮询与可�
   assert.equal(toolCalls.length, 1);
   assert.equal(toolCalls[0]!.name, 'overseer_board_list');
   assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
-  assert.equal(observedTarget, root);
 
   // 确认注册了 3s 和 1s 两个定时器
   const timerPeriods = [...win.intervals.values()].map((t) => t.ms).sort((a, b) => a - b);
@@ -257,27 +235,15 @@ test('attachBoardLifecycle 宿主生命周期、主题应用、3s 轮询与可�
   assert.equal(toolCalls.length, 3);
 
   // 1s tick 回调触发
-  assert.equal(controller.getSnapshot().isWideLayout, false);
   win.fireIntervals(1_000);
   assert.equal(tickValues.length, 1);
   assert.equal(typeof tickValues[0], 'number');
 
-  // 仅跨越 >= 920px 断点才切换 isWideLayout，同侧 resize 不推进快照版本
-  const verBeforeSameSide = controller.getSnapshot().version;
-  root.clientWidth = 880;
-  win.dispatchResize(880);
-  assert.equal(controller.getSnapshot().isWideLayout, false);
-  assert.equal(controller.getSnapshot().version, verBeforeSameSide);
-
-  root.clientWidth = 960;
-  win.dispatchResize(960);
-  assert.equal(controller.getSnapshot().isWideLayout, true);
-  assert.ok(controller.getSnapshot().version > verBeforeSameSide);
-
-  // ResizeObserver 跨断点切回窄栏
-  root.clientWidth = 640;
-  observerRef.cb?.();
-  assert.equal(controller.getSnapshot().isWideLayout, false);
+  // 窗口 resize 不再触发全局布局断点切换，快照版本保持稳定
+  const verBeforeResize = controller.getSnapshot().version;
+  root.clientWidth = 1280;
+  win.dispatchResize(1280);
+  assert.equal(controller.getSnapshot().version, verBeforeResize);
 
   // onhostcontextchanged 实时切换主题
   hostCtx = { theme: 'dark' };
@@ -285,14 +251,12 @@ test('attachBoardLifecycle 宿主生命周期、主题应用、3s 轮询与可�
   assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark');
   assert.equal(doc.documentElement.style.colorScheme, 'dark');
 
-  // cleanup 标记 disposed、清理双定时器、断开 ResizeObserver 并移除监听器
+  // cleanup 标记 disposed、清理双定时器并移除监听器
   cleanup();
   assert.equal(disposed, true);
   assert.equal(extraCleanupCalled, true);
-  assert.equal(roDisconnected, true);
   assert.equal([...win.intervals.values()].every((t) => t.cleared), true);
   assert.equal(doc.listeners.get('visibilitychange')?.length ?? 0, 0);
-  assert.equal(win.listeners.get('resize')?.length ?? 0, 0);
   assert.equal(app.ontoolinput, undefined);
   assert.equal(app.ontoolresult, undefined);
   assert.equal(app.onhostcontextchanged, undefined);
@@ -513,7 +477,6 @@ test('attachBoardLifecycle 应对 ext-apps 浅合并缓存：翻主题增量不�
     assert.equal(doc.documentElement.styleProps.has('--color-background-primary'), false);
     assert.equal(doc.documentElement.styleProps.has('--color-ring-primary'), false);
     assert.equal(doc.documentElement.styleProps.has('--ov-accent-on-solid'), false);
-    assert.equal(controller.getSnapshot().isWideLayout, true, '容器尺寸仍应从合并缓存保留');
 
     // 同模式仅发 styles 增量：保留 dark 并写入新色板
     const darkDelta: HostContextLike = {

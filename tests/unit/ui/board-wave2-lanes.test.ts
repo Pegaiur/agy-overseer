@@ -39,7 +39,7 @@ function makeCase(
   });
 }
 
-test('无碰撞泳道键、活跃全展置顶排序与实时状态统计去重', () => {
+test('无碰撞泳道键、活跃跨会话平铺且本会话严格置顶排序与眉标元信息', () => {
   assert.equal(normalizeConversationId(null), null);
   assert.equal(normalizeConversationId('   '), null);
   assert.equal(normalizeConversationId('  conv-1  '), 'conv-1');
@@ -93,28 +93,29 @@ test('无碰撞泳道键、活跃全展置顶排序与实时状态统计去重',
 
   const lanes = deriveBoardLanes(state);
   assert.deepEqual(
-    lanes.activeLanes.map((l) => l.domKey),
-    ['conv:conv-curr-abcdef01', 'conv:conv-other-99999999', 'unknown'],
-    '活跃区必须本会话置顶、其余非空会话按时间倒序、无会话置底',
+    lanes.activeCards.map((c) => [c.domKey, c.entry.id]),
+    [
+      ['conv:conv-curr-abcdef01', 'c-curr-wait'],
+      ['conv:conv-other-99999999', 'c-other-act'],
+      ['unknown', 'c-null-act'],
+    ],
+    '活跃区必须跨会话平铺且严格遵守本会话置顶 → 其他 OVSR → 其他记录',
   );
-  const currLane = lanes.activeLanes[0]!;
-  assert.equal(currLane.isCurrentConv, true);
-  assert.equal(currLane.tagLabel, '本会话');
-  assert.equal(currLane.derivedTitle, '本会话待裁决协作');
-  assert.equal(currLane.shortId, 'conv-cur');
-  assert.equal(currLane.runningCount, 1);
-  assert.equal(currLane.waitingCount, 1);
-  assert.equal(currLane.unknownCount, 1, '同未释放 unknown ID 在 Case 与 Run 间去重为 1');
+  const currCard = lanes.activeCards[0]!;
+  assert.equal(currCard.isCurrentConv, true);
+  assert.equal(currCard.tagLabel, '本会话');
+  assert.equal(currCard.derivedTitle, '本会话待裁决协作');
+  assert.equal(currCard.shortId, 'conv-cur');
 
-  const otherLane = lanes.activeLanes[1]!;
-  assert.equal(otherLane.isCurrentConv, false);
-  assert.equal(otherLane.tagLabel, 'OVSR');
-  assert.equal(otherLane.derivedTitle, '其他会话运行中协作');
+  const otherCard = lanes.activeCards[1]!;
+  assert.equal(otherCard.isCurrentConv, false);
+  assert.equal(otherCard.tagLabel, 'OVSR');
+  assert.equal(otherCard.derivedTitle, '其他会话运行中协作');
 
-  const unknownLane = lanes.activeLanes[2]!;
-  assert.equal(unknownLane.conversationId, null);
-  assert.equal(unknownLane.displayTitle, '其他记录');
-  assert.equal(unknownLane.tooltip, '其他记录（缺少会话标识）');
+  const unknownCard = lanes.activeCards[2]!;
+  assert.equal(unknownCard.conversationId, null);
+  assert.equal(unknownCard.displayTitle, '其他记录');
+  assert.equal(unknownCard.tooltip, '其他记录（缺少会话标识）');
 });
 
 test('OVSR 内部标题派生直接读取 Case/Run 标题（已拆除盲审标题遮罩），缺省时回退短 ID 格式', () => {
@@ -148,7 +149,7 @@ test('OVSR 内部标题派生直接读取 Case/Run 标题（已拆除盲审标�
   ];
 
   const lanes = deriveBoardLanes(state);
-  const currActive = lanes.activeLanes.find((l) => l.domKey === 'conv:aaaaaaaa-1111-2222-3333-444444444444')!;
+  const currActive = lanes.activeCards.find((c) => c.domKey === 'conv:aaaaaaaa-1111-2222-3333-444444444444')!;
   assert.equal(currActive.derivedTitle, 'DIRECT_BLIND_CASE_TITLE');
   assert.equal(currActive.displayTitle, 'DIRECT_BLIND_CASE_TITLE');
 
@@ -504,7 +505,7 @@ test('scope=conversation 在会话上下文丢失（hasConversationContext=false
   assert.equal(state.casesNextCursor, 'CALL1');
 });
 
-test('活跃泳道头未停稳 unknown 计数在混合/协作/运行视图一致去重（运行视图不漏计同会话未释放 unknown Run）', () => {
+test('unknownLoadedOnly 模式下跨 mixed/cases/runs 视图仅纳入未释放占位并维持本会话置顶', () => {
   const conv = 'conv-unk-11112222';
   const runningCase = makeCase({
     caseId: 'case-live-unk',
@@ -546,12 +547,14 @@ test('活跃泳道头未停稳 unknown 计数在混合/协作/运行视图一致
       selected: null,
       conversationId: conv,
       showAllHistory: false,
+      unknownLoadedOnly: true,
     });
-    assert.equal(lanes.activeLanes.length, 1, `${viewMode} 视图应有 1 个活跃泳道`);
+    assert.equal(lanes.activeCards.length, 1, `${viewMode} 视图 unknownLoadedOnly 应精确匹配 1 张未释放占位卡`);
+    assert.equal(lanes.activeCards[0]!.isCurrentConv, true);
     assert.equal(
-      lanes.activeLanes[0]!.unknownCount,
-      1,
-      `${viewMode} 视图活跃泳道头必须去重统计同会话未释放 unknown 为 1（不漏计且不含已释放）`,
+      lanes.active.some((item) => item.id === 'run-unk-released'),
+      false,
+      `${viewMode} 视图不得混入已释放的 unknown Run`,
     );
   }
 });

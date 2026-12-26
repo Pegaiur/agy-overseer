@@ -62,20 +62,20 @@
   - [x] 新增 `tests/unit/ui/popover-geometry.test.ts`（拟新增）与独立轻量 DOM 几何夹具 `tests/support/popover-dom-fixture.ts`（拟新增，不触碰 783 行的 `react-dom-env.ts`），覆盖 `1440/1200/760/420/340px`、底部向上翻转、中部微滚扩高、超高卡/缺锚降级 `floating` 及镂空多边形钳制。
   - [x] 通过 Wave 1 门禁：`pnpm run typecheck`、`pnpm run test:portable`、`pnpm test`。
 
-- [ ] **Wave 2 · 统一架构原子切换：状态/派生清理、多列网格画布、全宽锚定 Popover、样式与全量测试同步**（在独立 `worktree` 内原子完成破坏性契约清理与全部消费点迁移，零临时兼容层）
-  - [ ] 重构 `packages/ui/src/conversation-lanes.ts`：活跃区输出跨会话平铺 `activeCards`（严格 `本会话` 置顶 → 其他 `OVSR` → `其他记录`，同级复用 `entryPriorityRank` 与 `entryUpdatedAt` 倒序），移除 `activeLanes` 与 `ActiveConversationLane`，保留 `historyLanes`；将 `detailAnchorKey` 纳入 `selectedCaseId`、`entryHasSelected` 与历史窗口/子 Run 折叠保活。
-  - [ ] 原子清理 `packages/ui/src/state-model.ts`、`state-snapshot.ts`、`state-store.ts`、`state-merge.ts`、`host-bridge.ts`、`primitives.ts`、`board-lifecycle.ts`、`controller.ts`、`controller-actions.ts`、`controller-ui-actions.ts` 中废弃的 `WIDE_LAYOUT_BREAKPOINT_PX`、`isWideLayout`、`narrowDetailOpen`、`setNarrowDetailOpen`、`goBackNarrow`、`ActiveConversationLane`；落地 `detailAnchorKey`、`closeDetail()`、`goBackDetail()` 与 `toggleUnknownLoadedOnly`/筛选失败保锚契约。
-  - [ ] 更新 `packages/ui/src/components/MasterList.tsx`、`MasterListCards.tsx`、`MasterListCaseGroup.tsx`：活跃区渲染跨会话多列 CSS Grid（每卡顶部展示 `本会话` / `OVSR #xxxx` 眉标与 `本会话` 左强调视觉），历史区展开泳道内部使用同一多列 CSS Grid；统一挂载 `data-anchor-key` 并仅在列表卡片/嵌套子行点击与键盘激活时触发同锚收起；保留嵌套子运行折叠原地增高。
-  - [ ] 新增 `packages/ui/src/components/AnchoredDetailPopover.tsx`（拟新增），并更新 `packages/ui/src/BoardApp.tsx`、`react-mount.tsx`、`CaseDetailView.tsx`、`RunDetailView.tsx`、`components/live-clock.tsx`（移除旧 `NarrowDrillBar` 与固定 `.ov-detail-pane`；统一由 `BoardApp` 管理 `Esc` 层级关闭与焦点归还；兼容 SSR 初始 `floating` 并在挂载/缩放/滚动/列表版本变化时实时重算定位、`height: auto; max-height` 内容自适应滚动）。
-  - [ ] 更新 `packages/ui/src/board.css`（移除 `38%/62%` 与 `>= 920px` / `[data-layout="narrow"]` 规则，写入多列 Grid、活跃会话眉标、镂空遮罩与全宽 Popover 样式，保留全部架构守卫必需选择器与 32 项宿主变量）。
-  - [ ] 更新 `scripts/ui-preview-browser.ts`（多宽度视口预设 `1440px / 1200px / 760px / 420px / 340px`，移除旧 920px 二态高亮）并同步全部受影响单测与集成测试（含 `tests/unit/ui/rpc-queue.test.ts:537`、`board-wave2-lanes.test.ts`、`board-layout-regressions.test.ts`、`board-snapshot.test.ts`、`board.test.ts`、`board-rework-regressions.test.ts`、`board-settle-clarity.test.ts`、`board-case-nesting.test.ts`、`session-reset-and-guard.test.ts`、`tests/integration/ui-react-*.test.ts`、`gate5-board-ui-and-projection.test.ts`、`v5-selfcheck-fixes.test.ts`），补齐双向钻取保锚回归与 `340px` 源行/长 Diff/表格局部滚动用例。
-  - [ ] 通过 Wave 2 全量离线门禁：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run test:portable`、`pnpm run test:all`、`pnpm run build`、`pnpm run ui:preview`。
+- [x] **Wave 2 · 统一架构原子切换：状态/派生清理、多列网格画布、全宽锚定 Popover、样式与全量测试同步**（在独立 `worktree` 内原子完成破坏性契约清理与全部消费点迁移，零临时兼容层）
+  - [x] 重构 `packages/ui/src/conversation-lanes.ts`：活跃区输出跨会话平铺 `activeCards`（严格 `本会话` 置顶 → 其他 `OVSR` → `其他记录`，同级复用 `entryPriorityRank` 与 `entryUpdatedAt` 倒序），移除 `activeLanes` 与 `ActiveConversationLane`，保留 `historyLanes`；将 `detailAnchorKey` 纳入 `selectedCaseId`、`entryHasSelected` 与历史窗口/子 Run 折叠保活。
+  - [x] 原子清理 `packages/ui/src/state-model.ts`、`state-snapshot.ts`、`state-store.ts`、`state-merge.ts`、`host-bridge.ts`、`primitives.ts`、`board-lifecycle.ts`、`controller.ts`、`controller-actions.ts`、`controller-ui-actions.ts` 中废弃的 `WIDE_LAYOUT_BREAKPOINT_PX`、`isWideLayout`、`narrowDetailOpen`、`setNarrowDetailOpen`、`goBackNarrow`、`ActiveConversationLane`；落地 `detailAnchorKey`、`closeDetail()`、`goBackDetail()` 与 `toggleUnknownLoadedOnly`/筛选失败保锚契约。
+  - [x] 更新 `packages/ui/src/components/MasterList.tsx`、`MasterListCards.tsx`、`MasterListCaseGroup.tsx`：活跃区渲染跨会话多列 CSS Grid（每卡顶部展示 `本会话` / `OVSR #xxxx` 眉标与 `本会话` 左强调视觉），历史区展开泳道内部使用同一多列 CSS Grid；统一挂载 `data-anchor-key` 并仅在列表卡片/嵌套子行点击与键盘激活时触发同锚收起；保留嵌套子运行折叠原地增高。
+  - [x] 新增 `packages/ui/src/components/AnchoredDetailPopover.tsx`（拟新增），并更新 `packages/ui/src/BoardApp.tsx`、`react-mount.tsx`、`CaseDetailView.tsx`、`RunDetailView.tsx`、`components/live-clock.tsx`（移除旧 `NarrowDrillBar` 与固定 `.ov-detail-pane`；统一由 `BoardApp` 管理 `Esc` 层级关闭与焦点归还；兼容 SSR 初始 `floating` 并在挂载/缩放/滚动/列表版本变化时实时重算定位、`height: auto; max-height` 内容自适应滚动）。
+  - [x] 更新 `packages/ui/src/board.css`（移除 `38%/62%` 与 `>= 920px` / `[data-layout="narrow"]` 规则，写入多列 Grid、活跃会话眉标、镂空遮罩与全宽 Popover 样式，保留全部架构守卫必需选择器与 32 项宿主变量）。
+  - [x] 更新 `scripts/ui-preview-browser.ts`（多宽度视口预设 `1440px / 1200px / 760px / 420px / 340px`，移除旧 920px 二态高亮）并同步全部受影响单测与集成测试（含 `tests/unit/ui/rpc-queue.test.ts:537`、`board-wave2-lanes.test.ts`、`board-layout-regressions.test.ts`、`board-snapshot.test.ts`、`board.test.ts`、`board-rework-regressions.test.ts`、`board-settle-clarity.test.ts`、`board-case-nesting.test.ts`、`session-reset-and-guard.test.ts`、`tests/integration/ui-react-*.test.ts`、`gate5-board-ui-and-projection.test.ts`、`v5-selfcheck-fixes.test.ts`），补齐双向钻取保锚回归与 `340px` 源行/长 Diff/表格局部滚动用例。
+  - [x] 通过 Wave 2 全量离线门禁：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run test:portable`、`pnpm run test:all`、`pnpm run build`、`pnpm run ui:preview`。
 
-- [ ] **Wave 3 · 1v1 异构盲审、正式预览浏览器验收、Spec 同步与 Plan 收尾**
-  - [ ] 针对 Wave 2 改动发起 1v1 异构盲审（`gpt-expert` 独立只读复核），清零全部阻塞项并在 `docs/plan-board-grid-popover-notes.md`（拟新增）记录与清算非阻塞跟进项。
-  - [ ] 使用内置浏览器实测正式 `pnpm run ui:preview` 生成的 `dev-temp/board-preview.html`（覆盖 `1440px / 1200px / 760px / 420px / 340px` × 多主题 × 顶部向下展开 × 底部向上翻转 × Case↔Run 原位钻取与返回 × 长报告/着色 Diff × `Esc`/遮罩/源卡点击收起与零横向溢出）。
-  - [ ] 同步更新 `docs/specs/case-protocol.md` 与 `docs/specs/runtime-packaging.md`（第 99–100 行 UI 职责表）看板 UI 交互与布局契约，清理一次性样板 `dev-temp/ui-prototypes/board-grid-popover.html`。
-  - [ ] 全量离线门禁复跑通过后，经独立收尾提交 `git rm` 删除 `docs/plan-board-grid-popover.md` 与 `docs/plan-board-grid-popover-notes.md`（拟新增后收尾删除）。
+- [x] **Wave 3 · 1v1 异构盲审、正式预览浏览器验收、Spec 同步与 Plan 收尾**
+  - [x] 针对 Wave 2 改动发起 1v1 异构盲审（`gpt-expert` 独立只读复核），清零全部阻塞项并在 `docs/plan-board-grid-popover-notes.md`（拟新增）记录与清算非阻塞跟进项。
+  - [x] 使用内置浏览器实测正式 `pnpm run ui:preview` 生成的 `dev-temp/board-preview.html`（覆盖 `1440px / 1200px / 760px / 420px / 340px` × 多主题 × 顶部向下展开 × 底部向上翻转 × Case↔Run 原位钻取与返回 × 长报告/着色 Diff × `Esc`/遮罩/源卡点击收起与零横向溢出）。
+  - [x] 同步更新 `docs/specs/case-protocol.md` 与 `docs/specs/runtime-packaging.md`（第 99–100 行 UI 职责表）看板 UI 交互与布局契约，清理一次性样板 `dev-temp/ui-prototypes/board-grid-popover.html`。
+  - [x] 全量离线门禁复跑通过后，经独立收尾提交 `git rm` 删除 `docs/plan-board-grid-popover.md` 与 `docs/plan-board-grid-popover-notes.md`（拟新增后收尾删除）。
 
 ## 6. 验收标准
 

@@ -16,13 +16,57 @@ import {
   formatCaseExitSummary,
   formatRunCardSummary,
 } from '../reason-labels.ts';
+import type { ActiveFlatCard } from '../state-store.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
 import { AlertIcon, ArrowUpRightIcon, StopIcon } from './MasterListIcons.tsx';
+
+export type ActiveCardEyebrowMeta = Pick<
+  ActiveFlatCard,
+  'domKey' | 'conversationId' | 'shortId' | 'isCurrentConv' | 'tagLabel' | 'derivedTitle' | 'displayTitle' | 'tooltip'
+>;
+
+export function ActiveCardEyebrow({ card }: { readonly card: ActiveCardEyebrowMeta }) {
+  return (
+    <div
+      className="ov-card-eyebrow"
+      data-card-eyebrow={card.domKey}
+      data-current-conv={String(card.isCurrentConv)}
+      title={card.tooltip}
+    >
+      {card.tagLabel ? (
+        <span
+          className={`ov-badge ${card.isCurrentConv ? 'ov-conv-tag-current' : 'ov-conv-tag-ovsr'}`}
+          data-conv-tag={card.tagLabel}
+        >
+          {card.tagLabel}
+        </span>
+      ) : (
+        <span className="ov-badge ov-conv-tag-ovsr" data-conv-tag="其他记录">
+          其他记录
+        </span>
+      )}
+      {!card.isCurrentConv && card.shortId ? (
+        <span className="ov-chip ov-conv-short-id" title={card.conversationId ?? undefined}>
+          #{card.shortId}
+        </span>
+      ) : null}
+      {card.derivedTitle ? (
+        <span className="ov-card-eyebrow-title">{card.derivedTitle}</span>
+      ) : card.isCurrentConv && card.shortId ? (
+        <span className="ov-chip ov-conv-short-id" title={card.conversationId ?? undefined}>
+          #{card.shortId}
+        </span>
+      ) : null}
+    </div>
+  );
+}
 
 export interface CaseCardItemProps {
   readonly caseItem: BoardCompactCaseProjection;
   readonly selected: boolean;
+  readonly isAnchor: boolean;
   readonly isHistory: boolean;
+  readonly eyebrow?: ActiveCardEyebrowMeta;
   readonly onSelect: () => void;
   readonly onStop: () => void;
   readonly onKeyDown: (ev: KeyboardEvent<HTMLElement>) => void;
@@ -31,7 +75,9 @@ export interface CaseCardItemProps {
 export function CaseCardItem({
   caseItem,
   selected,
+  isAnchor,
   isHistory,
+  eyebrow,
   onSelect,
   onStop,
   onKeyDown,
@@ -45,20 +91,24 @@ export function CaseCardItem({
   const timePrefix =
     caseItem.state === 'closed' ? '结案' : exitDisplay ? exitDisplay.timePrefix : '更新';
   const timeIso = caseItem.closedAt ?? caseItem.updatedAt;
+  const anchorKey = `case:${caseItem.caseId}`;
 
   return (
     <article
-      className={`ov-card ov-case-card ov-case-state-${caseItem.state}${selected ? ' is-selected' : ''}${isHistory ? ' is-history' : ''}`}
-      data-card-key={`case:${caseItem.caseId}`}
+      className={`ov-card ov-case-card ov-case-state-${caseItem.state}${selected ? ' is-selected' : ''}${isAnchor ? ' is-popover-anchor' : ''}${eyebrow?.isCurrentConv ? ' is-current-conv' : ''}${isHistory ? ' is-history' : ''}`}
+      data-card-key={anchorKey}
+      data-anchor-key={anchorKey}
       data-case-id={caseItem.caseId}
       data-case-state={caseItem.state}
       data-revision={String(caseItem.revision)}
       data-exit-class={exitDisplay?.exitClass}
+      data-current-conv={eyebrow ? String(eyebrow.isCurrentConv) : undefined}
       tabIndex={0}
       aria-selected={selected}
       onClick={onSelect}
       onKeyDown={onKeyDown}
     >
+      {eyebrow ? <ActiveCardEyebrow card={eyebrow} /> : null}
       <div className="ov-card-header">
         <div className="ov-card-title-wrap">
           <span className="ov-card-title">{caseItem.title || caseItem.caseId}</span>
@@ -146,7 +196,9 @@ export interface RunCardItemProps {
   readonly run: BoardRunProjection;
   readonly parentCase?: BoardCompactCaseProjection;
   readonly selected: boolean;
+  readonly isAnchor: boolean;
   readonly isHistory: boolean;
+  readonly eyebrow?: ActiveCardEyebrowMeta;
   readonly onSelect: () => void;
   readonly onStop: () => void;
   readonly onOpenParentCase: () => void;
@@ -157,7 +209,9 @@ export function RunCardItem({
   run,
   parentCase,
   selected,
+  isAnchor,
   isHistory,
+  eyebrow,
   onSelect,
   onStop,
   onOpenParentCase,
@@ -186,19 +240,23 @@ export function RunCardItem({
         : run.status === 'unknown' || run.status === 'failed'
           ? 'ov-tone-red'
           : 'ov-tone-amber';
+  const anchorKey = `run:${run.runId}`;
 
   return (
     <article
-      className={`ov-card ov-run-card${selected ? ' is-selected' : ''}${isHistory ? ' is-history' : ''}`}
-      data-card-key={`run:${run.runId}`}
+      className={`ov-card ov-run-card${selected ? ' is-selected' : ''}${isAnchor ? ' is-popover-anchor' : ''}${eyebrow?.isCurrentConv ? ' is-current-conv' : ''}${isHistory ? ' is-history' : ''}`}
+      data-card-key={anchorKey}
+      data-anchor-key={anchorKey}
       data-run-id={run.runId}
       data-status={run.status}
       data-ephemeral={String(ephemeral)}
+      data-current-conv={eyebrow ? String(eyebrow.isCurrentConv) : undefined}
       tabIndex={0}
       aria-selected={selected}
       onClick={onSelect}
       onKeyDown={onKeyDown}
     >
+      {eyebrow ? <ActiveCardEyebrow card={eyebrow} /> : null}
       <div className="ov-card-header">
         <div className="ov-card-title-wrap">
           <span className="ov-card-title">

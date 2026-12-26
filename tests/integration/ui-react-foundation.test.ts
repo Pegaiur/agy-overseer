@@ -114,21 +114,21 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
     isDisposed: () => false,
   });
 
-  // 1. 初始快照渲染（验证双形态外壳、KPI 脉冲条、零 fullscreen 死按钮）
+  // 1. 初始快照渲染（验证统一画布外壳、KPI 脉冲条、零 fullscreen 死按钮与零旧宽窄双态属性）
   const initialHtml = mod.renderBoardAppHtml(controller);
   assert.ok(initialHtml.includes('ov-react-root'));
   assert.ok(initialHtml.includes('data-renderer="react19"'));
   assert.ok(initialHtml.includes('data-snapshot-version="0"'));
-  assert.ok(initialHtml.includes('data-layout="narrow"'));
-  assert.ok(initialHtml.includes('data-narrow-view="list"'));
+  assert.ok(initialHtml.includes('data-canvas-stage="true"'));
+  assert.equal(initialHtml.includes('data-layout='), false);
+  assert.equal(initialHtml.includes('data-narrow-view='), false);
   assert.ok(initialHtml.includes('data-active-count="0"'));
   assert.ok(initialHtml.includes('data-kpi="active-runs"'));
   assert.ok(initialHtml.includes('data-kpi="waiting-cases"'));
   assert.equal(initialHtml.includes('data-action="aux-pane"'), false, '必须彻底移除死 fullscreen/aux-pane 按钮');
   assert.equal(initialHtml.includes('sendMessage'), false, '永久禁止 sendMessage');
 
-  // 2. 通过 controller 推进状态并验证双形态切换、4 语义 Tab、盲审遮罩与 Diff 披露渲染
-  controller.syncHostState({ isWideLayout: true });
+  // 2. 通过 controller 推进状态并验证活跃多列网格、4 语义 Tab 与 Diff 披露渲染
   controller.handleBootstrapResult({
     structuredContent: {
       ok: true,
@@ -249,12 +249,12 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
 
   const updatedHtml = mod.renderBoardAppHtml(controller);
   assert.ok(updatedHtml.includes('data-renderer="react19"'));
-  assert.ok(updatedHtml.includes('data-layout="wide"'));
+  assert.ok(updatedHtml.includes('data-active-grid="true"'));
   assert.ok(updatedHtml.includes('data-active-count="2"'));
   assert.ok(updatedHtml.includes('data-kpi="unresolved-unknown"'));
   assert.ok(updatedHtml.includes('已加载范围'));
   assert.ok(updatedHtml.includes(`data-snapshot-version="${controller.getSnapshot().version}"`));
-  assert.ok(controller.getSnapshot().version >= 2);
+  assert.ok(controller.getSnapshot().version >= 1);
 
   // 3. 选中 Case 验证 4 语义 Tab、.ov-case-waiting 与 .ov-case-occupancy
   await controller.selectCase('case-r19-1');
@@ -354,25 +354,25 @@ test('esbuild 内存编译 BoardApp.tsx 并经 react-dom/server 渲染出 data-r
   const masterBlindHtml = mod.renderBoardAppHtml(controller);
   assert.ok(masterBlindHtml.includes('DIRECT_BLIND_ACTIVITY_VISIBLE'), '主列表应直出盲审子 Run 实时活动');
 
-  // 6. P1 回归：窄栏跳转到未加载详情（加载中/失败态）仍必须保留粘性返回栏与防失明徽章，且后台轮询清 errorBanner 时 detailError 不丢失重试按钮
-  controller.syncHostState({ isWideLayout: false });
+  // 6. P1 回归：跳转到未加载详情（加载中/失败态）仍必须保留 Popover 吸顶防失明顶栏与重试按钮，且后台轮询清 errorBanner 时 detailError 不丢失重试按钮
   state.selected = { kind: 'run', id: 'run-missing-404' };
-  state.narrowDetailOpen = true;
+  state.detailAnchorKey = 'run:run-missing-404';
   state.errorBanner = null;
   state.detailError = '加载运行详情失败：NOT_FOUND';
   state.stateVersion += 1;
-  const narrowFailRunHtml = mod.renderBoardAppHtml(controller);
-  assert.ok(narrowFailRunHtml.includes('data-drill-bar="run"'));
-  assert.ok(narrowFailRunHtml.includes('data-action="narrow-back"'));
-  assert.ok(narrowFailRunHtml.includes('重试加载'));
-  assert.ok(narrowFailRunHtml.includes('待决 1'));
+  const failRunHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(failRunHtml.includes('data-popover-bar="true"'));
+  assert.ok(failRunHtml.includes('data-action="close-detail"'));
+  assert.ok(failRunHtml.includes('重试加载'));
+  assert.ok(failRunHtml.includes('待决 1'));
 
   state.selected = { kind: 'case', id: 'case-missing-404' };
+  state.detailAnchorKey = 'case:case-missing-404';
   state.stateVersion += 1;
-  const narrowFailCaseHtml = mod.renderBoardAppHtml(controller);
-  assert.ok(narrowFailCaseHtml.includes('data-drill-bar="case"'));
-  assert.ok(narrowFailCaseHtml.includes('data-action="narrow-back"'));
-  assert.ok(narrowFailCaseHtml.includes('重试加载'));
+  const failCaseHtml = mod.renderBoardAppHtml(controller);
+  assert.ok(failCaseHtml.includes('data-popover-bar="true"'));
+  assert.ok(failCaseHtml.includes('data-action="close-detail"'));
+  assert.ok(failCaseHtml.includes('重试加载'));
 
   // 6b. P1 回归：空补丁加载完毕不误报「尚未加载 Diff 切片」；201 文件超出解析上限时第 201 文件不误报为未追踪新增文件
   const baseRun = state.runs[0]!;

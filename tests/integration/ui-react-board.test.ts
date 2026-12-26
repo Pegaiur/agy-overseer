@@ -31,7 +31,6 @@ import {
 test('React 19 视图回归 1：4 类 data-exit-class 徽章/等待面板标题与 6 项中文 suggestedActions 全量渲染', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
 
   const classes: readonly BoardCaseExitClass[] = ['converged', 'needs_ruling', 'fault', 'interrupted'];
@@ -77,7 +76,6 @@ test('React 19 视图回归 1：4 类 data-exit-class 徽章/等待面板标题�
 test('React 19 视图回归 2：去遮罩全直出、Run 详情全出口展示、SafeMarkdown 与 DiffViewer 渲染', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
 
   // 2a. 去遮罩后时间线与最新 ask_human 均直接渲染
@@ -208,7 +206,6 @@ test('React 19 视图回归 2：去遮罩全直出、Run 详情全出口展示�
 test('React 19 视图回归 3：.ov-case-occupancy 独立红框（无自动清除按钮）且排除活跃正常写锁与跨 Case 写锁', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
 
   // 3a. 存在未释放 unknown + 额外 unresolved + 遗留 writerRunId -> 展示红框且零 button
@@ -268,7 +265,6 @@ test('React 19 视图回归 3：.ov-case-occupancy 独立红框（无自动清�
 test('React 19 视图回归 4：Run 详情 requested/observed 模型与 thought_level 严格分离 + 6 键 stopEvidence 全量渲染', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = true;
   const controller = createBoardController({ app: {}, state, onRender: () => {}, isDisposed: () => false });
 
   const reqOnlyRun: BoardRunDetailProjection = {
@@ -326,10 +322,9 @@ test('React 19 视图回归 4：Run 详情 requested/observed 模型与 thought_
   assert.ok(html2.includes('req-acp (high)') && html2.includes('actual-served-model (medium)'));
 });
 
-test('React 19 视图回归 5：窄栏 <920px Drill-down 粘性返回栏（防失明徽章、返回所属协作、加载/失败态）与宽屏双栏', async () => {
+test('React 19 视图回归 5：统一全宽锚定 Popover 顶栏（防失明徽章、返回所属协作、关闭与加载/失败态）', async () => {
   const ui = await loadReactUiRenderers();
   const state = createInitialBoardState();
-  state.isWideLayout = false;
   state.waitingCaseCount = 2;
   state.unresolvedUnknownCount = 1;
   const c1 = makeCase({ caseId: 'case-drill-1', state: 'waiting' });
@@ -342,38 +337,39 @@ test('React 19 视图回归 5：窄栏 <920px Drill-down 粘性返回栏（防�
 
   await controller.selectCase('case-drill-1');
   controller.setCaseTab('runs');
-  const narrowCaseHtml = ui.renderBoardApp(controller);
-  assert.ok(narrowCaseHtml.includes('data-layout="narrow"') && narrowCaseHtml.includes('data-narrow-view="detail"'));
-  assert.ok(narrowCaseHtml.includes('data-drill-bar="case"') && narrowCaseHtml.includes('← 返回列表'));
-  assert.ok(narrowCaseHtml.includes('待决 2') && narrowCaseHtml.includes('⚠ 占位 1'));
+  const casePopoverHtml = ui.renderBoardApp(controller);
+  assert.ok(casePopoverHtml.includes('data-popover-shell="true"') && casePopoverHtml.includes('data-placement="floating"'));
+  assert.ok(casePopoverHtml.includes('data-popover-bar="true"') && casePopoverHtml.includes('data-action="close-detail"'));
+  assert.ok(casePopoverHtml.includes('data-popover-anchor="case:case-drill-1"'));
+  assert.ok(casePopoverHtml.includes('待决 2') && casePopoverHtml.includes('⚠ 占位 1'));
 
   await controller.selectRun('run-drill-1', { fromCaseId: 'case-drill-1' });
-  const narrowRunHtml = ui.renderBoardApp(controller);
-  assert.ok(narrowRunHtml.includes('data-drill-bar="run"') && narrowRunHtml.includes('← 返回所属协作'));
+  const runPopoverHtml = ui.renderBoardApp(controller);
+  assert.ok(runPopoverHtml.includes('data-action="detail-back"') && runPopoverHtml.includes('← 返回所属协作'));
+  assert.ok(runPopoverHtml.includes('data-popover-anchor="case:case-drill-1"'));
 
-  controller.goBackNarrow();
+  controller.goBackDetail();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(controller.getSnapshot().selected?.kind, 'case');
   assert.equal(controller.getSnapshot().activeCaseTab, 'runs');
+  assert.equal(controller.getSnapshot().detailAnchorKey, 'case:case-drill-1');
 
-  // 未加载详情（加载中/失败态）均保留粘性返回栏与重试加载按钮
+  // 未加载详情（加载中/失败态）均保留吸顶顶栏、防失明徽章与重试加载按钮
   state.selected = { kind: 'run', id: 'run-not-loaded' };
-  state.narrowDetailOpen = true;
+  state.detailAnchorKey = 'run:run-not-loaded';
   state.detailError = null;
   state.stateVersion += 1;
   const loadingHtml = ui.renderBoardApp(controller);
-  assert.ok(loadingHtml.includes('data-drill-bar="run"') && loadingHtml.includes('运行详情加载中'));
+  assert.ok(loadingHtml.includes('data-popover-bar="true"') && loadingHtml.includes('运行详情加载中'));
 
   state.detailError = 'NOT_FOUND';
   state.stateVersion += 1;
   const failHtml = ui.renderBoardApp(controller);
-  assert.ok(failHtml.includes('data-drill-bar="run"') && failHtml.includes('重试加载'));
+  assert.ok(failHtml.includes('data-popover-bar="true"') && failHtml.includes('重试加载'));
 
-  // 宽屏 >=920px 自动切双栏主从，隐藏窄栏返回条
-  controller.syncHostState({ isWideLayout: true });
-  const wideHtml = ui.renderBoardApp(controller);
-  assert.ok(wideHtml.includes('data-layout="wide"'));
-  assert.equal(wideHtml.includes('data-drill-bar='), false);
+  controller.closeDetail();
+  const closedHtml = ui.renderBoardApp(controller);
+  assert.equal(closedHtml.includes('data-popover-shell="true"'), false);
 });
 
 test('React 19 视图回归 6：mountReactBoard 真实挂载、useSyncExternalStore 订阅驱动更新、分页/报告切片/Diff 快速跳转交互与 root.unmount()', async () => {
@@ -501,27 +497,26 @@ test('React 19 视图回归 6：mountReactBoard 真实挂载、useSyncExternalSt
     cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
     await flushReactDom();
 
-    // 1. 真实 createRoot 挂载后应自动由 useSyncExternalStore 渲染窄栏与 10s 耗时
+    // 1. 真实 createRoot 挂载后应自动由 useSyncExternalStore 渲染统一网格画布与 10s 耗时
     await waitForDomCondition(
       () => Boolean(env.root.querySelector('[data-renderer="react19"]')) && env.root.collectText().includes('10s'),
       'mountReactBoard 初始渲染 10s',
     );
     const boardNode = env.root.querySelector('[data-renderer="react19"]');
     assert.ok(boardNode, 'mountReactBoard 必须真实挂载 data-renderer="react19" 根节点');
-    assert.equal(boardNode.getAttribute('data-layout'), 'narrow');
+    assert.ok(env.root.querySelector('[data-canvas-stage="true"]'), '应渲染统一多列画布容器');
+    assert.ok(env.root.querySelector('[data-active-grid="true"]'), '应渲染活跃跨会话多列网格');
+    assert.equal(boardNode.getAttribute('data-layout'), null, '已彻底移除废弃 data-layout 宽窄双态属性');
 
     // 2. 1s 定时器驱动 liveClock -> React useSyncExternalStore 自动更新为 11s
     mockNow += 1_000;
     env.win.fireIntervals(1_000);
     await waitForDomCondition(() => env.root.collectText().includes('11s'), 'liveClock 1s tick 更新 11s');
 
-    // 3. 窗口 resize -> controller.syncHostState -> React useSyncExternalStore 自动切换宽屏布局
+    // 3. 窗口 resize 不破坏统一网格画布
     env.root.clientWidth = 1120;
     env.win.dispatchResize(1120);
-    await waitForDomCondition(
-      () => env.root.querySelector('[data-renderer="react19"]')?.getAttribute('data-layout') === 'wide',
-      'resize 切换宽屏',
-    );
+    assert.ok(env.root.querySelector('[data-active-grid="true"]'));
 
     // 4. 真实点击双游标分页按钮「加载更多运行」与「加载更多协作」
     const moreRunsBtn = env.root.querySelector('button[data-action="load-more-runs"]');

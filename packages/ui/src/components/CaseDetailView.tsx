@@ -1,4 +1,4 @@
-// packages/ui/src/components/CaseDetailView.tsx — Case 详情（窄栏防失明返回条、4 语义 Tab、席位角色卡、时间线、占位红框与上下文联动）
+// packages/ui/src/components/CaseDetailView.tsx — Case 详情（4 语义 Tab、席位角色卡、时间线、占位红框与上下文联动）
 
 import type {
   BoardCaseDetailProjection,
@@ -30,7 +30,7 @@ import { compareCaseAuthority, type BoardCaseTab, type BoardViewSnapshot } from 
 import { CaseSeatCards } from './CaseSeatCards.tsx';
 import { CaseTemplateVisuals } from './CaseTemplateVisuals.tsx';
 import { CaseTimeline } from './CaseTimeline.tsx';
-import { LiveTime, NarrowDrillBar, copyPlainText } from './live-clock.tsx';
+import { LiveTime, copyPlainText } from './live-clock.tsx';
 import { CaseDeliverySummarySection } from './ReviewBasisSection.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
@@ -47,23 +47,12 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
   const compact: BoardCompactCaseProjection | null =
     listCase && full ? (compareCaseAuthority(listCase, full) > 0 ? listCase : full) : (full ?? listCase);
 
-  const drillBar = (
-    <NarrowDrillBar
-      kind="case"
-      backLabel="← 返回列表"
-      crumb={caseId}
-      snapshot={snapshot}
-      onBack={() => controller.goBackNarrow()}
-    />
-  );
-
   if (!compact) {
     return (
       <div className="ov-case-detail" data-detail-case-id={caseId}>
-        {drillBar}
         <div className="ov-detail-body">
           <div className="ov-detail-empty">
-            {snapshot.detailError ? '协作详情加载失败，请返回列表或重试。' : '协作详情加载中…'}
+            {snapshot.detailError ? '协作详情加载失败，请关闭浮层或重试。' : '协作详情加载中…'}
             {snapshot.detailError ? (
               <div style={{ marginTop: 8 }}>
                 <button
@@ -179,9 +168,7 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
       data-case-state={compact.state}
       data-exit-class={exitDisplay?.exitClass}
     >
-      {drillBar}
-
-      <div className="ov-detail-sticky">
+      <div className="ov-detail-head">
         <div className="ov-detail-top">
           <div className="ov-detail-title-group">
             <div className="ov-detail-title-line">
@@ -234,23 +221,23 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
             ) : null}
           </div>
         </div>
+      </div>
 
-        <div className="ov-tabbar" role="tablist" aria-label="协作详情视图">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={snapshot.activeCaseTab === tab.id}
-              data-case-tab={tab.id}
-              className={`ov-tab-item${snapshot.activeCaseTab === tab.id ? ' is-active' : ''}`}
-              onClick={() => controller.setCaseTab(tab.id)}
-            >
-              <span>{tab.label}</span>
-              {tab.count !== null ? <span className="ov-tab-count">{tab.count}</span> : null}
-            </button>
-          ))}
-        </div>
+      <div className="ov-tabbar" role="tablist" aria-label="协作详情视图">
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={snapshot.activeCaseTab === tab.id}
+            data-case-tab={tab.id}
+            className={`ov-tab-item${snapshot.activeCaseTab === tab.id ? ' is-active' : ''}`}
+            onClick={() => controller.setCaseTab(tab.id)}
+          >
+            <span>{tab.label}</span>
+            {tab.count !== null ? <span className="ov-tab-count">{tab.count}</span> : null}
+          </button>
+        ))}
       </div>
 
       <div className="ov-detail-body">

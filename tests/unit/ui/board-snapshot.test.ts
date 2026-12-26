@@ -339,11 +339,20 @@ test('createBoardController 的 subscribe / 退订 / getSnapshot 覆盖全量提
   assert.equal(Object.is(controller.getSnapshot(), snapCleared), true);
 
   // 5. syncHostState：无变化不通知、有变化通知并推进快照
-  assert.equal(controller.syncHostState({ isWideLayout: snapCleared.isWideLayout }), false);
+  assert.equal(
+    controller.syncHostState({ canUpdateModelContext: snapCleared.canUpdateModelContext }),
+    false,
+  );
   assert.equal(listenerACalls, callsAfterClear);
-  assert.equal(controller.syncHostState({ isWideLayout: !snapCleared.isWideLayout }), true);
+  assert.equal(
+    controller.syncHostState({ canUpdateModelContext: !snapCleared.canUpdateModelContext }),
+    true,
+  );
   assert.equal(listenerACalls, callsAfterClear + 1);
-  assert.equal(controller.getSnapshot().isWideLayout, !snapCleared.isWideLayout);
+  assert.equal(
+    controller.getSnapshot().canUpdateModelContext,
+    !snapCleared.canUpdateModelContext,
+  );
 
   // 6. 回调内退订另一个订阅者：当轮不再调用已被退订的监听函数
   let secondCalled = false;
