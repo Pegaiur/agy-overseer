@@ -35,7 +35,7 @@ export {
 
 export const READONLY_TASK_BOUNDARY_HEADER = '[只读任务边界]';
 export const READONLY_TASK_BOUNDARY_SECTION =
-  `${READONLY_TASK_BOUNDARY_HEADER}\n当前任务为只读（access=read）：请仅执行读取、检索与分析，严禁修改工作区文件，避免执行写入操作或需要人工审批的命令。`;
+  `${READONLY_TASK_BOUNDARY_HEADER}\n当前任务为只读（access=read）：请优先使用原生只读文件读取与检索工具完成分析，严禁修改工作区文件，避免执行 shell/终端命令、写入操作或需人工审批的操作。`;
 
 export type StaticGuideInput =
   | string

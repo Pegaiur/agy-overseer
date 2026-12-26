@@ -4,6 +4,7 @@ import type { PeerToolApprovalRule } from '@ovsr/protocol';
 import type { PromptWriteState } from './acp-lifecycle-helpers.ts';
 
 export const DEFAULT_MAX_ACP_PERMISSION_DENIALS = 5;
+export const DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS = 15;
 export const MAX_PERMISSION_WARNING_LABEL_CHARS = 80;
 
 const ALLOWED_PEER_SERVER = 'ovsr-peer';
@@ -53,7 +54,8 @@ export interface MatchNarrowPermissionOptions {
 }
 
 export interface AcpPermissionDenialTracker {
-  denialCount: number;
+  consecutiveDenials: number;
+  totalDenials: number;
   readonly warnings: string[];
 }
 
@@ -67,6 +69,7 @@ export interface EvaluateAcpPermissionInput {
   readonly toolCallMetaById?: ReadonlyMap<string, AcpToolCallMeta>;
   readonly tracker: AcpPermissionDenialTracker;
   readonly maxDenials?: number;
+  readonly maxTotalDenials?: number;
 }
 
 export type AcpPermissionDecision =
@@ -76,11 +79,13 @@ export type AcpPermissionDecision =
       readonly optionId: string;
       readonly warning: string;
       readonly activityLabel: string;
-      readonly denialCount: number;
+      readonly consecutiveDenials: number;
+      readonly totalDenials: number;
     }
   | {
       readonly action: 'cancel_and_stop';
       readonly limitExceeded: boolean;
+      readonly limitKind?: 'consecutive' | 'total';
       readonly warning?: string;
       readonly message: string;
     };
@@ -403,11 +408,42 @@ export function matchNarrowPermissionApproval(
   return findPermissionOptionId(permOptions, 'allow_once');
 }
 
+/** 从 ACP agent_message_chunk 更新载荷提取文本（兼容嵌套 content.text 与顶层 text）。 */
+export function extractAcpAgentMessageText(
+  update: Readonly<Record<string, unknown>>,
+): string | null {
+  const content = isPlainObject(update['content']) ? update['content'] : null;
+  if (content && content['type'] === 'text' && typeof content['text'] === 'string') {
+    return content['text'];
+  }
+  return typeof update['text'] === 'string' ? update['text'] : null;
+}
+
 /**
- * ACP 权限两级分流决策（全程同步执行，确保拒绝计数在首次 await 前原子占位，杜绝并发穿透熔断上限）：
+ * 判定 ACP session/update 事件是否代表真实业务进展，可用于清零连续权限拒绝计数（永不清零累计总计数）：
+ * - 仅放行非空白 agent_message_chunk 文本（兼容嵌套 content.text 与顶层 text）；
+ * - 或 tool_call_update 且 status 精确为 'completed'；
+ * - 排除 tool_call 初始发起、空白文本与失败/取消/拒绝/进行中事件。
+ */
+export function shouldResetAcpPermissionDenials(
+  updateType: string,
+  update: Readonly<Record<string, unknown>>,
+): boolean {
+  if (updateType === 'agent_message_chunk') {
+    const text = extractAcpAgentMessageText(update);
+    return text !== null && text.trim().length > 0;
+  }
+  if (updateType === 'tool_call_update') {
+    return update['status'] === 'completed';
+  }
+  return false;
+}
+
+/**
+ * ACP 权限两级分流决策（全程同步执行，确保连续/累计拒绝计数在首次 await 前原子占位，杜绝并发穿透熔断上限）：
  * 1. 会话已打开且命中窄白名单 -> allow_once；
- * 2. 在途 + 无锁存停止首因 + 存在实证有效的 reject_once + 未超熔断上限 -> 工具级 reject_once（记录去重 warning，不杀进程）；
- * 3. 启前（保留 preStartBlocked）、缺 reject_once 或超熔断上限 -> cancel_and_stop（超限追加 permission_denial_limit_exceeded）。
+ * 2. 在途 + 无锁存停止首因 + 存在实证有效的 reject_once + 未超连续/累计双阈值上限 -> 工具级 reject_once（记录去重 warning，不杀进程）；
+ * 3. 启前（保留 preStartBlocked）、缺 reject_once 或超双阈值任一上限 -> cancel_and_stop（超限追加 permission_denial_limit_exceeded）。
  */
 export function evaluateAcpPermissionRequest(
   input: EvaluateAcpPermissionInput,
@@ -444,11 +480,18 @@ export function evaluateAcpPermissionRequest(
     typeof input.maxDenials === 'number' && Number.isFinite(input.maxDenials)
       ? Math.max(0, Math.floor(input.maxDenials))
       : DEFAULT_MAX_ACP_PERMISSION_DENIALS;
+  const maxTotalDenials =
+    typeof input.maxTotalDenials === 'number' && Number.isFinite(input.maxTotalDenials)
+      ? Math.max(0, Math.floor(input.maxTotalDenials))
+      : DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS;
 
-  // 2. 在途工具级 reject_once 局部拒绝（首版严禁放开 reject_always）
+  // 2. 在途工具级 reject_once 局部拒绝（首版严禁放开 reject_always；双阈值：连续上限 + 永不清零累计上限）
   if (promptWriteState !== 'not_called' && firstStopCause === null && rejectOnceOptionId !== null) {
-    if (tracker.denialCount < maxDenials) {
-      tracker.denialCount += 1;
+    const consecutiveExceeded = tracker.consecutiveDenials >= maxDenials;
+    const totalExceeded = tracker.totalDenials >= maxTotalDenials;
+    if (!consecutiveExceeded && !totalExceeded) {
+      tracker.consecutiveDenials += 1;
+      tracker.totalDenials += 1;
       const safeLabel = formatSafePermissionLabel(mergedToolCall);
       const warning = `permission_denied:${safeLabel}`;
       if (!tracker.warnings.includes(warning)) {
@@ -459,7 +502,8 @@ export function evaluateAcpPermissionRequest(
         optionId: rejectOnceOptionId,
         warning,
         activityLabel: warning,
-        denialCount: tracker.denialCount,
+        consecutiveDenials: tracker.consecutiveDenials,
+        totalDenials: tracker.totalDenials,
       };
     }
 
@@ -467,11 +511,21 @@ export function evaluateAcpPermissionRequest(
     if (!tracker.warnings.includes(limitWarning)) {
       tracker.warnings.push(limitWarning);
     }
+    if (consecutiveExceeded) {
+      return {
+        action: 'cancel_and_stop',
+        limitExceeded: true,
+        limitKind: 'consecutive',
+        warning: limitWarning,
+        message: `ACP 权限请求连续被拒已达熔断上限（${maxDenials} 次），已取消并终止运行。`,
+      };
+    }
     return {
       action: 'cancel_and_stop',
       limitExceeded: true,
+      limitKind: 'total',
       warning: limitWarning,
-      message: `ACP 权限请求连续被拒已达熔断上限（${maxDenials} 次），已取消并终止运行。`,
+      message: `ACP 权限请求累计被拒已达熔断上限（${maxTotalDenials} 次），已取消并终止运行。`,
     };
   }
 

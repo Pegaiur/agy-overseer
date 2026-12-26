@@ -399,6 +399,7 @@ export function buildMultiMemberPromptBundle(params: {
   readonly allowedAskTargets: readonly string[];
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
+  readonly access?: 'read' | 'write';
 }): PreparedPromptBundle & { readonly skipCaseSourceRun?: boolean } {
   const { store } = params;
   // 永远以外部可见性视角（viewer='external'）读取案例详情，从存储层杜绝任何未公开盲审泄漏！
@@ -538,6 +539,9 @@ export function buildMultiMemberPromptBundle(params: {
       ? replies[replies.length - 1]?.id
       : undefined;
 
+  const effectiveAccess =
+    params.access ??
+    (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -547,6 +551,7 @@ export function buildMultiMemberPromptBundle(params: {
       title: caseDetail?.title,
       config,
     },
+    ...(effectiveAccess ? { access: effectiveAccess } : {}),
     delivery,
     replies,
     staticGuides,

@@ -1,14 +1,16 @@
 // tests/unit/drivers/wave2-3-acp-hardening.test.ts — Wave 2 权限分流（P0-1 / reject_once 原子熔断）与 Hermes/source-context 只读封口单测
 
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import {
   AcpSessionError,
   AcpTransport,
+  DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS,
   MAX_TOOL_EVENTS,
   READONLY_TASK_BOUNDARY_HEADER,
+  applyAcpSessionConfig,
+  applyObservedConfigUpdate,
   assembleAgyPromptText,
   createAcpSessionState,
   evaluateAcpPermissionRequest,
@@ -17,36 +19,14 @@ import {
   matchNarrowPermissionApproval,
   negotiateHermesSessionConfig,
   prepareCaseContext,
+  shouldResetAcpPermissionDenials,
   startAcpLifecycle,
   upsertToolCallMeta,
   type AcpPermissionDenialTracker,
   type AcpToolCallMeta,
 } from '@ovsr/drivers';
 import { assertHermesReadonlyPolicyBeforePrompt } from '../../../packages/drivers/src/hermes-acp-helpers.ts';
-
-class MockAcpChild extends EventEmitter {
-  pid: number | undefined = undefined;
-  exitCode: number | null = null;
-  signalCode: NodeJS.Signals | null = null;
-  stdin: Writable;
-  stdout: PassThrough;
-  stderr = new PassThrough();
-
-  constructor(stdin: Writable, stdout: PassThrough) {
-    super();
-    this.stdin = stdin;
-    this.stdout = stdout;
-  }
-
-  exitClean(code = 0): void {
-    if (this.exitCode !== null) return;
-    this.exitCode = code;
-    this.stdout.end();
-    this.stderr.end();
-    this.emit('exit', code, null);
-    this.emit('close', code, null);
-  }
-}
+import { MockAcpChild } from '../../support/mock-acp-child.ts';
 
 type ChildFactory = Parameters<typeof startAcpLifecycle>[0]['spawnProcess'];
 
@@ -264,8 +244,8 @@ test('P0-1 窄权限白名单：call_mcp_tool 嵌套校验、args 冲突拒绝�
 });
 
 test('ACP 权限两级分流：在途 reject_once 恢复、并发同步原子熔断、严禁 reject_always、启前保留 preStartBlocked 与缓存零泄漏', async () => {
-  // 1. 纯同步并发原子熔断：5 次 reject_once 后第 6 次立即熔断
-  const tracker: AcpPermissionDenialTracker = { denialCount: 0, warnings: [] };
+  // 1. 纯同步并发原子熔断：5 次 reject_once 后第 6 次立即熔断（精确文案区分连续上限）
+  const tracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
   const reqParams = {
     sessionId: 's-1',
     toolCall: { name: 'write_file', kind: 'edit', rawInput: { path: 'a.txt' } },
@@ -283,7 +263,8 @@ test('ACP 权限两级分流：在途 reject_once 恢复、并发同步原子熔
       tracker,
     });
     assert.equal(d.action, 'reject_once');
-    assert.equal(d.denialCount, i);
+    assert.equal(d.consecutiveDenials, i);
+    assert.equal(d.totalDenials, i);
   }
   assert.deepEqual(tracker.warnings, ['permission_denied:write_file']);
   const d6 = evaluateAcpPermissionRequest({
@@ -295,10 +276,12 @@ test('ACP 权限两级分流：在途 reject_once 恢复、并发同步原子熔
   });
   assert.equal(d6.action, 'cancel_and_stop');
   assert.equal(d6.limitExceeded, true);
+  assert.equal(d6.limitKind, 'consecutive');
+  assert.ok(d6.message.includes('连续被拒'));
   assert.ok(tracker.warnings.includes('permission_denial_limit_exceeded'));
 
   // 2. 仅有 reject_always（无 reject_once）与启前（promptWriteState='not_called'）均不可局部拒绝
-  const trackerAlways: AcpPermissionDenialTracker = { denialCount: 0, warnings: [] };
+  const trackerAlways: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
   const dAlways = evaluateAcpPermissionRequest({
     params: {
       sessionId: 's-1',
@@ -313,7 +296,7 @@ test('ACP 权限两级分流：在途 reject_once 恢复、并发同步原子熔
   assert.equal(dAlways.action, 'cancel_and_stop');
   assert.equal(dAlways.limitExceeded, false);
 
-  const trackerPre: AcpPermissionDenialTracker = { denialCount: 0, warnings: [] };
+  const trackerPre: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
   const dPre = evaluateAcpPermissionRequest({
     params: reqParams,
     sessionId: 's-1',
@@ -583,5 +566,226 @@ test('盲审回归（P2-1）：直调白名单拒绝 args 孤立顶替主参数�
       { expectedSessionId: 'sess-p21' },
     ),
     null,
+  );
+});
+
+test('D-01：applyObservedConfigUpdate 与 set_config_option 局部数组回包按 id 合并且不抹除 edit_approval_policy', async () => {
+  const state = createAcpSessionState();
+  state.sessionId = 's-merge';
+  state.configOptions = [
+    { id: 'model', category: 'model', currentValue: 'anthropic:claude', options: [{ value: 'anthropic:claude' }, { value: 'openai:gpt-5' }] },
+    { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'ask', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+  ];
+
+  // 1. 异步 config_option_update 局部数组省略 edit_approval_policy 并追加新项 -> 保留原 edit_approval_policy
+  applyObservedConfigUpdate(state, {
+    configOptions: [
+      { id: 'model', category: 'model', currentValue: 'openai:gpt-5' },
+      { id: 'extra_flag', currentValue: 'on' },
+    ],
+  });
+  assert.equal(state.configObserved['model'], 'openai:gpt-5');
+  assert.equal(state.configOptions.find((o) => o.id === 'edit_approval_policy')?.currentValue, 'ask');
+  assert.equal(state.configOptions.find((o) => o.id === 'extra_flag')?.currentValue, 'on');
+  assert.doesNotThrow(() => assertHermesReadonlyPolicyBeforePrompt(state, { readonlyTask: true }));
+
+  // 2. 公共 session/set_config_option 返回局部数组同样按 id 合并，且不覆写未回传的 edit_approval_policy
+  const out = new PassThrough();
+  const transport = new AcpTransport({
+    stdin: new Writable({
+      write(chunk, _enc, cb) {
+        const msg = JSON.parse(chunk.toString('utf8')) as { id?: number; method?: string };
+        if (msg.method === 'session/set_config_option') {
+          out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [{ id: 'model', category: 'model', currentValue: 'anthropic:claude' }] } })}\n`);
+        }
+        cb();
+      },
+    }),
+    stdout: out,
+  });
+  try {
+    await applyAcpSessionConfig(transport, state, { model: 'anthropic:claude' });
+    assert.equal(state.configObserved['model'], 'anthropic:claude');
+    assert.equal(state.configOptions.find((o) => o.id === 'edit_approval_policy')?.currentValue, 'ask');
+    // 3. 局部推送将 edit_approval_policy 改为 workspace_session 后立即触发只读拦截
+    applyObservedConfigUpdate(state, {
+      configOptions: [{ id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'workspace_session' }],
+    });
+    assert.throws(
+      () => assertHermesReadonlyPolicyBeforePrompt(state, { readonlyTask: true }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'readonly_policy_downgrade_failed',
+    );
+  } finally {
+    transport.close();
+  }
+});
+
+test('D-02：shouldResetAcpPermissionDenials 纯函数守卫与「连续 + 总上限」双阈值（总计数永不清零）', () => {
+  assert.equal(DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS, 15);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'text', text: '进展' } }), true);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { text: 'top-level ok' }), true);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'text', text: '   \n\t' } }), false);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { text: '   ' }), false);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'image', data: 'abc' } }), false);
+  assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { status: 'completed' }), true);
+  assert.equal(shouldResetAcpPermissionDenials('tool_call', { status: 'completed' }), false);
+  for (const status of ['failed', 'cancelled', 'rejected', 'in_progress', 'pending']) {
+    assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { status }), false, `不得在 status=${status} 清零`);
+  }
+
+  // 连续上限 3、总上限 6：每 2 次被拒后清零连续计数，前 6 次全部 reject_once，第 7 次触达累计总上限熔断
+  const tracker: AcpPermissionDenialTracker = { consecutiveDenials: 0, totalDenials: 0, warnings: [] };
+  const params = {
+    sessionId: 's-dual',
+    toolCall: { name: 'exec', kind: 'execute' },
+    options: [{ optionId: 'deny', kind: 'reject_once' }],
+  };
+  for (let round = 0; round < 3; round += 1) {
+    for (let i = 1; i <= 2; i += 1) {
+      const d = evaluateAcpPermissionRequest({
+        params,
+        sessionId: 's-dual',
+        promptWriteState: 'confirmed',
+        firstStopCause: null,
+        tracker,
+        maxDenials: 3,
+        maxTotalDenials: 6,
+      });
+      assert.equal(d.action, 'reject_once');
+      assert.equal(d.consecutiveDenials, i);
+      assert.equal(d.totalDenials, round * 2 + i);
+    }
+    tracker.consecutiveDenials = 0;
+  }
+  const d7 = evaluateAcpPermissionRequest({
+    params,
+    sessionId: 's-dual',
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    tracker,
+    maxDenials: 3,
+    maxTotalDenials: 6,
+  });
+  assert.equal(d7.action, 'cancel_and_stop');
+  assert.equal(d7.limitExceeded, true);
+  assert.equal(d7.limitKind, 'total');
+  assert.ok(d7.message.includes('累计被拒'));
+  assert.equal(d7.message.includes('连续被拒'), false);
+});
+
+test('D-02 生命周期集成：合法进展清零连续计数，非进展不清零，总上限精准熔断', async () => {
+  const out = new PassThrough();
+  const responses: Array<{ id?: number; result?: { outcome?: { outcome?: string } } }> = [];
+  let child!: MockAcpChild;
+  const sendPerm = (id: number) =>
+    out.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId: 's-d02', toolCall: { name: 'exec', kind: 'execute' }, options: [{ optionId: 'deny', kind: 'reject_once' }] } })}\n`);
+  const stdin = new Writable({
+    write(chunk, _enc, cb) {
+      for (const line of chunk.toString('utf8').split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const msg = JSON.parse(trimmed) as { id?: number; method?: string; result?: { outcome?: { outcome?: string } } };
+        if (!msg.method && msg.id !== undefined) {
+          responses.push(msg);
+          if (msg.id === 1001) {
+            // 非进展事件不得清零连续计数；真实文本清零连续计数但保留总计数
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call', toolCallId: 't1', status: 'in_progress' } } })}\n`);
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   ' } } } })}\n`);
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step1' } } } })}\n`);
+            sendPerm(1002);
+          } else if (msg.id === 1002) {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } } })}\n`);
+            sendPerm(1003);
+          } else if (msg.id === 1003) {
+            sendPerm(1004);
+          }
+          continue;
+        }
+        if (msg.method === 'initialize') out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+        else if (msg.method === 'session/new') out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-d02' } })}\n`);
+        else if (msg.method === 'session/prompt') sendPerm(1001);
+      }
+      cb();
+    },
+  });
+  stdin.on('finish', () => child.exitClean(0));
+  child = new MockAcpChild(stdin, out);
+  const outcome = await startAcpLifecycle({
+    runId: 'run-d02-total',
+    cwd: process.cwd(),
+    capabilities: { stop: 'process' },
+    maxPermissionDenials: 2,
+    maxTotalPermissionDenials: 3,
+    stopBudgetMs: 600,
+    spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+    buildPromptBlocks: () => [{ type: 'text', text: 'go' }],
+  }).wait();
+  assert.equal(outcome.status, 'blocked');
+  assert.equal(outcome.reason, 'interaction_unavailable');
+  assert.ok(String(outcome.message ?? '').includes('累计被拒'));
+  assert.equal(responses.filter((r) => r.result?.outcome?.outcome === 'selected').length, 3);
+});
+
+test('D-02 返工回归：缺失或空字符串 sessionId 的文本通知不得清零连续拒绝计数', async () => {
+  for (const label of ['missing', 'empty'] as const) {
+    const out = new PassThrough();
+    const responses: Array<{ id?: number; result?: { outcome?: { outcome?: string } } }> = [];
+    let child!: MockAcpChild;
+    const sendPerm = (id: number) =>
+      out.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId: 's-sid', toolCall: { name: 'exec', kind: 'execute' }, options: [{ optionId: 'deny', kind: 'reject_once' }] } })}\n`);
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const msg = JSON.parse(trimmed) as { id?: number; method?: string; result?: { outcome?: { outcome?: string } } };
+          if (!msg.method && msg.id !== undefined) {
+            responses.push(msg);
+            if (msg.id === 1101) {
+              const params =
+                label === 'empty'
+                  ? { sessionId: '', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fake progress' } } }
+                  : { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fake progress' } } };
+              out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params })}\n`);
+              sendPerm(1102);
+            }
+            continue;
+          }
+          if (msg.method === 'initialize') out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentCapabilities: {} } })}\n`);
+          else if (msg.method === 'session/new') out.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-sid' } })}\n`);
+          else if (msg.method === 'session/prompt') sendPerm(1101);
+        }
+        cb();
+      },
+    });
+    stdin.on('finish', () => child.exitClean(0));
+    child = new MockAcpChild(stdin, out);
+    const outcome = await startAcpLifecycle({
+      runId: `run-d02-sid-${label}`,
+      cwd: process.cwd(),
+      capabilities: { stop: 'process' },
+      maxPermissionDenials: 1,
+      maxTotalPermissionDenials: 10,
+      stopBudgetMs: 600,
+      spawnProcess: () => child as unknown as ReturnType<ChildFactory>,
+      buildPromptBlocks: () => [{ type: 'text', text: 'go' }],
+    }).wait();
+    assert.equal(outcome.status, 'blocked', `${label} sessionId 不得清零连续计数`);
+    assert.ok(String(outcome.message ?? '').includes('连续被拒'), `${label} 应触发连续上限`);
+    assert.equal(responses.find((r) => r.id === 1102)?.result?.outcome?.outcome, 'cancelled', `${label} 第 2 次应被 cancelled`);
+  }
+});
+
+test('D-01: 同 id 局部数组更新省略 category 时保留原分类并更新 observed，只读复核准确拦截', () => {
+  const state = createAcpSessionState();
+  state.configOptions = [{ id: 'policy', category: 'edit_approval_policy', currentValue: 'ask', value: 'ask' }];
+  applyObservedConfigUpdate(state, {
+    configOptions: [{ id: 'policy', currentValue: 'workspace_session' }],
+  });
+  assert.equal(state.configOptions[0]?.category, 'edit_approval_policy');
+  assert.equal(state.configObserved['mode'], 'workspace_session');
+  assert.throws(
+    () => assertHermesReadonlyPolicyBeforePrompt(state, { readonlyTask: true }),
+    (err: unknown) => err instanceof AcpSessionError && err.reason === 'readonly_policy_downgrade_failed',
   );
 });

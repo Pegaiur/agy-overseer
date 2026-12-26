@@ -180,36 +180,27 @@ function updateObservedFromSetResult(
   const rec = asRecord(res);
   if (!rec) return null;
   if (Array.isArray(rec['configOptions'])) {
-    const prevOptions = [...state.configOptions];
+    // 复用公共按 id 合并逻辑，仅从本次服务端原始回包读取目标选项自身值以防局部省略误取旧值充当确认
     applyObservedConfigUpdate(state, rec);
-    const returnedOptions = state.configOptions;
-    const returnedById = new Map(returnedOptions.map((o) => [o.id, o]));
-    // 合并部分回包选项：保留此前已观测但本次未回传的选项（例如切模型回包省略 edit_approval_policy），严禁丢失只读策略事实
-    const merged: AcpConfigOption[] = prevOptions.map((prev) => returnedById.get(prev.id) ?? prev);
-    for (const opt of returnedOptions) {
-      if (!prevOptions.some((p) => p.id === opt.id)) merged.push(opt);
+    let returnedTarget: Record<string, unknown> | null = null;
+    for (const item of rec['configOptions']) {
+      const itemRec = asRecord(item);
+      if (nonEmpty(itemRec?.['id']) === optionId) {
+        returnedTarget = itemRec;
+      }
     }
-    state.configOptions = merged;
-    const returnedTarget = returnedById.get(optionId);
-    return readOwnOptionValue(returnedTarget);
+    return returnedTarget
+      ? (nonEmpty(returnedTarget['currentValue']) ?? nonEmpty(returnedTarget['value']))
+      : null;
   }
   const returnedId = nonEmpty(rec['configId']) ?? nonEmpty(rec['id']);
   if (returnedId && returnedId !== optionId) {
     applyObservedConfigUpdate(state, rec);
-    const valOther = nonEmpty(rec['value']) ?? nonEmpty(rec['currentValue']);
-    if (valOther) {
-      state.configOptions = state.configOptions.map((o) =>
-        o.id === returnedId ? { ...o, currentValue: valOther, value: valOther } : o,
-      );
-    }
     return null;
   }
   const val = nonEmpty(rec['value']) ?? nonEmpty(rec['currentValue']);
   if (val) {
     applyObservedConfigUpdate(state, { configId: optionId, value: val });
-    state.configOptions = state.configOptions.map((o) =>
-      o.id === optionId ? { ...o, currentValue: val, value: val } : o,
-    );
   }
   return val;
 }
@@ -285,6 +276,12 @@ export async function negotiateHermesSessionConfig(
         warnings.push(`config_value_unsupported:model=${reqModel}`);
       } else {
         try {
+          let applied = false;
+          const applyModelSet = (raw: unknown): void => {
+            if (applied) return;
+            applied = true;
+            updateObservedFromSetResult(state, modelOpt.id, raw);
+          };
           const res = await transport.request<unknown>(
             'session/set_config_option',
             {
@@ -292,11 +289,10 @@ export async function negotiateHermesSessionConfig(
               configId: modelOpt.id,
               value: match.matched,
             },
-            { timeoutMs: input.timeoutMs },
+            { timeoutMs: input.timeoutMs, onResponse: applyModelSet },
           );
           resolvedModelForDriftCheck = match.matched;
-          const updated = updateObservedFromSetResult(state, modelOpt.id, res);
-          if (updated !== null) observedModel = updated;
+          applyModelSet(res);
           syncObservedFromLatestOptions();
         } catch (err) {
           warnings.push(`config_set_failed:model:${err instanceof Error ? err.message : String(err)}`);
@@ -316,6 +312,12 @@ export async function negotiateHermesSessionConfig(
         warnings.push(`config_value_unsupported:effort=${reqEffort}`);
       } else {
         try {
+          let applied = false;
+          const applyEffortSet = (raw: unknown): void => {
+            if (applied) return;
+            applied = true;
+            updateObservedFromSetResult(state, effortOpt.id, raw);
+          };
           const res = await transport.request<unknown>(
             'session/set_config_option',
             {
@@ -323,10 +325,9 @@ export async function negotiateHermesSessionConfig(
               configId: effortOpt.id,
               value: reqEffort,
             },
-            { timeoutMs: input.timeoutMs },
+            { timeoutMs: input.timeoutMs, onResponse: applyEffortSet },
           );
-          const updated = updateObservedFromSetResult(state, effortOpt.id, res);
-          if (updated !== null) observedEffort = updated;
+          applyEffortSet(res);
           syncObservedFromLatestOptions();
         } catch (err) {
           warnings.push(`config_set_failed:effort:${err instanceof Error ? err.message : String(err)}`);
@@ -339,7 +340,12 @@ export async function negotiateHermesSessionConfig(
   const editApprovalOpt = findOptionByAliases(state.configOptions, HERMES_EDIT_APPROVAL_ALIASES);
   const modeOpt = editApprovalOpt ?? findOptionByAliases(state.configOptions, HERMES_MODE_ALIASES);
   if (input.readonlyTask) {
-    if (editApprovalOpt && state.sessionId) {
+    if (!editApprovalOpt) {
+      // 诚实披露未观测到只读策略选项：不强停、不伪造 observed.mode
+      if (!warnings.includes('readonly_policy_unverified')) {
+        warnings.push('readonly_policy_unverified');
+      }
+    } else if (state.sessionId) {
       const currentPolicy = readOwnOptionValue(editApprovalOpt);
       observedMode = currentPolicy;
       if (currentPolicy !== 'ask') {
@@ -351,6 +357,13 @@ export async function negotiateHermesSessionConfig(
           );
         }
         let setRes: unknown;
+        let confirmed: string | null = null;
+        let appliedPolicySet = false;
+        const applyPolicySet = (raw: unknown): void => {
+          if (appliedPolicySet) return;
+          appliedPolicySet = true;
+          confirmed = updateObservedFromSetResult(state, editApprovalOpt.id, raw);
+        };
         try {
           setRes = await transport.request<unknown>(
             'session/set_config_option',
@@ -359,7 +372,7 @@ export async function negotiateHermesSessionConfig(
               configId: editApprovalOpt.id,
               value: 'ask',
             },
-            { timeoutMs: input.timeoutMs },
+            { timeoutMs: input.timeoutMs, onResponse: applyPolicySet },
           );
         } catch (err) {
           throw new AcpSessionError(
@@ -368,10 +381,12 @@ export async function negotiateHermesSessionConfig(
             err,
           );
         }
-        const confirmed = updateObservedFromSetResult(state, editApprovalOpt.id, setRes);
+        applyPolicySet(setRes);
         // 严禁经 syncObservedFromLatestOptions 回退读取 mode 别名，仅核验 edit_approval_policy 自身最新值
+        // 若同 chunk 随后推送了策略变更，latestOwn 会反映最新值并拦截过时的 ask 回包确认
         const latestEditOpt = findOptionByAliases(state.configOptions, HERMES_EDIT_APPROVAL_ALIASES);
-        const confirmedOwn = confirmed ?? readOwnOptionValue(latestEditOpt);
+        const latestOwn = readOwnOptionValue(latestEditOpt);
+        const confirmedOwn = confirmed === 'ask' ? latestOwn : (confirmed ?? latestOwn);
         if (confirmedOwn !== 'ask') {
           throw new AcpSessionError(
             'readonly_policy_downgrade_failed',
@@ -390,6 +405,12 @@ export async function negotiateHermesSessionConfig(
         warnings.push(`config_value_unsupported:mode=${reqMode}`);
       } else {
         try {
+          let applied = false;
+          const applyModeSet = (raw: unknown): void => {
+            if (applied) return;
+            applied = true;
+            updateObservedFromSetResult(state, modeOpt.id, raw);
+          };
           const res = await transport.request<unknown>(
             'session/set_config_option',
             {
@@ -397,10 +418,9 @@ export async function negotiateHermesSessionConfig(
               configId: modeOpt.id,
               value: reqMode,
             },
-            { timeoutMs: input.timeoutMs },
+            { timeoutMs: input.timeoutMs, onResponse: applyModeSet },
           );
-          const updated = updateObservedFromSetResult(state, modeOpt.id, res);
-          if (updated !== null) observedMode = updated;
+          applyModeSet(res);
           syncObservedFromLatestOptions();
         } catch (err) {
           warnings.push(`config_set_failed:mode:${err instanceof Error ? err.message : String(err)}`);
@@ -438,7 +458,11 @@ export async function negotiateHermesSessionConfig(
   state.configObserved['model'] = observed.model;
   state.configObserved['effort'] = observed.effort;
   state.configObserved['mode'] = observed.mode;
-  state.configWarnings.push(...warnings);
+  for (const w of warnings) {
+    if (!state.configWarnings.includes(w)) {
+      state.configWarnings.push(w);
+    }
+  }
 
   return {
     requested,

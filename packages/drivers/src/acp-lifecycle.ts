@@ -41,6 +41,8 @@ import {
   type PromptWriteState,
 } from './acp-lifecycle-helpers.ts';
 import {
+  extractAcpAgentMessageText,
+  shouldResetAcpPermissionDenials,
   upsertToolCallMeta,
   type AcpPermissionDenialTracker,
   type AcpToolCallMeta,
@@ -76,8 +78,10 @@ export interface AcpLifecycleOptions {
   readonly rpcTimeoutMs?: number;
   readonly stopBudgetMs?: number;
   readonly deadlineAt?: number;
-  /** 单 Run 允许在途工具级 reject_once 局部拒绝的最大次数（默认 5，可测试注入）。 */
+  /** 单 Run 允许在途工具级 reject_once 连续局部拒绝的最大次数（默认 5，可测试注入）。 */
   readonly maxPermissionDenials?: number;
+  /** 单 Run 允许在途工具级 reject_once 累计局部拒绝的最大次数（默认 15，永不清零，可测试注入）。 */
+  readonly maxTotalPermissionDenials?: number;
   /** stdout EOF 排空收敛检查窗口（默认 500ms，可测试注入）。 */
   readonly stdoutEofConvergeMs?: number;
   /** Wall-clock 时钟（用于 deadlineAt 任务截止）。 */
@@ -178,7 +182,11 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   let toolEvents: AcpToolEvent[] = [];
   /** 私域有界工具调用元数据缓存（与 toolEvents 同步淘汰，仅用于权限补全绝不落库）。 */
   const toolCallMetaById = new Map<string, AcpToolCallMeta>();
-  const permissionTracker: AcpPermissionDenialTracker = { denialCount: 0, warnings: [] };
+  const permissionTracker: AcpPermissionDenialTracker = {
+    consecutiveDenials: 0,
+    totalDenials: 0,
+    warnings: [],
+  };
 
   const latchStopCause = (cause: string): void => {
     if (firstStopCause === null) firstStopCause = cause;
@@ -233,14 +241,16 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       return;
     }
 
+    if (
+      expectedSid !== null &&
+      notifSessionId === expectedSid &&
+      shouldResetAcpPermissionDenials(updateType, update)
+    ) {
+      permissionTracker.consecutiveDenials = 0;
+    }
+
     if (updateType === 'agent_message_chunk') {
-      const content = asRecord(update['content']);
-      const text =
-        content && content['type'] === 'text' && typeof content['text'] === 'string'
-          ? content['text']
-          : typeof update['text'] === 'string'
-            ? update['text']
-            : null;
+      const text = extractAcpAgentMessageText(update);
       if (text !== null) textChunks.push(text);
     } else if (updateType === 'tool_call' || updateType === 'tool_call_update') {
       finalSegmentStart = textChunks.length;
@@ -279,6 +289,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       toolCallMetaById,
       tracker: permissionTracker,
       maxDenials: options.maxPermissionDenials,
+      maxTotalDenials: options.maxTotalPermissionDenials,
       remainingStopBudget,
       onRejectOnceActivity: (activityLabel) => {
         options.hooks?.onActivity?.(activityLabel, undefined, 'permission_denied', {

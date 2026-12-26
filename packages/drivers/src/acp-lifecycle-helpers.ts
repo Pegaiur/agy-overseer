@@ -632,6 +632,7 @@ export interface DispatchAcpServerRequestInput {
   readonly toolCallMetaById: ReadonlyMap<string, AcpToolCallMeta>;
   readonly tracker: AcpPermissionDenialTracker;
   readonly maxDenials?: number;
+  readonly maxTotalDenials?: number;
   readonly remainingStopBudget: () => number;
   readonly onRejectOnceActivity: (activityLabel: string) => void;
   readonly onBlockedCancel: (message: string) => void;
@@ -681,6 +682,7 @@ export async function dispatchAcpServerRequest(
       toolCallMetaById: input.toolCallMetaById,
       tracker: input.tracker,
       maxDenials: input.maxDenials,
+      maxTotalDenials: input.maxTotalDenials,
     });
 
     if (decision.action === 'allow_once') {

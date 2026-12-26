@@ -716,3 +716,56 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('D-01 & D-04 回归：set_config_option 局部回包保留 edit_approval_policy；只读未暴露策略追加去重 readonly_policy_unverified', async () => {
+  const dir = withTempDir('ovsr-hermes-d01-d04-');
+  const logPartial = path.join(dir, 'partial.json');
+  try {
+    // 1. 切模型返回局部 configOptions 省略 edit_approval_policy，随后仍触发只读降级（且不遗漏既有策略）
+    const dPartial = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec(
+        {
+          logPath: logPartial,
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'anthropic:claude', options: [{ value: 'anthropic:claude' }, { value: 'openai:gpt-5' }] },
+            { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'workspace_session', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+          ],
+          setConfigOptionsResponseById: {
+            model: [{ id: 'model', category: 'model', currentValue: 'openai:gpt-5' }],
+          },
+        },
+        dir,
+      ),
+    });
+    const outPartial = await (
+      await dPartial.start(baseContext({ cwd: dir, access: 'read', purpose: 'review', model: 'openai:gpt-5' }))
+    ).wait();
+    assert.equal(outPartial.status, 'completed');
+    assert.equal((outPartial.bindingPatch?.['observed'] as Record<string, unknown>)['mode'], 'ask');
+    const recPartial = JSON.parse(fs.readFileSync(logPartial, 'utf8')) as {
+      paramsByMethod: Record<string, Array<{ configId?: string; value?: string }>>;
+    };
+    assert.ok((recPartial.paramsByMethod['session/set_config_option'] ?? []).some((c) => c.configId === 'edit_approval_policy' && c.value === 'ask'));
+
+    // 2. 只读任务下服务端未暴露 edit_approval_policy：不强停、不伪造 observed.mode，追加去重 readonly_policy_unverified
+    const dUnverified = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec(
+        {
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'anthropic:claude', options: [{ value: 'anthropic:claude' }] },
+          ],
+        },
+        dir,
+      ),
+    });
+    const outUnverified = await (
+      await dUnverified.start(baseContext({ cwd: dir, access: 'read', purpose: 'review' }))
+    ).wait();
+    assert.equal(outUnverified.status, 'completed');
+    assert.equal((outUnverified.bindingPatch?.['observed'] as Record<string, unknown>)['mode'], null);
+    const warnings = (outUnverified.result?.['warnings'] as string[]) ?? [];
+    assert.equal(warnings.filter((w) => w === 'readonly_policy_unverified').length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

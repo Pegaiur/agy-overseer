@@ -448,6 +448,7 @@ export function prepareSingleDispatchPromptContext(params: {
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
   readonly runsDir?: string;
+  readonly access?: RunAccess;
 }): PreparedSinglePromptContext {
   const caseDetail = params.store.queryCaseDetail(params.caseId);
   const config = caseDetail?.config ?? {};
@@ -473,6 +474,7 @@ export function prepareSingleDispatchPromptContext(params: {
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
     runsDir: params.runsDir,
+    ...(params.access ? { access: params.access } : {}),
   });
 
   const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
@@ -763,6 +765,7 @@ export async function prepareRunBeforeDriverStart(params: {
         allowedAskTargets: effectiveReq.allowedAskTargets ?? [],
         contextMode: effectiveReq.contextMode,
         resumedFromRunId: effectiveReq.resumedFromRunId,
+        access: effectiveReq.access,
       });
       return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
     }
@@ -777,6 +780,7 @@ export async function prepareRunBeforeDriverStart(params: {
       imagePaths: effectiveReq.imagePaths,
       scope: effectiveReq.scope,
       runsDir,
+      access: effectiveReq.access,
     });
     return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
   } catch (err) {

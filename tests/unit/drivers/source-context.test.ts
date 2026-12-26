@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  READONLY_TASK_BOUNDARY_HEADER,
+  READONLY_TASK_BOUNDARY_SECTION,
   classifyWorktreeChanges,
   compareFrozenDeliveries,
   filterUnifiedDiffByScope,
@@ -619,4 +621,23 @@ test('GPT default 上游变更清单：区分 direct 只读、worktree 只读重
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('D-04 READONLY_TASK_BOUNDARY_SECTION 引导优先使用原生只读文件/检索工具并避免 shell/写入/审批操作', () => {
+  assert.ok(READONLY_TASK_BOUNDARY_SECTION.startsWith(READONLY_TASK_BOUNDARY_HEADER));
+  assert.ok(READONLY_TASK_BOUNDARY_SECTION.includes('原生只读文件'));
+  assert.ok(READONLY_TASK_BOUNDARY_SECTION.includes('检索'));
+  assert.ok(READONLY_TASK_BOUNDARY_SECTION.includes('shell/终端命令'));
+  assert.ok(READONLY_TASK_BOUNDARY_SECTION.includes('写入'));
+  assert.ok(READONLY_TASK_BOUNDARY_SECTION.includes('人工审批'));
+  const readCtx = prepareCaseContext({
+    caseRecord: { caseId: 'c-d04-ro', brief: 'check' },
+    access: 'read',
+  });
+  const writeCtx = prepareCaseContext({
+    caseRecord: { caseId: 'c-d04-wr', brief: 'edit' },
+    access: 'write',
+  });
+  assert.ok(readCtx.sections.includes(READONLY_TASK_BOUNDARY_SECTION));
+  assert.equal(writeCtx.sections.includes(READONLY_TASK_BOUNDARY_SECTION), false);
 });
