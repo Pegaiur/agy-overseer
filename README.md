@@ -48,7 +48,7 @@ Go to [Latest Release](https://github.com/Pegaiur/agy-overseer/releases/latest) 
 
 ### 2. Verify & Extract
 
-Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.0.0`):
+Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.1.0`):
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"
