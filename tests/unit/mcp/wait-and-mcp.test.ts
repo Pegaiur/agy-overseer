@@ -668,18 +668,23 @@ test('缺陷 6 回归：overseer_wait 首查临时离线、终核重连恢复 ru
 
 test('MCP 写边界 conversationId 统一封口（dispatch / case(start) / submit_wait 拒收非法值，query 筛选放行历史超长串）', () => {
   const valid256 = 'a'.repeat(256);
+  const validEmoji129 = '🚀'.repeat(129);
+  const validEmoji256 = '🚀'.repeat(256);
   const over257 = 'a'.repeat(257);
-  const invalidValues: unknown[] = ['', '   ', over257, 'bad id', 'bad\nid', 'bad\x00id', 123];
+  const invalidValues: unknown[] = ['', '   ', over257, '🚀'.repeat(257), 'bad id', '\tconv', 'bad\nid', 'bad\x00id', 123];
 
-  // 合法边界（含首尾空白与 256 字符）在三类写入口全部放行
+  // 合法边界（含首尾空白、256 ASCII 与多字节代理对码点）在三类写入口全部放行
   assert.doesNotThrow(() =>
     validateDispatchInput({ brief: 'ok', requestId: 'req-conv-d1', conversationId: `  ${valid256}  ` }),
   );
   assert.doesNotThrow(() =>
-    validateCaseInput({ action: 'start', brief: 'ok', requestId: 'req-conv-c1', conversationId: valid256 }),
+    validateDispatchInput({ brief: 'ok', requestId: 'req-conv-d2', conversationId: validEmoji129 }),
   );
   assert.doesNotThrow(() =>
-    validateSubmitWaitInput({ brief: 'ok', requestId: 'req-conv-sw1', conversationId: valid256 }),
+    validateCaseInput({ action: 'start', brief: 'ok', requestId: 'req-conv-c1', conversationId: `  ${validEmoji256}  ` }),
+  );
+  assert.doesNotThrow(() =>
+    validateSubmitWaitInput({ brief: 'ok', requestId: 'req-conv-sw1', conversationId: validEmoji129 }),
   );
   assert.doesNotThrow(() =>
     validateSubmitWaitInput({

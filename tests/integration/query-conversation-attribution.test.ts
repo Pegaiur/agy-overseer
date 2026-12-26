@@ -410,13 +410,18 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
         brief: '失败盲审任务',
         independentReview: true,
         members: [
-          { id: 'r1', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp', purpose: 'review' },
+          { id: 'r1', role: 'reviewer', access: 'read', workerId: 'codex-gpt', adapter: 'codex-gpt', purpose: 'review' },
           { id: 'r2', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp', purpose: 'review' },
         ],
       },
     });
     const runBlindF1 = failedBlind.runIds[0]!;
     const runBlindF2 = failedBlind.runIds[1]!;
+    store.markBeforeSend({
+      runId: runBlindF1,
+      instanceId: 'sc-1',
+      binding: { threadId: 'thr-secret-blind-f1', sessionMode: 'persistent' },
+    });
     store.settleRunAndAdvanceWithSavepoint({
       runId: runBlindF1,
       instanceId: 'sc-1',
@@ -453,40 +458,61 @@ test('Layer 1 盲审与历史失败盲卷：case_status/case_list/list 归属可
     assert.equal(failedStatus.blindReviewPending, true);
     assert.equal(failedStatus.blockingBlind.state, 'failed_incomplete');
 
-    const compactCases = store.queryCaseListView({ projectId: 'proj-blind', detail: 'compact' })
-      .cases as readonly CompactCaseListItem[];
-    assert.equal(
-      compactCases.find((c) => c.caseId === activeBlind.caseId)?.conversationId,
-      'conv-blind-active',
-    );
-    assert.equal(
-      compactCases.find((c) => c.caseId === failedBlind.caseId)?.conversationId,
-      'conv-blind-failed',
-    );
+    const compactCasesPayload = store.queryCaseListView({ projectId: 'proj-blind', detail: 'compact' });
+    const fullCasesPayload = store.queryCaseListView({ projectId: 'proj-blind', detail: 'full' });
+    for (const cases of [
+      compactCasesPayload.cases as readonly CompactCaseListItem[],
+      fullCasesPayload.cases,
+    ]) {
+      assert.equal(cases.find((c) => c.caseId === activeBlind.caseId)?.conversationId, 'conv-blind-active');
+      assert.equal(cases.find((c) => c.caseId === failedBlind.caseId)?.conversationId, 'conv-blind-failed');
+    }
 
-    const compactRuns = store.queryListRunsView({ projectId: 'proj-blind', detail: 'compact' })
-      .runs as readonly CompactRunListItem[];
-    const compactHiddenA1 = compactRuns.find((r) => r.runId === runBlindA1)!;
-    assert.equal(compactHiddenA1.conversationId, 'conv-blind-active');
-    assert.equal(compactHiddenA1.hidden, true);
-    assert.equal(compactHiddenA1.preview, null);
+    const compactRunsPayload = store.queryListRunsView({ projectId: 'proj-blind', detail: 'compact' });
+    const compactRuns = compactRunsPayload.runs as readonly CompactRunListItem[];
+    for (const [rid, conv] of [
+      [runBlindA1, 'conv-blind-active'],
+      [runBlindF1, 'conv-blind-failed'],
+    ] as const) {
+      const item = compactRuns.find((r) => r.runId === rid)!;
+      assert.equal(item.conversationId, conv);
+      assert.equal(item.hidden, true);
+      assert.equal(item.preview, null);
+    }
 
-    const compactHiddenF1 = compactRuns.find((r) => r.runId === runBlindF1)!;
-    assert.equal(compactHiddenF1.conversationId, 'conv-blind-failed');
-    assert.equal(compactHiddenF1.hidden, true);
-    assert.equal(compactHiddenF1.preview, null);
+    const fullRunsPayload = store.queryListRunsView({ projectId: 'proj-blind', detail: 'full' });
+    const fullRuns = fullRunsPayload.runs as readonly FullRunListItem[];
+    for (const [rid, conv] of [
+      [runBlindA1, 'conv-blind-active'],
+      [runBlindF1, 'conv-blind-failed'],
+    ] as const) {
+      const item = fullRuns.find((r) => r.runId === rid)!;
+      assert.equal(item.conversationId, conv);
+      assert.equal(item.hidden, true);
+      assert.equal(item.threadId, undefined);
+      assert.equal(item.preview, null);
+    }
 
-    const fullRuns = store.queryListRunsView({ projectId: 'proj-blind', detail: 'full' })
-      .runs as readonly FullRunListItem[];
-    const fullHiddenA1 = fullRuns.find((r) => r.runId === runBlindA1)!;
-    assert.equal(fullHiddenA1.conversationId, 'conv-blind-active');
-    assert.equal(fullHiddenA1.hidden, true);
-    assert.equal(fullHiddenA1.threadId, undefined);
-    assert.equal(fullHiddenA1.preview, null);
+    // 序列化全量载荷不得泄漏任何预置敏感标记或隐藏 threadId
+    const sensitiveTokens = [
+      '机密盲审正文',
+      '敏感盲审预览',
+      '敏感盲审摘要',
+      '历史失败卷敏感预览',
+      '历史失败卷摘要',
+      'thr-secret-blind-1',
+      'thr-secret-blind-f1',
+    ];
+    for (const payload of [compactCasesPayload, fullCasesPayload, compactRunsPayload, fullRunsPayload]) {
+      const serialized = JSON.stringify(payload);
+      for (const token of sensitiveTokens) {
+        assert.equal(serialized.includes(token), false, `盲审列表投影不得泄漏敏感标记 ${token}`);
+      }
+    }
 
-    // threadId 筛选继续排除隐藏盲审 Run（防侧信道）
-    const byThread = store.queryListRunsView({ threadId: 'thr-secret-blind-1', detail: 'full' });
-    assert.equal(byThread.runs.length, 0);
+    // threadId 筛选继续排除在途与历史失败隐藏盲审 Run（防侧信道）
+    assert.equal(store.queryListRunsView({ threadId: 'thr-secret-blind-1', detail: 'full' }).runs.length, 0);
+    assert.equal(store.queryListRunsView({ threadId: 'thr-secret-blind-f1', detail: 'full' }).runs.length, 0);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -555,14 +581,16 @@ test('Layer 1 compact 6144B 分页契约：多字节等时间戳缩页、合法�
     assert.equal(new Set(seenCases).size, 12);
     assert.deepEqual(seenCases, expectedCaseOrder, '同时间戳分页必须严格按 id ASC 保持顺序且无跳项');
 
-    // 2. 合法新记录单条不可裁字段超 6144B（长 stopping reason 5200B + 256 汉字合法 conversationId）：完整保留联系人并推进游标
+    // 2. 合法新记录单条不可裁字段超 6144B（长 stopping reason 5200B + 256 汉字合法 conversationId）：确定性中位逐页推进
     const longStopReason = 'S'.repeat(5200);
-    const stopRunIds: string[] = [];
-    let overBudgetRunId = '';
+    const overBudgetRunId = 'run-stop-1';
     for (let i = 0; i < 3; i += 1) {
-      const c = store.startMultiMemberCase({
+      const rid = `run-stop-${i}`;
+      store.startMultiMemberCase({
         requestId: `req-stop-${i}`,
         instanceId: 'sc-1',
+        caseId: `case-stop-${i}`,
+        runIdsByMember: { m1: rid },
         projectId: 'proj-stop-over',
         projectRoot: dir,
         frozenCwd: dir,
@@ -577,21 +605,17 @@ test('Layer 1 compact 6144B 分页契约：多字节等时间戳缩页、合法�
           members: [{ id: 'm1', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read', purpose: 'research' }],
         },
       });
-      const rid = c.runIds[0]!;
-      stopRunIds.push(rid);
       if (i === 1) {
-        overBudgetRunId = rid;
         store.markStopping({ runId: rid, instanceId: 'sc-1', reason: longStopReason });
       }
     }
     rawDb
       .prepare(`UPDATE runs SET updated_at = ? WHERE case_id IN (SELECT id FROM cases WHERE project_id = 'proj-stop-over')`)
       .run(sharedTs);
-    const expectedStopRunOrder = [...stopRunIds].sort();
 
+    const stopPageIds: string[][] = [];
     const seenStopRuns: CompactRunListItem[] = [];
     let stopCursor: string | undefined;
-    let stopPages = 0;
     do {
       const page = store.queryListRunsView({
         projectId: 'proj-stop-over',
@@ -599,29 +623,41 @@ test('Layer 1 compact 6144B 分页契约：多字节等时间戳缩页、合法�
         limit: 12,
         cursor: stopCursor,
       });
-      seenStopRuns.push(...(page.runs as readonly CompactRunListItem[]));
+      const runs = page.runs as readonly CompactRunListItem[];
+      stopPageIds.push(runs.map((r) => r.runId));
+      seenStopRuns.push(...runs);
+      if (runs.some((r) => r.runId === overBudgetRunId)) {
+        assert.equal(runs.length, 1, '超预算 stopping Run 必须独占单页，不得与普通项混为一页');
+      } else {
+        assert.ok(Buffer.byteLength(JSON.stringify(page), 'utf8') <= COMPACT_LIST_BYTE_BUDGET);
+      }
       stopCursor = page.nextCursor ?? undefined;
-      stopPages += 1;
-    } while (stopCursor && stopPages < 10);
+    } while (stopCursor && stopPageIds.length < 10);
 
     assert.equal(stopCursor, undefined);
-    assert.deepEqual(
-      seenStopRuns.map((r) => r.runId),
-      expectedStopRunOrder,
-    );
-    const overItem = seenStopRuns.find((r) => r.runId === overBudgetRunId)!;
+    assert.deepEqual(stopPageIds, [['run-stop-0'], ['run-stop-1'], ['run-stop-2']]);
+    const overItem = seenStopRuns[1]!;
     assert.equal(overItem.conversationId, cjkConv, '单条不可裁字段超预算时必须完整保留 conversationId');
     assert.equal(overItem.reason, longStopReason);
 
-    // 3. 历史脏库 7000B conversation_id 分别位于首位、中位、末位（等时间戳）：不截断、游标不跳项、可按原值过滤查询
+    // 3. 历史脏库 7000B conversation_id 确定性覆盖 Case 与 Run 首/中/末位（等时间戳）：逐页断言不混页、不截断、游标不跳项
     const legacy7k = 'L'.repeat(7000);
+    const expectedSliceByPos = {
+      first: [[0], [1, 2]],
+      middle: [[0], [1], [2]],
+      last: [[0, 1], [2]],
+    } as const;
     for (const position of ['first', 'middle', 'last'] as const) {
       const pid = `proj-legacy-${position}`;
-      const created: Array<{ caseId: string; runId: string }> = [];
+      const targetIdx = position === 'first' ? 0 : position === 'middle' ? 1 : 2;
+      const caseIds = [0, 1, 2].map((i) => `case-legacy-${position}-${i}`);
+      const runIds = [0, 1, 2].map((i) => `run-legacy-${position}-${i}`);
       for (let i = 0; i < 3; i += 1) {
-        const c = store.startMultiMemberCase({
+        store.startMultiMemberCase({
           requestId: `req-${position}-${i}`,
           instanceId: 'sc-1',
+          caseId: caseIds[i]!,
+          runIdsByMember: { m1: runIds[i]! },
           projectId: pid,
           projectRoot: dir,
           frozenCwd: dir,
@@ -636,11 +672,8 @@ test('Layer 1 compact 6144B 分页契约：多字节等时间戳缩页、合法�
             members: [{ id: 'm1', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read', purpose: 'research' }],
           },
         });
-        created.push({ caseId: c.caseId, runId: c.runIds[0]! });
       }
-      const sortedCases = [...created].sort((a, b) => a.caseId.localeCompare(b.caseId));
-      const targetIdx = position === 'first' ? 0 : position === 'middle' ? 1 : 2;
-      const targetCaseId = sortedCases[targetIdx]!.caseId;
+      const targetCaseId = caseIds[targetIdx]!;
       rawDb.prepare(`UPDATE cases SET conversation_id = ?, updated_at = ? WHERE id = ?`).run(
         legacy7k,
         sharedTs,
@@ -650,41 +683,52 @@ test('Layer 1 compact 6144B 分页契约：多字节等时间戳缩页、合法�
         .prepare(`UPDATE runs SET updated_at = ? WHERE case_id IN (SELECT id FROM cases WHERE project_id = ?)`)
         .run(sharedTs, pid);
 
-      // case_list 遍历
+      // case_list 逐页断言
+      const casePagesGot: string[][] = [];
       const gotCases: CompactCaseListItem[] = [];
       let curC: string | undefined;
-      let loopsC = 0;
       do {
         const page = store.queryCaseListView({ projectId: pid, detail: 'compact', limit: 12, cursor: curC });
-        gotCases.push(...(page.cases as readonly CompactCaseListItem[]));
+        const items = page.cases as readonly CompactCaseListItem[];
+        casePagesGot.push(items.map((c) => c.caseId));
+        gotCases.push(...items);
+        if (items.some((c) => c.caseId === targetCaseId)) {
+          assert.equal(items.length, 1, `legacy-${position} case_list 超预算页必须仅含 1 项`);
+        } else {
+          assert.ok(Buffer.byteLength(JSON.stringify(page), 'utf8') <= COMPACT_LIST_BYTE_BUDGET);
+        }
         curC = page.nextCursor ?? undefined;
-        loopsC += 1;
-      } while (curC && loopsC < 10);
+      } while (curC && casePagesGot.length < 10);
       assert.equal(curC, undefined, `legacy-${position} case_list 末页游标须为 null`);
       assert.deepEqual(
-        gotCases.map((c) => c.caseId),
-        sortedCases.map((c) => c.caseId),
+        casePagesGot,
+        expectedSliceByPos[position].map((g) => g.map((idx) => caseIds[idx]!)),
       );
       assert.equal(gotCases[targetIdx]!.conversationId, legacy7k, `legacy-${position} case 归属严禁截断`);
 
-      // list 遍历
-      const sortedRuns = [...created].sort((a, b) => a.runId.localeCompare(b.runId));
+      // list 逐页断言（runIds 与 caseIds 同为确定性首/中/末位）
+      const targetRunId = runIds[targetIdx]!;
+      const runPagesGot: string[][] = [];
       const gotRuns: CompactRunListItem[] = [];
       let curR: string | undefined;
-      let loopsR = 0;
       do {
         const page = store.queryListRunsView({ projectId: pid, detail: 'compact', limit: 12, cursor: curR });
-        gotRuns.push(...(page.runs as readonly CompactRunListItem[]));
+        const items = page.runs as readonly CompactRunListItem[];
+        runPagesGot.push(items.map((r) => r.runId));
+        gotRuns.push(...items);
+        if (items.some((r) => r.runId === targetRunId)) {
+          assert.equal(items.length, 1, `legacy-${position} list 超预算页必须仅含 1 项`);
+        } else {
+          assert.ok(Buffer.byteLength(JSON.stringify(page), 'utf8') <= COMPACT_LIST_BYTE_BUDGET);
+        }
         curR = page.nextCursor ?? undefined;
-        loopsR += 1;
-      } while (curR && loopsR < 10);
+      } while (curR && runPagesGot.length < 10);
       assert.equal(curR, undefined, `legacy-${position} list 末页游标须为 null`);
       assert.deepEqual(
-        gotRuns.map((r) => r.runId),
-        sortedRuns.map((r) => r.runId),
+        runPagesGot,
+        expectedSliceByPos[position].map((g) => g.map((idx) => runIds[idx]!)),
       );
-      const targetRun = gotRuns.find((r) => r.caseId === targetCaseId)!;
-      assert.equal(targetRun.conversationId, legacy7k, `legacy-${position} run 归属严禁截断`);
+      assert.equal(gotRuns[targetIdx]!.conversationId, legacy7k, `legacy-${position} run 归属严禁截断`);
     }
 
     // 历史超长 conversationId 仍可通过 query(case_list / list) 精确筛选命中

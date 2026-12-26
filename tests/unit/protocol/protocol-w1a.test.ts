@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CONVERSATION_ID_PATTERN,
   ContractError,
   ERROR_CODES,
   EXIT_FACT_ALLOWED_KEYS,
@@ -302,27 +303,85 @@ test('legacy-compat.ts 读边界兼容：旧 waiting 缺 exit 保守 needs_rulin
   assert.equal(isLegacyCompatibleCanonicalIntent(legacyStored, incomingEphemeral), false);
 });
 
-test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema maxLength 同步', () => {
+test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema pattern 双向一致', () => {
   assert.equal(MAX_CONVERSATION_ID_LENGTH, 256);
-  const max256 = '中'.repeat(256);
-  const over257 = '中'.repeat(257);
+  const ascii256 = 'a'.repeat(256);
+  const cjk256 = '中'.repeat(256);
+  const emoji129 = '🚀'.repeat(129);
+  const emoji256 = '🚀'.repeat(256);
 
-  // sanitizeConversationId：容错归一化，拒绝控制符/内部空白/超长/空串
-  assert.equal(sanitizeConversationId('  conv-ok-1  '), 'conv-ok-1');
-  assert.equal(sanitizeConversationId(max256), max256);
-  assert.equal(sanitizeConversationId(over257), undefined);
-  assert.equal(sanitizeConversationId('   '), undefined);
-  assert.equal(sanitizeConversationId('bad id'), undefined);
-  assert.equal(sanitizeConversationId('bad\tid'), undefined);
-  assert.equal(sanitizeConversationId('bad\nid'), undefined);
-  assert.equal(sanitizeConversationId('bad\x00id'), undefined);
-  assert.equal(sanitizeConversationId(123), undefined);
+  // 工具 Schema 同步：dispatch / case(start) / submit_wait 共享单源 pattern 且无冲突的原始串 minLength/maxLength
+  const defs = new Map(buildCanonicalToolDefinitions('next').map((t) => [t.name, t.inputSchema]));
+  const writeSchemas: Array<Record<string, unknown> | undefined> = [
+    (defs.get('overseer_dispatch')?.properties as Record<string, Record<string, unknown>>)?.['conversationId'],
+    (
+      (defs.get('overseer_case')?.oneOf as Array<Record<string, unknown>>)[0]?.['properties'] as Record<
+        string,
+        Record<string, unknown>
+      >
+    )?.['conversationId'],
+  ];
+  const submitWaitBranches = defs.get('overseer_submit_wait')?.oneOf as Array<Record<string, unknown>>;
+  for (let i = 0; i < 5; i += 1) {
+    writeSchemas.push(
+      (submitWaitBranches[i]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
+    );
+  }
+  for (const [idx, schema] of writeSchemas.entries()) {
+    assert.equal(schema?.['type'], 'string', `写入口 #${idx} conversationId.type 须为 string`);
+    assert.equal(schema?.['pattern'], CONVERSATION_ID_PATTERN, `写入口 #${idx} 须共享单源 CONVERSATION_ID_PATTERN`);
+    assert.equal(schema?.['minLength'], undefined, `写入口 #${idx} 不得设与 trim 语义冲突的 minLength`);
+    assert.equal(schema?.['maxLength'], undefined, `写入口 #${idx} 不得设与 trim 语义冲突的 maxLength`);
+  }
 
-  // assertOptionalConversationId：严格外部写校验
-  assert.equal(assertOptionalConversationId(undefined), undefined);
-  assert.equal(assertOptionalConversationId('  conv-write-1  '), 'conv-write-1');
-  assert.equal(assertOptionalConversationId(max256), max256);
-  for (const bad of ['', '   ', over257, 'has space', 'ctrl\nchar', 'nul\x00char', 42, null]) {
+  const queryConv = (defs.get('overseer_query')?.properties as Record<string, Record<string, unknown>>)?.[
+    'conversationId'
+  ];
+  assert.equal(queryConv?.['maxLength'], undefined, 'query 筛选入参不得限制 maxLength 以兼容历史超长记录');
+  assert.equal(queryConv?.['pattern'], undefined, 'query 筛选入参不得限制 pattern 以兼容历史脏值筛选');
+
+  // Schema（JSON Schema ECMA-262 /u 语义）与运行时双向一致性矩阵
+  const schemaRe = new RegExp(CONVERSATION_ID_PATTERN, 'u');
+  const schemaAccepts = (v: unknown): boolean => typeof v === 'string' && schemaRe.test(v);
+
+  const validCases: Array<{ raw: string; normalized: string }> = [
+    { raw: '  conv-ok-1  ', normalized: 'conv-ok-1' },
+    { raw: `  ${ascii256}  `, normalized: ascii256 },
+    { raw: cjk256, normalized: cjk256 },
+    { raw: emoji129, normalized: emoji129 },
+    { raw: emoji256, normalized: emoji256 },
+    { raw: `  ${emoji256}  `, normalized: emoji256 },
+    { raw: '\u3000conv-unicode-ws\u00a0', normalized: 'conv-unicode-ws' },
+  ];
+  for (const { raw, normalized } of validCases) {
+    assert.equal(schemaAccepts(raw), true, `Schema 须接受合法值 ${JSON.stringify(raw).slice(0, 40)}`);
+    assert.equal(sanitizeConversationId(raw), normalized);
+    assert.equal(assertOptionalConversationId(raw, 'conversationId'), normalized);
+  }
+
+  const invalidCases: unknown[] = [
+    '',
+    '   ',
+    '\u3000',
+    'a'.repeat(257),
+    `  ${'a'.repeat(257)}  `,
+    '中'.repeat(257),
+    '🚀'.repeat(257),
+    'bad id',
+    'bad\u3000id',
+    'bad\tid',
+    '\tconv-lead-tab',
+    'conv-trail-nl\n',
+    'bad\nid',
+    'bad\x00id',
+    'bad\x7fid',
+    'bad\x85id',
+    42,
+    null,
+  ];
+  for (const bad of invalidCases) {
+    assert.equal(schemaAccepts(bad), false, `Schema 须拒绝非法值 ${JSON.stringify(bad).slice(0, 40)}`);
+    assert.equal(sanitizeConversationId(bad), undefined);
     assert.throws(
       () => assertOptionalConversationId(bad, 'conversationId'),
       (err: unknown) =>
@@ -332,6 +391,7 @@ test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema maxL
       `非法 conversationId=${JSON.stringify(bad)} 必须触发 INVALID_INPUT/invalid_conversation_id`,
     );
   }
+  assert.equal(assertOptionalConversationId(undefined), undefined);
 
   // extractActorConversationId：永不抛错，缺省/空白/非法统一返回 null
   assert.equal(extractActorConversationId(undefined), null);
@@ -339,32 +399,4 @@ test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema maxL
   assert.equal(extractActorConversationId({ conversationId: '   ' }), null);
   assert.equal(extractActorConversationId({ conversationId: 'bad id' }), null);
   assert.equal(extractActorConversationId({ conversationId: '  conv-actor  ' }), 'conv-actor');
-
-  // 工具 Schema 同步：dispatch / case(start) / submit_wait 声明 maxLength: 256，query 筛选放行历史超长值
-  const defs = new Map(buildCanonicalToolDefinitions('next').map((t) => [t.name, t.inputSchema]));
-  const dispatchConv = (defs.get('overseer_dispatch')?.properties as Record<string, Record<string, unknown>>)?.[
-    'conversationId'
-  ];
-  assert.equal(dispatchConv?.['minLength'], 1);
-  assert.equal(dispatchConv?.['maxLength'], 256);
-
-  const caseStartBranch = (defs.get('overseer_case')?.oneOf as Array<Record<string, unknown>>)[0];
-  const caseStartConv = (caseStartBranch?.['properties'] as Record<string, Record<string, unknown>>)?.[
-    'conversationId'
-  ];
-  assert.equal(caseStartConv?.['minLength'], 1);
-  assert.equal(caseStartConv?.['maxLength'], 256);
-
-  const submitWaitBranches = defs.get('overseer_submit_wait')?.oneOf as Array<Record<string, unknown>>;
-  for (let i = 0; i < 5; i += 1) {
-    const prop = (submitWaitBranches[i]?.['properties'] as Record<string, Record<string, unknown>>)?.[
-      'conversationId'
-    ];
-    assert.equal(prop?.['maxLength'], 256, `submit_wait 分支 ${i} 须同步 conversationId.maxLength=256`);
-  }
-
-  const queryConv = (defs.get('overseer_query')?.properties as Record<string, Record<string, unknown>>)?.[
-    'conversationId'
-  ];
-  assert.equal(queryConv?.['maxLength'], undefined, 'query 筛选入参不得限制 maxLength 以兼容历史超长记录');
 });

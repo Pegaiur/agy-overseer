@@ -3,25 +3,32 @@
 import { ContractError, ERROR_CODES } from './errors.ts';
 
 export const MAX_CONVERSATION_ID_LENGTH = 256 as const;
-export const CONVERSATION_ID_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+export const CONVERSATION_ID_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const NON_CONTROL_WHITESPACE_CLASS =
+  ' \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff';
+
+/**
+ * 外部写入口共享的 JSON Schema `pattern`（ECMA-262 `/u` 语义）与运行时单源正则源码：
+ * 允许首尾非控制空白，去除首尾空白后主体须为 1..256 个非空白且非控制字符的 Unicode 码点。
+ * 首尾字符类与主体字符类严格互斥，确定性线性匹配且无回溯风险。
+ */
+export const CONVERSATION_ID_PATTERN = `^[${NON_CONTROL_WHITESPACE_CLASS}]*[^\\s\\u0000-\\u001f\\u007f-\\u009f]{1,${MAX_CONVERSATION_ID_LENGTH}}[${NON_CONTROL_WHITESPACE_CLASS}]*$`;
+
+const CONVERSATION_ID_VALID_RE = new RegExp(CONVERSATION_ID_PATTERN, 'u');
 
 /**
  * 容错提取并归一化会话 ID（供 _meta 与只读 actor 通道使用，非法时静默返回 undefined）：
- * 拒绝控制字符，去除首尾空白后要求 1..256 字符且不含内部空白。
+ * 拒绝任何控制字符，允许首尾非控制空白，归一化后须为 1..256 个不含空白的 Unicode 码点。
  */
 export function sanitizeConversationId(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || CONVERSATION_ID_CONTROL_CHAR_RE.test(raw)) {
+  if (typeof raw !== 'string' || !CONVERSATION_ID_VALID_RE.test(raw)) {
     return undefined;
   }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_CONVERSATION_ID_LENGTH || /\s/.test(trimmed)) {
-    return undefined;
-  }
-  return trimmed;
+  return raw.trim();
 }
 
 /**
- * 外部写边界严格校验可选 conversationId（去除首尾空白后必须满足 1..256 字符且不含控制字符或内部空白）。
+ * 外部写边界严格校验可选 conversationId（去除首尾非控制空白后须为 1..256 个不含控制字符或内部空白的 Unicode 码点）。
  * 仅用于显式写入口（dispatch / case(start) / submit_wait / Sidecar 直调），不应用于历史查询筛选。
  */
 export function assertOptionalConversationId(
@@ -33,7 +40,7 @@ export function assertOptionalConversationId(
   if (sanitized === undefined) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      `字段 ${fieldName} 必须为 1–${MAX_CONVERSATION_ID_LENGTH} 字符且不含控制字符或内部空白的非空字符串。`,
+      `字段 ${fieldName} 必须为 1–${MAX_CONVERSATION_ID_LENGTH} 个 Unicode 码点且不含控制字符或内部空白的非空字符串。`,
       {
         reason: 'invalid_conversation_id',
         details: { field: fieldName, maxLength: MAX_CONVERSATION_ID_LENGTH },

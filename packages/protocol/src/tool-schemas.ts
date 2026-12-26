@@ -1,14 +1,13 @@
 // packages/protocol/src/tool-schemas.ts — 5 个无头核心 MCP 工具的规范 JSON Schema（仅由 tools.ts 消费，严禁 UI 导入）
 
-import { MAX_CONVERSATION_ID_LENGTH } from './conversation-id.ts';
+import { CONVERSATION_ID_PATTERN } from './conversation-id.ts';
 import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { QUERY_VIEWS, QUERY_VIEW_LIMIT_BOUNDS } from './query-views.ts';
 
-/** 外部写入口（dispatch / case(start) / submit_wait）共享的 conversationId Schema 片段。 */
+/** 外部写入口（dispatch / case(start) / submit_wait）共享的 conversationId Schema 片段（与运行时共享单源 pattern）。 */
 export const CONVERSATION_ID_WRITE_SCHEMA = Object.freeze({
   type: 'string',
-  minLength: 1,
-  maxLength: MAX_CONVERSATION_ID_LENGTH,
+  pattern: CONVERSATION_ID_PATTERN,
 });
 
 const DRIVER_ADAPTER_ENUM = Object.freeze([...CANONICAL_DRIVER_IDS]);
