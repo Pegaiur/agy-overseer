@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   SUGGESTED_ACTION_LABELS,
+  lookupDeliveryReasonLabel,
+  lookupReviewBasisUnavailableReasonLabel,
   type BoardCaseDetailProjection,
   type BoardRunDetailProjection,
 } from '@ovsr/protocol/ui';
@@ -24,8 +26,6 @@ import {
   resolveCaseExitDisplay,
 } from '../../../packages/ui/src/formatters.ts';
 import {
-  DELIVERY_REASON_LABELS,
-  UNAVAILABLE_REASON_LABELS,
   formatCaseExitReasonLabel,
   formatCaseExitSummary,
   formatCaseStateLabel,
@@ -155,14 +155,14 @@ test('K-04：canStopCase 唯一权威谓词与 stopCase 控制器门禁（绝不
 });
 
 test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零反查与 formatRunCardSummary 四态规则', () => {
-  // review-basis.ts 与 reason-labels.ts 共用唯一字典，保留原导出行为
+  // review-basis.ts 与 reason-labels.ts 共用 @ovsr/protocol/ui 单源字典，保留原导出行为与交付括号后缀
   assert.equal(
     formatUnavailableReviewBasisReason('missing_baseline_commit'),
-    UNAVAILABLE_REASON_LABELS['missing_baseline_commit'],
+    lookupReviewBasisUnavailableReasonLabel('missing_baseline_commit'),
   );
   assert.equal(
     formatDeliveryAttemptReason('rework_no_change'),
-    DELIVERY_REASON_LABELS['rework_no_change'],
+    `${lookupDeliveryReasonLabel('rework_no_change')}（rework_no_change）`,
   );
   assert.equal(formatCaseStateLabel('waiting'), '等待处理');
   assert.equal(formatCaseStateLabel('custom_state'), 'custom_state');
@@ -592,8 +592,11 @@ test('盲审补测：陈旧尾页 running Run 不得在 mixed 视图把静默 wa
     );
   }
 
-  // 未生效交付原因：优先既有交付字典，再回退单源 Run 原因中文映射，未知码原样保留
-  assert.equal(formatDeliveryAttemptReason('rework_no_change'), DELIVERY_REASON_LABELS.rework_no_change);
+  // 未生效交付原因：优先单源交付字典（保留括号后缀），再回退单源 Run 原因中文映射，未知码原样保留
+  assert.equal(
+    formatDeliveryAttemptReason('rework_no_change'),
+    `${lookupDeliveryReasonLabel('rework_no_change')}（rework_no_change）`,
+  );
   assert.equal(formatDeliveryAttemptReason('interaction_unavailable'), formatRunReasonLabel('interaction_unavailable'));
   assert.equal(formatDeliveryAttemptReason('unknown_custom_token'), 'unknown_custom_token');
 });

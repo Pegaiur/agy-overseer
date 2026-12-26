@@ -12,8 +12,10 @@ import type {
 } from './controller-detail.ts';
 import {
   createBoardControlAndViewHandlers,
+  formatStructuredBoardError,
   type BoardControlAndViewHandlers,
 } from './controller-ui-actions.ts';
+import { lookupUiControlReasonLabel } from './reason-labels.ts';
 import { captureRequestContext } from './request-guard.ts';
 import {
   DEFAULT_BOARD_LIST_LIMIT,
@@ -210,7 +212,10 @@ export function createBoardActionHandlers(
           state.filters = { ...state.committedFilters };
           state.needsTailReset = false;
         }
-        state.errorBanner = res.errorMessage ?? '刷新看板列表失败。';
+        if (!(opts.silent && state.errorBannerSticky)) {
+          state.errorBanner = !res.ok ? res.errorMessage : '刷新看板列表失败。';
+          state.errorBannerSticky = false;
+        }
         commitState();
         return false;
       }
@@ -227,23 +232,28 @@ export function createBoardActionHandlers(
         pruneSelectionAfterFilter(state);
       }
       state.committedFilters = { ...state.filters };
-      if (!opts.preserveErrorBanner) {
+      const keepStickyBanner = Boolean(opts.silent && state.errorBannerSticky);
+      const preserveBanner = Boolean(opts.preserveErrorBanner || keepStickyBanner);
+      if (!preserveBanner) {
         state.errorBanner = null;
+        state.errorBannerSticky = false;
       }
       commitState();
 
       if (shouldRefreshSelectedDetail(state, prevRuns, prevCases)) {
         if (state.selected?.kind === 'run') {
-          void detailLoader.loadRunDetail(state.selected.id);
+          void detailLoader.loadRunDetail(state.selected.id, {
+            preserveErrorBanner: preserveBanner,
+          });
           refreshSelectedRunParentCaseIfNeeded(
             state.selected.id,
             prevRuns,
             prevCases,
-            opts.preserveErrorBanner,
+            preserveBanner,
           );
         } else if (state.selected?.kind === 'case') {
           void detailLoader.loadCaseDetail(state.selected.id, {
-            preserveErrorBanner: opts.preserveErrorBanner,
+            preserveErrorBanner: preserveBanner,
           });
         }
       }
@@ -310,7 +320,7 @@ export function createBoardActionHandlers(
         // 筛选失败回滚到最近一次已确认成功的筛选条件，避免连续重叠失败回滚到未确认筛选
         state.filters = { ...state.committedFilters };
         state.needsTailReset = false;
-        state.errorBanner = `筛选失败，已恢复原条件：${res.errorMessage ?? '未知错误'}`;
+        state.errorBanner = `筛选失败，已恢复原条件：${!res.ok ? res.errorMessage : '未知错误'}`;
         commitState();
         return false;
       }
@@ -366,7 +376,28 @@ export function createBoardActionHandlers(
       return false;
     }
     if (!res.ok || !res.data) {
-      state.errorBanner = `${isRuns ? '加载更多运行' : '加载更多协作'}失败：${res.errorMessage ?? '未知错误'}`;
+      const actionLabel = isRuns ? '加载更多运行' : '加载更多协作';
+      if (!res.ok && res.error?.reason === 'stale_cursor') {
+        // 同步清除对应侧游标与对应侧尾页标志（防 state-merge.ts 残留尾页标志阻断后续首屏续翻）并推进分页代次
+        if (isRuns) {
+          state.nextCursor = null;
+          state.hasLoadedRunTail = false;
+          state.runPageEpoch += 1;
+        } else {
+          state.casesNextCursor = null;
+          state.hasLoadedCaseTail = false;
+          state.casePageEpoch += 1;
+        }
+        const reasonLabel =
+          lookupUiControlReasonLabel('stale_cursor') ?? '分页游标已失效，请刷新列表';
+        state.errorBanner = `${actionLabel}失败（STALE_CONTROL）：${reasonLabel}，正在刷新首屏。`;
+        commitState();
+        await refreshList({ preserveErrorBanner: true });
+        return false;
+      }
+      state.errorBanner = !res.ok
+        ? formatStructuredBoardError(actionLabel, res)
+        : `${actionLabel}失败：未知错误`;
       commitState();
       return false;
     }

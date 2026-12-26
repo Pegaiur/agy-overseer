@@ -45,6 +45,8 @@ export interface ArtifactBufferState {
   readonly hidden: boolean;
   readonly loading: boolean;
   readonly error: string | null;
+  /** 加载中缓存槽对应的请求凭据对象身份，用于拦截跨 reset 或会话重置后的迟到回写。 */
+  readonly loadToken?: object;
 }
 
 export interface BoardState {
@@ -85,6 +87,8 @@ export interface BoardState {
   loadingMoreRuns: boolean;
   loadingMoreCases: boolean;
   errorBanner: string | null;
+  /** true 表示当前 errorBanner 为写后待核实指引（静默轮询及其关联详情刷新不得自动清除，仅用户显式关闭/手动刷新/后续写动作清除）。 */
+  errorBannerSticky: boolean;
   detailError: string | null;
   statusBanner: string | null;
   runs: BoardRunProjection[];
@@ -163,6 +167,7 @@ export function createInitialBoardState(): BoardState {
     loadingMoreRuns: false,
     loadingMoreCases: false,
     errorBanner: null,
+    errorBannerSticky: false,
     detailError: null,
     statusBanner: null,
     runs: [],
@@ -242,6 +247,7 @@ export function resetBoardSessionState(state: BoardState): void {
   state.originCaseId = null;
   state.originCaseTab = null;
   state.detailError = null;
+  state.errorBannerSticky = false;
   state.unknownLoadedOnly = false;
   state.attachedContext = null;
   state.pendingContextDraft = null;

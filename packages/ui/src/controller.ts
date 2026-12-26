@@ -1,6 +1,11 @@
 // packages/ui/src/controller.ts — 看板控制器装配、工具响应解包与 React 19 useSyncExternalStore 订阅/快照出口
 
-import type { BoardListPayload, BoardToolName } from '@ovsr/protocol/ui';
+import type {
+  BoardListPayload,
+  BoardToolName,
+  McpErrorResultBranch,
+  PublicErrorCode,
+} from '@ovsr/protocol/ui';
 import { createBoardActionHandlers } from './controller-actions.ts';
 import {
   ARTIFACT_SLICE_LIMIT_BYTES,
@@ -35,18 +40,41 @@ export { ARTIFACT_SLICE_LIMIT_BYTES, type ParsedToolResponse };
 interface ParsedToolEnvelope {
   readonly ok: boolean;
   readonly data?: unknown;
-  readonly error?: {
-    readonly code?: string;
-    readonly message?: string;
-    readonly reason?: string;
-  };
+  readonly rawErrorCode?: string;
+  readonly error?: Partial<McpErrorResultBranch>;
+}
+
+const PUBLIC_ERROR_CODE_SET: ReadonlySet<string> = new Set<PublicErrorCode>([
+  'WORKSPACE_REQUIRED',
+  'WORKSPACE_AMBIGUOUS',
+  'NOT_FOUND',
+  'REQUEST_CONFLICT',
+  'STALE_CONTROL',
+  'BUSY',
+  'SIDECAR_OFFLINE',
+  'UNSUPPORTED',
+  'TOO_LARGE',
+  'INVALID_INPUT',
+  'INTERNAL_ERROR',
+]);
+
+function readOptionalStringList(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.length > 0) {
+      out.push(item);
+    }
+  }
+  return out.length > 0 || raw.length === 0 ? out : undefined;
 }
 
 function parseToolEnvelope(raw: unknown): ParsedToolEnvelope | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj['ok'] !== 'boolean') return null;
-  let errorObj: ParsedToolEnvelope['error'];
+  let rawErrorCode: string | undefined;
+  let errorObj: Partial<McpErrorResultBranch> | undefined;
   if (obj['error'] !== undefined) {
     if (!obj['error'] || typeof obj['error'] !== 'object' || Array.isArray(obj['error'])) {
       return null;
@@ -59,17 +87,130 @@ function parseToolEnvelope(raw: unknown): ParsedToolEnvelope | null {
     ) {
       return null;
     }
+    rawErrorCode = typeof rawErr['code'] === 'string' ? rawErr['code'] : undefined;
+    const candidates = readOptionalStringList(rawErr['candidates']);
+    const conflictingRunIds = readOptionalStringList(rawErr['conflictingRunIds']);
+    const conflictingCaseIds = readOptionalStringList(rawErr['conflictingCaseIds']);
+    const alternatives = readOptionalStringList(rawErr['alternatives']);
+    const suggestedActions = readOptionalStringList(rawErr['suggestedActions']) as
+      | McpErrorResultBranch['suggestedActions']
+      | undefined;
+    const unresolvedRunIds = readOptionalStringList(rawErr['unresolvedRunIds']);
+
     errorObj = {
-      ...(typeof rawErr['code'] === 'string' ? { code: rawErr['code'] } : {}),
+      ...(rawErrorCode !== undefined && PUBLIC_ERROR_CODE_SET.has(rawErrorCode)
+        ? { code: rawErrorCode as PublicErrorCode }
+        : {}),
       ...(typeof rawErr['message'] === 'string' ? { message: rawErr['message'] } : {}),
+      ...(typeof rawErr['next'] === 'string' ? { next: rawErr['next'] } : {}),
+      ...(typeof rawErr['requestId'] === 'string' ? { requestId: rawErr['requestId'] } : {}),
       ...(typeof rawErr['reason'] === 'string' ? { reason: rawErr['reason'] } : {}),
+      ...(typeof rawErr['projectId'] === 'string' ? { projectId: rawErr['projectId'] } : {}),
+      ...(typeof rawErr['checkoutRoot'] === 'string'
+        ? { checkoutRoot: rawErr['checkoutRoot'] }
+        : {}),
+      ...(typeof rawErr['accepted'] === 'boolean' ? { accepted: rawErr['accepted'] } : {}),
+      ...(candidates !== undefined ? { candidates } : {}),
+      ...(conflictingRunIds !== undefined ? { conflictingRunIds } : {}),
+      ...(conflictingCaseIds !== undefined ? { conflictingCaseIds } : {}),
+      ...(alternatives !== undefined ? { alternatives } : {}),
+      ...(suggestedActions !== undefined ? { suggestedActions } : {}),
+      ...(unresolvedRunIds !== undefined ? { unresolvedRunIds } : {}),
     };
   }
   return {
     ok: obj['ok'],
     ...(Object.prototype.hasOwnProperty.call(obj, 'data') ? { data: obj['data'] } : {}),
+    ...(rawErrorCode !== undefined ? { rawErrorCode } : {}),
     ...(errorObj !== undefined ? { error: errorObj } : {}),
   };
+}
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw);
+}
+
+function isOptionalNullableString(raw: unknown): boolean {
+  return raw === undefined || raw === null || typeof raw === 'string';
+}
+
+function isOptionalNonNegativeCount(raw: unknown): boolean {
+  return raw === undefined || (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0);
+}
+
+/**
+ * 校验 handleBootstrapResult 的最小运行时结构：
+ * - 精确兼容 packages/sidecar/src/board-service.ts#handleOpenBoard（bootstrapOnly: true，不含 casesNextCursor）
+ *   与 handleBoardList 精简返回结构；
+ * - 拒绝 overseer_stop / overseer_open_scene / overseer_board_detail / overseer_query 等无关工具结果误入刷新路径。
+ */
+function isBoardBootstrapPayload(raw: unknown): raw is BoardListPayload {
+  if (!isPlainRecord(raw)) return false;
+  if (!Array.isArray(raw['runs']) || !Array.isArray(raw['cases'])) return false;
+
+  for (const item of raw['runs']) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item['runId'] !== 'string' ||
+      item['runId'].length === 0 ||
+      typeof item['status'] !== 'string'
+    ) {
+      return false;
+    }
+  }
+  for (const item of raw['cases']) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item['caseId'] !== 'string' ||
+      item['caseId'].length === 0 ||
+      typeof item['state'] !== 'string'
+    ) {
+      return false;
+    }
+  }
+
+  if (raw['bootstrapOnly'] !== undefined && typeof raw['bootstrapOnly'] !== 'boolean') return false;
+  if (
+    raw['instanceId'] !== undefined &&
+    (typeof raw['instanceId'] !== 'string' || raw['instanceId'].length === 0)
+  ) {
+    return false;
+  }
+  if (!isOptionalNullableString(raw['conversationId'])) return false;
+  if (raw['asOf'] !== undefined && typeof raw['asOf'] !== 'string') return false;
+  if (!isOptionalNullableString(raw['nextCursor'])) return false;
+  if (!isOptionalNullableString(raw['casesNextCursor'])) return false;
+  if (
+    raw['hasConversationContext'] !== undefined &&
+    typeof raw['hasConversationContext'] !== 'boolean'
+  ) {
+    return false;
+  }
+  if (raw['workspaces'] !== undefined && !Array.isArray(raw['workspaces'])) return false;
+  if (raw['workers'] !== undefined && !Array.isArray(raw['workers'])) return false;
+  if (raw['workerWarnings'] !== undefined && !Array.isArray(raw['workerWarnings'])) return false;
+  if (raw['blockedBy'] !== undefined && !Array.isArray(raw['blockedBy'])) return false;
+  if (
+    !isOptionalNonNegativeCount(raw['activeCount']) ||
+    !isOptionalNonNegativeCount(raw['activeRunCount']) ||
+    !isOptionalNonNegativeCount(raw['activeCaseCount']) ||
+    !isOptionalNonNegativeCount(raw['waitingCaseCount']) ||
+    !isOptionalNonNegativeCount(raw['unresolvedUnknownCount']) ||
+    !isOptionalNonNegativeCount(raw['totalRunCount']) ||
+    !isOptionalNonNegativeCount(raw['totalCaseCount'])
+  ) {
+    return false;
+  }
+
+  // 至少具备一项看板快照锚定字段，避免无关对象恰好包含空 runs/cases 时被误判为有效看板快照
+  return (
+    raw['bootstrapOnly'] === true ||
+    typeof raw['asOf'] === 'string' ||
+    typeof raw['instanceId'] === 'string' ||
+    Object.prototype.hasOwnProperty.call(raw, 'nextCursor') ||
+    Object.prototype.hasOwnProperty.call(raw, 'casesNextCursor') ||
+    typeof raw['hasConversationContext'] === 'boolean'
+  );
 }
 
 export function parseStructuredToolResult<T>(
@@ -87,8 +228,9 @@ export function parseStructuredToolResult<T>(
       }
       return {
         ok: false,
-        errorCode: parsed.error?.code ?? 'TOOL_ERROR',
+        errorCode: parsed.rawErrorCode ?? 'TOOL_ERROR',
         errorMessage: parsed.error?.message ?? '工具调用失败。',
+        ...(parsed.error ? { error: parsed.error } : {}),
       };
     }
   }
@@ -248,8 +390,8 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
 
   function handleBootstrapResult(result: McpToolResultLike): void {
     if (isDisposed()) return;
-    const parsed = parseStructuredToolResult<BoardListPayload>(result);
-    if (!parsed.ok || !parsed.data) return;
+    const parsed = parseStructuredToolResult<unknown>(result);
+    if (!parsed.ok || !isBoardBootstrapPayload(parsed.data)) return;
     const data = parsed.data;
     const isBootstrap = data.bootstrapOnly === true;
     const { applied } = mergeBoardSnapshot(state, data, isBootstrap ? 'bootstrap' : 'refresh');

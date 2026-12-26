@@ -13,6 +13,7 @@ export { PLUGIN_IDENTITY, OVERSEER_VERSION, isPluginProfile, resolvePluginIdenti
 export type { PluginIdentity, PluginProfile };
 export { CANONICAL_DRIVER_IDS } from './drivers.ts';
 export type { CanonicalDriverId, ReviewBasis, WorktreeScopeGap } from './drivers.ts';
+export type { McpErrorResultBranch, PublicErrorCode } from './errors.ts';
 
 export {
   formatReasonLabel,

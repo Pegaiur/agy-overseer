@@ -4,6 +4,9 @@
 - 暂无未清算施工期非阻塞审查意见（方案双盲审全部 P0/P1 与高 ROI P2 已在开工前吸收进 `docs/plan-error-communication.md`）。
 
 ## 偏离与调整
+- **Wave 5 独立盲审收口（`gpt-expert`）**：
+  - 修复 P1：在 `BoardState` 增内部粘滞位 `errorBannerSticky`（零公开导出变更），`write_uncertain` 提示条置粘滞，静默轮询及其关联详情刷新绝不清除唯一可见的 `requestId` 核实指引，仅显式关闭/手动刷新/后续写动作清除，补交错时序回归（`W5-7`）；
+  - 吸收 P2：`controller-detail.ts#loadArtifactSlice` 改用 `existing ? existing.nextOffset : offset`，真实末页 `nextOffset: null` 重载失败后仍完整保留 `null`。
 - **Wave 4 独立盲审收口（`gpt-expert` · 结论 `approve`）**：
   - 零 P0 / 零 P1；吸收 P2：`wave4-transport-and-diagnostics.test.ts` 改为经真实 `handle.engine.flushSignals()` 触发 `signals.prune()` 抛错端到端验证诊断环与 `/v1/health` 接线。
 - **Wave 3 独立盲审收口（`gpt-expert`）**：
