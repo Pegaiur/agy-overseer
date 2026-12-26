@@ -161,6 +161,7 @@ flowchart LR
 - **Antigravity 宿主主题全联动与多色板离线预览（UI/UX 抛光）**：`packages/ui/src/host-bridge.ts` 追踪已应用的宿主 CSS 变量并在切换主题时差量移除旧变量与过期 `#ovsr-host-fonts`、`packages/ui/src/board.css` 去除全部硬编码色并分离主题品牌强调色与语义信息蓝；离线预览 `scripts/ui-preview.ts` 与 `scripts/ui-preview-themes.ts` 内置 Default Dark、Default Light、Solarized Light、Catppuccin Latte、Custom Pastel Accent 5 套实机采样色板与多根会话/分页剩余场景，维持 `dist/board.html` 发行压缩体积 `<= 900 KiB` 与 `@ovsr/ui` 精确 22 项纯 `.ts` 运行时导出。
 
 - **纯 Node 零依赖 ZIP32 发行流水线、隔离实机与离线接管演练（Wave 6）**：`scripts/zip.ts` 仅依赖 `node:*` 实现确定性单卷 ZIP32 打包与严格解析校验；`scripts/release.ts` 集成 `checkVersionSync`、`assembleRelease`（含按 profile 区分纯净 `rules/AGENTS.md`）与 `verifyReleaseArchive`（复跑 `assertRuntimeBundleCodeAst` 与全文本路径泄漏扫描，失败即删归档与摘要）；`scripts/live.ts` 强制 `--profile=next` 隔离执行 `tests/live/`；`scripts/takeover-rehearsal.ts` 在隔离副本上完成排空、未释放 `unknown` 阻断、备份、验包切换与逐字节回退验证，严格止步于 Gate 6 人工 GA 审批点。
+- **可维护性防线、轻量容量预检与共享夹具收口（`v5.1.0` 后维护治理）**：发行元数据归口 `scripts/bundle-manifest.ts`；在 `AGENTS.md` 落地极简 3 条「变更前预检」并新增非阻塞 `scripts/check-capacity.ts#checkFilesCapacity`（维持 800 行显式规模政策、不设常驻豁免表）；抽取零 Node I/O 共享夹具 `tests/support/ui-fixtures.ts` 与轻薄 Gate 3 夹具 `tests/support/gate3-harness.ts`，并将 `scripts/ui-preview.ts` 改为引用纯 `.ts` 浏览器入口 `scripts/ui-preview-browser.ts`（消除 `.toString()` 源码拼接）；全仓 7 包经 TypeScript AST 核验均已实现运行时值导入零循环。
 
 ### 待偿债务（随后续波次清偿）
 - **Node.js `22.13.x` 最低基线实机回归**：位置 `scripts/build.ts#buildAll`（当前以 `target: 'node22'` 在本机 Node 22.22.x 实测通过）；偿还条件：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 静包冒烟通过后删行。
