@@ -1,0 +1,476 @@
+// packages/drivers/src/acp-permission.ts — ACP 窄权限白名单（含 AGY call_mcp_tool 嵌套形态 P0-1）与在途工具级 reject_once 两级分流
+
+import type { PeerToolApprovalRule } from '@ovsr/protocol';
+import type { PromptWriteState } from './acp-lifecycle-helpers.ts';
+
+export const DEFAULT_MAX_ACP_PERMISSION_DENIALS = 5;
+export const MAX_PERMISSION_WARNING_LABEL_CHARS = 80;
+
+const ALLOWED_PEER_SERVER = 'ovsr-peer';
+const ALLOWED_PEER_TOOL = 'ask_peer';
+const EXPECTED_CANONICAL_PEER_TOOL = `${ALLOWED_PEER_SERVER}/${ALLOWED_PEER_TOOL}`;
+const EXPECTED_MCP_PREFIX_PEER_TOOL = `mcp__${ALLOWED_PEER_SERVER}__${ALLOWED_PEER_TOOL}`;
+const AGY_CALL_MCP_TOOL_NAME = 'call_mcp_tool';
+
+const FORBIDDEN_APPROVAL_TOOL_KINDS: ReadonlySet<string> = new Set([
+  'edit',
+  'delete',
+  'move',
+  'execute',
+]);
+
+const CALL_MCP_TOOL_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'ServerName',
+  'ToolName',
+  'Arguments',
+]);
+
+const INLINE_ASK_ALLOWED_ARG_KEYS: ReadonlySet<string> = new Set([
+  'to',
+  'question',
+  'refs',
+]);
+
+/** 私域有界工具调用元数据缓存项（仅用于补全权限请求缺失字段，绝不暴露至 toolEvents 或落库）。 */
+export interface AcpToolCallMeta {
+  readonly id: string;
+  readonly name?: string;
+  readonly toolName?: string;
+  readonly title?: string;
+  readonly serverName?: string;
+  readonly kind?: string;
+  readonly rawInput?: unknown;
+  readonly args?: unknown;
+  readonly arguments?: unknown;
+  readonly input?: unknown;
+}
+
+export interface MatchNarrowPermissionOptions {
+  /** 当传入有效预期会话 ID 时，强校验 params.sessionId 必须存在且完全相等。 */
+  readonly expectedSessionId?: string | null;
+  /** 可选私域 toolCall 元数据缓存，用于补全仅带 toolCallId 的权限请求。 */
+  readonly toolCallMetaById?: ReadonlyMap<string, AcpToolCallMeta>;
+}
+
+export interface AcpPermissionDenialTracker {
+  denialCount: number;
+  readonly warnings: string[];
+}
+
+export interface EvaluateAcpPermissionInput {
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly sessionId: string | null;
+  readonly promptWriteState: PromptWriteState;
+  readonly firstStopCause: string | null;
+  readonly peerToolApproval?: PeerToolApprovalRule;
+  readonly injectedMcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly toolCallMetaById?: ReadonlyMap<string, AcpToolCallMeta>;
+  readonly tracker: AcpPermissionDenialTracker;
+  readonly maxDenials?: number;
+}
+
+export type AcpPermissionDecision =
+  | { readonly action: 'allow_once'; readonly optionId: string }
+  | {
+      readonly action: 'reject_once';
+      readonly optionId: string;
+      readonly warning: string;
+      readonly activityLabel: string;
+      readonly denialCount: number;
+    }
+  | {
+      readonly action: 'cancel_and_stop';
+      readonly limitExceeded: boolean;
+      readonly warning?: string;
+      readonly message: string;
+    };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => deepEqualJson(item, b[idx]));
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const recA = a as Record<string, unknown>;
+    const recB = b as Record<string, unknown>;
+    const keysA = Object.keys(recA).sort();
+    const keysB = Object.keys(recB).sort();
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every((k, i) => k === keysB[i] && deepEqualJson(recA[k], recB[k]));
+  }
+  return false;
+}
+
+/** 更新私域有界 toolCallMetaById 缓存，淘汰顺序与 toolEvents（MAX_TOOL_EVENTS）完全同步。 */
+export function upsertToolCallMeta(
+  cache: Map<string, AcpToolCallMeta>,
+  update: Readonly<Record<string, unknown>>,
+  maxEntries: number,
+): void {
+  const id = nonEmptyString(update['toolCallId']) ?? nonEmptyString(update['id']);
+  if (!id) return;
+
+  const prev = cache.get(id);
+  const next: AcpToolCallMeta = {
+    id,
+    name: nonEmptyString(update['name']) ?? prev?.name,
+    toolName: nonEmptyString(update['toolName']) ?? prev?.toolName,
+    title: nonEmptyString(update['title']) ?? prev?.title,
+    serverName: nonEmptyString(update['serverName']) ?? prev?.serverName,
+    kind: nonEmptyString(update['kind']) ?? prev?.kind,
+    rawInput: update['rawInput'] !== undefined ? update['rawInput'] : prev?.rawInput,
+    args: update['args'] !== undefined ? update['args'] : prev?.args,
+    arguments: update['arguments'] !== undefined ? update['arguments'] : prev?.arguments,
+    input: update['input'] !== undefined ? update['input'] : prev?.input,
+  };
+  cache.set(id, next);
+
+  const boundedMax = Math.max(1, Math.floor(maxEntries));
+  while (cache.size > boundedMax) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
+/** 结合私域缓存补全权限请求中仅带 toolCallId 的缺失字段（不覆盖报文显式提供的字段）。 */
+function mergePermissionToolCall(
+  rawToolCall: Record<string, unknown> | null,
+  cache: ReadonlyMap<string, AcpToolCallMeta> | undefined,
+): Record<string, unknown> | null {
+  if (!rawToolCall) return null;
+  if (!cache || cache.size === 0) return rawToolCall;
+  const id = nonEmptyString(rawToolCall['toolCallId']) ?? nonEmptyString(rawToolCall['id']);
+  if (!id) return rawToolCall;
+  const cached = cache.get(id);
+  if (!cached) return rawToolCall;
+
+  const merged: Record<string, unknown> = {
+    ...(cached.name !== undefined ? { name: cached.name } : {}),
+    ...(cached.toolName !== undefined ? { toolName: cached.toolName } : {}),
+    ...(cached.title !== undefined ? { title: cached.title } : {}),
+    ...(cached.serverName !== undefined ? { serverName: cached.serverName } : {}),
+    ...(cached.kind !== undefined ? { kind: cached.kind } : {}),
+    ...(cached.rawInput !== undefined ? { rawInput: cached.rawInput } : {}),
+    ...(cached.args !== undefined ? { args: cached.args } : {}),
+    ...(cached.arguments !== undefined ? { arguments: cached.arguments } : {}),
+    ...(cached.input !== undefined ? { input: cached.input } : {}),
+  };
+  for (const [k, v] of Object.entries(rawToolCall)) {
+    if (v !== undefined) merged[k] = v;
+  }
+  return merged;
+}
+
+/** 核验实际传入 session/new 或 session/resume 的 mcpServers 是否有效注入了 ovsr-peer 服务。 */
+export function hasInjectedPeerMcpServer(
+  mcpServers: readonly Readonly<Record<string, unknown>>[] | undefined,
+): boolean {
+  if (!Array.isArray(mcpServers) || mcpServers.length === 0) return false;
+  return mcpServers.some((srv) => {
+    if (!isPlainObject(srv)) return false;
+    const name = srv['name'] ?? srv['id'] ?? srv['serverName'];
+    return name === ALLOWED_PEER_SERVER;
+  });
+}
+
+function isValidInlineAskArgs(
+  rawArgs: unknown,
+  allowedTargets: readonly string[],
+): boolean {
+  if (!isPlainObject(rawArgs)) return false;
+  for (const key of Object.keys(rawArgs)) {
+    if (!INLINE_ASK_ALLOWED_ARG_KEYS.has(key)) return false;
+  }
+  const to = rawArgs['to'];
+  if (typeof to !== 'string' || to.length === 0 || to.length > 64 || !allowedTargets.includes(to)) {
+    return false;
+  }
+  const question = rawArgs['question'];
+  if (typeof question !== 'string' || question.trim().length < 1 || question.length > 4000) {
+    return false;
+  }
+  if (rawArgs['refs'] !== undefined) {
+    if (!Array.isArray(rawArgs['refs']) || rawArgs['refs'].length > 16) return false;
+    for (const ref of rawArgs['refs']) {
+      if (typeof ref !== 'string' || ref.length === 0 || ref.length > 512) return false;
+    }
+  }
+  return true;
+}
+
+function normalizeDirectPeerToolName(rawName: string, serverName: string | null): string | null {
+  if (rawName === EXPECTED_CANONICAL_PEER_TOOL) return EXPECTED_CANONICAL_PEER_TOOL;
+  if (rawName === EXPECTED_MCP_PREFIX_PEER_TOOL) return EXPECTED_CANONICAL_PEER_TOOL;
+  if (rawName === ALLOWED_PEER_TOOL && serverName === ALLOWED_PEER_SERVER) {
+    return EXPECTED_CANONICAL_PEER_TOOL;
+  }
+  return null;
+}
+
+function validateClosedCallMcpPayload(payload: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(payload)) return null;
+  for (const key of Object.keys(payload)) {
+    if (!CALL_MCP_TOOL_ALLOWED_KEYS.has(key)) return null;
+  }
+  if (payload['ServerName'] !== ALLOWED_PEER_SERVER) return null;
+  if (payload['ToolName'] !== ALLOWED_PEER_TOOL) return null;
+  if (!isPlainObject(payload['Arguments'])) return null;
+  return payload['Arguments'];
+}
+
+/**
+ * 提取并验证窄放行目标参数，兼容两类精确封闭形态且只收紧不放宽：
+ * 1. 真实 AGY CLI 形态：name === 'call_mcp_tool'，rawInput = { ServerName: 'ovsr-peer', ToolName: 'ask_peer', Arguments }
+ *    （若 toolCall.args 存在则强制二次校验 ServerName/ToolName/Arguments 深度一致）；
+ * 2. 标准直连 MCP 形态：先将 3 种精确工具名归一再比对 name/toolName/title 与 serverName，任何冲突即拒；
+ * 两类形态均显式拒绝 toolCall.kind ∈ {edit, delete, move, execute}。
+ */
+function extractVerifiedPeerArgs(toolCall: Record<string, unknown>): {
+  readonly ok: true;
+  readonly peerArgs: unknown;
+} | { readonly ok: false } {
+  const kind = nonEmptyString(toolCall['kind'])?.toLowerCase();
+  if (kind && FORBIDDEN_APPROVAL_TOOL_KINDS.has(kind)) {
+    return { ok: false };
+  }
+
+  const name = nonEmptyString(toolCall['name']);
+  const toolName = nonEmptyString(toolCall['toolName']);
+  const title = nonEmptyString(toolCall['title']);
+  const serverName = nonEmptyString(toolCall['serverName']);
+
+  // 形态 ①：真实 AGY CLI call_mcp_tool 嵌套形态
+  if (name === AGY_CALL_MCP_TOOL_NAME) {
+    if (toolName !== null && toolName !== AGY_CALL_MCP_TOOL_NAME) {
+      return { ok: false };
+    }
+    if (serverName !== null && serverName !== ALLOWED_PEER_SERVER) {
+      return { ok: false };
+    }
+    const rawArgsFromInput = validateClosedCallMcpPayload(toolCall['rawInput']);
+    if (!rawArgsFromInput) return { ok: false };
+
+    if (toolCall['args'] !== undefined) {
+      const rawArgsFromArgs = validateClosedCallMcpPayload(toolCall['args']);
+      if (!rawArgsFromArgs || !deepEqualJson(rawArgsFromInput, rawArgsFromArgs)) {
+        return { ok: false };
+      }
+    }
+    return { ok: true, peerArgs: rawArgsFromInput };
+  }
+
+  // 形态 ②：标准直连 MCP 形态（先归一再比对全部存在名称字段与 serverName，有冲突即拒）
+  if (serverName !== null && serverName !== ALLOWED_PEER_SERVER) {
+    return { ok: false };
+  }
+  const presentNames = [name, toolName, title].filter((v): v is string => v !== null);
+  if (presentNames.length === 0) return { ok: false };
+
+  for (const candidate of presentNames) {
+    if (normalizeDirectPeerToolName(candidate, serverName) !== EXPECTED_CANONICAL_PEER_TOOL) {
+      return { ok: false };
+    }
+  }
+
+  const candidateArgPayloads = [
+    toolCall['rawInput'],
+    toolCall['arguments'],
+    toolCall['input'],
+    toolCall['args'],
+  ].filter((v) => v !== undefined);
+  if (candidateArgPayloads.length === 0) {
+    return { ok: false };
+  }
+  const firstPayload = candidateArgPayloads[0];
+  for (let i = 1; i < candidateArgPayloads.length; i += 1) {
+    if (!deepEqualJson(firstPayload, candidateArgPayloads[i])) {
+      return { ok: false };
+    }
+  }
+  return { ok: true, peerArgs: firstPayload };
+}
+
+function findPermissionOptionId(
+  options: readonly unknown[],
+  kind: 'allow_once' | 'reject_once',
+): string | null {
+  for (const item of options) {
+    if (!isPlainObject(item)) continue;
+    if (
+      item['kind'] === kind &&
+      typeof item['optionId'] === 'string' &&
+      item['optionId'].length > 0
+    ) {
+      return item['optionId'];
+    }
+  }
+  return null;
+}
+
+function formatSafePermissionLabel(toolCall: Record<string, unknown> | null): string {
+  const raw =
+    (toolCall
+      ? (nonEmptyString(toolCall['name']) ??
+          nonEmptyString(toolCall['toolName']) ??
+          nonEmptyString(toolCall['title']) ??
+          nonEmptyString(toolCall['kind']))
+      : null) ?? 'unknown';
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
+    .replace(/[^A-Za-z0-9._:/-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (cleaned.length === 0) return 'unknown';
+  return cleaned.length <= MAX_PERMISSION_WARNING_LABEL_CHARS
+    ? cleaned
+    : cleaned.slice(0, MAX_PERMISSION_WARNING_LABEL_CHARS);
+}
+
+/**
+ * 权限请求窄放行判定（严格收口，只收紧不放宽）：
+ * 1. 当提供 expectedSessionId 时，强要求 params.sessionId 非空且精确相等；
+ * 2. 已实际向会话注入 ovsr-peer MCP 服务，规则限定为 ovsr-peer/ask_peer；
+ * 3. 规则明确提供 expectedArgs（完全深度一致）或非空 allowedTargets（封闭入参）；
+ * 4. 仅匹配真实 AGY call_mcp_tool 嵌套形态或标准直连 MCP 形态，拒绝 edit/delete/move/execute；
+ * 5. 权限候选列表存在 kind === 'allow_once' 且含非空 optionId。
+ */
+export function matchNarrowPermissionApproval(
+  params: Readonly<Record<string, unknown>>,
+  rule: PeerToolApprovalRule | undefined,
+  injectedMcpServers?: readonly Readonly<Record<string, unknown>>[],
+  options?: MatchNarrowPermissionOptions,
+): string | null {
+  if (!rule) return null;
+  if (rule.serverName !== ALLOWED_PEER_SERVER || rule.toolName !== ALLOWED_PEER_TOOL) {
+    return null;
+  }
+  if (!hasInjectedPeerMcpServer(injectedMcpServers)) {
+    return null;
+  }
+  if (options?.expectedSessionId !== undefined) {
+    const expectedSid = nonEmptyString(options.expectedSessionId);
+    const reqSid = nonEmptyString(params['sessionId']);
+    if (!expectedSid || !reqSid || reqSid !== expectedSid) {
+      return null;
+    }
+  }
+
+  const hasExpectedArgs = isPlainObject(rule.expectedArgs);
+  const hasAllowedTargets =
+    Array.isArray(rule.allowedTargets) &&
+    rule.allowedTargets.length > 0 &&
+    rule.allowedTargets.every((t) => typeof t === 'string' && t.length > 0);
+  if (!hasExpectedArgs && !hasAllowedTargets) {
+    return null;
+  }
+
+  const rawToolCall = isPlainObject(params['toolCall']) ? params['toolCall'] : null;
+  const mergedToolCall = mergePermissionToolCall(rawToolCall, options?.toolCallMetaById);
+  const permOptions = Array.isArray(params['options']) ? params['options'] : [];
+  if (!mergedToolCall || permOptions.length === 0) return null;
+
+  const extracted = extractVerifiedPeerArgs(mergedToolCall);
+  if (!extracted.ok) return null;
+
+  if (hasExpectedArgs) {
+    if (!deepEqualJson(extracted.peerArgs, rule.expectedArgs)) {
+      return null;
+    }
+  } else if (!isValidInlineAskArgs(extracted.peerArgs, rule.allowedTargets!)) {
+    return null;
+  }
+
+  return findPermissionOptionId(permOptions, 'allow_once');
+}
+
+/**
+ * ACP 权限两级分流决策（全程同步执行，确保拒绝计数在首次 await 前原子占位，杜绝并发穿透熔断上限）：
+ * 1. 会话已打开且命中窄白名单 -> allow_once；
+ * 2. 在途 + 无锁存停止首因 + 存在实证有效的 reject_once + 未超熔断上限 -> 工具级 reject_once（记录去重 warning，不杀进程）；
+ * 3. 启前（保留 preStartBlocked）、缺 reject_once 或超熔断上限 -> cancel_and_stop（超限追加 permission_denial_limit_exceeded）。
+ */
+export function evaluateAcpPermissionRequest(
+  input: EvaluateAcpPermissionInput,
+): AcpPermissionDecision {
+  const {
+    params,
+    sessionId,
+    promptWriteState,
+    firstStopCause,
+    peerToolApproval,
+    injectedMcpServers,
+    toolCallMetaById,
+    tracker,
+  } = input;
+
+  // 1. 窄放行白名单（仅会话已打开且 reqSessionId === sessionId 时评估）
+  if (sessionId) {
+    const allowedOptionId = matchNarrowPermissionApproval(
+      params,
+      peerToolApproval,
+      injectedMcpServers,
+      { expectedSessionId: sessionId, toolCallMetaById },
+    );
+    if (allowedOptionId) {
+      return { action: 'allow_once', optionId: allowedOptionId };
+    }
+  }
+
+  const permOptions = Array.isArray(params['options']) ? params['options'] : [];
+  const rawToolCall = isPlainObject(params['toolCall']) ? params['toolCall'] : null;
+  const mergedToolCall = mergePermissionToolCall(rawToolCall, toolCallMetaById);
+  const rejectOnceOptionId = findPermissionOptionId(permOptions, 'reject_once');
+  const maxDenials =
+    typeof input.maxDenials === 'number' && Number.isFinite(input.maxDenials)
+      ? Math.max(0, Math.floor(input.maxDenials))
+      : DEFAULT_MAX_ACP_PERMISSION_DENIALS;
+
+  // 2. 在途工具级 reject_once 局部拒绝（首版严禁放开 reject_always）
+  if (promptWriteState !== 'not_called' && firstStopCause === null && rejectOnceOptionId !== null) {
+    if (tracker.denialCount < maxDenials) {
+      tracker.denialCount += 1;
+      const safeLabel = formatSafePermissionLabel(mergedToolCall);
+      const warning = `permission_denied:${safeLabel}`;
+      if (!tracker.warnings.includes(warning)) {
+        tracker.warnings.push(warning);
+      }
+      return {
+        action: 'reject_once',
+        optionId: rejectOnceOptionId,
+        warning,
+        activityLabel: warning,
+        denialCount: tracker.denialCount,
+      };
+    }
+
+    const limitWarning = 'permission_denial_limit_exceeded';
+    if (!tracker.warnings.includes(limitWarning)) {
+      tracker.warnings.push(limitWarning);
+    }
+    return {
+      action: 'cancel_and_stop',
+      limitExceeded: true,
+      warning: limitWarning,
+      message: `ACP 权限请求连续被拒已达熔断上限（${maxDenials} 次），已取消并终止运行。`,
+    };
+  }
+
+  // 3. 会话级 interaction_unavailable 强停（启前保留 preStartBlocked，缺少 reject_once 直接强停）
+  return {
+    action: 'cancel_and_stop',
+    limitExceeded: false,
+    message: 'ACP 请求未授权的交互权限，已拒绝并终止。',
+  };
+}

@@ -96,7 +96,7 @@ export function matchHermesModelOption(
 
 /**
  * 任务读写判定：仅看真实 input.access / purpose。
- * 显式 read 优先；未指定 write 的 research / review 为只读；其余为写任务。
+ * 显式 read 优先；未指定 write 的 research / review / consult 为只读；其余为写任务。
  */
 export function isHermesReadonlyTask(input: {
   readonly access?: string | null;
@@ -105,7 +105,7 @@ export function isHermesReadonlyTask(input: {
   if (input.access === 'read') return true;
   if (input.access === 'write') return false;
   const purpose = nonEmpty(input.purpose)?.toLowerCase();
-  return purpose === 'research' || purpose === 'review';
+  return purpose === 'research' || purpose === 'review' || purpose === 'consult';
 }
 
 /** 检测 initialize 能力、session 响应或 session/update 中的 Gateway / 后台代理证据。 */
@@ -232,6 +232,13 @@ export async function negotiateHermesSessionConfig(
   const reqModel = nonEmpty(input.model);
   const reqEffort = nonEmpty(input.effort);
   const explicitMode = nonEmpty(input.mode);
+  // 只读任务严禁通过显式非 'ask' mode 绕过 edit_approval_policy='ask' 降级守卫
+  if (input.readonlyTask && explicitMode !== null && explicitMode !== 'ask') {
+    throw new AcpSessionError(
+      'readonly_policy_downgrade_failed',
+      `只读任务禁止显式放宽 mode=${explicitMode} 绕过 edit_approval_policy=ask 守卫，拒绝投递 prompt。`,
+    );
+  }
   const reqMode = input.readonlyTask ? explicitMode : (explicitMode ?? 'workspace_session');
 
   const modelOpt = findOptionByAliases(state.configOptions, HERMES_MODEL_ALIASES);
@@ -332,8 +339,7 @@ export async function negotiateHermesSessionConfig(
   const editApprovalOpt = findOptionByAliases(state.configOptions, HERMES_EDIT_APPROVAL_ALIASES);
   const modeOpt = editApprovalOpt ?? findOptionByAliases(state.configOptions, HERMES_MODE_ALIASES);
   if (input.readonlyTask) {
-    const wantsReadonlyGuard = !explicitMode || explicitMode === 'ask';
-    if (wantsReadonlyGuard && editApprovalOpt && state.sessionId) {
+    if (editApprovalOpt && state.sessionId) {
       const currentPolicy = readOwnOptionValue(editApprovalOpt);
       observedMode = currentPolicy;
       if (currentPolicy !== 'ask') {
@@ -373,28 +379,6 @@ export async function negotiateHermesSessionConfig(
           );
         }
         observedMode = confirmedOwn;
-      }
-    } else if (explicitMode && modeOpt && state.sessionId) {
-      const choices = flattenConfigOptionValues(modeOpt.options);
-      if (choices.length > 0 && !choices.includes(explicitMode)) {
-        warnings.push(`config_value_unsupported:mode=${explicitMode}`);
-      } else {
-        try {
-          const res = await transport.request<unknown>(
-            'session/set_config_option',
-            {
-              sessionId: state.sessionId,
-              configId: modeOpt.id,
-              value: explicitMode,
-            },
-            { timeoutMs: input.timeoutMs },
-          );
-          const updated = updateObservedFromSetResult(state, modeOpt.id, res);
-          if (updated !== null) observedMode = updated;
-          syncObservedFromLatestOptions();
-        } catch (err) {
-          warnings.push(`config_set_failed:mode:${err instanceof Error ? err.message : String(err)}`);
-        }
       }
     }
   } else if (reqMode && state.sessionId) {
@@ -467,14 +451,19 @@ export async function negotiateHermesSessionConfig(
   };
 }
 
-/** 实际投递 session/prompt 前复核只读 edit_approval_policy，防 onBeforeSend 期间配置漂移绕过只读守卫。 */
+/** 实际投递 session/prompt 前复核只读 edit_approval_policy，防显式 mode 绕过或 onBeforeSend 期间配置漂移。 */
 export function assertHermesReadonlyPolicyBeforePrompt(
   state: AcpSessionState,
   input: { readonly readonlyTask: boolean; readonly explicitMode?: string | null },
 ): void {
   if (!input.readonlyTask) return;
   const explicitMode = nonEmpty(input.explicitMode);
-  if (explicitMode && explicitMode !== 'ask') return;
+  if (explicitMode !== null && explicitMode !== 'ask') {
+    throw new AcpSessionError(
+      'readonly_policy_downgrade_failed',
+      `投递 prompt 前复核拦截只读任务显式非 ask 模式（mode=${explicitMode}），拒绝投递。`,
+    );
+  }
   const editApprovalOpt = findOptionByAliases(state.configOptions, HERMES_EDIT_APPROVAL_ALIASES);
   if (!editApprovalOpt) return;
   const current = readOwnOptionValue(editApprovalOpt);

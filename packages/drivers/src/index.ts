@@ -70,6 +70,36 @@ export {
 } from './acp-lifecycle.ts';
 
 export {
+  DEFAULT_MAX_ACP_PERMISSION_DENIALS,
+  MAX_PERMISSION_WARNING_LABEL_CHARS,
+  evaluateAcpPermissionRequest,
+  hasInjectedPeerMcpServer,
+  matchNarrowPermissionApproval,
+  upsertToolCallMeta,
+  type AcpPermissionDecision,
+  type AcpPermissionDenialTracker,
+  type AcpToolCallMeta,
+  type EvaluateAcpPermissionInput,
+  type MatchNarrowPermissionOptions,
+} from './acp-permission.ts';
+
+export {
+  DEFAULT_PERMISSION_CANCEL_REPLY_SLICE_MS,
+  DEFAULT_PHASE1_EXIT_MARGIN_MS,
+  DEFAULT_PHASE1_MS,
+  DEFAULT_STDOUT_EOF_CONVERGE_MS,
+  MAX_PHASE1_CLOSE_RESERVE_MS,
+  computePhase1SliceBudgets,
+  createStdoutEofConvergenceGuard,
+  runPhase1GracefulStop,
+  sendBoundedPermissionCancelReply,
+  type Phase1SliceBudgets,
+  type RunPhase1GracefulStopInput,
+  type StdoutEofConvergenceGuard,
+  type StdoutEofConvergenceGuardOptions,
+} from './acp-stop-budget.ts';
+
+export {
   MAX_TOOL_EVENTS,
   MAX_TOOL_EVENT_ID_CHARS,
   MAX_TOOL_EVENT_STATUS_CHARS,
@@ -78,8 +108,6 @@ export {
   arbitrateAcpOutcome,
   buildDeliveredMetaBindingPatch,
   createUnstartedStopEvidence,
-  hasInjectedPeerMcpServer,
-  matchNarrowPermissionApproval,
   selectAcpSummarySource,
   upsertToolEvent,
   type AcpToolEvent,
@@ -114,6 +142,7 @@ export {
 export {
   CODEX_DEFAULT_ARCHIVE_BUDGET_MS,
   CODEX_DEFAULT_HARD_TIMEOUT_MS,
+  CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS,
   CODEX_DEFAULT_RECONCILE_BUDGET_MS,
   CODEX_DEFAULT_RPC_TIMEOUT_MS,
@@ -121,9 +150,11 @@ export {
   CODEX_RECONCILE_EXCERPT_MAX_BYTES,
   CODEX_RESERVED_BINDING_KEYS,
   buildCodexCurrentBinding,
+  buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
   clipReconcileExcerptUtf8,
   collectCodexFinalReport,
+  extractCodexRequestScopeIds,
   extractTurnOutcomeFromThread,
   filterCodexSessionMeta,
   isCodexInteractiveMethod,
@@ -229,7 +260,10 @@ export {
 } from './worktrees.ts';
 
 export {
+  READONLY_TASK_BOUNDARY_HEADER,
+  READONLY_TASK_BOUNDARY_SECTION,
   assembleAgyPromptText,
+  injectReadonlyTaskBoundary,
   normalizeEntryPaths,
   prepareCaseContext,
   resolveSourceRunContext,

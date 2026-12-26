@@ -1,6 +1,6 @@
 // packages/drivers/src/codex-gpt-protocol.ts — Codex App-Server 纯协议辅助（11 保留键过滤、连续性核查、终稿去重与离线对账提取）
 
-import type { DeliveredContextMetadata } from '@ovsr/protocol';
+import type { DeliveredContextMetadata, DriverRunOutcomePort } from '@ovsr/protocol';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import { buildDeliveredMetaBindingPatch } from './acp-lifecycle-helpers.ts';
 import { truncateUtf8Safe } from './worktree-diff-parse.ts';
@@ -13,6 +13,7 @@ export const CODEX_DEFAULT_RECONCILE_BUDGET_MS = 15_000;
 export const CODEX_DEFAULT_ARCHIVE_BUDGET_MS = 8_000;
 export const CODEX_RECONCILE_EXCERPT_MAX_BYTES = 4_096;
 export const CODEX_PREVIEW_MAX_CHARS = 180;
+export const CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS = 8;
 
 /** currentBinding() 从 sessionMeta 透传时必须严格过滤的全部 11 个保留键。 */
 export const CODEX_RESERVED_BINDING_KEYS: ReadonlySet<string> = new Set([
@@ -595,6 +596,94 @@ export function isCodexInteractiveMethod(method: string): boolean {
     lower.includes('elicitation') ||
     lower.includes('confirm')
   );
+}
+
+/** 提取 Codex 服务端请求/通知参数中的 threadId 与 turnId。 */
+export function extractCodexRequestScopeIds(rawParams: unknown): {
+  readonly threadId: string | null;
+  readonly turnId: string | null;
+} {
+  const params = asRecord(rawParams) ?? {};
+  return {
+    threadId: nonEmptyString(params['threadId']) ?? nonEmptyString(asRecord(params['thread'])?.['id']),
+    turnId: nonEmptyString(params['turnId']) ?? nonEmptyString(asRecord(params['turn'])?.['id']),
+  };
+}
+
+/** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
+export function validateCodexThreadReadState(params: {
+  readonly rawRead: unknown;
+  readonly expectedThreadId: string;
+  readonly externalActivityBeforeSend: boolean;
+  readonly expectedLastTurnId?: string | null;
+  readonly expectEmptyThreadHistory?: boolean;
+  readonly bindingPatch: Record<string, unknown>;
+  readonly stageLabel: string;
+}): { readonly ok: true } | { readonly ok: false; readonly outcome: DriverRunOutcomePort; readonly stopCause: string } {
+  const readTid = extractThreadIdFromPayload(params.rawRead);
+  if (!readTid || readTid !== params.expectedThreadId) {
+    return {
+      ok: false,
+      stopCause: 'thread_mismatch',
+      outcome: {
+        status: 'unknown',
+        reason: 'thread_mismatch',
+        message: `${params.stageLabel} thread/read 线程不匹配（expected=${params.expectedThreadId}, actual=${readTid ?? 'none'}）。`,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  if (params.externalActivityBeforeSend || isCodexThreadBusy(params.rawRead)) {
+    return {
+      ok: false,
+      stopCause: 'busy',
+      outcome: {
+        status: 'blocked',
+        reason: 'busy',
+        message: `${params.stageLabel}检测到目标 Codex 线程繁忙或存在外部活动，拒绝干扰外部写者。`,
+        preStartBlocked: true,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  const cont = checkThreadContinuity(params.rawRead, {
+    expectedLastTurnId: params.expectedLastTurnId,
+    expectEmptyThreadHistory: params.expectEmptyThreadHistory,
+  });
+  if (!cont.ok) {
+    return {
+      ok: false,
+      stopCause: 'external_thread_activity',
+      outcome: {
+        status: 'blocked',
+        reason: 'external_thread_activity',
+        message: cont.detail,
+        preStartBlocked: true,
+        bindingPatch: params.bindingPatch,
+      },
+    };
+  }
+  return { ok: true };
+}
+
+/** 构造 Codex 连续交互拒收熔断且已投递无终帧时的 unknown 留锁终态（绝不退款、绝不伪造取消）。 */
+export function buildCodexInteractionLimitOutcome(params: {
+  readonly consecutiveDenials: number;
+  readonly maxDenials: number;
+  readonly bindingPatch: Readonly<Record<string, unknown>>;
+}): DriverRunOutcomePort {
+  const diag = `Codex 连续触发 ${params.consecutiveDenials} 次未授权交互审批被拒（上限 ${params.maxDenials}），已投递轮次未收到终帧，保留占位待核实。`;
+  return {
+    status: 'unknown',
+    reason: 'interaction_unavailable',
+    message: diag,
+    bindingPatch: params.bindingPatch,
+    result: {
+      originalStatus: 'blocked',
+      originalReason: 'interaction_unavailable',
+      diagnosticMessage: diag,
+    },
+  };
 }
 
 export function isCodexActiveWriterError(err: unknown): boolean {

@@ -371,6 +371,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         scope: hasRawPrompt ? undefined : context.scope,
         entryPaths: directEntryPaths,
         wrappedContext: wrappedExtra,
+        access: context.access,
       });
 
       const pendingDeliveryMeta: DeliveredContextMetadata =

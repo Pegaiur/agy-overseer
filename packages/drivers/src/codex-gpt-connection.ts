@@ -198,6 +198,60 @@ export async function initializeCodexTransport(
   await transport.sendNotification('initialized', {});
 }
 
+/** 独立只读补读单次连接（受共享硬截止约束，始终返回停稳证据）。 */
+export async function performCodexReadOnlyThreadRead(params: {
+  readonly targetThreadId: string;
+  readonly hardDeadlineAt: number;
+  readonly now: () => number;
+  readonly executable: string;
+  readonly cwd: string;
+  readonly baseEnv: Readonly<Record<string, unknown>>;
+  readonly platform: NodeJS.Platform;
+  readonly rpcTimeoutMs: number;
+  readonly stopBudgetMs: number;
+  readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
+  readonly spawnFn?: CodexSpawnFn;
+}): Promise<{ readonly rawRead: unknown; readonly stopEvidence: StopEvidence }> {
+  const remBeforeSpawn = params.hardDeadlineAt - params.now();
+  if (remBeforeSpawn <= 0) {
+    throw new Error('hard_deadline_exceeded');
+  }
+  const conn = spawnCodexConnection({
+    executable: params.executable,
+    cwd: params.cwd,
+    baseEnv: params.baseEnv,
+    platform: params.platform,
+    rpcTimeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remBeforeSpawn)),
+    stopBudgetMs: params.stopBudgetMs,
+    mode: 'readback',
+    buildSpawnSpec: params.buildSpawnSpec,
+    spawnFn: params.spawnFn,
+  });
+  let rawRead: unknown;
+  let readErr: unknown;
+  try {
+    const remInit = params.hardDeadlineAt - params.now();
+    if (remInit <= 0) throw new Error('hard_deadline_exceeded');
+    await initializeCodexTransport(conn.transport, Math.min(params.rpcTimeoutMs, Math.max(1, remInit)));
+    const remRead = params.hardDeadlineAt - params.now();
+    if (remRead <= 0) throw new Error('hard_deadline_exceeded');
+    rawRead = await conn.transport.request(
+      'thread/read',
+      { threadId: params.targetThreadId, includeTurns: true },
+      { timeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remRead)) },
+    );
+  } catch (err) {
+    readErr = err;
+  }
+  const stopEvidence = await conn.closeAndVerify('readback_done');
+  if (readErr !== undefined) {
+    throw Object.assign(readErr instanceof Error ? readErr : new Error(String(readErr)), {
+      readbackStopEvidence: stopEvidence,
+    });
+  }
+  return { rawRead, stopEvidence };
+}
+
 function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string[] {
   const roots: string[] = [];
   const pushUnique = (raw: unknown): void => {

@@ -699,6 +699,7 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
         scope: hasRawPrompt ? undefined : context.scope,
         entryPaths: directEntryPaths,
         wrappedContext: wrappedExtra,
+        access: context.access,
       });
 
       const pendingDeliveryMeta =
@@ -727,6 +728,7 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
         maxSilenceExtensions: options.maxSilenceExtensions,
         hardTimeoutMs: options.hardTimeoutMs,
         stopBudgetMs: options.stopBudgetMs,
+        maxConsecutiveInteractionDenials: options.maxConsecutiveInteractionDenials,
         now: options.now,
       });
     },

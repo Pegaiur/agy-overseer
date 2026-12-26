@@ -86,7 +86,7 @@ export function fingerprintsEqual(a: SessionFingerprint, b: SessionFingerprint):
     a.adapter === b.adapter &&
     a.model === b.model &&
     a.thoughtLevel === b.thoughtLevel &&
-    a.mode === b.mode &&
+    ((a.adapter === CODEX_ADAPTER_ID && b.adapter === CODEX_ADAPTER_ID) || a.mode === b.mode) &&
     a.access === b.access &&
     a.cwdFolded === b.cwdFolded
   );
