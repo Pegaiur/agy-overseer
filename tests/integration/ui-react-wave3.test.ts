@@ -344,6 +344,14 @@ test('Wave 3 端到端交互：时间线分组与 control 折叠展开、parsedA
       },
     });
     try {
+      const toggleCaseRunsBtn = env.root.querySelector(
+        `button[data-action="toggle-case-runs"][data-case-id="${caseObj.caseId}"]`,
+      );
+      toggleCaseRunsBtn?.click();
+      await waitForDomCondition(
+        () => Boolean(env.root.querySelector(`article[data-run-id="${runAuthor.runId}"]`)),
+        '展开母 Case 已结束运行并渲染 author Run 行',
+      );
       env.root.querySelector(`article[data-run-id="${runAuthor.runId}"]`)!.click();
       await waitForDomCondition(
         () => Boolean(env.root.querySelector('button[data-action="attach-run-context"]')),

@@ -74,6 +74,7 @@ export interface BoardState {
   pendingContextDraft: HostContextDraft | null;
   showAllHistory: boolean;
   historyLaneOverrides: Map<string, HistoryLaneMode>;
+  expandedCaseRunIds: Set<string>;
   unknownLoadedOnly: boolean;
   activeDrawer: BoardDrawerKind;
   activeCaseTab: BoardCaseTab;
@@ -151,6 +152,7 @@ export function createInitialBoardState(): BoardState {
     pendingContextDraft: null,
     showAllHistory: false,
     historyLaneOverrides: new Map(),
+    expandedCaseRunIds: new Set(),
     unknownLoadedOnly: false,
     activeDrawer: 'none',
     activeCaseTab: 'overview',

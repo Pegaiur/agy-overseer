@@ -376,7 +376,16 @@ test('Wave 4 真实挂载闭环：blockingBlind 三态、review_loop 阶段轨�
     assert.ok(salonBox.querySelector('[data-matrix-nonvoting="true"]'));
     assert.equal(env.root.collectText().includes('SECRET_SALON_COMPLETE'), false);
 
-    // 3. 选中 agy-acp Run（7 条 toolEvents + acp_wire_partial usageSummary）：默认折叠 -> 点击展开 -> 切至 codex-gpt 自动重置展开且隐藏 usage -> 切回自动重置折叠
+    // 3. 展开母 Case 已结束运行并选中 agy-acp Run（7 条 toolEvents + acp_wire_partial usageSummary）：默认折叠 -> 点击展开 -> 切至 codex-gpt 自动重置展开且隐藏 usage -> 切回自动重置折叠
+    const toggleReviewRunsBtn = env.root.querySelector(
+      `button[data-action="toggle-case-runs"][data-case-id="${caseReview.caseId}"]`,
+    )!;
+    assert.ok(toggleReviewRunsBtn, 'caseReview 必须渲染下属已结束运行折叠条');
+    toggleReviewRunsBtn.click();
+    await waitForDomCondition(
+      () => Boolean(env.root.querySelector(`article[data-run-id="${runAgyLong.runId}"]`)),
+      '展开 caseReview 已结束运行列表',
+    );
     env.root.querySelector(`article[data-run-id="${runAgyLong.runId}"]`)!.click();
     await waitForDomCondition(
       () =>

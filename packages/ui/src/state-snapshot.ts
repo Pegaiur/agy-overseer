@@ -13,6 +13,8 @@ import {
   toConversationDomKey,
   type ActiveConversationLane,
   type BoardLaneItem,
+  type CaseGroupEntry,
+  type ConversationLaneEntry,
   type DerivedBoardLanes,
   type HistoryConversationLane,
   type LaneDerivationInput,
@@ -36,6 +38,8 @@ export {
   toConversationDomKey,
   type ActiveConversationLane,
   type BoardLaneItem,
+  type CaseGroupEntry,
+  type ConversationLaneEntry,
   type DerivedBoardLanes,
   type HistoryConversationLane,
   type LaneDerivationInput,
@@ -57,6 +61,7 @@ export interface BoardViewSnapshot {
   readonly pendingContextDraft: HostContextDraft | null;
   readonly showAllHistory: boolean;
   readonly historyLaneOverrides: Readonly<Record<string, HistoryLaneMode>>;
+  readonly expandedCaseRunIds: readonly string[];
   readonly unknownLoadedOnly: boolean;
   readonly activeDrawer: BoardDrawerKind;
   readonly activeCaseTab: BoardCaseTab;
@@ -197,6 +202,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
   const cases = freezeCloneValue(state.cases);
   const caseDetails = mapToFrozenRecord(state.caseDetails);
   const historyLaneOverrides = mapToFrozenRecord(state.historyLaneOverrides);
+  const expandedCaseRunIds = Object.freeze([...state.expandedCaseRunIds]);
 
   const lanes = deriveBoardLanes({
     runs,
@@ -207,6 +213,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     showAllHistory: state.showAllHistory,
     unknownLoadedOnly: state.unknownLoadedOnly,
     historyLaneOverrides,
+    expandedCaseRunIds,
     caseDetails,
   });
 
@@ -228,6 +235,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     pendingContextDraft: state.pendingContextDraft ? freezeCloneValue(state.pendingContextDraft) : null,
     showAllHistory: state.showAllHistory,
     historyLaneOverrides,
+    expandedCaseRunIds,
     unknownLoadedOnly: state.unknownLoadedOnly,
     activeDrawer: state.activeDrawer,
     activeCaseTab: state.activeCaseTab,

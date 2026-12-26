@@ -220,9 +220,17 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     assert.equal(initialText.includes('SECRET_ACTIVITY_TEXT'), false);
     assert.equal(initialText.includes('thr_ephem_hidden_9999'), false);
 
-    // 验证真实点击临时线程 Run 卡片后详情切换到 run-ephem-g5、渲染「临时轮」徽章且绝不亮「打开现场」按钮、绝不暴露 threadId
+    // 验证真实展开母协作已结束运行折叠条后，点击嵌套临时线程 Run 详情切换到 run-ephem-g5、渲染「临时轮」徽章且绝不亮「打开现场」按钮、绝不暴露 threadId
+    const toggleConvRunsBtn = domEnv.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-conv"]');
+    assert.ok(toggleConvRunsBtn, 'case-conv 必须渲染下属已结束运行折叠条');
+    toggleConvRunsBtn.click();
+    await waitForDomCondition(
+      () => Boolean(domEnv.root.querySelector('article[data-run-id="run-ephem-g5"]')),
+      '展开 case-conv 折叠条渲染临时线程 Run 行',
+    );
     const ephemCard = domEnv.root.querySelector('article[data-run-id="run-ephem-g5"]');
     assert.ok(ephemCard, '列表必须渲染临时线程 Run 卡片');
+    assert.equal(ephemCard.getAttribute('data-nested-run'), 'true');
     ephemCard.click();
     await waitForDomCondition(
       () => Boolean(domEnv.root.querySelector('[data-detail-run-id="run-ephem-g5"]')),

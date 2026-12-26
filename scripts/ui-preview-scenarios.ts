@@ -218,6 +218,16 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     purpose: 'review', access: 'read', status: 'starting', ephemeral: true, canStop: true, canOpenScene: false,
     activityText: '正在准备只读评审上下文…', startedAt: isoAt(nowMs, -22), updatedAt: isoAt(nowMs, -2),
   });
+  const s1RunSingleAct = makeRun(nowMs, {
+    runId: 'run-single-active-1', caseId: 'case-single-act-01', caseTemplate: 'single', caseTitle: '单任务快速排查：校验主题变量映射', segment: 1,
+    memberId: 'worker', adapter: 'agy-acp', purpose: 'research', access: 'read', status: 'running',
+    canStop: true, activityText: '正在扫描 packages/ui 主题变量映射完整性…',
+    startedAt: isoAt(nowMs, -38), updatedAt: isoAt(nowMs, -15),
+  });
+  const s1CaseSingleAct = makeCase(nowMs, {
+    caseId: 'case-single-act-01', template: 'single', title: '单任务快速排查：校验主题变量映射',
+    state: 'running', revision: 1, segment: 1, activeRunCount: 1, updatedAt: isoAt(nowMs, -15),
+  });
   const s1RunOtherAct = makeRun(nowMs, {
     runId: 'run-other-conv-active', caseId: 'case-other-conv-act', caseTemplate: 'consult', caseTitle: '另一根会话实时诊断与状态聚合', segment: 1,
     memberId: 'analyst', adapter: 'agy-acp', purpose: 'consult', access: 'read', status: 'running',
@@ -386,17 +396,21 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
 
   return [
     {
-      id: 'dual-lane-paging', label: '1. 活跃置顶、根会话泳道与分页剩余数',
-      hint: '验证本会话活跃高亮置顶、多根会话历史折叠（含更早会话与「其他记录」）、Run 卡模板/轮段/归属跳转及分页剩余条数。',
+      id: 'dual-lane-paging', label: '1. Case 聚合下属 Worker、根会话泳道与分页',
+      hint: '验证方案 B 紧凑附庸清单（活跃 Worker 直展、已结束运行折叠去重、single 独立、图标停止键）、本会话置顶与双游标分页。',
       instanceId: 'preview-inst-dual', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
-      activeRunCount: 3, activeCaseCount: 2, waitingCaseCount: 1, unresolvedUnknownCount: 0,
+      activeRunCount: 4, activeCaseCount: 3, waitingCaseCount: 1, unresolvedUnknownCount: 0,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s1WsMain, s1WsWt, s1WsAudio],
       runPages: [
-        [s1Run1, s1Run2, s1RunOtherAct, s1Hist1, s1HistOther, s1HistEarlier, s1HistUnknown],
+        [
+          s1Run1, s1Run2, s1RunImpl1, s1RunRev1, s1RunSingleAct, s1RunOtherAct,
+          s1Hist1, s1HistOther, s1SalonRunArch, s1SalonRunRev, s1SalonRunOps,
+          s1HistEarlier, s1HistUnknown,
+        ],
         [s1Hist2, s1Hist3],
       ],
       casePages: [
-        [s1CaseAct, s1CaseOtherAct, s1CaseAudio, s1CaseH2, s1CaseEarlier, s1CaseUnknown],
+        [s1CaseAct, s1CaseSingleAct, s1CaseOtherAct, s1CaseAudio, s1CaseH2, s1CaseEarlier, s1CaseUnknown],
         [s1CaseH3, s1CaseH4],
       ],
       runDetails: {
@@ -404,6 +418,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
         [s1RunRev1.runId]: makeRunDetail(s1RunRev1, 'running', s1WsWt),
         [s1Run1.runId]: makeRunDetail(s1Run1, 'running', s1WsWt),
         [s1Run2.runId]: makeRunDetail(s1Run2, 'running', s1WsWt),
+        [s1RunSingleAct.runId]: makeRunDetail(s1RunSingleAct, 'running', s1WsMain),
         [s1RunOtherAct.runId]: makeRunDetail(s1RunOtherAct, 'running', s1WsMain),
         [s1Hist1.runId]: makeRunDetail(s1Hist1, 'waiting', s1WsAudio, '/demo-workspace/audio-lab'),
         [s1HistOther.runId]: makeRunDetail(s1HistOther, 'closed'),

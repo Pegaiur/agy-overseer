@@ -150,6 +150,7 @@ export interface BoardController {
   toggleShowAllHistory(): void;
   toggleHistoryLane(domKey: string): void;
   setHistoryLaneMode(domKey: string, mode: 'all' | 'recent'): void;
+  toggleCaseRuns(caseId: string): void;
   toggleUnknownLoadedOnly(force?: boolean): void;
   setActiveDrawer(drawer: BoardDrawerKind): void;
   setCaseTab(tab: BoardCaseTab): void;
@@ -367,6 +368,7 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     toggleShowAllHistory: actions.toggleShowAllHistory,
     toggleHistoryLane: actions.toggleHistoryLane,
     setHistoryLaneMode: actions.setHistoryLaneMode,
+    toggleCaseRuns: actions.toggleCaseRuns,
     toggleUnknownLoadedOnly: actions.toggleUnknownLoadedOnly,
     setActiveDrawer: actions.setActiveDrawer,
     setCaseTab: actions.setCaseTab,

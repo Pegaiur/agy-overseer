@@ -231,15 +231,44 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
     assert.equal(env.root.querySelector(`article[data-case-id="${olderHistCase.caseId}"]`), null, '更早历史泳道默认折叠');
     assert.equal(env.root.querySelector(`article[data-case-id="${unknownHistCase.caseId}"]`), null, '其他记录默认折叠');
 
-    // 3. 盲审 Run 卡双重封堵：绝不展示 run.caseTitle 或 parentCase.title，但保留公开模板徽章与 sN
+    // 3. 盲审 Run 双重封堵：混合视图下折叠于母 Case 附庸清单内零泄漏，切运行视图独立卡片同样零标题泄漏且保留公开模板徽章与 sN
+    const toggleBlindRunsBtn = env.root.querySelector(
+      `button[data-action="toggle-case-runs"][data-case-id="${blindCase.caseId}"]`,
+    )!;
+    assert.ok(toggleBlindRunsBtn, '盲审母 Case 应渲染下属已结束运行折叠条');
+    toggleBlindRunsBtn.click();
+    await waitForDomCondition(
+      () => Boolean(env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)),
+      '展开盲审母 Case 下属运行行',
+    );
+    const nestedBlindRow = env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)!;
+    assert.equal(nestedBlindRow.getAttribute('data-nested-run'), 'true');
+    assert.equal(nestedBlindRow.getAttribute('data-blind-hidden'), 'true');
+    const nestedBlindText = nestedBlindRow.collectText();
+    assert.ok(nestedBlindText.includes('s2'));
+    assert.equal(nestedBlindText.includes('SECRET_BLIND_CASE_TITLE_NEVER_RENDER'), false);
+    assert.equal(nestedBlindText.includes('SHOULD_NOT_LEAK_ON_BLIND_RUN_CARD'), false);
+
+    // 切至纯「运行」视图验证独立 Run 卡仍保留公开模板徽章与 s2 且零标题泄漏，再切回「混合」视图
+    env.root.querySelector('button[data-view-mode="runs"]')!.click();
+    await waitForDomCondition(
+      () =>
+        Boolean(env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)) &&
+        env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)?.getAttribute('data-nested-run') === null,
+      '切换运行视图渲染独立盲审 Run 卡',
+    );
     const blindRunCard = env.root.querySelector(`article[data-run-id="${runBlind.runId}"]`)!;
-    assert.ok(blindRunCard);
     assert.equal(blindRunCard.getAttribute('data-blind-hidden'), 'true');
     const blindCardText = blindRunCard.collectText();
     assert.ok(blindCardText.includes('评审闭环') && blindCardText.includes('s2'));
     assert.equal(blindCardText.includes('SECRET_BLIND_CASE_TITLE_NEVER_RENDER'), false);
     assert.equal(blindCardText.includes('SHOULD_NOT_LEAK_ON_BLIND_RUN_CARD'), false);
     assert.equal(blindRunCard.querySelector('[data-run-case-title="true"]'), null);
+    env.root.querySelector('button[data-view-mode="mixed"]')!.click();
+    await waitForDomCondition(
+      () => Boolean(env.root.querySelector(`article[data-case-id="${activeCurrCase.caseId}"]`)),
+      '切回混合视图',
+    );
 
     // 4. 非盲审 Run 卡展示模板、轮段 s3、所属 Case 标题；点击「所属协作 ↗」阻止冒泡直达并自动展开折叠中的目标历史泳道
     const jumpRunCard = env.root.querySelector(`article[data-run-id="${runJumpSource.runId}"]`)!;

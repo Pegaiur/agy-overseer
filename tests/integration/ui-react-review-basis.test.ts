@@ -415,10 +415,21 @@ test('Wave 2 React 集成：RunDetailView 概览/Diff 顶部条/0B 补丁三路�
     const ui = await loadReactUiRenderers();
     cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
 
-    // 1. 展开历史泳道余下条数（6 条历史项 > HISTORY_RECENT_WINDOW=5），然后验证 direct 写运行（概览 + Diff 路 C）
+    // 1. 展开主案与盲审案的下属已结束运行折叠条（混合视图下按母 Case 聚合），然后验证 direct 写运行（概览 + Diff 路 C）
     await waitForDomCondition(
-      () => Boolean(env.root.querySelector(`article[data-run-id="${runLiveWrite.runId}"]`)),
-      '渲染 live write Run 卡片',
+      () => Boolean(env.root.querySelector(`button[data-action="toggle-case-runs"][data-case-id="${caseMain.caseId}"]`)),
+      '渲染主案下属已结束运行折叠条',
+    );
+    env.root.querySelector(`button[data-action="toggle-case-runs"][data-case-id="${caseMain.caseId}"]`)!.click();
+    const toggleBlindBtn = env.root.querySelector(
+      `button[data-action="toggle-case-runs"][data-case-id="${caseBlind.caseId}"]`,
+    );
+    toggleBlindBtn?.click();
+    await waitForDomCondition(
+      () =>
+        Boolean(env.root.querySelector(`article[data-run-id="${runLiveWrite.runId}"]`)) &&
+        Boolean(env.root.querySelector(`article[data-run-id="${runBlindSecret.runId}"]`)),
+      '展开母案下属运行并渲染 live write 与盲审 Run 行',
     );
     const expandMoreBtn = env.root.querySelector('button[data-action="expand-history-lane"]');
     if (expandMoreBtn) {

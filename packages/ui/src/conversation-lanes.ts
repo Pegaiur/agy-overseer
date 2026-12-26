@@ -22,6 +22,22 @@ export type BoardLaneItem =
   | { readonly kind: 'run'; readonly id: string; readonly run: BoardRunProjection }
   | { readonly kind: 'case'; readonly id: string; readonly caseItem: BoardCompactCaseProjection };
 
+export interface CaseGroupEntry {
+  readonly kind: 'case_group';
+  readonly id: string;
+  readonly caseItem: BoardCompactCaseProjection;
+  readonly activeRuns: readonly BoardRunProjection[];
+  readonly historicalRuns: readonly BoardRunProjection[];
+  readonly historicalExpanded: boolean;
+  readonly hasSelectedChild: boolean;
+  readonly totalRunCount: number;
+}
+
+export type ConversationLaneEntry =
+  | CaseGroupEntry
+  | { readonly kind: 'case'; readonly id: string; readonly caseItem: BoardCompactCaseProjection }
+  | { readonly kind: 'run'; readonly id: string; readonly run: BoardRunProjection };
+
 export interface ActiveConversationLane {
   readonly domKey: string;
   readonly conversationId: string | null;
@@ -35,6 +51,7 @@ export interface ActiveConversationLane {
   readonly runningCount: number;
   readonly waitingCount: number;
   readonly unknownCount: number;
+  readonly entries: readonly ConversationLaneEntry[];
   readonly items: readonly BoardLaneItem[];
 }
 
@@ -56,6 +73,7 @@ export interface HistoryConversationLane {
   readonly completedCount: number;
   readonly closedCount: number;
   readonly failedOrBlockedCount: number;
+  readonly entries: readonly ConversationLaneEntry[];
   readonly items: readonly BoardLaneItem[];
 }
 
@@ -77,6 +95,7 @@ export interface LaneDerivationInput {
   readonly showAllHistory: boolean;
   readonly unknownLoadedOnly?: boolean;
   readonly historyLaneOverrides?: ReadonlyMap<string, HistoryLaneMode> | Readonly<Record<string, HistoryLaneMode>>;
+  readonly expandedCaseRunIds?: ReadonlySet<string> | readonly string[];
   readonly caseDetails?: ReadonlyMap<string, BoardCaseDetailProjection> | Readonly<Record<string, BoardCaseDetailProjection>>;
 }
 
@@ -101,30 +120,6 @@ function compareDescTimestamp(aIso: string, aId: string, bIso: string, bId: stri
   return aId.localeCompare(bId);
 }
 
-function itemConversationId(item: BoardLaneItem): string | null {
-  return normalizeConversationId(
-    item.kind === 'run' ? item.run.conversationId : item.caseItem.conversationId,
-  );
-}
-
-function itemPriorityRank(item: BoardLaneItem): number {
-  if (item.kind === 'case' && item.caseItem.state === 'waiting') return 0;
-  if (item.kind === 'run' && isActiveRun(item.run)) return 1;
-  if (item.kind === 'case' && item.caseItem.state === 'running') return 1;
-  return 2;
-}
-
-function itemUpdatedAt(item: BoardLaneItem): string {
-  return item.kind === 'run' ? item.run.updatedAt : item.caseItem.updatedAt;
-}
-
-function compareLaneItems(a: BoardLaneItem, b: BoardLaneItem): number {
-  const priA = itemPriorityRank(a);
-  const priB = itemPriorityRank(b);
-  if (priA !== priB) return priA - priB;
-  return compareDescTimestamp(itemUpdatedAt(a), a.id, itemUpdatedAt(b), b.id);
-}
-
 function readCaseDetail(
   caseDetails: LaneDerivationInput['caseDetails'],
   caseId: string,
@@ -145,6 +140,82 @@ function readLaneOverride(
     return overrides.get(domKey);
   }
   return (overrides as Readonly<Record<string, HistoryLaneMode>>)[domKey];
+}
+
+function isCaseRunsExpanded(
+  expanded: LaneDerivationInput['expandedCaseRunIds'],
+  caseId: string,
+): boolean {
+  if (!expanded) return false;
+  if (Array.isArray(expanded)) return expanded.includes(caseId);
+  return (expanded as ReadonlySet<string>).has(caseId);
+}
+
+function entryConversationId(entry: ConversationLaneEntry): string | null {
+  return normalizeConversationId(
+    entry.kind === 'run' ? entry.run.conversationId : entry.caseItem.conversationId,
+  );
+}
+
+function entryPriorityRank(entry: ConversationLaneEntry): number {
+  if (entry.kind === 'case_group') {
+    if (entry.caseItem.state === 'waiting') return 0;
+    if (entry.caseItem.state === 'running' || entry.activeRuns.length > 0) return 1;
+    return 2;
+  }
+  if (entry.kind === 'case' && entry.caseItem.state === 'waiting') return 0;
+  if (entry.kind === 'run' && isActiveRun(entry.run)) return 1;
+  if (entry.kind === 'case' && entry.caseItem.state === 'running') return 1;
+  return 2;
+}
+
+function entryUpdatedAt(entry: ConversationLaneEntry): string {
+  if (entry.kind === 'run') return entry.run.updatedAt;
+  if (entry.kind === 'case') return entry.caseItem.updatedAt;
+  let best = entry.caseItem.updatedAt;
+  for (const r of entry.activeRuns) {
+    if (compareDescTimestamp(r.updatedAt, r.runId, best, entry.id) < 0) {
+      best = r.updatedAt;
+    }
+  }
+  return best;
+}
+
+function compareLaneEntries(a: ConversationLaneEntry, b: ConversationLaneEntry): number {
+  const priA = entryPriorityRank(a);
+  const priB = entryPriorityRank(b);
+  if (priA !== priB) return priA - priB;
+  return compareDescTimestamp(entryUpdatedAt(a), a.id, entryUpdatedAt(b), b.id);
+}
+
+function flattenEntryVisibleItems(entry: ConversationLaneEntry): BoardLaneItem[] {
+  if (entry.kind === 'run') {
+    return [Object.freeze({ kind: 'run', id: entry.run.runId, run: entry.run })];
+  }
+  if (entry.kind === 'case') {
+    return [Object.freeze({ kind: 'case', id: entry.caseItem.caseId, caseItem: entry.caseItem })];
+  }
+  const out: BoardLaneItem[] = [
+    Object.freeze({ kind: 'case', id: entry.caseItem.caseId, caseItem: entry.caseItem }),
+  ];
+  for (const r of entry.activeRuns) {
+    out.push(Object.freeze({ kind: 'run', id: r.runId, run: r }));
+  }
+  if (entry.historicalExpanded) {
+    for (const r of entry.historicalRuns) {
+      out.push(Object.freeze({ kind: 'run', id: r.runId, run: r }));
+    }
+  }
+  return out;
+}
+
+function entryHasSelected(entry: ConversationLaneEntry, selected: BoardSelection): boolean {
+  if (!selected) return false;
+  if (entry.kind === 'run') return selected.kind === 'run' && selected.id === entry.id;
+  if (entry.kind === 'case') return selected.kind === 'case' && selected.id === entry.id;
+  return (
+    (selected.kind === 'case' && selected.id === entry.id) || entry.hasSelectedChild
+  );
 }
 
 function isCaseBlindPending(c: BoardCompactCaseProjection): boolean {
@@ -208,7 +279,7 @@ function sortLaneGroups<
 }
 
 function computeActiveLaneCounts(
-  items: readonly BoardLaneItem[],
+  entries: readonly ConversationLaneEntry[],
   convUnresolvedIds?: ReadonlySet<string>,
 ): {
   readonly runningCount: number;
@@ -218,16 +289,33 @@ function computeActiveLaneCounts(
   let runningCount = 0;
   let waitingCount = 0;
   const unresolvedIds = new Set<string>(convUnresolvedIds ?? []);
-  for (const item of items) {
-    if (item.kind === 'run') {
-      if (isActiveRun(item.run)) runningCount += 1;
-      if (item.run.status === 'unknown' && !item.run.releasedAt) {
-        unresolvedIds.add(item.run.runId);
+  for (const entry of entries) {
+    if (entry.kind === 'run') {
+      if (isActiveRun(entry.run)) runningCount += 1;
+      if (entry.run.status === 'unknown' && !entry.run.releasedAt) {
+        unresolvedIds.add(entry.run.runId);
+      }
+    } else if (entry.kind === 'case') {
+      if (entry.caseItem.state === 'running') runningCount += 1;
+      else if (entry.caseItem.state === 'waiting') waitingCount += 1;
+      for (const id of resolveUnresolvedRunIds(entry.caseItem)) {
+        unresolvedIds.add(id);
       }
     } else {
-      if (item.caseItem.state === 'running') runningCount += 1;
-      else if (item.caseItem.state === 'waiting') waitingCount += 1;
-      for (const id of resolveUnresolvedRunIds(item.caseItem)) {
+      if (entry.caseItem.state === 'waiting') {
+        waitingCount += 1;
+      }
+      if (entry.activeRuns.length > 0) {
+        for (const r of entry.activeRuns) {
+          if (isActiveRun(r)) runningCount += 1;
+          if (r.status === 'unknown' && !r.releasedAt) {
+            unresolvedIds.add(r.runId);
+          }
+        }
+      } else if (entry.caseItem.state === 'running') {
+        runningCount += 1;
+      }
+      for (const id of resolveUnresolvedRunIds(entry.caseItem)) {
         unresolvedIds.add(id);
       }
     }
@@ -235,7 +323,7 @@ function computeActiveLaneCounts(
   return { runningCount, waitingCount, unknownCount: unresolvedIds.size };
 }
 
-function computeHistoryLaneCounts(items: readonly BoardLaneItem[]): {
+function computeHistoryLaneCounts(entries: readonly ConversationLaneEntry[]): {
   readonly completedCount: number;
   readonly closedCount: number;
   readonly failedOrBlockedCount: number;
@@ -243,15 +331,15 @@ function computeHistoryLaneCounts(items: readonly BoardLaneItem[]): {
   let completedCount = 0;
   let closedCount = 0;
   let failedOrBlockedCount = 0;
-  for (const item of items) {
-    if (item.kind === 'case') {
-      if (item.caseItem.state === 'closed') closedCount += 1;
-    } else if (item.run.status === 'completed') {
+  for (const entry of entries) {
+    if (entry.kind === 'case' || entry.kind === 'case_group') {
+      if (entry.caseItem.state === 'closed') closedCount += 1;
+    } else if (entry.run.status === 'completed') {
       completedCount += 1;
     } else if (
-      item.run.status === 'failed' ||
-      item.run.status === 'blocked' ||
-      item.run.status === 'unknown'
+      entry.run.status === 'failed' ||
+      entry.run.status === 'blocked' ||
+      entry.run.status === 'unknown'
     ) {
       failedOrBlockedCount += 1;
     }
@@ -338,25 +426,25 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     return pickBestCandidate(allNonBlindTitlesByConv.get(convId) ?? []);
   };
 
-  // --- 1. 收集活跃与历史候选条目 ---
-  const activeItems: BoardLaneItem[] = [];
-  const allHistoryItems: BoardLaneItem[] = [];
+  // --- 1. 收集活跃与历史候选条目（混合视图按 Case 聚合下属 Worker，单任务/孤儿 Run 保持独立） ---
+  const activeEntries: ConversationLaneEntry[] = [];
+  const allHistoryEntries: ConversationLaneEntry[] = [];
+  const claimedRunIds = new Set<string>();
 
-  if (state.filters.viewMode === 'mixed' || state.filters.viewMode === 'runs') {
+  if (state.filters.viewMode === 'mixed') {
+    const filteredRunsByCaseId = new Map<string, BoardRunProjection[]>();
     for (const run of state.runs) {
       if (unknownOnly && !(run.status === 'unknown' && !run.releasedAt)) {
         continue;
       }
-      const item: BoardLaneItem = Object.freeze({ kind: 'run', id: run.runId, run });
-      if (isActiveRun(run) || (unknownOnly && run.status === 'unknown' && !run.releasedAt)) {
-        activeItems.push(item);
-      } else {
-        allHistoryItems.push(item);
+      let list = filteredRunsByCaseId.get(run.caseId);
+      if (!list) {
+        list = [];
+        filteredRunsByCaseId.set(run.caseId, list);
       }
+      list.push(run);
     }
-  }
 
-  if (state.filters.viewMode === 'mixed' || state.filters.viewMode === 'cases') {
     for (const c of state.cases) {
       const hasUnresolved = resolveUnresolvedRunIds(c).length > 0;
       if (unknownOnly && !hasUnresolved) {
@@ -364,7 +452,6 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
       }
       if (
         !unknownOnly &&
-        state.filters.viewMode === 'mixed' &&
         c.template === 'single' &&
         runCaseIds.has(c.caseId) &&
         c.state !== 'waiting' &&
@@ -372,11 +459,93 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
       ) {
         continue;
       }
-      const item: BoardLaneItem = Object.freeze({ kind: 'case', id: c.caseId, caseItem: c });
-      if (c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved)) {
-        activeItems.push(item);
+
+      const caseIsActive =
+        c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved);
+      const caseConv = normalizeConversationId(c.conversationId);
+      const sameConvRuns = (filteredRunsByCaseId.get(c.caseId) ?? []).filter(
+        (r) => normalizeConversationId(r.conversationId) === caseConv,
+      );
+
+      const activeRuns: BoardRunProjection[] = [];
+      const historicalRuns: BoardRunProjection[] = [];
+      for (const r of sameConvRuns) {
+        const runIsActive =
+          isActiveRun(r) || (unknownOnly && r.status === 'unknown' && !r.releasedAt);
+        // 历史（closed）Case 不吞并意外仍活跃的 Run，避免活跃运行被折叠埋入历史泳道
+        if (!caseIsActive && runIsActive) {
+          continue;
+        }
+        claimedRunIds.add(r.runId);
+        if (runIsActive) activeRuns.push(r);
+        else historicalRuns.push(r);
+      }
+      activeRuns.sort((a, b) => compareDescTimestamp(a.updatedAt, a.runId, b.updatedAt, b.runId));
+      historicalRuns.sort((a, b) =>
+        compareDescTimestamp(a.updatedAt, a.runId, b.updatedAt, b.runId),
+      );
+
+      const selectedActiveChild =
+        state.selected?.kind === 'run' && activeRuns.some((r) => r.runId === state.selected!.id);
+      const selectedHistChild =
+        state.selected?.kind === 'run' &&
+        historicalRuns.some((r) => r.runId === state.selected!.id);
+      const historicalExpanded =
+        historicalRuns.length > 0 &&
+        (isCaseRunsExpanded(state.expandedCaseRunIds, c.caseId) || selectedHistChild);
+
+      const groupEntry: CaseGroupEntry = Object.freeze({
+        kind: 'case_group',
+        id: c.caseId,
+        caseItem: c,
+        activeRuns: Object.freeze(activeRuns),
+        historicalRuns: Object.freeze(historicalRuns),
+        historicalExpanded,
+        hasSelectedChild: selectedActiveChild || selectedHistChild,
+        totalRunCount: activeRuns.length + historicalRuns.length,
+      });
+      if (caseIsActive) {
+        activeEntries.push(groupEntry);
       } else {
-        allHistoryItems.push(item);
+        allHistoryEntries.push(groupEntry);
+      }
+    }
+
+    for (const run of state.runs) {
+      if (claimedRunIds.has(run.runId)) continue;
+      if (unknownOnly && !(run.status === 'unknown' && !run.releasedAt)) {
+        continue;
+      }
+      const entry: ConversationLaneEntry = Object.freeze({ kind: 'run', id: run.runId, run });
+      if (isActiveRun(run) || (unknownOnly && run.status === 'unknown' && !run.releasedAt)) {
+        activeEntries.push(entry);
+      } else {
+        allHistoryEntries.push(entry);
+      }
+    }
+  } else if (state.filters.viewMode === 'runs') {
+    for (const run of state.runs) {
+      if (unknownOnly && !(run.status === 'unknown' && !run.releasedAt)) {
+        continue;
+      }
+      const entry: ConversationLaneEntry = Object.freeze({ kind: 'run', id: run.runId, run });
+      if (isActiveRun(run) || (unknownOnly && run.status === 'unknown' && !run.releasedAt)) {
+        activeEntries.push(entry);
+      } else {
+        allHistoryEntries.push(entry);
+      }
+    }
+  } else {
+    for (const c of state.cases) {
+      const hasUnresolved = resolveUnresolvedRunIds(c).length > 0;
+      if (unknownOnly && !hasUnresolved) {
+        continue;
+      }
+      const entry: ConversationLaneEntry = Object.freeze({ kind: 'case', id: c.caseId, caseItem: c });
+      if (c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved)) {
+        activeEntries.push(entry);
+      } else {
+        allHistoryEntries.push(entry);
       }
     }
   }
@@ -405,28 +574,35 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   }
 
   // --- 2. 活跃区按根会话分组并完整展开（本会话高亮置顶） ---
-  const activeByKey = new Map<string, { conversationId: string | null; items: BoardLaneItem[] }>();
-  for (const item of activeItems) {
-    const convId = itemConversationId(item);
+  const activeByKey = new Map<
+    string,
+    { conversationId: string | null; entries: ConversationLaneEntry[] }
+  >();
+  for (const entry of activeEntries) {
+    const convId = entryConversationId(entry);
     const domKey = toConversationDomKey(convId);
     let bucket = activeByKey.get(domKey);
     if (!bucket) {
-      bucket = { conversationId: convId, items: [] };
+      bucket = { conversationId: convId, entries: [] };
       activeByKey.set(domKey, bucket);
     }
-    bucket.items.push(item);
+    bucket.entries.push(entry);
   }
 
   const activeLaneDrafts = [...activeByKey.entries()].map(([domKey, bucket]) => {
-    bucket.items.sort(compareLaneItems);
+    bucket.entries.sort(compareLaneEntries);
     const isCurrentConv = bucket.conversationId !== null && bucket.conversationId === currentConvId;
-    const latestUpdatedAt = bucket.items.reduce(
-      (best, it) => (compareDescTimestamp(itemUpdatedAt(it), it.id, best, '') < 0 ? itemUpdatedAt(it) : best),
-      itemUpdatedAt(bucket.items[0]!),
+    const latestUpdatedAt = bucket.entries.reduce(
+      (best, entry) =>
+        compareDescTimestamp(entryUpdatedAt(entry), entry.id, best, '') < 0
+          ? entryUpdatedAt(entry)
+          : best,
+      entryUpdatedAt(bucket.entries[0]!),
     );
     const derivedTitle = deriveConvTitle(bucket.conversationId, true);
     const labelMeta = buildConversationLabelMeta(bucket.conversationId, isCurrentConv, derivedTitle);
-    const counts = computeActiveLaneCounts(bucket.items, unresolvedIdsByDomKey.get(domKey));
+    const counts = computeActiveLaneCounts(bucket.entries, unresolvedIdsByDomKey.get(domKey));
+    const flatItems = bucket.entries.flatMap(flattenEntryVisibleItems);
     return {
       domKey,
       conversationId: bucket.conversationId,
@@ -440,7 +616,8 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
       runningCount: counts.runningCount,
       waitingCount: counts.waitingCount,
       unknownCount: counts.unknownCount,
-      items: Object.freeze(bucket.items),
+      entries: Object.freeze(bucket.entries),
+      items: Object.freeze(flatItems),
     } satisfies ActiveConversationLane;
   });
   sortLaneGroups(activeLaneDrafts);
@@ -448,31 +625,37 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   const flatActive = Object.freeze(activeLanes.flatMap((lane) => lane.items));
 
   // --- 3. 历史区按根会话分组为可折叠泳道 ---
-  const historyByKey = new Map<string, { conversationId: string | null; items: BoardLaneItem[] }>();
-  for (const item of allHistoryItems) {
-    const convId = itemConversationId(item);
+  const historyByKey = new Map<
+    string,
+    { conversationId: string | null; entries: ConversationLaneEntry[] }
+  >();
+  for (const entry of allHistoryEntries) {
+    const convId = entryConversationId(entry);
     const domKey = toConversationDomKey(convId);
     let bucket = historyByKey.get(domKey);
     if (!bucket) {
-      bucket = { conversationId: convId, items: [] };
+      bucket = { conversationId: convId, entries: [] };
       historyByKey.set(domKey, bucket);
     }
-    bucket.items.push(item);
+    bucket.entries.push(entry);
   }
 
   const historyGroupDrafts = [...historyByKey.entries()].map(([domKey, bucket]) => {
-    bucket.items.sort(compareLaneItems);
+    bucket.entries.sort(compareLaneEntries);
     const isCurrentConv = bucket.conversationId !== null && bucket.conversationId === currentConvId;
-    const latestUpdatedAt = bucket.items.reduce(
-      (best, it) => (compareDescTimestamp(itemUpdatedAt(it), it.id, best, '') < 0 ? itemUpdatedAt(it) : best),
-      itemUpdatedAt(bucket.items[0]!),
+    const latestUpdatedAt = bucket.entries.reduce(
+      (best, entry) =>
+        compareDescTimestamp(entryUpdatedAt(entry), entry.id, best, '') < 0
+          ? entryUpdatedAt(entry)
+          : best,
+      entryUpdatedAt(bucket.entries[0]!),
     );
     return {
       domKey,
       conversationId: bucket.conversationId,
       isCurrentConv,
       latestUpdatedAt,
-      allItems: bucket.items,
+      allEntries: bucket.entries,
     };
   });
   sortLaneGroups(historyGroupDrafts);
@@ -482,6 +665,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
 
   const historyLanes: HistoryConversationLane[] = [];
   const flatVisibleHistory: BoardLaneItem[] = [];
+  let visibleHistoryEntryCount = 0;
 
   for (const group of historyGroupDrafts) {
     const defaultMode: HistoryLaneMode = state.showAllHistory
@@ -493,35 +677,35 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     const override = readLaneOverride(state.historyLaneOverrides, group.domKey);
     let mode: HistoryLaneMode = override ?? defaultMode;
 
-    const selectedIndex = state.selected
-      ? group.allItems.findIndex(
-          (it) => it.kind === state.selected!.kind && it.id === state.selected!.id,
-        )
-      : -1;
+    const selectedIndex = group.allEntries.findIndex((entry) =>
+      entryHasSelected(entry, state.selected),
+    );
     const hasSelected = selectedIndex >= 0;
 
-    // 选中项所在历史泳道自动展开并保活选中卡片
+    // 选中项（含嵌套历史子 Run）所在历史泳道自动展开并保活对应条目
     if (hasSelected && mode === 'collapsed') {
       mode = 'recent';
     }
 
-    let visibleItems: readonly BoardLaneItem[];
+    let visibleEntries: readonly ConversationLaneEntry[];
     if (mode === 'collapsed') {
-      visibleItems = [];
+      visibleEntries = [];
     } else if (mode === 'all') {
-      visibleItems = group.allItems;
+      visibleEntries = group.allEntries;
     } else {
-      const recent = group.allItems.slice(0, HISTORY_RECENT_WINDOW);
-      visibleItems =
+      const recent = group.allEntries.slice(0, HISTORY_RECENT_WINDOW);
+      visibleEntries =
         hasSelected && selectedIndex >= HISTORY_RECENT_WINDOW
-          ? [...recent, group.allItems[selectedIndex]!]
+          ? [...recent, group.allEntries[selectedIndex]!]
           : recent;
     }
 
     const derivedTitle = deriveConvTitle(group.conversationId, false);
     const labelMeta = buildConversationLabelMeta(group.conversationId, group.isCurrentConv, derivedTitle);
-    const termCounts = computeHistoryLaneCounts(group.allItems);
-    const frozenItems = Object.freeze([...visibleItems]);
+    const termCounts = computeHistoryLaneCounts(group.allEntries);
+    const frozenEntries = Object.freeze([...visibleEntries]);
+    const frozenItems = Object.freeze(frozenEntries.flatMap(flattenEntryVisibleItems));
+    visibleHistoryEntryCount += frozenEntries.length;
     flatVisibleHistory.push(...frozenItems);
 
     historyLanes.push(
@@ -537,12 +721,13 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
         latestUpdatedAt: group.latestUpdatedAt,
         mode,
         defaultMode,
-        totalCount: group.allItems.length,
-        hiddenCount: Math.max(0, group.allItems.length - frozenItems.length),
+        totalCount: group.allEntries.length,
+        hiddenCount: Math.max(0, group.allEntries.length - frozenEntries.length),
         hasSelected,
         completedCount: termCounts.completedCount,
         closedCount: termCounts.closedCount,
         failedOrBlockedCount: termCounts.failedOrBlockedCount,
+        entries: frozenEntries,
         items: frozenItems,
       }),
     );
@@ -553,7 +738,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     history: Object.freeze(flatVisibleHistory),
     activeLanes,
     historyLanes: Object.freeze(historyLanes),
-    totalHistoryCount: allHistoryItems.length,
-    hiddenHistoryCount: Math.max(0, allHistoryItems.length - flatVisibleHistory.length),
+    totalHistoryCount: allHistoryEntries.length,
+    hiddenHistoryCount: Math.max(0, allHistoryEntries.length - visibleHistoryEntryCount),
   });
 }

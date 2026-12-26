@@ -48,6 +48,7 @@ export interface BoardActionHandlers {
   toggleShowAllHistory(): void;
   toggleHistoryLane(domKey: string): void;
   setHistoryLaneMode(domKey: string, mode: 'all' | 'recent'): void;
+  toggleCaseRuns(caseId: string): void;
   toggleUnknownLoadedOnly(force?: boolean): void;
   setActiveDrawer(drawer: BoardDrawerKind): void;
   setCaseTab(tab: BoardCaseTab): void;
@@ -659,6 +660,16 @@ export function createBoardActionHandlers(
     commitState();
   }
 
+  function toggleCaseRuns(caseId: string): void {
+    if (isDisposed() || typeof caseId !== 'string' || caseId.length === 0) return;
+    if (state.expandedCaseRunIds.has(caseId)) {
+      state.expandedCaseRunIds.delete(caseId);
+    } else {
+      state.expandedCaseRunIds.add(caseId);
+    }
+    commitState();
+  }
+
   function toggleUnknownLoadedOnly(force?: boolean): void {
     if (isDisposed()) return;
     const next = typeof force === 'boolean' ? force : !state.unknownLoadedOnly;
@@ -741,6 +752,7 @@ export function createBoardActionHandlers(
     toggleShowAllHistory,
     toggleHistoryLane,
     setHistoryLaneMode,
+    toggleCaseRuns,
     toggleUnknownLoadedOnly,
     setActiveDrawer,
     setCaseTab,

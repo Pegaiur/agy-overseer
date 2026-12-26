@@ -12,9 +12,12 @@ import {
   type ActiveConversationLane,
   type BoardLaneItem,
   type BoardViewSnapshot,
+  type ConversationLaneEntry,
   type HistoryConversationLane,
 } from '../state-store.ts';
 import { CaseCardItem, RunCardItem } from './MasterListCards.tsx';
+import { CaseGroupCard } from './MasterListCaseGroup.tsx';
+import { ChevronIcon } from './MasterListIcons.tsx';
 
 export interface MasterListProps {
   readonly snapshot: BoardViewSnapshot;
@@ -133,50 +136,93 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
     }
   };
 
-  const renderCardList = (items: readonly BoardLaneItem[], isHistory: boolean) => (
+  const selectedRunId = snapshot.selected?.kind === 'run' ? snapshot.selected.id : null;
+
+  const isRunBlindHidden = (run: (typeof snapshot.runs)[number]): boolean => {
+    const parentCase = caseById.get(run.caseId);
+    const parentDetail = snapshot.caseDetails[run.caseId] ?? null;
+    return isRunBlindHiddenWithDetail(
+      run,
+      parentCase,
+      parentDetail,
+      blindSetsByCaseId.get(run.caseId) ?? null,
+    );
+  };
+
+  const renderEntryList = (entries: readonly ConversationLaneEntry[], isHistory: boolean) => (
     <div className="ov-card-list">
-      {items.map((item) => {
-        if (item.kind === 'case') {
-          const selected =
-            snapshot.selected?.kind === 'case' && snapshot.selected.id === item.caseItem.caseId;
+      {entries.map((entry) => {
+        if (entry.kind === 'case_group') {
+          const caseSelected =
+            snapshot.selected?.kind === 'case' && snapshot.selected.id === entry.caseItem.caseId;
           return (
-            <CaseCardItem
-              key={`case:${item.caseItem.caseId}`}
-              caseItem={item.caseItem}
-              selected={selected}
+            <CaseGroupCard
+              key={`case_group:${entry.caseItem.caseId}`}
+              entry={entry}
+              caseSelected={caseSelected}
+              selectedRunId={selectedRunId}
               isHistory={isHistory}
-              onSelect={() => void controller.selectCase(item.caseItem.caseId)}
-              onStop={() => void controller.stopCase(item.caseItem.caseId)}
-              onKeyDown={handleCardKeyDown(item)}
+              isRunBlindHidden={isRunBlindHidden}
+              onSelectCase={() => void controller.selectCase(entry.caseItem.caseId)}
+              onStopCase={() => void controller.stopCase(entry.caseItem.caseId)}
+              onCaseKeyDown={handleCardKeyDown({
+                kind: 'case',
+                id: entry.caseItem.caseId,
+                caseItem: entry.caseItem,
+              })}
+              onSelectRun={(runId) => void controller.selectRun(runId)}
+              onStopRun={(runId) => void controller.stopRun(runId)}
+              onRunKeyDown={(run) => handleCardKeyDown({ kind: 'run', id: run.runId, run })}
+              onToggleHistoricalRuns={() => controller.toggleCaseRuns(entry.caseItem.caseId)}
             />
           );
         }
-        const selected =
-          snapshot.selected?.kind === 'run' && snapshot.selected.id === item.run.runId;
-        const parentCase = caseById.get(item.run.caseId);
-        const parentDetail = snapshot.caseDetails[item.run.caseId] ?? null;
-        const blindHidden = isRunBlindHiddenWithDetail(
-          item.run,
-          parentCase,
-          parentDetail,
-          blindSetsByCaseId.get(item.run.caseId) ?? null,
-        );
+        if (entry.kind === 'case') {
+          const selected =
+            snapshot.selected?.kind === 'case' && snapshot.selected.id === entry.caseItem.caseId;
+          return (
+            <CaseCardItem
+              key={`case:${entry.caseItem.caseId}`}
+              caseItem={entry.caseItem}
+              selected={selected}
+              isHistory={isHistory}
+              onSelect={() => void controller.selectCase(entry.caseItem.caseId)}
+              onStop={() => void controller.stopCase(entry.caseItem.caseId)}
+              onKeyDown={handleCardKeyDown({
+                kind: 'case',
+                id: entry.caseItem.caseId,
+                caseItem: entry.caseItem,
+              })}
+            />
+          );
+        }
+        const selected = selectedRunId === entry.run.runId;
+        const parentCase = caseById.get(entry.run.caseId);
         return (
           <RunCardItem
-            key={`run:${item.run.runId}`}
-            run={item.run}
+            key={`run:${entry.run.runId}`}
+            run={entry.run}
             parentCase={parentCase}
-            blindHidden={blindHidden}
+            blindHidden={isRunBlindHidden(entry.run)}
             selected={selected}
             isHistory={isHistory}
-            onSelect={() => void controller.selectRun(item.run.runId)}
-            onStop={() => void controller.stopRun(item.run.runId)}
-            onOpenParentCase={() => void controller.selectCase(item.run.caseId)}
-            onKeyDown={handleCardKeyDown(item)}
+            onSelect={() => void controller.selectRun(entry.run.runId)}
+            onStop={() => void controller.stopRun(entry.run.runId)}
+            onOpenParentCase={() => void controller.selectCase(entry.run.caseId)}
+            onKeyDown={handleCardKeyDown({ kind: 'run', id: entry.run.runId, run: entry.run })}
           />
         );
       })}
     </div>
+  );
+
+  const activeEntryCount = snapshot.lanes.activeLanes.reduce(
+    (sum, lane) => sum + lane.entries.length,
+    0,
+  );
+  const visibleHistoryEntryCount = Math.max(
+    0,
+    snapshot.lanes.totalHistoryCount - snapshot.lanes.hiddenHistoryCount,
   );
 
   const showLoadMoreRuns = snapshot.filters.viewMode !== 'cases' && Boolean(snapshot.nextCursor);
@@ -210,7 +256,7 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
 
       <section className="ov-lane" data-lane="active">
         <div className="ov-lane-head">
-          <h2>活跃任务与待决策（{snapshot.lanes.active.length}）</h2>
+          <h2>活跃任务与待决策（{activeEntryCount}）</h2>
         </div>
         {snapshot.lanes.activeLanes.length === 0 ? (
           <div className="ov-empty-box">
@@ -241,7 +287,7 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
                     ) : null}
                   </div>
                 </div>
-                {renderCardList(lane.items, false)}
+                {renderEntryList(lane.entries, false)}
               </div>
             ))}
           </div>
@@ -251,8 +297,8 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
       <section className="ov-lane" data-lane="history">
         <div className="ov-lane-head">
           <h2>
-            历史记录（{snapshot.lanes.history.length}
-            {snapshot.lanes.totalHistoryCount > snapshot.lanes.history.length
+            历史记录（{visibleHistoryEntryCount}
+            {snapshot.lanes.totalHistoryCount > visibleHistoryEntryCount
               ? `/${snapshot.lanes.totalHistoryCount}`
               : ''}
             ）
@@ -298,7 +344,7 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
                     onClick={() => controller.toggleHistoryLane(lane.domKey)}
                   >
                     <span className="ov-conv-lane-chevron" aria-hidden="true">
-                      {isExpanded ? '▾' : '▸'}
+                      <ChevronIcon expanded={isExpanded} size={11} />
                     </span>
                     <ConversationLaneTitle lane={lane} />
                     <span className="ov-conv-lane-stats">
@@ -319,7 +365,7 @@ export function MasterList({ snapshot, controller, listRef }: MasterListProps) {
 
                   {isExpanded ? (
                     <div className="ov-conv-lane-body">
-                      {renderCardList(lane.items, true)}
+                      {renderEntryList(lane.entries, true)}
                       {lane.mode === 'recent' && lane.hiddenCount > 0 ? (
                         <div className="ov-conv-lane-foot">
                           <button

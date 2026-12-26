@@ -45,6 +45,8 @@ export {
   type ActiveConversationLane,
   type BoardLaneItem,
   type BoardViewSnapshot,
+  type CaseGroupEntry,
+  type ConversationLaneEntry,
   type DerivedBoardLanes,
   type HistoryConversationLane,
   type LaneDerivationInput,

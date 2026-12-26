@@ -97,7 +97,7 @@ flowchart LR
 | :--- | :--- |
 | `index.ts` / `react-mount.tsx` / `boot.ts` | `index.ts` 纯 `.ts` 零副作用导出纯逻辑/宿主桥/可观测性推导 API（供 `test:portable` 直跑）；`react-mount.tsx#mountReactBoard` 负责 React 19 `createRoot` 挂载；`boot.ts` 唯一浏览器自动挂载 |
 | `state-store.ts` / `conversation-lanes.ts` / `controller.ts` / `rpc-queue.ts` | 纯状态、冻结不可变视图快照、根会话活跃置顶与历史可折叠泳道（含非盲审 OVSR 内部标题与跨视图未停稳计数）、双游标防截断合并与会话丢失降级、Case 权威版本比较、`<= 4` 并发与高优 `overseer_stop` 队列、无活跃退避与盲审安全 `afterPostId` 续拉、32 KiB 切片与筛选回滚 |
-| `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down（防失明粘性返回条）、TopBar/KPI/抽屉、`MasterList.tsx`/`MasterListCards.tsx` 根会话泳道与 Run 归属直达卡、分页剩余计数、Case 4 类出点/等待面板/模板微图/席位卡/时间线/独立占位区、Run 详情/归类折叠 `toolEvents`/`agy-acp` 用量摘要/着色 Diff/SafeMarkdown 与 `ContextPreviewModal` |
+| `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down（防失明粘性返回条）、TopBar/KPI/抽屉、`MasterList.tsx`/`MasterListCaseGroup.tsx`/`MasterListCards.tsx`/`MasterListIcons.tsx` 根会话泳道、方案 B Case 聚合下属 Worker 紧凑清单（历史折叠去重与零汉字纯 SVG 停止图标）与 Run 归属直达卡、分页剩余计数、Case 4 类出点/等待面板/模板微图/席位卡/时间线/独立占位区、Run 详情/归类折叠 `toolEvents`/`agy-acp` 用量摘要/着色 Diff/SafeMarkdown 与 `ContextPreviewModal` |
 | `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | Antigravity 宿主 32 项语义变量全联动与差量清理（WCAG AA 主色对比度 + 品牌强调/信息蓝分层）、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审传递闭包、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
 
 ### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁

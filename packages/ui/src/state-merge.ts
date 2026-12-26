@@ -457,6 +457,7 @@ export function mergeBoardSnapshot(
     state.hasLoadedRunTail = false;
     state.hasLoadedCaseTail = false;
     state.historyLaneOverrides.clear();
+    state.expandedCaseRunIds.clear();
     state.runDetails.clear();
     state.caseDetails.clear();
     state.staleCaseDetailIds.clear();

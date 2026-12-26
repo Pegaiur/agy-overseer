@@ -12,6 +12,7 @@ import {
   resolveUnresolvedRunIds,
 } from '../formatters.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
+import { AlertIcon, ArrowUpRightIcon, LockIcon, StopIcon } from './MasterListIcons.tsx';
 
 export interface CaseCardItemProps {
   readonly caseItem: BoardCompactCaseProjection;
@@ -72,11 +73,32 @@ export function CaseCardItem({
             <span className="ov-badge ov-tone-neutral">已结案</span>
           ) : null}
           {caseItem.blindReviewPending ? (
-            <span className="ov-badge ov-badge-blind">🔒 盲审保护</span>
+            <span className="ov-badge ov-badge-blind">
+              <LockIcon />
+              盲审保护
+            </span>
           ) : null}
         </div>
-        <div className="ov-card-meta">
-          <LiveTime iso={timeIso} prefix={timePrefix} />
+        <div className="ov-card-meta-actions">
+          <div className="ov-card-meta">
+            <LiveTime iso={timeIso} prefix={timePrefix} />
+          </div>
+          {caseItem.state !== 'closed' ? (
+            <button
+              type="button"
+              className="ov-btn ov-btn-danger ov-btn-icon"
+              data-action="stop-case"
+              data-case-id={caseItem.caseId}
+              aria-label="停止协作"
+              title="停止协作"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onStop();
+              }}
+            >
+              <StopIcon size={11} />
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -96,7 +118,8 @@ export function CaseCardItem({
           </span>
           {unresolved.length > 0 ? (
             <span className="ov-badge ov-tone-red" data-unresolved-count={String(unresolved.length)}>
-              ⚠ 未停稳占位 {unresolved.length}
+              <AlertIcon />
+              未停稳占位 {unresolved.length}
             </span>
           ) : null}
           {suggested.slice(0, 2).map((act) => (
@@ -109,21 +132,6 @@ export function CaseCardItem({
             </span>
           ))}
         </div>
-
-        {caseItem.state !== 'closed' ? (
-          <button
-            type="button"
-            className="ov-btn ov-btn-danger"
-            data-action="stop-case"
-            data-case-id={caseItem.caseId}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onStop();
-            }}
-          >
-            停止协作
-          </button>
-        ) : null}
       </div>
     </article>
   );
@@ -205,12 +213,35 @@ export function RunCardItem({
             {formatRunStatusLabel(run.status)}
           </span>
           {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
-          {blindHidden ? <span className="ov-badge ov-badge-blind">🔒 盲审屏蔽</span> : null}
+          {blindHidden ? (
+            <span className="ov-badge ov-badge-blind">
+              <LockIcon />
+              盲审屏蔽
+            </span>
+          ) : null}
         </div>
-        <div className="ov-card-meta">
-          <LiveElapsed startedAt={run.startedAt} endedAt={run.endedAt} />
-          <span aria-hidden="true">·</span>
-          <LiveTime iso={run.updatedAt} />
+        <div className="ov-card-meta-actions">
+          <div className="ov-card-meta">
+            <LiveElapsed startedAt={run.startedAt} endedAt={run.endedAt} />
+            <span aria-hidden="true">·</span>
+            <LiveTime iso={run.updatedAt} />
+          </div>
+          {run.canStop ? (
+            <button
+              type="button"
+              className="ov-btn ov-btn-danger ov-btn-icon"
+              data-action="stop-run"
+              data-run-id={run.runId}
+              aria-label="停止运行"
+              title="停止运行"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onStop();
+              }}
+            >
+              <StopIcon size={11} />
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -239,22 +270,9 @@ export function RunCardItem({
                   onOpenParentCase();
                 }}
               >
-                所属协作 ↗
+                <span>所属协作</span>
+                <ArrowUpRightIcon />
               </button>
-              {run.canStop ? (
-                <button
-                  type="button"
-                  className="ov-btn ov-btn-danger"
-                  data-action="stop-run"
-                  data-run-id={run.runId}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onStop();
-                  }}
-                >
-                  停止
-                </button>
-              ) : null}
             </div>
           </div>
         </>
@@ -293,22 +311,9 @@ export function RunCardItem({
                   onOpenParentCase();
                 }}
               >
-                所属协作 ↗
+                <span>所属协作</span>
+                <ArrowUpRightIcon />
               </button>
-              {run.canStop ? (
-                <button
-                  type="button"
-                  className="ov-btn ov-btn-danger"
-                  data-action="stop-run"
-                  data-run-id={run.runId}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onStop();
-                  }}
-                >
-                  停止
-                </button>
-              ) : null}
             </div>
           </div>
         </>

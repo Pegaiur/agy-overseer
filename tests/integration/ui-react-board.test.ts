@@ -580,7 +580,12 @@ test('React 19 视图回归 6：mountReactBoard 真实挂载、useSyncExternalSt
     assert.ok(moreRunsBtn && !moreRunsBtn.disabled, '存在 nextCursor 时必须渲染可用「加载更多运行」按钮');
     assert.ok(moreCasesBtn && !moreCasesBtn.disabled, '存在 casesNextCursor 时必须渲染可用「加载更多协作」按钮');
     moreRunsBtn.click();
-    await waitForDomCondition(() => Boolean(env.root.querySelector('[data-run-id="run-page-2"]')), '分页加载 run-page-2');
+    await waitForDomCondition(
+      () => Boolean(env.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-page-1"]')),
+      '分页加载 run-page-2 并聚合至 case-page-1 历史折叠条',
+    );
+    env.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-page-1"]')!.click();
+    await waitForDomCondition(() => Boolean(env.root.querySelector('[data-run-id="run-page-2"]')), '展开折叠条渲染 run-page-2');
     assert.ok(toolCalls.some((c) => c.name === 'overseer_board_list' && c.args['cursor'] === 'cur-run-1'));
 
     moreCasesBtn.click();
