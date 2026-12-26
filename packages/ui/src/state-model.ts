@@ -108,6 +108,7 @@ export interface BoardState {
   selected: BoardSelection;
   runDetails: Map<string, BoardRunDetailProjection>;
   caseDetails: Map<string, BoardCaseDetailProjection>;
+  staleRunDetailIds: Set<string>;
   staleCaseDetailIds: Set<string>;
   forceFullCaseDetailIds: Set<string>;
   incompleteCaseDetailIds: Set<string>;
@@ -186,6 +187,7 @@ export function createInitialBoardState(): BoardState {
     selected: null,
     runDetails: new Map(),
     caseDetails: new Map(),
+    staleRunDetailIds: new Set(),
     staleCaseDetailIds: new Set(),
     forceFullCaseDetailIds: new Set(),
     incompleteCaseDetailIds: new Set(),

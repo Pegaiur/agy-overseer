@@ -654,6 +654,8 @@ html, body {
 .ov-tool-group-title { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--ov-text); }
 .ov-tool-list { list-style: none; padding-left: 0; gap: 4px; }
 .ov-tool-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ov-diag-kv { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--ov-border); }
+.ov-diag-message { white-space: pre-wrap; word-break: break-word; color: var(--ov-text); font-size: 12px; line-height: 1.5; }
 
 /* ReviewBasis 三态状态条、Diff 精细空态与 Case 交付摘要 */
 .ov-review-basis-strip {

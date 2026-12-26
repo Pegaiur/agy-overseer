@@ -29,6 +29,7 @@ export {
   mergeBoardSnapshot,
   mergeCaseDetailProjection,
   mergeCaseProjection,
+  mergeListRunIntoCachedDetail,
   mergePostsAscending,
   pruneSelectionAfterFilter,
   shouldRefreshSelectedDetail,

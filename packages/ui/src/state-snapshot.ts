@@ -96,6 +96,7 @@ export interface BoardViewSnapshot {
   readonly selected: BoardSelection;
   readonly runDetails: Readonly<Record<string, BoardRunDetailProjection>>;
   readonly caseDetails: Readonly<Record<string, BoardCaseDetailProjection>>;
+  readonly staleRunDetailIds: readonly string[];
   readonly staleCaseDetailIds: readonly string[];
   readonly incompleteCaseDetailIds: readonly string[];
   readonly artifactBuffers: Readonly<Record<string, ArtifactBufferState>>;
@@ -270,6 +271,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     selected,
     runDetails: mapToFrozenRecord(state.runDetails),
     caseDetails,
+    staleRunDetailIds: Object.freeze([...state.staleRunDetailIds]),
     staleCaseDetailIds: Object.freeze([...state.staleCaseDetailIds]),
     incompleteCaseDetailIds: Object.freeze([...state.incompleteCaseDetailIds]),
     artifactBuffers: mapToFrozenRecord(state.artifactBuffers),

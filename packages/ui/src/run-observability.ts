@@ -59,6 +59,12 @@ export interface AgyUsageSummaryDisplay {
   readonly metrics: readonly AgyUsageMetricItem[];
 }
 
+export interface RunDiagnosticsDisplay {
+  readonly originalStatus: string | null;
+  readonly originalReason: string | null;
+  readonly diagnosticMessage: string | null;
+}
+
 const CATEGORY_META: ReadonlyArray<{ readonly id: ToolEventCategoryId; readonly label: string }> = [
   { id: 'file', label: '文件读写' },
   { id: 'command', label: '命令执行' },
@@ -317,5 +323,36 @@ export function deriveAgyUsageSummaryDisplay(
     isPartial,
     badgeLabel: isPartial ? '部分统计 (acp_wire_partial)' : 'AGY Wire (acp_wire)',
     metrics,
+  };
+}
+
+function readOptionalTrimmedString(
+  obj: Readonly<Record<string, unknown>>,
+  key: 'originalStatus' | 'originalReason' | 'diagnosticMessage',
+): string | null {
+  const val = obj[key];
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * 提取 Run 降级前的原始状态、原始原因与诊断说明（盲审隐藏时强制短路返回 null）。
+ */
+export function deriveRunDiagnostics(
+  run: Pick<BoardRunProjection, 'result'>,
+  blindHidden: boolean,
+): RunDiagnosticsDisplay | null {
+  if (blindHidden || !run.result) return null;
+  const originalStatus = readOptionalTrimmedString(run.result, 'originalStatus');
+  const originalReason = readOptionalTrimmedString(run.result, 'originalReason');
+  const diagnosticMessage = readOptionalTrimmedString(run.result, 'diagnosticMessage');
+  if (originalStatus === null && originalReason === null && diagnosticMessage === null) {
+    return null;
+  }
+  return {
+    originalStatus,
+    originalReason,
+    diagnosticMessage,
   };
 }

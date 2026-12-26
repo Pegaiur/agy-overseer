@@ -16,6 +16,7 @@ import { buildRunSummaryContextDraft } from '../host-context.ts';
 import { deriveRunDiffTabMode, deriveRunReviewBasis } from '../review-basis.ts';
 import {
   deriveAgyUsageSummaryDisplay,
+  deriveRunDiagnostics,
   deriveToolEventsSummary,
   type ToolEventStatusBucket,
 } from '../run-observability.ts';
@@ -161,6 +162,11 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   const warnings = blindHidden ? [] : collectRunWarnings(run);
   const toolSummary = deriveToolEventsSummary(run, blindHidden);
   const usageDisplay = deriveAgyUsageSummaryDisplay(run, blindHidden);
+  const diagnostics = deriveRunDiagnostics(run, blindHidden);
+  const activityText =
+    !blindHidden && typeof run.activityText === 'string' && run.activityText.trim().length > 0
+      ? run.activityText.trim()
+      : null;
   const reviewBasis = deriveRunReviewBasis(run, blindHidden);
   const manifestDisclosure = blindHidden ? null : extractManifestDisclosure(run);
   const toolEventsExpanded = toolEventsOverride ?? !toolSummary.defaultCollapsed;
@@ -175,11 +181,12 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   const reportLoadedBytes = reportBuffer ? reportBuffer.content.length : 0;
   const diffLoadedBytes = diffBuffer ? diffBuffer.content.length : 0;
   const diffBufferLoaded = Boolean(diffBuffer && !diffBuffer.loading && !diffBuffer.error);
+  const runDetailVerified = runDetail !== null && !snapshot.staleRunDetailIds.includes(runId);
   const diffTabMode = blindHidden
     ? null
     : deriveRunDiffTabMode({
         run,
-        runDetailLoaded: runDetail !== null,
+        runDetailLoaded: runDetailVerified,
         reviewBasis,
         diffTotalBytes,
         diffBufferContent: diffBuffer?.content ?? '',
@@ -345,6 +352,12 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                   </dd>
                   <dt>耗时 / 投递</dt>
                   <dd><LiveElapsed startedAt={run.startedAt} endedAt={run.endedAt} /> · {run.sendState}</dd>
+                  {activityText ? (
+                    <>
+                      <dt>当前活动</dt>
+                      <dd className="ov-mono" data-field="activity-text">{activityText}</dd>
+                    </>
+                  ) : null}
                   <dt>模型（Requested）</dt>
                   <dd className="ov-mono">{specs.requestedModel}{specs.requestedEffort ? ` (${specs.requestedEffort})` : ''}</dd>
                   <dt>模型（Observed）</dt>
@@ -381,24 +394,53 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
                 </section>
               ) : null}
 
-              {stopEvidence ? (
+              {stopEvidence || diagnostics ? (
                 <section className="ov-section" data-section="stop-evidence">
-                  <h4>停稳证据（stopEvidence）</h4>
-                  <div className="ov-chips">
-                    {STOP_EVIDENCE_KEYS.map((key) =>
-                      stopEvidence[key] !== undefined ? (
-                        <span
-                          key={key}
-                          className={`ov-badge ${key === 'residualRisk' && stopEvidence[key] ? 'ov-tone-red' : 'ov-tone-neutral'}`}
-                        >
-                          {key}: {String(stopEvidence[key])}
-                        </span>
-                      ) : null,
-                    )}
-                    {run.result?.['endTurnReceived'] !== undefined ? (
-                      <span className="ov-badge ov-tone-info">endTurnReceived: {String(run.result['endTurnReceived'])}</span>
-                    ) : null}
-                  </div>
+                  <h4>{stopEvidence ? '停稳证据（stopEvidence）' : '诊断信息'}</h4>
+                  {stopEvidence ? (
+                    <div className="ov-chips">
+                      {STOP_EVIDENCE_KEYS.map((key) =>
+                        stopEvidence[key] !== undefined ? (
+                          <span
+                            key={key}
+                            className={`ov-badge ${key === 'residualRisk' && stopEvidence[key] ? 'ov-tone-red' : 'ov-tone-neutral'}`}
+                          >
+                            {key}: {String(stopEvidence[key])}
+                          </span>
+                        ) : null,
+                      )}
+                      {run.result?.['endTurnReceived'] !== undefined ? (
+                        <span className="ov-badge ov-tone-info">endTurnReceived: {String(run.result['endTurnReceived'])}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {diagnostics ? (
+                    <dl className="ov-kv ov-diag-kv" data-section="run-diagnostics">
+                      {diagnostics.originalStatus ? (
+                        <>
+                          <dt>原始状态</dt>
+                          <dd className="ov-mono" data-field="original-status">
+                            {formatRunStatusLabel(diagnostics.originalStatus)}
+                            {formatRunStatusLabel(diagnostics.originalStatus) !== diagnostics.originalStatus
+                              ? ` (${diagnostics.originalStatus})`
+                              : ''}
+                          </dd>
+                        </>
+                      ) : null}
+                      {diagnostics.originalReason ? (
+                        <>
+                          <dt>原始原因</dt>
+                          <dd className="ov-mono" data-field="original-reason">{diagnostics.originalReason}</dd>
+                        </>
+                      ) : null}
+                      {diagnostics.diagnosticMessage ? (
+                        <>
+                          <dt>诊断说明</dt>
+                          <dd className="ov-diag-message" data-field="diagnostic-message">{diagnostics.diagnosticMessage}</dd>
+                        </>
+                      ) : null}
+                    </dl>
+                  ) : null}
                 </section>
               ) : null}
 

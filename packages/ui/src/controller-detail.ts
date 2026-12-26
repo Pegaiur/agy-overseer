@@ -97,6 +97,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
           res.data.visibilityReason === 'blind_review_pending',
       );
       state.runDetails.set(runId, res.data);
+      state.staleRunDetailIds.delete(runId);
       if (state.selected?.kind === 'run' && state.selected.id === runId) {
         state.detailError = null;
       }

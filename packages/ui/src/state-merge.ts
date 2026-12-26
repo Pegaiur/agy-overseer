@@ -9,8 +9,15 @@ import type {
   BoardPostProjection,
   BoardRunProjection,
 } from '@ovsr/protocol/ui';
+import { isRunBlindHidden } from './blind-visibility.ts';
 import { parseTimestampMs } from './formatters.ts';
 import type { HostContextDraft } from './host-context.ts';
+import {
+  buildActiveCaseRunsFingerprint,
+  mergeListRunIntoCachedDetail,
+  shouldMarkRunDetailStaleAfterMerge,
+  shouldSyncListRunIntoCachedDetail,
+} from './run-merge.ts';
 import {
   DEFAULT_BOARD_LIST_LIMIT,
   artifactBufferKey,
@@ -18,6 +25,8 @@ import {
   type ArtifactBufferState,
   type BoardState,
 } from './state-model.ts';
+
+export { mergeListRunIntoCachedDetail };
 
 /**
  * Case 权威来源严格比较：revision -> segment -> updatedAt。
@@ -239,10 +248,12 @@ export function shouldRefreshSelectedDetail(
       }
     }
     if (!next) return false;
+    if (state.staleRunDetailIds.has(id)) return true;
     if (!prev) return true;
     return (
       prev.updatedAt !== next.updatedAt ||
       prev.status !== next.status ||
+      prev.activityText !== next.activityText ||
       prev.hidden !== next.hidden ||
       prev.blindPending !== next.blindPending ||
       prev.visibilityReason !== next.visibilityReason
@@ -259,7 +270,8 @@ export function shouldRefreshSelectedDetail(
     prev.segment !== next.segment ||
     prev.updatedAt !== next.updatedAt ||
     prev.state !== next.state ||
-    hasCaseBlindVisibilityChanged(prev, next)
+    hasCaseBlindVisibilityChanged(prev, next) ||
+    buildActiveCaseRunsFingerprint(prevRuns, id) !== buildActiveCaseRunsFingerprint(state.runs, id)
   );
 }
 
@@ -460,6 +472,7 @@ export function mergeBoardSnapshot(
     state.expandedCaseRunIds.clear();
     state.runDetails.clear();
     state.caseDetails.clear();
+    state.staleRunDetailIds.clear();
     state.staleCaseDetailIds.clear();
     state.forceFullCaseDetailIds.clear();
     state.incompleteCaseDetailIds.clear();
@@ -615,18 +628,18 @@ export function mergeBoardSnapshot(
     }
   }
 
-  // 同步用更新后的列表 Run 校验已缓存 Run 详情：覆盖终态前进或盲审解封变化，并标脏已缓存但可能被列表筛选排除的父 Case
+  // 同步用更新后的列表 Run 校验已缓存 Run 详情：隔离轻重投影字段所有权，盲审切换/进入终态标陈旧交由 loadRunDetail 全量刷新
   markParentCaseStaleIfRunUnmasked(state.runs);
   for (const r of state.runs) {
     const cachedRun = state.runDetails.get(r.runId);
-    if (
-      cachedRun &&
-      (isRunDetailStale(cachedRun, r, null) ||
-        cachedRun.hidden !== r.hidden ||
-        cachedRun.blindPending !== r.blindPending ||
-        cachedRun.visibilityReason !== r.visibilityReason)
-    ) {
-      state.runDetails.set(r.runId, { ...cachedRun, ...r });
+    if (!cachedRun) continue;
+    const enteringBlind = isRunBlindHidden(r) && !isRunBlindHidden(cachedRun);
+    if (!enteringBlind && isRunDetailStale(r, cachedRun, null)) continue;
+    if (enteringBlind || shouldSyncListRunIntoCachedDetail(cachedRun, r)) {
+      if (shouldMarkRunDetailStaleAfterMerge(cachedRun, r)) {
+        state.staleRunDetailIds.add(r.runId);
+      }
+      state.runDetails.set(r.runId, mergeListRunIntoCachedDetail(cachedRun, r));
     }
   }
 

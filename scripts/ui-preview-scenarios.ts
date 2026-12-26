@@ -543,5 +543,136 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       workerWarnings: ['hermes-alt 驱动不可用：未检测到 hermes CLI。', '当前场景无会话上下文，切换筛选将模拟服务端失败回滚。'],
     },
     buildReviewBasisPreviewScenario(nowMs, defaultWorkers),
+    ...buildWave4HardeningPreviewScenarios(nowMs, defaultWorkers),
+  ];
+}
+
+function buildWave4HardeningPreviewScenarios(
+  nowMs: number,
+  defaultWorkers: readonly Readonly<Record<string, unknown>>[],
+): readonly PreviewScenario[] {
+  const demoRepo = 'git:/demo-workspace/overseer-demo/.git';
+
+  // 7. 运行中长时任务：实时 activityText + 进行中 toolEvents 轨迹 + 多活跃子 Run
+  const s7WsWt = makeWs('ws-live-obs-wt', '/demo-workspace/worktrees/case-live-obs-01', demoRepo, 'case-live-obs-01', 'run-live-obs-1', 'worktree', nowMs);
+  const s7Case = makeCase(nowMs, {
+    caseId: 'case-live-obs-01', template: 'review_loop', title: '长时运行实时活动与进行中工具轨迹',
+    state: 'running', revision: 2, segment: 1, activeRunCount: 2, updatedAt: isoAt(nowMs, -3),
+  });
+  const s7RunAuthor = makeRun(nowMs, {
+    runId: 'run-live-obs-1', caseId: s7Case.caseId, caseTemplate: 'review_loop', caseTitle: s7Case.title,
+    workspaceId: s7WsWt.id, memberId: 'author', adapter: 'agy-acp', purpose: 'implement', access: 'write',
+    status: 'running', canStop: true, activityText: '正在执行 pnpm run typecheck 并核验轻重投影字段所有权隔离…',
+    startedAt: isoAt(nowMs, -145), updatedAt: isoAt(nowMs, -2),
+    preview: '长时任务进行中：已写入 run-merge.ts，正在跑全仓类型检查与回归单测',
+    worktreeState: 'available', hasDiff: true, diffBytes: 3420, diffPath: '/demo-workspace/runs/run-live-obs-1/diff.patch',
+    worktreeRetentionItem: { group: 'active', state: 'available', path: s7WsWt.checkoutRoot, verifiedWorktreePath: s7WsWt.checkoutRoot },
+    result: {
+      usageSummary: { source: 'acp_wire_partial', inputTokens: 14200, cachedReadTokens: 31800, outputTokens: 2150, steps: 4, cacheHitRate: 0.6913 },
+      toolEvents: [
+        { title: 'read_file packages/ui/src/state-merge.ts', status: 'completed' },
+        { title: 'grep_search mergeBoardSnapshot packages/ui/src', status: 'completed' },
+        { title: 'write_file packages/ui/src/run-merge.ts', status: 'completed' },
+        { title: 'edit_file packages/ui/src/components/RunDetailView.tsx', status: 'completed' },
+        { title: 'run_command pnpm run typecheck', status: 'running' },
+        { title: 'run_command pnpm run test:portable', status: 'in_progress' },
+      ],
+    },
+  });
+  const s7RunAdvisor = makeRun(nowMs, {
+    runId: 'run-live-obs-2', caseId: s7Case.caseId, caseTemplate: 'review_loop', caseTitle: s7Case.title,
+    workspaceId: s7WsWt.id, memberId: 'advisor', adapter: 'hermes-acp', purpose: 'consult', access: 'read',
+    status: 'running', canStop: true, activityText: '正在核查盲审遮罩字段清单与 stopEvidence 展示边界…',
+    startedAt: isoAt(nowMs, -42), updatedAt: isoAt(nowMs, -4), preview: '并行只读顾问正在核验盲审边界',
+    result: { toolEvents: [{ title: 'read_file docs/specs/case-protocol.md', status: 'completed' }, { title: 'read_file packages/ui/src/blind-visibility.ts', status: 'running' }] },
+  });
+
+  // 8. Windows 强杀降级 unknown/descendants_unverified 诊断展示 + 盲审隐藏对照
+  const s8WsKill = makeWs('ws-win-kill-01', '/demo-workspace/worktrees/case-win-kill-01', demoRepo, 'case-win-kill-01', 'run-win-kill-unknown', 'worktree', nowMs);
+  const s8WsBlind = makeWs('ws-win-kill-blind', '/demo-workspace/worktrees/case-win-kill-blind', demoRepo, 'case-win-kill-blind', 'run-win-kill-blind', 'worktree', nowMs);
+  const s8CaseKill = makeCase(nowMs, {
+    caseId: 'case-win-kill-01', template: 'review_loop', title: 'Windows 强杀降级 unknown 诊断核查',
+    state: 'waiting', reason: 'descendants_unverified', revision: 4, segment: 2, activeRunCount: 0,
+    unresolvedRunIds: ['run-win-kill-unknown'], updatedAt: isoAt(nowMs, -25),
+    exit: { class: 'fault', reason: 'descendants_unverified', segment: 2, revision: 4, activeRunCount: 0, unresolvedRunIds: ['run-win-kill-unknown'], suggestedActions: ['release', 'close'] },
+  });
+  const s8RunKill = makeRun(nowMs, {
+    runId: 'run-win-kill-unknown', caseId: s8CaseKill.caseId, caseTemplate: 'review_loop', caseTitle: s8CaseKill.title,
+    workspaceId: s8WsKill.id, segment: 2, memberId: 'author', adapter: 'hermes-acp', status: 'unknown', reason: 'descendants_unverified',
+    canStop: false, releasedAt: null, activityText: '进程树强杀后保留占位，等待人工核实退出并 release',
+    startedAt: isoAt(nowMs, -380), endedAt: isoAt(nowMs, -25), updatedAt: isoAt(nowMs, -25),
+    preview: '原 blocked/interaction_unavailable 经 Windows 强杀降级为 unknown/descendants_unverified',
+    result: {
+      warnings: ['descendants_unverified', 'permission_denial_limit_exceeded'],
+      originalStatus: 'blocked', originalReason: 'interaction_unavailable',
+      diagnosticMessage: 'Windows taskkill /T /F 返回退出码 0，但无法证明全部子进程已退出；已保留写锁与会话占位等待人工确认停稳后执行 release。原始阻断原因：权限交互不可用（未提供 reject_once）。',
+      stopEvidence: { protocolStop: 'cancelled', forced: true, killExit: 0, exitSeen: true, closeSeen: false, residualRisk: 'descendants_unverified' },
+      endTurnReceived: false,
+    },
+  });
+  const s8CaseBlind = makeCase(nowMs, {
+    caseId: 'case-win-kill-blind', template: 'review_loop', title: '盲审未公开 unknown 诊断遮罩对照',
+    state: 'waiting', reason: 'blind_review_pending', revision: 3, segment: 2, activeRunCount: 0,
+    blindReviewPending: true, blockingBlind: { blocked: true, state: 'failed_incomplete', solicitPostId: 802 },
+    unresolvedRunIds: ['run-win-kill-blind'], updatedAt: isoAt(nowMs, -55),
+    exit: { class: 'fault', reason: 'descendants_unverified', segment: 2, revision: 3, activeRunCount: 0, unresolvedRunIds: ['run-win-kill-blind'], suggestedActions: ['release', 'close'] },
+  });
+  const s8RunBlind = makeRun(nowMs, {
+    runId: 'run-win-kill-blind', caseId: s8CaseBlind.caseId, caseTemplate: 'review_loop', caseTitle: null,
+    workspaceId: s8WsBlind.id, segment: 2, triggerPostId: 802, memberId: 'reviewer-blind', adapter: 'hermes-acp',
+    purpose: 'review', access: 'read', status: 'unknown', reason: 'descendants_unverified',
+    canStop: false, releasedAt: null, hidden: true, blindPending: true, visibilityReason: 'blind_review_pending',
+    activityText: 'SECRET_BLIND_ACTIVITY_NEVER_LEAK', startedAt: isoAt(nowMs, -210), endedAt: isoAt(nowMs, -55), updatedAt: isoAt(nowMs, -55),
+    preview: 'SECRET_BLIND_PREVIEW_NEVER_LEAK',
+    result: {
+      originalStatus: 'blocked', originalReason: 'SECRET_ORIGINAL_REASON_NEVER_LEAK', diagnosticMessage: 'SECRET_DIAGNOSTIC_MESSAGE_NEVER_LEAK',
+      stopEvidence: { protocolStop: 'cancelled', forced: true, killExit: 0, exitSeen: true, closeSeen: false, residualRisk: 'descendants_unverified' },
+    },
+  });
+
+  return [
+    {
+      id: 'live-activity', label: '7. 运行中实时活动与工具轨迹',
+      hint: '点开 run-live-obs-1 查看概览区「当前活动」实时文案、部分用量摘要及 6 条含进行中状态的工具调用轨迹；也可观察母 Case 聚合视图。',
+      instanceId: 'preview-inst-live-obs', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
+      activeRunCount: 2, activeCaseCount: 1, waitingCaseCount: 0, unresolvedUnknownCount: 0,
+      workers: defaultWorkers, workersStatus: 'ok', workspaces: [s7WsWt],
+      runPages: [[s7RunAuthor, s7RunAdvisor]], casePages: [[s7Case]],
+      runDetails: { [s7RunAuthor.runId]: makeRunDetail(s7RunAuthor, 'running', s7WsWt), [s7RunAdvisor.runId]: makeRunDetail(s7RunAdvisor, 'running', s7WsWt) },
+      caseDetails: {
+        [s7Case.caseId]: makeCaseDetail(s7Case, {
+          brief: '验证运行中长时任务的实时 activityText 展示、进行中 toolEvents 轨迹与 Case 多活跃子 Run 刷新感知。',
+          members: [{ id: 'author', alias: '主实现席', role: 'author', adapter: 'agy-acp', access: 'write' }, { id: 'advisor', alias: '核查顾问', role: 'advisor', adapter: 'hermes-acp', access: 'read' }],
+          posts: [makePost(nowMs, { id: 701, caseId: s7Case.caseId, kind: 'brief', toMembers: ['author', 'advisor'], payload: { text: '长时任务正在运行，请切换查看实时活动文案与进行中工具轨迹。' } })],
+          runs: [toEmbeddedRun(s7RunAuthor), toEmbeddedRun(s7RunAdvisor)], workspaces: [s7WsWt], currentV: 1,
+        }),
+      },
+      artifacts: { [s7RunAuthor.runId]: { diff: 'diff --git a/packages/ui/src/run-merge.ts b/packages/ui/src/run-merge.ts\n--- /dev/null\n+++ b/packages/ui/src/run-merge.ts\n@@ -0,0 +1,2 @@\n+// 轻重投影字段所有权隔离\n+export function mergeListRunIntoCachedDetail() {}\n' } },
+      staleControlCases: [],
+    },
+    {
+      id: 'windows-kill-diagnostics', label: '8. Windows 强杀 unknown 诊断与盲审遮罩',
+      hint: '点开 run-win-kill-unknown 核查原始状态（blocked）、原始原因（interaction_unavailable）与诊断说明；点开 run-win-kill-blind 验证盲审二次屏蔽零泄漏且占位红框零按钮。',
+      instanceId: 'preview-inst-win-kill', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
+      activeRunCount: 0, activeCaseCount: 0, waitingCaseCount: 2, unresolvedUnknownCount: 2,
+      workers: defaultWorkers, workersStatus: 'ok', workspaces: [s8WsKill, s8WsBlind],
+      runPages: [[s8RunKill, s8RunBlind]], casePages: [[s8CaseKill, s8CaseBlind]],
+      runDetails: { [s8RunKill.runId]: makeRunDetail(s8RunKill, 'waiting', s8WsKill), [s8RunBlind.runId]: makeRunDetail(s8RunBlind, 'waiting', s8WsBlind) },
+      caseDetails: {
+        [s8CaseKill.caseId]: makeCaseDetail(s8CaseKill, {
+          brief: 'Windows taskkill /T /F 返回退出码 0 仍标记 descendants_unverified，保留原始阻断状态/原因与诊断说明等待人工 release。',
+          members: [{ id: 'author', alias: '实现席', role: 'author', adapter: 'hermes-acp', access: 'write' }],
+          posts: [makePost(nowMs, { id: 801, caseId: s8CaseKill.caseId, segment: 2, kind: 'control', fromMember: null, sourceRunId: s8RunKill.runId, payload: { text: '强杀降级为 unknown/descendants_unverified，禁止自动清除写锁占位。' } })],
+          runs: [toEmbeddedRun(s8RunKill)], workspaces: [s8WsKill], currentV: 1,
+        }),
+        [s8CaseBlind.caseId]: makeCaseDetail(s8CaseBlind, {
+          brief: '对照验证：未公开盲审 Run 即使携带 originalStatus/originalReason/diagnosticMessage/activityText，UI 仍严格二次屏蔽零泄漏。',
+          members: [{ id: 'reviewer-blind', alias: '盲审席', role: 'reviewer', adapter: 'hermes-acp', access: 'read' }],
+          posts: [makePost(nowMs, { id: 802, caseId: s8CaseBlind.caseId, segment: 2, kind: 'solicit', toMembers: ['reviewer-blind'], payload: { independentReview: true, text: '独立盲审征询（齐卷前屏蔽）。' } })],
+          runs: [toEmbeddedRun(s8RunBlind)], workspaces: [s8WsBlind], currentQ: 802,
+        }),
+      },
+      artifacts: {}, staleControlCases: [],
+    },
   ];
 }
