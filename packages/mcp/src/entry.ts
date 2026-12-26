@@ -5,7 +5,7 @@ import {
   ContractError,
   ERROR_CODES,
   OVERSEER_VERSION,
-  buildMcpErrorResultBranch,
+  deserializeSidecarError,
   sanitizeConversationId,
   type CaseStatusSnapshotPort,
   type PluginProfile,
@@ -55,6 +55,7 @@ import {
 import {
   InvalidParamsError,
   buildMcpSuccessResult,
+  projectErrorToMcpBranch,
   validateCaseInput,
   validateDispatchInput,
   validateQueryInput,
@@ -165,28 +166,6 @@ function makeErrorResponse(
     id,
     error: data !== undefined ? { code, message, data } : { code, message },
   };
-}
-
-function parseSidecarErrorFromBody(body: unknown): ContractError {
-  const obj = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  const errObj =
-    obj['error'] && typeof obj['error'] === 'object'
-      ? (obj['error'] as Record<string, unknown>)
-      : {};
-  const rawCode = typeof errObj['code'] === 'string' ? errObj['code'] : ERROR_CODES.INTERNAL_ERROR;
-  const code = (Object.values(ERROR_CODES) as readonly string[]).includes(rawCode)
-    ? (rawCode as (typeof ERROR_CODES)[keyof typeof ERROR_CODES])
-    : ERROR_CODES.INTERNAL_ERROR;
-  const message =
-    typeof errObj['message'] === 'string' && errObj['message'].length > 0
-      ? errObj['message']
-      : 'Sidecar 调用返回错误。';
-  const reason = typeof errObj['reason'] === 'string' ? errObj['reason'] : undefined;
-  const details =
-    errObj['details'] && typeof errObj['details'] === 'object' && !Array.isArray(errObj['details'])
-      ? (errObj['details'] as Record<string, unknown>)
-      : undefined;
-  return new ContractError(code, message, { reason, details });
 }
 
 export function resolveIpcTimeoutMs(
@@ -332,7 +311,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       if (res.statusCode >= 200 && res.statusCode < 300 && res.body.ok === true) {
         return res.body.data;
       }
-      throw parseSidecarErrorFromBody(res.body);
+      throw deserializeSidecarError(res.body);
     } catch (err) {
       if (
         opts.isWrite &&
@@ -452,7 +431,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
           const data = await callSidecar('query', input, { isWrite: false, signal, actor });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
-          if (signal?.aborted && err instanceof ContractError && err.reason === 'aborted') {
+          if (
+            signal?.aborted &&
+            err instanceof ContractError &&
+            (err.code === ERROR_CODES.CANCELLED || err.reason === 'aborted')
+          ) {
             return null;
           }
           return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
@@ -568,7 +551,10 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
           const data = await callSidecar('open_scene', input, { isWrite: true });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
-          return enforceNormalRpcBudget(wrapBusinessError(err), normalBudgetOpts);
+          return enforceNormalRpcBudget(
+            wrapBusinessError(err, { hasQueryableRequestId: false }),
+            normalBudgetOpts,
+          );
         }
       }
     }
@@ -670,14 +656,15 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       }
 
       if (req.method === 'tools/call') {
-        // Worker 防递归：命中非空非空白 AGY_OVERSEER_WORKER_ROLE 拦截返回 -32001 / UNSUPPORTED
+        // Worker 防递归：命中非空非空白 AGY_OVERSEER_WORKER_ROLE 拦截返回 -32001 / UNSUPPORTED（单源 14 字段封闭投影）
         if (hasWorkerRoleEnv(env)) {
-          const branch = buildMcpErrorResultBranch({
-            code: ERROR_CODES.UNSUPPORTED,
-            message: 'Worker 子进程禁止递归调用 Overseer MCP 工具。',
-            next: 'stop',
-            reason: 'worker_recursion_blocked',
-          });
+          const branch = projectErrorToMcpBranch(
+            new ContractError(
+              ERROR_CODES.RECURSION_BLOCKED,
+              'Worker 子进程禁止递归调用 Overseer MCP 工具。',
+              { reason: 'worker_recursion_blocked', details: { next: 'stop' } },
+            ),
+          );
           return makeErrorResponse(id, -32001, branch.message, branch);
         }
 
@@ -708,11 +695,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
         return makeErrorResponse(id, -32603, err.message);
       }
       if (err instanceof ContractError) {
-        return makeErrorResponse(id, -32000, err.message, {
-          code: err.code,
-          retryable: err.retryable,
-          details: err.details,
-        });
+        const branch = projectErrorToMcpBranch(err);
+        return makeErrorResponse(id, -32000, branch.message, branch);
       }
       return makeErrorResponse(id, -32603, err instanceof Error ? err.message : String(err));
     }

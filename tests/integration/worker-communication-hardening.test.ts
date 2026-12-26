@@ -509,7 +509,8 @@ test('Wave 2：真实 HTTP /v1/peer-ask 慢预检受 askDeadlineAt 封顶、客�
     });
     const slowRes = await slowAsk.response;
     const slowElapsed = Date.now() - t0;
-    assert.equal(slowRes.status, 500);
+    assert.equal(slowRes.status, 504);
+    assert.equal((slowRes.json['error'] as Record<string, unknown>)['code'], ERROR_CODES.DEADLINE_EXCEEDED);
     assert.equal((slowRes.json['error'] as Record<string, unknown>)['reason'], 'PEER_TIMEOUT');
     assert.ok(slowElapsed < 320, `绝对 askDeadlineAt 严禁把 150ms 预检叠加到 200ms 等待外，实测 ${slowElapsed}ms`);
     const adv1ChildId = ((slowRes.json['error'] as Record<string, unknown>)['details'] as Record<string, unknown>)[

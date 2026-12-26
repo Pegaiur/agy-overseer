@@ -2,14 +2,18 @@
 
 import fs from 'node:fs';
 import {
+  ContractError,
+  ERROR_CODES,
   PROTOCOL_SUGGESTED_ACTIONS,
   isExitClass,
+  mapToPublicErrorCode,
   parseProtocolExitFact,
   parseWaitId,
   type CaseStatusSnapshotPort,
   type ExitClass,
   type ProtocolExitAnchor,
   type ProtocolSuggestedAction,
+  type PublicErrorCode,
   type WaitCompactExit,
   type WaitCounts,
   type WaitItem,
@@ -232,6 +236,107 @@ export class DeadlineExceededError extends Error {
   constructor(message = 'wait query deadline exceeded') {
     super(message);
     this.name = 'DeadlineExceededError';
+  }
+}
+
+export const TRANSIENT_READ_RETRY_BACKOFF_MS = 150;
+
+const NON_TRANSIENT_WAIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  ERROR_CODES.SIDECAR_PROTOCOL,
+  ERROR_CODES.DEADLINE_EXCEEDED,
+  ERROR_CODES.CANCELLED,
+  ERROR_CODES.NOT_FOUND,
+  ERROR_CODES.INVALID_INPUT,
+  ERROR_CODES.INVALID_ARGUMENT,
+  ERROR_CODES.UNSUPPORTED,
+  ERROR_CODES.DRIVER_UNAVAILABLE,
+  ERROR_CODES.RECURSION_BLOCKED,
+  ERROR_CODES.WORKSPACE_REQUIRED,
+  ERROR_CODES.WORKSPACE_AMBIGUOUS,
+  ERROR_CODES.REQUEST_CONFLICT,
+  ERROR_CODES.STALE_CONTROL,
+  ERROR_CODES.BUSY,
+  ERROR_CODES.TOO_LARGE,
+  ERROR_CODES.WRITE_UNCERTAIN,
+]);
+
+const TRANSIENT_WAIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  ERROR_CODES.SIDECAR_OFFLINE,
+  ERROR_CODES.SIDECAR_UNAVAILABLE,
+  ERROR_CODES.INSTANCE_MISMATCH,
+]);
+
+/**
+ * 在公开错误码映射前判定原始后端只读异常是否属于有限瞬时 IPC 传输错：
+ * - 仅放行 SIDECAR_OFFLINE / SIDECAR_UNAVAILABLE（reason !== 'aborted'） / INSTANCE_MISMATCH 或显式 retryable === true 的非确定性传输错；
+ * - 严禁容错 SIDECAR_PROTOCOL / DEADLINE_EXCEEDED / DeadlineExceededError / CANCELLED / NOT_FOUND / INVALID_INPUT / UNSUPPORTED / future_segment。
+ */
+export function isTransientWaitReadError(err: unknown): boolean {
+  if (err instanceof DeadlineExceededError) return false;
+  if (!(err instanceof ContractError)) return false;
+  if (err.reason === 'aborted' || err.reason === 'future_segment') return false;
+  if (NON_TRANSIENT_WAIT_ERROR_CODES.has(err.code)) return false;
+  if (TRANSIENT_WAIT_ERROR_CODES.has(err.code)) return true;
+  return err.retryable === true;
+}
+
+/** 将 Wait 只读阶段异常映射至公开错误码（DeadlineExceededError 经 DEADLINE_EXCEEDED 映射为 INTERNAL_ERROR）。 */
+export function toPublicWaitErrorCode(err: unknown): PublicErrorCode {
+  if (err instanceof DeadlineExceededError) {
+    return mapToPublicErrorCode(ERROR_CODES.DEADLINE_EXCEEDED);
+  }
+  if (err instanceof ContractError) {
+    return mapToPublicErrorCode(err.code);
+  }
+  return ERROR_CODES.INTERNAL_ERROR;
+}
+
+/** 响应 AbortSignal 的有界退避睡眠。 */
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * 预算内至多 1 次短退避只读重查：仅对 isTransientWaitReadError 生效，响应 AbortSignal，超期绝不重查。
+ */
+export async function runReadWithSingleTransientRetry<T>(params: {
+  readonly query: () => Promise<T>;
+  readonly deadlineMs: number;
+  readonly nowMs: () => number;
+  readonly signal?: AbortSignal;
+  readonly backoffMs?: number;
+}): Promise<T> {
+  const { query, deadlineMs, nowMs, signal } = params;
+  const maxBackoffMs = params.backoffMs ?? TRANSIENT_READ_RETRY_BACKOFF_MS;
+  try {
+    return await runWithDeadline(query, deadlineMs, nowMs);
+  } catch (err) {
+    if (signal?.aborted || !isTransientWaitReadError(err)) {
+      throw err;
+    }
+    const remainingMs = deadlineMs - nowMs();
+    if (remainingMs <= 0) {
+      throw err;
+    }
+    const delayMs = Math.min(maxBackoffMs, remainingMs);
+    if (delayMs > 0) {
+      await sleepWithAbort(delayMs, signal);
+    }
+    if (signal?.aborted || nowMs() >= deadlineMs) {
+      throw err;
+    }
+    return await runWithDeadline(query, deadlineMs, nowMs);
   }
 }
 

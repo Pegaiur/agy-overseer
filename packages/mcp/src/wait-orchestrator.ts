@@ -1,9 +1,7 @@
 // packages/mcp/src/wait-orchestrator.ts — 5 态 overseer_wait 编排器（并发入口锁段、全阶段截止线、.done 监听与强制权威终核）
 
 import {
-  ContractError,
   ERROR_CODES,
-  mapToPublicErrorCode,
   type CaseStatusSnapshotPort,
   type PublicErrorCode,
   type RequestSnapshotPort,
@@ -28,8 +26,11 @@ import {
   MAX_DEDUPED_TARGETS,
   computeWaitCounts,
   createSignalDirectoryWatcher,
+  isTransientWaitReadError,
   isWaitSatisfied,
+  runReadWithSingleTransientRetry,
   runWithDeadline,
+  toPublicWaitErrorCode,
   validateWaitInput,
   type ValidatedWaitInput,
 } from './wait-validate.ts';
@@ -47,6 +48,7 @@ export interface WaitOrchestratorOptions {
   readonly backend: WaitQueryBackend;
   readonly signalsDir?: string;
   readonly pollFallbackMs?: number;
+  readonly transientRetryBackoffMs?: number;
   readonly nowMs?: () => number;
   readonly signal?: AbortSignal;
 }
@@ -69,16 +71,6 @@ interface TrackedTarget {
   targetWaitId?: string;
   needsSegmentLock: boolean;
   lockedError?: { readonly code: PublicErrorCode; readonly reason: string };
-}
-
-function toPublicErrorCode(err: unknown): PublicErrorCode {
-  if (err instanceof DeadlineExceededError) {
-    return ERROR_CODES.SIDECAR_OFFLINE;
-  }
-  if (err instanceof ContractError) {
-    return mapToPublicErrorCode(err.code);
-  }
-  return ERROR_CODES.INTERNAL_ERROR;
 }
 
 function buildNextWait(
@@ -167,7 +159,10 @@ export async function runWaitOrchestrator(
     }
   }
 
-  // 2. 入口并发同时发起：隐式 Case 锁段 + requestIds 解析（全受 hardDeadline 约束）
+  // 2. 入口并发同时发起：隐式 Case 锁段 + requestIds 解析（预算内至多 1 次短退避瞬时重读，先于 lockedError 锁存）
+  if (options.signal?.aborted) {
+    throw new WaitCancelledError();
+  }
   const uniqueRequestIds = [...new Set(input.requestIds)];
   const initialCaseCache = new Map<
     string,
@@ -181,29 +176,37 @@ export async function runWaitOrchestrator(
   await Promise.all([
     ...[...implicitCaseIds].map(async (caseId) => {
       try {
-        const data = await runWithDeadline(
-          () => options.backend.queryCaseStatus(caseId),
-          finalVerifyDeadline,
+        const data = await runReadWithSingleTransientRetry({
+          query: () => options.backend.queryCaseStatus(caseId),
+          deadlineMs: finalVerifyDeadline,
           nowMs,
-        );
+          signal: options.signal,
+          backoffMs: options.transientRetryBackoffMs,
+        });
         initialCaseCache.set(caseId, { ok: true, data });
       } catch (err) {
-        initialCaseCache.set(caseId, { ok: false, code: toPublicErrorCode(err) });
+        initialCaseCache.set(caseId, { ok: false, code: toPublicWaitErrorCode(err) });
       }
     }),
     ...uniqueRequestIds.map(async (requestId) => {
       try {
-        const data = await runWithDeadline(
-          () => options.backend.queryRequest(requestId),
-          finalVerifyDeadline,
+        const data = await runReadWithSingleTransientRetry({
+          query: () => options.backend.queryRequest(requestId),
+          deadlineMs: finalVerifyDeadline,
           nowMs,
-        );
+          signal: options.signal,
+          backoffMs: options.transientRetryBackoffMs,
+        });
         requestResults.set(requestId, { ok: true, data });
       } catch (err) {
-        requestResults.set(requestId, { ok: false, code: toPublicErrorCode(err) });
+        requestResults.set(requestId, { ok: false, code: toPublicWaitErrorCode(err) });
       }
     }),
   ]);
+
+  if (options.signal?.aborted) {
+    throw new WaitCancelledError();
+  }
 
   // 3. 绑定隐式锁段结果（失败永久锁存 error，绝不终核重绑），并同步对同一 Case 已观测到的显式未来段永久锁存 error
   for (const t of trackedList) {
@@ -347,14 +350,8 @@ export async function runWaitOrchestrator(
     queryDeadlineMs: number,
     isFinalVerify: boolean,
   ): Promise<WaitItem[]> => {
-    const roundRunCache = new Map<
-      string,
-      { readonly ok: true; readonly data: RunStatusSnapshotPort | null } | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean }
-    >();
-    const roundCaseCache = new Map<
-      string,
-      { readonly ok: true; readonly data: CaseStatusSnapshotPort | null } | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean }
-    >();
+    const roundRunCache = new Map<string, WaitStatusQueryOutcome<RunStatusSnapshotPort>>();
+    const roundCaseCache = new Map<string, WaitStatusQueryOutcome<CaseStatusSnapshotPort>>();
 
     const runIds = new Set<string>();
     const caseIds = new Set<string>();
@@ -364,36 +361,43 @@ export async function runWaitOrchestrator(
       if (t.kind === 'case' && t.caseId) caseIds.add(t.caseId);
     }
 
+    const executeRead = <T>(query: () => Promise<T>): Promise<T> =>
+      isFinalVerify
+        ? runReadWithSingleTransientRetry({
+            query,
+            deadlineMs: queryDeadlineMs,
+            nowMs,
+            signal: options.signal,
+            backoffMs: options.transientRetryBackoffMs,
+          })
+        : runWithDeadline(query, queryDeadlineMs, nowMs);
+
     await Promise.all([
       ...[...runIds].map(async (runId) => {
         try {
-          const data = await runWithDeadline(
-            () => options.backend.queryRunStatus(runId),
-            queryDeadlineMs,
-            nowMs,
-          );
+          const data = await executeRead(() => options.backend.queryRunStatus(runId));
           roundRunCache.set(runId, { ok: true, data });
         } catch (err) {
+          const transient = isTransientWaitReadError(err);
           roundRunCache.set(runId, {
             ok: false,
-            code: toPublicErrorCode(err),
+            code: toPublicWaitErrorCode(err),
             timedOut: err instanceof DeadlineExceededError,
+            transient,
           });
         }
       }),
       ...[...caseIds].map(async (caseId) => {
         try {
-          const data = await runWithDeadline(
-            () => options.backend.queryCaseStatus(caseId),
-            queryDeadlineMs,
-            nowMs,
-          );
+          const data = await executeRead(() => options.backend.queryCaseStatus(caseId));
           roundCaseCache.set(caseId, { ok: true, data });
         } catch (err) {
+          const transient = isTransientWaitReadError(err);
           roundCaseCache.set(caseId, {
             ok: false,
-            code: toPublicErrorCode(err),
+            code: toPublicWaitErrorCode(err),
             timedOut: err instanceof DeadlineExceededError,
+            transient,
           });
         }
       }),

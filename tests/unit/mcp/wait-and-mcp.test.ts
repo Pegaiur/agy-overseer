@@ -543,7 +543,7 @@ test('MCP 边界必填参 -32602、wait 截止线强制终核防旧缓存伪造�
   assert.equal(pollCount, 1);
   assert.equal(timeoutOut.items[0]?.state, 'error', '超越 finalVerifyDeadline 必须显式落 error，禁止沿用旧缓存伪造终态');
   assert.equal(timeoutOut.items[0]?.reason, 'final_verify_timeout');
-  assert.equal(timeoutOut.items[0]?.errorCode, ERROR_CODES.SIDECAR_OFFLINE);
+  assert.equal(timeoutOut.items[0]?.errorCode, ERROR_CODES.INTERNAL_ERROR);
 
   // 3. 32 个 Case 各传隐式目标 + 同段显式目标（原始 64、二次去重后精确 32）必须放行
   const targets64: Array<{ kind: 'case'; caseId: string; segment?: number }> = [];

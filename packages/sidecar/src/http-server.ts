@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   IPC_MAJOR,
   OVERSEER_VERSION,
+  serializeSidecarError,
   type ErrorCode,
   type PluginProfile,
 } from '@ovsr/protocol';
@@ -176,6 +177,19 @@ export async function createSidecarHttpServer(
     if (res.writableEnded) return;
     res.writeHead(statusCode, baseHeaders());
     res.end(JSON.stringify(payload));
+  };
+
+  const sendError = (res: http.ServerResponse, err: unknown, explicitStatus?: number): void => {
+    const statusCode =
+      explicitStatus ??
+      (err instanceof ContractError ? mapContractErrorToHttpStatus(err.code) : 500);
+    sendJson(res, statusCode, {
+      ok: false,
+      instanceId,
+      profile,
+      ipcMajor: IPC_MAJOR,
+      error: serializeSidecarError(err),
+    });
   };
 
   const triggerShutdownOnce = (): void => {
@@ -357,13 +371,7 @@ export async function createSidecarHttpServer(
           err instanceof ContractError
             ? err
             : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
-        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
-        });
+        sendError(res, ce);
         return;
       }
 
@@ -425,31 +433,24 @@ export async function createSidecarHttpServer(
     // 5. POST /v1/peer-ask（轮内 peer-mcp 专用通道，完全脱离父 Run #runQueues）
     if (req.method === 'POST' && urlPath === '/v1/peer-ask') {
       if (draining) {
-        sendJson(res, 503, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.SIDECAR_OFFLINE,
-            message: 'Sidecar 正在排空关闭，未受理轮内问询。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.SIDECAR_OFFLINE, 'Sidecar 正在排空关闭，未受理轮内问询。', {
             reason: 'draining',
-          },
-        });
+            retryable: true,
+          }),
+          503,
+        );
         return;
       }
       if (!options.onPeerAsk) {
-        sendJson(res, 501, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.UNSUPPORTED,
-            message: '当前 Sidecar 未启用轮内 peer-ask 通道。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Sidecar 未启用轮内 peer-ask 通道。', {
             reason: 'peer_ask_unsupported',
-          },
-        });
+          }),
+          501,
+        );
         return;
       }
 
@@ -462,13 +463,7 @@ export async function createSidecarHttpServer(
           err instanceof ContractError
             ? err
             : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
-        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
-        });
+        sendError(res, ce);
         return;
       }
 
@@ -491,31 +486,7 @@ export async function createSidecarHttpServer(
         }
       } catch (err) {
         if (!res.writableEnded && !res.destroyed) {
-          if (err instanceof ContractError) {
-            sendJson(res, mapContractErrorToHttpStatus(err.code), {
-              ok: false,
-              instanceId,
-              profile,
-              ipcMajor: IPC_MAJOR,
-              error: {
-                code: err.code,
-                message: err.message,
-                ...(err.reason ? { reason: err.reason } : {}),
-                ...(err.details ? { details: err.details } : {}),
-              },
-            });
-          } else {
-            sendJson(res, 500, {
-              ok: false,
-              instanceId,
-              profile,
-              ipcMajor: IPC_MAJOR,
-              error: {
-                code: ERROR_CODES.INTERNAL_ERROR,
-                message: err instanceof Error ? err.message : String(err),
-              },
-            });
-          }
+          sendError(res, err);
         }
       } finally {
         res.off('close', onResClose);
@@ -526,17 +497,14 @@ export async function createSidecarHttpServer(
     // 6. POST /v1/call
     if (req.method === 'POST' && urlPath === '/v1/call') {
       if (draining) {
-        sendJson(res, 503, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.SIDECAR_OFFLINE,
-            message: 'Sidecar 正在排空关闭，未受理该请求。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.SIDECAR_OFFLINE, 'Sidecar 正在排空关闭，未受理该请求。', {
             reason: 'draining',
-          },
-        });
+            retryable: true,
+          }),
+          503,
+        );
         return;
       }
 
@@ -549,28 +517,18 @@ export async function createSidecarHttpServer(
           err instanceof ContractError
             ? err
             : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
-        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
-        });
+        sendError(res, ce);
         return;
       }
 
       if (typeof body['op'] !== 'string' || body['op'].trim().length === 0) {
-        sendJson(res, 400, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INVALID_INPUT,
-            message: 'POST /v1/call 必须提供非空字符串 op。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.INVALID_INPUT, 'POST /v1/call 必须提供非空字符串 op。', {
             reason: 'missing_op',
-          },
-        });
+          }),
+          400,
+        );
         return;
       }
 
@@ -598,31 +556,7 @@ export async function createSidecarHttpServer(
           data,
         });
       } catch (err) {
-        if (err instanceof ContractError) {
-          sendJson(res, mapContractErrorToHttpStatus(err.code), {
-            ok: false,
-            instanceId,
-            profile,
-            ipcMajor: IPC_MAJOR,
-            error: {
-              code: err.code,
-              message: err.message,
-              ...(err.reason ? { reason: err.reason } : {}),
-              ...(err.details ? { details: err.details } : {}),
-            },
-          });
-          return;
-        }
-        sendJson(res, 500, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INTERNAL_ERROR,
-            message: err instanceof Error ? err.message : String(err),
-          },
-        });
+        sendError(res, err);
       }
       return;
     }

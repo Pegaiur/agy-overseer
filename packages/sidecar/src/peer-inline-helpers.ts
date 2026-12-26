@@ -123,20 +123,20 @@ export async function awaitInlinePeerProbeWithInterrupts(params: {
   }
   if (signal?.aborted) {
     void probePromise.catch(() => {});
-    throw new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端已断开连接。', {
+    throw new ContractError(ERROR_CODES.CANCELLED, '轮内问询客户端已断开连接。', {
       reason: 'peer_client_disconnected',
     });
   }
   if (isGrantRevoked()) {
     void probePromise.catch(() => {});
-    throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行凭据已撤销。', {
+    throw new ContractError(ERROR_CODES.CANCELLED, '父运行凭据已撤销。', {
       reason: 'PARENT_STOPPED',
     });
   }
   const remainingMs = askDeadlineAt - now();
   if (remainingMs <= 0) {
     void probePromise.catch(() => {});
-    throw new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询预检前已超过执行期限。', {
+    throw new ContractError(ERROR_CODES.DEADLINE_EXCEEDED, '轮内问询预检前已超过执行期限。', {
       reason: 'PEER_TIMEOUT',
     });
   }
@@ -163,14 +163,14 @@ export async function awaitInlinePeerProbeWithInterrupts(params: {
     };
     const onSignalAbort = () => {
       abortWithError(
-        new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询预检期间客户端已断开连接。', {
+        new ContractError(ERROR_CODES.CANCELLED, '轮内问询预检期间客户端已断开连接。', {
           reason: 'peer_client_disconnected',
         }),
       );
     };
     const timer = setTimeout(() => {
       abortWithError(
-        new ContractError(ERROR_CODES.INTERNAL_ERROR, '轮内问询驱动预检超时。', {
+        new ContractError(ERROR_CODES.DEADLINE_EXCEEDED, '轮内问询驱动预检超时。', {
           reason: 'PEER_TIMEOUT',
         }),
       );

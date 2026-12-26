@@ -37,12 +37,8 @@ void STARTUP_GUARD_CODES.SQLITE_UNAVAILABLE;
 void formatStartupGuardMessage;
 assertRuntimeStartupGuards({ allowWorkerContext: true });
 
-const transport = runMcpCli(process.argv.slice(2), {
+runMcpCli(process.argv.slice(2), {
   profile: resolveDefaultProfile(),
   mode: resolveDefaultMode(),
   rootDir: resolveDefaultRootDir(),
-});
-
-process.stdin.once('end', () => {
-  transport.close();
 });

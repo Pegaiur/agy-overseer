@@ -604,7 +604,7 @@ export function reserveInlinePeerAskTx(
       });
     }
     if (parent.status !== 'starting' && parent.status !== 'running') {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行已停止或结束，拒绝轮内问询。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '父运行已停止或结束，拒绝轮内问询。', {
         reason: 'PARENT_STOPPED',
       });
     }
@@ -628,7 +628,7 @@ export function reserveInlinePeerAskTx(
         }
       | undefined;
     if (!caseRow || caseRow.state !== 'running' || caseRow.segment !== input.segment) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, 'Case 不处于当前运行段，拒绝轮内问询。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, 'Case 不处于当前运行段，拒绝轮内问询。', {
         reason: 'PARENT_STOPPED',
       });
     }

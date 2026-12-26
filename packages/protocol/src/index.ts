@@ -37,6 +37,14 @@ export {
 } from './errors.ts';
 
 export {
+  deserializeSidecarError,
+  parseSidecarErrorPayload,
+  serializeSidecarError,
+  tryParseSidecarError,
+  type SidecarErrorWirePayload,
+} from './sidecar-error.ts';
+
+export {
   CASE_EXIT_REASON_LABELS,
   CONTROL_REASON_LABELS,
   CONVERGED_EXIT_REASONS,

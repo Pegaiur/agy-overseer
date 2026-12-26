@@ -4,6 +4,11 @@
 - 暂无未清算施工期非阻塞审查意见（方案双盲审全部 P0/P1 与高 ROI P2 已在开工前吸收进 `docs/plan-error-communication.md`）。
 
 ## 偏离与调整
+- **Wave 3 独立盲审收口（`gpt-expert`）**：
+  - 修复 P0：移除 `packages/mcp/src/bin.ts` 对 `process.stdin.once('end', () => transport.close())` 的重复监听，由 `stdio-transport.ts` 独立管理输入 EOF，确保真实 CLI 入口在 stdin EOF 后已受理写请求正常回包；
+  - 修复 P1-1：`stdio-transport.ts` 对未收全分隔符的 NDJSON（扣除尾部 `\r`）与 `Content-Length` 帧头（扣除尾部 `\r`/`\r\n`/`\r\n\r`）按有效内容长度校验上限，消除跨分片临界误拒；
+  - 修复 P1-2：`stdio-transport.ts#close()` 仅禁止新写回，保留 `output` `error` 监听至 `close` 事件或流已销毁，防止超限关闭后的异步写失败触发 `uncaughtException`；
+  - 吸收 P2：`validation-primitives.ts#resolveSafeNextAction` 对 `hasQueryableRequestId: false` 同步拦住 `REQUEST_CONFLICT` 返 `'query_request'`；新增 `tests/integration/wave3-stdio-cli-rework.test.ts` 覆盖全部 4 项回归。
 - **Wave 2 独立盲审收口（`gpt-expert`）**：
   - 修复 P1-1：`case-advance.ts` 移除返工结算预传 `deliveryPostId`，`writes-advance.ts` 同步剔除未生效归档交付的 `deliveryPostId` 锚点，并在 `gate3-collaboration-kernel.test.ts` 补断言；
   - 修复 P1-2：`exit-control-read.ts` 新增 `resolveVerifiedDeliveryPostId` / `resolveVerifiedSolicitPostId` 校验真实 Post ID，避免历史计数式 `current_v`/`current_q` 误升格为控制帖或其他案件帖 ID；

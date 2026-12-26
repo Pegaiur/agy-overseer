@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ERROR_CODES } from '@ovsr/protocol';
 import {
   IpcClient,
   isSupportedWindowsExecutableExt,
@@ -315,8 +316,8 @@ test('IpcClient.requestReload / health 预取消 AbortSignal 诚实返回 not_at
   await assert.rejects(
     () => client.health('inst-1', ac.signal),
     (err: unknown) => {
-      const e = err as { reason?: string; details?: Record<string, unknown> };
-      return e.reason === 'aborted' && e.details?.['attempted'] === false;
+      const e = err as { code?: string; reason?: string; details?: Record<string, unknown> };
+      return e.code === ERROR_CODES.CANCELLED && e.reason === 'aborted' && e.details?.['attempted'] === false;
     },
   );
 });
