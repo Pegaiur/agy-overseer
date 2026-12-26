@@ -129,8 +129,8 @@
 - [x] **3.3（UI 回归、看样预览与 1v1 盲审）** 校准全部受影响 UI 单测与集成测试，运行 `pnpm run ui:preview` 生成 `dev-temp/board-preview.html`（拟新增），完成 Wave 3 的 `gpt-expert` 1v1 盲审。
 
 ### Wave 4 · Track D：手册规则、4 份活体 Spec 回写与全量门禁
-- [ ] **4.1** 更新 `plugin/rules/AGENTS.md`、`plugin/skills/overseer/SKILL.md` 及 4 份活体 Spec：`docs/specs/drivers.md`、`docs/specs/case-protocol.md`、`docs/specs/kernel-store.md`、`docs/specs/runtime-packaging.md`（含文末 `## 变更决策与待偿债务`）。
-- [ ] **4.2** 运行全仓离线门禁：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run check:capacity`、`pnpm run test:spec`、`pnpm run test:portable`、`pnpm run test:all`、`pnpm run build`。
+- [x] **4.1** 更新 `plugin/rules/AGENTS.md`、`plugin/skills/overseer/SKILL.md` 及 4 份活体 Spec：`docs/specs/drivers.md`、`docs/specs/case-protocol.md`、`docs/specs/kernel-store.md`、`docs/specs/runtime-packaging.md`（含文末 `## 变更决策与待偿债务`）。
+- [x] **4.2** 运行全仓离线门禁：`pnpm run typecheck`、`pnpm run version:check`、`pnpm run check:capacity`、`pnpm run test:spec`、`pnpm run test:portable`、`pnpm run test:all`、`pnpm run build`。
 - [ ] **4.3** 交付 `dev-temp/board-preview.html`（拟新增）供人工最终看样确认，待人工拍板后决定发版与 Plan/Notes 独立收尾提交。
 
 ---

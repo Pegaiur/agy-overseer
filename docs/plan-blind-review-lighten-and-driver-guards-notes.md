@@ -7,6 +7,8 @@
 
 ## 偏离与调整
 
+- **Wave 4（文档/Spec 同步与全量离线门禁）**：同步更新 `plugin/rules/AGENTS.md`、`plugin/skills/overseer/SKILL.md` 与全部 4 份活体 Spec（`docs/specs/{drivers,case-protocol,kernel-store,runtime-packaging}.md`）；全量离线门禁一次全绿：`typecheck`（三层 0 错）、`version:check`（v5.2.2 10 文件同步）、全分支 `check-capacity`（全部改动 `.ts`/`.tsx` `<= 800` 行，最长 796/800）、`test:spec` 全绿、`test:portable` 141/141、`test:all` **544/544**、`build`（11 文件单层静态包：`run-mcp.mjs=232277B`、`run-sidecar.mjs=1457725B`、`board.html=1745941B`）与 `ui:preview`（已生成 `dev-temp/board-preview.html`，9 个场景，1727422 B），现待人工看样确认后决定发版与 Plan/Notes 收尾提交。
+
 - **Wave 3（`case-1372a2a4-6e3c-41c0-b88c-d68af09cd361`，隔离 worktree `wt-abec0b82309d` 并行施工，合流后已立刻删除清理）**：经 2 轮 `gpt-expert`（`codex-gpt` / `gpt-6.3-astra/xhigh`）1v1 盲审收敛并合流至主分支（`worker`：`agy-acp` / `gemini-helium/high`）——
   - 拆除 `packages/ui` 全量盲审二次遮罩墙、保留并加固 `ask_human` 问题/选项提取，修复 `review-loop-visuals.ts` 跨段无 `input` 补跑 `solicitPostId` 聚合、`template-visuals.ts` 重跑保留已交卷态与 `salon-visuals.ts` 闭案不回溯活跃盲写提示，严守 `packages/ui/src/index.ts` 精确 29 项纯 `.ts` 导出不变；
   - 合流后就地收口复审遗留 3 项：`blind-visibility.ts` + `CaseDetailView.tsx` + `host-context.ts` 排除 `supersededReply` 并将等待面板 `ask_human` 严格限定于当前活跃 `ask_human` 出点与 `exit.anchor.questionPostIds`（补单测）；`scripts/ui-preview-browser.ts` 拆除离线预览旧遮罩并补齐场景 2 席 A 完整报告产物；清理 `state-merge.ts` 死 `slice.hidden` 分支与 `board.css` 遗留 `.ov-rail-node.is-blind`；

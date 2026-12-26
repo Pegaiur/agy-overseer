@@ -98,7 +98,7 @@ flowchart LR
 | `index.ts` / `react-mount.tsx` / `boot.ts` | `index.ts` 纯 `.ts` 零副作用导出纯逻辑/宿主桥/可观测性推导 API（供 `test:portable` 直跑）；`react-mount.tsx#mountReactBoard` 负责 React 19 `createRoot` 挂载；`boot.ts` 唯一浏览器自动挂载 |
 | `state-store.ts` / `conversation-lanes.ts` / `controller.ts` / `rpc-queue.ts` | 纯状态、冻结不可变视图快照、根会话活跃置顶与历史可折叠泳道（含非盲审 OVSR 内部标题与跨视图未停稳计数）、双游标防截断合并与会话丢失降级、Case 权威版本比较、`<= 4` 并发与高优 `overseer_stop` 队列、无活跃退避与盲审安全 `afterPostId` 续拉、32 KiB 切片与筛选回滚 |
 | `BoardApp.tsx` / `components/*.tsx` | React 19 宽屏 38/62 双栏与窄栏推入式 Drill-down（防失明粘性返回条）、TopBar/KPI/抽屉、`MasterList.tsx`/`MasterListCaseGroup.tsx`/`MasterListCards.tsx`/`MasterListIcons.tsx` 根会话泳道、方案 B Case 聚合下属 Worker 紧凑清单（历史折叠去重与零汉字纯 SVG 停止图标）与 Run 归属直达卡、分页剩余计数、Case 4 类出点/等待面板/模板微图/席位卡/时间线/独立占位区、Run 详情/归类折叠 `toolEvents`/`agy-acp` 用量摘要/着色 Diff/SafeMarkdown 与 `ContextPreviewModal` |
-| `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | Antigravity 宿主 32 项语义变量全联动与差量清理（WCAG AA 主色对比度 + 品牌强调/信息蓝分层）、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审传递闭包、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
+| `host-bridge.ts` / `host-context.ts` / `blind-visibility.ts` / `markdown-ast.ts` / `*-visuals.ts` / `run-observability.ts` | Antigravity 宿主 32 项语义变量全联动与差量清理（WCAG AA 主色对比度 + 品牌强调/信息蓝分层）、`toggle-aux-pane(fileView)`、`updateModelContext` 校验（永久禁 `sendMessage`）、盲审状态切换检测与活跃 `ask_human` 提取、安全有界 Markdown GFM AST 与模板/Run 可观测性纯推导 |
 
 ### 3. 11 文件纯静态单层插件包白名单与 `metafile` / AST 门禁
 
@@ -162,6 +162,8 @@ flowchart LR
 
 - **纯 Node 零依赖 ZIP32 发行流水线、隔离实机与离线接管演练（Wave 6）**：`scripts/zip.ts` 仅依赖 `node:*` 实现确定性单卷 ZIP32 打包与严格解析校验；`scripts/release.ts` 集成 `checkVersionSync`、`assembleRelease`（含按 profile 区分纯净 `rules/AGENTS.md`）与 `verifyReleaseArchive`（复跑 `assertRuntimeBundleCodeAst` 与全文本路径泄漏扫描，失败即删归档与摘要）；`scripts/live.ts` 强制 `--profile=next` 隔离执行 `tests/live/`；`scripts/takeover-rehearsal.ts` 在隔离副本上完成排空、未释放 `unknown` 阻断、备份、验包切换与逐字节回退验证，严格止步于 Gate 6 人工 GA 审批点。
 - **可维护性防线、轻量容量预检与共享夹具收口（`v5.1.0` 后维护治理）**：发行元数据归口 `scripts/bundle-manifest.ts`；在 `AGENTS.md` 落地极简 3 条「变更前预检」并新增非阻塞 `scripts/check-capacity.ts#checkFilesCapacity`（维持 800 行显式规模政策、不设常驻豁免表）；抽取零 Node I/O 共享夹具 `tests/support/ui-fixtures.ts` 与轻薄 Gate 3 夹具 `tests/support/gate3-harness.ts`，并将 `scripts/ui-preview.ts` 改为引用纯 `.ts` 浏览器入口 `scripts/ui-preview-browser.ts`（消除 `.toString()` 源码拼接）；全仓 7 包经 TypeScript AST 核验均已实现运行时值导入零循环。
+
+- **看板 UI 盲审去遮罩瘦身、离线预览对齐与 29 项公共导出稳定（Tier 2 · `plan-blind-review-lighten-and-driver-guards`）**：拆除 `@ovsr/ui` 中全卡/全屏盲审二次遮罩墙与冗余锁图标样式，瘦身 `packages/ui/src/blind-visibility.ts` 为盲审进度边界切换检测与活跃 `ask_human` 提问/选项提取（严格排除 `supersededReply` 并绑定当前活跃 `ask_human` 出点与 `exit.anchor.questionPostIds`），同步修复 `review-loop-visuals.ts` 跨段 `solicitPostId` 聚合、`template-visuals.ts` 重跑保留已交卷态、`salon-visuals.ts` 闭案不回溯活跃盲写，并同步更新 `scripts/ui-preview-scenarios.ts` 与 `scripts/ui-preview-browser.ts`（移除离线预览旧遮罩）；全仓严守 7 包无环 DAG、单文件 `<= 800` 行、`packages/ui/src/index.ts` 精确 29 项纯 `.ts` 运行时公开导出与 11 文件静态包白名单不变。
 
 ### 待偿债务（随后续波次清偿）
 - **Node.js `22.13.x` 最低基线实机回归**：位置 `scripts/build.ts#buildAll`（当前以 `target: 'node22'` 在本机 Node 22.22.x 实测通过）；偿还条件：在 Node `22.13.x` 环境或 CI 矩阵实跑仓外零 `node_modules` 静包冒烟通过后删行。
