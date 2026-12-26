@@ -15,7 +15,10 @@
 
 ## 意外发现
 
-- （Wave 2 前置隔离实机探针实测报文与行为结论将记入此处）
+- **2026-12-26（Wave 2 前置隔离实机探针结论）**：在独立空临时目录 + 临时 `--gemini-dir` 下实测双端 ACP `session/request_permission` 与 `selected(reject_once)` 行为（零文件写入、未触碰现役环境）：
+  - `hermes-agent 1.1.1`（`edit_approval_policy="ask"`）：`toolCall` 含 `kind: "edit"`、`title: "Approve edit: ..."`、`rawInput: { tool: "write_file", arguments: ... }`，`options` 精确提供 `allow_once` 与 `reject_once`（`optionId: "deny"`，无 `reject_always`）；回复 `{ outcome: { outcome: "selected", optionId: "deny" } }` 后 `fileCreated: false`、工具标 `failed` 并反馈 `"Edit approval denied by ACP client; file was not modified"`，模型继续完成至 `stopReason: "end_turn"`。
+  - `Antigravity ACP Server 1.6.1`（`mode="default"`）：`toolCall` 同时含机器名 `name: "write_file"`、`kind: "edit"`、展示性 `title: "File probe.txt"`、`args` 与 `rawInput`，`options` 精确提供 `allow_once` 与 `reject_once`（`optionId: "deny"`）；回复 `selected("deny")` 后 `fileCreated: false`、工具标 `failed` 并正常 `stopReason: "end_turn"`。
+  - **结论**：Wave 2 契约表中「首版仅采用 `kind === 'reject_once'` 在途局部拒绝 + 熔断上限」及「机器名 `name` 优先于展示性 `title` + 拒绝 `toolCall.kind ∈ {edit, delete, move, execute}`」均获实机 100% 证实。
 
 ## 阻塞根因
 
