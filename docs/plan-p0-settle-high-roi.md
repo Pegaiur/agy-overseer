@@ -81,43 +81,43 @@
 
 ### Wave 1 · P0 Store 结算交付与 v4.3.0 迁移/读路径收口（模块 A）
 
-- [ ] **1.1 叶子模块抽离**：新增 `packages/store/src/legacy-payloads.ts`（拟新增），导出 `isEffectiveDeliveryPayload`、`normalizeDeliveryPayloadOnRead`（明确 `isValidDelivery === false` 且缺 `effective` 时补标 `effective: false` 保留原字段）、`normalizePendingWakeEntry`（含稳定历史 segment key 与逻辑身份去重键）与 `stripEphemeralBindingForExternal`（供 Wave 3 复用）。
-- [ ] **1.2 `single` 首段交付与 `current_v` 对齐**：修改 `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`，先计算 `decision = decideSingleSettlement(...)`，以 `isEffectiveSingleDelivery = decision.nextCaseState === 'closed' && decision.reason === 'single_completed'` 写入 `effective: isEffectiveSingleDelivery`；仅当 `isEffectiveSingleDelivery` 为真时置 `nextCurrentV = deliveryPostId`，其余情况保持 `current_v` 不变。
-- [ ] **1.3 v4.3.0 原地迁移与 4 处读路径修复**：
+- [x] **1.1 叶子模块抽离**：新增 `packages/store/src/legacy-payloads.ts`（拟新增），导出 `isEffectiveDeliveryPayload`、`normalizeDeliveryPayloadOnRead`（明确 `isValidDelivery === false` 且缺 `effective` 时补标 `effective: false` 保留原字段）、`normalizePendingWakeEntry`（含稳定历史 segment key 与逻辑身份去重键）与 `stripEphemeralBindingForExternal`（供 Wave 3 复用）。
+- [x] **1.2 `single` 首段交付与 `current_v` 对齐**：修改 `packages/store/src/writes-settle.ts#commitRunSettlementAndAdvanceTx`，先计算 `decision = decideSingleSettlement(...)`，以 `isEffectiveSingleDelivery = decision.nextCaseState === 'closed' && decision.reason === 'single_completed'` 写入 `effective: isEffectiveSingleDelivery`；仅当 `isEffectiveSingleDelivery` 为真时置 `nextCurrentV = deliveryPostId`，其余情况保持 `current_v` 不变。
+- [x] **1.3 v4.3.0 原地迁移与 4 处读路径修复**：
   - `packages/store/src/migrate-v43.ts`：迁移 `delivery` 补标 `effective: false`（遇 `isValidDelivery === false`）；迁移 `control(resume)` 补齐 `plan`（缺 `targetMembers` 归一 `[]`）；迁移 `cases.config_json.pendingWakes` 复用 `normalizePendingWakeEntry` 归一。
   - `packages/store/src/writes-resume-context.ts`、`packages/store/src/writes-case-control.ts`、`packages/store/src/queries.ts`、`packages/store/src/board-queries.ts`：`loadEffectiveDeliveryForCase` 与 `closeCaseTx` 复用 `isEffectiveDeliveryPayload`；`queries.ts` 与 `board-queries.ts` 的 `delivery` 帖读投影调用 `normalizeDeliveryPayloadOnRead`（自动覆盖 `case-engine-resume.ts` 返工比较与看板，零 UI 修改）；`loadSegmentConfirmedResumePlan` SQL 与解析同时兼容 `$.plan` 与 `$.resumePlan`（优先 `plan`，缺 `targetMembers` 归一 `[]`）。
   - `packages/store/src/visibility.ts#computeBlindVisibilityContextFromRows`：将 `payload.returnFromAsk` 指向隐藏帖的回归帖纳入传递隐藏闭环。
   - `packages/store/src/queries.ts#listPendingWakesRead` 与 `packages/store/src/writes-settle.ts`（`clearPendingWakesTx`、`recoverTx`）：统一复用 `normalizePendingWakeEntry`，保证旧形态唤醒可读、按实际 `wakeKeys` 精准清除，且 `recoverTx` 两条恢复分支按逻辑身份去重不重复追加。
-- [ ] **1.4 Wave 1 离线回归**：新增 `tests/integration/p0-settle-and-v43-migration.test.ts`（拟新增），覆盖首段有效/失败/中断/合法完成遇结算期停止/非法动作/`ask_human`、恢复段行为验证（不改 `case-advance-single.ts`）、区分已关闭/未释放 `unknown`/无效 Post ID 的 `close(acceptVersion)` 断言，以及 4 项 v4.3.0 迁移与**已迁移存量库**读兼容（含详情/看板/返工比较）。
+- [x] **1.4 Wave 1 离线回归**：新增 `tests/integration/p0-settle-and-v43-migration.test.ts`（拟新增），覆盖首段有效/失败/中断/合法完成遇结算期停止/非法动作/`ask_human`、恢复段行为验证（不改 `case-advance-single.ts`）、区分已关闭/未释放 `unknown`/无效 Post ID 的 `close(acceptVersion)` 断言，以及 4 项 v4.3.0 迁移与**已迁移存量库**读兼容（含详情/看板/返工比较）。
 
 ### Wave 2 · 纯兼容高频 MCP/Sidecar 语义快修（模块 B）
 
-- [ ] **2.1 探活 IPC 超时放宽**：修改 `packages/mcp/src/entry.ts#resolveIpcTimeoutMs`，对 `op === 'open_board'` 与 `op === 'board_list' && context?.input?.['includeCatalog'] !== false` 应用探活感知读超时，保留 `includeCatalog: false` 5s 快读与显式 `timeouts.defaultMs` 最优先。
-- [ ] **2.2 `dispatch(implement)` 走 `worker` 槽**：修改 `packages/sidecar/src/service.ts` 的 `inferredDefaultSlotId`，在省 `profile`/`workerId`/`adapter` 且 `purpose === 'implement'` 时推断 `'worker'` 槽；核验与既有 `resolveDispatchReplayOverrides` 重放路径零冲突。
-- [ ] **2.3 控制说明字段空串兼容**：在 `packages/mcp/src/validation-primitives.ts` 新增 `assertOptionalAllowEmptyString`，在 `packages/mcp/src/validation.ts#validateCaseInput` 对 `pause.reason`、`close.reason`/`close.summary`、`release.reason`/`release.note` 放行空串/空白串（保持 `release.workspaceId` 非空校验与非字符串拒收）。
-- [ ] **2.4 Wave 2 离线回归**：增量补测至 `tests/integration/probe-timeout-config.test.ts`、`tests/integration/v5-r1-guards-and-routing.test.ts` 与 `tests/unit/mcp/wait-and-mcp.test.ts`。
+- [x] **2.1 探活 IPC 超时放宽**：修改 `packages/mcp/src/entry.ts#resolveIpcTimeoutMs`，对 `op === 'open_board'` 与 `op === 'board_list' && context?.input?.['includeCatalog'] !== false` 应用探活感知读超时，保留 `includeCatalog: false` 5s 快读与显式 `timeouts.defaultMs` 最优先。
+- [x] **2.2 `dispatch(implement)` 走 `worker` 槽**：修改 `packages/sidecar/src/service.ts` 的 `inferredDefaultSlotId`，在省 `profile`/`workerId`/`adapter` 且 `purpose === 'implement'` 时推断 `'worker'` 槽；核验与既有 `resolveDispatchReplayOverrides` 重放路径零冲突。
+- [x] **2.3 控制说明字段空串兼容**：在 `packages/mcp/src/validation-primitives.ts` 新增 `assertOptionalAllowEmptyString`，在 `packages/mcp/src/validation.ts#validateCaseInput` 对 `pause.reason`、`close.reason`/`close.summary`、`release.reason`/`release.note` 放行空串/空白串（保持 `release.workspaceId` 非空校验与非字符串拒收）。
+- [x] **2.4 Wave 2 离线回归**：增量补测至 `tests/integration/probe-timeout-config.test.ts`、`tests/integration/v5-r1-guards-and-routing.test.ts` 与 `tests/unit/mcp/wait-and-mcp.test.ts`。
 
 ### Wave 3 · 驱动与盲审/查询高 ROI 边界加固（模块 C）
 
-- [ ] **3.1 `source-context` GPT `default` 补齐上游变更清单**：
+- [x] **3.1 `source-context` GPT `default` 补齐上游变更清单**：
   - 在 `packages/sidecar/src/dispatch-context.ts` 与 `packages/drivers/src/source-context.ts` 的 `SourceRunRecord` 透传可选 `access`（来自 `detail.access`）。
   - 在 `packages/drivers/src/source-context-helpers.ts` 抽出共享有界读取与格式化函数（`<= 256 KiB` 锚定校验 + 解析 + 复用 `formatFrozenManifestSection`），替换原无界 `inspectFrozenArchiveGapsForGptDefault`。
   - 修改 `packages/drivers/src/source-context.ts#resolveSourceRunContext`：GPT `default` 有 `report.md` 时单次调用共享函数附带 `[变更清单]` 并汇总 `scopeGaps`/`diffTruncated`；仅 worktree 写轮缺失清单时报 gap，direct 只读与 worktree 只读重挂轮零误报。
-- [ ] **3.2 `codex-gpt` 容量预拆出 + 忙态闭环 + 终稿防覆写**：
+- [x] **3.2 `codex-gpt` 容量预拆出 + 忙态闭环 + 终稿防覆写**：
   - 从 `packages/drivers/src/codex-gpt-protocol.ts` 内聚拆出纯函数至 `packages/drivers/src/codex-gpt-turn-readback.ts`（拟新增，单向依赖无环，由 `codex-gpt-protocol.ts` re-export 保持导出稳定）。
   - 在 `isCodexThreadBusy` 补齐 `thread.status?.type === 'active'` 与顶层/嵌套 `activeWriter` 识别；在 `packages/drivers/src/codex-gpt-session.ts` 的 `thread/resume` 返回并校验 `returnedId` 后检查忙态，并在 `onBound`/`assertCurrent` 完成后、`thread/settings/update` 发送前复核已锁存的 `externalActivityBeforeSend`（零额外 RPC 封闭异步窗口）。
   - 改造 `collectCodexFinalReport` 为按 `id` 归并：拒绝空正文覆盖与已确认终稿的阶段降级，同阶段非空终稿采用最新快照（移除长度优先），避免拼接旧 commentary 正文与新终稿阶段。
-- [ ] **3.3 4 处极小边界加固**：
+- [x] **3.3 4 处极小边界加固**：
   - `packages/store/src/visibility.ts` & `packages/sidecar/src/engine-helpers.ts`：外部 `filterRunStatusForViewer`/`filterRunDetailForViewer` 盲审隐藏态显式输出 `stopEvidence: null`；`buildFinalStopReceipt` 改用 `store.queryRunStatus(targetRunId, 'internal_gather')` 进行内部停稳判定且不向回执透出原始证据。
   - `packages/store/src/queries.ts` & `packages/store/src/board-projection.ts`：共用 `legacy-payloads.ts#stripEphemeralBindingForExternal`，在 `queryRunDetailRead` 对外部视图临时轮剥离 `binding.threadId` 与 `codex-thread:` 前缀 `sessionKey`。
   - `packages/store/src/board-artifact.ts` & `packages/store/src/queries-views-extra.ts`：先修正 `resolveAuthorizedArtifactPath` 以 `path.join(realpathSafe(runsDir), runId)` 为授权目录锚点并校验目录及叶文件非符号链接/junction，随后由 `queryArtifactView` 复用 `alignUtf8Start`、`alignUtf8Boundary` 与该授权函数（保持先盲审拦截，保留 `postId -> source_run_id` 成功路径，缺 `resolvedRunId` 时 Fail-Closed）。
   - `packages/drivers/src/agy-acp.ts`：`!options.buildSpawnSpec` 且 `resolveExe` 返回 `null`（非超时/中止）时在 `mkdirSync` 前返回 `createImmediateBlockedHandle`（`blocked`/`executable_not_found`/`preStartBlocked: true`，`warnings: ['agy_not_installed']`）；从 `baseBinding` 移除提前写入的 `sessionKey`。
-- [ ] **3.4 Wave 3 离线回归**：增量补测至 `tests/unit/drivers/source-context.test.ts`、`tests/unit/drivers/debt-audit-regressions.test.ts`、`tests/integration/w4a-codex-gpt.test.ts`、`tests/integration/w2a-agy-acp.test.ts`、`tests/integration/w3a-rework-store-regressions.test.ts` 与 `tests/integration/v5-r4-final-fixes.test.ts`。
+- [x] **3.4 Wave 3 离线回归**：增量补测至 `tests/unit/drivers/source-context.test.ts`、`tests/unit/drivers/debt-audit-regressions.test.ts`、`tests/integration/w4a-codex-gpt.test.ts`、`tests/integration/w2a-agy-acp.test.ts`、`tests/integration/w3a-rework-store-regressions.test.ts` 与 `tests/integration/v5-r4-final-fixes.test.ts`。
 
 ### Wave 4 · 活体 Spec 回写、`docs/inbox.md` 精修与 `v5.2.1` 验证发版（模块 D）
 
-- [ ] **4.1 回写 3 份活体域 Spec**（见第 4 节逐项清单）。
-- [ ] **4.2 精确清理与精修 `docs/inbox.md`**（见第 4 节清单，严格保留延期的 B4-2 与 B5-1）。
+- [x] **4.1 回写 3 份活体域 Spec**（见第 4 节逐项清单）。
+- [x] **4.2 精确清理与精修 `docs/inbox.md`**（见第 4 节清单，严格保留延期的 B4-2 与 B5-1）。
 - [ ] **4.3 `v5.2.1` 版本同步与全量离线门禁**：通过 `pnpm run version:bump` / 同步元数据并更新 `CHANGELOG.md`，运行全套离线测试、构建与发行验包。
 
 ---

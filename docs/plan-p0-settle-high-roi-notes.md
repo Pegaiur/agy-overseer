@@ -2,7 +2,7 @@
 
 ## 待跟进
 
-- （施工期非阻塞审查意见清算口，收尾前清零）
+- 全部清空（3 路并行 1v1 盲审全部核实闭环：Track A 原始 SQLite 迁移断言已补齐；Track B C6 `scopeGaps` 元素/`diffTruncated` 布尔校验与只读轮 `invalid` 门控已修复补测；Track C `worker_disabled` 原因断言已补齐；全量离线测试 `506/506` 全绿）。
 
 ## 偏离与调整
 
