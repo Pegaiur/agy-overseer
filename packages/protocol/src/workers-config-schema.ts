@@ -2,6 +2,7 @@
 
 import {
   CANONICAL_DRIVER_IDS,
+  STATIC_DRIVER_CAPABILITIES,
   type CanonicalDriverId,
   type DriverStaticCapabilities,
 } from './drivers.ts';
@@ -112,49 +113,19 @@ export const WORKER_DRIVER_META: Readonly<Record<CanonicalDriverId, DriverRuntim
       adapter: 'agy-acp',
       role: 'acp',
       mode: 'auto',
-      capabilities: Object.freeze({
-        adapter: 'agy-acp',
-        role: 'acp',
-        stop: 'process',
-        inlinePeer: true,
-        resumeSession: true,
-        supportsImages: true,
-        supportsWorktree: true,
-        memoryIsolation: 'none',
-        defaultMemoryScope: null,
-      }),
+      capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
     }),
     'codex-gpt': Object.freeze({
       adapter: 'codex-gpt',
       role: 'gpt',
       mode: null,
-      capabilities: Object.freeze({
-        adapter: 'codex-gpt',
-        role: 'gpt',
-        stop: 'external',
-        inlinePeer: false,
-        resumeSession: true,
-        supportsImages: false,
-        supportsWorktree: true,
-        memoryIsolation: 'none',
-        defaultMemoryScope: null,
-      }),
+      capabilities: STATIC_DRIVER_CAPABILITIES['codex-gpt'],
     }),
     'hermes-acp': Object.freeze({
       adapter: 'hermes-acp',
       role: 'hermes',
       mode: null,
-      capabilities: Object.freeze({
-        adapter: 'hermes-acp',
-        role: 'hermes',
-        stop: 'protocol',
-        inlinePeer: true,
-        resumeSession: true,
-        supportsImages: false,
-        supportsWorktree: true,
-        memoryIsolation: 'session_rules',
-        defaultMemoryScope: 'case',
-      }),
+      capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
     }),
   });
 

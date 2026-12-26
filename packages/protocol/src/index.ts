@@ -315,6 +315,7 @@ export {
 
 export {
   CANONICAL_DRIVER_IDS,
+  STATIC_DRIVER_CAPABILITIES,
   checkDriverCapabilityRequirements,
   narrowDriverCapabilities,
   narrowDriverCapabilitiesWithWarnings,

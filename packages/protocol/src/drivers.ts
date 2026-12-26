@@ -29,6 +29,45 @@ export interface DriverStaticCapabilities {
   readonly defaultMemoryScope: DriverMemoryScope;
 }
 
+/** 三平级驱动静态能力基线表单一真相源（严禁跨驱动静默降档替换）。 */
+export const STATIC_DRIVER_CAPABILITIES: Readonly<
+  Record<CanonicalDriverId, DriverStaticCapabilities>
+> = Object.freeze({
+  'agy-acp': Object.freeze({
+    adapter: 'agy-acp',
+    role: 'acp',
+    stop: 'process',
+    inlinePeer: true,
+    resumeSession: true,
+    supportsImages: true,
+    supportsWorktree: true,
+    memoryIsolation: 'none',
+    defaultMemoryScope: null,
+  }),
+  'codex-gpt': Object.freeze({
+    adapter: 'codex-gpt',
+    role: 'gpt',
+    stop: 'external',
+    inlinePeer: false,
+    resumeSession: true,
+    supportsImages: false,
+    supportsWorktree: true,
+    memoryIsolation: 'none',
+    defaultMemoryScope: null,
+  }),
+  'hermes-acp': Object.freeze({
+    adapter: 'hermes-acp',
+    role: 'hermes',
+    stop: 'protocol',
+    inlinePeer: true,
+    resumeSession: true,
+    supportsImages: false,
+    supportsWorktree: true,
+    memoryIsolation: 'session_rules',
+    defaultMemoryScope: 'case',
+  }),
+});
+
 /** 驱动声明与探测时允许局部覆盖的能力切片。 */
 export interface PartialDriverCapabilities {
   readonly adapter?: string;

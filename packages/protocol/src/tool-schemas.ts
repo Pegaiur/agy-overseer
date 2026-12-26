@@ -1,5 +1,9 @@
 // packages/protocol/src/tool-schemas.ts — 5 个无头核心 MCP 工具的规范 JSON Schema（仅由 tools.ts 消费，严禁 UI 导入）
 
+import { CANONICAL_DRIVER_IDS } from './drivers.ts';
+
+const DRIVER_ADAPTER_ENUM = Object.freeze([...CANONICAL_DRIVER_IDS]);
+
 export interface CoreToolInputSchema {
   readonly type: 'object';
   readonly properties?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
@@ -27,7 +31,7 @@ export const CASE_MEMBER_SCHEMA = Object.freeze({
     role: Object.freeze({ type: 'string', enum: ['worker', 'author', 'reviewer', 'peer', 'advisor', 'expert'] }),
     access: Object.freeze({ type: 'string', enum: ['read', 'write'] }),
     purpose: Object.freeze({ type: 'string', minLength: 1 }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'] }),
+    adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM }),
     profile: Object.freeze({ type: 'string', minLength: 1 }),
     workerId: Object.freeze({ type: 'string', minLength: 1 }),
     ephemeral: Object.freeze({ type: 'boolean' }),
@@ -67,7 +71,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     requestId: Object.freeze({ type: 'string', minLength: 1, description: '全局唯一幂等请求号（禁止以 salon. 开头）。' }),
     profile: Object.freeze({ type: 'string', description: 'Worker 预设槽位（worker/heavy-worker/agy-expert/gpt-expert/custom-*）。' }),
     workerId: Object.freeze({ type: 'string', description: 'Worker 预设槽位（与 profile 等价）。' }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'] }),
+    adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM }),
     purpose: Object.freeze({ type: 'string', description: '任务目的（consult/research/review/implement）。' }),
     title: Object.freeze({ type: 'string', description: '短标题。' }),
     projectPath: Object.freeze({ type: 'string', description: '目标工作区绝对路径或 file:// URI（与 projectId 互斥）。' }),
@@ -244,7 +248,7 @@ export const QUERY_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     postId: Object.freeze({ type: 'integer', minimum: 1, description: '帖子 ID（适用视图：artifact，与 runId 二选一）。' }),
     caseId: Object.freeze({ type: 'string', description: '协作 Case ID（适用视图：case_status / case_detail / list）。' }),
     conversationId: Object.freeze({ type: 'string', description: '按对话 ID 筛选（适用视图：list / case_list）。' }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'], description: '按驱动适配器筛选（适用视图：list）。' }),
+    adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM, description: '按驱动适配器筛选（适用视图：list）。' }),
     status: Object.freeze({ type: 'string', enum: ['starting', 'running', 'stopping', 'completed', 'blocked', 'failed', 'cancelled', 'unknown'], description: '按运行状态筛选（适用视图：list）。' }),
     state: Object.freeze({ type: 'string', enum: ['running', 'waiting', 'closed'], description: '按 Case 状态筛选（适用视图：case_list）。' }),
     template: Object.freeze({ type: 'string', enum: ['single', 'consult', 'review_loop', 'salon'], description: '按模板筛选（适用视图：case_list）。' }),

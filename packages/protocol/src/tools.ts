@@ -1,5 +1,6 @@
 // packages/protocol/src/tools.ts — 10 个规范 MCP 工具权威定义与 _meta（仅服务端与 MCP 层消费，严禁 UI 导入）
 
+import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { resolvePluginIdentity, type PluginProfile } from './identity.ts';
 import {
   CASE_MEMBER_SCHEMA,
@@ -84,7 +85,7 @@ const BOARD_LIST_SCHEMA: ToolInputSchema = Object.freeze({
     scope: Object.freeze({ type: 'string', enum: ['all', 'conversation'] }),
     projectId: Object.freeze({ type: 'string' }),
     projectPath: Object.freeze({ type: 'string' }),
-    adapter: Object.freeze({ type: 'string', enum: ['agy-acp', 'codex-gpt', 'hermes-acp'] }),
+    adapter: Object.freeze({ type: 'string', enum: Object.freeze([...CANONICAL_DRIVER_IDS]) }),
     threadId: Object.freeze({ type: 'string', minLength: 1, maxLength: 128 }),
     status: Object.freeze({ type: 'string' }),
     cursor: Object.freeze({ type: 'string', minLength: 1, maxLength: 512 }),

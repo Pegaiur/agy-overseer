@@ -1,6 +1,7 @@
 // packages/store/src/board-queries.ts — Store 看板双游标 Keyset 分页（listBoard）与看板详情查询
 
 import {
+  CANONICAL_DRIVER_IDS,
   CASE_STATES,
   ContractError,
   ERROR_CODES,
@@ -63,7 +64,7 @@ const PATH_FILTER_BATCH_MIN = 64;
 
 const RUN_STATUS_SET: ReadonlySet<string> = new Set(RUN_STATUSES);
 const CASE_STATE_SET: ReadonlySet<string> = new Set(CASE_STATES);
-const VALID_ADAPTERS: ReadonlySet<string> = new Set(['agy-acp', 'codex-gpt', 'hermes-acp']);
+const VALID_ADAPTERS: ReadonlySet<string> = new Set(CANONICAL_DRIVER_IDS);
 
 export interface ListBoardOptions {
   readonly scope?: 'all' | 'conversation';
