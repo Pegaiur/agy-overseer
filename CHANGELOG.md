@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [5.4.1]
+
+### Added
+- **1-Unit-Wide OVSR Waterfall Board & Full-Bleed Cool-Tinted Active Band**: Rebuilt `@ovsr/ui` Active and History lanes onto a package-internal zero-DOM single-column-width waterfall engine (`packages/ui/src/waterfall-layout.ts` + `packages/ui/src/components/WaterfallGrid.tsx`, gracefully degrading to `.ov-card-grid` CSS Grid in SSR/non-layout environments) with `本会话` pinned top-left in `Col 0`, unified single-shell `.ov-unit-card` session containers stacking same-OVSR tasks with crisp dividers, a zero-horizontal-penalty full-bleed cool-tinted Active band + colored live heading pixel-aligned with the neutral History canvas, History defaulting to recent 2 items per OVSR card (`HISTORY_RECENT_WINDOW = 2`) with column-preserving in-place expand/collapse, a single shared `ResizeObserver` reacting to both container width and independent card height changes without overlap, synchronous `AnchoredDetailPopover` relayout on waterfall reflow, and `Escape` focus fallback to the conversation header toggle when a pinned history card slides out of the preview window (preserving `@ovsr/ui`'s 29 public runtime exports).
+- **Single-Source `ExecutionSummary`, Compact `projects` Projection & Enhanced Wait Settlement**: Added zero-dependency `packages/protocol/src/execution-summary.ts` with tri-state field resolution, split compact `projects` directory projection (`packages/store/src/queries-projects.ts`) and settlement queries (`packages/store/src/queries-settlement.ts`), enriched `overseer_wait` / `overseer_submit_wait` with same-segment terminal `revision`, `selectedReports`, `executionSummary`, and unified `nextWait` (with shared Step 1/2 budget stripping in `wait-budget.ts`), and centralized persistent-session delta action guidance in `packages/sidecar/src/case-prompt-replies.ts` alongside Skill/Rules and Schema alignment.
+
+### Changed
+- **Non-Blocking `dist/board.html` Growth-Rate Soft Advisory**: Replaced the `900 KiB` minified hard ceiling with the universal `10 MiB` hard cap (`MAX_BOARD_HTML_BYTES`, retaining all third-party whitelist, non-development runtime, and AST security guards) plus a single-source non-blocking advisory (`scripts/build-guards.ts#evaluateBoardHtmlSizeAdvisory`) wired into `scripts/build.ts` and `scripts/release.ts#verifyReleaseArchive` that warns when minified growth exceeds `+64 KiB` / `+8%` over the `910 KiB` baseline or exceeds `1.5 MiB`.
+
 ## [5.4.0]
 
 ### Added
