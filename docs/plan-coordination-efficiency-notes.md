@@ -4,6 +4,9 @@
 - 无
 
 ## 偏离与调整
+- **Wave 1 独立盲审收口（`gpt-expert` / `case-59fe098d`，实跑 `gpt-6.3-astra / xhigh` · 结论 `approve`）**：
+  - 顺手吸收全部高价值 P2：`case-prompt.ts#buildStageActionLines` 对非盲 `review` 续谈统一输出合法 `REVIEW_OUTCOMES` 围栏（对齐 `ovsr-action-validate.ts:225-239`）；`case-prompt.ts` 与结构拆出的 `case-prompt-replies.ts` 共享 `asObj`/`readStringArray` 消除重复；`queries-projects.ts` 清除多余 `workspaces ?? []` 兜底；`tool-schemas.ts` 精确说明 `pause.reason` 省略或纯空白默认 `manual_pause`、其他非法值归一 `paused`；`SKILL.md` 与 `plugin/rules/AGENTS.md` 精确区分 `overseer_case`（`data.revision`）与 `overseer_submit_wait`（`data.receipt.revision`）。
+  - 结构拆出记录：为守住单文件 800 行红线，将 `case-prompt.ts` 内纯只读的可见答卷/引用解析内聚迁至 `packages/sidecar/src/case-prompt-replies.ts`（现 462 / 370 行）。
 - **方案单盲审吸收（`gpt-expert` / `case-3a4ed757`，实跑 `gpt-6.3-astra / xhigh`）**：
   - 吸收 P1-1：契约 1 补齐 `review_loop` 继承生产阶段只读续谈（`stage = 'rework' | 'implement'` + `effectiveAccess = 'read'`），明确 `isInlineChild` → `ask_reply` → `stage`/`effectiveAccess` 优先分流与只读导语/合法围栏契约（对齐 `ovsr-action-validate.ts:241-255`）；
   - 吸收 P1-2：契约 4 明确双锚点选卷优先级（真实齐卷 `broadcastPostId` 优先于 `deliveryPostId`，覆盖 `stage = 'rework'` 自动预留返工失败回滚与 `single` 恢复后进入正式 `review`）；

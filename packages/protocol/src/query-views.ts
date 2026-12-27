@@ -29,6 +29,8 @@ export const QUERY_VIEW_ALLOWED_KEYS: Readonly<Record<QueryViewName, ReadonlySet
       'view',
       'projectId',
       'projectPath',
+      'detail',
+      'projection',
       'includeActivity',
       'includeWorkers',
     ]),
@@ -88,6 +90,7 @@ export const QUERY_PROJECT_PATH_VIEWS: ReadonlySet<QueryViewName> = new Set<Quer
 
 /** 支持 detail / projection 投影级别的视图集合。 */
 export const QUERY_PROJECTION_VIEWS: ReadonlySet<QueryViewName> = new Set<QueryViewName>([
+  'projects',
   'list',
   'case_list',
   'case_detail',

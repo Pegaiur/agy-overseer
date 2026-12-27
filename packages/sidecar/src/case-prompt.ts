@@ -1,107 +1,35 @@
 // packages/sidecar/src/case-prompt.ts — 统一多代理上下文与提示装配（严禁 fallbackPrepareCaseContext，严格盲审隔离）
 
-import type {
-  CompiledCaseMember,
-  CompiledCasePlan,
-  ImageAttachmentSpec,
-  ProtocolTurnContext,
+import {
+  REVIEW_OUTCOMES,
+  REWORK_OUTCOMES,
+  type CompiledCaseMember,
+  type CompiledCasePlan,
+  type ImageAttachmentSpec,
+  type ProtocolTurnContext,
+  type ReviewOutcome,
+  type ReworkOutcome,
+  type RunAccess,
 } from '@ovsr/protocol';
 import {
   prepareCaseContext,
   wrapSourceContextSections,
-  type DeliveryContextLike,
-  type ReplyPostLike,
   type StaticGuideInput,
 } from '@ovsr/drivers';
-import type { BlindVisibilityContext, CaseDetailView, PostView, StoreHandle } from '@ovsr/store';
+import type { PostView, StoreHandle } from '@ovsr/store';
+import {
+  asObj,
+  collectVisibleRepliesForTurn,
+  findDeliveryForReview,
+  readStringArray,
+} from './case-prompt-replies.ts';
 import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
-
-function readStringArray(value: unknown): readonly string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const out = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
-  return out.length > 0 ? out : undefined;
-}
-
-function asObj(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function toReplyPostLike(post: PostView): ReplyPostLike {
-  const p = post.payload;
-  return {
-    id: post.id,
-    fromMember: post.fromMember ?? undefined,
-    hidden: post.hidden === true,
-    blindPending: post.blindPending === true,
-    payload: p,
-    reportPath:
-      typeof p['reportPath'] === 'string'
-        ? p['reportPath']
-        : typeof p['artifactPath'] === 'string'
-          ? p['artifactPath']
-          : undefined,
-    preview: typeof p['preview'] === 'string' ? p['preview'] : undefined,
-  };
-}
-
-function embeddedGatherReplyToLike(entry: unknown): ReplyPostLike | null {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-  const obj = entry as Record<string, unknown>;
-  const payload = asObj(obj['payload']);
-  if (
-    obj['hidden'] === true || obj['blindPending'] === true || obj['masked'] === true ||
-    payload['hidden'] === true || payload['blindPending'] === true || payload['masked'] === true
-  ) {
-    return null;
-  }
-  const rawId = obj['postId'] ?? obj['id'];
-  const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 ? rawId : undefined;
-  const fromMember =
-    typeof obj['fromMember'] === 'string'
-      ? obj['fromMember']
-      : typeof obj['memberId'] === 'string'
-        ? obj['memberId']
-        : undefined;
-  const reportPath =
-    typeof obj['reportPath'] === 'string'
-      ? obj['reportPath']
-      : typeof payload['reportPath'] === 'string'
-        ? payload['reportPath']
-        : typeof obj['artifactPath'] === 'string'
-          ? obj['artifactPath']
-          : typeof payload['artifactPath'] === 'string'
-            ? payload['artifactPath']
-            : undefined;
-  const preview =
-    typeof obj['preview'] === 'string'
-      ? obj['preview']
-      : typeof payload['preview'] === 'string'
-        ? payload['preview']
-        : typeof obj['reportPreview'] === 'string'
-          ? obj['reportPreview']
-          : typeof payload['reportPreview'] === 'string'
-            ? payload['reportPreview']
-            : undefined;
-  return {
-    ...(id !== undefined ? { id } : {}),
-    ...(fromMember ? { fromMember } : {}),
-    ...(typeof obj['text'] === 'string' ? { text: obj['text'] } : {}),
-    ...(typeof obj['body'] === 'string' ? { body: obj['body'] } : {}),
-    ...(reportPath ? { reportPath } : {}),
-    ...(preview ? { preview } : {}),
-    payload: Object.keys(payload).length > 0 ? payload : obj,
-  };
-}
 
 const ASK_HUMAN_ACTION_HINT =
   '如遇阻塞需人工拍板，可替代 complete 在末尾输出唯一顶层 ```ovsr-action``` JSON：`{"action":"ask_human","question":"...","options":["..."]}`（question 1–2000 字，options 可选 ≤5 项 × ≤200 字）。';
 
 const ASK_REPLY_TITLE_MAX_CHARS = 120;
-const ASK_REPLY_MAX_NUMERIC_REFS = 16;
-const NUMERIC_REF_RE = /^\s*#?([1-9]\d*)\s*$/;
 
 function sanitizeSingleLineTitle(raw: string | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -112,107 +40,69 @@ function sanitizeSingleLineTitle(raw: string | undefined): string | null {
     : cleaned;
 }
 
-function isPostBlindOrHidden(post: PostView): boolean {
-  return post.hidden === true || post.blindPending === true || post.payload['masked'] === true;
-}
+const REVIEW_OUTCOME_LABELS: Readonly<Record<ReviewOutcome, string>> = Object.freeze({
+  approve: '通过',
+  changes_requested: '退回修改',
+  unverified: '证据不足无法验证',
+});
 
-function postTextSummaryForRef(post: PostView): string | null {
-  const p = post.payload;
-  for (const key of ['question', 'nextStep', 'message', 'summary', 'text', 'body'] as const) {
-    if (typeof p[key] === 'string' && p[key].trim().length > 0) {
-      return p[key].trim();
-    }
+const REWORK_OUTCOME_LABELS: Readonly<Record<ReworkOutcome, string>> = Object.freeze({
+  changed: '已完成修改',
+  disputed: '存在争议需裁决',
+  no_change: '确认无需变更',
+});
+
+/** 唯一阶段动作行生成函数（full 与 delta 共享，复用协议 REVIEW_OUTCOMES / REWORK_OUTCOMES 单源）。 */
+function buildStageActionLines(params: {
+  readonly stage: ProtocolTurnContext['stage'];
+  readonly isBlindTurn: boolean;
+  readonly effectiveAccess?: RunAccess;
+}): readonly string[] {
+  const { stage, isBlindTurn, effectiveAccess } = params;
+  if (stage === 'review') {
+    const header = isBlindTurn
+      ? '独立盲审完成后，报告末尾必须附带唯一顶层 ```ovsr-action``` JSON 围栏：'
+      : '评审续谈完成后，报告末尾仍须附带唯一顶层 ```ovsr-action``` JSON 围栏：';
+    return [
+      header,
+      ...REVIEW_OUTCOMES.map(
+        (outcome) => `- ${REVIEW_OUTCOME_LABELS[outcome]}：\`{"action":"complete","outcome":"${outcome}"}\``,
+      ),
+    ];
   }
-  return null;
-}
-
-/** 仅在非盲审 ask_reply 中解析数字 refs（#12 / 12），逐帖核验同案 Worker 可见性并转换为 ReplyPostLike。 */
-function collectReferencedPostsForAskReply(params: {
-  readonly caseDetail: CaseDetailView;
-  readonly allVisibleReplies: readonly PostView[];
-  readonly refs: readonly string[] | undefined;
-  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
-}): readonly ReplyPostLike[] {
-  const { caseDetail, allVisibleReplies, refs, isWorkerHidden } = params;
-  if (!refs || refs.length === 0) return [];
-  const postById = new Map<number, PostView>();
-  for (const p of caseDetail.posts) postById.set(p.id, p);
-  for (const p of allVisibleReplies) {
-    if (!postById.has(p.id)) postById.set(p.id, p);
+  if (stage === 'rework') {
+    if (effectiveAccess === 'read') {
+      const readOutcomes = REWORK_OUTCOMES.filter((outcome) => outcome !== 'changed');
+      return [
+        `当前为返工阶段只读续谈（不得修改代码或声称已提交补丁），报告末尾仍须附带唯一顶层 \`\`\`ovsr-action\`\`\` JSON 围栏以通过阶段校验（合法枚举：${REWORK_OUTCOMES.join(' / ')}；只读续谈推荐 \`disputed\` 或 \`no_change\`）：`,
+        ...readOutcomes.map(
+          (outcome) => `- ${REWORK_OUTCOME_LABELS[outcome]}：\`{"action":"complete","outcome":"${outcome}"}\``,
+        ),
+      ];
+    }
+    return [
+      '返工完成后，报告末尾必须附带唯一顶层 ```ovsr-action``` JSON 围栏：',
+      ...REWORK_OUTCOMES.map(
+        (outcome) => `- ${REWORK_OUTCOME_LABELS[outcome]}：\`{"action":"complete","outcome":"${outcome}"}\``,
+      ),
+    ];
   }
-
-  const out: ReplyPostLike[] = [];
-  const seenRefIds = new Set<number>();
-  const emittedPostIds = new Set<number>();
-  const pushUnique = (item: ReplyPostLike): void => {
-    if (isWorkerHidden(item.id)) return;
-    if (typeof item.id === 'number' && Number.isSafeInteger(item.id) && item.id > 0) {
-      if (emittedPostIds.has(item.id)) return;
-      emittedPostIds.add(item.id);
+  if (stage === 'implement') {
+    if (effectiveAccess === 'read') {
+      return [
+        '当前为实现阶段只读续谈（不得修改代码或声称已提交补丁），报告末尾若需显式完成请附带唯一顶层 ```ovsr-action``` JSON 围栏，仅输出 `{"action":"complete"}`（切勿附带 outcome）。',
+      ];
     }
-    out.push(item);
-  };
-  const appendPost = (post: PostView | undefined): void => {
-    if (!post || post.kind === 'control' || isPostBlindOrHidden(post) || isWorkerHidden(post.id)) return;
-    if (post.kind === 'reply' || post.kind === 'delivery') {
-      pushUnique(toReplyPostLike(post));
-    } else if (post.kind === 'question' || post.kind === 'note') {
-      const text = postTextSummaryForRef(post);
-      if (text) {
-        pushUnique({
-          id: post.id,
-          fromMember: post.fromMember ?? undefined,
-          text,
-          payload: post.payload,
-        });
-      }
-    }
-  };
-
-  for (const rawRef of refs) {
-    const m = NUMERIC_REF_RE.exec(rawRef);
-    if (!m) continue;
-    const postId = Number.parseInt(m[1]!, 10);
-    if (!Number.isSafeInteger(postId) || postId <= 0 || seenRefIds.has(postId)) continue;
-    seenRefIds.add(postId);
-    if (seenRefIds.size > ASK_REPLY_MAX_NUMERIC_REFS) break;
-
-    const post = postById.get(postId);
-    if (!post || post.kind === 'control' || isPostBlindOrHidden(post) || isWorkerHidden(post.id)) continue;
-
-    if (post.kind === 'gather') {
-      const rawIds = post.payload['replyPostIds'];
-      let expandedFromIds = false;
-      if (Array.isArray(rawIds) && rawIds.length > 0) {
-        for (const rawRid of rawIds) {
-          if (typeof rawRid !== 'number' || !Number.isSafeInteger(rawRid) || rawRid <= 0) continue;
-          const child = postById.get(rawRid);
-          if (child && !isPostBlindOrHidden(child) && !isWorkerHidden(child.id) && child.kind !== 'control') {
-            appendPost(child);
-            expandedFromIds = true;
-          }
-        }
-      }
-      if (!expandedFromIds && post.refPostId && !isWorkerHidden(post.refPostId)) {
-        for (const rep of allVisibleReplies) {
-          if (rep.refPostId === post.refPostId && !isPostBlindOrHidden(rep) && !isWorkerHidden(rep.id)) {
-            pushUnique(toReplyPostLike(rep));
-            expandedFromIds = true;
-          }
-        }
-      }
-      if (!expandedFromIds && Array.isArray(post.payload['replies'])) {
-        for (const entry of post.payload['replies']) {
-          const liked = embeddedGatherReplyToLike(entry);
-          if (liked && !isWorkerHidden(liked.id)) pushUnique(liked);
-        }
-      }
-      continue;
-    }
-
-    appendPost(post);
+    return [
+      '初次实现完工时，报告末尾请附带唯一顶层 ```ovsr-action``` JSON 围栏，仅输出 `{"action":"complete"}`（切勿附带 outcome）。',
+    ];
   }
-  return out;
+  if (stage === 'salon_turn') {
+    return [
+      '公开轮发言结束时，若认为本议题已可收敛，必须在报告末尾附带唯一顶层 ```ovsr-action``` JSON 围栏：`{"action":"complete"}`（切勿附带 outcome；仅在正文以自然语言表示同意或裸 JSON 均不计票）；若继续讨论则省略该围栏或输出其他动作。',
+    ];
+  }
+  return [];
 }
 
 function buildActionGuide(params: {
@@ -223,36 +113,47 @@ function buildActionGuide(params: {
   readonly isInlineChild: boolean;
   readonly inlinePeerActive: boolean;
   readonly allowedAskTargets: readonly string[];
-}): StaticGuideInput | null {
-  const { stage, via, member, isBlindTurn, isInlineChild, inlinePeerActive, allowedAskTargets } = params;
-  const lines: string[] = [];
+  readonly mode?: 'full' | 'delta';
+  readonly effectiveAccess?: RunAccess;
+}): { readonly label: string; readonly text: string } | null {
+  const {
+    stage,
+    via,
+    member,
+    isBlindTurn,
+    isInlineChild,
+    inlinePeerActive,
+    allowedAskTargets,
+    mode = 'full',
+    effectiveAccess,
+  } = params;
 
-  if (stage === 'review' && isBlindTurn) {
-    lines.push(
-      '独立盲审完成后，报告末尾必须附带唯一顶层 ```ovsr-action``` JSON 围栏：',
-      '- 通过：`{"action":"complete","outcome":"approve"}`',
-      '- 退回修改：`{"action":"complete","outcome":"changes_requested"}`',
-      '- 证据不足无法验证：`{"action":"complete","outcome":"unverified"}`',
-    );
-  } else if (stage === 'rework' && via !== 'ask_reply') {
-    lines.push(
-      '返工完成后，报告末尾附带唯一顶层 ```ovsr-action``` JSON 围栏：',
-      '- 已完成修改：`{"action":"complete","outcome":"changed"}`',
-      '- 存在争议需裁决：`{"action":"complete","outcome":"disputed"}`',
-      '- 确认无需变更：`{"action":"complete","outcome":"no_change"}`',
-    );
-  } else if (stage === 'implement' && via !== 'ask_reply') {
-    lines.push('初次实现完工时末尾仅输出 `{"action":"complete"}`（切勿附带 outcome）。');
-  } else if (stage === 'salon_turn' && via !== 'ask_reply') {
-    lines.push(
-      '公开轮发言结束时，若认为本议题已可收敛请显式输出 `{"action":"complete"}`；若继续讨论则省略或输出其他动作。',
-    );
+  // 严格优先分流 1：轮内子 Run 仅保留只读答疑与深度 1 限制，绝不注入 ask_human、交接或任何阶段完成动作
+  if (isInlineChild) {
+    return {
+      label: '协作动作规范',
+      text: '当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer、handover 或 ask_human。',
+    };
   }
 
-  const isDepth0 = via !== 'ask_reply' && via !== 'handover';
-  if (isBlindTurn) {
-    // 盲审回合（review / salon_blind / 盲 consult）严格隔离协作者名册与临时直连指引
-  } else if (isDepth0) {
+  // 严格优先分流 2：非轮内 ask_reply 不注入父阶段 complete/outcome，保留深度 1 禁嵌套与 ask_human
+  if (via === 'ask_reply') {
+    return {
+      label: '协作动作规范',
+      text: [
+        '当前为深度 1 只读答疑回合，禁止继续发起 ask_peer 或 handover。',
+        ASK_HUMAN_ACTION_HINT,
+      ].join('\n'),
+    };
+  }
+
+  // 严格优先分流 3：按 stage 与 effectiveAccess 装配阶段动作指引
+  const lines: string[] = [...buildStageActionLines({ stage, isBlindTurn, effectiveAccess })];
+
+  if (via === 'handover') {
+    lines.push('当前为深度 1 接手回合，禁止继续发起 ask_peer 或 handover。');
+  } else if (mode === 'full' && !isBlindTurn) {
+    // 盲审回合严格隔离协作者名册与直连指引；delta 续聊省略重复的长名单，仅保留阶段与人工出口约束
     if (inlinePeerActive && allowedAskTargets.length > 0) {
       lines.push(
         `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询（问题应尽量自足，必要时通过 refs 附文件路径或 #postId）。`,
@@ -268,196 +169,13 @@ function buildActionGuide(params: {
         `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${member.canHandover.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
       );
     }
-  } else if (isInlineChild) {
-    lines.push('当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer、handover 或 ask_human。');
-  } else {
-    lines.push('当前为深度 1 只读/接手回合，禁止继续发起 ask_peer 或 handover。');
   }
 
-  // 全部非轮内回合均受状态机支持 ask_human（含盲审回合，且不暴露协作者名册）；轮内子 Run 不推进 Case，禁止下发 ask_human
-  if (!isInlineChild) {
-    lines.push(ASK_HUMAN_ACTION_HINT);
-  }
+  // 全部非轮内回合均受状态机支持 ask_human（含盲审回合，且不暴露协作者名册）
+  lines.push(ASK_HUMAN_ACTION_HINT);
 
   if (lines.length === 0) return null;
   return { label: '协作动作规范', text: lines.join('\n') };
-}
-
-function findDeliveryForReview(
-  caseDetail: CaseDetailView,
-  turnContext: ProtocolTurnContext | undefined,
-  isWorkerHidden: (postId: number | undefined | null) => boolean,
-): DeliveryContextLike | null {
-  const targetId = turnContext?.deliveryPostId ?? (caseDetail.currentV > 0 ? caseDetail.currentV : undefined);
-  if (!targetId || isWorkerHidden(targetId)) return null;
-  const post = caseDetail.posts.find((p) => p.id === targetId && p.kind === 'delivery');
-  if (!post || isWorkerHidden(post.id)) return null;
-  return {
-    sourceRunId: post.sourceRunId ?? undefined,
-    payload: post.payload,
-  };
-}
-
-/** 按单个 gather 广播精确解析选中答卷（replyPostIds 优先 -> 独立 reply -> 历史仅内嵌 payload.replies）。 */
-function resolveGatherBroadcastReplies(params: {
-  readonly gatherPost: PostView;
-  readonly postById: ReadonlyMap<number, PostView>;
-  readonly allVisibleReplies: readonly PostView[];
-  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
-}): readonly ReplyPostLike[] {
-  const { gatherPost, postById, allVisibleReplies, isWorkerHidden } = params;
-  const rawIds = gatherPost.payload['replyPostIds'];
-  if (Array.isArray(rawIds) && rawIds.length > 0) {
-    const selected: ReplyPostLike[] = [];
-    const seen = new Set<number>();
-    for (const rawId of rawIds) {
-      if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0 || seen.has(rawId)) continue;
-      seen.add(rawId);
-      const post = postById.get(rawId);
-      if (post && !post.hidden && !post.blindPending && !isWorkerHidden(post.id)) {
-        selected.push(toReplyPostLike(post));
-      }
-    }
-    return selected;
-  }
-
-  const standalone = gatherPost.refPostId
-    ? allVisibleReplies
-        .filter(
-          (p) =>
-            p.refPostId === gatherPost.refPostId &&
-            !p.hidden &&
-            !p.blindPending &&
-            !isWorkerHidden(p.id),
-        )
-        .map(toReplyPostLike)
-    : [];
-  if (standalone.length > 0) {
-    return standalone;
-  }
-
-  // 兼容样本 B 等仅在 gather.payload.replies 保存公开评审意见的历史案（保留无有效 postId 的答卷）
-  const embeddedRaw = gatherPost.payload['replies'];
-  if (Array.isArray(embeddedRaw) && embeddedRaw.length > 0) {
-    return embeddedRaw
-      .map((entry) => embeddedGatherReplyToLike(entry))
-      .filter((item): item is ReplyPostLike => item !== null && !isWorkerHidden(item.id));
-  }
-  return [];
-}
-
-function collectVisibleRepliesForTurn(params: {
-  readonly caseDetail: CaseDetailView;
-  readonly allVisibleReplies: readonly PostView[];
-  readonly stage: ProtocolTurnContext['stage'];
-  readonly via?: ProtocolTurnContext['via'];
-  readonly turnContext?: ProtocolTurnContext;
-  readonly runInput: Record<string, unknown>;
-  readonly isFormalBlind: boolean;
-  readonly workerVis: BlindVisibilityContext;
-  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
-}): readonly ReplyPostLike[] {
-  const { caseDetail, allVisibleReplies, stage, via, turnContext, runInput, isFormalBlind, workerVis, isWorkerHidden } = params;
-
-  // ask_return：优先透出对应 askPostId 的已公开 ask_gather 回复（合法发起 ask_peer 的回合绝非正式盲审）
-  if (via === 'ask_return') {
-    const askPostId =
-      typeof runInput['askPostId'] === 'number'
-        ? runInput['askPostId']
-        : turnContext?.solicitPostId;
-    if (askPostId) {
-      return allVisibleReplies
-        .filter((p) => p.refPostId === askPostId && !p.hidden && !p.blindPending && !isWorkerHidden(p.id))
-        .map(toReplyPostLike);
-    }
-  }
-
-  // 硬隔离：正式盲审（正式 review / salon_blind / 盲 consult）绝不透出其他成员回复或临时问询！
-  if (isFormalBlind) {
-    return [];
-  }
-
-  // ask_reply：默认不注入无关历史；仅按显式数字 refs（#N/N）展开同案 Worker 可见非控制帖
-  if (via === 'ask_reply') {
-    return collectReferencedPostsForAskReply({
-      caseDetail,
-      allVisibleReplies,
-      refs: readStringArray(runInput['refs']),
-      isWorkerHidden,
-    });
-  }
-
-  const postById = new Map<number, PostView>();
-  for (const p of caseDetail.posts) postById.set(p.id, p);
-  for (const p of allVisibleReplies) {
-    if (!postById.has(p.id)) postById.set(p.id, p);
-  }
-
-  // rework：精确消费广播 gather 选中集（杜绝被替代旧答卷混入返工）与历史仅内嵌 replies 兼容路径
-  if (stage === 'rework') {
-    const broadcastId =
-      turnContext?.broadcastPostId ??
-      (typeof runInput['broadcastPostId'] === 'number' ? runInput['broadcastPostId'] : undefined);
-    const gatherPost = broadcastId
-      ? caseDetail.posts.find((p) => p.id === broadcastId && p.kind === 'gather')
-      : [...caseDetail.posts]
-          .reverse()
-          .find((p) => p.kind === 'gather' && p.payload['kind'] !== 'ask_gather');
-    return gatherPost
-      ? resolveGatherBroadcastReplies({ gatherPost, postById, allVisibleReplies, isWorkerHidden })
-      : [];
-  }
-
-  // salon_turn / 持久非盲 consult 续聊：按真实时间线合并广播选中集与公开回复（保序防旧发言挤出最新广播），并显式过滤未广播盲卷
-  if (stage === 'salon_turn' || stage === 'consult') {
-    const latestGatherBySolicit = new Map<number, PostView>();
-    for (const p of caseDetail.posts) {
-      if (p.kind !== 'gather' || p.payload['kind'] === 'ask_gather' || p.refPostId === null) continue;
-      latestGatherBySolicit.set(p.refPostId, p);
-    }
-
-    const timeline: Array<{ readonly order: number; readonly subOrder: number; readonly item: ReplyPostLike }> = [];
-    const orderedGathers = [...latestGatherBySolicit.values()].sort((a, b) => a.id - b.id);
-    for (const gatherPost of orderedGathers) {
-      if (gatherPost.refPostId !== null && workerVis.unpublishedSolicitIds.has(gatherPost.refPostId)) {
-        continue;
-      }
-      const selected = resolveGatherBroadcastReplies({
-        gatherPost,
-        postById,
-        allVisibleReplies,
-        isWorkerHidden,
-      });
-      for (let idx = 0; idx < selected.length; idx += 1) {
-        timeline.push({ order: gatherPost.id, subOrder: idx, item: selected[idx]! });
-      }
-    }
-
-    for (const p of allVisibleReplies) {
-      if (p.hidden || p.blindPending || isWorkerHidden(p.id)) continue;
-      if (p.refPostId !== null) {
-        if (workerVis.unpublishedSolicitIds.has(p.refPostId)) continue;
-        if (latestGatherBySolicit.has(p.refPostId)) continue;
-      }
-      timeline.push({ order: p.id, subOrder: 0, item: toReplyPostLike(p) });
-    }
-
-    timeline.sort((a, b) => a.order - b.order || a.subOrder - b.subOrder);
-    const result: ReplyPostLike[] = [];
-    const seenIds = new Set<number>();
-    for (const entry of timeline) {
-      const id = entry.item.id;
-      if (typeof id === 'number') {
-        if (seenIds.has(id)) continue;
-        seenIds.add(id);
-      }
-      result.push(entry.item);
-    }
-
-    return result;
-  }
-
-  return [];
 }
 
 /**
@@ -609,26 +327,31 @@ export function buildMultiMemberPromptBundle(params: {
           deltaChain.deliveredSourceKeys.has(`${caseSourceRunId}:${caseSourceMode}`))),
   );
 
+  const effectiveAccess =
+    params.access ??
+    (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
+
   const staticGuides: StaticGuideInput[] = [];
-  const actionGuide = buildActionGuide({
-    stage,
-    via,
-    member,
-    isBlindTurn: isFormalBlind,
-    isInlineChild,
-    inlinePeerActive: params.inlinePeerActive,
-    allowedAskTargets: params.allowedAskTargets,
-  });
-  if (actionGuide) staticGuides.push(actionGuide);
+  const fullActionGuide = !isDelta
+    ? buildActionGuide({
+        stage,
+        via,
+        member,
+        isBlindTurn: isFormalBlind,
+        isInlineChild,
+        inlinePeerActive: params.inlinePeerActive,
+        allowedAskTargets: params.allowedAskTargets,
+        mode: 'full',
+        effectiveAccess,
+      })
+    : null;
+  if (fullActionGuide) staticGuides.push(fullActionGuide);
 
   const priorityReplyPostId =
     (via === 'ask_return' || stage === 'salon_turn' || stage === 'consult') && replies.length > 0
       ? [...replies].reverse().find((r) => typeof r.id === 'number')?.id
       : undefined;
 
-  const effectiveAccess =
-    params.access ??
-    (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -681,20 +404,41 @@ export function buildMultiMemberPromptBundle(params: {
   } else if (typeof runInput['resumeMessage'] === 'string' && runInput['resumeMessage'].trim().length > 0) {
     instructionParts.push(`[协调者补充指令]\n${runInput['resumeMessage'].trim()}`);
   } else if (isDelta) {
-    instructionParts.push(
-      stage === 'rework'
-        ? '请基于以上新增评审意见与本轮上下文继续修订并交付更新。'
-        : '请基于以上新增材料继续本轮协作。',
-    );
+    if (effectiveAccess === 'read') {
+      instructionParts.push(
+        stage === 'rework' || stage === 'implement'
+          ? '当前为只读续谈，不得修改代码或声称已提交补丁；请基于以上新增材料继续讨论或回应。'
+          : '请基于以上新增材料继续本轮只读协作。',
+      );
+    } else {
+      instructionParts.push(
+        stage === 'rework'
+          ? '请基于以上新增评审意见与本轮上下文继续修订并交付更新。'
+          : '请基于以上新增材料继续本轮协作。',
+      );
+    }
   } else if (wrappedCase.length > 0) {
     instructionParts.push('请按以上委托简报与协作上下文完成本轮任务。');
   } else {
     instructionParts.push(params.brief);
   }
 
-  // delta 模式省略静态协作指南时，仍须向非轮内回合透出简洁 ask_human 指引，防止持久续聊丢失人工裁决出口
-  if (isDelta && !isInlineChild) {
-    instructionParts.push(ASK_HUMAN_ACTION_HINT);
+  // delta 模式保持 omitStaticGuides: true，经单源 buildActionGuide 追加本阶段动作指引（含优先级分流与 ask_human）
+  if (isDelta) {
+    const deltaActionGuide = buildActionGuide({
+      stage,
+      via,
+      member,
+      isBlindTurn: isFormalBlind,
+      isInlineChild,
+      inlinePeerActive: params.inlinePeerActive,
+      allowedAskTargets: params.allowedAskTargets,
+      mode: 'delta',
+      effectiveAccess,
+    });
+    if (deltaActionGuide && deltaActionGuide.text.trim().length > 0) {
+      instructionParts.push(`[${deltaActionGuide.label}]\n${deltaActionGuide.text}`);
+    }
   }
 
   const instructionText = instructionParts.join('\n\n');

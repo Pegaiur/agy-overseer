@@ -146,7 +146,10 @@ export const CASE_RESUME_PROPERTIES = Object.freeze({
   message: Object.freeze({ type: 'string', minLength: 1, maxLength: 16384 }),
   extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32 }),
   targetMembers: Object.freeze({ type: 'array', minItems: 1, maxItems: 8, items: Object.freeze({ type: 'string' }) }),
-  reason: Object.freeze({ type: 'string' }),
+  reason: Object.freeze({
+    type: 'string',
+    description: '可选续轮原因说明（非空字符串，保存前仅去首尾空白；补充指令正文请填 message）。',
+  }),
 });
 
 export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
@@ -202,7 +205,10 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         requestId: Object.freeze({ type: 'string', minLength: 1 }),
         caseId: Object.freeze({ type: 'string', minLength: 1 }),
         expectedRevision: Object.freeze({ type: 'integer', minimum: 1 }),
-        reason: Object.freeze({ type: 'string' }),
+        reason: Object.freeze({
+          type: 'string',
+          description: '可选暂停原因短令牌（去首尾空白后须为 1–128 字符、无内部空白与控制字符，如 manual_pause；省略或纯空白默认 manual_pause，其他非法值归一为 paused）。',
+        }),
       }),
       required: Object.freeze(['action', 'requestId', 'caseId', 'expectedRevision']),
       additionalProperties: false,
@@ -220,8 +226,14 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         requestId: Object.freeze({ type: 'string', minLength: 1 }),
         caseId: Object.freeze({ type: 'string', minLength: 1 }),
         expectedRevision: Object.freeze({ type: 'integer', minimum: 1 }),
-        reason: Object.freeze({ type: 'string' }),
-        summary: Object.freeze({ type: 'string' }),
+        reason: Object.freeze({
+          type: 'string',
+          description: '可选闭案原因短令牌（去首尾空白后须为 1–128 字符、无内部空白与控制字符，如 manual_close、review_complete；非法或省略将归一为 manual_close；自然语言闭案说明请写入 summary）。',
+        }),
+        summary: Object.freeze({
+          type: 'string',
+          description: '可选自然语言闭案总结与交付结论说明（自由文本，记录于控制回执与闭案帖子中）。',
+        }),
         acceptVersion: Object.freeze({ anyOf: Object.freeze([{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }]) }),
         reviewId: Object.freeze({ anyOf: Object.freeze([{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }]) }),
       }),
@@ -250,7 +262,7 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
 const PROJECTION_ENUM = Object.freeze({
   type: 'string',
   enum: ['compact', 'full'],
-  description: '返回投影级别（compact 紧凑摘要 / full 完整摘要；projection 与 detail 语义等价；适用视图：list / case_list / case_detail）。',
+  description: '返回投影级别（compact 紧凑摘要 / full 完整摘要；projection 与 detail 语义等价；适用视图：projects / list / case_list / case_detail；projects 默认 full，compact 省略 workspaces 明细）。',
 });
 
 export const QUERY_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({

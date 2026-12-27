@@ -125,7 +125,7 @@ export interface SelectedReport {
 
 ## 分波清单
 
-- [ ] **Wave 1 · P0 止血：Delta 阶段指引单源、Projects 紧凑投影与 Schema/Skill 纠偏**
+- [x] **Wave 1 · P0 止血：Delta 阶段指引单源、Projects 紧凑投影与 Schema/Skill 纠偏**
   - 生产改动：`packages/sidecar/src/case-prompt.ts`、`packages/protocol/src/query-views.ts`、`packages/protocol/src/tool-schemas.ts`、`packages/sidecar/src/service-query.ts`、`packages/store/src/queries-views.ts` + 新增 `packages/store/src/queries-projects.ts`（拟新增）、`plugin/skills/overseer/SKILL.md`、`plugin/rules/AGENTS.md`。
   - 测试回归：新增 `tests/integration/delta-action-guide.test.ts`（拟新增），扩展 `tests/integration/v5-compat-and-legacy-guard.test.ts`。
   - 门禁与收口：全量离线验证通过 + 异构独立盲审（`gpt-expert`）收口 P0/P1 + 独立提交。

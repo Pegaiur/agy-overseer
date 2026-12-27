@@ -253,6 +253,7 @@ export async function handleFullQueryView(params: {
         ...store.queryProjectsView({
           projectId: asOptStr(input['projectId']),
           projectPath,
+          detail: detailMode,
           includeActivity: asOptBool(input['includeActivity']),
           includeWorkers,
           workersSnapshot,

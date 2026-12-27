@@ -11,6 +11,8 @@ import {
   ContractError,
   ERROR_CODES,
   OVERSEER_VERSION,
+  QUERY_PROJECTION_VIEWS,
+  QUERY_VIEW_ALLOWED_KEYS,
 } from '@ovsr/protocol';
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
@@ -18,7 +20,11 @@ import {
   createRuntimeLayout,
   decodeLocalPathOrFileUri,
   drainLegacySidecar,
+  probeWorkspace,
 } from '@ovsr/platform';
+import { openStore } from '@ovsr/store';
+import type { SqliteDatabaseLike } from '../../packages/store/src/db-types.ts';
+import { queryProjectsView } from '../../packages/store/src/queries-projects.ts';
 import {
   DriverRegistry,
   type DriverAdapter,
@@ -161,10 +167,39 @@ test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPa
   assert.ok(queryDef.inputSchema.properties?.['projectPath']);
   assert.ok(queryDef.inputSchema.properties?.['projection']);
   assert.ok(queryDef.inputSchema.properties?.['detail']);
+  assert.ok(String(queryDef.inputSchema.properties?.['projection']?.['description'] ?? '').includes('projects'));
   assert.equal(queryDef.inputSchema.additionalProperties, false);
+  assert.ok(QUERY_PROJECTION_VIEWS.has('projects'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('detail'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('projection'));
 
   const caseDef = byName.get('overseer_case')!;
   assert.equal(caseDef.inputSchema.oneOf?.length, 5);
+  const closeBranch = caseDef.inputSchema.oneOf?.find(
+    (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'close',
+  );
+  const pauseBranch = caseDef.inputSchema.oneOf?.find(
+    (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'pause',
+  );
+  const resumeBranch = caseDef.inputSchema.oneOf?.find(
+    (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'resume',
+  );
+  const closeReasonDesc = String(
+    (closeBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
+  );
+  const closeSummaryDesc = String(
+    (closeBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['summary']?.['description'] ?? '',
+  );
+  const pauseReasonDesc = String(
+    (pauseBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
+  );
+  const resumeReasonDesc = String(
+    (resumeBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
+  );
+  assert.ok(closeReasonDesc.includes('manual_close') && closeReasonDesc.includes('summary'));
+  assert.ok(closeSummaryDesc.includes('自然语言'));
+  assert.ok(pauseReasonDesc.includes('manual_pause') && pauseReasonDesc.includes('paused'));
+  assert.ok(resumeReasonDesc.includes('仅去首尾空白'));
 
   const stopDef = byName.get('overseer_stop')!;
   assert.ok(stopDef.inputSchema.properties?.['runId']);
@@ -199,7 +234,7 @@ test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPa
   assert.equal(swNorm.op, 'dispatch');
   assert.equal(swNorm.payload['brief'], 'submit via prompt');
 
-  // query projection / projectPath 兼容与冲突拦截
+  // query projection / projectPath 兼容与冲突拦截（含 projects 紧凑投影）
   const qNorm = validateQueryInput({
     view: 'list',
     projectPath: '/tmp/a',
@@ -209,6 +244,26 @@ test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPa
   assert.equal(qNorm['projectPath'], '/tmp/a');
   assert.equal('projection' in qNorm, false);
 
+  const qProjCompact = validateQueryInput({
+    view: 'projects',
+    projection: 'compact',
+    includeWorkers: true,
+  });
+  assert.equal(qProjCompact['detail'], 'compact');
+  assert.equal('projection' in qProjCompact, false);
+
+  const qProjSame = validateQueryInput({
+    view: 'projects',
+    detail: 'compact',
+    projection: 'compact',
+  });
+  assert.equal(qProjSame['detail'], 'compact');
+
+  assert.throws(
+    () => validateQueryInput({ view: 'projects', detail: 'compact', projection: 'full' }),
+    (err: unknown) =>
+      err instanceof InvalidParamsError && err.details?.['reason'] === 'conflicting_projection_detail',
+  );
   assert.throws(
     () => validateQueryInput({ view: 'list', detail: 'compact', projection: 'full' }),
     InvalidParamsError,
@@ -345,6 +400,55 @@ test('端到端 Sidecar + MCP：prompt / file:// projectPath / projection 贯通
     assert.equal(projCold.data.projects.length, 0);
     assert.equal(projCold.data.workspaces.length, 0);
     assert.ok(Array.isArray(projCold.data.workers));
+
+    // 4b. projects 紧凑投影（无筛选 / 筛选 / 冷目录 / 双参冲突）
+    const projCompactAll = await callTool(601, 'overseer_query', {
+      view: 'projects',
+      projection: 'compact',
+      includeWorkers: true,
+    });
+    assert.equal(projCompactAll.ok, true, JSON.stringify(projCompactAll));
+    assert.equal(projCompactAll.data.projects.length, 2);
+    assert.equal('workspaces' in projCompactAll.data, false, 'projects(compact) 必须省略 workspaces 键');
+    assert.equal('workspaceSummary' in projCompactAll.data, false, 'projects(compact) 严禁新增 workspaceSummary');
+    assert.equal('callerConversationId' in projCompactAll.data, true);
+    assert.ok(Array.isArray(projCompactAll.data.workers));
+
+    const projCompactA = await callTool(602, 'overseer_query', {
+      view: 'projects',
+      projectPath: pathToFileURL(repoA).href,
+      projection: 'compact',
+      includeActivity: true,
+      includeWorkers: true,
+    });
+    assert.equal(projCompactA.ok, true, JSON.stringify(projCompactA));
+    assert.equal('workspaces' in projCompactA.data, false);
+    assert.deepEqual(projCompactA.data.projects, projA.data.projects);
+    assert.equal(projCompactA.data.focusPath, projA.data.focusPath);
+    assert.equal(projCompactA.data.activeRuns, projA.data.activeRuns);
+    assert.equal(projCompactA.data.worktreeCount, projA.data.worktreeCount);
+
+    const projCompactCold = await callTool(603, 'overseer_query', {
+      view: 'projects',
+      projectPath: repoCold,
+      detail: 'compact',
+      includeWorkers: true,
+    });
+    assert.equal(projCompactCold.ok, true);
+    assert.equal(projCompactCold.data.projects.length, 0);
+    assert.equal('workspaces' in projCompactCold.data, false);
+    assert.ok(Array.isArray(projCompactCold.data.workers));
+
+    const projConflictResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 604,
+      method: 'tools/call',
+      params: {
+        name: 'overseer_query',
+        arguments: { view: 'projects', detail: 'compact', projection: 'full' },
+      },
+    });
+    assert.ok(projConflictResp?.error && projConflictResp.error.code === -32602);
 
     // 5. overseer_query(list / case_list / case_detail) + projectPath + projection
     const listA = await callTool(7, 'overseer_query', {
@@ -524,6 +628,141 @@ test('现役 v4.3.0 旧版 Sidecar 共存守卫：活跃 sidecar-ipc.json 与 si
     assert.equal(started.runtime.version, '5.4.0');
   } finally {
     await started.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('projects 轻量投影存储层契约：无筛选跳过 workspaces 扫描、SQL worktree 计数与 projectPath/projectId 筛选一致性', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-projects-compact-store-'));
+  const dbPath = path.join(tmpRoot, 'overseer-v4.sqlite');
+  const repoA = path.join(tmpRoot, 'repo-a');
+  const repoB = path.join(tmpRoot, 'repo-b');
+  const wtA1 = path.join(tmpRoot, 'wt-a-1');
+  const wtA2 = path.join(tmpRoot, 'wt-a-2');
+  const wtB1 = path.join(tmpRoot, 'wt-b-1');
+  for (const dir of [repoA, repoB, wtA1, wtA2, wtB1]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const store = await openStore(dbPath);
+  const sqliteMod = (await import('node:sqlite')) as unknown as {
+    DatabaseSync: new (p: string) => SqliteDatabaseLike & { close(): void };
+  };
+  let rawDb: (SqliteDatabaseLike & { close(): void }) | null = null;
+
+  try {
+    const wsA = await probeWorkspace(repoA);
+    const wsB = await probeWorkspace(repoB);
+    store.startCase({
+      requestId: 'req-proj-a',
+      projectId: 'proj-alpha',
+      projectRoot: repoA,
+      frozenCwd: repoA,
+      workspace: wsA,
+      title: 'alpha',
+      canonicalIntent: 'alpha-intent',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      access: 'read',
+      brief: 'alpha',
+      instanceId: 'sc-proj',
+      runId: 'run-proj-a',
+    });
+    store.startCase({
+      requestId: 'req-proj-b',
+      projectId: 'proj-beta',
+      projectRoot: repoB,
+      frozenCwd: repoB,
+      workspace: wsB,
+      title: 'beta',
+      canonicalIntent: 'beta-intent',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      access: 'read',
+      brief: 'beta',
+      instanceId: 'sc-proj',
+      runId: 'run-proj-b',
+    });
+
+    rawDb = new sqliteMod.DatabaseSync(dbPath);
+    const insertWs = rawDb.prepare(
+      `INSERT INTO workspaces (id, checkout_key, checkout_root, repo_key, kind, lifecycle_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'worktree', ?, '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+    );
+    insertWs.run('ws-wt-a1', `wt:${wtA1}`, wtA1, `local:${repoA}`, JSON.stringify({ sourceCheckoutRoot: repoA, worktreeCwd: wtA1 }));
+    insertWs.run('ws-wt-a2', `wt:${wtA2}`, wtA2, `local:${repoA}`, JSON.stringify({ sourceCheckoutRoot: repoA, worktreeCwd: wtA2 }));
+    insertWs.run('ws-wt-b1', `wt:${wtB1}`, wtB1, `local:${repoB}`, JSON.stringify({ sourceCheckoutRoot: repoB, worktreeCwd: wtB1 }));
+
+    const preparedSqls: string[] = [];
+    const spyDb: SqliteDatabaseLike = {
+      exec: (sql) => rawDb!.exec(sql),
+      prepare: (sql) => {
+        preparedSqls.push(sql);
+        return rawDb!.prepare(sql);
+      },
+      close: () => rawDb!.close(),
+    };
+
+    // 1. 无筛选无 includeActivity 的 compact：完全跳过 workspaces 表查询且省略 workspaces 键
+    preparedSqls.length = 0;
+    const compactIdle = queryProjectsView(spyDb, { detail: 'compact' });
+    assert.equal(compactIdle.projects.length, 2);
+    assert.equal('workspaces' in compactIdle, false);
+    assert.equal(
+      preparedSqls.some((sql) => /\bFROM\s+workspaces\b/i.test(sql)),
+      false,
+      '无筛选无 includeActivity 时必须完全跳过 workspaces 表读取',
+    );
+
+    // 2. 无筛选有 includeActivity 的 compact：仅走 SQL COUNT(*) WHERE kind = 'worktree'，不扫全表
+    preparedSqls.length = 0;
+    const compactAct = queryProjectsView(spyDb, { detail: 'compact', includeActivity: true });
+    const compactActSqls = [...preparedSqls];
+    const fullAct = queryProjectsView(spyDb, { detail: 'full', includeActivity: true });
+    assert.equal('workspaces' in compactAct, false);
+    assert.equal(fullAct.workspaces?.length, 5);
+    assert.equal(compactAct.worktreeCount, 3);
+    assert.equal(compactAct.worktreeCount, fullAct.worktreeCount);
+    assert.deepEqual(compactAct.worktreeBuffer, fullAct.worktreeBuffer);
+    assert.equal(compactAct.activeRuns, fullAct.activeRuns);
+    assert.ok(
+      compactActSqls.some((sql) => /SELECT\s+COUNT\(\*\).*FROM\s+workspaces\s+WHERE\s+kind\s*=\s*'worktree'/i.test(sql)),
+      '无筛选有 includeActivity 时应走 SQL COUNT(*) WHERE kind = worktree',
+    );
+    assert.equal(
+      compactActSqls.some((sql) => /SELECT\s+\*\s+FROM\s+workspaces/i.test(sql)),
+      false,
+      '无筛选有 includeActivity 的 compact 不应执行 SELECT * FROM workspaces',
+    );
+
+    // 3. projectPath（含主仓与 worktree 路径）与 projectId 筛选：compact 与 full 计数 100% 一致
+    for (const filter of [
+      { projectPath: repoA },
+      { projectPath: wtA1 },
+      { projectId: 'proj-alpha' },
+      { projectId: 'proj-beta' },
+      { projectId: 'proj-nonexistent' },
+    ] as const) {
+      const c = queryProjectsView(spyDb, { ...filter, detail: 'compact', includeActivity: true });
+      const f = queryProjectsView(spyDb, { ...filter, detail: 'full', includeActivity: true });
+      assert.equal('workspaces' in c, false);
+      assert.deepEqual(c.projects, f.projects, `筛选 ${JSON.stringify(filter)} projects 必须与 full 一致`);
+      assert.equal(c.worktreeCount, f.worktreeCount, `筛选 ${JSON.stringify(filter)} worktreeCount 必须与 full 一致`);
+      assert.equal(c.activeCases, f.activeCases);
+      assert.equal(c.activeRuns, f.activeRuns);
+      assert.equal(c.focusPath, f.focusPath);
+    }
+    assert.equal(
+      queryProjectsView(spyDb, { projectId: 'proj-alpha', detail: 'compact', includeActivity: true }).worktreeCount,
+      2,
+    );
+    assert.equal(
+      queryProjectsView(spyDb, { projectId: 'proj-beta', detail: 'compact', includeActivity: true }).worktreeCount,
+      1,
+    );
+  } finally {
+    rawDb?.close();
+    store.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
