@@ -1,7 +1,10 @@
 // tests/integration/ui-react-grid-popover.test.ts — Wave 2 统一多列网格与全宽锚定 Popover 集成回归测试
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type {
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
@@ -89,7 +92,7 @@ function makeGridApp(opts: {
   };
 }
 
-test('1. 活跃跨会话平铺且本会话在 mixed/cases/runs 下始终严格置顶', async () => {
+test('1. 活跃按根会话聚类为单列宽卡片且本会话在 mixed/cases/runs 下始终严格置顶', async () => {
   const env = createReactDomTestEnv(1200);
   const currConv = 'conv-curr-top-1111';
   const sibConv = 'conv-sib-urgent-2222';
@@ -131,18 +134,18 @@ test('1. 活跃跨会话平铺且本会话在 mixed/cases/runs 下始终严格�
       await waitForDomCondition(
         () =>
           env.root.querySelector('[data-renderer="react19"]')?.getAttribute('data-view-mode') === viewMode &&
-          env.root.querySelectorAll('[data-active-grid="true"] [data-card-eyebrow]').length === 3,
-        `${viewMode} 渲染 3 张活跃平铺卡`,
+          env.root.querySelectorAll('[data-active-grid="true"] [data-active-lane]').length === 3,
+        `${viewMode} 渲染 3 张活跃单列宽会话卡`,
       );
-      const eyebrows = env.root.querySelectorAll('[data-active-grid="true"] [data-card-eyebrow]');
+      const laneCards = env.root.querySelectorAll('[data-active-grid="true"] [data-active-lane]');
       assert.deepEqual(
-        eyebrows.map((el) => el.getAttribute('data-card-eyebrow')),
+        laneCards.map((el) => el.getAttribute('data-active-lane')),
         [`conv:${currConv}`, `conv:${sibConv}`, 'unknown'],
         `${viewMode} 必须严格本会话置顶 → 其他 OVSR → 其他记录`,
       );
-      assert.equal(eyebrows[0]!.getAttribute('data-current-conv'), 'true');
-      assert.ok(eyebrows[0]!.collectText().includes('本会话'));
-      assert.ok(eyebrows[1]!.collectText().includes('OVSR') && eyebrows[1]!.collectText().includes('#conv-sib'));
+      assert.equal(laneCards[0]!.getAttribute('data-current-conv'), 'true');
+      assert.ok(laneCards[0]!.collectText().includes('本会话'));
+      assert.ok(laneCards[1]!.collectText().includes('OVSR') && laneCards[1]!.collectText().includes('#conv-sib'));
     }
   } finally {
     cleanup?.();
@@ -337,9 +340,8 @@ test('3. 双向钻取保锚：single 母 Case 钻入子 Run 母卡不消失 + �
       '多 Run single 钻入较新子 Run 后关闭仍须精准归还至原入口 run-single-old',
     );
 
-    // 3c. 折叠历史第 7 条 -> 收回 recent -> 钻入未加载子 Run，历史泳道与第 7 条母卡均保活
-    env.root.querySelector(`button[data-action="toggle-history-lane"][data-lane-key="conv:${olderConv}"]`)!.click();
-    await waitForDomCondition(() => Boolean(env.root.querySelector(`button[data-action="expand-history-lane"][data-lane-key="conv:${olderConv}"]`)), '展开历史泳道');
+    // 3c. 默认 recent(2) 历史卡片展开全部选中第 7 条 -> 收回 recent -> 钻入未加载子 Run，第 7 条母卡在 recent 窗口持续保活
+    await waitForDomCondition(() => Boolean(env.root.querySelector(`button[data-action="expand-history-lane"][data-lane-key="conv:${olderConv}"]`)), '渲染历史展开其余按钮');
     env.root.querySelector(`button[data-action="expand-history-lane"][data-lane-key="conv:${olderConv}"]`)!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector(`[data-anchor-key="case:${target7.caseId}"]`)), '渲染第 7 条');
     env.root.querySelector(`[data-anchor-key="case:${target7.caseId}"]`)!.click();
@@ -537,6 +539,239 @@ test('6. 340px 窄栏源行定位、边距 6px 与 Diff/Markdown 表格局部横
   } finally {
     cleanup?.();
     await flushReactDom(1);
+    rects.restore();
+    restoreRo();
+    env.restoreGlobals();
+  }
+});
+
+test('7. 单列宽 OVSR 一体卡片瀑布流、历史默认近 2 条展开/收起与活跃区全宽冷色底带 CSS 契约', async () => {
+  const env = createReactDomTestEnv(1200);
+  const convCur = 'conv-hist-cur-1';
+  const convTwo = 'conv-hist-two-2';
+  const convThree = 'conv-hist-three-3';
+  const activeCases: BoardCompactCaseProjection[] = [
+    makeCase({ caseId: 'a-cur-1', title: '本会话活跃 A1', state: 'running', activeRunCount: 1, conversationId: convCur, updatedAt: '2026-12-27T11:02:00.000Z' }),
+    makeCase({ caseId: 'a-cur-2', title: '本会话活跃 A2', state: 'running', activeRunCount: 1, conversationId: convCur, updatedAt: '2026-12-27T11:01:00.000Z' }),
+    makeCase({ caseId: 'a-two-1', title: '外部活跃 B1', state: 'waiting', activeRunCount: 0, exit: { class: 'needs_ruling', reason: 'ask_human' }, conversationId: convTwo, updatedAt: '2026-12-27T11:03:00.000Z' }),
+  ];
+  const histCases: BoardCompactCaseProjection[] = [
+    makeCase({ caseId: 'c-cur-1', title: '本会话单卡历史', state: 'closed', activeRunCount: 0, conversationId: convCur, updatedAt: '2026-12-27T10:00:00.000Z', closedAt: '2026-12-27T10:00:00.000Z' }),
+    makeCase({ caseId: 'c-two-1', title: '两卡历史 A', state: 'closed', activeRunCount: 0, conversationId: convTwo, updatedAt: '2026-12-27T09:02:00.000Z', closedAt: '2026-12-27T09:02:00.000Z' }),
+    makeCase({ caseId: 'c-two-2', title: '两卡历史 B', state: 'closed', activeRunCount: 0, conversationId: convTwo, updatedAt: '2026-12-27T09:01:00.000Z', closedAt: '2026-12-27T09:01:00.000Z' }),
+    makeCase({ caseId: 'c-three-1', title: '四卡历史 A', state: 'closed', activeRunCount: 0, conversationId: convThree, updatedAt: '2026-12-27T08:04:00.000Z', closedAt: '2026-12-27T08:04:00.000Z' }),
+    makeCase({ caseId: 'c-three-2', title: '四卡历史 B', state: 'closed', activeRunCount: 0, conversationId: convThree, updatedAt: '2026-12-27T08:03:00.000Z', closedAt: '2026-12-27T08:03:00.000Z' }),
+    makeCase({ caseId: 'c-three-3', title: '四卡历史 C', state: 'closed', activeRunCount: 0, conversationId: convThree, updatedAt: '2026-12-27T08:02:00.000Z', closedAt: '2026-12-27T08:02:00.000Z' }),
+    makeCase({ caseId: 'c-three-4', title: '四卡历史 D', state: 'closed', activeRunCount: 0, conversationId: convThree, updatedAt: '2026-12-27T08:01:00.000Z', closedAt: '2026-12-27T08:01:00.000Z' }),
+  ];
+
+  const app = makeGridApp({
+    instanceId: 'sc-unit-wf',
+    conversationId: convCur,
+    getList: () => ({ runs: [], cases: [...activeCases, ...histCases] }),
+  });
+
+  let cleanup: (() => void) | undefined;
+  try {
+    const ui = await loadReactUiRenderers();
+    cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
+    await waitForDomCondition(
+      () =>
+        env.root.querySelectorAll('[data-active-lane]').length === 2 &&
+        env.root.querySelectorAll('[data-history-lane]').length === 3,
+      '渲染 2 张活跃单列宽卡与 3 张历史单列宽卡',
+    );
+
+    // 活跃区：本会话 2 项任务在同一单列宽卡片内顺次纵排，外部会话带「待处置 1」徽章
+    const activeCurCard = env.root.querySelector(`[data-active-lane="conv:${convCur}"]`)!;
+    assert.equal(activeCurCard.querySelectorAll('article[data-case-id]').length, 2);
+    const activeTwoCard = env.root.querySelector(`[data-active-lane="conv:${convTwo}"]`)!;
+    assert.ok(activeTwoCard.collectText().includes('待处置 1'));
+
+    // 历史区：所有会话默认 recent（最多露近 2 条），4 卡会话卡底展示「展开其余 2 条」并可原地展开/收起
+    const histThree = env.root.querySelector(`[data-history-lane="conv:${convThree}"]`)!;
+    assert.equal(histThree.getAttribute('data-lane-mode'), 'recent');
+    assert.equal(histThree.querySelectorAll('article[data-case-id]').length, 2);
+    const expandBtn = env.root.querySelector(`button[data-action="expand-history-lane"][data-lane-key="conv:${convThree}"]`)!;
+    assert.ok(expandBtn.collectText().includes('展开其余 2 条'));
+    expandBtn.click();
+    await waitForDomCondition(
+      () => env.root.querySelectorAll(`[data-history-lane="conv:${convThree}"] article[data-case-id]`).length === 4,
+      '单列宽历史卡原地展开全部 4 条',
+    );
+
+    const collapseRecentBtn = env.root.querySelector(
+      `button[data-action="collapse-history-lane-recent"][data-lane-key="conv:${convThree}"]`,
+    )!;
+    assert.ok(collapseRecentBtn.collectText().includes('收起至最近 2 条'));
+    collapseRecentBtn.click();
+    await waitForDomCondition(
+      () => env.root.querySelectorAll(`[data-history-lane="conv:${convThree}"] article[data-case-id]`).length === 2,
+      '单列宽历史卡收起回最近 2 条',
+    );
+
+    // 验证活跃区全宽通栏冷色底带、彩色标题与单列宽瀑布流 CSS 规则，且无旧跨列/套框残留
+    const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../packages/ui/src/board.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.ok(css.includes('.ov-lane-active'));
+    assert.ok(css.includes('.ov-lane-title-active'));
+    assert.ok(css.includes('.ov-waterfall[data-wf-ready="true"]'));
+    assert.ok(css.includes('.ov-unit-card'));
+    assert.equal(css.includes('ov-history-lane-stack'), false);
+    assert.equal(css.includes('data-lane-span'), false);
+  } finally {
+    cleanup?.();
+    await flushReactDom(1);
+    env.restoreGlobals();
+  }
+});
+
+test('8. 瀑布流可控尺寸夹具：卡片独立增高触发单 ResizeObserver+rAF 重排联动 Popover，卸载取消挂起 rAF 且 Esc 焦点回落会话头', async () => {
+  const env = createReactDomTestEnv(380);
+  const roCtrl = createFakeResizeObserverController();
+  const restoreRo = roCtrl.installOnWindow(env.win as unknown as Record<string, unknown>);
+  const rects = createRectRegistry();
+
+  let nextRafId = 1;
+  const rafQueue = new Map<number, () => void>();
+  const cancelledRafIds: number[] = [];
+  Object.defineProperty(env.win, 'requestAnimationFrame', {
+    configurable: true,
+    writable: true,
+    value: (cb: () => void) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+  });
+  Object.defineProperty(env.win, 'cancelAnimationFrame', {
+    configurable: true,
+    writable: true,
+    value: (id: number) => {
+      cancelledRafIds.push(id);
+      rafQueue.delete(id);
+    },
+  });
+  const flushRaf = (): void => {
+    const callbacks = [...rafQueue.values()];
+    rafQueue.clear();
+    for (const cb of callbacks) cb();
+  };
+
+  const itemHeights = new Map<string, number>([
+    ['conv:wf-a', 100],
+    ['conv:wf-b', 90],
+  ]);
+
+  const savedOffsetH = Object.getOwnPropertyDescriptor(env.root.constructor.prototype, 'offsetHeight');
+  Object.defineProperty(env.root.constructor.prototype, 'offsetHeight', {
+    configurable: true,
+    get(this: { getAttribute?(n: string): string | null }) {
+      if (this.getAttribute?.('data-wf-item') === 'true') {
+        return itemHeights.get(this.getAttribute('data-wf-key') ?? '') ?? 0;
+      }
+      return 0;
+    },
+  });
+
+  const histCases: BoardCompactCaseProjection[] = [
+    makeCase({ caseId: 'wf-a-1', title: '会话 A 新记录', state: 'closed', activeRunCount: 0, conversationId: 'wf-a', updatedAt: '2026-12-27T10:02:00.000Z', closedAt: '2026-12-27T10:02:00.000Z' }),
+    makeCase({ caseId: 'wf-a-2', title: '会话 A 旧记录', state: 'closed', activeRunCount: 0, conversationId: 'wf-a', updatedAt: '2026-12-27T10:01:00.000Z', closedAt: '2026-12-27T10:01:00.000Z' }),
+    makeCase({ caseId: 'wf-b-1', title: '会话 B 记录', state: 'closed', activeRunCount: 0, conversationId: 'wf-b', updatedAt: '2026-12-27T09:00:00.000Z', closedAt: '2026-12-27T09:00:00.000Z' }),
+  ];
+
+  const app = makeGridApp({
+    instanceId: 'sc-wf-ro',
+    conversationId: 'wf-a',
+    getList: () => ({ runs: [], cases: histCases }),
+    getDetail: (args) => {
+      const cid = String(args['caseId'] ?? '');
+      const base = histCases.find((c) => c.caseId === cid);
+      return base ? { structuredContent: { ok: true, data: makeCaseDetail(base) } } : null;
+    },
+  });
+
+  let cleanup: (() => void) | undefined;
+  try {
+    const ui = await loadReactUiRenderers();
+    cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
+    await waitForDomCondition(
+      () => env.root.querySelector('[data-history-waterfall="true"]') !== null,
+      '渲染历史瀑布流容器',
+    );
+
+    const wf = env.root.querySelector('[data-history-waterfall="true"]')!;
+    const itemA = wf.querySelector('[data-wf-key="conv:wf-a"]')!;
+    const itemB = wf.querySelector('[data-wf-key="conv:wf-b"]')!;
+    assert.equal(roCtrl.isObserving(wf), true);
+    assert.equal(roCtrl.isObserving(itemA), true);
+    assert.equal(roCtrl.isObserving(itemB), true);
+
+    // 赋予真实容器宽度并触发 ResizeObserver，激活瀑布流定位
+    wf.clientWidth = 380;
+    roCtrl.trigger([wf]);
+    assert.equal(rafQueue.size, 1);
+    flushRaf();
+    assert.equal(wf.getAttribute('data-wf-ready'), 'true');
+    assert.equal(itemB.style.transform, 'translate3d(0px, 109px, 0)');
+    assert.equal(wf.style.height, '199px');
+
+    // 打开会话 A 第 2 条历史记录，校验卡片独立增高触发重排并联动更新 Popover 几何
+    const stage = env.root.querySelector('[data-canvas-stage="true"]')!;
+    const cardA2 = env.root.querySelector('[data-anchor-key="case:wf-a-2"]')!;
+    rects.setRect(stage, { left: 0, top: 0, width: 380, height: 600 });
+    rects.setRect(cardA2, { left: 10, top: 60, width: 360, height: 60 });
+    cardA2.click();
+    await waitForDomCondition(() => env.root.querySelector('[data-popover-shell="true"]') !== null, '打开历史卡详情浮层');
+
+    const shellBefore = env.root.querySelector('[data-popover-shell="true"]')!;
+    assert.equal(shellBefore.style.top, '130px');
+
+    // 无新快照：仅首卡因字体/局部时间换行增高 100 -> 124，触发单 ResizeObserver + rAF 重排
+    itemHeights.set('conv:wf-a', 124);
+    rects.setRect(cardA2, { left: 10, top: 84, width: 360, height: 60 });
+    roCtrl.trigger([itemA]);
+    assert.equal(rafQueue.size, 1, '卡片增高应合并入单一 rAF 重排');
+    flushRaf();
+    await flushReactDom(2);
+    assert.equal(itemB.style.transform, 'translate3d(0px, 133px, 0)', '次卡应下移至 124+9=133px 零重叠');
+    assert.equal(wf.style.height, '223px', '容器总高应同步更新为 124+9+90=223px');
+    const shell = env.root.querySelector('[data-popover-shell="true"]')!;
+    assert.equal(shell.style.top, '154px', 'Popover 应随瀑布流重排同步下移 +24px 对齐新锚点');
+
+    // 轮询在会话 A 新增一条最新记录使 wf-a-2 退出近 2 条预览窗；按 Esc 关浮层后焦点应回落至会话 A 标题按钮
+    histCases.unshift(
+      makeCase({ caseId: 'wf-a-0', title: '会话 A 最新到达', state: 'closed', activeRunCount: 0, conversationId: 'wf-a', updatedAt: '2026-12-27T10:05:00.000Z', closedAt: '2026-12-27T10:05:00.000Z' }),
+    );
+    const refreshBtn = env.root.querySelector('button[data-action="refresh"]')!;
+    refreshBtn.click();
+    await waitForDomCondition(
+      () => env.root.querySelector('[data-anchor-key="case:wf-a-0"]') !== null,
+      '轮询刷新引入更新记录',
+    );
+    env.doc.dispatchEvent(new MiniEvent('keydown', { key: 'Escape', bubbles: true }));
+    await waitForDomCondition(
+      () => env.root.querySelector('[data-popover-shell="true"]') === null,
+      'Esc 关闭详情浮层',
+    );
+    assert.equal(env.root.querySelector('[data-anchor-key="case:wf-a-2"]'), null, '原锚点应已收起至其余历史');
+    const laneToggleA = env.root.querySelector('button[data-action="toggle-history-lane"][data-lane-key="conv:wf-a"]')!;
+    assert.equal(env.doc.activeElement, laneToggleA, '锚点退出预览窗后 Esc 焦点应回落至所属会话卡头');
+
+    // 触发挂起 rAF 后卸载，必须取消 rAF 并断开全部 ResizeObserver
+    wf.clientWidth = 760;
+    roCtrl.trigger([wf]);
+    assert.equal(rafQueue.size, 1);
+    cleanup();
+    cleanup = undefined;
+    await flushReactDom(2);
+    assert.equal(cancelledRafIds.length, 1, '卸载必须取消挂起 rAF');
+    assert.equal(roCtrl.activeObserverCount(), 0, '卸载必须断开所有 ResizeObserver');
+  } finally {
+    cleanup?.();
+    await flushReactDom(1);
+    if (savedOffsetH) Object.defineProperty(env.root.constructor.prototype, 'offsetHeight', savedOffsetH);
+    else delete (env.root.constructor.prototype as Record<string, unknown>)['offsetHeight'];
     rects.restore();
     restoreRo();
     env.restoreGlobals();

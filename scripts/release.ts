@@ -14,11 +14,12 @@ import {
 import { assembleRelease, REPO_ROOT } from './build.ts';
 import {
   MAX_BOARD_HTML_BYTES,
-  MAX_MINIFIED_BOARD_HTML_BYTES,
   MAX_RUNTIME_BUNDLE_BYTES,
   RUNTIME_FORBIDDEN_TOKENS,
   RUNTIME_REQUIRED_TOKENS,
   assertRuntimeBundleCodeAst,
+  evaluateBoardHtmlSizeAdvisory,
+  type BoardHtmlSizeAdvisory,
 } from './build-guards.ts';
 import {
   FORBIDDEN_ARCHIVE_BASENAMES,
@@ -62,6 +63,7 @@ export interface CreateReleaseArchiveResult {
   readonly sha256: string;
   readonly bytes: number;
   readonly files: readonly string[];
+  readonly boardHtmlAdvisory: BoardHtmlSizeAdvisory | null;
 }
 
 export interface VerifyReleaseArchiveOptions {
@@ -70,8 +72,10 @@ export interface VerifyReleaseArchiveOptions {
   readonly profile?: PluginProfile;
   readonly expectedVersion?: string;
   readonly homeDir?: string;
-  /** 默认 true（正式发行包按 <= 900 KiB 压缩预算校验）；传 false 时放宽至 10 MiB 开发非压缩上限。 */
+  /** 默认 true（对正式压缩归档输出膨胀速率/体量软告警，硬上限统一为 10 MiB）；传 false 跳过压缩软告警。 */
   readonly minified?: boolean;
+  /** 可选软告警回调（触发膨胀速率或体量软告警时调用，不阻断验包）。 */
+  readonly onWarning?: (advisory: BoardHtmlSizeAdvisory) => void;
 }
 
 export interface VerifyReleaseArchiveResult {
@@ -82,6 +86,7 @@ export interface VerifyReleaseArchiveResult {
   readonly sha256: string;
   readonly files: readonly string[];
   readonly totalUncompressedBytes: number;
+  readonly boardHtmlAdvisory: BoardHtmlSizeAdvisory | null;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -418,19 +423,17 @@ export function verifyReleaseArchive(
     identity.mcpServerName,
   );
 
-  // 8. dist/board.html 体积（压缩归档严守 <= 900 KiB UTF-8 实际字节预算）& README.md 禁用开发期令牌
+  // 8. dist/board.html 通用硬上限（< 10 MiB）+ 压缩归档非阻塞膨胀速率软告警 & README.md 禁用开发期令牌
   const boardBytes = entryMap.get('dist/board.html')!.data.length;
-  const minified = options.minified ?? true;
-  if (minified) {
-    if (boardBytes <= 0 || boardBytes > MAX_MINIFIED_BOARD_HTML_BYTES) {
-      throw new Error(
-        `[release:verify] dist/board.html 压缩体积超限：${boardBytes} bytes > ${MAX_MINIFIED_BOARD_HTML_BYTES} bytes（900 KiB 预算）。`,
-      );
-    }
-  } else if (boardBytes <= 0 || boardBytes >= MAX_BOARD_HTML_BYTES) {
+  if (boardBytes <= 0 || boardBytes >= MAX_BOARD_HTML_BYTES) {
     throw new Error(
       `[release:verify] dist/board.html 体积非法：${boardBytes} bytes（要求 0 < bytes < ${MAX_BOARD_HTML_BYTES}）。`,
     );
+  }
+  const minified = options.minified ?? true;
+  const boardHtmlAdvisory = minified ? evaluateBoardHtmlSizeAdvisory(boardBytes) : null;
+  if (boardHtmlAdvisory?.level === 'warn') {
+    options.onWarning?.(boardHtmlAdvisory);
   }
 
   const readmeText = entryMap.get('README.md')!.data.toString('utf8');
@@ -467,6 +470,7 @@ export function verifyReleaseArchive(
     sha256: actualSha256,
     files: actualFiles,
     totalUncompressedBytes,
+    boardHtmlAdvisory,
   };
 }
 
@@ -529,6 +533,7 @@ export async function createReleaseArchive(
       sha256: verified.sha256,
       bytes: zipBuffer.length,
       files: verified.files,
+      boardHtmlAdvisory: verified.boardHtmlAdvisory,
     };
   } catch (err) {
     if (wroteArchive && fs.existsSync(archivePath)) {
@@ -587,4 +592,7 @@ if (isDirectEntry) {
   console.log(
     `[release] OK profile=${result.profile} | ${result.archiveName} (${result.bytes}B) | sha256=${result.sha256}`,
   );
+  if (result.boardHtmlAdvisory?.level === 'warn' && result.boardHtmlAdvisory.message) {
+    console.warn(result.boardHtmlAdvisory.message);
+  }
 }

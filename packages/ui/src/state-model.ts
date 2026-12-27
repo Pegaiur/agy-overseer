@@ -118,7 +118,7 @@ export interface BoardState {
   artifactBuffers: Map<string, ArtifactBufferState>;
 }
 
-export const HISTORY_RECENT_WINDOW = 5 as const;
+export const HISTORY_RECENT_WINDOW = 2 as const;
 export const DEFAULT_BOARD_LIST_LIMIT = 30 as const;
 
 export function createInitialBoardState(): BoardState {

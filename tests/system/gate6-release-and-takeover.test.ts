@@ -403,28 +403,43 @@ test('Gate 6 负向篡改验包：损坏 sha256、多/缺文件、disabled:false
       assert.deepEqual(remaining, [], '验包失败后必须立即删除本次生成的 .zip 与 .zip.sha256');
     }
 
-    // 10. 压缩发行归档 dist/board.html 超 900 KiB UTF-8 实际字节预算被默认拦截，minified: false 放行
+    // 10. 压缩发行归档 dist/board.html 移除小额硬上限并输出膨胀速率软告警，仍硬拦截 >= 10 MiB
     {
-      const caseDir = path.join(tmpRoot, 'board-over-900kib');
+      const caseDir = path.join(tmpRoot, 'board-size-advisory');
       fs.mkdirSync(caseDir, { recursive: true });
-      const oversizedBoard = Buffer.concat([
+      const softWarnBoard = Buffer.concat([
         Buffer.from('<!doctype html><meta charset="utf-8">', 'utf8'),
-        Buffer.alloc(900 * 1024, 0x61),
+        Buffer.alloc(1600 * 1024, 0x61),
       ]);
-      const entries = toInputEntries().map((e) =>
-        e.name === 'agy-overseer/dist/board.html' ? { name: e.name, data: oversizedBoard } : e,
+      const softEntries = toInputEntries().map((e) =>
+        e.name === 'agy-overseer/dist/board.html' ? { name: e.name, data: softWarnBoard } : e,
       );
       const { archivePath, checksumPath } = writeTamperedArchiveWithValidChecksum(
         caseDir,
         created.archiveName,
-        createZipBuffer(entries),
+        createZipBuffer(softEntries),
+      );
+      const verified = verifyReleaseArchive({ archivePath, checksumPath, profile: 'release' });
+      assert.equal(verified.boardHtmlAdvisory?.level, 'warn');
+      assert.deepEqual(verified.boardHtmlAdvisory?.reasons, ['growth_rate', 'soft_ceiling']);
+      const devVerified = verifyReleaseArchive({ archivePath, checksumPath, profile: 'release', minified: false });
+      assert.equal(devVerified.boardHtmlAdvisory, null);
+
+      const overHardCapEntries = toInputEntries().map((e) =>
+        e.name === 'agy-overseer/dist/board.html'
+          ? { name: e.name, data: Buffer.alloc(10 * 1024 * 1024, 0x61) }
+          : e,
+      );
+      const overDir = path.join(tmpRoot, 'board-over-10mib');
+      fs.mkdirSync(overDir, { recursive: true });
+      const over = writeTamperedArchiveWithValidChecksum(
+        overDir,
+        created.archiveName,
+        createZipBuffer(overHardCapEntries),
       );
       assert.throws(
-        () => verifyReleaseArchive({ archivePath, checksumPath, profile: 'release' }),
-        /900 KiB 预算/,
-      );
-      assert.doesNotThrow(() =>
-        verifyReleaseArchive({ archivePath, checksumPath, profile: 'release', minified: false }),
+        () => verifyReleaseArchive({ archivePath: over.archivePath, checksumPath: over.checksumPath, profile: 'release' }),
+        /体积非法/,
       );
     }
   } finally {

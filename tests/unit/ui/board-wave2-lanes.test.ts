@@ -237,14 +237,19 @@ test('历史泳道排序、默认折叠策略、选中项自动展开保活（�
   assert.deepEqual(
     snap0.lanes.historyLanes.map((l) => [l.domKey, l.mode, l.items.length, l.hiddenCount]),
     [
-      ['conv:conv-curr', 'recent', 5, 2],
+      ['conv:conv-curr', 'recent', 2, 5],
       ['conv:conv-ovsr-new', 'recent', 1, 0],
-      ['conv:conv-ovsr-old', 'collapsed', 0, 1],
-      ['unknown', 'collapsed', 0, 1],
+      ['conv:conv-ovsr-old', 'recent', 1, 0],
+      ['unknown', 'recent', 1, 0],
     ],
   );
 
-  // 1. 选中折叠中的更早历史泳道项 -> 自动展开并保活
+  // 1. 手动折叠更早历史泳道后，选中其中条目 -> 自动由 collapsed 展开回 recent 并保活
+  controller.toggleHistoryLane('conv:conv-ovsr-old');
+  assert.equal(
+    controller.getSnapshot().lanes.historyLanes.find((l) => l.domKey === 'conv:conv-ovsr-old')?.mode,
+    'collapsed',
+  );
   state.selected = { kind: 'case', id: 'c-ovsr-old-1' };
   state.stateVersion += 1;
   const snapSelCollapsed = controller.getSnapshot();
@@ -253,15 +258,15 @@ test('历史泳道排序、默认折叠策略、选中项自动展开保活（�
   assert.equal(oldLaneAfterSel.hasSelected, true);
   assert.deepEqual(oldLaneAfterSel.items.map((i) => i.id), ['c-ovsr-old-1']);
 
-  // 2. 选中本会话第 7 条（超出近 5 条窗口）-> 保持 'recent' 但保活第 7 条卡片！
+  // 2. 选中本会话第 7 条（超出近 2 条默认窗口）-> 保持 'recent' 但保活第 7 条卡片！
   state.selected = { kind: 'case', id: 'c-curr-7' };
   state.stateVersion += 1;
   const snapSel7 = controller.getSnapshot();
   const currLaneSel7 = snapSel7.lanes.historyLanes.find((l) => l.domKey === 'conv:conv-curr')!;
   assert.equal(currLaneSel7.mode, 'recent');
-  assert.equal(currLaneSel7.items.length, 6);
+  assert.equal(currLaneSel7.items.length, 3);
   assert.equal(currLaneSel7.items.some((i) => i.id === 'c-curr-7'), true);
-  assert.equal(currLaneSel7.hiddenCount, 1);
+  assert.equal(currLaneSel7.hiddenCount, 4);
 
   // 3. setHistoryLaneMode('all' / 'recent') 与 toggleHistoryLane
   state.selected = null;
@@ -274,18 +279,18 @@ test('历史泳道排序、默认折叠策略、选中项自动展开保活（�
   controller.setHistoryLaneMode('conv:conv-curr', 'recent');
   assert.equal(
     controller.getSnapshot().lanes.historyLanes.find((l) => l.domKey === 'conv:conv-curr')?.items.length,
-    5,
+    2,
   );
 
   controller.toggleHistoryLane('unknown');
   assert.equal(
     controller.getSnapshot().lanes.historyLanes.find((l) => l.domKey === 'unknown')?.mode,
-    'recent',
+    'collapsed',
   );
   controller.toggleHistoryLane('unknown');
   assert.equal(
     controller.getSnapshot().lanes.historyLanes.find((l) => l.domKey === 'unknown')?.mode,
-    'collapsed',
+    'recent',
   );
 
   // 4. showAllHistory=true 时未覆写泳道全展，单独覆写仍优先生效

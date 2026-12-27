@@ -134,7 +134,7 @@ function buildRichLargeReport(targetBytes: number): string {
     '[REPORT_START] 本报告包含 GFM 表格、任务清单、围栏代码块与长切片正文。', '',
     '## 门禁核验汇总表', '',
     '| 检查项 | 状态 | 实测指标 |', '| :--- | :---: | ---: |',
-    '| `dist/board.html` 压缩体积 | PASS | <= 900 KiB |',
+    '| `dist/board.html` 压缩体积 | PASS | 基线软告警以内（+8% / 1.5 MiB） |',
     '| 自有源码零 HTML 注入 | PASS | 0 violations |',
     '| 并发 RPC 调度器 | PASS | peak <= 4 |', '',
     '## 任务清单', '',

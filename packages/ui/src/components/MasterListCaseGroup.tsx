@@ -19,7 +19,6 @@ import {
 } from '../reason-labels.ts';
 import type { CaseGroupEntry } from '../state-store.ts';
 import { LiveElapsed, LiveTime } from './live-clock.tsx';
-import { ActiveCardEyebrow, type ActiveCardEyebrowMeta } from './MasterListCards.tsx';
 import { AlertIcon, ChevronIcon, StopIcon } from './MasterListIcons.tsx';
 
 export interface CaseGroupCardProps {
@@ -29,7 +28,6 @@ export interface CaseGroupCardProps {
   readonly activeAnchorKey: string | null;
   readonly selectedRunId: string | null;
   readonly isHistory: boolean;
-  readonly eyebrow?: ActiveCardEyebrowMeta;
   readonly onSelectCase: () => void;
   readonly onStopCase: () => void;
   readonly onCaseKeyDown: (ev: KeyboardEvent<HTMLElement>) => void;
@@ -159,7 +157,6 @@ export function CaseGroupCard({
   activeAnchorKey,
   selectedRunId,
   isHistory,
-  eyebrow,
   onSelectCase,
   onStopCase,
   onCaseKeyDown,
@@ -191,11 +188,10 @@ export function CaseGroupCard({
 
   return (
     <div
-      className={`ov-case-group ov-case-state-${caseItem.state}${caseSelected ? ' has-head-selected' : ''}${entry.hasSelectedChild ? ' has-child-selected' : ''}${eyebrow?.isCurrentConv ? ' is-current-conv' : ''}${isHistory ? ' is-history' : ''}`}
+      className={`ov-case-group ov-case-state-${caseItem.state}${caseSelected ? ' has-head-selected' : ''}${entry.hasSelectedChild ? ' has-child-selected' : ''}${isHistory ? ' is-history' : ''}`}
       data-case-group={caseItem.caseId}
       data-case-state={caseItem.state}
       data-exit-class={exitDisplay?.exitClass}
-      data-current-conv={eyebrow ? String(eyebrow.isCurrentConv) : undefined}
     >
       <article
         className={`ov-case-group-head${caseSelected ? ' is-selected' : ''}${caseIsAnchor ? ' is-popover-anchor' : ''}`}
@@ -210,7 +206,6 @@ export function CaseGroupCard({
         onClick={onSelectCase}
         onKeyDown={onCaseKeyDown}
       >
-        {eyebrow ? <ActiveCardEyebrow card={eyebrow} /> : null}
         <div className="ov-case-group-top">
           <div className="ov-card-title-wrap">
             <span className="ov-card-title">{caseItem.title || caseItem.caseId}</span>
