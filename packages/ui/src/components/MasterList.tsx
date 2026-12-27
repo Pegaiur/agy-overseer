@@ -1,6 +1,13 @@
 // packages/ui/src/components/MasterList.tsx — 单列宽 OVSR 瀑布流主列表（全宽冷色活跃底带 + 同 OVSR 一体单壳纵排 + 同锚收起与键盘导航）
 
-import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react';
 import type { BoardController } from '../controller.ts';
 import {
   HISTORY_RECENT_WINDOW,
@@ -27,6 +34,7 @@ export interface MasterListProps {
 
 interface PendingHistoryScrollAnchor {
   readonly targetMinBatchId: number;
+  readonly capturedFilterKey: string;
   readonly laneKey: string;
   readonly topOffset: number;
   readonly capturedScrollTop: number;
@@ -85,24 +93,33 @@ export function MasterList({
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
 
-  // 若用户在分页在途打开了 Popover 或切换视图/筛选，立即放弃待执行的滚动锚点恢复
-  useEffect(() => {
+  const filterResetKey = [
+    snapshot.filters.scope,
+    snapshot.filters.viewMode,
+    snapshot.filters.projectId ?? '',
+    snapshot.filters.adapter ?? '',
+    snapshot.filters.status ?? '',
+    snapshot.filters.threadId ?? '',
+    snapshot.unknownLoadedOnly ? '1' : '0',
+  ].join('\0');
+  const filterResetKeyRef = useRef(filterResetKey);
+  const prevFilterResetKeyRef = useRef(filterResetKey);
+  filterResetKeyRef.current = filterResetKey;
+
+  // 若用户在分页在途打开了 Popover 或切换视图/筛选，同步放弃待执行的滚动锚点恢复；
+  // 仅在筛选键真实变更时清理，避免挂载期被动 effect 冲掉首次点击捕获的锚点
+  useLayoutEffect(() => {
     if (snapshot.selected !== null) {
       pendingScrollAnchorRef.current = null;
     }
   }, [snapshot.selected]);
 
-  useEffect(() => {
-    pendingScrollAnchorRef.current = null;
-  }, [
-    snapshot.filters.scope,
-    snapshot.filters.viewMode,
-    snapshot.filters.projectId,
-    snapshot.filters.adapter,
-    snapshot.filters.status,
-    snapshot.filters.threadId,
-    snapshot.unknownLoadedOnly,
-  ]);
+  useLayoutEffect(() => {
+    if (prevFilterResetKeyRef.current !== filterResetKey) {
+      prevFilterResetKeyRef.current = filterResetKey;
+      pendingScrollAnchorRef.current = null;
+    }
+  }, [filterResetKey]);
 
   const captureHistoryScrollAnchor = useCallback((): void => {
     const current = snapshotRef.current;
@@ -125,6 +142,7 @@ export function MasterList({
         if (laneKey) {
           pendingScrollAnchorRef.current = {
             targetMinBatchId: (current.lastHistoryLoadFeedback?.batchId ?? 0) + 1,
+            capturedFilterKey: filterResetKeyRef.current,
             laneKey,
             topOffset: rect.top - listRect.top,
             capturedScrollTop: listEl.scrollTop,
@@ -138,7 +156,9 @@ export function MasterList({
   const handleHistoryLayoutReflow = useCallback((): void => {
     const anchor = pendingScrollAnchorRef.current;
     const current = snapshotRef.current;
-    if (
+    if (anchor !== null && anchor.capturedFilterKey !== filterResetKeyRef.current) {
+      pendingScrollAnchorRef.current = null;
+    } else if (
       anchor !== null &&
       current.lastHistoryLoadFeedback !== null &&
       current.lastHistoryLoadFeedback.batchId >= anchor.targetMinBatchId

@@ -256,8 +256,12 @@ test('滚动锚点四重守卫：无 Popover 且未手动滚动时翻页重排�
     cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
 
     await waitForDomCondition(
-      () => Boolean(env.root.querySelector('[data-history-lane="conv:sa-1"]')),
-      '渲染首个历史会话卡',
+      () => {
+        const lane = env.root.querySelector('[data-history-lane="conv:sa-1"]');
+        const grid = env.root.querySelector('[data-history-waterfall="true"]');
+        return lane !== null && grid !== null && roCtrl.isObserving(grid);
+      },
+      '渲染首个历史会话卡并挂接历史瀑布流 ResizeObserver',
     );
 
     const listEl = env.root.querySelector('[data-pane="master-list"]')!;
