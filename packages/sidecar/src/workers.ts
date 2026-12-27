@@ -52,11 +52,17 @@ export interface WorkerCatalogEntry {
   readonly label: string;
   readonly purposeHint: string;
   readonly enabled: boolean;
+  readonly invalidReason: string | null;
   readonly memoryScope: WorkerMemoryScope;
   readonly inlinePeer: boolean;
   readonly capabilities: WorkerSlotSpec['capabilities'];
+  /** 底层驱动是否已注册且探活可用（与槽位启用/配置合法性分离）。 */
+  readonly driverAvailable: boolean;
+  /** 槽位当前是否可直接派发（enabled && !invalidReason && driverAvailable）。 */
+  readonly dispatchable: boolean;
   readonly available: boolean;
   readonly unavailableReason: string | null;
+  readonly dispatchBlockedReason: string | null;
 }
 
 export interface WorkersCatalogProjection {
@@ -245,7 +251,9 @@ export class WorkersConfigLoader {
   async buildCatalogProjection(drivers: DriverRegistryPort): Promise<WorkersCatalogProjection> {
     const loaded = await this.loadHot();
     const sorted = listWorkersSortedByPriority(loaded.config);
-    const enabledAdapters = [...new Set(sorted.filter((w) => w.enabled).map((w) => w.adapter))];
+    const enabledAdapters = [
+      ...new Set(sorted.filter((w) => w.enabled && !w.invalidReason).map((w) => w.adapter)),
+    ];
     const probeMap = await probeCanonicalDrivers(drivers, enabledAdapters, {
       catalogMode: true,
       timeoutMs: loaded.config.probeTimeoutMs ?? undefined,
@@ -264,7 +272,7 @@ export class WorkersConfigLoader {
         ...baseCaps,
         inlinePeer: effectiveInlinePeer,
       });
-      const available =
+      const driverAvailable =
         hasAdapter &&
         (probe ? probe.available : true) &&
         (eff ? eff.reason !== 'driver_unavailable' : true);
@@ -274,6 +282,16 @@ export class WorkersConfigLoader {
           ? (probe.reason ?? 'driver_unavailable')
           : eff && eff.reason === 'driver_unavailable'
             ? (eff.unsatisfied[0] ?? 'driver_unavailable')
+            : null;
+      const invalidReason = w.invalidReason ?? null;
+      const isExplicitlyDisabled = w.explicitlyDisabled === true || (!w.enabled && !invalidReason);
+      const dispatchable = w.enabled && !invalidReason && driverAvailable;
+      const dispatchBlockedReason = isExplicitlyDisabled
+        ? 'worker_disabled'
+        : invalidReason
+          ? 'worker_config_invalid'
+          : !driverAvailable
+            ? unavailableReason
             : null;
       return {
         id: w.id,
@@ -287,11 +305,15 @@ export class WorkersConfigLoader {
         label: w.label,
         purposeHint: w.purposeHint,
         enabled: w.enabled,
+        invalidReason,
         memoryScope: w.memoryScope,
         inlinePeer: effectiveInlinePeer,
         capabilities: effectiveCaps,
-        available,
+        driverAvailable,
+        dispatchable,
+        available: driverAvailable,
         unavailableReason,
+        dispatchBlockedReason,
       };
     });
 
@@ -427,7 +449,9 @@ export async function computeAvailableWorkerAlternatives(
 
   const sorted = listWorkersSortedByPriority(config);
   const staticCandidates = sorted.filter((w) => {
-    if (w.id === excludeWorkerId || !w.enabled || !drivers.hasAdapter(w.adapter)) return false;
+    if (w.id === excludeWorkerId || !w.enabled || Boolean(w.invalidReason) || !drivers.hasAdapter(w.adapter)) {
+      return false;
+    }
     if (!required) return true;
     if (required.inlinePeer === true && w.inlinePeer !== true) return false;
     return checkDriverCapabilityRequirements(w.capabilities, required).length === 0;

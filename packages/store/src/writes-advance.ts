@@ -21,6 +21,13 @@ import {
   resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
 import {
+  commitEffectiveDeliveryInTx,
+  findSegmentFaultSettlementInTx,
+  hasActiveNonInlineSiblingsInSegment,
+  insertSystemControlPost,
+  resolveSegmentFaultBlockInTx,
+} from './writes-advance-helpers.ts';
+import {
   applySettledRunRowInTx,
   assertTargetMembersNotBusy,
   insertRunRow,
@@ -142,32 +149,6 @@ export interface SettleAndAdvanceResult {
   readonly savepointRolledBack: boolean;
   readonly exitFact: ProtocolExitFact | null;
   readonly idempotentReplay: boolean;
-}
-
-const INVALID_DELIVERY_WAIT_REASONS: ReadonlySet<string> = new Set([
-  'rework_no_change',
-  'rework_disputed',
-  'rework_outcome_missing',
-  'ask_human',
-  'invalid_action',
-  'action_parse_incomplete',
-  'review_unverified',
-  'blind_review_pending',
-]);
-
-function insertSystemControlPost(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  segment: number,
-  requestId: string,
-  payload: Readonly<Record<string, unknown>>,
-  receipt: Readonly<Record<string, unknown>>,
-  now: string,
-): void {
-  db.prepare(
-    `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-     VALUES (?, ?, 'control', ?, ?, ?, ?)`,
-  ).run(caseId, segment, requestId, JSON.stringify(payload), JSON.stringify(receipt), now);
 }
 
 /**
@@ -332,18 +313,32 @@ export function settleRunAndAdvanceWithSavepointTx(
       };
     }
 
+    // 跨成员本段故障推进阻断：优先于普通 stoppedDuringSettlement 切案执行，在 planAdvance 及副作用前检查当前 running 段是否已出现故障结算（settlement_failed / unknown）
+    // 保留本兄弟自身结算/回复事实，阻断广播、内嵌续派与误退 hold，最后一个非轮内兄弟统一收口切案至 waiting/fault
+    const segmentFault = findSegmentFaultSettlementInTx(db, caseRow.id, caseRow.segment);
+    if (segmentFault) {
+      const blocked = resolveSegmentFaultBlockInTx(db, {
+        caseId: caseRow.id,
+        segment: caseRow.segment,
+        revision: caseRow.revision,
+        runId: run.id,
+        stage: runStageInfo.stage,
+        cycle: runStageInfo.cycle,
+        fault: segmentFault,
+        now,
+      });
+      return {
+        caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason,
+        caseState: blocked.caseState, revision: blocked.revision, currentV, currentQ: caseRow.current_q,
+        remainingRuns, deliveryPostId, replyPostId, broadcastPostId: null, reservedRunIds: [],
+        savepointRolledBack: false, exitFact: blocked.exitFact, idempotentReplay: false,
+      };
+    }
+
     // 结算中已停止（含强降 unknown 情形）：严禁继续进入 planAdvance 广播或派发；
     // 若同段仍有其他未停止（非 stopping）的非轮内兄弟 Run 在途，暂不提前翻 waiting，让其余在途兄弟正常收尾
     if (input.stoppedDuringSettlement === true) {
-      const otherUnstoppedSiblings = (
-        db
-          .prepare(
-            `SELECT input_json FROM runs
-             WHERE case_id = ? AND segment = ? AND id != ? AND status IN ('starting', 'running')`,
-          )
-          .all(caseRow.id, caseRow.segment, run.id) as Array<{ input_json: string }>
-      ).some((r) => parseJsonObject(r.input_json)['inlinePeerAsk'] !== true);
-      if (otherUnstoppedSiblings) {
+      if (hasActiveNonInlineSiblingsInSegment(db, caseRow.id, caseRow.segment, run.id, ['starting', 'running'])) {
         return {
           caseId: caseRow.id, runId: run.id, runStatus: effectiveStatus, reason: effectiveReason, caseState: caseRow.state,
           revision: caseRow.revision, currentV, currentQ: caseRow.current_q, remainingRuns,
@@ -379,25 +374,18 @@ export function settleRunAndAdvanceWithSavepointTx(
     // 2. 规划期（外层事务内、SAVEPOINT 外）：可恢复错误保留结算与交付事实，不标记 savepointRolledBack
     let effectiveDeliveryCommitted = false;
     const commitEffectiveDeliveryV = (planOutcome: AdvancePlanOutcome | null | undefined): void => {
-      if (!deliveryPostId) return;
-      const waitReason = planOutcome?.transitionToWaiting?.exitFact.reason;
-      const isIntermediatePeerAction =
-        planOutcome?.isIntermediatePeerAction === true ||
-        planOutcome?.reserve?.kind === 'ask_peer' ||
-        planOutcome?.reserve?.kind === 'handover';
-      const invalidated =
-        isIntermediatePeerAction ||
-        (waitReason !== undefined && INVALID_DELIVERY_WAIT_REASONS.has(waitReason));
-      const isValid = effectiveStatus === 'completed' && deliveryRequestedEffective && !invalidated;
-      if (isValid && input.delivery) {
-        currentV = deliveryPostId;
-        effectiveDeliveryCommitted = true;
-        db.prepare(`UPDATE posts SET payload_json = ? WHERE id = ?`).run(
-          JSON.stringify({ ...input.delivery.payload, effective: true }),
-          deliveryPostId,
-        );
-        db.prepare(`UPDATE cases SET current_v = ?, updated_at = ? WHERE id = ?`).run(currentV, now, caseRow.id);
-      }
+      const committedRes = commitEffectiveDeliveryInTx(db, {
+        caseId: caseRow.id,
+        currentV,
+        deliveryPostId,
+        deliveryPayload: input.delivery?.payload ?? null,
+        deliveryRequestedEffective,
+        effectiveStatus,
+        planOutcome,
+        now,
+      });
+      currentV = committedRes.currentV;
+      if (committedRes.committed) effectiveDeliveryCommitted = true;
     };
 
     let plan: AdvancePlanOutcome | null | undefined;

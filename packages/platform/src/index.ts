@@ -40,6 +40,7 @@ export {
   type SidecarHealthPayload,
   type SidecarRuntimeInfo,
 } from './ipc.ts';
+export type { SidecarUnresolvedSettlementFault } from '@ovsr/protocol';
 
 export {
   spawnManagedProcess,

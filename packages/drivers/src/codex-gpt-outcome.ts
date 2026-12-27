@@ -53,6 +53,17 @@ export function isConfirmedCodexTerminalStatus(status: string | null | undefined
   );
 }
 
+export function buildCodexDisposedOutcome(
+  bindingPatch: Readonly<Record<string, unknown>>,
+): DriverRunOutcomePort {
+  return {
+    status: 'unknown',
+    reason: 'connection_lost',
+    message: '驱动停机已释放本地连接。',
+    bindingPatch,
+  };
+}
+
 export function buildCodexCompletedOutcome(params: {
   readonly runId: string;
   readonly runsDir?: string;

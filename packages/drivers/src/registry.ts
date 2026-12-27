@@ -523,18 +523,17 @@ export class DriverRegistry implements DriverRegistryPort {
   }
 
   async disposeAll(): Promise<void> {
-    const errors: unknown[] = [];
+    // 并发触发全部适配器 dispose，避免前序适配器（如 AGY）停稳等待阻塞后续适配器（如 Codex）同步置位 locallyDisposed
+    const tasks: Array<Promise<void>> = [];
     for (const adapter of this.#adapters.values()) {
       if (typeof adapter.dispose === 'function') {
-        try {
-          await adapter.dispose();
-        } catch (err) {
-          errors.push(err);
-        }
+        tasks.push(Promise.resolve().then(() => adapter.dispose!()));
       }
     }
-    if (errors.length > 0) {
-      throw errors[0];
+    const results = await Promise.allSettled(tasks);
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (rejected) {
+      throw rejected.reason;
     }
   }
 }

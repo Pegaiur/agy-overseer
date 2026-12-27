@@ -252,6 +252,8 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         windowsHide: opts.windowsHide,
         platform,
       }));
+  const activeHandles = new Set<DriverRunHandle>();
+  let disposed = false;
 
   return {
     id: 'agy-acp',
@@ -588,7 +590,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       });
 
       const originalWait = handle.wait.bind(handle);
-      return {
+      const trackedHandle: DriverRunHandle = {
         runId: handle.runId,
         capabilities: handle.capabilities,
         get endTurnReceived(): boolean {
@@ -623,6 +625,22 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           };
         },
       };
+
+      activeHandles.add(trackedHandle);
+      void originalWait().finally(() => {
+        activeHandles.delete(trackedHandle);
+      });
+      if (disposed) {
+        void trackedHandle.stop('driver_dispose');
+      }
+      return trackedHandle;
+    },
+
+    async dispose(): Promise<void> {
+      disposed = true;
+      const handles = [...activeHandles];
+      activeHandles.clear();
+      await Promise.allSettled(handles.map((h) => h.stop('driver_dispose')));
     },
   };
 }

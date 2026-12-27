@@ -48,6 +48,15 @@ export {
 } from './settlement-diagnostics.ts';
 
 export {
+  DEFAULT_SETTLEMENT_RETRY_BACKOFF_MS,
+  DEFAULT_UNRESOLVED_SETTLEMENT_FAULTS_CAPACITY,
+  UnresolvedSettlementFaultTracker,
+  executeSettlementWithGuard,
+  type ExecuteSettlementWithGuardParams,
+  type SettlementGuardOutcome,
+} from './settlement-guard.ts';
+
+export {
   MAX_THREAD_TITLE_CHARS,
   deriveFallbackProjectName,
   resolveRunThreadTitle,

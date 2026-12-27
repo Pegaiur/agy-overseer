@@ -141,6 +141,8 @@ export interface WorkerSlotSpec {
   readonly label: string;
   readonly purposeHint: string;
   readonly enabled: boolean;
+  readonly explicitlyDisabled?: boolean;
+  readonly invalidReason?: string | null;
   readonly memoryScope: WorkerMemoryScope;
   readonly inlinePeer: boolean;
   readonly capabilities: DriverStaticCapabilities;
@@ -269,6 +271,45 @@ export function buildBuiltinDefaultSpec(slotId: BuiltinSlotId): WorkerSlotSpec {
     enabled: true,
     memoryScope: meta.capabilities.defaultMemoryScope,
     inlinePeer: def.inlinePeer,
+    capabilities: meta.capabilities,
+  });
+}
+
+/**
+ * 构造非法内置槽位的局部隔离规格（严禁回落为默认 enabled: true 或默认模型/推理档位）：
+ * - 显式 enabled: false 且含非法字段 -> 保留禁用状态（explicitlyDisabled: true）并携带 invalidReason 诊断；
+ * - 未显式禁用但含非法字段 -> 局部隔离为不可派发（enabled: false + invalidReason）。
+ */
+export function buildIsolatedBuiltinSlotSpec(
+  slotId: BuiltinSlotId,
+  raw: unknown,
+  reason: string,
+  options: { readonly allowRawAdapter?: boolean } = {},
+): WorkerSlotSpec {
+  const def = BUILTIN_SLOT_DEFAULTS[slotId];
+  const rawRecord = isPlainRecord(raw) ? raw : null;
+  const explicitlyDisabled = rawRecord !== null && rawRecord['enabled'] === false;
+  const adapter: CanonicalDriverId =
+    options.allowRawAdapter === true && rawRecord !== null && isRegisteredDriverId(rawRecord['adapter'])
+      ? rawRecord['adapter']
+      : def.adapter;
+  const meta = WORKER_DRIVER_META[adapter];
+  return Object.freeze({
+    id: def.id,
+    builtin: true,
+    adapter,
+    role: meta.role,
+    mode: meta.mode,
+    access: 'workspace-write',
+    model: null,
+    effort: null,
+    label: def.label,
+    purposeHint: def.purposeHint,
+    enabled: false,
+    ...(explicitlyDisabled ? { explicitlyDisabled: true } : {}),
+    invalidReason: reason,
+    memoryScope: meta.capabilities.defaultMemoryScope,
+    inlinePeer: false,
     capabilities: meta.capabilities,
   });
 }

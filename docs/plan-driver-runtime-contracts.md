@@ -56,12 +56,12 @@
 ## 分波清单
 
 ### Wave 1 · 结算容错、跨成员故障阻断、停机清理与 `workers.json` 非法槽止损
-- [ ] 在 `packages/store/src/db-types.ts` 显式区分 `BEGIN` 失败、确认回滚成功与提交/回滚状态不明的事务错误元数据；自 `packages/store/src/writes-advance.ts`（797 行）迁出本段故障检查与交付辅助至 `packages/store/src/writes-advance-helpers.ts`（拟新增），在 `planAdvance` 与副作用前识别本段故障结算（阻断广播、内嵌续派与误退 hold，限当前 running segment，最后一个非轮内兄弟切案）。
-- [ ] 新增 `packages/store/src/writes-settlement-fallback.ts`（拟新增）实现独立最小故障结算事务（同实例在途守卫、`unknown/settlement_failed`、留全锁 `released_at = NULL`、不退预算与 hold、单发/无活跃兄弟切 `waiting/fault`、轮内子 Run 仅结子 Run 并通知父方、提交后发 `.done`）。
-- [ ] 新增 `packages/sidecar/src/settlement-guard.ts`（拟新增）封装正式结算与早退结算三级容错守卫（可证明未提交的瞬时 `SQLITE_BUSY` 最多 1 次短退避重试且重读状态重算决策 → 最小故障结算 → 复用 `SidecarDiagnosticsRing` + 有界未结故障暴露 `/v1/health`），接入 `packages/sidecar/src/case-engine.ts`（隔离准备失败分支 `#settleEarlyExit` 异常防外层二次结算）；将 `packages/sidecar/src/case-engine-multi.ts` 中 `pendingHandoverByCase` 改为 Store 提交返回后的同一同步调用栈内登记（每次尝试独立候选，回滚即丢弃）。
-- [ ] 为三驱动补齐既有 `DriverAdapter.dispose?()` 实现（外部驱动仅清理本地资源），升级 `CaseEngine#disposeAll()` 覆盖正在启动的迟到句柄与全部在途句柄。
-- [ ] 升级 `packages/protocol/src/workers-config.ts`（同时覆盖 v1 内存归一化与 v2 解析）与 `packages/sidecar/src/workers.ts`：内置槽显式 `enabled: false` 含非法键保留禁用报 `worker_disabled`，未禁用含非法键局部隔离报 `INVALID_INPUT/worker_config_invalid` 且不入 `alternatives`/`candidates`；同步更新 `tests/unit/protocol/w4a-codex-workers-policy.test.ts` 旧断言并新增 Wave 1 独立回归套件。
-- [ ] 完成 Wave 1 离线全检 + OVSR 配套盲审 + 独立提交。
+- [x] 在 `packages/store/src/db-types.ts` 显式区分 `BEGIN` 失败、确认回滚成功与提交/回滚状态不明的事务错误元数据；自 `packages/store/src/writes-advance.ts`（797 行）迁出本段故障检查与交付辅助至 `packages/store/src/writes-advance-helpers.ts`（拟新增），在 `planAdvance` 与副作用前识别本段故障结算（阻断广播、内嵌续派与误退 hold，限当前 running segment，最后一个非轮内兄弟切案）。
+- [x] 新增 `packages/store/src/writes-settlement-fallback.ts`（拟新增）实现独立最小故障结算事务（同实例在途守卫、`unknown/settlement_failed`、留全锁 `released_at = NULL`、不退预算与 hold、单发/无活跃兄弟切 `waiting/fault`、轮内子 Run 仅结子 Run 并通知父方、提交后发 `.done`）。
+- [x] 新增 `packages/sidecar/src/settlement-guard.ts`（拟新增）封装正式结算与早退结算三级容错守卫（可证明未提交的瞬时 `SQLITE_BUSY` 最多 1 次短退避重试且重读状态重算决策 → 最小故障结算 → 复用 `SidecarDiagnosticsRing` + 有界未结故障暴露 `/v1/health`），接入 `packages/sidecar/src/case-engine.ts`（隔离准备失败分支 `#settleEarlyExit` 异常防外层二次结算）；将 `packages/sidecar/src/case-engine-multi.ts` 中 `pendingHandoverByCase` 改为 Store 提交返回后的同一同步调用栈内登记（每次尝试独立候选，回滚即丢弃）。
+- [x] 为三驱动补齐既有 `DriverAdapter.dispose?()` 实现（外部驱动仅清理本地资源），升级 `CaseEngine#disposeAll()` 覆盖正在启动的迟到句柄与全部在途句柄。
+- [x] 升级 `packages/protocol/src/workers-config.ts`（同时覆盖 v1 内存归一化与 v2 解析）与 `packages/sidecar/src/workers.ts`：内置槽显式 `enabled: false` 含非法键保留禁用报 `worker_disabled`，未禁用含非法键局部隔离报 `INVALID_INPUT/worker_config_invalid` 且不入 `alternatives`/`candidates`；同步更新 `tests/unit/protocol/w4a-codex-workers-policy.test.ts` 旧断言并新增 Wave 1 独立回归套件。
+- [x] 完成 Wave 1 离线全检 + OVSR 配套盲审 + 独立提交。
 
 ### Wave 2 · 观测真相、三态 Gateway、入口 `mode` 消歧与 Wait 投影闭环
 - [ ] 新增 `packages/protocol/src/driver-policy.ts`（拟新增）收敛跨驱动观测事实、三态 Gateway、`RunLiveness`、`InteractionSummary` 与 `DeliveryAssessment` 契约；升级 `packages/drivers/src/codex-gpt-protocol.ts` 解码对象态 `sandbox` 为兼容字符串 `observed.sandbox` + 脱敏 `sandboxDetail`（零本机路径泄漏）。

@@ -1,9 +1,9 @@
 // packages/sidecar/src/case-engine.ts — 多代理 Case 编排引擎（single / consult / review_loop / salon + 轮内 peer-mcp + 停稳控制）
 
 import {
-  ContractError, ERROR_CODES, canonicalIntent, isActiveRunStatus,
+  ContractError, ERROR_CODES, isActiveRunStatus,
   type DriverRegistryPort, type DriverRunHandlePort, type DriverRunOutcomePort,
-  type SignalsPort, type StoreCaseControlPortResult,
+  type SidecarUnresolvedSettlementFault, type SignalsPort, type StoreCaseControlPortResult,
   type StoreRecoverPortResult, type StoreReleaseRunPortResult, type StoreSettlementPortResult,
   type StoreStartCasePortInput, type StoreStartCasePortResult, type WorktreeAttachment,
 } from '@ovsr/protocol';
@@ -17,7 +17,13 @@ import {
   buildLaunchRequestForStoredRun, buildReserveInputForResumePlan,
   findPreviousEffectiveFrozenDelivery, settleMultiMemberRun,
 } from './case-engine-multi.ts';
-import { executeStopOrchestration, type StopOrchestrationInput } from './case-engine-stop.ts';
+import {
+  disposeEngineResources,
+  executeStopOrchestration,
+  runDeduplicatedStop,
+  type InFlightStopEntry,
+  type StopOrchestrationInput,
+} from './case-engine-stop.ts';
 import {
   deriveFallbackProjectName, resolveRunThreadTitle,
   type LaunchRunRequest, type StartSingleCaseLaunchMeta,
@@ -27,16 +33,21 @@ import {
 } from './dispatch-context.ts';
 import { buildDriverStartContext } from './driver-start-context.ts';
 import {
-  CancelledBeforeSendAbort, REPORT_PREVIEW_LIMIT, SHUTDOWN_SIGNAL_WAIT_MS,
-  STOP_SETTLEMENT_WAIT_MS, SUMMARY_PREVIEW_LIMIT,
-  buildEarlyExitSettlementInput, buildOutcomeSettlementInput,
+  CancelledBeforeSendAbort, SHUTDOWN_SIGNAL_WAIT_MS, STOP_SETTLEMENT_WAIT_MS,
   buildSettlementSignalTasks, createFsArtifactWriter,
-  flushStorePendingWakes, isValidDriverHandle, raceWithTimeout, truncateText, writeDoneSignalSafe,
+  flushStorePendingWakes, isValidDriverHandle, raceWithTimeout, writeDoneSignalSafe,
   type EngineActivityCounts, type EngineRuntimeCounts, type MultiSettlementExtras, type RunArtifactWriter,
 } from './engine-helpers.ts';
 import type { SidecarDiagnosticRecorder, SidecarDiagnosticsRing } from './diagnostics-ring.ts';
 import { PeerInlineHub, type InlinePeerAskSuccessData, type PeerServerEndpoint } from './peer-inline.ts';
 import { RunRuntimeState } from './run-runtime-state.ts';
+import {
+  UnresolvedSettlementFaultTracker,
+  buildEarlyExitMultiOutcome,
+  commitSingleEarlyExitWithGuard,
+  commitSingleOutcomeWithGuard,
+  type EarlyExitKind,
+} from './settlement-guard.ts';
 
 export type { EngineActivityCounts, EngineRuntimeCounts, RunArtifactWriter } from './engine-helpers.ts';
 export type { LaunchRunRequest, StartSingleCaseLaunchMeta } from './dispatch-context.ts';
@@ -59,6 +70,7 @@ export interface CaseEngineOptions {
   readonly activityThrottleMs?: number;
   readonly activityNow?: () => number;
   readonly diagnostics?: SidecarDiagnosticsRing;
+  readonly settlementRetryBackoffMs?: number;
   /** 仅用于测试在指定运行结算时注入 SAVEPOINT 故障。 */
   readonly savepointErrorHook?: (runId: string) => (() => void) | undefined;
 }
@@ -76,21 +88,22 @@ export class CaseEngine {
   readonly #runDeadlineMs?: number;
   readonly #now: () => number;
   readonly #diagnostics?: SidecarDiagnosticsRing;
+  readonly #settlementRetryBackoffMs?: number;
   readonly #savepointErrorHook?: (runId: string) => (() => void) | undefined;
   readonly #peerInline: PeerInlineHub;
   readonly #activityTracker: RunActivityTracker;
+  readonly #unresolvedFaults: UnresolvedSettlementFaultTracker;
 
   readonly #runtime = new RunRuntimeState();
   readonly #runQueues = new Map<string, Promise<void>>();
   readonly #activeStopExternalTrackers = new Map<Set<string>, ReadonlySet<string>>();
-  readonly #inFlightStops = new Map<
-    string,
-    { readonly intent: string; readonly promise: Promise<Readonly<Record<string, unknown>>> }
-  >();
+  readonly #inFlightStops = new Map<string, InFlightStopEntry>();
   readonly #pendingSignalPromises = new Set<Promise<unknown>>();
   readonly #pendingWakeFlushPromises = new Set<Promise<unknown>>();
   readonly #shutdownCancelledRunIds = new Set<string>();
+  readonly #lateDisposePromises = new Set<Promise<unknown>>();
   readonly #pendingHandoverByCase = new Map<string, Set<string>>();
+  #disposed = false;
 
   constructor(options: CaseEngineOptions) {
     this.#instanceId = options.instanceId;
@@ -107,7 +120,9 @@ export class CaseEngine {
     this.#runDeadlineMs = options.runDeadlineMs;
     this.#now = options.now ?? (() => Date.now());
     this.#diagnostics = options.diagnostics;
+    this.#settlementRetryBackoffMs = options.settlementRetryBackoffMs;
     this.#savepointErrorHook = options.savepointErrorHook;
+    this.#unresolvedFaults = new UnresolvedSettlementFaultTracker({ now: this.#now });
     this.#activityTracker = new RunActivityTracker({
       instanceId: this.#instanceId,
       store: this.#store,
@@ -180,7 +195,9 @@ export class CaseEngine {
   }
 
   #assertRunEligibleToProceed(runId: string, caseId: string, segment: number): void {
-    if (this.#runtime.frozenRuns.has(runId)) throw new CancelledBeforeSendAbort(`运行 ${runId} 已收到停止冻结，取消发送。`);
+    if (this.#disposed || this.#runtime.frozenRuns.has(runId)) {
+      throw new CancelledBeforeSendAbort(`运行 ${runId} 已收到停止冻结，取消发送。`);
+    }
     const run = this.#store.queryRunStatus(runId);
     if (!run) throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到运行记录：${runId}`);
     if (run.instanceId !== this.#instanceId) {
@@ -387,8 +404,14 @@ export class CaseEngine {
     let runLifecycleClosed = false;
 
     try {
-      let handle: DriverRunHandlePort;
+      let handle: DriverRunHandlePort | undefined;
       let resolvedWorktree: WorktreeAttachment | undefined;
+      let earlyBlock: { readonly reason: string; readonly message: string } | null = null;
+      let startAbort: {
+        readonly kind: 'cancelled_before_send' | 'start_failure';
+        readonly reason: string;
+        readonly message: string;
+      } | null = null;
       try {
         await this.#enqueueRunOp(runId, () => {
           this.#assertRunEligibleToProceed(runId, caseId, segment);
@@ -418,50 +441,66 @@ export class CaseEngine {
           },
         });
         if (!prep.ok) {
-          await this.#settleEarlyExit(req, 'pre_start_blocked', prep.reason, prep.message);
-          return;
-        }
-        resolvedWorktree = prep.worktree;
-
-        const context = buildDriverStartContext({
-          req: prep.effectiveReq,
-          instanceId: this.#instanceId,
-          store: this.#store,
-          runsDir: this.#runsDir,
-          worktree: resolvedWorktree,
-          preparedPrompt: prep.preparedPrompt,
-          enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
-          assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
-          onActivity: (text, message, kind, meta) => {
-            if (runLifecycleClosed || !this.#runtime.runTasks.has(runId)) return;
-            this.#activityTracker.record(runId, { text, message, kind, toolEvents: meta?.toolEvents });
-          },
-          onAfterStarted: (id, startedText) => {
-            if (runLifecycleClosed || !this.#runtime.runTasks.has(id)) return;
-            this.#activityTracker.reconcileAfterStarted(id, startedText);
-          },
-        });
-
-        const adapter = this.#drivers.getAdapter(req.adapter);
-        const candidate = await adapter.start(context);
-        if (!isValidDriverHandle(candidate)) {
-          throw new ContractError(
-            ERROR_CODES.INTERNAL_ERROR,
-            `驱动 ${req.adapter} 未返回有效的运行句柄。`,
-            { reason: 'adapter_start_error' },
-          );
-        }
-        handle = candidate;
-        this.#runtime.activeHandles.set(runId, handle);
-        if (handle.capabilities.stop === 'external') this.#markExternalStopRun(runId);
-      } catch (err) {
-        if (err instanceof CancelledBeforeSendAbort) {
-          await this.#settleEarlyExit(req, 'cancelled_before_send', 'cancelled_before_send', err.message);
+          earlyBlock = { reason: prep.reason, message: prep.message };
         } else {
-          await this.#settleEarlyExit(req, 'start_failure', 'adapter_start_error', sanitizeEngineLogText(err));
+          resolvedWorktree = prep.worktree;
+          const context = buildDriverStartContext({
+            req: prep.effectiveReq,
+            instanceId: this.#instanceId,
+            store: this.#store,
+            runsDir: this.#runsDir,
+            worktree: resolvedWorktree,
+            preparedPrompt: prep.preparedPrompt,
+            enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
+            assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
+            onActivity: (text, message, kind, meta) => {
+              if (runLifecycleClosed || !this.#runtime.runTasks.has(runId)) return;
+              this.#activityTracker.record(runId, { text, message, kind, toolEvents: meta?.toolEvents });
+            },
+            onAfterStarted: (id, startedText) => {
+              if (runLifecycleClosed || !this.#runtime.runTasks.has(id)) return;
+              this.#activityTracker.reconcileAfterStarted(id, startedText);
+            },
+          });
+
+          const adapter = this.#drivers.getAdapter(req.adapter);
+          const candidate = await adapter.start(context);
+          if (!isValidDriverHandle(candidate)) {
+            throw new ContractError(
+              ERROR_CODES.INTERNAL_ERROR,
+              `驱动 ${req.adapter} 未返回有效的运行句柄。`,
+              { reason: 'adapter_start_error' },
+            );
+          }
+          handle = candidate;
+          if (this.#disposed) {
+            if (handle.capabilities.stop !== 'external') {
+              const p = this.#runtime.dispatchHandleStop(runId, handle, 'shutdown');
+              this.#lateDisposePromises.add(p);
+              void p.finally(() => this.#lateDisposePromises.delete(p));
+            }
+            return;
+          }
+          this.#runtime.activeHandles.set(runId, handle);
+          if (handle.capabilities.stop === 'external') this.#markExternalStopRun(runId);
         }
+      } catch (err) {
+        startAbort =
+          err instanceof CancelledBeforeSendAbort
+            ? { kind: 'cancelled_before_send', reason: 'cancelled_before_send', message: err.message }
+            : { kind: 'start_failure', reason: 'adapter_start_error', message: sanitizeEngineLogText(err) };
+      }
+
+      // 准备失败分支与启动异常分支独立隔离于外层 try/catch 之外，严禁被二次结算为 adapter_start_error
+      if (earlyBlock) {
+        await this.#settleEarlyExit(req, 'pre_start_blocked', earlyBlock.reason, earlyBlock.message);
         return;
       }
+      if (startAbort) {
+        await this.#settleEarlyExit(req, startAbort.kind, startAbort.reason, startAbort.message);
+        return;
+      }
+      if (!handle) return;
 
       const currentAfterStart = this.#store.queryRunStatus(runId);
       if (
@@ -510,7 +549,7 @@ export class CaseEngine {
       rawReport: extras?.rawReport,
       fallbackToolEvents: extras?.fallbackToolEvents,
       worktreesDir: this.#worktreesDir,
-      stoppedDuringSettlement: this.#runtime.stoppedDuringSettlement.has(req.runId),
+      isStoppedDuringSettlement: () => this.#runtime.stoppedDuringSettlement.has(req.runId),
       isCaseStoppedOrFrozen: (id) => this.#runtime.frozenRuns.has(id),
       pendingHandoverByCase: this.#pendingHandoverByCase,
       onCaseClosed: (cid) => this.#cleanupClosedCaseDirs(cid),
@@ -518,12 +557,33 @@ export class CaseEngine {
       trackSignal: (p) => this.#trackSignalEmission(p),
       launchStoredRun: (id) => this.#launchStoredRun(id),
       onDiagnostic: this.#recordDiagnostic,
+      faultTracker: this.#unresolvedFaults,
+      settlementRetryBackoffMs: this.#settlementRetryBackoffMs,
     });
+  }
+
+  #singleSettlementEnv(req: LaunchRunRequest) {
+    return {
+      runId: req.runId,
+      caseId: req.caseId,
+      segment: req.segment,
+      instanceId: this.#instanceId,
+      store: this.#store,
+      signals: this.#signals,
+      enqueueRunOp: <R>(id: string, op: () => Promise<R> | R) => this.#enqueueRunOp(id, op),
+      retryBackoffMs: this.#settlementRetryBackoffMs,
+      onDiagnostic: this.#recordDiagnostic,
+      faultTracker: this.#unresolvedFaults,
+      trackSignal: (p: Promise<unknown>) => this.#trackSignalEmission(p),
+      onCaseClosed: (cid: string) => this.#cleanupClosedCaseDirs(cid),
+      emitCommittedSignals: (settled: StoreSettlementPortResult, seg: number) =>
+        this.#emitSettlementSignals(settled, seg),
+    };
   }
 
   async #settleEarlyExit(
     req: LaunchRunRequest,
-    kind: 'cancelled_before_send' | 'start_failure' | 'pre_start_blocked',
+    kind: EarlyExitKind,
     reason: string,
     message: string,
   ): Promise<void> {
@@ -531,13 +591,7 @@ export class CaseEngine {
     const lastActivity = this.#activityTracker.takeAndDispose(req.runId);
     await this.#runtime.detachHandleAndDrainActiveStop(req.runId);
     if (req.isMultiMember && this.#peerInline) {
-      const outcome: DriverRunOutcomePort =
-        kind === 'cancelled_before_send'
-          ? { status: 'cancelled', reason: 'cancelled_before_send', summary: safeMessage, message: safeMessage }
-          : kind === 'pre_start_blocked'
-            ? { status: 'blocked', reason, summary: safeMessage, message: safeMessage, preStartBlocked: true }
-            : { status: 'unknown', reason, summary: safeMessage, message: safeMessage };
-      await this.#runMultiSettlement(req, outcome, {
+      await this.#runMultiSettlement(req, buildEarlyExitMultiOutcome(kind, reason, safeMessage), {
         artifactPath: null,
         artifactWriteFailed: false,
         artifactErrorMsg: undefined,
@@ -548,28 +602,15 @@ export class CaseEngine {
       });
       return;
     }
-
-    const settled = await this.#enqueueRunOp(req.runId, () => {
-      const current = this.#store.queryRunStatus(req.runId);
-      if (!current || !isActiveRunStatus(current.status)) return null;
-      return this.#store.commitRunSettlementAndAdvance(
-        buildEarlyExitSettlementInput({
-          runId: req.runId,
-          instanceId: this.#instanceId,
-          current,
-          kind,
-          reason,
-          message,
-          stopEvidence: this.#runtime.stopEvidenceByRun.get(req.runId) ?? null,
-          stopError: this.#runtime.stopErrorsByRun.get(req.runId),
-          lastToolEvents: lastActivity?.toolEvents,
-        }),
-      );
+    await commitSingleEarlyExitWithGuard({
+      ...this.#singleSettlementEnv(req),
+      kind,
+      reason,
+      message,
+      stopEvidence: this.#runtime.stopEvidenceByRun.get(req.runId) ?? null,
+      stopError: this.#runtime.stopErrorsByRun.get(req.runId),
+      lastToolEvents: lastActivity?.toolEvents,
     });
-    if (settled) {
-      if (settled.caseState === 'closed') this.#cleanupClosedCaseDirs(settled.caseId);
-      await this.#emitSettlementSignals(settled, req.segment);
-    }
   }
 
   async #settleOutcome(
@@ -577,7 +618,7 @@ export class CaseEngine {
     worktree: WorktreeAttachment | undefined,
     outcome: DriverRunOutcomePort,
   ): Promise<void> {
-    const { runId, segment } = req;
+    const { runId } = req;
     const lastActivity = this.#activityTracker.takeAndDispose(runId);
     this.#runtime.settlingRuns.add(runId);
 
@@ -625,77 +666,34 @@ export class CaseEngine {
       return;
     }
 
-    const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
-    const preview = truncateText(outcome.preview ?? rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
-
-    const settled = await this.#enqueueRunOp(runId, () => {
-      const current = this.#store.queryRunStatus(runId);
-      if (!current || !isActiveRunStatus(current.status)) return null;
-
-      return this.#store.commitRunSettlementAndAdvance(
-        buildOutcomeSettlementInput({
-          runId,
-          instanceId: this.#instanceId,
-          current,
-          outcome,
-          recordedStopEvidence: this.#runtime.stopEvidenceByRun.get(runId),
-          stopError: this.#runtime.stopErrorsByRun.get(runId),
-          artifactPath,
-          artifactWriteFailed,
-          artifactErrorMsg,
-          freezeResult,
-          reviewBasis,
-          summary,
-          preview,
-          rawReport: typeof outcome.reportText === 'string' ? outcome.reportText : undefined,
-          stoppedDuringSettlement: this.#runtime.stoppedDuringSettlement.has(runId),
-          fallbackToolEvents: lastActivity?.toolEvents,
-        }),
-      );
+    await commitSingleOutcomeWithGuard({
+      ...this.#singleSettlementEnv(req),
+      outcome,
+      recordedStopEvidence: this.#runtime.stopEvidenceByRun.get(runId),
+      stopError: this.#runtime.stopErrorsByRun.get(runId),
+      artifactPath,
+      artifactWriteFailed,
+      artifactErrorMsg,
+      freezeResult,
+      reviewBasis,
+      rawReport,
+      isStoppedDuringSettlement: () => this.#runtime.stoppedDuringSettlement.has(runId),
+      fallbackToolEvents: lastActivity?.toolEvents,
     });
-
-    if (settled) {
-      if (settled.caseState === 'closed') this.#cleanupClosedCaseDirs(settled.caseId);
-      await this.#emitSettlementSignals(settled, segment);
-    }
   }
 
   stop(input: StopOrchestrationInput): Promise<Readonly<Record<string, unknown>>> {
-    const intent = canonicalIntent({
-      action: 'stop',
-      ...(input.runId ? { runId: input.runId } : {}),
-      ...(input.caseId ? { caseId: input.caseId } : {}),
-    });
-    const existing = this.#inFlightStops.get(input.requestId);
-    if (existing) {
-      if (existing.intent !== intent) {
-        return Promise.reject(
-          new ContractError(ERROR_CODES.REQUEST_CONFLICT, `request_id=${input.requestId} 已在途但 stop 意图不一致。`, {
-            reason: 'idempotency_mismatch',
-            details: { requestId: input.requestId },
-          }),
-        );
-      }
-      return existing.promise;
-    }
-
-    const task = this.#executeStop(input).finally(() => {
-      if (this.#inFlightStops.get(input.requestId)?.promise === task) this.#inFlightStops.delete(input.requestId);
-    });
-    this.#inFlightStops.set(input.requestId, { intent, promise: task });
-    return task;
-  }
-
-  async #executeStop(input: StopOrchestrationInput): Promise<Readonly<Record<string, unknown>>> {
-    return await executeStopOrchestration(input, {
-      instanceId: this.#instanceId,
-      store: this.#store,
-      peerInline: this.#peerInline,
-      stopSettlementWaitMs: this.#stopSettlementWaitMs,
-      runtime: this.#runtime,
-      activeStopExternalTrackers: this.#activeStopExternalTrackers,
-      isAdapterExternal: (adapterId) => this.#isAdapterExternal(adapterId),
-    });
+    return runDeduplicatedStop(input, this.#inFlightStops, () =>
+      executeStopOrchestration(input, {
+        instanceId: this.#instanceId,
+        store: this.#store,
+        peerInline: this.#peerInline,
+        stopSettlementWaitMs: this.#stopSettlementWaitMs,
+        runtime: this.#runtime,
+        activeStopExternalTrackers: this.#activeStopExternalTrackers,
+        isAdapterExternal: (adapterId) => this.#isAdapterExternal(adapterId),
+      }),
+    );
   }
 
   pauseCase(input: { readonly requestId: string; readonly caseId: string; readonly expectedRevision?: number; readonly reason?: string }): StoreCaseControlPortResult {
@@ -719,6 +717,10 @@ export class CaseEngine {
 
   hasActiveHandle(runId: string): boolean {
     return Boolean(runId && this.#runtime.activeHandles.has(runId));
+  }
+
+  getUnresolvedSettlementFaults(): readonly SidecarUnresolvedSettlementFault[] {
+    return this.#unresolvedFaults.snapshot();
   }
 
   getRuntimeCounts(): EngineRuntimeCounts {
@@ -760,22 +762,14 @@ export class CaseEngine {
   }
 
   async disposeAll(): Promise<void> {
-    this.disposeInlinePeerAsks();
-    // 对本地可停止的已取消轮内子 Run 有界等待其停止结算完成，避免先于结算关闭 Store；external 驱动不阻塞等待
-    const localSettlingTasks: Promise<unknown>[] = [];
-    for (const runId of this.#shutdownCancelledRunIds) {
-      const handle = this.#runtime.activeHandles.get(runId);
-      const isExternal = handle ? handle.capabilities.stop === 'external' : false;
-      if (!isExternal) {
-        const task = this.#runtime.runTasks.get(runId);
-        if (task) localSettlingTasks.push(task);
-      }
-    }
-    this.#shutdownCancelledRunIds.clear();
-    if (localSettlingTasks.length > 0) {
-      await raceWithTimeout(localSettlingTasks, 5_000);
-    }
-    this.#activityTracker.disposeAll();
-    await this.#drivers.disposeAll();
+    this.#disposed = true;
+    await disposeEngineResources({
+      runtime: this.#runtime,
+      shutdownCancelledRunIds: this.#shutdownCancelledRunIds,
+      lateDisposePromises: this.#lateDisposePromises,
+      activityTracker: this.#activityTracker,
+      drivers: this.#drivers,
+      disposeInlinePeerAsks: () => this.disposeInlinePeerAsks(),
+    });
   }
 }

@@ -26,6 +26,7 @@ import {
   WORKER_DRIVER_META,
   WORKER_MEMORY_SCOPES,
   buildBuiltinDefaultSpec,
+  buildIsolatedBuiltinSlotSpec,
   createDefaultWorkersConfig,
   isPlainRecord,
   isRegisteredDriverId,
@@ -320,20 +321,29 @@ function parseV1ConfigToV2InMemory(
         const slotId = slotKey as BuiltinSlotId;
         if (!isPlainRecord(slotVal)) {
           warnings.push(`invalid_slot:${slotId}:slot_not_object`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, 'slot_not_object');
           continue;
         }
         const badKey = Object.keys(slotVal).find((k) => !V1_SLOT_ALLOWED_KEYS.has(k));
         if (badKey) {
-          warnings.push(`invalid_slot:${slotId}:v1_field_unsupported:${badKey}`);
+          const reason = `v1_field_unsupported:${badKey}`;
+          warnings.push(`invalid_slot:${slotId}:${reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, reason);
           continue;
         }
         if (slotId !== 'gpt-expert' && (slotVal['model'] !== undefined) !== (slotVal['effort'] !== undefined)) {
-          warnings.push(`invalid_slot:${slotId}:v1_model_effort_must_be_paired`);
+          const reason = 'v1_model_effort_must_be_paired';
+          warnings.push(`invalid_slot:${slotId}:${reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, reason);
           continue;
         }
         const parsed = parseV2BuiltinSlot(slotId, slotVal);
-        if (!parsed.ok) warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
-        else slotMap[slotId] = parsed.spec;
+        if (!parsed.ok) {
+          warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, parsed.reason);
+        } else {
+          slotMap[slotId] = parsed.spec;
+        }
       }
     }
   }
@@ -459,8 +469,14 @@ export function parseWorkersConfig(
         }
         const slotId = slotKey as BuiltinSlotId;
         const parsed = parseV2BuiltinSlot(slotId, slotVal);
-        if (!parsed.ok) warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
-        else slotMap[slotId] = parsed.spec;
+        if (!parsed.ok) {
+          warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, parsed.reason, {
+            allowRawAdapter: true,
+          });
+        } else {
+          slotMap[slotId] = parsed.spec;
+        }
       }
     }
   }
@@ -549,7 +565,12 @@ export function recommendWorkerAlternatives(
   const driverCapabilities = options?.driverCapabilities;
   return listWorkersSortedByPriority(config)
     .filter((w) => {
-      if (w.id === excludeWorkerId || !w.enabled || driverAvailable[w.adapter] === false) {
+      if (
+        w.id === excludeWorkerId ||
+        !w.enabled ||
+        Boolean(w.invalidReason) ||
+        driverAvailable[w.adapter] === false
+      ) {
         return false;
       }
       if (!required) return true;
@@ -569,11 +590,24 @@ export function resolveWorkerSlot(config: WorkersConfigSnapshot, workerId: strin
   const clean = typeof workerId === 'string' ? workerId.trim() : '';
   if ((BUILTIN_SLOT_IDS as readonly string[]).includes(clean)) {
     const slot = config.slots[clean as BuiltinSlotId];
-    if (!slot.enabled) {
+    if (slot.explicitlyDisabled === true || (!slot.enabled && !slot.invalidReason)) {
       throw new ContractError(ERROR_CODES.INVALID_INPUT, `Worker ${clean} 已被禁用。`, {
         reason: 'worker_disabled',
-        details: { workerId: clean },
+        details: {
+          workerId: clean,
+          ...(slot.invalidReason ? { invalidReason: slot.invalidReason } : {}),
+        },
       });
+    }
+    if (slot.invalidReason) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `Worker ${clean} 配置非法，已局部隔离：${slot.invalidReason}`,
+        {
+          reason: 'worker_config_invalid',
+          details: { workerId: clean, invalidReason: slot.invalidReason },
+        },
+      );
     }
     return slot;
   }

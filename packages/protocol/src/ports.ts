@@ -120,6 +120,38 @@ export interface StoreSettlementPortResult {
   readonly refunded: boolean;
 }
 
+export interface StoreSettlementFallbackPortInput {
+  readonly runId: string;
+  readonly instanceId: string;
+  readonly reason?: string | null;
+  readonly diagnosticMessage?: string | null;
+  readonly now?: string;
+}
+
+export interface StoreSettlementFallbackPortResult {
+  readonly applied: boolean;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly segment: number;
+  readonly runStatus: RunStatus;
+  readonly reason: string | null;
+  readonly caseState: CaseState;
+  readonly revision: number;
+  readonly isInlinePeerChild: boolean;
+  readonly parentRunId: string | null;
+  readonly transitionedCase: boolean;
+  readonly deferredCaseTransition: boolean;
+}
+
+export interface SidecarUnresolvedSettlementFault {
+  readonly runId: string;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly reason: string;
+  readonly count: number;
+  readonly failedAt: string;
+}
+
 export interface StoreRecoverPortResult {
   readonly recoveredRunIds: readonly string[];
   readonly recoveredCaseIds: readonly string[];
@@ -346,6 +378,9 @@ export interface StorePort {
     readonly reason?: string;
   }): void;
   commitRunSettlementAndAdvance(input: StoreSettlementPortInput): StoreSettlementPortResult;
+  commitSettlementFallback(
+    input: StoreSettlementFallbackPortInput,
+  ): StoreSettlementFallbackPortResult;
   recover(input: { readonly instanceId: string }): StoreRecoverPortResult;
   listPendingWakes(): readonly PendingWakeEntryPort[];
   clearPendingWakes(input: { readonly caseId: string; readonly wakeKeys?: readonly string[] }): void;

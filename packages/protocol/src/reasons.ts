@@ -62,6 +62,7 @@ export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
     run_blocked: '子运行被阻断',
     run_failed: '子运行执行失败',
     run_unknown: '子运行未确认停稳',
+    settlement_failed: '运行结算落盘失败（已保留占位锁）',
     run_cancelled: '子运行已取消',
     paused: '协作已暂停',
     manual_pause: '已手动暂停',
@@ -151,6 +152,7 @@ export const RUN_REASON_LABELS: Readonly<Record<string, string>> =
     invalid_image: '图片附件无效或超出限制',
     adapter_start_error: '驱动启动异常',
     adapter_wait_error: '等待驱动结果异常',
+    settlement_failed: '运行结算落盘失败（已保留占位锁）',
     launch_failed: '拉起运行进程失败',
     codex_session_error: 'Codex 会话执行异常',
     driver_exit_nonzero: '驱动进程非零退出',
@@ -202,6 +204,7 @@ export const CONTROL_REASON_LABELS: Readonly<Record<string, string>> =
     sidecar_busy: '协调服务仍有在途任务，暂无法重载',
     idempotency_mismatch: '相同 requestId 的请求意图不一致',
     worker_disabled: '目标工作槽位已禁用',
+    worker_config_invalid: '目标工作槽位配置非法，已局部隔离',
     worker_preset_missing: '未找到指定自定义工作预设',
     capability_unsupported: '目标驱动不满足所需能力',
     confirmed_stopped_false: '尚未确认运行已停止，拒绝释放占位',
@@ -340,6 +343,7 @@ export const FAULT_EXIT_REASONS = /* @__PURE__ */ Object.freeze([
   'run_failed',
   'run_blocked',
   'run_unknown',
+  'settlement_failed',
 ] as const);
 
 export const CONVERGED_EXIT_REASON_SET: ReadonlySet<string> = /* @__PURE__ */ new Set(

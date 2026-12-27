@@ -33,6 +33,7 @@ import {
   type CodexSpawnSpec,
 } from './codex-gpt-connection.ts';
 import {
+  buildCodexDisposedOutcome,
   buildCodexPreStartDeadlineOutcome,
   extractMatchedCodexTurnReadback,
   finalizeCodexSessionOutcome,
@@ -134,7 +135,21 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
   };
 
   let mainConn: CodexConnectionHandle | null = null;
+  let readbackConn: CodexConnectionHandle | null = null;
   let readbackStopEvidence: StopEvidence | null = null;
+  let locallyDisposed = false;
+  const registerReadbackConn = (c: CodexConnectionHandle): (() => void) => {
+    readbackConn = c;
+    if (locallyDisposed) void c.closeAndVerify('driver_dispose');
+    return () => { if (readbackConn === c) readbackConn = null; };
+  };
+  const unregisterDisposer = options.registerLocalDisposer?.(async () => {
+    locallyDisposed = true; disconnected = true; bumpActivity(false);
+    await Promise.allSettled([
+      ...(mainConn ? [mainConn.closeAndVerify('driver_dispose')] : []),
+      ...(readbackConn ? [readbackConn.closeAndVerify('driver_dispose')] : []),
+    ]);
+  });
 
   const currentBinding = (includeTurn: boolean): Record<string, unknown> =>
     buildCodexCurrentBinding(
@@ -160,6 +175,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     baseOutcome: DriverRunOutcomePort,
     stopCause: string,
   ): Promise<DriverRunOutcomePort> => {
+    unregisterDisposer?.();
     const mainEvidence = mainConn
       ? await mainConn.closeAndVerify(stopCause)
       : createUnstartedStopEvidence();
@@ -335,6 +351,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         },
       });
 
+      if (locallyDisposed) return await finish(buildCodexDisposedOutcome(currentBinding(false)), 'driver_dispose');
       // 进程启动完成后重算握手剩余时间，避免启动耗时叠加突破外部期限
       const initTimeoutMs = preSendRpcTimeoutMs();
       if (initTimeoutMs <= 0) return await finishPreStartDeadline();
@@ -642,20 +659,12 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         if (currentNow >= hardDeadlineAt) break;
 
         if (disconnected) {
-          if (!effectiveEphemeral) {
+          if (!effectiveEphemeral && !locallyDisposed) {
             const readRes = await performCodexReadOnlyThreadRead({
-              targetThreadId: threadId,
-              hardDeadlineAt,
-              now,
-              executable: options.executable,
-              cwd: options.cwd,
-              baseEnv: options.baseEnv,
-              platform: options.platform,
-              rpcTimeoutMs,
-              stopBudgetMs,
-              buildSpawnSpec: options.buildSpawnSpec,
-              spawnFn: options.spawnFn,
-              onDiagnostic: recordTransportDiagnostic,
+              targetThreadId: threadId, hardDeadlineAt, now, executable: options.executable,
+              cwd: options.cwd, baseEnv: options.baseEnv, platform: options.platform,
+              rpcTimeoutMs, stopBudgetMs, buildSpawnSpec: options.buildSpawnSpec,
+              spawnFn: options.spawnFn, onDiagnostic: recordTransportDiagnostic, registerActiveConn: registerReadbackConn,
             });
             // 先保存停稳证据再判断成功与否，确保失败路径绝不丢失回读停稳证据
             readbackStopEvidence = readRes.stopEvidence;

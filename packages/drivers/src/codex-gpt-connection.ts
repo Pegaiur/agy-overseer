@@ -70,6 +70,8 @@ export interface CodexSessionOptions extends CodexSessionTimings {
   readonly platform: NodeJS.Platform;
   readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
   readonly spawnFn?: CodexSpawnFn;
+  /** 登记本地连接/计时器清理器（仅用于驱动 dispose 释放本地资源，绝不伪造远端取消）。 */
+  readonly registerLocalDisposer?: (disposeLocal: () => Promise<void>) => () => void;
 }
 
 export interface CodexSpawnSpec {
@@ -260,6 +262,7 @@ export async function performCodexReadOnlyThreadRead(params: {
   readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
   readonly spawnFn?: CodexSpawnFn;
   readonly onDiagnostic?: (diag: JsonRpcTransportDiagnostic) => void;
+  readonly registerActiveConn?: (conn: CodexConnectionHandle) => () => void;
 }): Promise<CodexReadOnlyThreadReadResult> {
   const remBeforeSpawn = params.hardDeadlineAt - params.now();
   if (remBeforeSpawn <= 0) {
@@ -290,23 +293,29 @@ export async function performCodexReadOnlyThreadRead(params: {
       stopEvidence: createUnstartedStopEvidence(),
     };
   }
+  const unregisterConn = params.registerActiveConn?.(conn);
   let rawRead: unknown;
   let readErr: unknown;
+  let stopEvidence: StopEvidence;
   try {
-    const remInit = params.hardDeadlineAt - params.now();
-    if (remInit <= 0) throw new Error('hard_deadline_exceeded');
-    await initializeCodexTransport(conn.transport, Math.min(params.rpcTimeoutMs, Math.max(1, remInit)));
-    const remRead = params.hardDeadlineAt - params.now();
-    if (remRead <= 0) throw new Error('hard_deadline_exceeded');
-    rawRead = await conn.transport.request(
-      'thread/read',
-      { threadId: params.targetThreadId, includeTurns: true },
-      { timeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remRead)) },
-    );
-  } catch (err) {
-    readErr = err;
+    try {
+      const remInit = params.hardDeadlineAt - params.now();
+      if (remInit <= 0) throw new Error('hard_deadline_exceeded');
+      await initializeCodexTransport(conn.transport, Math.min(params.rpcTimeoutMs, Math.max(1, remInit)));
+      const remRead = params.hardDeadlineAt - params.now();
+      if (remRead <= 0) throw new Error('hard_deadline_exceeded');
+      rawRead = await conn.transport.request(
+        'thread/read',
+        { threadId: params.targetThreadId, includeTurns: true },
+        { timeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remRead)) },
+      );
+    } catch (err) {
+      readErr = err;
+    }
+    stopEvidence = await conn.closeAndVerify('readback_done');
+  } finally {
+    unregisterConn?.();
   }
-  const stopEvidence = await conn.closeAndVerify('readback_done');
   if (readErr !== undefined) {
     return {
       ok: false,
