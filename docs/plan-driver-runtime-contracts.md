@@ -85,7 +85,7 @@
 - [x] 升级 `packages/sidecar/src/session-reuse.ts` 与 `packages/sidecar/src/session-reuse-helpers.ts`：在 6 字段指纹外叠加历史 `observed` 策略/模式/模型漂移检查，并核验续聊后配置一致性（禁退 `session/new`）。
 - [x] 新增 `packages/protocol/src/write-delivery.ts`（拟新增），贯通 `writes-settle.ts`、`writes-advance.ts`、`case-advance.ts`、`case-advance-single.ts` 落地 `waiting / needs_ruling / write_delivery_unverified`（`effective: false`、不写 `deliveryPostId` 退出锚点、保 `failed/empty_output` 优先级）；贯通 `case-engine-resume.ts` / `dispatch-context.ts` / `worktree-review-basis.ts` 区分首次交付与返工前版缺失（落 `unavailable`）；同波落地显式 `next: 'retry'` 与 `resume:retry` 建议动作（贯通 `tool-schemas.ts`、`validation.ts`、`resume-plan.ts`、`resume-plan-helpers.ts`、`writes-resume.ts`、`exit-boundary.ts`、`errors.ts`、`ui.ts`、`wait-validate.ts`、`host-context.ts`，严禁普通 `continue` 获取写权）。
 - [x] 升级 `packages/protocol/src/reasons.ts`、`packages/protocol/src/ui.ts` 与 `packages/ui/src/`（`run-observability.ts`、`RunOverviewTab.tsx`、`RunDetailView.tsx` 等），只读展示新原因标签、活性进展、策略偏差与拒收诊断（不改核心信息架构，保 29 项公开导出与 11 文件静态包白名单，补生成 `ui:preview` 核验）。
-- [ ] 完成 Wave 4 离线全检 + OVSR 配套盲审 + 独立提交；随后更新 `docs/specs/drivers.md`、`docs/specs/kernel-store.md`、`docs/specs/case-protocol.md` 与 `docs/inbox.md`（仅删除本次实际清偿子项），运行隔离 `--profile=next` 实机回归，清空 `notes` `## 待跟进` 后按收口纪律独立提交 `git rm` 过程文档。
+- [x] 完成 Wave 4 离线全检 + OVSR 配套盲审 + 独立提交；随后更新 `docs/specs/drivers.md`、`docs/specs/kernel-store.md`、`docs/specs/case-protocol.md` 与 `docs/inbox.md`（仅删除本次实际清偿子项），运行隔离 `--profile=next` 实机回归，清空 `notes` `## 待跟进` 后按收口纪律独立提交 `git rm` 过程文档。
 
 ---
 
