@@ -6,6 +6,7 @@ import {
   decodeCodexSandboxValue,
   normalizeCodexSandboxMode,
   type CodexSandboxDetail,
+  type ConfigDiagnosticsSnapshot,
   type DecodedCodexSandbox,
   type DeliveredContextMetadata,
 } from '@ovsr/protocol';
@@ -100,6 +101,7 @@ const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredPeerGuide',
   'deliveredOmittedImagePaths',
   'threadTitleKind',
+  'configDiagnostics',
 ]);
 
 export interface CodexObservedState {
@@ -120,6 +122,7 @@ export interface CodexBindingState {
   readonly requestedModel: string | null;
   readonly requestedEffort: string | null;
   readonly observed: CodexObservedState;
+  readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
   readonly desktopProjectId: string | null;
   readonly threadTitleKind?: 'blind_placeholder' | 'topic' | null;
   readonly pendingDeliveryMeta?: DeliveredContextMetadata;
@@ -189,6 +192,9 @@ export function buildCodexCurrentBinding(
     obsOut['approvalsReviewer'] = state.observed.approvalsReviewer;
   }
   binding['observed'] = obsOut;
+  if (state.configDiagnostics) {
+    binding['configDiagnostics'] = state.configDiagnostics;
+  }
 
   if (state.observed.model !== undefined) {
     binding['model'] = state.observed.model;

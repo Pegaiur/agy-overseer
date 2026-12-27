@@ -32,6 +32,7 @@ import {
   isRegisteredDriverId,
   isValidMemoryScope,
   isValidWorkerEffort,
+  isValidWorkerMode,
   isValidWorkerModelSlug,
   normalizeDriverPriority,
   normalizeLabelOrHint,
@@ -56,6 +57,7 @@ export {
   createDefaultWorkersConfig,
   isRegisteredDriverId,
   isValidWorkerEffort,
+  isValidWorkerMode,
   isValidWorkerModelSlug,
   normalizeDriverPriority,
   parseConfiguredProbeTimeoutMs,
@@ -141,6 +143,17 @@ function parseV2BuiltinSlot(
     else return { ok: false, reason: 'invalid_effort' };
   }
 
+  let mode: string | null = meta.mode;
+  if (Object.prototype.hasOwnProperty.call(raw, 'mode') && raw['mode'] !== undefined) {
+    if (raw['mode'] === null) {
+      mode = null;
+    } else if (isValidWorkerMode(raw['mode'])) {
+      mode = raw['mode'];
+    } else {
+      return { ok: false, reason: 'invalid_mode' };
+    }
+  }
+
   let memoryScope: WorkerMemoryScope = meta.capabilities.defaultMemoryScope;
   if (raw['memoryScope'] !== undefined) {
     if (!isValidMemoryScope(raw['memoryScope'])) return { ok: false, reason: 'invalid_memory_scope' };
@@ -173,7 +186,7 @@ function parseV2BuiltinSlot(
       builtin: true,
       adapter,
       role: meta.role,
-      mode: meta.mode,
+      mode,
       access: 'workspace-write',
       model,
       effort,
@@ -220,6 +233,17 @@ function parseV2Preset(
     effort = raw['effort'];
   }
 
+  let mode: string | null = meta.mode;
+  if (Object.prototype.hasOwnProperty.call(raw, 'mode') && raw['mode'] !== undefined) {
+    if (raw['mode'] === null) {
+      mode = null;
+    } else if (isValidWorkerMode(raw['mode'])) {
+      mode = raw['mode'];
+    } else {
+      return { ok: false, reason: 'invalid_preset_mode' };
+    }
+  }
+
   let memoryScope: WorkerMemoryScope = meta.capabilities.defaultMemoryScope;
   if (raw['memoryScope'] !== undefined) {
     if (!isValidMemoryScope(raw['memoryScope'])) {
@@ -254,7 +278,7 @@ function parseV2Preset(
       builtin: false,
       adapter,
       role: meta.role,
-      mode: meta.mode,
+      mode,
       access: 'workspace-write',
       model,
       effort,
@@ -636,6 +660,7 @@ export function buildWorkerExecutionSnapshot(
   overrides?: {
     readonly model?: string | null;
     readonly thoughtLevel?: string | null;
+    readonly mode?: string | null;
     readonly memoryScope?: WorkerMemoryScope;
     readonly inlinePeer?: boolean;
   },
@@ -649,7 +674,7 @@ export function buildWorkerExecutionSnapshot(
     role: worker.role,
     model: overrides?.model !== undefined ? overrides.model : worker.model,
     thoughtLevel: overrides?.thoughtLevel !== undefined ? overrides.thoughtLevel : worker.effort,
-    mode: worker.mode,
+    mode: overrides?.mode !== undefined ? overrides.mode : worker.mode,
     access: worker.access,
     memoryScope: overrides?.memoryScope !== undefined ? overrides.memoryScope : worker.memoryScope,
     inlinePeer:

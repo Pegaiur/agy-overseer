@@ -44,6 +44,8 @@ export const PRE_START_BLOCKED_REASONS: ReadonlySet<string> = new Set([
   'resume_failed',
   'readonly_policy_downgrade_failed',
   'model_unavailable',
+  'mode_unsupported',
+  'sandbox_readonly',
 ]);
 
 export type PromptWriteState = 'not_called' | 'pending' | 'confirmed' | 'failed';

@@ -608,7 +608,7 @@ test('AcpSession requireModelReady 最小止血矩阵：new 缺模型/空观察/
   });
   assert.equal(resumeReplayed.ok, true);
 
-  // 4. set_config_option(model) RPC 失败 -> 阻断；thought_level 失败与已有有效 observed 下的未知 slug -> 仅告警放行
+  // 4. set_config_option(model) RPC 失败或未知模型 slug -> 均严格阻断 model_unavailable；thought_level 失败仍 best-effort 放行
   const rpcErrModel = await runCase({
     openMethod: 'session/new',
     openResult: { sessionId: 's-4', configOptions: [{ id: 'model', currentValue: 'default-model', options: [{ value: 'gemini-pro' }] }] },
@@ -619,20 +619,28 @@ test('AcpSession requireModelReady 最小止血矩阵：new 缺模型/空观察/
   assert.ok(rpcErrModel.err instanceof AcpSessionError && rpcErrModel.err.reason === 'model_unavailable');
   assert.ok(rpcErrModel.state.configWarnings.some((w) => w.startsWith('config_set_failed:model:')));
 
+  const unlistedBlocked = await runCase({
+    openMethod: 'session/new',
+    openResult: { sessionId: 's-5', configOptions: [{ id: 'model', currentValue: 'default-model', options: [{ value: 'default-model' }] }] },
+    input: { model: 'unlisted-slug', requireModelReady: true },
+  });
+  assert.equal(unlistedBlocked.ok, false);
+  assert.ok(unlistedBlocked.err instanceof AcpSessionError && unlistedBlocked.err.reason === 'model_unavailable');
+  assert.ok(unlistedBlocked.state.configWarnings.includes('config_value_unsupported:model=unlisted-slug'));
+
   const thoughtBestEffort = await runCase({
     openMethod: 'session/new',
     openResult: {
-      sessionId: 's-5',
+      sessionId: 's-6',
       configOptions: [
         { id: 'model', currentValue: 'default-model', options: [{ value: 'default-model' }] },
         { id: 'thought_level', currentValue: 'medium', options: [{ value: 'high' }] },
       ],
     },
     setConfigBehavior: 'rpc_error_thought',
-    input: { model: 'unlisted-slug', thoughtLevel: 'high', requireModelReady: true },
+    input: { model: 'default-model', thoughtLevel: 'high', requireModelReady: true },
   });
   assert.equal(thoughtBestEffort.ok, true);
-  assert.ok(thoughtBestEffort.state.configWarnings.includes('config_value_unsupported:model=unlisted-slug'));
   assert.ok(thoughtBestEffort.state.configWarnings.some((w) => w.startsWith('config_set_failed:thought_level:')));
 
   // 5. arbitrateAcpOutcome 对 model_unavailable 仅在未发 prompt + 干净停稳时标 preStartBlocked: true；未停稳降 unknown

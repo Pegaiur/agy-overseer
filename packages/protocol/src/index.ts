@@ -203,6 +203,7 @@ export {
   createDefaultWorkersConfig,
   isRegisteredDriverId,
   isValidWorkerEffort,
+  isValidWorkerMode,
   isValidWorkerModelSlug,
   listWorkersSortedByPriority,
   normalizeDriverPriority,

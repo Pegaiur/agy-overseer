@@ -30,7 +30,7 @@ import type { AcpSessionState } from './acp-session.ts';
 import {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
-  assertHermesReadonlyPolicyBeforePrompt,
+  assertHermesPolicyBeforePrompt,
   classifyHermesGatewayEvidence,
   isHermesReadonlyTask,
   mergeHermesGatewayState,
@@ -430,17 +430,21 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         hasGatewayEvidence: () => gatewayState === 'confirmedActive',
 
         buildPromptBlocks: (state) => {
-          assertHermesReadonlyPolicyBeforePrompt(state, {
+          assertHermesPolicyBeforePrompt(state, {
             readonlyTask,
             explicitMode: context.mode,
+            explicitModel: context.model,
+            resolvedModel: negotiation?.resolvedModel,
           });
           return [{ type: 'text', text: promptText }];
         },
 
         beforePromptWrite: (state) => {
-          assertHermesReadonlyPolicyBeforePrompt(state, {
+          assertHermesPolicyBeforePrompt(state, {
             readonlyTask,
             explicitMode: context.mode,
+            explicitModel: context.model,
+            resolvedModel: negotiation?.resolvedModel,
           });
         },
 

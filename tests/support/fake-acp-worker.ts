@@ -434,13 +434,23 @@ rl.on('line', (line) => {
             id: 'model',
             category: 'model',
             currentValue: 'default-model',
-            options: [{ group: 'main', options: [{ value: 'default-model' }, { value: 'gemini-pro' }] }],
+            options: [
+              {
+                group: 'main',
+                options: [
+                  { value: 'default-model' },
+                  { value: 'gemini-pro' },
+                  { value: 'gemini-helium' },
+                  { value: 'gemini-4-neon' },
+                ],
+              },
+            ],
           },
           {
             id: 'thought_level',
             category: 'thought_level',
             currentValue: 'medium',
-            options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
+            options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }],
           },
           {
             id: 'mode',

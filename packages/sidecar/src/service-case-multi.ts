@@ -294,6 +294,7 @@ export async function handleMultiTemplateCaseStart(params: {
         overrides: {
           ...(m.model ? { model: m.model } : {}),
           ...(m.thoughtLevel ? { thoughtLevel: m.thoughtLevel } : {}),
+          ...(m.mode ? { mode: m.mode } : {}),
           ...(m.memoryScope !== undefined ? { memoryScope: m.memoryScope as WorkerExecutionSnapshot['memoryScope'] } : {}),
           // inlinePeer 取预设开启与成员未禁用的交集：成员仅允许进一步关闭，严禁覆盖预设关闭的 inlinePeer:false
           ...(m.inlinePeer === false ? { inlinePeer: false } : {}),

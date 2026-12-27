@@ -207,51 +207,38 @@ test('hermes-acp 45s 默认 RPC、session/resume 禁降级、无冒号唯一后�
     assert.equal(obs1['mode'], 'workspace_session');
     assert.equal((out1.result?.['warnings'] as string[] | undefined)?.includes('config_drift') ?? false, false);
 
-    // 2. 多命中后缀 -> model_ambiguous 不设置；显式 provider 禁跨源；回显偏差记 config_drift
+    // 2. 多命中后缀 -> model_ambiguous 启前阻断 model_unavailable 不发 prompt；effort 偏差仍完成并记 config_drift
+    const ambigConfigOptions = [
+      {
+        id: 'model',
+        category: 'model',
+        currentValue: 'anthropic:shared-model',
+        options: [{ value: 'anthropic:shared-model' }, { value: 'openrouter:shared-model' }],
+      },
+      { id: 'effort', category: 'effort', currentValue: 'low', options: [{ value: 'low' }, { value: 'high' }] },
+      { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'ask', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+    ];
     const d2 = createHermesAcpDriver({
-      ...makeFakeHermesSpawnSpec(
-        {
-          logPath: logAmbig,
-          configOptions: [
-            {
-              id: 'model',
-              category: 'model',
-              currentValue: 'anthropic:shared-model',
-              options: [
-                { value: 'anthropic:shared-model' },
-                { value: 'openrouter:shared-model' },
-              ],
-            },
-            {
-              id: 'effort',
-              category: 'effort',
-              currentValue: 'low',
-              options: [{ value: 'low' }, { value: 'high' }],
-            },
-            {
-              id: 'edit_approval_policy',
-              category: 'edit_approval_policy',
-              currentValue: 'ask',
-              options: [{ value: 'ask' }, { value: 'workspace_session' }],
-            },
-          ],
-          setConfigObservedOverride: { effort: 'low' },
-        },
-        dir,
-      ),
+      ...makeFakeHermesSpawnSpec({ logPath: logAmbig, configOptions: ambigConfigOptions }, dir),
     });
-    const out2 = await (
-      await d2.start(baseContext({ cwd: dir, model: 'shared-model', thoughtLevel: 'high' }))
-    ).wait();
-    assert.equal(out2.status, 'completed');
-    const warnings2 = (out2.result?.['warnings'] as string[]) ?? [];
-    assert.ok(warnings2.includes('model_ambiguous'));
-    assert.ok(warnings2.includes('config_drift'));
+    const out2 = await (await d2.start(baseContext({ cwd: dir, model: 'shared-model', thoughtLevel: 'high' }))).wait();
+    assert.equal(out2.status, 'blocked');
+    assert.equal(out2.reason, 'model_unavailable');
+    assert.equal(out2.preStartBlocked, true);
+    assert.ok(((out2.result?.['warnings'] as string[]) ?? []).includes('model_ambiguous'));
     const recAmbig = JSON.parse(fs.readFileSync(logAmbig, 'utf8')) as {
+      methods: string[];
       paramsByMethod: Record<string, Array<{ configId?: string }>>;
     };
-    const setCalls = recAmbig.paramsByMethod['session/set_config_option'] ?? [];
-    assert.equal(setCalls.some((c) => c.configId === 'model'), false, 'model_ambiguous 严禁发 set_config_option');
+    assert.equal((recAmbig.paramsByMethod['session/set_config_option'] ?? []).some((c) => c.configId === 'model'), false, 'model_ambiguous 严禁发 set_config_option');
+    assert.equal(recAmbig.methods.includes('session/prompt'), false);
+
+    const d2Effort = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec({ configOptions: ambigConfigOptions, setConfigObservedOverride: { effort: 'low' } }, dir),
+    });
+    const out2Effort = await (await d2Effort.start(baseContext({ cwd: dir, model: 'anthropic:shared-model', thoughtLevel: 'high' }))).wait();
+    assert.equal(out2Effort.status, 'completed');
+    assert.ok(((out2Effort.result?.['warnings'] as string[]) ?? []).includes('config_drift'));
 
     // 3. session/resume 失败落 blocked/resume_failed + preStartBlocked:true，绝不降级 session/new
     const d3 = createHermesAcpDriver({

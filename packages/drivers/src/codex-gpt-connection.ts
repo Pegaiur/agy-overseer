@@ -570,18 +570,20 @@ export async function raceCodexProbeWithWake<T>(
   }
 }
 
-/** 构造 thread/start RPC 入参。 */
+/** 构造 thread/start RPC 入参（只读任务可单向收窄 sandbox: 'read-only'，写任务绝不自动提权）。 */
 export function buildCodexThreadStartParams(params: {
   readonly cwd: string;
   readonly ephemeral: boolean;
   readonly desktopProjectId: string | null;
   readonly requestedModel: string | null;
   readonly requestedEffort: string | null;
+  readonly sandbox?: string | null;
 }): Record<string, unknown> {
   return {
     cwd: params.cwd,
     ephemeral: params.ephemeral,
     threadSource: 'user',
+    ...(params.sandbox ? { sandbox: params.sandbox } : {}),
     ...(params.desktopProjectId ? { projectId: params.desktopProjectId } : {}),
     ...(params.requestedModel ? { model: params.requestedModel, allowProviderModelFallback: false } : {}),
     ...(params.requestedEffort ? { config: { model_reasoning_effort: params.requestedEffort } } : {}),
@@ -679,6 +681,8 @@ export async function applyCodexPreSendThreadMetadata(params: {
   readonly preSendRpcTimeoutMs: () => number;
   readonly isPreSendExternalTimeout: (err: unknown) => boolean;
   readonly setSelfRenaming: (active: boolean) => void;
+  readonly onSettingsUpdated?: (raw: unknown) => void;
+  readonly onModelSettingsUpdateFailed?: (err: unknown) => void;
   readonly onWarning: (warning: string) => void;
 }): Promise<CodexPreSendMetadataResult> {
   let threadTitleKind = params.initialThreadTitleKind;
@@ -720,7 +724,7 @@ export async function applyCodexPreSendThreadMetadata(params: {
     const settingsTimeoutMs = params.preSendRpcTimeoutMs();
     if (settingsTimeoutMs <= 0) return { kind: 'deadline', threadTitleKind };
     try {
-      await params.transport.request(
+      const updateRes = await params.transport.request(
         'thread/settings/update',
         {
           threadId: params.threadId,
@@ -729,9 +733,13 @@ export async function applyCodexPreSendThreadMetadata(params: {
         },
         { timeoutMs: settingsTimeoutMs },
       );
+      params.onSettingsUpdated?.(updateRes);
     } catch (err) {
       if (params.isPreSendExternalTimeout(err)) throw err;
       params.onWarning('thread_settings_update_failed');
+      if (params.requestedModel !== null && params.observedModel !== params.requestedModel) {
+        params.onModelSettingsUpdateFailed?.(err);
+      }
     }
   }
 

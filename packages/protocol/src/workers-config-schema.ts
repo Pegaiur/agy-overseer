@@ -47,6 +47,7 @@ export const CUSTOM_PRESET_ID_RE = /^custom-[a-z0-9][a-z0-9-]{0,24}$/;
 const AGY_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const GENERIC_EFFORT_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const MODEL_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,127}$/;
+const WORKER_MODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 
 export const V2_TOP_LEVEL_KEYS = new Set([
   'schemaVersion',
@@ -71,6 +72,7 @@ export const V2_SLOT_ALLOWED_KEYS = new Set([
   'adapter',
   'model',
   'effort',
+  'mode',
   'label',
   'purposeHint',
   'enabled',
@@ -93,6 +95,7 @@ export const V2_PRESET_ALLOWED_KEYS = new Set([
   'adapter',
   'model',
   'effort',
+  'mode',
   'label',
   'purposeHint',
   'enabled',
@@ -134,7 +137,7 @@ export interface WorkerSlotSpec {
   readonly builtin: boolean;
   readonly adapter: CanonicalDriverId;
   readonly role: 'acp' | 'gpt' | 'hermes';
-  readonly mode: 'auto' | null;
+  readonly mode: string | null;
   readonly access: 'workspace-write';
   readonly model: string | null;
   readonly effort: string | null;
@@ -168,7 +171,7 @@ export interface WorkerExecutionSnapshot {
   readonly role: 'acp' | 'gpt' | 'hermes';
   readonly model: string | null;
   readonly thoughtLevel: string | null;
-  readonly mode: 'auto' | null;
+  readonly mode: string | null;
   readonly access: 'workspace-write';
   readonly memoryScope: WorkerMemoryScope;
   readonly inlinePeer: boolean;
@@ -247,6 +250,15 @@ export function isValidWorkerEffort(adapter: CanonicalDriverId, value: unknown):
   if (typeof value !== 'string') return false;
   if (adapter === 'agy-acp') return AGY_EFFORTS.has(value);
   return GENERIC_EFFORT_RE.test(value);
+}
+
+/** 校验 workers.json v2 槽位/预设 mode 字段（非空受控模式标识，拒绝 any/all、空白、控制字符与超长串）。 */
+export function isValidWorkerMode(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (!WORKER_MODE_RE.test(value)) return false;
+  const lower = value.toLowerCase();
+  if (lower === 'any' || lower === 'all') return false;
+  return true;
 }
 
 export function isValidMemoryScope(value: unknown): value is WorkerMemoryScope {

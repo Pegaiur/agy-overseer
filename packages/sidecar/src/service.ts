@@ -413,6 +413,7 @@ export class SidecarService {
           ...(asOptionalString(input['thoughtLevel'])
             ? { thoughtLevel: asOptionalString(input['thoughtLevel']) }
             : {}),
+          ...(asOptionalString(input['mode']) ? { mode: asOptionalString(input['mode']) } : {}),
           ...(rawMemScope === 'run' ||
           rawMemScope === 'case' ||
           rawMemScope === 'project' ||

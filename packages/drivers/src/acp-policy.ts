@@ -122,6 +122,7 @@ export interface BuildAcpConfigDiagnosticsInput {
   };
   readonly resolvedModel?: string | null;
   readonly modelUnsupported?: boolean;
+  readonly modeUnsupported?: boolean;
 }
 
 /**
@@ -176,6 +177,16 @@ export function buildAcpConfigDiagnosticsSnapshot(
     return undefined;
   }
 
+  const inferredModelUnsupported =
+    input.modelUnsupported === true ||
+    sessionState.configWarnings.includes('model_ambiguous') ||
+    (obsModel === null &&
+      sessionState.configWarnings.some((w) => w.startsWith('config_set_failed:model:')));
+  const inferredModeUnsupported =
+    input.modeUnsupported === true ||
+    (obsMode === null &&
+      sessionState.configWarnings.some((w) => w.startsWith('config_set_failed:mode:')));
+
   return {
     ...(hasModel
       ? {
@@ -184,7 +195,7 @@ export function buildAcpConfigDiagnosticsSnapshot(
             observed: obsModel,
             fullAllowedValues: modelAllowed,
             effectiveRequested: input.resolvedModel,
-            forceUnsupported: input.modelUnsupported,
+            forceUnsupported: inferredModelUnsupported,
           }),
         }
       : {}),
@@ -203,6 +214,7 @@ export function buildAcpConfigDiagnosticsSnapshot(
             requested: reqMode,
             observed: obsMode,
             fullAllowedValues: modeAllowed,
+            forceUnsupported: inferredModeUnsupported,
           }),
         }
       : {}),

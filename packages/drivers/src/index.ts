@@ -61,6 +61,8 @@ export {
   AcpSessionError,
   applyAcpSessionConfig,
   applyObservedConfigUpdate,
+  assertAcpModelReady,
+  assertAcpWriteModeReady,
   createAcpSessionState,
   flattenConfigOptionValues,
   getAcpConfigSnapshot,
@@ -217,6 +219,14 @@ export {
 } from './codex-gpt-protocol.ts';
 
 export {
+  buildCodexConfigDiagnostics,
+  evaluateCodexPreSendPolicyGate,
+  isCodexModelRejectedError,
+  isCodexObservedSandboxReadOnly,
+  isCodexParamUnsupportedError,
+} from './codex-gpt-policy.ts';
+
+export {
   CODEX_APP_SERVER_ARGS,
   startCodexGptSession,
   type CodexSessionOptions,
@@ -248,6 +258,8 @@ export {
 export {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
+  assertHermesPolicyBeforePrompt,
+  assertHermesReadonlyPolicyBeforePrompt,
   classifyHermesGatewayEvidence,
   detectHermesGatewayEvidence,
   isHermesReadonlyTask,

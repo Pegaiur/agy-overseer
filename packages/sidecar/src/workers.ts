@@ -45,7 +45,7 @@ export interface WorkerCatalogEntry {
   readonly builtin: boolean;
   readonly adapter: CanonicalDriverId;
   readonly role: 'acp' | 'gpt' | 'hermes';
-  readonly mode: 'auto' | null;
+  readonly mode: string | null;
   readonly access: 'workspace-write';
   readonly model: string | null;
   readonly effort: string | null;
@@ -699,6 +699,7 @@ export async function resolveWorkerAndBuildSnapshot(params: {
   readonly overrides?: {
     readonly model?: string | null;
     readonly thoughtLevel?: string | null;
+    readonly mode?: string | null;
     readonly memoryScope?: WorkerMemoryScope;
     readonly inlinePeer?: boolean;
   };
