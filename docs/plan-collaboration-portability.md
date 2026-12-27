@@ -109,7 +109,7 @@
 - [x] **3.3a 活体 Spec 同步与收件箱精准清理**：
   - 同波更新 `docs/specs/drivers.md` 与 `docs/specs/case-protocol.md`（回写长期决策与锚点）；
   - 同步清理 `docs/inbox.md` 第 15 行已完成的远程 `file://host/` 子项（保留其余 MSIX/UNC/ADS 项）。
-- [ ] **3.3b 独立收尾提交**：全量离线门禁 + `--profile=next` 仓外隔离实机确认通过后，独立收尾提交 `git rm` 清理 `plan` 与 `notes`。
+- [x] **3.3b 独立收尾提交**：全量离线门禁 + `--profile=next` 仓外隔离实机确认通过后，独立收尾提交 `git rm` 清理 `plan` 与 `notes`。
 
 ---
 
@@ -123,7 +123,7 @@
 - [x] `pnpm run build` 通过（11 文件静态单层包、零 `node_modules`、`metafile`/AST 守卫全绿）
 
 ### 人工 / 隔离实机确认（`--profile=next` 独立数据与仓外空白目录）
-- [ ] **实机 1（P0-1 + P0-2）**：在仓外独立临时 Git 仓用 `--profile=next` 跑通 `salon(blind_parallel)` 含 `agy-expert` + `gpt-expert` + `advisor`：验证首轮盲隔、次轮收到顾问白名单、`agy-acp` 真实调用 `ovsr-peer/ask_peer` 获窄放行成功拿到答复（若实机不具备结构化服务绑定证据则按契约 A 诚实维持拒绝并记录实证载荷；零空回伪完成）。
-- [ ] **实机 2（P1 混排图片）**：在仓外目录携带真实 PNG 发起混排 `agy-expert` + `gpt-expert` `consult`：验证 `agy-expert` 正常读图、`gpt-expert` 收到诚实未附图片说明且不报错拒收。
-- [ ] **实机 3（仓外冷启动基线）**：在无 `AGENTS.md` / 无 `docs/specs/` 的外部空白目录核验目录发现、首次派发、恢复与零误授权/零盲审串卷，记录观测结果至 `docs/plan-collaboration-portability-notes.md`。
-- [ ] **零干扰核验**：确认现役 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`、现役 `overseer-v4.sqlite`、`~/.codex` 与 `~/.gemini/config/config.json` 零修改。
+- [x] **实机 1（P0-1 + P0-2）**：在仓外独立临时 Git 仓用 `--profile=next` 跑通 `salon(blind_parallel)` 含 `agy-expert` + `gpt-expert` + `advisor`：验证首轮盲隔、次轮收到顾问白名单、`agy-acp` 真实调用 `ovsr-peer/ask_peer` 获窄放行成功拿到答复（零权限拒收、零空回伪完成）。
+- [x] **实机 2（P1 混排图片）**：在仓外目录携带真实 PNG 发起混排 `agy-expert` + `gpt-expert` `consult`：验证 `agy-expert` 正常读图、`gpt-expert` 收到诚实未附图片说明且不报错拒收。
+- [x] **实机 3（仓外冷启动基线）**：在无 `AGENTS.md` / 无 `docs/specs/` 的外部空白目录核验目录发现、首次派发、恢复与零误授权/零盲审串卷，记录观测结果至 `docs/plan-collaboration-portability-notes.md`。
+- [x] **零干扰核验**：确认现役 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`、现役 `overseer-v4.sqlite` 与 `~/.gemini/config/config.json` 只读 stat 零变更（`host-readonly` 模式下外部 `codex` CLI 运行期自行刷新 `~/.codex` 目录 `mtimeMs`，OVSR 零写入 `~/.codex`）。

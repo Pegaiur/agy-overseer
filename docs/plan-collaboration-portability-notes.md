@@ -28,6 +28,11 @@
     - **`toolCall.kind === "execute"`**（关键根因！真实 AGY CLI 对所有 `call_mcp_tool` MCP 工具调用统一标为 `kind: "execute"`）
     - `options`: `[{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]`
   - **真根因定案**：现行 `packages/drivers/src/acp-permission.ts` 在进入形态 ① 校验前把 `execute` 列入 `FORBIDDEN_APPROVAL_TOOL_KINDS`，导致 100% 真实 `agy acp` 轮内 `ovsr-peer/ask_peer` 调用直接被拒收；修复仅对经严格闭合结构化校验的形态 ①（`name === 'call_mcp_tool'` + `ServerName === 'ovsr-peer'` + `ToolName === 'ask_peer'` + 闭合 `Arguments` + `args` 深度一致 + 已注入 `ovsr-peer`）放行 `kind === 'execute'`，仍严禁 `edit`/`delete`/`move`，且形态 ② 严禁仅凭 `title` 认证工具身份并继续禁 `execute`。
+- **仓外 `--profile=next` 三场景隔离实机验收全绿（2026-12-27，独立 11 文件静包 + 独立临时 `pluginData` + 零 `AGENTS.md`/零 `docs/specs/` 外部空白 Git 仓）**：
+  - **实机 3（仓外冷启动基线）**：空账本 `query(projects, compact, includeWorkers:true)` 返回 `projects: []` 且实探目录 `agy-acp(supportsImages=true, inlinePeer=true)` / `codex-gpt(supportsImages=false, inlinePeer=false)` 全绿；省路径报 `WORKSPACE_REQUIRED`；显式 `projectPath` 首单（`worker`/`agy-acp`，requested/observed `gemini-helium/high`）正常读取仓外 `src/pricing.ts` 完成。
+  - **实机 2（P1 混排 `imagePaths`）**：`consult(independentReview:true)` 携带 `assets/badge.png` 混排 `agy-expert`（requested/observed `gemini-4-neon/xhigh`）+ `gpt-expert`（requested `null/null`、observed `gpt-6.3-astra/xhigh`）零拒收收敛（`consult_gathered`）；`m_agy` 实收图片附件回 `IMAGE_STATUS=ATTACHED`，`m_gpt` 自动剥离图片、落账 `deliveredOmittedImagePaths: ["assets/badge.png"]` 并诚实回 `IMAGE_STATUS=OMITTED`。
+  - **实机 1（P0-1 + P0-2 `salon(blind_parallel)` + 真实 `agy-acp` 轮内直连顾问）**：首轮 `salon_blind` 中 `agy_seat` 与 `gpt_seat` 严守盲隔（`deliveredPeerGuide: false`）；次轮公开 `delta` 成功为 `agy_seat` 补注并落账 `deliveredPeerGuide: true`；真实 `agy.exe acp` 调用 `ovsr-peer/ask_peer` 获窄权限 `allow_once` 放行，成功拉起 `adv_seat`（`worker`）完成问答并原样回流顾问核验口令，全员非空产出零 `empty_output`，最终双席一致收敛 `salon_converged`（`gpt_seat` observed `gpt-6.3-astra/xhigh`）。
+  - **零干扰只读 stat 核验**：现役 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`、现役 `overseer-v4.sqlite`、`~/.gemini/config/config.json`、`~/.hermes` 与 `%TEMP%\agy-overseer-data` 运行前后 stat 零变更；`host-readonly` 模式下外部 `codex` CLI 自身刷新 `~/.codex` 目录 `mtimeMs`（符合 `scripts/live.ts` 预期，OVSR 零写入 `~/.codex`）。
 
 ## 阻塞根因
 
