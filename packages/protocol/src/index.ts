@@ -364,6 +364,7 @@ export {
   decodeCodexSandboxValue,
   isConfigVerificationStatus,
   isHermesGatewayState,
+  mergeRunLiveness,
   normalizeCodexSandboxMode,
   sanitizeCodexSandboxDetail,
   sanitizeRunLiveness,
@@ -379,6 +380,20 @@ export {
   type InteractionSummary,
   type RunLiveness,
 } from './driver-policy.ts';
+
+export {
+  DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
+  DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
+  MAX_INTERACTION_TOOL_LABEL_CHARS,
+  InteractionBreaker,
+  createInteractionBreaker,
+  sanitizeInteractionSummary,
+  sanitizeInteractionToolLabel,
+  type InteractionBreakerLimitKind,
+  type InteractionBreakerOptions,
+  type InteractionDenialRecordResult,
+  type RecordInteractionDenialInput,
+} from './interaction-breaker.ts';
 
 export {
   CANONICAL_DRIVER_IDS,

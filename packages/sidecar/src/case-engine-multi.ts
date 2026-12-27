@@ -9,6 +9,7 @@ import {
   type DriverRunOutcomePort,
   type ProtocolTurnContext,
   type ReviewBasis,
+  type RunLiveness,
   type SignalsPort,
   type StopEvidence,
   type WorktreeAttachment,
@@ -319,6 +320,7 @@ export async function settleMultiMemberRun(params: {
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly fallbackLiveness?: RunLiveness;
   readonly worktreesDir?: string;
   readonly isStoppedDuringSettlement: () => boolean;
   readonly isCaseStoppedOrFrozen: (runId: string) => boolean;
@@ -349,6 +351,7 @@ export async function settleMultiMemberRun(params: {
     reviewBasis,
     rawReport,
     fallbackToolEvents,
+    fallbackLiveness,
     worktreesDir,
     isStoppedDuringSettlement,
     isCaseStoppedOrFrozen,
@@ -426,6 +429,7 @@ export async function settleMultiMemberRun(params: {
         preview,
         includeReportPathAlias: true,
         fallbackToolEvents,
+        fallbackLiveness,
       });
       const {
         isPreStartBlocked,

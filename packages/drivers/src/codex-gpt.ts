@@ -633,10 +633,12 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
         spawnFn: options.spawnFn,
         rpcTimeoutMs: options.rpcTimeoutMs,
         silenceWindowMs: options.silenceWindowMs,
+        earlyProbeIntervalMs: options.earlyProbeIntervalMs,
         maxSilenceExtensions: options.maxSilenceExtensions,
         hardTimeoutMs: options.hardTimeoutMs,
         stopBudgetMs: options.stopBudgetMs,
         maxConsecutiveInteractionDenials: options.maxConsecutiveInteractionDenials,
+        maxTotalInteractionDenials: options.maxTotalInteractionDenials,
         now: options.now,
         registerLocalDisposer: (disposeLocal) => {
           if (disposed) {

@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  mergeRunLiveness,
   resolveUnsettledStopReason,
   type RunAccess,
   type SendState,
@@ -425,19 +426,26 @@ export function applySettledRunRowInTx(
     skipSessionKeyDerivation:
       settlement.isPreStartBlocked || (!settlement.isUnknown && settlement.isCancelledBeforeSend),
   });
+  const existingResult = parseJsonObject(run.result_json);
   const mergedResult =
     settlement.hasUnsettledEvidence &&
     (settlement.requestedStatus !== 'unknown' ||
       (settlement.preReason !== null && settlement.effectiveReason !== settlement.preReason))
       ? mergeResultWithForcedUnknownDiagnostics(
-          parseJsonObject(run.result_json),
+          existingResult,
           params.resultPatch,
           {
             status: settlement.requestedStatus !== 'unknown' ? settlement.requestedStatus : null,
             reason: settlement.preReason,
           },
         )
-      : mergePatchObject(parseJsonObject(run.result_json), params.resultPatch);
+      : mergePatchObject(existingResult, params.resultPatch);
+  const mergedLiveness = mergeRunLiveness(existingResult['liveness'], params.resultPatch['liveness']);
+  if (mergedLiveness !== undefined) {
+    mergedResult['liveness'] = mergedLiveness;
+  } else {
+    delete mergedResult['liveness'];
+  }
 
   db.prepare(
     `UPDATE runs

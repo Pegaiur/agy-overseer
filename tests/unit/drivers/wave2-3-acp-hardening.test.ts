@@ -19,6 +19,7 @@ import {
   matchNarrowPermissionApproval,
   negotiateHermesSessionConfig,
   prepareCaseContext,
+  resetAcpPermissionConsecutiveDenials,
   shouldResetAcpPermissionDenials,
   startAcpLifecycle,
   upsertToolCallMeta,
@@ -624,15 +625,15 @@ test('D-01：applyObservedConfigUpdate 与 set_config_option 局部数组回包�
 
 test('D-02：shouldResetAcpPermissionDenials 纯函数守卫与「连续 + 总上限」双阈值（总计数永不清零）', () => {
   assert.equal(DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS, 15);
-  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'text', text: '进展' } }), true);
-  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { text: 'top-level ok' }), true);
-  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'text', text: '   \n\t' } }), false);
-  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { text: '   ' }), false);
-  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'image', data: 'abc' } }), false);
-  assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { status: 'completed' }), true);
-  assert.equal(shouldResetAcpPermissionDenials('tool_call', { status: 'completed' }), false);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { content: { type: 'text', text: '进展' } }), false);
+  assert.equal(shouldResetAcpPermissionDenials('agent_message_chunk', { text: 'top-level ok' }), false);
+  assert.equal(shouldResetAcpPermissionDenials('agent_thought_chunk', { text: 'thinking' }), false);
+  assert.equal(shouldResetAcpPermissionDenials('usage_update', { used: 100 }), false);
+  assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { status: 'completed' }), false, '缺工具身份不得清零');
+  assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { toolCallId: 't1', status: 'completed' }), true);
+  assert.equal(shouldResetAcpPermissionDenials('tool_call', { toolCallId: 't1', status: 'completed' }), false);
   for (const status of ['failed', 'cancelled', 'rejected', 'in_progress', 'pending']) {
-    assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { status }), false, `不得在 status=${status} 清零`);
+    assert.equal(shouldResetAcpPermissionDenials('tool_call_update', { toolCallId: 't1', status }), false, `不得在 status=${status} 清零`);
   }
 
   // 连续上限 3、总上限 6：每 2 次被拒后清零连续计数，前 6 次全部 reject_once，第 7 次触达累计总上限熔断
@@ -657,7 +658,7 @@ test('D-02：shouldResetAcpPermissionDenials 纯函数守卫与「连续 + 总�
       assert.equal(d.consecutiveDenials, i);
       assert.equal(d.totalDenials, round * 2 + i);
     }
-    tracker.consecutiveDenials = 0;
+    resetAcpPermissionConsecutiveDenials(tracker);
   }
   const d7 = evaluateAcpPermissionRequest({
     params,
@@ -690,13 +691,13 @@ test('D-02 生命周期集成：合法进展清零连续计数，非进展不清
         if (!msg.method && msg.id !== undefined) {
           responses.push(msg);
           if (msg.id === 1001) {
-            // 非进展事件不得清零连续计数；真实文本清零连续计数但保留总计数
+            // 非进展与纯正文不得清零连续计数；仅明确成功的工具执行清零连续计数但保留总计数
             out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call', toolCallId: 't1', status: 'in_progress' } } })}\n`);
-            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   ' } } } })}\n`);
-            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step1' } } } })}\n`);
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'text alone does not reset' } } } })}\n`);
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } } })}\n`);
             sendPerm(1002);
           } else if (msg.id === 1002) {
-            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } } })}\n`);
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'completed' } } })}\n`);
             sendPerm(1003);
           } else if (msg.id === 1003) {
             sendPerm(1004);
@@ -746,8 +747,8 @@ test('D-02 返工回归：缺失或空字符串 sessionId 的文本通知不得�
             if (msg.id === 1101) {
               const params =
                 label === 'empty'
-                  ? { sessionId: '', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fake progress' } } }
-                  : { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fake progress' } } };
+                  ? { sessionId: '', update: { sessionUpdate: 'tool_call_update', toolCallId: 't-fake', status: 'completed' } }
+                  : { update: { sessionUpdate: 'tool_call_update', toolCallId: 't-fake', status: 'completed' } };
               out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params })}\n`);
               sendPerm(1102);
             }

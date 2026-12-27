@@ -83,6 +83,9 @@ export async function executeStopOrchestration(
       if (!handle) continue;
       if (handle.capabilities.stop === 'external') {
         externalBlockedRuns.add(targetRunId);
+        if (typeof handle.requestReadback === 'function') {
+          void Promise.resolve(handle.requestReadback()).catch(() => {});
+        }
         continue;
       }
       handlesToStop.push({ runId: targetRunId, handle });

@@ -307,3 +307,22 @@ export function sanitizeRunLiveness(raw: unknown): RunLiveness | undefined {
     ...(silenceExtensionsUsed !== undefined ? { silenceExtensionsUsed } : {}),
   };
 }
+
+/**
+ * 逐字段增量合并两份 RunLiveness（均先经 sanitizeRunLiveness 白名单过滤）：
+ * - incoming 中显式提供的字段优先覆盖 base；
+ * - incoming 未提供的字段保留 base 已有观测值，严禁相互抹除。
+ */
+export function mergeRunLiveness(
+  base: unknown,
+  incoming: unknown,
+): RunLiveness | undefined {
+  const safeBase = sanitizeRunLiveness(base);
+  const safeIncoming = sanitizeRunLiveness(incoming);
+  if (!safeBase) return safeIncoming;
+  if (!safeIncoming) return safeBase;
+  return {
+    ...safeBase,
+    ...safeIncoming,
+  };
+}

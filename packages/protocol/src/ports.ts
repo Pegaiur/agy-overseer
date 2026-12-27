@@ -383,6 +383,7 @@ export interface StorePort {
     readonly instanceId: string;
     readonly activityText?: string | null;
     readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly liveness?: RunLiveness;
   }): void;
   markStopping(input: {
     readonly runId: string;
@@ -453,6 +454,7 @@ export interface StorePort {
 
 export interface DriverActivityMetaPort {
   readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly liveness?: RunLiveness;
 }
 
 export interface DriverStartHooksPort {
@@ -562,6 +564,7 @@ export interface DriverRunHandlePort {
   readonly endTurnReceived: boolean;
   stop(cause: string): Promise<StopEvidence | null>;
   wait(): Promise<DriverRunOutcomePort>;
+  requestReadback?(): Promise<void> | void;
 }
 
 export interface DriverPort {

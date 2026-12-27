@@ -6,8 +6,11 @@ import {
   ERROR_CODES,
   isActiveRunStatus,
   isLegacyCompatibleCanonicalIntent,
+  mergeRunLiveness,
+  sanitizeRunLiveness,
   type CaseMemberSpec,
   type RunAccess,
+  type RunLiveness,
   type SendState,
   type StoreStartCasePortInput,
   type StoreStartCasePortResult,
@@ -619,7 +622,7 @@ export function markStartedTx(
   });
 }
 
-/** 单事务运行期活动落盘（强校验 instance_id 与活跃态，裁剪 activity_text <= 256 字符并按需合并 result_json.toolEvents）。 */
+/** 单事务运行期活动落盘（强校验 instance_id 与活跃态，裁剪 activity_text <= 256 字符并按需合并 result_json.toolEvents 与白名单 liveness）。 */
 export function recordRunActivityTx(
   db: SqliteDatabaseLike,
   input: {
@@ -627,6 +630,7 @@ export function recordRunActivityTx(
     readonly instanceId: string;
     readonly activityText?: string | null;
     readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly liveness?: RunLiveness;
     readonly now?: string;
   },
 ): void {
@@ -636,10 +640,20 @@ export function recordRunActivityTx(
     const normalizedText =
       input.activityText !== undefined ? normalizeStoreActivityText(input.activityText) : null;
     const nextActivityText = normalizedText ?? row.activity_text;
+    const sanitizedLiveness =
+      input.liveness !== undefined ? sanitizeRunLiveness(input.liveness) : undefined;
     let nextResultJson = row.result_json;
-    if (input.toolEvents !== undefined) {
-      const mergedResult = mergePatchObject(parseJsonObject(row.result_json), {
-        toolEvents: sanitizeStoreToolEvents(input.toolEvents),
+    if (input.toolEvents !== undefined || sanitizedLiveness !== undefined) {
+      const existingResult = parseJsonObject(row.result_json);
+      const mergedLiveness =
+        sanitizedLiveness !== undefined
+          ? mergeRunLiveness(existingResult['liveness'], sanitizedLiveness)
+          : undefined;
+      const mergedResult = mergePatchObject(existingResult, {
+        ...(input.toolEvents !== undefined
+          ? { toolEvents: sanitizeStoreToolEvents(input.toolEvents) }
+          : {}),
+        ...(mergedLiveness !== undefined ? { liveness: mergedLiveness } : {}),
       });
       nextResultJson = JSON.stringify(mergedResult);
     }

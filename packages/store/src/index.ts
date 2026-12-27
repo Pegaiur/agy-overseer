@@ -6,6 +6,7 @@ import {
   ContractError,
   ERROR_CODES,
   type PendingWakeEntryPort,
+  type RunLiveness,
   type SendState,
   type StoreActivityCountsPort,
   type StoreCaseControlPortResult,
@@ -440,6 +441,7 @@ export interface StoreHandle extends StorePort {
     readonly instanceId: string;
     readonly activityText?: string | null;
     readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly liveness?: RunLiveness;
     readonly now?: string;
   }): void;
   markStopping(input: {

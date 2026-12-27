@@ -68,6 +68,7 @@ export interface CaseEngineOptions {
   readonly runDeadlineMs?: number;
   readonly now?: () => number;
   readonly activityThrottleMs?: number;
+  readonly activityKeepaliveMs?: number;
   readonly activityNow?: () => number;
   readonly diagnostics?: SidecarDiagnosticsRing;
   readonly settlementRetryBackoffMs?: number;
@@ -127,6 +128,7 @@ export class CaseEngine {
       instanceId: this.#instanceId,
       store: this.#store,
       intervalMs: options.activityThrottleMs,
+      keepaliveMs: options.activityKeepaliveMs,
       now: options.activityNow,
     });
 
@@ -455,7 +457,13 @@ export class CaseEngine {
             assertEligible: (id, cid, seg) => this.#assertRunEligibleToProceed(id, cid, seg),
             onActivity: (text, message, kind, meta) => {
               if (runLifecycleClosed || !this.#runtime.runTasks.has(runId)) return;
-              this.#activityTracker.record(runId, { text, message, kind, toolEvents: meta?.toolEvents });
+              this.#activityTracker.record(runId, {
+                text,
+                message,
+                kind,
+                toolEvents: meta?.toolEvents,
+                liveness: meta?.liveness,
+              });
             },
             onAfterStarted: (id, startedText) => {
               if (runLifecycleClosed || !this.#runtime.runTasks.has(id)) return;
@@ -548,6 +556,7 @@ export class CaseEngine {
       reviewBasis: extras?.reviewBasis ?? null,
       rawReport: extras?.rawReport,
       fallbackToolEvents: extras?.fallbackToolEvents,
+      fallbackLiveness: extras?.fallbackLiveness,
       worktreesDir: this.#worktreesDir,
       isStoppedDuringSettlement: () => this.#runtime.stoppedDuringSettlement.has(req.runId),
       isCaseStoppedOrFrozen: (id) => this.#runtime.frozenRuns.has(id),
@@ -599,6 +608,7 @@ export class CaseEngine {
         reviewBasis: null,
         rawReport: undefined,
         fallbackToolEvents: lastActivity?.toolEvents,
+        fallbackLiveness: lastActivity?.liveness,
       });
       return;
     }
@@ -610,6 +620,7 @@ export class CaseEngine {
       stopEvidence: this.#runtime.stopEvidenceByRun.get(req.runId) ?? null,
       stopError: this.#runtime.stopErrorsByRun.get(req.runId),
       lastToolEvents: lastActivity?.toolEvents,
+      lastLiveness: lastActivity?.liveness,
     });
   }
 
@@ -662,6 +673,7 @@ export class CaseEngine {
         reviewBasis,
         rawReport: typeof outcome.reportText === 'string' ? outcome.reportText : undefined,
         fallbackToolEvents: lastActivity?.toolEvents,
+        fallbackLiveness: lastActivity?.liveness,
       });
       return;
     }
@@ -679,6 +691,7 @@ export class CaseEngine {
       rawReport,
       isStoppedDuringSettlement: () => this.#runtime.stoppedDuringSettlement.has(runId),
       fallbackToolEvents: lastActivity?.toolEvents,
+      fallbackLiveness: lastActivity?.liveness,
     });
   }
 

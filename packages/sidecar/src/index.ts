@@ -26,6 +26,7 @@ export {
 } from './case-engine.ts';
 
 export {
+  DEFAULT_ACTIVITY_KEEPALIVE_MS,
   DEFAULT_ACTIVITY_THROTTLE_MS,
   MAX_ACTIVITY_TEXT_CHARS,
   RunActivityTracker,

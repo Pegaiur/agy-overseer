@@ -25,6 +25,7 @@ import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import {
   asRecord,
   checkThreadContinuity,
+  classifyCodexInteractionRequest,
   classifyCodexRequestScope,
   extractThreadIdFromPayload,
   isCodexThreadBusy,
@@ -51,11 +52,15 @@ export {
 export interface CodexSessionTimings {
   readonly rpcTimeoutMs?: number;
   readonly silenceWindowMs?: number;
+  /** 持久轮/临时轮在静默窗内发起观察性早探活的间隔（默认 240_000ms，即 4 分钟，支持测试注入）。 */
+  readonly earlyProbeIntervalMs?: number;
   readonly maxSilenceExtensions?: number;
   readonly hardTimeoutMs?: number;
   readonly stopBudgetMs?: number;
-  /** 单 Run 当前轮次连续交互拒收熔断上限（默认 8 次，支持测试注入覆盖）。 */
+  /** 单 Run 当前轮次连续交互拒收允许上限（默认 5 次，第 6 次触发熔断，支持测试注入）。 */
   readonly maxConsecutiveInteractionDenials?: number;
+  /** 单 Run 当前轮次累计交互拒收允许上限（默认 15 次，永不清零，第 16 次触发熔断，支持测试注入）。 */
+  readonly maxTotalInteractionDenials?: number;
   readonly now?: () => number;
 }
 
@@ -583,7 +588,13 @@ export function buildCodexThreadStartParams(params: {
   };
 }
 
-/** 统一响应 Codex App-Server 服务端请求（跨线程/跨轮校验、无头交互拒收计数与未知方法报错）。 */
+export interface CodexInteractionDenialRecord {
+  readonly scope: { readonly threadId: string | null; readonly turnId: string | null };
+  readonly tool: string;
+  readonly isWriteDenial: boolean;
+}
+
+/** 统一响应 Codex App-Server 服务端请求（跨线程/跨轮校验、结构化写/非写分类、无头交互拒收计数与未知方法报错）。 */
 export async function dispatchCodexServerRequest(params: {
   readonly transport: JsonRpcTransport;
   readonly req: JsonRpcRequestMessage;
@@ -594,8 +605,8 @@ export async function dispatchCodexServerRequest(params: {
   readonly extractScope: (raw: unknown) => { readonly threadId: string | null; readonly turnId: string | null };
   readonly isInteractive: (method: string) => boolean;
   readonly onWarning: (warning: string) => void;
-  readonly onBufferInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
-  readonly onRecordInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
+  readonly onBufferInteractionDenial: (record: CodexInteractionDenialRecord) => void;
+  readonly onRecordInteractionDenial: (record: CodexInteractionDenialRecord) => void;
 }): Promise<void> {
   const { transport, req, threadId, turnId, sentTurnStart, bufferingBeforeTurnId } = params;
   const scope = params.extractScope(req.params);
@@ -609,12 +620,18 @@ export async function dispatchCodexServerRequest(params: {
     return;
   }
   if (params.isInteractive(req.method)) {
-    params.onWarning(`interaction_unavailable:${req.method}`);
+    const classified = classifyCodexInteractionRequest(req.method, req.params);
+    params.onWarning(`interaction_unavailable:${classified.safeTool}`);
     if (sentTurnStart && threadId !== null) {
+      const denialRecord: CodexInteractionDenialRecord = {
+        scope,
+        tool: classified.safeTool,
+        isWriteDenial: classified.isWriteDenial,
+      };
       if (bufferingBeforeTurnId) {
-        params.onBufferInteractionDenial(scope);
+        params.onBufferInteractionDenial(denialRecord);
       } else {
-        params.onRecordInteractionDenial(scope);
+        params.onRecordInteractionDenial(denialRecord);
       }
     }
     await transport

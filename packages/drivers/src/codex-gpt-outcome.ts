@@ -3,8 +3,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  mergeRunLiveness,
   resolveUnsettledStopReason,
   type DriverRunOutcomePort,
+  type InteractionBreakerLimitKind,
+  type InteractionSummary,
+  type RunLiveness,
   type StopEvidence,
 } from '@ovsr/protocol';
 import {
@@ -141,19 +145,26 @@ export function buildCodexCompletedOutcome(params: {
   };
 }
 
-/** 汇总 Codex 会话退出证据与告警；主进程或回读进程任一未确认停稳时强制按 residualRisk 降级为 unknown 保留占位。 */
+/** 汇总 Codex 会话退出证据、告警、活性快照与交互拒收摘要；主进程或回读进程任一未确认停稳时强制按 residualRisk 降级为 unknown 保留占位。 */
 export function finalizeCodexSessionOutcome(params: {
   readonly baseOutcome: DriverRunOutcomePort;
   readonly mainEvidence: StopEvidence;
   readonly readbackStopEvidence: StopEvidence | null;
   readonly warnings: readonly string[];
+  readonly liveness?: RunLiveness;
+  readonly interaction?: InteractionSummary;
 }): DriverRunOutcomePort {
-  const { baseOutcome, mainEvidence, readbackStopEvidence, warnings } = params;
+  const { baseOutcome, mainEvidence, readbackStopEvidence, warnings, liveness, interaction } = params;
   const mainSettled = isStopEvidenceSettled(mainEvidence);
   const readbackSettled = readbackStopEvidence ? isStopEvidenceSettled(readbackStopEvidence) : true;
+  const mergedLiveness = mergeRunLiveness(liveness, baseOutcome.result?.['liveness']);
   const mergedResult: Record<string, unknown> = {
     ...(baseOutcome.result ?? {}),
     ...(warnings.length > 0 ? { warnings: [...new Set(warnings)] } : {}),
+    ...(mergedLiveness ? { liveness: mergedLiveness } : {}),
+    ...(interaction && baseOutcome.result?.['interaction'] === undefined
+      ? { interaction }
+      : {}),
   };
 
   if (!mainSettled || !readbackSettled) {
@@ -227,19 +238,36 @@ export function resolveCodexNonCompletedOutcome(params: {
   readonly turnTerminalStatus: string | null;
   readonly turnTerminalError: string | null;
   readonly interactionLoopBroken: boolean;
-  readonly consecutiveInteractionDenials: number;
-  readonly maxInteractionDenials: number;
+  readonly interactionSummary?: InteractionSummary;
+  readonly interactionLimitKind?: InteractionBreakerLimitKind | null;
+  readonly maxConsecutiveDenials?: number;
+  readonly maxTotalDenials?: number;
+  readonly consecutiveInteractionDenials?: number;
+  readonly maxInteractionDenials?: number;
+  readonly liveness?: RunLiveness;
   readonly bindingPatch: Readonly<Record<string, unknown>>;
 }): { readonly outcome: DriverRunOutcomePort; readonly stopCause: string } | null {
   const { turnTerminalStatus, turnTerminalError, interactionLoopBroken, bindingPatch } = params;
   const normalizedStatus = normalizeCodexTerminalStatus(turnTerminalStatus);
   if (normalizedStatus === null) {
     if (interactionLoopBroken) {
+      const maxConsecutive = params.maxConsecutiveDenials ?? params.maxInteractionDenials ?? 5;
+      const maxTotal = params.maxTotalDenials ?? 15;
+      const fallbackCount = params.consecutiveInteractionDenials ?? maxConsecutive + 1;
+      const summary: InteractionSummary = params.interactionSummary ?? {
+        consecutiveDenied: fallbackCount,
+        totalDenied: fallbackCount,
+        writeDenied: 0,
+        tripped: true,
+      };
       return {
         outcome: buildCodexInteractionLimitOutcome({
-          consecutiveDenials: params.consecutiveInteractionDenials,
-          maxDenials: params.maxInteractionDenials,
+          summary,
+          limitKind: params.interactionLimitKind ?? 'consecutive',
+          maxConsecutive,
+          maxTotal,
           bindingPatch,
+          liveness: params.liveness,
         }),
         stopCause: 'interaction_unavailable',
       };
@@ -324,8 +352,13 @@ export async function settleCodexTurnAfterLoop(params: {
   readonly turnTerminalStatus: string | null;
   readonly turnTerminalError: string | null;
   readonly interactionLoopBroken: boolean;
-  readonly consecutiveInteractionDenials: number;
-  readonly maxInteractionDenials: number;
+  readonly interactionSummary?: InteractionSummary;
+  readonly interactionLimitKind?: InteractionBreakerLimitKind | null;
+  readonly maxConsecutiveDenials?: number;
+  readonly maxTotalDenials?: number;
+  readonly consecutiveInteractionDenials?: number;
+  readonly maxInteractionDenials?: number;
+  readonly liveness?: RunLiveness;
   readonly agentItems: readonly CodexAgentItemRecord[];
   readonly turnFallbackOutputText: string | null;
   readonly bindingPatch: Record<string, unknown>;
@@ -335,8 +368,13 @@ export async function settleCodexTurnAfterLoop(params: {
     turnTerminalStatus: params.turnTerminalStatus,
     turnTerminalError: params.turnTerminalError,
     interactionLoopBroken: params.interactionLoopBroken,
+    interactionSummary: params.interactionSummary,
+    interactionLimitKind: params.interactionLimitKind,
+    maxConsecutiveDenials: params.maxConsecutiveDenials,
+    maxTotalDenials: params.maxTotalDenials,
     consecutiveInteractionDenials: params.consecutiveInteractionDenials,
     maxInteractionDenials: params.maxInteractionDenials,
+    liveness: params.liveness,
     bindingPatch: params.bindingPatch,
   });
   if (nonCompleted) {

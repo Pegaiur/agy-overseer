@@ -88,8 +88,8 @@ export {
   evaluateAcpPermissionRequest,
   extractAcpAgentMessageText,
   hasInjectedPeerMcpServer,
+  isAcpWriteToolCall,
   matchNarrowPermissionApproval,
-  shouldResetAcpPermissionDenials,
   upsertToolCallMeta,
   type AcpPermissionDecision,
   type AcpPermissionDenialTracker,
@@ -97,6 +97,17 @@ export {
   type EvaluateAcpPermissionInput,
   type MatchNarrowPermissionOptions,
 } from './acp-permission.ts';
+
+export {
+  createAcpActivityController,
+  createAcpPermissionTracker,
+  dispatchAcpSessionNotification,
+  getAcpInteractionSummary,
+  isAcpConfigOptionUpdate,
+  resetAcpPermissionConsecutiveDenials,
+  shouldResetAcpPermissionDenials,
+  type AcpActivityController,
+} from './acp-activity.ts';
 
 export {
   DEFAULT_PERMISSION_CANCEL_REPLY_SLICE_MS,
@@ -165,9 +176,11 @@ export {
 
 export {
   CODEX_DEFAULT_ARCHIVE_BUDGET_MS,
+  CODEX_DEFAULT_EARLY_PROBE_INTERVAL_MS,
   CODEX_DEFAULT_HARD_TIMEOUT_MS,
   CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS,
+  CODEX_DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
   CODEX_DEFAULT_RECONCILE_BUDGET_MS,
   CODEX_DEFAULT_RPC_TIMEOUT_MS,
   CODEX_DEFAULT_SILENCE_WINDOW_MS,
@@ -176,11 +189,14 @@ export {
   buildCodexCurrentBinding,
   buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
+  classifyCodexInteractionRequest,
+  classifyCodexNotificationActivity,
   classifyCodexRequestScope,
   clipReconcileExcerptUtf8,
   collectCodexFinalReport,
   decodeCodexSandboxValue,
   extractCodexRequestScopeIds,
+  extractCodexThreadStatusType,
   extractTurnOutcomeFromThread,
   filterCodexSessionMeta,
   isCodexInteractiveMethod,
@@ -192,6 +208,8 @@ export {
   type CodexBindingState,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
+  type CodexInteractionClassification,
+  type CodexNotificationActivityClassification,
   type CodexObservedState,
   type CodexRequestScopeMatch,
   type DecodedCodexSandbox,

@@ -1,11 +1,42 @@
 // packages/drivers/src/acp-permission.ts — ACP 窄权限白名单（含 AGY call_mcp_tool 嵌套形态 P0-1）与在途工具级 reject_once 两级分流
 
-import type { PeerToolApprovalRule } from '@ovsr/protocol';
+import {
+  DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
+  DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
+  InteractionBreaker,
+  MAX_INTERACTION_TOOL_LABEL_CHARS,
+  sanitizeInteractionToolLabel,
+  type PeerToolApprovalRule,
+} from '@ovsr/protocol';
 import type { PromptWriteState } from './acp-lifecycle-helpers.ts';
 
-export const DEFAULT_MAX_ACP_PERMISSION_DENIALS = 5;
-export const DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS = 15;
-export const MAX_PERMISSION_WARNING_LABEL_CHARS = 80;
+export const DEFAULT_MAX_ACP_PERMISSION_DENIALS = DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS;
+export const DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS = DEFAULT_MAX_TOTAL_INTERACTION_DENIALS;
+export const MAX_PERMISSION_WARNING_LABEL_CHARS = MAX_INTERACTION_TOOL_LABEL_CHARS;
+
+const ACP_WRITE_TOOL_KINDS: ReadonlySet<string> = new Set(['edit', 'delete', 'move', 'write']);
+const ACP_STRICT_NON_WRITE_TOOL_KINDS: ReadonlySet<string> = new Set([
+  'read', 'search', 'fetch', 'think', 'other',
+]);
+const ACP_WRITE_TOOL_NAME_RE =
+  /(?:^|[./:-])(?:write_file|write_to_file|edit_file|delete_file|remove_file|move_file|rename_file|create_file|patch_file|apply_patch|replace_file_content|multi_replace_file_content|file_write|file_edit|file_delete|file_change|filechange)(?:$|[./:-])/;
+
+/**
+ * 精准区分 ACP 写类工具拒收与非写类工具拒收：
+ * - 仅依据结构化 kind / name / toolName 判定，严禁检索自由文本 title（避免 `rg apply_patch` 等搜索标题误污染 writeDenied）；
+ * - 明确非写类 kind（read/search/fetch/think/other）直接判非写类；`execute` 仅在结构化工具名显式命中写类工具名时判写类。
+ */
+export function isAcpWriteToolCall(toolCall: Record<string, unknown> | null): boolean {
+  if (!toolCall) return false;
+  const kind = nonEmptyString(toolCall['kind'])?.toLowerCase();
+  if (kind && ACP_WRITE_TOOL_KINDS.has(kind)) return true;
+  if (kind && ACP_STRICT_NON_WRITE_TOOL_KINDS.has(kind)) return false;
+  const structuredNames = [
+    nonEmptyString(toolCall['name']),
+    nonEmptyString(toolCall['toolName']),
+  ].filter((v): v is string => v !== null);
+  return structuredNames.some((n) => ACP_WRITE_TOOL_NAME_RE.test(n.toLowerCase()));
+}
 
 const ALLOWED_PEER_SERVER = 'ovsr-peer';
 const ALLOWED_PEER_TOOL = 'ask_peer';
@@ -67,6 +98,11 @@ export interface MatchNarrowPermissionOptions {
 export interface AcpPermissionDenialTracker {
   consecutiveDenials: number;
   totalDenials: number;
+  writeDenied?: number;
+  lastDeniedTool?: string;
+  lastDeniedAt?: string;
+  tripped?: boolean;
+  breaker?: InteractionBreaker;
   readonly warnings: string[];
 }
 
@@ -451,21 +487,14 @@ function findPermissionOptionId(
 }
 
 function formatSafePermissionLabel(toolCall: Record<string, unknown> | null): string {
+  // 严禁回退至自由文本 title（可能携带用户命令参数或敏感标识），缺结构化名称时降级为 kind 或 unknown
   const raw =
     (toolCall
       ? (nonEmptyString(toolCall['name']) ??
           nonEmptyString(toolCall['toolName']) ??
-          nonEmptyString(toolCall['title']) ??
           nonEmptyString(toolCall['kind']))
       : null) ?? 'unknown';
-  const cleaned = raw
-    .replace(/[\x00-\x1f\x7f\r\n]+/g, ' ')
-    .replace(/[^A-Za-z0-9._:/-]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (cleaned.length === 0) return 'unknown';
-  return cleaned.length <= MAX_PERMISSION_WARNING_LABEL_CHARS
-    ? cleaned
-    : cleaned.slice(0, MAX_PERMISSION_WARNING_LABEL_CHARS);
+  return sanitizeInteractionToolLabel(raw);
 }
 
 /**
@@ -537,31 +566,25 @@ export function extractAcpAgentMessageText(
   return typeof update['text'] === 'string' ? update['text'] : null;
 }
 
-/**
- * 判定 ACP session/update 事件是否代表真实业务进展，可用于清零连续权限拒绝计数（永不清零累计总计数）：
- * - 仅放行非空白 agent_message_chunk 文本（兼容嵌套 content.text 与顶层 text）；
- * - 或 tool_call_update 且 status 精确为 'completed'；
- * - 排除 tool_call 初始发起、空白文本与失败/取消/拒绝/进行中事件。
- */
-export function shouldResetAcpPermissionDenials(
-  updateType: string,
-  update: Readonly<Record<string, unknown>>,
-): boolean {
-  if (updateType === 'agent_message_chunk') {
-    const text = extractAcpAgentMessageText(update);
-    return text !== null && text.trim().length > 0;
+function ensureAcpBreaker(
+  tracker: AcpPermissionDenialTracker,
+  maxDenials: number,
+  maxTotalDenials: number,
+): InteractionBreaker {
+  if (!tracker.breaker) {
+    tracker.breaker = new InteractionBreaker({
+      maxConsecutive: maxDenials,
+      maxTotal: maxTotalDenials,
+    });
   }
-  if (updateType === 'tool_call_update') {
-    return update['status'] === 'completed';
-  }
-  return false;
+  return tracker.breaker;
 }
 
 /**
- * ACP 权限两级分流决策（全程同步执行，确保连续/累计拒绝计数在首次 await 前原子占位，杜绝并发穿透熔断上限）：
+ * ACP 权限两级分流决策（全程同步执行，经共享 InteractionBreaker 原子占位，杜绝并发穿透熔断上限）：
  * 1. 会话已打开且命中窄白名单 -> allow_once；
- * 2. 在途 + 无锁存停止首因 + 存在实证有效的 reject_once + 未超连续/累计双阈值上限 -> 工具级 reject_once（记录去重 warning，不杀进程）；
- * 3. 启前（保留 preStartBlocked）、缺 reject_once 或超双阈值任一上限 -> cancel_and_stop（超限追加 permission_denial_limit_exceeded）。
+ * 2. 在途 + 无锁存停止首因 + 存在实证有效的 reject_once + 未超连续 5 / 累计 15 双阈值上限 -> 工具级 reject_once；
+ * 3. 启前（保留 preStartBlocked）、缺 reject_once 或超双阈值任一上限 -> cancel_and_stop（诊断与告警均保留清洗后安全工具名）。
  */
 export function evaluateAcpPermissionRequest(
   input: EvaluateAcpPermissionInput,
@@ -593,6 +616,8 @@ export function evaluateAcpPermissionRequest(
   const permOptions = Array.isArray(params['options']) ? params['options'] : [];
   const rawToolCall = isPlainObject(params['toolCall']) ? params['toolCall'] : null;
   const mergedToolCall = mergePermissionToolCall(rawToolCall, toolCallMetaById)?.toolCall ?? rawToolCall;
+  const safeLabel = formatSafePermissionLabel(mergedToolCall);
+  const isWrite = isAcpWriteToolCall(mergedToolCall);
   const rejectOnceOptionId = findPermissionOptionId(permOptions, 'reject_once');
   const maxDenials =
     typeof input.maxDenials === 'number' && Number.isFinite(input.maxDenials)
@@ -603,25 +628,30 @@ export function evaluateAcpPermissionRequest(
       ? Math.max(0, Math.floor(input.maxTotalDenials))
       : DEFAULT_MAX_TOTAL_ACP_PERMISSION_DENIALS;
 
-  // 2. 在途工具级 reject_once 局部拒绝（首版严禁放开 reject_always；双阈值：连续上限 + 永不清零累计上限）
+  // 2. 在途工具级 reject_once 局部拒绝（严禁放开 reject_always；双阈值：连续 5 + 累计 15 永不清零）
   if (promptWriteState !== 'not_called' && firstStopCause === null && rejectOnceOptionId !== null) {
-    const consecutiveExceeded = tracker.consecutiveDenials >= maxDenials;
-    const totalExceeded = tracker.totalDenials >= maxTotalDenials;
-    if (!consecutiveExceeded && !totalExceeded) {
-      tracker.consecutiveDenials += 1;
-      tracker.totalDenials += 1;
-      const safeLabel = formatSafePermissionLabel(mergedToolCall);
-      const warning = `permission_denied:${safeLabel}`;
-      if (!tracker.warnings.includes(warning)) {
-        tracker.warnings.push(warning);
-      }
+    const breaker = ensureAcpBreaker(tracker, maxDenials, maxTotalDenials);
+    const rec = breaker.recordDenial({ tool: safeLabel, isWrite });
+    tracker.consecutiveDenials = rec.consecutiveDenied;
+    tracker.totalDenials = rec.totalDenied;
+    tracker.writeDenied = rec.writeDenied;
+    tracker.lastDeniedTool = rec.safeTool;
+    tracker.lastDeniedAt = rec.deniedAt;
+    tracker.tripped = rec.tripped;
+
+    const warning = `permission_denied:${rec.safeTool}`;
+    if (!tracker.warnings.includes(warning)) {
+      tracker.warnings.push(warning);
+    }
+
+    if (!rec.tripped) {
       return {
         action: 'reject_once',
         optionId: rejectOnceOptionId,
         warning,
         activityLabel: warning,
-        consecutiveDenials: tracker.consecutiveDenials,
-        totalDenials: tracker.totalDenials,
+        consecutiveDenials: rec.consecutiveDenied,
+        totalDenials: rec.totalDenied,
       };
     }
 
@@ -629,13 +659,13 @@ export function evaluateAcpPermissionRequest(
     if (!tracker.warnings.includes(limitWarning)) {
       tracker.warnings.push(limitWarning);
     }
-    if (consecutiveExceeded) {
+    if (rec.limitKind === 'consecutive') {
       return {
         action: 'cancel_and_stop',
         limitExceeded: true,
         limitKind: 'consecutive',
         warning: limitWarning,
-        message: `ACP 权限请求连续被拒已达熔断上限（${maxDenials} 次），已取消并终止运行。`,
+        message: `ACP 权限请求（${rec.safeTool}）连续被拒已达熔断上限（${breaker.maxConsecutive} 次），已取消并终止运行。`,
       };
     }
     return {
@@ -643,14 +673,26 @@ export function evaluateAcpPermissionRequest(
       limitExceeded: true,
       limitKind: 'total',
       warning: limitWarning,
-      message: `ACP 权限请求累计被拒已达熔断上限（${maxTotalDenials} 次），已取消并终止运行。`,
+      message: `ACP 权限请求（${rec.safeTool}）累计被拒已达熔断上限（${breaker.maxTotal} 次），已取消并终止运行。`,
     };
   }
 
   // 3. 会话级 interaction_unavailable 强停（启前保留 preStartBlocked，缺少 reject_once 直接强停）
+  const breaker = ensureAcpBreaker(tracker, maxDenials, maxTotalDenials);
+  const rec = breaker.recordDenial({ tool: safeLabel, isWrite });
+  tracker.consecutiveDenials = rec.consecutiveDenied;
+  tracker.totalDenials = rec.totalDenied;
+  tracker.writeDenied = rec.writeDenied;
+  tracker.lastDeniedTool = rec.safeTool;
+  tracker.lastDeniedAt = rec.deniedAt;
+  tracker.tripped = rec.tripped;
+  const warning = `permission_denied:${rec.safeTool}`;
+  if (!tracker.warnings.includes(warning)) {
+    tracker.warnings.push(warning);
+  }
   return {
     action: 'cancel_and_stop',
     limitExceeded: false,
-    message: 'ACP 请求未授权的交互权限，已拒绝并终止。',
+    message: `ACP 请求未授权的交互权限（${rec.safeTool}），已拒绝并终止。`,
   };
 }

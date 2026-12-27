@@ -4,6 +4,7 @@ import {
   isActiveRunStatus,
   type DriverRunOutcomePort,
   type ReviewBasis,
+  type RunLiveness,
   type SidecarUnresolvedSettlementFault,
   type SignalsPort,
   type StopEvidence,
@@ -306,6 +307,7 @@ export async function commitSingleEarlyExitWithGuard(
     readonly stopEvidence: StopEvidence | null;
     readonly stopError?: string;
     readonly lastToolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly lastLiveness?: RunLiveness;
   },
 ): Promise<void> {
   const res = await executeSettlementWithGuard({
@@ -334,6 +336,7 @@ export async function commitSingleEarlyExitWithGuard(
           stopEvidence: params.stopEvidence,
           stopError: params.stopError,
           lastToolEvents: params.lastToolEvents,
+          lastLiveness: params.lastLiveness,
         }),
       );
     },
@@ -358,6 +361,7 @@ export async function commitSingleOutcomeWithGuard(
     readonly rawReport?: string;
     readonly isStoppedDuringSettlement: () => boolean;
     readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly fallbackLiveness?: RunLiveness;
   },
 ): Promise<void> {
   const summary = truncateText(params.outcome.summary ?? params.rawReport, SUMMARY_PREVIEW_LIMIT);
@@ -399,6 +403,7 @@ export async function commitSingleOutcomeWithGuard(
             typeof params.outcome.reportText === 'string' ? params.outcome.reportText : undefined,
           stoppedDuringSettlement: params.isStoppedDuringSettlement(),
           fallbackToolEvents: params.fallbackToolEvents,
+          fallbackLiveness: params.fallbackLiveness,
         }),
       );
     },

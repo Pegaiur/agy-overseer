@@ -1,25 +1,31 @@
 // packages/drivers/src/codex-gpt-protocol.ts — Codex App-Server 纯协议辅助（11 保留键过滤、连续性核查、终稿去重与离线对账提取）
 
 import {
+  DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
+  DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
   decodeCodexSandboxValue,
   normalizeCodexSandboxMode,
   type CodexSandboxDetail,
   type DecodedCodexSandbox,
   type DeliveredContextMetadata,
-  type DriverRunOutcomePort,
 } from '@ovsr/protocol';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import { buildDeliveredMetaBindingPatch } from './acp-lifecycle-helpers.ts';
 import {
   asRecord,
+  buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
+  classifyCodexInteractionRequest,
+  classifyCodexNotificationActivity,
   collectCodexFinalReport,
   extractActiveTurnId,
+  extractCodexThreadStatusType,
   extractThreadIdFromPayload,
   extractThreadObject,
   extractTurnOutcomeFromThread,
   extractTurnsArray,
   isAgentMessageItem,
+  isCodexInteractiveMethod,
   isCodexThreadBusy,
   mergeCodexAgentItem,
   nonEmptyString,
@@ -27,19 +33,26 @@ import {
   type CodexAgentItemRecord,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
+  type CodexInteractionClassification,
+  type CodexNotificationActivityClassification,
 } from './codex-gpt-turn-readback.ts';
 import { truncateUtf8Safe } from './worktree-diff-parse.ts';
 
 export {
   asRecord,
+  buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
+  classifyCodexInteractionRequest,
+  classifyCodexNotificationActivity,
   collectCodexFinalReport,
   extractActiveTurnId,
+  extractCodexThreadStatusType,
   extractThreadIdFromPayload,
   extractThreadObject,
   extractTurnOutcomeFromThread,
   extractTurnsArray,
   isAgentMessageItem,
+  isCodexInteractiveMethod,
   isCodexThreadBusy,
   mergeCodexAgentItem,
   nonEmptyString,
@@ -47,17 +60,23 @@ export {
   type CodexAgentItemRecord,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
+  type CodexInteractionClassification,
+  type CodexNotificationActivityClassification,
 };
 
 export const CODEX_DEFAULT_RPC_TIMEOUT_MS = 20_000;
 export const CODEX_DEFAULT_SILENCE_WINDOW_MS = 900_000;
+export const CODEX_DEFAULT_EARLY_PROBE_INTERVAL_MS = 240_000;
 export const CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS = 1;
 export const CODEX_DEFAULT_HARD_TIMEOUT_MS = 7_200_000;
 export const CODEX_DEFAULT_RECONCILE_BUDGET_MS = 15_000;
 export const CODEX_DEFAULT_ARCHIVE_BUDGET_MS = 8_000;
 export const CODEX_RECONCILE_EXCERPT_MAX_BYTES = 4_096;
 export const CODEX_PREVIEW_MAX_CHARS = 180;
-export const CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS = 8;
+export const CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS =
+  DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS;
+export const CODEX_DEFAULT_MAX_TOTAL_INTERACTION_DENIALS =
+  DEFAULT_MAX_TOTAL_INTERACTION_DENIALS;
 
 /** currentBinding() 从 sessionMeta 透传时必须严格过滤的全部 11 个保留键。 */
 export const CODEX_RESERVED_BINDING_KEYS: ReadonlySet<string> = new Set([
@@ -446,113 +465,6 @@ export function matchDesktopProject(
   return null;
 }
 
-export function isCodexInteractiveMethod(method: string): boolean {
-  const lower = method.toLowerCase();
-  return (
-    lower.includes('approval') ||
-    lower.includes('userinput') ||
-    lower.includes('user_input') ||
-    lower.includes('permission') ||
-    lower.includes('elicitation') ||
-    lower.includes('confirm')
-  );
-}
-
-const DECLINED_OR_FAILED_ITEM_STATUSES = new Set([
-  'declined',
-  'denied',
-  'rejected',
-  'failed',
-  'error',
-  'cancelled',
-  'canceled',
-  'aborted',
-  'blocked',
-  'interrupted',
-]);
-
-const COMPLETED_ITEM_STATUSES = new Set(['completed', 'succeeded', 'ok', 'done']);
-
-export interface CodexNotificationActivityClassification {
-  readonly countsAsActivity: boolean;
-  readonly resetsInteractionDenials: boolean;
-  readonly activityLabel: string | null;
-}
-
-/**
- * 分类 Codex 轮内通知的真实业务进展属性：
- * - 拒收/失败/取消/审批中工具生命周期通知以及非 agentMessage 的 item/started 均不视为真实进展（既不清零连续拒收计数，也不无限续期静默窗）；
- * - 仅真实 agentMessage/流式 delta/非拒收完成项/turn/progress 清零 consecutiveInteractionDenials 并刷新活跃度。
- */
-export function classifyCodexNotificationActivity(
-  method: string,
-  params: Readonly<Record<string, unknown>>,
-  parsedAgentItem: CodexAgentItemRecord | null,
-): CodexNotificationActivityClassification {
-  const itemRec = asRecord(params['item']) ?? params;
-  const rawStatus = (nonEmptyString(itemRec['status']) ?? nonEmptyString(params['status']) ?? '').toLowerCase();
-  const rawType = (nonEmptyString(itemRec['type']) ?? nonEmptyString(params['type']) ?? '').toLowerCase();
-  const lowerMethod = method.toLowerCase();
-
-  const isDeclinedOrFailed =
-    DECLINED_OR_FAILED_ITEM_STATUSES.has(rawStatus) ||
-    itemRec['error'] !== undefined ||
-    itemRec['declined'] === true ||
-    itemRec['rejected'] === true ||
-    itemRec['denied'] === true ||
-    lowerMethod.includes('declin') ||
-    lowerMethod.includes('reject') ||
-    lowerMethod.includes('fail') ||
-    lowerMethod.includes('cancel') ||
-    lowerMethod.includes('abort');
-
-  const isInteractive =
-    isCodexInteractiveMethod(method) ||
-    isCodexInteractiveMethod(rawType) ||
-    rawStatus.includes('approval') ||
-    rawStatus.includes('permission') ||
-    rawStatus.includes('pending') ||
-    rawStatus.includes('waiting');
-
-  if (isDeclinedOrFailed || isInteractive) {
-    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
-  }
-
-  if (method === 'agent/message') {
-    return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: 'codex_item' };
-  }
-  if (method === 'item/completed') {
-    if (parsedAgentItem !== null || rawStatus.length === 0 || COMPLETED_ITEM_STATUSES.has(rawStatus)) {
-      return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: 'codex_item' };
-    }
-    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
-  }
-  if (method === 'item/updated') {
-    if (parsedAgentItem !== null || COMPLETED_ITEM_STATUSES.has(rawStatus)) {
-      return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: 'codex_item' };
-    }
-    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
-  }
-  if (method === 'item/started') {
-    if (isAgentMessageItem(itemRec)) {
-      return { countsAsActivity: true, resetsInteractionDenials: false, activityLabel: 'item/started' };
-    }
-    return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
-  }
-  if (method === 'turn/started') {
-    return { countsAsActivity: true, resetsInteractionDenials: false, activityLabel: 'turn/started' };
-  }
-  if (
-    method === 'turn/progress' ||
-    method.startsWith('agent/') ||
-    method.endsWith('/delta') ||
-    method.endsWith('Delta')
-  ) {
-    return { countsAsActivity: true, resetsInteractionDenials: true, activityLabel: method };
-  }
-  return { countsAsActivity: false, resetsInteractionDenials: false, activityLabel: null };
-}
-
 /** 提取 Codex 服务端请求/通知参数中的 threadId 与 turnId。 */
 export function extractCodexRequestScopeIds(rawParams: unknown): {
   readonly threadId: string | null;
@@ -583,26 +495,6 @@ export function classifyCodexRequestScope(
     return 'mismatch_turn';
   }
   return 'match';
-}
-
-/** 构造 Codex 连续交互拒收熔断且已投递无终帧时的 unknown 留锁终态（绝不退款、绝不伪造取消）。 */
-export function buildCodexInteractionLimitOutcome(params: {
-  readonly consecutiveDenials: number;
-  readonly maxDenials: number;
-  readonly bindingPatch: Readonly<Record<string, unknown>>;
-}): DriverRunOutcomePort {
-  const diag = `Codex 连续触发 ${params.consecutiveDenials} 次未授权交互审批被拒（上限 ${params.maxDenials}），已投递轮次未收到终帧，保留占位待核实。`;
-  return {
-    status: 'unknown',
-    reason: 'interaction_unavailable',
-    message: diag,
-    bindingPatch: params.bindingPatch,
-    result: {
-      originalStatus: 'blocked',
-      originalReason: 'interaction_unavailable',
-      diagnosticMessage: diag,
-    },
-  };
 }
 
 export function isCodexActiveWriterError(err: unknown): boolean {

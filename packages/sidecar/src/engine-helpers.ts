@@ -9,6 +9,7 @@ import type {
   DriverRunOutcomePort,
   PendingWake,
   ReviewBasis,
+  RunLiveness,
   RunStatusSnapshotPort,
   SignalsPort,
   StopEvidence,
@@ -81,6 +82,7 @@ export interface MultiSettlementExtras {
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly fallbackLiveness?: RunLiveness;
 }
 
 export function truncateText(text: string | undefined, maxChars: number): string | undefined {
@@ -329,6 +331,7 @@ export function buildOutcomeSettlementInput(params: {
   readonly rawReport?: string;
   readonly stoppedDuringSettlement: boolean;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly fallbackLiveness?: RunLiveness;
 }): StoreSettlementPortInput {
   const {
     runId,
@@ -348,6 +351,7 @@ export function buildOutcomeSettlementInput(params: {
     rawReport,
     stoppedDuringSettlement,
     fallbackToolEvents,
+    fallbackLiveness,
   } = params;
 
   const resolved = resolveOutcomeSettlement({
@@ -365,6 +369,7 @@ export function buildOutcomeSettlementInput(params: {
     preview,
     includeReportPathAlias: false,
     fallbackToolEvents,
+    fallbackLiveness,
   });
 
   // single 模板统一基于完整报告解析 ovsr-action（保留显式 outcome.ovsrAction 以兼容单测注入；endTurnReceived=false 严禁按完整报告裁决）

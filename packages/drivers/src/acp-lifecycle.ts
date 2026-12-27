@@ -1,16 +1,17 @@
 // packages/drivers/src/acp-lifecycle.ts — 公共 ACP 生命周期控制器（单入口停止、共享单调 8s 预算与零孤儿启动门控）
 
 import type { ChildProcess } from 'node:child_process';
-import type {
-  ConfigDiagnosticsSnapshot,
-  DeliveredContextMetadata,
-  DriverCapabilitiesPort,
-  DriverRunHandlePort,
-  DriverRunOutcomePort,
-  DriverStartHooksPort,
-  PeerToolApprovalRule,
-  ProcessTreePort,
-  StopEvidence,
+import {
+  mergeRunLiveness,
+  type ConfigDiagnosticsSnapshot,
+  type DeliveredContextMetadata,
+  type DriverCapabilitiesPort,
+  type DriverRunHandlePort,
+  type DriverRunOutcomePort,
+  type DriverStartHooksPort,
+  type PeerToolApprovalRule,
+  type ProcessTreePort,
+  type StopEvidence,
 } from '@ovsr/protocol';
 import { createProcessTreeController, type ProcessLike } from '@ovsr/platform';
 import {
@@ -31,24 +32,22 @@ import {
   type AcpSessionState,
 } from './acp-session.ts';
 import {
-  MAX_TOOL_EVENTS,
   PRE_START_BLOCKED_REASONS,
   arbitrateAcpOutcome,
   buildAcpSessionBinding,
   createUnstartedStopEvidence,
   dispatchAcpServerRequest,
   mergeAcpResultWarnings,
-  upsertToolEvent,
   type AcpToolEvent,
   type PromptWriteState,
 } from './acp-lifecycle-helpers.ts';
 import {
-  extractAcpAgentMessageText,
-  shouldResetAcpPermissionDenials,
-  upsertToolCallMeta,
-  type AcpPermissionDenialTracker,
-  type AcpToolCallMeta,
-} from './acp-permission.ts';
+  createAcpActivityController,
+  createAcpPermissionTracker,
+  dispatchAcpSessionNotification,
+  getAcpInteractionSummary,
+} from './acp-activity.ts';
+import type { AcpToolCallMeta } from './acp-permission.ts';
 import {
   closeAcpSessionAfterEndTurn,
   createStdoutEofConvergenceGuard,
@@ -188,11 +187,15 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   let toolEvents: AcpToolEvent[] = [];
   /** 私域有界工具调用元数据缓存（与 toolEvents 同步淘汰，仅用于权限补全绝不落库）。 */
   const toolCallMetaById = new Map<string, AcpToolCallMeta>();
-  const permissionTracker: AcpPermissionDenialTracker = {
-    consecutiveDenials: 0,
-    totalDenials: 0,
-    warnings: [],
-  };
+  const permissionTracker = createAcpPermissionTracker({
+    maxDenials: options.maxPermissionDenials,
+    maxTotalDenials: options.maxTotalPermissionDenials,
+    now,
+  });
+  const activity = createAcpActivityController({
+    now,
+    onActivity: options.hooks?.onActivity,
+  });
   const transportWarnings: string[] = [];
 
   const latchStopCause = (cause: string): void => {
@@ -222,78 +225,21 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
     });
 
   const handleNotification = (msg: JsonRpcNotificationMessage): void => {
-    if (msg.method !== 'session/update') return;
-    const params = asRecord(msg.params);
-    if (!params) return;
-
-    const notifSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : null;
-    const expectedSid = getExpectedSessionId();
-    if (notifSessionId && expectedSid && notifSessionId !== expectedSid) return;
-
-    const update = asRecord(params['update']) ?? params;
-    const updateType =
-      typeof update['sessionUpdate'] === 'string'
-        ? update['sessionUpdate']
-        : typeof update['type'] === 'string'
-          ? update['type']
-          : '';
-
-    const isToolEventUpdate =
-      updateType === 'tool_call' ||
-      updateType === 'tool_call_update' ||
-      typeof update['toolCallId'] === 'string';
-    const isFlatConfigUpdate =
-      !isToolEventUpdate &&
-      (typeof update['configId'] === 'string' || typeof update['id'] === 'string') &&
-      (update['value'] !== undefined ||
-        update['currentValue'] !== undefined ||
-        Array.isArray(update['options']));
-    if (
-      updateType === 'config_option_update' ||
-      Array.isArray(update['configOptions']) ||
-      isFlatConfigUpdate
-    ) {
-      applyObservedConfigUpdate(sessionState, update);
-      options.onSessionUpdate?.(update, false);
-      return;
-    }
-
-    if (!promptAcceptingUpdates) {
-      options.onSessionUpdate?.(update, false);
-      return;
-    }
-
-    if (
-      expectedSid !== null &&
-      notifSessionId === expectedSid &&
-      shouldResetAcpPermissionDenials(updateType, update)
-    ) {
-      permissionTracker.consecutiveDenials = 0;
-    }
-
-    if (updateType === 'agent_message_chunk') {
-      const text = extractAcpAgentMessageText(update);
-      if (text !== null) textChunks.push(text);
-    } else if (updateType === 'tool_call' || updateType === 'tool_call_update') {
-      finalSegmentStart = textChunks.length;
-      upsertToolEvent(toolEvents, {
-        id: update['toolCallId'] ?? update['id'],
-        title: update['title'] ?? update['name'],
-        status: update['status'],
-      });
-      upsertToolCallMeta(toolCallMetaById, update, MAX_TOOL_EVENTS, params['_meta']);
-      const actLabel =
-        typeof update['title'] === 'string' && update['title'].trim().length > 0
-          ? update['title']
-          : typeof update['name'] === 'string' && update['name'].trim().length > 0
-            ? update['name']
-            : 'tool_call';
-      options.hooks?.onActivity?.(actLabel, undefined, updateType, {
-        toolEvents: toolEvents.map((ev) => ({ ...ev })),
-      });
-    }
-
-    options.onSessionUpdate?.(update, true);
+    dispatchAcpSessionNotification({
+      msg,
+      expectedSessionId: getExpectedSessionId(),
+      promptAcceptingUpdates,
+      activity,
+      toolEvents,
+      toolCallMetaById,
+      permissionTracker,
+      onConfigUpdate: (update) => applyObservedConfigUpdate(sessionState, update),
+      onTextChunk: (text) => textChunks.push(text),
+      onToolCallBoundary: () => {
+        finalSegmentStart = textChunks.length;
+      },
+      onSessionUpdate: options.onSessionUpdate,
+    });
   };
 
   const handleServerRequest = async (req: JsonRpcRequestMessage): Promise<void> => {
@@ -314,9 +260,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       maxTotalDenials: options.maxTotalPermissionDenials,
       remainingStopBudget,
       onRejectOnceActivity: (activityLabel) => {
-        options.hooks?.onActivity?.(activityLabel, undefined, 'permission_denied', {
-          toolEvents: toolEvents.map((ev) => ({ ...ev })),
-        });
+        activity.recordPermissionDenied(activityLabel, toolEvents);
       },
       onBlockedCancel: (message) => {
         if (!blockedReason) {
@@ -599,6 +543,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
           finalSegmentStart = 0;
           toolEvents = [];
           toolCallMetaById.clear();
+          activity.reset();
           promptAcceptingUpdates = true;
           promptWriteState = 'pending';
 
@@ -734,10 +679,14 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       ...permissionTracker.warnings,
       ...transportWarnings,
     ]);
+    const finalLiveness = mergeRunLiveness(activity.getLiveness(), extras?.['liveness']);
+    const interactionSummary = getAcpInteractionSummary(permissionTracker);
     const mergedResult: Record<string, unknown> = {
       ...(extras ?? {}),
       ...(mergedWarnings ? { warnings: mergedWarnings } : {}),
       ...(toolEvents.length > 0 ? { toolEvents: [...toolEvents] } : {}),
+      ...(finalLiveness ? { liveness: finalLiveness } : {}),
+      ...(interactionSummary ? { interaction: interactionSummary } : {}),
       config: getAcpConfigSnapshot(sessionState),
     };
     const outcome = arbitrateAcpOutcome({

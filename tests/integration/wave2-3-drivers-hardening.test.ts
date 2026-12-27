@@ -252,12 +252,12 @@ test('hermes-acp 集成：只读任务显式非 ask mode 阻断（含缺省 acce
 test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权无终帧落 unknown 留锁、进展重置与有终帧按终帧结算', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-w23-codex-'));
   try {
-    // 1. 错 threadId 回 -32602（不计入熔断）+ 当前 thread/turn 连续 3 次交互拒收无终帧 -> unknown 留锁并带原始诊断
+    // 1. 错 threadId 回 -32602（不计入熔断）+ 当前 thread/turn 连续超过上限（允许 2 次，第 3 次熔断）无终帧 -> unknown 留锁并带原始诊断
     const clientReplies: Array<{ id?: number; error?: { code?: number } }> = [];
     const drvBreak = createCodexGptDriver({
       executable: '/mock/codex',
       resolveExe: () => '/mock/codex',
-      maxConsecutiveInteractionDenials: 3,
+      maxConsecutiveInteractionDenials: 2,
       silenceWindowMs: 5_000,
       hardTimeoutMs: 5_000,
       spawnFn: () =>
@@ -320,11 +320,11 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
     assert.equal(wrongThreadResp?.error?.code, -32602, 'threadId 不一致必须回复 -32602');
     assert.equal(wrongTurnResp?.error?.code, -32602, 'turnId 不一致必须回复 -32602');
 
-    // 2. 进展重置计数 + 正常完成：2 次拒收 -> item/agentMessage/delta 重置 -> 再 2 次拒收（仍 < 3）-> turn/completed 正常完成
+    // 2. 明确成功工具执行重置连续计数 + 正常完成：2 次拒收 -> 成功工具完成重置 -> 再 2 次拒收（<= 上限 2）-> turn/completed 正常完成
     const drvReset = createCodexGptDriver({
       executable: '/mock/codex',
       resolveExe: () => '/mock/codex',
-      maxConsecutiveInteractionDenials: 3,
+      maxConsecutiveInteractionDenials: 2,
       spawnFn: () =>
         createInProcessChild((msg, api) => {
           const method = String(msg['method'] ?? '');
@@ -337,7 +337,7 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
             setImmediate(() => {
               api.send({ jsonrpc: '2.0', id: 701, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-rst', turnId: 'turn-rst-1' } });
               api.send({ jsonrpc: '2.0', id: 702, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-rst', turnId: 'turn-rst-1' } });
-              api.send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'thr-rst', turnId: 'turn-rst-1', delta: 'progress' } });
+              api.send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: 'thr-rst', turnId: 'turn-rst-1', item: { id: 'cmd-ok', type: 'commandExecution', status: 'completed' } } });
               api.send({ jsonrpc: '2.0', id: 703, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-rst', turnId: 'turn-rst-1' } });
               api.send({ jsonrpc: '2.0', id: 704, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr-rst', turnId: 'turn-rst-1' } });
               api.send({
@@ -366,7 +366,7 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
     const drvTermWin = createCodexGptDriver({
       executable: '/mock/codex',
       resolveExe: () => '/mock/codex',
-      maxConsecutiveInteractionDenials: 2,
+      maxConsecutiveInteractionDenials: 1,
       spawnFn: () =>
         createInProcessChild((msg, api) => {
           const method = String(msg['method'] ?? '');
@@ -405,7 +405,7 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
     const drvDeclinedLoop = createCodexGptDriver({
       executable: '/mock/codex',
       resolveExe: () => '/mock/codex',
-      maxConsecutiveInteractionDenials: 3,
+      maxConsecutiveInteractionDenials: 2,
       spawnFn: () =>
         createInProcessChild((msg, api) => {
           const method = String(msg['method'] ?? '');
@@ -451,7 +451,7 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
     const drvBufferedDenials = createCodexGptDriver({
       executable: '/mock/codex',
       resolveExe: () => '/mock/codex',
-      maxConsecutiveInteractionDenials: 3,
+      maxConsecutiveInteractionDenials: 2,
       spawnFn: () =>
         createInProcessChild((msg, api) => {
           const method = String(msg['method'] ?? '');
@@ -490,7 +490,7 @@ test('codex-gpt 集成：错 threadId 回 -32602、连续拒收熔断已确权�
       silenceWindowMs: 40,
       maxSilenceExtensions: 1,
       hardTimeoutMs: 5_000,
-      maxConsecutiveInteractionDenials: 2,
+      maxConsecutiveInteractionDenials: 1,
       spawnFn: () =>
         createInProcessChild((msg, api) => {
           const method = String(msg['method'] ?? '');
@@ -687,14 +687,14 @@ test('D-03 codex-gpt 作用域收口：错 turnId 回 -32602 无 warning、缺 I
     assert.deepEqual(r1.replies.map((r) => r.error?.code), [-32602, -32602, -32602]);
     assert.equal((r1.out.result?.['warnings'] as string[] | undefined) ?? undefined, undefined);
 
-    // 2. 确权前 / 确权后：缺 threadId、缺 turnId、两者均缺且无冲突均纳入当前活跃轮熔断
+    // 2. 确权前 / 确权后：缺 threadId、缺 turnId、两者均缺且无冲突均纳入当前活跃轮熔断（允许 1 次，第 2 次熔断）
     for (const phase of ['pre', 'post'] as const) {
       for (const [label, params] of [
         ['no-thread', { turnId: 'u1' }],
         ['no-turn', { threadId: 't1' }],
         ['empty', {}],
       ] as const) {
-        const res = await runScope(`d03-${phase}-${label}`, 2, (api, id) => {
+        const res = await runScope(`d03-${phase}-${label}`, 1, (api, id) => {
           const fire = () => { sendReq(api, 11, { ...params }); sendReq(api, 12, { ...params }); };
           if (phase === 'pre') { fire(); api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } }); }
           else { api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } }); setImmediate(fire); }
@@ -704,10 +704,10 @@ test('D-03 codex-gpt 作用域收口：错 turnId 回 -32602 无 warning、缺 I
       }
     }
 
-    // 3. 缓冲拒收与真实进展交错保序（拒收 -> delta -> 拒收 不触达上限 2）且终帧优先（达上限后同批 turn/completed 胜出）
-    const rOrder = await runScope('d03-buf-order', 2, (api, id) => {
+    // 3. 缓冲拒收与成功工具执行交错保序（拒收 -> 成功工具 -> 拒收 不触发上限 1 熔断）且终帧优先（超限后同批 turn/completed 胜出）
+    const rOrder = await runScope('d03-buf-order', 1, (api, id) => {
       sendReq(api, 21, {});
-      api.send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'p' } });
+      api.send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'cmd-buf', type: 'commandExecution', status: 'completed' } } });
       sendReq(api, 22, { threadId: 't1' });
       sendDone(api, 'ordered ok');
       api.send({ jsonrpc: '2.0', id, result: { turn: { id: 'u1' } } });
@@ -716,7 +716,7 @@ test('D-03 codex-gpt 作用域收口：错 turnId 回 -32602 无 warning、缺 I
     assert.equal(rOrder.out.reportText, 'ordered ok');
     assert.equal(((rOrder.out.result?.['warnings'] as string[]) ?? []).includes('interaction_denial_limit_exceeded'), false);
 
-    const rTerm = await runScope('d03-buf-term', 2, (api, id) => {
+    const rTerm = await runScope('d03-buf-term', 1, (api, id) => {
       sendReq(api, 31, {});
       sendReq(api, 32, {});
       sendDone(api, 'term wins');
