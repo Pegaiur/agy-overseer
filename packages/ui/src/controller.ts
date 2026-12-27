@@ -27,6 +27,7 @@ import {
   getBoardViewSnapshot,
   isContextDraftStillValid,
   mergeBoardSnapshot,
+  setBoardErrorBanner,
   type BoardCaseTab,
   type BoardDrawerKind,
   type BoardFilters,
@@ -396,7 +397,9 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     const isBootstrap = data.bootstrapOnly === true;
     const { applied } = mergeBoardSnapshot(state, data, isBootstrap ? 'bootstrap' : 'refresh');
     if (applied) {
-      state.errorBanner = null;
+      if (!state.errorBannerSticky) {
+        setBoardErrorBanner(state, null);
+      }
       commitState();
     }
   }
@@ -407,7 +410,7 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     const checked = validateHostContextDraft(draft);
     if (!checked.ok) {
       state.pendingContextDraft = null;
-      state.errorBanner = checked.reason;
+      setBoardErrorBanner(state, checked.reason);
       commitState();
       return checked;
     }
@@ -415,7 +418,7 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
       const targetLabel = draft.sourceCaseId ?? draft.label;
       const reason = `协作 ${targetLabel} 状态或详情完整性已变化，过期草稿不可使用，请刷新详情后重试。`;
       state.pendingContextDraft = null;
-      state.errorBanner = reason;
+      setBoardErrorBanner(state, reason);
       commitState();
       return { ok: false, reason };
     }
@@ -455,12 +458,12 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     if (result.ok && result.capsule) {
       state.attachedContext = result.capsule;
       state.pendingContextDraft = null;
-      state.errorBanner = null;
+      setBoardErrorBanner(state, null);
       state.statusBanner = `已挂载上下文胶囊：${result.capsule.label}`;
       commitState();
       return result;
     }
-    state.errorBanner = result.ok ? null : result.reason;
+    setBoardErrorBanner(state, result.ok ? null : result.reason);
     commitState();
     return result;
   }
@@ -471,12 +474,12 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     if (isDisposed()) return result;
     if (result.ok) {
       state.attachedContext = null;
-      state.errorBanner = null;
+      setBoardErrorBanner(state, null);
       state.statusBanner = '已清除挂载的对话上下文。';
       commitState();
       return result;
     }
-    state.errorBanner = result.reason;
+    setBoardErrorBanner(state, result.reason);
     commitState();
     return result;
   }

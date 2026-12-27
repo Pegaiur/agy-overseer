@@ -15,6 +15,7 @@ import { lookupUiControlReasonLabel } from './reason-labels.ts';
 import {
   compareCaseAuthority,
   getBoardViewSnapshot,
+  setBoardErrorBanner,
   type BoardCaseTab,
   type BoardDrawerKind,
   type BoardRunTab,
@@ -188,14 +189,12 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
     if (!res.ok) {
       if (res.error?.reason === 'write_uncertain') {
-        state.errorBanner = formatWriteUncertainBanner('停止运行', res);
-        state.errorBannerSticky = true;
+        setBoardErrorBanner(state, formatWriteUncertainBanner('停止运行', res), true);
         commitState();
         return;
       }
-      state.errorBannerSticky = false;
       if (res.errorCode === 'STALE_CONTROL' || res.error?.code === 'STALE_CONTROL') {
-        state.errorBanner = formatStaleControlBanner('停止运行', res, { refreshed: true });
+        setBoardErrorBanner(state, formatStaleControlBanner('停止运行', res, { refreshed: true }));
         commitState();
         await deps.refreshList({ silent: true, preserveErrorBanner: true });
         if (state.selected?.kind === 'run' && state.selected.id === runId) {
@@ -203,13 +202,12 @@ export function createBoardControlAndViewHandlers(
         }
         return;
       }
-      state.errorBanner = formatStructuredBoardError('停止运行', res);
+      setBoardErrorBanner(state, formatStructuredBoardError('停止运行', res));
       commitState();
       return;
     }
     state.statusBanner = `已提交停止运行：${runId}`;
-    state.errorBanner = null;
-    state.errorBannerSticky = false;
+    setBoardErrorBanner(state, null);
     commitState();
     await deps.refreshList({ silent: true });
     if (state.selected?.kind === 'run' && state.selected.id === runId) {
@@ -251,7 +249,7 @@ export function createBoardControlAndViewHandlers(
           : null;
     }
     if (revision === null) {
-      state.errorBanner = '无法获取协作最新版本号，请先刷新后重试停止。';
+      setBoardErrorBanner(state, '无法获取协作最新版本号，请先刷新后重试停止。');
       commitState();
       return;
     }
@@ -265,31 +263,31 @@ export function createBoardControlAndViewHandlers(
 
     if (!res.ok) {
       if (res.error?.reason === 'write_uncertain') {
-        state.errorBanner = formatWriteUncertainBanner('停止协作', res);
-        state.errorBannerSticky = true;
+        setBoardErrorBanner(state, formatWriteUncertainBanner('停止协作', res), true);
         commitState();
         return;
       }
-      state.errorBannerSticky = false;
       if (res.errorCode === 'STALE_CONTROL' || res.error?.code === 'STALE_CONTROL') {
         // 状态或版本已变化：刷新列表与详情且保留结构化提示条，绝不自动重发！
-        state.errorBanner = formatStaleControlBanner('停止协作', res, {
-          refreshed: true,
-          defaultMessage: '协作版本已变化（STALE_CONTROL），已自动刷新状态，请确认后再手动操作。',
-        });
+        setBoardErrorBanner(
+          state,
+          formatStaleControlBanner('停止协作', res, {
+            refreshed: true,
+            defaultMessage: '协作版本已变化（STALE_CONTROL），已自动刷新状态，请确认后再手动操作。',
+          }),
+        );
         commitState();
         await deps.refreshList({ silent: true, preserveErrorBanner: true });
         await detailLoader.loadCaseDetail(caseId, { preserveErrorBanner: true });
         return;
       }
-      state.errorBanner = formatStructuredBoardError('停止协作', res);
+      setBoardErrorBanner(state, formatStructuredBoardError('停止协作', res));
       commitState();
       return;
     }
 
     state.statusBanner = `已提交停止协作：${caseId}`;
-    state.errorBanner = null;
-    state.errorBannerSticky = false;
+    setBoardErrorBanner(state, null);
     commitState();
     await deps.refreshList({ silent: true });
     await detailLoader.loadCaseDetail(caseId);
@@ -306,11 +304,9 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
     if (!res.ok) {
       if (res.error?.reason === 'write_uncertain') {
-        state.errorBanner = formatWriteUncertainBanner('打开现场', res);
-        state.errorBannerSticky = true;
+        setBoardErrorBanner(state, formatWriteUncertainBanner('打开现场', res), true);
       } else {
-        state.errorBannerSticky = false;
-        state.errorBanner = formatStructuredBoardError('打开现场', res);
+        setBoardErrorBanner(state, formatStructuredBoardError('打开现场', res));
       }
       commitState();
       return;
@@ -323,8 +319,7 @@ export function createBoardControlAndViewHandlers(
     } else {
       state.statusBanner = '现场指令已返回。';
     }
-    state.errorBanner = null;
-    state.errorBannerSticky = false;
+    setBoardErrorBanner(state, null);
     commitState();
   }
 
@@ -344,7 +339,7 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
     if (result.opened) {
       state.statusBanner = `已在侧栏打开${kind === 'report' ? '报告' : 'Diff'}文件：${authorizedPath}`;
-      state.errorBanner = null;
+      setBoardErrorBanner(state, null);
     } else {
       state.statusBanner = `${result.reason ?? '无法在侧栏打开文件视图。'} 路径：${authorizedPath}`;
     }
@@ -440,8 +435,7 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
     if (kind === 'error') {
       if (state.errorBanner === null && !state.errorBannerSticky) return;
-      state.errorBanner = null;
-      state.errorBannerSticky = false;
+      setBoardErrorBanner(state, null);
     } else {
       if (state.statusBanner === null) return;
       state.statusBanner = null;

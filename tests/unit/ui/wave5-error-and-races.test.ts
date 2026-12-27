@@ -549,6 +549,139 @@ test('W5-7：静默轮询及其关联详情刷新不得清除 write_uncertain �
   assert.equal(state.errorBannerSticky, false);
 });
 
+test('W5-8：非粘滞新错误覆写必清零 errorBannerSticky，且静默详情在途期间产生粘滞指引后失败也不覆盖', async () => {
+  let failNextList = false;
+  let failNextDetail = false;
+  let staleCursorNext = false;
+  let gatedDetail: ReturnType<typeof deferred<McpToolResultLike>> | null = null;
+  let stopRequestId = 'req-sticky-reset';
+  let caseRev = 3;
+
+  const currentCase = () =>
+    makeCase({
+      caseId: 'c-sticky-2',
+      state: 'running',
+      revision: caseRev,
+      activeRunCount: 1,
+      updatedAt: `2026-12-27T00:00:0${caseRev}.000Z`,
+    });
+
+  const app: McpAppLike = {
+    callServerTool({ name, arguments: args }): Promise<McpToolResultLike> {
+      if (name === BOARD_TOOL_NAMES.stop) {
+        return Promise.resolve(
+          errRes({
+            code: 'INTERNAL_ERROR',
+            reason: 'write_uncertain',
+            next: 'query_request',
+            requestId: stopRequestId,
+            message: '写后连接断开',
+          }),
+        );
+      }
+      if (name === BOARD_TOOL_NAMES.list) {
+        if (staleCursorNext && args?.['cursor']) {
+          staleCursorNext = false;
+          return Promise.resolve(
+            errRes({
+              code: 'STALE_CONTROL',
+              reason: 'stale_cursor',
+              message: 'cursor expired',
+            }),
+          );
+        }
+        if (failNextList) {
+          failNextList = false;
+          return Promise.resolve(errRes({ code: 'INTERNAL_ERROR', message: '筛选临时失败' }));
+        }
+        return Promise.resolve({
+          structuredContent: {
+            ok: true,
+            data: {
+              runs: [],
+              cases: [currentCase()],
+              nextCursor: 'cur-run-1',
+              casesNextCursor: null,
+            },
+          },
+        });
+      }
+      if (name === BOARD_TOOL_NAMES.detail) {
+        if (gatedDetail) {
+          const gate = gatedDetail;
+          gatedDetail = null;
+          return gate.promise;
+        }
+        if (failNextDetail) {
+          failNextDetail = false;
+          return Promise.resolve(errRes({ code: 'INTERNAL_ERROR', message: '详情临时失败' }));
+        }
+        return Promise.resolve({
+          structuredContent: { ok: true, data: makeCaseDetail(currentCase()) },
+        });
+      }
+      return Promise.resolve({ structuredContent: { ok: true, data: {} } });
+    },
+  };
+
+  const state = createInitialBoardState();
+  state.hasServerTools = true;
+  state.cases = [currentCase()];
+  state.nextCursor = 'cur-run-1';
+  state.selected = { kind: 'case', id: 'c-sticky-2' };
+  const controller = createBoardController({ app, state, onRender: () => {}, isDisposed: () => false });
+
+  // 1. 触发 write_uncertain -> 粘滞位为 true
+  await controller.stopCase('c-sticky-2');
+  assert.ok(state.errorBanner?.includes('req-sticky-reset'));
+  assert.equal(state.errorBannerSticky, true);
+
+  // 2. 静默轮询推进版本并触发关联详情刷新失败 -> 保留粘滞核实指引，详情错落入 detailError
+  caseRev = 4;
+  failNextDetail = true;
+  await controller.refreshList({ silent: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(state.errorBanner?.includes('req-sticky-reset'));
+  assert.equal(state.errorBannerSticky, true);
+  assert.ok(controller.getSnapshot().detailError?.includes('详情临时失败'));
+
+  // 3. 用户显式触发筛选且失败 -> 覆写为普通非粘滞错并清零 errorBannerSticky
+  failNextList = true;
+  await controller.updateFilters({ adapter: 'codex-gpt' });
+  assert.ok(state.errorBanner?.includes('筛选临时失败'));
+  assert.equal(state.errorBannerSticky, false);
+
+  // 4. 后续静默轮询成功 -> 非粘滞普通错可正常自动消退
+  await controller.refreshList({ silent: true });
+  assert.equal(state.errorBanner, null);
+  assert.equal(state.errorBannerSticky, false);
+
+  // 5. 再次进入粘滞态后，用户触发分页 stale_cursor -> 必清零 errorBannerSticky
+  await controller.stopCase('c-sticky-2');
+  assert.equal(state.errorBannerSticky, true);
+  staleCursorNext = true;
+  await controller.loadMoreRuns();
+  assert.ok(controller.getSnapshot().errorBanner?.includes('STALE_CONTROL'));
+  assert.equal(state.errorBannerSticky, false);
+  await controller.refreshList({ silent: true });
+  assert.equal(controller.getSnapshot().errorBanner, null);
+
+  // 6. 静默轮询提交瞬间无粘滞态 -> 关联详情请求在途期间产生 write_uncertain -> 迟到详情失败绝不覆盖核实指引
+  caseRev = 5;
+  const detailGate = deferred<McpToolResultLike>();
+  gatedDetail = detailGate;
+  await controller.refreshList({ silent: true });
+  stopRequestId = 'req-in-flight-detail';
+  await controller.stopCase('c-sticky-2');
+  assert.ok(controller.getSnapshot().errorBanner?.includes('req-in-flight-detail'));
+  assert.equal(state.errorBannerSticky, true);
+  detailGate.resolve(errRes({ code: 'INTERNAL_ERROR', message: '迟到静默详情失败' }));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(controller.getSnapshot().errorBanner?.includes('req-in-flight-detail'));
+  assert.equal(state.errorBannerSticky, true);
+  assert.ok(controller.getSnapshot().detailError?.includes('迟到静默详情失败'));
+});
+
 test('W5-6：handleBootstrapResult 最小结构守卫验收 board-service.ts 精简返回、拒收无关工具并保持 fullListReceived 保护', () => {
   let renderCount = 0;
   const state = createInitialBoardState();

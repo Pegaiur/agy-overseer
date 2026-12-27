@@ -264,39 +264,33 @@ export async function createSidecarHttpServer(
   async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     // 1. 强校验本地回环地址、拒绝 Origin、强校验 Host: 127.0.0.1:<port>
     if (!isLoopbackAddress(req.socket.remoteAddress)) {
-      sendJson(res, 403, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: { code: ERROR_CODES.INVALID_INPUT, message: '仅允许 127.0.0.1 回环地址访问。' },
-      });
+      sendError(
+        res,
+        new ContractError(ERROR_CODES.INVALID_INPUT, '仅允许 127.0.0.1 回环地址访问。'),
+        403,
+      );
       return;
     }
 
     if (req.headers['origin'] !== undefined) {
-      sendJson(res, 403, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: { code: ERROR_CODES.INVALID_INPUT, message: '拒绝携带 Origin 头的请求。' },
-      });
+      sendError(
+        res,
+        new ContractError(ERROR_CODES.INVALID_INPUT, '拒绝携带 Origin 头的请求。'),
+        403,
+      );
       return;
     }
 
     const expectedHost = `127.0.0.1:${boundPort}`;
     if (req.headers['host'] !== expectedHost) {
-      sendJson(res, 403, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: {
-          code: ERROR_CODES.INVALID_INPUT,
-          message: `非法 Host 头：期望 ${expectedHost}，收到 ${String(req.headers['host'])}。`,
-        },
-      });
+      sendError(
+        res,
+        new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `非法 Host 头：期望 ${expectedHost}，收到 ${String(req.headers['host'])}。`,
+        ),
+        403,
+      );
       return;
     }
 
@@ -307,30 +301,26 @@ export async function createSidecarHttpServer(
     const requestedProfile = Array.isArray(headerProfile) ? headerProfile[0] : headerProfile;
 
     if (requestedInstanceId !== undefined && requestedInstanceId !== instanceId) {
-      sendJson(res, 409, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: {
-          code: ERROR_CODES.INSTANCE_MISMATCH,
-          message: `instanceId 不匹配：期望 ${instanceId}，收到 ${requestedInstanceId}。`,
-        },
-      });
+      sendError(
+        res,
+        new ContractError(
+          ERROR_CODES.INSTANCE_MISMATCH,
+          `instanceId 不匹配：期望 ${instanceId}，收到 ${requestedInstanceId}。`,
+        ),
+        409,
+      );
       return;
     }
 
     if (requestedProfile !== undefined && requestedProfile !== profile) {
-      sendJson(res, 409, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: {
-          code: ERROR_CODES.INSTANCE_MISMATCH,
-          message: `profile 通道不匹配：当前为 ${profile}，收到 ${requestedProfile}。`,
-        },
-      });
+      sendError(
+        res,
+        new ContractError(
+          ERROR_CODES.INSTANCE_MISMATCH,
+          `profile 通道不匹配：当前为 ${profile}，收到 ${requestedProfile}。`,
+        ),
+        409,
+      );
       return;
     }
 
@@ -379,34 +369,30 @@ export async function createSidecarHttpServer(
       }
 
       if (typeof body['ifInstanceId'] !== 'string' || body['ifInstanceId'] !== instanceId) {
-        sendJson(res, 409, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INSTANCE_MISMATCH,
-            message: `reload ifInstanceId 缺失或不匹配：期望 ${instanceId}，收到 ${String(body['ifInstanceId'])}。`,
-          },
-        });
+        sendError(
+          res,
+          new ContractError(
+            ERROR_CODES.INSTANCE_MISMATCH,
+            `reload ifInstanceId 缺失或不匹配：期望 ${instanceId}，收到 ${String(body['ifInstanceId'])}。`,
+          ),
+          409,
+        );
         return;
       }
 
       if (!tryEnterAtomicDrain(1)) {
         const counts = getActivityCounts();
-        sendJson(res, 409, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.BUSY,
-            message: draining
+        sendError(
+          res,
+          new ContractError(
+            ERROR_CODES.BUSY,
+            draining
               ? 'Sidecar 正在排空中，拒绝重复 reload。'
               : `Sidecar 仍有活跃请求或任务（http=${activeHttpRequests}, runs=${counts.activeRuns}），暂无法排空。`,
-            reason: draining ? 'already_draining' : 'sidecar_busy',
-          },
-        });
+            { reason: draining ? 'already_draining' : 'sidecar_busy' },
+          ),
+          409,
+        );
         return;
       }
 
@@ -564,16 +550,11 @@ export async function createSidecarHttpServer(
       return;
     }
 
-    sendJson(res, 404, {
-      ok: false,
-      instanceId,
-      profile,
-      ipcMajor: IPC_MAJOR,
-      error: {
-        code: ERROR_CODES.NOT_FOUND,
-        message: `未知路由：${req.method ?? 'UNKNOWN'} ${urlPath}`,
-      },
-    });
+    sendError(
+      res,
+      new ContractError(ERROR_CODES.NOT_FOUND, `未知路由：${req.method ?? 'UNKNOWN'} ${urlPath}`),
+      404,
+    );
   }
 
   await new Promise<void>((resolve, reject) => {

@@ -21,6 +21,7 @@ import {
   mergeCaseDetailProjection,
   mergeCaseProjection,
   mergePostsAscending,
+  setBoardErrorBanner,
   syncAuthoritativeCaseToDetail,
   type ArtifactBufferState,
   type BoardState,
@@ -95,12 +96,14 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
         state.detailError = null;
       }
       if (!opts.preserveErrorBanner && !state.errorBannerSticky) {
-        state.errorBanner = null;
+        setBoardErrorBanner(state, null);
       }
       commitState();
     } else if (seq === detailReqSeq && !res.ok && res.errorMessage) {
       const msg = `加载运行详情失败：${res.errorMessage}`;
-      state.errorBanner = msg;
+      if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+        setBoardErrorBanner(state, msg);
+      }
       if (state.selected?.kind === 'run' && state.selected.id === runId) {
         state.detailError = msg;
       }
@@ -351,7 +354,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
         state.forceFullCaseDetailIds.add(caseId);
         invalidateStalePendingContextDraft(state);
         const msg = `加载协作历史续页未完成（已显示已缓存内容）：${inc.errorMessage ?? '未知错误'}`;
-        state.errorBanner = msg;
+        if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+          setBoardErrorBanner(state, msg);
+        }
         if (state.selected?.kind === 'case' && state.selected.id === caseId) {
           state.detailError = msg;
         }
@@ -381,7 +386,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
           invalidateStalePendingContextDraft(state);
           if (seq === detailReqSeq && full.errorMessage) {
             const msg = `加载协作详情失败：${full.errorMessage}`;
-            state.errorBanner = msg;
+            if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+              setBoardErrorBanner(state, msg);
+            }
             if (state.selected?.kind === 'case' && state.selected.id === caseId) {
               state.detailError = msg;
             }
@@ -406,7 +413,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       if (!full.ok) {
         if (seq === detailReqSeq && full.errorMessage) {
           const msg = `加载协作详情失败：${full.errorMessage}`;
-          state.errorBanner = msg;
+          if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+            setBoardErrorBanner(state, msg);
+          }
           if (state.selected?.kind === 'case' && state.selected.id === caseId) {
             state.detailError = msg;
           }
@@ -448,9 +457,14 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     }
     invalidateStalePendingContextDraft(state);
     if (postsIncomplete) {
-      state.errorBanner = `加载协作历史续页未完成（已显示部分内容）：${incompleteMsg ?? '未知错误'}`;
+      if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+        setBoardErrorBanner(
+          state,
+          `加载协作历史续页未完成（已显示部分内容）：${incompleteMsg ?? '未知错误'}`,
+        );
+      }
     } else if (!opts.preserveErrorBanner && !state.errorBannerSticky) {
-      state.errorBanner = null;
+      setBoardErrorBanner(state, null);
     }
     if (state.selected?.kind === 'case' && state.selected.id === caseId) {
       state.detailError = null;
