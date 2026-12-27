@@ -115,6 +115,15 @@ export {
 } from './acp-stop-budget.ts';
 
 export {
+  buildAcpConfigDiagnosticsSnapshot,
+  buildAcpSessionBinding,
+  buildConfigDiagnosticEntry,
+  extractFullAcpAllowedValues,
+  type BuildAcpConfigDiagnosticsInput,
+  type BuildConfigDiagnosticEntryInput,
+} from './acp-policy.ts';
+
+export {
   MAX_TOOL_EVENTS,
   MAX_TOOL_EVENT_ID_CHARS,
   MAX_TOOL_EVENT_STATUS_CHARS,
@@ -170,18 +179,22 @@ export {
   classifyCodexRequestScope,
   clipReconcileExcerptUtf8,
   collectCodexFinalReport,
+  decodeCodexSandboxValue,
   extractCodexRequestScopeIds,
   extractTurnOutcomeFromThread,
   filterCodexSessionMeta,
   isCodexInteractiveMethod,
   isCodexThreadBusy,
   matchDesktopProject,
+  mergeCodexObservedFromPayload,
+  normalizeCodexSandboxMode,
   type CodexAgentItemRecord,
   type CodexBindingState,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
   type CodexObservedState,
   type CodexRequestScopeMatch,
+  type DecodedCodexSandbox,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
 
@@ -217,12 +230,15 @@ export {
 export {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
+  classifyHermesGatewayEvidence,
   detectHermesGatewayEvidence,
   isHermesReadonlyTask,
   matchHermesModelOption,
+  mergeHermesGatewayState,
   negotiateHermesSessionConfig,
   type HermesConfigNegotiationInput,
   type HermesConfigNegotiationResult,
+  type HermesGatewayEvidenceSource,
   type HermesModelMatchResult,
 } from './hermes-acp-helpers.ts';
 

@@ -1,14 +1,18 @@
 // packages/store/src/queries-types.ts — 只读查询视图类型定义
 
 import type {
+  ActiveRunSummary,
   BlockingBlindProjection,
   CaseState,
   CaseTemplate,
+  ConfigDiagnosticsSnapshot,
   ExecutionSummary,
   ExitClass,
+  HermesGatewayState,
   PostKind,
   ProtocolExitEnvelope,
   RunAccess,
+  RunLiveness,
   RunStatus,
   SelectedReport,
   SendState,
@@ -59,6 +63,11 @@ export interface RunStatusView {
   readonly reportPath?: string | null;
   readonly diffPath?: string | null;
   readonly executionSummary?: ExecutionSummary;
+  readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
+  readonly sandbox?: string | null;
+  readonly gatewayState?: HermesGatewayState | null;
+  readonly liveness?: RunLiveness;
+  readonly warnings?: readonly string[];
 }
 
 export type CaseExitProjection = ProtocolExitEnvelope & {
@@ -87,6 +96,7 @@ export interface CaseStatusView {
   readonly blockingBlind: BlockingBlindProjection;
   readonly exit: CaseExitProjection | null;
   readonly selectedReports?: readonly SelectedReport[] | null;
+  readonly activeRuns?: readonly ActiveRunSummary[];
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;

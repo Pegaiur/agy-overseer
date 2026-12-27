@@ -529,6 +529,13 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   const model = normalizeTrimmedOptional(input.model);
   const thoughtLevel = normalizeTrimmedOptional(input.thoughtLevel);
   const mode = normalizeTrimmedOptional(input.mode);
+  if (mode !== undefined && (mode.toLowerCase() === 'any' || mode.toLowerCase() === 'all')) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"。`,
+      { reason: 'reserved_wait_mode' },
+    );
+  }
 
   const member: CaseMemberSpec = {
     id: 'm1',

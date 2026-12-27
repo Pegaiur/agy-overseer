@@ -175,6 +175,9 @@ function applyObservedValuesFromOptions(
     const val = opt.currentValue ?? opt.value;
     if (val !== undefined) {
       state.configObserved[key] = val;
+      if (key === 'thought_level') {
+        state.configObserved['effort'] = val;
+      }
     }
   }
 }
@@ -188,7 +191,7 @@ function recordObservedFromOptions(
   applyObservedValuesFromOptions(state, options);
 }
 
-/** 运行期配置更新按 id 合并并仅修正 observed，严禁整表抹除未回传历史项或覆写 requested。 */
+/** 运行期配置更新按 id 合并并仅修正 observed，支持平铺单条 { configId/id, value/currentValue, options? } 更新，严禁整表抹除未回传历史项或覆写 requested。 */
 export function applyObservedConfigUpdate(state: AcpSessionState, update: unknown): void {
   const rec = asRecord(update);
   if (!rec) return;
@@ -201,30 +204,44 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
   }
   const configId = nonEmptyString(rec['configId']) ?? nonEmptyString(rec['id']);
   const value = nonEmptyString(rec['currentValue']) ?? nonEmptyString(rec['value']);
-  if (!configId || !value) return;
+  const hasOptions = Array.isArray(rec['options']);
+  const category = nonEmptyString(rec['category']) ?? undefined;
+  if (!configId || (!value && !hasOptions)) return;
 
-  // 同步回写 state.configOptions（存在则更新，缺失则补入），确保只读守卫与回放读到真实最新值
+  // 同步回写 state.configOptions（存在则增量合并 value/options/category，缺失则补入），确保只读守卫与配置诊断读到真实最新值
   const existingIdx = state.configOptions.findIndex((o) => o.id === configId);
   if (existingIdx !== -1) {
     state.configOptions = state.configOptions.map((o, idx) =>
-      idx === existingIdx ? { ...o, currentValue: value, value } : o,
+      idx === existingIdx
+        ? {
+            ...o,
+            ...(category !== undefined ? { category } : {}),
+            ...(value !== null ? { currentValue: value, value } : {}),
+            ...(hasOptions ? { options: rec['options'] as readonly unknown[] } : {}),
+          }
+        : o,
     );
   } else {
     state.configOptions = [
       ...state.configOptions,
       {
         id: configId,
-        category: nonEmptyString(rec['category']) ?? undefined,
-        currentValue: value,
-        value,
+        ...(category !== undefined ? { category } : {}),
+        ...(value !== null ? { currentValue: value, value } : {}),
+        ...(hasOptions ? { options: rec['options'] as readonly unknown[] } : {}),
       },
     ];
   }
+
+  if (value === null) return;
 
   const lower = configId.toLowerCase();
   for (const key of ['model', 'thought_level', 'mode'] as const) {
     if (CONFIG_KEY_ALIASES[key].includes(lower)) {
       state.configObserved[key] = value;
+      if (key === 'thought_level') {
+        state.configObserved['effort'] = value;
+      }
       return;
     }
   }
@@ -234,6 +251,9 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
     for (const key of ['model', 'thought_level', 'mode'] as const) {
       if (CONFIG_KEY_ALIASES[key].includes(catLower)) {
         state.configObserved[key] = value;
+        if (key === 'thought_level') {
+          state.configObserved['effort'] = value;
+        }
         return;
       }
     }
@@ -492,8 +512,8 @@ export async function applyAcpSessionConfig(
                 applyObservedConfigUpdate(state, rec);
               } else if (rec) {
                 applyObservedConfigUpdate(state, {
+                  ...rec,
                   configId: option.id,
-                  value: nonEmptyString(rec['value']) ?? nonEmptyString(rec['currentValue']) ?? undefined,
                 });
               }
             };

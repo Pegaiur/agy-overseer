@@ -16,6 +16,12 @@ import type {
   WorkspaceKind,
   WorkspaceProbeResult,
 } from './domain.ts';
+import type {
+  ActiveRunSummary,
+  ConfigDiagnosticsSnapshot,
+  HermesGatewayState,
+  RunLiveness,
+} from './driver-policy.ts';
 import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitEnvelope } from './exit-boundary.ts';
 import type { SelectedReport } from './wait.ts';
@@ -223,6 +229,11 @@ export interface RunStatusSnapshotPort {
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;
   readonly executionSummary?: ExecutionSummary;
+  readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
+  readonly sandbox?: string | null;
+  readonly gatewayState?: HermesGatewayState | null;
+  readonly liveness?: RunLiveness;
+  readonly warnings?: readonly string[];
 }
 
 export interface CaseStatusSnapshotPort {
@@ -243,6 +254,7 @@ export interface CaseStatusSnapshotPort {
   readonly unresolvedRunIds: readonly string[];
   readonly exit: ExitEnvelopeSnapshotPort | null;
   readonly selectedReports?: readonly SelectedReport[] | null;
+  readonly activeRuns?: readonly ActiveRunSummary[];
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;

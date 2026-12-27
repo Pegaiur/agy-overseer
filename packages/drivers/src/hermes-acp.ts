@@ -7,6 +7,7 @@ import {
   type DriverProbeResult,
   type DriverRunOutcomePort,
   type DriverStartContextPort,
+  type HermesGatewayState,
   type StopEvidence,
 } from '@ovsr/protocol';
 import {
@@ -24,12 +25,15 @@ import {
   applyMissingIsolatedBaselineOutcome,
   createUnstartedStopEvidence,
 } from './acp-lifecycle-helpers.ts';
+import { buildAcpConfigDiagnosticsSnapshot } from './acp-policy.ts';
+import type { AcpSessionState } from './acp-session.ts';
 import {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
   assertHermesReadonlyPolicyBeforePrompt,
-  detectHermesGatewayEvidence,
+  classifyHermesGatewayEvidence,
   isHermesReadonlyTask,
+  mergeHermesGatewayState,
   negotiateHermesSessionConfig,
   type HermesConfigNegotiationResult,
 } from './hermes-acp-helpers.ts';
@@ -297,13 +301,17 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         purpose: context.purpose,
       });
 
-      let gatewayEvidence =
-        context.externalGateway === true || context.hermes?.externalGateway === true;
+      let gatewayState: HermesGatewayState | null =
+        context.externalGateway === true || context.hermes?.externalGateway === true
+          ? 'confirmedActive'
+          : null;
       let negotiation: HermesConfigNegotiationResult | null = null;
+      let latestSessionState: AcpSessionState | null = null;
 
       const baseBinding: Record<string, unknown> = {
         memoryKey: effectiveMemoryKey,
         memoryScope: effectiveMemoryScope,
+        gatewayState,
         requested: {
           model: nonEmpty(context.model),
           effort: nonEmpty(context.thoughtLevel),
@@ -314,6 +322,11 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
           effort: null,
           mode: null,
         },
+      };
+
+      const updateGatewayState = (next: HermesGatewayState | null): void => {
+        gatewayState = mergeHermesGatewayState(gatewayState, next);
+        baseBinding['gatewayState'] = gatewayState;
       };
 
       const isIsolatedWorktree =
@@ -365,18 +378,19 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         },
 
         onInitialized: (state) => {
-          if (detectHermesGatewayEvidence(state.agentCapabilities)) {
-            gatewayEvidence = true;
-          }
+          latestSessionState = state;
+          updateGatewayState(
+            classifyHermesGatewayEvidence(state.agentCapabilities, 'capabilities'),
+          );
         },
 
-        onSessionOpened: (rawOpenResult) => {
-          if (detectHermesGatewayEvidence(rawOpenResult)) {
-            gatewayEvidence = true;
-          }
+        onSessionOpened: (rawOpenResult, state) => {
+          latestSessionState = state;
+          updateGatewayState(classifyHermesGatewayEvidence(rawOpenResult, 'session'));
         },
 
         applyCustomConfig: async (transport, state) => {
+          latestSessionState = state;
           negotiation = await negotiateHermesSessionConfig(transport, state, {
             model: context.model,
             effort: context.thoughtLevel,
@@ -386,15 +400,34 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
           });
           baseBinding['requested'] = negotiation.requested;
           baseBinding['observed'] = negotiation.observed;
-        },
-
-        onSessionUpdate: (update) => {
-          if (detectHermesGatewayEvidence(update)) {
-            gatewayEvidence = true;
+          if (negotiation.configDiagnostics) {
+            baseBinding['configDiagnostics'] = negotiation.configDiagnostics;
           }
         },
 
-        hasGatewayEvidence: () => gatewayEvidence,
+        buildConfigDiagnostics: (state) => {
+          if (!negotiation) return undefined;
+          return buildAcpConfigDiagnosticsSnapshot({
+            sessionState: state,
+            requested: negotiation.requested,
+            observed: {
+              model: nonEmpty(state.configObserved['model']) ?? negotiation.observed.model,
+              effort:
+                nonEmpty(state.configObserved['thought_level']) ??
+                nonEmpty(state.configObserved['effort']) ??
+                negotiation.observed.effort,
+              mode: nonEmpty(state.configObserved['mode']) ?? negotiation.observed.mode,
+            },
+            resolvedModel: negotiation.resolvedModel,
+            modelUnsupported: negotiation.modelUnsupported,
+          });
+        },
+
+        onSessionUpdate: (update) => {
+          updateGatewayState(classifyHermesGatewayEvidence(update, 'update'));
+        },
+
+        hasGatewayEvidence: () => gatewayState === 'confirmedActive',
 
         buildPromptBlocks: (state) => {
           assertHermesReadonlyPolicyBeforePrompt(state, {
@@ -415,7 +448,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
           const warnList = negotiation?.warnings ?? [];
           return {
             ...(warnList.length > 0 ? { warnings: [...new Set(warnList)] } : {}),
-            ...(gatewayEvidence ? { gatewayEvidence: true } : {}),
+            ...(gatewayState === 'confirmedActive' ? { gatewayEvidence: true } : {}),
             memoryKey: effectiveMemoryKey,
             memoryScope: effectiveMemoryScope,
           };
@@ -451,12 +484,33 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
               mode:
                 nonEmpty(liveObs?.['mode']) ?? negotiation.observed.mode,
             };
+            const latestDiagnostics = latestSessionState
+              ? buildAcpConfigDiagnosticsSnapshot({
+                  sessionState: latestSessionState,
+                  requested: negotiation.requested,
+                  observed: mergedObserved,
+                  resolvedModel: negotiation.resolvedModel,
+                  modelUnsupported: negotiation.modelUnsupported,
+                })
+              : negotiation.configDiagnostics;
             mergedOutcome = {
               ...outcome,
               bindingPatch: {
                 ...(outcome.bindingPatch ?? {}),
                 requested: negotiation.requested,
                 observed: mergedObserved,
+                gatewayState,
+                ...(latestDiagnostics ? { configDiagnostics: latestDiagnostics } : {}),
+                memoryKey: effectiveMemoryKey,
+                memoryScope: effectiveMemoryScope,
+              },
+            };
+          } else {
+            mergedOutcome = {
+              ...outcome,
+              bindingPatch: {
+                ...(outcome.bindingPatch ?? {}),
+                gatewayState,
                 memoryKey: effectiveMemoryKey,
                 memoryScope: effectiveMemoryScope,
               },

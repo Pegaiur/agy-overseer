@@ -2,6 +2,7 @@
 
 import type { ChildProcess } from 'node:child_process';
 import type {
+  ConfigDiagnosticsSnapshot,
   DeliveredContextMetadata,
   DriverCapabilitiesPort,
   DriverRunHandlePort,
@@ -105,6 +106,7 @@ export interface AcpLifecycleOptions {
   readonly onInitialized?: (state: AcpSessionState) => Promise<void> | void;
   readonly onSessionOpened?: (raw: Readonly<Record<string, unknown>>, state: AcpSessionState) => void;
   readonly applyCustomConfig?: (transport: JsonRpcTransport, state: AcpSessionState) => Promise<void>;
+  readonly buildConfigDiagnostics?: (state: AcpSessionState) => ConfigDiagnosticsSnapshot | undefined;
   readonly beforePromptWrite?: (state: AcpSessionState) => void;
   readonly hasGatewayEvidence?: () => boolean;
   readonly onSessionUpdate?: (update: Readonly<Record<string, unknown>>, accepting: boolean) => void;
@@ -216,6 +218,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       sessionKey: options.sessionKey,
       pendingDeliveryMeta: options.pendingDeliveryMeta,
       includeDeliveredMeta,
+      configDiagnosticsOverride: options.buildConfigDiagnostics?.(sessionState),
     });
 
   const handleNotification = (msg: JsonRpcNotificationMessage): void => {
@@ -235,7 +238,21 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
           ? update['type']
           : '';
 
-    if (updateType === 'config_option_update' || Array.isArray(update['configOptions'])) {
+    const isToolEventUpdate =
+      updateType === 'tool_call' ||
+      updateType === 'tool_call_update' ||
+      typeof update['toolCallId'] === 'string';
+    const isFlatConfigUpdate =
+      !isToolEventUpdate &&
+      (typeof update['configId'] === 'string' || typeof update['id'] === 'string') &&
+      (update['value'] !== undefined ||
+        update['currentValue'] !== undefined ||
+        Array.isArray(update['options']));
+    if (
+      updateType === 'config_option_update' ||
+      Array.isArray(update['configOptions']) ||
+      isFlatConfigUpdate
+    ) {
       applyObservedConfigUpdate(sessionState, update);
       options.onSessionUpdate?.(update, false);
       return;

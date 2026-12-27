@@ -558,8 +558,8 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
       '切模型后策略翻转必须重读并降级为 ask',
     );
 
-    // 3. Gateway 写任务投递后收到未授权权限请求并本地退出且无终帧 -> 必须落 unknown/gateway_quiescence_unverified 留锁
-    const dGwPerm = createHermesAcpDriver({
+    // 3a. 纯能力宣告（agentCapabilities.gateway: true）不构成活跃后台活动 -> gatewayState='capabilityDeclared'，严禁触发 gateway_quiescence_unverified 留锁（缺终帧仍按普通 ACP 走 missing_terminal_frame）
+    const dGwCapOnly = createHermesAcpDriver({
       ...makeFakeHermesSpawnSpec(
         {
           agentCapabilities: { gateway: true },
@@ -568,9 +568,26 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
         dir,
       ),
     });
+    const outGwCapOnly = await (await dGwCapOnly.start(baseContext({ cwd: dir }))).wait();
+    assert.equal(outGwCapOnly.bindingPatch?.['gatewayState'], 'capabilityDeclared');
+    assert.notEqual(outGwCapOnly.reason, 'gateway_quiescence_unverified');
+    assert.equal(outGwCapOnly.reason, 'missing_terminal_frame');
+
+    // 3b. 真实后台活动（session 响应 backgroundActive: true）+ 权限阻断后缺终帧退出 -> gatewayState='confirmedActive' 且落 unknown/gateway_quiescence_unverified 留锁
+    const dGwPerm = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec(
+        {
+          agentCapabilities: { gateway: true },
+          sessionOpenExtra: { backgroundActive: true },
+          promptMode: 'gateway_permission_then_exit',
+        },
+        dir,
+      ),
+    });
     const outGwPerm = await (await dGwPerm.start(baseContext({ cwd: dir }))).wait();
     assert.equal(outGwPerm.status, 'unknown');
     assert.equal(outGwPerm.reason, 'gateway_quiescence_unverified');
+    assert.equal(outGwPerm.bindingPatch?.['gatewayState'], 'confirmedActive');
 
     // 4. 运行期 config_option_update 须保留在最终 observed，不被发送前快照倒覆盖
     const dLiveCfg = createHermesAcpDriver({

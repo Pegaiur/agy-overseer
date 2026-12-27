@@ -354,6 +354,33 @@ export {
 } from './wait.ts';
 
 export {
+  CONFIG_DIAGNOSTICS_MAX_ALLOWED_VALUES,
+  CONFIG_DIAGNOSTICS_MAX_VALUE_CHARS,
+  CONFIG_VERIFICATION_STATUSES,
+  HERMES_GATEWAY_STATES,
+  MAX_STATUS_OBSERVABILITY_WARNINGS,
+  clipAllowedValuesForDisplay,
+  clipDisplayConfigValue,
+  decodeCodexSandboxValue,
+  isConfigVerificationStatus,
+  isHermesGatewayState,
+  normalizeCodexSandboxMode,
+  sanitizeCodexSandboxDetail,
+  sanitizeRunLiveness,
+  type ActiveRunSummary,
+  type ClippedAllowedValuesResult,
+  type CodexSandboxDetail,
+  type ConfigDiagnosticEntry,
+  type ConfigDiagnosticsSnapshot,
+  type ConfigVerificationStatus,
+  type DecodedCodexSandbox,
+  type DeliveryAssessment,
+  type HermesGatewayState,
+  type InteractionSummary,
+  type RunLiveness,
+} from './driver-policy.ts';
+
+export {
   CANONICAL_DRIVER_IDS,
   STATIC_DRIVER_CAPABILITIES,
   checkDriverCapabilityRequirements,

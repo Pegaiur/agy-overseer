@@ -622,9 +622,9 @@ test('Wave 1：disposeAll 覆盖启动中迟到句柄与在途句柄，并联动
   fs.writeFileSync(
     scenarioFile,
     JSON.stringify({
-      threadId: 'thr-disp-1',
-      turnId: 'turn-disp-1',
-      neverCompleteTurn: true,
+      startThreadId: 'thr-disp-1',
+      turnStartId: 'turn-disp-1',
+      hangTurnAndDelayProbeReadMs: 60_000,
     }),
     'utf8',
   );

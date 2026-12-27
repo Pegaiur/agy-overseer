@@ -54,6 +54,15 @@ export const WORKSPACE_SELECTOR_FIELD_PROPS = Object.freeze({
   }),
 });
 
+/** 顶层驱动运行模式覆盖字段（dispatch / 无 members 单发 case(start) / submit_wait 对应分支单源共享）。 */
+export const DRIVER_MODE_FIELD_PROP = Object.freeze({
+  type: 'string',
+  minLength: 1,
+  not: Object.freeze({ enum: Object.freeze(['any', 'all']) }),
+  description:
+    '可选驱动运行模式覆盖（如 agy-acp 的 auto/plan；仅单发无 members 时允许，严禁传入等待模式保留字 any/all 或与 workspace.mode 混淆；含 members 时请在 members[i].mode 指定）。',
+});
+
 export const WORKSPACE_OPTION_SCHEMA = Object.freeze({
   type: 'object',
   description:
@@ -195,7 +204,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     projectPath: WORKSPACE_SELECTOR_FIELD_PROPS.projectPath,
     cwd: WORKSPACE_SELECTOR_FIELD_PROPS.cwd,
     projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
-    mode: Object.freeze({ type: 'string', description: '可选驱动运行模式覆盖（如 agy-acp 的 auto/plan）。' }),
+    mode: DRIVER_MODE_FIELD_PROP,
     maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100, description: '本次单发 Case 最大运行预算（1..100）。' }),
   }),
   anyOf: Object.freeze([
@@ -306,9 +315,10 @@ export const CASE_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
         projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
         maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: 'Case 最大运行预算（1..64）。' }),
         adapter: Object.freeze({ type: 'string', description: '单席/默认驱动适配器覆盖。' }),
-        mode: Object.freeze({ type: 'string', description: '可选驱动运行模式覆盖。' }),
+        mode: DRIVER_MODE_FIELD_PROP,
       }),
       required: Object.freeze(['action', 'requestId', 'brief']),
+      not: Object.freeze({ required: Object.freeze(['members', 'mode']) }),
       additionalProperties: false,
     }),
     Object.freeze({

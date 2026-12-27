@@ -1,6 +1,13 @@
 // packages/drivers/src/codex-gpt-protocol.ts — Codex App-Server 纯协议辅助（11 保留键过滤、连续性核查、终稿去重与离线对账提取）
 
-import type { DeliveredContextMetadata, DriverRunOutcomePort } from '@ovsr/protocol';
+import {
+  decodeCodexSandboxValue,
+  normalizeCodexSandboxMode,
+  type CodexSandboxDetail,
+  type DecodedCodexSandbox,
+  type DeliveredContextMetadata,
+  type DriverRunOutcomePort,
+} from '@ovsr/protocol';
 import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
 import { buildDeliveredMetaBindingPatch } from './acp-lifecycle-helpers.ts';
 import {
@@ -80,6 +87,7 @@ export interface CodexObservedState {
   model?: string | null;
   effort?: string | null;
   sandbox?: string | null;
+  sandboxDetail?: CodexSandboxDetail | null;
   approvalPolicy?: string | null;
   approvalsReviewer?: string | null;
 }
@@ -148,10 +156,13 @@ export function buildCodexCurrentBinding(
     effort: state.requestedEffort,
   };
 
-  const obsOut: Record<string, string | null> = {};
+  const obsOut: Record<string, unknown> = {};
   if (state.observed.model !== undefined) obsOut['model'] = state.observed.model;
   if (state.observed.effort !== undefined) obsOut['effort'] = state.observed.effort;
   if (state.observed.sandbox !== undefined) obsOut['sandbox'] = state.observed.sandbox;
+  if (state.observed.sandboxDetail !== undefined) {
+    obsOut['sandboxDetail'] = state.observed.sandboxDetail;
+  }
   if (state.observed.approvalPolicy !== undefined) {
     obsOut['approvalPolicy'] = state.observed.approvalPolicy;
   }
@@ -186,6 +197,12 @@ export function buildCodexCurrentBinding(
   return binding;
 }
 
+export {
+  decodeCodexSandboxValue,
+  normalizeCodexSandboxMode,
+  type DecodedCodexSandbox,
+};
+
 /** 从服务端 thread/start、thread/resume、thread/read 响应更新 observed 配置（未观测省略，显式 null 清除旧值）。 */
 export function mergeCodexObservedFromPayload(
   target: CodexObservedState,
@@ -213,6 +230,21 @@ export function mergeCodexObservedFromPayload(
     return undefined;
   };
 
+  const readSandbox = (
+    keys: readonly string[],
+    sources: readonly (Record<string, unknown> | null)[],
+  ): DecodedCodexSandbox | undefined => {
+    for (const src of sources) {
+      if (!src) continue;
+      for (const k of keys) {
+        if (!Object.prototype.hasOwnProperty.call(src, k)) continue;
+        const decoded = decodeCodexSandboxValue(src[k]);
+        if (decoded !== undefined) return decoded;
+      }
+    }
+    return undefined;
+  };
+
   const sources = [thread, root, config];
   const model = readField(['model'], sources);
   if (model !== undefined) target.model = model;
@@ -223,8 +255,14 @@ export function mergeCodexObservedFromPayload(
   );
   if (effort !== undefined) target.effort = effort;
 
-  const sandbox = readField(['sandbox', 'sandboxMode'], sources);
-  if (sandbox !== undefined) target.sandbox = sandbox;
+  const sandboxDecoded = readSandbox(
+    ['sandbox', 'sandboxMode', 'sandboxPolicy', 'sandbox_policy'],
+    sources,
+  );
+  if (sandboxDecoded !== undefined) {
+    target.sandbox = sandboxDecoded.sandbox;
+    target.sandboxDetail = sandboxDecoded.sandboxDetail;
+  }
 
   const approvalPolicy = readField(['approvalPolicy', 'approval_policy'], sources);
   if (approvalPolicy !== undefined) target.approvalPolicy = approvalPolicy;

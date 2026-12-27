@@ -646,6 +646,18 @@ export async function handleMultiTemplateCaseStart(params: {
   });
 }
 
+const RESUME_CASE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'action',
+  'requestId',
+  'caseId',
+  'expectedRevision',
+  'next',
+  'message',
+  'extraRuns',
+  'targetMembers',
+  'reason',
+]);
+
 export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly requestId: string;
   readonly caseId: string;
@@ -656,6 +668,15 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly targetMembers?: readonly string[];
   readonly reason?: string;
 } {
+  for (const key of Object.keys(input)) {
+    if (input[key] !== undefined && !RESUME_CASE_ALLOWED_KEYS.has(key)) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `case resume 不接受字段 "${key}"。`,
+        { reason: key === 'mode' ? 'resume_mode_forbidden' : 'invalid_resume_field' },
+      );
+    }
+  }
   const requestId = asOptStr(input['requestId']) ?? `req-${crypto.randomUUID()}`;
   const caseId = asOptStr(input['caseId']);
   if (!caseId) {

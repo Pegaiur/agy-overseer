@@ -153,7 +153,15 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(queryProps['limit']?.['maximum'], 65536);
 
   const submitWaitDef = byName.get('overseer_submit_wait')!;
-  const caseStartBranch = (submitWaitDef.inputSchema.oneOf ?? [])[4] as {
+  const submitWaitBranches = submitWaitDef.inputSchema.oneOf ?? [];
+  assert.equal(submitWaitBranches.length, 6);
+  const dispatchBranch0 = submitWaitBranches[0] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  const caseStartBranch = submitWaitBranches[4] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  const caseResumeBranch = submitWaitBranches[5] as {
     readonly properties?: Record<string, Record<string, unknown>>;
   };
   assert.deepEqual(caseStartBranch.properties?.['startMode']?.['enum'], ['blind_parallel', 'sequential']);
@@ -161,7 +169,11 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.deepEqual(caseStartBranch.properties?.['salonEnd']?.['enum'], ['unanimous', 'explicit']);
   assert.equal(caseStartBranch.properties?.['maxRounds']?.['minimum'], 1);
   assert.equal(caseStartBranch.properties?.['maxRounds']?.['maximum'], 32);
-  assert.equal(caseStartBranch.properties?.['mode'], undefined, 'submit_wait 仍保持禁止 mode 语义零漂移');
+  assert.equal(dispatchBranch0.properties?.['mode']?.['type'], 'string');
+  assert.equal(typeof dispatchBranch0.properties?.['mode']?.['description'], 'string');
+  assert.equal(caseStartBranch.properties?.['mode']?.['type'], 'string');
+  assert.equal(typeof caseStartBranch.properties?.['mode']?.['description'], 'string');
+  assert.equal(caseResumeBranch.properties?.['mode'], undefined, 'submit_wait resume 分支维持封闭键集禁止 mode');
 });
 
 test('normalizeBoardSuggestedActions 归一化旧 retry、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {
