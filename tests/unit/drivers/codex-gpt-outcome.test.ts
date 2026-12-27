@@ -11,8 +11,10 @@ import type { DriverStartContextPort } from '@ovsr/protocol';
 import { createCodexGptDriver } from '../../../packages/drivers/src/codex-gpt.ts';
 import {
   extractMatchedCodexTurnReadback,
+  finalizeCodexSessionOutcome,
   parseCodexTurnCompletedNotification,
 } from '../../../packages/drivers/src/codex-gpt-connection.ts';
+import { arbitrateAcpOutcome } from '../../../packages/drivers/src/acp-lifecycle-helpers.ts';
 
 function makeMockCodexSpawn(
   onMsg: (
@@ -202,4 +204,105 @@ test('K-02 盲审补测：缺失远端 status 但有正文时，断线补读与 
   } finally {
     fs.rmSync(runsDir, { recursive: true, force: true });
   }
+});
+
+test('Wave 1：Codex 与 ACP 停稳降级统一使用 resolveUnsettledStopReason（停写 process_exit_unverified，ACP 取消尊重 residualRisk）', () => {
+  const settledEv = {
+    protocolStop: true,
+    forced: false,
+    killExit: null,
+    exitSeen: true,
+    closeSeen: true,
+    residualRisk: null,
+  } as const;
+  const unsettledNoRisk = {
+    protocolStop: false,
+    forced: false,
+    killExit: null,
+    exitSeen: false,
+    closeSeen: false,
+    residualRisk: null,
+  } as const;
+  const unsettledForcedWithRisk = {
+    protocolStop: false,
+    forced: true,
+    killExit: 0,
+    exitSeen: true,
+    closeSeen: true,
+    residualRisk: 'descendants_unverified' as const,
+  };
+
+  // 1. Codex：主进程/回读进程未停稳且无 residualRisk 落 stop_proof_incomplete（停写 process_exit_unverified）
+  const codexMainUnsettled = finalizeCodexSessionOutcome({
+    baseOutcome: { status: 'completed', reason: 'completed', bindingPatch: {} },
+    mainEvidence: unsettledNoRisk,
+    readbackStopEvidence: settledEv,
+    warnings: [],
+  });
+  assert.equal(codexMainUnsettled.status, 'unknown');
+  assert.equal(codexMainUnsettled.reason, 'stop_proof_incomplete');
+  assert.equal(codexMainUnsettled.result?.['originalStatus'], 'completed');
+  assert.equal(codexMainUnsettled.result?.['originalReason'], 'completed');
+
+  const codexReadbackRisk = finalizeCodexSessionOutcome({
+    baseOutcome: { status: 'failed', reason: 'turn_failed', bindingPatch: {} },
+    mainEvidence: settledEv,
+    readbackStopEvidence: unsettledForcedWithRisk,
+    warnings: [],
+  });
+  assert.equal(codexReadbackRisk.status, 'unknown');
+  assert.equal(codexReadbackRisk.reason, 'descendants_unverified');
+  assert.equal(codexReadbackRisk.result?.['originalStatus'], 'failed');
+  assert.equal(codexReadbackRisk.result?.['originalReason'], 'turn_failed');
+
+  // 2. ACP 取消分支遇未停稳且存在具体 residualRisk 时须尊重 residualRisk 不得绕过为 forced_stop，并保留业务原始诊断
+  const acpCancelWithRisk = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: 'user_stop',
+    endTurnReceived: false,
+    promptStopReason: 'cancelled',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: unsettledForcedWithRisk,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(acpCancelWithRisk.status, 'unknown');
+  assert.equal(acpCancelWithRisk.reason, 'descendants_unverified');
+  assert.equal(acpCancelWithRisk.result?.['originalStatus'], 'cancelled');
+  assert.equal(acpCancelWithRisk.result?.['originalReason'], 'cancelled');
+
+  // 3. ACP 非取消未停稳无 residualRisk 落 stop_proof_incomplete，且强杀有具体 residualRisk 优先返回 residualRisk
+  const acpUnsettledNoRisk = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: unsettledNoRisk,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(acpUnsettledNoRisk.status, 'unknown');
+  assert.equal(acpUnsettledNoRisk.reason, 'stop_proof_incomplete');
+
+  const acpForcedWithRisk = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: false,
+    promptStopReason: null,
+    promptError: new Error('prompt boom'),
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: unsettledForcedWithRisk,
+    reportText: '',
+    bindingPatch: {},
+  });
+  assert.equal(acpForcedWithRisk.status, 'unknown');
+  assert.equal(acpForcedWithRisk.reason, 'descendants_unverified');
+  assert.equal(acpForcedWithRisk.result?.['originalStatus'], 'failed');
+  assert.equal(acpForcedWithRisk.result?.['originalReason'], 'prompt_failed');
 });

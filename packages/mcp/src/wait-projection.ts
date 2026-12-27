@@ -20,7 +20,12 @@ const SYMBOLIC_REASON_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 export type WaitStatusQueryOutcome<T> =
   | { readonly ok: true; readonly data: T | null }
-  | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean };
+  | {
+      readonly ok: false;
+      readonly code: PublicErrorCode;
+      readonly timedOut: boolean;
+      readonly transient?: boolean;
+    };
 
 /**
  * 仅为可见且未释放 unknown Run 生成精简短原因码链（如 descendants_unverified（原：blocked/interaction_unavailable））。
@@ -59,6 +64,15 @@ export function projectRunWaitItem(params: {
 }): WaitItem {
   const { ref, runId, outcome, isFinalVerify } = params;
   if (!outcome || !outcome.ok) {
+    // 轮询期（非终核）遇瞬时 IPC 读错保持 pending，绝不提前满足 any 或伪造终态
+    if (!isFinalVerify && outcome && !outcome.ok && outcome.transient) {
+      return {
+        ref,
+        kind: 'run',
+        state: 'pending',
+        runId,
+      };
+    }
     return {
       ref,
       kind: 'run',
@@ -137,6 +151,17 @@ export function projectCaseWaitItem(params: {
   const targetWaitId = params.targetWaitId ?? `${caseId}.s${targetSegment}`;
 
   if (!outcome || !outcome.ok) {
+    // 轮询期（非终核）遇瞬时 IPC 读错保持 pending，绝不提前满足 any 或伪造终态
+    if (!isFinalVerify && outcome && !outcome.ok && outcome.transient) {
+      return {
+        ref: targetWaitId,
+        kind: 'case',
+        state: 'pending',
+        caseId,
+        segment: targetSegment,
+        waitId: targetWaitId,
+      };
+    }
     return {
       ref: targetWaitId,
       kind: 'case',

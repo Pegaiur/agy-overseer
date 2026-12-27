@@ -8,6 +8,7 @@ import {
   ERROR_CODES,
   IPC_MAJOR,
   isPluginProfile,
+  tryParseSidecarError,
   type PluginProfile,
 } from '@ovsr/protocol';
 
@@ -46,6 +47,13 @@ export interface SidecarRuntimeInfo {
   readonly startedAt: string;
 }
 
+export interface SidecarDiagnosticEntry {
+  readonly source: string;
+  readonly reason: string;
+  readonly count: number;
+  readonly lastAt: string;
+}
+
 export interface SidecarHealthPayload {
   readonly ok: boolean;
   readonly ready?: boolean;
@@ -54,6 +62,7 @@ export interface SidecarHealthPayload {
   readonly activeCases?: number;
   readonly waitingCases?: number;
   readonly features?: readonly string[];
+  readonly diagnostics?: readonly SidecarDiagnosticEntry[];
   readonly instanceId: string;
   readonly ipcMajor: number;
   readonly profile: PluginProfile;
@@ -261,7 +270,7 @@ export class IpcClient {
 
   async request<T = unknown>(options: IpcRequestOptions): Promise<IpcResponse<T>> {
     if (options.signal?.aborted) {
-      throw new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 请求在发送前已取消。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, 'Sidecar IPC 请求在发送前已取消。', {
         reason: 'aborted',
         retryable: false,
         details: { aborted: true, attempted: false },
@@ -293,7 +302,7 @@ export class IpcClient {
         throw err;
       }
       if (options.signal?.aborted) {
-        throw new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 重连前请求已取消。', {
+        throw new ContractError(ERROR_CODES.CANCELLED, 'Sidecar IPC 重连前请求已取消。', {
           reason: 'aborted',
           retryable: false,
           details: { aborted: true, attempted: false },
@@ -376,7 +385,7 @@ export class IpcClient {
     return new Promise<IpcResponse<T>>((resolve, reject) => {
       if (options.signal?.aborted) {
         reject(
-          new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 请求在发送前已取消。', {
+          new ContractError(ERROR_CODES.CANCELLED, 'Sidecar IPC 请求在发送前已取消。', {
             reason: 'aborted',
             retryable: false,
             details: { aborted: true, attempted: false },
@@ -418,7 +427,7 @@ export class IpcClient {
           return;
         }
         fail(
-          new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, 'Sidecar IPC 请求已取消。', {
+          new ContractError(ERROR_CODES.CANCELLED, 'Sidecar IPC 请求已取消。', {
             reason: 'aborted',
             retryable: false,
             details: { aborted: true, attempted: requestDispatched },
@@ -520,21 +529,20 @@ export class IpcClient {
             }
 
             const statusCode = res.statusCode ?? 0;
-            const errObj =
-              obj['error'] && typeof obj['error'] === 'object' && !Array.isArray(obj['error'])
-                ? (obj['error'] as Record<string, unknown>)
-                : null;
+            const parsedErr = tryParseSidecarError(obj);
 
             // 503 + 合法 body SIDECAR_OFFLINE：仅同 profile 通道（或未限定 profile）允许归类 not_delivered_offline
-            if (statusCode === 503 && errObj && errObj['code'] === ERROR_CODES.SIDECAR_OFFLINE) {
+            if (statusCode === 503 && parsedErr?.code === ERROR_CODES.SIDECAR_OFFLINE) {
               if (expectedProfile === undefined || obj['profile'] === expectedProfile) {
                 fail(
                   new ContractError(
                     ERROR_CODES.SIDECAR_OFFLINE,
-                    String(errObj['message'] ?? 'Sidecar 正在排空或已离线，请求未被受理。'),
+                    parsedErr.message || 'Sidecar 正在排空或已离线，请求未被受理。',
                     {
+                      reason: parsedErr.reason,
                       retryable: true,
                       details: {
+                        ...parsedErr.details,
                         deliveryDisposition: 'not_delivered_offline' satisfies IpcDeliveryDisposition,
                         statusCode,
                       },
@@ -549,7 +557,7 @@ export class IpcClient {
             // 若调用方限定 expectedProfile 而响应缺失合法 profile，不得视作有效 stale 重连；
             // 业务 409（无失配证据）严禁自动重投，正常校验协议后返回给调用方。
             if (statusCode === 409 && (expectedProfile === undefined || isPluginProfile(obj['profile']))) {
-              const hasExplicitMismatchCode = errObj?.['code'] === ERROR_CODES.INSTANCE_MISMATCH;
+              const hasExplicitMismatchCode = parsedErr?.code === ERROR_CODES.INSTANCE_MISMATCH;
               const hasInstanceMismatchEvidence =
                 expectedInstanceId !== undefined && obj['instanceId'] !== expectedInstanceId;
               const hasProfileMismatchEvidence =
@@ -565,8 +573,9 @@ export class IpcClient {
                 fail(
                   new ContractError(
                     ERROR_CODES.INSTANCE_MISMATCH,
-                    String(errObj?.['message'] ?? 'Sidecar 拒绝了不匹配的实例或 profile。'),
+                    parsedErr?.message ?? 'Sidecar 拒绝了不匹配的实例或 profile。',
                     {
+                      reason: parsedErr?.reason,
                       retryable: true,
                       details: {
                         deliveryDisposition: 'not_delivered_stale' satisfies IpcDeliveryDisposition,

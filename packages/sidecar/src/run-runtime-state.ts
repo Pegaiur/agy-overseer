@@ -1,6 +1,10 @@
 // packages/sidecar/src/run-runtime-state.ts — 仅归组 launchRun().finally() 同生命周期清理的 per-run 运行态集合
 
-import type { DriverRunHandlePort, StopEvidence } from '@ovsr/protocol';
+import {
+  resolveUnsettledStopReason,
+  type DriverRunHandlePort,
+  type StopEvidence,
+} from '@ovsr/protocol';
 import { mergeStopEvidence, sanitizeDiagnosticMessage } from './settlement-diagnostics.ts';
 
 /**
@@ -42,7 +46,10 @@ export class RunRuntimeState {
         this.recordStopEvidence(runId, evidence);
         return evidence;
       } catch (err) {
-        this.stopErrorsByRun.set(runId, sanitizeDiagnosticMessage(err) ?? 'stop_failed');
+        this.stopErrorsByRun.set(
+          runId,
+          sanitizeDiagnosticMessage(err) ?? resolveUnsettledStopReason({ stopErrored: true }),
+        );
         return null;
       }
     })();

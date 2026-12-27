@@ -4,9 +4,9 @@ import type {
   BlockingBlindProjection,
   CaseState,
   CaseTemplate,
-  ExitEnvelope,
+  ExitClass,
   PostKind,
-  ProtocolExitAnchor,
+  ProtocolExitEnvelope,
   RunAccess,
   RunStatus,
   SendState,
@@ -58,12 +58,9 @@ export interface RunStatusView {
   readonly diffPath?: string | null;
 }
 
-export type CaseExitProjection = ExitEnvelope & {
-  readonly class?: ExitEnvelope['exitClass'];
-  readonly anchor?: ProtocolExitAnchor;
-  readonly segment?: number;
-  readonly revision?: number;
-  readonly activeRunCount?: number;
+export type CaseExitProjection = ProtocolExitEnvelope & {
+  readonly exitClass: ExitClass;
+  readonly triggerRunId?: string;
 };
 
 export interface CaseStatusView {

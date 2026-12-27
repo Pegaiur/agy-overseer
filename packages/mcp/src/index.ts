@@ -32,6 +32,8 @@ export {
   InvalidParamsError,
   buildMcpErrorResult,
   buildMcpSuccessResult,
+  defaultNextActionForError,
+  projectErrorToMcpBranch,
   validateCaseInput,
   validateDispatchInput,
   validateQueryInput,
@@ -40,6 +42,7 @@ export {
   type McpToolCallResult,
   type McpToolErrorEnvelope,
   type McpToolSuccessEnvelope,
+  type WrapBusinessErrorOptions,
 } from './validation.ts';
 
 export {
@@ -50,6 +53,19 @@ export {
   measureRpcBytes,
   type WaitBudgetOptions,
 } from './wait-budget.ts';
+
+export {
+  MAX_STDIO_FRAME_BYTES,
+  MAX_STDIO_HEADER_BYTES,
+  type StdioTransportOptions,
+} from './stdio-transport.ts';
+
+export {
+  DeadlineExceededError,
+  TRANSIENT_READ_RETRY_BACKOFF_MS,
+  isTransientWaitReadError,
+  toPublicWaitErrorCode,
+} from './wait-validate.ts';
 
 export {
   runWaitOrchestrator,

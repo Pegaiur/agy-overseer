@@ -3,7 +3,6 @@
 import {
   ContractError,
   ERROR_CODES,
-  buildExitFact,
   buildProtocolExitFact,
   canonicalIntent,
   classifyExitReason,
@@ -11,7 +10,6 @@ import {
   type CaseState,
   type CaseTemplate,
   type StoreCaseControlPortResult,
-  type TurnStage,
 } from '@ovsr/protocol';
 import {
   parseJsonObject,
@@ -40,13 +38,6 @@ export interface CloseCaseInput {
   readonly acceptVersion?: number | string;
   readonly reviewId?: number | string;
   readonly now?: string;
-}
-
-function defaultStageForTemplate(template: CaseTemplate): TurnStage {
-  if (template === 'consult') return 'consult';
-  if (template === 'salon') return 'salon_turn';
-  if (template === 'review_loop') return 'review';
-  return 'single';
 }
 
 function replayCaseControlIfExists(
@@ -127,7 +118,10 @@ export function pauseCaseTx(
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
         `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        { details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision } },
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
+        },
       );
     }
     if (caseRow.state === 'closed') {
@@ -160,12 +154,6 @@ export function pauseCaseTx(
         ? 'manual_pause'
         : normalizeExitReasonToken(input.reason, 'paused');
     const nextRevision = caseRow.revision + 1;
-    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, caseId);
-    const exitFact = buildExitFact({
-      exitClass: 'interrupted',
-      reason,
-      unresolvedRunIds,
-    });
     const realTurn = resolveLatestCaseTurnStage(
       db,
       caseId,
@@ -198,14 +186,12 @@ export function pauseCaseTx(
       waitId,
       reason,
       exit: protocolExit,
-      exitFact,
     };
     const payload = {
       action: 'pause',
       canonicalIntent: intentStr,
       reason,
       exit: protocolExit,
-      exitFact,
     };
 
     db.prepare(
@@ -254,8 +240,8 @@ export function closeCaseTx(
     if (replayed) return replayed;
 
     const caseRow = db
-      .prepare(`SELECT id, template, state, segment, revision, current_v FROM cases WHERE id = ?`)
-      .get(caseId) as { id: string; template: CaseTemplate; state: CaseState; segment: number; revision: number; current_v: number } | undefined;
+      .prepare(`SELECT id, template, config_json, state, segment, revision, current_v FROM cases WHERE id = ?`)
+      .get(caseId) as { id: string; template: CaseTemplate; config_json: string; state: CaseState; segment: number; revision: number; current_v: number } | undefined;
     if (!caseRow) {
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`);
     }
@@ -263,7 +249,10 @@ export function closeCaseTx(
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
         `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        { details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision } },
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
+        },
       );
     }
     if (caseRow.state === 'closed') {
@@ -297,7 +286,7 @@ export function closeCaseTx(
         ERROR_CODES.STALE_CONTROL,
         `Case ${caseId} 存在未释放的 unknown 运行占位，必须先显式 release。`,
         {
-          reason: 'unresolved_unknown_runs',
+          reason: 'unresolved_runs',
           details: { unresolvedRunIds },
         },
       );
@@ -379,15 +368,19 @@ export function closeCaseTx(
     const reason = normalizeExitReasonToken(input.reason ?? 'manual_close', 'manual_close');
     const nextRevision = caseRow.revision + 1;
     const exitClass = classifyExitReason(reason, true);
-    const exitFact = buildExitFact({
-      exitClass,
-      reason,
-    });
+    const realTurn = resolveLatestCaseTurnStage(
+      db,
+      caseId,
+      caseRow.segment,
+      caseRow.template,
+      parseJsonObject(caseRow.config_json),
+    );
     const protocolExit = buildProtocolExitFact({
       class: exitClass,
       reason,
       anchor: {
-        stage: defaultStageForTemplate(caseRow.template),
+        stage: realTurn.stage,
+        ...(realTurn.cycle !== undefined ? { cycle: realTurn.cycle } : {}),
         ...(typeof acceptedVersion === 'number' ? { deliveryPostId: acceptedVersion } : {}),
       },
     });
@@ -416,7 +409,6 @@ export function closeCaseTx(
       waitId,
       reason,
       exit: protocolExit,
-      exitFact,
       currentV: nextCurrentV,
       ...(input.summary ? { summary: input.summary } : {}),
       ...(acceptedVersion !== undefined ? { acceptedVersion } : {}),
@@ -427,7 +419,6 @@ export function closeCaseTx(
       canonicalIntent: intentStr,
       reason,
       exit: protocolExit,
-      exitFact,
       ...(input.summary ? { summary: input.summary } : {}),
       ...(acceptedVersion !== undefined ? { acceptedVersion } : {}),
       ...(reviewId !== undefined ? { reviewId } : {}),

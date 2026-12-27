@@ -4,9 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
-  mapToPublicErrorCode,
   type CaseStatusSnapshotPort,
-  type PublicErrorCode,
   type RequestSnapshotPort,
   type RunStatusSnapshotPort,
   type SubmitWaitReceipt,
@@ -36,7 +34,10 @@ import {
   HARD_DEADLINE_MS,
   computeWaitCounts,
   createSignalDirectoryWatcher,
+  isTransientWaitReadError,
+  runReadWithSingleTransientRetry,
   runWithDeadline,
+  toPublicWaitErrorCode,
 } from './wait-validate.ts';
 
 export interface ValidatedSubmitWaitInput {
@@ -61,6 +62,7 @@ export interface SubmitWaitOrchestratorOptions {
   readonly backend: SubmitWaitBackend;
   readonly signalsDir?: string;
   readonly pollFallbackMs?: number;
+  readonly transientRetryBackoffMs?: number;
   readonly nowMs?: () => number;
   readonly signal?: AbortSignal;
 }
@@ -153,12 +155,6 @@ export function validateSubmitWaitInput(raw: unknown): ValidatedSubmitWaitInput 
     timeoutSec,
     needsWorkspaceRoot,
   };
-}
-
-function toPublicErrorCode(err: unknown): PublicErrorCode {
-  if (err instanceof DeadlineExceededError) return ERROR_CODES.SIDECAR_OFFLINE;
-  if (err instanceof ContractError) return mapToPublicErrorCode(err.code);
-  return ERROR_CODES.INTERNAL_ERROR;
 }
 
 function asNonEmptyStr(val: unknown): string | undefined {
@@ -338,22 +334,29 @@ export async function runSubmitWaitOrchestrator(
     readonly runSnap?: RunStatusSnapshotPort | null;
     readonly caseSnap?: CaseStatusSnapshotPort | null;
   }> => {
+    const executeRead = <T>(query: () => Promise<T>): Promise<T> =>
+      isFinalVerify
+        ? runReadWithSingleTransientRetry({
+            query,
+            deadlineMs,
+            nowMs,
+            signal,
+            backoffMs: options.transientRetryBackoffMs,
+          })
+        : runWithDeadline(query, deadlineMs, nowMs);
+
     if (trackKind === 'run' && submittedRunId) {
-      let runRes:
-        | { readonly ok: true; readonly data: RunStatusSnapshotPort | null }
-        | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean };
+      let runRes: WaitStatusQueryOutcome<RunStatusSnapshotPort>;
       try {
-        const data = await runWithDeadline(
-          () => options.backend.queryRunStatus(submittedRunId),
-          deadlineMs,
-          nowMs,
-        );
+        const data = await executeRead(() => options.backend.queryRunStatus(submittedRunId));
         runRes = { ok: true, data };
       } catch (err) {
+        const transient = isTransientWaitReadError(err);
         runRes = {
           ok: false,
-          code: toPublicErrorCode(err),
+          code: toPublicWaitErrorCode(err),
           timedOut: err instanceof DeadlineExceededError,
+          transient,
         };
       }
       return {
@@ -374,21 +377,17 @@ export async function runSubmitWaitOrchestrator(
       };
     }
 
-    let caseRes:
-      | { readonly ok: true; readonly data: CaseStatusSnapshotPort | null }
-      | { readonly ok: false; readonly code: PublicErrorCode; readonly timedOut: boolean };
+    let caseRes: WaitStatusQueryOutcome<CaseStatusSnapshotPort>;
     try {
-      const data = await runWithDeadline(
-        () => options.backend.queryCaseStatus(submittedCaseId),
-        deadlineMs,
-        nowMs,
-      );
+      const data = await executeRead(() => options.backend.queryCaseStatus(submittedCaseId));
       caseRes = { ok: true, data };
     } catch (err) {
+      const transient = isTransientWaitReadError(err);
       caseRes = {
         ok: false,
-        code: toPublicErrorCode(err),
+        code: toPublicWaitErrorCode(err),
         timedOut: err instanceof DeadlineExceededError,
+        transient,
       };
     }
     return {
@@ -420,20 +419,24 @@ export async function runSubmitWaitOrchestrator(
         throw new SubmitWaitCancelledError(input.requestId, true);
       }
 
-      // 4. 强制绕过缓存执行权威终核：并行回查 query(request) 与 status/case_status，重生成权威回执
+      // 4. 强制绕过缓存执行权威终核（瞬时读错预算内至多补查 1 次，辅助回执查询失败保留已确认提交事实并缺省未核实实时字段）
       const [reqSnap, verifiedTarget, extraCaseSnap] = await Promise.all([
-        runWithDeadline(
-          () => options.backend.queryRequest(input.requestId),
-          finalVerifyDeadline,
+        runReadWithSingleTransientRetry({
+          query: () => options.backend.queryRequest(input.requestId),
+          deadlineMs: finalVerifyDeadline,
           nowMs,
-        ).catch(() => null as RequestSnapshotPort | null),
+          signal,
+          backoffMs: options.transientRetryBackoffMs,
+        }).catch(() => null as RequestSnapshotPort | null),
         pollTarget(finalVerifyDeadline, true),
         trackKind === 'run' && submittedCaseId
-          ? runWithDeadline(
-              () => options.backend.queryCaseStatus(submittedCaseId),
-              finalVerifyDeadline,
+          ? runReadWithSingleTransientRetry({
+              query: () => options.backend.queryCaseStatus(submittedCaseId),
+              deadlineMs: finalVerifyDeadline,
               nowMs,
-            ).catch(() => null as CaseStatusSnapshotPort | null)
+              signal,
+              backoffMs: options.transientRetryBackoffMs,
+            }).catch(() => null as CaseStatusSnapshotPort | null)
           : Promise.resolve(null as CaseStatusSnapshotPort | null),
       ]);
 

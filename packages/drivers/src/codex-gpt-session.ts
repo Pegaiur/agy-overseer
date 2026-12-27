@@ -6,10 +6,12 @@ import type {
   StopEvidence,
 } from '@ovsr/protocol';
 import {
-  AcpRpcError,
+  JsonRpcError,
+  recordBoundedTransportWarning,
   type JsonRpcNotificationMessage,
   type JsonRpcRequestMessage,
-} from './acp-transport.ts';
+  type JsonRpcTransportDiagnostic,
+} from './json-rpc-transport.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
@@ -252,35 +254,12 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     });
   };
 
+  const recordTransportDiagnostic = (diag: JsonRpcTransportDiagnostic): void => {
+    recordBoundedTransportWarning(warnings, diag);
+  };
+
   const waitUntilWakeOrTimeout = (ms: number): Promise<void> =>
     waitForCodexWakeOrTimeout(ms, wakeWaiters, () => turnTerminalStatus !== null || disconnected || interactionLoopBroken);
-
-  const performReadOnlyThreadRead = async (
-    targetThreadId: string,
-    hardDeadlineAt: number,
-  ): Promise<unknown> => {
-    try {
-      const res = await performCodexReadOnlyThreadRead({
-        targetThreadId,
-        hardDeadlineAt,
-        now,
-        executable: options.executable,
-        cwd: options.cwd,
-        baseEnv: options.baseEnv,
-        platform: options.platform,
-        rpcTimeoutMs,
-        stopBudgetMs,
-        buildSpawnSpec: options.buildSpawnSpec,
-        spawnFn: options.spawnFn,
-      });
-      readbackStopEvidence = res.stopEvidence;
-      return res.rawRead;
-    } catch (err) {
-      const ev = (err as { readbackStopEvidence?: StopEvidence } | null)?.readbackStopEvidence;
-      if (ev) readbackStopEvidence = ev;
-      throw err;
-    }
-  };
 
   const adoptReadbackFinal = (rawRead: unknown, targetTurnId: string): boolean => {
     const matched = extractMatchedCodexTurnReadback({ rawRead, expectedThreadId: threadId, targetTurnId });
@@ -312,7 +291,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     const isPreSendExternalTimeout = (err: unknown): boolean =>
       !sentTurnStart &&
       externalDeadlineAt !== undefined &&
-      err instanceof AcpRpcError &&
+      err instanceof JsonRpcError &&
       err.code === 'ETIMEDOUT' &&
       (lastPreSendCappedByDeadline || now() >= externalDeadlineAt);
     const finishPreStartDeadline = (): Promise<DriverRunOutcomePort> =>
@@ -339,6 +318,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         spawnFn: options.spawnFn,
         onNotification: processNotification,
         onRequest: handleServerRequest,
+        onDiagnostic: recordTransportDiagnostic,
         onDisconnect: () => {
           disconnected = true;
           bumpActivity(false);
@@ -548,7 +528,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
             'external_thread_activity',
           );
         }
-        if (err instanceof AcpRpcError && err.code === -32601) readUnsupported = true;
+        if (err instanceof JsonRpcError && err.code === -32601) readUnsupported = true;
         else {
           return await finish(
             { status: 'unknown', reason: 'pre_send_check_failed', message: `投递前 thread/read 异常：${err instanceof Error ? err.message : String(err)}`, bindingPatch: currentBinding(false) },
@@ -660,12 +640,23 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
 
         if (disconnected) {
           if (!effectiveEphemeral) {
-            try {
-              const readRes = await performReadOnlyThreadRead(threadId, hardDeadlineAt);
-              if (now() <= hardDeadlineAt && adoptReadbackFinal(readRes, turnId)) break;
-            } catch {
-              // 补读失败或超硬截止后统一按硬截止/断线收口
-            }
+            const readRes = await performCodexReadOnlyThreadRead({
+              targetThreadId: threadId,
+              hardDeadlineAt,
+              now,
+              executable: options.executable,
+              cwd: options.cwd,
+              baseEnv: options.baseEnv,
+              platform: options.platform,
+              rpcTimeoutMs,
+              stopBudgetMs,
+              buildSpawnSpec: options.buildSpawnSpec,
+              spawnFn: options.spawnFn,
+              onDiagnostic: recordTransportDiagnostic,
+            });
+            // 先保存停稳证据再判断成功与否，确保失败路径绝不丢失回读停稳证据
+            readbackStopEvidence = readRes.stopEvidence;
+            if (readRes.ok && now() <= hardDeadlineAt && adoptReadbackFinal(readRes.rawRead, turnId)) break;
             if (now() >= hardDeadlineAt) break;
           }
           return await finish(

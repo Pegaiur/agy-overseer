@@ -36,7 +36,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function makeAbortedLaunchError(): ContractError {
-  return new ContractError(ERROR_CODES.SIDECAR_UNAVAILABLE, '等待 Sidecar 启动已取消。', {
+  return new ContractError(ERROR_CODES.CANCELLED, '等待 Sidecar 启动已取消。', {
     reason: 'aborted',
     retryable: false,
     details: { aborted: true, attempted: false },
@@ -110,7 +110,7 @@ async function probeRuntime(
     }
     return null;
   } catch (err) {
-    if (err instanceof ContractError && err.reason === 'aborted') {
+    if (err instanceof ContractError && (err.code === ERROR_CODES.CANCELLED || err.reason === 'aborted')) {
       throw err;
     }
     if (

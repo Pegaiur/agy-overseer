@@ -31,9 +31,10 @@ import {
   STOP_SETTLEMENT_WAIT_MS, SUMMARY_PREVIEW_LIMIT,
   buildEarlyExitSettlementInput, buildOutcomeSettlementInput,
   buildSettlementSignalTasks, createFsArtifactWriter,
-  flushStorePendingWakes, isValidDriverHandle, raceWithTimeout, truncateText,
+  flushStorePendingWakes, isValidDriverHandle, raceWithTimeout, truncateText, writeDoneSignalSafe,
   type EngineActivityCounts, type EngineRuntimeCounts, type MultiSettlementExtras, type RunArtifactWriter,
 } from './engine-helpers.ts';
+import type { SidecarDiagnosticRecorder, SidecarDiagnosticsRing } from './diagnostics-ring.ts';
 import { PeerInlineHub, type InlinePeerAskSuccessData, type PeerServerEndpoint } from './peer-inline.ts';
 import { RunRuntimeState } from './run-runtime-state.ts';
 
@@ -57,6 +58,7 @@ export interface CaseEngineOptions {
   readonly now?: () => number;
   readonly activityThrottleMs?: number;
   readonly activityNow?: () => number;
+  readonly diagnostics?: SidecarDiagnosticsRing;
   /** 仅用于测试在指定运行结算时注入 SAVEPOINT 故障。 */
   readonly savepointErrorHook?: (runId: string) => (() => void) | undefined;
 }
@@ -73,6 +75,7 @@ export class CaseEngine {
   readonly #stopSettlementWaitMs: number;
   readonly #runDeadlineMs?: number;
   readonly #now: () => number;
+  readonly #diagnostics?: SidecarDiagnosticsRing;
   readonly #savepointErrorHook?: (runId: string) => (() => void) | undefined;
   readonly #peerInline: PeerInlineHub;
   readonly #activityTracker: RunActivityTracker;
@@ -103,6 +106,7 @@ export class CaseEngine {
     this.#stopSettlementWaitMs = options.stopSettlementWaitMs ?? STOP_SETTLEMENT_WAIT_MS;
     this.#runDeadlineMs = options.runDeadlineMs;
     this.#now = options.now ?? (() => Date.now());
+    this.#diagnostics = options.diagnostics;
     this.#savepointErrorHook = options.savepointErrorHook;
     this.#activityTracker = new RunActivityTracker({
       instanceId: this.#instanceId,
@@ -226,8 +230,12 @@ export class CaseEngine {
     return this.#store.recover({ instanceId: this.#instanceId });
   }
 
+  readonly #recordDiagnostic: SidecarDiagnosticRecorder = (source, reason) => {
+    this.#diagnostics?.record(source, reason);
+  };
+
   flushPendingWakes(): Promise<{ readonly emitted: number; readonly failed: number }> {
-    const task = flushStorePendingWakes(this.#store, this.#signals).finally(() => {
+    const task = flushStorePendingWakes(this.#store, this.#signals, this.#recordDiagnostic).finally(() => {
       this.#pendingWakeFlushPromises.delete(task);
     });
     this.#pendingWakeFlushPromises.add(task);
@@ -242,14 +250,17 @@ export class CaseEngine {
   }
 
   #emitSegmentSignalAsync(waitId: string, caseId: string, status: 'awaiting_human' | 'completed'): void {
-    const p = this.#signals
-      .writeDone(waitId, { v: 1, runId: caseId, status, endedAt: new Date().toISOString() })
-      .catch(() => {});
+    const p = writeDoneSignalSafe(
+      this.#signals,
+      waitId,
+      { v: 1, runId: caseId, status, endedAt: new Date().toISOString() },
+      this.#recordDiagnostic,
+    );
     this.#trackSignalEmission(p);
   }
 
   async #emitSettlementSignals(settled: StoreSettlementPortResult, segment: number): Promise<void> {
-    const all = buildSettlementSignalTasks(this.#signals, settled, segment);
+    const all = buildSettlementSignalTasks(this.#signals, settled, segment, this.#recordDiagnostic);
     this.#trackSignalEmission(all);
     await all;
   }
@@ -265,17 +276,24 @@ export class CaseEngine {
       runDeadlineMs: this.#runDeadlineMs,
     });
     if (!req) return false;
-    void this.launchRun(req).catch(() => {});
+    void this.launchRun(req).catch(() => {
+      this.#recordDiagnostic('case_engine', 'launch_run_rejected');
+    });
     return true;
   }
 
   #cleanupClosedCaseDirs(caseId: string): void {
     if (!this.#worktreesDir) return;
-    cleanupClosedCaseAgySessionDirs({
-      store: this.#store,
-      caseId,
-      worktreesDir: this.#worktreesDir,
-    });
+    try {
+      cleanupClosedCaseAgySessionDirs({
+        store: this.#store,
+        caseId,
+        worktreesDir: this.#worktreesDir,
+        onCleanupError: () => this.#recordDiagnostic('case_cleanup', 'agy_session_cleanup_failed'),
+      });
+    } catch {
+      this.#recordDiagnostic('case_cleanup', 'agy_session_cleanup_failed');
+    }
   }
 
   startSingleCase(
@@ -301,7 +319,9 @@ export class CaseEngine {
         entryPaths: launchMeta.entryPaths ?? storeInput.entryPaths,
         imagePaths: launchMeta.imagePaths ?? storeInput.imagePaths,
         scope: launchMeta.scope ?? storeInput.scope,
-      }).catch(() => {});
+      }).catch(() => {
+        this.#recordDiagnostic('case_engine', 'launch_run_rejected');
+      });
     }
     return started;
   }
@@ -495,6 +515,7 @@ export class CaseEngine {
       enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
       trackSignal: (p) => this.#trackSignalEmission(p),
       launchStoredRun: (id) => this.#launchStoredRun(id),
+      onDiagnostic: this.#recordDiagnostic,
     });
   }
 
@@ -733,7 +754,7 @@ export class CaseEngine {
   async flushSignals(timeoutMs = SHUTDOWN_SIGNAL_WAIT_MS): Promise<void> {
     const pending = [...this.#pendingSignalPromises, ...this.#pendingWakeFlushPromises];
     if (pending.length > 0) await raceWithTimeout(pending, timeoutMs);
-    try { this.#signals.prune(); } catch { /* 忽略清理异常 */ }
+    try { this.#signals.prune(); } catch { this.#recordDiagnostic('signals', 'signals_prune_failed'); }
   }
 
   async disposeAll(): Promise<void> {

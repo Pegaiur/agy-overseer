@@ -12,14 +12,16 @@ import {
 import {
   buildWorkerEnv,
   createProcessTreeController,
+  spawnManagedProcess,
   type ProcessLike,
 } from '@ovsr/platform';
 import {
-  AcpTransport,
+  JsonRpcTransport,
   type JsonRpcNotificationMessage,
   type JsonRpcRequestMessage,
-} from './acp-transport.ts';
-import { spawnAgyProcess } from './agy-acp.ts';
+  type JsonRpcTransportDiagnostic,
+} from './json-rpc-transport.ts';
+import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import {
   asRecord,
   checkThreadContinuity,
@@ -97,7 +99,7 @@ export const CODEX_APP_SERVER_ARGS: readonly string[] = Object.freeze([
 
 export interface CodexConnectionHandle {
   readonly child: ChildProcess;
-  readonly transport: AcpTransport;
+  readonly transport: JsonRpcTransport;
   readonly processTree: ProcessTreePort;
   readonly exitPromise: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
   getSpawnError(): Error | null;
@@ -117,6 +119,7 @@ export function spawnCodexConnection(params: {
   readonly spawnFn?: CodexSpawnFn;
   readonly onNotification?: (msg: JsonRpcNotificationMessage) => void;
   readonly onRequest?: (msg: JsonRpcRequestMessage) => Promise<void> | void;
+  readonly onDiagnostic?: (diag: JsonRpcTransportDiagnostic) => void;
   readonly onDisconnect?: () => void;
 }): CodexConnectionHandle {
   const cleanEnv = buildWorkerEnv(params.baseEnv, 'gpt');
@@ -132,7 +135,7 @@ export function spawnCodexConnection(params: {
 
   const child = params.spawnFn
     ? params.spawnFn(spec.command, spec.args, { cwd: params.cwd, env: spec.env, windowsHide: true })
-    : spawnAgyProcess(spec.command, spec.args, {
+    : spawnManagedProcess(spec.command, spec.args, {
         cwd: params.cwd,
         env: spec.env,
         windowsHide: true,
@@ -154,12 +157,13 @@ export function spawnCodexConnection(params: {
     params.onDisconnect?.();
   };
 
-  const transport = new AcpTransport({
+  const transport = new JsonRpcTransport({
     stdin: child.stdin,
     stdout: child.stdout,
     defaultTimeoutMs: params.rpcTimeoutMs,
     onNotification: params.onNotification,
     onRequest: params.onRequest,
+    onDiagnostic: params.onDiagnostic,
     onStdoutEnd: triggerDisconnect,
     onStdinError: triggerDisconnect,
   });
@@ -223,7 +227,7 @@ export function spawnCodexConnection(params: {
 }
 
 export async function initializeCodexTransport(
-  transport: AcpTransport,
+  transport: JsonRpcTransport,
   rpcTimeoutMs: number,
 ): Promise<void> {
   await transport.request(
@@ -237,7 +241,11 @@ export async function initializeCodexTransport(
   await transport.sendNotification('initialized', {});
 }
 
-/** 独立只读补读单次连接（受共享硬截止约束，始终返回停稳证据）。 */
+export type CodexReadOnlyThreadReadResult =
+  | { readonly ok: true; readonly rawRead: unknown; readonly stopEvidence: StopEvidence }
+  | { readonly ok: false; readonly error: Error; readonly stopEvidence: StopEvidence };
+
+/** 独立只读补读单次连接（受共享硬截止约束，成功与失败分支均显式返回停稳证据）。 */
 export async function performCodexReadOnlyThreadRead(params: {
   readonly targetThreadId: string;
   readonly hardDeadlineAt: number;
@@ -250,22 +258,37 @@ export async function performCodexReadOnlyThreadRead(params: {
   readonly stopBudgetMs: number;
   readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
   readonly spawnFn?: CodexSpawnFn;
-}): Promise<{ readonly rawRead: unknown; readonly stopEvidence: StopEvidence }> {
+  readonly onDiagnostic?: (diag: JsonRpcTransportDiagnostic) => void;
+}): Promise<CodexReadOnlyThreadReadResult> {
   const remBeforeSpawn = params.hardDeadlineAt - params.now();
   if (remBeforeSpawn <= 0) {
-    throw new Error('hard_deadline_exceeded');
+    return {
+      ok: false,
+      error: new Error('hard_deadline_exceeded'),
+      stopEvidence: createUnstartedStopEvidence(),
+    };
   }
-  const conn = spawnCodexConnection({
-    executable: params.executable,
-    cwd: params.cwd,
-    baseEnv: params.baseEnv,
-    platform: params.platform,
-    rpcTimeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remBeforeSpawn)),
-    stopBudgetMs: params.stopBudgetMs,
-    mode: 'readback',
-    buildSpawnSpec: params.buildSpawnSpec,
-    spawnFn: params.spawnFn,
-  });
+  let conn: CodexConnectionHandle;
+  try {
+    conn = spawnCodexConnection({
+      executable: params.executable,
+      cwd: params.cwd,
+      baseEnv: params.baseEnv,
+      platform: params.platform,
+      rpcTimeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remBeforeSpawn)),
+      stopBudgetMs: params.stopBudgetMs,
+      mode: 'readback',
+      buildSpawnSpec: params.buildSpawnSpec,
+      spawnFn: params.spawnFn,
+      onDiagnostic: params.onDiagnostic,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err : new Error(String(err)),
+      stopEvidence: createUnstartedStopEvidence(),
+    };
+  }
   let rawRead: unknown;
   let readErr: unknown;
   try {
@@ -284,11 +307,13 @@ export async function performCodexReadOnlyThreadRead(params: {
   }
   const stopEvidence = await conn.closeAndVerify('readback_done');
   if (readErr !== undefined) {
-    throw Object.assign(readErr instanceof Error ? readErr : new Error(String(readErr)), {
-      readbackStopEvidence: stopEvidence,
-    });
+    return {
+      ok: false,
+      error: readErr instanceof Error ? readErr : new Error(String(readErr)),
+      stopEvidence,
+    };
   }
-  return { rawRead, stopEvidence };
+  return { ok: true, rawRead, stopEvidence };
 }
 
 function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string[] {
@@ -322,7 +347,7 @@ function extractDesktopProjectRoots(p: Record<string, unknown>): readonly string
 }
 
 export async function listAllDesktopProjects(
-  transport: AcpTransport,
+  transport: JsonRpcTransport,
   rpcTimeoutMs: number | (() => number),
 ): Promise<DesktopProjectCandidate[]> {
   const projects: DesktopProjectCandidate[] = [];
@@ -519,7 +544,7 @@ export function buildCodexThreadStartParams(params: {
 
 /** 统一响应 Codex App-Server 服务端请求（跨线程/跨轮校验、无头交互拒收计数与未知方法报错）。 */
 export async function dispatchCodexServerRequest(params: {
-  readonly transport: AcpTransport;
+  readonly transport: JsonRpcTransport;
   readonly req: JsonRpcRequestMessage;
   readonly threadId: string | null;
   readonly turnId: string | null;

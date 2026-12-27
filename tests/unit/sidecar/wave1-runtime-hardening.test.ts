@@ -20,7 +20,12 @@ import {
   upsertToolEvent,
   type AcpToolEvent,
 } from '@ovsr/drivers';
-import { InvalidParamsError, validateQueryInput } from '@ovsr/mcp';
+import {
+  InvalidParamsError,
+  defaultNextActionForError,
+  validateQueryInput,
+  wrapBusinessError,
+} from '@ovsr/mcp';
 import {
   DIAGNOSTIC_MESSAGE_MAX_CHARS,
   MAX_THREAD_TITLE_CHARS,
@@ -28,6 +33,7 @@ import {
   buildEarlyExitSettlementInput,
   deriveFallbackProjectName,
   isUnstartedBoundRun,
+  mapContractErrorToHttpStatus,
   resolveOutcomeSettlement,
   resolveRunThreadTitle,
 } from '@ovsr/sidecar';
@@ -676,4 +682,102 @@ test('盲审回归（P1-2 / P1-3）：含空格引文密钥/路径脱敏、多�
     await engine.disposeAll();
     store.close();
   }
+});
+
+test('Wave 1：HTTP/next 映射同步、三层停稳优先级不覆写上层具体原因与 expectedRevision 补齐 revision_mismatch', async () => {
+  // 1. HTTP 状态码与 MCP 默认 next 映射
+  assert.equal(mapContractErrorToHttpStatus(ERROR_CODES.DEADLINE_EXCEEDED), 504);
+  assert.equal(mapContractErrorToHttpStatus(ERROR_CODES.CANCELLED), 409);
+  assert.equal(defaultNextActionForError(ERROR_CODES.DEADLINE_EXCEEDED), 'query_status');
+  assert.equal(defaultNextActionForError(ERROR_CODES.CANCELLED), 'query_status');
+  assert.equal(defaultNextActionForError(ERROR_CODES.WRITE_UNCERTAIN, 'req-1'), 'query_request');
+  assert.equal(defaultNextActionForError(ERROR_CODES.WRITE_UNCERTAIN), 'query_status');
+  assert.equal(defaultNextActionForError(ERROR_CODES.WRITE_UNCERTAIN, '   '), 'query_status');
+
+  const wuNoReq = wrapBusinessError(new ContractError(ERROR_CODES.WRITE_UNCERTAIN, '写后断连'));
+  assert.equal(wuNoReq.structuredContent.ok, false);
+  assert.equal(wuNoReq.structuredContent.error.code, 'INTERNAL_ERROR');
+  assert.equal(wuNoReq.structuredContent.error.next, 'query_status');
+
+  const wuWithReq = wrapBusinessError(
+    new ContractError(ERROR_CODES.WRITE_UNCERTAIN, '写后断连', { details: { requestId: 'req-w1' } }),
+  );
+  assert.equal(wuWithReq.structuredContent.ok, false);
+  assert.equal(wuWithReq.structuredContent.error.next, 'query_request');
+
+  const deadlineWrapped = wrapBusinessError(new ContractError(ERROR_CODES.DEADLINE_EXCEEDED, '总截止超时'));
+  assert.equal(deadlineWrapped.structuredContent.ok, false);
+  assert.equal(deadlineWrapped.structuredContent.error.code, 'INTERNAL_ERROR');
+  assert.equal(deadlineWrapped.structuredContent.error.next, 'query_status');
+
+  const cancelledWrapped = wrapBusinessError(new ContractError(ERROR_CODES.CANCELLED, '已取消'));
+  assert.equal(cancelledWrapped.structuredContent.ok, false);
+  assert.equal(cancelledWrapped.structuredContent.error.code, 'STALE_CONTROL');
+  assert.equal(cancelledWrapped.structuredContent.error.next, 'query_status');
+
+  // 2. Sidecar 停稳降级：无 stopError 落 stop_proof_incomplete；不覆写上层具体 unknown 原因；有 stopError 升级 stop_proof_incomplete
+  const unsettledNoRisk: StopEvidence = {
+    protocolStop: false, forced: false, killExit: null, exitSeen: false, closeSeen: false, residualRisk: null,
+  };
+  const noErrRes = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00Z', turnId: 't1' },
+    outcome: { status: 'completed', reason: 'end_turn' },
+    recordedStopEvidence: unsettledNoRisk,
+    artifactPath: null,
+    artifactWriteFailed: false,
+  });
+  assert.equal(noErrRes.effectiveStatus, 'unknown');
+  assert.equal(noErrRes.effectiveReason, 'stop_proof_incomplete');
+  assert.equal(noErrRes.resultPayload['originalStatus'], 'completed');
+
+  const preservedUpper = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00Z', turnId: 't1' },
+    outcome: { status: 'unknown', reason: 'deadline_exceeded' },
+    recordedStopEvidence: unsettledNoRisk,
+    artifactPath: null,
+    artifactWriteFailed: false,
+  });
+  assert.equal(preservedUpper.effectiveReason, 'deadline_exceeded');
+
+  const upgradedStopErr = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00Z', turnId: 't1' },
+    outcome: { status: 'unknown', reason: 'stop_proof_incomplete' },
+    recordedStopEvidence: unsettledNoRisk,
+    stopError: 'kill EPERM',
+    artifactPath: null,
+    artifactWriteFailed: false,
+  });
+  assert.equal(upgradedStopErr.effectiveReason, 'stop_failed');
+  assert.equal(upgradedStopErr.resultPayload['originalStatus'], undefined);
+  assert.equal(upgradedStopErr.resultPayload['originalReason'], 'stop_proof_incomplete');
+
+  const earlyNoStopErr = buildEarlyExitSettlementInput({
+    runId: 'run-e-proof',
+    instanceId: 'sc-1',
+    current: { sendState: 'none', startedAt: null, turnId: null },
+    kind: 'cancelled_before_send',
+    reason: 'cancelled_before_send',
+    message: '取消但未停稳',
+    stopEvidence: unsettledNoRisk,
+  });
+  assert.equal(earlyNoStopErr.status, 'unknown');
+  assert.equal(earlyNoStopErr.reason, 'stop_proof_incomplete');
+
+  // 3. RunRuntimeState.dispatchHandleStop 捕获空消息错误时经 resolveUnsettledStopReason 兜底 stop_failed
+  const { RunRuntimeState } = await import('../../../packages/sidecar/src/run-runtime-state.ts');
+  const runtimeState = new RunRuntimeState();
+  await runtimeState.dispatchHandleStop(
+    'run-empty-err',
+    {
+      runId: 'run-empty-err',
+      capabilities: { stop: 'process' },
+      endTurnReceived: false,
+      stop: async () => {
+        throw new Error('');
+      },
+      wait: async () => ({ status: 'unknown' }),
+    },
+    'user_stop',
+  );
+  assert.equal(runtimeState.stopErrorsByRun.get('run-empty-err'), 'stop_failed');
 });

@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  resolveUnsettledStopReason,
   type RunAccess,
   type SendState,
   type StopEvidence,
@@ -346,7 +347,21 @@ export function resolveEffectiveRunSettlement(params: {
   let effectiveReason: string | null = preReason;
   if (hasUnsettledEvidence) {
     effectiveStatus = 'unknown';
-    effectiveReason = params.stopEvidence?.residualRisk ?? 'unsettled_process';
+    const residualRisk =
+      typeof params.stopEvidence?.residualRisk === 'string' &&
+      params.stopEvidence.residualRisk.trim().length > 0
+        ? params.stopEvidence.residualRisk.trim()
+        : null;
+    const upperReason =
+      params.requestedStatus === 'unknown' &&
+      typeof preReason === 'string' &&
+      preReason.trim().length > 0
+        ? preReason.trim()
+        : null;
+    effectiveReason =
+      residualRisk !== null
+        ? resolveUnsettledStopReason({ residualRisk })
+        : (upperReason ?? resolveUnsettledStopReason({ residualRisk: null }));
   }
 
   return {
@@ -407,12 +422,14 @@ export function applySettledRunRowInTx(
       settlement.isPreStartBlocked || (!settlement.isUnknown && settlement.isCancelledBeforeSend),
   });
   const mergedResult =
-    settlement.hasUnsettledEvidence && settlement.requestedStatus !== 'unknown'
+    settlement.hasUnsettledEvidence &&
+    (settlement.requestedStatus !== 'unknown' ||
+      (settlement.preReason !== null && settlement.effectiveReason !== settlement.preReason))
       ? mergeResultWithForcedUnknownDiagnostics(
           parseJsonObject(run.result_json),
           params.resultPatch,
           {
-            status: settlement.requestedStatus,
+            status: settlement.requestedStatus !== 'unknown' ? settlement.requestedStatus : null,
             reason: settlement.preReason,
           },
         )

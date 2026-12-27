@@ -7,6 +7,7 @@ import {
   type BoardPostProjection,
   type BoardRunDetailProjection,
   type BoardToolName,
+  type McpErrorResultBranch,
 } from '@ovsr/protocol/ui';
 import { hasCaseBlindVisibilityChanged } from './blind-visibility.ts';
 import type { McpAppLike } from './host-bridge.ts';
@@ -20,7 +21,9 @@ import {
   mergeCaseDetailProjection,
   mergeCaseProjection,
   mergePostsAscending,
+  setBoardErrorBanner,
   syncAuthoritativeCaseToDetail,
+  type ArtifactBufferState,
   type BoardState,
 } from './state-store.ts';
 
@@ -28,12 +31,14 @@ export const ARTIFACT_SLICE_LIMIT_BYTES = 32 * 1024; // 32 KiB 固定切片大�
 const CASE_DETAIL_POST_PAGE_LIMIT = 500;
 const CASE_DETAIL_MAX_POST_PAGES = 10;
 
-export interface ParsedToolResponse<T> {
-  readonly ok: boolean;
-  readonly data?: T;
-  readonly errorCode?: string;
-  readonly errorMessage?: string;
-}
+export type ParsedToolResponse<T> =
+  | { readonly ok: true; readonly data: T }
+  | {
+      readonly ok: false;
+      readonly errorCode: string;
+      readonly errorMessage: string;
+      readonly error?: Partial<McpErrorResultBranch>;
+    };
 
 export interface BoardControllerContext {
   readonly app: McpAppLike;
@@ -47,7 +52,10 @@ export interface BoardControllerContext {
 }
 
 export interface BoardDetailLoader {
-  loadRunDetail(runId: string): Promise<void>;
+  loadRunDetail(
+    runId: string,
+    opts?: { readonly preserveErrorBanner?: boolean },
+  ): Promise<void>;
   loadCaseDetail(
     caseId: string,
     opts?: { readonly preserveErrorBanner?: boolean },
@@ -63,7 +71,10 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
   const runDetailSeqById = new Map<string, number>();
   const caseDetailSeqById = new Map<string, number>();
 
-  async function loadRunDetail(runId: string): Promise<void> {
+  async function loadRunDetail(
+    runId: string,
+    opts: { readonly preserveErrorBanner?: boolean } = {},
+  ): Promise<void> {
     if (isDisposed() || !state.hasServerTools) return;
     const seq = ++detailReqSeq;
     runDetailSeqById.set(runId, seq);
@@ -84,11 +95,15 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       if (state.selected?.kind === 'run' && state.selected.id === runId) {
         state.detailError = null;
       }
-      state.errorBanner = null;
+      if (!opts.preserveErrorBanner && !state.errorBannerSticky) {
+        setBoardErrorBanner(state, null);
+      }
       commitState();
-    } else if (seq === detailReqSeq && res.errorMessage) {
+    } else if (seq === detailReqSeq && !res.ok && res.errorMessage) {
       const msg = `加载运行详情失败：${res.errorMessage}`;
-      state.errorBanner = msg;
+      if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+        setBoardErrorBanner(state, msg);
+      }
       if (state.selected?.kind === 'run' && state.selected.id === runId) {
         state.detailError = msg;
       }
@@ -183,7 +198,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     );
     if (!isContextValid()) return null;
     if (!first.res.ok || !first.res.data) {
-      return { ok: false, errorMessage: first.res.errorMessage };
+      return { ok: false, errorMessage: !first.res.ok ? first.res.errorMessage : undefined };
     }
 
     const firstData = first.res.data;
@@ -211,7 +226,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       if (!isContextValid()) return null;
       if (!next.res.ok || !next.res.data) {
         postsIncomplete = true;
-        incompleteMsg = next.res.errorMessage ?? '续页加载失败';
+        incompleteMsg = !next.res.ok ? next.res.errorMessage : '续页加载失败';
         break;
       }
       const nextData = next.res.data;
@@ -339,7 +354,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
         state.forceFullCaseDetailIds.add(caseId);
         invalidateStalePendingContextDraft(state);
         const msg = `加载协作历史续页未完成（已显示已缓存内容）：${inc.errorMessage ?? '未知错误'}`;
-        state.errorBanner = msg;
+        if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+          setBoardErrorBanner(state, msg);
+        }
         if (state.selected?.kind === 'case' && state.selected.id === caseId) {
           state.detailError = msg;
         }
@@ -369,7 +386,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
           invalidateStalePendingContextDraft(state);
           if (seq === detailReqSeq && full.errorMessage) {
             const msg = `加载协作详情失败：${full.errorMessage}`;
-            state.errorBanner = msg;
+            if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+              setBoardErrorBanner(state, msg);
+            }
             if (state.selected?.kind === 'case' && state.selected.id === caseId) {
               state.detailError = msg;
             }
@@ -394,7 +413,9 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       if (!full.ok) {
         if (seq === detailReqSeq && full.errorMessage) {
           const msg = `加载协作详情失败：${full.errorMessage}`;
-          state.errorBanner = msg;
+          if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+            setBoardErrorBanner(state, msg);
+          }
           if (state.selected?.kind === 'case' && state.selected.id === caseId) {
             state.detailError = msg;
           }
@@ -436,9 +457,14 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     }
     invalidateStalePendingContextDraft(state);
     if (postsIncomplete) {
-      state.errorBanner = `加载协作历史续页未完成（已显示部分内容）：${incompleteMsg ?? '未知错误'}`;
-    } else if (!opts.preserveErrorBanner) {
-      state.errorBanner = null;
+      if (!(opts.preserveErrorBanner && state.errorBannerSticky)) {
+        setBoardErrorBanner(
+          state,
+          `加载协作历史续页未完成（已显示部分内容）：${incompleteMsg ?? '未知错误'}`,
+        );
+      }
+    } else if (!opts.preserveErrorBanner && !state.errorBannerSticky) {
+      setBoardErrorBanner(state, null);
     }
     if (state.selected?.kind === 'case' && state.selected.id === caseId) {
       state.detailError = null;
@@ -455,22 +481,25 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     if (isDisposed() || !state.hasServerTools) return;
 
     const key = artifactBufferKey(runId, kind);
-    const existing = reset ? undefined : state.artifactBuffers.get(key);
-    if (existing?.loading) return;
+    const existing = state.artifactBuffers.get(key);
+    if (!reset && existing?.loading) return;
     const offset = reset || !existing ? 0 : (existing.nextOffset ?? 0);
     const reqCtx = captureRequestContext(state, isDisposed);
-
-    state.artifactBuffers.set(key, {
+    const loadToken = Object.freeze({});
+    const loadingSlot: ArtifactBufferState = {
       kind,
       runId,
       content: existing?.content ?? '',
-      nextOffset: existing?.nextOffset ?? offset,
+      nextOffset: existing ? existing.nextOffset : offset,
       totalBytes: existing?.totalBytes ?? null,
       hasMore: existing?.hasMore ?? true,
-      hidden: false,
+      hidden: existing?.hidden ?? false,
       loading: true,
       error: null,
-    });
+      loadToken,
+    };
+
+    state.artifactBuffers.set(key, loadingSlot);
     commitState();
 
     const res = await callBoardTool<BoardArtifactSlice>(BOARD_TOOL_NAMES.detail, {
@@ -482,19 +511,22 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
     if (!reqCtx.isSessionValid()) {
       return;
     }
+    const currentSlot = state.artifactBuffers.get(key);
+    if (currentSlot !== loadingSlot || currentSlot.loadToken !== loadToken) {
+      return;
+    }
 
     if (!res.ok || !res.data) {
-      const prev = state.artifactBuffers.get(key);
       state.artifactBuffers.set(key, {
         kind,
         runId,
-        content: prev?.content ?? '',
-        nextOffset: prev?.nextOffset ?? offset,
-        totalBytes: prev?.totalBytes ?? null,
-        hasMore: prev?.hasMore ?? false,
-        hidden: false,
+        content: loadingSlot.content,
+        nextOffset: loadingSlot.nextOffset,
+        totalBytes: loadingSlot.totalBytes,
+        hasMore: loadingSlot.hasMore,
+        hidden: loadingSlot.hidden,
         loading: false,
-        error: res.errorMessage ?? '加载产物切片失败。',
+        error: !res.ok ? res.errorMessage : '加载产物切片失败。',
       });
       commitState();
       return;

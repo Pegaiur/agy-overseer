@@ -2,7 +2,6 @@
 
 import {
   isActiveRunStatus,
-  parseProtocolExitFact,
   type CaseTemplate,
   type CompiledCasePlan,
   type IncompleteBlindSolicitHint,
@@ -19,9 +18,8 @@ import {
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
 import {
-  inferLegacyStageFromReason,
   loadLatestSegmentExitControlFields,
-  normalizeLegacyProtocolExitFactRead,
+  resolveNormalizedSegmentExitFact,
 } from './exit-control-read.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import { loadAndBuildGatherBroadcastForSolicit } from './gather-broadcast.ts';
@@ -136,71 +134,20 @@ export function loadLatestSegmentExitFact(
   config: Readonly<Record<string, unknown>> = {},
 ): ProtocolExitFact | null {
   const exitFields = loadLatestSegmentExitControlFields(db, caseId, segment);
-  const inferred = resolveLatestCaseTurnStage(db, caseId, segment, template, config);
+  if (!exitFields && !caseReason) return null;
   const caseAnchors = db
     .prepare(`SELECT current_v, current_q FROM cases WHERE id = ?`)
     .get(caseId) as { current_v: number; current_q: number } | undefined;
-  const deliveryPostId = caseAnchors && caseAnchors.current_v > 0 ? caseAnchors.current_v : undefined;
-  const solicitPostId = caseAnchors && caseAnchors.current_q > 0 ? caseAnchors.current_q : undefined;
-
-  const normalizeLegacyIfNeeded = (
-    rawReason: string,
-    stage: TurnStage,
-    existingBroadcastPostId?: number,
-    existingAnchor?: Partial<ProtocolExitFact['anchor']>,
-  ): ProtocolExitFact =>
-    normalizeLegacyProtocolExitFactRead(db, {
-      caseId,
-      segment,
-      reason: rawReason,
-      stage,
-      currentQ: solicitPostId,
-      deliveryPostId,
-      solicitPostId,
-      broadcastPostId: existingBroadcastPostId,
-      existingAnchor,
-      fallbackCycle: inferred.cycle,
-    });
-
-  if (exitFields) {
-    const parsed = parseProtocolExitFact(exitFields.rawProtocolExit);
-    if (parsed) {
-      if (parsed.reason === 'review_completed' || parsed.reason === 'rework_completed') {
-        return normalizeLegacyIfNeeded(
-          parsed.reason,
-          parsed.anchor.stage,
-          parsed.anchor.broadcastPostId,
-          parsed.anchor,
-        );
-      }
-      return parsed;
-    }
-    const w1 = exitFields.rawLegacyExit as Record<string, unknown> | undefined;
-    if (w1 && typeof w1 === 'object' && !Array.isArray(w1) && typeof w1['reason'] === 'string') {
-      const anchorBase: Partial<ProtocolExitFact['anchor']> = {
-        stage: inferred.stage,
-        ...(inferred.cycle !== undefined ? { cycle: inferred.cycle } : {}),
-        ...(typeof w1['triggerRunId'] === 'string' ? { sourceRunId: w1['triggerRunId'] } : {}),
-      };
-      if (w1['reason'] === 'review_completed' || w1['reason'] === 'rework_completed') {
-        return normalizeLegacyIfNeeded(w1['reason'], inferred.stage, undefined, anchorBase);
-      }
-      return {
-        class: (w1['exitClass'] as ProtocolExitFact['class']) ?? 'needs_ruling',
-        reason: w1['reason'],
-        anchor: {
-          stage: inferred.stage,
-          ...(inferred.cycle !== undefined ? { cycle: inferred.cycle } : {}),
-          ...(typeof w1['triggerRunId'] === 'string' ? { sourceRunId: w1['triggerRunId'] } : {}),
-        },
-      };
-    }
-  }
-  if (!caseReason) return null;
-  return normalizeLegacyIfNeeded(
+  return resolveNormalizedSegmentExitFact(db, {
+    caseId,
+    segment,
+    caseState: 'waiting',
     caseReason,
-    inferLegacyStageFromReason(caseReason) ?? inferred.stage,
-  );
+    currentV: caseAnchors?.current_v,
+    currentQ: caseAnchors?.current_q,
+    resolveFallbackTurn: () => resolveLatestCaseTurnStage(db, caseId, segment, template, config),
+    preloadedExitFields: exitFields,
+  });
 }
 
 /**

@@ -429,9 +429,15 @@ test('overseer_submit_wait 旧段 superseded 防串台与写后取消隔离（�
         revision: 4,
         state: 'closed',
         exit: {
+          class: 'converged',
           exitClass: 'converged',
           reason: 'segment_2_exit_must_never_leak',
-          suggestedActions: ['close'],
+          anchor: { stage: 'consult' },
+          segment: 2,
+          revision: 4,
+          activeRunCount: 0,
+          unresolvedRunIds: [],
+          suggestedActions: [],
         },
       });
     },

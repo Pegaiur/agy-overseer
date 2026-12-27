@@ -13,11 +13,12 @@ import type {
 } from '@ovsr/protocol';
 import { createProcessTreeController, type ProcessLike } from '@ovsr/platform';
 import {
-  AcpTransport,
-  DEFAULT_ACP_RPC_TIMEOUT_MS,
+  DEFAULT_JSON_RPC_TIMEOUT_MS,
+  JsonRpcTransport,
+  recordBoundedTransportWarning,
   type JsonRpcNotificationMessage,
   type JsonRpcRequestMessage,
-} from './acp-transport.ts';
+} from './json-rpc-transport.ts';
 import {
   AcpSessionError,
   applyAcpSessionConfig,
@@ -101,7 +102,7 @@ export interface AcpLifecycleOptions {
   readonly baseBinding?: Readonly<Record<string, unknown>>;
   readonly onInitialized?: (state: AcpSessionState) => Promise<void> | void;
   readonly onSessionOpened?: (raw: Readonly<Record<string, unknown>>, state: AcpSessionState) => void;
-  readonly applyCustomConfig?: (transport: AcpTransport, state: AcpSessionState) => Promise<void>;
+  readonly applyCustomConfig?: (transport: JsonRpcTransport, state: AcpSessionState) => Promise<void>;
   readonly beforePromptWrite?: (state: AcpSessionState) => void;
   readonly hasGatewayEvidence?: () => boolean;
   readonly onSessionUpdate?: (update: Readonly<Record<string, unknown>>, accepting: boolean) => void;
@@ -120,7 +121,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   const now = options.now ?? (() => Date.now());
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const stopBudgetMs = options.stopBudgetMs ?? DEFAULT_STOP_BUDGET_MS;
-  const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_ACP_RPC_TIMEOUT_MS;
+  const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_JSON_RPC_TIMEOUT_MS;
   const deadlineAt = options.deadlineAt ?? now() + DEFAULT_ACP_DEADLINE_MS;
   const effectiveMcpServers = options.mcpServers ?? options.acpMcpServers ?? [];
   const targetResumeSessionId =
@@ -135,7 +136,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
     sessionState.sessionId ?? targetResumeSessionId ?? null;
 
   let child: ChildProcess | null = null;
-  let transport: AcpTransport | null = null;
+  let transport: JsonRpcTransport | null = null;
   let processTree: ProcessTreePort | null = null;
   let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   let eofGuard: StdoutEofConvergenceGuard | null = null;
@@ -187,6 +188,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
     totalDenials: 0,
     warnings: [],
   };
+  const transportWarnings: string[] = [];
 
   const latchStopCause = (cause: string): void => {
     if (firstStopCause === null) firstStopCause = cause;
@@ -455,12 +457,13 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
           }
         });
 
-        transport = new AcpTransport({
+        transport = new JsonRpcTransport({
           stdin: spawned.stdin,
           stdout: spawned.stdout,
           defaultTimeoutMs: rpcTimeoutMs,
           onNotification: handleNotification,
           onRequest: handleServerRequest,
+          onDiagnostic: (diag) => recordBoundedTransportWarning(transportWarnings, diag),
           onStdoutEnd: () => {
             eofGuard?.markEofSeen();
           },
@@ -708,6 +711,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
     const mergedWarnings = mergeAcpResultWarnings(extras?.['warnings'], [
       ...sessionState.configWarnings,
       ...permissionTracker.warnings,
+      ...transportWarnings,
     ]);
     const mergedResult: Record<string, unknown> = {
       ...(extras ?? {}),

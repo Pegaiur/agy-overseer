@@ -3,17 +3,12 @@
 import {
   ContractError,
   ERROR_CODES,
-  buildExitEnvelope,
   buildProtocolExitEnvelope,
-  normalizeLegacyWaitingExit,
-  parseExitFact,
-  parseProtocolExitFact,
   type BlockingBlindProjection,
   type CaseState,
   type CaseTemplate,
   type PendingWakeEntryPort,
   type PostKind,
-  type ProtocolSuggestedAction,
   type StoreActivityCountsPort,
 } from '@ovsr/protocol';
 import {
@@ -34,11 +29,7 @@ import {
   sanitizeMemberForExternal,
   type VisibilityViewer,
 } from './visibility.ts';
-import {
-  checkGatherAllExplicitlyApproved,
-  loadLatestSegmentExitControlFields,
-  normalizeLegacyProtocolExitFactRead,
-} from './exit-control-read.ts';
+import { resolveNormalizedSegmentExitFact } from './exit-control-read.ts';
 import {
   inferLegacyWaitingStage,
   resolveRunBindingAndEphemeralOnRead,
@@ -124,126 +115,42 @@ export function resolveCaseExitEnvelope(
 ): CaseExitProjection | null {
   if (state === 'running') return null;
 
-  // 严格限定本 segment 最近携带 exit 的控制帖，严禁跨 segment 串台
-  const exitFields = loadLatestSegmentExitControlFields(db, caseId, segment);
-  const rawExit = exitFields?.rawLegacyExit;
-  const rawProtocolExit = exitFields?.rawProtocolExit;
-
-  const parsedProto = parseProtocolExitFact(rawProtocolExit);
-  if (parsedProto) {
-    // 历史 review_completed / rework_completed 统一经读边界归一化并核验 gather 广播全员显式 approve
-    const effectiveFact =
-      parsedProto.reason === 'review_completed' || parsedProto.reason === 'rework_completed'
-        ? normalizeLegacyProtocolExitFactRead(db, {
-            caseId,
-            segment,
-            reason: parsedProto.reason,
-            stage: parsedProto.anchor.stage,
-            currentQ,
-            broadcastPostId: parsedProto.anchor.broadcastPostId,
-            existingAnchor: parsedProto.anchor,
-          })
-        : parsedProto;
-
-    const solicitFlags = resolveCurrentSolicitFlags(db, caseId, currentQ, effectiveFact);
-    const isBlindConsultAsk =
-      effectiveFact.reason === 'ask_human' &&
-      effectiveFact.class !== 'interrupted' &&
-      effectiveFact.class !== 'fault' &&
-      template === 'consult' &&
-      (solicitFlags.currentSolicitBlind ?? config['independentReview'] === true);
-    const env = buildProtocolExitEnvelope({
-      fact: effectiveFact,
-      segment,
-      revision,
-      activeRunCount,
-      unresolvedRunIds,
-      blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
-      isBlindOrMultiAskHuman: isBlindConsultAsk,
-    });
-    return {
-      class: env.class,
-      exitClass: env.class,
-      reason: env.reason,
-      anchor: env.anchor,
-      segment: env.segment,
-      revision: env.revision,
-      activeRunCount: env.activeRunCount,
-      suggestedActions: env.suggestedActions as readonly ProtocolSuggestedAction[],
-      ...(effectiveFact.anchor.sourceRunId ? { triggerRunId: effectiveFact.anchor.sourceRunId } : {}),
-      ...(env.unresolvedRunIds.length > 0 ? { unresolvedRunIds: env.unresolvedRunIds } : {}),
-    };
-  }
-
-  const parsed = parseExitFact(rawExit);
-  if (parsed) {
-    const refreshedFact = {
-      v: 1 as const,
-      exitClass: parsed.exitClass,
-      reason: parsed.reason,
-      ...(parsed.triggerRunId !== undefined ? { triggerRunId: parsed.triggerRunId } : {}),
-      ...(parsed.action !== undefined ? { action: parsed.action } : {}),
-      ...(parsed.outcome !== undefined ? { outcome: parsed.outcome } : {}),
-      ...(parsed.stoppedDuringSettlement ? { stoppedDuringSettlement: true } : {}),
-      ...(unresolvedRunIds.length > 0 ? { unresolvedRunIds } : {}),
-    };
-    if (
-      state === 'waiting' ||
-      refreshedFact.reason === 'review_completed' ||
-      refreshedFact.reason === 'rework_completed'
-    ) {
-      const approveCheck =
-        refreshedFact.reason === 'review_completed'
-          ? checkGatherAllExplicitlyApproved(db, caseId, segment, undefined, currentQ)
-          : { allApproved: false };
-      return normalizeLegacyWaitingExit({
-        rawExit: refreshedFact,
-        caseReason: reason,
-        unresolvedRunIds,
-        allReviewersExplicitlyApproved: approveCheck.allApproved,
-      });
-    }
-    return buildExitEnvelope(refreshedFact);
-  }
-
-  if (state === 'waiting') {
-    const stage = inferLegacyWaitingStage(db, caseId, segment, template, config, reason);
-    const fact = normalizeLegacyProtocolExitFactRead(db, {
-      caseId,
-      segment,
-      reason,
-      stage,
-      currentQ,
-      deliveryPostId: currentV > 0 ? currentV : undefined,
-      solicitPostId: currentQ > 0 ? currentQ : undefined,
-    });
-    const env = buildProtocolExitEnvelope({
-      fact,
-      segment,
-      revision,
-      activeRunCount,
-      unresolvedRunIds,
-      blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
-    });
-    return {
-      class: env.class,
-      exitClass: env.class,
-      reason: env.reason,
-      anchor: env.anchor,
-      segment: env.segment,
-      revision: env.revision,
-      activeRunCount: env.activeRunCount,
-      suggestedActions: env.suggestedActions as readonly ProtocolSuggestedAction[],
-      ...(env.unresolvedRunIds.length > 0 ? { unresolvedRunIds: env.unresolvedRunIds } : {}),
-    };
-  }
-
-  return buildExitEnvelope({
-    v: 1,
-    exitClass: 'converged',
-    reason: reason ?? 'closed',
-    ...(unresolvedRunIds.length > 0 ? { unresolvedRunIds } : {}),
+  // 全分支（新 ProtocolExitFact / 历史 exitFact 升格 / 无退出帖 waiting&closed 兜底）统一单轨出点
+  const effectiveFact = resolveNormalizedSegmentExitFact(db, {
+    caseId,
+    segment,
+    caseState: state,
+    caseReason: reason,
+    currentV,
+    currentQ,
+    resolveFallbackTurn: () => ({
+      stage: inferLegacyWaitingStage(db, caseId, segment, template, config, reason),
+    }),
   });
+  if (!effectiveFact) return null;
+
+  const solicitFlags = resolveCurrentSolicitFlags(db, caseId, currentQ, effectiveFact);
+  const isBlindConsultAsk =
+    effectiveFact.reason === 'ask_human' &&
+    effectiveFact.class !== 'interrupted' &&
+    effectiveFact.class !== 'fault' &&
+    template === 'consult' &&
+    (solicitFlags.currentSolicitBlind ?? config['independentReview'] === true);
+  const env = buildProtocolExitEnvelope({
+    fact: effectiveFact,
+    caseState: state,
+    segment,
+    revision,
+    activeRunCount,
+    unresolvedRunIds,
+    blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
+    isBlindOrMultiAskHuman: isBlindConsultAsk,
+  });
+  return {
+    ...env,
+    exitClass: env.class,
+    ...(effectiveFact.anchor.sourceRunId ? { triggerRunId: effectiveFact.anchor.sourceRunId } : {}),
+  };
 }
 
 function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>): CaseStatusView {

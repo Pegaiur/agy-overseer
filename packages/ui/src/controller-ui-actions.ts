@@ -4,16 +4,121 @@ import {
   BOARD_TOOL_NAMES,
   type BoardSceneResult,
 } from '@ovsr/protocol/ui';
-import type { BoardControllerContext, BoardDetailLoader } from './controller-detail.ts';
+import type {
+  BoardControllerContext,
+  BoardDetailLoader,
+  ParsedToolResponse,
+} from './controller-detail.ts';
 import { canStopCase, makeUiRequestId } from './formatters.ts';
 import { openAuxFileView } from './host-bridge.ts';
+import { lookupUiControlReasonLabel } from './reason-labels.ts';
 import {
   compareCaseAuthority,
   getBoardViewSnapshot,
+  setBoardErrorBanner,
   type BoardCaseTab,
   type BoardDrawerKind,
   type BoardRunTab,
 } from './state-store.ts';
+
+type FailedToolResponse = Extract<ParsedToolResponse<unknown>, { readonly ok: false }>;
+
+function formatWriteUncertainBanner(actionLabel: string, res: FailedToolResponse): string {
+  const reasonLabel =
+    lookupUiControlReasonLabel('write_uncertain') ?? '写请求发出后通信中断，结果待核实';
+  const requestId =
+    typeof res.error?.requestId === 'string' && res.error.requestId.trim().length > 0
+      ? res.error.requestId.trim()
+      : null;
+  const next =
+    typeof res.error?.next === 'string' && res.error.next.trim().length > 0
+      ? res.error.next.trim()
+      : null;
+
+  if (requestId) {
+    const verifyHint =
+      next === 'query_request'
+        ? '请勿盲目重试，请按 requestId 查询请求回执（query_request）或刷新核实状态。'
+        : `请勿盲目重试，请先刷新核实当前状态${next ? `（${next}）` : ''}。`;
+    return `${actionLabel}结果待核实：${reasonLabel}（requestId: ${requestId}）；${verifyHint}`;
+  }
+  return `${actionLabel}结果待核实：${reasonLabel}；请勿盲目重试，请先刷新并核实当前状态${next ? `（${next}）` : ''}。`;
+}
+
+function formatStaleControlBanner(
+  actionLabel: string,
+  res: FailedToolResponse,
+  options: { readonly refreshed: boolean; readonly defaultMessage?: string },
+): string {
+  const reason =
+    typeof res.error?.reason === 'string' && res.error.reason.trim().length > 0
+      ? res.error.reason.trim()
+      : null;
+  if (!reason) {
+    if (options.defaultMessage) return options.defaultMessage;
+    const base = res.errorMessage || '状态已变化';
+    return options.refreshed
+      ? `${actionLabel}未执行（STALE_CONTROL）：${base}；已自动刷新状态，请确认后再手动操作。`
+      : `${actionLabel}未执行（STALE_CONTROL）：${base}。`;
+  }
+
+  const label = lookupUiControlReasonLabel(reason) ?? res.errorMessage ?? reason;
+  const unresolvedIds = res.error?.unresolvedRunIds?.filter((id) => id.length > 0) ?? [];
+  const unresolvedSuffix =
+    unresolvedIds.length > 0 ? `（涉及运行：${unresolvedIds.join(', ')}）` : '';
+
+  if (reason === 'case_already_closed' || reason === 'run_already_terminal') {
+    return options.refreshed
+      ? `${actionLabel}未执行（STALE_CONTROL）：${label}；已自动刷新状态，无需重复操作。`
+      : `${actionLabel}未执行（STALE_CONTROL）：${label}。`;
+  }
+  if (reason === 'unresolved_runs' || reason === 'unresolved_unknown_runs') {
+    return options.refreshed
+      ? `${actionLabel}未执行（STALE_CONTROL）：${label}${unresolvedSuffix}；已自动刷新状态，请先核实停稳并在主对话释放占位。`
+      : `${actionLabel}未执行（STALE_CONTROL）：${label}${unresolvedSuffix}；请先核实停稳并在主对话释放占位。`;
+  }
+  return options.refreshed
+    ? `${actionLabel}未执行（STALE_CONTROL）：${label}${unresolvedSuffix}；已自动刷新状态，请确认后再手动操作。`
+    : `${actionLabel}未执行（STALE_CONTROL）：${label}${unresolvedSuffix}。`;
+}
+
+function formatBusyBanner(actionLabel: string, res: FailedToolResponse): string {
+  const reason =
+    typeof res.error?.reason === 'string' && res.error.reason.trim().length > 0
+      ? res.error.reason.trim()
+      : null;
+  const reasonLabel = reason ? lookupUiControlReasonLabel(reason) : null;
+  const conflictingRuns = res.error?.conflictingRunIds?.filter((id) => id.length > 0) ?? [];
+  const conflictingCases = res.error?.conflictingCaseIds?.filter((id) => id.length > 0) ?? [];
+  const conflictParts: string[] = [];
+  if (conflictingRuns.length > 0) {
+    conflictParts.push(`冲突运行：${conflictingRuns.join(', ')}`);
+  }
+  if (conflictingCases.length > 0) {
+    conflictParts.push(`冲突协作：${conflictingCases.join(', ')}`);
+  }
+  const primary = reasonLabel ?? (res.errorMessage || '目标资源正忙');
+  return conflictParts.length > 0
+    ? `${actionLabel}失败（BUSY）：${primary}（${conflictParts.join('；')}）`
+    : `${actionLabel}失败（BUSY）：${primary}`;
+}
+
+/** 复用既有错误提示条消费结构化 14 字段错误（write_uncertain / STALE_CONTROL / BUSY）。 */
+export function formatStructuredBoardError(
+  actionLabel: string,
+  res: FailedToolResponse,
+): string {
+  if (res.error?.reason === 'write_uncertain') {
+    return formatWriteUncertainBanner(actionLabel, res);
+  }
+  if (res.errorCode === 'STALE_CONTROL' || res.error?.code === 'STALE_CONTROL') {
+    return formatStaleControlBanner(actionLabel, res, { refreshed: false });
+  }
+  if (res.errorCode === 'BUSY' || res.error?.code === 'BUSY') {
+    return formatBusyBanner(actionLabel, res);
+  }
+  return `${actionLabel}失败：${res.errorMessage || '未知错误'}`;
+}
 
 export interface BoardControlAndViewHandlers {
   clearSelection(): void;
@@ -83,12 +188,26 @@ export function createBoardControlAndViewHandlers(
     });
     if (isDisposed()) return;
     if (!res.ok) {
-      state.errorBanner = `停止运行失败：${res.errorMessage ?? '未知错误'}`;
+      if (res.error?.reason === 'write_uncertain') {
+        setBoardErrorBanner(state, formatWriteUncertainBanner('停止运行', res), true);
+        commitState();
+        return;
+      }
+      if (res.errorCode === 'STALE_CONTROL' || res.error?.code === 'STALE_CONTROL') {
+        setBoardErrorBanner(state, formatStaleControlBanner('停止运行', res, { refreshed: true }));
+        commitState();
+        await deps.refreshList({ silent: true, preserveErrorBanner: true });
+        if (state.selected?.kind === 'run' && state.selected.id === runId) {
+          await detailLoader.loadRunDetail(runId, { preserveErrorBanner: true });
+        }
+        return;
+      }
+      setBoardErrorBanner(state, formatStructuredBoardError('停止运行', res));
       commitState();
       return;
     }
     state.statusBanner = `已提交停止运行：${runId}`;
-    state.errorBanner = null;
+    setBoardErrorBanner(state, null);
     commitState();
     await deps.refreshList({ silent: true });
     if (state.selected?.kind === 'run' && state.selected.id === runId) {
@@ -130,7 +249,7 @@ export function createBoardControlAndViewHandlers(
           : null;
     }
     if (revision === null) {
-      state.errorBanner = '无法获取协作最新版本号，请先刷新后重试停止。';
+      setBoardErrorBanner(state, '无法获取协作最新版本号，请先刷新后重试停止。');
       commitState();
       return;
     }
@@ -143,22 +262,32 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
 
     if (!res.ok) {
-      if (res.errorCode === 'STALE_CONTROL') {
-        // 版本过期：刷新列表与详情且保留提示条，绝不自动重发！
-        state.errorBanner =
-          '协作版本已变化（STALE_CONTROL），已自动刷新状态，请确认后再手动操作。';
+      if (res.error?.reason === 'write_uncertain') {
+        setBoardErrorBanner(state, formatWriteUncertainBanner('停止协作', res), true);
+        commitState();
+        return;
+      }
+      if (res.errorCode === 'STALE_CONTROL' || res.error?.code === 'STALE_CONTROL') {
+        // 状态或版本已变化：刷新列表与详情且保留结构化提示条，绝不自动重发！
+        setBoardErrorBanner(
+          state,
+          formatStaleControlBanner('停止协作', res, {
+            refreshed: true,
+            defaultMessage: '协作版本已变化（STALE_CONTROL），已自动刷新状态，请确认后再手动操作。',
+          }),
+        );
         commitState();
         await deps.refreshList({ silent: true, preserveErrorBanner: true });
         await detailLoader.loadCaseDetail(caseId, { preserveErrorBanner: true });
         return;
       }
-      state.errorBanner = `停止协作失败：${res.errorMessage ?? '未知错误'}`;
+      setBoardErrorBanner(state, formatStructuredBoardError('停止协作', res));
       commitState();
       return;
     }
 
     state.statusBanner = `已提交停止协作：${caseId}`;
-    state.errorBanner = null;
+    setBoardErrorBanner(state, null);
     commitState();
     await deps.refreshList({ silent: true });
     await detailLoader.loadCaseDetail(caseId);
@@ -174,7 +303,11 @@ export function createBoardControlAndViewHandlers(
     );
     if (isDisposed()) return;
     if (!res.ok) {
-      state.errorBanner = `打开现场失败：${res.errorMessage ?? '未知错误'}`;
+      if (res.error?.reason === 'write_uncertain') {
+        setBoardErrorBanner(state, formatWriteUncertainBanner('打开现场', res), true);
+      } else {
+        setBoardErrorBanner(state, formatStructuredBoardError('打开现场', res));
+      }
       commitState();
       return;
     }
@@ -186,7 +319,7 @@ export function createBoardControlAndViewHandlers(
     } else {
       state.statusBanner = '现场指令已返回。';
     }
-    state.errorBanner = null;
+    setBoardErrorBanner(state, null);
     commitState();
   }
 
@@ -206,7 +339,7 @@ export function createBoardControlAndViewHandlers(
     if (isDisposed()) return;
     if (result.opened) {
       state.statusBanner = `已在侧栏打开${kind === 'report' ? '报告' : 'Diff'}文件：${authorizedPath}`;
-      state.errorBanner = null;
+      setBoardErrorBanner(state, null);
     } else {
       state.statusBanner = `${result.reason ?? '无法在侧栏打开文件视图。'} 路径：${authorizedPath}`;
     }
@@ -301,8 +434,8 @@ export function createBoardControlAndViewHandlers(
   function dismissBanner(kind: 'error' | 'status'): void {
     if (isDisposed()) return;
     if (kind === 'error') {
-      if (state.errorBanner === null) return;
-      state.errorBanner = null;
+      if (state.errorBanner === null && !state.errorBannerSticky) return;
+      setBoardErrorBanner(state, null);
     } else {
       if (state.statusBanner === null) return;
       state.statusBanner = null;

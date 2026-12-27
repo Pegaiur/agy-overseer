@@ -2,9 +2,8 @@
 
 import {
   ContractError,
-  ERROR_CODES,
   OVERSEER_VERSION,
-  buildMcpErrorResultBranch,
+  deserializeSidecarError,
   type PluginProfile,
 } from '@ovsr/protocol';
 import { IpcClient } from '@ovsr/platform';
@@ -14,8 +13,8 @@ import {
   InvalidParamsError,
   assertClosedKeys,
   assertPlainObject,
-  buildMcpErrorResult,
   buildMcpSuccessResult,
+  projectErrorToMcpBranch,
   wrapBusinessError,
   type McpToolCallResult,
 } from './validation.ts';
@@ -126,28 +125,6 @@ function validateAskPeerArgs(raw: unknown): {
   };
 }
 
-function parsePeerAskError(body: unknown): ContractError {
-  const obj = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  const errObj =
-    obj['error'] && typeof obj['error'] === 'object'
-      ? (obj['error'] as Record<string, unknown>)
-      : {};
-  const rawCode = typeof errObj['code'] === 'string' ? errObj['code'] : ERROR_CODES.INTERNAL_ERROR;
-  const code = (Object.values(ERROR_CODES) as readonly string[]).includes(rawCode)
-    ? (rawCode as (typeof ERROR_CODES)[keyof typeof ERROR_CODES])
-    : ERROR_CODES.INTERNAL_ERROR;
-  const message =
-    typeof errObj['message'] === 'string' && errObj['message'].length > 0
-      ? errObj['message']
-      : '轮内同伴问询失败。';
-  const reason = typeof errObj['reason'] === 'string' ? errObj['reason'] : undefined;
-  const details =
-    errObj['details'] && typeof errObj['details'] === 'object' && !Array.isArray(errObj['details'])
-      ? (errObj['details'] as Record<string, unknown>)
-      : undefined;
-  return new ContractError(code, message, { reason, details });
-}
-
 /**
  * 创建轮内 peer-mcp 单工具服务端：
  * - 仅暴露 ask_peer 单工具；
@@ -189,19 +166,9 @@ export function createPeerMcpServer(options: PeerMcpServerOptions): PeerMcpServe
       if (res.statusCode >= 200 && res.statusCode < 300 && res.body.ok === true) {
         return buildMcpSuccessResult(res.body.data);
       }
-      throw parsePeerAskError(res.body);
+      throw deserializeSidecarError(res.body, '轮内同伴问询失败。');
     } catch (err) {
-      if (err instanceof ContractError && err.code === ERROR_CODES.WRITE_UNCERTAIN) {
-        return buildMcpErrorResult(
-          buildMcpErrorResultBranch({
-            code: ERROR_CODES.INTERNAL_ERROR,
-            message: err.message,
-            next: 'retry',
-            reason: 'PEER_TIMEOUT',
-          }),
-        );
-      }
-      return wrapBusinessError(err);
+      return wrapBusinessError(err, { hasQueryableRequestId: false });
     }
   }
 
@@ -268,11 +235,8 @@ export function createPeerMcpServer(options: PeerMcpServerOptions): PeerMcpServe
         return makeErrorResponse(id, -32602, err.message, err.details);
       }
       if (err instanceof ContractError) {
-        return makeErrorResponse(id, -32000, err.message, {
-          code: err.code,
-          reason: err.reason,
-          details: err.details,
-        });
+        const branch = projectErrorToMcpBranch(err, { hasQueryableRequestId: false });
+        return makeErrorResponse(id, -32000, branch.message, branch);
       }
       return makeErrorResponse(id, -32603, err instanceof Error ? err.message : String(err));
     }

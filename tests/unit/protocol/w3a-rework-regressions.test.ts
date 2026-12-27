@@ -6,15 +6,14 @@ import {
   ContractError,
   ERROR_CODES,
   PROTOCOL_VERSION,
-  buildExitFact,
   buildMcpErrorResultBranch,
   buildProtocolExitFact,
   compileCasePlan,
   decideReviewGather,
   decideSalonTurn,
-  normalizeLegacyWaitingExit,
   parseOvsrAction,
   resolveResumePlan,
+  upgradeLegacyExitFactToProtocol,
 } from '@ovsr/protocol';
 
 function makeReviewLoopPlan() {
@@ -204,17 +203,20 @@ test('回归 #3：Salon 顾问席不参与 explicit 收敛且在 unanimous 下�
   });
   assert.deepEqual(branch.suggestedActions, ['resume:rework', 'resume:review', 'resume:publish']);
 
-  // legacy-compat：rawExit 已存在时 rework_completed -> rework_outcome_missing；review_completed + allApproved -> converged/review_approved
-  const legacyRework = normalizeLegacyWaitingExit({
-    rawExit: buildExitFact({ exitClass: 'needs_ruling', reason: 'rework_completed' }),
+  // legacy-compat：历史 rawExit 升格 ProtocolExitFact 时 rework_completed -> rework_outcome_missing；review_completed + allApproved -> converged/review_approved
+  const legacyRework = upgradeLegacyExitFactToProtocol({
+    rawExit: { v: 1, exitClass: 'needs_ruling', reason: 'rework_completed' },
+    stage: 'rework',
   });
   assert.equal(legacyRework.reason, 'rework_outcome_missing');
-  const legacyApproved = normalizeLegacyWaitingExit({
-    rawExit: buildExitFact({ exitClass: 'needs_ruling', reason: 'review_completed' }),
+  const legacyApproved = upgradeLegacyExitFactToProtocol({
+    rawExit: { v: 1, exitClass: 'needs_ruling', reason: 'review_completed', triggerRunId: 'run-rev-old' },
+    stage: 'review',
     allReviewersExplicitlyApproved: true,
   });
-  assert.equal(legacyApproved.exitClass, 'converged');
+  assert.equal(legacyApproved.class, 'converged');
   assert.equal(legacyApproved.reason, 'review_approved');
+  assert.equal(legacyApproved.anchor.sourceRunId, 'run-rev-old');
 });
 
 test('回归 #4：Markdown 列表项内嵌套 ovsr-action 示例绝不误判为正式批准', () => {

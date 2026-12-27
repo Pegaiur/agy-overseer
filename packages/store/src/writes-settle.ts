@@ -3,7 +3,7 @@
 import {
   ContractError,
   ERROR_CODES,
-  buildExitFact,
+  buildProtocolExitEnvelope,
   buildProtocolExitFact,
   decideSingleSettlement,
   isActiveRunStatus,
@@ -154,18 +154,19 @@ export function commitRunSettlementAndAdvanceTx(
 
     const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
     const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
-    const decision = decideSingleSettlement({
+    const preDecision = decideSingleSettlement({
       runId: run.id,
+      memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
       ovsrAction: input.ovsrAction,
       stoppedDuringSettlement,
-      unresolvedRunIds,
     });
     const isEffectiveSingleDelivery =
-      decision.nextCaseState === 'closed' && decision.reason === 'single_completed';
+      preDecision.nextCaseState === 'closed' && preDecision.reason === 'single_completed';
 
     let nextCurrentV = caseRow.current_v;
+    let deliveryPostId: number | undefined;
     const writeDelivery =
       !isPreStartBlocked &&
       !isCancelledBeforeSend &&
@@ -195,12 +196,14 @@ export function commitRunSettlementAndAdvanceTx(
            ) VALUES (?, ?, 'delivery', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
         )
         .run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify(deliveryBody), now);
+      deliveryPostId = Number(dIns.lastInsertRowid);
       if (isEffectiveSingleDelivery) {
-        nextCurrentV = Number(dIns.lastInsertRowid);
+        nextCurrentV = deliveryPostId;
       }
     }
 
-    // single 模板合法 ask_human：原子落盘 question 帖保留完整问题与选项
+    // single 模板合法 ask_human：原子落盘 question 帖保留完整问题与选项，并获取真实 Post ID 锚入 ProtocolExitFact
+    let questionPostId: number | undefined;
     if (
       effectiveStatus === 'completed' &&
       input.ovsrAction?.action === 'ask_human' &&
@@ -208,26 +211,40 @@ export function commitRunSettlementAndAdvanceTx(
       typeof input.ovsrAction.question === 'string' &&
       input.ovsrAction.question.length > 0
     ) {
-      db.prepare(
-        `INSERT INTO posts (
-           case_id, segment, kind, from_member, to_members_json,
-           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-         ) VALUES (?, ?, 'question', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
-      ).run(
-        run.case_id,
-        run.segment,
-        run.member_id,
-        run.id,
-        JSON.stringify({
-          kind: 'ask_human',
-          question: input.ovsrAction.question,
-          ...(input.ovsrAction.options && input.ovsrAction.options.length > 0
-            ? { options: [...input.ovsrAction.options] }
-            : {}),
-        }),
-        now,
-      );
+      const qIns = db
+        .prepare(
+          `INSERT INTO posts (
+             case_id, segment, kind, from_member, to_members_json,
+             ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+           ) VALUES (?, ?, 'question', ?, NULL, NULL, ?, NULL, ?, NULL, ?)`,
+        )
+        .run(
+          run.case_id,
+          run.segment,
+          run.member_id,
+          run.id,
+          JSON.stringify({
+            kind: 'ask_human',
+            question: input.ovsrAction.question,
+            ...(input.ovsrAction.options && input.ovsrAction.options.length > 0
+              ? { options: [...input.ovsrAction.options] }
+              : {}),
+          }),
+          now,
+        );
+      questionPostId = Number(qIns.lastInsertRowid);
     }
+
+    const decision = decideSingleSettlement({
+      runId: run.id,
+      memberId: run.member_id,
+      runStatus: effectiveStatus,
+      runReason: effectiveReason,
+      ovsrAction: input.ovsrAction,
+      stoppedDuringSettlement,
+      ...(isEffectiveSingleDelivery && deliveryPostId !== undefined ? { deliveryPostId } : {}),
+      ...(questionPostId !== undefined ? { questionPostId } : {}),
+    });
 
     const nextRevision = caseRow.revision + 1;
     const closedAt = decision.nextCaseState === 'closed' ? now : null;
@@ -266,7 +283,8 @@ export function commitRunSettlementAndAdvanceTx(
       action: decision.controlAction,
       source: 'settlement',
       runId: run.id,
-      exitFact: decision.exitFact,
+      ...(decision.stoppedDuringSettlement ? { stoppedDuringSettlement: true } : {}),
+      exit: decision.exit,
     };
     const controlReceipt = {
       caseId: run.case_id,
@@ -274,7 +292,8 @@ export function commitRunSettlementAndAdvanceTx(
       state: decision.nextCaseState,
       revision: nextRevision,
       reason: decision.reason,
-      exitFact: decision.exitFact,
+      ...(decision.stoppedDuringSettlement ? { stoppedDuringSettlement: true } : {}),
+      exit: decision.exit,
     };
 
     db.prepare(
@@ -291,13 +310,33 @@ export function commitRunSettlementAndAdvanceTx(
       now,
     );
 
+    const activeCountRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM runs
+         WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')`,
+      )
+      .get(run.case_id) as { cnt?: number } | undefined;
+    const activeRunCount = Number(activeCountRow?.cnt ?? 0);
+    const exitEnv = buildProtocolExitEnvelope({
+      fact: decision.exit,
+      caseState: decision.nextCaseState,
+      segment: run.segment,
+      revision: nextRevision,
+      activeRunCount,
+      unresolvedRunIds,
+    });
+
     return {
       caseId: run.case_id,
       runId: run.id,
       runStatus: effectiveStatus,
       caseState: decision.nextCaseState,
       revision: nextRevision,
-      exit: decision.exitEnvelope,
+      exit: {
+        ...exitEnv,
+        exitClass: exitEnv.class,
+        ...(decision.exit.anchor.sourceRunId ? { triggerRunId: decision.exit.anchor.sourceRunId } : {}),
+      },
       unresolvedRunIds,
       refunded: shouldRefund,
     };
@@ -382,13 +421,6 @@ export function recoverTx(
       const caseReason =
         caseOrphans.length > 0 ? 'handle_lost' : 'sidecar_crashed_mid_transition';
       const nextRevision = c.revision + 1;
-      const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, c.id);
-
-      const exitFact = buildExitFact({
-        exitClass: 'fault',
-        reason: caseReason,
-        unresolvedRunIds,
-      });
 
       const config = parseJsonObject(c.config_json);
       const realTurn = resolveLatestCaseTurnStage(db, c.id, c.segment, c.template, config);
@@ -460,7 +492,6 @@ export function recoverTx(
         instanceId,
         orphanRunIds: caseOrphans,
         exit: protocolExit,
-        exitFact,
       };
       const controlReceipt = {
         caseId: c.id,
@@ -469,7 +500,6 @@ export function recoverTx(
         reason: caseReason,
         orphanRunIds: caseOrphans,
         exit: protocolExit,
-        exitFact,
       };
 
       db.prepare(

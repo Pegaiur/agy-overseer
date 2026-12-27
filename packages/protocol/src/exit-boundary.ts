@@ -1,7 +1,12 @@
 // packages/protocol/src/exit-boundary.ts — 规范 ProtocolExitFact / ProtocolExitEnvelope 与精确 suggestedActions 表（零 node:*、零 DOM）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
-import { isExitClass, type ExitClass } from './domain.ts';
+import { isExitClass, type CaseState, type ExitClass } from './domain.ts';
+import {
+  CONVERGED_EXIT_REASON_SET,
+  FAULT_EXIT_REASON_SET,
+  INTERRUPTED_EXIT_REASON_SET,
+} from './reasons.ts';
 import { isTurnStage, type TurnStage } from './turn-context.ts';
 
 export const PROTOCOL_EXIT_FACT_KEYS = Object.freeze(['class', 'reason', 'anchor'] as const);
@@ -205,48 +210,15 @@ export function parseProtocolExitFact(raw: unknown): ProtocolExitFact | null {
   }
 }
 
-const CONVERGED_REASONS: ReadonlySet<string> = new Set([
-  'single_completed',
-  'consult_gathered',
-  'review_approved',
-  'salon_completed',
-  'salon_converged',
-  'closed',
-  'manual_close',
-]);
-
-const INTERRUPTED_REASONS: ReadonlySet<string> = new Set([
-  'paused',
-  'manual_pause',
-  'cancelled_before_send',
-  'run_cancelled',
-  'stopped_during_settlement',
-  'user_stop',
-]);
-
-const FAULT_REASONS: ReadonlySet<string> = new Set([
-  'handle_lost',
-  'sidecar_crashed_mid_transition',
-  'workspace_busy',
-  'session_busy',
-  'memory_busy',
-  'reservation_failed',
-  'partial_failure',
-  'peer_ask_incomplete',
-  'run_failed',
-  'run_blocked',
-  'run_unknown',
-]);
-
-/** 根据原因令牌推导 ExitClass。 */
+/** 根据原因令牌推导 ExitClass（由单源 reasons.ts 原因分类集合派生）。 */
 export function classifyExitReason(reason: string, isClosed = false): ExitClass {
-  if (isClosed && !INTERRUPTED_REASONS.has(reason) && !reason.endsWith('_cancelled')) {
+  if (isClosed && !INTERRUPTED_EXIT_REASON_SET.has(reason) && !reason.endsWith('_cancelled')) {
     return 'converged';
   }
-  if (CONVERGED_REASONS.has(reason)) return 'converged';
-  if (INTERRUPTED_REASONS.has(reason) || reason.endsWith('_cancelled')) return 'interrupted';
+  if (CONVERGED_EXIT_REASON_SET.has(reason)) return 'converged';
+  if (INTERRUPTED_EXIT_REASON_SET.has(reason) || reason.endsWith('_cancelled')) return 'interrupted';
   if (
-    FAULT_REASONS.has(reason) ||
+    FAULT_EXIT_REASON_SET.has(reason) ||
     reason.endsWith('_failed') ||
     reason.endsWith('_blocked') ||
     reason.endsWith('_unknown')
@@ -285,12 +257,19 @@ export function normalizeProtocolSuggestedActions(
  */
 export function computeProtocolSuggestedActions(input: {
   readonly exit: ProtocolExitFact;
+  readonly caseState?: CaseState;
   readonly unresolvedRunIds?: readonly string[];
   readonly blindReadyToPublish?: boolean;
   readonly isBlindOrMultiAskHuman?: boolean;
 }): readonly ProtocolSuggestedAction[] {
   const { exit } = input;
-  const hasUnresolved = Boolean(input.unresolvedRunIds && input.unresolvedRunIds.length > 0);
+  const hasUnresolved = Boolean(
+    input.unresolvedRunIds &&
+      input.unresolvedRunIds.some((id) => typeof id === 'string' && id.trim().length > 0),
+  );
+  if (input.caseState === 'closed') {
+    return hasUnresolved ? Object.freeze(['release'] as const) : Object.freeze([] as const);
+  }
   let base: ProtocolSuggestedAction[];
 
   if (exit.class === 'converged') {
@@ -343,6 +322,7 @@ export function computeProtocolSuggestedActions(input: {
 /** 构造规范 ProtocolExitEnvelope。 */
 export function buildProtocolExitEnvelope(input: {
   readonly fact: ProtocolExitFact;
+  readonly caseState?: CaseState;
   readonly segment: number;
   readonly revision: number;
   readonly activeRunCount: number;
@@ -353,6 +333,7 @@ export function buildProtocolExitEnvelope(input: {
   const unresolvedRunIds = dedupeStrings(input.unresolvedRunIds) ?? Object.freeze([]);
   const suggestedActions = computeProtocolSuggestedActions({
     exit: input.fact,
+    caseState: input.caseState,
     unresolvedRunIds,
     blindReadyToPublish: input.blindReadyToPublish,
     isBlindOrMultiAskHuman: input.isBlindOrMultiAskHuman,

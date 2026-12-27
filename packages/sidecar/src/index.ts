@@ -8,6 +8,14 @@ export {
 } from './entry.ts';
 
 export {
+  DEFAULT_SIDECAR_DIAGNOSTICS_CAPACITY,
+  SidecarDiagnosticsRing,
+  type SidecarDiagnosticEntry,
+  type SidecarDiagnosticRecorder,
+  type SidecarDiagnosticsRingOptions,
+} from './diagnostics-ring.ts';
+
+export {
   CaseEngine,
   type CaseEngineOptions,
   type EngineActivityCounts,
@@ -86,6 +94,7 @@ export {
   DEFAULT_IDLE_TIMEOUT_MS,
   MAX_IPC_BODY_BYTES,
   SIDECAR_FEATURES,
+  mapContractErrorToHttpStatus,
 } from './http-server.ts';
 
 export {

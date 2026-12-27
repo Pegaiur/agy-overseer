@@ -1,6 +1,7 @@
 // packages/drivers/src/acp-lifecycle-helpers.ts — ACP 生命周期辅助（工具事件合并与终态仲裁）
 
 import {
+  resolveUnsettledStopReason,
   stripTopLevelOvsrActionFences,
   type DeliveredContextMetadata,
   type DriverRunOutcomePort,
@@ -9,10 +10,10 @@ import {
 } from '@ovsr/protocol';
 import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
-  AcpRpcError,
-  type AcpTransport,
+  JsonRpcError,
   type JsonRpcRequestMessage,
-} from './acp-transport.ts';
+  type JsonRpcTransport,
+} from './json-rpc-transport.ts';
 import { getAcpConfigSnapshot, type AcpSessionState } from './acp-session.ts';
 import {
   evaluateAcpPermissionRequest,
@@ -181,7 +182,7 @@ function isUserCancelCause(cause: string | null): boolean {
 }
 
 function isServerAcpRpcError(err: Error | null): boolean {
-  return err instanceof AcpRpcError && typeof err.code === 'number';
+  return err instanceof JsonRpcError && typeof err.code === 'number';
 }
 
 function getMeaningfulStopCause(cause: string | null): string | null {
@@ -379,7 +380,7 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
     if (!settled) {
       return {
         status: 'unknown',
-        reason: stopEvidence.residualRisk ?? 'stop_proof_incomplete',
+        reason: resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk }),
         reportText,
         summary: summaryText,
         ...(previewText !== undefined ? { preview: previewText } : {}),
@@ -409,7 +410,7 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
         status: settled ? 'cancelled' : 'unknown',
         reason: settled
           ? 'cancelled_before_send'
-          : (stopEvidence.residualRisk ?? 'stop_proof_incomplete'),
+          : resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk }),
         stopEvidence,
         endTurnReceived: false,
         bindingPatch,
@@ -419,13 +420,21 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       };
     }
     if (deliveryUnconfirmed) {
+      const hasResidualRisk =
+        typeof stopEvidence.residualRisk === 'string' && stopEvidence.residualRisk.trim().length > 0;
       return {
         status: 'unknown',
-        reason: 'prompt_delivery_unconfirmed',
+        reason: hasResidualRisk
+          ? resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk })
+          : 'prompt_delivery_unconfirmed',
         stopEvidence,
         endTurnReceived,
         bindingPatch,
-        result: withOriginalDiagnostics(resultExtras, 'unknown', firstStopCause!),
+        result: withOriginalDiagnostics(
+          resultExtras,
+          'unknown',
+          hasResidualRisk ? 'prompt_delivery_unconfirmed' : firstStopCause!,
+        ),
       };
     }
     if (promptStopReason === 'cancelled' && settled) {
@@ -442,10 +451,16 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       promptStopReason === 'cancelled'
         ? { status: 'cancelled', reason: 'cancelled' }
         : { status: 'unknown', reason: firstStopCause! };
+    const hasResidualRisk =
+      typeof stopEvidence.residualRisk === 'string' && stopEvidence.residualRisk.trim().length > 0;
     return {
       status: 'unknown',
       reason: !settled
-        ? (stopEvidence.forced ? 'forced_stop' : 'stop_proof_incomplete')
+        ? hasResidualRisk
+          ? resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk })
+          : stopEvidence.forced
+            ? 'forced_stop'
+            : resolveUnsettledStopReason({ residualRisk: null })
         : input.gatewayEvidence === true
           ? 'gateway_quiescence_unverified'
           : 'stop_without_terminal_frame',
@@ -458,25 +473,36 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
 
   // 无完整终帧的异常/强停/超时
   if (deliveryUnconfirmed) {
-    const origReason = meaningfulStopCause ?? (promptError ? 'prompt_failed' : 'prompt_delivery_unconfirmed');
+    const hasResidualRisk =
+      typeof stopEvidence.residualRisk === 'string' && stopEvidence.residualRisk.trim().length > 0;
+    const origReason =
+      hasResidualRisk
+        ? 'prompt_delivery_unconfirmed'
+        : (meaningfulStopCause ?? (promptError ? 'prompt_failed' : 'prompt_delivery_unconfirmed'));
     return {
       status: 'unknown',
-      reason: 'prompt_delivery_unconfirmed',
+      reason: hasResidualRisk
+        ? resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk })
+        : 'prompt_delivery_unconfirmed',
       stopEvidence,
       endTurnReceived,
       bindingPatch,
       result: withOriginalDiagnostics(
         resultExtras,
-        promptError && !meaningfulStopCause ? 'failed' : 'unknown',
+        promptError && !meaningfulStopCause && !hasResidualRisk ? 'failed' : 'unknown',
         origReason,
       ),
     };
   }
 
   if (firstStopCause === 'deadline_exceeded') {
+    const hasResidualRisk =
+      typeof stopEvidence.residualRisk === 'string' && stopEvidence.residualRisk.trim().length > 0;
     return {
       status: 'unknown',
-      reason: 'deadline_exceeded',
+      reason: hasResidualRisk
+        ? resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk })
+        : 'deadline_exceeded',
       stopEvidence,
       endTurnReceived,
       bindingPatch,
@@ -491,9 +517,13 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       firstStopCause,
       fallbackReason: 'forced_stop',
     });
+    const hasResidualRisk =
+      typeof stopEvidence.residualRisk === 'string' && stopEvidence.residualRisk.trim().length > 0;
     return {
       status: 'unknown',
-      reason: 'forced_stop',
+      reason: hasResidualRisk
+        ? resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk })
+        : 'forced_stop',
       stopEvidence,
       endTurnReceived,
       bindingPatch,
@@ -510,7 +540,7 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
     });
     return {
       status: 'unknown',
-      reason: 'stop_proof_incomplete',
+      reason: resolveUnsettledStopReason({ residualRisk: stopEvidence.residualRisk }),
       stopEvidence,
       endTurnReceived,
       bindingPatch,
@@ -620,7 +650,7 @@ export function mergeAcpResultWarnings(
 }
 
 export interface DispatchAcpServerRequestInput {
-  readonly transport: AcpTransport;
+  readonly transport: JsonRpcTransport;
   readonly req: JsonRpcRequestMessage;
   readonly expectedSessionId: string | null;
   readonly sessionId: string | null;

@@ -304,7 +304,7 @@ export class PeerInlineHub {
       });
     }
     if (opts.signal?.aborted) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端已断开连接。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '轮内问询客户端已断开连接。', {
         reason: 'peer_client_disconnected',
       });
     }
@@ -316,7 +316,7 @@ export class PeerInlineHub {
 
     const grant = this.#grants.get(parentRunId);
     if (!grant || grant.revoked) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行凭据已撤销或不存在。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '父运行凭据已撤销或不存在。', {
         reason: 'PARENT_STOPPED',
       });
     }
@@ -340,7 +340,7 @@ export class PeerInlineHub {
 
     const parentSnap = this.#store.queryRunStatus(parentRunId, 'internal_gather');
     if (!parentSnap || parentSnap.status === 'stopping' || !isActiveRunStatus(parentSnap.status)) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行已停止或已终态。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '父运行已停止或已终态。', {
         reason: 'PARENT_STOPPED',
       });
     }
@@ -349,7 +349,7 @@ export class PeerInlineHub {
     const askDeadlineAt = Math.min(requestStartedAt + requestedTimeoutMs, grant.deadlineAt);
     const preProbeRemainingMs = askDeadlineAt - this.#now();
     if (preProbeRemainingMs <= 0) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行已超过执行期限。', {
+      throw new ContractError(ERROR_CODES.DEADLINE_EXCEEDED, '父运行已超过执行期限。', {
         reason: 'PEER_TIMEOUT',
       });
     }
@@ -393,24 +393,24 @@ export class PeerInlineHub {
       });
     }
     if (opts.signal?.aborted) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端已断开连接。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '轮内问询客户端已断开连接。', {
         reason: 'peer_client_disconnected',
       });
     }
     if (grant.revoked) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行凭据已撤销。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '父运行凭据已撤销。', {
         reason: 'PARENT_STOPPED',
       });
     }
     const postProbeParent = this.#store.queryRunStatus(parentRunId, 'internal_gather');
     if (!postProbeParent || postProbeParent.status === 'stopping' || !isActiveRunStatus(postProbeParent.status)) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行已停止或已终态。', {
+      throw new ContractError(ERROR_CODES.CANCELLED, '父运行已停止或已终态。', {
         reason: 'PARENT_STOPPED',
       });
     }
     const postProbeRemainingMs = askDeadlineAt - this.#now();
     if (postProbeRemainingMs <= 0) {
-      throw new ContractError(ERROR_CODES.INTERNAL_ERROR, '轮内问询等待期限已耗尽。', {
+      throw new ContractError(ERROR_CODES.DEADLINE_EXCEEDED, '轮内问询等待期限已耗尽。', {
         reason: 'PEER_TIMEOUT',
       });
     }
@@ -474,7 +474,7 @@ export class PeerInlineHub {
         this.#childWaiters.delete(reserved.childRunId);
         reject(
           new ContractError(
-            ERROR_CODES.INTERNAL_ERROR,
+            ERROR_CODES.DEADLINE_EXCEEDED,
             `轮内同伴问询等待超时（${effectiveWaitMs}ms），迟到答卷将仅归档。`,
             { reason: 'PEER_TIMEOUT', details: { askPostId: reserved.askPostId, childRunId: reserved.childRunId } },
           ),
@@ -489,7 +489,7 @@ export class PeerInlineHub {
         this.#childWaiters.delete(reserved.childRunId);
         this.#cancelChildRun(reserved.childRunId, 'peer_client_disconnected');
         reject(
-          new ContractError(ERROR_CODES.STALE_CONTROL, '轮内问询客户端异常断连，已取消子运行。', {
+          new ContractError(ERROR_CODES.CANCELLED, '轮内问询客户端异常断连，已取消子运行。', {
             reason: 'peer_client_disconnected',
             details: { askPostId: reserved.askPostId, childRunId: reserved.childRunId },
           }),
@@ -616,7 +616,7 @@ export class PeerInlineHub {
     if (this.#now() > waiter.askDeadlineAt) {
       waiter.reject(
         new ContractError(
-          ERROR_CODES.INTERNAL_ERROR,
+          ERROR_CODES.DEADLINE_EXCEEDED,
           '轮内同伴问询答卷抵达时已超过执行期限，迟到答卷将仅归档。',
           { reason: 'PEER_TIMEOUT', details: { askPostId: waiter.askPostId, childRunId: notice.childRunId } },
         ),
@@ -652,7 +652,7 @@ export class PeerInlineHub {
     if (notice.status === 'cancelled') {
       waiter.reject(
         new ContractError(
-          ERROR_CODES.STALE_CONTROL,
+          ERROR_CODES.CANCELLED,
           `轮内同伴运行 ${notice.childRunId} 已被取消（${notice.reason ?? 'cancelled'}）。`,
           { reason: 'PEER_CANCELLED', details: { childRunId: notice.childRunId, status: notice.status } },
         ),
@@ -673,7 +673,7 @@ export class PeerInlineHub {
   #abortGrantProbes(grant: InlinePeerGrant, parentRunId: string): void {
     if (grant.pendingProbeAborters.size === 0) return;
     const err = new ContractError(
-      ERROR_CODES.STALE_CONTROL,
+      ERROR_CODES.CANCELLED,
       `父运行 ${parentRunId} 已结束或停止，轮内问询已终止。`,
       { reason: 'PARENT_STOPPED', details: { parentRunId } },
     );
@@ -703,7 +703,7 @@ export class PeerInlineHub {
         this.#childWaiters.delete(childRunId);
         waiter.reject(
           new ContractError(
-            ERROR_CODES.STALE_CONTROL,
+            ERROR_CODES.CANCELLED,
             `父运行 ${parentRunId} 已停止，轮内问询已终止。`,
             { reason: 'PARENT_STOPPED', details: { parentRunId, childRunId } },
           ),

@@ -17,12 +17,12 @@ import {
   realpathSafe,
   resolveHermesExecutable,
   resolveHermesMemoryKey,
+  spawnManagedProcess,
   type HermesProbeExecutor,
   type ProbeStopInfo,
 } from '@ovsr/platform';
 import { startAcpLifecycle } from './acp-lifecycle.ts';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
-import { spawnAgyProcess } from './agy-acp.ts';
 import {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
@@ -113,7 +113,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
   const spawnFn =
     options.spawnFn ??
     ((cmd, args, opts) =>
-      spawnAgyProcess(cmd, args, {
+      spawnManagedProcess(cmd, args, {
         cwd: opts.cwd,
         env: opts.env,
         windowsHide: opts.windowsHide,

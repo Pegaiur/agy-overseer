@@ -34,15 +34,27 @@ export {
 } from './fake-driver.ts';
 
 export {
+  DEFAULT_JSON_RPC_TIMEOUT_MS,
+  DEFAULT_MAX_PARSE_DIAGNOSTICS,
+  JsonRpcError,
+  JsonRpcTransport,
+  formatJsonRpcDiagnosticWarning,
+  recordBoundedTransportWarning,
+  type JsonRpcErrorObject,
+  type JsonRpcNotificationMessage,
+  type JsonRpcRequestMessage,
+  type JsonRpcTransportDiagnostic,
+  type JsonRpcTransportDiagnosticKind,
+  type JsonRpcTransportOptions,
+  type StartRpcOptions,
+  type StartedRpcHandle,
+} from './json-rpc-transport.ts';
+
+export {
   AcpRpcError,
   AcpTransport,
   DEFAULT_ACP_RPC_TIMEOUT_MS,
   type AcpTransportOptions,
-  type JsonRpcErrorObject,
-  type JsonRpcNotificationMessage,
-  type JsonRpcRequestMessage,
-  type StartRpcOptions,
-  type StartedRpcHandle,
 } from './acp-transport.ts';
 
 export {
@@ -181,7 +193,11 @@ export {
   type CodexSpawnSpec,
 } from './codex-gpt-session.ts';
 
-export { listAllDesktopProjects } from './codex-gpt-connection.ts';
+export {
+  listAllDesktopProjects,
+  performCodexReadOnlyThreadRead,
+  type CodexReadOnlyThreadReadResult,
+} from './codex-gpt-connection.ts';
 
 export {
   DEFAULT_CODEX_PROBE_TIMEOUT_MS,

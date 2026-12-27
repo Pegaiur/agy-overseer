@@ -19,7 +19,13 @@ import {
   type StopEvidence,
 } from '@ovsr/protocol';
 import { STATIC_DRIVER_CAPABILITIES } from '@ovsr/drivers';
-import { createSignalsStore, foldPathKey, normalizeWinPath } from '@ovsr/platform';
+import {
+  INSTANCE_ID_HEADER,
+  PROFILE_HEADER,
+  createSignalsStore,
+  foldPathKey,
+  normalizeWinPath,
+} from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { CaseEngine, PeerInlineHub, SidecarService } from '@ovsr/sidecar';
 import { createSidecarHttpServer } from '../../packages/sidecar/src/http-server.ts';
@@ -509,7 +515,8 @@ test('Wave 2：真实 HTTP /v1/peer-ask 慢预检受 askDeadlineAt 封顶、客�
     });
     const slowRes = await slowAsk.response;
     const slowElapsed = Date.now() - t0;
-    assert.equal(slowRes.status, 500);
+    assert.equal(slowRes.status, 504);
+    assert.equal((slowRes.json['error'] as Record<string, unknown>)['code'], ERROR_CODES.DEADLINE_EXCEEDED);
     assert.equal((slowRes.json['error'] as Record<string, unknown>)['reason'], 'PEER_TIMEOUT');
     assert.ok(slowElapsed < 320, `绝对 askDeadlineAt 严禁把 150ms 预检叠加到 200ms 等待外，实测 ${slowElapsed}ms`);
     const adv1ChildId = ((slowRes.json['error'] as Record<string, unknown>)['details'] as Record<string, unknown>)[
@@ -598,6 +605,168 @@ test('Wave 2：真实 HTTP /v1/peer-ask 慢预检受 askDeadlineAt 封顶、客�
       }),
     );
     engine.disposeInlinePeerAsks();
+    await httpHandle.close();
+    await engine.disposeAll();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar HTTP 早退错误响应（403/404/409）统一经 serializeSidecarError 输出规范 retryable 信封', async () => {
+  const dir = makeTempDir('ovsr-http-err-env-');
+  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
+  const signals = createSignalsStore(path.join(dir, 'signals'));
+  const registry = makeRegistry([]);
+  const engine = new CaseEngine({
+    instanceId: 'sc-err-env',
+    runsDir: path.join(dir, 'runs'),
+    store,
+    signals,
+    drivers: registry,
+  });
+  let fakeBusy = false;
+  const service = new SidecarService({
+    engine,
+    store,
+    drivers: registry,
+    runsDir: path.join(dir, 'runs'),
+  });
+  const httpHandle = await createSidecarHttpServer({
+    host: '127.0.0.1',
+    port: 0,
+    instanceId: 'sc-err-env',
+    profile: 'next',
+    startedAt: new Date().toISOString(),
+    driverIds: [],
+    service,
+    getActivityCounts: () =>
+      fakeBusy
+        ? { activeRuns: 1, activeCases: 1, waitingCases: 0, inFlightTasks: 0 }
+        : engine.getActivityCounts(),
+    onDrainShutdown: async () => {},
+  });
+
+  const sendRaw = (
+    method: string,
+    urlPath: string,
+    headers: Record<string, string> = {},
+    body?: string,
+  ): Promise<{ status: number; json: Record<string, unknown> }> =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: httpHandle.port,
+          path: urlPath,
+          method,
+          headers: { host: `127.0.0.1:${httpHandle.port}`, ...headers },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              json: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+            });
+          });
+        },
+      );
+      req.on('error', reject);
+      if (body !== undefined) req.write(body);
+      req.end();
+    });
+
+  try {
+    const assertEnvelope = (json: Record<string, unknown>) => {
+      assert.equal(json['ok'], false);
+      assert.equal(json['instanceId'], 'sc-err-env');
+      assert.equal(json['profile'], 'next');
+      assert.equal(typeof json['ipcMajor'], 'number');
+    };
+
+    const r403 = await sendRaw('GET', '/v1/health', { origin: 'http://evil.local' });
+    assert.equal(r403.status, 403);
+    assertEnvelope(r403.json);
+    assert.deepEqual(r403.json['error'], {
+      code: ERROR_CODES.INVALID_INPUT,
+      message: '拒绝携带 Origin 头的请求。',
+      retryable: false,
+    });
+
+    const r409Inst = await sendRaw('GET', '/v1/health', {
+      [INSTANCE_ID_HEADER]: 'sc-other',
+    });
+    assert.equal(r409Inst.status, 409);
+    assertEnvelope(r409Inst.json);
+    const err409Inst = r409Inst.json['error'] as Record<string, unknown>;
+    assert.equal(err409Inst['code'], ERROR_CODES.INSTANCE_MISMATCH);
+    assert.equal(err409Inst['retryable'], false);
+
+    const r409Profile = await sendRaw('GET', '/v1/health', {
+      [PROFILE_HEADER]: 'release',
+    });
+    assert.equal(r409Profile.status, 409);
+    assertEnvelope(r409Profile.json);
+    const err409Profile = r409Profile.json['error'] as Record<string, unknown>;
+    assert.equal(err409Profile['code'], ERROR_CODES.INSTANCE_MISMATCH);
+    assert.equal(err409Profile['retryable'], false);
+
+    const r409Reload = await sendRaw(
+      'POST',
+      '/v1/admin/reload',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ ifInstanceId: 'sc-wrong' }),
+    );
+    assert.equal(r409Reload.status, 409);
+    assertEnvelope(r409Reload.json);
+    const err409Reload = r409Reload.json['error'] as Record<string, unknown>;
+    assert.equal(err409Reload['code'], ERROR_CODES.INSTANCE_MISMATCH);
+    assert.equal(err409Reload['retryable'], false);
+
+    fakeBusy = true;
+    const r409Busy = await sendRaw(
+      'POST',
+      '/v1/admin/reload',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ ifInstanceId: 'sc-err-env' }),
+    );
+    assert.equal(r409Busy.status, 409);
+    assertEnvelope(r409Busy.json);
+    const err409Busy = r409Busy.json['error'] as Record<string, unknown>;
+    assert.equal(err409Busy['code'], ERROR_CODES.BUSY);
+    assert.equal(err409Busy['reason'], 'sidecar_busy');
+    assert.equal(err409Busy['retryable'], false);
+    fakeBusy = false;
+
+    const r202Drain = await sendRaw(
+      'POST',
+      '/v1/admin/reload',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ ifInstanceId: 'sc-err-env' }),
+    );
+    assert.equal(r202Drain.status, 202);
+
+    const r409Draining = await sendRaw(
+      'POST',
+      '/v1/admin/reload',
+      { 'content-type': 'application/json' },
+      JSON.stringify({ ifInstanceId: 'sc-err-env' }),
+    );
+    assert.equal(r409Draining.status, 409);
+    assertEnvelope(r409Draining.json);
+    const err409Draining = r409Draining.json['error'] as Record<string, unknown>;
+    assert.equal(err409Draining['code'], ERROR_CODES.BUSY);
+    assert.equal(err409Draining['reason'], 'already_draining');
+    assert.equal(err409Draining['retryable'], false);
+
+    const r404 = await sendRaw('GET', '/v1/no-such-route');
+    assert.equal(r404.status, 404);
+    assertEnvelope(r404.json);
+    const err404 = r404.json['error'] as Record<string, unknown>;
+    assert.equal(err404['code'], ERROR_CODES.NOT_FOUND);
+    assert.equal(err404['retryable'], false);
+  } finally {
     await httpHandle.close();
     await engine.disposeAll();
     store.close();

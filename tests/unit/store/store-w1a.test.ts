@@ -589,7 +589,7 @@ test('单事务结算推进、生命周期迁移、未停稳强降 unknown 占�
     assert.equal(afterSendSettled.refunded, false);
     assert.equal(store.queryCaseStatus(sentRunSettled.caseId)?.remainingRuns, 0);
 
-    // P1 #6：带路径字符串的 invalid_action 结算，payload.exitFact 与 receipt.exitFact 均不得包含该路径
+    // P1 #6 & Wave 2 单轨：带路径字符串的 invalid_action 结算，仅落盘 exit（零旧 exitFact），且不得包含该路径
     const wsE = makeWs('C:/WorkE', 'git');
     const badActRun = store.startCase({
       requestId: 'req-e1',
@@ -612,21 +612,22 @@ test('单事务结算推进、生命周期迁移、未停稳强降 unknown 占�
       ovsrAction: { action: 'complete', outcome: 'C:/example/report.txt', valid: false },
     });
     assert.equal(badActSettled.caseState, 'waiting');
+    assert.equal(badActSettled.exit.class, 'needs_ruling');
     assert.equal(badActSettled.exit.reason, 'invalid_action');
+    assert.deepEqual(badActSettled.exit.anchor, { stage: 'single', sourceRunId: badActRun.runId });
     const detailE = store.queryCaseDetail(badActRun.caseId);
     const settleControl = detailE?.posts.find(
       (p) => p.kind === 'control' && p.payload['source'] === 'settlement',
     );
     assert.ok(settleControl);
-    const payloadExitFact = settleControl.payload['exitFact'] as Record<string, unknown>;
-    const receiptExitFact = settleControl.receipt?.['exitFact'] as Record<string, unknown>;
-    assert.equal(payloadExitFact['reason'], 'invalid_action');
-    assert.equal(payloadExitFact['action'], undefined);
-    assert.equal(payloadExitFact['outcome'], undefined);
-    assert.equal(receiptExitFact['action'], undefined);
-    assert.equal(receiptExitFact['outcome'], undefined);
-    assert.equal(JSON.stringify(payloadExitFact).includes('C:/example/report.txt'), false);
-    assert.equal(JSON.stringify(receiptExitFact).includes('C:/example/report.txt'), false);
+    assert.equal('exitFact' in settleControl.payload, false, 'payload_json 必须停写旧 exitFact');
+    assert.equal('exitFact' in (settleControl.receipt ?? {}), false, 'receipt_json 必须停写旧 exitFact');
+    const payloadExit = settleControl.payload['exit'] as Record<string, unknown>;
+    const receiptExit = settleControl.receipt?.['exit'] as Record<string, unknown>;
+    assert.equal(payloadExit['reason'], 'invalid_action');
+    assert.deepEqual(receiptExit, payloadExit);
+    assert.equal(JSON.stringify(payloadExit).includes('C:/example/report.txt'), false);
+    assert.equal(JSON.stringify(receiptExit).includes('C:/example/report.txt'), false);
   } finally {
     store.close();
   }

@@ -106,6 +106,14 @@ test('样本 A：旧 waiting 无 ExitFact + 已/未释放混合 unknown + 缺 pr
     // 插入已释放 unknown（run-rel）与未释放 unknown（run-open）；segment=2 不存在任何带 exit 的控制帖
     rawDb
       .prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, payload_json, created_at)
+         VALUES
+           (1, 'case-leg-a', 1, 'delivery', 'author', '{"effective":true}', ?),
+           (2, 'case-leg-a', 2, 'question', NULL, '{"stage":"review"}', ?)`,
+      )
+      .run(now, now);
+    rawDb
+      .prepare(
         `INSERT INTO runs (
            id, case_id, segment, trigger_post_id, member_id, workspace_id,
            adapter, purpose, access, instance_id,

@@ -54,7 +54,6 @@ function planProductionStageAdvance(
       reviewBasis: ctx.reviewBasis,
       sameAsPreviousDelivery: ctx.sameAsPreviousDelivery,
       cycle,
-      deliveryPostId: txCtx.deliveryPostId ?? undefined,
       broadcastPostId: tc.broadcastPostId,
     });
     if (decision.kind === 'peer_action') {

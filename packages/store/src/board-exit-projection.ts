@@ -1,4 +1,4 @@
-// packages/store/src/board-exit-projection.ts — 看板 Case 紧凑投影、异常出口批量触发 Run 归因与建议动作归一化
+// packages/store/src/board-exit-projection.ts — 看板 Case 紧凑投影、异常出口批量触发 Run 归因与单轨出点投影
 
 import type {
   BoardCaseExitProjection,
@@ -6,7 +6,6 @@ import type {
   CaseState,
   CaseTemplate,
 } from '@ovsr/protocol';
-import { normalizeBoardSuggestedActions } from '@ovsr/protocol/ui';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveCaseExitEnvelope, type CaseExitProjection } from './queries.ts';
 import {
@@ -50,12 +49,11 @@ interface PreparedCompactCase {
 }
 
 function extractCandidateTriggerRunId(rawExit: CaseExitProjection): string | undefined {
+  if (typeof rawExit.anchor.sourceRunId === 'string' && rawExit.anchor.sourceRunId.trim().length > 0) {
+    return rawExit.anchor.sourceRunId.trim();
+  }
   if (typeof rawExit.triggerRunId === 'string' && rawExit.triggerRunId.trim().length > 0) {
     return rawExit.triggerRunId.trim();
-  }
-  const anchor = rawExit.anchor as { readonly sourceRunId?: unknown } | undefined;
-  if (typeof anchor?.sourceRunId === 'string' && anchor.sourceRunId.trim().length > 0) {
-    return anchor.sourceRunId.trim();
   }
   return undefined;
 }
@@ -260,7 +258,6 @@ function finalizeCompactCase(
 
   let boardExit: BoardCaseExitProjection | null = null;
   if (rawExit && state !== 'running') {
-    const effectiveUnresolved = rawExit.unresolvedRunIds ?? unresolvedRunIds;
     const triggerAttribution = resolveTriggerRunAttribution({
       db,
       caseId,
@@ -269,19 +266,14 @@ function finalizeCompactCase(
       triggerRunMap,
     });
     boardExit = {
-      class: rawExit.class ?? rawExit.exitClass,
+      class: rawExit.class,
       reason: rawExit.reason,
-      ...(rawExit.anchor !== undefined
-        ? { anchor: rawExit.anchor as unknown as Readonly<Record<string, unknown>> }
-        : {}),
-      segment: rawExit.segment ?? segment,
-      revision: rawExit.revision ?? revision,
-      activeRunCount: rawExit.activeRunCount ?? activeRunCount,
-      unresolvedRunIds: effectiveUnresolved,
-      suggestedActions: normalizeBoardSuggestedActions(
-        rawExit.suggestedActions,
-        effectiveUnresolved,
-      ),
+      anchor: rawExit.anchor as unknown as Readonly<Record<string, unknown>>,
+      segment: rawExit.segment,
+      revision: rawExit.revision,
+      activeRunCount: rawExit.activeRunCount,
+      unresolvedRunIds: rawExit.unresolvedRunIds,
+      suggestedActions: rawExit.suggestedActions,
       ...triggerAttribution,
     };
   }

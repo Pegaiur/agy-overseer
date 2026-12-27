@@ -45,6 +45,8 @@ export interface ArtifactBufferState {
   readonly hidden: boolean;
   readonly loading: boolean;
   readonly error: string | null;
+  /** 加载中缓存槽对应的请求凭据对象身份，用于拦截跨 reset 或会话重置后的迟到回写。 */
+  readonly loadToken?: object;
 }
 
 export interface BoardState {
@@ -85,6 +87,8 @@ export interface BoardState {
   loadingMoreRuns: boolean;
   loadingMoreCases: boolean;
   errorBanner: string | null;
+  /** true 表示当前 errorBanner 为写后待核实指引（静默轮询及其关联详情刷新与非显式引导快照不得覆盖或清除；显式关闭、手动刷新、筛选/分页或后续写动作时重置）。 */
+  errorBannerSticky: boolean;
   detailError: string | null;
   statusBanner: string | null;
   runs: BoardRunProjection[];
@@ -163,6 +167,7 @@ export function createInitialBoardState(): BoardState {
     loadingMoreRuns: false,
     loadingMoreCases: false,
     errorBanner: null,
+    errorBannerSticky: false,
     detailError: null,
     statusBanner: null,
     runs: [],
@@ -197,6 +202,16 @@ export function createInitialBoardState(): BoardState {
 export function bumpBoardStateVersion(state: BoardState): number {
   state.stateVersion += 1;
   return state.stateVersion;
+}
+
+/** 单点维护错误提示条与粘滞位：空值恒清零粘滞位，非粘滞赋值绝不残留历史粘滞状态。 */
+export function setBoardErrorBanner(
+  state: BoardState,
+  message: string | null,
+  sticky = false,
+): void {
+  state.errorBanner = message;
+  state.errorBannerSticky = message !== null && sticky;
 }
 
 /** 统一清空双侧分页尾页状态并推进分页代次，令在途迟到尾页自动作废。 */
@@ -242,6 +257,7 @@ export function resetBoardSessionState(state: BoardState): void {
   state.originCaseId = null;
   state.originCaseTab = null;
   state.detailError = null;
+  setBoardErrorBanner(state, null);
   state.unknownLoadedOnly = false;
   state.attachedContext = null;
   state.pendingContextDraft = null;

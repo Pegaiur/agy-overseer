@@ -28,10 +28,13 @@ import {
   assertRequiredString,
   buildMcpErrorResult,
   buildMcpSuccessResult,
+  defaultNextActionForError,
+  projectErrorToMcpBranch,
   wrapBusinessError,
   type McpToolCallResult,
   type McpToolErrorEnvelope,
   type McpToolSuccessEnvelope,
+  type WrapBusinessErrorOptions,
 } from './validation-primitives.ts';
 
 export {
@@ -47,10 +50,13 @@ export {
   assertRequiredString,
   buildMcpErrorResult,
   buildMcpSuccessResult,
+  defaultNextActionForError,
+  projectErrorToMcpBranch,
   wrapBusinessError,
   type McpToolCallResult,
   type McpToolErrorEnvelope,
   type McpToolSuccessEnvelope,
+  type WrapBusinessErrorOptions,
 };
 
 const WORKSPACE_OPTION_KEYS = new Set(['mode', 'workspaceId', 'scope']);

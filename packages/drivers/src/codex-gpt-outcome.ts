@@ -2,7 +2,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DriverRunOutcomePort, StopEvidence } from '@ovsr/protocol';
+import {
+  resolveUnsettledStopReason,
+  type DriverRunOutcomePort,
+  type StopEvidence,
+} from '@ovsr/protocol';
 import {
   foldPathKey,
   isStopEvidenceSettled,
@@ -146,7 +150,7 @@ export function finalizeCodexSessionOutcome(params: {
     return {
       ...baseOutcome,
       status: 'unknown',
-      reason: unsettledEvidence.residualRisk ?? 'process_exit_unverified',
+      reason: resolveUnsettledStopReason({ residualRisk: unsettledEvidence.residualRisk }),
       preStartBlocked: undefined,
       stopEvidence: unsettledEvidence,
       result: {

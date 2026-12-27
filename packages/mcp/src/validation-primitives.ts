@@ -53,7 +53,7 @@ export function buildMcpErrorResult(branch: McpErrorResultBranch): McpToolCallRe
   };
 }
 
-function defaultNextActionForError(code: ErrorCode): string {
+export function defaultNextActionForError(code: ErrorCode, requestId?: string): string {
   switch (code) {
     case ERROR_CODES.WORKSPACE_REQUIRED:
       return 'provide_workspace';
@@ -62,10 +62,15 @@ function defaultNextActionForError(code: ErrorCode): string {
     case ERROR_CODES.BUSY:
       return 'wait';
     case ERROR_CODES.REQUEST_CONFLICT:
-    case ERROR_CODES.WRITE_UNCERTAIN:
       return 'query_request';
+    case ERROR_CODES.WRITE_UNCERTAIN:
+      return typeof requestId === 'string' && requestId.trim().length > 0
+        ? 'query_request'
+        : 'query_status';
     case ERROR_CODES.STALE_CONTROL:
     case ERROR_CODES.INSTANCE_MISMATCH:
+    case ERROR_CODES.DEADLINE_EXCEEDED:
+    case ERROR_CODES.CANCELLED:
       return 'query_status';
     case ERROR_CODES.SIDECAR_OFFLINE:
     case ERROR_CODES.SIDECAR_UNAVAILABLE:
@@ -84,20 +89,90 @@ function extractStringArray(value: unknown): readonly string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-export function wrapBusinessError(err: unknown): McpToolCallResult {
+export interface WrapBusinessErrorOptions {
+  /** 该操作是否具备可查 requestId（/v1/peer-ask 与 open_scene 为 false，严禁生成 query_request / retry 或伪造 requestId）。 */
+  readonly hasQueryableRequestId?: boolean;
+}
+
+const NON_RETRYABLE_STATUS_REASONS: ReadonlySet<string> = new Set([
+  'PEER_TIMEOUT',
+  'PARENT_STOPPED',
+  'PEER_CANCELLED',
+  'peer_client_disconnected',
+]);
+
+function resolveSafeNextAction(params: {
+  readonly code: ErrorCode;
+  readonly rawReason?: string;
+  readonly detailsNext?: string;
+  readonly requestId?: string;
+  readonly hasQueryableRequestId: boolean;
+}): string {
+  const { code, rawReason, detailsNext, requestId, hasQueryableRequestId } = params;
+  const hasRealRequestId =
+    hasQueryableRequestId && typeof requestId === 'string' && requestId.trim().length > 0;
+
+  if (code === ERROR_CODES.WRITE_UNCERTAIN) {
+    return hasRealRequestId ? 'query_request' : 'query_status';
+  }
+  if (
+    code === ERROR_CODES.DEADLINE_EXCEEDED ||
+    code === ERROR_CODES.CANCELLED ||
+    (rawReason !== undefined && NON_RETRYABLE_STATUS_REASONS.has(rawReason))
+  ) {
+    return 'query_status';
+  }
+  const candidate =
+    detailsNext ?? defaultNextActionForError(code, hasRealRequestId ? requestId : undefined);
+  if (
+    candidate === 'query_request' &&
+    (!hasQueryableRequestId || (!hasRealRequestId && code !== ERROR_CODES.REQUEST_CONFLICT))
+  ) {
+    return 'query_status';
+  }
+  if (!hasQueryableRequestId && candidate === 'retry') {
+    return 'query_status';
+  }
+  return candidate;
+}
+
+/** 单源公开 14 字段 MCP 错误分支投影（统一工具业务错、-32001 防递归与 -32000 兜底出口）。 */
+export function projectErrorToMcpBranch(
+  err: unknown,
+  options: WrapBusinessErrorOptions = {},
+): McpErrorResultBranch {
+  const hasQueryableRequestId = options.hasQueryableRequestId ?? true;
   if (err instanceof ContractError) {
     const details = err.details ?? {};
-    const branch = buildMcpErrorResultBranch({
+    const rawRequestId =
+      typeof details['requestId'] === 'string' && details['requestId'].trim().length > 0
+        ? details['requestId'].trim()
+        : undefined;
+    const requestId = hasQueryableRequestId ? rawRequestId : undefined;
+    const rawReason =
+      err.reason ??
+      (typeof details['reason'] === 'string' && details['reason'].length > 0
+        ? details['reason']
+        : undefined);
+    // 公开投影层对 WRITE_UNCERTAIN 强制统一规范 reason = 'write_uncertain'（内部 ContractError.reason 保留原始诊断）
+    const publicReason =
+      err.code === ERROR_CODES.WRITE_UNCERTAIN ? 'write_uncertain' : rawReason;
+    const detailsNext =
+      typeof details['next'] === 'string' && details['next'].trim().length > 0
+        ? details['next'].trim()
+        : undefined;
+    return buildMcpErrorResultBranch({
       code: err.code,
       message: err.message,
-      next:
-        typeof details['next'] === 'string' && details['next'].trim().length > 0
-          ? details['next'].trim()
-          : defaultNextActionForError(err.code),
-      requestId: typeof details['requestId'] === 'string' ? details['requestId'] : undefined,
-      reason:
-        err.reason ??
-        (typeof details['reason'] === 'string' ? details['reason'] : undefined),
+      next: resolveSafeNextAction({
+        code: err.code,
+        rawReason,
+        detailsNext,
+        requestId,
+        hasQueryableRequestId,
+      }),
+      requestId,
+      reason: publicReason,
       projectId: typeof details['projectId'] === 'string' ? details['projectId'] : undefined,
       checkoutRoot:
         typeof details['checkoutRoot'] === 'string' ? details['checkoutRoot'] : undefined,
@@ -109,15 +184,20 @@ export function wrapBusinessError(err: unknown): McpToolCallResult {
       suggestedActions: extractStringArray(details['suggestedActions']),
       unresolvedRunIds: extractStringArray(details['unresolvedRunIds']),
     });
-    return buildMcpErrorResult(branch);
   }
 
-  const branch = buildMcpErrorResultBranch({
+  return buildMcpErrorResultBranch({
     code: ERROR_CODES.INTERNAL_ERROR,
     message: err instanceof Error ? err.message : String(err),
-    next: 'retry',
+    next: hasQueryableRequestId ? 'retry' : 'query_status',
   });
-  return buildMcpErrorResult(branch);
+}
+
+export function wrapBusinessError(
+  err: unknown,
+  options?: WrapBusinessErrorOptions,
+): McpToolCallResult {
+  return buildMcpErrorResult(projectErrorToMcpBranch(err, options));
 }
 
 export function assertPlainObject(

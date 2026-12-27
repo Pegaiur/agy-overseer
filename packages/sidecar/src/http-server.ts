@@ -6,10 +6,11 @@ import {
   ERROR_CODES,
   IPC_MAJOR,
   OVERSEER_VERSION,
+  serializeSidecarError,
   type ErrorCode,
   type PluginProfile,
 } from '@ovsr/protocol';
-import { INSTANCE_ID_HEADER, PROFILE_HEADER } from '@ovsr/platform';
+import { INSTANCE_ID_HEADER, PROFILE_HEADER, type SidecarDiagnosticEntry } from '@ovsr/platform';
 import { STORE_SCHEMA_VERSION } from '@ovsr/store';
 import type { EngineActivityCounts } from './case-engine.ts';
 import type { SidecarCallRequest, SidecarService } from './service.ts';
@@ -34,6 +35,7 @@ export interface SidecarHttpServerOptions {
   readonly driverIds: readonly string[];
   readonly service: SidecarService;
   readonly getActivityCounts: () => EngineActivityCounts;
+  readonly getDiagnostics?: () => readonly SidecarDiagnosticEntry[];
   readonly onPeerAsk?: (
     body: Record<string, unknown>,
     ctx: { readonly signal: AbortSignal },
@@ -53,7 +55,7 @@ function isLoopbackAddress(remoteAddress: string | undefined): boolean {
   return remoteAddress === '127.0.0.1' || remoteAddress === '::ffff:127.0.0.1';
 }
 
-function mapContractErrorToHttpStatus(code: ErrorCode): number {
+export function mapContractErrorToHttpStatus(code: ErrorCode): number {
   switch (code) {
     case ERROR_CODES.INVALID_INPUT:
     case ERROR_CODES.INVALID_ARGUMENT:
@@ -66,12 +68,15 @@ function mapContractErrorToHttpStatus(code: ErrorCode): number {
     case ERROR_CODES.STALE_CONTROL:
     case ERROR_CODES.BUSY:
     case ERROR_CODES.INSTANCE_MISMATCH:
+    case ERROR_CODES.CANCELLED:
       return 409;
     case ERROR_CODES.TOO_LARGE:
       return 413;
     case ERROR_CODES.SIDECAR_OFFLINE:
     case ERROR_CODES.SIDECAR_UNAVAILABLE:
       return 503;
+    case ERROR_CODES.DEADLINE_EXCEEDED:
+      return 504;
     case ERROR_CODES.UNSUPPORTED:
     case ERROR_CODES.DRIVER_UNAVAILABLE:
     case ERROR_CODES.RECURSION_BLOCKED:
@@ -175,6 +180,19 @@ export async function createSidecarHttpServer(
     res.end(JSON.stringify(payload));
   };
 
+  const sendError = (res: http.ServerResponse, err: unknown, explicitStatus?: number): void => {
+    const statusCode =
+      explicitStatus ??
+      (err instanceof ContractError ? mapContractErrorToHttpStatus(err.code) : 500);
+    sendJson(res, statusCode, {
+      ok: false,
+      instanceId,
+      profile,
+      ipcMajor: IPC_MAJOR,
+      error: serializeSidecarError(err),
+    });
+  };
+
   const triggerShutdownOnce = (): void => {
     if (shutdownTriggered) return;
     shutdownTriggered = true;
@@ -246,39 +264,33 @@ export async function createSidecarHttpServer(
   async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     // 1. 强校验本地回环地址、拒绝 Origin、强校验 Host: 127.0.0.1:<port>
     if (!isLoopbackAddress(req.socket.remoteAddress)) {
-      sendJson(res, 403, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: { code: ERROR_CODES.INVALID_INPUT, message: '仅允许 127.0.0.1 回环地址访问。' },
-      });
+      sendError(
+        res,
+        new ContractError(ERROR_CODES.INVALID_INPUT, '仅允许 127.0.0.1 回环地址访问。'),
+        403,
+      );
       return;
     }
 
     if (req.headers['origin'] !== undefined) {
-      sendJson(res, 403, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: { code: ERROR_CODES.INVALID_INPUT, message: '拒绝携带 Origin 头的请求。' },
-      });
+      sendError(
+        res,
+        new ContractError(ERROR_CODES.INVALID_INPUT, '拒绝携带 Origin 头的请求。'),
+        403,
+      );
       return;
     }
 
     const expectedHost = `127.0.0.1:${boundPort}`;
     if (req.headers['host'] !== expectedHost) {
-      sendJson(res, 403, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: {
-          code: ERROR_CODES.INVALID_INPUT,
-          message: `非法 Host 头：期望 ${expectedHost}，收到 ${String(req.headers['host'])}。`,
-        },
-      });
+      sendError(
+        res,
+        new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `非法 Host 头：期望 ${expectedHost}，收到 ${String(req.headers['host'])}。`,
+        ),
+        403,
+      );
       return;
     }
 
@@ -289,30 +301,26 @@ export async function createSidecarHttpServer(
     const requestedProfile = Array.isArray(headerProfile) ? headerProfile[0] : headerProfile;
 
     if (requestedInstanceId !== undefined && requestedInstanceId !== instanceId) {
-      sendJson(res, 409, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: {
-          code: ERROR_CODES.INSTANCE_MISMATCH,
-          message: `instanceId 不匹配：期望 ${instanceId}，收到 ${requestedInstanceId}。`,
-        },
-      });
+      sendError(
+        res,
+        new ContractError(
+          ERROR_CODES.INSTANCE_MISMATCH,
+          `instanceId 不匹配：期望 ${instanceId}，收到 ${requestedInstanceId}。`,
+        ),
+        409,
+      );
       return;
     }
 
     if (requestedProfile !== undefined && requestedProfile !== profile) {
-      sendJson(res, 409, {
-        ok: false,
-        instanceId,
-        profile,
-        ipcMajor: IPC_MAJOR,
-        error: {
-          code: ERROR_CODES.INSTANCE_MISMATCH,
-          message: `profile 通道不匹配：当前为 ${profile}，收到 ${requestedProfile}。`,
-        },
-      });
+      sendError(
+        res,
+        new ContractError(
+          ERROR_CODES.INSTANCE_MISMATCH,
+          `profile 通道不匹配：当前为 ${profile}，收到 ${requestedProfile}。`,
+        ),
+        409,
+      );
       return;
     }
 
@@ -322,6 +330,7 @@ export async function createSidecarHttpServer(
     if (req.method === 'GET' && (urlPath === '/v1/health' || urlPath === '/health')) {
       if (!draining) armIdleTimer();
       const counts = getActivityCounts();
+      const diagnostics = options.getDiagnostics?.();
       sendJson(res, 200, {
         ok: true,
         ready: !draining,
@@ -331,6 +340,7 @@ export async function createSidecarHttpServer(
         waitingCases: counts.waitingCases,
         ipcMajor: IPC_MAJOR,
         features: SIDECAR_FEATURES,
+        ...(diagnostics && diagnostics.length > 0 ? { diagnostics } : {}),
         version: OVERSEER_VERSION,
         instanceId,
         profile,
@@ -354,45 +364,35 @@ export async function createSidecarHttpServer(
           err instanceof ContractError
             ? err
             : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
-        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
-        });
+        sendError(res, ce);
         return;
       }
 
       if (typeof body['ifInstanceId'] !== 'string' || body['ifInstanceId'] !== instanceId) {
-        sendJson(res, 409, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INSTANCE_MISMATCH,
-            message: `reload ifInstanceId 缺失或不匹配：期望 ${instanceId}，收到 ${String(body['ifInstanceId'])}。`,
-          },
-        });
+        sendError(
+          res,
+          new ContractError(
+            ERROR_CODES.INSTANCE_MISMATCH,
+            `reload ifInstanceId 缺失或不匹配：期望 ${instanceId}，收到 ${String(body['ifInstanceId'])}。`,
+          ),
+          409,
+        );
         return;
       }
 
       if (!tryEnterAtomicDrain(1)) {
         const counts = getActivityCounts();
-        sendJson(res, 409, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.BUSY,
-            message: draining
+        sendError(
+          res,
+          new ContractError(
+            ERROR_CODES.BUSY,
+            draining
               ? 'Sidecar 正在排空中，拒绝重复 reload。'
               : `Sidecar 仍有活跃请求或任务（http=${activeHttpRequests}, runs=${counts.activeRuns}），暂无法排空。`,
-            reason: draining ? 'already_draining' : 'sidecar_busy',
-          },
-        });
+            { reason: draining ? 'already_draining' : 'sidecar_busy' },
+          ),
+          409,
+        );
         return;
       }
 
@@ -422,31 +422,24 @@ export async function createSidecarHttpServer(
     // 5. POST /v1/peer-ask（轮内 peer-mcp 专用通道，完全脱离父 Run #runQueues）
     if (req.method === 'POST' && urlPath === '/v1/peer-ask') {
       if (draining) {
-        sendJson(res, 503, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.SIDECAR_OFFLINE,
-            message: 'Sidecar 正在排空关闭，未受理轮内问询。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.SIDECAR_OFFLINE, 'Sidecar 正在排空关闭，未受理轮内问询。', {
             reason: 'draining',
-          },
-        });
+            retryable: true,
+          }),
+          503,
+        );
         return;
       }
       if (!options.onPeerAsk) {
-        sendJson(res, 501, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.UNSUPPORTED,
-            message: '当前 Sidecar 未启用轮内 peer-ask 通道。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.UNSUPPORTED, '当前 Sidecar 未启用轮内 peer-ask 通道。', {
             reason: 'peer_ask_unsupported',
-          },
-        });
+          }),
+          501,
+        );
         return;
       }
 
@@ -459,13 +452,7 @@ export async function createSidecarHttpServer(
           err instanceof ContractError
             ? err
             : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
-        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
-        });
+        sendError(res, ce);
         return;
       }
 
@@ -488,31 +475,7 @@ export async function createSidecarHttpServer(
         }
       } catch (err) {
         if (!res.writableEnded && !res.destroyed) {
-          if (err instanceof ContractError) {
-            sendJson(res, mapContractErrorToHttpStatus(err.code), {
-              ok: false,
-              instanceId,
-              profile,
-              ipcMajor: IPC_MAJOR,
-              error: {
-                code: err.code,
-                message: err.message,
-                ...(err.reason ? { reason: err.reason } : {}),
-                ...(err.details ? { details: err.details } : {}),
-              },
-            });
-          } else {
-            sendJson(res, 500, {
-              ok: false,
-              instanceId,
-              profile,
-              ipcMajor: IPC_MAJOR,
-              error: {
-                code: ERROR_CODES.INTERNAL_ERROR,
-                message: err instanceof Error ? err.message : String(err),
-              },
-            });
-          }
+          sendError(res, err);
         }
       } finally {
         res.off('close', onResClose);
@@ -523,17 +486,14 @@ export async function createSidecarHttpServer(
     // 6. POST /v1/call
     if (req.method === 'POST' && urlPath === '/v1/call') {
       if (draining) {
-        sendJson(res, 503, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.SIDECAR_OFFLINE,
-            message: 'Sidecar 正在排空关闭，未受理该请求。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.SIDECAR_OFFLINE, 'Sidecar 正在排空关闭，未受理该请求。', {
             reason: 'draining',
-          },
-        });
+            retryable: true,
+          }),
+          503,
+        );
         return;
       }
 
@@ -546,28 +506,18 @@ export async function createSidecarHttpServer(
           err instanceof ContractError
             ? err
             : new ContractError(ERROR_CODES.INVALID_INPUT, String(err));
-        sendJson(res, mapContractErrorToHttpStatus(ce.code), {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: { code: ce.code, message: ce.message, ...(ce.reason ? { reason: ce.reason } : {}) },
-        });
+        sendError(res, ce);
         return;
       }
 
       if (typeof body['op'] !== 'string' || body['op'].trim().length === 0) {
-        sendJson(res, 400, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INVALID_INPUT,
-            message: 'POST /v1/call 必须提供非空字符串 op。',
+        sendError(
+          res,
+          new ContractError(ERROR_CODES.INVALID_INPUT, 'POST /v1/call 必须提供非空字符串 op。', {
             reason: 'missing_op',
-          },
-        });
+          }),
+          400,
+        );
         return;
       }
 
@@ -595,45 +545,16 @@ export async function createSidecarHttpServer(
           data,
         });
       } catch (err) {
-        if (err instanceof ContractError) {
-          sendJson(res, mapContractErrorToHttpStatus(err.code), {
-            ok: false,
-            instanceId,
-            profile,
-            ipcMajor: IPC_MAJOR,
-            error: {
-              code: err.code,
-              message: err.message,
-              ...(err.reason ? { reason: err.reason } : {}),
-              ...(err.details ? { details: err.details } : {}),
-            },
-          });
-          return;
-        }
-        sendJson(res, 500, {
-          ok: false,
-          instanceId,
-          profile,
-          ipcMajor: IPC_MAJOR,
-          error: {
-            code: ERROR_CODES.INTERNAL_ERROR,
-            message: err instanceof Error ? err.message : String(err),
-          },
-        });
+        sendError(res, err);
       }
       return;
     }
 
-    sendJson(res, 404, {
-      ok: false,
-      instanceId,
-      profile,
-      ipcMajor: IPC_MAJOR,
-      error: {
-        code: ERROR_CODES.NOT_FOUND,
-        message: `未知路由：${req.method ?? 'UNKNOWN'} ${urlPath}`,
-      },
-    });
+    sendError(
+      res,
+      new ContractError(ERROR_CODES.NOT_FOUND, `未知路由：${req.method ?? 'UNKNOWN'} ${urlPath}`),
+      404,
+    );
   }
 
   await new Promise<void>((resolve, reject) => {

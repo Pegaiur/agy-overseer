@@ -2,10 +2,14 @@
 
 import {
   normalizeLegacyProtocolReason,
+  parseProtocolExitFact,
+  upgradeLegacyExitFactToProtocol,
+  type CaseState,
   type ProtocolExitFact,
   type TurnStage,
 } from '@ovsr/protocol';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
 
 export interface LatestExitControlFields {
   readonly rawProtocolExit: unknown;
@@ -225,4 +229,169 @@ export function normalizeLegacyProtocolExitFactRead(
         : {}),
     },
   };
+}
+
+/** 校验并解析真实有效交付 Post ID（防范历史计数式 current_v 被误升格为其他帖 ID）。 */
+function resolveVerifiedDeliveryPostId(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  currentV: number | undefined,
+): number | undefined {
+  if (!currentV || currentV <= 0) return undefined;
+  const byId = db
+    .prepare(`SELECT id, payload_json FROM posts WHERE id = ? AND case_id = ? AND kind = 'delivery'`)
+    .get(currentV, caseId) as { id: number; payload_json: string } | undefined;
+  if (byId && isEffectiveDeliveryPayload(parseJsonObject(byId.payload_json))) {
+    return byId.id;
+  }
+  const rows = db
+    .prepare(
+      `SELECT p.id, p.payload_json, r.status AS run_status
+       FROM posts p
+       LEFT JOIN runs r ON r.id = p.source_run_id
+       WHERE p.case_id = ? AND p.kind = 'delivery'
+       ORDER BY p.id DESC`,
+    )
+    .all(caseId) as Array<{ id: number; payload_json: string; run_status: string | null }>;
+  for (const r of rows) {
+    if (!isEffectiveDeliveryPayload(parseJsonObject(r.payload_json))) continue;
+    if (r.run_status !== null && r.run_status !== 'completed') continue;
+    return r.id;
+  }
+  return undefined;
+}
+
+/** 校验并解析真实征询帖 Post ID（防范历史计数式 current_q 被误升格为非征询帖 ID）。 */
+function resolveVerifiedSolicitPostId(
+  db: SqliteDatabaseLike,
+  caseId: string,
+  segment: number,
+  currentQ: number | undefined,
+): number | undefined {
+  if (!currentQ || currentQ <= 0) return undefined;
+  const byId = db
+    .prepare(`SELECT id FROM posts WHERE id = ? AND case_id = ? AND kind = 'question'`)
+    .get(currentQ, caseId) as { id: number } | undefined;
+  if (byId) return byId.id;
+  const segRow = db
+    .prepare(
+      `SELECT id FROM posts WHERE case_id = ? AND segment = ? AND kind = 'question' ORDER BY id DESC LIMIT 1`,
+    )
+    .get(caseId, segment) as { id: number } | undefined;
+  if (segRow) return segRow.id;
+  const caseRow = db
+    .prepare(`SELECT id FROM posts WHERE case_id = ? AND kind = 'question' ORDER BY id DESC LIMIT 1`)
+    .get(caseId) as { id: number } | undefined;
+  return caseRow?.id;
+}
+
+/**
+ * 单轨解析本段规范 ProtocolExitFact（读边界不改写历史 SQLite JSON）：
+ * 1. 优先解析新结构 exit（历史 review_completed / rework_completed 仍经读边界核验归一化）；
+ * 2. 兼容升格历史 exitFact 仅在读边界经 upgradeLegacyExitFactToProtocol 转为 ProtocolExitFact；
+ * 3. 无退出控制帖时分别按 waiting / closed 兜底生成规范 ProtocolExitFact。
+ */
+export function resolveNormalizedSegmentExitFact(
+  db: SqliteDatabaseLike,
+  params: {
+    readonly caseId: string;
+    readonly segment: number;
+    readonly caseState: CaseState;
+    readonly caseReason: string | null;
+    readonly currentV?: number;
+    readonly currentQ?: number;
+    readonly resolveFallbackTurn: () => { readonly stage: TurnStage; readonly cycle?: number };
+    readonly preloadedExitFields?: LatestExitControlFields | null;
+  },
+): ProtocolExitFact | null {
+  if (params.caseState === 'running') return null;
+  const exitFields =
+    params.preloadedExitFields !== undefined
+      ? params.preloadedExitFields
+      : loadLatestSegmentExitControlFields(db, params.caseId, params.segment);
+  const deliveryPostId = resolveVerifiedDeliveryPostId(db, params.caseId, params.currentV);
+  const solicitPostId = resolveVerifiedSolicitPostId(
+    db,
+    params.caseId,
+    params.segment,
+    params.currentQ,
+  );
+
+  if (exitFields?.rawProtocolExit !== undefined) {
+    const parsedProto = parseProtocolExitFact(exitFields.rawProtocolExit);
+    if (parsedProto) {
+      if (parsedProto.reason === 'review_completed' || parsedProto.reason === 'rework_completed') {
+        return normalizeLegacyProtocolExitFactRead(db, {
+          caseId: params.caseId,
+          segment: params.segment,
+          reason: parsedProto.reason,
+          stage: parsedProto.anchor.stage,
+          currentQ: solicitPostId,
+          deliveryPostId,
+          solicitPostId,
+          broadcastPostId: parsedProto.anchor.broadcastPostId,
+          existingAnchor: parsedProto.anchor,
+        });
+      }
+      return parsedProto;
+    }
+  }
+
+  if (exitFields?.rawLegacyExit !== undefined) {
+    const rawObj =
+      exitFields.rawLegacyExit &&
+      typeof exitFields.rawLegacyExit === 'object' &&
+      !Array.isArray(exitFields.rawLegacyExit)
+        ? (exitFields.rawLegacyExit as Record<string, unknown>)
+        : null;
+    if (rawObj && typeof rawObj['reason'] === 'string' && rawObj['reason'].length > 0) {
+      const rawReason = rawObj['reason'];
+      const fallbackTurn = params.resolveFallbackTurn();
+      const stage = inferLegacyStageFromReason(rawReason) ?? fallbackTurn.stage;
+      const approveCheck =
+        rawReason === 'review_completed'
+          ? checkGatherAllExplicitlyApproved(
+              db,
+              params.caseId,
+              params.segment,
+              undefined,
+              solicitPostId,
+            )
+          : { broadcastPostId: undefined, allApproved: false };
+      return upgradeLegacyExitFactToProtocol({
+        rawExit: rawObj,
+        caseReason: rawReason,
+        stage,
+        isClosed: params.caseState === 'closed',
+        allReviewersExplicitlyApproved: approveCheck.allApproved,
+        cycle: fallbackTurn.cycle,
+        deliveryPostId,
+        solicitPostId,
+        broadcastPostId: approveCheck.broadcastPostId,
+      });
+    }
+  }
+
+  const fallbackTurn = params.resolveFallbackTurn();
+  const stage = inferLegacyStageFromReason(params.caseReason) ?? fallbackTurn.stage;
+  if (params.caseState === 'closed') {
+    return upgradeLegacyExitFactToProtocol({
+      caseReason: params.caseReason,
+      stage,
+      isClosed: true,
+      cycle: fallbackTurn.cycle,
+      deliveryPostId,
+      solicitPostId,
+    });
+  }
+  return normalizeLegacyProtocolExitFactRead(db, {
+    caseId: params.caseId,
+    segment: params.segment,
+    reason: params.caseReason,
+    stage,
+    currentQ: solicitPostId,
+    deliveryPostId,
+    solicitPostId,
+    fallbackCycle: fallbackTurn.cycle,
+  });
 }

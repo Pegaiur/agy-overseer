@@ -1,16 +1,18 @@
 // packages/protocol/src/settlement.ts — 纯 single 结算推进决策函数（供 @ovsr/store 事务内同步调用）
 
-import {
-  buildExitEnvelope,
-  buildExitFact,
-  isExitFactAction,
-  isExitFactOutcome,
-  type CaseState,
-  type ExitClass,
-  type ExitEnvelope,
-  type ExitFact,
-  type TerminalRunStatus,
-} from './domain.ts';
+import type { CaseState, ExitClass, TerminalRunStatus } from './domain.ts';
+import { buildProtocolExitFact, type ProtocolExitFact } from './exit-boundary.ts';
+
+const VALID_SINGLE_ACTIONS: ReadonlySet<string> = new Set([
+  'complete',
+  'ask_human',
+  'approve',
+  'changes_requested',
+  'ask_peer',
+  'continue',
+]);
+
+const VALID_SINGLE_OUTCOMES: ReadonlySet<string> = new Set(['changed', 'no_change']);
 
 export interface ParsedOvsrAction {
   readonly action?: string;
@@ -22,11 +24,13 @@ export interface ParsedOvsrAction {
 
 export interface SingleSettlementDecisionInput {
   readonly runId?: string;
+  readonly memberId?: string;
   readonly runStatus: TerminalRunStatus;
   readonly runReason?: string | null;
   readonly ovsrAction?: ParsedOvsrAction | null;
   readonly stoppedDuringSettlement?: boolean;
-  readonly unresolvedRunIds?: readonly string[];
+  readonly deliveryPostId?: number;
+  readonly questionPostId?: number;
 }
 
 export interface SingleSettlementDecision {
@@ -34,32 +38,40 @@ export interface SingleSettlementDecision {
   readonly controlAction: 'close' | 'pause';
   readonly exitClass: ExitClass;
   readonly reason: string;
-  readonly exitFact: ExitFact;
-  readonly exitEnvelope: ExitEnvelope;
+  readonly exit: ProtocolExitFact;
+  readonly stoppedDuringSettlement?: boolean;
 }
 
 /**
  * 纯 single 结算推进决策（零副作用、无 I/O，供 @ovsr/store 事务内同步执行）：
  * - completed 无动作或合法 complete -> closed / converged / single_completed（即使结算期间收到停止仍可关闭）
- * - unknown 优先于 stoppedDuringSettlement -> 恒落 waiting / fault / run_unknown（保留 stoppedDuringSettlement 标记与 unresolvedRunIds）
+ * - unknown 优先于 stoppedDuringSettlement -> 恒落 waiting / fault / run_unknown（保留 stoppedDuringSettlement 标记）
  * - 结算期间收到停止（非合法完成且非 unknown）-> 保留真实终态，Case 落 waiting / interrupted / stopped_during_settlement
  * - cancelled + cancelled_before_send -> closed / interrupted / cancelled_before_send
- * - completed + ask_human -> waiting / needs_ruling / ask_human
- * - completed + 动作无效 -> waiting / needs_ruling / invalid_action（剥离原始 action/outcome）
+ * - completed + ask_human -> waiting / needs_ruling / ask_human（关联真实 questionPostIds 与 askerMemberIds）
+ * - completed + 动作无效 -> waiting / needs_ruling / invalid_action
  * - blocked / failed -> waiting / fault / run_<status>
  * - 普通 cancelled -> waiting / interrupted / run_cancelled
  */
 export function decideSingleSettlement(
   input: SingleSettlementDecisionInput,
 ): SingleSettlementDecision {
-  const { runId, runStatus, runReason, ovsrAction, stoppedDuringSettlement, unresolvedRunIds } =
-    input;
+  const {
+    runId,
+    memberId,
+    runStatus,
+    runReason,
+    ovsrAction,
+    stoppedDuringSettlement,
+    deliveryPostId,
+    questionPostId,
+  } = input;
 
   const hasValidStructuredAction =
     ovsrAction == null ||
     (ovsrAction.valid !== false &&
-      (ovsrAction.action === undefined || isExitFactAction(ovsrAction.action)) &&
-      (ovsrAction.outcome === undefined || isExitFactOutcome(ovsrAction.outcome)));
+      (ovsrAction.action === undefined || VALID_SINGLE_ACTIONS.has(ovsrAction.action)) &&
+      (ovsrAction.outcome === undefined || VALID_SINGLE_OUTCOMES.has(ovsrAction.outcome)));
 
   const isLegalComplete =
     runStatus === 'completed' &&
@@ -108,22 +120,20 @@ export function decideSingleSettlement(
     reason = `run_${runStatus}`;
   }
 
-  // 仅对已确认合法的结构化动作投影 action/outcome；凡 invalid_action 或未验证原始动作严格剥离
-  const canProjectOvsrAction =
-    runStatus === 'completed' &&
-    reason !== 'invalid_action' &&
-    hasValidStructuredAction &&
-    ovsrAction != null;
-
   const controlAction: 'close' | 'pause' = nextCaseState === 'closed' ? 'close' : 'pause';
-  const exitFact = buildExitFact({
-    exitClass,
+  const isEffectiveDelivery = nextCaseState === 'closed' && reason === 'single_completed';
+  const isAskHumanExit = reason === 'ask_human';
+
+  const exit = buildProtocolExitFact({
+    class: exitClass,
     reason,
-    triggerRunId: runId,
-    unresolvedRunIds,
-    action: canProjectOvsrAction ? ovsrAction.action : undefined,
-    outcome: canProjectOvsrAction ? ovsrAction.outcome : undefined,
-    stoppedDuringSettlement: stoppedDuringSettlement === true,
+    anchor: {
+      stage: 'single',
+      ...(runId ? { sourceRunId: runId } : {}),
+      ...(isEffectiveDelivery && deliveryPostId !== undefined ? { deliveryPostId } : {}),
+      ...(isAskHumanExit && questionPostId !== undefined ? { questionPostIds: [questionPostId] } : {}),
+      ...(isAskHumanExit && memberId ? { askerMemberIds: [memberId] } : {}),
+    },
   });
 
   return {
@@ -131,7 +141,7 @@ export function decideSingleSettlement(
     controlAction,
     exitClass,
     reason,
-    exitFact,
-    exitEnvelope: buildExitEnvelope(exitFact),
+    exit,
+    ...(stoppedDuringSettlement === true ? { stoppedDuringSettlement: true } : {}),
   };
 }

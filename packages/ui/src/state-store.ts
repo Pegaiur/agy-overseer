@@ -9,6 +9,7 @@ export {
   createInitialBoardState,
   resetBoardSessionState,
   resetBoardTailPagination,
+  setBoardErrorBanner,
   type ArtifactBufferState,
   type BoardCaseTab,
   type BoardDrawerKind,

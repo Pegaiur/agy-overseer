@@ -6,9 +6,9 @@ import type {
 } from '@ovsr/protocol/ui';
 import type { ManifestDisclosure } from './diff-manifest.ts';
 import {
-  DELIVERY_REASON_LABELS,
-  UNAVAILABLE_REASON_LABELS,
   formatRunReasonLabel,
+  formatUiDeliveryReasonWithCode,
+  lookupUiReviewBasisUnavailableReason,
 } from './reason-labels.ts';
 
 export type ReviewBasisTone = 'green' | 'amber' | 'red' | 'info' | 'neutral';
@@ -101,18 +101,17 @@ function readStringList(raw: unknown): readonly string[] {
 
 /** 格式化 unavailable 规范 reason 为中文说明（未知 code 保留兜底描述）。 */
 export function formatUnavailableReviewBasisReason(reason: string): string {
-  const trimmed = reason.trim();
-  return UNAVAILABLE_REASON_LABELS[trimmed] ?? '冻结评审依据不可用';
+  return lookupUiReviewBasisUnavailableReason(reason) ?? '冻结评审依据不可用';
 }
 
-/** 格式化未生效交付尝试的原因说明（优先交付/不可用字典，再回退单源 Run 原因中文映射）。 */
+/** 格式化未生效交付尝试的原因说明（优先单源交付字典并附 `（${reason}）` 后缀，再回退不可用字典与 Run 原因映射）。 */
 export function formatDeliveryAttemptReason(reason: string | null): string | null {
   if (!reason) return null;
   const trimmed = reason.trim();
   if (!trimmed) return null;
   return (
-    DELIVERY_REASON_LABELS[trimmed] ??
-    UNAVAILABLE_REASON_LABELS[trimmed] ??
+    formatUiDeliveryReasonWithCode(trimmed) ??
+    lookupUiReviewBasisUnavailableReason(trimmed) ??
     formatRunReasonLabel(trimmed)
   );
 }
