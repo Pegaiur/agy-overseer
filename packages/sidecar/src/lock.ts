@@ -53,12 +53,41 @@ export function readLockFile(lockPath: string): LockFilePayload | null {
   }
 }
 
+const RETRYABLE_WIN_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+}
+
 export function writeJsonAtomic(filePath: string, payload: unknown): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  const maxAttempts = process.platform === 'win32' ? 8 : 1;
+  try {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (attempt + 1 < maxAttempts && code !== undefined && RETRYABLE_WIN_RENAME_CODES.has(code)) {
+          sleepSync(10 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // 忽略残余临时文件清理错误
+    }
+    throw err;
+  }
 }
 
 /**
