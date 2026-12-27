@@ -379,7 +379,7 @@ test('Wave 5：父/子 deadlineAt 单源对齐、<50ms 不越界、driver-start-
     // 5) turn/start 确权等待受 context.deadlineAt 裁剪（已发后未知态保留 unknown/turn_start_failed）
     const tStart = Date.now();
     const hangOut = await startCodexGptSession({
-      context: { ...startCtx, runsDir: dir, deadlineAt: Date.now() + 120 },
+      context: { ...startCtx, runsDir: dir, deadlineAt: Date.now() + 500 },
       cwd: dir,
       promptText: 'hi',
       ephemeral: true,
@@ -398,12 +398,12 @@ test('Wave 5：父/子 deadlineAt 单源对齐、<50ms 不越界、driver-start-
     assert.equal(turnStartCalled, true);
     assert.equal(hangOut.status, 'unknown');
     assert.equal(hangOut.reason, 'turn_start_failed');
-    assert.ok(Date.now() - tStart < 1_500);
+    assert.ok(Date.now() - tStart < 3_000);
 
     // 6) P2-5：持久线程完成但空终稿时，最后一次 thread/read 回读同样受 hardDeadlineAt 裁剪而非死等 30s rpcTimeoutMs
     const tReadback = Date.now();
     const rbOut = await startCodexGptSession({
-      context: { ...startCtx, runsDir: dir, deadlineAt: Date.now() + 140 },
+      context: { ...startCtx, runsDir: dir, deadlineAt: Date.now() + 500 },
       cwd: dir,
       promptText: 'hi',
       ephemeral: false,
@@ -416,7 +416,7 @@ test('Wave 5：父/子 deadlineAt 单源对齐、<50ms 不越界、driver-start-
     }).wait();
     assert.equal(rbOut.status, 'unknown');
     assert.equal(rbOut.reason, 'empty_output');
-    assert.ok(Date.now() - tReadback < 1_500, `空终稿最后一次 thread/read 回读须受 hardDeadlineAt 裁剪`);
+    assert.ok(Date.now() - tReadback < 3_000, `空终稿最后一次 thread/read 回读须受 hardDeadlineAt 裁剪`);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

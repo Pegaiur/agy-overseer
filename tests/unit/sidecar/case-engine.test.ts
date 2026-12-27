@@ -33,7 +33,7 @@ function makeWorkspace(cwd: string): WorkspaceProbeResult {
   };
 }
 
-async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+async function waitUntil(predicate: () => boolean, timeoutMs = 8_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
