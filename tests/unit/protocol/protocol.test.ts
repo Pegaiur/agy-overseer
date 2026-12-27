@@ -130,12 +130,13 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.deepEqual(byName.get('overseer_board_detail')?._meta?.ui?.visibility, ['app']);
   assert.deepEqual(byName.get('overseer_open_scene')?._meta?.ui?.visibility, ['app']);
 
-  // @ovsr/protocol/ui 4 类出点元信息、6 项中文建议动作与 isTerminalRunStatus
+  // @ovsr/protocol/ui 4 类出点元信息、7 项中文建议动作与 isTerminalRunStatus
   assert.equal(BOARD_EXIT_CLASS_META.converged.badge, '已收敛');
   assert.equal(BOARD_EXIT_CLASS_META.needs_ruling.badge, '待裁决');
   assert.equal(BOARD_EXIT_CLASS_META.fault.badge, '异常阻断');
   assert.equal(BOARD_EXIT_CLASS_META.interrupted.badge, '已中断');
-  assert.equal(Object.keys(SUGGESTED_ACTION_LABELS).length, 6);
+  assert.equal(Object.keys(SUGGESTED_ACTION_LABELS).length, 7);
+  assert.equal(SUGGESTED_ACTION_LABELS['resume:retry'], '重试当前写阶段');
   assert.equal(SUGGESTED_ACTION_LABELS['resume:rework'], '原树返工（rework）');
   assert.equal(isTerminalRunStatus('completed'), true);
   assert.equal(isTerminalRunStatus('unknown'), true);

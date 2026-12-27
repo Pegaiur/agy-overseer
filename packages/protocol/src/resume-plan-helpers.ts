@@ -10,7 +10,7 @@ import {
 } from './exit-boundary.ts';
 import type { TurnStage, TurnVia } from './turn-context.ts';
 
-export type ResumeNextAction = 'continue' | 'review' | 'rework' | 'publish';
+export type ResumeNextAction = 'continue' | 'retry' | 'review' | 'rework' | 'publish';
 
 export type ResumePlanKind =
   | 'answer_human'
@@ -311,6 +311,148 @@ export function validateReworkPlan(
     ...(options?.consumeReturnHoldAskPostId
       ? { consumeReturnHoldAskPostId: options.consumeReturnHoldAskPostId }
       : {}),
+    extraRuns,
+  };
+}
+
+/**
+ * 显式 next='retry' 写阶段重试规划（仅对 exitFact.reason === 'write_delivery_unverified' 有效）：
+ * - 任何其他退出原因或非写阶段一律 Fail-Closed 抛出 INVALID_INPUT；
+ * - 严格绑定原写成员、原阶段（single / implement / rework）与原 cycle，拒绝 targetMembers 改派非写成员；
+ * - 保留既有配对预算（review_loop 需 1 + reviewers.length）、single extraRuns 与盲审锁守门。
+ */
+export function validateWriteDeliveryRetryPlan(
+  input: ResolveResumePlanInput,
+  targets: readonly string[] | undefined,
+  extraRuns: number,
+): ResolvedResumePlan {
+  const { plan, exitFact, blockingBlind, lastRun, lastDelivery } = input;
+  if (
+    !exitFact ||
+    exitFact.reason !== 'write_delivery_unverified' ||
+    exitFact.class !== 'needs_ruling'
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `next="retry" 仅适用于 write_delivery_unverified 停靠态，当前退出原因为 ${exitFact?.reason ?? 'none'}。`,
+      { reason: 'retry_requires_write_delivery_unverified' },
+    );
+  }
+  if (blockingBlind?.blocked) {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在阻断中的未公开盲审，无法重试当前写阶段。', {
+      reason: 'blind_review_pending',
+      details: { solicitPostId: blockingBlind.solicitPostId },
+    });
+  }
+
+  const stage = exitFact.anchor.stage;
+  if (stage !== 'single' && stage !== 'implement' && stage !== 'rework') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `next="retry" 仅支持写阶段（single / implement / rework），当前阶段为 ${stage}。`,
+      { reason: 'invalid_retry_stage' },
+    );
+  }
+
+  let originalWriterId: string | undefined;
+  if (plan.template === 'single') {
+    const sole = plan.members[0];
+    if (!sole || sole.access !== 'write') {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '当前单席 Case 为只读任务，不支持写阶段重试。', {
+        reason: 'no_writable_member',
+      });
+    }
+    originalWriterId =
+      lastRun && lastRun.access === 'write' && lastRun.memberId === sole.id ? lastRun.memberId : sole.id;
+  } else if (plan.template === 'review_loop') {
+    if (stage !== 'implement' && stage !== 'rework') {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `review_loop 仅支持在 implement / rework 阶段执行 next="retry"，当前阶段为 ${stage}。`,
+        { reason: 'invalid_retry_stage' },
+      );
+    }
+    if (plan.producers.length === 0) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '当前 Case 不存在可写成员，无法执行写阶段重试。', {
+        reason: 'no_writable_member',
+      });
+    }
+    originalWriterId =
+      lastRun && lastRun.access === 'write' && plan.producers.includes(lastRun.memberId)
+        ? lastRun.memberId
+        : lastDelivery?.producerId && plan.producers.includes(lastDelivery.producerId)
+          ? lastDelivery.producerId
+          : (plan.leadMemberId && plan.producers.includes(plan.leadMemberId)
+              ? plan.leadMemberId
+              : plan.producers[0]!);
+  } else {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `模板 ${plan.template} 不支持写阶段重试（next="retry"）。`,
+      { reason: 'no_writable_member' },
+    );
+  }
+
+  if (targets && (targets.length !== 1 || targets[0] !== originalWriterId)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `next="retry" 必须严格绑定原写成员 ${originalWriterId}，禁止改派其他成员。`,
+      {
+        reason: 'invalid_retry_target',
+        details: { expectedMemberId: originalWriterId, targetMembers: [...targets] },
+      },
+    );
+  }
+
+  if (!canContinueWrite(plan, stage, [originalWriterId], lastRun)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `成员 ${originalWriterId} 当前不具备 ${stage} 阶段的写权限，拒绝重试。`,
+      { reason: 'invalid_retry_target' },
+    );
+  }
+
+  const sourceRunId = exitFact.anchor.sourceRunId ?? lastRun?.runId;
+
+  if (plan.template === 'review_loop' && stage === 'rework') {
+    const existingCycle = exitFact.anchor.cycle ?? lastRun?.cycle ?? 1;
+    return validateReworkPlan(input, [originalWriterId], false, extraRuns, {
+      preserveCycle: existingCycle,
+      planKind: 'retry',
+      planNext: 'retry',
+      sourceRunId,
+    });
+  }
+
+  if (plan.template === 'review_loop' && stage === 'implement') {
+    const cycle = exitFact.anchor.cycle ?? lastRun?.cycle ?? 0;
+    return {
+      kind: 'retry',
+      next: 'retry',
+      stage: 'implement',
+      writesWorkspace: true,
+      autoDerived: false,
+      targetMembers: Object.freeze([originalWriterId]),
+      cycle,
+      ...(sourceRunId ? { sourceRunId } : {}),
+      extraRuns,
+    };
+  }
+
+  const singleCycle =
+    stage === 'rework'
+      ? (exitFact.anchor.cycle ?? lastRun?.cycle ?? 1)
+      : exitFact.anchor.cycle;
+  return {
+    kind: 'retry',
+    next: 'retry',
+    stage,
+    writesWorkspace: true,
+    autoDerived: false,
+    targetMembers: Object.freeze([originalWriterId]),
+    ...(singleCycle !== undefined ? { cycle: singleCycle } : {}),
+    ...(sourceRunId ? { sourceRunId } : {}),
+    ...(stage === 'rework' && lastDelivery ? { deliveryPostId: lastDelivery.postId } : {}),
     extraRuns,
   };
 }

@@ -19,6 +19,7 @@ import type {
 import type {
   ActiveRunSummary,
   ConfigDiagnosticsSnapshot,
+  DeliveryAssessment,
   HermesGatewayState,
   RunLiveness,
 } from './driver-policy.ts';
@@ -103,6 +104,7 @@ export interface StoreSettlementPortInput {
   readonly result?: Readonly<Record<string, unknown>>;
   readonly stopEvidence?: StopEvidence | null;
   readonly ovsrAction?: ParsedOvsrAction | null;
+  readonly deliveryAssessment?: DeliveryAssessment | null;
   readonly stoppedDuringSettlement?: boolean;
   readonly preStartBlocked?: boolean;
   readonly refundBudget?: boolean;

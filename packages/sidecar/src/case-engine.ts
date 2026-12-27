@@ -15,7 +15,7 @@ import { RunActivityTracker } from './activity-throttle.ts';
 import { cleanupClosedCaseAgySessionDirs, sanitizeEngineLogText } from './agy-session-cleanup.ts';
 import {
   buildLaunchRequestForStoredRun, buildReserveInputForResumePlan,
-  findPreviousEffectiveFrozenDelivery, settleMultiMemberRun,
+  findPreviousEffectiveFrozenDelivery, isStoredRunInReworkStage, settleMultiMemberRun,
 } from './case-engine-multi.ts';
 import {
   disposeEngineResources,
@@ -641,10 +641,13 @@ export class CaseEngine {
         ? outcome.reportText
         : undefined;
     const preDeliveryRun = this.#store.queryRunStatus(runId);
-    const previousDelivery =
-      req.purpose === 'rework' && worktree?.kind === 'worktree'
-        ? findPreviousEffectiveFrozenDelivery(this.#store, req.caseId, runId)
-        : null;
+    const isReworkStage =
+      req.access === 'write' && worktree?.kind === 'worktree'
+        ? isStoredRunInReworkStage(this.#store, req.caseId, runId)
+        : false;
+    const previousDelivery = isReworkStage
+      ? findPreviousEffectiveFrozenDelivery(this.#store, req.caseId, runId)
+      : null;
 
     const { artifactPath, artifactWriteFailed, artifactErrorMsg, freezeResult, reviewBasis } =
       await finalizeRunDeliveryArtifacts({
@@ -660,6 +663,7 @@ export class CaseEngine {
         artifactWriter: this.#artifactWriter,
         rawReport,
         previousDelivery,
+        requirePreviousDelivery: isReworkStage,
       });
 
     await this.#runtime.detachHandleAndDrainActiveStop(runId);

@@ -171,6 +171,11 @@ export {
 } from './settlement.ts';
 
 export {
+  evaluateWriteDelivery,
+  type EvaluateWriteDeliveryInput,
+} from './write-delivery.ts';
+
+export {
   isLegacyCompatibleCanonicalIntent,
   normalizeLegacyProtocolReason,
   normalizeLegacySingleBinding,

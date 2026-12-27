@@ -3,6 +3,8 @@
 import {
   buildProtocolExitFact,
   decideReworkSettlement,
+  evaluateWriteDelivery,
+  sanitizeInteractionSummary,
   type ProtocolTurnContext,
   type TerminalRunStatus,
 } from '@ovsr/protocol';
@@ -43,12 +45,17 @@ export function buildSingleTemplateSettlementPlan(
     ...(ctx.preview !== undefined ? { preview: ctx.preview } : {}),
     ...(ctx.artifactPath !== null ? { artifactPath: ctx.artifactPath, reportPath: ctx.artifactPath } : {}),
     ...(ctx.reviewBasis ? { reviewBasis: ctx.reviewBasis } : {}),
+    ...(ctx.deliveryAssessment ? { deliveryAssessment: ctx.deliveryAssessment } : {}),
     parsedAction: ctx.parsedAction,
   };
 
+  const requestedEffective = ctx.deliveryAssessment ? ctx.deliveryAssessment.effective : true;
   return {
     reply: null,
-    delivery: ctx.effectiveStatus === 'completed' ? { payload: deliveryPayload, effective: true } : null,
+    delivery:
+      ctx.effectiveStatus === 'completed'
+        ? { payload: deliveryPayload, effective: requestedEffective }
+        : null,
     usedReturnHoldAskPostId,
     planAdvance: (txCtx) => {
       if (isRework) {
@@ -88,6 +95,38 @@ export function buildSingleTemplateSettlementPlan(
                 }
               : {}),
             transitionToWaiting: { exitFact: decision.exitFact },
+          };
+        }
+        const reworkAssessment =
+          ctx.deliveryAssessment ??
+          (ctx.runDetail.access === 'write'
+            ? evaluateWriteDelivery({
+                access: ctx.runDetail.access,
+                runStatus: txCtx.effectiveStatus,
+                runReason: ctx.effectiveReason,
+                reviewBasis: ctx.reviewBasis,
+                interaction: sanitizeInteractionSummary(ctx.runDetail.result?.['interaction']) ?? null,
+                hasReport:
+                  typeof ctx.summary === 'string' ||
+                  typeof ctx.preview === 'string' ||
+                  ctx.artifactPath !== null,
+                parsedAction: ctx.parsedAction,
+                isRework: true,
+              })
+            : null);
+        if (
+          ctx.reviewBasis?.kind !== 'frozen' &&
+          reworkAssessment?.effective === false &&
+          reworkAssessment.reason === 'write_delivery_unverified'
+        ) {
+          return {
+            transitionToWaiting: {
+              exitFact: buildProtocolExitFact({
+                class: 'needs_ruling',
+                reason: 'write_delivery_unverified',
+                anchor: { stage: 'rework', cycle, sourceRunId: ctx.runDetail.runId },
+              }),
+            },
           };
         }
         // single 模板无默认评审团：合法 rework 交付落 waiting / converged / single_completed（锚点 stage=rework），供调用方按需 close 或 resume(review)
@@ -167,6 +206,38 @@ export function buildSingleTemplateSettlementPlan(
             exitFact: buildProtocolExitFact({
               class: 'needs_ruling',
               reason: 'invalid_action',
+              anchor: { stage: tc.stage, sourceRunId: ctx.runDetail.runId },
+            }),
+          },
+        };
+      }
+
+      const singleAssessment =
+        ctx.deliveryAssessment ??
+        (ctx.runDetail.access === 'write'
+          ? evaluateWriteDelivery({
+              access: ctx.runDetail.access,
+              runStatus: txCtx.effectiveStatus,
+              runReason: ctx.effectiveReason,
+              reviewBasis: ctx.reviewBasis,
+              interaction: sanitizeInteractionSummary(ctx.runDetail.result?.['interaction']) ?? null,
+              hasReport:
+                typeof ctx.summary === 'string' ||
+                typeof ctx.preview === 'string' ||
+                ctx.artifactPath !== null,
+              parsedAction: ctx.parsedAction,
+              isRework: false,
+            })
+          : null);
+      if (
+        singleAssessment?.effective === false &&
+        singleAssessment.reason === 'write_delivery_unverified'
+      ) {
+        return {
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'needs_ruling',
+              reason: 'write_delivery_unverified',
               anchor: { stage: tc.stage, sourceRunId: ctx.runDetail.runId },
             }),
           },

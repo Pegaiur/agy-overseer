@@ -26,6 +26,7 @@ export const PROTOCOL_SUGGESTED_ACTIONS = Object.freeze([
   'release',
   'close',
   'resume',
+  'resume:retry',
   'resume:rework',
   'resume:review',
   'resume:publish',
@@ -295,7 +296,9 @@ export function computeProtocolSuggestedActions(input: {
         (exit.anchor.questionPostIds !== undefined && exit.anchor.questionPostIds.length > 1) ||
         (exit.anchor.askerMemberIds !== undefined && exit.anchor.askerMemberIds.length > 1));
 
-    if (isReworkAmbiguity || isMultiOrBlindAsk) {
+    if (r === 'write_delivery_unverified') {
+      base = ['resume:retry', 'close'];
+    } else if (isReworkAmbiguity || isMultiOrBlindAsk) {
       base = ['resume:rework', 'resume:review', 'close'];
     } else if (r === 'review_incomplete') {
       base = ['resume', 'resume:review', 'close'];

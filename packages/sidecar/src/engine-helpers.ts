@@ -16,7 +16,12 @@ import type {
   StoreSettlementPortInput,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
+import {
+  evaluateWriteDelivery,
+  isActiveRunStatus,
+  parseOvsrAction,
+  sanitizeInteractionSummary,
+} from '@ovsr/protocol';
 import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import type { StoreHandle } from '@ovsr/store';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
@@ -404,15 +409,33 @@ export function buildOutcomeSettlementInput(params: {
     }
   }
 
+  const deliveryAssessment =
+    current.access === 'write' && !resolved.isCancelledBeforeSend && !resolved.isPreStartBlocked
+      ? evaluateWriteDelivery({
+          access: current.access,
+          runStatus: resolved.effectiveStatus,
+          runReason: resolved.effectiveReason,
+          reviewBasis: reviewBasis ?? null,
+          interaction: sanitizeInteractionSummary(resolved.resultPayload['interaction']) ?? null,
+          hasReport: typeof rawReport === 'string' && rawReport.trim().length > 0,
+          ovsrAction: resolvedOvsrAction,
+          stoppedDuringSettlement,
+        })
+      : undefined;
+  const finalResultPayload = deliveryAssessment
+    ? { ...resolved.resultPayload, deliveryAssessment }
+    : resolved.resultPayload;
+
   return {
     runId,
     instanceId,
     status: resolved.effectiveStatus,
     reason: resolved.effectiveReason,
     bindingPatch: outcome.bindingPatch,
-    result: resolved.resultPayload,
+    result: finalResultPayload,
     stopEvidence: resolved.mergedEvidence,
     ovsrAction: resolvedOvsrAction,
+    ...(deliveryAssessment ? { deliveryAssessment } : {}),
     stoppedDuringSettlement,
     preStartBlocked: resolved.isPreStartBlocked,
     refundBudget: resolved.refundBudget,
@@ -427,6 +450,7 @@ export function buildOutcomeSettlementInput(params: {
             ...(preview !== undefined ? { preview } : {}),
             ...(artifactPath !== null ? { artifactPath } : {}),
             ...(reviewBasis ? { reviewBasis } : {}),
+            ...(deliveryAssessment ? { deliveryAssessment } : {}),
             ...(freezeResult
               ? {
                   filesPath: freezeResult.filesPath,

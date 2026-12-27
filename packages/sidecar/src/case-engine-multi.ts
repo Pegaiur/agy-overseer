@@ -21,6 +21,7 @@ import type {
   StoreHandle,
 } from '@ovsr/store';
 import {
+  assessMultiRunDelivery,
   buildMultiSettlementPlan,
   compilePlanFromCaseDetail,
   extractRunTurnContext,
@@ -56,6 +57,7 @@ import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 export {
   buildReserveInputForResumePlan,
   findPreviousEffectiveFrozenDelivery,
+  isStoredRunInReworkStage,
 } from './case-engine-resume.ts';
 
 /** 从账本还原任意已预留 Run 的 LaunchRunRequest（自动装配 worktree 隔离/复用、deadlineAt 对齐与轮内 peer-mcp 注入）。 */
@@ -453,10 +455,31 @@ export async function settleMultiMemberRun(params: {
             })
           : { ok: true as const, implicit: true, action: { action: 'complete' as const } };
 
+      // 轮内子 Run 结算绝不进入 stoppedDuringSettlement 切案分支；每次重试现读停止态
+      const effectiveStoppedDuringSettlement = isInlineChildRun
+        ? false
+        : isStoppedDuringSettlement() || (effectiveStatus === 'completed' && isCaseStoppedOrFrozen(req.runId));
+
       const sameAsPrev =
         reviewBasis?.kind === 'frozen' &&
         reviewBasis.comparedToRunId !== undefined &&
         !reviewBasis.hasChanges;
+
+      const deliveryAssessment = assessMultiRunDelivery({
+        runDetail,
+        tc,
+        effectiveStatus,
+        effectiveReason,
+        reviewBasis,
+        sameAsPreviousDelivery: sameAsPrev,
+        parsedAction,
+        interactionRaw: resultPayload['interaction'],
+        hasReport: typeof rawReport === 'string' && rawReport.trim().length > 0,
+        stoppedDuringSettlement: effectiveStoppedDuringSettlement,
+        isPreStartBlocked,
+        isCancelledBeforeSend: resolved.isCancelledBeforeSend,
+      });
+      if (deliveryAssessment) resultPayload['deliveryAssessment'] = deliveryAssessment;
 
       const multiPlan = buildMultiSettlementPlan({
         store,
@@ -465,6 +488,7 @@ export async function settleMultiMemberRun(params: {
         plan,
         parsedAction,
         reviewBasis,
+        deliveryAssessment,
         sameAsPreviousDelivery: sameAsPrev,
         effectiveStatus,
         effectiveReason,
@@ -487,12 +511,6 @@ export async function settleMultiMemberRun(params: {
           handoverSlot.plan = ho;
         },
       });
-
-      // 轮内子 Run 结算绝不进入 stoppedDuringSettlement 切案分支；
-      // 每次重试均现读 isStoppedDuringSettlement()，确保退避期间新到达的停止参与裁决
-      const effectiveStoppedDuringSettlement = isInlineChildRun
-        ? false
-        : isStoppedDuringSettlement() || (effectiveStatus === 'completed' && isCaseStoppedOrFrozen(req.runId));
 
       const res = store.settleRunAndAdvanceWithSavepoint({
         runId: req.runId,

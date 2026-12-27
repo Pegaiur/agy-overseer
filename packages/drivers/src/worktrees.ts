@@ -124,6 +124,7 @@ export interface FreezeDeliveryInput {
   readonly beforeImages?: readonly BeforeImageEvidence[];
   readonly inspected?: InspectChangesResult;
   readonly previousDelivery?: FrozenDeliveryRef | null;
+  readonly requirePreviousDelivery?: boolean;
   readonly gitExe?: string;
 }
 
@@ -704,6 +705,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
       diffPath,
       manifest,
       previousDelivery: input.previousDelivery,
+      requirePreviousDelivery: input.requirePreviousDelivery,
     });
 
     return {

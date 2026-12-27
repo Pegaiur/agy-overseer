@@ -11,6 +11,7 @@ import {
   validateReuseSolicitPlan,
   validateReviewPlan,
   validateReworkPlan,
+  validateWriteDeliveryRetryPlan,
   type ResolveResumePlanInput,
   type ResolvedResumePlan,
   type ResumeNextAction,
@@ -30,7 +31,13 @@ export type {
   ValidGatherBroadcastRef,
 } from './resume-plan-helpers.ts';
 
-const VALID_RESUME_NEXT: ReadonlySet<string> = new Set(['continue', 'review', 'rework', 'publish']);
+const VALID_RESUME_NEXT: ReadonlySet<string> = new Set([
+  'continue',
+  'retry',
+  'review',
+  'rework',
+  'publish',
+]);
 
 const AMBIGUOUS_REASONS: ReadonlySet<string> = new Set([
   'rework_disputed',
@@ -277,12 +284,20 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     };
   }
 
+  if (input.next === 'retry') return validateWriteDeliveryRetryPlan(input, targets, extraRuns);
   if (input.next === 'review') return validateReviewPlan(input, targets, false, extraRuns);
   if (input.next === 'rework') return validateReworkPlan(input, targets, false, extraRuns);
 
   const blindOrMultiAsk = isBlindOrMultiAskHuman(input);
   const isInterrupted = exit?.class === 'interrupted';
   const isFault = exit?.class === 'fault';
+  // write_delivery_unverified 下省略 next 或传 next='continue' 一律拒收并引导显式 resume:retry / close，严禁普通 continue 获写权
+  if (!isInterrupted && !isFault && reason === 'write_delivery_unverified') {
+    throwRulingDirectionRequired(
+      input,
+      '写交付未核实（write_delivery_unverified），请显式指定 next="retry"（resume:retry）重试当前写阶段或执行 close。',
+    );
+  }
   // 人工 pause（interrupted）或故障（fault）绝非齐卷裁决出点，严禁自定义 pause reason（如 review_approved / ask_human / no_gather_broadcast）遮蔽恢复路由
   const isAmbiguous =
     !isInterrupted &&

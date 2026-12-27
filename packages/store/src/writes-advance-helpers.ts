@@ -12,6 +12,7 @@ export const INVALID_DELIVERY_WAIT_REASONS: ReadonlySet<string> = new Set([
   'rework_no_change',
   'rework_disputed',
   'rework_outcome_missing',
+  'write_delivery_unverified',
   'ask_human',
   'invalid_action',
   'action_parse_incomplete',

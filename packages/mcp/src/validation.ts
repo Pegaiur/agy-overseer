@@ -338,7 +338,7 @@ const CASE_START_FORBIDDEN_KEYS = new Set([
 ]);
 
 const VALID_CASE_ACTIONS = new Set(['start', 'pause', 'resume', 'close', 'release']);
-const VALID_RESUME_NEXT = new Set(['continue', 'review', 'rework', 'publish']);
+const VALID_RESUME_NEXT = new Set(['continue', 'retry', 'review', 'rework', 'publish']);
 
 const STOP_KEYS = new Set([
   'requestId',

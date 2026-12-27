@@ -103,7 +103,7 @@ function finalizeDraft(draft: HostContextDraft): HostContextBuildResult {
 
 /**
  * 构造 Case 建议动作的纯自然语言上下文草稿：
- * - 支持 close / resume / resume:rework / resume:review / resume:publish / release；
+ * - 支持 close / resume / resume:retry / resume:rework / resume:review / resume:publish / release；
  * - release 强制使用停稳核查清单专用文案（列明未停稳 runId 与遗留 writerRunId，绝不自动清除或跳过停稳核查）；
  * - 严禁包含内部工具名。
  */
@@ -176,6 +176,7 @@ export function buildCaseActionContextDraft(params: {
   const intentByAction: Readonly<Record<Exclude<BoardSuggestedAction, 'release'>, string>> = {
     close: '请结合当前收敛结果与评审结论，在主对话中确认是否正式结案并记录结案说明。',
     resume: '请在主对话中补充下一步指示，并基于当前修订号继续恢复该协作流程。',
+    'resume:retry': '当前写阶段未能核实有效文件变更或存在写操作被拒收，请在主对话中补充调整指示并重试当前写阶段。',
     'resume:rework': '请基于已公开的评审意见，在主对话中指明返工要点并在原工作树继续修改。',
     'resume:review': '请在主对话中确认本轮修改范围，并安排新一轮独立评审复核。',
     'resume:publish': '请先确认独立盲审答卷是否齐卷，核实后在主对话中公开本轮盲审结果。',
