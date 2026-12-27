@@ -328,11 +328,19 @@ export {
 } from './resume-plan.ts';
 
 export {
+  resolveExecutionSummary,
+  type ExecutionSpec,
+  type ExecutionSummary,
+  type ExecutionSummaryInput,
+} from './execution-summary.ts';
+
+export {
   MAX_WAIT_ID_LENGTH,
   WAIT_STATES,
   assertValidWaitId,
   parseWaitId,
   type ParsedWaitId,
+  type SelectedReport,
   type SubmitWaitReceipt,
   type WaitAlias,
   type WaitCompactExit,

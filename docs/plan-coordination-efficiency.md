@@ -129,7 +129,7 @@ export interface SelectedReport {
   - 生产改动：`packages/sidecar/src/case-prompt.ts`、`packages/protocol/src/query-views.ts`、`packages/protocol/src/tool-schemas.ts`、`packages/sidecar/src/service-query.ts`、`packages/store/src/queries-views.ts` + 新增 `packages/store/src/queries-projects.ts`（拟新增）、`plugin/skills/overseer/SKILL.md`、`plugin/rules/AGENTS.md`。
   - 测试回归：新增 `tests/integration/delta-action-guide.test.ts`（拟新增），扩展 `tests/integration/v5-compat-and-legacy-guard.test.ts`。
   - 门禁与收口：全量离线验证通过 + 异构独立盲审（`gpt-expert`）收口 P0/P1 + 独立提交。
-- [ ] **Wave 2 · P1 提效：ExecutionSummary 单源下沉、Wait 结算增强、统一 `nextWait` 与文档收口**
+- [x] **Wave 2 · P1 提效：ExecutionSummary 单源下沉、Wait 结算增强、统一 `nextWait` 与文档收口**
   - 生产改动：新增 `packages/protocol/src/execution-summary.ts`（拟新增）、`packages/protocol/src/index.ts`、`packages/protocol/src/ui.ts`、`packages/ui/src/formatters.ts`、`packages/sidecar/src/settlement-diagnostics.ts`、新增 `packages/store/src/queries-settlement.ts`（拟新增）、`packages/store/src/queries-types.ts`、`packages/store/src/queries-views.ts`、`packages/protocol/src/wait.ts`、`packages/protocol/src/ports.ts`、`packages/mcp/src/wait-projection.ts`、`packages/mcp/src/wait-orchestrator.ts`、`packages/mcp/src/wait-budget.ts`、`plugin/skills/overseer/SKILL.md` 回填。
   - 文档与去重同步：更新 `docs/specs/case-protocol.md`、`docs/specs/drivers.md`，在 `docs/inbox.md` 仅精确划去第 16 行②已认领的 `nextWait` 对齐子项。
   - 测试回归：新增 `tests/unit/protocol/execution-summary.test.ts`（拟新增）与 `tests/unit/mcp/wait-settlement.test.ts`（拟新增），原行对齐 `tests/unit/mcp/wait-and-mcp.test.ts:355`，扩展 `tests/integration/wave2-exit-single-track.test.ts` 与 `tests/integration/wave2-blind-lighten-and-refill.test.ts`。

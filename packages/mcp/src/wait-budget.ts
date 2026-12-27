@@ -46,6 +46,12 @@ const MINIMAL_RECEIPT_KEYS = [
 
 const ESSENTIAL_RECEIPT_KEYS = ['requestId', 'runId', 'caseId'] as const;
 
+/** Step 1 与 Step 2 共享剥离的重型元数据键（保住 revision 与 exit，防止 Step 2 独立构造时复活已剥离字段）。 */
+const STEP1_AND_STEP2_STRIPPED_ITEM_KEYS: ReadonlySet<string> = new Set([
+  'selectedReports',
+  'executionSummary',
+]);
+
 export function measureRpcBytes(result: McpToolCallResult, rpcId: string | number | null): number {
   const envelope = {
     jsonrpc: '2.0',
@@ -109,11 +115,16 @@ function pickEssentialReceipt(receipt: SubmitWaitReceipt | undefined): SubmitWai
     : undefined;
 }
 
-function withItemTextLimit(item: WaitItem, maxChars: number | null): WaitItem {
+function withItemTextLimit(item: WaitItem, maxChars: number | null | undefined): WaitItem {
   const next: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(item)) {
+    if (STEP1_AND_STEP2_STRIPPED_ITEM_KEYS.has(key)) continue;
     if (key === 'summary' || key === 'reason') {
       if (maxChars === null) continue;
+      if (maxChars === undefined) {
+        if (val !== undefined) next[key] = val;
+        continue;
+      }
       const truncated = truncateString(val as string | undefined, maxChars);
       if (truncated !== undefined) next[key] = truncated;
       continue;
@@ -129,7 +140,13 @@ function buildStep2Item(
 ): WaitItem {
   const next: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(item)) {
-    if (key === 'summary' || key === 'reason') continue;
+    if (
+      key === 'summary' ||
+      key === 'reason' ||
+      STEP1_AND_STEP2_STRIPPED_ITEM_KEYS.has(key)
+    ) {
+      continue;
+    }
     if (key === 'exit') {
       if (exitMode === 'drop' || !item.exit) continue;
       if (exitMode === 'compact') {
@@ -189,8 +206,8 @@ export function fitWaitOutputToBudget(
   const direct = tryCandidate(output);
   if (direct) return direct;
 
-  // Step 1: 缩 summary/reason (120 -> 40 -> 删)，保留 exit 与 unresolvedRunIds
-  for (const limit of [120, 40, null] as const) {
+  // Step 1: 优先剥离 selectedReports/executionSummary，再缩 summary/reason (保留 -> 120 -> 40 -> 删)，保住 revision 与 exit/unresolvedRunIds
+  for (const limit of [undefined, 120, 40, null] as const) {
     const step1: WaitOutput = {
       ...output,
       items: output.items.map((item) => withItemTextLimit(item, limit)),
@@ -200,7 +217,7 @@ export function fitWaitOutputToBudget(
     if (hit) return hit;
   }
 
-  // Step 2: aliases=[]、删 advisories/summary/reason，依次尝试完整 exit -> { class, reason } -> 同删 exit 与 unresolvedRunIds
+  // Step 2: 共享剥离 selectedReports/executionSummary，aliases=[]、删 advisories/summary/reason，保留 revision，依次尝试完整 exit -> { class, reason } -> 同删 exit 与 unresolvedRunIds
   const withoutAdvisories = omitAdvisories(output);
   for (const exitMode of ['full', 'compact', 'drop'] as const) {
     const step2: WaitOutput = {

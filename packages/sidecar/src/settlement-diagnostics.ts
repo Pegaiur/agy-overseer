@@ -181,7 +181,14 @@ export function resolveOutcomeSettlement(
   const resultPayload: Record<string, unknown> = {};
   if (outcome.result) {
     for (const [key, value] of Object.entries(outcome.result)) {
-      if (key === 'reportText' || key === 'stopEvidence' || key === 'ovsrAction') continue;
+      if (
+        key === 'reportText' ||
+        key === 'stopEvidence' ||
+        key === 'ovsrAction' ||
+        key === 'reportBytes'
+      ) {
+        continue;
+      }
       if (value !== undefined) {
         resultPayload[key] = value;
       }
@@ -236,6 +243,9 @@ export function resolveOutcomeSettlement(
     resultPayload['artifactPath'] = artifactPath;
     if (includeReportPathAlias) {
       resultPayload['reportPath'] = artifactPath;
+    }
+    if (!artifactWriteFailed && typeof outcome.reportText === 'string') {
+      resultPayload['reportBytes'] = Buffer.byteLength(outcome.reportText, 'utf8');
     }
   }
   if (outcome.endTurnReceived === true) resultPayload['endTurnReceived'] = true;

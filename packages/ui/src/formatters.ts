@@ -6,6 +6,7 @@ import {
   isEphemeralRun,
   isTerminalRunStatus,
   normalizeBoardSuggestedActions,
+  resolveExecutionSummary,
   type BoardCaseExitClass,
   type BoardCompactCaseProjection,
   type BoardEmbeddedCaseRun,
@@ -381,18 +382,6 @@ export function workspaceMatchesProjectPath(
   );
 }
 
-function readStringField(container: unknown, keys: readonly string[]): string | null {
-  if (!container || typeof container !== 'object' || Array.isArray(container)) return null;
-  const obj = container as Record<string, unknown>;
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return null;
-}
-
 export interface RunExecutionSpecs {
   readonly requestedModel: string;
   readonly observedModel: string;
@@ -400,38 +389,18 @@ export interface RunExecutionSpecs {
   readonly observedEffort: string | null;
 }
 
-/** 严格分离 Run 的 requested 与 observed 模型/推理档位（observed 缺失如实显示 "—"，绝不以 requested 冒充）。 */
+/** 严格分离 Run 的 requested 与 observed 模型/推理档位（基于 @ovsr/protocol 单源 resolveExecutionSummary，observed 缺失如实显示 "—"，绝不以 requested 冒充）。 */
 export function resolveRunExecutionSpecs(run: BoardRunProjection): RunExecutionSpecs {
-  const bindingCfg =
-    run.binding['config'] && typeof run.binding['config'] === 'object'
-      ? (run.binding['config'] as Record<string, unknown>)
-      : null;
-
-  const requestedModel =
-    readStringField(run.binding['requested'], ['model']) ??
-    readStringField(bindingCfg?.['requested'], ['model']) ??
-    readStringField(run.execution, ['model']) ??
-    readStringField(run.input, ['model']) ??
-    '默认';
-
-  const observedModel =
-    readStringField(run.execution['observed'], ['model']) ??
-    readStringField(run.binding['observed'], ['model']) ??
-    readStringField(bindingCfg?.['observed'], ['model']) ??
-    readStringField(run.binding, ['model']) ??
-    '—';
-
-  const effortKeys = ['reasoningEffort', 'effort', 'thought_level', 'thoughtLevel'] as const;
-  const requestedEffort =
-    readStringField(run.binding['requested'], effortKeys) ??
-    readStringField(bindingCfg?.['requested'], effortKeys) ??
-    readStringField(run.execution, effortKeys) ??
-    readStringField(run.input, effortKeys);
-
-  const observedEffort =
-    readStringField(run.execution['observed'], effortKeys) ??
-    readStringField(run.binding['observed'], effortKeys) ??
-    readStringField(bindingCfg?.['observed'], effortKeys);
-
-  return { requestedModel, observedModel, requestedEffort, observedEffort };
+  const summary = resolveExecutionSummary({
+    adapter: run.adapter,
+    input: run.input,
+    execution: run.execution,
+    binding: run.binding,
+  });
+  return {
+    requestedModel: summary.requested.model ?? '默认',
+    observedModel: summary.observed.model ?? '—',
+    requestedEffort: summary.requested.effort,
+    observedEffort: summary.observed.effort,
+  };
 }

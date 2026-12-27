@@ -4,8 +4,10 @@ import {
   ContractError,
   ERROR_CODES,
   QUERY_VIEW_LIMIT_BOUNDS,
+  resolveExecutionSummary,
   type CaseState,
   type CaseTemplate,
+  type ExecutionSummary,
   type RunStatus,
 } from '@ovsr/protocol';
 import { decodeLocalPathOrFileUri } from '@ovsr/platform';
@@ -22,6 +24,7 @@ import {
   type ProjectsViewResult,
   type QueryProjectsViewOptions,
 } from './queries-projects.ts';
+import { resolveCaseSelectedReportsSafe } from './queries-settlement.ts';
 import {
   ARTIFACT_DEFAULT_LIMIT,
   ARTIFACT_MAX_LIMIT,
@@ -33,9 +36,11 @@ import {
   type QueryArtifactViewResult,
 } from './queries-views-extra.ts';
 import { type VisibilityViewer } from './visibility.ts';
+import { mapRunRowToStatus } from './queries-row-mappers.ts';
 import {
   queryCaseDetailRead,
   queryCaseStatusRead,
+  queryCaseStatusWithVisibilityRead,
   queryRequestRead,
   queryRunDetailRead,
   queryRunStatusRead,
@@ -313,7 +318,7 @@ export function queryListRunsView(
   const mapped = sliced.map((r) => {
     const base =
       detail === 'full'
-        ? queryRunStatusView(db, String(r['id']), viewer)!
+        ? queryRunStatusBaseView(db, String(r['id']), viewer)!
         : queryRunStatusRead(db, String(r['id']), viewer)!;
     const conversationId = (r['_case_conversation_id'] as string | null) ?? null;
     if (detail === 'full') {
@@ -525,23 +530,91 @@ export function queryCaseListView(
   };
 }
 
-/** view='status'：仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（旧持久 single 剥离历史误标）。 */
+/** 单次读取 runs 行并按需组装非临时 Codex threadId 与单源 executionSummary（list(full) 与 status 共用单次查库，保持列表不附 executionSummary）。 */
+function loadRunStatusProjection(
+  db: SqliteDatabaseLike,
+  runId: string,
+  includeExecutionSummary: false,
+): (RunStatusView & { readonly threadId?: string }) | null;
+function loadRunStatusProjection(
+  db: SqliteDatabaseLike,
+  runId: string,
+  includeExecutionSummary: true,
+): (RunStatusView & { readonly threadId?: string; readonly executionSummary: ExecutionSummary }) | null;
+function loadRunStatusProjection(
+  db: SqliteDatabaseLike,
+  runId: string,
+  includeExecutionSummary: boolean,
+):
+  | (RunStatusView & { readonly threadId?: string; readonly executionSummary?: ExecutionSummary })
+  | null {
+  const row = db
+    .prepare(`SELECT * FROM runs WHERE id = ?`)
+    .get(runId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const status = mapRunRowToStatus(row);
+  const needBinding = includeExecutionSummary || status.adapter === 'codex-gpt';
+  let threadId: string | undefined;
+  let executionSummary: ExecutionSummary | undefined;
+
+  if (needBinding) {
+    const inputJson = String(row['input_json'] ?? '{}');
+    const bindingJson = String(row['binding_json'] ?? '{}');
+    const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
+      case_id: status.caseId,
+      adapter: status.adapter,
+      input_json: inputJson,
+      binding_json: bindingJson,
+    });
+    if (status.adapter === 'codex-gpt' && !isEphemeral && typeof binding['threadId'] === 'string') {
+      const trimmed = binding['threadId'].trim();
+      if (trimmed.length > 0) threadId = trimmed;
+    }
+    if (includeExecutionSummary) {
+      executionSummary = resolveExecutionSummary({
+        adapter: status.adapter,
+        input: parseJsonObject(inputJson),
+        execution: parseJsonObject(String(row['execution_json'] ?? '{}')),
+        binding,
+      });
+    }
+  }
+
+  return {
+    ...status,
+    ...(threadId ? { threadId } : {}),
+    ...(executionSummary ? { executionSummary } : {}),
+  };
+}
+
+/** 私有基础运行状态视图：供 list(full) 复用（仅补齐非临时持久 codex-gpt 的 threadId，不附 executionSummary 防列表膨胀）。 */
+function queryRunStatusBaseView(
+  db: SqliteDatabaseLike,
+  runId: string,
+  _viewer: VisibilityViewer = 'external',
+): (RunStatusView & { readonly threadId?: string }) | null {
+  return loadRunStatusProjection(db, runId, false);
+}
+
+/** view='status'：单次查库附单源 executionSummary；仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（与 list(full) 隔离防膨胀）。 */
 export function queryRunStatusView(
   db: SqliteDatabaseLike,
   runId: string,
-  viewer: VisibilityViewer = 'external',
-): (RunStatusView & { readonly threadId?: string }) | null {
-  const status = queryRunStatusRead(db, runId, viewer);
-  if (!status) return null;
-  if (status.adapter !== 'codex-gpt') return status;
-  const row = db
-    .prepare(`SELECT case_id, adapter, input_json, binding_json FROM runs WHERE id = ?`)
-    .get(runId) as { case_id: string; adapter: string; input_json: string; binding_json: string } | undefined;
-  if (!row) return status;
-  const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, row);
-  if (isEphemeral) return status;
-  const rawTid = typeof binding['threadId'] === 'string' ? binding['threadId'].trim() : '';
-  return rawTid.length > 0 ? { ...status, threadId: rawTid } : status;
+  _viewer: VisibilityViewer = 'external',
+): (RunStatusView & { readonly threadId?: string; readonly executionSummary: ExecutionSummary }) | null {
+  return loadRunStatusProjection(db, runId, true);
+}
+
+/** view='case_status'：独立包装层复用既有盲审可见性上下文并附加同段结算权威选卷 selectedReports（不污染被 case_list 复用的 queryCaseStatusRead）。 */
+export function queryCaseStatusView(
+  db: SqliteDatabaseLike,
+  caseId: string,
+): CaseStatusView | null {
+  const loaded = queryCaseStatusWithVisibilityRead(db, caseId);
+  if (!loaded) return null;
+  const selectedReports = resolveCaseSelectedReportsSafe(db, loaded.status, loaded.vis);
+  return selectedReports !== undefined ? { ...loaded.status, selectedReports } : loaded.status;
 }
 
 /** view='detail'：经盲审过滤的完整 Run + 项目元数据。 */
@@ -568,10 +641,10 @@ export {
   ARTIFACT_MIN_LIMIT,
   queryArtifactView,
   queryCaseDetailRead as queryCaseDetailView,
-  queryCaseStatusRead as queryCaseStatusView,
   queryProjectsView,
   queryReconcileTargetRead,
   queryRequestRead as queryRequestView,
+  resolveCaseSelectedReportsSafe,
   workspaceMatchesPathSet,
   type CaseDetailReadOptions,
   type CaseDetailView,

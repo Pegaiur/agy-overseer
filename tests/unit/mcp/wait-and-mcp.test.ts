@@ -352,7 +352,7 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
   assert.deepEqual(byRef.get('run-unknown')?.unresolvedRunIds, ['run-unknown']);
   // pending Run -> pending 且进入 nextWait
   assert.equal(byRef.get('run-pending')?.state, 'pending');
-  assert.deepEqual(out.nextWait, { targets: [{ kind: 'run', runId: 'run-pending' }] });
+  assert.deepEqual(out.nextWait, { targets: [{ kind: 'run', runId: 'run-pending' }], mode: 'any', timeoutSec: 1 });
   // fault waiting Case -> awaiting_human，旧 Sidecar 缺 anchor 回退 waitId、剔 query_detail 且 retry -> resume
   const faultItem = byRef.get('case-fault.s1')!;
   assert.equal(faultItem.state, 'awaiting_human');

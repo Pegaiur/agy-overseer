@@ -2,7 +2,9 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { ExitClass } from './domain.ts';
+import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitAnchor, ProtocolSuggestedAction } from './exit-boundary.ts';
+import type { ReviewOutcome, ReworkOutcome } from './ovsr-action.ts';
 
 export const WAIT_STATES = Object.freeze([
   'pending',
@@ -35,6 +37,16 @@ export interface WaitCompactExit {
   readonly suggestedActions?: readonly ProtocolSuggestedAction[];
 }
 
+export interface SelectedReport {
+  readonly kind: 'delivery' | 'reply';
+  readonly memberId: string;
+  readonly runId: string;
+  readonly postId: number;
+  readonly outcome?: ReviewOutcome | ReworkOutcome;
+  readonly reportBytes?: number;
+  readonly executionSummary?: ExecutionSummary;
+}
+
 export interface WaitItem {
   readonly ref: string;
   readonly kind: 'run' | 'case' | 'request';
@@ -44,10 +56,13 @@ export interface WaitItem {
   readonly segment?: number;
   readonly currentSegment?: number;
   readonly waitId?: string;
+  readonly revision?: number;
   readonly status?: string;
   readonly reason?: string;
   readonly summary?: string;
   readonly exit?: WaitCompactExit;
+  readonly selectedReports?: readonly SelectedReport[] | null;
+  readonly executionSummary?: ExecutionSummary;
   readonly unresolvedRunIds?: readonly string[];
   readonly errorCode?: string;
 }

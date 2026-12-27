@@ -27,6 +27,7 @@ import {
   buildBlindVisibilityContext,
   sanitizeControlPayloadForExternal,
   sanitizeMemberForExternal,
+  type BlindVisibilityContext,
   type VisibilityViewer,
 } from './visibility.ts';
 import { resolveNormalizedSegmentExitFact } from './exit-control-read.ts';
@@ -153,7 +154,10 @@ export function resolveCaseExitEnvelope(
   };
 }
 
-function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>): CaseStatusView {
+function mapCaseRowToStatusWithVisibility(
+  db: SqliteDatabaseLike,
+  row: Record<string, unknown>,
+): { readonly status: CaseStatusView; readonly vis: BlindVisibilityContext } {
   const caseId = String(row['id']);
   const state = row['state'] as CaseState;
   const reason = (row['reason'] as string | null) ?? null;
@@ -197,29 +201,36 @@ function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>
   );
 
   return {
-    caseId,
-    template: row['template'] as CaseTemplate,
-    projectId: String(row['project_id']),
-    projectRoot: String(row['project_root']),
-    conversationId: (row['conversation_id'] as string | null) ?? null,
-    title: String(row['title']),
-    state,
-    reason,
-    revision,
-    segment,
-    waitId: `${caseId}.s${segment}`,
-    remainingRuns: Number(row['remaining_runs']),
-    currentV: Number(row['current_v']),
-    currentQ: Number(row['current_q']),
-    activeRunCount,
-    unresolvedRunIds,
-    blindReviewPending: vis.blindReviewPending,
-    blockingBlind: vis.blockingBlind,
-    exit,
-    createdAt: String(row['created_at']),
-    updatedAt: String(row['updated_at']),
-    closedAt: (row['closed_at'] as string | null) ?? null,
+    status: {
+      caseId,
+      template: row['template'] as CaseTemplate,
+      projectId: String(row['project_id']),
+      projectRoot: String(row['project_root']),
+      conversationId: (row['conversation_id'] as string | null) ?? null,
+      title: String(row['title']),
+      state,
+      reason,
+      revision,
+      segment,
+      waitId: `${caseId}.s${segment}`,
+      remainingRuns: Number(row['remaining_runs']),
+      currentV: Number(row['current_v']),
+      currentQ: Number(row['current_q']),
+      activeRunCount,
+      unresolvedRunIds,
+      blindReviewPending: vis.blindReviewPending,
+      blockingBlind: vis.blockingBlind,
+      exit,
+      createdAt: String(row['created_at']),
+      updatedAt: String(row['updated_at']),
+      closedAt: (row['closed_at'] as string | null) ?? null,
+    },
+    vis,
   };
+}
+
+function mapCaseRowToStatus(db: SqliteDatabaseLike, row: Record<string, unknown>): CaseStatusView {
+  return mapCaseRowToStatusWithVisibility(db, row).status;
 }
 
 export function queryRequestRead(
@@ -275,14 +286,21 @@ export function queryRunStatusRead(
   return mapRunRowToStatus(row);
 }
 
+export function queryCaseStatusWithVisibilityRead(
+  db: SqliteDatabaseLike,
+  caseId: string,
+): { readonly status: CaseStatusView; readonly vis: BlindVisibilityContext } | null {
+  const row = db
+    .prepare(`SELECT * FROM cases WHERE id = ?`)
+    .get(caseId) as Record<string, unknown> | undefined;
+  return row ? mapCaseRowToStatusWithVisibility(db, row) : null;
+}
+
 export function queryCaseStatusRead(
   db: SqliteDatabaseLike,
   caseId: string,
 ): CaseStatusView | null {
-  const row = db
-    .prepare(`SELECT * FROM cases WHERE id = ?`)
-    .get(caseId) as Record<string, unknown> | undefined;
-  return row ? mapCaseRowToStatus(db, row) : null;
+  return queryCaseStatusWithVisibilityRead(db, caseId)?.status ?? null;
 }
 
 export function queryRunDetailRead(
