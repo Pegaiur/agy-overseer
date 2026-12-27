@@ -245,6 +245,7 @@ export function buildLaunchRequestForStoredRun(params: {
     ...(runOwnThreadId ? { threadId: runOwnThreadId } : {}),
     ...(fallbackProjectName ? { fallbackProjectName } : {}),
     ...(threadTitle ? { threadTitle } : {}),
+    ...(isBlindTurn ? { threadTitleKind: 'blind_placeholder' as const } : {}),
     ...(typeof runDetail.input['ephemeral'] === 'boolean'
       ? { ephemeral: runDetail.input['ephemeral'] as boolean }
       : {}),

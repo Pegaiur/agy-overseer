@@ -331,7 +331,7 @@ test('resolveRunThreadTitle 与 deriveFallbackProjectName：单发/多成员后�
     memberId: 'm2',
     isBlindTurn: true,
   });
-  assert.equal(blindTitle, 'OVSR · salon · case-abc · m2');
+  assert.equal(blindTitle, 'OVSR · salon · abcdef12 · m2');
   assert.equal(blindTitle.includes('机密'), false);
   assert.equal(blindTitle.includes('secret-alias'), false);
 

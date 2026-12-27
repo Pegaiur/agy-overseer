@@ -470,6 +470,8 @@ export interface DriverStartContextPort extends TurnContext {
   readonly projectName?: string;
   readonly fallbackProjectName?: string;
   readonly threadTitle?: string;
+  readonly threadTitleKind?: 'blind_placeholder' | 'topic';
+  readonly expectedBlindTitle?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
   readonly workerId?: string;
   /** Hermes 驱动扩展字段（可选，向后兼容）。 */

@@ -46,12 +46,12 @@ function clipTitleChars(text: string, maxChars: number): string {
 
 /**
  * 统一派生 Codex 持久线程标题（总长 <= 120 字符）：
- * - 盲审轮（含 salon_blind 持久 seed）强制中性脱敏格式 `OVSR · ${template} · ${caseId.slice(0, 8)} · ${memberId}`，绝不暴露 brief 或敏感别名；
+ * - 盲审轮（含 salon_blind 持久 seed）强制中性脱敏格式 `OVSR · ${template} · ${shortCase} · ${memberId}`（`shortCase` 剥离 `case-` 前缀后取前 8 位，空串兜底 `caseId.slice(0, 8)`），绝不暴露 brief 或敏感别名；
  * - 普通单发使用 caseTitle 或 brief 派生主标题；
  * - 普通多成员先为 ` · ${alias || memberId}` 预留长度，再裁剪主体确保总长 <= 120 字符。
  */
 export function resolveRunThreadTitle(input: ResolveRunThreadTitleInput): string {
-  const shortCase = input.caseId.slice(0, 8);
+  const shortCase = input.caseId.replace(/^case-/, '').slice(0, 8) || input.caseId.slice(0, 8);
   const template = normalizeInlineTitleSegment(String(input.template || 'single')) || 'single';
   const memberId = normalizeInlineTitleSegment(input.memberId) || 'm1';
 
@@ -132,6 +132,8 @@ export interface LaunchRunRequest {
   readonly projectName?: string;
   readonly fallbackProjectName?: string;
   readonly threadTitle?: string;
+  readonly threadTitleKind?: 'blind_placeholder' | 'topic';
+  readonly expectedBlindTitle?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;

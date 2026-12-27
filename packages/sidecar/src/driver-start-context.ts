@@ -50,6 +50,8 @@ export interface StartContextLaunchMeta {
   readonly projectName?: string;
   readonly fallbackProjectName?: string;
   readonly threadTitle?: string;
+  readonly threadTitleKind?: 'blind_placeholder' | 'topic';
+  readonly expectedBlindTitle?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
@@ -144,6 +146,8 @@ export function buildDriverStartContext(params: {
     ...(req.projectName ? { projectName: req.projectName } : {}),
     ...(req.fallbackProjectName ? { fallbackProjectName: req.fallbackProjectName } : {}),
     ...(req.threadTitle ? { threadTitle: req.threadTitle } : {}),
+    ...(req.threadTitleKind ? { threadTitleKind: req.threadTitleKind } : {}),
+    ...(req.expectedBlindTitle ? { expectedBlindTitle: req.expectedBlindTitle } : {}),
     ...(req.sessionMeta ? { sessionMeta: req.sessionMeta } : {}),
     ...(req.workerId ? { workerId: req.workerId } : {}),
     ...(req.memoryKey ? { memoryKey: req.memoryKey } : {}),

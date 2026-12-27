@@ -73,6 +73,7 @@ const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredEntryPaths',
   'deliveredPeerGuide',
   'deliveredOmittedImagePaths',
+  'threadTitleKind',
 ]);
 
 export interface CodexObservedState {
@@ -93,6 +94,7 @@ export interface CodexBindingState {
   readonly requestedEffort: string | null;
   readonly observed: CodexObservedState;
   readonly desktopProjectId: string | null;
+  readonly threadTitleKind?: 'blind_placeholder' | 'topic' | null;
   readonly pendingDeliveryMeta?: DeliveredContextMetadata;
   readonly deliveredSourceRunId?: string;
   readonly deliveredSourceMode?: 'default' | 'changes';
@@ -129,6 +131,13 @@ export function buildCodexCurrentBinding(
   }
   if (nonEmptyString(state.threadId)) {
     binding['threadId'] = state.threadId!.trim();
+    if (
+      state.threadTitleKind === 'blind_placeholder' ||
+      state.threadTitleKind === 'topic' ||
+      state.threadTitleKind === null
+    ) {
+      binding['threadTitleKind'] = state.threadTitleKind;
+    }
   }
   if (includeTurn && nonEmptyString(state.turnId)) {
     binding['turnId'] = state.turnId!.trim();
@@ -231,6 +240,40 @@ export function extractExplicitEphemeralFlag(raw: unknown): boolean | undefined 
   if (nested && typeof nested['ephemeral'] === 'boolean') return nested['ephemeral'];
   if (typeof root['ephemeral'] === 'boolean') return root['ephemeral'];
   return undefined;
+}
+
+/** 从 Codex 响应载荷的 thread 对象提取 name（非空串去空白返回、空白串或显式 null 返回 null、键缺失返回 undefined）。 */
+export function extractCodexThreadNameFromPayload(raw: unknown): string | null | undefined {
+  const thread = extractThreadObject(raw);
+  if (!thread || !Object.prototype.hasOwnProperty.call(thread, 'name')) {
+    return undefined;
+  }
+  const value = thread['name'];
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** 判定续聊是否具备盲写占位标题补刷资格（resumeRes 优先于 preRead；观测到不同非空名或外部改名通知即撤销）。 */
+export function resolveCodexResumeTitleRefresh(params: {
+  readonly expectedBlind: string;
+  readonly resumeRes: unknown;
+  readonly preRead: unknown;
+  readonly externalTitleChangedBeforeSend: boolean;
+}): { readonly shouldRefreshTitle: boolean; readonly threadTitleKind: 'blind_placeholder' | null } {
+  const observedFromResume = extractCodexThreadNameFromPayload(params.resumeRes);
+  const observedName =
+    observedFromResume !== undefined
+      ? observedFromResume
+      : extractCodexThreadNameFromPayload(params.preRead);
+  if (
+    params.externalTitleChangedBeforeSend ||
+    (typeof observedName === 'string' && observedName !== params.expectedBlind)
+  ) {
+    return { shouldRefreshTitle: false, threadTitleKind: null };
+  }
+  return { shouldRefreshTitle: true, threadTitleKind: 'blind_placeholder' };
 }
 
 export function extractTurnIdFromStartResponse(raw: unknown): string | null {

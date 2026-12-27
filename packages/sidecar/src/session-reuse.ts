@@ -43,6 +43,7 @@ export interface SessionReusePlan {
   readonly ephemeral: boolean;
   readonly contextMode: 'full' | 'delta';
   readonly resumedFromRunId?: string;
+  readonly refreshBlindTitle?: boolean;
   readonly threadId?: string;
   readonly expectedLastTurnId?: string;
   readonly resumeSessionId?: string;
@@ -497,12 +498,15 @@ export function planMemberSessionReuse(
     const derivedKey = `${CODEX_THREAD_KEY_PREFIX}${priorThreadId}`;
     const sessionKey = explicitStartSessionKey ?? derivedKey;
     const isReserve = input.phase === 'reserve';
+    const refreshBlindTitle =
+      !isReserve && prior.binding['threadTitleKind'] === 'blind_placeholder';
 
     return {
       mode: 'resume',
       ephemeral: false,
       contextMode: isReserve ? 'full' : 'delta',
       ...(isReserve ? {} : { resumedFromRunId: prior.runId }),
+      ...(refreshBlindTitle ? { refreshBlindTitle: true } : {}),
       threadId: priorThreadId,
       expectedLastTurnId: priorTurnId,
       sessionDir: null,

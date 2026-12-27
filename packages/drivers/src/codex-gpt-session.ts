@@ -16,13 +16,14 @@ import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
   CODEX_APP_SERVER_ARGS,
+  applyCodexPreSendThreadMetadata,
   buildCodexThreadStartParams,
   dispatchCodexServerRequest,
   initializeCodexTransport,
-  listAllDesktopProjects,
   parseCodexTurnCompletedNotification,
   performCodexReadOnlyThreadRead,
   raceCodexProbeWithWake,
+  resolveCodexDesktopProjectId,
   spawnCodexConnection,
   validateCodexThreadReadState,
   waitForCodexWakeOrTimeout,
@@ -58,12 +59,12 @@ import {
   isCodexActiveWriterError,
   isCodexInteractiveMethod,
   isCodexThreadBusy,
-  matchDesktopProject,
   mergeCodexObservedFromPayload,
   nonEmptyString,
   parseAgentItemRecord,
   remainingCodexRpcTimeoutMs,
   remainingOptionalCodexRpcTimeoutMs,
+  resolveCodexResumeTitleRefresh,
   type CodexAgentItemRecord,
   type CodexObservedState,
 } from './codex-gpt-protocol.ts';
@@ -102,6 +103,10 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
   let turnId: string | null = null;
   let effectiveEphemeral = options.ephemeral;
   let desktopProjectId: string | null = null;
+  let threadTitleKind: 'blind_placeholder' | 'topic' | null | undefined = undefined;
+  let shouldRefreshTitle = false;
+  let externalTitleChangedBeforeSend = false;
+  let selfRenamingThread = false;
   const observed: CodexObservedState = {};
   const warnings: string[] = [];
 
@@ -143,6 +148,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         requestedEffort,
         observed,
         desktopProjectId,
+        threadTitleKind,
         pendingDeliveryMeta: options.pendingDeliveryMeta,
         deliveredSourceRunId: options.pendingDeliveryMeta.deliveredSourceRunId,
         deliveredSourceMode: options.pendingDeliveryMeta.deliveredSourceMode,
@@ -174,7 +180,11 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
     if (msgThreadId && msgThreadId !== threadId) return;
 
     if (!sentTurnStart) {
-      if (msg.method === 'turn/started' || msg.method === 'turn/steered') externalActivityBeforeSend = true;
+      if (msg.method === 'turn/started' || msg.method === 'turn/steered') {
+        externalActivityBeforeSend = true;
+      } else if (msg.method === 'thread/name/updated' && !selfRenamingThread) {
+        externalTitleChangedBeforeSend = true;
+      }
       return;
     }
     if (bufferingBeforeTurnId) {
@@ -331,10 +341,10 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
       await initializeCodexTransport(mainConn.transport, initTimeoutMs);
 
       if (resumeThreadId) {
+        let preRead: unknown = undefined;
         if (continuityRequired) {
           const preReadTimeoutMs = preSendRpcTimeoutMs();
           if (preReadTimeoutMs <= 0) return await finishPreStartDeadline();
-          let preRead: unknown;
           try {
             preRead = await mainConn.transport.request(
               'thread/read',
@@ -401,26 +411,29 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         if (externalActivityBeforeSend || isCodexThreadBusy(resumeRes)) {
           return await finishPreStartBusy('thread/resume 返回目标 Codex 线程繁忙或检测到外部活动，拒绝干扰外部写者。');
         }
+        const expectedBlind = !effectiveEphemeral ? nonEmptyString(context.expectedBlindTitle) : null;
+        if (expectedBlind) {
+          ({ shouldRefreshTitle, threadTitleKind } = resolveCodexResumeTitleRefresh({
+            expectedBlind,
+            resumeRes,
+            preRead,
+            externalTitleChangedBeforeSend,
+          }));
+        }
       } else {
         if (!effectiveEphemeral) {
-          if (preSendRpcTimeoutMs() <= 0) return await finishPreStartDeadline();
-          try {
-            const projects = await listAllDesktopProjects(mainConn.transport, preSendRpcTimeoutMs);
-            if (preSendRpcTimeoutMs() <= 0) return await finishPreStartDeadline();
-            const projectMatchCwd =
-              nonEmptyString(context.worktree?.sourceCheckoutRoot) ?? options.cwd;
-            const matched = matchDesktopProject(projects, {
-              cwd: projectMatchCwd,
-              explicitProject: context.projectName,
-              fallbackProjectName: context.fallbackProjectName,
-              platform: options.platform,
-            });
-            if (matched) desktopProjectId = matched.id;
-            else warnings.push('desktop_project_unmatched');
-          } catch (err) {
-            if (isPreSendExternalTimeout(err)) return await finishPreStartDeadline();
-            warnings.push('desktop_project_list_failed');
-          }
+          const projRes = await resolveCodexDesktopProjectId({
+            transport: mainConn.transport,
+            cwd: nonEmptyString(context.worktree?.sourceCheckoutRoot) ?? options.cwd,
+            explicitProject: context.projectName,
+            fallbackProjectName: context.fallbackProjectName,
+            platform: options.platform,
+            preSendRpcTimeoutMs,
+            isPreSendExternalTimeout,
+            onWarning: (w) => warnings.push(w),
+          });
+          if (projRes.kind === 'deadline') return await finishPreStartDeadline();
+          desktopProjectId = projRes.desktopProjectId;
         }
 
         const startTimeoutMs = preSendRpcTimeoutMs();
@@ -456,6 +469,9 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
             'ephemeral_unsupported',
           );
         }
+        if (!effectiveEphemeral && context.threadTitleKind === 'blind_placeholder') {
+          threadTitleKind = 'blind_placeholder';
+        }
       }
 
       // ① onBound（无 turnId，无 deliveredSource*）；若 Store 拒绝新绑定则严禁在失败结算中回写被拒 threadId
@@ -469,34 +485,21 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         }
       }
 
-      if (!resumeThreadId && !effectiveEphemeral) {
-        const title = nonEmptyString(context.threadTitle);
-        if (!title) {
-          warnings.push('thread_title_missing');
-        } else {
-          const nameTimeoutMs = preSendRpcTimeoutMs();
-          if (nameTimeoutMs <= 0) return await finishPreStartDeadline();
-          await mainConn.transport
-            .request('thread/name/set', { threadId, name: title }, { timeoutMs: nameTimeoutMs })
-            .catch(() => { warnings.push('thread_name_set_failed'); });
-        }
-      } else if (resumeThreadId) {
-        if ((requestedModel !== null && observed.model !== requestedModel) || (requestedEffort !== null && observed.effort !== requestedEffort)) {
-          await context.hooks?.assertCurrent?.();
-          if (externalActivityBeforeSend) {
-            return await finishPreStartBusy('thread/settings/update 前检测到外部 turn 活动，拒绝改写活跃线程设置。');
-          }
-          const settingsTimeoutMs = preSendRpcTimeoutMs();
-          if (settingsTimeoutMs <= 0) return await finishPreStartDeadline();
-          await mainConn.transport
-            .request(
-              'thread/settings/update',
-              { threadId, ...(requestedModel ? { model: requestedModel } : {}), ...(requestedEffort ? { effort: requestedEffort } : {}) },
-              { timeoutMs: settingsTimeoutMs },
-            )
-            .catch(() => { warnings.push('thread_settings_update_failed'); });
-        }
-      }
+      const metaRes = await applyCodexPreSendThreadMetadata({
+        transport: mainConn.transport, threadId, resumeThreadId, effectiveEphemeral,
+        threadTitle: nonEmptyString(context.threadTitle), requestedModel, requestedEffort,
+        observedModel: observed.model, observedEffort: observed.effort,
+        initialShouldRefreshTitle: shouldRefreshTitle, initialThreadTitleKind: threadTitleKind,
+        assertCurrent: context.hooks?.assertCurrent,
+        isExternalActivityBeforeSend: () => externalActivityBeforeSend,
+        isExternalTitleChangedBeforeSend: () => externalTitleChangedBeforeSend,
+        preSendRpcTimeoutMs, isPreSendExternalTimeout,
+        setSelfRenaming: (active) => { selfRenamingThread = active; },
+        onWarning: (w) => { warnings.push(w); },
+      });
+      threadTitleKind = metaRes.threadTitleKind;
+      if (metaRes.kind === 'deadline') return await finishPreStartDeadline();
+      if (metaRes.kind === 'busy') return await finishPreStartBusy(metaRes.message);
 
       // ② onBeforeSend(currentBinding(false))（仍无 turnId）；若未经过 onBound 且本步拒绝绑定，同样禁止回写被拒 threadId
       if (context.hooks?.onBeforeSend) {
