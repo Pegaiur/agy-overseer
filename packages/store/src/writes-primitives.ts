@@ -36,6 +36,7 @@ export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
   'deliveredSourceRunId',
   'deliveredSourceMode',
   'deliveredEntryPaths',
+  'deliveredPeerGuide',
 ]);
 
 /** 剥离仅允许在 prompt 实际投递确认后落账的 delivered* 元数据键（纵深防早写泄漏）。 */
@@ -383,6 +384,7 @@ export interface SettledRunRowSnapshot {
   readonly member_id: string;
   readonly adapter: string;
   readonly send_state: SendState;
+  readonly started_at: string | null;
   readonly turn_id: string | null;
   readonly session_key: string | null;
   readonly input_json: string;
@@ -408,8 +410,9 @@ export function applySettledRunRowInTx(
   },
 ): void {
   const { run, settlement, now } = params;
+  // 严格仅成功经 markStartedTx 落账（started_at 非空）的运行才允许在终态补丁中保留 delivered* 键
   const effectiveBindingPatch =
-    run.send_state === 'none' || settlement.isPreStartBlocked
+    run.started_at === null || run.send_state === 'none' || settlement.isPreStartBlocked
       ? stripDeliveredBindingKeys(params.bindingPatch)
       : params.bindingPatch;
   const mergedBinding = cleanPendingThreadOnRealBind(

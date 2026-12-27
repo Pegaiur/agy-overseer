@@ -28,6 +28,8 @@ interface FakeAcpScenario {
     | 'inline_peer_ask';
   readonly peerAskTarget?: string;
   readonly peerAskQuestion?: string;
+  readonly peerPermissionToolCall?: Readonly<Record<string, unknown>>;
+  readonly peerDeniedReplyText?: string;
   readonly childReplyText?: string;
   readonly cancelDelayMs?: number;
   readonly emitUsageUpdates?: readonly Record<string, unknown>[];
@@ -87,6 +89,40 @@ let pendingPromptId: number | string | null = null;
 let pendingServerReqId = 900;
 let peerMcpSpec: { readonly command: string; readonly args: readonly string[] } | null = null;
 const serverReqResolvers = new Map<number, (msg: Record<string, unknown>) => void>();
+
+/** 从 session/new 或 session/resume 参数提取 ovsr-peer MCP 配置（未传 mcpServers 时保持现有配置）。 */
+function extractPeerMcpSpecFromParams(
+  params: Readonly<Record<string, unknown>>,
+  resetIfAbsent: boolean,
+): void {
+  if (!Array.isArray(params['mcpServers'])) {
+    if (resetIfAbsent) peerMcpSpec = null;
+    return;
+  }
+  const mcpServers = params['mcpServers'] as Array<Record<string, unknown>>;
+  const foundPeer = mcpServers.find((s) => s['name'] === 'ovsr-peer');
+  if (foundPeer && typeof foundPeer['command'] === 'string' && Array.isArray(foundPeer['args'])) {
+    peerMcpSpec = {
+      command: foundPeer['command'],
+      args: foundPeer['args'].filter((a): a is string => typeof a === 'string'),
+    };
+  } else {
+    peerMcpSpec = null;
+  }
+}
+
+/** 严格按 ACP session/request_permission 响应核验是否命中 allow_once 对应 optionId。 */
+function isPermissionAllowedByOption(
+  resp: Readonly<Record<string, unknown>>,
+  allowOptionId: string,
+): boolean {
+  const result = resp['result'];
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  const outcome = (result as Record<string, unknown>)['outcome'];
+  if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) return false;
+  const rec = outcome as Record<string, unknown>;
+  return rec['outcome'] === 'selected' && rec['optionId'] === allowOptionId;
+}
 
 function callInjectedPeerMcp(
   spec: { readonly command: string; readonly args: readonly string[] },
@@ -180,9 +216,26 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
     if (peerMcpSpec) {
       const target = scenario.peerAskTarget ?? 'a2';
       const question = scenario.peerAskQuestion ?? 'need inline peer check';
+      const defaultToolCall: Record<string, unknown> = {
+        toolCallId: 'tc-peer-ask-1',
+        name: 'call_mcp_tool',
+        kind: 'execute',
+        title: 'MCP Tool ask_peer',
+        rawInput: {
+          ServerName: 'ovsr-peer',
+          ToolName: 'ask_peer',
+          Arguments: { to: target, question },
+        },
+        args: {
+          ServerName: 'ovsr-peer',
+          ToolName: 'ask_peer',
+          Arguments: { to: target, question },
+        },
+      };
+      const toolCall = scenario.peerPermissionToolCall ?? defaultToolCall;
       const permResp = await sendServerRequest('session/request_permission', {
         sessionId: activeSessionId,
-        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { to: target, question } },
+        toolCall,
         options: [
           { optionId: 'opt-allow-1', kind: 'allow_once' },
           { optionId: 'opt-reject-1', kind: 'reject_once' },
@@ -190,15 +243,34 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
       });
       recorded.serverRequestResponses.push(permResp);
       flushLog();
-      const peerReply = await callInjectedPeerMcp(peerMcpSpec, target, question);
-      dynamicReplyText = `INLINE_PEER_OK::${peerReply}`;
+      if (isPermissionAllowedByOption(permResp, 'opt-allow-1')) {
+        const peerReply = await callInjectedPeerMcp(peerMcpSpec, target, question);
+        dynamicReplyText = `INLINE_PEER_OK::${peerReply}`;
+      } else {
+        // 严格防假阳性：权限未获 allow_once 时返回工具拒绝错误且绝不触发子 Run
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: activeSessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: String(toolCall['toolCallId'] ?? 'tc-peer-ask-1'),
+              status: 'failed',
+              error: 'permission_denied',
+            },
+          },
+        });
+        dynamicReplyText = scenario.peerDeniedReplyText ?? 'INLINE_PEER_DENIED';
+      }
     } else {
       dynamicReplyText = scenario.childReplyText ?? 'CHILD_ACP_ANSWER_42';
     }
   } else if (mode === 'permission_peer') {
     const resp = await sendServerRequest('session/request_permission', {
       sessionId: activeSessionId,
-      toolCall: {
+      toolCall: scenario.peerPermissionToolCall ?? {
+        name: 'ovsr-peer/ask_peer',
         title: 'ovsr-peer/ask_peer',
         rawInput: { target: 'reviewer', question: 'check?' },
       },
@@ -351,18 +423,7 @@ rl.on('line', (line) => {
   if (method === 'session/new' && id !== undefined) {
     const sid = scenario.sessionNewId !== undefined ? scenario.sessionNewId : 'acp-sess-1';
     activeSessionId = sid;
-    const mcpServers = Array.isArray(params['mcpServers'])
-      ? (params['mcpServers'] as Array<Record<string, unknown>>)
-      : [];
-    const foundPeer = mcpServers.find((s) => s['name'] === 'ovsr-peer');
-    if (foundPeer && typeof foundPeer['command'] === 'string' && Array.isArray(foundPeer['args'])) {
-      peerMcpSpec = {
-        command: foundPeer['command'],
-        args: foundPeer['args'].filter((a): a is string => typeof a === 'string'),
-      };
-    } else {
-      peerMcpSpec = null;
-    }
+    extractPeerMcpSpecFromParams(params, true);
     send({
       jsonrpc: '2.0',
       id,
@@ -419,6 +480,7 @@ rl.on('line', (line) => {
       return;
     }
     activeSessionId = reqSid;
+    extractPeerMcpSpecFromParams(params, true);
     send({
       jsonrpc: '2.0',
       id,

@@ -666,6 +666,11 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
       : input.existingPendingMeta?.deliveredEntryPaths
         ? { deliveredEntryPaths: input.existingPendingMeta.deliveredEntryPaths }
         : {}),
+    ...(typeof caseRes?.pendingDeliveryMeta.deliveredPeerGuide === 'boolean'
+      ? { deliveredPeerGuide: caseRes.pendingDeliveryMeta.deliveredPeerGuide }
+      : typeof input.existingPendingMeta?.deliveredPeerGuide === 'boolean'
+        ? { deliveredPeerGuide: input.existingPendingMeta.deliveredPeerGuide }
+        : {}),
   };
 
   const mode: SourceContextMode =

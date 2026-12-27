@@ -157,8 +157,8 @@ test('P0-1 窄权限白名单：call_mcp_tool 嵌套校验、args 冲突拒绝�
     null,
   );
 
-  // 4. 显式拒绝 toolCall.kind ∈ {edit, delete, move, execute}（两类形态均拒）
-  for (const kind of ['edit', 'delete', 'move', 'execute']) {
+  // 4. 形态 ① 严禁 edit/delete/move（允许实证 execute）；形态 ② 严禁 edit/delete/move/execute
+  for (const kind of ['edit', 'delete', 'move']) {
     assert.equal(
       matchNarrowPermissionApproval(
         {
@@ -173,11 +173,13 @@ test('P0-1 窄权限白名单：call_mcp_tool 嵌套校验、args 冲突拒绝�
       null,
       `call_mcp_tool 必须拒绝 kind=${kind}`,
     );
+  }
+  for (const kind of ['edit', 'delete', 'move', 'execute']) {
     assert.equal(
       matchNarrowPermissionApproval(
         {
           sessionId: 'sess-1',
-          toolCall: { title: 'ovsr-peer/ask_peer', kind, rawInput: { to: 'rev', question: 'hi' } },
+          toolCall: { name: 'ovsr-peer/ask_peer', kind, rawInput: { to: 'rev', question: 'hi' } },
           options: allowOpts,
         },
         rule,

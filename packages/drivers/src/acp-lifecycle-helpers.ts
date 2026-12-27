@@ -80,6 +80,9 @@ export function buildDeliveredMetaBindingPatch(
   if (Array.isArray(meta.deliveredEntryPaths)) {
     patch['deliveredEntryPaths'] = [...meta.deliveredEntryPaths];
   }
+  if (typeof meta.deliveredPeerGuide === 'boolean') {
+    patch['deliveredPeerGuide'] = meta.deliveredPeerGuide;
+  }
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
@@ -163,6 +166,28 @@ export interface ArbitrateAcpOutcomeInput {
   readonly message?: string;
   /** 检测到外部 Gateway / 后台代理证据时，已尝试投递但缺完整终帧即使本地退出仍落 unknown/gateway_quiescence_unverified。 */
   readonly gatewayEvidence?: boolean;
+  /** 仅隔离工作树写轮延后空回判定至 Sidecar 权威冻结依据，防止绕过 missing_baseline_commit 或截断无文本代码改动。 */
+  readonly deferEmptyOutputCheck?: boolean;
+}
+
+/** AGY / Hermes 共享：隔离 attached worktree 缺基线时将正常完成降级为 unknown/missing_baseline_commit 并保留原始诊断。 */
+export function applyMissingIsolatedBaselineOutcome(
+  outcome: DriverRunOutcomePort,
+  patchedResult: Readonly<Record<string, unknown>>,
+  extras?: Partial<Pick<DriverRunOutcomePort, 'usageSummary' | 'beforeImages' | 'bindingPatch'>>,
+): DriverRunOutcomePort {
+  return {
+    ...outcome,
+    ...(extras ?? {}),
+    status: 'unknown',
+    reason: 'missing_baseline_commit',
+    message: '隔离 worktree 缺少基线提交（baseline.commitRef），无法建立可信变更依据。',
+    result: withOriginalDiagnostics(
+      patchedResult,
+      'completed',
+      outcome.reason ?? 'end_turn',
+    ),
+  };
 }
 
 /**
@@ -390,6 +415,19 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
         result: withOriginalDiagnostics(resultExtras, 'completed', 'end_turn'),
       };
     }
+    const isEmptyReport = reportText.trim().length === 0;
+    if (isEmptyReport && input.deferEmptyOutputCheck !== true) {
+      return {
+        status: 'failed',
+        reason: 'empty_output',
+        message: message ?? 'ACP 正常结束但未产出有效正文。',
+        reportText,
+        stopEvidence,
+        endTurnReceived: true,
+        bindingPatch,
+        result: withOriginalDiagnostics(resultExtras, 'completed', 'end_turn'),
+      };
+    }
     return {
       status: 'completed',
       reason: 'end_turn',
@@ -398,6 +436,9 @@ export function arbitrateAcpOutcome(input: ArbitrateAcpOutcomeInput): DriverRunO
       ...(previewText !== undefined ? { preview: previewText } : {}),
       stopEvidence,
       endTurnReceived: true,
+      ...(isEmptyReport && input.deferEmptyOutputCheck === true
+        ? { deferredEmptyOutputCheck: true }
+        : {}),
       bindingPatch,
       result: resultExtras,
     };

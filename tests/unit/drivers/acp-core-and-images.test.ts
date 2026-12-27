@@ -286,11 +286,11 @@ test('preStartBlocked 精确边界与权限窄放行判定', () => {
   assert.equal(afterWriteBlocked.status, 'blocked');
   assert.equal(afterWriteBlocked.preStartBlocked, undefined);
 
-  // 窄放行仅在有效注入 ovsr-peer MCP + 严格匹配 ovsr-peer/ask_peer + expectedArgs + allow_once 时放行
+  // 窄放行仅在有效注入 ovsr-peer MCP + 结构化名称严格匹配 ovsr-peer/ask_peer + expectedArgs + allow_once 时放行
   const peerServers = [{ name: 'ovsr-peer', command: 'node', args: [] }];
   const allowed = matchNarrowPermissionApproval(
     {
-      toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
+      toolCall: { name: 'ovsr-peer/ask_peer', title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
       options: [{ optionId: 'o1', kind: 'allow_once' }],
     },
     { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },
@@ -298,11 +298,24 @@ test('preStartBlocked 精确边界与权限窄放行判定', () => {
   );
   assert.equal(allowed, 'o1');
 
-  // 未注入 ovsr-peer MCP、缺 expectedArgs、其他工具名、参数不一致均严格拒绝
+  // 彻底禁止仅凭 title（含 title: 'ovsr-peer/ask_peer'）独立认证工具身份
   assert.equal(
     matchNarrowPermissionApproval(
       {
         toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
+        options: [{ optionId: 'o1', kind: 'allow_once' }],
+      },
+      { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },
+      peerServers,
+    ),
+    null,
+  );
+
+  // 未注入 ovsr-peer MCP、缺 expectedArgs、其他工具名、参数不一致均严格拒绝
+  assert.equal(
+    matchNarrowPermissionApproval(
+      {
+        toolCall: { name: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
         options: [{ optionId: 'o1', kind: 'allow_once' }],
       },
       { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },
@@ -313,7 +326,7 @@ test('preStartBlocked 精确边界与权限窄放行判定', () => {
   assert.equal(
     matchNarrowPermissionApproval(
       {
-        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
+        toolCall: { name: 'ovsr-peer/ask_peer', rawInput: { target: 'rev' } },
         options: [{ optionId: 'o1', kind: 'allow_once' }],
       },
       { serverName: 'ovsr-peer', toolName: 'ask_peer' },
@@ -324,7 +337,7 @@ test('preStartBlocked 精确边界与权限窄放行判定', () => {
   assert.equal(
     matchNarrowPermissionApproval(
       {
-        toolCall: { title: 'other/tool', rawInput: { a: 1 } },
+        toolCall: { name: 'other/tool', rawInput: { a: 1 } },
         options: [{ optionId: 'o1', kind: 'allow_once' }],
       },
       { serverName: 'other', toolName: 'tool', expectedArgs: { a: 1 } },
@@ -335,7 +348,7 @@ test('preStartBlocked 精确边界与权限窄放行判定', () => {
   assert.equal(
     matchNarrowPermissionApproval(
       {
-        toolCall: { title: 'ovsr-peer/ask_peer', rawInput: { target: 'other' } },
+        toolCall: { name: 'ovsr-peer/ask_peer', rawInput: { target: 'other' } },
         options: [{ optionId: 'o1', kind: 'allow_once' }],
       },
       { serverName: 'ovsr-peer', toolName: 'ask_peer', expectedArgs: { target: 'rev' } },

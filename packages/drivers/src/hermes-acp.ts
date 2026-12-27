@@ -22,7 +22,10 @@ import {
   type ProbeStopInfo,
 } from '@ovsr/platform';
 import { startAcpLifecycle } from './acp-lifecycle.ts';
-import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
+import {
+  applyMissingIsolatedBaselineOutcome,
+  createUnstartedStopEvidence,
+} from './acp-lifecycle-helpers.ts';
 import {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
@@ -324,9 +327,18 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         },
       };
 
+      const isIsolatedWorktree =
+        context.worktree?.attached === true && context.worktree.kind === 'worktree';
+      const isMissingIsolatedBaseline =
+        isIsolatedWorktree &&
+        (!context.worktree!.baseline?.commitRef ||
+          context.worktree!.baseline.commitRef.trim().length === 0);
+      const isIsolatedWorktreeWrite = isIsolatedWorktree && context.access === 'write';
+
       const handle = startAcpLifecycle({
         runId: context.runId,
         cwd: workspaceDir,
+        deferEmptyOutputCheck: isIsolatedWorktreeWrite,
         capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
         hooks: context.hooks,
         rpcTimeoutMs,
@@ -433,6 +445,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         },
         async wait(): Promise<DriverRunOutcomePort> {
           const outcome = await originalWait();
+          let mergedOutcome: DriverRunOutcomePort = outcome;
           if (negotiation) {
             // 保留运行期 session/update(config_option_update) 观测到的最新配置，绝不用发送前快照倒覆盖
             const rawCfg = outcome.bindingPatch?.['config'] as
@@ -449,7 +462,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
               mode:
                 nonEmpty(liveObs?.['mode']) ?? negotiation.observed.mode,
             };
-            return {
+            mergedOutcome = {
               ...outcome,
               bindingPatch: {
                 ...(outcome.bindingPatch ?? {}),
@@ -460,7 +473,10 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
               },
             };
           }
-          return outcome;
+          if (isMissingIsolatedBaseline && mergedOutcome.status === 'completed') {
+            return applyMissingIsolatedBaselineOutcome(mergedOutcome, mergedOutcome.result ?? {});
+          }
+          return mergedOutcome;
         },
       };
     },

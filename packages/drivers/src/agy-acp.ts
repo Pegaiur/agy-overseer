@@ -29,7 +29,10 @@ import {
   type AcpPromptContentBlock,
 } from './acp-lifecycle.ts';
 import { applyAcpSessionConfig } from './acp-session.ts';
-import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
+import {
+  applyMissingIsolatedBaselineOutcome,
+  createUnstartedStopEvidence,
+} from './acp-lifecycle-helpers.ts';
 import {
   extractImageSpecs,
   validateAndLoadAgyImages,
@@ -511,15 +514,18 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         keepSessionDir: isPersistent,
       };
 
+      const isIsolatedWorktree =
+        context.worktree?.attached === true && context.worktree.kind === 'worktree';
       const isMissingIsolatedBaseline =
-        context.worktree?.attached === true &&
-        context.worktree.kind === 'worktree' &&
-        (!context.worktree.baseline?.commitRef ||
-          context.worktree.baseline.commitRef.trim().length === 0);
+        isIsolatedWorktree &&
+        (!context.worktree!.baseline?.commitRef ||
+          context.worktree!.baseline.commitRef.trim().length === 0);
+      const isIsolatedWorktreeWrite = isIsolatedWorktree && context.access === 'write';
 
       const handle = startAcpLifecycle({
         runId: context.runId,
         cwd: workspaceDir,
+        deferEmptyOutputCheck: isIsolatedWorktreeWrite,
         capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
         hooks: context.hooks,
         rpcTimeoutMs: options.rpcTimeoutMs,
@@ -641,38 +647,20 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             ...(tempDirCleanupError ? { tempSessionDirCleanupError: tempDirCleanupError } : {}),
           };
 
-          // 契约 §2.1：隔离 attached worktree 缺基线时，ACP 完成仲裁为 unknown/missing_baseline_commit（补录原始完成诊断）
-          const finalOutcome: DriverRunOutcomePort =
-            isMissingIsolatedBaseline && outcome.status === 'completed'
-              ? {
-                  ...outcome,
-                  status: 'unknown',
-                  reason: 'missing_baseline_commit',
-                  message: '隔离 worktree 缺少基线提交（baseline.commitRef），无法建立可信变更依据。',
-                  ...(usageSummary ? { usageSummary } : {}),
-                  ...(beforeImages.length > 0 ? { beforeImages } : {}),
-                  result: {
-                    ...patchedResult,
-                    originalStatus:
-                      typeof patchedResult['originalStatus'] === 'string' &&
-                      patchedResult['originalStatus'].length > 0
-                        ? patchedResult['originalStatus']
-                        : 'completed',
-                    originalReason:
-                      typeof patchedResult['originalReason'] === 'string' &&
-                      patchedResult['originalReason'].length > 0
-                        ? patchedResult['originalReason']
-                        : (outcome.reason ?? 'end_turn'),
-                  },
-                }
-              : {
-                  ...outcome,
-                  ...(usageSummary ? { usageSummary } : {}),
-                  ...(beforeImages.length > 0 ? { beforeImages } : {}),
-                  result: patchedResult,
-                };
+          // 契约 §2.1：隔离 attached worktree 缺基线时，ACP 完成优先仲裁为 unknown/missing_baseline_commit（补录原始完成诊断）
+          if (isMissingIsolatedBaseline && outcome.status === 'completed') {
+            return applyMissingIsolatedBaselineOutcome(outcome, patchedResult, {
+              ...(usageSummary ? { usageSummary } : {}),
+              ...(beforeImages.length > 0 ? { beforeImages } : {}),
+            });
+          }
 
-          return finalOutcome;
+          return {
+            ...outcome,
+            ...(usageSummary ? { usageSummary } : {}),
+            ...(beforeImages.length > 0 ? { beforeImages } : {}),
+            result: patchedResult,
+          };
         },
       };
     },

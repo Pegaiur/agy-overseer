@@ -496,6 +496,8 @@ export interface DriverRunOutcomePort {
   readonly stopEvidence?: StopEvidence | null;
   readonly endTurnReceived?: boolean;
   readonly preStartBlocked?: boolean;
+  /** 隔离工作树写轮空正文延后至 Sidecar 取得权威冻结 reviewBasis 后再统一裁决。 */
+  readonly deferredEmptyOutputCheck?: boolean;
   readonly bindingPatch?: Readonly<Record<string, unknown>>;
   readonly executionPatch?: Readonly<Record<string, unknown>>;
   readonly usageSummary?: UsageSummary;

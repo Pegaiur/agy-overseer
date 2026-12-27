@@ -251,3 +251,72 @@ export function isStageEligibleForResume(stage: string, via: string | null): boo
   if (stage === 'implement') return false;
   return stage === 'rework' || stage === 'salon_turn' || stage === 'consult';
 }
+
+/**
+ * 历史旧 Run 缺 binding.deliveredPeerGuide 键时的回退判定：
+ * - 仅认已交付（startedAt 非空或已 completed）、非盲、depth-0（ask_return 属 depth-0，排除 handover/ask_reply/轮内子 Run）的 full 回合；
+ * - 严禁把旧版 delta 回合（如 salon_turn#1(delta)）误判为已交付协作者白名单。
+ */
+export function isLegacyFullRunDeliveredPeerGuide(
+  detail: RunDetailView,
+  caseDetail: CaseDetailView | null,
+): boolean {
+  if (detail.startedAt === null && detail.status !== 'completed') {
+    return false;
+  }
+  if (
+    nonEmpty(detail.binding['resumedFromRunId']) !== null ||
+    nonEmpty(detail.input['resumedFromRunId']) !== null ||
+    detail.input['contextMode'] === 'delta'
+  ) {
+    return false;
+  }
+  if (detail.input['inlinePeerAsk'] === true) {
+    return false;
+  }
+
+  const triggerPost =
+    detail.triggerPostId !== null && caseDetail
+      ? caseDetail.posts.find((p) => p.id === detail.triggerPostId)
+      : undefined;
+  const template = caseDetail?.template ?? 'single';
+  const { stage, via } = resolveNormalizedStageAndVia({
+    runInput: detail.input,
+    triggerPost,
+    template,
+    purpose: detail.purpose,
+  });
+  if (via === 'handover' || via === 'ask_reply' || stage === 'ask_reply') {
+    return false;
+  }
+  if (stage === 'salon_blind' || detail.input['independentBlind'] === true) {
+    return false;
+  }
+  if (stage === 'review' && detail.input['resumeKind'] !== 'continue') {
+    return false;
+  }
+  if (
+    stage === 'consult' &&
+    detail.input['resumeKind'] !== 'continue' &&
+    detail.input['resumeKind'] !== 'answer_human'
+  ) {
+    const tc =
+      detail.input['turnContext'] && typeof detail.input['turnContext'] === 'object'
+        ? (detail.input['turnContext'] as Record<string, unknown>)
+        : undefined;
+    const solicitId =
+      typeof tc?.['solicitPostId'] === 'number'
+        ? (tc['solicitPostId'] as number)
+        : detail.triggerPostId;
+    const solicitPost =
+      solicitId !== null && caseDetail
+        ? caseDetail.posts.find((p) => p.id === solicitId)
+        : undefined;
+    const consultBlind = solicitPost
+      ? solicitPost.payload['independentReview'] === true
+      : detail.input['independentBlind'] !== false &&
+        caseDetail?.config['independentReview'] === true;
+    if (consultBlind) return false;
+  }
+  return true;
+}
