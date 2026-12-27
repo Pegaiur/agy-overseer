@@ -282,12 +282,23 @@ export function normalizeValidatedImagePaths(
   if (raw.length === 0) return undefined;
   const out: string[] = [];
   for (const item of raw) {
-    if (typeof item !== 'string' || item.trim().length === 0) {
+    if (typeof item !== 'string') {
       throw new ContractError(ERROR_CODES.INVALID_INPUT, 'imagePaths 每项必须为非空字符串。', {
         reason: 'invalid_image_paths',
       });
     }
-    out.push(item.trim());
+    if (/[\x00-\x1f\x7f]/.test(item)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'imagePaths 条目禁止包含控制字符。', {
+        reason: 'invalid_image_paths',
+      });
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'imagePaths 每项必须为非空字符串。', {
+        reason: 'invalid_image_paths',
+      });
+    }
+    out.push(trimmed);
   }
   return out;
 }

@@ -13,8 +13,6 @@ import {
   buildHermesWorkerEnv,
   classifyProbeStopError,
   probeHermesCli,
-  probeWorkspace,
-  realpathSafe,
   resolveHermesExecutable,
   resolveHermesMemoryKey,
   spawnManagedProcess,
@@ -22,7 +20,10 @@ import {
   type ProbeStopInfo,
 } from '@ovsr/platform';
 import { startAcpLifecycle } from './acp-lifecycle.ts';
-import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
+import {
+  applyMissingIsolatedBaselineOutcome,
+  createUnstartedStopEvidence,
+} from './acp-lifecycle-helpers.ts';
 import {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
@@ -37,7 +38,7 @@ import {
   assembleDriverPromptAndDeliveryMeta,
   createImmediateBlockedHandle,
   resolveDriverSourceContext,
-  resolveWorktreeOriginCheckout,
+  resolveDriverTargetCheckout,
 } from './driver-source-context.ts';
 import type { SourceRunRecordLike } from './source-context.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
@@ -150,24 +151,13 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
 
     async start(context: DriverStartContextPort): Promise<DriverRunHandle> {
       const workspaceDir = context.worktree?.worktreeCwd ?? context.cwd ?? process.cwd();
-      const requestedSourceRunId = nonEmpty(context.sourceRunId) ?? undefined;
-
-      // 1. 计算检出坐标（承接 context.checkoutKey 供 memoryKey 4 域计算）并解析统一来源上下文
-      let targetCheckoutRoot = realpathSafe(workspaceDir);
-      let targetCheckoutKey: string | undefined = nonEmpty(context.checkoutKey) ?? undefined;
-      if (context.worktree) {
-        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
-        targetCheckoutRoot = origin.checkoutRoot;
-        targetCheckoutKey = origin.checkoutKey;
-      } else if (requestedSourceRunId) {
-        try {
-          const probed = await probeWorkspace(workspaceDir, { platform });
-          targetCheckoutRoot = probed.checkoutRoot;
-          targetCheckoutKey = targetCheckoutKey ?? probed.checkoutKey;
-        } catch {
-          // 忽略 git 探测异常
-        }
-      }
+      // 1. 三驱动共享检出坐标推导（承接 context.checkoutKey 供 memoryKey 4 域计算，含非 Git 显式 cwdRel 回溯）并解析统一来源上下文
+      const { targetCheckoutRoot, targetCheckoutKey } = await resolveDriverTargetCheckout({
+        context,
+        workspaceDir,
+        platform,
+        initialCheckoutKey: nonEmpty(context.checkoutKey) ?? undefined,
+      });
 
       const sourceCtx = resolveDriverSourceContext({
         driverId: 'hermes-acp',
@@ -324,9 +314,18 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         },
       };
 
+      const isIsolatedWorktree =
+        context.worktree?.attached === true && context.worktree.kind === 'worktree';
+      const isMissingIsolatedBaseline =
+        isIsolatedWorktree &&
+        (!context.worktree!.baseline?.commitRef ||
+          context.worktree!.baseline.commitRef.trim().length === 0);
+      const isIsolatedWorktreeWrite = isIsolatedWorktree && context.access === 'write';
+
       const handle = startAcpLifecycle({
         runId: context.runId,
         cwd: workspaceDir,
+        deferEmptyOutputCheck: isIsolatedWorktreeWrite,
         capabilities: STATIC_DRIVER_CAPABILITIES['hermes-acp'],
         hooks: context.hooks,
         rpcTimeoutMs,
@@ -433,6 +432,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
         },
         async wait(): Promise<DriverRunOutcomePort> {
           const outcome = await originalWait();
+          let mergedOutcome: DriverRunOutcomePort = outcome;
           if (negotiation) {
             // 保留运行期 session/update(config_option_update) 观测到的最新配置，绝不用发送前快照倒覆盖
             const rawCfg = outcome.bindingPatch?.['config'] as
@@ -449,7 +449,7 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
               mode:
                 nonEmpty(liveObs?.['mode']) ?? negotiation.observed.mode,
             };
-            return {
+            mergedOutcome = {
               ...outcome,
               bindingPatch: {
                 ...(outcome.bindingPatch ?? {}),
@@ -460,7 +460,10 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
               },
             };
           }
-          return outcome;
+          if (isMissingIsolatedBaseline && mergedOutcome.status === 'completed') {
+            return applyMissingIsolatedBaselineOutcome(mergedOutcome, mergedOutcome.result ?? {});
+          }
+          return mergedOutcome;
         },
       };
     },

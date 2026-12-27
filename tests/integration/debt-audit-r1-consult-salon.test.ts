@@ -345,7 +345,7 @@ test('R1-P1#2：非盲 consult 顾问 ask_human 与交棒预检失败在任意�
           dispose: async () => {},
         };
       },
-      (adapterId, opts) => {
+      (adapterId) => {
         const caps = {
           adapter: adapterId as 'agy-acp' | 'codex-gpt',
           role: (adapterId === 'codex-gpt' ? 'gpt' : 'acp') as 'acp' | 'gpt',
@@ -357,8 +357,8 @@ test('R1-P1#2：非盲 consult 顾问 ask_human 与交棒预检失败在任意�
           memoryIsolation: 'none' as const,
           defaultMemoryScope: null,
         };
-        if (adapterId === 'codex-gpt' && opts?.required?.supportsImages) {
-          return { ok: false, unsatisfied: ['supportsImages'], warnings: [], capabilities: caps, reason: 'capability_unsupported' };
+        if (adapterId === 'codex-gpt') {
+          return { ok: false, unsatisfied: ['driver_unavailable'], warnings: [], capabilities: caps, reason: 'driver_unavailable' };
         }
         return { ok: true, unsatisfied: [], warnings: [], capabilities: caps };
       },
@@ -366,8 +366,6 @@ test('R1-P1#2：非盲 consult 顾问 ask_human 与交棒预检失败在任意�
     const engine = new CaseEngine({ instanceId: 'sc-p12b', store, drivers, signals, runsDir: path.join(dir, 'runs') });
 
     try {
-      const imgPath = path.join(dir, 'img.png');
-      fs.writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
       const started = engine.startMultiMemberCase({
         requestId: 'req-order-ho',
         caseId: 'case-order-ho',
@@ -383,7 +381,6 @@ test('R1-P1#2：非盲 consult 顾问 ask_human 与交棒预检失败在任意�
           maxRuns: 8,
           independentReview: false,
           peerMode: 'end_turn',
-          imagePaths: [imgPath],
           members: [
             { id: 'c1', role: 'peer', access: 'read', workerId: 'agy-expert', adapter: 'agy-acp', canHandover: ['adv'] },
             { id: 'c2', role: 'peer', access: 'read', workerId: 'agy-expert', adapter: 'agy-acp' },
@@ -406,8 +403,8 @@ test('R1-P1#2：非盲 consult 顾问 ask_human 与交棒预检失败在任意�
     }
   };
 
-  assert.deepEqual(await runHandoverOrder(true), { exitClass: 'fault', reason: 'capability_unsupported', gatherCount: 0 });
-  assert.deepEqual(await runHandoverOrder(false), { exitClass: 'fault', reason: 'capability_unsupported', gatherCount: 0 });
+  assert.deepEqual(await runHandoverOrder(true), { exitClass: 'fault', reason: 'driver_unavailable', gatherCount: 0 });
+  assert.deepEqual(await runHandoverOrder(false), { exitClass: 'fault', reason: 'driver_unavailable', gatherCount: 0 });
 });
 
 test('R1-P1#3：圆桌盲审首轮/中段失败恢复重开隔离盲写，且 p1 交棒顾问后顺延至 p2（绝不折返 p1）', async () => {

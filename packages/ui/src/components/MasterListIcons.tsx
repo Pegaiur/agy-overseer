@@ -88,3 +88,47 @@ export function ArrowUpRightIcon({ size = 11 }: { readonly size?: number }) {
     </svg>
   );
 }
+
+export function LoadMoreIcon({ size = 12 }: { readonly size?: number }) {
+  return (
+    <svg
+      className="ov-icon ov-icon-load-more"
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        d="M8 3.25V11.75M4.5 8.5L8 12L11.5 8.5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function SpinnerIcon({ size = 12 }: { readonly size?: number }) {
+  return (
+    <svg
+      className="ov-icon ov-icon-spin"
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeOpacity="0.25" strokeWidth="1.7" />
+      <path
+        d="M13.5 8A5.5 5.5 0 0 0 8 2.5"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}

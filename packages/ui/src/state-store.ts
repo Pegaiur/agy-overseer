@@ -21,6 +21,8 @@ export {
   type BoardState,
   type BoardViewMode,
   type HistoryLaneMode,
+  type HistoryLoadFeedback,
+  type TailRecoveryState,
 } from './state-model.ts';
 
 export {

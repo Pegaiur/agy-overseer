@@ -8,6 +8,7 @@
 // | 可执行探测与预检   | 持久目录归属校验 + 预建目录前预验 prompt；未命中回落裸名 | 缺可执行报 executable_not_found               | 先建隔离 workerEnv / hermesHome；缺 CLI 附 hermes_not_installed |
 // | onStarted 与账本   | ACP 生命周期 + 图片加载 + AgyWireUsageTracker      | Codex JSON-RPC 连接 + 线程连续性校验          | ACP 生命周期 + config 协商 + Gateway 静默护栏            |
 
+import path from 'node:path';
 import type {
   CanonicalDriverId,
   DeliveredContextMetadata,
@@ -17,7 +18,7 @@ import type {
   StopEvidence,
   WorktreeAttachment,
 } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { foldPathKey, probeWorkspace, realpathSafe } from '@ovsr/platform';
 import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import { STATIC_DRIVER_CAPABILITIES } from './capabilities.ts';
 import {
@@ -27,6 +28,7 @@ import {
   wrapSourceContextSections,
   type SourceRunRecordLike,
 } from './source-context.ts';
+import { normalizeCwdRel } from './worktree-diff-parse.ts';
 
 type UnifiedContextOutcome = ReturnType<typeof resolveUnifiedContext>;
 type UnifiedContextSuccess = Extract<UnifiedContextOutcome, { readonly ok: true }>;
@@ -79,6 +81,70 @@ export function resolveWorktreeOriginCheckout(
   return {
     checkoutRoot: worktree.checkoutRoot,
     checkoutKey: worktree.checkoutKey,
+  };
+}
+
+/**
+ * 三驱动共享目标检出坐标推导（对齐 agy-acp / codex-gpt / hermes-acp）：
+ * - worktree：按宿主 sourceCheckoutRoot 维持原检出身份；
+ * - direct + sourceRunId：优先 probeWorkspace；若为 git 仓取 git 检出根；
+ *   若为 non_git / unknown / 探测失败且带显式非 '.' cwdRel，统一按相对层级向上回溯检出根；
+ *   严守 git / non_git / unknown 边界，绝不借 repoKey 放宽同检出限制。
+ */
+export async function resolveDriverTargetCheckout(params: {
+  readonly context: DriverStartContextPort;
+  readonly workspaceDir: string;
+  readonly platform: NodeJS.Platform;
+  readonly initialCheckoutKey?: string;
+}): Promise<{ readonly targetCheckoutRoot: string; readonly targetCheckoutKey?: string }> {
+  const { context, workspaceDir, platform } = params;
+  if (context.worktree) {
+    const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
+    return { targetCheckoutRoot: origin.checkoutRoot, targetCheckoutKey: origin.checkoutKey };
+  }
+
+  const realWs = realpathSafe(workspaceDir);
+  let targetCheckoutRoot = realWs;
+  let targetCheckoutKey: string | undefined = nonEmptyTrimmed(params.initialCheckoutKey);
+  const requestedSourceRunId = nonEmptyTrimmed(context.sourceRunId);
+
+  if (!requestedSourceRunId) {
+    return { targetCheckoutRoot, targetCheckoutKey };
+  }
+
+  let probed: Awaited<ReturnType<typeof probeWorkspace>> | null = null;
+  try {
+    probed = await probeWorkspace(workspaceDir, { platform });
+  } catch {
+    probed = null;
+  }
+
+  if (probed && probed.gitState === 'git') {
+    return {
+      targetCheckoutRoot: probed.checkoutRoot,
+      targetCheckoutKey: targetCheckoutKey ?? probed.checkoutKey,
+    };
+  }
+
+  // 仅明确判定为 non_git 时允许按显式 cwdRel 层数回溯；unknown 与探测失败严禁凭层数外扩检出边界（P1-2）
+  if (probed && probed.gitState === 'non_git') {
+    const rawCwdRel = nonEmptyTrimmed(context.cwdRel);
+    if (rawCwdRel && rawCwdRel !== '.') {
+      const normRel = normalizeCwdRel(rawCwdRel);
+      if (normRel !== '.') {
+        const depth = normRel.split('/').length;
+        targetCheckoutRoot = realpathSafe(
+          path.resolve(realWs, ...Array.from({ length: depth }, () => '..')),
+        );
+        return { targetCheckoutRoot, targetCheckoutKey };
+      }
+      return { targetCheckoutRoot: realWs, targetCheckoutKey };
+    }
+  }
+
+  return {
+    targetCheckoutRoot: probed?.checkoutRoot ?? realWs,
+    targetCheckoutKey: targetCheckoutKey ?? probed?.checkoutKey,
   };
 }
 

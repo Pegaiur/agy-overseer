@@ -154,7 +154,12 @@ function dedupeCasesWithAuthority(
   return order.map((id) => byId.get(id)!);
 }
 
-export type SnapshotMergeMode = 'bootstrap' | 'refresh' | 'more_runs' | 'more_cases';
+export type SnapshotMergeMode =
+  | 'bootstrap'
+  | 'refresh'
+  | 'more_runs'
+  | 'more_cases'
+  | 'more_both';
 
 function readOptionalCount(raw: unknown): number | null {
   return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : null;
@@ -234,7 +239,8 @@ export function mergeBoardSnapshot(
     contextChanged = true;
   }
 
-  const isPaginationTail = mode === 'more_runs' || mode === 'more_cases';
+  const isPaginationTail =
+    mode === 'more_runs' || mode === 'more_cases' || mode === 'more_both';
   const lostConversationContext =
     payload.hasConversationContext === false ||
     (hasExplicitConversationField &&
@@ -321,6 +327,19 @@ export function mergeBoardSnapshot(
   }
 
   if (mode === 'more_cases') {
+    state.cases = dedupeCasesWithAuthority(state.cases, incomingCases, existingCaseMap);
+    state.casesNextCursor =
+      typeof payload.casesNextCursor === 'string' ? payload.casesNextCursor : null;
+    state.hasLoadedCaseTail = true;
+    syncCachedCaseDetailsFromList(state);
+    bumpBoardStateVersion(state);
+    return { applied: true, contextChanged };
+  }
+
+  if (mode === 'more_both') {
+    state.runs = dedupeRunsByOrder(state.runs, incomingRuns);
+    state.nextCursor = typeof payload.nextCursor === 'string' ? payload.nextCursor : null;
+    state.hasLoadedRunTail = true;
     state.cases = dedupeCasesWithAuthority(state.cases, incomingCases, existingCaseMap);
     state.casesNextCursor =
       typeof payload.casesNextCursor === 'string' ? payload.casesNextCursor : null;

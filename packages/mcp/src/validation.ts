@@ -376,6 +376,9 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
     wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
   }
   const cwd = assertOptionalString(obj['cwd'], 'cwd');
+  if (cwd !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(cwd, 'cwd'));
+  }
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   assertExclusiveWorkspaceSelectors(projectPath, cwd, projectId);
   assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
@@ -419,8 +422,17 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(projectPath, 'projectPath'));
   }
   const cwd = assertOptionalString(obj['cwd'], 'cwd');
+  if (cwd !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(cwd, 'cwd'));
+  }
   const workspacePath = assertOptionalString(obj['workspacePath'], 'workspacePath');
+  if (workspacePath !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(workspacePath, 'workspacePath'));
+  }
   const targetPath = assertOptionalString(obj['targetPath'], 'targetPath');
+  if (targetPath !== undefined) {
+    wrapProtocolValidation(() => assertAbsoluteLocalPathOrFileUri(targetPath, 'targetPath'));
+  }
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   assertExclusiveWorkspaceSelectors(projectPath ?? workspacePath ?? targetPath, cwd, projectId);
 
@@ -494,6 +506,12 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
       assertOptionalString(obj['purpose'], 'purpose');
       assertOptionalString(obj['title'], 'title');
       assertValidatedDispatchExtras(obj);
+      if (obj['config'] !== undefined) {
+        if (!obj['config'] || typeof obj['config'] !== 'object' || Array.isArray(obj['config'])) {
+          throw new InvalidParamsError('字段 config 必须为 JSON 对象。');
+        }
+        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template);
+      }
       assertOptionalString(obj['sessionKey'], 'sessionKey');
       assertOptionalString(obj['memoryKey'], 'memoryKey');
       assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 64);

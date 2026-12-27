@@ -608,7 +608,7 @@ test('Wave 3 回归：详情独立刷新推进版本或标记不完整时关闭�
     assert.equal(copiedTexts.length, 0);
 
     // 4. 尾页 more_cases 返回 rev=6 / seg=2 推进已缓存 rev=5 / seg=1 详情 -> 必须标脏且在 global 模式下阻断点击复制旧选项
-    env.root.querySelector('button[data-action="load-more-cases"]')!.click();
+    env.root.querySelector('button[data-action="load-more-history"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector(`article[data-case-id="${cTail.caseId}"]`)), '加载尾页 Case');
     env.root.querySelector(`article[data-case-id="${cTail.caseId}"]`)!.click();
     await waitForDomCondition(
@@ -623,10 +623,10 @@ test('Wave 3 回归：详情独立刷新推进版本或标记不完整时关闭�
     canUpdateCtx = false;
     app.onhostcontextchanged?.({ theme: 'dark', containerDimensions: { width: 1200 } });
     await waitForDomCondition(
-      () => Boolean(env.root.querySelector('button[data-action="load-more-cases"]')),
+      () => Boolean(env.root.querySelector('button[data-action="load-more-history"]')),
       '存在下一尾页游标 cur-tail-2',
     );
-    env.root.querySelector('button[data-action="load-more-cases"]')!.click();
+    env.root.querySelector('button[data-action="load-more-history"]')!.click();
     await waitForDomCondition(
       () =>
         Boolean(env.root.querySelector('[data-detail-stale="true"]')) &&

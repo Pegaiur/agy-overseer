@@ -31,6 +31,11 @@ interface FakeCodexScenario {
   readonly readbackActiveTurnId?: string;
   readonly delayInitMs?: number;
   readonly delayReadMs?: number;
+  readonly failThreadNameSet?: boolean;
+  readonly delayThreadNameSetMs?: number;
+  readonly delayThreadSettingsUpdateMs?: number;
+  readonly emitThreadNameUpdatedAfterResumeMs?: number;
+  readonly threadNameUpdatedValue?: string;
   readonly exitImmediatelyAfterTurnCompleted?: boolean;
   readonly emitExternalTurnStartedAfterReadMs?: number;
   readonly emitOtherThreadTurnStartedOnInit?: boolean;
@@ -349,16 +354,45 @@ rl.on('line', (line) => {
         },
       },
     });
+    if (scenario.emitThreadNameUpdatedAfterResumeMs && scenario.emitThreadNameUpdatedAfterResumeMs > 0) {
+      const targetTid = activeThreadId;
+      const updatedName = scenario.threadNameUpdatedValue ?? 'External Renamed Title';
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'thread/name/updated',
+          params: { threadId: targetTid, name: updatedName },
+        });
+      }, scenario.emitThreadNameUpdatedAfterResumeMs);
+    }
     return;
   }
 
   if (method === 'thread/name/set' && id !== undefined) {
-    send({ jsonrpc: '2.0', id, result: { ok: true } });
+    const respondName = () => {
+      if (scenario.failThreadNameSet) {
+        send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'thread name set failed' } });
+      } else {
+        send({ jsonrpc: '2.0', id, result: { ok: true } });
+      }
+    };
+    if (scenario.delayThreadNameSetMs && scenario.delayThreadNameSetMs > 0) {
+      setTimeout(respondName, scenario.delayThreadNameSetMs);
+    } else {
+      respondName();
+    }
     return;
   }
 
   if (method === 'thread/settings/update' && id !== undefined) {
-    send({ jsonrpc: '2.0', id, result: { ok: true } });
+    const respondSettings = () => {
+      send({ jsonrpc: '2.0', id, result: { ok: true } });
+    };
+    if (scenario.delayThreadSettingsUpdateMs && scenario.delayThreadSettingsUpdateMs > 0) {
+      setTimeout(respondSettings, scenario.delayThreadSettingsUpdateMs);
+    } else {
+      respondSettings();
+    }
     return;
   }
 

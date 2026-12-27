@@ -16,7 +16,6 @@ import {
   classifyProbeStopError,
   foldPathKey,
   isStopEvidenceSettled,
-  probeWorkspace,
   realpathSafe,
   resolveExecutable,
   spawnManagedProcess,
@@ -29,7 +28,10 @@ import {
   type AcpPromptContentBlock,
 } from './acp-lifecycle.ts';
 import { applyAcpSessionConfig } from './acp-session.ts';
-import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
+import {
+  applyMissingIsolatedBaselineOutcome,
+  createUnstartedStopEvidence,
+} from './acp-lifecycle-helpers.ts';
 import {
   extractImageSpecs,
   validateAndLoadAgyImages,
@@ -39,10 +41,9 @@ import {
   assembleDriverPromptAndDeliveryMeta,
   createImmediateBlockedHandle,
   resolveDriverSourceContext,
-  resolveWorktreeOriginCheckout,
+  resolveDriverTargetCheckout,
 } from './driver-source-context.ts';
 import type { SourceRunRecordLike } from './source-context.ts';
-import { normalizeCwdRel } from './worktree-diff-parse.ts';
 
 export interface AgySpawnSpec {
   readonly command: string;
@@ -316,50 +317,12 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       const isResuming =
         (typeof context.resumeSessionId === 'string' && context.resumeSessionId.trim().length > 0) ||
         (typeof context.sessionId === 'string' && context.sessionId.trim().length > 0);
-      const requestedSourceRunId =
-        typeof context.sourceRunId === 'string' && context.sourceRunId.trim().length > 0
-          ? context.sourceRunId.trim()
-          : undefined;
-
-      // 1. 计算 agy-acp 检出坐标（非 worktree 且 git 不可用时按 cwdRel 层级向上还原逻辑检出根）并解析统一来源上下文
-      let targetCheckoutRoot: string;
-      let targetCheckoutKey: string | undefined;
-      if (context.worktree) {
-        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
-        targetCheckoutRoot = origin.checkoutRoot;
-        targetCheckoutKey = origin.checkoutKey;
-      } else {
-        targetCheckoutRoot = realpathSafe(workspaceDir);
-        targetCheckoutKey = undefined;
-      }
-      if (!context.worktree && requestedSourceRunId) {
-        let probed: Awaited<ReturnType<typeof probeWorkspace>> | null = null;
-        try {
-          probed = await probeWorkspace(workspaceDir, { platform });
-        } catch {
-          probed = null;
-        }
-        if (probed && probed.gitState === 'git') {
-          targetCheckoutRoot = probed.checkoutRoot;
-          targetCheckoutKey = probed.checkoutKey;
-        } else {
-          const realWs = realpathSafe(workspaceDir);
-          if (typeof context.cwdRel === 'string' && context.cwdRel.trim().length > 0 && context.cwdRel.trim() !== '.') {
-            const normRel = normalizeCwdRel(context.cwdRel);
-            if (normRel !== '.') {
-              const depth = normRel.split('/').length;
-              targetCheckoutRoot = realpathSafe(
-                path.resolve(realWs, ...Array.from({ length: depth }, () => '..')),
-              );
-            } else {
-              targetCheckoutRoot = realWs;
-            }
-          } else {
-            targetCheckoutRoot = probed?.checkoutRoot ?? realWs;
-            targetCheckoutKey = probed?.checkoutKey;
-          }
-        }
-      }
+      // 1. 三驱动共享目标检出坐标推导并解析统一来源上下文
+      const { targetCheckoutRoot, targetCheckoutKey } = await resolveDriverTargetCheckout({
+        context,
+        workspaceDir,
+        platform,
+      });
 
       const sourceCtx = resolveDriverSourceContext({
         driverId: 'agy-acp',
@@ -511,15 +474,18 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         keepSessionDir: isPersistent,
       };
 
+      const isIsolatedWorktree =
+        context.worktree?.attached === true && context.worktree.kind === 'worktree';
       const isMissingIsolatedBaseline =
-        context.worktree?.attached === true &&
-        context.worktree.kind === 'worktree' &&
-        (!context.worktree.baseline?.commitRef ||
-          context.worktree.baseline.commitRef.trim().length === 0);
+        isIsolatedWorktree &&
+        (!context.worktree!.baseline?.commitRef ||
+          context.worktree!.baseline.commitRef.trim().length === 0);
+      const isIsolatedWorktreeWrite = isIsolatedWorktree && context.access === 'write';
 
       const handle = startAcpLifecycle({
         runId: context.runId,
         cwd: workspaceDir,
+        deferEmptyOutputCheck: isIsolatedWorktreeWrite,
         capabilities: STATIC_DRIVER_CAPABILITIES['agy-acp'],
         hooks: context.hooks,
         rpcTimeoutMs: options.rpcTimeoutMs,
@@ -641,38 +607,20 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             ...(tempDirCleanupError ? { tempSessionDirCleanupError: tempDirCleanupError } : {}),
           };
 
-          // 契约 §2.1：隔离 attached worktree 缺基线时，ACP 完成仲裁为 unknown/missing_baseline_commit（补录原始完成诊断）
-          const finalOutcome: DriverRunOutcomePort =
-            isMissingIsolatedBaseline && outcome.status === 'completed'
-              ? {
-                  ...outcome,
-                  status: 'unknown',
-                  reason: 'missing_baseline_commit',
-                  message: '隔离 worktree 缺少基线提交（baseline.commitRef），无法建立可信变更依据。',
-                  ...(usageSummary ? { usageSummary } : {}),
-                  ...(beforeImages.length > 0 ? { beforeImages } : {}),
-                  result: {
-                    ...patchedResult,
-                    originalStatus:
-                      typeof patchedResult['originalStatus'] === 'string' &&
-                      patchedResult['originalStatus'].length > 0
-                        ? patchedResult['originalStatus']
-                        : 'completed',
-                    originalReason:
-                      typeof patchedResult['originalReason'] === 'string' &&
-                      patchedResult['originalReason'].length > 0
-                        ? patchedResult['originalReason']
-                        : (outcome.reason ?? 'end_turn'),
-                  },
-                }
-              : {
-                  ...outcome,
-                  ...(usageSummary ? { usageSummary } : {}),
-                  ...(beforeImages.length > 0 ? { beforeImages } : {}),
-                  result: patchedResult,
-                };
+          // 契约 §2.1：隔离 attached worktree 缺基线时，ACP 完成优先仲裁为 unknown/missing_baseline_commit（补录原始完成诊断）
+          if (isMissingIsolatedBaseline && outcome.status === 'completed') {
+            return applyMissingIsolatedBaselineOutcome(outcome, patchedResult, {
+              ...(usageSummary ? { usageSummary } : {}),
+              ...(beforeImages.length > 0 ? { beforeImages } : {}),
+            });
+          }
 
-          return finalOutcome;
+          return {
+            ...outcome,
+            ...(usageSummary ? { usageSummary } : {}),
+            ...(beforeImages.length > 0 ? { beforeImages } : {}),
+            result: patchedResult,
+          };
         },
       };
     },

@@ -13,7 +13,15 @@ const EXPECTED_CANONICAL_PEER_TOOL = `${ALLOWED_PEER_SERVER}/${ALLOWED_PEER_TOOL
 const EXPECTED_MCP_PREFIX_PEER_TOOL = `mcp__${ALLOWED_PEER_SERVER}__${ALLOWED_PEER_TOOL}`;
 const AGY_CALL_MCP_TOOL_NAME = 'call_mcp_tool';
 
-const FORBIDDEN_APPROVAL_TOOL_KINDS: ReadonlySet<string> = new Set([
+/** 形态 ①（严格闭合的 AGY call_mcp_tool）严禁写删改类 kind，允许实证 execute。 */
+const FORBIDDEN_CALL_MCP_TOOL_KINDS: ReadonlySet<string> = new Set([
+  'edit',
+  'delete',
+  'move',
+]);
+
+/** 形态 ②（标准直连 MCP）继续严禁全部写删改与 execute 类 kind。 */
+const FORBIDDEN_DIRECT_TOOL_KINDS: ReadonlySet<string> = new Set([
   'edit',
   'delete',
   'move',
@@ -44,6 +52,9 @@ export interface AcpToolCallMeta {
   readonly args?: unknown;
   readonly arguments?: unknown;
   readonly input?: unknown;
+  readonly _meta?: unknown;
+  /** 同一 toolCallId 在多条通知间若出现关键身份/参数冲突则永久标冲突并拒绝放行。 */
+  readonly conflicted?: boolean;
 }
 
 export interface MatchNarrowPermissionOptions {
@@ -118,27 +129,77 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
   return false;
 }
 
-/** 更新私域有界 toolCallMetaById 缓存，淘汰顺序与 toolEvents（MAX_TOOL_EVENTS）完全同步。 */
+function reconcileScopedMeta(
+  innerMeta: unknown,
+  outerMeta: unknown,
+): { readonly meta: unknown; readonly conflict: boolean } {
+  if (innerMeta === undefined) return { meta: outerMeta, conflict: false };
+  if (outerMeta === undefined) return { meta: innerMeta, conflict: false };
+  if (isPlainObject(innerMeta) && isPlainObject(outerMeta)) {
+    const merged: Record<string, unknown> = { ...outerMeta, ...innerMeta };
+    for (const key of Object.keys(innerMeta)) {
+      if (
+        Object.prototype.hasOwnProperty.call(outerMeta, key) &&
+        !deepEqualJson(innerMeta[key], outerMeta[key])
+      ) {
+        return { meta: merged, conflict: true };
+      }
+    }
+    return { meta: merged, conflict: false };
+  }
+  return { meta: innerMeta, conflict: !deepEqualJson(innerMeta, outerMeta) };
+}
+
+/** 更新私域有界 toolCallMetaById 缓存，淘汰顺序与 toolEvents（MAX_TOOL_EVENTS）完全同步；同 ID 或内外层 _meta 冲突即标 conflicted。 */
 export function upsertToolCallMeta(
   cache: Map<string, AcpToolCallMeta>,
   update: Readonly<Record<string, unknown>>,
   maxEntries: number,
+  outerMeta?: unknown,
 ): void {
   const id = nonEmptyString(update['toolCallId']) ?? nonEmptyString(update['id']);
   if (!id) return;
 
   const prev = cache.get(id);
+  const incomingName = exactNonEmptyString(update['name']) ?? undefined;
+  const incomingToolName = exactNonEmptyString(update['toolName']) ?? undefined;
+  const incomingTitle = exactNonEmptyString(update['title']) ?? undefined;
+  const incomingServerName = exactNonEmptyString(update['serverName']) ?? undefined;
+  const incomingKind = nonEmptyString(update['kind']) ?? undefined;
+  const incomingRawInput = update['rawInput'];
+  const incomingArgs = update['args'];
+  const incomingArguments = update['arguments'];
+  const incomingInput = update['input'];
+  const scopedMeta = reconcileScopedMeta(update['_meta'], outerMeta);
+  const combinedMeta = reconcileScopedMeta(scopedMeta.meta, prev?._meta);
+
+  const hasConflict =
+    prev?.conflicted === true ||
+    scopedMeta.conflict ||
+    combinedMeta.conflict ||
+    (prev?.name !== undefined && incomingName !== undefined && prev.name !== incomingName) ||
+    (prev?.toolName !== undefined && incomingToolName !== undefined && prev.toolName !== incomingToolName) ||
+    (prev?.title !== undefined && incomingTitle !== undefined && prev.title !== incomingTitle) ||
+    (prev?.serverName !== undefined && incomingServerName !== undefined && prev.serverName !== incomingServerName) ||
+    (prev?.kind !== undefined && incomingKind !== undefined && prev.kind.toLowerCase() !== incomingKind.toLowerCase()) ||
+    (prev?.rawInput !== undefined && incomingRawInput !== undefined && !deepEqualJson(prev.rawInput, incomingRawInput)) ||
+    (prev?.args !== undefined && incomingArgs !== undefined && !deepEqualJson(prev.args, incomingArgs)) ||
+    (prev?.arguments !== undefined && incomingArguments !== undefined && !deepEqualJson(prev.arguments, incomingArguments)) ||
+    (prev?.input !== undefined && incomingInput !== undefined && !deepEqualJson(prev.input, incomingInput));
+
   const next: AcpToolCallMeta = {
     id,
-    name: nonEmptyString(update['name']) ?? prev?.name,
-    toolName: nonEmptyString(update['toolName']) ?? prev?.toolName,
-    title: nonEmptyString(update['title']) ?? prev?.title,
-    serverName: nonEmptyString(update['serverName']) ?? prev?.serverName,
-    kind: nonEmptyString(update['kind']) ?? prev?.kind,
-    rawInput: update['rawInput'] !== undefined ? update['rawInput'] : prev?.rawInput,
-    args: update['args'] !== undefined ? update['args'] : prev?.args,
-    arguments: update['arguments'] !== undefined ? update['arguments'] : prev?.arguments,
-    input: update['input'] !== undefined ? update['input'] : prev?.input,
+    name: incomingName ?? prev?.name,
+    toolName: incomingToolName ?? prev?.toolName,
+    title: incomingTitle ?? prev?.title,
+    serverName: incomingServerName ?? prev?.serverName,
+    kind: incomingKind ?? prev?.kind,
+    rawInput: incomingRawInput !== undefined ? incomingRawInput : prev?.rawInput,
+    args: incomingArgs !== undefined ? incomingArgs : prev?.args,
+    arguments: incomingArguments !== undefined ? incomingArguments : prev?.arguments,
+    input: incomingInput !== undefined ? incomingInput : prev?.input,
+    _meta: combinedMeta.meta,
+    ...(hasConflict ? { conflicted: true } : {}),
   };
   cache.set(id, next);
 
@@ -150,33 +211,61 @@ export function upsertToolCallMeta(
   }
 }
 
-/** 结合私域缓存补全权限请求中仅带 toolCallId 的缺失字段（不覆盖报文显式提供的字段）。 */
+const CACHED_TOOL_CALL_FIELDS = [
+  'name',
+  'toolName',
+  'title',
+  'serverName',
+  'kind',
+  'rawInput',
+  'args',
+  'arguments',
+  'input',
+  '_meta',
+] as const;
+
+/** 结合私域缓存与请求外层 _meta 补全权限请求缺失字段；若任一已缓存或内外层 _meta 字段与请求显式字段冲突则标记 conflict=true。 */
 function mergePermissionToolCall(
   rawToolCall: Record<string, unknown> | null,
   cache: ReadonlyMap<string, AcpToolCallMeta> | undefined,
-): Record<string, unknown> | null {
+  outerMeta?: unknown,
+): { readonly toolCall: Record<string, unknown>; readonly conflict: boolean } | null {
   if (!rawToolCall) return null;
-  if (!cache || cache.size === 0) return rawToolCall;
-  const id = nonEmptyString(rawToolCall['toolCallId']) ?? nonEmptyString(rawToolCall['id']);
-  if (!id) return rawToolCall;
-  const cached = cache.get(id);
-  if (!cached) return rawToolCall;
+  const reqScopedMeta = reconcileScopedMeta(rawToolCall['_meta'], outerMeta);
+  const effectiveReq: Record<string, unknown> =
+    reqScopedMeta.meta !== undefined ? { ...rawToolCall, _meta: reqScopedMeta.meta } : { ...rawToolCall };
 
-  const merged: Record<string, unknown> = {
-    ...(cached.name !== undefined ? { name: cached.name } : {}),
-    ...(cached.toolName !== undefined ? { toolName: cached.toolName } : {}),
-    ...(cached.title !== undefined ? { title: cached.title } : {}),
-    ...(cached.serverName !== undefined ? { serverName: cached.serverName } : {}),
-    ...(cached.kind !== undefined ? { kind: cached.kind } : {}),
-    ...(cached.rawInput !== undefined ? { rawInput: cached.rawInput } : {}),
-    ...(cached.args !== undefined ? { args: cached.args } : {}),
-    ...(cached.arguments !== undefined ? { arguments: cached.arguments } : {}),
-    ...(cached.input !== undefined ? { input: cached.input } : {}),
-  };
-  for (const [k, v] of Object.entries(rawToolCall)) {
-    if (v !== undefined) merged[k] = v;
+  if (!cache || cache.size === 0) {
+    return { toolCall: effectiveReq, conflict: reqScopedMeta.conflict };
   }
-  return merged;
+  const id = nonEmptyString(effectiveReq['toolCallId']) ?? nonEmptyString(effectiveReq['id']);
+  if (!id) return { toolCall: effectiveReq, conflict: reqScopedMeta.conflict };
+  const cached = cache.get(id);
+  if (!cached) return { toolCall: effectiveReq, conflict: reqScopedMeta.conflict };
+
+  let conflict = reqScopedMeta.conflict || cached.conflicted === true;
+  const merged: Record<string, unknown> = { ...effectiveReq };
+  for (const field of CACHED_TOOL_CALL_FIELDS) {
+    const cachedVal = cached[field];
+    if (cachedVal === undefined) continue;
+    const reqVal = effectiveReq[field];
+    if (field === '_meta') {
+      const mergedMeta = reconcileScopedMeta(reqVal, cachedVal);
+      if (mergedMeta.conflict) conflict = true;
+      if (mergedMeta.meta !== undefined) merged['_meta'] = mergedMeta.meta;
+      continue;
+    }
+    if (reqVal === undefined) {
+      merged[field] = cachedVal;
+    } else if (field === 'kind') {
+      const a = nonEmptyString(cachedVal)?.toLowerCase();
+      const b = nonEmptyString(reqVal)?.toLowerCase();
+      if (a !== b) conflict = true;
+    } else if (!deepEqualJson(cachedVal, reqVal)) {
+      conflict = true;
+    }
+  }
+  return { toolCall: merged, conflict };
 }
 
 /** 核验实际传入 session/new 或 session/resume 的 mcpServers 是否有效注入了 ovsr-peer 服务。 */
@@ -239,9 +328,9 @@ function validateClosedCallMcpPayload(payload: unknown): Record<string, unknown>
 /**
  * 提取并验证窄放行目标参数，兼容两类精确封闭形态且只收紧不放宽：
  * 1. 真实 AGY CLI 形态：name === 'call_mcp_tool'，rawInput = { ServerName: 'ovsr-peer', ToolName: 'ask_peer', Arguments }
- *    （若 toolCall.args 存在则强制二次校验 ServerName/ToolName/Arguments 深度一致）；
- * 2. 标准直连 MCP 形态：先将 3 种精确工具名归一再比对 name/toolName/title 与 serverName，任何冲突即拒；
- * 两类形态均显式拒绝 toolCall.kind ∈ {edit, delete, move, execute}。
+ *    （若 toolCall.args 存在则强制二次校验 ServerName/ToolName/Arguments 深度一致；允许实证 kind === 'execute'，严禁 edit/delete/move）；
+ * 2. 标准直连 MCP 形态：必须至少含结构化 name 或 toolName（彻底禁止仅凭 title 独立认证工具身份），
+ *    全部存在名称字段与 serverName/_meta 归一比对无冲突，并继续严禁 edit/delete/move/execute。
  */
 function exactNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
@@ -252,22 +341,44 @@ function extractVerifiedPeerArgs(toolCall: Record<string, unknown>): {
   readonly peerArgs: unknown;
 } | { readonly ok: false } {
   const kind = nonEmptyString(toolCall['kind'])?.toLowerCase();
-  if (kind && FORBIDDEN_APPROVAL_TOOL_KINDS.has(kind)) {
-    return { ok: false };
-  }
 
   // 名称与服务标识严格使用原始字符串精确匹配（禁止 trim 放宽前后空白）
   const name = exactNonEmptyString(toolCall['name']);
   const toolName = exactNonEmptyString(toolCall['toolName']);
   const title = exactNonEmptyString(toolCall['title']);
   const serverName = exactNonEmptyString(toolCall['serverName']);
+  if (toolCall['serverName'] !== undefined && serverName === null) {
+    return { ok: false };
+  }
 
-  // 形态 ①：真实 AGY CLI call_mcp_tool 嵌套形态
+  const metaObj = isPlainObject(toolCall['_meta']) ? toolCall['_meta'] : null;
+  const metaServerName = metaObj ? exactNonEmptyString(metaObj['serverName']) : null;
+  const metaToolName = metaObj ? exactNonEmptyString(metaObj['toolName']) : null;
+  if (metaObj && metaObj['serverName'] !== undefined && metaServerName === null) {
+    return { ok: false };
+  }
+  if (serverName !== null && metaServerName !== null && serverName !== metaServerName) {
+    return { ok: false };
+  }
+  const effectiveServerName = serverName ?? metaServerName;
+
+  // 形态 ①：真实 AGY CLI call_mcp_tool 嵌套形态（严禁 edit/delete/move，允许实证 execute）
   if (name === AGY_CALL_MCP_TOOL_NAME) {
+    if (kind && FORBIDDEN_CALL_MCP_TOOL_KINDS.has(kind)) {
+      return { ok: false };
+    }
     if (toolName !== null && toolName !== AGY_CALL_MCP_TOOL_NAME) {
       return { ok: false };
     }
-    if (serverName !== null && serverName !== ALLOWED_PEER_SERVER) {
+    if (effectiveServerName !== null && effectiveServerName !== ALLOWED_PEER_SERVER) {
+      return { ok: false };
+    }
+    if (
+      metaToolName !== null &&
+      metaToolName !== AGY_CALL_MCP_TOOL_NAME &&
+      metaToolName !== ALLOWED_PEER_TOOL &&
+      metaToolName !== EXPECTED_CANONICAL_PEER_TOOL
+    ) {
       return { ok: false };
     }
     const rawArgsFromInput = validateClosedCallMcpPayload(toolCall['rawInput']);
@@ -282,15 +393,21 @@ function extractVerifiedPeerArgs(toolCall: Record<string, unknown>): {
     return { ok: true, peerArgs: rawArgsFromInput };
   }
 
-  // 形态 ②：标准直连 MCP 形态（先归一再比对全部存在名称字段与 serverName，有冲突即拒）
-  if (serverName !== null && serverName !== ALLOWED_PEER_SERVER) {
+  // 形态 ②：标准直连 MCP 形态（严禁 edit/delete/move/execute；彻底禁止仅凭 title 认证工具身份）
+  if (kind && FORBIDDEN_DIRECT_TOOL_KINDS.has(kind)) {
     return { ok: false };
   }
-  const presentNames = [name, toolName, title].filter((v): v is string => v !== null);
-  if (presentNames.length === 0) return { ok: false };
+  if (effectiveServerName !== null && effectiveServerName !== ALLOWED_PEER_SERVER) {
+    return { ok: false };
+  }
+  const structuredNames = [name, toolName].filter((v): v is string => v !== null);
+  if (structuredNames.length === 0) {
+    return { ok: false };
+  }
+  const presentNames = [name, toolName, metaToolName, title].filter((v): v is string => v !== null);
 
   for (const candidate of presentNames) {
-    if (normalizeDirectPeerToolName(candidate, serverName) !== EXPECTED_CANONICAL_PEER_TOOL) {
+    if (normalizeDirectPeerToolName(candidate, effectiveServerName) !== EXPECTED_CANONICAL_PEER_TOOL) {
       return { ok: false };
     }
   }
@@ -356,8 +473,9 @@ function formatSafePermissionLabel(toolCall: Record<string, unknown> | null): st
  * 1. 当提供 expectedSessionId 时，强要求 params.sessionId 非空且精确相等；
  * 2. 已实际向会话注入 ovsr-peer MCP 服务，规则限定为 ovsr-peer/ask_peer；
  * 3. 规则明确提供 expectedArgs（完全深度一致）或非空 allowedTargets（封闭入参）；
- * 4. 仅匹配真实 AGY call_mcp_tool 嵌套形态或标准直连 MCP 形态，拒绝 edit/delete/move/execute；
- * 5. 权限候选列表存在 kind === 'allow_once' 且含非空 optionId。
+ * 4. 仅匹配真实 AGY call_mcp_tool 闭合形态（允许实证 kind==='execute'，严禁 edit/delete/move；args 缺失允许但存在须与 rawInput 深度一致）
+ *    或标准直连 MCP 形态（必须具备结构化 name/toolName，严禁仅凭 title 认证并严禁 edit/delete/move/execute）；
+ * 5. 权限候选列表存在 kind === 'allow_once' 且含非空 optionId；内外层 _meta 或缓存身份冲突即拒。
  */
 export function matchNarrowPermissionApproval(
   params: Readonly<Record<string, unknown>>,
@@ -390,11 +508,11 @@ export function matchNarrowPermissionApproval(
   }
 
   const rawToolCall = isPlainObject(params['toolCall']) ? params['toolCall'] : null;
-  const mergedToolCall = mergePermissionToolCall(rawToolCall, options?.toolCallMetaById);
+  const mergedInfo = mergePermissionToolCall(rawToolCall, options?.toolCallMetaById, params['_meta']);
   const permOptions = Array.isArray(params['options']) ? params['options'] : [];
-  if (!mergedToolCall || permOptions.length === 0) return null;
+  if (!mergedInfo || mergedInfo.conflict || permOptions.length === 0) return null;
 
-  const extracted = extractVerifiedPeerArgs(mergedToolCall);
+  const extracted = extractVerifiedPeerArgs(mergedInfo.toolCall);
   if (!extracted.ok) return null;
 
   if (hasExpectedArgs) {
@@ -474,7 +592,7 @@ export function evaluateAcpPermissionRequest(
 
   const permOptions = Array.isArray(params['options']) ? params['options'] : [];
   const rawToolCall = isPlainObject(params['toolCall']) ? params['toolCall'] : null;
-  const mergedToolCall = mergePermissionToolCall(rawToolCall, toolCallMetaById);
+  const mergedToolCall = mergePermissionToolCall(rawToolCall, toolCallMetaById)?.toolCall ?? rawToolCall;
   const rejectOnceOptionId = findPermissionOptionId(permOptions, 'reject_once');
   const maxDenials =
     typeof input.maxDenials === 'number' && Number.isFinite(input.maxDenials)

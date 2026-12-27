@@ -14,6 +14,7 @@ import {
 import {
   checkSalonBlindRunUnlock,
   extractPriorRunFingerprint,
+  isLegacyFullRunDeliveredPeerGuide,
   isMemberEligibleForCaseThread,
   isRunExcludedFromPersistentHistory,
   isStageEligibleForResume,
@@ -42,6 +43,7 @@ export interface SessionReusePlan {
   readonly ephemeral: boolean;
   readonly contextMode: 'full' | 'delta';
   readonly resumedFromRunId?: string;
+  readonly refreshBlindTitle?: boolean;
   readonly threadId?: string;
   readonly expectedLastTurnId?: string;
   readonly resumeSessionId?: string;
@@ -60,6 +62,8 @@ export interface ResumeDeltaChain {
   readonly seenReplyPostIds: ReadonlySet<number>;
   readonly deliveredSourceKeys: ReadonlySet<string>;
   readonly previouslyDeliveredEntryPaths?: readonly string[];
+  readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
+  readonly hasDeliveredPeerGuide: boolean;
 }
 
 export function buildSessionFingerprint(params: {
@@ -494,12 +498,15 @@ export function planMemberSessionReuse(
     const derivedKey = `${CODEX_THREAD_KEY_PREFIX}${priorThreadId}`;
     const sessionKey = explicitStartSessionKey ?? derivedKey;
     const isReserve = input.phase === 'reserve';
+    const refreshBlindTitle =
+      !isReserve && prior.binding['threadTitleKind'] === 'blind_placeholder';
 
     return {
       mode: 'resume',
       ephemeral: false,
       contextMode: isReserve ? 'full' : 'delta',
       ...(isReserve ? {} : { resumedFromRunId: prior.runId }),
+      ...(refreshBlindTitle ? { refreshBlindTitle: true } : {}),
       threadId: priorThreadId,
       expectedLastTurnId: priorTurnId,
       sessionDir: null,
@@ -565,7 +572,8 @@ export function planMemberSessionReuse(
  * - chainRunIds：本连续链全部历史 Run ID；
  * - seenReplyPostIds：链内各轮 deliveredReplyPostIds 并集 + 同成员在链内自产 reply 帖 ID；
  * - deliveredSourceKeys：链内完整交付过的 "<sourceRunId>:<default|changes>" 键集合；
- * - previouslyDeliveredEntryPaths：链内最近一次实际投递的 entryPaths。
+ * - previouslyDeliveredEntryPaths：链内最近一次实际投递的 entryPaths；
+ * - hasDeliveredPeerGuide：链内是否已向非盲 depth-0 回合交付过协作者白名单（显式 false 绝不回退）。
  */
 export function collectResumeDeltaChain(params: {
   readonly store: StoreHandle;
@@ -573,12 +581,17 @@ export function collectResumeDeltaChain(params: {
   readonly memberId: string;
   readonly resumedFromRunId: string;
   readonly allReplies: readonly PostView[];
+  readonly caseDetail?: CaseDetailView | null;
 }): ResumeDeltaChain {
   const { store, memberId, resumedFromRunId, allReplies } = params;
   const chainRunIds = new Set<string>();
   const seenReplyPostIds = new Set<number>();
   const deliveredSourceKeys = new Set<string>();
   let previouslyDeliveredEntryPaths: readonly string[] | undefined;
+  let previouslyDeliveredOmittedImagePaths: readonly string[] | undefined;
+  let hasDeliveredPeerGuide = false;
+  let resolvedCaseDetail: CaseDetailView | null | undefined =
+    params.caseDetail !== undefined ? params.caseDetail : undefined;
 
   let cursor: string | null = resumedFromRunId;
   while (cursor && !chainRunIds.has(cursor)) {
@@ -607,6 +620,28 @@ export function collectResumeDeltaChain(params: {
         previouslyDeliveredEntryPaths = entries;
       }
     }
+    if (!previouslyDeliveredOmittedImagePaths && Array.isArray(b['deliveredOmittedImagePaths'])) {
+      const omitted = (b['deliveredOmittedImagePaths'] as unknown[]).filter(
+        (x): x is string => typeof x === 'string' && x.trim().length > 0,
+      );
+      if (omitted.length > 0) {
+        previouslyDeliveredOmittedImagePaths = omitted;
+      }
+    }
+
+    const explicitPeerGuide = b['deliveredPeerGuide'];
+    if (explicitPeerGuide === true) {
+      hasDeliveredPeerGuide = true;
+    } else if (explicitPeerGuide === undefined && !hasDeliveredPeerGuide) {
+      if (resolvedCaseDetail === undefined) {
+        resolvedCaseDetail = store.queryCaseDetailAllPosts(params.caseId, {
+          viewer: 'internal_gather',
+        });
+      }
+      if (isLegacyFullRunDeliveredPeerGuide(detail, resolvedCaseDetail)) {
+        hasDeliveredPeerGuide = true;
+      }
+    }
 
     cursor = nonEmpty(b['resumedFromRunId']);
   }
@@ -628,6 +663,8 @@ export function collectResumeDeltaChain(params: {
     seenReplyPostIds,
     deliveredSourceKeys,
     ...(previouslyDeliveredEntryPaths ? { previouslyDeliveredEntryPaths } : {}),
+    ...(previouslyDeliveredOmittedImagePaths ? { previouslyDeliveredOmittedImagePaths } : {}),
+    hasDeliveredPeerGuide,
   };
 }
 

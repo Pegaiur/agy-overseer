@@ -331,7 +331,7 @@ test('resolveRunThreadTitle 与 deriveFallbackProjectName：单发/多成员后�
     memberId: 'm2',
     isBlindTurn: true,
   });
-  assert.equal(blindTitle, 'OVSR · salon · case-abc · m2');
+  assert.equal(blindTitle, 'OVSR · salon · abcdef12 · m2');
   assert.equal(blindTitle.includes('机密'), false);
   assert.equal(blindTitle.includes('secret-alias'), false);
 
@@ -413,13 +413,20 @@ test('listAllDesktopProjects 兼容 data/projects/items 与 roots[]/root 及 mat
   });
   assert.equal(byPathOverFallback?.id, 'p-data-2');
 
-  // 路径未命中时：唯一 fallbackProjectName 可兜底
-  const uniqueFallback = matchDesktopProject(listed, {
+  // 路径未命中且存在明确异盘根证据时，严禁按目录基名误配到他盘同名项目（返回 null）
+  const crossDriveUnmatched = matchDesktopProject(listed, {
     cwd: 'Z:\\Unmapped\\agy-overseer',
     fallbackProjectName: 'agy-overseer',
     platform: 'win32',
   });
-  assert.equal(uniqueFallback?.id, 'p-data-1');
+  assert.equal(crossDriveUnmatched, null);
+  // 同盘未命中但唯一命中无异盘冲突项目时可兜底
+  const sameDriveFallback = matchDesktopProject(listed, {
+    cwd: 'C:\\Unmapped\\agy-overseer',
+    fallbackProjectName: 'agy-overseer',
+    platform: 'win32',
+  });
+  assert.equal(sameDriveFallback?.id, 'p-data-1');
 
   // 路径未命中且同名跨盘项目不唯一时，fallbackProjectName 严禁误配（返回 null）
   const ambiguousFallback = matchDesktopProject(listed, {

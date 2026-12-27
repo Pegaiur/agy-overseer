@@ -137,7 +137,7 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
     [runJumpSource.runId]: { ...runJumpSource, projectRoot: '/demo/repo', caseState: 'closed', workspace: null },
   };
 
-  let listMode: 'normal' | 'concurrent_overflow' | 'legacy_no_totals' = 'normal';
+  let listMode: 'normal' | 'exhausted' = 'normal';
 
   const app: McpAppLike = {
     async connect() {
@@ -152,12 +152,10 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
     async callServerTool({ name, arguments: rawArgs }): Promise<McpToolResultLike> {
       const args = (rawArgs ?? {}) as Record<string, unknown>;
       if (name === 'overseer_board_list') {
-        const totals =
+        const cursors =
           listMode === 'normal'
-            ? { totalRunCount: 9, totalCaseCount: 15 }
-            : listMode === 'concurrent_overflow'
-              ? { totalRunCount: 1, totalCaseCount: 2 } // 并发新增导致 total <= loaded
-              : {}; // 旧后端省略总数
+            ? { nextCursor: 'cur-runs-2', casesNextCursor: 'cur-cases-2', totalRunCount: 9, totalCaseCount: 15 }
+            : { nextCursor: null, casesNextCursor: null, totalRunCount: 2, totalCaseCount: 12 };
         return {
           structuredContent: {
             ok: true,
@@ -174,9 +172,7 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
                 olderHistCase,
                 unknownHistCase,
               ],
-              nextCursor: 'cur-runs-2',
-              casesNextCursor: 'cur-cases-2',
-              ...totals,
+              ...cursors,
             },
           },
         };
@@ -318,39 +314,39 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
       '点击「其他记录」泳道头展开',
     );
 
-    // 6. 分页按钮剩余数（正常 / 并发 total<=loaded 边界 / 旧后端省略回退）
-    const moreRunsBtn = env.root.querySelector('button[data-action="load-more-runs"]')!;
-    const moreCasesBtn = env.root.querySelector('button[data-action="load-more-cases"]')!;
-    assert.equal(moreRunsBtn.getAttribute('data-loaded-count'), '2');
-    assert.equal(moreRunsBtn.getAttribute('data-total-count'), '9');
-    assert.equal(moreRunsBtn.getAttribute('data-remaining-count'), '7');
-    assert.ok(moreRunsBtn.collectText().includes('加载更多运行（剩余 7 条 · 已加载 2/9）'));
-    assert.equal(moreCasesBtn.getAttribute('data-loaded-count'), '12');
-    assert.equal(moreCasesBtn.getAttribute('data-total-count'), '15');
-    assert.equal(moreCasesBtn.getAttribute('data-remaining-count'), '3');
-    assert.ok(moreCasesBtn.collectText().includes('加载更多协作（剩余 3 条 · 已加载 12/15）'));
+    // 6. 底部统一历史时间节点（卡头时间印记、客观最早时间、唯一按钮与耗尽终态）
+    const moreHistoryBtn = env.root.querySelector('button[data-action="load-more-history"]')!;
+    assert.ok(moreHistoryBtn && !moreHistoryBtn.disabled, '存在续页时必须渲染统一「加载更多记录」按钮');
+    assert.equal(moreHistoryBtn.collectText(), '加载更多记录');
+    assert.equal(env.root.querySelector('button[data-action="load-more-runs"]'), null);
+    assert.equal(env.root.querySelector('button[data-action="load-more-cases"]'), null);
+    assert.equal(env.root.querySelector('.ov-list-pager')?.getAttribute('data-pager-state'), 'more');
+    assert.ok(
+      env.root.querySelector('[data-pager-boundary="true"]')?.collectText().includes('已加载 4 个历史会话'),
+      '底部节点应客观展示当前已加载的历史会话数',
+    );
+    assert.equal(
+      env.root.querySelector('[data-pager-earliest]')?.getAttribute('data-pager-earliest'),
+      olderHistCase.updatedAt,
+      '底部最早时间须来自折叠前全量历史条目',
+    );
+    assert.ok(
+      env.root.querySelectorAll('[data-history-lane] [data-session-time]').length >= 4,
+      '每个历史会话卡头必须展示轻量时间印记',
+    );
 
-    // 并发新增导致 total <= loaded -> 不得出现负数或“剩余 0 条”误导文案，平滑降级为“已加载 X 条”
-    listMode = 'concurrent_overflow';
+    // 游标耗尽后刷新 -> 切换为「没有更早的记录了」清晰终态
+    listMode = 'exhausted';
     env.root.querySelector('button[data-action="refresh"]')!.click();
     await waitForDomCondition(
       () =>
-        env.root.querySelector('button[data-action="load-more-runs"]')?.collectText() ===
-        '加载更多运行（已加载 2 条）',
-      '并发 total<=loaded 回退已加载文案',
+        env.root.querySelector('.ov-list-pager')?.getAttribute('data-pager-state') === 'complete' &&
+        env.root.querySelector('button[data-action="load-more-history"]') === null,
+      '游标耗尽后切换为清晰终态',
     );
-    assert.equal(env.root.querySelector('button[data-action="load-more-runs"]')?.getAttribute('data-remaining-count'), '0');
-
-    // 旧后端省略总数 -> 平滑回退且无 data-total-count / data-remaining-count
-    listMode = 'legacy_no_totals';
-    env.root.querySelector('button[data-action="refresh"]')!.click();
-    await waitForDomCondition(
-      () => env.root.querySelector('button[data-action="load-more-runs"]')?.getAttribute('data-total-count') === null,
-      '旧后端省略总数回退 null',
-    );
-    assert.equal(
-      env.root.querySelector('button[data-action="load-more-runs"]')?.collectText(),
-      '加载更多运行（已加载 2 条）',
+    assert.ok(
+      env.root.querySelector('.ov-list-pager')?.collectText().includes('没有更早的记录了'),
+      '终态应展示「没有更早的记录了」',
     );
   } finally {
     cleanup?.();
@@ -465,7 +461,7 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
 
     // 1. 会话 A 加载第二页并选中 run-a2
     await waitForDomCondition(() => Boolean(env.root.querySelector('article[data-run-id="run-a1"]')), '加载 A 首屏');
-    env.root.querySelector('button[data-action="load-more-runs"]')!.click();
+    env.root.querySelector('button[data-action="load-more-history"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('article[data-run-id="run-a2"]')), '加载 A 第二页');
     env.root.querySelector('article[data-run-id="run-a2"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('[data-detail-run-id="run-a2"]')), '选中 run-a2');
@@ -489,8 +485,8 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
         env.root.querySelector('article[data-run-id="run-c1"]') === null,
       'null -> B 完整切换且零串台',
     );
-    const bMoreBtn = env.root.querySelector('button[data-action="load-more-runs"]')!;
-    assert.equal(bMoreBtn.collectText(), '加载更多运行（剩余 1 条 · 已加载 1/2）');
+    const bMoreBtn = env.root.querySelector('button[data-action="load-more-history"]')!;
+    assert.equal(bMoreBtn.collectText(), '加载更多记录');
     bMoreBtn.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('article[data-run-id="run-b2"]')), 'B 加载第二页');
     assert.deepEqual(
@@ -499,7 +495,7 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
       'B 会话翻页必须发送新游标 B2，绝不复用 A2',
     );
 
-    // 3. 少量多泳道历史（3 泳道各 1 条默认 recent）验证缺标题回退零重复标签，且手动折叠第 3 泳道后「展开全部历史 / 恢复默认折叠」闭环有效
+    // 3. 少量多泳道历史（3 泳道各 1 条默认 recent）验证缺标题回退零重复标签，且手动折叠第 3 泳道后「展开已加载记录 / 恢复默认折叠」闭环有效
     phase = 'small_lanes';
     env.root.querySelector('button[data-action="refresh"]')!.click();
     await waitForDomCondition(
@@ -515,7 +511,7 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
     const otherLaneIdent = env.root.querySelector('[data-history-lane="conv:other-11112222"] .ov-conv-lane-ident')!;
     assert.equal(otherLaneIdent.collectText(), 'OVSR · other-11');
 
-    // 手动折叠第 3 泳道后触发「展开全部历史」再「恢复默认折叠」
+    // 手动折叠第 3 泳道后触发「展开已加载记录」再「恢复默认折叠」
     env.root.querySelector('button[data-action="toggle-history-lane"][data-lane-key="conv:older-33334444"]')!.click();
     await waitForDomCondition(
       () =>
@@ -525,13 +521,13 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
     );
 
     const toggleAllBtn = env.root.querySelector('button[data-action="toggle-history"]')!;
-    assert.ok(toggleAllBtn.collectText().includes('展开全部历史（其余 1 条）'));
+    assert.ok(toggleAllBtn.collectText().includes('展开已加载记录（其余 1 条）'));
     toggleAllBtn.click();
     await waitForDomCondition(
       () =>
         env.root.querySelector('[data-history-lane="conv:older-33334444"]')?.getAttribute('data-lane-mode') === 'all' &&
         env.root.querySelector('button[data-action="toggle-history"]')?.collectText() === '恢复默认折叠',
-      '少量多泳道展开全部历史后保留恢复默认折叠按钮',
+      '少量多泳道展开已加载记录后保留恢复默认折叠按钮',
     );
 
     env.root.querySelector('button[data-action="toggle-history"]')!.click();
@@ -673,14 +669,14 @@ test('Wave 2 实库闭环：当前会话标识丢失后降级回全部对话且�
         env.root.querySelector('button[data-filter-scope="all"]')!.getAttribute('aria-pressed') === 'true' &&
         env.root.querySelector('button[data-filter-scope="conversation"]')!.getAttribute('aria-pressed') === 'false' &&
         env.root.querySelector('button[data-filter-scope="conversation"]')!.hasAttribute('disabled') &&
-        Boolean(env.root.querySelector('button[data-action="load-more-cases"]')),
+        Boolean(env.root.querySelector('button[data-action="load-more-history"]')),
       '会话标识丢失后界面自动降级为全部对话并禁用当前对话按钮',
     );
 
-    // 4. 在降级后的全部对话下点击加载更多协作 -> 使用真实 Store/Sidecar 游标续页成功（零 STALE_CONTROL / INVALID_INPUT）
-    env.root.querySelector('button[data-action="load-more-cases"]')!.click();
+    // 4. 在降级后的全部对话下点击统一加载更多记录 -> 使用真实 Store/Sidecar 双游标续页成功（零 STALE_CONTROL / INVALID_INPUT）
+    env.root.querySelector('button[data-action="load-more-history"]')!.click();
     await waitForDomCondition(
-      () => env.root.querySelector('button[data-action="load-more-cases"]') === null,
+      () => env.root.querySelector('button[data-action="load-more-history"]') === null,
       '降级为全部对话后使用服务端真实游标翻页成功',
     );
     assert.equal(env.root.querySelector('[data-banner="error"]'), null, '降级翻页不得产生任何错误横幅');

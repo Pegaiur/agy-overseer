@@ -10,8 +10,6 @@ import {
 import {
   DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   classifyProbeStopError,
-  probeWorkspace,
-  realpathSafe,
   resolveCodexExecutable,
   resolveDriverProbeTimeoutMs,
   type ProbeStopInfo,
@@ -23,7 +21,7 @@ import {
   assembleDriverPromptAndDeliveryMeta,
   createImmediateBlockedHandle,
   resolveDriverSourceContext,
-  resolveWorktreeOriginCheckout,
+  resolveDriverTargetCheckout,
 } from './driver-source-context.ts';
 import type { SourceRunRecordLike } from './source-context.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
@@ -539,24 +537,12 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
 
     async start(context: DriverStartContextPort): Promise<DriverRunHandle> {
       const workspaceDir = context.worktree?.worktreeCwd ?? context.cwd ?? process.cwd();
-      const requestedSourceRunId = nonEmptyString(context.sourceRunId) ?? undefined;
-
-      // 1. 解析统一来源上下文：来源阻断直接返回 blocked + preStartBlocked: true，零连接启动
-      let targetCheckoutRoot = realpathSafe(workspaceDir);
-      let targetCheckoutKey: string | undefined;
-      if (context.worktree) {
-        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
-        targetCheckoutRoot = origin.checkoutRoot;
-        targetCheckoutKey = origin.checkoutKey;
-      } else if (requestedSourceRunId) {
-        try {
-          const probed = await probeWorkspace(workspaceDir, { platform });
-          targetCheckoutRoot = probed.checkoutRoot;
-          targetCheckoutKey = probed.checkoutKey;
-        } catch {
-          // 忽略探测异常，沿用 realpathSafe
-        }
-      }
+      // 1. 解析统一来源上下文：三驱动共享检出根推导（含非 Git 显式 cwdRel 回溯），来源阻断直接返回 preStartBlocked
+      const { targetCheckoutRoot, targetCheckoutKey } = await resolveDriverTargetCheckout({
+        context,
+        workspaceDir,
+        platform,
+      });
 
       const sourceCtx = resolveDriverSourceContext({
         driverId: 'codex-gpt',

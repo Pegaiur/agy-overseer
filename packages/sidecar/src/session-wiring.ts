@@ -11,7 +11,7 @@ import {
 } from '@ovsr/protocol';
 import { resolveHermesMemoryKey } from '@ovsr/platform';
 import type { CaseDetailView, PostView, StoreHandle } from '@ovsr/store';
-import type { LaunchRunRequest } from './dispatch-parse.ts';
+import { resolveRunThreadTitle, type LaunchRunRequest } from './dispatch-parse.ts';
 import { planMemberSessionReuse, type SessionReusePlan } from './session-reuse.ts';
 
 function nonEmpty(value: unknown): string | null {
@@ -309,8 +309,22 @@ export function applyLaunchTimeSessionPlan(params: {
     ...(Object.keys(bindingPatch).length > 0 ? { bindingPatch } : {}),
   });
 
+  const expectedBlindTitle =
+    req.adapter === CODEX_ADAPTER_ID &&
+    sessionPlan.mode === 'resume' &&
+    sessionPlan.refreshBlindTitle === true &&
+    req.threadTitleKind !== 'blind_placeholder'
+      ? resolveRunThreadTitle({
+          caseId: caseDetail.caseId,
+          template: caseDetail.template,
+          memberId: req.memberId,
+          isBlindTurn: true,
+        })
+      : undefined;
+
   const effectiveReq: LaunchRunRequest = {
     ...req,
+    expectedBlindTitle,
     ephemeral: sessionPlan.ephemeral,
     ephemeralTriState: sessionPlan.ephemeral ? 'ephemeral' : req.ephemeralTriState,
     sessionKey: sessionPlan.sessionKey ?? undefined,

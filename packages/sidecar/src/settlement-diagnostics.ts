@@ -174,6 +174,16 @@ export function resolveOutcomeSettlement(
     effectiveStatus = 'failed';
     effectiveReason = 'artifact_write_failed';
     sidecarDegraded = true;
+  } else if (
+    outcome.deferredEmptyOutputCheck === true &&
+    effectiveStatus === 'completed' &&
+    outcome.endTurnReceived === true &&
+    (outcome.reportText ?? '').trim().length === 0 &&
+    !(reviewBasis?.kind === 'frozen' && reviewBasis.hasChanges === true)
+  ) {
+    effectiveStatus = 'failed';
+    effectiveReason = 'empty_output';
+    sidecarDegraded = true;
   }
 
   const refundBudget = !hasUnsettledEvidence && (isPreStartBlocked || isCancelledBeforeSend);
@@ -218,6 +228,9 @@ export function resolveOutcomeSettlement(
       ? resultPayload['diagnosticMessage']
       : undefined,
     outcome.message,
+    sidecarDegraded && effectiveReason === 'empty_output'
+      ? 'ACP 隔离写轮正常结束，但既无正文输出也无相对前版的新增冻结变更。'
+      : undefined,
     artifactWriteFailed ? artifactErrorMsg : undefined,
     sanitizedStopError,
   ]);

@@ -281,14 +281,19 @@ export {
 } from './worktrees.ts';
 
 export {
+  OMITTED_IMAGES_SECTION_HEADER,
   READONLY_TASK_BOUNDARY_HEADER,
   READONLY_TASK_BOUNDARY_SECTION,
   assembleAgyPromptText,
+  buildOmittedImagesNoteSection,
+  buildWorkspaceCoordAnchorLine,
   injectReadonlyTaskBoundary,
   normalizeEntryPaths,
+  normalizeOmittedImagePaths,
   prepareCaseContext,
   resolveSourceRunContext,
   resolveUnifiedContext,
+  sanitizeInlinePathForPrompt,
   wrapSourceContextSections,
   type CaseContextRecordLike,
   type DeliveryContextLike,
@@ -300,7 +305,10 @@ export {
   type ResolveUnifiedContextInput,
   type SourceRunRecordLike,
   type StaticGuideInput,
+  type WorkspaceCoordAnchor,
 } from './source-context.ts';
+
+export { resolveDriverTargetCheckout } from './driver-source-context.ts';
 
 export type {
   DriverAdapter,

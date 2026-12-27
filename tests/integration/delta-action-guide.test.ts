@@ -15,8 +15,15 @@ import {
 } from '@ovsr/protocol';
 import { probeWorkspace } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
-import { createFakeDriver } from '@ovsr/drivers';
-import { buildMultiMemberPromptBundle } from '@ovsr/sidecar';
+import {
+  buildDeliveredMetaBindingPatch,
+  createFakeDriver,
+  resolveUnifiedContext,
+} from '@ovsr/drivers';
+import {
+  buildMultiMemberPromptBundle,
+  collectResumeDeltaChain,
+} from '@ovsr/sidecar';
 import { setupGate3Env, waitUntilCondition } from '../support/gate3-harness.ts';
 
 test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入唯一顶层 complete 围栏且自然语言同意绝不计票', async () => {
@@ -41,8 +48,9 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
 
           const tid = `thr-salon-${ctx.memberId}`;
           const turnId = `turn-${ctx.memberId}-${count}`;
+          const deliveredPatch = buildDeliveredMetaBindingPatch(ctx.pendingDeliveryMeta) ?? {};
           await ctrl.triggerBeforeSend({ binding: { threadId: tid }, turnId });
-          await ctrl.triggerStarted();
+          await ctrl.triggerStarted({ binding: { threadId: tid, ...deliveredPatch }, turnId });
 
           // 第 1 轮（salon_blind）：独立盲审发言
           // 第 2 轮（salon_turn delta #1）：故意仅用自然语言写同意收敛（无 ovsr-action 围栏），验证严禁猜票
@@ -119,28 +127,51 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
     assert.equal(runCounter.get('a1'), 3, '自然语言同意与裸 JSON 绝不可计票，必须继续进入下一公开轮');
     assert.equal(runCounter.get('a2'), 3);
 
-    // 验证 salon_turn 首次 delta 续聊提示词
-    const a1Turn1Prompt = capturedPrompts.get('a1#2')!;
-    const a2Turn1Prompt = capturedPrompts.get('a2#2')!;
-    for (const [label, prompt] of [
-      ['a1#2', a1Turn1Prompt],
-      ['a2#2', a2Turn1Prompt],
-    ] as const) {
-      assert.ok(prompt.includes('[同一会话增量续聊]'), `${label} 应进入真实 delta 续聊`);
+    // 验证三轮闭合记账：salon_blind 隐藏白名单 -> salon_turn#1 首次公开 delta 补注白名单 -> salon_turn#2 省略不重复
+    const detail = env.store.queryCaseDetail(startRes.caseId, { viewer: 'internal_gather', limit: 100 })!;
+    for (const memberId of ['a1', 'a2'] as const) {
+      const blindPrompt = capturedPrompts.get(`${memberId}#1`)!;
+      const turn1Prompt = capturedPrompts.get(`${memberId}#2`)!;
+      const turn2Prompt = capturedPrompts.get(`${memberId}#3`)!;
+
+      const peerTarget = memberId === 'a1' ? 'a2' : 'a1';
+      assert.equal(blindPrompt.includes('ask_peer'), false, `${memberId}#1 盲审轮严禁泄露 ask_peer 指引`);
+      assert.equal(blindPrompt.includes('目标白名单'), false, `${memberId}#1 盲审轮严禁泄露协作者白名单`);
+      assert.ok(turn1Prompt.includes('[同一会话增量续聊]'), `${memberId}#2 应进入真实 delta 续聊`);
       assert.equal(
-        prompt.includes('SALON_FULL_BRIEF_UNIQUE_TOKEN_DO_NOT_REPEAT_IN_DELTA'),
+        turn1Prompt.includes('SALON_FULL_BRIEF_UNIQUE_TOKEN_DO_NOT_REPEAT_IN_DELTA'),
         false,
-        `${label} delta 续聊不得重复注入完整 brief`,
+        `${memberId}#2 delta 续聊不得重复注入完整 brief`,
+      );
+      assert.ok(
+        turn1Prompt.includes('"action":"ask_peer"') && turn1Prompt.includes(`[${peerTarget}]`),
+        `${memberId}#2 首次解除盲审公开 delta 必须补注 ask_peer 动作与实际目标 [${peerTarget}]`,
+      );
+      assert.ok(turn1Prompt.includes('```ovsr-action```'), `${memberId}#2 必须明示唯一顶层 ovsr-action 围栏`);
+      assert.ok(turn1Prompt.includes('{"action":"complete"}'), `${memberId}#2 必须包含 complete 动作格式`);
+      assert.ok(turn1Prompt.includes('不计票'), `${memberId}#2 必须明示自然语言同意或裸 JSON 不计票`);
+      assert.ok(turn1Prompt.includes('"action":"ask_human"'), `${memberId}#2 必须保留 ask_human 出口`);
+
+      assert.ok(turn2Prompt.includes('[同一会话增量续聊]'), `${memberId}#3 应继续增量续聊`);
+      assert.equal(
+        turn2Prompt.includes('"action":"ask_peer"'),
+        false,
+        `${memberId}#3 已交付白名单后的后续公开 delta 不得重复注入 ask_peer`,
       );
       assert.equal(
-        prompt.includes('目标白名单'),
+        turn2Prompt.includes('目标白名单'),
         false,
-        `${label} delta 续聊不得重复注入协作者长名单`,
+        `${memberId}#3 已交付白名单后的后续公开 delta 不得重复膨胀注入`,
       );
-      assert.ok(prompt.includes('```ovsr-action```'), `${label} 必须明示唯一顶层 ovsr-action 围栏`);
-      assert.ok(prompt.includes('{"action":"complete"}'), `${label} 必须包含 complete 动作格式`);
-      assert.ok(prompt.includes('不计票'), `${label} 必须明示自然语言同意或裸 JSON 不计票`);
-      assert.ok(prompt.includes('"action":"ask_human"'), `${label} 必须保留 ask_human 出口`);
+
+      // 验证账本真实 deliveredPeerGuide 记账
+      const mRuns = detail.runs
+        .filter((r) => r.memberId === memberId)
+        .map((r) => env.store.queryRunDetail(r.runId, 'internal_gather')!);
+      assert.equal(mRuns.length, 3);
+      assert.equal(mRuns[0]!.binding['deliveredPeerGuide'], false, `${memberId}#1 盲审轮不得记为 true`);
+      assert.equal(mRuns[1]!.binding['deliveredPeerGuide'], true, `${memberId}#2 首公开轮必须记账 deliveredPeerGuide=true`);
+      assert.equal(mRuns[2]!.binding['deliveredPeerGuide'], false, `${memberId}#3 未重注轮次记录 false，链内查历史仍命中 true`);
     }
   } finally {
     await env.cleanup();
@@ -480,6 +511,203 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
     assert.equal(inlineChildDeltaPrompt.includes('"action":"ask_human"'), false, '轮内子 Run 严禁注入 ask_human 围栏');
     assert.equal(inlineChildDeltaPrompt.includes('"action":"complete"'), false, '轮内子 Run 严禁注入阶段完成动作');
     assert.equal(inlineChildDeltaPrompt.includes('"action":"handover"'), false, '轮内子 Run 严禁注入交接动作');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Wave 1.4 deliveredPeerGuide 闭合记账：resolveUnifiedContext 透传、onStarted 失败防回写、显式 false 不回退与旧版 delta 不误判', async () => {
+  // 1. resolveUnifiedContext 完整透传 deliveredPeerGuide（true / false 均不丢键）
+  const unifiedTrue = resolveUnifiedContext({
+    existingPendingMeta: { deliveredEntryPaths: ['AGENTS.md'], deliveredPeerGuide: true },
+  });
+  assert.equal(unifiedTrue.ok, true);
+  if (unifiedTrue.ok) {
+    assert.equal(unifiedTrue.pendingDeliveryMeta.deliveredPeerGuide, true);
+  }
+  const unifiedFalse = resolveUnifiedContext({
+    existingPendingMeta: { deliveredPeerGuide: false },
+  });
+  assert.equal(unifiedFalse.ok, true);
+  if (unifiedFalse.ok) {
+    assert.equal(unifiedFalse.pendingDeliveryMeta.deliveredPeerGuide, false);
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-peer-guide-acct-'));
+  const repoDir = path.join(dir, 'repo');
+  const runsDir = path.join(dir, 'runs');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
+
+  try {
+    const plan = compileCasePlan({
+      template: 'salon',
+      startMode: 'blind_parallel',
+      brief: 'PEER_GUIDE_ACCOUNTING_BRIEF',
+      members: [
+        { id: 'a1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', access: 'read', canAsk: ['a2'] },
+        { id: 'a2', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', access: 'read', canAsk: ['a1'] },
+      ],
+    });
+    const wsProbe = await probeWorkspace(repoDir);
+    const started = store.startMultiMemberCase({
+      requestId: 'req-pg-acct-1',
+      projectId: 'pg-proj',
+      projectRoot: repoDir,
+      frozenCwd: repoDir,
+      workspace: wsProbe,
+      planInput: {
+        template: 'salon',
+        startMode: 'blind_parallel',
+        brief: plan.brief,
+        members: plan.members.map((m) => ({
+          id: m.id,
+          role: m.role,
+          profile: m.profile,
+          adapter: m.adapter,
+          access: m.access,
+          canAsk: [...m.canAsk],
+        })),
+      },
+      compiledPlan: plan,
+      instanceId: 'sc-pg',
+      runIdsByMember: { a1: 'run-pg-blind-a1', a2: 'run-pg-blind-a2' },
+    });
+
+    // 2. onStarted 失败（仅 markBeforeSend，started_at 为 null）后结算附带 deliveredPeerGuide:true -> applySettledRunRowInTx 必须剥离，严禁回写
+    store.markBeforeSend({
+      runId: 'run-pg-blind-a1',
+      instanceId: 'sc-pg',
+      binding: { acpSessionId: 's-a1', deliveredPeerGuide: true },
+    });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-pg-blind-a1',
+      instanceId: 'sc-pg',
+      status: 'blocked',
+      reason: 'start_record_failed',
+      bindingPatch: { acpSessionId: 's-a1', deliveredPeerGuide: true, deliveredEntryPaths: ['AGENTS.md'] },
+    });
+    const afterStartFail = store.queryRunDetail('run-pg-blind-a1', 'internal_gather')!;
+    assert.equal(afterStartFail.startedAt, null);
+    assert.equal(
+      'deliveredPeerGuide' in afterStartFail.binding,
+      false,
+      'onStarted 未成功落账时，applySettledRunRowInTx 严禁经终态补丁回写 deliveredPeerGuide',
+    );
+    assert.equal('deliveredEntryPaths' in afterStartFail.binding, false);
+
+    // 3. 模拟旧版 salon_blind(缺键) -> salon_turn#1(delta 缺键) 连续链：collectResumeDeltaChain 严禁把旧版 delta 误判为已交付
+    store.markBeforeSend({ runId: 'run-pg-blind-a2', instanceId: 'sc-pg', binding: { acpSessionId: 's-a2' } });
+    store.markStarted({ runId: 'run-pg-blind-a2', instanceId: 'sc-pg', binding: { acpSessionId: 's-a2' } });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-pg-blind-a2',
+      instanceId: 'sc-pg',
+      status: 'completed',
+      reason: 'end_turn',
+    });
+
+    store.reserveCaseRuns({
+      caseId: started.caseId,
+      segment: 1,
+      instanceId: 'sc-pg',
+      kind: 'resume',
+      stage: 'salon_turn',
+      runs: [
+        {
+          runId: 'run-legacy-delta-t1',
+          memberId: 'a2',
+          adapter: 'agy-acp',
+          purpose: 'consult',
+          access: 'read',
+          inputPayload: { turnContext: { stage: 'salon_turn', round: 1 } },
+          initialBinding: { resumedFromRunId: 'run-pg-blind-a2', acpSessionId: 's-a2' },
+        },
+        {
+          runId: 'run-explicit-false-full',
+          memberId: 'a1',
+          adapter: 'agy-acp',
+          purpose: 'consult',
+          access: 'read',
+          inputPayload: { turnContext: { stage: 'salon_turn', round: 1 } },
+        },
+      ],
+    });
+    store.markStarted({ runId: 'run-legacy-delta-t1', instanceId: 'sc-pg', binding: { acpSessionId: 's-a2' } });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-legacy-delta-t1',
+      instanceId: 'sc-pg',
+      status: 'completed',
+      reason: 'end_turn',
+    });
+    const legacyDeltaChain = collectResumeDeltaChain({
+      store,
+      caseId: started.caseId,
+      memberId: 'a2',
+      resumedFromRunId: 'run-legacy-delta-t1',
+      allReplies: [],
+    });
+    assert.equal(
+      legacyDeltaChain.hasDeliveredPeerGuide,
+      false,
+      '历史旧链中仅含盲审 full 与旧版 salon_turn#1(delta) 缺键时，绝不可误判为已交付白名单',
+    );
+
+    // 4. 显式 deliveredPeerGuide:false 的非盲 full 回合绝不触发历史回退
+    store.markStarted({
+      runId: 'run-explicit-false-full',
+      instanceId: 'sc-pg',
+      binding: { acpSessionId: 's-a1-full', deliveredPeerGuide: false },
+    });
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: 'run-explicit-false-full',
+      instanceId: 'sc-pg',
+      status: 'completed',
+      reason: 'end_turn',
+    });
+    const explicitFalseChain = collectResumeDeltaChain({
+      store,
+      caseId: started.caseId,
+      memberId: 'a1',
+      resumedFromRunId: 'run-explicit-false-full',
+      allReplies: [],
+    });
+    assert.equal(
+      explicitFalseChain.hasDeliveredPeerGuide,
+      false,
+      '显式 deliveredPeerGuide:false 绝不得触发历史 full 回退',
+    );
+
+    // 5. 启用轮内 MCP 与 canHandover 的首次公开 delta：明确同时注入 ovsr-peer/ask_peer、handover 与实际目标名
+    const inlinePlan = compileCasePlan({
+      template: 'salon',
+      brief: 'INLINE_AND_HANDOVER_BRIEF',
+      peerMode: 'inline',
+      members: [
+        { id: 'a1', workerId: 'worker', adapter: 'agy-acp', role: 'expert', access: 'read', canAsk: ['advisor1'], canHandover: ['a2'] },
+        { id: 'a2', workerId: 'worker', adapter: 'agy-acp', role: 'expert', access: 'read', canAsk: ['advisor1'] },
+        { id: 'advisor1', workerId: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', canAsk: [] },
+      ],
+    });
+    const inlineBundle = buildMultiMemberPromptBundle({
+      store,
+      caseId: started.caseId,
+      segment: 1,
+      runId: 'run-legacy-delta-t1',
+      memberId: 'a1',
+      brief: 'INLINE_AND_HANDOVER_BRIEF',
+      plan: inlinePlan,
+      runsDir,
+      inlinePeerActive: true,
+      allowedAskTargets: ['advisor1'],
+      contextMode: 'delta',
+      resumedFromRunId: 'run-explicit-false-full',
+      access: 'read',
+    });
+    assert.ok(inlineBundle.rawPrompt.includes('ovsr-peer/ask_peer') && inlineBundle.rawPrompt.includes('[advisor1]'));
+    assert.ok(inlineBundle.rawPrompt.includes('"action":"handover"') && inlineBundle.rawPrompt.includes('[a2]'));
+    assert.equal(inlineBundle.pendingDeliveryMeta?.deliveredPeerGuide, true);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

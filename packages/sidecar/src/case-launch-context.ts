@@ -1,15 +1,15 @@
 // packages/sidecar/src/case-launch-context.ts — 已预留 Run 工作区隔离计算与父/子 deadlineAt 单源对齐
 
-import path from 'node:path';
 import {
   type CompiledCasePlan,
   type ProtocolTurnContext,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
 import { CODEX_DEFAULT_HARD_TIMEOUT_MS, DEFAULT_ACP_DEADLINE_MS } from '@ovsr/drivers';
-import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
+import { foldPathKey } from '@ovsr/platform';
 import type { CaseDetailView, RunDetailView } from '@ovsr/store';
 import type { LaunchRunRequest } from './dispatch-parse.ts';
+import { resolveStoredRunWorkspaceCoords } from './workspace-coords.ts';
 
 export { DEFAULT_ACP_DEADLINE_MS };
 
@@ -110,22 +110,13 @@ export function resolveStoredRunLaunchWorkspace(params: {
     isInlineChild,
   });
 
+  const { cwd, cwdRel, sourceCheckoutRoot } = resolveStoredRunWorkspaceCoords({
+    caseDetail,
+    workspace: ws,
+    isolateReadOnly,
+  });
+
   if (isolateReadOnly && ws) {
-    const sourceCheckoutRoot =
-      typeof lc['sourceCheckoutRoot'] === 'string' && lc['sourceCheckoutRoot'].length > 0
-        ? lc['sourceCheckoutRoot']
-        : caseDetail.projectRoot;
-    const caseCwdRel =
-      typeof caseDetail.config['caseCwdRel'] === 'string' && caseDetail.config['caseCwdRel'].length > 0
-        ? (caseDetail.config['caseCwdRel'] as string)
-        : undefined;
-    const storedCwdRel =
-      typeof lc['cwdRel'] === 'string' && lc['cwdRel'].length > 0 ? (lc['cwdRel'] as string) : '.';
-    const cwdRel = caseCwdRel ?? storedCwdRel;
-    const cwd =
-      cwdRel === '.'
-        ? sourceCheckoutRoot
-        : normalizeWinPath(path.join(sourceCheckoutRoot, cwdRel));
     return {
       cwd,
       cwdRel,
@@ -137,37 +128,9 @@ export function resolveStoredRunLaunchWorkspace(params: {
     };
   }
 
-  const checkoutRoot = ws?.checkoutRoot ?? caseDetail.projectRoot;
-  // direct 共享工作区严禁读取全局 lifecycle_json 的 cwdRel/worktreeCwd，一律按 Case 自身冻结坐标还原
-  let cwdRel: string;
-  let cwd: string;
-  if (ws?.kind === 'worktree') {
-    cwdRel = typeof lc['cwdRel'] === 'string' && lc['cwdRel'].length > 0 ? (lc['cwdRel'] as string) : '.';
-    cwd =
-      typeof lc['worktreeCwd'] === 'string' && lc['worktreeCwd'].length > 0
-        ? (lc['worktreeCwd'] as string)
-        : cwdRel === '.'
-          ? checkoutRoot
-          : normalizeWinPath(path.join(checkoutRoot, cwdRel));
-  } else {
-    const caseCwdRel = caseDetail.config['caseCwdRel'];
-    const caseCwd = caseDetail.config['caseCwd'];
-    cwdRel = typeof caseCwdRel === 'string' && caseCwdRel.length > 0 ? caseCwdRel : '.';
-    cwd =
-      typeof caseCwd === 'string' && caseCwd.length > 0
-        ? caseCwd
-        : cwdRel === '.'
-          ? checkoutRoot
-          : normalizeWinPath(path.join(checkoutRoot, cwdRel));
-  }
-
   let reuseWorktree: LaunchRunRequest['reuseWorktree'];
   let expectedLockedCheckout: LaunchRunRequest['expectedLockedCheckout'];
   if (!worktreeOverride && ws && ws.kind === 'worktree') {
-    const sourceCheckoutRoot =
-      typeof lc['sourceCheckoutRoot'] === 'string' && lc['sourceCheckoutRoot'].length > 0
-        ? (lc['sourceCheckoutRoot'] as string)
-        : caseDetail.projectRoot;
     reuseWorktree = {
       worktreePath: ws.checkoutRoot,
       expectedCheckoutRoot: sourceCheckoutRoot,

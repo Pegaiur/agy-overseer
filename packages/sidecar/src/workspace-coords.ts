@@ -1,0 +1,237 @@
+// packages/sidecar/src/workspace-coords.ts — worktree 复挂 cwdRel 三态优先级与检出身份单一权威推导
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  ContractError,
+  ERROR_CODES,
+  type WorkspaceProbeResult,
+  type WorkspaceSnapshotPort,
+} from '@ovsr/protocol';
+import { foldPathKey, isWithinRootWin, normalizeWinPath } from '@ovsr/platform';
+import { normalizeCwdRel } from '@ovsr/drivers';
+import type { CaseDetailView, StoreHandle } from '@ovsr/store';
+import {
+  collectRepoProjectIdAliases,
+  normalizeRepoIdentity,
+  resolveProjectIdForRepo,
+  resolveReuseWorkspaceSourceRoot,
+} from './project-id.ts';
+
+function nonEmptyStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function joinCheckoutRel(checkoutRoot: string, cwdRel: string): string {
+  const normRoot = normalizeWinPath(checkoutRoot);
+  return cwdRel === '.' ? normRoot : normalizeWinPath(path.join(normRoot, cwdRel));
+}
+
+/**
+ * 推导多席 reuse 建案的幂等坐标 cwd：
+ * - 当调用方省略显式路径（hasExplicitPath=false）时，将生效子目录回落到 workspace.lifecycle.cwdRel，
+ *   确保“省略路径复挂子目录”与“显式传工作树根目录（cwdRel='.'）”在预检重放与事务内重放产生不同 foldedCwd（P1-3）。
+ */
+export function resolveReuseIdempotencyCwd(params: {
+  readonly store: StoreHandle;
+  readonly reuseWorkspaceId: string | undefined;
+  readonly callerCwd: string;
+  readonly hasExplicitPath: boolean;
+}): string {
+  const { store, reuseWorkspaceId, callerCwd, hasExplicitPath } = params;
+  if (!reuseWorkspaceId || hasExplicitPath) return callerCwd;
+  const ws = store.queryWorkspace(reuseWorkspaceId);
+  if (!ws) return callerCwd;
+  const storedCwdRel = normalizeCwdRel(nonEmptyStr(ws.lifecycle['cwdRel']) ?? '.');
+  return joinCheckoutRel(ws.checkoutRoot, storedCwdRel);
+}
+
+export interface ResolvedReuseStartCoords {
+  readonly cwd: string;
+  readonly cwdRel: string;
+  readonly sourceRoot: string;
+  readonly projectRoot: string;
+  readonly projectId: string;
+  readonly expectedCheckoutRoot?: string;
+}
+
+/**
+ * 统一 dispatch 单发与多成员 case(start) 的 mode='reuse' 复挂坐标决策（契约 D / P1-7）：
+ * 1. 显式传入该 worktree 内合法子目录 -> 采用该 cwdRel（越界或目录不存在报 INVALID_INPUT）；
+ * 2. 显式传入仓根（含原仓根或 worktree 根） -> cwdRel = '.'；
+ * 3. 省略路径（含仅传 projectId） -> 回落 workspace.lifecycle.cwdRel（缺失取 '.'）；
+ * 同时统一校验跨仓/跨检出与 explicitProjectId 归属，严守原检出身份。
+ */
+export function resolveReuseStartWorkspaceCoords(params: {
+  readonly store: StoreHandle;
+  readonly workspace: WorkspaceSnapshotPort;
+  readonly hasCallerPath: boolean;
+  readonly hasExplicitPath: boolean;
+  readonly callerCwd?: string;
+  readonly callerProbe?: WorkspaceProbeResult;
+  readonly explicitProjectId?: string;
+}): ResolvedReuseStartCoords {
+  const { store, workspace, hasCallerPath, hasExplicitPath, callerCwd, callerProbe, explicitProjectId } =
+    params;
+
+  const sourceRoot = resolveReuseWorkspaceSourceRoot({ store, workspace });
+  const allowedProjectIds = collectRepoProjectIdAliases({
+    store,
+    repoKey: workspace.repoKey,
+    projectRoot: sourceRoot,
+  });
+  const baseProjectId = resolveProjectIdForRepo({
+    store,
+    repoKey: workspace.repoKey,
+    projectRoot: sourceRoot,
+  });
+
+  if (explicitProjectId && !allowedProjectIds.has(explicitProjectId)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `reuse 工作区 ${workspace.id} 归属项目 ${baseProjectId}，与显式 projectId=${explicitProjectId} 不一致。`,
+      { reason: 'source_checkout_mismatch' },
+    );
+  }
+
+  let expectedCheckoutRoot: string | undefined =
+    workspace.kind === 'worktree' &&
+    foldPathKey(sourceRoot) !== foldPathKey(workspace.checkoutRoot)
+      ? sourceRoot
+      : undefined;
+  let projectRoot = expectedCheckoutRoot ?? workspace.checkoutRoot;
+  let projectId = baseProjectId;
+
+  if (hasCallerPath && callerProbe) {
+    const callerRoot = foldPathKey(callerProbe.checkoutRoot);
+    const allowedRoots = new Set([foldPathKey(workspace.checkoutRoot), foldPathKey(sourceRoot)]);
+    if (
+      normalizeRepoIdentity(callerProbe.repoKey) !== normalizeRepoIdentity(workspace.repoKey) ||
+      !allowedRoots.has(callerRoot)
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `reuse 工作区 ${workspace.id} 与调用方路径 ${callerCwd ?? callerProbe.cwd} 不属于同一仓库检出。`,
+        { reason: 'source_checkout_mismatch' },
+      );
+    }
+    if (workspace.kind === 'direct') {
+      expectedCheckoutRoot = callerProbe.checkoutRoot;
+      projectRoot = callerProbe.checkoutRoot;
+    } else if (!expectedCheckoutRoot) {
+      expectedCheckoutRoot = callerProbe.checkoutRoot;
+    }
+    projectId = resolveProjectIdForRepo({
+      store,
+      repoKey: callerProbe.repoKey,
+      projectRoot,
+    });
+  }
+
+  const storedCwdRel = nonEmptyStr(workspace.lifecycle['cwdRel']) ?? '.';
+  let cwdRel: string;
+  let cwd: string;
+
+  if (hasExplicitPath && callerProbe) {
+    if (workspace.kind === 'worktree') {
+      const normalizedCallerRel = normalizeCwdRel(callerProbe.cwdRel);
+      if (normalizedCallerRel === '.') {
+        // 规则 ②：显式传入仓根 -> cwdRel = '.'
+        cwdRel = '.';
+        cwd = normalizeWinPath(workspace.checkoutRoot);
+      } else {
+        // 规则 ①：显式传入该 worktree 内合法子目录 -> 校验边界与目录存在性后采用该 cwdRel
+        const candidateCwd = joinCheckoutRel(workspace.checkoutRoot, normalizedCallerRel);
+        if (!isWithinRootWin(candidateCwd, workspace.checkoutRoot)) {
+          throw new ContractError(
+            ERROR_CODES.INVALID_INPUT,
+            `复挂子目录越出工作树边界：${normalizedCallerRel}`,
+            { reason: 'worktree_subdir_escape' },
+          );
+        }
+        if (fs.existsSync(workspace.checkoutRoot)) {
+          let isValidDir = false;
+          try {
+            isValidDir = fs.existsSync(candidateCwd) && fs.statSync(candidateCwd).isDirectory();
+          } catch {
+            isValidDir = false;
+          }
+          if (!isValidDir) {
+            throw new ContractError(
+              ERROR_CODES.INVALID_INPUT,
+              `复挂工作树 ${workspace.id} 内不存在目标子目录：${normalizedCallerRel}`,
+              { reason: 'worktree_subdir_not_found' },
+            );
+          }
+        }
+        cwdRel = normalizedCallerRel;
+        cwd = candidateCwd;
+      }
+    } else {
+      cwdRel = normalizeCwdRel(callerProbe.cwdRel);
+      cwd = normalizeWinPath(callerProbe.cwd);
+    }
+  } else {
+    // 规则 ③：省略路径 -> 回落 workspace.lifecycle.cwdRel（缺失取 '.'）
+    cwdRel = normalizeCwdRel(storedCwdRel);
+    cwd = joinCheckoutRel(workspace.checkoutRoot, cwdRel);
+  }
+
+  return {
+    cwd,
+    cwdRel,
+    sourceRoot,
+    projectRoot,
+    projectId,
+    ...(expectedCheckoutRoot ? { expectedCheckoutRoot } : {}),
+  };
+}
+
+/**
+ * 统一已预留 Run（含 resume 与同案后继轮）的坐标解析（规则 ③）：
+ * - worktree 复挂 / 非隔离运行：优先消费 Case 冻结坐标 caseCwdRel，缺失再回落 workspace.lifecycle.cwdRel；
+ * - direct 共享工作区：仅消费 Case 自身冻结坐标（严禁跨案污染全局 lifecycle_json）；
+ * - 作者树只读隔离：在 sourceCheckoutRoot 上优先消费 caseCwdRel，缺失回落 lifecycle.cwdRel。
+ */
+export function resolveStoredRunWorkspaceCoords(params: {
+  readonly caseDetail: CaseDetailView;
+  readonly workspace: WorkspaceSnapshotPort | null | undefined;
+  readonly isolateReadOnly: boolean;
+}): {
+  readonly cwd: string;
+  readonly cwdRel: string;
+  readonly sourceCheckoutRoot: string;
+} {
+  const { caseDetail, workspace, isolateReadOnly } = params;
+  const lc = workspace?.lifecycle ?? {};
+  const sourceCheckoutRoot =
+    nonEmptyStr(lc['sourceCheckoutRoot']) ?? caseDetail.projectRoot;
+  const caseCwdRel = nonEmptyStr(caseDetail.config['caseCwdRel']);
+  const caseCwd = nonEmptyStr(caseDetail.config['caseCwd']);
+  const storedCwdRel = nonEmptyStr(lc['cwdRel']);
+
+  if (isolateReadOnly && workspace) {
+    const cwdRel = normalizeCwdRel(caseCwdRel ?? storedCwdRel ?? '.');
+    return {
+      cwd: joinCheckoutRel(sourceCheckoutRoot, cwdRel),
+      cwdRel,
+      sourceCheckoutRoot,
+    };
+  }
+
+  const checkoutRoot = workspace?.checkoutRoot ?? caseDetail.projectRoot;
+  if (workspace?.kind === 'worktree') {
+    const cwdRel = normalizeCwdRel(caseCwdRel ?? storedCwdRel ?? '.');
+    const cwd =
+      caseCwdRel !== undefined
+        ? joinCheckoutRel(checkoutRoot, cwdRel)
+        : (nonEmptyStr(lc['worktreeCwd']) ?? joinCheckoutRel(checkoutRoot, cwdRel));
+    return { cwd: normalizeWinPath(cwd), cwdRel, sourceCheckoutRoot };
+  }
+
+  const cwdRel = normalizeCwdRel(caseCwdRel ?? '.');
+  const cwd = caseCwd ?? joinCheckoutRel(checkoutRoot, cwdRel);
+  return { cwd: normalizeWinPath(cwd), cwdRel, sourceCheckoutRoot };
+}

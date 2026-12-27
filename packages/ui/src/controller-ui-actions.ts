@@ -389,6 +389,7 @@ export function createBoardControlAndViewHandlers(
     if (next === state.unknownLoadedOnly) return;
     // 严格仅筛选已加载范围：绝不修改 filters.status，绝不遍历历史分页
     state.unknownLoadedOnly = next;
+    state.lastHistoryLoadFeedback = null;
     commitState();
   }
 

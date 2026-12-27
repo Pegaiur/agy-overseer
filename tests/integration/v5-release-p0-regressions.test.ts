@@ -557,24 +557,43 @@ test('P0-A2b：v4.4.1 从仓库子目录发起的旧 worktree 迁移后从 confi
       realRepoA.replaceAll('\\', '/').toLowerCase(),
     );
 
-    // 2. 从原仓根目录发起 consult/reuse 成功，且驱动实际在工作树子目录 packages/ui 中执行
-    const started = (await service.handleCall({
+    // 2. 复挂统一三态优先级：显式传原仓根 -> cwdRel='.' 在工作树根执行；省略路径 -> 回落 lifecycle.cwdRel 在 packages/ui 执行
+    const startedRoot = (await service.handleCall({
       op: 'case',
       input: {
         action: 'start',
-        requestId: 'req-reuse-v441-subdir-ok',
+        requestId: 'req-reuse-v441-subdir-root-ok',
         template: 'consult',
-        brief: 'reattach migrated subdirectory v4.4.1 worktree',
+        brief: 'reattach migrated subdirectory v4.4.1 worktree at repo root',
         projectPath: repoA,
         workspace: { mode: 'reuse', workspaceId: 'ws-v441-subdir-wt' },
         members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
       },
     })) as { accepted: boolean; runIds: string[] };
-    assert.equal(started.accepted, true);
-    await waitUntil(() => store.queryRunStatus(started.runIds[0]!)?.status === 'completed');
+    assert.equal(startedRoot.accepted, true);
+    await waitUntil(() => store.queryRunStatus(startedRoot.runIds[0]!)?.status === 'completed');
     assert.equal(executedCwds.length, 1);
     assert.equal(
       executedCwds[0]!.replaceAll('\\', '/').toLowerCase(),
+      realWtDir.replaceAll('\\', '/').toLowerCase(),
+    );
+
+    const startedOmitted = (await service.handleCall({
+      op: 'case',
+      input: {
+        action: 'start',
+        requestId: 'req-reuse-v441-subdir-omitted-ok',
+        template: 'consult',
+        brief: 'reattach migrated subdirectory v4.4.1 worktree omitting path',
+        workspace: { mode: 'reuse', workspaceId: 'ws-v441-subdir-wt' },
+        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+      },
+    })) as { accepted: boolean; runIds: string[] };
+    assert.equal(startedOmitted.accepted, true);
+    await waitUntil(() => store.queryRunStatus(startedOmitted.runIds[0]!)?.status === 'completed');
+    assert.equal(executedCwds.length, 2);
+    assert.equal(
+      executedCwds[1]!.replaceAll('\\', '/').toLowerCase(),
       realWtSubdir.replaceAll('\\', '/').toLowerCase(),
     );
 

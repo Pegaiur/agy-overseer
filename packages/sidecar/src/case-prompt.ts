@@ -5,6 +5,7 @@ import {
   REWORK_OUTCOMES,
   type CompiledCaseMember,
   type CompiledCasePlan,
+  type DeliveredContextMetadata,
   type ImageAttachmentSpec,
   type ProtocolTurnContext,
   type ReviewOutcome,
@@ -15,6 +16,7 @@ import {
   prepareCaseContext,
   wrapSourceContextSections,
   type StaticGuideInput,
+  type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
 import type { PostView, StoreHandle } from '@ovsr/store';
 import {
@@ -114,8 +116,9 @@ function buildActionGuide(params: {
   readonly inlinePeerActive: boolean;
   readonly allowedAskTargets: readonly string[];
   readonly mode?: 'full' | 'delta';
+  readonly hasDeliveredPeerGuide?: boolean;
   readonly effectiveAccess?: RunAccess;
-}): { readonly label: string; readonly text: string } | null {
+}): { readonly label: string; readonly text: string; readonly deliveredPeerGuide: boolean } | null {
   const {
     stage,
     via,
@@ -125,6 +128,7 @@ function buildActionGuide(params: {
     inlinePeerActive,
     allowedAskTargets,
     mode = 'full',
+    hasDeliveredPeerGuide = false,
     effectiveAccess,
   } = params;
 
@@ -133,6 +137,7 @@ function buildActionGuide(params: {
     return {
       label: '协作动作规范',
       text: '当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer、handover 或 ask_human。',
+      deliveredPeerGuide: false,
     };
   }
 
@@ -144,30 +149,36 @@ function buildActionGuide(params: {
         '当前为深度 1 只读答疑回合，禁止继续发起 ask_peer 或 handover。',
         ASK_HUMAN_ACTION_HINT,
       ].join('\n'),
+      deliveredPeerGuide: false,
     };
   }
 
   // 严格优先分流 3：按 stage 与 effectiveAccess 装配阶段动作指引
   const lines: string[] = [...buildStageActionLines({ stage, isBlindTurn, effectiveAccess })];
+  let deliveredPeerGuide = false;
 
   if (via === 'handover') {
     lines.push('当前为深度 1 接手回合，禁止继续发起 ask_peer 或 handover。');
-  } else if (mode === 'full' && !isBlindTurn) {
-    // 盲审回合严格隔离协作者名册与直连指引；delta 续聊省略重复的长名单，仅保留阶段与人工出口约束
+  } else if (!isBlindTurn && (mode === 'full' || !hasDeliveredPeerGuide)) {
+    // 盲审回合严格隔离协作者名册与直连指引；
+    // full 或首次进入非盲 depth-0 delta（如 salon_blind -> salon_turn#1）补注一次白名单，已交付则省略防重复膨胀
     if (inlinePeerActive && allowedAskTargets.length > 0) {
       lines.push(
         `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询（问题应尽量自足，必要时通过 refs 附文件路径或 #postId）。`,
       );
+      deliveredPeerGuide = true;
     } else if (member && member.canAsk.length > 0) {
       lines.push(
         `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${member.canAsk.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
       );
+      deliveredPeerGuide = true;
     }
     // handover 仅支持回合末 ovsr-action，即使启用轮内直连也必须向具备 canHandover 的成员暴露交接指引
     if (member && member.canHandover.length > 0) {
       lines.push(
         `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${member.canHandover.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
       );
+      deliveredPeerGuide = true;
     }
   }
 
@@ -175,7 +186,7 @@ function buildActionGuide(params: {
   lines.push(ASK_HUMAN_ACTION_HINT);
 
   if (lines.length === 0) return null;
-  return { label: '协作动作规范', text: lines.join('\n') };
+  return { label: '协作动作规范', text: lines.join('\n'), deliveredPeerGuide };
 }
 
 /**
@@ -200,6 +211,8 @@ export function buildMultiMemberPromptBundle(params: {
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
   readonly access?: 'read' | 'write';
+  readonly supportsImages?: boolean;
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
 }): PreparedPromptBundle & { readonly skipCaseSourceRun?: boolean } {
   const { store } = params;
   // B1 显式 Worker 盲审隔离上下文（不依赖外部视图 hidden 标志！）
@@ -221,6 +234,7 @@ export function buildMultiMemberPromptBundle(params: {
       memberId: params.memberId,
       resumedFromRunId: params.resumedFromRunId,
       allReplies: allVisibleReplies,
+      caseDetail,
     });
   }
 
@@ -243,10 +257,17 @@ export function buildMultiMemberPromptBundle(params: {
     params.plan?.independentReview ?? config['independentReview'] === true;
 
   const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
-  // ask_reply 瘦身：严禁向答疑子 Run 重复复制父案图片附件（避免流量浪费或触发非图驱动拦截）
-  const effectiveImagePaths = isAskReply
+  // ask_reply（含轮内子 Run）瘦身：严禁复制父图片或注入未附图片说明；非 ask_reply 按实探 supportsImages 决定透传或诚实披露
+  const isAskReplyTurn = isAskReply || isInlineChild;
+  const candidateImagePaths = isAskReplyTurn
     ? undefined
     : (readStringArray(config['imagePaths']) ?? params.imagePaths);
+  const attachImages = params.supportsImages !== false;
+  const effectiveImagePaths = attachImages ? candidateImagePaths : undefined;
+  const omittedImagePaths =
+    !isAskReplyTurn && !attachImages && candidateImagePaths && candidateImagePaths.length > 0
+      ? candidateImagePaths
+      : undefined;
   const effectiveScope = readStringArray(config['scope']) ?? params.scope;
 
   const member = params.plan?.members.find((m) => m.id === params.memberId);
@@ -367,6 +388,8 @@ export function buildMultiMemberPromptBundle(params: {
     staticGuides,
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
+    ...(omittedImagePaths ? { omittedImagePaths } : {}),
+    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
     runsDir: params.runsDir,
     ...(typeof priorityReplyPostId === 'number' ? { priorityReplyPostId } : {}),
     ...(isAskReply ? { omitBrief: true } : {}),
@@ -380,6 +403,9 @@ export function buildMultiMemberPromptBundle(params: {
           omitDeliveryPatchBody,
           ...(deltaChain?.previouslyDeliveredEntryPaths
             ? { previouslyDeliveredEntryPaths: deltaChain.previouslyDeliveredEntryPaths }
+            : {}),
+          ...(deltaChain?.previouslyDeliveredOmittedImagePaths
+            ? { previouslyDeliveredOmittedImagePaths: deltaChain.previouslyDeliveredOmittedImagePaths }
             : {}),
         }
       : {}),
@@ -423,7 +449,8 @@ export function buildMultiMemberPromptBundle(params: {
     instructionParts.push(params.brief);
   }
 
-  // delta 模式保持 omitStaticGuides: true，经单源 buildActionGuide 追加本阶段动作指引（含优先级分流与 ask_human）
+  // delta 模式保持 omitStaticGuides: true，经单源 buildActionGuide 追加本阶段动作指引（含首次非盲白名单补注与 ask_human）
+  let deliveredPeerGuide = fullActionGuide?.deliveredPeerGuide ?? false;
   if (isDelta) {
     const deltaActionGuide = buildActionGuide({
       stage,
@@ -434,8 +461,10 @@ export function buildMultiMemberPromptBundle(params: {
       inlinePeerActive: params.inlinePeerActive,
       allowedAskTargets: params.allowedAskTargets,
       mode: 'delta',
+      hasDeliveredPeerGuide: deltaChain?.hasDeliveredPeerGuide ?? false,
       effectiveAccess,
     });
+    deliveredPeerGuide = deltaActionGuide?.deliveredPeerGuide ?? false;
     if (deltaActionGuide && deltaActionGuide.text.trim().length > 0) {
       instructionParts.push(`[${deltaActionGuide.label}]\n${deltaActionGuide.text}`);
     }
@@ -447,11 +476,15 @@ export function buildMultiMemberPromptBundle(params: {
     effectiveImagePaths && effectiveImagePaths.length > 0
       ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
       : undefined;
+  const pendingDeliveryMeta: DeliveredContextMetadata = {
+    ...prepared.pendingDeliveryMeta,
+    deliveredPeerGuide,
+  };
 
   return {
     rawPrompt,
     caseContextEmbeddedInRawPrompt: true,
-    pendingDeliveryMeta: prepared.pendingDeliveryMeta,
+    pendingDeliveryMeta,
     ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
     ...(effectiveScope ? { scope: effectiveScope } : {}),
     ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),

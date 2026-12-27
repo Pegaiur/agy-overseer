@@ -71,6 +71,9 @@ export const CODEX_RESERVED_BINDING_KEYS: ReadonlySet<string> = new Set([
 const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredReplyPostIds',
   'deliveredEntryPaths',
+  'deliveredPeerGuide',
+  'deliveredOmittedImagePaths',
+  'threadTitleKind',
 ]);
 
 export interface CodexObservedState {
@@ -91,6 +94,7 @@ export interface CodexBindingState {
   readonly requestedEffort: string | null;
   readonly observed: CodexObservedState;
   readonly desktopProjectId: string | null;
+  readonly threadTitleKind?: 'blind_placeholder' | 'topic' | null;
   readonly pendingDeliveryMeta?: DeliveredContextMetadata;
   readonly deliveredSourceRunId?: string;
   readonly deliveredSourceMode?: 'default' | 'changes';
@@ -127,6 +131,13 @@ export function buildCodexCurrentBinding(
   }
   if (nonEmptyString(state.threadId)) {
     binding['threadId'] = state.threadId!.trim();
+    if (
+      state.threadTitleKind === 'blind_placeholder' ||
+      state.threadTitleKind === 'topic' ||
+      state.threadTitleKind === null
+    ) {
+      binding['threadTitleKind'] = state.threadTitleKind;
+    }
   }
   if (includeTurn && nonEmptyString(state.turnId)) {
     binding['turnId'] = state.turnId!.trim();
@@ -231,6 +242,40 @@ export function extractExplicitEphemeralFlag(raw: unknown): boolean | undefined 
   return undefined;
 }
 
+/** 从 Codex 响应载荷的 thread 对象提取 name（非空串去空白返回、空白串或显式 null 返回 null、键缺失返回 undefined）。 */
+export function extractCodexThreadNameFromPayload(raw: unknown): string | null | undefined {
+  const thread = extractThreadObject(raw);
+  if (!thread || !Object.prototype.hasOwnProperty.call(thread, 'name')) {
+    return undefined;
+  }
+  const value = thread['name'];
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** 判定续聊是否具备盲写占位标题补刷资格（resumeRes 优先于 preRead；观测到不同非空名或外部改名通知即撤销）。 */
+export function resolveCodexResumeTitleRefresh(params: {
+  readonly expectedBlind: string;
+  readonly resumeRes: unknown;
+  readonly preRead: unknown;
+  readonly externalTitleChangedBeforeSend: boolean;
+}): { readonly shouldRefreshTitle: boolean; readonly threadTitleKind: 'blind_placeholder' | null } {
+  const observedFromResume = extractCodexThreadNameFromPayload(params.resumeRes);
+  const observedName =
+    observedFromResume !== undefined
+      ? observedFromResume
+      : extractCodexThreadNameFromPayload(params.preRead);
+  if (
+    params.externalTitleChangedBeforeSend ||
+    (typeof observedName === 'string' && observedName !== params.expectedBlind)
+  ) {
+    return { shouldRefreshTitle: false, threadTitleKind: null };
+  }
+  return { shouldRefreshTitle: true, threadTitleKind: 'blind_placeholder' };
+}
+
 export function extractTurnIdFromStartResponse(raw: unknown): string | null {
   const root = asRecord(raw);
   if (!root) return null;
@@ -264,12 +309,36 @@ function collectCandidateRoots(proj: DesktopProjectCandidate): readonly string[]
   return roots;
 }
 
+function extractRootVolumeKey(normFoldedPath: string): string | null {
+  const driveMatch = /^([a-z]):(?:\/|$)/.exec(normFoldedPath);
+  if (driveMatch) return `drive:${driveMatch[1]!}`;
+  const uncMatch = /^\/\/([^/]+)\/([^/]+)/.exec(normFoldedPath);
+  if (uncMatch) return `unc:${uncMatch[1]!}/${uncMatch[2]!}`;
+  if (normFoldedPath.startsWith('/')) return 'posix';
+  return null;
+}
+
+function hasExplicitCrossDriveRootEvidence(
+  candidate: DesktopProjectCandidate,
+  normCwd: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const cwdVolume = extractRootVolumeKey(normCwd);
+  if (!cwdVolume) return false;
+  const candidateRoots = collectCandidateRoots(candidate);
+  if (candidateRoots.length === 0) return false;
+  const rootVolumes = candidateRoots
+    .map((r) => extractRootVolumeKey(foldPathKey(normalizeWinPath(r), platform).replace(/\/+$/, '')))
+    .filter((v): v is string => v !== null);
+  return rootVolumes.length > 0 && !rootVolumes.includes(cwdVolume);
+}
+
 /**
  * 新持久线程项目匹配优先级：
  * 1. 显式项目名 / ID 匹配（explicitProject）；
  * 2. 精确根目录匹配（遍历项目全部 roots[] / root / rootPath / cwd / path）；
  * 3. 最长祖先根目录匹配（Windows 大小写折叠）；
- * 4. 推导目录名兜底匹配（fallbackProjectName）：仅在前三步均未命中且命中唯一项目时兜底，防跨盘同名误配。
+ * 4. 推导目录名兜底匹配（fallbackProjectName）：仅在前三步均未命中、命中唯一项目且不存在明确异盘根证据时兜底，防跨盘同名误配。
  */
 export function matchDesktopProject(
   projects: readonly DesktopProjectCandidate[],
@@ -329,7 +398,10 @@ export function matchDesktopProject(
         (typeof p.name === 'string' && p.name.trim().toLowerCase() === lowerFallback),
     );
     if (matchedByName.length === 1) {
-      return matchedByName[0]!;
+      const candidate = matchedByName[0]!;
+      if (!hasExplicitCrossDriveRootEvidence(candidate, normCwd, platform)) {
+        return candidate;
+      }
     }
   }
 

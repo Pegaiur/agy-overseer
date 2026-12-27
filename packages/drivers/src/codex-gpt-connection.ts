@@ -28,6 +28,7 @@ import {
   classifyCodexRequestScope,
   extractThreadIdFromPayload,
   isCodexThreadBusy,
+  matchDesktopProject,
   nonEmptyString,
   parseAgentItemRecord,
   type CodexAgentItemRecord,
@@ -392,6 +393,37 @@ export async function listAllDesktopProjects(
   return projects;
 }
 
+/** 包内私有：为新建持久线程解析 Codex Desktop projectId（外部超时原样上抛，其他异常降级告警）。 */
+export async function resolveCodexDesktopProjectId(params: {
+  readonly transport: JsonRpcTransport;
+  readonly cwd: string;
+  readonly explicitProject?: string | null;
+  readonly fallbackProjectName?: string | null;
+  readonly platform: NodeJS.Platform;
+  readonly preSendRpcTimeoutMs: () => number;
+  readonly isPreSendExternalTimeout: (err: unknown) => boolean;
+  readonly onWarning: (warning: string) => void;
+}): Promise<{ readonly kind: 'ok'; readonly desktopProjectId: string | null } | { readonly kind: 'deadline' }> {
+  if (params.preSendRpcTimeoutMs() <= 0) return { kind: 'deadline' };
+  try {
+    const projects = await listAllDesktopProjects(params.transport, params.preSendRpcTimeoutMs);
+    if (params.preSendRpcTimeoutMs() <= 0) return { kind: 'deadline' };
+    const matched = matchDesktopProject(projects, {
+      cwd: params.cwd,
+      explicitProject: params.explicitProject,
+      fallbackProjectName: params.fallbackProjectName,
+      platform: params.platform,
+    });
+    if (matched) return { kind: 'ok', desktopProjectId: matched.id };
+    params.onWarning('desktop_project_unmatched');
+    return { kind: 'ok', desktopProjectId: null };
+  } catch (err) {
+    if (params.isPreSendExternalTimeout(err)) throw err;
+    params.onWarning('desktop_project_list_failed');
+    return { kind: 'ok', desktopProjectId: null };
+  }
+}
+
 /** 校验 thread/read 回包的线程归属、忙碌与连续性状态，统一复用于续聊预检与投递前终检。 */
 export function validateCodexThreadReadState(params: {
   readonly rawRead: unknown;
@@ -582,4 +614,141 @@ export async function dispatchCodexServerRequest(params: {
     return;
   }
   await transport.sendError(req.id, -32601, `Method not found: ${req.method}`).catch(() => {});
+}
+
+export type CodexPreSendMetadataResult =
+  | {
+      readonly kind: 'ok';
+      readonly threadTitleKind: 'blind_placeholder' | 'topic' | null | undefined;
+    }
+  | {
+      readonly kind: 'deadline';
+      readonly threadTitleKind: 'blind_placeholder' | 'topic' | null | undefined;
+    }
+  | {
+      readonly kind: 'busy';
+      readonly message: string;
+      readonly threadTitleKind: 'blind_placeholder' | 'topic' | null | undefined;
+    };
+
+/**
+ * 包内私有：在 onBound 之后、onBeforeSend 之前维护 Codex 线程标题与续聊设置。
+ * 外部活跃与外部改名均通过实时 getter 读取，严禁跨 await 缓存旧布尔值。
+ */
+export async function applyCodexPreSendThreadMetadata(params: {
+  readonly transport: JsonRpcTransport;
+  readonly threadId: string;
+  readonly resumeThreadId: string | null;
+  readonly effectiveEphemeral: boolean;
+  readonly threadTitle: string | null;
+  readonly requestedModel: string | null;
+  readonly requestedEffort: string | null;
+  readonly observedModel: string | null | undefined;
+  readonly observedEffort: string | null | undefined;
+  readonly initialShouldRefreshTitle: boolean;
+  readonly initialThreadTitleKind: 'blind_placeholder' | 'topic' | null | undefined;
+  readonly assertCurrent?: () => Promise<void> | void;
+  readonly isExternalActivityBeforeSend: () => boolean;
+  readonly isExternalTitleChangedBeforeSend: () => boolean;
+  readonly preSendRpcTimeoutMs: () => number;
+  readonly isPreSendExternalTimeout: (err: unknown) => boolean;
+  readonly setSelfRenaming: (active: boolean) => void;
+  readonly onWarning: (warning: string) => void;
+}): Promise<CodexPreSendMetadataResult> {
+  let threadTitleKind = params.initialThreadTitleKind;
+  let shouldRefreshTitle = params.initialShouldRefreshTitle;
+
+  if (!params.resumeThreadId && !params.effectiveEphemeral) {
+    if (!params.threadTitle) {
+      params.onWarning('thread_title_missing');
+    } else {
+      const nameTimeoutMs = params.preSendRpcTimeoutMs();
+      if (nameTimeoutMs <= 0) return { kind: 'deadline', threadTitleKind };
+      try {
+        await params.transport.request(
+          'thread/name/set',
+          { threadId: params.threadId, name: params.threadTitle },
+          { timeoutMs: nameTimeoutMs },
+        );
+      } catch (err) {
+        if (params.isPreSendExternalTimeout(err)) throw err;
+        params.onWarning('thread_name_set_failed');
+      }
+    }
+    return { kind: 'ok', threadTitleKind };
+  }
+
+  if (
+    params.resumeThreadId &&
+    ((params.requestedModel !== null && params.observedModel !== params.requestedModel) ||
+      (params.requestedEffort !== null && params.observedEffort !== params.requestedEffort))
+  ) {
+    await params.assertCurrent?.();
+    if (params.isExternalActivityBeforeSend()) {
+      return {
+        kind: 'busy',
+        message: 'thread/settings/update 前检测到外部 turn 活动，拒绝改写活跃线程设置。',
+        threadTitleKind,
+      };
+    }
+    const settingsTimeoutMs = params.preSendRpcTimeoutMs();
+    if (settingsTimeoutMs <= 0) return { kind: 'deadline', threadTitleKind };
+    try {
+      await params.transport.request(
+        'thread/settings/update',
+        {
+          threadId: params.threadId,
+          ...(params.requestedModel ? { model: params.requestedModel } : {}),
+          ...(params.requestedEffort ? { effort: params.requestedEffort } : {}),
+        },
+        { timeoutMs: settingsTimeoutMs },
+      );
+    } catch (err) {
+      if (params.isPreSendExternalTimeout(err)) throw err;
+      params.onWarning('thread_settings_update_failed');
+    }
+  }
+
+  if (params.resumeThreadId && !params.effectiveEphemeral && shouldRefreshTitle) {
+    if (params.isExternalTitleChangedBeforeSend()) {
+      shouldRefreshTitle = false;
+      threadTitleKind = null;
+      return { kind: 'ok', threadTitleKind };
+    }
+    await params.assertCurrent?.();
+    if (params.isExternalActivityBeforeSend()) {
+      return {
+        kind: 'busy',
+        message: 'thread/name/set 前检测到外部 turn 活动，拒绝改写活跃线程标题。',
+        threadTitleKind,
+      };
+    }
+    if (params.isExternalTitleChangedBeforeSend()) {
+      shouldRefreshTitle = false;
+      threadTitleKind = null;
+      return { kind: 'ok', threadTitleKind };
+    }
+    if (!params.threadTitle) {
+      params.onWarning('thread_title_missing');
+      return { kind: 'ok', threadTitleKind };
+    }
+    const nameTimeoutMs = params.preSendRpcTimeoutMs();
+    if (nameTimeoutMs <= 0) return { kind: 'deadline', threadTitleKind };
+    params.setSelfRenaming(true);
+    try {
+      await params.transport.request(
+        'thread/name/set',
+        { threadId: params.threadId, name: params.threadTitle },
+        { timeoutMs: nameTimeoutMs },
+      );
+      threadTitleKind = 'topic';
+    } catch (err) {
+      if (params.isPreSendExternalTimeout(err)) throw err;
+      params.onWarning('thread_name_set_failed');
+    } finally {
+      params.setSelfRenaming(false);
+    }
+  }
+
+  return { kind: 'ok', threadTitleKind };
 }

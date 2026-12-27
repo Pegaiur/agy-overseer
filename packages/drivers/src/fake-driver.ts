@@ -26,6 +26,8 @@ export interface FakeRunScript {
   readonly startedPatch?: {
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
+    readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
   };
   readonly autoSettle?: boolean;
   readonly settleDelayMs?: number;
@@ -102,6 +104,8 @@ export class FakeRunController {
   async triggerStarted(patch?: {
     readonly activityText?: string;
     readonly execution?: Readonly<Record<string, unknown>>;
+    readonly binding?: Readonly<Record<string, unknown>>;
+    readonly turnId?: string;
   }): Promise<void> {
     await this.context.hooks?.onStarted?.(patch);
   }

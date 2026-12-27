@@ -386,6 +386,19 @@ export {
 } from './drivers.ts';
 
 export {
+  DISPATCH_WORKSPACE_PATH_SELECTOR_KEYS,
+  WORKSPACE_PATH_SELECTOR_KEYS,
+  extractReuseWorkspaceId,
+  extractWorkspaceSelectors,
+  hasExplicitWorkspaceSelectorOrReuse,
+  isReuseWorkspaceMode,
+  resolveEffectiveWorkspaceOption,
+  type DispatchWorkspacePathSelectorKey,
+  type ExtractedWorkspaceSelectors,
+  type WorkspacePathSelectorKey,
+} from './workspace-selector.ts';
+
+export {
   QUERY_ALL_KEYS,
   QUERY_PROJECTION_VIEWS,
   QUERY_PROJECT_PATH_VIEWS,

@@ -31,6 +31,8 @@ import type {
   BoardSelection,
   BoardState,
   HistoryLaneMode,
+  HistoryLoadFeedback,
+  TailRecoveryState,
 } from './state-model.ts';
 
 export {
@@ -74,6 +76,8 @@ export interface BoardViewSnapshot {
   readonly loading: boolean;
   readonly loadingMoreRuns: boolean;
   readonly loadingMoreCases: boolean;
+  readonly lastHistoryLoadFeedback: HistoryLoadFeedback | null;
+  readonly tailRecoveryState: TailRecoveryState;
   readonly errorBanner: string | null;
   readonly detailError: string | null;
   readonly statusBanner: string | null;
@@ -249,6 +253,10 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     loading: state.loading,
     loadingMoreRuns: state.loadingMoreRuns,
     loadingMoreCases: state.loadingMoreCases,
+    lastHistoryLoadFeedback: state.lastHistoryLoadFeedback
+      ? freezeCloneValue(state.lastHistoryLoadFeedback)
+      : null,
+    tailRecoveryState: state.tailRecoveryState,
     errorBanner: state.errorBanner,
     detailError: state.detailError,
     statusBanner: state.statusBanner,

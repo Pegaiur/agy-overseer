@@ -44,8 +44,9 @@ function createProbeTrackedAdapter(params: {
   readonly available?: boolean;
   readonly reason?: string | null;
   readonly probeCaps?: PartialDriverCapabilities;
+  readonly onStart?: (ctx: DriverStartContextPort) => void;
 }) {
-  const { id, recorder, available = true, reason = null, probeCaps } = params;
+  const { id, recorder, available = true, reason = null, probeCaps, onStart } = params;
   const staticCaps = STATIC_DRIVER_CAPABILITIES[id];
   return {
     id,
@@ -66,6 +67,7 @@ function createProbeTrackedAdapter(params: {
     },
     async start(ctx: DriverStartContextPort): Promise<DriverRunHandlePort> {
       recorder.startedAdapters.push(id);
+      onStart?.(ctx);
       return {
         runId: ctx.runId,
         capabilities: staticCaps,
@@ -101,7 +103,7 @@ function createFixtureWorkersJson(dir: string, extra: Record<string, unknown> = 
   return file;
 }
 
-test('Wave 3.1：多成员 consult(m2=gpt-expert + imagePaths) 精准报 memberId 与缺失能力、仅推支持图片槽位、零重复探活且零入库', async () => {
+test('Wave 3.1：多成员 consult(m1=agy-expert, m2=gpt-expert + imagePaths) 混排按能力投递、不支持席诚实披露且全不支持仍拒收', async () => {
   const dir = makeTempDir('ovsr-w3-s1-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -110,9 +112,10 @@ test('Wave 3.1：多成员 consult(m2=gpt-expert + imagePaths) 精准报 memberI
   const workersPath = createFixtureWorkersJson(dir, { probeTimeoutMs: 4321 });
 
   const recorder = makeRecorder();
+  const seen = new Map<string, DriverStartContextPort>();
   const registry = new DriverRegistry({ enableProbeCache: false })
-    .registerAdapter(createProbeTrackedAdapter({ id: 'agy-acp', recorder }))
-    .registerAdapter(createProbeTrackedAdapter({ id: 'codex-gpt', recorder }))
+    .registerAdapter(createProbeTrackedAdapter({ id: 'agy-acp', recorder, onStart: (c) => seen.set(c.memberId, c) }))
+    .registerAdapter(createProbeTrackedAdapter({ id: 'codex-gpt', recorder, onStart: (c) => seen.set(c.memberId, c) }))
     .registerAdapter(createProbeTrackedAdapter({ id: 'hermes-acp', recorder }));
   const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
   const engine = new CaseEngine({
@@ -130,45 +133,58 @@ test('Wave 3.1：多成员 consult(m2=gpt-expert + imagePaths) 精准报 memberI
   });
 
   try {
+    const started = (await service.handleCall({
+      op: 'case',
+      input: {
+        action: 'start',
+        requestId: 'req-w3-s1-explicit-id',
+        template: 'consult',
+        brief: 'inspect screenshot',
+        projectPath: repoDir,
+        imagePaths: [imgPath],
+        members: [
+          { id: 'm1', role: 'advisor', workerId: 'agy-expert' },
+          { id: 'm2', role: 'advisor', workerId: 'gpt-expert' },
+        ],
+      },
+    })) as { accepted: boolean; caseId: string };
+
+    assert.equal(started.accepted, true);
+    for (let i = 0; i < 60 && store.queryCaseStatus(started.caseId)?.state === 'running'; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(recorder.counts['hermes-acp'] ?? 0, 0, '静态不支持图片的 hermes-acp 不得被探活');
+    assert.equal(recorder.timeouts['agy-acp']?.[0], 4321);
+    assert.equal(recorder.timeouts['codex-gpt']?.[0], 4321);
+    assert.equal(seen.get('m1')?.images?.length, 1, '支持席 m1 必须正常附带图片');
+    assert.equal(seen.get('m2')?.images, undefined, '不支持席 m2 必须剥离 images');
+    assert.equal(seen.get('m2')?.imagePaths, undefined, '不支持席 m2 必须剥离 imagePaths');
+    assert.ok(seen.get('m2')?.rawPrompt?.includes('[未附图片附件说明]'), '不支持席 m2 必须注入诚实说明');
+    assert.ok(seen.get('m2')?.rawPrompt?.includes('ui.png'));
+
+    // 全员不支持图片时仍 Fail-Closed 报 UNSUPPORTED 并附仅支持图片的 alternatives
     let caught: ContractError | null = null;
     try {
       await service.handleCall({
         op: 'case',
         input: {
           action: 'start',
-          requestId: 'req-w3-s1-explicit-id',
+          requestId: 'req-w3-s1-all-unsupported',
           template: 'consult',
-          brief: 'inspect screenshot',
+          brief: 'all unsupported',
           projectPath: repoDir,
           imagePaths: [imgPath],
-          members: [
-            { id: 'm1', role: 'advisor', workerId: 'agy-expert' },
-            { id: 'm2', role: 'advisor', workerId: 'gpt-expert' },
-          ],
+          members: [{ role: 'advisor', workerId: 'gpt-expert' }],
         },
       });
     } catch (err) {
       assert.ok(err instanceof ContractError);
       caught = err;
     }
-
-    assert.ok(caught, '应抛出 ContractError');
+    assert.ok(caught, '全员不支持图片应抛出 ContractError');
     assert.equal(caught.code, ERROR_CODES.UNSUPPORTED);
     assert.equal(caught.reason, 'capability_unsupported');
-    assert.equal(
-      caught.message,
-      '成员 m2 的 Worker gpt-expert（驱动 codex-gpt）不满足能力要求（缺失：supportsImages）',
-    );
     assert.deepEqual(caught.details?.['alternatives'], ['worker', 'heavy-worker', 'agy-expert']);
-    assert.equal(recorder.counts['agy-acp'], 1, 'm1 探活结果必须被 probeCache 复用，严禁重复探测 agy-acp');
-    assert.equal(recorder.counts['codex-gpt'], 1);
-    assert.equal(recorder.counts['hermes-acp'] ?? 0, 0, '静态不支持图片的 hermes-acp 不得被探活');
-    assert.deepEqual(recorder.timeouts['agy-acp'], [4321]);
-    assert.deepEqual(recorder.timeouts['codex-gpt'], [4321]);
-    assert.equal(store.listCases({ limit: 50 }).items.length, 0, '预检失败必须零入库');
-    assert.equal(recorder.startedAdapters.length, 0, '严禁自动换驱动或启动任何 Run');
-
-    // 验证 MCP 封闭 14 字段错误投影零新增字段
     const mcpBranch = buildMcpErrorResultBranch({
       code: caught.code,
       message: caught.message,
@@ -177,30 +193,6 @@ test('Wave 3.1：多成员 consult(m2=gpt-expert + imagePaths) 精准报 memberI
       alternatives: caught.details?.['alternatives'] as readonly string[] | undefined,
     });
     assert.deepEqual(Object.keys(mcpBranch).sort(), ['alternatives', 'code', 'message', 'next', 'reason']);
-
-    // 省略 m.id 时规范化为 m2 并写入 message
-    await assert.rejects(
-      () =>
-        service.handleCall({
-          op: 'case',
-          input: {
-            action: 'start',
-            requestId: 'req-w3-s1-default-id',
-            template: 'consult',
-            brief: 'default memberId',
-            projectPath: repoDir,
-            imagePaths: [imgPath],
-            members: [
-              { role: 'advisor', workerId: 'agy-expert' },
-              { role: 'advisor', workerId: 'gpt-expert' },
-            ],
-          },
-        }),
-      (err: unknown) =>
-        err instanceof ContractError &&
-        err.code === ERROR_CODES.UNSUPPORTED &&
-        err.message.includes('成员 m2 的 Worker gpt-expert（驱动 codex-gpt）不满足能力要求（缺失：supportsImages）'),
-    );
   } finally {
     await engine.disposeAll();
     store.close();

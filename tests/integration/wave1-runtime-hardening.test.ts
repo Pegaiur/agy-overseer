@@ -654,7 +654,7 @@ test('SidecarService -> CaseEngine -> codex-gpt：单发持久线程传 caseTitl
   const signals = createSignalsStore(signalsDir);
 
   try {
-    // 1. 单发持久线程：传递 caseTitle 且无路径命中时通过唯一 fallbackProjectName 兜底匹配项目
+    // 1. 单发持久线程：传递 caseTitle 且存在异盘根证据时返回 unmatched（保留实际 cwd，不误关联他盘项目）
     const singleCodex = createCodexGptDriver({
       ...makeFakeCodexSpawnSpec(
         {
@@ -696,11 +696,13 @@ test('SidecarService -> CaseEngine -> codex-gpt：单发持久线程传 caseTitl
     })) as { runId: string };
     await waitForCondition(() => store.queryRunStatus(singleRes.runId)?.status === 'completed');
     const singleDetail = store.queryRunDetail(singleRes.runId)!;
-    assert.equal(singleDetail.binding['desktopProjectId'], 'proj-fallback-1');
+    assert.equal(singleDetail.binding['desktopProjectId'], undefined);
+    assert.ok(Array.isArray(singleDetail.result?.['warnings']) && (singleDetail.result['warnings'] as string[]).includes('desktop_project_unmatched'));
     const singleRec = JSON.parse(fs.readFileSync(logSingle, 'utf8')) as {
       methods: string[];
       paramsByMethod: Record<string, Array<Record<string, unknown>>>;
     };
+    assert.equal(String(singleRec.paramsByMethod['thread/start']?.[0]?.['cwd'] ?? '').replaceAll('\\', '/').toLowerCase(), repoDir.replaceAll('\\', '/').toLowerCase());
     const singleNameReq = singleRec.paramsByMethod['thread/name/set']?.[0];
     assert.equal(singleNameReq?.['name'], '单发自定义标题');
 
@@ -764,7 +766,7 @@ test('SidecarService -> CaseEngine -> codex-gpt：单发持久线程传 caseTitl
     };
     const salonNameReq = salonRec.paramsByMethod['thread/name/set']?.[0];
     assert.ok(salonNameReq, 'salon_blind 持久 seed 应调用 thread/name/set');
-    assert.equal(salonNameReq['name'], `OVSR · salon · ${salonRes.caseId.slice(0, 8)} · m1`);
+    assert.equal(salonNameReq['name'], `OVSR · salon · ${salonRes.caseId.replace(/^case-/, '').slice(0, 8)} · m1`);
     assert.equal(String(salonNameReq['name']).includes('绝密'), false);
 
     // 令 m2 失败使 Case 安全转入 waiting，避免进入下一轮 salon_turn 占用临时目录句柄

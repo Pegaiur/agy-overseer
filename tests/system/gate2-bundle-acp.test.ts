@@ -61,6 +61,7 @@ function initTempGitRepo(repoDir: string): string {
   fs.mkdirSync(path.join(repoDir, 'docs'), { recursive: true });
   fs.writeFileSync(path.join(repoDir, 'src', 'app.ts'), 'export const x = 1;\n', 'utf8');
   fs.writeFileSync(path.join(repoDir, 'docs', 'notes.md'), 'init\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'docs', 'api-contract.md'), '# API Contract\n', 'utf8');
   fs.writeFileSync(path.join(repoDir, 'shot.png'), TINY_PNG);
   const git = (args: string[]) =>
     execFileSync('git', ['-C', repoDir, ...args], {
@@ -252,7 +253,7 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
         purpose: 'consult',
         brief: '仓外静包单发验证',
         projectPath: repoDir,
-        entryPaths: ['AGENTS.md', 'docs/specs/drivers.md'],
+        entryPaths: ['src/app.ts', 'docs/api-contract.md'],
         imagePaths: ['shot.png'],
       });
       assert.equal(d1.structuredContent.ok, true);
@@ -281,7 +282,7 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
         result: Record<string, unknown>;
       };
       assert.equal(detail1.status, 'completed');
-      assert.deepEqual(detail1.binding['deliveredEntryPaths'], ['AGENTS.md', 'docs/specs/drivers.md']);
+      assert.deepEqual(detail1.binding['deliveredEntryPaths'], ['src/app.ts', 'docs/api-contract.md']);
       const usage1 = detail1.result['usageSummary'] as Record<string, unknown>;
       assert.equal(usage1['source'], 'acp_wire');
       assert.equal(usage1['inputTokens'], 240);
@@ -291,7 +292,7 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
         paramsByMethod: Record<string, Array<Record<string, unknown>>>;
       };
       const promptBlocks = log1.paramsByMethod['session/prompt']?.[0]?.['prompt'] as Array<Record<string, unknown>>;
-      assert.ok(String(promptBlocks[0]?.['text']).includes('[必读契约与入口]\nAGENTS.md\ndocs/specs/drivers.md'));
+      assert.ok(String(promptBlocks[0]?.['text']).includes('[必读契约与入口]\nsrc/app.ts\ndocs/api-contract.md'));
       assert.equal(promptBlocks[1]?.['type'], 'image');
       assert.equal(promptBlocks[1]?.['data'], TINY_PNG.toString('base64'));
 

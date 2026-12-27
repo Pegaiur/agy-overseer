@@ -6,6 +6,7 @@ import {
   formatElapsed,
   formatLocalDateTime,
 } from '../formatters.ts';
+import { formatSessionDateBadge } from '../history-pager.ts';
 
 export interface LiveClockStore {
   subscribe(listener: () => void): () => void;
@@ -95,6 +96,40 @@ export function LiveTime({ iso, prefix = '', className = 'ov-time' }: LiveTimePr
       title={titleText}
     >
       {text}
+    </span>
+  );
+}
+
+function toLocalDayKey(ms: number): number {
+  const d = new Date(ms);
+  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+}
+
+/** 仅按本地自然日键订阅 LiveClockContext：同日内零 1s 重渲染，跨 00:00 午夜自动刷新一次。 */
+export function useLocalDayNowMs(active: boolean): number {
+  const clock = useContext(LiveClockContext);
+  useSyncExternalStore(
+    (listener) => (active ? clock.subscribe(listener) : () => {}),
+    () => (active ? toLocalDayKey(clock.getNow()) : 0),
+    () => (active ? toLocalDayKey(clock.getNow()) : 0),
+  );
+  return clock.getNow();
+}
+
+export interface SessionDateBadgeProps {
+  readonly iso: string | null | undefined;
+  readonly className?: string;
+}
+
+/** 历史会话卡头轻量时间印记（今天/昨天/周X/MM-DD），仅在跨午夜时局部重渲染。 */
+export function SessionDateBadge({ iso, className = 'ov-unit-time' }: SessionDateBadgeProps) {
+  const nowMs = useLocalDayNowMs(Boolean(iso));
+  const label = formatSessionDateBadge(iso, nowMs);
+  if (!label) return null;
+  const fullLocal = formatLocalDateTime(iso);
+  return (
+    <span className={className} data-session-time={iso ?? ''} title={fullLocal}>
+      {label}
     </span>
   );
 }

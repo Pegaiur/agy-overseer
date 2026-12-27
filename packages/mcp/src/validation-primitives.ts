@@ -305,10 +305,21 @@ export function assertOptionalStringArray(
   }
   const out: string[] = [];
   for (const item of value) {
-    if (typeof item !== 'string' || item.trim().length === 0) {
+    if (typeof item !== 'string') {
       throw new InvalidParamsError(`字段 ${fieldName} 的元素必须为非空字符串。`);
     }
-    out.push(item.trim());
+    // 先于 trim 校验原始控制字符，避免提前 trim 吞掉首尾 \n/\r/\t，同时保留合法含空格路径
+    if (/[\x00-\x1f\x7f]/.test(item)) {
+      throw new InvalidParamsError(`字段 ${fieldName} 的元素禁止包含控制字符。`, {
+        code: ERROR_CODES.INVALID_INPUT,
+        reason: 'invalid_control_char',
+      });
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0) {
+      throw new InvalidParamsError(`字段 ${fieldName} 的元素必须为非空字符串。`);
+    }
+    out.push(trimmed);
   }
   return out;
 }

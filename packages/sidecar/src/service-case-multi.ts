@@ -8,7 +8,9 @@ import {
   assertOptionalConversationId,
   compileCasePlan,
   extractActorConversationId,
+  extractReuseWorkspaceId,
   isLegacyCompatibleCanonicalIntent,
+  resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
   type CaseTemplate,
@@ -26,13 +28,15 @@ import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import type { StartMultiCaseResult, StoreHandle } from '@ovsr/store';
 import type { CaseEngine } from './case-engine.ts';
 import {
-  collectRepoProjectIdAliases,
-  normalizeRepoIdentity,
   resolveProjectIdForRepo,
-  resolveReuseWorkspaceSourceRoot,
   type WorktreeManager,
 } from './dispatch-context.ts';
+import { assertMultiMemberImagePolicy } from './image-delivery-policy.ts';
 import { handleFullQueryView } from './service-query.ts';
+import {
+  resolveReuseIdempotencyCwd,
+  resolveReuseStartWorkspaceCoords,
+} from './workspace-coords.ts';
 import {
   computeHermesReservationMemoryKey,
   evaluateInitialCodexEphemeral,
@@ -74,6 +78,7 @@ export async function handleMultiTemplateCaseStart(params: {
     readonly cwd: string;
     readonly explicitProjectId?: string;
     readonly hasCallerPath: boolean;
+    readonly hasExplicitPath?: boolean;
   };
   readonly store: StoreHandle;
   readonly engine: CaseEngine;
@@ -103,7 +108,14 @@ export async function handleMultiTemplateCaseStart(params: {
     ? (input['members'] as readonly RawCaseMemberInput[])
     : [];
   const cwd = resolvedWorkspace.cwd;
-  const foldedCwd = foldPathKey(cwd);
+  const reuseWsIdEarly = extractReuseWorkspaceId(input);
+  const idempotencyCwd = resolveReuseIdempotencyCwd({
+    store,
+    reuseWorkspaceId: reuseWsIdEarly,
+    callerCwd: cwd,
+    hasExplicitPath: resolvedWorkspace.hasExplicitPath ?? resolvedWorkspace.hasCallerPath,
+  });
+  const foldedCwd = foldPathKey(idempotencyCwd);
 
   const buildPlanInput = (
     members: readonly RawCaseMemberInput[],
@@ -135,7 +147,7 @@ export async function handleMultiTemplateCaseStart(params: {
     isolation: asOptStr(input['isolation']) as 'direct' | 'worktree' | undefined,
     scope: asOptStrArr(input['scope']),
     entryPaths: asOptStrArr(input['entryPaths']),
-    imagePaths: asOptStrArr(input['imagePaths']),
+    imagePaths: input['imagePaths'] as readonly string[] | undefined,
     sourceRunId: asOptStr(input['sourceRunId']),
     sourceMode: asOptStr(input['sourceMode']) as 'default' | 'changes' | undefined,
     ephemeral: asOptBool(input['ephemeral']),
@@ -244,25 +256,19 @@ export async function handleMultiTemplateCaseStart(params: {
   const loader = workersLoader ?? new WorkersConfigLoader();
   const loadedWorkers = await loader.loadHot();
   const executionSnapshotsByMember: Record<string, Readonly<Record<string, unknown>>> = {};
-  const rawWsSource = rawConfigObj?.['workspace'] !== undefined ? rawConfigObj['workspace'] : input['workspace'];
-  const rawWsObj =
-    rawWsSource && typeof rawWsSource === 'object' && !Array.isArray(rawWsSource)
-      ? (rawWsSource as Record<string, unknown>)
-      : null;
-  const reuseWsEarly =
-    rawWsObj?.['mode'] === 'reuse' && typeof rawWsObj['workspaceId'] === 'string'
-      ? store.queryWorkspace(rawWsObj['workspaceId'])
-      : null;
+  const effectiveWsEarly = resolveEffectiveWorkspaceOption(input);
+  const reuseWsEarly = reuseWsIdEarly ? store.queryWorkspace(reuseWsIdEarly) : null;
   const effectiveImgsEarly =
     rawConfigObj && Object.prototype.hasOwnProperty.call(rawConfigObj, 'imagePaths') && rawConfigObj['imagePaths'] !== undefined
       ? asOptStrArr(rawConfigObj['imagePaths'])
       : asOptStrArr(input['imagePaths']);
   const hasImgsEarly = Boolean(effectiveImgsEarly?.length);
+  const requireImagesPerMember = template === 'single' && hasImgsEarly;
   const effectiveIsoEarly = asOptStr(rawConfigObj?.['isolation']) ?? asOptStr(input['isolation']);
   const needsWtEarly =
-    rawWsObj?.['mode'] === 'worktree' ||
+    effectiveWsEarly?.mode === 'worktree' ||
     effectiveIsoEarly === 'worktree' ||
-    (rawWsObj?.['mode'] === 'reuse' && reuseWsEarly?.kind === 'worktree');
+    (effectiveWsEarly?.mode === 'reuse' && reuseWsEarly?.kind === 'worktree');
 
   const probeCache = new Map<
     string,
@@ -293,7 +299,7 @@ export async function handleMultiTemplateCaseStart(params: {
           ...(m.inlinePeer === false ? { inlinePeer: false } : {}),
         },
         requiredCapabilities: {
-          ...(hasImgsEarly ? { supportsImages: true } : {}),
+          ...(requireImagesPerMember ? { supportsImages: true } : {}),
           ...(needsWtEarly ? { supportsWorktree: true } : {}),
           ...(m.resumeSessionId || m.sessionId ? { resumeSession: true } : {}),
         },
@@ -364,7 +370,7 @@ export async function handleMultiTemplateCaseStart(params: {
       ? store.queryWorkspace(compiled.workspaceId)
       : null;
 
-  // 校验所有未由槽位预检过的成员驱动已注册并执行 probe + 能力交集预检
+  // 校验所有未由槽位预检过的成员驱动已注册并执行 probe + 能力交集预检（多成员图片准入统一交由 assertMultiMemberImagePolicy）
   const hasImages = Boolean(compiled.imagePaths && compiled.imagePaths.length > 0);
   const needsWorktreeCap =
     compiled.workspaceMode === 'worktree' ||
@@ -373,7 +379,7 @@ export async function handleMultiTemplateCaseStart(params: {
     if (executionSnapshotsByMember[m.id]) continue;
     const needsResumeCap = Boolean(m.resumeSessionId || m.sessionId);
     const requiredCapabilities: DriverCapabilitiesRequirement = {
-      ...(hasImages ? { supportsImages: true } : {}),
+      ...(compiled.template === 'single' && hasImages ? { supportsImages: true } : {}),
       ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
       ...(needsResumeCap ? { resumeSession: true } : {}),
     };
@@ -384,6 +390,15 @@ export async function handleMultiTemplateCaseStart(params: {
       excludeWorkerId: m.workerId,
       memberId: m.id,
       requiredCapabilities,
+      probeCache,
+    });
+  }
+
+  if (hasImages && compiled.template !== 'single') {
+    await assertMultiMemberImagePolicy({
+      plan: compiled,
+      config: loadedWorkers.config,
+      drivers,
       probeCache,
     });
   }
@@ -489,56 +504,18 @@ export async function handleMultiTemplateCaseStart(params: {
         reason: 'workspace_not_found',
       });
     }
-    const sourceRoot = resolveReuseWorkspaceSourceRoot({ store, workspace: ws });
-    const wsProjectId = resolveProjectIdForRepo({
+    const callerProbe = resolvedWorkspace.hasCallerPath ? await probeWorkspaceFn(cwd) : undefined;
+    const reuseCoords = resolveReuseStartWorkspaceCoords({
       store,
-      repoKey: ws.repoKey,
-      projectRoot: sourceRoot,
+      workspace: ws,
+      hasCallerPath: resolvedWorkspace.hasCallerPath,
+      hasExplicitPath: resolvedWorkspace.hasExplicitPath ?? resolvedWorkspace.hasCallerPath,
+      callerCwd: cwd,
+      callerProbe,
+      explicitProjectId: resolvedWorkspace.explicitProjectId,
     });
-    const allowedProjectIds = collectRepoProjectIdAliases({
-      store,
-      repoKey: ws.repoKey,
-      projectRoot: sourceRoot,
-    });
-    if (
-      resolvedWorkspace.explicitProjectId &&
-      !allowedProjectIds.has(resolvedWorkspace.explicitProjectId)
-    ) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `reuse 工作区 ${ws.id} 归属项目 ${wsProjectId}，与显式 projectId=${resolvedWorkspace.explicitProjectId} 不一致。`,
-        { reason: 'source_checkout_mismatch' },
-      );
-    }
-    let effectiveCwdRel =
-      ws.kind === 'worktree' && typeof ws.lifecycle['cwdRel'] === 'string' && ws.lifecycle['cwdRel'].length > 0
-        ? (ws.lifecycle['cwdRel'] as string)
-        : '.';
-    let effectiveCwd =
-      ws.kind === 'worktree' &&
-      typeof ws.lifecycle['worktreeCwd'] === 'string' &&
-      ws.lifecycle['worktreeCwd'].length > 0
-        ? (ws.lifecycle['worktreeCwd'] as string)
-        : ws.checkoutRoot;
-    if (resolvedWorkspace.hasCallerPath) {
-      const callerProbe = await probeWorkspaceFn(cwd);
-      const callerRoot = foldPathKey(callerProbe.checkoutRoot);
-      const allowedRoots = new Set([foldPathKey(ws.checkoutRoot), foldPathKey(sourceRoot)]);
-      if (
-        normalizeRepoIdentity(callerProbe.repoKey) !== normalizeRepoIdentity(ws.repoKey) ||
-        !allowedRoots.has(callerRoot)
-      ) {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `reuse 工作区 ${ws.id} 与调用方路径 ${cwd} 不属于同一仓库检出。`,
-          { reason: 'source_checkout_mismatch' },
-        );
-      }
-      if (ws.kind === 'direct') {
-        effectiveCwd = callerProbe.cwd;
-        effectiveCwdRel = callerProbe.cwdRel;
-      }
-    }
+    const { cwd: effectiveCwd, cwdRel: effectiveCwdRel, sourceRoot, projectId: wsProjectId } =
+      reuseCoords;
 
     assertNotDraining();
     return engine.startMultiMemberCase({

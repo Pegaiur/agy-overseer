@@ -69,6 +69,8 @@ export interface AcpPromptContentBlock {
 export interface AcpLifecycleOptions {
   readonly runId: string;
   readonly cwd: string;
+  /** 仅隔离工作树写轮延后空回判定至 Sidecar 权威冻结依据，防止绕过 missing_baseline_commit 或截断无文本代码改动。 */
+  readonly deferEmptyOutputCheck?: boolean;
   readonly capabilities: DriverCapabilitiesPort;
   readonly spawnProcess: () => ChildProcess;
   readonly buildPromptBlocks: (
@@ -165,6 +167,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   let promptAcceptingUpdates = false;
   let promptStopReason: string | null = null;
   let promptError: Error | null = null;
+  let onStartedFailed = false;
   let deliveryUnconfirmed = false;
   let endTurnLatched = false;
   let stopPromise: Promise<StopEvidence | null> | null = null;
@@ -261,7 +264,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
         title: update['title'] ?? update['name'],
         status: update['status'],
       });
-      upsertToolCallMeta(toolCallMetaById, update, MAX_TOOL_EVENTS);
+      upsertToolCallMeta(toolCallMetaById, update, MAX_TOOL_EVENTS, params['_meta']);
       const actLabel =
         typeof update['title'] === 'string' && update['title'].trim().length > 0
           ? update['title']
@@ -662,6 +665,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
                 binding: buildBaseSessionBinding(true),
               });
             } catch (err) {
+              onStartedFailed = true;
               // 保护已锁存的 blockedReason 不被异步 onStarted 异常覆写
               if (!blockedReason) {
                 blockedReason = 'start_record_failed';
@@ -706,7 +710,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
     }
 
     const deliveryConfirmed = promptWriteState === 'confirmed' || promptTerminalReceived;
-    const finalBinding = buildBaseSessionBinding(deliveryConfirmed);
+    const finalBinding = buildBaseSessionBinding(deliveryConfirmed && !onStartedFailed);
     const extras = options.collectResultExtras?.();
     const mergedWarnings = mergeAcpResultWarnings(extras?.['warnings'], [
       ...sessionState.configWarnings,
@@ -735,6 +739,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       resultExtras: mergedResult,
       message: blockedMessage,
       gatewayEvidence: options.hasGatewayEvidence?.(),
+      deferEmptyOutputCheck: options.deferEmptyOutputCheck,
     });
 
     if (options.onFinalCleanup) {

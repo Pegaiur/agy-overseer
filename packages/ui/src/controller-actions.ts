@@ -15,11 +15,16 @@ import {
   formatStructuredBoardError,
   type BoardControlAndViewHandlers,
 } from './controller-ui-actions.ts';
+import {
+  computeHistoryLoadDelta,
+  hasMoreHistoryForView,
+} from './history-pager.ts';
 import { lookupUiControlReasonLabel } from './reason-labels.ts';
 import { captureRequestContext } from './request-guard.ts';
 import {
   DEFAULT_BOARD_LIST_LIMIT,
   buildBoardListParams,
+  deriveBoardLanes,
   mergeBoardSnapshot,
   pruneSelectionAfterFilter,
   resetBoardTailPagination,
@@ -35,6 +40,7 @@ export interface BoardActionHandlers extends BoardControlAndViewHandlers {
     readonly preserveErrorBanner?: boolean;
   }): Promise<boolean>;
   updateFilters(patch: Partial<BoardFilters>): Promise<boolean>;
+  loadMoreHistory(): Promise<boolean>;
   loadMoreRuns(): Promise<boolean>;
   loadMoreCases(): Promise<boolean>;
   selectRun(
@@ -57,7 +63,32 @@ export function createBoardActionHandlers(
   let inFlightListCount = 0;
   let inFlightListGen = -1;
   let silentCatalogSkipCount = 0;
+  let activeRunPageToken: object | null = null;
+  let activeCasePageToken: object | null = null;
   const SILENT_CATALOG_SYNC_INTERVAL = 5;
+
+  function clearInFlightPaginationTokens(): void {
+    activeRunPageToken = null;
+    activeCasePageToken = null;
+    state.loadingMoreRuns = false;
+    state.loadingMoreCases = false;
+  }
+
+  function deriveCurrentLanesSnapshot() {
+    return deriveBoardLanes({
+      runs: state.runs,
+      cases: state.cases,
+      filters: state.filters,
+      selected: state.selected,
+      detailAnchorKey: state.detailAnchorKey,
+      conversationId: state.conversationId,
+      showAllHistory: state.showAllHistory,
+      unknownLoadedOnly: state.unknownLoadedOnly,
+      historyLaneOverrides: state.historyLaneOverrides,
+      expandedCaseRunIds: state.expandedCaseRunIds,
+      caseDetails: state.caseDetails,
+    });
+  }
 
   /**
    * 调用 overseer_board_list 并在触发 512 KiB TOO_LARGE 门禁时自适应折半降低 limit 重试（30 -> 15 -> 7 -> 3 -> 1），
@@ -157,7 +188,11 @@ export function createBoardActionHandlers(
   }
 
   async function refreshList(
-    opts: { readonly silent?: boolean; readonly preserveErrorBanner?: boolean } = {},
+    opts: {
+      readonly silent?: boolean;
+      readonly preserveErrorBanner?: boolean;
+      readonly markTailRecoveryOnFailure?: boolean;
+    } = {},
   ): Promise<boolean> {
     if (isDisposed() || !state.hasServerTools) return false;
     // 同代列表刷新或筛选变更在途时，静默 3s 轮询主动礼让，杜绝慢响应被轮询持续淘汰
@@ -176,6 +211,7 @@ export function createBoardActionHandlers(
     if (!opts.silent) {
       state.pollBackoffResetSeq += 1;
       state.loading = true;
+      state.lastHistoryLoadFeedback = null;
       commitState();
     }
 
@@ -213,6 +249,9 @@ export function createBoardActionHandlers(
           state.filters = { ...state.committedFilters };
           state.needsTailReset = false;
         }
+        if (opts.markTailRecoveryOnFailure || state.tailRecoveryState === 'recovering') {
+          state.tailRecoveryState = 'failed';
+        }
         if (!(opts.silent && state.errorBannerSticky)) {
           setBoardErrorBanner(state, !res.ok ? res.errorMessage : '刷新看板列表失败。');
         }
@@ -224,10 +263,16 @@ export function createBoardActionHandlers(
       const prevCases = [...state.cases];
       const wasFilterReset = state.needsTailReset;
       if (wasFilterReset) {
+        clearInFlightPaginationTokens();
         resetBoardTailPagination(state);
+        state.lastHistoryLoadFeedback = null;
         state.needsTailReset = false;
       }
-      mergeBoardSnapshot(state, res.data, 'refresh');
+      const { contextChanged } = mergeBoardSnapshot(state, res.data, 'refresh');
+      if (contextChanged) {
+        clearInFlightPaginationTokens();
+      }
+      state.tailRecoveryState = 'idle';
       if (wasFilterReset) {
         pruneSelectionAfterFilter(state);
       }
@@ -280,12 +325,14 @@ export function createBoardActionHandlers(
 
     state.filters = nextFilters;
     state.pollBackoffResetSeq += 1;
+    state.lastHistoryLoadFeedback = null;
     if (onlyViewModeChanged) {
       state.committedFilters = { ...state.committedFilters, viewMode: nextFilters.viewMode };
       commitState();
       return true;
     }
 
+    clearInFlightPaginationTokens();
     silentCatalogSkipCount = 0;
     const gen = ++state.filterGeneration;
     const seq = ++state.requestSeq;
@@ -300,6 +347,7 @@ export function createBoardActionHandlers(
       state.pendingFilterOps = Math.max(0, state.pendingFilterOps - 1);
       state.committedFilters = { ...nextFilters };
       state.needsTailReset = false;
+      state.tailRecoveryState = 'idle';
       state.loading = false;
       commitState();
       return true;
@@ -318,9 +366,12 @@ export function createBoardActionHandlers(
 
       state.loading = false;
       if (!res.ok || !res.data) {
-        // 筛选失败回滚到最近一次已确认成功的筛选条件，避免连续重叠失败回滚到未确认筛选
+        // 筛选失败回滚到最近一次已确认成功的筛选条件，避免连续重叠失败回滚到未确认筛选；同时保留游标恢复失败态（若恢复中遭中断则落为失败以便重试）
         state.filters = { ...state.committedFilters };
         state.needsTailReset = false;
+        if (state.tailRecoveryState === 'recovering') {
+          state.tailRecoveryState = 'failed';
+        }
         setBoardErrorBanner(
           state,
           `筛选失败，已恢复原条件：${!res.ok ? res.errorMessage : '未知错误'}`,
@@ -332,7 +383,9 @@ export function createBoardActionHandlers(
       // 新筛选成功后重置双侧尾页标记再合并首屏，同时裁剪已脱离结果集的选中项并触发留存选中项增量刷新
       const prevRuns = [...state.runs];
       const prevCases = [...state.cases];
+      clearInFlightPaginationTokens();
       resetBoardTailPagination(state);
+      state.tailRecoveryState = 'idle';
       state.needsTailReset = false;
       mergeBoardSnapshot(state, res.data, 'refresh');
       pruneSelectionAfterFilter(state);
@@ -354,36 +407,76 @@ export function createBoardActionHandlers(
     }
   }
 
-  async function loadMorePaged(side: 'runs' | 'cases'): Promise<boolean> {
-    const isRuns = side === 'runs';
-    const cursor = isRuns ? state.nextCursor : state.casesNextCursor;
-    const busy = isRuns ? state.loadingMoreRuns : state.loadingMoreCases;
-    if (isDisposed() || !state.hasServerTools || busy || state.pendingFilterOps > 0 || !cursor) {
+  async function executePagedLoad(
+    mode: 'more_runs' | 'more_cases' | 'more_both',
+    opts: { readonly emitFeedback: boolean; readonly actionLabel: string },
+  ): Promise<boolean> {
+    const advancesRuns = mode === 'more_runs' || mode === 'more_both';
+    const advancesCases = mode === 'more_cases' || mode === 'more_both';
+    const runCursor = advancesRuns ? state.nextCursor : null;
+    const caseCursor = advancesCases ? state.casesNextCursor : null;
+    if (
+      isDisposed() ||
+      !state.hasServerTools ||
+      state.loading ||
+      state.loadingMoreRuns ||
+      state.loadingMoreCases ||
+      state.pendingFilterOps > 0 ||
+      (advancesRuns && !runCursor) ||
+      (advancesCases && !caseCursor)
+    ) {
       return false;
     }
     const reqCtx = captureRequestContext(state, isDisposed);
-    if (isRuns) state.loadingMoreRuns = true;
-    else state.loadingMoreCases = true;
+    const startViewMode = state.filters.viewMode;
+    const startUnknownOnly = state.unknownLoadedOnly;
+    const guardSide = mode === 'more_both' ? 'both' : mode === 'more_runs' ? 'runs' : 'cases';
+    const runToken = advancesRuns ? {} : null;
+    const caseToken = advancesCases ? {} : null;
+    if (runToken) {
+      activeRunPageToken = runToken;
+      state.loadingMoreRuns = true;
+    }
+    if (caseToken) {
+      activeCasePageToken = caseToken;
+      state.loadingMoreCases = true;
+    }
     commitState();
 
-    const isStillCurrent = (): boolean => reqCtx.isPageValid(side);
+    const releaseTokens = (): void => {
+      if (runToken && activeRunPageToken === runToken) {
+        activeRunPageToken = null;
+        state.loadingMoreRuns = false;
+      }
+      if (caseToken && activeCasePageToken === caseToken) {
+        activeCasePageToken = null;
+        state.loadingMoreCases = false;
+      }
+    };
 
-    // 严格单侧传参：runs 仅发 cursor，cases 仅发 casesCursor；遇 TOO_LARGE 自适应降 limit
-    const cursorOpts = isRuns ? { cursor } : { casesCursor: cursor };
+    const isStillCurrent = (): boolean => reqCtx.isPageValid(guardSide);
+
+    // 按请求模式精准传参并关闭翻页目录探活；单侧模式仅发对应游标，双侧模式单次联发；遇 TOO_LARGE 自适应降 limit
+    const cursorOpts = {
+      ...(runCursor ? { cursor: runCursor } : {}),
+      ...(caseCursor ? { casesCursor: caseCursor } : {}),
+      includeCatalog: false,
+    };
     const res = await callBoardListWithAdaptiveLimit(state.filters, cursorOpts, isStillCurrent);
     if (isDisposed()) return false;
-    if (isRuns) state.loadingMoreRuns = false;
-    else state.loadingMoreCases = false;
+    releaseTokens();
 
     if (!isStillCurrent()) {
       commitState();
       return false;
     }
     if (!res.ok || !res.data) {
-      const actionLabel = isRuns ? '加载更多运行' : '加载更多协作';
       if (!res.ok && res.error?.reason === 'stale_cursor') {
-        // 同步清除对应侧游标与对应侧尾页标志（防 state-merge.ts 残留尾页标志阻断后续首屏续翻）并推进分页代次
-        if (isRuns) {
+        state.lastHistoryLoadFeedback = null;
+        state.tailRecoveryState = 'recovering';
+        if (mode === 'more_both') {
+          resetBoardTailPagination(state);
+        } else if (advancesRuns) {
           state.nextCursor = null;
           state.hasLoadedRunTail = false;
           state.runPageEpoch += 1;
@@ -396,28 +489,88 @@ export function createBoardActionHandlers(
           lookupUiControlReasonLabel('stale_cursor') ?? '分页游标已失效，请刷新列表';
         setBoardErrorBanner(
           state,
-          `${actionLabel}失败（STALE_CONTROL）：${reasonLabel}，正在刷新首屏。`,
+          `${opts.actionLabel}失败（STALE_CONTROL）：${reasonLabel}，正在刷新首屏。`,
         );
         commitState();
-        await refreshList({ preserveErrorBanner: true });
+        await refreshList({ preserveErrorBanner: true, markTailRecoveryOnFailure: true });
         return false;
       }
       setBoardErrorBanner(
         state,
-        !res.ok ? formatStructuredBoardError(actionLabel, res) : `${actionLabel}失败：未知错误`,
+        !res.ok
+          ? formatStructuredBoardError(opts.actionLabel, res)
+          : `${opts.actionLabel}失败：未知错误`,
       );
       commitState();
       return false;
     }
 
-    const { applied } = mergeBoardSnapshot(state, res.data, isRuns ? 'more_runs' : 'more_cases');
-    if (applied) setBoardErrorBanner(state, null);
+    const canEmitFeedback =
+      opts.emitFeedback &&
+      state.filters.viewMode === startViewMode &&
+      state.unknownLoadedOnly === startUnknownOnly;
+    const beforeRunCount = state.runs.length;
+    const beforeCaseCount = state.cases.length;
+    const beforeLanes = canEmitFeedback ? deriveCurrentLanesSnapshot() : null;
+
+    const { applied } = mergeBoardSnapshot(state, res.data, mode);
+    if (applied) {
+      state.tailRecoveryState = 'idle';
+      setBoardErrorBanner(state, null);
+      if (beforeLanes) {
+        const afterLanes = deriveCurrentLanesSnapshot();
+        const addedRuns = advancesRuns ? Math.max(0, state.runs.length - beforeRunCount) : 0;
+        const addedCases = advancesCases ? Math.max(0, state.cases.length - beforeCaseCount) : 0;
+        const hasMoreAfter = hasMoreHistoryForView(
+          state.filters.viewMode,
+          state.nextCursor,
+          state.casesNextCursor,
+        );
+        state.historyLoadBatchSeq += 1;
+        state.lastHistoryLoadFeedback = computeHistoryLoadDelta(
+          beforeLanes,
+          afterLanes,
+          addedRuns + addedCases,
+          state.historyLoadBatchSeq,
+          !hasMoreAfter,
+        );
+      }
+    }
     commitState();
     return applied;
   }
 
-  const loadMoreRuns = (): Promise<boolean> => loadMorePaged('runs');
-  const loadMoreCases = (): Promise<boolean> => loadMorePaged('cases');
+  async function loadMoreHistory(): Promise<boolean> {
+    if (isDisposed() || state.unknownLoadedOnly) return false;
+    const mode = state.filters.viewMode;
+    const hasRuns = Boolean(state.nextCursor);
+    const hasCases = Boolean(state.casesNextCursor);
+    if (mode === 'runs') {
+      return hasRuns
+        ? executePagedLoad('more_runs', { emitFeedback: true, actionLabel: '加载更多记录' })
+        : false;
+    }
+    if (mode === 'cases') {
+      return hasCases
+        ? executePagedLoad('more_cases', { emitFeedback: true, actionLabel: '加载更多记录' })
+        : false;
+    }
+    if (hasRuns && hasCases) {
+      return executePagedLoad('more_both', { emitFeedback: true, actionLabel: '加载更多记录' });
+    }
+    if (hasRuns) {
+      return executePagedLoad('more_runs', { emitFeedback: true, actionLabel: '加载更多记录' });
+    }
+    if (hasCases) {
+      return executePagedLoad('more_cases', { emitFeedback: true, actionLabel: '加载更多记录' });
+    }
+    return false;
+  }
+
+  const loadMoreRuns = (): Promise<boolean> =>
+    executePagedLoad('more_runs', { emitFeedback: false, actionLabel: '加载更多运行' });
+  const loadMoreCases = (): Promise<boolean> =>
+    executePagedLoad('more_cases', { emitFeedback: false, actionLabel: '加载更多协作' });
 
   async function selectRun(
     runId: string,
@@ -494,6 +647,7 @@ export function createBoardActionHandlers(
   return {
     refreshList,
     updateFilters,
+    loadMoreHistory,
     loadMoreRuns,
     loadMoreCases,
     selectRun,
