@@ -9,6 +9,7 @@ import {
   extractActorConversationId,
   inferDispatchDefaultPurpose,
   normalizeSingleDispatch,
+  resolveEffectiveWorkspaceOption,
   type CaseTemplate,
   type EphemeralTriState,
   type NormalizedSingleDispatch,
@@ -314,7 +315,10 @@ export function parseSingleDispatchPlan(
     'cwd' | 'cwdRel' | 'worktree' | 'reuseWorktree'
   >;
 } {
-  const workspaceOpt = parseWorkspaceOption(input['workspace']);
+  const effectiveRawWs = resolveEffectiveWorkspaceOption(input);
+  const workspaceOpt = parseWorkspaceOption(
+    effectiveRawWs !== null ? effectiveRawWs : input['workspace'],
+  );
   const actorObj = actor ? (actor as Record<string, unknown>) : {};
   const slot = options?.resolvedSlot;
   const explicitBrief = readStrictOptStr(input, 'brief', { allowEmpty: true });

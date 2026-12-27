@@ -1,8 +1,8 @@
 // packages/sidecar/src/dispatch-context.ts — Sidecar 统一上下文装配、来源解析与 Worktree 冻结交付
 
 import crypto from 'node:crypto';
-import path from 'node:path';
 import type {
+  DriverRegistryPort,
   DriverRunOutcomePort,
   ImageAttachmentSpec,
   NormalizedSingleDispatch,
@@ -17,7 +17,7 @@ import type {
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
-import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
+import { foldPathKey } from '@ovsr/platform';
 import {
   buildLiveReviewBasis,
   buildUnavailableReviewBasis,
@@ -26,6 +26,7 @@ import {
   wrapSourceContextSections,
   type FrozenDeliveryRef,
   type SourceRunRecordLike,
+  type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 import { compilePlanFromCaseDetail } from './case-advance.ts';
@@ -34,11 +35,14 @@ import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
 } from './engine-helpers.ts';
+import { applyPreStartCapabilityGate } from './image-delivery-policy.ts';
+import type { PeerInlineHub } from './peer-inline.ts';
 import { isUnstartedBoundRun } from './settlement-diagnostics.ts';
 import {
   applyLaunchTimeSessionPlan,
   computeHermesReservationMemoryKey,
 } from './session-wiring.ts';
+import { resolveReuseStartWorkspaceCoords } from './workspace-coords.ts';
 import type {
   LaunchRunRequest,
   StartSingleCaseLaunchMeta,
@@ -61,6 +65,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   readonly requestId: string;
   readonly cwd: string;
   readonly hasCallerPath: boolean;
+  readonly hasExplicitPath?: boolean;
   readonly explicitProjectId?: string;
   readonly plan: NormalizedSingleDispatch;
   readonly inputPayload: Record<string, unknown>;
@@ -150,52 +155,19 @@ export async function dispatchSingleByWorkspaceMode(params: {
       );
     }
 
-    const recoveredSourceRoot = resolveReuseWorkspaceSourceRoot({ store, workspace: existingWs });
-    let expectedCheckoutRoot: string | undefined =
-      existingWs.kind === 'worktree' &&
-      foldPathKey(recoveredSourceRoot) !== foldPathKey(existingWs.checkoutRoot)
-        ? recoveredSourceRoot
-        : undefined;
-    let projectRoot = expectedCheckoutRoot ?? existingWs.checkoutRoot;
-    let projectId = resolveProjectIdForRepo({
+    const callerProbe = hasCallerPath ? await probeWorkspaceFn(cwd) : undefined;
+    const reuseCoords = resolveReuseStartWorkspaceCoords({
       store,
-      repoKey: existingWs.repoKey,
-      projectRoot,
+      workspace: existingWs,
+      hasCallerPath,
+      hasExplicitPath: params.hasExplicitPath ?? hasCallerPath,
+      callerCwd: cwd,
+      callerProbe,
       explicitProjectId,
     });
-    let callerCwdRel: string | undefined;
-
-    if (hasCallerPath) {
-      const callerProbe = await probeWorkspaceFn(cwd);
-      expectedCheckoutRoot = callerProbe.checkoutRoot;
-      projectRoot = callerProbe.checkoutRoot;
-      projectId = resolveProjectIdForRepo({
-        store,
-        repoKey: callerProbe.repoKey,
-        projectRoot,
-        explicitProjectId,
-      });
-      callerCwdRel = callerProbe.cwdRel;
-    }
-
     assertNotDraining();
 
-    const storedCwdRel =
-      typeof existingWs.lifecycle['cwdRel'] === 'string' &&
-      existingWs.lifecycle['cwdRel'].length > 0
-        ? existingWs.lifecycle['cwdRel']
-        : '.';
-    // 重挂保持调用者显式子目录坐标：direct 主检出严格采用调用者 cwdRel；worktree 仅当调用者指向非根子目录时覆盖，否则沿用原树 cwdRel
-    const cwdRel =
-      callerCwdRel !== undefined
-        ? existingWs.kind === 'direct' || callerCwdRel !== '.'
-          ? callerCwdRel
-          : storedCwdRel
-        : storedCwdRel;
-    const worktreeCwd =
-      cwdRel === '.'
-        ? existingWs.checkoutRoot
-        : normalizeWinPath(path.join(existingWs.checkoutRoot, cwdRel));
+    const { cwd: worktreeCwd, cwdRel, projectRoot, projectId, expectedCheckoutRoot } = reuseCoords;
 
     return startSingleCase(
       {
@@ -432,6 +404,7 @@ export function prepareSingleDispatchPromptContext(params: {
   readonly scope?: readonly string[];
   readonly runsDir?: string;
   readonly access?: RunAccess;
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
 }): PreparedSinglePromptContext {
   const caseDetail = params.store.queryCaseDetail(params.caseId);
   const config = caseDetail?.config ?? {};
@@ -456,6 +429,7 @@ export function prepareSingleDispatchPromptContext(params: {
     },
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
+    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
     runsDir: params.runsDir,
     ...(params.access ? { access: params.access } : {}),
   });
@@ -656,12 +630,15 @@ export async function prepareRunBeforeDriverStart(params: {
   readonly req: LaunchRunRequest;
   readonly instanceId: string;
   readonly store: StoreHandle;
+  readonly drivers?: DriverRegistryPort;
+  readonly peerInline?: PeerInlineHub;
   readonly runsDir?: string;
   readonly worktreesDir?: string;
   readonly worktreeManager?: WorktreeManager;
   readonly onAfterReuseAttach: () => Promise<void>;
 }): Promise<RunPreStartPreparationResult> {
-  const { req, instanceId, store, runsDir, worktreesDir, worktreeManager, onAfterReuseAttach } = params;
+  const { req, instanceId, store, drivers, peerInline, runsDir, worktreesDir, worktreeManager, onAfterReuseAttach } =
+    params;
   let resolvedWorktree: WorktreeAttachment | undefined = req.worktree;
 
   if (!resolvedWorktree && req.reuseWorktree) {
@@ -726,11 +703,30 @@ export async function prepareRunBeforeDriverStart(params: {
   }
 
   try {
+    const finalCwd = resolvedWorktree?.worktreeCwd ?? effectiveReq.cwd;
+    const finalCwdRel = resolvedWorktree?.cwdRel ?? effectiveReq.cwdRel;
+    const workspaceAnchor: WorkspaceCoordAnchor = { cwd: finalCwd, cwdRel: finalCwdRel };
+    const caseDetail = store.queryCaseDetailView(effectiveReq.caseId, {
+      viewer: 'internal_gather',
+      limit: 1,
+    });
+    const configImgs = readStringArray(caseDetail?.config['imagePaths']);
+    const hasCandidateImages = Boolean(
+      (configImgs && configImgs.length > 0) ||
+        (effectiveReq.imagePaths && effectiveReq.imagePaths.length > 0),
+    );
+    const capGate = await applyPreStartCapabilityGate({
+      req: effectiveReq,
+      drivers,
+      peerInline,
+      hasCandidateImages,
+    });
+    if (!capGate.ok) {
+      return capGate;
+    }
+    effectiveReq = capGate.effectiveReq;
+
     if (effectiveReq.isMultiMember) {
-      const caseDetail = store.queryCaseDetailView(effectiveReq.caseId, {
-        viewer: 'internal_gather',
-        limit: 1,
-      });
       const compiledPlan = caseDetail ? compilePlanFromCaseDetail(caseDetail) : undefined;
       const preparedPrompt = buildMultiMemberPromptBundle({
         store,
@@ -749,6 +745,8 @@ export async function prepareRunBeforeDriverStart(params: {
         contextMode: effectiveReq.contextMode,
         resumedFromRunId: effectiveReq.resumedFromRunId,
         access: effectiveReq.access,
+        supportsImages: capGate.supportsImages,
+        workspaceAnchor,
       });
       return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
     }
@@ -764,6 +762,7 @@ export async function prepareRunBeforeDriverStart(params: {
       scope: effectiveReq.scope,
       runsDir,
       access: effectiveReq.access,
+      workspaceAnchor,
     });
     return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
   } catch (err) {

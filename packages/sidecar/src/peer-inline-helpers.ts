@@ -5,7 +5,86 @@ import {
   ContractError,
   ERROR_CODES,
   type DriverProbeResult,
+  type DriverRegistryPort,
+  type PeerToolApprovalRule,
+  type PluginProfile,
+  type TerminalRunStatus,
 } from '@ovsr/protocol';
+
+export interface PeerServerEndpoint {
+  readonly port: number;
+  readonly mcpEntryPath: string;
+  readonly profile: PluginProfile;
+}
+
+export interface InlinePeerPreparationResult {
+  readonly inlinePeerActive: boolean;
+  readonly allowedTargets: readonly string[];
+  readonly token?: string;
+  readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
+  readonly peerToolApproval?: PeerToolApprovalRule;
+}
+
+export interface InlinePeerAskRequestBody {
+  readonly parentRunId: string;
+  readonly token: string;
+  readonly to: string;
+  readonly question: string;
+  readonly refs?: readonly string[];
+  readonly timeoutMs?: number;
+}
+
+export interface InlinePeerAskSuccessData {
+  readonly askPostId: number;
+  readonly childRunId: string;
+  readonly replyPostId: number | null;
+  readonly from: string;
+  readonly status: TerminalRunStatus;
+  readonly reply: string;
+  readonly truncated?: boolean;
+  readonly totalBytes?: number;
+  readonly readHint?: {
+    readonly view: 'artifact';
+    readonly runId: string;
+    readonly offset: number;
+  };
+}
+
+export interface InlineChildSettlementNotice {
+  readonly childRunId: string;
+  readonly parentRunId: string;
+  readonly status: TerminalRunStatus;
+  readonly reason: string | null;
+  readonly replyPostId: number | null;
+  readonly fullReportText: string;
+}
+
+/** 判断驱动有效能力是否同时满足轮内直连与非 external 可靠中断（供目录视图与轮内授权共用）。 */
+export function hasReliableInlinePeerCapabilities(caps: {
+  readonly inlinePeer?: boolean;
+  readonly stop?: string | null;
+}): boolean {
+  return caps.inlinePeer === true && caps.stop !== null && caps.stop !== undefined && caps.stop !== 'external';
+}
+
+/** 按驱动静态能力 × 实探结果交集判定是否允许启用轮内直连（须 inlinePeer=true 且非 external 可靠中断）。 */
+export function isInlinePeerEffectiveCapable(
+  drivers: DriverRegistryPort,
+  adapter: string,
+  probeResult?: DriverProbeResult,
+): boolean {
+  if (probeResult && !probeResult.available) return false;
+  const eff = drivers.resolveEffectiveCapabilities?.(
+    adapter,
+    probeResult ? { probeResult } : undefined,
+  );
+  if (eff) {
+    if (!eff.ok) return false;
+    return hasReliableInlinePeerCapabilities(eff.capabilities);
+  }
+  if (!probeResult) return false;
+  return hasReliableInlinePeerCapabilities(probeResult.capabilities);
+}
 
 export const INLINE_PEER_DEFAULT_WAIT_MS = 90_000;
 export const INLINE_PEER_MAX_REPLY_BYTES = 64 * 1024; // 64 KiB

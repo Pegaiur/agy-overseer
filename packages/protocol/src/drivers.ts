@@ -244,13 +244,14 @@ export interface WorktreeFreezeResult {
   readonly reviewBasis: ReviewBasis;
 }
 
-/** 实际投递后才允许落账的交付元数据候选（回复/来源/入口路径/协作者白名单指引）。 */
+/** 实际投递后才允许落账的交付元数据候选（回复/来源/入口路径/协作者白名单指引/未附图片说明）。 */
 export interface DeliveredContextMetadata {
   readonly deliveredReplyPostIds?: readonly number[];
   readonly deliveredSourceRunId?: string;
   readonly deliveredSourceMode?: 'default' | 'changes';
   readonly deliveredEntryPaths?: readonly string[];
   readonly deliveredPeerGuide?: boolean;
+  readonly deliveredOmittedImagePaths?: readonly string[];
 }
 
 /** ACP 会话配置请求与真实观察值快照（严禁伪造已生效配置）。 */

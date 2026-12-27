@@ -7,11 +7,10 @@ import {
   isActiveRunStatus,
   type CompiledCaseMember,
   type CompiledCasePlan,
+  type DriverProbeResult,
   type DriverRegistryPort,
   type PeerToolApprovalRule,
-  type PluginProfile,
   type ProtocolTurnContext,
-  type TerminalRunStatus,
   type TurnStage,
 } from '@ovsr/protocol';
 import { DEFAULT_ACP_DEADLINE_MS } from '@ovsr/drivers';
@@ -25,9 +24,15 @@ import {
   INLINE_PEER_MAX_REPLY_BYTES,
   INLINE_PEER_MAX_TO_CHARS,
   awaitInlinePeerProbeWithInterrupts,
+  isInlinePeerEffectiveCapable,
   parseInlinePeerAskInput,
   timingSafeTokenMatch,
   truncateUtf8Bytes,
+  type InlineChildSettlementNotice,
+  type InlinePeerAskRequestBody,
+  type InlinePeerAskSuccessData,
+  type InlinePeerPreparationResult,
+  type PeerServerEndpoint,
 } from './peer-inline-helpers.ts';
 
 export {
@@ -37,55 +42,12 @@ export {
   INLINE_PEER_MAX_REF_CHARS,
   INLINE_PEER_MAX_REPLY_BYTES,
   INLINE_PEER_MAX_TO_CHARS,
+  type InlineChildSettlementNotice,
+  type InlinePeerAskRequestBody,
+  type InlinePeerAskSuccessData,
+  type InlinePeerPreparationResult,
+  type PeerServerEndpoint,
 };
-
-export interface PeerServerEndpoint {
-  readonly port: number;
-  readonly mcpEntryPath: string;
-  readonly profile: PluginProfile;
-}
-
-export interface InlinePeerPreparationResult {
-  readonly inlinePeerActive: boolean;
-  readonly allowedTargets: readonly string[];
-  readonly token?: string;
-  readonly mcpServers?: readonly Readonly<Record<string, unknown>>[];
-  readonly peerToolApproval?: PeerToolApprovalRule;
-}
-
-export interface InlinePeerAskRequestBody {
-  readonly parentRunId: string;
-  readonly token: string;
-  readonly to: string;
-  readonly question: string;
-  readonly refs?: readonly string[];
-  readonly timeoutMs?: number;
-}
-
-export interface InlinePeerAskSuccessData {
-  readonly askPostId: number;
-  readonly childRunId: string;
-  readonly replyPostId: number | null;
-  readonly from: string;
-  readonly status: TerminalRunStatus;
-  readonly reply: string;
-  readonly truncated?: boolean;
-  readonly totalBytes?: number;
-  readonly readHint?: {
-    readonly view: 'artifact';
-    readonly runId: string;
-    readonly offset: number;
-  };
-}
-
-export interface InlineChildSettlementNotice {
-  readonly childRunId: string;
-  readonly parentRunId: string;
-  readonly status: TerminalRunStatus;
-  readonly reason: string | null;
-  readonly replyPostId: number | null;
-  readonly fullReportText: string;
-}
 
 interface InlinePeerGrant {
   readonly parentRunId: string;
@@ -193,6 +155,7 @@ export class PeerInlineHub {
     readonly turnContext?: ProtocolTurnContext;
     readonly workspaceId: string | null;
     readonly deadlineAt?: number;
+    readonly probeResult?: DriverProbeResult;
   }): InlinePeerPreparationResult {
     const { parentRunId, caseId, segment, plan, member, turnContext, workspaceId } = params;
     const isDepth0 = turnContext?.via !== 'ask_reply' && turnContext?.via !== 'handover';
@@ -209,10 +172,8 @@ export class PeerInlineHub {
       return { inlinePeerActive: false, allowedTargets: [] };
     }
 
-    // 校验驱动有效能力：必须 inlinePeer === true 且具备非 external 的可靠中断能力
-    const eff = this.#drivers.resolveEffectiveCapabilities?.(member.adapter);
-    const caps = eff?.capabilities;
-    if (!caps || caps.inlinePeer !== true || caps.stop === null || caps.stop === 'external') {
+    // 校验驱动有效能力交集（含实探收窄）：必须 inlinePeer === true 且具备非 external 的可靠中断能力
+    if (!isInlinePeerEffectiveCapable(this.#drivers, member.adapter, params.probeResult)) {
       return { inlinePeerActive: false, allowedTargets: [] };
     }
 
@@ -281,6 +242,14 @@ export class PeerInlineHub {
       mcpServers,
       peerToolApproval,
     };
+  }
+
+  /** 启动前按实探结果复核已签发的轮内直连凭据；实探收窄时撤销并回落回合末 ovsr-action。 */
+  revalidateGrantWithProbe(parentRunId: string, adapter: string, probeResult?: DriverProbeResult): boolean {
+    if (!this.#grants.has(parentRunId)) return false;
+    if (isInlinePeerEffectiveCapable(this.#drivers, adapter, probeResult)) return true;
+    this.cleanupParent(parentRunId);
+    return false;
   }
 
   /**

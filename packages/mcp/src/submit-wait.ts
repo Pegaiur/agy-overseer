@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  hasExplicitWorkspaceSelectorOrReuse,
   type CaseStatusSnapshotPort,
   type RequestSnapshotPort,
   type RunStatusSnapshotPort,
@@ -81,22 +82,7 @@ export class SubmitWaitCancelledError extends Error {
 }
 
 export function hasExplicitWorkspaceInPayload(input: Record<string, unknown>): boolean {
-  const ws = input['workspace'];
-  const hasReuseWorkspaceId =
-    ws !== null &&
-    typeof ws === 'object' &&
-    !Array.isArray(ws) &&
-    (ws as Record<string, unknown>)['mode'] === 'reuse' &&
-    typeof (ws as Record<string, unknown>)['workspaceId'] === 'string' &&
-    String((ws as Record<string, unknown>)['workspaceId']).trim().length > 0;
-  return Boolean(
-    hasReuseWorkspaceId ||
-      (typeof input['projectPath'] === 'string' && input['projectPath'].trim().length > 0) ||
-      (typeof input['cwd'] === 'string' && input['cwd'].trim().length > 0) ||
-      (typeof input['workspacePath'] === 'string' && input['workspacePath'].trim().length > 0) ||
-      (typeof input['targetPath'] === 'string' && input['targetPath'].trim().length > 0) ||
-      (typeof input['projectId'] === 'string' && input['projectId'].trim().length > 0),
-  );
+  return hasExplicitWorkspaceSelectorOrReuse(input);
 }
 
 /**

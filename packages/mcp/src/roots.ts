@@ -1,8 +1,7 @@
 // packages/mcp/src/roots.ts — 双向 roots/list 控制器（500ms 超时、同代单飞、listChanged 缓存与唯一去重本地根）
 
-import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { decodeLocalPathOrFileUri, foldPathKey, realpathSafe } from '@ovsr/platform';
 
 export interface ClientRootsCapabilities {
   readonly supported: boolean;
@@ -42,7 +41,7 @@ function extractUniqueLocalRoots(rawResult: unknown): readonly string[] {
     }
     let localPath: string;
     try {
-      localPath = realpathSafe(fileURLToPath(uri));
+      localPath = realpathSafe(decodeLocalPathOrFileUri(uri));
     } catch {
       continue;
     }
@@ -119,7 +118,7 @@ export class RootsManager {
     if (roots.length > 1) {
       throw new ContractError(
         ERROR_CODES.WORKSPACE_AMBIGUOUS,
-        `宿主存在多个不同的工作区根目录（${roots.length} 个），请显式指定 projectPath。`,
+        `宿主存在多个不同的工作区根目录（${roots.length} 个），无法自动推断目标工作区；请显式传入 projectPath（或 projectId，复挂已有工作树时可传 workspace:{mode:"reuse",workspaceId}）。`,
         {
           reason: 'multiple_local_roots',
           details: { candidates: roots },

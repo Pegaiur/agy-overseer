@@ -83,6 +83,12 @@ export function buildDeliveredMetaBindingPatch(
   if (typeof meta.deliveredPeerGuide === 'boolean') {
     patch['deliveredPeerGuide'] = meta.deliveredPeerGuide;
   }
+  if (
+    Array.isArray(meta.deliveredOmittedImagePaths) &&
+    meta.deliveredOmittedImagePaths.length > 0
+  ) {
+    patch['deliveredOmittedImagePaths'] = [...meta.deliveredOmittedImagePaths];
+  }
   return Object.keys(patch).length > 0 ? patch : null;
 }
 

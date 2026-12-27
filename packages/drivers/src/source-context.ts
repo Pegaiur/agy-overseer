@@ -27,6 +27,21 @@ import {
   type ReplyPostLike,
 } from './source-context-helpers.ts';
 
+import {
+  buildWorkspaceCoordAnchorLine,
+  resolveOmittedImagesNoteForTurn,
+  type WorkspaceCoordAnchor,
+} from './source-context-notes.ts';
+
+export {
+  OMITTED_IMAGES_SECTION_HEADER,
+  buildOmittedImagesNoteSection,
+  buildWorkspaceCoordAnchorLine,
+  normalizeOmittedImagePaths,
+  sanitizeInlinePathForPrompt,
+  type WorkspaceCoordAnchor,
+} from './source-context-notes.ts';
+
 export {
   normalizeEntryPaths,
   type DeliveryContextLike,
@@ -65,6 +80,9 @@ export interface PrepareCaseContextInput {
   readonly omitEntryPaths?: boolean;
   readonly isDelta?: boolean;
   readonly previouslyDeliveredEntryPaths?: readonly string[];
+  readonly omittedImagePaths?: readonly string[];
+  readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
   readonly omitStaticGuides?: boolean;
   readonly omitDeliveryPatchBody?: boolean;
   readonly deltaHeader?: string;
@@ -81,6 +99,7 @@ export interface PreparedCaseContextResult {
   readonly incomplete: boolean;
   readonly deliveredReplyPostIds: readonly number[];
   readonly deliveredEntryPaths?: readonly string[];
+  readonly deliveredOmittedImagePaths?: readonly string[];
   readonly pendingDeliveryMeta: DeliveredContextMetadata;
 }
 
@@ -135,11 +154,16 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
   const gaps: string[] = [];
   let incomplete = false;
 
-  // 1. 协作元信息
+  // 1. 协作元信息（首轮附带 1 行纯指针工作区坐标锚点，delta 省略不重复）
   const metaParts = [`caseId=${input.caseRecord.caseId}`];
   if (input.caseRecord.template) metaParts.push(`template=${input.caseRecord.template}`);
   if (input.caseRecord.segment !== undefined) metaParts.push(`segment=${input.caseRecord.segment}`);
-  sections.push(`[协作上下文] ${metaParts.join(' · ')}`);
+  const coordAnchorLine = !input.isDelta ? buildWorkspaceCoordAnchorLine(input.workspaceAnchor) : null;
+  sections.push(
+    coordAnchorLine
+      ? `[协作上下文] ${metaParts.join(' · ')}\n${coordAnchorLine}`
+      : `[协作上下文] ${metaParts.join(' · ')}`,
+  );
 
   // 1b. 只读任务边界声明（提醒避免文件修改与需审批命令）
   if (input.access === 'read') {
@@ -181,6 +205,14 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
   if (entryPathsRendered) {
     sections.push(`[必读契约与入口]\n${normalizedEntryPaths.join('\n')}`);
   }
+
+  // 5b. [未附图片附件说明]（不支持图片驱动的诚实披露；绝不混入 entryPaths，delta 按已交付集合去重）
+  const omittedImgNote = resolveOmittedImagesNoteForTurn({
+    omittedImagePaths: input.omittedImagePaths,
+    isDelta: input.isDelta,
+    previouslyDeliveredOmittedImagePaths: input.previouslyDeliveredOmittedImagePaths,
+  });
+  if (omittedImgNote.section) sections.push(omittedImgNote.section);
 
   // 6. 静态指南
   if (!input.omitStaticGuides && Array.isArray(input.staticGuides) && input.staticGuides.length > 0) {
@@ -327,10 +359,12 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
   const deliveredReplyPostIds = [...deliveredReplyPostIdsSet].sort((a, b) => a - b);
   // 仅在本轮实际渲染了 [必读契约与入口] 时记账 deliveredEntryPaths；显式 omitEntryPaths 严禁误记账
   const deliveredEntryPaths = entryPathsRendered ? normalizedEntryPaths : undefined;
+  const deliveredOmittedImagePaths = omittedImgNote.rendered ? omittedImgNote.normalized : undefined;
 
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...(deliveredReplyPostIds.length > 0 ? { deliveredReplyPostIds } : {}),
     ...(deliveredEntryPaths ? { deliveredEntryPaths } : {}),
+    ...(deliveredOmittedImagePaths ? { deliveredOmittedImagePaths } : {}),
   };
 
   return {
@@ -342,6 +376,7 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
     incomplete,
     deliveredReplyPostIds,
     deliveredEntryPaths,
+    deliveredOmittedImagePaths,
     pendingDeliveryMeta,
   };
 }
@@ -670,6 +705,11 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
       ? { deliveredPeerGuide: caseRes.pendingDeliveryMeta.deliveredPeerGuide }
       : typeof input.existingPendingMeta?.deliveredPeerGuide === 'boolean'
         ? { deliveredPeerGuide: input.existingPendingMeta.deliveredPeerGuide }
+        : {}),
+    ...(caseRes?.pendingDeliveryMeta.deliveredOmittedImagePaths
+      ? { deliveredOmittedImagePaths: caseRes.pendingDeliveryMeta.deliveredOmittedImagePaths }
+      : input.existingPendingMeta?.deliveredOmittedImagePaths
+        ? { deliveredOmittedImagePaths: input.existingPendingMeta.deliveredOmittedImagePaths }
         : {}),
   };
 

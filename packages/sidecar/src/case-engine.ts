@@ -406,6 +406,8 @@ export class CaseEngine {
           req,
           instanceId: this.#instanceId,
           store: this.#store,
+          drivers: this.#drivers,
+          peerInline: this.#peerInline,
           runsDir: this.#runsDir,
           worktreesDir: this.#worktreesDir,
           worktreeManager: this.#worktreeManager,

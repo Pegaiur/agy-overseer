@@ -16,6 +16,7 @@ import {
   prepareCaseContext,
   wrapSourceContextSections,
   type StaticGuideInput,
+  type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
 import type { PostView, StoreHandle } from '@ovsr/store';
 import {
@@ -210,6 +211,8 @@ export function buildMultiMemberPromptBundle(params: {
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
   readonly access?: 'read' | 'write';
+  readonly supportsImages?: boolean;
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
 }): PreparedPromptBundle & { readonly skipCaseSourceRun?: boolean } {
   const { store } = params;
   // B1 显式 Worker 盲审隔离上下文（不依赖外部视图 hidden 标志！）
@@ -254,10 +257,17 @@ export function buildMultiMemberPromptBundle(params: {
     params.plan?.independentReview ?? config['independentReview'] === true;
 
   const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
-  // ask_reply 瘦身：严禁向答疑子 Run 重复复制父案图片附件（避免流量浪费或触发非图驱动拦截）
-  const effectiveImagePaths = isAskReply
+  // ask_reply（含轮内子 Run）瘦身：严禁复制父图片或注入未附图片说明；非 ask_reply 按实探 supportsImages 决定透传或诚实披露
+  const isAskReplyTurn = isAskReply || isInlineChild;
+  const candidateImagePaths = isAskReplyTurn
     ? undefined
     : (readStringArray(config['imagePaths']) ?? params.imagePaths);
+  const attachImages = params.supportsImages !== false;
+  const effectiveImagePaths = attachImages ? candidateImagePaths : undefined;
+  const omittedImagePaths =
+    !isAskReplyTurn && !attachImages && candidateImagePaths && candidateImagePaths.length > 0
+      ? candidateImagePaths
+      : undefined;
   const effectiveScope = readStringArray(config['scope']) ?? params.scope;
 
   const member = params.plan?.members.find((m) => m.id === params.memberId);
@@ -378,6 +388,8 @@ export function buildMultiMemberPromptBundle(params: {
     staticGuides,
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
+    ...(omittedImagePaths ? { omittedImagePaths } : {}),
+    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
     runsDir: params.runsDir,
     ...(typeof priorityReplyPostId === 'number' ? { priorityReplyPostId } : {}),
     ...(isAskReply ? { omitBrief: true } : {}),
@@ -391,6 +403,9 @@ export function buildMultiMemberPromptBundle(params: {
           omitDeliveryPatchBody,
           ...(deltaChain?.previouslyDeliveredEntryPaths
             ? { previouslyDeliveredEntryPaths: deltaChain.previouslyDeliveredEntryPaths }
+            : {}),
+          ...(deltaChain?.previouslyDeliveredOmittedImagePaths
+            ? { previouslyDeliveredOmittedImagePaths: deltaChain.previouslyDeliveredOmittedImagePaths }
             : {}),
         }
       : {}),

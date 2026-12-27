@@ -61,6 +61,7 @@ export interface ResumeDeltaChain {
   readonly seenReplyPostIds: ReadonlySet<number>;
   readonly deliveredSourceKeys: ReadonlySet<string>;
   readonly previouslyDeliveredEntryPaths?: readonly string[];
+  readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
   readonly hasDeliveredPeerGuide: boolean;
 }
 
@@ -583,6 +584,7 @@ export function collectResumeDeltaChain(params: {
   const seenReplyPostIds = new Set<number>();
   const deliveredSourceKeys = new Set<string>();
   let previouslyDeliveredEntryPaths: readonly string[] | undefined;
+  let previouslyDeliveredOmittedImagePaths: readonly string[] | undefined;
   let hasDeliveredPeerGuide = false;
   let resolvedCaseDetail: CaseDetailView | null | undefined =
     params.caseDetail !== undefined ? params.caseDetail : undefined;
@@ -612,6 +614,14 @@ export function collectResumeDeltaChain(params: {
       );
       if (entries.length > 0) {
         previouslyDeliveredEntryPaths = entries;
+      }
+    }
+    if (!previouslyDeliveredOmittedImagePaths && Array.isArray(b['deliveredOmittedImagePaths'])) {
+      const omitted = (b['deliveredOmittedImagePaths'] as unknown[]).filter(
+        (x): x is string => typeof x === 'string' && x.trim().length > 0,
+      );
+      if (omitted.length > 0) {
+        previouslyDeliveredOmittedImagePaths = omitted;
       }
     }
 
@@ -649,6 +659,7 @@ export function collectResumeDeltaChain(params: {
     seenReplyPostIds,
     deliveredSourceKeys,
     ...(previouslyDeliveredEntryPaths ? { previouslyDeliveredEntryPaths } : {}),
+    ...(previouslyDeliveredOmittedImagePaths ? { previouslyDeliveredOmittedImagePaths } : {}),
     hasDeliveredPeerGuide,
   };
 }

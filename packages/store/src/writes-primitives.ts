@@ -37,6 +37,7 @@ export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
   'deliveredSourceMode',
   'deliveredEntryPaths',
   'deliveredPeerGuide',
+  'deliveredOmittedImagePaths',
 ]);
 
 /** 剥离仅允许在 prompt 实际投递确认后落账的 delivered* 元数据键（纵深防早写泄漏）。 */

@@ -13,8 +13,6 @@ import {
   buildHermesWorkerEnv,
   classifyProbeStopError,
   probeHermesCli,
-  probeWorkspace,
-  realpathSafe,
   resolveHermesExecutable,
   resolveHermesMemoryKey,
   spawnManagedProcess,
@@ -40,7 +38,7 @@ import {
   assembleDriverPromptAndDeliveryMeta,
   createImmediateBlockedHandle,
   resolveDriverSourceContext,
-  resolveWorktreeOriginCheckout,
+  resolveDriverTargetCheckout,
 } from './driver-source-context.ts';
 import type { SourceRunRecordLike } from './source-context.ts';
 import type { DriverAdapter, DriverRunHandle } from './types.ts';
@@ -153,24 +151,13 @@ export function createHermesAcpDriver(options: HermesAcpDriverOptions = {}): Dri
 
     async start(context: DriverStartContextPort): Promise<DriverRunHandle> {
       const workspaceDir = context.worktree?.worktreeCwd ?? context.cwd ?? process.cwd();
-      const requestedSourceRunId = nonEmpty(context.sourceRunId) ?? undefined;
-
-      // 1. 计算检出坐标（承接 context.checkoutKey 供 memoryKey 4 域计算）并解析统一来源上下文
-      let targetCheckoutRoot = realpathSafe(workspaceDir);
-      let targetCheckoutKey: string | undefined = nonEmpty(context.checkoutKey) ?? undefined;
-      if (context.worktree) {
-        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
-        targetCheckoutRoot = origin.checkoutRoot;
-        targetCheckoutKey = origin.checkoutKey;
-      } else if (requestedSourceRunId) {
-        try {
-          const probed = await probeWorkspace(workspaceDir, { platform });
-          targetCheckoutRoot = probed.checkoutRoot;
-          targetCheckoutKey = targetCheckoutKey ?? probed.checkoutKey;
-        } catch {
-          // 忽略 git 探测异常
-        }
-      }
+      // 1. 三驱动共享检出坐标推导（承接 context.checkoutKey 供 memoryKey 4 域计算，含非 Git 显式 cwdRel 回溯）并解析统一来源上下文
+      const { targetCheckoutRoot, targetCheckoutKey } = await resolveDriverTargetCheckout({
+        context,
+        workspaceDir,
+        platform,
+        initialCheckoutKey: nonEmpty(context.checkoutKey) ?? undefined,
+      });
 
       const sourceCtx = resolveDriverSourceContext({
         driverId: 'hermes-acp',

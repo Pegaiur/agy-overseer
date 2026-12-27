@@ -72,6 +72,7 @@ const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredReplyPostIds',
   'deliveredEntryPaths',
   'deliveredPeerGuide',
+  'deliveredOmittedImagePaths',
 ]);
 
 export interface CodexObservedState {
@@ -265,12 +266,36 @@ function collectCandidateRoots(proj: DesktopProjectCandidate): readonly string[]
   return roots;
 }
 
+function extractRootVolumeKey(normFoldedPath: string): string | null {
+  const driveMatch = /^([a-z]):(?:\/|$)/.exec(normFoldedPath);
+  if (driveMatch) return `drive:${driveMatch[1]!}`;
+  const uncMatch = /^\/\/([^/]+)\/([^/]+)/.exec(normFoldedPath);
+  if (uncMatch) return `unc:${uncMatch[1]!}/${uncMatch[2]!}`;
+  if (normFoldedPath.startsWith('/')) return 'posix';
+  return null;
+}
+
+function hasExplicitCrossDriveRootEvidence(
+  candidate: DesktopProjectCandidate,
+  normCwd: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const cwdVolume = extractRootVolumeKey(normCwd);
+  if (!cwdVolume) return false;
+  const candidateRoots = collectCandidateRoots(candidate);
+  if (candidateRoots.length === 0) return false;
+  const rootVolumes = candidateRoots
+    .map((r) => extractRootVolumeKey(foldPathKey(normalizeWinPath(r), platform).replace(/\/+$/, '')))
+    .filter((v): v is string => v !== null);
+  return rootVolumes.length > 0 && !rootVolumes.includes(cwdVolume);
+}
+
 /**
  * 新持久线程项目匹配优先级：
  * 1. 显式项目名 / ID 匹配（explicitProject）；
  * 2. 精确根目录匹配（遍历项目全部 roots[] / root / rootPath / cwd / path）；
  * 3. 最长祖先根目录匹配（Windows 大小写折叠）；
- * 4. 推导目录名兜底匹配（fallbackProjectName）：仅在前三步均未命中且命中唯一项目时兜底，防跨盘同名误配。
+ * 4. 推导目录名兜底匹配（fallbackProjectName）：仅在前三步均未命中、命中唯一项目且不存在明确异盘根证据时兜底，防跨盘同名误配。
  */
 export function matchDesktopProject(
   projects: readonly DesktopProjectCandidate[],
@@ -330,7 +355,10 @@ export function matchDesktopProject(
         (typeof p.name === 'string' && p.name.trim().toLowerCase() === lowerFallback),
     );
     if (matchedByName.length === 1) {
-      return matchedByName[0]!;
+      const candidate = matchedByName[0]!;
+      if (!hasExplicitCrossDriveRootEvidence(candidate, normCwd, platform)) {
+        return candidate;
+      }
     }
   }
 

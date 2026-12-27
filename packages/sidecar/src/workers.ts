@@ -26,6 +26,7 @@ import {
   type WorkersConfigSnapshot,
 } from '@ovsr/protocol';
 import type { DriverRegistry } from '@ovsr/drivers';
+import { hasReliableInlinePeerCapabilities } from './peer-inline-helpers.ts';
 
 export const MAX_WORKERS_CONFIG_BYTES = 1024 * 1024; // 1 MiB
 
@@ -253,12 +254,27 @@ export class WorkersConfigLoader {
     const workers: WorkerCatalogEntry[] = sorted.map((w) => {
       const hasAdapter = drivers.hasAdapter(w.adapter);
       const probe = probeMap[w.adapter];
-      const available = hasAdapter && (probe ? probe.available : true);
+      const eff =
+        hasAdapter && typeof drivers.resolveEffectiveCapabilities === 'function'
+          ? drivers.resolveEffectiveCapabilities(w.adapter, probe ? { probeResult: probe } : {})
+          : null;
+      const baseCaps = eff?.capabilities ?? narrowDriverCapabilities(w.capabilities, probe?.capabilities);
+      const effectiveInlinePeer = w.inlinePeer && hasReliableInlinePeerCapabilities(baseCaps);
+      const effectiveCaps: DriverStaticCapabilities = Object.freeze({
+        ...baseCaps,
+        inlinePeer: effectiveInlinePeer,
+      });
+      const available =
+        hasAdapter &&
+        (probe ? probe.available : true) &&
+        (eff ? eff.reason !== 'driver_unavailable' : true);
       const unavailableReason = !hasAdapter
         ? 'driver_not_registered'
         : probe && !probe.available
           ? (probe.reason ?? 'driver_unavailable')
-          : null;
+          : eff && eff.reason === 'driver_unavailable'
+            ? (eff.unsatisfied[0] ?? 'driver_unavailable')
+            : null;
       return {
         id: w.id,
         builtin: w.builtin,
@@ -272,8 +288,8 @@ export class WorkersConfigLoader {
         purposeHint: w.purposeHint,
         enabled: w.enabled,
         memoryScope: w.memoryScope,
-        inlinePeer: w.inlinePeer,
-        capabilities: w.capabilities,
+        inlinePeer: effectiveInlinePeer,
+        capabilities: effectiveCaps,
         available,
         unavailableReason,
       };

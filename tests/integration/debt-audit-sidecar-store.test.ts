@@ -611,12 +611,13 @@ test('非盲 consult 活跃同侪期间 ask_reply 返 ask_human 延迟落账，�
   }
 });
 
-test('handover 目标驱动能力预检：Case 携带 imagePaths 且目标驱动缺 supportsImages 时阻断交接并落 waiting', async () => {
+test('handover 目标驱动无图能力：Case 携带 imagePaths 交接至不支持图片驱动时按能力剥离并诚实披露', async () => {
   const dir = makeTempDir('ovsr-ho-cap-');
   const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
   const signals = createSignalsStore(path.join(dir, 'signals'));
 
   const startedMembers: string[] = [];
+  const seenByMember = new Map<string, { images?: unknown; imagePaths?: unknown; rawPrompt?: string }>();
   const drivers: DriverRegistryPort = {
     hasAdapter: () => true,
     disposeAll: async () => {},
@@ -626,13 +627,21 @@ test('handover 目标驱动能力预检：Case 携带 imagePaths 且目标驱动
       async start(ctx) {
         const rd = store.queryRunDetail(ctx.runId, 'internal_gather')!;
         startedMembers.push(rd.memberId);
+        seenByMember.set(rd.memberId, {
+          images: ctx.images,
+          imagePaths: ctx.imagePaths,
+          rawPrompt: ctx.rawPrompt,
+        });
         return {
           runId: ctx.runId,
           capabilities: { stop: 'process' },
           endTurnReceived: false,
           wait: async () => ({
             status: 'completed',
-            reportText: '交接给目标\n```ovsr-action\n{"action":"handover","to":"m2","nextStep":"继续处理"}\n```',
+            reportText:
+              rd.memberId === 'm1'
+                ? '交接给目标\n```ovsr-action\n{"action":"handover","to":"m2","nextStep":"继续处理"}\n```'
+                : '已基于文本继续处理\n```ovsr-action\n{"action":"complete"}\n```',
           }),
           stop: async () => CLEAN_STOP_EVIDENCE,
           dispose: async () => {},
@@ -698,10 +707,12 @@ test('handover 目标驱动能力预检：Case 携带 imagePaths 且目标驱动
       },
     });
 
-    await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
-    const st = store.queryCaseStatus(started.caseId)!;
-    assert.equal(st.exit?.reason, 'capability_unsupported');
-    assert.deepEqual(startedMembers, ['m1'], '目标 m2 缺 supportsImages 时绝不可派发运行');
+    await waitUntil(() => startedMembers.includes('m2') && store.queryCaseStatus(started.caseId)?.state !== 'running');
+    assert.ok(startedMembers.includes('m1') && startedMembers.includes('m2'), '无图能力目标席 m2 应放行交接');
+    assert.ok(Array.isArray(seenByMember.get('m1')?.images), 'm1 支持图片应正常透传');
+    assert.equal(seenByMember.get('m2')?.images, undefined, 'm2 必须剥离 images');
+    assert.equal(seenByMember.get('m2')?.imagePaths, undefined, 'm2 必须剥离 imagePaths');
+    assert.ok(seenByMember.get('m2')?.rawPrompt?.includes('[未附图片附件说明]'), 'm2 必须诚实披露未附图片说明');
     assert.equal(engine.getRuntimeCounts().pendingHandovers, 0);
   } finally {
     await engine.disposeAll();

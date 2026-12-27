@@ -43,6 +43,7 @@ import {
   writeDoneSignalSafe,
 } from './engine-helpers.ts';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
+import { assertHandoverTargetCapabilities } from './image-delivery-policy.ts';
 import { resolveOutcomeSettlement } from './settlement-diagnostics.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
@@ -539,36 +540,19 @@ export async function settleMultiMemberRun(params: {
           } else {
             try {
               const hoCaseDetail = store.queryCaseDetailAllPosts(ho.caseId, { viewer: 'internal_gather' })!;
-              // handover 目标驱动能力预检（含 worktree/reuse 写能力与 imagePaths 图片能力）
-              if (drivers.resolveEffectiveCapabilities) {
-                const wsCfg = hoCaseDetail.config['workspace'] as Record<string, unknown> | undefined;
-                const wsMode = typeof wsCfg?.['mode'] === 'string' ? wsCfg['mode'] : undefined;
-                const wsRow = ho.workspaceId ? store.queryWorkspace(ho.workspaceId) : null;
-                const needsWorktree =
-                  ho.access === 'write' &&
-                  (wsMode === 'worktree' || (wsMode === 'reuse' && wsRow?.kind === 'worktree') || wsRow?.kind === 'worktree');
-                const hasImages =
-                  Array.isArray(hoCaseDetail.config['imagePaths']) &&
-                  (hoCaseDetail.config['imagePaths'] as unknown[]).length > 0;
-                const requiredCaps = {
-                  ...(needsWorktree ? { supportsWorktree: true as const } : {}),
-                  ...(hasImages ? { supportsImages: true as const } : {}),
-                };
-                if (Object.keys(requiredCaps).length > 0) {
-                  const probeRes = drivers.probe ? await drivers.probe(ho.toMember.adapter) : undefined;
-                  const eff = drivers.resolveEffectiveCapabilities(ho.toMember.adapter, {
-                    ...(probeRes ? { probeResult: probeRes } : {}),
-                    required: requiredCaps,
-                  });
-                  if (!eff.ok) {
-                    throw new ContractError(
-                      eff.reason === 'driver_unavailable' ? ERROR_CODES.DRIVER_UNAVAILABLE : ERROR_CODES.UNSUPPORTED,
-                      `交接目标成员 ${ho.toMember.id} 驱动 ${ho.toMember.adapter} 不满足能力要求：${eff.unsatisfied.join(', ')}`,
-                      { reason: eff.reason ?? 'capability_unsupported' },
-                    );
-                  }
-                }
-              }
+              // handover 目标驱动能力复核（保留可用性与 worktree 写能力强检；图片按目标实探能力剥离披露，不再整单拒收）
+              const wsCfg = hoCaseDetail.config['workspace'] as Record<string, unknown> | undefined;
+              const wsMode = typeof wsCfg?.['mode'] === 'string' ? wsCfg['mode'] : undefined;
+              const wsRow = ho.workspaceId ? store.queryWorkspace(ho.workspaceId) : null;
+              const needsWorktree =
+                ho.access === 'write' &&
+                (wsMode === 'worktree' || (wsMode === 'reuse' && wsRow?.kind === 'worktree') || wsRow?.kind === 'worktree');
+              await assertHandoverTargetCapabilities({
+                adapter: ho.toMember.adapter,
+                memberId: ho.toMember.id,
+                needsWorktree,
+                drivers,
+              });
 
               const hoTc: ProtocolTurnContext = {
                 stage: ho.stage,

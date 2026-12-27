@@ -16,7 +16,6 @@ import {
   classifyProbeStopError,
   foldPathKey,
   isStopEvidenceSettled,
-  probeWorkspace,
   realpathSafe,
   resolveExecutable,
   spawnManagedProcess,
@@ -42,10 +41,9 @@ import {
   assembleDriverPromptAndDeliveryMeta,
   createImmediateBlockedHandle,
   resolveDriverSourceContext,
-  resolveWorktreeOriginCheckout,
+  resolveDriverTargetCheckout,
 } from './driver-source-context.ts';
 import type { SourceRunRecordLike } from './source-context.ts';
-import { normalizeCwdRel } from './worktree-diff-parse.ts';
 
 export interface AgySpawnSpec {
   readonly command: string;
@@ -319,50 +317,12 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       const isResuming =
         (typeof context.resumeSessionId === 'string' && context.resumeSessionId.trim().length > 0) ||
         (typeof context.sessionId === 'string' && context.sessionId.trim().length > 0);
-      const requestedSourceRunId =
-        typeof context.sourceRunId === 'string' && context.sourceRunId.trim().length > 0
-          ? context.sourceRunId.trim()
-          : undefined;
-
-      // 1. 计算 agy-acp 检出坐标（非 worktree 且 git 不可用时按 cwdRel 层级向上还原逻辑检出根）并解析统一来源上下文
-      let targetCheckoutRoot: string;
-      let targetCheckoutKey: string | undefined;
-      if (context.worktree) {
-        const origin = resolveWorktreeOriginCheckout(context.worktree, platform);
-        targetCheckoutRoot = origin.checkoutRoot;
-        targetCheckoutKey = origin.checkoutKey;
-      } else {
-        targetCheckoutRoot = realpathSafe(workspaceDir);
-        targetCheckoutKey = undefined;
-      }
-      if (!context.worktree && requestedSourceRunId) {
-        let probed: Awaited<ReturnType<typeof probeWorkspace>> | null = null;
-        try {
-          probed = await probeWorkspace(workspaceDir, { platform });
-        } catch {
-          probed = null;
-        }
-        if (probed && probed.gitState === 'git') {
-          targetCheckoutRoot = probed.checkoutRoot;
-          targetCheckoutKey = probed.checkoutKey;
-        } else {
-          const realWs = realpathSafe(workspaceDir);
-          if (typeof context.cwdRel === 'string' && context.cwdRel.trim().length > 0 && context.cwdRel.trim() !== '.') {
-            const normRel = normalizeCwdRel(context.cwdRel);
-            if (normRel !== '.') {
-              const depth = normRel.split('/').length;
-              targetCheckoutRoot = realpathSafe(
-                path.resolve(realWs, ...Array.from({ length: depth }, () => '..')),
-              );
-            } else {
-              targetCheckoutRoot = realWs;
-            }
-          } else {
-            targetCheckoutRoot = probed?.checkoutRoot ?? realWs;
-            targetCheckoutKey = probed?.checkoutKey;
-          }
-        }
-      }
+      // 1. 三驱动共享目标检出坐标推导并解析统一来源上下文
+      const { targetCheckoutRoot, targetCheckoutKey } = await resolveDriverTargetCheckout({
+        context,
+        workspaceDir,
+        platform,
+      });
 
       const sourceCtx = resolveDriverSourceContext({
         driverId: 'agy-acp',

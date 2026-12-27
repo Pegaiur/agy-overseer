@@ -6,7 +6,11 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  WORKSPACE_PATH_SELECTOR_KEYS,
+  extractReuseWorkspaceId,
   isLegacyCompatibleCanonicalIntent,
+  isReuseWorkspaceMode,
+  resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
   type DriverCapabilitiesRequirement,
@@ -81,13 +85,6 @@ function asOptionalNumber(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   return value;
 }
-
-const WORKSPACE_PATH_SELECTOR_KEYS = [
-  'projectPath',
-  'cwd',
-  'workspacePath',
-  'targetPath',
-] as const;
 
 function readStrictOptionalSelector(
   input: Record<string, unknown>,
@@ -270,20 +267,15 @@ export class SidecarService {
     actor?: Readonly<Record<string, unknown>>,
   ): Promise<unknown> {
     const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
-    const rawWsObj =
-      input['workspace'] && typeof input['workspace'] === 'object' && !Array.isArray(input['workspace'])
-        ? (input['workspace'] as Record<string, unknown>)
-        : null;
-    const rawReuseWsId =
-      rawWsObj?.['mode'] === 'reuse' && typeof rawWsObj['workspaceId'] === 'string'
-        ? rawWsObj['workspaceId'].trim()
-        : undefined;
+    const rawWsObj = resolveEffectiveWorkspaceOption(input);
+    const rawReuseWsId = extractReuseWorkspaceId(input);
     const existingReuseWs = rawReuseWsId ? this.#store.queryWorkspace(rawReuseWsId) : null;
 
     let cwd: string;
     let explicitProjectId: string | undefined;
     let hasCallerPath = false;
     const selectors = validateWorkspaceSelectors(input);
+    const hasExplicitPath = Boolean(selectors.explicitPath || asOptionalString(sessionRoot));
     if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
       hasCallerPath = true;
       const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
@@ -296,7 +288,7 @@ export class SidecarService {
           ? existingReuseWs.lifecycle['worktreeCwd']
           : existingReuseWs.checkoutRoot;
       cwd = realpathSafe(wsCwd);
-    } else if (rawWsObj?.['mode'] === 'reuse') {
+    } else if (isReuseWorkspaceMode(input)) {
       throw new ContractError(
         ERROR_CODES.NOT_FOUND,
         `找不到待重挂的工作区：${String(rawReuseWsId)}`,
@@ -502,6 +494,7 @@ export class SidecarService {
       requestId,
       cwd,
       hasCallerPath,
+      hasExplicitPath,
       explicitProjectId,
       plan,
       inputPayload,
@@ -553,7 +546,24 @@ export class SidecarService {
       case 'start': {
         const template = asOptionalString(input['template']) ?? 'single';
         if (template === 'single' && !Array.isArray(input['members'])) {
-          return await this.#handleDispatch(input, sessionRoot, actor);
+          const effectiveWs = resolveEffectiveWorkspaceOption(input);
+          const rawCfg =
+            input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+              ? (input['config'] as Record<string, unknown>)
+              : null;
+          const hasConfigImgs =
+            rawCfg !== null &&
+            Object.prototype.hasOwnProperty.call(rawCfg, 'imagePaths') &&
+            rawCfg['imagePaths'] !== undefined;
+          const singleInput =
+            effectiveWs !== null || hasConfigImgs
+              ? {
+                  ...input,
+                  ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
+                  ...(hasConfigImgs ? { imagePaths: rawCfg['imagePaths'] } : {}),
+                }
+              : input;
+          return await this.#handleDispatch(singleInput, sessionRoot, actor);
         }
         if (
           template !== 'single' &&
@@ -568,25 +578,23 @@ export class SidecarService {
           );
         }
         const selectors = validateWorkspaceSelectors(input);
-        const wsObj =
-          input['workspace'] && typeof input['workspace'] === 'object' && !Array.isArray(input['workspace'])
-            ? (input['workspace'] as Record<string, unknown>)
-            : null;
-        const isReuse = wsObj?.['mode'] === 'reuse' && typeof wsObj['workspaceId'] === 'string';
+        const reuseWsId = extractReuseWorkspaceId(input);
+        const isReuse = reuseWsId !== undefined;
         let cwd: string;
         let explicitProjectId: string | undefined;
         let hasCallerPath = false;
+        const hasExplicitPath = Boolean(selectors.explicitPath || asOptionalString(sessionRoot));
         if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
           hasCallerPath = true;
           const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
           cwd = resolved.cwd;
           explicitProjectId = resolved.explicitProjectId;
         } else if (isReuse) {
-          const existingWs = this.#store.queryWorkspace(String(wsObj!['workspaceId']));
+          const existingWs = this.#store.queryWorkspace(reuseWsId);
           if (!existingWs) {
             throw new ContractError(
               ERROR_CODES.NOT_FOUND,
-              `找不到待重挂的工作区：${String(wsObj!['workspaceId'])}`,
+              `找不到待重挂的工作区：${reuseWsId}`,
               { reason: 'workspace_not_found' },
             );
           }
@@ -599,7 +607,7 @@ export class SidecarService {
         return await handleMultiTemplateCaseStart({
           input,
           actor,
-          resolvedWorkspace: { cwd, explicitProjectId, hasCallerPath },
+          resolvedWorkspace: { cwd, explicitProjectId, hasCallerPath, hasExplicitPath },
           store: this.#store,
           engine: this.#engine,
           drivers: this.#drivers,
