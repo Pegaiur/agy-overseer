@@ -696,8 +696,11 @@ test('8. 瀑布流可控尺寸夹具：卡片独立增高触发单 ResizeObserve
     const ui = await loadReactUiRenderers();
     cleanup = await ui.mountReactBoard({ app, doc: env.doc, win: env.win, root: env.root });
     await waitForDomCondition(
-      () => env.root.querySelector('[data-history-waterfall="true"]') !== null,
-      '渲染历史瀑布流容器',
+      () => {
+        const el = env.root.querySelector('[data-history-waterfall="true"]');
+        return el !== null && roCtrl.isObserving(el);
+      },
+      '渲染历史瀑布流容器并挂接 ResizeObserver',
     );
 
     const wf = env.root.querySelector('[data-history-waterfall="true"]')!;
@@ -722,7 +725,10 @@ test('8. 瀑布流可控尺寸夹具：卡片独立增高触发单 ResizeObserve
     rects.setRect(stage, { left: 0, top: 0, width: 380, height: 600 });
     rects.setRect(cardA2, { left: 10, top: 60, width: 360, height: 60 });
     cardA2.click();
-    await waitForDomCondition(() => env.root.querySelector('[data-popover-shell="true"]') !== null, '打开历史卡详情浮层');
+    await waitForDomCondition(
+      () => env.root.querySelector('[data-popover-shell="true"]') !== null && roCtrl.isObserving(stage),
+      '打开历史卡详情浮层并完成被动副作用挂接',
+    );
 
     const shellBefore = env.root.querySelector('[data-popover-shell="true"]')!;
     assert.equal(shellBefore.style.top, '130px');
