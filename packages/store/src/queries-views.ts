@@ -4,19 +4,27 @@ import {
   ContractError,
   ERROR_CODES,
   QUERY_VIEW_LIMIT_BOUNDS,
+  resolveExecutionSummary,
   type CaseState,
   type CaseTemplate,
+  type ExecutionSummary,
   type RunStatus,
 } from '@ovsr/protocol';
-import { decodeLocalPathOrFileUri, realpathSafe } from '@ovsr/platform';
+import { decodeLocalPathOrFileUri } from '@ovsr/platform';
 import {
   collectCaseCandidatePaths,
-  decodeAndFoldBoardPath,
   resolveBoardWorkspaceMatchPaths,
   rowMatchesWorkspacePaths,
 } from './board-cursor.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
+import {
+  queryProjectsView,
+  workspaceMatchesPathSet,
+  type ProjectsViewResult,
+  type QueryProjectsViewOptions,
+} from './queries-projects.ts';
+import { resolveCaseSelectedReportsSafe } from './queries-settlement.ts';
 import {
   ARTIFACT_DEFAULT_LIMIT,
   ARTIFACT_MAX_LIMIT,
@@ -28,23 +36,20 @@ import {
   type QueryArtifactViewResult,
 } from './queries-views-extra.ts';
 import { type VisibilityViewer } from './visibility.ts';
-import { mergeProjectGroupsByRoot } from './workspace-lookup.ts';
+import { mapRunRowToStatus } from './queries-row-mappers.ts';
 import {
-  getActivityCountsRead,
-  listProjectsRead,
   queryCaseDetailRead,
   queryCaseStatusRead,
+  queryCaseStatusWithVisibilityRead,
   queryRequestRead,
   queryRunDetailRead,
   queryRunStatusRead,
   type CaseDetailReadOptions,
   type CaseDetailView,
   type CaseStatusView,
-  type ProjectSummaryView,
   type RequestQueryView,
   type RunDetailView,
   type RunStatusView,
-  type WorkspaceView,
 } from './queries.ts';
 
 export const COMPACT_LIST_BYTE_BUDGET = 6144 as const;
@@ -313,7 +318,7 @@ export function queryListRunsView(
   const mapped = sliced.map((r) => {
     const base =
       detail === 'full'
-        ? queryRunStatusView(db, String(r['id']), viewer)!
+        ? queryRunStatusBaseView(db, String(r['id']), viewer)!
         : queryRunStatusRead(db, String(r['id']), viewer)!;
     const conversationId = (r['_case_conversation_id'] as string | null) ?? null;
     if (detail === 'full') {
@@ -525,23 +530,91 @@ export function queryCaseListView(
   };
 }
 
-/** view='status'：仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（旧持久 single 剥离历史误标）。 */
+/** 单次读取 runs 行并按需组装非临时 Codex threadId 与单源 executionSummary（list(full) 与 status 共用单次查库，保持列表不附 executionSummary）。 */
+function loadRunStatusProjection(
+  db: SqliteDatabaseLike,
+  runId: string,
+  includeExecutionSummary: false,
+): (RunStatusView & { readonly threadId?: string }) | null;
+function loadRunStatusProjection(
+  db: SqliteDatabaseLike,
+  runId: string,
+  includeExecutionSummary: true,
+): (RunStatusView & { readonly threadId?: string; readonly executionSummary: ExecutionSummary }) | null;
+function loadRunStatusProjection(
+  db: SqliteDatabaseLike,
+  runId: string,
+  includeExecutionSummary: boolean,
+):
+  | (RunStatusView & { readonly threadId?: string; readonly executionSummary?: ExecutionSummary })
+  | null {
+  const row = db
+    .prepare(`SELECT * FROM runs WHERE id = ?`)
+    .get(runId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const status = mapRunRowToStatus(row);
+  const needBinding = includeExecutionSummary || status.adapter === 'codex-gpt';
+  let threadId: string | undefined;
+  let executionSummary: ExecutionSummary | undefined;
+
+  if (needBinding) {
+    const inputJson = String(row['input_json'] ?? '{}');
+    const bindingJson = String(row['binding_json'] ?? '{}');
+    const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
+      case_id: status.caseId,
+      adapter: status.adapter,
+      input_json: inputJson,
+      binding_json: bindingJson,
+    });
+    if (status.adapter === 'codex-gpt' && !isEphemeral && typeof binding['threadId'] === 'string') {
+      const trimmed = binding['threadId'].trim();
+      if (trimmed.length > 0) threadId = trimmed;
+    }
+    if (includeExecutionSummary) {
+      executionSummary = resolveExecutionSummary({
+        adapter: status.adapter,
+        input: parseJsonObject(inputJson),
+        execution: parseJsonObject(String(row['execution_json'] ?? '{}')),
+        binding,
+      });
+    }
+  }
+
+  return {
+    ...status,
+    ...(threadId ? { threadId } : {}),
+    ...(executionSummary ? { executionSummary } : {}),
+  };
+}
+
+/** 私有基础运行状态视图：供 list(full) 复用（仅补齐非临时持久 codex-gpt 的 threadId，不附 executionSummary 防列表膨胀）。 */
+function queryRunStatusBaseView(
+  db: SqliteDatabaseLike,
+  runId: string,
+  _viewer: VisibilityViewer = 'external',
+): (RunStatusView & { readonly threadId?: string }) | null {
+  return loadRunStatusProjection(db, runId, false);
+}
+
+/** view='status'：单次查库附单源 executionSummary；仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（与 list(full) 隔离防膨胀）。 */
 export function queryRunStatusView(
   db: SqliteDatabaseLike,
   runId: string,
-  viewer: VisibilityViewer = 'external',
-): (RunStatusView & { readonly threadId?: string }) | null {
-  const status = queryRunStatusRead(db, runId, viewer);
-  if (!status) return null;
-  if (status.adapter !== 'codex-gpt') return status;
-  const row = db
-    .prepare(`SELECT case_id, adapter, input_json, binding_json FROM runs WHERE id = ?`)
-    .get(runId) as { case_id: string; adapter: string; input_json: string; binding_json: string } | undefined;
-  if (!row) return status;
-  const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, row);
-  if (isEphemeral) return status;
-  const rawTid = typeof binding['threadId'] === 'string' ? binding['threadId'].trim() : '';
-  return rawTid.length > 0 ? { ...status, threadId: rawTid } : status;
+  _viewer: VisibilityViewer = 'external',
+): (RunStatusView & { readonly threadId?: string; readonly executionSummary: ExecutionSummary }) | null {
+  return loadRunStatusProjection(db, runId, true);
+}
+
+/** view='case_status'：独立包装层复用既有盲审可见性上下文并附加同段结算权威选卷 selectedReports（不污染被 case_list 复用的 queryCaseStatusRead）。 */
+export function queryCaseStatusView(
+  db: SqliteDatabaseLike,
+  caseId: string,
+): CaseStatusView | null {
+  const loaded = queryCaseStatusWithVisibilityRead(db, caseId);
+  if (!loaded) return null;
+  const selectedReports = resolveCaseSelectedReportsSafe(db, loaded.status, loaded.vis);
+  return selectedReports !== undefined ? { ...loaded.status, selectedReports } : loaded.status;
 }
 
 /** view='detail'：经盲审过滤的完整 Run + 项目元数据。 */
@@ -562,176 +635,23 @@ export function queryRunDetailView(
   };
 }
 
-function workspaceMatchesPathSet(w: WorkspaceView, matchSet: ReadonlySet<string>): boolean {
-  if (matchSet.has(decodeAndFoldBoardPath(w.checkoutRoot))) return true;
-  if (
-    typeof w.lifecycle['sourceCheckoutRoot'] === 'string' &&
-    w.lifecycle['sourceCheckoutRoot'].length > 0 &&
-    matchSet.has(decodeAndFoldBoardPath(w.lifecycle['sourceCheckoutRoot']))
-  ) {
-    return true;
-  }
-  if (
-    typeof w.lifecycle['worktreeCwd'] === 'string' &&
-    w.lifecycle['worktreeCwd'].length > 0 &&
-    matchSet.has(decodeAndFoldBoardPath(w.lifecycle['worktreeCwd']))
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/** view='projects'：projects[] + workspaces[]，支持按 projectPath 筛选、includeActivity 附计数统计与 includeWorkers 快照。 */
-export function queryProjectsView(
-  db: SqliteDatabaseLike,
-  options?: {
-    readonly projectId?: string;
-    readonly projectPath?: string;
-    readonly includeActivity?: boolean;
-    readonly includeWorkers?: boolean;
-    readonly workersSnapshot?: Readonly<Record<string, unknown>>;
-    readonly worktreeBuffer?: Readonly<Record<string, unknown>>;
-    readonly now?: string;
-  },
-): {
-  readonly projects: readonly ProjectSummaryView[];
-  readonly workspaces: readonly WorkspaceView[];
-  readonly focusPath?: string;
-  readonly asOf?: string;
-  readonly activeRuns?: number;
-  readonly activeCases?: number;
-  readonly waitingCases?: number;
-  readonly worktreeCount?: number;
-  readonly worktreeBuffer?: Readonly<Record<string, unknown>>;
-  readonly workers?: Readonly<Record<string, unknown>>;
-} {
-  let projectGroups = mergeProjectGroupsByRoot(listProjectsRead(db));
-  const wsRows = db
-    .prepare(`SELECT * FROM workspaces ORDER BY updated_at DESC, id ASC`)
-    .all() as Array<Record<string, unknown>>;
-  let workspaces: WorkspaceView[] = wsRows.map((row) => ({
-    id: String(row['id']),
-    checkoutKey: String(row['checkout_key']),
-    checkoutRoot: String(row['checkout_root']),
-    repoKey: String(row['repo_key']),
-    kind: String(row['kind']),
-    baseCommit: (row['base_commit'] as string | null) ?? null,
-    ownerCaseId: (row['owner_case_id'] as string | null) ?? null,
-    writerRunId: (row['writer_run_id'] as string | null) ?? null,
-    lifecycle: parseJsonObject(row['lifecycle_json'] as string),
-  }));
-
-  let focusPath: string | undefined;
-  let matchSet: ReadonlySet<string> | null = null;
-  if (options?.projectPath) {
-    const localPath = decodeLocalPathOrFileUri(options.projectPath);
-    focusPath = realpathSafe(localPath);
-    const matchPaths = resolveBoardWorkspaceMatchPaths(db, { projectPath: localPath });
-    matchSet = new Set(matchPaths);
-    projectGroups = projectGroups.filter((g) =>
-      matchSet!.has(decodeAndFoldBoardPath(g.summary.projectRoot)),
-    );
-    workspaces = workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!));
-  } else if (options?.projectId) {
-    const targetPid = options.projectId;
-    projectGroups = projectGroups.filter(
-      (g) => g.summary.projectId === targetPid || g.memberProjectIds.has(targetPid),
-    );
-    const matchPaths = resolveBoardWorkspaceMatchPaths(db, { projectId: targetPid });
-    matchSet = new Set(matchPaths);
-    workspaces =
-      matchPaths.length > 0
-        ? workspaces.filter((w) => workspaceMatchesPathSet(w, matchSet!))
-        : [];
-  }
-  const projects: ProjectSummaryView[] = projectGroups.map((g) => g.summary);
-
-  let activityExtra: Record<string, unknown> = {};
-  if (options?.includeActivity) {
-    let activeRuns = 0;
-    let activeCases = 0;
-    let waitingCases = 0;
-    if (matchSet) {
-      const caseRows = db
-        .prepare(`SELECT id, state, project_root, config_json FROM cases WHERE state IN ('running', 'waiting')`)
-        .all() as Array<{ id: string; state: string; project_root: string; config_json: string | null }>;
-      for (const c of caseRows) {
-        if (collectCaseCandidatePaths(c.project_root, c.config_json).some((f) => matchSet!.has(f))) {
-          if (c.state === 'running') activeCases += 1;
-          else if (c.state === 'waiting') waitingCases += 1;
-        }
-      }
-      const runRows = db
-        .prepare(
-          `SELECT r.id, c.project_root, c.config_json, w.checkout_root, w.lifecycle_json
-           FROM runs r
-           JOIN cases c ON c.id = r.case_id
-           LEFT JOIN workspaces w ON w.id = r.workspace_id
-           WHERE r.status IN ('starting', 'running', 'stopping')`,
-        )
-        .all() as Array<{
-        id: string;
-        project_root: string;
-        config_json: string | null;
-        checkout_root: string | null;
-        lifecycle_json: string | null;
-      }>;
-      for (const r of runRows) {
-        if (
-          rowMatchesWorkspacePaths(
-            r.project_root,
-            r.config_json,
-            r.checkout_root,
-            r.lifecycle_json,
-            matchSet,
-          )
-        ) {
-          activeRuns += 1;
-        }
-      }
-    } else {
-      const counts = getActivityCountsRead(db);
-      activeRuns = counts.activeRuns;
-      activeCases = counts.activeCases;
-      waitingCases = counts.waitingCases;
-    }
-
-    const worktreeCount = workspaces.filter((w) => w.kind === 'worktree').length;
-    activityExtra = {
-      asOf: options.now ?? new Date().toISOString(),
-      activeRuns,
-      activeCases,
-      waitingCases,
-      worktreeCount,
-      worktreeBuffer: options.worktreeBuffer ?? {
-        total: worktreeCount,
-        ...(focusPath ? { focusPath } : {}),
-      },
-    };
-  }
-
-  return {
-    projects,
-    workspaces,
-    ...(focusPath ? { focusPath } : {}),
-    ...activityExtra,
-    ...(options?.includeWorkers && options.workersSnapshot ? options.workersSnapshot : {}),
-  };
-}
-
 export {
   ARTIFACT_DEFAULT_LIMIT,
   ARTIFACT_MAX_LIMIT,
   ARTIFACT_MIN_LIMIT,
   queryArtifactView,
   queryCaseDetailRead as queryCaseDetailView,
-  queryCaseStatusRead as queryCaseStatusView,
+  queryProjectsView,
   queryReconcileTargetRead,
   queryRequestRead as queryRequestView,
+  resolveCaseSelectedReportsSafe,
+  workspaceMatchesPathSet,
   type CaseDetailReadOptions,
   type CaseDetailView,
   type CaseStatusView,
+  type ProjectsViewResult,
   type QueryArtifactInput,
   type QueryArtifactViewResult,
+  type QueryProjectsViewOptions,
   type RequestQueryView,
 };

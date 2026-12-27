@@ -1,4 +1,4 @@
-// packages/ui/src/conversation-lanes.ts — 活跃跨会话平铺排序、历史根会话折叠泳道与双向钻取锚点保活
+// packages/ui/src/conversation-lanes.ts — 活跃/历史根会话单列宽卡片分组排序、默认近 2 条预览与双向钻取锚点保活
 
 import type {
   BoardCaseDetailProjection,
@@ -59,6 +59,22 @@ export interface ActiveFlatCard {
   readonly tooltip: string;
 }
 
+export interface ActiveConversationLane {
+  readonly domKey: string;
+  readonly conversationId: string | null;
+  readonly shortId: string | null;
+  readonly isCurrentConv: boolean;
+  readonly tagLabel: '本会话' | 'OVSR' | null;
+  readonly derivedTitle: string | null;
+  readonly displayTitle: string;
+  readonly tooltip: string;
+  readonly latestUpdatedAt: string;
+  readonly totalCount: number;
+  readonly pendingCount: number;
+  readonly entries: readonly ConversationLaneEntry[];
+  readonly items: readonly BoardLaneItem[];
+}
+
 export interface HistoryConversationLane {
   readonly domKey: string;
   readonly conversationId: string | null;
@@ -84,6 +100,7 @@ export interface HistoryConversationLane {
 export interface DerivedBoardLanes {
   readonly active: readonly BoardLaneItem[];
   readonly history: readonly BoardLaneItem[];
+  readonly activeLanes: readonly ActiveConversationLane[];
   readonly activeCards: readonly ActiveFlatCard[];
   readonly historyLanes: readonly HistoryConversationLane[];
   readonly totalHistoryCount: number;
@@ -260,9 +277,9 @@ function computeHistoryLaneCounts(entries: readonly ConversationLaneEntry[]): {
 }
 
 /**
- * 派生统一多列画布条目：
- * - 活跃区：跨会话平铺为 activeCards，严格按「本会话(0) → 其他 OVSR(1) → 其他记录(2)」→ entryPriorityRank(0..3) → entryUpdatedAt 倒序 → id 升序排列；
- * - 历史区：保留按根会话分组的可折叠泳道（本会话置顶 -> 非空 OVSR 按最新更新时间倒序 -> 其他记录置底）；
+ * 派生单列宽 OVSR 瀑布流泳道条目：
+ * - 活跃区：按根 conversationId 聚类为 activeLanes（本会话绝对第一 → 其他 OVSR 按组内最高紧急度与最新时间倒序 → 其他记录置底），同会话条目按 4 档紧急度与时间倒序内部顺次纵排；同步派生顺序一致的 activeCards 兼容消费点；
+ * - 历史区：按根 conversationId 聚类为 historyLanes（本会话置顶 → 非空 OVSR 按最新更新时间倒序 → 其他记录置底），每张会话卡默认展示最近 HISTORY_RECENT_WINDOW(2) 条（showAllHistory 为全展，支持单卡头折叠与卡底展开其余）；
  * - 双向钻取保活：同时合并 selected 与 detailAnchorKey 纳入 single 母 Case 保留、历史子运行展开与历史泳道自动展开保活。
  */
 export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes {
@@ -401,50 +418,109 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     }
   }
 
-  // --- 2. 活跃区跨会话平铺（本会话严格置顶 → 其他 OVSR → 其他记录，同级复用 entryPriorityRank 与更新时间倒序） ---
-  const activeMetaByDomKey = new Map<
+  // --- 2. 活跃区按根会话聚类为单列宽卡片（本会话绝对第一 → 其他 OVSR 按最高紧急度与时间倒序 → 其他记录置底） ---
+  const activeByKey = new Map<
     string,
-    {
-      readonly derivedTitle: string | null;
-      readonly labelMeta: ReturnType<typeof buildConversationLabelMeta>;
-    }
+    { conversationId: string | null; entries: ConversationLaneEntry[] }
   >();
-
-  const activeCardDrafts: ActiveFlatCard[] = activeEntries.map((entry) => {
+  for (const entry of activeEntries) {
     const convId = entryConversationId(entry);
     const domKey = toConversationDomKey(convId);
-    const isCurrentConv = convId !== null && convId === currentConvId;
-    let cached = activeMetaByDomKey.get(domKey);
-    if (!cached) {
-      const derivedTitle = deriveConvTitle(convId, true);
-      const labelMeta = buildConversationLabelMeta(convId, isCurrentConv, derivedTitle);
-      cached = { derivedTitle, labelMeta };
-      activeMetaByDomKey.set(domKey, cached);
+    let bucket = activeByKey.get(domKey);
+    if (!bucket) {
+      bucket = { conversationId: convId, entries: [] };
+      activeByKey.set(domKey, bucket);
     }
-    return Object.freeze({
-      entry,
+    bucket.entries.push(entry);
+  }
+
+  const activeGroupDrafts = [...activeByKey.entries()].map(([domKey, bucket]) => {
+    bucket.entries.sort(compareLaneEntries);
+    const isCurrentConv = bucket.conversationId !== null && bucket.conversationId === currentConvId;
+    const minPriority = entryPriorityRank(bucket.entries[0]!);
+    const pendingCount = bucket.entries.reduce(
+      (acc, entry) => (entryPriorityRank(entry) === 0 ? acc + 1 : acc),
+      0,
+    );
+    const latestUpdatedAt = bucket.entries.reduce(
+      (best, entry) =>
+        compareDescTimestamp(entryUpdatedAt(entry), entry.id, best, '') < 0
+          ? entryUpdatedAt(entry)
+          : best,
+      entryUpdatedAt(bucket.entries[0]!),
+    );
+    return {
       domKey,
-      conversationId: convId,
-      shortId: cached.labelMeta.shortId,
+      conversationId: bucket.conversationId,
       isCurrentConv,
-      tagLabel: cached.labelMeta.tagLabel,
-      derivedTitle: cached.derivedTitle,
-      displayTitle: cached.labelMeta.displayTitle,
-      tooltip: cached.labelMeta.tooltip,
-    });
+      minPriority,
+      pendingCount,
+      latestUpdatedAt,
+      entries: bucket.entries,
+    };
   });
 
-  activeCardDrafts.sort((a, b) => {
+  activeGroupDrafts.sort((a, b) => {
     const rankA = a.isCurrentConv ? 0 : a.conversationId !== null ? 1 : 2;
     const rankB = b.isCurrentConv ? 0 : b.conversationId !== null ? 1 : 2;
     if (rankA !== rankB) return rankA - rankB;
-    return compareLaneEntries(a.entry, b.entry);
+    if (a.minPriority !== b.minPriority) return a.minPriority - b.minPriority;
+    return compareDescTimestamp(a.latestUpdatedAt, a.domKey, b.latestUpdatedAt, b.domKey);
   });
 
+  const activeLanes: ActiveConversationLane[] = [];
+  const activeCardDrafts: ActiveFlatCard[] = [];
+  const flatActiveItems: BoardLaneItem[] = [];
+
+  for (const group of activeGroupDrafts) {
+    const derivedTitle = deriveConvTitle(group.conversationId, true);
+    const labelMeta = buildConversationLabelMeta(
+      group.conversationId,
+      group.isCurrentConv,
+      derivedTitle,
+    );
+    const frozenEntries = Object.freeze([...group.entries]);
+    const frozenItems = Object.freeze(frozenEntries.flatMap(flattenEntryVisibleItems));
+    flatActiveItems.push(...frozenItems);
+
+    activeLanes.push(
+      Object.freeze({
+        domKey: group.domKey,
+        conversationId: group.conversationId,
+        shortId: labelMeta.shortId,
+        isCurrentConv: group.isCurrentConv,
+        tagLabel: labelMeta.tagLabel,
+        derivedTitle,
+        displayTitle: labelMeta.displayTitle,
+        tooltip: labelMeta.tooltip,
+        latestUpdatedAt: group.latestUpdatedAt,
+        totalCount: frozenEntries.length,
+        pendingCount: group.pendingCount,
+        entries: frozenEntries,
+        items: frozenItems,
+      }),
+    );
+
+    for (const entry of frozenEntries) {
+      activeCardDrafts.push(
+        Object.freeze({
+          entry,
+          domKey: group.domKey,
+          conversationId: group.conversationId,
+          shortId: labelMeta.shortId,
+          isCurrentConv: group.isCurrentConv,
+          tagLabel: labelMeta.tagLabel,
+          derivedTitle,
+          displayTitle: labelMeta.displayTitle,
+          tooltip: labelMeta.tooltip,
+        }),
+      );
+    }
+  }
+
+  const frozenActiveLanes = Object.freeze(activeLanes);
   const activeCards = Object.freeze(activeCardDrafts);
-  const flatActive = Object.freeze(
-    activeCards.flatMap((card) => flattenEntryVisibleItems(card.entry)),
-  );
+  const flatActive = Object.freeze(flatActiveItems);
 
   // --- 3. 历史区按根会话分组为可折叠泳道 ---
   const historyByKey = new Map<
@@ -482,19 +558,12 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   });
   sortLaneGroups(historyGroupDrafts);
 
-  const firstOtherOvsrDomKey =
-    historyGroupDrafts.find((g) => !g.isCurrentConv && g.conversationId !== null)?.domKey ?? null;
-
   const historyLanes: HistoryConversationLane[] = [];
   const flatVisibleHistory: BoardLaneItem[] = [];
   let visibleHistoryEntryCount = 0;
 
   for (const group of historyGroupDrafts) {
-    const defaultMode: HistoryLaneMode = state.showAllHistory
-      ? 'all'
-      : historyGroupDrafts.length === 1 || group.isCurrentConv || group.domKey === firstOtherOvsrDomKey
-        ? 'recent'
-        : 'collapsed';
+    const defaultMode: HistoryLaneMode = state.showAllHistory ? 'all' : 'recent';
 
     const override = readLaneOverride(state.historyLaneOverrides, group.domKey);
     let mode: HistoryLaneMode = override ?? defaultMode;
@@ -561,6 +630,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   return Object.freeze({
     active: flatActive,
     history: Object.freeze(flatVisibleHistory),
+    activeLanes: frozenActiveLanes,
     activeCards,
     historyLanes: Object.freeze(historyLanes),
     totalHistoryCount: allHistoryEntries.length,

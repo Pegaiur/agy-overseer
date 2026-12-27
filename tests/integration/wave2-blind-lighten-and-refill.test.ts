@@ -621,3 +621,155 @@ test('Wave2-B6：salon_blind 正常首轮持久 seed 保留且被临时重跑替
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Wave2-P1 选卷隔离：未广播/局部公开不泄漏、原 Q 跨段补卷合法合卷、排除替代旧答卷与普通 consult 禁猜 outcome', async () => {
+  const dir = makeTempDir('ovsr-w2-p1-sel-');
+  const store = await openStore(':memory:');
+  try {
+    const ws = makeWs(dir);
+    const startBlind = (reqId: string, brief: string) =>
+      store.startMultiMemberCase({
+        requestId: reqId,
+        instanceId: 'sc-1',
+        projectId: 'proj-p1-sel',
+        projectRoot: dir,
+        frozenCwd: dir,
+        workspace: ws,
+        planInput: {
+          template: 'consult',
+          protocolVersion: PROTOCOL_VERSION,
+          brief,
+          independentReview: true,
+          maxRuns: 8,
+          members: [
+            { id: 'A', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' },
+            { id: 'B', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+          ],
+        },
+      });
+
+    const resumeRefill = (reqId: string, caseId: string, rev: number, qId: number, members: readonly ('A' | 'B')[]) =>
+      store.resumeCase({
+        requestId: reqId,
+        caseId,
+        expectedRevision: rev,
+        next: 'continue',
+        targetMembers: [...members],
+        buildReserveInput: ({ caseId: cid, segment }) => ({
+          caseId: cid,
+          segment,
+          instanceId: 'sc-1',
+          kind: 'resume',
+          stage: 'consult',
+          existingTriggerPostId: qId,
+          runs: members.map((m) => ({
+            memberId: m,
+            adapter: m === 'A' ? 'agy-acp' : 'codex-gpt',
+            purpose: 'consult',
+            access: 'read' as const,
+            inputPayload: { resumeKind: 'review' },
+            turnContext: { stage: 'consult' as const, solicitPostId: qId },
+          })),
+        }),
+      });
+    const failPartialPlan = (qId: number) => () => ({
+      transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'fault', reason: 'partial_failure', anchor: { stage: 'consult', solicitPostId: qId } }) },
+    });
+
+    // 1. 盲审未广播 & 局部公开（incomplete:true）严禁返回 selectedReports
+    const blindPart = startBlind('p1-sel-partial', 'partial blind no selectedReports');
+    const partQ = blindPart.solicitPostId!;
+    store.settleRunAndAdvanceWithSavepoint({ runId: blindPart.runIds[0]!, instanceId: 'sc-1', status: 'completed', result: { reportBytes: 111 }, reply: { refPostId: partQ, payload: { text: 'approve everything' } } });
+    const bFail = store.settleRunAndAdvanceWithSavepoint({ runId: blindPart.runIds[1]!, instanceId: 'sc-1', status: 'failed', reason: 'err_b', planAdvance: failPartialPlan(partQ) });
+    assert.equal('selectedReports' in store.queryCaseStatusView(blindPart.caseId)!, false);
+    store.resumeCase({ requestId: 'p1-sel-part-pub', caseId: blindPart.caseId, expectedRevision: bFail.revision, next: 'publish' });
+    assert.equal('selectedReports' in store.queryCaseStatusView(blindPart.caseId)!, false);
+
+    // 2. 原 Q 跨段补卷合卷（s1 A1 跨段入选 + s2 B2 补卷），普通 consult 禁猜 outcome
+    const cross = startBlind('p1-sel-cross', 'cross-segment refill');
+    const cq = cross.solicitPostId!;
+    const ca1 = store.settleRunAndAdvanceWithSavepoint({
+      runId: cross.runIds[0]!,
+      instanceId: 'sc-1',
+      status: 'completed',
+      result: { reportBytes: 210 },
+      reply: { refPostId: cq, payload: { text: 'approve', parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'approve' } } } },
+    });
+    const cb1 = store.settleRunAndAdvanceWithSavepoint({ runId: cross.runIds[1]!, instanceId: 'sc-1', status: 'failed', reason: 'err_b1', planAdvance: failPartialPlan(cq) });
+    const cb2Run = resumeRefill('p1-sel-cross-res', cross.caseId, cb1.revision, cq, ['B']).runIds![0]!;
+    const cb2 = store.settleRunAndAdvanceWithSavepoint({
+      runId: cb2Run,
+      instanceId: 'sc-1',
+      status: 'completed',
+      result: { reportBytes: 220 },
+      reply: { refPostId: cq, payload: { text: 's2 B2' } },
+      planAdvance: ({ replyPostId }) => ({
+        broadcast: {
+          kind: 'gather',
+          refPostId: cq,
+          toMembers: ['A', 'B'],
+          payload: {
+            kind: 'gather',
+            solicitPostId: cq,
+            independentReview: true,
+            replyPostIds: [ca1.replyPostId!, replyPostId!],
+            replies: [
+              { postId: ca1.replyPostId!, memberId: 'A', runId: cross.runIds[0]! },
+              { postId: replyPostId!, memberId: 'B', runId: cb2Run },
+            ],
+          },
+        },
+        transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult', solicitPostId: cq } }) },
+      }),
+    });
+    const crossView = store.queryCaseStatusView(cross.caseId)!;
+    assert.equal(crossView.segment, 2);
+    assert.deepEqual(
+      crossView.selectedReports?.map((r) => ({ memberId: r.memberId, runId: r.runId, postId: r.postId, reportBytes: r.reportBytes, outcome: r.outcome })),
+      [
+        { memberId: 'A', runId: cross.runIds[0]!, postId: ca1.replyPostId!, reportBytes: 210, outcome: undefined },
+        { memberId: 'B', runId: cb2Run, postId: cb2.replyPostId!, reportBytes: 220, outcome: undefined },
+      ],
+    );
+
+    // 3. 被替代旧答卷（kind='note', supersededReply:true）自动排除，仅保留最新 A2 + B2
+    const sup = startBlind('p1-sel-sup', 'superseded reply excluded');
+    const sq = sup.solicitPostId!;
+    const sa1 = store.settleRunAndAdvanceWithSavepoint({ runId: sup.runIds[0]!, instanceId: 'sc-1', status: 'completed', result: { reportBytes: 100 }, reply: { refPostId: sq, payload: { text: 'old A1' } } });
+    const sb1 = store.settleRunAndAdvanceWithSavepoint({ runId: sup.runIds[1]!, instanceId: 'sc-1', status: 'failed', reason: 'err', planAdvance: failPartialPlan(sq) });
+    const [sa2Run, sb2Run] = resumeRefill('p1-sel-sup-res', sup.caseId, sb1.revision, sq, ['A', 'B']).runIds as [string, string];
+    const sa2 = store.settleRunAndAdvanceWithSavepoint({ runId: sa2Run, instanceId: 'sc-1', status: 'completed', result: { reportBytes: 350 }, reply: { refPostId: sq, payload: { text: 'new A2' } } });
+    const sb2 = store.settleRunAndAdvanceWithSavepoint({
+      runId: sb2Run,
+      instanceId: 'sc-1',
+      status: 'completed',
+      result: { reportBytes: 420 },
+      reply: { refPostId: sq, payload: { text: 'new B2' } },
+      planAdvance: ({ replyPostId }) => ({
+        broadcast: {
+          kind: 'gather',
+          refPostId: sq,
+          toMembers: ['A', 'B'],
+          payload: {
+            kind: 'gather',
+            solicitPostId: sq,
+            independentReview: true,
+            replyPostIds: [sa1.replyPostId!, sa2.replyPostId!, replyPostId!],
+            replies: [
+              { postId: sa2.replyPostId!, memberId: 'A', runId: sa2Run },
+              { postId: replyPostId!, memberId: 'B', runId: sb2Run },
+            ],
+          },
+        },
+        transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult', solicitPostId: sq } }) },
+      }),
+    });
+    assert.deepEqual(
+      store.queryCaseStatusView(sup.caseId)!.selectedReports?.map((r) => r.postId),
+      [sa2.replyPostId!, sb2.replyPostId!],
+    );
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

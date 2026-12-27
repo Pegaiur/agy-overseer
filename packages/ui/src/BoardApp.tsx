@@ -32,6 +32,7 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const listPaneRef = useRef<HTMLDivElement | null>(null);
   const entryAnchorHintRef = useRef<string | null>(null);
+  const popoverRelayoutRef = useRef<(() => void) | null>(null);
 
   const hasPreviewModal = snapshot.canUpdateModelContext && snapshot.pendingContextDraft !== null;
   const hasDetailPopover = snapshot.selected !== null;
@@ -87,6 +88,9 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
             onRecordEntryAnchor={(key) => {
               entryAnchorHintRef.current = key;
             }}
+            onLayoutReflow={() => {
+              popoverRelayoutRef.current?.();
+            }}
           />
           <AnchoredDetailPopover
             snapshot={snapshot}
@@ -94,6 +98,7 @@ export function BoardApp({ controller, liveClock }: BoardAppProps) {
             stageRef={stageRef}
             listRef={listPaneRef}
             entryAnchorHintRef={entryAnchorHintRef}
+            relayoutRef={popoverRelayoutRef}
           />
         </div>
 

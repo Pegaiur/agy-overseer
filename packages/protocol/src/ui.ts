@@ -32,6 +32,13 @@ export {
 } from './salon-decisions.ts';
 
 export {
+  resolveExecutionSummary,
+  type ExecutionSpec,
+  type ExecutionSummary,
+  type ExecutionSummaryInput,
+} from './execution-summary.ts';
+
+export {
   DEFAULT_DIFF_MAX_FILES,
   DEFAULT_DIFF_MAX_LINES,
   extractDiffSectionPaths,

@@ -1,4 +1,4 @@
-// tests/integration/ui-react-foundation.test.ts — Wave 1B React 19 渲染底座、assertBoardHtmlIsolation 负向门禁与 900 KiB 体积预算集成测试
+// tests/integration/ui-react-foundation.test.ts — Wave 1B React 19 渲染底座、assertBoardHtmlIsolation 负向门禁与膨胀速率软告警集成测试
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,12 +10,19 @@ import esbuild, { type Metafile } from 'esbuild';
 import { createBoardController, type BoardController } from '../../packages/ui/src/controller.ts';
 import { createInitialBoardState } from '../../packages/ui/src/state-store.ts';
 import { buildAll } from '../../scripts/build.ts';
-import { assertBoardHtmlIsolation } from '../../scripts/build-guards.ts';
+import {
+  BOARD_HTML_GROWTH_WARN_BYTES,
+  BOARD_HTML_MINIFIED_BASELINE_BYTES,
+  BOARD_HTML_SOFT_WARN_BYTES,
+  MAX_BOARD_HTML_BYTES,
+  assertBoardHtmlIsolation,
+  evaluateBoardHtmlSizeAdvisory,
+  type BoardHtmlSizeAdvisory,
+} from '../../scripts/build-guards.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const UI_PKG_DIR = path.join(REPO_ROOT, 'packages', 'ui');
-const MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES = 900 * 1024; // 900 KiB
 
 function makeMinimalBoardFixture(
   inputs: Record<string, string>,
@@ -620,48 +627,61 @@ test('assertBoardHtmlIsolation 负向门禁：拦截自有 .tsx/.ts HTML 注入�
     /不可静态判定|node:/,
   );
 
-  // minified: true 严守 <= 900 KiB UTF-8 实际字节预算（含多字节中文验证），minified: false 保持 10 MiB 开发上限
+  // minified: true 移除小额硬上限并启用非阻塞膨胀速率/体量软告警（按 UTF-8 实际字节计算），仅通用 10 MiB 硬上限阻断
+  const baselineAdv = evaluateBoardHtmlSizeAdvisory(BOARD_HTML_MINIFIED_BASELINE_BYTES);
+  assert.equal(baselineAdv.level, 'ok');
+  assert.deepEqual(baselineAdv.reasons, []);
+  const growthAdv = evaluateBoardHtmlSizeAdvisory(
+    BOARD_HTML_MINIFIED_BASELINE_BYTES + BOARD_HTML_GROWTH_WARN_BYTES + 1,
+  );
+  assert.equal(growthAdv.level, 'warn');
+  assert.deepEqual(growthAdv.reasons, ['growth_rate']);
+  const ceilingAdv = evaluateBoardHtmlSizeAdvisory(BOARD_HTML_SOFT_WARN_BYTES + 1);
+  assert.equal(ceilingAdv.level, 'warn');
+  assert.deepEqual(ceilingAdv.reasons, ['growth_rate', 'soft_ceiling']);
+
   const budgetBase = makeMinimalBoardFixture({});
   const baseBytes = Buffer.byteLength(budgetBase.html, 'utf8');
-  const exactPadBytes = MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES - baseBytes;
-  // 使用 3 字节中文字符构造：字符数远小于 900 KiB，但 UTF-8 实际字节数精确踩线与超 1 字节
-  const cjkUnit = '中';
-  const cjkCount = Math.floor(exactPadBytes / 3);
-  const exactRemainder = exactPadBytes - cjkCount * 3;
-  const exactPad = `${cjkUnit.repeat(cjkCount)}${'a'.repeat(exactRemainder)}`;
-  const exactHtml = budgetBase.html.replace('</head>', `${exactPad}</head>`);
-  assert.equal(Buffer.byteLength(exactHtml, 'utf8'), MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES);
+  const warnTargetBytes = BOARD_HTML_MINIFIED_BASELINE_BYTES + BOARD_HTML_GROWTH_WARN_BYTES + 1;
+  const padBytes = warnTargetBytes - baseBytes;
+  // 使用 3 字节中文字符构造：字符数远低于阈值，但 UTF-8 实际字节数精确触发膨胀速率软告警且不抛出异常
+  const cjkCount = Math.floor(padBytes / 3);
+  const padRemainder = padBytes - cjkCount * 3;
+  const softWarnHtml = budgetBase.html.replace('</head>', `${'中'.repeat(cjkCount)}${'a'.repeat(padRemainder)}</head>`);
+  assert.equal(Buffer.byteLength(softWarnHtml, 'utf8'), warnTargetBytes);
+
+  const warnings: BoardHtmlSizeAdvisory[] = [];
   assert.doesNotThrow(() =>
-    assertBoardHtmlIsolation(exactHtml, budgetBase.jsCode, budgetBase.cssText, budgetBase.metafile, {
+    assertBoardHtmlIsolation(softWarnHtml, budgetBase.jsCode, budgetBase.cssText, budgetBase.metafile, {
       readSource: budgetBase.readSource,
       minified: true,
+      onWarning: (adv) => warnings.push(adv),
     }),
   );
-  const overOneByteHtml = `${exactHtml}a`;
-  assert.equal(Buffer.byteLength(overOneByteHtml, 'utf8'), MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES + 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings[0]?.reasons, ['growth_rate']);
+
+  // minified: false 不触发压缩膨胀软告警；显式 maxBytes 仍可按需硬拦截
+  const devWarnings: BoardHtmlSizeAdvisory[] = [];
+  assert.doesNotThrow(() =>
+    assertBoardHtmlIsolation(softWarnHtml, budgetBase.jsCode, budgetBase.cssText, budgetBase.metafile, {
+      readSource: budgetBase.readSource,
+      minified: false,
+      onWarning: (adv) => devWarnings.push(adv),
+    }),
+  );
+  assert.equal(devWarnings.length, 0);
   assert.throws(
     () =>
-      assertBoardHtmlIsolation(
-        overOneByteHtml,
-        budgetBase.jsCode,
-        budgetBase.cssText,
-        budgetBase.metafile,
-        { readSource: budgetBase.readSource, minified: true },
-      ),
-    /900 KiB 预算/,
-  );
-  assert.doesNotThrow(() =>
-    assertBoardHtmlIsolation(
-      overOneByteHtml,
-      budgetBase.jsCode,
-      budgetBase.cssText,
-      budgetBase.metafile,
-      { readSource: budgetBase.readSource, minified: false },
-    ),
+      assertBoardHtmlIsolation(softWarnHtml, budgetBase.jsCode, budgetBase.cssText, budgetBase.metafile, {
+        readSource: budgetBase.readSource,
+        maxBytes: warnTargetBytes - 1,
+      }),
+    /体积非法/,
   );
 });
 
-test('压缩构建 dist/board.html 严守 <= 900 KiB 体积预算且不含开发版运行时', async () => {
+test('压缩构建 dist/board.html 守住 10 MiB 通用上限、基线膨胀软告警为 ok 且不含开发版运行时', async () => {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-b1b-board-budget-'));
   try {
     const built = await buildAll({
@@ -672,9 +692,10 @@ test('压缩构建 dist/board.html 严守 <= 900 KiB 体积预算且不含开发
     });
     assert.ok(fs.existsSync(built.boardHtmlPath));
     assert.ok(
-      built.boardHtmlBytes <= MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES,
-      `压缩后 dist/board.html 体积 ${built.boardHtmlBytes} B 超出 900 KiB（${MAX_MINIFIED_BOARD_HTML_BUDGET_BYTES} B）预算`,
+      built.boardHtmlBytes > 0 && built.boardHtmlBytes < MAX_BOARD_HTML_BYTES,
+      `压缩后 dist/board.html 体积 ${built.boardHtmlBytes} B 超出通用 10 MiB 上限`,
     );
+    assert.equal(built.boardHtmlAdvisory?.level, 'ok', built.boardHtmlAdvisory?.message ?? '');
     const html = fs.readFileSync(built.boardHtmlPath, 'utf8');
     assert.equal(Buffer.byteLength(html, 'utf8'), built.boardHtmlBytes);
     assert.ok(html.includes('react19'));

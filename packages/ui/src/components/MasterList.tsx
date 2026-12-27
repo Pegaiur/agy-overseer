@@ -1,10 +1,10 @@
-// packages/ui/src/components/MasterList.tsx — 活跃跨会话多列网格、历史根会话可折叠泳道网格、同锚收起与键盘导航
+// packages/ui/src/components/MasterList.tsx — 单列宽 OVSR 瀑布流主列表（全宽冷色活跃底带 + 同 OVSR 一体单壳纵排 + 同锚收起与键盘导航）
 
 import { useMemo, type KeyboardEvent, type RefObject } from 'react';
 import type { BoardController } from '../controller.ts';
 import {
   HISTORY_RECENT_WINDOW,
-  type ActiveFlatCard,
+  type ActiveConversationLane,
   type BoardLaneItem,
   type BoardViewSnapshot,
   type ConversationLaneEntry,
@@ -13,12 +13,14 @@ import {
 import { CaseCardItem, RunCardItem } from './MasterListCards.tsx';
 import { CaseGroupCard } from './MasterListCaseGroup.tsx';
 import { ChevronIcon } from './MasterListIcons.tsx';
+import { WaterfallGrid, type WaterfallGridItem } from './WaterfallGrid.tsx';
 
 export interface MasterListProps {
   readonly snapshot: BoardViewSnapshot;
   readonly controller: BoardController;
   readonly listRef: RefObject<HTMLDivElement | null>;
   readonly onRecordEntryAnchor?: (anchorKey: string | null) => void;
+  readonly onLayoutReflow?: () => void;
 }
 
 function formatPagerLabel(
@@ -39,7 +41,7 @@ function ConversationLaneTitle({
   lane,
 }: {
   readonly lane: Pick<
-    HistoryConversationLane,
+    ActiveConversationLane | HistoryConversationLane,
     'conversationId' | 'isCurrentConv' | 'tagLabel' | 'derivedTitle' | 'displayTitle' | 'shortId' | 'tooltip'
   >;
 }) {
@@ -56,12 +58,12 @@ function ConversationLaneTitle({
         </span>
       ) : null}
       {isFallbackShortId ? (
-        <span className="ov-conv-lane-title ov-conv-fallback-id" title={lane.conversationId!}>
+        <span className="ov-unit-title ov-conv-fallback-id" title={lane.conversationId!}>
           {' · '}
           {lane.shortId}
         </span>
       ) : (
-        <span className="ov-conv-lane-title">{lane.displayTitle}</span>
+        <span className="ov-unit-title">{lane.displayTitle}</span>
       )}
       {lane.conversationId !== null && lane.derivedTitle !== null && lane.shortId ? (
         <span className="ov-chip ov-conv-short-id" title={lane.conversationId}>
@@ -77,6 +79,7 @@ export function MasterList({
   controller,
   listRef,
   onRecordEntryAnchor,
+  onLayoutReflow,
 }: MasterListProps) {
   const caseById = useMemo(
     () => new Map(snapshot.cases.map((c) => [c.caseId, c])),
@@ -145,11 +148,7 @@ export function MasterList({
   const selectedRunId = snapshot.selected?.kind === 'run' ? snapshot.selected.id : null;
   const activeAnchorKey = snapshot.selected !== null ? snapshot.detailAnchorKey : null;
 
-  const renderEntryCard = (
-    entry: ConversationLaneEntry,
-    isHistory: boolean,
-    eyebrow?: ActiveFlatCard,
-  ) => {
+  const renderEntryCard = (entry: ConversationLaneEntry, isHistory: boolean) => {
     if (entry.kind === 'case_group') {
       const caseAnchorKey = `case:${entry.caseItem.caseId}`;
       const caseSelected =
@@ -163,7 +162,6 @@ export function MasterList({
           activeAnchorKey={activeAnchorKey}
           selectedRunId={selectedRunId}
           isHistory={isHistory}
-          eyebrow={eyebrow}
           onSelectCase={() => activateCaseCard(entry.caseItem.caseId)}
           onStopCase={() => void controller.stopCase(entry.caseItem.caseId)}
           onCaseKeyDown={handleCardKeyDown({
@@ -189,7 +187,6 @@ export function MasterList({
           selected={selected}
           isAnchor={activeAnchorKey === caseAnchorKey}
           isHistory={isHistory}
-          eyebrow={eyebrow}
           onSelect={() => activateCaseCard(entry.caseItem.caseId)}
           onStop={() => void controller.stopCase(entry.caseItem.caseId)}
           onKeyDown={handleCardKeyDown({
@@ -211,7 +208,6 @@ export function MasterList({
         selected={selected}
         isAnchor={activeAnchorKey === runAnchorKey}
         isHistory={isHistory}
-        eyebrow={eyebrow}
         onSelect={() => activateRunCard(entry.run.runId)}
         onStop={() => void controller.stopRun(entry.run.runId)}
         onOpenParentCase={() => {
@@ -240,42 +236,161 @@ export function MasterList({
   const remainingCaseCount =
     totalCaseCount !== null ? Math.max(0, totalCaseCount - loadedCaseCount) : null;
 
+  const activeWaterfallItems: WaterfallGridItem[] = snapshot.lanes.activeLanes.map((lane) => ({
+    key: lane.domKey,
+    pinFirstColumn: lane.isCurrentConv,
+    node: (
+      <section
+        className={`ov-unit-card ov-active-unit-card${lane.isCurrentConv ? ' is-current-conv' : ''}`}
+        data-active-lane={lane.domKey}
+        data-current-conv={String(lane.isCurrentConv)}
+      >
+        <div className="ov-unit-head is-static">
+          <div className="ov-unit-head-top">
+            <ConversationLaneTitle lane={lane} />
+          </div>
+          <div className="ov-unit-head-sub">
+            <span className="ov-unit-stats">
+              <span className="ov-chip">{lane.totalCount} 项</span>
+              {lane.pendingCount > 0 ? (
+                <span className="ov-badge ov-tone-amber">待处置 {lane.pendingCount}</span>
+              ) : null}
+            </span>
+          </div>
+        </div>
+        <div className="ov-unit-body" data-active-lane-body={lane.domKey}>
+          {lane.entries.map((entry) => renderEntryCard(entry, false))}
+        </div>
+      </section>
+    ),
+  }));
+
+  const historyWaterfallItems: WaterfallGridItem[] = snapshot.lanes.historyLanes.map((lane) => {
+    const isExpanded = lane.mode !== 'collapsed';
+    return {
+      key: lane.domKey,
+      pinFirstColumn: lane.isCurrentConv,
+      node: (
+        <section
+          className={`ov-unit-card ov-history-unit-card${lane.isCurrentConv ? ' is-current-conv' : ''}${isExpanded ? ' is-expanded' : ' is-collapsed'}`}
+          data-history-lane={lane.domKey}
+          data-current-conv={String(lane.isCurrentConv)}
+          data-lane-mode={lane.mode}
+        >
+          <button
+            type="button"
+            className="ov-unit-head"
+            data-action="toggle-history-lane"
+            data-lane-key={lane.domKey}
+            aria-expanded={isExpanded}
+            onClick={() => controller.toggleHistoryLane(lane.domKey)}
+          >
+            <div className="ov-unit-head-top">
+              <span className="ov-unit-chevron" aria-hidden="true">
+                <ChevronIcon expanded={isExpanded} size={11} />
+              </span>
+              <ConversationLaneTitle lane={lane} />
+            </div>
+            <div className="ov-unit-head-sub">
+              <span className="ov-unit-stats">
+                <span className="ov-chip">{lane.totalCount} 项</span>
+                {lane.closedCount > 0 ? (
+                  <span className="ov-badge ov-tone-neutral">已结案 {lane.closedCount}</span>
+                ) : null}
+                {lane.completedCount > 0 ? (
+                  <span className="ov-badge ov-tone-green">完成 {lane.completedCount}</span>
+                ) : null}
+                {lane.failedOrBlockedCount > 0 ? (
+                  <span className="ov-badge ov-tone-red">异常 {lane.failedOrBlockedCount}</span>
+                ) : null}
+              </span>
+            </div>
+          </button>
+
+          {isExpanded ? (
+            <>
+              <div className="ov-unit-body" data-history-grid={lane.domKey}>
+                {lane.entries.map((entry) => renderEntryCard(entry, true))}
+              </div>
+              {lane.mode === 'recent' && lane.hiddenCount > 0 ? (
+                <button
+                  type="button"
+                  className="ov-unit-foot"
+                  data-action="expand-history-lane"
+                  data-lane-key={lane.domKey}
+                  onClick={() => controller.setHistoryLaneMode(lane.domKey, 'all')}
+                >
+                  <span>展开其余 {lane.hiddenCount} 条</span>
+                  <ChevronIcon expanded={false} size={10} />
+                </button>
+              ) : lane.mode === 'all' && lane.totalCount > HISTORY_RECENT_WINDOW ? (
+                <button
+                  type="button"
+                  className="ov-unit-foot"
+                  data-action="collapse-history-lane-recent"
+                  data-lane-key={lane.domKey}
+                  onClick={() => controller.setHistoryLaneMode(lane.domKey, 'recent')}
+                >
+                  <span>收起至最近 {HISTORY_RECENT_WINDOW} 条</span>
+                  <ChevronIcon expanded={true} size={10} />
+                </button>
+              ) : null}
+            </>
+          ) : null}
+        </section>
+      ),
+    };
+  });
+
   return (
     <div ref={listRef} className="ov-list-pane" data-pane="master-list">
       {snapshot.unknownLoadedOnly ? (
-        <div className="ov-banner ov-banner-error" data-unknown-loaded-banner="true">
-          <span>
-            已加载范围筛选中：仅显示当前已加载分页内未停稳 unknown 运行与含占位协作（绝不遍历历史分页）。
-          </span>
-          <button
-            type="button"
-            className="ov-btn ov-btn-ghost"
-            data-action="clear-unknown-loaded"
-            onClick={() => controller.toggleUnknownLoadedOnly(false)}
-          >
-            清除筛选
-          </button>
+        <div className="ov-list-banner-wrap">
+          <div className="ov-banner ov-banner-error" data-unknown-loaded-banner="true">
+            <span>
+              已加载范围筛选中：仅显示当前已加载分页内未停稳 unknown 运行与含占位协作（绝不遍历历史分页）。
+            </span>
+            <button
+              type="button"
+              className="ov-btn ov-btn-ghost"
+              data-action="clear-unknown-loaded"
+              onClick={() => controller.toggleUnknownLoadedOnly(false)}
+            >
+              清除筛选
+            </button>
+          </div>
         </div>
       ) : null}
 
-      <section className="ov-lane" data-lane="active">
+      <section className="ov-lane ov-lane-active" data-lane="active">
         <div className="ov-lane-head">
-          <h2>活跃任务与待决策（{activeEntryCount}）</h2>
+          <h2 className="ov-lane-title-active">
+            <span className="ov-pulse-dot" aria-hidden="true" />
+            <span>活跃任务与待决策（{activeEntryCount}）</span>
+          </h2>
+          {snapshot.lanes.activeLanes.length > 0 ? (
+            <span className="ov-lane-count-active">
+              {snapshot.lanes.activeLanes.length} 会话
+            </span>
+          ) : null}
         </div>
-        {snapshot.lanes.activeCards.length === 0 ? (
+        {activeWaterfallItems.length === 0 ? (
           <div className="ov-empty-box">
             {snapshot.unknownLoadedOnly
               ? '当前已加载范围内暂无未停稳占位条目。'
               : '当前筛选条件下暂无活跃任务或待决策项。'}
           </div>
         ) : (
-          <div className="ov-card-grid" data-active-grid="true">
-            {snapshot.lanes.activeCards.map((card) => renderEntryCard(card.entry, false, card))}
-          </div>
+          <WaterfallGrid
+            items={activeWaterfallItems}
+            layoutVersion={snapshot.version}
+            dataAttrName="data-active-grid"
+            onLayoutReflow={onLayoutReflow}
+          />
         )}
       </section>
 
-      <section className="ov-lane" data-lane="history">
+      <section className="ov-lane ov-lane-history" data-lane="history">
         <div className="ov-lane-head">
           <h2>
             历史记录（{visibleHistoryEntryCount}
@@ -298,93 +413,24 @@ export function MasterList({
             </button>
           ) : null}
         </div>
-        {snapshot.lanes.historyLanes.length === 0 ? (
+        {historyWaterfallItems.length === 0 ? (
           <div className="ov-empty-box">
             {snapshot.unknownLoadedOnly
               ? '当前已加载范围内暂无历史未停稳条目。'
               : '暂无历史记录。'}
           </div>
         ) : (
-          <div className="ov-conv-lane-stack">
-            {snapshot.lanes.historyLanes.map((lane) => {
-              const isExpanded = lane.mode !== 'collapsed';
-              return (
-                <div
-                  key={lane.domKey}
-                  className={`ov-conv-lane ov-history-conv-lane${lane.isCurrentConv ? ' is-current-conv' : ''}${isExpanded ? ' is-expanded' : ' is-collapsed'}`}
-                  data-history-lane={lane.domKey}
-                  data-current-conv={String(lane.isCurrentConv)}
-                  data-lane-mode={lane.mode}
-                >
-                  <button
-                    type="button"
-                    className="ov-conv-lane-toggle"
-                    data-action="toggle-history-lane"
-                    data-lane-key={lane.domKey}
-                    aria-expanded={isExpanded}
-                    onClick={() => controller.toggleHistoryLane(lane.domKey)}
-                  >
-                    <span className="ov-conv-lane-chevron" aria-hidden="true">
-                      <ChevronIcon expanded={isExpanded} size={11} />
-                    </span>
-                    <ConversationLaneTitle lane={lane} />
-                    <span className="ov-conv-lane-stats">
-                      <span className="ov-chip">{lane.totalCount} 项</span>
-                      {lane.closedCount > 0 ? (
-                        <span className="ov-badge ov-tone-neutral">已结案 {lane.closedCount}</span>
-                      ) : null}
-                      {lane.completedCount > 0 ? (
-                        <span className="ov-badge ov-tone-green">完成 {lane.completedCount}</span>
-                      ) : null}
-                      {lane.failedOrBlockedCount > 0 ? (
-                        <span className="ov-badge ov-tone-red">
-                          异常 {lane.failedOrBlockedCount}
-                        </span>
-                      ) : null}
-                    </span>
-                  </button>
-
-                  {isExpanded ? (
-                    <div className="ov-conv-lane-body">
-                      <div className="ov-card-grid" data-history-grid={lane.domKey}>
-                        {lane.entries.map((entry) => renderEntryCard(entry, true))}
-                      </div>
-                      {lane.mode === 'recent' && lane.hiddenCount > 0 ? (
-                        <div className="ov-conv-lane-foot">
-                          <button
-                            type="button"
-                            className="ov-link-btn"
-                            data-action="expand-history-lane"
-                            data-lane-key={lane.domKey}
-                            onClick={() => controller.setHistoryLaneMode(lane.domKey, 'all')}
-                          >
-                            展开其余 {lane.hiddenCount} 条
-                          </button>
-                        </div>
-                      ) : lane.mode === 'all' && lane.totalCount > HISTORY_RECENT_WINDOW ? (
-                        <div className="ov-conv-lane-foot">
-                          <button
-                            type="button"
-                            className="ov-link-btn"
-                            data-action="collapse-history-lane-recent"
-                            data-lane-key={lane.domKey}
-                            onClick={() => controller.setHistoryLaneMode(lane.domKey, 'recent')}
-                          >
-                            收起至最近 {HISTORY_RECENT_WINDOW} 条
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
+          <WaterfallGrid
+            items={historyWaterfallItems}
+            layoutVersion={snapshot.version}
+            dataAttrName="data-history-waterfall"
+            onLayoutReflow={onLayoutReflow}
+          />
         )}
       </section>
 
       {showLoadMoreRuns || showLoadMoreCases ? (
-        <div className="ov-pager">
+        <div className="ov-pager ov-list-pager">
           {showLoadMoreRuns ? (
             <button
               type="button"

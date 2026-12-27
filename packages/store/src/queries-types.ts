@@ -4,11 +4,13 @@ import type {
   BlockingBlindProjection,
   CaseState,
   CaseTemplate,
+  ExecutionSummary,
   ExitClass,
   PostKind,
   ProtocolExitEnvelope,
   RunAccess,
   RunStatus,
+  SelectedReport,
   SendState,
   StopEvidence,
 } from '@ovsr/protocol';
@@ -56,6 +58,7 @@ export interface RunStatusView {
   readonly reportPreview?: string | null;
   readonly reportPath?: string | null;
   readonly diffPath?: string | null;
+  readonly executionSummary?: ExecutionSummary;
 }
 
 export type CaseExitProjection = ProtocolExitEnvelope & {
@@ -83,6 +86,7 @@ export interface CaseStatusView {
   readonly blindReviewPending: boolean;
   readonly blockingBlind: BlockingBlindProjection;
   readonly exit: CaseExitProjection | null;
+  readonly selectedReports?: readonly SelectedReport[] | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;

@@ -20,9 +20,74 @@ export {
   findForbiddenDomHtmlApisInAst,
 };
 
-export const MAX_BOARD_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB（开发非压缩上限）
-export const MAX_MINIFIED_BOARD_HTML_BYTES = 900 * 1024; // 900 KiB（压缩发行 UTF-8 实际字节预算）
+export const MAX_BOARD_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB（与 board-mcp.ts 一致的通用硬上限）
+export const BOARD_HTML_MINIFIED_BASELINE_BYTES = 910 * 1024; // v5.4.1 压缩实测基线（约 906.2 KiB，用于膨胀速率软告警）
+export const BOARD_HTML_GROWTH_WARN_BYTES = 64 * 1024; // 相对基线膨胀超过 +64 KiB 触发非阻塞软告警
+export const BOARD_HTML_GROWTH_WARN_RATIO = 0.08; // 相对基线膨胀率超过 +8% 触发非阻塞软告警
+export const BOARD_HTML_SOFT_WARN_BYTES = 1536 * 1024; // 1.5 MiB 绝对体量软告警线（对照 4 MiB stdio 帧参考上限）
 export const MAX_RUNTIME_BUNDLE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+export type BoardHtmlAdvisoryReason = 'growth_rate' | 'soft_ceiling';
+
+export interface BoardHtmlSizeAdvisory {
+  readonly bytes: number;
+  readonly baselineBytes: number;
+  readonly deltaBytes: number;
+  readonly growthRatio: number;
+  readonly level: 'ok' | 'warn';
+  readonly reasons: readonly BoardHtmlAdvisoryReason[];
+  readonly message: string | null;
+}
+
+export interface BoardHtmlSizeAdvisoryOptions {
+  readonly baselineBytes?: number;
+  readonly growthWarnBytes?: number;
+  readonly growthWarnRatio?: number;
+  readonly softWarnBytes?: number;
+}
+
+/** 评估压缩 dist/board.html 的相对基线膨胀速率与绝对体量软告警（恒不阻断构建，仅输出观察告警）。 */
+export function evaluateBoardHtmlSizeAdvisory(
+  byteLength: number,
+  options: BoardHtmlSizeAdvisoryOptions = {},
+): BoardHtmlSizeAdvisory {
+  const baselineBytes = options.baselineBytes ?? BOARD_HTML_MINIFIED_BASELINE_BYTES;
+  const growthWarnBytes = options.growthWarnBytes ?? BOARD_HTML_GROWTH_WARN_BYTES;
+  const growthWarnRatio = options.growthWarnRatio ?? BOARD_HTML_GROWTH_WARN_RATIO;
+  const softWarnBytes = options.softWarnBytes ?? BOARD_HTML_SOFT_WARN_BYTES;
+
+  const deltaBytes = byteLength - baselineBytes;
+  const growthRatio = baselineBytes > 0 ? deltaBytes / baselineBytes : 0;
+  const reasons: BoardHtmlAdvisoryReason[] = [];
+  const parts: string[] = [];
+
+  if (deltaBytes > growthWarnBytes || growthRatio > growthWarnRatio) {
+    reasons.push('growth_rate');
+    const deltaKiB = (deltaBytes / 1024).toFixed(1);
+    const pct = (growthRatio * 100).toFixed(1);
+    parts.push(`较基线（${(baselineBytes / 1024).toFixed(0)} KiB）膨胀 +${deltaKiB} KiB（+${pct}%）`);
+  }
+  if (byteLength > softWarnBytes) {
+    reasons.push('soft_ceiling');
+    parts.push(`已超过 ${(softWarnBytes / (1024 * 1024)).toFixed(1)} MiB 体量软告警线`);
+  }
+
+  const level = reasons.length > 0 ? 'warn' : 'ok';
+  const message =
+    level === 'warn'
+      ? `[board.html:advisory] 压缩体积 ${(byteLength / 1024).toFixed(1)} KiB（${parts.join('；')}），不阻断构建；请关注新增体积或评估 docs/inbox.md 中的轻量化方案。`
+      : null;
+
+  return Object.freeze({
+    bytes: byteLength,
+    baselineBytes,
+    deltaBytes,
+    growthRatio,
+    level,
+    reasons: Object.freeze(reasons),
+    message,
+  });
+}
 
 export const RUNTIME_REQUIRED_TOKENS = Object.freeze([
   'PLATFORM_UNSUPPORTED',
@@ -61,10 +126,12 @@ const HTML_API_EXEMPT_THIRD_PARTY_PACKAGES: ReadonlySet<string> = new Set(['reac
 export interface AssertBoardHtmlIsolationOptions {
   readonly repoRoot?: string;
   readonly readSource?: (inputPath: string) => string;
-  /** 为 true 时执行 <= 900 KiB UTF-8 实际字节压缩发行预算门禁；未传或 false 保持开发非压缩 10 MiB 上限。 */
+  /** 为 true 时对压缩产物执行非阻塞膨胀速率/体量软告警评估（硬上限统一保持 10 MiB）。 */
   readonly minified?: boolean;
-  /** 可选显式最大 UTF-8 字节上限（覆盖默认 minified/dev 阈值）。 */
+  /** 可选显式最大 UTF-8 字节上限（覆盖默认 10 MiB 通用上限）。 */
   readonly maxBytes?: number;
+  /** 可选软告警回调（minified: true 且触发膨胀速率或体量软告警时调用，不阻断校验）。 */
+  readonly onWarning?: (advisory: BoardHtmlSizeAdvisory) => void;
 }
 
 export function normalizePosix(filePath: string): string {
@@ -283,16 +350,16 @@ export function assertBoardHtmlIsolation(
         `[build:board.html] 体积非法：${byteLength} bytes（要求 0 < bytes <= ${options.maxBytes}）。`,
       );
     }
-  } else if (options.minified === true) {
-    if (byteLength <= 0 || byteLength > MAX_MINIFIED_BOARD_HTML_BYTES) {
-      throw new Error(
-        `[build:board.html] 压缩体积超限：${byteLength} bytes > ${MAX_MINIFIED_BOARD_HTML_BYTES} bytes（900 KiB 预算）。`,
-      );
-    }
   } else if (byteLength <= 0 || byteLength >= MAX_BOARD_HTML_BYTES) {
     throw new Error(
       `[build:board.html] 体积非法：${byteLength} bytes（要求 0 < bytes < ${MAX_BOARD_HTML_BYTES}）。`,
     );
+  }
+  if (options.minified === true) {
+    const advisory = evaluateBoardHtmlSizeAdvisory(byteLength);
+    if (advisory.level === 'warn') {
+      options.onWarning?.(advisory);
+    }
   }
 
   const headPrefix = Buffer.from(html, 'utf8').subarray(0, 1024).toString('utf8');

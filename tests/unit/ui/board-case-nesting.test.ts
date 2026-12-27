@@ -190,7 +190,8 @@ test('选中折叠历史泳道内的折叠嵌套子 Run 自动双层保活，且
     updatedAt: '2026-12-26T00:07:00.000Z',
   });
 
-  // 默认未选中：conv-older 泳道折叠，rOlderChild 也折叠
+  // 手动折叠 conv-older 泳道且未选中时：conv-older 泳道折叠，rOlderChild 也折叠
+  const collapsedOverride = { 'conv:conv-older': 'collapsed' as const };
   const l0 = deriveBoardLanes({
     runs: [rOlderChild],
     cases: [cCurr, cOther, cOlder],
@@ -198,6 +199,7 @@ test('选中折叠历史泳道内的折叠嵌套子 Run 自动双层保活，且
     selected: null,
     conversationId: 'conv-curr',
     showAllHistory: false,
+    historyLaneOverrides: collapsedOverride,
   });
   assert.equal(l0.historyLanes.find((l) => l.domKey === 'conv:conv-older')?.mode, 'collapsed');
 
@@ -209,6 +211,7 @@ test('选中折叠历史泳道内的折叠嵌套子 Run 自动双层保活，且
     selected: { kind: 'run', id: 'r-older-child' },
     conversationId: 'conv-curr',
     showAllHistory: false,
+    historyLaneOverrides: collapsedOverride,
   });
   const olderLane = lSel.historyLanes.find((l) => l.domKey === 'conv:conv-older')!;
   assert.equal(olderLane.mode, 'recent');

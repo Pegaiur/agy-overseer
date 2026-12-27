@@ -7,15 +7,18 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   PROTOCOL_EXIT_FACT_KEYS,
+  PROTOCOL_VERSION,
+  buildProtocolExitFact,
   canonicalIntent,
   compileCasePlan,
   parseOvsrAction,
   type CaseStatusSnapshotPort,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { openStore } from '@ovsr/store';
+import { openStore, resolveCaseSelectedReportsSafe } from '@ovsr/store';
 import { buildCompactExit } from '../../packages/mcp/src/wait-validate.ts';
 import { buildSingleTemplateSettlementPlan } from '../../packages/sidecar/src/case-advance-single.ts';
+import { resolveOutcomeSettlement } from '../../packages/sidecar/src/settlement-diagnostics.ts';
 
 function makeWs(root: string): WorkspaceProbeResult {
   const norm = root.replaceAll('\\', '/');
@@ -321,6 +324,9 @@ test('Wave 2：single 恢复段（segment >= 2）有效返工落 waiting+converg
       ['close', 'resume'],
       'waiting + converged + single_completed 严禁误清空建议动作',
     );
+    const stWaitingView = store.queryCaseStatusView(s.caseId)!;
+    assert.equal(stWaitingView.selectedReports?.[0]?.kind, 'delivery');
+    assert.equal(stWaitingView.selectedReports?.[0]?.outcome, 'changed');
     assert.deepEqual(store.queryBoardCaseDetail(s.caseId)?.exit?.suggestedActions, ['close', 'resume']);
   } finally {
     store.close();
@@ -467,6 +473,320 @@ test('Wave 2：历史 exitFact 读升格不回写 SQLite（queryRequest 保原�
       assert.equal(stLegacyCnt.exit?.anchor.solicitPostId, undefined);
     } finally {
       store.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 2 P1：reportBytes 零读盘记账、status.executionSummary 与 list(full) 隔离及权威选卷矩阵', async () => {
+  // 1. resolveOutcomeSettlement：仅 artifactPath 非空且未写盘失败且有 reportText 时记录精确 UTF-8 reportBytes
+  const multiByteReport = '中文报告校验 OK\n';
+  const okSettle = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00.000Z', turnId: 't1' },
+    outcome: { status: 'completed', reportText: multiByteReport },
+    recordedStopEvidence: undefined,
+    artifactPath: 'C:/runs/r1/report.md',
+    artifactWriteFailed: false,
+    preview: 'short',
+  });
+  assert.equal(okSettle.resultPayload['reportBytes'], Buffer.byteLength(multiByteReport, 'utf8'));
+
+  const failedArtifact = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00.000Z', turnId: 't1' },
+    outcome: { status: 'completed', reportText: multiByteReport, result: { reportBytes: 999 } },
+    recordedStopEvidence: undefined,
+    artifactPath: 'C:/runs/r1/report.md',
+    artifactWriteFailed: true,
+    artifactErrorMsg: 'disk full',
+    preview: 'short',
+  });
+  assert.equal('reportBytes' in failedArtifact.resultPayload, false);
+
+  const noArtifactPath = resolveOutcomeSettlement({
+    current: { sendState: 'bound', startedAt: '2026-01-01T00:00:00.000Z', turnId: 't1' },
+    outcome: { status: 'completed', reportText: multiByteReport },
+    recordedStopEvidence: undefined,
+    artifactPath: null,
+    artifactWriteFailed: false,
+    preview: 'short',
+  });
+  assert.equal('reportBytes' in noArtifactPath.resultPayload, false);
+
+  // 2. Store 端到端选卷、status.executionSummary 与 list(full)/case_list 隔离
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-w2-p1-'));
+  const dbPath = path.join(dir, 'overseer-v4.sqlite');
+  try {
+    const store = await openStore(dbPath);
+    try {
+      // 2a. single 首段有效交付 + status.executionSummary vs list(full) 隔离
+      const s1 = store.startCase({
+        requestId: 'p1-single-ok',
+        instanceId: 'sc-p1',
+        projectId: 'proj-p1',
+        projectRoot: dir,
+        frozenCwd: dir,
+        workspace: makeWs(dir),
+        title: 'p1 single',
+        brief: 'p1 single',
+        adapter: 'codex-gpt',
+        purpose: 'implement',
+        access: 'write',
+        executionSnapshot: { model: 'gpt-5.4', effort: 'xhigh' },
+        canonicalIntent: canonicalIntent({ action: 'start', brief: 'p1 single' }),
+      });
+      store.markBeforeSend({
+        runId: s1.runId,
+        instanceId: 'sc-p1',
+        binding: {
+          requested: { model: 'gpt-5.4', effort: 'xhigh' },
+          observed: { model: 'gpt-5.4', effort: 'xhigh' },
+        },
+        turnId: 'turn-1',
+      });
+      const settledS1 = store.commitRunSettlementAndAdvance({
+        runId: s1.runId,
+        instanceId: 'sc-p1',
+        status: 'completed',
+        result: { reportBytes: 256 },
+        deliveryPayload: { summary: 'done' },
+      });
+      const runStatus = store.queryRunStatusView(s1.runId)!;
+      assert.deepEqual(runStatus.executionSummary, {
+        adapter: 'codex-gpt',
+        requested: { model: 'gpt-5.4', effort: 'xhigh' },
+        observed: { model: 'gpt-5.4', effort: 'xhigh' },
+      });
+      assert.equal('reportBytes' in runStatus, false);
+      const listFull = store.queryListRunsView({ caseId: s1.caseId, detail: 'full' });
+      assert.equal('executionSummary' in (listFull.runs[0] as unknown as Record<string, unknown>), false);
+
+      const caseStatusS1 = store.queryCaseStatusView(s1.caseId)!;
+      assert.equal(caseStatusS1.selectedReports?.length, 1);
+      assert.equal(caseStatusS1.selectedReports?.[0]?.kind, 'delivery');
+      assert.equal(caseStatusS1.selectedReports?.[0]?.runId, s1.runId);
+      assert.equal(caseStatusS1.selectedReports?.[0]?.postId, settledS1.exit.anchor.deliveryPostId);
+      assert.equal(caseStatusS1.selectedReports?.[0]?.reportBytes, 256);
+      assert.equal(caseStatusS1.selectedReports?.[0]?.outcome, undefined);
+      assert.equal(caseStatusS1.selectedReports?.[0]?.executionSummary?.observed.model, 'gpt-5.4');
+      // case_list 复用 queryCaseStatusRead，绝不附 selectedReports
+      const caseListFull = store.queryCaseListView({ projectId: 'proj-p1', detail: 'full' });
+      const listedS1 = caseListFull.cases.find((c) => c.caseId === s1.caseId)!;
+      assert.equal('selectedReports' in (listedS1 as unknown as Record<string, unknown>), false);
+    } finally {
+      store.close();
+    }
+
+    // 使用直接 SQL 构造剩余完整矩阵（双锚点回滚、全员 approve + review_unverified、single 恢复正式 review、历史缺 ID、归档 isValidDelivery:false、salon_turn）
+    const { DatabaseSync } = await import('node:sqlite');
+    const rawDb = new DatabaseSync(dbPath);
+    const now = '2026-01-01T00:00:00.000Z';
+    const approvePa = { ok: true, implicit: false, action: { action: 'complete', outcome: 'approve' } };
+    const changesPa = { ok: true, implicit: false, action: { action: 'complete', outcome: 'changes_requested' } };
+
+    try {
+      // Case A：双锚点自动返工预留失败回滚（stage='rework' 带 deliveryPostId=101, solicitPostId=102, broadcastPostId=104）
+      rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES ('case-dual-rb', 'review_loop', 'proj-p1', ?, 'Dual Anchor Rollback', 'b', '{}', '[]', 'waiting', 'budget_exhausted', 4, 1, 0, '{}', 101, 102, ?, ?)`,
+      ).run(dir, now, now);
+      rawDb.prepare(
+        `INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, result_json, status, send_state, created_at, updated_at, ended_at)
+         VALUES
+           ('run-dual-auth', 'case-dual-rb', 1, 'author', 'agy-acp', 'implement', 'write', 'sc-p1', '{}', '{}', '{}', '{}', 'completed', 'bound', ?, ?, ?),
+           ('run-dual-rev', 'case-dual-rb', 1, 'rev1', 'codex-gpt', 'review', 'read', 'sc-p1', '{}', '{"model":"gpt-5.4"}', '{"observed":{"model":"gpt-5.4","effort":"high"}}', '{}', 'completed', 'bound', ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, source_run_id, payload_json, created_at)
+         VALUES (101, 'case-dual-rb', 1, 'delivery', 'author', 'run-dual-auth', '{"effective":true,"stage":"implement"}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, to_members_json, payload_json, created_at)
+         VALUES (102, 'case-dual-rb', 1, 'question', '["rev1"]', '{"kind":"solicit","stage":"review","independentReview":true,"deliveryPostId":101}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at)
+         VALUES (103, 'case-dual-rb', 1, 'reply', 'rev1', 102, 'run-dual-rev', ?, ?)`,
+      ).run(JSON.stringify({ stage: 'review', parsedAction: changesPa }), now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, ref_post_id, payload_json, created_at)
+         VALUES (104, 'case-dual-rb', 1, 'gather', 102, ?, ?)`,
+      ).run(JSON.stringify({ kind: 'gather', solicitPostId: 102, deliveryPostId: 101, replyPostIds: [103], replies: [{ postId: 103, memberId: 'rev1', runId: 'run-dual-rev' }] }), now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (105, 'case-dual-rb', 1, 'control', 'sys:dual-rb', ?, '{}', ?)`,
+      ).run(JSON.stringify({ action: 'pause', exit: buildProtocolExitFact({ class: 'needs_ruling', reason: 'budget_exhausted', anchor: { stage: 'rework', cycle: 1, deliveryPostId: 101, solicitPostId: 102, broadcastPostId: 104 } }) }), now);
+
+      // Case B：全员 approve + review_unverified 共存（含 single 恢复正式 review 同路径，带真实交付帖 201）
+      rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES ('case-unv-app', 'single', 'proj-p1', ?, 'Single Formal Review Unverified', 'b', '{}', '[]', 'waiting', 'review_unverified', 3, 2, 2, '{}', 201, 202, ?, ?)`,
+      ).run(dir, now, now);
+      rawDb.prepare(
+        `INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, result_json, status, send_state, created_at, updated_at, ended_at)
+         VALUES
+           ('run-unv-auth', 'case-unv-app', 1, 'm1', 'agy-acp', 'implement', 'write', 'sc-p1', '{}', '{}', '{}', '{}', 'completed', 'bound', ?, ?, ?),
+           ('run-unv-r1', 'case-unv-app', 2, 'rev1', 'agy-acp', 'review', 'read', 'sc-p1', '{}', '{}', '{}', '{"reportBytes":512}', 'completed', 'bound', ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, source_run_id, payload_json, created_at)
+         VALUES (201, 'case-unv-app', 1, 'delivery', 'm1', 'run-unv-auth', '{"effective":true,"stage":"implement"}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, to_members_json, payload_json, created_at)
+         VALUES (202, 'case-unv-app', 2, 'question', '["rev1"]', '{"kind":"solicit","stage":"review","independentReview":true,"deliveryPostId":201}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at)
+         VALUES (203, 'case-unv-app', 2, 'reply', 'rev1', 202, 'run-unv-r1', ?, ?)`,
+      ).run(JSON.stringify({ stage: 'review', parsedAction: approvePa }), now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, ref_post_id, payload_json, created_at)
+         VALUES (204, 'case-unv-app', 2, 'gather', 202, ?, ?)`,
+      ).run(JSON.stringify({ kind: 'gather', solicitPostId: 202, deliveryPostId: 201, replyPostIds: [203], replies: [{ postId: 203, memberId: 'rev1', runId: 'run-unv-r1' }] }), now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (205, 'case-unv-app', 2, 'control', 'sys:unv-app', ?, '{}', ?)`,
+      ).run(JSON.stringify({ action: 'pause', exit: buildProtocolExitFact({ class: 'needs_ruling', reason: 'review_unverified', anchor: { stage: 'review', deliveryPostId: 201, solicitPostId: 202, broadcastPostId: 204 } }) }), now);
+
+      // Case C：历史仅内嵌 replies 缺 postId/runId -> 省略 selectedReports（绝不伪造 ID 或返 []）
+      rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES ('case-legacy-noid', 'consult', 'proj-p1', ?, 'Legacy Embedded No ID', 'b', '{}', '[]', 'waiting', 'consult_gathered', 2, 1, 0, '{}', 0, 301, ?, ?)`,
+      ).run(dir, now, now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, to_members_json, payload_json, created_at)
+         VALUES (301, 'case-legacy-noid', 1, 'question', '["m1"]', '{"kind":"solicit","stage":"consult"}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, ref_post_id, payload_json, created_at)
+         VALUES (302, 'case-legacy-noid', 1, 'gather', 301, '{"kind":"gather","solicitPostId":301,"replies":[{"memberId":"m1","text":"old"}]}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (303, 'case-legacy-noid', 1, 'control', 'sys:noid', ?, '{}', ?)`,
+      ).run(JSON.stringify({ action: 'pause', exit: buildProtocolExitFact({ class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult', solicitPostId: 301, broadcastPostId: 302 } }) }), now);
+
+      // Case D：v4.3.0 isValidDelivery: false 归档交付排除
+      rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES ('case-invalid-del', 'single', 'proj-p1', ?, 'Invalid Delivery v4', 'b', '{}', '[]', 'waiting', 'rework_no_change', 2, 1, 0, '{}', 0, 0, ?, ?)`,
+      ).run(dir, now, now);
+      rawDb.prepare(
+        `INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, result_json, status, send_state, created_at, updated_at, ended_at)
+         VALUES ('run-inv-1', 'case-invalid-del', 1, 'm1', 'agy-acp', 'rework', 'write', 'sc-p1', '{}', '{}', '{}', '{}', 'completed', 'bound', ?, ?, ?)`,
+      ).run(now, now, now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, source_run_id, payload_json, created_at)
+         VALUES (401, 'case-invalid-del', 1, 'delivery', 'm1', 'run-inv-1', '{"isValidDelivery":false,"stage":"rework"}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (402, 'case-invalid-del', 1, 'control', 'sys:inv-del', ?, '{}', ?)`,
+      ).run(JSON.stringify({ action: 'pause', exit: buildProtocolExitFact({ class: 'needs_ruling', reason: 'rework_no_change', anchor: { stage: 'rework', deliveryPostId: 401 } }) }), now);
+
+      // Case E：公开 salon_turn 收敛（优先级 3）
+      rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES ('case-salon-conv', 'salon', 'proj-p1', ?, 'Salon Converged', 'b', '{}', '[]', 'waiting', 'salon_converged', 3, 1, 2, '{}', 0, 0, ?, ?)`,
+      ).run(dir, now, now);
+      rawDb.prepare(
+        `INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, result_json, status, send_state, created_at, updated_at, ended_at)
+         VALUES ('run-salon-fin', 'case-salon-conv', 1, 'p2', 'agy-acp', 'consult', 'read', 'sc-p1', '{}', '{}', '{}', '{"reportBytes":333}', 'completed', 'bound', ?, ?, ?)`,
+      ).run(now, now, now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, to_members_json, payload_json, created_at)
+         VALUES (500, 'case-salon-conv', 1, 'note', '["p2"]', '{"kind":"salon_turn","stage":"salon_turn","round":2}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at)
+         VALUES (501, 'case-salon-conv', 1, 'reply', 'p2', 500, 'run-salon-fin', '{"stage":"salon_turn","round":2,"explicitComplete":true}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (502, 'case-salon-conv', 1, 'control', 'sys:salon-fin', ?, '{}', ?)`,
+      ).run(JSON.stringify({ action: 'pause', exit: buildProtocolExitFact({ class: 'converged', reason: 'salon_converged', anchor: { stage: 'salon_turn', sourceRunId: 'run-salon-fin' } }) }), now);
+
+      // Case F：历史计数式 current_v=1 / current_q=1（真实有效交付帖 601、正式评审征询 602、广播 604）仍须正确返回选卷
+      rawDb.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES ('case-counter-vq', 'single', 'proj-p1', ?, 'Legacy Counter V/Q Review', 'b', '{}', '[]', 'waiting', 'review_approved', 4, 2, 2, '{}', 1, 1, ?, ?)`,
+      ).run(dir, now, now);
+      rawDb.prepare(
+        `INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, result_json, status, send_state, created_at, updated_at, ended_at)
+         VALUES
+           ('run-cnt-auth', 'case-counter-vq', 1, 'm1', 'agy-acp', 'implement', 'write', 'sc-p1', '{}', '{}', '{}', '{}', 'completed', 'bound', ?, ?, ?),
+           ('run-cnt-rev', 'case-counter-vq', 2, 'rev1', 'codex-gpt', 'review', 'read', 'sc-p1', '{}', '{}', '{"observed":{"model":"gpt-6.3-astra","effort":"xhigh"}}', '{"reportBytes":777}', 'completed', 'bound', ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, source_run_id, payload_json, created_at)
+         VALUES (601, 'case-counter-vq', 1, 'delivery', 'm1', 'run-cnt-auth', '{"effective":true,"stage":"implement"}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, to_members_json, payload_json, created_at)
+         VALUES (602, 'case-counter-vq', 2, 'question', '["rev1"]', '{"kind":"solicit","stage":"review","independentReview":true,"deliveryPostId":601}', ?)`,
+      ).run(now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, from_member, ref_post_id, source_run_id, payload_json, created_at)
+         VALUES (603, 'case-counter-vq', 2, 'reply', 'rev1', 602, 'run-cnt-rev', ?, ?)`,
+      ).run(JSON.stringify({ stage: 'review', parsedAction: approvePa }), now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, ref_post_id, payload_json, created_at)
+         VALUES (604, 'case-counter-vq', 2, 'gather', 602, ?, ?)`,
+      ).run(JSON.stringify({ kind: 'gather', solicitPostId: 602, deliveryPostId: 601, replyPostIds: [603], replies: [{ postId: 603, memberId: 'rev1', runId: 'run-cnt-rev' }] }), now);
+      rawDb.prepare(
+        `INSERT INTO posts (id, case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+         VALUES (605, 'case-counter-vq', 2, 'control', 'sys:cnt-vq', ?, '{}', ?)`,
+      ).run(JSON.stringify({ action: 'pause', exit: buildProtocolExitFact({ class: 'converged', reason: 'review_approved', anchor: { stage: 'review', deliveryPostId: 601, solicitPostId: 602, broadcastPostId: 604 } }) }), now);
+    } finally {
+      rawDb.close();
+    }
+
+    const store2 = await openStore(dbPath);
+    try {
+      const dualView = store2.queryCaseStatusView('case-dual-rb')!;
+      assert.equal(dualView.selectedReports?.length, 1);
+      assert.equal(dualView.selectedReports?.[0]?.kind, 'reply');
+      assert.equal(dualView.selectedReports?.[0]?.postId, 103);
+      assert.equal(dualView.selectedReports?.[0]?.outcome, 'changes_requested');
+      assert.equal('reportBytes' in dualView.selectedReports![0]!, false, '历史行无 reportBytes 时省略');
+
+      const unvView = store2.queryCaseStatusView('case-unv-app')!;
+      assert.equal(unvView.exit?.reason, 'review_unverified');
+      assert.equal(unvView.selectedReports?.[0]?.outcome, 'approve');
+      assert.equal(unvView.selectedReports?.[0]?.reportBytes, 512);
+
+      const noIdView = store2.queryCaseStatusView('case-legacy-noid')!;
+      assert.equal('selectedReports' in noIdView, false, '历史缺 postId/runId 时省略 selectedReports 而非返回 []');
+
+      const invDelView = store2.queryCaseStatusView('case-invalid-del')!;
+      assert.equal('selectedReports' in invDelView, false, 'v4 isValidDelivery:false 归档交付必须排除');
+
+      const salonView = store2.queryCaseStatusView('case-salon-conv')!;
+      assert.equal(salonView.selectedReports?.length, 1);
+      assert.equal(salonView.selectedReports?.[0]?.kind, 'reply');
+      assert.equal(salonView.selectedReports?.[0]?.postId, 501);
+      assert.equal(salonView.selectedReports?.[0]?.reportBytes, 333);
+      assert.equal(salonView.selectedReports?.[0]?.outcome, undefined);
+
+      const counterView = store2.queryCaseStatusView('case-counter-vq')!;
+      assert.equal(counterView.selectedReports?.length, 1, '历史计数式 current_v/current_q 经读侧归一后必须正常返回正式评审选卷');
+      assert.equal(counterView.selectedReports?.[0]?.postId, 603);
+      assert.equal(counterView.selectedReports?.[0]?.outcome, 'approve');
+      assert.equal(counterView.selectedReports?.[0]?.reportBytes, 777);
+      assert.equal(counterView.selectedReports?.[0]?.executionSummary?.observed.model, 'gpt-6.3-astra');
+
+      // 附加读取抛错时返回 null 且绝不抛异常污染结算态
+      const throwingDb = {
+        prepare() {
+          throw new Error('simulated_db_read_failure');
+        },
+        exec() {},
+        close() {},
+      };
+      assert.equal(resolveCaseSelectedReportsSafe(throwingDb, unvView), null);
+    } finally {
+      store2.close();
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

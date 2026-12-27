@@ -12,14 +12,19 @@ import {
   type PluginProfile,
 } from '@ovsr/protocol';
 import {
+  BOARD_HTML_GROWTH_WARN_BYTES,
+  BOARD_HTML_GROWTH_WARN_RATIO,
+  BOARD_HTML_MINIFIED_BASELINE_BYTES,
+  BOARD_HTML_SOFT_WARN_BYTES,
   MAX_BOARD_HTML_BYTES,
-  MAX_MINIFIED_BOARD_HTML_BYTES,
   MAX_RUNTIME_BUNDLE_BYTES,
   RUNTIME_FORBIDDEN_TOKENS,
   RUNTIME_REQUIRED_TOKENS,
   assertBoardHtmlIsolation,
   assertNodeBundleIsolation,
+  evaluateBoardHtmlSizeAdvisory,
   normalizePosix,
+  type BoardHtmlSizeAdvisory,
 } from './build-guards.ts';
 import {
   FORBIDDEN_BUNDLE_PATHS,
@@ -32,11 +37,16 @@ import {
 import { checkVersionSync } from './version.ts';
 
 export {
+  BOARD_HTML_GROWTH_WARN_BYTES,
+  BOARD_HTML_GROWTH_WARN_RATIO,
+  BOARD_HTML_MINIFIED_BASELINE_BYTES,
+  BOARD_HTML_SOFT_WARN_BYTES,
   MAX_BOARD_HTML_BYTES,
-  MAX_MINIFIED_BOARD_HTML_BYTES,
   MAX_RUNTIME_BUNDLE_BYTES,
   assertBoardHtmlIsolation,
   assertNodeBundleIsolation,
+  evaluateBoardHtmlSizeAdvisory,
+  type BoardHtmlSizeAdvisory,
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +69,7 @@ export interface BuildArtifacts {
   readonly mcpBytes: number;
   readonly sidecarBytes: number;
   readonly boardHtmlBytes: number;
+  readonly boardHtmlAdvisory: BoardHtmlSizeAdvisory | null;
 }
 
 export interface AssembleReleaseOptions {
@@ -76,6 +87,7 @@ export interface AssembleReleaseResult {
   readonly mcpBytes: number;
   readonly sidecarBytes: number;
   readonly boardHtmlBytes: number;
+  readonly boardHtmlAdvisory: BoardHtmlSizeAdvisory | null;
 }
 
 function escapeInlineTagClose(text: string): string {
@@ -249,6 +261,7 @@ interface CompiledStaticOutputs {
   readonly mcpBytes: number;
   readonly sidecarBytes: number;
   readonly boardHtmlBytes: number;
+  readonly boardHtmlAdvisory: BoardHtmlSizeAdvisory | null;
 }
 
 async function compileStaticOutputs(
@@ -340,13 +353,17 @@ async function compileStaticOutputs(
     minified: minify,
   });
 
+  const boardHtmlBytes = Buffer.byteLength(boardHtml, 'utf8');
+  const boardHtmlAdvisory = minify ? evaluateBoardHtmlSizeAdvisory(boardHtmlBytes) : null;
+
   return {
     mcpCode,
     sidecarCode,
     boardHtml,
     mcpBytes: Buffer.byteLength(mcpCode, 'utf8'),
     sidecarBytes: Buffer.byteLength(sidecarCode, 'utf8'),
-    boardHtmlBytes: Buffer.byteLength(boardHtml, 'utf8'),
+    boardHtmlBytes,
+    boardHtmlAdvisory,
   };
 }
 
@@ -492,6 +509,7 @@ export async function assembleRelease(
     mcpBytes: outputs.mcpBytes,
     sidecarBytes: outputs.sidecarBytes,
     boardHtmlBytes: outputs.boardHtmlBytes,
+    boardHtmlAdvisory: outputs.boardHtmlAdvisory,
   };
 }
 
@@ -534,6 +552,7 @@ export async function buildAll(options: BuildOptions = {}): Promise<BuildArtifac
     mcpBytes: outputs.mcpBytes,
     sidecarBytes: outputs.sidecarBytes,
     boardHtmlBytes: outputs.boardHtmlBytes,
+    boardHtmlAdvisory: outputs.boardHtmlAdvisory,
   };
 }
 
@@ -580,4 +599,7 @@ if (isDirectEntry) {
   console.log(
     `[build] profile=${result.profile} | run-mcp.mjs=${result.mcpBytes}B | run-sidecar.mjs=${result.sidecarBytes}B | board.html=${result.boardHtmlBytes}B | bundle=${result.bundleFiles.length} files`,
   );
+  if (result.boardHtmlAdvisory?.level === 'warn' && result.boardHtmlAdvisory.message) {
+    console.warn(result.boardHtmlAdvisory.message);
+  }
 }

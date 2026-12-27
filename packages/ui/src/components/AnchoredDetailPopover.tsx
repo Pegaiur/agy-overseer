@@ -28,6 +28,7 @@ export interface AnchoredDetailPopoverProps {
   readonly stageRef: RefObject<HTMLDivElement | null>;
   readonly listRef: RefObject<HTMLDivElement | null>;
   readonly entryAnchorHintRef?: RefObject<string | null>;
+  readonly relayoutRef?: RefObject<(() => void) | null>;
 }
 
 interface PopoverGeometryState {
@@ -89,16 +90,16 @@ function readElementRect(el: Element | null | undefined): PopoverRect | null {
   };
 }
 
-function findClosestAnchorKey(node: unknown): string | null {
+function findClosestAttr(node: unknown, attrName: string): string | null {
   let cur = node as {
     getAttribute?(name: string): string | null;
     parentNode?: unknown;
     parentElement?: unknown;
   } | null;
   while (cur) {
-    const key = typeof cur.getAttribute === 'function' ? cur.getAttribute('data-anchor-key') : null;
-    if (typeof key === 'string' && key.length > 0) {
-      return key;
+    const val = typeof cur.getAttribute === 'function' ? cur.getAttribute(attrName) : null;
+    if (typeof val === 'string' && val.length > 0) {
+      return val;
     }
     cur = (cur.parentElement ?? cur.parentNode ?? null) as typeof cur;
   }
@@ -111,7 +112,28 @@ function readActiveDocumentAnchorKey(): string | null {
       readonly document?: { readonly activeElement?: unknown };
     }
   ).document;
-  return findClosestAnchorKey(doc?.activeElement ?? null);
+  return findClosestAttr(doc?.activeElement ?? null, 'data-anchor-key');
+}
+
+function findHistoryLaneToggle(
+  container: Element | null | undefined,
+  laneKey: string | null,
+): HTMLElement | null {
+  if (!container || !laneKey) return null;
+  const escaped = laneKey.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+  const direct = container.querySelector?.(
+    `[data-action="toggle-history-lane"][data-lane-key="${escaped}"]`,
+  );
+  if (direct) return direct as HTMLElement;
+  const all = container.querySelectorAll?.('[data-action="toggle-history-lane"]');
+  if (!all) return null;
+  for (let i = 0; i < all.length; i += 1) {
+    const node = all[i];
+    if (node?.getAttribute?.('data-lane-key') === laneKey) {
+      return node as HTMLElement;
+    }
+  }
+  return null;
 }
 
 function findAnchorElement(
@@ -159,6 +181,7 @@ export function AnchoredDetailPopover({
   stageRef,
   listRef,
   entryAnchorHintRef,
+  relayoutRef,
 }: AnchoredDetailPopoverProps) {
   const isOpen = snapshot.selected !== null;
   const selectedKey = isOpen ? `${snapshot.selected.kind}:${snapshot.selected.id}` : null;
@@ -170,6 +193,7 @@ export function AnchoredDetailPopover({
   const lastAnchorKeyRef = useRef<string | null>(null);
   const lastSelectedKeyRef = useRef<string | null>(null);
   const lastRunKeyRef = useRef<string | null>(null);
+  const lastHistoryLaneKeyRef = useRef<string | null>(null);
   const wasOpenRef = useRef<boolean>(false);
 
   const recomputeGeometry = useCallback(
@@ -265,6 +289,11 @@ export function AnchoredDetailPopover({
     if (selectedKey?.startsWith('run:')) {
       lastRunKeyRef.current = selectedKey;
     }
+    const currentAnchorEl = findAnchorElement(listRef.current ?? stageRef.current, activeAnchorKey);
+    const laneKey = findClosestAttr(currentAnchorEl, 'data-history-lane');
+    if (laneKey) {
+      lastHistoryLaneKeyRef.current = laneKey;
+    }
     const allowAutoScroll = lastAutoScrolledAnchorRef.current !== activeAnchorKey;
     lastAutoScrolledAnchorRef.current = activeAnchorKey;
     recomputeGeometry(allowAutoScroll);
@@ -305,17 +334,24 @@ export function AnchoredDetailPopover({
         }
       }
 
+      const lastHistoryLaneKey = lastHistoryLaneKeyRef.current;
       entryAnchorKeyRef.current = null;
       lastAnchorKeyRef.current = null;
       lastSelectedKeyRef.current = null;
       lastRunKeyRef.current = null;
+      lastHistoryLaneKeyRef.current = null;
 
+      let focused = false;
       for (const candidateKey of candidates) {
         const anchorEl = findAnchorElement(container, candidateKey);
         if (anchorEl) {
           anchorEl.focus?.();
+          focused = true;
           break;
         }
+      }
+      if (!focused && lastHistoryLaneKey) {
+        findHistoryLaneToggle(container, lastHistoryLaneKey)?.focus?.();
       }
     }
   }, [isOpen, activeAnchorKey, entryAnchorHintRef, listRef, stageRef, snapshot.runs]);
@@ -362,6 +398,14 @@ export function AnchoredDetailPopover({
       resizeObserver = null;
     };
   }, [isOpen, stageRef, listRef, recomputeGeometry]);
+
+  useEffect(() => {
+    if (!relayoutRef) return;
+    relayoutRef.current = isOpen ? () => recomputeGeometry(false) : null;
+    return () => {
+      relayoutRef.current = null;
+    };
+  }, [isOpen, relayoutRef, recomputeGeometry]);
 
   if (!isOpen || !snapshot.selected) {
     return null;

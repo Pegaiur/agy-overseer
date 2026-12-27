@@ -76,6 +76,7 @@ interface TrackedTarget {
 function buildNextWait(
   tracked: readonly TrackedTarget[],
   items: readonly WaitItem[],
+  input: Pick<ValidatedWaitInput, 'mode' | 'timeoutSec'>,
 ): WaitOutput['nextWait'] {
   const pendingTargets: WaitTarget[] = [];
   for (let i = 0; i < items.length; i += 1) {
@@ -92,7 +93,9 @@ function buildNextWait(
       });
     }
   }
-  return pendingTargets.length > 0 ? { targets: pendingTargets } : null;
+  return pendingTargets.length > 0
+    ? { targets: pendingTargets, mode: input.mode, timeoutSec: input.timeoutSec }
+    : null;
 }
 
 function makeLockedErrorItem(t: TrackedTarget): WaitItem {
@@ -477,7 +480,7 @@ export async function runWaitOrchestrator(
           items,
           aliases,
           counts: computeWaitCounts(items),
-          nextWait: buildNextWait(trackedList, items),
+          nextWait: buildNextWait(trackedList, items, input),
         };
       }
     }

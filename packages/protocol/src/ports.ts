@@ -16,7 +16,9 @@ import type {
   WorkspaceKind,
   WorkspaceProbeResult,
 } from './domain.ts';
+import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitEnvelope } from './exit-boundary.ts';
+import type { SelectedReport } from './wait.ts';
 import type {
   BeforeImageEvidence,
   DeliveredContextMetadata,
@@ -188,6 +190,7 @@ export interface RunStatusSnapshotPort {
   readonly hidden?: boolean;
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;
+  readonly executionSummary?: ExecutionSummary;
 }
 
 export interface CaseStatusSnapshotPort {
@@ -207,6 +210,7 @@ export interface CaseStatusSnapshotPort {
   readonly activeRunCount: number;
   readonly unresolvedRunIds: readonly string[];
   readonly exit: ExitEnvelopeSnapshotPort | null;
+  readonly selectedReports?: readonly SelectedReport[] | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;

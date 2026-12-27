@@ -126,6 +126,7 @@ export function projectRunWaitItem(params: {
       status: run.status,
       ...(run.reason ? { reason: run.reason } : {}),
       ...(unknownSummary ? { summary: unknownSummary } : {}),
+      ...(run.executionSummary ? { executionSummary: run.executionSummary } : {}),
       ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
     };
   }
@@ -249,9 +250,11 @@ export function projectCaseWaitItem(params: {
     segment: targetSegment,
     currentSegment: curSeg,
     waitId: targetWaitId,
+    revision: c.revision,
     status: c.state,
     ...(c.reason ? { reason: c.reason } : {}),
     ...(compactExit ? { exit: compactExit } : {}),
+    ...(c.selectedReports !== undefined ? { selectedReports: c.selectedReports } : {}),
     ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
   };
 }

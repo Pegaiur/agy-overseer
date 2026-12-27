@@ -205,34 +205,42 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
       '渲染活跃跨会话多列网格',
     );
 
-    // 1. 活跃区：跨会话平铺为 .ov-card-grid，本会话高亮置顶且每卡顶部展示紧凑会话眉标
+    // 1. 活跃区：按根会话聚类为单列宽一体卡片（本会话绝对置顶 → 其他 OVSR → 其他记录），同会话任务在卡内顺次纵排
     const activeGridEl = env.root.querySelector('[data-active-grid="true"]')!;
-    const activeEyebrows = activeGridEl.querySelectorAll('[data-card-eyebrow]');
-    assert.ok(activeEyebrows.length >= 3);
+    const activeLaneEls = activeGridEl.querySelectorAll('[data-active-lane]');
     assert.deepEqual(
-      activeEyebrows.map((el) => el.getAttribute('data-card-eyebrow')),
-      [`conv:${currConv}`, `conv:${currConv}`, `conv:${otherConv}`, `conv:${otherConv}`],
-      '本会话活跃卡片必须严格排在其他 OVSR 会话活跃卡片之前',
+      activeLaneEls.map((el) => el.getAttribute('data-active-lane')),
+      [`conv:${currConv}`, `conv:${otherConv}`],
+      '本会话活跃单列宽卡必须严格排在其他 OVSR 会话之前',
     );
-    assert.equal(activeEyebrows[0]!.getAttribute('data-current-conv'), 'true');
-    const currEyebrowText = activeEyebrows[0]!.collectText();
-    assert.ok(currEyebrowText.includes('本会话') && currEyebrowText.includes('本会话活跃评审任务'));
-    const otherEyebrowText = activeEyebrows[2]!.collectText();
-    assert.ok(otherEyebrowText.includes('OVSR') && otherEyebrowText.includes('#conv-oth'));
+    assert.equal(activeLaneEls[0]!.getAttribute('data-current-conv'), 'true');
+    const currLaneText = activeLaneEls[0]!.collectText();
+    assert.ok(currLaneText.includes('本会话') && currLaneText.includes('本会话活跃评审任务'));
+    assert.equal(activeLaneEls[0]!.querySelectorAll('[data-anchor-key]').length, 2, '本会话内 2 项活跃任务顺次纵排在同一卡片内');
+    const otherLaneText = activeLaneEls[1]!.collectText();
+    assert.ok(otherLaneText.includes('OVSR') && otherLaneText.includes('#conv-oth'));
+    assert.equal(activeLaneEls[1]!.querySelectorAll('[data-anchor-key]').length, 2, '其他 OVSR 内 2 项活跃任务顺次纵排在同一卡片内');
 
-    // 2. 历史区：4 个根会话泳道排序与默认折叠态（本会话 recent / 最近 OVSR recent / 更早 OVSR collapsed / 其他记录 collapsed）
+    // 2. 历史区：4 个根会话单列宽卡均默认展开最近 2 条（recent）；手动折叠后条目隐藏，且跨区点击所属协作自动重新展开
     const histLaneEls = env.root.querySelectorAll('[data-history-lane]');
     assert.deepEqual(
       histLaneEls.map((el) => [el.getAttribute('data-history-lane'), el.getAttribute('data-lane-mode')]),
       [
         [`conv:${currConv}`, 'recent'],
         [`conv:${otherConv}`, 'recent'],
-        [`conv:${olderConv}`, 'collapsed'],
-        ['unknown', 'collapsed'],
+        [`conv:${olderConv}`, 'recent'],
+        ['unknown', 'recent'],
       ],
     );
-    assert.equal(env.root.querySelector(`article[data-case-id="${olderHistCase.caseId}"]`), null, '更早历史泳道默认折叠');
-    assert.equal(env.root.querySelector(`article[data-case-id="${unknownHistCase.caseId}"]`), null, '其他记录默认折叠');
+    // 手动折叠更早历史泳道与「其他记录」以验证折叠与自动展开保活
+    env.root.querySelector(`button[data-action="toggle-history-lane"][data-lane-key="conv:${olderConv}"]`)!.click();
+    env.root.querySelector('button[data-action="toggle-history-lane"][data-lane-key="unknown"]')!.click();
+    await waitForDomCondition(
+      () =>
+        env.root.querySelector(`article[data-case-id="${olderHistCase.caseId}"]`) === null &&
+        env.root.querySelector(`article[data-case-id="${unknownHistCase.caseId}"]`) === null,
+      '手动折叠更早历史泳道与其他记录',
+    );
 
     // 3. 盲审 Run 去遮罩直出：混合视图折叠于母 Case 附庸清单、运行视图独立卡片均直接展示标题与公开模板徽章与 s2，无 data-blind-hidden 遮罩墙
     const toggleBlindRunsBtn = env.root.querySelector(
@@ -290,11 +298,11 @@ test('Wave 2 React 19 闭环：活跃本会话高亮置顶、历史根会话折�
       'recent',
     );
 
-    // 5. 历史泳道头折叠/展开与泳道底「展开其余 N 条 / 收起至最近 5 条」
+    // 5. 历史泳道头折叠/展开与泳道底「展开其余 N 条 / 收起至最近 2 条」
     const expandCurrHistBtn = env.root.querySelector(
       `button[data-action="expand-history-lane"][data-lane-key="conv:${currConv}"]`,
     )!;
-    assert.ok(expandCurrHistBtn && expandCurrHistBtn.collectText().includes('展开其余 1 条'));
+    assert.ok(expandCurrHistBtn && expandCurrHistBtn.collectText().includes('展开其余 4 条'));
     expandCurrHistBtn.click();
     await waitForDomCondition(
       () =>
@@ -491,14 +499,14 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
       'B 会话翻页必须发送新游标 B2，绝不复用 A2',
     );
 
-    // 3. 少量多泳道历史（3 泳道共 3 条 <= 5，默认折叠 1 条）展开后必须保留「恢复默认折叠」入口，且无标题泳道零重复标签
+    // 3. 少量多泳道历史（3 泳道各 1 条默认 recent）验证缺标题回退零重复标签，且手动折叠第 3 泳道后「展开全部历史 / 恢复默认折叠」闭环有效
     phase = 'small_lanes';
     env.root.querySelector('button[data-action="refresh"]')!.click();
     await waitForDomCondition(
       () =>
         env.root.querySelector('[data-history-lane="conv:older-33334444"]')?.getAttribute('data-lane-mode') ===
-        'collapsed',
-      '少量多泳道历史默认折叠第 3 泳道',
+        'recent',
+      '少量多泳道历史默认以 recent 展示每会话最新条目',
     );
 
     // 验证缺标题回退文本无「本会话本会话」或「OVSROVSR」重复
@@ -506,6 +514,15 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
     assert.equal(currLaneIdent.collectText(), '本会话 · conv-B-1');
     const otherLaneIdent = env.root.querySelector('[data-history-lane="conv:other-11112222"] .ov-conv-lane-ident')!;
     assert.equal(otherLaneIdent.collectText(), 'OVSR · other-11');
+
+    // 手动折叠第 3 泳道后触发「展开全部历史」再「恢复默认折叠」
+    env.root.querySelector('button[data-action="toggle-history-lane"][data-lane-key="conv:older-33334444"]')!.click();
+    await waitForDomCondition(
+      () =>
+        env.root.querySelector('[data-history-lane="conv:older-33334444"]')?.getAttribute('data-lane-mode') ===
+        'collapsed',
+      '手动折叠第 3 泳道',
+    );
 
     const toggleAllBtn = env.root.querySelector('button[data-action="toggle-history"]')!;
     assert.ok(toggleAllBtn.collectText().includes('展开全部历史（其余 1 条）'));
@@ -521,8 +538,8 @@ test('Wave 2 返工回归：会话经 null 切换（A->null->B）防串台与游
     await waitForDomCondition(
       () =>
         env.root.querySelector('[data-history-lane="conv:older-33334444"]')?.getAttribute('data-lane-mode') ===
-        'collapsed',
-      '点击恢复默认折叠重新收起第 3 泳道',
+        'recent',
+      '点击恢复默认折叠回到 recent 预览模式',
     );
   } finally {
     cleanup?.();
