@@ -28,6 +28,18 @@ test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合�
   state.hasConversationContext = true;
   state.hasLoadedRunTail = true;
   state.hasLoadedCaseTail = true;
+  state.loadingMoreRuns = true;
+  state.loadingMoreCases = true;
+  state.tailRecoveryState = 'failed';
+  state.lastHistoryLoadFeedback = {
+    batchId: 2,
+    newLaneCount: 1,
+    addedEntryCount: 2,
+    addedHiddenCount: 0,
+    addedNestedRunCount: 0,
+    addedRawRecordCount: 2,
+    exhausted: false,
+  };
   state.historyLaneOverrides.set('conv-a', 'all');
   state.expandedCaseRunIds.add('c1');
   state.runDetails.set('r1', {
@@ -82,6 +94,10 @@ test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合�
   assert.equal(state.totalCaseCount, null);
   assert.equal(state.hasLoadedRunTail, false);
   assert.equal(state.hasLoadedCaseTail, false);
+  assert.equal(state.loadingMoreRuns, false);
+  assert.equal(state.loadingMoreCases, false);
+  assert.equal(state.tailRecoveryState, 'idle');
+  assert.equal(state.lastHistoryLoadFeedback, null);
   assert.equal(state.historyLaneOverrides.size, 0);
   assert.equal(state.expandedCaseRunIds.size, 0);
   assert.equal(state.runDetails.size, 0);
@@ -104,10 +120,12 @@ test('resetBoardSessionState：单点清空全部会话态缓存与 9 个集合�
   assert.equal(state.canUpdateModelContext, true);
 });
 
-test('captureRequestContext：精确隔离 disposed / instanceId / conversationId / filterGeneration / 双侧分页代次', () => {
+test('captureRequestContext：精确隔离 disposed / instanceId / conversationId / filterGeneration / 双侧分页代次与起始游标', () => {
   const state = createInitialBoardState();
   state.instanceId = 'sc-1';
   state.conversationId = 'conv-1';
+  state.nextCursor = 'cur-r1';
+  state.casesNextCursor = 'cur-c1';
   let disposed = false;
 
   const guard = captureRequestContext(state, () => disposed);
@@ -115,10 +133,20 @@ test('captureRequestContext：精确隔离 disposed / instanceId / conversationI
   assert.equal(guard.isFilterAndSessionValid(), true);
   assert.equal(guard.isPageValid('runs'), true);
   assert.equal(guard.isPageValid('cases'), true);
+  assert.equal(guard.isPageValid('both'), true);
 
-  // 推进 runPageEpoch 仅令 runs 分页失效，cases 与详情仍有效
+  // 非空游标偏移（首屏新记录导致 cursor 变更）：runs 与 both 失效，cases 仍有效
+  state.nextCursor = 'cur-r0';
+  assert.equal(guard.isPageValid('runs'), false);
+  assert.equal(guard.isPageValid('both'), false);
+  assert.equal(guard.isPageValid('cases'), true);
+  state.nextCursor = 'cur-r1';
+  assert.equal(guard.isPageValid('both'), true);
+
+  // 推进 runPageEpoch 仅令 runs 与 both 分页失效，cases 与详情仍有效
   state.runPageEpoch += 1;
   assert.equal(guard.isPageValid('runs'), false);
+  assert.equal(guard.isPageValid('both'), false);
   assert.equal(guard.isPageValid('cases'), true);
   assert.equal(guard.isFilterAndSessionValid(), true);
 

@@ -33,6 +33,7 @@ export interface PreviewScenario {
 }
 
 const isoAt = (baseMs: number, offsetSec: number): string => new Date(baseMs + offsetSec * 1000).toISOString();
+const localDayIso = (baseMs: number, daysAgo: number, h: number, m: number): string => { const d = new Date(baseMs); return new Date(d.getFullYear(), d.getMonth(), d.getDate() - daysAgo, h, m, 0, 0).toISOString(); };
 
 function makeDefaultWorkers(): readonly Readonly<Record<string, unknown>>[] {
   return [
@@ -253,21 +254,21 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   });
   const s1HistEarlier = makeRun(nowMs, {
     runId: 'run-dual-hist-earlier', caseId: 'case-dual-earlier', caseTemplate: 'single', caseTitle: '更早历史会话：发布校验归档', memberId: 'author', adapter: 'agy-acp', status: 'completed',
-    conversationId: 'c78d14a2-demo-03', startedAt: isoAt(nowMs, -4600), endedAt: isoAt(nowMs, -4300), updatedAt: isoAt(nowMs, -4300), preview: '更早历史会话默认折叠，点击泳道头可展开',
+    conversationId: 'c78d14a2-demo-03', startedAt: localDayIso(nowMs, 1, 18, 50), endedAt: localDayIso(nowMs, 1, 18, 55), updatedAt: localDayIso(nowMs, 1, 18, 55), preview: '昨日历史会话归档，验证卡头「昨天」时间印记',
   });
   const s1HistUnknown = makeRun(nowMs, {
     runId: 'run-dual-hist-unknown', caseId: 'case-dual-unknown', caseTemplate: 'single', caseTitle: '缺少会话标识的历史孤儿记录', memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'completed',
-    ephemeral: true, canOpenScene: false, conversationId: null, startedAt: isoAt(nowMs, -6400), endedAt: isoAt(nowMs, -6100), updatedAt: isoAt(nowMs, -6100), preview: '无 conversationId 记录归入底部「其他记录」泳道',
+    ephemeral: true, canOpenScene: false, conversationId: null, startedAt: localDayIso(nowMs, 2, 16, 15), endedAt: localDayIso(nowMs, 2, 16, 20), updatedAt: localDayIso(nowMs, 2, 16, 20), preview: '无 conversationId 记录归入底部「其他记录」泳道',
   });
-  const s1Hist2 = makeRun(nowMs, { runId: 'run-dual-hist-p2a', caseId: 'case-dual-hist-3', caseTemplate: 'review_loop', caseTitle: '静态包 11 文件白名单核对（第 2 页）', memberId: 'author', adapter: 'agy-acp', status: 'completed', conversationId: 'b42e91f0-demo-02', startedAt: isoAt(nowMs, -5200), endedAt: isoAt(nowMs, -4900), updatedAt: isoAt(nowMs, -4900), preview: '第二页历史 Run 归档' });
-  const s1Hist3 = makeRun(nowMs, { runId: 'run-dual-hist-3', caseId: 'case-dual-hist-4', caseTemplate: 'consult', caseTitle: '旧会话中断归档（第 2 页）', memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'cancelled', ephemeral: true, canOpenScene: false, conversationId: 'b42e91f0-demo-02', startedAt: isoAt(nowMs, -5400), endedAt: isoAt(nowMs, -5100), updatedAt: isoAt(nowMs, -5100), preview: '历史评审运行已取消' });
+  const s1Hist2 = makeRun(nowMs, { runId: 'run-dual-hist-p2a', caseId: 'case-dual-hist-3', caseTemplate: 'review_loop', caseTitle: '静态包 11 文件白名单核对（第 2 页）', memberId: 'author', adapter: 'agy-acp', status: 'completed', conversationId: 'b42e91f0-demo-02', startedAt: localDayIso(nowMs, 3, 15, 5), endedAt: localDayIso(nowMs, 3, 15, 10), updatedAt: localDayIso(nowMs, 3, 15, 10), preview: '第二页历史 Run 归档' });
+  const s1Hist3 = makeRun(nowMs, { runId: 'run-dual-hist-3', caseId: 'case-dual-hist-4', caseTemplate: 'consult', caseTitle: '旧会话中断归档（第 2 页）', memberId: 'reviewer', adapter: 'codex-gpt', purpose: 'review', access: 'read', status: 'cancelled', ephemeral: true, canOpenScene: false, conversationId: 'b42e91f0-demo-02', startedAt: localDayIso(nowMs, 10, 11, 35), endedAt: localDayIso(nowMs, 10, 11, 40), updatedAt: localDayIso(nowMs, 10, 11, 40), preview: '历史评审运行已取消' });
 
   const s1CaseAct = makeCase(nowMs, { caseId: 'case-dual-01', template: 'review_loop', title: 'React 19 双形态看板 MVP 与双游标联调', state: 'running', revision: 3, segment: 2, activeRunCount: 2, updatedAt: isoAt(nowMs, -5) });
   const s1CaseOtherAct = makeCase(nowMs, { caseId: 'case-other-conv-act', template: 'consult', title: '另一根会话实时诊断与状态聚合', state: 'running', revision: 2, segment: 1, activeRunCount: 1, conversationId: 'b42e91f0-demo-02', updatedAt: isoAt(nowMs, -10) });
   const s1CaseAudio = makeCase(nowMs, { caseId: 'case-audio-01', projectId: 'proj-audio', projectRoot: '/demo-workspace/audio-lab', template: 'consult', title: '音频谱面管线性能会诊（跨项目示例）', state: 'waiting', revision: 4, exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume', 'close'] }, updatedAt: isoAt(nowMs, -120) });
   const s1CaseH2 = makeCase(nowMs, { caseId: 'case-dual-hist-2', template: 'salon', title: '双游标合并策略讨论', state: 'closed', revision: 5, segment: 2, conversationId: 'b42e91f0-demo-02', exit: { class: 'converged', reason: 'salon_converged', suggestedActions: [] }, updatedAt: isoAt(nowMs, -3200) });
-  const s1CaseEarlier = makeCase(nowMs, { caseId: 'case-dual-earlier', template: 'single', title: '更早历史会话：发布校验归档', state: 'closed', revision: 2, segment: 1, conversationId: 'c78d14a2-demo-03', exit: { class: 'converged', reason: 'single_completed', suggestedActions: [] }, updatedAt: isoAt(nowMs, -4300) });
-  const s1CaseUnknown = makeCase(nowMs, { caseId: 'case-dual-unknown', template: 'single', title: '缺少会话标识的历史孤儿记录', state: 'closed', revision: 1, segment: 1, conversationId: null, exit: { class: 'converged', reason: 'single_completed', suggestedActions: [] }, updatedAt: isoAt(nowMs, -6100) });
+  const s1CaseEarlier = makeCase(nowMs, { caseId: 'case-dual-earlier', template: 'single', title: '更早历史会话：发布校验归档', state: 'closed', revision: 2, segment: 1, conversationId: 'c78d14a2-demo-03', exit: { class: 'converged', reason: 'single_completed', suggestedActions: [] }, updatedAt: localDayIso(nowMs, 1, 18, 55) });
+  const s1CaseUnknown = makeCase(nowMs, { caseId: 'case-dual-unknown', template: 'single', title: '缺少会话标识的历史孤儿记录', state: 'closed', revision: 1, segment: 1, conversationId: null, exit: { class: 'converged', reason: 'single_completed', suggestedActions: [] }, updatedAt: localDayIso(nowMs, 2, 16, 20) });
   const s1SalonRunArch = makeRun(nowMs, {
     runId: 'run-salon-arch-2', caseId: s1CaseH2.caseId, caseTemplate: 'salon', caseTitle: s1CaseH2.title, segment: 2, memberId: 'architect', adapter: 'agy-acp',
     purpose: 'consult', access: 'read', status: 'completed', conversationId: 'b42e91f0-demo-02',
@@ -283,8 +284,8 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     purpose: 'consult', access: 'read', status: 'completed', conversationId: 'b42e91f0-demo-02',
     startedAt: isoAt(nowMs, -3420), endedAt: isoAt(nowMs, -3300), updatedAt: isoAt(nowMs, -3300),
   });
-  const s1CaseH3 = makeCase(nowMs, { caseId: 'case-dual-hist-3', template: 'review_loop', title: '静态包 11 文件白名单核对（第 2 页）', state: 'closed', revision: 6, conversationId: 'b42e91f0-demo-02', exit: { class: 'converged', reason: 'review_approved', suggestedActions: [] }, updatedAt: isoAt(nowMs, -5000) });
-  const s1CaseH4 = makeCase(nowMs, { caseId: 'case-dual-hist-4', template: 'consult', title: '旧会话中断归档（第 2 页）', state: 'closed', revision: 2, conversationId: 'b42e91f0-demo-02', exit: { class: 'interrupted', reason: 'user_cancelled', suggestedActions: [] }, updatedAt: isoAt(nowMs, -7200) });
+  const s1CaseH3 = makeCase(nowMs, { caseId: 'case-dual-hist-3', template: 'review_loop', title: '静态包 11 文件白名单核对（第 2 页）', state: 'closed', revision: 6, conversationId: 'b42e91f0-demo-02', exit: { class: 'converged', reason: 'review_approved', suggestedActions: [] }, updatedAt: localDayIso(nowMs, 3, 15, 10) });
+  const s1CaseH4 = makeCase(nowMs, { caseId: 'case-dual-hist-4', template: 'consult', title: '旧会话中断归档（第 2 页）', state: 'closed', revision: 2, conversationId: 'b42e91f0-demo-02', exit: { class: 'interrupted', reason: 'user_cancelled', suggestedActions: [] }, updatedAt: localDayIso(nowMs, 10, 11, 40) });
 
   // 2. 盲审在途轻提示（进度条轻提示 + 已完成成员报告直出 + 在途成员实时活动/工具轨迹直出）
   const s2Ws = makeWs('ws-s2', '/demo-workspace/worktrees/case-blind-01', demoRepo, 'case-blind-01', null, 'worktree', nowMs);
@@ -395,7 +396,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
   return [
     {
       id: 'dual-lane-paging', label: '1. Case 聚合下属 Worker、根会话泳道与分页',
-      hint: '验证方案 B 紧凑附庸清单（活跃 Worker 直展、已结束运行折叠去重、single 独立、图标停止键）、本会话置顶与双游标分页。',
+      hint: '验证方案 B 紧凑附庸清单、本会话置顶、历史卡头时间印记与底部统一时间节点（单次双游标推进与终态收口）。',
       instanceId: 'preview-inst-dual', conversationId: 'a01680b6-demo-01', hasConversationContext: true,
       activeRunCount: 4, activeCaseCount: 3, waitingCaseCount: 1, unresolvedUnknownCount: 0,
       workers: defaultWorkers, workersStatus: 'ok', workspaces: [s1WsMain, s1WsWt, s1WsAudio],
@@ -430,13 +431,13 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
       },
       caseDetails: {
         [s1CaseAct.caseId]: makeCaseDetail(s1CaseAct, {
-          brief: '验证活跃双泳道、当前对话优先排序、以及 cursor / casesCursor 双游标独立加载更多。',
+          brief: '验证活跃双泳道、当前对话优先排序、以及底部统一历史加载节点单次联发 cursor / casesCursor 续页。',
           members: [
             { id: 'author', alias: '主实现席', role: 'author', workerId: 'heavy-worker', adapter: 'agy-acp', model: 'gemini-neon', thoughtLevel: 'high', access: 'write', inlinePeer: true },
             { id: 'reviewer', alias: '独立复核席', role: 'reviewer', workerId: 'gpt-expert', adapter: 'codex-gpt', model: 'gpt-5-codex', thoughtLevel: 'high', access: 'read', inlinePeer: false },
           ],
           posts: [
-            makePost(nowMs, { id: 101, caseId: s1CaseAct.caseId, segment: 1, kind: 'brief', toMembers: ['author', 'reviewer'], createdAt: isoAt(nowMs, -300), payload: { text: '已启动双泳道与双游标分页联调，请分别点击分页按钮验证互不干扰。' } }),
+            makePost(nowMs, { id: 101, caseId: s1CaseAct.caseId, segment: 1, kind: 'brief', toMembers: ['author', 'reviewer'], createdAt: isoAt(nowMs, -300), payload: { text: '已启动双泳道与统一历史加载联调，点击底部「加载更多记录」可验证单次双游标续页与终态收口。' } }),
             makePost(nowMs, { id: 102, caseId: s1CaseAct.caseId, segment: 1, kind: 'control', fromMember: null, createdAt: isoAt(nowMs, -260), payload: { action: 'dispatch', text: '系统控制记录：Segment #1 派发 author 写入隔离工作树。' } }),
             makePost(nowMs, { id: 1025, caseId: s1CaseAct.caseId, segment: 1, kind: 'solicit', toMembers: ['reviewer'], createdAt: isoAt(nowMs, -235), payload: { text: 'Segment #1 初稿已完成，发起首轮评审。' } }),
             makePost(nowMs, { id: 103, caseId: s1CaseAct.caseId, segment: 1, kind: 'reply', fromMember: 'reviewer', toMembers: ['author'], refPostId: 1025, sourceRunId: s1RunRev1.runId, createdAt: isoAt(nowMs, -180), payload: { stage: 'review', cycle: 0, text: '第 1 轮核验发现分页尾页偶发告警未清除，请返工补齐。', parsedAction: { ok: true, implicit: false, action: { action: 'complete', outcome: 'changes_requested' } } } }),

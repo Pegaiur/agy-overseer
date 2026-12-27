@@ -258,7 +258,36 @@ html, body {
   display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 0; height: 100%; width: 100%;
 }
 .ov-list-banner-wrap { padding: 8px 10px 0; }
-.ov-list-pager { padding: 0 10px; }
+.ov-list-pager {
+  display: flex; flex-direction: column; align-items: center; gap: 7px;
+  padding: 12px 10px 4px; text-align: center;
+}
+.ov-pager-divider {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  font-size: 11.5px; color: var(--ov-text-subtle);
+}
+.ov-pager-divider::before, .ov-pager-divider::after {
+  content: ""; flex: 1 1 auto; height: 1px; background: var(--ov-border-soft);
+}
+.ov-pager-boundary {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  flex-wrap: wrap; max-width: 100%;
+}
+.ov-pager-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ov-border); flex-shrink: 0; }
+.ov-list-pager[data-pager-state="more"] .ov-pager-dot { background: var(--ov-accent); }
+.ov-pager-time { font-family: var(--ov-font-mono); font-size: 11px; color: var(--ov-text-muted); }
+.ov-btn.ov-pager-btn {
+  padding: 5px 14px; background: var(--ov-surface); border-color: var(--ov-border);
+  color: var(--ov-accent-text); font-weight: 600;
+}
+.ov-btn.ov-pager-btn:hover:not(:disabled) { border-color: var(--ov-accent-border); background: var(--ov-accent-bg); }
+.ov-btn.ov-pager-btn.is-loading:disabled, .ov-btn.ov-pager-btn[data-loading="true"]:disabled {
+  border-style: solid; border-color: var(--ov-accent-border);
+  background: var(--ov-accent-bg); color: var(--ov-accent-text); cursor: progress;
+}
+.ov-pager-feedback { font-size: 11px; color: var(--ov-text-muted); }
+@keyframes ovSpin { to { transform: rotate(360deg); } }
+.ov-icon-spin { animation: ovSpin 0.9s linear infinite; }
 
 /* 全宽通栏分区（活跃冷色底带 + 彩色标题 vs 历史中性画布）与单列宽等宽瀑布流 */
 .ov-lane { display: flex; flex-direction: column; gap: 9px; min-width: 0; padding: 10px 10px 13px; }
@@ -285,7 +314,7 @@ html, body {
 .ov-waterfall[data-wf-ready="true"] { display: block; position: relative; }
 .ov-waterfall[data-wf-ready="true"] > .ov-wf-item { position: absolute; top: 0; left: 0; will-change: transform; }
 @media (prefers-reduced-motion: reduce) {
-  .ov-pulse-dot { animation: none; }
+  .ov-pulse-dot, .ov-icon-spin { animation: none; }
 }
 
 /* 单列宽 OVSR 一体单壳卡片（顶部会话头 + 内部细线顺次纵排） */
@@ -319,6 +348,7 @@ html, body {
 .ov-unit-title { font-size: 12px; font-weight: 700; color: var(--ov-text); min-width: 0; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ov-unit-head-sub { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; }
 .ov-unit-stats { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.ov-unit-time { font-family: var(--ov-font-mono); font-size: 10.5px; color: var(--ov-text-subtle); white-space: nowrap; flex-shrink: 0; margin-left: auto; }
 .ov-unit-body { display: flex; flex-direction: column; min-width: 0; }
 .ov-unit-foot {
   width: 100%; font: inherit; font-size: 11.5px; font-weight: 600; color: var(--ov-accent-text);

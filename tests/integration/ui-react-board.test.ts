@@ -422,31 +422,17 @@ test('React 19 视图回归 6：mountReactBoard 真实挂载、useSyncExternalSt
       const args = (rawArgs ?? {}) as Record<string, unknown>;
       toolCalls.push({ name, args });
       if (name === 'overseer_board_list') {
-        if (args['cursor'] === 'cur-run-1') {
-          return {
-            structuredContent: {
-              ok: true,
-              data: { instanceId: 'sc-sub', runs: [run2], cases: [], nextCursor: null, casesNextCursor: null },
-            },
-          };
-        }
-        if (args['casesCursor'] === 'cur-case-1') {
-          return {
-            structuredContent: {
-              ok: true,
-              data: { instanceId: 'sc-sub', runs: [], cases: [case2], nextCursor: null, casesNextCursor: null },
-            },
-          };
-        }
+        const isRunPage2 = args['cursor'] === 'cur-run-1';
+        const isCasePage2 = args['casesCursor'] === 'cur-case-1';
         return {
           structuredContent: {
             ok: true,
             data: {
               instanceId: 'sc-sub',
-              runs: [run1],
-              cases: [case1],
-              nextCursor: 'cur-run-1',
-              casesNextCursor: 'cur-case-1',
+              runs: isRunPage2 ? [run2] : [run1],
+              cases: isCasePage2 ? [case2] : [case1],
+              nextCursor: isRunPage2 ? null : 'cur-run-1',
+              casesNextCursor: isCasePage2 ? null : 'cur-case-1',
             },
           },
         };
@@ -518,23 +504,31 @@ test('React 19 视图回归 6：mountReactBoard 真实挂载、useSyncExternalSt
     env.win.dispatchResize(1120);
     assert.ok(env.root.querySelector('[data-active-grid="true"]'));
 
-    // 4. 真实点击双游标分页按钮「加载更多运行」与「加载更多协作」
-    const moreRunsBtn = env.root.querySelector('button[data-action="load-more-runs"]');
-    const moreCasesBtn = env.root.querySelector('button[data-action="load-more-cases"]');
-    assert.ok(moreRunsBtn && !moreRunsBtn.disabled, '存在 nextCursor 时必须渲染可用「加载更多运行」按钮');
-    assert.ok(moreCasesBtn && !moreCasesBtn.disabled, '存在 casesNextCursor 时必须渲染可用「加载更多协作」按钮');
-    moreRunsBtn.click();
+    // 4. 真实点击底部统一历史加载节点：单次联发 cursor + casesCursor（含 includeCatalog: false）并进入终态
+    const moreHistoryBtn = env.root.querySelector('button[data-action="load-more-history"]');
+    assert.ok(moreHistoryBtn && !moreHistoryBtn.disabled, '存在续页游标时必须渲染唯一可用「加载更多记录」按钮');
+    assert.equal(env.root.querySelector('button[data-action="load-more-runs"]'), null, '不再渲染旧版分裂运行分页按钮');
+    assert.equal(env.root.querySelector('button[data-action="load-more-cases"]'), null, '不再渲染旧版分裂协作分页按钮');
+    moreHistoryBtn.click();
     await waitForDomCondition(
-      () => Boolean(env.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-page-1"]')),
-      '分页加载 run-page-2 并聚合至 case-page-1 历史折叠条',
+      () =>
+        Boolean(env.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-page-1"]')) &&
+        Boolean(env.root.querySelector('[data-case-id="case-page-2"]')) &&
+        env.root.querySelector('.ov-list-pager')?.getAttribute('data-pager-state') === 'complete',
+      '单次统一加载同时补齐 run-page-2 与 case-page-2 并切换为终态',
     );
     env.root.querySelector('button[data-action="toggle-case-runs"][data-case-id="case-page-1"]')!.click();
     await waitForDomCondition(() => Boolean(env.root.querySelector('[data-run-id="run-page-2"]')), '展开折叠条渲染 run-page-2');
-    assert.ok(toolCalls.some((c) => c.name === 'overseer_board_list' && c.args['cursor'] === 'cur-run-1'));
-
-    moreCasesBtn.click();
-    await waitForDomCondition(() => Boolean(env.root.querySelector('[data-case-id="case-page-2"]')), '分页加载 case-page-2');
-    assert.ok(toolCalls.some((c) => c.name === 'overseer_board_list' && c.args['casesCursor'] === 'cur-case-1'));
+    assert.ok(
+      toolCalls.some(
+        (c) =>
+          c.name === 'overseer_board_list' &&
+          c.args['cursor'] === 'cur-run-1' &&
+          c.args['casesCursor'] === 'cur-case-1' &&
+          c.args['includeCatalog'] === false,
+      ),
+      '混合视图双侧有续页时必须单次联发双游标并关闭目录探测',
+    );
 
     // 5. 真实点击 Run 卡片 -> 报告 Tab -> 连续加载两段 32 KiB 切片并验证渲染展示 PART1_PART2
     const runCard = env.root.querySelector('article[data-run-id="run-live-sub"]');

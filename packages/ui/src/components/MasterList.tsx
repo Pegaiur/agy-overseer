@@ -1,6 +1,6 @@
 // packages/ui/src/components/MasterList.tsx — 单列宽 OVSR 瀑布流主列表（全宽冷色活跃底带 + 同 OVSR 一体单壳纵排 + 同锚收起与键盘导航）
 
-import { useMemo, type KeyboardEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type RefObject } from 'react';
 import type { BoardController } from '../controller.ts';
 import {
   HISTORY_RECENT_WINDOW,
@@ -10,6 +10,8 @@ import {
   type ConversationLaneEntry,
   type HistoryConversationLane,
 } from '../state-store.ts';
+import { HistoryPagerNode } from './HistoryPagerNode.tsx';
+import { SessionDateBadge } from './live-clock.tsx';
 import { CaseCardItem, RunCardItem } from './MasterListCards.tsx';
 import { CaseGroupCard } from './MasterListCaseGroup.tsx';
 import { ChevronIcon } from './MasterListIcons.tsx';
@@ -23,18 +25,11 @@ export interface MasterListProps {
   readonly onLayoutReflow?: () => void;
 }
 
-function formatPagerLabel(
-  noun: '运行' | '协作',
-  loading: boolean,
-  loadedCount: number,
-  totalCount: number | null,
-): string {
-  if (loading) return '加载中…';
-  if (totalCount !== null && totalCount > loadedCount) {
-    const remaining = totalCount - loadedCount;
-    return `加载更多${noun}（剩余 ${remaining} 条 · 已加载 ${loadedCount}/${totalCount}）`;
-  }
-  return `加载更多${noun}（已加载 ${loadedCount} 条）`;
+interface PendingHistoryScrollAnchor {
+  readonly targetMinBatchId: number;
+  readonly laneKey: string;
+  readonly topOffset: number;
+  readonly capturedScrollTop: number;
 }
 
 function ConversationLaneTitle({
@@ -85,6 +80,98 @@ export function MasterList({
     () => new Map(snapshot.cases.map((c) => [c.caseId, c])),
     [snapshot.cases],
   );
+
+  const pendingScrollAnchorRef = useRef<PendingHistoryScrollAnchor | null>(null);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+
+  // 若用户在分页在途打开了 Popover 或切换视图/筛选，立即放弃待执行的滚动锚点恢复
+  useEffect(() => {
+    if (snapshot.selected !== null) {
+      pendingScrollAnchorRef.current = null;
+    }
+  }, [snapshot.selected]);
+
+  useEffect(() => {
+    pendingScrollAnchorRef.current = null;
+  }, [
+    snapshot.filters.scope,
+    snapshot.filters.viewMode,
+    snapshot.filters.projectId,
+    snapshot.filters.adapter,
+    snapshot.filters.status,
+    snapshot.filters.threadId,
+    snapshot.unknownLoadedOnly,
+  ]);
+
+  const captureHistoryScrollAnchor = useCallback((): void => {
+    const current = snapshotRef.current;
+    if (current.selected !== null) {
+      pendingScrollAnchorRef.current = null;
+      return;
+    }
+    const listEl = listRef.current;
+    if (!listEl || typeof listEl.getBoundingClientRect !== 'function') return;
+    const listRect = listEl.getBoundingClientRect();
+    if (!listRect || listRect.height <= 0) return;
+
+    const nodes = listEl.querySelectorAll<HTMLElement>('[data-history-lane]');
+    for (const node of Array.from(nodes)) {
+      if (typeof node.getBoundingClientRect !== 'function') continue;
+      const rect = node.getBoundingClientRect();
+      if (!rect || rect.height <= 0) continue;
+      if (rect.bottom > listRect.top + 1) {
+        const laneKey = node.getAttribute('data-history-lane');
+        if (laneKey) {
+          pendingScrollAnchorRef.current = {
+            targetMinBatchId: (current.lastHistoryLoadFeedback?.batchId ?? 0) + 1,
+            laneKey,
+            topOffset: rect.top - listRect.top,
+            capturedScrollTop: listEl.scrollTop,
+          };
+          return;
+        }
+      }
+    }
+  }, [listRef]);
+
+  const handleHistoryLayoutReflow = useCallback((): void => {
+    const anchor = pendingScrollAnchorRef.current;
+    const current = snapshotRef.current;
+    if (
+      anchor !== null &&
+      current.lastHistoryLoadFeedback !== null &&
+      current.lastHistoryLoadFeedback.batchId >= anchor.targetMinBatchId
+    ) {
+      pendingScrollAnchorRef.current = null;
+      const listEl = listRef.current;
+      if (
+        current.selected === null &&
+        listEl &&
+        typeof listEl.getBoundingClientRect === 'function' &&
+        Math.abs(listEl.scrollTop - anchor.capturedScrollTop) <= 8
+      ) {
+        const listRect = listEl.getBoundingClientRect();
+        if (listRect && listRect.height > 0) {
+          const lanes = listEl.querySelectorAll<HTMLElement>('[data-history-lane]');
+          for (const node of Array.from(lanes)) {
+            if (node.getAttribute('data-history-lane') !== anchor.laneKey) continue;
+            if (typeof node.getBoundingClientRect === 'function') {
+              const nextRect = node.getBoundingClientRect();
+              if (nextRect && nextRect.height > 0) {
+                const delta = nextRect.top - listRect.top - anchor.topOffset;
+                if (Math.abs(delta) >= 1) {
+                  listEl.scrollTop = Math.max(0, listEl.scrollTop + delta);
+                }
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+    onLayoutReflow?.();
+  }, [listRef, onLayoutReflow]);
 
   const flatItems = useMemo<readonly BoardLaneItem[]>(
     () => [...snapshot.lanes.active, ...snapshot.lanes.history],
@@ -225,17 +312,6 @@ export function MasterList({
     snapshot.lanes.totalHistoryCount - snapshot.lanes.hiddenHistoryCount,
   );
 
-  const showLoadMoreRuns = snapshot.filters.viewMode !== 'cases' && Boolean(snapshot.nextCursor);
-  const showLoadMoreCases = snapshot.filters.viewMode !== 'runs' && Boolean(snapshot.casesNextCursor);
-  const loadedRunCount = snapshot.runs.length;
-  const loadedCaseCount = snapshot.cases.length;
-  const totalRunCount = snapshot.totalRunCount;
-  const totalCaseCount = snapshot.totalCaseCount;
-  const remainingRunCount =
-    totalRunCount !== null ? Math.max(0, totalRunCount - loadedRunCount) : null;
-  const remainingCaseCount =
-    totalCaseCount !== null ? Math.max(0, totalCaseCount - loadedCaseCount) : null;
-
   const activeWaterfallItems: WaterfallGridItem[] = snapshot.lanes.activeLanes.map((lane) => ({
     key: lane.domKey,
     pinFirstColumn: lane.isCurrentConv,
@@ -304,6 +380,7 @@ export function MasterList({
                   <span className="ov-badge ov-tone-red">异常 {lane.failedOrBlockedCount}</span>
                 ) : null}
               </span>
+              <SessionDateBadge iso={lane.latestUpdatedAt} className="ov-unit-time" />
             </div>
           </button>
 
@@ -409,7 +486,7 @@ export function MasterList({
             >
               {snapshot.showAllHistory
                 ? '恢复默认折叠'
-                : `展开全部历史（其余 ${snapshot.lanes.hiddenHistoryCount} 条）`}
+                : `展开已加载记录（其余 ${snapshot.lanes.hiddenHistoryCount} 条）`}
             </button>
           ) : null}
         </div>
@@ -424,47 +501,16 @@ export function MasterList({
             items={historyWaterfallItems}
             layoutVersion={snapshot.version}
             dataAttrName="data-history-waterfall"
-            onLayoutReflow={onLayoutReflow}
+            onLayoutReflow={handleHistoryLayoutReflow}
           />
         )}
       </section>
 
-      {showLoadMoreRuns || showLoadMoreCases ? (
-        <div className="ov-pager ov-list-pager">
-          {showLoadMoreRuns ? (
-            <button
-              type="button"
-              className="ov-btn"
-              data-action="load-more-runs"
-              data-loaded-count={String(loadedRunCount)}
-              data-total-count={totalRunCount !== null ? String(totalRunCount) : undefined}
-              data-remaining-count={
-                remainingRunCount !== null ? String(remainingRunCount) : undefined
-              }
-              disabled={snapshot.loadingMoreRuns}
-              onClick={() => void controller.loadMoreRuns()}
-            >
-              {formatPagerLabel('运行', snapshot.loadingMoreRuns, loadedRunCount, totalRunCount)}
-            </button>
-          ) : null}
-          {showLoadMoreCases ? (
-            <button
-              type="button"
-              className="ov-btn"
-              data-action="load-more-cases"
-              data-loaded-count={String(loadedCaseCount)}
-              data-total-count={totalCaseCount !== null ? String(totalCaseCount) : undefined}
-              data-remaining-count={
-                remainingCaseCount !== null ? String(remainingCaseCount) : undefined
-              }
-              disabled={snapshot.loadingMoreCases}
-              onClick={() => void controller.loadMoreCases()}
-            >
-              {formatPagerLabel('协作', snapshot.loadingMoreCases, loadedCaseCount, totalCaseCount)}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+      <HistoryPagerNode
+        snapshot={snapshot}
+        controller={controller}
+        onBeforeLoadMore={captureHistoryScrollAnchor}
+      />
     </div>
   );
 }

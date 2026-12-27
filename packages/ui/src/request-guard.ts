@@ -2,21 +2,25 @@
 
 import type { BoardState } from './state-model.ts';
 
+export type PaginationGuardSide = 'runs' | 'cases' | 'both';
+
 export interface CapturedRequestContext {
   readonly filterGeneration: number;
   readonly instanceId: string | null;
   readonly conversationId: string | null;
   readonly runPageEpoch: number;
   readonly casePageEpoch: number;
+  readonly nextCursor: string | null;
+  readonly casesNextCursor: string | null;
   /** 仅校验看板未销毁且会话/实例未切换（适用于不随筛选重置的产物切片加载）。 */
   isSessionValid(): boolean;
   /** 校验未销毁、实例/会话未切换且筛选代次未推进（适用于 Run/Case 详情加载）。 */
   isFilterAndSessionValid(): boolean;
-  /** 校验单侧游标分页仍归属同一筛选代次、分页代次与实例/会话（适用于 loadMoreRuns / loadMoreCases）。 */
-  isPageValid(side: 'runs' | 'cases'): boolean;
+  /** 校验单侧或双侧游标分页仍归属同一筛选代次、分页代次、起始游标与实例/会话（防首屏游标非空漂移致永久漏项）。 */
+  isPageValid(side: PaginationGuardSide): boolean;
 }
 
-/** 捕获请求发起瞬间的状态代次与会话身份，用于异步返回时统一拦截过期响应。 */
+/** 捕获请求发起瞬间的状态代次、起始游标与会话身份，用于异步返回时统一拦截过期响应。 */
 export function captureRequestContext(
   state: BoardState,
   isDisposed: () => boolean,
@@ -26,6 +30,8 @@ export function captureRequestContext(
   const conversationId = state.conversationId;
   const runPageEpoch = state.runPageEpoch;
   const casePageEpoch = state.casePageEpoch;
+  const nextCursor = state.nextCursor;
+  const casesNextCursor = state.casesNextCursor;
 
   function isSessionValid(): boolean {
     if (isDisposed()) return false;
@@ -38,11 +44,20 @@ export function captureRequestContext(
     return isSessionValid() && state.filterGeneration === filterGeneration;
   }
 
-  function isPageValid(side: 'runs' | 'cases'): boolean {
+  function isPageValid(side: PaginationGuardSide): boolean {
     if (!isFilterAndSessionValid()) return false;
-    return side === 'runs'
-      ? state.runPageEpoch === runPageEpoch
-      : state.casePageEpoch === casePageEpoch;
+    if (side === 'runs') {
+      return state.runPageEpoch === runPageEpoch && state.nextCursor === nextCursor;
+    }
+    if (side === 'cases') {
+      return state.casePageEpoch === casePageEpoch && state.casesNextCursor === casesNextCursor;
+    }
+    return (
+      state.runPageEpoch === runPageEpoch &&
+      state.casePageEpoch === casePageEpoch &&
+      state.nextCursor === nextCursor &&
+      state.casesNextCursor === casesNextCursor
+    );
   }
 
   return {
@@ -51,6 +66,8 @@ export function captureRequestContext(
     conversationId,
     runPageEpoch,
     casePageEpoch,
+    nextCursor,
+    casesNextCursor,
     isSessionValid,
     isFilterAndSessionValid,
     isPageValid,

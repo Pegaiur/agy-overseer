@@ -267,6 +267,7 @@ export interface BoardController {
     readonly preserveErrorBanner?: boolean;
   }): Promise<boolean>;
   updateFilters(patch: Partial<BoardFilters>): Promise<boolean>;
+  loadMoreHistory(): Promise<boolean>;
   loadMoreRuns(): Promise<boolean>;
   loadMoreCases(): Promise<boolean>;
   selectRun(
@@ -491,6 +492,7 @@ export function createBoardController(options: BoardControllerOptions): BoardCon
     handleBootstrapResult,
     refreshList: actions.refreshList,
     updateFilters: actions.updateFilters,
+    loadMoreHistory: actions.loadMoreHistory,
     loadMoreRuns: actions.loadMoreRuns,
     loadMoreCases: actions.loadMoreCases,
     selectRun: actions.selectRun,

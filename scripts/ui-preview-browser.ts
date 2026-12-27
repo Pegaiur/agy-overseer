@@ -240,17 +240,14 @@ export function bootstrapPreviewBrowser(
             }
             const matchedRuns = filterRuns(cloned.runPages.flatMap((p) => p), args);
             const matchedCases = filterCases(cloned.casePages.flatMap((p) => p), args);
-            if (typeof args['cursor'] === 'string') {
-              const { page, nextCursor } = slicePage(matchedRuns, Number(args['cursor'].replace('runs-page-', '')) - 1, runPageSize, 'runs-page-');
-              return listOk(nowIso, page, [], nextCursor, null, undefined, includeCatalog, matchedRuns.length, matchedCases.length);
-            }
-            if (typeof args['casesCursor'] === 'string') {
-              const { page, nextCursor } = slicePage(matchedCases, Number(args['casesCursor'].replace('cases-page-', '')) - 1, casePageSize, 'cases-page-');
-              return listOk(nowIso, [], page, null, nextCursor, undefined, includeCatalog, matchedRuns.length, matchedCases.length);
-            }
-            const rFirst = slicePage(matchedRuns, 0, runPageSize, 'runs-page-');
-            const cFirst = slicePage(matchedCases, 0, casePageSize, 'cases-page-');
-            return listOk(nowIso, rFirst.page, cFirst.page, rFirst.nextCursor, cFirst.nextCursor, cloned.workerWarnings, includeCatalog, matchedRuns.length, matchedCases.length);
+            const hasRunCursor = typeof args['cursor'] === 'string';
+            const hasCaseCursor = typeof args['casesCursor'] === 'string';
+            const runPageIndex = hasRunCursor ? Number(String(args['cursor']).replace('runs-page-', '')) - 1 : 0;
+            const casePageIndex = hasCaseCursor ? Number(String(args['casesCursor']).replace('cases-page-', '')) - 1 : 0;
+            const rSlice = slicePage(matchedRuns, runPageIndex, runPageSize, 'runs-page-');
+            const cSlice = slicePage(matchedCases, casePageIndex, casePageSize, 'cases-page-');
+            const warnings = hasRunCursor || hasCaseCursor ? undefined : cloned.workerWarnings;
+            return listOk(nowIso, rSlice.page, cSlice.page, rSlice.nextCursor, cSlice.nextCursor, warnings, includeCatalog, matchedRuns.length, matchedCases.length);
           }
 
           if (name === 'overseer_board_detail') {

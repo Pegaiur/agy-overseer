@@ -15,6 +15,7 @@ import {
 } from './conversation-lane-labels.ts';
 import {
   isActiveRun,
+  parseTimestampMs,
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
 } from './formatters.ts';
@@ -105,6 +106,8 @@ export interface DerivedBoardLanes {
   readonly historyLanes: readonly HistoryConversationLane[];
   readonly totalHistoryCount: number;
   readonly hiddenHistoryCount: number;
+  readonly earliestHistoryUpdatedAt: string | null;
+  readonly totalHistoryNestedRunCount: number;
 }
 
 export interface LaneDerivationInput {
@@ -522,12 +525,34 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   const activeCards = Object.freeze(activeCardDrafts);
   const flatActive = Object.freeze(flatActiveItems);
 
-  // --- 3. 历史区按根会话分组为可折叠泳道 ---
+  // --- 3. 历史区按根会话分组为可折叠泳道（折叠前派生全量历史最早时间戳与嵌套子运行计数） ---
+  let earliestHistoryUpdatedAt: string | null = null;
+  let earliestHistoryMs = Number.POSITIVE_INFINITY;
+  let totalHistoryNestedRunCount = 0;
+  const trackEarliestIso = (iso: string | null | undefined): void => {
+    if (!iso) return;
+    const ms = parseTimestampMs(iso);
+    if (!Number.isFinite(ms)) return;
+    if (ms < earliestHistoryMs || (ms === earliestHistoryMs && (earliestHistoryUpdatedAt === null || iso < earliestHistoryUpdatedAt))) {
+      earliestHistoryMs = ms;
+      earliestHistoryUpdatedAt = iso;
+    }
+  };
   const historyByKey = new Map<
     string,
     { conversationId: string | null; entries: ConversationLaneEntry[] }
   >();
   for (const entry of allHistoryEntries) {
+    trackEarliestIso(entryUpdatedAt(entry));
+    if (entry.kind === 'case_group') {
+      totalHistoryNestedRunCount += entry.historicalRuns.length;
+      for (const r of entry.historicalRuns) {
+        trackEarliestIso(r.updatedAt);
+      }
+      for (const r of entry.activeRuns) {
+        trackEarliestIso(r.updatedAt);
+      }
+    }
     const convId = entryConversationId(entry);
     const domKey = toConversationDomKey(convId);
     let bucket = historyByKey.get(domKey);
@@ -635,5 +660,7 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
     historyLanes: Object.freeze(historyLanes),
     totalHistoryCount: allHistoryEntries.length,
     hiddenHistoryCount: Math.max(0, allHistoryEntries.length - visibleHistoryEntryCount),
+    earliestHistoryUpdatedAt,
+    totalHistoryNestedRunCount,
   });
 }

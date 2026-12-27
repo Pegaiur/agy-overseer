@@ -15,6 +15,17 @@ export type BoardDrawerKind = 'none' | 'workers' | 'workspaces';
 export type BoardCaseTab = 'overview' | 'timeline' | 'runs' | 'workspace';
 export type BoardRunTab = 'overview' | 'report' | 'diff' | 'workspace';
 export type HistoryLaneMode = 'collapsed' | 'recent' | 'all';
+export type TailRecoveryState = 'idle' | 'recovering' | 'failed';
+
+export interface HistoryLoadFeedback {
+  readonly batchId: number;
+  readonly newLaneCount: number;
+  readonly addedEntryCount: number;
+  readonly addedHiddenCount: number;
+  readonly addedNestedRunCount: number;
+  readonly addedRawRecordCount: number;
+  readonly exhausted: boolean;
+}
 
 export interface BoardProjectOption {
   readonly projectId: string;
@@ -86,6 +97,9 @@ export interface BoardState {
   loading: boolean;
   loadingMoreRuns: boolean;
   loadingMoreCases: boolean;
+  lastHistoryLoadFeedback: HistoryLoadFeedback | null;
+  historyLoadBatchSeq: number;
+  tailRecoveryState: TailRecoveryState;
   errorBanner: string | null;
   /** true 表示当前 errorBanner 为写后待核实指引（静默轮询及其关联详情刷新与非显式引导快照不得覆盖或清除；显式关闭、手动刷新、筛选/分页或后续写动作时重置）。 */
   errorBannerSticky: boolean;
@@ -166,6 +180,9 @@ export function createInitialBoardState(): BoardState {
     loading: false,
     loadingMoreRuns: false,
     loadingMoreCases: false,
+    lastHistoryLoadFeedback: null,
+    historyLoadBatchSeq: 0,
+    tailRecoveryState: 'idle',
     errorBanner: null,
     errorBannerSticky: false,
     detailError: null,
@@ -231,6 +248,10 @@ export function resetBoardTailPagination(state: BoardState): void {
 export function resetBoardSessionState(state: BoardState): void {
   state.filterGeneration += 1;
   resetBoardTailPagination(state);
+  state.loadingMoreRuns = false;
+  state.loadingMoreCases = false;
+  state.lastHistoryLoadFeedback = null;
+  state.tailRecoveryState = 'idle';
   state.boardListLimit = DEFAULT_BOARD_LIST_LIMIT;
   state.conversationId = null;
   state.conversationContextEstablished = false;
