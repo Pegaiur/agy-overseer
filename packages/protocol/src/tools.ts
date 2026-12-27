@@ -7,12 +7,12 @@ import {
   CASE_RESUME_PROPERTIES,
   CASE_START_COLLAB_PROPERTIES,
   CASE_TOOL_SCHEMA,
-  CONVERSATION_ID_WRITE_SCHEMA,
   DISPATCH_TOOL_SCHEMA,
   QUERY_TOOL_SCHEMA,
+  SHARED_RUN_INPUT_PROPERTIES,
   STOP_TOOL_SCHEMA,
   WAIT_TOOL_SCHEMA,
-  WORKSPACE_OPTION_SCHEMA,
+  WORKSPACE_SELECTOR_FIELD_PROPS,
 } from './tool-schemas.ts';
 
 /** 5 个无头核心工具 + 5 个 Desktop 增配工具 = 精确 10 个规范 MCP 工具。 */
@@ -124,44 +124,21 @@ const TIMEOUT_SEC_PROP = Object.freeze({
   type: 'integer',
   minimum: 1,
   maximum: 600,
+  description: '单次阻塞等待超时秒数（1..600）。',
 });
 
 const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
-  brief: Object.freeze({ type: 'string', minLength: 1 }),
-  adapter: Object.freeze({ type: 'string' }),
-  workerId: Object.freeze({ type: 'string' }),
-  profile: Object.freeze({ type: 'string' }),
-  purpose: Object.freeze({ type: 'string' }),
-  title: Object.freeze({ type: 'string' }),
-  ephemeral: Object.freeze({ type: 'boolean' }),
-  threadId: Object.freeze({ type: 'string' }),
-  memoryScope: Object.freeze({ type: ['string', 'null'] }),
-  hermesHome: Object.freeze({ type: 'string' }),
-  entryPaths: Object.freeze({ type: 'array', items: Object.freeze({ type: 'string' }) }),
-  imagePaths: Object.freeze({ type: 'array', items: Object.freeze({ type: 'string' }) }),
-  scope: Object.freeze({ type: 'array', items: Object.freeze({ type: 'string' }) }),
-  sourceRunId: Object.freeze({ type: 'string' }),
-  sourceMode: Object.freeze({ type: 'string', enum: ['default', 'changes'] }),
-  isolation: Object.freeze({ type: 'string', enum: ['direct', 'worktree'] }),
-  workspace: WORKSPACE_OPTION_SCHEMA,
-  resumeSessionId: Object.freeze({ type: 'string' }),
-  sessionId: Object.freeze({ type: 'string' }),
-  keepSessionDir: Object.freeze({ type: 'boolean' }),
-  model: Object.freeze({ type: 'string' }),
-  thoughtLevel: Object.freeze({ type: 'string' }),
-  sessionKey: Object.freeze({ type: 'string' }),
-  memoryKey: Object.freeze({ type: 'string' }),
-  requestId: Object.freeze({ type: 'string' }),
-  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64 }),
-  actorSubject: Object.freeze({ type: 'string' }),
-  conversationId: CONVERSATION_ID_WRITE_SCHEMA,
+  ...SHARED_RUN_INPUT_PROPERTIES,
+  adapter: Object.freeze({ type: 'string', description: '显式驱动适配器（缺省随 workerId/profile 槽位解析）。' }),
+  requestId: Object.freeze({ type: 'string', description: SHARED_RUN_INPUT_PROPERTIES.requestId.description }),
+  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: 'Case 最大运行预算（1..64）。' }),
   timeoutSec: TIMEOUT_SEC_PROP,
 });
 
 const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   ...SUBMIT_WAIT_SHARED_PROPS,
-  prompt: Object.freeze({ type: 'string', minLength: 1 }),
-  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100 }),
+  prompt: Object.freeze({ type: 'string', minLength: 1, description: '任务提示词（v4.3 兼容别名，与 brief 二选一）。' }),
+  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100, description: '单发 Case 最大运行预算（1..100）。' }),
 });
 
 const DISPATCH_BRIEF_OR_PROMPT_ANY_OF = Object.freeze([
@@ -177,7 +154,7 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       type: 'object',
       properties: Object.freeze({
         ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
-        projectPath: Object.freeze({ type: 'string', minLength: 1 }),
+        projectPath: Object.freeze({ ...WORKSPACE_SELECTOR_FIELD_PROPS.projectPath, minLength: 1 }),
       }),
       required: Object.freeze(['projectPath']),
       anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
@@ -188,7 +165,7 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       type: 'object',
       properties: Object.freeze({
         ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
-        cwd: Object.freeze({ type: 'string', minLength: 1 }),
+        cwd: Object.freeze({ ...WORKSPACE_SELECTOR_FIELD_PROPS.cwd, minLength: 1 }),
       }),
       required: Object.freeze(['cwd']),
       anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
@@ -199,7 +176,7 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       type: 'object',
       properties: Object.freeze({
         ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
-        projectId: Object.freeze({ type: 'string', minLength: 1 }),
+        projectId: Object.freeze({ ...WORKSPACE_SELECTOR_FIELD_PROPS.projectId, minLength: 1 }),
       }),
       required: Object.freeze(['projectId']),
       anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
@@ -219,11 +196,11 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
         ...SUBMIT_WAIT_SHARED_PROPS,
         action: Object.freeze({ const: 'start' }),
         ...CASE_START_COLLAB_PROPERTIES,
-        projectPath: Object.freeze({ type: 'string' }),
-        cwd: Object.freeze({ type: 'string' }),
-        workspacePath: Object.freeze({ type: 'string' }),
-        targetPath: Object.freeze({ type: 'string' }),
-        projectId: Object.freeze({ type: 'string' }),
+        projectPath: WORKSPACE_SELECTOR_FIELD_PROPS.projectPath,
+        cwd: WORKSPACE_SELECTOR_FIELD_PROPS.cwd,
+        workspacePath: WORKSPACE_SELECTOR_FIELD_PROPS.workspacePath,
+        targetPath: WORKSPACE_SELECTOR_FIELD_PROPS.targetPath,
+        projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
       }),
       required: Object.freeze(['action', 'requestId', 'brief']),
       additionalProperties: false,
@@ -268,7 +245,8 @@ export function buildCanonicalToolDefinitions(
     },
     {
       name: 'overseer_query',
-      description: '只读查询 10 视图（projects/list/detail/status/artifact/request/reconcile/case_list/case_detail/case_status；支持 projectPath 与 projection/detail）。',
+      description:
+        '只读查询 10 视图（projects/list/detail/status/artifact/request/reconcile/case_list/case_detail/case_status；支持 projectPath 与 projection/detail）。注意：projects 返回历史登记项目列表而非当前工作区，切勿凭其首项猜测当前仓，可配 includeWorkers:true 读取实时能力目录。',
       inputSchema: QUERY_TOOL_SCHEMA,
     },
     {

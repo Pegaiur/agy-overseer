@@ -99,28 +99,28 @@
   - 对齐 `packages/sidecar/src/workers.ts` 目录能力与 `packages/sidecar/src/peer-inline.ts` 的实探有效能力交集。
 
 ### Wave 3 · 发行包自解释（含 L0 淡化模板）、冷启动防过拟合门禁与活体 Spec 收口
-- [ ] **3.1 发行包三层自解释收口（含 L0 淡化模板叙事）**：
+- [x] **3.1 发行包三层自解释收口（含 L0 淡化模板叙事）**：
   - 精炼更新 `plugin/rules/AGENTS.md`（硬守 `<= 12` 行 / `<= 2.5 KiB`，严守 `buildBundledRulesAgents` 与 `gate6-release-and-takeover.test.ts` 双通道标识约束，保留目录查、按需读 Skill、目标业务仓显式 `projectPath` 与红线）；
   - 以替换压缩更新 `plugin/skills/overseer/SKILL.md`（硬守 `<= 80` 行 / `<= 12 KiB`，按协作意图给最短范例实现 L0 淡化模板，补齐三类审查选型、顾问席显式触发约定、`sourceRunId`/`sourceMode`、能力感知 `imagePaths`、跨会话证据复盘与同仓兄弟会话交接轻打法，严守 `inbox.md` 暂缓边界）；
   - 共享 `packages/protocol/src/tool-schemas.ts` 与 `packages/protocol/src/tools.ts` 字段描述，消除 `dispatch`/`case`/`submit_wait` 漂移，明确区分 `query(projects)` 历史列表与当前工作区。
-- [ ] **3.2 防过拟合离线门禁（架构守卫 + 仓外冷启动系统测试）**：
-  - 拟新增 `tests/architecture/plugin-surface-guard.test.ts`：卡死 `plugin/rules/AGENTS.md` 与 `SKILL.md` 行数/字节上限，检验真实 `tools/list` 各分支字段描述完整性，严禁出现 `docs/specs/` 等仓内专属文档引用；
-  - 升级 `tests/system/gate2-bundle-acp.test.ts`（改为真实业务入口文件）并拟新增 `tests/system/cross-repo-cold-start.test.ts`：在仓外零 `AGENTS.md` / 零 `docs/specs/` / 零 `node_modules` 环境中运行真实 11 文件静态包 + 空账本 + 同名冲突业务文件，覆盖容器根、多根、跨盘、子目录、非 Git、大小写、复挂、混排图片与 Wave 1–2 新能力。
-- [ ] **3.3 活体 Spec 同步、收件箱清理与独立收尾**：
-  - 同波更新 `docs/specs/drivers.md` 与 `docs/specs/case-protocol.md`（回写长期决策与残债）；
-  - 同步清理 `docs/inbox.md` 第 15 行已完成的远程 `file://host/` 子项（保留其余 MSIX/UNC/ADS 项）；
-  - 全量离线门禁 + `--profile=next` 仓外隔离实机确认通过后，独立收尾提交 `git rm` 清理 `plan` 与 `notes`。
+- [x] **3.2 防过拟合离线门禁（架构守卫 + 仓外冷启动系统测试）**：
+  - 新增 `tests/architecture/plugin-surface-guard.test.ts`：卡死 `plugin/rules/AGENTS.md` 与 `SKILL.md` 行数/字节上限，检验真实 `tools/list` 各分支字段描述完整性，严禁出现 `docs/specs/` 等仓内专属文档引用；
+  - 升级 `tests/system/gate2-bundle-acp.test.ts`（改为真实业务入口文件）并新增 `tests/system/cross-repo-cold-start.test.ts`：在仓外零 `AGENTS.md` / 零 `docs/specs/` / 零 `node_modules` 环境中运行真实 11 文件静态包 + 空账本 + 同名冲突业务文件，覆盖容器根、多根、跨盘、子目录、非 Git、大小写、复挂、混排图片与 Wave 1–2 新能力。
+- [x] **3.3a 活体 Spec 同步与收件箱精准清理**：
+  - 同波更新 `docs/specs/drivers.md` 与 `docs/specs/case-protocol.md`（回写长期决策与锚点）；
+  - 同步清理 `docs/inbox.md` 第 15 行已完成的远程 `file://host/` 子项（保留其余 MSIX/UNC/ADS 项）。
+- [ ] **3.3b 独立收尾提交**：全量离线门禁 + `--profile=next` 仓外隔离实机确认通过后，独立收尾提交 `git rm` 清理 `plan` 与 `notes`。
 
 ---
 
 ## 验收标准
 
 ### 自动验证（CI 离线全绿门禁）
-- [ ] `pnpm run typecheck` 通过（三层 `tsconfig` 零错误，含 `@ovsr/ui` `types: []` 与精确 29 项纯 `.ts` 导出守卫）
-- [ ] `pnpm run version:check` 与 `pnpm run test:spec` 通过
-- [ ] `pnpm run check:capacity` 全变更生产/测试文件均严格 `<= 800` 行
-- [ ] `pnpm run test:all` 全量通过（含 `architecture` + `unit` + `integration` + `system`，含新增 `acp-peer-permission-and-empty-output`、`capability-aware-images`、`plugin-surface-guard` 与 `cross-repo-cold-start`）
-- [ ] `pnpm run build` 通过（11 文件静态单层包、零 `node_modules`、`metafile`/AST 守卫全绿）
+- [x] `pnpm run typecheck` 通过（三层 `tsconfig` 零错误，含 `@ovsr/ui` `types: []` 与精确 29 项纯 `.ts` 导出守卫）
+- [x] `pnpm run version:check` 与 `pnpm run test:spec` 通过
+- [x] `pnpm run check:capacity` 全变更生产/测试文件均严格 `<= 800` 行
+- [x] `pnpm run test:all` 全量通过（含 `architecture` + `unit` + `integration` + `system`，含新增 `acp-peer-permission-and-empty-output`、`capability-aware-images`、`plugin-surface-guard` 与 `cross-repo-cold-start`）
+- [x] `pnpm run build` 通过（11 文件静态单层包、零 `node_modules`、`metafile`/AST 守卫全绿）
 
 ### 人工 / 隔离实机确认（`--profile=next` 独立数据与仓外空白目录）
 - [ ] **实机 1（P0-1 + P0-2）**：在仓外独立临时 Git 仓用 `--profile=next` 跑通 `salon(blind_parallel)` 含 `agy-expert` + `gpt-expert` + `advisor`：验证首轮盲隔、次轮收到顾问白名单、`agy-acp` 真实调用 `ovsr-peer/ask_peer` 获窄放行成功拿到答复（若实机不具备结构化服务绑定证据则按契约 A 诚实维持拒绝并记录实证载荷；零空回伪完成）。
