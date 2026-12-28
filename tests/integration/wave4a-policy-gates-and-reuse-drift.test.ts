@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { ConfigDiagnosticsSnapshot, DriverStartContextPort } from '@ovsr/protocol';
+import { realpathSafe } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import {
   PRE_START_BLOCKED_REASONS,
@@ -14,10 +15,11 @@ import {
   createCodexGptDriver,
   createHermesAcpDriver,
 } from '@ovsr/drivers';
-import { planMemberSessionReuse } from '@ovsr/sidecar';
+import { buildSessionFingerprint, planMemberSessionReuse } from '@ovsr/sidecar';
 import { createInProcessChild, type InProcessChildApi } from '../support/in-process-child.ts';
 
-const makeTempDir = (prefix: string): string => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+const makeTempDir = (prefix: string): string =>
+  realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 
 function makeCtx(
   adapter: 'agy-acp' | 'codex-gpt' | 'hermes-acp',
@@ -448,14 +450,14 @@ test('session-reuse：历史 observed 模型/模式/沙箱漂移拦截自动复�
     const fullBinding = {
       ...params.binding,
       ...(params.adapter === 'agy-acp' ? { geminiDir: agyDir } : {}),
-      fingerprint: {
+      fingerprint: buildSessionFingerprint({
         adapter: params.adapter,
         model: params.model,
         thoughtLevel: null,
         mode: params.mode ?? 'auto',
         access: params.access,
-        cwdFolded: repoDir.toLowerCase().replaceAll('\\', '/'),
-      },
+        cwd: repoDir,
+      }),
     };
     store.markStarted({ runId: startRes.runId, instanceId: 'inst-drift', binding: fullBinding });
     store.commitRunSettlementAndAdvance({
