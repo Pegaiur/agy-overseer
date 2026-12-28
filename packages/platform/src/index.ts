@@ -77,6 +77,7 @@ export {
 
 export {
   WORKER_ROLE_ENV_KEY,
+  buildSidecarEnv,
   buildWorkerEnv,
   hasWorkerRoleEnv,
 } from './env.ts';

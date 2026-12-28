@@ -2,10 +2,13 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ContractError, ERROR_CODES, IPC_MAJOR } from '@ovsr/protocol';
 import {
   IpcClient,
   assertNoActiveLegacySidecar,
+  buildSidecarEnv,
   readRuntimeState,
   type RuntimeLayout,
   type SidecarRuntimeInfo,
@@ -128,25 +131,19 @@ export class SidecarLauncher {
   readonly #sidecarEntryPath: string;
   readonly #startTimeoutMs: number;
   readonly #pollIntervalMs: number;
-  readonly #spawnSidecar: (entryPath: string, args: readonly string[]) => void;
+  readonly #env?: Readonly<Record<string, string | undefined>>;
+  readonly #customSpawnSidecar?: (entryPath: string, args: readonly string[]) => void;
   #inFlight: Promise<SidecarRuntimeInfo> | null = null;
 
   constructor(options: SidecarLauncherOptions) {
     this.#layout = options.layout;
-    this.#sidecarEntryPath = options.sidecarEntryPath ?? options.layout.sidecarEntryPath;
+    const rawEntry = options.sidecarEntryPath ?? options.layout.sidecarEntryPath;
+    // 在切至 os.tmpdir() 前按调用方原工作目录绝对化入口路径，同时禁止空串/纯空白静默解析为 process.cwd()
+    this.#sidecarEntryPath = rawEntry.trim().length > 0 ? path.resolve(rawEntry) : '';
     this.#startTimeoutMs = options.startTimeoutMs ?? 8_000;
     this.#pollIntervalMs = options.pollIntervalMs ?? 60;
-    this.#spawnSidecar =
-      options.spawnSidecar ??
-      ((entryPath, args) => {
-        const child = spawn(process.execPath, [entryPath, ...args], {
-          stdio: 'ignore',
-          detached: true,
-          windowsHide: true,
-          env: options.env ? { ...options.env } : undefined,
-        });
-        child.unref();
-      });
+    this.#env = options.env;
+    this.#customSpawnSidecar = options.spawnSidecar;
   }
 
   /** 单飞互斥：并发调用共享同一个拉起 Promise；调用方传入 signal 时支持取消自身等待而不破坏其他并发调用。 */
@@ -168,7 +165,7 @@ export class SidecarLauncher {
     // 防止在现役 v4.3.0 Sidecar 仍在线运行于同一数据目录时拉起新版双写 SQLite
     await assertNoActiveLegacySidecar(this.#layout.pluginDataDir);
 
-    if (!fs.existsSync(this.#sidecarEntryPath)) {
+    if (!this.#sidecarEntryPath || !fs.existsSync(this.#sidecarEntryPath)) {
       throw new ContractError(
         ERROR_CODES.SIDECAR_UNAVAILABLE,
         `找不到 Sidecar 入口文件：${this.#sidecarEntryPath}`,
@@ -181,14 +178,51 @@ export class SidecarLauncher {
       `--plugin-root=${this.#layout.rootDir}`,
       `--plugin-data=${this.#layout.pluginDataDir}`,
     ];
-    this.#spawnSidecar(this.#sidecarEntryPath, args);
+
+    let spawnError: Error | null = null;
+    const throwIfSpawnFailed = (): void => {
+      if (!spawnError) return;
+      throw new ContractError(
+        ERROR_CODES.SIDECAR_UNAVAILABLE,
+        `懒拉起 Sidecar 失败（${this.#sidecarEntryPath}）：${spawnError.message}`,
+        { reason: 'spawn_failed' },
+      );
+    };
+
+    if (this.#customSpawnSidecar) {
+      this.#customSpawnSidecar(this.#sidecarEntryPath, args);
+    } else {
+      try {
+        const child = spawn(process.execPath, [this.#sidecarEntryPath, ...args], {
+          stdio: 'ignore',
+          detached: true,
+          windowsHide: true,
+          cwd: os.tmpdir(),
+          env: buildSidecarEnv(this.#env ?? process.env),
+        });
+        child.once('error', (err) => {
+          spawnError = err;
+        });
+        child.unref();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new ContractError(
+          ERROR_CODES.SIDECAR_UNAVAILABLE,
+          `懒拉起 Sidecar 失败（${this.#sidecarEntryPath}）：${msg}`,
+          { reason: 'spawn_failed' },
+        );
+      }
+    }
 
     const deadline = Date.now() + this.#startTimeoutMs;
     while (Date.now() < deadline) {
+      throwIfSpawnFailed();
       const ready = await probeRuntime(this.#layout);
       if (ready) return ready;
+      throwIfSpawnFailed();
       await sleep(this.#pollIntervalMs);
     }
+    throwIfSpawnFailed();
 
     throw new ContractError(
       ERROR_CODES.SIDECAR_UNAVAILABLE,
