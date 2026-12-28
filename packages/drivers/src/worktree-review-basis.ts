@@ -159,14 +159,18 @@ export function compareFrozenDeliveries(
   return { status: 'identical' };
 }
 
-/** 构造冻结交付的 ReviewBasis（含 rework 与上一有效交付对比）。 */
+/** 构造冻结交付的 ReviewBasis（含 rework 与上一有效交付对比；requirePreviousDelivery 缺失前版必落 unavailable 防 Fail-Open）。 */
 export function buildFrozenReviewBasis(input: {
   readonly filesPath: string;
   readonly diffPath: string;
   readonly manifest: WorktreeFilesManifest;
   readonly previousDelivery?: FrozenDeliveryRef | null;
+  readonly requirePreviousDelivery?: boolean;
 }): ReviewBasis {
-  const { filesPath, diffPath, manifest, previousDelivery } = input;
+  const { filesPath, diffPath, manifest, previousDelivery, requirePreviousDelivery } = input;
+  if (requirePreviousDelivery === true && !previousDelivery) {
+    return buildUnavailableReviewBasis('previous_delivery_missing');
+  }
   const changedCount = manifest.changed.length;
   const addedCount = manifest.added.length;
   const deletedCount = manifest.deleted.length;

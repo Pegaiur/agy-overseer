@@ -1,7 +1,18 @@
 // packages/drivers/src/hermes-acp-helpers.ts — Hermes ACP 模型唯一后缀匹配、只读 edit_approval_policy 降级守卫与 Gateway 证据检测
 
-import type { AcpConfigSnapshot } from '@ovsr/protocol';
+import {
+  clipAllowedValuesForDisplay,
+  type AcpConfigSnapshot,
+  type ConfigDiagnosticsSnapshot,
+} from '@ovsr/protocol';
+export {
+  classifyHermesGatewayEvidence,
+  detectHermesGatewayEvidence,
+  mergeHermesGatewayState,
+  type HermesGatewayEvidenceSource,
+} from './hermes-acp-gateway.ts';
 import type { AcpTransport } from './acp-transport.ts';
+import { buildAcpConfigDiagnosticsSnapshot } from './acp-policy.ts';
 import {
   AcpSessionError,
   applyObservedConfigUpdate,
@@ -108,42 +119,6 @@ export function isHermesReadonlyTask(input: {
   return purpose === 'research' || purpose === 'review' || purpose === 'consult';
 }
 
-/** 检测 initialize 能力、session 响应或 session/update 中的 Gateway / 后台代理证据。 */
-export function detectHermesGatewayEvidence(payload: unknown): boolean {
-  const rec = asRecord(payload);
-  if (!rec) return false;
-
-  const isTruthyEvidence = (val: unknown): boolean => {
-    if (val === true) return true;
-    if (typeof val === 'string' && val.trim().length > 0 && val.trim().toLowerCase() !== 'false' && val.trim().toLowerCase() !== 'none') {
-      return true;
-    }
-    if (val && typeof val === 'object' && !Array.isArray(val)) {
-      const obj = val as Record<string, unknown>;
-      if (obj['enabled'] === false || obj['active'] === false) return false;
-      return Object.keys(obj).length > 0;
-    }
-    return false;
-  };
-
-  if (
-    isTruthyEvidence(rec['externalGateway']) ||
-    isTruthyEvidence(rec['gateway']) ||
-    isTruthyEvidence(rec['background']) ||
-    isTruthyEvidence(rec['backgroundActive'])
-  ) {
-    return true;
-  }
-
-  for (const nestedKey of ['agentCapabilities', 'capabilities', 'session', 'meta', '_meta']) {
-    const nested = asRecord(rec[nestedKey]);
-    if (nested && detectHermesGatewayEvidence(nested)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export interface HermesConfigNegotiationInput {
   readonly model?: string;
   readonly effort?: string;
@@ -163,8 +138,19 @@ export interface HermesConfigNegotiationResult {
     readonly effort: string | null;
     readonly mode: string | null;
   }>;
+  readonly resolvedModel: string | null;
+  readonly modelUnsupported: boolean;
   readonly warnings: readonly string[];
   readonly snapshot: AcpConfigSnapshot;
+  readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
+}
+
+function formatHermesAllowedHint(choices: readonly string[]): string {
+  const clipped = clipAllowedValuesForDisplay(choices);
+  if (clipped.values.length === 0) return '（宿主未提供可选值）';
+  return clipped.truncated
+    ? `${clipped.values.join(', ')} 等共 ${clipped.total} 项`
+    : clipped.values.join(', ');
 }
 
 function readOwnOptionValue(opt: AcpConfigOption | undefined): string | null {
@@ -199,8 +185,8 @@ function updateObservedFromSetResult(
     return null;
   }
   const val = nonEmpty(rec['value']) ?? nonEmpty(rec['currentValue']);
-  if (val) {
-    applyObservedConfigUpdate(state, { configId: optionId, value: val });
+  if (val || Array.isArray(rec['options'])) {
+    applyObservedConfigUpdate(state, { ...rec, configId: optionId });
   }
   return val;
 }
@@ -220,17 +206,27 @@ export async function negotiateHermesSessionConfig(
   input: HermesConfigNegotiationInput,
 ): Promise<HermesConfigNegotiationResult> {
   const warnings: string[] = [];
+  const addWarning = (w: string): void => {
+    if (!warnings.includes(w)) warnings.push(w);
+    if (!state.configWarnings.includes(w)) state.configWarnings.push(w);
+  };
   const reqModel = nonEmpty(input.model);
   const reqEffort = nonEmpty(input.effort);
   const explicitMode = nonEmpty(input.mode);
   // 只读任务严禁通过显式非 'ask' mode 绕过 edit_approval_policy='ask' 降级守卫
   if (input.readonlyTask && explicitMode !== null && explicitMode !== 'ask') {
+    state.configRequested['model'] = reqModel;
+    state.configRequested['effort'] = reqEffort;
+    state.configRequested['mode'] = explicitMode;
     throw new AcpSessionError(
       'readonly_policy_downgrade_failed',
       `只读任务禁止显式放宽 mode=${explicitMode} 绕过 edit_approval_policy=ask 守卫，拒绝投递 prompt。`,
     );
   }
   const reqMode = input.readonlyTask ? explicitMode : (explicitMode ?? 'workspace_session');
+  state.configRequested['model'] = reqModel;
+  state.configRequested['effort'] = reqEffort;
+  state.configRequested['mode'] = reqMode;
 
   const modelOpt = findOptionByAliases(state.configOptions, HERMES_MODEL_ALIASES);
   const initialEffortOpt = findOptionByAliases(state.configOptions, HERMES_EFFORT_ALIASES);
@@ -241,6 +237,13 @@ export async function negotiateHermesSessionConfig(
   let observedModel: string | null = readOwnOptionValue(modelOpt);
   let observedEffort: string | null = readOwnOptionValue(initialEffortOpt);
   let observedMode: string | null = readOwnOptionValue(initialModeOpt);
+
+  const syncObservedToState = (): void => {
+    state.configObserved['model'] = observedModel;
+    state.configObserved['effort'] = observedEffort;
+    state.configObserved['mode'] = observedMode;
+  };
+  syncObservedToState();
 
   const syncObservedFromLatestOptions = (): void => {
     const mOpt = findOptionByAliases(state.configOptions, HERMES_MODEL_ALIASES);
@@ -259,44 +262,80 @@ export async function negotiateHermesSessionConfig(
       const v = readOwnOptionValue(mdOpt);
       if (v !== null) observedMode = v;
     }
+    syncObservedToState();
   };
 
   let resolvedModelForDriftCheck: string | null = reqModel;
+  let modelUnsupported = false;
 
-  // 1. Model 协商
+  // 1. Model 协商（显式请求模型不在完整宿主 allowedValues / 多义性 / 设置失败 / 实测不符一律启前阻断 model_unavailable）
   if (reqModel && state.sessionId) {
     if (!modelOpt) {
-      warnings.push('config_option_missing:model');
+      addWarning('config_option_missing:model');
+      if (observedModel !== null && observedModel !== reqModel) {
+        addWarning('config_drift');
+        syncObservedToState();
+        throw new AcpSessionError(
+          'model_unavailable',
+          `Hermes 请求的模型 "${reqModel}" 与宿主实测模型 "${observedModel}" 不符，已启前阻断并禁止静默降档。`,
+        );
+      }
     } else {
       const choices = flattenConfigOptionValues(modelOpt.options);
       const match = matchHermesModelOption(reqModel, choices);
       if (match.ambiguous) {
-        warnings.push('model_ambiguous');
-      } else if (!match.matched) {
-        warnings.push(`config_value_unsupported:model=${reqModel}`);
-      } else {
-        try {
-          let applied = false;
-          const applyModelSet = (raw: unknown): void => {
-            if (applied) return;
-            applied = true;
-            updateObservedFromSetResult(state, modelOpt.id, raw);
-          };
-          const res = await transport.request<unknown>(
-            'session/set_config_option',
-            {
-              sessionId: state.sessionId,
-              configId: modelOpt.id,
-              value: match.matched,
-            },
-            { timeoutMs: input.timeoutMs, onResponse: applyModelSet },
-          );
-          resolvedModelForDriftCheck = match.matched;
-          applyModelSet(res);
-          syncObservedFromLatestOptions();
-        } catch (err) {
-          warnings.push(`config_set_failed:model:${err instanceof Error ? err.message : String(err)}`);
-        }
+        modelUnsupported = true;
+        addWarning('model_ambiguous');
+        syncObservedToState();
+        throw new AcpSessionError(
+          'model_unavailable',
+          `Hermes 请求的模型 "${reqModel}" 命中多个候选，请指定完整 provider:model 标识，已启前阻断（候选：${formatHermesAllowedHint(match.candidates ?? [])}）。`,
+        );
+      }
+      if (!match.matched) {
+        modelUnsupported = true;
+        addWarning(`config_value_unsupported:model=${reqModel}`);
+        syncObservedToState();
+        throw new AcpSessionError(
+          'model_unavailable',
+          `Hermes 请求的模型 "${reqModel}" 不在宿主可选列表中（可选：${formatHermesAllowedHint(choices)}），已启前阻断并禁止静默降档。`,
+        );
+      }
+      try {
+        let applied = false;
+        const applyModelSet = (raw: unknown): void => {
+          if (applied) return;
+          applied = true;
+          updateObservedFromSetResult(state, modelOpt.id, raw);
+        };
+        const res = await transport.request<unknown>(
+          'session/set_config_option',
+          {
+            sessionId: state.sessionId,
+            configId: modelOpt.id,
+            value: match.matched,
+          },
+          { timeoutMs: input.timeoutMs, onResponse: applyModelSet },
+        );
+        resolvedModelForDriftCheck = match.matched;
+        applyModelSet(res);
+        syncObservedFromLatestOptions();
+      } catch (err) {
+        addWarning(`config_set_failed:model:${err instanceof Error ? err.message : String(err)}`);
+        syncObservedToState();
+        throw new AcpSessionError(
+          'model_unavailable',
+          `Hermes 设置模型 "${reqModel}" 失败：${err instanceof Error ? err.message : String(err)}`,
+          err,
+        );
+      }
+      if (observedModel !== null && observedModel !== match.matched) {
+        addWarning('config_drift');
+        syncObservedToState();
+        throw new AcpSessionError(
+          'model_unavailable',
+          `Hermes 请求的模型 "${reqModel}"（目标 "${match.matched}"）未生效，宿主实测模型为 "${observedModel}"，已启前阻断并禁止静默降档。`,
+        );
       }
     }
   }
@@ -305,11 +344,11 @@ export async function negotiateHermesSessionConfig(
   const effortOpt = findOptionByAliases(state.configOptions, HERMES_EFFORT_ALIASES);
   if (reqEffort && state.sessionId) {
     if (!effortOpt) {
-      warnings.push('config_option_missing:effort');
+      addWarning('config_option_missing:effort');
     } else {
       const choices = flattenConfigOptionValues(effortOpt.options);
       if (choices.length > 0 && !choices.includes(reqEffort)) {
-        warnings.push(`config_value_unsupported:effort=${reqEffort}`);
+        addWarning(`config_value_unsupported:effort=${reqEffort}`);
       } else {
         try {
           let applied = false;
@@ -330,7 +369,7 @@ export async function negotiateHermesSessionConfig(
           applyEffortSet(res);
           syncObservedFromLatestOptions();
         } catch (err) {
-          warnings.push(`config_set_failed:effort:${err instanceof Error ? err.message : String(err)}`);
+          addWarning(`config_set_failed:effort:${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
@@ -342,12 +381,11 @@ export async function negotiateHermesSessionConfig(
   if (input.readonlyTask) {
     if (!editApprovalOpt) {
       // 诚实披露未观测到只读策略选项：不强停、不伪造 observed.mode
-      if (!warnings.includes('readonly_policy_unverified')) {
-        warnings.push('readonly_policy_unverified');
-      }
+      addWarning('readonly_policy_unverified');
     } else if (state.sessionId) {
       const currentPolicy = readOwnOptionValue(editApprovalOpt);
       observedMode = currentPolicy;
+      syncObservedToState();
       if (currentPolicy !== 'ask') {
         const choices = flattenConfigOptionValues(editApprovalOpt.options);
         if (choices.length > 0 && !choices.includes('ask')) {
@@ -394,15 +432,32 @@ export async function negotiateHermesSessionConfig(
           );
         }
         observedMode = confirmedOwn;
+        syncObservedToState();
       }
     }
   } else if (reqMode && state.sessionId) {
+    const strictExplicitWriteMode = explicitMode !== null;
     if (!modeOpt) {
-      warnings.push('config_option_missing:mode');
+      addWarning('config_option_missing:mode');
+      if (strictExplicitWriteMode && observedMode !== null && observedMode !== explicitMode) {
+        addWarning('config_drift');
+        syncObservedToState();
+        throw new AcpSessionError(
+          'mode_unsupported',
+          `Hermes 写任务请求的 mode="${explicitMode}" 与宿主实测 "${observedMode}" 不符，请在 workers.json 对应槽位配置支持的写模式。`,
+        );
+      }
     } else {
       const choices = flattenConfigOptionValues(modeOpt.options);
       if (choices.length > 0 && !choices.includes(reqMode)) {
-        warnings.push(`config_value_unsupported:mode=${reqMode}`);
+        addWarning(`config_value_unsupported:mode=${reqMode}`);
+        if (strictExplicitWriteMode) {
+          syncObservedToState();
+          throw new AcpSessionError(
+            'mode_unsupported',
+            `Hermes 写任务请求的 mode="${explicitMode}" 不受宿主支持（可选：${formatHermesAllowedHint(choices)}），请在 workers.json 对应槽位配置支持的写模式。`,
+          );
+        }
       } else {
         try {
           let applied = false;
@@ -423,7 +478,23 @@ export async function negotiateHermesSessionConfig(
           applyModeSet(res);
           syncObservedFromLatestOptions();
         } catch (err) {
-          warnings.push(`config_set_failed:mode:${err instanceof Error ? err.message : String(err)}`);
+          addWarning(`config_set_failed:mode:${err instanceof Error ? err.message : String(err)}`);
+          if (strictExplicitWriteMode) {
+            syncObservedToState();
+            throw new AcpSessionError(
+              'mode_unsupported',
+              `Hermes 写任务设置 mode="${explicitMode}" 失败：${err instanceof Error ? err.message : String(err)}`,
+              err,
+            );
+          }
+        }
+        if (strictExplicitWriteMode && observedMode !== null && observedMode !== explicitMode) {
+          addWarning('config_drift');
+          syncObservedToState();
+          throw new AcpSessionError(
+            'mode_unsupported',
+            `Hermes 写任务请求的 mode="${explicitMode}" 未生效（宿主实测 "${observedMode}"），已启前阻断。`,
+          );
         }
       }
     }
@@ -438,7 +509,7 @@ export async function negotiateHermesSessionConfig(
     reqEffort !== null && observedEffort !== null && reqEffort !== observedEffort;
   const hasModeDrift = reqMode !== null && observedMode !== null && reqMode !== observedMode;
   if (hasModelDrift || hasEffortDrift || hasModeDrift) {
-    warnings.push('config_drift');
+    addWarning('config_drift');
   }
 
   const requested = Object.freeze({
@@ -451,28 +522,95 @@ export async function negotiateHermesSessionConfig(
     effort: observedEffort,
     mode: observedMode,
   });
+  syncObservedToState();
 
-  state.configRequested['model'] = requested.model;
-  state.configRequested['effort'] = requested.effort;
-  state.configRequested['mode'] = requested.mode;
-  state.configObserved['model'] = observed.model;
-  state.configObserved['effort'] = observed.effort;
-  state.configObserved['mode'] = observed.mode;
-  for (const w of warnings) {
-    if (!state.configWarnings.includes(w)) {
-      state.configWarnings.push(w);
-    }
-  }
+  const configDiagnostics = buildAcpConfigDiagnosticsSnapshot({
+    sessionState: state,
+    requested,
+    observed,
+    resolvedModel: resolvedModelForDriftCheck,
+    modelUnsupported,
+  });
 
   return {
     requested,
     observed,
+    resolvedModel: resolvedModelForDriftCheck,
+    modelUnsupported,
     warnings,
     snapshot: {
       requested: { ...requested },
       observed: { ...observed },
     },
+    ...(configDiagnostics ? { configDiagnostics } : {}),
   };
+}
+
+/** 实际投递 session/prompt 前终核只读 edit_approval_policy 与写模式/显式模型一致性，防 onBeforeSend 窗口漂移。 */
+export function assertHermesPolicyBeforePrompt(
+  state: AcpSessionState,
+  input: {
+    readonly readonlyTask: boolean;
+    readonly explicitMode?: string | null;
+    readonly explicitModel?: string | null;
+    readonly resolvedModel?: string | null;
+  },
+): void {
+  assertHermesReadonlyPolicyBeforePrompt(state, input);
+
+  const explicitModel = nonEmpty(input.explicitModel);
+  if (explicitModel !== null) {
+    const modelOpt = findOptionByAliases(state.configOptions, HERMES_MODEL_ALIASES);
+    const choices = modelOpt ? flattenConfigOptionValues(modelOpt.options) : [];
+    const lockedResolvedModel = nonEmpty(input.resolvedModel);
+    let expectedModel: string;
+    if (lockedResolvedModel !== null) {
+      // B4：终核严格沿用协商锁定的目标 provider:model，禁止重新后缀匹配并放行跨提供商漂移
+      if (modelOpt && choices.length > 0 && !choices.includes(lockedResolvedModel)) {
+        throw new AcpSessionError(
+          'model_unavailable',
+          `投递 prompt 前复核发现已协商模型 "${lockedResolvedModel}" 已不在宿主可选列表中，已启前阻断。`,
+        );
+      }
+      expectedModel = lockedResolvedModel;
+    } else {
+      const match = matchHermesModelOption(explicitModel, choices);
+      if (modelOpt && (match.ambiguous || !match.matched)) {
+        throw new AcpSessionError(
+          'model_unavailable',
+          `投递 prompt 前复核发现模型 "${explicitModel}" 不可用或存在多义性，已启前阻断。`,
+        );
+      }
+      expectedModel = match.matched ?? explicitModel;
+    }
+    const currentModel = readOwnOptionValue(modelOpt) ?? nonEmpty(state.configObserved['model']);
+    if (currentModel !== null && currentModel !== expectedModel) {
+      throw new AcpSessionError(
+        'model_unavailable',
+        `投递 prompt 前复核发现模型已漂移（expected=${expectedModel}, observed=${currentModel}），已启前阻断。`,
+      );
+    }
+  }
+
+  const explicitMode = nonEmpty(input.explicitMode);
+  if (!input.readonlyTask && explicitMode !== null) {
+    const editApprovalOpt = findOptionByAliases(state.configOptions, HERMES_EDIT_APPROVAL_ALIASES);
+    const modeOpt = editApprovalOpt ?? findOptionByAliases(state.configOptions, HERMES_MODE_ALIASES);
+    const choices = modeOpt ? flattenConfigOptionValues(modeOpt.options) : [];
+    if (choices.length > 0 && !choices.includes(explicitMode)) {
+      throw new AcpSessionError(
+        'mode_unsupported',
+        `投递 prompt 前复核发现写模式 "${explicitMode}" 不受宿主支持（可选：${formatHermesAllowedHint(choices)}），已启前阻断。`,
+      );
+    }
+    const currentMode = readOwnOptionValue(modeOpt) ?? nonEmpty(state.configObserved['mode']);
+    if (currentMode !== null && currentMode !== explicitMode) {
+      throw new AcpSessionError(
+        'mode_unsupported',
+        `投递 prompt 前复核发现写模式已漂移（expected=${explicitMode}, observed=${currentMode}），已启前阻断。`,
+      );
+    }
+  }
 }
 
 /** 实际投递 session/prompt 前复核只读 edit_approval_policy，防显式 mode 绕过或 onBeforeSend 期间配置漂移。 */

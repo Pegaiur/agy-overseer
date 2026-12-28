@@ -473,7 +473,7 @@ export function queryCaseDetailRead(
   return readCaseDetailInternal(db, caseId, options?.viewer ?? 'external', afterPostId, postLimit, options?.detail);
 }
 
-/** 内部状态机完整 Case 读取（不受外部 500 帖分页上限静默截断，仍严格经单一盲审上下文过滤）。 */
+/** 内部状态机完整 Case 读取（不受外部 500 帖分页上限静默截断；Worker 侧盲审隔离由 visibility.ts 单独守卫）。 */
 export function queryCaseDetailAllPostsRead(
   db: SqliteDatabaseLike,
   caseId: string,

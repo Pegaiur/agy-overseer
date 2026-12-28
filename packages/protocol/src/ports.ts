@@ -16,6 +16,13 @@ import type {
   WorkspaceKind,
   WorkspaceProbeResult,
 } from './domain.ts';
+import type {
+  ActiveRunSummary,
+  ConfigDiagnosticsSnapshot,
+  DeliveryAssessment,
+  HermesGatewayState,
+  RunLiveness,
+} from './driver-policy.ts';
 import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitEnvelope } from './exit-boundary.ts';
 import type { SelectedReport } from './wait.ts';
@@ -97,6 +104,7 @@ export interface StoreSettlementPortInput {
   readonly result?: Readonly<Record<string, unknown>>;
   readonly stopEvidence?: StopEvidence | null;
   readonly ovsrAction?: ParsedOvsrAction | null;
+  readonly deliveryAssessment?: DeliveryAssessment | null;
   readonly stoppedDuringSettlement?: boolean;
   readonly preStartBlocked?: boolean;
   readonly refundBudget?: boolean;
@@ -118,6 +126,38 @@ export interface StoreSettlementPortResult {
   readonly exit: ExitEnvelopeSnapshotPort;
   readonly unresolvedRunIds: readonly string[];
   readonly refunded: boolean;
+}
+
+export interface StoreSettlementFallbackPortInput {
+  readonly runId: string;
+  readonly instanceId: string;
+  readonly reason?: string | null;
+  readonly diagnosticMessage?: string | null;
+  readonly now?: string;
+}
+
+export interface StoreSettlementFallbackPortResult {
+  readonly applied: boolean;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly segment: number;
+  readonly runStatus: RunStatus;
+  readonly reason: string | null;
+  readonly caseState: CaseState;
+  readonly revision: number;
+  readonly isInlinePeerChild: boolean;
+  readonly parentRunId: string | null;
+  readonly transitionedCase: boolean;
+  readonly deferredCaseTransition: boolean;
+}
+
+export interface SidecarUnresolvedSettlementFault {
+  readonly runId: string;
+  readonly caseId: string;
+  readonly segment: number;
+  readonly reason: string;
+  readonly count: number;
+  readonly failedAt: string;
 }
 
 export interface StoreRecoverPortResult {
@@ -191,6 +231,11 @@ export interface RunStatusSnapshotPort {
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;
   readonly executionSummary?: ExecutionSummary;
+  readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
+  readonly sandbox?: string | null;
+  readonly gatewayState?: HermesGatewayState | null;
+  readonly liveness?: RunLiveness;
+  readonly warnings?: readonly string[];
 }
 
 export interface CaseStatusSnapshotPort {
@@ -211,6 +256,7 @@ export interface CaseStatusSnapshotPort {
   readonly unresolvedRunIds: readonly string[];
   readonly exit: ExitEnvelopeSnapshotPort | null;
   readonly selectedReports?: readonly SelectedReport[] | null;
+  readonly activeRuns?: readonly ActiveRunSummary[];
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;
@@ -339,6 +385,7 @@ export interface StorePort {
     readonly instanceId: string;
     readonly activityText?: string | null;
     readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly liveness?: RunLiveness;
   }): void;
   markStopping(input: {
     readonly runId: string;
@@ -346,6 +393,9 @@ export interface StorePort {
     readonly reason?: string;
   }): void;
   commitRunSettlementAndAdvance(input: StoreSettlementPortInput): StoreSettlementPortResult;
+  commitSettlementFallback(
+    input: StoreSettlementFallbackPortInput,
+  ): StoreSettlementFallbackPortResult;
   recover(input: { readonly instanceId: string }): StoreRecoverPortResult;
   listPendingWakes(): readonly PendingWakeEntryPort[];
   clearPendingWakes(input: { readonly caseId: string; readonly wakeKeys?: readonly string[] }): void;
@@ -406,6 +456,7 @@ export interface StorePort {
 
 export interface DriverActivityMetaPort {
   readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly liveness?: RunLiveness;
 }
 
 export interface DriverStartHooksPort {
@@ -515,6 +566,7 @@ export interface DriverRunHandlePort {
   readonly endTurnReceived: boolean;
   stop(cause: string): Promise<StopEvidence | null>;
   wait(): Promise<DriverRunOutcomePort>;
+  requestReadback?(): Promise<void> | void;
 }
 
 export interface DriverPort {

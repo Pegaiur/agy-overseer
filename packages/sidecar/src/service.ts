@@ -266,6 +266,22 @@ export class SidecarService {
     sessionRoot?: string,
     actor?: Readonly<Record<string, unknown>>,
   ): Promise<unknown> {
+    if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
+      if (typeof input['mode'] !== 'string' || input['mode'].trim().length === 0) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串。', {
+          reason: 'invalid_field_value',
+          details: { field: 'mode' },
+        });
+      }
+      const modeLower = input['mode'].trim().toLowerCase();
+      if (modeLower === 'any' || modeLower === 'all') {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${input['mode'].trim()}"。`,
+          { reason: 'reserved_wait_mode', details: { field: 'mode' } },
+        );
+      }
+    }
     const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
     const rawWsObj = resolveEffectiveWorkspaceOption(input);
     const rawReuseWsId = extractReuseWorkspaceId(input);
@@ -397,6 +413,7 @@ export class SidecarService {
           ...(asOptionalString(input['thoughtLevel'])
             ? { thoughtLevel: asOptionalString(input['thoughtLevel']) }
             : {}),
+          ...(asOptionalString(input['mode']) ? { mode: asOptionalString(input['mode']) } : {}),
           ...(rawMemScope === 'run' ||
           rawMemScope === 'case' ||
           rawMemScope === 'project' ||
@@ -545,7 +562,9 @@ export class SidecarService {
     switch (action) {
       case 'start': {
         const template = asOptionalString(input['template']) ?? 'single';
-        if (template === 'single' && !Array.isArray(input['members'])) {
+        const hasMembers =
+          Object.prototype.hasOwnProperty.call(input, 'members') && input['members'] !== undefined;
+        if (template === 'single' && !hasMembers) {
           const effectiveWs = resolveEffectiveWorkspaceOption(input);
           const rawCfg =
             input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
@@ -564,6 +583,13 @@ export class SidecarService {
                 }
               : input;
           return await this.#handleDispatch(singleInput, sessionRoot, actor);
+        }
+        if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
+          throw new ContractError(
+            ERROR_CODES.INVALID_INPUT,
+            '含 members 的 case(start) 禁止传入顶层 mode，请在对应成员的 members[i].mode 中指定驱动运行模式。',
+            { reason: 'top_level_mode_forbidden_with_members' },
+          );
         }
         if (
           template !== 'single' &&

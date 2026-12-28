@@ -1,9 +1,12 @@
 // packages/sidecar/src/settlement-diagnostics.ts — 统一终态降级裁决、未启动绑定判定与脱敏限长诊断落盘
 
 import {
+  mergeRunLiveness,
   resolveUnsettledStopReason,
+  sanitizeRunLiveness,
   type DriverRunOutcomePort,
   type ReviewBasis,
+  type RunLiveness,
   type RunStatusSnapshotPort,
   type StopEvidence,
   type StoreSettlementPortInput,
@@ -97,6 +100,8 @@ export interface ResolveOutcomeSettlementInput {
   readonly includeReportPathAlias?: boolean;
   /** 若驱动未返回 toolEvents 且节流器回收了最后快照，可作异常兜底。 */
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  /** 节流器回收的末窗活性快照（与驱动终态 result.liveness 合并，驱动终态显式字段优先）。 */
+  readonly fallbackLiveness?: RunLiveness;
 }
 
 export interface ResolvedOutcomeSettlement {
@@ -136,6 +141,7 @@ export function resolveOutcomeSettlement(
     preview,
     includeReportPathAlias,
     fallbackToolEvents,
+    fallbackLiveness,
   } = input;
 
   const isUnstartedBound = isUnstartedBoundRun(current);
@@ -250,6 +256,12 @@ export function resolveOutcomeSettlement(
   ) {
     resultPayload['toolEvents'] = [...fallbackToolEvents];
   }
+  const mergedLiveness = mergeRunLiveness(fallbackLiveness, resultPayload['liveness']);
+  if (mergedLiveness !== undefined) {
+    resultPayload['liveness'] = mergedLiveness;
+  } else {
+    delete resultPayload['liveness'];
+  }
   if (summary !== undefined) resultPayload['summary'] = summary;
   if (preview !== undefined) resultPayload['preview'] = preview;
   if (artifactPath !== null) {
@@ -330,9 +342,20 @@ export function buildEarlyExitSettlementInput(params: {
   readonly stopEvidence: StopEvidence | null;
   readonly stopError?: string | null;
   readonly lastToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly lastLiveness?: RunLiveness;
 }): StoreSettlementPortInput {
-  const { runId, instanceId, current, kind, reason, message, stopEvidence, stopError, lastToolEvents } =
-    params;
+  const {
+    runId,
+    instanceId,
+    current,
+    kind,
+    reason,
+    message,
+    stopEvidence,
+    stopError,
+    lastToolEvents,
+    lastLiveness,
+  } = params;
   const isBeforeSend = current.sendState === 'none';
   const isUnstartedBound = isUnstartedBoundRun(current);
   const preStatus: TerminalRunStatus =
@@ -389,6 +412,10 @@ export function buildEarlyExitSettlementInput(params: {
   }
   if (lastToolEvents && lastToolEvents.length > 0) {
     resultPayload['toolEvents'] = [...lastToolEvents];
+  }
+  const sanitizedLiveness = sanitizeRunLiveness(lastLiveness);
+  if (sanitizedLiveness !== undefined) {
+    resultPayload['liveness'] = sanitizedLiveness;
   }
 
   return {

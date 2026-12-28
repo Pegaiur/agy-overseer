@@ -12,6 +12,7 @@ import {
   type CaseDetailView, type PostView, type RunDetailView, type StoreHandle,
 } from '@ovsr/store';
 import {
+  checkPriorObservedPolicyDrift,
   checkSalonBlindRunUnlock,
   extractPriorRunFingerprint,
   isLegacyFullRunDeliveredPeerGuide,
@@ -477,6 +478,32 @@ export function planMemberSessionReuse(
     return makeColdStart(unlockCheck.reason ?? 'prior_blind_unpublished');
   }
 
+  const checkPriorLaunchOrReserveDrift = (): 'observed_policy_drift' | 'fingerprint_changed' | null => {
+    if (input.phase === 'launch' && fingerprint) {
+      const priorFp = extractPriorRunFingerprint(prior, caseDetail);
+      if (!priorFp || !fingerprintsEqual(fingerprint, priorFp)) {
+        return 'fingerprint_changed';
+      }
+      return checkPriorObservedPolicyDrift({
+        prior,
+        adapter,
+        access,
+        requestedModel: fingerprint.model,
+        effectiveMode: fingerprint.mode,
+      });
+    }
+    if (input.phase === 'reserve') {
+      return checkPriorObservedPolicyDrift({
+        prior,
+        adapter,
+        access,
+        requestedModel: input.model,
+        effectiveMode: input.mode,
+      });
+    }
+    return null;
+  };
+
   if (adapter === CODEX_ADAPTER_ID) {
     const priorThreadId = nonEmpty(prior.binding['threadId']);
     if (!priorThreadId) return makeColdStart('prior_missing_thread_id');
@@ -488,12 +515,8 @@ export function planMemberSessionReuse(
       return makeColdStart('explicit_thread_override');
     }
 
-    if (input.phase === 'launch' && fingerprint) {
-      const priorFp = extractPriorRunFingerprint(prior, caseDetail);
-      if (!priorFp || !fingerprintsEqual(fingerprint, priorFp)) {
-        return makeColdStart('fingerprint_changed');
-      }
-    }
+    const codexDrift = checkPriorLaunchOrReserveDrift();
+    if (codexDrift) return makeColdStart(codexDrift);
 
     const derivedKey = `${CODEX_THREAD_KEY_PREFIX}${priorThreadId}`;
     const sessionKey = explicitStartSessionKey ?? derivedKey;
@@ -537,12 +560,8 @@ export function planMemberSessionReuse(
     return makeColdStart('session_dir_missing');
   }
 
-  if (input.phase === 'launch' && fingerprint) {
-    const priorFp = extractPriorRunFingerprint(prior, caseDetail);
-    if (!priorFp || !fingerprintsEqual(fingerprint, priorFp)) {
-      return makeColdStart('fingerprint_changed');
-    }
-  }
+  const agyDrift = checkPriorLaunchOrReserveDrift();
+  if (agyDrift) return makeColdStart(agyDrift);
 
   const isReserve = input.phase === 'reserve';
   return {

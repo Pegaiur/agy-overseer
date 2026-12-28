@@ -150,10 +150,22 @@ function buildDeliveryAttemptInfo(params: {
   const basis = parsedBasis ? formatReviewBasisDisplay(parsedBasis, { access }) : null;
   const disclosure = globalRun ? extractManifestDisclosure(globalRun) : null;
 
-  // 真实生产链路由结算控制帖写入裁决原因，unavailable.reason 独立留在 basis 证据区不混写
+  // 真实生产链路由结算控制帖写入裁决原因，unavailable.reason 独立留在 basis 证据区不混写；
+  // 若未生效交付帖自身仅携带常规完卷 reason（如 end_turn/completed），优先回溯关联结算裁决或 deliveryAssessment.reason
+  const rawPayloadReason = readNonEmptyStr(post.payload['reason']);
+  const isGenericRunCompletionReason =
+    rawPayloadReason === 'end_turn' || rawPayloadReason === 'completed';
+  const assessmentReason =
+    post.payload['deliveryAssessment'] &&
+    typeof post.payload['deliveryAssessment'] === 'object' &&
+    !Array.isArray(post.payload['deliveryAssessment'])
+      ? readNonEmptyStr((post.payload['deliveryAssessment'] as Record<string, unknown>)['reason'])
+      : null;
+  const controlReason = resolveSettlementControlReasonForDelivery(posts, post.id, candidateRunIds);
   const reason =
-    readNonEmptyStr(post.payload['reason']) ??
-    resolveSettlementControlReasonForDelivery(posts, post.id, candidateRunIds);
+    post.payload['effective'] === false && isGenericRunCompletionReason
+      ? (controlReason ?? assessmentReason ?? rawPayloadReason)
+      : (rawPayloadReason ?? controlReason ?? assessmentReason);
 
   return {
     postId: post.id,

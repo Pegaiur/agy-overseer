@@ -4,6 +4,8 @@ import {
   buildProtocolExitFact,
   decideReworkSettlement,
   decideSalonTurn,
+  evaluateWriteDelivery,
+  sanitizeInteractionSummary,
 } from '@ovsr/protocol';
 import type { AdvancePlanOutcome } from '@ovsr/store';
 import {
@@ -30,6 +32,7 @@ import {
 import { buildSingleTemplateSettlementPlan } from './case-advance-single.ts';
 
 export {
+  assessMultiRunDelivery,
   compilePlanFromCaseDetail,
   extractRunTurnContext,
   parseFullReportOvsrAction,
@@ -78,6 +81,36 @@ function planProductionStageAdvance(
             }
           : {}),
         transitionToWaiting: { exitFact: decision.exitFact },
+      };
+    }
+    const reworkAssessment =
+      ctx.deliveryAssessment ??
+      evaluateWriteDelivery({
+        access: ctx.runDetail.access,
+        runStatus: txCtx.effectiveStatus,
+        runReason: ctx.effectiveReason,
+        reviewBasis: ctx.reviewBasis,
+        interaction: sanitizeInteractionSummary(ctx.runDetail.result?.['interaction']) ?? null,
+        hasReport:
+          typeof ctx.summary === 'string' ||
+          typeof ctx.preview === 'string' ||
+          ctx.artifactPath !== null,
+        parsedAction: ctx.parsedAction,
+        isRework: true,
+      });
+    if (
+      ctx.reviewBasis?.kind !== 'frozen' &&
+      reworkAssessment.effective === false &&
+      reworkAssessment.reason === 'write_delivery_unverified'
+    ) {
+      return {
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({
+            class: 'needs_ruling',
+            reason: 'write_delivery_unverified',
+            anchor: { stage: 'rework', cycle, sourceRunId: ctx.runDetail.runId },
+          }),
+        },
       };
     }
     return buildReviewSolicitReservation({
@@ -144,6 +177,36 @@ function planProductionStageAdvance(
             sourceRunId: ctx.runDetail.runId,
             askerMemberIds: [ctx.runDetail.memberId],
           },
+        }),
+      },
+    };
+  }
+
+  const implementAssessment =
+    ctx.deliveryAssessment ??
+    evaluateWriteDelivery({
+      access: ctx.runDetail.access,
+      runStatus: txCtx.effectiveStatus,
+      runReason: ctx.effectiveReason,
+      reviewBasis: ctx.reviewBasis,
+      interaction: sanitizeInteractionSummary(ctx.runDetail.result?.['interaction']) ?? null,
+      hasReport:
+        typeof ctx.summary === 'string' ||
+        typeof ctx.preview === 'string' ||
+        ctx.artifactPath !== null,
+      parsedAction: ctx.parsedAction,
+      isRework: false,
+    });
+  if (
+    implementAssessment.effective === false &&
+    implementAssessment.reason === 'write_delivery_unverified'
+  ) {
+    return {
+      transitionToWaiting: {
+        exitFact: buildProtocolExitFact({
+          class: 'needs_ruling',
+          reason: 'write_delivery_unverified',
+          anchor: { stage: 'implement', cycle, sourceRunId: ctx.runDetail.runId },
         }),
       },
     };
@@ -246,11 +309,16 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       ...(ctx.preview !== undefined ? { preview: ctx.preview } : {}),
       ...(ctx.artifactPath !== null ? { artifactPath: ctx.artifactPath, reportPath: ctx.artifactPath } : {}),
       ...(ctx.reviewBasis ? { reviewBasis: ctx.reviewBasis } : {}),
+      ...(ctx.deliveryAssessment ? { deliveryAssessment: ctx.deliveryAssessment } : {}),
       parsedAction: ctx.parsedAction,
     };
+    const requestedEffective = ctx.deliveryAssessment ? ctx.deliveryAssessment.effective : true;
     return {
       reply: null,
-      delivery: ctx.effectiveStatus === 'completed' && !isIntermediateProd ? { payload: deliveryPayload, effective: true } : null,
+      delivery:
+        ctx.effectiveStatus === 'completed' && !isIntermediateProd
+          ? { payload: deliveryPayload, effective: requestedEffective }
+          : null,
       usedReturnHoldAskPostId,
       planAdvance: (txCtx) => planProductionStageAdvance(ctx, tc, isRework, cycle, txCtx),
     };

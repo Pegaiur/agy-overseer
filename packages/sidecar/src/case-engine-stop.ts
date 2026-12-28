@@ -1,10 +1,15 @@
 // packages/sidecar/src/case-engine-stop.ts — CaseEngine 两事务 stop 与父停级联编排辅助
 
 import {
+  ContractError,
+  ERROR_CODES,
+  canonicalIntent,
   isActiveRunStatus,
+  type DriverRegistryPort,
   type DriverRunHandlePort,
 } from '@ovsr/protocol';
 import type { StoreHandle } from '@ovsr/store';
+import type { RunActivityTracker } from './activity-throttle.ts';
 import { buildFinalStopReceipt, raceWithTimeout } from './engine-helpers.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 import type { RunRuntimeState } from './run-runtime-state.ts';
@@ -78,6 +83,9 @@ export async function executeStopOrchestration(
       if (!handle) continue;
       if (handle.capabilities.stop === 'external') {
         externalBlockedRuns.add(targetRunId);
+        if (typeof handle.requestReadback === 'function') {
+          void Promise.resolve(handle.requestReadback()).catch(() => {});
+        }
         continue;
       }
       handlesToStop.push({ runId: targetRunId, handle });
@@ -120,4 +128,81 @@ export async function executeStopOrchestration(
   } finally {
     env.activeStopExternalTrackers.delete(externalBlockedRuns);
   }
+}
+
+export interface InFlightStopEntry {
+  readonly intent: string;
+  readonly promise: Promise<Readonly<Record<string, unknown>>>;
+}
+
+/** 按 requestId 单飞去重并校验规范意图，防止同号并发 stop 相互踩踏。 */
+export function runDeduplicatedStop(
+  input: StopOrchestrationInput,
+  inFlightStops: Map<string, InFlightStopEntry>,
+  execute: () => Promise<Readonly<Record<string, unknown>>>,
+): Promise<Readonly<Record<string, unknown>>> {
+  const intent = canonicalIntent({
+    action: 'stop',
+    ...(input.runId ? { runId: input.runId } : {}),
+    ...(input.caseId ? { caseId: input.caseId } : {}),
+  });
+  const existing = inFlightStops.get(input.requestId);
+  if (existing) {
+    if (existing.intent !== intent) {
+      return Promise.reject(
+        new ContractError(
+          ERROR_CODES.REQUEST_CONFLICT,
+          `request_id=${input.requestId} 已在途但 stop 意图不一致。`,
+          { reason: 'idempotency_mismatch', details: { requestId: input.requestId } },
+        ),
+      );
+    }
+    return existing.promise;
+  }
+  const task = execute().finally(() => {
+    if (inFlightStops.get(input.requestId)?.promise === task) {
+      inFlightStops.delete(input.requestId);
+    }
+  });
+  inFlightStops.set(input.requestId, { intent, promise: task });
+  return task;
+}
+
+export interface DisposeEngineResourcesEnv {
+  readonly runtime: RunRuntimeState;
+  readonly shutdownCancelledRunIds: Set<string>;
+  readonly lateDisposePromises: Set<Promise<unknown>>;
+  readonly activityTracker: RunActivityTracker;
+  readonly drivers: DriverRegistryPort;
+  readonly disposeInlinePeerAsks: () => readonly string[];
+}
+
+/** 停机资源清理编排：排空轮内问询、冻结启动中与在途运行、停稳本地句柄与迟到句柄，并联动驱动 dispose()。 */
+export async function disposeEngineResources(env: DisposeEngineResourcesEnv): Promise<void> {
+  env.disposeInlinePeerAsks();
+  const localSettlingTasks: Promise<unknown>[] = [];
+  for (const runId of env.runtime.runTasks.keys()) {
+    env.runtime.frozenRuns.add(runId);
+    env.runtime.frozenReasons.set(runId, 'shutdown');
+  }
+  for (const [runId, handle] of env.runtime.activeHandles.entries()) {
+    if (handle.capabilities.stop !== 'external') {
+      localSettlingTasks.push(env.runtime.dispatchHandleStop(runId, handle, 'shutdown'));
+    }
+  }
+  // 在同步派发完本地 shutdown 停机（已锁存 'shutdown' 首因）后立即启动驱动 dispose，
+  // 防止等待本地运行停稳的 5s 窗口内外部驱动（如 Codex）断线新建补读连接或遗漏在途补读连接
+  const driverDisposeTask = env.drivers.disposeAll();
+  for (const runId of new Set([...env.shutdownCancelledRunIds, ...env.runtime.runTasks.keys()])) {
+    const handle = env.runtime.activeHandles.get(runId);
+    if (handle && handle.capabilities.stop === 'external') continue;
+    const task = env.runtime.runTasks.get(runId);
+    if (task) localSettlingTasks.push(task);
+  }
+  env.shutdownCancelledRunIds.clear();
+  if (localSettlingTasks.length > 0) await raceWithTimeout(localSettlingTasks, 5_000);
+  if (env.lateDisposePromises.size > 0) await raceWithTimeout([...env.lateDisposePromises], 2_000);
+  env.activityTracker.disposeAll();
+  await driverDisposeTask;
+  if (env.lateDisposePromises.size > 0) await raceWithTimeout([...env.lateDisposePromises], 1_000);
 }

@@ -46,10 +46,15 @@ const MINIMAL_RECEIPT_KEYS = [
 
 const ESSENTIAL_RECEIPT_KEYS = ['requestId', 'runId', 'caseId'] as const;
 
-/** Step 1 与 Step 2 共享剥离的重型元数据键（保住 revision 与 exit，防止 Step 2 独立构造时复活已剥离字段）。 */
+/** Step 1 与 Step 2 共享剥离的重型元数据与增量观测摘要键（保住 revision 与 exit，防止 Step 2 独立构造时复活已剥离字段）。 */
 const STEP1_AND_STEP2_STRIPPED_ITEM_KEYS: ReadonlySet<string> = new Set([
   'selectedReports',
   'executionSummary',
+  'updatedAt',
+  'liveness',
+  'activeRuns',
+  'warnings',
+  'configDiagnostics',
 ]);
 
 export function measureRpcBytes(result: McpToolCallResult, rpcId: string | number | null): number {

@@ -9,6 +9,7 @@ import {
   serializeSidecarError,
   type ErrorCode,
   type PluginProfile,
+  type SidecarUnresolvedSettlementFault,
 } from '@ovsr/protocol';
 import { INSTANCE_ID_HEADER, PROFILE_HEADER, type SidecarDiagnosticEntry } from '@ovsr/platform';
 import { STORE_SCHEMA_VERSION } from '@ovsr/store';
@@ -36,6 +37,7 @@ export interface SidecarHttpServerOptions {
   readonly service: SidecarService;
   readonly getActivityCounts: () => EngineActivityCounts;
   readonly getDiagnostics?: () => readonly SidecarDiagnosticEntry[];
+  readonly getUnresolvedSettlementFaults?: () => readonly SidecarUnresolvedSettlementFault[];
   readonly onPeerAsk?: (
     body: Record<string, unknown>,
     ctx: { readonly signal: AbortSignal },
@@ -331,6 +333,10 @@ export async function createSidecarHttpServer(
       if (!draining) armIdleTimer();
       const counts = getActivityCounts();
       const diagnostics = options.getDiagnostics?.();
+      const unresolvedSettlementFaults = options.getUnresolvedSettlementFaults?.();
+      const hasUnresolvedFaults = Boolean(
+        unresolvedSettlementFaults && unresolvedSettlementFaults.length > 0,
+      );
       sendJson(res, 200, {
         ok: true,
         ready: !draining,
@@ -341,6 +347,7 @@ export async function createSidecarHttpServer(
         ipcMajor: IPC_MAJOR,
         features: SIDECAR_FEATURES,
         ...(diagnostics && diagnostics.length > 0 ? { diagnostics } : {}),
+        ...(hasUnresolvedFaults ? { degraded: true, unresolvedSettlementFaults } : {}),
         version: OVERSEER_VERSION,
         instanceId,
         profile,

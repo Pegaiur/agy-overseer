@@ -1,12 +1,21 @@
 // packages/ui/src/components/RunOverviewTab.tsx — Run 详情「概览」Tab 内容区（基础规格、评审基准、用量、停稳诊断、告警、工具轨迹与视觉证据）
 
 import type { BoardRunProjection } from '@ovsr/protocol/ui';
-import { formatRunStatusLabel, type RunExecutionSpecs } from '../formatters.ts';
+import {
+  formatClockOrDate,
+  formatLocalDateTime,
+  formatRunStatusLabel,
+  type RunExecutionSpecs,
+} from '../formatters.ts';
 import { formatRunReasonLabel } from '../reason-labels.ts';
 import type { ReviewBasisDisplay } from '../review-basis.ts';
 import type {
   AgyUsageSummaryDisplay,
+  RunConfigDiagnosticsDisplay,
+  RunDeliveryAssessmentDisplay,
   RunDiagnosticsDisplay,
+  RunInteractionDisplay,
+  RunLivenessDisplay,
   ToolEventStatusBucket,
   ToolEventsSummary,
 } from '../run-observability.ts';
@@ -56,6 +65,10 @@ export interface RunOverviewTabProps {
   readonly usageDisplay: AgyUsageSummaryDisplay | null;
   readonly stopEvidence: Readonly<Record<string, unknown>> | null;
   readonly diagnostics: RunDiagnosticsDisplay | null;
+  readonly liveness?: RunLivenessDisplay | null;
+  readonly configDiagnostics?: RunConfigDiagnosticsDisplay | null;
+  readonly interaction?: RunInteractionDisplay | null;
+  readonly deliveryAssessment?: RunDeliveryAssessmentDisplay | null;
   readonly warnings: readonly string[];
   readonly toolSummary: ToolEventsSummary;
   readonly toolEventsExpanded: boolean;
@@ -72,6 +85,10 @@ export function RunOverviewTab({
   usageDisplay,
   stopEvidence,
   diagnostics,
+  liveness = null,
+  configDiagnostics = null,
+  interaction = null,
+  deliveryAssessment = null,
   warnings,
   toolSummary,
   toolEventsExpanded,
@@ -130,6 +147,167 @@ export function RunOverviewTab({
       </section>
 
       <ReviewBasisSection basis={reviewBasis} />
+
+      {deliveryAssessment ? (
+        <section className="ov-section" data-section="delivery-assessment">
+          <h4>写交付核验</h4>
+          <div className="ov-chips">
+            <span className={`ov-badge ov-tone-${deliveryAssessment.tone}`} data-field="delivery-effective">
+              {deliveryAssessment.statusLabel}
+            </span>
+            {deliveryAssessment.reasonLabel ? (
+              <span
+                className="ov-chip"
+                data-field="delivery-reason"
+                title={deliveryAssessment.reason ?? undefined}
+              >
+                {deliveryAssessment.reasonLabel}
+              </span>
+            ) : null}
+            {deliveryAssessment.reviewBasisKind ? (
+              <span className="ov-chip ov-mono">依据 {deliveryAssessment.reviewBasisKind}</span>
+            ) : null}
+            {deliveryAssessment.hasChanges !== null ? (
+              <span className="ov-chip">
+                {deliveryAssessment.hasChanges ? '检测到变更' : '零变更'}
+              </span>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {configDiagnostics ? (
+        <section className="ov-section" data-section="config-diagnostics">
+          <h4>配置核验与运行策略</h4>
+          <dl className="ov-kv">
+            {configDiagnostics.entries.map((entry) => (
+              <div key={entry.key} style={{ display: 'contents' }}>
+                <dt>{entry.label}</dt>
+                <dd className="ov-mono" data-config-slot={entry.key}>
+                  <span className={`ov-badge ov-tone-${entry.tone}`}>{entry.statusLabel}</span>{' '}
+                  请求 {entry.requested ?? '—'} · 实测 {entry.observed ?? '—'}
+                </dd>
+              </div>
+            ))}
+            {configDiagnostics.sandbox ? (
+              <>
+                <dt>宿主沙箱</dt>
+                <dd className="ov-mono" data-field="observed-sandbox">
+                  {configDiagnostics.sandbox}
+                  {configDiagnostics.sandboxDetail?.networkAccess !== undefined
+                    ? ` · 网络 ${configDiagnostics.sandboxDetail.networkAccess ? '开启' : '关闭'}`
+                    : ''}
+                  {configDiagnostics.sandboxDetail?.writableRootsCount !== undefined
+                    ? ` · 可写根 ${configDiagnostics.sandboxDetail.writableRootsCount}`
+                    : ''}
+                </dd>
+              </>
+            ) : null}
+            {configDiagnostics.gatewayState && configDiagnostics.gatewayStateLabel ? (
+              <>
+                <dt>Gateway 状态</dt>
+                <dd data-field="gateway-state">
+                  <span className={`ov-badge ov-tone-${configDiagnostics.gatewayTone ?? 'neutral'}`}>
+                    {configDiagnostics.gatewayStateLabel}
+                  </span>
+                </dd>
+              </>
+            ) : null}
+          </dl>
+        </section>
+      ) : null}
+
+      {liveness ? (
+        <section className="ov-section" data-section="run-liveness">
+          <h4>协议活性与进展</h4>
+          <dl className="ov-kv">
+            {liveness.phase ? (
+              <>
+                <dt>活性阶段</dt>
+                <dd className="ov-mono" data-field="liveness-phase">
+                  {liveness.phase}
+                </dd>
+              </>
+            ) : null}
+            {liveness.lastFrameAt ? (
+              <>
+                <dt>最近帧时间</dt>
+                <dd
+                  className="ov-mono"
+                  data-field="liveness-last-frame"
+                  title={formatLocalDateTime(liveness.lastFrameAt)}
+                >
+                  {formatClockOrDate(liveness.lastFrameAt)}
+                </dd>
+              </>
+            ) : null}
+            {liveness.lastProgressAt ? (
+              <>
+                <dt>最近有效进展</dt>
+                <dd
+                  className="ov-mono"
+                  data-field="liveness-last-progress"
+                  title={formatLocalDateTime(liveness.lastProgressAt)}
+                >
+                  {formatClockOrDate(liveness.lastProgressAt)}
+                </dd>
+              </>
+            ) : null}
+            {liveness.remoteState ? (
+              <>
+                <dt>远端探活状态</dt>
+                <dd className="ov-mono" data-field="liveness-remote-state">
+                  {liveness.remoteState}
+                  {liveness.lastProbeAt ? `（${formatClockOrDate(liveness.lastProbeAt)}）` : ''}
+                </dd>
+              </>
+            ) : null}
+            {liveness.silenceExtensionsUsed !== null ? (
+              <>
+                <dt>静默续窗次数</dt>
+                <dd className="ov-mono" data-field="liveness-silence-extensions">
+                  {liveness.silenceExtensionsUsed}
+                </dd>
+              </>
+            ) : null}
+          </dl>
+        </section>
+      ) : null}
+
+      {interaction ? (
+        <section className="ov-section" data-section="run-interaction">
+          <h4>交互拒收诊断</h4>
+          <div className="ov-chips">
+            <span
+              className={`ov-badge ${interaction.tripped ? 'ov-tone-red' : 'ov-tone-amber'}`}
+              data-field="interaction-total-denied"
+            >
+              累计拒收 {interaction.totalDenied}
+            </span>
+            <span className="ov-chip" data-field="interaction-consecutive-denied">
+              连续拒收 {interaction.consecutiveDenied}
+            </span>
+            {interaction.writeDenied !== null ? (
+              <span
+                className={`ov-chip ${interaction.writeDenied > 0 ? 'ov-tone-red' : ''}`}
+                data-field="interaction-write-denied"
+              >
+                写类拒收 {interaction.writeDenied}
+              </span>
+            ) : null}
+            {interaction.lastDeniedTool ? (
+              <span className="ov-chip ov-mono" data-field="interaction-last-tool">
+                最近工具 {interaction.lastDeniedTool}
+              </span>
+            ) : null}
+            {interaction.tripped ? (
+              <span className="ov-badge ov-tone-red" data-field="interaction-tripped">
+                已触发熔断
+              </span>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
 
       {usageDisplay ? (
         <section

@@ -3,11 +3,15 @@
 import {
   buildProtocolExitFact,
   compileCasePlan,
+  decideReworkSettlement,
+  evaluateWriteDelivery,
   parseOvsrAction,
+  sanitizeInteractionSummary,
   validateActionForStage,
   validateOvsrActionObject,
   type CompiledCaseMember,
   type CompiledCasePlan,
+  type DeliveryAssessment,
   type OvsrActionParseResult,
   type ParsedOvsrAction,
   type ProtocolTurnContext,
@@ -62,6 +66,7 @@ export interface MultiSettlementPlanContext {
   readonly plan: CompiledCasePlan;
   readonly parsedAction: OvsrActionParseResult;
   readonly reviewBasis: ReviewBasis | null;
+  readonly deliveryAssessment?: DeliveryAssessment | null;
   readonly sameAsPreviousDelivery?: boolean;
   readonly effectiveStatus: TerminalRunStatus;
   readonly effectiveReason: string | null;
@@ -589,4 +594,69 @@ export function buildPlannedAdvanceRunSpec(params: {
     initialBinding: prep.initialBinding,
     turnContext: params.turnContext,
   };
+}
+
+/**
+ * 统一计算多成员/恢复写轮的 DeliveryAssessment：
+ * - rework 阶段复用 decideReworkSettlement 权威裁决（rework_no_change/rework_disputed/rework_outcome_missing/review_unverified 等），
+ *   确保 runs.result_json.deliveryAssessment、交付帖 effective 与 UI 展示严格单源一致；
+ * - 其余写轮交由 evaluateWriteDelivery 核验隔离零变更与 direct 写类拒收。
+ */
+export function assessMultiRunDelivery(params: {
+  readonly runDetail: RunDetailView;
+  readonly tc: ProtocolTurnContext;
+  readonly effectiveStatus: TerminalRunStatus;
+  readonly effectiveReason: string | null;
+  readonly reviewBasis: ReviewBasis | null;
+  readonly sameAsPreviousDelivery: boolean;
+  readonly parsedAction: OvsrActionParseResult;
+  readonly interactionRaw: unknown;
+  readonly hasReport: boolean;
+  readonly stoppedDuringSettlement: boolean;
+  readonly isPreStartBlocked: boolean;
+  readonly isCancelledBeforeSend: boolean;
+}): DeliveryAssessment | undefined {
+  if (params.runDetail.access !== 'write' || params.isPreStartBlocked || params.isCancelledBeforeSend) {
+    return undefined;
+  }
+  const isRework = params.tc.stage === 'rework';
+  let reworkWaitReason: string | null = null;
+  if (isRework && params.effectiveStatus === 'completed') {
+    const decision = decideReworkSettlement({
+      runId: params.runDetail.runId,
+      memberId: params.runDetail.memberId,
+      runStatus: params.effectiveStatus,
+      runReason: params.effectiveReason,
+      parsedAction: params.parsedAction,
+      reviewBasis: params.reviewBasis,
+      sameAsPreviousDelivery: params.sameAsPreviousDelivery,
+      cycle: params.tc.cycle ?? 1,
+      broadcastPostId: params.tc.broadcastPostId,
+    });
+    if (decision.kind === 'wait') {
+      reworkWaitReason = decision.exitFact.reason;
+    }
+  }
+  const assessment = evaluateWriteDelivery({
+    access: params.runDetail.access,
+    runStatus: params.effectiveStatus,
+    runReason: params.effectiveReason,
+    reviewBasis: params.reviewBasis,
+    interaction: sanitizeInteractionSummary(params.interactionRaw) ?? null,
+    hasReport: params.hasReport,
+    parsedAction: params.parsedAction,
+    stoppedDuringSettlement: params.stoppedDuringSettlement,
+    isRework,
+    reworkWaitReason,
+  });
+  // 多成员/恢复路径（writes-advance.ts）遇结算期停止一律不推进 current_v 且交付帖落 effective: false，
+  // 同步将原本有效的评估收敛为 stopped_during_settlement，消除 Run 概览绿灯误报（不覆盖已有更具体失因）
+  if (params.stoppedDuringSettlement && assessment.effective) {
+    return {
+      ...assessment,
+      effective: false,
+      reason: 'stopped_during_settlement',
+    };
+  }
+  return assessment;
 }

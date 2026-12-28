@@ -207,51 +207,38 @@ test('hermes-acp 45s 默认 RPC、session/resume 禁降级、无冒号唯一后�
     assert.equal(obs1['mode'], 'workspace_session');
     assert.equal((out1.result?.['warnings'] as string[] | undefined)?.includes('config_drift') ?? false, false);
 
-    // 2. 多命中后缀 -> model_ambiguous 不设置；显式 provider 禁跨源；回显偏差记 config_drift
+    // 2. 多命中后缀 -> model_ambiguous 启前阻断 model_unavailable 不发 prompt；effort 偏差仍完成并记 config_drift
+    const ambigConfigOptions = [
+      {
+        id: 'model',
+        category: 'model',
+        currentValue: 'anthropic:shared-model',
+        options: [{ value: 'anthropic:shared-model' }, { value: 'openrouter:shared-model' }],
+      },
+      { id: 'effort', category: 'effort', currentValue: 'low', options: [{ value: 'low' }, { value: 'high' }] },
+      { id: 'edit_approval_policy', category: 'edit_approval_policy', currentValue: 'ask', options: [{ value: 'ask' }, { value: 'workspace_session' }] },
+    ];
     const d2 = createHermesAcpDriver({
-      ...makeFakeHermesSpawnSpec(
-        {
-          logPath: logAmbig,
-          configOptions: [
-            {
-              id: 'model',
-              category: 'model',
-              currentValue: 'anthropic:shared-model',
-              options: [
-                { value: 'anthropic:shared-model' },
-                { value: 'openrouter:shared-model' },
-              ],
-            },
-            {
-              id: 'effort',
-              category: 'effort',
-              currentValue: 'low',
-              options: [{ value: 'low' }, { value: 'high' }],
-            },
-            {
-              id: 'edit_approval_policy',
-              category: 'edit_approval_policy',
-              currentValue: 'ask',
-              options: [{ value: 'ask' }, { value: 'workspace_session' }],
-            },
-          ],
-          setConfigObservedOverride: { effort: 'low' },
-        },
-        dir,
-      ),
+      ...makeFakeHermesSpawnSpec({ logPath: logAmbig, configOptions: ambigConfigOptions }, dir),
     });
-    const out2 = await (
-      await d2.start(baseContext({ cwd: dir, model: 'shared-model', thoughtLevel: 'high' }))
-    ).wait();
-    assert.equal(out2.status, 'completed');
-    const warnings2 = (out2.result?.['warnings'] as string[]) ?? [];
-    assert.ok(warnings2.includes('model_ambiguous'));
-    assert.ok(warnings2.includes('config_drift'));
+    const out2 = await (await d2.start(baseContext({ cwd: dir, model: 'shared-model', thoughtLevel: 'high' }))).wait();
+    assert.equal(out2.status, 'blocked');
+    assert.equal(out2.reason, 'model_unavailable');
+    assert.equal(out2.preStartBlocked, true);
+    assert.ok(((out2.result?.['warnings'] as string[]) ?? []).includes('model_ambiguous'));
     const recAmbig = JSON.parse(fs.readFileSync(logAmbig, 'utf8')) as {
+      methods: string[];
       paramsByMethod: Record<string, Array<{ configId?: string }>>;
     };
-    const setCalls = recAmbig.paramsByMethod['session/set_config_option'] ?? [];
-    assert.equal(setCalls.some((c) => c.configId === 'model'), false, 'model_ambiguous 严禁发 set_config_option');
+    assert.equal((recAmbig.paramsByMethod['session/set_config_option'] ?? []).some((c) => c.configId === 'model'), false, 'model_ambiguous 严禁发 set_config_option');
+    assert.equal(recAmbig.methods.includes('session/prompt'), false);
+
+    const d2Effort = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec({ configOptions: ambigConfigOptions, setConfigObservedOverride: { effort: 'low' } }, dir),
+    });
+    const out2Effort = await (await d2Effort.start(baseContext({ cwd: dir, model: 'anthropic:shared-model', thoughtLevel: 'high' }))).wait();
+    assert.equal(out2Effort.status, 'completed');
+    assert.ok(((out2Effort.result?.['warnings'] as string[]) ?? []).includes('config_drift'));
 
     // 3. session/resume 失败落 blocked/resume_failed + preStartBlocked:true，绝不降级 session/new
     const d3 = createHermesAcpDriver({
@@ -558,8 +545,8 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
       '切模型后策略翻转必须重读并降级为 ask',
     );
 
-    // 3. Gateway 写任务投递后收到未授权权限请求并本地退出且无终帧 -> 必须落 unknown/gateway_quiescence_unverified 留锁
-    const dGwPerm = createHermesAcpDriver({
+    // 3a. 纯能力宣告（agentCapabilities.gateway: true）不构成活跃后台活动 -> gatewayState='capabilityDeclared'，严禁触发 gateway_quiescence_unverified 留锁（缺终帧仍按普通 ACP 走 missing_terminal_frame）
+    const dGwCapOnly = createHermesAcpDriver({
       ...makeFakeHermesSpawnSpec(
         {
           agentCapabilities: { gateway: true },
@@ -568,9 +555,26 @@ test('Rework 回归：Hermes 双选项/切模型后只读降级守卫、Gateway 
         dir,
       ),
     });
+    const outGwCapOnly = await (await dGwCapOnly.start(baseContext({ cwd: dir }))).wait();
+    assert.equal(outGwCapOnly.bindingPatch?.['gatewayState'], 'capabilityDeclared');
+    assert.notEqual(outGwCapOnly.reason, 'gateway_quiescence_unverified');
+    assert.equal(outGwCapOnly.reason, 'missing_terminal_frame');
+
+    // 3b. 真实后台活动（session 响应 backgroundActive: true）+ 权限阻断后缺终帧退出 -> gatewayState='confirmedActive' 且落 unknown/gateway_quiescence_unverified 留锁
+    const dGwPerm = createHermesAcpDriver({
+      ...makeFakeHermesSpawnSpec(
+        {
+          agentCapabilities: { gateway: true },
+          sessionOpenExtra: { backgroundActive: true },
+          promptMode: 'gateway_permission_then_exit',
+        },
+        dir,
+      ),
+    });
     const outGwPerm = await (await dGwPerm.start(baseContext({ cwd: dir }))).wait();
     assert.equal(outGwPerm.status, 'unknown');
     assert.equal(outGwPerm.reason, 'gateway_quiescence_unverified');
+    assert.equal(outGwPerm.bindingPatch?.['gatewayState'], 'confirmedActive');
 
     // 4. 运行期 config_option_update 须保留在最终 observed，不被发送前快照倒覆盖
     const dLiveCfg = createHermesAcpDriver({

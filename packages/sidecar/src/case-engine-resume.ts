@@ -11,8 +11,20 @@ import type {
   ReserveRunSpec,
   StoreHandle,
 } from '@ovsr/store';
-import { compilePlanFromCaseDetail } from './case-advance.ts';
+import { compilePlanFromCaseDetail, extractRunTurnContext } from './case-advance.ts';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
+
+/** 基于已落盘的权威 turnContext.stage 判断 Run 是否处于真实 rework 阶段（严禁按可自由指定的 member.purpose 误判）。 */
+export function isStoredRunInReworkStage(
+  store: StoreHandle,
+  caseId: string,
+  runId: string,
+): boolean {
+  const runDetail = store.queryRunDetail(runId, 'internal_gather');
+  const caseStatus = store.queryCaseStatus(caseId);
+  if (!runDetail || !caseStatus) return false;
+  return extractRunTurnContext(runDetail, caseStatus.template).stage === 'rework';
+}
 
 /** 查找 review_loop 上一次有效冻结交付（用于 rework 对比判定 rework_no_change）。 */
 export function findPreviousEffectiveFrozenDelivery(
@@ -70,15 +82,27 @@ export function buildReserveInputForResumePlan(params: {
   const compiled = compilePlanFromCaseDetail(caseDetail);
   const memberById = new Map(compiled.members.map((m) => [m.id, m]));
 
-  // 解析默认复用工作区（同案最新有效交付工作区或最新非轮内子 Run 工作区，严禁被轮内子 Run 干扰）
+  // 解析默认复用工作区（优先交付工作区，其次 sourceRunId 原写工作区，最后最新非轮内子 Run 工作区）
   let defaultWsId: string | null = caseDetail.workspaces[0]?.id ?? null;
+  let resolvedFromSource = false;
   if (plan.deliveryPostId) {
     const dPost = caseDetail.posts.find((p) => p.id === plan.deliveryPostId);
     if (dPost?.sourceRunId) {
       const dRun = store.queryRunDetail(dPost.sourceRunId, 'internal_gather');
-      if (dRun?.workspaceId) defaultWsId = dRun.workspaceId;
+      if (dRun?.workspaceId) {
+        defaultWsId = dRun.workspaceId;
+        resolvedFromSource = true;
+      }
     }
-  } else if (caseDetail.runs.length > 0) {
+  }
+  if (!resolvedFromSource && plan.sourceRunId) {
+    const sRun = store.queryRunDetail(plan.sourceRunId, 'internal_gather');
+    if (sRun?.workspaceId) {
+      defaultWsId = sRun.workspaceId;
+      resolvedFromSource = true;
+    }
+  }
+  if (!resolvedFromSource && caseDetail.runs.length > 0) {
     for (let i = caseDetail.runs.length - 1; i >= 0; i -= 1) {
       const candidate = store.queryRunDetail(caseDetail.runs[i]!.runId, 'internal_gather');
       if (!candidate || candidate.input['inlinePeerAsk'] === true) continue;

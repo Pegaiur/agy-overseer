@@ -171,6 +171,11 @@ export {
 } from './settlement.ts';
 
 export {
+  evaluateWriteDelivery,
+  type EvaluateWriteDeliveryInput,
+} from './write-delivery.ts';
+
+export {
   isLegacyCompatibleCanonicalIntent,
   normalizeLegacyProtocolReason,
   normalizeLegacySingleBinding,
@@ -203,6 +208,7 @@ export {
   createDefaultWorkersConfig,
   isRegisteredDriverId,
   isValidWorkerEffort,
+  isValidWorkerMode,
   isValidWorkerModelSlug,
   listWorkersSortedByPriority,
   normalizeDriverPriority,
@@ -354,6 +360,48 @@ export {
 } from './wait.ts';
 
 export {
+  CONFIG_DIAGNOSTICS_MAX_ALLOWED_VALUES,
+  CONFIG_DIAGNOSTICS_MAX_VALUE_CHARS,
+  CONFIG_VERIFICATION_STATUSES,
+  HERMES_GATEWAY_STATES,
+  MAX_STATUS_OBSERVABILITY_WARNINGS,
+  clipAllowedValuesForDisplay,
+  clipDisplayConfigValue,
+  decodeCodexSandboxValue,
+  isConfigVerificationStatus,
+  isHermesGatewayState,
+  mergeRunLiveness,
+  normalizeCodexSandboxMode,
+  sanitizeCodexSandboxDetail,
+  sanitizeRunLiveness,
+  type ActiveRunSummary,
+  type ClippedAllowedValuesResult,
+  type CodexSandboxDetail,
+  type ConfigDiagnosticEntry,
+  type ConfigDiagnosticsSnapshot,
+  type ConfigVerificationStatus,
+  type DecodedCodexSandbox,
+  type DeliveryAssessment,
+  type HermesGatewayState,
+  type InteractionSummary,
+  type RunLiveness,
+} from './driver-policy.ts';
+
+export {
+  DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
+  DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
+  MAX_INTERACTION_TOOL_LABEL_CHARS,
+  InteractionBreaker,
+  createInteractionBreaker,
+  sanitizeInteractionSummary,
+  sanitizeInteractionToolLabel,
+  type InteractionBreakerLimitKind,
+  type InteractionBreakerOptions,
+  type InteractionDenialRecordResult,
+  type RecordInteractionDenialInput,
+} from './interaction-breaker.ts';
+
+export {
   CANONICAL_DRIVER_IDS,
   STATIC_DRIVER_CAPABILITIES,
   checkDriverCapabilityRequirements,
@@ -435,6 +483,7 @@ export type {
   RequestSnapshotPort,
   RunDetailSnapshotPort,
   RunStatusSnapshotPort,
+  SidecarUnresolvedSettlementFault,
   SignalsPort,
   StoreActivityCountsPort,
   StoreCaseControlPortResult,
@@ -442,6 +491,8 @@ export type {
   StoreRecoverPortResult,
   StoreReleaseRunPortResult,
   StoreReserveStopPortResult,
+  StoreSettlementFallbackPortInput,
+  StoreSettlementFallbackPortResult,
   StoreSettlementPortInput,
   StoreSettlementPortResult,
   StoreStartCasePortInput,

@@ -9,6 +9,7 @@ import {
   type DriverRunOutcomePort,
   type ProtocolTurnContext,
   type ReviewBasis,
+  type RunLiveness,
   type SignalsPort,
   type StopEvidence,
   type WorktreeAttachment,
@@ -20,6 +21,7 @@ import type {
   StoreHandle,
 } from '@ovsr/store';
 import {
+  assessMultiRunDelivery,
   buildMultiSettlementPlan,
   compilePlanFromCaseDetail,
   extractRunTurnContext,
@@ -45,12 +47,17 @@ import {
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
 import { assertHandoverTargetCapabilities } from './image-delivery-policy.ts';
 import { resolveOutcomeSettlement } from './settlement-diagnostics.ts';
+import {
+  executeSettlementWithGuard,
+  type UnresolvedSettlementFaultTracker,
+} from './settlement-guard.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
 export {
   buildReserveInputForResumePlan,
   findPreviousEffectiveFrozenDelivery,
+  isStoredRunInReworkStage,
 } from './case-engine-resume.ts';
 
 /** 从账本还原任意已预留 Run 的 LaunchRunRequest（自动装配 worktree 隔离/复用、deadlineAt 对齐与轮内 peer-mcp 注入）。 */
@@ -315,8 +322,9 @@ export async function settleMultiMemberRun(params: {
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly fallbackLiveness?: RunLiveness;
   readonly worktreesDir?: string;
-  readonly stoppedDuringSettlement: boolean;
+  readonly isStoppedDuringSettlement: () => boolean;
   readonly isCaseStoppedOrFrozen: (runId: string) => boolean;
   readonly pendingHandoverByCase?: Map<string, Set<string>>;
   readonly onCaseClosed?: (caseId: string) => void;
@@ -324,6 +332,8 @@ export async function settleMultiMemberRun(params: {
   readonly trackSignal: (p: Promise<unknown>) => void;
   readonly launchStoredRun: (runId: string) => void;
   readonly onDiagnostic?: SidecarDiagnosticRecorder;
+  readonly faultTracker?: UnresolvedSettlementFaultTracker;
+  readonly settlementRetryBackoffMs?: number;
 }): Promise<void> {
   const {
     req,
@@ -343,8 +353,9 @@ export async function settleMultiMemberRun(params: {
     reviewBasis,
     rawReport,
     fallbackToolEvents,
+    fallbackLiveness,
     worktreesDir,
-    stoppedDuringSettlement,
+    isStoppedDuringSettlement,
     isCaseStoppedOrFrozen,
     pendingHandoverByCase,
     onCaseClosed,
@@ -352,141 +363,213 @@ export async function settleMultiMemberRun(params: {
     trackSignal,
     launchStoredRun,
     onDiagnostic,
+    faultTracker,
+    settlementRetryBackoffMs,
   } = params;
 
   const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
   const preview = truncateText(outcome.preview ?? rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
 
-  let pendingHandover: PendingHandoverPlan | null = null;
-  let inlineParentRunId: string | null = null;
+  let knownInlineParentRunId: string | null = null;
+  const guardRes = await executeSettlementWithGuard<{
+    readonly settled: SettleAndAdvanceResult;
+    readonly pendingHandover: PendingHandoverPlan | null;
+    readonly inlineParentRunId: string | null;
+  } | null>({
+    runId: req.runId,
+    caseId: req.caseId,
+    segment: req.segment,
+    instanceId,
+    store,
+    signals,
+    enqueueRunOp,
+    retryBackoffMs: settlementRetryBackoffMs,
+    onDiagnostic,
+    faultTracker,
+    trackSignal,
+    get knownInlineParentRunId() {
+      return knownInlineParentRunId;
+    },
+    onInlineChildFallback: (info) => {
+      peerInline.notifyInlineChildSettled({
+        childRunId: info.childRunId,
+        parentRunId: info.parentRunId,
+        status: info.status,
+        reason: info.reason,
+        replyPostId: null,
+        fullReportText: '',
+      });
+    },
+    attempt: () => {
+      const runDetail = store.queryRunDetail(req.runId, 'internal_gather') as RunDetailView | null;
+      if (!runDetail || !isActiveRunStatus(runDetail.status)) return null;
+      const caseDetail = store.queryCaseDetailAllPosts(runDetail.caseId, {
+        viewer: 'internal_gather',
+      });
+      if (!caseDetail) return null;
 
-  const settled = await enqueueRunOp(req.runId, () => {
-    const runDetail = store.queryRunDetail(req.runId, 'internal_gather') as RunDetailView | null;
-    if (!runDetail || !isActiveRunStatus(runDetail.status)) return null;
-    const caseDetail = store.queryCaseDetailAllPosts(runDetail.caseId, {
-      viewer: 'internal_gather',
-    });
-    if (!caseDetail) return null;
+      const handoverSlot: { plan: PendingHandoverPlan | null } = { plan: null };
+      let attemptInlineParentRunId: string | null = null;
+      const isInlineChildRun = runDetail.input['inlinePeerAsk'] === true;
+      if (isInlineChildRun && typeof runDetail.input['parentRunId'] === 'string') {
+        attemptInlineParentRunId = runDetail.input['parentRunId'];
+        knownInlineParentRunId = attemptInlineParentRunId;
+      }
 
-    const isInlineChildRun = runDetail.input['inlinePeerAsk'] === true;
-    if (isInlineChildRun && typeof runDetail.input['parentRunId'] === 'string') {
-      inlineParentRunId = runDetail.input['parentRunId'];
-    }
+      const resolved = resolveOutcomeSettlement({
+        current: runDetail,
+        outcome,
+        recordedStopEvidence,
+        stopErrored,
+        stopError,
+        artifactPath,
+        artifactWriteFailed,
+        artifactErrorMsg,
+        freezeResult,
+        reviewBasis,
+        summary,
+        preview,
+        includeReportPathAlias: true,
+        fallbackToolEvents,
+        fallbackLiveness,
+      });
+      const {
+        isPreStartBlocked,
+        mergedEvidence,
+        effectiveStatus,
+        effectiveReason,
+        refundBudget,
+        resultPayload,
+      } = resolved;
 
-    const resolved = resolveOutcomeSettlement({
-      current: runDetail,
-      outcome,
-      recordedStopEvidence,
-      stopErrored,
-      stopError,
-      artifactPath,
-      artifactWriteFailed,
-      artifactErrorMsg,
-      freezeResult,
-      reviewBasis,
-      summary,
-      preview,
-      includeReportPathAlias: true,
-      fallbackToolEvents,
-    });
-    const {
-      isPreStartBlocked,
-      mergedEvidence,
-      effectiveStatus,
-      effectiveReason,
-      refundBudget,
-      resultPayload,
-    } = resolved;
+      const plan = compilePlanFromCaseDetail(caseDetail);
+      const tc = extractRunTurnContext(runDetail, caseDetail.template);
+      const parsedAction =
+        effectiveStatus === 'completed'
+          ? parseFullReportOvsrAction({
+              rawReport,
+              artifactWriteFailed,
+              reportComplete: outcome.endTurnReceived !== false,
+              fallbackOutcomeAction: outcome.ovsrAction,
+              turnContext: tc,
+            })
+          : { ok: true as const, implicit: true, action: { action: 'complete' as const } };
 
-    const plan = compilePlanFromCaseDetail(caseDetail);
-    const tc = extractRunTurnContext(runDetail, caseDetail.template);
-    const parsedAction =
-      effectiveStatus === 'completed'
-        ? parseFullReportOvsrAction({
-            rawReport,
-            artifactWriteFailed,
-            reportComplete: outcome.endTurnReceived !== false,
-            fallbackOutcomeAction: outcome.ovsrAction,
-            turnContext: tc,
-          })
-        : { ok: true as const, implicit: true, action: { action: 'complete' as const } };
+      // 轮内子 Run 结算绝不进入 stoppedDuringSettlement 切案分支；每次重试现读停止态
+      const effectiveStoppedDuringSettlement = isInlineChildRun
+        ? false
+        : isStoppedDuringSettlement() || (effectiveStatus === 'completed' && isCaseStoppedOrFrozen(req.runId));
 
-    const sameAsPrev =
-      reviewBasis?.kind === 'frozen' &&
-      reviewBasis.comparedToRunId !== undefined &&
-      !reviewBasis.hasChanges;
+      const sameAsPrev =
+        reviewBasis?.kind === 'frozen' &&
+        reviewBasis.comparedToRunId !== undefined &&
+        !reviewBasis.hasChanges;
 
-    const multiPlan = buildMultiSettlementPlan({
-      store,
-      caseDetail,
-      runDetail,
-      plan,
-      parsedAction,
-      reviewBasis,
-      sameAsPreviousDelivery: sameAsPrev,
-      effectiveStatus,
-      effectiveReason,
-      summary,
-      preview,
-      artifactPath,
-      worktreesDir,
-      hasPendingHandover: pendingHandoverByCase
-        ? (cid, excludeRunId) => {
-            const set = pendingHandoverByCase.get(cid);
-            if (!set || set.size === 0) return false;
-            for (const id of set) {
-              if (id !== excludeRunId) return true;
+      const deliveryAssessment = assessMultiRunDelivery({
+        runDetail,
+        tc,
+        effectiveStatus,
+        effectiveReason,
+        reviewBasis,
+        sameAsPreviousDelivery: sameAsPrev,
+        parsedAction,
+        interactionRaw: resultPayload['interaction'],
+        hasReport: typeof rawReport === 'string' && rawReport.trim().length > 0,
+        stoppedDuringSettlement: effectiveStoppedDuringSettlement,
+        isPreStartBlocked,
+        isCancelledBeforeSend: resolved.isCancelledBeforeSend,
+      });
+      if (deliveryAssessment) resultPayload['deliveryAssessment'] = deliveryAssessment;
+
+      const multiPlan = buildMultiSettlementPlan({
+        store,
+        caseDetail,
+        runDetail,
+        plan,
+        parsedAction,
+        reviewBasis,
+        deliveryAssessment,
+        sameAsPreviousDelivery: sameAsPrev,
+        effectiveStatus,
+        effectiveReason,
+        summary,
+        preview,
+        artifactPath,
+        worktreesDir,
+        hasPendingHandover: pendingHandoverByCase
+          ? (cid, excludeRunId) => {
+              const set = pendingHandoverByCase.get(cid);
+              if (!set || set.size === 0) return false;
+              for (const id of set) {
+                if (id !== excludeRunId) return true;
+              }
+              return false;
             }
-            return false;
-          }
-        : undefined,
-      onPendingHandover: (ho) => {
-        pendingHandover = ho;
+          : undefined,
+        // 仅记录本次尝试局部候选，严禁在事务提交前污染共享内存 pendingHandoverByCase
+        onPendingHandover: (ho) => {
+          handoverSlot.plan = ho;
+        },
+      });
+
+      const res = store.settleRunAndAdvanceWithSavepoint({
+        runId: req.runId,
+        instanceId,
+        status: effectiveStatus,
+        reason: effectiveReason,
+        bindingPatch: outcome.bindingPatch,
+        result: resultPayload,
+        stopEvidence: mergedEvidence,
+        stoppedDuringSettlement: effectiveStoppedDuringSettlement,
+        preStartBlocked: isPreStartBlocked,
+        refundBudget,
+        usedReturnHoldAskPostId: multiPlan.usedReturnHoldAskPostId,
+        reply: multiPlan.reply,
+        delivery: multiPlan.delivery,
+        planAdvance: multiPlan.planAdvance,
+        injectSavepointError: req.injectSavepointError,
+      });
+
+      // 仅在 Store 提交成功返回后的同一同步调用栈内登记 pendingHandoverByCase（早于 enqueueRunOp 让出执行权）
+      let committedHandover: PendingHandoverPlan | null = null;
+      const candidateHandover = handoverSlot.plan;
+      if (
+        candidateHandover !== null &&
+        !res.idempotentReplay &&
+        res.runStatus === 'completed' &&
+        res.caseState === 'running'
+      ) {
+        committedHandover = candidateHandover;
         if (pendingHandoverByCase) {
-          let set = pendingHandoverByCase.get(ho.caseId);
+          let set = pendingHandoverByCase.get(committedHandover.caseId);
           if (!set) {
             set = new Set<string>();
-            pendingHandoverByCase.set(ho.caseId, set);
+            pendingHandoverByCase.set(committedHandover.caseId, set);
           }
-          set.add(ho.fromRunId);
+          set.add(committedHandover.fromRunId);
         }
-      },
-    });
+      }
 
-    // 轮内子 Run 结算绝不进入 stoppedDuringSettlement 切案分支；
-    // 非轮内 Run 若 stop 已针对本 Run 发出且驱动自然收到 end_turn 落为 completed，保留真实 completed 报告但阻断继续派发后继
-    const effectiveStoppedDuringSettlement = isInlineChildRun
-      ? false
-      : stoppedDuringSettlement || (effectiveStatus === 'completed' && isCaseStoppedOrFrozen(req.runId));
-
-    return store.settleRunAndAdvanceWithSavepoint({
-      runId: req.runId,
-      instanceId,
-      status: effectiveStatus,
-      reason: effectiveReason,
-      bindingPatch: outcome.bindingPatch,
-      result: resultPayload,
-      stopEvidence: mergedEvidence,
-      stoppedDuringSettlement: effectiveStoppedDuringSettlement,
-      preStartBlocked: isPreStartBlocked,
-      refundBudget,
-      usedReturnHoldAskPostId: multiPlan.usedReturnHoldAskPostId,
-      reply: multiPlan.reply,
-      delivery: multiPlan.delivery,
-      planAdvance: multiPlan.planAdvance,
-      injectSavepointError: req.injectSavepointError,
-    });
+      return {
+        settled: res,
+        pendingHandover: committedHandover,
+        inlineParentRunId: attemptInlineParentRunId,
+      };
+    },
   });
 
-  if (!settled) {
-    if (pendingHandover && pendingHandoverByCase) {
-      const ho = pendingHandover as PendingHandoverPlan;
-      const set = pendingHandoverByCase.get(ho.caseId);
-      set?.delete(ho.fromRunId);
-      if (set && set.size === 0) pendingHandoverByCase.delete(ho.caseId);
+  if (guardRes.kind !== 'committed') {
+    if (!knownInlineParentRunId) {
+      peerInline.cleanupParent(req.runId);
     }
     return;
   }
+
+  if (!guardRes.value) {
+    return;
+  }
+
+  const { settled, pendingHandover, inlineParentRunId } = guardRes.value;
 
   // 若为轮内 peer-ask 子 Run，立即通知等待者（绝不推进 Case；统一使用最终有效结算状态与原因）
   if (inlineParentRunId) {

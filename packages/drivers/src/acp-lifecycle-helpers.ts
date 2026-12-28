@@ -3,7 +3,6 @@
 import {
   resolveUnsettledStopReason,
   stripTopLevelOvsrActionFences,
-  type DeliveredContextMetadata,
   type DriverRunOutcomePort,
   type PeerToolApprovalRule,
   type StopEvidence,
@@ -14,13 +13,17 @@ import {
   type JsonRpcRequestMessage,
   type JsonRpcTransport,
 } from './json-rpc-transport.ts';
-import { getAcpConfigSnapshot, type AcpSessionState } from './acp-session.ts';
 import {
   evaluateAcpPermissionRequest,
   type AcpPermissionDenialTracker,
   type AcpToolCallMeta,
 } from './acp-permission.ts';
 import { sendBoundedPermissionCancelReply } from './acp-stop-budget.ts';
+
+export {
+  buildAcpSessionBinding,
+  buildDeliveredMetaBindingPatch,
+} from './acp-policy.ts';
 
 export {
   hasInjectedPeerMcpServer,
@@ -41,6 +44,8 @@ export const PRE_START_BLOCKED_REASONS: ReadonlySet<string> = new Set([
   'resume_failed',
   'readonly_policy_downgrade_failed',
   'model_unavailable',
+  'mode_unsupported',
+  'sandbox_readonly',
 ]);
 
 export type PromptWriteState = 'not_called' | 'pending' | 'confirmed' | 'failed';
@@ -60,64 +65,6 @@ export function createUnstartedStopEvidence(): StopEvidence {
     closeSeen: null,
     residualRisk: null,
   };
-}
-
-/** 从待投递候选构造实际投递后才允许落账的 binding 补丁（空则返回 null）。 */
-export function buildDeliveredMetaBindingPatch(
-  meta: DeliveredContextMetadata | undefined,
-): Record<string, unknown> | null {
-  if (!meta) return null;
-  const patch: Record<string, unknown> = {};
-  if (Array.isArray(meta.deliveredReplyPostIds) && meta.deliveredReplyPostIds.length > 0) {
-    patch['deliveredReplyPostIds'] = [...meta.deliveredReplyPostIds];
-  }
-  if (typeof meta.deliveredSourceRunId === 'string' && meta.deliveredSourceRunId.length > 0) {
-    patch['deliveredSourceRunId'] = meta.deliveredSourceRunId;
-  }
-  if (meta.deliveredSourceMode === 'default' || meta.deliveredSourceMode === 'changes') {
-    patch['deliveredSourceMode'] = meta.deliveredSourceMode;
-  }
-  if (Array.isArray(meta.deliveredEntryPaths)) {
-    patch['deliveredEntryPaths'] = [...meta.deliveredEntryPaths];
-  }
-  if (typeof meta.deliveredPeerGuide === 'boolean') {
-    patch['deliveredPeerGuide'] = meta.deliveredPeerGuide;
-  }
-  if (
-    Array.isArray(meta.deliveredOmittedImagePaths) &&
-    meta.deliveredOmittedImagePaths.length > 0
-  ) {
-    patch['deliveredOmittedImagePaths'] = [...meta.deliveredOmittedImagePaths];
-  }
-  return Object.keys(patch).length > 0 ? patch : null;
-}
-
-/** 构造 ACP 会话绑定补丁（仅在 includeDeliveredMeta=true 时写入投递后元数据）。 */
-export function buildAcpSessionBinding(params: {
-  readonly baseBinding?: Readonly<Record<string, unknown>>;
-  readonly sessionState: AcpSessionState;
-  readonly sessionKey?: string;
-  readonly pendingDeliveryMeta?: DeliveredContextMetadata;
-  readonly includeDeliveredMeta: boolean;
-}): Record<string, unknown> {
-  const binding: Record<string, unknown> = { ...(params.baseBinding ?? {}) };
-  if (params.sessionState.sessionId) {
-    binding['sessionId'] = params.sessionState.sessionId;
-    binding['acpSessionId'] = params.sessionState.sessionId;
-    binding['sessionResumed'] = params.sessionState.sessionResumed;
-    if (typeof params.sessionKey === 'string' && params.sessionKey.length > 0) {
-      binding['sessionKey'] = params.sessionKey;
-    }
-  }
-  const cfg = getAcpConfigSnapshot(params.sessionState);
-  if (Object.keys(cfg.requested).length > 0 || Object.keys(cfg.observed).length > 0) {
-    binding['config'] = cfg;
-  }
-  if (params.includeDeliveredMeta) {
-    const metaPatch = buildDeliveredMetaBindingPatch(params.pendingDeliveryMeta);
-    if (metaPatch) Object.assign(binding, metaPatch);
-  }
-  return binding;
 }
 
 function clipBoundedInlineField(raw: unknown, maxChars: number): string {

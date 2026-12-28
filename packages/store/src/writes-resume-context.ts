@@ -611,7 +611,7 @@ export function buildLastRunResumeHint(
       ? nonInlineRuns.find((r) => r.id === exitFact.anchor.sourceRunId)
       : undefined;
   const last =
-    exitFact?.reason === 'ask_human' && anchorSrc
+    (exitFact?.reason === 'ask_human' || exitFact?.reason === 'write_delivery_unverified') && anchorSrc
       ? anchorSrc
       : pool[pool.length - 1];
   if (!last) return null;

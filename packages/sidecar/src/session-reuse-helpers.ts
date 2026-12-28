@@ -1,8 +1,13 @@
 // packages/sidecar/src/session-reuse-helpers.ts — 会话复用纯辅助函数与 salon_blind 广播选中 seed 校验（B6）
 
 import {
+  CODEX_ADAPTER_ID,
+  decodeCodexSandboxValue,
   isEphemeralRun,
+  normalizeCodexSandboxMode,
+  sanitizeCodexSandboxDetail,
   type CaseTemplate,
+  type RunAccess,
 } from '@ovsr/protocol';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import type { CaseDetailView, PostView, RunDetailView } from '@ovsr/store';
@@ -12,6 +17,102 @@ export function nonEmpty(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function extractPriorObservedSandboxMode(binding: Readonly<Record<string, unknown>>): string | null {
+  const observedObj = asRecord(binding['observed']);
+  const detail = sanitizeCodexSandboxDetail(observedObj?.['sandboxDetail']);
+  if (detail) return normalizeCodexSandboxMode(detail.mode);
+  const decodedObserved = decodeCodexSandboxValue(observedObj?.['sandbox']);
+  if (decodedObserved?.sandboxDetail) {
+    return normalizeCodexSandboxMode(decodedObserved.sandboxDetail.mode);
+  }
+  const diagObj = asRecord(binding['configDiagnostics']);
+  const sandboxDiag = asRecord(diagObj?.['sandbox']);
+  const decodedDiag = decodeCodexSandboxValue(sandboxDiag?.['observed']);
+  if (decodedDiag?.sandboxDetail) {
+    return normalizeCodexSandboxMode(decodedDiag.sandboxDetail.mode);
+  }
+  return null;
+}
+
+/**
+ * 检查历史持久 Run 的 binding.observed 与 binding.configDiagnostics 是否存在策略/模式/模型/沙箱漂移：
+ * - 命中任一漂移返回 'observed_policy_drift'，阻断自动复挂被漂移污染的历史会话；
+ * - 仅用于自动复用路径，严禁用于手动显式 resumeSessionId / threadId 降级。
+ */
+export function checkPriorObservedPolicyDrift(params: {
+  readonly prior: RunDetailView;
+  readonly adapter: string;
+  readonly access: RunAccess;
+  readonly requestedModel?: string | null;
+  readonly effectiveMode?: string | null;
+}): 'observed_policy_drift' | null {
+  const binding = params.prior.binding;
+  const observedObj = asRecord(binding['observed']);
+  const configObservedObj = asRecord(asRecord(binding['config'])?.['observed']);
+  const diagObj = asRecord(binding['configDiagnostics']);
+  const modelDiag = asRecord(diagObj?.['model']);
+  const modeDiag = asRecord(diagObj?.['mode']);
+
+  const priorObservedModel =
+    nonEmpty(observedObj?.['model']) ??
+    nonEmpty(configObservedObj?.['model']) ??
+    nonEmpty(modelDiag?.['observed']) ??
+    nonEmpty(binding['model']);
+  const modelDiagStatus = nonEmpty(modelDiag?.['status']);
+  const reqModel = nonEmpty(params.requestedModel);
+
+  if (reqModel !== null && priorObservedModel !== null && priorObservedModel !== reqModel) {
+    return 'observed_policy_drift';
+  }
+  if (
+    (modelDiagStatus === 'mismatch' || modelDiagStatus === 'unsupported') &&
+    (reqModel !== null ? priorObservedModel !== reqModel : priorObservedModel === null)
+  ) {
+    return 'observed_policy_drift';
+  }
+
+  if (params.adapter !== CODEX_ADAPTER_ID) {
+    const priorObservedMode =
+      nonEmpty(observedObj?.['mode']) ??
+      nonEmpty(configObservedObj?.['mode']) ??
+      nonEmpty(modeDiag?.['observed']);
+    const modeDiagStatus = nonEmpty(modeDiag?.['status']);
+    const effectiveMode = nonEmpty(params.effectiveMode) ?? 'auto';
+    if (priorObservedMode !== null && priorObservedMode !== effectiveMode) {
+      return 'observed_policy_drift';
+    }
+    if (
+      (modeDiagStatus === 'mismatch' || modeDiagStatus === 'unsupported') &&
+      priorObservedMode !== effectiveMode
+    ) {
+      return 'observed_policy_drift';
+    }
+  }
+
+  if (params.adapter === CODEX_ADAPTER_ID) {
+    const priorSandboxMode = extractPriorObservedSandboxMode(binding);
+    const sandboxDiagStatus = nonEmpty(asRecord(diagObj?.['sandbox'])?.['status']);
+    if (params.access === 'write' && priorSandboxMode === 'read-only') {
+      return 'observed_policy_drift';
+    }
+    // B5：仅拦截已记录只读收窄失配/降级的历史只读会话；正常续聊可写基线线程（status='unverified'）绝不误判为漂移
+    if (
+      params.access === 'read' &&
+      (sandboxDiagStatus === 'mismatch' || sandboxDiagStatus === 'unsupported')
+    ) {
+      return 'observed_policy_drift';
+    }
+  }
+
+  return null;
 }
 
 export function extractPriorRunFingerprint(

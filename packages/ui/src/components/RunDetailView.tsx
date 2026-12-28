@@ -15,7 +15,11 @@ import { buildRunSummaryContextDraft } from '../host-context.ts';
 import { deriveRunDiffTabMode, deriveRunReviewBasis } from '../review-basis.ts';
 import {
   deriveAgyUsageSummaryDisplay,
+  deriveRunConfigDiagnosticsDisplay,
+  deriveRunDeliveryAssessmentDisplay,
   deriveRunDiagnostics,
+  deriveRunInteractionDisplay,
+  deriveRunLivenessDisplay,
   deriveToolEventsSummary,
 } from '../run-observability.ts';
 import { artifactBufferKey, type BoardRunTab, type BoardViewSnapshot } from '../state-store.ts';
@@ -118,6 +122,10 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
   const toolSummary = deriveToolEventsSummary(run);
   const usageDisplay = deriveAgyUsageSummaryDisplay(run);
   const diagnostics = deriveRunDiagnostics(run);
+  const liveness = deriveRunLivenessDisplay(run);
+  const configDiagnostics = deriveRunConfigDiagnosticsDisplay(run);
+  const interaction = deriveRunInteractionDisplay(run);
+  const deliveryAssessment = deriveRunDeliveryAssessmentDisplay(run);
   const activityText =
     typeof run.activityText === 'string' && run.activityText.trim().length > 0
       ? run.activityText.trim()
@@ -267,6 +275,10 @@ export function RunDetailView({ runId, snapshot, controller }: RunDetailViewProp
               usageDisplay={usageDisplay}
               stopEvidence={stopEvidence}
               diagnostics={diagnostics}
+              liveness={liveness}
+              configDiagnostics={configDiagnostics}
+              interaction={interaction}
+              deliveryAssessment={deliveryAssessment}
               warnings={warnings}
               toolSummary={toolSummary}
               toolEventsExpanded={toolEventsExpanded}

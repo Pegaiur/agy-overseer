@@ -170,10 +170,11 @@ export const BOARD_EXIT_CLASS_META: Readonly<Record<BoardCaseExitClass, BoardExi
     }),
   });
 
-/** 6 项中文建议动作展示映射（仅由主对话执行，UI 只读渲染）。 */
+/** 7 项中文建议动作展示映射（仅由主对话执行，UI 只读渲染）。 */
 export const SUGGESTED_ACTION_LABELS = Object.freeze({
   close: '结案（close）',
   resume: '继续恢复（resume）',
+  'resume:retry': '重试当前写阶段',
   'resume:rework': '原树返工（rework）',
   'resume:review': '重新盲审（review）',
   'resume:publish': '公开答卷（publish）',

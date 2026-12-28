@@ -307,6 +307,7 @@ export async function startSidecar(options: StartSidecarOptions = {}): Promise<S
       service,
       getActivityCounts: () => engine!.getActivityCounts(),
       getDiagnostics: () => diagnostics.snapshot(),
+      getUnresolvedSettlementFaults: () => engine!.getUnresolvedSettlementFaults(),
       onPeerAsk: (body, ctx) =>
         engine!.handleInlinePeerAsk(body, {
           isDraining: () => httpHandle?.isDraining() === true,

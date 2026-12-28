@@ -29,7 +29,7 @@ import {
 } from '@ovsr/protocol/tools';
 
 test('PLUGIN_IDENTITY 严格区隔 next 与 release 双 profile', () => {
-  assert.equal(OVERSEER_VERSION, '5.5.0');
+  assert.equal(OVERSEER_VERSION, '5.6.0');
   assert.equal(IPC_MAJOR, 4);
 
   const nextId = resolvePluginIdentity('next');
@@ -130,12 +130,13 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.deepEqual(byName.get('overseer_board_detail')?._meta?.ui?.visibility, ['app']);
   assert.deepEqual(byName.get('overseer_open_scene')?._meta?.ui?.visibility, ['app']);
 
-  // @ovsr/protocol/ui 4 类出点元信息、6 项中文建议动作与 isTerminalRunStatus
+  // @ovsr/protocol/ui 4 类出点元信息、7 项中文建议动作与 isTerminalRunStatus
   assert.equal(BOARD_EXIT_CLASS_META.converged.badge, '已收敛');
   assert.equal(BOARD_EXIT_CLASS_META.needs_ruling.badge, '待裁决');
   assert.equal(BOARD_EXIT_CLASS_META.fault.badge, '异常阻断');
   assert.equal(BOARD_EXIT_CLASS_META.interrupted.badge, '已中断');
-  assert.equal(Object.keys(SUGGESTED_ACTION_LABELS).length, 6);
+  assert.equal(Object.keys(SUGGESTED_ACTION_LABELS).length, 7);
+  assert.equal(SUGGESTED_ACTION_LABELS['resume:retry'], '重试当前写阶段');
   assert.equal(SUGGESTED_ACTION_LABELS['resume:rework'], '原树返工（rework）');
   assert.equal(isTerminalRunStatus('completed'), true);
   assert.equal(isTerminalRunStatus('unknown'), true);
@@ -153,7 +154,15 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(queryProps['limit']?.['maximum'], 65536);
 
   const submitWaitDef = byName.get('overseer_submit_wait')!;
-  const caseStartBranch = (submitWaitDef.inputSchema.oneOf ?? [])[4] as {
+  const submitWaitBranches = submitWaitDef.inputSchema.oneOf ?? [];
+  assert.equal(submitWaitBranches.length, 6);
+  const dispatchBranch0 = submitWaitBranches[0] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  const caseStartBranch = submitWaitBranches[4] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  const caseResumeBranch = submitWaitBranches[5] as {
     readonly properties?: Record<string, Record<string, unknown>>;
   };
   assert.deepEqual(caseStartBranch.properties?.['startMode']?.['enum'], ['blind_parallel', 'sequential']);
@@ -161,7 +170,11 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.deepEqual(caseStartBranch.properties?.['salonEnd']?.['enum'], ['unanimous', 'explicit']);
   assert.equal(caseStartBranch.properties?.['maxRounds']?.['minimum'], 1);
   assert.equal(caseStartBranch.properties?.['maxRounds']?.['maximum'], 32);
-  assert.equal(caseStartBranch.properties?.['mode'], undefined, 'submit_wait 仍保持禁止 mode 语义零漂移');
+  assert.equal(dispatchBranch0.properties?.['mode']?.['type'], 'string');
+  assert.equal(typeof dispatchBranch0.properties?.['mode']?.['description'], 'string');
+  assert.equal(caseStartBranch.properties?.['mode']?.['type'], 'string');
+  assert.equal(typeof caseStartBranch.properties?.['mode']?.['description'], 'string');
+  assert.equal(caseResumeBranch.properties?.['mode'], undefined, 'submit_wait resume 分支维持封闭键集禁止 mode');
 });
 
 test('normalizeBoardSuggestedActions 归一化旧 retry、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {

@@ -68,6 +68,13 @@ export {
 } from './wait-validate.ts';
 
 export {
+  formatUnresolvedUnknownSummary,
+  projectCaseWaitItem,
+  projectRunWaitItem,
+  type WaitStatusQueryOutcome,
+} from './wait-projection.ts';
+
+export {
   runWaitOrchestrator,
   validateWaitInput,
   type ValidatedWaitInput,

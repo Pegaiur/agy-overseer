@@ -8,6 +8,7 @@ import {
   CASE_START_COLLAB_PROPERTIES,
   CASE_TOOL_SCHEMA,
   DISPATCH_TOOL_SCHEMA,
+  DRIVER_MODE_FIELD_PROP,
   QUERY_TOOL_SCHEMA,
   SHARED_RUN_INPUT_PROPERTIES,
   STOP_TOOL_SCHEMA,
@@ -137,6 +138,7 @@ const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
 
 const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   ...SUBMIT_WAIT_SHARED_PROPS,
+  mode: DRIVER_MODE_FIELD_PROP,
   prompt: Object.freeze({ type: 'string', minLength: 1, description: '任务提示词（v4.3 兼容别名，与 brief 二选一）。' }),
   maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100, description: '单发 Case 最大运行预算（1..100）。' }),
 });
@@ -189,12 +191,13 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
       anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
       additionalProperties: false,
     }),
-    // 5. case start（不含 dispatch 专属别名 prompt；复用 CASE_START_COLLAB_PROPERTIES 消除约束漂移）
+    // 5. case start（不含 dispatch 专属别名 prompt；复用 CASE_START_COLLAB_PROPERTIES 消除约束漂移；无 members 单发允许顶层驱动 mode，含 members 时由运行时拒收顶层 mode）
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
         ...SUBMIT_WAIT_SHARED_PROPS,
         action: Object.freeze({ const: 'start' }),
+        mode: DRIVER_MODE_FIELD_PROP,
         ...CASE_START_COLLAB_PROPERTIES,
         projectPath: WORKSPACE_SELECTOR_FIELD_PROPS.projectPath,
         cwd: WORKSPACE_SELECTOR_FIELD_PROPS.cwd,
@@ -203,6 +206,7 @@ const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
         projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
       }),
       required: Object.freeze(['action', 'requestId', 'brief']),
+      not: Object.freeze({ required: Object.freeze(['members', 'mode']) }),
       additionalProperties: false,
     }),
     // 6. case resume（复用 CASE_RESUME_PROPERTIES + timeoutSec）

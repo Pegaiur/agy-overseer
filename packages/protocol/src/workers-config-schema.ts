@@ -47,6 +47,7 @@ export const CUSTOM_PRESET_ID_RE = /^custom-[a-z0-9][a-z0-9-]{0,24}$/;
 const AGY_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const GENERIC_EFFORT_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const MODEL_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,127}$/;
+const WORKER_MODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 
 export const V2_TOP_LEVEL_KEYS = new Set([
   'schemaVersion',
@@ -71,6 +72,7 @@ export const V2_SLOT_ALLOWED_KEYS = new Set([
   'adapter',
   'model',
   'effort',
+  'mode',
   'label',
   'purposeHint',
   'enabled',
@@ -93,6 +95,7 @@ export const V2_PRESET_ALLOWED_KEYS = new Set([
   'adapter',
   'model',
   'effort',
+  'mode',
   'label',
   'purposeHint',
   'enabled',
@@ -134,13 +137,15 @@ export interface WorkerSlotSpec {
   readonly builtin: boolean;
   readonly adapter: CanonicalDriverId;
   readonly role: 'acp' | 'gpt' | 'hermes';
-  readonly mode: 'auto' | null;
+  readonly mode: string | null;
   readonly access: 'workspace-write';
   readonly model: string | null;
   readonly effort: string | null;
   readonly label: string;
   readonly purposeHint: string;
   readonly enabled: boolean;
+  readonly explicitlyDisabled?: boolean;
+  readonly invalidReason?: string | null;
   readonly memoryScope: WorkerMemoryScope;
   readonly inlinePeer: boolean;
   readonly capabilities: DriverStaticCapabilities;
@@ -166,7 +171,7 @@ export interface WorkerExecutionSnapshot {
   readonly role: 'acp' | 'gpt' | 'hermes';
   readonly model: string | null;
   readonly thoughtLevel: string | null;
-  readonly mode: 'auto' | null;
+  readonly mode: string | null;
   readonly access: 'workspace-write';
   readonly memoryScope: WorkerMemoryScope;
   readonly inlinePeer: boolean;
@@ -247,6 +252,15 @@ export function isValidWorkerEffort(adapter: CanonicalDriverId, value: unknown):
   return GENERIC_EFFORT_RE.test(value);
 }
 
+/** 校验 workers.json v2 槽位/预设 mode 字段（非空受控模式标识，拒绝 any/all、空白、控制字符与超长串）。 */
+export function isValidWorkerMode(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (!WORKER_MODE_RE.test(value)) return false;
+  const lower = value.toLowerCase();
+  if (lower === 'any' || lower === 'all') return false;
+  return true;
+}
+
 export function isValidMemoryScope(value: unknown): value is WorkerMemoryScope {
   if (value === null) return true;
   return typeof value === 'string' && (WORKER_MEMORY_SCOPES as readonly string[]).includes(value);
@@ -269,6 +283,45 @@ export function buildBuiltinDefaultSpec(slotId: BuiltinSlotId): WorkerSlotSpec {
     enabled: true,
     memoryScope: meta.capabilities.defaultMemoryScope,
     inlinePeer: def.inlinePeer,
+    capabilities: meta.capabilities,
+  });
+}
+
+/**
+ * 构造非法内置槽位的局部隔离规格（严禁回落为默认 enabled: true 或默认模型/推理档位）：
+ * - 显式 enabled: false 且含非法字段 -> 保留禁用状态（explicitlyDisabled: true）并携带 invalidReason 诊断；
+ * - 未显式禁用但含非法字段 -> 局部隔离为不可派发（enabled: false + invalidReason）。
+ */
+export function buildIsolatedBuiltinSlotSpec(
+  slotId: BuiltinSlotId,
+  raw: unknown,
+  reason: string,
+  options: { readonly allowRawAdapter?: boolean } = {},
+): WorkerSlotSpec {
+  const def = BUILTIN_SLOT_DEFAULTS[slotId];
+  const rawRecord = isPlainRecord(raw) ? raw : null;
+  const explicitlyDisabled = rawRecord !== null && rawRecord['enabled'] === false;
+  const adapter: CanonicalDriverId =
+    options.allowRawAdapter === true && rawRecord !== null && isRegisteredDriverId(rawRecord['adapter'])
+      ? rawRecord['adapter']
+      : def.adapter;
+  const meta = WORKER_DRIVER_META[adapter];
+  return Object.freeze({
+    id: def.id,
+    builtin: true,
+    adapter,
+    role: meta.role,
+    mode: meta.mode,
+    access: 'workspace-write',
+    model: null,
+    effort: null,
+    label: def.label,
+    purposeHint: def.purposeHint,
+    enabled: false,
+    ...(explicitlyDisabled ? { explicitlyDisabled: true } : {}),
+    invalidReason: reason,
+    memoryScope: meta.capabilities.defaultMemoryScope,
+    inlinePeer: false,
     capabilities: meta.capabilities,
   });
 }

@@ -26,11 +26,13 @@ import {
   WORKER_DRIVER_META,
   WORKER_MEMORY_SCOPES,
   buildBuiltinDefaultSpec,
+  buildIsolatedBuiltinSlotSpec,
   createDefaultWorkersConfig,
   isPlainRecord,
   isRegisteredDriverId,
   isValidMemoryScope,
   isValidWorkerEffort,
+  isValidWorkerMode,
   isValidWorkerModelSlug,
   normalizeDriverPriority,
   normalizeLabelOrHint,
@@ -55,6 +57,7 @@ export {
   createDefaultWorkersConfig,
   isRegisteredDriverId,
   isValidWorkerEffort,
+  isValidWorkerMode,
   isValidWorkerModelSlug,
   normalizeDriverPriority,
   parseConfiguredProbeTimeoutMs,
@@ -140,6 +143,17 @@ function parseV2BuiltinSlot(
     else return { ok: false, reason: 'invalid_effort' };
   }
 
+  let mode: string | null = meta.mode;
+  if (Object.prototype.hasOwnProperty.call(raw, 'mode') && raw['mode'] !== undefined) {
+    if (raw['mode'] === null) {
+      mode = null;
+    } else if (isValidWorkerMode(raw['mode'])) {
+      mode = raw['mode'];
+    } else {
+      return { ok: false, reason: 'invalid_mode' };
+    }
+  }
+
   let memoryScope: WorkerMemoryScope = meta.capabilities.defaultMemoryScope;
   if (raw['memoryScope'] !== undefined) {
     if (!isValidMemoryScope(raw['memoryScope'])) return { ok: false, reason: 'invalid_memory_scope' };
@@ -172,7 +186,7 @@ function parseV2BuiltinSlot(
       builtin: true,
       adapter,
       role: meta.role,
-      mode: meta.mode,
+      mode,
       access: 'workspace-write',
       model,
       effort,
@@ -219,6 +233,17 @@ function parseV2Preset(
     effort = raw['effort'];
   }
 
+  let mode: string | null = meta.mode;
+  if (Object.prototype.hasOwnProperty.call(raw, 'mode') && raw['mode'] !== undefined) {
+    if (raw['mode'] === null) {
+      mode = null;
+    } else if (isValidWorkerMode(raw['mode'])) {
+      mode = raw['mode'];
+    } else {
+      return { ok: false, reason: 'invalid_preset_mode' };
+    }
+  }
+
   let memoryScope: WorkerMemoryScope = meta.capabilities.defaultMemoryScope;
   if (raw['memoryScope'] !== undefined) {
     if (!isValidMemoryScope(raw['memoryScope'])) {
@@ -253,7 +278,7 @@ function parseV2Preset(
       builtin: false,
       adapter,
       role: meta.role,
-      mode: meta.mode,
+      mode,
       access: 'workspace-write',
       model,
       effort,
@@ -320,20 +345,29 @@ function parseV1ConfigToV2InMemory(
         const slotId = slotKey as BuiltinSlotId;
         if (!isPlainRecord(slotVal)) {
           warnings.push(`invalid_slot:${slotId}:slot_not_object`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, 'slot_not_object');
           continue;
         }
         const badKey = Object.keys(slotVal).find((k) => !V1_SLOT_ALLOWED_KEYS.has(k));
         if (badKey) {
-          warnings.push(`invalid_slot:${slotId}:v1_field_unsupported:${badKey}`);
+          const reason = `v1_field_unsupported:${badKey}`;
+          warnings.push(`invalid_slot:${slotId}:${reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, reason);
           continue;
         }
         if (slotId !== 'gpt-expert' && (slotVal['model'] !== undefined) !== (slotVal['effort'] !== undefined)) {
-          warnings.push(`invalid_slot:${slotId}:v1_model_effort_must_be_paired`);
+          const reason = 'v1_model_effort_must_be_paired';
+          warnings.push(`invalid_slot:${slotId}:${reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, reason);
           continue;
         }
         const parsed = parseV2BuiltinSlot(slotId, slotVal);
-        if (!parsed.ok) warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
-        else slotMap[slotId] = parsed.spec;
+        if (!parsed.ok) {
+          warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, parsed.reason);
+        } else {
+          slotMap[slotId] = parsed.spec;
+        }
       }
     }
   }
@@ -459,8 +493,14 @@ export function parseWorkersConfig(
         }
         const slotId = slotKey as BuiltinSlotId;
         const parsed = parseV2BuiltinSlot(slotId, slotVal);
-        if (!parsed.ok) warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
-        else slotMap[slotId] = parsed.spec;
+        if (!parsed.ok) {
+          warnings.push(`invalid_slot:${slotId}:${parsed.reason}`);
+          slotMap[slotId] = buildIsolatedBuiltinSlotSpec(slotId, slotVal, parsed.reason, {
+            allowRawAdapter: true,
+          });
+        } else {
+          slotMap[slotId] = parsed.spec;
+        }
       }
     }
   }
@@ -549,7 +589,12 @@ export function recommendWorkerAlternatives(
   const driverCapabilities = options?.driverCapabilities;
   return listWorkersSortedByPriority(config)
     .filter((w) => {
-      if (w.id === excludeWorkerId || !w.enabled || driverAvailable[w.adapter] === false) {
+      if (
+        w.id === excludeWorkerId ||
+        !w.enabled ||
+        Boolean(w.invalidReason) ||
+        driverAvailable[w.adapter] === false
+      ) {
         return false;
       }
       if (!required) return true;
@@ -569,11 +614,24 @@ export function resolveWorkerSlot(config: WorkersConfigSnapshot, workerId: strin
   const clean = typeof workerId === 'string' ? workerId.trim() : '';
   if ((BUILTIN_SLOT_IDS as readonly string[]).includes(clean)) {
     const slot = config.slots[clean as BuiltinSlotId];
-    if (!slot.enabled) {
+    if (slot.explicitlyDisabled === true || (!slot.enabled && !slot.invalidReason)) {
       throw new ContractError(ERROR_CODES.INVALID_INPUT, `Worker ${clean} 已被禁用。`, {
         reason: 'worker_disabled',
-        details: { workerId: clean },
+        details: {
+          workerId: clean,
+          ...(slot.invalidReason ? { invalidReason: slot.invalidReason } : {}),
+        },
       });
+    }
+    if (slot.invalidReason) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `Worker ${clean} 配置非法，已局部隔离：${slot.invalidReason}`,
+        {
+          reason: 'worker_config_invalid',
+          details: { workerId: clean, invalidReason: slot.invalidReason },
+        },
+      );
     }
     return slot;
   }
@@ -602,6 +660,7 @@ export function buildWorkerExecutionSnapshot(
   overrides?: {
     readonly model?: string | null;
     readonly thoughtLevel?: string | null;
+    readonly mode?: string | null;
     readonly memoryScope?: WorkerMemoryScope;
     readonly inlinePeer?: boolean;
   },
@@ -615,7 +674,7 @@ export function buildWorkerExecutionSnapshot(
     role: worker.role,
     model: overrides?.model !== undefined ? overrides.model : worker.model,
     thoughtLevel: overrides?.thoughtLevel !== undefined ? overrides.thoughtLevel : worker.effort,
-    mode: worker.mode,
+    mode: overrides?.mode !== undefined ? overrides.mode : worker.mode,
     access: worker.access,
     memoryScope: overrides?.memoryScope !== undefined ? overrides.memoryScope : worker.memoryScope,
     inlinePeer:

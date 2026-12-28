@@ -88,16 +88,12 @@ export function hasExplicitWorkspaceInPayload(input: Record<string, unknown>): b
 /**
  * 封闭复用 dispatch 与 case(start|resume) 校验，并支持可选整数 timeoutSec(1..600，默认 300)：
  * - 按是否含 action 区分 case 与 dispatch；
- * - 严格拒绝 pause/close/release、外层包装对象或自定义 mode；
+ * - 顶层 mode 按是否存在 members 精确消歧：dispatch 与无 members 单发 case(start) 放行驱动 mode（显式拒收等待保留字 any/all），含 members 的 case(start) 与 resume 拒收顶层 mode；
+ * - 严格拒绝 pause/close/release 或外层包装对象，固定等待 mode="any"；
  * - 校验失败零 IPC（直接抛 InvalidParamsError -> -32602）。
  */
 export function validateSubmitWaitInput(raw: unknown): ValidatedSubmitWaitInput {
   const obj = assertPlainObject(raw, 'overseer_submit_wait');
-
-  // 严禁自定义 wait mode（例如 mode: 'all' / 'any'）或外层包装
-  if (Object.prototype.hasOwnProperty.call(obj, 'mode') && obj['mode'] !== undefined) {
-    throw new InvalidParamsError('overseer_submit_wait 不接受自定义 mode 参数（单目标固定 mode="any"）。');
-  }
 
   const timeoutSec =
     assertOptionalPositiveInt(obj['timeoutSec'], 'timeoutSec', 1, 600) ?? DEFAULT_TIMEOUT_SEC;

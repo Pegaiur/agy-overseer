@@ -1,6 +1,10 @@
 // packages/drivers/src/acp-session.ts — ACP initialize / session/resume / session/new 与配置选项协商
 
-import { OVERSEER_VERSION, type AcpConfigSnapshot } from '@ovsr/protocol';
+import {
+  OVERSEER_VERSION,
+  clipAllowedValuesForDisplay,
+  type AcpConfigSnapshot,
+} from '@ovsr/protocol';
 import type { AcpTransport } from './acp-transport.ts';
 
 export interface AcpConfigOptionValue {
@@ -175,6 +179,9 @@ function applyObservedValuesFromOptions(
     const val = opt.currentValue ?? opt.value;
     if (val !== undefined) {
       state.configObserved[key] = val;
+      if (key === 'thought_level') {
+        state.configObserved['effort'] = val;
+      }
     }
   }
 }
@@ -188,7 +195,7 @@ function recordObservedFromOptions(
   applyObservedValuesFromOptions(state, options);
 }
 
-/** 运行期配置更新按 id 合并并仅修正 observed，严禁整表抹除未回传历史项或覆写 requested。 */
+/** 运行期配置更新按 id 合并并仅修正 observed，支持平铺单条 { configId/id, value/currentValue, options? } 更新，严禁整表抹除未回传历史项或覆写 requested。 */
 export function applyObservedConfigUpdate(state: AcpSessionState, update: unknown): void {
   const rec = asRecord(update);
   if (!rec) return;
@@ -201,30 +208,44 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
   }
   const configId = nonEmptyString(rec['configId']) ?? nonEmptyString(rec['id']);
   const value = nonEmptyString(rec['currentValue']) ?? nonEmptyString(rec['value']);
-  if (!configId || !value) return;
+  const hasOptions = Array.isArray(rec['options']);
+  const category = nonEmptyString(rec['category']) ?? undefined;
+  if (!configId || (!value && !hasOptions)) return;
 
-  // 同步回写 state.configOptions（存在则更新，缺失则补入），确保只读守卫与回放读到真实最新值
+  // 同步回写 state.configOptions（存在则增量合并 value/options/category，缺失则补入），确保只读守卫与配置诊断读到真实最新值
   const existingIdx = state.configOptions.findIndex((o) => o.id === configId);
   if (existingIdx !== -1) {
     state.configOptions = state.configOptions.map((o, idx) =>
-      idx === existingIdx ? { ...o, currentValue: value, value } : o,
+      idx === existingIdx
+        ? {
+            ...o,
+            ...(category !== undefined ? { category } : {}),
+            ...(value !== null ? { currentValue: value, value } : {}),
+            ...(hasOptions ? { options: rec['options'] as readonly unknown[] } : {}),
+          }
+        : o,
     );
   } else {
     state.configOptions = [
       ...state.configOptions,
       {
         id: configId,
-        category: nonEmptyString(rec['category']) ?? undefined,
-        currentValue: value,
-        value,
+        ...(category !== undefined ? { category } : {}),
+        ...(value !== null ? { currentValue: value, value } : {}),
+        ...(hasOptions ? { options: rec['options'] as readonly unknown[] } : {}),
       },
     ];
   }
+
+  if (value === null) return;
 
   const lower = configId.toLowerCase();
   for (const key of ['model', 'thought_level', 'mode'] as const) {
     if (CONFIG_KEY_ALIASES[key].includes(lower)) {
       state.configObserved[key] = value;
+      if (key === 'thought_level') {
+        state.configObserved['effort'] = value;
+      }
       return;
     }
   }
@@ -234,6 +255,9 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
     for (const key of ['model', 'thought_level', 'mode'] as const) {
       if (CONFIG_KEY_ALIASES[key].includes(catLower)) {
         state.configObserved[key] = value;
+        if (key === 'thought_level') {
+          state.configObserved['effort'] = value;
+        }
         return;
       }
     }
@@ -409,37 +433,80 @@ export interface ApplyConfigOptionsInput {
   readonly timeoutMs?: number;
   /**
    * 强校验可执行模型已就绪（供 agy-acp 开启，默认 false）：
-   * - session/set_config_option(model) 报 RPC 错误，或 session/new（含显式返回 configOptions 的 resume）缺少可用 model / 最终 observed.model 为空时抛 AcpSessionError('model_unavailable')；
-   * - session/resume 省略 configOptions 或 thought_level/mode 降级仍保持 best-effort。
+   * - 显式请求 model 不在完整宿主 allowedValues、session/set_config_option(model) 报错、实测 observed.model 与请求不符，
+   *   或 session/new（含显式返回 configOptions 的 resume）缺少可用 model / 最终 observed.model 为空时抛 AcpSessionError('model_unavailable')；
+   * - session/resume 省略 configOptions 或 thought_level 降级仍保持 best-effort。
    */
   readonly requireModelReady?: boolean;
+  /**
+   * 写任务强校验 mode（供 agy-acp access==='write' 开启，默认 false）：
+   * - 请求 mode 不在完整宿主 allowedValues、session/set_config_option(mode) 报错或实测不符时抛 AcpSessionError('mode_unsupported')；
+   * - 严禁自动切换为其他未请求模式。
+   */
+  readonly requireWriteModeReady?: boolean;
+  /** 当为 true 时跳过 mode 项的 session/set_config_option 下发（如 AGY 只读路径禁止主动切 plan/default）。 */
+  readonly skipModeConfig?: boolean;
 }
 
-/** 校验 ACP 会话模型就绪状态（供 agy-acp 启前 Fail-Closed 门禁复用）。 */
-export function assertAcpModelReady(state: AcpSessionState, modelSetError?: unknown): void {
+function formatAllowedValuesDisplay(fullAllowed: readonly string[]): string {
+  const clipped = clipAllowedValuesForDisplay(fullAllowed);
+  if (clipped.values.length === 0) return '（宿主未提供可选值）';
+  return clipped.truncated
+    ? `${clipped.values.join(', ')} 等共 ${clipped.total} 项`
+    : clipped.values.join(', ');
+}
+
+function pushUniqueConfigWarning(state: AcpSessionState, warning: string): void {
+  if (!state.configWarnings.includes(warning)) {
+    state.configWarnings.push(warning);
+  }
+}
+
+/** 校验 ACP 会话模型就绪状态与显式模型一致性（供 agy-acp 启前与 beforePromptWrite 终核复用，使用完整未截断 allowedValues）。 */
+export function assertAcpModelReady(
+  state: AcpSessionState,
+  modelSetError?: unknown,
+  requestedModel?: string | null,
+): void {
   if (modelSetError !== undefined) {
     const detail = modelSetError instanceof Error ? modelSetError.message : String(modelSetError);
     throw new AcpSessionError('model_unavailable', `设置 ACP 模型选项失败：${detail}`, modelSetError);
   }
 
+  const reqModel = nonEmptyString(requestedModel ?? state.configRequested['model']);
+  const observedModel = nonEmptyString(state.configObserved['model']);
+  const modelOption = findMatchingOption(state.configOptions, 'model');
+  const fullAllowed = modelOption ? flattenConfigOptionValues(modelOption.options) : [];
+
+  if (reqModel !== null) {
+    if (fullAllowed.length > 0 && !fullAllowed.includes(reqModel)) {
+      pushUniqueConfigWarning(state, `config_value_unsupported:model=${reqModel}`);
+      throw new AcpSessionError(
+        'model_unavailable',
+        `请求的模型 "${reqModel}" 不在宿主可选列表中（可选：${formatAllowedValuesDisplay(fullAllowed)}），已启前阻断并禁止静默降档。`,
+      );
+    }
+    if (observedModel !== null && observedModel !== reqModel) {
+      pushUniqueConfigWarning(state, `config_drift:model=${observedModel}`);
+      throw new AcpSessionError(
+        'model_unavailable',
+        `请求的模型 "${reqModel}" 未生效（宿主实测模型为 "${observedModel}"），已启前阻断并禁止静默降档。`,
+      );
+    }
+  }
+
   const enforcePresence = !state.sessionResumed || state.configOptionsReceived;
   if (!enforcePresence) return;
 
-  const observedModel = nonEmptyString(state.configObserved['model']);
-  const modelOption = findMatchingOption(state.configOptions, 'model');
   if (!modelOption && !observedModel) {
-    if (!state.configWarnings.includes('config_option_missing:model')) {
-      state.configWarnings.push('config_option_missing:model');
-    }
+    pushUniqueConfigWarning(state, 'config_option_missing:model');
     throw new AcpSessionError(
       'model_unavailable',
       'ACP 会话缺少可用 model 配置选项（服务端模型列表可能因启动期网络异常未就绪），已阻断发送 prompt。',
     );
   }
   if (!observedModel) {
-    if (!state.configWarnings.includes('config_observed_missing:model')) {
-      state.configWarnings.push('config_observed_missing:model');
-    }
+    pushUniqueConfigWarning(state, 'config_observed_missing:model');
     throw new AcpSessionError(
       'model_unavailable',
       'ACP 会话未观察到有效模型（observed.model 为空），已阻断发送 prompt。',
@@ -447,10 +514,51 @@ export function assertAcpModelReady(state: AcpSessionState, modelSetError?: unkn
   }
 }
 
+/** 校验写任务请求 mode 是否受宿主完整 allowedValues 支持且已生效（严禁自动改切未请求 mode）。 */
+export function assertAcpWriteModeReady(
+  state: AcpSessionState,
+  modeSetError?: unknown,
+  requestedMode?: string | null,
+): void {
+  const reqMode = nonEmptyString(requestedMode ?? state.configRequested['mode']) ?? 'auto';
+  const modeOption = findMatchingOption(state.configOptions, 'mode');
+  const fullAllowed = modeOption ? flattenConfigOptionValues(modeOption.options) : [];
+  const observedMode = nonEmptyString(state.configObserved['mode']);
+  const allowedHint =
+    fullAllowed.length > 0 ? `宿主可选 mode：${formatAllowedValuesDisplay(fullAllowed)}。` : '';
+  const configGuide =
+    '请在 workers.json 对应槽位（slots.<id>.mode 或 presets[].mode）中配置宿主支持的写模式（严禁自动切换未请求模式）。';
+
+  if (modeSetError !== undefined) {
+    const rawDetail = modeSetError instanceof Error ? modeSetError.message : String(modeSetError);
+    const detail = rawDetail.replace(/[\x00-\x1f\x7f\r\n]+/g, ' ').trim();
+    const clippedDetail = detail.length > 160 ? `${detail.slice(0, 159)}…` : detail;
+    throw new AcpSessionError(
+      'mode_unsupported',
+      `写任务设置 mode="${reqMode}" 失败。${configGuide}${allowedHint}宿主报错：${clippedDetail}`,
+      modeSetError,
+    );
+  }
+  if (fullAllowed.length > 0 && !fullAllowed.includes(reqMode)) {
+    pushUniqueConfigWarning(state, `config_value_unsupported:mode=${reqMode}`);
+    throw new AcpSessionError(
+      'mode_unsupported',
+      `写任务请求的 mode="${reqMode}" 不受宿主支持。${configGuide}${allowedHint}`,
+    );
+  }
+  if (observedMode !== null && observedMode !== reqMode) {
+    pushUniqueConfigWarning(state, `config_drift:mode=${observedMode}`);
+    throw new AcpSessionError(
+      'mode_unsupported',
+      `写任务请求的 mode="${reqMode}" 未生效（宿主实测 mode="${observedMode}"）。${configGuide}${allowedHint}`,
+    );
+  }
+}
+
 /**
  * 按 model -> thought_level -> mode（默认 'auto'）顺序尝试 session/set_config_option：
  * - 跳过不存在或明确不支持的值；
- * - 设置失败记录警告并继续执行（requireModelReady 开启时对 model 就绪态与设置失败执行 Fail-Closed）；
+ * - 设置失败记录警告并继续执行（requireModelReady / requireWriteModeReady 开启时分别对 model / 写 mode 执行 Fail-Closed）；
  * - 如实分离记录 requested 与 observed，严禁伪造已生效配置。
  */
 export async function applyAcpSessionConfig(
@@ -462,24 +570,27 @@ export async function applyAcpSessionConfig(
     return getAcpConfigSnapshot(state);
   }
 
-  const desired: ReadonlyArray<{ readonly key: 'model' | 'thought_level' | 'mode'; readonly value: string | null }> = [
+  const desired: Array<{ readonly key: 'model' | 'thought_level' | 'mode'; readonly value: string | null }> = [
     { key: 'model', value: nonEmptyString(input.model) },
     { key: 'thought_level', value: nonEmptyString(input.thoughtLevel) },
-    { key: 'mode', value: nonEmptyString(input.mode) ?? 'auto' },
   ];
+  if (input.skipModeConfig !== true) {
+    desired.push({ key: 'mode', value: nonEmptyString(input.mode) ?? 'auto' });
+  }
 
   for (const item of desired) {
     let modelSetError: unknown;
+    let modeSetError: unknown;
     if (item.value) {
       state.configRequested[item.key] = item.value;
 
       const option = findMatchingOption(state.configOptions, item.key);
       if (!option) {
-        state.configWarnings.push(`config_option_missing:${item.key}`);
+        pushUniqueConfigWarning(state, `config_option_missing:${item.key}`);
       } else {
         const allowedValues = flattenConfigOptionValues(option.options);
         if (allowedValues.length > 0 && !allowedValues.includes(item.value)) {
-          state.configWarnings.push(`config_value_unsupported:${item.key}=${item.value}`);
+          pushUniqueConfigWarning(state, `config_value_unsupported:${item.key}=${item.value}`);
         } else {
           try {
             // 同步应用 RPC 回包配置，防止同 chunk 随后到达的 session/update 通知被微任务恢复的旧回包覆盖
@@ -492,8 +603,8 @@ export async function applyAcpSessionConfig(
                 applyObservedConfigUpdate(state, rec);
               } else if (rec) {
                 applyObservedConfigUpdate(state, {
+                  ...rec,
                   configId: option.id,
-                  value: nonEmptyString(rec['value']) ?? nonEmptyString(rec['currentValue']) ?? undefined,
                 });
               }
             };
@@ -508,11 +619,14 @@ export async function applyAcpSessionConfig(
             );
             applySetResult(res);
           } catch (err) {
-            state.configWarnings.push(
+            pushUniqueConfigWarning(
+              state,
               `config_set_failed:${item.key}:${err instanceof Error ? err.message : String(err)}`,
             );
             if (item.key === 'model') {
               modelSetError = err;
+            } else if (item.key === 'mode') {
+              modeSetError = err;
             }
           }
         }
@@ -520,7 +634,10 @@ export async function applyAcpSessionConfig(
     }
 
     if (item.key === 'model' && input.requireModelReady === true) {
-      assertAcpModelReady(state, modelSetError);
+      assertAcpModelReady(state, modelSetError, item.value);
+    }
+    if (item.key === 'mode' && input.requireWriteModeReady === true) {
+      assertAcpWriteModeReady(state, modeSetError, item.value);
     }
   }
 

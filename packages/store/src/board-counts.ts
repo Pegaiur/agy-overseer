@@ -1,4 +1,4 @@
-// packages/store/src/board-counts.ts — 看板全局范围计数与同筛选口径分页总数（共享路径/盲审/临时轮过滤谓词）
+// packages/store/src/board-counts.ts — 看板全局范围计数与同筛选口径分页总数（共享路径/临时轮过滤谓词）
 
 import { collectCaseCandidatePaths, rowMatchesWorkspacePaths } from './board-cursor.ts';
 import type { SqliteDatabaseLike } from './db-types.ts';
@@ -13,7 +13,7 @@ export interface BoardPostFilterContext {
   readonly threadId?: string;
 }
 
-/** Run 侧后置过滤统一谓词（分页扫描、全局范围计数与同筛选总数三处复用，防止盲审/临时轮侧信道泄漏）。 */
+/** Run 侧后置过滤统一谓词（分页扫描、全局范围计数与同筛选总数三处复用，覆盖路径与临时轮排除）。 */
 export function matchesBoardRunPostFilter(
   row: Record<string, unknown>,
   ctx: BoardPostFilterContext,
@@ -79,7 +79,7 @@ export interface BoardComputedCounts {
  * 1. 全局范围计数（activeRunCount / activeCaseCount / waitingCaseCount / unresolvedUnknownCount）：
  *    遵循 scope / project / adapter / threadId，严格独立于 status 筛选；
  * 2. 同筛选口径分页总数（totalRunCount / totalCaseCount）：
- *    与 Run/Case 分页完全同口径（含 status、路径过滤及 threadId 盲审隐藏/临时轮排除）。
+ *    与 Run/Case 分页完全同口径（含 status、路径过滤及 threadId 临时轮排除）。
  */
 export function computeBoardCounts(opts: ComputeBoardCountsOptions): BoardComputedCounts {
   const {

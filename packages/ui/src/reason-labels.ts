@@ -81,7 +81,7 @@ export function formatUiDeliveryReasonWithCode(reason: string): string | null {
  * 格式化 Case 出点中文摘要：
  * - 将 exit.reason 映射为中文主因；
  * - 仅当 exit.reason 属于 run_blocked/run_failed/run_unknown 且服务端已回填 triggerRunReason 时，
- *   拼接「主因 · 具体子因」，严格信任服务端盲审与同态过滤，绝不从旧 runs 列表反查补全；
+ *   拼接「主因 · 具体子因」，严格信任服务端同态过滤，绝不从旧 runs 列表反查补全；
  * - 返回原始令牌 rawTitle 供 DOM title 属性挂载。
  */
 export function formatCaseExitSummary(

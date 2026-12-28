@@ -1,6 +1,11 @@
 // packages/protocol/src/wait.ts — 5 态 overseer_wait / overseer_submit_wait 类型与 waitId 严格解析（零 node:*、零 DOM）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
+import type {
+  ActiveRunSummary,
+  ConfigDiagnosticsSnapshot,
+  RunLiveness,
+} from './driver-policy.ts';
 import type { ExitClass } from './domain.ts';
 import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitAnchor, ProtocolSuggestedAction } from './exit-boundary.ts';
@@ -60,6 +65,11 @@ export interface WaitItem {
   readonly status?: string;
   readonly reason?: string;
   readonly summary?: string;
+  readonly updatedAt?: string;
+  readonly liveness?: RunLiveness;
+  readonly activeRuns?: readonly ActiveRunSummary[];
+  readonly warnings?: readonly string[];
+  readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
   readonly exit?: WaitCompactExit;
   readonly selectedReports?: readonly SelectedReport[] | null;
   readonly executionSummary?: ExecutionSummary;

@@ -386,10 +386,18 @@ test('workers.json v2 四槽三驱动改绑重算、坏项局部隔离、driverP
   assert.equal(rebound.slots['heavy-worker'].effort, 'high');
   assert.equal(rebound.slots['heavy-worker'].inlinePeer, false);
 
-  // agy-expert 局部隔离回退内置默认
-  assert.equal(rebound.slots['agy-expert'].adapter, 'agy-acp');
-  assert.equal(rebound.slots['agy-expert'].model, 'gemini-4-neon');
+  // agy-expert 非法字段局部隔离为不可派发（严禁回落为默认 enabled: true 或默认模型）
+  assert.equal(rebound.slots['agy-expert'].enabled, false);
+  assert.equal(rebound.slots['agy-expert'].invalidReason, 'inline_peer_unsupported');
+  assert.equal(rebound.slots['agy-expert'].model, null);
   assert.ok(rebound.workerWarnings.some((w) => w.includes('agy-expert') && w.includes('inline_peer_unsupported')));
+  assert.throws(
+    () => resolveWorkerSlot(rebound, 'agy-expert'),
+    (err: unknown) =>
+      err instanceof ContractError &&
+      err.code === ERROR_CODES.INVALID_INPUT &&
+      err.reason === 'worker_config_invalid',
+  );
 
   // gpt-expert 改绑 AGY 成功
   assert.equal(rebound.slots['gpt-expert'].adapter, 'agy-acp');
@@ -403,7 +411,7 @@ test('workers.json v2 四槽三驱动改绑重算、坏项局部隔离、driverP
   assert.equal(rebound.presets[0]!.id, 'custom-hermes');
   assert.ok(rebound.workerWarnings.some((w) => w.includes('duplicate_preset_id_group_disabled:custom-dup')));
 
-  // gpt-expert 绑 Codex 禁止修改 label/purposeHint；改绑 AGY 缺 model/effort 拒绝
+  // gpt-expert 绑 Codex 禁止修改 label/purposeHint；改绑 AGY 缺 model/effort 拒绝 -> 局部隔离不可派发
   const guarded = parseWorkersConfig({
     schemaVersion: 2,
     revision: 4,
@@ -412,11 +420,14 @@ test('workers.json v2 四槽三驱动改绑重算、坏项局部隔离、driverP
       worker: { adapter: 'agy-acp', model: null },
     },
   });
-  assert.equal(guarded.slots['gpt-expert'].label, 'GPT Expert');
+  assert.equal(guarded.slots['gpt-expert'].enabled, false);
+  assert.equal(guarded.slots['gpt-expert'].invalidReason, 'gpt_expert_codex_label_immutable');
+  assert.equal(guarded.slots.worker.enabled, false);
+  assert.equal(guarded.slots.worker.invalidReason, 'agy_model_required');
   assert.ok(guarded.workerWarnings.some((w) => w.includes('gpt_expert_codex_label_immutable')));
   assert.ok(guarded.workerWarnings.some((w) => w.includes('agy_model_required')));
 
-  // driverPriority 稳定排序与不可用 alternatives 推荐
+  // driverPriority 稳定排序与不可用 alternatives 推荐（非法隔离槽 agy-expert 严禁进入 alternatives）
   const sorted = listWorkersSortedByPriority(rebound);
   assert.equal(sorted[0]!.id, 'worker'); // hermes-acp (priority 0)
   assert.equal(sorted[1]!.id, 'custom-hermes'); // hermes-acp (priority 0)
@@ -426,7 +437,7 @@ test('workers.json v2 四槽三驱动改绑重算、坏项局部隔离、driverP
     'codex-gpt': true,
     'agy-acp': true,
   });
-  assert.deepEqual(alts, ['heavy-worker', 'agy-expert', 'gpt-expert']);
+  assert.deepEqual(alts, ['heavy-worker', 'gpt-expert']);
 
   // 冻结执行快照 snapshotVersion:1
   const frozen = buildWorkerExecutionSnapshot(rebound.slots.worker, rebound.revision);
@@ -478,7 +489,16 @@ test('workers.json v1 仅内存严格归一化为 v2 且坏配置回退 previous
   assert.equal(normalized.normalizedFromV1, true);
   assert.deepEqual(normalized.driverPriority, DEFAULT_DRIVER_PRIORITY);
   assert.equal(normalized.slots.worker.model, 'gemini-4-carbon');
-  assert.equal(normalized.slots['heavy-worker'].model, 'gemini-helium');
+  assert.equal(normalized.slots['heavy-worker'].enabled, false);
+  assert.equal(normalized.slots['heavy-worker'].invalidReason, 'v1_model_effort_must_be_paired');
+  assert.equal(normalized.slots['heavy-worker'].model, null);
+  assert.throws(
+    () => resolveWorkerSlot(normalized, 'heavy-worker'),
+    (err: unknown) =>
+      err instanceof ContractError &&
+      err.code === ERROR_CODES.INVALID_INPUT &&
+      err.reason === 'worker_config_invalid',
+  );
   assert.equal(normalized.presets.length, 1);
   assert.equal(normalized.presets[0]!.id, 'custom-opus');
   assert.equal(normalized.presets[0]!.memoryScope, null);

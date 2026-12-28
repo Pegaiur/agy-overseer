@@ -1,10 +1,10 @@
 # AGY Overseer 安装、升级与回退指南
 
-本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v5.5.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
+本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v5.6.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
 
 > - 官方仓库：[github.com/Pegaiur/agy-overseer](https://github.com/Pegaiur/agy-overseer)
 > - 发行页面：[GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)
-> - 下方 `<version>` 代表你下载的发行包版本号（如 `5.5.0`）。
+> - 下方 `<version>` 代表你下载的发行包版本号（如 `5.6.0`）。
 
 ## 1. 环境要求与目录位置
 
@@ -32,10 +32,10 @@
 
    > **注意**：请不要下载 GitHub 自动生成的 `Source code (zip)` 或 `Source code (tar.gz)`，源码包未预构建，无法直接作为插件加载。
 
-2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `5.5.0` 替换为你实际下载的版本号）：
+2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `5.6.0` 替换为你实际下载的版本号）：
 
 ```powershell
-$version = '5.5.0'
+$version = '5.6.0'
 $zip = Join-Path $HOME "Downloads\agy-overseer-v$version-win-local.zip"
 $sum = "$zip.sha256"
 
@@ -63,9 +63,9 @@ if (-not (Test-Path $manifest)) {
 3. 打开或刷新 **Antigravity Desktop App** → **Installed** 页面，启用 **AGY Overseer**。
 4. 在对话中输入一句安全只读自检：
 
-   > “列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”
+   > “打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”
 
-   看到看板正常打开且列出工作区与 Worker 状态，即表示安装完成。
+   看到看板正常打开且列出可用 Worker 即表示安装完成（默认 4 槽含 AGY 与 Codex，Hermes 需按需在 `workers.json` 配置后探测；首次安装时历史项目列表为空属正常）。
 
 ---
 
@@ -86,8 +86,8 @@ if (-not (Test-Path $manifest)) {
    - 如 `%TEMP%\agy-overseer-worktrees` 下仍有尚未合入主仓的临时工作树，请另行单独备份（工作树目录与 `PLUGIN_DATA` 物理分离，不包含在数据目录备份内）。
 4. **整目录替换正式插件并执行只读自检**：
    - 删除旧的 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`（**严禁删除 `PLUGIN_DATA`**，保留原账本、产物与 `workers.json`）；
-   - 按第 2 节校验并解压 `v5.0.0` 发行包至 `%USERPROFILE%\.gemini\config\plugins\`，核验 `agy-overseer\plugin.json` 直接存在；
-   - 在 Desktop 重新启用 **AGY Overseer**，执行只读自检：`overseer_open_board` + `overseer_query(view:"projects", includeWorkers:true)`（或直接发提示：*“列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”*），核对历史项目/案例、Worker 状态与 `workerWarnings`。
+   - 按第 2 节校验并解压目标 `v5.x` 发行包至 `%USERPROFILE%\.gemini\config\plugins\`，核验 `agy-overseer\plugin.json` 直接存在；
+   - 在 Desktop 重新启用 **AGY Overseer**，执行只读自检：`overseer_open_board` + `overseer_query(view:"projects", includeWorkers:true)`（或直接发提示：*“打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”*），核对历史项目/案例、Worker 状态与 `workerWarnings`。
 5. **回退红线（严禁只换回旧插件！）**：
    - **回退到 `v4.4.x` 必须配套还原升级前的 `PLUGIN_DATA` 完整快照**（停用 v5 插件并确认 v5 Sidecar 退出 → 删除 v5 插件目录并解压回 `v4.4.x` → 用第 3 步备份的 `PLUGIN_DATA` 快照整体还原数据目录，严禁只换回旧插件）。
    - **原因**：迁移后的 v5 数据库仍保留 `PRAGMA user_version = 5` 与 4 表表名，**仍能通过 `v4.4.1` 的基础 schema 检查**；若只换回旧插件而不还原数据快照，旧版会将 v5 迁移后的 `TEXT` 时间戳与 `question`/`gather` 数据误当作 v4 库直接读写，造成不可预期的解析错误或数据损坏。
@@ -108,6 +108,8 @@ if (-not (Test-Path $manifest)) {
 
 后续 `v5.x` 同代升级无需迁移账本：收尾运行中任务 → 停用插件并确认 Sidecar 退出 → 保留 `PLUGIN_DATA` 整目录替换插件 → 重新启用并做只读自检即可。
 
+若从本地源码仓执行本机日常通道刷新（**严格不绑定发版、升版、CHANGELOG 或 Git Tag**，同版本号本地刷新同样适用），可先通过 `node scripts/release.ts` 生成并校验发行 ZIP，再运行独立脚本 `node scripts/install-release.ts`（默认干跑预览，加 `--apply` 实际执行）。涉及运行入口（`run-mcp.mjs`、`run-sidecar.mjs`、`mcp_config.json`、`plugin.json`）更新前，建议先关闭看板并在 Antigravity Desktop 停用插件、待后台退出后再切换并重新启用。
+
 ---
 
 ## 4. 卸载
@@ -124,7 +126,7 @@ if (-not (Test-Path $manifest)) {
 | :--- | :--- |
 | 插件未出现在 Installed 页面或无法加载 | 确认下载的是 `agy-overseer-v<version>-win-local.zip`（非 Source code ZIP），且解压路径直接为 `plugins\agy-overseer\plugin.json`（未多套一层 `agy-overseer\` 目录）。 |
 | 启动报 `NODE_UNSUPPORTED` / `SQLITE_UNAVAILABLE` | 在终端执行 `node -v`，确认系统 `PATH` 中的 Node.js 版本 `>= 22.13.0`（支持内置 `node:sqlite`）。 |
-| 升级后启动报 `legacy_sidecar_active` / `BUSY` | 旧版 v4 Sidecar 仍在后台运行；停用旧插件并完全重启 Antigravity Desktop，确认旧后台退出后重试。 |
+| 启动或派发报 `BUSY`（含 `legacy_sidecar_active`） | 结合当前操作、返回消息、可用的 `reason` 与冲突标识（如 `conflictingCaseIds` / `conflictingRunIds`）排查：① 旧版 v4 或当前实例启动冲突（如 `legacy_sidecar_active`，部分重复启动路径可能无 `reason`）：旧版冲突先停用旧插件并确认后台退出，当前实例重复启动则待后台就绪或重启 Antigravity Desktop 后重试；② 同检出写锁冲突：等待活跃写任务完成，或经用户明确确认后使用 `worktree` 隔离；③ 会话/记忆互斥（如 `session_busy` / `memory_busy`）：等待在途运行结束；若仅剩 `unknown` 占位，须先人工确认对应进程已停稳，再按原 `runId` 与最新 `expectedRevision` 显式执行 `release`。 |
 | 替换或卸载时提示文件被占用 | 先在 Installed 页面停用插件，或完全退出 Antigravity Desktop 后重试。 |
 | Codex / Hermes 显示不可用 | 确认已安装并登录对应 CLI（Codex 可通过 `CODEX_CLI_PATH` 或 `PATH` 定位；Hermes 支持 `HERMES_CLI_PATH` 或 `PATH`，且需在 `workers.json` 配置槽位或预设）。若因冷启动较慢报 `ETIMEDOUT`，可在 `workers.json` 顶层调高 `probeTimeoutMs`（或设环境变量 `OVSR_DRIVER_PROBE_TIMEOUT_MS`，上限 `60000` ms）。 |
 | 修改 `workers.json` 后出现 `workerWarnings` | 参阅 [Worker 配置手册](./plugin/skills/overseer/workers-config.md) 的告警排障表；如需恢复默认 4 档，先备份再将 `PLUGIN_DATA\workers.json` 移走即可。 |

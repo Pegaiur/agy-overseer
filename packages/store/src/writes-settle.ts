@@ -8,6 +8,7 @@ import {
   decideSingleSettlement,
   isActiveRunStatus,
   type CaseTemplate,
+  type DeliveryAssessment,
   type PendingWake,
   type SendState,
   type StoreRecoverPortResult,
@@ -134,10 +135,15 @@ export function commitRunSettlementAndAdvanceTx(
       isPreStartBlocked,
     } = settlement;
 
+    const deliveryAssessment =
+      input.deliveryAssessment ??
+      ((input.result?.['deliveryAssessment'] as DeliveryAssessment | null | undefined) ?? null);
+
     const resultPatch = {
       ...(input.result ?? {}),
       ...(input.stopEvidence !== undefined ? { stopEvidence: input.stopEvidence } : {}),
       ...(input.ovsrAction !== undefined ? { ovsrAction: input.ovsrAction } : {}),
+      ...(deliveryAssessment != null ? { deliveryAssessment } : {}),
     };
     applySettledRunRowInTx(db, {
       run,
@@ -160,6 +166,7 @@ export function commitRunSettlementAndAdvanceTx(
       runStatus: effectiveStatus,
       runReason: effectiveReason,
       ovsrAction: input.ovsrAction,
+      deliveryAssessment,
       stoppedDuringSettlement,
     });
     const isEffectiveSingleDelivery =
@@ -180,6 +187,7 @@ export function commitRunSettlementAndAdvanceTx(
             status: effectiveStatus,
             effective: isEffectiveSingleDelivery,
             ...(effectiveReason !== null ? { reason: effectiveReason } : {}),
+            ...(deliveryAssessment != null ? { deliveryAssessment } : {}),
           }
         : {
             runId: run.id,
@@ -187,6 +195,7 @@ export function commitRunSettlementAndAdvanceTx(
             reason: effectiveReason,
             effective: isEffectiveSingleDelivery,
             ...(input.ovsrAction ? { ovsrAction: input.ovsrAction } : {}),
+            ...(deliveryAssessment != null ? { deliveryAssessment } : {}),
           };
       const dIns = db
         .prepare(
@@ -241,6 +250,7 @@ export function commitRunSettlementAndAdvanceTx(
       runStatus: effectiveStatus,
       runReason: effectiveReason,
       ovsrAction: input.ovsrAction,
+      deliveryAssessment,
       stoppedDuringSettlement,
       ...(isEffectiveSingleDelivery && deliveryPostId !== undefined ? { deliveryPostId } : {}),
       ...(questionPostId !== undefined ? { questionPostId } : {}),

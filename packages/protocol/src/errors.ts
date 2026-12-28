@@ -73,6 +73,7 @@ export const SUGGESTED_ACTIONS = Object.freeze([
   'stop',
   'release',
   'resume',
+  'resume:retry',
   'resume:rework',
   'resume:review',
   'resume:publish',

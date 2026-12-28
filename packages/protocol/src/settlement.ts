@@ -1,6 +1,7 @@
 // packages/protocol/src/settlement.ts — 纯 single 结算推进决策函数（供 @ovsr/store 事务内同步调用）
 
 import type { CaseState, ExitClass, TerminalRunStatus } from './domain.ts';
+import type { DeliveryAssessment } from './driver-policy.ts';
 import { buildProtocolExitFact, type ProtocolExitFact } from './exit-boundary.ts';
 
 const VALID_SINGLE_ACTIONS: ReadonlySet<string> = new Set([
@@ -28,6 +29,7 @@ export interface SingleSettlementDecisionInput {
   readonly runStatus: TerminalRunStatus;
   readonly runReason?: string | null;
   readonly ovsrAction?: ParsedOvsrAction | null;
+  readonly deliveryAssessment?: DeliveryAssessment | null;
   readonly stoppedDuringSettlement?: boolean;
   readonly deliveryPostId?: number;
   readonly questionPostId?: number;
@@ -62,6 +64,7 @@ export function decideSingleSettlement(
     runStatus,
     runReason,
     ovsrAction,
+    deliveryAssessment,
     stoppedDuringSettlement,
     deliveryPostId,
     questionPostId,
@@ -85,11 +88,30 @@ export function decideSingleSettlement(
     hasValidStructuredAction &&
     ovsrAction?.action === 'ask_human';
 
+  const isWriteDeliveryUnverified =
+    isLegalComplete &&
+    deliveryAssessment?.effective === false &&
+    (deliveryAssessment.reason === 'write_delivery_unverified' ||
+      deliveryAssessment.reason === 'stopped_during_settlement');
+
   let nextCaseState: CaseState;
   let exitClass: ExitClass;
   let reason: string;
 
-  if (isLegalComplete) {
+  if (isWriteDeliveryUnverified) {
+    if (
+      stoppedDuringSettlement === true ||
+      deliveryAssessment?.reason === 'stopped_during_settlement'
+    ) {
+      nextCaseState = 'waiting';
+      exitClass = 'interrupted';
+      reason = 'stopped_during_settlement';
+    } else {
+      nextCaseState = 'waiting';
+      exitClass = 'needs_ruling';
+      reason = 'write_delivery_unverified';
+    }
+  } else if (isLegalComplete) {
     nextCaseState = 'closed';
     exitClass = 'converged';
     reason = 'single_completed';

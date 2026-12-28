@@ -229,7 +229,19 @@ export function compileCaseMembers(input: {
         reason: 'ephemeral_thread_conflict',
       });
     }
-    return { raw: m, id, alias, role, profile: resolvedWorker, workerId: resolvedWorker, adapter, purpose, access, ephemeralTriState };
+    let validatedMode: string | undefined;
+    if (m.mode !== undefined) {
+      if (typeof m.mode !== 'string' || m.mode.trim().length === 0) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `成员 ${id} 的 mode 必须为非空字符串。`,
+          { reason: 'invalid_member_mode' },
+        );
+      }
+      // 保留原始非空字符串（不在意图层 trim），避免破坏历史控制帖 canonicalIntent 幂等重放；驱动消费时再规范化
+      validatedMode = m.mode;
+    }
+    return { raw: m, id, alias, role, profile: resolvedWorker, workerId: resolvedWorker, adapter, purpose, access, ephemeralTriState, mode: validatedMode };
   });
 
   const memberIds = Object.freeze(prelim.map((p) => p.id));
@@ -250,7 +262,7 @@ export function compileCaseMembers(input: {
     ephemeralTriState: p.ephemeralTriState,
     ...(p.raw.model ? { model: p.raw.model } : {}),
     ...(p.raw.thoughtLevel ? { thoughtLevel: p.raw.thoughtLevel } : {}),
-    ...(p.raw.mode ? { mode: p.raw.mode } : {}),
+    ...(p.mode ? { mode: p.mode } : {}),
     ...(p.raw.threadId ? { threadId: p.raw.threadId } : {}),
     ...(p.raw.resumeSessionId ? { resumeSessionId: p.raw.resumeSessionId } : {}),
     ...(p.raw.sessionId ? { sessionId: p.raw.sessionId } : {}),

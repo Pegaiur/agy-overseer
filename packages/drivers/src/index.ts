@@ -61,6 +61,8 @@ export {
   AcpSessionError,
   applyAcpSessionConfig,
   applyObservedConfigUpdate,
+  assertAcpModelReady,
+  assertAcpWriteModeReady,
   createAcpSessionState,
   flattenConfigOptionValues,
   getAcpConfigSnapshot,
@@ -88,8 +90,8 @@ export {
   evaluateAcpPermissionRequest,
   extractAcpAgentMessageText,
   hasInjectedPeerMcpServer,
+  isAcpWriteToolCall,
   matchNarrowPermissionApproval,
-  shouldResetAcpPermissionDenials,
   upsertToolCallMeta,
   type AcpPermissionDecision,
   type AcpPermissionDenialTracker,
@@ -97,6 +99,17 @@ export {
   type EvaluateAcpPermissionInput,
   type MatchNarrowPermissionOptions,
 } from './acp-permission.ts';
+
+export {
+  createAcpActivityController,
+  createAcpPermissionTracker,
+  dispatchAcpSessionNotification,
+  getAcpInteractionSummary,
+  isAcpConfigOptionUpdate,
+  resetAcpPermissionConsecutiveDenials,
+  shouldResetAcpPermissionDenials,
+  type AcpActivityController,
+} from './acp-activity.ts';
 
 export {
   DEFAULT_PERMISSION_CANCEL_REPLY_SLICE_MS,
@@ -113,6 +126,15 @@ export {
   type StdoutEofConvergenceGuard,
   type StdoutEofConvergenceGuardOptions,
 } from './acp-stop-budget.ts';
+
+export {
+  buildAcpConfigDiagnosticsSnapshot,
+  buildAcpSessionBinding,
+  buildConfigDiagnosticEntry,
+  extractFullAcpAllowedValues,
+  type BuildAcpConfigDiagnosticsInput,
+  type BuildConfigDiagnosticEntryInput,
+} from './acp-policy.ts';
 
 export {
   MAX_TOOL_EVENTS,
@@ -156,9 +178,11 @@ export {
 
 export {
   CODEX_DEFAULT_ARCHIVE_BUDGET_MS,
+  CODEX_DEFAULT_EARLY_PROBE_INTERVAL_MS,
   CODEX_DEFAULT_HARD_TIMEOUT_MS,
   CODEX_DEFAULT_MAX_CONSECUTIVE_INTERACTION_DENIALS,
   CODEX_DEFAULT_MAX_SILENCE_EXTENSIONS,
+  CODEX_DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
   CODEX_DEFAULT_RECONCILE_BUDGET_MS,
   CODEX_DEFAULT_RPC_TIMEOUT_MS,
   CODEX_DEFAULT_SILENCE_WINDOW_MS,
@@ -167,23 +191,40 @@ export {
   buildCodexCurrentBinding,
   buildCodexInteractionLimitOutcome,
   checkThreadContinuity,
+  classifyCodexInteractionRequest,
+  classifyCodexNotificationActivity,
   classifyCodexRequestScope,
   clipReconcileExcerptUtf8,
   collectCodexFinalReport,
+  decodeCodexSandboxValue,
   extractCodexRequestScopeIds,
+  extractCodexThreadStatusType,
   extractTurnOutcomeFromThread,
   filterCodexSessionMeta,
   isCodexInteractiveMethod,
   isCodexThreadBusy,
   matchDesktopProject,
+  mergeCodexObservedFromPayload,
+  normalizeCodexSandboxMode,
   type CodexAgentItemRecord,
   type CodexBindingState,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
+  type CodexInteractionClassification,
+  type CodexNotificationActivityClassification,
   type CodexObservedState,
   type CodexRequestScopeMatch,
+  type DecodedCodexSandbox,
   type DesktopProjectCandidate,
 } from './codex-gpt-protocol.ts';
+
+export {
+  buildCodexConfigDiagnostics,
+  evaluateCodexPreSendPolicyGate,
+  isCodexModelRejectedError,
+  isCodexObservedSandboxReadOnly,
+  isCodexParamUnsupportedError,
+} from './codex-gpt-policy.ts';
 
 export {
   CODEX_APP_SERVER_ARGS,
@@ -217,12 +258,17 @@ export {
 export {
   DEFAULT_HERMES_RPC_TIMEOUT_MS,
   HERMES_ACP_ARGS,
+  assertHermesPolicyBeforePrompt,
+  assertHermesReadonlyPolicyBeforePrompt,
+  classifyHermesGatewayEvidence,
   detectHermesGatewayEvidence,
   isHermesReadonlyTask,
   matchHermesModelOption,
+  mergeHermesGatewayState,
   negotiateHermesSessionConfig,
   type HermesConfigNegotiationInput,
   type HermesConfigNegotiationResult,
+  type HermesGatewayEvidenceSource,
   type HermesModelMatchResult,
 } from './hermes-acp-helpers.ts';
 

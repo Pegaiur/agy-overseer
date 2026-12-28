@@ -1,6 +1,10 @@
 // packages/ui/src/run-observability.ts — Run 可观测性纯逻辑（toolEvents 归类折叠轨迹与 agy-acp usageSummary 只读摘要；零 DOM、零 React）
 
-import type { BoardRunProjection } from '@ovsr/protocol/ui';
+import {
+  lookupDeliveryReasonLabel,
+  lookupRunReasonLabel,
+  type BoardRunProjection,
+} from '@ovsr/protocol/ui';
 
 export const TOOL_EVENTS_COLLAPSE_THRESHOLD = 5;
 
@@ -63,6 +67,68 @@ export interface RunDiagnosticsDisplay {
   readonly originalStatus: string | null;
   readonly originalReason: string | null;
   readonly diagnosticMessage: string | null;
+}
+
+export interface RunLivenessDisplay {
+  readonly phase: string | null;
+  readonly lastFrameAt: string | null;
+  readonly lastProgressAt: string | null;
+  readonly lastKind: string | null;
+  readonly remoteState: string | null;
+  readonly lastProbeAt: string | null;
+  readonly silenceExtensionsUsed: number | null;
+}
+
+export type RunConfigDiagnosticSlotKey = 'model' | 'effort' | 'mode' | 'sandbox';
+export type RunConfigDiagnosticTone = 'green' | 'amber' | 'red' | 'neutral';
+
+export interface RunConfigDiagnosticItemDisplay {
+  readonly key: RunConfigDiagnosticSlotKey;
+  readonly label: string;
+  readonly requested: string | null;
+  readonly observed: string | null;
+  readonly status: 'confirmed' | 'mismatch' | 'unsupported' | 'unverified';
+  readonly statusLabel: string;
+  readonly tone: RunConfigDiagnosticTone;
+  readonly allowedValues?: readonly string[];
+  readonly allowedValuesTruncated?: boolean;
+  readonly allowedValuesTotal?: number;
+}
+
+export interface RunSandboxDetailDisplay {
+  readonly mode: string;
+  readonly rawType: string;
+  readonly networkAccess?: boolean;
+  readonly writableRootsCount?: number;
+}
+
+export interface RunConfigDiagnosticsDisplay {
+  readonly entries: readonly RunConfigDiagnosticItemDisplay[];
+  readonly sandbox: string | null;
+  readonly sandboxDetail: RunSandboxDetailDisplay | null;
+  readonly gatewayState: 'capabilityDeclared' | 'confirmedActive' | 'activityUnknown' | null;
+  readonly gatewayStateLabel: string | null;
+  readonly gatewayTone: 'info' | 'red' | 'amber' | null;
+}
+
+export interface RunInteractionDisplay {
+  readonly consecutiveDenied: number;
+  readonly totalDenied: number;
+  readonly writeDenied: number | null;
+  readonly lastDeniedTool: string | null;
+  readonly lastDeniedAt: string | null;
+  readonly tripped: boolean;
+}
+
+export interface RunDeliveryAssessmentDisplay {
+  readonly effective: boolean;
+  readonly statusLabel: string;
+  readonly tone: 'green' | 'amber';
+  readonly reason: string | null;
+  readonly reasonLabel: string | null;
+  readonly reviewBasisKind: 'live' | 'frozen' | 'unavailable' | null;
+  readonly hasChanges: boolean | null;
+  readonly hasReport: boolean | null;
 }
 
 const CATEGORY_META: ReadonlyArray<{ readonly id: ToolEventCategoryId; readonly label: string }> = [
@@ -350,5 +416,253 @@ export function deriveRunDiagnostics(
     originalStatus,
     originalReason,
     diagnosticMessage,
+  };
+}
+
+function readRecordObj(raw: unknown): Readonly<Record<string, unknown>> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as Readonly<Record<string, unknown>>;
+}
+
+function readTrimmedField(
+  obj: Readonly<Record<string, unknown>>,
+  key: string,
+): string | null {
+  const val = obj[key];
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readNonNegativeIntField(
+  obj: Readonly<Record<string, unknown>>,
+  key: string,
+): number | null {
+  const val = obj[key];
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) return null;
+  return val;
+}
+
+/**
+ * 推导运行期协议活性快照（仅白名单只读字段；历史缺项 Run 返回 null 保持零渲染变化）。
+ */
+export function deriveRunLivenessDisplay(
+  run: Pick<BoardRunProjection, 'result'> & { readonly liveness?: unknown },
+): RunLivenessDisplay | null {
+  const raw = readRecordObj(run.result?.['liveness']) ?? readRecordObj(run.liveness);
+  if (!raw) return null;
+  const phase = readTrimmedField(raw, 'phase');
+  const lastFrameAt = readTrimmedField(raw, 'lastFrameAt');
+  const lastProgressAt = readTrimmedField(raw, 'lastProgressAt');
+  const lastKind = readTrimmedField(raw, 'lastKind');
+  const remoteState = readTrimmedField(raw, 'remoteState');
+  const lastProbeAt = readTrimmedField(raw, 'lastProbeAt');
+  const silenceExtensionsUsed = readNonNegativeIntField(raw, 'silenceExtensionsUsed');
+  if (
+    phase === null &&
+    lastFrameAt === null &&
+    lastProgressAt === null &&
+    lastKind === null &&
+    remoteState === null &&
+    lastProbeAt === null &&
+    silenceExtensionsUsed === null
+  ) {
+    return null;
+  }
+  return {
+    phase,
+    lastFrameAt,
+    lastProgressAt,
+    lastKind,
+    remoteState,
+    lastProbeAt,
+    silenceExtensionsUsed,
+  };
+}
+
+const CONFIG_DIAGNOSTIC_SLOTS: ReadonlyArray<{
+  readonly key: RunConfigDiagnosticSlotKey;
+  readonly label: string;
+}> = [
+  { key: 'model', label: '模型' },
+  { key: 'effort', label: '思考强度' },
+  { key: 'mode', label: '模式' },
+  { key: 'sandbox', label: '沙箱' },
+];
+
+function mapConfigStatusMeta(
+  status: string,
+): {
+  readonly status: 'confirmed' | 'mismatch' | 'unsupported' | 'unverified';
+  readonly label: string;
+  readonly tone: RunConfigDiagnosticTone;
+} | null {
+  switch (status) {
+    case 'confirmed':
+      return { status: 'confirmed', label: '已确认', tone: 'green' };
+    case 'mismatch':
+      return { status: 'mismatch', label: '实测偏差', tone: 'amber' };
+    case 'unsupported':
+      return { status: 'unsupported', label: '不支持', tone: 'red' };
+    case 'unverified':
+      return { status: 'unverified', label: '未核验', tone: 'neutral' };
+    default:
+      return null;
+  }
+}
+
+function mapGatewayStateMeta(
+  raw: unknown,
+): {
+  readonly state: 'capabilityDeclared' | 'confirmedActive' | 'activityUnknown';
+  readonly label: string;
+  readonly tone: 'info' | 'red' | 'amber';
+} | null {
+  switch (raw) {
+    case 'capabilityDeclared':
+      return { state: 'capabilityDeclared', label: '已声明网关能力', tone: 'info' };
+    case 'confirmedActive':
+      return { state: 'confirmedActive', label: '已确认网关活跃', tone: 'red' };
+    case 'activityUnknown':
+      return { state: 'activityUnknown', label: '网关活跃度未知', tone: 'amber' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * 推导 binding.configDiagnostics、沙箱实测态与 Hermes 三态 gatewayState（历史缺项 Run 返回 null）。
+ */
+export function deriveRunConfigDiagnosticsDisplay(
+  run: Pick<BoardRunProjection, 'binding'>,
+): RunConfigDiagnosticsDisplay | null {
+  const binding = readRecordObj(run.binding);
+  if (!binding) return null;
+
+  const entries: RunConfigDiagnosticItemDisplay[] = [];
+  const rawDiag = readRecordObj(binding['configDiagnostics']);
+  if (rawDiag) {
+    for (const slot of CONFIG_DIAGNOSTIC_SLOTS) {
+      const item = readRecordObj(rawDiag[slot.key]);
+      if (!item) continue;
+      const meta = typeof item['status'] === 'string' ? mapConfigStatusMeta(item['status']) : null;
+      if (!meta) continue;
+      const requested = readTrimmedField(item, 'requested');
+      const observed = readTrimmedField(item, 'observed');
+      const rawAllowed = Array.isArray(item['allowedValues'])
+        ? item['allowedValues']
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => v.trim())
+        : undefined;
+      const allowedValuesTruncated = item['allowedValuesTruncated'] === true ? true : undefined;
+      const allowedValuesTotal = readNonNegativeIntField(item, 'allowedValuesTotal') ?? undefined;
+      entries.push({
+        key: slot.key,
+        label: slot.label,
+        requested,
+        observed,
+        status: meta.status,
+        statusLabel: meta.label,
+        tone: meta.tone,
+        ...(rawAllowed && rawAllowed.length > 0 ? { allowedValues: rawAllowed } : {}),
+        ...(allowedValuesTruncated ? { allowedValuesTruncated } : {}),
+        ...(allowedValuesTotal !== undefined ? { allowedValuesTotal } : {}),
+      });
+    }
+  }
+
+  const observedObj = readRecordObj(binding['observed']);
+  const rawDetail = observedObj ? readRecordObj(observedObj['sandboxDetail']) : null;
+  let sandboxDetail: RunSandboxDetailDisplay | null = null;
+  if (rawDetail) {
+    const mode = readTrimmedField(rawDetail, 'mode');
+    const rawType = readTrimmedField(rawDetail, 'rawType') ?? mode;
+    if (mode && rawType) {
+      const networkAccess =
+        typeof rawDetail['networkAccess'] === 'boolean' ? rawDetail['networkAccess'] : undefined;
+      const writableRootsCount = readNonNegativeIntField(rawDetail, 'writableRootsCount') ?? undefined;
+      sandboxDetail = {
+        mode,
+        rawType,
+        ...(networkAccess !== undefined ? { networkAccess } : {}),
+        ...(writableRootsCount !== undefined ? { writableRootsCount } : {}),
+      };
+    }
+  }
+  const sandbox =
+    (observedObj ? readTrimmedField(observedObj, 'sandbox') : null) ??
+    sandboxDetail?.mode ??
+    null;
+
+  const gw = mapGatewayStateMeta(binding['gatewayState']);
+
+  if (entries.length === 0 && sandbox === null && gw === null) {
+    return null;
+  }
+
+  return {
+    entries,
+    sandbox,
+    sandboxDetail,
+    gatewayState: gw?.state ?? null,
+    gatewayStateLabel: gw?.label ?? null,
+    gatewayTone: gw?.tone ?? null,
+  };
+}
+
+/**
+ * 推导运行期交互审批/拒收统计（result.interaction；历史缺项 Run 返回 null）。
+ */
+export function deriveRunInteractionDisplay(
+  run: Pick<BoardRunProjection, 'result'>,
+): RunInteractionDisplay | null {
+  const raw = readRecordObj(run.result?.['interaction']);
+  if (!raw) return null;
+  const consecutiveDenied = readNonNegativeIntField(raw, 'consecutiveDenied');
+  const totalDenied = readNonNegativeIntField(raw, 'totalDenied');
+  if (consecutiveDenied === null || totalDenied === null) return null;
+  const writeDenied = readNonNegativeIntField(raw, 'writeDenied');
+  const lastDeniedTool = readTrimmedField(raw, 'lastDeniedTool');
+  const lastDeniedAt = readTrimmedField(raw, 'lastDeniedAt');
+  const tripped = raw['tripped'] === true;
+  return {
+    consecutiveDenied,
+    totalDenied,
+    writeDenied,
+    lastDeniedTool,
+    lastDeniedAt,
+    tripped,
+  };
+}
+
+/**
+ * 推导写任务交付成立性评估（result.deliveryAssessment；历史缺项 Run 返回 null）。
+ */
+export function deriveRunDeliveryAssessmentDisplay(
+  run: Pick<BoardRunProjection, 'result'>,
+): RunDeliveryAssessmentDisplay | null {
+  const raw = readRecordObj(run.result?.['deliveryAssessment']);
+  if (!raw || typeof raw['effective'] !== 'boolean') return null;
+  const effective = raw['effective'];
+  const reason = readTrimmedField(raw, 'reason');
+  const reasonLabel = reason
+    ? (lookupDeliveryReasonLabel(reason) ?? lookupRunReasonLabel(reason) ?? reason)
+    : null;
+  const rawBasisKind = raw['reviewBasisKind'];
+  const reviewBasisKind =
+    rawBasisKind === 'live' || rawBasisKind === 'frozen' || rawBasisKind === 'unavailable'
+      ? rawBasisKind
+      : null;
+  const hasChanges = typeof raw['hasChanges'] === 'boolean' ? raw['hasChanges'] : null;
+  const hasReport = typeof raw['hasReport'] === 'boolean' ? raw['hasReport'] : null;
+  return {
+    effective,
+    statusLabel: effective ? '交付已核实' : '交付未核实',
+    tone: effective ? 'green' : 'amber',
+    reason,
+    reasonLabel,
+    reviewBasisKind,
+    hasChanges,
+    hasReport,
   };
 }

@@ -26,6 +26,7 @@ export {
 } from './case-engine.ts';
 
 export {
+  DEFAULT_ACTIVITY_KEEPALIVE_MS,
   DEFAULT_ACTIVITY_THROTTLE_MS,
   MAX_ACTIVITY_TEXT_CHARS,
   RunActivityTracker,
@@ -46,6 +47,15 @@ export {
   type ResolveOutcomeSettlementInput,
   type ResolvedOutcomeSettlement,
 } from './settlement-diagnostics.ts';
+
+export {
+  DEFAULT_SETTLEMENT_RETRY_BACKOFF_MS,
+  DEFAULT_UNRESOLVED_SETTLEMENT_FAULTS_CAPACITY,
+  UnresolvedSettlementFaultTracker,
+  executeSettlementWithGuard,
+  type ExecuteSettlementWithGuardParams,
+  type SettlementGuardOutcome,
+} from './settlement-guard.ts';
 
 export {
   MAX_THREAD_TITLE_CHARS,

@@ -6,8 +6,8 @@ Only the latest minor release line receives active fixes and security updates:
 
 | Version | Supported |
 | :--- | :--- |
-| `5.0.x` | Yes |
-| `4.4.x` | Upgrade to `5.0.x` |
+| `5.x` (latest minor) | Yes |
+| `4.4.x` | Upgrade to latest `5.x` |
 | `< 4.4.0` | No |
 
 ---
@@ -46,7 +46,7 @@ To avoid fragile desktop bootstrap tokens while blocking browser-based cross-ori
 - **Loopback-only binding & peer validation**: Listens only on `127.0.0.1` and rejects non-loopback peer addresses.
 - **Browser CSRF / CORS rejection**: Rejects any request carrying an `Origin` header.
 - **DNS rebinding protection**: Requires the `Host` header to match the exact bound loopback host and port (`127.0.0.1:<port>`).
-- **Instance & profile isolation guard**: Validates the Sidecar `instanceId`, `profile`, and `ipcMajor === 4` on IPC requests to prevent cross-instance or cross-channel races.
+- **Instance & profile isolation guard**: On IPC requests, the Sidecar server checks any supplied `instanceId` / `profile` headers for mismatches, while the client validates `ipcMajor === 4` on responses to prevent cross-instance or cross-channel races.
 - **No Bearer authentication by design**: Local IPC intentionally omits Bearer tokens. **OVSR is not designed for multi-tenant systems, shared hosts, or isolation against untrusted local processes/accounts on the same machine.** Any local non-browser process that can reach `127.0.0.1:<port>` sits inside the same workstation trust boundary.
 
 ### 3. Minimal Non-Permission Safeguards

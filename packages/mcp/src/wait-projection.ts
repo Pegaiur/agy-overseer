@@ -2,14 +2,100 @@
 
 import {
   ERROR_CODES,
+  MAX_STATUS_OBSERVABILITY_WARNINGS,
+  clipAllowedValuesForDisplay,
+  clipDisplayConfigValue,
   isActiveRunStatus,
   isTerminalRunStatus,
+  sanitizeRunLiveness,
+  type ActiveRunSummary,
   type CaseStatusSnapshotPort,
+  type ConfigDiagnosticEntry,
+  type ConfigDiagnosticsSnapshot,
   type PublicErrorCode,
   type RunStatusSnapshotPort,
   type WaitItem,
 } from '@ovsr/protocol';
 import { buildCompactExit, dedupeStrings } from './wait-validate.ts';
+
+const WAIT_MAX_ACTIVE_RUNS = 8;
+const WAIT_MAX_ACTIVITY_CHARS = 160;
+const WAIT_MAX_WARNING_CHARS = 160;
+const WAIT_MAX_DIAGNOSTIC_ALLOWED_VALUES = 16;
+
+function projectCompactWarnings(warnings: readonly string[] | undefined): readonly string[] | undefined {
+  if (!Array.isArray(warnings) || warnings.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const w of warnings) {
+    if (typeof w !== 'string') continue;
+    const clipped = clipDisplayConfigValue(w, WAIT_MAX_WARNING_CHARS).text;
+    if (clipped.length === 0 || seen.has(clipped)) continue;
+    seen.add(clipped);
+    out.push(clipped);
+    if (out.length >= MAX_STATUS_OBSERVABILITY_WARNINGS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function projectCompactConfigDiagnostics(
+  diag: ConfigDiagnosticsSnapshot | undefined,
+): ConfigDiagnosticsSnapshot | undefined {
+  if (!diag || typeof diag !== 'object') return undefined;
+  const out: Record<string, ConfigDiagnosticEntry> = {};
+  for (const key of ['model', 'effort', 'mode', 'sandbox'] as const) {
+    const entry = diag[key];
+    if (!entry) continue;
+    const includeAllowed = entry.status !== 'confirmed' && Array.isArray(entry.allowedValues);
+    const clippedAllowed = includeAllowed
+      ? clipAllowedValuesForDisplay(entry.allowedValues, {
+          maxItems: WAIT_MAX_DIAGNOSTIC_ALLOWED_VALUES,
+        })
+      : null;
+    const truncated =
+      entry.allowedValuesTruncated === true || (clippedAllowed !== null && clippedAllowed.truncated);
+    out[key] = {
+      requested: entry.requested,
+      observed: entry.observed,
+      status: entry.status,
+      ...(clippedAllowed && clippedAllowed.values.length > 0
+        ? { allowedValues: clippedAllowed.values }
+        : {}),
+      ...(includeAllowed && truncated
+        ? {
+            allowedValuesTruncated: true,
+            allowedValuesTotal: entry.allowedValuesTotal ?? clippedAllowed?.total,
+          }
+        : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? (out as ConfigDiagnosticsSnapshot) : undefined;
+}
+
+function projectCompactActiveRuns(
+  activeRuns: readonly ActiveRunSummary[] | undefined,
+): readonly ActiveRunSummary[] | undefined {
+  if (!Array.isArray(activeRuns) || activeRuns.length === 0) return undefined;
+  const out: ActiveRunSummary[] = [];
+  for (const item of activeRuns) {
+    if (!item || typeof item.runId !== 'string' || item.runId.length === 0) continue;
+    const activityText =
+      typeof item.activityText === 'string'
+        ? clipDisplayConfigValue(item.activityText, WAIT_MAX_ACTIVITY_CHARS).text || null
+        : null;
+    const liveness = sanitizeRunLiveness(item.liveness);
+    out.push({
+      runId: item.runId,
+      memberId: item.memberId,
+      status: item.status,
+      activityText,
+      updatedAt: item.updatedAt,
+      ...(liveness ? { liveness } : {}),
+    });
+    if (out.length >= WAIT_MAX_ACTIVE_RUNS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
 
 type RunStatusWithOriginal = RunStatusSnapshotPort & {
   readonly originalStatus?: string | null;
@@ -102,6 +188,7 @@ export function projectRunWaitItem(params: {
   const unresolved = run.isUnresolvedUnknown ? [run.runId] : undefined;
 
   if (isActiveRunStatus(run.status)) {
+    const liveness = sanitizeRunLiveness(run.liveness);
     return {
       ref,
       kind: 'run',
@@ -112,10 +199,16 @@ export function projectRunWaitItem(params: {
       status: run.status,
       ...(run.reason ? { reason: run.reason } : {}),
       ...(run.activityText ? { summary: run.activityText } : {}),
+      ...(typeof run.updatedAt === 'string' && run.updatedAt.length > 0
+        ? { updatedAt: run.updatedAt }
+        : {}),
+      ...(liveness ? { liveness } : {}),
     };
   }
   if (isTerminalRunStatus(run.status)) {
     const unknownSummary = formatUnresolvedUnknownSummary(run);
+    const warnings = projectCompactWarnings(run.warnings);
+    const configDiagnostics = projectCompactConfigDiagnostics(run.configDiagnostics);
     return {
       ref,
       kind: 'run',
@@ -127,6 +220,8 @@ export function projectRunWaitItem(params: {
       ...(run.reason ? { reason: run.reason } : {}),
       ...(unknownSummary ? { summary: unknownSummary } : {}),
       ...(run.executionSummary ? { executionSummary: run.executionSummary } : {}),
+      ...(warnings ? { warnings } : {}),
+      ...(configDiagnostics ? { configDiagnostics } : {}),
       ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
     };
   }
@@ -226,6 +321,7 @@ export function projectCaseWaitItem(params: {
   }
 
   if (c.state === 'running') {
+    const activeRuns = projectCompactActiveRuns(c.activeRuns);
     return {
       ref: targetWaitId,
       kind: 'case',
@@ -236,6 +332,7 @@ export function projectCaseWaitItem(params: {
       waitId: targetWaitId,
       status: c.state,
       ...(c.reason ? { reason: c.reason } : {}),
+      ...(activeRuns ? { activeRuns } : {}),
       ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
     };
   }

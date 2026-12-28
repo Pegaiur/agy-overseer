@@ -34,7 +34,7 @@ import {
   PLUGIN_METADATA,
   RELEASE_BUNDLE_FILES,
 } from './bundle-manifest.ts';
-import { checkVersionSync } from './version.ts';
+import { checkVersionSync, readCanonicalSuggestedPrompts } from './version.ts';
 
 export {
   BOARD_HTML_GROWTH_WARN_BYTES,
@@ -116,8 +116,11 @@ function buildBoardHtmlDocument(profile: PluginProfile, cssText: string, jsCode:
   ].join('\n');
 }
 
-/** 生成按 profile 规范化的 plugin.json 内容（仅含 8 个规范顶层键，严禁 disabled）。 */
-export function buildPluginJson(profile: PluginProfile): Record<string, unknown> {
+/** 生成按 profile 规范化的 plugin.json 内容（仅含 8 个规范顶层键，严禁 disabled；suggestedPrompts 单源复用 plugin/plugin.json）。 */
+export function buildPluginJson(
+  profile: PluginProfile,
+  repoRoot: string = REPO_ROOT,
+): Record<string, unknown> {
   const identity = resolvePluginIdentity(profile);
   const isNext = profile === 'next';
   const manifest: Record<string, unknown> = {
@@ -130,10 +133,7 @@ export function buildPluginJson(profile: PluginProfile): Record<string, unknown>
     author: PLUGIN_METADATA.author,
     homepage: PLUGIN_METADATA.homepage,
     repository: PLUGIN_METADATA.repository,
-    suggestedPrompts: [
-      '列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。',
-      '用 OVSR 查看现有委托与运行的进度、暂停待决策项和遗留未核实占用，不派发新任务。',
-    ],
+    suggestedPrompts: [...readCanonicalSuggestedPrompts(repoRoot)],
   };
 
   const keys = Object.keys(manifest);
@@ -176,11 +176,11 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
     '## 快速开始',
     '',
     `1. **启用插件**：打开 Antigravity Desktop → **Installed** 页面，确认 **${identity.displayName}** 版本为 \`${tag}\` 并启用。`,
-    '2. **只读自检**：在对话中输入：*“列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”*',
-    '3. **开始协作**：直接用自然语言说明需求，例如：',
-    '   - *“用 OVSR 实现这个修复，并安排独立盲审复核通过后再收尾。”*',
-    '   - *“用 OVSR 让两个不同模型在互不可见的情况下，分别评估这两种迁移方案的优劣。”*',
-    '   - *“用 OVSR 只读深挖一下这个模块的报错根因，汇总结论和待确认项。”*',
+    '2. **只读自检**：在对话中输入：*“打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”*（首次安装时历史项目为空属正常）。',
+    '3. **开始协作**：怎么顺口怎么说，不用背术语——OVSR 会按上下文判断走哪种方式（拿不准会问你）：',
+    '   - **本窗派发（Worker / Case）**：*“派一个 worker，只读定位这个报错的根因。”* / *“用 OVSR 修一下这个问题，配套一次独立盲审。”* / *“开个沙龙，让 AGY 和 Codex 讨论下这两个方案。”*',
+    '   - **另开派生（平级 OVSR 会话）**：*“派一个平级 OVSR 查下这个模块，我切过去跟它聊。”*（独立上下文，可自己再派 Worker）',
+    '   - **窗内临时子代理（`subagent`）**：*“叫个子代理查下启动命令，不进 OVSR。”*',
     '',
     '## 运行环境、目录清单与数据位置',
     '',
@@ -197,10 +197,10 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
     '| 找不到 OVSR 工具 | 确认在 Antigravity Desktop 主会话中使用，且插件已在 Installed 页面启用（Worker 子代理内部禁止递归调用）。 |',
     '| 看板提示后台离线或启动较慢 | 后台服务按需懒启、空闲自动退出；若持续失败，请执行 `node -v` 确认版本不低于 `22.13.0` 并重启 Desktop。 |',
     '| 派发提示忙碌（`BUSY`） | 同一工作区已有活跃写任务时自动防冲突拦截；等待其完成，或经你明确确认后新建 `worktree` 隔离执行。 |',
-    '| 写后断线或超时（`WRITE_UNCERTAIN`） | 先调用 `overseer_query(view:"request")` 核实账本状态，切勿盲目重复提交。 |',
+    '| 写后断线或超时（`reason:"write_uncertain"`） | 写后断线/超时通常返回 `INTERNAL_ERROR`（个别协议异常可返回 `SIDECAR_OFFLINE`）并附 `reason:"write_uncertain"`；请按返回的 `next` 核实，切勿盲目重投（例如说：*“帮我查下刚才那次操作有没有生效，不要重复派。”*）。 |',
     '| Codex / Hermes 显示不可用 | 未装 Codex 时可纯 AGY 运行；安装 `hermes` CLI 后在 `workers.json` 添加预设或改绑槽位方可使用，缺 CLI 时诚实提示不可用。 |',
     '| 看板无法一键跳转 Codex 会话 | 普通单任务与非盲会诊默认使用临时会话，不落入 Codex 列表；仅显式 `ephemeral: false` 或持久会话支持跳转与续聊。 |',
-    '| 出现 `unknown` 遗留占用 | 进程停稳状态未核实时保留占位防误写；确认进程已退出后，按原 `runId` 通过显式 `release` 清除占位。 |',
+    '| 出现 `unknown` 遗留占用 | 进程停稳状态未核实时保留占位防误写；人工确认进程已停稳后，按原 `runId` 与最新 `expectedRevision` 执行显式 `release` 清除占位（例如说：*“确认进程已停稳，帮我释放这个遗留占用。”*）。 |',
     '',
     '## 自定义 Worker 与升级说明',
     '',
@@ -420,7 +420,7 @@ function assembleBundleAtomically(
   try {
     fs.mkdirSync(stagingDir, { recursive: true });
 
-    writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile), null, 2)}\n`);
+    writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile, repoRoot), null, 2)}\n`);
     writeStagedFile(stagingDir, 'mcp_config.json', `${JSON.stringify(buildMcpConfigJson(profile), null, 2)}\n`);
     writeStagedFile(stagingDir, 'rules/AGENTS.md', buildBundledRulesAgents(profile, repoRoot));
     copyStagedSourceFile(

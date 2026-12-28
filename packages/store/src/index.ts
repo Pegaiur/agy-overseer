@@ -6,16 +6,27 @@ import {
   ContractError,
   ERROR_CODES,
   type PendingWakeEntryPort,
+  type RunLiveness,
   type SendState,
   type StoreActivityCountsPort,
   type StoreCaseControlPortResult,
   type StorePort,
   type StoreRecoverPortResult,
+  type StoreSettlementFallbackPortInput,
+  type StoreSettlementFallbackPortResult,
   type StoreSettlementPortResult,
   type StoreStartCasePortResult,
 } from '@ovsr/protocol';
 import { realpathSafe } from '@ovsr/platform';
-import type { NodeSqliteModuleLike } from './db-types.ts';
+import {
+  getImmediateTransactionErrorMeta,
+  isProvablyUncommittedSqliteBusy,
+  isTransientSqliteBusyError,
+  type ImmediateTransactionErrorMeta,
+  type ImmediateTransactionRollbackState,
+  type ImmediateTransactionStage,
+  type NodeSqliteModuleLike,
+} from './db-types.ts';
 import {
   acquireLegacySidecarLockGuard,
   assertNoActiveLegacySidecarLock,
@@ -53,6 +64,10 @@ import {
   recoverTx,
   type CommitSettlementInput,
 } from './writes-settle.ts';
+import {
+  commitSettlementFallbackTx,
+  type CommitSettlementFallbackInput,
+} from './writes-settlement-fallback.ts';
 import {
   finalizeStopControlTx,
   releaseRunTx,
@@ -279,8 +294,11 @@ export {
   encodeBoardCursor,
   extractCodexThreadIdFromKey,
   extractExplicitSessionKeyFromStartPost,
+  getImmediateTransactionErrorMeta,
   getPendingWakeLogicalId,
   isEffectiveDeliveryPayload,
+  isProvablyUncommittedSqliteBusy,
+  isTransientSqliteBusyError,
   listBoardRead,
   listBoardWorkspacesRead,
   mapBoardWorkspaceRow,
@@ -325,11 +343,15 @@ export type {
   CaseDetailView,
   CaseStatusView,
   CloseCaseInput,
+  CommitSettlementFallbackInput,
   CommitSettlementInput,
   CompactCaseListItem,
   CompactRunListItem,
   FinalizeStopInput,
   FullRunListItem,
+  ImmediateTransactionErrorMeta,
+  ImmediateTransactionRollbackState,
+  ImmediateTransactionStage,
   KeysetPage,
   LegacySidecarLockGuard,
   ListBoardOptions,
@@ -419,6 +441,7 @@ export interface StoreHandle extends StorePort {
     readonly instanceId: string;
     readonly activityText?: string | null;
     readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
+    readonly liveness?: RunLiveness;
     readonly now?: string;
   }): void;
   markStopping(input: {
@@ -428,6 +451,9 @@ export interface StoreHandle extends StorePort {
     readonly now?: string;
   }): void;
   commitRunSettlementAndAdvance(input: CommitSettlementInput): StoreSettlementPortResult;
+  commitSettlementFallback(
+    input: StoreSettlementFallbackPortInput,
+  ): StoreSettlementFallbackPortResult;
   recover(input: { readonly instanceId: string; readonly now?: string }): StoreRecoverPortResult;
   listPendingWakes(): readonly PendingWakeEntryPort[];
   clearPendingWakes(input: {
@@ -598,6 +624,11 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     commitRunSettlementAndAdvance(input: CommitSettlementInput): StoreSettlementPortResult {
       return commitRunSettlementAndAdvanceTx(db, input);
+    },
+    commitSettlementFallback(
+      input: StoreSettlementFallbackPortInput,
+    ): StoreSettlementFallbackPortResult {
+      return commitSettlementFallbackTx(db, input);
     },
     recover(input) {
       return recoverTx(db, input);

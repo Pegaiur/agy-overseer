@@ -60,6 +60,19 @@ export {
 };
 
 const WORKSPACE_OPTION_KEYS = new Set(['mode', 'workspaceId', 'scope']);
+const RESERVED_WAIT_MODE_WORDS = new Set(['any', 'all']);
+
+/** 校验顶层驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
+function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): string | undefined {
+  const mode = assertOptionalString(value, fieldName);
+  if (mode !== undefined && RESERVED_WAIT_MODE_WORDS.has(mode.toLowerCase())) {
+    throw new InvalidParamsError(
+      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"（overseer_submit_wait 固定等待 mode="any"；工作区模式请使用 workspace.mode）。`,
+      { code: ERROR_CODES.INVALID_INPUT, reason: 'reserved_wait_mode' },
+    );
+  }
+  return mode;
+}
 
 function wrapProtocolValidation<T>(fn: () => T): T {
   try {
@@ -179,7 +192,7 @@ function assertValidatedDispatchExtras(obj: Record<string, unknown>): void {
   assertOptionalBoolean(obj['keepSessionDir'], 'keepSessionDir');
   assertOptionalString(obj['model'], 'model');
   assertOptionalString(obj['thoughtLevel'], 'thoughtLevel');
-  assertOptionalString(obj['mode'], 'mode');
+  assertOptionalDriverMode(obj['mode'], 'mode');
 }
 
 function assertValidatedMultiCaseOptions(
@@ -325,7 +338,7 @@ const CASE_START_FORBIDDEN_KEYS = new Set([
 ]);
 
 const VALID_CASE_ACTIONS = new Set(['start', 'pause', 'resume', 'close', 'release']);
-const VALID_RESUME_NEXT = new Set(['continue', 'review', 'rework', 'publish']);
+const VALID_RESUME_NEXT = new Set(['continue', 'retry', 'review', 'rework', 'publish']);
 
 const STOP_KEYS = new Set([
   'requestId',
@@ -467,6 +480,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
         const mEph = assertOptionalBoolean(mObj['ephemeral'], `members[${i}].ephemeral`);
         const mTid = assertOptionalString(mObj['threadId'], `members[${i}].threadId`);
         const mAcc = assertOptionalString(mObj['access'], `members[${i}].access`);
+        assertOptionalString(mObj['mode'], `members[${i}].mode`);
         if (mAcc !== undefined && mAcc !== 'read' && mAcc !== 'write') {
           throw new InvalidParamsError(`members[${i}].access 仅允许 read 或 write。`);
         }
@@ -480,6 +494,12 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     }
     const isMembersStart = (template && template !== 'single') || hasMembersField;
     if (isMembersStart) {
+      if (obj['mode'] !== undefined) {
+        throw new InvalidParamsError(
+          '含 members 的 case(start) 禁止传入顶层 mode（防止静默丢弃），请在对应成员的 members[i].mode 中指定驱动运行模式。',
+          { code: ERROR_CODES.INVALID_INPUT, reason: 'top_level_mode_forbidden_with_members' },
+        );
+      }
       if (
         template &&
         template !== 'single' &&

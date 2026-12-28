@@ -1,4 +1,4 @@
-// packages/store/src/board-artifact.ts — 看板授权产物路径校验与 UTF-8 码点对齐切片（读盘前强制盲审拦截）
+// packages/store/src/board-artifact.ts — 看板授权产物路径校验与 UTF-8 码点对齐切片（严守路径授权与符号链接边界）
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -122,7 +122,7 @@ export function readAuthorizedFileSize(filePath: string | null): number | null {
   }
 }
 
-/** 看板 Run 产物切片读取（读盘前强制盲审拦截、UTF-8 码点对齐、无授权目标返回空串 0 字节）。 */
+/** 看板 Run 产物切片读取（严守路径授权与符号链接边界、UTF-8 码点对齐、无授权目标返回空串 0 字节；外部不设盲审硬锁）。 */
 export function queryBoardArtifactSliceRead(
   db: SqliteDatabaseLike,
   input: {

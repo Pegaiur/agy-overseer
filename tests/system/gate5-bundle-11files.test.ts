@@ -20,6 +20,7 @@ import {
   MAX_RUNTIME_BUNDLE_BYTES,
   assembleRelease,
 } from '../../scripts/build.ts';
+import { readCanonicalSuggestedPrompts } from '../../scripts/version.ts';
 import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 
 function collectRelativeFilesNoSymlinks(rootDir: string, current: string = rootDir): string[] {
@@ -143,6 +144,7 @@ for (const profile of ['next', 'release'] as const satisfies readonly PluginProf
       assert.equal(pluginJson['homepage'], 'https://github.com/Pegaiur/agy-overseer#readme');
       const prompts = pluginJson['suggestedPrompts'] as string[];
       assert.ok(Array.isArray(prompts) && prompts.length >= 1 && prompts.length <= 3);
+      assert.deepEqual(prompts, [...readCanonicalSuggestedPrompts()]);
 
       // 3. 核验 mcp_config.json 规范参数与后台等待工具
       const mcpConfig = JSON.parse(

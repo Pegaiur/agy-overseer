@@ -20,6 +20,7 @@ export const REVIEW_BASIS_UNAVAILABLE_REASON_LABELS: Readonly<Record<string, str
     comparison_added_file_truncated: '新增文件归档被截断，无法与上版交付逐字节对比',
     comparison_added_file_unreadable: '新增文件归档不可读，无法与上版交付对比',
     comparison_unavailable: '与上一有效交付对比不可用',
+    previous_delivery_missing: '缺少上一有效冻结交付记录，无法与前版对比核验返工变更',
   });
 
 /** 未生效交付尝试原因权威中文映射表（保留与 Case 出口域的文案差异，如 ask_human / invalid_action）。 */
@@ -29,6 +30,7 @@ export const DELIVERY_REASON_LABELS: Readonly<Record<string, string>> =
     rework_outcome_missing: '返工缺少显式变更声明',
     rework_disputed: '返工存在争议',
     review_unverified: '评审依据不可用或待核实',
+    write_delivery_unverified: '写交付未核实有效变更或写操作被拒收',
     ask_human: '触发人工介入',
     invalid_action: '结束动作非法',
     action_parse_incomplete: '报告解析不完整',
@@ -51,6 +53,7 @@ export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
     rework_no_change: '返工未检出实质变化',
     rework_outcome_missing: '返工缺少显式变更声明',
     rework_disputed: '返工存在争议',
+    write_delivery_unverified: '写交付未核实有效变更或写操作被拒收',
     ask_human: '等待人工回复',
     awaiting_human: '等待人工决策',
     blind_review_pending: '盲审齐卷中，等待齐卷或人工决策',
@@ -62,6 +65,7 @@ export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
     run_blocked: '子运行被阻断',
     run_failed: '子运行执行失败',
     run_unknown: '子运行未确认停稳',
+    settlement_failed: '运行结算落盘失败（已保留占位锁）',
     run_cancelled: '子运行已取消',
     paused: '协作已暂停',
     manual_pause: '已手动暂停',
@@ -146,11 +150,18 @@ export const RUN_REASON_LABELS: Readonly<Record<string, string>> =
     missing_turn_id: '启动回合未返回 turnId',
     empty_output: '驱动返回空正文',
     model_unavailable: '目标模型不可用或未就绪',
+    mode_unsupported: '驱动不支持请求的运行模式',
+    sandbox_readonly: '宿主沙箱处于只读状态，无法执行写任务',
+    readonly_sandbox_downgraded: '只读沙箱参数不受支持，已降级为提示约束',
+    readonly_policy_unverified: '宿主未提供可验证的物理只读模式',
+    observed_policy_drift: '历史会话实测策略或模型与当前请求漂移',
+    write_delivery_unverified: '写交付未核实有效变更或写操作被拒收',
     readonly_policy_downgrade_failed: '只读审批策略降级校验失败',
     image_unsupported: '当前驱动不支持图片附件',
     invalid_image: '图片附件无效或超出限制',
     adapter_start_error: '驱动启动异常',
     adapter_wait_error: '等待驱动结果异常',
+    settlement_failed: '运行结算落盘失败（已保留占位锁）',
     launch_failed: '拉起运行进程失败',
     codex_session_error: 'Codex 会话执行异常',
     driver_exit_nonzero: '驱动进程非零退出',
@@ -202,6 +213,7 @@ export const CONTROL_REASON_LABELS: Readonly<Record<string, string>> =
     sidecar_busy: '协调服务仍有在途任务，暂无法重载',
     idempotency_mismatch: '相同 requestId 的请求意图不一致',
     worker_disabled: '目标工作槽位已禁用',
+    worker_config_invalid: '目标工作槽位配置非法，已局部隔离',
     worker_preset_missing: '未找到指定自定义工作预设',
     capability_unsupported: '目标驱动不满足所需能力',
     confirmed_stopped_false: '尚未确认运行已停止，拒绝释放占位',
@@ -340,6 +352,7 @@ export const FAULT_EXIT_REASONS = /* @__PURE__ */ Object.freeze([
   'run_failed',
   'run_blocked',
   'run_unknown',
+  'settlement_failed',
 ] as const);
 
 export const CONVERGED_EXIT_REASON_SET: ReadonlySet<string> = /* @__PURE__ */ new Set(

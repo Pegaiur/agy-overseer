@@ -1,4 +1,4 @@
-// packages/store/src/board-projection.ts — 看板 Run/Case 投影与盲审+临时线程双重遮罩
+// packages/store/src/board-projection.ts — 看板 Run/Case 投影与临时线程独立脱敏
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -255,7 +255,7 @@ const VALID_CASE_TEMPLATE_SET: ReadonlySet<string> = new Set([
   'salon',
 ]);
 
-/** 非盲审异常终态 Run 集合：preview 为空时允许兜底展示脱敏诊断摘要。 */
+/** 异常终态 Run 集合：preview 为空时允许兜底展示脱敏诊断摘要。 */
 const ABNORMAL_TERMINAL_RUN_STATUS_SET: ReadonlySet<string> = new Set([
   'blocked',
   'failed',
@@ -323,7 +323,7 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       ? sanitized.threadId
       : undefined;
 
-  // Step 3: 展开看板装饰、产物元数据与 worktree 留存观测
+  // Step 2: 展开看板装饰、产物元数据与 worktree 留存观测
   const result = typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null;
   const inputWs =
     input['workspace'] && typeof input['workspace'] === 'object' && !Array.isArray(input['workspace'])

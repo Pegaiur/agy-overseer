@@ -9,8 +9,6 @@ English | [简体中文](./README.zh-CN.md)
 
 A local multi-agent collaboration plugin for **Antigravity Desktop** — orchestrate **Antigravity, OpenAI Codex, and Hermes Agent** together from one chat, with independent blind reviews, safe workspace concurrency protection, and a built-in single-file React 19 live board.
 
-**v5.0.0** is a clean-room TypeScript 7-package workspace rewrite that preserves the zero-`node_modules` 11-file static plugin distribution and atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers.
-
 ---
 
 ## What You Can Do
@@ -48,7 +46,7 @@ Go to [Latest Release](https://github.com/Pegaiur/agy-overseer/releases/latest) 
 
 ### 2. Verify & Extract
 
-Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.5.0`):
+Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.6.0`):
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"
@@ -69,14 +67,23 @@ Verify that `%USERPROFILE%\.gemini\config\plugins\agy-overseer\plugin.json` exis
 ### 3. Enable & Try Your First Prompt
 
 1. Open **Antigravity Desktop App** → **Installed** plugins and enable **AGY Overseer**.
-2. Run a safe read-only check in chat:
+2. Run a safe read-only check in chat (an empty project history list is normal on first install):
 
-   > "Open the Overseer board and show my workspace and available workers without running a task."
+   > "Open the OVSR board and show which workers are available without running a task."
 
-3. Ready to collaborate? Try prompts like:
+3. Speak naturally — no strict commands to memorize (OVSR infers the right mode from context and asks if unsure):
+
+| What You Want | Example Prompt |
+| :--- | :--- |
+| **Delegate in this chat** (OVSR worker, tracked on board) | `"Dispatch a worker to do a read-only root-cause check on this error."` |
+| **Open a separate peer OVSR chat** (independent context, can dispatch its own workers) | `"Spawn a peer OVSR chat to investigate this module — I'll switch over to it."` |
+| **Use a temporary in-chat subagent** (quick helper, not on OVSR board) | `"Use a subagent to check how this project starts, no OVSR needed."` |
+
+   More quick examples:
+   - *"Have gpt-expert run an independent blind review on this diff."*
    - *"Use OVSR to implement this fix and run an independent blind review before finishing."*
-   - *"Use OVSR to ask two different models to compare migration options in parallel without seeing each other's answers."*
-   - *"Use OVSR to do a read-only deep dive into why this module fails and summarize the root cause."*
+   - *"Start a salon between AGY and Codex to debate these two design options."*
+   - *"Check with OVSR if any other session is busy or holding a write lock on this repo."*
 
 Need upgrade/rollback steps or custom worker/model routing? See [INSTALL.md](./INSTALL.md) and [workers-config.md](./plugin/skills/overseer/workers-config.md).
 
@@ -90,7 +97,7 @@ Need upgrade/rollback steps or custom worker/model routing? See [INSTALL.md](./I
   - **Source development & CI**: Requires **Node.js `>= 22.18.0`** (native unflagged TypeScript Type Stripping + `node:test`).
 - **Optional Engines**: Works out of the box in AGY-only mode. **Codex** (`gpt-expert`) works once `codex` CLI is available (`CODEX_CLI_PATH` or `PATH` / Codex Desktop auto-discovery). **Hermes Agent** is supported as a verified Windows worker once `hermes` CLI is installed and configured in [workers-config.md](./plugin/skills/overseer/workers-config.md) (standalone Hermes coordinator mode is not live-verified).
 - **UI Language**: The built-in live board and bundled prompts are currently **Chinese-first** (`zh-CN`). Community i18n contributions are welcome.
-- **Self-Contained & Non-Intrusive**: Ships as an 11-file prebuilt static bundle with zero runtime `node_modules` and never modifies your existing `~/.codex` or global Antigravity config.
+- **Self-Contained & In-Place Migration**: Rewritten in **v5.0.0** as a clean-room 7-package TypeScript workspace, shipping as an 11-file prebuilt static bundle with zero runtime `node_modules`, atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers, and zero modifications to your existing `~/.codex` or global Antigravity config.
 
 ---
 

@@ -238,7 +238,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       const pageDisclosedAfterVersionMove =
         pageVersionMoved && firstWasBlind && nextData.posts.some(isPublicDisclosurePost);
       if (pageBlindStateChanged || pageDisclosedAfterVersionMove) {
-        // 跨页组装期间发生段跳、盲审态翻转或版本推进伴随公开广播：禁止把旧页遮罩与新页公开态拼成混合快照
+        // 跨页组装期间发生段跳、盲审态翻转或版本推进伴随公开广播：禁止把盲审状态翻转或广播前后的跨页帖拼成混合快照
         visibilityBoundaryCrossed = true;
         break;
       }

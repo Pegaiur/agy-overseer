@@ -489,6 +489,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
   readonly artifactWriter?: RunArtifactWriter;
   readonly rawReport?: string;
   readonly previousDelivery?: FrozenDeliveryRef | null;
+  readonly requirePreviousDelivery?: boolean;
 }): Promise<FinalizeDeliveryArtifactsResult> {
   const {
     runId,
@@ -503,6 +504,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
     artifactWriter,
     rawReport,
     previousDelivery,
+    requirePreviousDelivery,
   } = params;
 
   const isUnstartedBound = isUnstartedBoundRun(current);
@@ -570,6 +572,7 @@ export async function finalizeRunDeliveryArtifacts(params: {
         reportText: rawReport,
         beforeImages: outcome.beforeImages,
         ...(previousDelivery ? { previousDelivery } : {}),
+        ...(requirePreviousDelivery === true ? { requirePreviousDelivery: true } : {}),
       });
       return {
         artifactPath: freezeResult.reportPath ?? null,

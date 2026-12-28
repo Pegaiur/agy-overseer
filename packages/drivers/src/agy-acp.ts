@@ -27,7 +27,11 @@ import {
   startAcpLifecycle,
   type AcpPromptContentBlock,
 } from './acp-lifecycle.ts';
-import { applyAcpSessionConfig } from './acp-session.ts';
+import {
+  applyAcpSessionConfig,
+  assertAcpModelReady,
+  assertAcpWriteModeReady,
+} from './acp-session.ts';
 import {
   applyMissingIsolatedBaselineOutcome,
   createUnstartedStopEvidence,
@@ -252,6 +256,8 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         windowsHide: opts.windowsHide,
         platform,
       }));
+  const activeHandles = new Set<DriverRunHandle>();
+  let disposed = false;
 
   return {
     id: 'agy-acp',
@@ -537,13 +543,37 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
         },
 
         applyCustomConfig: async (transport, state) => {
+          const isWriteTask = context.access === 'write';
+          const normalizedReqMode =
+            typeof context.mode === 'string' ? context.mode.trim().toLowerCase() : '';
+          const skipReadonlyForbiddenMode =
+            !isWriteTask && (normalizedReqMode === 'plan' || normalizedReqMode === 'default');
+          if (!isWriteTask && !state.configWarnings.includes('readonly_policy_unverified')) {
+            // 只读任务保持只读提示边界，绝不切为 plan/default，诚实标注 readonly_policy_unverified
+            state.configWarnings.push('readonly_policy_unverified');
+          }
+          if (skipReadonlyForbiddenMode) {
+            const warn = `readonly_mode_override_skipped:${normalizedReqMode}`;
+            if (!state.configWarnings.includes(warn)) {
+              state.configWarnings.push(warn);
+            }
+          }
           await applyAcpSessionConfig(transport, state, {
             model: context.model,
             thoughtLevel: context.thoughtLevel,
-            mode: context.mode,
+            mode: skipReadonlyForbiddenMode ? undefined : context.mode,
             timeoutMs: options.rpcTimeoutMs,
             requireModelReady: true,
+            requireWriteModeReady: isWriteTask,
+            skipModeConfig: skipReadonlyForbiddenMode,
           });
+        },
+
+        beforePromptWrite: (state) => {
+          assertAcpModelReady(state, undefined, context.model);
+          if (context.access === 'write') {
+            assertAcpWriteModeReady(state, undefined, context.mode);
+          }
         },
 
         buildPromptBlocks: () => {
@@ -588,7 +618,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       });
 
       const originalWait = handle.wait.bind(handle);
-      return {
+      const trackedHandle: DriverRunHandle = {
         runId: handle.runId,
         capabilities: handle.capabilities,
         get endTurnReceived(): boolean {
@@ -623,6 +653,22 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           };
         },
       };
+
+      activeHandles.add(trackedHandle);
+      void originalWait().finally(() => {
+        activeHandles.delete(trackedHandle);
+      });
+      if (disposed) {
+        void trackedHandle.stop('driver_dispose');
+      }
+      return trackedHandle;
+    },
+
+    async dispose(): Promise<void> {
+      disposed = true;
+      const handles = [...activeHandles];
+      activeHandles.clear();
+      await Promise.allSettled(handles.map((h) => h.stop('driver_dispose')));
     },
   };
 }

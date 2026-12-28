@@ -422,6 +422,8 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
   const resolveExe =
     options.resolveExe ??
     buildDefaultResolveExe(platform, baseEnv, options.commonPaths, options.homeDir);
+  const localDisposers = new Set<() => Promise<void>>();
+  let disposed = false;
 
   return {
     id: 'codex-gpt',
@@ -631,12 +633,31 @@ export function createCodexGptDriver(options: CodexGptDriverOptions = {}): Drive
         spawnFn: options.spawnFn,
         rpcTimeoutMs: options.rpcTimeoutMs,
         silenceWindowMs: options.silenceWindowMs,
+        earlyProbeIntervalMs: options.earlyProbeIntervalMs,
         maxSilenceExtensions: options.maxSilenceExtensions,
         hardTimeoutMs: options.hardTimeoutMs,
         stopBudgetMs: options.stopBudgetMs,
         maxConsecutiveInteractionDenials: options.maxConsecutiveInteractionDenials,
+        maxTotalInteractionDenials: options.maxTotalInteractionDenials,
         now: options.now,
+        registerLocalDisposer: (disposeLocal) => {
+          if (disposed) {
+            void disposeLocal();
+            return () => {};
+          }
+          localDisposers.add(disposeLocal);
+          return () => {
+            localDisposers.delete(disposeLocal);
+          };
+        },
       });
+    },
+
+    async dispose(): Promise<void> {
+      disposed = true;
+      const fns = [...localDisposers];
+      localDisposers.clear();
+      await Promise.allSettled(fns.map((fn) => fn()));
     },
   };
 }

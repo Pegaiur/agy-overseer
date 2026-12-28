@@ -11,7 +11,7 @@
 ## 核心红线
 
 1. **中文注释与提交**：代码注释、文档与 Git 提交信息默认使用中文（Conventional Commits）。
-2. **并行零干扰红线**：开发与测试一律使用独立隔离目录与 `next` profile，严禁覆写 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`，严禁干扰现役 Sidecar 或读写现役 `overseer-v4.sqlite`；严禁修改 `~/.codex` 或 `~/.gemini/config/config.json`。
+2. **并行零干扰红线**：开发与测试一律使用独立隔离目录与 `next` profile，严禁覆写 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`，严禁干扰现役 Sidecar 或读写现役 `overseer-v4.sqlite`；仅在用户明确指令本机正式通道刷新时，方可经独立脚本 `node scripts/install-release.ts --apply` 执行（且严格不绑定升版/CHANGELOG/Tag/GitHub Release）；严禁修改 `~/.codex` 或 `~/.gemini/config/config.json`。
 3. **敏感信息脱敏**：绝不读取或打印 `~/.codex/auth.json`、任何 API Key 或 `ANTIGRAVITY_CSRF_TOKEN` 原值；严禁在仓内代码、测试或发行产物中泄漏个人本机绝对路径。
 4. **纯竞态内核**：目录访问、文件读写与工具审批归宿主 Harness；OVSR 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。
 5. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
@@ -30,7 +30,9 @@
 | [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
 | [kernel-store.md](docs/specs/kernel-store.md) | 协议核心、`overseer-v4.sqlite` 4 表 `STRICT` Schema、单事务写路径、`unknown`/`release`、`recover()`、8s 停稳与环境清洗 | 修改错误码/意图/结算决策、SQLite Schema/事务/锁、崩溃恢复、进程树停稳或 `.done` 信号前必读 |
 | [drivers.md](docs/specs/drivers.md) | 驱动注册表、公共 ACP、`agy-acp`、图片/Wire 用量、`worktrees`/`ReviewBasis` 三态、统一 `source-context` 与投递记账 | 修改驱动能力/ACP 协议、`agy-acp`、`worktrees`、`source-context` 或 Sidecar 派发装配前必读 |
-| [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审过滤、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
+| [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审隔离、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
+
+> **防腐铁律**：契约变更须原位更新对应 Spec 正文并淘汰被取代旧句，文末 `## 变更决策与待偿债务` 仅保留取舍理由/防回退坑与未偿债务，不堆砌施工流水账。
 
 ## 轻量文档准入（Tier 0 / 1 / 2）
 
@@ -98,7 +100,7 @@ agy-overseer/
 │   ├── sidecar/              # @ovsr/sidecar（CaseEngine / SidecarService / peer-inline / entry & bin）
 │   ├── mcp/                  # @ovsr/mcp（stdio MCP Server / wait / submit_wait / peer-server / entry & bin）
 │   └── ui/                   # @ovsr/ui（React 19 最小渲染层 + 纯 .ts 逻辑内核，独立 browser tsconfig）
-├── scripts/                  # build.ts / ui-preview.ts / release.ts / version.ts / zip.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
+├── scripts/                  # build.ts / check-capacity.ts / ui-preview.ts / release.ts / version.ts / zip.ts / refresh-next.ts / install-release.ts / local-install-*.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
 └── tests/                    # architecture / unit / integration / system / live / support
 ```
 
@@ -115,5 +117,9 @@ pnpm run test:all       # 全量离线测试（architecture + unit + integration
 pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
 pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
+pnpm run verify         # 串联 typecheck → version:check → test → build（仅含架构/单测，不含 integration/system；完整校验跑 pnpm run test:all）
+node scripts/release.ts # 组装并校验正式通道 ZIP（本地刷新不绑定发版）
+node scripts/refresh-next.ts [--apply]    # 物理隔离 next 通道本机刷新（默认干跑；运行入口变更建议维护窗口停用/重开）
+node scripts/install-release.ts [--apply] # 物理隔离正式通道本机刷新（仅消费已验包 ZIP，默认干跑；不绑定升版/发版，运行入口变更建议维护窗口停用/重开）
 pnpm run live           # 隔离实机联调（仅 --profile=next，独立于离线 CI）
 ```

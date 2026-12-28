@@ -1,6 +1,6 @@
 // packages/store/src/binding-sync.ts — 单事务运行绑定列同步（pendingThreadId 清理、execution.observed、turn_id 与 codex-thread session_key）
 
-import { isEphemeralRun } from '@ovsr/protocol';
+import { isEphemeralRun, sanitizeCodexSandboxDetail } from '@ovsr/protocol';
 import { mergePatchObject, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { checkSessionAndMemoryConflicts, normalizeSessionResourceKey } from './session-keys.ts';
 
@@ -10,7 +10,47 @@ function nonEmptyTrimmed(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-/** 真实绑定非空 threadId 后自动清除 pendingThreadId（除非本次 patch 显式写入 pendingThreadId）。 */
+/**
+ * 防御性脱敏 observed 中的 sandbox / sandboxDetail：
+ * 严禁把原始对象态 sandbox 或 writableRoots 路径数组落盘至 binding_json / execution_json。
+ */
+export function sanitizeObservedSandboxForStorage(
+  observed: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...observed };
+  if (
+    next['sandbox'] !== null &&
+    typeof next['sandbox'] === 'object' &&
+    !Array.isArray(next['sandbox'])
+  ) {
+    const detail = sanitizeCodexSandboxDetail(next['sandbox']);
+    if (detail) {
+      next['sandbox'] = detail.rawType;
+      if (next['sandboxDetail'] === undefined) {
+        next['sandboxDetail'] = detail;
+      }
+    } else {
+      delete next['sandbox'];
+    }
+  }
+  if (
+    next['sandboxDetail'] !== null &&
+    typeof next['sandboxDetail'] === 'object' &&
+    !Array.isArray(next['sandboxDetail'])
+  ) {
+    const detail = sanitizeCodexSandboxDetail(next['sandboxDetail']);
+    if (detail) {
+      next['sandboxDetail'] = detail;
+    } else {
+      delete next['sandboxDetail'];
+    }
+  }
+  delete next['writableRoots'];
+  delete next['writable_roots'];
+  return next;
+}
+
+/** 真实绑定非空 threadId 后自动清除 pendingThreadId（除非本次 patch 显式写入 pendingThreadId），并同步脱敏 observed.sandbox 防止路径泄漏。 */
 export function cleanPendingThreadOnRealBind(
   mergedBinding: Record<string, unknown>,
   patch: Readonly<Record<string, unknown>> | undefined,
@@ -22,6 +62,15 @@ export function cleanPendingThreadOnRealBind(
     !(patch && Object.prototype.hasOwnProperty.call(patch, 'pendingThreadId'))
   ) {
     delete mergedBinding['pendingThreadId'];
+  }
+  if (
+    mergedBinding['observed'] &&
+    typeof mergedBinding['observed'] === 'object' &&
+    !Array.isArray(mergedBinding['observed'])
+  ) {
+    mergedBinding['observed'] = sanitizeObservedSandboxForStorage(
+      mergedBinding['observed'] as Readonly<Record<string, unknown>>,
+    );
   }
   return mergedBinding;
 }
@@ -48,7 +97,7 @@ export interface SyncedRunBindingColumns {
  * 同步 binding_json 中的真相源字段到 runs 一等列（同一 SQLite 事务内）：
  * - binding.observed -> execution_json.observed（确保 model/rerouted 在看板与查询中实时生效）；
  * - binding.turnId -> runs.turn_id（COALESCE 语义，不清空已有 turn_id）；
- * - 非临时 codex-gpt 首次绑定真实 threadId（含已持显式 session_key 但新写入真实 threadId）-> 统一委托 checkSessionAndMemoryConflicts 校验冲突（受盲审过滤与未闭案持久线程约束），并在 session_key IS NULL 时派生 codex-thread:<threadId>。
+ * - 非临时 codex-gpt 首次绑定真实 threadId（含已持显式 session_key 但新写入真实 threadId）-> 统一委托 checkSessionAndMemoryConflicts 校验冲突（受未闭案持久线程约束），并在 session_key IS NULL 时派生 codex-thread:<threadId>。
  */
 export function syncRunBindingColumns(
   db: SqliteDatabaseLike,
@@ -65,7 +114,11 @@ export function syncRunBindingColumns(
     mergedBinding['observed'] &&
     typeof mergedBinding['observed'] === 'object' &&
     !Array.isArray(mergedBinding['observed'])
-      ? { observed: mergedBinding['observed'] }
+      ? {
+          observed: sanitizeObservedSandboxForStorage(
+            mergedBinding['observed'] as Readonly<Record<string, unknown>>,
+          ),
+        }
       : undefined;
   const mergedExec = mergePatchObject(
     mergePatchObject(parseJsonObject(run.execution_json), bindingObserved),

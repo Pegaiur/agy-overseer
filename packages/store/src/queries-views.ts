@@ -5,6 +5,7 @@ import {
   ERROR_CODES,
   QUERY_VIEW_LIMIT_BOUNDS,
   resolveExecutionSummary,
+  type ActiveRunSummary,
   type CaseState,
   type CaseTemplate,
   type ExecutionSummary,
@@ -36,7 +37,12 @@ import {
   type QueryArtifactViewResult,
 } from './queries-views-extra.ts';
 import { type VisibilityViewer } from './visibility.ts';
-import { mapRunRowToStatus } from './queries-row-mappers.ts';
+import {
+  extractRunObservabilitySummary,
+  mapActiveRunRowToSummary,
+  mapRunRowToStatus,
+  type RunObservabilitySummary,
+} from './queries-row-mappers.ts';
 import {
   queryCaseDetailRead,
   queryCaseStatusRead,
@@ -183,12 +189,12 @@ export interface CompactRunListItem {
   readonly endedAt: string | null;
 }
 
-/** view='list' full 专属投影：在盲审过滤后的 RunStatusView 上附加所属 Case 创建归属，不改动共享 RunStatusView。 */
+/** view='list' full 专属投影：在 RunStatusView（外部排除临时轮 threadId）上附加所属 Case 创建归属，不改动共享 RunStatusView。 */
 export type FullRunListItem = (RunStatusView & { readonly threadId?: string }) & {
   readonly conversationId: string | null;
 };
 
-/** view='list'：支持 projectId / projectPath 多维度过滤、compact 6144B 缩页重算游标、盲审过滤。 */
+/** view='list'：支持 projectId / projectPath 多维度过滤、compact 6144B 缩页重算游标、外部按 threadId 过滤排除临时轮。 */
 export function queryListRunsView(
   db: SqliteDatabaseLike,
   options: QueryListRunsOptions = {},
@@ -557,6 +563,7 @@ function loadRunStatusProjection(
   const needBinding = includeExecutionSummary || status.adapter === 'codex-gpt';
   let threadId: string | undefined;
   let executionSummary: ExecutionSummary | undefined;
+  let observability: RunObservabilitySummary | undefined;
 
   if (needBinding) {
     const inputJson = String(row['input_json'] ?? '{}');
@@ -578,6 +585,7 @@ function loadRunStatusProjection(
         execution: parseJsonObject(String(row['execution_json'] ?? '{}')),
         binding,
       });
+      observability = extractRunObservabilitySummary(row, binding);
     }
   }
 
@@ -585,10 +593,11 @@ function loadRunStatusProjection(
     ...status,
     ...(threadId ? { threadId } : {}),
     ...(executionSummary ? { executionSummary } : {}),
+    ...(observability ?? {}),
   };
 }
 
-/** 私有基础运行状态视图：供 list(full) 复用（仅补齐非临时持久 codex-gpt 的 threadId，不附 executionSummary 防列表膨胀）。 */
+/** 私有基础运行状态视图：供 list(full) 复用（仅补齐非临时持久 codex-gpt 的 threadId，不附 executionSummary 与 status 观测摘要防列表膨胀）。 */
 function queryRunStatusBaseView(
   db: SqliteDatabaseLike,
   runId: string,
@@ -597,7 +606,7 @@ function queryRunStatusBaseView(
   return loadRunStatusProjection(db, runId, false);
 }
 
-/** view='status'：单次查库附单源 executionSummary；仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（与 list(full) 隔离防膨胀）。 */
+/** view='status'：单次查库附单源 executionSummary 与轻量观测摘要；仅非临时且持久化绑定的 codex-gpt 附裁剪后 threadId（与 list 隔离防膨胀）。 */
 export function queryRunStatusView(
   db: SqliteDatabaseLike,
   runId: string,
@@ -606,7 +615,7 @@ export function queryRunStatusView(
   return loadRunStatusProjection(db, runId, true);
 }
 
-/** view='case_status'：独立包装层复用既有盲审可见性上下文并附加同段结算权威选卷 selectedReports（不污染被 case_list 复用的 queryCaseStatusRead）。 */
+/** view='case_status'：独立包装层复用既有盲审可见性上下文，直接查 runs 表附带当前段在途 activeRuns 摘要，并附加同段结算权威选卷 selectedReports（不污染 case_list）。 */
 export function queryCaseStatusView(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -614,10 +623,32 @@ export function queryCaseStatusView(
   const loaded = queryCaseStatusWithVisibilityRead(db, caseId);
   if (!loaded) return null;
   const selectedReports = resolveCaseSelectedReportsSafe(db, loaded.status, loaded.vis);
-  return selectedReports !== undefined ? { ...loaded.status, selectedReports } : loaded.status;
+  let activeRuns: readonly ActiveRunSummary[] | undefined;
+  if (loaded.status.activeRunCount > 0) {
+    const activeRows = db
+      .prepare(
+        `SELECT id, member_id, status, activity_text, updated_at, result_json
+         FROM runs
+         WHERE case_id = ? AND segment = ? AND status IN ('starting', 'running', 'stopping')
+         ORDER BY created_at ASC, id ASC
+         LIMIT 16`,
+      )
+      .all(caseId, loaded.status.segment) as Array<Record<string, unknown>>;
+    if (activeRows.length > 0) {
+      activeRuns = activeRows.map(mapActiveRunRowToSummary);
+    }
+  }
+  if (selectedReports === undefined && activeRuns === undefined) {
+    return loaded.status;
+  }
+  return {
+    ...loaded.status,
+    ...(selectedReports !== undefined ? { selectedReports } : {}),
+    ...(activeRuns !== undefined ? { activeRuns } : {}),
+  };
 }
 
-/** view='detail'：经盲审过滤的完整 Run + 项目元数据。 */
+/** view='detail'：完整 Run + 项目元数据（外部视图剥离生效临时轮 threadId 与 codex-thread: 键）。 */
 export function queryRunDetailView(
   db: SqliteDatabaseLike,
   runId: string,

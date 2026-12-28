@@ -25,6 +25,7 @@ import { createUnstartedStopEvidence } from './acp-lifecycle-helpers.ts';
 import {
   asRecord,
   checkThreadContinuity,
+  classifyCodexInteractionRequest,
   classifyCodexRequestScope,
   extractThreadIdFromPayload,
   isCodexThreadBusy,
@@ -51,11 +52,15 @@ export {
 export interface CodexSessionTimings {
   readonly rpcTimeoutMs?: number;
   readonly silenceWindowMs?: number;
+  /** 持久轮/临时轮在静默窗内发起观察性早探活的间隔（默认 240_000ms，即 4 分钟，支持测试注入）。 */
+  readonly earlyProbeIntervalMs?: number;
   readonly maxSilenceExtensions?: number;
   readonly hardTimeoutMs?: number;
   readonly stopBudgetMs?: number;
-  /** 单 Run 当前轮次连续交互拒收熔断上限（默认 8 次，支持测试注入覆盖）。 */
+  /** 单 Run 当前轮次连续交互拒收允许上限（默认 5 次，第 6 次触发熔断，支持测试注入）。 */
   readonly maxConsecutiveInteractionDenials?: number;
+  /** 单 Run 当前轮次累计交互拒收允许上限（默认 15 次，永不清零，第 16 次触发熔断，支持测试注入）。 */
+  readonly maxTotalInteractionDenials?: number;
   readonly now?: () => number;
 }
 
@@ -70,6 +75,8 @@ export interface CodexSessionOptions extends CodexSessionTimings {
   readonly platform: NodeJS.Platform;
   readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
   readonly spawnFn?: CodexSpawnFn;
+  /** 登记本地连接/计时器清理器（仅用于驱动 dispose 释放本地资源，绝不伪造远端取消）。 */
+  readonly registerLocalDisposer?: (disposeLocal: () => Promise<void>) => () => void;
 }
 
 export interface CodexSpawnSpec {
@@ -260,6 +267,7 @@ export async function performCodexReadOnlyThreadRead(params: {
   readonly buildSpawnSpec?: CodexBuildSpawnSpecFn;
   readonly spawnFn?: CodexSpawnFn;
   readonly onDiagnostic?: (diag: JsonRpcTransportDiagnostic) => void;
+  readonly registerActiveConn?: (conn: CodexConnectionHandle) => () => void;
 }): Promise<CodexReadOnlyThreadReadResult> {
   const remBeforeSpawn = params.hardDeadlineAt - params.now();
   if (remBeforeSpawn <= 0) {
@@ -290,23 +298,29 @@ export async function performCodexReadOnlyThreadRead(params: {
       stopEvidence: createUnstartedStopEvidence(),
     };
   }
+  const unregisterConn = params.registerActiveConn?.(conn);
   let rawRead: unknown;
   let readErr: unknown;
+  let stopEvidence: StopEvidence;
   try {
-    const remInit = params.hardDeadlineAt - params.now();
-    if (remInit <= 0) throw new Error('hard_deadline_exceeded');
-    await initializeCodexTransport(conn.transport, Math.min(params.rpcTimeoutMs, Math.max(1, remInit)));
-    const remRead = params.hardDeadlineAt - params.now();
-    if (remRead <= 0) throw new Error('hard_deadline_exceeded');
-    rawRead = await conn.transport.request(
-      'thread/read',
-      { threadId: params.targetThreadId, includeTurns: true },
-      { timeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remRead)) },
-    );
-  } catch (err) {
-    readErr = err;
+    try {
+      const remInit = params.hardDeadlineAt - params.now();
+      if (remInit <= 0) throw new Error('hard_deadline_exceeded');
+      await initializeCodexTransport(conn.transport, Math.min(params.rpcTimeoutMs, Math.max(1, remInit)));
+      const remRead = params.hardDeadlineAt - params.now();
+      if (remRead <= 0) throw new Error('hard_deadline_exceeded');
+      rawRead = await conn.transport.request(
+        'thread/read',
+        { threadId: params.targetThreadId, includeTurns: true },
+        { timeoutMs: Math.min(params.rpcTimeoutMs, Math.max(1, remRead)) },
+      );
+    } catch (err) {
+      readErr = err;
+    }
+    stopEvidence = await conn.closeAndVerify('readback_done');
+  } finally {
+    unregisterConn?.();
   }
-  const stopEvidence = await conn.closeAndVerify('readback_done');
   if (readErr !== undefined) {
     return {
       ok: false,
@@ -556,25 +570,33 @@ export async function raceCodexProbeWithWake<T>(
   }
 }
 
-/** 构造 thread/start RPC 入参。 */
+/** 构造 thread/start RPC 入参（只读任务可单向收窄 sandbox: 'read-only'，写任务绝不自动提权）。 */
 export function buildCodexThreadStartParams(params: {
   readonly cwd: string;
   readonly ephemeral: boolean;
   readonly desktopProjectId: string | null;
   readonly requestedModel: string | null;
   readonly requestedEffort: string | null;
+  readonly sandbox?: string | null;
 }): Record<string, unknown> {
   return {
     cwd: params.cwd,
     ephemeral: params.ephemeral,
     threadSource: 'user',
+    ...(params.sandbox ? { sandbox: params.sandbox } : {}),
     ...(params.desktopProjectId ? { projectId: params.desktopProjectId } : {}),
     ...(params.requestedModel ? { model: params.requestedModel, allowProviderModelFallback: false } : {}),
     ...(params.requestedEffort ? { config: { model_reasoning_effort: params.requestedEffort } } : {}),
   };
 }
 
-/** 统一响应 Codex App-Server 服务端请求（跨线程/跨轮校验、无头交互拒收计数与未知方法报错）。 */
+export interface CodexInteractionDenialRecord {
+  readonly scope: { readonly threadId: string | null; readonly turnId: string | null };
+  readonly tool: string;
+  readonly isWriteDenial: boolean;
+}
+
+/** 统一响应 Codex App-Server 服务端请求（跨线程/跨轮校验、结构化写/非写分类、无头交互拒收计数与未知方法报错）。 */
 export async function dispatchCodexServerRequest(params: {
   readonly transport: JsonRpcTransport;
   readonly req: JsonRpcRequestMessage;
@@ -585,8 +607,8 @@ export async function dispatchCodexServerRequest(params: {
   readonly extractScope: (raw: unknown) => { readonly threadId: string | null; readonly turnId: string | null };
   readonly isInteractive: (method: string) => boolean;
   readonly onWarning: (warning: string) => void;
-  readonly onBufferInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
-  readonly onRecordInteractionDenial: (scope: { readonly threadId: string | null; readonly turnId: string | null }) => void;
+  readonly onBufferInteractionDenial: (record: CodexInteractionDenialRecord) => void;
+  readonly onRecordInteractionDenial: (record: CodexInteractionDenialRecord) => void;
 }): Promise<void> {
   const { transport, req, threadId, turnId, sentTurnStart, bufferingBeforeTurnId } = params;
   const scope = params.extractScope(req.params);
@@ -600,12 +622,18 @@ export async function dispatchCodexServerRequest(params: {
     return;
   }
   if (params.isInteractive(req.method)) {
-    params.onWarning(`interaction_unavailable:${req.method}`);
+    const classified = classifyCodexInteractionRequest(req.method, req.params);
+    params.onWarning(`interaction_unavailable:${classified.safeTool}`);
     if (sentTurnStart && threadId !== null) {
+      const denialRecord: CodexInteractionDenialRecord = {
+        scope,
+        tool: classified.safeTool,
+        isWriteDenial: classified.isWriteDenial,
+      };
       if (bufferingBeforeTurnId) {
-        params.onBufferInteractionDenial(scope);
+        params.onBufferInteractionDenial(denialRecord);
       } else {
-        params.onRecordInteractionDenial(scope);
+        params.onRecordInteractionDenial(denialRecord);
       }
     }
     await transport
@@ -653,6 +681,8 @@ export async function applyCodexPreSendThreadMetadata(params: {
   readonly preSendRpcTimeoutMs: () => number;
   readonly isPreSendExternalTimeout: (err: unknown) => boolean;
   readonly setSelfRenaming: (active: boolean) => void;
+  readonly onSettingsUpdated?: (raw: unknown) => void;
+  readonly onModelSettingsUpdateFailed?: (err: unknown) => void;
   readonly onWarning: (warning: string) => void;
 }): Promise<CodexPreSendMetadataResult> {
   let threadTitleKind = params.initialThreadTitleKind;
@@ -694,7 +724,7 @@ export async function applyCodexPreSendThreadMetadata(params: {
     const settingsTimeoutMs = params.preSendRpcTimeoutMs();
     if (settingsTimeoutMs <= 0) return { kind: 'deadline', threadTitleKind };
     try {
-      await params.transport.request(
+      const updateRes = await params.transport.request(
         'thread/settings/update',
         {
           threadId: params.threadId,
@@ -703,9 +733,13 @@ export async function applyCodexPreSendThreadMetadata(params: {
         },
         { timeoutMs: settingsTimeoutMs },
       );
+      params.onSettingsUpdated?.(updateRes);
     } catch (err) {
       if (params.isPreSendExternalTimeout(err)) throw err;
       params.onWarning('thread_settings_update_failed');
+      if (params.requestedModel !== null && params.observedModel !== params.requestedModel) {
+        params.onModelSettingsUpdateFailed?.(err);
+      }
     }
   }
 

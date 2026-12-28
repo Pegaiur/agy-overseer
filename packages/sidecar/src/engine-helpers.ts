@@ -9,13 +9,19 @@ import type {
   DriverRunOutcomePort,
   PendingWake,
   ReviewBasis,
+  RunLiveness,
   RunStatusSnapshotPort,
   SignalsPort,
   StopEvidence,
   StoreSettlementPortInput,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { isActiveRunStatus, parseOvsrAction } from '@ovsr/protocol';
+import {
+  evaluateWriteDelivery,
+  isActiveRunStatus,
+  parseOvsrAction,
+  sanitizeInteractionSummary,
+} from '@ovsr/protocol';
 import { foldPathKey, isStopEvidenceSettled, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import type { StoreHandle } from '@ovsr/store';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
@@ -81,6 +87,7 @@ export interface MultiSettlementExtras {
   readonly reviewBasis: ReviewBasis | null;
   readonly rawReport: string | undefined;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly fallbackLiveness?: RunLiveness;
 }
 
 export function truncateText(text: string | undefined, maxChars: number): string | undefined {
@@ -329,6 +336,7 @@ export function buildOutcomeSettlementInput(params: {
   readonly rawReport?: string;
   readonly stoppedDuringSettlement: boolean;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
+  readonly fallbackLiveness?: RunLiveness;
 }): StoreSettlementPortInput {
   const {
     runId,
@@ -348,6 +356,7 @@ export function buildOutcomeSettlementInput(params: {
     rawReport,
     stoppedDuringSettlement,
     fallbackToolEvents,
+    fallbackLiveness,
   } = params;
 
   const resolved = resolveOutcomeSettlement({
@@ -365,6 +374,7 @@ export function buildOutcomeSettlementInput(params: {
     preview,
     includeReportPathAlias: false,
     fallbackToolEvents,
+    fallbackLiveness,
   });
 
   // single 模板统一基于完整报告解析 ovsr-action（保留显式 outcome.ovsrAction 以兼容单测注入；endTurnReceived=false 严禁按完整报告裁决）
@@ -399,15 +409,33 @@ export function buildOutcomeSettlementInput(params: {
     }
   }
 
+  const deliveryAssessment =
+    current.access === 'write' && !resolved.isCancelledBeforeSend && !resolved.isPreStartBlocked
+      ? evaluateWriteDelivery({
+          access: current.access,
+          runStatus: resolved.effectiveStatus,
+          runReason: resolved.effectiveReason,
+          reviewBasis: reviewBasis ?? null,
+          interaction: sanitizeInteractionSummary(resolved.resultPayload['interaction']) ?? null,
+          hasReport: typeof rawReport === 'string' && rawReport.trim().length > 0,
+          ovsrAction: resolvedOvsrAction,
+          stoppedDuringSettlement,
+        })
+      : undefined;
+  const finalResultPayload = deliveryAssessment
+    ? { ...resolved.resultPayload, deliveryAssessment }
+    : resolved.resultPayload;
+
   return {
     runId,
     instanceId,
     status: resolved.effectiveStatus,
     reason: resolved.effectiveReason,
     bindingPatch: outcome.bindingPatch,
-    result: resolved.resultPayload,
+    result: finalResultPayload,
     stopEvidence: resolved.mergedEvidence,
     ovsrAction: resolvedOvsrAction,
+    ...(deliveryAssessment ? { deliveryAssessment } : {}),
     stoppedDuringSettlement,
     preStartBlocked: resolved.isPreStartBlocked,
     refundBudget: resolved.refundBudget,
@@ -422,6 +450,7 @@ export function buildOutcomeSettlementInput(params: {
             ...(preview !== undefined ? { preview } : {}),
             ...(artifactPath !== null ? { artifactPath } : {}),
             ...(reviewBasis ? { reviewBasis } : {}),
+            ...(deliveryAssessment ? { deliveryAssessment } : {}),
             ...(freezeResult
               ? {
                   filesPath: freezeResult.filesPath,
