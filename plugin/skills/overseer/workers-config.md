@@ -99,6 +99,7 @@
 | `adapter` | `agy-acp \| codex-gpt \| hermes-acp` | 驱动类型；内置槽位覆写后即改绑驱动 |
 | `model` | `string \| null` | 2–128 字符（`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,127}$`，禁尾随 `:`/`/` 与连续分隔符）；内置槽位绑定 `agy-acp` 时不可为 `null`，自定义预设（`presets[]`）及其他驱动允许省略或设为 `null` |
 | `effort` | `string \| null` | `agy-acp` 仅限 `low \| medium \| high \| xhigh`（内置槽位不可为 `null`，自定义预设允许省略或设为 `null`）；其他驱动为 1–32 字符（`^[a-z0-9][a-z0-9._-]{0,31}$`）或 `null` |
+| `mode` | `string \| null` | 可选驱动运行模式（仅 `schemaVersion: 2` 允许，1–64 字符 `^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,63}$` 或 `null`）；`agy-acp` 省略默认 `"auto"`，写任务请求宿主不支持的 `mode` 会启前 `blocked/mode_unsupported` 并返回可用 `allowedValues` |
 | `label` | `string` | 1–120 字符非空字符串（`gpt-expert` 保持 `codex-gpt` 时不可覆写） |
 | `purposeHint` | `string` | 1–120 字符非空用途说明（`gpt-expert` 保持 `codex-gpt` 时不可覆写） |
 | `enabled` | `boolean` | 默认 `true`；设为 `false` 时诚实拒绝派发，不静默替换 |
@@ -118,7 +119,7 @@
 | `workers_config_too_large:<bytes>` / `workers_config_not_regular_file` / `workers_config_unreadable:<code>` | 文件超过 1 MiB、路径指向目录或权限不可读；整份回退 | 精简文件至 1 MiB 内并确认 `workers.json` 为普通 UTF-8 文件 |
 | `invalid_driver_priority:fallback_default` / `v1_rejects_v2_field:driverPriority` | `driverPriority` 为空、含重复/未知驱动或在 v1 中使用；v2 仅回退默认顺序，v1 整份回退 | 升级到 `schemaVersion: 2`，仅填写合法且无重复的驱动 ID |
 | `invalid_probe_timeout_ms:fallback_default` / `v1_rejects_v2_field:probeTimeoutMs` | `probeTimeoutMs` 非 `1000`–`60000` 安全整数或在 v1 中使用；v2 仅回退默认/环境变量超时，v1 整份回退 | 在 `schemaVersion: 2` 顶层填写 `1000`–`60000` 的整数毫秒值（例如 `15000` 或 `30000`），或删除该字段沿用默认 `15000` ms |
-| `invalid_slot:<slotId>:<reason>` / `unknown_slot:<id>` | 单内置槽位含未知字段、非法 `model`/`effort`/`label`/`purposeHint`、`agy_rebind_requires_model`/`agy_rebind_requires_effort`、`inline_peer_unsupported` 或 `gpt_expert_codex_label_immutable`；仅该槽回退默认 | 按第 3 节修正该槽字段后递增 `revision` |
+| `invalid_slot:<slotId>:<reason>` / `unknown_slot:<id>` | 单内置槽位含未知字段、非法 `model`/`effort`/`mode`/`label`/`purposeHint`、`agy_rebind_requires_model`/`agy_rebind_requires_effort`、`inline_peer_unsupported` 或 `gpt_expert_codex_label_immutable`；显式 `enabled: false` 保持禁用报 `worker_disabled`，未禁用则局部隔离该槽报 `worker_config_invalid`（绝不偷偷回落默认），不影响其余合法槽 | 按第 3 节修正该槽字段后递增 `revision` |
 | `invalid_preset:<id>:<reason>` / `preset_limit_exceeded:<id>` | 单条预设 `id` 格式非法、字段非法或超出 16 条上限；仅跳过该条预设 | 确认 `id` 以 `custom-` 开头且不超过 16 条预设 |
 | `duplicate_preset_id_group_disabled:<id>` | `presets[]` 中存在忽略大小写重复的预设 `id`；该重名组全部被禁用 | 删除或重命名冲突的 `custom-*` 预设使其大小写不敏感唯一 |
 
