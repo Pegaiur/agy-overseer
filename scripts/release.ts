@@ -29,6 +29,7 @@ import {
   PLUGIN_JSON_ALLOWED_KEYS,
   PLUGIN_METADATA,
   RELEASE_BUNDLE_FILES,
+  type ReleaseBundleFile,
 } from './bundle-manifest.ts';
 import { checkVersionSync } from './version.ts';
 import {
@@ -87,6 +88,10 @@ export interface VerifyReleaseArchiveResult {
   readonly files: readonly string[];
   readonly totalUncompressedBytes: number;
   readonly boardHtmlAdvisory: BoardHtmlSizeAdvisory | null;
+}
+
+export interface VerifyAndLoadReleaseArchiveResult extends VerifyReleaseArchiveResult {
+  readonly fileBuffers: ReadonlyMap<ReleaseBundleFile, Buffer>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -308,11 +313,12 @@ function validateMcpConfigContent(rawText: string, expectedServerName: string): 
 }
 
 /**
- * 严格校验发行 ZIP 与同名 .zip.sha256（完整落实 10 项发行归档与安全门禁）。
+ * 单次读盘并严格校验发行 ZIP 与同名 .zip.sha256（完整落实 10 项发行归档与安全门禁），
+ * 校验通过后直接返回内存中的精确 11 文件 Buffer 映射（零二次读盘）。
  */
-export function verifyReleaseArchive(
+export function verifyAndLoadReleaseArchive(
   options: VerifyReleaseArchiveOptions,
-): VerifyReleaseArchiveResult {
+): VerifyAndLoadReleaseArchiveResult {
   const profile: PluginProfile = options.profile ?? 'release';
   const identity = resolvePluginIdentity(profile);
   const expectedVersion = options.expectedVersion ?? OVERSEER_VERSION;
@@ -462,6 +468,12 @@ export function verifyReleaseArchive(
     forbiddenTokens: RUNTIME_FORBIDDEN_TOKENS,
   });
 
+  const fileBuffers = new Map<ReleaseBundleFile, Buffer>();
+  for (const relPath of RELEASE_BUNDLE_FILES) {
+    const entry = entryMap.get(relPath)!;
+    fileBuffers.set(relPath, Buffer.from(entry.data));
+  }
+
   return {
     profile,
     pluginName: identity.pluginName,
@@ -471,7 +483,18 @@ export function verifyReleaseArchive(
     files: actualFiles,
     totalUncompressedBytes,
     boardHtmlAdvisory,
+    fileBuffers,
   };
+}
+
+/**
+ * 严格校验发行 ZIP 与同名 .zip.sha256（对外形状不包含 fileBuffers，内部委托 verifyAndLoadReleaseArchive）。
+ */
+export function verifyReleaseArchive(
+  options: VerifyReleaseArchiveOptions,
+): VerifyReleaseArchiveResult {
+  const { fileBuffers: _fileBuffers, ...result } = verifyAndLoadReleaseArchive(options);
+  return result;
 }
 
 /**

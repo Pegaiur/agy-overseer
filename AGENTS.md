@@ -11,7 +11,7 @@
 ## 核心红线
 
 1. **中文注释与提交**：代码注释、文档与 Git 提交信息默认使用中文（Conventional Commits）。
-2. **并行零干扰红线**：开发与测试一律使用独立隔离目录与 `next` profile，严禁覆写 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`，严禁干扰现役 Sidecar 或读写现役 `overseer-v4.sqlite`；严禁修改 `~/.codex` 或 `~/.gemini/config/config.json`。
+2. **并行零干扰红线**：开发与测试一律使用独立隔离目录与 `next` profile，严禁覆写 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`，严禁干扰现役 Sidecar 或读写现役 `overseer-v4.sqlite`；仅在用户明确指令本机正式通道刷新时，方可经独立脚本 `node scripts/install-release.ts --apply` 执行（且严格不绑定升版/CHANGELOG/Tag/GitHub Release）；严禁修改 `~/.codex` 或 `~/.gemini/config/config.json`。
 3. **敏感信息脱敏**：绝不读取或打印 `~/.codex/auth.json`、任何 API Key 或 `ANTIGRAVITY_CSRF_TOKEN` 原值；严禁在仓内代码、测试或发行产物中泄漏个人本机绝对路径。
 4. **纯竞态内核**：目录访问、文件读写与工具审批归宿主 Harness；OVSR 仅守并发竞态、状态真实性、防递归与本地 IPC 防串台。
 5. **防滑向 Orca 红线**：禁止引入通用 CLI 模板、命令透传、PTY 终端、聊天框、自动调度队列、依赖图或自动 `git merge/push`。
@@ -115,5 +115,9 @@ pnpm run test:all       # 全量离线测试（architecture + unit + integration
 pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
 pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
+pnpm run verify         # 串联 typecheck → version:check → test → build 完整校验
+node scripts/release.ts # 组装并校验正式通道 ZIP（本地刷新不绑定发版）
+node scripts/refresh-next.ts [--apply]    # 物理隔离 next 通道本机刷新（默认干跑；运行入口变更建议维护窗口停用/重开）
+node scripts/install-release.ts [--apply] # 物理隔离正式通道本机刷新（仅消费已验包 ZIP，默认干跑；不绑定升版/发版，运行入口变更建议维护窗口停用/重开）
 pnpm run live           # 隔离实机联调（仅 --profile=next，独立于离线 CI）
 ```

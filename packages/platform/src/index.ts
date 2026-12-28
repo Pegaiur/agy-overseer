@@ -44,7 +44,9 @@ export {
   type SidecarRuntimeInfo,
 } from './ipc.ts';
 export {
+  resolveKernelMutexPath,
   resolveSidecarKernelMutexPath,
+  tryAcquireKernelMutex,
   tryAcquireSidecarKernelMutex,
   type KernelMutexAcquireResult,
   type KernelMutexHandle,

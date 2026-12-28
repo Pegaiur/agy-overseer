@@ -41,6 +41,12 @@ pnpm run ui:preview
 # Assemble verified release ZIP + .sha256 in dist/release/ (release profile)
 pnpm run release
 
+# Run full offline verification gate (typecheck -> version:check -> test -> build)
+pnpm run verify
+
+# Side-by-side local refresh for the isolated next channel (dry-run by default)
+node scripts/refresh-next.ts [--apply]
+
 # Isolated live integration checks (Windows, next profile only, excluded from CI)
 pnpm run live
 ```

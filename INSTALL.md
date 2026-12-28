@@ -108,6 +108,8 @@ if (-not (Test-Path $manifest)) {
 
 后续 `v5.x` 同代升级无需迁移账本：收尾运行中任务 → 停用插件并确认 Sidecar 退出 → 保留 `PLUGIN_DATA` 整目录替换插件 → 重新启用并做只读自检即可。
 
+若从本地源码仓执行本机日常通道刷新（**严格不绑定发版、升版、CHANGELOG 或 Git Tag**，同版本号本地刷新同样适用），可先通过 `node scripts/release.ts` 生成并校验发行 ZIP，再运行独立脚本 `node scripts/install-release.ts`（默认干跑预览，加 `--apply` 实际执行）。涉及运行入口（`run-mcp.mjs`、`run-sidecar.mjs`、`mcp_config.json`、`plugin.json`）更新前，建议先关闭看板并在 Antigravity Desktop 停用插件、待后台退出后再切换并重新启用。
+
 ---
 
 ## 4. 卸载
