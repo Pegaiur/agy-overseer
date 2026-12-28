@@ -1,11 +1,13 @@
 ---
 name: overseer
-description: OVSR 委托协作、派单、盲审返工、查询与收尾。
+description: OVSR 派发、派生平级会话、盲审返工、邻居预查与收尾。
 ---
 
 # OVSR 手册
 
 ## 1. 按协作意图速查（最短调用路径）
+**派发**指本窗调 OVSR Worker/Case，**派生**指授权另开平级 OVSR 会话；用户口语怎么说都行（如「派一个」「派发」「派生」），按上下文自行判断走派发、派生还是临时子代理，拿不准再问一句。
+
 | 协作意图 | 推荐最短调用 | 核心要点 |
 | :--- | :--- | :--- |
 | 单席快做 / 调研 / 评审 | `overseer_submit_wait({ requestId, brief, workerId, purpose, projectPath })` | 省参直发，`purpose` 按需填 `research` / `review` / `implement`（单发也兼容 `prompt`） |
@@ -39,12 +41,12 @@ description: OVSR 委托协作、派单、盲审返工、查询与收尾。
 
 - **诚实边界**：仅覆盖**同 profile OVSR 账本**（`next`/`release` 隔离）；禁扫非 OVSR 全局宿主历史；失联不推定让路，`conversationId` 归属绝非写锁或跨案强停授权。
 
-## 4. 轻量跨窗派发回调与软约束防线
-- **Peer Spawn & Callback（纯 Skill 范式）**：
-  1. **授权与参数**：宿主支持跨窗原生能力（如 `CreateConversation` + `send_message`）时，须经用户明确授权再开兄弟窗，创建时显式传目标 `model` 与项目/工作区（如 `projectId`）；
-  2. **回邮不覆写归属**：仅将宿主确认可回邮的非空会话 ID（可参考 `projects(projection:"compact").callerConversationId`，缺失不猜）放首条 prompt 供回调，**禁填入子窗新案 `conversationId`**（显式入参优先 `_meta`，覆写会致看板串台）；
+## 4. 跨窗派生（平级会话）与软约束防线
+- **跨窗派生与回调（纯 Skill 范式）**：
+  1. **预查与授权**：派生前先按第 3 节查同仓邻居；经用户明确授权后，按宿主跨窗能力（如 `CreateConversation`）建兄弟会话，创建时显式传目标 `model` 与项目/工作区（如 `projectId`）；
+  2. **回邮不覆写归属**：仅当需要回报且宿主支持跨窗回邮（如 `send_message`）时，才在首条 prompt 写父窗非空会话 ID（可参考 `projects(projection:"compact").callerConversationId`，缺失不猜）与触发条件；用户自行切窗接管则免强求回邮。**禁把父窗/来源会话 ID 覆写入子窗新案 `conversationId`**（沿用 `_meta` 或显式传子窗自身 ID 均可，覆写来源 ID 会致看板串台）；
   3. **指针与叶节点**：首条委托仅传路径、关键文件指针、目标与验收（仅确需复挂时附 `workspaceId`）；子窗默认叶节点，未经再授权禁级联开窗；
-  4. **回调与无焦点**：仅在阶段产出、遇阻或需拍板时单次回调；若后台子窗缺 Hub 焦点致内置 `browser` 报错，即报阻塞转离线验证或交前台，不空转重试。
+  4. **回调与无焦点**：需回报时仅在阶段产出、遇阻或需拍板时单次回调；若后台子窗缺 Hub 焦点致内置 `browser` 报错，即报阻塞转离线验证或交前台，不空转重试。
 - **软约束防线**：
   - **防乒乓/活锁**：有新事实、状态变更或待决项才回 `send_message`，纯确认即止；2–3 轮未决交用户拍板；
   - **防压缩失忆**：持久约定落既有活载体（Plan/Notes/已有文档，不造新表）；动工或提交前以 `git status`/`git diff` 核实实态；

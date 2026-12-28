@@ -7,7 +7,8 @@
   "homepage": "https://github.com/Pegaiur/agy-overseer#readme",
   "repository": "https://github.com/Pegaiur/agy-overseer",
   "suggestedPrompts": [
-    "列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。",
-    "用 OVSR 查看现有委托与运行的进度、暂停待决策项和遗留未核实占用，不派发新任务。"
+    "打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。",
+    "用 OVSR 看看这个仓还有谁在忙、有没有写入占用，只查不派。",
+    "派 Worker、另开平级 OVSR、用子代理有什么区别？只举例，不执行。"
   ]
 }

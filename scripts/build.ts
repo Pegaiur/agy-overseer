@@ -34,7 +34,7 @@ import {
   PLUGIN_METADATA,
   RELEASE_BUNDLE_FILES,
 } from './bundle-manifest.ts';
-import { checkVersionSync } from './version.ts';
+import { checkVersionSync, readCanonicalSuggestedPrompts } from './version.ts';
 
 export {
   BOARD_HTML_GROWTH_WARN_BYTES,
@@ -116,8 +116,11 @@ function buildBoardHtmlDocument(profile: PluginProfile, cssText: string, jsCode:
   ].join('\n');
 }
 
-/** 生成按 profile 规范化的 plugin.json 内容（仅含 8 个规范顶层键，严禁 disabled）。 */
-export function buildPluginJson(profile: PluginProfile): Record<string, unknown> {
+/** 生成按 profile 规范化的 plugin.json 内容（仅含 8 个规范顶层键，严禁 disabled；suggestedPrompts 单源复用 plugin/plugin.json）。 */
+export function buildPluginJson(
+  profile: PluginProfile,
+  repoRoot: string = REPO_ROOT,
+): Record<string, unknown> {
   const identity = resolvePluginIdentity(profile);
   const isNext = profile === 'next';
   const manifest: Record<string, unknown> = {
@@ -130,10 +133,7 @@ export function buildPluginJson(profile: PluginProfile): Record<string, unknown>
     author: PLUGIN_METADATA.author,
     homepage: PLUGIN_METADATA.homepage,
     repository: PLUGIN_METADATA.repository,
-    suggestedPrompts: [
-      '列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。',
-      '用 OVSR 查看现有委托与运行的进度、暂停待决策项和遗留未核实占用，不派发新任务。',
-    ],
+    suggestedPrompts: [...readCanonicalSuggestedPrompts(repoRoot)],
   };
 
   const keys = Object.keys(manifest);
@@ -176,11 +176,11 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
     '## 快速开始',
     '',
     `1. **启用插件**：打开 Antigravity Desktop → **Installed** 页面，确认 **${identity.displayName}** 版本为 \`${tag}\` 并启用。`,
-    '2. **只读自检**：在对话中输入：*“列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”*',
-    '3. **开始协作**：直接用自然语言说明需求，例如：',
-    '   - *“用 OVSR 实现这个修复，并安排独立盲审复核通过后再收尾。”*',
-    '   - *“用 OVSR 让两个不同模型在互不可见的情况下，分别评估这两种迁移方案的优劣。”*',
-    '   - *“用 OVSR 只读深挖一下这个模块的报错根因，汇总结论和待确认项。”*',
+    '2. **只读自检**：在对话中输入：*“打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”*（首次安装时历史项目为空属正常）。',
+    '3. **开始协作**：怎么顺口怎么说，不用背术语——OVSR 会按上下文判断走哪种方式（拿不准会问你）：',
+    '   - **本窗派发（Worker / Case）**：*“派一个 worker，只读定位这个报错的根因。”* / *“用 OVSR 修一下这个问题，配套一次独立盲审。”* / *“开个沙龙，让 AGY 和 Codex 讨论下这两个方案。”*',
+    '   - **另开派生（平级 OVSR 会话）**：*“派一个平级 OVSR 查下这个模块，我切过去跟它聊。”*（独立上下文，可自己再派 Worker）',
+    '   - **窗内临时子代理（`subagent`）**：*“叫个子代理查下启动命令，不进 OVSR。”*',
     '',
     '## 运行环境、目录清单与数据位置',
     '',
@@ -420,7 +420,7 @@ function assembleBundleAtomically(
   try {
     fs.mkdirSync(stagingDir, { recursive: true });
 
-    writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile), null, 2)}\n`);
+    writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile, repoRoot), null, 2)}\n`);
     writeStagedFile(stagingDir, 'mcp_config.json', `${JSON.stringify(buildMcpConfigJson(profile), null, 2)}\n`);
     writeStagedFile(stagingDir, 'rules/AGENTS.md', buildBundledRulesAgents(profile, repoRoot));
     copyStagedSourceFile(

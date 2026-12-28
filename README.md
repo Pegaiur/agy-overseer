@@ -69,14 +69,23 @@ Verify that `%USERPROFILE%\.gemini\config\plugins\agy-overseer\plugin.json` exis
 ### 3. Enable & Try Your First Prompt
 
 1. Open **Antigravity Desktop App** → **Installed** plugins and enable **AGY Overseer**.
-2. Run a safe read-only check in chat:
+2. Run a safe read-only check in chat (an empty project history list is normal on first install):
 
-   > "Open the Overseer board and show my workspace and available workers without running a task."
+   > "Open the OVSR board and show which workers are available without running a task."
 
-3. Ready to collaborate? Try prompts like:
+3. Speak naturally — no strict commands to memorize (OVSR infers the right mode from context and asks if unsure):
+
+| What You Want | Example Prompt |
+| :--- | :--- |
+| **Delegate in this chat** (OVSR worker, tracked on board) | `"Dispatch a worker to do a read-only root-cause check on this error."` |
+| **Open a separate peer OVSR chat** (independent context, can dispatch its own workers) | `"Spawn a peer OVSR chat to investigate this module — I'll switch over to it."` |
+| **Use a temporary in-chat subagent** (quick helper, not on OVSR board) | `"Use a subagent to check how this project starts, no OVSR needed."` |
+
+   More quick examples:
+   - *"Have gpt-expert run an independent blind review on this diff."*
    - *"Use OVSR to implement this fix and run an independent blind review before finishing."*
-   - *"Use OVSR to ask two different models to compare migration options in parallel without seeing each other's answers."*
-   - *"Use OVSR to do a read-only deep dive into why this module fails and summarize the root cause."*
+   - *"Start a salon between AGY and Codex to debate these two design options."*
+   - *"Check with OVSR if any other session is busy or holding a write lock on this repo."*
 
 Need upgrade/rollback steps or custom worker/model routing? See [INSTALL.md](./INSTALL.md) and [workers-config.md](./plugin/skills/overseer/workers-config.md).
 

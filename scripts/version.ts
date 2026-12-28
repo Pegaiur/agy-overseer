@@ -20,10 +20,27 @@ export function isValidSemver(version: string): boolean {
 export interface VersionSyncResult {
   readonly version: string;
   readonly checkedFiles: readonly string[];
+  readonly suggestedPrompts: readonly string[];
 }
 
 function readJson(filePath: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+}
+
+/** 从 plugin/plugin.json 读取并校验规范 suggestedPrompts（唯一真相源）。 */
+export function readCanonicalSuggestedPrompts(repoRoot: string = REPO_ROOT): readonly string[] {
+  const pluginJsonPath = path.join(repoRoot, 'plugin', 'plugin.json');
+  const pluginJson = readJson(pluginJsonPath);
+  const prompts = pluginJson['suggestedPrompts'];
+  if (
+    !Array.isArray(prompts) ||
+    prompts.length < 1 ||
+    prompts.length > 3 ||
+    prompts.some((p) => typeof p !== 'string' || p.trim().length === 0)
+  ) {
+    throw new Error('plugin/plugin.json suggestedPrompts 必须为 1..3 项非空字符串数组。');
+  }
+  return [...prompts];
 }
 
 /**
@@ -76,15 +93,7 @@ export function checkVersionSync(repoRoot: string = REPO_ROOT): VersionSyncResul
   if (extraPluginKeys.length > 0) {
     throw new Error(`plugin/plugin.json 包含未授权顶层键：${extraPluginKeys.join(', ')}`);
   }
-  const prompts = pluginJson['suggestedPrompts'];
-  if (
-    !Array.isArray(prompts) ||
-    prompts.length < 1 ||
-    prompts.length > 3 ||
-    prompts.some((p) => typeof p !== 'string' || p.trim().length === 0)
-  ) {
-    throw new Error('plugin/plugin.json suggestedPrompts 必须为 1..3 项非空字符串数组。');
-  }
+  const validatedPrompts = readCanonicalSuggestedPrompts(repoRoot);
   const description = pluginJson['description'];
   const expectedPrefix = `v${rootVersion} `;
   if (typeof description !== 'string' || !description.startsWith(expectedPrefix)) {
@@ -111,6 +120,7 @@ export function checkVersionSync(repoRoot: string = REPO_ROOT): VersionSyncResul
   return {
     version: rootVersion,
     checkedFiles,
+    suggestedPrompts: validatedPrompts,
   };
 }
 

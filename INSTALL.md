@@ -63,9 +63,9 @@ if (-not (Test-Path $manifest)) {
 3. 打开或刷新 **Antigravity Desktop App** → **Installed** 页面，启用 **AGY Overseer**。
 4. 在对话中输入一句安全只读自检：
 
-   > “列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”
+   > “打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”
 
-   看到看板正常打开且列出工作区与 Worker 状态，即表示安装完成。
+   看到看板正常打开且列出可用 Worker（含 Codex/Hermes 状态），即表示安装完成（首次安装时历史项目列表为空属正常）。
 
 ---
 
@@ -87,7 +87,7 @@ if (-not (Test-Path $manifest)) {
 4. **整目录替换正式插件并执行只读自检**：
    - 删除旧的 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`（**严禁删除 `PLUGIN_DATA`**，保留原账本、产物与 `workers.json`）；
    - 按第 2 节校验并解压 `v5.0.0` 发行包至 `%USERPROFILE%\.gemini\config\plugins\`，核验 `agy-overseer\plugin.json` 直接存在；
-   - 在 Desktop 重新启用 **AGY Overseer**，执行只读自检：`overseer_open_board` + `overseer_query(view:"projects", includeWorkers:true)`（或直接发提示：*“列出 Overseer 当前工作区与 Worker（含 Codex/Hermes 可用性）状态并打开看板，不要派发任务。”*），核对历史项目/案例、Worker 状态与 `workerWarnings`。
+   - 在 Desktop 重新启用 **AGY Overseer**，执行只读自检：`overseer_open_board` + `overseer_query(view:"projects", includeWorkers:true)`（或直接发提示：*“打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”*），核对历史项目/案例、Worker 状态与 `workerWarnings`。
 5. **回退红线（严禁只换回旧插件！）**：
    - **回退到 `v4.4.x` 必须配套还原升级前的 `PLUGIN_DATA` 完整快照**（停用 v5 插件并确认 v5 Sidecar 退出 → 删除 v5 插件目录并解压回 `v4.4.x` → 用第 3 步备份的 `PLUGIN_DATA` 快照整体还原数据目录，严禁只换回旧插件）。
    - **原因**：迁移后的 v5 数据库仍保留 `PRAGMA user_version = 5` 与 4 表表名，**仍能通过 `v4.4.1` 的基础 schema 检查**；若只换回旧插件而不还原数据快照，旧版会将 v5 迁移后的 `TEXT` 时间戳与 `question`/`gather` 数据误当作 v4 库直接读写，造成不可预期的解析错误或数据损坏。
