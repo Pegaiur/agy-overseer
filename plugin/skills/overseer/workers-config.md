@@ -4,7 +4,7 @@
 
 ## 1. 配置文件与生效方式
 
-- **标准 Windows 路径**：`%USERPROFILE%\.gemini\antigravity\plugin_data\agy-overseer\workers.json`（即 `PLUGIN_DATA/workers.json`）。
+- **配置文件路径**：`PLUGIN_DATA/workers.json`（Windows 正式通道默认为 `%USERPROFILE%\.gemini\antigravity\plugin_data\agy-overseer\workers.json`，`next` 隔离通道为 `%USERPROFILE%\.gemini\antigravity\plugin_data\agy-overseer-next\workers.json`，实际目录以同包 `README.md` 为准）。
 - **如何修改**：首次配置时直接新建该文件（UTF-8 编码、合法 JSON、不超过 1 MiB）；已有文件建议先备份再修改，并把顶层 `revision` 正整数加 1。
 - **何时生效**：每次查询 Worker 目录或发起协作时自动按需热加载，**无需重启应用**。文件缺失时使用内置默认 4 槽（`worker`、`heavy-worker`、`agy-expert` 绑定 `agy-acp`；`gpt-expert` 绑定 `codex-gpt`）。
 - **如何验证**：保存后在对话中输入*“打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”*（或调用 `overseer_query(view:"projects", includeWorkers:true)`），核对返回的 `workersRevision`、`driverPriority`、各 Worker 可用状态与 `workerWarnings`。
@@ -99,18 +99,18 @@
 | `adapter` | `agy-acp \| codex-gpt \| hermes-acp` | 驱动类型；内置槽位覆写后即改绑驱动 |
 | `model` | `string \| null` | 2–128 字符（`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,127}$`，禁尾随 `:`/`/` 与连续分隔符）；内置槽位绑定 `agy-acp` 时不可为 `null`，自定义预设（`presets[]`）及其他驱动允许省略或设为 `null` |
 | `effort` | `string \| null` | `agy-acp` 仅限 `low \| medium \| high \| xhigh`（内置槽位不可为 `null`，自定义预设允许省略或设为 `null`）；其他驱动为 1–32 字符（`^[a-z0-9][a-z0-9._-]{0,31}$`）或 `null` |
-| `mode` | `string \| null` | 可选驱动运行模式（仅 `schemaVersion: 2` 允许，1–64 字符 `^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,63}$` 或 `null`）；`agy-acp` 省略默认 `"auto"`，写任务请求宿主不支持的 `mode` 会启前 `blocked/mode_unsupported` 并返回可用 `allowedValues` |
+| `mode` | `string \| null` | 可选驱动运行模式（仅 `schemaVersion: 2` 允许，1–64 字符 `^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$` 或 `null`，禁止 `any`/`all`，大小写不敏感）；`agy-acp` 省略默认 `"auto"`，写任务请求宿主不支持的 `mode` 会启前 `blocked/mode_unsupported` 并返回可用 `allowedValues` |
 | `label` | `string` | 1–120 字符非空字符串（`gpt-expert` 保持 `codex-gpt` 时不可覆写） |
 | `purposeHint` | `string` | 1–120 字符非空用途说明（`gpt-expert` 保持 `codex-gpt` 时不可覆写） |
 | `enabled` | `boolean` | 默认 `true`；设为 `false` 时诚实拒绝派发，不静默替换 |
 | `memoryScope` | `run \| case \| project \| worker \| null` | 记忆互斥域（`hermes-acp` 默认 `case`，其余默认 `null`） |
-| `inlinePeer` | `boolean` | 默认：内置 ACP 槽 `true`，`gpt-expert` 与 `custom-*` 为 `false`；`codex-gpt` 设为 `true` 报错回退 |
+| `inlinePeer` | `boolean` | 默认：内置 ACP 槽 `true`，`gpt-expert` 与 `custom-*` 为 `false`；`codex-gpt` 设为 `true` 时，内置槽局部隔离（未禁用报 `worker_config_invalid`，显式 `enabled: false` 保持 `worker_disabled`），自定义预设跳过该项（再次点名报 `worker_preset_missing`） |
 
 ---
 
 ## 4. `workerWarnings` 常见告警排障与安全红线
 
-配置校验采用**局部故障隔离**：单槽位或单预设配置错误仅回退或跳过该项，不影响其余合法配置。
+配置校验采用**局部故障隔离**：非法内置槽局部隔离（未禁用报 `worker_config_invalid`，显式 `enabled: false` 保持 `worker_disabled`，绝不回落默认）、非法自定义预设跳过（再次点名报 `worker_preset_missing`），不影响其余合法配置。
 
 | 真实告警标识（`workerWarnings`） | 触发原因与影响范围 | 处理方式 |
 | :--- | :--- | :--- |

@@ -21,7 +21,7 @@
 - [ ] `pnpm run typecheck`
 - [ ] `pnpm run version:check`
 - [ ] `pnpm run test:all`
-- [ ] `pnpm run build` (if affecting bundle, board UI, or plugin assets)
+- [ ] `pnpm run build`
 
 ## Contributor Checklist
 

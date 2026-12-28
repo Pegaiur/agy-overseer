@@ -9,8 +9,6 @@ English | [简体中文](./README.zh-CN.md)
 
 A local multi-agent collaboration plugin for **Antigravity Desktop** — orchestrate **Antigravity, OpenAI Codex, and Hermes Agent** together from one chat, with independent blind reviews, safe workspace concurrency protection, and a built-in single-file React 19 live board.
 
-**v5.0.0** is a clean-room TypeScript 7-package workspace rewrite that preserves the zero-`node_modules` 11-file static plugin distribution and atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers.
-
 ---
 
 ## What You Can Do
@@ -99,7 +97,7 @@ Need upgrade/rollback steps or custom worker/model routing? See [INSTALL.md](./I
   - **Source development & CI**: Requires **Node.js `>= 22.18.0`** (native unflagged TypeScript Type Stripping + `node:test`).
 - **Optional Engines**: Works out of the box in AGY-only mode. **Codex** (`gpt-expert`) works once `codex` CLI is available (`CODEX_CLI_PATH` or `PATH` / Codex Desktop auto-discovery). **Hermes Agent** is supported as a verified Windows worker once `hermes` CLI is installed and configured in [workers-config.md](./plugin/skills/overseer/workers-config.md) (standalone Hermes coordinator mode is not live-verified).
 - **UI Language**: The built-in live board and bundled prompts are currently **Chinese-first** (`zh-CN`). Community i18n contributions are welcome.
-- **Self-Contained & Non-Intrusive**: Ships as an 11-file prebuilt static bundle with zero runtime `node_modules` and never modifies your existing `~/.codex` or global Antigravity config.
+- **Self-Contained & In-Place Migration**: Rewritten in **v5.0.0** as a clean-room 7-package TypeScript workspace, shipping as an 11-file prebuilt static bundle with zero runtime `node_modules`, atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers, and zero modifications to your existing `~/.codex` or global Antigravity config.
 
 ---
 

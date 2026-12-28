@@ -9,8 +9,6 @@
 
 面向 **Antigravity Desktop** 的本地多代理协作插件——让你在一个对话里同时指挥 **Antigravity、OpenAI Codex 与 Hermes Agent**，自带独立盲审返工、多模型研讨、并发防冲突保护与单文件 React 19 实况看板。
 
-**v5.0.0** 采用 7 包 TypeScript workspace 净室重写，保持服务端运行期零 `node_modules` 的 11 文件纯静态插件分发形态，并支持从现役 `overseer-v4.sqlite` 账本原子原地迁移。
-
 ---
 
 ## 它能帮你做什么
@@ -95,11 +93,11 @@ Expand-Archive -Path $zip -DestinationPath $pluginsDir -Force
 
 - **平台（Windows-only 主目标）**：已在 **Windows + Antigravity Desktop** 完成全链路实机验证；**macOS / Linux 尚未实机验证**（Linux CI 仅覆盖跨平台纯逻辑单测与静态构建烟测）。
 - **Node.js 版本说明**：
-  - **终端用户静态包运行基线**：目标基线为 **Node.js `>= 22.13.0`**（使用内置 `node:sqlite`，运行期零 `node_modules`）；已在 **Node.js 22.22.x** 完成全链路实测，`22.13.x` 最低基线独立实机回归记录于 [runtime-packaging.md](./docs/specs/runtime-packaging.md)。
+  - **终端用户静态包运行基线**：目标基线为 **Node.js `>= 22.13.0`**（使用内置 `node:sqlite`，运行期零 `node_modules`）；已在 **Node.js 22.22.x** 完成全链路实测，`22.13.x` 最低基线尚待独立实机验证（跟踪于 [runtime-packaging.md](./docs/specs/runtime-packaging.md)）。
   - **源码开发与 CI 基线**：要求 **Node.js `>= 22.18.0`**（原生 Type Stripping 免构建运行 `.ts` 与 `node:test`）。
 - **驱动兼容**：未安装 Codex 或 Hermes 时可开箱以纯 AGY 模式运行；安装 `codex` CLI 后内置 `gpt-expert` 即可使用（支持 `CODEX_CLI_PATH`、`PATH` 与 Codex Desktop 自动发现）；安装 `hermes` CLI 后，按 [Worker 配置手册](./plugin/skills/overseer/workers-config.md) 为槽位改绑或新增自定义预设即可启用 Hermes Worker（Hermes 作为独立主持端尚未实机验证）。
 - **界面语言**：实况看板与随包引导目前以**简体中文为主**，欢迎社区贡献多语言 PR。
-- **轻量无侵入**：11 文件纯静态即装即用，运行期零 `node_modules`，不修改你现有的 `~/.codex` 或宿主全局配置。
+- **轻量无侵入与原地迁移**：自 **v5.0.0** 起采用 7 包 TypeScript workspace 净室重写，保持 11 文件纯静态即装即用（服务端运行期零 `node_modules`），支持从现役 `overseer-v4.sqlite` 账本原子原地迁移，且不修改你现有的 `~/.codex` 或宿主全局配置。
 
 ---
 

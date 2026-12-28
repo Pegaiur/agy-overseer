@@ -65,7 +65,7 @@ if (-not (Test-Path $manifest)) {
 
    > “打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”
 
-   看到看板正常打开且列出可用 Worker（含 Codex/Hermes 状态），即表示安装完成（首次安装时历史项目列表为空属正常）。
+   看到看板正常打开且列出可用 Worker 即表示安装完成（默认 4 槽含 AGY 与 Codex，Hermes 需按需在 `workers.json` 配置后探测；首次安装时历史项目列表为空属正常）。
 
 ---
 
@@ -86,7 +86,7 @@ if (-not (Test-Path $manifest)) {
    - 如 `%TEMP%\agy-overseer-worktrees` 下仍有尚未合入主仓的临时工作树，请另行单独备份（工作树目录与 `PLUGIN_DATA` 物理分离，不包含在数据目录备份内）。
 4. **整目录替换正式插件并执行只读自检**：
    - 删除旧的 `%USERPROFILE%\.gemini\config\plugins\agy-overseer`（**严禁删除 `PLUGIN_DATA`**，保留原账本、产物与 `workers.json`）；
-   - 按第 2 节校验并解压 `v5.0.0` 发行包至 `%USERPROFILE%\.gemini\config\plugins\`，核验 `agy-overseer\plugin.json` 直接存在；
+   - 按第 2 节校验并解压目标 `v5.x` 发行包至 `%USERPROFILE%\.gemini\config\plugins\`，核验 `agy-overseer\plugin.json` 直接存在；
    - 在 Desktop 重新启用 **AGY Overseer**，执行只读自检：`overseer_open_board` + `overseer_query(view:"projects", includeWorkers:true)`（或直接发提示：*“打开 OVSR 看板，看看哪些 Worker 可用，先不派任务。”*），核对历史项目/案例、Worker 状态与 `workerWarnings`。
 5. **回退红线（严禁只换回旧插件！）**：
    - **回退到 `v4.4.x` 必须配套还原升级前的 `PLUGIN_DATA` 完整快照**（停用 v5 插件并确认 v5 Sidecar 退出 → 删除 v5 插件目录并解压回 `v4.4.x` → 用第 3 步备份的 `PLUGIN_DATA` 快照整体还原数据目录，严禁只换回旧插件）。
@@ -126,7 +126,7 @@ if (-not (Test-Path $manifest)) {
 | :--- | :--- |
 | 插件未出现在 Installed 页面或无法加载 | 确认下载的是 `agy-overseer-v<version>-win-local.zip`（非 Source code ZIP），且解压路径直接为 `plugins\agy-overseer\plugin.json`（未多套一层 `agy-overseer\` 目录）。 |
 | 启动报 `NODE_UNSUPPORTED` / `SQLITE_UNAVAILABLE` | 在终端执行 `node -v`，确认系统 `PATH` 中的 Node.js 版本 `>= 22.13.0`（支持内置 `node:sqlite`）。 |
-| 升级后启动报 `legacy_sidecar_active` / `BUSY` | 旧版 v4 Sidecar 仍在后台运行；停用旧插件并完全重启 Antigravity Desktop，确认旧后台退出后重试。 |
+| 启动或派发报 `BUSY`（含 `legacy_sidecar_active`） | 结合当前操作、返回消息、可用的 `reason` 与冲突标识（如 `conflictingCaseIds` / `conflictingRunIds`）排查：① 旧版 v4 或当前实例启动冲突（如 `legacy_sidecar_active`，部分重复启动路径可能无 `reason`）：旧版冲突先停用旧插件并确认后台退出，当前实例重复启动则待后台就绪或重启 Antigravity Desktop 后重试；② 同检出写锁冲突：等待活跃写任务完成，或经用户明确确认后使用 `worktree` 隔离；③ 会话/记忆互斥（如 `session_busy` / `memory_busy`）：等待在途运行结束；若仅剩 `unknown` 占位，须先人工确认对应进程已停稳，再按原 `runId` 与最新 `expectedRevision` 显式执行 `release`。 |
 | 替换或卸载时提示文件被占用 | 先在 Installed 页面停用插件，或完全退出 Antigravity Desktop 后重试。 |
 | Codex / Hermes 显示不可用 | 确认已安装并登录对应 CLI（Codex 可通过 `CODEX_CLI_PATH` 或 `PATH` 定位；Hermes 支持 `HERMES_CLI_PATH` 或 `PATH`，且需在 `workers.json` 配置槽位或预设）。若因冷启动较慢报 `ETIMEDOUT`，可在 `workers.json` 顶层调高 `probeTimeoutMs`（或设环境变量 `OVSR_DRIVER_PROBE_TIMEOUT_MS`，上限 `60000` ms）。 |
 | 修改 `workers.json` 后出现 `workerWarnings` | 参阅 [Worker 配置手册](./plugin/skills/overseer/workers-config.md) 的告警排障表；如需恢复默认 4 档，先备份再将 `PLUGIN_DATA\workers.json` 移走即可。 |

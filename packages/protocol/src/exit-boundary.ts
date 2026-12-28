@@ -246,14 +246,18 @@ export function normalizeProtocolSuggestedActions(
 }
 
 /**
- * 精确建议动作表（按 class 再按 reason，去重 <=3，有未释放 unknown 先插 release 再截断）：
+ * 精确建议动作表（按 caseState / class / reason，去重 <=3，有未释放 unknown 先插 release 再截断）：
+ * - caseState === 'closed' -> 有未释放 unknown 时仅 release，否则 []
  * - converged / review_approved -> close, resume:rework
  * - 其他 converged -> close, resume
- * - fault / interrupted -> resume, close
- * - needs_ruling / 返工争议、无变化、缺 outcome、盲审或多人 ask_human -> resume:rework, resume:review, close
- * - needs_ruling / review_incomplete, review_unverified -> resume:review, close
- * - needs_ruling / actionError -> rework 阶段同返工争议, review 阶段同未验证, 其余 resume, close
- * - needs_ruling / blind_review_pending -> ready_to_publish 时 resume:publish, close，否则 resume, close
+ * - fault / review_incomplete -> resume, resume:review, close
+ * - 其他 fault / interrupted -> resume, close
+ * - needs_ruling / write_delivery_unverified -> resume:retry, close
+ * - needs_ruling / 返工争议、无变化、缺 outcome、返工完成、盲审或多人 ask_human -> resume:rework, resume:review, close
+ * - needs_ruling / review_incomplete -> resume, resume:review, close
+ * - needs_ruling / review_unverified -> resume:review, close
+ * - needs_ruling / invalid_action, action_parse_incomplete -> rework 阶段同返工争议, review 阶段同 review_unverified, 其余 resume, close
+ * - needs_ruling / blind_review_pending -> blindReadyToPublish 为 true 时 resume:publish, close，否则 resume, close
  * - 其余 -> resume, close
  */
 export function computeProtocolSuggestedActions(input: {

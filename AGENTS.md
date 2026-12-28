@@ -32,6 +32,8 @@
 | [drivers.md](docs/specs/drivers.md) | 驱动注册表、公共 ACP、`agy-acp`、图片/Wire 用量、`worktrees`/`ReviewBasis` 三态、统一 `source-context` 与投递记账 | 修改驱动能力/ACP 协议、`agy-acp`、`worktrees`、`source-context` 或 Sidecar 派发装配前必读 |
 | [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审隔离、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
 
+> **防腐铁律**：契约变更须原位更新对应 Spec 正文并淘汰被取代旧句，文末 `## 变更决策与待偿债务` 仅保留取舍理由/防回退坑与未偿债务，不堆砌施工流水账。
+
 ## 轻量文档准入（Tier 0 / 1 / 2）
 
 - **需求入口**：尚未立项的新需求、痛点与延后想法统一记入 [docs/inbox.md](docs/inbox.md)（仅分 `待办` / `暂缓`，不维护现状副本，立项转入 Plan 或完工即删）。
@@ -98,7 +100,7 @@ agy-overseer/
 │   ├── sidecar/              # @ovsr/sidecar（CaseEngine / SidecarService / peer-inline / entry & bin）
 │   ├── mcp/                  # @ovsr/mcp（stdio MCP Server / wait / submit_wait / peer-server / entry & bin）
 │   └── ui/                   # @ovsr/ui（React 19 最小渲染层 + 纯 .ts 逻辑内核，独立 browser tsconfig）
-├── scripts/                  # build.ts / ui-preview.ts / release.ts / version.ts / zip.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
+├── scripts/                  # build.ts / check-capacity.ts / ui-preview.ts / release.ts / version.ts / zip.ts / refresh-next.ts / install-release.ts / local-install-*.ts / live.ts / replica-audit.ts / takeover-rehearsal.ts
 └── tests/                    # architecture / unit / integration / system / live / support
 ```
 
@@ -115,7 +117,7 @@ pnpm run test:all       # 全量离线测试（architecture + unit + integration
 pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
 pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
-pnpm run verify         # 串联 typecheck → version:check → test → build 完整校验
+pnpm run verify         # 串联 typecheck → version:check → test → build（仅含架构/单测，不含 integration/system；完整校验跑 pnpm run test:all）
 node scripts/release.ts # 组装并校验正式通道 ZIP（本地刷新不绑定发版）
 node scripts/refresh-next.ts [--apply]    # 物理隔离 next 通道本机刷新（默认干跑；运行入口变更建议维护窗口停用/重开）
 node scripts/install-release.ts [--apply] # 物理隔离正式通道本机刷新（仅消费已验包 ZIP，默认干跑；不绑定升版/发版，运行入口变更建议维护窗口停用/重开）

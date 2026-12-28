@@ -11,7 +11,7 @@ Thank you for your interest in contributing to **AGY Overseer (OVSR)**!
 ### Prerequisites
 - **Node.js `>= 22.18.0`** for development & CI (runs `.ts` files directly via native unflagged TypeScript Type Stripping, plus built-in `node:sqlite` and `node:test`).
   - *Note: Prebuilt end-user static release bundles target **Node.js `>= 22.13.0`** with zero runtime `node_modules`.*
-- **pnpm** (matching `packageManager` in `package.json`, currently `pnpm@11.28.5`)
+- **pnpm** (matching `package.json#packageManager`)
 - **Platform scope for tests**: `pnpm run test:portable` runs cross-platform pure unit tests (`@ovsr/protocol` + `@ovsr/ui`) on any OS; the full offline suite (`pnpm run test:all`, including Windows bundle/system E2E tests) targets Windows without requiring Antigravity Desktop; isolated live checks (`pnpm run live`) require Windows with local CLIs configured.
 
 ### Core Commands
@@ -25,6 +25,9 @@ pnpm run typecheck
 
 # Verify version sync across root package.json, @ovsr/protocol, plugin/plugin.json, and all 7 subpackages
 pnpm run version:check
+
+# Non-blocking pre-edit single-file line capacity check (pass paths or default to current diff)
+pnpm run check:capacity
 
 # 4 offline test tiers:
 pnpm run test:spec       # Living spec index, active plan/notes, and path/link guards (specs, AGENTS.md, inbox.md)
@@ -41,11 +44,14 @@ pnpm run ui:preview
 # Assemble verified release ZIP + .sha256 in dist/release/ (release profile)
 pnpm run release
 
-# Run full offline verification gate (typecheck -> version:check -> test -> build)
+# Run quick offline gate (typecheck -> version:check -> test -> build; excludes integration/system — run pnpm run test:all for full verification)
 pnpm run verify
 
 # Side-by-side local refresh for the isolated next channel (dry-run by default)
 node scripts/refresh-next.ts [--apply]
+
+# Local refresh for the official release channel from a verified ZIP (dry-run by default; decoupled from version bumps/releases)
+node scripts/install-release.ts [--apply]
 
 # Isolated live integration checks (Windows, next profile only, excluded from CI)
 pnpm run live
