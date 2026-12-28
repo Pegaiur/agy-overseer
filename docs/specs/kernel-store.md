@@ -1,6 +1,6 @@
 # kernel-store — 协议核心、SQLite 4 表账本与进程停稳契约
 
-> 覆盖域：核心错误码与封闭 14 字段错误分支、`canonicalIntent` / `ProtocolExitFact` / `ProtocolExitEnvelope`、`overseer-v4.sqlite`（`user_version = 5`）4 表 `STRICT` Schema 与 10 索引、单事务 `BEGIN IMMEDIATE` + `SAVEPOINT ovsr_advance_sp`、`visibility.ts` 单一盲审过滤、`return_holds_json`、统一 4 态写锁诊断与 `unknown`/`release`、`recover()`、8s 停稳、环境清洗、`.done` 信号与 `IpcClient` 重连边界。
+> 覆盖域：核心错误码与封闭 14 字段错误分支、`canonicalIntent` / `ProtocolExitFact` / `ProtocolExitEnvelope`、`overseer-v4.sqlite`（`user_version = 5`）4 表 `STRICT` Schema 与 10 索引、单事务 `BEGIN IMMEDIATE` + `SAVEPOINT ovsr_advance_sp`、`visibility.ts` Worker 侧盲审隔离与外部轻提示、`return_holds_json`、统一 4 态写锁诊断与 `unknown`/`release`、`recover()`、8s 停稳、环境清洗、`.done` 信号与 `IpcClient` 重连边界。
 
 ## 边界红线
 
@@ -144,7 +144,7 @@
 | 仓外零 `node_modules` 静态包 `dispatch -> query -> wait` 闭环 | `scripts/build.ts#buildAll`、`packages/mcp/src/entry.ts#createMcpServer` | `tests/system/gate1-crash-and-bundle.test.ts` |
 | `legacy-compat.ts` 读边界兼容（`<= 80` 行硬上限） | `packages/protocol/src/legacy-compat.ts#upgradeLegacyExitFactToProtocol` | `tests/unit/protocol/protocol-w1a.test.ts` |
 
-### 7. 多成员 `SAVEPOINT ovsr_advance_sp`、单一盲审过滤与 `return_holds_json` 事务不变量（W3）
+### 7. 多成员 `SAVEPOINT ovsr_advance_sp`、Worker 侧盲审隔离与 `return_holds_json` 事务不变量（W3）
 
 - **单事务 + `SAVEPOINT ovsr_advance_sp` 边界**：外层 `BEGIN IMMEDIATE` 结算 Run 终态、释放写锁、落盘 reply/delivery、执行 `planAdvance` 与广播写入；仅后继预留包入 `SAVEPOINT ovsr_advance_sp`，遇可恢复错误（`BUSY`/`REQUEST_CONFLICT`/`budget_exhausted`/`return_hold_insufficient`）局部回滚消除半批 Run/孤儿帖/部分扣款，同时保留已成立交付与广播并切入 `waiting`；`publishBroadcastAndReserveTx` 与 `reserveCaseRunsTx` / `reserveInlinePeerAskTx` 各自使用独立原子事务。
 - **`visibility.ts` Worker 侧盲审隔离与外部轻提示**：`buildBlindVisibilityContext(db, caseId, caseState)` 强制复用既有 `caseState`（零逐案 `SELECT state` SQL），分离全案未广播集 `unpublishedSolicitIds`（经 `checkRunEligibleForWorkerSource` 与 `isPostVisibleToWorker` 供 Worker 侧显式隔离）与当前未 superseded 盲 Q 进度态（`closed` 恒清零外部 `blindReviewPending`/`blockingBlind`）；删除外部死透传过滤器；`packages/store/src/gather-broadcast.ts` 统一事务内零活跃直接 Run 核查、原席位最新回复筛选与 `gather` 广播构造（`resumeCaseTx(publish)`、`publishBroadcastAndReserveTx` 与 `planGatherStageAdvance` 三路同源）。

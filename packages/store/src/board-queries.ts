@@ -540,7 +540,7 @@ export function queryBoardRunDetailRead(
   };
 }
 
-/** 看板 Case 详情查询（{ caseId, afterPostId?, limit? }）：成员剥离敏感键、runs 经双重遮罩清洗、posts 升序分页。 */
+/** 看板 Case 详情查询（{ caseId, afterPostId?, limit? }）：成员剥离敏感键、runs 经临时线程清洗、posts 升序分页。 */
 export function queryBoardCaseDetailRead(
   db: SqliteDatabaseLike,
   caseId: string,

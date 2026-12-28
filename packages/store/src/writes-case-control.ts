@@ -215,7 +215,7 @@ export function pauseCaseTx(
   });
 }
 
-/** 单事务关闭 Case（需无活跃在途 Run 且无未释放 unknown 占位，关闭时释放空闲 owner_case_id）。 */
+/** 单事务关闭 Case（single 有在途 Run 时拒绝闭案；全模板均须无未释放 unknown 占位；关闭时释放空闲 owner_case_id）。 */
 export function closeCaseTx(
   db: SqliteDatabaseLike,
   input: CloseCaseInput,

@@ -1,4 +1,4 @@
-// packages/store/src/queries-views-extra.ts — artifact 读盘前盲审切片与 reconcile 目标核验（从 queries-views.ts 拆出以保持 <=800 行）
+// packages/store/src/queries-views-extra.ts — artifact 路径授权切片与 reconcile 目标核验（从 queries-views.ts 拆出以保持 <=800 行）
 
 import fs from 'node:fs';
 import {
@@ -31,7 +31,7 @@ export interface QueryArtifactInput {
   readonly viewer?: VisibilityViewer;
   /** 可选归档根目录约束：提供时严格锚定产物路径在 runsDir 内并拒绝符号链接逃逸。 */
   readonly runsDir?: string;
-  /** 可选自定义磁盘读取器（用于测试验证盲审拦截绝不触发读盘）。 */
+  /** 可选自定义磁盘读取器（用于测试验证路径授权与符号链接边界不误读越界文件）。 */
   readonly readFileBytes?: (filePath: string) => Uint8Array;
 }
 
@@ -51,7 +51,7 @@ export interface QueryArtifactViewResult {
 
 /**
  * view='artifact'：支持 runId 或 postId 二选一、UTF-8 字节分页（offset 默认 0、limit 默认 4096、范围 4..65536）；
- * 严守硬不变量：在磁盘读取前先经单一盲审过滤器拦截，屏蔽态绝不触发文件 I/O！
+ * 严守路径授权与符号链接边界（外部查询不设盲审硬锁，Worker 侧盲审隔离由 visibility.ts 单独守卫）。
  */
 export function queryArtifactView(
   db: SqliteDatabaseLike,

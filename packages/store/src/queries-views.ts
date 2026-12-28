@@ -189,12 +189,12 @@ export interface CompactRunListItem {
   readonly endedAt: string | null;
 }
 
-/** view='list' full 专属投影：在盲审过滤后的 RunStatusView 上附加所属 Case 创建归属，不改动共享 RunStatusView。 */
+/** view='list' full 专属投影：在 RunStatusView（外部排除临时轮 threadId）上附加所属 Case 创建归属，不改动共享 RunStatusView。 */
 export type FullRunListItem = (RunStatusView & { readonly threadId?: string }) & {
   readonly conversationId: string | null;
 };
 
-/** view='list'：支持 projectId / projectPath 多维度过滤、compact 6144B 缩页重算游标、盲审过滤。 */
+/** view='list'：支持 projectId / projectPath 多维度过滤、compact 6144B 缩页重算游标、外部按 threadId 过滤排除临时轮。 */
 export function queryListRunsView(
   db: SqliteDatabaseLike,
   options: QueryListRunsOptions = {},
@@ -648,7 +648,7 @@ export function queryCaseStatusView(
   };
 }
 
-/** view='detail'：经盲审过滤的完整 Run + 项目元数据。 */
+/** view='detail'：完整 Run + 项目元数据（外部视图剥离生效临时轮 threadId 与 codex-thread: 键）。 */
 export function queryRunDetailView(
   db: SqliteDatabaseLike,
   runId: string,

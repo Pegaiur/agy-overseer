@@ -229,7 +229,7 @@ export function mergeResultWithForcedUnknownDiagnostics(
   return merged;
 }
 
-/** 将 Run 终态收口为可读中文终态文案（盲审未公开屏蔽仍由 visibility.ts 读层统一覆盖）。 */
+/** 将 Run 终态收口为可读中文终态文案（外部视图不再因盲审覆盖 activityText）。 */
 export function formatTerminalRunActivityText(
   status: TerminalRunStatus,
   adapter: string,

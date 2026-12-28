@@ -113,7 +113,7 @@ interface ActiveConflictRow {
 }
 
 /**
- * 参照 workspace-locks.ts 分类未释放冲突行（仅在非盲审隐藏分支调用）：
+ * 参照 workspace-locks.ts 分类未释放冲突行：
  * - 含任一非 unknown 活跃运行（starting/running/stopping） -> next: 'wait'；
  * - 全部冲突行均为未释放 unknown 占位（无活跃运行且无其他异常终态） -> next: 'release'；
  * - 其余混合/遗留异常态 -> next: 'query_status'。
@@ -195,7 +195,7 @@ export function checkSessionAndMemoryConflicts(
     }
 
     // 2. 活跃或未释放 Run（released_at IS NULL；临时 ephemeral 轮按隔离语义不抢占持久线程归属）
-    // 合并同一请求项在 session_key 与全部候选 threadId 命中的所有冲突行，统一做盲审隐藏与活跃/纯 unknown 分类
+    // 合并同一请求项在 session_key 与全部候选 threadId 命中的所有冲突行，统一做活跃/纯 unknown 分类
     type SessionConflictRow = {
       id: string;
       case_id: string;
@@ -382,7 +382,7 @@ export function checkSessionAndMemoryConflicts(
       }
 
       for (const oc of casesToInspect) {
-        // 3a. 成员名册声明保护（同案仅检查异成员；未公开盲审保护下的名册成员抑制关联与敏感键回显）
+        // 3a. 成员名册声明保护（同案仅检查异成员）
         const members = parseJsonArray<Record<string, unknown>>(oc.members_json);
         for (const m of members) {
           const mId = typeof m['id'] === 'string' ? m['id'] : undefined;

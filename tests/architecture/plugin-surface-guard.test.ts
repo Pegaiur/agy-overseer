@@ -362,6 +362,8 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
     { label: '区分历史登记项目', token: '历史登记项目列表' },
     { label: '同仓兄弟会话线索', token: 'conflictingCaseIds' },
     { label: '兄弟会话归属边界', token: 'conversationId' },
+    { label: '共享 Sidecar 活跃预检', token: 'includeActivity:true' },
+    { label: '盲审未公开轻提示边界', token: 'blindReviewPending:false' },
   ];
 
   for (const item of requiredSnippets) {

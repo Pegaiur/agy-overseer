@@ -82,7 +82,7 @@ function validateSidecarQueryLimit(view: QueryViewName, rawLimit: unknown): void
   }
 }
 
-/** 统一处理全部 10 个 overseer_query 视图（共用声明式视图参数白名单、全出口盲审过滤、热读 workers.json 与离线 reconcile）。 */
+/** 统一处理全部 10 个 overseer_query 视图（共用声明式视图参数白名单、生效临时轮脱敏、热读 workers.json 与离线 reconcile）。 */
 export async function handleFullQueryView(params: {
   readonly input: Record<string, unknown>;
   readonly actor?: Readonly<Record<string, unknown>>;

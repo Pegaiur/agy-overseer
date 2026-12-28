@@ -388,7 +388,7 @@ function DeliveryAttemptCard({
   );
 }
 
-/** Case 详情概览区的「交付摘要」区（仅在存在交付或盲审交付屏蔽时渲染）。 */
+/** Case 详情概览区的「交付摘要」区（按 summary.hasAnyDelivery 渲染）。 */
 export function CaseDeliverySummarySection({
   summary,
   onSelectRun,
