@@ -72,16 +72,8 @@ async function probeRuntime(
   signal?: AbortSignal,
 ): Promise<SidecarRuntimeInfo | null> {
   if (signal?.aborted) throw makeAbortedLaunchError();
-  let state: SidecarRuntimeInfo | null;
-  try {
-    state = readRuntimeState(layout.runtimeStatePath);
-  } catch (err) {
-    // 遇越代 ipcMajor !== 4 或运行态损坏，必须 Fail-Closed 向上抛错，绝不静默覆盖
-    if (err instanceof ContractError && err.code === ERROR_CODES.SIDECAR_PROTOCOL) {
-      throw err;
-    }
-    return null;
-  }
+  // 仅 ENOENT 由 readRuntimeState 返回 null；磁盘读错（SIDECAR_UNAVAILABLE）与损坏/越代（SIDECAR_PROTOCOL）一律 Fail-Closed 向上抛错，零 spawn
+  const state = readRuntimeState(layout.runtimeStatePath);
   if (!state) return null;
 
   if (state.profile !== layout.profile) {

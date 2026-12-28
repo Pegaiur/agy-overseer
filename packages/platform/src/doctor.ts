@@ -8,7 +8,7 @@ import {
   OVERSEER_VERSION,
   parseWorkersConfig,
 } from '@ovsr/protocol';
-import { IpcClient, readRuntimeState } from './ipc.ts';
+import { IpcClient, inspectRuntimeState } from './ipc.ts';
 import type { RuntimeLayout } from './layout.ts';
 
 const MAX_WORKERS_CONFIG_BYTES = 1024 * 1024;
@@ -91,21 +91,33 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
       : `PLUGIN_DATA 尚未初始化（首次启动时按需创建）：${options.layout.pluginDataDir}`,
   });
 
-  try {
-    const state = readRuntimeState(options.layout.runtimeStatePath);
-    if (!state) {
-      checks.push({
-        name: 'sidecar-ipc',
-        status: 'skipped',
-        detail: '当前未发现活跃 Sidecar 运行态文件。',
-      });
-    } else if (state.profile !== options.layout.profile) {
-      throw new ContractError(
-        ERROR_CODES.INSTANCE_MISMATCH,
-        `运行态文件属于 ${state.profile} 通道，与当前诊断通道 ${options.layout.profile} 不匹配，已拒绝跨通道探测。`,
-        { details: { expectedProfile: options.layout.profile, actualProfile: state.profile } },
-      );
-    } else {
+  const inspection = inspectRuntimeState(options.layout.runtimeStatePath);
+  if (inspection.status === 'absent') {
+    checks.push({
+      name: 'sidecar-ipc',
+      status: 'skipped',
+      detail: '当前未发现活跃 Sidecar 运行态文件。',
+    });
+  } else if (
+    inspection.status === 'unreadable' ||
+    inspection.status === 'io_error' ||
+    inspection.status === 'corrupt' ||
+    inspection.status === 'incompatible'
+  ) {
+    checks.push({
+      name: 'sidecar-ipc',
+      status: 'fail',
+      detail: inspection.message,
+    });
+  } else if (inspection.runtime.profile !== options.layout.profile) {
+    checks.push({
+      name: 'sidecar-ipc',
+      status: 'fail',
+      detail: `运行态文件属于 ${inspection.runtime.profile} 通道，与当前诊断通道 ${options.layout.profile} 不匹配，已拒绝跨通道探测。`,
+    });
+  } else {
+    const state = inspection.runtime;
+    try {
       const client = new IpcClient({
         host: state.host,
         port: state.port,
@@ -119,16 +131,16 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
         status: 'ok',
         detail: `Sidecar 健康在线（pid=${health.pid}, instanceId=${health.instanceId}, ipcMajor=${health.ipcMajor}）。`,
       });
+    } catch (err) {
+      const isFailClosed =
+        err instanceof ContractError &&
+        (err.code === ERROR_CODES.SIDECAR_PROTOCOL || err.code === ERROR_CODES.INSTANCE_MISMATCH);
+      checks.push({
+        name: 'sidecar-ipc',
+        status: isFailClosed ? 'fail' : 'warn',
+        detail: err instanceof Error ? err.message : String(err),
+      });
     }
-  } catch (err) {
-    const isFailClosed =
-      err instanceof ContractError &&
-      (err.code === ERROR_CODES.SIDECAR_PROTOCOL || err.code === ERROR_CODES.INSTANCE_MISMATCH);
-    checks.push({
-      name: 'sidecar-ipc',
-      status: isFailClosed ? 'fail' : 'warn',
-      detail: err instanceof Error ? err.message : String(err),
-    });
   }
 
   if (typeof options.workersConfigPath === 'string' && options.workersConfigPath.trim().length > 0) {

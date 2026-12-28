@@ -1,6 +1,5 @@
 // packages/platform/src/ipc.ts — 统一有界 HTTP IPC 客户端（严格校验 ipcMajor === 4、instanceId 与 profile，明确未投递单次重连、写后绝不重投）
 
-import fs from 'node:fs';
 import http from 'node:http';
 import type { Socket } from 'node:net';
 import {
@@ -41,59 +40,17 @@ export type {
   SidecarRuntimeInfo,
 };
 
+export {
+  inspectRuntimeState,
+  readRuntimeState,
+  type RuntimeStateFsLike,
+  type RuntimeStateInspection,
+} from './runtime-state.ts';
+
 export const INSTANCE_ID_HEADER = 'x-ovsr-instance-id' as const;
 export const PROFILE_HEADER = 'x-ovsr-profile' as const;
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-
-/** 读取并结构校验磁盘上的 Sidecar 运行态文件；不存在返回 null，损坏或越代直接 Fail-Closed。 */
-export function readRuntimeState(runtimeStatePath: string): SidecarRuntimeInfo | null {
-  if (!fs.existsSync(runtimeStatePath)) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fs.readFileSync(runtimeStatePath, 'utf8'));
-  } catch (cause) {
-    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 运行态文件 JSON 解析失败。', {
-      cause,
-    });
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 运行态文件格式非法。');
-  }
-  const raw = parsed as Record<string, unknown>;
-  if (raw['ipcMajor'] !== IPC_MAJOR) {
-    throw new ContractError(
-      ERROR_CODES.SIDECAR_PROTOCOL,
-      `不兼容的 Sidecar ipcMajor：期望 ${IPC_MAJOR}，实际 ${String(raw['ipcMajor'])}。`,
-      { details: { expected: IPC_MAJOR, actual: raw['ipcMajor'] } },
-    );
-  }
-  if (
-    typeof raw['host'] !== 'string' ||
-    typeof raw['port'] !== 'number' ||
-    !Number.isInteger(raw['port']) ||
-    raw['port'] <= 0 ||
-    typeof raw['pid'] !== 'number' ||
-    typeof raw['instanceId'] !== 'string' ||
-    raw['instanceId'].length === 0 ||
-    !isPluginProfile(raw['profile']) ||
-    typeof raw['version'] !== 'string' ||
-    typeof raw['startedAt'] !== 'string'
-  ) {
-    throw new ContractError(ERROR_CODES.SIDECAR_PROTOCOL, 'Sidecar 运行态文件缺少必需字段。');
-  }
-
-  return {
-    host: raw['host'],
-    port: raw['port'],
-    pid: raw['pid'],
-    instanceId: raw['instanceId'],
-    ipcMajor: raw['ipcMajor'],
-    profile: raw['profile'],
-    version: raw['version'],
-    startedAt: raw['startedAt'],
-  };
-}
 
 function assertBaseProtocolEnvelope(payload: unknown): Record<string, unknown> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {

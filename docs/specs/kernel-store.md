@@ -149,7 +149,7 @@
 - **单事务 + `SAVEPOINT ovsr_advance_sp` 边界**：外层 `BEGIN IMMEDIATE` 结算 Run 终态、释放写锁、落盘 reply/delivery、执行 `planAdvance` 与广播写入；仅后继预留包入 `SAVEPOINT ovsr_advance_sp`，遇可恢复错误（`BUSY`/`REQUEST_CONFLICT`/`budget_exhausted`/`return_hold_insufficient`）局部回滚消除半批 Run/孤儿帖/部分扣款，同时保留已成立交付与广播并切入 `waiting`；`publishBroadcastAndReserveTx` 与 `reserveCaseRunsTx` / `reserveInlinePeerAskTx` 各自使用独立原子事务。
 - **`visibility.ts` Worker 侧盲审隔离与外部轻提示**：`buildBlindVisibilityContext(db, caseId, caseState)` 强制复用既有 `caseState`（零逐案 `SELECT state` SQL），分离全案未广播集 `unpublishedSolicitIds`（经 `checkRunEligibleForWorkerSource` 与 `isPostVisibleToWorker` 供 Worker 侧显式隔离）与当前未 superseded 盲 Q 进度态（`closed` 恒清零外部 `blindReviewPending`/`blockingBlind`）；删除外部死透传过滤器；`packages/store/src/gather-broadcast.ts` 统一事务内零活跃直接 Run 核查、原席位最新回复筛选与 `gather` 广播构造（`resumeCaseTx(publish)`、`publishBroadcastAndReserveTx` 与 `planGatherStageAdvance` 三路同源）。
 - **`return_holds_json` 防双退不变量**：`ask_peer` 原子预扣 `N+1` 并登记 `return_holds_json[askPostId]=1`；`ask_return` 消耗 hold 不二次扣款，发送前失败恢复 hold 且幂等防双退；轮内 `peer-ask` 仅扣 1 预算且不写 `returnHold`。
-- **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 与 `packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard` 为全仓唯二动态 `await import('node:sqlite')` 入口；`run-mcp.mjs`（含 `peer-server.ts`）与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
+- **动态加载与零泄漏**：`packages/store/src/index.ts#openStore` 与 `packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard` 为生产 Store 路径唯二动态 `await import('node:sqlite')` 入口；`run-mcp.mjs`（含 `peer-server.ts`）与 `@ovsr/protocol` / `@ovsr/ui` 零接触 SQLite。
 
 ### 8. Sidecar HTTP IPC 原子排空与 5 态 `overseer_wait` 契约（W1B）
 

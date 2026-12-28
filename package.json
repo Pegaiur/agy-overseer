@@ -40,7 +40,8 @@
     "test:spec": "node --test \"tests/architecture/spec-guard.test.ts\"",
     "test:portable": "node --test \"tests/unit/protocol/**/*.test.ts\" \"tests/unit/ui/**/*.test.ts\"",
     "test": "node --test \"tests/architecture/**/*.test.ts\" \"tests/unit/**/*.test.ts\"",
-    "test:all": "node --test \"tests/architecture/**/*.test.ts\" \"tests/unit/**/*.test.ts\" \"tests/integration/**/*.test.ts\" \"tests/system/**/*.test.ts\""
+    "test:all": "node --test \"tests/architecture/**/*.test.ts\" \"tests/unit/**/*.test.ts\" \"tests/integration/**/*.test.ts\" \"tests/system/**/*.test.ts\"",
+    "verify": "pnpm run typecheck && pnpm run version:check && pnpm test && pnpm run build"
   },
   "devDependencies": {
     "@ovsr/drivers": "workspace:*",

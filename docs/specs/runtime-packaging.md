@@ -33,7 +33,7 @@
 - 版本与错误契约：`packages/protocol/src/version.ts#OVERSEER_VERSION`、`packages/protocol/src/version.ts#IPC_MAJOR`、`packages/protocol/src/errors.ts#ERROR_CODES`、`packages/protocol/src/errors.ts#ContractError`、`packages/protocol/src/sidecar-error.ts#serializeSidecarError`、`packages/protocol/src/sidecar-error.ts#deserializeSidecarError`
 - 浏览器白名单与工具表：`packages/protocol/src/ui.ts#BOARD_TOOL_NAMES`、`packages/protocol/src/ui.ts#BOARD_EXIT_CLASS_META`、`packages/protocol/src/ui.ts#SUGGESTED_ACTION_LABELS`、`packages/protocol/src/tools.ts#buildCanonicalToolDefinitions`、`packages/protocol/src/tools.ts#HOST_ONLY_TOOL_NAMES`
 - 路径布局与启动守卫：`packages/platform/src/layout.ts#createRuntimeLayout`、`packages/platform/src/layout.ts#assertIsolatedNextDataDir`、`packages/platform/src/layout.ts#decodeLocalPathOrFileUri`、`packages/platform/src/layout.ts#realpathSafe`、`packages/platform/src/startup-guard.ts#assertRuntimeStartupGuards`、`packages/platform/src/startup-guard.ts#parsePluginCliPaths`
-- 统一 IPC、旧版共存守卫与诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/ipc.ts#readRuntimeState`、`packages/platform/src/legacy-sidecar.ts#assertNoActiveLegacySidecar`、`packages/platform/src/legacy-sidecar.ts#drainLegacySidecar`、`packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard`、`packages/platform/src/doctor.ts#runDoctor`
+- 统一 IPC、运行态诊断、内核互斥、旧版共存守卫与诊断：`packages/platform/src/ipc.ts#IpcClient`、`packages/platform/src/runtime-state.ts#inspectRuntimeState`、`packages/platform/src/runtime-state.ts#readRuntimeState`、`packages/platform/src/kernel-mutex.ts#resolveSidecarKernelMutexPath`、`packages/platform/src/kernel-mutex.ts#tryAcquireSidecarKernelMutex`、`packages/platform/src/legacy-sidecar.ts#assertNoActiveLegacySidecar`、`packages/platform/src/legacy-sidecar.ts#drainLegacySidecar`、`packages/store/src/legacy-lock.ts#acquireLegacySidecarLockGuard`、`packages/platform/src/doctor.ts#runDoctor`
 
 ### 服务端双入口与 `@ovsr/ui` React 19 模块
 - 存储与驱动：`packages/store/src/index.ts#openStore`、`packages/drivers/src/registry.ts#createDefaultDriverRegistry`、`packages/drivers/src/agy-acp.ts#createAgyAcpDriver`、`packages/drivers/src/codex-gpt.ts#createCodexGptDriver`、`packages/drivers/src/hermes-acp.ts#createHermesAcpDriver`
@@ -133,7 +133,8 @@ flowchart LR
 
 | 异常场景 | 判定位置 | 返回错误码 | 重试策略 |
 | :--- | :--- | :--- | :--- |
-| 磁盘或响应 `ipcMajor !== 4` | `readRuntimeState` / `startSidecar` / `IpcClient` / `runDoctor` | `SIDECAR_PROTOCOL` | Fail-Closed，严禁覆写或跨代接管 |
+| 磁盘或响应 `ipcMajor !== 4` / 损坏 | `inspectRuntimeState` / `readRuntimeState` / `startSidecar` / `IpcClient` / `runDoctor` | `SIDECAR_PROTOCOL` | Fail-Closed，严禁覆写或跨代接管；`runDoctor` 报 `fail` |
+| 运行态文件磁盘读错（`EPERM`/`EACCES`/`ENOTDIR`/I/O） | `inspectRuntimeState` / `readRuntimeState` / `SidecarLauncher` / `runDoctor` | `SIDECAR_UNAVAILABLE` | Fail-Closed（携带 `details.errorCode`），绝不返回 `null` 或伪装为 `SIDECAR_PROTOCOL`；`SidecarLauncher` 零 spawn，`runDoctor` 报 `fail`（`report.ok === false`） |
 | `instanceId` 或 `profile` 不匹配 | Sidecar HTTP `409` / `SidecarLauncher` / `IpcClient` | `INSTANCE_MISMATCH` | 立即拒收，杜绝跨通道与跨实例串台 |
 | `isWrite: true` 发后断线或超时 | `IpcClient#request` | `WRITE_UNCERTAIN` | `retryable: false`，严禁自动重投 |
 | 同 `PLUGIN_DATA` 并发启动 | `startSidecar` 内核排他端点 | `BUSY` 或安全复用 | 崩溃由内核自动回收，保证单一活跃 Sidecar |
@@ -145,7 +146,7 @@ flowchart LR
 | :--- | :--- |
 | `pnpm typecheck` / `pnpm run version:check` | 三套 `tsconfig` 零错误；根/协议/7 子包/`plugin/plugin.json` 版本与规范 8 键完全同步 |
 | `pnpm run test:portable` / `pnpm test` | `tests/unit/protocol` + `tests/unit/ui` 零 Node I/O；`tests/architecture` AST 分层/无环/CSS/卫生/Spec 守卫含负向自检 |
-| `pnpm run build` / `pnpm run release` / `pnpm test:all` | 输出双静包 + `board.html` + 11 文件单层目录与校验过的发行 ZIP/`.sha256`；全量离线套件强排 `tests/live/` |
+| `pnpm run build` / `pnpm run release` / `pnpm run verify` / `pnpm test:all` | 输出双静包 + `board.html` + 11 文件单层目录与校验过的发行 ZIP/`.sha256`；`verify` 串联 `typecheck` → `version:check` → `test` → `build`；全量离线套件强排 `tests/live/` |
 | `pnpm run live`（隔离实机联调） | 经 `scripts/live.ts --profile=next` 强校验隔离目录后运行 `tests/live/isolated-live-harness.test.ts`，缺驱动诚实跳过不伪造通过 |
 | Gate 0 / Gate 2 / Gate 5 静包闭环 | `tests/system/gate0-bundle-smoke.test.ts`、`tests/system/gate2-bundle-acp.test.ts`、`tests/system/gate5-bundle-11files.test.ts` 实证仓外零 `node_modules` 实启、ACP/`worktrees`/写后不重投、11 文件白名单与 `resources/read` |
 | Gate 6 发行验包与离线副本接管/回退 | `tests/system/gate6-release-and-takeover.test.ts` 实证双 profile ZIP32 打包验包、9 类负向篡改与失败自清理、排空/未释放 `unknown` 门禁/备份/切换/逐字节回退与 `scripts/live.ts` Fail-Closed 守卫 |

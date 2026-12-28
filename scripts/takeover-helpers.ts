@@ -3,12 +3,19 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { ContractError, ERROR_CODES, resolvePluginIdentity, type PluginProfile } from '@ovsr/protocol';
-import { WORKER_ROLE_ENV_KEY, readRuntimeState, realpathSafe } from '@ovsr/platform';
+import {
+  WORKER_ROLE_ENV_KEY,
+  readRuntimeState,
+  realpathSafe,
+  resolveSidecarKernelMutexPath,
+  tryAcquireSidecarKernelMutex,
+} from '@ovsr/platform';
+
+export { resolveSidecarKernelMutexPath };
 
 export interface FileDigestEntry {
   readonly path: string;
@@ -43,61 +50,16 @@ export function pathsOverlap(a: string, b: string): boolean {
   return isPathInsideOrEqual(a, b) || isPathInsideOrEqual(b, a);
 }
 
-/** 计算与 packages/sidecar/src/lock.ts 完全一致的 OS 内核单飞互斥锁端点。 */
-export function resolveSidecarKernelMutexPath(pluginDataDir: string): string {
-  const realDir = realpathSafe(pluginDataDir);
-  const normalized =
-    process.platform === 'win32'
-      ? path.resolve(realDir).replaceAll('\\', '/').toLowerCase()
-      : path.resolve(realDir);
-  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 32);
-  if (process.platform === 'win32') {
-    return `\\\\.\\pipe\\ovsr-sidecar-lock-${hash}`;
-  }
-  if (process.platform === 'linux') {
-    return `\0ovsr-sidecar-lock-${hash}`;
-  }
-  return path.join(realDir, 'sidecar-mutex.sock');
-}
-
 /**
  * 探测指定 pluginDataDir 的 OS 内核排他单飞锁是否正被活跃 Sidecar 持有：
- * - 返回 true：确有运行中 Sidecar 持有该目录内核锁；
+ * - 返回 true：确有运行中 Sidecar 持有该目录内核锁（或遇 EACCES 阻拦）；
  * - 返回 false：无人持有该目录内核锁（目录内的 sidecar-runtime.json 为外部副本拷贝或陈旧残留）。
  */
-export function isSidecarKernelMutexHeld(pluginDataDir: string): Promise<boolean> {
-  const mutexPath = resolveSidecarKernelMutexPath(pluginDataDir);
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    let settled = false;
-
-    const finish = (held: boolean): void => {
-      if (settled) return;
-      settled = true;
-      resolve(held);
-    };
-
-    server.once('error', (err: NodeJS.ErrnoException) => {
-      server.removeAllListeners();
-      try {
-        server.close();
-      } catch {
-        // 忽略关闭错误
-      }
-      if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
-        finish(true);
-        return;
-      }
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-
-    server.listen({ path: mutexPath, exclusive: true }, () => {
-      server.close(() => finish(false));
-    });
-  });
+export async function isSidecarKernelMutexHeld(pluginDataDir: string): Promise<boolean> {
+  const res = await tryAcquireSidecarKernelMutex(pluginDataDir);
+  if (!res.acquired) return true;
+  await res.handle.release();
+  return false;
 }
 
 export function readSidecarLockFile(targetDataDir: string): LockFileSnapshot | null {

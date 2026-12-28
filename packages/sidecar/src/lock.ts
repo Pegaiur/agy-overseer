@@ -2,7 +2,6 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import {
   ContractError,
@@ -13,19 +12,20 @@ import {
 import {
   IpcClient,
   readRuntimeState,
+  resolveSidecarKernelMutexPath,
+  tryAcquireSidecarKernelMutex,
+  type KernelMutexHandle,
   type RuntimeLayout,
   type SidecarRuntimeInfo,
 } from '@ovsr/platform';
+
+export { resolveSidecarKernelMutexPath, type KernelMutexHandle };
 
 export interface LockFilePayload {
   readonly pid: number;
   readonly instanceId: string;
   readonly profile?: PluginProfile;
   readonly createdAt: string;
-}
-
-export interface KernelMutexHandle {
-  release(): Promise<void>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -142,63 +142,6 @@ async function probeExistingSidecar(layout: RuntimeLayout): Promise<SidecarRunti
   }
 }
 
-function resolveKernelMutexPath(pluginDataDir: string): string {
-  const normalized =
-    process.platform === 'win32'
-      ? path.resolve(pluginDataDir).replaceAll('\\', '/').toLowerCase()
-      : path.resolve(pluginDataDir);
-  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 32);
-  if (process.platform === 'win32') {
-    return `\\\\.\\pipe\\ovsr-sidecar-lock-${hash}`;
-  }
-  if (process.platform === 'linux') {
-    return `\0ovsr-sidecar-lock-${hash}`;
-  }
-  return path.join(pluginDataDir, 'sidecar-mutex.sock');
-}
-
-function tryAcquireKernelMutex(mutexPath: string): Promise<KernelMutexHandle | null> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    let settled = false;
-
-    const onError = (err: NodeJS.ErrnoException) => {
-      if (settled) return;
-      settled = true;
-      server.removeAllListeners();
-      try {
-        server.close();
-      } catch {
-        // 忽略关闭错误
-      }
-      if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
-        resolve(null);
-        return;
-      }
-      reject(err);
-    };
-
-    server.once('error', onError);
-    server.listen({ path: mutexPath, exclusive: true }, () => {
-      if (settled) return;
-      settled = true;
-      server.off('error', onError);
-      server.unref();
-
-      let released = false;
-      resolve({
-        async release() {
-          if (released) return;
-          released = true;
-          await new Promise<void>((done) => {
-            server.close(() => done());
-          });
-        },
-      });
-    });
-  });
-}
-
 export async function acquireSingleFlightLock(
   layout: RuntimeLayout,
   instanceId: string,
@@ -208,14 +151,13 @@ export async function acquireSingleFlightLock(
   | { readonly acquired: false; readonly existing: SidecarRuntimeInfo }
 > {
   fs.mkdirSync(layout.pluginDataDir, { recursive: true });
-  const mutexPath = resolveKernelMutexPath(layout.pluginDataDir);
   const deadline = Date.now() + waitLockTimeoutMs;
 
   while (true) {
     readValidatedRuntimeState(layout);
 
-    const mutex = await tryAcquireKernelMutex(mutexPath);
-    if (mutex) {
+    const mutexResult = await tryAcquireSidecarKernelMutex(layout.pluginDataDir);
+    if (mutexResult.acquired) {
       try {
         readValidatedRuntimeState(layout);
         const lockPayload: LockFilePayload = {
@@ -225,9 +167,9 @@ export async function acquireSingleFlightLock(
           createdAt: new Date().toISOString(),
         };
         writeJsonAtomic(layout.lockPath, lockPayload);
-        return { acquired: true, mutex };
+        return { acquired: true, mutex: mutexResult.handle };
       } catch (err) {
-        await mutex.release();
+        await mutexResult.handle.release();
         throw err;
       }
     }

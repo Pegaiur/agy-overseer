@@ -26,6 +26,7 @@ export {
   INSTANCE_ID_HEADER,
   IpcClient,
   PROFILE_HEADER,
+  inspectRuntimeState,
   readRuntimeState,
   type IpcClientOptions,
   type IpcDeliveryDisposition,
@@ -36,10 +37,18 @@ export {
   type IpcReloadResult,
   type IpcRequestOptions,
   type IpcResponse,
+  type RuntimeStateFsLike,
+  type RuntimeStateInspection,
   type SidecarDiagnosticEntry,
   type SidecarHealthPayload,
   type SidecarRuntimeInfo,
 } from './ipc.ts';
+export {
+  resolveSidecarKernelMutexPath,
+  tryAcquireSidecarKernelMutex,
+  type KernelMutexAcquireResult,
+  type KernelMutexHandle,
+} from './kernel-mutex.ts';
 export type { SidecarUnresolvedSettlementFault } from '@ovsr/protocol';
 
 export {
