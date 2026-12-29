@@ -8,6 +8,7 @@ import {
   assertOptionalConversationId,
   extractActorConversationId,
   inferDispatchDefaultPurpose,
+  isLegacyCompatibleCanonicalIntent,
   normalizeSingleDispatch,
   resolveEffectiveWorkspaceOption,
   type CaseTemplate,
@@ -308,6 +309,7 @@ export function parseSingleDispatchPlan(
     readonly adapterOverride?: string;
     readonly inferredSlotId?: string;
     readonly purposeOverride?: string;
+    readonly allowLegacyMaxRuns?: boolean;
   },
 ): {
   readonly plan: NormalizedSingleDispatch;
@@ -401,7 +403,7 @@ export function parseSingleDispatchPlan(
       assertOptionalConversationId(input['conversationId'], 'conversationId') ??
       extractActorConversationId(actor) ??
       undefined,
-  });
+  }, { allowLegacyMaxRuns: options?.allowLegacyMaxRuns });
 
   const effectiveModel = plan.model ?? (slot?.model ?? undefined);
   const effectiveEffort = plan.thoughtLevel ?? (slot?.effort ?? undefined);
@@ -551,4 +553,49 @@ export function resolveDispatchReplayOverrides(params: {
     ...(canRestoreLegacyDefaultPurpose ? { purposeOverride: 'consult' } : {}),
     ...(replayInferredSlotId ? { inferredSlotId: replayInferredSlotId } : {}),
   };
+}
+
+/** 校验单发同号幂等重放意图（含历史 65..100 与 W1 历史无 members case(start) 忽略 config.maxRuns 兼容）。 */
+export function matchesSingleDispatchReplayIntent(params: {
+  readonly input: Record<string, unknown>;
+  readonly actor?: Readonly<Record<string, unknown>>;
+  readonly storedIntent: string;
+  readonly storedPayload?: Readonly<Record<string, unknown>>;
+  readonly replayOverrides: ReturnType<typeof resolveDispatchReplayOverrides>;
+  readonly legacyConfigMaxRunsCompat?: {
+    readonly hasLiftedConfigMaxRuns: boolean;
+    readonly legacyUnliftedMaxRuns: unknown;
+  };
+}): boolean {
+  const { input, actor, storedIntent, storedPayload, replayOverrides, legacyConfigMaxRunsCompat } = params;
+  const replayParsed = parseSingleDispatchPlan(input, actor, {
+    ...replayOverrides,
+    allowLegacyMaxRuns: true,
+  });
+  if (isLegacyCompatibleCanonicalIntent(storedIntent, replayParsed.plan.canonicalIntent)) {
+    return true;
+  }
+  const storedIntentMeta =
+    storedPayload?.['intent'] &&
+    typeof storedPayload['intent'] === 'object' &&
+    !Array.isArray(storedPayload['intent'])
+      ? (storedPayload['intent'] as Readonly<Record<string, unknown>>)
+      : null;
+  if (
+    !legacyConfigMaxRunsCompat?.hasLiftedConfigMaxRuns ||
+    storedIntentMeta?.['strictMaxRunsIntent'] === true
+  ) {
+    return false;
+  }
+  const legacyInput: Record<string, unknown> = { ...input };
+  if (legacyConfigMaxRunsCompat.legacyUnliftedMaxRuns === undefined) {
+    delete legacyInput['maxRuns'];
+  } else {
+    legacyInput['maxRuns'] = legacyConfigMaxRunsCompat.legacyUnliftedMaxRuns;
+  }
+  const legacyParsed = parseSingleDispatchPlan(legacyInput, actor, {
+    ...replayOverrides,
+    allowLegacyMaxRuns: true,
+  });
+  return isLegacyCompatibleCanonicalIntent(storedIntent, legacyParsed.plan.canonicalIntent);
 }

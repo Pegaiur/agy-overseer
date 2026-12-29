@@ -3,8 +3,9 @@
 import {
   REVIEW_OUTCOMES,
   REWORK_OUTCOMES,
-  type CompiledCaseMember,
+  compileRunTurnSpec,
   type CompiledCasePlan,
+  type CompiledTurnSpec,
   type DeliveredContextMetadata,
   type ImageAttachmentSpec,
   type ProtocolTurnContext,
@@ -108,10 +109,7 @@ function buildStageActionLines(params: {
 }
 
 function buildActionGuide(params: {
-  readonly stage: ProtocolTurnContext['stage'];
-  readonly via?: ProtocolTurnContext['via'];
-  readonly member?: CompiledCaseMember;
-  readonly isBlindTurn: boolean;
+  readonly turnSpec: CompiledTurnSpec;
   readonly isInlineChild: boolean;
   readonly inlinePeerActive: boolean;
   readonly allowedAskTargets: readonly string[];
@@ -120,10 +118,7 @@ function buildActionGuide(params: {
   readonly effectiveAccess?: RunAccess;
 }): { readonly label: string; readonly text: string; readonly deliveredPeerGuide: boolean } | null {
   const {
-    stage,
-    via,
-    member,
-    isBlindTurn,
+    turnSpec,
     isInlineChild,
     inlinePeerActive,
     allowedAskTargets,
@@ -131,6 +126,7 @@ function buildActionGuide(params: {
     hasDeliveredPeerGuide = false,
     effectiveAccess,
   } = params;
+  const { stage, via, blindIsolated: isBlindTurn, allowedActions } = turnSpec;
 
   // 严格优先分流 1：轮内子 Run 仅保留只读答疑与深度 1 限制，绝不注入 ask_human、交接或任何阶段完成动作
   if (isInlineChild) {
@@ -167,16 +163,16 @@ function buildActionGuide(params: {
         `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询（问题应尽量自足，必要时通过 refs 附文件路径或 #postId）。`,
       );
       deliveredPeerGuide = true;
-    } else if (member && member.canAsk.length > 0) {
+    } else if (allowedActions.askPeer) {
       lines.push(
-        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${member.canAsk.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
+        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${allowedActions.allowedAskTargets.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
       );
       deliveredPeerGuide = true;
     }
     // handover 仅支持回合末 ovsr-action，即使启用轮内直连也必须向具备 canHandover 的成员暴露交接指引
-    if (member && member.canHandover.length > 0) {
+    if (allowedActions.handover) {
       lines.push(
-        `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${member.canHandover.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
+        `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${allowedActions.allowedHandoverTargets.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
       );
       deliveredPeerGuide = true;
     }
@@ -240,21 +236,39 @@ export function buildMultiMemberPromptBundle(params: {
 
   const runInput = asObj(runDetail?.input);
   const turnContext = runInput['turnContext'] as ProtocolTurnContext | undefined;
-  const stage: ProtocolTurnContext['stage'] =
-    turnContext?.stage ??
-    (caseDetail?.template === 'consult'
-      ? 'consult'
-      : caseDetail?.template === 'review_loop'
-        ? 'implement'
-        : caseDetail?.template === 'salon'
-          ? 'salon_turn'
-          : 'single');
-  const via = turnContext?.via;
-  const isAskReply = via === 'ask_reply';
   const isInlineChild = runInput['inlinePeerAsk'] === true;
   const config = caseDetail?.config ?? {};
-  const independentReview =
-    params.plan?.independentReview ?? config['independentReview'] === true;
+  const member = params.plan?.members.find((m) => m.id === params.memberId);
+  const effectiveAccess =
+    params.access ??
+    (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
+
+  const consultSolicitPost =
+    turnContext?.solicitPostId && caseDetail
+      ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
+      : undefined;
+  // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec（盲审隔离、历史可见性与动作边界）
+  const turnSpec = compileRunTurnSpec({
+    plan: params.plan,
+    template: caseDetail?.template ?? params.plan?.template ?? 'single',
+    independentReview: params.plan?.independentReview ?? config['independentReview'] === true,
+    member,
+    memberId: params.memberId,
+    access: effectiveAccess,
+    turnContext,
+    purpose: runDetail?.purpose,
+    isInlineChild,
+    resumeKind: typeof runInput['resumeKind'] === 'string' ? runInput['resumeKind'] : null,
+    solicitIndependentReview:
+      consultSolicitPost ? consultSolicitPost.payload['independentReview'] === true : undefined,
+    runIndependentBlind:
+      typeof runInput['independentBlind'] === 'boolean'
+        ? (runInput['independentBlind'] as boolean)
+        : undefined,
+    explicitReviewRetry: runInput['explicitReviewRetry'] === true,
+  });
+  const { stage, via, blindIsolated: isFormalBlind, historyVisibility } = turnSpec;
+  const isAskReply = via === 'ask_reply';
 
   const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
   // ask_reply（含轮内子 Run）瘦身：严禁复制父图片或注入未附图片说明；非 ask_reply 按实探 supportsImages 决定透传或诚实披露
@@ -270,33 +284,10 @@ export function buildMultiMemberPromptBundle(params: {
       : undefined;
   const effectiveScope = readStringArray(config['scope']) ?? params.scope;
 
-  const member = params.plan?.members.find((m) => m.id === params.memberId);
   const delivery =
     caseDetail && (stage === 'review' || stage === 'rework')
       ? findDeliveryForReview(caseDetail, turnContext, isWorkerHidden)
       : null;
-
-  const consultSolicitPost =
-    stage === 'consult' && turnContext?.solicitPostId && caseDetail
-      ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
-      : undefined;
-  const isConsultBlind =
-    stage === 'consult' &&
-    runInput['resumeKind'] !== 'continue' &&
-    runInput['resumeKind'] !== 'answer_human' &&
-    (isAskReply
-      ? runInput['independentBlind'] === true ||
-        (consultSolicitPost ? consultSolicitPost.payload['independentReview'] === true : false)
-      : consultSolicitPost
-        ? consultSolicitPost.payload['independentReview'] === true
-        : runInput['independentBlind'] === true ||
-          (runInput['independentBlind'] !== false && independentReview));
-  const isFormalBlind =
-    (stage === 'review' &&
-      runInput['resumeKind'] !== 'continue' &&
-      (params.plan?.template !== 'review_loop' || params.plan.reviewers.includes(params.memberId))) ||
-    stage === 'salon_blind' ||
-    isConsultBlind;
 
   // 先解析全部候选答卷，再对 delta 连续链已读集做精确差集（保留无有效 postId 的答卷，合法空差集保持为空）
   const candidateReplies = caseDetail
@@ -308,6 +299,7 @@ export function buildMultiMemberPromptBundle(params: {
         turnContext,
         runInput,
         isFormalBlind,
+        historyVisibility,
         workerVis,
         isWorkerHidden,
       })
@@ -348,17 +340,10 @@ export function buildMultiMemberPromptBundle(params: {
           deltaChain.deliveredSourceKeys.has(`${caseSourceRunId}:${caseSourceMode}`))),
   );
 
-  const effectiveAccess =
-    params.access ??
-    (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
-
   const staticGuides: StaticGuideInput[] = [];
   const fullActionGuide = !isDelta
     ? buildActionGuide({
-        stage,
-        via,
-        member,
-        isBlindTurn: isFormalBlind,
+        turnSpec,
         isInlineChild,
         inlinePeerActive: params.inlinePeerActive,
         allowedAskTargets: params.allowedAskTargets,
@@ -453,10 +438,7 @@ export function buildMultiMemberPromptBundle(params: {
   let deliveredPeerGuide = fullActionGuide?.deliveredPeerGuide ?? false;
   if (isDelta) {
     const deltaActionGuide = buildActionGuide({
-      stage,
-      via,
-      member,
-      isBlindTurn: isFormalBlind,
+      turnSpec,
       isInlineChild,
       inlinePeerActive: params.inlinePeerActive,
       allowedAskTargets: params.allowedAskTargets,

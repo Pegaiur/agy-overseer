@@ -2,8 +2,10 @@
 
 import {
   CODEX_ADAPTER_ID,
+  compileRunTurnSpec,
   decodeCodexSandboxValue,
   isEphemeralRun,
+  isMemberEligibleForInitialCaseThread,
   normalizeCodexSandboxMode,
   sanitizeCodexSandboxDetail,
   type CaseTemplate,
@@ -328,29 +330,7 @@ export function isMemberEligibleForCaseThread(params: {
   readonly rosterMembers: readonly Readonly<Record<string, unknown>>[];
   readonly memberId: string;
 }): boolean {
-  const { template, caseConfig, rosterMembers, memberId } = params;
-  if (template === 'single') return true;
-  if (template === 'consult') return caseConfig['independentReview'] !== true;
-  if (template === 'review_loop') {
-    const lead =
-      rosterMembers.find((m) => m['role'] === 'author' && m['access'] === 'write') ??
-      rosterMembers.find((m) => m['access'] === 'write') ??
-      rosterMembers[0];
-    return lead?.['id'] === memberId;
-  }
-  if (template === 'salon') {
-    if (caseConfig['startMode'] !== 'sequential') return false;
-    const firstParticipant = rosterMembers.find((m) => m['role'] !== 'advisor');
-    return firstParticipant?.['id'] === memberId;
-  }
-  return false;
-}
-
-export function isStageEligibleForResume(stage: string, via: string | null): boolean {
-  if (stage === 'salon_blind' || stage === 'review') return false;
-  if (via === 'ask_return' || via === 'handover') return true;
-  if (stage === 'implement') return false;
-  return stage === 'rework' || stage === 'salon_turn' || stage === 'consult';
+  return isMemberEligibleForInitialCaseThread(params);
 }
 
 /**
@@ -372,7 +352,7 @@ export function isLegacyFullRunDeliveredPeerGuide(
   ) {
     return false;
   }
-  if (detail.input['inlinePeerAsk'] === true) {
+  if (detail.input['inlinePeerAsk'] === true || detail.input['independentBlind'] === true) {
     return false;
   }
 
@@ -387,37 +367,37 @@ export function isLegacyFullRunDeliveredPeerGuide(
     template,
     purpose: detail.purpose,
   });
-  if (via === 'handover' || via === 'ask_reply' || stage === 'ask_reply') {
-    return false;
-  }
-  if (stage === 'salon_blind' || detail.input['independentBlind'] === true) {
-    return false;
-  }
-  if (stage === 'review' && detail.input['resumeKind'] !== 'continue') {
-    return false;
-  }
-  if (
-    stage === 'consult' &&
-    detail.input['resumeKind'] !== 'continue' &&
-    detail.input['resumeKind'] !== 'answer_human'
-  ) {
-    const tc =
-      detail.input['turnContext'] && typeof detail.input['turnContext'] === 'object'
-        ? (detail.input['turnContext'] as Record<string, unknown>)
-        : undefined;
-    const solicitId =
-      typeof tc?.['solicitPostId'] === 'number'
-        ? (tc['solicitPostId'] as number)
-        : detail.triggerPostId;
-    const solicitPost =
-      solicitId !== null && caseDetail
-        ? caseDetail.posts.find((p) => p.id === solicitId)
-        : undefined;
-    const consultBlind = solicitPost
-      ? solicitPost.payload['independentReview'] === true
-      : detail.input['independentBlind'] !== false &&
-        caseDetail?.config['independentReview'] === true;
-    if (consultBlind) return false;
-  }
-  return true;
+  const tc =
+    detail.input['turnContext'] && typeof detail.input['turnContext'] === 'object'
+      ? (detail.input['turnContext'] as Record<string, unknown>)
+      : undefined;
+  const solicitId =
+    typeof tc?.['solicitPostId'] === 'number'
+      ? (tc['solicitPostId'] as number)
+      : detail.triggerPostId;
+  const solicitPost =
+    solicitId !== null && caseDetail
+      ? caseDetail.posts.find((p) => p.id === solicitId)
+      : undefined;
+  const turnSpec = compileRunTurnSpec({
+    template,
+    independentReview: caseDetail?.config['independentReview'] === true,
+    memberId: detail.memberId,
+    access: detail.access,
+    rawStage: stage,
+    rawVia: via,
+    purpose: detail.purpose,
+    resumeKind: typeof detail.input['resumeKind'] === 'string' ? detail.input['resumeKind'] : null,
+    solicitIndependentReview:
+      solicitPost ? solicitPost.payload['independentReview'] === true : undefined,
+    runIndependentBlind:
+      typeof detail.input['independentBlind'] === 'boolean'
+        ? (detail.input['independentBlind'] as boolean)
+        : undefined,
+  });
+  return (
+    !turnSpec.blindIsolated &&
+    turnSpec.via !== 'handover' &&
+    turnSpec.via !== 'ask_reply'
+  );
 }

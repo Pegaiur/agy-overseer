@@ -205,7 +205,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     cwd: WORKSPACE_SELECTOR_FIELD_PROPS.cwd,
     projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
     mode: DRIVER_MODE_FIELD_PROP,
-    maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100, description: '本次单发 Case 最大运行预算（1..100）。' }),
+    maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: '本次单发 Case 最大运行预算（1..64）。' }),
   }),
   anyOf: Object.freeze([
     Object.freeze({ required: Object.freeze(['brief']) }),

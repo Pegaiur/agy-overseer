@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   isActiveRunStatus,
   isLegacyCompatibleCanonicalIntent,
   mergeRunLiveness,
@@ -173,8 +174,12 @@ export function startCaseTx(
     }
 
     const maxRuns = input.maxRuns ?? 1;
-    if (!Number.isInteger(maxRuns) || maxRuns < 1) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为正整数。');
+    if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > MAX_CASE_RUNS) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的正整数。`,
+        { reason: 'invalid_max_runs' },
+      );
     }
 
     // 2. session_key / memory_key 归一化（空串/纯空白转 null，裸键转 codex-thread:<id>）与双键/跨案互斥检测

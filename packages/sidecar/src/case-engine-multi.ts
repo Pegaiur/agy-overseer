@@ -29,6 +29,7 @@ import {
   type PendingHandoverPlan,
 } from './case-advance.ts';
 import {
+  compileStoredRunTurnSpec,
   resolveRunDeadlineAt,
   resolveStoredRunLaunchWorkspace,
 } from './case-launch-context.ts';
@@ -100,30 +101,16 @@ export function buildLaunchRequestForStoredRun(params: {
   });
   const { cwd, cwdRel, worktree, reuseWorktree, expectedLockedCheckout } = launchWs;
 
-  const triggerPostForSession = runDetail.triggerPostId
-    ? caseDetail.posts.find((p) => p.id === runDetail.triggerPostId)
-    : undefined;
-  const solicitPostForSession = tc.solicitPostId
-    ? caseDetail.posts.find((p) => p.id === tc.solicitPostId)
-    : triggerPostForSession;
-  // 盲审（review / salon_blind / 盲 consult）与 ask_reply 强制独立会话，严禁继承 resumeSessionId/sessionId 绕读旧线程
-  const isFormalReviewTurn =
-    tc.stage === 'review' &&
-    runDetail.input['resumeKind'] !== 'continue' &&
-    (caseDetail.template !== 'review_loop' || plan.reviewers.includes(runDetail.memberId));
-  const isConsultTurnBlind =
-    tc.stage === 'consult' &&
-    runDetail.input['resumeKind'] !== 'continue' &&
-    runDetail.input['resumeKind'] !== 'answer_human' &&
-    (solicitPostForSession
-      ? solicitPostForSession.payload['independentReview'] === true
-      : runDetail.input['independentBlind'] === true);
-  const forceIndependentSession =
-    isInlineChild ||
-    tc.via === 'ask_reply' ||
-    isFormalReviewTurn ||
-    tc.stage === 'salon_blind' ||
-    isConsultTurnBlind;
+  // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec 判定盲审隔离与独立会话边界
+  const turnSpec = compileStoredRunTurnSpec({
+    caseDetail,
+    runDetail,
+    plan,
+    member,
+    turnContext: tc,
+    isInlineChild,
+  });
+  const forceIndependentSession = turnSpec.forceIndependentSession;
 
   const parentRunIdForInline =
     isInlineChild && typeof runDetail.input['parentRunId'] === 'string'
@@ -149,6 +136,7 @@ export function buildLaunchRequestForStoredRun(params: {
         plan,
         member,
         turnContext: tc,
+        turnSpec,
         workspaceId: runDetail.workspaceId,
         deadlineAt,
       });
@@ -211,11 +199,7 @@ export function buildLaunchRequestForStoredRun(params: {
     member.memoryScope;
   const resolvedHermesHome =
     optMetaStr('hermesHome') ?? member.hermesHome;
-  const isBlindTurn =
-    isFormalReviewTurn ||
-    tc.stage === 'salon_blind' ||
-    isConsultTurnBlind ||
-    runDetail.input['independentBlind'] === true;
+  const isBlindTurn = turnSpec.blindIsolated || runDetail.input['independentBlind'] === true;
   const threadTitle = resolveRunThreadTitle({
     caseTitle: caseDetail.title,
     brief: caseDetail.brief,

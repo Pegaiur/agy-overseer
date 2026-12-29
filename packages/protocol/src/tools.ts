@@ -140,7 +140,7 @@ const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
   ...SUBMIT_WAIT_SHARED_PROPS,
   mode: DRIVER_MODE_FIELD_PROP,
   prompt: Object.freeze({ type: 'string', minLength: 1, description: '任务提示词（v4.3 兼容别名，与 brief 二选一）。' }),
-  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100, description: '单发 Case 最大运行预算（1..100）。' }),
+  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: '单发 Case 最大运行预算（1..64）。' }),
 });
 
 const DISPATCH_BRIEF_OR_PROMPT_ANY_OF = Object.freeze([

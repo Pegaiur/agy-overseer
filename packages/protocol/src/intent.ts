@@ -200,6 +200,8 @@ export interface NormalizedSingleDispatch {
   readonly canonicalIntent: string;
 }
 
+export const MAX_CASE_RUNS = 64;
+export const LEGACY_MAX_CASE_RUNS = 100;
 export const MAX_ENTRY_PATHS = 16;
 export const MAX_ENTRY_PATH_LENGTH = 512;
 const MAX_IMAGE_PATHS = 4;
@@ -423,7 +425,10 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
  * member=(id:'m1', role:'worker', inlinePeer:false),
  * access 严格遵循 implement -> 'write'，其余一律 'read'。
  */
-export function normalizeSingleDispatch(input: SingleDispatchRawInput): NormalizedSingleDispatch {
+export function normalizeSingleDispatch(
+  input: SingleDispatchRawInput,
+  options?: { readonly allowLegacyMaxRuns?: boolean },
+): NormalizedSingleDispatch {
   if (typeof input.brief !== 'string' || input.brief.trim().length === 0) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'dispatch 必须提供非空 brief。', {
       reason: 'empty_brief',
@@ -576,10 +581,13 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   };
 
   const maxRuns = input.maxRuns ?? 1;
-  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > 100) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为 1–100 之间的正整数。', {
-      reason: 'invalid_max_runs',
-    });
+  const maxAllowedRuns = options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
+  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > maxAllowedRuns) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `maxRuns 必须为 1–${maxAllowedRuns} 之间的正整数。`,
+      { reason: 'invalid_max_runs' },
+    );
   }
 
   const intent = canonicalIntent({

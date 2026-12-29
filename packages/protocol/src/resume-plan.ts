@@ -2,6 +2,7 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { TurnStage } from './turn-context.ts';
+import { computeTurnBudgetRequirement } from './turn-spec.ts';
 import {
   canContinueWrite,
   isBlindOrMultiAskHuman,
@@ -131,15 +132,14 @@ function assertResumePlanBudget(
   resolved: ResolvedResumePlan,
 ): ResolvedResumePlan {
   if (resolved.kind === 'publish') return resolved;
-  const directCost =
-    resolved.consumeReturnHoldAskPostId !== undefined ? 0 : resolved.targetMembers.length;
-  const reviewReserve =
-    input.plan.template === 'review_loop' &&
-    resolved.writesWorkspace &&
-    (resolved.stage === 'implement' || resolved.stage === 'rework')
-      ? input.plan.reviewers.length
-      : 0;
-  const totalNeed = directCost + reviewReserve;
+  const { reviewReserve, requiredBudget: totalNeed } = computeTurnBudgetRequirement({
+    template: input.plan.template,
+    stage: resolved.stage,
+    writesWorkspace: resolved.writesWorkspace,
+    targetCount: resolved.targetMembers.length,
+    reviewerCount: input.plan.reviewers.length,
+    consumesReturnHold: resolved.consumeReturnHoldAskPostId !== undefined,
+  });
   const available = input.remainingRuns + resolved.extraRuns;
   if (available < totalNeed) {
     throw new ContractError(

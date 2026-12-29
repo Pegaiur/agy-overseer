@@ -148,6 +148,8 @@ export {
 } from './domain.ts';
 
 export {
+  LEGACY_MAX_CASE_RUNS,
+  MAX_CASE_RUNS,
   MAX_ENTRY_PATHS,
   MAX_ENTRY_PATH_LENGTH,
   canonicalIntent,
@@ -261,6 +263,22 @@ export {
   type TurnStage,
   type TurnVia,
 } from './turn-context.ts';
+
+export {
+  CASE_RETENTIONS,
+  TURN_HISTORY_VISIBILITIES,
+  TURN_SESSION_LIFESPANS,
+  compileInitialTurnSpec,
+  compileRunTurnSpec,
+  computeTurnBudgetRequirement,
+  isMemberEligibleForInitialCaseThread,
+  type CaseRetention,
+  type CompileRunTurnSpecInput,
+  type CompiledTurnAllowedActions,
+  type CompiledTurnSpec,
+  type TurnHistoryVisibility,
+  type TurnSessionLifespan,
+} from './turn-spec.ts';
 
 export {
   OVSR_ACTION_MAX_ASK_TARGETS,

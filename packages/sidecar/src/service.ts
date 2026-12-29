@@ -6,9 +6,9 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   WORKSPACE_PATH_SELECTOR_KEYS,
   extractReuseWorkspaceId,
-  isLegacyCompatibleCanonicalIntent,
   isReuseWorkspaceMode,
   resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
@@ -39,7 +39,10 @@ import {
   parseSingleDispatchPlan,
   type WorktreeManager,
 } from './dispatch-context.ts';
-import { resolveDispatchReplayOverrides } from './dispatch-parse.ts';
+import {
+  matchesSingleDispatchReplayIntent,
+  resolveDispatchReplayOverrides,
+} from './dispatch-parse.ts';
 import { handleOpenScene, type OpenTargetExecutor } from './scene.ts';
 import {
   handleFullQueryView,
@@ -265,6 +268,10 @@ export class SidecarService {
     input: Record<string, unknown>,
     sessionRoot?: string,
     actor?: Readonly<Record<string, unknown>>,
+    replayCompat?: {
+      readonly hasLiftedConfigMaxRuns: boolean;
+      readonly legacyUnliftedMaxRuns: unknown;
+    },
   ): Promise<unknown> {
     if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
       if (typeof input['mode'] !== 'string' || input['mode'].trim().length === 0) {
@@ -351,11 +358,14 @@ export class SidecarService {
         rawWorkerId,
         inferredDefaultSlotId,
       });
-      const replayParsed = parseSingleDispatchPlan(input, actor, replayOverrides);
-      const intentMatches = isLegacyCompatibleCanonicalIntent(
+      const intentMatches = matchesSingleDispatchReplayIntent({
+        input,
+        actor,
         storedIntent,
-        replayParsed.plan.canonicalIntent,
-      );
+        storedPayload: existingReq.payload,
+        replayOverrides,
+        legacyConfigMaxRunsCompat: replayCompat,
+      });
 
       if (existingReq.action === 'start' && intentMatches && storedCwd === foldedCwd) {
         const receipt = existingReq.receipt;
@@ -378,6 +388,21 @@ export class SidecarService {
           reason: 'idempotency_mismatch',
           details: { requestId, existingCaseId: existingReq.caseId },
         },
+      );
+    }
+
+    // 非重放新建请求在触发热读/探测/建树前即刻强制守住 maxRuns 1..64 上限
+    if (
+      input['maxRuns'] !== undefined &&
+      (typeof input['maxRuns'] !== 'number' ||
+        !Number.isInteger(input['maxRuns']) ||
+        input['maxRuns'] < 1 ||
+        input['maxRuns'] > MAX_CASE_RUNS)
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的正整数。`,
+        { reason: 'invalid_max_runs' },
       );
     }
 
@@ -522,6 +547,7 @@ export class SidecarService {
         adapter: plan.adapter,
         explicitAdapter: asOptionalString(input['adapter']) ?? null,
         explicitPurpose: asOptionalString(input['purpose']) ?? null,
+        strictMaxRunsIntent: true,
         ...(plan.workerId ? { workerId: plan.workerId } : {}),
         ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
         members: [
@@ -574,15 +600,27 @@ export class SidecarService {
             rawCfg !== null &&
             Object.prototype.hasOwnProperty.call(rawCfg, 'imagePaths') &&
             rawCfg['imagePaths'] !== undefined;
+          const hasConfigMaxRuns =
+            rawCfg !== null &&
+            Object.prototype.hasOwnProperty.call(rawCfg, 'maxRuns') &&
+            rawCfg['maxRuns'] !== undefined;
           const singleInput =
-            effectiveWs !== null || hasConfigImgs
+            effectiveWs !== null || hasConfigImgs || hasConfigMaxRuns
               ? {
                   ...input,
                   ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
                   ...(hasConfigImgs ? { imagePaths: rawCfg['imagePaths'] } : {}),
+                  ...(hasConfigMaxRuns ? { maxRuns: rawCfg['maxRuns'] } : {}),
                 }
               : input;
-          return await this.#handleDispatch(singleInput, sessionRoot, actor);
+          return await this.#handleDispatch(
+            singleInput,
+            sessionRoot,
+            actor,
+            hasConfigMaxRuns
+              ? { hasLiftedConfigMaxRuns: true, legacyUnliftedMaxRuns: input['maxRuns'] }
+              : undefined,
+          );
         }
         if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
           throw new ContractError(

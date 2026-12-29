@@ -1,6 +1,6 @@
 // packages/sidecar/src/case-prompt-replies.ts — 多代理回合可见回复与数字引用帖解析（严格遵循 Worker 盲审隔离）
 
-import type { ProtocolTurnContext } from '@ovsr/protocol';
+import type { ProtocolTurnContext, TurnHistoryVisibility } from '@ovsr/protocol';
 import type { DeliveryContextLike, ReplyPostLike } from '@ovsr/drivers';
 import type { BlindVisibilityContext, CaseDetailView, PostView } from '@ovsr/store';
 
@@ -262,10 +262,22 @@ export function collectVisibleRepliesForTurn(params: {
   readonly turnContext?: ProtocolTurnContext;
   readonly runInput: Record<string, unknown>;
   readonly isFormalBlind: boolean;
+  readonly historyVisibility: TurnHistoryVisibility;
   readonly workerVis: BlindVisibilityContext;
   readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
 }): readonly ReplyPostLike[] {
-  const { caseDetail, allVisibleReplies, stage, via, turnContext, runInput, isFormalBlind, workerVis, isWorkerHidden } = params;
+  const {
+    caseDetail,
+    allVisibleReplies,
+    stage,
+    via,
+    turnContext,
+    runInput,
+    isFormalBlind,
+    historyVisibility,
+    workerVis,
+    isWorkerHidden,
+  } = params;
 
   // ask_return：优先透出对应 askPostId 的已公开 ask_gather 回复（合法发起 ask_peer 的回合绝非正式盲审）
   if (via === 'ask_return') {
@@ -280,8 +292,8 @@ export function collectVisibleRepliesForTurn(params: {
     }
   }
 
-  // 硬隔离：正式盲审（正式 review / salon_blind / 盲 consult）绝不透出其他成员回复或临时问询！
-  if (isFormalBlind) {
+  // 硬隔离：正式盲审（historyVisibility='isolated'）或 self_only 绝不透出其他成员回复或临时问询！
+  if (isFormalBlind || historyVisibility === 'isolated' || historyVisibility === 'self_only') {
     return [];
   }
 
@@ -316,8 +328,8 @@ export function collectVisibleRepliesForTurn(params: {
       : [];
   }
 
-  // salon_turn / 持久非盲 consult 续聊：按真实时间线合并广播选中集与公开回复（保序防旧发言挤出最新广播），并显式过滤未广播盲卷
-  if (stage === 'salon_turn' || stage === 'consult') {
+  // salon_turn / 持久非盲 consult 续聊（historyVisibility='public_history'）：按真实时间线合并广播选中集与公开回复
+  if (historyVisibility === 'public_history') {
     const latestGatherBySolicit = new Map<number, PostView>();
     for (const p of caseDetail.posts) {
       if (p.kind !== 'gather' || p.payload['kind'] === 'ask_gather' || p.refPostId === null) continue;

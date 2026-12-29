@@ -3,6 +3,7 @@
 import {
   buildProtocolExitFact,
   compileCasePlan,
+  compileRunTurnSpec,
   decideReworkSettlement,
   evaluateWriteDelivery,
   parseOvsrAction,
@@ -231,7 +232,12 @@ function isDepth0(tc: ProtocolTurnContext): boolean {
 }
 
 export function isCurrentTurnBlind(stage: TurnStage, independentReview: boolean): boolean {
-  return stage === 'review' || stage === 'salon_blind' || (stage === 'consult' && independentReview);
+  return compileRunTurnSpec({
+    template: stage === 'review' ? 'review_loop' : stage === 'salon_blind' ? 'salon' : 'consult',
+    memberId: '_',
+    rawStage: stage,
+    solicitIndependentReview: independentReview,
+  }).blindIsolated;
 }
 
 export function isInlinePeerChildRun(store: StoreHandle, runId: string): boolean {
@@ -261,8 +267,21 @@ export function validatePeerActionEligibility(params: {
   if (!member) {
     return { ok: false, reason: 'invalid_action', message: '找不到当前成员定义。' };
   }
+  const turnSpec = compileRunTurnSpec({
+    plan: ctx.plan,
+    member,
+    memberId: member.id,
+    access: ctx.runDetail.access,
+    turnContext: tc,
+    resumeKind:
+      typeof ctx.runDetail.input['resumeKind'] === 'string'
+        ? (ctx.runDetail.input['resumeKind'] as string)
+        : null,
+    solicitIndependentReview: isBlindTurn,
+    runIndependentBlind: isBlindTurn,
+  });
   if (action === 'ask_peer') {
-    const allowed = new Set(member.canAsk);
+    const allowed = new Set(turnSpec.allowedActions.allowedAskTargets);
     if (targets.length === 0 || targets.some((t) => !allowed.has(t))) {
       return { ok: false, reason: 'invalid_action', message: 'ask_peer 目标不在 canAsk 白名单内。' };
     }
@@ -270,11 +289,7 @@ export function validatePeerActionEligibility(params: {
   }
   const targetId = targets[0];
   const toMember = targetId ? ctx.plan.members.find((m) => m.id === targetId) : undefined;
-  const canWriteTransfer =
-    ctx.runDetail.access === 'write'
-      ? ctx.plan.template !== 'review_loop' || (targetId !== undefined && ctx.plan.producers.includes(targetId))
-      : true;
-  if (!targetId || !toMember || !member.canHandover.includes(targetId) || !canWriteTransfer) {
+  if (!targetId || !toMember || !turnSpec.allowedActions.allowedHandoverTargets.includes(targetId)) {
     return { ok: false, reason: 'invalid_action', message: 'handover 目标不在 canHandover 白名单或无写交接资格。' };
   }
   return { ok: true };
@@ -323,7 +338,20 @@ export function buildAskPeerReservation(params: {
     };
   }
 
-  const allowed = new Set(member?.canAsk ?? []);
+  const turnSpec = member
+    ? compileRunTurnSpec({
+        plan: ctx.plan,
+        member,
+        memberId: member.id,
+        access: ctx.runDetail.access,
+        turnContext: tc,
+        resumeKind:
+          typeof ctx.runDetail.input['resumeKind'] === 'string'
+            ? (ctx.runDetail.input['resumeKind'] as string)
+            : null,
+      })
+    : null;
+  const allowed = new Set(turnSpec?.allowedActions.allowedAskTargets ?? []);
   if (!member || targets.some((t) => !allowed.has(t))) {
     return {
       transitionToWaiting: {
@@ -427,19 +455,28 @@ export function buildHandoverOutcome(params: {
   const member = ctx.plan.members.find((m) => m.id === ctx.runDetail.memberId);
   const toMember = ctx.plan.members.find((m) => m.id === toMemberId);
   const vis = ctx.store.getBlindVisibilityContext(ctx.caseDetail.caseId);
-
-  const canWriteTransfer =
-    ctx.runDetail.access === 'write'
-      ? ctx.plan.template !== 'review_loop' || ctx.plan.producers.includes(toMemberId)
-      : true;
+  const turnSpec = member
+    ? compileRunTurnSpec({
+        plan: ctx.plan,
+        member,
+        memberId: member.id,
+        access: ctx.runDetail.access,
+        turnContext: tc,
+        resumeKind:
+          typeof ctx.runDetail.input['resumeKind'] === 'string'
+            ? (ctx.runDetail.input['resumeKind'] as string)
+            : null,
+        runIndependentBlind: false,
+      })
+    : null;
 
   if (
     !isDepth0(tc) ||
     vis.blockingBlind.blocked ||
     !member ||
     !toMember ||
-    !member.canHandover.includes(toMemberId) ||
-    !canWriteTransfer
+    !turnSpec ||
+    !turnSpec.allowedActions.allowedHandoverTargets.includes(toMemberId)
   ) {
     return {
       transitionToWaiting: {

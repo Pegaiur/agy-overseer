@@ -5,8 +5,11 @@ import fs from 'node:fs';
 import {
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   assertOptionalConversationId,
   compileCasePlan,
+  compileInitialTurnSpec,
+  compileRunTurnSpec,
   extractActorConversationId,
   extractReuseWorkspaceId,
   isLegacyCompatibleCanonicalIntent,
@@ -37,10 +40,7 @@ import {
   resolveReuseIdempotencyCwd,
   resolveReuseStartWorkspaceCoords,
 } from './workspace-coords.ts';
-import {
-  computeHermesReservationMemoryKey,
-  evaluateInitialCodexEphemeral,
-} from './session-wiring.ts';
+import { computeHermesReservationMemoryKey } from './session-wiring.ts';
 import {
   WorkersConfigLoader,
   assertDirectAdapterCapabilitiesAndThrow,
@@ -223,7 +223,7 @@ export async function handleMultiTemplateCaseStart(params: {
     });
     const replayCompiled = compileCasePlan(
       buildPlanInput(replayMembers, computedCodexDefEph),
-      { defaultProtocolVersion: 1 },
+      { defaultProtocolVersion: 1, allowLegacyMaxRuns: true },
     );
     if (
       existingReq.action === 'start' &&
@@ -248,6 +248,27 @@ export async function handleMultiTemplateCaseStart(params: {
     throw new ContractError(ERROR_CODES.REQUEST_CONFLICT, `request_id=${requestId} 已存在但意图不一致。`, {
       reason: 'idempotency_mismatch',
     });
+  }
+
+  // 非重放新建请求在触发热读/探测/建树前即刻强制守住 maxRuns 1..64 上限
+  const rawNewMaxRuns =
+    rawConfigObj &&
+    Object.prototype.hasOwnProperty.call(rawConfigObj, 'maxRuns') &&
+    rawConfigObj['maxRuns'] !== undefined
+      ? rawConfigObj['maxRuns']
+      : input['maxRuns'];
+  if (
+    rawNewMaxRuns !== undefined &&
+    (typeof rawNewMaxRuns !== 'number' ||
+      !Number.isInteger(rawNewMaxRuns) ||
+      rawNewMaxRuns < 1 ||
+      rawNewMaxRuns > MAX_CASE_RUNS)
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的整数。`,
+      { reason: 'invalid_max_runs' },
+    );
   }
 
   // 单次 start 按需热读并固定同一 workers.json 快照，解析全部成员槽位并冻结执行快照
@@ -402,20 +423,10 @@ export async function handleMultiTemplateCaseStart(params: {
     });
   }
 
-  // 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey（独立盲审强制 run 域）
-  const initialStage =
-    compiled.template === 'single'
-      ? 'single'
-      : compiled.template === 'consult'
-        ? 'consult'
-        : compiled.template === 'review_loop'
-          ? 'implement'
-          : compiled.startMode === 'blind_parallel'
-            ? 'salon_blind'
-            : 'salon_turn';
-  const initialBlind =
-    initialStage === 'salon_blind' ||
-    (initialStage === 'consult' && compiled.independentReview);
+  // 统一消费单源首轮 CompiledTurnSpec 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey
+  const initialSpec = compileInitialTurnSpec(compiled);
+  const initialStage = initialSpec.stage;
+  const initialBlind = initialSpec.blindIsolated;
   const caseId = `case-${crypto.randomUUID()}`;
   const runIdsByMember: Record<string, string> = {};
   for (const m of compiled.members) {
@@ -423,23 +434,20 @@ export async function handleMultiTemplateCaseStart(params: {
   }
   const effectiveEphemeralByMember: Record<string, boolean> = {};
   for (const m of compiled.members) {
-    const memberEph =
-      m.ephemeralTriState === 'ephemeral'
-        ? true
-        : m.ephemeralTriState === 'persistent'
-          ? false
-          : undefined;
-    effectiveEphemeralByMember[m.id] = evaluateInitialCodexEphemeral({
-      adapter: m.adapter,
-      template: compiled.template,
-      stage: initialStage,
-      independentReview: initialBlind,
-      memberEphemeral: memberEph,
-      memberThreadId: m.threadId,
+    const memberSpec = compileRunTurnSpec({
+      plan: compiled,
+      member: m,
+      memberId: m.id,
+      access: initialSpec.access,
+      turnContext: { stage: initialStage },
+      solicitIndependentReview: initialStage === 'consult' ? initialBlind : undefined,
       caseEphemeral: planInput.ephemeral,
-      caseThreadId: compiled.threadId,
+      caseThreadId: compiled.threadId ?? null,
       codexDefaultEphemeral: compiled.codexDefaultEphemeral,
+      hasPriorPersistentHistory: false,
     });
+    effectiveEphemeralByMember[m.id] =
+      memberSpec.codexPolicy?.isCodex === true && memberSpec.sessionLifespan === 'ephemeral';
   }
   const buildMemoryKeysByMember = (checkoutKey: string, projectId: string): Record<string, string | null> => {
     const map: Record<string, string | null> = {};

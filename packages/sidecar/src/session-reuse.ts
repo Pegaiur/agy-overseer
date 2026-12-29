@@ -2,8 +2,8 @@
 
 import fs from 'node:fs';
 import {
-  CODEX_ADAPTER_ID, ContractError, ERROR_CODES, isActiveRunStatus,
-  resolveCodexEphemeralPolicy, type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
+  CODEX_ADAPTER_ID, ContractError, ERROR_CODES, compileRunTurnSpec, isActiveRunStatus,
+  type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
 } from '@ovsr/protocol';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
@@ -18,7 +18,6 @@ import {
   isLegacyFullRunDeliveredPeerGuide,
   isMemberEligibleForCaseThread,
   isRunExcludedFromPersistentHistory,
-  isStageEligibleForResume,
   nonEmpty,
   resolveNormalizedStageAndVia,
 } from './session-reuse-helpers.ts';
@@ -202,47 +201,63 @@ export function planMemberSessionReuse(
       : typeof originSolicitPost?.payload['independentReview'] === 'boolean'
         ? (originSolicitPost.payload['independentReview'] as boolean)
         : undefined;
-  const codexPolicy = resolveCodexEphemeralPolicy({
-    adapter,
+  // 1. 统一经 @ovsr/protocol 单源 CompiledTurnSpec 计算会话寿命（内部复用 codex-policy.ts 权威判定）
+  const reviewers =
+    input.plan?.reviewers ??
+    (template === 'review_loop'
+      ? rosterMembers
+          .filter((m) => m['role'] === 'reviewer' && m['access'] === 'read')
+          .map((m) => String(m['id'] ?? ''))
+          .filter(Boolean)
+      : undefined);
+  const turnSpec = compileRunTurnSpec({
+    plan: input.plan,
     template,
-    stage,
-    via,
-    independentReview: triggerIndependentReview,
-    explicitReviewRetry: input.runInput['explicitReviewRetry'] === true,
+    independentReview: caseConfig['independentReview'] === true,
+    reviewers: reviewers && reviewers.length > 0 ? reviewers : undefined,
+    memberId,
+    adapter,
+    access,
+    turnContext: input.currentTurnContext,
+    rawStage: stage,
+    rawVia: via,
+    purpose: input.purpose,
+    isInlineChild: input.runInput['inlinePeerAsk'] === true,
+    resumeKind: typeof input.runInput['resumeKind'] === 'string' ? input.runInput['resumeKind'] : null,
+    solicitIndependentReview: triggerIndependentReview,
+    runIndependentBlind:
+      typeof input.runInput['independentBlind'] === 'boolean'
+        ? (input.runInput['independentBlind'] as boolean)
+        : undefined,
+    explicitReviewRetry:
+      input.runInput['explicitReviewRetry'] === true ||
+      input.triggerPost?.payload['explicitReviewRetry'] === true,
+    runEphemeral:
+      typeof input.runInput['ephemeral'] === 'boolean'
+        ? (input.runInput['ephemeral'] as boolean)
+        : null,
+    runThreadId: explicitRunThread ?? (persistentHistory.length === 0 ? memberConfigThread : null),
+    caseEphemeral:
+      typeof caseConfig['ephemeral'] === 'boolean'
+        ? (caseConfig['ephemeral'] as boolean)
+        : null,
+    caseThreadId,
+    codexDefaultEphemeral:
+      typeof caseConfig['codexDefaultEphemeral'] === 'boolean'
+        ? (caseConfig['codexDefaultEphemeral'] as boolean)
+        : null,
+    hasPriorPersistentHistory: persistentHistory.length > 0,
     triggerPost: input.triggerPost
       ? {
           kind: input.triggerPost.kind,
           payload: input.triggerPost.payload,
         }
       : null,
-    runInput: {
-      ephemeral:
-        typeof input.runInput['ephemeral'] === 'boolean'
-          ? (input.runInput['ephemeral'] as boolean)
-          : undefined,
-      threadId: explicitRunThread ?? (persistentHistory.length === 0 ? memberConfigThread : null),
-      explicitReviewRetry: input.runInput['explicitReviewRetry'] === true,
-    },
-    caseConfig: {
-      ephemeral:
-        typeof caseConfig['ephemeral'] === 'boolean'
-          ? (caseConfig['ephemeral'] as boolean)
-          : undefined,
-      threadId: caseThreadId,
-      codexDefaultEphemeral:
-        typeof caseConfig['codexDefaultEphemeral'] === 'boolean'
-          ? (caseConfig['codexDefaultEphemeral'] as boolean)
-          : undefined,
-      independentReview:
-        typeof caseConfig['independentReview'] === 'boolean'
-          ? (caseConfig['independentReview'] as boolean)
-          : undefined,
-    },
-    hasPriorPersistentHistory: persistentHistory.length > 0,
   });
+  const codexPolicy = turnSpec.codexPolicy;
 
-  // 2. 临时轮（含强制隔离盲审 / ask_reply / ephemeral 策略命中）：不继承主线程或主会话目录锁
-  if (codexPolicy.isCodex && codexPolicy.ephemeral) {
+  // 2. 临时轮（含 Codex 策略命中、强制隔离盲审与 ask_reply）：不继承主线程或主会话目录锁
+  if (codexPolicy?.isCodex && turnSpec.sessionLifespan === 'ephemeral') {
     const keepExplicitKey = !codexPolicy.forcedIsolated && via !== 'ask_reply';
     return {
       mode: 'ephemeral',
@@ -261,19 +276,7 @@ export function planMemberSessionReuse(
   const nonCodexForcedIsolated =
     adapter !== CODEX_ADAPTER_ID &&
     template !== 'single' &&
-    (via === 'ask_reply' ||
-      stage === 'ask_reply' ||
-      stage === 'review' ||
-      input.runInput['inlinePeerAsk'] === true ||
-      (stage === 'consult' &&
-        input.runInput['resumeKind'] !== 'continue' &&
-        input.runInput['resumeKind'] !== 'answer_human' &&
-        (typeof triggerIndependentReview === 'boolean'
-          ? triggerIndependentReview
-          : caseConfig['independentReview'] === true)) ||
-      (stage === 'salon_blind' &&
-        (input.runInput['explicitReviewRetry'] === true ||
-          input.triggerPost?.payload['explicitReviewRetry'] === true)));
+    turnSpec.sessionLifespan === 'ephemeral';
   if (adapter === 'agy-acp' && nonCodexForcedIsolated) {
     return {
       mode: 'ephemeral',
@@ -399,7 +402,7 @@ export function planMemberSessionReuse(
   const eligibleForInitialCaseThread =
     adapter === CODEX_ADAPTER_ID &&
     !prior &&
-    !codexPolicy.suppressCaseThread &&
+    !codexPolicy?.suppressCaseThread &&
     isMemberEligibleForCaseThread({ template, caseConfig, rosterMembers, memberId });
 
   const makeColdStart = (resetReason?: string): SessionReusePlan => {
@@ -410,7 +413,7 @@ export function planMemberSessionReuse(
       if (!prior) {
         targetTid =
           explicitRunThread ??
-          (!codexPolicy.suppressRunThread ? (memberConfigThread ?? undefined) : undefined) ??
+          (!codexPolicy?.suppressRunThread ? (memberConfigThread ?? undefined) : undefined) ??
           (eligibleForInitialCaseThread ? (caseThreadId ?? undefined) : undefined);
       } else if (explicitRunThread && explicitRunThread !== priorThreadCandidate) {
         targetTid = explicitRunThread;
@@ -443,8 +446,8 @@ export function planMemberSessionReuse(
     };
   };
 
-  // 6. 阶段资格检查（implement 与正常 salon_blind 首轮仅允许 seed）
-  if (!isStageEligibleForResume(stage, via)) {
+  // 6. 阶段资格检查（消费单源 CompiledTurnSpec.allowSessionResume：implement 与正常 salon_blind 首轮仅允许 seed）
+  if (!turnSpec.allowSessionResume) {
     return makeColdStart('stage_requires_fresh_seed');
   }
 

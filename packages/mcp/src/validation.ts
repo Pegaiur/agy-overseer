@@ -3,6 +3,8 @@
 import {
   ContractError,
   ERROR_CODES,
+  LEGACY_MAX_CASE_RUNS,
+  MAX_CASE_RUNS,
   QUERY_ALL_KEYS,
   QUERY_VIEW_LIMIT_BOUNDS,
   assertOptionalConversationId,
@@ -194,8 +196,9 @@ function assertValidatedDispatchExtras(obj: Record<string, unknown>): void {
 function assertValidatedMultiCaseOptions(
   target: Record<string, unknown>,
   template: string | undefined,
+  maxRunsUpperBound = MAX_CASE_RUNS,
 ): void {
-  assertOptionalPositiveInt(target['maxRuns'], 'maxRuns', 1, 64);
+  assertOptionalPositiveInt(target['maxRuns'], 'maxRuns', 1, maxRunsUpperBound);
   if (target['maxReworks'] !== undefined) assertOptionalPositiveInt(target['maxReworks'], 'maxReworks', 0, 16);
   if (target['maxRounds'] !== undefined && target['maxRounds'] !== null) {
     assertOptionalPositiveInt(target['maxRounds'], 'maxRounds', 1, 32);
@@ -359,7 +362,7 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
     });
   }
   const resolvedBrief = brief ?? prompt!;
-  assertExternalWriteRequestId(obj['requestId']);
+  const requestId = assertExternalWriteRequestId(obj['requestId']);
   assertOptionalString(obj['adapter'], 'adapter');
   assertOptionalString(obj['workerId'], 'workerId');
   assertOptionalString(obj['profile'], 'profile');
@@ -390,7 +393,13 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   }
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   assertExclusiveWorkspaceSelectors(projectPath, cwd, projectId);
-  assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
+  // 携带 requestId 时允许历史 65..100 抵达 Sidecar/Store 幂等查询；无 requestId 或 >100 入口直接拒收
+  assertOptionalPositiveInt(
+    obj['maxRuns'],
+    'maxRuns',
+    1,
+    requestId !== undefined ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS,
+  );
   assertOptionalString(obj['actorSubject'], 'actorSubject');
   wrapProtocolValidation(() => assertOptionalConversationId(obj['conversationId'], 'conversationId'));
 
@@ -414,7 +423,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     throw new InvalidParamsError(`无效的 overseer_case.action：${action}`);
   }
   assertRequiredString(obj['requestId'], 'requestId');
-  assertExternalWriteRequestId(obj['requestId']);
+  const requestId = assertExternalWriteRequestId(obj['requestId']);
   const template = assertOptionalString(obj['template'], 'template');
   assertOptionalString(obj['caseId'], 'caseId');
   assertOptionalString(obj['runId'], 'runId');
@@ -509,12 +518,13 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
         throw new InvalidParamsError('模板 start 传入 members 时必须提供 1–8 项数组。');
       }
       assertOptionalString(obj['title'], 'title');
-      assertValidatedMultiCaseOptions(obj, template);
+      // action='start' 必带 requestId：放行历史 65..100 至 Sidecar/Store 幂等查询（非重放新建由 Sidecar/Store 严格拒收 >64）
+      assertValidatedMultiCaseOptions(obj, template, LEGACY_MAX_CASE_RUNS);
       if (obj['config'] !== undefined) {
         if (!obj['config'] || typeof obj['config'] !== 'object' || Array.isArray(obj['config'])) {
           throw new InvalidParamsError('字段 config 必须为 JSON 对象。');
         }
-        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template);
+        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template, LEGACY_MAX_CASE_RUNS);
       }
     } else {
       assertOptionalString(obj['adapter'], 'adapter');
@@ -526,11 +536,11 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
         if (!obj['config'] || typeof obj['config'] !== 'object' || Array.isArray(obj['config'])) {
           throw new InvalidParamsError('字段 config 必须为 JSON 对象。');
         }
-        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template);
+        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template, LEGACY_MAX_CASE_RUNS);
       }
       assertOptionalString(obj['sessionKey'], 'sessionKey');
       assertOptionalString(obj['memoryKey'], 'memoryKey');
-      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 64);
+      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, LEGACY_MAX_CASE_RUNS);
     }
     assertOptionalString(obj['actorSubject'], 'actorSubject');
     wrapProtocolValidation(() =>
@@ -694,7 +704,7 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
 export function validateStopInput(raw: unknown): Record<string, unknown> {
   const obj = assertPlainObject(raw, 'overseer_stop');
   assertClosedKeys(obj, STOP_KEYS, 'overseer_stop');
-  assertExternalWriteRequestId(obj['requestId']);
+  const requestId = assertExternalWriteRequestId(obj['requestId']);
   const runId = assertOptionalString(obj['runId'], 'runId');
   const caseId = assertOptionalString(obj['caseId'], 'caseId');
   if (!runId && !caseId) {

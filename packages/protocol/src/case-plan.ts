@@ -2,6 +2,8 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import {
+  LEGACY_MAX_CASE_RUNS,
+  MAX_CASE_RUNS,
   canonicalIntent,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
@@ -68,7 +70,11 @@ function resolveProtocolVersion(raw: unknown): number {
 /** 校验并编译 4 模板 CasePlan（封闭字段集、配置优先级、角色严分区与白名单约束）。 */
 export function compileCasePlan(
   rawInput: RawCasePlanInput,
-  options?: { readonly strict?: boolean; readonly defaultProtocolVersion?: number },
+  options?: {
+    readonly strict?: boolean;
+    readonly defaultProtocolVersion?: number;
+    readonly allowLegacyMaxRuns?: boolean;
+  },
 ): CompiledCasePlan {
   if (!rawInput || typeof rawInput !== 'object') {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'Case 计划入参必须为对象。');
@@ -134,8 +140,15 @@ export function compileCasePlan(
   }
 
   const maxRuns = readConfigOrTop<number>(configObj, inputObj, 'maxRuns') ?? defaults.maxRuns;
-  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > 64) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为 1–64 之间的整数。', { reason: 'invalid_max_runs' });
+  // 历史库读取（strict=false）与同号幂等重放（allowLegacyMaxRuns=true）保留历史 65..100 原预算，禁静默截断；新建严格限制 1..64
+  const maxAllowedRuns =
+    !strict || options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
+  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > maxAllowedRuns) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `maxRuns 必须为 1–${maxAllowedRuns} 之间的整数。`,
+      { reason: 'invalid_max_runs' },
+    );
   }
 
   const maxReworks = readConfigOrTop<number>(configObj, inputObj, 'maxReworks') ?? 0;

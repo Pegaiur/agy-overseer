@@ -74,7 +74,7 @@
   - **依赖**：无。
   - **独立验收**：`pnpm run typecheck` + 混合 `any/all`、活跃暂停透出 `activeRunCount`、旧段 `superseded`、旧库 `pendingWakes` 补发清除、512 KiB 裁剪、UI `ask_human` 回归全绿。
 
-- [ ] **W2 · 单源 `CompiledTurnSpec` 底座与 `maxRuns` 统一**
+- [x] **W2 · 单源 `CompiledTurnSpec` 底座与 `maxRuns` 统一**
   - **范围**：
     - 新增 `packages/protocol/src/turn-spec.ts` 编译本轮阶段、目标席、读写权、配对预算、4 态历史可见性、3 态会话寿命与 `retention`；
     - 消除 `packages/sidecar/src/service-case-multi.ts`、`packages/store/src/writes-case-multi.ts`、`packages/sidecar/src/case-engine-multi.ts`、`packages/sidecar/src/case-prompt.ts`、`packages/sidecar/src/session-reuse.ts` 的首轮/盲审/会话重复推导；
