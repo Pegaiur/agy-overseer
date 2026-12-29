@@ -539,3 +539,18 @@ export function assertTargetMembersNotBusy(
     },
   );
 }
+
+/** 解析建案冻结的成员执行快照 JSON；优先使用显式快照，其次查 config_json.memberExecutionSnapshots。 */
+export function resolveFrozenMemberSnapshotJson(
+  configJson: string | undefined,
+  memberId: string,
+  explicit?: Readonly<Record<string, unknown>>,
+): string {
+  if (explicit) return JSON.stringify(explicit);
+  const snaps = parseJsonObject(configJson)['memberExecutionSnapshots'];
+  if (snaps && typeof snaps === 'object' && !Array.isArray(snaps)) {
+    const found = (snaps as Record<string, unknown>)[memberId];
+    if (found && typeof found === 'object') return JSON.stringify(found);
+  }
+  return '{}';
+}

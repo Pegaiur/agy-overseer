@@ -7,7 +7,7 @@ import {
   type RunAccess, type TurnStage,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
-import { consumeReturnHold, parseReturnHolds, serializeReturnHolds } from './return-holds.ts';
+import { consumeReturnHold, parseReturnHolds, reserveReturnHold, serializeReturnHolds } from './return-holds.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
 import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
@@ -16,7 +16,14 @@ import {
   insertRunRow,
   queryUnresolvedUnknownRunIds,
   recordDeferredPeerFailure,
+  resolveFrozenMemberSnapshotJson,
 } from './writes-primitives.ts';
+
+export {
+  reserveInlinePeerAskTx,
+  type ReserveInlinePeerAskInput,
+  type ReserveInlinePeerAskResult,
+} from './writes-inline-peer.ts';
 
 export interface ReserveRunSpec {
   readonly runId?: string;
@@ -69,30 +76,23 @@ export interface ReserveCaseRunsResult {
   readonly exitFact: ProtocolExitFact | null;
 }
 
-export interface ReserveInlinePeerAskInput {
-  readonly childRunId?: string;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly parentRunId: string;
-  readonly parentMemberId: string;
-  readonly instanceId: string;
-  readonly toMemberId: string;
-  readonly toAdapter: string;
-  readonly workspaceId: string | null;
-  readonly question: string;
-  readonly refs?: readonly string[];
-  readonly inlineSeq: number;
-  readonly parentStage: TurnStage;
-  readonly parentCycle?: number;
-  readonly sessionKey?: string | null;
-  readonly memoryKey?: string | null;
-  readonly now?: string;
-}
+export type ReserveCaseRunsCoreKind =
+  | 'resume'
+  | 'handover'
+  | 'solicit'
+  | 'ask_peer'
+  | 'ask_return'
+  | 'rework'
+  | 'turn';
 
-export interface ReserveInlinePeerAskResult {
-  readonly askPostId: number;
-  readonly childRunId: string;
-  readonly remainingRuns: number;
+export interface ReserveCaseRunsCoreInput extends Omit<ReserveCaseRunsInput, 'kind'> {
+  readonly kind: ReserveCaseRunsCoreKind;
+  readonly triggerBroadcastPostId?: number | null;
+  readonly runBroadcastPostId?: number | null;
+  readonly runTurnBroadcastKind?: 'gather' | 'ask_gather' | null;
+  readonly defaultWorkspaceId?: string | null;
+  readonly excludeBusyRunId?: string;
+  readonly injectSavepointError?: () => void;
 }
 
 export function normalizeOptionalKey(value: string | null | undefined): string | null {
@@ -190,25 +190,11 @@ export interface CaseRowForReserve {
   readonly current_q: number;
 }
 
-function resolveFrozenMemberSnapshotJson(
-  configJson: string | undefined,
-  memberId: string,
-  explicit?: Readonly<Record<string, unknown>>,
-): string {
-  if (explicit) return JSON.stringify(explicit);
-  const snaps = parseJsonObject(configJson)['memberExecutionSnapshots'];
-  if (snaps && typeof snaps === 'object' && !Array.isArray(snaps)) {
-    const found = (snaps as Record<string, unknown>)[memberId];
-    if (found && typeof found === 'object') return JSON.stringify(found);
-  }
-  return '{}';
-}
-
-/** 在调用方既有事务内执行后继 Runs 预留（不吞错，供单事务 resumeCaseTx 与 SAVEPOINT reserveCaseRunsTx 复用）。 */
+/** 在调用方既有事务内执行后继 Runs 预留（不吞错，供 resumeCaseTx、reserveCaseRunsTx 与结算 SAVEPOINT 复用）。 */
 export function reserveCaseRunsInCurrentTx(
   db: SqliteDatabaseLike,
   caseRow: CaseRowForReserve,
-  input: ReserveCaseRunsInput,
+  input: ReserveCaseRunsCoreInput,
   now: string,
 ): {
   readonly triggerPostId: number | null;
@@ -232,6 +218,10 @@ export function reserveCaseRunsInCurrentTx(
 
   if (input.triggerPost) {
     const tp = input.triggerPost;
+    const tpPayload = {
+      ...tp.payload,
+      ...(input.triggerBroadcastPostId ? { broadcastPostId: input.triggerBroadcastPostId } : {}),
+    };
     const ins = db
       .prepare(
         `INSERT INTO posts (
@@ -247,7 +237,7 @@ export function reserveCaseRunsInCurrentTx(
         tp.toMembers ? JSON.stringify(tp.toMembers) : null,
         tp.refPostId ?? null,
         tp.sourceRunId ?? null,
-        JSON.stringify(tp.payload),
+        JSON.stringify(tpPayload),
         now,
       );
     triggerPostId = Number(ins.lastInsertRowid);
@@ -257,7 +247,7 @@ export function reserveCaseRunsInCurrentTx(
   if (
     caseRow.template === 'review_loop' &&
     (input.stage === 'implement' || input.stage === 'rework') &&
-    input.runs.some((r) => r.access === 'write')
+    (input.kind === 'ask_peer' || input.runs.some((r) => r.access === 'write'))
   ) {
     const members = parseJsonArray<{ role?: string; access?: string }>(caseRow.members_json);
     reservedForFutureReview = members.filter(
@@ -265,7 +255,20 @@ export function reserveCaseRunsInCurrentTx(
     ).length;
   }
 
-  if (input.consumeReturnHoldAskPostId !== undefined) {
+  if (input.kind === 'ask_peer') {
+    const directNeed = input.runs.length + 1;
+    const totalNeed = directNeed + reservedForFutureReview;
+    if (spRemaining < totalNeed) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `ask_peer 需预扣 ${directNeed} 并保留评审额度 ${reservedForFutureReview}，剩余 ${spRemaining}。`,
+        { reason: 'budget_exhausted', details: { reason: 'budget_exhausted', needed: totalNeed, available: spRemaining } },
+      );
+    }
+    if (!triggerPostId) throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_peer 缺少 askPostId。');
+    spRemaining -= directNeed;
+    spHolds = reserveReturnHold(spHolds, triggerPostId, 1);
+  } else if (input.consumeReturnHoldAskPostId !== undefined) {
     spHolds = consumeReturnHold(spHolds, input.consumeReturnHoldAskPostId);
     if (reservedForFutureReview > 0 && spRemaining < reservedForFutureReview) {
       throw new ContractError(
@@ -274,20 +277,30 @@ export function reserveCaseRunsInCurrentTx(
         { reason: 'budget_exhausted', details: { reason: 'budget_exhausted' } },
       );
     }
+  } else if (input.kind === 'ask_return') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_return 缺少 askReturnPostId。', {
+      reason: 'return_hold_insufficient',
+      details: { reason: 'return_hold_insufficient' },
+    });
   } else {
     const directNeed = input.runs.length;
-    const totalNeed = directNeed + reservedForFutureReview;
+    const extraReserve =
+      input.kind === 'handover' || input.kind === 'rework' || input.kind === 'resume'
+        ? reservedForFutureReview
+        : 0;
+    const totalNeed = directNeed + extraReserve;
     if (spRemaining < totalNeed) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
-        `预留需 ${directNeed} 并保留评审额度 ${reservedForFutureReview}，剩余 ${spRemaining}。`,
-        { reason: 'budget_exhausted', details: { reason: 'budget_exhausted' } },
+        `预留需 ${directNeed} 并保留评审额度 ${extraReserve}，剩余 ${spRemaining}。`,
+        { reason: 'budget_exhausted', details: { reason: 'budget_exhausted', needed: totalNeed, available: spRemaining } },
       );
     }
     spRemaining -= directNeed;
   }
 
-  if (input.setCurrentQ && triggerPostId) {
+  // 保护 current_q：仅当无阻断盲审（且遇失败旧卷时须为新独立评审）且非 ask_return 才更新 current_q
+  if (input.setCurrentQ && triggerPostId && input.kind !== 'ask_return') {
     const currentQFailed = bbBefore.state === 'failed_incomplete' && bbBefore.solicitPostId === caseRow.current_q;
     if (!bbBefore.blocked && (!currentQFailed || input.independentReview === true)) {
       nextQ = triggerPostId;
@@ -307,7 +320,10 @@ export function reserveCaseRunsInCurrentTx(
     caseRow.id,
     input.runs.map((spec) => spec.memberId),
     visBefore,
-    { onlyInlineChildren: true },
+    {
+      ...(input.excludeBusyRunId ? { excludeRunId: input.excludeBusyRunId } : {}),
+      onlyInlineChildren: true,
+    },
   );
 
   for (let i = 0; i < input.runs.length; i += 1) {
@@ -315,7 +331,7 @@ export function reserveCaseRunsInCurrentTx(
     const newRunId = spec.runId ?? `run-${crypto.randomUUID()}`;
     const sessionKey = normalizedBatch[i]!.sessionKey;
     const memoryKey = normalizedBatch[i]!.memoryKey;
-    const wsId = spec.workspaceId ?? null;
+    const wsId = spec.workspaceId ?? input.defaultWorkspaceId ?? null;
     if (spec.access === 'write' && wsId) {
       acquireWorkspaceWriteLock(db, {
         workspaceId: wsId,
@@ -334,20 +350,26 @@ export function reserveCaseRunsInCurrentTx(
             ? null
             : triggerPostId)
         : triggerPostId;
+    const resolvedTurnContext = spec.turnContext
+      ? {
+          ...spec.turnContext,
+          ...((input.setCurrentQ || input.existingTriggerPostId !== undefined) &&
+          triggerPostId &&
+          !spec.turnContext.solicitPostId
+            ? { solicitPostId: triggerPostId }
+            : {}),
+          ...(input.runBroadcastPostId &&
+          input.runTurnBroadcastKind === 'gather' &&
+          !spec.turnContext.broadcastPostId
+            ? { broadcastPostId: input.runBroadcastPostId }
+            : {}),
+        }
+      : undefined;
     const runInput = {
       ...(spec.inputPayload ?? {}),
-      ...(spec.turnContext
-        ? {
-            turnContext: {
-              ...spec.turnContext,
-              ...((input.setCurrentQ || input.existingTriggerPostId !== undefined) &&
-              triggerPostId &&
-              !spec.turnContext.solicitPostId
-                ? { solicitPostId: triggerPostId }
-                : {}),
-            },
-          }
-        : {}),
+      ...(resolvedTurnContext ? { turnContext: resolvedTurnContext } : {}),
+      ...(input.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
+      ...(input.runBroadcastPostId ? { broadcastPostId: input.runBroadcastPostId } : {}),
     };
     const initBinding: Record<string, unknown> = {
       ...(spec.initialBinding ?? {}),
@@ -374,6 +396,8 @@ export function reserveCaseRunsInCurrentTx(
     });
     reservedRunIds.push(newRunId);
   }
+
+  if (input.injectSavepointError) input.injectSavepointError();
 
   db.prepare(
     `UPDATE cases SET remaining_runs = ?, return_holds_json = ?, current_q = ?, updated_at = ? WHERE id = ?`,
@@ -571,198 +595,5 @@ export function transitionIdleCaseToWaitingTx(
       now,
     );
     return { transitioned: true, revision: nextRev };
-  });
-}
-
-/**
- * 轮内 peer-ask 原子预留：
- * - 校验 Case running / segment / 父 Run 活跃且未停止 / 无阻断盲审；
- * - 原子写 ask 帖（source_run_id = NULL，payload 携带 parentRunId 与 inlineSeq）及单个只读子 Run；
- * - 仅扣 1 次额度，无 returnHold（review_loop 生产期保留评审名册配对余额）。
- */
-export function reserveInlinePeerAskTx(
-  db: SqliteDatabaseLike,
-  input: ReserveInlinePeerAskInput,
-): ReserveInlinePeerAskResult {
-  const now = input.now ?? new Date().toISOString();
-
-  return runImmediateTransaction(db, () => {
-    const parent = db
-      .prepare(`SELECT id, case_id, segment, instance_id, status, access FROM runs WHERE id = ?`)
-      .get(input.parentRunId) as
-      | { id: string; case_id: string; segment: number; instance_id: string; status: string; access: RunAccess }
-      | undefined;
-
-    if (!parent || parent.case_id !== input.caseId) {
-      throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到父运行：${input.parentRunId}`, {
-        reason: 'parent_run_not_found',
-      });
-    }
-    if (parent.instance_id !== input.instanceId) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行归属实例不匹配。', {
-        reason: 'instance_mismatch',
-      });
-    }
-    if (parent.status !== 'starting' && parent.status !== 'running') {
-      throw new ContractError(ERROR_CODES.CANCELLED, '父运行已停止或结束，拒绝轮内问询。', {
-        reason: 'PARENT_STOPPED',
-      });
-    }
-    if (parent.segment !== input.segment) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '父运行段号已失效。', {
-        reason: 'stale_segment',
-      });
-    }
-
-    const caseRow = db
-      .prepare(`SELECT id, template, state, segment, remaining_runs, config_json, members_json FROM cases WHERE id = ?`)
-      .get(input.caseId) as
-      | {
-          id: string;
-          template: CaseTemplate;
-          state: string;
-          segment: number;
-          remaining_runs: number;
-          config_json: string;
-          members_json: string;
-        }
-      | undefined;
-    if (!caseRow || caseRow.state !== 'running' || caseRow.segment !== input.segment) {
-      throw new ContractError(ERROR_CODES.CANCELLED, 'Case 不处于当前运行段，拒绝轮内问询。', {
-        reason: 'PARENT_STOPPED',
-      });
-    }
-
-    const vis = buildBlindVisibilityContext(db, caseRow.id, caseRow.state);
-    if (vis.blockingBlind.blocked) {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '阻断盲审期间禁止轮内问询。', {
-        reason: 'blind_review_pending',
-      });
-    }
-
-    const unresolved = queryUnresolvedUnknownRunIds(db, caseRow.id);
-    if (unresolved.length > 0) {
-      const hasHidden = unresolved.some((rid) => vis.hiddenRunIds.has(rid));
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在未释放的 unknown 运行占位，拒绝轮内问询。', {
-        reason: 'unresolved_runs',
-        details: {
-          reason: 'unresolved_runs',
-          ...(!hasHidden ? { unresolvedRunIds: unresolved } : {}),
-        },
-      });
-    }
-
-    assertTargetMembersNotBusy(db, caseRow.id, [input.toMemberId], vis);
-
-    let reservedForReview = 0;
-    if (
-      caseRow.template === 'review_loop' &&
-      (input.parentStage === 'implement' || input.parentStage === 'rework')
-    ) {
-      const members = parseJsonArray<{ role?: string; access?: string }>(caseRow.members_json);
-      reservedForReview = members.filter((m) => m.role === 'reviewer' && m.access === 'read').length;
-    }
-
-    if (caseRow.remaining_runs < 1 + reservedForReview) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `剩余预算不足（需 1 + 保留评审 ${reservedForReview}，剩余 ${caseRow.remaining_runs}）。`,
-        { reason: 'budget_exhausted', details: { reason: 'budget_exhausted' } },
-      );
-    }
-
-    const sessionKey = normalizeSessionResourceKey(input.sessionKey, input.toAdapter);
-    const memoryKey = normalizeMemoryResourceKey(input.memoryKey);
-    checkSessionAndMemoryConflicts(
-      db,
-      [{ adapter: input.toAdapter, memberId: input.toMemberId, sessionKey, memoryKey }],
-      { currentCaseId: caseRow.id },
-    );
-
-    const askPayload = {
-      kind: 'ask',
-      inline: true,
-      parentRunId: input.parentRunId,
-      inlineSeq: input.inlineSeq,
-      originAccess: parent.access,
-      question: input.question,
-      ...(input.refs && input.refs.length > 0 ? { refs: [...input.refs] } : {}),
-      stage: input.parentStage,
-      ...(input.parentCycle !== undefined ? { cycle: input.parentCycle } : {}),
-    };
-    const askRes = db
-      .prepare(
-        `INSERT INTO posts (
-           case_id, segment, kind, from_member, to_members_json,
-           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-         ) VALUES (?, ?, 'question', ?, ?, NULL, NULL, NULL, ?, NULL, ?)`,
-      )
-      .run(
-        caseRow.id,
-        caseRow.segment,
-        input.parentMemberId,
-        JSON.stringify([input.toMemberId]),
-        JSON.stringify(askPayload),
-        now,
-      );
-    const askPostId = Number(askRes.lastInsertRowid);
-
-    const childRunId =
-      typeof input.childRunId === 'string' && input.childRunId.trim().length > 0
-        ? input.childRunId.trim()
-        : `run-${crypto.randomUUID()}`;
-    const turnContext: ProtocolTurnContext = {
-      stage: input.parentStage,
-      via: 'ask_reply',
-      originRunId: input.parentRunId,
-      ...(input.parentCycle !== undefined ? { cycle: input.parentCycle } : {}),
-    };
-    const isCodexInline = input.toAdapter === 'codex-gpt';
-    const childInput = {
-      inlinePeerAsk: true,
-      independentBlind: false,
-      parentRunId: input.parentRunId,
-      inlineSeq: input.inlineSeq,
-      askPostId,
-      question: input.question,
-      ...(input.refs && input.refs.length > 0 ? { refs: [...input.refs] } : {}),
-      originMemberId: input.parentMemberId,
-      originAccess: parent.access,
-      ...(isCodexInline ? { ephemeral: true } : {}),
-      turnContext,
-    };
-    const inlineExecJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, input.toMemberId);
-    const inlineBindingJson = isCodexInline ? JSON.stringify({ sessionMode: 'ephemeral' }) : '{}';
-    insertRunRow(db, {
-      id: childRunId,
-      caseId: caseRow.id,
-      segment: caseRow.segment,
-      triggerPostId: askPostId,
-      memberId: input.toMemberId,
-      workspaceId: input.workspaceId,
-      adapter: input.toAdapter,
-      purpose: 'consult',
-      access: 'read',
-      instanceId: input.instanceId,
-      inputJson: JSON.stringify(childInput),
-      executionJson: inlineExecJson,
-      bindingJson: inlineBindingJson,
-      sessionKey,
-      memoryKey,
-      now,
-    });
-
-    const nextRemaining = caseRow.remaining_runs - 1;
-    db.prepare(`UPDATE cases SET remaining_runs = ?, updated_at = ? WHERE id = ?`).run(
-      nextRemaining,
-      now,
-      caseRow.id,
-    );
-
-    return {
-      askPostId,
-      childRunId,
-      remainingRuns: nextRemaining,
-    };
   });
 }

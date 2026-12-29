@@ -68,6 +68,7 @@ export {
 } from './doctor.ts';
 
 export {
+  foldFrozenCwdKey,
   foldPathKey,
   isWithinRootWin,
   normalizeWinPath,

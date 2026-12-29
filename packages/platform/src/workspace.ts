@@ -1,6 +1,7 @@
 // packages/platform/src/workspace.ts — Windows 路径词法折叠与 Git 工作区只读探测
 
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { StopEvidence, WorkspaceProbeResult } from '@ovsr/protocol';
 import {
@@ -219,6 +220,19 @@ function computeRelativePosix(rootNorm: string, cwdNorm: string): string {
     return rel.length > 0 ? rel : '.';
   }
   return '.';
+}
+
+/**
+ * 规范化历史 frozenCwd / checkoutRoot 比较键：
+ * 仅在目标平台与本机一致且路径实际存在时解析 realpath，避免跨平台单测或已删除目录误抛错。
+ */
+export function foldFrozenCwdKey(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const candidate =
+    platform === process.platform && fs.existsSync(rawPath) ? realpathSafe(rawPath) : rawPath;
+  return foldPathKey(normalizeWinPath(candidate), platform);
 }
 
 /**

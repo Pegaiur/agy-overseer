@@ -12,6 +12,7 @@ import {
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
+  normalizeValidatedSourceSelection,
 } from '@ovsr/protocol';
 import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import {
@@ -115,12 +116,7 @@ function assertValidatedWorkspaceAndSource(
   const topScope = assertValidatedScope(obj['scope'], 'scope');
   const sourceRunId = assertOptionalString(obj['sourceRunId'], 'sourceRunId');
   const sourceMode = assertOptionalString(obj['sourceMode'], 'sourceMode');
-  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
-    throw new InvalidParamsError('字段 sourceMode 仅允许 default 或 changes。');
-  }
-  if (sourceMode !== undefined && !sourceRunId) {
-    throw new InvalidParamsError('sourceMode 必须配对提供 sourceRunId。');
-  }
+  wrapProtocolValidation(() => normalizeValidatedSourceSelection(sourceRunId, sourceMode));
 
   const isolation = assertOptionalString(obj['isolation'], 'isolation');
   if (isolation !== undefined && isolation !== 'direct' && isolation !== 'worktree') {

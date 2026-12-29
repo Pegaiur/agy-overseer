@@ -6,6 +6,7 @@ import {
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
+  normalizeValidatedSourceSelection,
   resolveEphemeralTriState,
   type WorkspaceDispatchMode,
 } from './intent.ts';
@@ -246,15 +247,10 @@ export function compileCasePlan(
   const entryPaths = normalizeValidatedEntryPaths(readConfigOrTop<readonly string[]>(configObj, inputObj, 'entryPaths'));
   const imagePaths = normalizeValidatedImagePaths(readConfigOrTop<readonly string[]>(configObj, inputObj, 'imagePaths'));
 
-  const sourceRunIdRaw = readConfigOrTop<string>(configObj, inputObj, 'sourceRunId');
-  const sourceRunId = typeof sourceRunIdRaw === 'string' && sourceRunIdRaw.trim().length > 0 ? sourceRunIdRaw.trim() : undefined;
-  const sourceMode = readConfigOrTop<'default' | 'changes'>(configObj, inputObj, 'sourceMode');
-  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `无效 sourceMode：${String(sourceMode)}`, { reason: 'invalid_source_mode' });
-  }
-  if (sourceMode !== undefined && !sourceRunId) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'sourceMode 必须搭配 sourceRunId 使用。', { reason: 'source_run_id_required' });
-  }
+  const { sourceRunId, sourceMode } = normalizeValidatedSourceSelection(
+    readConfigOrTop<string>(configObj, inputObj, 'sourceRunId'),
+    readConfigOrTop<'default' | 'changes'>(configObj, inputObj, 'sourceMode'),
+  );
 
   const topEphemeral = resolveEphemeralTriState({ ephemeral: rawInput.ephemeral, ephemeralTriState: rawInput.ephemeralTriState });
   if (topEphemeral === 'ephemeral' && typeof rawInput.threadId === 'string' && rawInput.threadId.trim()) {

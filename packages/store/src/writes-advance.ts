@@ -1,24 +1,20 @@
 // packages/store/src/writes-advance.ts — 多成员结算推进、规划期容错与 SAVEPOINT ovsr_advance_sp 精确局部回滚
 
-import crypto from 'node:crypto';
 import {
   ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
   type RunAccess, type SendState, type StopEvidence, type TerminalRunStatus,
 } from '@ovsr/protocol';
 import {
-  parseJsonArray, parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike,
+  parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike,
 } from './db-types.ts';
 import {
-  consumeReturnHold, parseReturnHolds, refundReturnHold, reserveReturnHold,
+  parseReturnHolds, refundReturnHold,
   restoreReturnHoldOnPreSendFailure, serializeReturnHolds,
 } from './return-holds.ts';
-import { buildBlindVisibilityContext } from './visibility.ts';
-import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
-import { acquireWorkspaceWriteLock } from './workspace-locks.ts';
 import {
   hasActiveSiblingsInNonBlindConsult, isRecoverableReservationError,
-  resolveRunStageFromInput,
+  reserveCaseRunsInCurrentTx, resolveRunStageFromInput,
 } from './writes-case-reserve.ts';
 import {
   commitEffectiveDeliveryInTx,
@@ -29,8 +25,6 @@ import {
 } from './writes-advance-helpers.ts';
 import {
   applySettledRunRowInTx,
-  assertTargetMembersNotBusy,
-  insertRunRow,
   recordDeferredPeerFailure,
   resolveEffectiveRunSettlement,
 } from './writes-primitives.ts';
@@ -544,7 +538,7 @@ export function settleRunAndAdvanceWithSavepointTx(
       };
     }
 
-    // 3. 仅用 SAVEPOINT ovsr_advance_sp 包围后继预留
+    // 3. 仅用 SAVEPOINT ovsr_advance_sp 包围后继预留（复核事务内最新状态并委托共享 reserveCaseRunsInCurrentTx）
     const resPlan = plan.reserve;
     let currentQ = caseRow.current_q;
     const reservedRunIds: string[] = [];
@@ -557,169 +551,43 @@ export function settleRunAndAdvanceWithSavepointTx(
         throw new ContractError(ERROR_CODES.STALE_CONTROL, '推进期间 Case 状态或 segment 已变化。', { reason: 'stale_advance' });
       }
 
-      // 在 INSERT 新 triggerPost 之前读取盲审上下文，防止把刚插入且无 Run 的新 Q 误判为 failed_incomplete
-      const visBefore = buildBlindVisibilityContext(db, caseRow.id, recheck.state);
-      const bbBefore = visBefore.blockingBlind;
-
-      let spRemaining = recheck.remaining_runs;
-      let spHolds = parseReturnHolds(recheck.return_holds_json);
-      let triggerPostId = resPlan.existingTriggerPostId ?? null;
-
-      if (resPlan.triggerPost) {
-        const tp = resPlan.triggerPost;
-        const tpPayload = { ...tp.payload, ...(broadcastPostId ? { broadcastPostId } : {}) };
-        const tIns = db
-          .prepare(
-            `INSERT INTO posts (
-               case_id, segment, kind, from_member, to_members_json,
-               ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)`,
-          )
-          .run(
-            caseRow.id, caseRow.segment, tp.kind, tp.fromMember ?? null,
-            tp.toMembers ? JSON.stringify(tp.toMembers) : null,
-            tp.refPostId ?? null, tp.sourceRunId ?? null, JSON.stringify(tpPayload), now,
-          );
-        triggerPostId = Number(tIns.lastInsertRowid);
-      }
-
-      // 生产期直连与返工（review_loop 的 implement/rework）必须保留完整评审名册后续额度
-      let reservedForFutureReview = 0;
-      if (caseRow.template === 'review_loop' && (resPlan.stage === 'implement' || resPlan.stage === 'rework')) {
-        const members = parseJsonArray<{ role?: string; access?: string }>(caseRow.members_json);
-        reservedForFutureReview = members.filter((m) => m.role === 'reviewer' && m.access === 'read').length;
-      }
-
-      if (resPlan.kind === 'ask_peer') {
-        const directNeed = resPlan.runs.length + 1;
-        const totalRequired = directNeed + reservedForFutureReview;
-        if (spRemaining < totalRequired) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, `ask_peer 需预扣 ${directNeed} 并保留评审额度 ${reservedForFutureReview}，剩余 ${spRemaining}。`, {
-            reason: 'budget_exhausted', details: { reason: 'budget_exhausted', needed: totalRequired, available: spRemaining },
-          });
-        }
-        if (!triggerPostId) throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_peer 缺少 askPostId。');
-        spRemaining -= directNeed;
-        spHolds = reserveReturnHold(spHolds, triggerPostId, 1);
-      } else if (resPlan.kind === 'ask_return') {
-        if (!resPlan.askReturnPostId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'ask_return 缺少 askReturnPostId。', {
-            reason: 'return_hold_insufficient', details: { reason: 'return_hold_insufficient' },
-          });
-        }
-        spHolds = consumeReturnHold(spHolds, resPlan.askReturnPostId);
-      } else {
-        const directNeed = resPlan.runs.length;
-        const extraReserve = resPlan.kind === 'handover' || resPlan.kind === 'rework' ? reservedForFutureReview : 0;
-        const totalRequired = directNeed + extraReserve;
-        if (spRemaining < totalRequired) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, `后继预留需 ${directNeed} 并保留评审额度 ${extraReserve}，剩余 ${spRemaining}。`, {
-            reason: 'budget_exhausted', details: { reason: 'budget_exhausted', needed: totalRequired, available: spRemaining },
-          });
-        }
-        spRemaining -= directNeed;
-      }
-
-      // 保护 current_q：仅当无阻断盲审（且遇失败旧卷时须为新独立评审）且非 ask_return 才更新 current_q
-      let nextQ = recheck.current_q;
-      if (resPlan.setCurrentQ && triggerPostId) {
-        const currentQFailed = bbBefore.state === 'failed_incomplete' && bbBefore.solicitPostId === recheck.current_q;
-        if (!bbBefore.blocked && (!currentQFailed || resPlan.independentReview === true) && resPlan.kind !== 'ask_return') {
-          nextQ = triggerPostId;
-        }
-      }
-
-      const normalizedAdvBatch = resPlan.runs.map((spec) => ({
-        adapter: spec.adapter,
-        memberId: spec.memberId,
-        sessionKey: normalizeSessionResourceKey(spec.sessionKey, spec.adapter),
-        pendingThreadId: spec.pendingThreadId ?? null,
-        memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
-      }));
-      checkSessionAndMemoryConflicts(db, normalizedAdvBatch, { currentCaseId: caseRow.id });
-      assertTargetMembersNotBusy(
+      const reserved = reserveCaseRunsInCurrentTx(
         db,
-        caseRow.id,
-        resPlan.runs.map((spec) => spec.memberId),
-        visBefore,
-        { excludeRunId: run.id, onlyInlineChildren: true },
-      );
-
-      const caseConfigObj = parseJsonObject(caseRow.config_json);
-      const memberSnapshotsObj =
-        caseConfigObj['memberExecutionSnapshots'] &&
-        typeof caseConfigObj['memberExecutionSnapshots'] === 'object' &&
-        !Array.isArray(caseConfigObj['memberExecutionSnapshots'])
-          ? (caseConfigObj['memberExecutionSnapshots'] as Record<string, Record<string, unknown>>)
-          : undefined;
-
-      for (let i = 0; i < resPlan.runs.length; i += 1) {
-        const spec = resPlan.runs[i]!;
-        const newRunId = spec.runId ?? `run-${crypto.randomUUID()}`;
-        const sessionKey = normalizedAdvBatch[i]!.sessionKey;
-        const memoryKey = normalizedAdvBatch[i]!.memoryKey;
-        const wsId = spec.workspaceId ?? run.workspace_id;
-        if (spec.access === 'write' && wsId) {
-          acquireWorkspaceWriteLock(db, {
-            workspaceId: wsId,
-            caseId: caseRow.id,
-            runId: newRunId,
-            now,
-          });
-        }
-
-        const resolvedTurnContext = spec.turnContext
-          ? {
-              ...spec.turnContext,
-              ...(resPlan.setCurrentQ && triggerPostId && !spec.turnContext.solicitPostId
-                ? { solicitPostId: triggerPostId }
-                : {}),
-              ...(broadcastPostId && plan.broadcast?.kind === 'gather' && !spec.turnContext.broadcastPostId
-                ? { broadcastPostId }
-                : {}),
-            }
-          : undefined;
-        const runInput = {
-          ...(spec.inputPayload ?? {}),
-          ...(resolvedTurnContext ? { turnContext: resolvedTurnContext } : {}),
-          ...(resPlan.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
-          ...(broadcastPostId ? { broadcastPostId } : {}),
-        };
-        const initBinding: Record<string, unknown> = {
-          ...(spec.initialBinding ?? {}),
-          ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
-        };
-        const effectiveSnapshot = spec.executionSnapshot ?? memberSnapshotsObj?.[spec.memberId];
-        const execJson = effectiveSnapshot ? JSON.stringify(effectiveSnapshot) : '{}';
-        insertRunRow(db, {
-          id: newRunId,
+        {
+          ...caseRow,
+          state: recheck.state,
+          segment: recheck.segment,
+          remaining_runs: recheck.remaining_runs,
+          return_holds_json: recheck.return_holds_json,
+          current_q: recheck.current_q,
+        },
+        {
           caseId: caseRow.id,
-          segment: caseRow.segment,
-          triggerPostId,
-          memberId: spec.memberId,
-          workspaceId: wsId,
-          adapter: spec.adapter,
-          purpose: spec.purpose,
-          access: spec.access,
+          segment: recheck.segment,
           instanceId: input.instanceId,
-          inputJson: JSON.stringify(runInput),
-          executionJson: execJson,
-          bindingJson: JSON.stringify(initBinding),
-          sessionKey,
-          memoryKey,
-          now,
-        });
-        reservedRunIds.push(newRunId);
-      }
-
-      if (input.injectSavepointError) input.injectSavepointError();
-
-      db.prepare(`UPDATE cases SET remaining_runs = ?, return_holds_json = ?, current_q = ?, updated_at = ? WHERE id = ?`)
-        .run(spRemaining, serializeReturnHolds(spHolds), nextQ, now, caseRow.id);
+          kind: resPlan.kind,
+          stage: resPlan.stage,
+          cycle: resPlan.cycle,
+          triggerPost: resPlan.triggerPost,
+          existingTriggerPostId: resPlan.existingTriggerPostId,
+          setCurrentQ: resPlan.setCurrentQ,
+          independentReview: resPlan.independentReview,
+          consumeReturnHoldAskPostId: resPlan.askReturnPostId,
+          runs: resPlan.runs,
+          triggerBroadcastPostId: broadcastPostId,
+          runBroadcastPostId: broadcastPostId,
+          runTurnBroadcastKind: plan.broadcast?.kind ?? null,
+          defaultWorkspaceId: run.workspace_id,
+          excludeBusyRunId: run.id,
+          injectSavepointError: input.injectSavepointError,
+        },
+        now,
+      );
+      reservedRunIds.push(...reserved.reservedRunIds);
 
       db.exec('RELEASE SAVEPOINT ovsr_advance_sp;');
-      remainingRuns = spRemaining;
-      currentQ = nextQ;
+      remainingRuns = reserved.nextRemaining;
+      currentQ = reserved.nextQ;
     } catch (err) {
       const check = isRecoverableReservationError(err);
       if (!check.recoverable) throw err;

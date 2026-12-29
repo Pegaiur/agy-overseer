@@ -363,6 +363,46 @@ export function normalizeValidatedScope(
   return out;
 }
 
+export type NormalizedSourceMode = NonNullable<SingleDispatchRawInput['sourceMode']>;
+
+export interface NormalizedSourceSelection {
+  readonly sourceRunId: string | undefined;
+  readonly sourceMode: NormalizedSourceMode | undefined;
+}
+
+/**
+ * 统一校验并归一化 sourceRunId / sourceMode 配对语义：
+ * - sourceMode 仅允许 'default' | 'changes'；
+ * - 任一 sourceMode 均必须配对提供非空 sourceRunId。
+ */
+export function normalizeValidatedSourceSelection(
+  rawSourceRunId: unknown,
+  rawSourceMode: unknown,
+): NormalizedSourceSelection {
+  const sourceRunId =
+    typeof rawSourceRunId === 'string' && rawSourceRunId.trim().length > 0
+      ? rawSourceRunId.trim()
+      : undefined;
+  if (rawSourceMode === undefined) {
+    return { sourceRunId, sourceMode: undefined };
+  }
+  if (rawSourceMode !== 'default' && rawSourceMode !== 'changes') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 sourceMode：${String(rawSourceMode)}（仅支持 default / changes）。`,
+      { reason: 'invalid_source_mode' },
+    );
+  }
+  if (!sourceRunId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'sourceMode 必须配对提供非空 sourceRunId。',
+      { reason: 'source_run_id_required' },
+    );
+  }
+  return { sourceRunId, sourceMode: rawSourceMode };
+}
+
 function normalizeTrimmedOptional(value: string | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -442,22 +482,10 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   }
   const scope = wsScope ?? topScope;
 
-  const sourceRunId = normalizeTrimmedOptional(input.sourceRunId);
-  const sourceMode = input.sourceMode;
-  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `无效的 sourceMode：${String(sourceMode)}（仅支持 default / changes）。`,
-      { reason: 'invalid_source_mode' },
-    );
-  }
-  if (sourceMode === 'changes' && !sourceRunId) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      "sourceMode='changes' 必须配对提供非空 sourceRunId。",
-      { reason: 'source_run_id_required' },
-    );
-  }
+  const { sourceRunId, sourceMode } = normalizeValidatedSourceSelection(
+    input.sourceRunId,
+    input.sourceMode,
+  );
 
   if (
     input.isolation !== undefined &&

@@ -479,6 +479,11 @@ test('Rework-6：同检出并发 Case 各自冻结独立子目录 cwdRel，绝�
     })) as { caseId: string; runIds: string[] };
     await waitUntil(() => startedList.length === 1);
     assert.equal(foldPathKey(startedList[0]!.ctx.cwd ?? ''), foldPathKey(subA));
+    // P1-8：多成员 direct 首次建案必须持久化 workspaceLifecycleExtra（cwdRel 与 worktreeCwd）
+    const caseADetail = store.queryCaseDetailAllPosts(caseA.caseId, { viewer: 'internal_gather' });
+    const caseAWs = caseADetail?.workspaces?.[0] as { lifecycle?: Record<string, unknown> } | undefined;
+    assert.equal(caseAWs?.lifecycle?.['cwdRel'], 'pkg-a');
+    assert.equal(foldPathKey(String(caseAWs?.lifecycle?.['worktreeCwd'] ?? '')), foldPathKey(subA));
 
     enqueueScript({ autoSettle: true, outcome: { status: 'completed', summary: 'b ok', reportText: 'b ok', endTurnReceived: true } });
     const caseB = (await service.handleCall({

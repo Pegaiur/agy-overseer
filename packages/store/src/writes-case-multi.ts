@@ -14,7 +14,7 @@ import {
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import { foldFrozenCwdKey } from '@ovsr/platform';
 import {
   parseJsonObject,
   requireNonEmptyString,
@@ -113,7 +113,7 @@ export function startMultiMemberCaseTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldPathKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
   const now = input.now ?? new Date().toISOString();
   const plan = input.compiledPlan ?? compileCasePlan(input.planInput, { defaultProtocolVersion: 1 });
   const effectiveCanonicalIntent = input.canonicalIntentOverride ?? plan.canonicalIntent;
@@ -126,7 +126,10 @@ export function startMultiMemberCaseTx(
     if (existing) {
       const payload = parseJsonObject(existing.payload_json);
       const storedIntent = typeof payload['canonicalIntent'] === 'string' ? payload['canonicalIntent'] : '';
-      const storedCwd = typeof payload['frozenCwd'] === 'string' ? foldPathKey(payload['frozenCwd']) : '';
+      const storedCwd =
+        typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
+          ? foldFrozenCwdKey(payload['frozenCwd'])
+          : '';
       if (
         payload['action'] === 'start' &&
         storedCwd === foldedCwd &&

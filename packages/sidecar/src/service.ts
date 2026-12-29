@@ -22,7 +22,7 @@ import {
 } from '@ovsr/protocol';
 import {
   assertAbsoluteLocalPathOrFileUri,
-  foldPathKey,
+  foldFrozenCwdKey,
   probeWorkspace,
   realpathSafe,
 } from '@ovsr/platform';
@@ -338,10 +338,10 @@ export class SidecarService {
           ? existingReq.payload['canonicalIntent']
           : '';
       const storedCwd =
-        typeof existingReq.payload['frozenCwd'] === 'string'
-          ? foldPathKey(existingReq.payload['frozenCwd'])
+        typeof existingReq.payload['frozenCwd'] === 'string' && existingReq.payload['frozenCwd']
+          ? foldFrozenCwdKey(existingReq.payload['frozenCwd'])
           : '';
-      const foldedCwd = foldPathKey(cwd);
+      const foldedCwd = foldFrozenCwdKey(cwd);
       const replayOverrides = resolveDispatchReplayOverrides({
         payload: existingReq.payload,
         storedIntent,

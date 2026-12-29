@@ -16,7 +16,7 @@ import {
   type StoreStartCasePortResult,
   type WorkspaceKind,
 } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import { foldFrozenCwdKey } from '@ovsr/platform';
 import {
   mergePatchObject,
   parseJsonObject,
@@ -124,7 +124,7 @@ export function startCaseTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldPathKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
   const now = input.now ?? new Date().toISOString();
 
   return runImmediateTransaction(db, () => {
@@ -140,8 +140,8 @@ export function startCaseTx(
           ? storedPayload['canonicalIntent']
           : '';
       const storedCwd =
-        typeof storedPayload['frozenCwd'] === 'string'
-          ? foldPathKey(storedPayload['frozenCwd'])
+        typeof storedPayload['frozenCwd'] === 'string' && storedPayload['frozenCwd']
+          ? foldFrozenCwdKey(storedPayload['frozenCwd'])
           : '';
 
       const intentMatches = isLegacyCompatibleCanonicalIntent(
