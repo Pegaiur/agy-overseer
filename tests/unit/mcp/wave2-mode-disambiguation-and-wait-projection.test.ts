@@ -75,8 +75,8 @@ function makeCaseSnapshot(overrides: Partial<CaseStatusSnapshotPort> = {}): Case
   };
 }
 
-test('入口 mode 消歧：dispatch 与无 members 单发 case(start) 放行驱动 mode 并显式拒收 any/all；含 members 与 resume 拒收顶层 mode', async () => {
-  // 1. dispatch 与 submit_wait(dispatch) 放行驱动 mode 且不混淆 workspace.mode
+test('入口 mode 消歧：dispatch 新建/续问放行驱动 mode 并显式拒收 any/all；case(open/step) 拒收顶层 mode 仅认 members[i].mode', async () => {
+  // 1. dispatch 新建/续问与 submit_wait 对应分支放行驱动 mode 且不混淆 workspace.mode
   const d1 = validateDispatchInput({
     brief: '实现功能',
     purpose: 'implement',
@@ -85,6 +85,13 @@ test('入口 mode 消歧：dispatch 与无 members 单发 case(start) 放行驱�
   });
   assert.equal(d1['mode'], 'auto');
   assert.deepEqual(d1['workspace'], { mode: 'worktree' });
+
+  const dCont = validateDispatchInput({
+    workerId: 'wrk-mode-1',
+    brief: '续问模式',
+    mode: 'plan',
+  });
+  assert.equal(dCont['mode'], 'plan');
 
   const swDisp = validateSubmitWaitInput({
     brief: '实现功能',
@@ -98,100 +105,71 @@ test('入口 mode 消歧：dispatch 与无 members 单发 case(start) 放行驱�
   assert.equal(swDisp.payload['mode'], 'plan');
   assert.deepEqual(swDisp.payload['workspace'], { mode: 'worktree' });
 
-  // 2. 无 members 单发 case(start) 及 submit_wait 对应分支放行顶层驱动 mode
-  const singleStart = validateCaseInput({
-    action: 'start',
-    requestId: 'req-single-mode-1',
-    template: 'single',
-    brief: '单发检查',
-    mode: 'auto',
-  });
-  assert.equal(singleStart['mode'], 'auto');
-
-  const swSingleStart = validateSubmitWaitInput({
-    action: 'start',
-    requestId: 'req-sw-single-mode-1',
-    brief: '单发检查',
-    mode: 'auto',
-  });
-  assert.equal(swSingleStart.op, 'case');
-  assert.equal(swSingleStart.payload['mode'], 'auto');
-
-  // 3. 显式拒收等待模式保留字 any / all（大小写不敏感）
+  // 2. 显式拒收等待模式保留字 any / all（大小写不敏感）
   for (const reserved of ['any', 'all', 'ANY', 'ALL']) {
     assert.throws(
       () => validateDispatchInput({ brief: 'test', mode: reserved }),
       InvalidParamsError,
     );
     assert.throws(
-      () =>
-        validateCaseInput({
-          action: 'start',
-          requestId: `req-res-${reserved}`,
-          brief: 'test',
-          mode: reserved,
-        }),
+      () => validateDispatchInput({ workerId: 'wrk-mode-1', brief: 'test', mode: reserved }),
       InvalidParamsError,
     );
     assert.throws(
       () => validateSubmitWaitInput({ brief: 'test', mode: reserved }),
       InvalidParamsError,
     );
-  }
-
-  // 4. 含 members（含 template='single' 带 members）一律拒收顶层 mode，仅认 members[i].mode 并校验类型
-  for (const payload of [
-    {
-      action: 'start',
-      requestId: 'req-single-with-members-top-mode',
-      template: 'single',
-      brief: '带 members 单发',
-      mode: 'auto',
-      members: [{ id: 'm1', workerId: 'worker' }],
-    },
-    {
-      action: 'start',
-      requestId: 'req-consult-top-mode',
-      template: 'consult',
-      brief: '多席会诊',
-      mode: 'auto',
-      members: [{ id: 'm1', role: 'advisor', workerId: 'agy-expert' }],
-    },
-  ]) {
-    assert.throws(() => validateCaseInput(payload), InvalidParamsError);
-    assert.throws(() => validateSubmitWaitInput(payload), InvalidParamsError);
-  }
-
-  // 合法 members[i].mode 放行，非法类型/空串拒收
-  const validMembersStart = validateSubmitWaitInput({
-    action: 'start',
-    requestId: 'req-members-mode-ok',
-    template: 'single',
-    brief: '成员级模式',
-    members: [{ id: 'm1', workerId: 'worker', mode: 'auto' }],
-  });
-  assert.equal(validMembersStart.op, 'case');
-
-  for (const badMemberMode of ['', '   ', 123, true]) {
     assert.throws(
       () =>
         validateCaseInput({
-          action: 'start',
-          requestId: 'req-bad-member-mode',
-          template: 'consult',
-          brief: '非法成员模式',
-          members: [{ id: 'm1', role: 'advisor', workerId: 'agy-expert', mode: badMemberMode }],
+          action: 'open',
+          requestId: `req-res-${reserved}`,
+          brief: 'test',
+          members: [{ id: 'm1', profile: 'agy-expert', mode: reserved }],
         }),
       InvalidParamsError,
     );
   }
 
-  // 5. submit_wait 的 resume 分支维持封闭键集（拒收 mode）
+  // 3. case(open) 一律拒收顶层 mode，仅认 members[i].mode 并校验类型
+  const topModeOpen = {
+    action: 'open',
+    requestId: 'req-open-top-mode',
+    brief: '多席会诊',
+    mode: 'auto',
+    members: [{ id: 'm1', role: 'advisor', profile: 'agy-expert' }],
+  };
+  assert.throws(() => validateCaseInput(topModeOpen), InvalidParamsError);
+  assert.throws(() => validateSubmitWaitInput(topModeOpen), InvalidParamsError);
+
+  // 合法 members[i].mode 放行，非法类型/空串拒收
+  const validMembersOpen = validateSubmitWaitInput({
+    action: 'open',
+    requestId: 'req-members-mode-ok',
+    brief: '成员级模式',
+    members: [{ id: 'm1', profile: 'worker', mode: 'auto' }],
+  });
+  assert.equal(validMembersOpen.op, 'case');
+
+  for (const badMemberMode of ['', '   ', 123, true]) {
+    assert.throws(
+      () =>
+        validateCaseInput({
+          action: 'open',
+          requestId: 'req-bad-member-mode',
+          brief: '非法成员模式',
+          members: [{ id: 'm1', role: 'advisor', profile: 'agy-expert', mode: badMemberMode }],
+        }),
+      InvalidParamsError,
+    );
+  }
+
+  // 4. submit_wait 的 step 分支维持封闭键集（拒收 mode）
   assert.throws(
     () =>
       validateSubmitWaitInput({
-        action: 'resume',
-        requestId: 'req-resume-mode',
+        action: 'step',
+        requestId: 'req-step-mode',
         caseId: 'case-1',
         expectedRevision: 1,
         mode: 'auto',
@@ -199,7 +177,7 @@ test('入口 mode 消歧：dispatch 与无 members 单发 case(start) 放行驱�
     InvalidParamsError,
   );
 
-  // 6. MCP 层直接返 -32602（零 Sidecar 启动）
+  // 5. MCP 层直接返 -32602（零 Sidecar 启动）
   const mcp = createMcpServer({ env: createNonWorkerEnv() });
   const respReserved = await mcp.handleMessage({
     jsonrpc: '2.0',
@@ -219,12 +197,11 @@ test('入口 mode 消歧：dispatch 与无 members 单发 case(start) 放行驱�
     params: {
       name: 'overseer_submit_wait',
       arguments: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-mcp-members-mode',
-        template: 'single',
         brief: 'test',
         mode: 'auto',
-        members: [{ id: 'm1', workerId: 'worker' }],
+        members: [{ id: 'm1', profile: 'worker' }],
       },
     },
   });

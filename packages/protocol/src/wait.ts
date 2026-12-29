@@ -10,6 +10,7 @@ import type { ExitClass } from './domain.ts';
 import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitAnchor, ProtocolSuggestedAction } from './exit-boundary.ts';
 import type { ReviewOutcome, ReworkOutcome } from './ovsr-action.ts';
+import type { V6RoomPolicy } from './v6-types.ts';
 
 export const WAIT_STATES = Object.freeze([
   'pending',
@@ -57,6 +58,7 @@ export interface WaitItem {
   readonly kind: 'run' | 'case' | 'request';
   readonly state: WaitState;
   readonly runId?: string;
+  readonly workerId?: string;
   readonly caseId?: string;
   readonly segment?: number;
   readonly currentSegment?: number;
@@ -102,6 +104,7 @@ export interface WaitNextContinuation {
 export interface SubmitWaitReceipt {
   readonly requestId: string;
   readonly runId?: string;
+  readonly workerId?: string;
   readonly caseId?: string;
   readonly requestSegment?: number;
   readonly requestWaitId?: string;
@@ -110,10 +113,16 @@ export interface SubmitWaitReceipt {
   readonly state?: string;
   readonly status?: string;
   readonly revision?: number;
+  readonly keep?: boolean;
+  readonly executed?: boolean;
   readonly replayed?: boolean;
   readonly action?: string;
   readonly template?: string;
+  readonly policy?: V6RoomPolicy | null;
   readonly runIds?: readonly string[];
+  readonly broadcastPostId?: number;
+  readonly incomplete?: boolean;
+  readonly missingMembers?: readonly string[];
 }
 
 export interface WaitOutput {

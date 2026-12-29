@@ -292,7 +292,8 @@ test('Gate 2 接缝 1/2/4：真实 agy-acp 单发（entryPaths/imagePaths/Wire u
     assert.equal(st2.status, 'blocked');
     assert.equal(st2.reason, 'resume_failed');
     assert.equal(st2.sendState, 'none', 'preStartBlocked 严禁改写 send_state');
-    assert.equal(sidecar.store!.queryCaseStatus(c2)?.remainingRuns, 1, 'preStartBlocked 必须精确退还 remainingRuns');
+    assert.equal(sidecar.store!.queryCaseStatus(c2)?.state, 'waiting', 'V6 Worker 启前阻断必须停靠 waiting 保留排查而非自动退役');
+    assert.equal(sidecar.store!.queryCaseStatus(c2)?.remainingRuns, 0, 'V6 Worker 使用哨兵 remainingRuns=0');
     const detail2 = sidecar.store!.queryRunDetail(r2)!;
     assert.equal('deliveredEntryPaths' in detail2.binding, false, '未确认发送绝不写 deliveredEntryPaths');
 
@@ -330,7 +331,7 @@ test('Gate 2 接缝 1/2/4：真实 agy-acp 单发（entryPaths/imagePaths/Wire u
     assert.equal(c2bSt.state, 'waiting');
     assert.equal(c2bSt.exit?.exitClass, 'fault');
     assert.equal(c2bSt.exit?.reason, 'run_blocked');
-    assert.equal(c2bSt.remainingRuns, 1, 'model_unavailable 必须精确退还 remainingRuns');
+    assert.equal(c2bSt.remainingRuns, 0, 'V6 Worker 使用哨兵 remainingRuns=0');
     const detail2b = sidecar.store!.queryRunDetail(r2b)!;
     assert.equal('deliveredEntryPaths' in detail2b.binding, false, '启前阻断严禁落账 deliveredEntryPaths');
     assert.ok(((detail2b.result?.['warnings'] as string[] | undefined) ?? []).includes('config_option_missing:model'));

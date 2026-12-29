@@ -152,16 +152,21 @@ function startMockLegacySidecarServer(options: {
   });
 }
 
-test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPath / projection 校验边界', () => {
+test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保留 projectPath / projection 校验边界', () => {
   assert.equal(OVERSEER_VERSION, '5.7.0');
   const defs = buildCanonicalToolDefinitions('release');
   assert.equal(defs.length, 10);
 
   const byName = new Map(defs.map((d) => [d.name, d]));
   const dispatchDef = byName.get('overseer_dispatch')!;
-  assert.ok(dispatchDef.inputSchema.properties?.['brief']);
-  assert.ok(dispatchDef.inputSchema.properties?.['prompt']);
-  assert.equal(dispatchDef.inputSchema.additionalProperties, false);
+  assert.equal(dispatchDef.inputSchema.oneOf?.length, 4);
+  const dispatchCreateProps = (dispatchDef.inputSchema.oneOf?.[0]?.['properties'] ?? {}) as Record<
+    string,
+    unknown
+  >;
+  assert.ok(dispatchCreateProps['brief']);
+  assert.equal(dispatchCreateProps['prompt'], undefined);
+  assert.equal(dispatchDef.inputSchema.oneOf?.[0]?.['additionalProperties'], false);
 
   const queryDef = byName.get('overseer_query')!;
   assert.ok(queryDef.inputSchema.properties?.['projectPath']);
@@ -174,15 +179,12 @@ test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPa
   assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('projection'));
 
   const caseDef = byName.get('overseer_case')!;
-  assert.equal(caseDef.inputSchema.oneOf?.length, 5);
+  assert.equal(caseDef.inputSchema.oneOf?.length, 3);
   const closeBranch = caseDef.inputSchema.oneOf?.find(
     (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'close',
   );
-  const pauseBranch = caseDef.inputSchema.oneOf?.find(
-    (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'pause',
-  );
-  const resumeBranch = caseDef.inputSchema.oneOf?.find(
-    (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'resume',
+  const stepBranch = caseDef.inputSchema.oneOf?.find(
+    (b) => (b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const'] === 'step',
   );
   const closeReasonDesc = String(
     (closeBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
@@ -190,19 +192,16 @@ test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPa
   const closeSummaryDesc = String(
     (closeBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['summary']?.['description'] ?? '',
   );
-  const pauseReasonDesc = String(
-    (pauseBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
-  );
-  const resumeReasonDesc = String(
-    (resumeBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
+  const stepReasonDesc = String(
+    (stepBranch?.['properties'] as Record<string, Record<string, unknown>> | undefined)?.['reason']?.['description'] ?? '',
   );
   assert.ok(closeReasonDesc.includes('manual_close') && closeReasonDesc.includes('summary'));
   assert.ok(closeSummaryDesc.includes('自然语言'));
-  assert.ok(pauseReasonDesc.includes('manual_pause') && pauseReasonDesc.includes('paused'));
-  assert.ok(resumeReasonDesc.includes('仅去首尾空白'));
+  assert.ok(stepReasonDesc.includes('message'));
 
   const stopDef = byName.get('overseer_stop')!;
   assert.ok(stopDef.inputSchema.properties?.['runId']);
+  assert.ok(stopDef.inputSchema.properties?.['workerId']);
   assert.ok(stopDef.inputSchema.properties?.['caseId']);
 
   const waitDef = byName.get('overseer_wait')!;
@@ -210,29 +209,26 @@ test('v5.0.0 规范 10 工具 Schema 完整非空，且兼容 prompt / projectPa
   assert.ok(waitDef.inputSchema.properties?.['requestIds']);
 
   const swDef = byName.get('overseer_submit_wait')!;
-  assert.equal(swDef.inputSchema.oneOf?.length, 6);
+  assert.equal(swDef.inputSchema.oneOf?.length, 7);
 
-  // dispatch / submit_wait prompt 兼容与冲突拦截
-  const dNorm = validateDispatchInput({ prompt: 'inspect repo', requestId: 'req-p1' });
-  assert.equal(dNorm['brief'], 'inspect repo');
-  assert.equal('prompt' in dNorm, false);
-
-  const dSame = validateDispatchInput({ brief: 'same', prompt: ' same ', requestId: 'req-p2' });
-  assert.equal(dSame['brief'], 'same');
-
+  // V6 单轨显式拒收废弃 prompt 别名，仅接受 brief
   assert.throws(
-    () => validateDispatchInput({ brief: 'a', prompt: 'b', requestId: 'req-p3' }),
+    () => validateDispatchInput({ prompt: 'inspect repo', requestId: 'req-p1' }),
     InvalidParamsError,
   );
   assert.throws(() => validateDispatchInput({ requestId: 'req-p4' }), InvalidParamsError);
+  assert.throws(
+    () => validateSubmitWaitInput({ prompt: 'submit via prompt', requestId: 'req-sw-p1', projectPath: '/tmp/a' }),
+    InvalidParamsError,
+  );
 
   const swNorm = validateSubmitWaitInput({
-    prompt: 'submit via prompt',
+    brief: 'submit via brief',
     requestId: 'req-sw-p1',
     projectPath: '/tmp/a',
   });
   assert.equal(swNorm.op, 'dispatch');
-  assert.equal(swNorm.payload['brief'], 'submit via prompt');
+  assert.equal(swNorm.payload['brief'], 'submit via brief');
 
   // query projection / projectPath 兼容与冲突拦截（含 projects 紧凑投影）
   const qNorm = validateQueryInput({
@@ -332,23 +328,23 @@ test('端到端 Sidecar + MCP：prompt / file:// projectPath / projection 贯通
         .structuredContent;
     };
 
-    // 1. 使用 v4.3.0 风格 prompt + file:// URI projectPath 派发到 repoA
+    // 1. 使用 brief + file:// URI projectPath 派发到 repoA
     const dA = await callTool(1, 'overseer_dispatch', {
       requestId: 'req-v5-alpha',
       adapter: 'agy-acp',
       purpose: 'consult',
-      prompt: 'alpha task via prompt',
+      brief: 'alpha task via brief',
       projectPath: pathToFileURL(repoA).href,
     });
     assert.equal(dA.ok, true, JSON.stringify(dA));
     const alphaCaseId = dA.data.caseId as string;
 
-    // 2. 同 requestId 改用 brief + 本地路径重放 -> 幂等命中
+    // 2. 同 requestId 改用本地路径重放 -> 幂等命中
     const dAReplay = await callTool(2, 'overseer_dispatch', {
       requestId: 'req-v5-alpha',
       adapter: 'agy-acp',
       purpose: 'consult',
-      brief: 'alpha task via prompt',
+      brief: 'alpha task via brief',
       projectPath: repoA,
     });
     assert.equal(dAReplay.ok, true);

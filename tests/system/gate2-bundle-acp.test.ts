@@ -323,11 +323,12 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
       const q2Run = (await rpc.callTool(7, 'overseer_query', { view: 'status', runId: r2 })).structuredContent
         .data as { status: string; reason: string; sendState: string };
       const q2Case = (await rpc.callTool(8, 'overseer_query', { view: 'case_status', caseId: c2 }))
-        .structuredContent.data as { remainingRuns: number };
+        .structuredContent.data as { state: string; remainingRuns: number };
       assert.equal(q2Run.status, 'blocked');
       assert.equal(q2Run.reason, 'resume_failed');
       assert.equal(q2Run.sendState, 'none');
-      assert.equal(q2Case.remainingRuns, 1);
+      assert.equal(q2Case.state, 'waiting');
+      assert.equal(q2Case.remainingRuns, 0);
       const log2 = JSON.parse(fs.readFileSync(logResume, 'utf8')) as { methods: string[] };
       assert.equal(log2.methods.includes('session/new'), false);
 
@@ -477,16 +478,11 @@ test('Gate 2 系统闭环：仓外零 node_modules 静包启动 run-mcp.mjs + ru
       assert.equal(busyWrite.isError, true);
       assert.equal(busyWrite.structuredContent.error?.['code'], ERROR_CODES.BUSY);
 
-      // 显式 release 解锁占位
-      const c5Status = (await rpc.callTool(201, 'overseer_query', { view: 'case_status', caseId: c5 }))
-        .structuredContent.data as { revision: number };
-      const rel5 = await rpc.callTool(20, 'overseer_case', {
+      // 显式经统一 overseer_dispatch(action:'release', runId) 解锁占位
+      const rel5 = await rpc.callTool(20, 'overseer_dispatch', {
         action: 'release',
         requestId: 'req-bundle-release-5',
         runId: r5,
-        caseId: c5,
-        expectedRevision: c5Status.revision,
-        confirmedStopped: true,
       });
       assert.equal(rel5.structuredContent.ok, true);
       assert.deepEqual((rel5.structuredContent.data as { unresolvedRunIds: string[] }).unresolvedRunIds, []);

@@ -535,9 +535,9 @@ test('E2E #4：返工前版交付缺失 → buildFrozenReviewBasis 返回 unavai
 });
 
 test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 next="retry" 与 resume:retry 并拒绝非法 next', async () => {
-  // 1. overseer_case(resume) 与 overseer_submit_wait(resume) 放行 next='retry'
+  // 1. overseer_case(step) 与 overseer_submit_wait(step) 放行 next='retry'
   const validCase = validateCaseInput({
-    action: 'resume',
+    action: 'step',
     requestId: 'req-mcp-retry-1',
     caseId: 'case-1',
     expectedRevision: 2,
@@ -547,7 +547,7 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
   assert.equal(validCase['next'], 'retry');
 
   const validSw = validateSubmitWaitInput({
-    action: 'resume',
+    action: 'step',
     requestId: 'req-mcp-retry-2',
     caseId: 'case-1',
     expectedRevision: 2,
@@ -560,7 +560,7 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
   assert.throws(
     () =>
       validateCaseInput({
-        action: 'resume',
+        action: 'step',
         requestId: 'req-mcp-bad',
         caseId: 'case-1',
         expectedRevision: 2,
@@ -612,10 +612,10 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
     const res = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     const tools = ((res?.result as { tools?: Array<{ name: string; inputSchema: { oneOf?: Array<Record<string, unknown>> } }> })?.tools ?? []);
     const caseTool = tools.find((t) => t.name === 'overseer_case')!;
-    const resumeBranch = (caseTool.inputSchema.oneOf ?? []).find(
-      (b) => (b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'resume',
+    const stepBranch = (caseTool.inputSchema.oneOf ?? []).find(
+      (b) => (b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'step',
     ) as { properties: Record<string, Record<string, unknown>> };
-    assert.ok((resumeBranch.properties['next']?.['enum'] as string[]).includes('retry'));
+    assert.ok((stepBranch.properties['next']?.['enum'] as string[]).includes('retry'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

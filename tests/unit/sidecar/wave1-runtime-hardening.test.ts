@@ -56,13 +56,22 @@ const SETTLED_EVIDENCE: StopEvidence = {
   residualRisk: null,
 };
 
-test('声明式 QUERY_VIEW_ALLOWED_KEYS 与 validateQueryInput：跨视图错传 Fail-Closed (-32602)，list(caseId) 与同值 detail/projection 放行', () => {
-  assert.equal(QUERY_VIEWS.length, 10);
+test('声明式 QUERY_VIEW_ALLOWED_KEYS 与 validateQueryInput：11 视图含 workers、跨视图错传 Fail-Closed (-32602)，list(caseId) 与同值 detail/projection 放行', () => {
+  assert.equal(QUERY_VIEWS.length, 11);
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.workers.has('keep'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.workers.has('leased'));
+  assert.ok(QUERY_VIEW_ALLOWED_KEYS.workers.has('state'));
   assert.ok(QUERY_VIEW_ALLOWED_KEYS.list.has('caseId'));
   assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('includeActivity'));
   assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('includeWorkers'));
   assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('projectId'));
   assert.ok(QUERY_VIEW_ALLOWED_KEYS.projects.has('projectPath'));
+
+  // workers 视图合法参数放行，非法 state/limit/跨视图参数拒收
+  assert.equal(validateQueryInput({ view: 'workers', state: 'idle', keep: true, leased: false, limit: 20 })['view'], 'workers');
+  assert.throws(() => validateQueryInput({ view: 'workers', state: 'running' }), InvalidParamsError);
+  assert.throws(() => validateQueryInput({ view: 'workers', limit: 51 }), InvalidParamsError);
+  assert.throws(() => validateQueryInput({ view: 'workers', includeWorkers: true }), InvalidParamsError);
 
   // 跨视图错传参数全部被 Fail-Closed 拦截
   assert.deepEqual(findDisallowedQueryKeys('status', { view: 'status', runId: 'r1', includeActivity: true }), [

@@ -382,10 +382,12 @@ test('maxRuns 统一 1..64 与历史 65..100 读取/重放兼容（协议层 + �
   assert.equal(MAX_CASE_RUNS, 64);
   assert.equal(LEGACY_MAX_CASE_RUNS, 100);
 
-  // 工具 Schema 全入口统一 maximum = 64
+  // 工具 Schema 协作房间 open 入口统一 maximum = 64
   const defs = buildCanonicalToolDefinitions('next');
-  const dispatchSchema = defs.find((d) => d.name === 'overseer_dispatch')!.inputSchema;
-  assert.equal(dispatchSchema.properties?.['maxRuns']?.['maximum'], 64);
+  const caseOpenBranch = (defs.find((d) => d.name === 'overseer_case')!.inputSchema.oneOf ?? [])[0] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  assert.equal(caseOpenBranch.properties?.['maxRuns']?.['maximum'], 64);
 
   // normalizeSingleDispatch：默认 1..64，拒收 65；allowLegacyMaxRuns:true 保留 65..100 不截断、仍拒 101
   assert.equal(normalizeSingleDispatch({ brief: 'ok', maxRuns: 64 }).maxRuns, 64);

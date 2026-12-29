@@ -414,10 +414,12 @@ test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema patt
   const emoji129 = '🚀'.repeat(129);
   const emoji256 = '🚀'.repeat(256);
 
-  // 工具 Schema 同步：dispatch / case(start) / submit_wait 共享单源 pattern 且无冲突的原始串 minLength/maxLength
+  // 工具 Schema 同步：dispatch(create/continue) / case(open) / submit_wait 共享单源 pattern 且无冲突的原始串 minLength/maxLength
   const defs = new Map(buildCanonicalToolDefinitions('next').map((t) => [t.name, t.inputSchema]));
+  const dispatchBranches = defs.get('overseer_dispatch')?.oneOf as Array<Record<string, unknown>>;
   const writeSchemas: Array<Record<string, unknown> | undefined> = [
-    (defs.get('overseer_dispatch')?.properties as Record<string, Record<string, unknown>>)?.['conversationId'],
+    (dispatchBranches[0]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
+    (dispatchBranches[1]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
     (
       (defs.get('overseer_case')?.oneOf as Array<Record<string, unknown>>)[0]?.['properties'] as Record<
         string,
@@ -426,7 +428,7 @@ test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema patt
     )?.['conversationId'],
   ];
   const submitWaitBranches = defs.get('overseer_submit_wait')?.oneOf as Array<Record<string, unknown>>;
-  for (let i = 0; i < 5; i += 1) {
+  for (let i = 0; i < 6; i += 1) {
     writeSchemas.push(
       (submitWaitBranches[i]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
     );

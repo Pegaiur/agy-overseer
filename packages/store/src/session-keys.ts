@@ -530,7 +530,10 @@ export function checkSessionAndMemoryConflicts(
   }
 }
 
-/** 从 Case 原始 start 控制帖 payload.intent.members 提取成员显式 sessionKey（按 ID 或等长序号匹配，Codex 裸键规范为 codex-thread:<id>）。 */
+/**
+ * 提取成员显式 sessionKey（优先级：当前 Run 显式冻结键 > 原始 start 控制帖 > V6 cases.members_json；
+ * Codex 裸键规范为 codex-thread:<id>）。
+ */
 export function extractExplicitSessionKeyFromStartPost(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -538,7 +541,38 @@ export function extractExplicitSessionKeyFromStartPost(
   memberIndex: number,
   rosterLength: number,
   adapter?: string,
+  runId?: string,
 ): string | null {
+  if (typeof runId === 'string' && runId.trim().length > 0) {
+    const runRow = db
+      .prepare(`SELECT adapter, input_json, trigger_post_id FROM runs WHERE id = ? AND case_id = ?`)
+      .get(runId.trim(), caseId) as
+      | { adapter: string; input_json: string; trigger_post_id: number | null }
+      | undefined;
+    if (runRow) {
+      const effAdapter = adapter ?? runRow.adapter;
+      const runInput = parseJsonObject(runRow.input_json);
+      if (typeof runInput['sessionKey'] === 'string' && runInput['sessionKey'].trim().length > 0) {
+        return normalizeSessionResourceKey(runInput['sessionKey'], effAdapter);
+      }
+      if (runRow.trigger_post_id !== null) {
+        const trigRow = db
+          .prepare(`SELECT kind, payload_json FROM posts WHERE id = ? AND case_id = ?`)
+          .get(runRow.trigger_post_id, caseId) as { kind: string; payload_json: string } | undefined;
+        if (trigRow && trigRow.kind === 'control') {
+          const trigPayload = parseJsonObject(trigRow.payload_json);
+          if (
+            trigPayload['action'] === 'dispatch' &&
+            typeof trigPayload['sessionKey'] === 'string' &&
+            trigPayload['sessionKey'].trim().length > 0
+          ) {
+            return normalizeSessionResourceKey(trigPayload['sessionKey'], effAdapter);
+          }
+        }
+      }
+    }
+  }
+
   const row = db
     .prepare(
       `SELECT payload_json FROM posts
@@ -547,28 +581,46 @@ export function extractExplicitSessionKeyFromStartPost(
        ORDER BY id ASC LIMIT 1`,
     )
     .get(caseId) as { payload_json: string } | undefined;
-  if (!row) return null;
-  const payload = parseJsonObject(row.payload_json);
-  const intent = payload['intent'];
-  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) return null;
-  const intentObj = intent as Record<string, unknown>;
-
-  if (Array.isArray(intentObj['members'])) {
-    const members = intentObj['members'] as Array<Record<string, unknown>>;
-    const byId = members.find((m) => m && typeof m === 'object' && m['id'] === memberId);
-    const chosen =
-      byId ??
-      (members.length === rosterLength && memberIndex >= 0 && memberIndex < members.length
-        ? members[memberIndex]
-        : undefined);
-    if (chosen && typeof chosen['sessionKey'] === 'string') {
-      const effAdapter = adapter ?? (typeof chosen['adapter'] === 'string' ? chosen['adapter'] : undefined);
-      return normalizeSessionResourceKey(chosen['sessionKey'], effAdapter);
+  if (row) {
+    const payload = parseJsonObject(row.payload_json);
+    const intent = payload['intent'];
+    if (intent && typeof intent === 'object' && !Array.isArray(intent)) {
+      const intentObj = intent as Record<string, unknown>;
+      if (Array.isArray(intentObj['members'])) {
+        const members = intentObj['members'] as Array<Record<string, unknown>>;
+        const byId = members.find((m) => m && typeof m === 'object' && m['id'] === memberId);
+        const chosen =
+          byId ??
+          (members.length === rosterLength && memberIndex >= 0 && memberIndex < members.length
+            ? members[memberIndex]
+            : undefined);
+        if (chosen && typeof chosen['sessionKey'] === 'string') {
+          const effAdapter = adapter ?? (typeof chosen['adapter'] === 'string' ? chosen['adapter'] : undefined);
+          return normalizeSessionResourceKey(chosen['sessionKey'], effAdapter);
+        }
+      }
+      if (typeof intentObj['sessionKey'] === 'string') {
+        const effAdapter = adapter ?? (typeof intentObj['adapter'] === 'string' ? intentObj['adapter'] : undefined);
+        return normalizeSessionResourceKey(intentObj['sessionKey'], effAdapter);
+      }
     }
   }
-  if (typeof intentObj['sessionKey'] === 'string') {
-    const effAdapter = adapter ?? (typeof intentObj['adapter'] === 'string' ? intentObj['adapter'] : undefined);
-    return normalizeSessionResourceKey(intentObj['sessionKey'], effAdapter);
+
+  // V6 Worker（action='dispatch'）与 V6 Case（action='open'/step addMembers）将显式 sessionKey 持久化于 cases.members_json
+  const caseRow = db
+    .prepare(`SELECT members_json FROM cases WHERE id = ?`)
+    .get(caseId) as { members_json: string } | undefined;
+  if (!caseRow) return null;
+  const roster = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
+  const byId = roster.find((m) => m && typeof m === 'object' && m['id'] === memberId);
+  const chosen =
+    byId ??
+    (roster.length === rosterLength && memberIndex >= 0 && memberIndex < roster.length
+      ? roster[memberIndex]
+      : undefined);
+  if (chosen && typeof chosen['sessionKey'] === 'string') {
+    const effAdapter = adapter ?? (typeof chosen['adapter'] === 'string' ? chosen['adapter'] : undefined);
+    return normalizeSessionResourceKey(chosen['sessionKey'], effAdapter);
   }
   return null;
 }

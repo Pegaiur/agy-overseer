@@ -565,26 +565,12 @@ test('W5-U4：resume-plan 为真实 standby_ready 提供唯一只读 continue �
   assert.equal(pauseRes.kind, 'retry');
 });
 
-test('W5-U5：MCP 入口校验 Fail-Closed 与 submit_wait / wait(requestIds) 统一留席 Case 段追踪', async () => {
-  // 1. MCP 入口校验拒绝越权 standby（零 IPC）
+test('W5-U5：V6 MCP 拒收已废弃 retention，且 submit_wait / wait(requestIds) 按 runId 追踪持久 Worker 并兼容历史 standby 回执', async () => {
+  // 1. V6 MCP 入口显式拒收已废弃 retention 及 keep:true + ephemeral:true 互斥组合（零 IPC）
   const badDispatchArgs: unknown[] = [
-    { brief: 'edit', purpose: 'implement', adapter: 'agy-acp', retention: 'standby' },
-    { brief: 'read', purpose: 'research', adapter: 'hermes-acp', retention: 'standby' },
-    {
-      brief: 'read',
-      purpose: 'research',
-      adapter: 'agy-acp',
-      retention: 'standby',
-      workspace: { mode: 'worktree' },
-    },
-    {
-      brief: 'read',
-      purpose: 'research',
-      adapter: 'codex-gpt',
-      retention: 'standby',
-      ephemeral: true,
-    },
-    { brief: 'read', purpose: 'research', adapter: 'agy-acp', retention: 'forever' },
+    { brief: 'read', purpose: 'research', adapter: 'agy-acp', retention: 'standby' },
+    { brief: 'read', purpose: 'research', adapter: 'agy-acp', retention: 'close' },
+    { brief: 'read', purpose: 'research', adapter: 'codex-gpt', keep: true, ephemeral: true },
   ];
   for (const args of badDispatchArgs) {
     assert.throws(() => validateDispatchInput(args), InvalidParamsError);
@@ -594,40 +580,26 @@ test('W5-U5：MCP 入口校验 Fail-Closed 与 submit_wait / wait(requestIds) �
   assert.throws(
     () =>
       validateCaseInput({
-        action: 'start',
+        action: 'open',
         requestId: 'req-c1',
-        template: 'consult',
         brief: 'ask',
         retention: 'standby',
         members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }],
       }),
     InvalidParamsError,
   );
-  const topPurposeWriteCase = {
-    action: 'start',
-    requestId: 'w5-write-top-purpose',
-    template: 'single',
-    brief: '修改代码',
-    retention: 'standby',
-    purpose: 'implement',
-    members: [{ profile: 'agy-acp', access: 'read' }],
-  };
-  assert.throws(() => validateCaseInput(topPurposeWriteCase), InvalidParamsError);
-  assert.throws(() => validateSubmitWaitInput(topPurposeWriteCase), InvalidParamsError);
-  assert.throws(
-    () =>
-      validateCaseInput({
-        action: 'start',
-        requestId: 'req-c2',
-        template: 'single',
-        brief: 'author disguised read',
-        retention: 'standby',
-        members: [{ id: 'm1', role: 'author', access: 'read', profile: 'agy-acp' }],
-      }),
-    InvalidParamsError,
-  );
 
-  // 共享追踪规则：standby 单发 -> case，普通单发 -> run
+  // 共享追踪规则：V6 dispatch（含 keep:true）统一按 runId 追踪；历史 standby 回执仍兼容按 case 追踪
+  assert.equal(
+    resolveRequestWaitTrackingKind({
+      op: 'dispatch',
+      receipt: { runId: 'r1', workerId: 'wrk-1', caseId: 'wrk-1', keep: true },
+      payload: { keep: true },
+      submittedRunId: 'r1',
+      submittedCaseId: 'wrk-1',
+    }),
+    'run',
+  );
   assert.equal(
     resolveRequestWaitTrackingKind({
       op: 'dispatch',
@@ -638,32 +610,29 @@ test('W5-U5：MCP 入口校验 Fail-Closed 与 submit_wait / wait(requestIds) �
     }),
     'case',
   );
-  assert.equal(
-    resolveRequestWaitTrackingKind({
-      op: 'dispatch',
-      receipt: { runId: 'r1', caseId: 'c1' },
-      payload: {},
-      submittedRunId: 'r1',
-      submittedCaseId: 'c1',
-    }),
-    'run',
-  );
 
-  // 2. submit_wait 首派与重放均追踪 Case 段并保留 receipt.runId
-  const standbyCase = makeCaseSnap();
+  // 2. V6 submit_wait(keep:true) 统一按 kind:'run' 追踪并透出 workerId & revision
+  const v6RunSnap: RunStatusSnapshotPort = {
+    ...makeRunSnap(),
+    runId: 'run-v6-1',
+    caseId: 'wrk-v6-1',
+    workerId: 'wrk-v6-1',
+    workerRevision: 2,
+  };
   let submitCalls = 0;
   const submitBackend: SubmitWaitBackend = {
     async submitWrite() {
       submitCalls += 1;
       return {
         accepted: true,
-        requestId: 'req-sb-sw-1',
-        caseId: 'case-sb-1',
-        runId: 'run-sb-1',
+        requestId: 'req-v6-sw-1',
+        workerId: 'wrk-v6-1',
+        caseId: 'wrk-v6-1',
+        runId: 'run-v6-1',
         segment: 1,
-        revision: 2,
-        waitId: 'case-sb-1.s1',
-        retention: 'standby',
+        revision: 1,
+        waitId: 'wrk-v6-1.s1',
+        keep: true,
         replayed: submitCalls > 1,
       };
     },
@@ -671,46 +640,42 @@ test('W5-U5：MCP 入口校验 Fail-Closed 与 submit_wait / wait(requestIds) �
       return null;
     },
     async queryRunStatus() {
-      throw new Error('standby submit_wait 应追踪 Case 段而非 Run');
+      return v6RunSnap;
     },
     async queryCaseStatus() {
-      return standbyCase;
+      return makeCaseSnap({ caseId: 'wrk-v6-1', revision: 2 });
     },
   };
 
   for (const expectedReplayed of [false, true]) {
     const { output: out } = await runSubmitWaitOrchestrator(
       {
-        requestId: 'req-sb-sw-1',
+        requestId: 'req-v6-sw-1',
         brief: 'explore auth',
         adapter: 'agy-acp',
         purpose: 'research',
-        retention: 'standby',
+        keep: true,
         projectPath: 'C:/repo',
         timeoutSec: 5,
       },
       { backend: submitBackend },
     );
     assert.equal(out.timedOut, false);
-    assert.equal(out.receipt?.runId, 'run-sb-1');
-    assert.equal(out.receipt?.caseId, 'case-sb-1');
+    assert.equal(out.receipt?.runId, 'run-v6-1');
+    assert.equal(out.receipt?.workerId, 'wrk-v6-1');
+    assert.equal(out.receipt?.revision, 2);
+    assert.equal(out.receipt?.keep, true);
     assert.equal(out.receipt?.replayed, expectedReplayed);
-    assert.deepEqual(out.aliases, [{ requestId: 'req-sb-sw-1', ref: 'case-sb-1.s1', kind: 'case' }]);
+    assert.deepEqual(out.aliases, [{ requestId: 'req-v6-sw-1', ref: 'run-v6-1', kind: 'run' }]);
     assert.equal(out.items.length, 1);
-    assert.equal(out.items[0]?.kind, 'case');
-    assert.equal(out.items[0]?.state, 'standby');
+    assert.equal(out.items[0]?.kind, 'run');
+    assert.equal(out.items[0]?.state, 'settled');
+    assert.equal(out.items[0]?.workerId, 'wrk-v6-1');
     assert.equal(out.items[0]?.revision, 2);
-    assert.deepEqual(out.items[0]?.exit, {
-      class: 'converged',
-      reason: 'standby_ready',
-      anchor: { stage: 'single', deliveryPostId: 12 },
-      suggestedActions: ['resume', 'close'],
-    });
-    assert.equal(out.items[0]?.selectedReports?.[0]?.postId, 12);
-    assert.equal(out.items[0]?.selectedReports?.[0]?.runId, 'run-sb-1');
   }
 
-  // 3. wait(requestIds) 统一追踪 Case 段（经 aliases 关联、无 receipt），且显式 targets:[{kind:'run'}] 仍保持 Run 终态投影
+  // 3. 历史 standby wait(requestIds) 仍保持 Case 段追踪（向后兼容历史账本查询）
+  const standbyCase = makeCaseSnap();
   const reqSnap: RequestSnapshotPort = {
     requestId: 'req-sb-sw-1',
     postId: 1,

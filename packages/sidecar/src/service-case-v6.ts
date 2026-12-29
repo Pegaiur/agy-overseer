@@ -3,7 +3,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
   assertOptionalConversationId,
@@ -11,17 +10,15 @@ import {
   extractReuseWorkspaceId,
   isV6RoomPolicy,
   mapV6PolicyToTemplate,
+  normalizeValidatedSourceSelection,
   normalizeValidatedSources,
   resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
-  type CanAskSpec,
-  type DriverCapabilitiesRequirement,
+  validateExternalCodexEphemeralInput,
   type DriverProbeResult,
   type DriverRegistryPort,
-  type MemberRole,
   type PeerMode,
   type RawCaseSourceInput,
-  type RunAccess,
   type SalonEndMode,
   type StepNextAction,
   type V6RoomPolicy,
@@ -40,204 +37,25 @@ import type {
 import type { CaseEngine } from './case-engine.ts';
 import { buildReserveInputForV6StepPlan } from './case-step-reserve.ts';
 import { resolveProjectIdForRepo, type WorktreeManager } from './dispatch-context.ts';
-import { computeHermesReservationMemoryKey } from './session-wiring.ts';
+import { assertMultiMemberImagePolicy } from './image-delivery-policy.ts';
 import {
-  WorkersConfigLoader,
-  assertDirectAdapterCapabilitiesAndThrow,
-  isWorkerSlotSelector,
-  resolveWorkerAndBuildSnapshot,
-} from './workers.ts';
+  asOptBool,
+  asOptNum,
+  asOptStr,
+  asOptStrArr,
+  assertSourceRunEligibleForRoom,
+  buildPreviewPlanForV6ImagePolicy,
+  buildReplayV6MemberInput,
+  parseStoredCanonicalIntent,
+  resolveV6MemberInput,
+  type ResolvedV6MemberResult,
+} from './service-v6-helpers.ts';
+import { computeHermesReservationMemoryKey } from './session-wiring.ts';
+import { WorkersConfigLoader } from './workers.ts';
 import {
   resolveReuseIdempotencyCwd,
   resolveReuseStartWorkspaceCoords,
 } from './workspace-coords.ts';
-
-function asOptStr(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function asOptBool(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-function asOptNum(value: unknown): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
-  return value;
-}
-
-function asOptStrArr(value: unknown): readonly string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
-}
-
-function isSlotSelectorName(value: string): boolean {
-  return isWorkerSlotSelector(value);
-}
-
-/** 解析单个 V6 房间成员（兼容借入持久 Worker 与内联配置槽位），执行驱动能力预检与快照冻结。 */
-async function resolveV6MemberInput(params: {
-  readonly raw: Record<string, unknown>;
-  readonly index: number;
-  readonly loadedWorkers: Awaited<ReturnType<WorkersConfigLoader['loadHot']>>;
-  readonly drivers: DriverRegistryPort;
-  readonly store: StoreHandle;
-  readonly probeCache: Map<string, DriverProbeResult | undefined>;
-  readonly needsWorktreeCap: boolean;
-}): Promise<V6RoomMemberInput> {
-  const { raw, index, loadedWorkers, drivers, store, probeCache, needsWorktreeCap } = params;
-  const id = asOptStr(raw['id']);
-  const diagId = id ?? `m${index + 1}`;
-  const rawBorrowId = asOptStr(raw['borrowWorkerId']);
-  const rawWorkerId = asOptStr(raw['workerId']);
-  const rawProfile = asOptStr(raw['profile']);
-  const rawAdapter = asOptStr(raw['adapter']);
-  const role = asOptStr(raw['role']) as MemberRole | undefined;
-  const access = asOptStr(raw['access']) as RunAccess | undefined;
-  const purpose = asOptStr(raw['purpose']);
-  const rawCanAsk = raw['canAsk'] as CanAskSpec | undefined;
-
-  const isBorrowCandidate =
-    rawBorrowId !== undefined ||
-    (rawWorkerId !== undefined &&
-      !isSlotSelectorName(rawWorkerId) &&
-      !(CANONICAL_DRIVER_IDS as readonly string[]).includes(rawWorkerId) &&
-      (rawWorkerId.startsWith('wrk-') || store.queryCaseStatus(rawWorkerId) !== null));
-
-  if (isBorrowCandidate) {
-    const borrowWorkerId = rawBorrowId ?? rawWorkerId!;
-    const workerDetail = store.queryCaseDetail(borrowWorkerId, { viewer: 'internal_gather', limit: 1 });
-    if (workerDetail) {
-      const sole = workerDetail.members[0] ?? {};
-      const adapter = typeof sole['adapter'] === 'string' ? sole['adapter'] : undefined;
-      if (adapter) {
-        await assertDirectAdapterCapabilitiesAndThrow({
-          config: loadedWorkers.config,
-          drivers,
-          adapter,
-          excludeWorkerId: '',
-          memberId: diagId,
-          requiredCapabilities: {},
-          probeCache,
-        });
-      }
-    }
-    return {
-      ...(id ? { id } : {}),
-      ...(asOptStr(raw['alias']) ? { alias: asOptStr(raw['alias']) } : {}),
-      ...(role ? { role } : {}),
-      ...(access ? { access } : {}),
-      ...(purpose ? { purpose } : {}),
-      borrowWorkerId,
-      ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
-      ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
-      ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-      ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
-    };
-  }
-
-  const slotSelector = rawProfile ?? rawWorkerId;
-  const reqCaps: DriverCapabilitiesRequirement = {
-    ...(needsWorktreeCap && (access === 'write' || role === 'author') ? { supportsWorktree: true } : {}),
-  };
-
-  if (slotSelector && isWorkerSlotSelector(slotSelector)) {
-    const resolved = await resolveWorkerAndBuildSnapshot({
-      loaded: loadedWorkers,
-      workerId: slotSelector,
-      memberId: diagId,
-      drivers,
-      probeCache,
-      overrides: {
-        ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
-        ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-        ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
-        ...(raw['inlinePeer'] === false ? { inlinePeer: false } : {}),
-      },
-      requiredCapabilities: reqCaps,
-    });
-    const effectiveInlinePeer = resolved.slot.inlinePeer && raw['inlinePeer'] !== false;
-    return {
-      ...(id ? { id } : {}),
-      ...(asOptStr(raw['alias']) ? { alias: asOptStr(raw['alias']) } : {}),
-      ...(role ? { role } : {}),
-      ...(access ? { access } : {}),
-      ...(purpose ? { purpose } : {}),
-      profile: resolved.slot.id,
-      adapter: resolved.slot.adapter,
-      inlinePeer: effectiveInlinePeer,
-      ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
-      ...(asOptStr(raw['model']) ?? resolved.slot.model
-        ? { model: (asOptStr(raw['model']) ?? resolved.slot.model) as string }
-        : {}),
-      ...(asOptStr(raw['thoughtLevel']) ?? resolved.slot.effort
-        ? { thoughtLevel: (asOptStr(raw['thoughtLevel']) ?? resolved.slot.effort) as string }
-        : {}),
-      ...(asOptStr(raw['mode']) ?? resolved.slot.mode
-        ? { mode: (asOptStr(raw['mode']) ?? resolved.slot.mode) as string }
-        : {}),
-      ...(typeof raw['ephemeral'] === 'boolean' ? { ephemeral: raw['ephemeral'] } : {}),
-      ...(asOptStr(raw['threadId']) ? { threadId: asOptStr(raw['threadId']) } : {}),
-      ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),
-      ...(asOptStr(raw['memoryKey']) ? { memoryKey: asOptStr(raw['memoryKey']) } : {}),
-      ...(raw['memoryScope'] === null || typeof raw['memoryScope'] === 'string'
-        ? { memoryScope: raw['memoryScope'] as string | null }
-        : resolved.slot.memoryScope !== null
-          ? { memoryScope: resolved.slot.memoryScope }
-          : {}),
-      ...(asOptStr(raw['hermesHome']) ? { hermesHome: asOptStr(raw['hermesHome']) } : {}),
-      executionSnapshot: {
-        ...(resolved.executionSnapshot as unknown as Record<string, unknown>),
-        inlinePeer: effectiveInlinePeer,
-      },
-    };
-  }
-
-  const adapter =
-    rawAdapter ??
-    (slotSelector && (CANONICAL_DRIVER_IDS as readonly string[]).includes(slotSelector)
-      ? slotSelector
-      : '');
-  if (!adapter) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `成员 ${diagId} 必须提供有效的 profile / adapter / workerId。`, {
-      reason: 'member_profile_required',
-      details: { memberId: diagId },
-    });
-  }
-  await assertDirectAdapterCapabilitiesAndThrow({
-    config: loadedWorkers.config,
-    drivers,
-    adapter,
-    excludeWorkerId: '',
-    memberId: diagId,
-    requiredCapabilities: reqCaps,
-    probeCache,
-  });
-
-  return {
-    ...(id ? { id } : {}),
-    ...(asOptStr(raw['alias']) ? { alias: asOptStr(raw['alias']) } : {}),
-    ...(role ? { role } : {}),
-    ...(access ? { access } : {}),
-    ...(purpose ? { purpose } : {}),
-    profile: slotSelector ?? adapter,
-    adapter,
-    ...(typeof raw['inlinePeer'] === 'boolean' ? { inlinePeer: raw['inlinePeer'] } : {}),
-    ...(rawCanAsk !== undefined ? { canAsk: rawCanAsk } : {}),
-    ...(asOptStr(raw['model']) ? { model: asOptStr(raw['model']) } : {}),
-    ...(asOptStr(raw['thoughtLevel']) ? { thoughtLevel: asOptStr(raw['thoughtLevel']) } : {}),
-    ...(asOptStr(raw['mode']) ? { mode: asOptStr(raw['mode']) } : {}),
-    ...(typeof raw['ephemeral'] === 'boolean' ? { ephemeral: raw['ephemeral'] } : {}),
-    ...(asOptStr(raw['threadId']) ? { threadId: asOptStr(raw['threadId']) } : {}),
-    ...(asOptStr(raw['sessionKey']) ? { sessionKey: asOptStr(raw['sessionKey']) } : {}),
-    ...(asOptStr(raw['memoryKey']) ? { memoryKey: asOptStr(raw['memoryKey']) } : {}),
-    ...(raw['memoryScope'] === null || typeof raw['memoryScope'] === 'string'
-      ? { memoryScope: raw['memoryScope'] as string | null }
-      : {}),
-    ...(asOptStr(raw['hermesHome']) ? { hermesHome: asOptStr(raw['hermesHome']) } : {}),
-  };
-}
 
 /** 处理 V6 case(action:'open')：热读配置、预检能力与 sources[]、准备工作区并单事务建房拉起首轮 Run。 */
 export async function handleV6CaseOpen(params: {
@@ -319,18 +137,42 @@ export async function handleV6CaseOpen(params: {
   const needsWorktreeCap =
     workspaceMode === 'worktree' || (workspaceMode === 'reuse' && reuseWs?.kind === 'worktree');
 
-  const loadedWorkers = await workersLoader.loadHot();
-  const probeCache = new Map<string, DriverProbeResult | undefined>();
+  // 先查已落库幂等记录：重放跳过实时 workers.json 准入、能力探测、来源预检与建树，交由 Store 单事务权威裁决
+  const existingReq = store.queryRequest(requestId, 'internal_gather');
+  const storedIntentObj = parseStoredCanonicalIntent(existingReq);
+  const storedMembers = Array.isArray(storedIntentObj?.['members'])
+    ? (storedIntentObj['members'] as Record<string, unknown>[])
+    : undefined;
+
   const members: V6RoomMemberInput[] = [];
-  for (let i = 0; i < rawMembers.length; i += 1) {
-    const raw = rawMembers[i];
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, `members[${i}] 必须为对象。`, {
-        reason: 'invalid_member',
-      });
+  const resolvedMemberResults: ResolvedV6MemberResult[] = [];
+  const imagePaths = asOptStrArr(input['imagePaths']);
+  const sourceSelection = normalizeValidatedSourceSelection(
+    asOptStr(input['sourceRunId']),
+    asOptStr(input['sourceMode']),
+  );
+
+  if (existingReq) {
+    for (let i = 0; i < rawMembers.length; i += 1) {
+      const raw = rawMembers[i];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, `members[${i}] 必须为对象。`, {
+          reason: 'invalid_member',
+        });
+      }
+      members.push(buildReplayV6MemberInput({ raw, index: i, storedMembers }));
     }
-    members.push(
-      await resolveV6MemberInput({
+  } else {
+    const loadedWorkers = await workersLoader.loadHot();
+    const probeCache = new Map<string, DriverProbeResult | undefined>();
+    for (let i = 0; i < rawMembers.length; i += 1) {
+      const raw = rawMembers[i];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, `members[${i}] 必须为对象。`, {
+          reason: 'invalid_member',
+        });
+      }
+      const resolved = await resolveV6MemberInput({
         raw,
         index: i,
         loadedWorkers,
@@ -338,8 +180,40 @@ export async function handleV6CaseOpen(params: {
         store,
         probeCache,
         needsWorktreeCap,
-      }),
-    );
+      });
+      resolvedMemberResults.push(resolved);
+      members.push(resolved.memberInput);
+    }
+
+    // 校验顶层 ephemeral / threadId 与生效成员驱动集合约束
+    validateExternalCodexEphemeralInput({
+      template,
+      memberAdapters: resolvedMemberResults.map((r) => r.effectiveAdapter),
+      ephemeral: asOptBool(input['ephemeral']),
+      threadId: asOptStr(input['threadId']),
+    });
+
+    // 带图建房：建树、占写锁与入库前核验主流程参与席（不含待命 advisor）图片能力，全员不支持 Fail-Closed 拒收
+    if (imagePaths && imagePaths.length > 0) {
+      const previewPlan = buildPreviewPlanForV6ImagePolicy({
+        policy,
+        blind,
+        brief: typeof input['brief'] === 'string' ? input['brief'] : '',
+        title: asOptStr(input['title']),
+        resolvedMembers: resolvedMemberResults,
+      });
+      await assertMultiMemberImagePolicy({
+        plan: previewPlan,
+        config: loadedWorkers.config,
+        drivers,
+        probeCache,
+      });
+    }
+
+    // 单来源 sourceRunId 建房前提前核验资格（拒收不存在或未公开盲审来源，零占锁零建房）
+    if (sourceSelection.sourceRunId) {
+      assertSourceRunEligibleForRoom(store, sourceSelection.sourceRunId);
+    }
   }
 
   const caseId = `case-${crypto.randomUUID()}`;
@@ -389,10 +263,14 @@ export async function handleV6CaseOpen(params: {
   });
   const foldedCwd = foldFrozenCwdKey(idempotencyCwd);
   const rawSources = input['sources'] as readonly RawCaseSourceInput[] | undefined;
-  const normalizedSources = rawSources ? normalizeValidatedSources(rawSources) : undefined;
+  const normalizedSources = rawSources
+    ? normalizeValidatedSources(rawSources, {
+        sourceRunId: sourceSelection.sourceRunId,
+        sourceMode: sourceSelection.sourceMode,
+      })
+    : undefined;
   const scope = asOptStrArr(input['scope']) ?? (Array.isArray(effectiveWs?.scope) ? effectiveWs.scope : undefined);
   const entryPaths = asOptStrArr(input['entryPaths']);
-  const imagePaths = asOptStrArr(input['imagePaths']);
   const actorObj = (actor ?? {}) as Record<string, unknown>;
   const actorSubject = asOptStr(input['actorSubject']) ?? asOptStr(actorObj['subject']);
   const conversationId =
@@ -423,6 +301,8 @@ export async function handleV6CaseOpen(params: {
     imagePaths,
     scope,
     sources: normalizedSources,
+    ...(sourceSelection.sourceRunId ? { sourceRunId: sourceSelection.sourceRunId } : {}),
+    ...(sourceSelection.sourceMode ? { sourceMode: sourceSelection.sourceMode } : {}),
     actorSubject,
     conversationId,
   };
@@ -445,7 +325,7 @@ export async function handleV6CaseOpen(params: {
     });
     assertNotDraining();
     const resolvedSources =
-      normalizedSources && normalizedSources.length > 0
+      !existingReq && normalizedSources && normalizedSources.length > 0
         ? store.freezeCaseSources({
             sources: normalizedSources,
             targetCheckoutRoot:
@@ -487,7 +367,7 @@ export async function handleV6CaseOpen(params: {
     explicitProjectId: resolvedWorkspace.explicitProjectId,
   });
   const resolvedSources =
-    normalizedSources && normalizedSources.length > 0
+    !existingReq && normalizedSources && normalizedSources.length > 0
       ? store.freezeCaseSources({
           sources: normalizedSources,
           targetCheckoutRoot: probed.checkoutRoot,
@@ -497,6 +377,17 @@ export async function handleV6CaseOpen(params: {
       : undefined;
 
   if (workspaceMode === 'worktree') {
+    if (existingReq) {
+      return store.openV6Room({
+        ...commonOpenFields,
+        projectId,
+        projectRoot: probed.checkoutRoot,
+        workspace: probed,
+        workspaceMode: 'worktree',
+        workspaceKind: 'worktree',
+        memoryKeysByMember: {},
+      });
+    }
     if (!worktreeManager) {
       throw new ContractError(ERROR_CODES.UNSUPPORTED, 'Sidecar 未配置 WorktreeManager，无法创建工作树。', {
         reason: 'worktree_manager_unavailable',
@@ -613,6 +504,12 @@ export async function handleV6CaseStep(params: {
     });
   }
 
+  const existingReq = store.queryRequest(requestId, 'internal_gather');
+  const storedIntentObj = parseStoredCanonicalIntent(existingReq);
+  const storedAddMembers = Array.isArray(storedIntentObj?.['addMembers'])
+    ? (storedIntentObj['addMembers'] as Record<string, unknown>[])
+    : undefined;
+
   let addMembers: V6RoomMemberInput[] | undefined;
   if (input['addMembers'] !== undefined) {
     if (!Array.isArray(input['addMembers'])) {
@@ -620,18 +517,34 @@ export async function handleV6CaseStep(params: {
         reason: 'invalid_add_members',
       });
     }
-    const loadedWorkers = await workersLoader.loadHot();
-    const probeCache = new Map<string, DriverProbeResult | undefined>();
     addMembers = [];
-    for (let i = 0; i < input['addMembers'].length; i += 1) {
-      const raw = input['addMembers'][i];
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, `addMembers[${i}] 必须为对象。`, {
-          reason: 'invalid_add_members',
-        });
+    if (existingReq) {
+      for (let i = 0; i < input['addMembers'].length; i += 1) {
+        const raw = input['addMembers'][i];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, `addMembers[${i}] 必须为对象。`, {
+            reason: 'invalid_add_members',
+          });
+        }
+        addMembers.push(
+          buildReplayV6MemberInput({
+            raw: raw as Record<string, unknown>,
+            index: i,
+            storedMembers: storedAddMembers,
+          }),
+        );
       }
-      addMembers.push(
-        await resolveV6MemberInput({
+    } else {
+      const loadedWorkers = await workersLoader.loadHot();
+      const probeCache = new Map<string, DriverProbeResult | undefined>();
+      for (let i = 0; i < input['addMembers'].length; i += 1) {
+        const raw = input['addMembers'][i];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ContractError(ERROR_CODES.INVALID_INPUT, `addMembers[${i}] 必须为对象。`, {
+            reason: 'invalid_add_members',
+          });
+        }
+        const resolved = await resolveV6MemberInput({
           raw: raw as Record<string, unknown>,
           index: i,
           loadedWorkers,
@@ -639,8 +552,9 @@ export async function handleV6CaseStep(params: {
           store,
           probeCache,
           needsWorktreeCap: false,
-        }),
-      );
+        });
+        addMembers.push(resolved.memberInput);
+      }
     }
   }
 

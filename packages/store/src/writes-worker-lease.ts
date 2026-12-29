@@ -93,6 +93,54 @@ function extractExplicitIntentMemoryKey(params: {
   return undefined;
 }
 
+function extractWorkerPayloadIntentFields(input: {
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
+}): {
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+} {
+  const optTrim = (v: unknown): string | undefined =>
+    typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+  const payload = input.inputPayload;
+  const sourceRunId = optTrim(input.sourceRunId) ?? optTrim(payload?.['sourceRunId']);
+  const rawSourceMode = input.sourceMode ?? payload?.['sourceMode'];
+  const sourceMode =
+    rawSourceMode === 'default' || rawSourceMode === 'changes' ? rawSourceMode : undefined;
+  const resumeSessionId = optTrim(input.resumeSessionId) ?? optTrim(payload?.['resumeSessionId']);
+  const sessionId = optTrim(input.sessionId) ?? optTrim(payload?.['sessionId']);
+  const keepSessionDir =
+    typeof input.keepSessionDir === 'boolean'
+      ? input.keepSessionDir
+      : typeof payload?.['keepSessionDir'] === 'boolean'
+        ? (payload['keepSessionDir'] as boolean)
+        : undefined;
+  return {
+    ...(sourceRunId ? { sourceRunId } : {}),
+    ...(sourceMode ? { sourceMode } : {}),
+    ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
+  };
+}
+
+/** 调用方显式传入的槽位可覆盖字段快照（与槽位派生生效值解耦，防止省略显式覆盖绕过幂等冲突或 inlinePeer 交集误判冲突）。 */
+export interface SlotCallerOverrides {
+  readonly adapter?: string;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
+  readonly inlinePeer?: boolean;
+  readonly memoryScope?: string | null;
+}
+
 /** 构造新建 Worker dispatch 幂等意图指纹（纳入全部执行影响字段，严禁将随机派生默认 memoryKey 写入幂等指纹）。 */
 export function buildCreateWorkerDispatchIntent(input: {
   readonly profile: string;
@@ -118,6 +166,13 @@ export function buildCreateWorkerDispatchIntent(input: {
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
   readonly sources?: readonly NormalizedCaseSourceInput[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly callerOverrides?: SlotCallerOverrides;
 }): string {
   const threadId = typeof input.threadId === 'string' && input.threadId.trim().length > 0 ? input.threadId.trim() : undefined;
   const intentMemoryKey = extractExplicitIntentMemoryKey({
@@ -126,6 +181,7 @@ export function buildCreateWorkerDispatchIntent(input: {
     memoryKey: input.memoryKey,
   });
   const effectiveWsMode = input.workspaceMode ?? input.workspaceKind ?? 'direct';
+  const payloadFields = extractWorkerPayloadIntentFields(input);
   return canonicalIntent({
     action: 'dispatch',
     mode: 'create',
@@ -151,6 +207,8 @@ export function buildCreateWorkerDispatchIntent(input: {
     ...(input.imagePaths && input.imagePaths.length > 0 ? { imagePaths: [...input.imagePaths] } : {}),
     ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
     ...(input.sources && input.sources.length > 0 ? { sources: serializeSourcesForCanonicalIntent(input.sources) } : {}),
+    ...(input.callerOverrides !== undefined ? { callerOverrides: input.callerOverrides } : {}),
+    ...payloadFields,
   });
 }
 
@@ -175,12 +233,19 @@ export function buildContinueWorkerDispatchIntent(input: {
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
   readonly sources?: readonly NormalizedCaseSourceInput[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
 }): string {
   const threadId = typeof input.threadId === 'string' && input.threadId.trim().length > 0 ? input.threadId.trim() : undefined;
   const intentMemoryKey = extractExplicitIntentMemoryKey({
     explicitMemoryKey: input.explicitMemoryKey,
     memoryKey: input.memoryKey,
   });
+  const payloadFields = extractWorkerPayloadIntentFields(input);
   return canonicalIntent({
     action: 'dispatch',
     mode: 'continue',
@@ -202,6 +267,7 @@ export function buildContinueWorkerDispatchIntent(input: {
     ...(input.imagePaths && input.imagePaths.length > 0 ? { imagePaths: [...input.imagePaths] } : {}),
     ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
     ...(input.sources && input.sources.length > 0 ? { sources: serializeSourcesForCanonicalIntent(input.sources) } : {}),
+    ...payloadFields,
   });
 }
 

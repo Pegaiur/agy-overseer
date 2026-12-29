@@ -182,14 +182,13 @@ test('Layer 1 端到端：BUSY 写锁归属追溯、幂等重放保首次归属�
       6,
       'overseer_case',
       {
-        action: 'start',
-        template: 'consult',
+        action: 'open',
         requestId: 'req-l1-override',
         brief: 'explicit conversationId overrides actor',
         projectPath: repoDir,
         conversationId: '  conv-explicit-X  ',
         members: [
-          { id: 'm1', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp', purpose: 'research' },
+          { id: 'm1', role: 'advisor', access: 'read', adapter: 'agy-acp', purpose: 'research' },
         ],
       },
       { 'antigravity.google/conversation_id': 'conv-actor-ignored' },

@@ -17,6 +17,7 @@ import type { SqliteDatabaseLike } from './db-types.ts';
 import {
   acquireWorkerLeaseInTx,
   mergeWorkerTurnExecutionSnapshot,
+  type SlotCallerOverrides,
 } from './writes-worker-lease.ts';
 
 export interface V6RoomMemberInput {
@@ -40,6 +41,7 @@ export interface V6RoomMemberInput {
   readonly memoryKey?: string;
   readonly memoryScope?: string | null;
   readonly hermesHome?: string;
+  readonly callerOverrides?: SlotCallerOverrides;
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
 }
 
@@ -93,6 +95,7 @@ export function serializeV6MemberForCanonicalIntent(
     ...(m.memoryKey ? { memoryKey: m.memoryKey } : {}),
     ...(m.memoryScope !== undefined ? { memoryScope: m.memoryScope } : {}),
     ...(m.hermesHome ? { hermesHome: m.hermesHome } : {}),
+    ...(m.callerOverrides !== undefined ? { callerOverrides: m.callerOverrides } : {}),
   };
 }
 

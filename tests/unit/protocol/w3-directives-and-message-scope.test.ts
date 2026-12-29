@@ -429,18 +429,24 @@ test('W3-2：resolveResumePlan / MCP / Sidecar Fail-Closed 拒收规则全覆盖
     (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_message',
   );
 
-  // 7. MCP validateCaseInput / validateSubmitWaitInput / Sidecar parseResumeCaseInput 一致拦截
+  // 7. V6 单轨 MCP validateCaseInput / validateSubmitWaitInput 显式拒收废弃 resume 与 messageScope；Sidecar 内部 parseResumeCaseInput 留待 W3B 清删
   const baseResumeCall = {
     action: 'resume',
     requestId: 'req-mcp-1',
     caseId: 'case-1',
     expectedRevision: 2,
   };
-  assert.throws(() => validateCaseInput({ ...baseResumeCall, messageScope: 'public' }), /禁止传入 messageScope/);
-  assert.throws(() => validateCaseInput({ ...baseResumeCall, message: 'hi', messageScope: 'bad' }), /无效的 resume\.messageScope/);
-  assert.throws(() => validateCaseInput({ ...baseResumeCall, next: 'publish', message: 'hi' }), /next="publish"/);
-  assert.throws(() => validateSubmitWaitInput({ ...baseResumeCall, next: 'publish', message: 'hi', timeoutSec: 30 }), /next="publish"/);
-  assert.throws(() => validateCaseInput({ ...baseResumeCall, message: '   ' }), /不能为空白/);
+  const baseStepCall = {
+    action: 'step',
+    requestId: 'req-mcp-step-1',
+    caseId: 'case-1',
+    expectedRevision: 2,
+  };
+  assert.throws(() => validateCaseInput({ ...baseResumeCall, messageScope: 'public' }), /已废弃 action="resume"/);
+  assert.throws(() => validateCaseInput({ ...baseStepCall, message: 'hi', messageScope: 'public' }), /已废弃参数 "messageScope"/);
+  assert.throws(() => validateCaseInput({ ...baseStepCall, next: 'publish', message: 'hi' }), /已废弃 next="publish"/);
+  assert.throws(() => validateSubmitWaitInput({ ...baseStepCall, next: 'publish', message: 'hi', timeoutSec: 30 }), /已废弃 next="publish"/);
+  assert.throws(() => validateCaseInput({ ...baseStepCall, message: '   ' }), /不能为空白/);
   assert.throws(
     () => parseResumeCaseInput({ ...baseResumeCall, message: 'hi', messageScope: 'bad' }),
     (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_message_scope',
@@ -451,8 +457,8 @@ test('W3-2：resolveResumePlan / MCP / Sidecar Fail-Closed 拒收规则全覆盖
       () => resolveResumePlan({ ...baseBlindReady, blockingBlind: null, next: 'review', message: 'ok', messageScope: poisoned as 'public' }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_message_scope',
     );
-    assert.throws(() => validateCaseInput({ ...baseResumeCall, message: 'hi', messageScope: poisoned }), /无效的 resume\.messageScope/);
-    assert.throws(() => validateSubmitWaitInput({ ...baseResumeCall, message: 'hi', messageScope: poisoned, timeoutSec: 30 }), /无效的 resume\.messageScope/);
+    assert.throws(() => validateCaseInput({ ...baseStepCall, message: 'hi', messageScope: poisoned }), /已废弃参数 "messageScope"/);
+    assert.throws(() => validateSubmitWaitInput({ ...baseStepCall, message: 'hi', messageScope: poisoned, timeoutSec: 30 }), /已废弃参数 "messageScope"/);
     assert.throws(
       () => parseResumeCaseInput({ ...baseResumeCall, message: 'hi', messageScope: poisoned }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_message_scope',

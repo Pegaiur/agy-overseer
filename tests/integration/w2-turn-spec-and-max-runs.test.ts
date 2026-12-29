@@ -341,8 +341,17 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
     assert.equal(detConfig['maxRuns'], 88);
     assert.equal(detMulti.result?.structuredContent.data?.['remainingRuns'], 86);
 
-    // 2. 历史 65..100 经 MCP resume 重编译 CasePlan 正常通过且保留原预算（单发 79->78，多席 consult 86->84，绝不截断到 64）
-    const resSingle = await callMcpToolRaw(mcp, 3, 'overseer_case', {
+    const callSidecarHttp = async (op: string, input: Record<string, unknown>) => {
+      const resp = await fetch(`http://${sidecar.runtime.host}:${sidecar.runtime.port}/v1/call`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ op, input }),
+      });
+      return (await resp.json()) as { ok: boolean; data?: any; error?: { code?: string } };
+    };
+
+    // 2. 历史 V5 65..100 经内部 Sidecar resume 重编译 CasePlan 正常通过且保留原预算；经 MCP case(step) 拒收 legacy_v5_case_readonly
+    const resSingle = await callSidecarHttp('case', {
       action: 'resume',
       requestId: 'req-resume-legacy-80',
       caseId: legacySingleCaseId,
@@ -350,14 +359,24 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       next: 'continue',
       message: '历史 80 预算案续跑',
     });
-    assert.equal(resSingle.result?.structuredContent.ok, true);
+    assert.equal(resSingle.ok, true);
     const stAfterResume = await callMcpToolRaw(mcp, 4, 'overseer_query', {
       view: 'case_status',
       caseId: legacySingleCaseId,
     });
     assert.equal(stAfterResume.result?.structuredContent.data?.['remainingRuns'], 78);
 
-    const resMulti = await callMcpToolRaw(mcp, 40, 'overseer_case', {
+    const stepLegacy = await callMcpToolRaw(mcp, 39, 'overseer_case', {
+      action: 'step',
+      requestId: 'req-step-legacy-v5',
+      caseId: legacyMultiCaseId,
+      expectedRevision: 2,
+      next: 'continue',
+    });
+    assert.equal(stepLegacy.result?.isError, true);
+    assert.equal(stepLegacy.result?.structuredContent.error?.['reason'], 'legacy_v5_case_readonly');
+
+    const resMulti = await callSidecarHttp('case', {
       action: 'resume',
       requestId: 'req-resume-legacy-88',
       caseId: legacyMultiCaseId,
@@ -366,15 +385,15 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       targetMembers: ['a1', 'a2'],
       message: '历史 88 多席预算案续跑',
     });
-    assert.equal(resMulti.result?.structuredContent.ok, true);
+    assert.equal(resMulti.ok, true);
     const stMultiAfterResume = await callMcpToolRaw(mcp, 41, 'overseer_query', {
       view: 'case_status',
       caseId: legacyMultiCaseId,
     });
     assert.equal(stMultiAfterResume.result?.structuredContent.data?.['remainingRuns'], 84);
 
-    // 3. MCP 同号幂等重放历史 maxRuns=80（overseer_dispatch & overseer_submit_wait）与 maxRuns=88（overseer_case）均命中重放
-    const mcpReplaySingle = await callMcpToolRaw(mcp, 5, 'overseer_dispatch', {
+    // 3. 历史 V5 同号幂等重放 maxRuns=80/88 经内部 Sidecar 验证
+    const scReplaySingle = await callSidecarHttp('dispatch', {
       requestId: legacySingleReqId,
       brief: '历史单发预算80',
       adapter: 'agy-acp',
@@ -382,145 +401,57 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       projectPath: workspaceDir,
       maxRuns: 80,
     });
-    assert.equal(mcpReplaySingle.error, undefined);
-    assert.equal(mcpReplaySingle.result?.structuredContent.ok, true);
-    assert.equal(mcpReplaySingle.result?.structuredContent.data?.['replayed'], true);
-    assert.equal(mcpReplaySingle.result?.structuredContent.data?.['caseId'], legacySingleCaseId);
+    assert.equal(scReplaySingle.ok, true);
+    assert.equal(scReplaySingle.data.replayed, true);
+    assert.equal(scReplaySingle.data.caseId, legacySingleCaseId);
 
-    const mcpReplaySubmitWait = await callMcpToolRaw(mcp, 50, 'overseer_submit_wait', {
-      requestId: legacySingleReqId,
-      brief: '历史单发预算80',
-      adapter: 'agy-acp',
-      purpose: 'research',
-      projectPath: workspaceDir,
-      maxRuns: 80,
-      timeoutSec: 5,
-    });
-    assert.equal(mcpReplaySubmitWait.error, undefined);
-    assert.equal(mcpReplaySubmitWait.result?.structuredContent.ok, true);
-    const swReceipt = mcpReplaySubmitWait.result?.structuredContent.data?.['receipt'] as Record<string, unknown>;
-    assert.equal(swReceipt?.['replayed'], true);
-    assert.equal(swReceipt?.['caseId'], legacySingleCaseId);
-
-    // 同号但变更 maxRuns -> REQUEST_CONFLICT（绝不静默通过）
-    const mcpConflictSingle = await callMcpToolRaw(mcp, 6, 'overseer_dispatch', {
-      requestId: legacySingleReqId,
-      brief: '历史单发预算80',
-      adapter: 'agy-acp',
-      purpose: 'research',
-      projectPath: workspaceDir,
-      maxRuns: 81,
-    });
-    assert.equal(mcpConflictSingle.result?.isError, true);
-    assert.equal(mcpConflictSingle.result?.structuredContent.error?.['code'], ERROR_CODES.REQUEST_CONFLICT);
-
-    const mcpReplayMulti = await callMcpToolRaw(mcp, 7, 'overseer_case', {
-      action: 'start',
-      requestId: legacyMultiReqId,
-      template: 'consult',
-      brief: '历史多席预算88',
-      projectPath: workspaceDir,
-      maxRuns: 88,
-      members: [
-        { id: 'a1', adapter: 'agy-acp', workerId: 'agy-acp' },
-        { id: 'a2', adapter: 'agy-acp', workerId: 'agy-acp' },
-      ],
-    });
-    assert.equal(mcpReplayMulti.error, undefined);
-    assert.equal(mcpReplayMulti.result?.structuredContent.ok, true);
-    assert.equal(mcpReplayMulti.result?.structuredContent.data?.['replayed'], true);
-    assert.equal(mcpReplayMulti.result?.structuredContent.data?.['caseId'], legacyMultiCaseId);
-
-    // 4. 真正的新建请求传 65..100（全路径 Fail-Closed 拒收且零入账）：
-    // 4a. 无 requestId 的 dispatch 传 65 -> MCP 入口直接 -32602
-    const noReqDispatch65 = await callMcpToolRaw(mcp, 8, 'overseer_dispatch', {
-      brief: '无号超限',
-      adapter: 'agy-acp',
-      projectPath: workspaceDir,
-      maxRuns: 65,
-    });
-    assert.equal(noReqDispatch65.error?.code, -32602);
-
-    // 4b. 带全新 requestId 的 dispatch 传 65 -> 透传幂等查询未命中 -> Sidecar Fail-Closed INVALID_INPUT
-    const newDispatch65 = await callMcpToolRaw(mcp, 9, 'overseer_dispatch', {
-      requestId: 'req-brand-new-dispatch-65',
-      brief: '新建单发65',
-      adapter: 'agy-acp',
-      projectPath: workspaceDir,
-      maxRuns: 65,
-    });
-    assert.equal(newDispatch65.result?.isError, true);
-    assert.equal(newDispatch65.result?.structuredContent.error?.['code'], ERROR_CODES.INVALID_INPUT);
-    assert.equal(newDispatch65.result?.structuredContent.error?.['reason'], 'invalid_max_runs');
-
-    // 4c. 带全新 requestId 的 case(start) 单发（顶层与 config.maxRuns）与多成员传 65 -> Fail-Closed INVALID_INPUT
-    const newCaseSingleCfg65 = await callMcpToolRaw(mcp, 10, 'overseer_case', {
-      action: 'start',
-      requestId: 'req-brand-new-case-single-cfg-65',
-      brief: '新建单发config65',
-      adapter: 'agy-acp',
-      projectPath: workspaceDir,
-      config: { maxRuns: 65 },
-    });
-    assert.equal(newCaseSingleCfg65.result?.isError, true);
-    assert.equal(newCaseSingleCfg65.result?.structuredContent.error?.['code'], ERROR_CODES.INVALID_INPUT);
-    assert.equal(newCaseSingleCfg65.result?.structuredContent.error?.['reason'], 'invalid_max_runs');
-
-    const newCaseMulti65 = await callMcpToolRaw(mcp, 11, 'overseer_case', {
-      action: 'start',
-      requestId: 'req-brand-new-case-multi-65',
-      template: 'consult',
+    // 4. V6 MCP 入口严格守住 maxRuns 1..64：>64 立即 -32602 且零落库
+    const newCaseOpen65 = await callMcpToolRaw(mcp, 11, 'overseer_case', {
+      action: 'open',
+      requestId: 'req-brand-new-case-open-65',
       brief: '新建多席65',
       projectPath: workspaceDir,
       maxRuns: 65,
-      members: [{ id: 'a1', adapter: 'agy-acp', workerId: 'agy-acp' }],
+      members: [{ id: 'a1', adapter: 'agy-acp' }],
     });
-    assert.equal(newCaseMulti65.result?.isError, true);
-    assert.equal(newCaseMulti65.result?.structuredContent.error?.['code'], ERROR_CODES.INVALID_INPUT);
-    assert.equal(newCaseMulti65.result?.structuredContent.error?.['reason'], 'invalid_max_runs');
+    assert.equal(newCaseOpen65.error?.code, -32602);
 
-    // 4d. submit_wait 传全新 requestId + maxRuns: 65 -> Fail-Closed INVALID_INPUT
-    const newSw65 = await callMcpToolRaw(mcp, 12, 'overseer_submit_wait', {
+    const newSwOpen65 = await callMcpToolRaw(mcp, 12, 'overseer_submit_wait', {
+      action: 'open',
       requestId: 'req-brand-new-sw-65',
       brief: '新建submit_wait65',
-      adapter: 'agy-acp',
       projectPath: workspaceDir,
       maxRuns: 65,
+      members: [{ id: 'a1', adapter: 'agy-acp' }],
       timeoutSec: 5,
     });
-    assert.equal(newSw65.result?.isError, true);
-    assert.equal(newSw65.result?.structuredContent.error?.['code'], ERROR_CODES.INVALID_INPUT);
-    assert.equal(newSw65.result?.structuredContent.error?.['reason'], 'invalid_max_runs');
+    assert.equal(newSwOpen65.error?.code, -32602);
 
-    // 4e. 超过历史上限 100（如 101，即便带 requestId）在 MCP 入口立即 -32602
-    const over100 = await callMcpToolRaw(mcp, 13, 'overseer_dispatch', {
+    const over100 = await callMcpToolRaw(mcp, 13, 'overseer_case', {
+      action: 'open',
       requestId: 'req-over-100',
       brief: '超历史上限',
-      adapter: 'agy-acp',
       projectPath: workspaceDir,
       maxRuns: 101,
+      members: [{ id: 'a1', adapter: 'agy-acp' }],
     });
     assert.equal(over100.error?.code, -32602);
 
     // 4f. 核实所有被拒新建请求均未落库（零副作用）
-    for (const reqId of [
-      'req-brand-new-dispatch-65',
-      'req-brand-new-case-single-cfg-65',
-      'req-brand-new-case-multi-65',
-      'req-brand-new-sw-65',
-    ]) {
+    for (const reqId of ['req-brand-new-case-open-65', 'req-brand-new-sw-65']) {
       const q = await callMcpToolRaw(mcp, 20, 'overseer_query', { view: 'request', requestId: reqId });
       assert.equal(q.result?.isError, true);
       assert.equal(q.result?.structuredContent.error?.['code'], ERROR_CODES.NOT_FOUND);
     }
 
-    // 5. 边界值 maxRuns=64 合法新建请求正常受理
-    const ok64 = await callMcpToolRaw(mcp, 14, 'overseer_dispatch', {
+    // 5. 边界值 maxRuns=64 合法新建协作房间正常受理
+    const ok64 = await callMcpToolRaw(mcp, 14, 'overseer_case', {
+      action: 'open',
       requestId: 'req-ok-64',
       brief: '边界64正常受理',
-      adapter: 'agy-acp',
       projectPath: workspaceDir,
       maxRuns: 64,
+      members: [{ id: 'a1', adapter: 'agy-acp' }],
     });
     assert.equal(ok64.error, undefined);
     assert.equal(ok64.result?.structuredContent.ok, true);
@@ -580,7 +511,7 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       );
     rawDbCompat.close();
 
-    const w1ReplayRes = await callMcpToolRaw(mcp, 60, 'overseer_case', {
+    const w1ReplayRes = await callSidecarHttp('case', {
       action: 'start',
       requestId: w1CompatReqId,
       brief: 'W1 历史 config.maxRuns 兼容',
@@ -589,12 +520,11 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       projectPath: workspaceDir,
       config: { maxRuns: 4 },
     });
-    assert.equal(w1ReplayRes.error, undefined);
-    assert.equal(w1ReplayRes.result?.structuredContent.ok, true);
-    assert.equal(w1ReplayRes.result?.structuredContent.data?.['replayed'], true);
-    assert.equal(w1ReplayRes.result?.structuredContent.data?.['caseId'], w1CompatCaseId);
+    assert.equal(w1ReplayRes.ok, true);
+    assert.equal(w1ReplayRes.data.replayed, true);
+    assert.equal(w1ReplayRes.data.caseId, w1CompatCaseId);
 
-    const w2NewCfg4 = await callMcpToolRaw(mcp, 61, 'overseer_case', {
+    const w2NewCfg4 = await callSidecarHttp('case', {
       action: 'start',
       requestId: 'req-w2-cfg-maxruns-4',
       brief: 'W2 新建 config.maxRuns=4',
@@ -603,10 +533,10 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       projectPath: workspaceDir,
       config: { maxRuns: 4 },
     });
-    assert.equal(w2NewCfg4.result?.structuredContent.ok, true);
-    assert.equal(w2NewCfg4.result?.structuredContent.data?.['replayed'], false);
+    assert.equal(w2NewCfg4.ok, true);
+    assert.equal(w2NewCfg4.data.replayed, false);
 
-    const w2Cfg5Conflict = await callMcpToolRaw(mcp, 62, 'overseer_case', {
+    const w2Cfg5Conflict = await callSidecarHttp('case', {
       action: 'start',
       requestId: 'req-w2-cfg-maxruns-4',
       brief: 'W2 新建 config.maxRuns=4',
@@ -615,11 +545,11 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       projectPath: workspaceDir,
       config: { maxRuns: 5 },
     });
-    assert.equal(w2Cfg5Conflict.result?.isError, true);
-    assert.equal(w2Cfg5Conflict.result?.structuredContent.error?.['code'], ERROR_CODES.REQUEST_CONFLICT);
+    assert.equal(w2Cfg5Conflict.ok, false);
+    assert.equal(w2Cfg5Conflict.error?.code, ERROR_CODES.REQUEST_CONFLICT);
 
     // W2 新建 config.maxRuns=1 后，同号改传 2 或 65 均必须报 REQUEST_CONFLICT，绝不可经 W1 兼容分支误判为 replayed:true
-    const w2NewCfg1 = await callMcpToolRaw(mcp, 63, 'overseer_case', {
+    const w2NewCfg1 = await callSidecarHttp('case', {
       action: 'start',
       requestId: 'req-w2-cfg-maxruns-1',
       brief: 'W2 新建 config.maxRuns=1',
@@ -628,11 +558,11 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
       projectPath: workspaceDir,
       config: { maxRuns: 1 },
     });
-    assert.equal(w2NewCfg1.result?.structuredContent.ok, true);
-    assert.equal(w2NewCfg1.result?.structuredContent.data?.['replayed'], false);
+    assert.equal(w2NewCfg1.ok, true);
+    assert.equal(w2NewCfg1.data?.['replayed'], false);
 
-    for (const [id, changedMaxRuns] of [[64, 2], [65, 65]] as const) {
-      const conflictRes = await callMcpToolRaw(mcp, id, 'overseer_case', {
+    for (const changedMaxRuns of [2, 65] as const) {
+      const conflictRes = await callSidecarHttp('case', {
         action: 'start',
         requestId: 'req-w2-cfg-maxruns-1',
         brief: 'W2 新建 config.maxRuns=1',
@@ -641,8 +571,8 @@ test('W2 全链路：MCP -> Sidecar -> Store 历史 maxRuns=65..100 读取/resum
         projectPath: workspaceDir,
         config: { maxRuns: changedMaxRuns },
       });
-      assert.equal(conflictRes.result?.isError, true, `config.maxRuns 1 -> ${changedMaxRuns} 不得误判重放`);
-      assert.equal(conflictRes.result?.structuredContent.error?.['code'], ERROR_CODES.REQUEST_CONFLICT);
+      assert.equal(conflictRes.ok, false, `config.maxRuns 1 -> ${changedMaxRuns} 不得误判重放`);
+      assert.equal(conflictRes.error?.code, ERROR_CODES.REQUEST_CONFLICT);
     }
   } finally {
     await sidecar.close();

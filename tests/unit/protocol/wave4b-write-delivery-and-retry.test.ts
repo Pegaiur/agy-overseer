@@ -490,29 +490,29 @@ test('建议动作、原因中文标签与 MCP Tool Schema 对 resume:retry 与�
     assert.ok(RUN_REASON_LABELS[key], `RUN_REASON_LABELS 缺少 ${key}`);
   }
 
-  // overseer_case(resume) 与 overseer_submit_wait(resume) 的 next 枚举包含 retry
+  // overseer_case(step) 与 overseer_submit_wait(step) 的 next 枚举包含 retry（publish 已转为独立布尔键）
   const defs = buildCanonicalToolDefinitions('next');
   const caseDef = defs.find((d) => d.name === 'overseer_case')!;
-  const caseResume = (caseDef.inputSchema.oneOf ?? []).find(
-    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'resume'),
+  const caseStep = (caseDef.inputSchema.oneOf ?? []).find(
+    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'step'),
   ) as { readonly properties: Record<string, Record<string, unknown>> };
-  assert.deepEqual(caseResume.properties['next']?.['enum'], [
+  assert.deepEqual(caseStep.properties['next']?.['enum'], [
     'continue',
     'retry',
     'review',
     'rework',
-    'publish',
   ]);
+  assert.equal(caseStep.properties['publish']?.['type'], 'boolean');
 
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
-  const swResume = (swDef.inputSchema.oneOf ?? []).find(
-    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'resume'),
+  const swStep = (swDef.inputSchema.oneOf ?? []).find(
+    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'step'),
   ) as { readonly properties: Record<string, Record<string, unknown>> };
-  assert.deepEqual(swResume.properties['next']?.['enum'], [
+  assert.deepEqual(swStep.properties['next']?.['enum'], [
     'continue',
     'retry',
     'review',
     'rework',
-    'publish',
   ]);
+  assert.equal(swStep.properties['publish']?.['type'], 'boolean');
 });

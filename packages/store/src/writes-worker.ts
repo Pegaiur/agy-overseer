@@ -47,6 +47,7 @@ import {
   replayWorkerDispatchIfExists,
   resolveWorkerContinueMemoryKey,
   type AcquiredWorkerLeaseInfo,
+  type SlotCallerOverrides,
   type V6WorkerRow,
   type WorkerUnreleasedScan,
 } from './writes-worker-lease.ts';
@@ -65,6 +66,7 @@ export {
   replayWorkerDispatchIfExists,
   resolveWorkerContinueMemoryKey,
   type AcquiredWorkerLeaseInfo,
+  type SlotCallerOverrides,
   type V6WorkerRow,
   type WorkerUnreleasedScan,
 };
@@ -105,7 +107,13 @@ export interface CreateWorkerDispatchInput {
   readonly scope?: readonly string[];
   readonly sources?: readonly NormalizedCaseSourceInput[];
   readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
   readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly callerOverrides?: SlotCallerOverrides;
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
   readonly actorSubject?: string;
   readonly conversationId?: string;
@@ -141,7 +149,13 @@ export interface ContinueWorkerDispatchInput {
   readonly scope?: readonly string[];
   readonly sources?: readonly NormalizedCaseSourceInput[];
   readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly keepSessionDir?: boolean;
   readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly callerOverrides?: SlotCallerOverrides;
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
   readonly now?: string;
 }
@@ -203,29 +217,10 @@ export function createWorkerDispatchTx(
 
   const workspaceMode: WorkspaceDispatchMode = input.workspaceMode ?? input.workspaceKind ?? 'direct';
   const intentStr = buildCreateWorkerDispatchIntent({
-    profile: input.profile,
-    adapter: input.adapter,
-    purpose: input.purpose,
-    access: input.access,
+    ...input,
     keep,
-    brief: input.brief,
     workspaceMode,
-    workspaceKind: input.workspaceKind,
     workspaceCwdRel: input.workspace.cwdRel,
-    model: input.model,
-    thoughtLevel: input.thoughtLevel,
-    mode: input.mode,
-    ephemeral: input.ephemeral,
-    threadId: input.threadId,
-    sessionKey: input.sessionKey,
-    memoryKey: input.memoryKey,
-    explicitMemoryKey: input.explicitMemoryKey,
-    memoryScope: input.memoryScope,
-    hermesHome: input.hermesHome,
-    entryPaths: input.entryPaths,
-    imagePaths: input.imagePaths,
-    scope: input.scope,
-    sources: input.sources,
   });
 
   return runImmediateTransaction(db, () => {
@@ -434,25 +429,9 @@ export function continueWorkerDispatchTx(
   const now = input.now ?? new Date().toISOString();
 
   const intentStr = buildContinueWorkerDispatchIntent({
+    ...input,
     workerId,
-    brief: input.brief,
-    workspaceKind: input.workspaceKind,
     workspaceCwdRel: input.workspace.cwdRel,
-    keep: input.keep,
-    access: input.access,
-    purpose: input.purpose,
-    model: input.model,
-    thoughtLevel: input.thoughtLevel,
-    mode: input.mode,
-    threadId: input.threadId,
-    sessionKey: input.sessionKey,
-    memoryKey: input.memoryKey,
-    explicitMemoryKey: input.explicitMemoryKey,
-    memoryScope: input.memoryScope,
-    entryPaths: input.entryPaths,
-    imagePaths: input.imagePaths,
-    scope: input.scope,
-    sources: input.sources,
   });
 
   return runImmediateTransaction(db, () => {
@@ -484,14 +463,17 @@ export function continueWorkerDispatchTx(
       input.purpose ?? (typeof sole['purpose'] === 'string' && sole['purpose'] ? sole['purpose'] : 'consult');
     const effectiveAdapter = workerRow.v6.adapter;
     const runId = input.runId ?? `run-${crypto.randomUUID()}`;
-    const sessionKey = normalizeSessionResourceKey(
+    const explicitTurnSessionKey =
       input.sessionKey !== undefined
-        ? input.sessionKey
-        : typeof sole['sessionKey'] === 'string'
-          ? sole['sessionKey']
-          : null,
-      effectiveAdapter,
-    );
+        ? normalizeSessionResourceKey(input.sessionKey, effectiveAdapter)
+        : null;
+    const sessionKey =
+      input.sessionKey !== undefined
+        ? explicitTurnSessionKey
+        : normalizeSessionResourceKey(
+            typeof sole['sessionKey'] === 'string' ? sole['sessionKey'] : null,
+            effectiveAdapter,
+          );
     const prevSnaps = workerRow.config['memberExecutionSnapshots'];
     const baseSnap =
       input.executionSnapshot ??
@@ -613,6 +595,7 @@ export function continueWorkerDispatchTx(
           mode: 'continue',
           brief: input.brief,
           ...(typeof input.keep === 'boolean' ? { keep: input.keep } : {}),
+          ...(explicitTurnSessionKey ? { sessionKey: explicitTurnSessionKey } : {}),
           canonicalIntent: intentStr,
           frozenCwd: foldedCwd,
         }),
@@ -639,6 +622,7 @@ export function continueWorkerDispatchTx(
         ...(input.model ? { model: input.model } : {}),
         ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
         ...(input.mode ? { mode: input.mode } : {}),
+        ...(explicitTurnSessionKey ? { sessionKey: explicitTurnSessionKey } : {}),
         ...(resolvedMem.memoryScope ? { memoryScope: resolvedMem.memoryScope } : {}),
         ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       }),

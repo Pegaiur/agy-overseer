@@ -172,13 +172,23 @@ export function planMemberSessionReuse(
   const isV6WorkerPersistentAuto =
     isV6Worker && (seatIdentity.v6Keep || caseDetail.segment > 1);
   const isBorrowedPersistentWorker = seatIdentity.isBorrowedPersistentWorker;
-  const explicitStartSessionKey = store.extractExplicitMemberSessionKey(
-    caseDetail.caseId,
-    memberId,
-    memberIndex,
-    rosterMembers.length,
+  const explicitTurnSessionKey = normalizeSessionResourceKey(
+    nonEmpty(input.runInput['sessionKey']) ??
+      (input.triggerPost?.kind === 'control' && input.triggerPost.payload['action'] === 'dispatch'
+        ? nonEmpty(input.triggerPost.payload['sessionKey'])
+        : null),
     adapter,
   );
+  const explicitStartSessionKey =
+    explicitTurnSessionKey ??
+    store.extractExplicitMemberSessionKey(
+      caseDetail.caseId,
+      memberId,
+      memberIndex,
+      rosterMembers.length,
+      adapter,
+      runId,
+    );
 
   // 加载同成员或同 Worker 跨房全部 Run 明细并按 (createdAt ASC, id ASC) 排序
   const memberRuns: readonly RunDetailView[] = loadRunHistoryForReuse({

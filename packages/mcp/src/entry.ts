@@ -400,9 +400,12 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_dispatch': {
         const input = validateDispatchInput(rawArgs);
         try {
-          const sessionRoot = hasExplicitWorkspaceInPayload(input)
-            ? undefined
-            : await roots.resolveUniqueRoot();
+          const isNewWorker =
+            input['action'] === undefined && input['workerId'] === undefined;
+          const sessionRoot =
+            isNewWorker && !hasExplicitWorkspaceInPayload(input)
+              ? await roots.resolveUniqueRoot()
+              : undefined;
           const data = await callSidecar('dispatch', input, { isWrite: true, sessionRoot, actor });
           return enforceNormalRpcBudget(buildMcpSuccessResult(data), normalBudgetOpts);
         } catch (err) {
@@ -413,9 +416,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServerInstan
       case 'overseer_case': {
         const input = validateCaseInput(rawArgs);
         try {
-          const isStart = input['action'] === 'start';
+          const isOpen = input['action'] === 'open';
           const sessionRoot =
-            isStart && !hasExplicitWorkspaceInPayload(input)
+            isOpen && !hasExplicitWorkspaceInPayload(input)
               ? await roots.resolveUniqueRoot()
               : undefined;
           const data = await callSidecar('case', input, { isWrite: true, sessionRoot, actor });

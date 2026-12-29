@@ -410,35 +410,30 @@ test('W4-U3：resolveResumePlan(historyScope="self_only") 5 类 Fail-Closed 拒�
       err.reason === 'self_only_seed_chain_broken',
   );
 
-  // MCP / Sidecar 入口一致校验
+  // V6 单轨 MCP 显式拒收废弃 resume 与 historyScope；Sidecar 内部 parseResumeCaseInput 留待 W3B 清删
   const baseResume = {
     action: 'resume',
     requestId: 'req-so-1',
     caseId: 'case-1',
     expectedRevision: 2,
   };
-  assert.throws(() => validateCaseInput({ ...baseResume, historyScope: 'self_only' }), /targetMembers/);
-  assert.throws(
-    () =>
-      validateCaseInput({
-        ...baseResume,
-        historyScope: 'self_only',
-        targetMembers: ['r1'],
-        message: '禁 public',
-        messageScope: 'public',
-      }),
-    /public/,
-  );
+  const baseStep = {
+    action: 'step',
+    requestId: 'req-so-step-1',
+    caseId: 'case-1',
+    expectedRevision: 2,
+  };
+  assert.throws(() => validateCaseInput({ ...baseResume, historyScope: 'self_only' }), /已废弃 action="resume"/);
+  assert.throws(() => validateCaseInput({ ...baseStep, historyScope: 'self_only', targetMembers: ['r1'] }), /已废弃参数 "historyScope"/);
   assert.throws(
     () =>
       validateSubmitWaitInput({
-        ...baseResume,
+        ...baseStep,
         historyScope: 'self_only',
         targetMembers: ['r1'],
-        next: 'review',
         timeoutSec: 30,
       }),
-    /continue/,
+    /已废弃参数 "historyScope"/,
   );
   assert.equal(
     parseResumeCaseInput({
@@ -451,7 +446,7 @@ test('W4-U3：resolveResumePlan(historyScope="self_only") 5 类 Fail-Closed 拒�
   );
 });
 
-test('W4-U4：MCP 工具 Schema 开放 sources、historyScope 与 W5 retention（中文 description 完整），且不提前暴露 Phase 2 / audience', () => {
+test('W4-U4：V6 MCP 工具 Schema 开放 sources 与 keep（中文 description 完整），且不暴露废弃 historyScope / retention 或 Phase 2 audience', () => {
   const defs = buildCanonicalToolDefinitions('next');
   const collectBranchProps = (schema: Record<string, unknown>): Array<Record<string, unknown>> => {
     const out: Array<Record<string, unknown>> = [];
@@ -483,6 +478,8 @@ test('W4-U4：MCP 工具 Schema 开放 sources、historyScope 与 W5 retention�
     assert.equal(branch['standbySeats'], undefined, '写入口严禁暴露只读查询投影 standbySeats');
     assert.equal(branch['cadence'], undefined, 'Phase 1 严禁提前暴露 Phase 2 cadence');
     assert.equal(branch['read_post'], undefined, 'Phase 1 严禁提前暴露 Phase 2 read_post');
+    assert.equal(branch['historyScope'], undefined, 'V6 单轨严禁暴露已废弃 historyScope');
+    assert.equal(branch['retention'], undefined, 'V6 单轨严禁暴露已废弃 retention');
     if (branch['sources']) {
       const srcProp = branch['sources'] as Record<string, unknown>;
       assert.ok(typeof srcProp['description'] === 'string' && srcProp['description'].length > 10);
@@ -492,14 +489,7 @@ test('W4-U4：MCP 工具 Schema 开放 sources、historyScope 与 W5 retention�
   }
 
   assert.ok(dispatchBranches.some((b) => Boolean(b['sources'])), 'overseer_dispatch 必须暴露 sources');
-  assert.ok(caseBranches.some((b) => Boolean(b['sources'])), 'overseer_case(start) 必须暴露 sources');
+  assert.ok(dispatchBranches.some((b) => Boolean(b['keep'])), 'overseer_dispatch 必须暴露 keep');
+  assert.ok(caseBranches.some((b) => Boolean(b['sources'])), 'overseer_case(open) 必须暴露 sources');
   assert.ok(submitWaitBranches.some((b) => Boolean(b['sources'])), 'overseer_submit_wait 必须暴露 sources');
-
-  for (const branches of [caseBranches, submitWaitBranches]) {
-    const hsBranch = branches.find((b) => Boolean(b['historyScope']));
-    assert.ok(hsBranch, 'resume 分支必须暴露 historyScope');
-    const hsProp = hsBranch!['historyScope'] as Record<string, unknown>;
-    assert.ok(typeof hsProp['description'] === 'string' && hsProp['description'].length > 10);
-    assert.deepEqual(hsProp['enum'], ['self_only']);
-  }
 });

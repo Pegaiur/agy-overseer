@@ -102,9 +102,12 @@ test('overseer_submit_wait 参数校验失败严格零 IPC（拒绝 pause/close/
   };
 
   const invalidPayloads: unknown[] = [
+    { action: 'start', requestId: 'r0', brief: 'old' },
     { action: 'pause', requestId: 'r1', caseId: 'c1', expectedRevision: 1 },
+    { action: 'resume', requestId: 'r1b', caseId: 'c1', expectedRevision: 1 },
     { action: 'close', requestId: 'r2', caseId: 'c1', expectedRevision: 1 },
-    { action: 'release', requestId: 'r3', caseId: 'c1', runId: 'run-1', expectedRevision: 1 },
+    { action: 'release', requestId: 'r3', runId: 'run-1' },
+    { action: 'retire', requestId: 'r4', workerId: 'wrk-1' },
     { brief: 'hello', mode: 'all' },
     { brief: 'hello', mode: 'any' },
     { dispatch: { brief: 'hello' }, timeoutSec: 30 },
@@ -125,7 +128,7 @@ test('overseer_submit_wait 参数校验失败严格零 IPC（拒绝 pause/close/
   assert.equal(writeCalls, 0, '校验失败严禁触发任何写 IPC');
   assert.equal(queryCalls, 0, '校验失败严禁触发任何读 IPC');
 
-  // 合法 dispatch / case.start / case.resume 解析
+  // 合法 dispatch 新建 / workerId 续问 / case.open / case.step 解析
   const vDisp = validateSubmitWaitInput({
     brief: 'check code',
     projectPath: 'C:/repo',
@@ -136,27 +139,34 @@ test('overseer_submit_wait 参数校验失败严格零 IPC（拒绝 pause/close/
   assert.equal(vDisp.needsWorkspaceRoot, false);
   assert.ok(vDisp.requestId.startsWith('req-'));
 
-  const vStart = validateSubmitWaitInput({
-    action: 'start',
-    requestId: 'req-case-start-1',
-    template: 'consult',
+  const vCont = validateSubmitWaitInput({
+    workerId: 'wrk-00000000-0000-0000-0000-000000000001',
+    brief: 'follow up',
+    timeoutSec: 30,
+  });
+  assert.equal(vCont.op, 'dispatch');
+  assert.equal(vCont.needsWorkspaceRoot, false);
+
+  const vOpen = validateSubmitWaitInput({
+    action: 'open',
+    requestId: 'req-case-open-1',
     brief: 'ask advisor',
     members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }],
   });
-  assert.equal(vStart.op, 'case');
-  assert.equal(vStart.timeoutSec, 300);
-  assert.equal(vStart.needsWorkspaceRoot, true);
+  assert.equal(vOpen.op, 'case');
+  assert.equal(vOpen.timeoutSec, 300);
+  assert.equal(vOpen.needsWorkspaceRoot, true);
 
-  const vResume = validateSubmitWaitInput({
-    action: 'resume',
-    requestId: 'req-case-resume-1',
+  const vStep = validateSubmitWaitInput({
+    action: 'step',
+    requestId: 'req-case-step-1',
     caseId: 'case-1',
     expectedRevision: 2,
     timeoutSec: 120,
   });
-  assert.equal(vResume.op, 'case');
-  assert.equal(vResume.timeoutSec, 120);
-  assert.equal(vResume.needsWorkspaceRoot, false);
+  assert.equal(vStep.op, 'case');
+  assert.equal(vStep.timeoutSec, 120);
+  assert.equal(vStep.needsWorkspaceRoot, false);
 
   // 通过 MCP Server 入口验证 -32602 零 Sidecar 拉起
   const mcp = createMcpServer({ env: createNonWorkerEnv() });
@@ -445,9 +455,8 @@ test('overseer_submit_wait 旧段 superseded 防串台与写后取消隔离（�
 
   const { output } = await runSubmitWaitOrchestrator(
     {
-      action: 'start',
+      action: 'open',
       requestId: 'req-sup-1',
-      template: 'consult',
       brief: 'check superseded',
       projectPath: 'C:/repo',
       members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }],
@@ -656,21 +665,21 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
   });
   assert.deepEqual(tightData.items, []);
 
-  // 5. resume 携带 brief/members 必须被封闭校验拒绝；submit_wait 6 分支 oneOf Schema 与 mcp_config.json 660s/background 配置就位
+  // 5. step 携带 brief/members 必须被封闭校验拒绝；submit_wait 7 分支 oneOf Schema 与 mcp_config.json 660s/background 配置就位
   assert.throws(
     () =>
       validateSubmitWaitInput({
-        action: 'resume',
-        requestId: 'req-bad-resume',
+        action: 'step',
+        requestId: 'req-bad-step',
         caseId: 'c1',
         expectedRevision: 1,
-        brief: 'forbidden on resume',
+        brief: 'forbidden on step',
         members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }],
       }),
     InvalidParamsError,
   );
   const swDef = buildCanonicalToolDefinitions('next').find((d) => d.name === 'overseer_submit_wait')!;
-  assert.equal(swDef.inputSchema.oneOf?.length, 6, 'overseer_submit_wait 须暴露 6 个封闭 Schema 分支');
+  assert.equal(swDef.inputSchema.oneOf?.length, 7, 'overseer_submit_wait 须暴露 7 个封闭 V6 Schema 分支');
 
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const mcpConfig = JSON.parse(
@@ -715,9 +724,9 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
 
   // 7. R2 回归：非数组 members 与 ephemeral:true + threadId 在 MCP 入口零 IPC 拦截
   for (const bad of [
-    { action: 'start', requestId: 'r-bm', brief: 'hi', purpose: 'implement', members: 'bad', projectPath: 'C:/repo' },
+    { action: 'open', requestId: 'r-bm', brief: 'hi', members: 'bad', projectPath: 'C:/repo' },
     { brief: 'hi', ephemeral: true, threadId: 'thr_conflict_1234', projectPath: 'C:/repo' },
-    { action: 'start', requestId: 'r-bme', template: 'consult', brief: 'hi', projectPath: 'C:/repo', members: [{ id: 'm1', role: 'advisor', adapter: 'codex-gpt', ephemeral: true, threadId: 'thr_m1_1234' }] },
+    { action: 'open', requestId: 'r-bme', brief: 'hi', projectPath: 'C:/repo', members: [{ id: 'm1', role: 'advisor', adapter: 'codex-gpt', ephemeral: true, threadId: 'thr_m1_1234' }] },
   ]) {
     assert.throws(() => validateSubmitWaitInput(bad), InvalidParamsError);
   }
@@ -729,7 +738,7 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
       return { accepted: true, requestId: 'req-replay-s1', caseId: 'case-r2-off', segment: 1, revision: 1, waitId: 'case-r2-off.s1', replayed: true };
     },
     async queryRequest(requestId) {
-      return { requestId, postId: 1, caseId: 'case-r2-off', segment: 1, action: 'start', pending: false, payload: {}, receipt: { caseId: 'case-r2-off', segment: 1, waitId: 'case-r2-off.s1' }, createdAt: '2026-01-01T00:00:00.000Z' };
+      return { requestId, postId: 1, caseId: 'case-r2-off', segment: 1, action: 'open', pending: false, payload: {}, receipt: { caseId: 'case-r2-off', segment: 1, waitId: 'case-r2-off.s1' }, createdAt: '2026-01-01T00:00:00.000Z' };
     },
     async queryRunStatus() { return null; },
     async queryCaseStatus() {
@@ -739,7 +748,7 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
     },
   };
   const { output: offlineOut } = await runSubmitWaitOrchestrator(
-    { action: 'start', requestId: 'req-replay-s1', template: 'consult', brief: 'offline', projectPath: 'C:/repo', members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }], timeoutSec: 5 },
+    { action: 'open', requestId: 'req-replay-s1', brief: 'offline', projectPath: 'C:/repo', members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }], timeoutSec: 5 },
     { backend: offlineVerifyBackend, pollFallbackMs: 10 },
   );
   assert.equal(offlineOut.receipt?.requestSegment, 1);

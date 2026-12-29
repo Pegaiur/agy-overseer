@@ -243,14 +243,13 @@ test('overseer_submit_wait：旧段 superseded 隔离仅限 WaitItem，实时 re
 
   const { output } = await runSubmitWaitOrchestrator(
     {
-      action: 'start',
+      action: 'open',
       requestId: 'req-sw-sup',
-      template: 'consult',
       brief: 'test superseded receipt',
       projectPath: 'C:/repo',
       members: [
-        { id: 'r1', role: 'advisor', workerId: 'agy-acp' },
-        { id: 'r2', role: 'advisor', workerId: 'codex-gpt' },
+        { id: 'r1', role: 'advisor', adapter: 'agy-acp' },
+        { id: 'r2', role: 'advisor', adapter: 'codex-gpt' },
       ],
       timeoutSec: 1,
     },

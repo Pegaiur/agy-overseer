@@ -753,9 +753,8 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
     await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
 
     const started = await callTool(2, 'overseer_case', {
-      action: 'start',
+      action: 'open',
       requestId: 'req-mcp-g3-1',
-      template: 'consult',
       brief: 'mcp consult test',
       projectPath: repoDir,
       members: [mem('adv1', 'advisor', 'fake', 'read'), mem('adv2', 'advisor', 'fake', 'read')],

@@ -90,6 +90,8 @@ export interface OpenV6RoomInput {
   readonly scope?: readonly string[];
   readonly sources?: readonly NormalizedCaseSourceInput[];
   readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
   readonly codexDefaultEphemeral?: boolean;
   readonly ephemeral?: boolean;
   readonly threadId?: string;
@@ -100,6 +102,7 @@ export interface OpenV6RoomInput {
 
 export interface OpenV6RoomResult {
   readonly accepted: true;
+  readonly executed: true;
   readonly requestId: string;
   readonly caseId: string;
   readonly template: CaseTemplate;
@@ -173,6 +176,8 @@ export function openV6RoomTx(
     ...(input.imagePaths && input.imagePaths.length > 0 ? { imagePaths: [...input.imagePaths] } : {}),
     ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
     ...(input.sources && input.sources.length > 0 ? { sources: serializeSourcesForCanonicalIntent(input.sources) } : {}),
+    ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+    ...(input.sourceMode ? { sourceMode: input.sourceMode } : {}),
     members: input.members.map((m, idx) =>
       serializeV6MemberForCanonicalIntent(m, { role: defaultRoleForRoom(template, idx) }),
     ),
@@ -195,6 +200,7 @@ export function openV6RoomTx(
         const r = parseJsonObject(existing.receipt_json);
         return {
           accepted: true,
+          executed: true,
           requestId,
           caseId: String(r['caseId'] ?? existing.case_id),
           template: (r['template'] as CaseTemplate) ?? template,
@@ -297,6 +303,8 @@ export function openV6RoomTx(
       ...(input.resolvedSources && input.resolvedSources.length > 0
         ? { resolvedSources: [...input.resolvedSources] }
         : {}),
+      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+      ...(input.sourceMode ? { sourceMode: input.sourceMode } : {}),
       ...(Object.keys(snapshotsOut).length > 0 ? { memberExecutionSnapshots: snapshotsOut } : {}),
     };
 
@@ -449,6 +457,7 @@ export function openV6RoomTx(
 
     const receipt = {
       accepted: true as const,
+      executed: true as const,
       requestId,
       caseId,
       template,

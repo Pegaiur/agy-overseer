@@ -288,9 +288,8 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
       );
 
       const mixedImg = await rpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-        action: 'start',
+        action: 'open',
         requestId: 'req-cold-mixed-images',
-        template: 'consult',
         brief: '检查页面布局截图差异',
         projectPath: repoAlpha,
         imagePaths: ['assets/ui-shot.png'],
@@ -380,10 +379,10 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
         nextRpcId++,
         'overseer_submit_wait',
         {
-          action: 'start',
+          action: 'open',
           requestId: 'req-cold-salon-wave1',
-          template: 'salon',
-          startMode: 'blind_parallel',
+          policy: 'round_robin',
+          blind: true,
           peerMode: 'inline',
           maxRounds: 2,
           maxRuns: 6,
@@ -455,16 +454,14 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
       try {
         await headlessRpc.waitResponse(nextRpcId - 1);
 
-        // 2A. 无根宿主省略路径 + config.workspace.reuse -> 自动回落 worktree 内 services/billing
+        // 2A. 无根宿主省略路径 + workspace.reuse -> 自动回落 worktree 内 services/billing
         clearDirFiles(shims.acpLogDir);
         const rOmit = await headlessRpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-          action: 'start',
           requestId: 'req-cold-headless-reuse-omit',
-          template: 'single',
           adapter: 'agy-acp',
           purpose: 'review',
           brief: 'headless reuse omit path',
-          config: { workspace: { mode: 'reuse', workspaceId: wtId } },
+          workspace: { mode: 'reuse', workspaceId: wtId },
           timeoutSec: 20,
         });
         assert.equal(rOmit.structuredContent.ok, true);

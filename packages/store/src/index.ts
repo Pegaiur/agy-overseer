@@ -110,6 +110,7 @@ import {
   type CreateWorkerDispatchInput,
   type RetireWorkerInput,
   type RetireWorkerResult,
+  type SlotCallerOverrides,
   type V6WorkerRow,
   type WorkerDispatchResult,
   type WorkerUnreleasedScan,
@@ -473,6 +474,7 @@ export type {
   SelectedGatherBroadcast,
   SettleAndAdvanceInput,
   SettleAndAdvanceResult,
+  SlotCallerOverrides,
   StandbySeatSummary,
   StartCaseInput,
   StartMultiCaseInput,
@@ -723,8 +725,17 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
       memberIndex: number,
       rosterLength: number,
       adapter?: string,
+      runId?: string,
     ) {
-      return extractExplicitSessionKeyFromStartPost(db, caseId, memberId, memberIndex, rosterLength, adapter);
+      return extractExplicitSessionKeyFromStartPost(
+        db,
+        caseId,
+        memberId,
+        memberIndex,
+        rosterLength,
+        adapter,
+        runId,
+      );
     },
     listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView> {
       return listRunsRead(db, options);

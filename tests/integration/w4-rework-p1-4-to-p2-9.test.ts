@@ -385,7 +385,18 @@ test('P2-8 & P2-9：single 无 members 入口跨层 sources/config.sourceRunId �
         config: { sourceMode: 'changes' },
       },
     ]) {
-      assert.throws(() => validateCaseInput(badInput), /互斥/);
+      assert.throws(
+        () =>
+          validateCaseInput({
+            action: 'open',
+            requestId: 'req-p28-v6-open',
+            brief: '同层互斥',
+            members: [{ id: 'm1', adapter: 'agy-acp' }],
+            sources: [{ runId: 'run-a' }],
+            sourceRunId: 'run-b',
+          }),
+        /互斥/,
+      );
       await assert.rejects(
         () =>
           h.service.handleCall({
@@ -468,25 +479,24 @@ test('P2-8 & P2-9：single 无 members 入口跨层 sources/config.sourceRunId �
     const cfgOnlyRd = h.store.queryRunDetail(cfgOnly.runId, 'internal_gather')!;
     assert.equal(cfgOnlyRd.input['sourceRunId'], p1Run.runId, 'config.sourceRunId 不得被静默丢弃');
 
-    // P2-8 双向跨层合法配对：顶层 sourceRunId + config.sourceMode='changes' 与反向均须通过 MCP 校验
+    // V6 case(open) 合法 sourceRunId + sourceMode='changes' 放行，孤立 sourceMode 拒收
     assert.doesNotThrow(() =>
       validateCaseInput({
-        action: 'start',
-        requestId: 'req-p28-cross-ok-1',
-        template: 'single',
-        brief: '合法跨层 1',
+        action: 'open',
+        requestId: 'req-p28-v6-ok-1',
+        brief: '合法来源配对',
+        members: [{ id: 'm1', adapter: 'agy-acp' }],
         sourceRunId: 'run-a',
-        config: { sourceMode: 'changes' },
+        sourceMode: 'changes',
       }),
     );
-    assert.doesNotThrow(() =>
+    assert.throws(() =>
       validateCaseInput({
-        action: 'start',
-        requestId: 'req-p28-cross-ok-2',
-        template: 'single',
-        brief: '合法跨层 2',
+        action: 'open',
+        requestId: 'req-p28-v6-bad-1',
+        brief: '孤立 sourceMode',
+        members: [{ id: 'm1', adapter: 'agy-acp' }],
         sourceMode: 'changes',
-        config: { sourceRunId: 'run-a' },
       }),
     );
   } finally {

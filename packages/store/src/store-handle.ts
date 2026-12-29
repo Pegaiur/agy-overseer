@@ -232,6 +232,7 @@ export interface StoreHandle extends StorePort {
     memberIndex: number,
     rosterLength: number,
     adapter?: string,
+    runId?: string,
   ): string | null;
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;

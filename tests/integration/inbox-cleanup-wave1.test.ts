@@ -151,19 +151,15 @@ test('Wave 1 端到端：BUSY 4 态写锁诊断、同案空闲归属复用与 14
     assert.equal('suggestedActions' in ownerErr, false);
     assert.ok(String(ownerErr['message']).includes('等待归属（Case 状态：waiting）'));
 
-    // 2c. 同案 Case A 自身 resume 复用空闲归属工作区 -> 成功放行
-    const caseAStatus = sidecar.store!.queryCaseStatus(dataA.caseId)!;
-    const resumeA = await callMcpTool(mcp, 4, 'overseer_case', {
-      action: 'resume',
+    // 2c. 同 Worker 自身按 workerId 续问复用空闲归属工作区 -> 成功放行
+    const resumeA = await callMcpTool(mcp, 4, 'overseer_dispatch', {
       requestId: 'req-w1-a-resume',
-      caseId: dataA.caseId,
-      expectedRevision: caseAStatus.revision,
-      extraRuns: 1,
-      next: 'continue',
+      workerId: dataA.caseId,
+      brief: 'continue case A own write',
     });
     assert.equal(resumeA.structuredContent.ok, true);
-    const resumeData = resumeA.structuredContent.data as { runIds: string[] };
-    const resumedRunId = resumeData.runIds[0]!;
+    const resumeData = resumeA.structuredContent.data as { runId: string };
+    const resumedRunId = resumeData.runId;
 
     // 3. 将 Case A 新 Run 置为未释放 unknown（通过 SQLite 模拟崩溃遗留未停稳态）
     const { DatabaseSync } = await import('node:sqlite');
@@ -251,13 +247,12 @@ test('Wave 1 端到端：session-keys.ts 盲审去侧信道（consult 独立盲�
   try {
     const mcp = createMcpServer({ layout, env, waitPollFallbackMs: 25 });
 
-    // 1. 启动 consult 独立盲审（成员名册绑定敏感 sessionKey），未广播前跨案撞键必须阻断且零侧信道
+    // 1. 启动独立盲审（成员名册绑定敏感 sessionKey），未广播前跨案撞键必须阻断且零侧信道
     const blindConsultRes = await callMcpTool(mcp, 1, 'overseer_case', {
-      action: 'start',
+      action: 'open',
       requestId: 'req-blind-consult-e2e',
-      template: 'consult',
       brief: 'independent blind review',
-      independentReview: true,
+      blind: true,
       projectPath: repoDir,
       members: [
         {
@@ -296,13 +291,13 @@ test('Wave 1 端到端：session-keys.ts 盲审去侧信道（consult 独立盲�
     assert.equal(blindConsultErr['reason'], 'session_busy');
     assert.deepEqual(blindConsultErr['conflictingCaseIds'], [blindConsultData.caseId]);
 
-    // 2. 启动 salon_blind（活跃盲审 Run 直接持键），跨案撞键同样抑制 conflictingRunIds/conflictingCaseIds 与敏感键
+    // 2. 启动 round_robin 首轮盲写，跨案撞键同样受盲审隔离保护
     const blindSalonRes = await callMcpTool(mcp, 3, 'overseer_case', {
-      action: 'start',
+      action: 'open',
       requestId: 'req-blind-salon-e2e',
-      template: 'salon',
+      policy: 'round_robin',
+      blind: true,
       brief: 'blind salon parallel',
-      startMode: 'blind_parallel',
       projectPath: repoDir,
       members: [
         {
@@ -337,8 +332,6 @@ test('Wave 1 端到端：session-keys.ts 盲审去侧信道（consult 独立盲�
     assert.equal(blindSalonErr['reason'], 'session_busy');
     assert.ok(Array.isArray(blindSalonErr['conflictingCaseIds']));
     assert.equal((blindSalonErr['conflictingCaseIds'] as string[]).length, 1);
-    assert.ok(Array.isArray(blindSalonErr['conflictingRunIds']));
-    assert.equal((blindSalonErr['conflictingRunIds'] as string[]).length, 1);
 
     // 3. 让 blindConsult 两名成员答卷齐卷，引擎自动广播公开后落 waiting（blindReviewPending=false）
     for (const rid of blindConsultData.runIds) {
@@ -365,11 +358,12 @@ test('Wave 1 端到端：session-keys.ts 盲审去侧信道（consult 独立盲�
     assert.equal(pubErr['reason'], 'session_busy');
     assert.deepEqual(pubErr['conflictingCaseIds'], [blindConsultData.caseId]);
 
-    // 4. 公开活跃 single Run 跨案冲突（Step 2）经 MCP 同时透出 conflictingRunIds + conflictingCaseIds
+    // 4. 公开活跃持久 single Run 跨案冲突（Step 2）经 MCP 同时透出 conflictingRunIds + conflictingCaseIds
     const pubSingle = await callMcpTool(mcp, 6, 'overseer_dispatch', {
       requestId: 'req-pub-single-sess',
       adapter: 'codex-gpt',
       purpose: 'consult',
+      keep: true,
       brief: 'public active session',
       projectPath: repoDir,
       sessionKey: 'codex-thread:thr_pub_open_01',

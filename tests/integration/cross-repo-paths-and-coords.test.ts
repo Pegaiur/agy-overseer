@@ -105,14 +105,15 @@ test('Wave 2.2 MCP 封闭键路径校验、远程 file://host/ 拒绝、WORKSPAC
     (err: unknown) => err instanceof InvalidParamsError && err.code === -32602,
   );
 
-  // 2. case 校验全部 4 个路径选择器键（projectPath / cwd / workspacePath / targetPath）
+  // 2. case(open) 校验全部 4 个路径选择器键（projectPath / cwd / workspacePath / targetPath）
   for (const key of ['projectPath', 'cwd', 'workspacePath', 'targetPath'] as const) {
     assert.throws(
       () =>
         validateCaseInput({
-          action: 'start',
+          action: 'open',
           requestId: `req-rel-${key}`,
           brief: 'rel case path',
+          members: [{ id: 'm1', adapter: 'agy-acp' }],
           [key]: 'relative/subdir',
         }),
       (err: unknown) => err instanceof InvalidParamsError && err.code === -32602,
@@ -120,19 +121,20 @@ test('Wave 2.2 MCP 封闭键路径校验、远程 file://host/ 拒绝、WORKSPAC
     );
   }
 
-  // 3. config.workspace.reuse 优先级共享识别（MCP + submit_wait + protocol）
+  // 3. workspace.reuse 优先级共享识别（MCP + submit_wait + protocol）
   const cfgReusePayload = {
-    action: 'start',
+    action: 'open',
     requestId: 'req-cfg-reuse-1',
-    template: 'single',
-    brief: 'reuse via config',
-    config: { workspace: { mode: 'reuse', workspaceId: 'ws-123' } },
+    brief: 'reuse via workspace',
+    members: [{ id: 'm1', adapter: 'agy-acp' }],
+    workspace: { mode: 'reuse', workspaceId: 'ws-123' },
   };
+  assert.equal(extractReuseWorkspaceId({ config: { workspace: { mode: 'reuse', workspaceId: 'ws-123' } } }), 'ws-123');
   assert.equal(extractReuseWorkspaceId(cfgReusePayload), 'ws-123');
   assert.equal(hasExplicitWorkspaceSelectorOrReuse(cfgReusePayload), true);
   assert.equal(hasExplicitWorkspaceInPayload(cfgReusePayload), true);
   const swValidated = validateSubmitWaitInput(cfgReusePayload);
-  assert.equal(swValidated.needsWorkspaceRoot, false, '无根宿主 config.workspace.reuse 必须跳过 roots/list');
+  assert.equal(swValidated.needsWorkspaceRoot, false, '无根宿主 workspace.reuse 必须跳过 roots/list');
 
   // 4. roots.ts 拒绝远程 file://host/ URI，并在多根时给出明确传参指引
   const rootsRemoteOnly = new RootsManager({

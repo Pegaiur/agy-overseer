@@ -1,16 +1,16 @@
-// packages/protocol/src/tools.ts — 10 个规范 MCP 工具权威定义与 _meta（仅服务端与 MCP 层消费，严禁 UI 导入）
+// packages/protocol/src/tools.ts — 10 个规范 MCP 工具权威定义与 _meta（V6 单轨；仅服务端与 MCP 层消费，严禁 UI 导入）
 
 import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { resolvePluginIdentity, type PluginProfile } from './identity.ts';
 import { QUERY_VIEW_LIMIT_BOUNDS } from './query-views.ts';
 import {
-  CASE_RESUME_PROPERTIES,
-  CASE_START_COLLAB_PROPERTIES,
+  CASE_OPEN_PROPERTIES,
+  CASE_STEP_PROPERTIES,
   CASE_TOOL_SCHEMA,
+  DISPATCH_CONTINUE_PROPERTIES,
+  DISPATCH_CREATE_PROPERTIES,
   DISPATCH_TOOL_SCHEMA,
-  DRIVER_MODE_FIELD_PROP,
   QUERY_TOOL_SCHEMA,
-  SHARED_RUN_INPUT_PROPERTIES,
   STOP_TOOL_SCHEMA,
   WAIT_TOOL_SCHEMA,
   WORKSPACE_SELECTOR_FIELD_PROPS,
@@ -128,92 +128,76 @@ const TIMEOUT_SEC_PROP = Object.freeze({
   description: '单次阻塞等待超时秒数（1..600）。',
 });
 
-const SUBMIT_WAIT_SHARED_PROPS = Object.freeze({
-  ...SHARED_RUN_INPUT_PROPERTIES,
-  adapter: Object.freeze({ type: 'string', description: '显式驱动适配器（缺省随 workerId/profile 槽位解析）。' }),
-  requestId: Object.freeze({ type: 'string', description: SHARED_RUN_INPUT_PROPERTIES.requestId.description }),
-  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: 'Case 最大运行预算（1..64）。' }),
+const SUBMIT_WAIT_DISPATCH_CREATE_BASE = Object.freeze({
+  ...DISPATCH_CREATE_PROPERTIES,
   timeoutSec: TIMEOUT_SEC_PROP,
 });
-
-const SUBMIT_WAIT_DISPATCH_COMMON_PROPS = Object.freeze({
-  ...SUBMIT_WAIT_SHARED_PROPS,
-  mode: DRIVER_MODE_FIELD_PROP,
-  prompt: Object.freeze({ type: 'string', minLength: 1, description: '任务提示词（v4.3 兼容别名，与 brief 二选一）。' }),
-  maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: '单发 Case 最大运行预算（1..64）。' }),
-});
-
-const DISPATCH_BRIEF_OR_PROMPT_ANY_OF = Object.freeze([
-  Object.freeze({ required: Object.freeze(['brief']) }),
-  Object.freeze({ required: Object.freeze(['prompt']) }),
-]);
 
 const SUBMIT_WAIT_SCHEMA: ToolInputSchema = Object.freeze({
   type: 'object',
   oneOf: Object.freeze([
-    // 1. dispatch + projectPath
+    // 1. dispatch 新建 + projectPath
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
+        ...SUBMIT_WAIT_DISPATCH_CREATE_BASE,
         projectPath: Object.freeze({ ...WORKSPACE_SELECTOR_FIELD_PROPS.projectPath, minLength: 1 }),
       }),
-      required: Object.freeze(['projectPath']),
-      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
+      required: Object.freeze(['brief', 'projectPath']),
       additionalProperties: false,
     }),
-    // 2. dispatch + cwd
+    // 2. dispatch 新建 + cwd
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
+        ...SUBMIT_WAIT_DISPATCH_CREATE_BASE,
         cwd: Object.freeze({ ...WORKSPACE_SELECTOR_FIELD_PROPS.cwd, minLength: 1 }),
       }),
-      required: Object.freeze(['cwd']),
-      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
+      required: Object.freeze(['brief', 'cwd']),
       additionalProperties: false,
     }),
-    // 3. dispatch + projectId
+    // 3. dispatch 新建 + projectId
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        ...SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
+        ...SUBMIT_WAIT_DISPATCH_CREATE_BASE,
         projectId: Object.freeze({ ...WORKSPACE_SELECTOR_FIELD_PROPS.projectId, minLength: 1 }),
       }),
-      required: Object.freeze(['projectId']),
-      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
+      required: Object.freeze(['brief', 'projectId']),
       additionalProperties: false,
     }),
-    // 4. dispatch（缺工作区由唯一 roots/list 或 reuse.workspaceId 解析）
+    // 4. dispatch 新建（缺工作区选择器由唯一 roots/list 或 reuse.workspaceId 解析）
     Object.freeze({
       type: 'object',
-      properties: SUBMIT_WAIT_DISPATCH_COMMON_PROPS,
-      anyOf: DISPATCH_BRIEF_OR_PROMPT_ANY_OF,
+      properties: SUBMIT_WAIT_DISPATCH_CREATE_BASE,
+      required: Object.freeze(['brief']),
       additionalProperties: false,
     }),
-    // 5. case start（不含 dispatch 专属别名 prompt；复用 CASE_START_COLLAB_PROPERTIES 消除约束漂移；无 members 单发允许顶层驱动 mode，含 members 时由运行时拒收顶层 mode）
+    // 5. dispatch 按 workerId 房外续问
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        ...SUBMIT_WAIT_SHARED_PROPS,
-        action: Object.freeze({ const: 'start' }),
-        mode: DRIVER_MODE_FIELD_PROP,
-        ...CASE_START_COLLAB_PROPERTIES,
-        projectPath: WORKSPACE_SELECTOR_FIELD_PROPS.projectPath,
-        cwd: WORKSPACE_SELECTOR_FIELD_PROPS.cwd,
-        workspacePath: WORKSPACE_SELECTOR_FIELD_PROPS.workspacePath,
-        targetPath: WORKSPACE_SELECTOR_FIELD_PROPS.targetPath,
-        projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
+        ...DISPATCH_CONTINUE_PROPERTIES,
+        timeoutSec: TIMEOUT_SEC_PROP,
       }),
-      required: Object.freeze(['action', 'requestId', 'brief']),
-      not: Object.freeze({ required: Object.freeze(['members', 'mode']) }),
+      required: Object.freeze(['workerId', 'brief']),
       additionalProperties: false,
     }),
-    // 6. case resume（复用 CASE_RESUME_PROPERTIES + timeoutSec）
+    // 6. case open
     Object.freeze({
       type: 'object',
       properties: Object.freeze({
-        ...CASE_RESUME_PROPERTIES,
+        ...CASE_OPEN_PROPERTIES,
+        timeoutSec: TIMEOUT_SEC_PROP,
+      }),
+      required: Object.freeze(['action', 'requestId', 'brief', 'members']),
+      additionalProperties: false,
+    }),
+    // 7. case step（executed:false 纯调席/公开立即同步返回回执，executed:true 阻塞等待新段）
+    Object.freeze({
+      type: 'object',
+      properties: Object.freeze({
+        ...CASE_STEP_PROPERTIES,
         timeoutSec: TIMEOUT_SEC_PROP,
       }),
       required: Object.freeze(['action', 'requestId', 'caseId', 'expectedRevision']),
@@ -239,23 +223,25 @@ export function buildCanonicalToolDefinitions(
   return Object.freeze([
     {
       name: 'overseer_dispatch',
-      description: '派发单次 Worker 运行并返回运行标识（兼容 brief 与 prompt 字段）。',
+      description:
+        '派发单发或持久 Worker（keep:true）、按 workerId 房外续问、退役（action:"retire"）或按 runId 房内房外统一释放占位（action:"release"）。',
       inputSchema: DISPATCH_TOOL_SCHEMA,
     },
     {
       name: 'overseer_case',
-      description: '管理多代理协作 Case（single / consult / review_loop / salon）的 start / pause / resume / close / release 生命周期。',
+      description:
+        '管理 V6 多代理协作房间（默认收集/盲审、policy:"round_robin"、policy:"verify_loop"）的 open / step / close 生命周期。',
       inputSchema: CASE_TOOL_SCHEMA,
     },
     {
       name: 'overseer_query',
       description:
-        '只读查询 10 视图（projects/list/detail/status/artifact/request/reconcile/case_list/case_detail/case_status；支持 projectPath 与 projection/detail）。注意：projects 返回历史登记项目列表而非当前工作区，切勿凭其首项猜测当前仓，可配 includeWorkers:true 读取实时能力目录。',
+        '只读查询 11 视图（projects/workers/list/detail/status/artifact/request/reconcile/case_list/case_detail/case_status；支持 projectPath 与 projection/detail）。注意：projects 返回历史登记项目列表而非当前工作区，切勿凭其首项猜测当前仓，可配 includeWorkers:true 读取实时能力目录，用 workers 视图发现空闲持久 workerId。',
       inputSchema: QUERY_TOOL_SCHEMA,
     },
     {
       name: 'overseer_stop',
-      description: '请求停止运行中的 Worker 或 Case 并执行停稳流程。',
+      description: '请求停止运行中的 Run（runId）、Worker（workerId）或协作房间（caseId）并执行停稳流程。',
       inputSchema: STOP_TOOL_SCHEMA,
       _meta: Object.freeze({
         ui: Object.freeze({
@@ -265,7 +251,7 @@ export function buildCanonicalToolDefinitions(
     },
     {
       name: 'overseer_wait',
-      description: '阻塞等待指定运行、Case 阶段或请求 ID 的状态变化（5 态结果）。',
+      description: '阻塞等待指定运行、协作房间阶段或请求 ID 的状态变化（5 态结果）。',
       inputSchema: WAIT_TOOL_SCHEMA,
     },
     {
@@ -291,7 +277,8 @@ export function buildCanonicalToolDefinitions(
     },
     {
       name: 'overseer_submit_wait',
-      description: '单次提交派发或 Case start/resume 并阻塞等待收敛或超时。',
+      description:
+        '单次提交 Worker 派发/续问或协作房间 open/step 并阻塞等待收敛或超时（纯调席/公开 step 同步返回回执，不等待旧段）。',
       inputSchema: SUBMIT_WAIT_SCHEMA,
       _meta: Object.freeze({
         ui: Object.freeze({

@@ -170,10 +170,10 @@ test('P1-1 与 P1-2：规范驱动名槽位禁回落 agy-acp，且新控制帖�
     assert.equal(rCodexReplay.ok, true);
     assert.equal(rCodexReplay.data!['replayed'], true);
 
-    // P1-1b: workerId='hermes-acp' 未传 adapter -> 必走 hermes-acp（consult/read）
+    // P1-1b: profile='hermes-acp' 未传 adapter -> 必走 hermes-acp（consult/read）；workerId='hermes-acp' 拒收
     const rHermes = await callTool(mcp, 3, 'overseer_dispatch', {
       requestId: 'req-r4-hermes-slot',
-      workerId: 'hermes-acp',
+      profile: 'hermes-acp',
       brief: 'check hermes slot',
       projectPath: repoDir,
     });
@@ -248,41 +248,6 @@ test('P1-1 与 P1-2：规范驱动名槽位禁回落 agy-acp，且新控制帖�
     assert.equal(rConsultReplay.ok, true);
     assert.equal(rConsultReplay.data!['replayed'], true);
 
-    // P1-2b: 核验 control 帖已写入 explicitPurpose 与 explicitAdapter；移除 explicitPurpose 后兼容旧历史控制帖重放
-    const db = new DatabaseSync(layout.dbPath);
-    try {
-      const codexPost = db
-        .prepare("SELECT payload_json FROM posts WHERE request_id = 'req-r4-codex-slot' AND kind = 'control'")
-        .get() as { payload_json: string };
-      const codexPayload = JSON.parse(codexPost.payload_json) as Record<string, any>;
-      assert.equal(codexPayload.intent.adapter, 'codex-gpt');
-      assert.equal(codexPayload.intent.explicitAdapter, null);
-      assert.equal(codexPayload.intent.explicitPurpose, null);
-
-      const consultPost = db
-        .prepare("SELECT id, payload_json FROM posts WHERE request_id = 'req-r4-explicit-consult' AND kind = 'control'")
-        .get() as { id: number; payload_json: string };
-      const consultPayload = JSON.parse(consultPost.payload_json) as Record<string, any>;
-      assert.equal(consultPayload.intent.explicitPurpose, 'consult');
-
-      delete consultPayload.intent.explicitPurpose;
-      db.prepare('UPDATE posts SET payload_json = ? WHERE id = ?').run(
-        JSON.stringify(consultPayload),
-        consultPost.id,
-      );
-    } finally {
-      db.close();
-    }
-
-    const rLegacyReplay = await callTool(mcp, 10, 'overseer_dispatch', {
-      requestId: 'req-r4-explicit-consult',
-      profile: 'worker',
-      brief: 'read only consult',
-      projectPath: repoDir,
-    });
-    assert.equal(rLegacyReplay.ok, true);
-    assert.equal(rLegacyReplay.data!['replayed'], true);
-
     // P1-2c: codex-gpt 显式 consult 后省略 purpose（默认 research）-> REQUEST_CONFLICT
     const rCodexConsult = await callTool(mcp, 11, 'overseer_dispatch', {
       requestId: 'req-r4-codex-consult',
@@ -302,57 +267,6 @@ test('P1-1 与 P1-2：规范驱动名槽位禁回落 agy-acp，且新控制帖�
     assert.equal(rCodexOmitPurpose.ok, false);
     assert.equal(rCodexOmitPurpose.error!['code'], ERROR_CODES.REQUEST_CONFLICT);
 
-    // 跨版本历史回落重放回归：模拟 6d1b71e 生成的历史控制帖（codex-gpt / hermes-acp / agy-acp 均被旧版落为 adapter='agy-acp'）
-    const legacyDb = new DatabaseSync(layout.dbPath);
-    try {
-      for (const [reqId, profile, storedPurpose] of [
-        ['req-r4-codex-slot', 'codex-gpt', 'research'],
-        ['req-r4-hermes-slot', 'hermes-acp', 'consult'],
-      ] as const) {
-        const row = legacyDb
-          .prepare('SELECT id, payload_json FROM posts WHERE request_id = ? AND kind = ?')
-          .get(reqId, 'control') as { id: number; payload_json: string };
-        const p = JSON.parse(row.payload_json) as Record<string, any>;
-        p.intent.adapter = 'agy-acp';
-        p.intent.explicitAdapter = null;
-        delete p.intent.explicitPurpose;
-        if (Array.isArray(p.intent.members) && p.intent.members[0]) {
-          p.intent.members[0].adapter = 'agy-acp';
-          p.intent.members[0].explicitAdapter = null;
-          delete p.intent.members[0].explicitPurpose;
-        }
-        const ci = JSON.parse(p.canonicalIntent) as Record<string, any>;
-        ci.adapter = 'agy-acp';
-        ci.purpose = storedPurpose;
-        if (ci.member) {
-          ci.member.adapter = 'agy-acp';
-          ci.member.purpose = storedPurpose;
-        }
-        p.canonicalIntent = JSON.stringify(ci);
-        legacyDb.prepare('UPDATE posts SET payload_json = ? WHERE id = ?').run(JSON.stringify(p), row.id);
-      }
-    } finally {
-      legacyDb.close();
-    }
-
-    const rLegacyCodex = await callTool(mcp, 13, 'overseer_dispatch', {
-      requestId: 'req-r4-codex-slot',
-      profile: 'codex-gpt',
-      brief: 'check codex slot',
-      projectPath: repoDir,
-    });
-    assert.equal(rLegacyCodex.ok, false);
-    assert.equal(rLegacyCodex.error!['code'], ERROR_CODES.REQUEST_CONFLICT);
-
-    const rLegacyHermes = await callTool(mcp, 14, 'overseer_dispatch', {
-      requestId: 'req-r4-hermes-slot',
-      workerId: 'hermes-acp',
-      brief: 'check hermes slot',
-      projectPath: repoDir,
-    });
-    assert.equal(rLegacyHermes.ok, false);
-    assert.equal(rLegacyHermes.error!['code'], ERROR_CODES.REQUEST_CONFLICT);
-
     const rAgySlot = await callTool(mcp, 15, 'overseer_dispatch', {
       requestId: 'req-r4-agy-slot',
       profile: 'agy-acp',
@@ -369,6 +283,19 @@ test('P1-1 与 P1-2：规范驱动名槽位禁回落 agy-acp，且新控制帖�
     });
     assert.equal(rAgySlotReplay.ok, true);
     assert.equal(rAgySlotReplay.data!['replayed'], true);
+
+    // 核验 V6 control(dispatch) 帖真实落盘
+    const db = new DatabaseSync(layout.dbPath);
+    try {
+      const codexPost = db
+        .prepare("SELECT payload_json FROM posts WHERE request_id = 'req-r4-codex-slot' AND kind = 'control'")
+        .get() as { payload_json: string };
+      const codexPayload = JSON.parse(codexPost.payload_json) as Record<string, any>;
+      assert.equal(codexPayload.action, 'dispatch');
+      assert.ok(String(codexPayload.canonicalIntent).includes('"adapter":"codex-gpt"'));
+    } finally {
+      db.close();
+    }
   } finally {
     await sidecar.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -402,37 +329,28 @@ test('边界 3a/3b：file:// 拒绝远程 UNC host；overseer_submit_wait 各分
     assert.equal(decodeLocalPathOrFileUri('file://LOCALHOST/tmp/repo'), '/tmp/repo');
   }
 
-  // 3b: overseer_submit_wait 全分支 Schema 统一 maxRuns 上限为 64；运行时无 requestId 严格 1..64，带 requestId 允许 65..100 进入幂等查询且 >100 入口直拒
+  // 3b: V6 overseer_submit_wait 的 case(open) 分支统一 maxRuns 上限 64，dispatch 分支无预算池上限
   const defs = buildCanonicalToolDefinitions('release');
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
   const branches = (swDef.inputSchema.oneOf ?? []) as Array<Record<string, any>>;
-  const dispatchBranches = branches.filter(
-    (b) => !b['properties']?.['action'],
-  );
-  assert.equal(dispatchBranches.length, 4);
+  const dispatchBranches = branches.filter((b) => !b['properties']?.['action']);
+  assert.equal(dispatchBranches.length, 5);
   for (const b of dispatchBranches) {
-    assert.equal(b['properties']['maxRuns']['maximum'], 64);
+    assert.equal(b['properties']['maxRuns'], undefined);
   }
-  const caseStartBranch = branches.find((b) => b['properties']?.['action']?.['const'] === 'start')!;
-  assert.equal(caseStartBranch['properties']['maxRuns']['maximum'], 64);
+  const caseOpenBranch = branches.find((b) => b['properties']?.['action']?.['const'] === 'open')!;
+  assert.equal(caseOpenBranch['properties']['maxRuns']['maximum'], 64);
 
-  assert.doesNotThrow(() => validateSubmitWaitInput({ brief: 'ok', projectPath: localDir, maxRuns: 64 }));
-  assert.throws(() => validateSubmitWaitInput({ brief: 'bad', projectPath: localDir, maxRuns: 65 }), InvalidParamsError);
+  const m = [{ id: 'm1', adapter: 'agy-acp' }];
   assert.doesNotThrow(() =>
-    validateSubmitWaitInput({ requestId: 'req-sw-legacy-80', brief: 'replay', projectPath: localDir, maxRuns: 80 }),
+    validateSubmitWaitInput({ action: 'open', requestId: 'req-sw-64', brief: 'ok', members: m, projectPath: localDir, maxRuns: 64 }),
   );
   assert.throws(
-    () => validateSubmitWaitInput({ requestId: 'req-sw-101', brief: 'bad', projectPath: localDir, maxRuns: 101 }),
+    () => validateSubmitWaitInput({ action: 'open', requestId: 'req-sw-65', brief: 'bad', members: m, projectPath: localDir, maxRuns: 65 }),
     InvalidParamsError,
   );
-  assert.doesNotThrow(() =>
-    validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-64', brief: 'ok', projectPath: localDir, maxRuns: 64 }),
-  );
-  assert.doesNotThrow(() =>
-    validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-legacy-65', brief: 'replay', projectPath: localDir, maxRuns: 65 }),
-  );
   assert.throws(
-    () => validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-101', brief: 'bad', projectPath: localDir, maxRuns: 101 }),
+    () => validateSubmitWaitInput({ action: 'open', requestId: 'req-sw-101', brief: 'bad', members: m, projectPath: localDir, maxRuns: 101 }),
     InvalidParamsError,
   );
 });

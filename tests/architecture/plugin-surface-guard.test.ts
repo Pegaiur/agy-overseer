@@ -1,8 +1,8 @@
-// tests/architecture/plugin-surface-guard.test.ts — 发行包自解释防过拟合守卫：
+// tests/architecture/plugin-surface-guard.test.ts — 发行包自解释防过拟合守卫（V6 单轨 10 工具、11 视图与软接口红线）：
 // 1. plugin/rules/AGENTS.md 行数/字节硬上限与双通道构建替换（buildBundledRulesAgents）一致性；
-// 2. plugin/skills/overseer/SKILL.md 行数/字节硬上限与核心能力要点覆盖；
+// 2. plugin/skills/overseer/SKILL.md 行数/字节硬上限与 V6 核心能力要点覆盖；
 // 3. 严禁发行包规则/手册引用仓内专属内部路径（docs/specs/、docs/plan-、packages/）；
-// 4. 真实 tools/list（buildCanonicalToolDefinitions + createMcpServer）各分支核心字段 description 完整性与防漂移。
+// 4. 真实 tools/list（buildCanonicalToolDefinitions + createMcpServer）全部 V6 分支核心字段 description 完整性与防漂移。
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -116,27 +116,7 @@ function validateCanonicalToolDescriptions(
   const caseDef = byName.get('overseer_case');
   const submitWaitDef = byName.get('overseer_submit_wait');
   const queryDef = byName.get('overseer_query');
-
-  const dispatchProps = dispatchDef?.inputSchema.properties;
-  const dispatchSharedFields = [
-    'retention',
-    'entryPaths',
-    'imagePaths',
-    'sourceRunId',
-    'sourceMode',
-    'sources',
-    'workspace',
-  ] as const;
-  const dispatchSelectorFields = ['projectPath', 'cwd', 'projectId'] as const;
-
-  for (const key of [...dispatchSelectorFields, ...dispatchSharedFields] as const) {
-    if (!readPropDescription(dispatchProps, key)) {
-      violations.push({
-        rule: 'missing-field-description',
-        detail: `overseer_dispatch.${key} 缺少非空 description`,
-      });
-    }
-  }
+  const stopDef = byName.get('overseer_stop');
 
   const requireFieldDesc = (
     ownerLabel: string,
@@ -161,7 +141,69 @@ function validateCanonicalToolDescriptions(
     }
   };
 
-  // overseer_case 全部 5 个动作分支（start / pause / resume / close / release）逐一核验
+  // 1. overseer_dispatch 4 个 V6 oneOf 分支（create / continue / retire / release）
+  const dispatchBranches = (dispatchDef?.inputSchema.oneOf ?? []) as readonly Readonly<Record<string, unknown>>[];
+  if (dispatchBranches.length !== 4) {
+    violations.push({
+      rule: 'dispatch-branches',
+      detail: `overseer_dispatch 应有 4 个 oneOf 分支，实际为 ${dispatchBranches.length}`,
+    });
+  }
+  const dispatchBranchMap = new Map<string, Readonly<Record<string, unknown>>>();
+  for (const b of dispatchBranches) {
+    const props = b['properties'] as Readonly<Record<string, unknown>> | undefined;
+    const req = (b['required'] as readonly string[] | undefined) ?? [];
+    const actionConst = (props?.['action'] as Record<string, unknown> | undefined)?.['const'];
+    if (actionConst === 'retire' || actionConst === 'release') {
+      dispatchBranchMap.set(actionConst, props ?? {});
+    } else if (req.includes('workerId')) {
+      dispatchBranchMap.set('continue', props ?? {});
+    } else {
+      dispatchBranchMap.set('create', props ?? {});
+    }
+  }
+  for (const kind of ['create', 'continue', 'retire', 'release'] as const) {
+    if (!dispatchBranchMap.has(kind)) {
+      violations.push({
+        rule: 'dispatch-branches',
+        detail: `overseer_dispatch 缺少分支 ${kind}`,
+      });
+    }
+  }
+
+  const dispatchCreateProps = dispatchBranchMap.get('create');
+  const dispatchContinueProps = dispatchBranchMap.get('continue');
+  const dispatchSelectorFields = ['projectPath', 'cwd', 'projectId'] as const;
+  const sharedRunFields = [
+    'brief',
+    'entryPaths',
+    'imagePaths',
+    'sourceRunId',
+    'sourceMode',
+    'sources',
+    'workspace',
+  ] as const;
+
+  for (const key of [...dispatchSelectorFields, ...sharedRunFields, 'profile', 'keep', 'mode'] as const) {
+    requireFieldDesc('overseer_dispatch(create)', dispatchCreateProps, key);
+  }
+  if (dispatchCreateProps && ('retention' in dispatchCreateProps || 'prompt' in dispatchCreateProps)) {
+    violations.push({
+      rule: 'deprecated-dispatch-fields',
+      detail: 'overseer_dispatch(create) 严禁残留废弃字段 retention 或 prompt',
+    });
+  }
+  for (const key of ['workerId', 'brief', 'keep', 'sources', 'mode'] as const) {
+    requireFieldDesc('overseer_dispatch(continue)', dispatchContinueProps, key);
+  }
+  for (const key of ['action', 'requestId', 'workerId', 'reason'] as const) {
+    requireFieldDesc('overseer_dispatch(retire)', dispatchBranchMap.get('retire'), key);
+  }
+  for (const key of ['action', 'requestId', 'runId', 'reason', 'note'] as const) {
+    requireFieldDesc('overseer_dispatch(release)', dispatchBranchMap.get('release'), key);
+  }
+
+  // 2. overseer_case 严格收敛为 3 个动作分支（open / step / close）
   const caseBranches = (caseDef?.inputSchema.oneOf ?? []) as readonly Readonly<Record<string, unknown>>[];
   const caseBranchByAction = new Map<string, Readonly<Record<string, unknown>>>();
   for (const b of caseBranches) {
@@ -169,60 +211,88 @@ function validateCanonicalToolDescriptions(
     const actionConst = (props?.['action'] as Record<string, unknown> | undefined)?.['const'];
     if (typeof actionConst === 'string') caseBranchByAction.set(actionConst, props ?? {});
   }
-  const expectedCaseActions = ['start', 'pause', 'resume', 'close', 'release'] as const;
-  for (const act of expectedCaseActions) {
+  if (caseBranches.length !== 3 || caseBranchByAction.size !== 3) {
+    violations.push({
+      rule: 'case-branches',
+      detail: `overseer_case 应精确有 3 个动作分支（open/step/close），实际为 ${caseBranches.length}`,
+    });
+  }
+  for (const act of ['open', 'step', 'close'] as const) {
     if (!caseBranchByAction.has(act)) {
+      violations.push({ rule: 'case-branches', detail: `overseer_case 缺少动作分支 action="${act}"` });
+    }
+  }
+  for (const deprecated of ['start', 'pause', 'resume', 'release'] as const) {
+    if (caseBranchByAction.has(deprecated)) {
       violations.push({
-        rule: 'case-branches',
-        detail: `overseer_case 缺少动作分支 action="${act}"`,
+        rule: 'deprecated-case-action',
+        detail: `overseer_case 严禁保留已废弃动作 action="${deprecated}"`,
       });
     }
   }
 
-  const caseStartProps = caseBranchByAction.get('start');
-  for (const key of [...dispatchSelectorFields, ...dispatchSharedFields] as const) {
-    requireFieldDesc('overseer_case(start)', caseStartProps, key, dispatchProps, 'overseer_dispatch');
+  const caseOpenProps = caseBranchByAction.get('open');
+  for (const key of [...dispatchSelectorFields, ...sharedRunFields] as const) {
+    requireFieldDesc('overseer_case(open)', caseOpenProps, key, dispatchCreateProps, 'overseer_dispatch(create)');
   }
-  for (const key of ['workspacePath', 'targetPath', 'peerMode', 'salonEnd', 'maxRounds'] as const) {
-    requireFieldDesc('overseer_case(start)', caseStartProps, key);
+  for (const key of ['workspacePath', 'targetPath', 'policy', 'blind', 'end', 'maxRounds', 'maxReworks', 'peerMode'] as const) {
+    requireFieldDesc('overseer_case(open)', caseOpenProps, key);
   }
 
-  for (const key of ['requestId', 'caseId', 'expectedRevision', 'reason'] as const) {
-    requireFieldDesc('overseer_case(pause)', caseBranchByAction.get('pause'), key);
-  }
-  const caseResumeProps = caseBranchByAction.get('resume');
-  for (const key of ['requestId', 'caseId', 'expectedRevision', 'next', 'message', 'messageScope', 'reason'] as const) {
-    requireFieldDesc('overseer_case(resume)', caseResumeProps, key);
+  const caseStepProps = caseBranchByAction.get('step');
+  for (const key of [
+    'requestId',
+    'caseId',
+    'expectedRevision',
+    'addMembers',
+    'removeMembers',
+    'extraRuns',
+    'publish',
+    'blind',
+    'next',
+    'message',
+    'reason',
+  ] as const) {
+    requireFieldDesc('overseer_case(step)', caseStepProps, key);
   }
   for (const key of ['requestId', 'caseId', 'expectedRevision', 'reason', 'summary'] as const) {
     requireFieldDesc('overseer_case(close)', caseBranchByAction.get('close'), key);
-  }
-  for (const key of ['requestId', 'caseId', 'runId', 'expectedRevision', 'confirmedStopped', 'reason'] as const) {
-    requireFieldDesc('overseer_case(release)', caseBranchByAction.get('release'), key);
   }
 
   const checkMembersItemDescs = (
     ownerLabel: string,
     props: Readonly<Record<string, unknown>> | undefined,
+    fieldKey: 'members' | 'addMembers' = 'members',
   ): void => {
-    const membersProp = props?.['members'] as Record<string, unknown> | undefined;
+    const membersProp = props?.[fieldKey] as Record<string, unknown> | undefined;
     const itemProps = (membersProp?.['items'] as Record<string, unknown> | undefined)?.[
       'properties'
     ] as Readonly<Record<string, unknown>> | undefined;
-    for (const memberKey of ['role', 'canAsk'] as const) {
-      requireFieldDesc(`${ownerLabel}.members[]`, itemProps, memberKey);
+    for (const memberKey of ['role', 'profile', 'workerId', 'borrowWorkerId', 'canAsk'] as const) {
+      requireFieldDesc(`${ownerLabel}.${fieldKey}[]`, itemProps, memberKey);
+    }
+    if (itemProps && 'canHandover' in itemProps) {
+      violations.push({
+        rule: 'deprecated-member-field',
+        detail: `${ownerLabel}.${fieldKey}[] 严禁残留已废弃字段 canHandover`,
+      });
     }
   };
-  checkMembersItemDescs('overseer_case(start)', caseStartProps);
+  checkMembersItemDescs('overseer_case(open)', caseOpenProps, 'members');
+  checkMembersItemDescs('overseer_case(step)', caseStepProps, 'addMembers');
 
-  // overseer_submit_wait 全部 6 个 oneOf 分支按真实动作与选择器身份识别并逐项核验
-  const swBranches = (submitWaitDef?.inputSchema.oneOf ?? []) as readonly Readonly<
-    Record<string, unknown>
-  >[];
-  if (swBranches.length !== 6) {
+  // 3. overseer_stop 必须包含 workerId / runId / caseId 描述
+  const stopProps = stopDef?.inputSchema.properties;
+  for (const key of ['runId', 'workerId', 'caseId', 'requestId', 'reason'] as const) {
+    requireFieldDesc('overseer_stop', stopProps, key);
+  }
+
+  // 4. overseer_submit_wait 全部 7 个 oneOf 分支按真实动作与选择器识别并核验零漂移
+  const swBranches = (submitWaitDef?.inputSchema.oneOf ?? []) as readonly Readonly<Record<string, unknown>>[];
+  if (swBranches.length !== 7) {
     violations.push({
       rule: 'submit-wait-branches',
-      detail: `overseer_submit_wait 应有 6 个 oneOf 分支，实际为 ${swBranches.length}`,
+      detail: `overseer_submit_wait 应有 7 个 oneOf 分支，实际为 ${swBranches.length}`,
     });
   }
   const seenSwKinds = new Set<string>();
@@ -231,24 +301,32 @@ function validateCanonicalToolDescriptions(
     const bReq = (branch['required'] as readonly string[] | undefined) ?? [];
     const actionConst = (bProps?.['action'] as Record<string, unknown> | undefined)?.['const'];
 
-    if (actionConst === 'resume') {
-      seenSwKinds.add('case_resume');
-      for (const k of ['requestId', 'caseId', 'expectedRevision', 'next', 'message', 'messageScope', 'reason'] as const) {
-        requireFieldDesc('overseer_submit_wait[case_resume]', bProps, k, caseResumeProps, 'overseer_case(resume)');
+    if (actionConst === 'step') {
+      seenSwKinds.add('case_step');
+      for (const k of ['requestId', 'caseId', 'expectedRevision', 'publish', 'blind', 'next', 'message', 'reason'] as const) {
+        requireFieldDesc('overseer_submit_wait[case_step]', bProps, k, caseStepProps, 'overseer_case(step)');
       }
-      requireFieldDesc('overseer_submit_wait[case_resume]', bProps, 'timeoutSec');
+      requireFieldDesc('overseer_submit_wait[case_step]', bProps, 'timeoutSec');
       continue;
     }
-    if (actionConst === 'start') {
-      seenSwKinds.add('case_start');
-      for (const k of [...dispatchSelectorFields, ...dispatchSharedFields] as const) {
-        requireFieldDesc('overseer_submit_wait[case_start]', bProps, k, dispatchProps, 'overseer_dispatch');
+    if (actionConst === 'open') {
+      seenSwKinds.add('case_open');
+      for (const k of [...dispatchSelectorFields, ...sharedRunFields] as const) {
+        requireFieldDesc('overseer_submit_wait[case_open]', bProps, k, dispatchCreateProps, 'overseer_dispatch(create)');
       }
-      for (const k of ['workspacePath', 'targetPath', 'peerMode', 'salonEnd', 'maxRounds'] as const) {
-        requireFieldDesc('overseer_submit_wait[case_start]', bProps, k, caseStartProps, 'overseer_case(start)');
+      for (const k of ['workspacePath', 'targetPath', 'policy', 'blind', 'end', 'maxRounds', 'peerMode'] as const) {
+        requireFieldDesc('overseer_submit_wait[case_open]', bProps, k, caseOpenProps, 'overseer_case(open)');
       }
-      requireFieldDesc('overseer_submit_wait[case_start]', bProps, 'timeoutSec');
-      checkMembersItemDescs('overseer_submit_wait[case_start]', bProps);
+      requireFieldDesc('overseer_submit_wait[case_open]', bProps, 'timeoutSec');
+      checkMembersItemDescs('overseer_submit_wait[case_open]', bProps, 'members');
+      continue;
+    }
+    if (bReq.includes('workerId')) {
+      seenSwKinds.add('dispatch_continue');
+      for (const k of ['workerId', 'brief', 'keep', 'sources', 'mode'] as const) {
+        requireFieldDesc('overseer_submit_wait[dispatch_continue]', bProps, k, dispatchContinueProps, 'overseer_dispatch(continue)');
+      }
+      requireFieldDesc('overseer_submit_wait[dispatch_continue]', bProps, 'timeoutSec');
       continue;
     }
 
@@ -256,12 +334,12 @@ function validateCanonicalToolDescriptions(
     const kind = selectorKey ? `dispatch_${selectorKey}` : 'dispatch_omitted';
     seenSwKinds.add(kind);
     const label = `overseer_submit_wait[${kind}]`;
-    for (const k of dispatchSharedFields) {
-      requireFieldDesc(label, bProps, k, dispatchProps, 'overseer_dispatch');
+    for (const k of [...sharedRunFields, 'profile', 'keep'] as const) {
+      requireFieldDesc(label, bProps, k, dispatchCreateProps, 'overseer_dispatch(create)');
     }
     requireFieldDesc(label, bProps, 'timeoutSec');
     if (selectorKey) {
-      requireFieldDesc(label, bProps, selectorKey, dispatchProps, 'overseer_dispatch');
+      requireFieldDesc(label, bProps, selectorKey, dispatchCreateProps, 'overseer_dispatch(create)');
     }
   }
   for (const expectedKind of [
@@ -269,8 +347,9 @@ function validateCanonicalToolDescriptions(
     'dispatch_cwd',
     'dispatch_projectId',
     'dispatch_omitted',
-    'case_start',
-    'case_resume',
+    'dispatch_continue',
+    'case_open',
+    'case_step',
   ] as const) {
     if (!seenSwKinds.has(expectedKind)) {
       violations.push({
@@ -280,9 +359,20 @@ function validateCanonicalToolDescriptions(
     }
   }
 
-  // overseer_query 必须明确区分历史登记项目列表与当前工作区
+  // 5. overseer_query 11 视图（含 workers）及历史登记项目清晰度核验
   const queryToolDesc = queryDef?.description ?? '';
-  const queryViewDesc = readPropDescription(queryDef?.inputSchema.properties, 'view') ?? '';
+  const queryProps = queryDef?.inputSchema.properties;
+  const queryViewDesc = readPropDescription(queryProps, 'view') ?? '';
+  const queryViewEnum = ((queryProps?.['view'] as Record<string, unknown> | undefined)?.['enum'] ?? []) as readonly string[];
+  if (!queryViewEnum.includes('workers') || queryViewEnum.length !== 11) {
+    violations.push({
+      rule: 'query-workers-view',
+      detail: `overseer_query.view 应包含 11 个视图含 workers，实际为 ${queryViewEnum.length}`,
+    });
+  }
+  for (const key of ['keep', 'leased', 'state'] as const) {
+    requireFieldDesc('overseer_query', queryProps, key);
+  }
   if (!queryToolDesc.includes('历史登记项目') || !queryToolDesc.includes('当前工作区')) {
     violations.push({
       rule: 'query-projects-clarity',
@@ -322,7 +412,6 @@ test('plugin/rules/AGENTS.md 体积硬上限、零仓内路径泄漏与双通道
   ];
   assert.deepEqual(violations, [], `规则守卫失败：${JSON.stringify(violations, null, 2)}`);
 
-  // 双通道标识与跨仓防误派底线校验（对齐 gate6-release-and-takeover.test.ts）
   assert.ok(nextRendered.includes('AGY Overseer (Next)'));
   assert.ok(nextRendered.includes('overseer-next'));
   assert.ok(nextRendered.includes('agy-overseer-next-worktrees'));
@@ -335,9 +424,11 @@ test('plugin/rules/AGENTS.md 体积硬上限、零仓内路径泄漏与双通道
 
   assert.ok(nextRendered.includes('projectPath'), '规则必须包含目标业务仓显式 projectPath 底线');
   assert.ok(nextRendered.includes('query(projects)'), '规则必须提醒勿凭 query(projects) 猜测当前仓');
+  assert.ok(nextRendered.includes('view:"workers"'), '规则必须涵盖 workers 视图发现持久 Worker');
+  assert.ok(nextRendered.includes('action:"release"'), '规则必须涵盖统一按 runId 释放占用');
 });
 
-test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与关键能力要点完整覆盖', () => {
+test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与 V6 关键能力要点完整覆盖', () => {
   const skillText = fs.readFileSync(SKILL_MD_PATH, 'utf8');
   const violations = validateDocBudgetAndIsolation({
     label: 'plugin/skills/overseer/SKILL.md',
@@ -349,13 +440,17 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
 
   const requiredSnippets: readonly { readonly label: string; readonly token: string }[] = [
     { label: 'L0 协作意图速查', token: '协作意图' },
-    { label: '三类审查选型', token: '三类审查选型' },
-    { label: '盲审续审', token: 'independentReview:true' },
-    { label: '非盲持续核验', token: 'independentReview:false' },
+    { label: '持久探索 keep:true', token: 'keep:true' },
+    { label: '运行期 workerId', token: 'workerId' },
+    { label: '持久退役 retire', token: 'action:"retire"' },
+    { label: '统一释放 release', token: 'action:"release"' },
+    { label: 'workers 视图', token: 'view:"workers"' },
+    { label: '轮转策略 round_robin', token: 'policy:"round_robin"' },
+    { label: '写审闭环 verify_loop', token: 'policy:"verify_loop"' },
     { label: 'Codex 持久开关限制', token: '纯 ACP 不可传 `ephemeral`' },
-    { label: '写审闭环', token: 'review_loop' },
     { label: '顾问席角色', token: 'advisor' },
     { label: '同伴问询', token: 'ask_peer' },
+    { label: '跨案 sources[]', token: 'sources[]' },
     { label: '上游交接 sourceRunId', token: 'sourceRunId' },
     { label: '上游模式 sourceMode', token: 'sourceMode' },
     { label: '图片能力感知', token: 'imagePaths' },
@@ -366,6 +461,7 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
     { label: '兄弟会话归属边界', token: 'conversationId' },
     { label: '共享 Sidecar 活跃预检', token: 'includeActivity:true' },
     { label: '盲审未公开轻提示边界', token: 'blindReviewPending:false' },
+    { label: '纯变更 step 同步返回', token: 'executed:false' },
   ];
 
   for (const item of requiredSnippets) {
@@ -387,7 +483,6 @@ test('真实 tools/list 与 buildCanonicalToolDefinitions 核心分支字段 des
     );
   }
 
-  // 经真实 createMcpServer 触发 tools/list（离线零 Sidecar 拉起），验证线缆返回结构与单源定义一致
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-surface-guard-'));
   try {
     const layout = createRuntimeLayout({ profile: 'next', rootDir: REPO_ROOT, pluginDataDir: tmpDir });
@@ -448,12 +543,16 @@ test('负向自检：守卫准确拦截超行数、超字节、仓内路径泄�
     );
   }
 
-  // 1. 缺失 dispatch 关键字段 description 必须被拦截
+  // 1. 缺失 dispatch(create) 关键字段 description 必须被拦截
   const brokenDefs = buildCanonicalToolDefinitions('next').map((def) => {
     if (def.name !== 'overseer_dispatch') return def;
-    const props = { ...(def.inputSchema.properties ?? {}) };
-    props['imagePaths'] = { type: 'array', items: { type: 'string' } };
-    return { ...def, inputSchema: { ...def.inputSchema, properties: props } };
+    const oneOf = (def.inputSchema.oneOf ?? []).map((b, i) => {
+      if (i !== 0) return b;
+      const props = { ...((b['properties'] as Record<string, unknown>) ?? {}) };
+      props['imagePaths'] = { type: 'array', items: { type: 'string' } };
+      return { ...b, properties: props };
+    });
+    return { ...def, inputSchema: { ...def.inputSchema, oneOf } };
   });
   assert.ok(
     validateCanonicalToolDescriptions(brokenDefs).some(
@@ -480,7 +579,7 @@ test('负向自检：守卫准确拦截超行数、超字节、仓内路径泄�
     ),
   );
 
-  // 3. 缺失 overseer_case 非 start 分支（close.reason）description 必须被拦截
+  // 3. 缺失 overseer_case(close).reason description 必须被拦截
   const brokenCaseClose = buildCanonicalToolDefinitions('next').map((def) => {
     if (def.name !== 'overseer_case') return def;
     const oneOf = (def.inputSchema.oneOf ?? []).map((b) => {

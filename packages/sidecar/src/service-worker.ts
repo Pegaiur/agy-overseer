@@ -3,7 +3,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
   assertOptionalConversationId,
@@ -13,6 +12,7 @@ import {
   isV6WorkerCaseConfig,
   normalizeValidatedSources,
   resolveEffectiveWorkspaceOption,
+  resolveWorkerSlot,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
   type DriverCapabilitiesRequirement,
@@ -34,6 +34,17 @@ import {
   resolveProjectIdForRepo,
   type WorktreeManager,
 } from './dispatch-context.ts';
+import {
+  asOptBool,
+  asOptNum,
+  asOptStr,
+  asOptStrArr,
+  assertAdapterMatchesSlot,
+  extractSlotCallerOverrides,
+  extractWorkerExecutionPayloadFields,
+  isCanonicalDriverId,
+  parseStoredCanonicalIntent,
+} from './service-v6-helpers.ts';
 import { validateWorkspaceSelectors } from './service-workspace.ts';
 import { computeHermesReservationMemoryKey } from './session-wiring.ts';
 import {
@@ -47,49 +58,29 @@ import {
   resolveReuseStartWorkspaceCoords,
 } from './workspace-coords.ts';
 
-function asOptStr(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function asOptBool(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-function asOptNum(value: unknown): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
-  return value;
-}
-
-function asOptStrArr(value: unknown): readonly string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
-}
-
 function isSlotSelectorName(value: string): boolean {
   return isWorkerSlotSelector(value);
 }
 
 /**
- * 判断 dispatch 请求是否命中 V6 Worker 编排形态（W2 与既有 V5 dispatch 并存，零破坏既有测试）：
+ * 判断 dispatch 请求是否命中 V6 Worker 编排形态（W2/W3A 与尚未迁出的旧测试并存）：
  * - action === 'retire' | 'release'；
  * - 显式传入布尔 keep 字段；
- * - 传入指向运行期实体 ID 的 workerId（wrk-* 或库内已存在的 Case/Worker 行且非配置槽位/驱动名）。
+ * - 传入非配置槽位/非驱动名的显式 workerId（严禁把任意未识别 workerId 回落成配置槽位）。
  */
 export function isV6WorkerDispatchRequest(
   input: Record<string, unknown>,
-  store: StoreHandle,
+  _store?: StoreHandle,
 ): boolean {
   const action = asOptStr(input['action']);
   if (action === 'retire' || action === 'release') return true;
   if (typeof input['keep'] === 'boolean') return true;
+  if (input['retention'] !== undefined) return false;
   const rawWorkerId = asOptStr(input['workerId']);
   if (!rawWorkerId) return false;
   if (isSlotSelectorName(rawWorkerId)) return false;
-  if ((CANONICAL_DRIVER_IDS as readonly string[]).includes(rawWorkerId)) return false;
-  if (rawWorkerId.startsWith('wrk-')) return true;
-  return store.queryCaseStatus(rawWorkerId) !== null;
+  if (isCanonicalDriverId(rawWorkerId)) return false;
+  return true;
 }
 
 export interface HandleV6WorkerDispatchEnv {
@@ -157,13 +148,14 @@ export async function handleV6WorkerDispatch(env: HandleV6WorkerDispatchEnv): Pr
   }
 
   const rawWorkerId = asOptStr(input['workerId']);
-  const isContinuationTarget =
-    rawWorkerId !== undefined &&
-    !isSlotSelectorName(rawWorkerId) &&
-    !(CANONICAL_DRIVER_IDS as readonly string[]).includes(rawWorkerId) &&
-    (rawWorkerId.startsWith('wrk-') || store.queryCaseStatus(rawWorkerId) !== null);
-
-  if (isContinuationTarget) {
+  if (rawWorkerId !== undefined) {
+    if (isSlotSelectorName(rawWorkerId) || isCanonicalDriverId(rawWorkerId)) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `字段 workerId 仅用于指定运行期 Worker 实例（wrk-<uuid>），禁止传入配置槽位或驱动名 "${rawWorkerId}"（请改用 profile 或 adapter）。`,
+        { reason: 'worker_id_must_be_instance', details: { workerId: rawWorkerId } },
+      );
+    }
     return await handleContinueV6Worker(env, rawWorkerId);
   }
   return await handleCreateV6Worker(env);
@@ -234,8 +226,20 @@ async function handleContinueV6Worker(
     probeWorkspaceFn,
   });
 
+  const {
+    sourceSelection,
+    resumeSessionId,
+    sessionId,
+    keepSessionDir,
+    inputPayload: continueInputPayload,
+  } = extractWorkerExecutionPayloadFields(input);
   const rawSources = input['sources'] as readonly RawCaseSourceInput[] | undefined;
-  const normalizedSources = rawSources ? normalizeValidatedSources(rawSources) : undefined;
+  const normalizedSources = rawSources
+    ? normalizeValidatedSources(rawSources, {
+        sourceRunId: sourceSelection.sourceRunId,
+        sourceMode: sourceSelection.sourceMode,
+      })
+    : undefined;
   const resolvedSources =
     normalizedSources && normalizedSources.length > 0
       ? store.freezeCaseSources({
@@ -255,8 +259,9 @@ async function handleContinueV6Worker(
     typeof sole['profile'] === 'string' && sole['profile'].length > 0
       ? sole['profile']
       : adapter;
+  const existingReq = store.queryRequest(requestId, 'internal_gather');
   const imagePaths = asOptStrArr(input['imagePaths']);
-  if (imagePaths && imagePaths.length > 0) {
+  if (!existingReq && imagePaths && imagePaths.length > 0) {
     const loadedWorkers = await workersLoader.loadHot();
     await assertDirectAdapterCapabilitiesAndThrow({
       config: loadedWorkers.config,
@@ -327,6 +332,7 @@ async function handleContinueV6Worker(
     thoughtLevel: asOptStr(input['thoughtLevel']),
     mode: asOptStr(input['mode']),
     threadId: asOptStr(input['threadId']),
+    ...(asOptStr(input['sessionKey']) ? { sessionKey: asOptStr(input['sessionKey']) } : {}),
     ...(continueMemoryKey !== undefined ? { memoryKey: continueMemoryKey } : {}),
     explicitMemoryKey: explicitMemoryKey ?? null,
     ...(inputMemoryScope !== undefined ? { memoryScope: inputMemoryScope } : {}),
@@ -335,6 +341,12 @@ async function handleContinueV6Worker(
     scope: asOptStrArr(input['scope']),
     ...(normalizedSources ? { sources: normalizedSources } : {}),
     ...(resolvedSources ? { resolvedSources } : {}),
+    ...(sourceSelection.sourceRunId ? { sourceRunId: sourceSelection.sourceRunId } : {}),
+    ...(sourceSelection.sourceMode ? { sourceMode: sourceSelection.sourceMode } : {}),
+    ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
+    ...(Object.keys(continueInputPayload).length > 0 ? { inputPayload: continueInputPayload } : {}),
   });
   if (!res.replayed) {
     engine.launchStoredRun(res.runId);
@@ -375,7 +387,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
         ? 'gpt-expert'
         : rawPurpose === 'implement'
           ? 'worker'
-          : 'agy-expert'
+          : undefined
       : undefined;
 
   const rawWsObj = resolveEffectiveWorkspaceOption(input);
@@ -407,7 +419,8 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     });
   }
 
-  const loadedWorkers = await workersLoader.loadHot();
+  const existingReq = store.queryRequest(requestId, 'internal_gather');
+  const loadedWorkers = existingReq ? undefined : await workersLoader.loadHot();
   const requestedSlot = rawProfile ?? inferredSlot;
   const probeCache = new Map<string, DriverProbeResult | undefined>();
   const imagePaths = asOptStrArr(input['imagePaths']);
@@ -421,17 +434,41 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
   const needsWorktreeCap =
     workspaceMode === 'worktree' ||
     (workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
+  const {
+    sourceSelection,
+    resumeSessionId,
+    sessionId,
+    keepSessionDir,
+    inputPayload: workerInputPayload,
+  } = extractWorkerExecutionPayloadFields(input);
+  const sessionKey = asOptStr(input['sessionKey']);
+  const hermesHome = asOptStr(input['hermesHome']);
   const hasImages = Boolean(imagePaths && imagePaths.length > 0);
+  const needsResumeCap = Boolean(resumeSessionId || sessionId);
   const requiredCaps: DriverCapabilitiesRequirement = {
     ...(hasImages ? { supportsImages: true } : {}),
     ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
+    ...(needsResumeCap ? { resumeSession: true } : {}),
   };
 
   let resolvedSlot: WorkerSlotSpec | undefined;
   let executionSnapshot: WorkerExecutionSnapshot | undefined;
-  if (requestedSlot && isWorkerSlotSelector(requestedSlot)) {
+  const storedReplayIntent = parseStoredCanonicalIntent(existingReq);
+  const reuseStoredSlotOnReplay =
+    Boolean(existingReq) &&
+    Boolean(requestedSlot) &&
+    isWorkerSlotSelector(requestedSlot!) &&
+    storedReplayIntent?.['profile'] === requestedSlot;
+
+  if (!existingReq && requestedSlot && isWorkerSlotSelector(requestedSlot)) {
+    const previewSlot = resolveWorkerSlot(loadedWorkers!.config, requestedSlot);
+    assertAdapterMatchesSlot({
+      profile: previewSlot.id,
+      adapter: rawAdapter,
+      slotAdapter: previewSlot.adapter,
+    });
     const resolved = await resolveWorkerAndBuildSnapshot({
-      loaded: loadedWorkers,
+      loaded: loadedWorkers!,
       workerId: requestedSlot,
       drivers,
       probeCache,
@@ -444,26 +481,32 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     });
     resolvedSlot = resolved.slot;
     executionSnapshot = resolved.executionSnapshot;
-  } else if (
-    requestedSlot &&
-    !(CANONICAL_DRIVER_IDS as readonly string[]).includes(requestedSlot)
-  ) {
+  } else if (!existingReq && requestedSlot && !isCanonicalDriverId(requestedSlot)) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `未知的 profile 槽位：${requestedSlot}`, {
       reason: 'unknown_worker_slot',
       details: { requestedSlotId: requestedSlot },
     });
   }
 
+  // 规范驱动 ID 为不可变常量，即使在同 requestId 重放时显式传入矛盾 adapter 亦立报 adapter_slot_mismatch
+  if (rawAdapter && requestedSlot && isCanonicalDriverId(requestedSlot)) {
+    assertAdapterMatchesSlot({
+      profile: requestedSlot,
+      adapter: rawAdapter,
+      slotAdapter: requestedSlot,
+    });
+  }
+
   const adapter =
     resolvedSlot?.adapter ??
     rawAdapter ??
-    (requestedSlot && (CANONICAL_DRIVER_IDS as readonly string[]).includes(requestedSlot)
-      ? requestedSlot
-      : 'agy-acp');
+    (reuseStoredSlotOnReplay ? asOptStr(storedReplayIntent?.['adapter']) : undefined) ??
+    (requestedSlot && isCanonicalDriverId(requestedSlot) ? requestedSlot : 'agy-acp');
   const profile = resolvedSlot?.id ?? requestedSlot ?? adapter;
-  if (!resolvedSlot) {
+  // 既有 requestId 跳过驱动可用性探测，交由 Store 单事务幂等核验（同意图重放、异意图报 REQUEST_CONFLICT 而非提前报 UNSUPPORTED）
+  if (!resolvedSlot && !existingReq) {
     await assertDirectAdapterCapabilitiesAndThrow({
-      config: loadedWorkers.config,
+      config: loadedWorkers!.config,
       drivers,
       adapter,
       excludeWorkerId: '',
@@ -496,14 +539,32 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
   const scope = asOptStrArr(input['scope']) ?? (Array.isArray(rawWsObj?.scope) ? rawWsObj.scope : undefined);
   const entryPaths = asOptStrArr(input['entryPaths']);
   const rawSources = input['sources'] as readonly RawCaseSourceInput[] | undefined;
-  const normalizedSources = rawSources ? normalizeValidatedSources(rawSources) : undefined;
-  const model = asOptStr(input['model']) ?? (resolvedSlot?.model ?? undefined);
-  const thoughtLevel = asOptStr(input['thoughtLevel']) ?? (resolvedSlot?.effort ?? undefined);
-  const mode = asOptStr(input['mode']) ?? (resolvedSlot?.mode ?? undefined);
+  const normalizedSources = rawSources
+    ? normalizeValidatedSources(rawSources, {
+        sourceRunId: sourceSelection?.sourceRunId,
+        sourceMode: sourceSelection?.sourceMode,
+      })
+    : undefined;
+  const model =
+    asOptStr(input['model']) ??
+    (resolvedSlot?.model ?? (reuseStoredSlotOnReplay ? asOptStr(storedReplayIntent?.['model']) : undefined));
+  const thoughtLevel =
+    asOptStr(input['thoughtLevel']) ??
+    (resolvedSlot?.effort ??
+      (reuseStoredSlotOnReplay ? asOptStr(storedReplayIntent?.['thoughtLevel']) : undefined));
+  const mode =
+    asOptStr(input['mode']) ??
+    (resolvedSlot?.mode ?? (reuseStoredSlotOnReplay ? asOptStr(storedReplayIntent?.['modeValue']) : undefined));
   const memoryScope =
     input['memoryScope'] === null
       ? null
-      : (asOptStr(input['memoryScope']) ?? resolvedSlot?.memoryScope ?? undefined);
+      : (asOptStr(input['memoryScope']) ??
+        resolvedSlot?.memoryScope ??
+        (reuseStoredSlotOnReplay && storedReplayIntent?.['memoryScope'] === null
+          ? null
+          : reuseStoredSlotOnReplay
+            ? asOptStr(storedReplayIntent?.['memoryScope'])
+            : undefined));
   const actorObj = (actor ?? {}) as Record<string, unknown>;
   const actorSubject = asOptStr(input['actorSubject']) ?? asOptStr(actorObj['subject']);
   const conversationId =
@@ -540,6 +601,44 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     );
   };
 
+  const commonCreateFields = {
+    requestId,
+    instanceId: engine.instanceId,
+    title,
+    brief,
+    profile,
+    adapter,
+    purpose,
+    access,
+    keep,
+    workerId,
+    runId,
+    ...(sessionKey ? { sessionKey } : {}),
+    ...(explicitMemoryKey ? { explicitMemoryKey } : {}),
+    memoryScope,
+    ...(hermesHome ? { hermesHome } : {}),
+    model,
+    thoughtLevel,
+    mode,
+    ephemeral: rawEphemeral,
+    codexDefaultEphemeral,
+    threadId,
+    entryPaths,
+    imagePaths,
+    scope,
+    sources: normalizedSources,
+    ...(sourceSelection.sourceRunId ? { sourceRunId: sourceSelection.sourceRunId } : {}),
+    ...(sourceSelection.sourceMode ? { sourceMode: sourceSelection.sourceMode } : {}),
+    ...(resumeSessionId ? { resumeSessionId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(keepSessionDir !== undefined ? { keepSessionDir } : {}),
+    ...(Object.keys(workerInputPayload).length > 0 ? { inputPayload: workerInputPayload } : {}),
+    callerOverrides: extractSlotCallerOverrides(input),
+    executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
+    actorSubject,
+    conversationId,
+  };
+
   if (workspaceMode === 'reuse') {
     if (!existingReuseWs) {
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到待重挂的工作区：${String(reuseWsId)}`, {
@@ -572,8 +671,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
           })
         : undefined;
     const res = store.createWorkerDispatch({
-      requestId,
-      instanceId: engine.instanceId,
+      ...commonCreateFields,
       projectId: reuseCoords.projectId,
       projectRoot: reuseCoords.projectRoot,
       frozenCwd: foldFrozenCwdKey(reuseCoords.cwd),
@@ -588,32 +686,8 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       workspaceMode: 'reuse',
       workspaceKind: (existingReuseWs.kind === 'worktree' ? 'worktree' : 'direct') as WorkspaceKind,
       baseCommit: existingReuseWs.baseCommit,
-      title,
-      brief,
-      profile,
-      adapter,
-      purpose,
-      access,
-      keep,
-      workerId,
-      runId,
       memoryKey: resolveMemKey(existingReuseWs.checkoutKey, reuseCoords.projectId),
-      ...(explicitMemoryKey ? { explicitMemoryKey } : {}),
-      memoryScope,
-      model,
-      thoughtLevel,
-      mode,
-      ephemeral: rawEphemeral,
-      codexDefaultEphemeral,
-      threadId,
-      entryPaths,
-      imagePaths,
-      scope,
-      sources: normalizedSources,
       resolvedSources,
-      executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
-      actorSubject,
-      conversationId,
     });
     if (!res.replayed) engine.launchStoredRun(res.runId);
     return res;
@@ -660,8 +734,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       assertNotDraining();
       const wtAttach: WorktreeAttachment = { ...createdWt, sourceCheckoutRoot: workspace.checkoutRoot };
       const res = store.createWorkerDispatch({
-        requestId,
-        instanceId: engine.instanceId,
+        ...commonCreateFields,
         projectId,
         projectRoot: workspace.checkoutRoot,
         frozenCwd: foldFrozenCwdKey(cwd),
@@ -683,32 +756,8 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
           sourceCheckoutRoot: workspace.checkoutRoot,
           ...(scope ? { scope: [...scope] } : {}),
         },
-        title,
-        brief,
-        profile,
-        adapter,
-        purpose,
-        access,
-        keep,
-        workerId,
-        runId,
         memoryKey: resolveMemKey(createdWt.checkoutKey, projectId),
-        ...(explicitMemoryKey ? { explicitMemoryKey } : {}),
-        memoryScope,
-        model,
-        thoughtLevel,
-        mode,
-        ephemeral: rawEphemeral,
-        codexDefaultEphemeral,
-        threadId,
-        entryPaths,
-        imagePaths,
-        scope,
-        sources: normalizedSources,
         resolvedSources,
-        executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
-        actorSubject,
-        conversationId,
       });
       if (res.replayed) await cleanup();
       else engine.launchStoredRun(res.runId, wtAttach);
@@ -720,8 +769,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
   }
 
   const res = store.createWorkerDispatch({
-    requestId,
-    instanceId: engine.instanceId,
+    ...commonCreateFields,
     projectId,
     projectRoot: workspace.checkoutRoot,
     frozenCwd: foldFrozenCwdKey(cwd),
@@ -729,32 +777,8 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
     workspaceMode: 'direct',
     workspaceKind: 'direct',
     workspaceLifecycleExtra: { cwdRel: workspace.cwdRel, worktreeCwd: workspace.cwd },
-    title,
-    brief,
-    profile,
-    adapter,
-    purpose,
-    access,
-    keep,
-    workerId,
-    runId,
     memoryKey: resolveMemKey(workspace.checkoutKey, projectId),
-    ...(explicitMemoryKey ? { explicitMemoryKey } : {}),
-    memoryScope,
-    model,
-    thoughtLevel,
-    mode,
-    ephemeral: rawEphemeral,
-    codexDefaultEphemeral,
-    threadId,
-    entryPaths,
-    imagePaths,
-    scope,
-    sources: normalizedSources,
     resolvedSources,
-    executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
-    actorSubject,
-    conversationId,
   });
   if (!res.replayed) engine.launchStoredRun(res.runId);
   return res;

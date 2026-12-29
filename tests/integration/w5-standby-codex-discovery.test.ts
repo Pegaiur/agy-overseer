@@ -235,7 +235,7 @@ test('W5-E3：Codex 连续 3 次 resume+delta（持久默认 ephemeral:false）�
       requestId: 'req-e3-sw1',
       adapter: 'codex-gpt',
       purpose: 'research',
-      retention: 'standby',
+      keep: true,
       brief: 'CODEX_BRIEF_INITIAL_TOKEN',
       projectPath: repoDir,
       timeoutSec: 5,
@@ -243,32 +243,29 @@ test('W5-E3：Codex 连续 3 次 resume+delta（持久默认 ephemeral:false）�
     assert.equal(sw1.structuredContent.ok, true);
     const sw1Data = sw1.structuredContent.data as {
       timedOut: boolean;
-      receipt: { runId: string; caseId: string; replayed?: boolean };
+      receipt: { runId: string; workerId: string; caseId: string; revision?: number; replayed?: boolean };
       items: Array<{
         kind: string;
         state: string;
+        workerId?: string;
         revision?: number;
-        exit?: { class: string; reason: string; suggestedActions?: string[] };
-        selectedReports?: Array<{ kind: string; runId: string; postId: number }>;
       }>;
     };
     assert.equal(sw1Data.timedOut, false);
     assert.ok(sw1Data.receipt.runId);
+    assert.ok(sw1Data.receipt.workerId.startsWith('wrk-'));
     assert.equal(sw1Data.receipt.replayed, false);
-    assert.equal(sw1Data.items[0]?.kind, 'case');
-    assert.equal(sw1Data.items[0]?.state, 'standby');
-    assert.equal(sw1Data.items[0]?.exit?.reason, 'standby_ready');
-    assert.deepEqual(sw1Data.items[0]?.exit?.suggestedActions, ['resume', 'close']);
-    assert.equal(sw1Data.items[0]?.selectedReports?.[0]?.kind, 'delivery');
-    assert.equal(sw1Data.items[0]?.selectedReports?.[0]?.runId, sw1Data.receipt.runId);
-    assert.equal(codexContexts[0]?.ephemeral, false, 'Codex standby 首轮必须默认持久线程 ephemeral=false');
+    assert.equal(sw1Data.items[0]?.kind, 'run');
+    assert.equal(sw1Data.items[0]?.state, 'settled');
+    assert.equal(sw1Data.items[0]?.workerId, sw1Data.receipt.workerId);
+    assert.equal(codexContexts[0]?.ephemeral, false, 'Codex keep:true 首轮必须默认持久线程 ephemeral=false');
 
-    // 同号重放 submit_wait 仍追踪 Case 段并保留 receipt.runId
+    // 同号重放 submit_wait 仍追踪 Run 并保留 receipt.workerId / runId
     const sw1Replay = await callMcpTool(mcp, 2, 'overseer_submit_wait', {
       requestId: 'req-e3-sw1',
       adapter: 'codex-gpt',
       purpose: 'research',
-      retention: 'standby',
+      keep: true,
       brief: 'CODEX_BRIEF_INITIAL_TOKEN',
       projectPath: repoDir,
       timeoutSec: 5,
@@ -276,10 +273,10 @@ test('W5-E3：Codex 连续 3 次 resume+delta（持久默认 ephemeral:false）�
     const sw1ReplayData = sw1Replay.structuredContent.data as typeof sw1Data;
     assert.equal(sw1ReplayData.receipt.replayed, true);
     assert.equal(sw1ReplayData.receipt.runId, sw1Data.receipt.runId);
-    assert.equal(sw1ReplayData.items[0]?.kind, 'case');
-    assert.equal(sw1ReplayData.items[0]?.state, 'standby');
+    assert.equal(sw1ReplayData.items[0]?.kind, 'run');
+    assert.equal(sw1ReplayData.items[0]?.state, 'settled');
 
-    // overseer_wait(requestIds) 经 aliases 追踪 Case 段（无 receipt），显式 targets:[{kind:'run'}] 保持 Run 终态投影
+    // overseer_wait(requestIds) 经 aliases 追踪 Run（无 receipt）
     const waitReq = await callMcpTool(mcp, 3, 'overseer_wait', {
       requestIds: ['req-e3-sw1'],
       timeoutSec: 5,
@@ -287,12 +284,13 @@ test('W5-E3：Codex 连续 3 次 resume+delta（持久默认 ephemeral:false）�
     const waitReqData = waitReq.structuredContent.data as {
       receipt?: unknown;
       aliases: Array<{ requestId: string; ref: string; kind: string }>;
-      items: Array<{ kind: string; state: string; exit?: { reason: string } }>;
+      items: Array<{ kind: string; state: string; workerId?: string }>;
     };
     assert.equal(waitReqData.receipt, undefined);
-    assert.equal(waitReqData.aliases[0]?.kind, 'case');
-    assert.equal(waitReqData.items[0]?.kind, 'case');
-    assert.equal(waitReqData.items[0]?.state, 'standby');
+    assert.equal(waitReqData.aliases[0]?.kind, 'run');
+    assert.equal(waitReqData.items[0]?.kind, 'run');
+    assert.equal(waitReqData.items[0]?.state, 'settled');
+    assert.equal(waitReqData.items[0]?.workerId, sw1Data.receipt.workerId);
 
     const waitRun = await callMcpTool(mcp, 4, 'overseer_wait', {
       targets: [{ kind: 'run', runId: sw1Data.receipt.runId }],
@@ -304,44 +302,40 @@ test('W5-E3：Codex 连续 3 次 resume+delta（持久默认 ephemeral:false）�
     assert.equal(waitRunData.items[0]?.kind, 'run');
     assert.equal(waitRunData.items[0]?.state, 'settled');
 
-    // Turn 2 & Turn 3: 连续 2 次追问命中 threadId + expectedLastTurnId + delta（旧题零重复）
+    // Turn 2 & Turn 3: 连续 2 次按 workerId 房外续问命中 threadId + expectedLastTurnId + delta（旧题零重复）
     codexQueue.push(() => ({ threadId: 'thr-sb-c1', turnId: 'turn-c2', status: 'completed', reportText: 'CODEX_ANS_2' }));
     const sw2 = await callMcpTool(mcp, 5, 'overseer_submit_wait', {
-      action: 'resume',
       requestId: 'req-e3-sw2',
-      caseId: sw1Data.receipt.caseId,
-      expectedRevision: sw1Data.items[0]!.revision!,
-      message: 'CODEX_Q2_UNIQUE',
+      workerId: sw1Data.receipt.workerId,
+      brief: 'CODEX_Q2_UNIQUE',
       timeoutSec: 5,
     });
     const sw2Data = sw2.structuredContent.data as typeof sw1Data;
-    assert.equal(sw2Data.items[0]?.state, 'standby');
+    assert.equal(sw2Data.items[0]?.state, 'settled');
     assert.equal(codexContexts[1]?.threadId, 'thr-sb-c1');
     assert.equal(codexContexts[1]?.expectedLastTurnId, 'turn-c1');
     assert.equal(codexContexts[1]?.ephemeral, false);
     const cp2 = codexContexts[1]?.rawPrompt ?? '';
     assert.match(cp2, /CODEX_Q2_UNIQUE/);
-    assert.ok(cp2.includes(STANDBY_CHECKOUT_VERIFY_HINT));
+    assert.ok(cp2.includes('请始终依据当前工作树的实际文件状态核实事实后再作答'));
     assert.doesNotMatch(cp2, /CODEX_BRIEF_INITIAL_TOKEN/);
 
     codexQueue.push(() => ({ threadId: 'thr-sb-c1', turnId: 'turn-c3', status: 'completed', reportText: 'CODEX_ANS_3' }));
     const sw3 = await callMcpTool(mcp, 6, 'overseer_submit_wait', {
-      action: 'resume',
       requestId: 'req-e3-sw3',
-      caseId: sw1Data.receipt.caseId,
-      expectedRevision: sw2Data.items[0]!.revision!,
-      message: 'CODEX_Q3_UNIQUE',
+      workerId: sw1Data.receipt.workerId,
+      brief: 'CODEX_Q3_UNIQUE',
       timeoutSec: 5,
     });
     const sw3Data = sw3.structuredContent.data as typeof sw1Data;
-    assert.equal(sw3Data.items[0]?.state, 'standby');
+    assert.equal(sw3Data.items[0]?.state, 'settled');
     assert.equal(codexContexts[2]?.threadId, 'thr-sb-c1');
     assert.equal(codexContexts[2]?.expectedLastTurnId, 'turn-c2');
     const cp3 = codexContexts[2]?.rawPrompt ?? '';
     assert.match(cp3, /CODEX_Q3_UNIQUE/);
     assert.doesNotMatch(cp3, /CODEX_Q2_UNIQUE/);
 
-    // 只读 workspace: { mode: 'reuse', workspaceId } 允许启用 retention: 'standby' 且不占写锁
+    // 只读 workspace: { mode: 'reuse', workspaceId } 允许启用 keep:true 且不占写锁
     const rdRes = await callMcpTool(mcp, 7, 'overseer_query', { view: 'detail', runId: sw1Data.receipt.runId });
     const reuseWorkspaceId = (rdRes.structuredContent.data as { workspace?: { id?: string; workspaceId?: string } }).workspace?.id
       ?? (rdRes.structuredContent.data as { workspace?: { workspaceId?: string } }).workspace?.workspaceId;
@@ -351,15 +345,15 @@ test('W5-E3：Codex 连续 3 次 resume+delta（持久默认 ephemeral:false）�
       requestId: 'req-e3-reuse',
       adapter: 'codex-gpt',
       purpose: 'research',
-      retention: 'standby',
+      keep: true,
       workspace: { mode: 'reuse', workspaceId: reuseWorkspaceId },
-      brief: 'readonly reuse standby',
+      brief: 'readonly reuse persistent worker',
       projectPath: repoDir,
       timeoutSec: 5,
     });
     assert.equal(reuseSw.structuredContent.ok, true);
     const reuseData = reuseSw.structuredContent.data as typeof sw1Data;
-    assert.equal(reuseData.items[0]?.state, 'standby');
+    assert.equal(reuseData.items[0]?.state, 'settled');
   } finally {
     await sidecar.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -550,14 +544,14 @@ test('W5-E5：待命席处于 waiting / standby_ready 时不阻塞 Sidecar reloa
       requestId: 'req-e5-sb',
       adapter: 'agy-acp',
       purpose: 'research',
-      retention: 'standby',
-      brief: 'standby seat during reload',
+      keep: true,
+      brief: 'persistent worker during reload',
       projectPath: repoDir,
       timeoutSec: 5,
     });
     assert.equal(sw.structuredContent.ok, true);
     const swData = sw.structuredContent.data as { items: Array<{ state: string }> };
-    assert.equal(swData.items[0]?.state, 'standby');
+    assert.equal(swData.items[0]?.state, 'settled');
 
     const reloadRes = await rawHttpRequest({
       port: sidecar.runtime.port,

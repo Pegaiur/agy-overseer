@@ -1,7 +1,8 @@
-// packages/protocol/src/query-views.ts — overseer_query 10 视图允许参数与分页上限的单一真相源
+// packages/protocol/src/query-views.ts — overseer_query 11 视图允许参数与分页上限的单一真相源
 
 export const QUERY_VIEWS = [
   'projects',
+  'workers',
   'list',
   'detail',
   'status',
@@ -22,7 +23,7 @@ export interface QueryLimitBounds {
   readonly max: number;
 }
 
-/** 10 个 overseer_query 视图各自允许的参数键白名单（MCP 与 Sidecar 共享唯一真相源）。 */
+/** 11 个 overseer_query 视图各自允许的参数键白名单（MCP 与 Sidecar 共享唯一真相源）。 */
 export const QUERY_VIEW_ALLOWED_KEYS: Readonly<Record<QueryViewName, ReadonlySet<string>>> =
   Object.freeze({
     projects: new Set([
@@ -33,6 +34,18 @@ export const QUERY_VIEW_ALLOWED_KEYS: Readonly<Record<QueryViewName, ReadonlySet
       'projection',
       'includeActivity',
       'includeWorkers',
+    ]),
+    workers: new Set([
+      'view',
+      'projectId',
+      'projectPath',
+      'state',
+      'keep',
+      'leased',
+      'adapter',
+      'conversationId',
+      'limit',
+      'cursor',
     ]),
     list: new Set([
       'view',
@@ -84,6 +97,7 @@ export const QUERY_ALL_KEYS: ReadonlySet<string> = new Set(
 /** 支持 projectPath 过滤的视图集合。 */
 export const QUERY_PROJECT_PATH_VIEWS: ReadonlySet<QueryViewName> = new Set<QueryViewName>([
   'projects',
+  'workers',
   'list',
   'case_list',
 ]);
@@ -99,6 +113,7 @@ export const QUERY_PROJECTION_VIEWS: ReadonlySet<QueryViewName> = new Set<QueryV
 /** 支持 limit 的视图及其边界约束。 */
 export const QUERY_VIEW_LIMIT_BOUNDS: Readonly<Partial<Record<QueryViewName, QueryLimitBounds>>> =
   Object.freeze({
+    workers: Object.freeze({ min: 1, max: 50 }),
     list: Object.freeze({ min: 1, max: 50 }),
     case_list: Object.freeze({ min: 1, max: 50 }),
     case_detail: Object.freeze({ min: 1, max: 500 }),

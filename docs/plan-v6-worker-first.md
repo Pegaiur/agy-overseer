@@ -298,7 +298,7 @@
 - [x] **W2 自动验证与单盲审查**：通过 `pnpm run typecheck`、`pnpm run test:spec`、Sidecar 全量单测与新增 W2 端到端集成测试（覆盖 AGY/Codex `keep: true` 探索 → 进房回合末 `ask_peer` 顾问（含作者在 `implement` 提问）→ 离房续聊连续链、动态调席后旧 `deliveredPeerGuide` 失效重投递最新白名单、8 席删 1 补第 9 槽位 AGY 目录与闭房清理回归、借入顾问被排除出 `peer-inline`、闭房保持久目录 / 退役清持久目录、`stop(workerId)` 不误停同房兄弟、动态调席后 `blind:true` 拒收借入持久席、盲审隔离与放弃不解封、`ask_human` 恢复与写后预算耗尽直评 `current_v`），完成 W2 单盲审查并提交。
 
 ### Wave 3：原子单轨 10 MCP 工具切换、彻底清删废弃模块与测试/软接口同步（`@ovsr/protocol` + `@ovsr/store` + `@ovsr/sidecar` + `@ovsr/mcp` + `plugin/`）
-- [ ] 原子切换公开 10 工具、Query 视图注册、MCP 校验与 Wait 映射：
+- [x] 原子切换公开 10 工具、Query 视图注册、MCP 校验与 Wait 映射：
   - 更新 `packages/protocol/src/query-views.ts`、`packages/protocol/src/tools.ts` 与 `packages/protocol/src/tool-schemas.ts`（原子注册 `workers` 视图与参数白名单；维持精确 10 个规范工具与 `_meta.ui.visibility` 不变，切至 V6 单轨 `overseer_dispatch` / `overseer_case(open/step/close)` / `overseer_query(含 workers)` / `overseer_stop(含 workerId)` / `overseer_submit_wait`）；
   - 更新 `packages/mcp/src/validation.ts`、`packages/mcp/src/validation-primitives.ts`、`packages/mcp/src/entry.ts`（单次权威封闭校验，严格区分 `profile`/`workerId`/`memberId`，拒收所有废弃动作与参数，保留 14 字段错误投影与防递归守门）；
   - 更新 `packages/mcp/src/submit-wait.ts`、`packages/mcp/src/wait-orchestrator.ts`、`packages/mcp/src/wait-projection.ts`、`packages/mcp/src/wait-validate.ts`、`packages/mcp/src/wait-budget.ts`（独立 Worker 统一按 `runId` 追踪并附 `workerId`/`workerRevision`，协作房间按 `<caseId>.s<segment>` 追踪，纯变更 `step` 由 `executed: false` 同步回执不等待旧段，保留 512 KiB 4 步裁剪）。

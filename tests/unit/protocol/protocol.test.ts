@@ -142,12 +142,12 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(isTerminalRunStatus('unknown'), true);
   assert.equal(isTerminalRunStatus('running'), false);
 
-  // Wave 2B-1：QUERY_TOOL_SCHEMA 与 QUERY_ALL_KEYS/10 视图及边界严格同步；submit_wait case start 补齐 4 项约束
+  // V6 W3A：QUERY_TOOL_SCHEMA 与 QUERY_ALL_KEYS/11 视图（含 workers）及边界严格同步；submit_wait 7 分支对齐
   const queryDef = byName.get('overseer_query')!;
   const queryProps = queryDef.inputSchema.properties ?? {};
   assert.deepEqual(Object.keys(queryProps).sort(), [...QUERY_ALL_KEYS].sort());
   assert.deepEqual(queryProps['view']?.['enum'], [
-    'projects', 'list', 'detail', 'status', 'artifact',
+    'projects', 'workers', 'list', 'detail', 'status', 'artifact',
     'request', 'reconcile', 'case_list', 'case_detail', 'case_status',
   ]);
   assert.equal(queryProps['limit']?.['minimum'], 1);
@@ -155,26 +155,29 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
 
   const submitWaitDef = byName.get('overseer_submit_wait')!;
   const submitWaitBranches = submitWaitDef.inputSchema.oneOf ?? [];
-  assert.equal(submitWaitBranches.length, 6);
+  assert.equal(submitWaitBranches.length, 7);
   const dispatchBranch0 = submitWaitBranches[0] as {
     readonly properties?: Record<string, Record<string, unknown>>;
   };
-  const caseStartBranch = submitWaitBranches[4] as {
+  const dispatchContinueBranch = submitWaitBranches[4] as {
     readonly properties?: Record<string, Record<string, unknown>>;
   };
-  const caseResumeBranch = submitWaitBranches[5] as {
+  const caseOpenBranch = submitWaitBranches[5] as {
     readonly properties?: Record<string, Record<string, unknown>>;
   };
-  assert.deepEqual(caseStartBranch.properties?.['startMode']?.['enum'], ['blind_parallel', 'sequential']);
-  assert.deepEqual(caseStartBranch.properties?.['peerMode']?.['enum'], ['inline', 'end_turn']);
-  assert.deepEqual(caseStartBranch.properties?.['salonEnd']?.['enum'], ['unanimous', 'explicit']);
-  assert.equal(caseStartBranch.properties?.['maxRounds']?.['minimum'], 1);
-  assert.equal(caseStartBranch.properties?.['maxRounds']?.['maximum'], 32);
+  const caseStepBranch = submitWaitBranches[6] as {
+    readonly properties?: Record<string, Record<string, unknown>>;
+  };
+  assert.deepEqual(caseOpenBranch.properties?.['policy']?.['enum'], ['round_robin', 'verify_loop']);
+  assert.deepEqual(caseOpenBranch.properties?.['peerMode']?.['enum'], ['inline', 'end_turn']);
+  assert.deepEqual(caseOpenBranch.properties?.['end']?.['enum'], ['unanimous', 'explicit']);
+  assert.equal(caseOpenBranch.properties?.['maxRounds']?.['minimum'], 1);
+  assert.equal(caseOpenBranch.properties?.['maxRounds']?.['maximum'], 32);
   assert.equal(dispatchBranch0.properties?.['mode']?.['type'], 'string');
   assert.equal(typeof dispatchBranch0.properties?.['mode']?.['description'], 'string');
-  assert.equal(caseStartBranch.properties?.['mode']?.['type'], 'string');
-  assert.equal(typeof caseStartBranch.properties?.['mode']?.['description'], 'string');
-  assert.equal(caseResumeBranch.properties?.['mode'], undefined, 'submit_wait resume 分支维持封闭键集禁止 mode');
+  assert.equal(dispatchContinueBranch.properties?.['mode']?.['type'], 'string');
+  assert.equal(caseOpenBranch.properties?.['mode'], undefined, 'V6 case(open) 禁止顶层 mode');
+  assert.equal(caseStepBranch.properties?.['mode'], undefined, 'submit_wait step 分支维持封闭键集禁止 mode');
 });
 
 test('normalizeBoardSuggestedActions 归一化旧 retry、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {
