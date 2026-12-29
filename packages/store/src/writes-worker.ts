@@ -1,0 +1,777 @@
+// packages/store/src/writes-worker.ts — V6 Worker 创建/续问/退役单事务写路径
+
+import crypto from 'node:crypto';
+import {
+  ContractError,
+  ERROR_CODES,
+  canonicalIntent,
+  resolveEphemeralTriState,
+  validateExternalCodexEphemeralInput,
+  type NormalizedCaseSourceInput,
+  type ResolvedCaseSourceEntry,
+  type RunAccess,
+  type V6SeatSpec,
+  type V6WorkerConfig,
+  type WorkspaceKind,
+  type WorkspaceProbeResult,
+} from '@ovsr/protocol';
+import { foldFrozenCwdKey } from '@ovsr/platform';
+import {
+  parseJsonArray,
+  parseJsonObject,
+  requireNonEmptyString,
+  runImmediateTransaction,
+  type SqliteDatabaseLike,
+} from './db-types.ts';
+import {
+  checkSessionAndMemoryConflicts,
+  normalizeMemoryResourceKey,
+  normalizeSessionResourceKey,
+} from './session-keys.ts';
+import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
+import { ensureWorkspaceRow, insertRunRow } from './writes-primitives.ts';
+import {
+  acquireWorkerLeaseInTx,
+  assertWorkerPhysicallyFreeInTx,
+  buildContinueWorkerDispatchIntent,
+  buildCreateWorkerDispatchIntent,
+  buildWorkerCandidateCaseIds,
+  buildWorkerExecutionJson,
+  loadV6WorkerRowInTx,
+  queryWorkerUnreleasedRunsInTx,
+  releaseAllRoomWorkerLeasesInTx,
+  releaseWorkerLeaseInTx,
+  type AcquiredWorkerLeaseInfo,
+  type V6WorkerRow,
+  type WorkerUnreleasedScan,
+} from './writes-worker-lease.ts';
+
+export {
+  acquireWorkerLeaseInTx,
+  assertWorkerPhysicallyFreeInTx,
+  buildWorkerCandidateCaseIds,
+  buildWorkerExecutionJson,
+  loadV6WorkerRowInTx,
+  queryWorkerUnreleasedRunsInTx,
+  releaseAllRoomWorkerLeasesInTx,
+  releaseWorkerLeaseInTx,
+  type AcquiredWorkerLeaseInfo,
+  type V6WorkerRow,
+  type WorkerUnreleasedScan,
+};
+
+export interface CreateWorkerDispatchInput {
+  readonly requestId: string;
+  readonly instanceId: string;
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly frozenCwd: string;
+  readonly workspace: WorkspaceProbeResult;
+  readonly workspaceKind?: WorkspaceKind;
+  readonly baseCommit?: string | null;
+  readonly workspaceLifecycleExtra?: Readonly<Record<string, unknown>>;
+  readonly title: string;
+  readonly brief: string;
+  readonly profile: string;
+  readonly adapter: string;
+  readonly purpose: string;
+  readonly access: RunAccess;
+  readonly keep?: boolean;
+  readonly workerId?: string;
+  readonly runId?: string;
+  readonly sessionKey?: string | null;
+  readonly memoryKey?: string | null;
+  readonly explicitMemoryKey?: string | null;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
+  readonly ephemeral?: boolean;
+  readonly codexDefaultEphemeral?: boolean;
+  readonly threadId?: string;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly sources?: readonly NormalizedCaseSourceInput[];
+  readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly actorSubject?: string;
+  readonly conversationId?: string;
+  readonly now?: string;
+}
+
+export interface ContinueWorkerDispatchInput {
+  readonly requestId: string;
+  readonly instanceId: string;
+  readonly workerId: string;
+  readonly brief: string;
+  readonly frozenCwd: string;
+  readonly workspace: WorkspaceProbeResult;
+  readonly workspaceKind?: WorkspaceKind;
+  readonly baseCommit?: string | null;
+  readonly workspaceLifecycleExtra?: Readonly<Record<string, unknown>>;
+  readonly runId?: string;
+  /** 省略时本轮结束后不退役；显式 false 设 turnRetireOnClean=true；显式 true 维持持久。 */
+  readonly keep?: boolean;
+  readonly access?: RunAccess;
+  readonly purpose?: string;
+  readonly sessionKey?: string | null;
+  readonly memoryKey?: string | null;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
+  readonly threadId?: string;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly sources?: readonly NormalizedCaseSourceInput[];
+  readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
+  readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
+  readonly now?: string;
+}
+
+export interface WorkerDispatchResult {
+  readonly accepted: true;
+  readonly requestId: string;
+  readonly workerId: string;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly segment: number;
+  readonly revision: number;
+  readonly waitId: string;
+  readonly keep: boolean;
+  readonly replayed: boolean;
+}
+
+export interface RetireWorkerInput {
+  readonly requestId: string;
+  readonly workerId: string;
+  readonly expectedRevision?: number;
+  readonly reason?: string;
+  readonly now?: string;
+}
+
+export interface RetireWorkerResult {
+  readonly accepted: true;
+  readonly requestId: string;
+  readonly workerId: string;
+  readonly caseId: string;
+  readonly action: 'retire';
+  readonly state: 'closed';
+  readonly revision: number;
+  readonly segment: number;
+  readonly retiredAt: string;
+  readonly replayed: boolean;
+}
+
+function replayWorkerDispatchIfExists(
+  db: SqliteDatabaseLike,
+  requestId: string,
+  intentStr: string,
+  foldedCwd: string,
+): WorkerDispatchResult | null {
+  const existing = db
+    .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
+    .get(requestId) as
+    | { id: number; case_id: string; payload_json: string; receipt_json: string }
+    | undefined;
+  if (!existing) return null;
+
+  const payload = parseJsonObject(existing.payload_json);
+  const storedCwd =
+    typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
+      ? foldFrozenCwdKey(payload['frozenCwd'])
+      : '';
+  if (
+    payload['action'] === 'dispatch' &&
+    payload['canonicalIntent'] === intentStr &&
+    storedCwd === foldedCwd
+  ) {
+    const r = parseJsonObject(existing.receipt_json);
+    const wid = String(r['workerId'] ?? existing.case_id);
+    const seg = Number(r['segment'] ?? 1);
+    return {
+      accepted: true,
+      requestId,
+      workerId: wid,
+      caseId: wid,
+      runId: String(r['runId'] ?? ''),
+      segment: seg,
+      revision: Number(r['revision'] ?? 1),
+      waitId: String(r['waitId'] ?? `${wid}.s${seg}`),
+      keep: r['keep'] === true,
+      replayed: true,
+    };
+  }
+  throw new ContractError(
+    ERROR_CODES.REQUEST_CONFLICT,
+    `request_id=${requestId} 已存在但 dispatch 意图不一致。`,
+    { reason: 'idempotency_mismatch', details: { requestId, existingCaseId: existing.case_id } },
+  );
+}
+
+/** 单事务创建 V6 Worker 实例（wrk-<uuid>、template='single'、remaining_runs=0）并写入首轮 Run。 */
+export function createWorkerDispatchTx(
+  db: SqliteDatabaseLike,
+  input: CreateWorkerDispatchInput,
+): WorkerDispatchResult {
+  const requestId = requireNonEmptyString(input.requestId, 'requestId');
+  const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
+  const projectId = requireNonEmptyString(input.projectId, 'projectId');
+  const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
+  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const now = input.now ?? new Date().toISOString();
+  const keep = input.keep === true;
+
+  validateExternalCodexEphemeralInput({
+    adapter: input.adapter,
+    template: 'single',
+    keep,
+    ephemeral: input.ephemeral,
+    threadId: input.threadId,
+  });
+
+  const intentStr = buildCreateWorkerDispatchIntent({
+    profile: input.profile,
+    adapter: input.adapter,
+    purpose: input.purpose,
+    access: input.access,
+    keep,
+    brief: input.brief,
+    workspaceKind: input.workspaceKind,
+    workspaceCwdRel: input.workspace.cwdRel,
+    model: input.model,
+    thoughtLevel: input.thoughtLevel,
+    mode: input.mode,
+    ephemeral: input.ephemeral,
+    threadId: input.threadId,
+    sessionKey: input.sessionKey,
+    memoryKey: input.memoryKey,
+    explicitMemoryKey: input.explicitMemoryKey,
+    memoryScope: input.memoryScope,
+    hermesHome: input.hermesHome,
+    entryPaths: input.entryPaths,
+    imagePaths: input.imagePaths,
+    scope: input.scope,
+    sources: input.sources,
+  });
+
+  return runImmediateTransaction(db, () => {
+    const replayed = replayWorkerDispatchIfExists(db, requestId, intentStr, foldedCwd);
+    if (replayed) return replayed;
+
+    const workerId = input.workerId ?? `wrk-${crypto.randomUUID()}`;
+    const runId = input.runId ?? `run-${crypto.randomUUID()}`;
+    const sessionKey = normalizeSessionResourceKey(input.sessionKey, input.adapter);
+    const memoryKey = normalizeMemoryResourceKey(input.memoryKey);
+    const pendingThreadId =
+      typeof input.threadId === 'string' && input.threadId.trim().length > 0
+        ? input.threadId.trim()
+        : null;
+
+    checkSessionAndMemoryConflicts(
+      db,
+      [{ adapter: input.adapter, memberId: 'm1', workerInstanceId: workerId, sessionKey, pendingThreadId, memoryKey }],
+      { currentCaseId: workerId },
+    );
+
+    const wsRow = ensureWorkspaceRow(db, {
+      workspace: input.workspace,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      baseCommit: input.baseCommit ?? null,
+      lifecycleExtra: input.workspaceLifecycleExtra,
+      now,
+    });
+    if (input.access === 'write') {
+      assertWriteLockAvailable(db, workerId, {
+        workspaceId: wsRow.id,
+        checkoutKey: input.workspace.checkoutKey,
+        checkoutRoot: input.workspace.checkoutRoot,
+        gitProbeAnchor: input.workspace.gitProbeAnchor,
+      });
+    }
+
+    const ephemeralTriState = keep
+      ? 'persistent'
+      : resolveEphemeralTriState({ ephemeral: input.ephemeral });
+
+    const seat: V6SeatSpec = {
+      id: 'm1',
+      role: 'worker',
+      access: input.access,
+      purpose: input.purpose,
+      seatKind: 'standalone',
+      workerInstanceId: workerId,
+      profile: input.profile,
+      workerId: input.profile,
+      adapter: input.adapter,
+      inlinePeer: false,
+      canAskSpec: false,
+      canAsk: Object.freeze([]),
+      ephemeralTriState,
+      ...(keep ? { ephemeral: false } : typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
+      ...(sessionKey ? { sessionKey } : {}),
+      ...(input.explicitMemoryKey ? { memoryKey: input.explicitMemoryKey } : memoryKey ? { memoryKey } : {}),
+      ...(input.memoryScope !== undefined ? { memoryScope: input.memoryScope } : {}),
+      ...(input.hermesHome ? { hermesHome: input.hermesHome } : {}),
+    };
+
+    const v6: V6WorkerConfig = {
+      version: 6,
+      kind: 'worker',
+      keep,
+      turnRetireOnClean: !keep,
+      profile: input.profile,
+      adapter: input.adapter,
+      leasedCaseId: null,
+      leasedMemberId: null,
+      participatedCaseIds: Object.freeze([]),
+      retiredAt: null,
+      retireReason: null,
+    };
+
+    const configPayload: Record<string, unknown> = {
+      v6,
+      caseCwd: input.workspace.cwd,
+      caseCwdRel: input.workspace.cwdRel,
+      workspaceMode: input.workspaceKind ?? 'direct',
+      pendingWakes: [],
+      ...(input.codexDefaultEphemeral === true && !keep ? { codexDefaultEphemeral: true } : {}),
+      ...(typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
+      ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
+      ...(input.entryPaths && input.entryPaths.length > 0 ? { entryPaths: [...input.entryPaths] } : {}),
+      ...(input.imagePaths && input.imagePaths.length > 0 ? { imagePaths: [...input.imagePaths] } : {}),
+      ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
+      ...(input.sources && input.sources.length > 0 ? { sources: [...input.sources] } : {}),
+      ...(input.resolvedSources && input.resolvedSources.length > 0
+        ? { resolvedSources: [...input.resolvedSources] }
+        : {}),
+      memberExecutionSnapshots: { m1: { ...(input.executionSnapshot ?? {}), workerInstanceId: workerId } },
+    };
+
+    db.prepare(
+      `INSERT INTO cases (
+         id, template, project_id, project_root, title, brief,
+         actor_subject, conversation_id, config_json, members_json,
+         state, reason, revision, segment, remaining_runs,
+         return_holds_json, current_v, current_q, created_at, updated_at, closed_at
+       ) VALUES (?, 'single', ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 1, 1, 0, '{}', 0, 0, ?, ?, NULL)`,
+    ).run(
+      workerId,
+      projectId,
+      projectRoot,
+      input.title,
+      input.brief,
+      input.actorSubject ?? null,
+      input.conversationId ?? null,
+      JSON.stringify(configPayload),
+      JSON.stringify([seat]),
+      now,
+      now,
+    );
+
+    const waitId = `${workerId}.s1`;
+    const receipt = {
+      accepted: true as const,
+      requestId,
+      workerId,
+      caseId: workerId,
+      runId,
+      segment: 1,
+      revision: 1,
+      waitId,
+      keep,
+    };
+    const ctrlRes = db
+      .prepare(
+        `INSERT INTO posts (
+           case_id, segment, kind, from_member, to_members_json,
+           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+         ) VALUES (?, 1, 'control', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      )
+      .run(
+        workerId,
+        requestId,
+        JSON.stringify({ action: 'dispatch', mode: 'create', keep, canonicalIntent: intentStr, frozenCwd: foldedCwd }),
+        JSON.stringify(receipt),
+        now,
+      );
+
+    insertRunRow(db, {
+      id: runId,
+      caseId: workerId,
+      segment: 1,
+      triggerPostId: Number(ctrlRes.lastInsertRowid),
+      memberId: 'm1',
+      workspaceId: wsRow.id,
+      adapter: input.adapter,
+      purpose: input.purpose,
+      access: input.access,
+      instanceId,
+      inputJson: JSON.stringify({
+        ...(input.inputPayload ?? {}),
+        brief: input.brief,
+        turnContext: { stage: 'single' },
+        ephemeralTriState,
+        ...(keep ? { ephemeral: false } : typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
+        ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
+      }),
+      executionJson: buildWorkerExecutionJson(workerId, input.executionSnapshot),
+      bindingJson: pendingThreadId ? JSON.stringify({ pendingThreadId }) : '{}',
+      sessionKey,
+      memoryKey,
+      now,
+    });
+
+    if (input.access === 'write') {
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: wsRow.id,
+        caseId: workerId,
+        runId,
+        now,
+        workspace: input.workspace,
+        skipPrecheck: true,
+      });
+    }
+    return { ...receipt, replayed: false };
+  });
+}
+
+/** 单事务按 workerId 房外续问（省略 keep 不退役；显式 keep:false 设 turnRetireOnClean=true；已租入活房拒收 BUSY/worker_leased）。 */
+export function continueWorkerDispatchTx(
+  db: SqliteDatabaseLike,
+  input: ContinueWorkerDispatchInput,
+): WorkerDispatchResult {
+  const requestId = requireNonEmptyString(input.requestId, 'requestId');
+  const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
+  const workerId = requireNonEmptyString(input.workerId, 'workerId');
+  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const now = input.now ?? new Date().toISOString();
+
+  const intentStr = buildContinueWorkerDispatchIntent({
+    workerId,
+    brief: input.brief,
+    workspaceKind: input.workspaceKind,
+    workspaceCwdRel: input.workspace.cwdRel,
+    keep: input.keep,
+    access: input.access,
+    purpose: input.purpose,
+    model: input.model,
+    thoughtLevel: input.thoughtLevel,
+    mode: input.mode,
+    threadId: input.threadId,
+    sessionKey: input.sessionKey,
+    memoryKey: input.memoryKey,
+    entryPaths: input.entryPaths,
+    imagePaths: input.imagePaths,
+    scope: input.scope,
+    sources: input.sources,
+  });
+
+  return runImmediateTransaction(db, () => {
+    const replayed = replayWorkerDispatchIfExists(db, requestId, intentStr, foldedCwd);
+    if (replayed) return replayed;
+
+    const workerRow = loadV6WorkerRowInTx(db, workerId);
+    if (workerRow.state === 'closed') {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, `Worker ${workerId} 已退役，禁止继续派发。`, {
+        reason: 'worker_retired',
+        details: { workerId },
+      });
+    }
+    if (workerRow.v6.leasedCaseId !== null) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `Worker ${workerId} 已租入协作房间 ${workerRow.v6.leasedCaseId}，禁止房外直派。`,
+        {
+          reason: 'worker_leased',
+          details: { reason: 'worker_leased', workerId, conflictingCaseIds: [workerRow.v6.leasedCaseId] },
+        },
+      );
+    }
+    assertWorkerPhysicallyFreeInTx(db, workerId, workerRow.v6);
+
+    const sole = parseJsonArray<Record<string, unknown>>(workerRow.members_json)[0] ?? {};
+    const effectiveAccess: RunAccess = input.access ?? (sole['access'] === 'write' ? 'write' : 'read');
+    const effectivePurpose =
+      input.purpose ?? (typeof sole['purpose'] === 'string' && sole['purpose'] ? sole['purpose'] : 'consult');
+    const effectiveAdapter = workerRow.v6.adapter;
+    const runId = input.runId ?? `run-${crypto.randomUUID()}`;
+    const sessionKey = normalizeSessionResourceKey(
+      input.sessionKey !== undefined
+        ? input.sessionKey
+        : typeof sole['sessionKey'] === 'string'
+          ? sole['sessionKey']
+          : null,
+      effectiveAdapter,
+    );
+    const memoryKey = normalizeMemoryResourceKey(
+      input.memoryKey !== undefined
+        ? input.memoryKey
+        : typeof sole['memoryKey'] === 'string'
+          ? sole['memoryKey']
+          : null,
+    );
+    const pendingThreadId =
+      typeof input.threadId === 'string' && input.threadId.trim().length > 0
+        ? input.threadId.trim()
+        : null;
+
+    checkSessionAndMemoryConflicts(
+      db,
+      [{ adapter: effectiveAdapter, memberId: 'm1', workerInstanceId: workerId, sessionKey, pendingThreadId, memoryKey }],
+      { currentCaseId: workerId },
+    );
+
+    const wsRow = ensureWorkspaceRow(db, {
+      workspace: input.workspace,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      baseCommit: input.baseCommit ?? null,
+      lifecycleExtra: input.workspaceLifecycleExtra,
+      now,
+    });
+    if (effectiveAccess === 'write') {
+      assertWriteLockAvailable(db, workerId, {
+        workspaceId: wsRow.id,
+        checkoutKey: input.workspace.checkoutKey,
+        checkoutRoot: input.workspace.checkoutRoot,
+        gitProbeAnchor: input.workspace.gitProbeAnchor,
+      });
+    }
+
+    const nextKeep = input.keep === true ? true : workerRow.v6.keep;
+    const nextV6: V6WorkerConfig = {
+      ...workerRow.v6,
+      keep: nextKeep,
+      turnRetireOnClean: input.keep === false,
+    };
+    const nextSegment = workerRow.segment + 1;
+    const nextRevision = workerRow.revision + 1;
+    const prevSnaps = workerRow.config['memberExecutionSnapshots'];
+    const baseSnap =
+      input.executionSnapshot ??
+      (prevSnaps && typeof prevSnaps === 'object' && !Array.isArray(prevSnaps)
+        ? ((prevSnaps as Record<string, unknown>)['m1'] as Readonly<Record<string, unknown>> | undefined)
+        : undefined);
+    const nextConfig: Record<string, unknown> = {
+      ...workerRow.config,
+      v6: nextV6,
+      ...(input.entryPaths !== undefined ? { entryPaths: [...input.entryPaths] } : {}),
+      ...(input.imagePaths !== undefined ? { imagePaths: [...input.imagePaths] } : {}),
+      ...(input.scope !== undefined ? { scope: [...input.scope] } : {}),
+      ...(input.sources !== undefined ? { sources: [...input.sources] } : {}),
+      ...(input.resolvedSources !== undefined ? { resolvedSources: [...input.resolvedSources] } : {}),
+      memberExecutionSnapshots: { m1: { ...(baseSnap ?? {}), workerInstanceId: workerId } },
+    };
+
+    db.prepare(
+      `UPDATE cases
+       SET state = 'running', reason = NULL, segment = ?, revision = ?, config_json = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(nextSegment, nextRevision, JSON.stringify(nextConfig), now, workerId);
+
+    const waitId = `${workerId}.s${nextSegment}`;
+    const receipt = {
+      accepted: true as const,
+      requestId,
+      workerId,
+      caseId: workerId,
+      runId,
+      segment: nextSegment,
+      revision: nextRevision,
+      waitId,
+      keep: nextKeep,
+    };
+    const ctrlRes = db
+      .prepare(
+        `INSERT INTO posts (
+           case_id, segment, kind, from_member, to_members_json,
+           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+         ) VALUES (?, ?, 'control', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      )
+      .run(
+        workerId,
+        nextSegment,
+        requestId,
+        JSON.stringify({
+          action: 'dispatch',
+          mode: 'continue',
+          brief: input.brief,
+          ...(typeof input.keep === 'boolean' ? { keep: input.keep } : {}),
+          canonicalIntent: intentStr,
+          frozenCwd: foldedCwd,
+        }),
+        JSON.stringify(receipt),
+        now,
+      );
+
+    insertRunRow(db, {
+      id: runId,
+      caseId: workerId,
+      segment: nextSegment,
+      triggerPostId: Number(ctrlRes.lastInsertRowid),
+      memberId: 'm1',
+      workspaceId: wsRow.id,
+      adapter: effectiveAdapter,
+      purpose: effectivePurpose,
+      access: effectiveAccess,
+      instanceId,
+      inputJson: JSON.stringify({
+        ...(input.inputPayload ?? {}),
+        brief: input.brief,
+        turnContext: { stage: 'single' },
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
+      }),
+      executionJson: buildWorkerExecutionJson(workerId, baseSnap),
+      bindingJson: pendingThreadId ? JSON.stringify({ pendingThreadId }) : '{}',
+      sessionKey,
+      memoryKey,
+      now,
+    });
+
+    if (effectiveAccess === 'write') {
+      acquireWorkspaceWriteLock(db, {
+        workspaceId: wsRow.id,
+        caseId: workerId,
+        runId,
+        now,
+        workspace: input.workspace,
+        skipPrecheck: true,
+      });
+    }
+    return { ...receipt, replayed: false };
+  });
+}
+
+/** 单事务退役 V6 Worker（校验未租入活房且全仓零未释放 Run，置 state='closed'、清闲置 owner_case_id）。 */
+export function retireWorkerTx(
+  db: SqliteDatabaseLike,
+  input: RetireWorkerInput,
+): RetireWorkerResult {
+  const requestId = requireNonEmptyString(input.requestId, 'requestId');
+  const workerId = requireNonEmptyString(input.workerId, 'workerId');
+  const now = input.now ?? new Date().toISOString();
+  const reason =
+    typeof input.reason === 'string' && input.reason.trim().length > 0
+      ? input.reason.trim()
+      : 'manual_retire';
+  const intentStr = canonicalIntent({ action: 'retire', workerId, reason });
+
+  return runImmediateTransaction(db, () => {
+    const existing = db
+      .prepare(`SELECT id, case_id, segment, payload_json, receipt_json FROM posts WHERE request_id = ?`)
+      .get(requestId) as
+      | { id: number; case_id: string; segment: number; payload_json: string; receipt_json: string }
+      | undefined;
+
+    if (existing) {
+      const payload = parseJsonObject(existing.payload_json);
+      if (payload['action'] !== 'retire' || payload['canonicalIntent'] !== intentStr) {
+        throw new ContractError(
+          ERROR_CODES.REQUEST_CONFLICT,
+          `request_id=${requestId} 已存在但 retire 意图不一致。`,
+          { reason: 'idempotency_mismatch', details: { requestId, existingCaseId: existing.case_id } },
+        );
+      }
+      const r = parseJsonObject(existing.receipt_json);
+      const wid = String(r['workerId'] ?? existing.case_id);
+      return {
+        accepted: true,
+        requestId,
+        workerId: wid,
+        caseId: wid,
+        action: 'retire',
+        state: 'closed',
+        revision: Number(r['revision'] ?? 1),
+        segment: Number(r['segment'] ?? existing.segment),
+        retiredAt: String(r['retiredAt'] ?? now),
+        replayed: true,
+      };
+    }
+
+    const workerRow = loadV6WorkerRowInTx(db, workerId);
+    if (input.expectedRevision !== undefined && workerRow.revision !== input.expectedRevision) {
+      throw new ContractError(
+        ERROR_CODES.STALE_CONTROL,
+        `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${workerRow.revision}。`,
+        {
+          reason: 'revision_mismatch',
+          details: { expectedRevision: input.expectedRevision, actualRevision: workerRow.revision },
+        },
+      );
+    }
+    if (workerRow.state === 'closed') {
+      throw new ContractError(ERROR_CODES.STALE_CONTROL, `Worker ${workerId} 已处于退役状态。`, {
+        reason: 'worker_retired',
+        details: { workerId },
+      });
+    }
+    if (workerRow.v6.leasedCaseId !== null) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `Worker ${workerId} 已租入协作房间 ${workerRow.v6.leasedCaseId}，须先移出或关闭房间再退役。`,
+        {
+          reason: 'worker_leased',
+          details: { reason: 'worker_leased', workerId, conflictingCaseIds: [workerRow.v6.leasedCaseId] },
+        },
+      );
+    }
+    assertWorkerPhysicallyFreeInTx(db, workerId, workerRow.v6);
+
+    const nextRevision = workerRow.revision + 1;
+    const nextV6: V6WorkerConfig = {
+      ...workerRow.v6,
+      turnRetireOnClean: false,
+      retiredAt: now,
+      retireReason: reason,
+    };
+    db.prepare(
+      `UPDATE cases
+       SET state = 'closed', reason = ?, revision = ?, config_json = ?, updated_at = ?, closed_at = ?
+       WHERE id = ?`,
+    ).run(reason, nextRevision, JSON.stringify({ ...workerRow.config, v6: nextV6 }), now, now, workerId);
+
+    db.prepare(
+      `UPDATE workspaces
+       SET owner_case_id = NULL, updated_at = ?
+       WHERE owner_case_id = ? AND writer_run_id IS NULL`,
+    ).run(now, workerId);
+
+    const receipt = {
+      accepted: true as const,
+      requestId,
+      workerId,
+      caseId: workerId,
+      action: 'retire' as const,
+      state: 'closed' as const,
+      revision: nextRevision,
+      segment: workerRow.segment,
+      retiredAt: now,
+    };
+    db.prepare(
+      `INSERT INTO posts (
+         case_id, segment, kind, from_member, to_members_json,
+         ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+       ) VALUES (?, ?, 'control', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+    ).run(
+      workerId,
+      workerRow.segment,
+      requestId,
+      JSON.stringify({ action: 'retire', canonicalIntent: intentStr, reason }),
+      JSON.stringify(receipt),
+      now,
+    );
+
+    return { ...receipt, replayed: false };
+  });
+}

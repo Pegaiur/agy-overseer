@@ -198,9 +198,22 @@ export function startCaseTx(
       typeof input.threadId === 'string' && input.threadId.trim().length > 0
         ? input.threadId.trim()
         : null;
+    const snapWorkerInstanceId =
+      typeof input.executionSnapshot?.['workerInstanceId'] === 'string' &&
+      input.executionSnapshot['workerInstanceId'].trim().length > 0
+        ? input.executionSnapshot['workerInstanceId'].trim()
+        : null;
     checkSessionAndMemoryConflicts(
       db,
-      [{ adapter: input.adapter, sessionKey, pendingThreadId, memoryKey }],
+      [
+        {
+          adapter: input.adapter,
+          ...(snapWorkerInstanceId ? { workerInstanceId: snapWorkerInstanceId } : {}),
+          sessionKey,
+          pendingThreadId,
+          memoryKey,
+        },
+      ],
       { currentCaseId: caseId },
     );
 
@@ -440,6 +453,7 @@ export function reserveKeysTx(
     readonly replaceSessionKey?: boolean;
     readonly memoryKey?: string | null;
     readonly pendingThreadId?: string | null;
+    readonly workerInstanceId?: string | null;
     readonly bindingPatch?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   },
@@ -453,9 +467,25 @@ export function reserveKeysTx(
       typeof input.pendingThreadId === 'string' && input.pendingThreadId.trim().length > 0
         ? input.pendingThreadId.trim()
         : null;
+    const rowExecWorkerId = parseJsonObject(row.execution_json)['workerInstanceId'];
+    const effectiveWorkerInstanceId =
+      typeof input.workerInstanceId === 'string' && input.workerInstanceId.trim().length > 0
+        ? input.workerInstanceId.trim()
+        : typeof rowExecWorkerId === 'string' && rowExecWorkerId.trim().length > 0
+          ? rowExecWorkerId.trim()
+          : null;
     checkSessionAndMemoryConflicts(
       db,
-      [{ adapter: row.adapter, memberId: row.member_id, sessionKey, pendingThreadId, memoryKey }],
+      [
+        {
+          adapter: row.adapter,
+          memberId: row.member_id,
+          workerInstanceId: effectiveWorkerInstanceId,
+          sessionKey,
+          pendingThreadId,
+          memoryKey,
+        },
+      ],
       { currentCaseId: row.case_id, excludeRunId: row.id },
     );
 

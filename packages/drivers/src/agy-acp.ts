@@ -83,21 +83,35 @@ export interface AgyAcpDriverOptions {
   readonly platform?: NodeJS.Platform;
 }
 
-/** 计算持久 AGY 会话目录：`<realpath(baseTempDir)>/gemini-case-<caseId>-m<slot>`（展开 Windows 8.3 短路径）。 */
+/** 计算持久 AGY 会话目录：`<realpath(baseTempDir)>/gemini-case-<caseId>-m<slot>`（展开 Windows 8.3 短路径；解除 1..8 硬截断，支持任意正整数槽位）。 */
 export function computePersistentGeminiDir(
   baseTempDir: string,
   caseId: string,
   memberSlot: number,
 ): string {
   const safeCase = caseId.replace(/[^A-Za-z0-9._-]/g, '_');
-  const slot = Math.max(1, Math.min(8, Math.floor(memberSlot)));
+  const slot = Math.max(1, Math.floor(memberSlot));
   return path.join(realpathSafe(baseTempDir), `gemini-case-${safeCase}-m${slot}`);
 }
 
-/** 计算持久 AGY 会话锁键：`agy-dir:<caseId>:m<slot>`。 */
+/** 计算持久 AGY 会话锁键：`agy-dir:<caseId>:m<slot>`（支持任意正整数槽位）。 */
 export function computePersistentSessionKey(caseId: string, memberSlot: number): string {
-  const slot = Math.max(1, Math.min(8, Math.floor(memberSlot)));
+  const slot = Math.max(1, Math.floor(memberSlot));
   return `agy-dir:${caseId}:m${slot}`;
+}
+
+/** 计算 V6 持久 Worker 锚定 AGY 会话目录：`<realpath(baseTempDir)>/gemini-worker-<safeWorkerId>`。 */
+export function computeWorkerGeminiDir(
+  baseTempDir: string,
+  workerId: string,
+): string {
+  const safeWorker = workerId.replace(/[^A-Za-z0-9._-]/g, '_');
+  return path.join(realpathSafe(baseTempDir), `gemini-worker-${safeWorker}`);
+}
+
+/** 计算 V6 持久 Worker 锚定 AGY 会话锁键：`agy-dir:worker:<workerId>`。 */
+export function computeWorkerSessionKey(workerId: string): string {
+  return `agy-dir:worker:${workerId}`;
 }
 
 /** 计算临时 AGY 会话目录：`<baseTempDir>/gemini-<runId>`。 */
@@ -121,25 +135,96 @@ export function buildAgyAcpArgs(geminiDir: string): readonly string[] {
 /** 兼容别名：指向 @ovsr/platform#spawnManagedProcess（保持 Windows .cmd/.bat 与 POSIX 独立进程组语义完全一致）。 */
 export const spawnAgyProcess = spawnManagedProcess;
 
+type ParsedPersistentSessionKey =
+  | { readonly kind: 'worker'; readonly workerId: string }
+  | { readonly kind: 'case'; readonly caseId: string; readonly slot: number };
+
 function parsePersistentSessionKey(
   sessionKey: string | undefined,
-): { readonly caseId: string; readonly slot: number } | null {
+): ParsedPersistentSessionKey | null {
   if (!sessionKey) return null;
-  const match = /^agy-dir:(.+):m([1-8])$/.exec(sessionKey.trim());
-  if (!match) return null;
-  return { caseId: match[1]!, slot: Number(match[2]!) };
+  const trimmed = sessionKey.trim();
+  const workerMatch = /^agy-dir:worker:([^\s:]+)$/.exec(trimmed);
+  if (workerMatch) {
+    return { kind: 'worker', workerId: workerMatch[1]! };
+  }
+  const caseMatch = /^agy-dir:(.+):m([1-9]\d*)$/.exec(trimmed);
+  if (caseMatch) {
+    return { kind: 'case', caseId: caseMatch[1]!, slot: Number(caseMatch[2]!) };
+  }
+  return null;
 }
 
-function verifyPersistentDirOwnership(input: {
+export function verifyPersistentDirOwnership(input: {
   readonly baseTempDir: string;
   readonly caseId: string;
+  readonly workerInstanceId?: string;
   readonly memberSlot?: number;
+  readonly keepSessionDir?: boolean;
   readonly sessionKey?: string;
   readonly explicitSessionDir?: string;
   readonly platform: NodeJS.Platform;
 }): { readonly ok: true; readonly geminiDir: string; readonly sessionKey?: string } | { readonly ok: false; readonly message: string } {
   const parsedKey = parsePersistentSessionKey(input.sessionKey);
-  if (parsedKey) {
+  const trimmedWorkerId =
+    typeof input.workerInstanceId === 'string' && input.workerInstanceId.trim().length > 0
+      ? input.workerInstanceId.trim()
+      : undefined;
+  const realBaseTemp = realpathSafe(input.baseTempDir);
+
+  const checkNotSymlinkAndMatches = (
+    candidatePath: string,
+    expectedPhysical: string,
+    label: string,
+  ): { readonly ok: true } | { readonly ok: false; readonly message: string } => {
+    if (fs.existsSync(candidatePath)) {
+      try {
+        if (fs.lstatSync(candidatePath).isSymbolicLink()) {
+          return {
+            ok: false,
+            message: `${label}不得为符号链接或目录联接点（Junction）：${candidatePath}`,
+          };
+        }
+      } catch {
+        // 交由下方 realpathSafe 继续核验
+      }
+    }
+    const realCandidate = realpathSafe(candidatePath);
+    if (foldPathKey(realCandidate, input.platform) !== foldPathKey(expectedPhysical, input.platform)) {
+      return {
+        ok: false,
+        message: `${label}真实路径（${realCandidate}）与预期物理目录（${expectedPhysical}）归属不符。`,
+      };
+    }
+    return { ok: true };
+  };
+
+  // 分支 1：V6 持久 Worker 锚定目录（agy-dir:worker:<workerId> 或 keepSessionDir + workerInstanceId）
+  if (parsedKey?.kind === 'worker') {
+    const expectedWorkerId =
+      trimmedWorkerId ?? (input.caseId === parsedKey.workerId ? input.caseId : undefined);
+    if (!expectedWorkerId || parsedKey.workerId !== expectedWorkerId) {
+      return {
+        ok: false,
+        message: `Worker 持久锁键 ${input.sessionKey} 归属 ${parsedKey.workerId}，与当前实例 ${expectedWorkerId ?? input.caseId} 不一致。`,
+      };
+    }
+    const safeWorker = expectedWorkerId.replace(/[^A-Za-z0-9._-]/g, '_');
+    const expectedPhysical = path.join(realBaseTemp, `gemini-worker-${safeWorker}`);
+    const candidatePath =
+      typeof input.explicitSessionDir === 'string' && input.explicitSessionDir.trim().length > 0
+        ? path.resolve(input.explicitSessionDir)
+        : expectedPhysical;
+    const checked = checkNotSymlinkAndMatches(candidatePath, expectedPhysical, 'Worker 持久目录');
+    if (!checked.ok) return checked;
+    return {
+      ok: true,
+      geminiDir: expectedPhysical,
+      sessionKey: computeWorkerSessionKey(expectedWorkerId),
+    };
+  }
+
+  if (parsedKey?.kind === 'case') {
     if (parsedKey.caseId !== input.caseId) {
       return {
         ok: false,
@@ -154,7 +239,7 @@ function verifyPersistentDirOwnership(input: {
     }
   }
 
-  const expectedSlot = input.memberSlot ?? parsedKey?.slot;
+  const expectedSlot = input.memberSlot ?? (parsedKey?.kind === 'case' ? parsedKey.slot : undefined);
   const effectiveSessionKey =
     typeof input.sessionKey === 'string' && input.sessionKey.trim().length > 0
       ? input.sessionKey.trim()
@@ -162,7 +247,6 @@ function verifyPersistentDirOwnership(input: {
         ? computePersistentSessionKey(input.caseId, expectedSlot)
         : undefined;
 
-  const realBaseTemp = realpathSafe(input.baseTempDir);
   const safeCase = input.caseId.replace(/[^A-Za-z0-9._-]/g, '_');
 
   if (expectedSlot !== undefined) {
@@ -172,28 +256,22 @@ function verifyPersistentDirOwnership(input: {
       typeof input.explicitSessionDir === 'string' && input.explicitSessionDir.trim().length > 0
         ? path.resolve(input.explicitSessionDir)
         : expectedPhysical;
-
-    if (fs.existsSync(candidatePath)) {
-      try {
-        if (fs.lstatSync(candidatePath).isSymbolicLink()) {
-          return {
-            ok: false,
-            message: `持久目录不得为符号链接或目录联接点（Junction）：${candidatePath}`,
-          };
-        }
-      } catch {
-        // 交由下方 realpathSafe 继续核验
-      }
-    }
-
-    const realCandidate = realpathSafe(candidatePath);
-    if (foldPathKey(realCandidate, input.platform) !== foldPathKey(expectedPhysical, input.platform)) {
-      return {
-        ok: false,
-        message: `持久目录真实路径（${realCandidate}）与成员槽位预期物理目录（${expectedPhysical}）归属不符。`,
-      };
-    }
+    const checked = checkNotSymlinkAndMatches(candidatePath, expectedPhysical, '持久目录');
+    if (!checked.ok) return checked;
     return { ok: true, geminiDir: expectedPhysical, sessionKey: effectiveSessionKey };
+  }
+
+  // 分支 2：无槽位且携带 workerInstanceId 的显式持久运行（自动锚定 gemini-worker-<workerId>）
+  if (trimmedWorkerId && input.keepSessionDir === true && !input.explicitSessionDir) {
+    const safeWorker = trimmedWorkerId.replace(/[^A-Za-z0-9._-]/g, '_');
+    const expectedPhysical = path.join(realBaseTemp, `gemini-worker-${safeWorker}`);
+    const checked = checkNotSymlinkAndMatches(expectedPhysical, expectedPhysical, 'Worker 持久目录');
+    if (!checked.ok) return checked;
+    return {
+      ok: true,
+      geminiDir: expectedPhysical,
+      sessionKey: effectiveSessionKey ?? computeWorkerSessionKey(trimmedWorkerId),
+    };
   }
 
   if (typeof input.explicitSessionDir === 'string' && input.explicitSessionDir.trim().length > 0) {
@@ -212,12 +290,23 @@ function verifyPersistentDirOwnership(input: {
     }
     const resolvedExplicit = realpathSafe(absExplicit);
     const base = path.basename(resolvedExplicit);
-    const caseMatch = /^gemini-case-(.+)-m([1-8])$/.exec(base);
+    const caseMatch = /^gemini-case-(.+)-m([1-9]\d*)$/.exec(base);
     if (caseMatch && caseMatch[1] !== safeCase) {
       return {
         ok: false,
         message: `sessionDir（${base}）归属其他 Case，拒绝跨 Case 复用。`,
       };
+    }
+    const workerDirMatch = /^gemini-worker-(.+)$/.exec(base);
+    if (workerDirMatch) {
+      const ownerId = trimmedWorkerId ?? input.caseId;
+      const safeOwner = ownerId.replace(/[^A-Za-z0-9._-]/g, '_');
+      if (workerDirMatch[1] !== safeOwner) {
+        return {
+          ok: false,
+          message: `sessionDir（${base}）归属其他 Worker，拒绝跨 Worker 复用。`,
+        };
+      }
     }
     return { ok: true, geminiDir: resolvedExplicit, sessionKey: effectiveSessionKey };
   }
@@ -351,7 +440,9 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
       const ownership = verifyPersistentDirOwnership({
         baseTempDir,
         caseId: context.caseId,
+        workerInstanceId: context.workerInstanceId,
         memberSlot: context.memberSlot,
+        keepSessionDir: context.keepSessionDir,
         sessionKey: context.sessionKey,
         explicitSessionDir,
         platform,

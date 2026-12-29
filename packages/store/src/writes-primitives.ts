@@ -16,6 +16,7 @@ import {
 import { isStopEvidenceSettled } from '@ovsr/platform';
 import {
   mergePatchObject,
+  parseJsonArray,
   parseJsonObject,
   type SqliteDatabaseLike,
 } from './db-types.ts';
@@ -543,17 +544,51 @@ export function assertTargetMembersNotBusy(
   );
 }
 
-/** 解析建案冻结的成员执行快照 JSON；优先使用显式快照，其次查 config_json.memberExecutionSnapshots。 */
+/**
+ * 解析建案冻结的成员执行快照 JSON：
+ * - 优先使用显式快照，其次查 config_json.memberExecutionSnapshots；
+ * - 若成员或 Case 绑定 V6 workerInstanceId，则无条件写入 execution_json.workerInstanceId（严禁退落 {}）。
+ */
 export function resolveFrozenMemberSnapshotJson(
   configJson: string | undefined,
   memberId: string,
   explicit?: Readonly<Record<string, unknown>>,
+  options?: {
+    readonly membersJson?: string;
+    readonly workerInstanceId?: string | null;
+    readonly caseId?: string;
+  },
 ): string {
-  if (explicit) return JSON.stringify(explicit);
-  const snaps = parseJsonObject(configJson)['memberExecutionSnapshots'];
-  if (snaps && typeof snaps === 'object' && !Array.isArray(snaps)) {
-    const found = (snaps as Record<string, unknown>)[memberId];
-    if (found && typeof found === 'object') return JSON.stringify(found);
+  const cfg = parseJsonObject(configJson);
+  let base: Record<string, unknown> | undefined;
+  if (explicit) {
+    base = { ...explicit };
+  } else {
+    const snaps = cfg['memberExecutionSnapshots'];
+    if (snaps && typeof snaps === 'object' && !Array.isArray(snaps)) {
+      const found = (snaps as Record<string, unknown>)[memberId];
+      if (found && typeof found === 'object' && !Array.isArray(found)) {
+        base = { ...(found as Record<string, unknown>) };
+      }
+    }
   }
-  return '{}';
+
+  let workerInstanceId =
+    nonEmptyString(options?.workerInstanceId) ?? nonEmptyString(base?.['workerInstanceId']);
+  if (!workerInstanceId && options?.membersJson) {
+    const members = parseJsonArray<Record<string, unknown>>(options.membersJson);
+    const matched = members.find((m) => m['id'] === memberId);
+    workerInstanceId = nonEmptyString(matched?.['workerInstanceId']);
+  }
+  if (!workerInstanceId && options?.caseId) {
+    const rawV6 = cfg['v6'];
+    if (rawV6 && typeof rawV6 === 'object' && !Array.isArray(rawV6) && (rawV6 as Record<string, unknown>)['kind'] === 'worker') {
+      workerInstanceId = options.caseId;
+    }
+  }
+
+  if (workerInstanceId) {
+    return JSON.stringify({ ...(base ?? {}), workerInstanceId });
+  }
+  return base ? JSON.stringify(base) : '{}';
 }

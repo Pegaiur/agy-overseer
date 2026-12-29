@@ -6,6 +6,8 @@ import {
   buildProtocolExitFact,
   canonicalIntent,
   classifyExitReason,
+  isActiveRunStatus,
+  isV6WorkerCaseConfig,
   normalizeExitReasonToken,
   type CaseState,
   type CaseTemplate,
@@ -19,7 +21,7 @@ import {
 } from './db-types.ts';
 import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
+import { releaseAllRoomWorkerLeasesInTx } from './writes-worker.ts';
 
 export interface PauseCaseInput {
   readonly requestId: string;
@@ -245,6 +247,21 @@ export function closeCaseTx(
     if (!caseRow) {
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`);
     }
+    const caseConfig = parseJsonObject(caseRow.config_json);
+    const rawV6 = caseConfig['v6'];
+    const isV6Worker =
+      isV6WorkerCaseConfig(caseConfig) ||
+      (rawV6 !== null &&
+        typeof rawV6 === 'object' &&
+        !Array.isArray(rawV6) &&
+        (rawV6 as Record<string, unknown>)['kind'] === 'worker');
+    if (isV6Worker) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `目标 ${caseId} 为 V6 Worker 实例，请改用 retire（retireWorkerTx）执行退役，禁止调用 closeCase。`,
+        { reason: 'use_retire_for_worker', details: { workerId: caseId } },
+      );
+    }
     if (input.expectedRevision !== undefined && caseRow.revision !== input.expectedRevision) {
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
@@ -261,33 +278,48 @@ export function closeCaseTx(
       });
     }
 
-    // 保留 Wave 1 single 模板的在途 Run 护栏；多成员模板遵循 §4.1（非 closed 允许直接关闭，不主动杀进程）
-    if (caseRow.template === 'single') {
-      const activeRuns = db
-        .prepare(
-          `SELECT id FROM runs WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')`,
-        )
-        .all(caseId) as Array<{ id: string }>;
-      if (activeRuns.length > 0) {
+    // 全房统一物理占用核查（彻底封堵 case-78df606f：覆盖在途与未释放 unknown 及历史异常未释放孤儿）
+    const unreleasedRuns = db
+      .prepare(
+        `SELECT id, status, member_id
+         FROM runs
+         WHERE case_id = ? AND released_at IS NULL
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(caseId) as Array<{ id: string; status: string; member_id: string }>;
+
+    if (unreleasedRuns.length > 0) {
+      const activeRunIds = unreleasedRuns
+        .filter((r) => isActiveRunStatus(r.status))
+        .map((r) => r.id);
+      const unresolvedRunIds = unreleasedRuns
+        .filter((r) => !isActiveRunStatus(r.status))
+        .map((r) => r.id);
+      if (activeRunIds.length > 0) {
         throw new ContractError(
-          ERROR_CODES.STALE_CONTROL,
-          `Case ${caseId} 仍有活跃运行未结束，禁止直接关闭；请先停止。`,
+          ERROR_CODES.BUSY,
+          `Case ${caseId} 仍有活跃运行未结束，禁止直接关闭；请先停止并等待停稳。`,
           {
             reason: 'case_has_active_runs',
-            details: { conflictingRunIds: activeRuns.map((r) => r.id) },
+            details: {
+              reason: 'case_has_active_runs',
+              conflictingRunIds: activeRunIds,
+              next: 'wait',
+              ...(unresolvedRunIds.length > 0 ? { unresolvedRunIds } : {}),
+            },
           },
         );
       }
-    }
-
-    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, caseId);
-    if (unresolvedRunIds.length > 0) {
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
-        `Case ${caseId} 存在未释放的 unknown 运行占位，必须先显式 release。`,
+        `Case ${caseId} 存在未释放的运行占位（unknown 或遗留未释放行），必须先显式 release。`,
         {
           reason: 'unresolved_runs',
-          details: { unresolvedRunIds },
+          details: {
+            reason: 'unresolved_runs',
+            unresolvedRunIds,
+            next: 'release',
+          },
         },
       );
     }
@@ -390,6 +422,9 @@ export function closeCaseTx(
        SET state = 'closed', reason = ?, revision = ?, current_v = ?, updated_at = ?, closed_at = ?
        WHERE id = ?`,
     ).run(reason, nextRevision, nextCurrentV, now, now, caseId);
+
+    // 原子归还本房全部借入持久 Worker 的 0..1 租约（不删除其 AGY 目录，保留 participatedCaseIds）
+    releaseAllRoomWorkerLeasesInTx(db, caseId, now);
 
     db.prepare(
       `UPDATE workspaces

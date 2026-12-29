@@ -49,6 +49,11 @@ import type {
   queryRunDetailView,
   queryRunStatusView,
 } from './queries-views.ts';
+import type {
+  QueryWorkersViewOptions,
+  WorkerRunHistoryEntry,
+  WorkersViewResult,
+} from './queries-workers.ts';
 import type { FreezeCaseSourcesInput } from './source-freeze.ts';
 import type {
   BlindVisibilityContext,
@@ -78,8 +83,21 @@ import type {
   ReserveStopResult,
 } from './writes-control.ts';
 import type { ResumeCaseInput, ResumeCaseResult } from './writes-resume.ts';
+import type {
+  OpenV6RoomInput,
+  OpenV6RoomResult,
+  StepV6RoomInput,
+  StepV6RoomResult,
+} from './writes-case-step.ts';
 import type { CommitSettlementInput } from './writes-settle.ts';
 import type { StartCaseInput } from './writes-start-run.ts';
+import type {
+  ContinueWorkerDispatchInput,
+  CreateWorkerDispatchInput,
+  RetireWorkerInput,
+  RetireWorkerResult,
+  WorkerDispatchResult,
+} from './writes-worker.ts';
 
 export interface StoreHandle extends StorePort {
   readonly dbPath: string;
@@ -94,6 +112,7 @@ export interface StoreHandle extends StorePort {
     readonly replaceSessionKey?: boolean;
     readonly memoryKey?: string | null;
     readonly pendingThreadId?: string | null;
+    readonly workerInstanceId?: string | null;
     readonly bindingPatch?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   }): void;
@@ -154,6 +173,11 @@ export interface StoreHandle extends StorePort {
     readonly currentV?: number;
   };
   startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult;
+  createWorkerDispatch(input: CreateWorkerDispatchInput): WorkerDispatchResult;
+  continueWorkerDispatch(input: ContinueWorkerDispatchInput): WorkerDispatchResult;
+  retireWorker(input: RetireWorkerInput): RetireWorkerResult;
+  openV6Room(input: OpenV6RoomInput): OpenV6RoomResult;
+  stepV6Room(input: StepV6RoomInput): StepV6RoomResult;
   resumeCase(input: ResumeCaseInput): ResumeCaseResult;
   reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult;
   reserveInlinePeerAsk(input: ReserveInlinePeerAskInput): ReserveInlinePeerAskResult;
@@ -193,6 +217,11 @@ export interface StoreHandle extends StorePort {
   queryCaseStatusView(caseId: string): CaseStatusView | null;
   queryCaseDetailView(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
   queryProjectsView(options?: Parameters<typeof queryProjectsView>[1]): ReturnType<typeof queryProjectsView>;
+  queryWorkersView(options?: QueryWorkersViewOptions): WorkersViewResult;
+  queryWorkerRunHistory(
+    workerId: string,
+    options?: { readonly limit?: number },
+  ): readonly WorkerRunHistoryEntry[];
   queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult;
   queryRequestView(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
   queryReconcileTarget(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryReconcileTargetRead>;

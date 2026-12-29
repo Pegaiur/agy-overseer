@@ -234,6 +234,9 @@ export interface RunStatusSnapshotPort {
   readonly updatedAt: string;
   readonly endedAt: string | null;
   readonly releasedAt: string | null;
+  /** V6 独立 Worker 运行联读字段（仅归属 V6 Worker 行时填充）。 */
+  readonly workerId?: string;
+  readonly workerRevision?: number;
   readonly hidden?: boolean;
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;
@@ -366,6 +369,7 @@ export interface StorePort {
     readonly replaceSessionKey?: boolean;
     readonly memoryKey?: string | null;
     readonly pendingThreadId?: string | null;
+    readonly workerInstanceId?: string | null;
     readonly bindingPatch?: Readonly<Record<string, unknown>>;
   }): void;
   updateRunBinding(input: {
@@ -410,6 +414,7 @@ export interface StorePort {
     readonly requestId: string;
     readonly runId?: string;
     readonly caseId?: string;
+    readonly workerId?: string;
     readonly expectedRevision?: number;
     readonly reason?: string;
   }): StoreReserveStopPortResult;
@@ -532,6 +537,8 @@ export interface DriverStartContextPort extends TurnContext {
   readonly expectedBlindTitle?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
   readonly workerId?: string;
+  /** V6 运行期 Worker 实例 ID（wrk-<uuid>），用于 AGY Worker 持久目录归属校验与跨房会话链。 */
+  readonly workerInstanceId?: string;
   /** Hermes 驱动扩展字段（可选，向后兼容）。 */
   readonly hermesHome?: string;
   readonly hermes?: {

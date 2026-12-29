@@ -604,7 +604,7 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
     assert.equal(kRes.reservedRunIds.length, 2);
     assert.equal(store.queryRunDetail(kRes.reservedRunIds[0]!)?.sessionKey, null);
 
-    // 6. P2#9：多成员 Case（consult）在途 Run 期间允许直接 pause 与 close（不杀进程）；single 保持既有在途护栏
+    // 6. V6 全房物理占用闭合（封堵 case-78df606f）：多成员 Case 存在在途 Run 时 pause 暂不杀进程，但 close 一律拒收 BUSY/case_has_active_runs，待全部 Run 停稳释放后方可闭案
     const ws6 = makeWs('C:/RepoR3MultiCtrl');
     const mc = store.startCase({
       requestId: 'r3-mc-start',
@@ -616,16 +616,35 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
       planInput: {
         template: 'consult',
         protocolVersion: PROTOCOL_VERSION,
-        brief: '多成员在途 pause/close',
+        brief: '多成员在途 pause/close 封堵校验',
         members: [{ id: 'm1', workerId: 'agy-acp' }, { id: 'm2', workerId: 'codex-gpt' }],
       },
     });
     const mcPaused = store.pauseCase({ requestId: 'r3-mc-pause', caseId: mc.caseId, expectedRevision: 1 });
     assert.equal(mcPaused.state, 'waiting');
     assert.equal(store.queryRunStatus(mc.runIds[0]!)?.status, 'starting', 'pause 不主动杀进程');
-    const mcClosed = store.closeCase({ requestId: 'r3-mc-close', caseId: mc.caseId, expectedRevision: mcPaused.revision });
+    assert.throws(
+      () => store.closeCase({ requestId: 'r3-mc-close-blocked', caseId: mc.caseId, expectedRevision: mcPaused.revision }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.BUSY &&
+        err.reason === 'case_has_active_runs',
+      '存在在途 Run 时多成员 Case 亦严禁直接 close（封堵 case-78df606f）',
+    );
+    for (const rid of mc.runIds) {
+      store.settleRunAndAdvanceWithSavepoint({
+        runId: rid,
+        instanceId: 'sc-1',
+        status: 'cancelled',
+        reason: 'cancelled_before_send',
+      });
+    }
+    const mcClosed = store.closeCase({
+      requestId: 'r3-mc-close',
+      caseId: mc.caseId,
+      expectedRevision: store.queryCaseStatus(mc.caseId)!.revision,
+    });
     assert.equal(mcClosed.state, 'closed');
-    assert.equal(store.queryRunStatus(mc.runIds[0]!)?.status, 'starting', 'close 不主动杀进程');
   } finally {
     store.close();
   }

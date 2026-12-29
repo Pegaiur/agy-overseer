@@ -225,6 +225,7 @@ export function startMultiMemberCaseTx(
         member: m,
         memberId: m.id,
         adapter: m.adapter,
+        workerInstanceId: m.workerInstanceId ?? null,
         runId: typeof explicitRunId === 'string' && explicitRunId.length > 0 ? explicitRunId : `run-${crypto.randomUUID()}`,
         access,
         purpose,
@@ -242,6 +243,7 @@ export function startMultiMemberCaseTx(
       .map((m) => ({
         memberId: m.id,
         adapter: m.adapter,
+        workerInstanceId: m.workerInstanceId ?? null,
         sessionKey: normalizeSessionResourceKey(m.sessionKey, m.adapter),
         pendingThreadId:
           m.adapter === 'codex-gpt' && m.ephemeralTriState !== 'ephemeral' && typeof m.threadId === 'string' && m.threadId.trim().length > 0
@@ -460,12 +462,17 @@ export function startMultiMemberCaseTx(
               : undefined;
       const runInputPayload: Record<string, unknown> = {
         brief: plan.brief,
+        rosterRevision: 1,
         turnContext,
         ephemeralTriState: effectiveEphTri,
         ...(resolvedEphFlag !== undefined ? { ephemeral: resolvedEphFlag } : {}),
         ...(spec.member.threadId ? { threadId: spec.member.threadId } : {}),
       };
-      const execJson = spec.executionSnapshot ? JSON.stringify(spec.executionSnapshot) : '{}';
+      const execJson = spec.member.workerInstanceId
+        ? JSON.stringify({ ...(spec.executionSnapshot ?? {}), workerInstanceId: spec.member.workerInstanceId })
+        : spec.executionSnapshot
+          ? JSON.stringify(spec.executionSnapshot)
+          : '{}';
       const initBindingJson = spec.pendingThreadId
         ? JSON.stringify({ pendingThreadId: spec.pendingThreadId })
         : '{}';

@@ -8,7 +8,9 @@ import type { OvsrActionParseResult } from './ovsr-action-validate.ts';
 
 export {
   decideSalonTurn,
+  isMessageClearingControlPost,
   reconstructSalonRoundVotes,
+  type ControlPostMessageCheckLike,
   type SalonRoundReplyRecord,
   type SalonTurnDecision,
 } from './salon-decisions.ts';

@@ -227,6 +227,8 @@ function resolveTurnSessionLifespan(params: {
   readonly isSelfOnly?: boolean;
   readonly explicitReviewRetry: boolean;
   readonly retention: CaseRetention;
+  readonly isBorrowedPersistentWorker?: boolean;
+  readonly v6Keep?: boolean;
   readonly codexIndependentReview?: boolean;
   readonly planIndependentReview: boolean;
   readonly runEphemeral?: boolean | null;
@@ -250,8 +252,11 @@ function resolveTurnSessionLifespan(params: {
     isSelfOnly = false,
     explicitReviewRetry,
     retention,
+    isBorrowedPersistentWorker = false,
+    v6Keep = false,
   } = params;
   const isAskReply = isInlineChild || via === 'ask_reply';
+  const isBorrowedNonInline = isBorrowedPersistentWorker && !isInlineChild && !blindIsolated;
 
   // self_only 同席增量复核仅在支持自动复用的驱动（agy-acp / codex-gpt）上走 persistent_reuse，不按盲审隔离重开新轮
   if (isSelfOnly) {
@@ -275,17 +280,18 @@ function resolveTurnSessionLifespan(params: {
   }
 
   if (adapter === CODEX_ADAPTER_ID) {
-    const codexRetryFlag = explicitReviewRetry || (stage === 'review' && !blindIsolated);
+    const codexRetryFlag =
+      explicitReviewRetry || (stage === 'review' && !blindIsolated && !isBorrowedNonInline);
     const codexPolicy = resolveCodexEphemeralPolicy({
       adapter: CODEX_ADAPTER_ID,
       template,
       stage,
       via: via ?? (isInlineChild ? 'ask_reply' : undefined),
-      independentReview: params.codexIndependentReview,
+      independentReview: isBorrowedNonInline ? false : params.codexIndependentReview,
       explicitReviewRetry: codexRetryFlag,
       triggerPost: params.triggerPost ?? null,
       runInput: {
-        ephemeral: params.runEphemeral,
+        ephemeral: isBorrowedNonInline ? false : params.runEphemeral,
         threadId: params.runThreadId,
         explicitReviewRetry: codexRetryFlag,
       },
@@ -295,8 +301,10 @@ function resolveTurnSessionLifespan(params: {
         codexDefaultEphemeral: params.codexDefaultEphemeral,
         independentReview: params.planIndependentReview,
         retention,
+        ...(v6Keep ? { v6Keep: true } : {}),
       },
       hasPriorPersistentHistory: params.hasPriorPersistentHistory,
+      ...(isBorrowedNonInline ? { isBorrowedPersistentWorker: true } : {}),
     });
     const sessionLifespan: TurnSessionLifespan = codexPolicy.ephemeral
       ? 'ephemeral'
@@ -306,6 +314,9 @@ function resolveTurnSessionLifespan(params: {
     return { sessionLifespan, codexPolicy };
   }
 
+  if (isBorrowedNonInline) {
+    return { sessionLifespan: 'persistent_reuse' };
+  }
   if (isAskReply) {
     return { sessionLifespan: 'ephemeral' };
   }
@@ -336,7 +347,9 @@ function resolveTurnSessionLifespan(params: {
     };
   }
   if (template === 'single') {
-    return { sessionLifespan: retention === 'standby' ? 'persistent_reuse' : 'ephemeral' };
+    return {
+      sessionLifespan: retention === 'standby' || v6Keep ? 'persistent_reuse' : 'ephemeral',
+    };
   }
   return { sessionLifespan: 'persistent_reuse' };
 }
@@ -438,9 +451,11 @@ export function compileInitialTurnSpec(
       blindIsolated,
       explicitReviewRetry: false,
       retention,
+      isBorrowedPersistentWorker: m?.seatKind === 'borrowed',
       codexIndependentReview: stage === 'consult' ? blindIsolated : undefined,
       planIndependentReview: plan.independentReview,
-      runEphemeral: triStateToOptionalBool(m?.ephemeralTriState),
+      runEphemeral:
+        m?.seatKind === 'borrowed' ? false : triStateToOptionalBool(m?.ephemeralTriState),
       runThreadId: m?.threadId ?? null,
       caseEphemeral,
       caseThreadId: plan.threadId ?? null,
@@ -566,12 +581,16 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
 
   const blindIsolated =
     !isSelfOnly && !isAskReply && (isFormalReview || stage === 'salon_blind' || isConsultBlind);
-  const forceIndependentSession = isAskReply || blindIsolated;
+  const isBorrowedPersistentWorker =
+    input.isBorrowedPersistentWorker === true || member?.seatKind === 'borrowed';
+  const isBorrowedNonInline = isBorrowedPersistentWorker && !isInlineChild && !blindIsolated;
+  const forceIndependentSession = blindIsolated || (isAskReply && !isBorrowedNonInline);
 
   const effectiveAdapter = input.adapter ?? member?.adapter;
   const hasPriorHistory = input.hasPriorPersistentHistory === true;
-  const resolvedRunEphemeral =
-    input.runEphemeral !== undefined
+  const resolvedRunEphemeral = isBorrowedNonInline
+    ? false
+    : input.runEphemeral !== undefined
       ? input.runEphemeral
       : triStateToOptionalBool(member?.ephemeralTriState);
   const resolvedRunThreadId =
@@ -608,6 +627,8 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
     isSelfOnly,
     explicitReviewRetry: input.explicitReviewRetry === true,
     retention,
+    isBorrowedPersistentWorker: isBorrowedNonInline,
+    v6Keep: input.v6Keep === true,
     codexIndependentReview,
     planIndependentReview,
     runEphemeral: resolvedRunEphemeral,
@@ -621,8 +642,12 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
 
   const allowSessionResume =
     sessionLifespan === 'persistent_reuse' &&
-    (template !== 'single' || retention === 'standby') &&
-    (isSelfOnly || via === 'ask_return' || via === 'handover' || stage !== 'implement');
+    (template !== 'single' || retention === 'standby' || input.v6Keep === true) &&
+    (isSelfOnly ||
+      isBorrowedNonInline ||
+      via === 'ask_return' ||
+      via === 'handover' ||
+      stage !== 'implement');
 
   let historyVisibility: TurnHistoryVisibility;
   if (input.historyScope === 'self_only') {

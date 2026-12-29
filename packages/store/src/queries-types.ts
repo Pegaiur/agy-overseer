@@ -55,6 +55,9 @@ export interface RunStatusView {
   readonly updatedAt: string;
   readonly endedAt: string | null;
   readonly releasedAt: string | null;
+  /** V6 独立 Worker 运行联读字段（仅归属 V6 Worker 行时填充）。 */
+  readonly workerId?: string;
+  readonly workerRevision?: number;
   readonly hidden?: boolean;
   readonly blindPending?: boolean;
   readonly visibilityReason?: string;

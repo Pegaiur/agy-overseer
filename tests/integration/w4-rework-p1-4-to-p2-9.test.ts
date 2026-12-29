@@ -495,7 +495,7 @@ test('P2-8 & P2-9：single 无 members 入口跨层 sources/config.sourceRunId �
   }
 });
 
-test('P1-6 补充：未收敛在途 salon 经手动 close(reason="salon_converged") 闭案后严禁冒充已收敛来源展开', async () => {
+test('P1-6 补充：在途 salon 禁直闭，且未收敛等待 salon 经手动 close(reason="salon_converged") 闭案后严禁冒充已收敛来源展开', async () => {
   const dir = makeTempDir('ovsr-w4-p1-6-spoof-');
   let releaseP2!: () => void;
   const p2Gate = new Promise<void>((resolve) => {
@@ -507,7 +507,7 @@ test('P1-6 补充：未收敛在途 salon 经手动 close(reason="salon_converge
       p2Started = true;
       return {
         delay: p2Gate,
-        reportText: `SPEECH_${meta.memberId}\n\n\`\`\`ovsr-action\n{"action":"complete"}\n\`\`\``,
+        reportText: `SPEECH_${meta.memberId}\n\n\`\`\`ovsr-action\n{"action":"ask_human","question":"需要人类拍板"}\n\`\`\``,
       };
     }
     return { reportText: `SPEECH_${meta.memberId}\n\n\`\`\`ovsr-action\n{"action":"complete"}\n\`\`\`` };
@@ -533,6 +533,33 @@ test('P1-6 补充：未收敛在途 salon 经手动 close(reason="salon_converge
     })) as { caseId: string };
     await waitUntil(() => p2Started);
 
+    // 在途运行存在时直接 close 必须被 BUSY/case_has_active_runs 拦截（封堵 case-78df606f）
+    const revWhileActive = h.store.queryCaseStatus(sl.caseId)!.revision;
+    await assert.rejects(
+      () =>
+        h.service.handleCall({
+          op: 'case',
+          input: {
+            action: 'close',
+            requestId: 'req-p16-spoof-close-active',
+            caseId: sl.caseId,
+            expectedRevision: revWhileActive,
+            reason: 'salon_converged',
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.BUSY &&
+        err.reason === 'case_has_active_runs',
+    );
+
+    // p2 结束于 ask_human（未收敛），此时手动 close(reason="salon_converged") 后仍严禁冒充真实收敛
+    releaseP2();
+    await waitUntil(() => {
+      const st = h.store.queryCaseStatus(sl.caseId);
+      return st?.activeRunCount === 0 && st.state === 'waiting';
+    });
+
     const revBeforeClose = h.store.queryCaseStatus(sl.caseId)!.revision;
     await h.service.handleCall({
       op: 'case',
@@ -544,8 +571,6 @@ test('P1-6 补充：未收敛在途 salon 经手动 close(reason="salon_converge
         reason: 'salon_converged',
       },
     });
-    releaseP2();
-    await waitUntil(() => h.store.queryCaseStatus(sl.caseId)?.activeRunCount === 0);
 
     await assert.rejects(
       () =>

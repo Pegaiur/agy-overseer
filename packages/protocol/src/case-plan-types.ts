@@ -5,6 +5,7 @@ import type { WorkspaceDispatchMode } from './intent.ts';
 import type { NormalizedCaseSourceInput, RawCaseSourceInput } from './sources.ts';
 import type { CaseRetention } from './turn-spec-types.ts';
 import type { EphemeralTriState } from './ui.ts';
+import type { CanAskSpec, V6SeatKind } from './v6-types.ts';
 
 export const PROTOCOL_VERSION = 1 as const;
 
@@ -104,6 +105,11 @@ export interface CompiledCaseMember {
   readonly canAsk: readonly string[];
   readonly canHandover: readonly string[];
   readonly ephemeralTriState: EphemeralTriState;
+  /** V6 持久化席位元数据（仅内部还原承载，不扩大公开 RawCaseMemberInput 白名单）。 */
+  readonly seatKind?: V6SeatKind;
+  readonly slotIndex?: number;
+  readonly workerInstanceId?: string;
+  readonly canAskSpec?: CanAskSpec;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;

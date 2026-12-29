@@ -1,7 +1,7 @@
 // packages/protocol/src/resume-plan-helpers.ts — resolveResumePlan 类型定义与分支验证器（零 node:*、零 DOM）
 
 import type { CompiledCasePlan } from './case-plan-types.ts';
-import type { CaseState, RunAccess } from './domain.ts';
+import type { CaseState } from './domain.ts';
 import { ContractError, ERROR_CODES } from './errors.ts';
 import {
   computeProtocolSuggestedActions,
@@ -10,7 +10,26 @@ import {
 } from './exit-boundary.ts';
 import type { ResumeMessageScope } from './resume-message-scope.ts';
 import type { ResumeHistoryScope, SelfOnlyResumeContext } from './resume-self-only.ts';
-import type { TurnStage, TurnVia } from './turn-context.ts';
+import type { TurnStage } from './turn-context.ts';
+import type {
+  BlockingBlindProjection,
+  BlockingBlindStateKind,
+  IncompleteBlindSolicitHint,
+  LastRunResumeHint,
+  PendingReturnHoldHint,
+  SalonResumeHint,
+  ValidGatherBroadcastRef,
+} from './v6-types.ts';
+
+export type {
+  BlockingBlindProjection,
+  BlockingBlindStateKind,
+  IncompleteBlindSolicitHint,
+  LastRunResumeHint,
+  PendingReturnHoldHint,
+  SalonResumeHint,
+  ValidGatherBroadcastRef,
+} from './v6-types.ts';
 
 export type ResumeNextAction = 'continue' | 'retry' | 'review' | 'rework' | 'publish';
 
@@ -22,65 +41,6 @@ export type ResumePlanKind =
   | 'rework'
   | 'publish'
   | 'salon_next_turn';
-
-export type BlockingBlindStateKind = 'in_flight' | 'ready_to_publish' | 'failed_incomplete';
-
-export interface BlockingBlindProjection {
-  readonly blocked: boolean;
-  readonly state: BlockingBlindStateKind | null;
-  readonly solicitPostId: number | null;
-}
-
-export interface IncompleteBlindSolicitHint {
-  readonly solicitPostId: number;
-  readonly stage: TurnStage;
-  readonly requiredMembers: readonly string[];
-  readonly repliedMembers: readonly string[];
-  readonly missingMembers: readonly string[];
-  readonly deliveryPostId?: number;
-  readonly cycle?: number;
-  readonly round?: number;
-  readonly hasValidReply: boolean;
-}
-
-export interface ValidGatherBroadcastRef {
-  readonly solicitPostId: number;
-  readonly broadcastPostId: number;
-  readonly deliveryPostId: number;
-  readonly kind: 'gather' | 'ask_gather' | string;
-}
-
-export interface LastRunResumeHint {
-  readonly runId: string;
-  readonly memberId: string;
-  readonly access: RunAccess;
-  readonly stage: TurnStage;
-  readonly via?: TurnVia;
-  readonly cycle?: number;
-  readonly round?: number;
-  readonly originMemberId?: string;
-  readonly originAccess?: RunAccess;
-}
-
-export interface SalonResumeHint {
-  readonly currentRound: number;
-  readonly maxSalonTurnRound?: number;
-  readonly lastMemberId?: string;
-  readonly lastSeatIndex?: number;
-  readonly incompleteMemberId?: string;
-  readonly isActionErrorRetry?: boolean;
-  readonly blindPendingUnpublished?: boolean;
-  readonly pendingBlindBroadcastPostId?: number | null;
-}
-
-export interface PendingReturnHoldHint {
-  readonly askPostId: number;
-  readonly askerMemberId: string;
-  readonly access: RunAccess;
-  readonly stage: TurnStage;
-  readonly cycle?: number;
-  readonly round?: number;
-}
 
 export interface ResolveResumePlanInput {
   readonly plan: CompiledCasePlan;

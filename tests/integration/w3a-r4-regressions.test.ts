@@ -150,12 +150,12 @@ test('R4 协议回归：1 空格缩进列表内示例围栏绝不逃逸为批准
   assert.equal(ansRes.round, 2);
 });
 
-test('R4 账本回归：在途闭案写者停稳释放 owner_case_id、stoppedDuringSettlement 交付不标 effective、历史批准不跨段串台、Salon turn 回滚推进下一席与旧 hold 退还', async () => {
+test('R4 账本回归：在途闭案拦截与结算后释放 owner_case_id、stoppedDuringSettlement 交付不标 effective、历史批准不跨段串台、Salon turn 回滚推进下一席与旧 hold 退还', async () => {
   const { dir, dbPath } = makeTempDb('ovsr-w3a-r4-');
   const store = await openStore(dbPath);
   const ws = makeWorkspace(dir);
   try {
-    // A. 在途关闭后写者正常完成 -> owner_case_id 被清除，同检出新写任务不再 BUSY
+    // A. 在途关闭必须被 BUSY/case_has_active_runs 拦截（封堵 case-78df606f）；写者停稳后闭案清除 owner_case_id，同检出新写任务不再 BUSY
     const rl = store.startMultiMemberCase({
       requestId: 'r4-rl-close-1',
       instanceId: 'inst-1',
@@ -172,16 +172,28 @@ test('R4 账本回归：在途闭案写者停稳释放 owner_case_id、stoppedDu
         ],
       },
     });
-    store.closeCase({
-      requestId: 'r4-rl-close-act',
-      caseId: rl.caseId,
-      expectedRevision: rl.revision,
-    });
-    store.settleRunAndAdvanceWithSavepoint({
+    assert.throws(
+      () =>
+        store.closeCase({
+          requestId: 'r4-rl-close-act-blocked',
+          caseId: rl.caseId,
+          expectedRevision: rl.revision,
+        }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.BUSY &&
+        err.reason === 'case_has_active_runs',
+    );
+    const settledRl = store.settleRunAndAdvanceWithSavepoint({
       runId: rl.runIds[0]!,
       instanceId: 'inst-1',
       status: 'completed',
       delivery: { payload: { runId: rl.runIds[0]! } },
+    });
+    store.closeCase({
+      requestId: 'r4-rl-close-act',
+      caseId: rl.caseId,
+      expectedRevision: settledRl.revision,
     });
     const rl2 = store.startMultiMemberCase({
       requestId: 'r4-rl-after-close',

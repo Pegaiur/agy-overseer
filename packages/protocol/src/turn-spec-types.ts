@@ -122,4 +122,8 @@ export interface CompileRunTurnSpecInput {
   readonly historyScope?: 'self_only';
   /** 正交留席策略（W2/W4 缺省恒为 'close'）。 */
   readonly retention?: CaseRetention;
+  /** V6 借入持久 Worker 席位标志（非盲非轮内时免除 forced_ask_reply 与 implement 复用限制并冻结持久态）。 */
+  readonly isBorrowedPersistentWorker?: boolean;
+  /** V6 独立 Worker 持久标志（keep: true 时允许连续复用且默认 Codex 持久）。 */
+  readonly v6Keep?: boolean;
 }

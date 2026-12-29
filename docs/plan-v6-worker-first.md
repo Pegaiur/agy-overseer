@@ -272,13 +272,13 @@
 > **跨波编译连续性铁律**：`tsconfig.node.json` 覆盖全仓 Node 包、脚本与全部测试；因此采用**先增量落地新底座（W1）→ 迁出内部引擎与调用方（W2）→ 原子切换单轨公开工具/守卫/测试并统一清删废弃模块（W3）→ 看板 UI 与活体 Spec 收口（W4）**的严格顺序，保证**每一波提交节点均可独立通过 `pnpm run typecheck`、`pnpm run test:spec` 与对应测试集**（绝不在消费方未迁出前提前删除被引用模块）。每波实施前运行 `pnpm run check:capacity` 预检文件余量，确保全部生产与测试单文件严格 `<= 800` 行；每波均须在自动验证通过且完成独立单盲审查后提交。
 
 ### Wave 1：协议、驱动锚点与存储 Worker-First 增量底座（`@ovsr/protocol` + `@ovsr/drivers` + `@ovsr/store`）
-- [ ] 在 `@ovsr/protocol` 增量落地 V6 核心契约（**本波保留既有 V5 协议模块、不修改 `QUERY_VIEWS` / `QUERY_ALL_KEYS` / 公开 MCP Schema，确保 `protocol.test.ts` 与 `wave1-runtime-hardening.test.ts` 零断裂**）：
+- [x] 在 `@ovsr/protocol` 增量落地 V6 核心契约（**本波保留既有 V5 协议模块、不修改 `QUERY_VIEWS` / `QUERY_ALL_KEYS` / 公开 MCP Schema，确保 `protocol.test.ts` 与 `wave1-runtime-hardening.test.ts` 零断裂**）：
   - 拟新增 `packages/protocol/src/v6-types.ts`（定义 `V6WorkerConfig`、`V6RoomConfig`、`V6RoomPolicy`、`WorkerRuntimeState`、`WorkerInstanceSummary`、`V6SeatSpec`、`CanAskSpec` 及独立盲审/缺卷公共类型，供后续 W3 迁出 `resume-plan-helpers.ts` 依赖）；
   - 拟新增 `packages/protocol/src/step-plan.ts`（单源无猜测 `step` 线性规划：区分 `mutate_only` vs `launch`，覆盖缺卷原 Q 补跑、答复 `ask_human` 恢复原提问者/阶段/写权/周期、新盲审、写后预算耗尽补预算直评 `current_v`、写后重试、返工与公开推进，并按调席后最终目标集校验零借入持久 Worker 进正式盲审；同时提供内部持久化 V6 冻结名册还原助手 `reconstructPlanFromV6Room`，直接消费 `seatKind`/`slotIndex`/`workerInstanceId`/`canAskSpec` 而不扩大公开输入白名单）；
   - 更新 `packages/protocol/src/salon-decisions.ts` 与 `packages/protocol/src/ui.ts`（新增共享 `isMessageClearingControlPost` 并由 `./ui` 纯函数导出）；
   - 更新 `packages/protocol/src/turn-spec.ts`、`packages/protocol/src/turn-spec-types.ts`、`packages/protocol/src/codex-policy.ts`、`packages/protocol/src/ports.ts`（新增 `isBorrowedPersistentWorker` 同步放开 `forced_ask_reply` 与 `implement` 阶段复用限制、冻结借入持久席 `ephemeralTriState: 'persistent'`、`DriverStartContextPort` 增 `workerInstanceId?: string`、`RunStatusView` 增可选 `workerId`/`workerRevision`；**`query-views.ts` 延至 W3 与 `tool-schemas.ts` 原子切换**）。
-- [ ] 扩展 `packages/drivers/src/agy-acp.ts`：新增 `computeWorkerGeminiDir` / `computeWorkerSessionKey` 并在 `verifyPersistentDirOwnership` 同时兼容 `agy-dir:worker:<workerId>` 与既有 `agy-dir:<caseId>:m<slotIndex>`；解除槽位生成/校验正则 `1..8` 硬截断为正整数 `[1-9]\d*`（严守 `realpathSafe` 与防符号链接/Junction）。
-- [ ] 在 `@ovsr/store` 严守 `packages/store/src/schema.ts` 与 `packages/store/src/migrate-v43.ts` 零 DDL 变更：
+- [x] 扩展 `packages/drivers/src/agy-acp.ts`：新增 `computeWorkerGeminiDir` / `computeWorkerSessionKey` 并在 `verifyPersistentDirOwnership` 同时兼容 `agy-dir:worker:<workerId>` 与既有 `agy-dir:<caseId>:m<slotIndex>`；解除槽位生成/校验正则 `1..8` 硬截断为正整数 `[1-9]\d*`（严守 `realpathSafe` 与防符号链接/Junction）。
+- [x] 在 `@ovsr/store` 严守 `packages/store/src/schema.ts` 与 `packages/store/src/migrate-v43.ts` 零 DDL 变更：
   - 拟新增 `packages/store/src/writes-worker.ts`（单事务创建 Worker、按 `workerId` 续问、`retire`、`assertWorkerPhysicallyFreeInTx` 与 `0..1` 租约原子更新）；
   - 拟新增 `packages/store/src/writes-case-step.ts`（单事务 `open` 借入原子建房、单调 `slotIndex` 分配、禁复用 `removedMemberIds`、按 `canAskSpec` 重解析 `canAsk`、递增 `rosterRevision`、以及 `step` 四步线性执行序 + 段结转退 `return_holds`）；
   - 拟新增 `packages/store/src/queries-workers.ts`（零 N+1 批量 `queryWorkersViewRead` 与跨 `[workerId, ...participatedCaseIds]` 的 `queryWorkerRunHistoryRead`）；
@@ -286,7 +286,7 @@
   - 更新 `packages/store/src/writes-case-control.ts`（`closeCaseTx` 统一按 `runs.case_id = ? AND released_at IS NULL` 封堵 `case-78df606f` 并原子归还借入 Worker，暂留 `pauseCaseTx` 待 W3 统一删除）；
   - 更新 `packages/store/src/writes-control.ts`（支持 `releaseRunTx` 按 `runId` 房内房外统一释放，以及 `reserveStopControlTx` 一等支持 `workerId` 目标与冻结 `targetRunIds` 幂等重放）；
   - 更新 `packages/store/src/source-freeze.ts`（历史 V5 圆桌 `sources[{ caseId }]` 经轻量只读参与席提取助手解析，不依赖 V6 `compileCasePlan` 输入校验）与 `packages/store/src/queries-views.ts`（`queryRunStatusView` 联读 V6 Worker `revision`）、`packages/store/src/writes-settle.ts`、`packages/store/src/writes-advance.ts`、`packages/store/src/store-handle.ts`、`packages/store/src/index.ts`。
-- [ ] **W1 自动验证与单盲审查**：通过 `pnpm run typecheck`、`pnpm run test:spec`、`pnpm run test:portable`、`tests/architecture/layers.test.ts`、既有全量单元测试与新增 W1 协议/存储行为单测（核验 V5 4 表 10 索引零变更、6 个唯一索引全动作零冲突、`0..1` 租约、`slotIndex` 突破 8（删席补入第 9 槽）与禁复用 `removedMemberIds`、动态 `canAsk` 重解析、`workerInstanceId` 跨房验键、`stop(workerId)` 精确冻结、闭房 `case-78df606f` 封堵、历史 V5 存量行只读/闭案/释放与圆桌 `sources[{ caseId }]` 兼容），完成 W1 单盲审查并提交。
+- [x] **W1 自动验证与单盲审查**：通过 `pnpm run typecheck`、`pnpm run test:spec`、`pnpm run test:portable`、`tests/architecture/layers.test.ts`、既有全量单元测试与新增 W1 协议/存储行为单测（核验 V5 4 表 10 索引零变更、6 个唯一索引全动作零冲突、`0..1` 租约、`slotIndex` 突破 8（删席补入第 9 槽）与禁复用 `removedMemberIds`、动态 `canAsk` 重解析、`workerInstanceId` 跨房验键、`stop(workerId)` 精确冻结、闭房 `case-78df606f` 封堵、历史 V5 存量行只读/闭案/释放与圆桌 `sources[{ caseId }]` 兼容），完成 W1 单盲审查并提交。
 
 ### Wave 2：Sidecar 引擎、跨房连续会话链与持久探索顾问（`@ovsr/sidecar`）
 - [ ] 改造会话规划、上下文装配与目录清理：

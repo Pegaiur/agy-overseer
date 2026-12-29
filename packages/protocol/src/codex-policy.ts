@@ -60,9 +60,12 @@ export interface CodexEphemeralPolicyInput {
     readonly codexDefaultEphemeral?: boolean | null;
     readonly independentReview?: boolean;
     readonly retention?: CaseRetention;
+    readonly v6Keep?: boolean;
   } | null;
-  /** 同成员在正常 salon_blind 首轮前是否已有持久历史。 */
+  /** 同成员在当前回合前是否已有持久历史。 */
   readonly hasPriorPersistentHistory?: boolean;
+  /** V6 借入持久 Worker 在非盲、非轮内子轮场景下免除 forced_ask_reply 隔离并冻结持久态。 */
+  readonly isBorrowedPersistentWorker?: boolean;
 }
 
 export interface CodexEphemeralPolicyResult {
@@ -187,13 +190,22 @@ export function isForceIsolatedCodexTurn(input: CodexEphemeralPolicyInput): {
   const explicitRetry = readExplicitReviewRetry(input);
 
   if (via === 'ask_reply' || stage === 'ask_reply') {
+    if (input.isBorrowedPersistentWorker === true) {
+      return { forced: false };
+    }
     return { forced: true, reason: 'forced_ask_reply' };
   }
   if (isAskTriggered(input, via)) {
+    if (input.isBorrowedPersistentWorker === true) {
+      return { forced: false };
+    }
     return { forced: true, reason: 'forced_ask_trigger' };
   }
-  // review_loop.review：显式重试/补卷或独立盲审显式关闭时仍强制隔离；正常首审交由优先级 2 走隔离持久 seed
+  // review_loop.review：显式重试/补卷仍强制隔离；借入持久 Worker 在非盲公开续谈下不强制隔离
   if (stage === 'review') {
+    if (input.isBorrowedPersistentWorker === true && input.independentReview !== true) {
+      return { forced: false };
+    }
     if (explicitRetry) {
       return { forced: true, reason: 'forced_review' };
     }
@@ -261,6 +273,24 @@ export function resolveCodexEphemeralPolicy(
   const configEphemeral = input.caseConfig?.ephemeral;
   const configThreadId = nonEmptyTrimmed(input.caseConfig?.threadId);
   const independentReview = resolveTurnIndependentReview(input, stage);
+
+  // 已确认为非盲、非轮内的借入持久 Worker 在盲审 seed 分支之前提前确定持久复用语义（含公开 review 续谈 / ask_reply）
+  const isExplicitBlindContext =
+    stage === 'salon_blind' ||
+    (independentReview && (input.template === 'consult' || stage === 'consult')) ||
+    (stage === 'review' && input.independentReview === true);
+  if (input.isBorrowedPersistentWorker === true && !isExplicitBlindContext) {
+    return {
+      isCodex: true,
+      ephemeral: false,
+      forcedIsolated: false,
+      isBlindSeed: false,
+      suppressCaseThread: false,
+      suppressRunThread: false,
+      defaultEphemeral: false,
+      reason: 'run_explicit_persistent',
+    };
+  }
 
   // 优先级 2：独立盲审首审席位（review / 独立盲审 consult / salon_blind）走隔离持久 seed（首轮空白上下文 + 物理盲审隔离，抑制 Case/Run 既定线程）
   const isBlindSeedStage =
@@ -383,8 +413,9 @@ export function resolveCodexEphemeralPolicy(
     };
   }
 
-  // 优先级 5：single（非 standby）或非盲 consult 且已固化 codexDefaultEphemeral === true
-  const isStandbyRetention = input.caseConfig?.retention === 'standby';
+  // 优先级 5：single（非 standby 且非 V6 keep:true）或非盲 consult 且已固化 codexDefaultEphemeral === true
+  const isStandbyRetention =
+    input.caseConfig?.retention === 'standby' || input.caseConfig?.v6Keep === true;
   const isEligibleDefaultEphemeral =
     (!isStandbyRetention && input.template === 'single') ||
     (input.template === 'consult' && independentReview !== true);
@@ -422,11 +453,12 @@ export function resolveCodexEphemeralPolicy(
 export function shouldPersistCodexDefaultEphemeral(input: {
   readonly template: CaseTemplate | string;
   readonly retention?: CaseRetention;
+  readonly keep?: boolean;
   readonly independentReview?: boolean;
   readonly ephemeral?: boolean | undefined;
   readonly threadId?: string | null | undefined;
 }): boolean {
-  if (input.retention === 'standby') return false;
+  if (input.retention === 'standby' || input.keep === true) return false;
   const isEligible =
     input.template === 'single' ||
     (input.template === 'consult' && input.independentReview !== true);
@@ -440,19 +472,28 @@ export interface ValidateExternalEphemeralInput {
   readonly adapter?: string;
   readonly memberAdapters?: readonly string[];
   readonly template?: CaseTemplate | string;
+  readonly keep?: boolean;
   readonly ephemeral?: boolean | undefined;
   readonly threadId?: string | null | undefined;
 }
 
 /**
  * 外部边界校验：
- * 1. ephemeral:true + 非空 threadId 报 INVALID_INPUT（ephemeral:false 可与 threadId 并存）；
- * 2. 非 Codex 单发显式传 ephemeral（含 false）报 INVALID_INPUT/driver_param_unsupported；
- * 3. 混合驱动 consult（成员含 codex-gpt）不误伤其他驱动成员。
+ * 1. keep:true + ephemeral:true 报 INVALID_INPUT/keep_forbids_ephemeral；
+ * 2. ephemeral:true + 非空 threadId 报 INVALID_INPUT（ephemeral:false 可与 threadId 并存）；
+ * 3. 非 Codex 单发显式传 ephemeral（含 false）报 INVALID_INPUT/driver_param_unsupported；
+ * 4. 混合驱动 consult（成员含 codex-gpt）不误伤其他驱动成员。
  */
 export function validateExternalCodexEphemeralInput(
   input: ValidateExternalEphemeralInput,
 ): void {
+  if (input.keep === true && input.ephemeral === true) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'keep=true 与 ephemeral=true 互斥，持久 Worker 禁止使用临时隔离线程。',
+      { reason: 'keep_forbids_ephemeral' },
+    );
+  }
   const hasThreadId = nonEmptyTrimmed(input.threadId) !== null;
   if (input.ephemeral === true && hasThreadId) {
     throw new ContractError(

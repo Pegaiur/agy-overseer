@@ -43,6 +43,7 @@ export interface AdvanceRunReservationSpec {
   readonly purpose: string;
   readonly access: RunAccess;
   readonly workspaceId?: string | null;
+  readonly workerInstanceId?: string | null;
   readonly sessionKey?: string | null;
   readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;

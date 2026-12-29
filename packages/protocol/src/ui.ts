@@ -27,7 +27,9 @@ export {
 } from './reasons.ts';
 
 export {
+  isMessageClearingControlPost,
   reconstructSalonRoundVotes,
+  type ControlPostMessageCheckLike,
   type SalonRoundReplyRecord,
 } from './salon-decisions.ts';
 

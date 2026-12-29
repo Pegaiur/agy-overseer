@@ -2,7 +2,9 @@
 
 import crypto from 'node:crypto';
 import {
-  ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
+  ContractError, ERROR_CODES, assertNoBorrowedPersistentInBlindBatch,
+  buildProtocolExitFact, isActiveRunStatus,
+  parseV6RoomConfig, parseV6WorkerConfig,
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
   type RunAccess, type TurnStage,
 } from '@ovsr/protocol';
@@ -18,6 +20,7 @@ import {
   recordDeferredPeerFailure,
   resolveFrozenMemberSnapshotJson,
 } from './writes-primitives.ts';
+import { assertWorkerInstancePhysicallyFreeInTx } from './writes-worker-lease.ts';
 
 export {
   reserveInlinePeerAskTx,
@@ -32,6 +35,7 @@ export interface ReserveRunSpec {
   readonly purpose: string;
   readonly access: RunAccess;
   readonly workspaceId?: string | null;
+  readonly workerInstanceId?: string | null;
   readonly sessionKey?: string | null;
   readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;
@@ -210,6 +214,35 @@ export function reserveCaseRunsInCurrentTx(
     });
   }
 
+  const rosterMembers = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
+  // 共享预留路径盲审门禁：建房、调席、手动盲审与自动盲审同源拦截借入持久 Worker
+  const isBlindReservationBatch = (() => {
+    if (input.kind === 'ask_peer' || input.kind === 'ask_return') return false;
+    if (input.independentReview === true) return true;
+    if (input.triggerPost?.payload?.['independentReview'] === true) return true;
+    if (input.stage === 'salon_blind') return true;
+    if (input.stage === 'review' && input.kind === 'solicit' && input.independentReview !== false) {
+      return true;
+    }
+    if (input.runs.some((r) => r.inputPayload?.['independentBlind'] === true)) return true;
+    if (input.existingTriggerPostId !== undefined) {
+      const existingRow = db
+        .prepare(`SELECT payload_json FROM posts WHERE id = ? AND case_id = ?`)
+        .get(input.existingTriggerPostId, caseRow.id) as { payload_json: string } | undefined;
+      if (existingRow) {
+        const ep = parseJsonObject(existingRow.payload_json);
+        if (ep['independentReview'] === true || ep['stage'] === 'salon_blind') return true;
+      }
+    }
+    return false;
+  })();
+  if (isBlindReservationBatch) {
+    assertNoBorrowedPersistentInBlindBatch(
+      { members: rosterMembers },
+      input.runs.map((spec) => spec.memberId),
+    );
+  }
+
   let triggerPostId: number | null = input.existingTriggerPostId ?? null;
   const reservedRunIds: string[] = [];
   let spRemaining = caseRow.remaining_runs;
@@ -307,13 +340,51 @@ export function reserveCaseRunsInCurrentTx(
     }
   }
 
+  const caseConfigObj = parseJsonObject(caseRow.config_json);
+  const v6RoomCfg = parseV6RoomConfig(caseConfigObj['v6']);
+  const v6WorkerCfg = parseV6WorkerConfig(caseConfigObj['v6']);
+  const workerIdByMember = new Map<string, string>();
+  for (const m of rosterMembers) {
+    if (typeof m['id'] === 'string' && typeof m['workerInstanceId'] === 'string' && m['workerInstanceId'].trim().length > 0) {
+      workerIdByMember.set(m['id'], m['workerInstanceId'].trim());
+    }
+  }
+  const resolveSpecWorkerInstanceId = (spec: ReserveRunSpec): string | null => {
+    if (typeof spec.workerInstanceId === 'string' && spec.workerInstanceId.trim().length > 0) {
+      return spec.workerInstanceId.trim();
+    }
+    const fromRoster = workerIdByMember.get(spec.memberId);
+    if (fromRoster) return fromRoster;
+    return v6WorkerCfg ? caseRow.id : null;
+  };
+
   const normalizedBatch = input.runs.map((spec) => ({
     adapter: spec.adapter,
     memberId: spec.memberId,
+    workerInstanceId: resolveSpecWorkerInstanceId(spec),
     sessionKey: normalizeSessionResourceKey(spec.sessionKey, spec.adapter),
     pendingThreadId: spec.pendingThreadId ?? null,
     memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
   }));
+
+  // 凡预留批次成员/项具备 workerInstanceId，强制校验跨房外+已参与房零未释放占位（防 session/memory 为 NULL 时并发重入）
+  const seenBatchWorkerIds = new Set<string>();
+  for (const item of normalizedBatch) {
+    if (!item.workerInstanceId) continue;
+    if (seenBatchWorkerIds.has(item.workerInstanceId)) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `同一预留批次重复调度持久 Worker ${item.workerInstanceId}，拒绝并发重入。`,
+        {
+          reason: 'worker_busy',
+          details: { reason: 'worker_busy', workerId: item.workerInstanceId, next: 'wait' },
+        },
+      );
+    }
+    seenBatchWorkerIds.add(item.workerInstanceId);
+    assertWorkerInstancePhysicallyFreeInTx(db, item.workerInstanceId, [caseRow.id]);
+  }
+
   checkSessionAndMemoryConflicts(db, normalizedBatch, { currentCaseId: caseRow.id });
   assertTargetMembersNotBusy(
     db,
@@ -367,6 +438,9 @@ export function reserveCaseRunsInCurrentTx(
       : undefined;
     const runInput = {
       ...(spec.inputPayload ?? {}),
+      ...(v6RoomCfg !== null && spec.inputPayload?.['rosterRevision'] === undefined
+        ? { rosterRevision: v6RoomCfg.rosterRevision }
+        : {}),
       ...(resolvedTurnContext ? { turnContext: resolvedTurnContext } : {}),
       ...(input.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
       ...(input.runBroadcastPostId ? { broadcastPostId: input.runBroadcastPostId } : {}),
@@ -375,7 +449,16 @@ export function reserveCaseRunsInCurrentTx(
       ...(spec.initialBinding ?? {}),
       ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
     };
-    const execJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, spec.memberId, spec.executionSnapshot);
+    const execJson = resolveFrozenMemberSnapshotJson(
+      caseRow.config_json,
+      spec.memberId,
+      spec.executionSnapshot,
+      {
+        membersJson: caseRow.members_json,
+        workerInstanceId: normalizedBatch[i]!.workerInstanceId,
+        caseId: caseRow.id,
+      },
+    );
     insertRunRow(db, {
       id: newRunId,
       caseId: caseRow.id,
