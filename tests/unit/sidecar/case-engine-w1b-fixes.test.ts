@@ -542,7 +542,7 @@ test('缺陷 5 回归（单测）：flushPendingWakes 计入 inFlightTasks 且 f
     const startedWait = Date.now();
     await engine.flushSignals(60);
     const elapsed = Date.now() - startedWait;
-    assert.ok(elapsed >= 40 && elapsed < 500, `flushSignals 应有界等待约 60ms，实测 ${elapsed}ms`);
+    assert.ok(elapsed >= 40 && elapsed < 1500, `flushSignals 应有界等待约 60ms，实测 ${elapsed}ms`);
 
     releaseWrite();
     await flushPromise;

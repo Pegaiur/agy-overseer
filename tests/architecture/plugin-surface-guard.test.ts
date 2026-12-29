@@ -119,10 +119,12 @@ function validateCanonicalToolDescriptions(
 
   const dispatchProps = dispatchDef?.inputSchema.properties;
   const dispatchSharedFields = [
+    'retention',
     'entryPaths',
     'imagePaths',
     'sourceRunId',
     'sourceMode',
+    'sources',
     'workspace',
   ] as const;
   const dispatchSelectorFields = ['projectPath', 'cwd', 'projectId'] as const;
@@ -189,7 +191,7 @@ function validateCanonicalToolDescriptions(
     requireFieldDesc('overseer_case(pause)', caseBranchByAction.get('pause'), key);
   }
   const caseResumeProps = caseBranchByAction.get('resume');
-  for (const key of ['requestId', 'caseId', 'expectedRevision', 'next', 'message', 'reason'] as const) {
+  for (const key of ['requestId', 'caseId', 'expectedRevision', 'next', 'message', 'messageScope', 'reason'] as const) {
     requireFieldDesc('overseer_case(resume)', caseResumeProps, key);
   }
   for (const key of ['requestId', 'caseId', 'expectedRevision', 'reason', 'summary'] as const) {
@@ -231,7 +233,7 @@ function validateCanonicalToolDescriptions(
 
     if (actionConst === 'resume') {
       seenSwKinds.add('case_resume');
-      for (const k of ['requestId', 'caseId', 'expectedRevision', 'next', 'message', 'reason'] as const) {
+      for (const k of ['requestId', 'caseId', 'expectedRevision', 'next', 'message', 'messageScope', 'reason'] as const) {
         requireFieldDesc('overseer_submit_wait[case_resume]', bProps, k, caseResumeProps, 'overseer_case(resume)');
       }
       requireFieldDesc('overseer_submit_wait[case_resume]', bProps, 'timeoutSec');

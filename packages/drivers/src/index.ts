@@ -354,6 +354,20 @@ export {
   type WorkspaceCoordAnchor,
 } from './source-context.ts';
 
+export {
+  MAX_REQUIRED_ARTIFACTS_TOTAL_BYTES,
+  MAX_REQUIRED_ARTIFACT_BYTES,
+  REQUIRED_ARTIFACT_TOO_LARGE_REASON,
+  assertRequiredArtifactsPrepared,
+  prepareRequiredArtifacts,
+  readRequiredUtf8FileExact,
+  type PrepareRequiredArtifactsOptions,
+  type PrepareRequiredArtifactsResult,
+  type PreparedRequiredArtifactSummary,
+  type RequiredArtifactCategory,
+  type RequiredArtifactInput,
+} from './source-context-required.ts';
+
 export { resolveDriverTargetCheckout } from './driver-source-context.ts';
 
 export type {

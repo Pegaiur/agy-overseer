@@ -297,7 +297,7 @@ export function buildSettlementSignalTasks(
     settled.caseState === 'closed'
       ? 'completed'
       : settled.caseState === 'waiting'
-        ? 'awaiting_human'
+        ? 'standby'
         : null;
   if (caseSignalStatus) {
     tasks.push(

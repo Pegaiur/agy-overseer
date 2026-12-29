@@ -244,13 +244,16 @@ export interface WorktreeFreezeResult {
   readonly reviewBasis: ReviewBasis;
 }
 
-/** 实际投递后才允许落账的交付元数据候选（回复/来源/入口路径/协作者白名单指引/未附图片说明）。 */
+/** 实际投递后才允许落账的交付元数据候选（回复/协调者指令/跨案来源键/单来源/入口路径/协作者白名单指引/未附图片说明）。 */
 export interface DeliveredContextMetadata {
   readonly deliveredReplyPostIds?: readonly number[];
+  readonly deliveredDirectivePostIds?: readonly number[];
+  readonly deliveredSourceKeys?: readonly string[];
   readonly deliveredSourceRunId?: string;
   readonly deliveredSourceMode?: 'default' | 'changes';
   readonly deliveredEntryPaths?: readonly string[];
   readonly deliveredPeerGuide?: boolean;
+  readonly deliveredImagePaths?: readonly string[];
   readonly deliveredOmittedImagePaths?: readonly string[];
 }
 

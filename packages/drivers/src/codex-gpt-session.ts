@@ -729,7 +729,6 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         return await finish(loopResult.outcome, loopResult.stopCause);
       }
 
-      const confirmedTurnIdForFallback = turnId;
       const settledTurn = await settleCodexTurnAfterLoop({
         runId: context.runId,
         runsDir: context.runsDir,
@@ -747,6 +746,7 @@ export function startCodexGptSession(options: CodexSessionOptions): DriverRunHan
         turnFallbackOutputText,
         bindingPatch: currentBinding(true),
         readFallbackFinalText: () => livenessCoordinator.readFallbackFinalText(),
+        platform: options.platform ?? process.platform,
       });
       return await finish(settledTurn.outcome, settledTurn.stopCause);
     } catch (err) {

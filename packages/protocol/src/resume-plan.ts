@@ -1,7 +1,19 @@
 // packages/protocol/src/resume-plan.ts — 唯一恢复规划 resolveResumePlan 主入口（Fail-Closed、防写权升级与配对预算守门）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
+import { isVerifiedStandbyReadyExit } from './standby-policy.ts';
 import type { TurnStage } from './turn-context.ts';
+import { computeTurnBudgetRequirement } from './turn-spec.ts';
+import {
+  RESUME_MESSAGE_MAX_CHARS,
+  isResumeMessageScope,
+  resolveResumeMessageScope,
+  type ResumeMessageScope,
+} from './resume-message-scope.ts';
+import {
+  isResumeHistoryScope,
+  validateSelfOnlyResumePlan,
+} from './resume-self-only.ts';
 import {
   canContinueWrite,
   isBlindOrMultiAskHuman,
@@ -16,6 +28,25 @@ import {
   type ResolvedResumePlan,
   type ResumeNextAction,
 } from './resume-plan-helpers.ts';
+
+export {
+  RESUME_MESSAGE_MAX_CHARS,
+  RESUME_MESSAGE_SCOPES,
+  isBlindResumePlan,
+  isResumeMessageScope,
+  resolveResumeMessageScope,
+  type ResumeMessageScope,
+} from './resume-message-scope.ts';
+
+export {
+  RESUME_HISTORY_SCOPES,
+  isResumeHistoryScope,
+  validateSelfOnlyResumePlan,
+  type ResumeHistoryScope,
+  type SelfOnlyIneligibleReason,
+  type SelfOnlyMemberEligibility,
+  type SelfOnlyResumeContext,
+} from './resume-self-only.ts';
 
 export type {
   BlockingBlindProjection,
@@ -131,15 +162,14 @@ function assertResumePlanBudget(
   resolved: ResolvedResumePlan,
 ): ResolvedResumePlan {
   if (resolved.kind === 'publish') return resolved;
-  const directCost =
-    resolved.consumeReturnHoldAskPostId !== undefined ? 0 : resolved.targetMembers.length;
-  const reviewReserve =
-    input.plan.template === 'review_loop' &&
-    resolved.writesWorkspace &&
-    (resolved.stage === 'implement' || resolved.stage === 'rework')
-      ? input.plan.reviewers.length
-      : 0;
-  const totalNeed = directCost + reviewReserve;
+  const { reviewReserve, requiredBudget: totalNeed } = computeTurnBudgetRequirement({
+    template: input.plan.template,
+    stage: resolved.stage,
+    writesWorkspace: resolved.writesWorkspace,
+    targetCount: resolved.targetMembers.length,
+    reviewerCount: input.plan.reviewers.length,
+    consumesReturnHold: resolved.consumeReturnHoldAskPostId !== undefined,
+  });
   const available = input.remainingRuns + resolved.extraRuns;
   if (available < totalNeed) {
     throw new ContractError(
@@ -161,7 +191,11 @@ function assertResumePlanBudget(
 
 /** 唯一恢复规划函数：Store 控制事务内调用并落盘确认计划，Sidecar 消费已确认计划。 */
 export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResumePlan {
-  return assertResumePlanBudget(input, resolveResumePlanCore(input));
+  const core = resolveResumePlanCore(input);
+  const messageScope = resolveResumeMessageScope(input, core);
+  const withScope: ResolvedResumePlan =
+    messageScope !== undefined ? { ...core, messageScope } : core;
+  return assertResumePlanBudget(input, withScope);
 }
 
 function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePlan {
@@ -188,13 +222,52 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       reason: 'invalid_extra_runs',
     });
   }
-  if (input.message !== undefined && (typeof input.message !== 'string' || input.message.length < 1 || input.message.length > 16384)) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'resume.message 长度必须为 1–16384 字符。', {
-      reason: 'invalid_message',
-    });
+  if (
+    input.message !== undefined &&
+    (typeof input.message !== 'string' ||
+      input.message.length < 1 ||
+      input.message.length > RESUME_MESSAGE_MAX_CHARS ||
+      input.message.trim().length === 0)
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `resume.message 长度必须为 1–${RESUME_MESSAGE_MAX_CHARS} 字符且不能为空白。`,
+      { reason: 'invalid_message' },
+    );
+  }
+  if (input.messageScope !== undefined && !isResumeMessageScope(input.messageScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '无效的 resume.messageScope（仅允许 turn / public / brief）。',
+      { reason: 'invalid_message_scope' },
+    );
+  }
+  if (input.message === undefined && input.messageScope !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '未提供 resume.message 时禁止传入 messageScope。',
+      { reason: 'message_scope_requires_message' },
+    );
+  }
+  if (input.next === 'publish' && (input.message !== undefined || input.messageScope !== undefined)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'next="publish" 仅用于公开广播既有盲审答卷，禁止传入 message 或 messageScope。',
+      { reason: 'publish_forbids_message' },
+    );
+  }
+  if (input.historyScope !== undefined && !isResumeHistoryScope(input.historyScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 resume.historyScope：${String(input.historyScope)}（仅允许 self_only）。`,
+      { reason: 'invalid_history_scope' },
+    );
   }
 
   const targets = normalizeTargetMembers(input.targetMembers, input.plan);
+  if (input.historyScope === 'self_only') {
+    return validateSelfOnlyResumePlan(input, targets, extraRuns);
+  }
   const exit = input.exitFact;
   const reason = exit?.reason ?? '';
   const stage: TurnStage =
@@ -236,6 +309,35 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     }
     return true;
   })();
+
+  // 正交只读待命查询席（真实 converged + standby_ready）：唯一自动推导只读 continue，要求非空 message，严禁 rework/review/retry/publish，防 pause(reason:'standby_ready') 冒充
+  if (input.plan.template === 'single' && isVerifiedStandbyReadyExit(exit)) {
+    if (input.next !== undefined && input.next !== 'continue') {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `只读待命查询席（standby_ready）仅支持省略 next 或传入 next="continue" 发起续问，禁止传入 next="${input.next}"。`,
+        { reason: 'standby_forbids_next_action', details: { next: input.next } },
+      );
+    }
+    if (input.message === undefined || input.message.trim().length === 0) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '只读待命查询席（standby_ready）续问必须提供非空 message。',
+        { reason: 'standby_requires_message' },
+      );
+    }
+    const standbyTargets = targets ?? [input.plan.memberIds[0]!];
+    return {
+      kind: 'continue',
+      next: 'continue',
+      stage: 'single',
+      writesWorkspace: false,
+      autoDerived: input.next === undefined,
+      targetMembers: Object.freeze([...standbyTargets]),
+      ...(input.lastRun?.runId ? { sourceRunId: input.lastRun.runId } : {}),
+      extraRuns,
+    };
+  }
 
   if (input.next === 'publish') {
     if (bb?.state === 'in_flight') {

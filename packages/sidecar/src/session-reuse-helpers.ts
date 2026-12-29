@@ -2,8 +2,10 @@
 
 import {
   CODEX_ADAPTER_ID,
+  compileRunTurnSpec,
   decodeCodexSandboxValue,
   isEphemeralRun,
+  isMemberEligibleForInitialCaseThread,
   normalizeCodexSandboxMode,
   sanitizeCodexSandboxDetail,
   type CaseTemplate,
@@ -272,24 +274,108 @@ export function extractGatherSelectedRunIds(
 }
 
 /**
- * 判定 salon_blind 持久 seed 是否解锁复用（B6）：
- * - 非 salon_blind 阶段直接放行；
- * - 正常首轮持久 seed 仅当其 runId 确在对应 gather 广播实际选中的来源 Run 集合中才解锁；
- * - 被后续临时重跑替代的旧 seed 不解锁，确保自动预留与实际启动采用同一判定！
+ * 判定盲审持久 seed（salon_blind / review / 独立盲审 consult）及其连续 self_only 链是否解锁复用（B6 / W4 self_only）：
+ * - 非盲审且非 self_only 阶段直接放行；
+ * - salon_blind seed 在对应 gather 广播实际选中其 runId 时解锁（self_only 模式下还要求非局部广播）；
+ * - review / 独立盲审 consult 的 isolatedBlindSeed 及后续 self_only 续聊链仅允许在 historyScope='self_only' 下解锁：
+ *   若 prior 为前序 self_only 轮，沿 resumedFromRunId 回溯至原始盲审 seedRun 核验完整非局部 gather 广播、选中集资格与广播后零非 self_only 污染，
+ *   并在链尾 prior 上执行本次 self_only 会话续聊；
+ * - 被后续临时重跑替代的旧 seed 永不解锁，确保自动预留与实际启动采用同一判定！
  */
 export function checkSalonBlindRunUnlock(
   prior: RunDetailView,
   posts: readonly PostView[],
   publishingSolicitPostId?: number,
   publishingSelectedRunIds?: ReadonlySet<string>,
+  historyScope?: 'self_only',
+  memberRuns?: readonly RunDetailView[],
+  currentRunId?: string,
 ): { readonly unlocked: boolean; readonly reason?: 'prior_blind_unpublished' | 'prior_blind_superseded' } {
-  const tc = prior.input['turnContext'] as Record<string, unknown> | undefined;
-  const priorStage = nonEmpty(tc?.['stage']);
-  if (priorStage !== 'salon_blind') return { unlocked: true };
+  const priorTc = prior.input['turnContext'] as Record<string, unknown> | undefined;
+  const priorStage = nonEmpty(priorTc?.['stage']);
+  const priorIsSelfOnly = prior.input['historyScope'] === 'self_only';
+  const priorIsIsolatedBlind =
+    priorStage === 'review' || prior.binding['isolatedBlindSeed'] === true || priorIsSelfOnly;
+
+  if (historyScope !== 'self_only') {
+    if (priorStage !== 'salon_blind' && !priorIsIsolatedBlind) return { unlocked: true };
+    if (priorIsIsolatedBlind) {
+      return { unlocked: false, reason: 'prior_blind_unpublished' };
+    }
+  }
+
+  // historyScope === 'self_only' 时：若 prior 为前序 self_only 续聊轮，沿 resumedFromRunId 精确回溯至原始盲审 seedRun
+  let seedRun: RunDetailView = prior;
+  if (historyScope === 'self_only' && priorIsSelfOnly) {
+    if (!memberRuns || memberRuns.length === 0) {
+      return { unlocked: false, reason: 'prior_blind_superseded' };
+    }
+    const runById = new Map(memberRuns.map((r) => [r.runId, r]));
+    const visited = new Set<string>();
+    let cursor: RunDetailView = prior;
+    while (cursor.input['historyScope'] === 'self_only') {
+      if (visited.has(cursor.runId)) {
+        return { unlocked: false, reason: 'prior_blind_superseded' };
+      }
+      visited.add(cursor.runId);
+      if (
+        cursor.status !== 'completed' ||
+        cursor.releasedAt === null ||
+        isEphemeralRun({ adapter: cursor.adapter, input: cursor.input, binding: cursor.binding })
+      ) {
+        return { unlocked: false, reason: 'prior_blind_superseded' };
+      }
+      const prevId = nonEmpty(cursor.binding['resumedFromRunId']);
+      if (!prevId) {
+        return { unlocked: false, reason: 'prior_blind_superseded' };
+      }
+      const prevRun = runById.get(prevId);
+      if (!prevRun) {
+        return { unlocked: false, reason: 'prior_blind_superseded' };
+      }
+      cursor = prevRun;
+    }
+    seedRun = cursor;
+    if (
+      seedRun.status !== 'completed' ||
+      seedRun.releasedAt === null ||
+      isEphemeralRun({ adapter: seedRun.adapter, input: seedRun.input, binding: seedRun.binding })
+    ) {
+      return { unlocked: false, reason: 'prior_blind_superseded' };
+    }
+  }
+
+  // self_only 模式额外核验：原始盲审 seed 之后（排除当前启动中的 Run）绝不允许混入任何非 self_only 运行污染
+  if (historyScope === 'self_only' && memberRuns && memberRuns.length > 0) {
+    const seedIdx = memberRuns.findIndex((r) => r.runId === seedRun.runId);
+    if (seedIdx < 0) {
+      return { unlocked: false, reason: 'prior_blind_superseded' };
+    }
+    for (let i = seedIdx + 1; i < memberRuns.length; i += 1) {
+      const sub = memberRuns[i]!;
+      if (currentRunId && sub.runId === currentRunId) continue;
+      if (sub.input['historyScope'] !== 'self_only') {
+        return { unlocked: false, reason: 'prior_blind_superseded' };
+      }
+    }
+  }
+
+  const seedTc = seedRun.input['turnContext'] as Record<string, unknown> | undefined;
+  const seedStage = nonEmpty(seedTc?.['stage']);
+  const seedIsBlind =
+    seedStage === 'salon_blind' ||
+    seedStage === 'review' ||
+    seedRun.binding['isolatedBlindSeed'] === true;
+  if (!seedIsBlind) {
+    return historyScope === 'self_only'
+      ? { unlocked: false, reason: 'prior_blind_unpublished' }
+      : { unlocked: true };
+  }
+
   const effectiveSolicitId =
-    prior.triggerPostId ??
-    (typeof tc?.['solicitPostId'] === 'number' && Number.isSafeInteger(tc['solicitPostId'])
-      ? (tc['solicitPostId'] as number)
+    seedRun.triggerPostId ??
+    (typeof seedTc?.['solicitPostId'] === 'number' && Number.isSafeInteger(seedTc['solicitPostId'])
+      ? (seedTc['solicitPostId'] as number)
       : null);
   if (effectiveSolicitId === null) {
     return { unlocked: false, reason: 'prior_blind_unpublished' };
@@ -298,7 +384,7 @@ export function checkSalonBlindRunUnlock(
   // 同事务正在发布的广播尚未落盘：精确核对本次选中的来源 Run ID 集合
   if (publishingSolicitPostId !== undefined && effectiveSolicitId === publishingSolicitPostId) {
     if (publishingSelectedRunIds !== undefined) {
-      return publishingSelectedRunIds.has(prior.runId)
+      return publishingSelectedRunIds.has(seedRun.runId)
         ? { unlocked: true }
         : { unlocked: false, reason: 'prior_blind_superseded' };
     }
@@ -315,8 +401,16 @@ export function checkSalonBlindRunUnlock(
     return { unlocked: false, reason: 'prior_blind_unpublished' };
   }
   const latestGather = gatherPosts[gatherPosts.length - 1]!;
+  if (
+    historyScope === 'self_only' &&
+    (latestGather.payload['incomplete'] === true ||
+      (Array.isArray(latestGather.payload['missingMembers']) &&
+        (latestGather.payload['missingMembers'] as unknown[]).length > 0))
+  ) {
+    return { unlocked: false, reason: 'prior_blind_unpublished' };
+  }
   const selectedRunIds = extractGatherSelectedRunIds(latestGather, posts);
-  if (selectedRunIds.has(prior.runId)) {
+  if (selectedRunIds.has(seedRun.runId)) {
     return { unlocked: true };
   }
   return { unlocked: false, reason: 'prior_blind_superseded' };
@@ -328,29 +422,7 @@ export function isMemberEligibleForCaseThread(params: {
   readonly rosterMembers: readonly Readonly<Record<string, unknown>>[];
   readonly memberId: string;
 }): boolean {
-  const { template, caseConfig, rosterMembers, memberId } = params;
-  if (template === 'single') return true;
-  if (template === 'consult') return caseConfig['independentReview'] !== true;
-  if (template === 'review_loop') {
-    const lead =
-      rosterMembers.find((m) => m['role'] === 'author' && m['access'] === 'write') ??
-      rosterMembers.find((m) => m['access'] === 'write') ??
-      rosterMembers[0];
-    return lead?.['id'] === memberId;
-  }
-  if (template === 'salon') {
-    if (caseConfig['startMode'] !== 'sequential') return false;
-    const firstParticipant = rosterMembers.find((m) => m['role'] !== 'advisor');
-    return firstParticipant?.['id'] === memberId;
-  }
-  return false;
-}
-
-export function isStageEligibleForResume(stage: string, via: string | null): boolean {
-  if (stage === 'salon_blind' || stage === 'review') return false;
-  if (via === 'ask_return' || via === 'handover') return true;
-  if (stage === 'implement') return false;
-  return stage === 'rework' || stage === 'salon_turn' || stage === 'consult';
+  return isMemberEligibleForInitialCaseThread(params);
 }
 
 /**
@@ -372,7 +444,7 @@ export function isLegacyFullRunDeliveredPeerGuide(
   ) {
     return false;
   }
-  if (detail.input['inlinePeerAsk'] === true) {
+  if (detail.input['inlinePeerAsk'] === true || detail.input['independentBlind'] === true) {
     return false;
   }
 
@@ -387,37 +459,37 @@ export function isLegacyFullRunDeliveredPeerGuide(
     template,
     purpose: detail.purpose,
   });
-  if (via === 'handover' || via === 'ask_reply' || stage === 'ask_reply') {
-    return false;
-  }
-  if (stage === 'salon_blind' || detail.input['independentBlind'] === true) {
-    return false;
-  }
-  if (stage === 'review' && detail.input['resumeKind'] !== 'continue') {
-    return false;
-  }
-  if (
-    stage === 'consult' &&
-    detail.input['resumeKind'] !== 'continue' &&
-    detail.input['resumeKind'] !== 'answer_human'
-  ) {
-    const tc =
-      detail.input['turnContext'] && typeof detail.input['turnContext'] === 'object'
-        ? (detail.input['turnContext'] as Record<string, unknown>)
-        : undefined;
-    const solicitId =
-      typeof tc?.['solicitPostId'] === 'number'
-        ? (tc['solicitPostId'] as number)
-        : detail.triggerPostId;
-    const solicitPost =
-      solicitId !== null && caseDetail
-        ? caseDetail.posts.find((p) => p.id === solicitId)
-        : undefined;
-    const consultBlind = solicitPost
-      ? solicitPost.payload['independentReview'] === true
-      : detail.input['independentBlind'] !== false &&
-        caseDetail?.config['independentReview'] === true;
-    if (consultBlind) return false;
-  }
-  return true;
+  const tc =
+    detail.input['turnContext'] && typeof detail.input['turnContext'] === 'object'
+      ? (detail.input['turnContext'] as Record<string, unknown>)
+      : undefined;
+  const solicitId =
+    typeof tc?.['solicitPostId'] === 'number'
+      ? (tc['solicitPostId'] as number)
+      : detail.triggerPostId;
+  const solicitPost =
+    solicitId !== null && caseDetail
+      ? caseDetail.posts.find((p) => p.id === solicitId)
+      : undefined;
+  const turnSpec = compileRunTurnSpec({
+    template,
+    independentReview: caseDetail?.config['independentReview'] === true,
+    memberId: detail.memberId,
+    access: detail.access,
+    rawStage: stage,
+    rawVia: via,
+    purpose: detail.purpose,
+    resumeKind: typeof detail.input['resumeKind'] === 'string' ? detail.input['resumeKind'] : null,
+    solicitIndependentReview:
+      solicitPost ? solicitPost.payload['independentReview'] === true : undefined,
+    runIndependentBlind:
+      typeof detail.input['independentBlind'] === 'boolean'
+        ? (detail.input['independentBlind'] as boolean)
+        : undefined,
+  });
+  return (
+    !turnSpec.blindIsolated &&
+    turnSpec.via !== 'handover' &&
+    turnSpec.via !== 'ask_reply'
+  );
 }

@@ -13,6 +13,7 @@ import {
   resolveAuthorizedArtifactPath,
 } from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { isIsolatedBlindSessionRun } from './legacy-payloads.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import { type VisibilityViewer } from './visibility.ts';
 
@@ -248,11 +249,11 @@ export function queryArtifactView(
   }
 }
 
-/** view='reconcile' 读侧目标核验：仅持久化且已有线程绑定的 codex-gpt 允许对账（保留临时轮拒收）。 */
+/** view='reconcile' 读侧目标核验：仅非临时、非隔离盲审链且已有线程绑定的 codex-gpt 允许外部对账（保留内部 internal_gather 能力）。 */
 export function queryReconcileTargetRead(
   db: SqliteDatabaseLike,
   runId: string,
-  _viewer: VisibilityViewer = 'external',
+  viewer: VisibilityViewer = 'external',
 ): {
   readonly runId: string;
   readonly caseId: string;
@@ -293,6 +294,13 @@ export function queryReconcileTargetRead(
     throw new ContractError(ERROR_CODES.UNSUPPORTED, 'reconcile 仅支持非临时（persistent）codex-gpt 运行。', {
       reason: 'reconcile_ephemeral_unsupported',
     });
+  }
+  if (viewer !== 'internal_gather' && isIsolatedBlindSessionRun(binding, inp)) {
+    throw new ContractError(
+      ERROR_CODES.UNSUPPORTED,
+      'reconcile 拒绝访问隔离持久盲审 seed 或 self_only 续聊运行（外部禁止读取内部盲审会话绑定）。',
+      { reason: 'reconcile_isolated_blind_unsupported' },
+    );
   }
   const threadId = typeof binding['threadId'] === 'string' ? binding['threadId'].trim() : '';
   if (!threadId) {

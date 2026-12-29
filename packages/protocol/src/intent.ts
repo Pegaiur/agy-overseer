@@ -3,6 +3,18 @@
 import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseMemberSpec, RunAccess } from './domain.ts';
+import {
+  normalizeValidatedSources,
+  serializeSourcesForCanonicalIntent,
+  type NormalizedCaseSourceInput,
+  type RawCaseSourceInput,
+} from './sources.ts';
+import {
+  STANDBY_DEFAULT_MAX_RUNS,
+  assertOptionalCaseRetention,
+  validateStandbyEligibility,
+} from './standby-policy.ts';
+import type { CaseRetention } from './turn-spec-types.ts';
 import type { EphemeralTriState } from './ui.ts';
 
 /** 顶层在跨端幂等意图比较中必须剥离的展示/会话/路径/等待字段。 */
@@ -139,6 +151,7 @@ export interface SingleDispatchRawInput {
   readonly profile?: string;
   readonly purpose?: string;
   readonly title?: string;
+  readonly retention?: CaseRetention;
   readonly maxRuns?: number;
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
@@ -150,6 +163,7 @@ export interface SingleDispatchRawInput {
   readonly scope?: readonly string[];
   readonly sourceRunId?: string;
   readonly sourceMode?: 'default' | 'changes';
+  readonly sources?: readonly RawCaseSourceInput[];
   readonly isolation?: 'direct' | 'worktree';
   readonly workspace?: WorkspaceDispatchOption;
   readonly resumeSessionId?: string;
@@ -167,6 +181,7 @@ export interface SingleDispatchRawInput {
 export interface NormalizedSingleDispatch {
   readonly action: 'start';
   readonly template: 'single';
+  readonly retention: CaseRetention;
   readonly maxRuns: number;
   readonly maxReworks: 0;
   readonly member: CaseMemberSpec;
@@ -185,6 +200,7 @@ export interface NormalizedSingleDispatch {
   readonly scope?: readonly string[];
   readonly sourceRunId?: string;
   readonly sourceMode?: 'default' | 'changes';
+  readonly sources?: readonly NormalizedCaseSourceInput[];
   readonly workspaceMode: WorkspaceDispatchMode;
   readonly workspaceId?: string;
   readonly resumeSessionId?: string;
@@ -200,6 +216,8 @@ export interface NormalizedSingleDispatch {
   readonly canonicalIntent: string;
 }
 
+export const MAX_CASE_RUNS = 64;
+export const LEGACY_MAX_CASE_RUNS = 100;
 export const MAX_ENTRY_PATHS = 16;
 export const MAX_ENTRY_PATH_LENGTH = 512;
 const MAX_IMAGE_PATHS = 4;
@@ -363,6 +381,46 @@ export function normalizeValidatedScope(
   return out;
 }
 
+export type NormalizedSourceMode = NonNullable<SingleDispatchRawInput['sourceMode']>;
+
+export interface NormalizedSourceSelection {
+  readonly sourceRunId: string | undefined;
+  readonly sourceMode: NormalizedSourceMode | undefined;
+}
+
+/**
+ * 统一校验并归一化 sourceRunId / sourceMode 配对语义：
+ * - sourceMode 仅允许 'default' | 'changes'；
+ * - 任一 sourceMode 均必须配对提供非空 sourceRunId。
+ */
+export function normalizeValidatedSourceSelection(
+  rawSourceRunId: unknown,
+  rawSourceMode: unknown,
+): NormalizedSourceSelection {
+  const sourceRunId =
+    typeof rawSourceRunId === 'string' && rawSourceRunId.trim().length > 0
+      ? rawSourceRunId.trim()
+      : undefined;
+  if (rawSourceMode === undefined) {
+    return { sourceRunId, sourceMode: undefined };
+  }
+  if (rawSourceMode !== 'default' && rawSourceMode !== 'changes') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 sourceMode：${String(rawSourceMode)}（仅支持 default / changes）。`,
+      { reason: 'invalid_source_mode' },
+    );
+  }
+  if (!sourceRunId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'sourceMode 必须配对提供非空 sourceRunId。',
+      { reason: 'source_run_id_required' },
+    );
+  }
+  return { sourceRunId, sourceMode: rawSourceMode };
+}
+
 function normalizeTrimmedOptional(value: string | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -383,7 +441,10 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
  * member=(id:'m1', role:'worker', inlinePeer:false),
  * access 严格遵循 implement -> 'write'，其余一律 'read'。
  */
-export function normalizeSingleDispatch(input: SingleDispatchRawInput): NormalizedSingleDispatch {
+export function normalizeSingleDispatch(
+  input: SingleDispatchRawInput,
+  options?: { readonly allowLegacyMaxRuns?: boolean },
+): NormalizedSingleDispatch {
   if (typeof input.brief !== 'string' || input.brief.trim().length === 0) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'dispatch 必须提供非空 brief。', {
       reason: 'empty_brief',
@@ -442,22 +503,11 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   }
   const scope = wsScope ?? topScope;
 
-  const sourceRunId = normalizeTrimmedOptional(input.sourceRunId);
-  const sourceMode = input.sourceMode;
-  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `无效的 sourceMode：${String(sourceMode)}（仅支持 default / changes）。`,
-      { reason: 'invalid_source_mode' },
-    );
-  }
-  if (sourceMode === 'changes' && !sourceRunId) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      "sourceMode='changes' 必须配对提供非空 sourceRunId。",
-      { reason: 'source_run_id_required' },
-    );
-  }
+  const { sourceRunId, sourceMode } = normalizeValidatedSourceSelection(
+    input.sourceRunId,
+    input.sourceMode,
+  );
+  const sources = normalizeValidatedSources(input.sources, { sourceRunId, sourceMode });
 
   if (
     input.isolation !== undefined &&
@@ -547,16 +597,34 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     ...(workerId ? { workerId } : {}),
   };
 
-  const maxRuns = input.maxRuns ?? 1;
-  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > 100) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为 1–100 之间的正整数。', {
-      reason: 'invalid_max_runs',
+  const retention: CaseRetention = assertOptionalCaseRetention(input.retention) ?? 'close';
+  if (retention === 'standby') {
+    validateStandbyEligibility({
+      retention,
+      template: 'single',
+      purpose,
+      access,
+      workspaceMode,
+      memberCount: 1,
+      adapter,
+      ephemeral: ephemeralTriState === 'ephemeral',
     });
+  }
+
+  const maxRuns = input.maxRuns ?? (retention === 'standby' ? STANDBY_DEFAULT_MAX_RUNS : 1);
+  const maxAllowedRuns = options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
+  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > maxAllowedRuns) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `maxRuns 必须为 1–${maxAllowedRuns} 之间的正整数。`,
+      { reason: 'invalid_max_runs' },
+    );
   }
 
   const intent = canonicalIntent({
     action: 'start',
     template: 'single',
+    ...(retention !== 'close' ? { retention } : {}),
     maxRuns,
     maxReworks: 0,
     member,
@@ -574,6 +642,7 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     ...(scope ? { scope } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources: serializeSourcesForCanonicalIntent(sources) } : {}),
     ...(workspaceMode !== 'direct' ? { workspaceMode } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(resumeSessionId ? { resumeSessionId } : {}),
@@ -589,6 +658,7 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
   return {
     action: 'start',
     template: 'single',
+    retention,
     maxRuns,
     maxReworks: 0,
     member,
@@ -607,6 +677,7 @@ export function normalizeSingleDispatch(input: SingleDispatchRawInput): Normaliz
     ...(scope ? { scope } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources } : {}),
     workspaceMode,
     ...(workspaceId ? { workspaceId } : {}),
     ...(resumeSessionId ? { resumeSessionId } : {}),

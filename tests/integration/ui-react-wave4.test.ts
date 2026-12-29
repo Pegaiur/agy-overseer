@@ -63,7 +63,7 @@ test('Wave 4 真实挂载闭环：blockingBlind 三态、review_loop 阶段轨�
     segment: 2,
     blindReviewPending: true,
     blockingBlind: { blocked: true, state: 'ready_to_publish', solicitPostId: 200 },
-    exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume:publish', 'close'] },
+    exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume:publish', 'close'] }, // 历史只读出口原因样本
   });
   const caseReviewDetail: BoardCaseDetailProjection = makeCaseDetail(caseReview, {
     members: [

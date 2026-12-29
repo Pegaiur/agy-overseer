@@ -4,9 +4,11 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  compileRunTurnSpec,
   isActiveRunStatus,
   type CompiledCaseMember,
   type CompiledCasePlan,
+  type CompiledTurnSpec,
   type DriverProbeResult,
   type DriverRegistryPort,
   type PeerToolApprovalRule,
@@ -153,21 +155,26 @@ export class PeerInlineHub {
     readonly plan: CompiledCasePlan;
     readonly member: CompiledCaseMember;
     readonly turnContext?: ProtocolTurnContext;
+    readonly turnSpec?: CompiledTurnSpec;
     readonly workspaceId: string | null;
     readonly deadlineAt?: number;
     readonly probeResult?: DriverProbeResult;
   }): InlinePeerPreparationResult {
     const { parentRunId, caseId, segment, plan, member, turnContext, workspaceId } = params;
-    const isDepth0 = turnContext?.via !== 'ask_reply' && turnContext?.via !== 'handover';
-    const allowedTargets = [...member.canAsk];
+    const spec =
+      params.turnSpec ??
+      compileRunTurnSpec({
+        plan,
+        member,
+        memberId: member.id,
+        turnContext,
+      });
+    const allowedTargets = [...spec.allowedActions.allowedAskTargets];
 
     if (
       !this.#endpoint ||
       this.#endpoint.port <= 0 ||
-      plan.peerMode !== 'inline' ||
-      !member.inlinePeer ||
-      !isDepth0 ||
-      allowedTargets.length === 0
+      !spec.allowedActions.inlinePeer
     ) {
       return { inlinePeerActive: false, allowedTargets: [] };
     }
@@ -183,15 +190,7 @@ export class PeerInlineHub {
     }
 
     const token = crypto.randomBytes(24).toString('hex');
-    const stage: TurnStage =
-      turnContext?.stage ??
-      (plan.template === 'consult'
-        ? 'consult'
-        : plan.template === 'review_loop'
-          ? 'implement'
-          : plan.template === 'salon'
-            ? 'salon_turn'
-            : 'single');
+    const stage: TurnStage = spec.stage;
 
     const grant: InlinePeerGrant = {
       parentRunId,
@@ -624,6 +623,20 @@ export class PeerInlineHub {
           ERROR_CODES.CANCELLED,
           `轮内同伴运行 ${notice.childRunId} 已被取消（${notice.reason ?? 'cancelled'}）。`,
           { reason: 'PEER_CANCELLED', details: { childRunId: notice.childRunId, status: notice.status } },
+        ),
+      );
+      return;
+    }
+
+    if (notice.reason === 'required_artifact_too_large') {
+      waiter.reject(
+        new ContractError(
+          ERROR_CODES.TOO_LARGE,
+          `轮内同伴运行 ${notice.childRunId} 必需工件超过交付上限（${notice.reason}）。`,
+          {
+            reason: 'required_artifact_too_large',
+            details: { childRunId: notice.childRunId, status: notice.status, childReason: notice.reason },
+          },
         ),
       );
       return;

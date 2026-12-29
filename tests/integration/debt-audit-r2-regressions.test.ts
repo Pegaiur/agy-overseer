@@ -421,11 +421,15 @@ test('R2-P1#4：初始盲咨公开后持久 Codex 定向续谈发起 ask_peer，
   const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
   const signals = createSignalsStore(path.join(dir, 'signals'));
   let c1Turns = 0;
+  let capturedDirectResumePrompt = '';
   let capturedReturnCtx: DriverStartContextPort | null = null;
 
   const drivers = makeFakeDrivers((ctx) => {
     const rd = store.queryRunDetail(ctx.runId, 'internal_gather')!;
     const tc = (rd.input['turnContext'] ?? {}) as { via?: string };
+    if (rd.memberId === 'c1' && tc.via !== 'ask_return' && rd.segment === 2) {
+      capturedDirectResumePrompt = ctx.rawPrompt ?? '';
+    }
     if (rd.memberId === 'c1' && tc.via === 'ask_return') {
       capturedReturnCtx = ctx;
     }
@@ -498,7 +502,12 @@ test('R2-P1#4：初始盲咨公开后持久 Codex 定向续谈发起 ask_peer，
     const retCtx = capturedReturnCtx as DriverStartContextPort;
     assert.equal(retCtx.ephemeral, false, '非盲续谈返航绝不可被误判 forced_independent_consult 切为临时线程');
     assert.equal(retCtx.threadId, 'th-codex-pers-1', '返航必须复用本段既有持久 Codex 线程');
-    assert.match(retCtx.rawPrompt ?? '', /本段补充指令：重点核查模块X/, '返航提示词必须保留本段补充指令');
+    assert.match(capturedDirectResumePrompt, /本段补充指令：重点核查模块X/, '直接定向恢复回合必须收到 turn 指令');
+    assert.equal(
+      (retCtx.rawPrompt ?? '').includes('本段补充指令：重点核查模块X'),
+      false,
+      '自动预留的 ask_return 严禁越界继承并重复注入 turn 作用域指令',
+    );
   } finally {
     await engine.disposeAll();
     store.close();

@@ -40,6 +40,7 @@ export const DELIVERY_REASON_LABELS: Readonly<Record<string, string>> =
 export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
   /* @__PURE__ */ Object.freeze({
     single_completed: '单次任务已完成',
+    standby_ready: '查询席已待命',
     consult_gathered: '会诊意见已汇齐',
     review_approved: '评审已通过',
     review_changes_requested: '评审要求返工',
@@ -55,6 +56,7 @@ export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
     rework_disputed: '返工存在争议',
     write_delivery_unverified: '写交付未核实有效变更或写操作被拒收',
     ask_human: '等待人工回复',
+    // 历史只读标签别名（仅用于旧库只读展示，现行协议已切换至 standby / standby_ready）
     awaiting_human: '等待人工决策',
     blind_review_pending: '盲审齐卷中，等待齐卷或人工决策',
     invalid_action: '结束动作格式无效',
@@ -177,6 +179,7 @@ export const RUN_REASON_LABELS: Readonly<Record<string, string>> =
     model_ambiguous: '模型名称匹配存在歧义',
     source_run_not_found: '未找到来源运行记录',
     source_resolver_unavailable: '来源上下文解析不可用',
+    required_artifact_too_large: '必需参考工件超过大小上限',
     // 历史只读别名（新写已停用，保留读边界中文展示兼容）
     process_exit_unverified: '进程退出未证实（历史原因）',
     unsettled_process: '进程未确认停稳（历史原因）',
@@ -224,6 +227,23 @@ export const CONTROL_REASON_LABELS: Readonly<Record<string, string>> =
     blind_review_empty: '盲审征询尚无有效回复',
     return_hold_insufficient: '返航预算预留不足',
     future_segment: '等待目标指向尚未开始的未来段',
+    source_too_large: '跨案交接来源超过必需工件大小上限',
+    self_only_blind_unpublished: '原盲审尚未完成广播，拒绝同席增量复核',
+    self_only_partial_broadcast: '原盲审仅为局部公开，拒绝同席增量复核',
+    self_only_reply_not_selected: '目标审席原答卷未被广播选中，拒绝同席增量复核',
+    self_only_seed_superseded: '目标审席原盲审 seed 已被重跑替代，拒绝同席增量复核',
+    self_only_public_history_polluted: '目标审席广播后已受公开历史污染，拒绝同席增量复核',
+    self_only_adapter_unsupported: '目标审席驱动不支持自动会话复用，拒绝同席增量复核',
+    self_only_seed_chain_broken: '目标审席隔离持久盲审会话链已断，拒绝冷启降级',
+    invalid_retention: '无效的留席策略（仅允许 close 或 standby）',
+    standby_requires_single_template: 'retention="standby" 仅支持 single 单席只读查询',
+    standby_requires_single_member: 'retention="standby" 仅支持单成员只读席位',
+    standby_requires_read_access: 'retention="standby" 禁止用于写任务',
+    standby_forbids_worktree: 'retention="standby" 禁止新建独立 worktree',
+    standby_forbids_ephemeral: 'retention="standby" 禁止与 ephemeral=true 共存',
+    standby_adapter_unsupported: '目标驱动不支持自动会话复用，禁止启用 retention="standby"',
+    standby_forbids_next_action: '待命查询席仅支持省略 next 或 continue 发起续问',
+    standby_requires_message: '待命查询席续问必须提供非空 message',
   });
 
 /** 按 Case 出口域查询中文标签（命中 Case 表优先，回退 Run 与控制表；未知返回 null）。 */
@@ -321,6 +341,7 @@ export function formatReasonLabel(
 /** 收敛态（converged）规范退出原因列表。 */
 export const CONVERGED_EXIT_REASONS = /* @__PURE__ */ Object.freeze([
   'single_completed',
+  'standby_ready',
   'consult_gathered',
   'review_approved',
   'salon_completed',

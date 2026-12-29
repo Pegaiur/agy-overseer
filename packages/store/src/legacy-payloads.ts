@@ -39,9 +39,9 @@ export function normalizeDeliveryPayloadOnRead<T extends Readonly<Record<string,
 
 /**
  * 归一单条 pendingWakes 记录：
- * - 兼容原生 v5 `PendingWake`（保留原 key）；
+ * - 兼容原生 v5 `PendingWake`（保留原 key，并将历史段级 `status: 'awaiting_human'` 归一为 `'standby'`）；
  * - 兼容 v4 旧形态 `{ waitId, runId?, status, endedAt }`（毫秒时间戳转 ISO，兼容 v4 segment wake 含 `runId === waitId` 且无 `revision`）：
- *   - `waitId` 匹配 `*.s<N>` 或 `status === 'awaiting_human'` -> 归一为 `scope: 'segment'` 与稳定历史 key `legacy-segment:${waitId}:${status}`；
+ *   - `waitId` 匹配 `*.s<N>` 或 `status ∈ {'awaiting_human', 'standby'}` -> 归一为 `scope: 'segment', status: 'standby'` 与稳定历史 key `legacy-segment:${waitId}:${status}`（保原 key 供清除）；
  *   - 其余 -> 归一为 `scope: 'run'` 与原生 key `run:${runId}:${status}`。
  */
 export function normalizePendingWakeEntry(
@@ -97,7 +97,7 @@ export function normalizePendingWakeEntry(
       waitId,
       caseId,
       segment,
-      status: 'awaiting_human',
+      status: 'standby',
       reason: rawReason ?? 'handle_lost',
       createdAt,
     };
@@ -108,7 +108,7 @@ export function normalizePendingWakeEntry(
   if (!anchorId) return null;
 
   const segMatch = SEGMENT_WAIT_ID_RE.exec(anchorId);
-  const isSegment = segMatch !== null || rawStatus === 'awaiting_human';
+  const isSegment = segMatch !== null || rawStatus === 'awaiting_human' || rawStatus === 'standby';
 
   if (isSegment) {
     const caseId =
@@ -122,14 +122,14 @@ export function normalizePendingWakeEntry(
           ? Number(segMatch[2])
           : 1;
     const waitId = rawWaitId ?? (segMatch ? anchorId : `${caseId}.s${segment}`);
-    const statusForKey = rawStatus ?? 'awaiting_human';
+    const statusForKey = rawStatus ?? 'standby';
     return {
       key: rawKey ?? `legacy-segment:${waitId}:${statusForKey}`,
       scope: 'segment',
       waitId,
       caseId,
       segment,
-      status: 'awaiting_human',
+      status: 'standby',
       reason: rawReason ?? 'handle_lost',
       createdAt,
     };
@@ -147,12 +147,13 @@ export function normalizePendingWakeEntry(
   };
 }
 
-/** 计算 pendingWake 逻辑身份去重键（不依赖变动 revision），供 recoverTx 双分支防重复追加。 */
+/** 计算 pendingWake 逻辑身份去重键（不依赖变动 revision，同段旧 awaiting_human 与新 standby 统一去重），供 recoverTx 双分支防重复追加。 */
 export function getPendingWakeLogicalId(wake: PendingWake): string {
   if (wake.scope === 'run') {
     return `run:${wake.runId}:${wake.status}`;
   }
-  return `segment:${wake.waitId}:${wake.status}`;
+  const normalizedStatus = (wake.status as string) === 'awaiting_human' ? 'standby' : wake.status;
+  return `segment:${wake.waitId}:${normalizedStatus}`;
 }
 
 /** 批量归一 pendingWakes 并按逻辑身份去重（保留首次出现条目）。 */
@@ -175,29 +176,62 @@ export function normalizePendingWakesList(
   return normalized;
 }
 
+/** 读投影归一 Case config 中的 pendingWakes（兼容历史 awaiting_human、保留原 key 并按逻辑身份去重）。 */
+export function normalizeCaseConfigOnRead(
+  config: Readonly<Record<string, unknown>>,
+  caseId: string,
+  fallbackIso: string,
+): Record<string, unknown> {
+  if (!Array.isArray(config['pendingWakes'])) return { ...config };
+  return {
+    ...config,
+    pendingWakes: normalizePendingWakesList(config['pendingWakes'], caseId, fallbackIso),
+  };
+}
+
+/** 判定绑定是否为独立盲审隔离持久 seed（内部可续聊，外部视图绝不泄露会话锚点）。 */
+export function isIsolatedBlindSeedBinding(binding: Readonly<Record<string, unknown>>): boolean {
+  return binding['isolatedBlindSeed'] === true;
+}
+
+/** 判定运行是否归属隔离持久盲审 seed 或其 self_only 续聊链（含历史缺少 binding.isolatedBlindSeed 的 self_only 兜底）。 */
+export function isIsolatedBlindSessionRun(
+  binding: Readonly<Record<string, unknown>>,
+  input?: Readonly<Record<string, unknown>>,
+): boolean {
+  return binding['isolatedBlindSeed'] === true || input?.['historyScope'] === 'self_only';
+}
+
 /**
- * 外部视角临时轮绑定剥离（单源复用：`queries.ts#queryRunDetailRead` 与 `board-projection.ts`）：
- * 剥离 `binding.threadId`、`codex-thread:` 前缀的 `binding.sessionKey` 与顶层 `sessionKey`。
+ * 外部视角临时轮/隔离盲审链（seed 及全部 self_only 续聊）绑定剥离：
+ * 剥离 `binding.threadId`、`binding.pendingThreadId`、`codex-thread:` 前缀键与顶层 `sessionKey`；
+ * 命中隔离盲审链时同时剥离 `acpSessionId` / `sessionId` / `geminiDir` / `isolatedBlindSeed` 及全部 `sessionKey`。
  */
 export function stripEphemeralBindingForExternal(
   binding: Readonly<Record<string, unknown>>,
   topSessionKey: string | null,
+  options?: { readonly forceIsolated?: boolean },
 ): {
   readonly binding: Record<string, unknown>;
   readonly sessionKey: string | null;
 } {
+  const isBlindSeed = options?.forceIsolated === true || binding['isolatedBlindSeed'] === true;
   const cleanBinding: Record<string, unknown> = { ...binding };
   delete cleanBinding['threadId'];
-  if (
-    typeof cleanBinding['sessionKey'] === 'string' &&
-    cleanBinding['sessionKey'].startsWith(CODEX_THREAD_KEY_PREFIX)
-  ) {
+  delete cleanBinding['pendingThreadId'];
+  if (isBlindSeed) {
+    delete cleanBinding['acpSessionId'];
+    delete cleanBinding['sessionId'];
+    delete cleanBinding['geminiDir'];
+    delete cleanBinding['isolatedBlindSeed'];
+  }
+  const shouldStripKey = (k: unknown): boolean =>
+    typeof k === 'string' &&
+    (isBlindSeed || k.startsWith(CODEX_THREAD_KEY_PREFIX));
+  if (shouldStripKey(cleanBinding['sessionKey'])) {
     delete cleanBinding['sessionKey'];
   }
-  const cleanSessionKey =
-    typeof topSessionKey === 'string' && topSessionKey.startsWith(CODEX_THREAD_KEY_PREFIX)
-      ? null
-      : topSessionKey;
+  const cleanSessionKey = shouldStripKey(topSessionKey) ? null : topSessionKey;
   return {
     binding: cleanBinding,
     sessionKey: cleanSessionKey,
@@ -205,19 +239,54 @@ export function stripEphemeralBindingForExternal(
 }
 
 /**
- * 外部视角临时轮 input 剥离（单源复用：`queries.ts#queryRunDetailRead` 与 `board-projection.ts`）：
- * 仅剥离 `input.threadId` 与 `codex-thread:` 前缀的 `input.sessionKey`，保留内部库值供规划器读取。
+ * 外部视角临时轮/隔离盲审链 input 剥离：
+ * 剥离 `input.threadId`、`input.pendingThreadId` 与 `codex-thread:` 键；隔离盲审链同时剥离 `sessionKey`/`resumeSessionId`/`sessionId`。
  */
 export function stripEphemeralInputForExternal(
   input: Readonly<Record<string, unknown>>,
+  options?: { readonly forceIsolated?: boolean },
 ): Record<string, unknown> {
+  const isIsolated = options?.forceIsolated === true || input['historyScope'] === 'self_only';
   const clean: Record<string, unknown> = { ...input };
   delete clean['threadId'];
-  if (
+  delete clean['pendingThreadId'];
+  if (isIsolated) {
+    delete clean['resumeSessionId'];
+    delete clean['sessionId'];
+    delete clean['sessionKey'];
+  } else if (
     typeof clean['sessionKey'] === 'string' &&
     clean['sessionKey'].startsWith(CODEX_THREAD_KEY_PREFIX)
   ) {
     delete clean['sessionKey'];
   }
   return clean;
+}
+
+const CODEX_THREAD_URI_PREFIX = 'codex://threads/' as const;
+
+/**
+ * 外部视角临时轮/隔离盲审链 result 脱敏（单源复用：`queries.ts#queryRunDetailRead` 与 `board-projection.ts`）：
+ * 剥离 `result.threadId` 与 `result.evidence[]` 中 `codex://threads/<threadId>` 内部线程 URI，保留原始库值供内部复用。
+ */
+export function stripEphemeralResultForExternal(
+  result: Readonly<Record<string, unknown>> | null,
+): Record<string, unknown> | null {
+  if (!result) return null;
+  let mutated = false;
+  const clean: Record<string, unknown> = { ...result };
+  if ('threadId' in clean) {
+    delete clean['threadId'];
+    mutated = true;
+  }
+  if (Array.isArray(clean['evidence'])) {
+    const filtered = (clean['evidence'] as unknown[]).filter(
+      (item) => !(typeof item === 'string' && item.startsWith(CODEX_THREAD_URI_PREFIX)),
+    );
+    if (filtered.length !== (clean['evidence'] as unknown[]).length) {
+      clean['evidence'] = filtered;
+      mutated = true;
+    }
+  }
+  return mutated ? clean : { ...result };
 }

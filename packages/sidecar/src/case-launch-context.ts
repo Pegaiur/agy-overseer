@@ -1,7 +1,10 @@
 // packages/sidecar/src/case-launch-context.ts — 已预留 Run 工作区隔离计算与父/子 deadlineAt 单源对齐
 
 import {
+  compileRunTurnSpec,
+  type CompiledCaseMember,
   type CompiledCasePlan,
+  type CompiledTurnSpec,
   type ProtocolTurnContext,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
@@ -154,6 +157,47 @@ export function resolveStoredRunLaunchWorkspace(params: {
     expectedLockedCheckout,
     isolatedFromAuthorWorktree: false,
   };
+}
+
+/** 为已预留 Run 编译单源 CompiledTurnSpec（消费关联征询帖盲审事实与 Run 输入）。 */
+export function compileStoredRunTurnSpec(params: {
+  readonly caseDetail: CaseDetailView;
+  readonly runDetail: RunDetailView;
+  readonly plan: CompiledCasePlan;
+  readonly member: CompiledCaseMember;
+  readonly turnContext: ProtocolTurnContext;
+  readonly isInlineChild: boolean;
+}): CompiledTurnSpec {
+  const { caseDetail, runDetail, plan, member, turnContext, isInlineChild } = params;
+  const triggerPost = runDetail.triggerPostId
+    ? caseDetail.posts.find((p) => p.id === runDetail.triggerPostId)
+    : undefined;
+  const solicitPost = turnContext.solicitPostId
+    ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
+    : triggerPost;
+  return compileRunTurnSpec({
+    plan,
+    member,
+    memberId: runDetail.memberId,
+    access: runDetail.access,
+    turnContext,
+    purpose: runDetail.purpose,
+    isInlineChild,
+    resumeKind: typeof runDetail.input['resumeKind'] === 'string' ? runDetail.input['resumeKind'] : null,
+    solicitIndependentReview:
+      solicitPost && typeof solicitPost.payload['independentReview'] === 'boolean'
+        ? solicitPost.payload['independentReview'] === true
+        : undefined,
+    runIndependentBlind:
+      typeof runDetail.input['independentBlind'] === 'boolean'
+        ? (runDetail.input['independentBlind'] as boolean)
+        : undefined,
+    explicitReviewRetry: runDetail.input['explicitReviewRetry'] === true,
+    retention: caseDetail.config['retention'] === 'standby' ? 'standby' : 'close',
+    ...(runDetail.input['historyScope'] === 'self_only'
+      ? { historyScope: 'self_only' as const }
+      : {}),
+  });
 }
 
 /** 单源计算 Run 绝对执行截止时间：轮内子 Run 自动受父 Run deadlineAt 封顶（不受单次问询短 timeoutMs 截断）。 */

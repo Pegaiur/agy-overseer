@@ -23,6 +23,7 @@ import {
 import {
   extractLastSalonSeatIndex,
   extractSalonHistory,
+  extractSalonVoteBarrier,
 } from './case-advance-history.ts';
 import { planGatherStageAdvance } from './case-advance-gather.ts';
 import {
@@ -334,9 +335,11 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       ? ctx.caseDetail.posts.find((p) => p.id === solicitPostId)
       : undefined;
 
-    // review_loop 非正式 continue 或非评审员只读续谈，以及 consult 非正式 continue（触发帖非 solicit）：走只读续谈齐卷，绝不替代正式评审
+    // review_loop 非正式 continue / self_only 或非评审员只读续谈，以及 consult / salon_blind 的 self_only 与非正式续谈：走只读续谈齐卷，绝不替代正式盲审
+    const isSelfOnlyRun = runInput['historyScope'] === 'self_only';
     const isFormalGather =
-      (tc.stage === 'review' &&
+      !isSelfOnlyRun &&
+      ((tc.stage === 'review' &&
         ctx.caseDetail.template === 'review_loop' &&
         runInput['resumeKind'] !== 'continue' &&
         ctx.plan.reviewers.includes(ctx.runDetail.memberId) &&
@@ -350,7 +353,9 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       (tc.stage === 'consult' &&
         solicitPost?.kind === 'question' &&
         solicitPost.payload['kind'] === 'solicit') ||
-      tc.stage === 'salon_blind';
+      (tc.stage === 'salon_blind' &&
+        solicitPost?.kind === 'question' &&
+        solicitPost.payload['kind'] === 'solicit'));
     if (!isFormalGather) {
       const triggerRefId = ctx.runDetail.triggerPostId;
       const isPeerAct =
@@ -455,6 +460,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       const fresh = ctx.store.queryCaseDetailAllPosts(txCtx.caseId, { viewer: 'internal_gather' })!;
       const priorPosts = fresh.posts.filter((p) => p.id !== txCtx.replyPostId);
       const historyWithoutCurrent = extractSalonHistory(priorPosts);
+      const voteBarrier = extractSalonVoteBarrier(priorPosts);
       const lastSeatIndex = extractLastSalonSeatIndex(priorPosts, ctx.plan.participants);
       const decision = decideSalonTurn({
         plan: ctx.plan,
@@ -464,6 +470,9 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         ...(lastSeatIndex !== undefined ? { lastSeatIndex } : {}),
         parsedAction: ctx.parsedAction,
         historyInRound: historyWithoutCurrent,
+        ...(voteBarrier !== null
+          ? { voteBarrierPostId: voteBarrier.postId, voteBarrierSegment: voteBarrier.segment }
+          : {}),
         sourceRunId: ctx.runDetail.runId,
       });
 

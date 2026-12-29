@@ -35,12 +35,21 @@ import {
 import {
   getPendingWakeLogicalId,
   isEffectiveDeliveryPayload,
+  isIsolatedBlindSeedBinding,
   normalizeDeliveryPayloadOnRead,
   normalizePendingWakeEntry,
   normalizePendingWakesList,
   stripEphemeralBindingForExternal,
   stripEphemeralInputForExternal,
 } from './legacy-payloads.ts';
+import {
+  FREEZE_MAX_SINGLE_SOURCE_BYTES,
+  FREEZE_MAX_TOTAL_SOURCES_BYTES,
+  freezeCaseSourcesRead,
+  type FreezeCaseSourcesInput,
+} from './source-freeze.ts';
+import type { StoreHandle } from './store-handle.ts';
+import { loadSelfOnlyResumeContext } from './writes-resume-self-only.ts';
 import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
@@ -175,6 +184,11 @@ import {
   type QueryListRunsOptions,
 } from './queries-views.ts';
 import {
+  MAX_STANDBY_SEATS,
+  queryStandbySeatsRead,
+  type StandbySeatSummary,
+} from './queries-standby.ts';
+import {
   BOARD_ARTIFACT_DEFAULT_LIMIT,
   BOARD_ARTIFACT_MAX_LIMIT,
   BOARD_ARTIFACT_MIN_LIMIT,
@@ -271,6 +285,8 @@ export {
   COMPACT_LIST_BYTE_BUDGET,
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
+  FREEZE_MAX_SINGLE_SOURCE_BYTES,
+  FREEZE_MAX_TOTAL_SOURCES_BYTES,
   FULL_DEFAULT_LIMIT,
   LIST_MAX_LIMIT,
   STORE_SCHEMA_VERSION,
@@ -282,10 +298,13 @@ export {
   buildGatherBroadcastPayload,
   checkRunEligibleForWorkerSource,
   checkSessionAndMemoryConflicts,
+  freezeCaseSourcesRead,
   hasActiveDirectRunForSolicit,
   isDirectSolicitAttemptRunRow,
+  isIsolatedBlindSeedBinding,
   isPostVisibleToWorker,
   loadAndBuildGatherBroadcastForSolicit,
+  loadSelfOnlyResumeContext,
   publishBlindSolicitInTx,
   selectLatestRepliesForSolicit,
   computeBoardFilterHash,
@@ -301,6 +320,7 @@ export {
   isTransientSqliteBusyError,
   listBoardRead,
   listBoardWorkspacesRead,
+  MAX_STANDBY_SEATS,
   mapBoardWorkspaceRow,
   normalizeDeliveryPayloadOnRead,
   normalizeMemoryResourceKey,
@@ -315,6 +335,7 @@ export {
   queryBoardArtifactSliceRead,
   queryBoardCaseDetailRead,
   queryBoardRunDetailRead,
+  queryStandbySeatsRead,
   refundReturnHold,
   reserveReturnHold,
   resolveAuthorizedArtifactPath,
@@ -348,6 +369,7 @@ export type {
   CompactCaseListItem,
   CompactRunListItem,
   FinalizeStopInput,
+  FreezeCaseSourcesInput,
   FullRunListItem,
   ImmediateTransactionErrorMeta,
   ImmediateTransactionRollbackState,
@@ -387,9 +409,11 @@ export type {
   SelectedGatherBroadcast,
   SettleAndAdvanceInput,
   SettleAndAdvanceResult,
+  StandbySeatSummary,
   StartCaseInput,
   StartMultiCaseInput,
   StartMultiCaseResult,
+  StoreHandle,
   TransitionIdleCaseToWaitingInput,
   VisibilityViewer,
   WorkerSourceEligibility,
@@ -397,162 +421,6 @@ export type {
   WorkspaceWriteLockTarget,
   WorktreeRetentionVerifier,
 };
-
-export interface StoreHandle extends StorePort {
-  readonly dbPath: string;
-  readonly schemaVersion: number;
-  ping(): number;
-  startCase(input: StartCaseInput): StoreStartCasePortResult;
-  startCase(input: StartMultiCaseInput): StartMultiCaseResult;
-  reserveKeys(input: {
-    readonly runId: string;
-    readonly instanceId: string;
-    readonly sessionKey?: string | null;
-    readonly replaceSessionKey?: boolean;
-    readonly memoryKey?: string | null;
-    readonly pendingThreadId?: string | null;
-    readonly bindingPatch?: Readonly<Record<string, unknown>>;
-    readonly now?: string;
-  }): void;
-  updateRunBinding(input: {
-    readonly runId: string;
-    readonly instanceId: string;
-    readonly binding: Readonly<Record<string, unknown>>;
-    readonly now?: string;
-  }): void;
-  markBeforeSend(input: {
-    readonly runId: string;
-    readonly instanceId: string;
-    readonly binding?: Readonly<Record<string, unknown>>;
-    readonly turnId?: string;
-    readonly now?: string;
-  }): { readonly sendState: SendState };
-  markStarted(input: {
-    readonly runId: string;
-    readonly instanceId: string;
-    readonly activityText?: string;
-    readonly execution?: Readonly<Record<string, unknown>>;
-    readonly binding?: Readonly<Record<string, unknown>>;
-    readonly turnId?: string;
-    readonly now?: string;
-  }): void;
-  recordRunActivity(input: {
-    readonly runId: string;
-    readonly instanceId: string;
-    readonly activityText?: string | null;
-    readonly toolEvents?: readonly Readonly<Record<string, unknown>>[];
-    readonly liveness?: RunLiveness;
-    readonly now?: string;
-  }): void;
-  markStopping(input: {
-    readonly runId: string;
-    readonly instanceId: string;
-    readonly reason?: string;
-    readonly now?: string;
-  }): void;
-  commitRunSettlementAndAdvance(input: CommitSettlementInput): StoreSettlementPortResult;
-  commitSettlementFallback(
-    input: StoreSettlementFallbackPortInput,
-  ): StoreSettlementFallbackPortResult;
-  recover(input: { readonly instanceId: string; readonly now?: string }): StoreRecoverPortResult;
-  listPendingWakes(): readonly PendingWakeEntryPort[];
-  clearPendingWakes(input: {
-    readonly caseId: string;
-    readonly wakeKeys?: readonly string[];
-    readonly now?: string;
-  }): void;
-  reserveStopControl(input: ReserveStopInput): ReserveStopResult;
-  finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>>;
-  releaseRun(input: ReleaseRunInput): ReleaseRunResult;
-  pauseCase(input: PauseCaseInput): StoreCaseControlPortResult;
-  closeCase(input: CloseCaseInput): StoreCaseControlPortResult & {
-    readonly acceptedVersion?: number | string;
-    readonly reviewId?: number | string;
-    readonly currentV?: number;
-  };
-  startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult;
-  resumeCase(input: ResumeCaseInput): ResumeCaseResult;
-  reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult;
-  reserveInlinePeerAsk(input: ReserveInlinePeerAskInput): ReserveInlinePeerAskResult;
-  transitionIdleCaseToWaiting(
-    input: TransitionIdleCaseToWaitingInput,
-  ): { readonly transitioned: boolean; readonly revision: number };
-  publishBroadcastAndReserve(input: PublishBroadcastInput): PublishBroadcastResult;
-  settleRunAndAdvanceWithSavepoint(input: SettleAndAdvanceInput): SettleAndAdvanceResult;
-  recordDeferredPeerFailure(input: {
-    readonly caseId: string;
-    readonly segment: number;
-    readonly solicitPostId?: number;
-    readonly reason: string;
-    readonly sourceRunId?: string;
-    readonly askerMemberIds?: readonly string[];
-    readonly questionPostIds?: readonly number[];
-  }): void;
-  getBlindVisibilityContext(caseId: string): BlindVisibilityContext;
-  checkRunEligibleForWorkerSource(runId: string): WorkerSourceEligibility;
-  isPostVisibleToWorker(ctx: BlindVisibilityContext, postId: number): boolean;
-  hasActiveDirectRunForSolicit(caseId: string, solicitPostId: number, excludeRunId?: string): boolean;
-  queryRequest(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
-  queryRunStatus(runId: string, viewer?: VisibilityViewer): RunStatusView | null;
-  queryCaseStatus(caseId: string): CaseStatusView | null;
-  queryRunDetail(runId: string, viewer?: VisibilityViewer): RunDetailView | null;
-  queryCaseDetail(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
-  queryCaseDetailAllPosts(
-    caseId: string,
-    options?: { readonly viewer?: VisibilityViewer; readonly afterPostId?: number },
-  ): CaseDetailView | null;
-  queryWorkspace(workspaceId: string): WorkspaceView | null;
-  queryListRunsView(options?: QueryListRunsOptions): ReturnType<typeof queryListRunsView>;
-  queryCaseListView(options?: QueryCaseListOptions): ReturnType<typeof queryCaseListView>;
-  queryRunStatusView(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryRunStatusView>;
-  queryRunDetailView(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryRunDetailView>;
-  queryCaseStatusView(caseId: string): CaseStatusView | null;
-  queryCaseDetailView(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
-  queryProjectsView(options?: Parameters<typeof queryProjectsView>[1]): ReturnType<typeof queryProjectsView>;
-  queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult;
-  queryRequestView(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
-  queryReconcileTarget(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryReconcileTargetRead>;
-  queryAllCaseReplies(caseId: string, viewer?: VisibilityViewer): readonly PostView[];
-  extractExplicitMemberSessionKey(
-    caseId: string,
-    memberId: string,
-    memberIndex: number,
-    rosterLength: number,
-    adapter?: string,
-  ): string | null;
-  listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
-  listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;
-  listBoard(options?: ListBoardOptions): ListBoardResult;
-  queryBoardRunDetail(
-    runId: string,
-    options?: {
-      readonly runsDir?: string;
-      readonly viewer?: VisibilityViewer;
-      readonly retentionVerifier?: WorktreeRetentionVerifier;
-    },
-  ): BoardRunDetailResult | null;
-  queryBoardCaseDetail(
-    caseId: string,
-    options?: {
-      readonly afterPostId?: number;
-      readonly limit?: number;
-      readonly viewer?: VisibilityViewer;
-    },
-  ): BoardCaseDetailResult | null;
-  queryBoardArtifactSlice(input: {
-    readonly runId: string;
-    readonly artifactKind: 'report' | 'diff';
-    readonly offset?: number;
-    readonly limit?: number;
-    readonly runsDir?: string;
-    readonly viewer?: VisibilityViewer;
-    readonly readFileBytes?: (filePath: string) => Uint8Array;
-  }): ReturnType<typeof queryBoardArtifactSliceRead>;
-  listBoardWorkspaces(): ReturnType<typeof listBoardWorkspacesRead>;
-  listProjects(): readonly ProjectSummaryView[];
-  getActivityCounts(): StoreActivityCountsPort;
-  close(): void;
-}
 
 /**
  * 按需动态加载 node:sqlite 并打开/核验 overseer-v4.sqlite（user_version = 5）。
@@ -677,6 +545,9 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     recordDeferredPeerFailure(input) {
       recordDeferredPeerFailureTx(db, input);
+    },
+    freezeCaseSources(input: FreezeCaseSourcesInput) {
+      return freezeCaseSourcesRead(db, input);
     },
     getBlindVisibilityContext(caseId: string): BlindVisibilityContext {
       const row = db.prepare(`SELECT state FROM cases WHERE id = ?`).get(caseId) as

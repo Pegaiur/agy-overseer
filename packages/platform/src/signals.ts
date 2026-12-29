@@ -77,7 +77,17 @@ export function readDoneSignal(signalDir: string, id: string): DoneSignalPayload
     } catch {
       return null;
     }
-    return isValidDoneSignalPayload(parsed) ? parsed : null;
+    if (!isValidDoneSignalPayload(parsed)) return null;
+    // 读边界兼容历史旧 .done 文件的 status='awaiting_human'，保持磁盘文件不变
+    if (parsed.status === 'awaiting_human') {
+      return {
+        v: 1,
+        runId: parsed.runId,
+        status: 'standby',
+        endedAt: parsed.endedAt,
+      };
+    }
+    return parsed;
   } finally {
     fs.closeSync(fd);
   }

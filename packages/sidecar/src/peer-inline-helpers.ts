@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  OVSR_ACTION_MAX_ASK_QUESTION_CHARS,
   type DriverProbeResult,
   type DriverRegistryPort,
   type PeerToolApprovalRule,
@@ -88,7 +89,7 @@ export function isInlinePeerEffectiveCapable(
 
 export const INLINE_PEER_DEFAULT_WAIT_MS = 90_000;
 export const INLINE_PEER_MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
-export const INLINE_PEER_MAX_QUESTION_CHARS = 4_000;
+export const INLINE_PEER_MAX_QUESTION_CHARS = OVSR_ACTION_MAX_ASK_QUESTION_CHARS;
 export const INLINE_PEER_MAX_TO_CHARS = 64;
 export const INLINE_PEER_MAX_REFS = 16;
 export const INLINE_PEER_MAX_REF_CHARS = 512;

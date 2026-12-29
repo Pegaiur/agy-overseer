@@ -17,10 +17,13 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import {
+  isIsolatedBlindSessionRun,
+  normalizeCaseConfigOnRead,
   normalizeDeliveryPayloadOnRead,
   normalizePendingWakesList,
   stripEphemeralBindingForExternal,
   stripEphemeralInputForExternal,
+  stripEphemeralResultForExternal,
 } from './legacy-payloads.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import {
@@ -332,13 +335,23 @@ export function queryRunDetailRead(
 
   const rawTopSessionKey = (row['session_key'] as string | null) ?? null;
   const rawInput = parseJsonObject(row['input_json'] as string);
-  const isExternalEphemeral = viewer !== 'internal_gather' && bindingState.isEphemeral;
-  const externalSafeBinding = isExternalEphemeral
-    ? stripEphemeralBindingForExternal(bindingState.binding, rawTopSessionKey)
+  const isIsolatedBlind = isIsolatedBlindSessionRun(bindingState.binding, rawInput);
+  const hideExternalSessionAnchor =
+    viewer !== 'internal_gather' && (bindingState.isEphemeral || isIsolatedBlind);
+  const externalSafeBinding = hideExternalSessionAnchor
+    ? stripEphemeralBindingForExternal(bindingState.binding, rawTopSessionKey, {
+        forceIsolated: isIsolatedBlind,
+      })
     : { binding: bindingState.binding, sessionKey: rawTopSessionKey };
-  const externalSafeInput = isExternalEphemeral
-    ? stripEphemeralInputForExternal(rawInput)
+  const externalSafeInput = hideExternalSessionAnchor
+    ? stripEphemeralInputForExternal(rawInput, { forceIsolated: isIsolatedBlind })
     : rawInput;
+
+  const rawResult =
+    typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null;
+  const externalSafeResult = hideExternalSessionAnchor
+    ? stripEphemeralResultForExternal(rawResult)
+    : rawResult;
 
   const rawDetail: RunDetailView = {
     ...statusView,
@@ -350,8 +363,7 @@ export function queryRunDetailRead(
     input: externalSafeInput,
     execution: parseJsonObject(row['execution_json'] as string),
     binding: externalSafeBinding.binding,
-    result:
-      typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null,
+    result: externalSafeResult,
     workspace,
   };
 
@@ -448,7 +460,11 @@ function readCaseDetailInternal(
     ...statusView,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
-    config: parseJsonObject(row['config_json'] as string),
+    config: normalizeCaseConfigOnRead(
+      parseJsonObject(row['config_json'] as string),
+      caseId,
+      String(row['updated_at']),
+    ),
     members: filteredMembers,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
     runs: runRows.map((r) => mapRunRowToStatus(r)),

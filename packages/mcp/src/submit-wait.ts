@@ -5,6 +5,7 @@ import {
   ContractError,
   ERROR_CODES,
   hasExplicitWorkspaceSelectorOrReuse,
+  resolveRequestWaitTrackingKind,
   type CaseStatusSnapshotPort,
   type RequestSnapshotPort,
   type RunStatusSnapshotPort,
@@ -303,8 +304,13 @@ export async function runSubmitWaitOrchestrator(
     ? (submitData['runIds'].filter((x): x is string => typeof x === 'string') as string[])
     : undefined;
 
-  const trackKind: 'run' | 'case' =
-    input.op === 'dispatch' && submittedRunId ? 'run' : 'case';
+  const trackKind: 'run' | 'case' = resolveRequestWaitTrackingKind({
+    op: input.op,
+    receipt: submitData,
+    payload: input.payload,
+    submittedRunId,
+    submittedCaseId,
+  });
 
   const watcher = createSignalDirectoryWatcher(options.signalsDir);
 

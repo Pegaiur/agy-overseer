@@ -180,7 +180,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
     cancelled: false,
     advisories: ['advisory-' + 'a'.repeat(300)],
     aliases: [{ requestId: 'req-sw-budget', ref: 'case-sw-budget.s1', kind: 'case' }],
-    counts: { total: 1, pending: 0, settled: 0, awaiting_human: 1, superseded: 0, error: 0 },
+    counts: { total: 1, pending: 0, settled: 0, standby: 1, superseded: 0, error: 0 },
     nextWait: {
       mode: 'any',
       timeoutSec: 300,
@@ -205,7 +205,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
       {
         ref: 'case-sw-budget.s1',
         kind: 'case',
-        state: 'awaiting_human',
+        state: 'standby',
         caseId: 'case-sw-budget',
         segment: 1,
         currentSegment: 1,
@@ -232,7 +232,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
     cancelled: false,
     items: [],
     aliases: [],
-    counts: { total: 0, pending: 0, settled: 0, awaiting_human: 0, superseded: 0, error: 0 },
+    counts: { total: 0, pending: 0, settled: 0, standby: 0, superseded: 0, error: 0 },
     nextWait: null,
     receipt: {
       requestId: 'req-sw-budget',
@@ -271,7 +271,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
     cancelled: false,
     items: [],
     aliases: [],
-    counts: { total: 0, pending: 0, settled: 0, awaiting_human: 0, superseded: 0, error: 0 },
+    counts: { total: 0, pending: 0, settled: 0, standby: 0, superseded: 0, error: 0 },
     nextWait: null,
     receipt: {
       requestId: 'req-sw-budget',
@@ -311,7 +311,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
       },
     ],
     aliases: [],
-    counts: { total: 1, pending: 0, settled: 1, awaiting_human: 0, superseded: 0, error: 0 },
+    counts: { total: 1, pending: 0, settled: 1, standby: 0, superseded: 0, error: 0 },
     nextWait: null,
   };
   const step4NoRecRes = fitWaitOutputToBudget(noReceiptOutput, {
@@ -334,7 +334,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
     total: 1,
     pending: 0,
     settled: 0,
-    awaiting_human: 0,
+    standby: 0,
     superseded: 0,
     error: 1,
   });
@@ -632,7 +632,7 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
     cancelled: false,
     items: [{ ref: 'run-keep-1', kind: 'run', state: 'settled', summary: 'x'.repeat(400) }],
     aliases: [],
-    counts: { total: 1, pending: 0, settled: 1, awaiting_human: 0, superseded: 0, error: 0 },
+    counts: { total: 1, pending: 0, settled: 1, standby: 0, superseded: 0, error: 0 },
     nextWait: null,
     receipt: {
       requestId: 'req-keep-1',

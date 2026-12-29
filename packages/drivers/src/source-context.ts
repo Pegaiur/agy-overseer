@@ -7,7 +7,7 @@ import type {
   RunAccess,
   SourceContextMode,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin, normalizeWinPath, realpathSafe } from '@ovsr/platform';
+import { foldFrozenCwdKey, foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
 import {
   extractDeliveryBasis,
   isReplyHidden,
@@ -88,6 +88,7 @@ export interface PrepareCaseContextInput {
   readonly deltaHeader?: string;
   /** 任务访问权限：为 'read' 时在中性协作上下文中注入简洁的只读任务边界说明。 */
   readonly access?: 'read' | 'write';
+  readonly platform?: NodeJS.Platform;
 }
 
 export interface PreparedCaseContextResult {
@@ -251,6 +252,7 @@ export function prepareCaseContext(input: PrepareCaseContextInput): PreparedCase
           runsDir: effectiveRunsDir,
           runId: effectiveRunId,
           omitPatchBody: input.omitDeliveryPatchBody,
+          platform: input.platform,
         });
         if (loaded.ok) {
           sections.push(`[交付材料]\n${loaded.sections.join('\n\n')}`);
@@ -399,12 +401,6 @@ export function wrapSourceContextSections(
   return `${header}\n\n${nonEmptySections.join('\n\n')}\n\n=== 参考材料结束；以下为本次任务指令 ===`;
 }
 
-function canonicalizeCheckoutRoot(rawPath: string, platform: NodeJS.Platform): string {
-  const candidate =
-    platform === process.platform && fs.existsSync(rawPath) ? realpathSafe(rawPath) : rawPath;
-  return foldPathKey(normalizeWinPath(candidate), platform);
-}
-
 function checkCheckoutCompatibility(input: ResolveSourceRunInput): boolean {
   const platform = input.platform ?? process.platform;
   const { sourceRun, targetCheckoutRoot, targetCheckoutKey } = input;
@@ -420,8 +416,8 @@ function checkCheckoutCompatibility(input: ResolveSourceRunInput): boolean {
   }
   if (sourceRun.checkoutRoot && targetCheckoutRoot) {
     return (
-      canonicalizeCheckoutRoot(sourceRun.checkoutRoot, platform) ===
-      canonicalizeCheckoutRoot(targetCheckoutRoot, platform)
+      foldFrozenCwdKey(sourceRun.checkoutRoot, platform) ===
+      foldFrozenCwdKey(targetCheckoutRoot, platform)
     );
   }
   return false;
@@ -430,6 +426,7 @@ function checkCheckoutCompatibility(input: ResolveSourceRunInput): boolean {
 /** 解析单个上游 sourceRun（支持 default / changes，仅产出待投递元数据候选）。 */
 export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveContextResult {
   const { sourceRun } = input;
+  const platform = input.platform ?? process.platform;
   const mode = input.sourceMode ?? 'default';
   const profile = input.driverProfile ?? 'acp';
 
@@ -476,6 +473,7 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
     const loaded = loadFrozenChangesSections({
       runsDir,
       runId: sourceRun.runId,
+      platform,
     });
     if (!loaded.ok) {
       return loaded;
@@ -510,7 +508,7 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
         const realReport = realpathSafe(reportPath);
         if (
           !isWithinRootWin(realReport, realRunsRoot) ||
-          foldPathKey(realReport) === foldPathKey(realRunsRoot) ||
+          foldPathKey(realReport, platform) === foldPathKey(realRunsRoot, platform) ||
           fs.lstatSync(reportPath).isSymbolicLink()
         ) {
           return {
@@ -532,7 +530,11 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
   }
 
   if (profile === 'gpt' && (!reportClipped || reportClipped.text.length === 0)) {
-    const fb = tryLoadGptDefaultArchiveFallback({ runsDir: effectiveRunsDir, runId: sourceRun.runId });
+    const fb = tryLoadGptDefaultArchiveFallback({
+      runsDir: effectiveRunsDir,
+      runId: sourceRun.runId,
+      platform,
+    });
     if (fb.ok) {
       const canAccount = sourceRun.status === 'completed' && fb.completeForAccounting;
       return {
@@ -574,6 +576,7 @@ export function resolveSourceRunContext(input: ResolveSourceRunInput): ResolveCo
     const manifestRes = loadFrozenManifestForGptDefault({
       runsDir: effectiveRunsDir,
       runId: sourceRun.runId,
+      platform,
     });
     const isWorktreeWrite =
       sourceRun.workspaceKind === 'worktree' && sourceRun.access === 'write';
@@ -680,11 +683,23 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
     ...(input.existingPendingMeta?.deliveredReplyPostIds ?? []),
     ...(caseRes?.pendingDeliveryMeta.deliveredReplyPostIds ?? []),
   ]);
+  const mergedDirectiveIds = new Set<number>([
+    ...(input.existingPendingMeta?.deliveredDirectivePostIds ?? []),
+    ...(caseRes?.pendingDeliveryMeta.deliveredDirectivePostIds ?? []),
+  ]);
+  const mergedSourceKeys = new Set<string>([
+    ...(input.existingPendingMeta?.deliveredSourceKeys ?? []),
+    ...(caseRes?.pendingDeliveryMeta.deliveredSourceKeys ?? []),
+  ]);
 
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...(mergedReplyIds.size > 0
       ? { deliveredReplyPostIds: [...mergedReplyIds].sort((a, b) => a - b) }
       : {}),
+    ...(mergedDirectiveIds.size > 0
+      ? { deliveredDirectivePostIds: [...mergedDirectiveIds].sort((a, b) => a - b) }
+      : {}),
+    ...(mergedSourceKeys.size > 0 ? { deliveredSourceKeys: [...mergedSourceKeys] } : {}),
     ...(sourceRes?.pendingDeliveryMeta.deliveredSourceRunId
       ? {
           deliveredSourceRunId: sourceRes.pendingDeliveryMeta.deliveredSourceRunId,

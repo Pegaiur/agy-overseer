@@ -225,7 +225,7 @@ test('双向 roots/list：500ms 超时、同代单飞、listChanged 缓存与失
   );
 });
 
-test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human、superseded 不借新段 exit、未来段锁存 error 与隐式锁段）', async () => {
+test('overseer_wait 精确 5 态（含 unknown->settled、fault->standby、superseded 不借新段 exit、未来段锁存 error 与隐式锁段）', async () => {
   const runs = new Map<string, RunStatusSnapshotPort>([
     ['run-unknown', makeRunSnap({ runId: 'run-unknown', status: 'unknown', reason: 'handle_lost', isUnresolvedUnknown: true })],
     ['run-pending', makeRunSnap({ runId: 'run-pending', status: 'running' })],
@@ -353,9 +353,9 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->awaiting_human�
   // pending Run -> pending 且进入 nextWait
   assert.equal(byRef.get('run-pending')?.state, 'pending');
   assert.deepEqual(out.nextWait, { targets: [{ kind: 'run', runId: 'run-pending' }], mode: 'any', timeoutSec: 1 });
-  // fault waiting Case -> awaiting_human，旧 Sidecar 缺 anchor 回退 waitId、剔 query_detail 且 retry -> resume
+  // fault waiting Case -> standby，旧 Sidecar 缺 anchor 回退 waitId、剔 query_detail 且 retry -> resume
   const faultItem = byRef.get('case-fault.s1')!;
-  assert.equal(faultItem.state, 'awaiting_human');
+  assert.equal(faultItem.state, 'standby');
   assert.equal(faultItem.exit?.class, 'fault');
   assert.equal(faultItem.exit?.anchor, 'case-fault.s1');
   assert.deepEqual(faultItem.exit?.suggestedActions, ['release', 'resume']);
@@ -424,12 +424,12 @@ test('overseer_wait 512 KiB 4 步精确 UTF-8 JSON-RPC 字节预算裁剪', () =
       ref: `case-${i}.s1`,
       kind: 'case' as const,
     })),
-    counts: { total: 4, pending: 0, settled: 0, awaiting_human: 4, superseded: 0, error: 0 },
+    counts: { total: 4, pending: 0, settled: 0, standby: 4, superseded: 0, error: 0 },
     nextWait: null,
     items: Array.from({ length: 4 }, (_, i) => ({
       ref: `case-${i}.s1`,
       kind: 'case' as const,
-      state: 'awaiting_human' as const,
+      state: 'standby' as const,
       caseId: `case-${i}`,
       segment: 1,
       waitId: `case-${i}.s1`,

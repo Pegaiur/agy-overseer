@@ -7,6 +7,7 @@ import {
   buildProtocolExitFact,
   decideSingleSettlement,
   isActiveRunStatus,
+  type CaseRetention,
   type CaseTemplate,
   type DeliveryAssessment,
   type PendingWake,
@@ -100,7 +101,7 @@ export function commitRunSettlementAndAdvanceTx(
 
     const caseRow = db
       .prepare(
-        `SELECT id, state, revision, segment, remaining_runs, current_v
+        `SELECT id, state, revision, segment, remaining_runs, current_v, config_json
          FROM cases WHERE id = ?`,
       )
       .get(run.case_id) as
@@ -111,6 +112,7 @@ export function commitRunSettlementAndAdvanceTx(
           segment: number;
           remaining_runs: number;
           current_v: number;
+          config_json: string;
         }
       | undefined;
 
@@ -160,17 +162,19 @@ export function commitRunSettlementAndAdvanceTx(
 
     const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
     const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
+    const caseConfig = parseJsonObject(caseRow.config_json);
+    const retention: CaseRetention = caseConfig['retention'] === 'standby' ? 'standby' : 'close';
     const preDecision = decideSingleSettlement({
       runId: run.id,
       memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
+      retention,
       ovsrAction: input.ovsrAction,
       deliveryAssessment,
       stoppedDuringSettlement,
     });
-    const isEffectiveSingleDelivery =
-      preDecision.nextCaseState === 'closed' && preDecision.reason === 'single_completed';
+    const isEffectiveSingleDelivery = preDecision.effectiveDelivery;
 
     let nextCurrentV = caseRow.current_v;
     let deliveryPostId: number | undefined;
@@ -249,6 +253,7 @@ export function commitRunSettlementAndAdvanceTx(
       memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
+      retention,
       ovsrAction: input.ovsrAction,
       deliveryAssessment,
       stoppedDuringSettlement,
@@ -357,7 +362,7 @@ export function commitRunSettlementAndAdvanceTx(
  * 单事务崩溃恢复 recover({ instanceId })：
  * - 旧实例在途 Run 置 unknown/handle_lost（保留写/会话/记忆占位与 released_at=NULL）；
  * - 全部遗留 running Case（含 0 孤儿微窗口）转 waiting，revision+1，追加系统 control(pause) + ExitFact；
- * - 写入两级 pendingWakes（Run 级 unknown + 段级 awaiting_human）；
+ * - 写入两级 pendingWakes（Run 级 unknown + 段级 standby）；
  * - 同事务收口遗留 pending: true 的 stop 控制帖。
  */
 export function recoverTx(
@@ -470,7 +475,7 @@ export function recoverTx(
         waitId,
         caseId: c.id,
         segment: c.segment,
-        status: 'awaiting_human',
+        status: 'standby',
         reason: caseReason,
         createdAt: now,
       };
@@ -622,7 +627,8 @@ export function clearPendingWakesTx(
       remaining = [];
     } else {
       const wakeKeySet = new Set(input.wakeKeys);
-      remaining = [];
+      const parsedEntries: Array<{ readonly rawKey: string | null; readonly wake: PendingWake }> = [];
+      const clearedLogicalIds = new Set<string>();
       for (const raw of rawExisting) {
         const rawKey =
           raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>)['key'] === 'string'
@@ -630,10 +636,25 @@ export function clearPendingWakesTx(
             : null;
         const normalized = normalizePendingWakeEntry(raw, input.caseId, row.updated_at);
         if (!normalized) continue;
+        parsedEntries.push({ rawKey, wake: normalized });
         if (wakeKeySet.has(normalized.key) || (rawKey !== null && wakeKeySet.has(rawKey))) {
+          clearedLogicalIds.add(getPendingWakeLogicalId(normalized));
+        }
+      }
+      remaining = [];
+      const seenLogicalIds = new Set<string>();
+      for (const { rawKey, wake } of parsedEntries) {
+        const logicalId = getPendingWakeLogicalId(wake);
+        if (
+          wakeKeySet.has(wake.key) ||
+          (rawKey !== null && wakeKeySet.has(rawKey)) ||
+          clearedLogicalIds.has(logicalId) ||
+          seenLogicalIds.has(logicalId)
+        ) {
           continue;
         }
-        remaining.push(normalized);
+        seenLogicalIds.add(logicalId);
+        remaining.push(wake);
       }
     }
     const updated = { ...config, pendingWakes: remaining };

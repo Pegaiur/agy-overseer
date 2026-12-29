@@ -5,15 +5,19 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  assertOptionalCaseRetention,
   assertOptionalConversationId,
   extractActorConversationId,
   inferDispatchDefaultPurpose,
+  isLegacyCompatibleCanonicalIntent,
   normalizeSingleDispatch,
   resolveEffectiveWorkspaceOption,
+  type CaseRetention,
   type CaseTemplate,
   type EphemeralTriState,
   type NormalizedSingleDispatch,
   type PeerToolApprovalRule,
+  type RawCaseSourceInput,
   type RunAccess,
   type WorkerSlotSpec,
   type WorkspaceDispatchOption,
@@ -137,9 +141,11 @@ export interface LaunchRunRequest {
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
+  readonly sessionResetReason?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly isMultiMember?: boolean;
   readonly inlinePeerActive?: boolean;
@@ -177,6 +183,7 @@ export interface StartSingleCaseLaunchMeta {
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly isMultiMember?: boolean;
   readonly inlinePeerActive?: boolean;
@@ -308,6 +315,7 @@ export function parseSingleDispatchPlan(
     readonly adapterOverride?: string;
     readonly inferredSlotId?: string;
     readonly purposeOverride?: string;
+    readonly allowLegacyMaxRuns?: boolean;
   },
 ): {
   readonly plan: NormalizedSingleDispatch;
@@ -367,6 +375,8 @@ export function parseSingleDispatchPlan(
   const explicitMemScope =
     input['memoryScope'] === null ? null : readStrictOptStr(input, 'memoryScope');
 
+  const explicitRetention: CaseRetention | undefined = assertOptionalCaseRetention(input['retention']);
+  const mergedSource = resolveMergedSingleSourceSelection(input);
   const plan = normalizeSingleDispatch({
     brief: rawBrief,
     adapter: effectiveAdapter,
@@ -374,6 +384,7 @@ export function parseSingleDispatchPlan(
     profile: explicitProfile,
     purpose: inferredPurpose,
     title: readStrictOptStr(input, 'title', { allowEmpty: true }),
+    retention: explicitRetention,
     maxRuns: readStrictOptNum(input, 'maxRuns'),
     ephemeral: readStrictOptBool(input, 'ephemeral'),
     threadId: readStrictOptStr(input, 'threadId'),
@@ -382,8 +393,9 @@ export function parseSingleDispatchPlan(
     entryPaths: readStrictOptStringArray(input, 'entryPaths'),
     imagePaths: readStrictOptStringArray(input, 'imagePaths'),
     scope: readStrictOptStringArray(input, 'scope'),
-    sourceRunId: readStrictOptStr(input, 'sourceRunId'),
-    sourceMode: readStrictOptStr(input, 'sourceMode') as 'default' | 'changes' | undefined,
+    sourceRunId: mergedSource.sourceRunId,
+    sourceMode: mergedSource.sourceMode,
+    sources: mergedSource.sources,
     isolation: readStrictOptStr(input, 'isolation') as 'direct' | 'worktree' | undefined,
     workspace: workspaceOpt,
     resumeSessionId: readStrictOptStr(input, 'resumeSessionId'),
@@ -401,7 +413,7 @@ export function parseSingleDispatchPlan(
       assertOptionalConversationId(input['conversationId'], 'conversationId') ??
       extractActorConversationId(actor) ??
       undefined,
-  });
+  }, { allowLegacyMaxRuns: options?.allowLegacyMaxRuns });
 
   const effectiveModel = plan.model ?? (slot?.model ?? undefined);
   const effectiveEffort = plan.thoughtLevel ?? (slot?.effort ?? undefined);
@@ -550,5 +562,173 @@ export function resolveDispatchReplayOverrides(params: {
     ...(canRestoreStoredAdapter ? { adapterOverride: storedAdapter } : {}),
     ...(canRestoreLegacyDefaultPurpose ? { purposeOverride: 'consult' } : {}),
     ...(replayInferredSlotId ? { inferredSlotId: replayInferredSlotId } : {}),
+  };
+}
+
+/** 校验单发同号幂等重放意图（含历史 65..100 与 W1 历史无 members case(start) 忽略 config.maxRuns 兼容）。 */
+export function matchesSingleDispatchReplayIntent(params: {
+  readonly input: Record<string, unknown>;
+  readonly actor?: Readonly<Record<string, unknown>>;
+  readonly storedIntent: string;
+  readonly storedPayload?: Readonly<Record<string, unknown>>;
+  readonly replayOverrides: ReturnType<typeof resolveDispatchReplayOverrides>;
+  readonly legacyConfigMaxRunsCompat?: {
+    readonly hasLiftedConfigMaxRuns: boolean;
+    readonly legacyUnliftedMaxRuns: unknown;
+  };
+}): boolean {
+  const { input, actor, storedIntent, storedPayload, replayOverrides, legacyConfigMaxRunsCompat } = params;
+  const replayParsed = parseSingleDispatchPlan(input, actor, {
+    ...replayOverrides,
+    allowLegacyMaxRuns: true,
+  });
+  if (isLegacyCompatibleCanonicalIntent(storedIntent, replayParsed.plan.canonicalIntent)) {
+    return true;
+  }
+  const storedIntentMeta =
+    storedPayload?.['intent'] &&
+    typeof storedPayload['intent'] === 'object' &&
+    !Array.isArray(storedPayload['intent'])
+      ? (storedPayload['intent'] as Readonly<Record<string, unknown>>)
+      : null;
+  if (
+    !legacyConfigMaxRunsCompat?.hasLiftedConfigMaxRuns ||
+    storedIntentMeta?.['strictMaxRunsIntent'] === true
+  ) {
+    return false;
+  }
+  const legacyInput: Record<string, unknown> = { ...input };
+  if (legacyConfigMaxRunsCompat.legacyUnliftedMaxRuns === undefined) {
+    delete legacyInput['maxRuns'];
+  } else {
+    legacyInput['maxRuns'] = legacyConfigMaxRunsCompat.legacyUnliftedMaxRuns;
+  }
+  const legacyParsed = parseSingleDispatchPlan(legacyInput, actor, {
+    ...replayOverrides,
+    allowLegacyMaxRuns: true,
+  });
+  return isLegacyCompatibleCanonicalIntent(storedIntent, legacyParsed.plan.canonicalIntent);
+}
+
+/** 合并并跨层互斥校验 single 无 members 入口中顶层与 config 的 sources / sourceRunId / sourceMode。 */
+export function resolveMergedSingleSourceSelection(input: Record<string, unknown>): {
+  readonly sources?: readonly RawCaseSourceInput[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+} {
+  const rawCfg =
+    input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+      ? (input['config'] as Record<string, unknown>)
+      : null;
+  const topSources = input['sources'];
+  const cfgSources = rawCfg ? rawCfg['sources'] : undefined;
+  const topRunId = readStrictOptStr(input, 'sourceRunId');
+  const cfgRunId = rawCfg ? readStrictOptStr(rawCfg, 'sourceRunId') : undefined;
+  const topMode = readStrictOptStr(input, 'sourceMode') as 'default' | 'changes' | undefined;
+  const cfgMode = rawCfg
+    ? (readStrictOptStr(rawCfg, 'sourceMode') as 'default' | 'changes' | undefined)
+    : undefined;
+
+  if (topSources !== undefined && cfgSources !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 sources 与 config.sources 不可同时传入，请仅传一处。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  if (topRunId !== undefined && cfgRunId !== undefined && topRunId !== cfgRunId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 sourceRunId 与 config.sourceRunId 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  if (topMode !== undefined && cfgMode !== undefined && topMode !== cfgMode) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 sourceMode 与 config.sourceMode 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  const mergedSources = (topSources ?? cfgSources) as readonly RawCaseSourceInput[] | undefined;
+  const mergedRunId = topRunId ?? cfgRunId;
+  const mergedMode = topMode ?? cfgMode;
+  if (mergedSources !== undefined && (mergedRunId !== undefined || mergedMode !== undefined)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'sources[] 与 sourceRunId / sourceMode 互斥，禁止跨顶层与 config 同时传入。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  return {
+    ...(mergedSources !== undefined ? { sources: mergedSources } : {}),
+    ...(mergedRunId !== undefined ? { sourceRunId: mergedRunId } : {}),
+    ...(mergedMode !== undefined ? { sourceMode: mergedMode } : {}),
+  };
+}
+
+/** 统一提升并校验 single 无 members case(start) 的 config 字段（含跨层来源互斥）。 */
+export function mergeSingleCaseStartConfigInput(input: Record<string, unknown>): {
+  readonly singleInput: Record<string, unknown>;
+  readonly hasConfigMaxRuns: boolean;
+} {
+  const effectiveWs = resolveEffectiveWorkspaceOption(input);
+  const rawCfg =
+    input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+      ? (input['config'] as Record<string, unknown>)
+      : null;
+  const mergedSource = resolveMergedSingleSourceSelection(input);
+  const hasConfigImgs =
+    rawCfg !== null &&
+    Object.prototype.hasOwnProperty.call(rawCfg, 'imagePaths') &&
+    rawCfg['imagePaths'] !== undefined;
+  const hasConfigMaxRuns =
+    rawCfg !== null &&
+    Object.prototype.hasOwnProperty.call(rawCfg, 'maxRuns') &&
+    rawCfg['maxRuns'] !== undefined;
+  const hasConfigRetention =
+    rawCfg !== null &&
+    Object.prototype.hasOwnProperty.call(rawCfg, 'retention') &&
+    rawCfg['retention'] !== undefined;
+  if (
+    hasConfigRetention &&
+    input['retention'] !== undefined &&
+    input['retention'] !== rawCfg!['retention']
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 retention 与 config.retention 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_retention' },
+    );
+  }
+  const needsMerge =
+    effectiveWs !== null ||
+    hasConfigImgs ||
+    hasConfigMaxRuns ||
+    hasConfigRetention ||
+    mergedSource.sources !== undefined ||
+    mergedSource.sourceRunId !== undefined ||
+    mergedSource.sourceMode !== undefined;
+  if (!needsMerge) {
+    return { singleInput: input, hasConfigMaxRuns: false };
+  }
+  const remainingConfig: Record<string, unknown> = rawCfg ? { ...rawCfg } : {};
+  delete remainingConfig['sources'];
+  delete remainingConfig['sourceRunId'];
+  delete remainingConfig['sourceMode'];
+  delete remainingConfig['retention'];
+  return {
+    singleInput: {
+      ...input,
+      ...(rawCfg ? { config: remainingConfig } : {}),
+      ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
+      ...(hasConfigImgs ? { imagePaths: rawCfg!['imagePaths'] } : {}),
+      ...(hasConfigMaxRuns ? { maxRuns: rawCfg!['maxRuns'] } : {}),
+      ...(hasConfigRetention ? { retention: rawCfg!['retention'] } : {}),
+      ...(mergedSource.sources !== undefined ? { sources: mergedSource.sources } : {}),
+      ...(mergedSource.sourceRunId !== undefined ? { sourceRunId: mergedSource.sourceRunId } : {}),
+      ...(mergedSource.sourceMode !== undefined ? { sourceMode: mergedSource.sourceMode } : {}),
+    },
+    hasConfigMaxRuns,
   };
 }

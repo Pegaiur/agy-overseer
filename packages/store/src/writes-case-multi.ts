@@ -4,17 +4,21 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   canonicalIntent,
   compileCasePlan,
+  compileInitialTurnSpec,
   isLegacyCompatibleCanonicalIntent,
+  type CaseRetention,
   type CaseTemplate,
   type CompiledCasePlan,
   type ProtocolTurnContext,
   type RawCasePlanInput,
+  type ResolvedCaseSourceEntry,
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import { foldFrozenCwdKey } from '@ovsr/platform';
 import {
   parseJsonObject,
   requireNonEmptyString,
@@ -59,6 +63,7 @@ export interface StartMultiCaseInput {
   readonly executionSnapshotsByMember?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly memoryKeysByMember?: Readonly<Record<string, string | null>>;
   readonly effectiveEphemeralByMember?: Readonly<Record<string, boolean>>;
+  readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
   readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly actorSubject?: string;
   readonly conversationId?: string;
@@ -73,6 +78,7 @@ export interface StartMultiCaseResult {
   readonly revision: number;
   readonly segment: number;
   readonly waitId: string;
+  readonly retention?: CaseRetention;
   readonly runId?: string;
   readonly runIds: readonly string[];
   readonly solicitPostId: number | null;
@@ -113,10 +119,8 @@ export function startMultiMemberCaseTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldPathKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
   const now = input.now ?? new Date().toISOString();
-  const plan = input.compiledPlan ?? compileCasePlan(input.planInput, { defaultProtocolVersion: 1 });
-  const effectiveCanonicalIntent = input.canonicalIntentOverride ?? plan.canonicalIntent;
 
   return runImmediateTransaction(db, () => {
     const existing = db
@@ -124,24 +128,36 @@ export function startMultiMemberCaseTx(
       .get(requestId) as { id: number; case_id: string; payload_json: string; receipt_json: string } | undefined;
 
     if (existing) {
+      const replayPlan =
+        input.compiledPlan ??
+        compileCasePlan(input.planInput, { defaultProtocolVersion: 1, allowLegacyMaxRuns: true });
+      const replayCanonicalIntent = input.canonicalIntentOverride ?? replayPlan.canonicalIntent;
       const payload = parseJsonObject(existing.payload_json);
       const storedIntent = typeof payload['canonicalIntent'] === 'string' ? payload['canonicalIntent'] : '';
-      const storedCwd = typeof payload['frozenCwd'] === 'string' ? foldPathKey(payload['frozenCwd']) : '';
+      const storedCwd =
+        typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
+          ? foldFrozenCwdKey(payload['frozenCwd'])
+          : '';
       if (
         payload['action'] === 'start' &&
         storedCwd === foldedCwd &&
-        isLegacyCompatibleCanonicalIntent(storedIntent, effectiveCanonicalIntent)
+        isLegacyCompatibleCanonicalIntent(storedIntent, replayCanonicalIntent)
       ) {
         const r = parseJsonObject(existing.receipt_json);
         const runIds = Array.isArray(r['runIds']) ? (r['runIds'] as string[]) : [];
+        const replayedRetention: CaseRetention | undefined =
+          r['retention'] === 'standby' || payload['retention'] === 'standby'
+            ? 'standby'
+            : undefined;
         return {
           accepted: true,
           requestId,
           caseId: String(r['caseId'] ?? existing.case_id),
-          template: (r['template'] as CompiledCasePlan['template']) ?? plan.template,
+          template: (r['template'] as CompiledCasePlan['template']) ?? replayPlan.template,
           revision: Number(r['revision'] ?? 1),
           segment: Number(r['segment'] ?? 1),
           waitId: String(r['waitId'] ?? `${existing.case_id}.s1`),
+          ...(replayedRetention ? { retention: replayedRetention } : {}),
           ...(typeof r['runId'] === 'string' ? { runId: r['runId'] } : {}),
           runIds,
           solicitPostId: typeof r['solicitPostId'] === 'number' ? r['solicitPostId'] : null,
@@ -153,43 +169,26 @@ export function startMultiMemberCaseTx(
       });
     }
 
-    // 决定初始派发成员列表与回合上下文
-    let initialMemberIds: readonly string[];
-    let initialStage: ProtocolTurnContext['stage'];
-    let initialIndependentReview = false;
-    let initialRound: number | undefined;
-    let initialCycle: number | undefined;
-    let needSolicit = false;
-
-    if (plan.template === 'single') {
-      initialMemberIds = [plan.members[0]!.id];
-      initialStage = 'single';
-    } else if (plan.template === 'consult') {
-      initialMemberIds = plan.memberIds;
-      initialStage = 'consult';
-      initialIndependentReview = plan.independentReview;
-      needSolicit = true;
-    } else if (plan.template === 'review_loop') {
-      initialMemberIds = [plan.leadMemberId ?? plan.producers[0]!];
-      initialStage = 'implement';
-      initialCycle = 0;
-      initialRound = 1;
-    } else {
-      // salon
-      if (plan.startMode === 'blind_parallel') {
-        initialMemberIds = plan.participants;
-        initialStage = 'salon_blind';
-        initialRound = 1;
-        initialIndependentReview = true;
-        needSolicit = true;
-      } else {
-        initialMemberIds = [plan.participants[0]!];
-        initialStage = 'salon_turn';
-        initialRound = 1;
-      }
+    const plan = input.compiledPlan ?? compileCasePlan(input.planInput, { defaultProtocolVersion: 1 });
+    if (!Number.isInteger(plan.maxRuns) || plan.maxRuns < 1 || plan.maxRuns > MAX_CASE_RUNS) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的整数。`,
+        { reason: 'invalid_max_runs' },
+      );
     }
+    const effectiveCanonicalIntent = input.canonicalIntentOverride ?? plan.canonicalIntent;
 
-    if (plan.maxRuns < initialMemberIds.length) {
+    // 统一消费 @ovsr/protocol 单源首轮 CompiledTurnSpec（消除阶段/目标/盲审/写权平行推导）
+    const initialSpec = compileInitialTurnSpec(plan, { retention: plan.retention });
+    const initialMemberIds = initialSpec.targetMembers;
+    const initialStage = initialSpec.stage;
+    const initialIndependentReview = initialSpec.blindIsolated;
+    const initialRound = initialSpec.initialRound;
+    const initialCycle = initialSpec.initialCycle;
+    const needSolicit = initialSpec.needsSolicit;
+
+    if (plan.maxRuns < initialSpec.directBudget) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
         `maxRuns=${plan.maxRuns} 不足以启动初始 ${initialMemberIds.length} 个成员。`,
@@ -199,18 +198,12 @@ export function startMultiMemberCaseTx(
 
     const caseId = input.caseId ?? `case-${crypto.randomUUID()}`;
     const memberById = new Map(plan.members.map((m) => [m.id, m]));
-    const isMemberEligibleForCaseThread = (m: CompiledCasePlan['members'][number]): boolean => {
-      if (m.adapter !== 'codex-gpt') return false;
-      if (plan.template === 'single') return true;
-      if (plan.template === 'review_loop') return m.id === (plan.leadMemberId ?? plan.producers[0]);
-      if (plan.template === 'salon') return plan.startMode === 'sequential' && m.id === plan.participants[0];
-      if (plan.template === 'consult') return plan.independentReview !== true;
-      return false;
-    };
+    const caseThreadEligibleSet = new Set(initialSpec.caseThreadEligibleMembers);
+    const isForcedBlindConsult = initialStage === 'consult' && initialSpec.blindIsolated;
     const launchSpecs = initialMemberIds.map((id) => {
       const m = memberById.get(id)!;
-      const access = plan.template === 'review_loop' ? ('write' as const) : plan.template === 'single' ? m.access : ('read' as const);
-      const purpose = plan.template === 'review_loop' ? 'implement' : m.purpose;
+      const access = initialSpec.access;
+      const purpose = initialSpec.stagePurposeOverride ?? m.purpose;
       const effectiveMemKey =
         input.memoryKeysByMember && Object.prototype.hasOwnProperty.call(input.memoryKeysByMember, m.id)
           ? input.memoryKeysByMember[m.id]
@@ -222,10 +215,8 @@ export function startMultiMemberCaseTx(
         typeof plan.threadId === 'string' && plan.threadId.trim().length > 0 ? plan.threadId.trim() : null;
       const pendingThreadId =
         !effectiveEph && m.adapter === 'codex-gpt'
-          ? (memberTid ?? (isMemberEligibleForCaseThread(m) ? caseTid : null))
+          ? (memberTid ?? (caseThreadEligibleSet.has(m.id) ? caseTid : null))
           : null;
-      const isForcedBlindConsult =
-        initialStage === 'consult' && initialIndependentReview === true;
       const effectiveSessionKey = isForcedBlindConsult
         ? null
         : normalizeSessionResourceKey(m.sessionKey, m.adapter);
@@ -288,6 +279,7 @@ export function startMultiMemberCaseTx(
 
     const configPayload = {
       protocolVersion: plan.protocolVersion,
+      ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
       maxRuns: plan.maxRuns,
       maxReworks: plan.maxReworks,
       startMode: plan.startMode,
@@ -307,6 +299,10 @@ export function startMultiMemberCaseTx(
       ...(plan.scope ? { scope: [...plan.scope] } : {}),
       ...(plan.sourceRunId ? { sourceRunId: plan.sourceRunId } : {}),
       ...(plan.sourceMode ? { sourceMode: plan.sourceMode } : {}),
+      ...(plan.sources && plan.sources.length > 0 ? { sources: [...plan.sources] } : {}),
+      ...(input.resolvedSources && input.resolvedSources.length > 0
+        ? { resolvedSources: [...input.resolvedSources] }
+        : {}),
       ...(input.executionSnapshotsByMember && Object.keys(input.executionSnapshotsByMember).length > 0
         ? { memberExecutionSnapshots: input.executionSnapshotsByMember }
         : {}),
@@ -353,6 +349,7 @@ export function startMultiMemberCaseTx(
         JSON.stringify({
           action: 'start',
           template: plan.template,
+          ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
           ephemeralTriState: true,
           canonicalIntent: effectiveCanonicalIntent,
           frozenCwd: foldedCwd,
@@ -373,6 +370,7 @@ export function startMultiMemberCaseTx(
           revision: 1,
           segment: 1,
           waitId,
+          ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
           ...(plan.template === 'single' ? { runId: runIds[0] } : {}),
           runIds,
           solicitPostId: null,
@@ -422,6 +420,7 @@ export function startMultiMemberCaseTx(
           revision: 1,
           segment: 1,
           waitId,
+          ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
           ...(plan.template === 'single' ? { runId: runIds[0] } : {}),
           runIds,
           solicitPostId,
@@ -509,6 +508,7 @@ export function startMultiMemberCaseTx(
       revision: 1,
       segment: 1,
       waitId,
+      ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
       ...(plan.template === 'single' ? { runId: runIds[0] } : {}),
       runIds,
       solicitPostId,

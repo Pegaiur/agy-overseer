@@ -230,6 +230,12 @@ export function buildDeliveredMetaBindingPatch(
   if (Array.isArray(meta.deliveredReplyPostIds) && meta.deliveredReplyPostIds.length > 0) {
     patch['deliveredReplyPostIds'] = [...meta.deliveredReplyPostIds];
   }
+  if (Array.isArray(meta.deliveredDirectivePostIds) && meta.deliveredDirectivePostIds.length > 0) {
+    patch['deliveredDirectivePostIds'] = [...meta.deliveredDirectivePostIds];
+  }
+  if (Array.isArray(meta.deliveredSourceKeys) && meta.deliveredSourceKeys.length > 0) {
+    patch['deliveredSourceKeys'] = [...meta.deliveredSourceKeys];
+  }
   if (typeof meta.deliveredSourceRunId === 'string' && meta.deliveredSourceRunId.length > 0) {
     patch['deliveredSourceRunId'] = meta.deliveredSourceRunId;
   }
@@ -241,6 +247,9 @@ export function buildDeliveredMetaBindingPatch(
   }
   if (typeof meta.deliveredPeerGuide === 'boolean') {
     patch['deliveredPeerGuide'] = meta.deliveredPeerGuide;
+  }
+  if (Array.isArray(meta.deliveredImagePaths) && meta.deliveredImagePaths.length > 0) {
+    patch['deliveredImagePaths'] = [...meta.deliveredImagePaths];
   }
   if (
     Array.isArray(meta.deliveredOmittedImagePaths) &&

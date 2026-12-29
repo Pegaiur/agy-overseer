@@ -67,17 +67,17 @@ export function findPreviousEffectiveFrozenDelivery(
   };
 }
 
-/** 消费 Store 确认的 ResolvedResumePlan 构造单事务后继预留入参。 */
+/** 消费 Store 确认的 ResolvedResumePlan 构造单事务后继预留入参（Run 仅存 directivePostId，不拷贝大段正文）。 */
 export function buildReserveInputForResumePlan(params: {
   readonly store: StoreHandle;
   readonly instanceId: string;
   readonly caseId: string;
   readonly segment: number;
   readonly plan: ResolvedResumePlan;
-  readonly message?: string;
+  readonly directivePostId?: number;
   readonly worktreesDir?: string;
 }): ReserveCaseRunsInput {
-  const { store, instanceId, caseId, segment, plan, message, worktreesDir } = params;
+  const { store, instanceId, caseId, segment, plan, directivePostId, worktreesDir } = params;
   const caseDetail = store.queryCaseDetailAllPosts(caseId, { viewer: 'internal_gather' })!;
   const compiled = compilePlanFromCaseDetail(caseDetail);
   const memberById = new Map(compiled.members.map((m) => [m.id, m]));
@@ -125,21 +125,26 @@ export function buildReserveInputForResumePlan(params: {
     }
   }
 
+  const isSelfOnly = plan.historyScope === 'self_only';
   const reuseSolicitPostId =
     typeof plan.reuseSolicitPostId === 'number' && plan.reuseSolicitPostId >= 1
       ? plan.reuseSolicitPostId
       : undefined;
   const isReuseSolicit = reuseSolicitPostId !== undefined;
-  const isReviewSolicit = plan.kind === 'review' || isReuseSolicit;
+  const isReviewSolicit = !isSelfOnly && (plan.kind === 'review' || isReuseSolicit);
   const isBlindSalonRetry =
+    !isSelfOnly &&
     compiled.template === 'salon' &&
     (plan.stage === 'salon_blind' || plan.kind === 'review') &&
     (plan.kind === 'review' || plan.kind === 'retry' || isReuseSolicit);
-  // 盲咨恢复规划已由 resolveResumePlan 显式映射为 plan.kind === 'review'，普通 continue/answer_human/retry 绝不沿用初始 independentReview 强建盲审帖
+  // 盲审原 Q 补卷（isReuseSolicit）或显式盲审重试均强制临时隔离（ephemeral）
+  const isExplicitBlindRetry = isBlindSalonRetry || isReuseSolicit;
+  // 盲咨恢复规划已由 resolveResumePlan 显式映射为 plan.kind === 'review'，普通 continue/answer_human/retry 及 self_only 绝不强建盲审帖
   const isBlindSolicit = isReviewSolicit || isBlindSalonRetry;
   const stage: TurnStage = plan.stage;
-  // 非盲 consult 的 continue/answer_human/retry（非 ask_return）需建立新的非盲 solicit 帖并推进 current_q，避免继续指向旧盲审 Q
+  // 非盲 consult 的 continue/answer_human/retry（非 ask_return、非 self_only）需建立新的非盲 solicit 帖并推进 current_q，避免继续指向旧盲审 Q
   const isConsultOpenSolicit =
+    !isSelfOnly &&
     compiled.template === 'consult' &&
     stage === 'consult' &&
     !isBlindSolicit &&
@@ -147,17 +152,20 @@ export function buildReserveInputForResumePlan(params: {
   // B3：原 Q1 补缺卷绝不新建 triggerPost，亦不改写 current_q
   const isNewSolicit = !isReuseSolicit && (isBlindSolicit || isConsultOpenSolicit);
   const isNonFormalReviewLoopReadOnly =
-    compiled.template === 'review_loop' && !plan.writesWorkspace && plan.kind !== 'review' && !isReuseSolicit;
+    !isSelfOnly &&
+    compiled.template === 'review_loop' &&
+    !plan.writesWorkspace &&
+    plan.kind !== 'review' &&
+    !isReuseSolicit;
   const triggerPayload: Record<string, unknown> = isBlindSolicit
     ? {
         kind: 'solicit',
         stage,
         independentReview: true,
-        ...(isBlindSalonRetry ? { explicitReviewRetry: true } : {}),
+        ...(isExplicitBlindRetry ? { explicitReviewRetry: true } : {}),
         ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
         ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
         ...(plan.round !== undefined ? { round: plan.round } : {}),
-        ...(message ? { message } : {}),
       }
     : isConsultOpenSolicit
       ? {
@@ -165,16 +173,15 @@ export function buildReserveInputForResumePlan(params: {
           resumeKind: plan.kind,
           stage,
           independentReview: false,
-          ...(message ? { message } : {}),
         }
       : {
           kind: 'resume_turn',
           resumeKind: plan.kind,
           stage,
           independentReview: false,
+          ...(isSelfOnly ? { historyScope: 'self_only' } : {}),
           ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
           ...(plan.round !== undefined ? { round: plan.round } : {}),
-          ...(message ? { message } : {}),
         };
 
   const runs: ReserveRunSpec[] = plan.targetMembers.map((memberId) => {
@@ -213,14 +220,15 @@ export function buildReserveInputForResumePlan(params: {
       purpose,
       turnContext,
       independentBlind: isBlindSolicit,
-      explicitReviewRetry: isBlindSalonRetry,
+      explicitReviewRetry: isExplicitBlindRetry,
       worktreesDir,
       triggerPostPayload: triggerPayload,
       baseInputPayload: {
         brief: compiled.brief,
         resumeKind: plan.kind,
-        ...(isBlindSalonRetry ? { explicitReviewRetry: true } : {}),
-        ...(message ? { resumeMessage: message } : {}),
+        ...(isSelfOnly ? { historyScope: 'self_only' } : {}),
+        ...(isExplicitBlindRetry ? { explicitReviewRetry: true } : {}),
+        ...(directivePostId !== undefined ? { directivePostId } : {}),
         ...(plan.consumeReturnHoldAskPostId ? { askPostId: plan.consumeReturnHoldAskPostId } : {}),
       },
       priorFallbackSessionKey: priorKeys?.sessionKey,

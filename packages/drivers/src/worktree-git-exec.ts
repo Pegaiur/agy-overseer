@@ -7,51 +7,57 @@ import path from 'node:path';
 import { ContractError, ERROR_CODES, type StopEvidence } from '@ovsr/protocol';
 import {
   createProcessTreeController,
-  foldPathKey,
-  isWithinRootWin,
-  realpathSafe,
   spawnManagedProcess,
   type GitExecResult,
   type PosixGroupKiller,
   type ProcessLike,
   type TaskkillExecutor,
 } from '@ovsr/platform';
+import { ensureAnchoredRunArchiveDir } from './run-archive-path.ts';
 
-/** 校验 runId 为单段安全目录名并严格锚定于 runsDir 下（拒绝路径穿越与符号链接/Junction）。 */
+/** 校验 runId 为单段安全目录名并创建/锚定于 runsDir 下（写路径专用）。 */
 export function resolveAnchoredRunArchiveDir(
   runsDir: string,
   runId: string,
   platform: NodeJS.Platform,
 ): string {
-  if (
-    typeof runId !== 'string' ||
-    runId.length === 0 ||
-    runId === '.' ||
-    runId === '..' ||
-    /[\\/\x00-\x1f\x7f]/.test(runId)
-  ) {
+  const res = ensureAnchoredRunArchiveDir(runsDir, runId, platform);
+  if (!res.ok) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      `freezeDelivery 非法 runId，拒绝越界归档：${JSON.stringify(runId)}`,
+      `freezeDelivery ${res.message}`,
     );
   }
-  const realRunsDir = realpathSafe(runsDir);
-  const expectedRunDir = path.join(realRunsDir, runId);
-  if (
-    !isWithinRootWin(expectedRunDir, realRunsDir) ||
-    foldPathKey(expectedRunDir, platform) === foldPathKey(realRunsDir, platform)
-  ) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'freezeDelivery 归档目录超出 runsDir 边界。');
+  return res.runDir;
+}
+
+/**
+ * 有界读取文件前 maxBytes+1 字节，避免在判断超限前全量读入大文件。
+ */
+export function readBoundedFileBytesSync(
+  filePath: string,
+  maxBytes: number,
+): { readonly bytes: Buffer; readonly truncated: boolean } {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const probeBytes = limit + 1;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(Math.max(1, probeBytes));
+    let totalRead = 0;
+    while (totalRead < buf.length) {
+      const remaining = buf.length - totalRead;
+      const n = fs.readSync(fd, buf, totalRead, remaining, totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    const truncated = totalRead > limit;
+    return {
+      bytes: buf.subarray(0, Math.min(totalRead, limit)),
+      truncated,
+    };
+  } finally {
+    fs.closeSync(fd);
   }
-  if (fs.existsSync(expectedRunDir) && fs.lstatSync(expectedRunDir).isSymbolicLink()) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'freezeDelivery 归档目录不得为符号链接或 Junction。');
-  }
-  fs.mkdirSync(expectedRunDir, { recursive: true });
-  const runDir = realpathSafe(expectedRunDir);
-  if (foldPathKey(runDir, platform) !== foldPathKey(expectedRunDir, platform)) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'freezeDelivery 归档目录真实路径偏离预期边界。');
-  }
-  return runDir;
 }
 
 export function writeAtomicArchiveFile(filePath: string, data: string | Uint8Array): void {

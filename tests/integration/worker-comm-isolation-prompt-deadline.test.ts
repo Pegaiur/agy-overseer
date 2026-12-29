@@ -615,7 +615,9 @@ test('Wave 4：ask_reply 瘦身、数字 refs 展开与盲审屏蔽、full/delta
       inlinePeerActive: false,
       allowedAskTargets: [],
     });
-    assert.equal(endTurnAskBundle.rawPrompt.includes('PARENT_FULL_BRIEF_DO_NOT_COPY_TO_ASK_REPLY'), false);
+    // W4：ask_reply 默认注入有界中性 brief 背景，但严禁泄露图片、跨案来源、未公开盲卷或开启深度 2
+    assert.ok(endTurnAskBundle.rawPrompt.includes('[委托简报]'));
+    assert.ok(endTurnAskBundle.rawPrompt.includes('PARENT_FULL_BRIEF_DO_NOT_COPY_TO_ASK_REPLY'));
     assert.equal(endTurnAskBundle.imagePaths, undefined);
     assert.equal(endTurnAskBundle.images, undefined);
     assert.equal(endTurnAskBundle.skipCaseSourceRun, true);

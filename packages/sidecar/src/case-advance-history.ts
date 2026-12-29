@@ -16,9 +16,58 @@ export function parseReplyPostAction(post: PostView): OvsrActionParseResult {
   return { ok: true, implicit: true, action: { action: 'complete' } };
 }
 
+/**
+ * 判断帖子是否构成 salon 新公共裁决清票屏障：
+ * 仅含非空正文且生效作用域为 'public' 或 'brief' 的 control(resume) 帖清旧票；
+ * 普通恢复（无 message 或 messageScope === 'turn'）维持既有保票行为。
+ */
+export function isSalonVoteBarrierControlPost(post: PostView): boolean {
+  if (post.kind !== 'control') return false;
+  if (post.payload['action'] !== 'resume') return false;
+  const msg = post.payload['message'];
+  if (typeof msg !== 'string' || msg.trim().length === 0) return false;
+  const rawScope = post.payload['messageScope'];
+  const planObj =
+    post.payload['plan'] && typeof post.payload['plan'] === 'object' && !Array.isArray(post.payload['plan'])
+      ? (post.payload['plan'] as Record<string, unknown>)
+      : undefined;
+  const effectiveScope = rawScope ?? planObj?.['messageScope'];
+  return effectiveScope === 'public' || effectiveScope === 'brief';
+}
+
+/** 提取帖子列表中最新一条 salon 新公共裁决清票屏障的 postId 与 segment（无则返回 null）。 */
+export function extractSalonVoteBarrier(
+  posts: readonly PostView[],
+): { readonly postId: number; readonly segment: number } | null {
+  let latest: { readonly postId: number; readonly segment: number } | null = null;
+  for (const p of posts) {
+    if (isSalonVoteBarrierControlPost(p) && (latest === null || p.id > latest.postId)) {
+      latest = { postId: p.id, segment: p.segment };
+    }
+  }
+  return latest;
+}
+
+/** 提取帖子列表中最新一条 salon 新公共裁决清票屏障的 postId（无则返回 null）。 */
+export function extractSalonVoteBarrierPostId(posts: readonly PostView[]): number | null {
+  return extractSalonVoteBarrier(posts)?.postId ?? null;
+}
+
 export function extractSalonHistory(posts: readonly PostView[]): SalonRoundReplyRecord[] {
   const history: SalonRoundReplyRecord[] = [];
   for (const p of posts) {
+    if (isSalonVoteBarrierControlPost(p)) {
+      history.push({
+        postId: p.id,
+        segment: p.segment,
+        memberId: '',
+        stage: 'salon_turn',
+        round: 0,
+        explicitComplete: false,
+        voteBarrier: true,
+      });
+      continue;
+    }
     if (p.kind !== 'reply' || !p.fromMember) continue;
     if (p.payload['stage'] !== 'salon_turn') continue;
     // 跳过 ask_human 暂停回复，避免人类答复恢复后把同轮已投出的显式 complete 票清零
@@ -28,6 +77,8 @@ export function extractSalonHistory(posts: readonly PostView[]): SalonRoundReply
     const via = typeof p.payload['via'] === 'string' ? (p.payload['via'] as TurnVia) : undefined;
     const explicitComplete = p.payload['explicitComplete'] === true;
     history.push({
+      postId: p.id,
+      segment: p.segment,
       memberId: p.fromMember,
       stage: 'salon_turn',
       ...(via ? { via } : {}),

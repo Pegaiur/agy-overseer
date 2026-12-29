@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   CODEX_ADAPTER_ID,
   resolveCodexEphemeralPolicy,
+  type CaseRetention,
   type CompiledCaseMember,
   type CompiledCasePlan,
   type ProtocolTurnContext,
@@ -134,8 +135,9 @@ export function prepareReservationSessionAndKeys(params: {
     }
   }
 
-  // Hermes 预留期零磁盘计算 memoryKey（独立盲审强制 run 域；历史派生 hermes:* 键绝不当作显式键复用，每轮以真实 runId 重算）
+  // Hermes 预留期零磁盘计算 memoryKey（独立盲审与 ask_reply 均强制 run 域；但仅真实盲审才写 inputPayload.independentBlind=true）
   if (member.adapter === 'hermes-acp') {
+    const forceIsolatedMemory = independentBlind || turnContext.via === 'ask_reply';
     const snapsObj = caseDetail.config['memberExecutionSnapshots'];
     const memberSnap =
       snapsObj && typeof snapsObj === 'object' && !Array.isArray(snapsObj)
@@ -157,20 +159,20 @@ export function prepareReservationSessionAndKeys(params: {
       checkoutKey: params.checkoutKey ?? caseDetail.workspaces[0]?.checkoutKey,
       projectId: caseDetail.projectId,
       cwd: caseDetail.projectRoot,
-      independentBlind,
-      explicitMemoryKey: independentBlind ? null : nonDerivedExplicitMemKey,
+      independentBlind: forceIsolatedMemory,
+      explicitMemoryKey: forceIsolatedMemory ? null : nonDerivedExplicitMemKey,
       memberMemoryScope: member.memoryScope,
       presetMemoryScope,
     });
     return {
       runId,
-      sessionKey: independentBlind ? null : (member.sessionKey ?? params.priorFallbackSessionKey ?? null),
+      sessionKey: forceIsolatedMemory ? null : (member.sessionKey ?? params.priorFallbackSessionKey ?? null),
       pendingThreadId: null,
       memoryKey: hm.memoryKey,
       inputPayload: {
         ...mergedInput,
         ...(hm.memoryScope ? { memoryScope: hm.memoryScope } : {}),
-        ...(independentBlind ? { independentBlind: true } : {}),
+        ...(independentBlind && turnContext.via !== 'ask_reply' ? { independentBlind: true } : {}),
       },
     };
   }
@@ -209,6 +211,7 @@ export function prepareReservationSessionAndKeys(params: {
       initialBinding['sessionMode'] = 'ephemeral';
     } else if (reuse.mode === 'resume' || reuse.mode === 'seed') {
       initialBinding['sessionMode'] = 'persistent';
+      if (reuse.sessionMeta?.isolatedBlindSeed) initialBinding['isolatedBlindSeed'] = true;
       if (reuse.pendingThreadId) initialBinding['pendingThreadId'] = reuse.pendingThreadId;
       if (reuse.sessionResetReason) initialBinding['sessionResetReason'] = reuse.sessionResetReason;
     }
@@ -261,8 +264,10 @@ export function applyLaunchTimeSessionPlan(params: {
     return { effectiveReq: req, sessionPlan: null };
   }
 
-  // single 模板的 AGY 若显式传入 resumeSessionId / sessionId / keepSessionDir，保留原样兼容 Wave 2 测试
-  if (req.adapter === 'agy-acp' && caseDetail.template === 'single') {
+  // 普通 single 模板的 AGY 保留原样兼容 Wave 2 测试；single + standby 纳入自动复用规划
+  const isStandbySingle =
+    caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
+  if (req.adapter === 'agy-acp' && caseDetail.template === 'single' && !isStandbySingle) {
     return { effectiveReq: req, sessionPlan: null };
   }
 
@@ -333,11 +338,13 @@ export function applyLaunchTimeSessionPlan(params: {
     resumeSessionId:
       sessionPlan.mode === 'resume'
         ? sessionPlan.resumeSessionId
-        : req.adapter === 'agy-acp' && caseDetail.template !== 'single'
+        : req.adapter === 'agy-acp' &&
+            (caseDetail.template !== 'single' || (isStandbySingle && req.segment > 1))
           ? undefined
           : req.resumeSessionId,
     sessionId:
-      req.adapter === 'agy-acp' && caseDetail.template !== 'single'
+      req.adapter === 'agy-acp' &&
+        (caseDetail.template !== 'single' || (isStandbySingle && req.segment > 1))
         ? undefined
         : req.sessionId,
     sessionDir: sessionPlan.sessionDir ?? undefined,
@@ -349,6 +356,7 @@ export function applyLaunchTimeSessionPlan(params: {
     sessionMeta: sessionPlan.sessionMeta,
     contextMode: sessionPlan.contextMode,
     resumedFromRunId: sessionPlan.resumedFromRunId,
+    ...(sessionPlan.sessionResetReason ? { sessionResetReason: sessionPlan.sessionResetReason } : {}),
   };
 
   return { effectiveReq, sessionPlan };
@@ -358,6 +366,7 @@ export function applyLaunchTimeSessionPlan(params: {
 export function evaluateInitialCodexEphemeral(params: {
   readonly adapter: string;
   readonly template: CompiledCasePlan['template'];
+  readonly retention?: CaseRetention;
   readonly stage: string;
   readonly independentReview: boolean;
   readonly memberEphemeral?: boolean;
@@ -380,6 +389,7 @@ export function evaluateInitialCodexEphemeral(params: {
       threadId: params.caseThreadId,
       codexDefaultEphemeral: params.codexDefaultEphemeral,
       independentReview: params.independentReview,
+      retention: params.retention,
     },
   });
   return res.isCodex && res.ephemeral;

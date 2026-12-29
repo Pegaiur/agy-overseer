@@ -5,11 +5,16 @@ import fs from 'node:fs';
 import {
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   assertOptionalConversationId,
   compileCasePlan,
+  compileInitialTurnSpec,
+  compileRunTurnSpec,
   extractActorConversationId,
   extractReuseWorkspaceId,
   isLegacyCompatibleCanonicalIntent,
+  isResumeHistoryScope,
+  isResumeMessageScope,
   resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
@@ -18,13 +23,15 @@ import {
   type DriverRegistryPort,
   type RawCaseMemberInput,
   type RawCasePlanInput,
+  type ResumeHistoryScope,
+  type ResumeMessageScope,
   type ResumeNextAction,
   type WorkerExecutionSnapshot,
   type WorkspaceKind,
   type WorkspaceProbeResult,
   type WorktreeAttachment,
 } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { foldFrozenCwdKey } from '@ovsr/platform';
 import type { StartMultiCaseResult, StoreHandle } from '@ovsr/store';
 import type { CaseEngine } from './case-engine.ts';
 import {
@@ -37,10 +44,7 @@ import {
   resolveReuseIdempotencyCwd,
   resolveReuseStartWorkspaceCoords,
 } from './workspace-coords.ts';
-import {
-  computeHermesReservationMemoryKey,
-  evaluateInitialCodexEphemeral,
-} from './session-wiring.ts';
+import { computeHermesReservationMemoryKey } from './session-wiring.ts';
 import {
   WorkersConfigLoader,
   assertDirectAdapterCapabilitiesAndThrow,
@@ -85,6 +89,7 @@ export async function handleMultiTemplateCaseStart(params: {
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly worktreeManager?: WorktreeManager;
+  readonly runsDir?: string;
   readonly probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly assertNotDraining: () => void;
 }): Promise<StartMultiCaseResult> {
@@ -97,6 +102,7 @@ export async function handleMultiTemplateCaseStart(params: {
     drivers,
     workersLoader,
     worktreeManager,
+    runsDir,
     probeWorkspaceFn,
     assertNotDraining,
   } = params;
@@ -115,7 +121,7 @@ export async function handleMultiTemplateCaseStart(params: {
     callerCwd: cwd,
     hasExplicitPath: resolvedWorkspace.hasExplicitPath ?? resolvedWorkspace.hasCallerPath,
   });
-  const foldedCwd = foldPathKey(idempotencyCwd);
+  const foldedCwd = foldFrozenCwdKey(idempotencyCwd);
 
   const buildPlanInput = (
     members: readonly RawCaseMemberInput[],
@@ -124,15 +130,14 @@ export async function handleMultiTemplateCaseStart(params: {
     template,
     brief: typeof input['brief'] === 'string' ? input['brief'] : '',
     title: asOptStr(input['title']),
+    purpose: asOptStr(input['purpose']),
     members,
     config:
       input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
         ? (input['config'] as Record<string, unknown>)
         : undefined,
-    protocolVersion:
-      input['protocolVersion'] === null
-        ? null
-        : asOptNum(input['protocolVersion']),
+    protocolVersion: input['protocolVersion'] === null ? null : asOptNum(input['protocolVersion']),
+    retention: asOptStr(input['retention']) as RawCasePlanInput['retention'],
     maxRuns: asOptNum(input['maxRuns']),
     maxReworks: asOptNum(input['maxReworks']),
     startMode: asOptStr(input['startMode']) as RawCasePlanInput['startMode'],
@@ -150,6 +155,7 @@ export async function handleMultiTemplateCaseStart(params: {
     imagePaths: input['imagePaths'] as readonly string[] | undefined,
     sourceRunId: asOptStr(input['sourceRunId']),
     sourceMode: asOptStr(input['sourceMode']) as 'default' | 'changes' | undefined,
+    sources: input['sources'] as RawCasePlanInput['sources'],
     ephemeral: asOptBool(input['ephemeral']),
     codexDefaultEphemeral: codexDefaultEphemeralVal,
     threadId: asOptStr(input['threadId']),
@@ -171,11 +177,16 @@ export async function handleMultiTemplateCaseStart(params: {
     template === 'review_loop'
       ? true
       : (asOptBool(rawConfigObj?.['independentReview']) ?? asOptBool(input['independentReview']) ?? false);
+  const effectiveRetention =
+    (asOptStr(rawConfigObj?.['retention']) ?? asOptStr(input['retention'])) as
+      | RawCasePlanInput['retention']
+      | undefined;
   const computedCodexDefEph =
     explicitCodexDefEph !== undefined
       ? explicitCodexDefEph
       : shouldPersistCodexDefaultEphemeral({
           template,
+          retention: effectiveRetention,
           independentReview: effectiveIndependentReview,
           ephemeral: asOptBool(input['ephemeral']),
           threadId: asOptStr(input['threadId']),
@@ -190,9 +201,7 @@ export async function handleMultiTemplateCaseStart(params: {
         : '';
     const rawStoredCwd =
       typeof existingReq.payload['frozenCwd'] === 'string' ? existingReq.payload['frozenCwd'] : '';
-    const storedCwd = rawStoredCwd
-      ? foldPathKey(fs.existsSync(rawStoredCwd) ? realpathSafe(rawStoredCwd) : rawStoredCwd)
-      : '';
+    const storedCwd = rawStoredCwd ? foldFrozenCwdKey(rawStoredCwd) : '';
     const origIntentObj =
       existingReq.payload['intent'] && typeof existingReq.payload['intent'] === 'object'
         ? (existingReq.payload['intent'] as Record<string, unknown>)
@@ -225,7 +234,7 @@ export async function handleMultiTemplateCaseStart(params: {
     });
     const replayCompiled = compileCasePlan(
       buildPlanInput(replayMembers, computedCodexDefEph),
-      { defaultProtocolVersion: 1 },
+      { defaultProtocolVersion: 1, allowLegacyMaxRuns: true },
     );
     if (
       existingReq.action === 'start' &&
@@ -233,6 +242,10 @@ export async function handleMultiTemplateCaseStart(params: {
       isLegacyCompatibleCanonicalIntent(storedIntent, replayCompiled.canonicalIntent)
     ) {
       const r = existingReq.receipt;
+      const replayRetention =
+        r['retention'] === 'standby' || existingReq.payload['retention'] === 'standby'
+          ? ('standby' as const)
+          : undefined;
       return {
         accepted: true,
         requestId,
@@ -241,6 +254,7 @@ export async function handleMultiTemplateCaseStart(params: {
         revision: Number(r['revision'] ?? 1),
         segment: Number(r['segment'] ?? 1),
         waitId: String(r['waitId'] ?? `${existingReq.caseId}.s1`),
+        ...(replayRetention ? { retention: replayRetention } : {}),
         ...(typeof r['runId'] === 'string' ? { runId: r['runId'] } : {}),
         runIds: Array.isArray(r['runIds']) ? (r['runIds'] as string[]) : [],
         solicitPostId: typeof r['solicitPostId'] === 'number' ? r['solicitPostId'] : null,
@@ -250,6 +264,27 @@ export async function handleMultiTemplateCaseStart(params: {
     throw new ContractError(ERROR_CODES.REQUEST_CONFLICT, `request_id=${requestId} 已存在但意图不一致。`, {
       reason: 'idempotency_mismatch',
     });
+  }
+
+  // 非重放新建请求在触发热读/探测/建树前即刻强制守住 maxRuns 1..64 上限
+  const rawNewMaxRuns =
+    rawConfigObj &&
+    Object.prototype.hasOwnProperty.call(rawConfigObj, 'maxRuns') &&
+    rawConfigObj['maxRuns'] !== undefined
+      ? rawConfigObj['maxRuns']
+      : input['maxRuns'];
+  if (
+    rawNewMaxRuns !== undefined &&
+    (typeof rawNewMaxRuns !== 'number' ||
+      !Number.isInteger(rawNewMaxRuns) ||
+      rawNewMaxRuns < 1 ||
+      rawNewMaxRuns > MAX_CASE_RUNS)
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的整数。`,
+      { reason: 'invalid_max_runs' },
+    );
   }
 
   // 单次 start 按需热读并固定同一 workers.json 快照，解析全部成员槽位并冻结执行快照
@@ -404,20 +439,10 @@ export async function handleMultiTemplateCaseStart(params: {
     });
   }
 
-  // 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey（独立盲审强制 run 域）
-  const initialStage =
-    compiled.template === 'single'
-      ? 'single'
-      : compiled.template === 'consult'
-        ? 'consult'
-        : compiled.template === 'review_loop'
-          ? 'implement'
-          : compiled.startMode === 'blind_parallel'
-            ? 'salon_blind'
-            : 'salon_turn';
-  const initialBlind =
-    initialStage === 'salon_blind' ||
-    (initialStage === 'consult' && compiled.independentReview);
+  // 统一消费单源首轮 CompiledTurnSpec 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey
+  const initialSpec = compileInitialTurnSpec(compiled, { retention: compiled.retention });
+  const initialStage = initialSpec.stage;
+  const initialBlind = initialSpec.blindIsolated;
   const caseId = `case-${crypto.randomUUID()}`;
   const runIdsByMember: Record<string, string> = {};
   for (const m of compiled.members) {
@@ -425,23 +450,21 @@ export async function handleMultiTemplateCaseStart(params: {
   }
   const effectiveEphemeralByMember: Record<string, boolean> = {};
   for (const m of compiled.members) {
-    const memberEph =
-      m.ephemeralTriState === 'ephemeral'
-        ? true
-        : m.ephemeralTriState === 'persistent'
-          ? false
-          : undefined;
-    effectiveEphemeralByMember[m.id] = evaluateInitialCodexEphemeral({
-      adapter: m.adapter,
-      template: compiled.template,
-      stage: initialStage,
-      independentReview: initialBlind,
-      memberEphemeral: memberEph,
-      memberThreadId: m.threadId,
+    const memberSpec = compileRunTurnSpec({
+      plan: compiled,
+      member: m,
+      memberId: m.id,
+      access: initialSpec.access,
+      retention: compiled.retention,
+      turnContext: { stage: initialStage },
+      solicitIndependentReview: initialStage === 'consult' ? initialBlind : undefined,
       caseEphemeral: planInput.ephemeral,
-      caseThreadId: compiled.threadId,
+      caseThreadId: compiled.threadId ?? null,
       codexDefaultEphemeral: compiled.codexDefaultEphemeral,
+      hasPriorPersistentHistory: false,
     });
+    effectiveEphemeralByMember[m.id] =
+      memberSpec.codexPolicy?.isCodex === true && memberSpec.sessionLifespan === 'ephemeral';
   }
   const buildMemoryKeysByMember = (checkoutKey: string, projectId: string): Record<string, string | null> => {
     const map: Record<string, string | null> = {};
@@ -519,6 +542,16 @@ export async function handleMultiTemplateCaseStart(params: {
       reuseCoords;
 
     assertNotDraining();
+    // 受理期确定性冻结 sources[]（零建树/零写锁前拦截缺档、未公开盲卷、越界与超限 TOO_LARGE）
+    const reuseResolvedSources =
+      compiled.sources && compiled.sources.length > 0
+        ? store.freezeCaseSources({
+            sources: compiled.sources,
+            targetCheckoutRoot: ws.kind === 'worktree' ? sourceRoot : ws.checkoutRoot,
+            ...(ws.kind === 'worktree' ? {} : { targetCheckoutKey: ws.checkoutKey }),
+            runsDir,
+          })
+        : undefined;
     return engine.startMultiMemberCase({
       caseId,
       requestId,
@@ -544,6 +577,7 @@ export async function handleMultiTemplateCaseStart(params: {
       executionSnapshotsByMember,
       memoryKeysByMember: buildMemoryKeysByMember(ws.checkoutKey, wsProjectId),
       effectiveEphemeralByMember,
+      ...(reuseResolvedSources ? { resolvedSources: reuseResolvedSources } : {}),
       actorSubject: planInput.actorSubject,
       conversationId: planInput.conversationId,
     });
@@ -557,6 +591,17 @@ export async function handleMultiTemplateCaseStart(params: {
     projectRoot: probed.checkoutRoot,
     explicitProjectId: resolvedWorkspace.explicitProjectId,
   });
+
+  // 建树与占写锁前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限/越界/盲卷零副作用拒收
+  const resolvedSources =
+    compiled.sources && compiled.sources.length > 0
+      ? store.freezeCaseSources({
+          sources: compiled.sources,
+          targetCheckoutRoot: probed.checkoutRoot,
+          targetCheckoutKey: probed.checkoutKey,
+          runsDir,
+        })
+      : undefined;
 
   if (compiled.workspaceMode === 'worktree') {
     if (!worktreeManager) {
@@ -612,6 +657,7 @@ export async function handleMultiTemplateCaseStart(params: {
           executionSnapshotsByMember,
           memoryKeysByMember: buildMemoryKeysByMember(createdWt.checkoutKey, projectId),
           effectiveEphemeralByMember,
+          ...(resolvedSources ? { resolvedSources } : {}),
           actorSubject: planInput.actorSubject,
           conversationId: planInput.conversationId,
         },
@@ -634,6 +680,10 @@ export async function handleMultiTemplateCaseStart(params: {
     frozenCwd: foldedCwd,
     workspace: probed,
     workspaceKind: 'direct',
+    workspaceLifecycleExtra: {
+      cwdRel: probed.cwdRel,
+      worktreeCwd: probed.cwd,
+    },
     planInput,
     compiledPlan: compiled,
     canonicalIntentOverride: canonicalIntentOnly,
@@ -642,6 +692,7 @@ export async function handleMultiTemplateCaseStart(params: {
     executionSnapshotsByMember,
     memoryKeysByMember: buildMemoryKeysByMember(probed.checkoutKey, projectId),
     effectiveEphemeralByMember,
+    ...(resolvedSources ? { resolvedSources } : {}),
     actorSubject: planInput.actorSubject,
     conversationId: planInput.conversationId,
   });
@@ -654,6 +705,8 @@ const RESUME_CASE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'expectedRevision',
   'next',
   'message',
+  'messageScope',
+  'historyScope',
   'extraRuns',
   'targetMembers',
   'reason',
@@ -665,6 +718,8 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly expectedRevision: number;
   readonly next?: ResumeNextAction;
   readonly message?: string;
+  readonly messageScope?: ResumeMessageScope;
+  readonly historyScope?: ResumeHistoryScope;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
   readonly reason?: string;
@@ -687,12 +742,51 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case resume 必须提供 expectedRevision >= 1。');
   }
+  let message: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(input, 'message') && input['message'] !== undefined) {
+    if (typeof input['message'] !== 'string') {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'resume.message 必须为字符串。', {
+        reason: 'invalid_message',
+      });
+    }
+    message = input['message'];
+  }
+  let messageScope: ResumeMessageScope | undefined;
+  if (
+    Object.prototype.hasOwnProperty.call(input, 'messageScope') &&
+    input['messageScope'] !== undefined
+  ) {
+    if (!isResumeMessageScope(input['messageScope'])) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '无效的 resume.messageScope（仅允许 turn / public / brief）。',
+        { reason: 'invalid_message_scope' },
+      );
+    }
+    messageScope = input['messageScope'];
+  }
+  let historyScope: ResumeHistoryScope | undefined;
+  if (
+    Object.prototype.hasOwnProperty.call(input, 'historyScope') &&
+    input['historyScope'] !== undefined
+  ) {
+    if (!isResumeHistoryScope(input['historyScope'])) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `无效的 resume.historyScope：${String(input['historyScope'])}（仅允许 self_only）。`,
+        { reason: 'invalid_history_scope' },
+      );
+    }
+    historyScope = input['historyScope'];
+  }
   return {
     requestId,
     caseId,
     expectedRevision,
     next: asOptStr(input['next']) as ResumeNextAction | undefined,
-    message: typeof input['message'] === 'string' ? input['message'] : undefined,
+    ...(message !== undefined ? { message } : {}),
+    ...(messageScope !== undefined ? { messageScope } : {}),
+    ...(historyScope !== undefined ? { historyScope } : {}),
     extraRuns: asOptNum(input['extraRuns']),
     targetMembers: asOptStrArr(input['targetMembers']),
     reason: asOptStr(input['reason']),

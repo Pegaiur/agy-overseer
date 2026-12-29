@@ -3,6 +3,7 @@
 import {
   ContractError,
   OVERSEER_VERSION,
+  OVSR_ACTION_MAX_ASK_QUESTION_CHARS,
   deserializeSidecarError,
   type PluginProfile,
 } from '@ovsr/protocol';
@@ -53,8 +54,8 @@ const ASK_PEER_TOOL_DEFINITION = Object.freeze({
       question: Object.freeze({
         type: 'string',
         minLength: 1,
-        maxLength: 4000,
-        description: '向同伴提出的具体只读问询内容（1–4000 字符）。',
+        maxLength: OVSR_ACTION_MAX_ASK_QUESTION_CHARS,
+        description: `向同伴提出的具体只读问询内容（1–${OVSR_ACTION_MAX_ASK_QUESTION_CHARS} 字符）。`,
       }),
       refs: Object.freeze({
         type: 'array',
@@ -99,9 +100,11 @@ function validateAskPeerArgs(raw: unknown): {
   if (
     typeof rawQuestion !== 'string' ||
     rawQuestion.trim().length < 1 ||
-    rawQuestion.length > 4000
+    rawQuestion.length > OVSR_ACTION_MAX_ASK_QUESTION_CHARS
   ) {
-    throw new InvalidParamsError('ask_peer.question 必须为 1–4000 字符的非空字符串。');
+    throw new InvalidParamsError(
+      `ask_peer.question 必须为 1–${OVSR_ACTION_MAX_ASK_QUESTION_CHARS} 字符的非空字符串。`,
+    );
   }
 
   let refs: string[] | undefined;

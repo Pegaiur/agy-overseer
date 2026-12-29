@@ -148,7 +148,7 @@ export type PendingWake =
       readonly waitId: string;
       readonly caseId: string;
       readonly segment: number;
-      readonly status: 'awaiting_human';
+      readonly status: 'standby';
       readonly reason: string;
       readonly createdAt: string;
     };

@@ -2,8 +2,9 @@
 
 import type { ProtocolTurnContext } from './turn-context.ts';
 
-export const OVSR_ACTION_MAX_JSON_BYTES = 8192 as const;
+export const OVSR_ACTION_MAX_JSON_BYTES = 16384 as const;
 export const OVSR_ACTION_MAX_TEXT_CHARS = 2000 as const;
+export const OVSR_ACTION_MAX_ASK_QUESTION_CHARS = 4000 as const;
 export const OVSR_ACTION_MAX_REFS = 16 as const;
 export const OVSR_ACTION_MAX_REF_CHARS = 512 as const;
 export const OVSR_ACTION_MAX_OPTIONS = 5 as const;
@@ -112,8 +113,8 @@ export function validateOvsrActionObject(raw: unknown): OvsrActionParseResult {
       }
     }
     const question = obj['question'];
-    if (typeof question !== 'string' || question.trim().length === 0 || question.length > OVSR_ACTION_MAX_TEXT_CHARS) {
-      return failInvalid(`ask_peer.question 必须为 1–${OVSR_ACTION_MAX_TEXT_CHARS} 字符。`);
+    if (typeof question !== 'string' || question.trim().length === 0 || question.length > OVSR_ACTION_MAX_ASK_QUESTION_CHARS) {
+      return failInvalid(`ask_peer.question 必须为 1–${OVSR_ACTION_MAX_ASK_QUESTION_CHARS} 字符。`);
     }
     const refsRes = validateRefs(obj['refs']);
     if (!refsRes.ok) return failInvalid(refsRes.msg);

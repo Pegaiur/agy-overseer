@@ -4,11 +4,13 @@ import crypto from 'node:crypto';
 import {
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   isActiveRunStatus,
   isLegacyCompatibleCanonicalIntent,
   mergeRunLiveness,
   sanitizeRunLiveness,
   type CaseMemberSpec,
+  type CaseRetention,
   type RunAccess,
   type RunLiveness,
   type SendState,
@@ -16,7 +18,7 @@ import {
   type StoreStartCasePortResult,
   type WorkspaceKind,
 } from '@ovsr/protocol';
-import { foldPathKey } from '@ovsr/platform';
+import { foldFrozenCwdKey } from '@ovsr/platform';
 import {
   mergePatchObject,
   parseJsonObject,
@@ -124,7 +126,7 @@ export function startCaseTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldPathKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
   const now = input.now ?? new Date().toISOString();
 
   return runImmediateTransaction(db, () => {
@@ -140,8 +142,8 @@ export function startCaseTx(
           ? storedPayload['canonicalIntent']
           : '';
       const storedCwd =
-        typeof storedPayload['frozenCwd'] === 'string'
-          ? foldPathKey(storedPayload['frozenCwd'])
+        typeof storedPayload['frozenCwd'] === 'string' && storedPayload['frozenCwd']
+          ? foldFrozenCwdKey(storedPayload['frozenCwd'])
           : '';
 
       const intentMatches = isLegacyCompatibleCanonicalIntent(
@@ -150,6 +152,10 @@ export function startCaseTx(
       );
       if (intentMatches && storedCwd === foldedCwd && storedPayload['action'] === 'start') {
         const receipt = parseJsonObject(existingPost.receipt_json);
+        const replayedRetention: CaseRetention | undefined =
+          receipt['retention'] === 'standby' || storedPayload['retention'] === 'standby'
+            ? 'standby'
+            : undefined;
         return {
           accepted: true,
           requestId,
@@ -158,6 +164,7 @@ export function startCaseTx(
           segment: Number(receipt['segment'] ?? 1),
           revision: Number(receipt['revision'] ?? 1),
           waitId: String(receipt['waitId'] ?? `${existingPost.case_id}.s1`),
+          ...(replayedRetention ? { retention: replayedRetention } : {}),
           replayed: true,
         };
       }
@@ -173,8 +180,12 @@ export function startCaseTx(
     }
 
     const maxRuns = input.maxRuns ?? 1;
-    if (!Number.isInteger(maxRuns) || maxRuns < 1) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为正整数。');
+    if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > MAX_CASE_RUNS) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的正整数。`,
+        { reason: 'invalid_max_runs' },
+      );
     }
 
     // 2. session_key / memory_key 归一化（空串/纯空白转 null，裸键转 codex-thread:<id>）与双键/跨案互斥检测
@@ -258,7 +269,9 @@ export function startCaseTx(
       ...(typeof inp['keepSessionDir'] === 'boolean' ? { keepSessionDir: inp['keepSessionDir'] } : {}),
     };
 
+    const retention: CaseRetention = input.retention === 'standby' ? 'standby' : 'close';
     const config = {
+      ...(retention === 'standby' ? { retention } : {}),
       maxRuns,
       maxReworks: 0,
       pendingWakes: [],
@@ -270,6 +283,10 @@ export function startCaseTx(
       ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       ...(optInpStr('sourceRunId') ? { sourceRunId: optInpStr('sourceRunId') } : {}),
       ...(optInpStr('sourceMode') ? { sourceMode: optInpStr('sourceMode') } : {}),
+      ...(input.sources && input.sources.length > 0 ? { sources: [...input.sources] } : {}),
+      ...(input.resolvedSources && input.resolvedSources.length > 0
+        ? { resolvedSources: [...input.resolvedSources] }
+        : {}),
       ...(input.entryPaths && input.entryPaths.length > 0
         ? { entryPaths: [...input.entryPaths] }
         : {}),
@@ -315,11 +332,13 @@ export function startCaseTx(
       segment: 1,
       revision: 1,
       waitId,
+      ...(retention === 'standby' ? { retention } : {}),
     };
 
     const controlPayload = {
       action: 'start',
       template: 'single',
+      ...(retention === 'standby' ? { retention } : {}),
       ephemeralTriState: true,
       canonicalIntent: input.canonicalIntent,
       frozenCwd: foldedCwd,

@@ -14,6 +14,7 @@ import {
   PROTOCOL_EXIT_ANCHOR_KEYS,
   PROTOCOL_EXIT_FACT_KEYS,
   PUBLIC_ERROR_CODES,
+  WAIT_STATES,
   assertOptionalConversationId,
   buildMcpErrorResultBranch,
   buildProtocolExitEnvelope,
@@ -566,14 +567,19 @@ test('Wave 1：resolveUnsettledStopReason 三态优先级、单源 reasons.ts �
   assert.equal(lookupRunReasonLabel('missing_stop_reason'), '协议响应缺少终帧 stopReason');
   assert.equal(formatReasonLabel('custom_unknown_code'), 'custom_unknown_code');
 
-  // 3. classifyExitReason 与 reasons.ts 分类集合同源
+  // 3. classifyExitReason 与 reasons.ts 分类集合同源（含 standby_ready 收敛分类、WAIT_STATES 5 态与历史 awaiting_human 标签保留）
+  assert.deepEqual(WAIT_STATES, ['pending', 'settled', 'standby', 'superseded', 'error']);
   assert.ok(CONVERGED_EXIT_REASON_SET.has('review_approved'));
+  assert.ok(CONVERGED_EXIT_REASON_SET.has('standby_ready'));
   assert.ok(INTERRUPTED_EXIT_REASON_SET.has('stopped_during_settlement'));
   assert.ok(FAULT_EXIT_REASON_SET.has('workspace_busy'));
   assert.equal(classifyExitReason('review_approved'), 'converged');
+  assert.equal(classifyExitReason('standby_ready'), 'converged');
   assert.equal(classifyExitReason('stopped_during_settlement'), 'interrupted');
   assert.equal(classifyExitReason('workspace_busy'), 'fault');
   assert.equal(classifyExitReason('ask_human'), 'needs_ruling');
+  assert.equal(lookupCaseExitReasonLabel('standby_ready'), '查询席已待命');
+  assert.equal(lookupCaseExitReasonLabel('awaiting_human'), '等待人工决策');
 
   // 4. @ovsr/protocol/ui 仅暴露浏览器安全标签查询函数，严禁带入服务端集合与停稳函数
   assert.equal(typeof protocolUi.lookupReasonLabel, 'function');

@@ -412,9 +412,18 @@ test('Gate3-2：盲审齐卷前全 10 个 query 视图与 overseer_wait 零泄�
     const artVisible = (await service.handleCall({ op: 'query', input: { view: 'artifact', runId: adv1Ctrl.runId } })) as Record<string, unknown>;
     assert.equal(artVisible['hidden'], false);
     assert.equal(String(artVisible['content'] ?? '').includes('TOP_SECRET_BLIND_ANSWER_ADV1'), true);
+    // W3 原 Q1 补跑严禁附带 message 篡改原冻结输入，补跑说明应使用 reason
+    await assert.rejects(
+      () =>
+        service.handleCall({
+          op: 'case',
+          input: { action: 'resume', requestId: 'req-g3-blind-resume-reject', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], message: 'follow up after failed blind consult' },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'reuse_solicit_forbids_message',
+    );
     const resumed = (await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'req-g3-blind-resume', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], message: 'follow up after failed blind consult' },
+      input: { action: 'resume', requestId: 'req-g3-blind-resume', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], reason: 'follow up after failed blind consult' },
     })) as { state: string; runIds?: string[]; plan?: { reuseSolicitPostId?: number; kind?: string } };
     assert.equal(resumed.state, 'running');
     assert.equal(resumed.runIds?.length, 1);
@@ -761,7 +770,7 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
       timeoutSec: 5,
     });
     const item0 = (waited.data['items'] as Array<{ state: string; exit?: { class: string; reason: string } }>)[0];
-    assert.equal(item0?.state, 'awaiting_human');
+    assert.equal(item0?.state, 'standby');
     assert.equal(item0?.exit?.class, 'converged');
     assert.equal(item0?.exit?.reason, 'consult_gathered');
 

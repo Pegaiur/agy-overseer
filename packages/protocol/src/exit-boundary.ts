@@ -278,7 +278,12 @@ export function computeProtocolSuggestedActions(input: {
   let base: ProtocolSuggestedAction[];
 
   if (exit.class === 'converged') {
-    base = exit.reason === 'review_approved' ? ['close', 'resume:rework'] : ['close', 'resume'];
+    base =
+      exit.reason === 'review_approved'
+        ? ['close', 'resume:rework']
+        : exit.reason === 'standby_ready'
+          ? ['resume', 'close']
+          : ['close', 'resume'];
   } else if (exit.class === 'fault' || exit.class === 'interrupted') {
     base =
       exit.class === 'fault' && exit.reason === 'review_incomplete'

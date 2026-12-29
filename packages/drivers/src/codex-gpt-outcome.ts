@@ -11,12 +11,8 @@ import {
   type RunLiveness,
   type StopEvidence,
 } from '@ovsr/protocol';
-import {
-  foldPathKey,
-  isStopEvidenceSettled,
-  isWithinRootWin,
-  realpathSafe,
-} from '@ovsr/platform';
+import { isStopEvidenceSettled } from '@ovsr/platform';
+import { ensureAnchoredRunArchiveDir, isValidArchiveRunId } from './run-archive-path.ts';
 import {
   CODEX_PREVIEW_MAX_CHARS,
   buildCodexInteractionLimitOutcome,
@@ -28,13 +24,7 @@ import {
 } from './codex-gpt-protocol.ts';
 
 export function isSafeSingleRunSegment(runId: string): boolean {
-  return (
-    typeof runId === 'string' &&
-    runId.length > 0 &&
-    runId !== '.' &&
-    runId !== '..' &&
-    !/[\\/\x00-\x1f\x7f]/.test(runId)
-  );
+  return isValidArchiveRunId(runId);
 }
 
 /** 规范化 Codex 轮次状态码（去空白并小写化），空值返回 null。 */
@@ -75,6 +65,7 @@ export function buildCodexCompletedOutcome(params: {
   readonly effectiveEphemeral: boolean;
   readonly threadId: string | null;
   readonly bindingPatch: Record<string, unknown>;
+  readonly platform?: NodeJS.Platform;
 }): DriverRunOutcomePort {
   const trimmed = params.reportText.trim();
   const preview = trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS);
@@ -87,28 +78,21 @@ export function buildCodexCompletedOutcome(params: {
   let reportPath: string | undefined;
   if (nonEmptyString(params.runsDir)) {
     try {
-      if (!isSafeSingleRunSegment(params.runId)) {
-        throw new Error(`非法 runId，拒绝写入越界报告产物：${JSON.stringify(params.runId)}`);
+      const anchored = ensureAnchoredRunArchiveDir(
+        params.runsDir!,
+        params.runId,
+        params.platform ?? process.platform,
+      );
+      if (!anchored.ok) {
+        throw new Error(`拒绝写入越界报告产物：${anchored.message}`);
       }
-      const realRunsRoot = realpathSafe(params.runsDir!);
-      const expectedRunDir = path.join(realRunsRoot, params.runId);
-      if (
-        !isWithinRootWin(expectedRunDir, realRunsRoot) ||
-        foldPathKey(expectedRunDir) === foldPathKey(realRunsRoot)
-      ) {
-        throw new Error('报告目录超出 runsDir 边界，已拒绝写入。');
-      }
-      if (fs.existsSync(expectedRunDir) && fs.lstatSync(expectedRunDir).isSymbolicLink()) {
-        throw new Error('报告 runDir 不得为符号链接或 Junction。');
-      }
-      fs.mkdirSync(expectedRunDir, { recursive: true });
-      const realRunDir = realpathSafe(expectedRunDir);
-      if (foldPathKey(realRunDir) !== foldPathKey(expectedRunDir)) {
-        throw new Error('报告目录真实路径偏离预期 runsDir 边界，已拒绝写入。');
-      }
-      reportPath = path.join(realRunDir, 'report.md');
-      if (fs.existsSync(reportPath) && fs.lstatSync(reportPath).isSymbolicLink()) {
-        throw new Error('report.md 不得为符号链接。');
+      reportPath = path.join(anchored.runDir, 'report.md');
+      try {
+        if (fs.lstatSync(reportPath).isSymbolicLink()) {
+          throw new Error('report.md 不得为符号链接。');
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
       fs.writeFileSync(reportPath, trimmed, 'utf8');
     } catch (err) {
@@ -363,6 +347,7 @@ export async function settleCodexTurnAfterLoop(params: {
   readonly turnFallbackOutputText: string | null;
   readonly bindingPatch: Record<string, unknown>;
   readonly readFallbackFinalText?: () => Promise<string | null>;
+  readonly platform?: NodeJS.Platform;
 }): Promise<{ readonly outcome: DriverRunOutcomePort; readonly stopCause: string }> {
   const nonCompleted = resolveCodexNonCompletedOutcome({
     turnTerminalStatus: params.turnTerminalStatus,
@@ -408,6 +393,7 @@ export async function settleCodexTurnAfterLoop(params: {
       effectiveEphemeral: params.effectiveEphemeral,
       threadId: params.threadId,
       bindingPatch: params.bindingPatch,
+      platform: params.platform,
     }),
     stopCause: 'completed',
   };

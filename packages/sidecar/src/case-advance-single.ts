@@ -244,6 +244,24 @@ export function buildSingleTemplateSettlementPlan(
         };
       }
 
+      const isStandbyRetention =
+        ctx.plan.retention === 'standby' || ctx.caseDetail.config['retention'] === 'standby';
+      if (isStandbyRetention) {
+        return {
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({
+              class: 'converged',
+              reason: 'standby_ready',
+              anchor: {
+                stage: tc.stage,
+                sourceRunId: ctx.runDetail.runId,
+                ...(txCtx.deliveryPostId ? { deliveryPostId: txCtx.deliveryPostId } : {}),
+              },
+            }),
+          },
+        };
+      }
+
       return {
         transitionToClosed: {
           exitFact: buildProtocolExitFact({

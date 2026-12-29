@@ -2,8 +2,8 @@
 
 import fs from 'node:fs';
 import {
-  CODEX_ADAPTER_ID, ContractError, ERROR_CODES, isActiveRunStatus,
-  resolveCodexEphemeralPolicy, type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
+  CODEX_ADAPTER_ID, ContractError, ERROR_CODES, compileRunTurnSpec, isActiveRunStatus,
+  type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
 } from '@ovsr/protocol';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
 import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
@@ -18,7 +18,6 @@ import {
   isLegacyFullRunDeliveredPeerGuide,
   isMemberEligibleForCaseThread,
   isRunExcludedFromPersistentHistory,
-  isStageEligibleForResume,
   nonEmpty,
   resolveNormalizedStageAndVia,
 } from './session-reuse-helpers.ts';
@@ -61,7 +60,9 @@ export interface SessionReusePlan {
 export interface ResumeDeltaChain {
   readonly chainRunIds: ReadonlySet<string>;
   readonly seenReplyPostIds: ReadonlySet<number>;
+  readonly deliveredDirectivePostIds: ReadonlySet<number>;
   readonly deliveredSourceKeys: ReadonlySet<string>;
+  readonly deliveredImagePaths: ReadonlySet<string>;
   readonly previouslyDeliveredEntryPaths?: readonly string[];
   readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
   readonly hasDeliveredPeerGuide: boolean;
@@ -202,47 +203,75 @@ export function planMemberSessionReuse(
       : typeof originSolicitPost?.payload['independentReview'] === 'boolean'
         ? (originSolicitPost.payload['independentReview'] as boolean)
         : undefined;
-  const codexPolicy = resolveCodexEphemeralPolicy({
-    adapter,
+  // 1. 统一经 @ovsr/protocol 单源 CompiledTurnSpec 计算会话寿命（内部复用 codex-policy.ts 权威判定）
+  const reviewers =
+    input.plan?.reviewers ??
+    (template === 'review_loop'
+      ? rosterMembers
+          .filter((m) => m['role'] === 'reviewer' && m['access'] === 'read')
+          .map((m) => String(m['id'] ?? ''))
+          .filter(Boolean)
+      : undefined);
+  const historyScope =
+    input.runInput['historyScope'] === 'self_only' ? ('self_only' as const) : undefined;
+  const isSelfOnly = historyScope === 'self_only';
+  const failClosedSelfOnly = (reason: string, message: string): never => {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, message, {
+      reason: 'self_only_seed_chain_broken',
+      details: { memberId, resetReason: reason },
+    });
+  };
+  const retention = caseConfig['retention'] === 'standby' ? ('standby' as const) : ('close' as const);
+  const turnSpec = compileRunTurnSpec({
+    plan: input.plan,
     template,
-    stage,
-    via,
-    independentReview: triggerIndependentReview,
-    explicitReviewRetry: input.runInput['explicitReviewRetry'] === true,
+    retention,
+    independentReview: caseConfig['independentReview'] === true,
+    reviewers: reviewers && reviewers.length > 0 ? reviewers : undefined,
+    memberId,
+    adapter,
+    access,
+    turnContext: input.currentTurnContext,
+    rawStage: stage,
+    rawVia: via,
+    purpose: input.purpose,
+    isInlineChild: input.runInput['inlinePeerAsk'] === true,
+    resumeKind: typeof input.runInput['resumeKind'] === 'string' ? input.runInput['resumeKind'] : null,
+    solicitIndependentReview: triggerIndependentReview,
+    runIndependentBlind:
+      typeof input.runInput['independentBlind'] === 'boolean'
+        ? (input.runInput['independentBlind'] as boolean)
+        : undefined,
+    explicitReviewRetry:
+      input.runInput['explicitReviewRetry'] === true ||
+      input.triggerPost?.payload['explicitReviewRetry'] === true,
+    runEphemeral:
+      typeof input.runInput['ephemeral'] === 'boolean'
+        ? (input.runInput['ephemeral'] as boolean)
+        : null,
+    runThreadId: explicitRunThread ?? (persistentHistory.length === 0 ? memberConfigThread : null),
+    caseEphemeral:
+      typeof caseConfig['ephemeral'] === 'boolean'
+        ? (caseConfig['ephemeral'] as boolean)
+        : null,
+    caseThreadId,
+    codexDefaultEphemeral:
+      typeof caseConfig['codexDefaultEphemeral'] === 'boolean'
+        ? (caseConfig['codexDefaultEphemeral'] as boolean)
+        : null,
+    hasPriorPersistentHistory: persistentHistory.length > 0,
     triggerPost: input.triggerPost
       ? {
           kind: input.triggerPost.kind,
           payload: input.triggerPost.payload,
         }
       : null,
-    runInput: {
-      ephemeral:
-        typeof input.runInput['ephemeral'] === 'boolean'
-          ? (input.runInput['ephemeral'] as boolean)
-          : undefined,
-      threadId: explicitRunThread ?? (persistentHistory.length === 0 ? memberConfigThread : null),
-      explicitReviewRetry: input.runInput['explicitReviewRetry'] === true,
-    },
-    caseConfig: {
-      ephemeral:
-        typeof caseConfig['ephemeral'] === 'boolean'
-          ? (caseConfig['ephemeral'] as boolean)
-          : undefined,
-      threadId: caseThreadId,
-      codexDefaultEphemeral:
-        typeof caseConfig['codexDefaultEphemeral'] === 'boolean'
-          ? (caseConfig['codexDefaultEphemeral'] as boolean)
-          : undefined,
-      independentReview:
-        typeof caseConfig['independentReview'] === 'boolean'
-          ? (caseConfig['independentReview'] as boolean)
-          : undefined,
-    },
-    hasPriorPersistentHistory: persistentHistory.length > 0,
+    ...(historyScope ? { historyScope } : {}),
   });
+  const codexPolicy = turnSpec.codexPolicy;
 
-  // 2. 临时轮（含强制隔离盲审 / ask_reply / ephemeral 策略命中）：不继承主线程或主会话目录锁
-  if (codexPolicy.isCodex && codexPolicy.ephemeral) {
+  // 2. 临时轮（含 Codex 策略命中、强制隔离盲审与 ask_reply）：不继承主线程或主会话目录锁
+  if (codexPolicy?.isCodex && turnSpec.sessionLifespan === 'ephemeral') {
     const keepExplicitKey = !codexPolicy.forcedIsolated && via !== 'ask_reply';
     return {
       mode: 'ephemeral',
@@ -261,19 +290,7 @@ export function planMemberSessionReuse(
   const nonCodexForcedIsolated =
     adapter !== CODEX_ADAPTER_ID &&
     template !== 'single' &&
-    (via === 'ask_reply' ||
-      stage === 'ask_reply' ||
-      stage === 'review' ||
-      input.runInput['inlinePeerAsk'] === true ||
-      (stage === 'consult' &&
-        input.runInput['resumeKind'] !== 'continue' &&
-        input.runInput['resumeKind'] !== 'answer_human' &&
-        (typeof triggerIndependentReview === 'boolean'
-          ? triggerIndependentReview
-          : caseConfig['independentReview'] === true)) ||
-      (stage === 'salon_blind' &&
-        (input.runInput['explicitReviewRetry'] === true ||
-          input.triggerPost?.payload['explicitReviewRetry'] === true)));
+    turnSpec.sessionLifespan === 'ephemeral';
   if (adapter === 'agy-acp' && nonCodexForcedIsolated) {
     return {
       mode: 'ephemeral',
@@ -288,8 +305,8 @@ export function planMemberSessionReuse(
     };
   }
 
-  // 3. single 模板永不自动复用；持久 Codex 单发为 persistent_manual
-  if (template === 'single') {
+  // 3. 普通 single 模板永不自动复用（持久 Codex 单发为 persistent_manual）；single + retention:'standby' 纳入自动复用
+  if (template === 'single' && retention !== 'standby') {
     if (adapter === CODEX_ADAPTER_ID) {
       const manualThreadId = explicitRunThread ?? caseThreadId ?? undefined;
       const derivedKey = manualThreadId
@@ -321,6 +338,13 @@ export function planMemberSessionReuse(
 
   // 4. 仅 agy-acp 与 codex-gpt 开启多代理自动复用；hermes-acp 明确返回 adapter_not_enabled（强制隔离轮不继承 sessionKey）
   if (adapter !== CODEX_ADAPTER_ID && adapter !== 'agy-acp') {
+    if (isSelfOnly) {
+      throw new ContractError(
+        ERROR_CODES.UNSUPPORTED,
+        `成员 ${memberId} 的驱动 ${adapter} 不支持自动会话复用，拒绝 self_only 增量复核。`,
+        { reason: 'self_only_adapter_unsupported', details: { memberId, adapter } },
+      );
+    }
     return {
       mode: 'fresh',
       ephemeral: false,
@@ -336,6 +360,9 @@ export function planMemberSessionReuse(
 
   // AGY 缺成员目录管理器不启用复用
   if (adapter === 'agy-acp' && !nonEmpty(input.worktreesDir)) {
+    if (isSelfOnly) {
+      failClosedSelfOnly('adapter_not_enabled', `成员 ${memberId} 缺少 AGY 持久会话目录配置，拒绝 self_only 冷启降级。`);
+    }
     return {
       mode: 'fresh',
       ephemeral: false,
@@ -399,31 +426,46 @@ export function planMemberSessionReuse(
   const eligibleForInitialCaseThread =
     adapter === CODEX_ADAPTER_ID &&
     !prior &&
-    !codexPolicy.suppressCaseThread &&
+    !codexPolicy?.suppressCaseThread &&
     isMemberEligibleForCaseThread({ template, caseConfig, rosterMembers, memberId });
 
+  const isIsolatedReviewSeed =
+    turnSpec.sessionLifespan === 'isolated_seed' &&
+    (stage === 'review' || stage === 'consult');
+
   const makeColdStart = (resetReason?: string): SessionReusePlan => {
+    // self_only 同席增量复核严禁静默冷启冒充增量复核！
+    if (isSelfOnly) {
+      failClosedSelfOnly(
+        resetReason ?? 'seed_missing',
+        `成员 ${memberId} 的 self_only 原隔离持久盲审 seed 会话链已断（${resetReason ?? 'seed_missing'}），严禁冷启降级。`,
+      );
+    }
     // 冷启严禁回退过期 config.threadId，且遇阻断/失败/重置严禁沿用已失效的同线程绕过连续性核验；
     // 仅首轮合资格成员允许继承 caseThreadId，或后继显式指定不同于 prior 的新 threadId（explicit_thread_override）
     let targetTid: string | undefined;
-    if (adapter === CODEX_ADAPTER_ID) {
+    if (adapter === CODEX_ADAPTER_ID && !isIsolatedReviewSeed) {
       if (!prior) {
         targetTid =
           explicitRunThread ??
-          (!codexPolicy.suppressRunThread ? (memberConfigThread ?? undefined) : undefined) ??
+          (!codexPolicy?.suppressRunThread ? (memberConfigThread ?? undefined) : undefined) ??
           (eligibleForInitialCaseThread ? (caseThreadId ?? undefined) : undefined);
       } else if (explicitRunThread && explicitRunThread !== priorThreadCandidate) {
         targetTid = explicitRunThread;
       }
     }
     const codexKey = targetTid ? `${CODEX_THREAD_KEY_PREFIX}${targetTid}` : null;
-    const sessionKey =
-      adapter === 'agy-acp'
+    const sessionKey = isIsolatedReviewSeed
+      ? adapter === 'agy-acp'
+        ? agyDefaultKey
+        : null
+      : adapter === 'agy-acp'
         ? (explicitStartSessionKey ?? agyDefaultKey)
         : (explicitStartSessionKey ?? codexKey);
 
     const sessionMeta: Record<string, unknown> = {
       sessionMode: 'persistent',
+      ...(isIsolatedReviewSeed ? { isolatedBlindSeed: true } : {}),
       ...(resetReason ? { sessionResetReason: resetReason } : {}),
       ...(fingerprint ? { fingerprint } : {}),
     };
@@ -443,8 +485,8 @@ export function planMemberSessionReuse(
     };
   };
 
-  // 6. 阶段资格检查（implement 与正常 salon_blind 首轮仅允许 seed）
-  if (!isStageEligibleForResume(stage, via)) {
+  // 6. 阶段资格检查（消费单源 CompiledTurnSpec.allowSessionResume：implement 与正常 salon_blind 首轮仅允许 seed）
+  if (!turnSpec.allowSessionResume) {
     return makeColdStart('stage_requires_fresh_seed');
   }
 
@@ -467,16 +509,21 @@ export function planMemberSessionReuse(
     );
   }
 
-  // 盲写锚点须有对应 gather 广播且该 seed runId 确在广播选中集合内（被后续临时重跑替代的旧 seed 禁复用）
+  // 盲写/盲审锚点须有对应 gather 广播且原始 seedRunId 确在广播选中集合内（连续 self_only 回溯至原始 seed 核验）
   const unlockCheck = checkSalonBlindRunUnlock(
     prior,
     caseDetail.posts,
     input.publishingSolicitPostId,
     input.publishingSelectedRunIds,
+    historyScope,
+    memberRuns,
+    runId,
   );
   if (!unlockCheck.unlocked) {
     return makeColdStart(unlockCheck.reason ?? 'prior_blind_unpublished');
   }
+  const keepIsolatedBlindMarker =
+    isSelfOnly || prior.binding['isolatedBlindSeed'] === true;
 
   const checkPriorLaunchOrReserveDrift = (): 'observed_policy_drift' | 'fingerprint_changed' | null => {
     if (input.phase === 'launch' && fingerprint) {
@@ -537,10 +584,15 @@ export function planMemberSessionReuse(
       sessionKey,
       pendingThreadId: priorThreadId,
       sessionMeta: isReserve
-        ? { sessionMode: 'persistent', pendingThreadId: priorThreadId }
+        ? {
+            sessionMode: 'persistent',
+            pendingThreadId: priorThreadId,
+            ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
+          }
         : {
             sessionMode: 'persistent',
             resumedFromRunId: prior.runId,
+            ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
             ...(fingerprint ? { fingerprint } : {}),
           },
       ...(fingerprint ? { fingerprint } : {}),
@@ -576,10 +628,14 @@ export function planMemberSessionReuse(
     sessionKey: explicitStartSessionKey ?? agyDefaultKey,
     pendingThreadId: null,
     sessionMeta: isReserve
-      ? { sessionMode: 'persistent' }
+      ? {
+          sessionMode: 'persistent',
+          ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
+        }
       : {
           sessionMode: 'persistent',
           resumedFromRunId: prior.runId,
+          ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
           ...(fingerprint ? { fingerprint } : {}),
         },
     ...(fingerprint ? { fingerprint } : {}),
@@ -605,7 +661,9 @@ export function collectResumeDeltaChain(params: {
   const { store, memberId, resumedFromRunId, allReplies } = params;
   const chainRunIds = new Set<string>();
   const seenReplyPostIds = new Set<number>();
+  const deliveredDirectivePostIds = new Set<number>();
   const deliveredSourceKeys = new Set<string>();
+  const deliveredImagePaths = new Set<string>();
   let previouslyDeliveredEntryPaths: readonly string[] | undefined;
   let previouslyDeliveredOmittedImagePaths: readonly string[] | undefined;
   let hasDeliveredPeerGuide = false;
@@ -626,10 +684,29 @@ export function collectResumeDeltaChain(params: {
         }
       }
     }
+    if (Array.isArray(b['deliveredDirectivePostIds'])) {
+      for (const id of b['deliveredDirectivePostIds']) {
+        if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+          deliveredDirectivePostIds.add(id);
+        }
+      }
+    }
     const srcId = nonEmpty(b['deliveredSourceRunId']);
     if (srcId) {
       const srcMode = b['deliveredSourceMode'] === 'changes' ? 'changes' : 'default';
       deliveredSourceKeys.add(`${srcId}:${srcMode}`);
+    }
+    if (Array.isArray(b['deliveredSourceKeys'])) {
+      for (const sk of b['deliveredSourceKeys']) {
+        if (typeof sk === 'string' && sk.trim().length > 0) {
+          deliveredSourceKeys.add(sk.trim());
+        }
+      }
+    }
+    if (Array.isArray(b['deliveredImagePaths'])) {
+      for (const ip of b['deliveredImagePaths']) {
+        if (typeof ip === 'string' && ip.trim().length > 0) deliveredImagePaths.add(ip.trim());
+      }
     }
     if (!previouslyDeliveredEntryPaths && Array.isArray(b['deliveredEntryPaths'])) {
       const entries = (b['deliveredEntryPaths'] as unknown[]).filter(
@@ -680,7 +757,9 @@ export function collectResumeDeltaChain(params: {
   return {
     chainRunIds,
     seenReplyPostIds,
+    deliveredDirectivePostIds,
     deliveredSourceKeys,
+    deliveredImagePaths,
     ...(previouslyDeliveredEntryPaths ? { previouslyDeliveredEntryPaths } : {}),
     ...(previouslyDeliveredOmittedImagePaths ? { previouslyDeliveredOmittedImagePaths } : {}),
     hasDeliveredPeerGuide,

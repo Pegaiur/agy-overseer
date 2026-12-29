@@ -1,36 +1,46 @@
 // packages/mcp/src/validation.ts — MCP 外部边界封闭校验、salon. 前缀拦截与 v4.3.0 兼容别名归一化
 
 import {
-  ContractError,
   ERROR_CODES,
+  LEGACY_MAX_CASE_RUNS,
+  MAX_CASE_RUNS,
   QUERY_ALL_KEYS,
   QUERY_VIEW_LIMIT_BOUNDS,
+  RESUME_MESSAGE_MAX_CHARS,
   assertOptionalConversationId,
   findDisallowedQueryKeys,
   inferDispatchDefaultPurpose,
   isQueryViewName,
-  normalizeValidatedEntryPaths,
-  normalizeValidatedImagePaths,
-  normalizeValidatedScope,
+  isResumeHistoryScope,
+  isResumeMessageScope,
+  normalizeValidatedSourceSelection,
+  normalizeValidatedSources,
 } from '@ovsr/protocol';
 import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import {
   InvalidParamsError,
   assertClosedKeys,
+  assertCrossLayerSourceSelection,
   assertExclusiveWorkspaceSelectors,
   assertExternalWriteRequestId,
   assertOptionalAllowEmptyString,
   assertOptionalBoolean,
+  assertOptionalDriverMode,
   assertOptionalPositiveInt,
   assertOptionalString,
   assertOptionalStringArray,
   assertPlainObject,
   assertRequiredString,
+  assertValidatedEntryPaths,
+  assertValidatedImagePaths,
+  assertValidatedRetentionEligibility,
+  assertValidatedScope,
   buildMcpErrorResult,
   buildMcpSuccessResult,
   defaultNextActionForError,
   projectErrorToMcpBranch,
   wrapBusinessError,
+  wrapProtocolValidation,
   type McpToolCallResult,
   type McpToolErrorEnvelope,
   type McpToolSuccessEnvelope,
@@ -60,66 +70,22 @@ export {
 };
 
 const WORKSPACE_OPTION_KEYS = new Set(['mode', 'workspaceId', 'scope']);
-const RESERVED_WAIT_MODE_WORDS = new Set(['any', 'all']);
-
-/** 校验顶层驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
-function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): string | undefined {
-  const mode = assertOptionalString(value, fieldName);
-  if (mode !== undefined && RESERVED_WAIT_MODE_WORDS.has(mode.toLowerCase())) {
-    throw new InvalidParamsError(
-      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"（overseer_submit_wait 固定等待 mode="any"；工作区模式请使用 workspace.mode）。`,
-      { code: ERROR_CODES.INVALID_INPUT, reason: 'reserved_wait_mode' },
-    );
-  }
-  return mode;
-}
-
-function wrapProtocolValidation<T>(fn: () => T): T {
-  try {
-    return fn();
-  } catch (err) {
-    if (err instanceof ContractError) {
-      throw new InvalidParamsError(err.message, {
-        code: err.code,
-        ...(err.reason ? { reason: err.reason } : {}),
-      });
-    }
-    throw err;
-  }
-}
-
-function assertValidatedEntryPaths(value: unknown): void {
-  const arr = assertOptionalStringArray(value, 'entryPaths');
-  if (arr === undefined) return;
-  wrapProtocolValidation(() => normalizeValidatedEntryPaths(arr));
-}
-
-function assertValidatedImagePaths(value: unknown): void {
-  const arr = assertOptionalStringArray(value, 'imagePaths');
-  if (arr === undefined) return;
-  wrapProtocolValidation(() => normalizeValidatedImagePaths(arr));
-}
-
-function assertValidatedScope(value: unknown, fieldName = 'scope'): readonly string[] | undefined {
-  const arr = assertOptionalStringArray(value, fieldName);
-  if (arr === undefined) return undefined;
-  return wrapProtocolValidation(() => normalizeValidatedScope(arr, fieldName));
-}
 
 function assertValidatedWorkspaceAndSource(
   obj: Record<string, unknown>,
   enforceSinglePurpose: boolean,
+  skipSourceCheck = false,
 ): void {
   assertValidatedEntryPaths(obj['entryPaths']);
   assertValidatedImagePaths(obj['imagePaths']);
   const topScope = assertValidatedScope(obj['scope'], 'scope');
-  const sourceRunId = assertOptionalString(obj['sourceRunId'], 'sourceRunId');
-  const sourceMode = assertOptionalString(obj['sourceMode'], 'sourceMode');
-  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
-    throw new InvalidParamsError('字段 sourceMode 仅允许 default 或 changes。');
-  }
-  if (sourceMode !== undefined && !sourceRunId) {
-    throw new InvalidParamsError('sourceMode 必须配对提供 sourceRunId。');
+  if (!skipSourceCheck) {
+    const sourceRunId = assertOptionalString(obj['sourceRunId'], 'sourceRunId');
+    const sourceMode = assertOptionalString(obj['sourceMode'], 'sourceMode');
+    wrapProtocolValidation(() => normalizeValidatedSourceSelection(sourceRunId, sourceMode));
+    if (obj['sources'] !== undefined) {
+      wrapProtocolValidation(() => normalizeValidatedSources(obj['sources'], { sourceRunId, sourceMode }));
+    }
   }
 
   const isolation = assertOptionalString(obj['isolation'], 'isolation');
@@ -185,8 +151,8 @@ function assertValidatedWorkspaceAndSource(
   }
 }
 
-function assertValidatedDispatchExtras(obj: Record<string, unknown>): void {
-  assertValidatedWorkspaceAndSource(obj, true);
+function assertValidatedDispatchExtras(obj: Record<string, unknown>, skipSourceCheck = false): void {
+  assertValidatedWorkspaceAndSource(obj, true, skipSourceCheck);
   assertOptionalString(obj['resumeSessionId'], 'resumeSessionId');
   assertOptionalString(obj['sessionId'], 'sessionId');
   assertOptionalBoolean(obj['keepSessionDir'], 'keepSessionDir');
@@ -198,8 +164,10 @@ function assertValidatedDispatchExtras(obj: Record<string, unknown>): void {
 function assertValidatedMultiCaseOptions(
   target: Record<string, unknown>,
   template: string | undefined,
+  maxRunsUpperBound = MAX_CASE_RUNS,
+  skipSourceCheck = false,
 ): void {
-  assertOptionalPositiveInt(target['maxRuns'], 'maxRuns', 1, 64);
+  assertOptionalPositiveInt(target['maxRuns'], 'maxRuns', 1, maxRunsUpperBound);
   if (target['maxReworks'] !== undefined) assertOptionalPositiveInt(target['maxReworks'], 'maxReworks', 0, 16);
   if (target['maxRounds'] !== undefined && target['maxRounds'] !== null) {
     assertOptionalPositiveInt(target['maxRounds'], 'maxRounds', 1, 32);
@@ -221,7 +189,7 @@ function assertValidatedMultiCaseOptions(
       throw new InvalidParamsError(`无效的 salonEnd：${salonEnd}`);
     }
   }
-  assertValidatedWorkspaceAndSource(target, false);
+  assertValidatedWorkspaceAndSource(target, false, skipSourceCheck);
 }
 
 const DISPATCH_KEYS = new Set([
@@ -232,6 +200,7 @@ const DISPATCH_KEYS = new Set([
   'profile',
   'purpose',
   'title',
+  'retention',
   'ephemeral',
   'threadId',
   'memoryScope',
@@ -241,6 +210,7 @@ const DISPATCH_KEYS = new Set([
   'scope',
   'sourceRunId',
   'sourceMode',
+  'sources',
   'isolation',
   'workspace',
   'resumeSessionId',
@@ -273,6 +243,7 @@ const CASE_KEYS = new Set([
   'members',
   'config',
   'protocolVersion',
+  'retention',
   'maxRuns',
   'maxReworks',
   'startMode',
@@ -289,12 +260,14 @@ const CASE_KEYS = new Set([
   'hermesHome',
   'purpose',
   'title',
+  'retention',
   'ephemeral',
   'entryPaths',
   'imagePaths',
   'scope',
   'sourceRunId',
   'sourceMode',
+  'sources',
   'isolation',
   'workspace',
   'workspaceId',
@@ -315,6 +288,8 @@ const CASE_KEYS = new Set([
   'conversationId',
   'next',
   'message',
+  'messageScope',
+  'historyScope',
   'extraRuns',
   'targetMembers',
   'summary',
@@ -325,7 +300,7 @@ const CASE_KEYS = new Set([
 
 const CASE_PAUSE_KEYS = new Set(['action', 'requestId', 'caseId', 'expectedRevision', 'reason']);
 const CASE_RESUME_KEYS = new Set([
-  'action', 'requestId', 'caseId', 'expectedRevision', 'next', 'message', 'extraRuns', 'targetMembers', 'reason',
+  'action', 'requestId', 'caseId', 'expectedRevision', 'next', 'message', 'messageScope', 'historyScope', 'extraRuns', 'targetMembers', 'reason',
 ]);
 const CASE_CLOSE_KEYS = new Set([
   'action', 'requestId', 'caseId', 'expectedRevision', 'reason', 'summary', 'acceptVersion', 'reviewId',
@@ -334,7 +309,7 @@ const CASE_RELEASE_KEYS = new Set([
   'action', 'requestId', 'caseId', 'runId', 'workspaceId', 'expectedRevision', 'confirmedStopped', 'reason', 'note',
 ]);
 const CASE_START_FORBIDDEN_KEYS = new Set([
-  'caseId', 'runId', 'expectedRevision', 'confirmedStopped', 'next', 'message', 'extraRuns', 'targetMembers', 'summary', 'acceptVersion', 'reviewId', 'note',
+  'caseId', 'runId', 'expectedRevision', 'confirmedStopped', 'next', 'message', 'messageScope', 'historyScope', 'extraRuns', 'targetMembers', 'summary', 'acceptVersion', 'reviewId', 'note',
 ]);
 
 const VALID_CASE_ACTIONS = new Set(['start', 'pause', 'resume', 'close', 'release']);
@@ -363,7 +338,7 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
     });
   }
   const resolvedBrief = brief ?? prompt!;
-  assertExternalWriteRequestId(obj['requestId']);
+  const requestId = assertExternalWriteRequestId(obj['requestId']);
   assertOptionalString(obj['adapter'], 'adapter');
   assertOptionalString(obj['workerId'], 'workerId');
   assertOptionalString(obj['profile'], 'profile');
@@ -382,6 +357,7 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   }
   assertOptionalString(obj['hermesHome'], 'hermesHome');
   assertValidatedDispatchExtras(obj);
+  assertValidatedRetentionEligibility(obj, { isSingleDispatch: true });
   assertOptionalString(obj['sessionKey'], 'sessionKey');
   assertOptionalString(obj['memoryKey'], 'memoryKey');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
@@ -394,7 +370,13 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   }
   const projectId = assertOptionalString(obj['projectId'], 'projectId');
   assertExclusiveWorkspaceSelectors(projectPath, cwd, projectId);
-  assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 100);
+  // 携带 requestId 时允许历史 65..100 抵达 Sidecar/Store 幂等查询；无 requestId 或 >100 入口直接拒收
+  assertOptionalPositiveInt(
+    obj['maxRuns'],
+    'maxRuns',
+    1,
+    requestId !== undefined ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS,
+  );
   assertOptionalString(obj['actorSubject'], 'actorSubject');
   wrapProtocolValidation(() => assertOptionalConversationId(obj['conversationId'], 'conversationId'));
 
@@ -418,7 +400,7 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     throw new InvalidParamsError(`无效的 overseer_case.action：${action}`);
   }
   assertRequiredString(obj['requestId'], 'requestId');
-  assertExternalWriteRequestId(obj['requestId']);
+  const requestId = assertExternalWriteRequestId(obj['requestId']);
   const template = assertOptionalString(obj['template'], 'template');
   assertOptionalString(obj['caseId'], 'caseId');
   assertOptionalString(obj['runId'], 'runId');
@@ -513,28 +495,45 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
         throw new InvalidParamsError('模板 start 传入 members 时必须提供 1–8 项数组。');
       }
       assertOptionalString(obj['title'], 'title');
-      assertValidatedMultiCaseOptions(obj, template);
-      if (obj['config'] !== undefined) {
+      const hasConfig = obj['config'] !== undefined;
+      // action='start' 必带 requestId：放行历史 65..100 至 Sidecar/Store 幂等查询（非重放新建由 Sidecar/Store 严格拒收 >64）
+      assertValidatedMultiCaseOptions(obj, template, LEGACY_MAX_CASE_RUNS, hasConfig);
+      if (hasConfig) {
         if (!obj['config'] || typeof obj['config'] !== 'object' || Array.isArray(obj['config'])) {
           throw new InvalidParamsError('字段 config 必须为 JSON 对象。');
         }
-        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template);
+        const cfgObj = obj['config'] as Record<string, unknown>;
+        assertCrossLayerSourceSelection(obj, cfgObj);
+        assertValidatedMultiCaseOptions(cfgObj, template, LEGACY_MAX_CASE_RUNS, true);
       }
+      assertValidatedRetentionEligibility(obj, {
+        config: hasConfig ? (obj['config'] as Record<string, unknown>) : undefined,
+        template,
+        members: obj['members'] as readonly Record<string, unknown>[],
+      });
     } else {
       assertOptionalString(obj['adapter'], 'adapter');
       assertOptionalString(obj['workerId'], 'workerId');
       assertOptionalString(obj['purpose'], 'purpose');
       assertOptionalString(obj['title'], 'title');
-      assertValidatedDispatchExtras(obj);
-      if (obj['config'] !== undefined) {
+      const hasConfig = obj['config'] !== undefined;
+      assertValidatedDispatchExtras(obj, hasConfig);
+      if (hasConfig) {
         if (!obj['config'] || typeof obj['config'] !== 'object' || Array.isArray(obj['config'])) {
           throw new InvalidParamsError('字段 config 必须为 JSON 对象。');
         }
-        assertValidatedMultiCaseOptions(obj['config'] as Record<string, unknown>, template);
+        const cfgObj = obj['config'] as Record<string, unknown>;
+        assertCrossLayerSourceSelection(obj, cfgObj);
+        assertValidatedMultiCaseOptions(cfgObj, template, LEGACY_MAX_CASE_RUNS, true);
       }
+      assertValidatedRetentionEligibility(obj, {
+        config: hasConfig ? (obj['config'] as Record<string, unknown>) : undefined,
+        template,
+        isSingleDispatch: true,
+      });
       assertOptionalString(obj['sessionKey'], 'sessionKey');
       assertOptionalString(obj['memoryKey'], 'memoryKey');
-      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, 64);
+      assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, LEGACY_MAX_CASE_RUNS);
     }
     assertOptionalString(obj['actorSubject'], 'actorSubject');
     wrapProtocolValidation(() =>
@@ -557,9 +556,37 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
       throw new InvalidParamsError(`无效的 resume.next：${next}`);
     }
     if (obj['message'] !== undefined) {
-      if (typeof obj['message'] !== 'string' || obj['message'].length < 1 || obj['message'].length > 16384) {
-        throw new InvalidParamsError('resume.message 长度必须为 1–16384 字符。');
+      if (
+        typeof obj['message'] !== 'string' ||
+        obj['message'].length < 1 ||
+        obj['message'].length > RESUME_MESSAGE_MAX_CHARS ||
+        obj['message'].trim().length === 0
+      ) {
+        throw new InvalidParamsError(
+          `resume.message 长度必须为 1–${RESUME_MESSAGE_MAX_CHARS} 字符且不能为空白。`,
+          { code: ERROR_CODES.INVALID_INPUT, reason: 'invalid_message' },
+        );
       }
+    }
+    if (obj['messageScope'] !== undefined) {
+      if (!isResumeMessageScope(obj['messageScope'])) {
+        throw new InvalidParamsError('无效的 resume.messageScope（仅允许 turn / public / brief）。', {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'invalid_message_scope',
+        });
+      }
+      if (obj['message'] === undefined) {
+        throw new InvalidParamsError('未提供 resume.message 时禁止传入 messageScope。', {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'message_scope_requires_message',
+        });
+      }
+    }
+    if (next === 'publish' && (obj['message'] !== undefined || obj['messageScope'] !== undefined)) {
+      throw new InvalidParamsError(
+        'next="publish" 仅用于公开广播既有盲审答卷，禁止传入 message 或 messageScope。',
+        { code: ERROR_CODES.INVALID_INPUT, reason: 'publish_forbids_message' },
+      );
     }
     if (obj['extraRuns'] !== undefined) {
       assertOptionalPositiveInt(obj['extraRuns'], 'extraRuns', 0, 32);
@@ -567,6 +594,32 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
     const targetMembers = assertOptionalStringArray(obj['targetMembers'], 'targetMembers');
     if (targetMembers !== undefined && (targetMembers.length < 1 || targetMembers.length > 8)) {
       throw new InvalidParamsError('resume.targetMembers 长度必须为 1–8 项。');
+    }
+    if (obj['historyScope'] !== undefined) {
+      if (!isResumeHistoryScope(obj['historyScope'])) {
+        throw new InvalidParamsError("无效的 resume.historyScope（仅允许 'self_only'）。", {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'invalid_history_scope',
+        });
+      }
+      if (!targetMembers || targetMembers.length === 0) {
+        throw new InvalidParamsError("historyScope='self_only' 必须显式提供 targetMembers。", {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'self_only_requires_target_members',
+        });
+      }
+      if (obj['messageScope'] === 'public') {
+        throw new InvalidParamsError("historyScope='self_only' 严禁使用 messageScope='public'。", {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'self_only_forbids_public_message_scope',
+        });
+      }
+      if (next !== undefined && next !== 'continue') {
+        throw new InvalidParamsError("historyScope='self_only' 仅允许 next='continue' 或省略 next。", {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'self_only_requires_continue',
+        });
+      }
     }
   } else if (action === 'close') {
     assertClosedKeys(obj, CASE_CLOSE_KEYS, 'overseer_case(close)');
@@ -698,7 +751,7 @@ export function validateQueryInput(raw: unknown): Record<string, unknown> {
 export function validateStopInput(raw: unknown): Record<string, unknown> {
   const obj = assertPlainObject(raw, 'overseer_stop');
   assertClosedKeys(obj, STOP_KEYS, 'overseer_stop');
-  assertExternalWriteRequestId(obj['requestId']);
+  const requestId = assertExternalWriteRequestId(obj['requestId']);
   const runId = assertOptionalString(obj['runId'], 'runId');
   const caseId = assertOptionalString(obj['caseId'], 'caseId');
   if (!runId && !caseId) {

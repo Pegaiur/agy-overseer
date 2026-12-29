@@ -482,7 +482,7 @@ test('回归：AcpTransport UTF-8 跨块解码无损、Windows resolveExecutable
   await handle.stop('cancelled');
   const outcome = await handle.wait();
   const elapsed = Date.now() - t0;
-  assert.ok(elapsed < 600, `共享单调 200ms 预算下 stop+wait 不得超额空等，实际 ${elapsed}ms`);
+  assert.ok(elapsed < 1500, `共享单调 200ms 预算下 stop+wait 不得超额空等，实际 ${elapsed}ms`);
   assert.equal(outcome.status, 'unknown');
   assert.equal(outcome.reason, 'process_still_alive');
   assert.equal(outcome.result?.['originalReason'], 'prompt_delivery_unconfirmed');

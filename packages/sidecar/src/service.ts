@@ -6,9 +6,9 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  MAX_CASE_RUNS,
   WORKSPACE_PATH_SELECTOR_KEYS,
   extractReuseWorkspaceId,
-  isLegacyCompatibleCanonicalIntent,
   isReuseWorkspaceMode,
   resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
@@ -22,7 +22,7 @@ import {
 } from '@ovsr/protocol';
 import {
   assertAbsoluteLocalPathOrFileUri,
-  foldPathKey,
+  foldFrozenCwdKey,
   probeWorkspace,
   realpathSafe,
 } from '@ovsr/platform';
@@ -39,7 +39,11 @@ import {
   parseSingleDispatchPlan,
   type WorktreeManager,
 } from './dispatch-context.ts';
-import { resolveDispatchReplayOverrides } from './dispatch-parse.ts';
+import {
+  matchesSingleDispatchReplayIntent,
+  mergeSingleCaseStartConfigInput,
+  resolveDispatchReplayOverrides,
+} from './dispatch-parse.ts';
 import { handleOpenScene, type OpenTargetExecutor } from './scene.ts';
 import {
   handleFullQueryView,
@@ -265,6 +269,10 @@ export class SidecarService {
     input: Record<string, unknown>,
     sessionRoot?: string,
     actor?: Readonly<Record<string, unknown>>,
+    replayCompat?: {
+      readonly hasLiftedConfigMaxRuns: boolean;
+      readonly legacyUnliftedMaxRuns: unknown;
+    },
   ): Promise<unknown> {
     if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
       if (typeof input['mode'] !== 'string' || input['mode'].trim().length === 0) {
@@ -338,10 +346,10 @@ export class SidecarService {
           ? existingReq.payload['canonicalIntent']
           : '';
       const storedCwd =
-        typeof existingReq.payload['frozenCwd'] === 'string'
-          ? foldPathKey(existingReq.payload['frozenCwd'])
+        typeof existingReq.payload['frozenCwd'] === 'string' && existingReq.payload['frozenCwd']
+          ? foldFrozenCwdKey(existingReq.payload['frozenCwd'])
           : '';
-      const foldedCwd = foldPathKey(cwd);
+      const foldedCwd = foldFrozenCwdKey(cwd);
       const replayOverrides = resolveDispatchReplayOverrides({
         payload: existingReq.payload,
         storedIntent,
@@ -351,14 +359,21 @@ export class SidecarService {
         rawWorkerId,
         inferredDefaultSlotId,
       });
-      const replayParsed = parseSingleDispatchPlan(input, actor, replayOverrides);
-      const intentMatches = isLegacyCompatibleCanonicalIntent(
+      const intentMatches = matchesSingleDispatchReplayIntent({
+        input,
+        actor,
         storedIntent,
-        replayParsed.plan.canonicalIntent,
-      );
+        storedPayload: existingReq.payload,
+        replayOverrides,
+        legacyConfigMaxRunsCompat: replayCompat,
+      });
 
       if (existingReq.action === 'start' && intentMatches && storedCwd === foldedCwd) {
         const receipt = existingReq.receipt;
+        const replayRetention =
+          receipt['retention'] === 'standby' || existingReq.payload['retention'] === 'standby'
+            ? ('standby' as const)
+            : undefined;
         return {
           accepted: true,
           requestId,
@@ -367,6 +382,7 @@ export class SidecarService {
           segment: Number(receipt['segment'] ?? 1),
           revision: Number(receipt['revision'] ?? 1),
           waitId: String(receipt['waitId'] ?? `${existingReq.caseId}.s1`),
+          ...(replayRetention ? { retention: replayRetention } : {}),
           replayed: true,
         };
       }
@@ -378,6 +394,21 @@ export class SidecarService {
           reason: 'idempotency_mismatch',
           details: { requestId, existingCaseId: existingReq.caseId },
         },
+      );
+    }
+
+    // 非重放新建请求在触发热读/探测/建树前即刻强制守住 maxRuns 1..64 上限
+    if (
+      input['maxRuns'] !== undefined &&
+      (typeof input['maxRuns'] !== 'number' ||
+        !Number.isInteger(input['maxRuns']) ||
+        input['maxRuns'] < 1 ||
+        input['maxRuns'] > MAX_CASE_RUNS)
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的正整数。`,
+        { reason: 'invalid_max_runs' },
       );
     }
 
@@ -492,12 +523,14 @@ export class SidecarService {
 
     const codexDefaultEphemeral = shouldPersistCodexDefaultEphemeral({
       template: 'single',
+      retention: plan.retention,
       ephemeral: rawEphemeral,
       threadId: plan.threadId,
     });
     const effectiveEphemeral = evaluateInitialCodexEphemeral({
       adapter: plan.adapter,
       template: 'single',
+      retention: plan.retention,
       stage: 'single',
       independentReview: false,
       memberEphemeral: rawEphemeral,
@@ -522,6 +555,7 @@ export class SidecarService {
         adapter: plan.adapter,
         explicitAdapter: asOptionalString(input['adapter']) ?? null,
         explicitPurpose: asOptionalString(input['purpose']) ?? null,
+        strictMaxRunsIntent: true,
         ...(plan.workerId ? { workerId: plan.workerId } : {}),
         ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
         members: [
@@ -536,6 +570,7 @@ export class SidecarService {
         ],
       },
       commonLaunchMeta,
+      runsDir: this.#runsDir,
       instanceId: this.#engine.instanceId,
       store: this.#store,
       worktreeManager: this.#worktreeManager,
@@ -565,24 +600,15 @@ export class SidecarService {
         const hasMembers =
           Object.prototype.hasOwnProperty.call(input, 'members') && input['members'] !== undefined;
         if (template === 'single' && !hasMembers) {
-          const effectiveWs = resolveEffectiveWorkspaceOption(input);
-          const rawCfg =
-            input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
-              ? (input['config'] as Record<string, unknown>)
-              : null;
-          const hasConfigImgs =
-            rawCfg !== null &&
-            Object.prototype.hasOwnProperty.call(rawCfg, 'imagePaths') &&
-            rawCfg['imagePaths'] !== undefined;
-          const singleInput =
-            effectiveWs !== null || hasConfigImgs
-              ? {
-                  ...input,
-                  ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
-                  ...(hasConfigImgs ? { imagePaths: rawCfg['imagePaths'] } : {}),
-                }
-              : input;
-          return await this.#handleDispatch(singleInput, sessionRoot, actor);
+          const { singleInput, hasConfigMaxRuns } = mergeSingleCaseStartConfigInput(input);
+          return await this.#handleDispatch(
+            singleInput,
+            sessionRoot,
+            actor,
+            hasConfigMaxRuns
+              ? { hasLiftedConfigMaxRuns: true, legacyUnliftedMaxRuns: input['maxRuns'] }
+              : undefined,
+          );
         }
         if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
           throw new ContractError(
@@ -639,6 +665,7 @@ export class SidecarService {
           drivers: this.#drivers,
           workersLoader: this.#workersLoader,
           worktreeManager: this.#worktreeManager,
+          runsDir: this.#runsDir,
           probeWorkspaceFn: this.#probeWorkspaceFn,
           assertNotDraining: () => this.#assertNotDraining(),
         });

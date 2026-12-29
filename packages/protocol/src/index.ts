@@ -148,6 +148,8 @@ export {
 } from './domain.ts';
 
 export {
+  LEGACY_MAX_CASE_RUNS,
+  MAX_CASE_RUNS,
   MAX_ENTRY_PATHS,
   MAX_ENTRY_PATH_LENGTH,
   canonicalIntent,
@@ -156,12 +158,30 @@ export {
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
+  normalizeValidatedSourceSelection,
   resolveEphemeralTriState,
   type NormalizedSingleDispatch,
+  type NormalizedSourceMode,
+  type NormalizedSourceSelection,
   type SingleDispatchRawInput,
   type WorkspaceDispatchMode,
   type WorkspaceDispatchOption,
 } from './intent.ts';
+
+export {
+  MAX_CASE_SOURCES,
+  MAX_SOURCE_ID_CHARS,
+  MAX_SOURCE_LABEL_CHARS,
+  SOURCE_RUN_MODES,
+  buildFrozenSourceKey,
+  normalizeValidatedSources,
+  serializeSourcesForCanonicalIntent,
+  type CaseSourceRunMode,
+  type FrozenSourceArtifact,
+  type NormalizedCaseSourceInput,
+  type RawCaseSourceInput,
+  type ResolvedCaseSourceEntry,
+} from './sources.ts';
 
 export {
   decideSingleSettlement,
@@ -169,6 +189,18 @@ export {
   type SingleSettlementDecision,
   type SingleSettlementDecisionInput,
 } from './settlement.ts';
+
+export {
+  STANDBY_DEFAULT_MAX_RUNS,
+  STANDBY_SUPPORTED_ADAPTERS,
+  assertOptionalCaseRetention,
+  isCaseRetention,
+  isStandbySupportedAdapter,
+  isVerifiedStandbyReadyExit,
+  resolveRequestWaitTrackingKind,
+  validateStandbyEligibility,
+  type ValidateStandbyEligibilityInput,
+} from './standby-policy.ts';
 
 export {
   evaluateWriteDelivery,
@@ -260,6 +292,23 @@ export {
 } from './turn-context.ts';
 
 export {
+  CASE_RETENTIONS,
+  TURN_HISTORY_VISIBILITIES,
+  TURN_SESSION_LIFESPANS,
+  compileInitialTurnSpec,
+  compileRunTurnSpec,
+  computeTurnBudgetRequirement,
+  isMemberEligibleForInitialCaseThread,
+  type CaseRetention,
+  type CompileRunTurnSpecInput,
+  type CompiledTurnAllowedActions,
+  type CompiledTurnSpec,
+  type TurnHistoryVisibility,
+  type TurnSessionLifespan,
+} from './turn-spec.ts';
+
+export {
+  OVSR_ACTION_MAX_ASK_QUESTION_CHARS,
   OVSR_ACTION_MAX_ASK_TARGETS,
   OVSR_ACTION_MAX_JSON_BYTES,
   OVSR_ACTION_MAX_OPTIONS,
@@ -319,7 +368,15 @@ export {
 } from './protocol-decisions.ts';
 
 export {
+  RESUME_HISTORY_SCOPES,
+  RESUME_MESSAGE_MAX_CHARS,
+  RESUME_MESSAGE_SCOPES,
+  isBlindResumePlan,
+  isResumeHistoryScope,
+  isResumeMessageScope,
+  resolveResumeMessageScope,
   resolveResumePlan,
+  validateSelfOnlyResumePlan,
   type BlockingBlindProjection,
   type BlockingBlindStateKind,
   type IncompleteBlindSolicitHint,
@@ -327,9 +384,14 @@ export {
   type PendingReturnHoldHint,
   type ResolveResumePlanInput,
   type ResolvedResumePlan,
+  type ResumeHistoryScope,
+  type ResumeMessageScope,
   type ResumeNextAction,
   type ResumePlanKind,
   type SalonResumeHint,
+  type SelfOnlyIneligibleReason,
+  type SelfOnlyMemberEligibility,
+  type SelfOnlyResumeContext,
   type ValidGatherBroadcastRef,
 } from './resume-plan.ts';
 

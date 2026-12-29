@@ -402,7 +402,7 @@ test('边界 3a/3b：file:// 拒绝远程 UNC host；overseer_submit_wait 各分
     assert.equal(decodeLocalPathOrFileUri('file://LOCALHOST/tmp/repo'), '/tmp/repo');
   }
 
-  // 3b: overseer_submit_wait Schema 分支与运行时 maxRuns 上限对齐（dispatch=100, case start=64）
+  // 3b: overseer_submit_wait 全分支 Schema 统一 maxRuns 上限为 64；运行时无 requestId 严格 1..64，带 requestId 允许 65..100 进入幂等查询且 >100 入口直拒
   const defs = buildCanonicalToolDefinitions('release');
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
   const branches = (swDef.inputSchema.oneOf ?? []) as Array<Record<string, any>>;
@@ -411,18 +411,28 @@ test('边界 3a/3b：file:// 拒绝远程 UNC host；overseer_submit_wait 各分
   );
   assert.equal(dispatchBranches.length, 4);
   for (const b of dispatchBranches) {
-    assert.equal(b['properties']['maxRuns']['maximum'], 100);
+    assert.equal(b['properties']['maxRuns']['maximum'], 64);
   }
   const caseStartBranch = branches.find((b) => b['properties']?.['action']?.['const'] === 'start')!;
   assert.equal(caseStartBranch['properties']['maxRuns']['maximum'], 64);
 
-  assert.doesNotThrow(() => validateSubmitWaitInput({ brief: 'ok', projectPath: localDir, maxRuns: 100 }));
-  assert.throws(() => validateSubmitWaitInput({ brief: 'bad', projectPath: localDir, maxRuns: 101 }), InvalidParamsError);
+  assert.doesNotThrow(() => validateSubmitWaitInput({ brief: 'ok', projectPath: localDir, maxRuns: 64 }));
+  assert.throws(() => validateSubmitWaitInput({ brief: 'bad', projectPath: localDir, maxRuns: 65 }), InvalidParamsError);
+  assert.doesNotThrow(() =>
+    validateSubmitWaitInput({ requestId: 'req-sw-legacy-80', brief: 'replay', projectPath: localDir, maxRuns: 80 }),
+  );
+  assert.throws(
+    () => validateSubmitWaitInput({ requestId: 'req-sw-101', brief: 'bad', projectPath: localDir, maxRuns: 101 }),
+    InvalidParamsError,
+  );
   assert.doesNotThrow(() =>
     validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-64', brief: 'ok', projectPath: localDir, maxRuns: 64 }),
   );
+  assert.doesNotThrow(() =>
+    validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-legacy-65', brief: 'replay', projectPath: localDir, maxRuns: 65 }),
+  );
   assert.throws(
-    () => validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-65', brief: 'bad', projectPath: localDir, maxRuns: 65 }),
+    () => validateSubmitWaitInput({ action: 'start', requestId: 'req-sw-101', brief: 'bad', projectPath: localDir, maxRuns: 101 }),
     InvalidParamsError,
   );
 });

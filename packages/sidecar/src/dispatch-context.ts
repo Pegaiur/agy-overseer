@@ -4,7 +4,6 @@ import crypto from 'node:crypto';
 import type {
   DriverRegistryPort,
   DriverRunOutcomePort,
-  ImageAttachmentSpec,
   NormalizedSingleDispatch,
   ReviewBasis,
   RunAccess,
@@ -19,18 +18,19 @@ import type {
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { foldPathKey } from '@ovsr/platform';
 import {
+  REQUIRED_ARTIFACT_TOO_LARGE_REASON,
   buildLiveReviewBasis,
   buildUnavailableReviewBasis,
   createWorktreeManager,
-  prepareCaseContext,
-  wrapSourceContextSections,
   type FrozenDeliveryRef,
-  type SourceRunRecordLike,
   type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 import { compilePlanFromCaseDetail } from './case-advance.ts';
 import { buildMultiMemberPromptBundle } from './case-prompt.ts';
+import { resolveSourceRunFromStore } from './case-prompt-required.ts';
+
+export { resolveSourceRunFromStore };
 import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
@@ -42,6 +42,15 @@ import {
   applyLaunchTimeSessionPlan,
   computeHermesReservationMemoryKey,
 } from './session-wiring.ts';
+import {
+  prepareSingleDispatchPromptContext,
+  resolvePendingStandbyImagePaths,
+  type PreparedSinglePromptContext,
+} from './standby-context.ts';
+export {
+  prepareSingleDispatchPromptContext,
+  type PreparedSinglePromptContext,
+};
 import { resolveReuseStartWorkspaceCoords } from './workspace-coords.ts';
 import type {
   LaunchRunRequest,
@@ -74,6 +83,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   readonly effectiveEphemeral?: boolean;
   readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly commonLaunchMeta: Omit<StartSingleCaseLaunchMeta, 'cwd' | 'cwdRel' | 'worktree' | 'reuseWorktree'>;
+  readonly runsDir?: string;
   readonly instanceId: string;
   readonly store: StoreHandle;
   readonly worktreeManager?: WorktreeManager;
@@ -96,6 +106,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
     effectiveEphemeral,
     controlIntentMeta,
     commonLaunchMeta,
+    runsDir,
     instanceId,
     store,
     worktreeManager,
@@ -129,10 +140,12 @@ export async function dispatchSingleByWorkspaceMode(params: {
     ...(effectiveWorkerId ? { workerId: effectiveWorkerId } : {}),
     ...(resolvedMemScope !== undefined && resolvedMemScope !== null ? { memoryScope: resolvedMemScope } : {}),
     ...(plan.hermesHome ? { hermesHome: plan.hermesHome } : {}),
+    ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
     maxRuns: plan.maxRuns,
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
+    ...(plan.sources && plan.sources.length > 0 ? { sources: plan.sources } : {}),
     inputPayload: finalInputPayload,
     ...(executionSnapshot ? { executionSnapshot } : {}),
     ...(codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
@@ -168,10 +181,22 @@ export async function dispatchSingleByWorkspaceMode(params: {
     assertNotDraining();
 
     const { cwd: worktreeCwd, cwdRel, projectRoot, projectId, expectedCheckoutRoot } = reuseCoords;
+    // 占写锁与入账前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限零副作用返 TOO_LARGE
+    const reuseResolvedSources =
+      plan.sources && plan.sources.length > 0
+        ? store.freezeCaseSources({
+            sources: plan.sources,
+            targetCheckoutRoot:
+              existingWs.kind === 'worktree' ? (expectedCheckoutRoot ?? projectRoot) : existingWs.checkoutRoot,
+            ...(existingWs.kind === 'worktree' ? {} : { targetCheckoutKey: existingWs.checkoutKey }),
+            runsDir,
+          })
+        : undefined;
 
     return startSingleCase(
       {
         ...baseStoreFields,
+        ...(reuseResolvedSources ? { resolvedSources: reuseResolvedSources } : {}),
         memoryKey: resolveSingleMemoryKey(existingWs.checkoutKey, projectId),
         projectId,
         projectRoot,
@@ -219,6 +244,17 @@ export async function dispatchSingleByWorkspaceMode(params: {
     explicitProjectId,
   });
 
+  // 建树与占写锁前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限零建树零锁返 TOO_LARGE
+  const resolvedSources =
+    plan.sources && plan.sources.length > 0
+      ? store.freezeCaseSources({
+          sources: plan.sources,
+          targetCheckoutRoot: workspace.checkoutRoot,
+          targetCheckoutKey: workspace.checkoutKey,
+          runsDir,
+        })
+      : undefined;
+
   if (plan.workspaceMode === 'worktree') {
     if (plan.access !== 'write') {
       throw new ContractError(
@@ -248,6 +284,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
       const started = startSingleCase(
         {
           ...baseStoreFields,
+          ...(resolvedSources ? { resolvedSources } : {}),
           memoryKey: resolveSingleMemoryKey(createdWt.checkoutKey, projectId),
           projectId,
           projectRoot: workspace.checkoutRoot,
@@ -295,6 +332,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   return startSingleCase(
     {
       ...baseStoreFields,
+      ...(resolvedSources ? { resolvedSources } : {}),
       memoryKey: resolveSingleMemoryKey(workspace.checkoutKey, projectId),
       projectId,
       projectRoot: workspace.checkoutRoot,
@@ -315,150 +353,10 @@ export async function dispatchSingleByWorkspaceMode(params: {
   );
 }
 
-/** 从 Store 读取上游运行记录与检出元数据，供 agy-acp / resolveUnifiedContext 校验同检出与加载归档。 */
-export function resolveSourceRunFromStore(
-  store: StoreHandle,
-  runsDir: string | undefined,
-  sourceRunId: string,
-): SourceRunRecordLike | null {
-  const detail = store.queryRunDetail(sourceRunId);
-  if (!detail) return null;
-
-  const result = detail.result ?? {};
-  const binding = detail.binding ?? {};
-  const reportPath =
-    typeof result['artifactPath'] === 'string' && result['artifactPath'].length > 0
-      ? result['artifactPath']
-      : typeof result['reportPath'] === 'string' && result['reportPath'].length > 0
-        ? result['reportPath']
-        : undefined;
-
-  const workspaceKind =
-    detail.workspace?.kind === 'worktree' ? ('worktree' as const) : ('direct' as const);
-
-  // 对 worktree 上游运行，以持久化的宿主 sourceCheckoutRoot（退化到 case.projectRoot）作为物理检出身份，贯通 worktree <-> direct/worktree 来源引用
-  let effectiveCheckoutRoot = detail.workspace?.checkoutRoot;
-  let effectiveCheckoutKey = detail.workspace?.checkoutKey;
-  if (workspaceKind === 'worktree' && detail.workspace) {
-    const lcOrigin =
-      typeof detail.workspace.lifecycle['sourceCheckoutRoot'] === 'string' &&
-      detail.workspace.lifecycle['sourceCheckoutRoot'].trim().length > 0
-        ? detail.workspace.lifecycle['sourceCheckoutRoot'].trim()
-        : undefined;
-    const originRoot =
-      lcOrigin ?? store.queryCaseStatus(detail.caseId)?.projectRoot ?? detail.workspace.checkoutRoot;
-    effectiveCheckoutRoot = originRoot;
-    effectiveCheckoutKey = detail.workspace.checkoutKey.startsWith('git:')
-      ? `git:${foldPathKey(originRoot)}`
-      : detail.workspace.checkoutKey;
-  }
-
-  // B1 单源 Worker 来源资格判定：基于来源 Case 的未广播盲审征询与 gather 广播事实隔离，不依赖外部 hidden 标志
-  const eligibility = store.checkRunEligibleForWorkerSource(sourceRunId);
-  const isBlockedBlind = !eligibility.eligible && eligibility.reason === 'source_blind_unpublished';
-
-  return {
-    runId: detail.runId,
-    status: detail.status,
-    access: detail.access,
-    workspaceKind,
-    checkoutRoot: effectiveCheckoutRoot,
-    checkoutKey: effectiveCheckoutKey,
-    ...(!isBlockedBlind && reportPath ? { reportPath } : {}),
-    ...(!isBlockedBlind && runsDir ? { runsDir } : {}),
-    ...(isBlockedBlind ? { blindPending: true, hidden: true, visible: false } : {}),
-  };
-}
-
 function readStringArray(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
   return out.length > 0 ? out : undefined;
-}
-
-export interface PreparedSinglePromptContext {
-  readonly rawPrompt: string;
-  readonly caseContextEmbeddedInRawPrompt: true;
-  readonly pendingDeliveryMeta: ReturnType<typeof prepareCaseContext>['pendingDeliveryMeta'];
-  readonly entryPaths?: readonly string[];
-  readonly scope?: readonly string[];
-  readonly imagePaths?: readonly string[];
-  readonly images?: readonly ImageAttachmentSpec[];
-  readonly skipCaseSourceRun?: boolean;
-}
-
-/**
- * 生产唯一上下文装配入口：
- * - 优先从 caseRecord.config 读取持久化的 entryPaths / imagePaths / scope；
- * - 调用 @ovsr/drivers 真实 prepareCaseContext + wrapSourceContextSections 渲染 [必读契约与入口]；
- * - 返回 rawPrompt、caseContextEmbeddedInRawPrompt: true 与待投递候选 pendingDeliveryMeta。
- */
-export function prepareSingleDispatchPromptContext(params: {
-  readonly store: StoreHandle;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly brief: string;
-  readonly resumeMessage?: string;
-  readonly entryPaths?: readonly string[];
-  readonly imagePaths?: readonly string[];
-  readonly scope?: readonly string[];
-  readonly runsDir?: string;
-  readonly access?: RunAccess;
-  readonly workspaceAnchor?: WorkspaceCoordAnchor;
-}): PreparedSinglePromptContext {
-  const caseDetail = params.store.queryCaseDetail(params.caseId);
-  const config = caseDetail?.config ?? {};
-
-  const configEntryPaths = readStringArray(config['entryPaths']);
-  const effectiveEntryPaths = configEntryPaths ?? params.entryPaths;
-
-  const configImagePaths = readStringArray(config['imagePaths']);
-  const effectiveImagePaths = configImagePaths ?? params.imagePaths;
-
-  const configScope = readStringArray(config['scope']);
-  const effectiveScope = configScope ?? params.scope;
-
-  const prepared = prepareCaseContext({
-    caseRecord: {
-      caseId: params.caseId,
-      template: caseDetail?.template ?? 'single',
-      segment: params.segment,
-      brief: caseDetail?.brief ?? params.brief,
-      title: caseDetail?.title,
-      config,
-    },
-    scope: effectiveScope,
-    entryPaths: effectiveEntryPaths,
-    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
-    runsDir: params.runsDir,
-    ...(params.access ? { access: params.access } : {}),
-  });
-
-  const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
-  const resumeBlock =
-    typeof params.resumeMessage === 'string' && params.resumeMessage.trim().length > 0
-      ? `[协调者补充指令]\n${params.resumeMessage.trim()}`
-      : '';
-  // wrappedCase 已包含 [委托简报]，首轮不再重复拼接整段 params.brief
-  const tailInstruction =
-    resumeBlock ||
-    (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
-  const bodyParts = [wrappedCase, tailInstruction].filter((s) => s.length > 0);
-  const rawPrompt = bodyParts.join('\n\n');
-  const images: readonly ImageAttachmentSpec[] | undefined =
-    effectiveImagePaths && effectiveImagePaths.length > 0
-      ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
-      : undefined;
-
-  return {
-    rawPrompt,
-    caseContextEmbeddedInRawPrompt: true,
-    pendingDeliveryMeta: prepared.pendingDeliveryMeta,
-    ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
-    ...(effectiveScope ? { scope: effectiveScope } : {}),
-    ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
-    ...(images ? { images } : {}),
-  };
 }
 
 export interface FinalizeDeliveryArtifactsResult {
@@ -714,10 +612,27 @@ export async function prepareRunBeforeDriverStart(params: {
       limit: 1,
     });
     const configImgs = readStringArray(caseDetail?.config['imagePaths']);
-    const hasCandidateImages = Boolean(
-      (configImgs && configImgs.length > 0) ||
-        (effectiveReq.imagePaths && effectiveReq.imagePaths.length > 0),
-    );
+    const rawCandidateImages =
+      configImgs && configImgs.length > 0 ? configImgs : effectiveReq.imagePaths;
+    const isStandbyDelta =
+      !effectiveReq.isMultiMember &&
+      caseDetail?.config['retention'] === 'standby' &&
+      effectiveReq.contextMode === 'delta' &&
+      Boolean(effectiveReq.resumedFromRunId);
+    const pendingCandidateImages = isStandbyDelta
+      ? resolvePendingStandbyImagePaths({
+          store,
+          caseId: effectiveReq.caseId,
+          memberId: effectiveReq.memberId,
+          candidateImagePaths: rawCandidateImages,
+          contextMode: effectiveReq.contextMode,
+          resumedFromRunId: effectiveReq.resumedFromRunId,
+        })
+      : rawCandidateImages;
+    if (isStandbyDelta && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {
+      effectiveReq = { ...effectiveReq, imagePaths: undefined };
+    }
+    const hasCandidateImages = Boolean(pendingCandidateImages && pendingCandidateImages.length > 0);
     const capGate = await applyPreStartCapabilityGate({
       req: effectiveReq,
       drivers,
@@ -757,21 +672,35 @@ export async function prepareRunBeforeDriverStart(params: {
     const preparedPrompt = prepareSingleDispatchPromptContext({
       store,
       caseId: effectiveReq.caseId,
+      runId: effectiveReq.runId,
+      memberId: effectiveReq.memberId,
       segment: effectiveReq.segment,
       brief: effectiveReq.brief,
+      directivePostId: effectiveReq.directivePostId,
       resumeMessage: effectiveReq.resumeMessage,
       entryPaths: effectiveReq.entryPaths,
       imagePaths: effectiveReq.imagePaths,
       scope: effectiveReq.scope,
       runsDir,
       access: effectiveReq.access,
+      supportsImages: capGate.supportsImages,
       workspaceAnchor,
+      contextMode: effectiveReq.contextMode,
+      resumedFromRunId: effectiveReq.resumedFromRunId,
+      sessionResetReason: effectiveReq.sessionResetReason,
     });
     return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
   } catch (err) {
+    // 保留运行期必需工件超限等精确故障归属（绝不笼统折成 context_prepare_failed）
+    const preciseReason =
+      err instanceof ContractError &&
+      (err.reason === REQUIRED_ARTIFACT_TOO_LARGE_REASON ||
+        (typeof err.reason === 'string' && err.reason.startsWith('required_artifact_')))
+        ? err.reason
+        : 'context_prepare_failed';
     return {
       ok: false,
-      reason: 'context_prepare_failed',
+      reason: preciseReason,
       message: err instanceof Error ? err.message : String(err),
     };
   }

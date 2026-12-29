@@ -96,9 +96,16 @@ export const SHARED_RUN_INPUT_PROPERTIES = Object.freeze({
   workerId: Object.freeze({ type: 'string', description: 'Worker 预设槽位（与 profile 等价，优先按 query(projects, includeWorkers:true) 实时目录选择）。' }),
   purpose: Object.freeze({ type: 'string', description: '任务目的（research/review/consult 为只读，implement 为写改动）。' }),
   title: Object.freeze({ type: 'string', description: '短标题（用于看板与会话展示，盲审轮不透出给 Worker）。' }),
+  retention: Object.freeze({
+    type: 'string',
+    enum: ['close', 'standby'],
+    description:
+      '可选单席只读查询席留席策略（缺省 close 完成后闭案；standby 仅限 template="single" 且只读 access="read"、非 worktree 且生效驱动为 agy-acp/codex-gpt 且未传 ephemeral:true 时可用，默认 maxRuns=16，有效完成后落 waiting/converged/standby_ready 保留会话供多轮 delta 续问，阶段结束显式 close；越权入参 Fail-Closed 拒收，严禁静默降级）。',
+  }),
   ephemeral: Object.freeze({
     type: 'boolean',
-    description: '仅 codex-gpt 生效（ephemeral:true 与 threadId 互斥，ephemeral:false 可同传）；single 与非盲 consult 默认 true，持久续聊或 reconcile 传 false。',
+    description:
+      '仅 codex-gpt 生效（ephemeral:true 与 threadId 互斥，ephemeral:false 可同传）；普通 single（retention:"close"）与非盲 consult 默认 true，retention:"standby" 默认持久（false 且禁传 true），持久续聊或 reconcile 传 false。',
   }),
   threadId: Object.freeze({ type: 'string', description: 'Codex 持久续聊线程 ID（与 ephemeral=true 互斥）。' }),
   memoryScope: Object.freeze({ type: ['string', 'null'], description: 'Hermes 逻辑记忆隔离域（run/case/project/worker，独立盲审强制 run）。' }),
@@ -129,6 +136,47 @@ export const SHARED_RUN_INPUT_PROPERTIES = Object.freeze({
     enum: ['default', 'changes'],
     description:
       '配合 sourceRunId 使用：default 交接上游报告摘录，changes 仅交接 worktree 冻结变更清单与 diff（不附作者报告，且必配 sourceRunId）。',
+  }),
+  sources: Object.freeze({
+    type: 'array',
+    minItems: 1,
+    maxItems: 8,
+    description:
+      '1–8 项跨案多源确定性交接清单（与 sourceRunId / sourceMode 互斥，Phase 1 不开放 audience）：每项三选一指定 { caseId, label? }（仅已停靠同检出 Case，首次受理即冻结展开结果供同号重放复用）、{ runId, mode?, label? } 或 { postId, label? }；review_loop 下固定仅生产席消费，非 review_loop 由参与席消费，深度 1 ask_reply 不继承；单件上限 64 KiB、本轮必需工件去重合计上限 128 KiB，缺档/未公开盲卷/越界/超限在建树与占锁前 Fail-Closed 拒收。',
+    items: Object.freeze({
+      type: 'object',
+      properties: Object.freeze({
+        caseId: Object.freeze({
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '同检出已停靠上游 Case ID（与 runId / postId 互斥；salon 展开收敛公开轮参与席发言，盲审展开 gather.replyPostIds，single/写交付展开最新有效交付）。',
+        }),
+        runId: Object.freeze({
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '同检出非盲上游 Run ID（与 caseId / postId 互斥；可配 mode="default"|"changes"）。',
+        }),
+        mode: Object.freeze({
+          type: 'string',
+          enum: ['default', 'changes'],
+          description: '仅与 runId 配合使用：default 交接完整归档报告，changes 交接 worktree 冻结变更。',
+        }),
+        postId: Object.freeze({
+          type: 'integer',
+          minimum: 1,
+          description: '同检出非盲上游帖子 ID（与 caseId / runId 互斥）。',
+        }),
+        label: Object.freeze({
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '可选来源展示标签（1–128 字符）。',
+        }),
+      }),
+      additionalProperties: false,
+    }),
   }),
   isolation: Object.freeze({
     type: 'string',
@@ -205,7 +253,7 @@ export const DISPATCH_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     cwd: WORKSPACE_SELECTOR_FIELD_PROPS.cwd,
     projectId: WORKSPACE_SELECTOR_FIELD_PROPS.projectId,
     mode: DRIVER_MODE_FIELD_PROP,
-    maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 100, description: '本次单发 Case 最大运行预算（1..100）。' }),
+    maxRuns: Object.freeze({ type: 'integer', minimum: 1, maximum: 64, description: '本次单发 Case 最大运行预算（1..64）。' }),
   }),
   anyOf: Object.freeze([
     Object.freeze({ required: Object.freeze(['brief']) }),
@@ -286,6 +334,18 @@ export const CASE_RESUME_PROPERTIES = Object.freeze({
       '显式恢复方向：continue 续推/缺卷原 Q 补跑、retry 重试当前写阶段（仅限 write_delivery_unverified）、review 重开盲审、rework 原树返工、publish 局部公开盲卷。',
   }),
   message: Object.freeze({ type: 'string', minLength: 1, maxLength: 16384, description: '补充给下一轮成员的指令正文。' }),
+  messageScope: Object.freeze({
+    type: 'string',
+    enum: ['turn', 'public', 'brief'],
+    description:
+      '协调者指令作用域（仅在提供 message 时允许传入，next="publish" 禁传）：turn 仅本轮直接唤醒成员可见；public 投递给后续非盲公开链全部合资格席位（盲审与 self_only 禁传，salon 公开轮触发清旧票屏障）；brief 作为中性共同约束附加段进入新开阶段含新建盲审（不覆写 cases.brief、不污染既有盲审补卷）。省略时 salon 公开轮与非 salon 非待命无定向非盲恢复默认 public，retention:"standby"/standby_ready/answer_human/定向/盲审恢复默认 turn。',
+  }),
+  historyScope: Object.freeze({
+    type: 'string',
+    enum: ['self_only'],
+    description:
+      '可选历史可见范围覆盖：传入 "self_only" 时仅续聊目标审席原隔离持久盲审 seed 执行同席增量复核（必须显式指定 targetMembers；严格守住完整广播、非局部公开、原答卷被选中未替代、广播后无公开历史污染、驱动支持自动复用且会话链未断 5 类 Fail-Closed 拒链；严禁注入他席答卷、开放同伴通信或传 messageScope="public"）。',
+  }),
   extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32, description: '可选追加运行预算（0..32）。' }),
   targetMembers: Object.freeze({
     type: 'array',
@@ -425,7 +485,7 @@ export const QUERY_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     }),
     cursor: Object.freeze({ type: 'string', description: '键集分页游标（适用视图：list / case_list）。' }),
     afterPostId: Object.freeze({ type: 'integer', minimum: 0, description: '增量拉取该 postId 之后的帖子（适用视图：case_detail）。' }),
-    includeActivity: Object.freeze({ type: 'boolean', description: '是否附带活跃运行/Case/工作树计数（适用视图：projects）。' }),
+    includeActivity: Object.freeze({ type: 'boolean', description: '是否附带活跃运行/Case/工作树计数及有界只读待命席清单 standbySeats（上限 8 席；适用视图：projects）。' }),
     includeWorkers: Object.freeze({ type: 'boolean', description: '是否附带 workers.json 实时能力目录快照（适用视图：projects）。' }),
   }),
   additionalProperties: false,

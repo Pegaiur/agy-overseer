@@ -6,11 +6,15 @@ import type { OvsrActionParseResult } from './ovsr-action-validate.ts';
 import type { TurnStage, TurnVia } from './turn-context.ts';
 
 export interface SalonRoundReplyRecord {
+  readonly postId?: number;
+  readonly segment?: number;
   readonly memberId: string;
   readonly stage: TurnStage;
   readonly via?: TurnVia;
   readonly round: number;
   readonly explicitComplete: boolean;
+  /** 新公共裁决清票屏障（control(resume) 携带 public/brief 正文时置 true，清空此前已投出的全部旧票）。 */
+  readonly voteBarrier?: boolean;
 }
 
 export type SalonTurnDecision =
@@ -31,19 +35,65 @@ export type SalonTurnDecision =
       readonly votesInRound: readonly string[];
     };
 
-/** 从跨 segment 历史回复中重建当前公开轮的连续显式 complete 票（排除 ask_reply 与非参与席，隐式完成清票）。 */
+/**
+ * 从跨 segment 历史回复中重建当前公开轮的连续显式 complete 票：
+ * - 排除 ask_reply 与非参与席；隐式完成清票；
+ * - 遇到新公共裁决清票屏障（voteBarrier===true 或早于 voteBarrierPostId 的旧回复）清空早于该屏障的旧票。
+ */
 export function reconstructSalonRoundVotes(
   participants: readonly string[],
   round: number,
   history: readonly SalonRoundReplyRecord[],
+  options?: {
+    readonly voteBarrierPostId?: number | null;
+    readonly voteBarrierSegment?: number | null;
+  },
 ): string[] {
   const participantSet = new Set(participants);
+  const barrierId =
+    typeof options?.voteBarrierPostId === 'number' &&
+    Number.isSafeInteger(options.voteBarrierPostId) &&
+    options.voteBarrierPostId > 0
+      ? options.voteBarrierPostId
+      : null;
+  let activeBarrierSegment =
+    typeof options?.voteBarrierSegment === 'number' &&
+    Number.isSafeInteger(options.voteBarrierSegment) &&
+    options.voteBarrierSegment > 0
+      ? options.voteBarrierSegment
+      : null;
+  for (const item of history) {
+    if (
+      item.voteBarrier === true &&
+      typeof item.segment === 'number' &&
+      Number.isSafeInteger(item.segment) &&
+      item.segment > 0
+    ) {
+      activeBarrierSegment =
+        activeBarrierSegment === null ? item.segment : Math.max(activeBarrierSegment, item.segment);
+    }
+  }
   const votes = new Set<string>();
   for (const item of history) {
+    if (item.voteBarrier === true) {
+      votes.clear();
+      continue;
+    }
     if (item.stage !== 'salon_turn') continue;
     if (item.via === 'ask_reply') continue;
     if (item.round !== round) continue;
     if (!participantSet.has(item.memberId)) continue;
+    if (barrierId !== null && typeof item.postId === 'number' && item.postId <= barrierId) {
+      continue;
+    }
+    if (
+      activeBarrierSegment !== null &&
+      typeof item.segment === 'number' &&
+      Number.isSafeInteger(item.segment) &&
+      item.segment < activeBarrierSegment
+    ) {
+      continue;
+    }
     if (item.explicitComplete) votes.add(item.memberId);
     else votes.clear();
   }
@@ -64,6 +114,8 @@ export function decideSalonTurn(input: {
   readonly lastSeatIndex?: number;
   readonly parsedAction?: OvsrActionParseResult;
   readonly historyInRound?: readonly SalonRoundReplyRecord[];
+  readonly voteBarrierPostId?: number | null;
+  readonly voteBarrierSegment?: number | null;
   readonly lastPublicRound?: number;
   readonly sourceRunId?: string;
   readonly solicitPostId?: number;
@@ -108,10 +160,18 @@ export function decideSalonTurn(input: {
     ...(input.broadcastPostId ? { broadcastPostId: input.broadcastPostId } : {}),
   };
 
+  const voteOpts =
+    input.voteBarrierPostId !== undefined || input.voteBarrierSegment !== undefined
+      ? {
+          ...(input.voteBarrierPostId !== undefined ? { voteBarrierPostId: input.voteBarrierPostId } : {}),
+          ...(input.voteBarrierSegment !== undefined ? { voteBarrierSegment: input.voteBarrierSegment } : {}),
+        }
+      : undefined;
+
   if (!p.ok) {
     return {
       kind: 'wait',
-      votesInRound: reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? []),
+      votesInRound: reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? [], voteOpts),
       exitFact: buildProtocolExitFact({
         class: 'needs_ruling',
         reason: p.errorCode === 'action_parse_incomplete' ? 'action_parse_incomplete' : 'invalid_action',
@@ -125,7 +185,7 @@ export function decideSalonTurn(input: {
   if (p.action?.action === 'ask_human') {
     return {
       kind: 'wait',
-      votesInRound: reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? []),
+      votesInRound: reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? [], voteOpts),
       exitFact: buildProtocolExitFact({
         class: 'needs_ruling',
         reason: 'ask_human',
@@ -151,7 +211,7 @@ export function decideSalonTurn(input: {
     };
   }
 
-  const votes = new Set(reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? []));
+  const votes = new Set(reconstructSalonRoundVotes(participants, currentRound, input.historyInRound ?? [], voteOpts));
   if (salonEnd === 'unanimous' && isParticipant) {
     if (explicitComplete) votes.add(memberId);
     else votes.clear();

@@ -2,13 +2,26 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import {
+  LEGACY_MAX_CASE_RUNS,
+  MAX_CASE_RUNS,
   canonicalIntent,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
+  normalizeValidatedSourceSelection,
   resolveEphemeralTriState,
   type WorkspaceDispatchMode,
 } from './intent.ts';
+import {
+  normalizeValidatedSources,
+  serializeSourcesForCanonicalIntent,
+} from './sources.ts';
+import {
+  STANDBY_DEFAULT_MAX_RUNS,
+  assertOptionalCaseRetention,
+  validateStandbyEligibility,
+} from './standby-policy.ts';
+import type { CaseRetention } from './turn-spec-types.ts';
 import { assertClosedKeys, compileCaseMembers } from './case-plan-members.ts';
 import {
   ALLOWED_CASE_START_KEYS,
@@ -67,7 +80,11 @@ function resolveProtocolVersion(raw: unknown): number {
 /** 校验并编译 4 模板 CasePlan（封闭字段集、配置优先级、角色严分区与白名单约束）。 */
 export function compileCasePlan(
   rawInput: RawCasePlanInput,
-  options?: { readonly strict?: boolean; readonly defaultProtocolVersion?: number },
+  options?: {
+    readonly strict?: boolean;
+    readonly defaultProtocolVersion?: number;
+    readonly allowLegacyMaxRuns?: boolean;
+  },
 ): CompiledCasePlan {
   if (!rawInput || typeof rawInput !== 'object') {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'Case 计划入参必须为对象。');
@@ -132,9 +149,34 @@ export function compileCasePlan(
     );
   }
 
-  const maxRuns = readConfigOrTop<number>(configObj, inputObj, 'maxRuns') ?? defaults.maxRuns;
-  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > 64) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'maxRuns 必须为 1–64 之间的整数。', { reason: 'invalid_max_runs' });
+  const rawRetention = readConfigOrTop<unknown>(configObj, inputObj, 'retention');
+  const retention: CaseRetention = assertOptionalCaseRetention(rawRetention) ?? 'close';
+  if (
+    rawInput.retention !== undefined &&
+    configObj &&
+    Object.prototype.hasOwnProperty.call(configObj, 'retention') &&
+    configObj['retention'] !== undefined &&
+    rawInput.retention !== configObj['retention']
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 retention 与 config.retention 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_retention' },
+    );
+  }
+
+  const defaultMaxRuns =
+    template === 'single' && retention === 'standby' ? STANDBY_DEFAULT_MAX_RUNS : defaults.maxRuns;
+  const maxRuns = readConfigOrTop<number>(configObj, inputObj, 'maxRuns') ?? defaultMaxRuns;
+  // 历史库读取（strict=false）与同号幂等重放（allowLegacyMaxRuns=true）保留历史 65..100 原预算，禁静默截断；新建严格限制 1..64
+  const maxAllowedRuns =
+    !strict || options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
+  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > maxAllowedRuns) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `maxRuns 必须为 1–${maxAllowedRuns} 之间的整数。`,
+      { reason: 'invalid_max_runs' },
+    );
   }
 
   const maxReworks = readConfigOrTop<number>(configObj, inputObj, 'maxReworks') ?? 0;
@@ -246,15 +288,14 @@ export function compileCasePlan(
   const entryPaths = normalizeValidatedEntryPaths(readConfigOrTop<readonly string[]>(configObj, inputObj, 'entryPaths'));
   const imagePaths = normalizeValidatedImagePaths(readConfigOrTop<readonly string[]>(configObj, inputObj, 'imagePaths'));
 
-  const sourceRunIdRaw = readConfigOrTop<string>(configObj, inputObj, 'sourceRunId');
-  const sourceRunId = typeof sourceRunIdRaw === 'string' && sourceRunIdRaw.trim().length > 0 ? sourceRunIdRaw.trim() : undefined;
-  const sourceMode = readConfigOrTop<'default' | 'changes'>(configObj, inputObj, 'sourceMode');
-  if (sourceMode !== undefined && sourceMode !== 'default' && sourceMode !== 'changes') {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, `无效 sourceMode：${String(sourceMode)}`, { reason: 'invalid_source_mode' });
-  }
-  if (sourceMode !== undefined && !sourceRunId) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'sourceMode 必须搭配 sourceRunId 使用。', { reason: 'source_run_id_required' });
-  }
+  const { sourceRunId, sourceMode } = normalizeValidatedSourceSelection(
+    readConfigOrTop<string>(configObj, inputObj, 'sourceRunId'),
+    readConfigOrTop<'default' | 'changes'>(configObj, inputObj, 'sourceMode'),
+  );
+  const sources = normalizeValidatedSources(
+    readConfigOrTop<unknown>(configObj, inputObj, 'sources'),
+    { sourceRunId, sourceMode },
+  );
 
   const topEphemeral = resolveEphemeralTriState({ ephemeral: rawInput.ephemeral, ephemeralTriState: rawInput.ephemeralTriState });
   if (topEphemeral === 'ephemeral' && typeof rawInput.threadId === 'string' && rawInput.threadId.trim()) {
@@ -262,6 +303,24 @@ export function compileCasePlan(
   }
 
   const compiledMembers = compileCaseMembers({ template, rawMembers: rawInput.members, peerMode, independentReview, strict });
+  if (strict && retention === 'standby') {
+    const sole = compiledMembers.members[0];
+    const topPurpose =
+      typeof rawInput.purpose === 'string' && rawInput.purpose.trim().length > 0
+        ? rawInput.purpose.trim()
+        : undefined;
+    validateStandbyEligibility({
+      retention,
+      template,
+      memberCount: compiledMembers.members.length,
+      purpose: topPurpose === 'implement' ? 'implement' : (sole?.purpose ?? topPurpose),
+      access: sole?.access,
+      workspaceMode,
+      adapter: sole?.adapter,
+      ephemeral:
+        topEphemeral === 'ephemeral' || sole?.ephemeralTriState === 'ephemeral',
+    });
+  }
   const codexDefaultEphemeral = readConfigOrTop<boolean>(configObj, inputObj, 'codexDefaultEphemeral') === true;
   const legacyPauseAfterRework = template === 'review_loop' && protocolVersion < 1;
 
@@ -269,6 +328,7 @@ export function compileCasePlan(
     action: 'start',
     protocolVersion,
     template,
+    ...(retention !== 'close' ? { retention } : {}),
     brief,
     maxRuns,
     maxReworks,
@@ -285,6 +345,7 @@ export function compileCasePlan(
     ...(imagePaths ? { imagePaths } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources: serializeSourcesForCanonicalIntent(sources) } : {}),
     ...(typeof rawInput.threadId === 'string' && rawInput.threadId.trim() ? { threadId: rawInput.threadId.trim() } : {}),
     ephemeralTriState: topEphemeral,
     members: compiledMembers.members.map((m) => ({
@@ -313,6 +374,7 @@ export function compileCasePlan(
     brief,
     title,
     ...compiledMembers,
+    retention,
     maxRuns,
     maxReworks,
     startMode,
@@ -330,6 +392,7 @@ export function compileCasePlan(
     ...(imagePaths ? { imagePaths } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources } : {}),
     legacyPauseAfterRework,
     canonicalIntent: intentStr,
   };

@@ -68,6 +68,7 @@ export {
 } from './doctor.ts';
 
 export {
+  foldFrozenCwdKey,
   foldPathKey,
   isWithinRootWin,
   normalizeWinPath,
@@ -185,3 +186,10 @@ export {
   type PruneDoneSignalsOptions,
   type WriteDoneSignalOptions,
 } from './signals.ts';
+
+export {
+  REQUIRED_CHANGES_MAX_SINGLE_BYTES,
+  loadRequiredFrozenChangesArchive,
+  type RequiredChangesArchiveFailureCode,
+  type RequiredFrozenChangesResult,
+} from './frozen-changes-required.ts';

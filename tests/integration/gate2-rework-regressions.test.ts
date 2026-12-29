@@ -377,6 +377,7 @@ test('P2 #2/#3/#4/#5 回归：worktree 并发重放回收、只读禁建树、�
       },
       async removeWorktree() {
         removeCalls += 1;
+        return { ok: true, stdout: '', stderr: '', exitCode: 0 };
       },
     };
 

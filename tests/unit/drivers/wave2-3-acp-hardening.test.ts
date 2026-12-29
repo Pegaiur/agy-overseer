@@ -697,6 +697,7 @@ test('D-02 生命周期集成：合法进展清零连续计数，非进展不清
             out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } } })}\n`);
             sendPerm(1002);
           } else if (msg.id === 1002) {
+            out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call', toolCallId: 't2', status: 'in_progress' } } })}\n`);
             out.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-d02', update: { sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'completed' } } })}\n`);
             sendPerm(1003);
           } else if (msg.id === 1003) {

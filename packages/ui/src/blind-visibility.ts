@@ -193,6 +193,7 @@ export function extractLatestVisibleAskHuman(
     const exitClass = caseItem.exit?.class;
     if (exitClass === 'interrupted' || exitClass === 'fault') return null;
     const reason = caseItem.exit?.reason ?? caseItem.reason;
+    // 仅识别现行 ask_human 与历史只读 awaiting_human，严禁将 standby / standby_ready 纳入提问提取
     if (reason !== 'ask_human' && reason !== 'awaiting_human') return null;
     anchorIds = readAnchorQuestionPostIds(caseItem.exit);
   }
