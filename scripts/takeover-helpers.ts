@@ -15,7 +15,18 @@ import {
   tryAcquireSidecarKernelMutex,
 } from '@ovsr/platform';
 
-export { resolveSidecarKernelMutexPath };
+import {
+  replaceDirectoryAtomically,
+  replaceDirectoryPairAtomically,
+  runWithStagedDirCleanup,
+} from './fs-swap.ts';
+
+export {
+  resolveSidecarKernelMutexPath,
+  replaceDirectoryAtomically,
+  replaceDirectoryPairAtomically,
+  runWithStagedDirCleanup,
+};
 
 export interface FileDigestEntry {
   readonly path: string;
@@ -209,94 +220,6 @@ export function copyDirectoryTreeStrict(srcDir: string, destDir: string): void {
       copyDirectoryTreeStrict(srcPath, destPath);
     } else if (lstat.isFile()) {
       fs.copyFileSync(srcPath, destPath);
-    }
-  }
-}
-
-export function replaceDirectoryAtomically(targetDir: string, stagedNewDir: string): void {
-  const resolvedTarget = path.resolve(targetDir);
-  const parentDir = path.dirname(resolvedTarget);
-  const suffix = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  const swapOldDir = path.join(
-    parentDir,
-    `.rehearsal-old-${path.basename(resolvedTarget)}-${suffix}`,
-  );
-
-  const hadTarget = fs.existsSync(resolvedTarget);
-  if (hadTarget) {
-    fs.renameSync(resolvedTarget, swapOldDir);
-  }
-  try {
-    fs.renameSync(stagedNewDir, resolvedTarget);
-  } catch (err) {
-    if (hadTarget && fs.existsSync(swapOldDir) && !fs.existsSync(resolvedTarget)) {
-      try {
-        fs.renameSync(swapOldDir, resolvedTarget);
-      } catch {
-        // 尽力恢复
-      }
-    }
-    throw err;
-  }
-  if (hadTarget && fs.existsSync(swapOldDir)) {
-    fs.rmSync(swapOldDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  }
-}
-
-/**
- * 双目录两阶段原子替换（保留两份切换前目录直至两项替换均成功后再清理，任一步失败自动回滚两目录一致状态）。
- */
-export function replaceDirectoryPairAtomically(
-  first: { readonly targetDir: string; readonly stagedNewDir: string },
-  second: { readonly targetDir: string; readonly stagedNewDir: string },
-  renameFn: (oldPath: string, newPath: string) => void = fs.renameSync,
-): void {
-  const t1 = path.resolve(first.targetDir);
-  const t2 = path.resolve(second.targetDir);
-  const suffix = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  const old1 = path.join(path.dirname(t1), `.rehearsal-old-${path.basename(t1)}-${suffix}`);
-  const old2 = path.join(path.dirname(t2), `.rehearsal-old-${path.basename(t2)}-${suffix}`);
-
-  const had1 = fs.existsSync(t1);
-  const had2 = fs.existsSync(t2);
-  let movedOld1 = false;
-  let placedNew1 = false;
-  let movedOld2 = false;
-  let placedNew2 = false;
-
-  try {
-    if (had1) {
-      renameFn(t1, old1);
-      movedOld1 = true;
-    }
-    renameFn(first.stagedNewDir, t1);
-    placedNew1 = true;
-
-    if (had2) {
-      renameFn(t2, old2);
-      movedOld2 = true;
-    }
-    renameFn(second.stagedNewDir, t2);
-    placedNew2 = true;
-  } catch (err) {
-    if (placedNew2) {
-      try { renameFn(t2, second.stagedNewDir); } catch { /* 尽力恢复 */ }
-    }
-    if (movedOld2 && !fs.existsSync(t2)) {
-      try { renameFn(old2, t2); } catch { /* 尽力恢复 */ }
-    }
-    if (placedNew1) {
-      try { renameFn(t1, first.stagedNewDir); } catch { /* 尽力恢复 */ }
-    }
-    if (movedOld1 && !fs.existsSync(t1)) {
-      try { renameFn(old1, t1); } catch { /* 尽力恢复 */ }
-    }
-    throw err;
-  }
-
-  for (const stale of [old1, old2]) {
-    if (fs.existsSync(stale)) {
-      fs.rmSync(stale, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   }
 }

@@ -26,6 +26,7 @@ import {
   normalizePosix,
   type BoardHtmlSizeAdvisory,
 } from './build-guards.ts';
+import { replaceDirectoryAtomically, runWithStagedDirCleanup } from './fs-swap.ts';
 import {
   FORBIDDEN_BUNDLE_PATHS,
   FORBIDDEN_README_TOKENS,
@@ -417,7 +418,7 @@ function assembleBundleAtomically(
   const stagingDir = path.join(parentDir, `.staging-${path.basename(resolvedTarget)}-${suffix}`);
   const backupDir = path.join(parentDir, `.backup-${path.basename(resolvedTarget)}-${suffix}`);
 
-  try {
+  return runWithStagedDirCleanup([stagingDir], () => {
     fs.mkdirSync(stagingDir, { recursive: true });
 
     writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile, repoRoot), null, 2)}\n`);
@@ -456,32 +457,9 @@ function assembleBundleAtomically(
       );
     }
 
-    const hadTarget = fs.existsSync(resolvedTarget);
-    if (hadTarget) {
-      fs.renameSync(resolvedTarget, backupDir);
-    }
-    try {
-      fs.renameSync(stagingDir, resolvedTarget);
-    } catch (swapErr) {
-      if (hadTarget && fs.existsSync(backupDir) && !fs.existsSync(resolvedTarget)) {
-        try {
-          fs.renameSync(backupDir, resolvedTarget);
-        } catch {
-          // 尽力恢复旧目录
-        }
-      }
-      throw swapErr;
-    }
-
-    if (hadTarget && fs.existsSync(backupDir)) {
-      fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    replaceDirectoryAtomically(resolvedTarget, stagingDir, { backupDir });
     return actualFiles;
-  } finally {
-    if (fs.existsSync(stagingDir)) {
-      fs.rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-  }
+  });
 }
 
 /** 独立装配 11 文件纯静态单层插件包（入口先执行 checkVersionSync，发行默认开启压缩）。 */

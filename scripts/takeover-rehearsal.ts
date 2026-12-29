@@ -34,6 +34,7 @@ import {
   readSidecarLockFile,
   replaceDirectoryAtomically,
   replaceDirectoryPairAtomically,
+  runWithStagedDirCleanup,
   resolveValidatedExplicitChildTemp,
   verifyNewBundleViaMcp,
   waitForKernelMutexReleased,
@@ -503,14 +504,12 @@ export function switchPluginFromArchive(options: {
     parentDir,
     `.rehearsal-stage-${verified.pluginName}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
   );
-  try {
+  return runWithStagedDirCleanup([stagingDir], () => {
     const zipBytes = fs.readFileSync(options.archivePath);
     extractZipToDirectory(zipBytes, stagingDir, { stripTopLevelDir: verified.pluginName });
     replaceDirectoryAtomically(safePluginDir, stagingDir);
     return verified;
-  } finally {
-    if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
+  });
 }
 
 /** 步骤 5：停稳新 Sidecar -> 从备份原子恢复旧插件与旧数据 -> 逐字节校验摘要一致 -> 复启旧 Sidecar 核验健康并停稳。 */
@@ -542,7 +541,7 @@ export async function rollbackFromBackup(options: {
   const stagedPlugin = path.join(pluginParent, `.rehearsal-restore-plugin-${suffix}`);
   const stagedData = path.join(dataParent, `.rehearsal-restore-data-${suffix}`);
 
-  try {
+  runWithStagedDirCleanup([stagedPlugin, stagedData], () => {
     copyDirectoryTreeStrict(path.join(options.backup.backupDir, 'plugin'), stagedPlugin);
     copyDirectoryTreeStrict(path.join(options.backup.backupDir, 'data'), stagedData);
     replaceDirectoryPairAtomically(
@@ -550,10 +549,7 @@ export async function rollbackFromBackup(options: {
       { targetDir: safeDataDir, stagedNewDir: stagedData },
       options.renameFn,
     );
-  } finally {
-    if (fs.existsSync(stagedPlugin)) fs.rmSync(stagedPlugin, { recursive: true, force: true });
-    if (fs.existsSync(stagedData)) fs.rmSync(stagedData, { recursive: true, force: true });
-  }
+  });
 
   const restoredPluginDigestMatch = manifestsEqual(
     computeDirectoryDigestManifest(safePluginDir),

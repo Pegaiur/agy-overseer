@@ -416,7 +416,12 @@ test('4 & 5. SSR floating、动态 bottom/top/镂空/微滚/ResizeObserver与ver
     });
 
     anchorEl.click();
-    await waitForDomCondition(() => env.root.querySelector('[data-popover-shell="true"]')?.getAttribute('data-placement') === 'bottom', '首次微滚落位 bottom');
+    await waitForDomCondition(
+      () =>
+        env.root.querySelector('[data-popover-shell="true"]')?.getAttribute('data-placement') ===
+          'bottom' && roCtrl.isObserving(stageEl),
+      '首次微滚落位 bottom',
+    );
     assert.ok(scrollHandle.scrollCalls.length >= 1, '中部锚点首次打开触发微滚');
     assert.ok(String(env.root.querySelector('[data-popover-backdrop="true"]')?.style.clipPath ?? '').startsWith('polygon(evenodd,'));
     assert.equal(roCtrl.activeObserverCount(), 1);
