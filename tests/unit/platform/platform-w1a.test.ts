@@ -468,6 +468,18 @@ test('.done 信号模块：ID 校验、512B 上限、幂等写入、退避重试
     });
     assert.equal(readDoneSignal(layout.signalsDir, 'case-1.s1')?.status, 'completed');
 
+    // 历史旧 .done 含 status='awaiting_human'：读边界归一为 'standby'，不改写磁盘文件，幂等补发后亦保持归一结果
+    const legacyDonePath = path.join(layout.signalsDir, 'legacy-case.s1.done');
+    const legacyRaw = JSON.stringify({ v: 1, runId: 'legacy-case', status: 'awaiting_human', endedAt: payload.endedAt });
+    fs.writeFileSync(legacyDonePath, legacyRaw, 'utf8');
+    assert.deepEqual(readDoneSignal(layout.signalsDir, 'legacy-case.s1'), {
+      v: 1, runId: 'legacy-case', status: 'standby', endedAt: payload.endedAt,
+    });
+    assert.equal(fs.readFileSync(legacyDonePath, 'utf8'), legacyRaw, '读归一严禁改写历史磁盘 .done 文件');
+    await writeDoneSignal(layout.signalsDir, 'legacy-case.s1', { v: 1, runId: 'legacy-case', status: 'standby', endedAt: payload.endedAt });
+    assert.equal(readDoneSignal(layout.signalsDir, 'legacy-case.s1')?.status, 'standby');
+    assert.equal(fs.readFileSync(legacyDonePath, 'utf8'), legacyRaw, '幂等返回不得改写合法历史 .done 文件');
+
     // 超 512 字节文件读拒绝报 TOO_LARGE
     fs.writeFileSync(path.join(layout.signalsDir, 'oversize.done'), 'x'.repeat(600), 'utf8');
     assert.throws(

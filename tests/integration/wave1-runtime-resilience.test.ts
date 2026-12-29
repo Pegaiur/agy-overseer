@@ -219,7 +219,7 @@ test('Wave 1：瞬时 SQLITE_BUSY 单次重试不重跑归档与驱动；提交�
     assert.equal(r2.releasedAt, null);
     assert.equal(r2.workspace?.writerRunId, s2.runId, '故障结算必须保留写锁');
     assert.equal(signals.readDone(s2.runId)?.status, 'unknown');
-    assert.equal(signals.readDone(`${s2.caseId}.s1`)?.status, 'awaiting_human');
+    assert.equal(signals.readDone(`${s2.caseId}.s1`)?.status, 'standby');
   } finally {
     await engine.disposeAll();
     rawStore.close();

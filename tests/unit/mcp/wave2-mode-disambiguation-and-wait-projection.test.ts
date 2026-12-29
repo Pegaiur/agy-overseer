@@ -283,6 +283,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
     },
   });
   assert.equal(pendingCase.state, 'pending');
+  assert.equal(pendingCase.activeRunCount, 1);
   assert.equal(pendingCase.activeRuns?.length, 1);
   assert.equal(pendingCase.activeRuns?.[0]?.runId, 'run-w2-1');
   assert.equal(pendingCase.activeRuns?.[0]?.liveness?.phase, 'streaming');
@@ -344,6 +345,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
     items: [
       {
         ...pendingCase,
+        activeRunCount: 3,
         updatedAt: '2026-12-28T00:05:00.000Z',
         liveness: { phase: 'streaming', lastFrameAt: '2026-12-28T00:05:00.000Z' },
         warnings: ['w1', 'w2'],
@@ -366,7 +368,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
       },
     ],
     aliases: [{ requestId: 'req-heavy-1', ref: 'case-w2-1.s1', kind: 'case' }],
-    counts: { total: 1, pending: 1, settled: 0, awaiting_human: 0, superseded: 0, error: 0 },
+    counts: { total: 1, pending: 1, settled: 0, standby: 0, superseded: 0, error: 0 },
     nextWait: {
       mode: 'any',
       timeoutSec: 300,
@@ -389,6 +391,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
   assert.notEqual(step1Res.isError, true);
   const step1Data = (step1Res.structuredContent as { data: WaitOutput }).data;
   assert.equal(step1Data.truncated, true);
+  assert.equal(step1Data.items[0]?.activeRunCount, undefined);
   assert.equal(step1Data.items[0]?.activeRuns, undefined);
   assert.equal(step1Data.items[0]?.liveness, undefined);
   assert.equal(step1Data.items[0]?.updatedAt, undefined);
@@ -401,7 +404,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
     items: [
       {
         ...heavyOutput.items[0]!,
-        state: 'awaiting_human',
+        state: 'standby',
         revision: 7,
         exit: {
           class: 'needs_ruling',
@@ -426,6 +429,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
   assert.equal(step2Data.items[0]?.revision, 7);
   assert.equal(step2Data.items[0]?.exit?.class, 'needs_ruling');
   assert.equal(step2Data.items[0]?.exit?.reason, 'review_unverified');
+  assert.equal(step2Data.items[0]?.activeRunCount, undefined);
   assert.equal(step2Data.items[0]?.activeRuns, undefined);
   assert.equal(step2Data.items[0]?.liveness, undefined);
   assert.equal(step2Data.items[0]?.updatedAt, undefined);

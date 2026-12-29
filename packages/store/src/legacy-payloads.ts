@@ -39,9 +39,9 @@ export function normalizeDeliveryPayloadOnRead<T extends Readonly<Record<string,
 
 /**
  * 归一单条 pendingWakes 记录：
- * - 兼容原生 v5 `PendingWake`（保留原 key）；
+ * - 兼容原生 v5 `PendingWake`（保留原 key，并将历史段级 `status: 'awaiting_human'` 归一为 `'standby'`）；
  * - 兼容 v4 旧形态 `{ waitId, runId?, status, endedAt }`（毫秒时间戳转 ISO，兼容 v4 segment wake 含 `runId === waitId` 且无 `revision`）：
- *   - `waitId` 匹配 `*.s<N>` 或 `status === 'awaiting_human'` -> 归一为 `scope: 'segment'` 与稳定历史 key `legacy-segment:${waitId}:${status}`；
+ *   - `waitId` 匹配 `*.s<N>` 或 `status ∈ {'awaiting_human', 'standby'}` -> 归一为 `scope: 'segment', status: 'standby'` 与稳定历史 key `legacy-segment:${waitId}:${status}`（保原 key 供清除）；
  *   - 其余 -> 归一为 `scope: 'run'` 与原生 key `run:${runId}:${status}`。
  */
 export function normalizePendingWakeEntry(
@@ -97,7 +97,7 @@ export function normalizePendingWakeEntry(
       waitId,
       caseId,
       segment,
-      status: 'awaiting_human',
+      status: 'standby',
       reason: rawReason ?? 'handle_lost',
       createdAt,
     };
@@ -108,7 +108,7 @@ export function normalizePendingWakeEntry(
   if (!anchorId) return null;
 
   const segMatch = SEGMENT_WAIT_ID_RE.exec(anchorId);
-  const isSegment = segMatch !== null || rawStatus === 'awaiting_human';
+  const isSegment = segMatch !== null || rawStatus === 'awaiting_human' || rawStatus === 'standby';
 
   if (isSegment) {
     const caseId =
@@ -122,14 +122,14 @@ export function normalizePendingWakeEntry(
           ? Number(segMatch[2])
           : 1;
     const waitId = rawWaitId ?? (segMatch ? anchorId : `${caseId}.s${segment}`);
-    const statusForKey = rawStatus ?? 'awaiting_human';
+    const statusForKey = rawStatus ?? 'standby';
     return {
       key: rawKey ?? `legacy-segment:${waitId}:${statusForKey}`,
       scope: 'segment',
       waitId,
       caseId,
       segment,
-      status: 'awaiting_human',
+      status: 'standby',
       reason: rawReason ?? 'handle_lost',
       createdAt,
     };
@@ -147,12 +147,13 @@ export function normalizePendingWakeEntry(
   };
 }
 
-/** 计算 pendingWake 逻辑身份去重键（不依赖变动 revision），供 recoverTx 双分支防重复追加。 */
+/** 计算 pendingWake 逻辑身份去重键（不依赖变动 revision，同段旧 awaiting_human 与新 standby 统一去重），供 recoverTx 双分支防重复追加。 */
 export function getPendingWakeLogicalId(wake: PendingWake): string {
   if (wake.scope === 'run') {
     return `run:${wake.runId}:${wake.status}`;
   }
-  return `segment:${wake.waitId}:${wake.status}`;
+  const normalizedStatus = (wake.status as string) === 'awaiting_human' ? 'standby' : wake.status;
+  return `segment:${wake.waitId}:${normalizedStatus}`;
 }
 
 /** 批量归一 pendingWakes 并按逻辑身份去重（保留首次出现条目）。 */
@@ -173,6 +174,19 @@ export function normalizePendingWakesList(
     normalized.push(wake);
   }
   return normalized;
+}
+
+/** 读投影归一 Case config 中的 pendingWakes（兼容历史 awaiting_human、保留原 key 并按逻辑身份去重）。 */
+export function normalizeCaseConfigOnRead(
+  config: Readonly<Record<string, unknown>>,
+  caseId: string,
+  fallbackIso: string,
+): Record<string, unknown> {
+  if (!Array.isArray(config['pendingWakes'])) return { ...config };
+  return {
+    ...config,
+    pendingWakes: normalizePendingWakesList(config['pendingWakes'], caseId, fallbackIso),
+  };
 }
 
 /**

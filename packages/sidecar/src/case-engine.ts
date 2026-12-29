@@ -268,7 +268,7 @@ export class CaseEngine {
     });
   }
 
-  #emitSegmentSignalAsync(waitId: string, caseId: string, status: 'awaiting_human' | 'completed'): void {
+  #emitSegmentSignalAsync(waitId: string, caseId: string, status: 'standby' | 'completed'): void {
     const p = writeDoneSignalSafe(
       this.#signals,
       waitId,
@@ -378,7 +378,7 @@ export class CaseEngine {
       return resumed;
     }
     if (resumed.plan.kind === 'publish') {
-      this.#emitSegmentSignalAsync(resumed.waitId, resumed.caseId, 'awaiting_human');
+      this.#emitSegmentSignalAsync(resumed.waitId, resumed.caseId, 'standby');
       return { ...resumed, runIds: [] };
     }
     const runIds = resumed.runIds ?? [];
@@ -715,7 +715,7 @@ export class CaseEngine {
 
   pauseCase(input: { readonly requestId: string; readonly caseId: string; readonly expectedRevision?: number; readonly reason?: string }): StoreCaseControlPortResult {
     const res = this.#store.pauseCase(input);
-    if (!res.replayed) this.#emitSegmentSignalAsync(res.waitId, res.caseId, 'awaiting_human');
+    if (!res.replayed) this.#emitSegmentSignalAsync(res.waitId, res.caseId, 'standby');
     return res;
   }
 

@@ -761,7 +761,7 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
       timeoutSec: 5,
     });
     const item0 = (waited.data['items'] as Array<{ state: string; exit?: { class: string; reason: string } }>)[0];
-    assert.equal(item0?.state, 'awaiting_human');
+    assert.equal(item0?.state, 'standby');
     assert.equal(item0?.exit?.class, 'converged');
     assert.equal(item0?.exit?.reason, 'consult_gathered');
 

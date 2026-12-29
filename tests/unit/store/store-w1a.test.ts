@@ -714,9 +714,9 @@ test('recover() 覆盖孤儿 Run、0 孤儿微窗口、两级 pendingWakes、pen
       assert.equal(st1?.reason, 'handle_lost');
       assert.deepEqual(st1?.unresolvedRunIds, [c1.runId]);
       const detail1 = store2.queryCaseDetail(c1.caseId);
-      const wakes1 = detail1?.config['pendingWakes'] as Array<{ scope: string }>;
-      assert.equal(wakes1.some((w) => w.scope === 'run'), true);
-      assert.equal(wakes1.some((w) => w.scope === 'segment'), true);
+      const wakes1 = detail1?.config['pendingWakes'] as Array<{ scope: string; status: string }>;
+      assert.equal(wakes1.some((w) => w.scope === 'run' && w.status === 'unknown'), true);
+      assert.equal(wakes1.some((w) => w.scope === 'segment' && w.status === 'standby'), true);
 
       // 遗留 pending stop 控制帖已收口
       const reqStop = store2.queryRequest('stop-req-1');

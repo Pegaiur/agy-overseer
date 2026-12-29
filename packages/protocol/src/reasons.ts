@@ -40,6 +40,7 @@ export const DELIVERY_REASON_LABELS: Readonly<Record<string, string>> =
 export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
   /* @__PURE__ */ Object.freeze({
     single_completed: '单次任务已完成',
+    standby_ready: '查询席已待命',
     consult_gathered: '会诊意见已汇齐',
     review_approved: '评审已通过',
     review_changes_requested: '评审要求返工',
@@ -55,6 +56,7 @@ export const CASE_EXIT_REASON_LABELS: Readonly<Record<string, string>> =
     rework_disputed: '返工存在争议',
     write_delivery_unverified: '写交付未核实有效变更或写操作被拒收',
     ask_human: '等待人工回复',
+    // 历史只读标签别名（仅用于旧库只读展示，现行协议已切换至 standby / standby_ready）
     awaiting_human: '等待人工决策',
     blind_review_pending: '盲审齐卷中，等待齐卷或人工决策',
     invalid_action: '结束动作格式无效',
@@ -321,6 +323,7 @@ export function formatReasonLabel(
 /** 收敛态（converged）规范退出原因列表。 */
 export const CONVERGED_EXIT_REASONS = /* @__PURE__ */ Object.freeze([
   'single_completed',
+  'standby_ready',
   'consult_gathered',
   'review_approved',
   'salon_completed',

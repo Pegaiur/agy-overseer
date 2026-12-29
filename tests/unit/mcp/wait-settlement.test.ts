@@ -116,16 +116,17 @@ function makeRunSnap(overrides: Partial<RunStatusSnapshotPort> = {}): RunStatusS
 }
 
 test('projectCaseWaitItem 与 projectRunWaitItem：同段终核附 revision/selectedReports/executionSummary，非终态与旧段严格隔离', () => {
-  // 1. 同段 awaiting_human -> 附 revision 与 selectedReports
-  const awaitingItem = projectCaseWaitItem({
+  // 1. 同段 standby -> 附 revision 与 selectedReports
+  const standbyItem = projectCaseWaitItem({
     caseId: 'case-ws-1',
     targetSegment: 2,
     outcome: { ok: true, data: makeCaseSnap() },
     isFinalVerify: true,
   });
-  assert.equal(awaitingItem.state, 'awaiting_human');
-  assert.equal(awaitingItem.revision, 7);
-  assert.deepEqual(awaitingItem.selectedReports, SAMPLE_REPORTS);
+  assert.equal(standbyItem.state, 'standby');
+  assert.equal(standbyItem.revision, 7);
+  assert.equal(standbyItem.activeRunCount, undefined);
+  assert.deepEqual(standbyItem.selectedReports, SAMPLE_REPORTS);
 
   // 2. 同段 closed -> settled，附 revision 与 selectedReports
   const settledCaseItem = projectCaseWaitItem({
@@ -148,7 +149,7 @@ test('projectCaseWaitItem 与 projectRunWaitItem：同段终核附 revision/sele
     outcome: { ok: true, data: makeCaseSnap({ selectedReports: null }) },
     isFinalVerify: true,
   });
-  assert.equal(degradedItem.state, 'awaiting_human');
+  assert.equal(degradedItem.state, 'standby');
   assert.equal(degradedItem.revision, 7);
   assert.equal(degradedItem.exit?.reason, 'review_approved');
   assert.equal(degradedItem.selectedReports, null);
@@ -286,7 +287,7 @@ test('fitWaitOutputToBudget：精确命中 Step 2 时同样排除 selectedReport
       {
         ref: 'case-budget.s2',
         kind: 'case',
-        state: 'awaiting_human',
+        state: 'standby',
         caseId: 'case-budget',
         segment: 2,
         currentSegment: 2,
@@ -319,7 +320,7 @@ test('fitWaitOutputToBudget：精确命中 Step 2 时同样排除 selectedReport
       ref: 'case-budget.s2',
       kind: 'case' as const,
     })),
-    counts: { total: 2, pending: 0, settled: 1, awaiting_human: 1, superseded: 0, error: 0 },
+    counts: { total: 2, pending: 0, settled: 1, standby: 1, superseded: 0, error: 0 },
     nextWait: null,
     advisories: [`advisory-${'x'.repeat(220)}`],
   };
@@ -331,7 +332,7 @@ test('fitWaitOutputToBudget：精确命中 Step 2 时同样排除 selectedReport
       {
         ref: 'case-budget.s2',
         kind: 'case',
-        state: 'awaiting_human',
+        state: 'standby',
         caseId: 'case-budget',
         segment: 2,
         currentSegment: 2,
@@ -362,7 +363,7 @@ test('fitWaitOutputToBudget：精确命中 Step 2 时同样排除 selectedReport
       {
         ref: 'case-budget.s2',
         kind: 'case',
-        state: 'awaiting_human',
+        state: 'standby',
         caseId: 'case-budget',
         segment: 2,
         currentSegment: 2,
@@ -492,4 +493,148 @@ test('runWaitOrchestrator：all 超时 / any 部分满足 / 无 pending 统一 n
   );
   assert.equal(allDone.timedOut, false);
   assert.equal(allDone.nextWait, null);
+});
+
+test('W1 standby 语义：活跃暂停透出 activeRunCount、旧段/未来段不透出、混合 any/all 5 态计数精确', async () => {
+  // 1. 活跃暂停（waiting + activeRunCount > 0）映射 standby 并透出全案 activeRunCount；为 0 时省略
+  const activePaused = projectCaseWaitItem({
+    caseId: 'case-pause-1',
+    targetSegment: 2,
+    outcome: {
+      ok: true,
+      data: makeCaseSnap({
+        caseId: 'case-pause-1',
+        state: 'waiting',
+        reason: 'manual_pause',
+        activeRunCount: 2,
+        exit: {
+          class: 'interrupted',
+          reason: 'manual_pause',
+          anchor: { stage: 'review' },
+          segment: 2,
+          revision: 7,
+          activeRunCount: 2,
+          unresolvedRunIds: [],
+          suggestedActions: ['resume', 'close'],
+        },
+      }),
+    },
+    isFinalVerify: true,
+  });
+  assert.equal(activePaused.state, 'standby');
+  assert.equal(activePaused.activeRunCount, 2);
+
+  // 2. 旧段 superseded 与未来段 error 严禁透出 activeRunCount
+  const supWithActive = projectCaseWaitItem({
+    caseId: 'case-pause-1',
+    targetSegment: 1,
+    outcome: { ok: true, data: makeCaseSnap({ caseId: 'case-pause-1', segment: 2, activeRunCount: 2 }) },
+    isFinalVerify: true,
+  });
+  assert.equal(supWithActive.state, 'superseded');
+  assert.equal('activeRunCount' in supWithActive, false);
+
+  const futureWithActive = projectCaseWaitItem({
+    caseId: 'case-pause-1',
+    targetSegment: 3,
+    outcome: { ok: true, data: makeCaseSnap({ caseId: 'case-pause-1', segment: 2, activeRunCount: 2 }) },
+    isFinalVerify: true,
+  });
+  assert.equal(futureWithActive.state, 'error');
+  assert.equal('activeRunCount' in futureWithActive, false);
+
+  // 3. 混合 5 态（pending + standby + settled + superseded + error）在 any 与 all 模式下的行为与计数
+  let pendingRunDone = false;
+  const mixedBackend: WaitQueryBackend = {
+    async queryRequest() {
+      return null;
+    },
+    async queryRunStatus(runId) {
+      if (runId === 'run-mix-1') {
+        return makeRunSnap({
+          runId,
+          status: pendingRunDone ? 'completed' : 'running',
+          endedAt: pendingRunDone ? '2026-01-01T00:00:10.000Z' : null,
+        });
+      }
+      return null;
+    },
+    async queryCaseStatus(caseId) {
+      if (caseId === 'case-mix-standby') {
+        return makeCaseSnap({
+          caseId,
+          segment: 1,
+          state: 'waiting',
+          reason: 'manual_pause',
+          activeRunCount: 2,
+        });
+      }
+      if (caseId === 'case-mix-closed') {
+        return makeCaseSnap({
+          caseId,
+          segment: 1,
+          state: 'closed',
+          reason: 'single_completed',
+          activeRunCount: 1,
+        });
+      }
+      if (caseId === 'case-mix-sup') {
+        return makeCaseSnap({ caseId, segment: 2, state: 'waiting', activeRunCount: 1 });
+      }
+      if (caseId === 'case-mix-future') {
+        return makeCaseSnap({ caseId, segment: 1, state: 'running', activeRunCount: 1 });
+      }
+      return null;
+    },
+  };
+
+  const mixedTargets = [
+    { kind: 'run' as const, runId: 'run-mix-1' },
+    { kind: 'case' as const, caseId: 'case-mix-standby', segment: 1 },
+    { kind: 'case' as const, caseId: 'case-mix-closed', segment: 1 },
+    { kind: 'case' as const, caseId: 'case-mix-sup', segment: 1 },
+    { kind: 'case' as const, caseId: 'case-mix-future', segment: 3 },
+  ];
+
+  // mode: 'any' -> 立即满足，精确统计 5 态计数，nextWait 仅留 pending
+  const anyRes = await runWaitOrchestrator(
+    { mode: 'any', timeoutSec: 2, targets: mixedTargets },
+    { backend: mixedBackend, pollFallbackMs: 10 },
+  );
+  assert.equal(anyRes.timedOut, false);
+  assert.deepEqual(anyRes.counts, {
+    total: 5,
+    pending: 1,
+    settled: 1,
+    standby: 1,
+    superseded: 1,
+    error: 1,
+  });
+  const byRef = new Map(anyRes.items.map((it) => [it.ref, it]));
+  assert.equal(byRef.get('case-mix-standby.s1')?.state, 'standby');
+  assert.equal(byRef.get('case-mix-standby.s1')?.activeRunCount, 2);
+  assert.equal(byRef.get('case-mix-closed.s1')?.state, 'settled');
+  assert.equal(byRef.get('case-mix-closed.s1')?.activeRunCount, 1);
+  assert.equal(byRef.get('case-mix-sup.s1')?.state, 'superseded');
+  assert.equal('activeRunCount' in (byRef.get('case-mix-sup.s1') ?? {}), false);
+  assert.deepEqual(anyRes.nextWait?.targets, [{ kind: 'run', runId: 'run-mix-1' }]);
+
+  // mode: 'all' -> 存在 pending 时等待直至该 Run 完成，最终无 pending 且 nextWait === null
+  setTimeout(() => {
+    pendingRunDone = true;
+  }, 25);
+  const allRes = await runWaitOrchestrator(
+    { mode: 'all', timeoutSec: 2, targets: mixedTargets },
+    { backend: mixedBackend, pollFallbackMs: 10 },
+  );
+  assert.equal(allRes.timedOut, false);
+  assert.deepEqual(allRes.counts, {
+    total: 5,
+    pending: 0,
+    settled: 2,
+    standby: 1,
+    superseded: 1,
+    error: 1,
+  });
+  assert.equal(allRes.nextWait, null);
 });

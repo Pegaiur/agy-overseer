@@ -17,6 +17,7 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import {
+  normalizeCaseConfigOnRead,
   normalizeDeliveryPayloadOnRead,
   normalizePendingWakesList,
   stripEphemeralBindingForExternal,
@@ -448,7 +449,11 @@ function readCaseDetailInternal(
     ...statusView,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
-    config: parseJsonObject(row['config_json'] as string),
+    config: normalizeCaseConfigOnRead(
+      parseJsonObject(row['config_json'] as string),
+      caseId,
+      String(row['updated_at']),
+    ),
     members: filteredMembers,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
     runs: runRows.map((r) => mapRunRowToStatus(r)),

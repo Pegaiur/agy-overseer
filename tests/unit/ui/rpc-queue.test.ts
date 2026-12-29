@@ -332,7 +332,7 @@ test('传递盲审统一判定、同段 publish 自动解封 Run 详情、返回
     projectRoot: 'C:/work/proj-alpha',
     title: '同段公开测试',
     state: 'waiting',
-    reason: published ? 'review_published' : 'awaiting_human',
+    reason: published ? 'review_published' : 'awaiting_human', // 历史只读出口原因样本
     revision: published ? 3 : 2,
     segment: 1,
     waitId: 'w-pub',
@@ -342,7 +342,7 @@ test('传递盲审统一判定、同段 publish 自动解封 Run 详情、返回
       ? { blocked: false, state: null, solicitPostId: null }
       : { blocked: true, state: 'ready_to_publish', solicitPostId: 202 },
     unresolvedRunIds: [],
-    exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume:publish'] },
+    exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume:publish'] }, // 历史只读出口原因样本
     activeRunCount: 0,
     conversationId: 'conv-1',
     createdAt: ts,

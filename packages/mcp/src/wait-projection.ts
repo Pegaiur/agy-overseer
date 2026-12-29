@@ -320,6 +320,13 @@ export function projectCaseWaitItem(params: {
     };
   }
 
+  const activeRunCount =
+    typeof c.activeRunCount === 'number' &&
+    Number.isSafeInteger(c.activeRunCount) &&
+    c.activeRunCount > 0
+      ? c.activeRunCount
+      : undefined;
+
   if (c.state === 'running') {
     const activeRuns = projectCompactActiveRuns(c.activeRuns);
     return {
@@ -332,13 +339,14 @@ export function projectCaseWaitItem(params: {
       waitId: targetWaitId,
       status: c.state,
       ...(c.reason ? { reason: c.reason } : {}),
+      ...(activeRunCount !== undefined ? { activeRunCount } : {}),
       ...(activeRuns ? { activeRuns } : {}),
       ...(unresolved ? { unresolvedRunIds: unresolved } : {}),
     };
   }
 
   const compactExit = buildCompactExit(c, targetWaitId);
-  const waitState = c.state === 'closed' ? 'settled' : 'awaiting_human';
+  const waitState = c.state === 'closed' ? 'settled' : 'standby';
   return {
     ref: targetWaitId,
     kind: 'case',
@@ -350,6 +358,7 @@ export function projectCaseWaitItem(params: {
     revision: c.revision,
     status: c.state,
     ...(c.reason ? { reason: c.reason } : {}),
+    ...(activeRunCount !== undefined ? { activeRunCount } : {}),
     ...(compactExit ? { exit: compactExit } : {}),
     ...(c.selectedReports !== undefined ? { selectedReports: c.selectedReports } : {}),
     ...(unresolved ? { unresolvedRunIds: unresolved } : {}),

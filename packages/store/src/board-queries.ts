@@ -28,7 +28,10 @@ import {
   type BoardCursorPayload,
 } from './board-cursor.ts';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
-import { normalizeDeliveryPayloadOnRead } from './legacy-payloads.ts';
+import {
+  normalizeCaseConfigOnRead,
+  normalizeDeliveryPayloadOnRead,
+} from './legacy-payloads.ts';
 
 export {
   BOARD_MAX_CURSOR_LENGTH,
@@ -625,7 +628,11 @@ export function queryBoardCaseDetailRead(
     ...compact,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
-    config: parseJsonObject(row['config_json'] as string),
+    config: normalizeCaseConfigOnRead(
+      parseJsonObject(row['config_json'] as string),
+      caseId,
+      String(row['updated_at']),
+    ),
     members,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
     currentV: Number(row['current_v']),

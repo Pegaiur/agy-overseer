@@ -153,6 +153,35 @@ test('W5B-R3-1：ask_human 问题与只读选项提取完整保留（覆盖 4 �
     null,
     '非 ask_human 等待态绝不展示历史旧提问',
   );
+  for (const standbyReason of ['standby', 'standby_ready'] as const) {
+    assert.equal(
+      extractLatestVisibleAskHuman(posts, {
+        state: 'waiting',
+        reason: standbyReason,
+        exit: { class: 'converged', reason: standbyReason, suggestedActions: ['resume', 'close'] },
+      }),
+      null,
+      `严禁将 ${standbyReason} (converged) 误判为 ask_human`,
+    );
+    assert.equal(
+      extractLatestVisibleAskHuman(posts, {
+        state: 'waiting',
+        reason: standbyReason,
+        exit: { class: 'needs_ruling', reason: standbyReason, suggestedActions: ['resume', 'close'] },
+      }),
+      null,
+      `严禁将 ${standbyReason} (needs_ruling) 误判为 ask_human`,
+    );
+  }
+  assert.equal(
+    extractLatestVisibleAskHuman(posts, {
+      state: 'waiting',
+      reason: 'awaiting_human',
+      exit: { class: 'needs_ruling', reason: 'awaiting_human', suggestedActions: ['resume', 'close'] },
+    })?.postId,
+    14,
+    '历史旧库 awaiting_human 仍保留只读兼容提取',
+  );
   assert.equal(
     extractLatestVisibleAskHuman(posts, {
       state: 'waiting',

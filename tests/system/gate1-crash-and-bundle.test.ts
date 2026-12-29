@@ -295,11 +295,11 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.deepEqual(caseAfter.body.data.unresolvedRunIds, [runId]);
     assert.equal(caseAfter.body.data.exit.exitClass, 'fault');
 
-    // 验证两级 pendingWakes .done 信号已补发（Run 级 unknown + 段级 awaiting_human）
+    // 验证两级 pendingWakes .done 信号已补发（Run 级 unknown + 段级 standby）
     const sigRun = readDoneSignal(layout.signalsDir, runId);
     const sigCase = readDoneSignal(layout.signalsDir, waitId);
     assert.equal(sigRun?.status, 'unknown');
-    assert.equal(sigCase?.status, 'awaiting_human');
+    assert.equal(sigCase?.status, 'standby');
 
     // 5. 保留写锁 / sessionKey / memoryKey 占位：同检出写或同键均报 BUSY
     const blockedWrite = await client2.request<{ ok: boolean; error: { code: string } }>({

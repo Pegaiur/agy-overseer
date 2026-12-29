@@ -204,13 +204,13 @@ export function buildCompactExit(
 export function computeWaitCounts(items: readonly WaitItem[]): WaitCounts {
   let pending = 0;
   let settled = 0;
-  let awaiting_human = 0;
+  let standby = 0;
   let superseded = 0;
   let error = 0;
   for (const item of items) {
     if (item.state === 'pending') pending += 1;
     else if (item.state === 'settled') settled += 1;
-    else if (item.state === 'awaiting_human') awaiting_human += 1;
+    else if (item.state === 'standby') standby += 1;
     else if (item.state === 'superseded') superseded += 1;
     else error += 1;
   }
@@ -218,7 +218,7 @@ export function computeWaitCounts(items: readonly WaitItem[]): WaitCounts {
     total: items.length,
     pending,
     settled,
-    awaiting_human,
+    standby,
     superseded,
     error,
   };

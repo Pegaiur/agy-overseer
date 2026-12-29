@@ -779,7 +779,7 @@ export async function settleMultiMemberRun(params: {
       {
         v: 1,
         runId: req.runId,
-        status: 'awaiting_human',
+        status: 'standby',
         endedAt: new Date().toISOString(),
       },
       onDiagnostic,

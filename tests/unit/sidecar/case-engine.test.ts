@@ -694,6 +694,7 @@ test('CaseEngine recoverOnStartup 与 flushPendingWakes 仅清除发射成功的
     const remaining = store.listPendingWakes();
     assert.equal(remaining.length, 1);
     assert.equal(remaining[0]?.wake.scope, 'segment');
+    assert.equal(remaining[0]?.wake.status, 'standby');
 
     // 第二次恢复正常，补发并彻底清除
     failSegment = false;
@@ -701,6 +702,8 @@ test('CaseEngine recoverOnStartup 与 flushPendingWakes 仅清除发射成功的
     assert.equal(secondFlush.emitted, 1);
     assert.equal(secondFlush.failed, 0);
     assert.equal(store.listPendingWakes().length, 0);
+    const segEmitted = emitted.find((e) => e.id.includes('.s'));
+    assert.equal(segEmitted?.payload.status, 'standby');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

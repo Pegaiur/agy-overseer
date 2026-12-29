@@ -14,7 +14,7 @@ import type { ReviewOutcome, ReworkOutcome } from './ovsr-action.ts';
 export const WAIT_STATES = Object.freeze([
   'pending',
   'settled',
-  'awaiting_human',
+  'standby',
   'superseded',
   'error',
 ] as const);
@@ -67,6 +67,7 @@ export interface WaitItem {
   readonly summary?: string;
   readonly updatedAt?: string;
   readonly liveness?: RunLiveness;
+  readonly activeRunCount?: number;
   readonly activeRuns?: readonly ActiveRunSummary[];
   readonly warnings?: readonly string[];
   readonly configDiagnostics?: ConfigDiagnosticsSnapshot;
@@ -87,7 +88,7 @@ export interface WaitCounts {
   readonly total: number;
   readonly pending: number;
   readonly settled: number;
-  readonly awaiting_human: number;
+  readonly standby: number;
   readonly superseded: number;
   readonly error: number;
 }

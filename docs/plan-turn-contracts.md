@@ -65,7 +65,7 @@
 
 ## 分波清单
 
-- [ ] **W1 · `awaiting_human → standby` 全链路重塑**
+- [x] **W1 · `awaiting_human → standby` 全链路重塑**
   - **范围**：
     - `packages/protocol/src/wait.ts`、`packages/mcp/src/wait-projection.ts`、`packages/mcp/src/wait-validate.ts`、`packages/mcp/src/wait-budget.ts` 一次切为 `standby`（含 `WaitCounts.standby`、同段 Case Wait 有活跃时按需透出全案 `activeRunCount` 并纳入预算可剥离观测键）；
     - `packages/protocol/src/domain.ts`、`packages/store/src/writes-settle.ts`、`packages/sidecar/src/case-engine.ts`、`packages/sidecar/src/case-engine-multi.ts`、`packages/sidecar/src/engine-helpers.ts` 段级 `PendingWake` 与 `.done` 新写 `'standby'`；

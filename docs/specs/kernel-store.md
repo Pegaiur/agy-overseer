@@ -86,7 +86,7 @@
 | `completed` + `ask_human` / 动作无效 | `completed`，释 `writer_run_id`，**保留 `owner_case_id`** | `waiting` / `needs_ruling` / `ask_human` 或 `invalid_action` | 未闭案不释放 `owner_case_id` 归属 |
 | `blocked` / `failed` / 普通 `cancelled` | 保持真实终态，释 `writer_run_id`，保留 `owner_case_id` | `waiting` / `fault`（`run_<status>`）或 `interrupted`（`run_cancelled`） | 结算期间收到停止时改落 `stopped_during_settlement` 且保留真实 Run 终态 |
 | `unknown` 或非发送前取消且未停稳 | 强制 `unknown`，**保留写/会话/记忆占位、`released_at=NULL`、不退款** | `waiting` / `fault` / `run_unknown` | 计入 `unresolvedRunIds`，阻断同检出写与同键复用 |
-| `recover({ instanceId })` | 旧实例在途 → `unknown/handle_lost`（保留占位） | 全部遗留 `running` Case → `waiting`（有孤儿 `handle_lost` / 0 孤儿 `sidecar_crashed_mid_transition`） | 写 Run 级 `unknown` + 段级 `awaiting_human` 两级 `pendingWakes`，同事务收口 `pending:true` stop 帖 |
+| `recover({ instanceId })` | 旧实例在途 → `unknown/handle_lost`（保留占位） | 全部遗留 `running` Case → `waiting`（有孤儿 `handle_lost` / 0 孤儿 `sidecar_crashed_mid_transition`） | 写 Run 级 `unknown` + 段级 `standby` 两级 `pendingWakes`（读兼容旧 `awaiting_human` 并保原 key 清除与逻辑去重），同事务收口 `pending:true` stop 帖 |
 | `reserveStopControl` + `finalizeStopControl` | 目标 Run 列表登记（校验 `expectedRevision`） | 不改写终态事实 | 第一事务写 `pending:true` 防重入抢号；第二事务原地定稿删 `pending`，重放恒返定稿回执 |
 | `releaseRun`（`action='release'`） | 清除匹配 `writer_run_id`、设 `released_at`、记 `binding.explicitRelease` | `revision+1`，追加 `control(release)`；闭案补清 `owner_case_id` | 先重放 `requestId`；`confirmedStopped` 仅显式 `false` 报 `INVALID_INPUT`；在途报 `STALE_CONTROL` |
 
@@ -107,7 +107,7 @@
 | :--- | :--- | :--- |
 | `process-tree` 阶段 1–4 | 默认 8000ms（4000 / 3000 / 1000 / 证据）；小预算前两段向下取整、余数归收尾；`skipGracefulWait=true` 优雅置 `0` | `stop()` 单次共享 Promise 锁存首次 `cause`；已退出绝不按 PID 追杀；`endTurnReceived` 锁存后不发 cancel |
 | `stopEvidence`（精确 6 键） | `{ protocolStop, forced, killExit, exitSeen, closeSeen, residualRisk }` | 风险优先级：`kill_timeout` → `process_still_alive` → `pipe_open_after_exit` → `kill_failed` → `descendants_unverified`；主动毁管不计自然 `closeSeen` |
-| `.done` 信号 | `<id>.done`，载荷 `{ v: 1, runId, status, endedAt }`，默认落 `RuntimeLayout.signalsDir` | ID 匹配 `[a-zA-Z0-9._-]{1,128}` 且不含 `..`；读上限 512B（超限 `TOO_LARGE`）；同目录 `wx` + 原子 `rename`；退避 20/50/120ms；默认保留 7 天 / 1000 文件 |
+| `.done` 信号 | `<id>.done`，载荷 `{ v: 1, runId, status, endedAt }`，默认落 `RuntimeLayout.signalsDir` | ID 匹配 `[a-zA-Z0-9._-]{1,128}` 且不含 `..`；读上限 512B（超限 `TOO_LARGE`），读边界兼容历史 `awaiting_human` 归一为 `standby`（不改写磁盘文件）；同目录 `wx` + 原子 `rename`；退避 20/50/120ms；默认保留 7 天 / 1000 文件 |
 | `IpcClient` 重连边界 | `not_delivered_offline`（建连前拒连 / `503 + SIDECAR_OFFLINE`）；`not_delivered_stale`（`409` + 明确失配证据）；`health`/`requestReload` 支持 `AbortSignal` | 仅上述两类明确未投递允许重连重试最多 1 次；写后断线/超时（`WRITE_UNCERTAIN`）、畸形响应与业务 `409` 严禁自动重投；预取消诚实返 `not_attempted` 零网络请求 |
 | 公开 11 错误码与 14 字段分支 | 必填 `code`/`message`/`next` + 11 可选字段（含 `conflictingCaseIds`，`suggestedActions` 去重 `<=3`） | `buildMcpErrorResultBranch` 与 `wrapBusinessError` 封闭输出 14 键白名单，`ProtocolExitFact` 严禁正文/路径/预览/问题 |
 
@@ -166,7 +166,7 @@
 | `POST /v1/call` / `POST /v1/peer-ask` | JSON 上限 `256 KiB`（超限 `413`）；排空中直接 `503 SIDECAR_OFFLINE` | 路由 `dispatch`、`case(start/pause/resume/close/release)`、`stop`、`query` 10 视图与轮内 `peer-ask`；合法请求重置 `300_000ms` 空闲计时（`<=0` 禁用） |
 | `POST /v1/admin/reload` | 强校验 `ifInstanceId`（不符 `409 INSTANCE_MISMATCH`） | 共用原子排空门禁：同步置 `draining=true` 后检 `activeHttpRequests===1` 且无活跃 Run/引擎任务（单独 `waiting` Case 不阻塞）；忙则回滚返 `409 BUSY`，成功返 `202` 刷出后仅触发一次按序关停（IPC → disposeAll → signals.flush → Store → 内核锁） |
 | 无头 MCP 核心与防递归 | 封闭输入（拒未知键）、写 `requestId` 禁 `salon.` 前缀、非法参 `-32602` | `packages/mcp/src/entry.ts` 全量实现全部 10 规范工具（详见 [case-protocol.md](case-protocol.md)）；`hasWorkerRoleEnv` 命中非空角色在 `tools/call` 返 `-32001`/`UNSUPPORTED` 且拦截 Sidecar 启动；双向 `roots/list` 500ms 超时、同代单飞、`listChanged: true` 才缓存 |
-| `overseer_wait` 5 态与 512 KiB 裁剪 | 原始 `1..64` / 去重 `1..32`；`waitId` 严禁前导零且 `<=280`；入口全锁段 | `pending` / `settled`（含 `unknown`） / `awaiting_human`（含 `fault`） / `superseded`（禁借新段 `exit`） / `error`（未来段永久锁存）；先监听 `.done` 再权威查询 + 15s 兜底 + 绕过缓存终核；按完整 JSON-RPC 字节执行 4 步裁剪，Step 4 返 `TOO_LARGE, next: 'refresh'` |
+| `overseer_wait` 5 态与 512 KiB 裁剪 | 原始 `1..64` / 去重 `1..32`；`waitId` 严禁前导零且 `<=280`；入口全锁段 | `pending` / `settled`（含 `unknown`） / `standby`（同段全部 `waiting`，含活跃暂停、收敛、裁决、故障与中断；存在活跃子 Run 时透出全案 `activeRunCount` 并归入 Step 1/2 可剥离观测键） / `superseded`（禁借新段 `exit`） / `error`（未来段永久锁存）；先监听 `.done` 再权威查询 + 15s 兜底 + 绕过缓存终核；按完整 JSON-RPC 字节执行 4 步裁剪，Step 4 返 `TOO_LARGE, next: 'refresh'` |
 
 ## 变更决策与待偿债务
 

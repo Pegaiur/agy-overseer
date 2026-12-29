@@ -421,6 +421,7 @@ test('A2-1 ~ A2-4（迁移写）：v4.3.0 原地迁移同步修复 isValidDelive
         assert.equal(rawWakes[0]!['scope'], 'run');
         assert.equal(rawWakes[1]!['key'], 'legacy-segment:case-v43-a2.s2:awaiting_human');
         assert.equal(rawWakes[1]!['scope'], 'segment');
+        assert.equal(rawWakes[1]!['status'], 'standby');
       } finally {
         verifyRaw.close();
       }
@@ -450,6 +451,7 @@ test('A2-1 ~ A2-4（迁移写）：v4.3.0 原地迁移同步修复 isValidDelive
       const segWake = wakesBefore.find((w) => w.wake.scope === 'segment')!.wake;
       assert.equal(runWake.key, 'run:run-v43-old-unk:unknown');
       assert.equal(segWake.key, 'legacy-segment:case-v43-a2.s2:awaiting_human');
+      assert.equal(segWake.status, 'standby');
       assert.equal(runWake.createdAt, new Date(ts + 100).toISOString());
       assert.equal(segWake.createdAt, new Date(ts + 200).toISOString());
 
@@ -662,5 +664,105 @@ test('Wave 1：Store 停稳二次校验落 stop_proof_incomplete/不覆写上层
     }
   } finally {
     store.close();
+  }
+});
+
+test('W1 历史 pendingWakes 兼容：旧 v5 awaiting_human 读归一为 standby、与新 standby 去重且保原 key 清除', async () => {
+  const DatabaseSync = await loadSqliteCtor();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-w1-legacy-wake-'));
+  const dbPath = path.join(tmpDir, 'overseer-v4.sqlite');
+  const repoDir = path.join(tmpDir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const nowIso = '2026-06-01T00:00:00.000Z';
+
+  try {
+    (await openStore(dbPath)).close();
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec('PRAGMA foreign_keys = ON;');
+      const insCase = raw.prepare(
+        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json,
+          state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+         VALUES (?, 'single', 'proj-w1', ?, 'Legacy Wake', 'Compat', ?, ?, ?, NULL, 2, 1, 2, '{}', 0, 0, ?, ?)`,
+      );
+      const membersJson = JSON.stringify([{ id: 'm1', role: 'worker', adapter: 'agy-acp', purpose: 'research', access: 'read' }]);
+      // Case A: 旧 v5 awaiting_human + 新 standby 混合（running），检验去重与 recover 不重复追加
+      insCase.run(
+        'case-w1-dedup', repoDir,
+        JSON.stringify({
+          protocolVersion: PROTOCOL_VERSION,
+          pendingWakes: [
+            { key: 'segment:case-w1-dedup.s1:r2', scope: 'segment', waitId: 'case-w1-dedup.s1', caseId: 'case-w1-dedup', segment: 1, status: 'awaiting_human', reason: 'handle_lost', createdAt: nowIso },
+            { key: 'segment:case-w1-dedup.s1:r3', scope: 'segment', waitId: 'case-w1-dedup.s1', caseId: 'case-w1-dedup', segment: 1, status: 'standby', reason: 'handle_lost', createdAt: nowIso },
+          ],
+        }),
+        membersJson, 'running', nowIso, nowIso,
+      );
+      // Case B: waiting（不经 recover）同段混存旧 awaiting_human(r2) + 新 standby(r3) + 相邻段 s2 + Run 级 wake
+      insCase.run(
+        'case-w1-direct', repoDir,
+        JSON.stringify({
+          protocolVersion: PROTOCOL_VERSION,
+          pendingWakes: [
+            { key: 'segment:case-w1-direct.s1:r2', scope: 'segment', waitId: 'case-w1-direct.s1', caseId: 'case-w1-direct', segment: 1, status: 'awaiting_human', reason: 'handle_lost', createdAt: nowIso },
+            { key: 'segment:case-w1-direct.s1:r3', scope: 'segment', waitId: 'case-w1-direct.s1', caseId: 'case-w1-direct', segment: 1, status: 'standby', reason: 'handle_lost', createdAt: nowIso },
+            { key: 'segment:case-w1-direct.s2:r4', scope: 'segment', waitId: 'case-w1-direct.s2', caseId: 'case-w1-direct', segment: 2, status: 'standby', reason: 'handle_lost', createdAt: nowIso },
+            { key: 'run:run-w1-unk:unknown', scope: 'run', runId: 'run-w1-unk', status: 'unknown', reason: 'handle_lost', createdAt: nowIso },
+          ],
+        }),
+        membersJson, 'waiting', nowIso, nowIso,
+      );
+    } finally {
+      raw.close();
+    }
+
+    const store = await openStore(dbPath);
+    try {
+      const wakesBefore = store.listPendingWakes();
+      const wakeA = wakesBefore.filter((w) => w.caseId === 'case-w1-dedup');
+      assert.equal(wakeA.length, 1, '同段旧 awaiting_human 与新 standby 必须逻辑去重');
+      assert.equal(wakeA[0]!.wake.scope, 'segment');
+      assert.equal(wakeA[0]!.wake.status, 'standby');
+      assert.equal(wakeA[0]!.wake.key, 'segment:case-w1-dedup.s1:r2');
+
+      const wakeB = wakesBefore.filter((w) => w.caseId === 'case-w1-direct');
+      assert.equal(wakeB.length, 3, '同段 s1 混存去重为 1 条，另保留不同段 s2 与 run 级 wake');
+      const wakeBS1 = wakeB.find((w) => w.wake.scope === 'segment' && w.wake.waitId === 'case-w1-direct.s1')!;
+      assert.equal(wakeBS1.wake.status, 'standby');
+      assert.equal(wakeBS1.wake.key, 'segment:case-w1-direct.s1:r2');
+
+      // 公开详情入口（case_detail 与 board_detail）同样按读边界归一 standby、逻辑去重并保留原 key
+      for (const detail of [store.queryCaseDetail('case-w1-direct'), store.queryBoardCaseDetail('case-w1-direct')]) {
+        assert.ok(detail, '公开详情应存在');
+        const detailWakes = detail.config['pendingWakes'] as Array<Record<string, unknown>>;
+        assert.equal(detailWakes.length, 3);
+        const s1Wake = detailWakes.find((w) => w['scope'] === 'segment' && w['waitId'] === 'case-w1-direct.s1');
+        assert.equal(s1Wake?.['status'], 'standby');
+        assert.equal(s1Wake?.['key'], 'segment:case-w1-direct.s1:r2');
+      }
+
+      // Case B 不经 recover 直接凭原 key 清除 s1：同段旧 r2 与新 r3 同步清空绝不复活，且绝不误删 s2 与 run wake
+      store.clearPendingWakes({ caseId: 'case-w1-direct', wakeKeys: ['segment:case-w1-direct.s1:r2'] });
+      const wakeBAfter = store.listPendingWakes().filter((w) => w.caseId === 'case-w1-direct');
+      assert.equal(wakeBAfter.length, 2, '清除 s1 原 key 后同段 r3 不得复活，s2 与 run wake 须保留');
+      assert.equal(wakeBAfter.some((w) => w.wake.scope === 'segment' && w.wake.waitId === 'case-w1-direct.s1'), false);
+      assert.equal(wakeBAfter.some((w) => w.wake.key === 'segment:case-w1-direct.s2:r4'), true);
+      assert.equal(wakeBAfter.some((w) => w.wake.key === 'run:run-w1-unk:unknown'), true);
+      for (const detailAfter of [store.queryCaseDetail('case-w1-direct'), store.queryBoardCaseDetail('case-w1-direct')]) {
+        const detailWakesAfter = detailAfter?.config['pendingWakes'] as Array<Record<string, unknown>>;
+        assert.equal(detailWakesAfter.length, 2);
+      }
+
+      // Case A 经 recover 不重复追加同段 wake，再凭原 key 清除
+      const rec = store.recover({ instanceId: 'sc-w1-new' });
+      assert.ok(rec.recoveredCaseIds.includes('case-w1-dedup'));
+      assert.equal(store.listPendingWakes().filter((w) => w.caseId === 'case-w1-dedup').length, 1);
+      store.clearPendingWakes({ caseId: 'case-w1-dedup', wakeKeys: ['segment:case-w1-dedup.s1:r2'] });
+      assert.equal(store.listPendingWakes().filter((w) => w.caseId === 'case-w1-dedup').length, 0);
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
