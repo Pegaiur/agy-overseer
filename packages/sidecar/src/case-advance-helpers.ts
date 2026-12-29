@@ -95,6 +95,7 @@ export function compilePlanFromCaseDetail(caseDetail: CaseDetailView): CompiledC
       title: caseDetail.title,
       members: caseDetail.members as unknown as readonly RawCaseMemberInput[],
       protocolVersion,
+      retention: cfg['retention'] === 'standby' ? 'standby' : undefined,
       maxRuns: typeof cfg['maxRuns'] === 'number' ? cfg['maxRuns'] : undefined,
       maxReworks: typeof cfg['maxReworks'] === 'number' ? cfg['maxReworks'] : undefined,
       startMode: cfg['startMode'] as 'sequential' | 'blind_parallel' | undefined,

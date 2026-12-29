@@ -235,6 +235,15 @@ export const CONTROL_REASON_LABELS: Readonly<Record<string, string>> =
     self_only_public_history_polluted: '目标审席广播后已受公开历史污染，拒绝同席增量复核',
     self_only_adapter_unsupported: '目标审席驱动不支持自动会话复用，拒绝同席增量复核',
     self_only_seed_chain_broken: '目标审席隔离持久盲审会话链已断，拒绝冷启降级',
+    invalid_retention: '无效的留席策略（仅允许 close 或 standby）',
+    standby_requires_single_template: 'retention="standby" 仅支持 single 单席只读查询',
+    standby_requires_single_member: 'retention="standby" 仅支持单成员只读席位',
+    standby_requires_read_access: 'retention="standby" 禁止用于写任务',
+    standby_forbids_worktree: 'retention="standby" 禁止新建独立 worktree',
+    standby_forbids_ephemeral: 'retention="standby" 禁止与 ephemeral=true 共存',
+    standby_adapter_unsupported: '目标驱动不支持自动会话复用，禁止启用 retention="standby"',
+    standby_forbids_next_action: '待命查询席仅支持省略 next 或 continue 发起续问',
+    standby_requires_message: '待命查询席续问必须提供非空 message',
   });
 
 /** 按 Case 出口域查询中文标签（命中 Case 表优先，回退 Run 与控制表；未知返回 null）。 */

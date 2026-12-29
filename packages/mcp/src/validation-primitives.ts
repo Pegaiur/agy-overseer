@@ -1,13 +1,22 @@
 // packages/mcp/src/validation-primitives.ts — MCP 外部边界基础断言、错误包装与工作区互斥校验
 
 import {
+  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  assertOptionalCaseRetention,
   buildMcpErrorResultBranch,
+  inferDispatchDefaultPurpose,
+  normalizeValidatedEntryPaths,
+  normalizeValidatedImagePaths,
+  normalizeValidatedScope,
   normalizeValidatedSourceSelection,
   normalizeValidatedSources,
+  resolveEffectiveWorkspaceOption,
+  validateStandbyEligibility,
   type ErrorCode,
   type McpErrorResultBranch,
+  type RunAccess,
 } from '@ovsr/protocol';
 
 /** 本地参数校验异常：映射到 JSON-RPC -32602（Invalid params）。 */
@@ -403,4 +412,164 @@ export function assertCrossLayerSourceSelection(
     }
     throw err;
   }
+}
+
+const RESERVED_WAIT_MODE_WORDS = new Set(['any', 'all']);
+
+/** 校验顶层驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
+export function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): string | undefined {
+  const mode = assertOptionalString(value, fieldName);
+  if (mode !== undefined && RESERVED_WAIT_MODE_WORDS.has(mode.toLowerCase())) {
+    throw new InvalidParamsError(
+      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"（overseer_submit_wait 固定等待 mode="any"；工作区模式请使用 workspace.mode）。`,
+      { code: ERROR_CODES.INVALID_INPUT, reason: 'reserved_wait_mode' },
+    );
+  }
+  return mode;
+}
+
+export function wrapProtocolValidation<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof ContractError) {
+      throw new InvalidParamsError(err.message, {
+        code: err.code,
+        ...(err.reason ? { reason: err.reason } : {}),
+      });
+    }
+    throw err;
+  }
+}
+
+export function assertValidatedEntryPaths(value: unknown): void {
+  const arr = assertOptionalStringArray(value, 'entryPaths');
+  if (arr === undefined) return;
+  wrapProtocolValidation(() => normalizeValidatedEntryPaths(arr));
+}
+
+export function assertValidatedImagePaths(value: unknown): void {
+  const arr = assertOptionalStringArray(value, 'imagePaths');
+  if (arr === undefined) return;
+  wrapProtocolValidation(() => normalizeValidatedImagePaths(arr));
+}
+
+export function assertValidatedScope(
+  value: unknown,
+  fieldName = 'scope',
+): readonly string[] | undefined {
+  const arr = assertOptionalStringArray(value, fieldName);
+  if (arr === undefined) return undefined;
+  return wrapProtocolValidation(() => normalizeValidatedScope(arr, fieldName));
+}
+
+/** MCP 入口静态校验 retention（close / standby）及越权组合 Fail-Closed 拦截（未知槽位交 Sidecar 热读后复检）。 */
+export function assertValidatedRetentionEligibility(
+  obj: Record<string, unknown>,
+  options: {
+    readonly config?: Record<string, unknown>;
+    readonly template?: string;
+    readonly isSingleDispatch?: boolean;
+    readonly members?: readonly Record<string, unknown>[];
+  } = {},
+): void {
+  wrapProtocolValidation(() => {
+    const topRetention = assertOptionalCaseRetention(obj['retention']);
+    const cfgRetention = options.config
+      ? assertOptionalCaseRetention(options.config['retention'])
+      : undefined;
+    if (topRetention !== undefined && cfgRetention !== undefined && topRetention !== cfgRetention) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '顶层 retention 与 config.retention 冲突，请仅传一处或保持一致。',
+        { reason: 'conflicting_retention' },
+      );
+    }
+    const retention = topRetention ?? cfgRetention ?? 'close';
+    if (retention !== 'standby') return;
+
+    const template = options.isSingleDispatch ? 'single' : (options.template ?? 'single');
+    const members = options.members;
+    const memberCount = members ? members.length : 1;
+    const wsOpt = resolveEffectiveWorkspaceOption(obj);
+    const wsMode = typeof wsOpt?.['mode'] === 'string' ? wsOpt['mode'] : undefined;
+    const iso =
+      (options.config && typeof options.config['isolation'] === 'string'
+        ? options.config['isolation']
+        : undefined) ??
+      (typeof obj['isolation'] === 'string' ? obj['isolation'] : undefined);
+    const workspaceMode = wsMode ?? iso ?? 'direct';
+
+    const firstMember = members?.[0];
+    const ephemeral = obj['ephemeral'] === true || firstMember?.['ephemeral'] === true;
+
+    let access: RunAccess | undefined;
+    let purpose: string | undefined;
+    let explicitAdapter: string | undefined;
+    if (options.isSingleDispatch || !members) {
+      const explicitPurpose = assertOptionalString(obj['purpose'], 'purpose');
+      const slotId =
+        assertOptionalString(obj['workerId'], 'workerId') ??
+        assertOptionalString(obj['profile'], 'profile');
+      const rawAdapter = assertOptionalString(obj['adapter'], 'adapter');
+      purpose =
+        inferDispatchDefaultPurpose({
+          explicitPurpose,
+          slotId,
+          explicitAdapter: rawAdapter,
+        }) ?? 'consult';
+      access = purpose === 'implement' ? 'write' : 'read';
+      if (rawAdapter) {
+        explicitAdapter = rawAdapter;
+      } else if (slotId && (CANONICAL_DRIVER_IDS as readonly string[]).includes(slotId)) {
+        explicitAdapter = slotId;
+      }
+    } else if (firstMember) {
+      const topPurpose = assertOptionalString(obj['purpose'], 'purpose');
+      const mAccess = firstMember['access'];
+      const mRole =
+        typeof firstMember['role'] === 'string' && firstMember['role'].trim().length > 0
+          ? firstMember['role'].trim()
+          : undefined;
+      const mPurposeRaw =
+        typeof firstMember['purpose'] === 'string' && firstMember['purpose'].trim().length > 0
+          ? firstMember['purpose'].trim()
+          : undefined;
+      purpose =
+        topPurpose === 'implement' || mPurposeRaw === 'implement'
+          ? 'implement'
+          : (mPurposeRaw ?? (mRole === 'author' ? 'implement' : topPurpose));
+      if (mAccess === 'write' || purpose === 'implement') {
+        access = 'write';
+      } else if (mAccess === 'read' || typeof purpose === 'string') {
+        access = 'read';
+      }
+      const mAdapter =
+        typeof firstMember['adapter'] === 'string' && firstMember['adapter'].trim().length > 0
+          ? firstMember['adapter'].trim()
+          : undefined;
+      const mSlot =
+        typeof firstMember['workerId'] === 'string' && firstMember['workerId'].trim().length > 0
+          ? firstMember['workerId'].trim()
+          : typeof firstMember['profile'] === 'string' && firstMember['profile'].trim().length > 0
+            ? firstMember['profile'].trim()
+            : undefined;
+      if (mAdapter) {
+        explicitAdapter = mAdapter;
+      } else if (mSlot && (CANONICAL_DRIVER_IDS as readonly string[]).includes(mSlot)) {
+        explicitAdapter = mSlot;
+      }
+    }
+
+    validateStandbyEligibility({
+      retention,
+      template,
+      memberCount,
+      purpose,
+      access,
+      workspaceMode,
+      adapter: explicitAdapter,
+      ephemeral,
+    });
+  });
 }

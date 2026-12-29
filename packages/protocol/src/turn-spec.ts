@@ -294,6 +294,7 @@ function resolveTurnSessionLifespan(params: {
         threadId: params.caseThreadId,
         codexDefaultEphemeral: params.codexDefaultEphemeral,
         independentReview: params.planIndependentReview,
+        retention,
       },
       hasPriorPersistentHistory: params.hasPriorPersistentHistory,
     });

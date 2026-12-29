@@ -62,6 +62,7 @@ export interface ResumeDeltaChain {
   readonly seenReplyPostIds: ReadonlySet<number>;
   readonly deliveredDirectivePostIds: ReadonlySet<number>;
   readonly deliveredSourceKeys: ReadonlySet<string>;
+  readonly deliveredImagePaths: ReadonlySet<string>;
   readonly previouslyDeliveredEntryPaths?: readonly string[];
   readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
   readonly hasDeliveredPeerGuide: boolean;
@@ -220,9 +221,11 @@ export function planMemberSessionReuse(
       details: { memberId, resetReason: reason },
     });
   };
+  const retention = caseConfig['retention'] === 'standby' ? ('standby' as const) : ('close' as const);
   const turnSpec = compileRunTurnSpec({
     plan: input.plan,
     template,
+    retention,
     independentReview: caseConfig['independentReview'] === true,
     reviewers: reviewers && reviewers.length > 0 ? reviewers : undefined,
     memberId,
@@ -302,8 +305,8 @@ export function planMemberSessionReuse(
     };
   }
 
-  // 3. single 模板永不自动复用；持久 Codex 单发为 persistent_manual
-  if (template === 'single') {
+  // 3. 普通 single 模板永不自动复用（持久 Codex 单发为 persistent_manual）；single + retention:'standby' 纳入自动复用
+  if (template === 'single' && retention !== 'standby') {
     if (adapter === CODEX_ADAPTER_ID) {
       const manualThreadId = explicitRunThread ?? caseThreadId ?? undefined;
       const derivedKey = manualThreadId
@@ -660,6 +663,7 @@ export function collectResumeDeltaChain(params: {
   const seenReplyPostIds = new Set<number>();
   const deliveredDirectivePostIds = new Set<number>();
   const deliveredSourceKeys = new Set<string>();
+  const deliveredImagePaths = new Set<string>();
   let previouslyDeliveredEntryPaths: readonly string[] | undefined;
   let previouslyDeliveredOmittedImagePaths: readonly string[] | undefined;
   let hasDeliveredPeerGuide = false;
@@ -697,6 +701,11 @@ export function collectResumeDeltaChain(params: {
         if (typeof sk === 'string' && sk.trim().length > 0) {
           deliveredSourceKeys.add(sk.trim());
         }
+      }
+    }
+    if (Array.isArray(b['deliveredImagePaths'])) {
+      for (const ip of b['deliveredImagePaths']) {
+        if (typeof ip === 'string' && ip.trim().length > 0) deliveredImagePaths.add(ip.trim());
       }
     }
     if (!previouslyDeliveredEntryPaths && Array.isArray(b['deliveredEntryPaths'])) {
@@ -750,6 +759,7 @@ export function collectResumeDeltaChain(params: {
     seenReplyPostIds,
     deliveredDirectivePostIds,
     deliveredSourceKeys,
+    deliveredImagePaths,
     ...(previouslyDeliveredEntryPaths ? { previouslyDeliveredEntryPaths } : {}),
     ...(previouslyDeliveredOmittedImagePaths ? { previouslyDeliveredOmittedImagePaths } : {}),
     hasDeliveredPeerGuide,

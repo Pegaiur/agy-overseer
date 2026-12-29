@@ -184,6 +184,11 @@ import {
   type QueryListRunsOptions,
 } from './queries-views.ts';
 import {
+  MAX_STANDBY_SEATS,
+  queryStandbySeatsRead,
+  type StandbySeatSummary,
+} from './queries-standby.ts';
+import {
   BOARD_ARTIFACT_DEFAULT_LIMIT,
   BOARD_ARTIFACT_MAX_LIMIT,
   BOARD_ARTIFACT_MIN_LIMIT,
@@ -315,6 +320,7 @@ export {
   isTransientSqliteBusyError,
   listBoardRead,
   listBoardWorkspacesRead,
+  MAX_STANDBY_SEATS,
   mapBoardWorkspaceRow,
   normalizeDeliveryPayloadOnRead,
   normalizeMemoryResourceKey,
@@ -329,6 +335,7 @@ export {
   queryBoardArtifactSliceRead,
   queryBoardCaseDetailRead,
   queryBoardRunDetailRead,
+  queryStandbySeatsRead,
   refundReturnHold,
   reserveReturnHold,
   resolveAuthorizedArtifactPath,
@@ -402,6 +409,7 @@ export type {
   SelectedGatherBroadcast,
   SettleAndAdvanceInput,
   SettleAndAdvanceResult,
+  StandbySeatSummary,
   StartCaseInput,
   StartMultiCaseInput,
   StartMultiCaseResult,

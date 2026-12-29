@@ -178,10 +178,12 @@ export function buildLaunchRequestForStoredRun(params: {
       ? (optMetaStr('sourceMode') as 'default' | 'changes')
       : undefined);
 
+  const isStandbySingle =
+    caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
   const runOwnThreadId =
     typeof runDetail.input['threadId'] === 'string' && runDetail.input['threadId'].trim().length > 0
       ? runDetail.input['threadId'].trim()
-      : caseDetail.template === 'single'
+      : caseDetail.template === 'single' && !isStandbySingle
         ? optMetaStr('threadId')
         : undefined;
   const resolvedWorkerId =

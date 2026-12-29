@@ -191,6 +191,18 @@ export {
 } from './settlement.ts';
 
 export {
+  STANDBY_DEFAULT_MAX_RUNS,
+  STANDBY_SUPPORTED_ADAPTERS,
+  assertOptionalCaseRetention,
+  isCaseRetention,
+  isStandbySupportedAdapter,
+  isVerifiedStandbyReadyExit,
+  resolveRequestWaitTrackingKind,
+  validateStandbyEligibility,
+  type ValidateStandbyEligibilityInput,
+} from './standby-policy.ts';
+
+export {
   evaluateWriteDelivery,
   type EvaluateWriteDeliveryInput,
 } from './write-delivery.ts';

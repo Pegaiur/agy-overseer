@@ -7,6 +7,7 @@ import {
   buildProtocolExitFact,
   decideSingleSettlement,
   isActiveRunStatus,
+  type CaseRetention,
   type CaseTemplate,
   type DeliveryAssessment,
   type PendingWake,
@@ -100,7 +101,7 @@ export function commitRunSettlementAndAdvanceTx(
 
     const caseRow = db
       .prepare(
-        `SELECT id, state, revision, segment, remaining_runs, current_v
+        `SELECT id, state, revision, segment, remaining_runs, current_v, config_json
          FROM cases WHERE id = ?`,
       )
       .get(run.case_id) as
@@ -111,6 +112,7 @@ export function commitRunSettlementAndAdvanceTx(
           segment: number;
           remaining_runs: number;
           current_v: number;
+          config_json: string;
         }
       | undefined;
 
@@ -160,17 +162,19 @@ export function commitRunSettlementAndAdvanceTx(
 
     const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
     const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
+    const caseConfig = parseJsonObject(caseRow.config_json);
+    const retention: CaseRetention = caseConfig['retention'] === 'standby' ? 'standby' : 'close';
     const preDecision = decideSingleSettlement({
       runId: run.id,
       memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
+      retention,
       ovsrAction: input.ovsrAction,
       deliveryAssessment,
       stoppedDuringSettlement,
     });
-    const isEffectiveSingleDelivery =
-      preDecision.nextCaseState === 'closed' && preDecision.reason === 'single_completed';
+    const isEffectiveSingleDelivery = preDecision.effectiveDelivery;
 
     let nextCurrentV = caseRow.current_v;
     let deliveryPostId: number | undefined;
@@ -249,6 +253,7 @@ export function commitRunSettlementAndAdvanceTx(
       memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
+      retention,
       ovsrAction: input.ovsrAction,
       deliveryAssessment,
       stoppedDuringSettlement,

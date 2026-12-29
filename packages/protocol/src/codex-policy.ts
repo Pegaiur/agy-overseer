@@ -2,6 +2,7 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseTemplate } from './domain.ts';
+import type { CaseRetention } from './turn-spec-types.ts';
 import { isEphemeralRun, type EphemeralRunLike } from './ui.ts';
 
 export { isEphemeralRun, type EphemeralRunLike };
@@ -58,6 +59,7 @@ export interface CodexEphemeralPolicyInput {
     readonly threadId?: string | null;
     readonly codexDefaultEphemeral?: boolean | null;
     readonly independentReview?: boolean;
+    readonly retention?: CaseRetention;
   } | null;
   /** 同成员在正常 salon_blind 首轮前是否已有持久历史。 */
   readonly hasPriorPersistentHistory?: boolean;
@@ -381,9 +383,10 @@ export function resolveCodexEphemeralPolicy(
     };
   }
 
-  // 优先级 5：single 或非盲 consult 且已固化 codexDefaultEphemeral === true
+  // 优先级 5：single（非 standby）或非盲 consult 且已固化 codexDefaultEphemeral === true
+  const isStandbyRetention = input.caseConfig?.retention === 'standby';
   const isEligibleDefaultEphemeral =
-    input.template === 'single' ||
+    (!isStandbyRetention && input.template === 'single') ||
     (input.template === 'consult' && independentReview !== true);
   if (isEligibleDefaultEphemeral && input.caseConfig?.codexDefaultEphemeral === true) {
     return {
@@ -418,10 +421,12 @@ export function resolveCodexEphemeralPolicy(
  */
 export function shouldPersistCodexDefaultEphemeral(input: {
   readonly template: CaseTemplate | string;
+  readonly retention?: CaseRetention;
   readonly independentReview?: boolean;
   readonly ephemeral?: boolean | undefined;
   readonly threadId?: string | null | undefined;
 }): boolean {
+  if (input.retention === 'standby') return false;
   const isEligible =
     input.template === 'single' ||
     (input.template === 'consult' && input.independentReview !== true);

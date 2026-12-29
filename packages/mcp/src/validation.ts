@@ -1,7 +1,6 @@
 // packages/mcp/src/validation.ts — MCP 外部边界封闭校验、salon. 前缀拦截与 v4.3.0 兼容别名归一化
 
 import {
-  ContractError,
   ERROR_CODES,
   LEGACY_MAX_CASE_RUNS,
   MAX_CASE_RUNS,
@@ -14,9 +13,6 @@ import {
   isQueryViewName,
   isResumeHistoryScope,
   isResumeMessageScope,
-  normalizeValidatedEntryPaths,
-  normalizeValidatedImagePaths,
-  normalizeValidatedScope,
   normalizeValidatedSourceSelection,
   normalizeValidatedSources,
 } from '@ovsr/protocol';
@@ -29,16 +25,22 @@ import {
   assertExternalWriteRequestId,
   assertOptionalAllowEmptyString,
   assertOptionalBoolean,
+  assertOptionalDriverMode,
   assertOptionalPositiveInt,
   assertOptionalString,
   assertOptionalStringArray,
   assertPlainObject,
   assertRequiredString,
+  assertValidatedEntryPaths,
+  assertValidatedImagePaths,
+  assertValidatedRetentionEligibility,
+  assertValidatedScope,
   buildMcpErrorResult,
   buildMcpSuccessResult,
   defaultNextActionForError,
   projectErrorToMcpBranch,
   wrapBusinessError,
+  wrapProtocolValidation,
   type McpToolCallResult,
   type McpToolErrorEnvelope,
   type McpToolSuccessEnvelope,
@@ -68,51 +70,6 @@ export {
 };
 
 const WORKSPACE_OPTION_KEYS = new Set(['mode', 'workspaceId', 'scope']);
-const RESERVED_WAIT_MODE_WORDS = new Set(['any', 'all']);
-
-/** 校验顶层驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
-function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): string | undefined {
-  const mode = assertOptionalString(value, fieldName);
-  if (mode !== undefined && RESERVED_WAIT_MODE_WORDS.has(mode.toLowerCase())) {
-    throw new InvalidParamsError(
-      `字段 ${fieldName} 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${mode}"（overseer_submit_wait 固定等待 mode="any"；工作区模式请使用 workspace.mode）。`,
-      { code: ERROR_CODES.INVALID_INPUT, reason: 'reserved_wait_mode' },
-    );
-  }
-  return mode;
-}
-
-function wrapProtocolValidation<T>(fn: () => T): T {
-  try {
-    return fn();
-  } catch (err) {
-    if (err instanceof ContractError) {
-      throw new InvalidParamsError(err.message, {
-        code: err.code,
-        ...(err.reason ? { reason: err.reason } : {}),
-      });
-    }
-    throw err;
-  }
-}
-
-function assertValidatedEntryPaths(value: unknown): void {
-  const arr = assertOptionalStringArray(value, 'entryPaths');
-  if (arr === undefined) return;
-  wrapProtocolValidation(() => normalizeValidatedEntryPaths(arr));
-}
-
-function assertValidatedImagePaths(value: unknown): void {
-  const arr = assertOptionalStringArray(value, 'imagePaths');
-  if (arr === undefined) return;
-  wrapProtocolValidation(() => normalizeValidatedImagePaths(arr));
-}
-
-function assertValidatedScope(value: unknown, fieldName = 'scope'): readonly string[] | undefined {
-  const arr = assertOptionalStringArray(value, fieldName);
-  if (arr === undefined) return undefined;
-  return wrapProtocolValidation(() => normalizeValidatedScope(arr, fieldName));
-}
 
 function assertValidatedWorkspaceAndSource(
   obj: Record<string, unknown>,
@@ -243,6 +200,7 @@ const DISPATCH_KEYS = new Set([
   'profile',
   'purpose',
   'title',
+  'retention',
   'ephemeral',
   'threadId',
   'memoryScope',
@@ -285,6 +243,7 @@ const CASE_KEYS = new Set([
   'members',
   'config',
   'protocolVersion',
+  'retention',
   'maxRuns',
   'maxReworks',
   'startMode',
@@ -301,6 +260,7 @@ const CASE_KEYS = new Set([
   'hermesHome',
   'purpose',
   'title',
+  'retention',
   'ephemeral',
   'entryPaths',
   'imagePaths',
@@ -397,6 +357,7 @@ export function validateDispatchInput(raw: unknown): Record<string, unknown> {
   }
   assertOptionalString(obj['hermesHome'], 'hermesHome');
   assertValidatedDispatchExtras(obj);
+  assertValidatedRetentionEligibility(obj, { isSingleDispatch: true });
   assertOptionalString(obj['sessionKey'], 'sessionKey');
   assertOptionalString(obj['memoryKey'], 'memoryKey');
   const projectPath = assertOptionalString(obj['projectPath'], 'projectPath');
@@ -545,6 +506,11 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
         assertCrossLayerSourceSelection(obj, cfgObj);
         assertValidatedMultiCaseOptions(cfgObj, template, LEGACY_MAX_CASE_RUNS, true);
       }
+      assertValidatedRetentionEligibility(obj, {
+        config: hasConfig ? (obj['config'] as Record<string, unknown>) : undefined,
+        template,
+        members: obj['members'] as readonly Record<string, unknown>[],
+      });
     } else {
       assertOptionalString(obj['adapter'], 'adapter');
       assertOptionalString(obj['workerId'], 'workerId');
@@ -560,6 +526,11 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
         assertCrossLayerSourceSelection(obj, cfgObj);
         assertValidatedMultiCaseOptions(cfgObj, template, LEGACY_MAX_CASE_RUNS, true);
       }
+      assertValidatedRetentionEligibility(obj, {
+        config: hasConfig ? (obj['config'] as Record<string, unknown>) : undefined,
+        template,
+        isSingleDispatch: true,
+      });
       assertOptionalString(obj['sessionKey'], 'sessionKey');
       assertOptionalString(obj['memoryKey'], 'memoryKey');
       assertOptionalPositiveInt(obj['maxRuns'], 'maxRuns', 1, LEGACY_MAX_CASE_RUNS);

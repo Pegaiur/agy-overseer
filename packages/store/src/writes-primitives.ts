@@ -40,6 +40,7 @@ export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
   'deliveredSourceMode',
   'deliveredEntryPaths',
   'deliveredPeerGuide',
+  'deliveredImagePaths',
   'deliveredOmittedImagePaths',
 ]);
 

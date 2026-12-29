@@ -119,10 +119,12 @@ function validateCanonicalToolDescriptions(
 
   const dispatchProps = dispatchDef?.inputSchema.properties;
   const dispatchSharedFields = [
+    'retention',
     'entryPaths',
     'imagePaths',
     'sourceRunId',
     'sourceMode',
+    'sources',
     'workspace',
   ] as const;
   const dispatchSelectorFields = ['projectPath', 'cwd', 'projectId'] as const;

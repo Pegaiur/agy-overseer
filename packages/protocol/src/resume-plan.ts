@@ -1,6 +1,7 @@
 // packages/protocol/src/resume-plan.ts — 唯一恢复规划 resolveResumePlan 主入口（Fail-Closed、防写权升级与配对预算守门）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
+import { isVerifiedStandbyReadyExit } from './standby-policy.ts';
 import type { TurnStage } from './turn-context.ts';
 import { computeTurnBudgetRequirement } from './turn-spec.ts';
 import {
@@ -308,6 +309,35 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
     }
     return true;
   })();
+
+  // 正交只读待命查询席（真实 converged + standby_ready）：唯一自动推导只读 continue，要求非空 message，严禁 rework/review/retry/publish，防 pause(reason:'standby_ready') 冒充
+  if (input.plan.template === 'single' && isVerifiedStandbyReadyExit(exit)) {
+    if (input.next !== undefined && input.next !== 'continue') {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `只读待命查询席（standby_ready）仅支持省略 next 或传入 next="continue" 发起续问，禁止传入 next="${input.next}"。`,
+        { reason: 'standby_forbids_next_action', details: { next: input.next } },
+      );
+    }
+    if (input.message === undefined || input.message.trim().length === 0) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '只读待命查询席（standby_ready）续问必须提供非空 message。',
+        { reason: 'standby_requires_message' },
+      );
+    }
+    const standbyTargets = targets ?? [input.plan.memberIds[0]!];
+    return {
+      kind: 'continue',
+      next: 'continue',
+      stage: 'single',
+      writesWorkspace: false,
+      autoDerived: input.next === undefined,
+      targetMembers: Object.freeze([...standbyTargets]),
+      ...(input.lastRun?.runId ? { sourceRunId: input.lastRun.runId } : {}),
+      extraRuns,
+    };
+  }
 
   if (input.next === 'publish') {
     if (bb?.state === 'in_flight') {

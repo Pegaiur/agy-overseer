@@ -370,6 +370,10 @@ export class SidecarService {
 
       if (existingReq.action === 'start' && intentMatches && storedCwd === foldedCwd) {
         const receipt = existingReq.receipt;
+        const replayRetention =
+          receipt['retention'] === 'standby' || existingReq.payload['retention'] === 'standby'
+            ? ('standby' as const)
+            : undefined;
         return {
           accepted: true,
           requestId,
@@ -378,6 +382,7 @@ export class SidecarService {
           segment: Number(receipt['segment'] ?? 1),
           revision: Number(receipt['revision'] ?? 1),
           waitId: String(receipt['waitId'] ?? `${existingReq.caseId}.s1`),
+          ...(replayRetention ? { retention: replayRetention } : {}),
           replayed: true,
         };
       }
@@ -518,12 +523,14 @@ export class SidecarService {
 
     const codexDefaultEphemeral = shouldPersistCodexDefaultEphemeral({
       template: 'single',
+      retention: plan.retention,
       ephemeral: rawEphemeral,
       threadId: plan.threadId,
     });
     const effectiveEphemeral = evaluateInitialCodexEphemeral({
       adapter: plan.adapter,
       template: 'single',
+      retention: plan.retention,
       stage: 'single',
       independentReview: false,
       memberEphemeral: rawEphemeral,

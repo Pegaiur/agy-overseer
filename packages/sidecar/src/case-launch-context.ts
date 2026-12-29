@@ -193,6 +193,7 @@ export function compileStoredRunTurnSpec(params: {
         ? (runDetail.input['independentBlind'] as boolean)
         : undefined,
     explicitReviewRetry: runDetail.input['explicitReviewRetry'] === true,
+    retention: caseDetail.config['retention'] === 'standby' ? 'standby' : 'close',
     ...(runDetail.input['historyScope'] === 'self_only'
       ? { historyScope: 'self_only' as const }
       : {}),

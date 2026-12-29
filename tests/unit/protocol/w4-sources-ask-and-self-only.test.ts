@@ -451,7 +451,7 @@ test('W4-U3：resolveResumePlan(historyScope="self_only") 5 类 Fail-Closed 拒�
   );
 });
 
-test('W4-U4：MCP 工具 Schema 开放 sources 与 historyScope（中文 description 完整），且不提前暴露 W5/audience', () => {
+test('W4-U4：MCP 工具 Schema 开放 sources、historyScope 与 W5 retention（中文 description 完整），且不提前暴露 Phase 2 / audience', () => {
   const defs = buildCanonicalToolDefinitions('next');
   const collectBranchProps = (schema: Record<string, unknown>): Array<Record<string, unknown>> => {
     const out: Array<Record<string, unknown>> = [];
@@ -480,8 +480,9 @@ test('W4-U4：MCP 工具 Schema 开放 sources 与 historyScope（中文 descrip
   );
 
   for (const branch of [...dispatchBranches, ...caseBranches, ...submitWaitBranches]) {
-    assert.equal(branch['retention'], undefined, 'W4 严禁提前暴露 W5 retention');
-    assert.equal(branch['standbySeats'], undefined, 'W4 严禁提前暴露 W5 standbySeats');
+    assert.equal(branch['standbySeats'], undefined, '写入口严禁暴露只读查询投影 standbySeats');
+    assert.equal(branch['cadence'], undefined, 'Phase 1 严禁提前暴露 Phase 2 cadence');
+    assert.equal(branch['read_post'], undefined, 'Phase 1 严禁提前暴露 Phase 2 read_post');
     if (branch['sources']) {
       const srcProp = branch['sources'] as Record<string, unknown>;
       assert.ok(typeof srcProp['description'] === 'string' && srcProp['description'].length > 10);

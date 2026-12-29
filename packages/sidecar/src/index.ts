@@ -92,6 +92,11 @@ export {
 } from './board-service.ts';
 
 export {
+  STANDBY_CHECKOUT_VERIFY_HINT,
+  prepareStandbySinglePromptContext,
+} from './standby-context.ts';
+
+export {
   finalizeRunDeliveryArtifacts,
   prepareSingleDispatchPromptContext,
   resolveSourceRunFromStore,

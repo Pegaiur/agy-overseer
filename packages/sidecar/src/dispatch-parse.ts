@@ -5,12 +5,14 @@ import {
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
+  assertOptionalCaseRetention,
   assertOptionalConversationId,
   extractActorConversationId,
   inferDispatchDefaultPurpose,
   isLegacyCompatibleCanonicalIntent,
   normalizeSingleDispatch,
   resolveEffectiveWorkspaceOption,
+  type CaseRetention,
   type CaseTemplate,
   type EphemeralTriState,
   type NormalizedSingleDispatch,
@@ -139,6 +141,7 @@ export interface LaunchRunRequest {
   readonly sessionMeta?: Readonly<Record<string, unknown>> | null;
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
+  readonly sessionResetReason?: string;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
@@ -372,6 +375,7 @@ export function parseSingleDispatchPlan(
   const explicitMemScope =
     input['memoryScope'] === null ? null : readStrictOptStr(input, 'memoryScope');
 
+  const explicitRetention: CaseRetention | undefined = assertOptionalCaseRetention(input['retention']);
   const mergedSource = resolveMergedSingleSourceSelection(input);
   const plan = normalizeSingleDispatch({
     brief: rawBrief,
@@ -380,6 +384,7 @@ export function parseSingleDispatchPlan(
     profile: explicitProfile,
     purpose: inferredPurpose,
     title: readStrictOptStr(input, 'title', { allowEmpty: true }),
+    retention: explicitRetention,
     maxRuns: readStrictOptNum(input, 'maxRuns'),
     ephemeral: readStrictOptBool(input, 'ephemeral'),
     threadId: readStrictOptStr(input, 'threadId'),
@@ -681,10 +686,26 @@ export function mergeSingleCaseStartConfigInput(input: Record<string, unknown>):
     rawCfg !== null &&
     Object.prototype.hasOwnProperty.call(rawCfg, 'maxRuns') &&
     rawCfg['maxRuns'] !== undefined;
+  const hasConfigRetention =
+    rawCfg !== null &&
+    Object.prototype.hasOwnProperty.call(rawCfg, 'retention') &&
+    rawCfg['retention'] !== undefined;
+  if (
+    hasConfigRetention &&
+    input['retention'] !== undefined &&
+    input['retention'] !== rawCfg!['retention']
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 retention 与 config.retention 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_retention' },
+    );
+  }
   const needsMerge =
     effectiveWs !== null ||
     hasConfigImgs ||
     hasConfigMaxRuns ||
+    hasConfigRetention ||
     mergedSource.sources !== undefined ||
     mergedSource.sourceRunId !== undefined ||
     mergedSource.sourceMode !== undefined;
@@ -695,6 +716,7 @@ export function mergeSingleCaseStartConfigInput(input: Record<string, unknown>):
   delete remainingConfig['sources'];
   delete remainingConfig['sourceRunId'];
   delete remainingConfig['sourceMode'];
+  delete remainingConfig['retention'];
   return {
     singleInput: {
       ...input,
@@ -702,6 +724,7 @@ export function mergeSingleCaseStartConfigInput(input: Record<string, unknown>):
       ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
       ...(hasConfigImgs ? { imagePaths: rawCfg!['imagePaths'] } : {}),
       ...(hasConfigMaxRuns ? { maxRuns: rawCfg!['maxRuns'] } : {}),
+      ...(hasConfigRetention ? { retention: rawCfg!['retention'] } : {}),
       ...(mergedSource.sources !== undefined ? { sources: mergedSource.sources } : {}),
       ...(mergedSource.sourceRunId !== undefined ? { sourceRunId: mergedSource.sourceRunId } : {}),
       ...(mergedSource.sourceMode !== undefined ? { sourceMode: mergedSource.sourceMode } : {}),

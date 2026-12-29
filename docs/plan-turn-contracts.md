@@ -100,7 +100,7 @@
   - **依赖**：W2、W3。
   - **独立验收**：跨案冻结与建树前拦截零残留、`review_loop` 零盲审锚定、必需工件超限精确归属与退款/兄弟保护、`4,000` 字 `ask_peer`、`ask_reply` 背景、A/B `self_only` 隔离与 5 类拒链集成测全绿。
 
-- [ ] **W5 · 正交只读待命查询席 `retention: 'standby'` 与全仓文档收口**
+- [x] **W5 · 正交只读待命查询席 `retention: 'standby'` 与全仓文档收口**
   - **范围**：
     - 顶层 `retention?: 'close' | 'standby'` 受理与资格校验（严限 `single + read + 非 worktree + AGY/Codex`，与 `ephemeral: true` 冲突拒收，默认 `maxRuns = 16`）；
     - `packages/protocol/src/settlement.ts` 单源输出 `effectiveDelivery` 解耦交付/推进 `current_v` 与闭案，`writes-settle.ts` / `case-advance-single.ts` 在留席有效完成落 `waiting / converged / standby_ready`（保 AGY `sessionDir`，`exit-boundary.ts` 输出 `['resume', 'close']`，保留既有 `rework` 分支）；

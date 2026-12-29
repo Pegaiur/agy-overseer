@@ -241,6 +241,13 @@ export function compileCaseMembers(input: {
       // 保留原始非空字符串（不在意图层 trim），避免破坏历史控制帖 canonicalIntent 幂等重放；驱动消费时再规范化
       validatedMode = m.mode;
     }
+    if (m.keepSessionDir !== undefined && typeof m.keepSessionDir !== 'boolean') {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `成员 ${id} 的 keepSessionDir 必须为布尔值。`,
+        { reason: 'invalid_member_keep_session_dir' },
+      );
+    }
     return { raw: m, id, alias, role, profile: resolvedWorker, workerId: resolvedWorker, adapter, purpose, access, ephemeralTriState, mode: validatedMode };
   });
 
@@ -266,6 +273,7 @@ export function compileCaseMembers(input: {
     ...(p.raw.threadId ? { threadId: p.raw.threadId } : {}),
     ...(p.raw.resumeSessionId ? { resumeSessionId: p.raw.resumeSessionId } : {}),
     ...(p.raw.sessionId ? { sessionId: p.raw.sessionId } : {}),
+    ...(typeof p.raw.keepSessionDir === 'boolean' ? { keepSessionDir: p.raw.keepSessionDir } : {}),
     ...(p.raw.sessionKey ? { sessionKey: p.raw.sessionKey } : {}),
     ...(p.raw.memoryKey ? { memoryKey: p.raw.memoryKey } : {}),
     ...(p.raw.memoryScope !== undefined ? { memoryScope: p.raw.memoryScope } : {}),

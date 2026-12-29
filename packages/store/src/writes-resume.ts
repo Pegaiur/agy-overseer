@@ -274,6 +274,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         title: caseRow.title,
         members: rawMembers,
         protocolVersion,
+        retention: config['retention'] === 'standby' ? 'standby' : undefined,
         maxRuns: typeof config['maxRuns'] === 'number' ? config['maxRuns'] : undefined,
         maxReworks: typeof config['maxReworks'] === 'number' ? config['maxReworks'] : undefined,
         startMode: config['startMode'] as 'sequential' | 'blind_parallel' | undefined,

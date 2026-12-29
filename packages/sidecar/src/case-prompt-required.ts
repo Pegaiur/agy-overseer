@@ -352,6 +352,7 @@ export function prepareSingleCaseRequiredSources(params: {
   readonly store: StoreHandle;
   readonly config: Readonly<Record<string, unknown>>;
   readonly runsDir?: string;
+  readonly deliveredSourceKeys?: ReadonlySet<string>;
 }): PreparedTurnRequiredBundle {
   const resolvedSources = readFrozenResolvedSources(params.config);
   if (resolvedSources.length === 0) {
@@ -365,6 +366,7 @@ export function prepareSingleCaseRequiredSources(params: {
   const items = buildCrossCaseSourceRequiredItems({
     store: params.store,
     resolvedSources,
+    deliveredSourceKeys: params.deliveredSourceKeys,
     runsDir: params.runsDir,
   });
   const res = assertRequiredArtifactsPrepared(items, { runsDir: params.runsDir });

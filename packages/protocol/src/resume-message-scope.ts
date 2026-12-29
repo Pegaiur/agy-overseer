@@ -100,8 +100,8 @@ export function resolveResumeMessageScope(
 
   const isStandbyRecovery =
     input.plan.template === 'single' &&
-    input.exitFact?.class === 'converged' &&
-    input.exitFact.reason === 'standby_ready';
+    (input.plan.retention === 'standby' ||
+      (input.exitFact?.class === 'converged' && input.exitFact.reason === 'standby_ready'));
   if (
     isBlind ||
     isSelfOnly ||

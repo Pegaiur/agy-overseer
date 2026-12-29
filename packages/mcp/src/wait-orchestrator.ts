@@ -2,6 +2,7 @@
 
 import {
   ERROR_CODES,
+  resolveRequestWaitTrackingKind,
   type CaseStatusSnapshotPort,
   type PublicErrorCode,
   type RequestSnapshotPort,
@@ -283,7 +284,13 @@ export async function runWaitOrchestrator(
           ? reqView.payload['runId']
           : undefined;
 
-    if (receiptRunId) {
+    const trackKind = resolveRequestWaitTrackingKind({
+      receipt: reqView.receipt,
+      payload: reqView.payload,
+      submittedRunId: receiptRunId,
+      submittedCaseId: reqView.caseId,
+    });
+    if (trackKind === 'run' && receiptRunId) {
       registerTarget({
         key: `run:${receiptRunId}`,
         ref: receiptRunId,

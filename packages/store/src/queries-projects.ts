@@ -16,6 +16,10 @@ import {
   type ProjectSummaryView,
   type WorkspaceView,
 } from './queries.ts';
+import {
+  queryStandbySeatsRead,
+  type StandbySeatSummary,
+} from './queries-standby.ts';
 import { mergeProjectGroupsByRoot } from './workspace-lookup.ts';
 
 export interface QueryProjectsViewOptions {
@@ -39,6 +43,7 @@ export interface ProjectsViewResult {
   readonly waitingCases?: number;
   readonly worktreeCount?: number;
   readonly worktreeBuffer?: Readonly<Record<string, unknown>>;
+  readonly standbySeats?: readonly StandbySeatSummary[];
   readonly workers?: Readonly<Record<string, unknown>>;
 }
 
@@ -187,6 +192,11 @@ export function queryProjectsView(
       }
     }
 
+    const standbySeats = queryStandbySeatsRead(db, {
+      matchSet,
+      hasEmptyProjectIdMatch,
+    });
+
     activityExtra = {
       asOf: options.now ?? new Date().toISOString(),
       activeRuns,
@@ -197,6 +207,7 @@ export function queryProjectsView(
         total: worktreeCount,
         ...(focusPath ? { focusPath } : {}),
       },
+      standbySeats,
     };
   }
 

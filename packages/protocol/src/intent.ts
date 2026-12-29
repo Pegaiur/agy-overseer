@@ -9,6 +9,12 @@ import {
   type NormalizedCaseSourceInput,
   type RawCaseSourceInput,
 } from './sources.ts';
+import {
+  STANDBY_DEFAULT_MAX_RUNS,
+  assertOptionalCaseRetention,
+  validateStandbyEligibility,
+} from './standby-policy.ts';
+import type { CaseRetention } from './turn-spec-types.ts';
 import type { EphemeralTriState } from './ui.ts';
 
 /** 顶层在跨端幂等意图比较中必须剥离的展示/会话/路径/等待字段。 */
@@ -145,6 +151,7 @@ export interface SingleDispatchRawInput {
   readonly profile?: string;
   readonly purpose?: string;
   readonly title?: string;
+  readonly retention?: CaseRetention;
   readonly maxRuns?: number;
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
@@ -174,6 +181,7 @@ export interface SingleDispatchRawInput {
 export interface NormalizedSingleDispatch {
   readonly action: 'start';
   readonly template: 'single';
+  readonly retention: CaseRetention;
   readonly maxRuns: number;
   readonly maxReworks: 0;
   readonly member: CaseMemberSpec;
@@ -589,7 +597,21 @@ export function normalizeSingleDispatch(
     ...(workerId ? { workerId } : {}),
   };
 
-  const maxRuns = input.maxRuns ?? 1;
+  const retention: CaseRetention = assertOptionalCaseRetention(input.retention) ?? 'close';
+  if (retention === 'standby') {
+    validateStandbyEligibility({
+      retention,
+      template: 'single',
+      purpose,
+      access,
+      workspaceMode,
+      memberCount: 1,
+      adapter,
+      ephemeral: ephemeralTriState === 'ephemeral',
+    });
+  }
+
+  const maxRuns = input.maxRuns ?? (retention === 'standby' ? STANDBY_DEFAULT_MAX_RUNS : 1);
   const maxAllowedRuns = options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
   if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > maxAllowedRuns) {
     throw new ContractError(
@@ -602,6 +624,7 @@ export function normalizeSingleDispatch(
   const intent = canonicalIntent({
     action: 'start',
     template: 'single',
+    ...(retention !== 'close' ? { retention } : {}),
     maxRuns,
     maxReworks: 0,
     member,
@@ -635,6 +658,7 @@ export function normalizeSingleDispatch(
   return {
     action: 'start',
     template: 'single',
+    retention,
     maxRuns,
     maxReworks: 0,
     member,

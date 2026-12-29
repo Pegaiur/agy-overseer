@@ -253,6 +253,7 @@ export interface DeliveredContextMetadata {
   readonly deliveredSourceMode?: 'default' | 'changes';
   readonly deliveredEntryPaths?: readonly string[];
   readonly deliveredPeerGuide?: boolean;
+  readonly deliveredImagePaths?: readonly string[];
   readonly deliveredOmittedImagePaths?: readonly string[];
 }
 

@@ -96,9 +96,16 @@ export const SHARED_RUN_INPUT_PROPERTIES = Object.freeze({
   workerId: Object.freeze({ type: 'string', description: 'Worker 预设槽位（与 profile 等价，优先按 query(projects, includeWorkers:true) 实时目录选择）。' }),
   purpose: Object.freeze({ type: 'string', description: '任务目的（research/review/consult 为只读，implement 为写改动）。' }),
   title: Object.freeze({ type: 'string', description: '短标题（用于看板与会话展示，盲审轮不透出给 Worker）。' }),
+  retention: Object.freeze({
+    type: 'string',
+    enum: ['close', 'standby'],
+    description:
+      '可选单席只读查询席留席策略（缺省 close 完成后闭案；standby 仅限 template="single" 且只读 access="read"、非 worktree 且生效驱动为 agy-acp/codex-gpt 且未传 ephemeral:true 时可用，默认 maxRuns=16，有效完成后落 waiting/converged/standby_ready 保留会话供多轮 delta 续问，阶段结束显式 close；越权入参 Fail-Closed 拒收，严禁静默降级）。',
+  }),
   ephemeral: Object.freeze({
     type: 'boolean',
-    description: '仅 codex-gpt 生效（ephemeral:true 与 threadId 互斥，ephemeral:false 可同传）；single 与非盲 consult 默认 true，持久续聊或 reconcile 传 false。',
+    description:
+      '仅 codex-gpt 生效（ephemeral:true 与 threadId 互斥，ephemeral:false 可同传）；普通 single（retention:"close"）与非盲 consult 默认 true，retention:"standby" 默认持久（false 且禁传 true），持久续聊或 reconcile 传 false。',
   }),
   threadId: Object.freeze({ type: 'string', description: 'Codex 持久续聊线程 ID（与 ephemeral=true 互斥）。' }),
   memoryScope: Object.freeze({ type: ['string', 'null'], description: 'Hermes 逻辑记忆隔离域（run/case/project/worker，独立盲审强制 run）。' }),
@@ -331,7 +338,7 @@ export const CASE_RESUME_PROPERTIES = Object.freeze({
     type: 'string',
     enum: ['turn', 'public', 'brief'],
     description:
-      '协调者指令作用域（仅在提供 message 时允许传入，next="publish" 禁传）：turn 仅本轮直接唤醒成员可见；public 投递给后续非盲公开链全部合资格席位（盲审与 self_only 禁传，salon 公开轮触发清旧票屏障）；brief 作为中性共同约束附加段进入新开阶段含新建盲审（不覆写 cases.brief、不污染既有盲审补卷）。省略时 salon 公开轮与非 salon 无定向非盲恢复默认 public，answer_human/定向/盲审恢复默认 turn。',
+      '协调者指令作用域（仅在提供 message 时允许传入，next="publish" 禁传）：turn 仅本轮直接唤醒成员可见；public 投递给后续非盲公开链全部合资格席位（盲审与 self_only 禁传，salon 公开轮触发清旧票屏障）；brief 作为中性共同约束附加段进入新开阶段含新建盲审（不覆写 cases.brief、不污染既有盲审补卷）。省略时 salon 公开轮与非 salon 非待命无定向非盲恢复默认 public，retention:"standby"/standby_ready/answer_human/定向/盲审恢复默认 turn。',
   }),
   historyScope: Object.freeze({
     type: 'string',
@@ -478,7 +485,7 @@ export const QUERY_TOOL_SCHEMA: CoreToolInputSchema = Object.freeze({
     }),
     cursor: Object.freeze({ type: 'string', description: '键集分页游标（适用视图：list / case_list）。' }),
     afterPostId: Object.freeze({ type: 'integer', minimum: 0, description: '增量拉取该 postId 之后的帖子（适用视图：case_detail）。' }),
-    includeActivity: Object.freeze({ type: 'boolean', description: '是否附带活跃运行/Case/工作树计数（适用视图：projects）。' }),
+    includeActivity: Object.freeze({ type: 'boolean', description: '是否附带活跃运行/Case/工作树计数及有界只读待命席清单 standbySeats（上限 8 席；适用视图：projects）。' }),
     includeWorkers: Object.freeze({ type: 'boolean', description: '是否附带 workers.json 实时能力目录快照（适用视图：projects）。' }),
   }),
   additionalProperties: false,

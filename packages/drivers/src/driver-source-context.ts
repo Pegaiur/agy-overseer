@@ -252,10 +252,18 @@ export function assembleDriverPromptAndDeliveryMeta(
     wrappedContext: wrappedExtra,
     access: context.access,
   });
-  const pendingDeliveryMeta: DeliveredContextMetadata =
-    directEntryPaths && !unified.pendingDeliveryMeta.deliveredEntryPaths
-      ? { ...unified.pendingDeliveryMeta, deliveredEntryPaths: directEntryPaths }
-      : unified.pendingDeliveryMeta;
+  const deliveredImagePaths =
+    unified.pendingDeliveryMeta.deliveredImagePaths ??
+    context.pendingDeliveryMeta?.deliveredImagePaths;
+  const pendingDeliveryMeta: DeliveredContextMetadata = {
+    ...unified.pendingDeliveryMeta,
+    ...(directEntryPaths && !unified.pendingDeliveryMeta.deliveredEntryPaths
+      ? { deliveredEntryPaths: directEntryPaths }
+      : {}),
+    ...(deliveredImagePaths && deliveredImagePaths.length > 0
+      ? { deliveredImagePaths }
+      : {}),
+  };
 
   return {
     promptText,

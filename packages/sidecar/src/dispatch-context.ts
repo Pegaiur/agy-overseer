@@ -4,7 +4,6 @@ import crypto from 'node:crypto';
 import type {
   DriverRegistryPort,
   DriverRunOutcomePort,
-  ImageAttachmentSpec,
   NormalizedSingleDispatch,
   ReviewBasis,
   RunAccess,
@@ -23,23 +22,13 @@ import {
   buildLiveReviewBasis,
   buildUnavailableReviewBasis,
   createWorktreeManager,
-  prepareCaseContext,
-  wrapSourceContextSections,
   type FrozenDeliveryRef,
   type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 import { compilePlanFromCaseDetail } from './case-advance.ts';
 import { buildMultiMemberPromptBundle } from './case-prompt.ts';
-import {
-  injectBriefDirectivesIntoSections,
-  resolveCoordinatorDirectivesForTurn,
-} from './case-prompt-directives.ts';
-import {
-  injectRequiredSectionsIntoContext,
-  prepareSingleCaseRequiredSources,
-  resolveSourceRunFromStore,
-} from './case-prompt-required.ts';
+import { resolveSourceRunFromStore } from './case-prompt-required.ts';
 
 export { resolveSourceRunFromStore };
 import {
@@ -53,6 +42,15 @@ import {
   applyLaunchTimeSessionPlan,
   computeHermesReservationMemoryKey,
 } from './session-wiring.ts';
+import {
+  prepareSingleDispatchPromptContext,
+  resolvePendingStandbyImagePaths,
+  type PreparedSinglePromptContext,
+} from './standby-context.ts';
+export {
+  prepareSingleDispatchPromptContext,
+  type PreparedSinglePromptContext,
+};
 import { resolveReuseStartWorkspaceCoords } from './workspace-coords.ts';
 import type {
   LaunchRunRequest,
@@ -142,6 +140,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
     ...(effectiveWorkerId ? { workerId: effectiveWorkerId } : {}),
     ...(resolvedMemScope !== undefined && resolvedMemScope !== null ? { memoryScope: resolvedMemScope } : {}),
     ...(plan.hermesHome ? { hermesHome: plan.hermesHome } : {}),
+    ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
     maxRuns: plan.maxRuns,
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
@@ -358,115 +357,6 @@ function readStringArray(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
   return out.length > 0 ? out : undefined;
-}
-
-export interface PreparedSinglePromptContext {
-  readonly rawPrompt: string;
-  readonly caseContextEmbeddedInRawPrompt: true;
-  readonly pendingDeliveryMeta: ReturnType<typeof prepareCaseContext>['pendingDeliveryMeta'];
-  readonly entryPaths?: readonly string[];
-  readonly scope?: readonly string[];
-  readonly imagePaths?: readonly string[];
-  readonly images?: readonly ImageAttachmentSpec[];
-  readonly skipCaseSourceRun?: boolean;
-}
-
-/**
- * 生产唯一上下文装配入口：
- * - 优先从 caseRecord.config 读取持久化的 entryPaths / imagePaths / scope；
- * - 调用 @ovsr/drivers 真实 prepareCaseContext + wrapSourceContextSections 渲染 [必读契约与入口]；
- * - 返回 rawPrompt、caseContextEmbeddedInRawPrompt: true 与待投递候选 pendingDeliveryMeta。
- */
-export function prepareSingleDispatchPromptContext(params: {
-  readonly store: StoreHandle;
-  readonly caseId: string;
-  readonly segment: number;
-  readonly brief: string;
-  readonly directivePostId?: number;
-  readonly resumeMessage?: string;
-  readonly entryPaths?: readonly string[];
-  readonly imagePaths?: readonly string[];
-  readonly scope?: readonly string[];
-  readonly runsDir?: string;
-  readonly access?: RunAccess;
-  readonly workspaceAnchor?: WorkspaceCoordAnchor;
-}): PreparedSinglePromptContext {
-  const caseDetail = params.store.queryCaseDetailAllPosts(params.caseId, { viewer: 'external' });
-  const config = caseDetail?.config ?? {};
-
-  const configEntryPaths = readStringArray(config['entryPaths']);
-  const effectiveEntryPaths = configEntryPaths ?? params.entryPaths;
-
-  const configImagePaths = readStringArray(config['imagePaths']);
-  const effectiveImagePaths = configImagePaths ?? params.imagePaths;
-
-  const configScope = readStringArray(config['scope']);
-  const effectiveScope = configScope ?? params.scope;
-
-  const prepared = prepareCaseContext({
-    caseRecord: {
-      caseId: params.caseId,
-      template: caseDetail?.template ?? 'single',
-      segment: params.segment,
-      brief: caseDetail?.brief ?? params.brief,
-      title: caseDetail?.title,
-      config,
-    },
-    scope: effectiveScope,
-    entryPaths: effectiveEntryPaths,
-    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
-    runsDir: params.runsDir,
-    ...(params.access ? { access: params.access } : {}),
-  });
-
-  const requiredBundle = prepareSingleCaseRequiredSources({
-    store: params.store,
-    config,
-    runsDir: params.runsDir,
-  });
-
-  const directiveRes = resolveCoordinatorDirectivesForTurn({
-    posts: caseDetail?.posts ?? [],
-    runDirectivePostId: params.directivePostId,
-    legacyResumeMessage: params.resumeMessage,
-    isBlindTurn: false,
-    historyVisibility: 'required_only',
-  });
-  const sectionsWithBrief = injectBriefDirectivesIntoSections(
-    prepared.sections,
-    directiveRes.briefSection,
-  );
-  const sectionsWithRequired = injectRequiredSectionsIntoContext(
-    sectionsWithBrief,
-    requiredBundle.sections,
-  );
-  const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
-  const tailInstruction =
-    directiveRes.instructionSection ||
-    (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
-  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
-  const images: readonly ImageAttachmentSpec[] | undefined =
-    effectiveImagePaths && effectiveImagePaths.length > 0
-      ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
-      : undefined;
-
-  return {
-    rawPrompt,
-    caseContextEmbeddedInRawPrompt: true,
-    pendingDeliveryMeta: {
-      ...prepared.pendingDeliveryMeta,
-      ...(directiveRes.deliveredDirectivePostIds.length > 0
-        ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
-        : {}),
-      ...(requiredBundle.deliveredSourceKeys.length > 0
-        ? { deliveredSourceKeys: requiredBundle.deliveredSourceKeys }
-        : {}),
-    },
-    ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
-    ...(effectiveScope ? { scope: effectiveScope } : {}),
-    ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
-    ...(images ? { images } : {}),
-  };
 }
 
 export interface FinalizeDeliveryArtifactsResult {
@@ -722,10 +612,27 @@ export async function prepareRunBeforeDriverStart(params: {
       limit: 1,
     });
     const configImgs = readStringArray(caseDetail?.config['imagePaths']);
-    const hasCandidateImages = Boolean(
-      (configImgs && configImgs.length > 0) ||
-        (effectiveReq.imagePaths && effectiveReq.imagePaths.length > 0),
-    );
+    const rawCandidateImages =
+      configImgs && configImgs.length > 0 ? configImgs : effectiveReq.imagePaths;
+    const isStandbyDelta =
+      !effectiveReq.isMultiMember &&
+      caseDetail?.config['retention'] === 'standby' &&
+      effectiveReq.contextMode === 'delta' &&
+      Boolean(effectiveReq.resumedFromRunId);
+    const pendingCandidateImages = isStandbyDelta
+      ? resolvePendingStandbyImagePaths({
+          store,
+          caseId: effectiveReq.caseId,
+          memberId: effectiveReq.memberId,
+          candidateImagePaths: rawCandidateImages,
+          contextMode: effectiveReq.contextMode,
+          resumedFromRunId: effectiveReq.resumedFromRunId,
+        })
+      : rawCandidateImages;
+    if (isStandbyDelta && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {
+      effectiveReq = { ...effectiveReq, imagePaths: undefined };
+    }
+    const hasCandidateImages = Boolean(pendingCandidateImages && pendingCandidateImages.length > 0);
     const capGate = await applyPreStartCapabilityGate({
       req: effectiveReq,
       drivers,
@@ -765,6 +672,8 @@ export async function prepareRunBeforeDriverStart(params: {
     const preparedPrompt = prepareSingleDispatchPromptContext({
       store,
       caseId: effectiveReq.caseId,
+      runId: effectiveReq.runId,
+      memberId: effectiveReq.memberId,
       segment: effectiveReq.segment,
       brief: effectiveReq.brief,
       directivePostId: effectiveReq.directivePostId,
@@ -774,7 +683,11 @@ export async function prepareRunBeforeDriverStart(params: {
       scope: effectiveReq.scope,
       runsDir,
       access: effectiveReq.access,
+      supportsImages: capGate.supportsImages,
       workspaceAnchor,
+      contextMode: effectiveReq.contextMode,
+      resumedFromRunId: effectiveReq.resumedFromRunId,
+      sessionResetReason: effectiveReq.sessionResetReason,
     });
     return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
   } catch (err) {

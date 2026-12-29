@@ -130,15 +130,14 @@ export async function handleMultiTemplateCaseStart(params: {
     template,
     brief: typeof input['brief'] === 'string' ? input['brief'] : '',
     title: asOptStr(input['title']),
+    purpose: asOptStr(input['purpose']),
     members,
     config:
       input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
         ? (input['config'] as Record<string, unknown>)
         : undefined,
-    protocolVersion:
-      input['protocolVersion'] === null
-        ? null
-        : asOptNum(input['protocolVersion']),
+    protocolVersion: input['protocolVersion'] === null ? null : asOptNum(input['protocolVersion']),
+    retention: asOptStr(input['retention']) as RawCasePlanInput['retention'],
     maxRuns: asOptNum(input['maxRuns']),
     maxReworks: asOptNum(input['maxReworks']),
     startMode: asOptStr(input['startMode']) as RawCasePlanInput['startMode'],
@@ -178,11 +177,16 @@ export async function handleMultiTemplateCaseStart(params: {
     template === 'review_loop'
       ? true
       : (asOptBool(rawConfigObj?.['independentReview']) ?? asOptBool(input['independentReview']) ?? false);
+  const effectiveRetention =
+    (asOptStr(rawConfigObj?.['retention']) ?? asOptStr(input['retention'])) as
+      | RawCasePlanInput['retention']
+      | undefined;
   const computedCodexDefEph =
     explicitCodexDefEph !== undefined
       ? explicitCodexDefEph
       : shouldPersistCodexDefaultEphemeral({
           template,
+          retention: effectiveRetention,
           independentReview: effectiveIndependentReview,
           ephemeral: asOptBool(input['ephemeral']),
           threadId: asOptStr(input['threadId']),
@@ -238,6 +242,10 @@ export async function handleMultiTemplateCaseStart(params: {
       isLegacyCompatibleCanonicalIntent(storedIntent, replayCompiled.canonicalIntent)
     ) {
       const r = existingReq.receipt;
+      const replayRetention =
+        r['retention'] === 'standby' || existingReq.payload['retention'] === 'standby'
+          ? ('standby' as const)
+          : undefined;
       return {
         accepted: true,
         requestId,
@@ -246,6 +254,7 @@ export async function handleMultiTemplateCaseStart(params: {
         revision: Number(r['revision'] ?? 1),
         segment: Number(r['segment'] ?? 1),
         waitId: String(r['waitId'] ?? `${existingReq.caseId}.s1`),
+        ...(replayRetention ? { retention: replayRetention } : {}),
         ...(typeof r['runId'] === 'string' ? { runId: r['runId'] } : {}),
         runIds: Array.isArray(r['runIds']) ? (r['runIds'] as string[]) : [],
         solicitPostId: typeof r['solicitPostId'] === 'number' ? r['solicitPostId'] : null,
@@ -431,7 +440,7 @@ export async function handleMultiTemplateCaseStart(params: {
   }
 
   // 统一消费单源首轮 CompiledTurnSpec 计算初始成员 Codex 临时策略与 Hermes 零磁盘 memoryKey
-  const initialSpec = compileInitialTurnSpec(compiled);
+  const initialSpec = compileInitialTurnSpec(compiled, { retention: compiled.retention });
   const initialStage = initialSpec.stage;
   const initialBlind = initialSpec.blindIsolated;
   const caseId = `case-${crypto.randomUUID()}`;
@@ -446,6 +455,7 @@ export async function handleMultiTemplateCaseStart(params: {
       member: m,
       memberId: m.id,
       access: initialSpec.access,
+      retention: compiled.retention,
       turnContext: { stage: initialStage },
       solicitIndependentReview: initialStage === 'consult' ? initialBlind : undefined,
       caseEphemeral: planInput.ephemeral,
