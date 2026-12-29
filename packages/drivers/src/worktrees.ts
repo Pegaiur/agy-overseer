@@ -43,6 +43,7 @@ import {
 } from './worktree-diff-parse.ts';
 import {
   execGitManaged,
+  readBoundedFileBytesSync,
   resolveAnchoredRunArchiveDir,
   writeAtomicArchiveFile as writeAtomicFile,
 } from './worktree-git-exec.ts';
@@ -623,12 +624,11 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
       }
       if (!st.isFile() || st.isSymbolicLink()) continue;
 
-      const rawBytes = fs.readFileSync(absSrc);
-      const originalBytes = rawBytes.length;
-      const truncated = originalBytes > MAX_FROZEN_ADDED_FILE_BYTES;
-      const toWrite = truncated ? rawBytes.subarray(0, MAX_FROZEN_ADDED_FILE_BYTES) : rawBytes;
+      const bounded = readBoundedFileBytesSync(absSrc, MAX_FROZEN_ADDED_FILE_BYTES);
+      const originalBytes = st.size;
+      const truncated = bounded.truncated || originalBytes > MAX_FROZEN_ADDED_FILE_BYTES;
       const frozenPath = path.join(runDir, 'added', ...relPath.split('/'));
-      writeAtomicFile(frozenPath, toWrite);
+      writeAtomicFile(frozenPath, bounded.bytes);
       addedFiles.push({
         path: relPath,
         frozenPath,
@@ -660,6 +660,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
     for (const relPath of afterCandidates) {
       if (afterImages.length >= MAX_IMAGE_ATTACHMENTS) break;
       const absSrc = path.resolve(realWtPath, relPath);
+      if (!isWithinRootWin(absSrc, realWtPath)) continue;
       let st: fs.Stats;
       try {
         st = fs.lstatSync(absSrc);
@@ -726,12 +727,12 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
     readonly worktreePath: string;
     readonly force?: boolean;
     readonly gitExe?: string;
-  }): Promise<void> => {
+  }): Promise<GitExecResult> => {
     const gitExe = getGitExe(input.gitExe);
     const args = input.force
       ? ['worktree', 'remove', '--force', input.worktreePath]
       : ['worktree', 'remove', input.worktreePath];
-    await execGit(input.repoCwd, args, { gitExe, timeoutMs: gitTimeoutMs });
+    return await execGit(input.repoCwd, args, { gitExe, timeoutMs: gitTimeoutMs });
   };
 
   return {

@@ -169,6 +169,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
   let promptStopReason: string | null = null;
   let promptError: Error | null = null;
   let onStartedFailed = false;
+  let onStartedInvoked = false;
   let deliveryUnconfirmed = false;
   let endTurnLatched = false;
   let stopPromise: Promise<StopEvidence | null> | null = null;
@@ -621,6 +622,7 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
 
           const writeStateAfterRace = (): PromptWriteState => promptWriteState;
           if ((writeStateAfterRace() === 'confirmed' && !isChildDeadOrEof()) || promptTerminalReceived) {
+            onStartedInvoked = true;
             try {
               await options.hooks?.onStarted?.({
                 activityText: 'prompt_sent',
@@ -671,8 +673,8 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       resolveWriteAbort();
     }
 
-    const deliveryConfirmed = promptWriteState === 'confirmed' || promptTerminalReceived;
-    const finalBinding = buildBaseSessionBinding(deliveryConfirmed && !onStartedFailed);
+    const includeDeliveredMeta = (onStartedInvoked && !onStartedFailed) || promptTerminalReceived;
+    const finalBinding = buildBaseSessionBinding(includeDeliveredMeta);
     const extras = options.collectResultExtras?.();
     const mergedWarnings = mergeAcpResultWarnings(extras?.['warnings'], [
       ...sessionState.configWarnings,
@@ -713,7 +715,20 @@ export function startAcpLifecycle(options: AcpLifecycleOptions): DriverRunHandle
       try {
         await options.onFinalCleanup(lastStopEvidence, settled);
       } catch {
-        // 清理异常由回调自行披露
+        // 清理异常仅记录脱敏告警码，避免泄漏本机路径或堆栈
+        if (!transportWarnings.includes('final_cleanup_failed')) {
+          transportWarnings.push('final_cleanup_failed');
+        }
+        const updatedWarnings = mergeAcpResultWarnings(outcome.result?.['warnings'], transportWarnings);
+        if (updatedWarnings) {
+          return {
+            ...outcome,
+            result: {
+              ...(outcome.result ?? {}),
+              warnings: updatedWarnings,
+            },
+          };
+        }
       }
     }
 

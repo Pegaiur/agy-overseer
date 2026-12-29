@@ -10,6 +10,7 @@ import {
   type WorktreeFilesManifest,
 } from '@ovsr/protocol';
 import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
+import { resolveAnchoredRunArchiveDirReadOnly } from './run-archive-path.ts';
 import {
   assertSafeGitRelPath,
   extractDiffSectionPaths,
@@ -119,32 +120,17 @@ export interface FailedChangesArchive {
 function resolveAnchoredRunDir(
   runsDir: string,
   runId: string,
+  platform: NodeJS.Platform,
 ): { readonly ok: true; readonly realRunsDir: string; readonly expectedRunDir: string } | FailedChangesArchive {
-  const rawRunId = typeof runId === 'string' ? runId.trim() : '';
-  if (rawRunId.length === 0 || rawRunId === '.' || rawRunId === '..' || /[\\/\x00]/.test(rawRunId)) {
-    return { ok: false, reason: 'invalid_archive_path', message: `非法 runId：${JSON.stringify(runId)}` };
+  const res = resolveAnchoredRunArchiveDirReadOnly(runsDir, runId, platform);
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.code === 'escape' ? 'changes_archive_escape' : 'invalid_archive_path',
+      message: res.message,
+    };
   }
-  const realRunsDir = realpathSafe(runsDir);
-  // 基于可信 realRunsDir 构造预期物理路径（绝不对预期叶目录先 realpathSafe，防止 Junction/Symlink 跨 Run 串用）
-  const expectedRunDir = path.join(realRunsDir, rawRunId);
-  if (fs.existsSync(expectedRunDir)) {
-    try {
-      if (fs.lstatSync(expectedRunDir).isSymbolicLink()) {
-        return { ok: false, reason: 'changes_archive_escape', message: 'runDir 不得为符号链接或 Junction。' };
-      }
-    } catch {
-      // 交由 realpathSafe 兜底
-    }
-  }
-  const runDir = realpathSafe(expectedRunDir);
-  if (
-    !isWithinRootWin(runDir, realRunsDir) ||
-    foldPathKey(runDir) !== foldPathKey(expectedRunDir) ||
-    foldPathKey(runDir) === foldPathKey(realRunsDir)
-  ) {
-    return { ok: false, reason: 'invalid_archive_path', message: '归档路径逃逸或指向非预期 Run 目录。' };
-  }
-  return { ok: true, realRunsDir, expectedRunDir };
+  return { ok: true, realRunsDir: res.realRunsDir, expectedRunDir: res.expectedRunDir };
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -166,6 +152,7 @@ function isValidScopeGapItem(item: unknown): boolean {
 function readAnchoredFrozenManifest(
   expectedRunDir: string,
   requireAddedFiles: boolean,
+  platform: NodeJS.Platform,
 ): { readonly ok: true; readonly manifest: WorktreeFilesManifest } | FailedChangesArchive {
   const filesPath = path.join(expectedRunDir, 'files.json');
   let lstat: fs.Stats;
@@ -178,7 +165,7 @@ function readAnchoredFrozenManifest(
     return { ok: false, reason: 'changes_archive_unreadable', message: `无法读取 files.json：${err instanceof Error ? err.message : String(err)}` };
   }
   const realFilesPath = realpathSafe(filesPath);
-  if (lstat.isSymbolicLink() || foldPathKey(realFilesPath) !== foldPathKey(filesPath)) {
+  if (lstat.isSymbolicLink() || foldPathKey(realFilesPath, platform) !== foldPathKey(filesPath, platform)) {
     return { ok: false, reason: 'changes_archive_escape', message: 'files.json 符号链接逃逸出预期 runDir。' };
   }
   let manifestText: string;
@@ -252,29 +239,47 @@ export function loadFrozenChangesSections(input: {
   readonly runId: string;
   readonly omitPatchBody?: boolean;
   readonly allowEmptyWorktree?: boolean;
+  readonly platform?: NodeJS.Platform;
 }): ParsedChangesArchive | FailedChangesArchive {
-  const anchored = resolveAnchoredRunDir(input.runsDir, input.runId);
+  const platform = input.platform ?? process.platform;
+  const anchored = resolveAnchoredRunDir(input.runsDir, input.runId, platform);
   if (!anchored.ok) return anchored;
   const { expectedRunDir } = anchored;
 
   const diffPath = path.join(expectedRunDir, 'diff.patch');
   const expectedAddedRoot = path.join(expectedRunDir, 'added');
-  const manifestLoaded = readAnchoredFrozenManifest(expectedRunDir, true);
+  const manifestLoaded = readAnchoredFrozenManifest(expectedRunDir, true, platform);
   if (!manifestLoaded.ok) return manifestLoaded;
   const manifest = manifestLoaded.manifest;
 
-  if (!fs.existsSync(diffPath)) {
-    return { ok: false, reason: 'changes_archive_missing', message: '缺少必要的 changes 归档文件（files.json 或 diff.patch）。' };
+  let diffLstat: fs.Stats;
+  try {
+    diffLstat = fs.lstatSync(diffPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { ok: false, reason: 'changes_archive_missing', message: '缺少必要的 changes 归档文件（files.json 或 diff.patch）。' };
+    }
+    return { ok: false, reason: 'changes_diff_unreadable', message: `无法读取 diff.patch：${err instanceof Error ? err.message : String(err)}` };
   }
-
-  // 严格锚定 diff.patch 与 added/ 的物理路径位于 expectedRunDir 内（拦截符号链接/Junction 跨 Run 串读）
+  // 严格使用 lstatSync 拦截悬空或越界符号链接，防止逃逸
+  if (diffLstat.isSymbolicLink()) {
+    return { ok: false, reason: 'changes_archive_escape', message: 'diff.patch 不得为符号链接或逃逸出预期 runDir。' };
+  }
   const realDiffPath = realpathSafe(diffPath);
-  if (foldPathKey(realDiffPath) !== foldPathKey(diffPath)) {
+  if (foldPathKey(realDiffPath, platform) !== foldPathKey(diffPath, platform)) {
     return { ok: false, reason: 'changes_archive_escape', message: 'files.json 或 diff.patch 符号链接逃逸出预期 runDir。' };
   }
-  if (fs.existsSync(expectedAddedRoot)) {
-    if (fs.lstatSync(expectedAddedRoot).isSymbolicLink() || foldPathKey(realpathSafe(expectedAddedRoot)) !== foldPathKey(expectedAddedRoot)) {
+  try {
+    const addedLstat = fs.lstatSync(expectedAddedRoot);
+    if (
+      addedLstat.isSymbolicLink() ||
+      foldPathKey(realpathSafe(expectedAddedRoot), platform) !== foldPathKey(expectedAddedRoot, platform)
+    ) {
       return { ok: false, reason: 'changes_archive_escape', message: 'added 目录不得为符号链接或偏离预期 runDir/added。' };
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return { ok: false, reason: 'changes_archive_escape', message: '无法核验 added 目录安全性。' };
     }
   }
 
@@ -313,7 +318,7 @@ export function loadFrozenChangesSections(input: {
     const realFrozen = realpathSafe(entry.frozenPath);
     if (
       !isWithinRootWin(realFrozen, expectedAddedRoot) ||
-      foldPathKey(realFrozen) !== foldPathKey(expectedFrozen)
+      foldPathKey(realFrozen, platform) !== foldPathKey(expectedFrozen, platform)
     ) {
       return {
         ok: false,
@@ -579,11 +584,13 @@ export interface GptDefaultManifestResult {
 export function loadFrozenManifestForGptDefault(input: {
   readonly runsDir: string | undefined;
   readonly runId: string;
+  readonly platform?: NodeJS.Platform;
 }): GptDefaultManifestResult {
   if (!input.runsDir) return { status: 'missing', gaps: [] };
-  const anchored = resolveAnchoredRunDir(input.runsDir, input.runId);
+  const platform = input.platform ?? process.platform;
+  const anchored = resolveAnchoredRunDir(input.runsDir, input.runId, platform);
   if (!anchored.ok) return { status: 'invalid', gaps: [anchored.message] };
-  const loaded = readAnchoredFrozenManifest(anchored.expectedRunDir, false);
+  const loaded = readAnchoredFrozenManifest(anchored.expectedRunDir, false, platform);
   if (!loaded.ok) {
     return loaded.reason === 'changes_archive_missing'
       ? { status: 'missing', gaps: [] }
@@ -603,11 +610,13 @@ export function loadFrozenManifestForGptDefault(input: {
 export function tryLoadGptDefaultArchiveFallback(input: {
   readonly runsDir: string | undefined;
   readonly runId: string;
+  readonly platform?: NodeJS.Platform;
 }): GptDefaultFallbackResult {
   if (!input.runsDir) return { ok: false };
   const loaded = loadFrozenChangesSections({
     runsDir: input.runsDir,
     runId: input.runId,
+    platform: input.platform,
   });
   if (!loaded.ok) return { ok: false };
   const hasValidDelta =

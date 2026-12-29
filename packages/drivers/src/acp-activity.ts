@@ -155,10 +155,8 @@ export function shouldResetAcpPermissionDenials(
     nonEmptyString(update['name']) ??
     nonEmptyString(update['toolName']) ??
     nonEmptyString(update['title']);
-  if (id !== null) {
-    return toolCallMetaById ? toolCallMetaById.has(id) || id.length > 0 : true;
-  }
-  return name !== null;
+  const knownToolCall = id !== null && (toolCallMetaById ? toolCallMetaById.has(id) : true);
+  return knownToolCall || name !== null;
 }
 
 /** 判定 ACP session/update 是否属于配置项更新（兼容数组态与平铺态，排除工具调用更新）。 */
@@ -440,12 +438,13 @@ export function dispatchAcpSessionNotification(params: {
       title: update['title'] ?? update['name'],
       status: update['status'],
     });
-    upsertToolCallMeta(params.toolCallMetaById, update, MAX_TOOL_EVENTS, payload['_meta']);
-    if (
+    // 须在 upsertToolCallMeta 之前判定，避免未知孤儿 tool_call_update 自写入后误清零连续拒绝计数
+    const shouldReset =
       params.expectedSessionId !== null &&
       notifSessionId === params.expectedSessionId &&
-      shouldResetAcpPermissionDenials(updateType, update, params.toolCallMetaById)
-    ) {
+      shouldResetAcpPermissionDenials(updateType, update, params.toolCallMetaById);
+    upsertToolCallMeta(params.toolCallMetaById, update, MAX_TOOL_EVENTS, payload['_meta']);
+    if (shouldReset) {
       resetAcpPermissionConsecutiveDenials(params.permissionTracker);
     }
     params.activity.recordToolEvent(updateType, update, params.toolEvents);
