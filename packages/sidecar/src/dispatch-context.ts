@@ -15,7 +15,7 @@ import type {
   WorktreeAttachment,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { ContractError, ERROR_CODES, isV6WorkerCaseConfig } from '@ovsr/protocol';
 import { foldPathKey } from '@ovsr/platform';
 import {
   REQUIRED_ARTIFACT_TOO_LARGE_REASON,
@@ -47,6 +47,10 @@ import {
   resolvePendingStandbyImagePaths,
   type PreparedSinglePromptContext,
 } from './standby-context.ts';
+import {
+  prepareV6WorkerPromptContext,
+  resolvePendingV6WorkerImagePaths,
+} from './worker-context.ts';
 export {
   prepareSingleDispatchPromptContext,
   type PreparedSinglePromptContext,
@@ -614,22 +618,38 @@ export async function prepareRunBeforeDriverStart(params: {
     const configImgs = readStringArray(caseDetail?.config['imagePaths']);
     const rawCandidateImages =
       configImgs && configImgs.length > 0 ? configImgs : effectiveReq.imagePaths;
+    const isV6Worker = isV6WorkerCaseConfig(caseDetail?.config);
     const isStandbyDelta =
       !effectiveReq.isMultiMember &&
+      !isV6Worker &&
       caseDetail?.config['retention'] === 'standby' &&
       effectiveReq.contextMode === 'delta' &&
       Boolean(effectiveReq.resumedFromRunId);
-    const pendingCandidateImages = isStandbyDelta
-      ? resolvePendingStandbyImagePaths({
+    const isV6WorkerDelta =
+      !effectiveReq.isMultiMember &&
+      isV6Worker &&
+      effectiveReq.contextMode === 'delta' &&
+      Boolean(effectiveReq.resumedFromRunId);
+    const pendingCandidateImages = isV6WorkerDelta
+      ? resolvePendingV6WorkerImagePaths({
           store,
-          caseId: effectiveReq.caseId,
+          workerId: effectiveReq.caseId,
           memberId: effectiveReq.memberId,
           candidateImagePaths: rawCandidateImages,
           contextMode: effectiveReq.contextMode,
           resumedFromRunId: effectiveReq.resumedFromRunId,
         })
-      : rawCandidateImages;
-    if (isStandbyDelta && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {
+      : isStandbyDelta
+        ? resolvePendingStandbyImagePaths({
+            store,
+            caseId: effectiveReq.caseId,
+            memberId: effectiveReq.memberId,
+            candidateImagePaths: rawCandidateImages,
+            contextMode: effectiveReq.contextMode,
+            resumedFromRunId: effectiveReq.resumedFromRunId,
+          })
+        : rawCandidateImages;
+    if ((isStandbyDelta || isV6WorkerDelta) && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {
       effectiveReq = { ...effectiveReq, imagePaths: undefined };
     }
     const hasCandidateImages = Boolean(pendingCandidateImages && pendingCandidateImages.length > 0);
@@ -667,6 +687,33 @@ export async function prepareRunBeforeDriverStart(params: {
         workspaceAnchor,
       });
       return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
+    }
+
+    if (isV6Worker) {
+      const fullWorkerDetail = store.queryCaseDetailAllPosts(effectiveReq.caseId, {
+        viewer: 'external',
+      });
+      if (fullWorkerDetail) {
+        const preparedPrompt = prepareV6WorkerPromptContext({
+          store,
+          caseDetail: fullWorkerDetail,
+          runId: effectiveReq.runId,
+          memberId: effectiveReq.memberId,
+          segment: effectiveReq.segment,
+          brief: effectiveReq.brief,
+          entryPaths: effectiveReq.entryPaths,
+          imagePaths: effectiveReq.imagePaths,
+          scope: effectiveReq.scope,
+          runsDir,
+          access: effectiveReq.access,
+          supportsImages: capGate.supportsImages,
+          workspaceAnchor,
+          contextMode: effectiveReq.contextMode,
+          resumedFromRunId: effectiveReq.resumedFromRunId,
+          sessionResetReason: effectiveReq.sessionResetReason,
+        });
+        return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
+      }
     }
 
     const preparedPrompt = prepareSingleDispatchPromptContext({

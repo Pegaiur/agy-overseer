@@ -1,10 +1,11 @@
 // packages/sidecar/src/case-advance-history.ts — 多代理帖子历史读取、圆桌席位/轮次推导与同伴失败锚点归并（纯函数）
 
-import type {
-  OvsrActionParseResult,
-  PeerActionFailureSample,
-  SalonRoundReplyRecord,
-  TurnVia,
+import {
+  isMessageClearingControlPost,
+  type OvsrActionParseResult,
+  type PeerActionFailureSample,
+  type SalonRoundReplyRecord,
+  type TurnVia,
 } from '@ovsr/protocol';
 import type { PostView } from '@ovsr/store';
 
@@ -18,21 +19,20 @@ export function parseReplyPostAction(post: PostView): OvsrActionParseResult {
 
 /**
  * 判断帖子是否构成 salon 新公共裁决清票屏障：
- * 仅含非空正文且生效作用域为 'public' 或 'brief' 的 control(resume) 帖清旧票；
- * 普通恢复（无 message 或 messageScope === 'turn'）维持既有保票行为。
+ * 优先复用协议单源 isMessageClearingControlPost（兼容 V6 control(step) 非空 message 与 V5 control(resume) public/brief）；
+ * 并保留历史仅写入 payload.plan.messageScope 的旧控制帖兼容。
  */
 export function isSalonVoteBarrierControlPost(post: PostView): boolean {
-  if (post.kind !== 'control') return false;
-  if (post.payload['action'] !== 'resume') return false;
+  if (isMessageClearingControlPost(post)) return true;
+  if (post.kind !== 'control' || post.payload['action'] !== 'resume') return false;
   const msg = post.payload['message'];
   if (typeof msg !== 'string' || msg.trim().length === 0) return false;
-  const rawScope = post.payload['messageScope'];
   const planObj =
     post.payload['plan'] && typeof post.payload['plan'] === 'object' && !Array.isArray(post.payload['plan'])
       ? (post.payload['plan'] as Record<string, unknown>)
       : undefined;
-  const effectiveScope = rawScope ?? planObj?.['messageScope'];
-  return effectiveScope === 'public' || effectiveScope === 'brief';
+  const planScope = planObj?.['messageScope'];
+  return planScope === 'public' || planScope === 'brief';
 }
 
 /** 提取帖子列表中最新一条 salon 新公共裁决清票屏障的 postId 与 segment（无则返回 null）。 */
@@ -89,11 +89,11 @@ export function extractSalonHistory(posts: readonly PostView[]): SalonRoundReply
   return history;
 }
 
-/** 按当前段/征询帖过滤延迟记录的直连失败条目（保留 askerMemberIds/questionPostIds/sourceRunId 完整锚点）。 */
+/** 按当前段/征询帖过滤延迟记录的直连失败条目（保留 askerMemberIds/questionPostIds/sourceRunId 完整锚点；solicitPostId 为 null/undefined 时严格按当前 segment 匹配防跨段复活）。 */
 export function filterScopedPeerFailures(
   raw: unknown,
   segment: number,
-  solicitPostId: number,
+  solicitPostId?: number | null,
 ): readonly PeerActionFailureSample[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: PeerActionFailureSample[] = [];
@@ -105,7 +105,9 @@ export function filterScopedPeerFailures(
       const reason = typeof obj['reason'] === 'string' ? obj['reason'] : null;
       const seg = typeof obj['segment'] === 'number' ? obj['segment'] : null;
       const qId = typeof obj['solicitPostId'] === 'number' ? obj['solicitPostId'] : null;
-      if (reason && (seg === segment || (qId !== null && qId === solicitPostId))) {
+      const matchesSolicit =
+        typeof solicitPostId === 'number' && Number.isSafeInteger(solicitPostId) && qId !== null && qId === solicitPostId;
+      if (reason && (seg === segment || matchesSolicit)) {
         const askers = Array.isArray(obj['askerMemberIds'])
           ? (obj['askerMemberIds'] as unknown[]).filter(
               (x): x is string => typeof x === 'string' && x.length > 0,

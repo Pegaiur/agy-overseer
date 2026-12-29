@@ -4,6 +4,7 @@ import {
   buildProtocolExitFact,
   decideReworkSettlement,
   evaluateWriteDelivery,
+  parseV6WorkerConfig,
   sanitizeInteractionSummary,
   type ProtocolTurnContext,
   type TerminalRunStatus,
@@ -244,8 +245,11 @@ export function buildSingleTemplateSettlementPlan(
         };
       }
 
+      const v6Worker = parseV6WorkerConfig(ctx.caseDetail.config['v6']);
       const isStandbyRetention =
-        ctx.plan.retention === 'standby' || ctx.caseDetail.config['retention'] === 'standby';
+        v6Worker !== null
+          ? !v6Worker.turnRetireOnClean
+          : ctx.plan.retention === 'standby' || ctx.caseDetail.config['retention'] === 'standby';
       if (isStandbyRetention) {
         return {
           transitionToWaiting: {

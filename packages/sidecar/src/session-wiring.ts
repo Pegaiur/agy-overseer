@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import {
   CODEX_ADAPTER_ID,
+  parseV6WorkerConfig,
   resolveCodexEphemeralPolicy,
   type CaseRetention,
   type CompiledCaseMember,
@@ -92,6 +93,7 @@ export function prepareReservationSessionAndKeys(params: {
   readonly publishingSelectedRunIds?: ReadonlySet<string>;
 }): {
   readonly runId: string;
+  readonly workerInstanceId: string | null;
   readonly sessionKey: string | null;
   readonly pendingThreadId: string | null;
   readonly memoryKey: string | null;
@@ -100,6 +102,8 @@ export function prepareReservationSessionAndKeys(params: {
 } {
   const { store, caseDetail, member, turnContext, independentBlind } = params;
   const runId = `run-${crypto.randomUUID()}`;
+  const isBorrowedPersistentWorker = member.seatKind === 'borrowed';
+  const memberWorkerInstanceId = nonEmpty(member.workerInstanceId);
 
   const syntheticTrigger: PostView | undefined = params.triggerPostPayload
     ? {
@@ -126,9 +130,11 @@ export function prepareReservationSessionAndKeys(params: {
     ...(params.explicitReviewRetry ? { explicitReviewRetry: true } : {}),
     turnContext,
   };
-  // 保留成员级冻结持久/临时意愿到第 2 轮及以后（含建案时声明了初始 member.threadId 的成员，绝不被 Case 级 codexDefaultEphemeral 翻转为临时）
+  // 保留成员级冻结持久/临时意愿到第 2 轮及以后（含建案时声明了初始 member.threadId 的成员与借入持久 Worker，绝不被 Case 级 codexDefaultEphemeral 翻转为临时）
   if (member.adapter === CODEX_ADAPTER_ID && mergedInput['ephemeral'] === undefined) {
-    if (member.ephemeralTriState === 'ephemeral') {
+    if (isBorrowedPersistentWorker) {
+      mergedInput['ephemeral'] = false;
+    } else if (member.ephemeralTriState === 'ephemeral') {
       mergedInput['ephemeral'] = true;
     } else if (member.ephemeralTriState === 'persistent' || Boolean(nonEmpty(member.threadId))) {
       mergedInput['ephemeral'] = false;
@@ -145,11 +151,16 @@ export function prepareReservationSessionAndKeys(params: {
         : undefined;
     const presetMemoryScope =
       typeof memberSnap?.['memoryScope'] === 'string' ? memberSnap['memoryScope'] : null;
+    const rawSeat = caseDetail.members.find(
+      (item) => item && typeof item === 'object' && (item as Record<string, unknown>)['id'] === member.id,
+    ) as Record<string, unknown> | undefined;
+    const seatExplicitMemoryKey = nonEmpty(rawSeat?.['explicitMemoryKey']);
     const rawExplicitCandidate = member.memoryKey ?? params.priorFallbackMemoryKey;
     const nonDerivedExplicitMemKey =
-      typeof rawExplicitCandidate === 'string' && !rawExplicitCandidate.trim().startsWith('hermes:')
+      seatExplicitMemoryKey ??
+      (typeof rawExplicitCandidate === 'string' && !rawExplicitCandidate.trim().startsWith('hermes:')
         ? rawExplicitCandidate
-        : null;
+        : null);
     const hm = computeHermesReservationMemoryKey({
       runId,
       adapter: member.adapter,
@@ -166,6 +177,7 @@ export function prepareReservationSessionAndKeys(params: {
     });
     return {
       runId,
+      workerInstanceId: memberWorkerInstanceId,
       sessionKey: forceIsolatedMemory ? null : (member.sessionKey ?? params.priorFallbackSessionKey ?? null),
       pendingThreadId: null,
       memoryKey: hm.memoryKey,
@@ -190,6 +202,9 @@ export function prepareReservationSessionAndKeys(params: {
       adapter: member.adapter,
       access: params.access,
       purpose: params.purpose,
+      workerInstanceId: memberWorkerInstanceId,
+      slotIndex: member.slotIndex,
+      isBorrowedPersistentWorker,
       model: member.model,
       thoughtLevel: member.thoughtLevel,
       mode: member.mode,
@@ -218,6 +233,7 @@ export function prepareReservationSessionAndKeys(params: {
 
     return {
       runId,
+      workerInstanceId: memberWorkerInstanceId,
       sessionKey: reuse.sessionKey,
       pendingThreadId: reuse.pendingThreadId,
       memoryKey: member.memoryKey ?? params.priorFallbackMemoryKey ?? null,
@@ -228,6 +244,7 @@ export function prepareReservationSessionAndKeys(params: {
 
   return {
     runId,
+    workerInstanceId: memberWorkerInstanceId,
     sessionKey: member.sessionKey ?? params.priorFallbackSessionKey ?? null,
     pendingThreadId: null,
     memoryKey: member.memoryKey ?? params.priorFallbackMemoryKey ?? null,
@@ -264,12 +281,37 @@ export function applyLaunchTimeSessionPlan(params: {
     return { effectiveReq: req, sessionPlan: null };
   }
 
-  // 普通 single 模板的 AGY 保留原样兼容 Wave 2 测试；single + standby 纳入自动复用规划
+  // 普通 single 模板的 AGY 保留原样兼容 Wave 2 测试；single + standby 与 V6 持久/续问 Worker 纳入自动复用规划
+  const v6Worker = parseV6WorkerConfig(caseDetail.config['v6']);
+  const isV6WorkerPersistentAuto =
+    v6Worker !== null && (v6Worker.keep === true || req.segment > 1);
   const isStandbySingle =
     caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
-  if (req.adapter === 'agy-acp' && caseDetail.template === 'single' && !isStandbySingle) {
+  if (
+    req.adapter === 'agy-acp' &&
+    caseDetail.template === 'single' &&
+    !isStandbySingle &&
+    !isV6WorkerPersistentAuto
+  ) {
     return { effectiveReq: req, sessionPlan: null };
   }
+
+  const rawMember = caseDetail.members.find((m) => m['id'] === req.memberId);
+  const resolvedWorkerInstanceId =
+    nonEmpty(req.workerInstanceId) ??
+    nonEmpty(runDetail.execution['workerInstanceId']) ??
+    nonEmpty(rawMember?.['workerInstanceId']) ??
+    (v6Worker ? caseDetail.caseId : null);
+  const resolvedSlotIndex =
+    typeof req.memberSlot === 'number' && Number.isSafeInteger(req.memberSlot) && req.memberSlot >= 1
+      ? req.memberSlot
+      : typeof rawMember?.['slotIndex'] === 'number' &&
+          Number.isSafeInteger(rawMember['slotIndex']) &&
+          (rawMember['slotIndex'] as number) >= 1
+        ? (rawMember['slotIndex'] as number)
+        : undefined;
+  const isBorrowedPersistentWorker =
+    rawMember?.['seatKind'] === 'borrowed' && resolvedWorkerInstanceId !== null;
 
   const sessionPlan = planMemberSessionReuse({
     phase: 'launch',
@@ -280,14 +322,23 @@ export function applyLaunchTimeSessionPlan(params: {
     adapter: req.adapter,
     access: req.access,
     purpose: req.purpose,
+    workerInstanceId: resolvedWorkerInstanceId,
+    slotIndex: resolvedSlotIndex,
+    isBorrowedPersistentWorker,
     model: req.model ?? nonEmpty(runDetail.execution['model']),
-    thoughtLevel: req.thoughtLevel ?? nonEmpty(runDetail.execution['thoughtLevel']),
+    thoughtLevel:
+      req.thoughtLevel ??
+      nonEmpty(runDetail.execution['thoughtLevel']) ??
+      nonEmpty(runDetail.execution['effort']),
     mode: req.mode ?? nonEmpty(runDetail.execution['mode']),
     cwd: finalCwd,
     worktreesDir,
     runInput: runDetail.input,
     triggerPost,
-    explicitThreadId: req.threadId ?? nonEmpty(runDetail.input['threadId']),
+    explicitThreadId:
+      v6Worker !== null || isBorrowedPersistentWorker
+        ? nonEmpty(runDetail.input['threadId'])
+        : (req.threadId ?? nonEmpty(runDetail.input['threadId'])),
   });
 
   // 原子更新 reserveKeys + 绑定元数据（冷启清除残留 pendingThreadId 与续链关系；resume 清除旧 sessionResetReason）
@@ -311,6 +362,7 @@ export function applyLaunchTimeSessionPlan(params: {
     replaceSessionKey: true,
     memoryKey: req.memoryKey ?? runDetail.memoryKey ?? undefined,
     pendingThreadId: sessionPlan.pendingThreadId,
+    ...(resolvedWorkerInstanceId ? { workerInstanceId: resolvedWorkerInstanceId } : {}),
     ...(Object.keys(bindingPatch).length > 0 ? { bindingPatch } : {}),
   });
 
@@ -327,8 +379,21 @@ export function applyLaunchTimeSessionPlan(params: {
         })
       : undefined;
 
+  const effectiveKeepSessionDir =
+    req.adapter === CODEX_ADAPTER_ID
+      ? false
+      : sessionPlan.keepSessionDir;
+  // 临时隔离回合（keepSessionDir !== true 或 mode === 'ephemeral'）严禁回落 req.memberSlot，防止 AGY 驱动推导出持久目录
+  const effectiveMemberSlot =
+    effectiveKeepSessionDir && sessionPlan.mode !== 'ephemeral'
+      ? sessionPlan.memberSlot
+      : undefined;
+
+  const isPersistentSingleRestart =
+    (isStandbySingle || isV6WorkerPersistentAuto) && req.segment > 1;
   const effectiveReq: LaunchRunRequest = {
     ...req,
+    ...(resolvedWorkerInstanceId ? { workerInstanceId: resolvedWorkerInstanceId } : {}),
     expectedBlindTitle,
     ephemeral: sessionPlan.ephemeral,
     ephemeralTriState: sessionPlan.ephemeral ? 'ephemeral' : req.ephemeralTriState,
@@ -339,20 +404,17 @@ export function applyLaunchTimeSessionPlan(params: {
       sessionPlan.mode === 'resume'
         ? sessionPlan.resumeSessionId
         : req.adapter === 'agy-acp' &&
-            (caseDetail.template !== 'single' || (isStandbySingle && req.segment > 1))
+            (caseDetail.template !== 'single' || isPersistentSingleRestart)
           ? undefined
           : req.resumeSessionId,
     sessionId:
       req.adapter === 'agy-acp' &&
-        (caseDetail.template !== 'single' || (isStandbySingle && req.segment > 1))
+        (caseDetail.template !== 'single' || isPersistentSingleRestart)
         ? undefined
         : req.sessionId,
     sessionDir: sessionPlan.sessionDir ?? undefined,
-    keepSessionDir:
-      req.adapter === CODEX_ADAPTER_ID
-        ? false
-        : sessionPlan.keepSessionDir,
-    memberSlot: sessionPlan.memberSlot ?? req.memberSlot,
+    keepSessionDir: effectiveKeepSessionDir,
+    memberSlot: effectiveMemberSlot,
     sessionMeta: sessionPlan.sessionMeta,
     contextMode: sessionPlan.contextMode,
     resumedFromRunId: sessionPlan.resumedFromRunId,

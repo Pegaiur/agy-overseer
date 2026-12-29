@@ -96,6 +96,7 @@ export interface V6SeatSpec {
   readonly keepSessionDir?: boolean;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
+  readonly explicitMemoryKey?: string;
   readonly memoryScope?: string | null;
   readonly hermesHome?: string;
   readonly borrowedAtSegment?: number;

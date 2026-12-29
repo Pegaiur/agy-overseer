@@ -7,6 +7,10 @@ import {
   decideReworkSettlement,
   evaluateWriteDelivery,
   parseOvsrAction,
+  parseV6RoomConfig,
+  parseV6WorkerConfig,
+  reconstructPlanFromV6Room,
+  resolveRunResumeKind,
   sanitizeInteractionSummary,
   validateActionForStage,
   validateOvsrActionObject,
@@ -31,6 +35,7 @@ import type {
   StoreHandle,
 } from '@ovsr/store';
 import { prepareReservationSessionAndKeys } from './session-wiring.ts';
+import { reconstructPlanFromV6Worker } from './worker-context.ts';
 
 export interface TxPlanContext {
   readonly caseId: string;
@@ -87,6 +92,19 @@ function asObj(value: unknown): Record<string, unknown> {
 
 export function compilePlanFromCaseDetail(caseDetail: CaseDetailView): CompiledCasePlan {
   const cfg = caseDetail.config;
+  if (parseV6RoomConfig(cfg['v6']) !== null) {
+    return reconstructPlanFromV6Room({
+      template: caseDetail.template,
+      brief: caseDetail.brief,
+      title: caseDetail.title,
+      config: cfg,
+      members: caseDetail.members,
+    });
+  }
+  const v6Worker = parseV6WorkerConfig(cfg['v6']);
+  if (v6Worker !== null) {
+    return reconstructPlanFromV6Worker(caseDetail, v6Worker);
+  }
   const protocolVersion = typeof cfg['protocolVersion'] === 'number' ? cfg['protocolVersion'] : 0;
   return compileCasePlan(
     {
@@ -274,10 +292,7 @@ export function validatePeerActionEligibility(params: {
     memberId: member.id,
     access: ctx.runDetail.access,
     turnContext: tc,
-    resumeKind:
-      typeof ctx.runDetail.input['resumeKind'] === 'string'
-        ? (ctx.runDetail.input['resumeKind'] as string)
-        : null,
+    resumeKind: resolveRunResumeKind(ctx.runDetail.input),
     solicitIndependentReview: isBlindTurn,
     runIndependentBlind: isBlindTurn,
     ...(ctx.runDetail.input['historyScope'] === 'self_only'
@@ -299,6 +314,14 @@ export function validatePeerActionEligibility(params: {
   return { ok: true };
 }
 
+export function resolveReadOnlyBatchTriggerPostId(runDetail: RunDetailView): number | null {
+  const raw = runDetail.input['originTriggerPostId'];
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+    return raw;
+  }
+  return runDetail.triggerPostId;
+}
+
 export function buildAskPeerReservation(params: {
   readonly ctx: MultiSettlementPlanContext;
   readonly tc: ProtocolTurnContext;
@@ -306,8 +329,9 @@ export function buildAskPeerReservation(params: {
   readonly question: string;
   readonly refs?: readonly string[];
   readonly originSolicitPostId?: number;
+  readonly originTriggerPostId?: number;
 }): AdvancePlanOutcome {
-  const { ctx, tc, targets, question, refs, originSolicitPostId } = params;
+  const { ctx, tc, targets, question, refs, originSolicitPostId, originTriggerPostId } = params;
   const member = ctx.plan.members.find((m) => m.id === ctx.runDetail.memberId);
   const vis = ctx.store.getBlindVisibilityContext(ctx.caseDetail.caseId);
 
@@ -349,10 +373,10 @@ export function buildAskPeerReservation(params: {
         memberId: member.id,
         access: ctx.runDetail.access,
         turnContext: tc,
-        resumeKind:
-          typeof ctx.runDetail.input['resumeKind'] === 'string'
-            ? (ctx.runDetail.input['resumeKind'] as string)
-            : null,
+        resumeKind: resolveRunResumeKind(ctx.runDetail.input),
+        ...(typeof ctx.runDetail.input['independentBlind'] === 'boolean'
+          ? { runIndependentBlind: ctx.runDetail.input['independentBlind'] as boolean }
+          : {}),
         ...(ctx.runDetail.input['historyScope'] === 'self_only'
           ? { historyScope: 'self_only' as const }
           : {}),
@@ -375,6 +399,7 @@ export function buildAskPeerReservation(params: {
     };
   }
 
+  const v6Room = parseV6RoomConfig(ctx.caseDetail.config['v6']);
   const memberById = new Map(ctx.plan.members.map((m) => [m.id, m]));
   const runs: AdvanceRunReservationSpec[] = targets.map((targetId) => {
     const targetMember = memberById.get(targetId)!;
@@ -401,6 +426,8 @@ export function buildAskPeerReservation(params: {
         ...(refs && refs.length > 0 ? { refs: [...refs] } : {}),
         originMemberId: ctx.runDetail.memberId,
         originAccess: ctx.runDetail.access,
+        independentBlind: false,
+        ...(v6Room ? { rosterRevision: v6Room.rosterRevision } : {}),
       },
     });
     return {
@@ -410,6 +437,7 @@ export function buildAskPeerReservation(params: {
       purpose: 'consult',
       access: 'read',
       workspaceId: ctx.runDetail.workspaceId,
+      workerInstanceId: prep.workerInstanceId,
       sessionKey: prep.sessionKey,
       pendingThreadId: prep.pendingThreadId,
       memoryKey: prep.memoryKey,
@@ -454,6 +482,7 @@ export function buildAskPeerReservation(params: {
           ...(inheritedDeliveryPostId ? { deliveryPostId: inheritedDeliveryPostId } : {}),
           ...(inheritedBroadcastPostId ? { broadcastPostId: inheritedBroadcastPostId } : {}),
           ...(originSolicitPostId ? { originSolicitPostId } : {}),
+          ...(originTriggerPostId ? { originTriggerPostId } : {}),
         },
       },
       runs,
@@ -480,10 +509,7 @@ export function buildHandoverOutcome(params: {
         memberId: member.id,
         access: ctx.runDetail.access,
         turnContext: tc,
-        resumeKind:
-          typeof ctx.runDetail.input['resumeKind'] === 'string'
-            ? (ctx.runDetail.input['resumeKind'] as string)
-            : null,
+        resumeKind: resolveRunResumeKind(ctx.runDetail.input),
         runIndependentBlind: false,
         ...(ctx.runDetail.input['historyScope'] === 'self_only'
           ? { historyScope: 'self_only' as const }
@@ -550,6 +576,7 @@ export function buildReviewSolicitReservation(params: {
     deliveryPostId,
     cycle,
   };
+  const v6Room = ctx ? parseV6RoomConfig(ctx.caseDetail.config['v6']) : null;
   const runs: AdvanceRunReservationSpec[] = plan.reviewers.map((revId) => {
     const m = memberById.get(revId)!;
     const revTc: ProtocolTurnContext = { stage: 'review', deliveryPostId, cycle };
@@ -565,7 +592,10 @@ export function buildReviewSolicitReservation(params: {
         independentBlind: true,
         worktreesDir: ctx.worktreesDir,
         triggerPostPayload: solicitPayload,
-        baseInputPayload: { brief: plan.brief },
+        baseInputPayload: {
+          brief: plan.brief,
+          ...(v6Room ? { rosterRevision: v6Room.rosterRevision } : {}),
+        },
       });
       return {
         runId: prep.runId,
@@ -574,6 +604,7 @@ export function buildReviewSolicitReservation(params: {
         purpose: 'review',
         access: 'read',
         workspaceId,
+        workerInstanceId: prep.workerInstanceId,
         sessionKey: prep.sessionKey,
         pendingThreadId: prep.pendingThreadId,
         memoryKey: prep.memoryKey,
@@ -588,6 +619,7 @@ export function buildReviewSolicitReservation(params: {
       purpose: 'review',
       access: 'read',
       workspaceId,
+      workerInstanceId: m.workerInstanceId ?? null,
       sessionKey: m.sessionKey,
       memoryKey: m.memoryKey,
       inputPayload: { brief: plan.brief },
@@ -624,6 +656,7 @@ export function buildPlannedAdvanceRunSpec(params: {
   readonly publishingSolicitPostId?: number;
   readonly publishingSelectedRunIds?: ReadonlySet<string>;
 }): AdvanceRunReservationSpec {
+  const v6Room = parseV6RoomConfig(params.ctx.caseDetail.config['v6']);
   const prep = prepareReservationSessionAndKeys({
     store: params.ctx.store,
     caseDetail: params.ctx.caseDetail,
@@ -636,7 +669,10 @@ export function buildPlannedAdvanceRunSpec(params: {
     worktreesDir: params.ctx.worktreesDir,
     publishingSolicitPostId: params.publishingSolicitPostId,
     publishingSelectedRunIds: params.publishingSelectedRunIds,
-    baseInputPayload: { brief: params.ctx.plan.brief },
+    baseInputPayload: {
+      brief: params.ctx.plan.brief,
+      ...(v6Room ? { rosterRevision: v6Room.rosterRevision } : {}),
+    },
   });
   return {
     runId: prep.runId,
@@ -645,6 +681,7 @@ export function buildPlannedAdvanceRunSpec(params: {
     purpose: params.purpose,
     access: params.access,
     workspaceId: params.workspaceId,
+    workerInstanceId: prep.workerInstanceId,
     sessionKey: prep.sessionKey,
     pendingThreadId: prep.pendingThreadId,
     memoryKey: prep.memoryKey,

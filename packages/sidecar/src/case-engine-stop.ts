@@ -18,6 +18,7 @@ export interface StopOrchestrationInput {
   readonly requestId: string;
   readonly runId?: string;
   readonly caseId?: string;
+  readonly workerId?: string;
   readonly expectedRevision?: number;
   readonly reason?: string;
 }
@@ -119,6 +120,12 @@ export async function executeStopOrchestration(
       isAdapterExternal: env.isAdapterExternal,
       getRecordedStopEvidence: (runId) => runtime.stopEvidenceByRun.get(runId),
     });
+    if (reserved.workerId) {
+      finalReceipt['workerId'] = reserved.workerId;
+    }
+    if (reserved.targetCaseIdsByRunId) {
+      finalReceipt['targetCaseIdsByRunId'] = reserved.targetCaseIdsByRunId;
+    }
 
     return env.store.finalizeStopControl({
       postId: reserved.postId,
@@ -145,6 +152,7 @@ export function runDeduplicatedStop(
     action: 'stop',
     ...(input.runId ? { runId: input.runId } : {}),
     ...(input.caseId ? { caseId: input.caseId } : {}),
+    ...(input.workerId ? { workerId: input.workerId } : {}),
   });
   const existing = inFlightStops.get(input.requestId);
   if (existing) {

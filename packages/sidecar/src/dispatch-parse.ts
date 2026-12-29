@@ -117,6 +117,7 @@ export interface LaunchRunRequest {
   readonly independentBlind?: boolean;
   readonly checkoutKey?: string;
   readonly workerId?: string;
+  readonly workerInstanceId?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -162,6 +163,7 @@ export interface StartSingleCaseLaunchMeta {
   readonly cwd: string;
   readonly cwdRel: string;
   readonly workerId?: string;
+  readonly workerInstanceId?: string;
   readonly threadId?: string;
   readonly projectName?: string;
   readonly fallbackProjectName?: string;

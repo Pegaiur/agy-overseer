@@ -3,10 +3,10 @@
 import fs from 'node:fs';
 import {
   CODEX_ADAPTER_ID, ContractError, ERROR_CODES, compileRunTurnSpec, isActiveRunStatus,
+  resolveRunResumeKind,
   type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
 } from '@ovsr/protocol';
 import { foldPathKey, realpathSafe } from '@ovsr/platform';
-import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
 import {
   CODEX_THREAD_KEY_PREFIX, normalizeSessionResourceKey,
   type CaseDetailView, type PostView, type RunDetailView, type StoreHandle,
@@ -15,12 +15,18 @@ import {
   checkPriorObservedPolicyDrift,
   checkSalonBlindRunUnlock,
   extractPriorRunFingerprint,
-  isLegacyFullRunDeliveredPeerGuide,
   isMemberEligibleForCaseThread,
   isRunExcludedFromPersistentHistory,
   nonEmpty,
   resolveNormalizedStageAndVia,
 } from './session-reuse-helpers.ts';
+import {
+  collectWorkerAwareDeltaChain,
+  computeAgyPersistentTarget,
+  loadRunHistoryForReuse,
+  resolveExplicitThreadOverrideForSession,
+  resolveSeatIdentityForSession,
+} from './session-reuse-worker.ts';
 
 export interface SessionFingerprint {
   readonly adapter: string;
@@ -66,6 +72,7 @@ export interface ResumeDeltaChain {
   readonly previouslyDeliveredEntryPaths?: readonly string[];
   readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
   readonly hasDeliveredPeerGuide: boolean;
+  readonly hasDeliveredBriefForCurrentCase: boolean;
 }
 
 export function buildSessionFingerprint(params: {
@@ -111,6 +118,12 @@ export interface PlanMemberSessionReuseInput {
   readonly adapter: string;
   readonly access: RunAccess;
   readonly purpose: string;
+  /** V6 独立或借入持久 Worker 实例 ID（wrk-<uuid>）。 */
+  readonly workerInstanceId?: string | null;
+  /** V6 房间内联席不可变物理槽位号（1, 2, ...）。 */
+  readonly slotIndex?: number;
+  /** V6 借入持久 Worker 席位标志。 */
+  readonly isBorrowedPersistentWorker?: boolean;
   readonly model?: string | null;
   readonly thoughtLevel?: string | null;
   readonly mode?: string | null;
@@ -146,7 +159,19 @@ export function planMemberSessionReuse(
 
   const rosterMembers = caseDetail.members;
   const memberIndex = rosterMembers.findIndex((m) => m['id'] === memberId);
-  const memberSlot = memberIndex >= 0 ? memberIndex + 1 : 1;
+  const seatIdentity = resolveSeatIdentityForSession({
+    caseDetail,
+    memberId,
+    workerInstanceId: input.workerInstanceId,
+    slotIndex: input.slotIndex,
+    isBorrowedPersistentWorker: input.isBorrowedPersistentWorker,
+  });
+  const memberSlot = seatIdentity.memberSlot;
+  const workerInstanceId = seatIdentity.workerInstanceId;
+  const isV6Worker = seatIdentity.isV6Worker;
+  const isV6WorkerPersistentAuto =
+    isV6Worker && (seatIdentity.v6Keep || caseDetail.segment > 1);
+  const isBorrowedPersistentWorker = seatIdentity.isBorrowedPersistentWorker;
   const explicitStartSessionKey = store.extractExplicitMemberSessionKey(
     caseDetail.caseId,
     memberId,
@@ -155,28 +180,47 @@ export function planMemberSessionReuse(
     adapter,
   );
 
-  // 加载同成员所有 Run 明细并按 (createdAt ASC, id ASC) 排序
-  const memberRuns: RunDetailView[] = caseDetail.runs
-    .filter((r) => r.memberId === memberId)
-    .map((r) => store.queryRunDetail(r.runId, 'internal_gather'))
-    .filter((r): r is RunDetailView => r !== null)
-    .sort((a, b) =>
-      a.createdAt !== b.createdAt
-        ? a.createdAt.localeCompare(b.createdAt)
-        : a.runId.localeCompare(b.runId),
-    );
+  // 加载同成员或同 Worker 跨房全部 Run 明细并按 (createdAt ASC, id ASC) 排序
+  const memberRuns: readonly RunDetailView[] = loadRunHistoryForReuse({
+    store,
+    caseDetail,
+    memberId,
+    workerInstanceId,
+  });
 
   const persistentHistory = memberRuns.filter(
-    (r) => !isRunExcludedFromPersistentHistory(r, runId),
+    (r) => !isRunExcludedFromPersistentHistory(r, runId, { workerInstanceId }),
   );
 
   const caseConfig = caseDetail.config;
-  const explicitRunThread =
-    nonEmpty(input.explicitThreadId) ?? nonEmpty(input.runInput['threadId']);
-  const memberConfigThread = nonEmpty(
-    rosterMembers.find((m) => m['id'] === memberId)?.['threadId'],
-  );
-  const caseThreadId = nonEmpty(caseConfig['threadId']);
+  const rawMemberObj = rosterMembers.find((m) => m['id'] === memberId);
+  const explicitRunThread = resolveExplicitThreadOverrideForSession({
+    phase: input.phase,
+    isV6Worker,
+    isBorrowedPersistentWorker,
+    hasPriorPersistentHistory: persistentHistory.length > 0,
+    explicitThreadId: input.explicitThreadId,
+    runInput: input.runInput,
+  });
+  const memberConfigThread = nonEmpty(rawMemberObj?.['threadId']);
+  const caseThreadId =
+    (isV6Worker || isBorrowedPersistentWorker) && persistentHistory.length > 0
+      ? null
+      : nonEmpty(caseConfig['threadId']);
+  const resolvedRunEphemeral: boolean | null =
+    typeof input.runInput['ephemeral'] === 'boolean'
+      ? (input.runInput['ephemeral'] as boolean)
+      : input.runInput['ephemeralTriState'] === 'ephemeral'
+        ? true
+        : input.runInput['ephemeralTriState'] === 'persistent'
+          ? false
+          : typeof rawMemberObj?.['ephemeral'] === 'boolean'
+            ? (rawMemberObj['ephemeral'] as boolean)
+            : rawMemberObj?.['ephemeralTriState'] === 'ephemeral'
+              ? true
+              : rawMemberObj?.['ephemeralTriState'] === 'persistent'
+                ? false
+                : null;
 
   // 1. Codex ephemeral 三态策略判定（ask_return / handover 等派生帖若未显式写 independentReview，按 originSolicitPostId / turnContext.solicitPostId 回溯原征询帖）
   const runTcObj =
@@ -236,7 +280,7 @@ export function planMemberSessionReuse(
     rawVia: via,
     purpose: input.purpose,
     isInlineChild: input.runInput['inlinePeerAsk'] === true,
-    resumeKind: typeof input.runInput['resumeKind'] === 'string' ? input.runInput['resumeKind'] : null,
+    resumeKind: resolveRunResumeKind(input.runInput),
     solicitIndependentReview: triggerIndependentReview,
     runIndependentBlind:
       typeof input.runInput['independentBlind'] === 'boolean'
@@ -245,10 +289,7 @@ export function planMemberSessionReuse(
     explicitReviewRetry:
       input.runInput['explicitReviewRetry'] === true ||
       input.triggerPost?.payload['explicitReviewRetry'] === true,
-    runEphemeral:
-      typeof input.runInput['ephemeral'] === 'boolean'
-        ? (input.runInput['ephemeral'] as boolean)
-        : null,
+    runEphemeral: resolvedRunEphemeral,
     runThreadId: explicitRunThread ?? (persistentHistory.length === 0 ? memberConfigThread : null),
     caseEphemeral:
       typeof caseConfig['ephemeral'] === 'boolean'
@@ -266,6 +307,8 @@ export function planMemberSessionReuse(
           payload: input.triggerPost.payload,
         }
       : null,
+    ...(isBorrowedPersistentWorker ? { isBorrowedPersistentWorker: true } : {}),
+    ...(isV6WorkerPersistentAuto ? { v6Keep: true } : {}),
     ...(historyScope ? { historyScope } : {}),
   });
   const codexPolicy = turnSpec.codexPolicy;
@@ -305,8 +348,8 @@ export function planMemberSessionReuse(
     };
   }
 
-  // 3. 普通 single 模板永不自动复用（持久 Codex 单发为 persistent_manual）；single + retention:'standby' 纳入自动复用
-  if (template === 'single' && retention !== 'standby') {
+  // 3. 普通 single 模板永不自动复用（持久 Codex 单发为 persistent_manual）；single + retention:'standby' 与 V6 持久/续问 Worker 纳入自动复用
+  if (template === 'single' && retention !== 'standby' && !isV6WorkerPersistentAuto) {
     if (adapter === CODEX_ADAPTER_ID) {
       const manualThreadId = explicitRunThread ?? caseThreadId ?? undefined;
       const derivedKey = manualThreadId
@@ -369,7 +412,6 @@ export function planMemberSessionReuse(
       contextMode: 'full',
       sessionDir: null,
       keepSessionDir: false,
-      memberSlot,
       sessionKey: explicitStartSessionKey,
       pendingThreadId: null,
       sessionResetReason: 'adapter_not_enabled',
@@ -408,14 +450,17 @@ export function planMemberSessionReuse(
         })
       : undefined;
 
-  const agyDir =
-    adapter === 'agy-acp' && input.worktreesDir
-      ? computePersistentGeminiDir(input.worktreesDir, caseDetail.caseId, memberSlot)
-      : null;
-  const agyDefaultKey =
+  const agyTarget =
     adapter === 'agy-acp'
-      ? computePersistentSessionKey(caseDetail.caseId, memberSlot)
+      ? computeAgyPersistentTarget({
+          worktreesDir: input.worktreesDir,
+          caseId: caseDetail.caseId,
+          workerInstanceId,
+          memberSlot,
+        })
       : null;
+  const agyDir = agyTarget?.sessionDir ?? null;
+  const agyDefaultKey = agyTarget?.sessionKey ?? null;
 
   const prior = persistentHistory[persistentHistory.length - 1];
   const priorThreadCandidate = prior
@@ -476,7 +521,7 @@ export function planMemberSessionReuse(
       ...(targetTid ? { threadId: targetTid } : {}),
       sessionDir: agyDir,
       keepSessionDir: adapter === 'agy-acp',
-      ...(adapter === 'agy-acp' ? { memberSlot } : {}),
+      ...(adapter === 'agy-acp' && !workerInstanceId ? { memberSlot } : {}),
       sessionKey,
       pendingThreadId: targetTid ?? null,
       ...(resetReason ? { sessionResetReason: resetReason } : {}),
@@ -510,11 +555,15 @@ export function planMemberSessionReuse(
   }
 
   // 盲写/盲审锚点须有对应 gather 广播且原始 seedRunId 确在广播选中集合内（连续 self_only 回溯至原始 seed 核验）
+  const unlockPosts =
+    prior.caseId === caseDetail.caseId
+      ? caseDetail.posts
+      : (store.queryCaseDetailAllPosts(prior.caseId, { viewer: 'internal_gather' })?.posts ?? []);
   const unlockCheck = checkSalonBlindRunUnlock(
     prior,
-    caseDetail.posts,
-    input.publishingSolicitPostId,
-    input.publishingSelectedRunIds,
+    unlockPosts,
+    prior.caseId === caseDetail.caseId ? input.publishingSolicitPostId : undefined,
+    prior.caseId === caseDetail.caseId ? input.publishingSelectedRunIds : undefined,
     historyScope,
     memberRuns,
     runId,
@@ -624,7 +673,7 @@ export function planMemberSessionReuse(
     resumeSessionId: priorSessionId,
     sessionDir: agyDir,
     keepSessionDir: true,
-    memberSlot,
+    ...(!workerInstanceId ? { memberSlot } : {}),
     sessionKey: explicitStartSessionKey ?? agyDefaultKey,
     pendingThreadId: null,
     sessionMeta: isReserve
@@ -643,12 +692,9 @@ export function planMemberSessionReuse(
 }
 
 /**
- * 沿同成员 binding.resumedFromRunId 回溯连续会话链（断链即止，绝不跨重置）：
- * - chainRunIds：本连续链全部历史 Run ID；
- * - seenReplyPostIds：链内各轮 deliveredReplyPostIds 并集 + 同成员在链内自产 reply 帖 ID；
- * - deliveredSourceKeys：链内完整交付过的 "<sourceRunId>:<default|changes>" 键集合；
- * - previouslyDeliveredEntryPaths：链内最近一次实际投递的 entryPaths；
- * - hasDeliveredPeerGuide：链内是否已向非盲 depth-0 回合交付过协作者白名单（显式 false 绝不回退）。
+ * 沿同成员/同 Worker 的 binding.resumedFromRunId 回溯连续会话链（断链即止，绝不跨重置）：
+ * - 支持跨房追溯（按 workerInstanceId 核验归属），按 detail.caseId === currentCaseId 划分当前房专属已读集与简报交付状态；
+ * - V6 房间按 rosterRevision 核验 deliveredPeerGuide，调席递增 rosterRevision 后自动失效重投最新白名单。
  */
 export function collectResumeDeltaChain(params: {
   readonly store: StoreHandle;
@@ -657,113 +703,10 @@ export function collectResumeDeltaChain(params: {
   readonly resumedFromRunId: string;
   readonly allReplies: readonly PostView[];
   readonly caseDetail?: CaseDetailView | null;
+  readonly workerInstanceId?: string | null;
+  readonly currentRosterRevision?: number;
 }): ResumeDeltaChain {
-  const { store, memberId, resumedFromRunId, allReplies } = params;
-  const chainRunIds = new Set<string>();
-  const seenReplyPostIds = new Set<number>();
-  const deliveredDirectivePostIds = new Set<number>();
-  const deliveredSourceKeys = new Set<string>();
-  const deliveredImagePaths = new Set<string>();
-  let previouslyDeliveredEntryPaths: readonly string[] | undefined;
-  let previouslyDeliveredOmittedImagePaths: readonly string[] | undefined;
-  let hasDeliveredPeerGuide = false;
-  let resolvedCaseDetail: CaseDetailView | null | undefined =
-    params.caseDetail !== undefined ? params.caseDetail : undefined;
-
-  let cursor: string | null = resumedFromRunId;
-  while (cursor && !chainRunIds.has(cursor)) {
-    const detail = store.queryRunDetail(cursor, 'internal_gather');
-    if (!detail || detail.memberId !== memberId) break;
-    chainRunIds.add(detail.runId);
-
-    const b = detail.binding;
-    if (Array.isArray(b['deliveredReplyPostIds'])) {
-      for (const id of b['deliveredReplyPostIds']) {
-        if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
-          seenReplyPostIds.add(id);
-        }
-      }
-    }
-    if (Array.isArray(b['deliveredDirectivePostIds'])) {
-      for (const id of b['deliveredDirectivePostIds']) {
-        if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
-          deliveredDirectivePostIds.add(id);
-        }
-      }
-    }
-    const srcId = nonEmpty(b['deliveredSourceRunId']);
-    if (srcId) {
-      const srcMode = b['deliveredSourceMode'] === 'changes' ? 'changes' : 'default';
-      deliveredSourceKeys.add(`${srcId}:${srcMode}`);
-    }
-    if (Array.isArray(b['deliveredSourceKeys'])) {
-      for (const sk of b['deliveredSourceKeys']) {
-        if (typeof sk === 'string' && sk.trim().length > 0) {
-          deliveredSourceKeys.add(sk.trim());
-        }
-      }
-    }
-    if (Array.isArray(b['deliveredImagePaths'])) {
-      for (const ip of b['deliveredImagePaths']) {
-        if (typeof ip === 'string' && ip.trim().length > 0) deliveredImagePaths.add(ip.trim());
-      }
-    }
-    if (!previouslyDeliveredEntryPaths && Array.isArray(b['deliveredEntryPaths'])) {
-      const entries = (b['deliveredEntryPaths'] as unknown[]).filter(
-        (x): x is string => typeof x === 'string' && x.trim().length > 0,
-      );
-      if (entries.length > 0) {
-        previouslyDeliveredEntryPaths = entries;
-      }
-    }
-    if (!previouslyDeliveredOmittedImagePaths && Array.isArray(b['deliveredOmittedImagePaths'])) {
-      const omitted = (b['deliveredOmittedImagePaths'] as unknown[]).filter(
-        (x): x is string => typeof x === 'string' && x.trim().length > 0,
-      );
-      if (omitted.length > 0) {
-        previouslyDeliveredOmittedImagePaths = omitted;
-      }
-    }
-
-    const explicitPeerGuide = b['deliveredPeerGuide'];
-    if (explicitPeerGuide === true) {
-      hasDeliveredPeerGuide = true;
-    } else if (explicitPeerGuide === undefined && !hasDeliveredPeerGuide) {
-      if (resolvedCaseDetail === undefined) {
-        resolvedCaseDetail = store.queryCaseDetailAllPosts(params.caseId, {
-          viewer: 'internal_gather',
-        });
-      }
-      if (isLegacyFullRunDeliveredPeerGuide(detail, resolvedCaseDetail)) {
-        hasDeliveredPeerGuide = true;
-      }
-    }
-
-    cursor = nonEmpty(b['resumedFromRunId']);
-  }
-
-  // 同成员且 sourceRunId 属本连续链的自产 reply 纳入已读集合
-  for (const post of allReplies) {
-    if (
-      post.kind === 'reply' &&
-      post.fromMember === memberId &&
-      post.sourceRunId !== null &&
-      chainRunIds.has(post.sourceRunId)
-    ) {
-      seenReplyPostIds.add(post.id);
-    }
-  }
-
-  return {
-    chainRunIds,
-    seenReplyPostIds,
-    deliveredDirectivePostIds,
-    deliveredSourceKeys,
-    deliveredImagePaths,
-    ...(previouslyDeliveredEntryPaths ? { previouslyDeliveredEntryPaths } : {}),
-    ...(previouslyDeliveredOmittedImagePaths ? { previouslyDeliveredOmittedImagePaths } : {}),
-    hasDeliveredPeerGuide,
-  };
+  return collectWorkerAwareDeltaChain(params);
 }
 
 export function normalizeExplicitOrThreadKey(rawKey: string | null | undefined): string | null {

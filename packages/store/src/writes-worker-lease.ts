@@ -12,8 +12,10 @@ import {
   type NormalizedCaseSourceInput,
   type RunAccess,
   type V6WorkerConfig,
+  type WorkspaceDispatchMode,
   type WorkspaceKind,
 } from '@ovsr/protocol';
+import { foldFrozenCwdKey, resolveHermesMemoryKey } from '@ovsr/platform';
 import {
   parseJsonArray,
   parseJsonObject,
@@ -53,6 +55,7 @@ export interface AcquiredWorkerLeaseInfo {
   readonly threadId?: string;
   readonly sessionKey?: string;
   readonly memoryKey?: string;
+  readonly explicitMemoryKey?: string;
   readonly memoryScope?: string | null;
   readonly hermesHome?: string;
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
@@ -71,7 +74,26 @@ function dedupeStrings(items: readonly (string | null | undefined)[]): readonly 
   return Object.freeze(out);
 }
 
-/** 构造新建 Worker dispatch 幂等意图指纹（纳入全部执行影响字段，剥离展示与运行期生成字段）。 */
+function extractExplicitIntentMemoryKey(params: {
+  readonly adapter?: string;
+  readonly explicitMemoryKey?: string | null;
+  readonly memoryKey?: string | null;
+}): string | undefined {
+  if (typeof params.explicitMemoryKey === 'string' && params.explicitMemoryKey.trim().length > 0) {
+    return params.explicitMemoryKey.trim();
+  }
+  if (
+    params.explicitMemoryKey === undefined &&
+    params.adapter !== 'hermes-acp' &&
+    typeof params.memoryKey === 'string' &&
+    params.memoryKey.trim().length > 0
+  ) {
+    return params.memoryKey.trim();
+  }
+  return undefined;
+}
+
+/** 构造新建 Worker dispatch 幂等意图指纹（纳入全部执行影响字段，严禁将随机派生默认 memoryKey 写入幂等指纹）。 */
 export function buildCreateWorkerDispatchIntent(input: {
   readonly profile: string;
   readonly adapter: string;
@@ -79,6 +101,7 @@ export function buildCreateWorkerDispatchIntent(input: {
   readonly access: RunAccess;
   readonly keep: boolean;
   readonly brief: string;
+  readonly workspaceMode?: WorkspaceDispatchMode;
   readonly workspaceKind?: WorkspaceKind;
   readonly workspaceCwdRel?: string;
   readonly model?: string;
@@ -97,6 +120,12 @@ export function buildCreateWorkerDispatchIntent(input: {
   readonly sources?: readonly NormalizedCaseSourceInput[];
 }): string {
   const threadId = typeof input.threadId === 'string' && input.threadId.trim().length > 0 ? input.threadId.trim() : undefined;
+  const intentMemoryKey = extractExplicitIntentMemoryKey({
+    adapter: input.adapter,
+    explicitMemoryKey: input.explicitMemoryKey,
+    memoryKey: input.memoryKey,
+  });
+  const effectiveWsMode = input.workspaceMode ?? input.workspaceKind ?? 'direct';
   return canonicalIntent({
     action: 'dispatch',
     mode: 'create',
@@ -107,6 +136,7 @@ export function buildCreateWorkerDispatchIntent(input: {
     keep: input.keep,
     brief: input.brief,
     workspaceKind: input.workspaceKind ?? 'direct',
+    ...(effectiveWsMode !== (input.workspaceKind ?? 'direct') ? { workspaceMode: effectiveWsMode } : {}),
     ...(input.workspaceCwdRel ? { workspaceCwdRel: input.workspaceCwdRel } : {}),
     ephemeralTriState: resolveEphemeralTriState({ ephemeral: input.ephemeral }),
     ...(input.model ? { model: input.model } : {}),
@@ -114,8 +144,7 @@ export function buildCreateWorkerDispatchIntent(input: {
     ...(input.mode ? { modeValue: input.mode } : {}),
     ...(threadId ? { threadId } : {}),
     ...(input.sessionKey ? { sessionKey: input.sessionKey } : {}),
-    ...(input.memoryKey !== undefined && input.memoryKey !== null ? { memoryKey: input.memoryKey } : {}),
-    ...(input.explicitMemoryKey ? { explicitMemoryKey: input.explicitMemoryKey } : {}),
+    ...(intentMemoryKey ? { explicitMemoryKey: intentMemoryKey } : {}),
     ...(input.memoryScope !== undefined ? { memoryScope: input.memoryScope } : {}),
     ...(input.hermesHome ? { hermesHome: input.hermesHome } : {}),
     ...(input.entryPaths && input.entryPaths.length > 0 ? { entryPaths: [...input.entryPaths] } : {}),
@@ -125,7 +154,7 @@ export function buildCreateWorkerDispatchIntent(input: {
   });
 }
 
-/** 构造续问 Worker dispatch 幂等意图指纹（纳入全部执行影响字段，剥离展示与运行期生成字段）。 */
+/** 构造续问 Worker dispatch 幂等意图指纹（纳入全部执行影响字段，严禁将随机派生默认 memoryKey 写入幂等指纹）。 */
 export function buildContinueWorkerDispatchIntent(input: {
   readonly workerId: string;
   readonly brief: string;
@@ -140,12 +169,18 @@ export function buildContinueWorkerDispatchIntent(input: {
   readonly threadId?: string;
   readonly sessionKey?: string | null;
   readonly memoryKey?: string | null;
+  readonly explicitMemoryKey?: string | null;
+  readonly memoryScope?: string | null;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
   readonly sources?: readonly NormalizedCaseSourceInput[];
 }): string {
   const threadId = typeof input.threadId === 'string' && input.threadId.trim().length > 0 ? input.threadId.trim() : undefined;
+  const intentMemoryKey = extractExplicitIntentMemoryKey({
+    explicitMemoryKey: input.explicitMemoryKey,
+    memoryKey: input.memoryKey,
+  });
   return canonicalIntent({
     action: 'dispatch',
     mode: 'continue',
@@ -161,12 +196,174 @@ export function buildContinueWorkerDispatchIntent(input: {
     ...(input.mode ? { modeValue: input.mode } : {}),
     ...(threadId ? { threadId } : {}),
     ...(input.sessionKey !== undefined ? { sessionKey: input.sessionKey } : {}),
-    ...(input.memoryKey !== undefined ? { memoryKey: input.memoryKey } : {}),
+    ...(intentMemoryKey ? { explicitMemoryKey: intentMemoryKey } : {}),
+    ...(input.memoryScope !== undefined ? { memoryScope: input.memoryScope } : {}),
     ...(input.entryPaths && input.entryPaths.length > 0 ? { entryPaths: [...input.entryPaths] } : {}),
     ...(input.imagePaths && input.imagePaths.length > 0 ? { imagePaths: [...input.imagePaths] } : {}),
     ...(input.scope && input.scope.length > 0 ? { scope: [...input.scope] } : {}),
     ...(input.sources && input.sources.length > 0 ? { sources: serializeSourcesForCanonicalIntent(input.sources) } : {}),
   });
+}
+
+/** 合并本轮显式 model / thoughtLevel / mode 覆盖至 Worker 本轮冻结执行快照（不污染冻结 Worker 基线）。 */
+export function mergeWorkerTurnExecutionSnapshot(
+  baseSnap: Readonly<Record<string, unknown>> | undefined,
+  overrides: {
+    readonly model?: string;
+    readonly thoughtLevel?: string;
+    readonly mode?: string;
+  },
+): Readonly<Record<string, unknown>> | undefined {
+  if (!baseSnap && !overrides.model && !overrides.thoughtLevel && !overrides.mode) {
+    return undefined;
+  }
+  return {
+    ...(baseSnap ?? {}),
+    ...(overrides.model ? { model: overrides.model } : {}),
+    ...(overrides.thoughtLevel ? { thoughtLevel: overrides.thoughtLevel } : {}),
+    ...(overrides.mode ? { mode: overrides.mode } : {}),
+  };
+}
+
+/** 续问事务内按冻结 workspaceId 复用原工作区行（存在则原样返回，严禁错写 workspaceKind）。 */
+export function findExistingWorkspaceRowInTx(
+  db: SqliteDatabaseLike,
+  workspaceId: string,
+): { readonly id: string; readonly kind: WorkspaceKind } | null {
+  const row = db
+    .prepare(`SELECT id, kind FROM workspaces WHERE id = ?`)
+    .get(workspaceId) as { id: string; kind: WorkspaceKind } | undefined;
+  return row ?? null;
+}
+
+/** 续问事务内解析生效 Hermes memoryKey：run 域强制按本次新 runId 计算，绝不继承首轮旧 run 域键。 */
+export function resolveWorkerContinueMemoryKey(params: {
+  readonly adapter: string;
+  readonly workerId: string;
+  readonly profile: string;
+  readonly runId: string;
+  readonly checkoutKey: string;
+  readonly projectId: string;
+  readonly cwd: string;
+  readonly inputMemoryKey?: string | null;
+  readonly inputExplicitMemoryKey?: string | null;
+  readonly inputMemoryScope?: string | null;
+  readonly configExplicitMemoryKey?: string | null;
+  readonly sole: Readonly<Record<string, unknown>>;
+  readonly baseSnap?: Readonly<Record<string, unknown>>;
+}): { readonly memoryKey: string | null; readonly memoryScope: string | null } {
+  if (params.adapter !== 'hermes-acp') {
+    const raw =
+      params.inputMemoryKey !== undefined
+        ? params.inputMemoryKey
+        : typeof params.sole['memoryKey'] === 'string'
+          ? params.sole['memoryKey']
+          : null;
+    return { memoryKey: raw, memoryScope: null };
+  }
+  const memberScope =
+    params.sole['memoryScope'] === null || typeof params.sole['memoryScope'] === 'string'
+      ? (params.sole['memoryScope'] as string | null)
+      : undefined;
+  const presetScope =
+    typeof params.baseSnap?.['memoryScope'] === 'string' ? (params.baseSnap['memoryScope'] as string) : null;
+  const effectiveRunScope = params.inputMemoryScope !== undefined ? params.inputMemoryScope : undefined;
+  const resolved = resolveHermesMemoryKey({
+    runId: params.runId,
+    caseId: params.workerId,
+    memberId: 'm1',
+    workerId: params.profile,
+    checkoutKey: params.checkoutKey,
+    projectId: params.projectId,
+    cwd: params.cwd,
+    independentBlind: false,
+    runMemoryScope: effectiveRunScope,
+    memberMemoryScope: memberScope,
+    presetMemoryScope: presetScope,
+    driverDefaultScope: 'case',
+  });
+  const explicit =
+    typeof params.inputExplicitMemoryKey === 'string' && params.inputExplicitMemoryKey.trim().length > 0
+      ? params.inputExplicitMemoryKey.trim()
+      : typeof params.configExplicitMemoryKey === 'string' && params.configExplicitMemoryKey.trim().length > 0
+        ? params.configExplicitMemoryKey.trim()
+        : typeof params.sole['explicitMemoryKey'] === 'string' && params.sole['explicitMemoryKey'].trim().length > 0
+          ? params.sole['explicitMemoryKey'].trim()
+          : null;
+  if (explicit) {
+    return { memoryKey: explicit, memoryScope: resolved.memoryScope };
+  }
+  if (resolved.memoryScope === 'run') {
+    return { memoryKey: resolved.memoryKey, memoryScope: 'run' };
+  }
+  const providedKey =
+    typeof params.inputMemoryKey === 'string' && params.inputMemoryKey.trim().length > 0
+      ? params.inputMemoryKey.trim()
+      : null;
+  return {
+    memoryKey: providedKey ?? resolved.memoryKey,
+    memoryScope: resolved.memoryScope,
+  };
+}
+
+export interface WorkerDispatchReplayResult {
+  readonly accepted: true;
+  readonly requestId: string;
+  readonly workerId: string;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly segment: number;
+  readonly revision: number;
+  readonly waitId: string;
+  readonly keep: boolean;
+  readonly replayed: true;
+}
+
+/** 检查同 requestId 的 Worker dispatch 控制帖重放（意图与冻结工作区一致则返回原回执，否则抛 REQUEST_CONFLICT）。 */
+export function replayWorkerDispatchIfExists(
+  db: SqliteDatabaseLike,
+  requestId: string,
+  intentStr: string,
+  foldedCwd: string,
+): WorkerDispatchReplayResult | null {
+  const existing = db
+    .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
+    .get(requestId) as
+    | { id: number; case_id: string; payload_json: string; receipt_json: string }
+    | undefined;
+  if (!existing) return null;
+
+  const payload = parseJsonObject(existing.payload_json);
+  const storedCwd =
+    typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
+      ? foldFrozenCwdKey(payload['frozenCwd'])
+      : '';
+  if (
+    payload['action'] === 'dispatch' &&
+    payload['canonicalIntent'] === intentStr &&
+    storedCwd === foldedCwd
+  ) {
+    const r = parseJsonObject(existing.receipt_json);
+    const wid = String(r['workerId'] ?? existing.case_id);
+    const seg = Number(r['segment'] ?? 1);
+    return {
+      accepted: true,
+      requestId,
+      workerId: wid,
+      caseId: wid,
+      runId: String(r['runId'] ?? ''),
+      segment: seg,
+      revision: Number(r['revision'] ?? 1),
+      waitId: String(r['waitId'] ?? `${wid}.s${seg}`),
+      keep: r['keep'] === true,
+      replayed: true,
+    };
+  }
+  throw new ContractError(
+    ERROR_CODES.REQUEST_CONFLICT,
+    `request_id=${requestId} 已存在但 dispatch 意图不一致。`,
+    { reason: 'idempotency_mismatch', details: { requestId, existingCaseId: existing.case_id } },
+  );
 }
 
 /** 构造 Worker 全仓可能存在 Run 的有界 case_id 集合：[workerId, ...participatedCaseIds, leasedCaseId?, ...extraCaseIds]。 */
@@ -425,6 +622,9 @@ export function acquireWorkerLeaseInTx(
       : {}),
     ...(optStr(sole['sessionKey']) ? { sessionKey: optStr(sole['sessionKey']) } : {}),
     ...(optStr(sole['memoryKey']) ? { memoryKey: optStr(sole['memoryKey']) } : {}),
+    ...(optStr(sole['explicitMemoryKey']) ?? optStr(workerRow.config['explicitMemoryKey'])
+      ? { explicitMemoryKey: optStr(sole['explicitMemoryKey']) ?? optStr(workerRow.config['explicitMemoryKey']) }
+      : {}),
     ...(sole['memoryScope'] === null || typeof sole['memoryScope'] === 'string'
       ? { memoryScope: sole['memoryScope'] as string | null }
       : {}),

@@ -566,6 +566,11 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
     !isAskReply &&
     stage === 'review' &&
     input.resumeKind !== 'continue' &&
+    !(
+      input.resumeKind === 'answer_human' &&
+      input.runIndependentBlind !== true &&
+      input.solicitIndependentReview !== true
+    ) &&
     (template !== 'review_loop' || !reviewers || reviewers.includes(input.memberId));
   const isConsultBlind =
     !isSelfOnly &&

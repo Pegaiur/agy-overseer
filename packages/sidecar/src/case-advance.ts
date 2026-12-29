@@ -5,6 +5,7 @@ import {
   decideReworkSettlement,
   decideSalonTurn,
   evaluateWriteDelivery,
+  resolveRunResumeKind,
   sanitizeInteractionSummary,
 } from '@ovsr/protocol';
 import type { AdvancePlanOutcome } from '@ovsr/store';
@@ -16,6 +17,7 @@ import {
   buildReviewSolicitReservation,
   extractRunTurnContext,
   isCurrentTurnBlind,
+  resolveReadOnlyBatchTriggerPostId,
   validatePeerActionEligibility,
   type MultiSettlementPlanContext,
   type TxPlanContext,
@@ -280,7 +282,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
     const canProduceDelivery =
       ctx.runDetail.access === 'write' && ctx.plan.producers.includes(ctx.runDetail.memberId);
     if (!canProduceDelivery) {
-      const triggerRefId = ctx.runDetail.triggerPostId;
+      const triggerRefId = resolveReadOnlyBatchTriggerPostId(ctx.runDetail);
       const isPeerAct =
         ctx.effectiveStatus === 'completed' &&
         ctx.parsedAction.ok &&
@@ -337,17 +339,21 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
 
     // review_loop 非正式 continue / self_only 或非评审员只读续谈，以及 consult / salon_blind 的 self_only 与非正式续谈：走只读续谈齐卷，绝不替代正式盲审
     const isSelfOnlyRun = runInput['historyScope'] === 'self_only';
+    const effectiveResumeKind = resolveRunResumeKind(runInput);
+    const isNonBlindReviewResume =
+      effectiveResumeKind === 'continue' ||
+      (effectiveResumeKind === 'answer_human' && runInput['independentBlind'] !== true);
     const isFormalGather =
       !isSelfOnlyRun &&
       ((tc.stage === 'review' &&
         ctx.caseDetail.template === 'review_loop' &&
-        runInput['resumeKind'] !== 'continue' &&
+        !isNonBlindReviewResume &&
         ctx.plan.reviewers.includes(ctx.runDetail.memberId) &&
         solicitPost?.kind === 'question' &&
         solicitPost.payload['kind'] === 'solicit') ||
       (tc.stage === 'review' &&
         ctx.caseDetail.template !== 'review_loop' &&
-        runInput['resumeKind'] !== 'continue' &&
+        !isNonBlindReviewResume &&
         solicitPost?.kind === 'question' &&
         solicitPost.payload['kind'] === 'solicit') ||
       (tc.stage === 'consult' &&
@@ -357,7 +363,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         solicitPost?.kind === 'question' &&
         solicitPost.payload['kind'] === 'solicit'));
     if (!isFormalGather) {
-      const triggerRefId = ctx.runDetail.triggerPostId;
+      const triggerRefId = resolveReadOnlyBatchTriggerPostId(ctx.runDetail);
       const isPeerAct =
         ctx.effectiveStatus === 'completed' &&
         ctx.parsedAction.ok &&

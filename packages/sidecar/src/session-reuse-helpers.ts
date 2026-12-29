@@ -7,6 +7,7 @@ import {
   isEphemeralRun,
   isMemberEligibleForInitialCaseThread,
   normalizeCodexSandboxMode,
+  resolveRunResumeKind,
   sanitizeCodexSandboxDetail,
   type CaseTemplate,
   type RunAccess,
@@ -151,6 +152,7 @@ export function extractPriorRunFingerprint(
     nonEmpty(prior.input['model']);
   const thoughtLevel =
     nonEmpty(prior.execution['thoughtLevel']) ??
+    nonEmpty(prior.execution['effort']) ??
     nonEmpty(reqObj['effort']) ??
     nonEmpty(prior.input['thoughtLevel']);
   const mode =
@@ -159,11 +161,12 @@ export function extractPriorRunFingerprint(
     'auto';
 
   const wsLc = prior.workspace?.lifecycle ?? {};
+  const isSameCase = prior.caseId === caseDetail.caseId;
   const priorCwd =
     nonEmpty(prior.input['cwd']) ??
     (prior.workspace?.kind === 'worktree' ? nonEmpty(wsLc['worktreeCwd']) : null) ??
-    nonEmpty(caseDetail.config['caseCwd']) ??
     nonEmpty(prior.workspace?.checkoutRoot) ??
+    (isSameCase ? nonEmpty(caseDetail.config['caseCwd']) : null) ??
     nonEmpty(caseDetail.projectRoot);
   if (!priorCwd) return null;
 
@@ -228,11 +231,18 @@ export function resolveNormalizedStageAndVia(params: {
 export function isRunExcludedFromPersistentHistory(
   run: RunDetailView,
   currentRunId: string,
+  options?: { readonly workerInstanceId?: string | null },
 ): boolean {
   if (run.runId === currentRunId) return true;
   if (run.input['inlinePeerAsk'] === true) return true;
   const tc = run.input['turnContext'] as Record<string, unknown> | undefined;
-  if (tc?.['via'] === 'ask_reply' || tc?.['stage'] === 'ask_reply') return true;
+  if (tc?.['via'] === 'ask_reply' || tc?.['stage'] === 'ask_reply') {
+    const runWorkerId = nonEmpty(run.execution['workerInstanceId']);
+    const targetWorkerId = nonEmpty(options?.workerInstanceId);
+    const isBorrowedWorkerAskReply =
+      runWorkerId !== null && (targetWorkerId === null || runWorkerId === targetWorkerId);
+    if (!isBorrowedWorkerAskReply) return true;
+  }
   if (isEphemeralRun({ input: run.input, binding: run.binding })) return true;
   return false;
 }
@@ -282,6 +292,17 @@ export function extractGatherSelectedRunIds(
  *   并在链尾 prior 上执行本次 self_only 会话续聊；
  * - 被后续临时重跑替代的旧 seed 永不解锁，确保自动预留与实际启动采用同一判定！
  */
+function isNonBlindReviewRun(run: RunDetailView): boolean {
+  const tc = run.input['turnContext'] as Record<string, unknown> | undefined;
+  if (nonEmpty(tc?.['stage']) !== 'review') return false;
+  if (run.input['independentBlind'] === true || run.binding['isolatedBlindSeed'] === true) {
+    return false;
+  }
+  const via = nonEmpty(tc?.['via']);
+  const resumeKind = resolveRunResumeKind(run.input);
+  return via === 'ask_reply' || resumeKind === 'continue' || resumeKind === 'answer_human';
+}
+
 export function checkSalonBlindRunUnlock(
   prior: RunDetailView,
   posts: readonly PostView[],
@@ -295,7 +316,9 @@ export function checkSalonBlindRunUnlock(
   const priorStage = nonEmpty(priorTc?.['stage']);
   const priorIsSelfOnly = prior.input['historyScope'] === 'self_only';
   const priorIsIsolatedBlind =
-    priorStage === 'review' || prior.binding['isolatedBlindSeed'] === true || priorIsSelfOnly;
+    (priorStage === 'review' && !isNonBlindReviewRun(prior)) ||
+    prior.binding['isolatedBlindSeed'] === true ||
+    priorIsSelfOnly;
 
   if (historyScope !== 'self_only') {
     if (priorStage !== 'salon_blind' && !priorIsIsolatedBlind) return { unlocked: true };
@@ -364,7 +387,7 @@ export function checkSalonBlindRunUnlock(
   const seedStage = nonEmpty(seedTc?.['stage']);
   const seedIsBlind =
     seedStage === 'salon_blind' ||
-    seedStage === 'review' ||
+    (seedStage === 'review' && !isNonBlindReviewRun(seedRun)) ||
     seedRun.binding['isolatedBlindSeed'] === true;
   if (!seedIsBlind) {
     return historyScope === 'self_only'

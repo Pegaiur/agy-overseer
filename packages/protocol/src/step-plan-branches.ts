@@ -39,6 +39,44 @@ export type StepLaunchKind =
   | 'salon_next_turn'
   | 'continue';
 
+/** 将 V6 stepLaunchKind 单源映射为既有 resumeKind 语义，保证预留/启动/提示词/结算对盲审与公开续谈判定一致。 */
+export function mapStepLaunchKindToResumeKind(launchKind: StepLaunchKind | string): string {
+  switch (launchKind) {
+    case 'reuse_blind_solicit':
+      return 'reuse_solicit';
+    case 'answer_human':
+      return 'answer_human';
+    case 'review':
+      return 'review';
+    case 'retry':
+      return 'retry';
+    case 'rework':
+      return 'rework';
+    case 'salon_next_turn':
+    case 'continue':
+      return 'continue';
+    default:
+      return launchKind;
+  }
+}
+
+/** 从 Run input 归一化提取 resumeKind（兼容显式 resumeKind 与仅含 stepLaunchKind 的历史 V6 Run）。 */
+export function resolveRunResumeKind(
+  runInput: Readonly<Record<string, unknown>> | undefined,
+): string | null {
+  if (!runInput) return null;
+  if (typeof runInput['resumeKind'] === 'string' && runInput['resumeKind'].trim().length > 0) {
+    return runInput['resumeKind'].trim();
+  }
+  if (
+    typeof runInput['stepLaunchKind'] === 'string' &&
+    runInput['stepLaunchKind'].trim().length > 0
+  ) {
+    return mapStepLaunchKindToResumeKind(runInput['stepLaunchKind'].trim());
+  }
+  return null;
+}
+
 export interface StepMutateOnlyPlan {
   readonly kind: 'mutate_only';
   readonly publish: boolean;

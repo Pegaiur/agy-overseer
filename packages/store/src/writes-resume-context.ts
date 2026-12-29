@@ -374,8 +374,35 @@ export function resolveCurrentSolicitFlags(
             tp['kind'] !== 'ask_return'
           ) {
             solicitPostId = trig.id;
-          } else if (trig.kind === 'note' || tp['kind'] === 'resume_turn') {
+          } else if (
+            trig.kind === 'note' ||
+            tp['kind'] === 'resume_turn' ||
+            (tp['kind'] === 'ask_return' && tp['independentReview'] === false)
+          ) {
             return { currentSolicitBlind: false, currentSolicitPublished: true };
+          } else if (tp['kind'] === 'ask') {
+            const originTrigId =
+              typeof tp['originTriggerPostId'] === 'number' &&
+              Number.isSafeInteger(tp['originTriggerPostId']) &&
+              (tp['originTriggerPostId'] as number) >= 1
+                ? (tp['originTriggerPostId'] as number)
+                : undefined;
+            if (originTrigId !== undefined) {
+              const origRow = db
+                .prepare(`SELECT id, kind, payload_json FROM posts WHERE id = ? AND case_id = ?`)
+                .get(originTrigId, caseId) as
+                | { id: number; kind: string; payload_json: string }
+                | undefined;
+              if (origRow) {
+                const op = parseJsonObject(origRow.payload_json);
+                if (origRow.kind === 'note' || op['independentReview'] !== true) {
+                  return { currentSolicitBlind: false, currentSolicitPublished: true };
+                }
+                solicitPostId = origRow.id;
+              }
+            } else if (srcInput['independentBlind'] === false) {
+              return { currentSolicitBlind: false, currentSolicitPublished: true };
+            }
           }
         }
       } else if (srcInput['resumeKind'] === 'continue' || srcInput['resumeKind'] === 'answer_human') {

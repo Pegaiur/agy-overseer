@@ -29,8 +29,10 @@ import {
   type PendingHandoverPlan,
 } from './case-advance.ts';
 import {
+  buildInlinePeerFilteredTurnSpec,
   compileStoredRunTurnSpec,
   resolveRunDeadlineAt,
+  resolveStoredRunLaunchOverrides,
   resolveStoredRunLaunchWorkspace,
 } from './case-launch-context.ts';
 import {
@@ -127,6 +129,7 @@ export function buildLaunchRequestForStoredRun(params: {
     overrideDeadlineMs: params.runDeadlineMs,
   });
 
+  const inlineTurnSpec = buildInlinePeerFilteredTurnSpec(plan, turnSpec);
   const peerPrep = isInlineChild
     ? { inlinePeerActive: false, allowedTargets: [] as readonly string[] }
     : peerInline.prepareForParentRun({
@@ -136,71 +139,20 @@ export function buildLaunchRequestForStoredRun(params: {
         plan,
         member,
         turnContext: tc,
-        turnSpec,
+        turnSpec: inlineTurnSpec,
         workspaceId: runDetail.workspaceId,
         deadlineAt,
       });
 
-  const cfgSourceRunId =
-    typeof caseDetail.config['sourceRunId'] === 'string' && caseDetail.config['sourceRunId'].length > 0
-      ? (caseDetail.config['sourceRunId'] as string)
-      : undefined;
-  const cfgSourceMode =
-    caseDetail.config['sourceMode'] === 'changes' || caseDetail.config['sourceMode'] === 'default'
-      ? (caseDetail.config['sourceMode'] as 'default' | 'changes')
-      : undefined;
-
-  const firstInput = caseDetail.template === 'single' ? firstRunInputRaw : {};
-  const optMetaStr = (key: string): string | undefined => {
-    const fromRun = runDetail.input[key];
-    if (typeof fromRun === 'string' && fromRun.length > 0) return fromRun;
-    const fromRaw = rawMemberObj[key];
-    if (typeof fromRaw === 'string' && fromRaw.length > 0) return fromRaw;
-    const fromFirst = firstInput[key];
-    if (typeof fromFirst === 'string' && fromFirst.length > 0) return fromFirst;
-    return undefined;
-  };
-  const resolvedEphemeral =
-    turnSpec.sessionLifespan === 'ephemeral'
-      ? ('ephemeral' as const)
-      : ((optMetaStr('ephemeralTriState') as LaunchRunRequest['ephemeralTriState'] | undefined) ??
-          member.ephemeralTriState);
-  const resolvedKeepSessionDir =
-    typeof rawMemberObj['keepSessionDir'] === 'boolean'
-      ? (rawMemberObj['keepSessionDir'] as boolean)
-      : typeof firstInput['keepSessionDir'] === 'boolean'
-        ? (firstInput['keepSessionDir'] as boolean)
-        : undefined;
-  const resolvedSourceRunId = cfgSourceRunId ?? optMetaStr('sourceRunId');
-  const resolvedSourceMode =
-    cfgSourceMode ??
-    (optMetaStr('sourceMode') === 'changes' || optMetaStr('sourceMode') === 'default'
-      ? (optMetaStr('sourceMode') as 'default' | 'changes')
-      : undefined);
-
-  const isStandbySingle =
-    caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
-  const runOwnThreadId =
-    typeof runDetail.input['threadId'] === 'string' && runDetail.input['threadId'].trim().length > 0
-      ? runDetail.input['threadId'].trim()
-      : caseDetail.template === 'single' && !isStandbySingle
-        ? optMetaStr('threadId')
-        : undefined;
-  const resolvedWorkerId =
-    (typeof runDetail.execution['workerId'] === 'string' && runDetail.execution['workerId'].length > 0
-      ? (runDetail.execution['workerId'] as string)
-      : undefined) ??
-    (typeof rawMemberObj['workerId'] === 'string' && rawMemberObj['workerId'].length > 0
-      ? (rawMemberObj['workerId'] as string)
-      : undefined) ??
-    member.workerId;
-  const resolvedMemoryScope =
-    (typeof runDetail.input['memoryScope'] === 'string' ? (runDetail.input['memoryScope'] as string) : undefined) ??
-    (typeof runDetail.execution['memoryScope'] === 'string' ? (runDetail.execution['memoryScope'] as string) : undefined) ??
-    (typeof rawMemberObj['memoryScope'] === 'string' ? (rawMemberObj['memoryScope'] as string) : undefined) ??
-    member.memoryScope;
-  const resolvedHermesHome =
-    optMetaStr('hermesHome') ?? member.hermesHome;
+  const ov = resolveStoredRunLaunchOverrides({
+    caseDetail,
+    runDetail,
+    member,
+    rawMemberObj,
+    firstRunInput: firstRunInputRaw,
+    turnSpec,
+    isInlineChild,
+  });
   const isBlindTurn = turnSpec.blindIsolated || runDetail.input['independentBlind'] === true;
   const threadTitle = resolveRunThreadTitle({
     caseTitle: caseDetail.title,
@@ -222,20 +174,22 @@ export function buildLaunchRequestForStoredRun(params: {
     adapter: runDetail.adapter,
     purpose: runDetail.purpose,
     access: runDetail.access,
-    brief: caseDetail.brief,
-    ephemeralTriState: resolvedEphemeral,
+    brief: ov.effectiveBrief,
+    ephemeralTriState: ov.ephemeralTriState,
     cwd,
     cwdRel,
     sessionKey: runDetail.sessionKey ?? undefined,
     memoryKey: runDetail.memoryKey ?? undefined,
-    ...(resolvedWorkerId ? { workerId: resolvedWorkerId } : {}),
-    ...(resolvedMemoryScope !== undefined ? { memoryScope: resolvedMemoryScope } : {}),
-    ...(resolvedHermesHome ? { hermesHome: resolvedHermesHome } : {}),
+    ...(ov.workerId ? { workerId: ov.workerId } : {}),
+    ...(ov.v6Identity.workerInstanceId ? { workerInstanceId: ov.v6Identity.workerInstanceId } : {}),
+    ...(ov.effectiveMemberSlot !== undefined ? { memberSlot: ov.effectiveMemberSlot } : {}),
+    ...(ov.memoryScope !== undefined ? { memoryScope: ov.memoryScope } : {}),
+    ...(ov.hermesHome ? { hermesHome: ov.hermesHome } : {}),
     ...(runDetail.input['independentBlind'] === true || forceIndependentSession
       ? { independentBlind: true }
       : {}),
     ...(launchWs.checkoutKey ? { checkoutKey: launchWs.checkoutKey } : {}),
-    ...(runOwnThreadId ? { threadId: runOwnThreadId } : {}),
+    ...(ov.threadId ? { threadId: ov.threadId } : {}),
     ...(fallbackProjectName ? { fallbackProjectName } : {}),
     ...(threadTitle ? { threadTitle } : {}),
     ...(isBlindTurn ? { threadTitleKind: 'blind_placeholder' as const } : {}),
@@ -245,17 +199,17 @@ export function buildLaunchRequestForStoredRun(params: {
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
-    ...(resolvedSourceRunId ? { sourceRunId: resolvedSourceRunId } : {}),
-    ...(resolvedSourceMode ? { sourceMode: resolvedSourceMode } : {}),
+    ...(ov.sourceRunId ? { sourceRunId: ov.sourceRunId } : {}),
+    ...(ov.sourceMode ? { sourceMode: ov.sourceMode } : {}),
     worktree,
     reuseWorktree,
     expectedLockedCheckout,
-    resumeSessionId: forceIndependentSession ? undefined : (member.resumeSessionId ?? optMetaStr('resumeSessionId')),
-    sessionId: forceIndependentSession ? undefined : (member.sessionId ?? optMetaStr('sessionId')),
-    ...(resolvedKeepSessionDir !== undefined ? { keepSessionDir: resolvedKeepSessionDir } : {}),
-    model: member.model ?? optMetaStr('model'),
-    thoughtLevel: member.thoughtLevel ?? optMetaStr('thoughtLevel'),
-    mode: member.mode ?? optMetaStr('mode'),
+    resumeSessionId: ov.resumeSessionId,
+    sessionId: ov.sessionId,
+    ...(ov.keepSessionDir !== undefined ? { keepSessionDir: ov.keepSessionDir } : {}),
+    model: ov.model,
+    thoughtLevel: ov.thoughtLevel,
+    mode: ov.mode,
     ...(typeof runDetail.input['directivePostId'] === 'number' &&
     Number.isSafeInteger(runDetail.input['directivePostId']) &&
     runDetail.input['directivePostId'] >= 1

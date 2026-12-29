@@ -66,6 +66,8 @@ export {
 
 export {
   cleanupClosedCaseAgySessionDirs,
+  cleanupClosedEntityAgySessionDirs,
+  cleanupRetiredWorkerAgySessionDir,
   sanitizeEngineLogText,
   type AgySessionCleanupResult,
 } from './agy-session-cleanup.ts';
@@ -95,6 +97,12 @@ export {
   STANDBY_CHECKOUT_VERIFY_HINT,
   prepareStandbySinglePromptContext,
 } from './standby-context.ts';
+
+export {
+  WORKER_CHECKOUT_VERIFY_HINT,
+  prepareV6WorkerPromptContext,
+  resolvePendingV6WorkerImagePaths,
+} from './worker-context.ts';
 
 export {
   finalizeRunDeliveryArtifacts,

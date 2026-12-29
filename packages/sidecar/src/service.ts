@@ -7,7 +7,6 @@ import {
   ContractError,
   ERROR_CODES,
   MAX_CASE_RUNS,
-  WORKSPACE_PATH_SELECTOR_KEYS,
   extractReuseWorkspaceId,
   isReuseWorkspaceMode,
   resolveEffectiveWorkspaceOption,
@@ -21,7 +20,6 @@ import {
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import {
-  assertAbsoluteLocalPathOrFileUri,
   foldFrozenCwdKey,
   probeWorkspace,
   realpathSafe,
@@ -50,6 +48,13 @@ import {
   handleMultiTemplateCaseStart,
   parseResumeCaseInput,
 } from './service-case-multi.ts';
+import { handleV6CaseOpen, handleV6CaseStep } from './service-case-v6.ts';
+import { handleV6WorkerDispatch, isV6WorkerDispatchRequest } from './service-worker.ts';
+import {
+  resolveCaseWorkspaceCoords,
+  resolveSidecarWorkspacePath,
+  validateWorkspaceSelectors,
+} from './service-workspace.ts';
 import { evaluateInitialCodexEphemeral } from './session-wiring.ts';
 import {
   WorkersConfigLoader,
@@ -88,49 +93,6 @@ function asOptionalString(value: unknown): string | undefined {
 function asOptionalNumber(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   return value;
-}
-
-function readStrictOptionalSelector(
-  input: Record<string, unknown>,
-  key: string,
-): { readonly provided: boolean; readonly value?: string } {
-  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) {
-    return { provided: false };
-  }
-  if (typeof input[key] !== 'string' || input[key].trim().length === 0) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `字段 ${key} 必须为非空字符串。`,
-      { reason: 'invalid_workspace_selector', details: { field: key } },
-    );
-  }
-  return { provided: true, value: input[key].trim() };
-}
-
-function validateWorkspaceSelectors(input: Record<string, unknown>): {
-  readonly explicitPath?: string;
-  readonly explicitProjectId?: string;
-} {
-  let explicitPath: string | undefined;
-  let anyPathProvided = false;
-  for (const key of WORKSPACE_PATH_SELECTOR_KEYS) {
-    const parsed = readStrictOptionalSelector(input, key);
-    if (parsed.provided) {
-      anyPathProvided = true;
-      if (explicitPath === undefined) {
-        explicitPath = parsed.value;
-      }
-    }
-  }
-  const projectIdParsed = readStrictOptionalSelector(input, 'projectId');
-  if (anyPathProvided && projectIdParsed.provided) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      'projectPath（或 cwd/workspacePath/targetPath）与 projectId 互斥，禁止同时传入。',
-      { reason: 'conflicting_workspace_selectors' },
-    );
-  }
-  return { explicitPath, explicitProjectId: projectIdParsed.value };
 }
 
 export class SidecarService {
@@ -238,31 +200,7 @@ export class SidecarService {
     input: Record<string, unknown>,
     sessionRoot?: string,
   ): Promise<{ readonly cwd: string; readonly explicitProjectId?: string }> {
-    const { explicitPath, explicitProjectId } = validateWorkspaceSelectors(input);
-
-    if (explicitPath) {
-      return { cwd: realpathSafe(assertAbsoluteLocalPathOrFileUri(explicitPath, 'projectPath')) };
-    }
-    if (explicitProjectId) {
-      const projects = this.#store.listProjects();
-      const matched = projects.find((p) => p.projectId === explicitProjectId);
-      if (!matched) {
-        throw new ContractError(
-          ERROR_CODES.NOT_FOUND,
-          `找不到已登记的 projectId：${explicitProjectId}`,
-          { reason: 'project_not_found', details: { projectId: explicitProjectId } },
-        );
-      }
-      return { cwd: realpathSafe(matched.projectRoot), explicitProjectId };
-    }
-    if (asOptionalString(sessionRoot)) {
-      return { cwd: realpathSafe(sessionRoot!) };
-    }
-    throw new ContractError(
-      ERROR_CODES.WORKSPACE_REQUIRED,
-      '必须提供 projectPath / projectId 或唯一会话工作区根路径。',
-      { reason: 'workspace_required' },
-    );
+    return resolveSidecarWorkspacePath(this.#store, input, sessionRoot);
   }
 
   async #handleDispatch(
@@ -274,6 +212,26 @@ export class SidecarService {
       readonly legacyUnliftedMaxRuns: unknown;
     },
   ): Promise<unknown> {
+    if (!replayCompat && isV6WorkerDispatchRequest(input, this.#store)) {
+      return await handleV6WorkerDispatch({
+        input,
+        sessionRoot,
+        actor,
+        engine: this.#engine,
+        store: this.#store,
+        drivers: this.#drivers,
+        workersLoader: this.#workersLoader,
+        worktreeManager: this.#worktreeManager,
+        runsDir: this.#runsDir,
+        probeWorkspaceFn: this.#probeWorkspaceFn,
+        resolveWorkspacePath: (inp, sr) => this.#resolveWorkspacePath(inp, sr),
+        hasExplicitWorkspaceSelector: (inp) => {
+          const sel = validateWorkspaceSelectors(inp);
+          return Boolean(sel.explicitPath || sel.explicitProjectId);
+        },
+        assertNotDraining: () => this.#assertNotDraining(),
+      });
+    }
     if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
       if (typeof input['mode'] !== 'string' || input['mode'].trim().length === 0) {
         throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串。', {
@@ -595,6 +553,31 @@ export class SidecarService {
     }
 
     switch (action) {
+      case 'open': {
+        const resolvedWorkspace = resolveCaseWorkspaceCoords(this.#store, input, sessionRoot);
+        return await handleV6CaseOpen({
+          input,
+          actor,
+          resolvedWorkspace,
+          store: this.#store,
+          engine: this.#engine,
+          drivers: this.#drivers,
+          workersLoader: this.#workersLoader,
+          worktreeManager: this.#worktreeManager,
+          runsDir: this.#runsDir,
+          probeWorkspaceFn: this.#probeWorkspaceFn,
+          assertNotDraining: () => this.#assertNotDraining(),
+        });
+      }
+      case 'step':
+        return await handleV6CaseStep({
+          input,
+          store: this.#store,
+          engine: this.#engine,
+          drivers: this.#drivers,
+          workersLoader: this.#workersLoader,
+          assertNotDraining: () => this.#assertNotDraining(),
+        });
       case 'start': {
         const template = asOptionalString(input['template']) ?? 'single';
         const hasMembers =
@@ -629,37 +612,11 @@ export class SidecarService {
             { reason: 'unsupported_template', details: { template } },
           );
         }
-        const selectors = validateWorkspaceSelectors(input);
-        const reuseWsId = extractReuseWorkspaceId(input);
-        const isReuse = reuseWsId !== undefined;
-        let cwd: string;
-        let explicitProjectId: string | undefined;
-        let hasCallerPath = false;
-        const hasExplicitPath = Boolean(selectors.explicitPath || asOptionalString(sessionRoot));
-        if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
-          hasCallerPath = true;
-          const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
-          cwd = resolved.cwd;
-          explicitProjectId = resolved.explicitProjectId;
-        } else if (isReuse) {
-          const existingWs = this.#store.queryWorkspace(reuseWsId);
-          if (!existingWs) {
-            throw new ContractError(
-              ERROR_CODES.NOT_FOUND,
-              `找不到待重挂的工作区：${reuseWsId}`,
-              { reason: 'workspace_not_found' },
-            );
-          }
-          cwd = realpathSafe(existingWs.checkoutRoot);
-        } else {
-          const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
-          cwd = resolved.cwd;
-          explicitProjectId = resolved.explicitProjectId;
-        }
+        const resolvedWorkspace = resolveCaseWorkspaceCoords(this.#store, input, sessionRoot);
         return await handleMultiTemplateCaseStart({
           input,
           actor,
-          resolvedWorkspace: { cwd, explicitProjectId, hasCallerPath, hasExplicitPath },
+          resolvedWorkspace,
           store: this.#store,
           engine: this.#engine,
           drivers: this.#drivers,
@@ -744,13 +701,15 @@ export class SidecarService {
     const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
     const runId = asOptionalString(input['runId']);
     const caseId = asOptionalString(input['caseId']);
-    if (!runId && !caseId) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'stop 必须指定 runId 或 caseId。');
+    const workerId = asOptionalString(input['workerId']);
+    if (!runId && !caseId && !workerId) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'stop 必须指定 runId、workerId 或 caseId。');
     }
     return await this.#engine.stop({
       requestId,
       runId,
       caseId,
+      workerId,
       expectedRevision: asOptionalNumber(input['expectedRevision']),
       reason: asOptionalString(input['reason']),
     });

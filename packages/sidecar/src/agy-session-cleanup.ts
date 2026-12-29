@@ -2,9 +2,17 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { isActiveRunStatus } from '@ovsr/protocol';
+import {
+  isActiveRunStatus,
+  parseV6RoomConfig,
+  parseV6WorkerConfig,
+} from '@ovsr/protocol';
 import { foldPathKey, isWithinRootWin, realpathSafe } from '@ovsr/platform';
-import { computePersistentGeminiDir, computePersistentSessionKey } from '@ovsr/drivers';
+import {
+  computePersistentGeminiDir,
+  computePersistentSessionKey,
+  computeWorkerGeminiDir,
+} from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
 
 const AUTH_SCHEME_RE =
@@ -92,8 +100,11 @@ export function cleanupClosedCaseAgySessionDirs(params: {
     }
   }
 
-  // 兜底枚举 1..8 成员槽位持久目录（兼容运行已无 binding.geminiDir 仍留存的物理目录）
-  for (let slot = 1; slot <= 8; slot += 1) {
+  // 兜底枚举 1..max(8, nextInlineSlot - 1) 成员槽位持久目录（兼容删席补入第 9 及以上槽位与历史无 binding.geminiDir 物理目录）
+  // 严格限定前缀 gemini-case-<safeCase>-m，绝不误删借入持久 Worker 的 gemini-worker-<safeWorkerId>
+  const v6Room = parseV6RoomConfig(caseDetail.config['v6']);
+  const maxSlot = Math.max(8, (v6Room?.nextInlineSlot ?? 9) - 1);
+  for (let slot = 1; slot <= maxSlot; slot += 1) {
     const expected = computePersistentGeminiDir(realRoot, caseId, slot);
     const key = computePersistentSessionKey(caseId, slot);
     if (lockedSessionKeys.has(key)) {
@@ -138,4 +149,102 @@ export function cleanupClosedCaseAgySessionDirs(params: {
   }
 
   return { removedDirs, skippedDirs };
+}
+
+/**
+ * 退役后安全清理指定 V6 Worker 的持久 AGY 会话目录（`<worktreesDir>/gemini-worker-<safeWorkerId>`）：
+ * - 仅当 Worker 处于 `state === 'closed'` 且跨全部参与房零活跃/未释放 Run 时允许删除；
+ * - 严格 realpathSafe 锚定在 worktreesDir 内，拒绝符号链接 / Junction 逃逸。
+ */
+export function cleanupRetiredWorkerAgySessionDir(params: {
+  readonly store: StoreHandle;
+  readonly workerId: string;
+  readonly worktreesDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly onCleanupError?: () => void;
+}): AgySessionCleanupResult {
+  const { store, workerId, worktreesDir } = params;
+  const platform = params.platform ?? process.platform;
+  if (!worktreesDir || worktreesDir.trim().length === 0) {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+
+  const workerDetail = store.queryCaseDetail(workerId, { viewer: 'internal_gather', limit: 1 });
+  if (!workerDetail || workerDetail.state !== 'closed') {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+  const v6Worker = parseV6WorkerConfig(workerDetail.config['v6']);
+  if (!v6Worker) {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+
+  let history: ReturnType<StoreHandle['queryWorkerRunHistory']> = [];
+  try {
+    history = store.queryWorkerRunHistory(workerId);
+  } catch {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+  const hasUnreleased = history.some(
+    (r) => isActiveRunStatus(r.status) || r.releasedAt === null,
+  );
+  const realRoot = realpathSafe(worktreesDir);
+  const safeWorker = workerId.replace(/[^A-Za-z0-9._-]/g, '_');
+  const expectedBase = `gemini-worker-${safeWorker}`;
+  const expectedDir = computeWorkerGeminiDir(realRoot, workerId);
+
+  if (hasUnreleased) {
+    return {
+      removedDirs: [],
+      skippedDirs: fs.existsSync(expectedDir) ? [expectedDir] : [],
+    };
+  }
+  if (!fs.existsSync(expectedDir)) {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+
+  try {
+    if (fs.lstatSync(expectedDir).isSymbolicLink()) {
+      return { removedDirs: [], skippedDirs: [expectedDir] };
+    }
+    const realDir = realpathSafe(expectedDir);
+    if (
+      !isWithinRootWin(realDir, realRoot) ||
+      foldPathKey(realDir, platform) === foldPathKey(realRoot, platform) ||
+      path.basename(realDir) !== expectedBase
+    ) {
+      return { removedDirs: [], skippedDirs: [expectedDir] };
+    }
+    fs.rmSync(realDir, { recursive: true, force: true });
+    return { removedDirs: [realDir], skippedDirs: [] };
+  } catch {
+    params.onCleanupError?.();
+    return { removedDirs: [], skippedDirs: [expectedDir] };
+  }
+}
+
+/** 统一按实体类型清理已关闭/已退役实体的 AGY 会话目录（V6 Worker 仅清自身目录，Case 仅清内联席目录）。 */
+export function cleanupClosedEntityAgySessionDirs(params: {
+  readonly store: StoreHandle;
+  readonly caseId: string;
+  readonly worktreesDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly onCleanupError?: () => void;
+}): AgySessionCleanupResult {
+  if (!params.worktreesDir || params.worktreesDir.trim().length === 0) {
+    return { removedDirs: [], skippedDirs: [] };
+  }
+  const detail = params.store.queryCaseDetail(params.caseId, {
+    viewer: 'internal_gather',
+    limit: 1,
+  });
+  if (detail && parseV6WorkerConfig(detail.config['v6']) !== null) {
+    return cleanupRetiredWorkerAgySessionDir({
+      store: params.store,
+      workerId: params.caseId,
+      worktreesDir: params.worktreesDir,
+      platform: params.platform,
+      onCleanupError: params.onCleanupError,
+    });
+  }
+  return cleanupClosedCaseAgySessionDirs(params);
 }

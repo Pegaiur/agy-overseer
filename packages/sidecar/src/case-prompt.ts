@@ -4,6 +4,8 @@ import {
   REVIEW_OUTCOMES,
   REWORK_OUTCOMES,
   compileRunTurnSpec,
+  parseV6RoomConfig,
+  resolveRunResumeKind,
   type CompiledCasePlan,
   type CompiledTurnSpec,
   type DeliveredContextMetadata,
@@ -182,15 +184,23 @@ function buildActionGuide(params: {
     lines.push('当前为深度 1 接手回合，禁止继续发起 ask_peer 或 handover。');
   } else if (!isBlindTurn && (mode === 'full' || !hasDeliveredPeerGuide)) {
     // 盲审回合严格隔离协作者名册与直连指引；
-    // full 或首次进入非盲 depth-0 delta（如 salon_blind -> salon_turn#1）补注一次白名单，已交付则省略防重复膨胀
+    // full 或首次进入非盲 depth-0 delta（或调席递增 rosterRevision 失效后）补注最新白名单，已交付则省略防重复膨胀
+    const endTurnAllTargets = allowedActions.allowedAskTargets;
     if (inlinePeerActive && allowedAskTargets.length > 0) {
       lines.push(
         `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询（问题应尽量自足，必要时通过 refs 附文件路径或 #postId）。`,
       );
+      const inlineSet = new Set(allowedAskTargets);
+      const endTurnOnlyTargets = endTurnAllTargets.filter((t) => !inlineSet.has(t));
+      if (endTurnOnlyTargets.length > 0) {
+        lines.push(
+          `回合末可经 \`ovsr-action\` 向持久顾问席 [${endTurnOnlyTargets.join(', ')}] 发起只读问询（不走轮内直连，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
+        );
+      }
       deliveredPeerGuide = true;
-    } else if (allowedActions.askPeer) {
+    } else if (allowedActions.askPeer && endTurnAllTargets.length > 0) {
       lines.push(
-        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${allowedActions.allowedAskTargets.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
+        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${endTurnAllTargets.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
       );
       deliveredPeerGuide = true;
     }
@@ -246,6 +256,19 @@ export function buildMultiMemberPromptBundle(params: {
   // 定向查询全部 reply 帖（绕过默认 100 帖分页）
   const allVisibleReplies: readonly PostView[] = store.queryAllCaseReplies(params.caseId, 'external');
 
+  const runInput = asObj(runDetail?.input);
+  const turnContext = runInput['turnContext'] as ProtocolTurnContext | undefined;
+  const isInlineChild = runInput['inlinePeerAsk'] === true;
+  const config = caseDetail?.config ?? {};
+  const v6Room = parseV6RoomConfig(config['v6']);
+  const member = params.plan?.members.find((m) => m.id === params.memberId);
+  const memberWorkerInstanceId =
+    member?.workerInstanceId ??
+    (typeof runDetail?.execution['workerInstanceId'] === 'string' &&
+    runDetail.execution['workerInstanceId'].trim().length > 0
+      ? (runDetail.execution['workerInstanceId'] as string).trim()
+      : null);
+
   const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
   let deltaChain: ResumeDeltaChain | null = null;
   if (isDelta && params.resumedFromRunId) {
@@ -256,14 +279,10 @@ export function buildMultiMemberPromptBundle(params: {
       resumedFromRunId: params.resumedFromRunId,
       allReplies: allVisibleReplies,
       caseDetail,
+      workerInstanceId: memberWorkerInstanceId,
+      ...(v6Room ? { currentRosterRevision: v6Room.rosterRevision } : {}),
     });
   }
-
-  const runInput = asObj(runDetail?.input);
-  const turnContext = runInput['turnContext'] as ProtocolTurnContext | undefined;
-  const isInlineChild = runInput['inlinePeerAsk'] === true;
-  const config = caseDetail?.config ?? {};
-  const member = params.plan?.members.find((m) => m.id === params.memberId);
   const effectiveAccess =
     params.access ??
     (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
@@ -285,7 +304,7 @@ export function buildMultiMemberPromptBundle(params: {
     turnContext,
     purpose: runDetail?.purpose,
     isInlineChild,
-    resumeKind: typeof runInput['resumeKind'] === 'string' ? runInput['resumeKind'] : null,
+    resumeKind: resolveRunResumeKind(runInput),
     solicitIndependentReview:
       consultSolicitPost ? consultSolicitPost.payload['independentReview'] === true : undefined,
     runIndependentBlind:
@@ -293,6 +312,7 @@ export function buildMultiMemberPromptBundle(params: {
         ? (runInput['independentBlind'] as boolean)
         : undefined,
     explicitReviewRetry: runInput['explicitReviewRetry'] === true,
+    ...(member?.seatKind === 'borrowed' ? { isBorrowedPersistentWorker: true } : {}),
     ...(runHistoryScope ? { historyScope: runHistoryScope } : {}),
   });
   const { stage, via, blindIsolated: isFormalBlind, historyVisibility } = turnSpec;
@@ -423,6 +443,9 @@ export function buildMultiMemberPromptBundle(params: {
     ? clipAskReplyBrief(caseDetail?.brief ?? params.brief)
     : undefined;
 
+  const isCrossRoomFirstEntry =
+    isDelta && deltaChain !== null && !deltaChain.hasDeliveredBriefForCurrentCase;
+
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -446,9 +469,11 @@ export function buildMultiMemberPromptBundle(params: {
     ...(isDelta
       ? {
           isDelta: true,
-          deltaHeader: '[同一会话增量续聊] 以下仅补充上次发言后的新增材料与本轮指令。',
-          omitBrief: true,
-          omitScope: true,
+          deltaHeader: isCrossRoomFirstEntry
+            ? '[跨房持久会话接续] 你已保留此前探索记忆；以下补充本协作房间的委托简报与公开背景。'
+            : '[同一会话增量续聊] 以下仅补充上次发言后的新增材料与本轮指令。',
+          omitBrief: !isCrossRoomFirstEntry,
+          omitScope: !isCrossRoomFirstEntry,
           omitStaticGuides: true,
           omitDeliveryPatchBody,
           ...(deltaChain?.previouslyDeliveredEntryPaths

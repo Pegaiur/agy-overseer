@@ -55,30 +55,48 @@ function truncateUtf16SafeLocal(text: string, maxChars: number): string {
   return text.slice(0, cut);
 }
 
-/** 从完整帖子时间线提取全部携带有效正文的 control(resume) 协调者指令（历史缺 messageScope 帖默认按 turn 处理，绝不回潮广播）。 */
+/** 从完整帖子时间线提取全部携带有效正文的协调者指令（兼容 V6 control(step) 与历史 V5 control(resume)）。 */
 export function extractCoordinatorDirectives(
   posts: readonly PostView[],
 ): readonly CoordinatorDirectiveEntry[] {
   const out: CoordinatorDirectiveEntry[] = [];
   for (const post of posts) {
     if (post.kind !== 'control') continue;
-    if (post.payload['action'] !== 'resume') continue;
+    const action = post.payload['action'];
+    if (action !== 'resume' && action !== 'step') continue;
     const rawMsg = post.payload['message'];
     if (typeof rawMsg !== 'string') continue;
     const message = rawMsg.trim();
     if (message.length === 0) continue;
 
-    const rawScope = post.payload['messageScope'];
     const planObj =
       post.payload['plan'] && typeof post.payload['plan'] === 'object' && !Array.isArray(post.payload['plan'])
         ? (post.payload['plan'] as Record<string, unknown>)
         : undefined;
-    const planScope = planObj?.['messageScope'];
-    const scope: ResumeMessageScope = isResumeMessageScope(rawScope)
-      ? rawScope
-      : isResumeMessageScope(planScope)
-        ? planScope
-        : 'turn';
+
+    let scope: ResumeMessageScope;
+    if (action === 'step') {
+      const launchKind = typeof planObj?.['launchKind'] === 'string' ? planObj['launchKind'] : '';
+      if (planObj?.['blind'] === true) {
+        scope = 'brief';
+      } else if (
+        launchKind === 'answer_human' ||
+        launchKind === 'rework' ||
+        launchKind === 'retry'
+      ) {
+        scope = 'turn';
+      } else {
+        scope = 'public';
+      }
+    } else {
+      const rawScope = post.payload['messageScope'];
+      const planScope = planObj?.['messageScope'];
+      scope = isResumeMessageScope(rawScope)
+        ? rawScope
+        : isResumeMessageScope(planScope)
+          ? planScope
+          : 'turn';
+    }
 
     out.push({
       postId: post.id,

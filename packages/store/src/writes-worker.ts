@@ -12,6 +12,7 @@ import {
   type RunAccess,
   type V6SeatSpec,
   type V6WorkerConfig,
+  type WorkspaceDispatchMode,
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
@@ -37,10 +38,14 @@ import {
   buildCreateWorkerDispatchIntent,
   buildWorkerCandidateCaseIds,
   buildWorkerExecutionJson,
+  findExistingWorkspaceRowInTx,
   loadV6WorkerRowInTx,
+  mergeWorkerTurnExecutionSnapshot,
   queryWorkerUnreleasedRunsInTx,
   releaseAllRoomWorkerLeasesInTx,
   releaseWorkerLeaseInTx,
+  replayWorkerDispatchIfExists,
+  resolveWorkerContinueMemoryKey,
   type AcquiredWorkerLeaseInfo,
   type V6WorkerRow,
   type WorkerUnreleasedScan,
@@ -51,10 +56,14 @@ export {
   assertWorkerPhysicallyFreeInTx,
   buildWorkerCandidateCaseIds,
   buildWorkerExecutionJson,
+  findExistingWorkspaceRowInTx,
   loadV6WorkerRowInTx,
+  mergeWorkerTurnExecutionSnapshot,
   queryWorkerUnreleasedRunsInTx,
   releaseAllRoomWorkerLeasesInTx,
   releaseWorkerLeaseInTx,
+  replayWorkerDispatchIfExists,
+  resolveWorkerContinueMemoryKey,
   type AcquiredWorkerLeaseInfo,
   type V6WorkerRow,
   type WorkerUnreleasedScan,
@@ -67,6 +76,7 @@ export interface CreateWorkerDispatchInput {
   readonly projectRoot: string;
   readonly frozenCwd: string;
   readonly workspace: WorkspaceProbeResult;
+  readonly workspaceMode?: WorkspaceDispatchMode;
   readonly workspaceKind?: WorkspaceKind;
   readonly baseCommit?: string | null;
   readonly workspaceLifecycleExtra?: Readonly<Record<string, unknown>>;
@@ -109,6 +119,7 @@ export interface ContinueWorkerDispatchInput {
   readonly brief: string;
   readonly frozenCwd: string;
   readonly workspace: WorkspaceProbeResult;
+  readonly workspaceId?: string;
   readonly workspaceKind?: WorkspaceKind;
   readonly baseCommit?: string | null;
   readonly workspaceLifecycleExtra?: Readonly<Record<string, unknown>>;
@@ -119,6 +130,8 @@ export interface ContinueWorkerDispatchInput {
   readonly purpose?: string;
   readonly sessionKey?: string | null;
   readonly memoryKey?: string | null;
+  readonly explicitMemoryKey?: string | null;
+  readonly memoryScope?: string | null;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
@@ -167,52 +180,6 @@ export interface RetireWorkerResult {
   readonly replayed: boolean;
 }
 
-function replayWorkerDispatchIfExists(
-  db: SqliteDatabaseLike,
-  requestId: string,
-  intentStr: string,
-  foldedCwd: string,
-): WorkerDispatchResult | null {
-  const existing = db
-    .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
-    .get(requestId) as
-    | { id: number; case_id: string; payload_json: string; receipt_json: string }
-    | undefined;
-  if (!existing) return null;
-
-  const payload = parseJsonObject(existing.payload_json);
-  const storedCwd =
-    typeof payload['frozenCwd'] === 'string' && payload['frozenCwd']
-      ? foldFrozenCwdKey(payload['frozenCwd'])
-      : '';
-  if (
-    payload['action'] === 'dispatch' &&
-    payload['canonicalIntent'] === intentStr &&
-    storedCwd === foldedCwd
-  ) {
-    const r = parseJsonObject(existing.receipt_json);
-    const wid = String(r['workerId'] ?? existing.case_id);
-    const seg = Number(r['segment'] ?? 1);
-    return {
-      accepted: true,
-      requestId,
-      workerId: wid,
-      caseId: wid,
-      runId: String(r['runId'] ?? ''),
-      segment: seg,
-      revision: Number(r['revision'] ?? 1),
-      waitId: String(r['waitId'] ?? `${wid}.s${seg}`),
-      keep: r['keep'] === true,
-      replayed: true,
-    };
-  }
-  throw new ContractError(
-    ERROR_CODES.REQUEST_CONFLICT,
-    `request_id=${requestId} 已存在但 dispatch 意图不一致。`,
-    { reason: 'idempotency_mismatch', details: { requestId, existingCaseId: existing.case_id } },
-  );
-}
-
 /** 单事务创建 V6 Worker 实例（wrk-<uuid>、template='single'、remaining_runs=0）并写入首轮 Run。 */
 export function createWorkerDispatchTx(
   db: SqliteDatabaseLike,
@@ -234,6 +201,7 @@ export function createWorkerDispatchTx(
     threadId: input.threadId,
   });
 
+  const workspaceMode: WorkspaceDispatchMode = input.workspaceMode ?? input.workspaceKind ?? 'direct';
   const intentStr = buildCreateWorkerDispatchIntent({
     profile: input.profile,
     adapter: input.adapter,
@@ -241,6 +209,7 @@ export function createWorkerDispatchTx(
     access: input.access,
     keep,
     brief: input.brief,
+    workspaceMode,
     workspaceKind: input.workspaceKind,
     workspaceCwdRel: input.workspace.cwdRel,
     model: input.model,
@@ -297,6 +266,10 @@ export function createWorkerDispatchTx(
     const ephemeralTriState = keep
       ? 'persistent'
       : resolveEphemeralTriState({ ephemeral: input.ephemeral });
+    const explicitMemKey =
+      typeof input.explicitMemoryKey === 'string' && input.explicitMemoryKey.trim().length > 0
+        ? input.explicitMemoryKey.trim()
+        : null;
 
     const seat: V6SeatSpec = {
       id: 'm1',
@@ -318,7 +291,11 @@ export function createWorkerDispatchTx(
       ...(input.mode ? { mode: input.mode } : {}),
       ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       ...(sessionKey ? { sessionKey } : {}),
-      ...(input.explicitMemoryKey ? { memoryKey: input.explicitMemoryKey } : memoryKey ? { memoryKey } : {}),
+      ...(explicitMemKey
+        ? { memoryKey: explicitMemKey, explicitMemoryKey: explicitMemKey }
+        : input.adapter !== 'hermes-acp' && memoryKey
+          ? { memoryKey }
+          : {}),
       ...(input.memoryScope !== undefined ? { memoryScope: input.memoryScope } : {}),
       ...(input.hermesHome ? { hermesHome: input.hermesHome } : {}),
     };
@@ -341,10 +318,11 @@ export function createWorkerDispatchTx(
       v6,
       caseCwd: input.workspace.cwd,
       caseCwdRel: input.workspace.cwdRel,
-      workspaceMode: input.workspaceKind ?? 'direct',
+      workspaceMode,
       pendingWakes: [],
       ...(input.codexDefaultEphemeral === true && !keep ? { codexDefaultEphemeral: true } : {}),
       ...(typeof input.ephemeral === 'boolean' ? { ephemeral: input.ephemeral } : {}),
+      ...(explicitMemKey ? { explicitMemoryKey: explicitMemKey } : {}),
       ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       ...(input.entryPaths && input.entryPaths.length > 0 ? { entryPaths: [...input.entryPaths] } : {}),
       ...(input.imagePaths && input.imagePaths.length > 0 ? { imagePaths: [...input.imagePaths] } : {}),
@@ -469,6 +447,8 @@ export function continueWorkerDispatchTx(
     threadId: input.threadId,
     sessionKey: input.sessionKey,
     memoryKey: input.memoryKey,
+    explicitMemoryKey: input.explicitMemoryKey,
+    memoryScope: input.memoryScope,
     entryPaths: input.entryPaths,
     imagePaths: input.imagePaths,
     scope: input.scope,
@@ -512,13 +492,31 @@ export function continueWorkerDispatchTx(
           : null,
       effectiveAdapter,
     );
-    const memoryKey = normalizeMemoryResourceKey(
-      input.memoryKey !== undefined
-        ? input.memoryKey
-        : typeof sole['memoryKey'] === 'string'
-          ? sole['memoryKey']
+    const prevSnaps = workerRow.config['memberExecutionSnapshots'];
+    const baseSnap =
+      input.executionSnapshot ??
+      (prevSnaps && typeof prevSnaps === 'object' && !Array.isArray(prevSnaps)
+        ? ((prevSnaps as Record<string, unknown>)['m1'] as Readonly<Record<string, unknown>> | undefined)
+        : undefined);
+    const resolvedMem = resolveWorkerContinueMemoryKey({
+      adapter: effectiveAdapter,
+      workerId,
+      profile: workerRow.v6.profile,
+      runId,
+      checkoutKey: input.workspace.checkoutKey,
+      projectId: workerRow.project_id,
+      cwd: input.workspace.cwd,
+      inputMemoryKey: input.memoryKey,
+      inputExplicitMemoryKey: input.explicitMemoryKey,
+      inputMemoryScope: input.memoryScope,
+      configExplicitMemoryKey:
+        typeof workerRow.config['explicitMemoryKey'] === 'string'
+          ? workerRow.config['explicitMemoryKey']
           : null,
-    );
+      sole,
+      baseSnap,
+    });
+    const memoryKey = normalizeMemoryResourceKey(resolvedMem.memoryKey);
     const pendingThreadId =
       typeof input.threadId === 'string' && input.threadId.trim().length > 0
         ? input.threadId.trim()
@@ -530,13 +528,16 @@ export function continueWorkerDispatchTx(
       { currentCaseId: workerId },
     );
 
-    const wsRow = ensureWorkspaceRow(db, {
-      workspace: input.workspace,
-      workspaceKind: input.workspaceKind ?? 'direct',
-      baseCommit: input.baseCommit ?? null,
-      lifecycleExtra: input.workspaceLifecycleExtra,
-      now,
-    });
+    const existingWsRow = input.workspaceId ? findExistingWorkspaceRowInTx(db, input.workspaceId) : null;
+    const wsRow =
+      existingWsRow ??
+      ensureWorkspaceRow(db, {
+        workspace: input.workspace,
+        workspaceKind: input.workspaceKind ?? 'direct',
+        baseCommit: input.baseCommit ?? null,
+        lifecycleExtra: input.workspaceLifecycleExtra,
+        now,
+      });
     if (effectiveAccess === 'write') {
       assertWriteLockAvailable(db, workerId, {
         workspaceId: wsRow.id,
@@ -547,6 +548,7 @@ export function continueWorkerDispatchTx(
     }
 
     const nextKeep = input.keep === true ? true : workerRow.v6.keep;
+    const upgradedToPersistent = input.keep === true;
     const nextV6: V6WorkerConfig = {
       ...workerRow.v6,
       keep: nextKeep,
@@ -554,15 +556,15 @@ export function continueWorkerDispatchTx(
     };
     const nextSegment = workerRow.segment + 1;
     const nextRevision = workerRow.revision + 1;
-    const prevSnaps = workerRow.config['memberExecutionSnapshots'];
-    const baseSnap =
-      input.executionSnapshot ??
-      (prevSnaps && typeof prevSnaps === 'object' && !Array.isArray(prevSnaps)
-        ? ((prevSnaps as Record<string, unknown>)['m1'] as Readonly<Record<string, unknown>> | undefined)
-        : undefined);
+    const turnExecSnap = mergeWorkerTurnExecutionSnapshot(baseSnap, {
+      model: input.model,
+      thoughtLevel: input.thoughtLevel,
+      mode: input.mode,
+    });
     const nextConfig: Record<string, unknown> = {
       ...workerRow.config,
       v6: nextV6,
+      ...(upgradedToPersistent ? { ephemeral: false } : {}),
       ...(input.entryPaths !== undefined ? { entryPaths: [...input.entryPaths] } : {}),
       ...(input.imagePaths !== undefined ? { imagePaths: [...input.imagePaths] } : {}),
       ...(input.scope !== undefined ? { scope: [...input.scope] } : {}),
@@ -570,12 +572,18 @@ export function continueWorkerDispatchTx(
       ...(input.resolvedSources !== undefined ? { resolvedSources: [...input.resolvedSources] } : {}),
       memberExecutionSnapshots: { m1: { ...(baseSnap ?? {}), workerInstanceId: workerId } },
     };
+    if (upgradedToPersistent) {
+      delete nextConfig['codexDefaultEphemeral'];
+    }
+    const nextMembersJson = upgradedToPersistent
+      ? JSON.stringify([{ ...sole, ephemeral: false, ephemeralTriState: 'persistent' }])
+      : workerRow.members_json;
 
     db.prepare(
       `UPDATE cases
-       SET state = 'running', reason = NULL, segment = ?, revision = ?, config_json = ?, updated_at = ?
+       SET state = 'running', reason = NULL, segment = ?, revision = ?, config_json = ?, members_json = ?, updated_at = ?
        WHERE id = ?`,
-    ).run(nextSegment, nextRevision, JSON.stringify(nextConfig), now, workerId);
+    ).run(nextSegment, nextRevision, JSON.stringify(nextConfig), nextMembersJson, now, workerId);
 
     const waitId = `${workerId}.s${nextSegment}`;
     const receipt = {
@@ -627,12 +635,14 @@ export function continueWorkerDispatchTx(
         ...(input.inputPayload ?? {}),
         brief: input.brief,
         turnContext: { stage: 'single' },
+        ...(nextKeep ? { ephemeral: false, ephemeralTriState: 'persistent' } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
         ...(input.mode ? { mode: input.mode } : {}),
+        ...(resolvedMem.memoryScope ? { memoryScope: resolvedMem.memoryScope } : {}),
         ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       }),
-      executionJson: buildWorkerExecutionJson(workerId, baseSnap),
+      executionJson: buildWorkerExecutionJson(workerId, turnExecSnap),
       bindingJson: pendingThreadId ? JSON.stringify({ pendingThreadId }) : '{}',
       sessionKey,
       memoryKey,

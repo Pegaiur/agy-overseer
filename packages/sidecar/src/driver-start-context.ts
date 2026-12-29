@@ -34,6 +34,7 @@ export interface StartContextLaunchMeta {
   readonly independentBlind?: boolean;
   readonly checkoutKey?: string;
   readonly workerId?: string;
+  readonly workerInstanceId?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
@@ -150,6 +151,7 @@ export function buildDriverStartContext(params: {
     ...(req.expectedBlindTitle ? { expectedBlindTitle: req.expectedBlindTitle } : {}),
     ...(req.sessionMeta ? { sessionMeta: req.sessionMeta } : {}),
     ...(req.workerId ? { workerId: req.workerId } : {}),
+    ...(req.workerInstanceId ? { workerInstanceId: req.workerInstanceId } : {}),
     ...(req.memoryKey ? { memoryKey: req.memoryKey } : {}),
     ...(req.memoryScope !== undefined ? { memoryScope: req.memoryScope } : {}),
     ...(req.hermesHome ? { hermesHome: req.hermesHome } : {}),

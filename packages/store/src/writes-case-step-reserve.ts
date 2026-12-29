@@ -1,9 +1,10 @@
 // packages/store/src/writes-case-step-reserve.ts — stepV6RoomTx 内置默认后继 Run 预留构造器
 
-import type {
-  CompiledCasePlan,
-  ProtocolTurnContext,
-  StepLaunchPlan,
+import {
+  mapStepLaunchKindToResumeKind,
+  type CompiledCasePlan,
+  type ProtocolTurnContext,
+  type StepLaunchPlan,
 } from '@ovsr/protocol';
 import type { SqliteDatabaseLike } from './db-types.ts';
 import type { ReserveCaseRunsCoreInput, ReserveRunSpec } from './writes-case-reserve.ts';
@@ -64,6 +65,8 @@ export function buildDefaultStepReserveInput(params: {
       inputPayload: {
         rosterRevision,
         stepLaunchKind: stepPlan.launchKind,
+        resumeKind: mapStepLaunchKindToResumeKind(stepPlan.launchKind),
+        independentBlind: stepPlan.blind,
         ...(isBorrowed ? { ephemeral: false } : {}),
         ...(params.directivePostId !== undefined ? { directivePostId: params.directivePostId } : {}),
       },
