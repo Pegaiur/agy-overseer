@@ -179,6 +179,7 @@ export const RUN_REASON_LABELS: Readonly<Record<string, string>> =
     model_ambiguous: '模型名称匹配存在歧义',
     source_run_not_found: '未找到来源运行记录',
     source_resolver_unavailable: '来源上下文解析不可用',
+    required_artifact_too_large: '必需参考工件超过大小上限',
     // 历史只读别名（新写已停用，保留读边界中文展示兼容）
     process_exit_unverified: '进程退出未证实（历史原因）',
     unsettled_process: '进程未确认停稳（历史原因）',
@@ -226,6 +227,14 @@ export const CONTROL_REASON_LABELS: Readonly<Record<string, string>> =
     blind_review_empty: '盲审征询尚无有效回复',
     return_hold_insufficient: '返航预算预留不足',
     future_segment: '等待目标指向尚未开始的未来段',
+    source_too_large: '跨案交接来源超过必需工件大小上限',
+    self_only_blind_unpublished: '原盲审尚未完成广播，拒绝同席增量复核',
+    self_only_partial_broadcast: '原盲审仅为局部公开，拒绝同席增量复核',
+    self_only_reply_not_selected: '目标审席原答卷未被广播选中，拒绝同席增量复核',
+    self_only_seed_superseded: '目标审席原盲审 seed 已被重跑替代，拒绝同席增量复核',
+    self_only_public_history_polluted: '目标审席广播后已受公开历史污染，拒绝同席增量复核',
+    self_only_adapter_unsupported: '目标审席驱动不支持自动会话复用，拒绝同席增量复核',
+    self_only_seed_chain_broken: '目标审席隔离持久盲审会话链已断，拒绝冷启降级',
   });
 
 /** 按 Case 出口域查询中文标签（命中 Case 表优先，回退 Run 与控制表；未知返回 null）。 */

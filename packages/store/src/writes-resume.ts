@@ -7,12 +7,14 @@ import {
   canonicalIntent,
   compileCasePlan,
   computeReworkCycleStats,
+  isResumeHistoryScope,
   isResumeMessageScope,
   resolveResumePlan,
   type CaseState,
   type CaseTemplate,
   type RawCaseMemberInput,
   type ResolvedResumePlan,
+  type ResumeHistoryScope,
   type ResumeMessageScope,
   type ResumeNextAction,
   type TurnStage,
@@ -46,6 +48,7 @@ import {
   resolveCurrentSolicitFlags,
   type ResumeRunRow,
 } from './writes-resume-context.ts';
+import { loadSelfOnlyResumeContext } from './writes-resume-self-only.ts';
 
 export interface ResumeCaseInput {
   readonly requestId: string;
@@ -54,6 +57,7 @@ export interface ResumeCaseInput {
   readonly next?: ResumeNextAction;
   readonly message?: string;
   readonly messageScope?: ResumeMessageScope;
+  readonly historyScope?: ResumeHistoryScope;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
   readonly reason?: string;
@@ -81,6 +85,7 @@ export interface ResumeCaseResult {
   readonly next: ResumeNextAction;
   readonly directivePostId?: number;
   readonly messageScope?: ResumeMessageScope;
+  readonly historyScope?: ResumeHistoryScope;
   readonly reason?: string;
   readonly plan: ResolvedResumePlan;
   readonly runIds?: readonly string[];
@@ -115,6 +120,13 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       ERROR_CODES.INVALID_INPUT,
       '无效的 resume.messageScope（仅允许 turn / public / brief）。',
       { reason: 'invalid_message_scope' },
+    );
+  }
+  if (input.historyScope !== undefined && !isResumeHistoryScope(input.historyScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 resume.historyScope：${String(input.historyScope)}（仅允许 self_only）。`,
+      { reason: 'invalid_history_scope' },
     );
   }
   let normalizedMessage: string | undefined;
@@ -154,6 +166,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
     ...(input.next !== undefined ? { next: input.next } : {}),
     ...(normalizedMessage !== undefined ? { message: normalizedMessage } : {}),
     ...(input.messageScope !== undefined ? { messageScope: input.messageScope } : {}),
+    ...(input.historyScope !== undefined ? { historyScope: input.historyScope } : {}),
     ...(input.extraRuns !== undefined ? { extraRuns: input.extraRuns } : {}),
     ...(input.targetMembers !== undefined ? { targetMembers: [...input.targetMembers] } : {}),
   });
@@ -208,6 +221,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         next: (r['next'] as ResumeNextAction) ?? 'continue',
         ...(typeof r['directivePostId'] === 'number' ? { directivePostId: r['directivePostId'] } : {}),
         ...(isResumeMessageScope(r['messageScope']) ? { messageScope: r['messageScope'] } : {}),
+        ...(isResumeHistoryScope(r['historyScope']) ? { historyScope: r['historyScope'] } : {}),
         ...(typeof r['reason'] === 'string' && r['reason'].length > 0 ? { reason: r['reason'] } : {}),
         plan: r['plan'] as ResolvedResumePlan,
         ...(Array.isArray(r['runIds']) ? { runIds: r['runIds'] as string[] } : {}),
@@ -363,6 +377,17 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         preRefundForPlan += currentHoldsMap[String(id)] ?? 0;
       }
     }
+    const selfOnlyContext =
+      input.historyScope === 'self_only'
+        ? loadSelfOnlyResumeContext(db, {
+            caseId,
+            currentQ: caseRow.current_q,
+            plan,
+            vis,
+            targetMembers: input.targetMembers,
+          })
+        : null;
+
     const basePlanArgs = {
       plan,
       caseState: caseRow.state,
@@ -377,6 +402,8 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       targetMembers: input.targetMembers,
       message: normalizedMessage,
       messageScope: input.messageScope,
+      ...(input.historyScope !== undefined ? { historyScope: input.historyScope } : {}),
+      ...(selfOnlyContext !== null ? { selfOnlyContext } : {}),
       lastDelivery,
       validGatherForCurrentV,
       lastFailedReviewMembers,
@@ -521,6 +548,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
           }
         : {}),
       ...(normalizedReason ? { reason: normalizedReason } : {}),
+      ...(resolvedPlan.historyScope !== undefined ? { historyScope: resolvedPlan.historyScope } : {}),
       plan: resolvedPlan,
     };
     const controlInsert = db
@@ -582,6 +610,9 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       ...(directivePostId !== undefined ? { directivePostId } : {}),
       ...(resolvedPlan.messageScope !== undefined
         ? { messageScope: resolvedPlan.messageScope }
+        : {}),
+      ...(resolvedPlan.historyScope !== undefined
+        ? { historyScope: resolvedPlan.historyScope }
         : {}),
       ...(normalizedReason ? { reason: normalizedReason } : {}),
       ...(reservedRunIds !== undefined ? { runIds: reservedRunIds } : {}),

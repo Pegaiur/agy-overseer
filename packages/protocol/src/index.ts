@@ -169,6 +169,21 @@ export {
 } from './intent.ts';
 
 export {
+  MAX_CASE_SOURCES,
+  MAX_SOURCE_ID_CHARS,
+  MAX_SOURCE_LABEL_CHARS,
+  SOURCE_RUN_MODES,
+  buildFrozenSourceKey,
+  normalizeValidatedSources,
+  serializeSourcesForCanonicalIntent,
+  type CaseSourceRunMode,
+  type FrozenSourceArtifact,
+  type NormalizedCaseSourceInput,
+  type RawCaseSourceInput,
+  type ResolvedCaseSourceEntry,
+} from './sources.ts';
+
+export {
   decideSingleSettlement,
   type ParsedOvsrAction,
   type SingleSettlementDecision,
@@ -281,6 +296,7 @@ export {
 } from './turn-spec.ts';
 
 export {
+  OVSR_ACTION_MAX_ASK_QUESTION_CHARS,
   OVSR_ACTION_MAX_ASK_TARGETS,
   OVSR_ACTION_MAX_JSON_BYTES,
   OVSR_ACTION_MAX_OPTIONS,
@@ -340,12 +356,15 @@ export {
 } from './protocol-decisions.ts';
 
 export {
+  RESUME_HISTORY_SCOPES,
   RESUME_MESSAGE_MAX_CHARS,
   RESUME_MESSAGE_SCOPES,
   isBlindResumePlan,
+  isResumeHistoryScope,
   isResumeMessageScope,
   resolveResumeMessageScope,
   resolveResumePlan,
+  validateSelfOnlyResumePlan,
   type BlockingBlindProjection,
   type BlockingBlindStateKind,
   type IncompleteBlindSolicitHint,
@@ -353,10 +372,14 @@ export {
   type PendingReturnHoldHint,
   type ResolveResumePlanInput,
   type ResolvedResumePlan,
+  type ResumeHistoryScope,
   type ResumeMessageScope,
   type ResumeNextAction,
   type ResumePlanKind,
   type SalonResumeHint,
+  type SelfOnlyIneligibleReason,
+  type SelfOnlyMemberEligibility,
+  type SelfOnlyResumeContext,
   type ValidGatherBroadcastRef,
 } from './resume-plan.ts';
 

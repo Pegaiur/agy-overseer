@@ -628,6 +628,20 @@ export class PeerInlineHub {
       return;
     }
 
+    if (notice.reason === 'required_artifact_too_large') {
+      waiter.reject(
+        new ContractError(
+          ERROR_CODES.TOO_LARGE,
+          `轮内同伴运行 ${notice.childRunId} 必需工件超过交付上限（${notice.reason}）。`,
+          {
+            reason: 'required_artifact_too_large',
+            details: { childRunId: notice.childRunId, status: notice.status, childReason: notice.reason },
+          },
+        ),
+      );
+      return;
+    }
+
     waiter.reject(
       new ContractError(
         ERROR_CODES.INTERNAL_ERROR,

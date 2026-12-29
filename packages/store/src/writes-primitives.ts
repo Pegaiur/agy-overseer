@@ -35,6 +35,7 @@ export interface WorkspaceLockRow {
 export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
   'deliveredReplyPostIds',
   'deliveredDirectivePostIds',
+  'deliveredSourceKeys',
   'deliveredSourceRunId',
   'deliveredSourceMode',
   'deliveredEntryPaths',

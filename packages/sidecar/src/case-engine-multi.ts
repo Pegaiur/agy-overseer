@@ -161,7 +161,7 @@ export function buildLaunchRequestForStoredRun(params: {
     return undefined;
   };
   const resolvedEphemeral =
-    forceIndependentSession
+    turnSpec.sessionLifespan === 'ephemeral'
       ? ('ephemeral' as const)
       : ((optMetaStr('ephemeralTriState') as LaunchRunRequest['ephemeralTriState'] | undefined) ??
           member.ephemeralTriState);

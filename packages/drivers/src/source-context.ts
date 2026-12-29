@@ -687,6 +687,10 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
     ...(input.existingPendingMeta?.deliveredDirectivePostIds ?? []),
     ...(caseRes?.pendingDeliveryMeta.deliveredDirectivePostIds ?? []),
   ]);
+  const mergedSourceKeys = new Set<string>([
+    ...(input.existingPendingMeta?.deliveredSourceKeys ?? []),
+    ...(caseRes?.pendingDeliveryMeta.deliveredSourceKeys ?? []),
+  ]);
 
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...(mergedReplyIds.size > 0
@@ -695,6 +699,7 @@ export function resolveUnifiedContext(input: ResolveUnifiedContextInput): Resolv
     ...(mergedDirectiveIds.size > 0
       ? { deliveredDirectivePostIds: [...mergedDirectiveIds].sort((a, b) => a - b) }
       : {}),
+    ...(mergedSourceKeys.size > 0 ? { deliveredSourceKeys: [...mergedSourceKeys] } : {}),
     ...(sourceRes?.pendingDeliveryMeta.deliveredSourceRunId
       ? {
           deliveredSourceRunId: sourceRes.pendingDeliveryMeta.deliveredSourceRunId,

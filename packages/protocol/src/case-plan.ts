@@ -12,6 +12,10 @@ import {
   resolveEphemeralTriState,
   type WorkspaceDispatchMode,
 } from './intent.ts';
+import {
+  normalizeValidatedSources,
+  serializeSourcesForCanonicalIntent,
+} from './sources.ts';
 import { assertClosedKeys, compileCaseMembers } from './case-plan-members.ts';
 import {
   ALLOWED_CASE_START_KEYS,
@@ -264,6 +268,10 @@ export function compileCasePlan(
     readConfigOrTop<string>(configObj, inputObj, 'sourceRunId'),
     readConfigOrTop<'default' | 'changes'>(configObj, inputObj, 'sourceMode'),
   );
+  const sources = normalizeValidatedSources(
+    readConfigOrTop<unknown>(configObj, inputObj, 'sources'),
+    { sourceRunId, sourceMode },
+  );
 
   const topEphemeral = resolveEphemeralTriState({ ephemeral: rawInput.ephemeral, ephemeralTriState: rawInput.ephemeralTriState });
   if (topEphemeral === 'ephemeral' && typeof rawInput.threadId === 'string' && rawInput.threadId.trim()) {
@@ -294,6 +302,7 @@ export function compileCasePlan(
     ...(imagePaths ? { imagePaths } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources: serializeSourcesForCanonicalIntent(sources) } : {}),
     ...(typeof rawInput.threadId === 'string' && rawInput.threadId.trim() ? { threadId: rawInput.threadId.trim() } : {}),
     ephemeralTriState: topEphemeral,
     members: compiledMembers.members.map((m) => ({
@@ -339,6 +348,7 @@ export function compileCasePlan(
     ...(imagePaths ? { imagePaths } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources } : {}),
     legacyPauseAfterRework,
     canonicalIntent: intentStr,
   };

@@ -211,6 +211,15 @@ export function planMemberSessionReuse(
           .map((m) => String(m['id'] ?? ''))
           .filter(Boolean)
       : undefined);
+  const historyScope =
+    input.runInput['historyScope'] === 'self_only' ? ('self_only' as const) : undefined;
+  const isSelfOnly = historyScope === 'self_only';
+  const failClosedSelfOnly = (reason: string, message: string): never => {
+    throw new ContractError(ERROR_CODES.STALE_CONTROL, message, {
+      reason: 'self_only_seed_chain_broken',
+      details: { memberId, resetReason: reason },
+    });
+  };
   const turnSpec = compileRunTurnSpec({
     plan: input.plan,
     template,
@@ -254,6 +263,7 @@ export function planMemberSessionReuse(
           payload: input.triggerPost.payload,
         }
       : null,
+    ...(historyScope ? { historyScope } : {}),
   });
   const codexPolicy = turnSpec.codexPolicy;
 
@@ -325,6 +335,13 @@ export function planMemberSessionReuse(
 
   // 4. 仅 agy-acp 与 codex-gpt 开启多代理自动复用；hermes-acp 明确返回 adapter_not_enabled（强制隔离轮不继承 sessionKey）
   if (adapter !== CODEX_ADAPTER_ID && adapter !== 'agy-acp') {
+    if (isSelfOnly) {
+      throw new ContractError(
+        ERROR_CODES.UNSUPPORTED,
+        `成员 ${memberId} 的驱动 ${adapter} 不支持自动会话复用，拒绝 self_only 增量复核。`,
+        { reason: 'self_only_adapter_unsupported', details: { memberId, adapter } },
+      );
+    }
     return {
       mode: 'fresh',
       ephemeral: false,
@@ -340,6 +357,9 @@ export function planMemberSessionReuse(
 
   // AGY 缺成员目录管理器不启用复用
   if (adapter === 'agy-acp' && !nonEmpty(input.worktreesDir)) {
+    if (isSelfOnly) {
+      failClosedSelfOnly('adapter_not_enabled', `成员 ${memberId} 缺少 AGY 持久会话目录配置，拒绝 self_only 冷启降级。`);
+    }
     return {
       mode: 'fresh',
       ephemeral: false,
@@ -406,11 +426,22 @@ export function planMemberSessionReuse(
     !codexPolicy?.suppressCaseThread &&
     isMemberEligibleForCaseThread({ template, caseConfig, rosterMembers, memberId });
 
+  const isIsolatedReviewSeed =
+    turnSpec.sessionLifespan === 'isolated_seed' &&
+    (stage === 'review' || stage === 'consult');
+
   const makeColdStart = (resetReason?: string): SessionReusePlan => {
+    // self_only 同席增量复核严禁静默冷启冒充增量复核！
+    if (isSelfOnly) {
+      failClosedSelfOnly(
+        resetReason ?? 'seed_missing',
+        `成员 ${memberId} 的 self_only 原隔离持久盲审 seed 会话链已断（${resetReason ?? 'seed_missing'}），严禁冷启降级。`,
+      );
+    }
     // 冷启严禁回退过期 config.threadId，且遇阻断/失败/重置严禁沿用已失效的同线程绕过连续性核验；
     // 仅首轮合资格成员允许继承 caseThreadId，或后继显式指定不同于 prior 的新 threadId（explicit_thread_override）
     let targetTid: string | undefined;
-    if (adapter === CODEX_ADAPTER_ID) {
+    if (adapter === CODEX_ADAPTER_ID && !isIsolatedReviewSeed) {
       if (!prior) {
         targetTid =
           explicitRunThread ??
@@ -421,13 +452,17 @@ export function planMemberSessionReuse(
       }
     }
     const codexKey = targetTid ? `${CODEX_THREAD_KEY_PREFIX}${targetTid}` : null;
-    const sessionKey =
-      adapter === 'agy-acp'
+    const sessionKey = isIsolatedReviewSeed
+      ? adapter === 'agy-acp'
+        ? agyDefaultKey
+        : null
+      : adapter === 'agy-acp'
         ? (explicitStartSessionKey ?? agyDefaultKey)
         : (explicitStartSessionKey ?? codexKey);
 
     const sessionMeta: Record<string, unknown> = {
       sessionMode: 'persistent',
+      ...(isIsolatedReviewSeed ? { isolatedBlindSeed: true } : {}),
       ...(resetReason ? { sessionResetReason: resetReason } : {}),
       ...(fingerprint ? { fingerprint } : {}),
     };
@@ -471,16 +506,21 @@ export function planMemberSessionReuse(
     );
   }
 
-  // 盲写锚点须有对应 gather 广播且该 seed runId 确在广播选中集合内（被后续临时重跑替代的旧 seed 禁复用）
+  // 盲写/盲审锚点须有对应 gather 广播且原始 seedRunId 确在广播选中集合内（连续 self_only 回溯至原始 seed 核验）
   const unlockCheck = checkSalonBlindRunUnlock(
     prior,
     caseDetail.posts,
     input.publishingSolicitPostId,
     input.publishingSelectedRunIds,
+    historyScope,
+    memberRuns,
+    runId,
   );
   if (!unlockCheck.unlocked) {
     return makeColdStart(unlockCheck.reason ?? 'prior_blind_unpublished');
   }
+  const keepIsolatedBlindMarker =
+    isSelfOnly || prior.binding['isolatedBlindSeed'] === true;
 
   const checkPriorLaunchOrReserveDrift = (): 'observed_policy_drift' | 'fingerprint_changed' | null => {
     if (input.phase === 'launch' && fingerprint) {
@@ -541,10 +581,15 @@ export function planMemberSessionReuse(
       sessionKey,
       pendingThreadId: priorThreadId,
       sessionMeta: isReserve
-        ? { sessionMode: 'persistent', pendingThreadId: priorThreadId }
+        ? {
+            sessionMode: 'persistent',
+            pendingThreadId: priorThreadId,
+            ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
+          }
         : {
             sessionMode: 'persistent',
             resumedFromRunId: prior.runId,
+            ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
             ...(fingerprint ? { fingerprint } : {}),
           },
       ...(fingerprint ? { fingerprint } : {}),
@@ -580,10 +625,14 @@ export function planMemberSessionReuse(
     sessionKey: explicitStartSessionKey ?? agyDefaultKey,
     pendingThreadId: null,
     sessionMeta: isReserve
-      ? { sessionMode: 'persistent' }
+      ? {
+          sessionMode: 'persistent',
+          ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
+        }
       : {
           sessionMode: 'persistent',
           resumedFromRunId: prior.runId,
+          ...(keepIsolatedBlindMarker ? { isolatedBlindSeed: true } : {}),
           ...(fingerprint ? { fingerprint } : {}),
         },
     ...(fingerprint ? { fingerprint } : {}),
@@ -642,6 +691,13 @@ export function collectResumeDeltaChain(params: {
     if (srcId) {
       const srcMode = b['deliveredSourceMode'] === 'changes' ? 'changes' : 'default';
       deliveredSourceKeys.add(`${srcId}:${srcMode}`);
+    }
+    if (Array.isArray(b['deliveredSourceKeys'])) {
+      for (const sk of b['deliveredSourceKeys']) {
+        if (typeof sk === 'string' && sk.trim().length > 0) {
+          deliveredSourceKeys.add(sk.trim());
+        }
+      }
     }
     if (!previouslyDeliveredEntryPaths && Array.isArray(b['deliveredEntryPaths'])) {
       const entries = (b['deliveredEntryPaths'] as unknown[]).filter(

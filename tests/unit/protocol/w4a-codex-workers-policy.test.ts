@@ -56,23 +56,25 @@ test('resolveCodexEphemeralPolicy 严格落地 0–6 级优先级与 5 条不可
       expectedReason: 'forced_ask_trigger',
     },
     {
-      name: 'review even when independentReview=false',
+      name: 'review explicit retry forces ephemeral',
       input: {
         adapter: 'codex-gpt',
         template: 'review_loop',
         stage: 'review',
         independentReview: false,
+        triggerPost: { payload: { explicitReviewRetry: true } },
         runInput: { ephemeral: false, threadId: 'thr-legacy' },
       },
       expectedReason: 'forced_review',
     },
     {
-      name: 'independent blind consult',
+      name: 'independent blind consult explicit retry forces ephemeral',
       input: {
         adapter: 'codex-gpt',
         template: 'consult',
         stage: 'consult',
         independentReview: true,
+        triggerPost: { payload: { explicitReviewRetry: true } },
         caseConfig: { ephemeral: false, threadId: 'thr-case' },
       },
       expectedReason: 'forced_independent_consult',
@@ -111,7 +113,33 @@ test('resolveCodexEphemeralPolicy 严格落地 0–6 级优先级与 5 条不可
     assert.equal(res.reason, tc.expectedReason, tc.name);
   }
 
-  // 优先级 2：正常 salon_blind 首轮 -> 独立持久 seed，显式 true 或已有持久历史转临时
+  // 优先级 2：正常盲审首轮（salon_blind / review / blind consult）-> 独立持久 seed，显式 true 或已有持久历史转临时
+  const reviewBlindSeed = resolveCodexEphemeralPolicy({
+    adapter: 'codex-gpt',
+    template: 'review_loop',
+    stage: 'review',
+    independentReview: false,
+    runInput: { ephemeral: false, threadId: 'thr-legacy' },
+  });
+  assert.equal(reviewBlindSeed.isBlindSeed, true);
+  assert.equal(reviewBlindSeed.suppressCaseThread, true);
+  assert.equal(reviewBlindSeed.suppressRunThread, true);
+  assert.equal(reviewBlindSeed.ephemeral, false);
+  assert.equal(reviewBlindSeed.reason, 'review_blind_seed');
+
+  const consultBlindSeed = resolveCodexEphemeralPolicy({
+    adapter: 'codex-gpt',
+    template: 'consult',
+    stage: 'consult',
+    independentReview: true,
+    caseConfig: { ephemeral: false, threadId: 'thr-case' },
+  });
+  assert.equal(consultBlindSeed.isBlindSeed, true);
+  assert.equal(consultBlindSeed.suppressCaseThread, true);
+  assert.equal(consultBlindSeed.suppressRunThread, true);
+  assert.equal(consultBlindSeed.ephemeral, false);
+  assert.equal(consultBlindSeed.reason, 'consult_blind_seed');
+
   const blindSeed = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',
     template: 'salon',
@@ -617,7 +645,7 @@ test('Rework 回归：codex-policy 对齐真实 TurnContext(via:ask_reply)、pos
   assert.equal(publicSalonTurn.ephemeral, false);
   assert.equal(publicSalonTurn.reason, 'persistent_default');
 
-  // 4. 征询帖 payload.independentReview:true 触发独立盲咨
+  // 4. 征询帖 payload.independentReview:true 触发独立盲咨隔离持久 seed（显式重试才强制临时）
   const blindConsultByPost = resolveCodexEphemeralPolicy({
     adapter: 'codex-gpt',
     template: 'consult',
@@ -625,9 +653,25 @@ test('Rework 回归：codex-policy 对齐真实 TurnContext(via:ask_reply)、pos
     triggerPost: { kind: 'question', payload: { kind: 'solicit', independentReview: true } },
     caseConfig: { ephemeral: false },
   });
-  assert.equal(blindConsultByPost.forcedIsolated, true);
-  assert.equal(blindConsultByPost.ephemeral, true);
-  assert.equal(blindConsultByPost.reason, 'forced_independent_consult');
+  assert.equal(blindConsultByPost.isBlindSeed, true);
+  assert.equal(blindConsultByPost.suppressCaseThread, true);
+  assert.equal(blindConsultByPost.suppressRunThread, true);
+  assert.equal(blindConsultByPost.ephemeral, false);
+  assert.equal(blindConsultByPost.reason, 'consult_blind_seed');
+
+  const blindConsultRetryByPost = resolveCodexEphemeralPolicy({
+    adapter: 'codex-gpt',
+    template: 'consult',
+    stage: 'consult',
+    triggerPost: {
+      kind: 'question',
+      payload: { kind: 'solicit', independentReview: true, explicitReviewRetry: true },
+    },
+    caseConfig: { ephemeral: false },
+  });
+  assert.equal(blindConsultRetryByPost.forcedIsolated, true);
+  assert.equal(blindConsultRetryByPost.ephemeral, true);
+  assert.equal(blindConsultRetryByPost.reason, 'forced_independent_consult');
 });
 
 test('Wave 3：checkDriverCapabilityRequirements / narrowDriverCapabilities 与 recommendWorkerAlternatives 4 参能力交集过滤', () => {

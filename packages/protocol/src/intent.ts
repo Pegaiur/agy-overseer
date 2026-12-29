@@ -3,6 +3,12 @@
 import { CANONICAL_DRIVER_IDS } from './drivers.ts';
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseMemberSpec, RunAccess } from './domain.ts';
+import {
+  normalizeValidatedSources,
+  serializeSourcesForCanonicalIntent,
+  type NormalizedCaseSourceInput,
+  type RawCaseSourceInput,
+} from './sources.ts';
 import type { EphemeralTriState } from './ui.ts';
 
 /** 顶层在跨端幂等意图比较中必须剥离的展示/会话/路径/等待字段。 */
@@ -150,6 +156,7 @@ export interface SingleDispatchRawInput {
   readonly scope?: readonly string[];
   readonly sourceRunId?: string;
   readonly sourceMode?: 'default' | 'changes';
+  readonly sources?: readonly RawCaseSourceInput[];
   readonly isolation?: 'direct' | 'worktree';
   readonly workspace?: WorkspaceDispatchOption;
   readonly resumeSessionId?: string;
@@ -185,6 +192,7 @@ export interface NormalizedSingleDispatch {
   readonly scope?: readonly string[];
   readonly sourceRunId?: string;
   readonly sourceMode?: 'default' | 'changes';
+  readonly sources?: readonly NormalizedCaseSourceInput[];
   readonly workspaceMode: WorkspaceDispatchMode;
   readonly workspaceId?: string;
   readonly resumeSessionId?: string;
@@ -491,6 +499,7 @@ export function normalizeSingleDispatch(
     input.sourceRunId,
     input.sourceMode,
   );
+  const sources = normalizeValidatedSources(input.sources, { sourceRunId, sourceMode });
 
   if (
     input.isolation !== undefined &&
@@ -610,6 +619,7 @@ export function normalizeSingleDispatch(
     ...(scope ? { scope } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources: serializeSourcesForCanonicalIntent(sources) } : {}),
     ...(workspaceMode !== 'direct' ? { workspaceMode } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(resumeSessionId ? { resumeSessionId } : {}),
@@ -643,6 +653,7 @@ export function normalizeSingleDispatch(
     ...(scope ? { scope } : {}),
     ...(sourceRunId ? { sourceRunId } : {}),
     ...(sourceMode ? { sourceMode } : {}),
+    ...(sources ? { sources } : {}),
     workspaceMode,
     ...(workspaceId ? { workspaceId } : {}),
     ...(resumeSessionId ? { resumeSessionId } : {}),

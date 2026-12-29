@@ -13,6 +13,7 @@ import {
   extractActorConversationId,
   extractReuseWorkspaceId,
   isLegacyCompatibleCanonicalIntent,
+  isResumeHistoryScope,
   isResumeMessageScope,
   resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
@@ -22,6 +23,7 @@ import {
   type DriverRegistryPort,
   type RawCaseMemberInput,
   type RawCasePlanInput,
+  type ResumeHistoryScope,
   type ResumeMessageScope,
   type ResumeNextAction,
   type WorkerExecutionSnapshot,
@@ -87,6 +89,7 @@ export async function handleMultiTemplateCaseStart(params: {
   readonly drivers: DriverRegistryPort;
   readonly workersLoader?: WorkersConfigLoader;
   readonly worktreeManager?: WorktreeManager;
+  readonly runsDir?: string;
   readonly probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
   readonly assertNotDraining: () => void;
 }): Promise<StartMultiCaseResult> {
@@ -99,6 +102,7 @@ export async function handleMultiTemplateCaseStart(params: {
     drivers,
     workersLoader,
     worktreeManager,
+    runsDir,
     probeWorkspaceFn,
     assertNotDraining,
   } = params;
@@ -152,6 +156,7 @@ export async function handleMultiTemplateCaseStart(params: {
     imagePaths: input['imagePaths'] as readonly string[] | undefined,
     sourceRunId: asOptStr(input['sourceRunId']),
     sourceMode: asOptStr(input['sourceMode']) as 'default' | 'changes' | undefined,
+    sources: input['sources'] as RawCasePlanInput['sources'],
     ephemeral: asOptBool(input['ephemeral']),
     codexDefaultEphemeral: codexDefaultEphemeralVal,
     threadId: asOptStr(input['threadId']),
@@ -527,6 +532,16 @@ export async function handleMultiTemplateCaseStart(params: {
       reuseCoords;
 
     assertNotDraining();
+    // 受理期确定性冻结 sources[]（零建树/零写锁前拦截缺档、未公开盲卷、越界与超限 TOO_LARGE）
+    const reuseResolvedSources =
+      compiled.sources && compiled.sources.length > 0
+        ? store.freezeCaseSources({
+            sources: compiled.sources,
+            targetCheckoutRoot: ws.kind === 'worktree' ? sourceRoot : ws.checkoutRoot,
+            ...(ws.kind === 'worktree' ? {} : { targetCheckoutKey: ws.checkoutKey }),
+            runsDir,
+          })
+        : undefined;
     return engine.startMultiMemberCase({
       caseId,
       requestId,
@@ -552,6 +567,7 @@ export async function handleMultiTemplateCaseStart(params: {
       executionSnapshotsByMember,
       memoryKeysByMember: buildMemoryKeysByMember(ws.checkoutKey, wsProjectId),
       effectiveEphemeralByMember,
+      ...(reuseResolvedSources ? { resolvedSources: reuseResolvedSources } : {}),
       actorSubject: planInput.actorSubject,
       conversationId: planInput.conversationId,
     });
@@ -565,6 +581,17 @@ export async function handleMultiTemplateCaseStart(params: {
     projectRoot: probed.checkoutRoot,
     explicitProjectId: resolvedWorkspace.explicitProjectId,
   });
+
+  // 建树与占写锁前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限/越界/盲卷零副作用拒收
+  const resolvedSources =
+    compiled.sources && compiled.sources.length > 0
+      ? store.freezeCaseSources({
+          sources: compiled.sources,
+          targetCheckoutRoot: probed.checkoutRoot,
+          targetCheckoutKey: probed.checkoutKey,
+          runsDir,
+        })
+      : undefined;
 
   if (compiled.workspaceMode === 'worktree') {
     if (!worktreeManager) {
@@ -620,6 +647,7 @@ export async function handleMultiTemplateCaseStart(params: {
           executionSnapshotsByMember,
           memoryKeysByMember: buildMemoryKeysByMember(createdWt.checkoutKey, projectId),
           effectiveEphemeralByMember,
+          ...(resolvedSources ? { resolvedSources } : {}),
           actorSubject: planInput.actorSubject,
           conversationId: planInput.conversationId,
         },
@@ -654,6 +682,7 @@ export async function handleMultiTemplateCaseStart(params: {
     executionSnapshotsByMember,
     memoryKeysByMember: buildMemoryKeysByMember(probed.checkoutKey, projectId),
     effectiveEphemeralByMember,
+    ...(resolvedSources ? { resolvedSources } : {}),
     actorSubject: planInput.actorSubject,
     conversationId: planInput.conversationId,
   });
@@ -667,6 +696,7 @@ const RESUME_CASE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'next',
   'message',
   'messageScope',
+  'historyScope',
   'extraRuns',
   'targetMembers',
   'reason',
@@ -679,6 +709,7 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly next?: ResumeNextAction;
   readonly message?: string;
   readonly messageScope?: ResumeMessageScope;
+  readonly historyScope?: ResumeHistoryScope;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
   readonly reason?: string;
@@ -724,6 +755,20 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
     }
     messageScope = input['messageScope'];
   }
+  let historyScope: ResumeHistoryScope | undefined;
+  if (
+    Object.prototype.hasOwnProperty.call(input, 'historyScope') &&
+    input['historyScope'] !== undefined
+  ) {
+    if (!isResumeHistoryScope(input['historyScope'])) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `无效的 resume.historyScope：${String(input['historyScope'])}（仅允许 self_only）。`,
+        { reason: 'invalid_history_scope' },
+      );
+    }
+    historyScope = input['historyScope'];
+  }
   return {
     requestId,
     caseId,
@@ -731,6 +776,7 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
     next: asOptStr(input['next']) as ResumeNextAction | undefined,
     ...(message !== undefined ? { message } : {}),
     ...(messageScope !== undefined ? { messageScope } : {}),
+    ...(historyScope !== undefined ? { historyScope } : {}),
     extraRuns: asOptNum(input['extraRuns']),
     targetMembers: asOptStrArr(input['targetMembers']),
     reason: asOptStr(input['reason']),

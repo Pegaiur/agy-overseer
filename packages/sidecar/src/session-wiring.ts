@@ -134,8 +134,9 @@ export function prepareReservationSessionAndKeys(params: {
     }
   }
 
-  // Hermes 预留期零磁盘计算 memoryKey（独立盲审强制 run 域；历史派生 hermes:* 键绝不当作显式键复用，每轮以真实 runId 重算）
+  // Hermes 预留期零磁盘计算 memoryKey（独立盲审与 ask_reply 均强制 run 域；但仅真实盲审才写 inputPayload.independentBlind=true）
   if (member.adapter === 'hermes-acp') {
+    const forceIsolatedMemory = independentBlind || turnContext.via === 'ask_reply';
     const snapsObj = caseDetail.config['memberExecutionSnapshots'];
     const memberSnap =
       snapsObj && typeof snapsObj === 'object' && !Array.isArray(snapsObj)
@@ -157,20 +158,20 @@ export function prepareReservationSessionAndKeys(params: {
       checkoutKey: params.checkoutKey ?? caseDetail.workspaces[0]?.checkoutKey,
       projectId: caseDetail.projectId,
       cwd: caseDetail.projectRoot,
-      independentBlind,
-      explicitMemoryKey: independentBlind ? null : nonDerivedExplicitMemKey,
+      independentBlind: forceIsolatedMemory,
+      explicitMemoryKey: forceIsolatedMemory ? null : nonDerivedExplicitMemKey,
       memberMemoryScope: member.memoryScope,
       presetMemoryScope,
     });
     return {
       runId,
-      sessionKey: independentBlind ? null : (member.sessionKey ?? params.priorFallbackSessionKey ?? null),
+      sessionKey: forceIsolatedMemory ? null : (member.sessionKey ?? params.priorFallbackSessionKey ?? null),
       pendingThreadId: null,
       memoryKey: hm.memoryKey,
       inputPayload: {
         ...mergedInput,
         ...(hm.memoryScope ? { memoryScope: hm.memoryScope } : {}),
-        ...(independentBlind ? { independentBlind: true } : {}),
+        ...(independentBlind && turnContext.via !== 'ask_reply' ? { independentBlind: true } : {}),
       },
     };
   }
@@ -209,6 +210,7 @@ export function prepareReservationSessionAndKeys(params: {
       initialBinding['sessionMode'] = 'ephemeral';
     } else if (reuse.mode === 'resume' || reuse.mode === 'seed') {
       initialBinding['sessionMode'] = 'persistent';
+      if (reuse.sessionMeta?.isolatedBlindSeed) initialBinding['isolatedBlindSeed'] = true;
       if (reuse.pendingThreadId) initialBinding['pendingThreadId'] = reuse.pendingThreadId;
       if (reuse.sessionResetReason) initialBinding['sessionResetReason'] = reuse.sessionResetReason;
     }

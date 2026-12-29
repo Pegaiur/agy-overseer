@@ -233,6 +233,9 @@ export function buildDeliveredMetaBindingPatch(
   if (Array.isArray(meta.deliveredDirectivePostIds) && meta.deliveredDirectivePostIds.length > 0) {
     patch['deliveredDirectivePostIds'] = [...meta.deliveredDirectivePostIds];
   }
+  if (Array.isArray(meta.deliveredSourceKeys) && meta.deliveredSourceKeys.length > 0) {
+    patch['deliveredSourceKeys'] = [...meta.deliveredSourceKeys];
+  }
   if (typeof meta.deliveredSourceRunId === 'string' && meta.deliveredSourceRunId.length > 0) {
     patch['deliveredSourceRunId'] = meta.deliveredSourceRunId;
   }

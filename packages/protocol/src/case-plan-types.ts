@@ -2,6 +2,7 @@
 
 import type { CaseTemplate, RunAccess } from './domain.ts';
 import type { WorkspaceDispatchMode } from './intent.ts';
+import type { NormalizedCaseSourceInput, RawCaseSourceInput } from './sources.ts';
 import type { EphemeralTriState } from './ui.ts';
 
 export const PROTOCOL_VERSION = 1 as const;
@@ -45,14 +46,14 @@ export const ALLOWED_CASE_START_KEYS: ReadonlySet<string> = new Set([
   'action', 'requestId', 'template', 'brief', 'title', 'projectId', 'projectPath', 'cwd',
   'workspacePath', 'targetPath', 'members', 'config', 'protocolVersion', 'maxRuns', 'maxReworks',
   'startMode', 'independentReview', 'peerMode', 'salonEnd', 'maxRounds', 'workspace', 'isolation',
-  'scope', 'entryPaths', 'imagePaths', 'sourceRunId', 'sourceMode', 'ephemeral',
+  'scope', 'entryPaths', 'imagePaths', 'sourceRunId', 'sourceMode', 'sources', 'ephemeral',
   'ephemeralTriState', 'codexDefaultEphemeral', 'threadId', 'actorSubject', 'conversationId',
 ]);
 
 export const ALLOWED_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'protocolVersion', 'maxRuns', 'maxReworks', 'startMode', 'independentReview', 'peerMode',
   'salonEnd', 'maxRounds', 'codexDefaultEphemeral', 'scope', 'entryPaths', 'imagePaths',
-  'sourceRunId', 'sourceMode', 'workspace', 'isolation',
+  'sourceRunId', 'sourceMode', 'sources', 'workspace', 'isolation',
 ]);
 
 export const ALLOWED_MEMBER_KEYS: ReadonlySet<string> = new Set([
@@ -142,6 +143,7 @@ export interface RawCasePlanInput {
   readonly imagePaths?: readonly string[];
   readonly sourceRunId?: string;
   readonly sourceMode?: 'default' | 'changes';
+  readonly sources?: readonly RawCaseSourceInput[];
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
   readonly codexDefaultEphemeral?: boolean;
@@ -174,6 +176,7 @@ export interface CompiledCasePlan {
   readonly imagePaths?: readonly string[];
   readonly sourceRunId?: string;
   readonly sourceMode?: 'default' | 'changes';
+  readonly sources?: readonly NormalizedCaseSourceInput[];
   readonly producers: readonly string[];
   readonly reviewers: readonly string[];
   readonly advisors: readonly string[];

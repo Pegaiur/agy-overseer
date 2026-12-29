@@ -91,7 +91,7 @@
   - **依赖**：W2。
   - **独立验收**：事务回滚、同号重放、`16,384` 字零截断、跨轮去重、`brief` 仅进新盲 `Q2`、`salon` 全席直达宿主指令与清旧票单测/集成测全绿。
 
-- [ ] **W4 · 必需工件、`sources[]`、问询加固与 `self_only` 增量复核**
+- [x] **W4 · 必需工件、`sources[]`、问询加固与 `self_only` 增量复核**
   - **范围**：
     - 新增 `packages/drivers/src/source-context-required.ts`，落地必需工件 `64 KiB / 128 KiB` 通道与一般历史 `16 KiB / 24K` 分离；运行期超限在 `packages/sidecar/src/dispatch-context.ts` 保留精确原因 `required_artifact_too_large` 经 `preStartBlocked` 退款/恢复返航 hold，遵守模板仲裁与兄弟在途保护；
     - 新增 `packages/protocol/src/sources.ts` + `packages/store/src/source-freeze.ts` 实现 `sources[]`（1–8 项，与 `sourceRunId`/`sourceMode` 互斥，无公开 `audience`）；`canonicalIntent` 仅纳入规范入参并保序，`resolvedSources` 首次受理冻结落 `config_json` 供同号重放复用；`salon` 专采收敛公开轮全参与席有效发言，盲审严消费 `gather.replyPostIds`；`review_loop` 固定仅生产席消费；缺口/未公开盲卷/超限在建树与占写锁前返回 `TOO_LARGE`/拒收；

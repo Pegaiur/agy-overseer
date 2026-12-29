@@ -130,6 +130,47 @@ export const SHARED_RUN_INPUT_PROPERTIES = Object.freeze({
     description:
       '配合 sourceRunId 使用：default 交接上游报告摘录，changes 仅交接 worktree 冻结变更清单与 diff（不附作者报告，且必配 sourceRunId）。',
   }),
+  sources: Object.freeze({
+    type: 'array',
+    minItems: 1,
+    maxItems: 8,
+    description:
+      '1–8 项跨案多源确定性交接清单（与 sourceRunId / sourceMode 互斥，Phase 1 不开放 audience）：每项三选一指定 { caseId, label? }（仅已停靠同检出 Case，首次受理即冻结展开结果供同号重放复用）、{ runId, mode?, label? } 或 { postId, label? }；review_loop 下固定仅生产席消费，非 review_loop 由参与席消费，深度 1 ask_reply 不继承；单件上限 64 KiB、本轮必需工件去重合计上限 128 KiB，缺档/未公开盲卷/越界/超限在建树与占锁前 Fail-Closed 拒收。',
+    items: Object.freeze({
+      type: 'object',
+      properties: Object.freeze({
+        caseId: Object.freeze({
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '同检出已停靠上游 Case ID（与 runId / postId 互斥；salon 展开收敛公开轮参与席发言，盲审展开 gather.replyPostIds，single/写交付展开最新有效交付）。',
+        }),
+        runId: Object.freeze({
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '同检出非盲上游 Run ID（与 caseId / postId 互斥；可配 mode="default"|"changes"）。',
+        }),
+        mode: Object.freeze({
+          type: 'string',
+          enum: ['default', 'changes'],
+          description: '仅与 runId 配合使用：default 交接完整归档报告，changes 交接 worktree 冻结变更。',
+        }),
+        postId: Object.freeze({
+          type: 'integer',
+          minimum: 1,
+          description: '同检出非盲上游帖子 ID（与 caseId / runId 互斥）。',
+        }),
+        label: Object.freeze({
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: '可选来源展示标签（1–128 字符）。',
+        }),
+      }),
+      additionalProperties: false,
+    }),
+  }),
   isolation: Object.freeze({
     type: 'string',
     enum: ['direct', 'worktree'],
@@ -291,6 +332,12 @@ export const CASE_RESUME_PROPERTIES = Object.freeze({
     enum: ['turn', 'public', 'brief'],
     description:
       '协调者指令作用域（仅在提供 message 时允许传入，next="publish" 禁传）：turn 仅本轮直接唤醒成员可见；public 投递给后续非盲公开链全部合资格席位（盲审与 self_only 禁传，salon 公开轮触发清旧票屏障）；brief 作为中性共同约束附加段进入新开阶段含新建盲审（不覆写 cases.brief、不污染既有盲审补卷）。省略时 salon 公开轮与非 salon 无定向非盲恢复默认 public，answer_human/定向/盲审恢复默认 turn。',
+  }),
+  historyScope: Object.freeze({
+    type: 'string',
+    enum: ['self_only'],
+    description:
+      '可选历史可见范围覆盖：传入 "self_only" 时仅续聊目标审席原隔离持久盲审 seed 执行同席增量复核（必须显式指定 targetMembers；严格守住完整广播、非局部公开、原答卷被选中未替代、广播后无公开历史污染、驱动支持自动复用且会话链未断 5 类 Fail-Closed 拒链；严禁注入他席答卷、开放同伴通信或传 messageScope="public"）。',
   }),
   extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32, description: '可选追加运行预算（0..32）。' }),
   targetMembers: Object.freeze({

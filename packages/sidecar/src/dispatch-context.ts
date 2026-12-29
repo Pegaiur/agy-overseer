@@ -19,13 +19,13 @@ import type {
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { foldPathKey } from '@ovsr/platform';
 import {
+  REQUIRED_ARTIFACT_TOO_LARGE_REASON,
   buildLiveReviewBasis,
   buildUnavailableReviewBasis,
   createWorktreeManager,
   prepareCaseContext,
   wrapSourceContextSections,
   type FrozenDeliveryRef,
-  type SourceRunRecordLike,
   type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
 import type { StoreHandle } from '@ovsr/store';
@@ -35,6 +35,13 @@ import {
   injectBriefDirectivesIntoSections,
   resolveCoordinatorDirectivesForTurn,
 } from './case-prompt-directives.ts';
+import {
+  injectRequiredSectionsIntoContext,
+  prepareSingleCaseRequiredSources,
+  resolveSourceRunFromStore,
+} from './case-prompt-required.ts';
+
+export { resolveSourceRunFromStore };
 import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
@@ -78,6 +85,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   readonly effectiveEphemeral?: boolean;
   readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly commonLaunchMeta: Omit<StartSingleCaseLaunchMeta, 'cwd' | 'cwdRel' | 'worktree' | 'reuseWorktree'>;
+  readonly runsDir?: string;
   readonly instanceId: string;
   readonly store: StoreHandle;
   readonly worktreeManager?: WorktreeManager;
@@ -100,6 +108,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
     effectiveEphemeral,
     controlIntentMeta,
     commonLaunchMeta,
+    runsDir,
     instanceId,
     store,
     worktreeManager,
@@ -137,6 +146,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
+    ...(plan.sources && plan.sources.length > 0 ? { sources: plan.sources } : {}),
     inputPayload: finalInputPayload,
     ...(executionSnapshot ? { executionSnapshot } : {}),
     ...(codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
@@ -172,10 +182,22 @@ export async function dispatchSingleByWorkspaceMode(params: {
     assertNotDraining();
 
     const { cwd: worktreeCwd, cwdRel, projectRoot, projectId, expectedCheckoutRoot } = reuseCoords;
+    // 占写锁与入账前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限零副作用返 TOO_LARGE
+    const reuseResolvedSources =
+      plan.sources && plan.sources.length > 0
+        ? store.freezeCaseSources({
+            sources: plan.sources,
+            targetCheckoutRoot:
+              existingWs.kind === 'worktree' ? (expectedCheckoutRoot ?? projectRoot) : existingWs.checkoutRoot,
+            ...(existingWs.kind === 'worktree' ? {} : { targetCheckoutKey: existingWs.checkoutKey }),
+            runsDir,
+          })
+        : undefined;
 
     return startSingleCase(
       {
         ...baseStoreFields,
+        ...(reuseResolvedSources ? { resolvedSources: reuseResolvedSources } : {}),
         memoryKey: resolveSingleMemoryKey(existingWs.checkoutKey, projectId),
         projectId,
         projectRoot,
@@ -223,6 +245,17 @@ export async function dispatchSingleByWorkspaceMode(params: {
     explicitProjectId,
   });
 
+  // 建树与占写锁前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限零建树零锁返 TOO_LARGE
+  const resolvedSources =
+    plan.sources && plan.sources.length > 0
+      ? store.freezeCaseSources({
+          sources: plan.sources,
+          targetCheckoutRoot: workspace.checkoutRoot,
+          targetCheckoutKey: workspace.checkoutKey,
+          runsDir,
+        })
+      : undefined;
+
   if (plan.workspaceMode === 'worktree') {
     if (plan.access !== 'write') {
       throw new ContractError(
@@ -252,6 +285,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
       const started = startSingleCase(
         {
           ...baseStoreFields,
+          ...(resolvedSources ? { resolvedSources } : {}),
           memoryKey: resolveSingleMemoryKey(createdWt.checkoutKey, projectId),
           projectId,
           projectRoot: workspace.checkoutRoot,
@@ -299,6 +333,7 @@ export async function dispatchSingleByWorkspaceMode(params: {
   return startSingleCase(
     {
       ...baseStoreFields,
+      ...(resolvedSources ? { resolvedSources } : {}),
       memoryKey: resolveSingleMemoryKey(workspace.checkoutKey, projectId),
       projectId,
       projectRoot: workspace.checkoutRoot,
@@ -317,61 +352,6 @@ export async function dispatchSingleByWorkspaceMode(params: {
       cwdRel: workspace.cwdRel,
     },
   );
-}
-
-/** 从 Store 读取上游运行记录与检出元数据，供 agy-acp / resolveUnifiedContext 校验同检出与加载归档。 */
-export function resolveSourceRunFromStore(
-  store: StoreHandle,
-  runsDir: string | undefined,
-  sourceRunId: string,
-): SourceRunRecordLike | null {
-  const detail = store.queryRunDetail(sourceRunId);
-  if (!detail) return null;
-
-  const result = detail.result ?? {};
-  const binding = detail.binding ?? {};
-  const reportPath =
-    typeof result['artifactPath'] === 'string' && result['artifactPath'].length > 0
-      ? result['artifactPath']
-      : typeof result['reportPath'] === 'string' && result['reportPath'].length > 0
-        ? result['reportPath']
-        : undefined;
-
-  const workspaceKind =
-    detail.workspace?.kind === 'worktree' ? ('worktree' as const) : ('direct' as const);
-
-  // 对 worktree 上游运行，以持久化的宿主 sourceCheckoutRoot（退化到 case.projectRoot）作为物理检出身份，贯通 worktree <-> direct/worktree 来源引用
-  let effectiveCheckoutRoot = detail.workspace?.checkoutRoot;
-  let effectiveCheckoutKey = detail.workspace?.checkoutKey;
-  if (workspaceKind === 'worktree' && detail.workspace) {
-    const lcOrigin =
-      typeof detail.workspace.lifecycle['sourceCheckoutRoot'] === 'string' &&
-      detail.workspace.lifecycle['sourceCheckoutRoot'].trim().length > 0
-        ? detail.workspace.lifecycle['sourceCheckoutRoot'].trim()
-        : undefined;
-    const originRoot =
-      lcOrigin ?? store.queryCaseStatus(detail.caseId)?.projectRoot ?? detail.workspace.checkoutRoot;
-    effectiveCheckoutRoot = originRoot;
-    effectiveCheckoutKey = detail.workspace.checkoutKey.startsWith('git:')
-      ? `git:${foldPathKey(originRoot)}`
-      : detail.workspace.checkoutKey;
-  }
-
-  // B1 单源 Worker 来源资格判定：基于来源 Case 的未广播盲审征询与 gather 广播事实隔离，不依赖外部 hidden 标志
-  const eligibility = store.checkRunEligibleForWorkerSource(sourceRunId);
-  const isBlockedBlind = !eligibility.eligible && eligibility.reason === 'source_blind_unpublished';
-
-  return {
-    runId: detail.runId,
-    status: detail.status,
-    access: detail.access,
-    workspaceKind,
-    checkoutRoot: effectiveCheckoutRoot,
-    checkoutKey: effectiveCheckoutKey,
-    ...(!isBlockedBlind && reportPath ? { reportPath } : {}),
-    ...(!isBlockedBlind && runsDir ? { runsDir } : {}),
-    ...(isBlockedBlind ? { blindPending: true, hidden: true, visible: false } : {}),
-  };
 }
 
 function readStringArray(value: unknown): readonly string[] | undefined {
@@ -439,6 +419,12 @@ export function prepareSingleDispatchPromptContext(params: {
     ...(params.access ? { access: params.access } : {}),
   });
 
+  const requiredBundle = prepareSingleCaseRequiredSources({
+    store: params.store,
+    config,
+    runsDir: params.runsDir,
+  });
+
   const directiveRes = resolveCoordinatorDirectivesForTurn({
     posts: caseDetail?.posts ?? [],
     runDirectivePostId: params.directivePostId,
@@ -450,7 +436,11 @@ export function prepareSingleDispatchPromptContext(params: {
     prepared.sections,
     directiveRes.briefSection,
   );
-  const wrappedCase = wrapSourceContextSections(sectionsWithBrief, prepared.mode);
+  const sectionsWithRequired = injectRequiredSectionsIntoContext(
+    sectionsWithBrief,
+    requiredBundle.sections,
+  );
+  const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
   const tailInstruction =
     directiveRes.instructionSection ||
     (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
@@ -467,6 +457,9 @@ export function prepareSingleDispatchPromptContext(params: {
       ...prepared.pendingDeliveryMeta,
       ...(directiveRes.deliveredDirectivePostIds.length > 0
         ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
+        : {}),
+      ...(requiredBundle.deliveredSourceKeys.length > 0
+        ? { deliveredSourceKeys: requiredBundle.deliveredSourceKeys }
         : {}),
     },
     ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
@@ -785,9 +778,16 @@ export async function prepareRunBeforeDriverStart(params: {
     });
     return { ok: true, effectiveReq, worktree: resolvedWorktree, preparedPrompt };
   } catch (err) {
+    // 保留运行期必需工件超限等精确故障归属（绝不笼统折成 context_prepare_failed）
+    const preciseReason =
+      err instanceof ContractError &&
+      (err.reason === REQUIRED_ARTIFACT_TOO_LARGE_REASON ||
+        (typeof err.reason === 'string' && err.reason.startsWith('required_artifact_')))
+        ? err.reason
+        : 'context_prepare_failed';
     return {
       ok: false,
-      reason: 'context_prepare_failed',
+      reason: preciseReason,
       message: err instanceof Error ? err.message : String(err),
     };
   }

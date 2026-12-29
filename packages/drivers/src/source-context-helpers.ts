@@ -16,6 +16,10 @@ import {
   extractDiffSectionPaths,
   truncateUtf8Safe,
 } from './worktree-diff-parse.ts';
+import {
+  excerptHeadTailUtf8Safe,
+  readHeadTailBoundedUtf8FileSync,
+} from './text-excerpt.ts';
 
 export { MAX_ENTRY_PATHS, MAX_ENTRY_PATH_LENGTH };
 export const MAX_REPLY_REPORT_BYTES = 16_384;
@@ -691,7 +695,7 @@ export function resolveReplyBody(
     nonEmptyStr(payload['text']) ??
     nonEmptyStr(payload['body']);
   if (direct !== undefined) {
-    const clipped = truncateUtf8Safe(direct, MAX_REPLY_REPORT_BYTES);
+    const clipped = excerptHeadTailUtf8Safe(direct, MAX_REPLY_REPORT_BYTES);
     return { text: clipped.text, previewOnly: false, truncated: clipped.truncated };
   }
 
@@ -719,7 +723,7 @@ export function resolveReplyBody(
           };
         }
       }
-      const bounded = readBoundedUtf8FileSync(reportPath, MAX_REPLY_REPORT_BYTES);
+      const bounded = readHeadTailBoundedUtf8FileSync(reportPath, MAX_REPLY_REPORT_BYTES);
       return { text: bounded.text, previewOnly: false, truncated: bounded.truncated };
     } catch {
       return {

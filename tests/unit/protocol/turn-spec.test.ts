@@ -92,7 +92,8 @@ test('compileInitialTurnSpec：4 模板首轮阶段、目标席、写权、盲�
   assert.equal(cBlindSpec.forceIndependentSession, true);
   assert.equal(cBlindSpec.needsSolicit, true);
   assert.equal(cBlindSpec.historyVisibility, 'isolated');
-  assert.equal(cBlindSpec.sessionLifespan, 'ephemeral');
+  // W4：支持自动复用的驱动（agy-acp/codex-gpt）首轮盲审使用 isolated_seed，保留独立可续聊锚点供广播后 self_only 增量复核
+  assert.equal(cBlindSpec.sessionLifespan, 'isolated_seed');
   assert.equal(cBlindSpec.allowSessionResume, false);
   assert.deepEqual(cBlindSpec.caseThreadEligibleMembers, []);
   assert.equal(cBlindSpec.allowedActions.askPeer, false);
@@ -183,7 +184,7 @@ test('compileRunTurnSpec：单回合盲审隔离、3 态会话寿命、4 态历�
   const author = rlPlan.members[0]!;
   const rev1 = rlPlan.members[1]!;
 
-  // 正式盲审 review -> isolated + ephemeral + 禁止同行通信
+  // 正式首轮盲审 review（支持自动复用驱动）-> isolated + isolated_seed + 禁止同行通信；显式重试仍强制 ephemeral
   const revSpec = compileRunTurnSpec({
     plan: rlPlan,
     member: rev1,
@@ -194,10 +195,21 @@ test('compileRunTurnSpec：单回合盲审隔离、3 态会话寿命、4 态历�
   assert.equal(revSpec.blindIsolated, true);
   assert.equal(revSpec.forceIndependentSession, true);
   assert.equal(revSpec.historyVisibility, 'isolated');
-  assert.equal(revSpec.sessionLifespan, 'ephemeral');
+  assert.equal(revSpec.sessionLifespan, 'isolated_seed');
   assert.equal(revSpec.allowSessionResume, false);
   assert.equal(revSpec.allowedActions.askPeer, false);
   assert.equal(revSpec.allowedActions.inlinePeer, false);
+
+  const revRetrySpec = compileRunTurnSpec({
+    plan: rlPlan,
+    member: rev1,
+    memberId: rev1.id,
+    access: 'read',
+    turnContext: { stage: 'review', deliveryPostId: 10, cycle: 0 },
+    explicitReviewRetry: true,
+  });
+  assert.equal(revRetrySpec.sessionLifespan, 'ephemeral');
+  assert.equal(revRetrySpec.blindIsolated, true);
 
   // review 阶段非正式 continue（只读续谈）-> 不再盲审隔离，但 sessionLifespan 仍保 ephemeral 防跨轮复用
   const revContSpec = compileRunTurnSpec({

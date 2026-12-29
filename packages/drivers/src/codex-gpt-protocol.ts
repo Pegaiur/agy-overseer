@@ -98,6 +98,7 @@ export const CODEX_RESERVED_BINDING_KEYS: ReadonlySet<string> = new Set([
 const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredReplyPostIds',
   'deliveredDirectivePostIds',
+  'deliveredSourceKeys',
   'deliveredEntryPaths',
   'deliveredPeerGuide',
   'deliveredOmittedImagePaths',

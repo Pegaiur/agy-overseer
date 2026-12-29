@@ -16,6 +16,7 @@ import {
 import {
   prepareCaseContext,
   wrapSourceContextSections,
+  type ReplyPostLike,
   type StaticGuideInput,
   type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
@@ -27,10 +28,15 @@ import {
 } from './case-prompt-directives.ts';
 import {
   asObj,
+  collectAskReturnRepliesForTurn,
   collectVisibleRepliesForTurn,
   findDeliveryForReview,
   readStringArray,
 } from './case-prompt-replies.ts';
+import {
+  injectRequiredSectionsIntoContext,
+  prepareMultiTurnRequiredArtifacts,
+} from './case-prompt-required.ts';
 import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
 
@@ -38,6 +44,20 @@ const ASK_HUMAN_ACTION_HINT =
   '如遇阻塞需人工拍板，可替代 complete 在末尾输出唯一顶层 ```ovsr-action``` JSON：`{"action":"ask_human","question":"...","options":["..."]}`（question 1–2000 字，options 可选 ≤5 项 × ≤200 字）。';
 
 const ASK_REPLY_TITLE_MAX_CHARS = 120;
+const MAX_ASK_REPLY_BRIEF_CHARS = 4_000;
+
+function clipAskReplyBrief(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (trimmed.length <= MAX_ASK_REPLY_BRIEF_CHARS) return trimmed;
+  let cut = MAX_ASK_REPLY_BRIEF_CHARS;
+  if (cut > 0 && cut < trimmed.length) {
+    const prev = trimmed.charCodeAt(cut - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1;
+  }
+  return `${trimmed.slice(0, cut)}\n（简报已按答疑上下文有界裁剪）`;
+}
 
 function sanitizeSingleLineTitle(raw: string | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -252,6 +272,8 @@ export function buildMultiMemberPromptBundle(params: {
     turnContext?.solicitPostId && caseDetail
       ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
       : undefined;
+  const runHistoryScope =
+    runInput['historyScope'] === 'self_only' ? ('self_only' as const) : undefined;
   // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec（盲审隔离、历史可见性与动作边界）
   const turnSpec = compileRunTurnSpec({
     plan: params.plan,
@@ -271,6 +293,7 @@ export function buildMultiMemberPromptBundle(params: {
         ? (runInput['independentBlind'] as boolean)
         : undefined,
     explicitReviewRetry: runInput['explicitReviewRetry'] === true,
+    ...(runHistoryScope ? { historyScope: runHistoryScope } : {}),
   });
   const { stage, via, blindIsolated: isFormalBlind, historyVisibility } = turnSpec;
   const isAskReply = via === 'ask_reply';
@@ -294,7 +317,7 @@ export function buildMultiMemberPromptBundle(params: {
       ? findDeliveryForReview(caseDetail, turnContext, isWorkerHidden)
       : null;
 
-  // 先解析全部候选答卷，再对 delta 连续链已读集做精确差集（保留无有效 postId 的答卷，合法空差集保持为空）
+  // 分别收集原阶段公开候选答卷与 ask_return 本次答疑回复，确保冷启返航不遗漏原阶段必需工件
   const candidateReplies = caseDetail
     ? collectVisibleRepliesForTurn({
         caseDetail,
@@ -309,18 +332,51 @@ export function buildMultiMemberPromptBundle(params: {
         isWorkerHidden,
       })
     : [];
+  const askReturnReplies = collectAskReturnRepliesForTurn({
+    allVisibleReplies,
+    via,
+    turnContext,
+    runInput,
+    isWorkerHidden,
+  });
 
-  const replies = deltaChain
-    ? candidateReplies.filter(
-        (r) =>
-          !(
-            typeof r.id === 'number' &&
-            Number.isSafeInteger(r.id) &&
-            r.id > 0 &&
-            deltaChain!.seenReplyPostIds.has(r.id)
-          ),
-      )
-    : candidateReplies;
+  // 5 类必需工件 64/128 KiB 分级交付（超限直接 Fail-Closed 抛 required_artifact_too_large，严禁以摘录冒充）
+  const requiredBundle = prepareMultiTurnRequiredArtifacts({
+    store,
+    caseDetail,
+    allVisibleReplies,
+    template: caseDetail?.template ?? params.plan?.template ?? 'single',
+    stage,
+    via,
+    memberId: params.memberId,
+    plan: params.plan,
+    turnContext,
+    runInput,
+    isFormalBlind,
+    isAskReplyTurn,
+    historyVisibility,
+    candidateReplies,
+    askReturnReplies,
+    seenReplyPostIds: deltaChain?.seenReplyPostIds,
+    deliveredSourceKeys: deltaChain?.deliveredSourceKeys,
+    isWorkerHidden,
+    runsDir: params.runsDir,
+  });
+
+  // 已被必需工件完整交付的回复帖不再重复进入一般历史 16 KiB/24K 通道（仅无 postId 历史内嵌 preview 回退项落一般历史通道并披露缺口，绝不记账）
+  const allCandidatesPromoted =
+    stage === 'rework' ||
+    via === 'ask_reply' ||
+    (via === 'ask_return' && stage !== 'salon_turn' && stage !== 'consult');
+  const replies: readonly ReplyPostLike[] = allCandidatesPromoted
+    ? (requiredBundle.legacyPreviewFallbackReplies ?? [])
+    : candidateReplies.filter((r) => {
+        if (typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id > 0) {
+          if (requiredBundle.promotedPostIds.has(r.id)) return false;
+          if (deltaChain?.seenReplyPostIds.has(r.id)) return false;
+        }
+        return true;
+      });
 
   // 仅本连续链自产交付省略补丁与新增文件正文，保留交付依据、范围与缺口
   const omitDeliveryPatchBody = Boolean(
@@ -363,6 +419,10 @@ export function buildMultiMemberPromptBundle(params: {
       ? [...replies].reverse().find((r) => typeof r.id === 'number')?.id
       : undefined;
 
+  const askReplyBoundedBrief = isAskReplyTurn
+    ? clipAskReplyBrief(caseDetail?.brief ?? params.brief)
+    : undefined;
+
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -376,13 +436,13 @@ export function buildMultiMemberPromptBundle(params: {
     delivery,
     replies,
     staticGuides,
+    ...(askReplyBoundedBrief ? { neutralBrief: askReplyBoundedBrief } : {}),
     scope: effectiveScope,
     entryPaths: effectiveEntryPaths,
     ...(omittedImagePaths ? { omittedImagePaths } : {}),
     ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
     runsDir: params.runsDir,
     ...(typeof priorityReplyPostId === 'number' ? { priorityReplyPostId } : {}),
-    ...(isAskReply ? { omitBrief: true } : {}),
     ...(isDelta
       ? {
           isDelta: true,
@@ -425,7 +485,11 @@ export function buildMultiMemberPromptBundle(params: {
     prepared.sections,
     directiveRes.briefSection,
   );
-  const wrappedCase = wrapSourceContextSections(sectionsWithBrief, prepared.mode);
+  const sectionsWithRequired = injectRequiredSectionsIntoContext(
+    sectionsWithBrief,
+    requiredBundle.sections,
+  );
+  const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
 
   // 构造本回合具体任务指令（ask_reply / handover / 一等协调者指令 / 历史 resumeMessage 兜底 / 首轮简短导语）
   const singleLineTitle =
@@ -434,6 +498,9 @@ export function buildMultiMemberPromptBundle(params: {
     `[成员身份] 你是成员 ${params.memberId}（stage=${stage}${via ? `, via=${via}` : ''}${singleLineTitle ? `，协作主题：${singleLineTitle}` : ''}）。`,
   ];
   if (isAskReply && typeof runInput['question'] === 'string') {
+    if (directiveRes.instructionSection) {
+      instructionParts.push(directiveRes.instructionSection);
+    }
     instructionParts.push(`[同伴问询]\n${runInput['question']}`);
     const refs = readStringArray(runInput['refs']);
     if (refs) instructionParts.push(`[相关引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
@@ -491,10 +558,20 @@ export function buildMultiMemberPromptBundle(params: {
     effectiveImagePaths && effectiveImagePaths.length > 0
       ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
       : undefined;
+  const mergedReplyPostIds = [
+    ...new Set([
+      ...(prepared.pendingDeliveryMeta.deliveredReplyPostIds ?? []),
+      ...requiredBundle.deliveredReplyPostIds,
+    ]),
+  ].sort((a, b) => a - b);
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...prepared.pendingDeliveryMeta,
+    ...(mergedReplyPostIds.length > 0 ? { deliveredReplyPostIds: mergedReplyPostIds } : {}),
     ...(directiveRes.deliveredDirectivePostIds.length > 0
       ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
+      : {}),
+    ...(requiredBundle.deliveredSourceKeys.length > 0
+      ? { deliveredSourceKeys: requiredBundle.deliveredSourceKeys }
       : {}),
     deliveredPeerGuide,
   };

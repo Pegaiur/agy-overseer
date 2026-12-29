@@ -275,6 +275,10 @@ export function startCaseTx(
       ...(pendingThreadId ? { threadId: pendingThreadId } : {}),
       ...(optInpStr('sourceRunId') ? { sourceRunId: optInpStr('sourceRunId') } : {}),
       ...(optInpStr('sourceMode') ? { sourceMode: optInpStr('sourceMode') } : {}),
+      ...(input.sources && input.sources.length > 0 ? { sources: [...input.sources] } : {}),
+      ...(input.resolvedSources && input.resolvedSources.length > 0
+        ? { resolvedSources: [...input.resolvedSources] }
+        : {}),
       ...(input.entryPaths && input.entryPaths.length > 0
         ? { entryPaths: [...input.entryPaths] }
         : {}),

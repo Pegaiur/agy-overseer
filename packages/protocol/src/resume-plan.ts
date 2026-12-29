@@ -10,6 +10,10 @@ import {
   type ResumeMessageScope,
 } from './resume-message-scope.ts';
 import {
+  isResumeHistoryScope,
+  validateSelfOnlyResumePlan,
+} from './resume-self-only.ts';
+import {
   canContinueWrite,
   isBlindOrMultiAskHuman,
   normalizeTargetMembers,
@@ -32,6 +36,16 @@ export {
   resolveResumeMessageScope,
   type ResumeMessageScope,
 } from './resume-message-scope.ts';
+
+export {
+  RESUME_HISTORY_SCOPES,
+  isResumeHistoryScope,
+  validateSelfOnlyResumePlan,
+  type ResumeHistoryScope,
+  type SelfOnlyIneligibleReason,
+  type SelfOnlyMemberEligibility,
+  type SelfOnlyResumeContext,
+} from './resume-self-only.ts';
 
 export type {
   BlockingBlindProjection,
@@ -241,8 +255,18 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       { reason: 'publish_forbids_message' },
     );
   }
+  if (input.historyScope !== undefined && !isResumeHistoryScope(input.historyScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 resume.historyScope：${String(input.historyScope)}（仅允许 self_only）。`,
+      { reason: 'invalid_history_scope' },
+    );
+  }
 
   const targets = normalizeTargetMembers(input.targetMembers, input.plan);
+  if (input.historyScope === 'self_only') {
+    return validateSelfOnlyResumePlan(input, targets, extraRuns);
+  }
   const exit = input.exitFact;
   const reason = exit?.reason ?? '';
   const stage: TurnStage =

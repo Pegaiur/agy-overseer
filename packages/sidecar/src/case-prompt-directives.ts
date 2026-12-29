@@ -117,11 +117,6 @@ export function resolveCoordinatorDirectivesForTurn(
     usedLegacyResumeMessage: false,
   };
 
-  // W3 保持深度 1 ask_reply / 轮内子 Run 既有精简隔离边界（W4 另行按需注入）
-  if (input.isInlineChild === true || input.via === 'ask_reply') {
-    return empty;
-  }
-
   const maxTotalChars =
     typeof input.maxTotalChars === 'number' && Number.isFinite(input.maxTotalChars) && input.maxTotalChars >= 1
       ? Math.floor(input.maxTotalChars)
@@ -131,6 +126,12 @@ export function resolveCoordinatorDirectivesForTurn(
   const deliveredSet = input.deliveredDirectivePostIds;
   const isStrictIsolated = input.isBlindTurn || input.historyVisibility === 'isolated';
   const isSelfOnly = input.historyVisibility === 'self_only';
+  const isAskReplyTurn = input.isInlineChild === true || input.via === 'ask_reply';
+
+  // 盲审状态下的 ask_reply 绝不注入任何指令；非盲 ask_reply 仅注入适用非盲宿主指令（public / brief，绝不注入 turn）
+  if (isAskReplyTurn && isStrictIsolated) {
+    return empty;
+  }
 
   const allDirectives = extractCoordinatorDirectives(input.posts);
   const eligible: CoordinatorDirectiveEntry[] = [];
@@ -139,6 +140,7 @@ export function resolveCoordinatorDirectivesForTurn(
     if (deliveredSet?.has(d.postId)) continue;
 
     if (d.scope === 'turn') {
+      if (isAskReplyTurn) continue;
       if (runDirectivePostId === undefined || d.postId !== runDirectivePostId) continue;
       // 纵深防线：盲审原 Q1 补卷（solicitPostId < directivePostId）绝不吸收后续控制帖
       if (isStrictIsolated && solicitPostId !== undefined && d.postId > solicitPostId) continue;

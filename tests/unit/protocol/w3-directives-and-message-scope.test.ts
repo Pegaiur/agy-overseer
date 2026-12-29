@@ -194,7 +194,7 @@ test('W3-1：resolveResumePlan 三态 messageScope 默认推导矩阵全覆盖',
   assert.equal(singleFakeStandbyPause.messageScope, 'public');
 
   const selfOnlyResume = resolveResumePlan({
-    plan: makeConsultPlan(false),
+    plan: makeConsultPlan(true),
     caseState: 'waiting',
     currentV: 0,
     currentQ: 10,
@@ -208,6 +208,20 @@ test('W3-1：resolveResumePlan 三态 messageScope 默认推导矩阵全覆盖',
     next: 'continue',
     targetMembers: ['c1'],
     historyScope: 'self_only',
+    selfOnlyContext: {
+      solicitPostId: 10,
+      broadcastPostId: 11,
+      stage: 'consult',
+      requiredMembers: ['c1', 'c2'],
+      memberStates: {
+        c1: {
+          memberId: 'c1',
+          adapter: 'agy-acp',
+          eligible: true,
+          seedRunId: 'run-c1-seed',
+        },
+      },
+    },
     message: '请仅复核你自己的判断',
   });
   assert.equal(selfOnlyResume.messageScope, 'turn');

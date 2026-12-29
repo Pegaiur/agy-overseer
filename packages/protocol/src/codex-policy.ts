@@ -16,6 +16,12 @@ export type CodexEphemeralReason =
   | 'forced_independent_consult'
   | 'forced_independent_review'
   | 'forced_salon_blind_retry'
+  | 'review_blind_explicit_ephemeral'
+  | 'review_blind_prior_exists'
+  | 'review_blind_seed'
+  | 'consult_blind_explicit_ephemeral'
+  | 'consult_blind_prior_exists'
+  | 'consult_blind_seed'
   | 'salon_blind_explicit_ephemeral'
   | 'salon_blind_prior_exists'
   | 'salon_blind_seed'
@@ -184,9 +190,12 @@ export function isForceIsolatedCodexTurn(input: CodexEphemeralPolicyInput): {
   if (isAskTriggered(input, via)) {
     return { forced: true, reason: 'forced_ask_trigger' };
   }
-  // review_loop.review 即使 independentReview:false 仍强制隔离
+  // review_loop.review：显式重试/补卷或独立盲审显式关闭时仍强制隔离；正常首审交由优先级 2 走隔离持久 seed
   if (stage === 'review') {
-    return { forced: true, reason: 'forced_review' };
+    if (explicitRetry) {
+      return { forced: true, reason: 'forced_review' };
+    }
+    return { forced: false };
   }
   if (stage === 'salon_blind') {
     if (explicitRetry) {
@@ -198,7 +207,10 @@ export function isForceIsolatedCodexTurn(input: CodexEphemeralPolicyInput): {
   const independentReview = resolveTurnIndependentReview(input, stage);
   if (independentReview) {
     if (input.template === 'consult' || stage === 'consult') {
-      return { forced: true, reason: 'forced_independent_consult' };
+      if (explicitRetry) {
+        return { forced: true, reason: 'forced_independent_consult' };
+      }
+      return { forced: false };
     }
     return { forced: true, reason: 'forced_independent_review' };
   }
@@ -248,8 +260,14 @@ export function resolveCodexEphemeralPolicy(
   const configThreadId = nonEmptyTrimmed(input.caseConfig?.threadId);
   const independentReview = resolveTurnIndependentReview(input, stage);
 
-  // 优先级 2：正常 salon_blind 首轮（isBlindSeed:true，抑制 Case 线程）
-  if (stage === 'salon_blind') {
+  // 优先级 2：独立盲审首审席位（review / 独立盲审 consult / salon_blind）走隔离持久 seed（首轮空白上下文 + 物理盲审隔离，抑制 Case/Run 既定线程）
+  const isBlindSeedStage =
+    stage === 'salon_blind' ||
+    stage === 'review' ||
+    (independentReview && (input.template === 'consult' || stage === 'consult'));
+  if (isBlindSeedStage) {
+    const reasonPrefix =
+      stage === 'salon_blind' ? 'salon_blind' : stage === 'review' ? 'review_blind' : 'consult_blind';
     if (runEphemeral === true || configEphemeral === true) {
       return {
         isCodex: true,
@@ -259,7 +277,7 @@ export function resolveCodexEphemeralPolicy(
         suppressCaseThread: true,
         suppressRunThread: true,
         defaultEphemeral: false,
-        reason: 'salon_blind_explicit_ephemeral',
+        reason: `${reasonPrefix}_explicit_ephemeral`,
       };
     }
     if (input.hasPriorPersistentHistory === true) {
@@ -271,7 +289,7 @@ export function resolveCodexEphemeralPolicy(
         suppressCaseThread: true,
         suppressRunThread: true,
         defaultEphemeral: false,
-        reason: 'salon_blind_prior_exists',
+        reason: `${reasonPrefix}_prior_exists`,
       };
     }
     return {
@@ -280,9 +298,10 @@ export function resolveCodexEphemeralPolicy(
       forcedIsolated: false,
       isBlindSeed: true,
       suppressCaseThread: true,
-      suppressRunThread: false,
+      // 独立盲审 review / consult seed 严禁继承既有 Run 级 threadId，始终从空白线程起跑
+      suppressRunThread: stage !== 'salon_blind',
       defaultEphemeral: false,
-      reason: 'salon_blind_seed',
+      reason: `${reasonPrefix}_seed`,
     };
   }
 

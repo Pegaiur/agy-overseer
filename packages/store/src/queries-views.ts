@@ -18,6 +18,7 @@ import {
   rowMatchesWorkspacePaths,
 } from './board-cursor.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { isIsolatedBlindSessionRun } from './legacy-payloads.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import {
   queryProjectsView,
@@ -298,13 +299,15 @@ export function queryListRunsView(
       }
       const caseId = String(r['case_id']);
       if (options.threadId && viewer !== 'internal_gather') {
-        const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
+        const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
           case_id: caseId,
           adapter: String(r['adapter']),
           input_json: r['input_json'] as string,
           binding_json: r['binding_json'] as string,
         });
-        if (isEphemeral) continue;
+        if (isEphemeral || isIsolatedBlindSessionRun(binding, parseJsonObject(r['input_json'] as string))) {
+          continue;
+        }
       }
       visibleRows.push(r);
       if (visibleRows.length >= limit + 1) break;
@@ -574,7 +577,12 @@ function loadRunStatusProjection(
       input_json: inputJson,
       binding_json: bindingJson,
     });
-    if (status.adapter === 'codex-gpt' && !isEphemeral && typeof binding['threadId'] === 'string') {
+    if (
+      status.adapter === 'codex-gpt' &&
+      !isEphemeral &&
+      !isIsolatedBlindSessionRun(binding, parseJsonObject(inputJson)) &&
+      typeof binding['threadId'] === 'string'
+    ) {
       const trimmed = binding['threadId'].trim();
       if (trimmed.length > 0) threadId = trimmed;
     }

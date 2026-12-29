@@ -9,6 +9,7 @@ import {
   type ProtocolSuggestedAction,
 } from './exit-boundary.ts';
 import type { ResumeMessageScope } from './resume-message-scope.ts';
+import type { ResumeHistoryScope, SelfOnlyResumeContext } from './resume-self-only.ts';
 import type { TurnStage, TurnVia } from './turn-context.ts';
 
 export type ResumeNextAction = 'continue' | 'retry' | 'review' | 'rework' | 'publish';
@@ -96,8 +97,10 @@ export interface ResolveResumePlanInput {
   readonly targetMembers?: readonly string[];
   readonly message?: string;
   readonly messageScope?: ResumeMessageScope;
-  /** 内部预留：W4 接入 self_only 增量复核时透传，W3 不对外开放。 */
-  readonly historyScope?: 'self_only';
+  /** 可选历史可见范围覆盖（仅支持 'self_only' 同席增量复核）。 */
+  readonly historyScope?: ResumeHistoryScope;
+  /** Store 侧装配的 self_only 完整广播、选中答卷、污染与会话链核验事实。 */
+  readonly selfOnlyContext?: SelfOnlyResumeContext | null;
   readonly lastDelivery?: { readonly postId: number; readonly producerId?: string } | null;
   readonly validGatherForCurrentV?: ValidGatherBroadcastRef | null;
   readonly lastFailedReviewMembers?: readonly string[];
@@ -126,6 +129,7 @@ export interface ResolvedResumePlan {
   readonly broadcastPostId?: number;
   readonly consumeReturnHoldAskPostId?: number;
   readonly messageScope?: ResumeMessageScope;
+  readonly historyScope?: ResumeHistoryScope;
   readonly extraRuns: number;
 }
 

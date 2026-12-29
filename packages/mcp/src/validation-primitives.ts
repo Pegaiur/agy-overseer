@@ -4,6 +4,8 @@ import {
   ContractError,
   ERROR_CODES,
   buildMcpErrorResultBranch,
+  normalizeValidatedSourceSelection,
+  normalizeValidatedSources,
   type ErrorCode,
   type McpErrorResultBranch,
 } from '@ovsr/protocol';
@@ -337,5 +339,68 @@ export function assertExclusiveWorkspaceSelectors(
         reason: 'conflicting_workspace_selectors',
       },
     );
+  }
+}
+
+/** 校验顶层与 config 跨层来源字段（sources / sourceRunId / sourceMode）互斥与一致性，防止跨层绕过或静默丢弃。 */
+export function assertCrossLayerSourceSelection(
+  top: Record<string, unknown>,
+  config: Record<string, unknown> | undefined,
+): void {
+  if (!config) return;
+  const topHasSources = top['sources'] !== undefined;
+  const cfgHasSources = config['sources'] !== undefined;
+  const topRunId = assertOptionalString(top['sourceRunId'], 'sourceRunId');
+  const cfgRunId = assertOptionalString(config['sourceRunId'], 'config.sourceRunId');
+  const topMode = assertOptionalString(top['sourceMode'], 'sourceMode');
+  const cfgMode = assertOptionalString(config['sourceMode'], 'config.sourceMode');
+
+  if (topHasSources && cfgHasSources) {
+    throw new InvalidParamsError('顶层 sources 与 config.sources 不可同时传入，请仅传一处。', {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'conflicting_source_inputs',
+    });
+  }
+  if (topRunId !== undefined && cfgRunId !== undefined && topRunId !== cfgRunId) {
+    throw new InvalidParamsError('顶层 sourceRunId 与 config.sourceRunId 冲突，请仅传一处或保持一致。', {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'conflicting_source_inputs',
+    });
+  }
+  if (topMode !== undefined && cfgMode !== undefined && topMode !== cfgMode) {
+    throw new InvalidParamsError('顶层 sourceMode 与 config.sourceMode 冲突，请仅传一处或保持一致。', {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'conflicting_source_inputs',
+    });
+  }
+  const hasAnySources = topHasSources || cfgHasSources;
+  const mergedRunId = topRunId ?? cfgRunId;
+  const mergedMode = topMode ?? cfgMode;
+  if (hasAnySources && (mergedRunId !== undefined || mergedMode !== undefined)) {
+    throw new InvalidParamsError('sources[] 与 sourceRunId / sourceMode 互斥，禁止跨顶层与 config 同时传入。', {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'conflicting_source_inputs',
+    });
+  }
+  if (mergedMode !== undefined && mergedRunId === undefined) {
+    throw new InvalidParamsError('指定 sourceMode 时必须同时提供 sourceRunId。', {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'invalid_source_selection',
+    });
+  }
+  const mergedSources = topHasSources ? top['sources'] : cfgHasSources ? config['sources'] : undefined;
+  try {
+    normalizeValidatedSourceSelection(mergedRunId, mergedMode);
+    if (mergedSources !== undefined) {
+      normalizeValidatedSources(mergedSources, { sourceRunId: mergedRunId, sourceMode: mergedMode });
+    }
+  } catch (err) {
+    if (err instanceof ContractError) {
+      throw new InvalidParamsError(err.message, {
+        code: err.code,
+        ...(err.reason ? { reason: err.reason } : {}),
+      });
+    }
+    throw err;
   }
 }

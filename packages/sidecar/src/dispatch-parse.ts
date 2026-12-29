@@ -15,6 +15,7 @@ import {
   type EphemeralTriState,
   type NormalizedSingleDispatch,
   type PeerToolApprovalRule,
+  type RawCaseSourceInput,
   type RunAccess,
   type WorkerSlotSpec,
   type WorkspaceDispatchOption,
@@ -371,6 +372,7 @@ export function parseSingleDispatchPlan(
   const explicitMemScope =
     input['memoryScope'] === null ? null : readStrictOptStr(input, 'memoryScope');
 
+  const mergedSource = resolveMergedSingleSourceSelection(input);
   const plan = normalizeSingleDispatch({
     brief: rawBrief,
     adapter: effectiveAdapter,
@@ -386,8 +388,9 @@ export function parseSingleDispatchPlan(
     entryPaths: readStrictOptStringArray(input, 'entryPaths'),
     imagePaths: readStrictOptStringArray(input, 'imagePaths'),
     scope: readStrictOptStringArray(input, 'scope'),
-    sourceRunId: readStrictOptStr(input, 'sourceRunId'),
-    sourceMode: readStrictOptStr(input, 'sourceMode') as 'default' | 'changes' | undefined,
+    sourceRunId: mergedSource.sourceRunId,
+    sourceMode: mergedSource.sourceMode,
+    sources: mergedSource.sources,
     isolation: readStrictOptStr(input, 'isolation') as 'direct' | 'worktree' | undefined,
     workspace: workspaceOpt,
     resumeSessionId: readStrictOptStr(input, 'resumeSessionId'),
@@ -600,4 +603,109 @@ export function matchesSingleDispatchReplayIntent(params: {
     allowLegacyMaxRuns: true,
   });
   return isLegacyCompatibleCanonicalIntent(storedIntent, legacyParsed.plan.canonicalIntent);
+}
+
+/** 合并并跨层互斥校验 single 无 members 入口中顶层与 config 的 sources / sourceRunId / sourceMode。 */
+export function resolveMergedSingleSourceSelection(input: Record<string, unknown>): {
+  readonly sources?: readonly RawCaseSourceInput[];
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+} {
+  const rawCfg =
+    input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+      ? (input['config'] as Record<string, unknown>)
+      : null;
+  const topSources = input['sources'];
+  const cfgSources = rawCfg ? rawCfg['sources'] : undefined;
+  const topRunId = readStrictOptStr(input, 'sourceRunId');
+  const cfgRunId = rawCfg ? readStrictOptStr(rawCfg, 'sourceRunId') : undefined;
+  const topMode = readStrictOptStr(input, 'sourceMode') as 'default' | 'changes' | undefined;
+  const cfgMode = rawCfg
+    ? (readStrictOptStr(rawCfg, 'sourceMode') as 'default' | 'changes' | undefined)
+    : undefined;
+
+  if (topSources !== undefined && cfgSources !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 sources 与 config.sources 不可同时传入，请仅传一处。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  if (topRunId !== undefined && cfgRunId !== undefined && topRunId !== cfgRunId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 sourceRunId 与 config.sourceRunId 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  if (topMode !== undefined && cfgMode !== undefined && topMode !== cfgMode) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '顶层 sourceMode 与 config.sourceMode 冲突，请仅传一处或保持一致。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  const mergedSources = (topSources ?? cfgSources) as readonly RawCaseSourceInput[] | undefined;
+  const mergedRunId = topRunId ?? cfgRunId;
+  const mergedMode = topMode ?? cfgMode;
+  if (mergedSources !== undefined && (mergedRunId !== undefined || mergedMode !== undefined)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'sources[] 与 sourceRunId / sourceMode 互斥，禁止跨顶层与 config 同时传入。',
+      { reason: 'conflicting_source_inputs' },
+    );
+  }
+  return {
+    ...(mergedSources !== undefined ? { sources: mergedSources } : {}),
+    ...(mergedRunId !== undefined ? { sourceRunId: mergedRunId } : {}),
+    ...(mergedMode !== undefined ? { sourceMode: mergedMode } : {}),
+  };
+}
+
+/** 统一提升并校验 single 无 members case(start) 的 config 字段（含跨层来源互斥）。 */
+export function mergeSingleCaseStartConfigInput(input: Record<string, unknown>): {
+  readonly singleInput: Record<string, unknown>;
+  readonly hasConfigMaxRuns: boolean;
+} {
+  const effectiveWs = resolveEffectiveWorkspaceOption(input);
+  const rawCfg =
+    input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+      ? (input['config'] as Record<string, unknown>)
+      : null;
+  const mergedSource = resolveMergedSingleSourceSelection(input);
+  const hasConfigImgs =
+    rawCfg !== null &&
+    Object.prototype.hasOwnProperty.call(rawCfg, 'imagePaths') &&
+    rawCfg['imagePaths'] !== undefined;
+  const hasConfigMaxRuns =
+    rawCfg !== null &&
+    Object.prototype.hasOwnProperty.call(rawCfg, 'maxRuns') &&
+    rawCfg['maxRuns'] !== undefined;
+  const needsMerge =
+    effectiveWs !== null ||
+    hasConfigImgs ||
+    hasConfigMaxRuns ||
+    mergedSource.sources !== undefined ||
+    mergedSource.sourceRunId !== undefined ||
+    mergedSource.sourceMode !== undefined;
+  if (!needsMerge) {
+    return { singleInput: input, hasConfigMaxRuns: false };
+  }
+  const remainingConfig: Record<string, unknown> = rawCfg ? { ...rawCfg } : {};
+  delete remainingConfig['sources'];
+  delete remainingConfig['sourceRunId'];
+  delete remainingConfig['sourceMode'];
+  return {
+    singleInput: {
+      ...input,
+      ...(rawCfg ? { config: remainingConfig } : {}),
+      ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
+      ...(hasConfigImgs ? { imagePaths: rawCfg!['imagePaths'] } : {}),
+      ...(hasConfigMaxRuns ? { maxRuns: rawCfg!['maxRuns'] } : {}),
+      ...(mergedSource.sources !== undefined ? { sources: mergedSource.sources } : {}),
+      ...(mergedSource.sourceRunId !== undefined ? { sourceRunId: mergedSource.sourceRunId } : {}),
+      ...(mergedSource.sourceMode !== undefined ? { sourceMode: mergedSource.sourceMode } : {}),
+    },
+    hasConfigMaxRuns,
+  };
 }

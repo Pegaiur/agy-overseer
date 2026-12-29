@@ -13,6 +13,7 @@ import {
   type CompiledCasePlan,
   type ProtocolTurnContext,
   type RawCasePlanInput,
+  type ResolvedCaseSourceEntry,
   type WorkspaceKind,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
@@ -61,6 +62,7 @@ export interface StartMultiCaseInput {
   readonly executionSnapshotsByMember?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly memoryKeysByMember?: Readonly<Record<string, string | null>>;
   readonly effectiveEphemeralByMember?: Readonly<Record<string, boolean>>;
+  readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
   readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
   readonly actorSubject?: string;
   readonly conversationId?: string;
@@ -289,6 +291,10 @@ export function startMultiMemberCaseTx(
       ...(plan.scope ? { scope: [...plan.scope] } : {}),
       ...(plan.sourceRunId ? { sourceRunId: plan.sourceRunId } : {}),
       ...(plan.sourceMode ? { sourceMode: plan.sourceMode } : {}),
+      ...(plan.sources && plan.sources.length > 0 ? { sources: [...plan.sources] } : {}),
+      ...(input.resolvedSources && input.resolvedSources.length > 0
+        ? { resolvedSources: [...input.resolvedSources] }
+        : {}),
       ...(input.executionSnapshotsByMember && Object.keys(input.executionSnapshotsByMember).length > 0
         ? { memberExecutionSnapshots: input.executionSnapshotsByMember }
         : {}),

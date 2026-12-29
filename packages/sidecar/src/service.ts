@@ -41,6 +41,7 @@ import {
 } from './dispatch-context.ts';
 import {
   matchesSingleDispatchReplayIntent,
+  mergeSingleCaseStartConfigInput,
   resolveDispatchReplayOverrides,
 } from './dispatch-parse.ts';
 import { handleOpenScene, type OpenTargetExecutor } from './scene.ts';
@@ -562,6 +563,7 @@ export class SidecarService {
         ],
       },
       commonLaunchMeta,
+      runsDir: this.#runsDir,
       instanceId: this.#engine.instanceId,
       store: this.#store,
       worktreeManager: this.#worktreeManager,
@@ -591,28 +593,7 @@ export class SidecarService {
         const hasMembers =
           Object.prototype.hasOwnProperty.call(input, 'members') && input['members'] !== undefined;
         if (template === 'single' && !hasMembers) {
-          const effectiveWs = resolveEffectiveWorkspaceOption(input);
-          const rawCfg =
-            input['config'] && typeof input['config'] === 'object' && !Array.isArray(input['config'])
-              ? (input['config'] as Record<string, unknown>)
-              : null;
-          const hasConfigImgs =
-            rawCfg !== null &&
-            Object.prototype.hasOwnProperty.call(rawCfg, 'imagePaths') &&
-            rawCfg['imagePaths'] !== undefined;
-          const hasConfigMaxRuns =
-            rawCfg !== null &&
-            Object.prototype.hasOwnProperty.call(rawCfg, 'maxRuns') &&
-            rawCfg['maxRuns'] !== undefined;
-          const singleInput =
-            effectiveWs !== null || hasConfigImgs || hasConfigMaxRuns
-              ? {
-                  ...input,
-                  ...(effectiveWs !== null ? { workspace: effectiveWs } : {}),
-                  ...(hasConfigImgs ? { imagePaths: rawCfg['imagePaths'] } : {}),
-                  ...(hasConfigMaxRuns ? { maxRuns: rawCfg['maxRuns'] } : {}),
-                }
-              : input;
+          const { singleInput, hasConfigMaxRuns } = mergeSingleCaseStartConfigInput(input);
           return await this.#handleDispatch(
             singleInput,
             sessionRoot,
@@ -677,6 +658,7 @@ export class SidecarService {
           drivers: this.#drivers,
           workersLoader: this.#workersLoader,
           worktreeManager: this.#worktreeManager,
+          runsDir: this.#runsDir,
           probeWorkspaceFn: this.#probeWorkspaceFn,
           assertNotDraining: () => this.#assertNotDraining(),
         });

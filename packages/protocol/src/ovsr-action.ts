@@ -9,6 +9,7 @@ import {
 } from './ovsr-action-validate.ts';
 
 export {
+  OVSR_ACTION_MAX_ASK_QUESTION_CHARS,
   OVSR_ACTION_MAX_ASK_TARGETS,
   OVSR_ACTION_MAX_JSON_BYTES,
   OVSR_ACTION_MAX_OPTIONS,

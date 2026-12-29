@@ -92,7 +92,7 @@ function isPostBlindOrHidden(post: PostView): boolean {
 
 function postTextSummaryForRef(post: PostView): string | null {
   const p = post.payload;
-  for (const key of ['question', 'nextStep', 'message', 'summary', 'text', 'body'] as const) {
+  for (const key of ['text', 'body', 'question', 'nextStep', 'message', 'summary'] as const) {
     if (typeof p[key] === 'string' && p[key].trim().length > 0) {
       return p[key].trim();
     }
@@ -100,8 +100,8 @@ function postTextSummaryForRef(post: PostView): string | null {
   return null;
 }
 
-/** 仅在非盲审 ask_reply 中解析数字 refs（#12 / 12），逐帖核验同案 Worker 可见性并转换为 ReplyPostLike。 */
-function collectReferencedPostsForAskReply(params: {
+/** 仅在非盲审 ask_reply 或显式数字引用中解析数字 refs（#12 / 12），逐帖核验同案 Worker 可见性并转换为 ReplyPostLike。 */
+export function collectReferencedPostsForAskReply(params: {
   readonly caseDetail: CaseDetailView;
   readonly allVisibleReplies: readonly PostView[];
   readonly refs: readonly string[] | undefined;
@@ -253,7 +253,27 @@ function resolveGatherBroadcastReplies(params: {
   return [];
 }
 
-/** 收集当前回合按盲审可见性与阶段规则可注入的候选答卷列表。 */
+/** 单独收集 ask_return 本次 askPostId 对应的已公开答疑回复（与原阶段公开历史解耦，避免冷启返航丢失原阶段必需工件）。 */
+export function collectAskReturnRepliesForTurn(params: {
+  readonly allVisibleReplies: readonly PostView[];
+  readonly via?: ProtocolTurnContext['via'];
+  readonly turnContext?: ProtocolTurnContext;
+  readonly runInput: Record<string, unknown>;
+  readonly isWorkerHidden: (postId: number | undefined | null) => boolean;
+}): readonly ReplyPostLike[] {
+  const { allVisibleReplies, via, turnContext, runInput, isWorkerHidden } = params;
+  if (via !== 'ask_return') return [];
+  const askPostId =
+    typeof runInput['askPostId'] === 'number'
+      ? (runInput['askPostId'] as number)
+      : turnContext?.solicitPostId;
+  if (!askPostId) return [];
+  return allVisibleReplies
+    .filter((p) => p.refPostId === askPostId && !p.hidden && !p.blindPending && !isWorkerHidden(p.id))
+    .map(toReplyPostLike);
+}
+
+/** 收集当前回合按盲审可见性与阶段规则可注入的原阶段候选答卷列表（ask_return 不再截断原阶段必需工件）。 */
 export function collectVisibleRepliesForTurn(params: {
   readonly caseDetail: CaseDetailView;
   readonly allVisibleReplies: readonly PostView[];
@@ -279,19 +299,6 @@ export function collectVisibleRepliesForTurn(params: {
     isWorkerHidden,
   } = params;
 
-  // ask_return：优先透出对应 askPostId 的已公开 ask_gather 回复（合法发起 ask_peer 的回合绝非正式盲审）
-  if (via === 'ask_return') {
-    const askPostId =
-      typeof runInput['askPostId'] === 'number'
-        ? runInput['askPostId']
-        : turnContext?.solicitPostId;
-    if (askPostId) {
-      return allVisibleReplies
-        .filter((p) => p.refPostId === askPostId && !p.hidden && !p.blindPending && !isWorkerHidden(p.id))
-        .map(toReplyPostLike);
-    }
-  }
-
   // 硬隔离：正式盲审（historyVisibility='isolated'）或 self_only 绝不透出其他成员回复或临时问询！
   if (isFormalBlind || historyVisibility === 'isolated' || historyVisibility === 'self_only') {
     return [];
@@ -313,7 +320,7 @@ export function collectVisibleRepliesForTurn(params: {
     if (!postById.has(p.id)) postById.set(p.id, p);
   }
 
-  // rework：精确消费广播 gather 选中集（杜绝被替代旧答卷混入返工）与历史仅内嵌 replies 兼容路径
+  // rework（含 via='ask_return' 冷启返航）：精确消费当版广播 gather 选中集与历史仅内嵌 replies 兼容路径
   if (stage === 'rework') {
     const broadcastId =
       turnContext?.broadcastPostId ??
@@ -328,8 +335,17 @@ export function collectVisibleRepliesForTurn(params: {
       : [];
   }
 
-  // salon_turn / 持久非盲 consult 续聊（historyVisibility='public_history'）：按真实时间线合并广播选中集与公开回复
-  if (historyVisibility === 'public_history') {
+  // salon_turn（含 via='ask_return' 冷启返航）或持久非盲 consult 续聊：按真实时间线合并广播选中集与公开回复（严禁把 ask_reply 混作公开发言）
+  const shouldCollectPublicTimeline =
+    historyVisibility === 'public_history' ||
+    (via === 'ask_return' && (stage === 'salon_turn' || stage === 'consult'));
+  if (shouldCollectPublicTimeline) {
+    const askPostIds = new Set<number>();
+    for (const p of caseDetail.posts) {
+      if (p.kind === 'question' && p.payload['kind'] === 'ask') {
+        askPostIds.add(p.id);
+      }
+    }
     const latestGatherBySolicit = new Map<number, PostView>();
     for (const p of caseDetail.posts) {
       if (p.kind !== 'gather' || p.payload['kind'] === 'ask_gather' || p.refPostId === null) continue;
@@ -355,7 +371,9 @@ export function collectVisibleRepliesForTurn(params: {
 
     for (const p of allVisibleReplies) {
       if (p.hidden || p.blindPending || isWorkerHidden(p.id)) continue;
+      if (p.payload['via'] === 'ask_reply' || p.payload['inline'] === true) continue;
       if (p.refPostId !== null) {
+        if (askPostIds.has(p.refPostId)) continue;
         if (workerVis.unpublishedSolicitIds.has(p.refPostId)) continue;
         if (latestGatherBySolicit.has(p.refPostId)) continue;
       }

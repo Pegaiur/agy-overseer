@@ -279,6 +279,9 @@ export function validatePeerActionEligibility(params: {
         : null,
     solicitIndependentReview: isBlindTurn,
     runIndependentBlind: isBlindTurn,
+    ...(ctx.runDetail.input['historyScope'] === 'self_only'
+      ? { historyScope: 'self_only' as const }
+      : {}),
   });
   if (action === 'ask_peer') {
     const allowed = new Set(turnSpec.allowedActions.allowedAskTargets);
@@ -349,6 +352,9 @@ export function buildAskPeerReservation(params: {
           typeof ctx.runDetail.input['resumeKind'] === 'string'
             ? (ctx.runDetail.input['resumeKind'] as string)
             : null,
+        ...(ctx.runDetail.input['historyScope'] === 'self_only'
+          ? { historyScope: 'self_only' as const }
+          : {}),
       })
     : null;
   const allowed = new Set(turnSpec?.allowedActions.allowedAskTargets ?? []);
@@ -387,7 +393,7 @@ export function buildAskPeerReservation(params: {
       access: 'read',
       purpose: 'consult',
       turnContext: childTc,
-      independentBlind: true,
+      independentBlind: false,
       worktreesDir: ctx.worktreesDir,
       baseInputPayload: {
         question,
@@ -412,6 +418,17 @@ export function buildAskPeerReservation(params: {
     };
   });
 
+  const inheritedDeliveryPostId =
+    tc.deliveryPostId ??
+    (typeof ctx.runDetail.input['deliveryPostId'] === 'number'
+      ? (ctx.runDetail.input['deliveryPostId'] as number)
+      : undefined);
+  const inheritedBroadcastPostId =
+    tc.broadcastPostId ??
+    (typeof ctx.runDetail.input['broadcastPostId'] === 'number'
+      ? (ctx.runDetail.input['broadcastPostId'] as number)
+      : undefined);
+
   return {
     reserve: {
       kind: 'ask_peer',
@@ -433,8 +450,8 @@ export function buildAskPeerReservation(params: {
           originAccess: ctx.runDetail.access,
           originPurpose: ctx.runDetail.purpose,
           originWorkspaceId: ctx.runDetail.workspaceId,
-          ...(tc.deliveryPostId ? { deliveryPostId: tc.deliveryPostId } : {}),
-          ...(tc.broadcastPostId ? { broadcastPostId: tc.broadcastPostId } : {}),
+          ...(inheritedDeliveryPostId ? { deliveryPostId: inheritedDeliveryPostId } : {}),
+          ...(inheritedBroadcastPostId ? { broadcastPostId: inheritedBroadcastPostId } : {}),
           ...(originSolicitPostId ? { originSolicitPostId } : {}),
         },
       },
@@ -467,6 +484,9 @@ export function buildHandoverOutcome(params: {
             ? (ctx.runDetail.input['resumeKind'] as string)
             : null,
         runIndependentBlind: false,
+        ...(ctx.runDetail.input['historyScope'] === 'self_only'
+          ? { historyScope: 'self_only' as const }
+          : {}),
       })
     : null;
 

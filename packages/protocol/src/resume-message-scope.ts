@@ -25,8 +25,9 @@ export function assertOptionalResumeMessageScope(value: unknown): ResumeMessageS
   return value;
 }
 
-/** 判定恢复计划是否落入正式隔离盲审轮（review / salon_blind / 独立盲审 consult / 原 Q 补缺卷）。 */
+/** 判定恢复计划是否落入正式隔离盲审轮（review / salon_blind / 独立盲审 consult / 原 Q 补缺卷；排除 self_only 同席增量复核）。 */
 export function isBlindResumePlan(resolved: ResolvedResumePlan): boolean {
+  if (resolved.historyScope === 'self_only') return false;
   return (
     resolved.reuseSolicitPostId !== undefined ||
     resolved.kind === 'review' ||

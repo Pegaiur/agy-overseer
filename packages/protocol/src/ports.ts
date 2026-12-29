@@ -39,6 +39,7 @@ import type {
   WorktreeAttachment,
 } from './drivers.ts';
 import type { ParsedOvsrAction } from './settlement.ts';
+import type { NormalizedCaseSourceInput, ResolvedCaseSourceEntry } from './sources.ts';
 
 export type { DriverStopCapability } from './drivers.ts';
 
@@ -76,6 +77,8 @@ export interface StoreStartCasePortInput {
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
   readonly scope?: readonly string[];
+  readonly sources?: readonly NormalizedCaseSourceInput[];
+  readonly resolvedSources?: readonly ResolvedCaseSourceEntry[];
   readonly inputPayload?: Readonly<Record<string, unknown>>;
   readonly executionSnapshot?: Readonly<Record<string, unknown>>;
   readonly codexDefaultEphemeral?: boolean;

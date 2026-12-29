@@ -20,8 +20,10 @@ import {
 } from './board-artifact.ts';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import {
+  isIsolatedBlindSessionRun,
   stripEphemeralBindingForExternal,
   stripEphemeralInputForExternal,
+  stripEphemeralResultForExternal,
 } from './legacy-payloads.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 import type { BlindVisibilityContext, VisibilityViewer } from './visibility.ts';
@@ -74,9 +76,11 @@ export function mapBoardWorkspaceRow(row: Record<string, unknown>): BoardWorkspa
 export function sanitizeEphemeralBoardRun<T extends Record<string, unknown>>(
   run: T,
   isEphemeral: boolean,
+  options?: { readonly forceIsolated?: boolean },
 ): T {
-  if (!isEphemeral) return run;
-  const copy: Record<string, unknown> = { ...run, ephemeral: true };
+  const forceIsolated = options?.forceIsolated === true;
+  if (!isEphemeral && !forceIsolated) return run;
+  const copy: Record<string, unknown> = isEphemeral ? { ...run, ephemeral: true } : { ...run };
   delete copy['threadId'];
 
   const rawBinding =
@@ -85,18 +89,24 @@ export function sanitizeEphemeralBoardRun<T extends Record<string, unknown>>(
       : null;
   const rawTopSessionKey = typeof copy['sessionKey'] === 'string' ? copy['sessionKey'] : null;
   if (rawBinding) {
-    const stripped = stripEphemeralBindingForExternal(rawBinding, rawTopSessionKey);
+    const stripped = stripEphemeralBindingForExternal(rawBinding, rawTopSessionKey, {
+      forceIsolated,
+    });
     copy['binding'] = stripped.binding;
     if ('sessionKey' in copy) {
       copy['sessionKey'] = stripped.sessionKey;
     }
   } else if (typeof copy['sessionKey'] === 'string') {
-    const stripped = stripEphemeralBindingForExternal({}, rawTopSessionKey);
+    const stripped = stripEphemeralBindingForExternal({}, rawTopSessionKey, {
+      forceIsolated,
+    });
     copy['sessionKey'] = stripped.sessionKey;
   }
 
   if (copy['input'] && typeof copy['input'] === 'object' && !Array.isArray(copy['input'])) {
-    copy['input'] = stripEphemeralInputForExternal(copy['input'] as Record<string, unknown>);
+    copy['input'] = stripEphemeralInputForExternal(copy['input'] as Record<string, unknown>, {
+      forceIsolated,
+    });
   }
 
   if ('hasScene' in copy) copy['hasScene'] = false;
@@ -304,7 +314,8 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
     input_json: row['input_json'] as string,
     binding_json: row['binding_json'] as string,
   });
-  const isExternalEphemeral = viewer !== 'internal_gather' && isEphemeral;
+  const isIsolatedBlind = isIsolatedBlindSessionRun(resolvedBinding, rawInput);
+  const isExternalHidden = viewer !== 'internal_gather' && (isEphemeral || isIsolatedBlind);
 
   const baseForSanitize = {
     input: rawInput,
@@ -314,17 +325,23 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       ? { threadId: resolvedBinding['threadId'].trim() }
       : {}),
   };
-  const sanitized = sanitizeEphemeralBoardRun(baseForSanitize, isExternalEphemeral);
+  const sanitized = sanitizeEphemeralBoardRun(baseForSanitize, isExternalHidden, {
+    forceIsolated: viewer !== 'internal_gather' && isIsolatedBlind,
+  });
   const input = sanitized.input as Record<string, unknown>;
   const cleanBinding = sanitized.binding as Record<string, unknown>;
   const cleanSessionKey = sanitized.sessionKey as string | null;
   const cleanThreadId =
-    !isEphemeral && typeof sanitized.threadId === 'string' && sanitized.threadId.length > 0
+    !isEphemeral &&
+    !isIsolatedBlind &&
+    typeof sanitized.threadId === 'string' &&
+    sanitized.threadId.length > 0
       ? sanitized.threadId
       : undefined;
 
-  // Step 2: 展开看板装饰、产物元数据与 worktree 留存观测
-  const result = typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null;
+  // Step 2: 展开看板装饰、产物元数据与 worktree 留存观测（外部视图同步脱敏隔离会话 result.evidence 线程 URI）
+  const rawResult = typeof row['result_json'] === 'string' ? parseJsonObject(row['result_json']) : null;
+  const result = isExternalHidden ? stripEphemeralResultForExternal(rawResult) : rawResult;
   const inputWs =
     input['workspace'] && typeof input['workspace'] === 'object' && !Array.isArray(input['workspace'])
       ? (input['workspace'] as Record<string, unknown>)
@@ -557,5 +574,11 @@ export function projectEmbeddedCaseRun(
     releasedAt,
   };
 
-  return sanitizeEphemeralBoardRun(rawEmbedded, viewer !== 'internal_gather' && isEphemeral);
+  const rawEmbeddedInput = parseJsonObject(row['input_json'] as string);
+  const isEmbeddedIsolatedBlind = isIsolatedBlindSessionRun(resolvedBinding, rawEmbeddedInput);
+  const hideEmbedded = viewer !== 'internal_gather' && (isEphemeral || isEmbeddedIsolatedBlind);
+
+  return sanitizeEphemeralBoardRun(rawEmbedded, viewer !== 'internal_gather' && isEphemeral, {
+    forceIsolated: hideEmbedded && isEmbeddedIsolatedBlind,
+  });
 }
