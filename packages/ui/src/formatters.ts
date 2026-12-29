@@ -13,6 +13,7 @@ import {
   type BoardExitClassMeta,
   type BoardRunProjection,
   type BoardSuggestedAction,
+  type BoardWorkerRuntimeState,
   type BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
 
@@ -238,6 +239,103 @@ export function formatCaseTemplateLabel(template: string): string {
     default:
       return template;
   }
+}
+
+/** 判定紧凑 Case 投影是否为 V6 持久 Worker（keep: true）。 */
+export function isPersistentWorkerCase(
+  caseItem: Pick<BoardCompactCaseProjection, 'entityKind' | 'workerMeta'>,
+): boolean {
+  return caseItem.entityKind === 'worker' && caseItem.workerMeta?.keep === true;
+}
+
+/** 判定 V6 持久 Worker 是否处于非退役活跃态（idle / busy / unresolved）。 */
+export function isPersistentWorkerActive(
+  caseItem: Pick<BoardCompactCaseProjection, 'state' | 'entityKind' | 'workerMeta'>,
+): boolean {
+  if (!isPersistentWorkerCase(caseItem)) return false;
+  const runtimeState = caseItem.workerMeta?.runtimeState;
+  if (runtimeState) {
+    return runtimeState === 'idle' || runtimeState === 'busy' || runtimeState === 'unresolved';
+  }
+  return caseItem.state !== 'closed';
+}
+
+export function formatWorkerRuntimeStateLabel(runtimeState: BoardWorkerRuntimeState): string {
+  switch (runtimeState) {
+    case 'idle':
+      return '空闲';
+    case 'busy':
+      return '运行中';
+    case 'unresolved':
+      return '待核实';
+    case 'retired':
+      return '已退役';
+    default:
+      return runtimeState;
+  }
+}
+
+export function resolveWorkerRuntimeTone(runtimeState: BoardWorkerRuntimeState): string {
+  switch (runtimeState) {
+    case 'idle':
+      return 'ov-tone-green';
+    case 'busy':
+      return 'ov-tone-info';
+    case 'unresolved':
+      return 'ov-tone-red';
+    case 'retired':
+      return 'ov-tone-neutral';
+    default:
+      return 'ov-tone-neutral';
+  }
+}
+
+/** 未借入房间时按真实物理运行态给出诚实租约说明（仅物理 idle 才标注房外可用）。 */
+export function formatWorkerUnleasedLabel(runtimeState: BoardWorkerRuntimeState): string {
+  switch (runtimeState) {
+    case 'idle':
+      return '房外可用';
+    case 'busy':
+      return '房外独立运行';
+    case 'unresolved':
+      return '待核实占位';
+    case 'retired':
+      return '已退役';
+    default:
+      return '未借入房间';
+  }
+}
+
+/**
+ * 格式化 V6 策略徽章与历史 V5 模板标签：
+ * - V6 持久 Worker -> '持久 Worker'，单发 Worker -> '单次任务'；
+ * - V6 协作房间 -> '收集' / '盲审' / '轮转' / '写审闭环'；
+ * - 历史 V5 或旧快照回退 formatCaseTemplateLabel 保持向后兼容。
+ */
+export function formatCasePolicyBadge(
+  caseItem: Pick<
+    BoardCompactCaseProjection,
+    'template' | 'entityKind' | 'policy' | 'blind' | 'workerMeta' | 'blindReviewPending' | 'blockingBlind'
+  >,
+): string {
+  if (caseItem.entityKind === 'worker') {
+    return caseItem.workerMeta?.keep ? '持久 Worker' : '单次任务';
+  }
+  const useV6Policy =
+    caseItem.entityKind === 'room' ||
+    (caseItem.entityKind === undefined && caseItem.policy !== undefined && caseItem.policy !== null);
+  if (useV6Policy) {
+    if (caseItem.policy === 'verify_loop') return '写审闭环';
+    if (caseItem.policy === 'round_robin') return '轮转';
+    if (caseItem.policy === 'gather') {
+      const isBlind =
+        caseItem.blind === true ||
+        caseItem.blindReviewPending === true ||
+        caseItem.blockingBlind?.solicitPostId !== null;
+      return isBlind ? '盲审' : '收集';
+    }
+  }
+  return formatCaseTemplateLabel(caseItem.template);
 }
 
 const EPOCH_MS_STRING_RE = /^\d{11,16}$/;

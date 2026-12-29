@@ -258,9 +258,45 @@ export interface BoardCaseExitProjection {
   readonly triggerRunReason?: string | null;
 }
 
+export type BoardEntityKind = 'worker' | 'room' | 'legacy_v5';
+export type BoardRoomPolicy = 'gather' | 'round_robin' | 'verify_loop';
+export type BoardWorkerRuntimeState = 'idle' | 'busy' | 'unresolved' | 'retired';
+
+export interface BoardWorkerMetaProjection {
+  readonly keep: boolean;
+  readonly runtimeState: BoardWorkerRuntimeState;
+  readonly profile?: string;
+  readonly adapter: string;
+  readonly leasedCaseId: string | null;
+  readonly leasedMemberId: string | null;
+}
+
+export interface BoardActiveWorkerSummary {
+  readonly workerId: string;
+  readonly title: string;
+  readonly profile?: string;
+  readonly adapter: string;
+  readonly purpose?: string;
+  readonly access?: 'read' | 'write';
+  readonly keep: boolean;
+  readonly runtimeState: BoardWorkerRuntimeState;
+  readonly leasedCaseId: string | null;
+  readonly leasedMemberId: string | null;
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly conversationId: string | null;
+  readonly updatedAt: string;
+  readonly latestRunId: string | null;
+  readonly latestRunStatus?: string | null;
+}
+
 export interface BoardCompactCaseProjection {
   readonly caseId: string;
   readonly template: 'single' | 'consult' | 'review_loop' | 'salon';
+  readonly entityKind?: BoardEntityKind;
+  readonly policy?: BoardRoomPolicy | null;
+  readonly blind?: boolean;
+  readonly workerMeta?: BoardWorkerMetaProjection;
   readonly projectId: string;
   readonly projectRoot: string;
   readonly title: string;
@@ -290,6 +326,7 @@ export interface BoardRunProjection {
   readonly segment: number;
   readonly triggerPostId: number | null;
   readonly memberId: string;
+  readonly workerInstanceId?: string | null;
   readonly workspaceId: string | null;
   readonly adapter: string;
   readonly purpose: string;
@@ -385,6 +422,7 @@ export interface BoardEmbeddedCaseRun {
   readonly segment?: number;
   readonly triggerPostId?: number | null;
   readonly memberId: string;
+  readonly workerInstanceId?: string | null;
   readonly adapter: string;
   readonly purpose?: string;
   readonly access?: string;
@@ -451,6 +489,7 @@ export interface BoardListPayload {
   readonly casesNextCursor?: string | null;
   readonly workspaces?: readonly BoardWorkspaceProjection[];
   readonly workers?: readonly Readonly<Record<string, unknown>>[];
+  readonly activeWorkers?: readonly BoardActiveWorkerSummary[];
   readonly workerWarnings?: readonly string[];
   readonly workersStatus?: string;
   readonly driverPriority?: readonly string[];

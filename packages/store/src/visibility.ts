@@ -411,17 +411,30 @@ export function isPostVisibleToWorker(
 const SENSITIVE_SESSION_KEYS: ReadonlySet<string> = new Set([
   'sessionKey',
   'memoryKey',
+  'explicitMemoryKey',
   'threadId',
   'sessionId',
   'resumeSessionId',
 ]);
 
-/** 剥离成员投影中的敏感会话/线程关联键（外部视角统一调用）。 */
+/** 剥离成员投影中的敏感会话/线程/记忆关联键（外部视角统一调用，保留 seatKind / workerInstanceId）。 */
 export function sanitizeMemberForExternal(
   member: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(member)) {
+    if (SENSITIVE_SESSION_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** 剥离外部 Case 详情 config 中的敏感会话/线程/记忆关联键（与成员脱敏共用唯一白名单）。 */
+export function sanitizeCaseConfigForExternal(
+  config: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(config)) {
     if (SENSITIVE_SESSION_KEYS.has(k)) continue;
     out[k] = v;
   }

@@ -16,6 +16,7 @@ import {
   applyArtifactSliceToBuffer,
   artifactBufferKey,
   compareCaseAuthority,
+  hasWorkerMetaChanged,
   invalidateStalePendingContextDraft,
   isRunDetailStale,
   mergeCaseDetailProjection,
@@ -58,7 +59,7 @@ export interface BoardDetailLoader {
   ): Promise<void>;
   loadCaseDetail(
     caseId: string,
-    opts?: { readonly preserveErrorBanner?: boolean },
+    opts?: { readonly preserveErrorBanner?: boolean; readonly silent?: boolean },
   ): Promise<BoardCaseDetailProjection | null>;
   loadArtifactSlice(runId: string, kind: 'report' | 'diff', reset?: boolean): Promise<void>;
 }
@@ -70,6 +71,15 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
   let detailReqSeq = 0;
   const runDetailSeqById = new Map<string, number>();
   const caseDetailSeqById = new Map<string, number>();
+  const inFlightCaseDetailById = new Map<
+    string,
+    {
+      readonly seq: number;
+      readonly gen: number;
+      readonly instanceId: string | null;
+      readonly conversationId: string | null;
+    }
+  >();
 
   function applyDetailError(
     kind: 'run' | 'case',
@@ -319,11 +329,42 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
 
   async function loadCaseDetail(
     caseId: string,
-    opts: { readonly preserveErrorBanner?: boolean } = {},
+    opts: { readonly preserveErrorBanner?: boolean; readonly silent?: boolean } = {},
   ): Promise<BoardCaseDetailProjection | null> {
     if (isDisposed() || !state.hasServerTools) return null;
+    const inFlight = inFlightCaseDetailById.get(caseId);
+    if (
+      opts.silent &&
+      inFlight &&
+      inFlight.gen === state.filterGeneration &&
+      inFlight.instanceId === state.instanceId &&
+      inFlight.conversationId === state.conversationId
+    ) {
+      // 同筛选代次与同会话下该对象详情仍在途时，静默轮询主动礼让跳过重复发包，防慢响应被 3s 轮询持续淘汰
+      return null;
+    }
     const seq = ++detailReqSeq;
     caseDetailSeqById.set(caseId, seq);
+    inFlightCaseDetailById.set(caseId, {
+      seq,
+      gen: state.filterGeneration,
+      instanceId: state.instanceId,
+      conversationId: state.conversationId,
+    });
+    try {
+      return await loadCaseDetailWithSeq(caseId, opts, seq);
+    } finally {
+      if (inFlightCaseDetailById.get(caseId)?.seq === seq) {
+        inFlightCaseDetailById.delete(caseId);
+      }
+    }
+  }
+
+  async function loadCaseDetailWithSeq(
+    caseId: string,
+    opts: { readonly preserveErrorBanner?: boolean; readonly silent?: boolean },
+    seq: number,
+  ): Promise<BoardCaseDetailProjection | null> {
     const reqCtx = captureRequestContext(state, isDisposed);
 
     const isContextValid = (): boolean =>
@@ -331,6 +372,7 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
 
     const cachedBefore = state.caseDetails.get(caseId);
     const listCaseBefore = state.cases.find((c) => c.caseId === caseId);
+    const startWorkerMetaSource = listCaseBefore ?? cachedBefore ?? null;
     const listBlindBefore = Boolean(
       listCaseBefore && (listCaseBefore.blindReviewPending || listCaseBefore.blockingBlind.blocked),
     );
@@ -432,6 +474,10 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       (listCase && compareCaseAuthority(listCase, assembledDetail) > 0) ||
       (cached && compareCaseAuthority(cached, assembledDetail) > 0)
     ) {
+      if (listCase && compareCaseAuthority(listCase, assembledDetail) > 0) {
+        // 首次无缓存或旧缓存遇列表升版丢弃时，必须保留 stale 标记确保后续轮询立即补拉最新完整详情
+        state.staleCaseDetailIds.add(caseId);
+      }
       if (listCase && cached && compareCaseAuthority(listCase, cached) > 0) {
         state.caseDetails.set(caseId, mergeCaseDetailProjection(cached, assembledDetail, listCase));
         commitState();
@@ -439,14 +485,27 @@ export function createBoardDetailLoader(ctx: BoardControllerContext): BoardDetai
       return state.caseDetails.get(caseId) ?? null;
     }
 
-    const merged = mergeCaseDetailProjection(cached, assembledDetail, listCase);
+    // 请求在途期间列表同版本 workerMeta 已被更新且迟到详情仍带旧态时，保留列表最新 workerMeta 并保脏待补拉，避免回退闪烁
+    const listWorkerMetaAdvanced =
+      listCase !== undefined &&
+      compareCaseAuthority(listCase, assembledDetail) === 0 &&
+      hasWorkerMetaChanged(startWorkerMetaSource, listCase) &&
+      hasWorkerMetaChanged(listCase, assembledDetail);
+    const baseMerged = mergeCaseDetailProjection(cached, assembledDetail, listCase);
+    const merged: BoardCaseDetailProjection = listWorkerMetaAdvanced
+      ? { ...baseMerged, workerMeta: listCase.workerMeta }
+      : baseMerged;
     state.caseDetails.set(caseId, merged);
     if (postsIncomplete) {
       state.incompleteCaseDetailIds.add(caseId);
       state.forceFullCaseDetailIds.add(caseId);
     } else {
       state.incompleteCaseDetailIds.delete(caseId);
-      state.staleCaseDetailIds.delete(caseId);
+      if (listWorkerMetaAdvanced) {
+        state.staleCaseDetailIds.add(caseId);
+      } else {
+        state.staleCaseDetailIds.delete(caseId);
+      }
       state.forceFullCaseDetailIds.delete(caseId);
     }
     const idx = state.cases.findIndex((c) => c.caseId === caseId);

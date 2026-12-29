@@ -297,6 +297,11 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
   const status = String(row['status']) as RunStatus;
   const canStop = !isTerminalRunStatus(status);
   const rawExecution = parseJsonObject(row['execution_json'] as string);
+  const workerInstanceId =
+    typeof rawExecution['workerInstanceId'] === 'string' &&
+    rawExecution['workerInstanceId'].trim().length > 0
+      ? rawExecution['workerInstanceId'].trim()
+      : null;
   const rawCaseTemplate = options.caseTemplate ?? row['_case_template'];
   const caseTemplate: CaseTemplate | undefined =
     typeof rawCaseTemplate === 'string' && VALID_CASE_TEMPLATE_SET.has(rawCaseTemplate)
@@ -477,6 +482,7 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
     segment: Number(row['segment']),
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     memberId: String(row['member_id']),
+    ...(workerInstanceId ? { workerInstanceId } : {}),
     workspaceId: (row['workspace_id'] as string | null) ?? null,
     adapter: String(row['adapter']),
     purpose: String(row['purpose']),
@@ -537,6 +543,12 @@ export function projectEmbeddedCaseRun(
   const status = String(row['status']) as RunStatus;
   const canStop = !isTerminalRunStatus(status);
   const releasedAt = (row['released_at'] as string | null) ?? null;
+  const rawExecution = parseJsonObject(row['execution_json'] as string);
+  const workerInstanceId =
+    typeof rawExecution['workerInstanceId'] === 'string' &&
+    rawExecution['workerInstanceId'].trim().length > 0
+      ? rawExecution['workerInstanceId'].trim()
+      : null;
 
   const { binding: resolvedBinding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
     case_id: String(row['case_id']),
@@ -552,6 +564,7 @@ export function projectEmbeddedCaseRun(
     segment: Number(row['segment']),
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     memberId: String(row['member_id']),
+    ...(workerInstanceId ? { workerInstanceId } : {}),
     adapter: String(row['adapter']),
     purpose: String(row['purpose']),
     access: String(row['access']),

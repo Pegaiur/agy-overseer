@@ -30,6 +30,7 @@ import {
 import { parseReturnHolds } from './return-holds.ts';
 import {
   buildBlindVisibilityContext,
+  sanitizeCaseConfigForExternal,
   sanitizeControlPayloadForExternal,
   sanitizeMemberForExternal,
   type BlindVisibilityContext,
@@ -464,15 +465,20 @@ function readCaseDetailInternal(
       ? rawMembers
       : rawMembers.map((m) => sanitizeMemberForExternal(m));
 
+  const normalizedConfig = normalizeCaseConfigOnRead(
+    parseJsonObject(row['config_json'] as string),
+    caseId,
+    String(row['updated_at']),
+  );
+
   return {
     ...statusView,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
-    config: normalizeCaseConfigOnRead(
-      parseJsonObject(row['config_json'] as string),
-      caseId,
-      String(row['updated_at']),
-    ),
+    config:
+      viewer === 'internal_gather'
+        ? normalizedConfig
+        : sanitizeCaseConfigForExternal(normalizedConfig),
     members: filteredMembers,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
     runs: runRows.map((r) => mapRunRowToStatus(r)),

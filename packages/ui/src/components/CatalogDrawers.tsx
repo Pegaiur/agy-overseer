@@ -2,7 +2,10 @@
 
 import type { BoardController } from '../controller.ts';
 import {
+  formatWorkerRuntimeStateLabel,
+  formatWorkerUnleasedLabel,
   resolveUnresolvedRunIds,
+  resolveWorkerRuntimeTone,
   workspaceMatchesProjectPath,
 } from '../formatters.ts';
 import type { BoardViewSnapshot } from '../state-store.ts';
@@ -50,7 +53,10 @@ export function CatalogDrawers({ snapshot, controller }: CatalogDrawersProps) {
       >
         <div className="ov-env-head">
           <div className="ov-chips">
-            <h3>Worker 目录与实时可用性（{snapshot.workers.length}）</h3>
+            <h3>
+              Workers 抽屉（运行期持久实例 {snapshot.activeWorkers.length} · 配置槽位{' '}
+              {snapshot.workers.length}）
+            </h3>
             {snapshot.workersStatus ? (
               <span
                 className={`ov-badge ${snapshot.workersStatus === 'ok' ? 'ov-tone-green' : 'ov-tone-amber'}`}
@@ -74,59 +80,148 @@ export function CatalogDrawers({ snapshot, controller }: CatalogDrawersProps) {
           </div>
         ) : null}
 
-        {snapshot.workers.length === 0 ? (
-          <p className="ov-muted">当前快照暂未返回 Worker 目录信息。</p>
-        ) : (
-          <div className="ov-env-grid">
-            {snapshot.workers.map((worker, idx) => {
-              const id = readWorkerStr(worker, ['id', 'workerId']) || `worker-${idx + 1}`;
-              const label = readWorkerStr(worker, ['label', 'name']) || id;
-              const adapter = readWorkerStr(worker, ['adapter', 'driver']) || '—';
-              const model = readWorkerStr(worker, ['model']) || '默认';
-              const effort = readWorkerStr(worker, ['reasoningEffort', 'effort']);
-              const enabled = worker['enabled'] !== false;
-              const available = enabled && worker['available'] !== false;
-              const unavailableReason = readWorkerStr(worker, ['unavailableReason', 'reason']);
-              const inlinePeer = readWorkerBool(worker, 'inlinePeer', false);
-              const supportsWorktree = readWorkerBool(worker, 'supportsWorktree', false);
-              const supportsImages = readWorkerBool(worker, 'supportsImages', false);
-
-              return (
-                <div key={id} className="ov-env-card" data-worker-id={id}>
+        <div className="ov-drawer-subsection" data-workers-section="runtime-instances">
+          <div className="ov-drawer-subhead">
+            <strong>
+              运行期持久 Worker 实例（
+              {snapshot.activeWorkers.length >= 50
+                ? '50+，展示最近 50 项'
+                : snapshot.activeWorkers.length}
+              ）
+            </strong>
+          </div>
+          {snapshot.activeWorkers.length === 0 ? (
+            <p className="ov-muted">当前暂无运行期持久 Worker 实例。</p>
+          ) : (
+            <div className="ov-env-grid">
+              {snapshot.activeWorkers.map((inst) => (
+                <div
+                  key={inst.workerId}
+                  className="ov-env-card"
+                  data-active-worker-id={inst.workerId}
+                  data-worker-runtime-state={inst.runtimeState}
+                >
                   <div className="ov-env-card-top">
-                    <strong>
-                      {label}
-                      {label !== id ? <span className="ov-subtle"> ({id})</span> : null}
-                    </strong>
+                    <strong>{inst.title || inst.workerId}</strong>
                     <span
-                      className={`ov-badge ${
-                        !enabled
-                          ? 'ov-tone-neutral'
-                          : available
-                            ? 'ov-tone-green'
-                            : 'ov-tone-red'
-                      }`}
+                      className={`ov-badge ${resolveWorkerRuntimeTone(inst.runtimeState)}`}
+                      data-worker-state-badge={inst.runtimeState}
                     >
-                      {!enabled ? '已禁用' : available ? '可用' : '不可用'}
+                      {formatWorkerRuntimeStateLabel(inst.runtimeState)}
                     </span>
                   </div>
                   <div className="ov-mono ov-muted">
-                    {adapter} · {model}
-                    {effort ? ` / ${effort}` : ''}
+                    {inst.workerId} · {inst.profile ? `${inst.profile} / ` : ''}
+                    {inst.adapter}
                   </div>
                   <div className="ov-chips">
-                    {inlinePeer ? <span className="ov-chip">inlinePeer</span> : null}
-                    {supportsWorktree ? <span className="ov-chip">worktree</span> : null}
-                    {supportsImages ? <span className="ov-chip">images</span> : null}
+                    <span className="ov-chip">{inst.projectId}</span>
+                    {inst.leasedCaseId ? (
+                      <span className="ov-chip ov-tone-amber" data-worker-lease={inst.leasedCaseId}>
+                        借入房间 {inst.leasedCaseId}
+                        {inst.leasedMemberId ? ` · ${inst.leasedMemberId}` : ''}
+                      </span>
+                    ) : (
+                      <span
+                        className="ov-chip"
+                        data-worker-unleased={inst.runtimeState}
+                      >
+                        {formatWorkerUnleasedLabel(inst.runtimeState)}
+                      </span>
+                    )}
                   </div>
-                  {!available && unavailableReason ? (
-                    <div className="ov-inline-error">{unavailableReason}</div>
-                  ) : null}
+                  <div className="ov-chips">
+                    <button
+                      type="button"
+                      className="ov-link-btn"
+                      data-action="select-active-worker"
+                      data-worker-id={inst.workerId}
+                      onClick={() => {
+                        controller.setActiveDrawer('none');
+                        void controller.selectCase(inst.workerId);
+                      }}
+                    >
+                      查看 Worker 详情
+                    </button>
+                    {inst.leasedCaseId ? (
+                      <button
+                        type="button"
+                        className="ov-link-btn"
+                        data-action="jump-worker-room"
+                        data-case-id={inst.leasedCaseId}
+                        onClick={() => {
+                          controller.setActiveDrawer('none');
+                          void controller.selectCase(inst.leasedCaseId!);
+                        }}
+                      >
+                        前往借入房间
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              );
-            })}
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="ov-drawer-subsection" data-workers-section="config-slots">
+          <div className="ov-drawer-subhead">
+            <strong>workers.json 配置槽位目录（{snapshot.workers.length}）</strong>
           </div>
-        )}
+          {snapshot.workers.length === 0 ? (
+            <p className="ov-muted">当前快照暂未返回 Worker 配置槽位信息。</p>
+          ) : (
+            <div className="ov-env-grid">
+              {snapshot.workers.map((worker, idx) => {
+                const id = readWorkerStr(worker, ['id', 'workerId']) || `worker-${idx + 1}`;
+                const label = readWorkerStr(worker, ['label', 'name']) || id;
+                const adapter = readWorkerStr(worker, ['adapter', 'driver']) || '—';
+                const model = readWorkerStr(worker, ['model']) || '默认';
+                const effort = readWorkerStr(worker, ['reasoningEffort', 'effort']);
+                const enabled = worker['enabled'] !== false;
+                const available = enabled && worker['available'] !== false;
+                const unavailableReason = readWorkerStr(worker, ['unavailableReason', 'reason']);
+                const inlinePeer = readWorkerBool(worker, 'inlinePeer', false);
+                const supportsWorktree = readWorkerBool(worker, 'supportsWorktree', false);
+                const supportsImages = readWorkerBool(worker, 'supportsImages', false);
+
+                return (
+                  <div key={id} className="ov-env-card" data-worker-id={id}>
+                    <div className="ov-env-card-top">
+                      <strong>
+                        {label}
+                        {label !== id ? <span className="ov-subtle"> ({id})</span> : null}
+                      </strong>
+                      <span
+                        className={`ov-badge ${
+                          !enabled
+                            ? 'ov-tone-neutral'
+                            : available
+                              ? 'ov-tone-green'
+                              : 'ov-tone-red'
+                        }`}
+                      >
+                        {!enabled ? '已禁用' : available ? '可用' : '不可用'}
+                      </span>
+                    </div>
+                    <div className="ov-mono ov-muted">
+                      {adapter} · {model}
+                      {effort ? ` / ${effort}` : ''}
+                    </div>
+                    <div className="ov-chips">
+                      {inlinePeer ? <span className="ov-chip">inlinePeer</span> : null}
+                      {supportsWorktree ? <span className="ov-chip">worktree</span> : null}
+                      {supportsImages ? <span className="ov-chip">images</span> : null}
+                    </div>
+                    {!available && unavailableReason ? (
+                      <div className="ov-inline-error">{unavailableReason}</div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </section>
     );
   }

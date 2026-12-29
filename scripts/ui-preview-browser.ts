@@ -1,6 +1,7 @@
 // scripts/ui-preview-browser.ts — 离线看板原型预览浏览器端引导模块（纯静态 TS 入口，消除 .toString() 拼接黑魔法）
 
 import type {
+  BoardActiveWorkerSummary,
   BoardArtifactSlice,
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
@@ -55,6 +56,7 @@ interface MutableScenario {
   waitingCaseCount: number;
   unresolvedUnknownCount: number;
   workers: Readonly<Record<string, unknown>>[];
+  activeWorkers?: BoardActiveWorkerSummary[];
   workersStatus: string;
   workspaces: BoardWorkspaceProjection[];
   runPages: BoardRunProjection[][];
@@ -184,6 +186,7 @@ export function bootstrapPreviewBrowser(
             ? {
                 workspaces: cloned.workspaces,
                 workers: cloned.workers,
+                activeWorkers: cloned.activeWorkers ?? [],
                 workersStatus: cloned.workersStatus,
                 workerWarnings: warnings ?? [],
               }

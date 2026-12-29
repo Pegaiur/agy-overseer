@@ -313,9 +313,9 @@
 - [x] **W3 自动验证与单盲审查**：通过 `pnpm run typecheck`、`pnpm run version:check`、`pnpm run check:capacity`、`pnpm run test:spec`、`pnpm run test:all` 与 `pnpm run build`，完成 W3 单盲审查并提交。
 
 ### Wave 4：看板 UI 最小适配、活体 Spec 终稿与全量收口（`@ovsr/store` 投影 + `@ovsr/ui` + `docs/specs/`）
-- [ ] 原型预审前置：更新 `scripts/ui-preview.ts` 与 `scripts/ui-preview-scenarios.ts` 补齐 V6 持久 Worker（`idle`/`leased`）、3 态房间与 `unresolved` 占位 Mock 数据，运行 `pnpm run ui:preview` 生成 `dev-temp/board-preview.html` 看样确认。
-- [ ] 完成看板投影与 `@ovsr/ui` 最小适配：更新 `packages/protocol/src/ui.ts`、`packages/store/src/board-projection.ts`、`packages/store/src/board-exit-projection.ts`、`packages/store/src/board-queries.ts`、`packages/sidecar/src/board-service.ts` 及 `@ovsr/ui` 对应模块（`state-model.ts`、`state-merge.ts`、`state-snapshot.ts`、`conversation-lanes.ts`、`salon-visuals.ts`、`formatters.ts`、`host-context.ts`、`CaseDetailView.tsx`、`CaseSeatCards.tsx`、`CatalogDrawers.tsx`、`MasterListCaseGroup.tsx`、`MasterListCards.tsx`），严守 `packages/ui/src/index.ts` 既有 29 项纯 `.ts` 导出面、`layers.test.ts` 与 `scripts/build-guards.ts` 全部守卫，并补齐 UI 单元/React 集成测试。
-- [ ] 完整同步 4 份活体 Spec（`docs/specs/kernel-store.md`、`docs/specs/drivers.md`、`docs/specs/case-protocol.md`、`docs/specs/runtime-packaging.md`）与 `AGENTS.md`，淘汰旧句并将长期架构决策写入文末 `## 变更决策与待偿债务`；运行全量 `verify` / `test:all` / `release`，完成 W4 单盲审查并提交；最后以独立收尾提交 `git rm` 移除本 `plan` 与配对 `notes`。
+- [x] 原型预审前置：更新 `scripts/ui-preview.ts` 与 `scripts/ui-preview-scenarios.ts` 补齐 V6 持久 Worker（`idle`/`leased`）、3 态房间与 `unresolved` 占位 Mock 数据，运行 `pnpm run ui:preview` 生成 `dev-temp/board-preview.html` 看样确认。
+- [x] 完成看板投影与 `@ovsr/ui` 最小适配：更新 `packages/protocol/src/ui.ts`、`packages/store/src/board-projection.ts`、`packages/store/src/board-exit-projection.ts`、`packages/store/src/board-queries.ts`、`packages/sidecar/src/board-service.ts` 及 `@ovsr/ui` 对应模块（`state-model.ts`、`state-merge.ts`、`state-snapshot.ts`、`conversation-lanes.ts`、`salon-visuals.ts`、`formatters.ts`、`host-context.ts`、`CaseDetailView.tsx`、`CaseSeatCards.tsx`、`CatalogDrawers.tsx`、`MasterListCaseGroup.tsx`、`MasterListCards.tsx`），严守 `packages/ui/src/index.ts` 既有 29 项纯 `.ts` 导出面、`layers.test.ts` 与 `scripts/build-guards.ts` 全部守卫，并补齐 UI 单元/React 集成测试。
+- [x] 完整同步 4 份活体 Spec（`docs/specs/kernel-store.md`、`docs/specs/drivers.md`、`docs/specs/case-protocol.md`、`docs/specs/runtime-packaging.md`）与 `AGENTS.md`，淘汰旧句并将长期架构决策写入文末 `## 变更决策与待偿债务`；运行全量 `verify` / `test:all` / `release`，完成 W4 单盲审查并提交；最后以独立收尾提交 `git rm` 移除本 `plan` 与配对 `notes`。
 
 ---
 

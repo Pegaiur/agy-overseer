@@ -12,8 +12,10 @@ import {
   extractVisibleAskHumanFromPost,
 } from './blind-visibility.ts';
 import {
-  formatCaseTemplateLabel,
+  formatCasePolicyBadge,
   formatRunStatusLabel,
+  formatWorkerRuntimeStateLabel,
+  isPersistentWorkerCase,
   resolveCaseExitDisplay,
   resolveCaseOccupancySummary,
   resolveRunExecutionSpecs,
@@ -115,7 +117,8 @@ export function buildCaseActionContextDraft(params: {
 }): HostContextBuildResult {
   const { caseItem, action, caseDetail, globalRuns } = params;
   const safeTitle = sanitizeNaturalSnippet(caseItem.title || caseItem.caseId, 120) || caseItem.caseId;
-  const templateLabel = formatCaseTemplateLabel(caseItem.template);
+  const isPersistentWorker = isPersistentWorkerCase(caseItem);
+  const templateLabel = formatCasePolicyBadge(caseItem);
   const exitDisplay = resolveCaseExitDisplay(caseItem);
   const reasonText = sanitizeNaturalSnippet(exitDisplay?.reason ?? caseItem.reason ?? '', 120);
   const actionLabel = SUGGESTED_ACTION_LABELS[action];
@@ -130,10 +133,20 @@ export function buildCaseActionContextDraft(params: {
       globalRuns,
     });
 
+    const entityHeading = isPersistentWorker
+      ? `【停稳核查清单】持久 Worker ${caseItem.caseId}（${safeTitle}）`
+      : `【停稳核查清单】协作 ${caseItem.caseId}（${safeTitle}）`;
+    const workerStateHint =
+      isPersistentWorker && caseItem.workerMeta
+        ? ` · 运行态 ${formatWorkerRuntimeStateLabel(caseItem.workerMeta.runtimeState)}${
+            caseItem.workerMeta.leasedCaseId ? ` · 借入房间 ${caseItem.workerMeta.leasedCaseId}` : ''
+          }`
+        : '';
+
     const checklistLines: string[] = [
-      `【停稳核查清单】协作 ${caseItem.caseId}（${safeTitle}）`,
-      `- 协作信息：${templateLabel} · 当前状态 ${caseItem.state} · revision=${caseItem.revision} · segment=${caseItem.segment}`,
-      `- 停稳核查要求：请先确认对应进程已彻底停稳，核实无误后再在主对话显式释放占用（切勿跳过停稳核查，看板绝不自动清除写锁）。`,
+      entityHeading,
+      `- 对象信息：${templateLabel} · 当前状态 ${caseItem.state}${workerStateHint} · revision=${caseItem.revision} · segment=${caseItem.segment}`,
+      `- 停稳核查要求：请先确认对应进程已彻底停稳，核实无误后再在主对话按目标 runId 显式执行 release 释放占用（看板绝不自动清除写锁或占位）。`,
     ];
 
     if (occupancy.unknownRuns.length > 0) {
@@ -152,20 +165,20 @@ export function buildCaseActionContextDraft(params: {
       );
     }
     if (!occupancy.hasOccupancy) {
-      checklistLines.push('- 当前已加载视图暂未发现活跃遗留写锁，仍请核对最新运行状态后再确认释放。');
+      checklistLines.push('- 当前已加载视图暂未发现活跃遗留写锁，仍请核对最新运行状态后再确认执行 release。');
     }
 
     checklistLines.push(
       '核查步骤：',
       '1. 确认上述运行对应子进程已完全退出且不再写入工作区文件；',
-      '2. 核对目标协作 ID 与当前修订号（revision）是否与最新状态一致；',
-      '3. 确认停稳无误后，在主对话中显式说明确认结果并释放对应占用。',
+      '2. 核对目标 runId、所属对象 ID 与当前修订号（revision）是否与最新状态一致；',
+      '3. 确认停稳无误后，在主对话中按 runId 显式执行 release 释放占位（若为持久 Worker 且确认不再复用，释放后可再执行 retire 退役）。',
     );
 
     return finalizeDraft({
       key: `case:${caseItem.caseId}:release:r${caseItem.revision}`,
       label: `停稳核查清单 · ${caseItem.caseId}`,
-      description: `人工核实未停稳运行与写锁占用后再显式释放（rev=${caseItem.revision}）`,
+      description: `人工核实未停稳运行与写锁占用后再显式 release（rev=${caseItem.revision}）`,
       text: checklistLines.join('\n'),
       sourceCaseId: caseItem.caseId,
       sourceRevision: caseItem.revision,
@@ -174,19 +187,30 @@ export function buildCaseActionContextDraft(params: {
   }
 
   const intentByAction: Readonly<Record<Exclude<BoardSuggestedAction, 'release'>, string>> = {
-    close: '请结合当前收敛结果与评审结论，在主对话中确认是否正式结案并记录结案说明。',
-    step: '请在主对话中补充下一步指示，并基于当前修订号继续推进该协作流程。',
-    'step:retry': '当前写阶段未能核实有效文件变更或存在写操作被拒收，请在主对话中补充调整指示并重试当前写阶段。',
-    'step:rework': '请基于已公开的评审意见，在主对话中指明返工要点并在原工作树继续修改。',
-    'step:review': '请在主对话中确认本轮修改范围，并安排新一轮独立评审复核。',
-    'step:publish': '请先确认独立盲审答卷是否齐卷，核实后在主对话中公开本轮盲审结果。',
+    close: isPersistentWorker
+      ? '若确认不再复用该持久 Worker，请在主对话中先确认其未借入活跃房间且无未释放占位，再显式执行 retire 退役（将保留历史归档产物并清理持久会话目录）。'
+      : '请结合当前收敛结果与评审结论，在主对话中确认是否正式结案（close）并记录结案说明。',
+    step: isPersistentWorker
+      ? '请在主对话中指定该持久 Worker ID 继续委派下一轮任务，或将其借入协作房间担任只读顾问。'
+      : '请在主对话中补充下一步指示，并基于当前修订号执行 step 继续推进该协作流程。',
+    'step:retry': '当前写阶段未能核实有效文件变更或存在写操作被拒收，请在主对话中补充调整指示并通过 step(next=retry) 重试当前写阶段。',
+    'step:rework': '请基于已公开的评审意见，在主对话中指明返工要点并通过 step(next=rework) 在原工作树继续修改。',
+    'step:review': '请在主对话中确认本轮修改范围，并通过 step(next=review) 安排新一轮独立盲审复核。',
+    'step:publish': '请先确认独立盲审答卷是否齐卷，核实后在主对话中通过 step(publish=true) 公开本轮盲审结果。',
   };
 
   const lines: string[] = [
-    `【协作决策参考】${actionLabel}`,
-    `- 协作 ID：${caseItem.caseId}（${safeTitle}）`,
-    `- 模板与状态：${templateLabel} · ${caseItem.state} · revision=${caseItem.revision} · segment=${caseItem.segment}`,
+    `【${isPersistentWorker ? '持久 Worker 操作参考' : '协作决策参考'}】${actionLabel}`,
+    `- ${isPersistentWorker ? 'Worker ID' : '协作 ID'}：${caseItem.caseId}（${safeTitle}）`,
+    `- 策略与状态：${templateLabel} · ${caseItem.state} · revision=${caseItem.revision} · segment=${caseItem.segment}`,
   ];
+  if (isPersistentWorker && caseItem.workerMeta?.leasedCaseId) {
+    lines.push(
+      `- 当前租约：已借入房间 ${caseItem.workerMeta.leasedCaseId}${
+        caseItem.workerMeta.leasedMemberId ? `（席位 ${caseItem.workerMeta.leasedMemberId}）` : ''
+      }`,
+    );
+  }
   if (reasonText.length > 0) {
     lines.push(`- 当前出点说明：${reasonText}`);
   }

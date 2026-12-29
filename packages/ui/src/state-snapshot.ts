@@ -1,6 +1,7 @@
 // packages/ui/src/state-snapshot.ts — 双泳道派生与面向 React 19 useSyncExternalStore 的只读不可变视图快照
 
 import type {
+  BoardActiveWorkerSummary,
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardRunDetailProjection,
@@ -96,6 +97,7 @@ export interface BoardViewSnapshot {
   readonly hasLoadedCaseTail: boolean;
   readonly workspaces: readonly BoardWorkspaceProjection[];
   readonly workers: readonly Readonly<Record<string, unknown>>[];
+  readonly activeWorkers: readonly BoardActiveWorkerSummary[];
   readonly workerWarnings: readonly string[];
   readonly workersStatus: string | null;
   readonly selected: BoardSelection;
@@ -275,6 +277,7 @@ export function createBoardViewSnapshot(state: BoardState): BoardViewSnapshot {
     hasLoadedCaseTail: state.hasLoadedCaseTail,
     workspaces: freezeCloneValue(state.workspaces),
     workers: freezeCloneValue(state.workers),
+    activeWorkers: freezeCloneValue(state.activeWorkers),
     workerWarnings: Object.freeze([...state.workerWarnings]),
     workersStatus: state.workersStatus,
     selected,

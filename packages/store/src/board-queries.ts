@@ -6,6 +6,7 @@ import {
   ContractError,
   ERROR_CODES,
   RUN_STATUSES,
+  type BoardActiveWorkerSummary,
   type BoardCompactCaseProjection,
   type BoardRunProjection,
   type BoardWorkspaceProjection,
@@ -54,10 +55,12 @@ import {
   type WorktreeRetentionVerifier,
 } from './board-projection.ts';
 import type { PostView } from './queries-types.ts';
+import { queryBoardActiveWorkersRead } from './queries-workers.ts';
 import { parseReturnHolds } from './return-holds.ts';
 import {
   buildBlindVisibilityContext,
   buildBlindVisibilityContextBatch,
+  sanitizeCaseConfigForExternal,
   sanitizeControlPayloadForExternal,
   sanitizeMemberForExternal,
   type BlindVisibilityContext,
@@ -87,12 +90,14 @@ export interface ListBoardOptions {
   readonly limit?: number;
   readonly runsDir?: string;
   readonly now?: string;
+  readonly includeActiveWorkers?: boolean;
 }
 
 export interface ListBoardResult {
   readonly asOf: string;
   readonly runs: readonly BoardRunProjection[];
   readonly cases: readonly BoardCompactCaseProjection[];
+  readonly activeWorkers: readonly BoardActiveWorkerSummary[];
   readonly nextCursor: string | null;
   readonly casesNextCursor: string | null;
   readonly activeRunCount: number;
@@ -443,6 +448,15 @@ export function listBoardRead(
   });
 
   const cases: BoardCompactCaseProjection[] = projectCompactCasesBatch(db, pageCaseRows, getVis);
+  const activeWorkers: readonly BoardActiveWorkerSummary[] =
+    options.includeActiveWorkers === false
+      ? Object.freeze([])
+      : queryBoardActiveWorkersRead(db, {
+          conversationId: effectiveConversationId,
+          projectId: effectiveProjectId,
+          workspaceMatchPaths: hasPathFilter ? workspaceMatchPaths : undefined,
+          adapter: options.adapter,
+        });
 
   // --- 4. 全局范围计数（独立于 status）与同筛选口径分页总数 ---
   const counts = computeBoardCounts({
@@ -464,6 +478,7 @@ export function listBoardRead(
     asOf,
     runs,
     cases,
+    activeWorkers,
     nextCursor: runsHasMore && lastRun ? encodeBoardCursor(lastRun.updatedAt, lastRun.runId, runFilterHash) : null,
     casesNextCursor:
       casesHasMore && lastCase
@@ -623,16 +638,21 @@ export function queryBoardCaseDetailRead(
 
   const runs = runRows.map((r) => projectEmbeddedCaseRun(db, r, vis, viewer));
 
+  const normalizedConfig = normalizeCaseConfigOnRead(
+    parseJsonObject(row['config_json'] as string),
+    caseId,
+    String(row['updated_at']),
+  );
+
   return {
     id: caseId,
     ...compact,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
-    config: normalizeCaseConfigOnRead(
-      parseJsonObject(row['config_json'] as string),
-      caseId,
-      String(row['updated_at']),
-    ),
+    config:
+      viewer === 'internal_gather'
+        ? normalizedConfig
+        : sanitizeCaseConfigForExternal(normalizedConfig),
     members,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
     currentV: Number(row['current_v']),

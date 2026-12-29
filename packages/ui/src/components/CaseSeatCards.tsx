@@ -8,6 +8,7 @@ import { formatRunStatusLabel, parseTimestampMs } from '../formatters.ts';
 
 export interface CaseSeatCardsProps {
   readonly full: BoardCaseDetailProjection;
+  readonly onSelectWorker?: (workerId: string) => void;
 }
 
 function readSeatStr(m: Readonly<Record<string, unknown>>, keys: readonly string[]): string | null {
@@ -46,7 +47,7 @@ function seatStatusDotClass(status: string | null): string {
   return 'dot-muted';
 }
 
-export function CaseSeatCards({ full }: CaseSeatCardsProps) {
+export function CaseSeatCards({ full, onSelectWorker }: CaseSeatCardsProps) {
   if (full.members.length === 0) return null;
 
   return (
@@ -57,7 +58,11 @@ export function CaseSeatCards({ full }: CaseSeatCardsProps) {
           const id = readSeatStr(m, ['id']) ?? `seat-${idx + 1}`;
           const alias = readSeatStr(m, ['alias', 'label', 'name']);
           const role = readSeatStr(m, ['role']) ?? 'member';
-          const workerSlot = readSeatStr(m, ['workerId', 'profile']);
+          const seatKind = readSeatStr(m, ['seatKind']);
+          const workerInstanceId = readSeatStr(m, ['workerInstanceId']);
+          const isBorrowed = seatKind === 'borrowed' && workerInstanceId !== null;
+          const rawSlot = readSeatStr(m, ['profile', 'workerId']);
+          const workerSlot = isBorrowed && rawSlot === workerInstanceId ? null : rawSlot;
           const adapter = readSeatStr(m, ['adapter']) ?? '默认';
           const model = readSeatStr(m, ['model']);
           const thoughtLevel = readSeatStr(m, ['thoughtLevel', 'thought_level', 'reasoningEffort', 'effort']);
@@ -67,7 +72,13 @@ export function CaseSeatCards({ full }: CaseSeatCardsProps) {
           const latestStatus = latestRun?.status ?? null;
 
           return (
-            <div key={id} className="ov-seat-card" data-seat-id={id}>
+            <div
+              key={id}
+              className="ov-seat-card"
+              data-seat-id={id}
+              data-seat-kind={seatKind ?? undefined}
+              data-borrowed-worker-id={isBorrowed ? workerInstanceId : undefined}
+            >
               <div className="ov-seat-head">
                 <div className="ov-seat-title">
                   <strong>{alias && alias !== id ? alias : id}</strong>
@@ -83,6 +94,27 @@ export function CaseSeatCards({ full }: CaseSeatCardsProps) {
                 <span className={`ov-badge ${access === 'write' ? 'ov-tone-amber' : 'ov-tone-neutral'}`}>
                   {access}
                 </span>
+                {isBorrowed ? (
+                  onSelectWorker ? (
+                    <button
+                      type="button"
+                      className="ov-chip ov-tone-amber ov-link-btn"
+                      data-action="jump-borrowed-worker"
+                      data-worker-id={workerInstanceId}
+                      title={`打开借入持久 Worker ${workerInstanceId} 详情`}
+                      onClick={() => onSelectWorker(workerInstanceId)}
+                    >
+                      借入 · {workerInstanceId}
+                    </button>
+                  ) : (
+                    <span
+                      className="ov-chip ov-tone-amber"
+                      data-borrowed-worker-chip={workerInstanceId}
+                    >
+                      借入 · {workerInstanceId}
+                    </span>
+                  )
+                ) : null}
                 {inlinePeer ? <span className="ov-chip">inlinePeer</span> : null}
               </div>
               <div className="ov-subtle ov-mono">

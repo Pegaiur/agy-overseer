@@ -6,6 +6,7 @@ import {
   isActiveRunStatus,
   isWorkerRuntimeState,
   parseV6WorkerConfig,
+  type BoardActiveWorkerSummary,
   type CaseState,
   type RunAccess,
   type RunStatus,
@@ -119,6 +120,91 @@ interface RawWorkerCaseRow {
   readonly created_at: string;
   readonly updated_at: string;
   readonly closed_at: string | null;
+}
+
+/**
+ * 批量读取目标 Worker 集合的未释放 Run 与最新 1 条 Run（供 queryWorkersViewRead 与 queryBoardActiveWorkersRead 共享）：
+ * 在 SQL WHERE 侧直接限定目标 owner_id 集合，窗口计算前排除同房其他内联席与其他借入 Worker，
+ * 确保 SQL 返回行数严格受目标 Worker 数量上界约束。
+ */
+function loadBatchWorkerRunStats(
+  db: SqliteDatabaseLike,
+  workerIds: readonly string[],
+  candidateCaseIds: ReadonlySet<string>,
+): {
+  readonly activeByWorker: Map<string, string[]>;
+  readonly unresolvedByWorker: Map<string, string[]>;
+  readonly latestByWorker: Map<string, { readonly id: string; readonly status: RunStatus }>;
+} {
+  const activeByWorker = new Map<string, string[]>();
+  const unresolvedByWorker = new Map<string, string[]>();
+  const latestByWorker = new Map<string, { readonly id: string; readonly status: RunStatus }>();
+
+  const uniqueWorkerIds = [...new Set(workerIds)];
+  const allCids = [...candidateCaseIds];
+  if (uniqueWorkerIds.length === 0 || allCids.length === 0) {
+    return { activeByWorker, unresolvedByWorker, latestByWorker };
+  }
+
+  const casePlaceholders = allCids.map(() => '?').join(', ');
+  const workerPlaceholders = uniqueWorkerIds.map(() => '?').join(', ');
+  const ownerExpr = `COALESCE(NULLIF(json_extract(execution_json, '$.workerInstanceId'), ''), case_id)`;
+
+  const unreleasedRows = db
+    .prepare(
+      `SELECT id, status, ${ownerExpr} AS owner_id
+       FROM runs
+       WHERE case_id IN (${casePlaceholders})
+         AND released_at IS NULL
+         AND ${ownerExpr} IN (${workerPlaceholders})
+       ORDER BY created_at ASC, id ASC`,
+    )
+    .all(...allCids, ...uniqueWorkerIds) as Array<{
+    id: string;
+    status: string;
+    owner_id: string;
+  }>;
+
+  for (const r of unreleasedRows) {
+    if (isActiveRunStatus(r.status)) {
+      const arr = activeByWorker.get(r.owner_id) ?? [];
+      arr.push(r.id);
+      activeByWorker.set(r.owner_id, arr);
+    } else {
+      const arr = unresolvedByWorker.get(r.owner_id) ?? [];
+      arr.push(r.id);
+      unresolvedByWorker.set(r.owner_id, arr);
+    }
+  }
+
+  const latestRows = db
+    .prepare(
+      `WITH ranked AS (
+         SELECT id, status,
+                ${ownerExpr} AS owner_id,
+                ROW_NUMBER() OVER (
+                  PARTITION BY ${ownerExpr}
+                  ORDER BY created_at DESC, id DESC
+                ) AS rn
+         FROM runs
+         WHERE case_id IN (${casePlaceholders})
+           AND ${ownerExpr} IN (${workerPlaceholders})
+       )
+       SELECT id, status, owner_id FROM ranked WHERE rn = 1`,
+    )
+    .all(...allCids, ...uniqueWorkerIds) as Array<{
+    id: string;
+    status: RunStatus;
+    owner_id: string;
+  }>;
+
+  for (const r of latestRows) {
+    if (!latestByWorker.has(r.owner_id)) {
+      latestByWorker.set(r.owner_id, { id: r.id, status: r.status });
+    }
+  }
+
+  return { activeByWorker, unresolvedByWorker, latestByWorker };
 }
 
 /**
@@ -238,76 +324,20 @@ export function queryWorkersViewRead(
       parsedBatch.push({ row, v6, candidateSet: new Set(cands) });
     }
 
-    // 单次批量查询全批所有 candidateCaseIds 上的未释放 Run + 最新 Run（零 N+1）
-    const activeByWorker = new Map<string, string[]>();
-    const unresolvedByWorker = new Map<string, string[]>();
-    const latestByWorker = new Map<string, { readonly id: string; readonly status: RunStatus }>();
-
-    if (parsedBatch.length > 0 && allCandidateCaseIds.size > 0) {
-      const workerIdSet = new Set(parsedBatch.map((item) => item.row.id));
-      const allCids = [...allCandidateCaseIds];
-      const placeholders = allCids.map(() => '?').join(', ');
-
-      const unreleasedRows = db
-        .prepare(
-          `SELECT id, case_id, status,
-                  json_extract(execution_json, '$.workerInstanceId') AS worker_instance_id
-           FROM runs
-           WHERE case_id IN (${placeholders}) AND released_at IS NULL
-           ORDER BY created_at ASC, id ASC`,
-        )
-        .all(...allCids) as Array<{
-        id: string;
-        case_id: string;
-        status: string;
-        worker_instance_id: string | null;
-      }>;
-
-      for (const r of unreleasedRows) {
-        const ownerWorkerId =
-          typeof r.worker_instance_id === 'string' && workerIdSet.has(r.worker_instance_id)
-            ? r.worker_instance_id
-            : workerIdSet.has(r.case_id)
-              ? r.case_id
-              : null;
-        if (!ownerWorkerId) continue;
-        if (isActiveRunStatus(r.status)) {
-          const arr = activeByWorker.get(ownerWorkerId) ?? [];
-          arr.push(r.id);
-          activeByWorker.set(ownerWorkerId, arr);
-        } else {
-          const arr = unresolvedByWorker.get(ownerWorkerId) ?? [];
-          arr.push(r.id);
-          unresolvedByWorker.set(ownerWorkerId, arr);
-        }
-      }
-
-      const recentRows = db
-        .prepare(
-          `SELECT id, case_id, status,
-                  json_extract(execution_json, '$.workerInstanceId') AS worker_instance_id
-           FROM runs
-           WHERE case_id IN (${placeholders})
-           ORDER BY created_at DESC, id DESC`,
-        )
-        .all(...allCids) as Array<{
-        id: string;
-        case_id: string;
-        status: RunStatus;
-        worker_instance_id: string | null;
-      }>;
-
-      for (const r of recentRows) {
-        const ownerWorkerId =
-          typeof r.worker_instance_id === 'string' && workerIdSet.has(r.worker_instance_id)
-            ? r.worker_instance_id
-            : workerIdSet.has(r.case_id)
-              ? r.case_id
-              : null;
-        if (!ownerWorkerId || latestByWorker.has(ownerWorkerId)) continue;
-        latestByWorker.set(ownerWorkerId, { id: r.id, status: r.status });
-      }
-    }
+    // 单次批量查询目标 Worker 集合的未释放 Run + 最新 Run（SQL 侧窗口前按目标 owner_id 预过滤，不物化无关席位分区）
+    const stats =
+      parsedBatch.length > 0 && allCandidateCaseIds.size > 0
+        ? loadBatchWorkerRunStats(
+            db,
+            parsedBatch.map((item) => item.row.id),
+            allCandidateCaseIds,
+          )
+        : {
+            activeByWorker: new Map<string, string[]>(),
+            unresolvedByWorker: new Map<string, string[]>(),
+            latestByWorker: new Map<string, { readonly id: string; readonly status: RunStatus }>(),
+          };
+    const { activeByWorker, unresolvedByWorker, latestByWorker } = stats;
 
     for (const item of parsedBatch) {
       const { row, v6 } = item;
@@ -372,6 +402,147 @@ export function queryWorkersViewRead(
     workers: Object.freeze(sliced),
     nextCursor: hasMore && last ? encodeWorkerCursor(last.updatedAt, last.workerId) : null,
   };
+}
+
+export interface QueryBoardActiveWorkersOptions {
+  readonly conversationId?: string | null;
+  readonly projectId?: string | null;
+  readonly workspaceMatchPaths?: readonly string[];
+  readonly adapter?: string;
+  readonly limit?: number;
+}
+
+/**
+ * 看板专用活跃持久 Worker 零 N+1 批量聚合（仅包含 keep: true 且非 retired 的运行期持久 Worker）：
+ * 直接按条件批量查 V6 Worker 行并单次聚合跨房未释放 Run 与最新 Run，供 open_board / board_list 的 Workers 抽屉消费。
+ */
+export function queryBoardActiveWorkersRead(
+  db: SqliteDatabaseLike,
+  options: QueryBoardActiveWorkersOptions = {},
+): readonly BoardActiveWorkerSummary[] {
+  const limit = Math.min(WORKERS_VIEW_MAX_LIMIT, Math.max(1, options.limit ?? WORKERS_VIEW_MAX_LIMIT));
+  const matchPaths = options.workspaceMatchPaths ?? [];
+  const hasPathFilter = matchPaths.length > 0;
+  const matchPathSet = new Set(matchPaths);
+
+  const baseConds: string[] = [
+    `template = 'single'`,
+    `state != 'closed'`,
+    `json_extract(config_json, '$.v6.kind') = 'worker'`,
+    `json_extract(config_json, '$.v6.keep') = 1`,
+  ];
+  const baseParams: unknown[] = [];
+
+  if (options.conversationId) {
+    baseConds.push('conversation_id = ?');
+    baseParams.push(options.conversationId);
+  }
+  if (!hasPathFilter && options.projectId) {
+    baseConds.push('project_id = ?');
+    baseParams.push(options.projectId);
+  }
+  if (options.adapter) {
+    baseConds.push(`json_extract(config_json, '$.v6.adapter') = ?`);
+    baseParams.push(options.adapter);
+  }
+
+  // 与 queryWorkersViewRead 同源游标分页扫描，避免路径过滤时漏掉排在首批全局候选之后的持久 Worker
+  const batchSize = hasPathFilter ? Math.max(WORKERS_FILTER_BATCH_MIN, limit) : limit;
+  const parsed: Array<{
+    readonly row: RawWorkerCaseRow;
+    readonly v6: NonNullable<ReturnType<typeof parseV6WorkerConfig>>;
+  }> = [];
+  const allCandidateCaseIds = new Set<string>();
+  let scanCursor: WorkerCursor | null = null;
+
+  while (parsed.length < limit) {
+    const conds = [...baseConds];
+    const params = [...baseParams];
+    if (scanCursor) {
+      conds.push('(updated_at < ? OR (updated_at = ? AND id > ?))');
+      params.push(scanCursor.updatedAt, scanCursor.updatedAt, scanCursor.id);
+    }
+
+    const batch = db
+      .prepare(
+        `SELECT id, project_id, project_root, conversation_id, title, state,
+                revision, segment, config_json, members_json, created_at, updated_at, closed_at
+         FROM cases
+         WHERE ${conds.join(' AND ')}
+         ORDER BY updated_at DESC, id ASC
+         LIMIT ?`,
+      )
+      .all(...params, batchSize) as RawWorkerCaseRow[];
+
+    if (batch.length === 0) break;
+
+    for (const row of batch) {
+      if (hasPathFilter) {
+        const cPaths = collectCaseCandidatePaths(row.project_root, row.config_json);
+        if (!cPaths.some((p) => matchPathSet.has(p))) continue;
+      }
+      const cfg = parseJsonObject(row.config_json);
+      const v6 = parseV6WorkerConfig(cfg['v6']);
+      if (!v6 || !v6.keep) continue;
+      for (const cid of buildWorkerCandidateCaseIds(row.id, v6)) {
+        allCandidateCaseIds.add(cid);
+      }
+      parsed.push({ row, v6 });
+      if (parsed.length >= limit) break;
+    }
+
+    if (batch.length < batchSize) break;
+    const last = batch[batch.length - 1]!;
+    scanCursor = { updatedAt: last.updated_at, id: last.id };
+  }
+
+  if (parsed.length === 0) return Object.freeze([]);
+
+  const { activeByWorker, unresolvedByWorker, latestByWorker } = loadBatchWorkerRunStats(
+    db,
+    parsed.map((item) => item.row.id),
+    allCandidateCaseIds,
+  );
+
+  const summaries: BoardActiveWorkerSummary[] = [];
+  for (const { row, v6 } of parsed) {
+    const runtimeState = deriveWorkerRuntimeState({
+      caseState: row.state,
+      activeRunIds: activeByWorker.get(row.id) ?? [],
+      unresolvedRunIds: unresolvedByWorker.get(row.id) ?? [],
+    });
+    if (runtimeState === 'retired') continue;
+
+    const members = parseJsonArray<Record<string, unknown>>(row.members_json);
+    const sole = members[0] ?? {};
+    const purpose =
+      typeof sole['purpose'] === 'string' && sole['purpose'].trim().length > 0
+        ? sole['purpose'].trim()
+        : 'consult';
+    const access: RunAccess = sole['access'] === 'write' ? 'write' : 'read';
+    const latest = latestByWorker.get(row.id) ?? null;
+
+    summaries.push({
+      workerId: row.id,
+      title: row.title,
+      profile: v6.profile,
+      adapter: v6.adapter,
+      purpose,
+      access,
+      keep: v6.keep,
+      runtimeState,
+      leasedCaseId: v6.leasedCaseId,
+      leasedMemberId: v6.leasedMemberId,
+      projectId: row.project_id,
+      projectRoot: row.project_root,
+      conversationId: row.conversation_id,
+      updatedAt: row.updated_at,
+      latestRunId: latest?.id ?? null,
+      latestRunStatus: latest?.status ?? null,
+    });
+  }
+
+  return Object.freeze(summaries);
 }
 
 /**

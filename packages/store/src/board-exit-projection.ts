@@ -1,10 +1,18 @@
 // packages/store/src/board-exit-projection.ts — 看板 Case 紧凑投影、异常出口批量触发 Run 归因与单轨出点投影
 
-import type {
-  BoardCaseExitProjection,
-  BoardCompactCaseProjection,
-  CaseState,
-  CaseTemplate,
+import {
+  isActiveRunStatus,
+  readV6ConfigFromCaseConfig,
+  type BoardCaseExitProjection,
+  type BoardCompactCaseProjection,
+  type BoardEntityKind,
+  type BoardRoomPolicy,
+  type BoardWorkerMetaProjection,
+  type BoardWorkerRuntimeState,
+  type CaseState,
+  type CaseTemplate,
+  type V6CaseConfig,
+  type V6WorkerConfig,
 } from '@ovsr/protocol';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 import { resolveCaseExitEnvelope, type CaseExitProjection } from './queries.ts';
@@ -12,6 +20,7 @@ import {
   buildBlindVisibilityContext,
   type BlindVisibilityContext,
 } from './visibility.ts';
+import { buildWorkerCandidateCaseIds } from './writes-worker.ts';
 
 /** 仅对 3 类异常 Run 出口回填触发 Run 归因，且要求 Run 终态与出口原因严格同态。 */
 const FAULT_EXIT_EXPECTED_RUN_STATUS: ReadonlyMap<string, string> = new Map([
@@ -31,12 +40,15 @@ export interface TriggerRunLookupRow {
 
 export interface ProjectCompactCaseOptions {
   readonly triggerRunMap?: ReadonlyMap<string, TriggerRunLookupRow>;
+  readonly workerRuntimeStateMap?: ReadonlyMap<string, BoardWorkerRuntimeState>;
 }
 
 interface PreparedCompactCase {
   readonly row: Record<string, unknown>;
   readonly caseId: string;
   readonly template: CaseTemplate;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly v6Config: V6CaseConfig | null;
   readonly state: CaseState;
   readonly reason: string | null;
   readonly segment: number;
@@ -46,6 +58,88 @@ interface PreparedCompactCase {
   readonly effectiveVis: BlindVisibilityContext;
   readonly rawExit: CaseExitProjection | null;
   readonly candidateTriggerRunId: string | undefined;
+}
+
+interface WorkerRuntimeLookupEntry {
+  readonly workerId: string;
+  readonly caseState: CaseState;
+  readonly v6: V6WorkerConfig;
+}
+
+/** 分块批量聚合本页所有 V6 Worker 的跨房未释放占位，派生 runtimeState（零 N+1）。 */
+function loadWorkerRuntimeStatesBatch(
+  db: SqliteDatabaseLike,
+  entries: readonly WorkerRuntimeLookupEntry[],
+): Map<string, BoardWorkerRuntimeState> {
+  const result = new Map<string, BoardWorkerRuntimeState>();
+  if (entries.length === 0) return result;
+
+  const workerIdSet = new Set<string>();
+  const allCandidateIds = new Set<string>();
+  for (const entry of entries) {
+    workerIdSet.add(entry.workerId);
+    for (const cid of buildWorkerCandidateCaseIds(entry.workerId, entry.v6)) {
+      allCandidateIds.add(cid);
+    }
+  }
+
+  const activeWorkers = new Set<string>();
+  const unresolvedWorkers = new Set<string>();
+  const candidateList = [...allCandidateIds];
+
+  for (let i = 0; i < candidateList.length; i += TRIGGER_RUN_BATCH_CHUNK_SIZE) {
+    const chunk = candidateList.slice(i, i + TRIGGER_RUN_BATCH_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT case_id, status,
+                json_extract(execution_json, '$.workerInstanceId') AS worker_instance_id
+         FROM runs
+         WHERE case_id IN (${placeholders}) AND released_at IS NULL`,
+      )
+      .all(...chunk) as Array<{
+      case_id: string;
+      status: string;
+      worker_instance_id: string | null;
+    }>;
+
+    for (const r of rows) {
+      const ownerId =
+        typeof r.worker_instance_id === 'string' && workerIdSet.has(r.worker_instance_id)
+          ? r.worker_instance_id
+          : workerIdSet.has(r.case_id)
+            ? r.case_id
+            : null;
+      if (!ownerId) continue;
+      if (isActiveRunStatus(r.status)) {
+        activeWorkers.add(ownerId);
+      } else {
+        unresolvedWorkers.add(ownerId);
+      }
+    }
+  }
+
+  for (const entry of entries) {
+    let runtimeState: BoardWorkerRuntimeState;
+    if (activeWorkers.has(entry.workerId)) {
+      runtimeState = 'busy';
+    } else if (unresolvedWorkers.has(entry.workerId)) {
+      runtimeState = 'unresolved';
+    } else if (entry.caseState === 'closed') {
+      runtimeState = 'retired';
+    } else {
+      runtimeState = 'idle';
+    }
+    result.set(entry.workerId, runtimeState);
+  }
+  return result;
+}
+
+function deriveLegacyV5Policy(template: CaseTemplate): BoardRoomPolicy | null {
+  if (template === 'review_loop') return 'verify_loop';
+  if (template === 'salon') return 'round_robin';
+  if (template === 'consult') return 'gather';
+  return null;
 }
 
 function extractCandidateTriggerRunId(rawExit: CaseExitProjection): string | undefined {
@@ -179,6 +273,7 @@ function prepareCompactCase(
   const revision = Number(row['revision']);
   const template = row['template'] as CaseTemplate;
   const config = parseJsonObject(row['config_json'] as string);
+  const v6Config = readV6ConfigFromCaseConfig(config);
 
   const activeCountRow = db
     .prepare(
@@ -225,6 +320,8 @@ function prepareCompactCase(
     row,
     caseId,
     template,
+    config,
+    v6Config,
     state,
     reason,
     segment,
@@ -241,11 +338,14 @@ function finalizeCompactCase(
   db: SqliteDatabaseLike,
   prepared: PreparedCompactCase,
   triggerRunMap?: ReadonlyMap<string, TriggerRunLookupRow>,
+  workerRuntimeStateMap?: ReadonlyMap<string, BoardWorkerRuntimeState>,
 ): BoardCompactCaseProjection {
   const {
     row,
     caseId,
     template,
+    config,
+    v6Config,
     state,
     reason,
     segment,
@@ -278,9 +378,42 @@ function finalizeCompactCase(
     };
   }
 
+  let entityKind: BoardEntityKind = 'legacy_v5';
+  let policy: BoardRoomPolicy | null = deriveLegacyV5Policy(template);
+  let blind: boolean | undefined = config['independentReview'] === true ? true : undefined;
+  let workerMeta: BoardWorkerMetaProjection | undefined;
+
+  if (v6Config?.kind === 'worker') {
+    entityKind = 'worker';
+    policy = null;
+    blind = undefined;
+    const runtimeState =
+      workerRuntimeStateMap?.get(caseId) ??
+      loadWorkerRuntimeStatesBatch(db, [{ workerId: caseId, caseState: state, v6: v6Config }]).get(
+        caseId,
+      ) ??
+      (state === 'closed' ? 'retired' : activeRunCount > 0 ? 'busy' : unresolvedRunIds.length > 0 ? 'unresolved' : 'idle');
+    workerMeta = {
+      keep: v6Config.keep,
+      runtimeState,
+      profile: v6Config.profile,
+      adapter: v6Config.adapter,
+      leasedCaseId: v6Config.leasedCaseId,
+      leasedMemberId: v6Config.leasedMemberId,
+    };
+  } else if (v6Config?.kind === 'room') {
+    entityKind = 'room';
+    policy = v6Config.policy ?? 'gather';
+    blind = v6Config.blind;
+  }
+
   return {
     caseId,
     template,
+    entityKind,
+    policy,
+    ...(blind !== undefined ? { blind } : {}),
+    ...(workerMeta ? { workerMeta } : {}),
     projectId: String(row['project_id']),
     projectRoot: String(row['project_root']),
     title: String(row['title']),
@@ -302,7 +435,7 @@ function finalizeCompactCase(
   };
 }
 
-/** 看板 Case 列表紧凑投影（projectCompactCase），支持页级复用 BlindVisibilityContext 与预查触发 Run 映射。 */
+/** 看板 Case 列表紧凑投影（projectCompactCase），支持页级复用 BlindVisibilityContext、触发 Run 与 Worker 运行态预查映射。 */
 export function projectCompactCase(
   db: SqliteDatabaseLike,
   row: Record<string, unknown>,
@@ -310,10 +443,10 @@ export function projectCompactCase(
   options?: ProjectCompactCaseOptions,
 ): BoardCompactCaseProjection {
   const prepared = prepareCompactCase(db, row, vis);
-  return finalizeCompactCase(db, prepared, options?.triggerRunMap);
+  return finalizeCompactCase(db, prepared, options?.triggerRunMap, options?.workerRuntimeStateMap);
 }
 
-/** 页级批量投影看板 Case 列表：按页收集本页异常出口候选来源 Run ID，单次分块批量回填，零新增 N+1。 */
+/** 页级批量投影看板 Case 列表：按页合并本页异常出口候选来源 Run ID 与 V6 Worker 跨房占位，分块批量回填，零新增 N+1。 */
 export function projectCompactCasesBatch(
   db: SqliteDatabaseLike,
   rows: readonly Record<string, unknown>[],
@@ -324,11 +457,22 @@ export function projectCompactCasesBatch(
     prepareCompactCase(db, row, getVis(String(row['id']), String(row['state']))),
   );
   const candidateIds: string[] = [];
+  const workerEntries: WorkerRuntimeLookupEntry[] = [];
   for (const item of preparedList) {
     if (item.candidateTriggerRunId) {
       candidateIds.push(item.candidateTriggerRunId);
     }
+    if (item.v6Config?.kind === 'worker') {
+      workerEntries.push({
+        workerId: item.caseId,
+        caseState: item.state,
+        v6: item.v6Config,
+      });
+    }
   }
   const triggerRunMap = loadTriggerRunsBatch(db, candidateIds);
-  return preparedList.map((item) => finalizeCompactCase(db, item, triggerRunMap));
+  const workerRuntimeStateMap = loadWorkerRuntimeStatesBatch(db, workerEntries);
+  return preparedList.map((item) =>
+    finalizeCompactCase(db, item, triggerRunMap, workerRuntimeStateMap),
+  );
 }

@@ -27,6 +27,7 @@ export {
 
 export {
   compareCaseAuthority,
+  hasWorkerMetaChanged,
   isRunDetailStale,
   mergeCaseDetailProjection,
   mergeCaseProjection,

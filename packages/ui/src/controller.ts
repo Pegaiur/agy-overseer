@@ -189,6 +189,7 @@ function isBoardBootstrapPayload(raw: unknown): raw is BoardListPayload {
   }
   if (raw['workspaces'] !== undefined && !Array.isArray(raw['workspaces'])) return false;
   if (raw['workers'] !== undefined && !Array.isArray(raw['workers'])) return false;
+  if (raw['activeWorkers'] !== undefined && !Array.isArray(raw['activeWorkers'])) return false;
   if (raw['workerWarnings'] !== undefined && !Array.isArray(raw['workerWarnings'])) return false;
   if (raw['blockedBy'] !== undefined && !Array.isArray(raw['blockedBy'])) return false;
   if (

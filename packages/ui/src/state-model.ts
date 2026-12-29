@@ -1,6 +1,7 @@
 // packages/ui/src/state-model.ts — 看板核心状态模型、版本计数、查询参数构造与产物缓存键
 
 import type {
+  BoardActiveWorkerSummary,
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardRunDetailProjection,
@@ -120,6 +121,7 @@ export interface BoardState {
   hasLoadedCaseTail: boolean;
   workspaces: BoardWorkspaceProjection[];
   workers: Readonly<Record<string, unknown>>[];
+  activeWorkers: BoardActiveWorkerSummary[];
   workerWarnings: string[];
   workersStatus: string | null;
   selected: BoardSelection;
@@ -202,6 +204,7 @@ export function createInitialBoardState(): BoardState {
     hasLoadedCaseTail: false,
     workspaces: [],
     workers: [],
+    activeWorkers: [],
     workerWarnings: [],
     workersStatus: null,
     selected: null,
@@ -257,6 +260,7 @@ export function resetBoardSessionState(state: BoardState): void {
   state.conversationContextEstablished = false;
   state.runs = [];
   state.cases = [];
+  state.activeWorkers = [];
   state.activeRunCount = null;
   state.activeCaseCount = null;
   state.waitingCaseCount = null;

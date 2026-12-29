@@ -2,7 +2,7 @@
 
 ## 项目定位
 
-**AGY Overseer（OVSR）v5** 是面向 **Antigravity Desktop App** 的多代理异构协作插件的 7 包 TypeScript workspace 净室实现（`Pegaiur/agy-overseer`）。
+**AGY Overseer（OVSR）v6（Worker-First）** 是面向 **Antigravity Desktop App** 的多代理异构协作插件的 7 包 TypeScript workspace 净室实现（`Pegaiur/agy-overseer`）。
 
 - **技术栈基线**：
   - 开发 / CI：Node.js `>=22.18.0`（原生 Type Stripping 免构建直跑 `.ts` + `node:test`）、pnpm workspace、`typescript >=5.8`（`tsc --noEmit`）
@@ -30,7 +30,7 @@
 | [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
 | [kernel-store.md](docs/specs/kernel-store.md) | 协议核心、`overseer-v4.sqlite` 4 表 `STRICT` Schema、单事务写路径、`unknown`/`release`、`recover()`、8s 停稳与环境清洗 | 修改错误码/意图/结算决策、SQLite Schema/事务/锁、崩溃恢复、进程树停稳或 `.done` 信号前必读 |
 | [drivers.md](docs/specs/drivers.md) | 驱动注册表、公共 ACP、`agy-acp`、图片/Wire 用量、`worktrees`/`ReviewBasis` 三态、统一 `source-context` 与投递记账 | 修改驱动能力/ACP 协议、`agy-acp`、`worktrees`、`source-context` 或 Sidecar 派发装配前必读 |
-| [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审隔离、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
+| [case-protocol.md](docs/specs/case-protocol.md) | V6 Worker-First 与协作房间状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、轮转收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveStepPlan`、单轨 10 工具/11 视图与看板投影 | 修改 Worker/房间协作状态机、盲审隔离、`ovsr-action`、轮内 `peer-mcp`、`overseer_dispatch`/`overseer_case`/`overseer_query` 或看板 UI 前必读 |
 
 > **防腐铁律**：契约变更须原位更新对应 Spec 正文并淘汰被取代旧句，文末 `## 变更决策与待偿债务` 仅保留取舍理由/防回退坑与未偿债务，不堆砌施工流水账。
 

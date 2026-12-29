@@ -33,6 +33,25 @@ export function compareCaseAuthority(
   return (incoming.updatedAt ?? '').localeCompare(existing.updatedAt ?? '');
 }
 
+/** 比较两份 Case 投影的 V6 持久 Worker 派生运行态与租约元信息是否发生变化（用于同版本跨房状态刷新）。 */
+export function hasWorkerMetaChanged(
+  a?: Pick<BoardCompactCaseProjection, 'workerMeta'> | null,
+  b?: Pick<BoardCompactCaseProjection, 'workerMeta'> | null,
+): boolean {
+  const ma = a?.workerMeta ?? null;
+  const mb = b?.workerMeta ?? null;
+  if (ma === mb) return false;
+  if (!ma || !mb) return true;
+  return (
+    ma.keep !== mb.keep ||
+    ma.runtimeState !== mb.runtimeState ||
+    (ma.profile ?? null) !== (mb.profile ?? null) ||
+    ma.adapter !== mb.adapter ||
+    ma.leasedCaseId !== mb.leasedCaseId ||
+    ma.leasedMemberId !== mb.leasedMemberId
+  );
+}
+
 /**
  * 合并两个同 ID Case 投影：
  * - 严格按 revision -> segment -> updatedAt 选出权威版本；

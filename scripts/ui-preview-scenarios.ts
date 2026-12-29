@@ -1,6 +1,7 @@
 // scripts/ui-preview-scenarios.ts — 离线看板原型预览 5 组强仿真合成场景（零本机路径、覆盖 Workers/Workspaces/GFM/着色 Diff/盲审/占位）
 
 import type {
+  BoardActiveWorkerSummary,
   BoardCaseDetailProjection,
   BoardCompactCaseProjection,
   BoardEmbeddedCaseRun,
@@ -10,6 +11,7 @@ import type {
   BoardWorkspaceProjection,
 } from '@ovsr/protocol/ui';
 import { buildReviewBasisPreviewScenario } from './ui-preview-review-basis.ts';
+import { buildV6WorkerFirstPreviewScenario } from './ui-preview-v6-scenarios.ts';
 
 export interface PreviewArtifactBundle { readonly report?: string; readonly diff?: string; }
 
@@ -20,6 +22,7 @@ export interface PreviewScenario {
   readonly activeRunCount: number; readonly activeCaseCount: number;
   readonly waitingCaseCount: number; readonly unresolvedUnknownCount: number;
   readonly workers: readonly Readonly<Record<string, unknown>>[];
+  readonly activeWorkers?: readonly BoardActiveWorkerSummary[];
   readonly workersStatus: string;
   readonly workspaces: readonly BoardWorkspaceProjection[];
   readonly runPages: readonly (readonly BoardRunProjection[])[];
@@ -549,6 +552,7 @@ export function buildPreviewScenarios(nowMs: number = Date.now()): readonly Prev
     },
     buildReviewBasisPreviewScenario(nowMs, defaultWorkers),
     ...buildWave4HardeningPreviewScenarios(nowMs, defaultWorkers),
+    buildV6WorkerFirstPreviewScenario(nowMs, defaultWorkers),
   ];
 }
 
