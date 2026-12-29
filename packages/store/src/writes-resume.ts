@@ -3,15 +3,17 @@
 import {
   ContractError,
   ERROR_CODES,
-  buildProtocolExitFact,
+  RESUME_MESSAGE_MAX_CHARS,
   canonicalIntent,
   compileCasePlan,
   computeReworkCycleStats,
+  isResumeMessageScope,
   resolveResumePlan,
   type CaseState,
   type CaseTemplate,
   type RawCaseMemberInput,
   type ResolvedResumePlan,
+  type ResumeMessageScope,
   type ResumeNextAction,
   type TurnStage,
   type TurnVia,
@@ -51,6 +53,7 @@ export interface ResumeCaseInput {
   readonly expectedRevision: number;
   readonly next?: ResumeNextAction;
   readonly message?: string;
+  readonly messageScope?: ResumeMessageScope;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
   readonly reason?: string;
@@ -59,6 +62,7 @@ export interface ResumeCaseInput {
     readonly caseId: string;
     readonly segment: number;
     readonly plan: ResolvedResumePlan;
+    readonly directivePostId?: number;
   }) => ReserveCaseRunsInput | null;
   readonly now?: string;
 }
@@ -75,6 +79,8 @@ export interface ResumeCaseResult {
   readonly waitId: string;
   readonly extraRuns: number;
   readonly next: ResumeNextAction;
+  readonly directivePostId?: number;
+  readonly messageScope?: ResumeMessageScope;
   readonly reason?: string;
   readonly plan: ResolvedResumePlan;
   readonly runIds?: readonly string[];
@@ -104,15 +110,68 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       reason: 'invalid_expected_revision',
     });
   }
+  if (input.messageScope !== undefined && !isResumeMessageScope(input.messageScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '无效的 resume.messageScope（仅允许 turn / public / brief）。',
+      { reason: 'invalid_message_scope' },
+    );
+  }
+  let normalizedMessage: string | undefined;
+  if (input.message !== undefined) {
+    if (
+      typeof input.message !== 'string' ||
+      input.message.length < 1 ||
+      input.message.length > RESUME_MESSAGE_MAX_CHARS ||
+      input.message.trim().length === 0
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `resume.message 长度必须为 1–${RESUME_MESSAGE_MAX_CHARS} 字符且不能为空白。`,
+        { reason: 'invalid_message' },
+      );
+    }
+    normalizedMessage = input.message.trim();
+  }
+  if (normalizedMessage === undefined && input.messageScope !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '未提供 resume.message 时禁止传入 messageScope。',
+      { reason: 'message_scope_requires_message' },
+    );
+  }
+  if (input.next === 'publish' && (normalizedMessage !== undefined || input.messageScope !== undefined)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'next="publish" 仅用于公开广播既有盲审答卷，禁止传入 message 或 messageScope。',
+      { reason: 'publish_forbids_message' },
+    );
+  }
 
   const intentStr = canonicalIntent({
     action: 'resume',
     caseId,
     ...(input.next !== undefined ? { next: input.next } : {}),
-    ...(input.message !== undefined ? { message: input.message } : {}),
+    ...(normalizedMessage !== undefined ? { message: normalizedMessage } : {}),
+    ...(input.messageScope !== undefined ? { messageScope: input.messageScope } : {}),
     ...(input.extraRuns !== undefined ? { extraRuns: input.extraRuns } : {}),
     ...(input.targetMembers !== undefined ? { targetMembers: [...input.targetMembers] } : {}),
   });
+  // 历史兼容：W2 旧库未对 message 做 trim()，仅在无 messageScope 的原样重放时匹配旧未裁剪意图
+  const legacyRawIntentStr =
+    input.messageScope === undefined &&
+    typeof input.message === 'string' &&
+    normalizedMessage !== undefined &&
+    input.message !== normalizedMessage
+      ? canonicalIntent({
+          action: 'resume',
+          caseId,
+          ...(input.next !== undefined ? { next: input.next } : {}),
+          message: input.message,
+          ...(input.extraRuns !== undefined ? { extraRuns: input.extraRuns } : {}),
+          ...(input.targetMembers !== undefined ? { targetMembers: [...input.targetMembers] } : {}),
+        })
+      : undefined;
 
   return runImmediateTransaction(db, () => {
     // 1. 幂等重放先于 revision 校验（覆盖含 publish 在内的全部 resume 意图）
@@ -122,7 +181,14 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
 
     if (existing) {
       const payload = parseJsonObject(existing.payload_json);
-      if (payload['action'] !== 'resume' || payload['canonicalIntent'] !== intentStr) {
+      const isLegacyUntrimmedReplay =
+        legacyRawIntentStr !== undefined &&
+        payload['messageScope'] === undefined &&
+        payload['canonicalIntent'] === legacyRawIntentStr;
+      if (
+        payload['action'] !== 'resume' ||
+        (payload['canonicalIntent'] !== intentStr && !isLegacyUntrimmedReplay)
+      ) {
         throw new ContractError(ERROR_CODES.REQUEST_CONFLICT, `request_id=${requestId} 已存在但 resume 意图不一致。`, {
           reason: 'idempotency_mismatch',
         });
@@ -140,6 +206,8 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
         waitId: String(r['waitId'] ?? `${existing.case_id}.s${existing.segment}`),
         extraRuns: Number(r['extraRuns'] ?? 0),
         next: (r['next'] as ResumeNextAction) ?? 'continue',
+        ...(typeof r['directivePostId'] === 'number' ? { directivePostId: r['directivePostId'] } : {}),
+        ...(isResumeMessageScope(r['messageScope']) ? { messageScope: r['messageScope'] } : {}),
         ...(typeof r['reason'] === 'string' && r['reason'].length > 0 ? { reason: r['reason'] } : {}),
         plan: r['plan'] as ResolvedResumePlan,
         ...(Array.isArray(r['runIds']) ? { runIds: r['runIds'] as string[] } : {}),
@@ -307,7 +375,8 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       incompleteBlindSolicit,
       next: input.next,
       targetMembers: input.targetMembers,
-      message: input.message,
+      message: normalizedMessage,
+      messageScope: input.messageScope,
       lastDelivery,
       validGatherForCurrentV,
       lastFailedReviewMembers,
@@ -439,13 +508,40 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
        WHERE id = ?`,
     ).run(nextRevision, nextSegment, nextRemaining, serializeReturnHolds(nextHolds), now, caseId);
 
-    // 若调用方提供单事务预留构建器，在同一 BEGIN IMMEDIATE 内原子预留后继 Run（锁冲突/预算不足整笔回滚，零 revision/segment 污染）
+    // 3a. 同事务先写入 control(resume) 帖确立唯一事实源并获取 directivePostId（任何后续预留失败整笔回滚，零孤立控制帖）
+    const controlPayload = {
+      action: 'resume' as const,
+      canonicalIntent: intentStr,
+      ...(normalizedMessage !== undefined
+        ? {
+            message: normalizedMessage,
+            ...(resolvedPlan.messageScope !== undefined
+              ? { messageScope: resolvedPlan.messageScope }
+              : {}),
+          }
+        : {}),
+      ...(normalizedReason ? { reason: normalizedReason } : {}),
+      plan: resolvedPlan,
+    };
+    const controlInsert = db
+      .prepare(
+        `INSERT INTO posts (
+           case_id, segment, kind, from_member, to_members_json,
+           ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
+         ) VALUES (?, ?, 'control', NULL, NULL, NULL, NULL, ?, ?, '{}', ?)`,
+      )
+      .run(caseId, nextSegment, requestId, JSON.stringify(controlPayload), now);
+    const controlPostId = Number(controlInsert.lastInsertRowid);
+    const directivePostId = normalizedMessage !== undefined ? controlPostId : undefined;
+
+    // 3b. 同事务预留后继 Run（仅在 input 存 directivePostId；原 Q 补卷严禁抢占 trigger_post_id；锁冲突/预算不足整笔回滚）
     let reservedRunIds: readonly string[] | undefined;
     if (input.buildReserveInput) {
       const reserveInput = input.buildReserveInput({
         caseId,
         segment: nextSegment,
         plan: resolvedPlan,
+        ...(directivePostId !== undefined ? { directivePostId } : {}),
       });
       if (reserveInput) {
         const reserved = reserveCaseRunsInCurrentTx(
@@ -469,6 +565,7 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       }
     }
 
+    // 3c. 回填控制帖权威 receipt_json
     const receipt = {
       accepted: true as const,
       requestId,
@@ -482,28 +579,17 @@ export function resumeCaseTx(db: SqliteDatabaseLike, input: ResumeCaseInput): Re
       extraRuns: resolvedPlan.extraRuns,
       next: resolvedPlan.next,
       plan: resolvedPlan,
+      ...(directivePostId !== undefined ? { directivePostId } : {}),
+      ...(resolvedPlan.messageScope !== undefined
+        ? { messageScope: resolvedPlan.messageScope }
+        : {}),
       ...(normalizedReason ? { reason: normalizedReason } : {}),
       ...(reservedRunIds !== undefined ? { runIds: reservedRunIds } : {}),
     };
 
-    db.prepare(
-      `INSERT INTO posts (
-         case_id, segment, kind, from_member, to_members_json,
-         ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-       ) VALUES (?, ?, 'control', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
-    ).run(
-      caseId,
-      nextSegment,
-      requestId,
-      JSON.stringify({
-        action: 'resume',
-        canonicalIntent: intentStr,
-        ...(input.message ? { message: input.message } : {}),
-        ...(normalizedReason ? { reason: normalizedReason } : {}),
-        plan: resolvedPlan,
-      }),
+    db.prepare(`UPDATE posts SET receipt_json = ? WHERE id = ?`).run(
       JSON.stringify(receipt),
-      now,
+      controlPostId,
     );
 
     return { ...receipt, replayed: false };

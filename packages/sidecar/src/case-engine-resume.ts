@@ -67,17 +67,17 @@ export function findPreviousEffectiveFrozenDelivery(
   };
 }
 
-/** 消费 Store 确认的 ResolvedResumePlan 构造单事务后继预留入参。 */
+/** 消费 Store 确认的 ResolvedResumePlan 构造单事务后继预留入参（Run 仅存 directivePostId，不拷贝大段正文）。 */
 export function buildReserveInputForResumePlan(params: {
   readonly store: StoreHandle;
   readonly instanceId: string;
   readonly caseId: string;
   readonly segment: number;
   readonly plan: ResolvedResumePlan;
-  readonly message?: string;
+  readonly directivePostId?: number;
   readonly worktreesDir?: string;
 }): ReserveCaseRunsInput {
-  const { store, instanceId, caseId, segment, plan, message, worktreesDir } = params;
+  const { store, instanceId, caseId, segment, plan, directivePostId, worktreesDir } = params;
   const caseDetail = store.queryCaseDetailAllPosts(caseId, { viewer: 'internal_gather' })!;
   const compiled = compilePlanFromCaseDetail(caseDetail);
   const memberById = new Map(compiled.members.map((m) => [m.id, m]));
@@ -157,7 +157,6 @@ export function buildReserveInputForResumePlan(params: {
         ...(plan.deliveryPostId ? { deliveryPostId: plan.deliveryPostId } : {}),
         ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
         ...(plan.round !== undefined ? { round: plan.round } : {}),
-        ...(message ? { message } : {}),
       }
     : isConsultOpenSolicit
       ? {
@@ -165,7 +164,6 @@ export function buildReserveInputForResumePlan(params: {
           resumeKind: plan.kind,
           stage,
           independentReview: false,
-          ...(message ? { message } : {}),
         }
       : {
           kind: 'resume_turn',
@@ -174,7 +172,6 @@ export function buildReserveInputForResumePlan(params: {
           independentReview: false,
           ...(plan.cycle !== undefined ? { cycle: plan.cycle } : {}),
           ...(plan.round !== undefined ? { round: plan.round } : {}),
-          ...(message ? { message } : {}),
         };
 
   const runs: ReserveRunSpec[] = plan.targetMembers.map((memberId) => {
@@ -220,7 +217,7 @@ export function buildReserveInputForResumePlan(params: {
         brief: compiled.brief,
         resumeKind: plan.kind,
         ...(isBlindSalonRetry ? { explicitReviewRetry: true } : {}),
-        ...(message ? { resumeMessage: message } : {}),
+        ...(directivePostId !== undefined ? { directivePostId } : {}),
         ...(plan.consumeReturnHoldAskPostId ? { askPostId: plan.consumeReturnHoldAskPostId } : {}),
       },
       priorFallbackSessionKey: priorKeys?.sessionKey,

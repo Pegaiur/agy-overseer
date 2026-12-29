@@ -32,6 +32,10 @@ import type { StoreHandle } from '@ovsr/store';
 import { compilePlanFromCaseDetail } from './case-advance.ts';
 import { buildMultiMemberPromptBundle } from './case-prompt.ts';
 import {
+  injectBriefDirectivesIntoSections,
+  resolveCoordinatorDirectivesForTurn,
+} from './case-prompt-directives.ts';
+import {
   writeFrozenReportArtifact,
   type RunArtifactWriter,
 } from './engine-helpers.ts';
@@ -398,6 +402,7 @@ export function prepareSingleDispatchPromptContext(params: {
   readonly caseId: string;
   readonly segment: number;
   readonly brief: string;
+  readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly entryPaths?: readonly string[];
   readonly imagePaths?: readonly string[];
@@ -406,7 +411,7 @@ export function prepareSingleDispatchPromptContext(params: {
   readonly access?: RunAccess;
   readonly workspaceAnchor?: WorkspaceCoordAnchor;
 }): PreparedSinglePromptContext {
-  const caseDetail = params.store.queryCaseDetail(params.caseId);
+  const caseDetail = params.store.queryCaseDetailAllPosts(params.caseId, { viewer: 'external' });
   const config = caseDetail?.config ?? {};
 
   const configEntryPaths = readStringArray(config['entryPaths']);
@@ -434,17 +439,22 @@ export function prepareSingleDispatchPromptContext(params: {
     ...(params.access ? { access: params.access } : {}),
   });
 
-  const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
-  const resumeBlock =
-    typeof params.resumeMessage === 'string' && params.resumeMessage.trim().length > 0
-      ? `[协调者补充指令]\n${params.resumeMessage.trim()}`
-      : '';
-  // wrappedCase 已包含 [委托简报]，首轮不再重复拼接整段 params.brief
+  const directiveRes = resolveCoordinatorDirectivesForTurn({
+    posts: caseDetail?.posts ?? [],
+    runDirectivePostId: params.directivePostId,
+    legacyResumeMessage: params.resumeMessage,
+    isBlindTurn: false,
+    historyVisibility: 'required_only',
+  });
+  const sectionsWithBrief = injectBriefDirectivesIntoSections(
+    prepared.sections,
+    directiveRes.briefSection,
+  );
+  const wrappedCase = wrapSourceContextSections(sectionsWithBrief, prepared.mode);
   const tailInstruction =
-    resumeBlock ||
+    directiveRes.instructionSection ||
     (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
-  const bodyParts = [wrappedCase, tailInstruction].filter((s) => s.length > 0);
-  const rawPrompt = bodyParts.join('\n\n');
+  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
   const images: readonly ImageAttachmentSpec[] | undefined =
     effectiveImagePaths && effectiveImagePaths.length > 0
       ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
@@ -453,7 +463,12 @@ export function prepareSingleDispatchPromptContext(params: {
   return {
     rawPrompt,
     caseContextEmbeddedInRawPrompt: true,
-    pendingDeliveryMeta: prepared.pendingDeliveryMeta,
+    pendingDeliveryMeta: {
+      ...prepared.pendingDeliveryMeta,
+      ...(directiveRes.deliveredDirectivePostIds.length > 0
+        ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
+        : {}),
+    },
     ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
     ...(effectiveScope ? { scope: effectiveScope } : {}),
     ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
@@ -759,6 +774,7 @@ export async function prepareRunBeforeDriverStart(params: {
       caseId: effectiveReq.caseId,
       segment: effectiveReq.segment,
       brief: effectiveReq.brief,
+      directivePostId: effectiveReq.directivePostId,
       resumeMessage: effectiveReq.resumeMessage,
       entryPaths: effectiveReq.entryPaths,
       imagePaths: effectiveReq.imagePaths,

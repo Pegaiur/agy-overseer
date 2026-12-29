@@ -363,14 +363,14 @@ export class CaseEngine {
   resumeCase(input: ResumeCaseInput): ResumeCaseResult & { readonly runIds?: readonly string[] } {
     const resumed = this.#store.resumeCase({
       ...input,
-      buildReserveInput: ({ caseId, segment, plan }) =>
+      buildReserveInput: ({ caseId, segment, plan, directivePostId }) =>
         buildReserveInputForResumePlan({
           store: this.#store,
           instanceId: this.#instanceId,
           caseId,
           segment,
           plan,
-          message: input.message,
+          directivePostId,
           worktreesDir: this.#worktreesDir,
         }),
     });

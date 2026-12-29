@@ -256,12 +256,29 @@ export function deriveSalonConsensusMatrix(
         ? '已结案（无公开轮）'
         : `公开第 ${currentRound} 轮`;
 
-  // 2. 提取公开 salon_turn 回复历史并复用 protocol#reconstructSalonRoundVotes（绝不把 salon_blind 计入共识票）
+  // 2. 提取公开 salon_turn 回复历史并复用 protocol#reconstructSalonRoundVotes（绝不把 salon_blind 计入共识票；public/brief 新裁决构成清票屏障）
   const history: SalonRoundReplyRecord[] = [];
   const currentRoundSpokenBySeat = new Set<string>();
   const publicSpeechCountBySeat = new Map<string, number>();
 
   for (const post of full.posts) {
+    if (post.kind === 'control' && post.payload['action'] === 'resume') {
+      const msg = post.payload['message'];
+      const planObj = asRecordObj(post.payload['plan']);
+      const scope = post.payload['messageScope'] ?? planObj?.['messageScope'];
+      if (typeof msg === 'string' && msg.trim().length > 0 && (scope === 'public' || scope === 'brief')) {
+        history.push({
+          postId: post.id,
+          segment: post.segment,
+          memberId: '',
+          stage: 'salon_turn',
+          round: 0,
+          explicitComplete: false,
+          voteBarrier: true,
+        });
+      }
+      continue;
+    }
     const fromMember = post.fromMember;
     if (
       fromMember &&
@@ -286,6 +303,8 @@ export function deriveSalonConsensusMatrix(
     // 跳过 ask_human 暂停回复，保留同轮跨 segment 恢复前已投出的显式 complete 票
     if (isAskHuman) continue;
     history.push({
+      postId: post.id,
+      segment: post.segment,
       memberId: fromMember,
       stage: 'salon_turn',
       round,
@@ -300,7 +319,20 @@ export function deriveSalonConsensusMatrix(
         votedSeatSet.add(id);
       }
     } else {
+      let latestBarrierSeg: number | null = null;
       for (const item of history) {
+        if (item.voteBarrier === true && typeof item.segment === 'number' && item.segment > 0) {
+          latestBarrierSeg = latestBarrierSeg === null ? item.segment : Math.max(latestBarrierSeg, item.segment);
+        }
+      }
+      for (const item of history) {
+        if (item.voteBarrier === true) {
+          votedSeatSet.clear();
+          continue;
+        }
+        if (latestBarrierSeg !== null && typeof item.segment === 'number' && item.segment < latestBarrierSeg) {
+          continue;
+        }
         if (item.round === currentRound && item.explicitComplete && participantSet.has(item.memberId)) {
           votedSeatSet.add(item.memberId);
         }

@@ -141,6 +141,7 @@ export interface LaunchRunRequest {
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly isMultiMember?: boolean;
   readonly inlinePeerActive?: boolean;
@@ -178,6 +179,7 @@ export interface StartSingleCaseLaunchMeta {
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
+  readonly directivePostId?: number;
   readonly resumeMessage?: string;
   readonly isMultiMember?: boolean;
   readonly inlinePeerActive?: boolean;

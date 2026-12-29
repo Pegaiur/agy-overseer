@@ -13,6 +13,7 @@ import {
   extractActorConversationId,
   extractReuseWorkspaceId,
   isLegacyCompatibleCanonicalIntent,
+  isResumeMessageScope,
   resolveEffectiveWorkspaceOption,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
@@ -21,6 +22,7 @@ import {
   type DriverRegistryPort,
   type RawCaseMemberInput,
   type RawCasePlanInput,
+  type ResumeMessageScope,
   type ResumeNextAction,
   type WorkerExecutionSnapshot,
   type WorkspaceKind,
@@ -664,6 +666,7 @@ const RESUME_CASE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'expectedRevision',
   'next',
   'message',
+  'messageScope',
   'extraRuns',
   'targetMembers',
   'reason',
@@ -675,6 +678,7 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   readonly expectedRevision: number;
   readonly next?: ResumeNextAction;
   readonly message?: string;
+  readonly messageScope?: ResumeMessageScope;
   readonly extraRuns?: number;
   readonly targetMembers?: readonly string[];
   readonly reason?: string;
@@ -697,12 +701,36 @@ export function parseResumeCaseInput(input: Record<string, unknown>): {
   if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case resume 必须提供 expectedRevision >= 1。');
   }
+  let message: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(input, 'message') && input['message'] !== undefined) {
+    if (typeof input['message'] !== 'string') {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'resume.message 必须为字符串。', {
+        reason: 'invalid_message',
+      });
+    }
+    message = input['message'];
+  }
+  let messageScope: ResumeMessageScope | undefined;
+  if (
+    Object.prototype.hasOwnProperty.call(input, 'messageScope') &&
+    input['messageScope'] !== undefined
+  ) {
+    if (!isResumeMessageScope(input['messageScope'])) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        '无效的 resume.messageScope（仅允许 turn / public / brief）。',
+        { reason: 'invalid_message_scope' },
+      );
+    }
+    messageScope = input['messageScope'];
+  }
   return {
     requestId,
     caseId,
     expectedRevision,
     next: asOptStr(input['next']) as ResumeNextAction | undefined,
-    message: typeof input['message'] === 'string' ? input['message'] : undefined,
+    ...(message !== undefined ? { message } : {}),
+    ...(messageScope !== undefined ? { messageScope } : {}),
     extraRuns: asOptNum(input['extraRuns']),
     targetMembers: asOptStrArr(input['targetMembers']),
     reason: asOptStr(input['reason']),

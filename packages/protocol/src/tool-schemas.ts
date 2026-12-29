@@ -286,6 +286,12 @@ export const CASE_RESUME_PROPERTIES = Object.freeze({
       '显式恢复方向：continue 续推/缺卷原 Q 补跑、retry 重试当前写阶段（仅限 write_delivery_unverified）、review 重开盲审、rework 原树返工、publish 局部公开盲卷。',
   }),
   message: Object.freeze({ type: 'string', minLength: 1, maxLength: 16384, description: '补充给下一轮成员的指令正文。' }),
+  messageScope: Object.freeze({
+    type: 'string',
+    enum: ['turn', 'public', 'brief'],
+    description:
+      '协调者指令作用域（仅在提供 message 时允许传入，next="publish" 禁传）：turn 仅本轮直接唤醒成员可见；public 投递给后续非盲公开链全部合资格席位（盲审与 self_only 禁传，salon 公开轮触发清旧票屏障）；brief 作为中性共同约束附加段进入新开阶段含新建盲审（不覆写 cases.brief、不污染既有盲审补卷）。省略时 salon 公开轮与非 salon 无定向非盲恢复默认 public，answer_human/定向/盲审恢复默认 turn。',
+  }),
   extraRuns: Object.freeze({ type: 'integer', minimum: 0, maximum: 32, description: '可选追加运行预算（0..32）。' }),
   targetMembers: Object.freeze({
     type: 'array',

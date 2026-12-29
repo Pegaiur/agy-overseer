@@ -23,6 +23,7 @@ import {
 import {
   extractLastSalonSeatIndex,
   extractSalonHistory,
+  extractSalonVoteBarrier,
 } from './case-advance-history.ts';
 import { planGatherStageAdvance } from './case-advance-gather.ts';
 import {
@@ -455,6 +456,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       const fresh = ctx.store.queryCaseDetailAllPosts(txCtx.caseId, { viewer: 'internal_gather' })!;
       const priorPosts = fresh.posts.filter((p) => p.id !== txCtx.replyPostId);
       const historyWithoutCurrent = extractSalonHistory(priorPosts);
+      const voteBarrier = extractSalonVoteBarrier(priorPosts);
       const lastSeatIndex = extractLastSalonSeatIndex(priorPosts, ctx.plan.participants);
       const decision = decideSalonTurn({
         plan: ctx.plan,
@@ -464,6 +466,9 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         ...(lastSeatIndex !== undefined ? { lastSeatIndex } : {}),
         parsedAction: ctx.parsedAction,
         historyInRound: historyWithoutCurrent,
+        ...(voteBarrier !== null
+          ? { voteBarrierPostId: voteBarrier.postId, voteBarrierSegment: voteBarrier.segment }
+          : {}),
         sourceRunId: ctx.runDetail.runId,
       });
 

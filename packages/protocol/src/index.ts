@@ -340,6 +340,11 @@ export {
 } from './protocol-decisions.ts';
 
 export {
+  RESUME_MESSAGE_MAX_CHARS,
+  RESUME_MESSAGE_SCOPES,
+  isBlindResumePlan,
+  isResumeMessageScope,
+  resolveResumeMessageScope,
   resolveResumePlan,
   type BlockingBlindProjection,
   type BlockingBlindStateKind,
@@ -348,6 +353,7 @@ export {
   type PendingReturnHoldHint,
   type ResolveResumePlanInput,
   type ResolvedResumePlan,
+  type ResumeMessageScope,
   type ResumeNextAction,
   type ResumePlanKind,
   type SalonResumeHint,

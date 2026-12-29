@@ -254,6 +254,11 @@ export function buildLaunchRequestForStoredRun(params: {
     model: member.model ?? optMetaStr('model'),
     thoughtLevel: member.thoughtLevel ?? optMetaStr('thoughtLevel'),
     mode: member.mode ?? optMetaStr('mode'),
+    ...(typeof runDetail.input['directivePostId'] === 'number' &&
+    Number.isSafeInteger(runDetail.input['directivePostId']) &&
+    runDetail.input['directivePostId'] >= 1
+      ? { directivePostId: runDetail.input['directivePostId'] as number }
+      : {}),
     resumeMessage:
       typeof runDetail.input['resumeMessage'] === 'string'
         ? runDetail.input['resumeMessage']

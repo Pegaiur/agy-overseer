@@ -7,10 +7,12 @@ import {
   MAX_CASE_RUNS,
   QUERY_ALL_KEYS,
   QUERY_VIEW_LIMIT_BOUNDS,
+  RESUME_MESSAGE_MAX_CHARS,
   assertOptionalConversationId,
   findDisallowedQueryKeys,
   inferDispatchDefaultPurpose,
   isQueryViewName,
+  isResumeMessageScope,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
@@ -314,6 +316,7 @@ const CASE_KEYS = new Set([
   'conversationId',
   'next',
   'message',
+  'messageScope',
   'extraRuns',
   'targetMembers',
   'summary',
@@ -324,7 +327,7 @@ const CASE_KEYS = new Set([
 
 const CASE_PAUSE_KEYS = new Set(['action', 'requestId', 'caseId', 'expectedRevision', 'reason']);
 const CASE_RESUME_KEYS = new Set([
-  'action', 'requestId', 'caseId', 'expectedRevision', 'next', 'message', 'extraRuns', 'targetMembers', 'reason',
+  'action', 'requestId', 'caseId', 'expectedRevision', 'next', 'message', 'messageScope', 'extraRuns', 'targetMembers', 'reason',
 ]);
 const CASE_CLOSE_KEYS = new Set([
   'action', 'requestId', 'caseId', 'expectedRevision', 'reason', 'summary', 'acceptVersion', 'reviewId',
@@ -333,7 +336,7 @@ const CASE_RELEASE_KEYS = new Set([
   'action', 'requestId', 'caseId', 'runId', 'workspaceId', 'expectedRevision', 'confirmedStopped', 'reason', 'note',
 ]);
 const CASE_START_FORBIDDEN_KEYS = new Set([
-  'caseId', 'runId', 'expectedRevision', 'confirmedStopped', 'next', 'message', 'extraRuns', 'targetMembers', 'summary', 'acceptVersion', 'reviewId', 'note',
+  'caseId', 'runId', 'expectedRevision', 'confirmedStopped', 'next', 'message', 'messageScope', 'extraRuns', 'targetMembers', 'summary', 'acceptVersion', 'reviewId', 'note',
 ]);
 
 const VALID_CASE_ACTIONS = new Set(['start', 'pause', 'resume', 'close', 'release']);
@@ -563,9 +566,37 @@ export function validateCaseInput(raw: unknown): Record<string, unknown> {
       throw new InvalidParamsError(`无效的 resume.next：${next}`);
     }
     if (obj['message'] !== undefined) {
-      if (typeof obj['message'] !== 'string' || obj['message'].length < 1 || obj['message'].length > 16384) {
-        throw new InvalidParamsError('resume.message 长度必须为 1–16384 字符。');
+      if (
+        typeof obj['message'] !== 'string' ||
+        obj['message'].length < 1 ||
+        obj['message'].length > RESUME_MESSAGE_MAX_CHARS ||
+        obj['message'].trim().length === 0
+      ) {
+        throw new InvalidParamsError(
+          `resume.message 长度必须为 1–${RESUME_MESSAGE_MAX_CHARS} 字符且不能为空白。`,
+          { code: ERROR_CODES.INVALID_INPUT, reason: 'invalid_message' },
+        );
       }
+    }
+    if (obj['messageScope'] !== undefined) {
+      if (!isResumeMessageScope(obj['messageScope'])) {
+        throw new InvalidParamsError('无效的 resume.messageScope（仅允许 turn / public / brief）。', {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'invalid_message_scope',
+        });
+      }
+      if (obj['message'] === undefined) {
+        throw new InvalidParamsError('未提供 resume.message 时禁止传入 messageScope。', {
+          code: ERROR_CODES.INVALID_INPUT,
+          reason: 'message_scope_requires_message',
+        });
+      }
+    }
+    if (next === 'publish' && (obj['message'] !== undefined || obj['messageScope'] !== undefined)) {
+      throw new InvalidParamsError(
+        'next="publish" 仅用于公开广播既有盲审答卷，禁止传入 message 或 messageScope。',
+        { code: ERROR_CODES.INVALID_INPUT, reason: 'publish_forbids_message' },
+      );
     }
     if (obj['extraRuns'] !== undefined) {
       assertOptionalPositiveInt(obj['extraRuns'], 'extraRuns', 0, 32);

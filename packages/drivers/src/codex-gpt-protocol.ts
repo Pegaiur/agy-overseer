@@ -97,6 +97,7 @@ export const CODEX_RESERVED_BINDING_KEYS: ReadonlySet<string> = new Set([
 /** 额外禁止经 sessionMeta 早写泄漏的投递记账键（与 11 保留键一并屏蔽）。 */
 const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredReplyPostIds',
+  'deliveredDirectivePostIds',
   'deliveredEntryPaths',
   'deliveredPeerGuide',
   'deliveredOmittedImagePaths',

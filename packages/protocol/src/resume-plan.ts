@@ -4,6 +4,12 @@ import { ContractError, ERROR_CODES } from './errors.ts';
 import type { TurnStage } from './turn-context.ts';
 import { computeTurnBudgetRequirement } from './turn-spec.ts';
 import {
+  RESUME_MESSAGE_MAX_CHARS,
+  isResumeMessageScope,
+  resolveResumeMessageScope,
+  type ResumeMessageScope,
+} from './resume-message-scope.ts';
+import {
   canContinueWrite,
   isBlindOrMultiAskHuman,
   normalizeTargetMembers,
@@ -17,6 +23,15 @@ import {
   type ResolvedResumePlan,
   type ResumeNextAction,
 } from './resume-plan-helpers.ts';
+
+export {
+  RESUME_MESSAGE_MAX_CHARS,
+  RESUME_MESSAGE_SCOPES,
+  isBlindResumePlan,
+  isResumeMessageScope,
+  resolveResumeMessageScope,
+  type ResumeMessageScope,
+} from './resume-message-scope.ts';
 
 export type {
   BlockingBlindProjection,
@@ -161,7 +176,11 @@ function assertResumePlanBudget(
 
 /** 唯一恢复规划函数：Store 控制事务内调用并落盘确认计划，Sidecar 消费已确认计划。 */
 export function resolveResumePlan(input: ResolveResumePlanInput): ResolvedResumePlan {
-  return assertResumePlanBudget(input, resolveResumePlanCore(input));
+  const core = resolveResumePlanCore(input);
+  const messageScope = resolveResumeMessageScope(input, core);
+  const withScope: ResolvedResumePlan =
+    messageScope !== undefined ? { ...core, messageScope } : core;
+  return assertResumePlanBudget(input, withScope);
 }
 
 function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePlan {
@@ -188,10 +207,39 @@ function resolveResumePlanCore(input: ResolveResumePlanInput): ResolvedResumePla
       reason: 'invalid_extra_runs',
     });
   }
-  if (input.message !== undefined && (typeof input.message !== 'string' || input.message.length < 1 || input.message.length > 16384)) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'resume.message 长度必须为 1–16384 字符。', {
-      reason: 'invalid_message',
-    });
+  if (
+    input.message !== undefined &&
+    (typeof input.message !== 'string' ||
+      input.message.length < 1 ||
+      input.message.length > RESUME_MESSAGE_MAX_CHARS ||
+      input.message.trim().length === 0)
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `resume.message 长度必须为 1–${RESUME_MESSAGE_MAX_CHARS} 字符且不能为空白。`,
+      { reason: 'invalid_message' },
+    );
+  }
+  if (input.messageScope !== undefined && !isResumeMessageScope(input.messageScope)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '无效的 resume.messageScope（仅允许 turn / public / brief）。',
+      { reason: 'invalid_message_scope' },
+    );
+  }
+  if (input.message === undefined && input.messageScope !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      '未提供 resume.message 时禁止传入 messageScope。',
+      { reason: 'message_scope_requires_message' },
+    );
+  }
+  if (input.next === 'publish' && (input.message !== undefined || input.messageScope !== undefined)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'next="publish" 仅用于公开广播既有盲审答卷，禁止传入 message 或 messageScope。',
+      { reason: 'publish_forbids_message' },
+    );
   }
 
   const targets = normalizeTargetMembers(input.targetMembers, input.plan);

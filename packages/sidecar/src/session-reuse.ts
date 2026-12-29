@@ -60,6 +60,7 @@ export interface SessionReusePlan {
 export interface ResumeDeltaChain {
   readonly chainRunIds: ReadonlySet<string>;
   readonly seenReplyPostIds: ReadonlySet<number>;
+  readonly deliveredDirectivePostIds: ReadonlySet<number>;
   readonly deliveredSourceKeys: ReadonlySet<string>;
   readonly previouslyDeliveredEntryPaths?: readonly string[];
   readonly previouslyDeliveredOmittedImagePaths?: readonly string[];
@@ -608,6 +609,7 @@ export function collectResumeDeltaChain(params: {
   const { store, memberId, resumedFromRunId, allReplies } = params;
   const chainRunIds = new Set<string>();
   const seenReplyPostIds = new Set<number>();
+  const deliveredDirectivePostIds = new Set<number>();
   const deliveredSourceKeys = new Set<string>();
   let previouslyDeliveredEntryPaths: readonly string[] | undefined;
   let previouslyDeliveredOmittedImagePaths: readonly string[] | undefined;
@@ -626,6 +628,13 @@ export function collectResumeDeltaChain(params: {
       for (const id of b['deliveredReplyPostIds']) {
         if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
           seenReplyPostIds.add(id);
+        }
+      }
+    }
+    if (Array.isArray(b['deliveredDirectivePostIds'])) {
+      for (const id of b['deliveredDirectivePostIds']) {
+        if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+          deliveredDirectivePostIds.add(id);
         }
       }
     }
@@ -683,6 +692,7 @@ export function collectResumeDeltaChain(params: {
   return {
     chainRunIds,
     seenReplyPostIds,
+    deliveredDirectivePostIds,
     deliveredSourceKeys,
     ...(previouslyDeliveredEntryPaths ? { previouslyDeliveredEntryPaths } : {}),
     ...(previouslyDeliveredOmittedImagePaths ? { previouslyDeliveredOmittedImagePaths } : {}),

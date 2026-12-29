@@ -82,7 +82,7 @@
   - **依赖**：W1。
   - **独立验收**：4 模板既有状态转移、写权边界、配对预算与历史 `65..100` 重放回归全绿。
 
-- [ ] **W3 · 一等协调者指令（`directivePostId` + 三态 `messageScope`）**
+- [x] **W3 · 一等协调者指令（`directivePostId` + 三态 `messageScope`）**
   - **范围**：
     - 重排 `packages/store/src/writes-resume.ts` 同事务先落 `control(resume)` 得唯一 `directivePostId` → 预留 Run 仅存 `directivePostId`（原 Q 补卷绝不抢占 `trigger_post_id`，读兼容历史 `resumeMessage`）→ 回填回执；
     - 在 `packages/protocol/src/resume-plan.ts`、`packages/mcp/src/validation.ts`、`packages/protocol/src/tools.ts` 增加 `messageScope?: 'turn' | 'public' | 'brief'` 校验与默认推导（无 `message` 禁传 `messageScope`、`publish` 拒收 `message`/`messageScope`、盲审/`self_only` 拒收 `public`、`brief` 不覆写 `cases.brief`）；

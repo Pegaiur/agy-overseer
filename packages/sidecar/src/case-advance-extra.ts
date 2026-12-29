@@ -371,8 +371,6 @@ export function planAskReplyAdvance(
   const originCycle = typeof ap['cycle'] === 'number' ? ap['cycle'] : tc.cycle;
   const originRound = typeof ap['round'] === 'number' ? ap['round'] : tc.round;
   const originRunDetail = askPost.sourceRunId ? ctx.store.queryRunDetail(askPost.sourceRunId, 'internal_gather') : null;
-  const originResumeMessage =
-    typeof originRunDetail?.input['resumeMessage'] === 'string' ? originRunDetail.input['resumeMessage'] : undefined;
   const originResumeKind =
     typeof originRunDetail?.input['resumeKind'] === 'string' ? originRunDetail.input['resumeKind'] : undefined;
   const originSolicitPost = originSolicitPostId ? fresh.posts.find((p) => p.id === originSolicitPostId) : undefined;
@@ -415,7 +413,6 @@ export function planAskReplyAdvance(
     baseInputPayload: {
       askPostId,
       ...(originSolicitPostId ? { originSolicitPostId } : {}),
-      ...(originResumeMessage ? { resumeMessage: originResumeMessage } : {}),
       ...(originResumeKind ? { resumeKind: originResumeKind } : {}),
       brief: ctx.plan.brief,
     },

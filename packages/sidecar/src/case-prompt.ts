@@ -21,6 +21,11 @@ import {
 } from '@ovsr/drivers';
 import type { PostView, StoreHandle } from '@ovsr/store';
 import {
+  injectBriefDirectivesIntoSections,
+  readRunDirectivePostId,
+  resolveCoordinatorDirectivesForTurn,
+} from './case-prompt-directives.ts';
+import {
   asObj,
   collectVisibleRepliesForTurn,
   findDeliveryForReview,
@@ -396,9 +401,33 @@ export function buildMultiMemberPromptBundle(params: {
       : {}),
   });
 
-  const wrappedCase = wrapSourceContextSections(prepared.sections, prepared.mode);
+  const runDirectivePostId = readRunDirectivePostId(runInput);
+  const legacyResumeMessage =
+    typeof runInput['resumeMessage'] === 'string' ? runInput['resumeMessage'] : undefined;
+  const directiveSolicitPostId =
+    turnContext?.solicitPostId ??
+    (typeof runInput['originSolicitPostId'] === 'number'
+      ? (runInput['originSolicitPostId'] as number)
+      : runDetail?.triggerPostId ?? undefined);
+  const directiveRes = resolveCoordinatorDirectivesForTurn({
+    posts: caseDetail?.posts ?? [],
+    runDirectivePostId,
+    legacyResumeMessage,
+    isBlindTurn: isFormalBlind,
+    historyVisibility,
+    isInlineChild,
+    via,
+    solicitPostId: directiveSolicitPostId,
+    deliveredDirectivePostIds: deltaChain?.deliveredDirectivePostIds,
+  });
 
-  // 构造本回合具体任务指令（ask_reply / handover / resume message / 首轮简短导语，避免与 wrappedCase 重复注入整段简报）
+  const sectionsWithBrief = injectBriefDirectivesIntoSections(
+    prepared.sections,
+    directiveRes.briefSection,
+  );
+  const wrappedCase = wrapSourceContextSections(sectionsWithBrief, prepared.mode);
+
+  // 构造本回合具体任务指令（ask_reply / handover / 一等协调者指令 / 历史 resumeMessage 兜底 / 首轮简短导语）
   const singleLineTitle =
     isAskReply && !isFormalBlind ? sanitizeSingleLineTitle(caseDetail?.title) : null;
   const instructionParts: string[] = [
@@ -409,11 +438,15 @@ export function buildMultiMemberPromptBundle(params: {
     const refs = readStringArray(runInput['refs']);
     if (refs) instructionParts.push(`[相关引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
   } else if (via === 'handover' && typeof runInput['nextStep'] === 'string') {
+    // 独立追加本轮合资格协调者指令（如 public 裁决），保证送达记账与实际渲染严格一致
+    if (directiveRes.instructionSection) {
+      instructionParts.push(directiveRes.instructionSection);
+    }
     instructionParts.push(`[交接指令]\n${runInput['nextStep']}`);
     const refs = readStringArray(runInput['refs']);
     if (refs) instructionParts.push(`[交接引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
-  } else if (typeof runInput['resumeMessage'] === 'string' && runInput['resumeMessage'].trim().length > 0) {
-    instructionParts.push(`[协调者补充指令]\n${runInput['resumeMessage'].trim()}`);
+  } else if (directiveRes.instructionSection) {
+    instructionParts.push(directiveRes.instructionSection);
   } else if (isDelta) {
     if (effectiveAccess === 'read') {
       instructionParts.push(
@@ -460,6 +493,9 @@ export function buildMultiMemberPromptBundle(params: {
       : undefined;
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...prepared.pendingDeliveryMeta,
+    ...(directiveRes.deliveredDirectivePostIds.length > 0
+      ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
+      : {}),
     deliveredPeerGuide,
   };
 
