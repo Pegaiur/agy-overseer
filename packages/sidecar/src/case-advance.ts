@@ -11,7 +11,6 @@ import {
 import type { AdvancePlanOutcome } from '@ovsr/store';
 import {
   buildAskPeerReservation,
-  buildHandoverOutcome,
   buildPlannedAdvanceRunSpec,
   buildReplyPayload,
   buildReviewSolicitReservation,
@@ -40,7 +39,6 @@ export {
   extractRunTurnContext,
   parseFullReportOvsrAction,
   type MultiSettlementPlanContext,
-  type PendingHandoverPlan,
 } from './case-advance-helpers.ts';
 
 function planProductionStageAdvance(
@@ -66,9 +64,6 @@ function planProductionStageAdvance(
       const act = ctx.parsedAction.action!;
       if (act.action === 'ask_peer') {
         return buildAskPeerReservation({ ctx, tc, targets: act.to, question: act.question, refs: act.refs });
-      }
-      if (act.action === 'handover') {
-        return buildHandoverOutcome({ ctx, tc, toMemberId: act.to, nextStep: act.nextStep, refs: act.refs });
       }
     }
     if (decision.kind === 'wait') {
@@ -156,9 +151,6 @@ function planProductionStageAdvance(
   }
   if (p.action?.action === 'ask_peer') {
     return buildAskPeerReservation({ ctx, tc, targets: p.action.to, question: p.action.question, refs: p.action.refs });
-  }
-  if (p.action?.action === 'handover') {
-    return buildHandoverOutcome({ ctx, tc, toMemberId: p.action.to, nextStep: p.action.nextStep, refs: p.action.refs });
   }
   if (p.action?.action === 'ask_human') {
     return {
@@ -286,7 +278,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       const isPeerAct =
         ctx.effectiveStatus === 'completed' &&
         ctx.parsedAction.ok &&
-        (ctx.parsedAction.action?.action === 'ask_peer' || ctx.parsedAction.action?.action === 'handover');
+        ctx.parsedAction.action?.action === 'ask_peer';
       return {
         reply: triggerRefId && ctx.effectiveStatus === 'completed' && !isPeerAct ? { refPostId: triggerRefId, payload: replyPayload } : null,
         delivery: null,
@@ -297,11 +289,11 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
 
     const isRework = tc.stage === 'rework';
     const cycle = tc.cycle ?? (isRework ? 1 : 0);
-    // ask_peer / handover 为中间协作动作，严禁将尚未完工的生产回合记为有效交付或推进 current_v
+    // ask_peer 为中间协作动作，严禁将尚未完工的生产回合记为有效交付或推进 current_v
     const isIntermediateProd =
       ctx.effectiveStatus === 'completed' &&
       ctx.parsedAction.ok &&
-      (ctx.parsedAction.action?.action === 'ask_peer' || ctx.parsedAction.action?.action === 'handover');
+      ctx.parsedAction.action?.action === 'ask_peer';
     const deliveryPayload: Record<string, unknown> = {
       runId: ctx.runDetail.runId,
       stage: tc.stage,
@@ -337,15 +329,13 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       ? ctx.caseDetail.posts.find((p) => p.id === solicitPostId)
       : undefined;
 
-    // review_loop 非正式 continue / self_only 或非评审员只读续谈，以及 consult / salon_blind 的 self_only 与非正式续谈：走只读续谈齐卷，绝不替代正式盲审
-    const isSelfOnlyRun = runInput['historyScope'] === 'self_only';
+    // review_loop 非正式 continue 或非评审员只读续谈，以及 consult / salon_blind 的非正式续谈：走只读续谈齐卷，绝不替代正式盲审
     const effectiveResumeKind = resolveRunResumeKind(runInput);
     const isNonBlindReviewResume =
       effectiveResumeKind === 'continue' ||
       (effectiveResumeKind === 'answer_human' && runInput['independentBlind'] !== true);
     const isFormalGather =
-      !isSelfOnlyRun &&
-      ((tc.stage === 'review' &&
+      (tc.stage === 'review' &&
         ctx.caseDetail.template === 'review_loop' &&
         !isNonBlindReviewResume &&
         ctx.plan.reviewers.includes(ctx.runDetail.memberId) &&
@@ -361,13 +351,13 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         solicitPost.payload['kind'] === 'solicit') ||
       (tc.stage === 'salon_blind' &&
         solicitPost?.kind === 'question' &&
-        solicitPost.payload['kind'] === 'solicit'));
+        solicitPost.payload['kind'] === 'solicit');
     if (!isFormalGather) {
       const triggerRefId = resolveReadOnlyBatchTriggerPostId(ctx.runDetail);
       const isPeerAct =
         ctx.effectiveStatus === 'completed' &&
         ctx.parsedAction.ok &&
-        (ctx.parsedAction.action?.action === 'ask_peer' || ctx.parsedAction.action?.action === 'handover');
+        ctx.parsedAction.action?.action === 'ask_peer';
       return {
         reply: triggerRefId && ctx.effectiveStatus === 'completed' && !isPeerAct ? { refPostId: triggerRefId, payload: replyPayload } : null,
         delivery: null,
@@ -385,7 +375,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
     const rawPeerAct =
       ctx.effectiveStatus === 'completed' &&
       ctx.parsedAction.ok &&
-      (ctx.parsedAction.action?.action === 'ask_peer' || ctx.parsedAction.action?.action === 'handover')
+      ctx.parsedAction.action?.action === 'ask_peer'
         ? ctx.parsedAction.action
         : null;
 
@@ -397,7 +387,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         tc,
         isBlindTurn: isBlind,
         action: rawPeerAct.action,
-        targets: rawPeerAct.action === 'ask_peer' ? rawPeerAct.to : [rawPeerAct.to],
+        targets: rawPeerAct.to,
       });
       if (elig.ok) {
         isIntermediate = true;
@@ -417,13 +407,10 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
       }
     }
 
-    const replyRefId =
-      tc.via === 'handover' && ctx.runDetail.triggerPostId ? ctx.runDetail.triggerPostId : solicitPostId;
-
     return {
       reply:
-        !isIntermediate && replyRefId && ctx.effectiveStatus === 'completed'
-          ? { refPostId: replyRefId, payload: effectiveReplyPayload }
+        !isIntermediate && solicitPostId && ctx.effectiveStatus === 'completed'
+          ? { refPostId: solicitPostId, payload: effectiveReplyPayload }
           : null,
       delivery: null,
       usedReturnHoldAskPostId,
@@ -439,8 +426,7 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
   const salonRound = tc.round ?? 1;
   const triggerRefId = ctx.runDetail.triggerPostId;
   const isPeerAct =
-    ctx.parsedAction.ok &&
-    (ctx.parsedAction.action?.action === 'ask_peer' || ctx.parsedAction.action?.action === 'handover');
+    ctx.parsedAction.ok && ctx.parsedAction.action?.action === 'ask_peer';
   return {
     reply: triggerRefId && ctx.effectiveStatus === 'completed' && !isPeerAct ? { refPostId: triggerRefId, payload: replyPayload } : null,
     delivery: null,
@@ -486,9 +472,6 @@ export function buildMultiSettlementPlan(ctx: MultiSettlementPlanContext): {
         const act = ctx.parsedAction.action!;
         if (act.action === 'ask_peer') {
           return buildAskPeerReservation({ ctx, tc, targets: act.to, question: act.question, refs: act.refs });
-        }
-        if (act.action === 'handover') {
-          return buildHandoverOutcome({ ctx, tc, toMemberId: act.to, nextStep: act.nextStep, refs: act.refs });
         }
         return null;
       }

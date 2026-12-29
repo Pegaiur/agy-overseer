@@ -277,12 +277,17 @@ test('Wave 1：commitSettlementFallback 留全锁不退预算、异实例/终态
     assert.equal(store.queryRunStatus(inlineRes.childRunId)!.status, 'unknown');
     assert.equal(store.queryRunStatus(inlineRes.childRunId)!.releasedAt, null);
 
-    // 3. Case 已暂停后，在途 Run 落最小故障结算绝不覆写已暂停 Case
-    const pausedCase = store.pauseCase({
-      requestId: 'req-fb-pause',
-      caseId: multi.caseId,
-      reason: 'manual_pause',
-    });
+    // 3. Case 已切入 waiting 后，在途 Run 落最小故障结算绝不覆写已等待 Case
+    const beforeWaitRev = store.queryCaseStatus(multi.caseId)!.revision;
+    const { DatabaseSync } = await import('node:sqlite');
+    const rwWait = new DatabaseSync(path.join(dir, 'overseer-v4.sqlite'));
+    try {
+      rwWait
+        .prepare(`UPDATE cases SET state = 'waiting', reason = 'manual_stop', revision = ? WHERE id = ?`)
+        .run(beforeWaitRev + 1, multi.caseId);
+    } finally {
+      rwWait.close();
+    }
     const parentFb = store.commitSettlementFallback({
       runId: parentRunId,
       instanceId: 'sc-fb-1',
@@ -290,8 +295,8 @@ test('Wave 1：commitSettlementFallback 留全锁不退预算、异实例/终态
     assert.equal(parentFb.applied, true);
     assert.equal(parentFb.transitionedCase, false);
     assert.equal(store.queryCaseStatus(multi.caseId)!.state, 'waiting');
-    assert.equal(store.queryCaseStatus(multi.caseId)!.revision, pausedCase.revision);
-    assert.equal(store.queryCaseStatus(multi.caseId)!.reason, 'manual_pause');
+    assert.equal(store.queryCaseStatus(multi.caseId)!.revision, beforeWaitRev + 1);
+    assert.equal(store.queryCaseStatus(multi.caseId)!.reason, 'manual_stop');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -543,7 +548,6 @@ test('Wave 1（B1/B2/B6 回归）：故障优先级高于结算期停止、已 r
       caseId: started.caseId,
       runId: askRunM2!,
       expectedRevision: store2.queryCaseStatus(started.caseId)!.revision,
-      confirmedStopped: true,
       note: 'confirmed stopped',
     });
 

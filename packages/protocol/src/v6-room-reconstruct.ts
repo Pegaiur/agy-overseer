@@ -253,7 +253,6 @@ export function reconstructPlanFromV6Room(input: ReconstructV6RoomPlanInput): Co
       access,
       inlinePeer: seatKind === 'borrowed' ? false : m['inlinePeer'] === true,
       canAsk,
-      canHandover: Object.freeze([]),
       ephemeralTriState,
       seatKind,
       ...(slotIndex !== undefined ? { slotIndex } : {}),

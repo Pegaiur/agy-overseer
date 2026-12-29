@@ -149,7 +149,7 @@ test('样本 A：旧 waiting 无 ExitFact + 已/未释放混合 unknown + 缺 pr
       assert.equal(st.exit?.reason, 'rework_unknown');
       assert.deepEqual(st.exit?.anchor, { stage: 'rework', deliveryPostId: 1, solicitPostId: 2 });
       assert.deepEqual(st.unresolvedRunIds, ['run-open']);
-      assert.deepEqual(st.exit?.suggestedActions, ['release', 'resume', 'close']);
+      assert.deepEqual(st.exit?.suggestedActions, ['release', 'close']);
 
       const stNull = store.queryCaseStatus('case-leg-a-null')!;
       assert.equal(stNull.exit?.exitClass, 'needs_ruling');
@@ -271,7 +271,7 @@ test('样本 B：旧 review_completed（全员显式 approve -> converged/review
       const okStatus = store.queryCaseStatus('case-b-ok')!;
       assert.equal(okStatus.exit?.exitClass, 'converged');
       assert.equal(okStatus.exit?.reason, 'review_approved');
-      assert.deepEqual(okStatus.exit?.suggestedActions, ['close', 'resume:rework']);
+      assert.deepEqual(okStatus.exit?.suggestedActions, ['close']);
 
       // 详情与列表保持一致投影
       const okDetail = store.queryCaseDetail('case-b-ok')!;
@@ -284,7 +284,7 @@ test('样本 B：旧 review_completed（全员显式 approve -> converged/review
         const st = store.queryCaseStatus(badId)!;
         assert.equal(st.exit?.exitClass, 'needs_ruling', badId);
         assert.equal(st.exit?.reason, 'review_unverified', badId);
-        assert.deepEqual(st.exit?.suggestedActions, ['resume:review', 'close'], badId);
+        assert.deepEqual(st.exit?.suggestedActions, ['close'], badId);
       }
     } finally {
       store.close();
@@ -294,7 +294,7 @@ test('样本 B：旧 review_completed（全员显式 approve -> converged/review
   }
 });
 
-test('样本 C：缺 ephemeralTriState 旧 start 控制帖（省略与 ephemeral:false 幂等重放，改 ephemeral:true / prompt / 目录报 REQUEST_CONFLICT）', async () => {
+test('样本 C：历史 V5 start 控制帖复用同 requestId 必 fail-closed，且 V6 dispatch ephemeralTriState 严格幂等重放/冲突校验', async () => {
   const dir = withTempDir('ovsr-g4-sample-c-');
   const repoDir = path.join(dir, 'fixture');
   const otherDir = path.join(dir, 'other');
@@ -330,7 +330,7 @@ test('样本 C：缺 ephemeralTriState 旧 start 控制帖（省略与 ephemeral
       )
       .run(realpathSafe(repoDir), now, now);
 
-    // 注意：payload.ephemeralTriState 缺失！
+    // 历史 V5 action:'start' 控制帖
     rawDb
       .prepare(
         `INSERT INTO posts (
@@ -361,55 +361,58 @@ test('样本 C：缺 ephemeralTriState 旧 start 控制帖（省略与 ephemeral
     const store = await openStore(dbPath);
     const signals = createSignalsStore(path.join(dir, 'sig'));
     const registry = new DriverRegistry({ enableProbeCache: false });
+    const settledEv: StopEvidence = { protocolStop: true, forced: false, killExit: null, exitSeen: true, closeSeen: true, residualRisk: null };
+    registry.registerAdapter({
+      id: 'codex-gpt',
+      label: 'Codex Sample C',
+      transport: 'stdio',
+      implemented: true,
+      capabilities: { stop: 'external', inlinePeer: false, resumeSession: true, supportsWorktree: true },
+      async probe() { return { id: 'codex-gpt', available: true, reason: null, warnings: [] }; },
+      async start(ctx): Promise<DriverRunHandlePort> {
+        const outcome = Promise.resolve({ status: 'completed' as const, reportText: 'ok', endTurnReceived: true, stopEvidence: settledEv });
+        return { runId: ctx.runId, capabilities: this.capabilities, endTurnReceived: true, async stop() { return settledEv; }, wait: () => outcome };
+      },
+    });
     const engine = new CaseEngine({ instanceId: 'sc-leg-c', store, drivers: registry, signals });
     const service = new SidecarService({ engine, store, drivers: registry });
 
     try {
-      // 1. 省略 ephemeral 重放 -> 命中原回执，零新增 Run
-      const rOmit = (await service.handleCall({
-        op: 'dispatch',
-        input: {
-          requestId: 'req-leg-disp',
-          profile: 'gpt-expert',
-          prompt: '旧案单发查证',
-          projectPath: repoDir,
-        },
-      })) as { replayed: boolean; runId: string; caseId: string };
-      assert.equal(rOmit.replayed, true);
-      assert.equal(rOmit.runId, 'run-L');
-      assert.equal(rOmit.caseId, 'case-L');
-
-      // 2. 显式 ephemeral:false 重放 -> 命中原回执，零新增 Run
-      const rFalse = (await service.handleCall({
-        op: 'dispatch',
-        input: {
-          requestId: 'req-leg-disp',
-          profile: 'gpt-expert',
-          prompt: '旧案单发查证',
-          ephemeral: false,
-          projectPath: repoDir,
-        },
-      })) as { replayed: boolean; runId: string };
-      assert.equal(rFalse.replayed, true);
-      assert.equal(rFalse.runId, 'run-L');
+      // 1. V6 dispatch 复用历史 V5 start 控制帖 requestId 必须 fail-closed（REQUEST_CONFLICT），零新增 Run
+      await assert.rejects(
+        () => service.handleCall({ op: 'dispatch', input: { requestId: 'req-leg-disp', profile: 'gpt-expert', brief: '旧案单发查证', projectPath: repoDir } }),
+        (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
+      );
       assert.equal(store.listRuns({ caseId: 'case-L' }).items.length, 0);
 
-      // 3. 改 ephemeral:true / 改 prompt / 改目录 -> 全部 REQUEST_CONFLICT
+      // 2. V6 dispatch 同号重放幂等，改 ephemeral / brief / 目录均报 REQUEST_CONFLICT
+      const d1 = (await service.handleCall({
+        op: 'dispatch',
+        input: { requestId: 'req-v6-disp-c', profile: 'gpt-expert', brief: 'V6 单发查证', ephemeral: false, projectPath: repoDir },
+      })) as { replayed: boolean; runId: string; workerId: string };
+      assert.equal(d1.replayed, false);
+      await waitUntil(() => store.queryCaseStatus(d1.workerId)?.state === 'closed');
+      const dReplay = (await service.handleCall({
+        op: 'dispatch',
+        input: { requestId: 'req-v6-disp-c', profile: 'gpt-expert', brief: 'V6 单发查证', ephemeral: false, projectPath: repoDir },
+      })) as { replayed: boolean; runId: string; workerId: string };
+      assert.equal(dReplay.replayed, true);
+      assert.equal(dReplay.runId, d1.runId);
+      assert.equal(store.listRuns({ caseId: d1.workerId }).items.length, 1);
+
       for (const bad of [
-        { profile: 'gpt-expert', prompt: '旧案单发查证', ephemeral: true, projectPath: repoDir },
-        { profile: 'gpt-expert', prompt: '被篡改的查证', ephemeral: false, projectPath: repoDir },
-        { profile: 'gpt-expert', prompt: '旧案单发查证', ephemeral: false, projectPath: otherDir },
+        { profile: 'gpt-expert', brief: 'V6 单发查证', ephemeral: true, projectPath: repoDir },
+        { profile: 'gpt-expert', brief: 'V6 单发查证', projectPath: repoDir },
+        { profile: 'gpt-expert', brief: '被篡改的查证', ephemeral: false, projectPath: repoDir },
+        { profile: 'gpt-expert', brief: 'V6 单发查证', ephemeral: false, projectPath: otherDir },
       ]) {
         await assert.rejects(
-          () =>
-            service.handleCall({
-              op: 'dispatch',
-              input: { requestId: 'req-leg-disp', ...bad },
-            }),
+          () => service.handleCall({ op: 'dispatch', input: { requestId: 'req-v6-disp-c', ...bad } }),
           (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
         );
       }
     } finally {
+      await engine.disposeAll();
       store.close();
     }
   } finally {
@@ -515,6 +518,57 @@ test('样本 D：旧持久 Codex single 剥离误标保留 threadId/reconcile、
          )`,
       )
       .run(qId, now, now, now, now, now);
+
+    // D2b：V6 非盲咨询房（含 config.v6 与已完成持久首轮 threadId/turnId/released_at）
+    rawDb
+      .prepare(
+        `INSERT INTO cases (
+           id, template, project_id, project_root, title, brief,
+           config_json, members_json, state, reason, revision, segment, remaining_runs,
+           return_holds_json, current_v, current_q, created_at, updated_at
+         ) VALUES ('case-d-v6-consult', 'consult', 'proj-d', ?, 'V6 Consult', 'V6 非盲咨询', ?, ?, 'waiting', 'consult_gathered', 2, 1, 5, '{}', 0, 1, ?, ?)`,
+      )
+      .run(
+        realRepo,
+        JSON.stringify({
+          caseCwd: realRepo,
+          independentReview: false,
+          v6: { version: 6, kind: 'room', policy: null, blind: false, nextInlineSlot: 1, rosterRevision: 0, removedMemberIds: [] },
+        }),
+        JSON.stringify([
+          { id: 'c1', role: 'advisor', seatKind: 'inline', profile: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
+        ]),
+        now,
+        now,
+      );
+    const qV6Ins = rawDb
+      .prepare(
+        `INSERT INTO posts (case_id, segment, kind, to_members_json, payload_json, created_at)
+         VALUES ('case-d-v6-consult', 1, 'question', '["c1"]', '{"kind":"solicit","stage":"consult","independentReview":false}', ?)`,
+      )
+      .run(now);
+    const qV6Id = Number(qV6Ins.lastInsertRowid);
+    rawDb.prepare(`UPDATE cases SET current_q = ? WHERE id = 'case-d-v6-consult'`).run(qV6Id);
+    rawDb
+      .prepare(
+        `INSERT INTO runs (
+           id, case_id, segment, trigger_post_id, member_id, workspace_id,
+           adapter, purpose, access, instance_id,
+           input_json, execution_json, binding_json,
+           session_key, memory_key, turn_id,
+           status, reason, send_state, activity_text, result_json,
+           created_at, started_at, updated_at, ended_at, released_at
+         ) VALUES (
+           'run-d-v6-c1', 'case-d-v6-consult', 1, ?, 'c1', NULL,
+           'codex-gpt', 'consult', 'read', 'old-sc',
+           '{"brief":"V6 非盲咨询","turnContext":{"stage":"consult"}}',
+           '{"model":null,"thoughtLevel":null,"mode":"auto"}',
+           '{"threadId":"thr-v6-consult","turnId":"turn-v6-c1"}',
+           'codex-thread:thr-v6-consult', NULL, 'turn-v6-c1',
+           'completed', NULL, 'bound', NULL, '{}', ?, ?, ?, ?, ?
+         )`,
+      )
+      .run(qV6Id, now, now, now, now, now);
     rawDb.close();
 
     // D3：写入真实磁盘 v1 workers.json 原文
@@ -638,25 +692,46 @@ test('样本 D：旧持久 Codex single 剥离误标保留 threadId/reconcile、
         (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED,
       );
 
-      // 验证 D2：旧非盲 consult resume(next:'continue') 续原线程 thr-leg-consult 并写 resumedFromRunId
+      // 验证 D2a：历史 V5 非盲 consult 严格只读（step 报 UNSUPPORTED/legacy_v5_case_readonly）
+      await assert.rejects(
+        () =>
+          service.handleCall({
+            op: 'case',
+            input: {
+              action: 'step',
+              requestId: 'req-d-consult-readonly',
+              caseId: 'case-d-consult',
+              expectedRevision: 2,
+              next: 'continue',
+              message: '旧案禁止 step',
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ContractError &&
+          err.code === ERROR_CODES.UNSUPPORTED &&
+          err.reason === 'legacy_v5_case_readonly',
+      );
+
+      // 验证 D2b：V6 非盲 consult step(next:'continue') 续原线程 thr-v6-consult 并写 resumedFromRunId
       const resumed = (await service.handleCall({
         op: 'case',
         input: {
-          action: 'resume',
-          requestId: 'req-d-consult-res',
-          caseId: 'case-d-consult',
+          action: 'step',
+          requestId: 'req-d-consult-step',
+          caseId: 'case-d-v6-consult',
           expectedRevision: 2,
           next: 'continue',
-          message: '继续旧非盲咨询',
+          targetMembers: ['c1'],
+          message: '继续 V6 非盲咨询',
         },
       })) as { runIds: string[] };
-      await waitUntil(() => store.queryCaseStatus('case-d-consult')?.state === 'waiting');
+      await waitUntil(() => store.queryCaseStatus('case-d-v6-consult')?.state === 'waiting');
       assert.equal(resumedContexts.length, 1);
-      assert.equal(resumedContexts[0]!.threadId, 'thr-leg-consult');
-      assert.equal(resumedContexts[0]!.expectedLastTurnId, 'turn-leg-c1');
+      assert.equal(resumedContexts[0]!.threadId, 'thr-v6-consult');
+      assert.equal(resumedContexts[0]!.expectedLastTurnId, 'turn-v6-c1');
       assert.equal(resumedContexts[0]!.ephemeral, false);
       const run2 = store.queryRunDetail(resumed.runIds[0]!, 'internal_gather')!;
-      assert.equal(run2.binding['resumedFromRunId'], 'run-d-c1');
+      assert.equal(run2.binding['resumedFromRunId'], 'run-d-v6-c1');
 
       // 验证 D3：磁盘 v1 workers.json 内存归一化为 v2，磁盘原文逐字不变
       const catalog = (await service.handleCall({

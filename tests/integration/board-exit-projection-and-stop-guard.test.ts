@@ -257,7 +257,7 @@ test('端到端回归：真实 Store 投影 + React 19 mountReactBoard 验证零
       `异常 Case 卡应展示中文主因与同态子因，实得：${blockedHeadText}`,
     );
     assert.ok(blockedHeadText.includes('阻断于 '), '时刻前缀必须带「于」字消歧');
-    const listSuggestedChip = blockedGroup.querySelector('[data-suggested-action="resume"]')!;
+    const listSuggestedChip = blockedGroup.querySelector('[data-suggested-action="close"]')!;
     assert.ok(listSuggestedChip.getAttribute('class')?.includes('ov-suggested-chip'));
 
     // 点开异常 Case 详情：零红停按钮、等待面板展示中文主因·子因与可点 .ov-suggested-btn
@@ -269,7 +269,7 @@ test('端到端回归：真实 Store 投影 + React 19 mountReactBoard 验证零
     const blockedDetail = env.root.querySelector(`[data-detail-case-id="${blockedStarted.caseId}"]`)!;
     assert.equal(blockedDetail.querySelector('button[data-action="detail-stop-case"]'), null);
     assert.ok(blockedDetail.collectText().includes('子运行被阻断 · 需人工交互或权限未放行'));
-    const detailSuggestedBtn = blockedDetail.querySelector('button[data-suggested-action="resume"]')!;
+    const detailSuggestedBtn = blockedDetail.querySelector('button[data-suggested-action="close"]')!;
     assert.ok(detailSuggestedBtn.getAttribute('class')?.includes('ov-suggested-btn'));
     assert.equal(stopCalls.length, 0);
 

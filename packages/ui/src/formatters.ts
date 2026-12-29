@@ -158,7 +158,7 @@ export interface ResolvedSuggestedAction {
   readonly label: string;
 }
 
-/** 复用协议唯一归一化函数提取合法建议动作（兼容旧快照 'retry' -> 'resume'），按顺序去重最多 3 项。 */
+/** 复用协议唯一归一化函数提取合法建议动作（兼容旧快照 'resume'/'resume:*'/'retry' -> 'step'/'step:*'），按顺序去重最多 3 项。 */
 export function extractSuggestedActions(
   caseItem: Pick<BoardCompactCaseProjection, 'state' | 'exit'>,
 ): readonly ResolvedSuggestedAction[] {

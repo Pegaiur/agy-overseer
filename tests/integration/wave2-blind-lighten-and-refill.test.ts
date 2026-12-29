@@ -12,7 +12,8 @@ import {
   buildProtocolExitFact,
   compileCasePlan,
   computeProtocolSuggestedActions,
-  resolveResumePlan,
+  resolveStepPlan,
+  type V6RoomConfig,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
 import { createSignalsStore } from '@ovsr/platform';
@@ -169,15 +170,14 @@ test('Wave2-B1：跨案 sourceRunId（default/changes）与同案数字 refs/交
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'w2-b1-cross-start',
-            template: 'consult',
             brief: 'try steal blind report',
             projectPath: dir,
-            sourceRunId: r1,
+            sources: [{ runId: r1 }],
             members: [
-              { id: 'x1', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-              { id: 'x2', role: 'advisor', workerId: 'fake', adapter: 'fake' },
+              { id: 'x1', role: 'advisor', profile: 'fake', adapter: 'fake' },
+              { id: 'x2', role: 'advisor', profile: 'fake', adapter: 'fake' },
             ],
           },
         }),
@@ -265,11 +265,11 @@ test('Wave2-B7：临时轮（含输入声明 threadId 被盲咨强转临时）�
 test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重跑失败沿用旧答卷、Q2 广播后 Q1 不复活与局部 publish', async () => {
   assert.deepEqual(
     computeProtocolSuggestedActions({ exit: buildProtocolExitFact({ class: 'fault', reason: 'review_incomplete', anchor: { stage: 'review' } }) }),
-    ['resume', 'resume:review', 'close'],
+    ['step', 'step:review', 'close'],
   );
   assert.deepEqual(
     computeProtocolSuggestedActions({ exit: buildProtocolExitFact({ class: 'needs_ruling', reason: 'review_unverified', anchor: { stage: 'review' } }) }),
-    ['resume:review', 'close'],
+    ['step:review', 'close'],
   );
 
   const ctrls = new Map<string, FakeRunController>();
@@ -292,16 +292,15 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'w2-q1-start',
-        template: 'consult',
         brief: 'Q1 refill race test',
         projectPath: env.repoDir,
-        independentReview: true,
+        blind: true,
         maxRuns: 10,
         members: [
-          { id: 'A', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-          { id: 'B', role: 'advisor', workerId: 'fake', adapter: 'fake' },
+          { id: 'A', role: 'advisor', profile: 'fake', adapter: 'fake' },
+          { id: 'B', role: 'advisor', profile: 'fake', adapter: 'fake' },
         ],
       },
     })) as { caseId: string; runIds: string[]; solicitPostId: number };
@@ -319,26 +318,26 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
     assert.equal(failStatus.blindReviewPending, false);
 
     await assert.rejects(
-      () => service.handleCall({ op: 'case', input: { action: 'resume', requestId: 'w2-q1-bad-member', caseId: started.caseId, expectedRevision: failStatus.revision, next: 'continue', targetMembers: ['Z'] } }),
+      () => service.handleCall({ op: 'case', input: { action: 'step', requestId: 'w2-q1-bad-member', caseId: started.caseId, expectedRevision: failStatus.revision, next: 'continue', targetMembers: ['Z'] } }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+    );
+    // V6 原 Q1 补跑仅允许补缺卷成员 B，禁重跑已交卷成员 A
+    await assert.rejects(
+      () => service.handleCall({ op: 'case', input: { action: 'step', requestId: 'w2-q1-replied-a', caseId: started.caseId, expectedRevision: failStatus.revision, next: 'continue', targetMembers: ['A', 'B'] } }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'target_already_replied',
     );
 
     const rerun = (await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'w2-q1-rerun-ab', caseId: started.caseId, expectedRevision: failStatus.revision, next: 'continue', targetMembers: ['A', 'B'] },
-    })) as { runIds: string[]; plan: { reuseSolicitPostId?: number; kind: string } };
-    assert.equal(rerun.plan.kind, 'review');
+      input: { action: 'step', requestId: 'w2-q1-rerun-b', caseId: started.caseId, expectedRevision: failStatus.revision, next: 'continue', targetMembers: ['B'] },
+    })) as { runIds: string[]; plan: { reuseSolicitPostId?: number; launchKind?: string } };
+    assert.equal(rerun.plan.launchKind, 'reuse_blind_solicit');
     assert.equal(rerun.plan.reuseSolicitPostId, q1);
     assert.equal(store.queryCaseStatus(started.caseId)?.currentQ, q1);
-    const [a2Run, b2Run] = rerun.runIds as [string, string];
-    await waitUntil(() => ctrls.has(a2Run) && ctrls.has(b2Run));
+    const b2Run = rerun.runIds[0]!;
+    await waitUntil(() => ctrls.has(b2Run));
 
     ctrls.get(b2Run)!.complete({ reportText: 'REPLY_B2_DONE' });
-    await waitUntil(() => store.queryRunStatus(b2Run, 'internal_gather')?.status === 'completed');
-    assert.equal(store.queryCaseStatus(started.caseId)?.state, 'running', 'A2 仍在途时严禁提前齐卷');
-    assert.equal(store.queryCaseDetailAllPosts(started.caseId, { viewer: 'internal_gather' })!.posts.filter((p) => p.kind === 'gather').length, 0);
-
-    ctrls.get(a2Run)!.fail('a2_failed');
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
     const gathersEnd = store.queryCaseDetailAllPosts(started.caseId, { viewer: 'internal_gather' })!.posts.filter((p) => p.kind === 'gather');
     assert.equal(gathersEnd.length, 1);
@@ -346,20 +345,19 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
     assert.equal(JSON.stringify(gathersEnd[0]!.payload).includes('REPLY_A1_KEEP'), true);
     assert.equal(JSON.stringify(gathersEnd[0]!.payload).includes('REPLY_B2_DONE'), true);
 
-    // 2. Q1 失败 -> 显式 next:'review' 创建 Q2 -> Q2 广播后 Q1 永不复活
+    // 2. Q1 失败 -> 显式 blind:true 创建 Q2 -> Q2 广播后 Q1 永不复活
     const q2Case = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'w2-q2-start',
-        template: 'consult',
         brief: 'Q1 superseded by Q2',
         projectPath: env.repoDir,
-        independentReview: true,
+        blind: true,
         maxRuns: 10,
         members: [
-          { id: 'A', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-          { id: 'B', role: 'advisor', workerId: 'fake', adapter: 'fake' },
+          { id: 'A', role: 'advisor', profile: 'fake', adapter: 'fake' },
+          { id: 'B', role: 'advisor', profile: 'fake', adapter: 'fake' },
         ],
       },
     })) as { caseId: string; runIds: string[]; solicitPostId: number };
@@ -371,7 +369,7 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
 
     const q2Start = (await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'w2-q2-new', caseId: q2Case.caseId, expectedRevision: store.queryCaseStatus(q2Case.caseId)!.revision, next: 'review' },
+      input: { action: 'step', requestId: 'w2-q2-new', caseId: q2Case.caseId, expectedRevision: store.queryCaseStatus(q2Case.caseId)!.revision, blind: true },
     })) as { runIds: string[]; plan: { reuseSolicitPostId?: number } };
     assert.equal(q2Start.plan.reuseSolicitPostId, undefined);
     await waitUntil(() => ctrls.has(q2Start.runIds[0]!) && ctrls.has(q2Start.runIds[1]!));
@@ -392,15 +390,14 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
     const emptyCase = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'w2-empty-start',
-        template: 'consult',
         brief: 'empty blind publish',
         projectPath: env.repoDir,
-        independentReview: true,
+        blind: true,
         members: [
-          { id: 'A', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-          { id: 'B', role: 'advisor', workerId: 'fake', adapter: 'fake' },
+          { id: 'A', role: 'advisor', profile: 'fake', adapter: 'fake' },
+          { id: 'B', role: 'advisor', profile: 'fake', adapter: 'fake' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -411,7 +408,7 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
 
     const emptyRev = store.queryCaseStatus(emptyCase.caseId)!.revision;
     await assert.rejects(
-      () => service.handleCall({ op: 'case', input: { action: 'resume', requestId: 'w2-empty-pub', caseId: emptyCase.caseId, expectedRevision: emptyRev, next: 'publish' } }),
+      () => service.handleCall({ op: 'case', input: { action: 'step', requestId: 'w2-empty-pub', caseId: emptyCase.caseId, expectedRevision: emptyRev, publish: true } }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL && err.reason === 'blind_review_empty',
     );
     assert.throws(
@@ -419,26 +416,39 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL && err.reason === 'blind_review_empty',
     );
 
-    const partialSt = store.startMultiMemberCase({
+    const partialSt = store.openV6Room({
       requestId: 'w2-part-start',
       instanceId: 'sc-w2',
       projectId: 'proj-part',
       projectRoot: env.repoDir,
       frozenCwd: env.repoDir,
       workspace: makeWs(env.repoDir),
-      planInput: {
-        template: 'consult',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: 'partial publish test',
-        independentReview: true,
-        members: [
-          { id: 'A', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-          { id: 'B', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-        ],
-      },
+      policy: null,
+      blind: true,
+      brief: 'partial publish test',
+      members: [
+        { id: 'A', role: 'advisor', profile: 'fake', adapter: 'fake' },
+        { id: 'B', role: 'advisor', profile: 'fake', adapter: 'fake' },
+      ],
     });
     const partQ = partialSt.solicitPostId!;
     const a1Settled = store.settleRunAndAdvanceWithSavepoint({ runId: partialSt.runIds[0]!, instanceId: 'sc-w2', status: 'completed', reply: { refPostId: partQ, payload: { text: 'SUPERSEDED_OLD_A1' } } });
+    // 在运行态预留 A 的替代 Run（触发同 Q 旧答卷归档为 supersededReply:true），再令 B 失败落 waiting
+    const a2Res = store.reserveCaseRuns({
+      caseId: partialSt.caseId,
+      segment: 1,
+      instanceId: 'sc-w2',
+      kind: 'resume',
+      stage: 'consult',
+      existingTriggerPostId: partQ,
+      runs: [{ memberId: 'A', adapter: 'fake', purpose: 'consult', access: 'read', inputPayload: { resumeKind: 'review' }, turnContext: { stage: 'consult', solicitPostId: partQ } }],
+    });
+    const a2Settled = store.settleRunAndAdvanceWithSavepoint({
+      runId: a2Res.reservedRunIds[0]!,
+      instanceId: 'sc-w2',
+      status: 'completed',
+      reply: { refPostId: partQ, payload: { text: 'SELECTED_NEW_A2' } },
+    });
     const b1Fail = store.settleRunAndAdvanceWithSavepoint({
       runId: partialSt.runIds[1]!,
       instanceId: 'sc-w2',
@@ -446,54 +456,30 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
       reason: 'b_fail',
       planAdvance: () => ({ transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'fault', reason: 'partial_failure', anchor: { stage: 'consult', solicitPostId: partQ } }) } }),
     });
-    const a2Resume = store.resumeCase({
-      requestId: 'w2-part-a2-res',
-      caseId: partialSt.caseId,
-      expectedRevision: b1Fail.revision,
-      next: 'continue',
-      targetMembers: ['A'],
-      buildReserveInput: ({ caseId, segment }) => ({
-        caseId,
-        segment,
-        instanceId: 'sc-w2',
-        kind: 'resume',
-        stage: 'consult',
-        existingTriggerPostId: partQ,
-        runs: [{ memberId: 'A', adapter: 'fake', purpose: 'consult', access: 'read', inputPayload: { resumeKind: 'review' }, turnContext: { stage: 'consult', solicitPostId: partQ } }],
-      }),
-    });
-    const a2Settled = store.settleRunAndAdvanceWithSavepoint({
-      runId: a2Resume.runIds![0]!,
-      instanceId: 'sc-w2',
-      status: 'completed',
-      reply: { refPostId: partQ, payload: { text: 'SELECTED_NEW_A2' } },
-      planAdvance: () => ({ transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'fault', reason: 'partial_failure', anchor: { stage: 'consult', solicitPostId: partQ } }) } }),
-    });
     assert.ok(a1Settled.replyPostId && a2Settled.replyPostId);
 
-    const pubPart = store.resumeCase({ requestId: 'w2-part-pub', caseId: partialSt.caseId, expectedRevision: a2Settled.revision, next: 'publish' });
-    assert.equal(pubPart.plan.kind, 'publish');
+    const pubPart = store.stepV6Room({ requestId: 'w2-part-pub', caseId: partialSt.caseId, expectedRevision: b1Fail.revision, publish: true });
+    assert.equal(pubPart.executed, false);
+    assert.equal(pubPart.plan.kind, 'mutate_only');
     assert.equal(store.queryCaseStatus(partialSt.caseId)?.reason, 'published');
     const pubGather = store.queryCaseDetailAllPosts(partialSt.caseId, { viewer: 'internal_gather' })!.posts.find((p) => p.id === pubPart.broadcastPostId)!;
     assert.equal(pubGather.payload['incomplete'], true);
     assert.deepEqual(pubGather.payload['missingMembers'], ['B']);
     assert.deepEqual(pubGather.payload['replyPostIds'], [a2Settled.replyPostId]);
 
-    const contRes = store.resumeCase({ requestId: 'w2-part-cont', caseId: partialSt.caseId, expectedRevision: pubPart.revision, next: 'continue', targetMembers: ['B'] });
-    const contReserve = store.reserveCaseRuns({
+    const contRes = store.stepV6Room({
+      requestId: 'w2-part-cont',
       caseId: partialSt.caseId,
-      segment: contRes.segment,
+      expectedRevision: pubPart.revision,
       instanceId: 'sc-w2',
-      kind: 'resume',
-      stage: 'consult',
-      triggerPost: { kind: 'note', toMembers: ['B'], payload: { kind: 'resume_turn', stage: 'consult', independentReview: false } },
-      runs: [{ memberId: 'B', adapter: 'fake', purpose: 'consult', access: 'read', inputPayload: { resumeKind: 'continue' }, turnContext: { stage: 'consult' } }],
+      next: 'continue',
+      targetMembers: ['B'],
     });
-    const contBundle = buildMultiMemberPromptBundle({ store, caseId: partialSt.caseId, segment: contRes.segment, runId: contReserve.reservedRunIds[0]!, memberId: 'B', brief: 'follow up', runsDir: env.runsDir, inlinePeerActive: false, allowedAskTargets: [] });
+    const contBundle = buildMultiMemberPromptBundle({ store, caseId: partialSt.caseId, segment: contRes.segment, runId: contRes.runIds![0]!, memberId: 'B', brief: 'follow up', runsDir: env.runsDir, inlinePeerActive: false, allowedAskTargets: [] });
     assert.equal(contBundle.rawPrompt.includes('SELECTED_NEW_A2'), true);
     assert.equal(contBundle.rawPrompt.includes('SUPERSEDED_OLD_A1'), false);
 
-    // 4. resolveResumePlan 单独核验 invalid_target_member
+    // 4. resolveStepPlan 单独核验 invalid_target_member
     const compiledPlan = compileCasePlan({
       template: 'consult',
       protocolVersion: PROTOCOL_VERSION,
@@ -506,10 +492,20 @@ test('Wave2-B2/B3/B4/B5：原 Q1 补缺卷、并发重跑不提前齐卷、重�
         { id: 'C', role: 'advisor', workerId: 'fake', adapter: 'fake' },
       ],
     });
+    const blindRoom: V6RoomConfig = {
+      version: 6,
+      kind: 'room',
+      policy: null,
+      blind: true,
+      nextInlineSlot: 4,
+      rosterRevision: 1,
+      removedMemberIds: [],
+    };
     assert.throws(
       () =>
-        resolveResumePlan({
+        resolveStepPlan({
           plan: compiledPlan,
+          v6Room: blindRoom,
           caseState: 'waiting',
           currentV: 0,
           currentQ: 10,
@@ -534,37 +530,27 @@ test('Wave2-B6：salon_blind 正常首轮持久 seed 保留且被临时重跑替
   const store = await openStore(':memory:');
   try {
     const ws = makeWs(dir);
-    const started = store.startMultiMemberCase({
+    const started = store.openV6Room({
       requestId: 'w2-b6-start',
       instanceId: 'sc-1',
       projectId: 'proj-b6',
       projectRoot: dir,
       frozenCwd: dir,
       workspace: ws,
-      planInput: {
-        template: 'salon',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: 'salon blind seed replacement test',
-        startMode: 'blind_parallel',
-        maxRuns: 8,
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
-          { id: 'p2', role: 'peer', workerId: 'agy-acp', adapter: 'agy-acp' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: true,
+      brief: 'salon blind seed replacement test',
+      maxRuns: 8,
+      members: [
+        { id: 'p1', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+        { id: 'p2', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp' },
+      ],
     });
     const q1 = started.solicitPostId!;
     const [p1SeedRun, p2Run] = started.runIds as [string, string];
 
     store.markBeforeSend({ runId: p1SeedRun, instanceId: 'sc-1', binding: { sessionMode: 'persistent', threadId: 'thr_p1_seed', turnId: 'turn_seed_1' }, turnId: 'turn_seed_1' });
     store.settleRunAndAdvanceWithSavepoint({ runId: p1SeedRun, instanceId: 'sc-1', status: 'completed', reply: { refPostId: q1, payload: { text: 'P1_SEED_REPLY' } } });
-    store.settleRunAndAdvanceWithSavepoint({
-      runId: p2Run,
-      instanceId: 'sc-1',
-      status: 'failed',
-      reason: 'p2_err',
-      planAdvance: () => ({ transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'fault', reason: 'partial_failure', anchor: { stage: 'salon_blind', solicitPostId: q1 } }) } }),
-    });
 
     const caseBefore = store.queryCaseDetailAllPosts(started.caseId, { viewer: 'internal_gather' })!;
     const unlockedKeep = planMemberSessionReuse({
@@ -583,30 +569,30 @@ test('Wave2-B6：salon_blind 正常首轮持久 seed 保留且被临时重跑替
     assert.equal(unlockedKeep.mode, 'resume');
     assert.equal(unlockedKeep.threadId, 'thr_p1_seed');
 
-    const rerunRes = store.resumeCase({
-      requestId: 'w2-b6-rerun-p1',
+    // 在运行态预留 p1 的临时替代重跑，再令 p2 失败进入 waiting
+    const rerunRes = store.reserveCaseRuns({
       caseId: started.caseId,
-      expectedRevision: store.queryCaseStatus(started.caseId)!.revision,
-      next: 'continue',
-      targetMembers: ['p1'],
-      buildReserveInput: ({ caseId, segment }) => ({
-        caseId,
-        segment,
-        instanceId: 'sc-1',
-        kind: 'resume',
-        stage: 'salon_blind',
-        existingTriggerPostId: q1,
-        runs: [{ memberId: 'p1', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { resumeKind: 'review', explicitReviewRetry: true, ephemeral: true }, initialBinding: { sessionMode: 'ephemeral' }, turnContext: { stage: 'salon_blind', round: 1, solicitPostId: q1 } }],
-      }),
+      segment: 1,
+      instanceId: 'sc-1',
+      kind: 'resume',
+      stage: 'salon_blind',
+      existingTriggerPostId: q1,
+      runs: [{ memberId: 'p1', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { resumeKind: 'review', explicitReviewRetry: true, ephemeral: true }, initialBinding: { sessionMode: 'ephemeral' }, turnContext: { stage: 'salon_blind', round: 1, solicitPostId: q1 } }],
     });
     const p1RetrySettled = store.settleRunAndAdvanceWithSavepoint({
-      runId: rerunRes.runIds![0]!,
+      runId: rerunRes.reservedRunIds[0]!,
       instanceId: 'sc-1',
       status: 'completed',
       reply: { refPostId: q1, payload: { text: 'P1_RETRY_A2_REPLY' } },
-      planAdvance: () => ({ transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'fault', reason: 'partial_failure', anchor: { stage: 'salon_blind', solicitPostId: q1 } }) } }),
     });
     assert.ok(p1RetrySettled.replyPostId);
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: p2Run,
+      instanceId: 'sc-1',
+      status: 'failed',
+      reason: 'p2_err',
+      planAdvance: () => ({ transitionToWaiting: { exitFact: buildProtocolExitFact({ class: 'fault', reason: 'partial_failure', anchor: { stage: 'salon_blind', solicitPostId: q1 } }) } }),
+    });
 
     store.publishBroadcastAndReserve({ requestId: 'w2-b6-pub', caseId: started.caseId, solicitPostId: q1 });
 
@@ -628,38 +614,36 @@ test('Wave2-P1 选卷隔离：未广播/局部公开不泄漏、原 Q 跨段补�
   try {
     const ws = makeWs(dir);
     const startBlind = (reqId: string, brief: string) =>
-      store.startMultiMemberCase({
+      store.openV6Room({
         requestId: reqId,
         instanceId: 'sc-1',
         projectId: 'proj-p1-sel',
         projectRoot: dir,
         frozenCwd: dir,
         workspace: ws,
-        planInput: {
-          template: 'consult',
-          protocolVersion: PROTOCOL_VERSION,
-          brief,
-          independentReview: true,
-          maxRuns: 8,
-          members: [
-            { id: 'A', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' },
-            { id: 'B', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
-          ],
-        },
+        policy: null,
+        blind: true,
+        brief,
+        maxRuns: 8,
+        members: [
+          { id: 'A', role: 'advisor', profile: 'agy-acp', adapter: 'agy-acp' },
+          { id: 'B', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' },
+        ],
       });
 
     const resumeRefill = (reqId: string, caseId: string, rev: number, qId: number, members: readonly ('A' | 'B')[]) =>
-      store.resumeCase({
+      store.stepV6Room({
         requestId: reqId,
         caseId,
         expectedRevision: rev,
+        instanceId: 'sc-1',
         next: 'continue',
         targetMembers: [...members],
         buildReserveInput: ({ caseId: cid, segment }) => ({
           caseId: cid,
           segment,
           instanceId: 'sc-1',
-          kind: 'resume',
+          kind: 'turn',
           stage: 'consult',
           existingTriggerPostId: qId,
           runs: members.map((m) => ({
@@ -682,7 +666,7 @@ test('Wave2-P1 选卷隔离：未广播/局部公开不泄漏、原 Q 跨段补�
     store.settleRunAndAdvanceWithSavepoint({ runId: blindPart.runIds[0]!, instanceId: 'sc-1', status: 'completed', result: { reportBytes: 111 }, reply: { refPostId: partQ, payload: { text: 'approve everything' } } });
     const bFail = store.settleRunAndAdvanceWithSavepoint({ runId: blindPart.runIds[1]!, instanceId: 'sc-1', status: 'failed', reason: 'err_b', planAdvance: failPartialPlan(partQ) });
     assert.equal('selectedReports' in store.queryCaseStatusView(blindPart.caseId)!, false);
-    store.resumeCase({ requestId: 'p1-sel-part-pub', caseId: blindPart.caseId, expectedRevision: bFail.revision, next: 'publish' });
+    store.stepV6Room({ requestId: 'p1-sel-part-pub', caseId: blindPart.caseId, expectedRevision: bFail.revision, publish: true });
     assert.equal('selectedReports' in store.queryCaseStatusView(blindPart.caseId)!, false);
 
     // 2. 原 Q 跨段补卷合卷（s1 A1 跨段入选 + s2 B2 补卷），普通 consult 禁猜 outcome
@@ -736,9 +720,19 @@ test('Wave2-P1 选卷隔离：未广播/局部公开不泄漏、原 Q 跨段补�
     const sup = startBlind('p1-sel-sup', 'superseded reply excluded');
     const sq = sup.solicitPostId!;
     const sa1 = store.settleRunAndAdvanceWithSavepoint({ runId: sup.runIds[0]!, instanceId: 'sc-1', status: 'completed', result: { reportBytes: 100 }, reply: { refPostId: sq, payload: { text: 'old A1' } } });
-    const sb1 = store.settleRunAndAdvanceWithSavepoint({ runId: sup.runIds[1]!, instanceId: 'sc-1', status: 'failed', reason: 'err', planAdvance: failPartialPlan(sq) });
-    const [sa2Run, sb2Run] = resumeRefill('p1-sel-sup-res', sup.caseId, sb1.revision, sq, ['A', 'B']).runIds as [string, string];
+    // 在运行态预留 A 的替代 Run（归档 old A1），再令 B 失败并经 step 补跑 B2
+    const sa2Run = store.reserveCaseRuns({
+      caseId: sup.caseId,
+      segment: 1,
+      instanceId: 'sc-1',
+      kind: 'resume',
+      stage: 'consult',
+      existingTriggerPostId: sq,
+      runs: [{ memberId: 'A', adapter: 'agy-acp', purpose: 'consult', access: 'read', inputPayload: { resumeKind: 'review' }, turnContext: { stage: 'consult', solicitPostId: sq } }],
+    }).reservedRunIds[0]!;
     const sa2 = store.settleRunAndAdvanceWithSavepoint({ runId: sa2Run, instanceId: 'sc-1', status: 'completed', result: { reportBytes: 350 }, reply: { refPostId: sq, payload: { text: 'new A2' } } });
+    const sb1 = store.settleRunAndAdvanceWithSavepoint({ runId: sup.runIds[1]!, instanceId: 'sc-1', status: 'failed', reason: 'err', planAdvance: failPartialPlan(sq) });
+    const sb2Run = resumeRefill('p1-sel-sup-res', sup.caseId, sb1.revision, sq, ['B']).runIds![0]!;
     const sb2 = store.settleRunAndAdvanceWithSavepoint({
       runId: sb2Run,
       instanceId: 'sc-1',

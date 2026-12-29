@@ -135,7 +135,6 @@ export interface ResolveStepPlanInput {
   } | null;
   readonly lastDelivery?: { readonly postId: number; readonly producerId?: string } | null;
   readonly validGatherForCurrentV?: ValidGatherBroadcastRef | null;
-  readonly lastFailedReviewMembers?: readonly string[];
   readonly lastRun?: LastRunResumeHint | null;
   readonly salon?: SalonResumeHint | null;
   readonly nextReworkCycle?: number;
@@ -185,7 +184,7 @@ export function throwStepRulingRequired(input: ResolveStepPlanInput, message: st
         unresolvedRunIds: input.unresolvedRunIds,
         blindReadyToPublish: input.blockingBlind?.state === 'ready_to_publish',
       })
-    : ['resume', 'close'];
+    : ['step', 'close'];
   throw new ContractError(ERROR_CODES.INVALID_INPUT, message, {
     reason: 'ruling_direction_required',
     details: { reason: 'ruling_direction_required', suggestedActions },
@@ -498,6 +497,7 @@ export function buildStepWriteRetryLaunch(params: {
   }
   const isWriteRetryEligible =
     (exit?.reason === 'write_delivery_unverified' && exit.class === 'needs_ruling') ||
+    (stage === 'implement' && exit?.reason === 'budget_exhausted' && input.currentV === 0) ||
     ((stage === 'implement' || stage === 'rework') && (isFault || isInterrupted));
   if (!isWriteRetryEligible || (stage !== 'implement' && stage !== 'rework')) {
     throw new ContractError(

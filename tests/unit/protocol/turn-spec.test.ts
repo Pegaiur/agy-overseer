@@ -39,7 +39,6 @@ test('compileInitialTurnSpec：4 模板首轮阶段、目标席、写权、盲�
   assert.equal(sReadSpec.reviewReserve, 0);
   assert.equal(sReadSpec.requiredBudget, 1);
   assert.deepEqual(sReadSpec.caseThreadEligibleMembers, ['w1']);
-  assert.equal(sReadSpec.retention, 'close');
 
   const singleWrite = compileCasePlan({
     template: 'single',
@@ -177,7 +176,7 @@ test('compileRunTurnSpec：单回合盲审隔离、3 态会话寿命、4 态历�
     template: 'review_loop',
     brief: '写审闭环',
     members: [
-      { id: 'author', role: 'author', workerId: 'agy-acp', canAsk: ['rev1'], canHandover: [] },
+      { id: 'author', role: 'author', workerId: 'agy-acp', canAsk: ['rev1'] },
       { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt', canAsk: ['author'] },
     ],
   });
@@ -325,26 +324,16 @@ test('compileRunTurnSpec：单回合盲审隔离、3 态会话寿命、4 态历�
   assert.equal(nonBlindConsult.historyVisibility, 'public_history');
   assert.equal(nonBlindConsult.sessionLifespan, 'persistent_reuse');
 
-  // 预留 4 态历史可见性 self_only 与正交 retention='standby'
-  const selfOnlySpec = compileRunTurnSpec({
-    plan: salonPlan,
-    member: salonPlan.members[0]!,
-    memberId: 'p1',
-    turnContext: { stage: 'salon_turn', round: 2 },
-    historyScope: 'self_only',
-  });
-  assert.equal(selfOnlySpec.historyVisibility, 'self_only');
-
-  const standbySingle = compileRunTurnSpec({
+  // V6 持久 Worker (v6Keep: true) 启用自动复用
+  const keepWorkerSingle = compileRunTurnSpec({
     template: 'single',
     memberId: 'm1',
     access: 'read',
     turnContext: { stage: 'single' },
-    retention: 'standby',
+    v6Keep: true,
   });
-  assert.equal(standbySingle.sessionLifespan, 'persistent_reuse');
-  assert.equal(standbySingle.allowSessionResume, true);
-  assert.equal(standbySingle.retention, 'standby');
+  assert.equal(keepWorkerSingle.sessionLifespan, 'persistent_reuse');
+  assert.equal(keepWorkerSingle.allowSessionResume, true);
 
   // 预算辅助与 Case 线程资格辅助单源一致
   assert.deepEqual(
@@ -437,45 +426,8 @@ test('maxRuns 统一 1..64 与历史 65..100 读取/重放兼容（协议层 + �
   );
 });
 
-test('盲审回归：写席交接目标过滤、ask_return 预算不重复计费、会话寿命与 codex-policy 单源一致', () => {
-  // 1. review_loop 写席 canHandover:true 绝不包含只读评审席/顾问席，仅保留可写 producers；只读续谈则放行原白名单
-  const rlSingleProducer = compileCasePlan({
-    template: 'review_loop',
-    brief: '单作者写席交接过滤',
-    members: [
-      { id: 'author', role: 'author', workerId: 'agy-acp', canHandover: true },
-      { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-    ],
-  });
-  const rlSingleInit = compileInitialTurnSpec(rlSingleProducer);
-  assert.deepEqual(rlSingleInit.allowedActions.allowedHandoverTargets, []);
-  assert.equal(rlSingleInit.allowedActions.handover, false);
-
-  const rlMultiProducer = compileCasePlan({
-    template: 'review_loop',
-    brief: '双作者写席交接过滤',
-    members: [
-      { id: 'author1', role: 'author', workerId: 'agy-acp', canHandover: true },
-      { id: 'author2', role: 'author', workerId: 'agy-acp' },
-      { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-    ],
-  });
-  const rlMultiInit = compileInitialTurnSpec(rlMultiProducer);
-  assert.deepEqual(rlMultiInit.allowedActions.allowedHandoverTargets, ['author2']);
-  assert.equal(rlMultiInit.allowedActions.handover, true);
-
-  const rlReadCont = compileRunTurnSpec({
-    plan: rlSingleProducer,
-    member: rlSingleProducer.members[0]!,
-    memberId: 'author',
-    access: 'read',
-    turnContext: { stage: 'rework', cycle: 1 },
-    resumeKind: 'continue',
-  });
-  assert.deepEqual(rlReadCont.allowedActions.allowedHandoverTargets, ['rev1']);
-  assert.equal(rlReadCont.allowedActions.handover, true);
-
-  // 2. ask_return 预算消费既有 hold（写席 1 评审仅需 reviewReserve=1；只读席需 0）
+test('盲审回归：ask_return 预算不重复计费、会话寿命与 codex-policy 单源一致', () => {
+  // 1. ask_return 预算消费既有 hold（写席 1 评审仅需 reviewReserve=1；只读席需 0）
   const readReturn = compileRunTurnSpec({
     template: 'salon',
     memberId: 'p1',

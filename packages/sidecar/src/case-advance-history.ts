@@ -134,7 +134,7 @@ export function filterScopedPeerFailures(
   return out.length > 0 ? out : undefined;
 }
 
-/** 回溯当前公开轮之前最后一位参与席索引（同时覆盖普通 reply 与 handover 交棒帖），确保顾问席发言不把轮转重置回 participants[0]。 */
+/** 回溯当前公开轮之前最后一位参与席索引，确保顾问席发言不把轮转重置回 participants[0]。 */
 export function extractLastSalonSeatIndex(
   posts: readonly PostView[],
   participants: readonly string[],
@@ -144,11 +144,7 @@ export function extractLastSalonSeatIndex(
     if (!p.fromMember) continue;
     const isSalonReply =
       p.kind === 'reply' && p.payload['stage'] === 'salon_turn' && p.payload['via'] !== 'ask_reply';
-    const isSalonHandover =
-      p.kind === 'question' &&
-      p.payload['kind'] === 'handover' &&
-      p.payload['stage'] === 'salon_turn';
-    if (!isSalonReply && !isSalonHandover) continue;
+    if (!isSalonReply) continue;
     const idx = participants.indexOf(p.fromMember);
     if (idx >= 0) return idx;
   }

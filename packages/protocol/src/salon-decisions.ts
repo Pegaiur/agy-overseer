@@ -54,7 +54,7 @@ export type SalonTurnDecision =
     }
   | {
       readonly kind: 'peer_action';
-      readonly action: 'ask_peer' | 'handover';
+      readonly action: 'ask_peer';
     }
   | {
       readonly kind: 'wait';
@@ -206,7 +206,7 @@ export function decideSalonTurn(input: {
       }),
     };
   }
-  if (p.action?.action === 'ask_peer' || p.action?.action === 'handover') {
+  if (p.action?.action === 'ask_peer') {
     return { kind: 'peer_action', action: p.action.action };
   }
   if (p.action?.action === 'ask_human') {

@@ -586,11 +586,26 @@ test('缺卷补跑 6 唯一索引零冲突、统一 release(runId) 与历史 V5 
         startMode: 'sequential',
         salonEnd: 'explicit',
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-acp', canHandover: ['p2'] },
+          { id: 'p1', role: 'peer', workerId: 'agy-acp' },
           { id: 'p2', role: 'peer', workerId: 'codex-gpt' },
         ],
       },
     });
+    // 写入历史 V5 存量字段 canHandover，验证只读解析与 sources[] 冻结兼容
+    const { DatabaseSync } = await import('node:sqlite');
+    const rwLegacy = new DatabaseSync(dbPath);
+    try {
+      const row = rwLegacy
+        .prepare(`SELECT members_json FROM cases WHERE id = ?`)
+        .get(legacySalon.caseId) as { members_json: string };
+      const parsedMembers = JSON.parse(row.members_json) as Array<Record<string, unknown>>;
+      parsedMembers[0]!['canHandover'] = ['p2'];
+      rwLegacy
+        .prepare(`UPDATE cases SET members_json = ? WHERE id = ?`)
+        .run(JSON.stringify(parsedMembers), legacySalon.caseId);
+    } finally {
+      rwLegacy.close();
+    }
     store.settleRunAndAdvanceWithSavepoint({
       runId: legacySalon.runIds[0]!,
       instanceId: 'sc-1',

@@ -44,7 +44,7 @@ export function readFrozenResolvedSources(
 
 /**
  * 判定当前回合是否具备消费跨案 sources[] 的资格（抗盲审锚定边界）：
- * - 深度 1 ask_reply 与 self_only 严禁继承跨案 sources[]；
+ * - 深度 1 ask_reply 严禁继承跨案 sources[]；
  * - review_loop 固定仅生产席（implement / rework）消费，严禁注入代码盲审席；
  * - 非 review_loop（single / consult / salon）由参与席消费。
  */
@@ -57,7 +57,7 @@ export function shouldConsumeCrossCaseSources(params: {
   readonly isAskReplyTurn: boolean;
   readonly historyVisibility: TurnHistoryVisibility;
 }): boolean {
-  if (params.isAskReplyTurn || params.historyVisibility === 'self_only') return false;
+  if (params.isAskReplyTurn) return false;
   if (params.template === 'review_loop') {
     if (params.isFormalBlind) return false;
     if (params.stage !== 'implement' && params.stage !== 'rework') return false;
@@ -464,7 +464,6 @@ export function prepareMultiTurnRequiredArtifacts(params: {
     stage === 'salon_turn' &&
     !isFormalBlind &&
     !isAskReplyTurn &&
-    historyVisibility !== 'self_only' &&
     candidateReplies.length > 0
   ) {
     const latestPrev = candidateReplies[candidateReplies.length - 1]!;
@@ -483,12 +482,7 @@ export function prepareMultiTurnRequiredArtifacts(params: {
   }
 
   // ③ rework 锚定的当版有效 gather 广播 + 同版后续关联公开续谈
-  if (
-    stage === 'rework' &&
-    !isFormalBlind &&
-    !isAskReplyTurn &&
-    historyVisibility !== 'self_only'
-  ) {
+  if (stage === 'rework' && !isFormalBlind && !isAskReplyTurn) {
     for (let i = 0; i < candidateReplies.length; i += 1) {
       const r = candidateReplies[i]!;
       if (typeof r.id === 'number' && seenReplyPostIds?.has(r.id)) continue;
@@ -570,15 +564,9 @@ export function prepareMultiTurnRequiredArtifacts(params: {
     }
   }
 
-  // ⑤ 显式数字 #postId 引用（ask_reply / handover 等非盲非 self_only 回合）
+  // ⑤ 显式数字 #postId 引用（ask_reply 等非盲回合）
   const rawRefs = readStringArray(asObj(runInput)['refs']);
-  if (
-    caseDetail &&
-    rawRefs &&
-    rawRefs.length > 0 &&
-    !isFormalBlind &&
-    historyVisibility !== 'self_only'
-  ) {
+  if (caseDetail && rawRefs && rawRefs.length > 0 && !isFormalBlind) {
     const refPosts = collectReferencedPostsForAskReply({
       caseDetail,
       allVisibleReplies,

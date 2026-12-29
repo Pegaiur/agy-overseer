@@ -105,7 +105,7 @@ test('回归 #8：控制帖/request/members 盲审脱敏、turnContext 传递隐
       }),
     });
     const stBlindAsk = store.queryCaseStatus(started.caseId)!;
-    assert.deepEqual(stBlindAsk.exit?.suggestedActions, ['resume:rework', 'resume:review', 'close']);
+    assert.deepEqual(stBlindAsk.exit?.suggestedActions, ['close']);
 
     // 4. 公开前结算派生 ask_return Run；公开后临时 ephemeral=true 的 codex-gpt 在 status 绝不泄漏 threadId，且 reconcile 拒绝临时运行
     store.settleRunAndAdvanceWithSavepoint({ runId: derivedRun, instanceId: 'sc-1', status: 'completed' });
@@ -121,60 +121,57 @@ test('回归 #8：控制帖/request/members 盲审脱敏、turnContext 传递隐
   }
 });
 
-test('回归 #9：pause/recover 保留 review_loop 真实阶段、有效交付门控、生产期评审额度保留、unknown 幂等与 Salon 待返航恢复', async () => {
+test('回归 #9：recover 保留 verify_loop 真实阶段、有效交付门控、生产期评审额度保留、unknown 幂等与 Salon 待返航恢复', async () => {
   const store = await openStore(':memory:');
   try {
     const ws = makeWs('C:/RepoR2State');
 
-    // 1. review_loop 首轮 implement 崩溃 -> recover() -> release -> resume 保留 stage='implement' 与写权
-    const rlCrash = store.startCase({
+    // 1. verify_loop 首轮 implement 崩溃 -> recover() -> release -> step 保留 stage='implement' 与写权
+    const rlCrash = store.openV6Room({
       requestId: 'r2-rl-crash',
       instanceId: 'sc-old',
       projectId: 'proj-r2s',
       projectRoot: 'C:/RepoR2State',
       frozenCwd: 'C:/RepoR2State',
       workspace: ws,
-      planInput: {
-        template: 'review_loop',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: '首轮崩溃恢复阶段测试',
-        maxRuns: 8,
-        members: [
-          { id: 'author', role: 'author', workerId: 'agy-acp' },
-          { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'verify_loop',
+      brief: '首轮崩溃恢复阶段测试',
+      maxRuns: 8,
+      members: [
+        { id: 'author', role: 'author', profile: 'agy-acp', adapter: 'agy-acp', access: 'write' },
+        { id: 'rev1', role: 'reviewer', profile: 'codex-gpt', adapter: 'codex-gpt', access: 'read' },
+      ],
     });
     store.recover({ instanceId: 'sc-new' });
     const relCrash = store.releaseRun({ requestId: 'rel-crash-1', runId: rlCrash.runIds[0]! });
-    const resCrash = store.resumeCase({
+    const resCrash = store.stepV6Room({
       requestId: 'res-crash-1',
       caseId: rlCrash.caseId,
       expectedRevision: relCrash.revision,
+      instanceId: 'sc-new',
+      next: 'retry',
     });
-    assert.equal(resCrash.plan.stage, 'implement', 'recover() 后必须还原 review_loop 真实 stage=implement');
+    assert.equal(resCrash.plan.kind, 'launch');
+    assert.equal(resCrash.plan.stage, 'implement', 'recover() 后必须还原 verify_loop 真实 stage=implement');
     assert.equal(resCrash.plan.writesWorkspace, true);
 
-    // 2. review_loop 生产期 ask_peer 必须保留后续评审名册额度（余额 2，ask_peer 需 N+1=2 + 1 评审 = 3 -> budget_exhausted）
+    // 2. verify_loop 生产期 ask_peer 必须保留后续评审名册额度（余额 2，ask_peer 需 N+1=2 + 1 评审 = 3 -> budget_exhausted）
     const ws2 = makeWs('C:/RepoR2Budget');
-    const rlBudget = store.startCase({
+    const rlBudget = store.openV6Room({
       requestId: 'r2-rl-budget',
       instanceId: 'sc-1',
       projectId: 'proj-r2b',
       projectRoot: 'C:/RepoR2Budget',
       frozenCwd: 'C:/RepoR2Budget',
       workspace: ws2,
-      planInput: {
-        template: 'review_loop',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: '生产期直连保留评审额度测试',
-        maxRuns: 3,
-        members: [
-          { id: 'author', role: 'author', workerId: 'agy-acp', canAsk: ['adv1'] },
-          { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-          { id: 'adv1', role: 'advisor', workerId: 'hermes-acp' },
-        ],
-      },
+      policy: 'verify_loop',
+      brief: '生产期直连保留评审额度测试',
+      maxRuns: 3,
+      members: [
+        { id: 'author', role: 'author', profile: 'agy-acp', adapter: 'agy-acp', access: 'write', canAsk: ['adv1'] },
+        { id: 'rev1', role: 'reviewer', profile: 'codex-gpt', adapter: 'codex-gpt', access: 'read' },
+        { id: 'adv1', role: 'advisor', profile: 'hermes-acp', adapter: 'hermes-acp', access: 'read' },
+      ],
     });
     const askBlocked = store.settleRunAndAdvanceWithSavepoint({
       runId: rlBudget.runIds[0]!,
@@ -194,29 +191,17 @@ test('回归 #9：pause/recover 保留 review_loop 真实阶段、有效交付�
     assert.equal(askBlocked.exitFact?.reason, 'budget_exhausted');
     assert.equal(askBlocked.currentV, 0, 'ask_peer 中间动作附带交付绝不推进 current_v');
 
-    assert.throws(
-      () =>
-        store.closeCase({
-          requestId: 'close-bad-v',
-          caseId: rlBudget.caseId,
-          expectedRevision: askBlocked.revision,
-          acceptVersion: askBlocked.deliveryPostId!,
-        }),
-      (e: unknown) => e instanceof ContractError && e.reason === 'invalid_accept_version',
-    );
-
-    // 3. pauseCase 在首轮 implement 后省略 next 恢复不报错且保留 implement
-    const pausedImpl = store.pauseCase({
-      requestId: 'pause-impl-1',
+    // 3. 首轮 implement 未落有效交付后补预算 step 保留 implement
+    const resImpl = store.stepV6Room({
+      requestId: 'res-impl-1',
       caseId: rlBudget.caseId,
       expectedRevision: askBlocked.revision,
+      instanceId: 'sc-1',
+      next: 'retry',
+      extraRuns: 2,
     });
-    const resPausedImpl = store.resumeCase({
-      requestId: 'res-pause-impl-1',
-      caseId: rlBudget.caseId,
-      expectedRevision: pausedImpl.revision,
-    });
-    assert.equal(resPausedImpl.plan.stage, 'implement');
+    assert.equal(resImpl.plan.kind, 'launch');
+    assert.equal(resImpl.plan.stage, 'implement');
 
     // 4. 强降 unknown 后同参重放结算应正常幂等返回 idempotentReplay: true，不误报冲突
     const ws3 = makeWs('C:/RepoR2Unk');
@@ -247,26 +232,23 @@ test('回归 #9：pause/recover 保留 review_loop 真实阶段、有效交付�
     assert.equal(unkReplay.idempotentReplay, true);
     assert.equal(unkReplay.runStatus, 'unknown');
 
-    // 5. Salon 公开轮 p1 发起 ask_peer 后返航预留 BUSY 保留 hold -> resumeCase 必须回到 p1 并绑定 consumeReturnHoldAskPostId
+    // 5. Salon 公开轮 p1 发起 ask_peer 后返航预留 BUSY 保留 hold -> stepV6Room 必须回到 p1 并段结转退还 hold
     const ws4 = makeWs('C:/RepoR2SalonHold');
-    const sHold = store.startCase({
+    const sHold = store.openV6Room({
       requestId: 'r2-salon-hold',
       instanceId: 'sc-1',
       projectId: 'proj-r2sh',
       projectRoot: 'C:/RepoR2SalonHold',
       frozenCwd: 'C:/RepoR2SalonHold',
       workspace: ws4,
-      planInput: {
-        template: 'salon',
-        protocolVersion: PROTOCOL_VERSION,
-        startMode: 'sequential',
-        brief: '圆桌待返航席恢复',
-        maxRuns: 8,
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-acp', canAsk: ['p2'] },
-          { id: 'p2', role: 'peer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: false,
+      brief: '圆桌待返航席恢复',
+      maxRuns: 8,
+      members: [
+        { id: 'p1', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp', canAsk: ['p2'] },
+        { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+      ],
     });
     const askS = store.settleRunAndAdvanceWithSavepoint({
       runId: sHold.runIds[0]!,
@@ -302,40 +284,39 @@ test('回归 #9：pause/recover 保留 review_loop 真实阶段、有效交付�
       },
     });
     assert.equal(retBusy.savepointRolledBack, true);
-    const resSalonHold = store.resumeCase({
+    const resSalonHold = store.stepV6Room({
       requestId: 'res-salon-hold-1',
       caseId: sHold.caseId,
       expectedRevision: retBusy.revision,
+      instanceId: 'sc-1',
     });
+    assert.equal(resSalonHold.plan.kind, 'launch');
     assert.deepEqual(resSalonHold.plan.targetMembers, ['p1'], '待返航席 p1 绝不能被跳过推进给 p2');
-    assert.equal(resSalonHold.plan.consumeReturnHoldAskPostId, askPostId);
+    assert.deepEqual(store.queryCaseDetail(sHold.caseId)?.returnHolds, {});
   } finally {
     store.close();
   }
 });
 
-test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史裁决追认、盲轮缺卷、过期 hold 回收、handover 配额、圆桌回滚重试与多成员 pause/close', async () => {
+test('回归 #10（P1#1/#4 + P2#5/#6/#8/#9）：恢复崩溃不升写权、历史裁决追认、盲轮缺卷、过期 hold 回收、空串 key 归一与多成员在途 close 封堵', async () => {
   const store = await openStore(':memory:');
   try {
-    // 1. P1#1：恢复间隙崩溃（0 孤儿）严禁把已确认只读评审升级为作者写任务
+    // 1. P1#1：只读评审崩溃恢复严禁把已确认只读评审升级为作者写任务
     const ws1 = makeWs('C:/RepoR3Gap');
-    const rlGap = store.startCase({
+    const rlGap = store.openV6Room({
       requestId: 'r3-gap-start',
       instanceId: 'sc-old',
       projectId: 'proj-r3',
       projectRoot: 'C:/RepoR3Gap',
       frozenCwd: 'C:/RepoR3Gap',
       workspace: ws1,
-      planInput: {
-        template: 'review_loop',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: '间隙崩溃测试',
-        maxRuns: 1, // 启动后剩余 0
-        members: [
-          { id: 'author', role: 'author', workerId: 'agy-acp' },
-          { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'verify_loop',
+      brief: '间隙崩溃测试',
+      maxRuns: 1, // 启动后剩余 0
+      members: [
+        { id: 'author', role: 'author', profile: 'agy-acp', adapter: 'agy-acp', access: 'write' },
+        { id: 'rev1', role: 'reviewer', profile: 'codex-gpt', adapter: 'codex-gpt', access: 'read' },
+      ],
     });
     const dGap = store.settleRunAndAdvanceWithSavepoint({
       runId: rlGap.runIds[0]!,
@@ -348,26 +329,28 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
         },
       }),
     });
-    // 显式确认只读 review（segment=2，尚无 Run）后立刻崩溃 recover()
-    store.resumeCase({
+    // 显式确认只读 review（segment=2）后立刻崩溃 recover() -> release -> step
+    const revStep = store.stepV6Room({
       requestId: 'r3-gap-res-rev',
       caseId: rlGap.caseId,
       expectedRevision: dGap.revision,
+      instanceId: 'sc-old',
       next: 'review',
       extraRuns: 1,
     });
     store.recover({ instanceId: 'sc-new' });
-    const afterRecStatus = store.queryCaseStatus(rlGap.caseId)!;
-    assert.equal(afterRecStatus.reason, 'sidecar_crashed_mid_transition');
-    assert.equal(afterRecStatus.exit?.anchor?.stage, 'review');
-
-    const resAfterGap = store.resumeCase({
+    const relGap = store.releaseRun({ requestId: 'r3-gap-rel', runId: revStep.runIds![0]! });
+    const resAfterGap = store.stepV6Room({
       requestId: 'r3-gap-res-after',
       caseId: rlGap.caseId,
-      expectedRevision: afterRecStatus.revision,
+      expectedRevision: relGap.revision,
+      instanceId: 'sc-new',
+      next: 'review',
+      extraRuns: 1,
     });
+    assert.equal(resAfterGap.plan.kind, 'launch');
     assert.equal(resAfterGap.plan.stage, 'review');
-    assert.equal(resAfterGap.plan.writesWorkspace, false, '恢复间隙崩溃绝不能回溯上段 implement 升写权');
+    assert.equal(resAfterGap.plan.writesWorkspace, false, '只读评审崩溃恢复绝不能回溯上段 implement 升写权');
     assert.deepEqual(resAfterGap.plan.targetMembers, ['rev1']);
 
     // 2. P1#4：历史 review_completed / rework_completed 在读边界经 legacy-compat 核验 gather 广播全员显式 approve
@@ -442,23 +425,20 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
 
     // 3. P2#5：Salon 首轮盲写缺卷（currentQ 为未广播 failed_incomplete）严禁切入公开第 2 轮
     const ws3 = makeWs('C:/RepoR3SalonBlind');
-    const sb = store.startCase({
+    const sb = store.openV6Room({
       requestId: 'r3-sb-start',
       instanceId: 'sc-1',
       projectId: 'proj-r3',
       projectRoot: 'C:/RepoR3SalonBlind',
       frozenCwd: 'C:/RepoR3SalonBlind',
       workspace: ws3,
-      planInput: {
-        template: 'salon',
-        protocolVersion: PROTOCOL_VERSION,
-        startMode: 'blind_parallel',
-        brief: '盲轮缺卷禁止进公开轮',
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: true,
+      brief: '盲轮缺卷禁止进公开轮',
+      members: [
+        { id: 'p1', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp' },
+        { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+      ],
     });
     store.settleRunAndAdvanceWithSavepoint({
       runId: sb.runIds[0]!,
@@ -477,32 +457,35 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
         },
       }),
     });
-    const sbRes = store.resumeCase({ requestId: 'r3-sb-res', caseId: sb.caseId, expectedRevision: sbFail.revision });
-    assert.equal(sbRes.plan.kind, 'review');
+    const sbRes = store.stepV6Room({
+      requestId: 'r3-sb-res',
+      caseId: sb.caseId,
+      expectedRevision: sbFail.revision,
+      instanceId: 'sc-1',
+    });
+    assert.equal(sbRes.plan.kind, 'launch');
+    assert.equal(sbRes.plan.launchKind, 'reuse_blind_solicit');
     assert.equal(sbRes.plan.stage, 'salon_blind', 'blind_parallel 首轮部分失败恢复应原 Q1 补缺卷，绝不直接进入公开轮');
     assert.equal(sbRes.plan.reuseSolicitPostId, sb.solicitPostId);
     assert.deepEqual(sbRes.plan.targetMembers, ['p2']);
 
-    // 4. P2#6 & P2#8：未齐卷返航 hold 在崩溃恢复后绝不当可消费 hold，退还预算并清除；且 peer_ask_incomplete / SAVEPOINT 回滚重试原席
+    // 4. P2#6 & P2#8：未齐卷返航 hold 在崩溃恢复后退还预算并清除；子答疑崩溃后回到原提问席 p1
     const ws4 = makeWs('C:/RepoR3HoldExp');
-    const sExp = store.startCase({
+    const sExp = store.openV6Room({
       requestId: 'r3-sexp-start',
       instanceId: 'sc-old',
       projectId: 'proj-r3',
       projectRoot: 'C:/RepoR3HoldExp',
       frozenCwd: 'C:/RepoR3HoldExp',
       workspace: ws4,
-      planInput: {
-        template: 'salon',
-        protocolVersion: PROTOCOL_VERSION,
-        startMode: 'sequential',
-        maxRuns: 8,
-        brief: '未齐卷 hold 崩溃回收与原席重试',
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-acp', canAsk: ['p2'] },
-          { id: 'p2', role: 'peer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: false,
+      maxRuns: 8,
+      brief: '未齐卷 hold 崩溃回收与原席重试',
+      members: [
+        { id: 'p1', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp', canAsk: ['p2'] },
+        { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+      ],
     });
     const askExp = store.settleRunAndAdvanceWithSavepoint({
       runId: sExp.runIds[0]!,
@@ -517,58 +500,22 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
         },
       }),
     });
-    // 启动扣 1 (剩 7)，ask_peer 预扣 2 (剩 5，hold=1)；子 Run 崩溃 -> recover -> release -> resume
+    // 启动扣 1 (剩 7)，ask_peer 预扣 2 (剩 5，hold=1)；子 Run 崩溃 -> recover -> release -> step
     assert.equal(askExp.remainingRuns, 5);
     store.recover({ instanceId: 'sc-new' });
     const relChild = store.releaseRun({ requestId: 'r3-rel-child', runId: askExp.reservedRunIds[0]! });
-    const resExp = store.resumeCase({
+    const resExp = store.stepV6Room({
       requestId: 'r3-res-exp',
       caseId: sExp.caseId,
       expectedRevision: relChild.revision,
+      instanceId: 'sc-new',
     });
-    assert.equal(resExp.plan.consumeReturnHoldAskPostId, undefined, '未齐卷 hold 绝不能被误认为可消费返航额度');
+    assert.equal(resExp.plan.kind, 'launch');
     assert.deepEqual(resExp.plan.targetMembers, ['p1'], '子答疑崩溃/失败后应回到原提问席 p1 而不跳过');
-    assert.equal(store.queryCaseStatus(sExp.caseId)?.remainingRuns, 6, '过期未齐卷 hold 额度(+1)已退还');
+    assert.equal(store.queryCaseStatus(sExp.caseId)?.remainingRuns, 5, '退还旧 hold(+1) 后再扣新 Run(-1) 净余 5');
     assert.deepEqual(store.queryCaseDetail(sExp.caseId)?.returnHolds, {});
 
-    // 5. P2#7：生产期 handover 保留完整评审额度 + 空串 sessionKey/memoryKey 归一为 null
-    const ws5 = makeWs('C:/RepoR3Handover');
-    const rlHo = store.startCase({
-      requestId: 'r3-ho-start',
-      instanceId: 'sc-1',
-      projectId: 'proj-r3',
-      projectRoot: 'C:/RepoR3Handover',
-      frozenCwd: 'C:/RepoR3Handover',
-      workspace: ws5,
-      planInput: {
-        template: 'review_loop',
-        protocolVersion: PROTOCOL_VERSION,
-        maxRuns: 2, // 启动扣 1 剩 1；1 名 reviewer 需保留 1 -> handover 需 1+1=2 > 1 必拒！
-        brief: '生产期 handover 配额保护',
-        members: [
-          { id: 'a1', role: 'author', workerId: 'agy-acp', canHandover: ['a2'] },
-          { id: 'a2', role: 'author', workerId: 'codex-gpt' },
-          { id: 'rev1', role: 'reviewer', workerId: 'hermes-acp' },
-        ],
-      },
-    });
-    const hoRes = store.settleRunAndAdvanceWithSavepoint({
-      runId: rlHo.runIds[0]!,
-      instanceId: 'sc-1',
-      status: 'completed',
-      planAdvance: () => ({
-        reserve: {
-          kind: 'handover',
-          stage: 'implement',
-          triggerPost: { kind: 'question', fromMember: 'a1', toMembers: ['a2'], payload: { kind: 'handover' } },
-          runs: [{ memberId: 'a2', adapter: 'codex-gpt', purpose: 'implement', access: 'write', sessionKey: '  ', memoryKey: '' }],
-        },
-      }),
-    });
-    assert.equal(hoRes.savepointRolledBack, true);
-    assert.equal(hoRes.exitFact?.reason, 'budget_exhausted', '生产期 handover 必须保留后续评审名册配额');
-
-    // 空串 sessionKey/memoryKey 在正常预留中统一归一为 null，连续两次绝不触发裸 SQLite UNIQUE 错误
+    // 5. 空串 sessionKey/memoryKey 在正常预留中统一归一为 null，连续两次绝不触发裸 SQLite UNIQUE 错误
     const ws5b = makeWs('C:/RepoR3EmptyKey');
     const cKey = store.startCase({
       requestId: 'r3-key-start',
@@ -604,32 +551,30 @@ test('回归 #10（P1#1/#4 + P2#5/#6/#7/#8/#9）：恢复间隙崩溃、历史�
     assert.equal(kRes.reservedRunIds.length, 2);
     assert.equal(store.queryRunDetail(kRes.reservedRunIds[0]!)?.sessionKey, null);
 
-    // 6. V6 全房物理占用闭合（封堵 case-78df606f）：多成员 Case 存在在途 Run 时 pause 暂不杀进程，但 close 一律拒收 BUSY/case_has_active_runs，待全部 Run 停稳释放后方可闭案
+    // 6. V6 全房物理占用闭合（封堵 case-78df606f）：多成员房间存在在途 Run 时 close 一律拒收 BUSY/case_has_active_runs，待全部 Run 停稳释放后方可闭案
     const ws6 = makeWs('C:/RepoR3MultiCtrl');
-    const mc = store.startCase({
+    const mc = store.openV6Room({
       requestId: 'r3-mc-start',
       instanceId: 'sc-1',
       projectId: 'proj-r3',
       projectRoot: 'C:/RepoR3MultiCtrl',
       frozenCwd: 'C:/RepoR3MultiCtrl',
       workspace: ws6,
-      planInput: {
-        template: 'consult',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: '多成员在途 pause/close 封堵校验',
-        members: [{ id: 'm1', workerId: 'agy-acp' }, { id: 'm2', workerId: 'codex-gpt' }],
-      },
+      policy: null,
+      blind: false,
+      brief: '多成员在途 close 封堵校验',
+      members: [
+        { id: 'm1', role: 'advisor', profile: 'agy-acp', adapter: 'agy-acp' },
+        { id: 'm2', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' },
+      ],
     });
-    const mcPaused = store.pauseCase({ requestId: 'r3-mc-pause', caseId: mc.caseId, expectedRevision: 1 });
-    assert.equal(mcPaused.state, 'waiting');
-    assert.equal(store.queryRunStatus(mc.runIds[0]!)?.status, 'starting', 'pause 不主动杀进程');
     assert.throws(
-      () => store.closeCase({ requestId: 'r3-mc-close-blocked', caseId: mc.caseId, expectedRevision: mcPaused.revision }),
+      () => store.closeCase({ requestId: 'r3-mc-close-blocked', caseId: mc.caseId, expectedRevision: 1 }),
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.BUSY &&
         err.reason === 'case_has_active_runs',
-      '存在在途 Run 时多成员 Case 亦严禁直接 close（封堵 case-78df606f）',
+      '存在在途 Run 时多成员房间严禁直接 close（封堵 case-78df606f）',
     );
     for (const rid of mc.runIds) {
       store.settleRunAndAdvanceWithSavepoint({

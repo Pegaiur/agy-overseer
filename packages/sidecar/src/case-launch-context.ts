@@ -133,12 +133,22 @@ export function resolveStoredRunLaunchWorkspace(params: {
     };
   }
 
+  const configWsMode =
+    typeof caseDetail.config['workspaceMode'] === 'string'
+      ? caseDetail.config['workspaceMode']
+      : undefined;
+  const firstRunWsMode =
+    typeof firstRunInput?.['workspaceMode'] === 'string'
+      ? (firstRunInput['workspaceMode'] as string)
+      : undefined;
+  const isExplicitReuse = configWsMode === 'reuse' || firstRunWsMode === 'reuse';
+
   let reuseWorktree: LaunchRunRequest['reuseWorktree'];
   let expectedLockedCheckout: LaunchRunRequest['expectedLockedCheckout'];
-  if (!worktreeOverride && ws && ws.kind === 'worktree') {
+  if (!worktreeOverride && ws && (ws.kind === 'worktree' || isExplicitReuse)) {
     reuseWorktree = {
       worktreePath: ws.checkoutRoot,
-      expectedCheckoutRoot: sourceCheckoutRoot,
+      ...(ws.kind === 'worktree' ? { expectedCheckoutRoot: sourceCheckoutRoot } : {}),
       cwdRel,
       baselineCommit: ws.baseCommit,
       scope: plan.scope,
@@ -146,7 +156,7 @@ export function resolveStoredRunLaunchWorkspace(params: {
     expectedLockedCheckout = {
       checkoutRoot: ws.checkoutRoot,
       checkoutKey: ws.checkoutKey,
-      sourceCheckoutRoot,
+      ...(ws.kind === 'worktree' ? { sourceCheckoutRoot } : {}),
     };
   }
 
@@ -197,12 +207,8 @@ export function compileStoredRunTurnSpec(params: {
         ? (runDetail.input['independentBlind'] as boolean)
         : undefined,
     explicitReviewRetry: runDetail.input['explicitReviewRetry'] === true,
-    retention: caseDetail.config['retention'] === 'standby' ? 'standby' : 'close',
     ...(member.seatKind === 'borrowed' ? { isBorrowedPersistentWorker: true } : {}),
     ...(isV6WorkerPersistent ? { v6Keep: true } : {}),
-    ...(runDetail.input['historyScope'] === 'self_only'
-      ? { historyScope: 'self_only' as const }
-      : {}),
   });
 }
 
@@ -306,8 +312,6 @@ export function resolveStoredRunLaunchOverrides(params: {
     return undefined;
   };
   const v6Identity = resolveStoredRunV6Identity({ caseDetail, runDetail, member, rawMemberObj });
-  const isStandbySingle =
-    caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
   const forceIndependentSession = turnSpec.forceIndependentSession;
   const isEphemeralTurn = turnSpec.sessionLifespan === 'ephemeral' || isInlineChild;
 
@@ -338,10 +342,10 @@ export function resolveStoredRunLaunchOverrides(params: {
     sourceRunId: cfgSourceRunId ?? optMetaStr('sourceRunId'),
     sourceMode:
       cfgSourceMode ?? (rawSrcMode === 'changes' || rawSrcMode === 'default' ? rawSrcMode : undefined),
-    // V6 Worker 与 standby single 严禁将历史初始 threadId 重新当作本轮显式覆盖
+    // V6 Worker 严禁将历史初始 threadId 重新当作本轮显式覆盖
     threadId:
       runOwnStr('threadId') ??
-      (caseDetail.template === 'single' && !isStandbySingle && !v6Identity.isV6Worker
+      (caseDetail.template === 'single' && !v6Identity.isV6Worker
         ? optMetaStr('threadId')
         : undefined),
     workerId:

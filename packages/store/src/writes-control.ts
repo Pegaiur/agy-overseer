@@ -51,7 +51,6 @@ export interface ReleaseRunInput {
   readonly caseId?: string;
   readonly workspaceId?: string;
   readonly expectedRevision?: number;
-  readonly confirmedStopped?: boolean;
   readonly note?: string;
   readonly reason?: string;
   readonly now?: string;
@@ -309,7 +308,6 @@ export function finalizeStopControlTx(
 /**
  * 显式释放（action='release'）：
  * - 先重放 requestId（不符抛 REQUEST_CONFLICT）；
- * - confirmedStopped 可省略，仅显式 false 报 INVALID_INPUT；
  * - 核对 expectedRevision 与 Run 归属；仍在途报 STALE_CONTROL；
  * - 清理匹配 writer_run_id（闭案补清空闲 owner_case_id）、设 released_at、记 binding.explicitRelease、revision+1、写 control(release)。
  */
@@ -370,14 +368,6 @@ export function releaseRunTx(
           : [],
         replayed: true,
       };
-    }
-
-    if (input.confirmedStopped === false) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        'confirmedStopped 显式为 false，拒绝释放未知运行占位。',
-        { reason: 'confirmed_stopped_false' },
-      );
     }
 
     const run = db

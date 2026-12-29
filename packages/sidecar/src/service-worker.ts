@@ -11,7 +11,9 @@ import {
   inferDispatchDefaultPurpose,
   isV6WorkerCaseConfig,
   normalizeValidatedSources,
+  readRawWorkspaceOption,
   resolveEffectiveWorkspaceOption,
+  resolveValidatedWorkspaceMode,
   resolveWorkerSlot,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
@@ -21,6 +23,7 @@ import {
   type RawCaseSourceInput,
   type RunAccess,
   type WorkerExecutionSnapshot,
+  type WorkerMemoryScope,
   type WorkerSlotSpec,
   type WorkspaceDispatchMode,
   type WorkspaceKind,
@@ -40,10 +43,13 @@ import {
   asOptStr,
   asOptStrArr,
   assertAdapterMatchesSlot,
+  assertNoDeprecatedDispatchFields,
+  assertValidWorkerModeField,
   extractSlotCallerOverrides,
   extractWorkerExecutionPayloadFields,
   isCanonicalDriverId,
   parseStoredCanonicalIntent,
+  validateStrictDispatchFields,
 } from './service-v6-helpers.ts';
 import { validateWorkspaceSelectors } from './service-workspace.ts';
 import { computeHermesReservationMemoryKey } from './session-wiring.ts';
@@ -60,27 +66,6 @@ import {
 
 function isSlotSelectorName(value: string): boolean {
   return isWorkerSlotSelector(value);
-}
-
-/**
- * 判断 dispatch 请求是否命中 V6 Worker 编排形态（W2/W3A 与尚未迁出的旧测试并存）：
- * - action === 'retire' | 'release'；
- * - 显式传入布尔 keep 字段；
- * - 传入非配置槽位/非驱动名的显式 workerId（严禁把任意未识别 workerId 回落成配置槽位）。
- */
-export function isV6WorkerDispatchRequest(
-  input: Record<string, unknown>,
-  _store?: StoreHandle,
-): boolean {
-  const action = asOptStr(input['action']);
-  if (action === 'retire' || action === 'release') return true;
-  if (typeof input['keep'] === 'boolean') return true;
-  if (input['retention'] !== undefined) return false;
-  const rawWorkerId = asOptStr(input['workerId']);
-  if (!rawWorkerId) return false;
-  if (isSlotSelectorName(rawWorkerId)) return false;
-  if (isCanonicalDriverId(rawWorkerId)) return false;
-  return true;
 }
 
 export interface HandleV6WorkerDispatchEnv {
@@ -106,6 +91,7 @@ export interface HandleV6WorkerDispatchEnv {
 export async function handleV6WorkerDispatch(env: HandleV6WorkerDispatchEnv): Promise<unknown> {
   const { input, store, engine } = env;
   const action = asOptStr(input['action']);
+  assertNoDeprecatedDispatchFields(input, action);
 
   if (action === 'retire') {
     const requestId = asOptStr(input['requestId']) ?? `req-${crypto.randomUUID()}`;
@@ -141,10 +127,17 @@ export async function handleV6WorkerDispatch(env: HandleV6WorkerDispatchEnv): Pr
       caseId: asOptStr(input['caseId']),
       workspaceId: asOptStr(input['workspaceId']),
       expectedRevision: asOptNum(input['expectedRevision']),
-      confirmedStopped: asOptBool(input['confirmedStopped']),
       reason: asOptStr(input['reason']),
       note: asOptStr(input['note']),
     });
+  }
+
+  if (action !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `不支持的 dispatch action=${action}（仅允许省略或 retire / release）。`,
+      { reason: 'unsupported_dispatch_action', details: { action } },
+    );
   }
 
   const rawWorkerId = asOptStr(input['workerId']);
@@ -167,6 +160,8 @@ async function handleContinueV6Worker(
 ): Promise<unknown> {
   const { input, store, engine, drivers, workersLoader, runsDir, probeWorkspaceFn, assertNotDraining } = env;
   const requestId = asOptStr(input['requestId']) ?? `req-${crypto.randomUUID()}`;
+  assertValidWorkerModeField(input['mode']);
+  const strictFields = validateStrictDispatchFields(input);
   const brief = asOptStr(input['brief']);
   if (!brief) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, '续问 Worker 必须提供非空 brief。', {
@@ -189,23 +184,7 @@ async function handleContinueV6Worker(
     );
   }
 
-  const rawMode = input['mode'];
-  if (rawMode !== undefined) {
-    if (typeof rawMode !== 'string' || rawMode.trim().length === 0) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串。', {
-        reason: 'invalid_field_value',
-        details: { field: 'mode' },
-      });
-    }
-    const modeLower = rawMode.trim().toLowerCase();
-    if (modeLower === 'any' || modeLower === 'all') {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${rawMode.trim()}"。`,
-        { reason: 'reserved_wait_mode', details: { field: 'mode' } },
-      );
-    }
-  }
+  assertValidWorkerModeField(input['mode']);
 
   // 恢复 Worker 原独立运行的冻结工作区（严禁消费调用方隐式 sessionRoot 重探或写死 workspaceKind='direct'）
   const explicitSelectors = validateWorkspaceSelectors(input);
@@ -371,6 +350,8 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
   } = env;
 
   const requestId = asOptStr(input['requestId']) ?? `req-${crypto.randomUUID()}`;
+  assertValidWorkerModeField(input['mode']);
+  const strictFields = validateStrictDispatchFields(input);
   const brief = asOptStr(input['brief']);
   if (!brief) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'dispatch 必须提供非空 brief。', {
@@ -390,7 +371,10 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
           : undefined
       : undefined;
 
-  const rawWsObj = resolveEffectiveWorkspaceOption(input);
+  const { workspaceMode } = resolveValidatedWorkspaceMode({
+    isolation: input['isolation'],
+    workspace: readRawWorkspaceOption(input),
+  });
   const reuseWsId = extractReuseWorkspaceId(input);
   const existingReuseWs = reuseWsId ? store.queryWorkspace(reuseWsId) : null;
   const explicitSelectors = validateWorkspaceSelectors(input);
@@ -423,14 +407,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
   const loadedWorkers = existingReq ? undefined : await workersLoader.loadHot();
   const requestedSlot = rawProfile ?? inferredSlot;
   const probeCache = new Map<string, DriverProbeResult | undefined>();
-  const imagePaths = asOptStrArr(input['imagePaths']);
-  const rawWsMode = rawWsObj?.['mode'];
-  const workspaceMode: WorkspaceDispatchMode =
-    rawWsMode === 'worktree' || rawWsMode === 'reuse' || rawWsMode === 'direct'
-      ? rawWsMode
-      : input['isolation'] === 'worktree'
-        ? 'worktree'
-        : 'direct';
+  const imagePaths = strictFields.imagePaths;
   const needsWorktreeCap =
     workspaceMode === 'worktree' ||
     (workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
@@ -467,6 +444,10 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       adapter: rawAdapter,
       slotAdapter: previewSlot.adapter,
     });
+    const rawInputMemoryScope =
+      input['memoryScope'] === null
+        ? null
+        : (asOptStr(input['memoryScope']) as WorkerMemoryScope | undefined);
     const resolved = await resolveWorkerAndBuildSnapshot({
       loaded: loadedWorkers!,
       workerId: requestedSlot,
@@ -476,6 +457,7 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
         ...(asOptStr(input['model']) ? { model: asOptStr(input['model']) } : {}),
         ...(asOptStr(input['thoughtLevel']) ? { thoughtLevel: asOptStr(input['thoughtLevel']) } : {}),
         ...(asOptStr(input['mode']) ? { mode: asOptStr(input['mode']) } : {}),
+        ...(rawInputMemoryScope !== undefined ? { memoryScope: rawInputMemoryScope } : {}),
       },
       requiredCapabilities: requiredCaps,
     });
@@ -523,7 +505,14 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       explicitAdapter: adapter,
     }) ?? 'consult';
   const access: RunAccess = purpose === 'implement' ? 'write' : 'read';
-  const rawEphemeral = asOptBool(input['ephemeral']);
+  if (workspaceMode === 'worktree' && access !== 'write') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",
+      { reason: 'worktree_requires_write_access' },
+    );
+  }
+  const rawEphemeral = strictFields.ephemeral;
   const threadId = asOptStr(input['threadId']);
   validateExternalCodexEphemeralInput({
     adapter,
@@ -536,8 +525,8 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
   const workerId = `wrk-${crypto.randomUUID()}`;
   const runId = `run-${crypto.randomUUID()}`;
   const title = asOptStr(input['title']) ?? brief.slice(0, 80);
-  const scope = asOptStrArr(input['scope']) ?? (Array.isArray(rawWsObj?.scope) ? rawWsObj.scope : undefined);
-  const entryPaths = asOptStrArr(input['entryPaths']);
+  const scope = strictFields.scope;
+  const entryPaths = strictFields.entryPaths;
   const rawSources = input['sources'] as readonly RawCaseSourceInput[] | undefined;
   const normalizedSources = rawSources
     ? normalizeValidatedSources(rawSources, {
@@ -712,13 +701,6 @@ async function handleCreateV6Worker(env: HandleV6WorkerDispatchEnv): Promise<unk
       : undefined;
 
   if (workspaceMode === 'worktree') {
-    if (access !== 'write') {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        "仅写任务（purpose='implement'）允许新建独立工作树，只读任务请使用 direct 或 reuse。",
-        { reason: 'worktree_requires_write_access' },
-      );
-    }
     if (!worktreeManager) {
       throw new ContractError(ERROR_CODES.UNSUPPORTED, 'Sidecar 未配置 WorktreeManager，无法创建工作树。', {
         reason: 'worktree_manager_unavailable',

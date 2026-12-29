@@ -72,11 +72,11 @@ export const SUGGESTED_ACTIONS = Object.freeze([
   'query_detail',
   'stop',
   'release',
-  'resume',
-  'resume:retry',
-  'resume:rework',
-  'resume:review',
-  'resume:publish',
+  'step',
+  'step:retry',
+  'step:rework',
+  'step:review',
+  'step:publish',
   'close',
   'retry',
   'provide_workspace',
@@ -89,7 +89,15 @@ export type SuggestedAction = (typeof SUGGESTED_ACTIONS)[number];
 
 const SUGGESTED_ACTION_SET: ReadonlySet<string> = new Set(SUGGESTED_ACTIONS);
 
-/** 去重并截断至最多 3 个合法 suggestedActions 枚举。 */
+const LEGACY_RESUME_ACTION_MAP: Readonly<Record<string, SuggestedAction>> = Object.freeze({
+  resume: 'step',
+  'resume:retry': 'step:retry',
+  'resume:rework': 'step:rework',
+  'resume:review': 'step:review',
+  'resume:publish': 'step:publish',
+});
+
+/** 去重并截断至最多 3 个合法 suggestedActions 枚举（兼容将历史 resume/* 自动映射为 step/*）。 */
 export function normalizeSuggestedActions(
   actions: readonly string[] | undefined,
 ): readonly SuggestedAction[] {
@@ -98,11 +106,13 @@ export function normalizeSuggestedActions(
   const seen = new Set<string>();
   for (const item of actions) {
     if (result.length >= 3) break;
-    if (typeof item !== 'string' || !SUGGESTED_ACTION_SET.has(item) || seen.has(item)) {
+    if (typeof item !== 'string') continue;
+    const mapped = LEGACY_RESUME_ACTION_MAP[item] ?? item;
+    if (!SUGGESTED_ACTION_SET.has(mapped) || seen.has(mapped)) {
       continue;
     }
-    seen.add(item);
-    result.push(item as SuggestedAction);
+    seen.add(mapped);
+    result.push(mapped as SuggestedAction);
   }
   return result;
 }

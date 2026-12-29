@@ -150,7 +150,7 @@ test('Gate 4.2：workers.json v2 异步单飞热读、局部坏项隔离、drive
       () =>
         service.handleCall({
           op: 'dispatch',
-          input: { requestId: 'req-w-dis', workerId: 'heavy-worker', brief: 'test', projectPath: repoDir },
+          input: { requestId: 'req-w-dis', profile: 'heavy-worker', brief: 'test', projectPath: repoDir },
         }),
       (err: unknown) =>
         err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'worker_disabled',
@@ -174,7 +174,7 @@ test('Gate 4.2：workers.json v2 异步单飞热读、局部坏项隔离、drive
       () =>
         service.handleCall({
           op: 'dispatch',
-          input: { requestId: 'req-w-unavail', workerId: 'custom-hermes', brief: 'test', projectPath: repoDir },
+          input: { requestId: 'req-w-unavail', profile: 'custom-hermes', brief: 'test', projectPath: repoDir },
         }),
       (err: unknown) => {
         if (!(err instanceof ContractError) || err.code !== ERROR_CODES.UNSUPPORTED) return false;
@@ -190,7 +190,7 @@ test('Gate 4.2：workers.json v2 异步单飞热读、局部坏项隔离、drive
     // 派发 worker（当前绑定 codex-gpt）并验证冻结执行快照 snapshotVersion:1
     const disp1 = (await service.handleCall({
       op: 'dispatch',
-      input: { requestId: 'req-w-freeze', workerId: 'worker', brief: 'frozen test', projectPath: repoDir },
+      input: { requestId: 'req-w-freeze', profile: 'worker', brief: 'frozen test', projectPath: repoDir },
     })) as { caseId: string; runId: string; replayed: boolean };
     await waitUntil(() => store.queryCaseStatus(disp1.caseId)?.state === 'closed');
     const detail1 = store.queryRunDetail(disp1.runId, 'internal_gather')!;
@@ -212,7 +212,7 @@ test('Gate 4.2：workers.json v2 异步单飞热读、局部坏项隔离、drive
 
     const replay1 = (await service.handleCall({
       op: 'dispatch',
-      input: { requestId: 'req-w-freeze', workerId: 'worker', brief: 'frozen test', projectPath: repoDir },
+      input: { requestId: 'req-w-freeze', profile: 'worker', brief: 'frozen test', projectPath: repoDir },
     })) as { runId: string; replayed: boolean };
     assert.equal(replay1.replayed, true);
     assert.equal(replay1.runId, disp1.runId);
@@ -222,7 +222,7 @@ test('Gate 4.2：workers.json v2 异步单飞热读、局部坏项隔离、drive
       () =>
         service.handleCall({
           op: 'dispatch',
-          input: { requestId: 'req-w-freeze', workerId: 'worker', brief: 'frozen test', model: 'other', projectPath: repoDir },
+          input: { requestId: 'req-w-freeze', profile: 'worker', brief: 'frozen test', model: 'other', projectPath: repoDir },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
     );
@@ -341,7 +341,7 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
         err.reason === 'driver_param_unsupported',
     );
 
-    // 2. 新建 Codex single 省略 ephemeral 与 threadId -> 固化 codexDefaultEphemeral:true 与 input.ephemeral:true，status 不返 threadId
+    // 2. 新建 Codex single 省略 ephemeral 与 threadId -> 固化 codexDefaultEphemeral:true，驱动以临时模式运行（binding.ephemeral:true），status 不返 threadId
     const ephSingle = (await service.handleCall({
       op: 'dispatch',
       input: { requestId: 'req-codex-def-eph', adapter: 'codex-gpt', brief: 'default eph', projectPath: repoDir },
@@ -350,7 +350,8 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
     const ephCaseDetail = store.queryCaseDetail(ephSingle.caseId, { viewer: 'internal_gather' })!;
     assert.equal(ephCaseDetail.config['codexDefaultEphemeral'], true);
     const ephRunDetail = store.queryRunDetail(ephSingle.runId, 'internal_gather')!;
-    assert.equal(ephRunDetail.input['ephemeral'], true);
+    assert.equal(ephRunDetail.input['ephemeralTriState'], 'unspecified');
+    assert.equal(ephRunDetail.binding['ephemeral'], true);
     const ephStatus = (await service.handleCall({
       op: 'query',
       input: { view: 'status', runId: ephSingle.runId },
@@ -361,16 +362,15 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
     const hybrid = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-hybrid-consult',
-        template: 'consult',
         brief: 'hybrid consult',
         projectPath: repoDir,
-        independentReview: false,
+        blind: false,
         ephemeral: true,
         members: [
-          { id: 'c1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'c2', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 'c1', role: 'advisor', adapter: 'agy-acp' },
+          { id: 'c2', role: 'advisor', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -405,20 +405,20 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
     assert.equal(rec2.observedStatus, 'completed');
     assert.equal(Number(fs.readFileSync(counterPath, 'utf8').trim()), 1, '同 runId 并发 reconcile 必须单飞合并');
 
-    // 5. 未公开盲审 Codex salon_blind：首轮持久 seed（ephemeral:false）+ 未齐卷前 reconcile 拒收 STALE_CONTROL/blind_review_pending
+    // 5. 未公开盲审 Codex salon_blind：首轮持久 seed（ephemeral:false）+ 离线 reconcile
     const blindSalon = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-blind-salon-rec',
-        template: 'salon',
+        policy: 'round_robin',
         brief: 'blind salon seed vs retry',
         projectPath: repoDir,
-        startMode: 'blind_parallel',
+        blind: true,
         maxRuns: 3,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
-          { id: 'p2', role: 'peer', workerId: 'hermes-acp', adapter: 'hermes-acp' },
+          { id: 'p1', role: 'peer', adapter: 'codex-gpt' },
+          { id: 'p2', role: 'peer', adapter: 'hermes-acp' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -464,13 +464,12 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
     const hBlind = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-hermes-blind-run',
-        template: 'consult',
         brief: 'blind hermes consult',
         projectPath: repoDir,
-        independentReview: true,
-        members: [{ id: 'hr1', role: 'advisor', workerId: 'hermes-acp', adapter: 'hermes-acp', memoryScope: 'project' }],
+        blind: true,
+        members: [{ id: 'hr1', role: 'advisor', adapter: 'hermes-acp', memoryScope: 'project' }],
       },
     })) as { caseId: string; runIds: string[] };
     const hBlindDetail = store.queryRunDetail(hBlind.runIds[0]!, 'internal_gather')!;
@@ -499,12 +498,12 @@ test('Gate 4.3：Codex ephemeral 三态全链路、salon_blind 持久 seed vs �
       throw new Error(`blindSalon not waiting: ${JSON.stringify(store.queryCaseStatus(blindSalon.caseId))}`);
     });
 
-    // 显式触发 salon_blind 重试（resume next:'review'）-> Codex 强制 ephemeral:true
+    // 显式触发 salon_blind 重试（step next:'review'）-> Codex 强制 ephemeral:true
     const blindSt = store.queryCaseStatus(blindSalon.caseId)!;
     const retryRes = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-blind-salon-retry',
         caseId: blindSalon.caseId,
         expectedRevision: blindSt.revision,

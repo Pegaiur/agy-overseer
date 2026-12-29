@@ -12,7 +12,9 @@ import {
   mapV6PolicyToTemplate,
   normalizeValidatedSourceSelection,
   normalizeValidatedSources,
+  readRawWorkspaceOption,
   resolveEffectiveWorkspaceOption,
+  resolveValidatedWorkspaceMode,
   shouldPersistCodexDefaultEphemeral,
   validateExternalCodexEphemeralInput,
   type DriverProbeResult,
@@ -67,6 +69,7 @@ export async function handleV6CaseOpen(params: {
     readonly hasCallerPath: boolean;
     readonly hasExplicitPath?: boolean;
   };
+  readonly validatedWorkspaceMode?: WorkspaceDispatchMode;
   readonly store: StoreHandle;
   readonly engine: CaseEngine;
   readonly drivers: DriverRegistryPort;
@@ -111,12 +114,31 @@ export async function handleV6CaseOpen(params: {
         ? input['blind'] !== false
         : input['blind'] === true;
 
+  if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'case(open) 禁止在顶层传入 mode，请在对应成员项中设置 members[].mode。',
+      { reason: 'top_level_mode_forbidden_with_members', details: { field: 'mode' } },
+    );
+  }
   if (!Array.isArray(input['members']) || input['members'].length < 1 || input['members'].length > 8) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case(open) 必须提供 1–8 个成员。', {
       reason: 'invalid_member_count',
     });
   }
   const rawMembers = input['members'] as readonly Record<string, unknown>[];
+  for (let idx = 0; idx < rawMembers.length; idx += 1) {
+    const rm = rawMembers[idx];
+    if (rm && typeof rm === 'object' && Object.prototype.hasOwnProperty.call(rm, 'mode') && rm['mode'] !== undefined) {
+      if (typeof rm['mode'] !== 'string' || rm['mode'].trim().length === 0) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `members[${idx}].mode 必须为非空字符串。`,
+          { reason: 'invalid_member_mode', details: { field: `members[${idx}].mode` } },
+        );
+      }
+    }
+  }
   const cwd = resolvedWorkspace.cwd;
   if (!fs.existsSync(cwd)) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `目标工作区目录不存在：${cwd}`, {
@@ -124,16 +146,15 @@ export async function handleV6CaseOpen(params: {
     });
   }
 
+  const workspaceMode =
+    params.validatedWorkspaceMode ??
+    resolveValidatedWorkspaceMode({
+      isolation: input['isolation'],
+      workspace: readRawWorkspaceOption(input),
+    }).workspaceMode;
   const effectiveWs = resolveEffectiveWorkspaceOption(input);
   const reuseWsId = extractReuseWorkspaceId(input);
   const reuseWs = reuseWsId ? store.queryWorkspace(reuseWsId) : null;
-  const rawWsMode = effectiveWs?.['mode'];
-  const workspaceMode: WorkspaceDispatchMode =
-    rawWsMode === 'worktree' || rawWsMode === 'reuse' || rawWsMode === 'direct'
-      ? rawWsMode
-      : input['isolation'] === 'worktree'
-        ? 'worktree'
-        : 'direct';
   const needsWorktreeCap =
     workspaceMode === 'worktree' || (workspaceMode === 'reuse' && reuseWs?.kind === 'worktree');
 

@@ -227,7 +227,7 @@ test('512 KiB 4 步裁剪 + Step 4 submit_wait 三级保底回执（最小回执
           class: 'needs_ruling',
           reason: 'review_unverified',
           anchor: 'case-sw-budget.s1',
-          suggestedActions: ['resume:review', 'close'],
+          suggestedActions: ['step:review', 'close'],
         },
         unresolvedRunIds: ['run-u-1'],
       },

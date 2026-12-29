@@ -73,7 +73,6 @@ export interface EngineRuntimeCounts {
   readonly activeHandles: number;
   readonly runTasks: number;
   readonly runQueues: number;
-  readonly pendingHandovers: number;
   readonly peerGrants: number;
   readonly peerChildWaiters: number;
   readonly peerChildToParent: number;

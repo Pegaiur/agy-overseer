@@ -10,7 +10,6 @@ import {
   mergeRunLiveness,
   sanitizeRunLiveness,
   type CaseMemberSpec,
-  type CaseRetention,
   type RunAccess,
   type RunLiveness,
   type SendState,
@@ -152,10 +151,6 @@ export function startCaseTx(
       );
       if (intentMatches && storedCwd === foldedCwd && storedPayload['action'] === 'start') {
         const receipt = parseJsonObject(existingPost.receipt_json);
-        const replayedRetention: CaseRetention | undefined =
-          receipt['retention'] === 'standby' || storedPayload['retention'] === 'standby'
-            ? 'standby'
-            : undefined;
         return {
           accepted: true,
           requestId,
@@ -164,7 +159,6 @@ export function startCaseTx(
           segment: Number(receipt['segment'] ?? 1),
           revision: Number(receipt['revision'] ?? 1),
           waitId: String(receipt['waitId'] ?? `${existingPost.case_id}.s1`),
-          ...(replayedRetention ? { retention: replayedRetention } : {}),
           replayed: true,
         };
       }
@@ -282,9 +276,7 @@ export function startCaseTx(
       ...(typeof inp['keepSessionDir'] === 'boolean' ? { keepSessionDir: inp['keepSessionDir'] } : {}),
     };
 
-    const retention: CaseRetention = input.retention === 'standby' ? 'standby' : 'close';
     const config = {
-      ...(retention === 'standby' ? { retention } : {}),
       maxRuns,
       maxReworks: 0,
       pendingWakes: [],
@@ -345,13 +337,11 @@ export function startCaseTx(
       segment: 1,
       revision: 1,
       waitId,
-      ...(retention === 'standby' ? { retention } : {}),
     };
 
     const controlPayload = {
       action: 'start',
       template: 'single',
-      ...(retention === 'standby' ? { retention } : {}),
       ephemeralTriState: true,
       canonicalIntent: input.canonicalIntent,
       frozenCwd: foldedCwd,

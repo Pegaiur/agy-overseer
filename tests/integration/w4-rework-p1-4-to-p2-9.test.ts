@@ -52,18 +52,17 @@ test('P1-4：ask_return 冷启返航完整保留原阶段必需工件（rework �
     const rl = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p14-rl',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'SCENARIO_REWORK_ASK_RETURN',
         projectPath: h.repoDir,
         maxReworks: 1,
         maxRuns: 12,
-        peerMode: 'end_turn',
         members: [
-          { id: 'author', role: 'author', workerId: 'hermes-acp', adapter: 'hermes-acp', access: 'write', canAsk: ['adv'] },
-          { id: 'rev1', role: 'reviewer', workerId: 'agy-expert', adapter: 'agy-acp', access: 'read' },
-          { id: 'adv', role: 'advisor', workerId: 'agy-expert', adapter: 'agy-acp', access: 'read' },
+          { id: 'author', role: 'author', profile: 'hermes-acp', adapter: 'hermes-acp', access: 'write', canAsk: ['adv'], inlinePeer: false },
+          { id: 'rev1', role: 'reviewer', profile: 'agy-expert', adapter: 'agy-acp', access: 'read' },
+          { id: 'adv', role: 'advisor', profile: 'agy-expert', adapter: 'agy-acp', access: 'read' },
         ],
       },
     })) as { caseId: string };
@@ -78,19 +77,18 @@ test('P1-4：ask_return 冷启返航完整保留原阶段必需工件（rework �
     const sl = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p14-salon',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
+        end: 'explicit',
         brief: 'SCENARIO_SALON_ASK_RETURN',
         projectPath: h.repoDir,
-        startMode: 'sequential',
-        salonEnd: 'explicit',
-        peerMode: 'end_turn',
         maxRuns: 10,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'hermes-acp', adapter: 'hermes-acp', canAsk: ['adv'] },
-          { id: 'adv', role: 'advisor', workerId: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', inlinePeer: false },
+          { id: 'p2', role: 'peer', profile: 'hermes-acp', adapter: 'hermes-acp', canAsk: ['adv'], inlinePeer: false },
+          { id: 'adv', role: 'advisor', profile: 'agy-expert', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string };
@@ -138,17 +136,16 @@ test('P1-5：非盲评审续谈中 R1 向白名单 R2 发起 ask_peer，子轮 a
     const rl = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p15-start',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'P1-5 非盲评审续谈 ask_reply 验证',
         projectPath: h.repoDir,
         maxRuns: 14,
-        peerMode: 'end_turn',
         members: [
-          { id: 'author', role: 'author', workerId: 'agy-expert', adapter: 'agy-acp', access: 'write' },
-          { id: 'r1', role: 'reviewer', workerId: 'agy-expert', adapter: 'agy-acp', access: 'read', canAsk: ['r2'] },
-          { id: 'r2', role: 'reviewer', workerId: 'codex-gpt', adapter: 'codex-gpt', access: 'read' },
+          { id: 'author', role: 'author', profile: 'agy-expert', adapter: 'agy-acp', access: 'write' },
+          { id: 'r1', role: 'reviewer', profile: 'agy-expert', adapter: 'agy-acp', access: 'read', canAsk: ['r2'], inlinePeer: false },
+          { id: 'r2', role: 'reviewer', profile: 'codex-gpt', adapter: 'codex-gpt', access: 'read' },
         ],
       },
     })) as { caseId: string };
@@ -160,14 +157,13 @@ test('P1-5：非盲评审续谈中 R1 向白名单 R2 发起 ask_peer，子轮 a
     await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-p15-cont',
         caseId: rl.caseId,
         expectedRevision: rev1,
         next: 'continue',
         targetMembers: ['r1'],
         message: 'COORD_PUBLIC_DIRECTIVE_P15：请联合 R2 确认接口兼容策略',
-        messageScope: 'public',
       },
     });
     await waitUntil(
@@ -199,17 +195,17 @@ test('P1-6：未收敛 salon（max_rounds_reached）经 close 闭案后以 { cas
     const unconv = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p16-unconv',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
+        end: 'unanimous',
         brief: 'SALON_UNCONVERGED_CASE',
         projectPath: h.repoDir,
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
         maxRounds: 1,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p2', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string };
@@ -244,17 +240,17 @@ test('P1-6：未收敛 salon（max_rounds_reached）经 close 闭案后以 { cas
     const conv = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p16-conv',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
+        end: 'unanimous',
         brief: 'SALON_CONVERGED_CASE',
         projectPath: h.repoDir,
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
         maxRounds: 2,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p2', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string };
@@ -299,13 +295,25 @@ test('P1-7：带 postId 仅具 preview 的必需工件 Fail-Closed 报 required_
     const now = new Date().toISOString();
     const folded = h.repoDir.replaceAll('\\', '/').toLowerCase();
     const members = [
-      { id: 'author', workerId: 'agy-expert', adapter: 'agy-acp', role: 'author', purpose: 'implement', access: 'write' },
-      { id: 'rev1', workerId: 'agy-expert', adapter: 'agy-acp', role: 'reviewer', purpose: 'review', access: 'read' },
+      { id: 'author', profile: 'agy-expert', workerId: 'agy-expert', adapter: 'agy-acp', role: 'author', purpose: 'implement', access: 'write', seatKind: 'inline', slotIndex: 1, inlinePeer: false, canAskSpec: 'default', canAsk: [], ephemeralTriState: 'unspecified' },
+      { id: 'rev1', profile: 'agy-expert', workerId: 'agy-expert', adapter: 'agy-acp', role: 'reviewer', purpose: 'review', access: 'read', seatKind: 'inline', slotIndex: 2, inlinePeer: false, canAskSpec: 'default', canAsk: [], ephemeralTriState: 'unspecified' },
     ];
     rawDb.prepare(
       `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
        VALUES ('case-p17', 'review_loop', 'p1', ?, 'p17', 'brief', ?, ?, 'waiting', 'review_changes_requested', 2, 1, 6, '{}', 10, 11, ?, ?)`,
-    ).run(h.repoDir, JSON.stringify({ protocolVersion: 1, independentReview: true, maxRuns: 10, maxReworks: 2 }), JSON.stringify(members), now, now);
+    ).run(
+      h.repoDir,
+      JSON.stringify({
+        v6: { version: 6, kind: 'room', policy: 'verify_loop', blind: true, nextInlineSlot: 3, rosterRevision: 1, removedMemberIds: [] },
+        protocolVersion: 1,
+        independentReview: true,
+        maxRuns: 10,
+        maxReworks: 2,
+      }),
+      JSON.stringify(members),
+      now,
+      now,
+    );
     rawDb.prepare(
       `INSERT INTO workspaces (id, checkout_key, checkout_root, repo_key, kind, base_commit, owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at)
        VALUES ('ws-p17', ?, ?, ?, 'direct', NULL, 'case-p17', NULL, '{}', ?, ?)`,
@@ -329,7 +337,7 @@ test('P1-7：带 postId 仅具 preview 的必需工件 Fail-Closed 报 required_
 
     await h.service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'req-p17-rework', caseId: 'case-p17', expectedRevision: 2, next: 'rework' },
+      input: { action: 'step', requestId: 'req-p17-rework', caseId: 'case-p17', expectedRevision: 2, next: 'rework' },
     });
     await waitUntil(() => h.store.queryCaseStatus('case-p17')?.state === 'waiting');
     const detail = h.store.queryCaseDetailAllPosts('case-p17', { viewer: 'internal_gather' })!;
@@ -346,7 +354,7 @@ test('P1-7：带 postId 仅具 preview 的必需工件 Fail-Closed 报 required_
   }
 });
 
-test('P2-8 & P2-9：single 无 members 入口跨层 sources/config.sourceRunId 互斥校验 + question/note 帖不误拉发问者 report.md', async () => {
+test('P2-8 & P2-9：V6 sources/sourceRunId 互斥校验 + question/note 帖不误拉发问者 report.md', async () => {
   const dir = makeTempDir('ovsr-w4-p2-89-');
   const h = await createW4ReworkHarness(dir, (_ctx, meta) => {
     if (meta.memberId === 'p1' && meta.prompt.includes('SCENARIO_P29_ASK')) {
@@ -359,69 +367,48 @@ test('P2-8 & P2-9：single 无 members 入口跨层 sources/config.sourceRunId �
   });
 
   try {
-    for (const badInput of [
-      {
-        action: 'start',
-        requestId: 'req-p28-mcp-1',
-        template: 'single',
-        brief: '跨层互斥 1',
-        sources: [{ runId: 'run-a' }],
-        config: { sourceRunId: 'run-b' },
-      },
-      {
-        action: 'start',
-        requestId: 'req-p28-mcp-2',
-        template: 'single',
-        brief: '跨层互斥 2',
-        sourceRunId: 'run-a',
-        config: { sources: [{ runId: 'run-b' }] },
-      },
-      {
-        action: 'start',
-        requestId: 'req-p28-mcp-3',
-        template: 'single',
-        brief: '跨层互斥 3',
-        sources: [{ runId: 'run-a' }],
-        config: { sourceMode: 'changes' },
-      },
-    ]) {
-      assert.throws(
-        () =>
-          validateCaseInput({
-            action: 'open',
-            requestId: 'req-p28-v6-open',
+    assert.throws(
+      () =>
+        validateCaseInput({
+          action: 'open',
+          requestId: 'req-p28-v6-open',
+          brief: '同层互斥',
+          members: [{ id: 'm1', adapter: 'agy-acp' }],
+          sources: [{ runId: 'run-a' }],
+          sourceRunId: 'run-b',
+        }),
+      /互斥/,
+    );
+    await assert.rejects(
+      () =>
+        h.service.handleCall({
+          op: 'dispatch',
+          input: {
+            requestId: 'req-p28-disp-conflict',
             brief: '同层互斥',
-            members: [{ id: 'm1', adapter: 'agy-acp' }],
+            adapter: 'agy-acp',
+            projectPath: h.repoDir,
             sources: [{ runId: 'run-a' }],
             sourceRunId: 'run-b',
-          }),
-        /互斥/,
-      );
-      await assert.rejects(
-        () =>
-          h.service.handleCall({
-            op: 'case',
-            input: { ...badInput, adapter: 'agy-acp', projectPath: h.repoDir },
-          }),
-        (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
-      );
-    }
+          },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+    );
 
     const sl = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p29-salon',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
+        end: 'explicit',
         brief: 'SCENARIO_P29_ASK',
         projectPath: h.repoDir,
-        startMode: 'sequential',
-        salonEnd: 'explicit',
-        peerMode: 'end_turn',
         maxRuns: 8,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', canAsk: ['adv'] },
-          { id: 'adv', role: 'advisor', workerId: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', canAsk: ['adv'], inlinePeer: false },
+          { id: 'adv', role: 'advisor', profile: 'agy-expert', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string };
@@ -461,23 +448,6 @@ test('P2-8 & P2-9：single 无 members 入口跨层 sources/config.sourceRunId �
       false,
       '引用 question 帖绝不能误拉发问者的整份 report.md',
     );
-
-    const p1Run = slDetail.runs.find((r) => r.memberId === 'p1')!;
-    const cfgOnly = (await h.service.handleCall({
-      op: 'case',
-      input: {
-        action: 'start',
-        requestId: 'req-p28-cfg-only',
-        template: 'single',
-        brief: '仅通过 config.sourceRunId 传入来源',
-        adapter: 'agy-acp',
-        projectPath: h.repoDir,
-        config: { sourceRunId: p1Run.runId },
-      },
-    })) as { caseId: string; runId: string };
-    await waitUntil(() => h.store.queryRunStatus(cfgOnly.runId)?.status === 'completed');
-    const cfgOnlyRd = h.store.queryRunDetail(cfgOnly.runId, 'internal_gather')!;
-    assert.equal(cfgOnlyRd.input['sourceRunId'], p1Run.runId, 'config.sourceRunId 不得被静默丢弃');
 
     // V6 case(open) 合法 sourceRunId + sourceMode='changes' 放行，孤立 sourceMode 拒收
     assert.doesNotThrow(() =>
@@ -527,17 +497,17 @@ test('P1-6 补充：在途 salon 禁直闭，且未收敛等待 salon 经手动 
     const sl = (await h.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p16-spoof-salon',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
+        end: 'unanimous',
         brief: '未收敛即手动 close 冒充收敛',
         projectPath: h.repoDir,
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
         maxRuns: 4,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p2', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };

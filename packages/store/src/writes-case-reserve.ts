@@ -1,4 +1,4 @@
-// packages/store/src/writes-case-reserve.ts — 恢复预留、交接后继预留与轮内 peer-ask 单事务写路径
+// packages/store/src/writes-case-reserve.ts — 推进预留与轮内 peer-ask 单事务写路径
 
 import crypto from 'node:crypto';
 import {
@@ -17,7 +17,6 @@ import {
   assertTargetMembersNotBusy,
   insertRunRow,
   queryUnresolvedUnknownRunIds,
-  recordDeferredPeerFailure,
   resolveFrozenMemberSnapshotJson,
 } from './writes-primitives.ts';
 import { assertWorkerInstancePhysicallyFreeInTx } from './writes-worker-lease.ts';
@@ -49,7 +48,7 @@ export interface ReserveCaseRunsInput {
   readonly caseId: string;
   readonly segment: number;
   readonly instanceId: string;
-  readonly kind: 'resume' | 'handover';
+  readonly kind: 'resume';
   readonly stage: TurnStage;
   readonly cycle?: number;
   readonly triggerPost?: {
@@ -82,7 +81,6 @@ export interface ReserveCaseRunsResult {
 
 export type ReserveCaseRunsCoreKind =
   | 'resume'
-  | 'handover'
   | 'solicit'
   | 'ask_peer'
   | 'ask_return'
@@ -194,7 +192,7 @@ export interface CaseRowForReserve {
   readonly current_q: number;
 }
 
-/** 在调用方既有事务内执行后继 Runs 预留（不吞错，供 resumeCaseTx、reserveCaseRunsTx 与结算 SAVEPOINT 复用）。 */
+/** 在调用方既有事务内执行后继 Runs 预留（不吞错，供 stepV6RoomTx、reserveCaseRunsTx 与结算 SAVEPOINT 复用）。 */
 export function reserveCaseRunsInCurrentTx(
   db: SqliteDatabaseLike,
   caseRow: CaseRowForReserve,
@@ -208,11 +206,6 @@ export function reserveCaseRunsInCurrentTx(
 } {
   const visBefore = buildBlindVisibilityContext(db, caseRow.id, caseRow.state);
   const bbBefore = visBefore.blockingBlind;
-  if (input.kind === 'handover' && bbBefore.blocked) {
-    throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在阻断盲审，禁止执行 handover。', {
-      reason: 'blind_review_pending',
-    });
-  }
 
   const rosterMembers = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
   // 共享预留路径盲审门禁：建房、调席、手动盲审与自动盲审同源拦截借入持久 Worker
@@ -318,7 +311,7 @@ export function reserveCaseRunsInCurrentTx(
   } else {
     const directNeed = input.runs.length;
     const extraReserve =
-      input.kind === 'handover' || input.kind === 'rework' || input.kind === 'resume'
+      input.kind === 'rework' || input.kind === 'resume'
         ? reservedForFutureReview
         : 0;
     const totalNeed = directNeed + extraReserve;
@@ -490,9 +483,8 @@ export function reserveCaseRunsInCurrentTx(
 }
 
 /**
- * 单事务原子预留 resume 或 handover 后继 Runs（带 SAVEPOINT 局部回滚至 waiting）：
+ * 单事务原子预留后继 Runs（带 SAVEPOINT 局部回滚至 waiting）：
  * - 强校验 Case running / segment / 无未释放 unknown；
- * - handover 额外核验前任 Run 已终态且已释放，且同树复用既有工作区；
  * - review_loop 生产期保留完整评审名册配对预算。
  */
 export function reserveCaseRunsTx(
@@ -562,27 +554,6 @@ export function reserveCaseRunsTx(
       db.exec('RELEASE SAVEPOINT ovsr_reserve_sp;');
       reservedRunIds = [];
 
-      // 非盲 consult 仍有活跃兄弟 Run 时延迟退出，保留直连失败原因待齐卷汇总
-      if (
-        input.kind === 'handover' &&
-        hasActiveSiblingsInNonBlindConsult(db, caseRow, input.requirePredecessorSettledRunId ?? '')
-      ) {
-        recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, check.reason, now, {
-          segment: caseRow.segment,
-          solicitPostId: caseRow.current_q,
-        });
-        return {
-          ok: false,
-          caseState: 'running',
-          revision: caseRow.revision,
-          remainingRuns: caseRow.remaining_runs,
-          currentQ: caseRow.current_q,
-          triggerPostId: null,
-          reservedRunIds: [],
-          exitFact: null,
-        };
-      }
-
       const waitFact = buildProtocolExitFact({
         class: check.isBudget ? 'needs_ruling' : 'fault',
         reason: check.reason,
@@ -641,7 +612,7 @@ export interface TransitionIdleCaseToWaitingInput {
   readonly now?: string;
 }
 
-/** 当 Case 仍处 running 但无在途非轮内 Run 时（如 handover 复核被阻断），原子切回 waiting 防滞留。 */
+/** 当 Case 仍处 running 但无在途非轮内 Run 时，原子切回 waiting 防滞留。 */
 export function transitionIdleCaseToWaitingTx(
   db: SqliteDatabaseLike,
   input: TransitionIdleCaseToWaitingInput,

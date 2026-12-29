@@ -83,11 +83,12 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
     const startRes = (await env.service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-delta-salon-start',
-        template: 'salon',
-        startMode: 'blind_parallel',
-        salonEnd: 'unanimous',
+        policy: 'round_robin',
+        blind: true,
+        end: 'unanimous',
+        peerMode: 'end_turn',
         maxRounds: 4,
         maxRuns: 10,
         projectPath: env.repoDir,
@@ -100,7 +101,6 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
             adapter: CODEX_ADAPTER_ID,
             access: 'read',
             canAsk: ['a2'],
-            canHandover: ['a2'],
           },
           {
             id: 'a2',
@@ -109,7 +109,6 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
             adapter: CODEX_ADAPTER_ID,
             access: 'read',
             canAsk: ['a1'],
-            canHandover: ['a1'],
           },
         ],
       },
@@ -178,7 +177,7 @@ test('端到端 salon 持久续聊（salon_blind -> salon_turn）：delta 注入
   }
 });
 
-test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework(write|read|handover) / implement / consult 与 full 措辞对齐', async () => {
+test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework(write|read) / implement / consult 与 full 措辞对齐', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-delta-matrix-'));
   const repoDir = path.join(dir, 'repo');
   const runsDir = path.join(dir, 'runs');
@@ -200,7 +199,6 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
           adapter: 'agy-acp',
           access: 'write',
           canAsk: ['helper'],
-          canHandover: ['helper'],
         },
         {
           id: 'rev1',
@@ -238,7 +236,6 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
           adapter: m.adapter,
           access: m.access,
           canAsk: [...m.canAsk],
-          canHandover: [...m.canHandover],
         })),
       },
       compiledPlan: plan,
@@ -290,17 +287,6 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
           inputPayload: { turnContext: { stage: 'rework', cycle: 1 } },
         },
         {
-          runId: 'run-rework-handover',
-          memberId: 'author',
-          adapter: 'agy-acp',
-          purpose: 'implement',
-          access: 'write',
-          inputPayload: {
-            nextStep: '接手完成边界修复',
-            turnContext: { stage: 'rework', via: 'handover', cycle: 1 },
-          },
-        },
-        {
           runId: 'run-rework-read',
           memberId: 'author',
           adapter: 'agy-acp',
@@ -318,17 +304,6 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
           purpose: 'implement',
           access: 'write',
           inputPayload: { turnContext: { stage: 'implement', via: 'ask_return' } },
-        },
-        {
-          runId: 'run-impl-handover',
-          memberId: 'author',
-          adapter: 'agy-acp',
-          purpose: 'implement',
-          access: 'write',
-          inputPayload: {
-            nextStep: '继续收尾实现',
-            turnContext: { stage: 'implement', via: 'handover' },
-          },
         },
         {
           runId: 'run-impl-read',
@@ -404,7 +379,7 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
         ...(access ? { access } : {}),
       }).rawPrompt;
 
-    // 2. rework + write（常规 & handover）
+    // 2. rework + write
     const reworkWritePrompt = buildDelta('run-rework-write', 'write');
     assert.equal(reworkWritePrompt.includes('MATRIX_FULL_BRIEF_SENTINEL'), false);
     assert.equal(reworkWritePrompt.includes('切勿附带 outcome'), false, 'rework 严禁沿用初次实现禁 outcome 指令');
@@ -413,13 +388,6 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
     }
     assert.ok(reworkWritePrompt.includes('"action":"ask_human"'));
     assert.ok(reworkWritePrompt.includes('继续修订并交付更新'));
-
-    const reworkHandoverPrompt = buildDelta('run-rework-handover', 'write');
-    for (const outcome of REWORK_OUTCOMES) {
-      assert.ok(reworkHandoverPrompt.includes(`"outcome":"${outcome}"`));
-    }
-    assert.ok(reworkHandoverPrompt.includes('禁止继续发起 ask_peer 或 handover'));
-    assert.ok(reworkHandoverPrompt.includes('"action":"ask_human"'));
 
     // 3. rework + read（如 rework_disputed -> continue 只读续谈）
     const reworkReadPrompt = buildDelta('run-rework-read', 'read');
@@ -441,17 +409,11 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
       assert.equal(checked.ok, true, `rework(read) 推荐的 ${recommended} 必须通过 validateActionForStage`);
     }
 
-    // 4. implement 经 ask_return / handover / read 续谈
+    // 4. implement 经 ask_return / read 续谈
     const implAskReturnPrompt = buildDelta('run-impl-ask-return', 'write');
     assert.ok(implAskReturnPrompt.includes('{"action":"complete"}'));
     assert.ok(implAskReturnPrompt.includes('切勿附带 outcome'));
     assert.ok(implAskReturnPrompt.includes('"action":"ask_human"'));
-
-    const implHandoverPrompt = buildDelta('run-impl-handover', 'write');
-    assert.ok(implHandoverPrompt.includes('{"action":"complete"}'));
-    assert.ok(implHandoverPrompt.includes('切勿附带 outcome'));
-    assert.ok(implHandoverPrompt.includes('禁止继续发起 ask_peer 或 handover'));
-    assert.ok(implHandoverPrompt.includes('"action":"ask_human"'));
 
     const implReadPrompt = buildDelta('run-impl-read', 'read');
     assert.ok(implReadPrompt.includes('只读续谈'));
@@ -498,19 +460,18 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
 
     // 7. 优先分流：via=ask_reply（非轮内，父阶段为 rework）绝不注入父阶段 complete/outcome
     const askReplyDeltaPrompt = buildDelta('run-ask-reply-under-rework', 'read');
-    assert.ok(askReplyDeltaPrompt.includes('禁止继续发起 ask_peer 或 handover'));
+    assert.ok(askReplyDeltaPrompt.includes('禁止继续发起 ask_peer'));
     assert.ok(askReplyDeltaPrompt.includes('"action":"ask_human"'));
     assert.equal(askReplyDeltaPrompt.includes('"action":"complete"'), false, 'ask_reply 不得注入父阶段 complete');
     for (const outcome of REWORK_OUTCOMES) {
       assert.equal(askReplyDeltaPrompt.includes(`"outcome":"${outcome}"`), false);
     }
 
-    // 8. 最高优先分流：isInlineChild=true 严禁注入 ask_human、交接或任何阶段完成动作
+    // 8. 最高优先分流：isInlineChild=true 严禁注入 ask_human 或任何阶段完成动作
     const inlineChildDeltaPrompt = buildDelta('run-inline-child', 'read');
     assert.ok(inlineChildDeltaPrompt.includes('深度 1 轮内只读答疑回合'));
     assert.equal(inlineChildDeltaPrompt.includes('"action":"ask_human"'), false, '轮内子 Run 严禁注入 ask_human 围栏');
     assert.equal(inlineChildDeltaPrompt.includes('"action":"complete"'), false, '轮内子 Run 严禁注入阶段完成动作');
-    assert.equal(inlineChildDeltaPrompt.includes('"action":"handover"'), false, '轮内子 Run 严禁注入交接动作');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -679,15 +640,15 @@ test('Wave 1.4 deliveredPeerGuide 闭合记账：resolveUnifiedContext 透传、
       '显式 deliveredPeerGuide:false 绝不得触发历史 full 回退',
     );
 
-    // 5. 启用轮内 MCP 与 canHandover 的首次公开 delta：明确同时注入 ovsr-peer/ask_peer、handover 与实际目标名
+    // 5. 启用轮内 MCP 的首次公开 delta：明确注入 ovsr-peer/ask_peer 与实际目标名并记账 deliveredPeerGuide
     const inlinePlan = compileCasePlan({
       template: 'salon',
       brief: 'INLINE_AND_HANDOVER_BRIEF',
       peerMode: 'inline',
       members: [
-        { id: 'a1', workerId: 'worker', adapter: 'agy-acp', role: 'expert', access: 'read', canAsk: ['advisor1'], canHandover: ['a2'] },
-        { id: 'a2', workerId: 'worker', adapter: 'agy-acp', role: 'expert', access: 'read', canAsk: ['advisor1'] },
-        { id: 'advisor1', workerId: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', canAsk: [] },
+        { id: 'a1', profile: 'worker', adapter: 'agy-acp', role: 'expert', access: 'read', canAsk: ['advisor1'] },
+        { id: 'a2', profile: 'worker', adapter: 'agy-acp', role: 'expert', access: 'read', canAsk: ['advisor1'] },
+        { id: 'advisor1', profile: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', canAsk: [] },
       ],
     });
     const inlineBundle = buildMultiMemberPromptBundle({
@@ -706,7 +667,6 @@ test('Wave 1.4 deliveredPeerGuide 闭合记账：resolveUnifiedContext 透传、
       access: 'read',
     });
     assert.ok(inlineBundle.rawPrompt.includes('ovsr-peer/ask_peer') && inlineBundle.rawPrompt.includes('[advisor1]'));
-    assert.ok(inlineBundle.rawPrompt.includes('"action":"handover"') && inlineBundle.rawPrompt.includes('[a2]'));
     assert.equal(inlineBundle.pendingDeliveryMeta?.deliveredPeerGuide, true);
   } finally {
     store.close();

@@ -302,15 +302,15 @@
   - 更新 `packages/protocol/src/query-views.ts`、`packages/protocol/src/tools.ts` 与 `packages/protocol/src/tool-schemas.ts`（原子注册 `workers` 视图与参数白名单；维持精确 10 个规范工具与 `_meta.ui.visibility` 不变，切至 V6 单轨 `overseer_dispatch` / `overseer_case(open/step/close)` / `overseer_query(含 workers)` / `overseer_stop(含 workerId)` / `overseer_submit_wait`）；
   - 更新 `packages/mcp/src/validation.ts`、`packages/mcp/src/validation-primitives.ts`、`packages/mcp/src/entry.ts`（单次权威封闭校验，严格区分 `profile`/`workerId`/`memberId`，拒收所有废弃动作与参数，保留 14 字段错误投影与防递归守门）；
   - 更新 `packages/mcp/src/submit-wait.ts`、`packages/mcp/src/wait-orchestrator.ts`、`packages/mcp/src/wait-projection.ts`、`packages/mcp/src/wait-validate.ts`、`packages/mcp/src/wait-budget.ts`（独立 Worker 统一按 `runId` 追踪并附 `workerId`/`workerRevision`，协作房间按 `<caseId>.s<segment>` 追踪，纯变更 `step` 由 `executed: false` 同步回执不等待旧段，保留 512 KiB 4 步裁剪）。
-- [ ] **一次性物理删除全部 V5 废弃模块与全部残余消费点**（零编译断裂）：
+- [x] **一次性物理删除全部 V5 废弃模块与全部残余消费点**（零编译断裂）：
   - 先将 `packages/store/src/visibility.ts` 与 `packages/store/src/writes-resume-context.ts` 仍在查询、`recover()` 与来源冻结中使用的有效盲审/缺卷/阶段锚点类型与读取逻辑迁至存续模块（`v6-types.ts` / `step-plan.ts` / `visibility.ts`），确保零悬空导入；
   - `git rm` 删除 `packages/protocol/src/standby-policy.ts`、`packages/protocol/src/resume-plan.ts`、`packages/protocol/src/resume-plan-helpers.ts`、`packages/protocol/src/resume-message-scope.ts`、`packages/protocol/src/resume-self-only.ts`、`packages/store/src/writes-resume.ts`、`packages/store/src/writes-resume-self-only.ts`、`packages/store/src/queries-standby.ts`、`packages/sidecar/src/standby-context.ts`；
   - 同步清理全部入口与消费点：`packages/protocol/src/index.ts`、`intent.ts`、`case-plan*.ts`、`ovsr-action*.ts`、`settlement.ts`、`exit-boundary.ts`、`packages/store/src/index.ts`、`packages/store/src/store-handle.ts`、`packages/store/src/writes-case-control.ts`（删 `pauseCaseTx`、`acceptVersion`/`reviewId`）、`packages/store/src/queries-projects.ts`（移除 `standbySeats`）、`packages/sidecar/src/index.ts`（移除 `standby-context.ts` 重导出）及 Sidecar 剩余旧路由（`pause`/`resume`/`handover`/`retention`/`messageScope`/`self_only`/`confirmedStopped`）。
-- [ ] 同步软接口文档、守卫、Spec 删档锚点与离线测试迁移：
+- [x] 同步软接口文档、守卫、Spec 删档锚点与离线测试迁移：
   - 重写 `plugin/skills/overseer/SKILL.md` 与 `plugin/rules/AGENTS.md` 落地第 2 节软接口边界，同步更新 `tests/architecture/plugin-surface-guard.test.ts`；
   - 全量迁移受影响的单元/集成/系统测试（含 `protocol.test.ts`、`wave1-runtime-hardening.test.ts`）至 V6 单轨契约，删除已被替代的失效旧测试；
   - 同步更新 `docs/specs/*.md` 中指向本次已删除文件的路径引用，保持 `pnpm run test:spec` 当波全绿。
-- [ ] **W3 自动验证与单盲审查**：通过 `pnpm run typecheck`、`pnpm run version:check`、`pnpm run check:capacity`、`pnpm run test:spec`、`pnpm run test:all` 与 `pnpm run build`，完成 W3 单盲审查并提交。
+- [x] **W3 自动验证与单盲审查**：通过 `pnpm run typecheck`、`pnpm run version:check`、`pnpm run check:capacity`、`pnpm run test:spec`、`pnpm run test:all` 与 `pnpm run build`，完成 W3 单盲审查并提交。
 
 ### Wave 4：看板 UI 最小适配、活体 Spec 终稿与全量收口（`@ovsr/store` 投影 + `@ovsr/ui` + `docs/specs/`）
 - [ ] 原型预审前置：更新 `scripts/ui-preview.ts` 与 `scripts/ui-preview-scenarios.ts` 补齐 V6 持久 Worker（`idle`/`leased`）、3 态房间与 `unresolved` 占位 Mock 数据，运行 `pnpm run ui:preview` 生成 `dev-temp/board-preview.html` 看样确认。

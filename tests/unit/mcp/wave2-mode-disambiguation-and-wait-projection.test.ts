@@ -386,7 +386,7 @@ test('wait-projection 增量观测投影与 wait-budget Step 1/2 剥离及 Step 
         exit: {
           class: 'needs_ruling',
           reason: 'review_unverified',
-          suggestedActions: ['resume', 'close'],
+          suggestedActions: ['step', 'close'],
         },
       },
     ],

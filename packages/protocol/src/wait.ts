@@ -176,3 +176,30 @@ export function assertValidWaitId(raw: string): ParsedWaitId {
   }
   return parsed;
 }
+
+/**
+ * V6 单轨请求追踪归属规则（submit-wait.ts 与 wait-orchestrator.ts 共享）：
+ * - overseer_case（open / step）始终按 Case 段追踪；
+ * - overseer_dispatch（无论 keep:false/true 或按 workerId 续问）有 runId 时一律按 Run 终态追踪。
+ */
+export function resolveRequestWaitTrackingKind(input: {
+  readonly op?: 'dispatch' | 'case';
+  readonly receipt?: Readonly<Record<string, unknown>> | null;
+  readonly payload?: Readonly<Record<string, unknown>> | null;
+  readonly submittedRunId?: string;
+  readonly submittedCaseId?: string;
+}): 'run' | 'case' {
+  if (input.op === 'case') {
+    return 'case';
+  }
+  const action =
+    typeof input.receipt?.['action'] === 'string'
+      ? input.receipt['action']
+      : typeof input.payload?.['action'] === 'string'
+        ? input.payload['action']
+        : undefined;
+  if (action === 'open' || action === 'step') {
+    return 'case';
+  }
+  return input.submittedRunId ? 'run' : 'case';
+}

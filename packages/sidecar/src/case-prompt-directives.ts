@@ -1,21 +1,25 @@
 // packages/sidecar/src/case-prompt-directives.ts — 一等协调者指令解析、作用域过滤、独立 16K 字符预算与去重渲染（零环叶模块）
 
 import {
-  RESUME_MESSAGE_MAX_CHARS,
-  isResumeMessageScope,
-  type ResumeMessageScope,
+  STEP_MESSAGE_MAX_CHARS,
   type TurnHistoryVisibility,
   type TurnVia,
 } from '@ovsr/protocol';
 import type { PostView } from '@ovsr/store';
 
+type DirectiveDeliveryScope = 'turn' | 'public' | 'brief';
+
+function isDirectiveDeliveryScope(value: unknown): value is DirectiveDeliveryScope {
+  return value === 'turn' || value === 'public' || value === 'brief';
+}
+
 /** 协调者指令独立总字符预算（UTF-16 字符口径，保证单条合法 16,384 字指令完整零截断）。 */
-export const MAX_COORDINATOR_DIRECTIVES_TOTAL_CHARS = RESUME_MESSAGE_MAX_CHARS;
+export const MAX_COORDINATOR_DIRECTIVES_TOTAL_CHARS = STEP_MESSAGE_MAX_CHARS;
 
 export interface CoordinatorDirectiveEntry {
   readonly postId: number;
   readonly segment: number;
-  readonly scope: ResumeMessageScope;
+  readonly scope: DirectiveDeliveryScope;
   readonly message: string;
 }
 
@@ -74,7 +78,7 @@ export function extractCoordinatorDirectives(
         ? (post.payload['plan'] as Record<string, unknown>)
         : undefined;
 
-    let scope: ResumeMessageScope;
+    let scope: DirectiveDeliveryScope;
     if (action === 'step') {
       const launchKind = typeof planObj?.['launchKind'] === 'string' ? planObj['launchKind'] : '';
       if (planObj?.['blind'] === true) {
@@ -91,9 +95,9 @@ export function extractCoordinatorDirectives(
     } else {
       const rawScope = post.payload['messageScope'];
       const planScope = planObj?.['messageScope'];
-      scope = isResumeMessageScope(rawScope)
+      scope = isDirectiveDeliveryScope(rawScope)
         ? rawScope
-        : isResumeMessageScope(planScope)
+        : isDirectiveDeliveryScope(planScope)
           ? planScope
           : 'turn';
     }
@@ -143,7 +147,6 @@ export function resolveCoordinatorDirectivesForTurn(
   const solicitPostId = readPositiveInt(input.solicitPostId);
   const deliveredSet = input.deliveredDirectivePostIds;
   const isStrictIsolated = input.isBlindTurn || input.historyVisibility === 'isolated';
-  const isSelfOnly = input.historyVisibility === 'self_only';
   const isAskReplyTurn = input.isInlineChild === true || input.via === 'ask_reply';
 
   // 盲审状态下的 ask_reply 绝不注入任何指令；非盲 ask_reply 仅注入适用非盲宿主指令（public / brief，绝不注入 turn）
@@ -167,7 +170,7 @@ export function resolveCoordinatorDirectivesForTurn(
     }
 
     if (d.scope === 'public') {
-      if (isStrictIsolated || isSelfOnly) continue;
+      if (isStrictIsolated) continue;
       eligible.push(d);
       continue;
     }

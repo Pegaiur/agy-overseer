@@ -136,8 +136,8 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(BOARD_EXIT_CLASS_META.fault.badge, '异常阻断');
   assert.equal(BOARD_EXIT_CLASS_META.interrupted.badge, '已中断');
   assert.equal(Object.keys(SUGGESTED_ACTION_LABELS).length, 7);
-  assert.equal(SUGGESTED_ACTION_LABELS['resume:retry'], '重试当前写阶段');
-  assert.equal(SUGGESTED_ACTION_LABELS['resume:rework'], '原树返工（rework）');
+  assert.equal(SUGGESTED_ACTION_LABELS['step:retry'], '重试当前写阶段');
+  assert.equal(SUGGESTED_ACTION_LABELS['step:rework'], '原树返工（rework）');
   assert.equal(isTerminalRunStatus('completed'), true);
   assert.equal(isTerminalRunStatus('unknown'), true);
   assert.equal(isTerminalRunStatus('running'), false);
@@ -180,10 +180,10 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(caseStepBranch.properties?.['mode'], undefined, 'submit_wait step 分支维持封闭键集禁止 mode');
 });
 
-test('normalizeBoardSuggestedActions 归一化旧 retry、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {
-  // 旧 single fault 出口：['query_detail', 'retry', 'close'] -> ['resume', 'close']
+test('normalizeBoardSuggestedActions 归一化旧 retry/resume* -> step*、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {
+  // 旧 single fault 出口：['query_detail', 'retry', 'close'] -> ['step', 'close']
   const singleFault = normalizeBoardSuggestedActions(['query_detail', 'retry', 'close']);
-  assert.deepEqual([...singleFault], ['resume', 'close']);
+  assert.deepEqual([...singleFault], ['step', 'close']);
   assert.equal(Object.isFrozen(singleFault), true);
 
   // 带未释放占位：确保 release 位于队首且保留合法后续动作（<= 3）
@@ -195,34 +195,35 @@ test('normalizeBoardSuggestedActions 归一化旧 retry、过滤 query_detail、
   assert.equal(Object.isFrozen(singleUnknown), true);
 
   const prependedRelease = normalizeBoardSuggestedActions(
-    ['resume:rework', 'resume:review', 'close'],
+    ['resume:rework', 'step:review', 'close'],
     ['run-unk-1'],
   );
-  assert.deepEqual([...prependedRelease], ['release', 'resume:rework', 'resume:review']);
+  assert.deepEqual([...prependedRelease], ['release', 'step:rework', 'step:review']);
 
   const reorderedRelease = normalizeBoardSuggestedActions(['close', 'release'], ['run-unk-1']);
   assert.deepEqual([...reorderedRelease], ['release', 'close']);
 
-  // retry 与 resume 同时出现时保序去重，并过滤未知/MCP 专用动作与原型属性键
+  // retry 与 resume/step 同时出现时保序去重，并过滤未知/MCP 专用动作与原型属性键
   const deduped = normalizeBoardSuggestedActions([
     'query_detail',
     'wait',
     'retry',
     'resume',
+    'step',
     'toString',
     '__proto__',
     'resume:publish',
     'close',
   ]);
-  assert.deepEqual([...deduped], ['resume', 'resume:publish', 'close']);
+  assert.deepEqual([...deduped], ['step', 'step:publish', 'close']);
 
   // 空输入与空白 unresolvedRunIds 安全处理
   assert.deepEqual([...normalizeBoardSuggestedActions(undefined)], []);
   assert.deepEqual([...normalizeBoardSuggestedActions([], ['', '   '])], []);
   assert.deepEqual([...normalizeBoardSuggestedActions(undefined, ['run-unk-2'])], ['release']);
 
-  // SUGGESTED_ACTION_LABELS 既有文案保持零改动
-  assert.equal(SUGGESTED_ACTION_LABELS.resume, '继续恢复（resume）');
+  // SUGGESTED_ACTION_LABELS 规范文案
+  assert.equal(SUGGESTED_ACTION_LABELS.step, '继续推进（step）');
   assert.equal(SUGGESTED_ACTION_LABELS.release, '释放占用（release）');
   assert.equal(SUGGESTED_ACTION_LABELS.close, '结案（close）');
 });

@@ -155,11 +155,11 @@ function buildActionGuide(params: {
   } = params;
   const { stage, via, blindIsolated: isBlindTurn, allowedActions } = turnSpec;
 
-  // 严格优先分流 1：轮内子 Run 仅保留只读答疑与深度 1 限制，绝不注入 ask_human、交接或任何阶段完成动作
+  // 严格优先分流 1：轮内子 Run 仅保留只读答疑与深度 1 限制，绝不注入 ask_human 或任何阶段完成动作
   if (isInlineChild) {
     return {
       label: '协作动作规范',
-      text: '当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer、handover 或 ask_human。',
+      text: '当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer 或 ask_human。',
       deliveredPeerGuide: false,
     };
   }
@@ -169,7 +169,7 @@ function buildActionGuide(params: {
     return {
       label: '协作动作规范',
       text: [
-        '当前为深度 1 只读答疑回合，禁止继续发起 ask_peer 或 handover。',
+        '当前为深度 1 只读答疑回合，禁止继续发起 ask_peer。',
         ASK_HUMAN_ACTION_HINT,
       ].join('\n'),
       deliveredPeerGuide: false,
@@ -180,9 +180,7 @@ function buildActionGuide(params: {
   const lines: string[] = [...buildStageActionLines({ stage, isBlindTurn, effectiveAccess })];
   let deliveredPeerGuide = false;
 
-  if (via === 'handover') {
-    lines.push('当前为深度 1 接手回合，禁止继续发起 ask_peer 或 handover。');
-  } else if (!isBlindTurn && (mode === 'full' || !hasDeliveredPeerGuide)) {
+  if (!isBlindTurn && (mode === 'full' || !hasDeliveredPeerGuide)) {
     // 盲审回合严格隔离协作者名册与直连指引；
     // full 或首次进入非盲 depth-0 delta（或调席递增 rosterRevision 失效后）补注最新白名单，已交付则省略防重复膨胀
     const endTurnAllTargets = allowedActions.allowedAskTargets;
@@ -201,13 +199,6 @@ function buildActionGuide(params: {
     } else if (allowedActions.askPeer && endTurnAllTargets.length > 0) {
       lines.push(
         `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${endTurnAllTargets.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
-      );
-      deliveredPeerGuide = true;
-    }
-    // handover 仅支持回合末 ovsr-action，即使启用轮内直连也必须向具备 canHandover 的成员暴露交接指引
-    if (allowedActions.handover) {
-      lines.push(
-        `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${allowedActions.allowedHandoverTargets.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
       );
       deliveredPeerGuide = true;
     }
@@ -291,8 +282,6 @@ export function buildMultiMemberPromptBundle(params: {
     turnContext?.solicitPostId && caseDetail
       ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
       : undefined;
-  const runHistoryScope =
-    runInput['historyScope'] === 'self_only' ? ('self_only' as const) : undefined;
   // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec（盲审隔离、历史可见性与动作边界）
   const turnSpec = compileRunTurnSpec({
     plan: params.plan,
@@ -313,7 +302,6 @@ export function buildMultiMemberPromptBundle(params: {
         : undefined,
     explicitReviewRetry: runInput['explicitReviewRetry'] === true,
     ...(member?.seatKind === 'borrowed' ? { isBorrowedPersistentWorker: true } : {}),
-    ...(runHistoryScope ? { historyScope: runHistoryScope } : {}),
   });
   const { stage, via, blindIsolated: isFormalBlind, historyVisibility } = turnSpec;
   const isAskReply = via === 'ask_reply';
@@ -516,7 +504,7 @@ export function buildMultiMemberPromptBundle(params: {
   );
   const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
 
-  // 构造本回合具体任务指令（ask_reply / handover / 一等协调者指令 / 历史 resumeMessage 兜底 / 首轮简短导语）
+  // 构造本回合具体任务指令（ask_reply / 一等协调者指令 / 历史 resumeMessage 兜底 / 首轮简短导语）
   const singleLineTitle =
     isAskReply && !isFormalBlind ? sanitizeSingleLineTitle(caseDetail?.title) : null;
   const instructionParts: string[] = [
@@ -529,14 +517,6 @@ export function buildMultiMemberPromptBundle(params: {
     instructionParts.push(`[同伴问询]\n${runInput['question']}`);
     const refs = readStringArray(runInput['refs']);
     if (refs) instructionParts.push(`[相关引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
-  } else if (via === 'handover' && typeof runInput['nextStep'] === 'string') {
-    // 独立追加本轮合资格协调者指令（如 public 裁决），保证送达记账与实际渲染严格一致
-    if (directiveRes.instructionSection) {
-      instructionParts.push(directiveRes.instructionSection);
-    }
-    instructionParts.push(`[交接指令]\n${runInput['nextStep']}`);
-    const refs = readStringArray(runInput['refs']);
-    if (refs) instructionParts.push(`[交接引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
   } else if (directiveRes.instructionSection) {
     instructionParts.push(directiveRes.instructionSection);
   } else if (isDelta) {

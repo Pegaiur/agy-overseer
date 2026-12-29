@@ -61,7 +61,7 @@ import type {
   WorkerSourceEligibility,
 } from './visibility.ts';
 import type { SettleAndAdvanceInput, SettleAndAdvanceResult } from './writes-advance.ts';
-import type { CloseCaseInput, PauseCaseInput } from './writes-case-control.ts';
+import type { CloseCaseInput } from './writes-case-control.ts';
 import type {
   PublishBroadcastInput,
   PublishBroadcastResult,
@@ -82,7 +82,6 @@ import type {
   ReserveStopInput,
   ReserveStopResult,
 } from './writes-control.ts';
-import type { ResumeCaseInput, ResumeCaseResult } from './writes-resume.ts';
 import type {
   OpenV6RoomInput,
   OpenV6RoomResult,
@@ -166,10 +165,7 @@ export interface StoreHandle extends StorePort {
   reserveStopControl(input: ReserveStopInput): ReserveStopResult;
   finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>>;
   releaseRun(input: ReleaseRunInput): ReleaseRunResult;
-  pauseCase(input: PauseCaseInput): StoreCaseControlPortResult;
   closeCase(input: CloseCaseInput): StoreCaseControlPortResult & {
-    readonly acceptedVersion?: number | string;
-    readonly reviewId?: number | string;
     readonly currentV?: number;
   };
   startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult;
@@ -178,7 +174,6 @@ export interface StoreHandle extends StorePort {
   retireWorker(input: RetireWorkerInput): RetireWorkerResult;
   openV6Room(input: OpenV6RoomInput): OpenV6RoomResult;
   stepV6Room(input: StepV6RoomInput): StepV6RoomResult;
-  resumeCase(input: ResumeCaseInput): ResumeCaseResult;
   reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult;
   reserveInlinePeerAsk(input: ReserveInlinePeerAskInput): ReserveInlinePeerAskResult;
   transitionIdleCaseToWaiting(

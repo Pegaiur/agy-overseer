@@ -49,7 +49,6 @@ import {
   type FreezeCaseSourcesInput,
 } from './source-freeze.ts';
 import type { StoreHandle } from './store-handle.ts';
-import { loadSelfOnlyResumeContext } from './writes-resume-self-only.ts';
 import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
@@ -89,9 +88,7 @@ import {
 } from './writes-control.ts';
 import {
   closeCaseTx,
-  pauseCaseTx,
   type CloseCaseInput,
-  type PauseCaseInput,
 } from './writes-case-control.ts';
 import {
   acquireWorkerLeaseInTx,
@@ -150,11 +147,6 @@ import {
   type SettleAndAdvanceInput,
   type SettleAndAdvanceResult,
 } from './writes-advance.ts';
-import {
-  resumeCaseTx,
-  type ResumeCaseInput,
-  type ResumeCaseResult,
-} from './writes-resume.ts';
 import {
   reserveCaseRunsTx,
   reserveInlinePeerAskTx,
@@ -223,11 +215,6 @@ import {
   type QueryCaseListOptions,
   type QueryListRunsOptions,
 } from './queries-views.ts';
-import {
-  MAX_STANDBY_SEATS,
-  queryStandbySeatsRead,
-  type StandbySeatSummary,
-} from './queries-standby.ts';
 import {
   BOARD_ARTIFACT_DEFAULT_LIMIT,
   BOARD_ARTIFACT_MAX_LIMIT,
@@ -352,7 +339,6 @@ export {
   isIsolatedBlindSeedBinding,
   isPostVisibleToWorker,
   loadAndBuildGatherBroadcastForSolicit,
-  loadSelfOnlyResumeContext,
   loadV6WorkerRowInTx,
   openV6RoomTx,
   publishBlindSolicitInTx,
@@ -377,7 +363,6 @@ export {
   isTransientSqliteBusyError,
   listBoardRead,
   listBoardWorkspacesRead,
-  MAX_STANDBY_SEATS,
   mapBoardWorkspaceRow,
   normalizeDeliveryPayloadOnRead,
   normalizeMemoryResourceKey,
@@ -392,7 +377,6 @@ export {
   queryBoardArtifactSliceRead,
   queryBoardCaseDetailRead,
   queryBoardRunDetailRead,
-  queryStandbySeatsRead,
   refundReturnHold,
   reserveReturnHold,
   resolveAuthorizedArtifactPath,
@@ -442,7 +426,6 @@ export type {
   ListRunsOptions,
   OpenV6RoomInput,
   OpenV6RoomResult,
-  PauseCaseInput,
   PostView,
   ProjectBoardRunOptions,
   ProjectSummaryView,
@@ -464,8 +447,6 @@ export type {
   ReserveRunSpec,
   ReserveStopInput,
   ReserveStopResult,
-  ResumeCaseInput,
-  ResumeCaseResult,
   RetireWorkerInput,
   RetireWorkerResult,
   ReturnHoldsMap,
@@ -475,7 +456,6 @@ export type {
   SettleAndAdvanceInput,
   SettleAndAdvanceResult,
   SlotCallerOverrides,
-  StandbySeatSummary,
   StartCaseInput,
   StartMultiCaseInput,
   StartMultiCaseResult,
@@ -590,9 +570,6 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     releaseRun(input: ReleaseRunInput): ReleaseRunResult {
       return releaseRunTx(db, input);
     },
-    pauseCase(input: PauseCaseInput): StoreCaseControlPortResult {
-      return pauseCaseTx(db, input);
-    },
     closeCase(input: CloseCaseInput) {
       return closeCaseTx(db, input);
     },
@@ -613,9 +590,6 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     },
     stepV6Room(input: StepV6RoomInput): StepV6RoomResult {
       return stepV6RoomTx(db, input);
-    },
-    resumeCase(input: ResumeCaseInput): ResumeCaseResult {
-      return resumeCaseTx(db, input);
     },
     reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult {
       return reserveCaseRunsTx(db, input);

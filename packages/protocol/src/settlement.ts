@@ -3,7 +3,6 @@
 import type { CaseState, ExitClass, TerminalRunStatus } from './domain.ts';
 import type { DeliveryAssessment } from './driver-policy.ts';
 import { buildProtocolExitFact, type ProtocolExitFact } from './exit-boundary.ts';
-import type { CaseRetention } from './turn-spec-types.ts';
 
 const VALID_SINGLE_ACTIONS: ReadonlySet<string> = new Set([
   'complete',
@@ -29,7 +28,8 @@ export interface SingleSettlementDecisionInput {
   readonly memberId?: string;
   readonly runStatus: TerminalRunStatus;
   readonly runReason?: string | null;
-  readonly retention?: CaseRetention;
+  /** 为 true 时，干净终态落 waiting（保留持久 Worker 实例不自动退役），否则自动关闭。 */
+  readonly keepWaitingOnClean?: boolean;
   readonly ovsrAction?: ParsedOvsrAction | null;
   readonly deliveryAssessment?: DeliveryAssessment | null;
   readonly stoppedDuringSettlement?: boolean;
@@ -42,7 +42,7 @@ export interface SingleSettlementDecision {
   readonly controlAction: 'close' | 'pause';
   readonly exitClass: ExitClass;
   readonly reason: string;
-  /** 单源有效交付标志：解耦交付有效性/推进 current_v 与闭案（支持 retention: 'standby' 留席有效完成）。 */
+  /** 单源有效交付标志：解耦交付有效性/推进 current_v 与闭案（支持持久 Worker 留席有效完成）。 */
   readonly effectiveDelivery: boolean;
   readonly exit: ProtocolExitFact;
   readonly stoppedDuringSettlement?: boolean;
@@ -53,7 +53,7 @@ export interface SingleSettlementDecision {
  * - completed 无动作或合法 complete -> closed / converged / single_completed（即使结算期间收到停止仍可关闭）
  * - unknown 优先于 stoppedDuringSettlement -> 恒落 waiting / fault / run_unknown（保留 stoppedDuringSettlement 标记）
  * - 结算期间收到停止（非合法完成且非 unknown）-> 保留真实终态，Case 落 waiting / interrupted / stopped_during_settlement
- * - cancelled + cancelled_before_send -> retention==='standby' 保持 waiting / interrupted / cancelled_before_send，普通单发落 closed / interrupted / cancelled_before_send
+ * - cancelled + cancelled_before_send -> keepWaitingOnClean 为 true 保持 waiting / interrupted / cancelled_before_send，普通单发落 closed / interrupted / cancelled_before_send
  * - completed + ask_human -> waiting / needs_ruling / ask_human（关联真实 questionPostIds 与 askerMemberIds）
  * - completed + 动作无效 -> waiting / needs_ruling / invalid_action
  * - blocked / failed -> waiting / fault / run_<status>
@@ -67,7 +67,7 @@ export function decideSingleSettlement(
     memberId,
     runStatus,
     runReason,
-    retention,
+    keepWaitingOnClean,
     ovsrAction,
     deliveryAssessment,
     stoppedDuringSettlement,
@@ -117,7 +117,7 @@ export function decideSingleSettlement(
       reason = 'write_delivery_unverified';
     }
   } else if (isLegalComplete) {
-    if (retention === 'standby') {
+    if (keepWaitingOnClean === true) {
       nextCaseState = 'waiting';
       exitClass = 'converged';
       reason = 'standby_ready';
@@ -140,7 +140,7 @@ export function decideSingleSettlement(
     exitClass = 'needs_ruling';
     reason = isLegalAskHuman ? 'ask_human' : 'invalid_action';
   } else if (runStatus === 'cancelled' && runReason === 'cancelled_before_send') {
-    nextCaseState = retention === 'standby' ? 'waiting' : 'closed';
+    nextCaseState = keepWaitingOnClean === true ? 'waiting' : 'closed';
     exitClass = 'interrupted';
     reason = 'cancelled_before_send';
   } else if (runStatus === 'cancelled') {

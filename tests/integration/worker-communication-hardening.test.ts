@@ -310,7 +310,7 @@ test('Wave 2：双向目标防重入、unknown 占位拦截脱敏与驱动预检
       caseId: started.caseId,
       segment: 1,
       instanceId: 'sc-1',
-      kind: 'handover',
+      kind: 'resume',
       stage: 'implement',
       runs: [{ memberId: 'adv', adapter: 'agy-acp', purpose: 'consult', access: 'read' }],
     });
@@ -480,19 +480,19 @@ test('Wave 2：真实 HTTP /v1/peer-ask 慢预检受 askDeadlineAt 封顶、客�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w2-http',
-        template: 'review_loop',
+        policy: 'verify_loop',
         title: 'http-peer',
         brief: 'http-peer',
         projectPath: dir,
         maxRuns: 10,
         peerMode: 'inline',
         members: [
-          { id: 'm1', role: 'author', access: 'write', workerId: 'agy-acp', adapter: 'agy-acp', canAsk: ['adv1', 'adv2'] },
-          { id: 'adv1', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'adv2', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'rev', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
+          { id: 'm1', role: 'author', access: 'write', adapter: 'agy-acp', canAsk: ['adv1', 'adv2'] },
+          { id: 'adv1', role: 'advisor', access: 'read', adapter: 'agy-acp' },
+          { id: 'adv2', role: 'advisor', access: 'read', adapter: 'agy-acp' },
+          { id: 'rev', role: 'reviewer', access: 'read', adapter: 'agy-acp' },
         ],
       },
     })) as { readonly caseId: string; readonly runIds: readonly string[] };

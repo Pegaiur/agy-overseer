@@ -169,7 +169,7 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
           input: {
             requestId: 'req-w21-single-deny',
             brief: 'single with image',
-            workerId: 'gpt-expert',
+            profile: 'gpt-expert',
             projectPath: repoDir,
             imagePaths: [imgPath],
           },
@@ -187,15 +187,14 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w21-all-deny',
-            template: 'consult',
             brief: 'all unsupported',
             projectPath: repoDir,
             imagePaths: [imgPath],
             members: [
-              { id: 'c1', role: 'advisor', workerId: 'gpt-expert' },
-              { id: 'c2', role: 'advisor', adapter: 'hermes-acp', workerId: 'hermes-acp' },
+              { id: 'c1', role: 'advisor', profile: 'gpt-expert' },
+              { id: 'c2', role: 'advisor', adapter: 'hermes-acp' },
             ],
           },
         }),
@@ -214,16 +213,16 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w21-standby-only',
-            template: 'salon',
+            policy: 'round_robin',
             brief: 'standby advisor cannot satisfy participants',
             projectPath: repoDir,
             imagePaths: [imgPath],
             members: [
-              { id: 'p1', role: 'peer', workerId: 'gpt-expert' },
-              { id: 'p2', role: 'peer', adapter: 'hermes-acp', workerId: 'hermes-acp' },
-              { id: 'adv', role: 'advisor', workerId: 'agy-expert' },
+              { id: 'p1', role: 'peer', profile: 'gpt-expert' },
+              { id: 'p2', role: 'peer', adapter: 'hermes-acp' },
+              { id: 'adv', role: 'advisor', profile: 'agy-expert' },
             ],
           },
         }),
@@ -237,16 +236,16 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
     const fullAdvisorSalon = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w21-full-advisor-salon',
-        template: 'salon',
-        startMode: 'blind_parallel',
+        policy: 'round_robin',
+        blind: true,
         brief: 'full advisor salon mixed images',
         projectPath: repoDir,
         imagePaths: [imgPath],
         members: [
-          { id: 'a1', role: 'advisor', workerId: 'agy-expert' },
-          { id: 'a2', role: 'advisor', workerId: 'gpt-expert' },
+          { id: 'a1', role: 'advisor', profile: 'agy-expert' },
+          { id: 'a2', role: 'advisor', profile: 'gpt-expert' },
         ],
       },
     })) as { accepted: boolean; caseId: string };
@@ -399,18 +398,18 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w21-salon-flow',
-        template: 'salon',
-        startMode: 'blind_parallel',
+        policy: 'round_robin',
+        blind: true,
         peerMode: 'end_turn',
         maxRuns: 10,
         brief: 'mixed image salon',
         projectPath: repoDir,
         imagePaths: [imgPath],
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert' },
-          { id: 'p2', role: 'peer', workerId: 'gpt-expert' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert' },
+          { id: 'p2', role: 'peer', profile: 'gpt-expert' },
         ],
       },
     })) as { caseId: string };
@@ -450,14 +449,14 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
     assert.equal(p2DeltaTurn.images, undefined);
     assert.equal(p2DeltaTurn.rawPrompt?.includes(OMITTED_IMAGES_SECTION_HEADER), false);
 
-    // 模拟 resume 时 p1 的实探 supportsImages 收窄为 false：严禁从 case.config 复活图片，改按不支持席剥离并注入说明
+    // 模拟 step 时 p1 的实探 supportsImages 收窄为 false：严禁从 case.config 复活图片，改按不支持席剥离并注入说明
     agySupportsImages = false;
     const beforeResumeCount = seenContexts.length;
     const statusBeforeResume = store.queryCaseStatus(started.caseId)!;
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-w21-resume-narrowed',
         caseId: started.caseId,
         expectedRevision: statusBeforeResume.revision,
@@ -641,36 +640,32 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
   const service = new SidecarService({ engine, store, drivers });
 
   try {
-    // 1. P1-1：case(start) 无 members 单发带 config.imagePaths -> 不支持席拒收，支持席收到 images
+    // 1. P1-1：单发 dispatch 带 imagePaths -> 不支持席拒收，支持席收到 images
     await assert.rejects(
       () =>
         service.handleCall({
-          op: 'case',
+          op: 'dispatch',
           input: {
-            action: 'start',
             requestId: 'req-p11-single-cfg-deny',
-            template: 'single',
-            workerId: 'gpt-expert',
+            profile: 'gpt-expert',
             brief: 'check config image',
             projectPath: repoDir,
-            config: { imagePaths: ['shot.png'] },
+            imagePaths: ['shot.png'],
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED,
-      '无 members 单发 config.imagePaths 对不支持驱动必须拒收',
+      '单发 imagePaths 对不支持驱动必须拒收',
     );
     assert.equal(gptStarts, 0);
 
     const okSingle = (await service.handleCall({
-      op: 'case',
+      op: 'dispatch',
       input: {
-        action: 'start',
         requestId: 'req-p11-single-cfg-ok',
-        template: 'single',
-        workerId: 'agy-expert',
+        profile: 'agy-expert',
         brief: 'check config image ok',
         projectPath: repoDir,
-        config: { imagePaths: ['shot.png'] },
+        imagePaths: ['shot.png'],
       },
     })) as { runId: string };
     await waitUntil(() => store.queryRunStatus(okSingle.runId)?.status === 'completed');
@@ -684,15 +679,14 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-p22-all-unsup',
-            template: 'consult',
             brief: 'all gpt with img',
             projectPath: repoDir,
             imagePaths: ['shot.png'],
             members: [
-              { id: 'g1', role: 'advisor', workerId: 'gpt-expert' },
-              { id: 'g2', role: 'advisor', workerId: 'gpt-expert' },
+              { id: 'g1', role: 'advisor', profile: 'gpt-expert' },
+              { id: 'g2', role: 'advisor', profile: 'gpt-expert' },
             ],
           },
         }),
@@ -707,15 +701,14 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
     const mixed = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p15-prestart-unavail',
-        template: 'consult',
         brief: 'mixed pre-start probe fail',
         projectPath: repoDir,
         imagePaths: ['shot.png'],
         members: [
-          { id: 'vis', role: 'advisor', workerId: 'agy-expert' },
-          { id: 'txt', role: 'advisor', workerId: 'gpt-expert' },
+          { id: 'vis', role: 'advisor', profile: 'agy-expert' },
+          { id: 'txt', role: 'advisor', profile: 'gpt-expert' },
         ],
       },
     })) as { caseId: string; runIds: string[] };

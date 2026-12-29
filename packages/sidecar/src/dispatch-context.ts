@@ -1,21 +1,15 @@
 // packages/sidecar/src/dispatch-context.ts — Sidecar 统一上下文装配、来源解析与 Worktree 冻结交付
 
-import crypto from 'node:crypto';
 import type {
   DriverRegistryPort,
   DriverRunOutcomePort,
-  NormalizedSingleDispatch,
   ReviewBasis,
   RunAccess,
   RunStatusSnapshotPort,
-  StoreStartCasePortInput,
-  StoreStartCasePortResult,
-  WorkspaceKind,
-  WorkspaceProbeResult,
   WorktreeAttachment,
   WorktreeFreezeResult,
 } from '@ovsr/protocol';
-import { ContractError, ERROR_CODES, isV6WorkerCaseConfig } from '@ovsr/protocol';
+import { ContractError, isV6WorkerCaseConfig } from '@ovsr/protocol';
 import { foldPathKey } from '@ovsr/platform';
 import {
   REQUIRED_ARTIFACT_TOO_LARGE_REASON,
@@ -38,30 +32,23 @@ import {
 import { applyPreStartCapabilityGate } from './image-delivery-policy.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
 import { isUnstartedBoundRun } from './settlement-diagnostics.ts';
-import {
-  applyLaunchTimeSessionPlan,
-  computeHermesReservationMemoryKey,
-} from './session-wiring.ts';
+import { applyLaunchTimeSessionPlan } from './session-wiring.ts';
 import {
   prepareSingleDispatchPromptContext,
-  resolvePendingStandbyImagePaths,
-  type PreparedSinglePromptContext,
-} from './standby-context.ts';
-import {
   prepareV6WorkerPromptContext,
   resolvePendingV6WorkerImagePaths,
+  type PreparedSinglePromptContext,
 } from './worker-context.ts';
 export {
   prepareSingleDispatchPromptContext,
   type PreparedSinglePromptContext,
 };
-import { resolveReuseStartWorkspaceCoords } from './workspace-coords.ts';
 import type {
   LaunchRunRequest,
   StartSingleCaseLaunchMeta,
 } from './dispatch-parse.ts';
 
-export { parseSingleDispatchPlan, type LaunchRunRequest, type StartSingleCaseLaunchMeta } from './dispatch-parse.ts';
+export type { LaunchRunRequest, StartSingleCaseLaunchMeta } from './dispatch-parse.ts';
 import {
   collectRepoProjectIdAliases, deriveProjectId, normalizeRepoIdentity,
   resolveProjectIdForRepo, resolveReuseWorkspaceSourceRoot,
@@ -72,290 +59,6 @@ export {
 };
 
 export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
-
-/** 根据 direct / worktree / reuse 模式准备目标工作区并启动单次 Case（worktree 入账失败时回滚清理新建工作树）。 */
-export async function dispatchSingleByWorkspaceMode(params: {
-  readonly requestId: string;
-  readonly cwd: string;
-  readonly hasCallerPath: boolean;
-  readonly hasExplicitPath?: boolean;
-  readonly explicitProjectId?: string;
-  readonly plan: NormalizedSingleDispatch;
-  readonly inputPayload: Record<string, unknown>;
-  readonly executionSnapshot?: Readonly<Record<string, unknown>>;
-  readonly codexDefaultEphemeral?: boolean;
-  readonly effectiveEphemeral?: boolean;
-  readonly controlIntentMeta?: Readonly<Record<string, unknown>>;
-  readonly commonLaunchMeta: Omit<StartSingleCaseLaunchMeta, 'cwd' | 'cwdRel' | 'worktree' | 'reuseWorktree'>;
-  readonly runsDir?: string;
-  readonly instanceId: string;
-  readonly store: StoreHandle;
-  readonly worktreeManager?: WorktreeManager;
-  readonly probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
-  readonly assertNotDraining: () => void;
-  readonly startSingleCase: (
-    storeInput: StoreStartCasePortInput,
-    launchMeta: StartSingleCaseLaunchMeta,
-  ) => StoreStartCasePortResult;
-}): Promise<StoreStartCasePortResult> {
-  const {
-    requestId,
-    cwd,
-    hasCallerPath,
-    explicitProjectId,
-    plan,
-    inputPayload,
-    executionSnapshot,
-    codexDefaultEphemeral,
-    effectiveEphemeral,
-    controlIntentMeta,
-    commonLaunchMeta,
-    runsDir,
-    instanceId,
-    store,
-    worktreeManager,
-    probeWorkspaceFn,
-    assertNotDraining,
-    startSingleCase,
-  } = params;
-
-  const preallocatedCaseId = `case-${crypto.randomUUID()}`;
-  const preallocatedRunId = `run-${crypto.randomUUID()}`;
-  const finalInputPayload: Record<string, unknown> = effectiveEphemeral === true ? { ...inputPayload, ephemeral: true } : inputPayload;
-  const presetMemScope = executionSnapshot && typeof executionSnapshot['memoryScope'] === 'string' ? (executionSnapshot['memoryScope'] as string) : null;
-  const effectiveWorkerId = (executionSnapshot && typeof executionSnapshot['workerId'] === 'string' ? (executionSnapshot['workerId'] as string) : undefined) ?? plan.workerId;
-  const resolveSingleMemoryKey = (checkoutKey: string, projectId: string): string | undefined => {
-    if (plan.adapter !== 'hermes-acp') return plan.memoryKey;
-    return computeHermesReservationMemoryKey({
-      runId: preallocatedRunId, caseId: preallocatedCaseId, memberId: 'm1', adapter: plan.adapter,
-      workerId: effectiveWorkerId, checkoutKey, projectId, cwd, independentBlind: false,
-      explicitMemoryKey: plan.memoryKey, runMemoryScope: plan.memoryScope, presetMemoryScope: presetMemScope,
-    }).memoryKey ?? undefined;
-  };
-  const resolvedMemScope = plan.memoryScope !== undefined ? plan.memoryScope : presetMemScope;
-
-  const baseStoreFields = {
-    requestId, caseId: preallocatedCaseId, runId: preallocatedRunId, instanceId,
-    frozenCwd: foldPathKey(cwd), title: plan.title, brief: plan.brief,
-    adapter: plan.adapter, purpose: plan.purpose, access: plan.access,
-    canonicalIntent: plan.canonicalIntent, actorSubject: plan.actorSubject,
-    conversationId: plan.conversationId, sessionKey: plan.sessionKey,
-    ...(plan.memoryKey ? { explicitMemoryKey: plan.memoryKey } : {}),
-    ...(effectiveWorkerId ? { workerId: effectiveWorkerId } : {}),
-    ...(resolvedMemScope !== undefined && resolvedMemScope !== null ? { memoryScope: resolvedMemScope } : {}),
-    ...(plan.hermesHome ? { hermesHome: plan.hermesHome } : {}),
-    ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
-    maxRuns: plan.maxRuns,
-    entryPaths: plan.entryPaths,
-    imagePaths: plan.imagePaths,
-    scope: plan.scope,
-    ...(plan.sources && plan.sources.length > 0 ? { sources: plan.sources } : {}),
-    inputPayload: finalInputPayload,
-    ...(executionSnapshot ? { executionSnapshot } : {}),
-    ...(codexDefaultEphemeral === true ? { codexDefaultEphemeral: true } : {}),
-    ...(plan.ephemeralTriState === 'ephemeral'
-      ? { ephemeral: true }
-      : plan.ephemeralTriState === 'persistent'
-        ? { ephemeral: false }
-        : {}),
-    ...(plan.threadId ? { threadId: plan.threadId } : {}),
-    ...(controlIntentMeta ? { controlIntentMeta } : {}),
-  };
-
-  if (plan.workspaceMode === 'reuse') {
-    const existingWs = plan.workspaceId ? store.queryWorkspace(plan.workspaceId) : null;
-    if (!existingWs) {
-      throw new ContractError(
-        ERROR_CODES.NOT_FOUND,
-        `找不到待重挂的工作区：${String(plan.workspaceId)}`,
-        { reason: 'workspace_not_found', details: { workspaceId: plan.workspaceId } },
-      );
-    }
-
-    const callerProbe = hasCallerPath ? await probeWorkspaceFn(cwd) : undefined;
-    const reuseCoords = resolveReuseStartWorkspaceCoords({
-      store,
-      workspace: existingWs,
-      hasCallerPath,
-      hasExplicitPath: params.hasExplicitPath ?? hasCallerPath,
-      callerCwd: cwd,
-      callerProbe,
-      explicitProjectId,
-    });
-    assertNotDraining();
-
-    const { cwd: worktreeCwd, cwdRel, projectRoot, projectId, expectedCheckoutRoot } = reuseCoords;
-    // 占写锁与入账前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限零副作用返 TOO_LARGE
-    const reuseResolvedSources =
-      plan.sources && plan.sources.length > 0
-        ? store.freezeCaseSources({
-            sources: plan.sources,
-            targetCheckoutRoot:
-              existingWs.kind === 'worktree' ? (expectedCheckoutRoot ?? projectRoot) : existingWs.checkoutRoot,
-            ...(existingWs.kind === 'worktree' ? {} : { targetCheckoutKey: existingWs.checkoutKey }),
-            runsDir,
-          })
-        : undefined;
-
-    return startSingleCase(
-      {
-        ...baseStoreFields,
-        ...(reuseResolvedSources ? { resolvedSources: reuseResolvedSources } : {}),
-        memoryKey: resolveSingleMemoryKey(existingWs.checkoutKey, projectId),
-        projectId,
-        projectRoot,
-        workspace: {
-          cwd: worktreeCwd,
-          checkoutRoot: existingWs.checkoutRoot,
-          checkoutKey: existingWs.checkoutKey,
-          repoKey: existingWs.repoKey,
-          cwdRel,
-          gitState: 'git',
-        },
-        workspaceKind: (existingWs.kind === 'worktree' ? 'worktree' : 'direct') as WorkspaceKind,
-        baseCommit: existingWs.baseCommit,
-      },
-      {
-        ...commonLaunchMeta,
-        ...(effectiveEphemeral !== undefined ? { ephemeral: effectiveEphemeral } : {}),
-        checkoutKey: existingWs.checkoutKey,
-        cwd: worktreeCwd,
-        cwdRel,
-        reuseWorktree: {
-          worktreePath: existingWs.checkoutRoot,
-          ...(expectedCheckoutRoot ? { expectedCheckoutRoot } : {}),
-          cwdRel,
-          baselineCommit: existingWs.baseCommit,
-          scope: plan.scope,
-        },
-        expectedLockedCheckout: {
-          checkoutRoot: existingWs.checkoutRoot,
-          checkoutKey: existingWs.checkoutKey,
-          ...(existingWs.kind === 'worktree' && expectedCheckoutRoot
-            ? { sourceCheckoutRoot: expectedCheckoutRoot }
-            : {}),
-        },
-      },
-    );
-  }
-
-  const workspace = await probeWorkspaceFn(cwd);
-  assertNotDraining();
-  const projectId = resolveProjectIdForRepo({
-    store,
-    repoKey: workspace.repoKey,
-    projectRoot: workspace.checkoutRoot,
-    explicitProjectId,
-  });
-
-  // 建树与占写锁前完成 sources[] 确定性冻结与 64/128 KiB 预检，超限零建树零锁返 TOO_LARGE
-  const resolvedSources =
-    plan.sources && plan.sources.length > 0
-      ? store.freezeCaseSources({
-          sources: plan.sources,
-          targetCheckoutRoot: workspace.checkoutRoot,
-          targetCheckoutKey: workspace.checkoutKey,
-          runsDir,
-        })
-      : undefined;
-
-  if (plan.workspaceMode === 'worktree') {
-    if (plan.access !== 'write') {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",
-        { reason: 'worktree_requires_write_access' },
-      );
-    }
-    if (!worktreeManager) {
-      throw new ContractError(
-        ERROR_CODES.UNSUPPORTED,
-        'Sidecar 未配置 WorktreeManager，无法创建独立工作树。',
-        { reason: 'worktree_manager_unavailable' },
-      );
-    }
-    const createdWt = await worktreeManager.createWorktree({
-      repoCwd: cwd,
-      scope: plan.scope,
-    });
-    const cleanupCreatedWt = async (): Promise<void> => {
-      await worktreeManager
-        .removeWorktree({ repoCwd: cwd, worktreePath: createdWt.worktreePath, force: true })
-        .catch(() => {});
-    };
-    try {
-      assertNotDraining();
-      const started = startSingleCase(
-        {
-          ...baseStoreFields,
-          ...(resolvedSources ? { resolvedSources } : {}),
-          memoryKey: resolveSingleMemoryKey(createdWt.checkoutKey, projectId),
-          projectId,
-          projectRoot: workspace.checkoutRoot,
-          workspace: {
-            cwd: createdWt.worktreeCwd,
-            checkoutRoot: createdWt.checkoutRoot,
-            checkoutKey: createdWt.checkoutKey,
-            repoKey: createdWt.repoKey,
-            cwdRel: createdWt.cwdRel,
-            gitState: 'git',
-          },
-          workspaceKind: 'worktree',
-          baseCommit: createdWt.baseline.commitRef,
-          workspaceLifecycleExtra: {
-            worktreePath: createdWt.worktreePath,
-            worktreeCwd: createdWt.worktreeCwd,
-            cwdRel: createdWt.cwdRel,
-            sourceCheckoutRoot: workspace.checkoutRoot,
-            ...(plan.scope ? { scope: [...plan.scope] } : {}),
-          },
-        },
-        {
-          ...commonLaunchMeta,
-          ...(effectiveEphemeral !== undefined ? { ephemeral: effectiveEphemeral } : {}),
-          checkoutKey: createdWt.checkoutKey,
-          cwd: createdWt.worktreeCwd,
-          cwdRel: createdWt.cwdRel,
-          worktree: {
-            ...createdWt,
-            sourceCheckoutRoot: workspace.checkoutRoot,
-          },
-        },
-      );
-      // 并发同 requestId 幂等重放竞争：事务命中已提交控制帖时必须回收本次多建的未入账工作树
-      if (started.replayed) {
-        await cleanupCreatedWt();
-      }
-      return started;
-    } catch (err) {
-      await cleanupCreatedWt();
-      throw err;
-    }
-  }
-
-  return startSingleCase(
-    {
-      ...baseStoreFields,
-      ...(resolvedSources ? { resolvedSources } : {}),
-      memoryKey: resolveSingleMemoryKey(workspace.checkoutKey, projectId),
-      projectId,
-      projectRoot: workspace.checkoutRoot,
-      workspace,
-      workspaceKind: 'direct',
-      workspaceLifecycleExtra: {
-        cwdRel: workspace.cwdRel,
-        worktreeCwd: workspace.cwd,
-      },
-    },
-    {
-      ...commonLaunchMeta,
-      ...(effectiveEphemeral !== undefined ? { ephemeral: effectiveEphemeral } : {}),
-      checkoutKey: workspace.checkoutKey,
-      cwd: workspace.cwd,
-      cwdRel: workspace.cwdRel,
-    },
-  );
-}
 
 function readStringArray(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -619,12 +322,6 @@ export async function prepareRunBeforeDriverStart(params: {
     const rawCandidateImages =
       configImgs && configImgs.length > 0 ? configImgs : effectiveReq.imagePaths;
     const isV6Worker = isV6WorkerCaseConfig(caseDetail?.config);
-    const isStandbyDelta =
-      !effectiveReq.isMultiMember &&
-      !isV6Worker &&
-      caseDetail?.config['retention'] === 'standby' &&
-      effectiveReq.contextMode === 'delta' &&
-      Boolean(effectiveReq.resumedFromRunId);
     const isV6WorkerDelta =
       !effectiveReq.isMultiMember &&
       isV6Worker &&
@@ -639,17 +336,8 @@ export async function prepareRunBeforeDriverStart(params: {
           contextMode: effectiveReq.contextMode,
           resumedFromRunId: effectiveReq.resumedFromRunId,
         })
-      : isStandbyDelta
-        ? resolvePendingStandbyImagePaths({
-            store,
-            caseId: effectiveReq.caseId,
-            memberId: effectiveReq.memberId,
-            candidateImagePaths: rawCandidateImages,
-            contextMode: effectiveReq.contextMode,
-            resumedFromRunId: effectiveReq.resumedFromRunId,
-          })
-        : rawCandidateImages;
-    if ((isStandbyDelta || isV6WorkerDelta) && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {
+      : rawCandidateImages;
+    if (isV6WorkerDelta && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {
       effectiveReq = { ...effectiveReq, imagePaths: undefined };
     }
     const hasCandidateImages = Boolean(pendingCandidateImages && pendingCandidateImages.length > 0);

@@ -12,9 +12,20 @@ import {
   decideReviewGather,
   decideSalonTurn,
   parseOvsrAction,
-  resolveResumePlan,
+  resolveStepPlan,
   upgradeLegacyExitFactToProtocol,
+  type V6RoomConfig,
 } from '@ovsr/protocol';
+
+const VERIFY_LOOP_V6: V6RoomConfig = {
+  version: 6, kind: 'room', policy: 'verify_loop', blind: true, nextInlineSlot: 4, rosterRevision: 1, removedMemberIds: [],
+};
+const SALON_BLIND_V6: V6RoomConfig = {
+  version: 6, kind: 'room', policy: 'round_robin', blind: true, nextInlineSlot: 3, rosterRevision: 1, removedMemberIds: [],
+};
+const SALON_SEQ_V6: V6RoomConfig = {
+  version: 6, kind: 'room', policy: 'round_robin', blind: false, nextInlineSlot: 3, rosterRevision: 1, removedMemberIds: [],
+};
 
 function makeReviewLoopPlan() {
   return compileCasePlan({
@@ -30,16 +41,16 @@ function makeReviewLoopPlan() {
   });
 }
 
-test('回归 #1：resolveResumePlan 封死 continue 绕过写权/配对预算/广播绑定、拦截非法 next 且同周期重试不递增 cycle', () => {
+test('回归 #1：resolveStepPlan 封死 continue 绕过写权/配对预算/广播绑定、拦截非法 next 且同周期重试不递增 cycle', () => {
   const plan = makeReviewLoopPlan();
   const validGather = { solicitPostId: 10, broadcastPostId: 15, deliveryPostId: 5, kind: 'gather' };
 
-  // 1. 返工遇 fault/interrupted：显式 continue 同样受广播与配对预算(1+1=2)限制，余额 1 必拒！
+  // 1. 返工遇 fault/interrupted：显式 next:'retry' 同样受广播与配对预算(1+1=2)限制，余额 1 必拒！
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 1, unresolvedRunIds: [],
-        next: 'continue',
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 1, unresolvedRunIds: [],
+        next: 'retry',
         lastDelivery: { postId: 5, producerId: 'author' },
         validGatherForCurrentV: validGather,
         exitFact: buildProtocolExitFact({ class: 'fault', reason: 'run_failed', anchor: { stage: 'rework', cycle: 1 } }),
@@ -48,12 +59,12 @@ test('回归 #1：resolveResumePlan 封死 continue 绕过写权/配对预算/�
     (e: unknown) => e instanceof ContractError && e.reason === 'budget_exhausted',
   );
 
-  // 缺少有效 gather 广播时，显式 continue 同样报 STALE_CONTROL/no_gather_broadcast
+  // 缺少有效 gather 广播时，显式 next:'retry' 在 rework 阶段报 STALE_CONTROL/no_gather_broadcast
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 5, unresolvedRunIds: [],
-        next: 'continue',
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 5, unresolvedRunIds: [],
+        next: 'retry',
         lastDelivery: { postId: 5, producerId: 'author' },
         validGatherForCurrentV: null,
         exitFact: buildProtocolExitFact({ class: 'fault', reason: 'run_failed', anchor: { stage: 'rework', cycle: 1 } }),
@@ -62,23 +73,28 @@ test('回归 #1：resolveResumePlan 封死 continue 绕过写权/配对预算/�
     (e: unknown) => e instanceof ContractError && e.code === ERROR_CODES.STALE_CONTROL && e.reason === 'no_gather_broadcast',
   );
 
-  // 余额充足时，同周期失败重试（无论省略 next 或显式 continue）继承 cycle=1，绝不推升至 cycle=2！
-  const retryOmit = resolveResumePlan({
-    plan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 2, unresolvedRunIds: [],
+  // 余额充足时，同周期失败显式 retry 继承 cycle=1，绝不推升至 cycle=2！
+  const retryExplicit = resolveStepPlan({
+    plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 2, unresolvedRunIds: [],
+    next: 'retry',
     lastDelivery: { postId: 5, producerId: 'author' },
     validGatherForCurrentV: validGather,
     nextReworkCycle: 2,
     exitFact: buildProtocolExitFact({ class: 'fault', reason: 'run_failed', anchor: { stage: 'rework', cycle: 1 } }),
     lastRun: { runId: 'r1', memberId: 'author', access: 'write', stage: 'rework', cycle: 1 },
   });
-  assert.equal(retryOmit.writesWorkspace, true);
-  assert.equal(retryOmit.cycle, 1, '同周期失败重试必须继承原 cycle=1，绝不重复消耗 maxReworks');
+  assert.equal(retryExplicit.kind, 'launch');
+  if (retryExplicit.kind === 'launch') {
+    assert.equal(retryExplicit.writesWorkspace, true);
+    assert.equal(retryExplicit.cycle, 1, '同周期失败重试必须继承原 cycle=1，绝不重复消耗 maxReworks');
+  }
 
-  // 2. rework 阶段 ask_human / budget_exhausted 延续写权同样必须受配对预算(1+1=2)约束
+  // 2. rework 阶段 ask_human 答复（带 message）延续写权同样必须受配对预算(1+1=2)约束
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 1, unresolvedRunIds: [],
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 1, unresolvedRunIds: [],
+        message: '请继续按方案 A 修改',
         lastDelivery: { postId: 5, producerId: 'author' },
         validGatherForCurrentV: validGather,
         exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'rework', cycle: 1, askerMemberIds: ['author'] } }),
@@ -89,25 +105,28 @@ test('回归 #1：resolveResumePlan 封死 continue 绕过写权/配对预算/�
 
   // 3. continue 兜底分支在非白名单 needs_ruling（如 invalid_action / published / max_reworks_reached）严禁升写权
   for (const reason of ['invalid_action', 'action_parse_incomplete', 'no_gather_broadcast', 'rework_completed', 'review_unverified', 'max_reworks_reached', 'published']) {
-    const res = resolveResumePlan({
-      plan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 5, unresolvedRunIds: [],
+    const res = resolveStepPlan({
+      plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 5, unresolvedRunIds: [],
       next: 'continue',
       targetMembers: ['author'],
       exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason, anchor: { stage: 'rework', cycle: 1 } }),
       lastRun: { runId: 'r1', memberId: 'author', access: 'write', stage: 'rework', cycle: 1 },
     });
-    assert.equal(res.writesWorkspace, false, `continue 兜底在 reason=${reason} 下严禁获得写权`);
+    assert.equal(res.kind, 'launch');
+    if (res.kind === 'launch') {
+      assert.equal(res.writesWorkspace, false, `continue 兜底在 reason=${reason} 下严禁获得写权`);
+    }
   }
 
-  // 4. 非法 next 枚举直接报 INVALID_INPUT/invalid_resume_next，绝不静默穿透为 continue
+  // 4. 非法 next 枚举直接报 INVALID_INPUT/invalid_step_next，绝不静默穿透为 continue
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 5, unresolvedRunIds: [],
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 5, unresolvedRunIds: [],
         next: 'bogus_next' as unknown as 'continue',
         exitFact: null,
       }),
-    (e: unknown) => e instanceof ContractError && e.code === ERROR_CODES.INVALID_INPUT && e.reason === 'invalid_resume_next',
+    (e: unknown) => e instanceof ContractError && e.code === ERROR_CODES.INVALID_INPUT && e.reason === 'invalid_step_next',
   );
 });
 
@@ -194,14 +213,14 @@ test('回归 #3：Salon 顾问席不参与 explicit 收敛且在 unanimous 下�
   assert.equal(afterAdv.kind, 'next_turn');
   assert.deepEqual(afterAdv.votesInRound, ['p1'], 'advisor 发言绝不能清空参与席已投出的票');
 
-  // buildMcpErrorResultBranch 保留 resume:rework / resume:review / resume:publish
+  // buildMcpErrorResultBranch 保留 step:rework / step:review / step:publish（并兼容映射旧 resume:*）
   const branch = buildMcpErrorResultBranch({
     code: ERROR_CODES.INVALID_INPUT,
     message: '需要裁决',
-    next: 'resume',
-    suggestedActions: ['resume:rework', 'resume:review', 'resume:publish', 'close'],
+    next: 'step',
+    suggestedActions: ['resume:rework', 'step:review', 'step:publish', 'close'],
   });
-  assert.deepEqual(branch.suggestedActions, ['resume:rework', 'resume:review', 'resume:publish']);
+  assert.deepEqual(branch.suggestedActions, ['step:rework', 'step:review', 'step:publish']);
 
   // legacy-compat：历史 rawExit 升格 ProtocolExitFact 时 rework_completed -> rework_outcome_missing；review_completed + allApproved -> converged/review_approved
   const legacyRework = upgradeLegacyExitFactToProtocol({
@@ -279,8 +298,8 @@ test('回归 #5：salon_blind 未公开拦截/公开后切公开第 2 轮、maxR
   // 1. 未公开盲审圆桌调 continue 或 fault 省略 next 均必被 blind_review_pending 拦截
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan: salonBlindPlan, caseState: 'waiting', currentV: 0, currentQ: 5, remainingRuns: 6, unresolvedRunIds: [],
+      resolveStepPlan({
+        plan: salonBlindPlan, v6Room: SALON_BLIND_V6, caseState: 'waiting', currentV: 0, currentQ: 5, remainingRuns: 6, unresolvedRunIds: [],
         next: 'continue',
         blockingBlind: { blocked: true, state: 'ready_to_publish', solicitPostId: 5 },
         exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'blind_review_pending', anchor: { stage: 'salon_blind', solicitPostId: 5 } }),
@@ -289,16 +308,19 @@ test('回归 #5：salon_blind 未公开拦截/公开后切公开第 2 轮、maxR
   );
 
   // 2. 盲审公开（reason='published', stage='salon_blind'）后 continue 正确切入公开第 2 轮首席 p1
-  const toRound2 = resolveResumePlan({
-    plan: salonBlindPlan, caseState: 'waiting', currentV: 0, currentQ: 5, remainingRuns: 6, unresolvedRunIds: [],
+  const toRound2 = resolveStepPlan({
+    plan: salonBlindPlan, v6Room: SALON_BLIND_V6, caseState: 'waiting', currentV: 0, currentQ: 5, remainingRuns: 6, unresolvedRunIds: [],
     next: 'continue',
     blockingBlind: { blocked: false, state: null, solicitPostId: null },
     exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'published', anchor: { stage: 'salon_blind', solicitPostId: 5, broadcastPostId: 9 } }),
   });
-  assert.equal(toRound2.kind, 'salon_next_turn');
-  assert.equal(toRound2.stage, 'salon_turn');
-  assert.equal(toRound2.round, 2);
-  assert.deepEqual(toRound2.targetMembers, ['p1']);
+  assert.equal(toRound2.kind, 'launch');
+  if (toRound2.kind === 'launch') {
+    assert.equal(toRound2.launchKind, 'salon_next_turn');
+    assert.equal(toRound2.stage, 'salon_turn');
+    assert.equal(toRound2.round, 2);
+    assert.deepEqual(toRound2.targetMembers, ['p1']);
+  }
 
   // 3. maxRounds=1 顺序圆桌最后一席完成后，显式指定首席 p1 必须触发回绕超限报 max_rounds_reached
   const salonMax1 = compileCasePlan({
@@ -314,8 +336,8 @@ test('回归 #5：salon_blind 未公开拦截/公开后切公开第 2 轮、maxR
   });
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan: salonMax1, caseState: 'waiting', currentV: 0, currentQ: 0, remainingRuns: 6, unresolvedRunIds: [],
+      resolveStepPlan({
+        plan: salonMax1, v6Room: SALON_SEQ_V6, caseState: 'waiting', currentV: 0, currentQ: 0, remainingRuns: 6, unresolvedRunIds: [],
         next: 'continue',
         targetMembers: ['p1'],
         salon: { currentRound: 1, lastMemberId: 'p2' },
@@ -336,23 +358,27 @@ test('回归 #5：salon_blind 未公开拦截/公开后切公开第 2 轮、maxR
       { id: 'rev1', role: 'reviewer', workerId: 'hermes-acp' },
     ],
   });
-  const askReplyToAuthor2 = resolveResumePlan({
-    plan: multiProdPlan, caseState: 'waiting', currentV: 0, currentQ: 0, remainingRuns: 8, unresolvedRunIds: [],
+  const askReplyToAuthor2 = resolveStepPlan({
+    plan: multiProdPlan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 0, currentQ: 0, remainingRuns: 8, unresolvedRunIds: [],
+    message: '答复 author2 提问',
     exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'implement', askerMemberIds: ['author2'] } }),
     lastRun: { runId: 'r-ask', memberId: 'author2', access: 'read', stage: 'implement', via: 'ask_reply', originMemberId: 'author1', originAccess: 'write' },
   });
-  assert.deepEqual(askReplyToAuthor2.targetMembers, ['author2']);
-  assert.equal(askReplyToAuthor2.writesWorkspace, false, '只读 ask_reply 应答席 author2 绝不可升格为写权');
+  assert.equal(askReplyToAuthor2.kind, 'launch');
+  if (askReplyToAuthor2.kind === 'launch') {
+    assert.deepEqual(askReplyToAuthor2.targetMembers, ['author2']);
+    assert.equal(askReplyToAuthor2.writesWorkspace, false, '只读 ask_reply 应答席 author2 绝不可升格为写权');
+  }
 
-  // 5. 旧周期 cycle=1 的 hold 绝不能被 cycle=2 或 answer_human 错误消费绕过配对预算
+  // 5. rework ask_human 恢复写权受配对预算(1+1=2)限制
   const rlPlan = makeReviewLoopPlan();
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan: rlPlan, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 1, unresolvedRunIds: [],
+      resolveStepPlan({
+        plan: rlPlan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 5, currentQ: 10, remainingRuns: 1, unresolvedRunIds: [],
+        message: '答复 author',
         lastDelivery: { postId: 5, producerId: 'author' },
         validGatherForCurrentV: { solicitPostId: 10, broadcastPostId: 15, deliveryPostId: 5, kind: 'gather' },
-        pendingReturnHold: { askPostId: 99, askerMemberId: 'author', access: 'write', stage: 'rework', cycle: 1 },
         exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'rework', cycle: 2, askerMemberIds: ['author'] } }),
         lastRun: { runId: 'r-c2', memberId: 'author', access: 'write', stage: 'rework', cycle: 2 },
       }),
@@ -410,9 +436,10 @@ test('回归 #6（P1#2）：Markdown 列表行内开围栏（- ~~~ts 配缩进�
 test('回归 #7（P1#3）：显式 next=continue 补齐待评审路由，不把 author 错派进 review 且强守 blockingBlind 与不升写权', () => {
   const plan = makeReviewLoopPlan();
 
-  // 1. implement 交付 V1 后预留 Q1 在 SAVEPOINT 失败（stage='review', fault, lastRun=author）-> next='continue' 必须走 validateReviewPlan 派给 rev1
-  const contOnReviewFault = resolveResumePlan({
+  // 1. implement 交付 V1 后预留 Q1 失败（stage='review', fault, lastRun=author）-> next='continue' 不把 author 错派进 review，派给 rev1
+  const contOnReviewFault = resolveStepPlan({
     plan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 5,
     currentQ: 0,
@@ -423,15 +450,18 @@ test('回归 #7（P1#3）：显式 next=continue 补齐待评审路由，不把 
     exitFact: buildProtocolExitFact({ class: 'fault', reason: 'session_busy', anchor: { stage: 'review', deliveryPostId: 5 } }),
     lastRun: { runId: 'r-author', memberId: 'author', access: 'write', stage: 'implement' },
   });
-  assert.equal(contOnReviewFault.kind, 'review');
-  assert.equal(contOnReviewFault.stage, 'review');
-  assert.equal(contOnReviewFault.writesWorkspace, false);
-  assert.equal(contOnReviewFault.deliveryPostId, 5);
-  assert.deepEqual(contOnReviewFault.targetMembers, ['rev1']);
+  assert.equal(contOnReviewFault.kind, 'launch');
+  if (contOnReviewFault.kind === 'launch') {
+    assert.equal(contOnReviewFault.launchKind, 'continue');
+    assert.equal(contOnReviewFault.stage, 'review');
+    assert.equal(contOnReviewFault.writesWorkspace, false);
+    assert.deepEqual(contOnReviewFault.targetMembers, ['rev1']);
+  }
 
   // 2. 同场景遇 budget_exhausted（无 gather 广播）-> next='continue' 同样走 validateReviewPlan 派给 rev1
-  const contOnReviewBudget = resolveResumePlan({
+  const contOnReviewBudget = resolveStepPlan({
     plan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 5,
     currentQ: 0,
@@ -444,14 +474,18 @@ test('回归 #7（P1#3）：显式 next=continue 补齐待评审路由，不把 
     exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'budget_exhausted', anchor: { stage: 'review', deliveryPostId: 5 } }),
     lastRun: { runId: 'r-author', memberId: 'author', access: 'write', stage: 'implement' },
   });
-  assert.equal(contOnReviewBudget.kind, 'review');
-  assert.deepEqual(contOnReviewBudget.targetMembers, ['rev1']);
+  assert.equal(contOnReviewBudget.kind, 'launch');
+  if (contOnReviewBudget.kind === 'launch') {
+    assert.equal(contOnReviewBudget.launchKind, 'review');
+    assert.deepEqual(contOnReviewBudget.targetMembers, ['rev1']);
+  }
 
   // 3. review_unverified 且存在 blockingBlind.blocked -> next='continue' 必须被 blind_review_pending 拦截
   assert.throws(
     () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan,
+        v6Room: VERIFY_LOOP_V6,
         caseState: 'waiting',
         currentV: 5,
         currentQ: 10,
@@ -466,8 +500,9 @@ test('回归 #7（P1#3）：显式 next=continue 补齐待评审路由，不把 
   );
 
   // 4. 已有 gather 广播的 stage='review' + budget_exhausted：next='continue' 绝不隐式升写权
-  const contWithGather = resolveResumePlan({
+  const contWithGather = resolveStepPlan({
     plan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 5,
     currentQ: 10,
@@ -478,5 +513,8 @@ test('回归 #7（P1#3）：显式 next=continue 补齐待评审路由，不把 
     validGatherForCurrentV: { solicitPostId: 10, broadcastPostId: 15, deliveryPostId: 5, kind: 'gather' },
     exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'budget_exhausted', anchor: { stage: 'review', deliveryPostId: 5 } }),
   });
-  assert.equal(contWithGather.writesWorkspace, false);
+  assert.equal(contWithGather.kind, 'launch');
+  if (contWithGather.kind === 'launch') {
+    assert.equal(contWithGather.writesWorkspace, false);
+  }
 });

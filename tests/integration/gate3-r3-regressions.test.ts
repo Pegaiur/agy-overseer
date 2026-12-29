@@ -48,9 +48,9 @@ test('R3-1：endTurnReceived=false 的截断评审报告严禁触发 review_appr
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r3-trunc-1',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'truncated review must not approve',
         projectPath: repoDir,
         members: [mem('m1', 'author', 'write'), mem('r1', 'reviewer', 'read')],
@@ -69,7 +69,7 @@ test('R3-1：endTurnReceived=false 的截断评审报告严禁触发 review_appr
   }
 });
 
-test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互斥键并强制 sessionKey 互斥；single 手动 rework 落 single_completed(rework) 绝不误入 salon', async () => {
+test('R3-2 & R3-5：独立 Worker 按 workerId 续问保留子目录/模型/临时策略/互斥键并强制 sessionKey 互斥', async () => {
   const codexQueues: FakeRunScript[] = [];
   const codexStarted: CapturedRun[] = [];
   const { repoDir, store, startedList, enqueueForMember, service, cleanup } = await setupEnv(
@@ -114,18 +114,16 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
         purpose: 'implement',
         brief: 'subdir single',
         projectPath: subDir,
-        maxRuns: 4,
         model: 'custom-model-x',
         thoughtLevel: 'high',
         ephemeral: true,
         sessionKey: 'custom:sk-single-r3',
         memoryKey: 'mk-single-r3',
       },
-    })) as { caseId: string };
+    })) as { workerId: string; caseId: string };
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
-    const st1 = store.queryCaseStatus(started.caseId)!;
 
-    // 另一活跃 Run 占用同一 sessionKey 时，single 恢复必须报 BUSY(session_busy) 拒绝绕过互斥
+    // 另一活跃 Run 占用同一 sessionKey 时，续问必须报 BUSY(session_busy) 拒绝绕过互斥
     enqueueForMember('m1', { autoSettle: false });
     const blocker = (await service.handleCall({
       op: 'dispatch',
@@ -137,64 +135,60 @@ test('R3-2 & R3-5：普通 single 恢复保留子目录/模型/临时策略/互�
         projectPath: repoDir,
         sessionKey: 'custom:sk-single-r3',
       },
-    })) as { caseId: string; runId: string };
+    })) as { workerId: string; caseId: string; runId: string };
     await waitUntil(() => store.queryRunStatus(blocker.runId, 'internal_gather')?.status === 'running');
 
     await assert.rejects(
       () =>
         service.handleCall({
-          op: 'case',
+          op: 'dispatch',
           input: {
-            action: 'resume',
             requestId: 'req-r3-sg-res-busy',
-            caseId: started.caseId,
-            expectedRevision: st1.revision,
-            message: '继续',
+            workerId: started.workerId,
+            brief: '继续',
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'session_busy',
     );
 
-    // 释放占用者并闭案后，以 next='rework' 手动恢复 single：必须还原全部坐标/元信息，且合法 changed 落 rework_completed（非 salon_converged）
+    // 释放占用者并退役后，按 workerId 续问：必须还原全部坐标/元信息与互斥键
     await service.handleCall({ op: 'stop', input: { requestId: 'req-r3-sg-stop-b', runId: blocker.runId } });
     await waitUntil(() => store.queryCaseStatus(blocker.caseId)?.state !== 'running');
-    await service.handleCall({ op: 'case', input: { action: 'close', requestId: 'req-r3-sg-close-b', caseId: blocker.caseId } });
+    if (store.queryCaseStatus(blocker.caseId)?.state !== 'closed') {
+      await service.handleCall({ op: 'dispatch', input: { action: 'retire', requestId: 'req-r3-sg-close-b', workerId: blocker.workerId } });
+    }
 
     codexQueues.push({
       autoSettle: true,
       outcome: {
         status: 'completed',
         summary: 'rework ok',
-        reportText: '已修改\n```ovsr-action\n{"action":"complete","outcome":"changed"}\n```',
+        reportText: '已修改\n```ovsr-action\n{"action":"complete"}\n```',
         endTurnReceived: true,
       },
     });
-    const resRework = (await service.handleCall({
-      op: 'case',
+    const resCont = (await service.handleCall({
+      op: 'dispatch',
       input: {
-        action: 'resume',
         requestId: 'req-r3-sg-rework',
-        caseId: started.caseId,
-        expectedRevision: st1.revision,
-        next: 'rework',
-        message: '请返工',
+        workerId: started.workerId,
+        brief: '请返工',
       },
-    })) as { runIds: string[] };
+    })) as { runId: string };
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
 
-    const reworkCap = startedList.find((s) => s.ctx.runId === resRework.runIds[0])!;
+    const reworkCap = startedList.find((s) => s.ctx.runId === resCont.runId)!;
     assert.equal(reworkCap.ctx.cwdRel?.replace(/\\/g, '/'), 'packages/sidecar');
     assert.equal(reworkCap.ctx.model, 'custom-model-x');
     assert.equal(reworkCap.ctx.thoughtLevel, 'high');
     assert.equal(reworkCap.ctx.ephemeralTriState, 'ephemeral');
-    const reworkRunDetail = store.queryRunDetail(resRework.runIds[0]!, 'internal_gather')!;
+    const reworkRunDetail = store.queryRunDetail(resCont.runId, 'internal_gather')!;
     assert.equal(reworkRunDetail.sessionKey, 'custom:sk-single-r3');
     assert.equal(reworkRunDetail.memoryKey, 'mk-single-r3');
 
     const st2 = store.queryCaseStatus(started.caseId)!;
     assert.equal(st2.exit?.class, 'converged');
-    assert.equal(st2.exit?.reason, 'single_completed');
-    assert.equal(st2.exit?.anchor?.stage, 'rework');
+    assert.equal(st2.exit?.reason, 'standby_ready');
   } finally {
     await cleanup();
   }
@@ -210,10 +204,9 @@ test('R3-3：轮内子 Run 停止绝不切父案 waiting，且轮内问询后 as
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r3-inline-1',
-        template: 'review_loop',
-        peerMode: 'inline',
+        policy: 'verify_loop',
         maxRuns: 8,
         brief: 'inline child isolation',
         projectPath: repoDir,
@@ -277,7 +270,7 @@ test('R3-3：轮内子 Run 停止绝不切父案 waiting，且轮内问询后 as
     const resumed = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r3-inline-res',
         caseId: started.caseId,
         expectedRevision: stWait.revision,
@@ -298,10 +291,9 @@ test('R3-3：轮内子 Run 停止绝不切父案 waiting，且轮内问询后 as
     const par = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r3-par-stop',
-        template: 'consult',
-        independentReview: false,
+        blind: false,
         brief: 'single-seat stop during parallel consult',
         projectPath: repoDir,
         members: [mem('p1', 'advisor', 'read'), mem('p2', 'advisor', 'read')],
@@ -331,10 +323,9 @@ test('R3-4 & R3-6：多人 continue 缺卷失败绝不误判 consult_gathered；
     const cc = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r3-cont-1',
-        template: 'consult',
-        independentReview: false,
+        blind: false,
         maxRuns: 10,
         brief: 'continuation check',
         projectPath: repoDir,
@@ -350,7 +341,7 @@ test('R3-4 & R3-6：多人 continue 缺卷失败绝不误判 consult_gathered；
     const res1 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r3-cont-2',
         caseId: cc.caseId,
         expectedRevision: st1.revision,
@@ -374,7 +365,7 @@ test('R3-4 & R3-6：多人 continue 缺卷失败绝不误判 consult_gathered；
     const res2 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r3-cont-3',
         caseId: cc.caseId,
         expectedRevision: st2.revision,
@@ -393,14 +384,15 @@ test('R3-4 & R3-6：多人 continue 缺卷失败绝不误判 consult_gathered；
     const resAns = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r3-cont-4',
         caseId: cc.caseId,
         expectedRevision: st3.revision,
         message: '选 A',
       },
-    })) as { plan: { kind: string; targetMembers: string[] } };
-    assert.equal(resAns.plan.kind, 'answer_human');
+    })) as { plan: { kind: string; launchKind?: string; targetMembers: string[] } };
+    assert.equal(resAns.plan.kind, 'launch');
+    assert.equal(resAns.plan.launchKind, 'answer_human');
     assert.deepEqual(resAns.plan.targetMembers, ['a1']);
     await waitUntil(() => store.queryCaseStatus(cc.caseId)?.state === 'waiting');
   } finally {
@@ -430,18 +422,17 @@ test('R3-7, R3-8 & R3-9：深度 1 ask_reply 越权直连拦截、控制回执/�
     },
   );
   try {
-    // 1. 多成员 case(start) 能力与探测预检
+    // 1. 多成员 case(open) 能力与探测预检
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-r3-probe-off',
-            template: 'consult',
             brief: 'offline driver precheck',
             projectPath: repoDir,
-            members: [mem('a1', 'advisor', 'read', { adapter: 'offline-drv' })],
+            members: [mem('a1', 'advisor', 'read', { profile: 'offline-drv', adapter: 'offline-drv' })],
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.DRIVER_UNAVAILABLE,
@@ -451,13 +442,12 @@ test('R3-7, R3-8 & R3-9：深度 1 ask_reply 越权直连拦截、控制回执/�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-r3-cap-img',
-            template: 'consult',
             brief: 'unsupported image precheck',
             projectPath: repoDir,
             imagePaths: ['demo.png'],
-            members: [mem('a1', 'advisor', 'read', { adapter: 'no-img-drv' })],
+            members: [mem('a1', 'advisor', 'read', { profile: 'no-img-drv', adapter: 'no-img-drv' })],
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED,
@@ -475,16 +465,16 @@ test('R3-7, R3-8 & R3-9：深度 1 ask_reply 越权直连拦截、控制回执/�
     const sl = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r3-salon-d1',
-        template: 'salon',
-        startMode: 'sequential',
+        policy: 'round_robin',
+        blind: false,
         maxRuns: 6,
         brief: 'salon depth 1 guard',
         projectPath: repoDir,
         members: [
-          mem('s1', 'peer', 'read', { canAsk: ['s2'] }),
-          mem('s2', 'peer', 'read', { canAsk: ['s3'] }),
+          mem('s1', 'peer', 'read', { canAsk: ['s2'], inlinePeer: false }),
+          mem('s2', 'peer', 'read', { canAsk: ['s3'], inlinePeer: false }),
           mem('s3', 'peer', 'read'),
         ],
       },
@@ -498,26 +488,15 @@ test('R3-7, R3-8 & R3-9：深度 1 ask_reply 越权直连拦截、控制回执/�
     assert.equal(Object.keys(slDet.returnHolds as Record<string, number>).length, 0, '越权子答卷必须退还 hold');
     assert.equal(slSt.remainingRuns, 4, '6 - 1(s1) - 2(ask N+1) + 1(refund hold) = 4');
 
-    // 3. 控制动作 pause / release / close 首次与重放回执均含 action/state/segment/waitId
-    const p1 = (await service.handleCall({
-      op: 'case',
-      input: { action: 'pause', requestId: 'req-r3-p1', caseId: sl.caseId, expectedRevision: slSt.revision },
-    })) as Record<string, unknown>;
-    const p1Rep = (await service.handleCall({
-      op: 'case',
-      input: { action: 'pause', requestId: 'req-r3-p1', caseId: sl.caseId, expectedRevision: slSt.revision },
-    })) as Record<string, unknown>;
-    assert.equal(p1['action'], 'pause');
-    assert.equal(p1Rep['action'], 'pause');
-
+    // 3. 控制动作 dispatch(release) 与 case(close) 首次与重放回执均含规范字段
     const firstRunId = slDet.runs[0]!.runId;
     const rel1 = (await service.handleCall({
-      op: 'case',
-      input: { action: 'release', requestId: 'req-r3-rel1', caseId: sl.caseId, runId: firstRunId, expectedRevision: Number(p1['revision']) },
+      op: 'dispatch',
+      input: { action: 'release', requestId: 'req-r3-rel1', runId: firstRunId },
     })) as Record<string, unknown>;
     const rel1Rep = (await service.handleCall({
-      op: 'case',
-      input: { action: 'release', requestId: 'req-r3-rel1', caseId: sl.caseId, runId: firstRunId, expectedRevision: Number(p1['revision']) },
+      op: 'dispatch',
+      input: { action: 'release', requestId: 'req-r3-rel1', runId: firstRunId },
     })) as Record<string, unknown>;
     for (const r of [rel1, rel1Rep]) {
       assert.equal(r['action'], 'release');
@@ -547,15 +526,14 @@ test('R3-7, R3-8 & R3-9：深度 1 ask_reply 越权直连拦截、控制回执/�
     const nb = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r3-nb-def',
-        template: 'consult',
-        independentReview: false,
+        blind: false,
         maxRuns: 6,
         brief: 'deferred peer_ask_incomplete',
         projectPath: repoDir,
         members: [
-          mem('c1', 'advisor', 'read', { canAsk: ['c2'] }),
+          mem('c1', 'advisor', 'read', { canAsk: ['c2'], inlinePeer: false }),
           mem('c2', 'advisor', 'read'),
         ],
       },

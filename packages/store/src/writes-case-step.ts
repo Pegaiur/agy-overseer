@@ -60,7 +60,6 @@ import {
   findValidReviewGatherForDelivery,
   loadEffectiveDeliveryForCase,
   loadIncompleteBlindSolicit,
-  loadLastFailedReviewMembers,
   loadLatestSegmentExitFact,
   resolveCurrentSolicitFlags,
   type ResumeRunRow,
@@ -436,7 +435,6 @@ export function stepV6RoomTx(
     );
     const lastDelivery = loadEffectiveDeliveryForCase(db, caseId, caseRow.current_v, vis);
     const validGatherForCurrentV = findValidReviewGatherForDelivery(db, caseId, lastDelivery?.postId ?? null);
-    const lastFailedReviewMembers = loadLastFailedReviewMembers(db, caseId, lastDelivery?.postId ?? null, vis);
     const solicitFlags = resolveCurrentSolicitFlags(db, caseId, caseRow.current_q, exitFact);
     const incompleteBlindSolicit = loadIncompleteBlindSolicit(
       db,
@@ -472,7 +470,6 @@ export function stepV6RoomTx(
       allRuns,
       exitFact,
       vis,
-      null,
     );
     let refundableHoldRuns = 0;
     for (const amt of Object.values(parseReturnHolds(caseRow.return_holds_json))) {
@@ -512,7 +509,6 @@ export function stepV6RoomTx(
       publishableSolicit,
       lastDelivery,
       validGatherForCurrentV,
-      lastFailedReviewMembers,
       lastRun: lastRunHint,
       salon: salonHint,
       nextReworkCycle: cycleStats.nextCycle,

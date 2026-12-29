@@ -5,7 +5,6 @@ import {
   CODEX_ADAPTER_ID,
   parseV6WorkerConfig,
   resolveCodexEphemeralPolicy,
-  type CaseRetention,
   type CompiledCaseMember,
   type CompiledCasePlan,
   type ProtocolTurnContext,
@@ -281,16 +280,13 @@ export function applyLaunchTimeSessionPlan(params: {
     return { effectiveReq: req, sessionPlan: null };
   }
 
-  // 普通 single 模板的 AGY 保留原样兼容 Wave 2 测试；single + standby 与 V6 持久/续问 Worker 纳入自动复用规划
+  // 普通 single 模板的 AGY 保留原样兼容历史单发；V6 持久/续问 Worker 纳入自动复用规划
   const v6Worker = parseV6WorkerConfig(caseDetail.config['v6']);
   const isV6WorkerPersistentAuto =
     v6Worker !== null && (v6Worker.keep === true || req.segment > 1);
-  const isStandbySingle =
-    caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
   if (
     req.adapter === 'agy-acp' &&
     caseDetail.template === 'single' &&
-    !isStandbySingle &&
     !isV6WorkerPersistentAuto
   ) {
     return { effectiveReq: req, sessionPlan: null };
@@ -389,8 +385,7 @@ export function applyLaunchTimeSessionPlan(params: {
       ? sessionPlan.memberSlot
       : undefined;
 
-  const isPersistentSingleRestart =
-    (isStandbySingle || isV6WorkerPersistentAuto) && req.segment > 1;
+  const isPersistentSingleRestart = isV6WorkerPersistentAuto && req.segment > 1;
   const effectiveReq: LaunchRunRequest = {
     ...req,
     ...(resolvedWorkerInstanceId ? { workerInstanceId: resolvedWorkerInstanceId } : {}),
@@ -428,7 +423,7 @@ export function applyLaunchTimeSessionPlan(params: {
 export function evaluateInitialCodexEphemeral(params: {
   readonly adapter: string;
   readonly template: CompiledCasePlan['template'];
-  readonly retention?: CaseRetention;
+  readonly keep?: boolean;
   readonly stage: string;
   readonly independentReview: boolean;
   readonly memberEphemeral?: boolean;
@@ -451,7 +446,7 @@ export function evaluateInitialCodexEphemeral(params: {
       threadId: params.caseThreadId,
       codexDefaultEphemeral: params.codexDefaultEphemeral,
       independentReview: params.independentReview,
-      retention: params.retention,
+      ...(params.keep ? { keep: true } : {}),
     },
   });
   return res.isCodex && res.ephemeral;

@@ -353,12 +353,12 @@ test('overseer_wait 精确 5 态（含 unknown->settled、fault->standby、super
   // pending Run -> pending 且进入 nextWait
   assert.equal(byRef.get('run-pending')?.state, 'pending');
   assert.deepEqual(out.nextWait, { targets: [{ kind: 'run', runId: 'run-pending' }], mode: 'any', timeoutSec: 1 });
-  // fault waiting Case -> standby，旧 Sidecar 缺 anchor 回退 waitId、剔 query_detail 且 retry -> resume
+  // fault waiting Case -> standby，旧 Sidecar 缺 anchor 回退 waitId、剔 query_detail 且 retry -> step
   const faultItem = byRef.get('case-fault.s1')!;
   assert.equal(faultItem.state, 'standby');
   assert.equal(faultItem.exit?.class, 'fault');
   assert.equal(faultItem.exit?.anchor, 'case-fault.s1');
-  assert.deepEqual(faultItem.exit?.suggestedActions, ['release', 'resume']);
+  assert.deepEqual(faultItem.exit?.suggestedActions, ['release', 'step']);
   assert.deepEqual(faultItem.unresolvedRunIds, ['run-unknown']);
   // curSeg > targetSeg -> superseded，保留目标 waitId，绝不借用新段 exit
   const supItem = byRef.get('case-superseded.s1')!;
@@ -440,7 +440,7 @@ test('overseer_wait 512 KiB 4 步精确 UTF-8 JSON-RPC 字节预算裁剪', () =
         class: 'fault' as const,
         reason: 'run_unknown',
         anchor: `case-${i}.s1`,
-        suggestedActions: ['release', 'resume', 'close'] as const,
+        suggestedActions: ['release', 'step', 'close'] as const,
       },
       unresolvedRunIds: [`run-u-${i}`],
     })),

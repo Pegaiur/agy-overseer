@@ -48,23 +48,6 @@ export interface TxPlanContext {
   readonly effectiveStatus: TerminalRunStatus;
 }
 
-export interface PendingHandoverPlan {
-  readonly caseId: string;
-  readonly segment: number;
-  readonly fromRunId: string;
-  readonly fromMemberId: string;
-  readonly toMember: CompiledCaseMember;
-  readonly nextStep: string;
-  readonly refs?: readonly string[];
-  readonly access: RunAccess;
-  readonly purpose: string;
-  readonly workspaceId: string | null;
-  readonly stage: TurnStage;
-  readonly cycle?: number;
-  readonly round?: number;
-  readonly originSolicitPostId?: number;
-}
-
 export interface MultiSettlementPlanContext {
   readonly store: StoreHandle;
   readonly caseDetail: CaseDetailView;
@@ -80,8 +63,6 @@ export interface MultiSettlementPlanContext {
   readonly preview?: string;
   readonly artifactPath: string | null;
   readonly worktreesDir?: string;
-  readonly hasPendingHandover?: (caseId: string, excludeRunId: string) => boolean;
-  readonly onPendingHandover: (handover: PendingHandoverPlan) => void;
 }
 
 function asObj(value: unknown): Record<string, unknown> {
@@ -113,7 +94,6 @@ export function compilePlanFromCaseDetail(caseDetail: CaseDetailView): CompiledC
       title: caseDetail.title,
       members: caseDetail.members as unknown as readonly RawCaseMemberInput[],
       protocolVersion,
-      retention: cfg['retention'] === 'standby' ? 'standby' : undefined,
       maxRuns: typeof cfg['maxRuns'] === 'number' ? cfg['maxRuns'] : undefined,
       maxReworks: typeof cfg['maxReworks'] === 'number' ? cfg['maxReworks'] : undefined,
       startMode: cfg['startMode'] as 'sequential' | 'blind_parallel' | undefined,
@@ -247,7 +227,7 @@ export function buildReplyPayload(
 }
 
 function isDepth0(tc: ProtocolTurnContext): boolean {
-  return tc.via !== 'ask_reply' && tc.via !== 'handover';
+  return tc.via !== 'ask_reply';
 }
 
 export function isCurrentTurnBlind(stage: TurnStage, independentReview: boolean): boolean {
@@ -268,15 +248,15 @@ export function validatePeerActionEligibility(params: {
   readonly ctx: MultiSettlementPlanContext;
   readonly tc: ProtocolTurnContext;
   readonly isBlindTurn: boolean;
-  readonly action: 'ask_peer' | 'handover';
+  readonly action: 'ask_peer';
   readonly targets: readonly string[];
 }): { readonly ok: true } | { readonly ok: false; readonly reason: 'blind_review_pending' | 'invalid_action'; readonly message: string } {
-  const { ctx, tc, isBlindTurn, action, targets } = params;
+  const { ctx, tc, isBlindTurn, targets } = params;
   if (isBlindTurn) {
-    return { ok: false, reason: 'invalid_action', message: '盲审回合禁止发起 ask_peer 或 handover。' };
+    return { ok: false, reason: 'invalid_action', message: '盲审回合禁止发起 ask_peer。' };
   }
   if (!isDepth0(tc)) {
-    return { ok: false, reason: 'invalid_action', message: '深度 1 回合禁止继续发起 ask_peer 或 handover。' };
+    return { ok: false, reason: 'invalid_action', message: '深度 1 回合禁止继续发起 ask_peer。' };
   }
   const vis = ctx.store.getBlindVisibilityContext(ctx.caseDetail.caseId);
   if (vis.blockingBlind.blocked) {
@@ -295,21 +275,10 @@ export function validatePeerActionEligibility(params: {
     resumeKind: resolveRunResumeKind(ctx.runDetail.input),
     solicitIndependentReview: isBlindTurn,
     runIndependentBlind: isBlindTurn,
-    ...(ctx.runDetail.input['historyScope'] === 'self_only'
-      ? { historyScope: 'self_only' as const }
-      : {}),
   });
-  if (action === 'ask_peer') {
-    const allowed = new Set(turnSpec.allowedActions.allowedAskTargets);
-    if (targets.length === 0 || targets.some((t) => !allowed.has(t))) {
-      return { ok: false, reason: 'invalid_action', message: 'ask_peer 目标不在 canAsk 白名单内。' };
-    }
-    return { ok: true };
-  }
-  const targetId = targets[0];
-  const toMember = targetId ? ctx.plan.members.find((m) => m.id === targetId) : undefined;
-  if (!targetId || !toMember || !turnSpec.allowedActions.allowedHandoverTargets.includes(targetId)) {
-    return { ok: false, reason: 'invalid_action', message: 'handover 目标不在 canHandover 白名单或无写交接资格。' };
+  const allowed = new Set(turnSpec.allowedActions.allowedAskTargets);
+  if (targets.length === 0 || targets.some((t) => !allowed.has(t))) {
+    return { ok: false, reason: 'invalid_action', message: 'ask_peer 目标不在 canAsk 白名单内。' };
   }
   return { ok: true };
 }
@@ -376,9 +345,6 @@ export function buildAskPeerReservation(params: {
         resumeKind: resolveRunResumeKind(ctx.runDetail.input),
         ...(typeof ctx.runDetail.input['independentBlind'] === 'boolean'
           ? { runIndependentBlind: ctx.runDetail.input['independentBlind'] as boolean }
-          : {}),
-        ...(ctx.runDetail.input['historyScope'] === 'self_only'
-          ? { historyScope: 'self_only' as const }
           : {}),
       })
     : null;
@@ -488,76 +454,6 @@ export function buildAskPeerReservation(params: {
       runs,
     },
   };
-}
-
-export function buildHandoverOutcome(params: {
-  readonly ctx: MultiSettlementPlanContext;
-  readonly tc: ProtocolTurnContext;
-  readonly toMemberId: string;
-  readonly nextStep: string;
-  readonly refs?: readonly string[];
-  readonly originSolicitPostId?: number;
-}): AdvancePlanOutcome {
-  const { ctx, tc, toMemberId, nextStep, refs, originSolicitPostId } = params;
-  const member = ctx.plan.members.find((m) => m.id === ctx.runDetail.memberId);
-  const toMember = ctx.plan.members.find((m) => m.id === toMemberId);
-  const vis = ctx.store.getBlindVisibilityContext(ctx.caseDetail.caseId);
-  const turnSpec = member
-    ? compileRunTurnSpec({
-        plan: ctx.plan,
-        member,
-        memberId: member.id,
-        access: ctx.runDetail.access,
-        turnContext: tc,
-        resumeKind: resolveRunResumeKind(ctx.runDetail.input),
-        runIndependentBlind: false,
-        ...(ctx.runDetail.input['historyScope'] === 'self_only'
-          ? { historyScope: 'self_only' as const }
-          : {}),
-      })
-    : null;
-
-  if (
-    !isDepth0(tc) ||
-    vis.blockingBlind.blocked ||
-    !member ||
-    !toMember ||
-    !turnSpec ||
-    !turnSpec.allowedActions.allowedHandoverTargets.includes(toMemberId)
-  ) {
-    return {
-      transitionToWaiting: {
-        exitFact: buildProtocolExitFact({
-          class: 'needs_ruling',
-          reason: vis.blockingBlind.blocked ? 'blind_review_pending' : 'invalid_action',
-          anchor: {
-            stage: tc.stage,
-            ...(tc.cycle !== undefined ? { cycle: tc.cycle } : {}),
-            sourceRunId: ctx.runDetail.runId,
-          },
-        }),
-      },
-    };
-  }
-
-  ctx.onPendingHandover({
-    caseId: ctx.caseDetail.caseId,
-    segment: ctx.caseDetail.segment,
-    fromRunId: ctx.runDetail.runId,
-    fromMemberId: ctx.runDetail.memberId,
-    toMember,
-    nextStep,
-    refs,
-    access: ctx.runDetail.access,
-    purpose: ctx.runDetail.purpose,
-    workspaceId: ctx.runDetail.workspaceId,
-    stage: tc.stage,
-    cycle: tc.cycle,
-    round: tc.round,
-    originSolicitPostId,
-  });
-
-  return { isIntermediatePeerAction: true };
 }
 
 export function buildReviewSolicitReservation(params: {

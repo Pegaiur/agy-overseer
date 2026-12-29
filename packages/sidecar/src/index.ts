@@ -94,22 +94,17 @@ export {
 } from './board-service.ts';
 
 export {
-  STANDBY_CHECKOUT_VERIFY_HINT,
-  prepareStandbySinglePromptContext,
-} from './standby-context.ts';
-
-export {
   WORKER_CHECKOUT_VERIFY_HINT,
+  prepareSingleDispatchPromptContext,
   prepareV6WorkerPromptContext,
   resolvePendingV6WorkerImagePaths,
+  type PreparedSinglePromptContext,
 } from './worker-context.ts';
 
 export {
   finalizeRunDeliveryArtifacts,
-  prepareSingleDispatchPromptContext,
   resolveSourceRunFromStore,
   type FinalizeDeliveryArtifactsResult,
-  type PreparedSinglePromptContext,
   type WorktreeManager,
 } from './dispatch-context.ts';
 

@@ -14,7 +14,6 @@ import {
 import type { AdvancePlanOutcome } from '@ovsr/store';
 import {
   buildAskPeerReservation,
-  buildHandoverOutcome,
   isInlinePeerChildRun,
   resolveReadOnlyBatchTriggerPostId,
   type MultiSettlementPlanContext,
@@ -46,9 +45,6 @@ export function planReadOnlyContinuationAdvance(
         refs: act.refs,
         ...(triggerId ? { originTriggerPostId: triggerId } : {}),
       });
-    }
-    if (act?.action === 'handover') {
-      return buildHandoverOutcome({ ctx, tc, toMemberId: act.to, nextStep: act.nextStep, refs: act.refs });
     }
   }
 
@@ -271,8 +267,7 @@ export function planAskReplyAdvance(
   const hasNonBlindConsultSiblings =
     ctx.caseDetail.template === 'consult' &&
     !isCurrentConsultBlind &&
-    (hasActiveSegmentSiblings ||
-      ctx.hasPendingHandover?.(ctx.caseDetail.caseId, ctx.runDetail.runId) === true);
+    hasActiveSegmentSiblings;
   // 公开续谈批次（含 review_loop 公开 step(continue) 多席并行）同样纳入延迟结算，避免先完成顾问提前切案漏掉兄弟失败或求助
   const hasDeferredBatchSiblings =
     hasNonBlindConsultSiblings || (originTriggerPostId !== undefined && hasActiveSegmentSiblings);
@@ -342,7 +337,7 @@ export function planAskReplyAdvance(
 
   const badReply = replies.find((r) => {
     const p = parseReplyPostAction(r);
-    return !p.ok || p.action?.action === 'ask_peer' || p.action?.action === 'handover';
+    return !p.ok || p.action?.action === 'ask_peer';
   });
   if (badReply) {
     const badParsed = parseReplyPostAction(badReply);

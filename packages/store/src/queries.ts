@@ -4,6 +4,8 @@ import {
   ContractError,
   ERROR_CODES,
   buildProtocolExitEnvelope,
+  isV6RoomCaseConfig,
+  isV6WorkerCaseConfig,
   type BlockingBlindProjection,
   type CaseState,
   type CaseTemplate,
@@ -140,6 +142,11 @@ export function resolveCaseExitEnvelope(
     effectiveFact.class !== 'fault' &&
     template === 'consult' &&
     (solicitFlags.currentSolicitBlind ?? config['independentReview'] === true);
+  const entityKind = isV6WorkerCaseConfig(config)
+    ? 'worker'
+    : isV6RoomCaseConfig(config)
+      ? 'room'
+      : 'legacy_v5';
   const env = buildProtocolExitEnvelope({
     fact: effectiveFact,
     caseState: state,
@@ -149,6 +156,7 @@ export function resolveCaseExitEnvelope(
     unresolvedRunIds,
     blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
     isBlindOrMultiAskHuman: isBlindConsultAsk,
+    entityKind,
   });
   return {
     ...env,

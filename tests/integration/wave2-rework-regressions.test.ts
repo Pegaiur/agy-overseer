@@ -85,17 +85,15 @@ test('P1-1：普通 consult 中 A 发起 ask_peer → B 先答完 → ask_reply 
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'w2-p1-1-start',
-        template: 'consult',
         brief: 'ordinary consult ask_peer wait test',
         projectPath: env.repoDir,
-        independentReview: false,
-        peerMode: 'end_turn',
+        blind: false,
         maxRuns: 8,
         members: [
-          { id: 'A', role: 'advisor', workerId: 'fake', adapter: 'fake', canAsk: ['B'] },
-          { id: 'B', role: 'advisor', workerId: 'fake', adapter: 'fake' },
+          { id: 'A', role: 'advisor', profile: 'fake', adapter: 'fake', canAsk: ['B'], inlinePeer: false },
+          { id: 'B', role: 'advisor', profile: 'fake', adapter: 'fake' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -154,25 +152,22 @@ test('P1-2：Q1 已广播 → 开 Q2 缺卷 → 基于 Q1 rework 失败后，双
   const store = await openStore(':memory:');
   try {
     const ws = makeWs(dir);
-    const started = store.startMultiMemberCase({
+    const started = store.openV6Room({
       requestId: 'w2-p1-2-start',
       instanceId: 'sc-p1-2',
       projectId: 'proj-p1-2',
       projectRoot: dir,
       frozenCwd: dir,
       workspace: ws,
-      planInput: {
-        template: 'review_loop',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: 'p1-2 stale publish guard',
-        maxRuns: 12,
-        maxReworks: 3,
-        members: [
-          { id: 'author', role: 'author', workerId: 'fake', adapter: 'fake', access: 'write' },
-          { id: 'r1', role: 'reviewer', workerId: 'fake', adapter: 'fake' },
-          { id: 'r2', role: 'reviewer', workerId: 'fake', adapter: 'fake' },
-        ],
-      },
+      policy: 'verify_loop',
+      brief: 'p1-2 stale publish guard',
+      maxRuns: 12,
+      maxReworks: 3,
+      members: [
+        { id: 'author', role: 'author', profile: 'fake', adapter: 'fake', access: 'write' },
+        { id: 'r1', role: 'reviewer', profile: 'fake', adapter: 'fake' },
+        { id: 'r2', role: 'reviewer', profile: 'fake', adapter: 'fake' },
+      ],
     });
     const authorRun1 = started.runIds[0]!;
 
@@ -236,16 +231,17 @@ test('P1-2：Q1 已广播 → 开 Q2 缺卷 → 基于 Q1 rework 失败后，双
     const g1 = q1Done.broadcastPostId!;
 
     // 3. 显式开 Q2，Q2 部分缺卷（r1 完成，r2 失败）
-    const q2Res = store.resumeCase({
+    const q2Res = store.stepV6Room({
       requestId: 'w2-p1-2-q2',
       caseId: started.caseId,
       expectedRevision: store.queryCaseStatus(started.caseId)!.revision,
+      instanceId: 'sc-p1-2',
       next: 'review',
       buildReserveInput: ({ caseId, segment }) => ({
         caseId,
         segment,
         instanceId: 'sc-p1-2',
-        kind: 'resume',
+        kind: 'solicit',
         stage: 'review',
         cycle: 0,
         deliveryPostId: v1,
@@ -287,16 +283,17 @@ test('P1-2：Q1 已广播 → 开 Q2 缺卷 → 基于 Q1 rework 失败后，双
     });
 
     // 4. 基于 Q1 广播 G1 发起 rework（V1 未变），rework 失败 -> 出口锚点已是 rework + G1
-    const rwRes = store.resumeCase({
+    const rwRes = store.stepV6Room({
       requestId: 'w2-p1-2-rework',
       caseId: started.caseId,
       expectedRevision: store.queryCaseStatus(started.caseId)!.revision,
+      instanceId: 'sc-p1-2',
       next: 'rework',
       buildReserveInput: ({ caseId, segment }) => ({
         caseId,
         segment,
         instanceId: 'sc-p1-2',
-        kind: 'resume',
+        kind: 'rework',
         stage: 'rework',
         cycle: 1,
         deliveryPostId: v1,
@@ -336,11 +333,11 @@ test('P1-2：Q1 已广播 → 开 Q2 缺卷 → 基于 Q1 rework 失败后，双
     // 5. 两个 publish 入口都必须拒绝误公开 Q2！
     assert.throws(
       () =>
-        store.resumeCase({
+        store.stepV6Room({
           requestId: 'w2-p1-2-bad-res-pub',
           caseId: started.caseId,
           expectedRevision: rwFail.revision,
-          next: 'publish',
+          publish: true,
         }),
       (err: unknown) =>
         err instanceof ContractError &&
@@ -528,24 +525,21 @@ test('P2-5 & P2-6：publish 幂等重放保留 incomplete/missingMembers，且 r
 
   try {
     // A. 双 publish 入口幂等重放均保留 incomplete / missingMembers，且 published 省略 next 需显式裁决
-    for (const mode of ['resume', 'direct'] as const) {
-      const st = store.startMultiMemberCase({
+    for (const mode of ['step', 'direct'] as const) {
+      const st = store.openV6Room({
         requestId: `w2-p2-5-${mode}-start`,
         instanceId: 'sc-p2-56',
         projectId: `proj-p2-5-${mode}`,
         projectRoot: env.repoDir,
         frozenCwd: env.repoDir,
         workspace: makeWs(env.repoDir),
-        planInput: {
-          template: 'consult',
-          protocolVersion: PROTOCOL_VERSION,
-          brief: `replay ${mode}`,
-          independentReview: true,
-          members: [
-            { id: 'A', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-            { id: 'B', role: 'advisor', workerId: 'fake', adapter: 'fake' },
-          ],
-        },
+        policy: null,
+        blind: true,
+        brief: `replay ${mode}`,
+        members: [
+          { id: 'A', role: 'advisor', profile: 'fake', adapter: 'fake' },
+          { id: 'B', role: 'advisor', profile: 'fake', adapter: 'fake' },
+        ],
       });
       const q = st.solicitPostId!;
       store.settleRunAndAdvanceWithSavepoint({
@@ -565,16 +559,16 @@ test('P2-5 & P2-6：publish 幂等重放保留 incomplete/missingMembers，且 r
           },
         }),
       });
-      if (mode === 'resume') {
-        const first = store.resumeCase({ requestId: 'w2-p2-5-res-pub', caseId: st.caseId, expectedRevision: bFail.revision, next: 'publish' });
-        const replay = store.resumeCase({ requestId: 'w2-p2-5-res-pub', caseId: st.caseId, expectedRevision: bFail.revision, next: 'publish' });
+      if (mode === 'step') {
+        const first = store.stepV6Room({ requestId: 'w2-p2-5-res-pub', caseId: st.caseId, expectedRevision: bFail.revision, publish: true });
+        const replay = store.stepV6Room({ requestId: 'w2-p2-5-res-pub', caseId: st.caseId, expectedRevision: bFail.revision, publish: true });
         assert.equal(first.incomplete, true);
         assert.deepEqual(first.missingMembers, ['B']);
         assert.equal(replay.replayed, true);
         assert.equal(replay.incomplete, true);
         assert.deepEqual(replay.missingMembers, ['B']);
         assert.throws(
-          () => store.resumeCase({ requestId: 'w2-p2-5-res-omit', caseId: st.caseId, expectedRevision: first.revision }),
+          () => store.stepV6Room({ requestId: 'w2-p2-5-res-omit', caseId: st.caseId, expectedRevision: first.revision }),
           (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
         );
       } else {
@@ -588,21 +582,21 @@ test('P2-5 & P2-6：publish 幂等重放保留 incomplete/missingMembers，且 r
       }
     }
 
-    // B. 真实 review_loop 原 Q1 补跑（省略 next / targetMembers），继承 deliveryPostId/cycle 并重入 5 级仲裁
+    // B. 真实 verify_loop 原 Q1 补跑（省略 next / targetMembers），继承 deliveryPostId/cycle 并重入 5 级仲裁
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'w2-rl-start',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'real review_loop Q1 refill arbitration',
         projectPath: env.repoDir,
         maxRuns: 10,
         maxReworks: 2,
         members: [
-          { id: 'author', role: 'author', workerId: 'fake', adapter: 'fake', access: 'write' },
-          { id: 'R1', role: 'reviewer', workerId: 'fake', adapter: 'fake' },
-          { id: 'R2', role: 'reviewer', workerId: 'fake', adapter: 'fake' },
+          { id: 'author', role: 'author', profile: 'fake', adapter: 'fake', access: 'write' },
+          { id: 'R1', role: 'reviewer', profile: 'fake', adapter: 'fake' },
+          { id: 'R2', role: 'reviewer', profile: 'fake', adapter: 'fake' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -631,9 +625,10 @@ test('P2-5 & P2-6：publish 幂等重放保留 incomplete/missingMembers，且 r
     // 省略 next 与 targetMembers：自动仅补跑 R2，复用原 Q1，继承 deliveryPostId/cycle=0
     const refill = (await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'w2-rl-refill', caseId: started.caseId, expectedRevision: failSt.revision },
-    })) as { runIds: string[]; plan: { kind: string; reuseSolicitPostId?: number; targetMembers: string[] } };
-    assert.equal(refill.plan.kind, 'review');
+      input: { action: 'step', requestId: 'w2-rl-refill', caseId: started.caseId, expectedRevision: failSt.revision },
+    })) as { runIds: string[]; plan: { kind: string; launchKind?: string; reuseSolicitPostId?: number; targetMembers: string[] } };
+    assert.equal(refill.plan.kind, 'launch');
+    assert.equal(refill.plan.launchKind, 'reuse_blind_solicit');
     assert.equal(refill.plan.reuseSolicitPostId, q1);
     assert.deepEqual(refill.plan.targetMembers, ['R2']);
     assert.equal(store.queryCaseStatus(started.caseId)!.currentQ, q1);

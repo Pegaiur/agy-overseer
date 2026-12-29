@@ -16,6 +16,10 @@ import {
 } from '@ovsr/drivers';
 import type { CaseDetailView, StoreHandle } from '@ovsr/store';
 import {
+  injectBriefDirectivesIntoSections,
+  resolveCoordinatorDirectivesForTurn,
+} from './case-prompt-directives.ts';
+import {
   injectRequiredSectionsIntoContext,
   prepareSingleCaseRequiredSources,
 } from './case-prompt-required.ts';
@@ -59,7 +63,6 @@ export function reconstructPlanFromV6Worker(
     access,
     inlinePeer: false,
     canAsk: Object.freeze([]),
-    canHandover: Object.freeze([]),
     ephemeralTriState: epTri,
     seatKind: 'standalone',
     workerInstanceId: caseDetail.caseId,
@@ -302,6 +305,101 @@ export function prepareV6WorkerPromptContext(
     rawPrompt,
     caseContextEmbeddedInRawPrompt: true,
     pendingDeliveryMeta,
+    ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
+    ...(effectiveScope ? { scope: effectiveScope } : {}),
+    ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
+    ...(images ? { images } : {}),
+  };
+}
+
+export type PreparedSinglePromptContext = PreparedPromptBundle;
+
+/** 标准单席上下文装配入口（供内部单发与集成测试共用，无 V5 standby 逻辑）。 */
+export function prepareSingleDispatchPromptContext(params: {
+  readonly store: StoreHandle;
+  readonly caseId: string;
+  readonly runId?: string;
+  readonly memberId?: string;
+  readonly segment: number;
+  readonly brief: string;
+  readonly directivePostId?: number;
+  readonly resumeMessage?: string;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly runsDir?: string;
+  readonly access?: RunAccess;
+  readonly supportsImages?: boolean;
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
+  readonly contextMode?: 'full' | 'delta';
+  readonly resumedFromRunId?: string;
+  readonly sessionResetReason?: string;
+}): PreparedSinglePromptContext {
+  const caseDetail = params.store.queryCaseDetailAllPosts(params.caseId, { viewer: 'external' });
+  const config = caseDetail?.config ?? {};
+  const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
+  const effectiveImagePaths = readStringArray(config['imagePaths']) ?? params.imagePaths;
+  const effectiveScope = readStringArray(config['scope']) ?? params.scope;
+
+  const prepared = prepareCaseContext({
+    caseRecord: {
+      caseId: params.caseId,
+      template: caseDetail?.template ?? 'single',
+      segment: params.segment,
+      brief: caseDetail?.brief ?? params.brief,
+      title: caseDetail?.title,
+      config,
+    },
+    scope: effectiveScope,
+    entryPaths: effectiveEntryPaths,
+    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
+    runsDir: params.runsDir,
+    ...(params.access ? { access: params.access } : {}),
+  });
+
+  const requiredBundle = prepareSingleCaseRequiredSources({
+    store: params.store,
+    config,
+    runsDir: params.runsDir,
+  });
+
+  const directiveRes = resolveCoordinatorDirectivesForTurn({
+    posts: caseDetail?.posts ?? [],
+    runDirectivePostId: params.directivePostId,
+    legacyResumeMessage: params.resumeMessage,
+    isBlindTurn: false,
+    historyVisibility: 'required_only',
+  });
+  const sectionsWithBrief = injectBriefDirectivesIntoSections(
+    prepared.sections,
+    directiveRes.briefSection,
+  );
+  const sectionsWithRequired = injectRequiredSectionsIntoContext(
+    sectionsWithBrief,
+    requiredBundle.sections,
+  );
+  const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
+  const tailInstruction =
+    directiveRes.instructionSection ||
+    (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
+  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
+  const images: readonly ImageAttachmentSpec[] | undefined =
+    effectiveImagePaths && effectiveImagePaths.length > 0
+      ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
+      : undefined;
+
+  return {
+    rawPrompt,
+    caseContextEmbeddedInRawPrompt: true,
+    pendingDeliveryMeta: {
+      ...prepared.pendingDeliveryMeta,
+      ...(directiveRes.deliveredDirectivePostIds.length > 0
+        ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
+        : {}),
+      ...(requiredBundle.deliveredSourceKeys.length > 0
+        ? { deliveredSourceKeys: requiredBundle.deliveredSourceKeys }
+        : {}),
+    },
     ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
     ...(effectiveScope ? { scope: effectiveScope } : {}),
     ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),

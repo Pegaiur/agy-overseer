@@ -502,50 +502,104 @@ test('return_holds_json 预扣 N+1 / 消费 / 发送前失败恢复 / 退还防�
     assert.equal(refundRes.remainingRuns, 5, '仅退还 1 次，绝不双退');
     assert.deepEqual(store.queryCaseDetail(started.caseId)?.returnHolds, {});
 
-    // 5. case 5 动作验证：
-    // (a) resume 歧义出点（consult_gathered）省略 next -> Fail-Closed 且不改 revision/segment/remainingRuns
-    const beforeRev = refundRes.revision;
+    // 5. V6 房间 step / close / release 控制闭环验证：
+    const v6Room = store.openV6Room({
+      requestId: 'v6-room-start-1',
+      instanceId: 'sc-1',
+      projectId: 'proj-holds',
+      projectRoot: 'C:/RepoHolds',
+      frozenCwd: 'C:/RepoHolds',
+      workspace: ws,
+      brief: 'V6 step/close/release 闭环测试',
+      policy: null,
+      blind: false,
+      maxRuns: 8,
+      members: [
+        { id: 'm1', role: 'advisor', profile: 'agy-acp', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+        { id: 'm2', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
+      ],
+    });
+    const [v6r1, v6r2] = v6Room.runIds as [string, string];
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: v6r1,
+      instanceId: 'sc-1',
+      status: 'completed',
+    });
+    const v6Settled = store.settleRunAndAdvanceWithSavepoint({
+      runId: v6r2,
+      instanceId: 'sc-1',
+      status: 'completed',
+      delivery: { payload: { summary: '会诊纪要' } },
+      planAdvance: () => ({
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({ class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult' } }),
+        },
+      }),
+    });
+
+    // (a) step 歧义出点（consult_gathered）省略 next -> Fail-Closed 且不改 revision/segment/remainingRuns
+    const beforeRev = v6Settled.revision;
     assert.throws(
-      () => store.resumeCase({ requestId: 'res-ambig', caseId: started.caseId, expectedRevision: beforeRev }),
+      () => store.stepV6Room({ requestId: 'res-ambig', caseId: v6Room.caseId, expectedRevision: beforeRev, instanceId: 'sc-1' }),
       (e: unknown) => e instanceof ContractError && e.reason === 'ruling_direction_required',
     );
-    assert.equal(store.queryCaseStatus(started.caseId)?.revision, beforeRev);
+    assert.equal(store.queryCaseStatus(v6Room.caseId)?.revision, beforeRev);
 
-    // (b) 显式 continue + extraRuns=2 -> 推进 segment=2、revision+1、remainingRuns+2
-    const resumed = store.resumeCase({
+    // (b) 显式 continue + extraRuns=2 -> 推进 segment=2、revision+1、remainingRuns+2-2(新预留2席)=6
+    const stepped = store.stepV6Room({
       requestId: 'res-ok-1',
-      caseId: started.caseId,
+      caseId: v6Room.caseId,
       expectedRevision: beforeRev,
+      instanceId: 'sc-1',
       next: 'continue',
       extraRuns: 2,
       message: '请继续补充',
     });
-    assert.equal(resumed.segment, 2);
-    assert.equal(resumed.previousSegment, 1);
-    assert.equal(resumed.revision, beforeRev + 1);
-    assert.equal(store.queryCaseStatus(started.caseId)?.remainingRuns, 7);
+    assert.equal(stepped.executed, true);
+    assert.equal(stepped.segment, 2);
+    assert.equal(stepped.previousSegment, 1);
+    assert.equal(stepped.revision, beforeRev + 1);
+    assert.equal(store.queryCaseStatus(v6Room.caseId)?.remainingRuns, 6);
 
-    // (c) pause 非法原因令牌归一化为 'paused'
-    const paused = store.pauseCase({
-      requestId: 'pause-bad-reason',
-      caseId: started.caseId,
-      expectedRevision: resumed.revision,
-      reason: 'invalid reason with spaces',
+    // 停稳 segment 2 的两席，使房间进入可关闭状态
+    for (const rid of stepped.runIds ?? []) {
+      store.settleRunAndAdvanceWithSavepoint({
+        runId: rid,
+        instanceId: 'sc-1',
+        status: 'completed',
+      });
+    }
+    store.transitionIdleCaseToWaiting({
+      caseId: v6Room.caseId,
+      segment: 2,
+      exitFact: buildProtocolExitFact({
+        class: 'converged',
+        reason: 'consult_gathered',
+        anchor: { stage: 'consult' },
+      }),
+      sourceTag: 'test_settle',
     });
-    assert.equal(store.queryCaseStatus(started.caseId)?.reason, 'paused');
 
-    // (d) close 支持 acceptVersion (delivery Post ID 更新 currentV；Run ID 不改 currentV)
+    // (c) close 非法原因令牌归一化为 'manual_close' 并正常关闭
+    const revBeforeClose = store.queryCaseStatus(v6Room.caseId)!.revision;
     const closed = store.closeCase({
       requestId: 'close-accept',
-      caseId: started.caseId,
-      expectedRevision: paused.revision,
+      caseId: v6Room.caseId,
+      expectedRevision: revBeforeClose,
+      reason: 'invalid reason with spaces',
       summary: '采纳交付',
-      acceptVersion: refundRes.deliveryPostId!,
     });
     assert.equal(closed.state, 'closed');
-    assert.equal(closed.currentV, refundRes.deliveryPostId);
+    assert.equal(store.queryCaseStatus(v6Room.caseId)?.reason, 'manual_close');
 
-    // (e) release 允许在 closed Case 对非 unknown 非活跃 Run 调用，并校验 workspaceId 与 confirmedStopped !== false
+    // (d) release 允许在 closed Case 对非 unknown 非活跃 Run 调用，并校验 workspaceId
+    const closedOld = store.closeCase({
+      requestId: 'close-holds-old',
+      caseId: started.caseId,
+      expectedRevision: refundRes.revision,
+      summary: '关闭旧案',
+    });
+    assert.equal(closedOld.state, 'closed');
     const runDetail = store.queryRunDetail(m1Run)!;
     assert.throws(
       () => store.releaseRun({ requestId: 'rel-bad-ws', runId: m1Run, workspaceId: 'ws-wrong' }),
@@ -575,7 +629,29 @@ test('query 10 视图全集：compact 6144B 缩页重算游标、case_detail 末
     // 创建 15 个 Case，标题较长以触发 compact 6144B 缩页与游标重算
     const createdCaseIds: string[] = [];
     for (let i = 0; i < 15; i += 1) {
-      const c = store.startMultiMemberCase({
+      if (i < 14) {
+        const c = store.startMultiMemberCase({
+          requestId: `view-case-${i}`,
+          instanceId: 'sc-1',
+          projectId: 'proj-views',
+          projectRoot: 'C:/RepoViews',
+          frozenCwd: 'C:/RepoViews',
+          workspace: ws,
+          now: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+          planInput: {
+            template: 'single',
+            protocolVersion: PROTOCOL_VERSION,
+            title: `Case-${String(i).padStart(2, '0')}-${'长标题填充内容'.repeat(30)}`,
+            brief: '测试视图',
+            members: [{ id: 'm1', workerId: 'codex-gpt', adapter: 'codex-gpt' }],
+          },
+        });
+        createdCaseIds.push(c.caseId);
+        continue;
+      }
+
+      // 给最后一个 Case 用 V6 openV6Room 创建并写入持久化 threadId 和 reportPath，并经 mutate_only step 生成 18 条帖子测 case_detail 末 12 帖
+      const c = store.openV6Room({
         requestId: `view-case-${i}`,
         instanceId: 'sc-1',
         projectId: 'proj-views',
@@ -583,30 +659,37 @@ test('query 10 视图全集：compact 6144B 缩页重算游标、case_detail 末
         frozenCwd: 'C:/RepoViews',
         workspace: ws,
         now: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
-        planInput: {
-          template: 'single',
-          protocolVersion: PROTOCOL_VERSION,
-          title: `Case-${String(i).padStart(2, '0')}-${'长标题填充内容'.repeat(30)}`,
-          brief: '测试视图',
-          members: [{ id: 'm1', workerId: 'codex-gpt', adapter: 'codex-gpt' }],
-        },
+        title: `Case-${String(i).padStart(2, '0')}-${'长标题填充内容'.repeat(30)}`,
+        brief: '测试视图',
+        policy: null,
+        blind: false,
+        maxRuns: 8,
+        members: [{ id: 'm1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', purpose: 'consult', access: 'read' }],
       });
       createdCaseIds.push(c.caseId);
-
-      // 给最后一个 Case 的 Run 写入持久化 threadId 和 reportPath，并生成 18 条帖子测 case_detail 末 12 帖
-      if (i === 14) {
-        const rid = c.runIds[0]!;
-        store.markBeforeSend({ runId: rid, instanceId: 'sc-1', binding: { threadId: 'thr-codex-14' }, turnId: 'turn-14' });
-        store.settleRunAndAdvanceWithSavepoint({
-          runId: rid,
-          instanceId: 'sc-1',
-          status: 'completed',
-          result: { reportPath: reportFile, reportPreview: '预览摘要' },
-          delivery: { payload: { summary: '交付' } },
+      const rid = c.runIds[0]!;
+      store.markBeforeSend({ runId: rid, instanceId: 'sc-1', binding: { threadId: 'thr-codex-14' }, turnId: 'turn-14' });
+      const settled = store.settleRunAndAdvanceWithSavepoint({
+        runId: rid,
+        instanceId: 'sc-1',
+        status: 'completed',
+        result: { reportPath: reportFile, reportPreview: '预览摘要' },
+        delivery: { payload: { summary: '交付' } },
+        planAdvance: () => ({
+          transitionToWaiting: {
+            exitFact: buildProtocolExitFact({ class: 'converged', reason: 'consult_gathered', anchor: { stage: 'consult' } }),
+          },
+        }),
+      });
+      let rev = settled.revision;
+      for (let p = 0; p < 16; p += 1) {
+        const mut = store.stepV6Room({
+          requestId: `pad-post-${p}`,
+          caseId: c.caseId,
+          expectedRevision: rev,
+          extraRuns: 1,
         });
-        for (let p = 0; p < 16; p += 1) {
-          store.pauseCase({ requestId: `pad-post-${p}`, caseId: c.caseId, reason: `pad_${p}` });
-        }
+        rev = mut.revision;
       }
     }
 

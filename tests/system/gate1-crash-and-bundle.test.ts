@@ -339,7 +339,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.equal(blockedSess.statusCode, 409);
     assert.equal(blockedSess.body.error.code, ERROR_CODES.BUSY);
 
-    // 6. 仅经 case(release) 显式清除占位并闭案后，同检出写与 sessionKey 恢复可用
+    // 6. 仅经 dispatch(release) 显式清除占位并闭案后，同检出写与 sessionKey 恢复可用
     const rel = await client2.request<{
       ok: boolean;
       data: { accepted: boolean; unresolvedRunIds: string[] };
@@ -348,8 +348,8 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
       path: '/v1/call',
       isWrite: true,
       body: {
-        op: 'case',
-        input: { action: 'release', requestId: 'req-release-1', runId, confirmedStopped: true },
+        op: 'dispatch',
+        input: { action: 'release', requestId: 'req-release-1', runId },
       },
     });
     assert.equal(rel.statusCode, 200);
@@ -360,8 +360,8 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
       path: '/v1/call',
       isWrite: true,
       body: {
-        op: 'case',
-        input: { action: 'close', requestId: 'req-close-after-release', caseId },
+        op: 'dispatch',
+        input: { action: 'retire', requestId: 'req-close-after-release', workerId: caseId },
       },
     });
     assert.equal(cls.statusCode, 200);

@@ -328,6 +328,7 @@ export function openV6RoomTx(
     }
 
     const seatById = new Map(resolvedSeats.map((s) => [s.id, s]));
+    const caseThreadEligibleSet = new Set(initialSpec.caseThreadEligibleMembers);
     const launchSpecs = initialSpec.targetMembers.map((id) => {
       const seat = seatById.get(id)!;
       const hasExplicitMemKey =
@@ -349,9 +350,13 @@ export function openV6RoomTx(
             : seat.ephemeralTriState === 'persistent'
               ? false
               : input.effectiveEphemeralByMember?.[id] === true;
+      const seatTid =
+        typeof seat.threadId === 'string' && seat.threadId.trim().length > 0
+          ? seat.threadId.trim()
+          : null;
       const pendingThreadId =
-        !initialSpec.blindIsolated && !effectiveEph && seat.adapter === 'codex-gpt' && seat.threadId
-          ? seat.threadId
+        !initialSpec.blindIsolated && !effectiveEph && seat.adapter === 'codex-gpt'
+          ? (seatTid ?? (caseThreadEligibleSet.has(seat.id) ? (topThreadId ?? null) : null))
           : null;
       const effectiveSessionKey = initialSpec.blindIsolated
         ? null
@@ -370,7 +375,29 @@ export function openV6RoomTx(
       };
     });
 
-    checkSessionAndMemoryConflicts(db, launchSpecs, { currentCaseId: caseId });
+    const initialSet = new Set(initialSpec.targetMembers);
+    const deferredConflictItems = resolvedSeats
+      .filter(
+        (s) =>
+          !initialSet.has(s.id) &&
+          !(template === 'review_loop' && s.role === 'reviewer') &&
+          !(template === 'consult' && blind),
+      )
+      .map((s) => ({
+        memberId: s.id,
+        adapter: s.adapter,
+        workerInstanceId: s.workerInstanceId ?? null,
+        sessionKey: normalizeSessionResourceKey(s.sessionKey, s.adapter),
+        pendingThreadId:
+          s.adapter === 'codex-gpt' &&
+          s.ephemeralTriState !== 'ephemeral' &&
+          typeof s.threadId === 'string' &&
+          s.threadId.trim().length > 0
+            ? s.threadId.trim()
+            : null,
+        memoryKey: null,
+      }));
+    checkSessionAndMemoryConflicts(db, [...launchSpecs, ...deferredConflictItems], { currentCaseId: caseId });
 
     const wsRow = ensureWorkspaceRow(db, {
       workspace: input.workspace,

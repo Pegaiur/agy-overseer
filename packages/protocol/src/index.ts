@@ -160,6 +160,7 @@ export {
   normalizeValidatedScope,
   normalizeValidatedSourceSelection,
   resolveEphemeralTriState,
+  resolveValidatedWorkspaceMode,
   type NormalizedSingleDispatch,
   type NormalizedSourceMode,
   type NormalizedSourceSelection,
@@ -191,24 +192,13 @@ export {
 } from './settlement.ts';
 
 export {
-  STANDBY_DEFAULT_MAX_RUNS,
-  STANDBY_SUPPORTED_ADAPTERS,
-  assertOptionalCaseRetention,
-  isCaseRetention,
-  isStandbySupportedAdapter,
-  isVerifiedStandbyReadyExit,
-  resolveRequestWaitTrackingKind,
-  validateStandbyEligibility,
-  type ValidateStandbyEligibilityInput,
-} from './standby-policy.ts';
-
-export {
   evaluateWriteDelivery,
   type EvaluateWriteDeliveryInput,
 } from './write-delivery.ts';
 
 export {
   isLegacyCompatibleCanonicalIntent,
+  mapLegacySuggestedAction,
   normalizeLegacyProtocolReason,
   normalizeLegacySingleBinding,
   upgradeLegacyExitFactToProtocol,
@@ -292,14 +282,12 @@ export {
 } from './turn-context.ts';
 
 export {
-  CASE_RETENTIONS,
   TURN_HISTORY_VISIBILITIES,
   TURN_SESSION_LIFESPANS,
   compileInitialTurnSpec,
   compileRunTurnSpec,
   computeTurnBudgetRequirement,
   isMemberEligibleForInitialCaseThread,
-  type CaseRetention,
   type CompileRunTurnSpecInput,
   type CompiledTurnAllowedActions,
   type CompiledTurnSpec,
@@ -385,7 +373,12 @@ export {
   parseV6RoomConfig,
   parseV6WorkerConfig,
   readV6ConfigFromCaseConfig,
+  type BlockingBlindProjection,
+  type BlockingBlindStateKind,
   type CanAskSpec,
+  type IncompleteBlindSolicitHint,
+  type LastRunResumeHint,
+  type SalonResumeHint,
   type V6CaseConfig,
   type V6EntityKind,
   type V6RemovedMemberAudit,
@@ -394,6 +387,7 @@ export {
   type V6SeatKind,
   type V6SeatSpec,
   type V6WorkerConfig,
+  type ValidGatherBroadcastRef,
   type WorkerInstanceSummary,
   type WorkerRuntimeState,
 } from './v6-types.ts';
@@ -418,34 +412,6 @@ export {
 } from './step-plan.ts';
 
 export {
-  RESUME_HISTORY_SCOPES,
-  RESUME_MESSAGE_MAX_CHARS,
-  RESUME_MESSAGE_SCOPES,
-  isBlindResumePlan,
-  isResumeHistoryScope,
-  isResumeMessageScope,
-  resolveResumeMessageScope,
-  resolveResumePlan,
-  validateSelfOnlyResumePlan,
-  type BlockingBlindProjection,
-  type BlockingBlindStateKind,
-  type IncompleteBlindSolicitHint,
-  type LastRunResumeHint,
-  type PendingReturnHoldHint,
-  type ResolveResumePlanInput,
-  type ResolvedResumePlan,
-  type ResumeHistoryScope,
-  type ResumeMessageScope,
-  type ResumeNextAction,
-  type ResumePlanKind,
-  type SalonResumeHint,
-  type SelfOnlyIneligibleReason,
-  type SelfOnlyMemberEligibility,
-  type SelfOnlyResumeContext,
-  type ValidGatherBroadcastRef,
-} from './resume-plan.ts';
-
-export {
   resolveExecutionSummary,
   type ExecutionSpec,
   type ExecutionSummary,
@@ -457,6 +423,7 @@ export {
   WAIT_STATES,
   assertValidWaitId,
   parseWaitId,
+  resolveRequestWaitTrackingKind,
   type ParsedWaitId,
   type SelectedReport,
   type SubmitWaitReceipt,
@@ -552,6 +519,7 @@ export {
   extractWorkspaceSelectors,
   hasExplicitWorkspaceSelectorOrReuse,
   isReuseWorkspaceMode,
+  readRawWorkspaceOption,
   resolveEffectiveWorkspaceOption,
   type DispatchWorkspacePathSelectorKey,
   type ExtractedWorkspaceSelectors,

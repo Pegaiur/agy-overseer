@@ -9,7 +9,6 @@ import {
   compileCasePlan,
   compileInitialTurnSpec,
   isLegacyCompatibleCanonicalIntent,
-  type CaseRetention,
   type CaseTemplate,
   type CompiledCasePlan,
   type ProtocolTurnContext,
@@ -78,7 +77,6 @@ export interface StartMultiCaseResult {
   readonly revision: number;
   readonly segment: number;
   readonly waitId: string;
-  readonly retention?: CaseRetention;
   readonly runId?: string;
   readonly runIds: readonly string[];
   readonly solicitPostId: number | null;
@@ -145,10 +143,6 @@ export function startMultiMemberCaseTx(
       ) {
         const r = parseJsonObject(existing.receipt_json);
         const runIds = Array.isArray(r['runIds']) ? (r['runIds'] as string[]) : [];
-        const replayedRetention: CaseRetention | undefined =
-          r['retention'] === 'standby' || payload['retention'] === 'standby'
-            ? 'standby'
-            : undefined;
         return {
           accepted: true,
           requestId,
@@ -157,7 +151,6 @@ export function startMultiMemberCaseTx(
           revision: Number(r['revision'] ?? 1),
           segment: Number(r['segment'] ?? 1),
           waitId: String(r['waitId'] ?? `${existing.case_id}.s1`),
-          ...(replayedRetention ? { retention: replayedRetention } : {}),
           ...(typeof r['runId'] === 'string' ? { runId: r['runId'] } : {}),
           runIds,
           solicitPostId: typeof r['solicitPostId'] === 'number' ? r['solicitPostId'] : null,
@@ -180,7 +173,7 @@ export function startMultiMemberCaseTx(
     const effectiveCanonicalIntent = input.canonicalIntentOverride ?? plan.canonicalIntent;
 
     // 统一消费 @ovsr/protocol 单源首轮 CompiledTurnSpec（消除阶段/目标/盲审/写权平行推导）
-    const initialSpec = compileInitialTurnSpec(plan, { retention: plan.retention });
+    const initialSpec = compileInitialTurnSpec(plan);
     const initialMemberIds = initialSpec.targetMembers;
     const initialStage = initialSpec.stage;
     const initialIndependentReview = initialSpec.blindIsolated;
@@ -281,7 +274,6 @@ export function startMultiMemberCaseTx(
 
     const configPayload = {
       protocolVersion: plan.protocolVersion,
-      ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
       maxRuns: plan.maxRuns,
       maxReworks: plan.maxReworks,
       startMode: plan.startMode,
@@ -351,7 +343,6 @@ export function startMultiMemberCaseTx(
         JSON.stringify({
           action: 'start',
           template: plan.template,
-          ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
           ephemeralTriState: true,
           canonicalIntent: effectiveCanonicalIntent,
           frozenCwd: foldedCwd,
@@ -372,7 +363,6 @@ export function startMultiMemberCaseTx(
           revision: 1,
           segment: 1,
           waitId,
-          ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
           ...(plan.template === 'single' ? { runId: runIds[0] } : {}),
           runIds,
           solicitPostId: null,
@@ -422,7 +412,6 @@ export function startMultiMemberCaseTx(
           revision: 1,
           segment: 1,
           waitId,
-          ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
           ...(plan.template === 'single' ? { runId: runIds[0] } : {}),
           runIds,
           solicitPostId,
@@ -515,7 +504,6 @@ export function startMultiMemberCaseTx(
       revision: 1,
       segment: 1,
       waitId,
-      ...(plan.retention === 'standby' ? { retention: plan.retention } : {}),
       ...(plan.template === 'single' ? { runId: runIds[0] } : {}),
       runIds,
       solicitPostId,

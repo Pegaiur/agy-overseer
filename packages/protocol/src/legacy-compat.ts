@@ -16,22 +16,16 @@ export function upgradeLegacyExitFactToProtocol(input: {
   readonly rawExit?: unknown; readonly caseReason?: string | null; readonly stage?: TurnStage; readonly isClosed?: boolean;
   readonly allReviewersExplicitlyApproved?: boolean; readonly cycle?: number; readonly deliveryPostId?: number; readonly solicitPostId?: number; readonly broadcastPostId?: number;
 }): ProtocolExitFact {
-  const ok = input.allReviewersExplicitlyApproved === true;
-  const raw = input.rawExit && typeof input.rawExit === 'object' && !Array.isArray(input.rawExit) ? (input.rawExit as Record<string, unknown>) : null;
+  const ok = input.allReviewersExplicitlyApproved === true, raw = input.rawExit && typeof input.rawExit === 'object' && !Array.isArray(input.rawExit) ? (input.rawExit as Record<string, unknown>) : null;
   let sourceRunId: string | undefined, mapped: { readonly cls: ExitClass; readonly reason: string };
   if (raw && isExitClass(raw['exitClass']) && typeof raw['reason'] === 'string' && raw['reason'].length > 0) {
     sourceRunId = typeof raw['triggerRunId'] === 'string' && raw['triggerRunId'].trim().length > 0 ? raw['triggerRunId'].trim() : undefined;
-    mapped = raw['reason'] === 'review_completed' || raw['reason'] === 'rework_completed'
-      ? mapLegacyReason(raw['reason'], ok)
-      : { cls: raw['exitClass'], reason: normalizeExitReasonToken(raw['reason'], 'legacy_waiting') };
+    mapped = raw['reason'] === 'review_completed' || raw['reason'] === 'rework_completed' ? mapLegacyReason(raw['reason'], ok) : { cls: raw['exitClass'], reason: normalizeExitReasonToken(raw['reason'], 'legacy_waiting') };
   } else if (input.isClosed) {
     const reason = typeof input.caseReason === 'string' ? normalizeExitReasonToken(input.caseReason, 'closed') : 'closed';
     mapped = { cls: classifyExitReason(reason, true), reason };
   } else mapped = mapLegacyReason(input.caseReason, ok);
-  return buildProtocolExitFact({
-    class: mapped.cls, reason: mapped.reason,
-    anchor: { stage: input.stage ?? 'single', cycle: input.cycle, sourceRunId, deliveryPostId: input.deliveryPostId, solicitPostId: input.solicitPostId, broadcastPostId: input.broadcastPostId },
-  });
+  return buildProtocolExitFact({ class: mapped.cls, reason: mapped.reason, anchor: { stage: input.stage ?? 'single', cycle: input.cycle, sourceRunId, deliveryPostId: input.deliveryPostId, solicitPostId: input.solicitPostId, broadcastPostId: input.broadcastPostId } });
 }
 
 /** 读边界归一化历史 waiting / review_completed / rework_completed 为规范 ProtocolExitFact。 */
@@ -75,3 +69,9 @@ export function normalizeLegacySingleBinding<T extends Readonly<Record<string, u
   const { sessionMode: _stripped, ...rest } = binding;
   return rest as unknown as T;
 }
+
+const LEGACY_SUGGESTED_ACTION_MAP: Readonly<Record<string, string>> = Object.freeze({
+  resume: 'step', 'resume:retry': 'step:retry', 'resume:rework': 'step:rework', 'resume:review': 'step:review', 'resume:publish': 'step:publish', retry: 'step',
+});
+/** 读边界兼容：将历史 V5 建议动作（resume / resume:* / retry）映射为 V6 step / step:*。 */
+export function mapLegacySuggestedAction(raw: string): string { return LEGACY_SUGGESTED_ACTION_MAP[raw] ?? raw; }

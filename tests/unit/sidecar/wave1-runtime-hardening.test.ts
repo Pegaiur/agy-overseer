@@ -524,63 +524,30 @@ test('盲审回归（P1-1 / P1-2）：诊断脱敏私密绝对路径与 JSON 引
   tracker.disposeAll();
 });
 
-test('盲审回归（P2-2 / P2-3）：resume.reason 幂等重放保留，Sidecar 直连拒绝非法 list.caseId', async () => {
+test('盲审回归（P2-2 / P2-3）：step 幂等重放保留回执，Sidecar 直连拒绝非法 list.caseId', async () => {
   const { openStore } = await import('../../../packages/store/src/index.ts');
   const { handleFullQueryView } = await import('../../../packages/sidecar/src/service-query.ts');
   const { createDefaultDriverRegistry } = await import('../../../packages/drivers/src/index.ts');
 
   const store = await openStore(':memory:');
   try {
-    const started = store.startCase({
-      requestId: 'req-w1-p2-start',
-      instanceId: 'sc-p2',
-      projectId: 'proj-p2',
-      projectRoot: '/tmp/proj-p2',
-      frozenCwd: '/tmp/proj-p2',
-      title: 'p2-title',
-      brief: 'brief',
-      adapter: 'agy-acp',
-      purpose: 'consult',
-      access: 'read',
-      workspace: {
-        cwd: '/tmp/proj-p2',
-        checkoutKey: 'git:/tmp/proj-p2',
-        checkoutRoot: '/tmp/proj-p2',
-        repoKey: 'git:/tmp/proj-p2/.git',
-        gitState: 'git',
-        cwdRel: '.',
-        gitProbeAnchor: '/tmp/proj-p2',
-      },
-      canonicalIntent: '{"brief":"brief"}',
+    const opened = store.openV6Room({
+      requestId: 'req-w1-p2-open', instanceId: 'sc-p2', projectId: 'proj-p2',
+      projectRoot: '/tmp/proj-p2', frozenCwd: '/tmp/proj-p2', title: 'p2-title', brief: 'brief',
+      policy: null, blind: false, members: [{ id: 'm1', profile: 'agy-acp', adapter: 'agy-acp' }],
+      workspace: { cwd: '/tmp/proj-p2', checkoutKey: 'git:/tmp/proj-p2', checkoutRoot: '/tmp/proj-p2', repoKey: 'git:/tmp/proj-p2/.git', gitState: 'git', cwdRel: '.', gitProbeAnchor: '/tmp/proj-p2' },
     });
-    store.commitRunSettlementAndAdvance({
-      runId: started.runId,
-      instanceId: 'sc-p2',
-      status: 'failed',
-      reason: 'test_enter_waiting',
-      result: {},
-      stopEvidence: null,
-      deliveryPayload: null,
+    store.settleRunAndAdvanceWithSavepoint({
+      runId: opened.runIds[0]!, instanceId: 'sc-p2', status: 'failed', reason: 'test_enter_waiting',
+      planAdvance: () => ({ transitionToWaiting: { exitFact: { class: 'fault', reason: 'run_failed', anchor: { stage: 'consult', sourceRunId: opened.runIds[0]! } } } }),
     });
-    const r1 = store.resumeCase({
-      requestId: 'req-w1-p2-resume',
-      caseId: started.caseId,
-      expectedRevision: 2,
-      next: 'continue',
-      extraRuns: 1,
-      reason: 'operator_reopen_reason',
-    });
-    assert.equal(r1.reason, 'operator_reopen_reason');
-    const r2 = store.resumeCase({
-      requestId: 'req-w1-p2-resume',
-      caseId: started.caseId,
-      expectedRevision: 2,
-      next: 'continue',
-      extraRuns: 1,
-      reason: 'operator_reopen_reason',
-    });
-    assert.equal(r2.replayed, true);
-    assert.equal(r2.reason, 'operator_reopen_reason', '幂等重放必须恢复已落盘的 reason');
+    const rev = store.queryCaseStatus(opened.caseId)!.revision;
+    const stepReq = { requestId: 'req-w1-p2-step', caseId: opened.caseId, expectedRevision: rev, instanceId: 'sc-p2', next: 'continue' as const, extraRuns: 1, reason: 'operator_reopen_reason' };
+    const s1 = store.stepV6Room(stepReq);
+    assert.equal(s1.replayed, false);
+    const s2 = store.stepV6Room(stepReq);
+    assert.equal(s2.replayed, true);
+    assert.equal(s2.revision, s1.revision);
 
     // P2-3：Sidecar 直连传入空串或非字符串 caseId 必须报 INVALID_INPUT，绝不静默返回全库 Run
     const drivers = createDefaultDriverRegistry();

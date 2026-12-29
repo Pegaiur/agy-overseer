@@ -159,49 +159,6 @@ export async function assertMultiMemberImagePolicy(params: {
   return { supportedParticipants, unsupportedParticipants };
 }
 
-/**
- * handover 目标席能力复核：
- * - 保留目标驱动可用性与 worktree 写能力强检；
- * - 不再因目标席缺少 supportsImages 拒收交接（交接启动期按实探能力剥离图片并诚实披露）。
- */
-export async function assertHandoverTargetCapabilities(params: {
-  readonly adapter: string;
-  readonly memberId: string;
-  readonly needsWorktree: boolean;
-  readonly drivers: DriverRegistryPort;
-}): Promise<void> {
-  const { adapter, memberId, needsWorktree, drivers } = params;
-  if (!drivers.hasAdapter(adapter)) {
-    throw new ContractError(
-      ERROR_CODES.DRIVER_UNAVAILABLE,
-      `交接目标成员 ${memberId} 驱动 ${adapter} 不可用。`,
-      { reason: 'driver_unavailable' },
-    );
-  }
-  const probeRes = typeof drivers.probe === 'function' ? await drivers.probe(adapter) : undefined;
-  if (typeof drivers.resolveEffectiveCapabilities === 'function') {
-    const eff = drivers.resolveEffectiveCapabilities(adapter, {
-      ...(probeRes ? { probeResult: probeRes } : {}),
-      ...(needsWorktree ? { required: { supportsWorktree: true } } : {}),
-    });
-    if (!eff.ok) {
-      throw new ContractError(
-        eff.reason === 'driver_unavailable' ? ERROR_CODES.DRIVER_UNAVAILABLE : ERROR_CODES.UNSUPPORTED,
-        `交接目标成员 ${memberId} 驱动 ${adapter} 不满足能力要求：${eff.unsatisfied.join(', ')}`,
-        { reason: eff.reason ?? 'capability_unsupported' },
-      );
-    }
-    return;
-  }
-  if (probeRes && !probeRes.available) {
-    throw new ContractError(
-      ERROR_CODES.DRIVER_UNAVAILABLE,
-      `交接目标成员 ${memberId} 驱动 ${adapter} 实时探测不可用：${probeRes.reason ?? 'driver_unavailable'}`,
-      { reason: probeRes.reason ?? 'driver_unavailable' },
-    );
-  }
-}
-
 export interface PreStartAdapterCapabilities {
   readonly available: boolean;
   readonly unavailableReason?: string;

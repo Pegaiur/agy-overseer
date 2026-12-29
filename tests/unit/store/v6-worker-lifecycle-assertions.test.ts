@@ -299,8 +299,9 @@ test('P2#12 补强 7 处行为断言：写单发清 owner_case_id、二次借入
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.BUSY &&
-        err.reason === 'session_busy',
-      '同 workerInstanceId 遇未释放活跃行必须零豁免报 BUSY/session_busy',
+        err.reason === 'session_busy' &&
+        err.details?.['threadId'] === 'thr-p4-1',
+      '同 workerInstanceId 遇未释放活跃行必须零豁免报 BUSY/session_busy 且携带冲突 threadId',
     );
     store.commitRunSettlementAndAdvance({
       runId: probeWrk.runId,

@@ -101,18 +101,7 @@ function startSingle(store: StoreHandle, reqId: string, root: string, maxRuns = 
   });
 }
 
-function assertInvalidAcceptVersion(fn: () => unknown, msg?: string): void {
-  assert.throws(
-    fn,
-    (err: unknown) =>
-      err instanceof ContractError &&
-      err.code === ERROR_CODES.INVALID_INPUT &&
-      err.reason === 'invalid_accept_version',
-    msg,
-  );
-}
-
-test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含合法完成优先于结算期停止与 close(acceptVersion) 分类拒收）', async () => {
+test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含合法完成优先于结算期停止与 unknown 释放前禁关案）', async () => {
   const store = await openStore(':memory:');
   try {
     // 1. 合法完成（无动作）-> effective: true，current_v === deliveryPostId，state === closed
@@ -130,9 +119,9 @@ test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含
     assert.equal(okDelivery.payload['effective'], true);
     assert.equal(okDetail.currentV, okDelivery.id, '合法完成必须将 current_v 置为 deliveryPostId');
 
-    // 已关闭 Case 调 close(acceptVersion) 维持 case_already_closed 高优先级拒绝
+    // 已关闭 Case 调 close 维持 case_already_closed 高优先级拒绝
     assert.throws(
-      () => store.closeCase({ requestId: 'close-already-closed', caseId: okCase.caseId, acceptVersion: okDelivery.id }),
+      () => store.closeCase({ requestId: 'close-already-closed', caseId: okCase.caseId }),
       (err: unknown) =>
         err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL && err.reason === 'case_already_closed',
     );
@@ -186,13 +175,9 @@ test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含
       const delPost = detail.posts.find((p) => p.kind === 'delivery')!;
       assert.equal(delPost.payload['effective'], false, `${sc.id} 归档交付必须显式标 effective: false`);
       assert.equal(detail.currentV, 0, `${sc.id} 严禁推进 current_v`);
-      assertInvalidAcceptVersion(
-        () => store.closeCase({ requestId: `close-invalid-v-${sc.id}`, caseId: c.caseId, acceptVersion: delPost.id }),
-        `${sc.id} 无效交付 Post ID 必须被 close(acceptVersion) 拒收`,
-      );
     }
 
-    // 4. unknown 占位：先报 unresolved_runs，release 后报 invalid_accept_version；字符串 Run ID 独立核验
+    // 4. unknown 占位：先报 unresolved_runs，release 后可正常关案且不篡改 current_v
     const unkCase = startSingle(store, 'a1-unknown', 'C:/RepoP0/unknown');
     store.markBeforeSend({ runId: unkCase.runId, instanceId: 'sc-p0' });
     const unkRes = store.commitRunSettlementAndAdvance({
@@ -209,20 +194,14 @@ test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含
     assert.equal(unkDetail.currentV, 0);
 
     assert.throws(
-      () => store.closeCase({ requestId: 'close-unk-before-release', caseId: unkCase.caseId, acceptVersion: unkDel.id }),
+      () => store.closeCase({ requestId: 'close-unk-before-release', caseId: unkCase.caseId }),
       (err: unknown) =>
         err instanceof ContractError && err.code === ERROR_CODES.STALE_CONTROL && err.reason === 'unresolved_runs',
     );
-    store.releaseRun({ requestId: 'rel-unk-a1', runId: unkCase.runId, caseId: unkCase.caseId, confirmedStopped: true });
-    assertInvalidAcceptVersion(() =>
-      store.closeCase({ requestId: 'close-unk-after-release', caseId: unkCase.caseId, acceptVersion: unkDel.id }),
-    );
-    assertInvalidAcceptVersion(() =>
-      store.closeCase({ requestId: 'close-str-missing-run', caseId: unkCase.caseId, acceptVersion: 'run-does-not-exist' }),
-    );
-    const closedByRunId = store.closeCase({ requestId: 'close-str-valid-run', caseId: unkCase.caseId, acceptVersion: unkCase.runId });
-    assert.equal(closedByRunId.acceptedVersion, unkCase.runId);
-    assert.equal(closedByRunId.currentV, 0, '字符串 Run ID 关案不得篡改 current_v');
+    store.releaseRun({ requestId: 'rel-unk-a1', runId: unkCase.runId, caseId: unkCase.caseId });
+    const closedAfterRelease = store.closeCase({ requestId: 'close-after-release', caseId: unkCase.caseId, summary: 'released ok' });
+    assert.equal(closedAfterRelease.state, 'closed');
+    assert.equal(closedAfterRelease.currentV, 0, '无效交付关案不得篡改 current_v');
 
     // 5. preStartBlocked 与 cancelled_before_send 不写 delivery 帖且不推 current_v
     for (const [reqId, opts] of [
@@ -245,41 +224,46 @@ test('A1-1 / A1-2：single 首段交付有效性与 current_v 语义对齐（含
   }
 });
 
-test('A1 恢复段回归：single 恢复段经 writes-advance.ts 遇 ask_human / invalid_action / rework_disputed 落 effective: false 且不推 current_v', async () => {
+test('A1 恢复段回归：single 续问段经 writes-advance.ts 遇 ask_human / invalid_action / rework_disputed 落 effective: false 且不推 current_v', async () => {
   const store = await openStore(':memory:');
   try {
-    const c = startSingle(store, 'a1-resume-seg', 'C:/RepoP0/resume-seg', 6);
-    store.markBeforeSend({ runId: c.runId, instanceId: 'sc-p0' });
-    const s1 = store.commitRunSettlementAndAdvance({
-      runId: c.runId,
+    const ws = makeWs('C:/RepoP0/resume-seg');
+    const w = store.createWorkerDispatch({
+      requestId: 'a1-resume-seg',
+      instanceId: 'sc-p0',
+      projectId: 'proj-p0',
+      projectRoot: ws.checkoutRoot,
+      frozenCwd: ws.cwd,
+      workspace: ws,
+      title: 'single-resume-seg',
+      brief: 'brief-resume-seg',
+      profile: 'agy-acp',
+      adapter: 'agy-acp',
+      purpose: 'consult',
+      access: 'read',
+      keep: true,
+    });
+    store.markBeforeSend({ runId: w.runId, instanceId: 'sc-p0' });
+    store.commitRunSettlementAndAdvance({
+      runId: w.runId,
       instanceId: 'sc-p0',
       status: 'completed',
       ovsrAction: { action: 'ask_human', question: '请补充需求', valid: true },
       deliveryPayload: { summary: 's1 ask' },
     });
-    assert.equal(store.queryCaseStatus(c.caseId)?.currentV, 0);
+    assert.equal(store.queryCaseStatus(w.caseId)?.currentV, 0);
 
-    const reserveSingle = ({ caseId, segment }: { caseId: string; segment: number }) => ({
-      caseId,
-      segment,
-      instanceId: 'sc-p0',
-      kind: 'resume' as const,
-      stage: 'single' as const,
-      triggerPost: { kind: 'note' as const, toMembers: ['m1'], payload: { kind: 'resume_turn' } },
-      runs: [{ memberId: 'm1', adapter: 'agy-acp', purpose: 'consult', access: 'read' as const }],
-    });
-
-    let rev = s1.revision;
     for (const badReason of ['ask_human', 'invalid_action', 'rework_disputed'] as const) {
-      const resumed = store.resumeCase({
+      const cont = store.continueWorkerDispatch({
         requestId: `res-${badReason}`,
-        caseId: c.caseId,
-        expectedRevision: rev,
-        next: 'continue',
-        message: `continue-${badReason}`,
-        buildReserveInput: reserveSingle,
+        instanceId: 'sc-p0',
+        workerId: w.workerId,
+        brief: `continue-${badReason}`,
+        frozenCwd: ws.cwd,
+        workspace: ws,
+        workspaceKind: 'direct',
       });
-      const rId = resumed.runIds![0]!;
+      const rId = cont.runId;
       const settled = store.settleRunAndAdvanceWithSavepoint({
         runId: rId,
         instanceId: 'sc-p0',
@@ -292,23 +276,20 @@ test('A1 恢复段回归：single 恢复段经 writes-advance.ts 遇 ask_human /
         }),
       });
       assert.equal(settled.currentV, 0, `恢复段 ${badReason} 不得推进 current_v`);
-      const dPost = store.queryCaseDetail(c.caseId)!.posts.find((p) => p.id === settled.deliveryPostId)!;
+      const dPost = store.queryCaseDetail(w.caseId)!.posts.find((p) => p.id === settled.deliveryPostId)!;
       assert.equal(dPost.payload['effective'], false, `恢复段 ${badReason} 交付必须为 effective: false`);
-      assertInvalidAcceptVersion(() =>
-        store.closeCase({ requestId: `close-seg-${badReason}`, caseId: c.caseId, acceptVersion: settled.deliveryPostId! }),
-      );
-      rev = settled.revision;
     }
 
-    const finalResumed = store.resumeCase({
+    const finalCont = store.continueWorkerDispatch({
       requestId: 'res-final-ok',
-      caseId: c.caseId,
-      expectedRevision: rev,
-      next: 'continue',
-      message: 'done now',
-      buildReserveInput: reserveSingle,
+      instanceId: 'sc-p0',
+      workerId: w.workerId,
+      brief: 'done now',
+      frozenCwd: ws.cwd,
+      workspace: ws,
+      workspaceKind: 'direct',
     });
-    const finalRunId = finalResumed.runIds![0]!;
+    const finalRunId = finalCont.runId;
     const finalSettled = store.settleRunAndAdvanceWithSavepoint({
       runId: finalRunId,
       instanceId: 'sc-p0',
@@ -322,7 +303,7 @@ test('A1 恢复段回归：single 恢复段经 writes-advance.ts 遇 ask_human /
     });
     assert.ok(finalSettled.deliveryPostId);
     assert.equal(finalSettled.currentV, finalSettled.deliveryPostId);
-    const finalPost = store.queryCaseDetail(c.caseId)!.posts.find((p) => p.id === finalSettled.deliveryPostId)!;
+    const finalPost = store.queryCaseDetail(w.caseId)!.posts.find((p) => p.id === finalSettled.deliveryPostId)!;
     assert.equal(finalPost.payload['effective'], true);
   } finally {
     store.close();
@@ -576,19 +557,27 @@ test('A2-1 ~ A2-4（已迁移存量库读兼容）：模拟 v5.0-v5.2.0 已迁�
       store.clearPendingWakes({ caseId: 'case-v5-waiting-orphan', wakeKeys: ['run:run-waiting-orphan-1:unknown'] });
       assert.equal(store.listPendingWakes().filter((w) => w.caseId === 'case-v5-waiting-orphan').length, 0);
 
-      assertInvalidAcceptVersion(() =>
-        store.closeCase({ requestId: 'close-old-invalid-102', caseId: 'case-v5-migrated', acceptVersion: 102 }),
-      );
-
+      // 历史 V5 存量行（无 v6 元数据）仅允许只读/close/release，禁止 stepV6Room
       const st = store.queryCaseStatus('case-v5-migrated')!;
-      const resumed = store.resumeCase({
-        requestId: 'resume-old-plan-ok',
+      assert.throws(
+        () =>
+          store.stepV6Room({
+            requestId: 'step-legacy-v5-reject',
+            caseId: 'case-v5-migrated',
+            expectedRevision: st.revision,
+            instanceId: 'new-sc',
+            next: 'review',
+          }),
+        (err: unknown) =>
+          err instanceof ContractError &&
+          err.code === ERROR_CODES.UNSUPPORTED &&
+          err.reason === 'legacy_v5_case_readonly',
+      );
+      const closedLegacy = store.closeCase({
+        requestId: 'close-old-legacy-v5',
         caseId: 'case-v5-migrated',
-        expectedRevision: st.revision,
-        next: 'review',
       });
-      assert.equal(resumed.plan.stage, 'review');
-      assert.equal(resumed.plan.deliveryPostId, 101, '有效交付必须跳过 isValidDelivery: false 的 102，定位到 101');
+      assert.equal(closedLegacy.state, 'closed');
     } finally {
       store.close();
     }
@@ -645,11 +634,21 @@ test('Wave 1：Store 停稳二次校验落 stop_proof_incomplete/不覆写上层
     assert.equal(d2.reason, 'stop_failed');
     assert.equal(d2.releasedAt, null);
 
-    // 3. 全部 6 处控制写路径 expectedRevision 冲突均显性落 STALE_CONTROL + reason: 'revision_mismatch'
+    // 3. 全部 5 处 V6 控制写路径 expectedRevision 冲突均显性落 STALE_CONTROL + reason: 'revision_mismatch'
+    const v6Ws = makeWs('C:/RepoP0/w1-rev-room');
+    const v6Room = store.openV6Room({
+      requestId: 'w1-rev-v6-open',
+      instanceId: 'sc-p0',
+      projectId: 'proj-p0',
+      projectRoot: v6Ws.checkoutRoot,
+      frozenCwd: v6Ws.cwd,
+      workspace: v6Ws,
+      brief: 'rev mismatch room',
+      members: [{ id: 'm1', profile: 'agy-acp', adapter: 'agy-acp' }],
+    });
     for (const fn of [
-      () => store.pauseCase({ requestId: 'w1-rev-pause', caseId: c1.caseId, expectedRevision: 99 }),
       () => store.closeCase({ requestId: 'w1-rev-close', caseId: c1.caseId, expectedRevision: 99 }),
-      () => store.resumeCase({ requestId: 'w1-rev-resume', caseId: c1.caseId, expectedRevision: 99 }),
+      () => store.stepV6Room({ requestId: 'w1-rev-step', caseId: v6Room.caseId, expectedRevision: 99, instanceId: 'sc-p0' }),
       () => store.reserveStopControl({ requestId: 'w1-rev-stop', caseId: c1.caseId, expectedRevision: 99 }),
       () => store.releaseRun({ requestId: 'w1-rev-release', runId: c1.runId, caseId: c1.caseId, expectedRevision: 99 }),
       () => store.publishBroadcastAndReserve({ requestId: 'w1-rev-pub', caseId: c1.caseId, expectedRevision: 99 }),

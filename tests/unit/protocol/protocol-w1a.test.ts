@@ -125,9 +125,9 @@ test('ProtocolExitFact 严格白名单键剥离正文/路径/预览/问题且 Pr
   });
   assert.equal(envWaiting.class, 'needs_ruling');
   assert.deepEqual(envWaiting.unresolvedRunIds, ['run-u1']);
-  assert.deepEqual(envWaiting.suggestedActions, ['release', 'resume', 'close']);
+  assert.deepEqual(envWaiting.suggestedActions, ['release', 'step', 'close']);
 
-  // waiting + converged + single_completed -> 保留 ['close', 'resume']（严禁仅凭 converged 清空动作）
+  // waiting + converged + single_completed -> 保留 ['close', 'step']（严禁仅凭 converged 清空动作）
   const waitingConverged = buildProtocolExitFact({
     class: 'converged',
     reason: 'single_completed',
@@ -135,7 +135,7 @@ test('ProtocolExitFact 严格白名单键剥离正文/路径/预览/问题且 Pr
   });
   assert.deepEqual(
     computeProtocolSuggestedActions({ exit: waitingConverged, caseState: 'waiting' }),
-    ['close', 'resume'],
+    ['close', 'step'],
   );
 
   // closed 且无未释放 unknown -> 恒返 []

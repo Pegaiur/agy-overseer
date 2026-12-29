@@ -136,15 +136,14 @@ test('Wave 3.1：多成员 consult(m1=agy-expert, m2=gpt-expert + imagePaths) �
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w3-s1-explicit-id',
-        template: 'consult',
         brief: 'inspect screenshot',
         projectPath: repoDir,
         imagePaths: [imgPath],
         members: [
-          { id: 'm1', role: 'advisor', workerId: 'agy-expert' },
-          { id: 'm2', role: 'advisor', workerId: 'gpt-expert' },
+          { id: 'm1', role: 'advisor', profile: 'agy-expert' },
+          { id: 'm2', role: 'advisor', profile: 'gpt-expert' },
         ],
       },
     })) as { accepted: boolean; caseId: string };
@@ -168,13 +167,12 @@ test('Wave 3.1：多成员 consult(m1=agy-expert, m2=gpt-expert + imagePaths) �
       await service.handleCall({
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'req-w3-s1-all-unsupported',
-          template: 'consult',
           brief: 'all unsupported',
           projectPath: repoDir,
           imagePaths: [imgPath],
-          members: [{ role: 'advisor', workerId: 'gpt-expert' }],
+          members: [{ role: 'advisor', profile: 'gpt-expert' }],
         },
       });
     } catch (err) {
@@ -242,7 +240,7 @@ test('Wave 3.2：实探能力收窄（agy-acp supportsImages:false）时槽位�
           op: 'dispatch',
           input: {
             requestId: 'req-w3-s2-slot',
-            workerId: 'gpt-expert',
+            profile: 'gpt-expert',
             brief: 'slot narrowed',
             projectPath: repoDir,
             imagePaths: [imgPath],
@@ -292,13 +290,12 @@ test('Wave 3.2：实探能力收窄（agy-acp supportsImages:false）时槽位�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s2-direct-multi',
-            template: 'consult',
             brief: 'direct multi narrowed',
             projectPath: repoDir,
             imagePaths: [imgPath],
-            members: [{ id: 'c1', role: 'advisor', adapter: 'codex-gpt', workerId: 'codex-gpt' }],
+            members: [{ id: 'c1', role: 'advisor', adapter: 'codex-gpt' }],
           },
         }),
       (err: unknown) => {
@@ -389,7 +386,7 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
       createProbeTrackedAdapter({
         id: 'codex-gpt',
         recorder,
-        probeCaps: { resumeSession: false },
+        probeCaps: { supportsWorktree: false },
       }),
     )
     .registerAdapter(createProbeTrackedAdapter({ id: 'hermes-acp', recorder }));
@@ -410,20 +407,21 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
   });
 
   try {
-    // 1. 槽位路径：m1(gpt-expert 无 resumeSession) 通过，m2(gpt-expert 有 resumeSessionId) 复用原始探活但判定失配
+    // 1. 槽位路径：worktree 房间中 m1(只读 advisor) 无需 supportsWorktree 通过，m2(写席 author) 复用原始探活但判定失配 supportsWorktree
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s4-slot',
-            template: 'consult',
+            policy: 'verify_loop',
             brief: 'shared adapter different cap requirements',
             projectPath: repoDir,
+            workspace: { mode: 'worktree' },
             members: [
-              { id: 'm1', role: 'advisor', workerId: 'gpt-expert' },
-              { id: 'm2', role: 'advisor', workerId: 'gpt-expert', resumeSessionId: 'sess-prev-1' },
+              { id: 'm1', role: 'reviewer', profile: 'gpt-expert' },
+              { id: 'm2', role: 'author', profile: 'gpt-expert' },
             ],
           },
         }),
@@ -432,7 +430,7 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
         assert.equal(err.code, ERROR_CODES.UNSUPPORTED);
         assert.equal(
           err.message,
-          '成员 m2 的 Worker gpt-expert（驱动 codex-gpt）不满足能力要求（缺失：resumeSession）',
+          '成员 m2 的 Worker gpt-expert（驱动 codex-gpt）不满足能力要求（缺失：supportsWorktree）',
         );
         assert.deepEqual(err.details?.['alternatives'], [
           'worker',
@@ -446,7 +444,7 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
     assert.equal(recorder.counts['codex-gpt'], 1, '同适配器两成员必须共享原始探活缓存，严禁重复探活');
     assert.equal(store.listCases({ limit: 50 }).items.length, 0);
 
-    // 2. 直传 adapter 路径：m1 无 resumeSession、m2 有 resumeSessionId -> 同样复用缓存并精确报失配
+    // 2. 直传 adapter 路径：m1 只读通过、m2 写席失配 supportsWorktree -> 同样复用缓存并精确报失配
     const recorder2 = makeRecorder();
     const registry2 = new DriverRegistry({ enableProbeCache: false })
       .registerAdapter(createProbeTrackedAdapter({ id: 'agy-acp', recorder: recorder2 }))
@@ -454,7 +452,7 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
         createProbeTrackedAdapter({
           id: 'codex-gpt',
           recorder: recorder2,
-          probeCaps: { resumeSession: false },
+          probeCaps: { supportsWorktree: false },
         }),
       )
       .registerAdapter(createProbeTrackedAdapter({ id: 'hermes-acp', recorder: recorder2 }));
@@ -470,19 +468,18 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
         service2.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s4-direct',
-            template: 'consult',
+            policy: 'verify_loop',
             brief: 'direct shared adapter different cap requirements',
             projectPath: repoDir,
+            workspace: { mode: 'worktree' },
             members: [
-              { id: 'd1', role: 'advisor', adapter: 'codex-gpt', workerId: 'codex-gpt' },
+              { id: 'd1', role: 'reviewer', adapter: 'codex-gpt' },
               {
                 id: 'd2',
-                role: 'advisor',
+                role: 'author',
                 adapter: 'codex-gpt',
-                workerId: 'codex-gpt',
-                resumeSessionId: 'sess-prev-2',
               },
             ],
           },
@@ -491,7 +488,7 @@ test('Wave 3.4：同适配器两成员不同需求共享原始探活缓存但不
         assert.ok(err instanceof ContractError);
         assert.equal(err.code, ERROR_CODES.UNSUPPORTED);
         assert.ok(err.message.includes('成员 d2 驱动 codex-gpt'));
-        assert.ok(err.message.includes('resumeSession'));
+        assert.ok(err.message.includes('supportsWorktree'));
         assert.deepEqual(err.details?.['candidates'], ['agy-acp', 'hermes-acp']);
         assert.deepEqual(err.details?.['alternatives'], [
           'worker',
@@ -603,13 +600,12 @@ test('Wave 3.5：单发（隐式 gpt-expert / 直传 adapter）与多成员非�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s5-unreg-multi',
-            template: 'consult',
             brief: 'unregistered multi with image',
             projectPath: repoDir,
             imagePaths: [imgPath],
-            members: [{ id: 'u1', role: 'advisor', adapter: 'hermes-acp', workerId: 'hermes-acp' }],
+            members: [{ id: 'u1', role: 'advisor', adapter: 'hermes-acp' }],
           },
         }),
       (err: unknown) => {
@@ -627,13 +623,12 @@ test('Wave 3.5：单发（隐式 gpt-expert / 直传 adapter）与多成员非�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s5-unavail-multi',
-            template: 'consult',
             brief: 'probe unavailable multi with image',
             projectPath: repoDir,
             imagePaths: [imgPath],
-            members: [{ id: 'p2', role: 'advisor', adapter: 'codex-gpt', workerId: 'codex-gpt' }],
+            members: [{ id: 'p2', role: 'advisor', adapter: 'codex-gpt' }],
           },
         }),
       (err: unknown) => {
@@ -740,13 +735,12 @@ test('Wave 3.6：禁用槽位与缺失 custom-* 预设即使携带 imagePaths �
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s6-disabled',
-            template: 'consult',
             brief: 'disabled slot priority',
             projectPath: repoDir,
             imagePaths: [imgPath],
-            members: [{ id: 'm1', role: 'advisor', workerId: 'gpt-expert' }],
+            members: [{ id: 'm1', role: 'advisor', profile: 'gpt-expert' }],
           },
         }),
       (err: unknown) =>
@@ -760,13 +754,12 @@ test('Wave 3.6：禁用槽位与缺失 custom-* 预设即使携带 imagePaths �
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-w3-s6-missing',
-            template: 'consult',
             brief: 'missing custom preset priority',
             projectPath: repoDir,
             imagePaths: [imgPath],
-            members: [{ id: 'm1', role: 'advisor', workerId: 'custom-absent' }],
+            members: [{ id: 'm1', role: 'advisor', profile: 'custom-absent' }],
           },
         }),
       (err: unknown) =>

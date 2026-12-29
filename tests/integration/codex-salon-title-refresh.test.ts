@@ -136,7 +136,7 @@ function salonMembers(m1Extra: Record<string, unknown> = {}) {
     {
       id: 'm1',
       alias: '架构师甲',
-      workerId: 'gpt-expert',
+      profile: 'gpt-expert',
       adapter: 'codex-gpt',
       role: 'peer',
       access: 'read',
@@ -146,7 +146,7 @@ function salonMembers(m1Extra: Record<string, unknown> = {}) {
     {
       id: 'm2',
       alias: '评审员乙',
-      workerId: 'worker',
+      profile: 'worker',
       adapter: 'agy-acp',
       role: 'peer',
       access: 'read',
@@ -185,10 +185,10 @@ async function startSalonCase(
   return (await env.service.handleCall({
     op: 'case',
     input: {
-      action: 'start',
+      action: 'open',
       requestId: opts.requestId,
-      template: 'salon',
-      startMode: 'blind_parallel',
+      policy: 'round_robin',
+      blind: true,
       title: opts.title,
       brief: '机密盲写简报',
       projectPath: env.repoDir,
@@ -526,11 +526,11 @@ test('7. 局部公开（incomplete: true）：被选中盲写 seed 在公开轮�
     await env.service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-partial-pub',
         caseId: startRes.caseId,
         expectedRevision: cs1.revision,
-        next: 'publish',
+        publish: true,
         extraRuns: 4,
       },
     });
@@ -538,7 +538,7 @@ test('7. 局部公开（incomplete: true）：被选中盲写 seed 在公开轮�
     await env.service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-partial-cont',
         caseId: startRes.caseId,
         expectedRevision: cs2.revision,
@@ -586,23 +586,27 @@ test('7b. 未被局部公开选中的旧 seed 走冷启，严禁误刷旧 seed �
     settleAgy(env.fakeAgy, m2Seed, { status: 'failed', reason: 'm2_fail' });
     await waitFor(() => env.store.queryCaseStatus(startRes.caseId)?.state === 'waiting', 'waiting 1');
 
-    // 用原 Q 临时重跑 m1 覆盖选中卷，使 m1Seed 变为 superseded
+    // 新开盲审 Q2 让 m1 临时重跑并使 m2 再次失败，使原 Q1 的持久 m1Seed 变为 superseded
     const cs1 = env.store.queryCaseStatus(startRes.caseId)!;
-    await env.service.handleCall({
+    const retryStep = (await env.service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-sup-retry-m1',
         caseId: startRes.caseId,
         expectedRevision: cs1.revision,
-        next: 'continue',
-        targetMembers: ['m1'],
-        extraRuns: 2,
+        next: 'review',
+        targetMembers: ['m1', 'm2'],
+        extraRuns: 4,
       },
-    });
+    })) as { runIds: string[] };
     await waitFor(() => memberRuns(env.store, startRes.caseId, 'm1').length === 2, 'm1 retry created');
     const m1Retry = memberRuns(env.store, startRes.caseId, 'm1')[1]!;
+    const m2Retry = memberRuns(env.store, startRes.caseId, 'm2')[1]!;
     await waitFor(() => env.store.queryRunStatus(m1Retry.runId, 'internal_gather')?.status === 'completed', 'm1 retry done');
+    await waitFor(() => Boolean(env.fakeAgy.getController(m2Retry.runId)), 'm2 retry spawned');
+    settleAgy(env.fakeAgy, m2Retry.runId, { status: 'failed', reason: 'm2_fail_q2' });
+    assert.equal(retryStep.runIds.length, 2);
     await waitFor(() => env.store.queryCaseStatus(startRes.caseId)?.state === 'waiting', 'waiting 2');
 
     // 局部公开（选中的是临时 m1Retry，不是持久 m1Seed）
@@ -610,11 +614,11 @@ test('7b. 未被局部公开选中的旧 seed 走冷启，严禁误刷旧 seed �
     await env.service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-sup-pub',
         caseId: startRes.caseId,
         expectedRevision: cs2.revision,
-        next: 'publish',
+        publish: true,
         extraRuns: 4,
       },
     });
@@ -622,7 +626,7 @@ test('7b. 未被局部公开选中的旧 seed 走冷启，严禁误刷旧 seed �
     await env.service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-sup-cont',
         caseId: startRes.caseId,
         expectedRevision: cs3.revision,
@@ -638,7 +642,7 @@ test('7b. 未被局部公开选中的旧 seed 走冷启，严禁误刷旧 seed �
 
     // 验证冷启：新建线程而非 resume 旧 seed，且未对 thr-old-superseded 调 thread/name/set
     assert.equal(m1Pub.binding['resumedFromRunId'], null);
-    assert.equal(m1Pub.binding['sessionResetReason'], 'prior_blind_superseded');
+    assert.equal(m1Pub.binding['sessionResetReason'], 'prior_blind_unpublished');
     assert.equal(m1Pub.binding['threadId'], 'thr-cold-new');
     const pubLog = readLog(env.logs[2]!);
     assert.equal(pubLog.paramsByMethod['thread/resume'], undefined);

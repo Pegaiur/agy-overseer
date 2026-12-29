@@ -1,14 +1,11 @@
-// packages/store/src/writes-resume-context.ts — resumeCaseTx 完整恢复上下文装配（有效交付、真实评审 Q 广播、Salon 席位、ask_reply 与待返航 hold）
+// packages/store/src/writes-resume-context.ts — Case 只读上下文装配（有效交付、真实评审 Q 广播、Salon 席位与最近 Run 线索）
 
 import {
-  isActiveRunStatus,
   type CaseTemplate,
   type CompiledCasePlan,
   type IncompleteBlindSolicitHint,
   type LastRunResumeHint,
-  type PendingReturnHoldHint,
   type ProtocolExitFact,
-  type ResolvedResumePlan,
   type RunAccess,
   type SalonResumeHint,
   type TurnStage,
@@ -21,7 +18,6 @@ import {
   loadLatestSegmentExitControlFields,
   resolveNormalizedSegmentExitFact,
 } from './exit-control-read.ts';
-import { parseReturnHolds } from './return-holds.ts';
 import { loadAndBuildGatherBroadcastForSolicit } from './gather-broadcast.ts';
 import type { BlindVisibilityContext } from './visibility.ts';
 
@@ -35,17 +31,22 @@ export interface ResumeRunRow {
   readonly status: string;
 }
 
-/** 读取本段已确认的 resume 控制帖计划（兼容 v5 `$.plan` 与 v4.3.0 `$.resumePlan`，用于 0 孤儿崩溃于恢复间隙时防越段回溯上段写 Run）。 */
+export interface SegmentConfirmedPlanHint {
+  readonly stage: TurnStage;
+  readonly cycle?: number;
+}
+
+/** 读取本段已确认的 step / 历史 resume 控制帖计划（用于 0 孤儿崩溃于推进间隙时防越段回溯上段写 Run）。 */
 export function loadSegmentConfirmedResumePlan(
   db: SqliteDatabaseLike,
   caseId: string,
   segment: number,
-): ResolvedResumePlan | null {
+): SegmentConfirmedPlanHint | null {
   const row = db
     .prepare(
       `SELECT payload_json FROM posts
        WHERE case_id = ? AND segment = ? AND kind = 'control'
-         AND json_extract(payload_json, '$.action') = 'resume'
+         AND json_extract(payload_json, '$.action') IN ('step', 'resume')
          AND (
            json_extract(payload_json, '$.plan') IS NOT NULL
            OR json_extract(payload_json, '$.resumePlan') IS NOT NULL
@@ -62,10 +63,14 @@ export function loadSegmentConfirmedResumePlan(
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
   const obj = candidate as Record<string, unknown>;
   if (typeof obj['stage'] !== 'string' || typeof obj['kind'] !== 'string') return null;
-  if (!Array.isArray(obj['targetMembers'])) {
-    return { ...obj, targetMembers: [] } as unknown as ResolvedResumePlan;
-  }
-  return candidate as ResolvedResumePlan;
+  const cycle =
+    typeof obj['cycle'] === 'number' && Number.isSafeInteger(obj['cycle']) && obj['cycle'] >= 0
+      ? obj['cycle']
+      : undefined;
+  return {
+    stage: obj['stage'] as TurnStage,
+    ...(cycle !== undefined ? { cycle } : {}),
+  };
 }
 
 /** 还原 Case 当前真实业务阶段与逻辑周期：优先本段非 ask_reply Run，其次本段已确认 resume 计划（防 0 孤儿间隙崩溃越段升写权），最后历史 Run 或模板默认。 */
@@ -230,30 +235,6 @@ export function findValidReviewGatherForDelivery(
     }
   }
   return null;
-}
-
-/** 装配上次同版本失败盲审征询的原名册（用于 next=review 缺省目标优先复用原失败名册）。 */
-export function loadLastFailedReviewMembers(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  deliveryPostId: number | null,
-  vis: BlindVisibilityContext,
-): readonly string[] | undefined {
-  if (vis.blockingBlind.state !== 'failed_incomplete' || !vis.blockingBlind.solicitPostId) {
-    return undefined;
-  }
-  const sol = db
-    .prepare(`SELECT to_members_json, payload_json FROM posts WHERE id = ? AND case_id = ?`)
-    .get(vis.blockingBlind.solicitPostId, caseId) as
-    | { to_members_json: string | null; payload_json: string }
-    | undefined;
-  if (!sol) return undefined;
-  const sp = parseJsonObject(sol.payload_json);
-  if (deliveryPostId !== null && typeof sp['deliveryPostId'] === 'number' && sp['deliveryPostId'] !== deliveryPostId) {
-    return undefined;
-  }
-  const list = parseJsonArray<string>(sol.to_members_json).filter((m) => typeof m === 'string' && m.length > 0);
-  return list.length > 0 ? list : undefined;
 }
 
 /**
@@ -439,7 +420,7 @@ export function resolveCurrentSolicitFlags(
   };
 }
 
-/** 装配 Salon 恢复上下文（公开轮次、最大公开轮次、席位游标、未完成席/待返航席/回滚席、盲写后新轮与未公开盲轮阻断）。 */
+/** 装配 Salon 恢复上下文（公开轮次、最大公开轮次、席位游标、未完成席/回滚席、盲写后新轮与未公开盲轮阻断）。 */
 export function buildSalonResumeHint(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -448,7 +429,6 @@ export function buildSalonResumeHint(
   allRuns: readonly ResumeRunRow[],
   exitFact: ProtocolExitFact | null,
   vis: BlindVisibilityContext,
-  pendingReturnHold?: PendingReturnHoldHint | null,
 ): SalonResumeHint | null {
   if (plan.template !== 'salon') return null;
 
@@ -516,19 +496,7 @@ export function buildSalonResumeHint(
     }
   }
 
-  // 1. 存在兼容本公开轮且未被后续公开席推进覆盖的待返航 hold -> 优先恢复该待返航席
-  if (
-    !incompleteMemberId &&
-    pendingBlindBroadcastPostId === null &&
-    pendingReturnHold &&
-    pendingReturnHold.stage === 'salon_turn' &&
-    (pendingReturnHold.round === undefined || pendingReturnHold.round === currentRound) &&
-    (!sawPublicTurn || pendingReturnHold.askPostId >= latestSalonTurnTriggerPostId || pendingReturnHold.askerMemberId === lastMemberId)
-  ) {
-    incompleteMemberId = pendingReturnHold.askerMemberId;
-  }
-
-  // 2. 仅直连失败/回滚（peer_ask_incomplete、return_hold_insufficient 或 savepoint_rollback 的 ask_peer/handover）回溯原提问席；
+  // 仅直连失败/回滚（peer_ask_incomplete、return_hold_insufficient 或 savepoint_rollback 的 ask_peer）回溯原提问席；
   // 严防旧段/过期 ask_peer 迟答或退款回滚已推进的新公开席位
   if (!incompleteMemberId && pendingBlindBroadcastPostId === null && sawPublicTurn && exitFact) {
     const srcRun = exitFact.anchor.sourceRunId
@@ -548,8 +516,7 @@ export function buildSalonResumeHint(
     const spReserveKind = latestSpRow
       ? (parseJsonObject(latestSpRow.payload_json)['reserveKind'] as string | undefined)
       : undefined;
-    const isPeerActionRollback =
-      spReserveKind === 'ask_peer' || spReserveKind === 'handover';
+    const isPeerActionRollback = spReserveKind === 'ask_peer';
 
     const latestRun = allRuns[allRuns.length - 1];
     const latestRunTc = latestRun
@@ -682,88 +649,4 @@ export function buildLastRunResumeHint(
     ...(originMemberId ? { originMemberId } : {}),
     ...(originAccess ? { originAccess } : {}),
   };
-}
-
-/**
- * 检查 return_holds_json 中的待返航额度：
- * - 仅当对应 askPostId 已存在齐卷 ask_gather 广播时才视为可消费的 consumableHold；
- * - 无 ask_gather 广播且无活跃子 Run 的过期未齐卷 hold 列入 expiredUncollectedAskPostIds，在 resume 时退还预算并清除。
- */
-export function inspectPendingReturnHolds(
-  db: SqliteDatabaseLike,
-  caseId: string,
-  returnHoldsJson: string,
-  allRuns: readonly ResumeRunRow[],
-  fallbackStage: TurnStage,
-): {
-  readonly consumableHold: PendingReturnHoldHint | null;
-  readonly expiredUncollectedAskPostIds: readonly number[];
-  readonly gatheredAskPostIds: readonly number[];
-} {
-  const holds = parseReturnHolds(returnHoldsJson);
-  const askIds = Object.keys(holds)
-    .map((k) => Number(k))
-    .filter((id) => Number.isSafeInteger(id) && id >= 1)
-    .sort((a, b) => b - a);
-
-  let consumableHold: PendingReturnHoldHint | null = null;
-  const expiredUncollectedAskPostIds: number[] = [];
-  const gatheredAskPostIds: number[] = [];
-
-  for (const askPostId of askIds) {
-    const hasAskGather = Boolean(
-      db
-        .prepare(
-          `SELECT id FROM posts
-           WHERE case_id = ? AND kind = 'gather' AND ref_post_id = ?
-             AND json_extract(payload_json, '$.kind') = 'ask_gather'
-           LIMIT 1`,
-        )
-        .get(caseId, askPostId),
-    );
-
-    if (!hasAskGather) {
-      const childRuns = allRuns.filter((r) => r.trigger_post_id === askPostId);
-      const anyActive = childRuns.some((r) => isActiveRunStatus(r.status));
-      if (!anyActive) {
-        expiredUncollectedAskPostIds.push(askPostId);
-      }
-      continue;
-    }
-
-    gatheredAskPostIds.push(askPostId);
-    if (consumableHold) continue;
-    const askPost = db
-      .prepare(`SELECT from_member, source_run_id, payload_json FROM posts WHERE id = ? AND case_id = ?`)
-      .get(askPostId, caseId) as
-      | { from_member: string | null; source_run_id: string | null; payload_json: string }
-      | undefined;
-    if (!askPost || !askPost.from_member) continue;
-    const ap = parseJsonObject(askPost.payload_json);
-    const srcRun = askPost.source_run_id ? allRuns.find((r) => r.id === askPost.source_run_id) : undefined;
-    const srcTc = srcRun ? (parseJsonObject(srcRun.input_json)['turnContext'] as Record<string, unknown> | undefined) : undefined;
-    const access: RunAccess =
-      ap['originAccess'] === 'write' || ap['originAccess'] === 'read'
-        ? (ap['originAccess'] as RunAccess)
-        : (srcRun?.access ?? 'read');
-    const stage: TurnStage =
-      typeof ap['stage'] === 'string'
-        ? (ap['stage'] as TurnStage)
-        : typeof srcTc?.['stage'] === 'string'
-          ? (srcTc['stage'] as TurnStage)
-          : fallbackStage;
-    const cycle = typeof ap['cycle'] === 'number' ? ap['cycle'] : typeof srcTc?.['cycle'] === 'number' ? srcTc['cycle'] : undefined;
-    const round = typeof ap['round'] === 'number' ? ap['round'] : typeof srcTc?.['round'] === 'number' ? srcTc['round'] : undefined;
-
-    consumableHold = {
-      askPostId,
-      askerMemberId: askPost.from_member,
-      access,
-      stage,
-      ...(cycle !== undefined ? { cycle } : {}),
-      ...(round !== undefined ? { round } : {}),
-    };
-  }
-
-  return { consumableHold, expiredUncollectedAskPostIds, gatheredAskPostIds };
 }

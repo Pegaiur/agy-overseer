@@ -40,7 +40,6 @@ import type {
 } from './drivers.ts';
 import type { ParsedOvsrAction } from './settlement.ts';
 import type { NormalizedCaseSourceInput, ResolvedCaseSourceEntry } from './sources.ts';
-import type { CaseRetention } from './turn-spec-types.ts';
 
 export type { DriverStopCapability } from './drivers.ts';
 
@@ -71,7 +70,6 @@ export interface StoreStartCasePortInput {
   readonly workerId?: string;
   readonly memoryScope?: string | null;
   readonly hermesHome?: string;
-  readonly retention?: CaseRetention;
   readonly maxRuns?: number;
   readonly workspaceKind?: WorkspaceKind;
   readonly baseCommit?: string | null;
@@ -97,7 +95,6 @@ export interface StoreStartCasePortResult {
   readonly segment: number;
   readonly revision: number;
   readonly waitId: string;
-  readonly retention?: CaseRetention;
   readonly replayed: boolean;
 }
 
@@ -204,12 +201,11 @@ export interface StoreCaseControlPortResult {
   readonly accepted: true;
   readonly requestId: string;
   readonly caseId: string;
-  readonly action: 'pause' | 'close';
+  readonly action: 'close';
   readonly state: CaseState;
   readonly revision: number;
   readonly segment: number;
   readonly waitId: string;
-  readonly retention?: CaseRetention;
   readonly replayed: boolean;
 }
 
@@ -428,15 +424,8 @@ export interface StorePort {
     readonly runId: string;
     readonly caseId?: string;
     readonly expectedRevision?: number;
-    readonly confirmedStopped?: boolean;
     readonly reason?: string;
   }): StoreReleaseRunPortResult;
-  pauseCase(input: {
-    readonly requestId: string;
-    readonly caseId: string;
-    readonly expectedRevision?: number;
-    readonly reason?: string;
-  }): StoreCaseControlPortResult;
   closeCase(input: {
     readonly requestId: string;
     readonly caseId: string;

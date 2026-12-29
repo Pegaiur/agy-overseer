@@ -61,9 +61,8 @@ test('跨 500 帖回归 1：盲咨齐卷与外部 case_detail 分页上限契约
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w4a-blind-start',
-        template: 'consult',
         brief: 'over 500 posts blind gather',
         projectPath: repoDir,
         maxRuns: 10,
@@ -82,12 +81,12 @@ test('跨 500 帖回归 1：盲咨齐卷与外部 case_detail 分页上限契约
     const pagedExternal = store.queryCaseDetail(started.caseId, { limit: 500 });
     assert.equal(pagedExternal?.posts.length, 500);
 
-    // 2. resume(next='review') 在 >520 帖处发起独立盲审双席齐卷
+    // 2. step(next='review') 在 >520 帖处发起独立盲审双席齐卷
     const revBefore = store.queryCaseStatus(started.caseId)!.revision;
     const resumed = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-w4a-blind-resume',
         caseId: started.caseId,
         expectedRevision: revBefore,
@@ -137,13 +136,13 @@ test('跨 500 帖回归 2：Salon unanimous 公开轮全票投票位于 #520 之
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w4a-salon-start',
-        template: 'salon',
+        policy: 'round_robin',
         brief: 'over 500 posts salon convergence',
         projectPath: repoDir,
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
+        blind: false,
+        end: 'unanimous',
         maxRuns: 10,
         maxRounds: 4,
         members: [mem('s1', 'peer', 'read'), mem('s2', 'peer', 'read')],
@@ -176,7 +175,7 @@ test('跨 500 帖回归 2：Salon unanimous 公开轮全票投票位于 #520 之
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-w4a-salon-resume',
         caseId: started.caseId,
         expectedRevision: revBefore,
@@ -211,13 +210,13 @@ test('跨 500 帖回归 3：end_turn ask_peer 问询帖位于 #520 之后仍正�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w4a-ask-start',
-        template: 'salon',
+        policy: 'round_robin',
         brief: 'over 500 posts ask_peer return',
         projectPath: repoDir,
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
+        blind: false,
+        end: 'unanimous',
         peerMode: 'end_turn',
         maxRuns: 10,
         maxRounds: 4,
@@ -272,7 +271,7 @@ test('跨 500 帖回归 3：end_turn ask_peer 问询帖位于 #520 之后仍正�
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-w4a-ask-resume',
         caseId: started.caseId,
         expectedRevision: revBefore,

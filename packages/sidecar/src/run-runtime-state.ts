@@ -9,7 +9,7 @@ import { mergeStopEvidence, sanitizeDiagnosticMessage } from './settlement-diagn
 
 /**
  * 集中管理随单次 `launchRun()` 生命周期创建并在 `.finally()` 统一释放的 10 个 per-run 集合；
- * 不收纳跨 Run / 按 requestId / 按 Case / 关停排空等异生命周期状态（如 runQueues、inFlightStops、pendingHandoverByCase）。
+ * 不收纳跨 Run / 按 requestId / 按 Case / 关停排空等异生命周期状态（如 runQueues、inFlightStops）。
  */
 export class RunRuntimeState {
   readonly runTasks = new Map<string, Promise<void>>();

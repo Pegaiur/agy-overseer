@@ -30,17 +30,24 @@ function readNonEmptyString(value: unknown): string | undefined {
 }
 
 /**
+ * 读取原始生效的 workspace 入参（保留非对象/空串等非法值存在性，供权威边界 Fail-Closed 校验）：
+ * 当存在 config.workspace（且非 undefined）时优先于顶层 workspace。
+ */
+export function readRawWorkspaceOption(input: Readonly<Record<string, unknown>>): unknown {
+  const cfg = isPlainRecord(input['config']) ? input['config'] : undefined;
+  return cfg && Object.prototype.hasOwnProperty.call(cfg, 'workspace') && cfg['workspace'] !== undefined
+    ? cfg['workspace']
+    : input['workspace'];
+}
+
+/**
  * 解析生效的 workspace 配置对象（与 compileCasePlan#readConfigOrTop 严格一致）：
  * 当存在 config.workspace（且非 undefined）时优先于顶层 workspace。
  */
 export function resolveEffectiveWorkspaceOption(
   input: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> | null {
-  const cfg = isPlainRecord(input['config']) ? input['config'] : undefined;
-  const rawWs =
-    cfg && Object.prototype.hasOwnProperty.call(cfg, 'workspace') && cfg['workspace'] !== undefined
-      ? cfg['workspace']
-      : input['workspace'];
+  const rawWs = readRawWorkspaceOption(input);
   return isPlainRecord(rawWs) ? rawWs : null;
 }
 

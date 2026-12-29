@@ -305,7 +305,7 @@ test('回归 #6：规划期可恢复错误保留交付、stoppedDuringSettlement
   }
 });
 
-test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/salon/有效 V/真实 Q/hold）与 ExitEnvelope 跨段隔离、artifact UTF-8 分页与 compact 硬上限', async () => {
+test('回归 #7：stepV6Room 全路径经 resolveStepPlan（含 publish/v0/salon/有效 V/真实 Q）与 ExitEnvelope 跨段隔离、artifact UTF-8 分页与 compact 硬上限', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-rework-resume-'));
   const utf8File = path.join(dir, 'cn-report.md');
   fs.writeFileSync(utf8File, '你好世界😀测试', 'utf8');
@@ -313,24 +313,21 @@ test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/s
   try {
     const ws = makeWs('C:/RepoRes');
 
-    // 1. publish 走统一 resolveResumePlan：拦截未释放 unknown 与非法 targetMembers，保留真实 stage=salon_blind
-    const salonBlind = store.startMultiMemberCase({
+    // 1. publish 走统一 resolveStepPlan：拦截非法 targetMembers，保留真实 stage=salon_blind
+    const salonBlind = store.openV6Room({
       requestId: 'pub-salon-start',
       instanceId: 'sc-1',
       projectId: 'proj-res',
       projectRoot: 'C:/RepoRes',
       frozenCwd: 'C:/RepoRes',
       workspace: ws,
-      planInput: {
-        template: 'salon',
-        protocolVersion: PROTOCOL_VERSION,
-        startMode: 'blind_parallel',
-        brief: '盲写圆桌 publish 回归',
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: true,
+      brief: '盲写圆桌 publish 回归',
+      members: [
+        { id: 'p1', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp' },
+        { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+      ],
     });
     const qBlind = salonBlind.solicitPostId!;
     store.settleRunAndAdvanceWithSavepoint({
@@ -351,49 +348,47 @@ test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/s
       }),
     });
 
-    // ExitEnvelope 应直接给出精确 suggestedActions=['resume:publish', 'close'] 及规范 anchor
+    // ExitEnvelope 应直接给出规范 anchor
     const statusReady = store.queryCaseStatus(salonBlind.caseId)!;
-    assert.deepEqual(statusReady.exit?.suggestedActions, ['resume:publish', 'close']);
     assert.equal(statusReady.exit?.anchor?.solicitPostId, qBlind);
 
-    // 传入非法 targetMembers 必须被 resolveResumePlan 拒绝
+    // 传入非法 targetMembers 必须被 resolveStepPlan 拒绝
     assert.throws(
       () =>
-        store.resumeCase({
+        store.stepV6Room({
           requestId: 'pub-bad-target',
           caseId: salonBlind.caseId,
           expectedRevision: s2.revision,
-          next: 'publish',
+          publish: true,
           targetMembers: ['ghost'],
         }),
       (e: unknown) => e instanceof ContractError && e.reason === 'unknown_target_member',
     );
-    const pubOk = store.resumeCase({
+    const pubOk = store.stepV6Room({
       requestId: 'pub-ok',
       caseId: salonBlind.caseId,
       expectedRevision: s2.revision,
-      next: 'publish',
+      publish: true,
     });
-    assert.equal(pubOk.plan.stage, 'salon_blind', 'publish 确认计划必须保留真实 stage 而非硬编码 review');
+    assert.equal(pubOk.executed, false);
+    assert.equal(pubOk.plan.kind, 'mutate_only');
+    assert.ok(typeof pubOk.broadcastPostId === 'number' && pubOk.broadcastPostId >= 1);
 
-    // 2. 顺序圆桌第一席完成后 resume 应推进到第二席 p2（而非重置回 p1）
-    const salonSeq = store.startMultiMemberCase({
+    // 2. 顺序圆桌第一席完成后 step 应推进到第二席 p2（而非重置回 p1）
+    const salonSeq = store.openV6Room({
       requestId: 'seq-salon-start',
       instanceId: 'sc-1',
       projectId: 'proj-res',
       projectRoot: 'C:/RepoRes',
       frozenCwd: 'C:/RepoRes',
       workspace: ws,
-      planInput: {
-        template: 'salon',
-        protocolVersion: PROTOCOL_VERSION,
-        startMode: 'sequential',
-        brief: '顺序圆桌推进测试',
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: false,
+      brief: '顺序圆桌推进测试',
+      members: [
+        { id: 'p1', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp' },
+        { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+      ],
     });
     const seqEnd = store.settleRunAndAdvanceWithSavepoint({
       runId: salonSeq.runIds[0]!,
@@ -405,31 +400,30 @@ test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/s
         },
       }),
     });
-    const seqResume = store.resumeCase({
+    const seqStep = store.stepV6Room({
       requestId: 'seq-salon-res',
       caseId: salonSeq.caseId,
       expectedRevision: seqEnd.revision,
+      instanceId: 'sc-1',
     });
-    assert.deepEqual(seqResume.plan.targetMembers, ['p2'], '第一席 p1 完成后恢复必须推进到第二席 p2');
+    assert.equal(seqStep.plan.kind, 'launch');
+    assert.deepEqual(seqStep.plan.targetMembers, ['p2'], '第一席 p1 完成后恢复必须推进到第二席 p2');
 
-    // 3. review_loop 无效返工不推进 current_v，伪造 ref_post_id=deliveryId 的广播不能通过 no_gather_broadcast 检查
-    const rl = store.startMultiMemberCase({
+    // 3. verify_loop 无效返工不推进 current_v，伪造 ref_post_id=deliveryId 的广播不能通过 no_gather_broadcast 检查
+    const rl = store.openV6Room({
       requestId: 'rl-v-check',
       instanceId: 'sc-1',
       projectId: 'proj-res',
       projectRoot: 'C:/RepoRes',
       frozenCwd: 'C:/RepoRes',
       workspace: ws,
-      planInput: {
-        template: 'review_loop',
-        protocolVersion: PROTOCOL_VERSION,
-        brief: '有效 V 与真实评审 Q 绑定测试',
-        maxRuns: 10,
-        members: [
-          { id: 'author', role: 'author', workerId: 'agy-acp' },
-          { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-        ],
-      },
+      policy: 'verify_loop',
+      brief: '有效 V 与真实评审 Q 绑定测试',
+      maxRuns: 10,
+      members: [
+        { id: 'author', role: 'author', profile: 'agy-acp', adapter: 'agy-acp', access: 'write' },
+        { id: 'rev1', role: 'reviewer', profile: 'codex-gpt', adapter: 'codex-gpt', access: 'read' },
+      ],
     });
     const fakeGather = store.settleRunAndAdvanceWithSavepoint({
       runId: rl.runIds[0]!,
@@ -448,16 +442,17 @@ test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/s
     assert.equal(fakeGather.currentV, 0, '无效返工（rework_disputed）绝不能推进 current_v');
     assert.throws(
       () =>
-        store.resumeCase({
+        store.stepV6Room({
           requestId: 'rl-rework-fake-gather',
           caseId: rl.caseId,
           expectedRevision: fakeGather.revision,
+          instanceId: 'sc-1',
           next: 'rework',
         }),
       (e: unknown) => e instanceof ContractError && e.code === ERROR_CODES.STALE_CONTROL && e.reason === 'no_gather_broadcast',
     );
 
-    // 4. closeCaseTx 正常关案归 converged 且重放完整保留 acceptedVersion / currentV
+    // 4. closeCaseTx 正常关案归 converged 且重放完整保留 currentV
     const cClose = store.startMultiMemberCase({
       requestId: 'close-conv-start',
       instanceId: 'sc-1',
@@ -489,16 +484,14 @@ test('回归 #7：resumeCaseTx 全路径经 resolveResumePlan（含 publish/v0/s
       requestId: 'close-conv-1',
       caseId: cClose.caseId,
       expectedRevision: dClose.revision,
-      acceptVersion: dClose.deliveryPostId!,
     });
+    assert.equal(closed1.state, 'closed');
     const closedReplay = store.closeCase({
       requestId: 'close-conv-1',
       caseId: cClose.caseId,
       expectedRevision: dClose.revision,
-      acceptVersion: dClose.deliveryPostId!,
     });
     assert.equal(closedReplay.replayed, true);
-    assert.equal(closedReplay.acceptedVersion, dClose.deliveryPostId);
     assert.equal(closedReplay.currentV, dClose.deliveryPostId);
     assert.equal(store.queryCaseStatus(cClose.caseId)?.exit?.exitClass, 'converged');
 

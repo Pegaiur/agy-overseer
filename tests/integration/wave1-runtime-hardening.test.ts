@@ -336,7 +336,7 @@ test('CaseEngine：运行期活动闭环、早退保留最后 toolEvents 快照�
   }
 });
 
-test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、跨视图参数拒收与 case(resume).reason 落盘', async () => {
+test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、跨视图参数拒收与 case(step).reason 落盘', async () => {
   const dir = withTempDir('ovsr-w1-service-');
   const runsDir = path.join(dir, 'runs');
   const signalsDir = path.join(dir, 'signals');
@@ -366,19 +366,18 @@ test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、
   });
 
   try {
-    // 1. 启动盲审 consult（2 名顾问）并写入活动与诊断，核验外部视角零泄漏
+    // 1. 启动盲审 consult（2 名顾问）并写入活动与诊断，核验外部视角直出与 Worker 来源隔离
     const blindStarted = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-blind-1',
-        template: 'consult',
-        independentReview: true,
+        blind: true,
         brief: '机密盲审任务',
         projectPath: dir,
         members: [
-          { id: 'm1', workerId: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', purpose: 'consult' },
-          { id: 'm2', workerId: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', purpose: 'consult' },
+          { id: 'm1', profile: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', purpose: 'consult' },
+          { id: 'm2', profile: 'worker', adapter: 'agy-acp', role: 'advisor', access: 'read', purpose: 'consult' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -465,12 +464,12 @@ test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'unsupported_query_param',
     );
 
-    // 4. case(resume).reason 持久化至 control(resume) 帖
+    // 4. case(step).reason 持久化至 control(step) 帖
     const blindCaseStatus = store.queryCaseStatus(blindStarted.caseId)!;
     const resumed = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-resume-reason-1',
         caseId: blindStarted.caseId,
         expectedRevision: blindCaseStatus.revision,
@@ -481,7 +480,6 @@ test('SidecarService：盲审活动/诊断零泄漏、list(caseId) SQL 过滤、
     })) as { runIds?: string[] };
     const reqSnap = store.queryRequest('req-resume-reason-1', 'internal_gather')!;
     assert.equal(reqSnap.payload['reason'], '补跑失败盲审席位');
-    assert.equal(reqSnap.receipt['reason'], '补跑失败盲审席位');
 
     for (const rid of resumed.runIds ?? []) {
       await waitForCondition(() => Boolean(fakeAgy.getController(rid)));
@@ -744,16 +742,16 @@ test('SidecarService -> CaseEngine -> codex-gpt：单发持久线程传 caseTitl
     const salonRes = (await salonService.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-salon-blind-seed-1',
-        template: 'salon',
-        startMode: 'blind_parallel',
+        policy: 'round_robin',
+        blind: true,
         title: '机密沙龙议题',
         brief: '绝密沙龙简报绝不外泄',
         projectPath: repoDir,
         members: [
-          { id: 'm1', alias: '绝密别名甲', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', access: 'read', purpose: 'consult' },
-          { id: 'm2', alias: '绝密别名乙', workerId: 'worker', adapter: 'agy-acp', role: 'peer', access: 'read', purpose: 'consult' },
+          { id: 'm1', alias: '绝密别名甲', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', access: 'read', purpose: 'consult' },
+          { id: 'm2', alias: '绝密别名乙', profile: 'worker', adapter: 'agy-acp', role: 'peer', access: 'read', purpose: 'consult' },
         ],
       },
     })) as { caseId: string; runIds: string[] };

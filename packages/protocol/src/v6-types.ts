@@ -84,7 +84,6 @@ export interface V6SeatSpec {
   readonly inlinePeer: boolean;
   readonly canAskSpec: CanAskSpec;
   readonly canAsk: readonly string[];
-  readonly canHandover?: readonly string[];
   readonly ephemeralTriState: EphemeralTriState;
   readonly ephemeral?: boolean;
   readonly model?: string;
@@ -179,15 +178,6 @@ export interface SalonResumeHint {
   readonly isActionErrorRetry?: boolean;
   readonly blindPendingUnpublished?: boolean;
   readonly pendingBlindBroadcastPostId?: number | null;
-}
-
-export interface PendingReturnHoldHint {
-  readonly askPostId: number;
-  readonly askerMemberId: string;
-  readonly access: RunAccess;
-  readonly stage: TurnStage;
-  readonly cycle?: number;
-  readonly round?: number;
 }
 
 // ── 类型守卫与配置解析纯函数 ──

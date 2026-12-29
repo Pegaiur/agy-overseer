@@ -2,7 +2,6 @@
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseTemplate } from './domain.ts';
-import type { CaseRetention } from './turn-spec-types.ts';
 import { isEphemeralRun, type EphemeralRunLike } from './ui.ts';
 
 export { isEphemeralRun, type EphemeralRunLike };
@@ -59,7 +58,6 @@ export interface CodexEphemeralPolicyInput {
     readonly threadId?: string | null;
     readonly codexDefaultEphemeral?: boolean | null;
     readonly independentReview?: boolean;
-    readonly retention?: CaseRetention;
     readonly v6Keep?: boolean;
   } | null;
   /** 同成员在当前回合前是否已有持久历史。 */
@@ -127,7 +125,7 @@ function readExplicitReviewRetry(input: CodexEphemeralPolicyInput): boolean {
 
 /**
  * 仅将真实的 ask 触发判为 ask_trigger（payload.kind === 'ask' 或 via === 'ask' 或兼容 triggerPost.kind === 'ask'）。
- * 严禁将所有 posts.kind === 'question' 泛判为 ask，因为 solicit / ask_return / handover 的表级 kind 均为 'question'。
+ * 严禁将所有 posts.kind === 'question' 泛判为 ask，因为 solicit / ask_return 的表级 kind 均为 'question'。
  */
 function isAskTriggered(input: CodexEphemeralPolicyInput, effectiveVia: string | null): boolean {
   if (effectiveVia === 'ask') return true;
@@ -413,11 +411,10 @@ export function resolveCodexEphemeralPolicy(
     };
   }
 
-  // 优先级 5：single（非 standby 且非 V6 keep:true）或非盲 consult 且已固化 codexDefaultEphemeral === true
-  const isStandbyRetention =
-    input.caseConfig?.retention === 'standby' || input.caseConfig?.v6Keep === true;
+  // 优先级 5：single（非 V6 keep:true）或非盲 consult 且已固化 codexDefaultEphemeral === true
+  const isV6KeepPersistent = input.caseConfig?.v6Keep === true;
   const isEligibleDefaultEphemeral =
-    (!isStandbyRetention && input.template === 'single') ||
+    (!isV6KeepPersistent && input.template === 'single') ||
     (input.template === 'consult' && independentReview !== true);
   if (isEligibleDefaultEphemeral && input.caseConfig?.codexDefaultEphemeral === true) {
     return {
@@ -452,13 +449,12 @@ export function resolveCodexEphemeralPolicy(
  */
 export function shouldPersistCodexDefaultEphemeral(input: {
   readonly template: CaseTemplate | string;
-  readonly retention?: CaseRetention;
   readonly keep?: boolean;
   readonly independentReview?: boolean;
   readonly ephemeral?: boolean | undefined;
   readonly threadId?: string | null | undefined;
 }): boolean {
-  if (input.retention === 'standby' || input.keep === true) return false;
+  if (input.keep === true) return false;
   const isEligible =
     input.template === 'single' ||
     (input.template === 'consult' && input.independentReview !== true);

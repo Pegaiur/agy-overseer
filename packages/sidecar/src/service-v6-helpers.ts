@@ -6,6 +6,9 @@ import {
   ERROR_CODES,
   isV6WorkerCaseConfig,
   mapV6PolicyToTemplate,
+  normalizeValidatedEntryPaths,
+  normalizeValidatedImagePaths,
+  normalizeValidatedScope,
   normalizeValidatedSourceSelection,
   reconstructPlanFromV6Room,
   resolveWorkerSlot,
@@ -55,6 +58,124 @@ export function asOptStrArr(value: unknown): readonly string[] | undefined {
 
 export function isCanonicalDriverId(value: string): boolean {
   return (CANONICAL_DRIVER_IDS as readonly string[]).includes(value);
+}
+
+/** 校验单发/续问 dispatch 拒绝已废除 V5 字段（retention / prompt / confirmedStopped）。 */
+export function assertNoDeprecatedDispatchFields(
+  input: Record<string, unknown>,
+  action: string | undefined,
+): void {
+  if (input['retention'] !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'dispatch 已废除 retention 字段，请改用 keep: true / false。',
+      { reason: 'deprecated_field', details: { field: 'retention' } },
+    );
+  }
+  if (input['prompt'] !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'dispatch 已废除 prompt 别名，请统一使用 brief。',
+      { reason: 'deprecated_field', details: { field: 'prompt' } },
+    );
+  }
+  if (action === 'release' && input['confirmedStopped'] !== undefined) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'dispatch(release) 已废除 confirmedStopped 字段，请直接传入 runId。',
+      { reason: 'deprecated_field', details: { field: 'confirmedStopped' } },
+    );
+  }
+}
+
+/** 校验 dispatch.mode 字段为非空字符串且不命中等待模式保留字 any / all。 */
+export function assertValidWorkerModeField(rawMode: unknown): void {
+  if (rawMode === undefined) return;
+  if (typeof rawMode !== 'string' || rawMode.trim().length === 0) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串。', {
+      reason: 'invalid_field_value',
+      details: { field: 'mode' },
+    });
+  }
+  const modeLower = rawMode.trim().toLowerCase();
+  if (modeLower === 'any' || modeLower === 'all') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${rawMode.trim()}"。`,
+      { reason: 'reserved_wait_mode', details: { field: 'mode' } },
+    );
+  }
+}
+
+const ALLOWED_WORKSPACE_OPTION_KEYS = new Set(['mode', 'workspaceId', 'scope']);
+
+/** 严格校验 Sidecar 直连 dispatch 的可选数组、布尔与 workspace 对象结构，杜绝非法类型或路径逃逸静默吞错。 */
+export function validateStrictDispatchFields(input: Record<string, unknown>): {
+  readonly scope?: readonly string[];
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly ephemeral?: boolean;
+} {
+  if (input['ephemeral'] !== undefined && typeof input['ephemeral'] !== 'boolean') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 ephemeral 必须为布尔值。', {
+      reason: 'invalid_field_type',
+      details: { field: 'ephemeral' },
+    });
+  }
+  if (input['keep'] !== undefined && typeof input['keep'] !== 'boolean') {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 keep 必须为布尔值。', {
+      reason: 'invalid_field_type',
+      details: { field: 'keep' },
+    });
+  }
+  if (input['workspace'] !== undefined) {
+    const rawWs = input['workspace'];
+    if (!rawWs || typeof rawWs !== 'object' || Array.isArray(rawWs)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 workspace 必须为普通对象。', {
+        reason: 'invalid_workspace',
+      });
+    }
+    const wsObj = rawWs as Record<string, unknown>;
+    for (const key of Object.keys(wsObj)) {
+      if (!ALLOWED_WORKSPACE_OPTION_KEYS.has(key)) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, `workspace 含不支持的字段：${key}`, {
+          reason: 'unknown_field',
+          details: { field: `workspace.${key}` },
+        });
+      }
+    }
+    if (wsObj['scope'] !== undefined) {
+      normalizeValidatedScope(wsObj['scope'] as readonly string[], 'workspace.scope');
+    }
+  }
+  const topScope =
+    input['scope'] !== undefined
+      ? normalizeValidatedScope(input['scope'] as readonly string[], 'scope')
+      : undefined;
+  const wsScope =
+    input['workspace'] &&
+    typeof input['workspace'] === 'object' &&
+    !Array.isArray(input['workspace']) &&
+    (input['workspace'] as Record<string, unknown>)['scope'] !== undefined
+      ? normalizeValidatedScope(
+          (input['workspace'] as Record<string, unknown>)['scope'] as readonly string[],
+          'workspace.scope',
+        )
+      : undefined;
+  const entryPaths =
+    input['entryPaths'] !== undefined
+      ? normalizeValidatedEntryPaths(input['entryPaths'] as readonly string[])
+      : undefined;
+  const imagePaths =
+    input['imagePaths'] !== undefined
+      ? normalizeValidatedImagePaths(input['imagePaths'] as readonly string[])
+      : undefined;
+  return {
+    scope: topScope ?? wsScope,
+    entryPaths,
+    imagePaths,
+    ephemeral: input['ephemeral'] as boolean | undefined,
+  };
 }
 
 /** 提取调用方显式传入的可覆盖执行参数（严格区分调用方覆盖与槽位派生默认值）。 */
@@ -136,8 +257,8 @@ export function extractWorkerExecutionPayloadFields(input: Record<string, unknow
   readonly inputPayload: Record<string, unknown>;
 } {
   const sourceSelection = normalizeValidatedSourceSelection(
-    asOptStr(input['sourceRunId']),
-    asOptStr(input['sourceMode']),
+    input['sourceRunId'],
+    input['sourceMode'],
   );
   const resumeSessionId = asOptStr(input['resumeSessionId']);
   const sessionId = asOptStr(input['sessionId']);

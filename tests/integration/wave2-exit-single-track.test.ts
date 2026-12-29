@@ -92,7 +92,7 @@ test('Wave 2：single 首段完成、合法提问、结算中停止、pause/clos
       questionPostIds: [qPost.id],
       askerMemberIds: ['m1'],
     });
-    assert.deepEqual(resAsk.exit.suggestedActions, ['resume', 'close']);
+    assert.deepEqual(resAsk.exit.suggestedActions, ['close']);
 
     // 3. 结算中停止 -> stoppedDuringSettlement 置外围 payload，exit 仅 3 白名单键且不挂归档 deliveryPostId
     const sStop = store.startCase({
@@ -126,15 +126,8 @@ test('Wave 2：single 首段完成、合法提问、结算中停止、pause/clos
     assert.equal('exitFact' in ctrlStop.payload, false);
     assert.equal('exitFact' in (ctrlStop.receipt ?? {}), false);
 
-    // pauseCase & closeCase 停写旧 exitFact 且 closeCase 统一使用 resolveLatestCaseTurnStage
-    store.pauseCase({ requestId: 'w2-pause', caseId: sStop.caseId, expectedRevision: resStop.revision, reason: 'hold' });
-    const afterPause = store.queryCaseDetail(sStop.caseId)!;
-    const pauseCtrl = afterPause.posts.find((p) => p.requestId === 'w2-pause')!;
-    assert.equal('exitFact' in pauseCtrl.payload, false);
-    assert.equal('exitFact' in (pauseCtrl.receipt ?? {}), false);
-    assert.equal((pauseCtrl.payload['exit'] as { anchor?: { stage?: string } })?.anchor?.stage, 'single');
-
-    store.closeCase({ requestId: 'w2-close', caseId: sStop.caseId, expectedRevision: afterPause.revision });
+    // closeCase 停写旧 exitFact 且统一使用 resolveLatestCaseTurnStage
+    store.closeCase({ requestId: 'w2-close', caseId: sStop.caseId, expectedRevision: resStop.revision });
     const afterClose = store.queryCaseDetail(sStop.caseId)!;
     const closeCtrl = afterClose.posts.find((p) => p.requestId === 'w2-close')!;
     assert.equal('exitFact' in closeCtrl.payload, false);
@@ -168,7 +161,7 @@ test('Wave 2：single 首段完成、合法提问、结算中停止、pause/clos
       reason: 'handle_lost',
       anchor: { stage: 'single', sourceRunId: sOrphan.runId },
     });
-    assert.deepEqual(detailOrphan.exit?.suggestedActions, ['release', 'resume', 'close']);
+    assert.deepEqual(detailOrphan.exit?.suggestedActions, ['release', 'close']);
   } finally {
     store.close();
   }
@@ -177,22 +170,23 @@ test('Wave 2：single 首段完成、合法提问、结算中停止、pause/clos
 test('Wave 2：single 恢复段（segment >= 2）有效返工落 waiting+converged+single_completed 保留动作，归档交付绝不污染 anchor.deliveryPostId', async () => {
   const store = await openStore(':memory:');
   try {
-    const s = store.startCase({
+    const ws = makeWs('C:/W2/rework');
+    const s = store.createWorkerDispatch({
       requestId: 'w2-r-start',
       instanceId: 'sc-w2',
       projectId: 'proj-w2',
       projectRoot: 'C:/W2/rework',
       frozenCwd: 'C:/W2/rework',
-      workspace: makeWs('C:/W2/rework'),
+      workspace: ws,
       title: 'w2 rework',
       brief: 'w2 rework',
+      profile: 'agy-acp',
       adapter: 'agy-acp',
       purpose: 'implement',
       access: 'write',
-      maxRuns: 5,
-      canonicalIntent: canonicalIntent({ action: 'start', brief: 'w2 rework' }),
+      keep: true,
     });
-    const s1 = store.commitRunSettlementAndAdvance({
+    store.commitRunSettlementAndAdvance({
       runId: s.runId,
       instanceId: 'sc-w2',
       status: 'completed',
@@ -208,35 +202,22 @@ test('Wave 2：single 恢复段（segment >= 2）有效返工落 waiting+converg
     });
 
     // 1. 恢复返工遇 rework_no_change（归档交付 effective: false）-> anchor 不含 deliveryPostId
-    const res1 = store.resumeCase({
+    const res1 = store.continueWorkerDispatch({
       requestId: 'w2-r-seg2',
-      caseId: s.caseId,
-      expectedRevision: s1.revision,
-      next: 'continue',
-      message: '请返工',
-      buildReserveInput: ({ caseId, segment }) => ({
-        caseId,
-        segment,
-        instanceId: 'sc-w2',
-        kind: 'resume',
-        stage: 'rework',
-        triggerPost: { kind: 'note', toMembers: ['m1'], payload: { kind: 'rework' } },
-        runs: [{
-          memberId: 'm1',
-          adapter: 'agy-acp',
-          purpose: 'rework',
-          access: 'write',
-          turnContext: { stage: 'rework', cycle: 1 },
-        }],
-      }),
+      instanceId: 'sc-w2',
+      workerId: s.workerId,
+      frozenCwd: 'C:/W2/rework',
+      workspace: ws,
+      brief: '请返工',
+      purpose: 'rework',
+      access: 'write',
     });
-    const r2Id = res1.runIds![0]!;
+    const r2Id = res1.runId;
     const run2Detail = store.queryRunDetail(r2Id)!;
     const planNoChange = buildSingleTemplateSettlementPlan(
       {
         store,
         plan: singlePlan,
-        onPendingHandover: () => {},
         caseDetail: store.queryCaseDetail(s.caseId)!,
         runDetail: run2Detail,
         effectiveStatus: 'completed',
@@ -262,36 +243,23 @@ test('Wave 2：single 恢复段（segment >= 2）有效返工落 waiting+converg
     assert.equal(settledNoChange.exitFact?.anchor.deliveryPostId, undefined, '归档交付不得落入 anchor.deliveryPostId');
     assert.equal(settledNoChange.currentV, 0);
 
-    // 2. 恢复返工有效交付 -> waiting + converged + single_completed，带有效 deliveryPostId 且保留 ['close', 'resume']
-    const res2 = store.resumeCase({
+    // 2. 恢复返工有效交付 -> waiting + converged + single_completed，带有效 deliveryPostId 且保留 ['close', 'step']
+    const res2 = store.continueWorkerDispatch({
       requestId: 'w2-r-seg3',
-      caseId: s.caseId,
-      expectedRevision: settledNoChange.revision,
-      next: 'rework',
-      message: '再次返工',
-      buildReserveInput: ({ caseId, segment }) => ({
-        caseId,
-        segment,
-        instanceId: 'sc-w2',
-        kind: 'resume',
-        stage: 'rework',
-        triggerPost: { kind: 'note', toMembers: ['m1'], payload: { kind: 'rework' } },
-        runs: [{
-          memberId: 'm1',
-          adapter: 'agy-acp',
-          purpose: 'rework',
-          access: 'write',
-          turnContext: { stage: 'rework', cycle: 2 },
-        }],
-      }),
+      instanceId: 'sc-w2',
+      workerId: s.workerId,
+      frozenCwd: 'C:/W2/rework',
+      workspace: ws,
+      brief: '再次返工',
+      purpose: 'rework',
+      access: 'write',
     });
-    const r3Id = res2.runIds![0]!;
+    const r3Id = res2.runId;
     const run3Detail = store.queryRunDetail(r3Id)!;
     const planOk = buildSingleTemplateSettlementPlan(
       {
         store,
         plan: singlePlan,
-        onPendingHandover: () => {},
         caseDetail: store.queryCaseDetail(s.caseId)!,
         runDetail: run3Detail,
         effectiveStatus: 'completed',
@@ -321,13 +289,13 @@ test('Wave 2：single 恢复段（segment >= 2）有效返工落 waiting+converg
     const stWaitingConverged = store.queryCaseStatus(s.caseId)!;
     assert.deepEqual(
       stWaitingConverged.exit?.suggestedActions,
-      ['close', 'resume'],
-      'waiting + converged + single_completed 严禁误清空建议动作',
+      [],
+      'V6 Worker 严禁推荐房间专属 step / close 动作',
     );
     const stWaitingView = store.queryCaseStatusView(s.caseId)!;
     assert.equal(stWaitingView.selectedReports?.[0]?.kind, 'delivery');
     assert.equal(stWaitingView.selectedReports?.[0]?.outcome, 'changed');
-    assert.deepEqual(store.queryBoardCaseDetail(s.caseId)?.exit?.suggestedActions, ['close', 'resume']);
+    assert.deepEqual(store.queryBoardCaseDetail(s.caseId)?.exit?.suggestedActions, []);
   } finally {
     store.close();
   }
@@ -385,7 +353,7 @@ test('Wave 2：历史 exitFact 读升格不回写 SQLite（queryRequest 保原�
       assert.equal(stOld.exit?.exitClass, 'fault');
       assert.equal(stOld.exit?.triggerRunId, 'run-old-1');
       assert.deepEqual(stOld.exit?.anchor, { stage: 'single', sourceRunId: 'run-old-1' });
-      assert.deepEqual(stOld.exit?.suggestedActions, ['resume', 'close']);
+      assert.deepEqual(stOld.exit?.suggestedActions, ['close']);
 
       // queryRequest 保持原始回执只读语义，绝不改写历史 SQLite JSON
       const reqView = store.queryRequest('req-old-ef')!;
@@ -401,7 +369,7 @@ test('Wave 2：历史 exitFact 读升格不回写 SQLite（queryRequest 保原�
       assert.deepEqual(boardClosedUnk.exit?.unresolvedRunIds, ['run-closed-unk']);
       assert.deepEqual(boardClosedUnk.exit?.suggestedActions, ['release']);
 
-      // buildCompactExit 读边界兼容同 ipcMajor 旧 Sidecar：字符串锚点、retry -> resume、剔 query_detail
+      // buildCompactExit 读边界兼容同 ipcMajor 旧 Sidecar：字符串锚点、retry -> step、剔 query_detail
       const legacySnap = {
         caseId: 'case-legacy-sc',
         template: 'single',
@@ -432,7 +400,7 @@ test('Wave 2：历史 exitFact 读升格不回写 SQLite（queryRequest 保原�
         class: 'fault',
         reason: 'run_failed',
         anchor: 'case-legacy-sc.s1',
-        suggestedActions: ['resume', 'close'],
+        suggestedActions: ['step', 'close'],
       });
 
       // 混合版本旧 Sidecar 闭案快照：无未释放 Run 省略动作键，有未释放 Run 仅返 ['release']
