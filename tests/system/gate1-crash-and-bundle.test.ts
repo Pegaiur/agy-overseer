@@ -86,6 +86,11 @@ function killPidForce(pid: number | undefined): void {
   }
 }
 
+function killChildForce(child: ChildProcess | undefined): void {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  killPidForce(child.pid);
+}
+
 async function waitForChildExit(
   child: ChildProcess | undefined,
   timeoutMs = 2_000,
@@ -121,8 +126,22 @@ async function waitForPidExit(pid: number | undefined, timeoutMs = 2_000): Promi
   }
 }
 
-function rmTempDirSafe(dir: string): void {
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
+
+async function rmTempDirSafe(dir: string, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RM_CODES.has(code) || Date.now() >= deadline) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 interface JsonRpcLineClient {
@@ -283,7 +302,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     }
 
     // 2. 强杀第一个 Sidecar 进程（模拟崩溃，内核自动回收排他互斥锁）
-    killPidForce(proc1.pid);
+    killChildForce(proc1);
     await new Promise<void>((resolve) => {
       if (proc1!.exitCode !== null) return resolve();
       proc1!.once('exit', () => resolve());
@@ -426,10 +445,10 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.equal(retryWrite.statusCode, 200);
     assert.equal(retryWrite.body.data.accepted, true);
   } finally {
-    killPidForce(proc1?.pid);
-    killPidForce(proc2?.pid);
+    killChildForce(proc1);
+    killChildForce(proc2);
     await Promise.all([waitForChildExit(proc1, 2_000), waitForChildExit(proc2, 2_000)]);
-    rmTempDirSafe(dir);
+    await rmTempDirSafe(dir);
   }
 });
 
@@ -572,8 +591,8 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
     }
   } finally {
     killPidForce(sidecarPid);
-    killPidForce(mcpChild?.pid);
+    killChildForce(mcpChild);
     await Promise.all([waitForPidExit(sidecarPid, 2_000), waitForChildExit(mcpChild, 2_000)]);
-    rmTempDirSafe(bundleRoot);
+    await rmTempDirSafe(bundleRoot);
   }
 });
