@@ -508,6 +508,8 @@ export interface DriverStartContextPort extends TurnContext {
   };
   readonly deadlineAt?: number;
   readonly runsDir?: string;
+  /** 为 true 时由宿主（Sidecar）统一归档 report.md，驱动自身不得重复写盘。 */
+  readonly managedReportArchive?: boolean;
   readonly worktree?: WorktreeAttachment;
   readonly caseContextEmbeddedInRawPrompt?: boolean;
   readonly sourceRunId?: string;

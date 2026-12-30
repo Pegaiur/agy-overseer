@@ -207,6 +207,18 @@ export {
 } from './signals.ts';
 
 export {
+  renameSyncWithWinRetry,
+  renameWithWinRetry,
+  writeFileAtomicAsync,
+  writeFileAtomicSync,
+  type RenameAsyncFn,
+  type RenameAsyncRetryOptions,
+  type RenameRetryOptions,
+  type RenameSyncFn,
+  type WriteFileAtomicOptions,
+} from './fs-atomic.ts';
+
+export {
   REQUIRED_CHANGES_MAX_SINGLE_BYTES,
   loadRequiredFrozenChangesArchive,
   type RequiredChangesArchiveFailureCode,

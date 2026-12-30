@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { renameSyncWithWinRetry as platformRenameSyncWithWinRetry } from '@ovsr/platform';
 
 export type RenameSyncFn = (oldPath: string, newPath: string) => void;
 export type RemoveDirSyncFn = (dirPath: string) => void;
@@ -18,17 +19,9 @@ export interface ReplaceDirOptions extends RenameRetryOptions {
   readonly renameFn?: RenameSyncFn;
 }
 
-const WIN_LOCK_ERROR_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EPERM', 'EACCES']);
-const SLEEP_SAB = new SharedArrayBuffer(4);
-const SLEEP_I32 = new Int32Array(SLEEP_SAB);
-
-function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
-  Atomics.wait(SLEEP_I32, 0, 0, ms);
-}
-
 /**
  * 同步重命名并针对 Windows 常见短暂句柄锁（EBUSY / EPERM / EACCES）执行有界线性退避重试。
+ * 薄委托至 @ovsr/platform#renameSyncWithWinRetry，保持 scripts 现有跨平台测试与目录交换语义。
  */
 export function renameSyncWithWinRetry(
   oldPath: string,
@@ -36,21 +29,12 @@ export function renameSyncWithWinRetry(
   renameFn: RenameSyncFn = fs.renameSync,
   options: RenameRetryOptions = {},
 ): void {
-  const maxRetries = options.maxRetries ?? 5;
-  const baseDelayMs = options.baseDelayMs ?? 20;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      renameFn(oldPath, newPath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      const retryable = typeof code === 'string' && WIN_LOCK_ERROR_CODES.has(code);
-      if (!retryable || attempt >= maxRetries) {
-        throw err;
-      }
-      sleepSyncMs(baseDelayMs * (attempt + 1));
-    }
-  }
+  platformRenameSyncWithWinRetry(oldPath, newPath, {
+    maxRetries: options.maxRetries,
+    baseDelayMs: options.baseDelayMs,
+    platform: 'win32',
+    renameFn,
+  });
 }
 
 /**

@@ -692,7 +692,7 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           };
         },
 
-        onFinalCleanup: (evidence) => {
+        onFinalCleanup: async (evidence) => {
           // 物理防护：仅清理明确创建的 gemini-<runId> 临时目录，严禁触碰任何持久或显式目录
           if (isPersistent || tempDirPath === null) return;
           if (!isStopEvidenceSettled(evidence)) {
@@ -700,7 +700,12 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
             return;
           }
           try {
-            fs.rmSync(tempDirPath, { recursive: true, force: true });
+            await fs.promises.rm(tempDirPath, {
+              recursive: true,
+              force: true,
+              maxRetries: 5,
+              retryDelay: 50,
+            });
           } catch (err) {
             tempDirPreserved = true;
             tempDirCleanupError = err instanceof Error ? err.message : String(err);

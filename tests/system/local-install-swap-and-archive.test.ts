@@ -326,6 +326,7 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
     assert.equal(resA.ok, false);
     assert.equal(resA.filesApplied, false);
     assert.equal(resA.rollbackStatus, 'restored');
+    assert.equal(renameCallsA, 3, '目录回滚必须经由自定义 renameSyncImpl 钩子');
     for (const rel of RELEASE_BUNDLE_FILES) {
       assert.equal(
         fs.readFileSync(path.join(targetA, rel)).equals(oldBuffers.get(rel)!),
@@ -333,6 +334,42 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
         `旧目录恢复后 ${rel} 必须与原字节完全一致`,
       );
     }
+
+    // A2. 自定义 renameSyncImpl 允许首次改名、拒绝第二次及后续改名 -> 回滚必须走钩子并报 rollback_failed
+    const targetA2 = path.join(fakeTemp, 'plugin-a2');
+    const dataA2 = path.join(fakeTemp, 'data-a2');
+    fs.mkdirSync(dataA2, { recursive: true });
+    writeBundleMap(targetA2, oldBuffers);
+    let renameCallsA2 = 0;
+    let capturedBackupA2 = '';
+    const resA2 = await runLocalInstall({
+      profile: 'next',
+      apply: true,
+      sourceBuffers: srcBuffers,
+      sourceLabel: 'test',
+      targetPluginDir: targetA2,
+      pluginDataDir: dataA2,
+      homeDir: fakeHome,
+      tempDir: fakeTemp,
+      repoRoot: REPO_ROOT,
+      postReleaseSettleMs: 0,
+      hooks: {
+        renameSyncImpl: (oldPath, newPath) => {
+          renameCallsA2 += 1;
+          if (renameCallsA2 === 1) {
+            capturedBackupA2 = newPath;
+            fs.renameSync(oldPath, newPath);
+            return;
+          }
+          throw makeErrnoError('EIO', `simulated rename failure #${renameCallsA2}`);
+        },
+      },
+    });
+    assert.equal(resA2.ok, false);
+    assert.equal(resA2.filesApplied, false);
+    assert.equal(resA2.rollbackStatus, 'rollback_failed');
+    assert.equal(renameCallsA2, 3, '回滚失败场景同样必须经由自定义 renameSyncImpl 钩子');
+    assert.equal(capturedBackupA2.length > 0 && fs.existsSync(capturedBackupA2), true, '回滚被拒后备份目录必须保留');
 
     // B. 首次 renameSync 遇 EBUSY 降级逐文件替换，第 2 个文件写入遇 EBUSY -> 逆序逐字节恢复旧包
     let fileRenameCount = 0;
@@ -364,6 +401,7 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
     assert.equal(resB.filesApplied, false);
     assert.equal(resB.swapMode, 'windows_file_fallback');
     assert.equal(resB.rollbackStatus, 'restored');
+    assert.equal(fileRenameCount, 3, '逐文件回滚必须经由自定义 fileRenameSyncImpl 钩子');
     for (const rel of RELEASE_BUNDLE_FILES) {
       assert.equal(
         fs.readFileSync(path.join(targetB, rel)).equals(oldBuffers.get(rel)!),
@@ -371,6 +409,42 @@ test('回归 7：第二次 renameSync 失败先恢复旧目录；首次 renameSy
         `降级逐文件回滚后 ${rel} 必须逐字节恢复`,
       );
     }
+
+    // B2. 自定义 fileRenameSyncImpl 允许首个文件改名、拒绝第二个及后续改名 -> 回滚必须走钩子并报 partial_rollback_failed
+    const targetB2 = path.join(fakeTemp, 'plugin-b2');
+    const dataB2 = path.join(fakeTemp, 'data-b2');
+    fs.mkdirSync(dataB2, { recursive: true });
+    writeBundleMap(targetB2, oldBuffers);
+    let fileRenameCountB2 = 0;
+    const resB2 = await runLocalInstall({
+      profile: 'next',
+      apply: true,
+      sourceBuffers: srcBuffers,
+      sourceLabel: 'test',
+      targetPluginDir: targetB2,
+      pluginDataDir: dataB2,
+      homeDir: fakeHome,
+      tempDir: fakeTemp,
+      repoRoot: REPO_ROOT,
+      postReleaseSettleMs: 0,
+      hooks: {
+        renameSyncImpl: () => {
+          throw makeErrnoError('EBUSY', 'simulated first directory rename EBUSY');
+        },
+        fileRenameSyncImpl: (oldPath, newPath) => {
+          fileRenameCountB2 += 1;
+          if (fileRenameCountB2 >= 2) {
+            throw makeErrnoError('EBUSY', `simulated file rename failure #${fileRenameCountB2}`);
+          }
+          fs.renameSync(oldPath, newPath);
+        },
+      },
+    });
+    assert.equal(resB2.ok, false);
+    assert.equal(resB2.filesApplied, false);
+    assert.equal(resB2.swapMode, 'windows_file_fallback');
+    assert.equal(resB2.rollbackStatus, 'partial_rollback_failed');
+    assert.equal(fileRenameCountB2, 3, '逐文件回滚被拒同样必须经由自定义 fileRenameSyncImpl 钩子');
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

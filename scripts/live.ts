@@ -534,11 +534,16 @@ export async function runIsolatedLiveTests(
       hostTempDir,
     });
   } catch (err) {
-    if (createdTempData && fs.existsSync(rawDataDir)) {
-      fs.rmSync(rawDataDir, { recursive: true, force: true });
-    }
-    if (createdTempDir && fs.existsSync(isolatedTempDir)) {
-      fs.rmSync(isolatedTempDir, { recursive: true, force: true });
+    for (const [shouldRemove, dir] of [
+      [createdTempData, rawDataDir],
+      [createdTempDir, isolatedTempDir],
+    ] as const) {
+      if (!shouldRemove || !fs.existsSync(dir)) continue;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // 早退清理失败不得遮蔽主错误
+      }
     }
     throw err;
   }
@@ -552,12 +557,17 @@ export async function runIsolatedLiveTests(
   const liveTestsDir = path.join(repoRoot, 'tests', 'live');
   const testFiles = selectLiveTestFiles(liveTestsDir, options.suite);
   if (testFiles.length === 0) {
-    fs.rmSync(isolatedHomeDir, { recursive: true, force: true });
-    if (createdTempDir && fs.existsSync(isolatedTempDir)) {
-      fs.rmSync(isolatedTempDir, { recursive: true, force: true });
-    }
-    if (createdTempData && fs.existsSync(validated.pluginDataDir)) {
-      fs.rmSync(validated.pluginDataDir, { recursive: true, force: true });
+    for (const [shouldRemove, dir] of [
+      [true, isolatedHomeDir],
+      [createdTempDir, isolatedTempDir],
+      [createdTempData, validated.pluginDataDir],
+    ] as const) {
+      if (!shouldRemove || !fs.existsSync(dir)) continue;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // 早退清理失败不得遮蔽主错误
+      }
     }
     throw new ContractError(
       ERROR_CODES.NOT_FOUND,

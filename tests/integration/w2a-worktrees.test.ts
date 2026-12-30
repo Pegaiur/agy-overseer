@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -593,6 +594,110 @@ test('Wave 2.3：Windows 合法本地 git.cmd、原生 git.exe 透传 %VAR% 及 
   } finally {
     if (prevBang === undefined) delete process.env['OVSR_BANG'];
     else process.env['OVSR_BANG'] = prevBang;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Wave 3：freezeDelivery 全部 6 类落盘走异步原子写且 files.json 严格最后落盘，写失败必清 .tmp', async () => {
+  const { root, repo, baseCommit } = initTempGitRepo();
+  const baseTempDir = path.join(root, 'wt-temp');
+  const runsDir = path.join(root, 'runs-v4');
+  fs.mkdirSync(runsDir, { recursive: true });
+  try {
+    const mgr = createWorktreeManager({ baseTempDir, runsDir });
+    const wt = await mgr.createWorktree({
+      repoCwd: repo,
+      baselineCommit: baseCommit,
+      nameHint: 'w3-async-freeze',
+      scope: ['.'],
+    });
+    fs.writeFileSync(path.join(wt.worktreePath, 'pkg', 'a.ts'), 'export const a = 42;\n', 'utf8');
+    fs.writeFileSync(path.join(wt.worktreePath, 'pkg', 'added.ts'), 'export const added = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(wt.worktreePath, 'pkg', 'shot.png'), VALID_PNG);
+
+    const renameOrder: string[] = [];
+    const origRename = fsp.rename;
+    const origWriteFile = fsp.writeFile;
+    const runId = 'run-w3-freeze-order';
+    const expectedRunDir = path.join(fs.realpathSync.native(runsDir), runId);
+
+    fsp.rename = (async (oldP: fs.PathLike, newP: fs.PathLike) => {
+      const target = String(newP);
+      if (target.startsWith(expectedRunDir)) {
+        renameOrder.push(path.relative(expectedRunDir, target).replaceAll('\\', '/'));
+      }
+      return origRename(oldP, newP);
+    }) as typeof fsp.rename;
+
+    try {
+      await mgr.freezeDelivery({
+        runId,
+        worktreePath: wt.worktreePath,
+        baselineCommit: baseCommit,
+        runsDir,
+        reportText: '# freeze report\n',
+        beforeImages: [
+          {
+            assetId: 'before-1',
+            mimeType: 'image/png',
+            path: 'pkg/before.png',
+            bytes: VALID_PNG.length,
+            data: VALID_PNG,
+          },
+        ],
+      });
+    } finally {
+      fsp.rename = origRename;
+    }
+
+    assert.deepEqual(
+      renameOrder,
+      [
+        'diff.patch',
+        'report.md',
+        'added/pkg/added.ts',
+        'added/pkg/shot.png',
+        'images/before-1.png',
+        'images/after-1.png',
+        'files.json',
+      ],
+      '全部 6 处异步原子落盘必须按序完成且 files.json 严格作为提交标记最后落盘',
+    );
+
+    // 写 files.json 的 .tmp 中途抛错：必清 .tmp 且不留下已提交的 files.json
+    const failRunId = 'run-w3-freeze-fail';
+    const failRunDir = path.join(fs.realpathSync.native(runsDir), failRunId);
+    let sawTmp = '';
+    fsp.writeFile = (async (p: fs.PathLike, data: unknown, opts?: unknown) => {
+      if (typeof p === 'string' && p.includes(`${failRunId}${path.sep}files.json.`) && p.endsWith('.tmp')) {
+        sawTmp = p;
+        await origWriteFile(p, '{"partial":');
+        const err = new Error('simulated disk full') as NodeJS.ErrnoException;
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return origWriteFile(p as never, data as never, opts as never);
+    }) as typeof fsp.writeFile;
+
+    try {
+      await assert.rejects(
+        () =>
+          mgr.freezeDelivery({
+            runId: failRunId,
+            worktreePath: wt.worktreePath,
+            baselineCommit: baseCommit,
+            runsDir,
+            reportText: '# freeze report\n',
+          }),
+        (err: unknown) => (err as NodeJS.ErrnoException).code === 'ENOSPC',
+      );
+    } finally {
+      fsp.writeFile = origWriteFile;
+    }
+    assert.ok(sawTmp.length > 0);
+    assert.equal(fs.existsSync(sawTmp), false, '失败时必须清理 files.json 临时文件');
+    assert.equal(fs.existsSync(path.join(failRunDir, 'files.json')), false, '写入失败不得留下已提交的 files.json');
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

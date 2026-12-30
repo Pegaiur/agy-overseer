@@ -2,11 +2,14 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   compileCasePlan,
+  normalizeSingleDispatch,
   type DriverPort,
   type DriverRegistryPort,
   type DriverRunHandlePort,
@@ -15,10 +18,12 @@ import {
   type StopEvidence,
 } from '@ovsr/protocol';
 import {
+  CODEX_APP_SERVER_ARGS,
   computePersistentGeminiDir,
   computePersistentSessionKey,
+  createCodexGptDriver,
 } from '@ovsr/drivers';
-import { createSignalsStore } from '@ovsr/platform';
+import { createSignalsStore, foldPathKey } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import {
   CaseEngine,
@@ -28,6 +33,11 @@ import {
   sanitizeEngineLogText,
 } from '@ovsr/sidecar';
 import { extractSalonHistory } from '../../packages/sidecar/src/case-advance-history.ts';
+import { resolveSourceRunFromStore } from '../../packages/sidecar/src/dispatch-context.ts';
+import { createFsArtifactWriter } from '../../packages/sidecar/src/engine-helpers.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FAKE_CODEX_SCRIPT = path.resolve(__dirname, '..', 'support', 'fake-codex-server.ts');
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -712,6 +722,258 @@ test('多成员顺序轮换目标驱动无图能力：Case 携带 imagePaths 推
     assert.equal(seenByMember.get('m2')?.images, undefined, 'm2 必须剥离 images');
     assert.equal(seenByMember.get('m2')?.imagePaths, undefined, 'm2 必须剥离 imagePaths');
     assert.ok(seenByMember.get('m2')?.rawPrompt?.includes('[未附图片附件说明]'), 'm2 必须诚实披露未附图片说明');
+  } finally {
+    await engine.disposeAll();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 3 托管 Codex CaseEngine 回归：report.md 全程仅写 1 次、sourceRunId 跨 Run 读正常、Sidecar 写失败落 failed/artifact_write_failed', async () => {
+  const dir = makeTempDir('ovsr-managed-codex-w3-');
+  const runsDir = path.join(dir, 'runs-v4');
+  const signalsDir = path.join(dir, 'signals');
+  fs.mkdirSync(runsDir, { recursive: true });
+  const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
+
+  const scenarioPath = path.join(dir, 'codex-scenario.json');
+  const codexLogPath = path.join(dir, 'codex-log.json');
+  const codexCounterPath = path.join(dir, 'codex-counter.txt');
+  fs.writeFileSync(
+    scenarioPath,
+    JSON.stringify({
+      logPath: codexLogPath,
+      counterPath: codexCounterPath,
+      startThreadId: 'thr-managed-w3',
+      turnStartId: 'turn-managed-w3',
+      agentItems: [
+        { id: 'a1', type: 'agentMessage', phase: 'final_answer', text: '托管 Codex 唯一归档报告正文' },
+      ],
+    }),
+    'utf8',
+  );
+
+  const resolvedSourceRunIds: string[] = [];
+  const realCodex = createCodexGptDriver({
+    resolveSourceRun: (sourceRunId) => {
+      resolvedSourceRunIds.push(sourceRunId);
+      return resolveSourceRunFromStore(store, runsDir, sourceRunId);
+    },
+    buildSpawnSpec: ({ defaultArgs, env }) => {
+      assert.deepEqual(defaultArgs, CODEX_APP_SERVER_ARGS);
+      return {
+        command: process.execPath,
+        args: [FAKE_CODEX_SCRIPT, ...defaultArgs],
+        env: { ...env, OVSR_FAKE_CODEX_SCENARIO_FILE: scenarioPath },
+      };
+    },
+  });
+
+  const capturedContexts: DriverStartContextPort[] = [];
+  const driverOutcomes: DriverRunOutcomePort[] = [];
+  const wrappedCodex: DriverPort = {
+    id: 'codex-gpt',
+    capabilities: realCodex.capabilities,
+    async start(ctx) {
+      capturedContexts.push(ctx);
+      const handle = await realCodex.start(ctx);
+      const origWait = handle.wait.bind(handle);
+      return {
+        ...handle,
+        async wait() {
+          const out = await origWait();
+          driverOutcomes.push(out);
+          return out;
+        },
+      };
+    },
+    dispose: realCodex.dispose,
+  };
+  const drivers: DriverRegistryPort = {
+    getAdapter: () => wrappedCodex,
+    hasAdapter: (id) => id === 'codex-gpt',
+    async disposeAll() {
+      await wrappedCodex.dispose?.();
+    },
+  };
+
+  const engine = new CaseEngine({
+    instanceId: 'sc-managed-w3',
+    store,
+    drivers,
+    signals: createSignalsStore(signalsDir),
+    runsDir,
+    artifactWriter: createFsArtifactWriter(runsDir),
+  });
+
+  const workspace = {
+    cwd: dir,
+    checkoutRoot: dir,
+    checkoutKey: `dir:${foldPathKey(dir)}`,
+    repoKey: `dir:${foldPathKey(dir)}`,
+    cwdRel: '.',
+    gitState: 'non_git' as const,
+  };
+
+  try {
+    // 1. 预置上游已完成 Run（R1），写入真实 report.md 作为跨 Run sourceRunId 来源
+    const r1Plan = normalizeSingleDispatch({ brief: '上游来源任务', adapter: 'codex-gpt', purpose: 'consult' });
+    const r1 = store.startCase({
+      requestId: 'req-w3-r1',
+      instanceId: 'sc-managed-w3',
+      projectId: 'proj-w3',
+      projectRoot: dir,
+      frozenCwd: foldPathKey(dir),
+      workspace,
+      title: r1Plan.title,
+      brief: r1Plan.brief,
+      adapter: r1Plan.adapter,
+      purpose: r1Plan.purpose,
+      access: r1Plan.access,
+      canonicalIntent: r1Plan.canonicalIntent,
+    });
+    const r1ReportPath = path.join(runsDir, r1.runId, 'report.md');
+    fs.mkdirSync(path.dirname(r1ReportPath), { recursive: true });
+    fs.writeFileSync(r1ReportPath, '历史来源报告哨兵-WAVE3-OK', 'utf8');
+    store.commitRunSettlementAndAdvance({
+      runId: r1.runId,
+      instanceId: 'sc-managed-w3',
+      status: 'completed',
+      reason: 'completed',
+      result: { artifactPath: r1ReportPath, summary: 'r1 done', preview: 'r1 done' },
+    });
+
+    // 2. 托管 Codex Run（R2）：引用 R1 sourceRunId，监听全部同步/异步写与改名调用
+    const r2RunId = 'run-w3-managed-ok';
+    const r2ReportPath = path.join(runsDir, r2RunId, 'report.md');
+    let syncReportWrites = 0;
+    let syncReportRenames = 0;
+    let asyncReportTmpWrites = 0;
+    let asyncReportRenames = 0;
+    const origWriteFileSync = fs.writeFileSync;
+    const origRenameSync = fs.renameSync;
+    const origWriteFile = fsp.writeFile;
+    const origRename = fsp.rename;
+
+    fs.writeFileSync = ((p: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, opts?: fs.WriteFileOptions) => {
+      if (typeof p === 'string' && path.resolve(p).startsWith(path.resolve(r2ReportPath))) {
+        syncReportWrites += 1;
+      }
+      return origWriteFileSync(p, data, opts);
+    }) as typeof fs.writeFileSync;
+    fs.renameSync = ((oldP: fs.PathLike, newP: fs.PathLike) => {
+      if (path.resolve(String(newP)) === path.resolve(r2ReportPath)) {
+        syncReportRenames += 1;
+      }
+      return origRenameSync(oldP, newP);
+    }) as typeof fs.renameSync;
+    fsp.writeFile = (async (p: fs.PathLike, data: unknown, opts?: unknown) => {
+      if (typeof p === 'string' && path.resolve(p).startsWith(`${path.resolve(r2ReportPath)}.`) && p.endsWith('.tmp')) {
+        asyncReportTmpWrites += 1;
+      }
+      return origWriteFile(p as never, data as never, opts as never);
+    }) as typeof fsp.writeFile;
+    fsp.rename = (async (oldP: fs.PathLike, newP: fs.PathLike) => {
+      if (path.resolve(String(newP)) === path.resolve(r2ReportPath)) {
+        asyncReportRenames += 1;
+      }
+      return origRename(oldP, newP);
+    }) as typeof fsp.rename;
+
+    try {
+      const r2Plan = normalizeSingleDispatch({
+        brief: '基于上游报告继续审查',
+        adapter: 'codex-gpt',
+        purpose: 'consult',
+        sourceRunId: r1.runId,
+      });
+      engine.startSingleCase(
+        {
+          requestId: 'req-w3-r2',
+          runId: r2RunId,
+          instanceId: 'sc-managed-w3',
+          projectId: 'proj-w3',
+          projectRoot: dir,
+          frozenCwd: foldPathKey(dir),
+          workspace,
+          title: r2Plan.title,
+          brief: r2Plan.brief,
+          adapter: r2Plan.adapter,
+          purpose: r2Plan.purpose,
+          access: r2Plan.access,
+          canonicalIntent: r2Plan.canonicalIntent,
+        },
+        { ephemeralTriState: 'ephemeral', cwd: dir, cwdRel: '.', sourceRunId: r1.runId },
+      );
+      await waitUntil(() => {
+        const st = store.queryRunStatus(r2RunId)?.status;
+        return st === 'completed' || st === 'failed' || st === 'blocked' || st === 'unknown' || st === 'cancelled';
+      }, 10_000);
+      const r2After = store.queryRunDetail(r2RunId, 'internal_gather');
+      assert.equal(r2After?.status, 'completed', `R2 非预期终态：${JSON.stringify(r2After)}`);
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+      fs.renameSync = origRenameSync;
+      fsp.writeFile = origWriteFile;
+      fsp.rename = origRename;
+    }
+
+    assert.equal(syncReportWrites, 0, '托管 Codex 路径严禁驱动同步写 report.md 或 .tmp');
+    assert.equal(syncReportRenames, 0, '托管 Codex 路径严禁同步改名 report.md');
+    assert.equal(asyncReportTmpWrites, 1, 'report.md 临时文件全程只能异步写入 1 次');
+    assert.equal(asyncReportRenames, 1, 'report.md 全程只能原子落盘 1 次');
+    assert.equal(fs.readFileSync(r2ReportPath, 'utf8'), '托管 Codex 唯一归档报告正文');
+    assert.deepEqual(fs.readdirSync(path.dirname(r2ReportPath)), ['report.md']);
+
+    const r2Ctx = capturedContexts[0]!;
+    assert.equal(r2Ctx.managedReportArchive, true);
+    assert.equal(r2Ctx.runsDir, runsDir, '托管路径必须保留 runsDir 供驱动读取历史来源归档');
+    assert.equal(r2Ctx.sourceRunId, r1.runId, 'CaseEngine 实际派发上下文必须透传 sourceRunId');
+    assert.equal('reportPath' in (driverOutcomes[0]?.result ?? {}), false, '驱动零写盘时不得返回 reportPath');
+
+    // 直接核验托管 R2 执行期间实际经驱动来源解析器读取 R1 report.md 并写入 turn/start 请求正文（非事后手动补入）
+    assert.deepEqual(resolvedSourceRunIds, [r1.runId], '托管 R2 必须实际经驱动 resolveSourceRun 解析 R1');
+    const r2Log = JSON.parse(fs.readFileSync(codexLogPath, 'utf8')) as {
+      readonly paramsByMethod: Readonly<Record<string, readonly unknown[]>>;
+    };
+    const r2TurnStartParams = r2Log.paramsByMethod['turn/start'] ?? [];
+    assert.equal(r2TurnStartParams.length, 1, '托管 R2 必须实际发出 1 次 turn/start 请求');
+    assert.ok(
+      JSON.stringify(r2TurnStartParams[0]).includes('历史来源报告哨兵-WAVE3-OK'),
+      '托管 R2 实际发送的 turn/start 载荷必须包含 R1 历史 report.md 哨兵正文',
+    );
+
+    // 3. Sidecar 写失败（预建 report.md 目录触发 EISDIR）：驱动仍报 completed 且零写盘，Sidecar 结算为 failed/artifact_write_failed 并保 originalStatus/Reason='completed'
+    const r3RunId = 'run-w3-managed-fail';
+    fs.mkdirSync(path.join(runsDir, r3RunId, 'report.md'), { recursive: true });
+    const r3Plan = normalizeSingleDispatch({ brief: '触发 Sidecar 归档失败', adapter: 'codex-gpt', purpose: 'consult' });
+    engine.startSingleCase(
+      {
+        requestId: 'req-w3-r3',
+        runId: r3RunId,
+        instanceId: 'sc-managed-w3',
+        projectId: 'proj-w3',
+        projectRoot: dir,
+        frozenCwd: foldPathKey(dir),
+        workspace,
+        title: r3Plan.title,
+        brief: r3Plan.brief,
+        adapter: r3Plan.adapter,
+        purpose: r3Plan.purpose,
+        access: r3Plan.access,
+        canonicalIntent: r3Plan.canonicalIntent,
+      },
+      { ephemeralTriState: 'ephemeral', cwd: dir, cwdRel: '.' },
+    );
+    await waitUntil(() => store.queryRunStatus(r3RunId)?.status === 'failed', 10_000);
+    assert.equal(driverOutcomes[1]?.status, 'completed', '托管模式下写失败应发生在 Sidecar，而非驱动层');
+    assert.equal('reportPath' in (driverOutcomes[1]?.result ?? {}), false);
+    const r3Detail = store.queryRunDetail(r3RunId, 'internal_gather')!;
+    assert.equal(r3Detail.status, 'failed');
+    assert.equal(r3Detail.reason, 'artifact_write_failed');
+    assert.equal(r3Detail.result?.['originalStatus'], 'completed');
+    assert.equal(r3Detail.result?.['originalReason'], 'completed');
+    assert.deepEqual(fs.readdirSync(path.join(runsDir, r3RunId)), ['report.md']);
   } finally {
     await engine.disposeAll();
     store.close();
