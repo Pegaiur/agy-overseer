@@ -218,6 +218,8 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'open'));
   assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'step'));
 
+  const sampleProjectPath = process.platform === 'win32' ? 'C:\\tmp\\a' : '/tmp/a';
+
   // V6 单轨显式拒收废弃 prompt 别名，仅接受 brief
   assert.throws(
     () => validateDispatchInput({ prompt: 'inspect repo', requestId: 'req-p1' }),
@@ -225,14 +227,19 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   );
   assert.throws(() => validateDispatchInput({ requestId: 'req-p4' }), InvalidParamsError);
   assert.throws(
-    () => validateSubmitWaitInput({ prompt: 'submit via prompt', requestId: 'req-sw-p1', projectPath: '/tmp/a' }),
+    () =>
+      validateSubmitWaitInput({
+        prompt: 'submit via prompt',
+        requestId: 'req-sw-p1',
+        projectPath: sampleProjectPath,
+      }),
     InvalidParamsError,
   );
 
   const swNorm = validateSubmitWaitInput({
     brief: 'submit via brief',
     requestId: 'req-sw-p1',
-    projectPath: '/tmp/a',
+    projectPath: sampleProjectPath,
   });
   assert.equal(swNorm.op, 'dispatch');
   assert.equal(swNorm.payload['brief'], 'submit via brief');
@@ -240,11 +247,11 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   // query projection / projectPath 兼容与冲突拦截（含 projects 紧凑投影）
   const qNorm = validateQueryInput({
     view: 'list',
-    projectPath: '/tmp/a',
+    projectPath: sampleProjectPath,
     projection: 'full',
   });
   assert.equal(qNorm['detail'], 'full');
-  assert.equal(qNorm['projectPath'], '/tmp/a');
+  assert.equal(qNorm['projectPath'], sampleProjectPath);
   assert.equal('projection' in qNorm, false);
 
   const qProjCompact = validateQueryInput({
@@ -272,11 +279,11 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
     InvalidParamsError,
   );
   assert.throws(
-    () => validateQueryInput({ view: 'list', projectPath: '/tmp/a', projectId: 'proj-1' }),
+    () => validateQueryInput({ view: 'list', projectPath: sampleProjectPath, projectId: 'proj-1' }),
     InvalidParamsError,
   );
   assert.throws(
-    () => validateQueryInput({ view: 'status', runId: 'r1', projectPath: '/tmp/a' }),
+    () => validateQueryInput({ view: 'status', runId: 'r1', projectPath: sampleProjectPath }),
     InvalidParamsError,
   );
 
