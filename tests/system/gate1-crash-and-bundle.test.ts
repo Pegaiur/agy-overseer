@@ -1,7 +1,7 @@
 // tests/system/gate1-crash-and-bundle.test.ts — Gate 1 系统测试：真实 Sidecar 进程强杀崩溃恢复 + 仓外零 node_modules 静包全闭环
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,6 +83,64 @@ function killPidForce(pid: number | undefined): void {
     process.kill(pid, 'SIGKILL');
   } catch {
     // 进程已退出
+  }
+}
+
+function killChildForce(child: ChildProcess | undefined): void {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  killPidForce(child.pid);
+}
+
+async function waitForChildExit(
+  child: ChildProcess | undefined,
+  timeoutMs = 2_000,
+): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', finish);
+      child.off('close', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    child.once('exit', finish);
+    child.once('close', finish);
+  });
+}
+
+async function waitForPidExit(pid: number | undefined, timeoutMs = 2_000): Promise<void> {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
+
+async function rmTempDirSafe(dir: string, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RM_CODES.has(code) || Date.now() >= deadline) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
 }
 
@@ -244,7 +302,7 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     }
 
     // 2. 强杀第一个 Sidecar 进程（模拟崩溃，内核自动回收排他互斥锁）
-    killPidForce(proc1.pid);
+    killChildForce(proc1);
     await new Promise<void>((resolve) => {
       if (proc1!.exitCode !== null) return resolve();
       proc1!.once('exit', () => resolve());
@@ -387,10 +445,10 @@ test('Gate 1 接缝 4：真实 Sidecar 进程强杀 -> 重启 recover() 落 unkn
     assert.equal(retryWrite.statusCode, 200);
     assert.equal(retryWrite.body.data.accepted, true);
   } finally {
-    killPidForce(proc1?.pid);
-    killPidForce(proc2?.pid);
-    await new Promise((r) => setTimeout(r, 150));
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    killChildForce(proc1);
+    killChildForce(proc2);
+    await Promise.all([waitForChildExit(proc1, 2_000), waitForChildExit(proc2, 2_000)]);
+    await rmTempDirSafe(dir);
   }
 });
 
@@ -400,6 +458,7 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
   const workspaceDir = path.join(bundleRoot, 'sample-repo');
   fs.mkdirSync(workspaceDir, { recursive: true });
   let sidecarPid: number | undefined;
+  let mcpChild: ChildProcessWithoutNullStreams | undefined;
 
   try {
     execFileSync(
@@ -429,7 +488,7 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
       },
     });
     const mcpEnv = offlineEnv.env;
-    const mcpChild = spawn(
+    mcpChild = spawn(
       process.execPath,
       [runMcpPath, '--profile=next', `--plugin-data=${pluginDataDir}`],
       { cwd: bundleRoot, stdio: ['pipe', 'pipe', 'pipe'], env: mcpEnv },
@@ -532,7 +591,8 @@ test('Gate 1 接缝 8：静态打包产物仓外零 node_modules 启动跑通 di
     }
   } finally {
     killPidForce(sidecarPid);
-    await new Promise((r) => setTimeout(r, 150));
-    fs.rmSync(bundleRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    killChildForce(mcpChild);
+    await Promise.all([waitForPidExit(sidecarPid, 2_000), waitForChildExit(mcpChild, 2_000)]);
+    await rmTempDirSafe(bundleRoot);
   }
 });

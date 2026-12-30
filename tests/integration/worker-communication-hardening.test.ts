@@ -503,22 +503,23 @@ test('Wave 2：真实 HTTP /v1/peer-ask 慢预检受 askDeadlineAt 封顶、客�
     const token = engine.getPeerTokenForTest(parentRunId)!;
     assert.ok(token, '父 Run 必须签发轮内 peer-ask 凭据');
 
-    // A. 慢预检（300ms）叠加总 timeoutMs=400ms：受绝对 askDeadlineAt 封顶（若相加则会 >=700ms），超时返 PEER_TIMEOUT 且不强杀子 Run（Rework-5 迟到归档）
-    probeDelayMs = 300;
+    // A. 慢预检（600ms）叠加总 timeoutMs=1000ms：受绝对 askDeadlineAt 封顶（若相加则会 >=1600ms），超时返 PEER_TIMEOUT 且不强杀子 Run（Rework-5 迟到归档）
+    // 放大基线以同时拉开预检→截止余量（400ms）、Windows CI 调度抖动余量（450ms）与叠加反例间隔（150ms），不削弱“不叠加预检耗时”契约
+    probeDelayMs = 600;
     const t0 = Date.now();
     const slowAsk = postPeerAskRaw(httpHandle.port, {
       parentRunId,
       token,
       to: 'adv1',
       question: 'slow probe check',
-      timeoutMs: 400,
+      timeoutMs: 1000,
     });
     const slowRes = await slowAsk.response;
     const slowElapsed = Date.now() - t0;
     assert.equal(slowRes.status, 504);
     assert.equal((slowRes.json['error'] as Record<string, unknown>)['code'], ERROR_CODES.DEADLINE_EXCEEDED);
     assert.equal((slowRes.json['error'] as Record<string, unknown>)['reason'], 'PEER_TIMEOUT');
-    assert.ok(slowElapsed < 650, `绝对 askDeadlineAt 严禁把 300ms 预检叠加到 400ms 等待外，实测 ${slowElapsed}ms`);
+    assert.ok(slowElapsed < 1450, `绝对 askDeadlineAt 严禁把 600ms 预检叠加到 1000ms 等待外，实测 ${slowElapsed}ms`);
     const adv1ChildId = ((slowRes.json['error'] as Record<string, unknown>)['details'] as Record<string, unknown>)[
       'childRunId'
     ] as string;
