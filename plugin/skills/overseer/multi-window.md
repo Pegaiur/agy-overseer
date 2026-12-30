@@ -11,7 +11,7 @@
 | 查写锁 | `projects(projectPath)`（默认 `full`，勿加 `compact`） | 看 `workspaces[]`：`ownerCaseId`/`writerRunId`/`checkoutRoot`/`kind` |
 | `BUSY` 溯源 | 凭 `error.conflictingCaseIds`（或 `conflictingRunIds` 查 `status`）查 `case_status` | 取 `conversationId`、`activeRuns` 与 `unresolvedRunIds` 协商 |
 | 热刷接管 | 无仓筛选 `projects(includeActivity:true, projection:"compact")`；`activeRuns>0` 查 `list(status:"running", projection:"compact")` | 验 `activeRuns===0`（空闲常驻席不阻重载）；跨版本查 `list(status:"unknown", projection:"full")` 核 `isUnresolvedUnknown` |
-| 跨窗复盘 | `projects(projection:"compact")`（含 `callerConversationId`）→ `case_list`/`workers` → `case_detail`/`artifact` | 逐层只读回溯账本与产物 |
+| 跨窗复盘 | `projects(projection:"compact")`（含 `callerConversationId`）→ `case_list`/`workers` → `case_detail`/`artifact` | 主轴仅逐层查控制面短回执与公开态（免分页读长正文）；符合来源资格的已公开长产物/帖子（盲审须经对应 `gather` 广播）经 `sources[]` 交本窗常驻只读 Worker，同 profile 目标 OVSR 已确认公开日志与 `worktree` 差异由其直读，未排除未广播盲卷或非 OVSR 历史的混合日志禁整卷交付 |
 
 - **选型与软隔离**：查 `projects(projection:"compact", includeWorkers:true)` 选 `profile`，事后按 `executionSummary` 披露实跑档位。严分可发现 / 空闲 / 适合 / 获准：**默认不跨窗续问、借入或退役他窗空闲 `workerId`；经协商借用禁擅传 `keep:false` 变相退役**。
 - **诚实边界**：仅覆同 profile 账本（`next`/`release` 物理隔离）；禁扫非 OVSR 历史；失联不推定让路，`conversationId` 非写锁或强停权。

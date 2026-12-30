@@ -129,6 +129,214 @@ const RULES_SAFEGUARD_CHECKS: readonly {
   },
 ];
 
+const PROHIBITION_PHRASE_RE =
+  /(?:不得|不应|不要|不能|不可|不宜|不准|不允许|不建议|不该|无需|无须|不必|禁止|严禁|拒绝|避免|勿)/;
+const PROHIBITION_TAIL_RE = /(?:不|禁|免)\s*(?:直接|默认|优先|再|整卷|整份|将)?$/;
+const NEGATED_PUBLIC_RE =
+  /(?:未|非|不|尚未|无需|无须|未经|不必|免)\s*(?:要求|需要|限定|限|强制|保证|必须|须|需)?\s*(?:确认\s*(?:是否\s*)?|已\s*)?公开/;
+const NEGATED_OBJECT_CLAUSE_RE =
+  /(?:不得|不应|不要|不能|不可|不宜|不准|不允许|不建议|不该|无需|无须|不必|禁止|严禁|拒绝|避免|勿)\s*(?:将|把|对|直接|再|优先)?|(?:^|[\s，；、、（(])(?:不|禁|免)\s*(?:将|把)/;
+const NEGATED_SOURCE_ELIGIBILITY_RE =
+  /(?:不|未|非|无)\s*(?:符合|具备|满足|限|具|获)?\s*来源资格|来源资格(?:不符|无效|缺失|未确认|未经)/;
+const NEGATED_VIA_CHANNEL_RE =
+  /(?:不得|不应|不要|不能|不可|不宜|不准|不允许|不建议|不该|无需|无须|不必|禁止|严禁|拒绝|避免|勿)\s*(?:直接|再|优先)?\s*(?:经|通过|走)?\s*$|(?<![未非])(?:不|禁|免)\s*(?:直接|再)?\s*(?:经|通过|走)\s*$/;
+const NEGATED_HANDOFF_VERB_RE =
+  /(?:不得|不应|不要|不能|不可|不宜|不准|不允许|不建议|不该|无需|无须|不必|禁止|严禁|拒绝|避免|勿)\s*(?:直接|再|优先|默认)?\s*(?:交接|交予|交给|交付|交|委派|派发|传递|转发)|(?:^|[\s，、])(?:不|禁|免)\s*(?:直接|再|优先|默认)?\s*(?:交接|交予|交给|交付|交|委派|派发|传递|转发)/;
+
+/** 判定片段是否含正向公开资格（拒绝“未公开/未确认公开/非公开/无须确认公开/不符合来源资格”等反转表达）。 */
+export function hasPositivePublicQualification(
+  text: string,
+  options?: { readonly requireConfirmed?: boolean },
+): boolean {
+  if (NEGATED_PUBLIC_RE.test(text) || NEGATED_SOURCE_ELIGIBILITY_RE.test(text)) return false;
+  if (options?.requireConfirmed) {
+    return /(?:已确认公开|确认公开)/.test(text);
+  }
+  return /公开/.test(text);
+}
+
+/** 判定长产物/帖子经 sources[] 交接片段的正向资格、渠道与委派语义（拒绝资格反转与渠道/动作否定）。 */
+export function hasPositiveSourcesHandoff(
+  text: string,
+  options?: {
+    readonly requirePost?: boolean;
+    readonly requireGatherBroadcast?: boolean;
+    readonly requireDelegateToThisWindowReadonly?: boolean;
+  },
+): boolean {
+  const match = text.match(/([^，；。\n]*)长产物([^，；。\n]*?)`?sources\[\]`?([^，；。\n]*)/);
+  if (!match) return false;
+  const beforeArtifact = match[1] ?? '';
+  const beforeSources = match[2] ?? '';
+  const afterSources = (match[3] ?? '').split(/[）；。]/)[0] ?? '';
+
+  if (NEGATED_OBJECT_CLAUSE_RE.test(beforeArtifact) || !hasPositivePublicQualification(beforeArtifact)) {
+    return false;
+  }
+  if (options?.requirePost && !beforeSources.includes('帖子')) return false;
+  const postMatch = beforeSources.match(/([^（(\n]*?)帖子/);
+  if (
+    postMatch &&
+    (NEGATED_PUBLIC_RE.test(postMatch[1] ?? '') ||
+      NEGATED_SOURCE_ELIGIBILITY_RE.test(postMatch[1] ?? ''))
+  ) {
+    return false;
+  }
+  if (options?.requireGatherBroadcast && !hasPositiveGatherBroadcast(beforeSources)) return false;
+
+  const channelPrefix = beforeSources.split(/[（()）]/).pop() ?? beforeSources;
+  if (NEGATED_VIA_CHANNEL_RE.test(channelPrefix)) return false;
+  if (NEGATED_HANDOFF_VERB_RE.test(afterSources)) return false;
+
+  if (options?.requireDelegateToThisWindowReadonly) {
+    return hasPositiveDelegateToWorker(afterSources, {
+      requireThisWindow: true,
+      requireReadonly: true,
+    });
+  }
+  return /(?:交接|交予|交给|交付|交|委派|派发)/.test(afterSources);
+}
+
+/** 判定片段是否含正向“盲审须经 gather 广播”要求（拒绝“无须/无需/不经/未经”等反转）。 */
+export function hasPositiveGatherBroadcast(text: string): boolean {
+  const match = text.match(/盲审([^，；。\n）]*)`?gather`?\s*广播/);
+  if (!match) return false;
+  const between = match[1] ?? '';
+  if (/(?:无须|无需|不必|不经|未经|免经|不用|不得|不应|禁止|严禁|禁|非)/.test(between)) {
+    return false;
+  }
+  return /(?:须|需|必须|应|先)[^，；。\n）]*经/.test(between);
+}
+
+/** 判定片段是否含正向委派至 Worker 语义（拒绝“不得交/不交/禁委派”及跨窗替代）。 */
+export function hasPositiveDelegateToWorker(
+  text: string,
+  options?: { readonly requireThisWindow?: boolean; readonly requireReadonly?: boolean },
+): boolean {
+  const targetPattern = [
+    options?.requireThisWindow ? '本窗[^，；。\\n]*' : '',
+    options?.requireReadonly ? '只读\\s*Worker' : 'Worker',
+  ].join('');
+  const re = new RegExp(`([^，；。\\n]*?)(?:交予|交给|交付|交|委派|派发)([^，；。\\n]*?${targetPattern})`);
+  const match = text.match(re);
+  if (!match) return false;
+  const prefix = match[1] ?? '';
+  if (PROHIBITION_PHRASE_RE.test(prefix) || PROHIBITION_TAIL_RE.test(prefix)) {
+    return false;
+  }
+  if (options?.requireThisWindow && /他窗|跨窗/.test(match[2] ?? '')) {
+    return false;
+  }
+  return true;
+}
+
+/** 判定片段是否含正向“由其/Worker 直读”语义（拒绝“不得/禁/不由其直读”）。 */
+export function hasPositiveWorkerDirectRead(text: string): boolean {
+  const match = text.match(/([^，；。\n]*?)(?:由其|由该\s*Worker|交[^，；。\n]*Worker)([^，；。\n]*?)直读/);
+  if (!match) return false;
+  const beforeActor = match[1] ?? '';
+  const between = match[2] ?? '';
+  return !(
+    PROHIBITION_PHRASE_RE.test(beforeActor) ||
+    PROHIBITION_TAIL_RE.test(beforeActor) ||
+    PROHIBITION_PHRASE_RE.test(between) ||
+    PROHIBITION_TAIL_RE.test(between)
+  );
+}
+
+/** 校验 AGENTS.md 主轴轻量化与常驻调研边界（子句级独立断言，防跨子句掩盖与语义反转）。 */
+function validateRulesLightweightChecks(nextRendered: string): SurfaceViolation[] {
+  const violations: SurfaceViolation[] = [];
+  const lines = nextRendered.split(/\r?\n/);
+
+  const mainSpineLine = lines.find((line) => line.includes('**主轴**')) ?? '';
+  const mainSpineParen = mainSpineLine.match(/（([^）\n]+)）/)?.[1] ?? '';
+  const lightweightClause = mainSpineParen.split('；')[0] ?? '';
+  if (
+    !mainSpineLine.includes('轻量') ||
+    /(?:禁|不得|严禁)[^，；。\n]*直读/.test(lightweightClause) ||
+    !/(?:手册|Skill)[^；。\n]*Schema[^；。\n]*短(?:状态)?回执[^；。\n]*(?:小范围|已知小范围)/.test(
+      lightweightClause,
+    )
+  ) {
+    violations.push({
+      rule: 'rules-main-spine-lightweight-exemption',
+      detail: '主轴行必须保留轻量豁免限定（手册/Schema/短状态回执或短回执/已知小范围）',
+    });
+  }
+  const hasHeavyReadDelegate = mainSpineParen
+    .split(/[；，。]/)
+    .some(
+      (clause) =>
+        /(?:重读|深读)/.test(clause) &&
+        /(?:探索|摸底)/.test(clause) &&
+        hasPositiveDelegateToWorker(clause, { requireReadonly: true }),
+    );
+  if (!hasHeavyReadDelegate) {
+    violations.push({
+      rule: 'rules-main-spine-heavy-read-delegation',
+      detail: '主轴行括注内必须正向规定重读/深读与探索摸底优先交只读 Worker',
+    });
+  }
+  if (!/(?:不按|优先于)[^）；。\n]*(?:定位|目标)[^）；。\n]*(?:改动|修改)/.test(mainSpineParen)) {
+    violations.push({
+      rule: 'rules-main-spine-precedence-no-exemption',
+      detail: '主轴行必须明示不按定位数或改动数豁免',
+    });
+  }
+
+  const persistentLine = lines.find((line) => line.includes('**常驻**')) ?? '';
+  const persistentPos = persistentLine.split('；').find((part) => part.includes('keep:true')) ?? '';
+  if (!/多文件[^；。\n]*(?:调研|摸底|探索)[^；。\n]*keep:true/.test(persistentPos)) {
+    violations.push({
+      rule: 'rules-persistent-multi-file',
+      detail: '常驻行必须独立覆盖多文件调研',
+    });
+  }
+  if (!/全链路[^；。\n]*(?:调研|摸底|探索)[^；。\n]*keep:true/.test(persistentPos)) {
+    violations.push({
+      rule: 'rules-persistent-full-chain',
+      detail: '常驻行必须独立覆盖全链路调研',
+    });
+  }
+  const artifactScope = persistentPos.split(/或同\s*profile/)[0] ?? persistentPos;
+  if (!hasPositiveSourcesHandoff(artifactScope) || !persistentPos.includes('keep:true')) {
+    violations.push({
+      rule: 'rules-persistent-public-artifact-sources',
+      detail: '常驻行必须正向规定符合资格且已公开长产物经 sources[] 交接并触发常驻 keep:true',
+    });
+  }
+  const ovsrLogMatch = persistentPos.match(/同\s*profile([^，；。\n]*)目标\s*OVSR\s*日志/);
+  if (
+    !ovsrLogMatch ||
+    !hasPositivePublicQualification(ovsrLogMatch[1] ?? '', { requireConfirmed: true }) ||
+    !persistentPos.includes('keep:true')
+  ) {
+    violations.push({
+      rule: 'rules-persistent-public-ovsr-log',
+      detail: '常驻行必须正向限定同 profile 已确认公开目标 OVSR 日志',
+    });
+  }
+  if (!/(?:工作树|worktree)\s*差异[^；。\n]*keep:true/.test(persistentPos)) {
+    violations.push({
+      rule: 'rules-persistent-worktree-diff',
+      detail: '常驻行必须独立覆盖工作树差异',
+    });
+  }
+  if (
+    !/(?:未排除|无法排除)[^；。\n]*未广播盲卷[^；。\n]*非\s*OVSR\s*历史[^；。\n]*(?:混合|原始)[^；。\n]*日志[^；。\n]*(?:禁|严禁|不得)[^；。\n]*(?:整卷|整份)[^；。\n]*(?:交|交付|交给|委派)/.test(
+      persistentLine,
+    )
+  ) {
+    violations.push({
+      rule: 'rules-persistent-no-mixed-raw-log',
+      detail: '常驻行必须明确禁止未排除未广播盲卷或非 OVSR 历史的混合日志整卷交 Worker',
+    });
+  }
+
+  return violations;
+}
+
 /** 校验双通道 AGENTS.md 独立通道标识替换与全部非服务端静默红线（防子串掩盖假绿）。 */
 export function validateRulesAgentsGuards(
   nextRendered: string,
@@ -193,6 +401,7 @@ export function validateRulesAgentsGuards(
       violations.push({ rule: check.rule, detail: check.detail });
     }
   }
+  violations.push(...validateRulesLightweightChecks(nextRendered));
   return violations;
 }
 
@@ -412,6 +621,69 @@ const LAYERED_SKILL_SNIPPETS: readonly {
   },
 ];
 
+/** 定向校验 multi-window.md「跨窗复盘」行第 3 列（防删词、资格反转与委派反转假绿）。 */
+function validateMultiWindowCrossReview(multiWindowContent: string): SurfaceViolation[] {
+  const violations: SurfaceViolation[] = [];
+  const crossLine =
+    multiWindowContent
+      .split(/\r?\n/)
+      .find((line) => line.trimStart().startsWith('| 跨窗复盘 |')) ?? '';
+  const guidanceCol = crossLine.split('|').slice(1, -1).map((c) => c.trim())[2] ?? '';
+
+  const spineClause = guidanceCol.split('；')[0] ?? '';
+  if (
+    !/(?:主轴)[^；。\n]*(?:仅|只)[^；。\n]*控制面[^；。\n]*短(?:状态)?回执/.test(spineClause) ||
+    !/(?:免|不|禁)[^；。\n]*(?:分页|长正文)/.test(spineClause) ||
+    /(?:深读|重读|通读|直读)[^（；。\n]*长正文/.test(spineClause)
+  ) {
+    violations.push({
+      rule: 'multi-window-cross-spine-short-only',
+      detail: 'multi-window.md 跨窗复盘行必须限定主轴仅查控制面短回执并免分页读长正文',
+    });
+  }
+
+  if (
+    !hasPositiveSourcesHandoff(guidanceCol, {
+      requirePost: true,
+      requireGatherBroadcast: true,
+      requireDelegateToThisWindowReadonly: true,
+    })
+  ) {
+    violations.push({
+      rule: 'multi-window-cross-sources-handoff',
+      detail:
+        'multi-window.md 跨窗复盘行必须正向规定符合资格的已公开长产物/帖子（盲审须经对应 gather 广播）经 sources[] 交本窗常驻只读 Worker',
+    });
+  }
+
+  const logMatch = guidanceCol.match(
+    /同\s*profile([^，；。\n]*)目标\s*OVSR([^，；。\n]*)日志([^，；。\n]*)`?worktree`?\s*差异([^，；。\n]*)/,
+  );
+  if (
+    !logMatch ||
+    !hasPositivePublicQualification(logMatch[2] ?? '', { requireConfirmed: true }) ||
+    !hasPositiveWorkerDirectRead(logMatch[4] ?? '')
+  ) {
+    violations.push({
+      rule: 'multi-window-cross-public-log-worktree',
+      detail:
+        'multi-window.md 跨窗复盘行必须正向规定同 profile 目标 OVSR 已确认公开日志与 worktree 差异由其直读',
+    });
+  }
+
+  if (
+    !/(?:未排除|无法排除)[^，；。\n]*未广播盲卷[^，；。\n]*非\s*OVSR\s*历史[^，；。\n]*(?:混合|原始)[^，；。\n]*日志[^，；。\n]*(?:禁|严禁|不得)[^，；。\n]*(?:整卷|整份)/.test(
+      guidanceCol,
+    )
+  ) {
+    violations.push({
+      rule: 'multi-window-cross-no-mixed-raw-log',
+      detail: 'multi-window.md 跨窗复盘行必须禁止未排除未广播盲卷或非 OVSR 历史的混合日志整卷交付',
+    });
+  }
+  return violations;
+}
+
 /** 按归属文档分层校验主入口与各专题文档的核心能力要点与隔离红线。 */
 export function validateLayeredSkillDocs(
   docContents: ReadonlyMap<string, string>,
@@ -437,6 +709,10 @@ export function validateLayeredSkillDocs(
         });
       }
     }
+  }
+  const multiWindowText = docContents.get('skills/overseer/multi-window.md');
+  if (multiWindowText !== undefined) {
+    violations.push(...validateMultiWindowCrossReview(multiWindowText));
   }
   return violations;
 }

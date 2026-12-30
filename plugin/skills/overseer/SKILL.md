@@ -12,11 +12,11 @@ description: OVSR V6 单主轴协作、常驻探索、动态房间、盲审返�
 | [ops-and-params.md](./ops-and-params.md) | 热刷/跨版本接管预检与回退提示、`BUSY` 溯源、`write_uncertain` 核实流、`unknown` 停稳与 `release`、`workspace.reuse`、Codex `ephemeral`、`mode` 三层、5 态等待与 `step` 边角语义 |
 
 ## 1. 四层协作意图速查（最短调用路径）
-遵循**单 OVSR 主轴对人负责**：**L1 就地做**、**L2 本窗派发 Worker/动态房间**（优先室内）、**L3 授权派生平级支线**、**L4 人类明示改责才移交**。拿不准再问；严分 `profile`（槽位）、`workerId`（`wrk-<uuid>`）与 `memberId`（房内席位）。
+遵循**单 OVSR 主轴对人负责**并保轻量：**L1 就地做**（限自身 `SKILL.md`/专题、MCP Schema、空闲席与短状态回执，及已知小范围定位/改动，不含长 `artifact`/帖子分页）、**L2 本窗派发 Worker/动态房间**（优先室内；按阅读目的与范围，多文件/全链路摸底与重读审计优先于定位数或最终改动数，默认交本窗常驻只读 Worker；因禁递归调 `overseer_*`，符合来源资格的已公开长产物/帖子经 `sources[]` 交接，本地代码、隔离 `worktree` 差异与同 profile 已确认公开目标 OVSR 日志由其直读，未排除未广播盲卷或非 OVSR 历史的混合日志禁整卷交付）、**L3 授权派生平级支线**、**L4 人类明示改责才移交**。拿不准再问；严分 `profile`（槽位）、`workerId`（`wrk-<uuid>`）与 `memberId`（房内席位）。
 
 | 协作意图 | 推荐最短调用 | 核心要点 |
 | :--- | :--- | :--- |
-| 常驻探索 / 显式查询（查询默认首推） | `overseer_submit_wait({ requestId, brief, profile, purpose:"research", keep:true, projectPath })` | 优先 `view:"workers"` 复用本会话同仓只读空闲席（核 `access:"read"`），无则主动 `keep:true`（无预算池）；`profile:"worker"` 查代码必传 `purpose:"research"`（否则默认可写）；按 `workerId` 续问**禁传 `projectPath`/`profile`**（省 `keep` 不退役，`keep:false` 干净终态后退役），阶段末 `overseer_dispatch({ action:"retire", requestId, workerId })` |
+| 常驻探索 / 多文件调研 / 重读审计 / 显式查询（默认首推） | `overseer_submit_wait({ requestId, brief, profile, purpose:"research", keep:true, projectPath })` | 优先 `view:"workers"` 复用本会话同仓只读空闲席（核 `access:"read"`），无则主动 `keep:true`（无预算池）；`profile:"worker"` 查代码必传 `purpose:"research"`（否则默认可写）；按 `workerId` 续问**禁传 `projectPath`/`profile`**（省 `keep` 不退役，`keep:false` 干净终态后退役），阶段末 `overseer_dispatch({ action:"retire", requestId, workerId })` |
 | 单发一次性任务 | `overseer_submit_wait({ requestId, brief, profile, purpose, projectPath })` | 默认 `keep:false`（干净完成自动退役保工件），仅用于一次性写改、独立复核或用完即弃杂活 |
 | 动态调席 / 借入顾问 | `overseer_submit_wait({ action:"step", requestId, caseId, expectedRevision, addMembers:[{ id, role:"advisor", access:"read", workerId:"wrk-..." }] })` | 借入常驻席当公开席或 `advisor` 免带话（非 `round_robin` 房提问席须显式配 `canAsk`）；按需 `addMembers`/`removeMembers` 扩缩，长任务留 `waiting` 复用（仅含有效评审广播的 `verify_loop` 可走 `step(next:"rework")`） |
 | 多席收集 / 独立盲审 | `overseer_submit_wait({ action:"open", requestId, brief, blind:true, projectPath, members })` | 省略 `policy` 为一次收集（`blind:true` 广播前隔离）；缺卷可同房 `step` 补跑、局部 `publish:true` 或 `blind:true` 开 Q2 |
