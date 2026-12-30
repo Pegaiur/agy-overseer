@@ -42,6 +42,32 @@ export function nonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const INDENTED_FENCE_START_RE = /^(?: {4,}| {0,3}\t)[ \t]*(`{3,}|~{3,})/;
+
+/**
+ * 裁剪 Codex 终稿边界（默认保持原 `.trim()` 契约，含剥离前导 BOM 等空白与尾部空白）；
+ * 仅当首条非空行以 >=4 列缩进（4+ 空格或含 Tab 组合）直接起手围栏（``` 或 ~~~）时保留该行缩进，
+ * 防止首行缩进示例围栏在后续扫描/解析前被误升为顶层未闭合围栏并吞没真实尾部动作。
+ */
+export function trimCodexReportEdges(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return '';
+  const noLeadingBomOrBlank = value
+    .replace(/^(?:\uFEFF|[ \t]*\r?\n)+/, '')
+    .trimEnd();
+  const firstLine = noLeadingBomOrBlank.split(/\r?\n/, 1)[0] ?? '';
+  if (INDENTED_FENCE_START_RE.test(firstLine)) {
+    return noLeadingBomOrBlank;
+  }
+  return trimmed;
+}
+
+export function nonEmptyReportString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = trimCodexReportEdges(value);
+  return normalized.length > 0 ? normalized : null;
+}
+
 export function extractThreadObject(raw: unknown): Record<string, unknown> | null {
   const root = asRecord(raw);
   if (!root) return null;
@@ -306,18 +332,18 @@ export function collectCodexFinalReport(
   if (hasAnyPhase) {
     const finals = ordered
       .filter((item) => isFinalAnswerPhase(item.phase))
-      .map((item) => item.text.trim())
+      .map((item) => trimCodexReportEdges(item.text))
       .filter((t) => t.length > 0);
-    return finals.join('\n\n').trim();
+    return trimCodexReportEdges(finals.join('\n\n'));
   }
 
   const texts = ordered
-    .map((item) => item.text.trim())
+    .map((item) => trimCodexReportEdges(item.text))
     .filter((t) => t.length > 0);
   if (texts.length > 0) {
-    return texts.join('\n\n').trim();
+    return trimCodexReportEdges(texts.join('\n\n'));
   }
-  return nonEmptyString(fallbackOutputText) ?? '';
+  return nonEmptyReportString(fallbackOutputText) ?? '';
 }
 
 export function extractTurnOutcomeFromThread(
@@ -372,7 +398,7 @@ export function extractTurnOutcomeFromThread(
     });
   }
   const fallbackText =
-    nonEmptyString(target['outputText']) ?? nonEmptyString(target['finalText']) ?? null;
+    nonEmptyReportString(target['outputText']) ?? nonEmptyReportString(target['finalText']) ?? null;
   const finalText = collectCodexFinalReport(items, fallbackText);
 
   return {

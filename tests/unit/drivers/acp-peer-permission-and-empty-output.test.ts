@@ -7,6 +7,7 @@ import {
   MAX_TOOL_EVENTS,
   arbitrateAcpOutcome,
   matchNarrowPermissionApproval,
+  selectAcpSummarySource,
   startAcpLifecycle,
   upsertToolCallMeta,
   type AcpToolCallMeta,
@@ -526,4 +527,112 @@ test('Wave 1.3 ACP 空回仲裁：读轮空回落 failed/empty_output 并保留 
   assert.equal(emptyReadOut.reason, 'empty_output');
   assert.equal(emptyReadOut.result?.['originalStatus'], 'completed');
   assert.equal(emptyReadOut.result?.['originalReason'], 'end_turn');
+});
+
+test('ACP 纯顶层 ovsr-action 围栏边界：绝不回落原始围栏，保持 completed 与单步/多步既有契约', () => {
+  const pureFences = [
+    '```ovsr-action\n{"action":"complete"}\n```',
+    '~~~ovsr-action\n{"action":"complete"}\n~~~',
+    '  ````OVSR-ACTION\n{"action":"complete"}\n````',
+  ];
+
+  // 1. 单步纯围栏：selectAcpSummarySource 返回空串，arbitrateAcpOutcome 保 completed 且 summary/preview 均不透出围栏
+  for (const fence of pureFences) {
+    assert.equal(selectAcpSummarySource(fence), '');
+    assert.equal(selectAcpSummarySource(fence, fence), '');
+    assert.equal(selectAcpSummarySource(fence, '   \n'), '');
+
+    const out = arbitrateAcpOutcome({
+      promptWriteState: 'confirmed',
+      firstStopCause: null,
+      endTurnReceived: true,
+      promptStopReason: 'end_turn',
+      promptError: null,
+      deliveryUnconfirmed: false,
+      blockedReason: null,
+      stopEvidence: SETTLED_EV,
+      reportText: fence,
+      bindingPatch: {},
+    });
+    assert.equal(out.status, 'completed');
+    assert.equal(out.reason, 'end_turn');
+    assert.equal(out.reportText, fence);
+    assert.equal(out.summary, undefined);
+    assert.equal(out.preview, undefined);
+  }
+
+  // 2. 单步纯正文不额外设置 preview；多步纯围栏末段回落全文剥离结果
+  const plainOut = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: true,
+    promptStopReason: 'end_turn',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: SETTLED_EV,
+    reportText: '单步纯正文',
+    bindingPatch: {},
+  });
+  assert.equal(plainOut.summary, '单步纯正文');
+  assert.equal(plainOut.preview, undefined);
+
+  const bodyWithFence = '正文结论\n\n```ovsr-action\n{"action":"complete"}\n```';
+  assert.equal(selectAcpSummarySource(bodyWithFence, pureFences[0]), '正文结论');
+  const bodyWithFenceOut = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: true,
+    promptStopReason: 'end_turn',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: SETTLED_EV,
+    reportText: bodyWithFence,
+    bindingPatch: {},
+  });
+  assert.equal(bodyWithFenceOut.summary, '正文结论');
+  assert.equal(bodyWithFenceOut.preview, '正文结论');
+  assert.equal(bodyWithFenceOut.reportText, bodyWithFence);
+
+  // 3. 工具调用分段落在开围栏与 JSON 正文之间：纯围栏报告绝不泄漏 JSON/闭围栏，混合报告回落前置正文，相邻真实收尾正文仍优先
+  const splitPureReport = '```ovsr-action\n{"action":"complete"}\n```';
+  const splitPureTail = '{"action":"complete"}\n```';
+  assert.equal(selectAcpSummarySource(splitPureReport, splitPureTail), '');
+  const splitPureOut = arbitrateAcpOutcome({
+    promptWriteState: 'confirmed',
+    firstStopCause: null,
+    endTurnReceived: true,
+    promptStopReason: 'end_turn',
+    promptError: null,
+    deliveryUnconfirmed: false,
+    blockedReason: null,
+    stopEvidence: SETTLED_EV,
+    reportText: splitPureReport,
+    finalSegmentText: splitPureTail,
+    bindingPatch: {},
+  });
+  assert.equal(splitPureOut.status, 'completed');
+  assert.equal(splitPureOut.reason, 'end_turn');
+  assert.equal(splitPureOut.reportText, splitPureReport);
+  assert.equal(splitPureOut.summary, undefined);
+  assert.equal(splitPureOut.preview, undefined);
+
+  const splitMixedReport = '```ts\nconst a = 1;\n```\n\n```ovsr-action\n{"action":"complete"}\n```';
+  assert.equal(selectAcpSummarySource(splitMixedReport, splitPureTail), '```ts\nconst a = 1;\n```');
+  assert.equal(selectAcpSummarySource(splitMixedReport, '```'), '```ts\nconst a = 1;\n```');
+
+  const genuineTailReport = '前置进度\n\n最终收尾结论\n\n```ovsr-action\n{"action":"complete"}\n```';
+  const genuineTailSegment = '最终收尾结论\n\n```ovsr-action\n{"action":"complete"}\n```';
+  assert.equal(selectAcpSummarySource(genuineTailReport, genuineTailSegment), '最终收尾结论');
+
+  // 4. 普通代码块与嵌套示例（四反引号、列表项、4 空格、引用块）完整保留
+  const nestedExample = [
+    '```ts\nexport const x = 1;\n```',
+    '````markdown\n```ovsr-action\n{"action":"complete"}\n```\n````',
+    '- 项：\n  ```ovsr-action\n  {"action":"complete"}\n  ```',
+    '    ```ovsr-action\n    {"action":"complete"}\n    ```',
+    '> ```ovsr-action\n> {"action":"complete"}\n> ```',
+  ].join('\n\n');
+  assert.equal(selectAcpSummarySource(`${nestedExample}\n\n${pureFences[0]}`), nestedExample);
 });

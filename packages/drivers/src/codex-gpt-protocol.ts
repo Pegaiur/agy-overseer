@@ -5,6 +5,7 @@ import {
   DEFAULT_MAX_TOTAL_INTERACTION_DENIALS,
   decodeCodexSandboxValue,
   normalizeCodexSandboxMode,
+  stripTopLevelOvsrActionFences,
   type CodexSandboxDetail,
   type ConfigDiagnosticsSnapshot,
   type DecodedCodexSandbox,
@@ -29,8 +30,10 @@ import {
   isCodexInteractiveMethod,
   isCodexThreadBusy,
   mergeCodexAgentItem,
+  nonEmptyReportString,
   nonEmptyString,
   parseAgentItemRecord,
+  trimCodexReportEdges,
   type CodexAgentItemRecord,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
@@ -56,8 +59,10 @@ export {
   isCodexInteractiveMethod,
   isCodexThreadBusy,
   mergeCodexAgentItem,
+  nonEmptyReportString,
   nonEmptyString,
   parseAgentItemRecord,
+  trimCodexReportEdges,
   type CodexAgentItemRecord,
   type CodexContinuityCheckResult,
   type CodexExtractedTurnOutcome,
@@ -526,10 +531,12 @@ export function clipReconcileExcerptUtf8(
 ): { readonly excerpt: string; readonly truncated: boolean; readonly preview: string } {
   const trimmed = text.trim();
   const clipped = truncateUtf8Safe(trimmed, maxBytes);
+  // 须对未 trim 的原始文本执行围栏扫描，防止首行 4 空格缩进示例被误升为顶层未闭合围栏
+  const previewSource = stripTopLevelOvsrActionFences(text);
   return {
     excerpt: clipped.text,
     truncated: clipped.truncated,
-    preview: trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS),
+    preview: previewSource.slice(0, CODEX_PREVIEW_MAX_CHARS),
   };
 }
 

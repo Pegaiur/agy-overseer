@@ -314,6 +314,7 @@ export {
   createOvsrActionScanner,
   parseOvsrAction,
   stripTopLevelOvsrActionFences,
+  stripTopLevelOvsrActionTail,
   utf8ByteLength,
   validateActionForStage,
   validateOvsrActionObject,

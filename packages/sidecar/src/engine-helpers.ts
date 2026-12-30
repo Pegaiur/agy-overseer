@@ -27,18 +27,13 @@ import type { StoreHandle } from '@ovsr/store';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
 import {
   DIAGNOSTIC_MESSAGE_MAX_CHARS,
-  SETTLEMENT_REPORT_PREVIEW_LIMIT,
-  SETTLEMENT_SUMMARY_PREVIEW_LIMIT,
   buildEarlyExitSettlementInput,
   isUnstartedBoundRun,
   mergeStopEvidence,
   resolveOutcomeSettlement,
   sanitizeDiagnosticMessage,
-  truncateSettlementText,
 } from './settlement-diagnostics.ts';
 
-export const SUMMARY_PREVIEW_LIMIT = SETTLEMENT_SUMMARY_PREVIEW_LIMIT;
-export const REPORT_PREVIEW_LIMIT = SETTLEMENT_REPORT_PREVIEW_LIMIT;
 export const STOP_SETTLEMENT_WAIT_MS = 500;
 export const SHUTDOWN_SIGNAL_WAIT_MS = 200;
 
@@ -87,10 +82,6 @@ export interface MultiSettlementExtras {
   readonly rawReport: string | undefined;
   readonly fallbackToolEvents?: readonly Readonly<Record<string, unknown>>[];
   readonly fallbackLiveness?: RunLiveness;
-}
-
-export function truncateText(text: string | undefined, maxChars: number): string | undefined {
-  return truncateSettlementText(text, maxChars);
 }
 
 export function isValidDriverHandle(value: unknown): value is DriverRunHandlePort {

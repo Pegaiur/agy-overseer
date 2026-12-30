@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   mergeRunLiveness,
   resolveUnsettledStopReason,
+  stripTopLevelOvsrActionFences,
   type DriverRunOutcomePort,
   type InteractionBreakerLimitKind,
   type InteractionSummary,
@@ -20,6 +21,7 @@ import {
   extractThreadIdFromPayload,
   extractTurnOutcomeFromThread,
   nonEmptyString,
+  trimCodexReportEdges,
   type CodexAgentItemRecord,
 } from './codex-gpt-protocol.ts';
 
@@ -67,9 +69,13 @@ export function buildCodexCompletedOutcome(params: {
   readonly bindingPatch: Record<string, unknown>;
   readonly platform?: NodeJS.Platform;
 }): DriverRunOutcomePort {
-  const trimmed = params.reportText.trim();
-  const preview = trimmed.slice(0, CODEX_PREVIEW_MAX_CHARS);
-  const bytes = Buffer.byteLength(trimmed, 'utf8');
+  const reportContent = trimCodexReportEdges(params.reportText);
+  // 保留首行水平缩进以对齐 report.md、reportText 动作解析与顶层围栏剥离口径
+  const stripped = stripTopLevelOvsrActionFences(reportContent);
+  const resultPreview = stripped.slice(0, CODEX_PREVIEW_MAX_CHARS);
+  const summary = resultPreview || undefined;
+  const preview = stripped.length > 0 ? stripped : undefined;
+  const bytes = Buffer.byteLength(reportContent, 'utf8');
   const evidence: Record<string, unknown>[] = [];
   if (!params.effectiveEphemeral && params.threadId) {
     evidence.push({ kind: 'codex_thread', uri: `codex://threads/${params.threadId}` });
@@ -94,17 +100,18 @@ export function buildCodexCompletedOutcome(params: {
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
-      fs.writeFileSync(reportPath, trimmed, 'utf8');
+      fs.writeFileSync(reportPath, reportContent, 'utf8');
     } catch (err) {
       return {
         status: 'failed',
         reason: 'artifact_write_failed',
         message: `远端已完成，但本地写入 Codex 报告（report.md）失败：${err instanceof Error ? err.message : String(err)}`,
+        ...(preview !== undefined ? { preview } : {}),
         endTurnReceived: true,
         bindingPatch: params.bindingPatch,
         result: {
           bytes,
-          preview,
+          preview: resultPreview,
           evidence,
           originalStatus: 'completed',
           originalReason: 'completed',
@@ -116,13 +123,14 @@ export function buildCodexCompletedOutcome(params: {
   return {
     status: 'completed',
     reason: 'completed',
-    reportText: trimmed,
-    summary: preview || undefined,
+    reportText: reportContent,
+    summary,
+    ...(preview !== undefined ? { preview } : {}),
     endTurnReceived: true,
     bindingPatch: params.bindingPatch,
     result: {
       bytes,
-      preview,
+      preview: resultPreview,
       ...(reportPath ? { reportPath } : {}),
       evidence,
     },

@@ -35,14 +35,12 @@ import {
   resolveRunThreadTitle,
   type LaunchRunRequest,
 } from './dispatch-parse.ts';
-import {
-  REPORT_PREVIEW_LIMIT,
-  SUMMARY_PREVIEW_LIMIT,
-  buildSettlementSignalTasks,
-  truncateText,
-} from './engine-helpers.ts';
+import { buildSettlementSignalTasks } from './engine-helpers.ts';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
-import { resolveOutcomeSettlement } from './settlement-diagnostics.ts';
+import {
+  resolveOutcomeSettlement,
+  resolveSettlementPreviews,
+} from './settlement-diagnostics.ts';
 import {
   executeSettlementWithGuard,
   type UnresolvedSettlementFaultTracker,
@@ -300,8 +298,11 @@ export async function settleMultiMemberRun(params: {
     settlementRetryBackoffMs,
   } = params;
 
-  const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
-  const preview = truncateText(outcome.preview ?? rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
+  const { summary, preview } = resolveSettlementPreviews({
+    summary: outcome.summary,
+    preview: outcome.preview,
+    rawReport,
+  });
 
   let knownInlineParentRunId: string | null = null;
   const guardRes = await executeSettlementWithGuard<{
