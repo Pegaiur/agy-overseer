@@ -104,11 +104,11 @@
 > - **判据 C（真实子进程强杀清理 / stdout 排空与流式 UTF-8 缺口）**：在 `tests/integration/` 中 `spawn` 真实 OS 子进程且强杀/退出清理未守 `signalCode`、缺 `finally` 等待或在 `exit` 早于 `stdout` 排空时读回包，或存在逐块 `chunk.toString('utf8')` 行解析。
 > - **排除说明**：纯内存/FakeDriver 且 `waitUntil` 已诚实抛错的用例（如 `debt-audit-r2-regressions.test.ts`、`worker-communication-hardening.test.ts`、`wave2-3-drivers-hardening.test.ts` 等；后者已通过 Wave 2 的 `in-process-child.ts` 自动获得 UTF-8 流式保护）本波不盲扫，留待日后触达即迁。
 
-- [ ] **W3-1 `tests/integration/capability-aware-images.test.ts` 剩余 2 处缺口收口**：
+- [x] **W3-1 `tests/integration/capability-aware-images.test.ts` 剩余 2 处缺口收口**：
   - `L47` 本地 `makeTempDir` 改用 `makeRealTempDir`；
   - `L658` 第 3 处 `new SidecarService({ engine, store, drivers })` 补注 `probeWorkspaceFn: stubNonGitProbeWorkspace`（与 `L176`/`L412` 一致，消除并发回归下重复拉起真实 `git.exe` 的抖动）；
   - `L51` 本地 `waitUntil` 与 `L274`/`L499`/`L575`/`L742` 清理统一复用 `test-wait.ts` 与 `rmTempDirSafe`。
-- [ ] **W3-2 全仓 `tests/` 全部 6 处环境变量大小写敏感读收口**：
+- [x] **W3-2 全仓 `tests/` 全部 6 处环境变量大小写敏感读收口**：
   - `tests/integration/gate2-r3-regressions.test.ts:76`、`tests/integration/gate2-rework-regressions.test.ts:60`、`tests/integration/gate2-sidecar-drivers.test.ts:46`：三处本地 `withPrependedPath` 全部改用 `tests/support/test-env.ts#withPrependedPathEnv`（消除仅查 `PATH`/`Path` 及双写重复键问题）；
   - `tests/integration/w2a-rework-regressions.test.ts:363` 与 `tests/integration/w4a-codex-gpt.test.ts:111`：改用 `getEnvCaseInsensitive(process.env, 'PATH')`（并在 `w2a-rework-regressions.test.ts` 中通过 `setEnvCaseInsensitive` 构造子进程 env，避免 `...process.env` 与 `PATH` 键大小写碰撞）；
   - `tests/support/fake-hermes-acp.ts:52`：内联零依赖 `getEnvCi(key)`（严格维持 CLI 桩仅依赖 `node:*`）读取 `USERPROFILE`（及同块 `HOME`/`HERMES_HOME`/`PLUGIN_DATA` 等键），避免 Windows `UserProfile` 大小写变体漏读。

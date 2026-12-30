@@ -14,6 +14,7 @@ import {
   matchDesktopProject,
   reconcileCodexRun,
 } from '@ovsr/drivers';
+import { getEnvCaseInsensitive } from '../support/test-env.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CODEX_SCRIPT = path.resolve(__dirname, '..', 'support', 'fake-codex-server.ts');
@@ -108,7 +109,7 @@ test('codex-gpt 严格 6 步投递序：beforeSend 无 turnId、started 仅凭 R
             }
           : null,
       baseEnv: {
-        PATH: process.env['PATH'] ?? '',
+        PATH: getEnvCaseInsensitive(process.env, 'PATH') ?? '',
         ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf',
         PLUGIN_DATA: 'secret-plugin-data',
         KEEP_ME: 'ok-val',
