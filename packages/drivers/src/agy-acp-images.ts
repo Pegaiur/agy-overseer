@@ -2,10 +2,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  BeforeImageEvidence,
-  ImageAttachmentSpec,
+import {
+  ContractError,
+  type BeforeImageEvidence,
+  type ImageAttachmentSpec,
 } from '@ovsr/protocol';
+import { assertSafeLocalPath, realpathSafe, type RealpathResolver } from '@ovsr/platform';
 import { AcpSessionError } from './acp-session.ts';
 import type { AcpPromptContentBlock } from './acp-lifecycle.ts';
 
@@ -102,17 +104,38 @@ function readSingleImageFile(resolvedPath: string): Buffer {
   }
 }
 
+export interface ValidateAndLoadAgyImagesOptions {
+  readonly resolveReal?: RealpathResolver;
+}
+
+function assertSafeImagePath(candidatePath: string, stageLabel: string): void {
+  try {
+    assertSafeLocalPath(candidatePath, { fieldName: stageLabel });
+  } catch (err) {
+    if (err instanceof ContractError) {
+      throw new AcpSessionError('invalid_image', err.message, err);
+    }
+    throw new AcpSessionError(
+      'invalid_image',
+      `图片路径未通过本地安全校验（${stageLabel}）：${candidatePath}`,
+      err,
+    );
+  }
+}
+
 /**
  * 校验并加载 AGY ACP 图片附件：
  * - 非空时必须满足 initialize.agentCapabilities.promptCapabilities.image === true，否则抛 image_unsupported；
  * - 限制 0–4 张、普通文件非空、单张 <= 5 MiB、总计 <= 12 MiB、仅 PNG/JPEG 魔数且声明 MIME 一致；
- * - 相对路径基于实际执行的 workspaceDir，允许外部绝对路径及硬链接；
+ * - 相对路径锚定 realpathSafe(workspaceDir)，并在原始 rawPath、解析路径与 realpathSafe 后均执行 UNC / 设备路径 / NTFS ADS 守卫；
+ * - 保留合法外部绝对路径、本地符号链接与硬链接图片正常加载；
  * - 返回 raw base64 图片块（无 data URI）与 before 图片证据。
  */
 export function validateAndLoadAgyImages(
   specs: readonly ImageAttachmentSpec[],
   workspaceDir: string,
   promptCapabilities: Readonly<Record<string, unknown>>,
+  options: ValidateAndLoadAgyImagesOptions = {},
 ): LoadedImagesResult {
   if (specs.length === 0) {
     return { blocks: [], beforeImages: [] };
@@ -132,6 +155,17 @@ export function validateAndLoadAgyImages(
     );
   }
 
+  const { resolveReal } = options;
+  let cachedRealWorkspaceDir: string | null = null;
+  const getSafeRealWorkspaceDir = (): string => {
+    if (cachedRealWorkspaceDir !== null) return cachedRealWorkspaceDir;
+    assertSafeImagePath(workspaceDir, 'workspaceDir');
+    const realWs = realpathSafe(workspaceDir, resolveReal);
+    assertSafeImagePath(realWs, 'workspaceDir');
+    cachedRealWorkspaceDir = realWs;
+    return realWs;
+  };
+
   const blocks: AcpPromptContentBlock[] = [];
   const beforeImages: BeforeImageEvidence[] = [];
   let totalBytes = 0;
@@ -148,11 +182,24 @@ export function validateAndLoadAgyImages(
       throw new AcpSessionError('invalid_image', `第 ${i + 1} 张图片缺少有效路径。`);
     }
 
+    assertSafeImagePath(rawPath, 'imagePath');
+
+    if (/^[A-Za-z]:(?![\\/])/.test(rawPath)) {
+      throw new AcpSessionError(
+        'invalid_image',
+        `图片路径不合法（禁止跨盘/驱动器相对路径）：${rawPath}`,
+      );
+    }
+
     const resolvedPath = path.isAbsolute(rawPath)
       ? path.resolve(rawPath)
-      : path.resolve(workspaceDir, rawPath);
+      : path.resolve(getSafeRealWorkspaceDir(), rawPath);
+    assertSafeImagePath(resolvedPath, 'resolvedImagePath');
 
-    const buf = readSingleImageFile(resolvedPath);
+    const realPath = realpathSafe(resolvedPath, resolveReal);
+    assertSafeImagePath(realPath, 'realImagePath');
+
+    const buf = readSingleImageFile(realPath);
     totalBytes += buf.length;
     if (totalBytes > MAX_TOTAL_IMAGE_BYTES) {
       throw new AcpSessionError(
@@ -165,7 +212,7 @@ export function validateAndLoadAgyImages(
     if (!detectedMime) {
       throw new AcpSessionError(
         'invalid_image',
-        `仅支持 PNG/JPEG 魔数图片，文件格式不合规：${resolvedPath}`,
+        `仅支持 PNG/JPEG 魔数图片，文件格式不合规：${realPath}`,
       );
     }
 
@@ -174,7 +221,7 @@ export function validateAndLoadAgyImages(
       if (declared !== detectedMime) {
         throw new AcpSessionError(
           'invalid_image',
-          `图片声明 MIME（${declared}）与魔数检测（${detectedMime}）不一致：${resolvedPath}`,
+          `图片声明 MIME（${declared}）与魔数检测（${detectedMime}）不一致：${realPath}`,
         );
       }
     }
@@ -193,7 +240,7 @@ export function validateAndLoadAgyImages(
     beforeImages.push({
       assetId,
       mimeType: detectedMime,
-      path: resolvedPath,
+      path: realPath,
       bytes: buf.length,
       data: new Uint8Array(buf),
     });

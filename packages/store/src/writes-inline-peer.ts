@@ -4,11 +4,19 @@ import crypto from 'node:crypto';
 import {
   ContractError, ERROR_CODES,
   type CaseTemplate, type ProtocolTurnContext,
-  type RunAccess, type TurnStage,
+  type RunAccess, type TurnStage, type WorkspaceKind,
 } from '@ovsr/protocol';
+import type { RealpathResolver } from '@ovsr/platform';
 import { parseJsonArray, runImmediateTransaction, type SqliteDatabaseLike } from './db-types.ts';
 import { checkSessionAndMemoryConflicts, normalizeMemoryResourceKey, normalizeSessionResourceKey } from './session-keys.ts';
 import { buildBlindVisibilityContext } from './visibility.ts';
+import {
+  extractRunExpectedLockedCheckout,
+  preResolveWorkspaceAliasesRead,
+  resolveExpectedLockedCheckoutInTx,
+  type FrozenPhysicalCheckout,
+  type MatchedWorkspaceRow,
+} from './workspace-lookup.ts';
 import {
   assertTargetMembersNotBusy,
   insertRunRow,
@@ -34,6 +42,7 @@ export interface ReserveInlinePeerAskInput {
   readonly parentCycle?: number;
   readonly sessionKey?: string | null;
   readonly memoryKey?: string | null;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -54,12 +63,25 @@ export function reserveInlinePeerAskTx(
   input: ReserveInlinePeerAskInput,
 ): ReserveInlinePeerAskResult {
   const now = input.now ?? new Date().toISOString();
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    ...(input.workspaceId ? { workspaceIds: [input.workspaceId] } : {}),
+    resolveReal: input.resolveReal,
+  });
 
   return runImmediateTransaction(db, () => {
     const parent = db
-      .prepare(`SELECT id, case_id, segment, instance_id, status, access FROM runs WHERE id = ?`)
+      .prepare(`SELECT id, case_id, segment, instance_id, status, access, workspace_id, input_json FROM runs WHERE id = ?`)
       .get(input.parentRunId) as
-      | { id: string; case_id: string; segment: number; instance_id: string; status: string; access: RunAccess }
+      | {
+          id: string;
+          case_id: string;
+          segment: number;
+          instance_id: string;
+          status: string;
+          access: RunAccess;
+          workspace_id: string | null;
+          input_json: string;
+        }
       | undefined;
 
     if (!parent || parent.case_id !== input.caseId) {
@@ -196,6 +218,29 @@ export function reserveInlinePeerAskTx(
       originRunId: input.parentRunId,
       ...(input.parentCycle !== undefined ? { cycle: input.parentCycle } : {}),
     };
+    let expectedLockedCheckout: FrozenPhysicalCheckout | undefined;
+    if (input.workspaceId) {
+      const wsRow = db
+        .prepare(
+          `SELECT id, kind, checkout_key, checkout_root, owner_case_id, writer_run_id, lifecycle_json
+           FROM workspaces WHERE id = ?`,
+        )
+        .get(input.workspaceId) as (MatchedWorkspaceRow & { readonly kind: WorkspaceKind }) | undefined;
+      if (wsRow) {
+        const parentFrozen =
+          parent.workspace_id === input.workspaceId
+            ? extractRunExpectedLockedCheckout(parent.input_json)
+            : null;
+        expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+          workspaceRow: wsRow,
+          workspaceKind: wsRow.kind,
+          currentCaseId: caseRow.id,
+          preResolved,
+          fallbackFrozen: parentFrozen,
+        });
+      }
+    }
+
     const isCodexInline = input.toAdapter === 'codex-gpt';
     const childInput = {
       inlinePeerAsk: true,
@@ -209,6 +254,7 @@ export function reserveInlinePeerAskTx(
       originAccess: parent.access,
       ...(isCodexInline ? { ephemeral: true } : {}),
       turnContext,
+      ...(expectedLockedCheckout ? { expectedLockedCheckout } : {}),
     };
     const inlineExecJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, input.toMemberId, undefined, {
       membersJson: caseRow.members_json,

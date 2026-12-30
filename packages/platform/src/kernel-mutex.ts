@@ -3,7 +3,8 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
-import { realpathSafe } from './layout.ts';
+import { realpathSafe, type RealpathResolver } from './layout.ts';
+import { foldPathKey, normalizeWinPath } from './path-lexical.ts';
 
 export interface KernelMutexHandle {
   release(): Promise<void>;
@@ -17,17 +18,15 @@ export type KernelMutexAcquireResult =
       readonly message: string;
     };
 
-/** 计算与 targetDir 真实路径及命名空间绑定的 OS 内核排他锁端点。 */
+/** 计算与 targetDir 真实路径及命名空间绑定的 OS 内核排他锁端点（可选注入 resolveReal 供跨平台确定性回归）。 */
 export function resolveKernelMutexPath(
   targetDir: string,
   prefix: string = 'ovsr-sidecar-lock',
   unixSocketName: string = 'sidecar-mutex.sock',
+  resolveReal?: RealpathResolver,
 ): string {
-  const realDir = realpathSafe(targetDir);
-  const normalized =
-    process.platform === 'win32'
-      ? path.resolve(realDir).replaceAll('\\', '/').toLowerCase()
-      : path.resolve(realDir);
+  const realDir = realpathSafe(targetDir, resolveReal);
+  const normalized = foldPathKey(normalizeWinPath(realDir), process.platform);
   const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 32);
   if (process.platform === 'win32') {
     return `\\\\.\\pipe\\${prefix}-${hash}`;

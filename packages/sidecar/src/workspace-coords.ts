@@ -9,12 +9,12 @@ import {
   type WorkspaceProbeResult,
   type WorkspaceSnapshotPort,
 } from '@ovsr/protocol';
-import { foldPathKey, isWithinRootWin, normalizeWinPath } from '@ovsr/platform';
+import { foldFrozenCwdKey, isWithinRootWin, normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import { normalizeCwdRel } from '@ovsr/drivers';
 import type { CaseDetailView, StoreHandle } from '@ovsr/store';
 import {
   collectRepoProjectIdAliases,
-  normalizeRepoIdentity,
+  normalizePhysicalRepoIdentity,
   resolveProjectIdForRepo,
   resolveReuseWorkspaceSourceRoot,
 } from './project-id.ts';
@@ -99,17 +99,21 @@ export function resolveReuseStartWorkspaceCoords(params: {
 
   let expectedCheckoutRoot: string | undefined =
     workspace.kind === 'worktree' &&
-    foldPathKey(sourceRoot) !== foldPathKey(workspace.checkoutRoot)
+    foldFrozenCwdKey(sourceRoot) !== foldFrozenCwdKey(workspace.checkoutRoot)
       ? sourceRoot
       : undefined;
-  let projectRoot = expectedCheckoutRoot ?? workspace.checkoutRoot;
+  let projectRoot = expectedCheckoutRoot ?? sourceRoot;
   let projectId = baseProjectId;
 
   if (hasCallerPath && callerProbe) {
-    const callerRoot = foldPathKey(callerProbe.checkoutRoot);
-    const allowedRoots = new Set([foldPathKey(workspace.checkoutRoot), foldPathKey(sourceRoot)]);
+    const callerRoot = foldFrozenCwdKey(callerProbe.checkoutRoot);
+    const allowedRoots = new Set([
+      foldFrozenCwdKey(workspace.checkoutRoot),
+      foldFrozenCwdKey(sourceRoot),
+    ]);
     if (
-      normalizeRepoIdentity(callerProbe.repoKey) !== normalizeRepoIdentity(workspace.repoKey) ||
+      normalizePhysicalRepoIdentity(callerProbe.repoKey) !==
+        normalizePhysicalRepoIdentity(workspace.repoKey) ||
       !allowedRoots.has(callerRoot)
     ) {
       throw new ContractError(
@@ -166,6 +170,15 @@ export function resolveReuseStartWorkspaceCoords(params: {
               { reason: 'worktree_subdir_not_found' },
             );
           }
+          const realWtRoot = normalizeWinPath(realpathSafe(workspace.checkoutRoot));
+          const realCandidateCwd = normalizeWinPath(realpathSafe(candidateCwd));
+          if (!isWithinRootWin(realCandidateCwd, realWtRoot)) {
+            throw new ContractError(
+              ERROR_CODES.INVALID_INPUT,
+              `复挂子目录经符号链接越出工作树边界：${normalizedCallerRel}`,
+              { reason: 'worktree_subdir_escape' },
+            );
+          }
         }
         cwdRel = normalizedCallerRel;
         cwd = candidateCwd;
@@ -200,15 +213,19 @@ export function resolveStoredRunWorkspaceCoords(params: {
   readonly caseDetail: CaseDetailView;
   readonly workspace: WorkspaceSnapshotPort | null | undefined;
   readonly isolateReadOnly: boolean;
+  /** 优先消费 Run 预留期冻结的物理 sourceCheckoutRoot，避免隔离只读成员 cwd 随来源 Junction 漂移。 */
+  readonly frozenSourceCheckoutRoot?: string;
 }): {
   readonly cwd: string;
   readonly cwdRel: string;
   readonly sourceCheckoutRoot: string;
 } {
-  const { caseDetail, workspace, isolateReadOnly } = params;
+  const { caseDetail, workspace, isolateReadOnly, frozenSourceCheckoutRoot } = params;
   const lc = workspace?.lifecycle ?? {};
   const sourceCheckoutRoot =
-    nonEmptyStr(lc['sourceCheckoutRoot']) ?? caseDetail.projectRoot;
+    nonEmptyStr(frozenSourceCheckoutRoot) ??
+    nonEmptyStr(lc['sourceCheckoutRoot']) ??
+    caseDetail.projectRoot;
   const caseCwdRel = nonEmptyStr(caseDetail.config['caseCwdRel']);
   const caseCwd = nonEmptyStr(caseDetail.config['caseCwd']);
   const storedCwdRel = nonEmptyStr(lc['cwdRel']);
@@ -265,12 +282,29 @@ export async function resolveFrozenWorkerContinueWorkspace(params: {
     params;
 
   let frozenWsId: string | undefined;
+  let lastRunFrozen: {
+    readonly checkoutRoot?: string;
+    readonly checkoutKey?: string;
+    readonly sourceCheckoutRoot?: string;
+  } | null = null;
   for (let i = existingDetail.runs.length - 1; i >= 0; i -= 1) {
     const r = store.queryRunDetail(existingDetail.runs[i]!.runId, 'internal_gather');
-    if (r?.workspaceId) {
+    if (r?.workspaceId && !frozenWsId) {
       frozenWsId = r.workspaceId;
-      break;
     }
+    if (!lastRunFrozen && r) {
+      const raw = r.input['expectedLockedCheckout'];
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const obj = raw as Readonly<Record<string, unknown>>;
+        const checkoutRoot = nonEmptyStr(obj['checkoutRoot']);
+        const checkoutKey = nonEmptyStr(obj['checkoutKey']);
+        const sourceCheckoutRoot = nonEmptyStr(obj['sourceCheckoutRoot']);
+        if (checkoutRoot || checkoutKey || sourceCheckoutRoot) {
+          lastRunFrozen = { checkoutRoot, checkoutKey, sourceCheckoutRoot };
+        }
+      }
+    }
+    if (frozenWsId && lastRunFrozen) break;
   }
   const frozenWs =
     (frozenWsId ? store.queryWorkspace(frozenWsId) : null) ??
@@ -303,6 +337,7 @@ export async function resolveFrozenWorkerContinueWorkspace(params: {
     caseDetail: existingDetail,
     workspace: frozenWs,
     isolateReadOnly: false,
+    frozenSourceCheckoutRoot: lastRunFrozen?.sourceCheckoutRoot,
   });
   const cwd = coords.cwd;
   if (!fs.existsSync(cwd)) {
@@ -311,26 +346,35 @@ export async function resolveFrozenWorkerContinueWorkspace(params: {
     });
   }
 
-  if (hasExplicitSelector) {
-    const callerResolved = await resolveExplicitPath();
-    const callerProbed = await probeWorkspaceFn(callerResolved.cwd);
-    const allowedRoots = new Set([
-      foldPathKey(frozenWs.checkoutRoot),
-      foldPathKey(coords.sourceCheckoutRoot),
-    ]);
-    if (
-      normalizeRepoIdentity(callerProbed.repoKey) !== normalizeRepoIdentity(frozenWs.repoKey) ||
-      !allowedRoots.has(foldPathKey(callerProbed.checkoutRoot))
-    ) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `续问 Worker ${workerId} 绑定冻结工作区 ${frozenWs.id}，与显式路径 ${callerResolved.cwd} 不属于同一仓库检出。`,
-        { reason: 'source_checkout_mismatch' },
-      );
-    }
-  }
+  const isHeldBySelf = frozenWs.ownerCaseId === workerId;
+  const frozenLockedRoot = isHeldBySelf
+    ? nonEmptyStr(frozenWs.lifecycle['lockedPhysicalCheckoutRoot'])
+    : undefined;
+  const frozenLockedKey = isHeldBySelf
+    ? nonEmptyStr(frozenWs.lifecycle['lockedPhysicalCheckoutKey'])
+    : undefined;
 
   if (frozenWs.kind === 'worktree') {
+    const effectiveSourceRoot = lastRunFrozen?.sourceCheckoutRoot ?? coords.sourceCheckoutRoot;
+    if (hasExplicitSelector) {
+      const callerResolved = await resolveExplicitPath();
+      const callerProbed = await probeWorkspaceFn(callerResolved.cwd);
+      const allowedRoots = new Set([
+        foldFrozenCwdKey(frozenLockedRoot ?? frozenWs.checkoutRoot),
+        foldFrozenCwdKey(effectiveSourceRoot),
+      ]);
+      if (
+        normalizePhysicalRepoIdentity(callerProbed.repoKey) !==
+          normalizePhysicalRepoIdentity(frozenWs.repoKey) ||
+        !allowedRoots.has(foldFrozenCwdKey(callerProbed.checkoutRoot))
+      ) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `续问 Worker ${workerId} 绑定冻结工作区 ${frozenWs.id}，与显式路径 ${callerResolved.cwd} 不属于同一仓库检出。`,
+          { reason: 'source_checkout_mismatch' },
+        );
+      }
+    }
     return {
       cwd,
       workspaceId: frozenWs.id,
@@ -344,26 +388,62 @@ export async function resolveFrozenWorkerContinueWorkspace(params: {
         cwdRel: coords.cwdRel,
         gitState: 'git',
       },
-      sourceTargetRoot: coords.sourceCheckoutRoot,
+      sourceTargetRoot: effectiveSourceRoot,
     };
   }
 
   const probedDirect = await probeWorkspaceFn(cwd);
+  // direct Worker 续问锚定于持锁冻结快照 / 上轮产生期物理快照 / 实探 cwd，严禁消费已漂移的无锁共享行
+  const effectiveDirectRoot =
+    frozenLockedRoot ?? lastRunFrozen?.checkoutRoot ?? probedDirect.checkoutRoot;
+  const effectiveDirectKey =
+    frozenLockedKey ?? lastRunFrozen?.checkoutKey ?? probedDirect.checkoutKey;
+  const effectiveDirectRootFold = foldFrozenCwdKey(effectiveDirectRoot);
+
+  if (
+    (frozenLockedRoot || lastRunFrozen?.checkoutRoot) &&
+    foldFrozenCwdKey(probedDirect.checkoutRoot) !== effectiveDirectRootFold
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `续问 Worker ${workerId} 工作目录物理检出已漂移（expected=${effectiveDirectRoot}, actual=${probedDirect.checkoutRoot}），拒绝继续执行。`,
+      { reason: 'worktree_identity_drift' },
+    );
+  }
+
+  if (hasExplicitSelector) {
+    const callerResolved = await resolveExplicitPath();
+    const callerProbed = await probeWorkspaceFn(callerResolved.cwd);
+    if (
+      normalizePhysicalRepoIdentity(callerProbed.repoKey) !==
+        normalizePhysicalRepoIdentity(probedDirect.repoKey) ||
+      foldFrozenCwdKey(callerProbed.checkoutRoot) !== effectiveDirectRootFold
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `续问 Worker ${workerId} 绑定冻结工作区 ${frozenWs.id}，与显式路径 ${callerResolved.cwd} 不属于同一仓库检出。`,
+        { reason: 'source_checkout_mismatch' },
+      );
+    }
+  }
+
+  const wsStillMatches =
+    isHeldBySelf || foldFrozenCwdKey(frozenWs.checkoutRoot) === effectiveDirectRootFold;
   return {
     cwd,
-    workspaceId: frozenWs.id,
+    ...(wsStillMatches ? { workspaceId: frozenWs.id } : {}),
     workspaceKind: 'direct',
-    baseCommit: frozenWs.baseCommit,
+    baseCommit: wsStillMatches ? frozenWs.baseCommit : null,
     workspace: {
       cwd,
-      checkoutRoot: frozenWs.checkoutRoot,
-      checkoutKey: frozenWs.checkoutKey,
-      repoKey: frozenWs.repoKey,
+      checkoutRoot: wsStillMatches ? frozenWs.checkoutRoot : probedDirect.checkoutRoot,
+      checkoutKey: wsStillMatches ? frozenWs.checkoutKey : probedDirect.checkoutKey,
+      repoKey: wsStillMatches ? frozenWs.repoKey : probedDirect.repoKey,
       cwdRel: coords.cwdRel,
       gitState: probedDirect.gitState,
       ...(probedDirect.gitProbeAnchor ? { gitProbeAnchor: probedDirect.gitProbeAnchor } : {}),
     },
-    sourceTargetRoot: frozenWs.checkoutRoot,
-    sourceTargetKey: frozenWs.checkoutKey,
+    sourceTargetRoot: effectiveDirectRoot,
+    sourceTargetKey: effectiveDirectKey,
   };
 }

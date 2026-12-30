@@ -54,8 +54,10 @@ export {
 export type { SidecarUnresolvedSettlementFault } from '@ovsr/protocol';
 
 export {
+  buildWinCmdSpawnSpec,
   spawnManagedProcess,
   type ManagedSpawnOptions,
+  type WinCmdSpawnSpec,
 } from './spawn-process.ts';
 
 export {
@@ -68,14 +70,28 @@ export {
 } from './doctor.ts';
 
 export {
-  foldFrozenCwdKey,
+  assertSafeLocalPath,
+  classifyUnsafeLocalPath,
   foldPathKey,
+  hasNtfsAdsSyntax,
+  isDevicePath,
+  isExtendedLocalDrivePath,
+  isNativeAbsoluteLocalPath,
+  isUncOrNetworkPath,
   isWithinRootWin,
   normalizeWinPath,
+  type UnsafeLocalPathReason,
+} from './path-lexical.ts';
+
+export {
+  foldFrozenCwdKey,
+  foldPhysicalCheckoutKey,
+  isSamePhysicalCheckout,
   probeWorkspace,
   resolveGitExecutable,
   type GitExecResult,
   type GitProbeExecutor,
+  type PhysicalCheckoutComparisonInput,
   type ProbeWorkspaceOptions,
   type ResolveGitExecutableOptions,
 } from './workspace.ts';
@@ -91,7 +107,10 @@ export {
   WORKER_ROLE_ENV_KEY,
   buildSidecarEnv,
   buildWorkerEnv,
+  deleteEnvCaseInsensitive,
   hasWorkerRoleEnv,
+  readEnvCaseInsensitive,
+  setEnvCaseInsensitive,
 } from './env.ts';
 
 export {
@@ -186,6 +205,18 @@ export {
   type PruneDoneSignalsOptions,
   type WriteDoneSignalOptions,
 } from './signals.ts';
+
+export {
+  renameSyncWithWinRetry,
+  renameWithWinRetry,
+  writeFileAtomicAsync,
+  writeFileAtomicSync,
+  type RenameAsyncFn,
+  type RenameAsyncRetryOptions,
+  type RenameRetryOptions,
+  type RenameSyncFn,
+  type WriteFileAtomicOptions,
+} from './fs-atomic.ts';
 
 export {
   REQUIRED_CHANGES_MAX_SINGLE_BYTES,

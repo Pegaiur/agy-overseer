@@ -6,7 +6,7 @@ import {
   resolveRunResumeKind,
   type CompiledCasePlan, type ProtocolTurnContext, type RunAccess,
 } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { foldPathKey, realpathSafe, type RealpathResolver } from '@ovsr/platform';
 import {
   CODEX_THREAD_KEY_PREFIX, normalizeSessionResourceKey,
   type CaseDetailView, type PostView, type RunDetailView, type StoreHandle,
@@ -682,6 +682,9 @@ export function collectResumeDeltaChain(params: {
   readonly caseDetail?: CaseDetailView | null;
   readonly workerInstanceId?: string | null;
   readonly currentRosterRevision?: number;
+  readonly workspaceDir?: string | null;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveReal?: RealpathResolver;
 }): ResumeDeltaChain {
   return collectWorkerAwareDeltaChain(params);
 }

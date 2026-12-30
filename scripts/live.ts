@@ -16,6 +16,7 @@ import {
   WORKER_ROLE_ENV_KEY,
   assertIsolatedNextDataDir,
   realpathSafe,
+  setEnvCaseInsensitive,
   type RealpathResolver,
 } from '@ovsr/platform';
 
@@ -444,22 +445,6 @@ export function selectLiveTestFiles(liveDir: string, suite: LiveSuite): readonly
   });
 }
 
-function setEnvCaseInsensitive(
-  env: Record<string, string | undefined>,
-  key: string,
-  value: string | undefined,
-): void {
-  const upper = key.toUpperCase();
-  for (const existing of Object.keys(env)) {
-    if (existing.toUpperCase() === upper) {
-      delete env[existing];
-    }
-  }
-  if (value !== undefined) {
-    env[key] = value;
-  }
-}
-
 /**
  * 构造隔离实机子进程环境（做好 Windows PATH/Path 大小写归一化与隔离临时目录透传）：
  * - isolated 模式：覆写 HOME/USERPROFILE/CODEX_HOME/HERMES_HOME 至空隔离目录；
@@ -549,11 +534,16 @@ export async function runIsolatedLiveTests(
       hostTempDir,
     });
   } catch (err) {
-    if (createdTempData && fs.existsSync(rawDataDir)) {
-      fs.rmSync(rawDataDir, { recursive: true, force: true });
-    }
-    if (createdTempDir && fs.existsSync(isolatedTempDir)) {
-      fs.rmSync(isolatedTempDir, { recursive: true, force: true });
+    for (const [shouldRemove, dir] of [
+      [createdTempData, rawDataDir],
+      [createdTempDir, isolatedTempDir],
+    ] as const) {
+      if (!shouldRemove || !fs.existsSync(dir)) continue;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // 早退清理失败不得遮蔽主错误
+      }
     }
     throw err;
   }
@@ -567,12 +557,17 @@ export async function runIsolatedLiveTests(
   const liveTestsDir = path.join(repoRoot, 'tests', 'live');
   const testFiles = selectLiveTestFiles(liveTestsDir, options.suite);
   if (testFiles.length === 0) {
-    fs.rmSync(isolatedHomeDir, { recursive: true, force: true });
-    if (createdTempDir && fs.existsSync(isolatedTempDir)) {
-      fs.rmSync(isolatedTempDir, { recursive: true, force: true });
-    }
-    if (createdTempData && fs.existsSync(validated.pluginDataDir)) {
-      fs.rmSync(validated.pluginDataDir, { recursive: true, force: true });
+    for (const [shouldRemove, dir] of [
+      [true, isolatedHomeDir],
+      [createdTempDir, isolatedTempDir],
+      [createdTempData, validated.pluginDataDir],
+    ] as const) {
+      if (!shouldRemove || !fs.existsSync(dir)) continue;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // 早退清理失败不得遮蔽主错误
+      }
     }
     throw new ContractError(
       ERROR_CODES.NOT_FOUND,

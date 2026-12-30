@@ -198,3 +198,43 @@ test('P1-12：runWithStagedDirCleanup 在换入/回滚失败且暂存清理再�
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Wave 3：fs-swap 薄委托 @ovsr/platform 且无局部 SLEEP_SAB/Atomics.wait，换入失败可无损回滚原目录', () => {
+  const fsSwapSource = fs.readFileSync(path.resolve('scripts', 'fs-swap.ts'), 'utf8');
+  assert.equal(fsSwapSource.includes('SLEEP_SAB'), false, 'scripts/fs-swap.ts 必须移除局部 SLEEP_SAB');
+  assert.equal(fsSwapSource.includes('Atomics.wait'), false, 'scripts/fs-swap.ts 必须薄委托 @ovsr/platform');
+
+  const root = mkTempDir('ovsr-fs-swap-rollback-ok-');
+  const target = path.join(root, 'target');
+  const staged = path.join(root, 'staged');
+  const backup = path.join(root, 'backup-old');
+  fs.mkdirSync(target, { recursive: true });
+  fs.mkdirSync(staged, { recursive: true });
+  fs.writeFileSync(path.join(target, 'v.txt'), 'old-content', 'utf8');
+  fs.writeFileSync(path.join(staged, 'v.txt'), 'new-content', 'utf8');
+
+  try {
+    assert.throws(
+      () =>
+        replaceDirectoryAtomically(target, staged, {
+          backupDir: backup,
+          maxRetries: 0,
+          baseDelayMs: 0,
+          renameFn: (oldPath, newPath) => {
+            if (oldPath === staged) {
+              const err = new Error('swap failed') as NodeJS.ErrnoException;
+              err.code = 'EIO';
+              throw err;
+            }
+            fs.renameSync(oldPath, newPath);
+          },
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException).code === 'EIO',
+    );
+    assert.equal(fs.readFileSync(path.join(target, 'v.txt'), 'utf8'), 'old-content');
+    assert.equal(fs.existsSync(backup), false, '成功回滚后备份目录不应留存');
+    assert.equal(fs.readFileSync(path.join(staged, 'v.txt'), 'utf8'), 'new-content');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

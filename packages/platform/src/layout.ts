@@ -12,6 +12,13 @@ import {
   type PluginIdentity,
   type PluginProfile,
 } from '@ovsr/protocol';
+import { readEnvCaseInsensitive } from './env.ts';
+import {
+  assertSafeLocalPath,
+  foldPathKey,
+  isExtendedLocalDrivePath,
+  isNativeAbsoluteLocalPath,
+} from './path-lexical.ts';
 
 export type RuntimeMode = 'dev' | 'bundle';
 
@@ -51,11 +58,14 @@ function nonEmptyPath(value: string | undefined): string | undefined {
 
 export type RealpathResolver = (filePath: string) => string;
 
-/** 解码本地路径或 file:// URI；遇到非法/非本地 file:// URI 立即 Fail-Closed 抛 INVALID_INPUT。 */
-export function decodeLocalPathOrFileUri(rawPath: string): string {
+/** 解码本地路径或 file:// URI；解码后强制过共享 UNC / 设备路径 / NTFS ADS 守卫，违规 Fail-Closed 抛 INVALID_INPUT。 */
+export function decodeLocalPathOrFileUri(
+  rawPath: string,
+  fieldName: string = 'path',
+): string {
   const trimmed = rawPath.trim();
   if (!/^file:\/\//i.test(trimmed)) {
-    return trimmed;
+    return assertSafeLocalPath(trimmed, { fieldName });
   }
   let parsed: URL;
   try {
@@ -75,8 +85,16 @@ export function decodeLocalPathOrFileUri(rawPath: string): string {
       { reason: 'remote_file_uri_host' },
     );
   }
+  if (parsed.pathname.startsWith('//')) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `字段 ${fieldName} 禁止使用 UNC 或网络路径：${trimmed}`,
+      { reason: 'unc_or_network_path' },
+    );
+  }
+  let decoded: string;
   try {
-    return fileURLToPath(parsed);
+    decoded = fileURLToPath(parsed);
   } catch (cause) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
@@ -84,15 +102,24 @@ export function decodeLocalPathOrFileUri(rawPath: string): string {
       { cause, reason: 'invalid_file_uri' },
     );
   }
+  assertSafeLocalPath(decoded, { fieldName });
+  // 非 win32 下 file:///C:/repo%3Aads 会被解码为 /C:/repo:ads，补检 Windows 盘符语义的 ADS
+  if (process.platform !== 'win32' && /^\/[A-Za-z]:[\\/]/.test(decoded)) {
+    assertSafeLocalPath(decoded.slice(1), { fieldName, platform: 'win32' });
+  }
+  return decoded;
 }
 
-/** 校验并解码外部 projectPath：必须为本地绝对路径或合法 file:// URI，拒绝 "." 等相对路径避免误选工作区。 */
+/** 校验并解码外部 projectPath：必须为安全本地绝对路径或合法 file:// URI，拒绝相对路径、C:foo、Windows 当前盘根路径（\repo、/repo）、UNC、设备路径与 ADS。 */
 export function assertAbsoluteLocalPathOrFileUri(
   rawPath: string,
   fieldName: string = 'projectPath',
 ): string {
-  const decoded = decodeLocalPathOrFileUri(rawPath);
-  const isAbs = path.isAbsolute(decoded) || /^[A-Za-z]:[\\/]/.test(decoded) || decoded.startsWith('/');
+  const decoded = decodeLocalPathOrFileUri(rawPath, fieldName);
+  const isAbs =
+    isNativeAbsoluteLocalPath(decoded, process.platform) ||
+    (process.platform !== 'win32' &&
+      (/^[A-Za-z]:[\\/]/.test(decoded) || isExtendedLocalDrivePath(decoded)));
   if (!isAbs) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
@@ -136,14 +163,14 @@ export function realpathSafe(
 }
 
 function normalizeForComparison(filePath: string): string {
-  const normalized = path.resolve(filePath).replaceAll('\\', '/').replace(/\/+$/, '');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return foldPathKey(path.resolve(filePath));
 }
 
 function isPathInsideOrEqual(candidate: string, base: string): boolean {
   const c = normalizeForComparison(candidate);
   const b = normalizeForComparison(base);
-  return c === b || c.startsWith(`${b}/`);
+  if (c === b) return true;
+  return b.endsWith('/') ? c.startsWith(b) : c.startsWith(`${b}/`);
 }
 
 /**
@@ -222,8 +249,19 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
   const identity = resolvePluginIdentity(profile);
   const rootDir = realpathSafe(nonEmptyPath(options.rootDir) ?? process.cwd());
   const mode = options.mode ?? detectRuntimeMode(rootDir);
-  const homeDir = nonEmptyPath(options.homeDir) ?? os.homedir();
-  const tempDir = realpathSafe(nonEmptyPath(options.tempDir) ?? os.tmpdir());
+  const explicitHomeDir = nonEmptyPath(options.homeDir);
+  const explicitTempDir = nonEmptyPath(options.tempDir);
+  const envHomeDir =
+    nonEmptyPath(readEnvCaseInsensitive(env, 'USERPROFILE')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'HOME'));
+  const envTempDir =
+    nonEmptyPath(readEnvCaseInsensitive(env, 'TEMP')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'TMP')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'TMPDIR'));
+  const hostHomeDir = os.homedir();
+  const hostTempDir = os.tmpdir();
+  const homeDir = explicitHomeDir ?? envHomeDir ?? hostHomeDir;
+  const tempDir = realpathSafe(explicitTempDir ?? envTempDir ?? hostTempDir);
 
   const defaultDataDir =
     mode === 'dev'
@@ -232,14 +270,37 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
 
   const rawPluginDataDir =
     nonEmptyPath(options.pluginDataDir) ??
-    nonEmptyPath(env['OVSR_PLUGIN_DATA']) ??
-    nonEmptyPath(env['PLUGIN_DATA']) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'OVSR_PLUGIN_DATA')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'PLUGIN_DATA')) ??
     defaultDataDir;
 
   const pluginDataDir = realpathSafe(rawPluginDataDir);
+  const worktreesDir = path.join(tempDir, identity.worktreeDirName);
+  const signalsDir = path.join(tempDir, `${identity.pluginName}-signals`);
 
   if (profile === 'next') {
-    assertIsolatedNextDataDir(pluginDataDir, homeDir, fs.realpathSync.native, tempDir);
+    const dirsToIsolate = [pluginDataDir, worktreesDir, signalsDir];
+    for (const dir of dirsToIsolate) {
+      assertIsolatedNextDataDir(dir, homeDir, fs.realpathSync.native, tempDir);
+    }
+    // 未显式覆盖 options.homeDir/options.tempDir 时双检宿主真实目录，杜绝凭 options.env 绕过隔离防线
+    if (!explicitHomeDir || !explicitTempDir) {
+      const hostFallbackHome = explicitHomeDir ?? hostHomeDir;
+      const hostFallbackTemp = realpathSafe(explicitTempDir ?? hostTempDir);
+      if (
+        foldPathKey(realpathSafe(hostFallbackHome)) !== foldPathKey(realpathSafe(homeDir)) ||
+        foldPathKey(hostFallbackTemp) !== foldPathKey(tempDir)
+      ) {
+        for (const dir of dirsToIsolate) {
+          assertIsolatedNextDataDir(
+            dir,
+            hostFallbackHome,
+            fs.realpathSync.native,
+            hostFallbackTemp,
+          );
+        }
+      }
+    }
   }
 
   const mcpEntryPath =
@@ -263,8 +324,8 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
     runtimeStatePath: path.join(pluginDataDir, 'sidecar-runtime.json'),
     lockPath: path.join(pluginDataDir, 'sidecar.lock'),
     workersConfigPath: path.join(pluginDataDir, 'workers.json'),
-    worktreesDir: path.join(tempDir, identity.worktreeDirName),
-    signalsDir: path.join(tempDir, `${identity.pluginName}-signals`),
+    worktreesDir,
+    signalsDir,
     mcpEntryPath,
     sidecarEntryPath,
     boardHtmlPath: path.join(rootDir, 'dist', 'board.html'),

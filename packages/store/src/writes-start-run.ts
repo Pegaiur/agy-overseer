@@ -17,7 +17,7 @@ import {
   type StoreStartCasePortResult,
   type WorkspaceKind,
 } from '@ovsr/protocol';
-import { foldFrozenCwdKey } from '@ovsr/platform';
+import { foldFrozenCwdKey, type RealpathResolver } from '@ovsr/platform';
 import {
   mergePatchObject,
   parseJsonObject,
@@ -26,6 +26,11 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { acquireWorkspaceWriteLock, assertWriteLockAvailable } from './workspace-locks.ts';
+import {
+  preResolveWorkspaceAliasesRead,
+  resolveExpectedLockedCheckoutInTx,
+  resolveStoredFrozenCwdInTx,
+} from './workspace-lookup.ts';
 import {
   checkSessionAndMemoryConflicts,
   normalizeMemoryResourceKey,
@@ -45,6 +50,7 @@ export interface StartCaseInput extends StoreStartCasePortInput {
   readonly baseCommit?: string | null;
   readonly member?: CaseMemberSpec;
   readonly inputPayload?: Readonly<Record<string, unknown>>;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -125,11 +131,27 @@ export function startCaseTx(
   const instanceId = requireNonEmptyString(input.instanceId, 'instanceId');
   const projectId = requireNonEmptyString(input.projectId, 'projectId');
   const projectRoot = requireNonEmptyString(input.projectRoot, 'projectRoot');
-  const foldedCwd = foldFrozenCwdKey(requireNonEmptyString(input.frozenCwd, 'frozenCwd'));
+  const foldedCwd = foldFrozenCwdKey(
+    requireNonEmptyString(input.frozenCwd, 'frozenCwd'),
+    process.platform,
+    input.resolveReal,
+  );
+  const targetSourceRoot =
+    typeof input.workspaceLifecycleExtra?.['sourceCheckoutRoot'] === 'string'
+      ? input.workspaceLifecycleExtra['sourceCheckoutRoot']
+      : input.workspaceKind === 'worktree'
+        ? projectRoot
+        : undefined;
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    requestId,
+    targetWorkspace: input.workspace,
+    targetSourceCheckoutRoot: targetSourceRoot,
+    resolveReal: input.resolveReal,
+  });
   const now = input.now ?? new Date().toISOString();
 
   return runImmediateTransaction(db, () => {
-    // 1. 事务内幂等校验（canonicalIntent + 折叠 frozenCwd，兼容旧无 ephemeralTriState 帖）
+    // 1. 事务内幂等校验（canonicalIntent + 事务外预解析 frozenCwd，兼容旧无 ephemeralTriState 帖，零 fs.* I/O）
     const existingPost = db
       .prepare(`SELECT id, case_id, payload_json, receipt_json FROM posts WHERE request_id = ?`)
       .get(requestId) as ExistingControlPostRow | undefined;
@@ -142,7 +164,7 @@ export function startCaseTx(
           : '';
       const storedCwd =
         typeof storedPayload['frozenCwd'] === 'string' && storedPayload['frozenCwd']
-          ? foldFrozenCwdKey(storedPayload['frozenCwd'])
+          ? resolveStoredFrozenCwdInTx(storedPayload['frozenCwd'], preResolved)
           : '';
 
       const intentMatches = isLegacyCompatibleCanonicalIntent(
@@ -211,21 +233,37 @@ export function startCaseTx(
       { currentCaseId: caseId },
     );
 
-    // 3. 登记/核验 workspace 与写锁冲突（含 gitState=unknown 祖先重叠检测，严禁静默建树）
+    // 3. 登记/核验 workspace 与写锁冲突（零事务内 I/O；含冻结 t0 快照与预解析别名重叠检测，严禁静默建树）
     const workspaceRow = ensureWorkspaceRow(db, {
       workspace: input.workspace,
       workspaceKind: input.workspaceKind,
       baseCommit: input.baseCommit,
       lifecycleExtra: input.workspaceLifecycleExtra,
+      preResolved,
       now,
     });
+    const targetSnap = preResolved.targetSnapshot;
     if (access === 'write') {
-      assertWriteLockAvailable(db, caseId, {
-        workspaceId: workspaceRow.id,
-        checkoutKey: input.workspace.checkoutKey,
-        checkoutRoot: input.workspace.checkoutRoot,
-        gitProbeAnchor: input.workspace.gitProbeAnchor,
-      });
+      assertWriteLockAvailable(
+        db,
+        caseId,
+        {
+          workspaceId: workspaceRow.id,
+          checkoutKey: input.workspace.checkoutKey,
+          checkoutRoot: input.workspace.checkoutRoot,
+          gitProbeAnchor: input.workspace.gitProbeAnchor,
+          ...(targetSnap
+            ? {
+                physicalCheckoutRoot: targetSnap.lockedPhysicalCheckoutRoot,
+                physicalCheckoutKey: targetSnap.lockedPhysicalCheckoutKey,
+                ...(targetSnap.lockedPhysicalAnchor
+                  ? { physicalAnchor: targetSnap.lockedPhysicalAnchor }
+                  : {}),
+              }
+            : {}),
+        },
+        preResolved,
+      );
     }
 
     // 4. 最小写入 1 Case + 1 control(start) + 1 Run
@@ -363,6 +401,14 @@ export function startCaseTx(
       ? JSON.stringify({ pendingThreadId })
       : '{}';
 
+    const expectedLockedCheckout = resolveExpectedLockedCheckoutInTx({
+      workspaceRow,
+      workspaceKind: input.workspaceKind ?? 'direct',
+      currentCaseId: caseId,
+      preResolved,
+      preferTargetSnapshot: true,
+    });
+
     insertRunRow(db, {
       id: runId,
       caseId,
@@ -374,7 +420,10 @@ export function startCaseTx(
       purpose: input.purpose,
       access,
       instanceId,
-      inputJson: JSON.stringify(input.inputPayload ?? { brief: input.brief }),
+      inputJson: JSON.stringify({
+        ...(input.inputPayload ?? { brief: input.brief }),
+        expectedLockedCheckout,
+      }),
       executionJson: initialExecution,
       bindingJson: initialBinding,
       sessionKey,
@@ -382,7 +431,7 @@ export function startCaseTx(
       now,
     });
 
-    // 5. 写锁精确原子更新校验（同事务步骤 3 已完成全表重叠预检，此处跳过重复扫描；竞争失败仍复查）
+    // 5. 写锁精确原子更新校验并持久化 t0 lockedPhysical*（同事务步骤 3 已完成全表重叠预检，此处跳过重复扫描；竞争失败仍复查）
     if (access === 'write') {
       acquireWorkspaceWriteLock(db, {
         workspaceId: workspaceRow.id,
@@ -390,6 +439,8 @@ export function startCaseTx(
         runId,
         now,
         workspace: input.workspace,
+        preResolved,
+        lockSnapshot: targetSnap,
         skipPrecheck: true,
       });
     }

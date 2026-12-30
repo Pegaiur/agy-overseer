@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
+import { ContractError, ERROR_CODES } from '@ovsr/protocol';
 import { resolveExecutable } from '@ovsr/platform';
 import {
   AcpRpcError,
@@ -24,6 +25,7 @@ import {
   startAcpLifecycle,
   validateAndLoadAgyImages,
 } from '@ovsr/drivers';
+import { createSwitchableDirLink } from '../../support/test-fs.ts';
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -788,4 +790,174 @@ test('ACP 多步工具调用：summary/preview 优先取末次工具后收尾正
   assert.equal(outcome.reportText, `${preText}${finalText}`);
   assert.equal(outcome.summary, finalBody);
   assert.equal(outcome.preview, finalBody);
+});
+
+test('validateAndLoadAgyImages 守卫：拒收 UNC / 设备路径 / NTFS ADS 与越界 realpath，锚定 realpathSafe(workspaceDir) 并放行外部/符号链接/硬链接', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-img-guard-'));
+  const realParent = path.join(root, 'deep', 'parent');
+  const realWs = path.join(realParent, 'ws');
+  const extDir = path.join(root, 'external');
+  const linkWs = path.join(root, 'ws-link');
+  fs.mkdirSync(realWs, { recursive: true });
+  fs.mkdirSync(extDir, { recursive: true });
+
+  const wsPng = path.join(realWs, 'inside.png');
+  const parentSharedPng = path.join(realParent, 'shared.png');
+  const extPng = path.join(extDir, 'ext.png');
+  const hardLinkPng = path.join(realWs, 'hard.png');
+  const fileSymPng = path.join(realWs, 'sym.png');
+  fs.writeFileSync(wsPng, VALID_PNG);
+  fs.writeFileSync(parentSharedPng, VALID_PNG);
+  fs.writeFileSync(extPng, VALID_PNG);
+
+  let dirLink: ReturnType<typeof createSwitchableDirLink> | null = null;
+  try {
+    dirLink = createSwitchableDirLink(realWs, linkWs);
+
+    // 1. 原始路径 UNC / 设备路径 / NTFS ADS 一律在打开文件前拒收为 invalid_image（校验 cause.reason 精确命中路径守卫）
+    for (const [unsafe, expectedCauseReason] of [
+      ['\\\\server\\share\\img.png', 'unc_or_network_path'],
+      ['//server/share/img.png', 'unc_or_network_path'],
+      ['\\\\?\\UNC\\server\\share\\img.png', 'unc_or_network_path'],
+      ['file:////server/share/img.png', 'unc_or_network_path'],
+      ['file://server/share/img.png', 'unc_or_network_path'],
+      ['\\\\.\\pipe\\img.png', 'device_path'],
+      ['\\\\.\\C:\\a\\img.png', 'device_path'],
+      ['\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\img.png', 'device_path'],
+      ['\\\\?\\C:img.png', 'device_path'],
+      ['C:\\a\\img.png:ads', 'ntfs_ads'],
+      ['\\\\?\\C:\\a\\img.png:$DATA', 'ntfs_ads'],
+      ['file:///C:/a/img.png%3Aads', 'ntfs_ads'],
+    ] as const) {
+      assert.throws(
+        () => validateAndLoadAgyImages([{ path: unsafe }], realWs, { image: true }),
+        (err: unknown) =>
+          err instanceof AcpSessionError &&
+          err.reason === 'invalid_image' &&
+          err.cause instanceof ContractError &&
+          err.cause.code === ERROR_CODES.INVALID_INPUT &&
+          err.cause.reason === expectedCauseReason,
+        `必须由路径守卫拒收（${expectedCauseReason}）：${unsafe}`,
+      );
+    }
+
+    // 2. realpathSafe 之后命中 UNC / 设备路径 / NTFS ADS 也必须由路径守卫拒收（绝不调用 openSync）
+    const canonicalWsPng = fs.realpathSync.native(wsPng);
+    for (const [realTarget, expectedCauseReason] of [
+      ['\\\\server\\share\\target.png', 'unc_or_network_path'],
+      ['\\\\.\\pipe\\target.png', 'device_path'],
+      ['\\\\?\\C:\\a\\target.png:$DATA', 'ntfs_ads'],
+    ] as const) {
+      assert.throws(
+        () =>
+          validateAndLoadAgyImages([{ path: 'inside.png' }], realWs, { image: true }, {
+            resolveReal: (p) => {
+              const isTarget =
+                process.platform === 'win32'
+                  ? p.toLowerCase() === canonicalWsPng.toLowerCase()
+                  : p === canonicalWsPng;
+              return isTarget ? realTarget : fs.realpathSync.native(p);
+            },
+          }),
+        (err: unknown) =>
+          err instanceof AcpSessionError &&
+          err.reason === 'invalid_image' &&
+          err.cause instanceof ContractError &&
+          err.cause.code === ERROR_CODES.INVALID_INPUT &&
+          err.cause.reason === expectedCauseReason,
+        `realpath 后命中不安全目标必须由路径守卫拒收（${expectedCauseReason}）：${realTarget}`,
+      );
+    }
+
+    // 2b. Windows 跨盘/驱动器相对路径（如 C:shot.png）必须报 invalid_image，合法外部绝对路径继续放行
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: 'C:shot.png' }], realWs, { image: true }),
+      (err: unknown) => err instanceof AcpSessionError && err.reason === 'invalid_image',
+      '跨盘驱动器相对路径 C:shot.png 必须报 invalid_image 拒收',
+    );
+    const extAbsStillAllowed = validateAndLoadAgyImages([{ path: extPng }], realWs, { image: true });
+    assert.equal(extAbsStillAllowed.blocks.length, 1, '合法外部绝对路径图片必须继续放行');
+
+    // 3. 不安全 workspaceDir 拦截相对图片，但不误拦合法外部绝对路径
+    assert.throws(
+      () => validateAndLoadAgyImages([{ path: 'inside.png' }], '\\\\server\\share\\ws', { image: true }),
+      (err: unknown) =>
+        err instanceof AcpSessionError &&
+        err.reason === 'invalid_image' &&
+        err.cause instanceof ContractError &&
+        err.cause.reason === 'unc_or_network_path',
+    );
+    assert.throws(
+      () =>
+        validateAndLoadAgyImages([{ path: 'inside.png' }], realWs, { image: true }, {
+          resolveReal: () => '\\\\server\\share\\ws',
+        }),
+      (err: unknown) =>
+        err instanceof AcpSessionError &&
+        err.reason === 'invalid_image' &&
+        err.cause instanceof ContractError &&
+        err.cause.reason === 'unc_or_network_path',
+    );
+    const extWithUnsafeWs = validateAndLoadAgyImages(
+      [{ absPath: extPng }],
+      '\\\\server\\share\\ws',
+      { image: true },
+    );
+    assert.equal(extWithUnsafeWs.blocks.length, 1);
+
+    // 4. 相对路径锚定 realpathSafe(workspaceDir)：../shared.png 必须解析至 deep/parent/shared.png 而非 root/shared.png
+    const anchored = validateAndLoadAgyImages([{ path: '../shared.png' }], linkWs, { image: true });
+    assert.equal(anchored.blocks.length, 1);
+    assert.equal(
+      anchored.beforeImages[0]?.path.toLowerCase(),
+      fs.realpathSync.native(parentSharedPng).toLowerCase(),
+    );
+
+    // 5. 合法外部绝对路径以及（宿主允许时的）硬链接与本地符号链接正常放行
+    const extLoaded = validateAndLoadAgyImages([{ absPath: extPng }], realWs, { image: true });
+    assert.equal(extLoaded.blocks.length, 1);
+    assert.equal(extLoaded.blocks[0]?.['data'], VALID_PNG.toString('base64'));
+
+    let hardCreated = false;
+    try {
+      fs.linkSync(extPng, hardLinkPng);
+      hardCreated = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EPERM' && code !== 'EACCES') throw err;
+    }
+    if (hardCreated) {
+      const hardLoaded = validateAndLoadAgyImages([{ path: 'hard.png' }], realWs, { image: true });
+      assert.equal(hardLoaded.blocks.length, 1);
+      assert.equal(hardLoaded.beforeImages[0]?.bytes, VALID_PNG.length);
+    }
+
+    let symCreated = false;
+    try {
+      fs.symlinkSync(extPng, fileSymPng, 'file');
+      symCreated = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EPERM' && code !== 'EACCES') throw err;
+    }
+    if (symCreated) {
+      const symLoaded = validateAndLoadAgyImages([{ path: 'sym.png' }], realWs, { image: true });
+      assert.equal(symLoaded.blocks.length, 1);
+      assert.equal(
+        symLoaded.beforeImages[0]?.path.toLowerCase(),
+        fs.realpathSync.native(extPng).toLowerCase(),
+      );
+    }
+
+    // 6. Windows 合法扩展本地路径 \\?\C:\... 放行
+    if (process.platform === 'win32') {
+      const realExt = fs.realpathSync.native(extPng);
+      const extendedExt = realExt.startsWith('\\\\?\\') ? realExt : `\\\\?\\${realExt}`;
+      const extPrefixed = validateAndLoadAgyImages([{ absPath: extendedExt }], realWs, { image: true });
+      assert.equal(extPrefixed.blocks.length, 1);
+    }
+  } finally {
+    dirLink?.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

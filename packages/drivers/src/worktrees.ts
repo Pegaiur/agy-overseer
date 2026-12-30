@@ -16,6 +16,7 @@ import {
   type WorktreeScopeGap,
 } from '@ovsr/protocol';
 import {
+  assertSafeLocalPath,
   classifyProbeStopError,
   foldPathKey,
   inspectLinkedWorktreePointersSync,
@@ -197,7 +198,21 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
   const maxDiffBytes = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
 
   const getGitExe = (override?: string): string => {
-    if (override) return override;
+    if (override !== undefined) {
+      const trimmed = override.trim();
+      if (trimmed.length === 0) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          '显式指定的 git 可执行文件路径不能为空。',
+          { reason: 'invalid_git_executable' },
+        );
+      }
+      assertSafeLocalPath(trimmed, {
+        platform,
+        fieldName: 'gitExe',
+      });
+      return trimmed;
+    }
     let stopInfo: ProbeStopInfo | null = null;
     try {
       const found = resolveExe('git', {
@@ -223,7 +238,11 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
         { reason: code, details: { errorCode: code } },
       );
     }
-    return 'git';
+    throw new ContractError(
+      ERROR_CODES.UNSUPPORTED,
+      '未找到可用的本地 git 可执行文件，已拒绝回退裸 git 命令。',
+      { reason: 'git_not_found' },
+    );
   };
 
   const gitTopAndCommon = async (
@@ -411,6 +430,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
         throw new ContractError(
           ERROR_CODES.INVALID_INPUT,
           '主检出重挂目录与 expectedCheckoutRoot 不一致。',
+          { reason: 'worktree_identity_drift' },
         );
       }
     }
@@ -603,12 +623,12 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
     const runDir = resolveAnchoredRunArchiveDir(runsDir, input.runId, platform);
 
     const diffPath = path.join(runDir, 'diff.patch');
-    writeAtomicFile(diffPath, inspected.diffText);
+    await writeAtomicFile(diffPath, inspected.diffText);
 
     let reportPath: string | undefined;
     if (typeof input.reportText === 'string' && input.reportText.length > 0) {
       reportPath = path.join(runDir, 'report.md');
-      writeAtomicFile(reportPath, input.reportText);
+      await writeAtomicFile(reportPath, input.reportText);
     }
 
     // 冻结范围内新增普通文件（单文件 <= 1 MiB）
@@ -628,7 +648,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
       const originalBytes = st.size;
       const truncated = bounded.truncated || originalBytes > MAX_FROZEN_ADDED_FILE_BYTES;
       const frozenPath = path.join(runDir, 'added', ...relPath.split('/'));
-      writeAtomicFile(frozenPath, bounded.bytes);
+      await writeAtomicFile(frozenPath, bounded.bytes);
       addedFiles.push({
         path: relPath,
         frozenPath,
@@ -644,7 +664,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
       if (!img.data || img.data.length === 0 || img.data.length > MAX_SINGLE_IMAGE_BYTES) continue;
       const ext = img.mimeType === 'image/png' ? 'png' : 'jpg';
       const frozenPath = path.join(runDir, 'images', `before-${i + 1}.${ext}`);
-      writeAtomicFile(frozenPath, img.data);
+      await writeAtomicFile(frozenPath, img.data);
       beforeImages.push({
         assetId: img.assetId,
         mimeType: img.mimeType,
@@ -674,7 +694,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
       const ext = mime === 'image/png' ? 'png' : 'jpg';
       const idx = afterImages.length + 1;
       const frozenPath = path.join(runDir, 'images', `after-${idx}.${ext}`);
-      writeAtomicFile(frozenPath, buf);
+      await writeAtomicFile(frozenPath, buf);
       afterImages.push({
         assetId: `after-${idx}`,
         mimeType: mime,
@@ -699,7 +719,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
     };
 
     const filesPath = path.join(runDir, 'files.json');
-    writeAtomicFile(filesPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    await writeAtomicFile(filesPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
     const reviewBasis = buildFrozenReviewBasis({
       filesPath,

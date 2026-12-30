@@ -251,6 +251,9 @@ export function buildDeliveredMetaBindingPatch(
   if (Array.isArray(meta.deliveredImagePaths) && meta.deliveredImagePaths.length > 0) {
     patch['deliveredImagePaths'] = [...meta.deliveredImagePaths];
   }
+  if (Array.isArray(meta.deliveredImageKeys) && meta.deliveredImageKeys.length > 0) {
+    patch['deliveredImageKeys'] = [...meta.deliveredImageKeys];
+  }
   if (
     Array.isArray(meta.deliveredOmittedImagePaths) &&
     meta.deliveredOmittedImagePaths.length > 0

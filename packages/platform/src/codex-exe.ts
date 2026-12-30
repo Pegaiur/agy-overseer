@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readEnvCaseInsensitive } from './env.ts';
 import {
   classifyProbeStopError,
   isExecutableFile,
@@ -12,6 +13,7 @@ import {
   type ExecutableFsLike,
   type ProbeStopInfo,
 } from './executable.ts';
+import { classifyUnsafeLocalPath } from './path-lexical.ts';
 
 export const CODEX_CLI_PATH_ENV_KEY = 'CODEX_CLI_PATH';
 
@@ -45,19 +47,6 @@ export interface ResolveCodexExecutableOptions {
   readonly onTimeout?: (info: ProbeStopInfo) => void;
 }
 
-function getEnvCaseInsensitive(
-  env: Readonly<Record<string, string | undefined>>,
-  key: string,
-): string | undefined {
-  const upper = key.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper && typeof v === 'string') {
-      return v;
-    }
-  }
-  return undefined;
-}
-
 /** 从 `reg.exe query ... /f OpenAI.Codex_ /k` 输出解析子键路径（按版本号降序，优先最新版）。 */
 export function parseCodexRegPackageKeys(stdout: string): readonly string[] {
   const keys = stdout
@@ -81,7 +70,7 @@ function defaultQueryCodexMsixPackageRoots(
   execReg?: ResolveCodexExecutableOptions['execReg'],
   existsFn: (p: string) => boolean = fs.existsSync,
 ): readonly string[] {
-  const rawSysRoot = getEnvCaseInsensitive(env, 'SystemRoot');
+  const rawSysRoot = readEnvCaseInsensitive(env, 'SystemRoot');
   if (explicitEnvProvided && !rawSysRoot) return [];
   const sysRoot = rawSysRoot ?? 'C:\\Windows';
   const regExe = path.win32.join(sysRoot, 'System32', 'reg.exe');
@@ -130,7 +119,7 @@ function collectWindowsDesktopBinCandidates(
   markStop: (info: ProbeStopInfo) => void,
 ): readonly string[] {
   const candidates: string[] = [];
-  const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA');
+  const localAppData = readEnvCaseInsensitive(env, 'LOCALAPPDATA');
   if (!localAppData || localAppData.trim().length === 0) return candidates;
   const existsFn = fsOps?.existsSync ?? fs.existsSync;
   const readdirFn = fsOps?.readdirSync ?? fs.readdirSync;
@@ -182,7 +171,7 @@ function collectWindowsExtensionCodexCandidates(
 ): readonly string[] {
   const candidates: string[] = [];
   const effectiveHome =
-    homeDir ?? getEnvCaseInsensitive(env, 'USERPROFILE') ?? getEnvCaseInsensitive(env, 'HOME');
+    homeDir ?? readEnvCaseInsensitive(env, 'USERPROFILE') ?? readEnvCaseInsensitive(env, 'HOME');
   if (!effectiveHome || effectiveHome.trim().length === 0) return candidates;
 
   const existsFn = fsOps?.existsSync ?? fs.existsSync;
@@ -244,8 +233,11 @@ export function resolveCodexExecutable(options: ResolveCodexExecutableOptions = 
     ...(options.fsOps ? { fsOps: options.fsOps } : {}),
   };
 
-  const explicit = getEnvCaseInsensitive(env, CODEX_CLI_PATH_ENV_KEY)?.trim();
+  const explicit = readEnvCaseInsensitive(env, CODEX_CLI_PATH_ENV_KEY)?.trim();
   if (explicit && explicit.length > 0) {
+    if (classifyUnsafeLocalPath(explicit, platform) !== null) {
+      return null;
+    }
     const resolvedExplicit = resolveExecutable(explicit, {
       ...exeCheckOpts,
       cwd: options.cwd,
@@ -325,7 +317,14 @@ export function resolveCodexExecutable(options: ResolveCodexExecutableOptions = 
     }
     if (stopInfo) return null;
     for (const pkgRoot of roots) {
-      const candidate = path.win32.join(pkgRoot, 'app', 'resources', 'codex.exe');
+      const trimmedRoot = pkgRoot.trim();
+      if (trimmedRoot.length === 0 || classifyUnsafeLocalPath(trimmedRoot, platform) !== null) {
+        continue;
+      }
+      const candidate = path.win32.join(trimmedRoot, 'app', 'resources', 'codex.exe');
+      if (classifyUnsafeLocalPath(candidate, platform) !== null) {
+        continue;
+      }
       if (isExecutableFile(candidate, exeCheckOpts)) return candidate;
       if (stopInfo) return null;
     }

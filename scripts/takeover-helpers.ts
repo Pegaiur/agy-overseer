@@ -9,9 +9,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { ContractError, ERROR_CODES, resolvePluginIdentity, type PluginProfile } from '@ovsr/protocol';
 import {
   WORKER_ROLE_ENV_KEY,
+  deleteEnvCaseInsensitive,
+  readEnvCaseInsensitive,
   readRuntimeState,
   realpathSafe,
   resolveSidecarKernelMutexPath,
+  setEnvCaseInsensitive,
   tryAcquireSidecarKernelMutex,
 } from '@ovsr/platform';
 
@@ -240,7 +243,7 @@ export function resolveValidatedExplicitChildTemp(
   let resolved: string | null = null;
 
   for (const key of tmpKeys) {
-    const raw = extra?.[key]?.trim();
+    const raw = readEnvCaseInsensitive(extra ?? {}, key)?.trim();
     if (!raw) continue;
     const realCandidate = realpathSafe(raw);
     if (normalizeForComparison(realCandidate) === hostTmpNorm) {
@@ -275,16 +278,16 @@ export function prepareIsolatedChildEnv(
     if (k.toUpperCase() === WORKER_ROLE_ENV_KEY) continue;
     clean[k] = v;
   }
-  const setCi = (key: string, value: string | undefined): void => {
-    const upper = key.toUpperCase();
-    for (const k of Object.keys(clean)) { if (k.toUpperCase() === upper) delete clean[k]; }
-    if (value !== undefined) clean[key] = value;
-  };
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
-      if (k.toUpperCase() === 'PATH') setCi('PATH', v);
-      else if (v === undefined) delete clean[k];
-      else setCi(k, v);
+      if (k.toUpperCase() === 'PATH') {
+        if (v === undefined) deleteEnvCaseInsensitive(clean, 'PATH');
+        else setEnvCaseInsensitive(clean, 'PATH', v);
+      } else if (v === undefined) {
+        delete clean[k];
+      } else {
+        setEnvCaseInsensitive(clean, k, v);
+      }
     }
   }
 
@@ -304,9 +307,9 @@ export function prepareIsolatedChildEnv(
       return dir;
     })();
 
-  clean['TEMP'] = effectiveTmp;
-  clean['TMP'] = effectiveTmp;
-  clean['TMPDIR'] = effectiveTmp;
+  setEnvCaseInsensitive(clean, 'TEMP', effectiveTmp);
+  setEnvCaseInsensitive(clean, 'TMP', effectiveTmp);
+  setEnvCaseInsensitive(clean, 'TMPDIR', effectiveTmp);
 
   const isolatedHome = path.join(effectiveTmp, `.rehearsal-home-${process.pid}-${crypto.randomBytes(3).toString('hex')}`);
   const isolatedCodexHome = path.join(isolatedHome, '.codex');
@@ -314,13 +317,17 @@ export function prepareIsolatedChildEnv(
   const isolatedAppData = path.join(isolatedHome, 'appdata');
   const isolatedLocalAppData = path.join(isolatedHome, 'localappdata');
   for (const d of [isolatedCodexHome, isolatedHermesHome, isolatedAppData, isolatedLocalAppData]) fs.mkdirSync(d, { recursive: true });
-  setCi('HOME', isolatedHome);
-  setCi('USERPROFILE', isolatedHome);
-  setCi('CODEX_HOME', isolatedCodexHome);
-  setCi('HERMES_HOME', isolatedHermesHome);
-  if (!Object.keys(extra ?? {}).some((k) => k.toUpperCase() === 'APPDATA')) setCi('APPDATA', isolatedAppData);
-  if (!Object.keys(extra ?? {}).some((k) => k.toUpperCase() === 'LOCALAPPDATA')) setCi('LOCALAPPDATA', isolatedLocalAppData);
-  setCi('HERMES_CLI_PATH', undefined);
+  setEnvCaseInsensitive(clean, 'HOME', isolatedHome);
+  setEnvCaseInsensitive(clean, 'USERPROFILE', isolatedHome);
+  setEnvCaseInsensitive(clean, 'CODEX_HOME', isolatedCodexHome);
+  setEnvCaseInsensitive(clean, 'HERMES_HOME', isolatedHermesHome);
+  if (!Object.keys(extra ?? {}).some((k) => k.toUpperCase() === 'APPDATA')) {
+    setEnvCaseInsensitive(clean, 'APPDATA', isolatedAppData);
+  }
+  if (!Object.keys(extra ?? {}).some((k) => k.toUpperCase() === 'LOCALAPPDATA')) {
+    setEnvCaseInsensitive(clean, 'LOCALAPPDATA', isolatedLocalAppData);
+  }
+  deleteEnvCaseInsensitive(clean, 'HERMES_CLI_PATH');
   return {
     env: clean,
     cleanup() {

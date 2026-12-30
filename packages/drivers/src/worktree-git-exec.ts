@@ -1,13 +1,12 @@
 // packages/drivers/src/worktree-git-exec.ts — Git 子进程托管执行（超时与超限输出统一经进程树两阶段停稳并产出诚实 stopEvidence）
 
-import crypto from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import { ContractError, ERROR_CODES, type StopEvidence } from '@ovsr/protocol';
 import {
   createProcessTreeController,
   spawnManagedProcess,
+  writeFileAtomicAsync,
   type GitExecResult,
   type PosixGroupKiller,
   type ProcessLike,
@@ -60,11 +59,11 @@ export function readBoundedFileBytesSync(
   }
 }
 
-export function writeAtomicArchiveFile(filePath: string, data: string | Uint8Array): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, filePath);
+export async function writeAtomicArchiveFile(
+  filePath: string,
+  data: string | Uint8Array,
+): Promise<void> {
+  await writeFileAtomicAsync(filePath, data);
 }
 
 export const DEFAULT_GIT_MAX_STDOUT_BYTES = 32 * 1024 * 1024;

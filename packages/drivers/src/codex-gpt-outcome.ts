@@ -12,7 +12,7 @@ import {
   type RunLiveness,
   type StopEvidence,
 } from '@ovsr/protocol';
-import { isStopEvidenceSettled } from '@ovsr/platform';
+import { isStopEvidenceSettled, writeFileAtomicSync } from '@ovsr/platform';
 import { ensureAnchoredRunArchiveDir, isValidArchiveRunId } from './run-archive-path.ts';
 import {
   CODEX_PREVIEW_MAX_CHARS,
@@ -63,6 +63,8 @@ export function buildCodexDisposedOutcome(
 export function buildCodexCompletedOutcome(params: {
   readonly runId: string;
   readonly runsDir?: string;
+  /** 为 true 时跳过驱动侧 report.md 落盘，由 Sidecar 唯一归档。 */
+  readonly skipReportWrite?: boolean;
   readonly reportText: string;
   readonly effectiveEphemeral: boolean;
   readonly threadId: string | null;
@@ -82,7 +84,7 @@ export function buildCodexCompletedOutcome(params: {
   }
 
   let reportPath: string | undefined;
-  if (nonEmptyString(params.runsDir)) {
+  if (params.skipReportWrite !== true && nonEmptyString(params.runsDir)) {
     try {
       const anchored = ensureAnchoredRunArchiveDir(
         params.runsDir!,
@@ -100,7 +102,7 @@ export function buildCodexCompletedOutcome(params: {
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
-      fs.writeFileSync(reportPath, reportContent, 'utf8');
+      writeFileAtomicSync(reportPath, reportContent, { encoding: 'utf8' });
     } catch (err) {
       return {
         status: 'failed',
@@ -339,6 +341,8 @@ export function extractMatchedCodexTurnReadback(params: {
 export async function settleCodexTurnAfterLoop(params: {
   readonly runId: string;
   readonly runsDir?: string;
+  /** 为 true 时跳过驱动侧 report.md 落盘，由 Sidecar 唯一归档。 */
+  readonly skipReportWrite?: boolean;
   readonly effectiveEphemeral: boolean;
   readonly threadId: string | null;
   readonly turnTerminalStatus: string | null;
@@ -397,6 +401,7 @@ export async function settleCodexTurnAfterLoop(params: {
     outcome: buildCodexCompletedOutcome({
       runId: params.runId,
       runsDir: params.runsDir,
+      skipReportWrite: params.skipReportWrite,
       reportText: finalReport,
       effectiveEphemeral: params.effectiveEphemeral,
       threadId: params.threadId,

@@ -11,7 +11,7 @@ import {
   type WorktreeAttachment,
 } from '@ovsr/protocol';
 import { CODEX_DEFAULT_HARD_TIMEOUT_MS, DEFAULT_ACP_DEADLINE_MS } from '@ovsr/drivers';
-import { foldPathKey } from '@ovsr/platform';
+import { foldFrozenCwdKey } from '@ovsr/platform';
 import type { CaseDetailView, RunDetailView } from '@ovsr/store';
 import type { LaunchRunRequest } from './dispatch-parse.ts';
 import { resolveStoredRunWorkspaceCoords } from './workspace-coords.ts';
@@ -52,6 +52,7 @@ export interface ResolvedStoredRunLaunchWorkspace {
   readonly worktree?: WorktreeAttachment;
   readonly reuseWorktree?: LaunchRunRequest['reuseWorktree'];
   readonly expectedLockedCheckout?: LaunchRunRequest['expectedLockedCheckout'];
+  readonly isolatedReadOnlyGuard?: LaunchRunRequest['isolatedReadOnlyGuard'];
   readonly isolatedFromAuthorWorktree: boolean;
 }
 
@@ -93,7 +94,13 @@ export function shouldIsolateReadOnlyFromWorktree(params: {
   return false;
 }
 
-/** 计算已预留 Run 启动时的工作目录、工作树挂载与期望检出标识。 */
+function nonEmptyStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** 计算已预留 Run 启动时的工作目录、工作树挂载与期望检出标识（复挂优先消费 t0 冻结物理快照，绝不将可变 Junction 延迟到 t1 重解析）。 */
 export function resolveStoredRunLaunchWorkspace(params: {
   readonly caseDetail: CaseDetailView;
   readonly runDetail: RunDetailView;
@@ -107,6 +114,34 @@ export function resolveStoredRunLaunchWorkspace(params: {
   const ws = runDetail.workspace;
   const lc = ws?.lifecycle ?? {};
 
+  const rawRunFrozen = runDetail.input['expectedLockedCheckout'];
+  const runFrozen =
+    rawRunFrozen && typeof rawRunFrozen === 'object' && !Array.isArray(rawRunFrozen)
+      ? (rawRunFrozen as Readonly<Record<string, unknown>>)
+      : null;
+  const runFrozenRoot = nonEmptyStr(runFrozen?.['checkoutRoot']);
+  const runFrozenKey = nonEmptyStr(runFrozen?.['checkoutKey']);
+  const runFrozenSourceRoot = nonEmptyStr(runFrozen?.['sourceCheckoutRoot']);
+
+  const isWsHeldByCase = ws?.ownerCaseId === caseDetail.caseId;
+  const lcLockedRoot = isWsHeldByCase ? nonEmptyStr(lc['lockedPhysicalCheckoutRoot']) : undefined;
+  const lcLockedKey = isWsHeldByCase ? nonEmptyStr(lc['lockedPhysicalCheckoutKey']) : undefined;
+  const hasFrozenSnapshot = Boolean(
+    (runFrozenRoot && runFrozenKey) || (lcLockedRoot && lcLockedKey),
+  );
+  const frozenCheckoutRoot =
+    runFrozenRoot && runFrozenKey
+      ? runFrozenRoot
+      : lcLockedRoot && lcLockedKey
+        ? lcLockedRoot
+        : undefined;
+  const frozenCheckoutKey =
+    runFrozenRoot && runFrozenKey
+      ? runFrozenKey
+      : lcLockedRoot && lcLockedKey
+        ? lcLockedKey
+        : undefined;
+
   const isolateReadOnly = shouldIsolateReadOnlyFromWorktree({
     caseDetail,
     runDetail,
@@ -119,16 +154,23 @@ export function resolveStoredRunLaunchWorkspace(params: {
     caseDetail,
     workspace: ws,
     isolateReadOnly,
+    frozenSourceCheckoutRoot: runFrozenSourceRoot,
   });
+  const effectiveSourceCheckoutRoot = runFrozenSourceRoot ?? sourceCheckoutRoot;
 
   if (isolateReadOnly && ws) {
     return {
       cwd,
       cwdRel,
-      checkoutKey: `git:${foldPathKey(sourceCheckoutRoot)}`,
+      checkoutKey: `git:${foldFrozenCwdKey(effectiveSourceCheckoutRoot)}`,
       worktree: undefined,
       reuseWorktree: undefined,
       expectedLockedCheckout: undefined,
+      isolatedReadOnlyGuard: {
+        expectedSourceRoot: effectiveSourceCheckoutRoot,
+        authorWorktreeRoot: frozenCheckoutRoot ?? ws.checkoutRoot,
+        ...(!runFrozenSourceRoot ? { legacyUnfrozen: true as const } : {}),
+      },
       isolatedFromAuthorWorktree: true,
     };
   }
@@ -141,29 +183,36 @@ export function resolveStoredRunLaunchWorkspace(params: {
     typeof firstRunInput?.['workspaceMode'] === 'string'
       ? (firstRunInput['workspaceMode'] as string)
       : undefined;
-  const isExplicitReuse = configWsMode === 'reuse' || firstRunWsMode === 'reuse';
+  const effectiveWorkspaceMode =
+    configWsMode ?? firstRunWsMode ?? extractWorkspaceModeFromStartControlPost(caseDetail);
+  const isExplicitReuse = effectiveWorkspaceMode === 'reuse';
+  const isExplicitDirect = effectiveWorkspaceMode === 'direct';
 
   let reuseWorktree: LaunchRunRequest['reuseWorktree'];
   let expectedLockedCheckout: LaunchRunRequest['expectedLockedCheckout'];
-  if (!worktreeOverride && ws && (ws.kind === 'worktree' || isExplicitReuse)) {
+  // 显式 direct 派发即使命中历史已登记 worktree 行，也必须按目标目录自身直接执行，严禁继承其历史宿主 sourceCheckoutRoot
+  if (!worktreeOverride && !isExplicitDirect && ws && (ws.kind === 'worktree' || isExplicitReuse)) {
     reuseWorktree = {
       worktreePath: ws.checkoutRoot,
-      ...(ws.kind === 'worktree' ? { expectedCheckoutRoot: sourceCheckoutRoot } : {}),
+      ...(ws.kind === 'worktree' ? { expectedCheckoutRoot: effectiveSourceCheckoutRoot } : {}),
       cwdRel,
       baselineCommit: ws.baseCommit,
       scope: plan.scope,
     };
     expectedLockedCheckout = {
-      checkoutRoot: ws.checkoutRoot,
-      checkoutKey: ws.checkoutKey,
-      ...(ws.kind === 'worktree' ? { sourceCheckoutRoot } : {}),
+      checkoutRoot: frozenCheckoutRoot ?? ws.checkoutRoot,
+      checkoutKey: frozenCheckoutKey ?? ws.checkoutKey,
+      ...(ws.kind === 'worktree' ? { sourceCheckoutRoot: effectiveSourceCheckoutRoot } : {}),
+      ...(!hasFrozenSnapshot ? { legacyUnfrozen: true as const } : {}),
     };
   }
+
+  const effectiveCheckoutKey = frozenCheckoutKey ?? ws?.checkoutKey;
 
   return {
     cwd,
     cwdRel,
-    ...(ws?.checkoutKey ? { checkoutKey: ws.checkoutKey } : {}),
+    ...(effectiveCheckoutKey ? { checkoutKey: effectiveCheckoutKey } : {}),
     worktree: worktreeOverride,
     reuseWorktree,
     expectedLockedCheckout,

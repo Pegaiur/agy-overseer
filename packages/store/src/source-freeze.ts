@@ -23,6 +23,7 @@ import {
   resolveCaseCheckoutRoot,
   resolveOriginCheckoutForRun,
   resolveVerifiedSalonConvergence,
+  type RawCaseRow,
   type RawPostRow,
 } from './source-freeze-helpers.ts';
 import {
@@ -92,6 +93,48 @@ export function freezeCaseSourcesRead(
     dedupedBytesByKey.set(artifact.sourceKey, { artifactId, bytes: artifact.bytes });
   };
 
+  /** 按实际产出帖子的 source_run_id 核验产生期物理检出归属（全缺运行行时才回退 Case 检出根）。 */
+  const assertPostsOriginSameCheckout = (
+    posts: readonly RawPostRow[],
+    caseRow: RawCaseRow,
+    sourceDesc: string,
+  ): void => {
+    const checkedRunIds = new Set<string>();
+    let checkedAnyRun = false;
+    for (const p of posts) {
+      if (!p.source_run_id || checkedRunIds.has(p.source_run_id)) continue;
+      checkedRunIds.add(p.source_run_id);
+      try {
+        const runRow = loadRunWithWs(db, p.source_run_id);
+        const originCheckout = resolveOriginCheckoutForRun(runRow, caseRow.project_root, platform);
+        assertSameCheckout({
+          sourceDesc,
+          sourceCheckoutRoot: originCheckout.checkoutRoot,
+          sourceCheckoutKey: originCheckout.checkoutKey,
+          targetCheckoutRoot: input.targetCheckoutRoot,
+          targetCheckoutKey: input.targetCheckoutKey,
+          platform,
+        });
+        checkedAnyRun = true;
+      } catch (err) {
+        if (err instanceof ContractError && err.reason === 'source_checkout_mismatch') {
+          throw err;
+        }
+      }
+    }
+    if (!checkedAnyRun) {
+      const srcCheckout = resolveCaseCheckoutRoot(db, caseRow, platform);
+      assertSameCheckout({
+        sourceDesc,
+        sourceCheckoutRoot: srcCheckout.checkoutRoot,
+        sourceCheckoutKey: srcCheckout.checkoutKey,
+        targetCheckoutRoot: input.targetCheckoutRoot,
+        targetCheckoutKey: input.targetCheckoutKey,
+        platform,
+      });
+    }
+  };
+
   for (const item of input.sources) {
     if (item.kind === 'post') {
       const post = db
@@ -122,19 +165,27 @@ export function freezeCaseSourcesRead(
           { reason: 'blind_review_pending', details: { postId: item.postId, caseId: caseRow.id } },
         );
       }
-      const srcCheckout = resolveCaseCheckoutRoot(db, caseRow, platform);
-      assertSameCheckout({
-        sourceDesc: `post:#${item.postId}`,
-        sourceCheckoutRoot: srcCheckout.checkoutRoot,
-        sourceCheckoutKey: srcCheckout.checkoutKey,
-        targetCheckoutRoot: input.targetCheckoutRoot,
-        targetCheckoutKey: input.targetCheckoutKey,
-        platform,
-      });
-
       const artifacts: FrozenSourceArtifact[] = [];
       if (post.kind === 'gather') {
         const gp = parseJsonObject(post.payload_json);
+        const rawIdsPrecheck = gp['replyPostIds'];
+        const childPostsForOrigin: RawPostRow[] = [];
+        if (Array.isArray(rawIdsPrecheck)) {
+          for (const rid of rawIdsPrecheck) {
+            if (typeof rid !== 'number' || !Number.isSafeInteger(rid) || rid < 1) continue;
+            const child = db
+              .prepare(
+                `SELECT id, case_id, kind, from_member, ref_post_id, source_run_id, payload_json
+                 FROM posts WHERE id = ? AND case_id = ?`,
+              )
+              .get(rid, caseRow.id) as RawPostRow | undefined;
+            if (child && isPostVisibleToWorker(vis, child.id)) {
+              childPostsForOrigin.push(child);
+            }
+          }
+        }
+        assertPostsOriginSameCheckout(childPostsForOrigin, caseRow, `post:#${item.postId}`);
+
         if (gp['incomplete'] === true || (Array.isArray(gp['missingMembers']) && gp['missingMembers'].length > 0)) {
           throw new ContractError(
             ERROR_CODES.STALE_CONTROL,
@@ -175,6 +226,7 @@ export function freezeCaseSourcesRead(
           artifacts.push(frozen);
         }
       } else {
+        assertPostsOriginSameCheckout([post], caseRow, `post:#${item.postId}`);
         const frozen = freezeSinglePostArtifact({
           post,
           label: item.label,
@@ -320,11 +372,24 @@ export function freezeCaseSourcesRead(
         { reason: 'unresolved_runs', details: { caseId: caseRow.id, unresolvedRunIds: unresolved } },
       );
     }
-    const srcCheckout = resolveCaseCheckoutRoot(db, caseRow, platform);
+    let earlySrcCheckout = resolveCaseCheckoutRoot(db, caseRow, platform);
+    if (caseRow.template !== 'salon' && caseRow.template !== 'consult' && caseRow.current_v > 0) {
+      const currentVPost = db
+        .prepare(`SELECT source_run_id FROM posts WHERE id = ? AND case_id = ?`)
+        .get(caseRow.current_v, caseRow.id) as { source_run_id: string | null } | undefined;
+      if (currentVPost?.source_run_id) {
+        try {
+          const currentVRun = loadRunWithWs(db, currentVPost.source_run_id);
+          earlySrcCheckout = resolveOriginCheckoutForRun(currentVRun, caseRow.project_root, platform);
+        } catch {
+          // 孤立 source_run_id 时回退 resolveCaseCheckoutRoot
+        }
+      }
+    }
     assertSameCheckout({
       sourceDesc: `case:${caseRow.id}`,
-      sourceCheckoutRoot: srcCheckout.checkoutRoot,
-      sourceCheckoutKey: srcCheckout.checkoutKey,
+      sourceCheckoutRoot: earlySrcCheckout.checkoutRoot,
+      sourceCheckoutKey: earlySrcCheckout.checkoutKey,
       targetCheckoutRoot: input.targetCheckoutRoot,
       targetCheckoutKey: input.targetCheckoutKey,
       platform,
@@ -423,6 +488,7 @@ export function freezeCaseSourcesRead(
           { reason: 'source_case_no_output', details: { caseId: caseRow.id } },
         );
       }
+      assertPostsOriginSameCheckout(convergedRoundPosts, caseRow, `case:${caseRow.id}`);
       for (const post of convergedRoundPosts) {
         const frozen = freezeSinglePostArtifact({
           post,
@@ -486,6 +552,7 @@ export function freezeCaseSourcesRead(
           { reason: 'source_case_no_output', details: { caseId: caseRow.id, gatherPostId: gatherRow.id } },
         );
       }
+      const expandedConsultReplies: RawPostRow[] = [];
       for (const rid of rawReplyIds) {
         if (typeof rid !== 'number' || !Number.isSafeInteger(rid) || rid < 1) continue;
         const replyPost = db
@@ -501,6 +568,10 @@ export function freezeCaseSourcesRead(
             { reason: 'blind_review_pending', details: { caseId: caseRow.id, postId: rid } },
           );
         }
+        expandedConsultReplies.push(replyPost);
+      }
+      assertPostsOriginSameCheckout(expandedConsultReplies, caseRow, `case:${caseRow.id}`);
+      for (const replyPost of expandedConsultReplies) {
         const frozen = freezeSinglePostArtifact({
           post: replyPost,
           label: item.label,
@@ -539,6 +610,7 @@ export function freezeCaseSourcesRead(
           { reason: 'source_case_no_output', details: { caseId: caseRow.id } },
         );
       }
+      assertPostsOriginSameCheckout([deliveryPost], caseRow, `case:${caseRow.id}`);
       const frozen = freezeSinglePostArtifact({
         post: deliveryPost,
         label: item.label,

@@ -11,7 +11,7 @@ import {
   type DecodedCodexSandbox,
   type DeliveredContextMetadata,
 } from '@ovsr/protocol';
-import { foldPathKey, normalizeWinPath } from '@ovsr/platform';
+import { foldFrozenCwdKey, type RealpathResolver } from '@ovsr/platform';
 import { buildDeliveredMetaBindingPatch } from './acp-lifecycle-helpers.ts';
 import {
   asRecord,
@@ -107,6 +107,7 @@ const EXTRA_DELIVERY_META_FILTER_KEYS: ReadonlySet<string> = new Set([
   'deliveredEntryPaths',
   'deliveredPeerGuide',
   'deliveredImagePaths',
+  'deliveredImageKeys',
   'deliveredOmittedImagePaths',
   'threadTitleKind',
   'configDiagnostics',
@@ -383,23 +384,37 @@ function collectCandidateRoots(proj: DesktopProjectCandidate): readonly string[]
 function extractRootVolumeKey(normFoldedPath: string): string | null {
   const driveMatch = /^([a-z]):(?:\/|$)/.exec(normFoldedPath);
   if (driveMatch) return `drive:${driveMatch[1]!}`;
-  const uncMatch = /^\/\/([^/]+)\/([^/]+)/.exec(normFoldedPath);
+  const uncMatch = /^\/\/([^/]+)\/([^/]+)(?:\/|$)/.exec(normFoldedPath);
   if (uncMatch) return `unc:${uncMatch[1]!}/${uncMatch[2]!}`;
-  if (normFoldedPath.startsWith('/')) return 'posix';
+  if (normFoldedPath.startsWith('/') && !normFoldedPath.startsWith('//')) return 'posix';
   return null;
+}
+
+function isStrictAncestorFoldedPath(cwdFolded: string, rootFolded: string): boolean {
+  if (cwdFolded.length === 0 || rootFolded.length === 0 || rootFolded === '//') return false;
+  if (cwdFolded === rootFolded) return false;
+  // 守住盘根 '/' 与 UNC '//' 以及非根路径的目录分隔符边界，防 '/' 误配 '//server/share' 或 'C:/repo' 误配 'C:/repo2'
+  if (rootFolded === '/') {
+    return cwdFolded.startsWith('/') && !cwdFolded.startsWith('//');
+  }
+  if (rootFolded.endsWith('/')) {
+    return cwdFolded.startsWith(rootFolded);
+  }
+  return cwdFolded.startsWith(`${rootFolded}/`);
 }
 
 function hasExplicitCrossDriveRootEvidence(
   candidate: DesktopProjectCandidate,
   normCwd: string,
   platform: NodeJS.Platform,
+  resolveReal?: RealpathResolver,
 ): boolean {
   const cwdVolume = extractRootVolumeKey(normCwd);
   if (!cwdVolume) return false;
   const candidateRoots = collectCandidateRoots(candidate);
   if (candidateRoots.length === 0) return false;
   const rootVolumes = candidateRoots
-    .map((r) => extractRootVolumeKey(foldPathKey(normalizeWinPath(r), platform).replace(/\/+$/, '')))
+    .map((r) => extractRootVolumeKey(foldFrozenCwdKey(r, platform, resolveReal)))
     .filter((v): v is string => v !== null);
   return rootVolumes.length > 0 && !rootVolumes.includes(cwdVolume);
 }
@@ -408,7 +423,7 @@ function hasExplicitCrossDriveRootEvidence(
  * 新持久线程项目匹配优先级：
  * 1. 显式项目名 / ID 匹配（explicitProject）；
  * 2. 精确根目录匹配（遍历项目全部 roots[] / root / rootPath / cwd / path）；
- * 3. 最长祖先根目录匹配（Windows 大小写折叠）；
+ * 3. 最长祖先根目录匹配（经 foldFrozenCwdKey 兼容 8.3、Junction 与 \\?\，并严守 '/' 与 'C:/' 盘根边界）；
  * 4. 推导目录名兜底匹配（fallbackProjectName）：仅在前三步均未命中、命中唯一项目且不存在明确异盘根证据时兜底，防跨盘同名误配。
  */
 export function matchDesktopProject(
@@ -418,6 +433,7 @@ export function matchDesktopProject(
     readonly explicitProject?: string | null;
     readonly fallbackProjectName?: string | null;
     readonly platform?: NodeJS.Platform;
+    readonly resolveReal?: RealpathResolver;
   },
 ): DesktopProjectCandidate | null {
   const platform = opts.platform ?? process.platform;
@@ -432,29 +448,31 @@ export function matchDesktopProject(
     if (exactByIdOrName) return exactByIdOrName;
   }
 
-  // foldPathKey 已将 Windows 反斜杠统一为 '/' 并执行大小写折叠，祖先判定一律按 '/' 分隔
-  const normCwd = foldPathKey(normalizeWinPath(opts.cwd), platform).replace(/\/+$/, '');
+  // foldFrozenCwdKey 保留盘根 '/' 与 'C:/' 尾斜杠，对非根路径去除尾斜杠，且跨平台合成路径不误调本机 realpath
+  const normCwd = foldFrozenCwdKey(opts.cwd, platform, opts.resolveReal);
 
   let exactRootMatch: DesktopProjectCandidate | null = null;
   let bestAncestor: { readonly project: DesktopProjectCandidate; readonly len: number } | null = null;
 
-  for (const proj of projects) {
-    const candidateRoots = collectCandidateRoots(proj);
-    for (const rawRoot of candidateRoots) {
-      const normRoot = foldPathKey(normalizeWinPath(rawRoot), platform).replace(/\/+$/, '');
-      if (normRoot.length === 0) continue;
+  if (normCwd.length > 0 && normCwd !== '//') {
+    for (const proj of projects) {
+      const candidateRoots = collectCandidateRoots(proj);
+      for (const rawRoot of candidateRoots) {
+        const normRoot = foldFrozenCwdKey(rawRoot, platform, opts.resolveReal);
+        if (normRoot.length === 0 || normRoot === '//') continue;
 
-      if (normCwd === normRoot) {
-        exactRootMatch = proj;
-        break;
-      }
-      if (normCwd.startsWith(`${normRoot}/`)) {
-        if (!bestAncestor || normRoot.length > bestAncestor.len) {
-          bestAncestor = { project: proj, len: normRoot.length };
+        if (normCwd === normRoot) {
+          exactRootMatch = proj;
+          break;
+        }
+        if (isStrictAncestorFoldedPath(normCwd, normRoot)) {
+          if (!bestAncestor || normRoot.length > bestAncestor.len) {
+            bestAncestor = { project: proj, len: normRoot.length };
+          }
         }
       }
+      if (exactRootMatch) break;
     }
-    if (exactRootMatch) break;
   }
 
   if (exactRootMatch) return exactRootMatch;
@@ -470,7 +488,7 @@ export function matchDesktopProject(
     );
     if (matchedByName.length === 1) {
       const candidate = matchedByName[0]!;
-      if (!hasExplicitCrossDriveRootEvidence(candidate, normCwd, platform)) {
+      if (!hasExplicitCrossDriveRootEvidence(candidate, normCwd, platform, opts.resolveReal)) {
         return candidate;
       }
     }

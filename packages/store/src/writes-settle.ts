@@ -28,6 +28,7 @@ import {
   normalizePendingWakeEntry,
   normalizePendingWakesList,
 } from './legacy-payloads.ts';
+import { releaseIdleWorkspaceOwnershipForCaseInTx } from './workspace-locks.ts';
 import {
   applySettledRunRowInTx,
   formatTerminalRunActivityText,
@@ -305,11 +306,7 @@ export function commitRunSettlementAndAdvanceTx(
     );
 
     if (decision.nextCaseState === 'closed') {
-      db.prepare(
-        `UPDATE workspaces
-         SET owner_case_id = NULL, updated_at = ?
-         WHERE owner_case_id = ? AND writer_run_id IS NULL`,
-      ).run(now, run.case_id);
+      releaseIdleWorkspaceOwnershipForCaseInTx(db, run.case_id, now);
     }
 
     const sysRequestId = `sys:settle:${run.id}:r${nextRevision}`;

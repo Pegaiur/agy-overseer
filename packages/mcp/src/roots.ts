@@ -1,7 +1,7 @@
 // packages/mcp/src/roots.ts — 双向 roots/list 控制器（500ms 超时、同代单飞、listChanged 缓存与唯一去重本地根）
 
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
-import { decodeLocalPathOrFileUri, foldPathKey, realpathSafe } from '@ovsr/platform';
+import { assertAbsoluteLocalPathOrFileUri, foldPathKey, realpathSafe } from '@ovsr/platform';
 
 export interface ClientRootsCapabilities {
   readonly supported: boolean;
@@ -41,7 +41,7 @@ function extractUniqueLocalRoots(rawResult: unknown): readonly string[] {
     }
     let localPath: string;
     try {
-      localPath = realpathSafe(decodeLocalPathOrFileUri(uri));
+      localPath = realpathSafe(assertAbsoluteLocalPathOrFileUri(uri, 'roots[].uri'));
     } catch {
       continue;
     }

@@ -255,6 +255,9 @@ export function assembleDriverPromptAndDeliveryMeta(
   const deliveredImagePaths =
     unified.pendingDeliveryMeta.deliveredImagePaths ??
     context.pendingDeliveryMeta?.deliveredImagePaths;
+  const deliveredImageKeys =
+    unified.pendingDeliveryMeta.deliveredImageKeys ??
+    context.pendingDeliveryMeta?.deliveredImageKeys;
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...unified.pendingDeliveryMeta,
     ...(directEntryPaths && !unified.pendingDeliveryMeta.deliveredEntryPaths
@@ -262,6 +265,9 @@ export function assembleDriverPromptAndDeliveryMeta(
       : {}),
     ...(deliveredImagePaths && deliveredImagePaths.length > 0
       ? { deliveredImagePaths }
+      : {}),
+    ...(deliveredImageKeys && deliveredImageKeys.length > 0
+      ? { deliveredImageKeys }
       : {}),
   };
 

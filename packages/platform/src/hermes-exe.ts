@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
-import { buildWorkerEnv } from './env.ts';
+import { buildWorkerEnv, readEnvCaseInsensitive, setEnvCaseInsensitive } from './env.ts';
 import {
   classifyProbeStopError,
   isExecutableFile,
@@ -13,10 +13,13 @@ import {
   type ExecutableFsLike,
   type ProbeStopInfo,
 } from './executable.ts';
+import { decodeLocalPathOrFileUri, realpathSafe } from './layout.ts';
+import { assertSafeLocalPath, foldPathKey } from './path-lexical.ts';
 import {
   DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   resolveDriverProbeTimeoutMs,
 } from './probe-config.ts';
+import { buildWinCmdSpawnSpec, type WinCmdSpawnSpec } from './spawn-process.ts';
 
 export const DEFAULT_HERMES_PROBE_TIMEOUT_MS = DEFAULT_DRIVER_PROBE_TIMEOUT_MS;
 
@@ -64,30 +67,6 @@ export interface ProbeHermesCliOptions extends ResolveHermesExecutableOptions {
   readonly execProbe?: HermesProbeExecutor;
 }
 
-function getEnvCaseInsensitive(
-  env: Readonly<Record<string, string | undefined>>,
-  keyName: string,
-): string | undefined {
-  if (typeof env[keyName] === 'string') return env[keyName];
-  const upper = keyName.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper && typeof v === 'string') {
-      return v;
-    }
-  }
-  return undefined;
-}
-
-function setEnvCaseInsensitive(env: Record<string, string>, key: string, value: string): void {
-  const upper = key.toUpperCase();
-  for (const existing of Object.keys(env)) {
-    if (existing.toUpperCase() === upper && existing !== key) {
-      delete env[existing];
-    }
-  }
-  env[key] = value;
-}
-
 function buildDefaultCommonHermesPaths(
   env: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform,
@@ -97,25 +76,25 @@ function buildDefaultCommonHermesPaths(
   const effectiveHome =
     homeDir ??
     (platform === 'win32'
-      ? (getEnvCaseInsensitive(env, 'USERPROFILE') ?? getEnvCaseInsensitive(env, 'HOME'))
-      : getEnvCaseInsensitive(env, 'HOME'));
+      ? (readEnvCaseInsensitive(env, 'USERPROFILE') ?? readEnvCaseInsensitive(env, 'HOME'))
+      : readEnvCaseInsensitive(env, 'HOME'));
 
   if (platform === 'win32') {
-    const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA');
+    const localAppData = readEnvCaseInsensitive(env, 'LOCALAPPDATA');
     if (localAppData && localAppData.trim().length > 0) {
       out.push(
-        path.join(localAppData, 'Programs', 'hermes', 'hermes.exe'),
-        path.join(localAppData, 'Programs', 'hermes', 'hermes.cmd'),
-        path.join(localAppData, 'hermes', 'bin', 'hermes.exe'),
-        path.join(localAppData, 'hermes', 'bin', 'hermes.cmd'),
+        path.win32.join(localAppData, 'Programs', 'hermes', 'hermes.exe'),
+        path.win32.join(localAppData, 'Programs', 'hermes', 'hermes.cmd'),
+        path.win32.join(localAppData, 'hermes', 'bin', 'hermes.exe'),
+        path.win32.join(localAppData, 'hermes', 'bin', 'hermes.cmd'),
       );
     }
     if (effectiveHome && effectiveHome.trim().length > 0) {
       out.push(
-        path.join(effectiveHome, '.hermes', 'bin', 'hermes.exe'),
-        path.join(effectiveHome, '.hermes', 'bin', 'hermes.cmd'),
-        path.join(effectiveHome, '.local', 'bin', 'hermes.exe'),
-        path.join(effectiveHome, '.local', 'bin', 'hermes.cmd'),
+        path.win32.join(effectiveHome, '.hermes', 'bin', 'hermes.exe'),
+        path.win32.join(effectiveHome, '.hermes', 'bin', 'hermes.cmd'),
+        path.win32.join(effectiveHome, '.local', 'bin', 'hermes.exe'),
+        path.win32.join(effectiveHome, '.local', 'bin', 'hermes.cmd'),
       );
     }
   } else {
@@ -150,7 +129,7 @@ export function resolveHermesExecutable(
     }
   };
 
-  const explicit = getEnvCaseInsensitive(env, 'HERMES_CLI_PATH')?.trim();
+  const explicit = readEnvCaseInsensitive(env, 'HERMES_CLI_PATH')?.trim();
   const exeCheckOpts = {
     env,
     platform,
@@ -207,31 +186,39 @@ function defaultExecHermesProbe(
     return Promise.resolve({ ok: false, aborted: true, code: 'ABORTED' });
   }
 
+  // 复用 Worker 黑名单清洗逻辑并前置批处理规范构造，避免异常早退时访问未初始化的 onAbort（TDZ）
+  const cleanEnv = buildWorkerEnv(options.env, 'hermes');
+  let spec: WinCmdSpawnSpec;
+  try {
+    spec = buildWinCmdSpawnSpec(exe, args, cleanEnv, process.platform);
+  } catch (err) {
+    return Promise.resolve({
+      ok: false,
+      code: err instanceof ContractError ? err.code : 'INVALID_INPUT',
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   return new Promise<HermesProbeExecResult>((resolve) => {
     let settled = false;
+    let onAbort: (() => void) | null = null;
     const finish = (res: HermesProbeExecResult) => {
       if (settled) return;
       settled = true;
-      if (options.signal) {
+      if (options.signal && onAbort) {
         options.signal.removeEventListener('abort', onAbort);
       }
       resolve(res);
     };
 
-    // 复用 Worker 黑名单清洗逻辑，严禁探活子进程继承宿主 ANTIGRAVITY_* / PLUGIN_* 敏感变量
-    const cleanEnv = buildWorkerEnv(options.env, 'hermes');
-
-    const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(exe);
-    const cmd = isWinBatch ? (cleanEnv['ComSpec'] ?? cleanEnv['COMSPEC'] ?? 'cmd.exe') : exe;
-    const cmdArgs = isWinBatch ? ['/d', '/s', '/c', exe, ...args] : [...args];
-
     const child = execFile(
-      cmd,
-      cmdArgs,
+      spec.command,
+      [...spec.args],
       {
         windowsHide: true,
         timeout: Math.max(1, Math.floor(options.timeoutMs)),
         env: cleanEnv,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       },
       (err) => {
         if (!err) {
@@ -255,7 +242,7 @@ function defaultExecHermesProbe(
       },
     );
 
-    const onAbort = () => {
+    onAbort = () => {
       try {
         child.kill();
       } catch {
@@ -464,6 +451,27 @@ function nonEmpty(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function normalizeLexicalProjectTarget(
+  input: ResolveHermesMemoryKeyInput,
+  fallbackRunId: string,
+): string {
+  const checkoutKey = nonEmpty(input.checkoutKey);
+  if (checkoutKey) {
+    const match = /^(git|dir):(.*)$/i.exec(checkoutKey);
+    if (match) {
+      const prefix = match[1]!.toLowerCase();
+      const rest = match[2]!.trim();
+      return rest.length > 0 ? `${prefix}:${foldPathKey(rest)}` : `${prefix}:`;
+    }
+    return foldPathKey(checkoutKey);
+  }
+  const projectId = nonEmpty(input.projectId);
+  if (projectId) return projectId;
+  const cwd = nonEmpty(input.cwd);
+  if (cwd) return foldPathKey(cwd);
+  return fallbackRunId;
+}
+
 /**
  * 零磁盘 I/O 计算 Hermes 逻辑记忆域与互斥键：
  * - 独立盲审强制 run 域；
@@ -508,8 +516,7 @@ export function resolveHermesMemoryKey(
       };
     }
     case 'project': {
-      const target =
-        nonEmpty(input.checkoutKey) ?? nonEmpty(input.projectId) ?? nonEmpty(input.cwd) ?? runId;
+      const target = normalizeLexicalProjectTarget(input, runId);
       return {
         memoryScope: 'project',
         memoryKey: `hermes:project:${makeSafeMemorySegment(target)}`,
@@ -525,16 +532,8 @@ export function resolveHermesMemoryKey(
   }
 }
 
-function isNetworkOrUncPath(raw: string): boolean {
-  const normalizedSlash = raw.replaceAll('\\', '/');
-  if (raw.startsWith('\\\\') || normalizedSlash.startsWith('//')) return true;
-  if (/^\\\\[?.]\\UNC\\/i.test(raw) || /^\/\/[?.]\/UNC\//i.test(normalizedSlash)) return true;
-  if (/^file:\/\/[^/]/i.test(normalizedSlash)) return true;
-  return false;
-}
-
 /**
- * 规范化显式传入的 hermesHome 路径并严格拒绝网络/UNC 路径（含 percent 编码绕过）。
+ * 规范化显式传入的 hermesHome 路径并严格拒绝网络/UNC、设备路径与 NTFS ADS（含 percent 编码绕过）。
  * 空/空白返回 null（表示沿用用户默认 HOME/HERMES_HOME）。
  */
 export function normalizeExplicitHermesHome(
@@ -560,24 +559,50 @@ export function normalizeExplicitHermesHome(
     // 非 percent 编码原样保留
   }
 
-  if (isNetworkOrUncPath(trimmed) || isNetworkOrUncPath(decoded)) {
+  if (/[\x00-\x1f\x7f]/.test(decoded)) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      `hermesHome 禁止使用网络或 UNC 路径：${rawPath}`,
+      'hermesHome 包含非法控制字符。',
       { reason: 'invalid_hermes_home' },
     );
   }
 
-  const resolved = path.resolve(cwd, decoded);
-  if (isNetworkOrUncPath(resolved)) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `hermesHome 解析结果指向网络/UNC 路径：${resolved}`,
-      { reason: 'invalid_hermes_home' },
-    );
+  let localTarget = decoded;
+  if (/^file:\/\//i.test(trimmed) || /^file:\/\//i.test(decoded)) {
+    const uriInput = /^file:\/\//i.test(trimmed) ? trimmed : decoded;
+    try {
+      localTarget = decodeLocalPathOrFileUri(uriInput, 'hermesHome');
+    } catch (err) {
+      if (err instanceof ContractError) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, err.message, {
+          reason: 'invalid_hermes_home',
+        });
+      }
+      throw err;
+    }
+    if (/[\x00-\x1f\x7f]/.test(localTarget)) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        'hermesHome 包含非法控制字符。',
+        { reason: 'invalid_hermes_home' },
+      );
+    }
+    assertSafeLocalPath(localTarget, {
+      fieldName: 'hermesHome',
+      reasonOverride: 'invalid_hermes_home',
+    });
+  } else {
+    assertSafeLocalPath(trimmed, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
+    assertSafeLocalPath(decoded, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
   }
 
-  return resolved;
+  const resolved = path.resolve(cwd, localTarget);
+  assertSafeLocalPath(resolved, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
+
+  const realResolved = realpathSafe(resolved);
+  assertSafeLocalPath(realResolved, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
+
+  return realResolved;
 }
 
 /**

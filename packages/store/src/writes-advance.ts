@@ -5,9 +5,12 @@ import {
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
   type RunAccess, type SendState, type StopEvidence, type TerminalRunStatus,
 } from '@ovsr/protocol';
+import type { RealpathResolver } from '@ovsr/platform';
 import {
   parseJsonObject, runImmediateTransaction, type SqliteDatabaseLike,
 } from './db-types.ts';
+import { releaseIdleWorkspaceOwnershipForCaseInTx } from './workspace-locks.ts';
+import { preResolveWorkspaceAliasesRead } from './workspace-lookup.ts';
 import {
   parseReturnHolds, refundReturnHold,
   restoreReturnHoldOnPreSendFailure, serializeReturnHolds,
@@ -124,6 +127,7 @@ export interface SettleAndAdvanceInput {
   }) => AdvancePlanOutcome | null;
   /** 仅用于测试在 SAVEPOINT ovsr_advance_sp 内精确注入故障。 */
   readonly injectSavepointError?: () => void;
+  readonly resolveReal?: RealpathResolver;
   readonly now?: string;
 }
 
@@ -158,6 +162,9 @@ export function settleRunAndAdvanceWithSavepointTx(
   input: SettleAndAdvanceInput,
 ): SettleAndAdvanceResult {
   const now = input.now ?? new Date().toISOString();
+  const preResolved = preResolveWorkspaceAliasesRead(db, {
+    resolveReal: input.resolveReal,
+  });
 
   return runImmediateTransaction(db, () => {
     const run = db
@@ -516,8 +523,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           `UPDATE cases SET state = ?, reason = ?, revision = ?, updated_at = ?, closed_at = ? WHERE id = ?`,
         ).run(targetState, fact.reason, nextRev, now, targetState === 'closed' ? now : null, caseRow.id);
         if (targetState === 'closed') {
-          db.prepare(`UPDATE workspaces SET owner_case_id = NULL, updated_at = ? WHERE owner_case_id = ? AND writer_run_id IS NULL`)
-            .run(now, caseRow.id);
+          releaseIdleWorkspaceOwnershipForCaseInTx(db, caseRow.id, now);
         }
         insertSystemControlPost(
           db, caseRow.id, caseRow.segment, `sys:settle:${run.id}:r${nextRev}`,
@@ -580,6 +586,7 @@ export function settleRunAndAdvanceWithSavepointTx(
           runTurnBroadcastKind: plan.broadcast?.kind ?? null,
           defaultWorkspaceId: run.workspace_id,
           excludeBusyRunId: run.id,
+          preResolved,
           injectSavepointError: input.injectSavepointError,
         },
         now,

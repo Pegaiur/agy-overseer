@@ -225,6 +225,16 @@ function validateUiAcyclic(uiFiles: ReadonlyMap<string, string>): SourceViolatio
   }));
 }
 
+/** 校验 @ovsr/platform 内部模块依赖严格无环（DFS 有向环检测）。 */
+function validatePlatformAcyclic(platformFiles: ReadonlyMap<string, string>): SourceViolation[] {
+  const graph = buildRelativeImportGraph(platformFiles, LAYER_AST_OPTIONS);
+  return detectImportCycles(graph).map((cycle) => ({
+    file: cycle[0]!,
+    rule: 'platform-internal-cycle',
+    detail: `@ovsr/platform 存在内部循环依赖：${cycle.join(' -> ')}`,
+  }));
+}
+
 /** 递归校验 @ovsr/protocol/ui 可达模块闭包：严禁直接或间接引入 tools.ts 或主持工具令牌。 */
 function validateProtocolUiClosure(fileMap: ReadonlyMap<string, string>): SourceViolation[] {
   const violations: SourceViolation[] = [];
@@ -320,6 +330,7 @@ test('精确 7 个扁平私有 workspace 包与 package.json 单向 DAG 声明�
 
 test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportTypeNode 校验与相对 .ts 后缀', () => {
   const violations: SourceViolation[] = [];
+  const platformFiles = new Map<string, string>();
   const protocolFiles = new Map<string, string>();
   const uiFiles = new Map<string, string>();
 
@@ -328,7 +339,9 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
     for (const filePath of collectSourceFiles(srcDir, ['.ts', '.tsx'])) {
       const relFile = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
       const content = fs.readFileSync(filePath, 'utf8');
-      if (pkgDir === 'protocol') {
+      if (pkgDir === 'platform') {
+        platformFiles.set(relFile, content);
+      } else if (pkgDir === 'protocol') {
         protocolFiles.set(relFile, content);
       } else if (pkgDir === 'ui') {
         uiFiles.set(relFile, content);
@@ -337,6 +350,7 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
     }
   }
 
+  violations.push(...validatePlatformAcyclic(platformFiles));
   violations.push(...validateProtocolUiClosure(protocolFiles));
   violations.push(...validateUiAcyclic(uiFiles));
 
@@ -577,6 +591,12 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
     ['packages/ui/src/b.ts', "import { a } from './a.ts'; export const b = a;\n"],
   ]);
   assert.ok(validateUiAcyclic(cyclicUi).some((v) => v.rule === 'ui-internal-cycle'));
+
+  const cyclicPlatform = new Map<string, string>([
+    ['packages/platform/src/layout.ts', "import { foldFrozenCwdKey } from './workspace.ts'; export const x = foldFrozenCwdKey;\n"],
+    ['packages/platform/src/workspace.ts', "import { realpathSafe } from './layout.ts'; export const y = realpathSafe;\n"],
+  ]);
+  assert.ok(validatePlatformAcyclic(cyclicPlatform).some((v) => v.rule === 'platform-internal-cycle'));
 
   // 6b. React 19 / .tsx 边界：自有 .tsx 含 dangerouslySetInnerHTML、innerHTML 或静态拼接计算键必被拦截；非 @ovsr/ui .tsx 与 react 依赖必被拦截
   const badUiTsx = validatePackageSource(

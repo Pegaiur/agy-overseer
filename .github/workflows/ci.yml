@@ -57,7 +57,35 @@ jobs:
 
       - name: Run full offline test suite
         timeout-minutes: 20
-        run: pnpm run test:all
+        run: |
+          $testTempDir = Join-Path $env:RUNNER_TEMP ('ovsr 临时 目录 ' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+          New-Item -ItemType Directory -Path $testTempDir -Force | Out-Null
+          $origTemp = $env:TEMP
+          $origTmp = $env:TMP
+          $env:TEMP = $testTempDir
+          $env:TMP = $testTempDir
+          $exitCode = 1
+          try {
+            pnpm run test:all
+            $exitCode = if ($null -eq $LASTEXITCODE) { 1 } else { $LASTEXITCODE }
+          } finally {
+            $env:TEMP = $origTemp
+            $env:TMP = $origTmp
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+              if (-not (Test-Path -LiteralPath $testTempDir)) { break }
+              try {
+                Remove-Item -LiteralPath $testTempDir -Recurse -Force -ErrorAction Stop
+                break
+              } catch {
+                if ($attempt -eq 5) {
+                  Write-Warning "清理测试临时目录失败（不覆盖测试退出码）：$($_.Exception.Message)"
+                } else {
+                  Start-Sleep -Milliseconds (100 * $attempt)
+                }
+              }
+            }
+          }
+          exit $exitCode
 
       - name: Build static bundle
         run: pnpm run build

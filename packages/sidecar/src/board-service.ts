@@ -7,7 +7,7 @@ import {
   type BoardWorkspaceProjection,
   type DriverRegistryPort,
 } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { assertAbsoluteLocalPathOrFileUri, foldPathKey, realpathSafe } from '@ovsr/platform';
 import {
   BOARD_ARTIFACT_DEFAULT_LIMIT,
   BOARD_ARTIFACT_MAX_LIMIT,
@@ -215,14 +215,18 @@ export async function handleBoardList(params: {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `无效的 scope：${rawScope}`);
   }
   const projectId = asOptionalStrictString(input['projectId'], 'projectId');
-  const projectPath = asOptionalStrictString(input['projectPath'], 'projectPath');
-  if (projectId && projectPath) {
+  const rawProjectPath = asOptionalStrictString(input['projectPath'], 'projectPath');
+  if (projectId && rawProjectPath) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
       'projectId 与 projectPath 互斥，禁止同时传入。',
       { reason: 'conflicting_workspace_selectors' },
     );
   }
+  const projectPath =
+    rawProjectPath !== undefined
+      ? assertAbsoluteLocalPathOrFileUri(rawProjectPath, 'projectPath')
+      : undefined;
   const adapter = asOptionalStrictString(input['adapter'], 'adapter');
   const threadId = asOptionalStrictString(input['threadId'], 'threadId', 1, 128);
   const status = asOptionalStrictString(input['status'], 'status');

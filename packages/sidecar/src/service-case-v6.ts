@@ -355,6 +355,17 @@ export async function handleV6CaseOpen(params: {
             runsDir,
           })
         : undefined;
+    const hasPersistedSourceRoot =
+      typeof reuseWs.lifecycle['sourceCheckoutRoot'] === 'string' &&
+      reuseWs.lifecycle['sourceCheckoutRoot'].trim().length > 0;
+    const recoveredWorktreeSourceRoot =
+      reuseWs.kind === 'worktree' && !hasPersistedSourceRoot
+        ? (reuseCoords.expectedCheckoutRoot ??
+            (foldFrozenCwdKey(reuseCoords.sourceRoot) !==
+            foldFrozenCwdKey(reuseWs.checkoutRoot)
+              ? reuseCoords.sourceRoot
+              : undefined))
+        : undefined;
     const opened = store.openV6Room({
       ...commonOpenFields,
       projectId: reuseCoords.projectId,
@@ -370,6 +381,9 @@ export async function handleV6CaseOpen(params: {
       workspaceMode: 'reuse',
       workspaceKind: (reuseWs.kind === 'worktree' ? 'worktree' : 'direct') as WorkspaceKind,
       baseCommit: reuseWs.baseCommit,
+      ...(recoveredWorktreeSourceRoot
+        ? { workspaceLifecycleExtra: { sourceCheckoutRoot: recoveredWorktreeSourceRoot } }
+        : {}),
       memoryKeysByMember: buildHermesMemKeys(reuseWs.checkoutKey, reuseCoords.projectId),
       ...(resolvedSources ? { resolvedSources } : {}),
     });
