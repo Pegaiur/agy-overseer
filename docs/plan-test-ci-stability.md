@@ -66,7 +66,7 @@
 
 ### Wave 2 · 全部高危 `tests/system/` 与核心公共 Harness 治本收口
 
-- [ ] **W2-1 升级核心公共 Harness 与测试 CLI 桩（7 个文件）**：
+- [x] **W2-1 升级核心公共 Harness 与测试 CLI 桩（7 个文件）**：
   - `tests/support/cold-start-harness.ts`：`L23` `makeTempDir` 委托 `makeRealTempDir`；`L32–45` 保留 `killPidForce` 导出并新增/切换使用 `killPidAndWait`；`L248–345` `createMcpRpcClient` 委托 `tests/support/test-process.ts` 的 `createStdioJsonRpcClient`（解决 `L255` `chunk.toString('utf8')` 与 `L329–343` `close()` 漏判 `signalCode` 且强杀不等待退出，保留 `setRootsResponder` / `callToolRaw` / `callTool` 契约）；
   - `tests/support/gate3-harness.ts`：`L54` `makeGate3TempDir(prefix, useRealpath = true)` 与 `L82` `setupGate3Env` 默认走 `makeRealTempDir`（保留 `useRealpath` 参数兼容）；`L59` `waitUntilCondition` 委托 `waitUntil`；`L161` 异步 `cleanup` 改用 `await rmTempDirSafe(dir)`；
   - `tests/support/v6-w2-r2-harness.ts`：`L12` `waitUntil` 委托 `test-wait.ts`；`L44` 改用 `makeRealTempDir`；`L204` 裸 `fs.rmSync` 改用 `await rmTempDirSafe(dir)`；

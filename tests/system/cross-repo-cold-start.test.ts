@@ -11,6 +11,7 @@ import { ERROR_CODES } from '@ovsr/protocol';
 import { foldPathKey, readRuntimeState, realpathSafe } from '@ovsr/platform';
 import { RELEASE_BUNDLE_FILES } from '../../scripts/bundle-manifest.ts';
 import { createIsolatedOfflineEnv } from '../support/test-env.ts';
+import { runTeardown, stopDetachedSidecarByDataDir } from '../support/test-process.ts';
 import {
   COLD_START_BUILD_SCRIPT,
   COLD_START_REPO_ROOT,
@@ -21,7 +22,6 @@ import {
   createLoggingDriverShimBinDir,
   createMcpRpcClient,
   initExternalGitRepo,
-  killPidForce,
   makeTempDir,
   readJsonLogs,
   toLocalFileUri,
@@ -30,16 +30,19 @@ import {
   type McpRpcClient,
 } from '../support/cold-start-harness.ts';
 
+// 外层 RPC 超时统一大于内层 timeoutSec * 1000 + 默认 headroom（10s），避免内外超时撞车
+const RPC_TIMEOUT_HEADROOM_MS = 15_000;
+const rpcTimeoutFor = (timeoutSec: number): number => timeoutSec * 1_000 + RPC_TIMEOUT_HEADROOM_MS;
+
 test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 文件静态包 + 零仓内文档 + 空账本 + 跨仓坐标/复挂 + 混排图片 + Wave 1 实证轮内直连`, async () => {
   const coldRoot = makeTempDir('ovsr-cold-start-');
   const buildOutDir = path.join(coldRoot, 'build-out');
   const pluginDataDir = path.join(coldRoot, 'plugin-data');
-  const tempDir = path.join(coldRoot, 'tmp');
+  const requestedTempDir = path.join(coldRoot, 'tmp');
   const workHub = path.join(coldRoot, 'workspace-hub');
   const repoAlpha = path.join(workHub, 'repo-alpha');
   const repoBeta = path.join(workHub, 'repo-beta');
   const nonGitSub = path.join(coldRoot, 'non-git-app', 'sub', 'module');
-  fs.mkdirSync(tempDir, { recursive: true });
   fs.mkdirSync(workHub, { recursive: true });
   fs.mkdirSync(nonGitSub, { recursive: true });
   fs.writeFileSync(path.join(nonGitSub, 'index.ts'), 'export const nonGit = true;\n', 'utf8');
@@ -55,6 +58,8 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
   }
 
   const shims = createLoggingDriverShimBinDir(coldRoot);
+  let rpc: McpRpcClient | undefined;
+  let headlessRpc: McpRpcClient | undefined;
   let sidecarPid: number | undefined;
   let nextRpcId = 1;
 
@@ -77,27 +82,31 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
     const runMcpPath = path.join(bundleRoot, 'runtime', 'run-mcp.mjs');
     const offlineEnv = createIsolatedOfflineEnv({
       rootDir: coldRoot,
+      tempDir: requestedTempDir,
       extraBinDirs: [shims.binDir],
       overrides: {
         OVSR_COLD_ACP_SCENARIO_FILE: shims.acpScenarioFile,
         OVSR_COLD_CODEX_SCENARIO_FILE: shims.codexScenarioFile,
         OVSR_COLD_ACP_LOG_DIR: shims.acpLogDir,
         OVSR_COLD_CODEX_LOG_DIR: shims.codexLogDir,
-        TEMP: tempDir,
-        TMP: tempDir,
         GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: 'safe.directory',
         GIT_CONFIG_VALUE_0: '*',
       },
     });
+    assert.equal(offlineEnv.tempDir, realpathSafe(requestedTempDir));
 
-    const spawnMcp = (withRootsCapability: boolean): McpRpcClient => {
+    const spawnMcp = (
+      withRootsCapability: boolean,
+      onCreated: (client: McpRpcClient) => void,
+    ): McpRpcClient => {
       const child = spawn(
         process.execPath,
         [runMcpPath, '--profile=next', `--plugin-root=${bundleRoot}`, `--plugin-data=${pluginDataDir}`],
         { cwd: workHub, stdio: ['pipe', 'pipe', 'pipe'], env: offlineEnv.env },
       );
       const client = createMcpRpcClient(child);
+      onCreated(client);
       client.send({
         jsonrpc: '2.0',
         id: nextRpcId++,
@@ -111,9 +120,10 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
     };
 
     // ==================== 会话 1（有 roots 能力：多根、远程 URI、容器根 vs 业务仓、混排图片、Wave 1 闭环）====================
-    const rpc = spawnMcp(true);
-    try {
-      await rpc.waitResponse(1);
+    const session1Rpc = spawnMcp(true, (client) => {
+      rpc = client;
+    });
+    await session1Rpc.waitResponse(1);
 
       // 1A. 空账本 query(projects) 零历史误导
       fs.writeFileSync(shims.acpScenarioFile, JSON.stringify({ promptReplyText: 'init-ok' }), 'utf8');
@@ -122,7 +132,7 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
         JSON.stringify({ startThreadId: 'thr-cold-1', turnStartId: 'turn-cold-1', finalText: 'codex-ok' }),
         'utf8',
       );
-      const qEmpty = await rpc.callTool(nextRpcId++, 'overseer_query', {
+      const qEmpty = await session1Rpc.callTool(nextRpcId++, 'overseer_query', {
         view: 'projects',
         projection: 'compact',
         includeWorkers: true,
@@ -140,11 +150,11 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       sidecarPid = rtState.pid;
 
       // 1B. 多根宿主未传 projectPath -> 触发 WORKSPACE_AMBIGUOUS 明确指引
-      rpc.setRootsResponder(() => [
+      session1Rpc.setRootsResponder(() => [
         { uri: toLocalFileUri(repoAlpha), name: 'repo-alpha' },
         { uri: toLocalFileUri(repoBeta), name: 'repo-beta' },
       ]);
-      const ambRes = await rpc.callTool(nextRpcId++, 'overseer_dispatch', {
+      const ambRes = await session1Rpc.callTool(nextRpcId++, 'overseer_dispatch', {
         requestId: 'req-cold-ambiguous',
         adapter: 'agy-acp',
         purpose: 'consult',
@@ -155,7 +165,7 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       assert.ok(String(ambRes.structuredContent.error?.['message']).includes('projectPath'));
 
       // 1C. 远程 file://host/ URI 拒收（工具入参 -32602 & roots/list 报 WORKSPACE_REQUIRED）
-      const remoteParamResp = await rpc.callToolRaw(nextRpcId++, 'overseer_dispatch', {
+      const remoteParamResp = await session1Rpc.callToolRaw(nextRpcId++, 'overseer_dispatch', {
         requestId: 'req-cold-remote-param',
         adapter: 'agy-acp',
         purpose: 'consult',
@@ -164,8 +174,8 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       });
       assert.equal((remoteParamResp['error'] as { code?: number } | undefined)?.code, -32602);
 
-      rpc.setRootsResponder(() => [{ uri: 'file://remote-host/share/repo-alpha', name: 'remote' }]);
-      const remoteRootRes = await rpc.callTool(nextRpcId++, 'overseer_dispatch', {
+      session1Rpc.setRootsResponder(() => [{ uri: 'file://remote-host/share/repo-alpha', name: 'remote' }]);
+      const remoteRootRes = await session1Rpc.callTool(nextRpcId++, 'overseer_dispatch', {
         requestId: 'req-cold-remote-root',
         adapter: 'agy-acp',
         purpose: 'consult',
@@ -207,14 +217,19 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
         },
       ]) {
         clearDirFiles(shims.acpLogDir);
-        const res = await rpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-          requestId: item.req,
-          adapter: 'agy-acp',
-          purpose: 'consult',
-          brief: `cold check ${item.req}`,
-          ...(item.useCwd ? { cwd: item.target } : { projectPath: item.target }),
-          timeoutSec: 20,
-        });
+        const res = await session1Rpc.callTool(
+          nextRpcId++,
+          'overseer_submit_wait',
+          {
+            requestId: item.req,
+            adapter: 'agy-acp',
+            purpose: 'consult',
+            brief: `cold check ${item.req}`,
+            ...(item.useCwd ? { cwd: item.target } : { projectPath: item.target }),
+            timeoutSec: 20,
+          },
+          rpcTimeoutFor(20),
+        );
         assert.equal(res.structuredContent.ok, true, `${item.req} 失败：${JSON.stringify(res.structuredContent.error)}`);
         assertSingleAcpCoordAndFile({
           logDir: shims.acpLogDir,
@@ -238,15 +253,20 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
         }),
         'utf8',
       );
-      const xdriveRes = await rpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-        requestId: 'req-cold-codex-xdrive',
-        adapter: 'codex-gpt',
-        ephemeral: false,
-        purpose: 'consult',
-        brief: '跨盘同名项目拒绝误归属核验',
-        projectPath: repoAlpha,
-        timeoutSec: 20,
-      });
+      const xdriveRes = await session1Rpc.callTool(
+        nextRpcId++,
+        'overseer_submit_wait',
+        {
+          requestId: 'req-cold-codex-xdrive',
+          adapter: 'codex-gpt',
+          ephemeral: false,
+          purpose: 'consult',
+          brief: '跨盘同名项目拒绝误归属核验',
+          projectPath: repoAlpha,
+          timeoutSec: 20,
+        },
+        rpcTimeoutFor(20),
+      );
       assert.equal(
         xdriveRes.structuredContent.ok,
         true,
@@ -254,7 +274,7 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       );
       const xdriveRunId = (xdriveRes.structuredContent.data as { receipt: { runId: string } }).receipt.runId;
       const xdriveDetail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: xdriveRunId })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: xdriveRunId })
       ).structuredContent.data as { binding: Record<string, unknown>; result?: Record<string, unknown> };
       assert.equal(xdriveDetail.binding['desktopProjectId'], undefined, '异盘同名项目严禁误挂 desktopProjectId');
       assert.ok(
@@ -292,18 +312,23 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
         'utf8',
       );
 
-      const mixedImg = await rpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-        action: 'open',
-        requestId: 'req-cold-mixed-images',
-        brief: '检查页面布局截图差异',
-        projectPath: repoAlpha,
-        imagePaths: ['assets/ui-shot.png'],
-        members: [
-          { id: 'm_agy', role: 'advisor', adapter: 'agy-acp', profile: 'agy-expert' },
-          { id: 'm_gpt', role: 'advisor', adapter: 'codex-gpt', profile: 'gpt-expert' },
-        ],
-        timeoutSec: 25,
-      });
+      const mixedImg = await session1Rpc.callTool(
+        nextRpcId++,
+        'overseer_submit_wait',
+        {
+          action: 'open',
+          requestId: 'req-cold-mixed-images',
+          brief: '检查页面布局截图差异',
+          projectPath: repoAlpha,
+          imagePaths: ['assets/ui-shot.png'],
+          members: [
+            { id: 'm_agy', role: 'advisor', adapter: 'agy-acp', profile: 'agy-expert' },
+            { id: 'm_gpt', role: 'advisor', adapter: 'codex-gpt', profile: 'gpt-expert' },
+          ],
+          timeoutSec: 25,
+        },
+        rpcTimeoutFor(25),
+      );
       assert.equal(
         mixedImg.structuredContent.ok,
         true,
@@ -311,12 +336,12 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       );
       const mixedCaseId = (mixedImg.structuredContent.data as { receipt: { caseId: string } }).receipt.caseId;
       const mixedDetail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'case_detail', caseId: mixedCaseId, detail: 'full' })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'case_detail', caseId: mixedCaseId, detail: 'full' })
       ).structuredContent.data as { runs: Array<{ runId: string; memberId: string; status: string }> };
       const gptRun = mixedDetail.runs.find((r) => r.memberId === 'm_gpt')!;
       assert.equal(gptRun.status, 'completed');
       const gptDetail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: gptRun.runId })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: gptRun.runId })
       ).structuredContent.data as { binding: Record<string, unknown> };
       assert.deepEqual(gptDetail.binding['deliveredOmittedImagePaths'], ['assets/ui-shot.png']);
 
@@ -348,19 +373,24 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
         }),
         'utf8',
       );
-      const wtCreated = await rpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-        requestId: 'req-cold-create-wt',
-        adapter: 'agy-acp',
-        purpose: 'implement',
-        isolation: 'worktree',
-        brief: '在 billing 子目录创建 worktree',
-        projectPath: billingSub,
-        timeoutSec: 20,
-      });
+      const wtCreated = await session1Rpc.callTool(
+        nextRpcId++,
+        'overseer_submit_wait',
+        {
+          requestId: 'req-cold-create-wt',
+          adapter: 'agy-acp',
+          purpose: 'implement',
+          isolation: 'worktree',
+          brief: '在 billing 子目录创建 worktree',
+          projectPath: billingSub,
+          timeoutSec: 20,
+        },
+        rpcTimeoutFor(20),
+      );
       assert.equal(wtCreated.structuredContent.ok, true);
       const wtRunId = (wtCreated.structuredContent.data as { receipt: { runId: string } }).receipt.runId;
       const wtRunDetail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: wtRunId })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: wtRunId })
       ).structuredContent.data as {
         workspace: { id: string; checkoutRoot: string; lifecycle: Record<string, unknown> };
       };
@@ -380,7 +410,7 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
         }),
         'utf8',
       );
-      const salonRes = await rpc.callTool(
+      const salonRes = await session1Rpc.callTool(
         nextRpcId++,
         'overseer_submit_wait',
         {
@@ -400,7 +430,7 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
           ],
           timeoutSec: 30,
         },
-        35_000,
+        rpcTimeoutFor(30),
       );
       assert.equal(
         salonRes.structuredContent.ok,
@@ -409,7 +439,7 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       );
       const salonCaseId = (salonRes.structuredContent.data as { receipt: { caseId: string } }).receipt.caseId;
       const salonDetail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'case_detail', caseId: salonCaseId, detail: 'full' })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'case_detail', caseId: salonCaseId, detail: 'full' })
       ).structuredContent.data as {
         runs: Array<{ runId: string; memberId: string; status: string; binding?: Record<string, unknown> }>;
       };
@@ -421,16 +451,16 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
       assert.equal(advRuns[0]!.status, 'completed');
 
       const p1BlindDetail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: p1Runs[0]!.runId })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: p1Runs[0]!.runId })
       ).structuredContent.data as { binding: Record<string, unknown> };
       const p1Turn1Detail = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: p1Runs[1]!.runId })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'detail', runId: p1Runs[1]!.runId })
       ).structuredContent.data as { binding: Record<string, unknown> };
       assert.notEqual(p1BlindDetail.binding['deliveredPeerGuide'], true, '盲写轮严禁落账 deliveredPeerGuide');
       assert.equal(p1Turn1Detail.binding['deliveredPeerGuide'], true, '首次公开轮必须补注并落账 deliveredPeerGuide');
 
       const p1Turn1Artifact = (
-        await rpc.callTool(nextRpcId++, 'overseer_query', { view: 'artifact', runId: p1Runs[1]!.runId })
+        await session1Rpc.callTool(nextRpcId++, 'overseer_query', { view: 'artifact', runId: p1Runs[1]!.runId })
       ).structuredContent.data as { content: string | null };
       assert.ok(
         p1Turn1Artifact.content?.includes('INLINE_PEER_OK::ADVISOR_LIVE_REPLY_77'),
@@ -455,32 +485,41 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
 
       // ==================== 会话 2（无根宿主：config.workspace.reuse + 复挂三态坐标逐请求断言防同名文件误读）====================
       fs.writeFileSync(shims.acpScenarioFile, JSON.stringify({ promptReplyText: 'reuse-ok' }), 'utf8');
-      const headlessRpc = spawnMcp(false);
-      try {
-        await headlessRpc.waitResponse(nextRpcId - 1);
+      const session2Rpc = spawnMcp(false, (client) => {
+        headlessRpc = client;
+      });
+      await session2Rpc.waitResponse(nextRpcId - 1);
 
-        // 2A. 无根宿主省略路径 + workspace.reuse -> 自动回落 worktree 内 services/billing
-        clearDirFiles(shims.acpLogDir);
-        const rOmit = await headlessRpc.callTool(nextRpcId++, 'overseer_submit_wait', {
+      // 2A. 无根宿主省略路径 + workspace.reuse -> 自动回落 worktree 内 services/billing
+      clearDirFiles(shims.acpLogDir);
+      const rOmit = await session2Rpc.callTool(
+        nextRpcId++,
+        'overseer_submit_wait',
+        {
           requestId: 'req-cold-headless-reuse-omit',
           adapter: 'agy-acp',
           purpose: 'review',
           brief: 'headless reuse omit path',
           workspace: { mode: 'reuse', workspaceId: wtId },
           timeoutSec: 20,
-        });
-        assert.equal(rOmit.structuredContent.ok, true);
-        assertSingleAcpCoordAndFile({
-          logDir: shims.acpLogDir,
-          expectedCwd: path.join(wtRoot, 'services', 'billing'),
-          expectedRel: 'services/billing',
-          fileCheck: { rel: 'src/handler.ts', marker: 'ALPHA:billing:v2' },
-          label: 'reuse-omit',
-        });
+        },
+        rpcTimeoutFor(20),
+      );
+      assert.equal(rOmit.structuredContent.ok, true);
+      assertSingleAcpCoordAndFile({
+        logDir: shims.acpLogDir,
+        expectedCwd: path.join(wtRoot, 'services', 'billing'),
+        expectedRel: 'services/billing',
+        fileCheck: { rel: 'src/handler.ts', marker: 'ALPHA:billing:v2' },
+        label: 'reuse-omit',
+      });
 
-        // 2B. 显式传入仓根 -> cwdRel='.' 落 worktree 根
-        clearDirFiles(shims.acpLogDir);
-        const rRoot = await headlessRpc.callTool(nextRpcId++, 'overseer_submit_wait', {
+      // 2B. 显式传入仓根 -> cwdRel='.' 落 worktree 根
+      clearDirFiles(shims.acpLogDir);
+      const rRoot = await session2Rpc.callTool(
+        nextRpcId++,
+        'overseer_submit_wait',
+        {
           requestId: 'req-cold-headless-reuse-root',
           adapter: 'agy-acp',
           purpose: 'review',
@@ -488,20 +527,25 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
           projectPath: repoAlpha,
           workspace: { mode: 'reuse', workspaceId: wtId },
           timeoutSec: 20,
-        });
-        assert.equal(rRoot.structuredContent.ok, true);
-        assertSingleAcpCoordAndFile({
-          logDir: shims.acpLogDir,
-          expectedCwd: wtRoot,
-          expectedRel: '.',
-          fileCheck: { rel: 'services/billing/src/handler.ts', marker: 'ALPHA:billing:v2' },
-          label: 'reuse-root',
-        });
+        },
+        rpcTimeoutFor(20),
+      );
+      assert.equal(rRoot.structuredContent.ok, true);
+      assertSingleAcpCoordAndFile({
+        logDir: shims.acpLogDir,
+        expectedCwd: wtRoot,
+        expectedRel: '.',
+        fileCheck: { rel: 'services/billing/src/handler.ts', marker: 'ALPHA:billing:v2' },
+        label: 'reuse-root',
+      });
 
-        // 2C. 显式传入 services/orders 子目录 -> cwdRel='services/orders' 落 worktree 内 orders 子目录（不误读 billing 同名 handler.ts）
-        clearDirFiles(shims.acpLogDir);
-        const ordersSub = path.join(repoAlpha, 'services', 'orders');
-        const rOrders = await headlessRpc.callTool(nextRpcId++, 'overseer_submit_wait', {
+      // 2C. 显式传入 services/orders 子目录 -> cwdRel='services/orders' 落 worktree 内 orders 子目录（不误读 billing 同名 handler.ts）
+      clearDirFiles(shims.acpLogDir);
+      const ordersSub = path.join(repoAlpha, 'services', 'orders');
+      const rOrders = await session2Rpc.callTool(
+        nextRpcId++,
+        'overseer_submit_wait',
+        {
           requestId: 'req-cold-headless-reuse-orders',
           adapter: 'agy-acp',
           purpose: 'review',
@@ -509,28 +553,40 @@ test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 
           projectPath: ordersSub,
           workspace: { mode: 'reuse', workspaceId: wtId },
           timeoutSec: 20,
-        });
-        assert.equal(rOrders.structuredContent.ok, true);
-        assertSingleAcpCoordAndFile({
-          logDir: shims.acpLogDir,
-          expectedCwd: path.join(wtRoot, 'services', 'orders'),
-          expectedRel: 'services/orders',
-          fileCheck: { rel: 'src/handler.ts', marker: 'ALPHA:orders' },
-          label: 'reuse-orders',
-        });
-      } finally {
-        await headlessRpc.close();
-      }
-    } finally {
-      await rpc.close();
-    }
+        },
+        rpcTimeoutFor(20),
+      );
+      assert.equal(rOrders.structuredContent.ok, true);
+      assertSingleAcpCoordAndFile({
+        logDir: shims.acpLogDir,
+        expectedCwd: path.join(wtRoot, 'services', 'orders'),
+        expectedRel: 'services/orders',
+        fileCheck: { rel: 'src/handler.ts', marker: 'ALPHA:orders' },
+        label: 'reuse-orders',
+      });
   } finally {
-    killPidForce(sidecarPid);
-    await new Promise((r) => setTimeout(r, 250));
-    try {
-      fs.rmSync(coldRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch {
-      // Windows 句柄延迟释放兜底
-    }
+    const rpcClientsToClose: McpRpcClient[] = [];
+    if (headlessRpc) rpcClientsToClose.push(headlessRpc);
+    if (rpc) rpcClientsToClose.push(rpc);
+    const lazyStartAttempted = rpcClientsToClose.some((c) => c.hasSentToolCall());
+
+    // 先并发关闭全部 MCP 客户端，避免仍在运行的 run-mcp.mjs 在 detached Sidecar 探测窗之外晚到拉起；
+    // 单项关闭失败绝不阻断其余客户端关闭与 detached Sidecar 停稳，并纳入 Phase 1 阻止 Phase 2 删目录。
+    const closeResults = await Promise.allSettled(rpcClientsToClose.map((c) => c.close()));
+    const closeFailures = closeResults
+      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      .map((r) => () => Promise.reject(r.reason));
+
+    await runTeardown({
+      stopProcesses: [
+        ...closeFailures,
+        () =>
+          stopDetachedSidecarByDataDir(pluginDataDir, {
+            knownPid: sidecarPid,
+            lazyStartAttempted,
+          }),
+      ],
+      removeDirs: [coldRoot],
+    });
   }
 });

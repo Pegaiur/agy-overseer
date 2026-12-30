@@ -3,6 +3,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { createUtf8LineSplitter } from './test-wait.ts';
 
 export interface InProcessChildApi {
   readonly proc: ChildProcess;
@@ -64,19 +65,18 @@ export function createInProcessChild(
     exitClean,
   };
 
-  let buf = '';
-  stdin.on('data', (chunk: Buffer) => {
-    buf += chunk.toString('utf8');
-    let nl = buf.indexOf('\n');
-    while (nl !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line.length > 0) {
-        onMessage(JSON.parse(line) as Record<string, unknown>, api);
-      }
-      nl = buf.indexOf('\n');
+  const splitter = createUtf8LineSplitter((rawLine) => {
+    const line = rawLine.trim();
+    if (line.length > 0) {
+      onMessage(JSON.parse(line) as Record<string, unknown>, api);
     }
   });
-  stdin.on('end', () => exitClean(0));
+  stdin.on('data', (chunk: Buffer) => {
+    splitter.push(chunk);
+  });
+  stdin.on('end', () => {
+    splitter.end();
+    exitClean(0);
+  });
   return api;
 }
