@@ -95,7 +95,7 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
       input: {
         requestId: 'req-single-mode-1',
         projectPath: workspaceDir,
-        workerId: 'worker',
+        profile: 'worker',
         purpose: 'implement',
         brief: '实现测试模块',
       },
@@ -110,7 +110,7 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
       input: {
         requestId: 'req-single-mode-1',
         projectPath: workspaceDir,
-        workerId: 'worker',
+        profile: 'worker',
         purpose: 'implement',
         brief: '实现测试模块',
       },
@@ -125,7 +125,7 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
           input: {
             requestId: 'req-single-mode-1',
             projectPath: workspaceDir,
-            workerId: 'worker',
+            profile: 'worker',
             purpose: 'implement',
             mode: 'slot-write-v2',
             brief: '实现测试模块',
@@ -139,7 +139,7 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
       input: {
         requestId: 'req-single-mode-2',
         projectPath: workspaceDir,
-        workerId: 'worker',
+        profile: 'worker',
         purpose: 'implement',
         mode: 'explicit-override',
         brief: '显式模式覆盖测试',
@@ -156,7 +156,7 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
           input: {
             requestId: 'req-single-mode-2',
             projectPath: workspaceDir,
-            workerId: 'worker',
+            profile: 'worker',
             purpose: 'implement',
             mode: 'different-mode',
             brief: '显式模式覆盖测试',
@@ -168,14 +168,13 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
     const multi1 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-multi-mode-1',
-        template: 'consult',
         projectPath: workspaceDir,
         brief: '多成员模式热改幂等验证',
         members: [
-          { id: 'm1', role: 'advisor', workerId: 'worker' },
-          { id: 'm2', role: 'advisor', workerId: 'worker', mode: 'member-explicit' },
+          { id: 'm1', role: 'advisor', profile: 'worker' },
+          { id: 'm2', role: 'advisor', profile: 'worker', mode: 'member-explicit' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -189,14 +188,13 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
     const multiReplay = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-multi-mode-1',
-        template: 'consult',
         projectPath: workspaceDir,
         brief: '多成员模式热改幂等验证',
         members: [
-          { id: 'm1', role: 'advisor', workerId: 'worker' },
-          { id: 'm2', role: 'advisor', workerId: 'worker', mode: 'member-explicit' },
+          { id: 'm1', role: 'advisor', profile: 'worker' },
+          { id: 'm2', role: 'advisor', profile: 'worker', mode: 'member-explicit' },
         ],
       },
     })) as { caseId: string; replayed?: boolean };
@@ -208,14 +206,13 @@ test('Sidecar 单发与多成员：省略 mode 跨 workers.json 热改幂等重�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-multi-mode-1',
-            template: 'consult',
             projectPath: workspaceDir,
             brief: '多成员模式热改幂等验证',
             members: [
-              { id: 'm1', role: 'advisor', workerId: 'worker' },
-              { id: 'm2', role: 'advisor', workerId: 'worker', mode: 'member-changed' },
+              { id: 'm1', role: 'advisor', profile: 'worker' },
+              { id: 'm2', role: 'advisor', profile: 'worker', mode: 'member-changed' },
             ],
           },
         }),

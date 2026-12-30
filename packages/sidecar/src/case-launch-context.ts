@@ -2,6 +2,8 @@
 
 import {
   compileRunTurnSpec,
+  parseV6WorkerConfig,
+  resolveRunResumeKind,
   type CompiledCaseMember,
   type CompiledCasePlan,
   type CompiledTurnSpec,
@@ -131,12 +133,22 @@ export function resolveStoredRunLaunchWorkspace(params: {
     };
   }
 
+  const configWsMode =
+    typeof caseDetail.config['workspaceMode'] === 'string'
+      ? caseDetail.config['workspaceMode']
+      : undefined;
+  const firstRunWsMode =
+    typeof firstRunInput?.['workspaceMode'] === 'string'
+      ? (firstRunInput['workspaceMode'] as string)
+      : undefined;
+  const isExplicitReuse = configWsMode === 'reuse' || firstRunWsMode === 'reuse';
+
   let reuseWorktree: LaunchRunRequest['reuseWorktree'];
   let expectedLockedCheckout: LaunchRunRequest['expectedLockedCheckout'];
-  if (!worktreeOverride && ws && ws.kind === 'worktree') {
+  if (!worktreeOverride && ws && (ws.kind === 'worktree' || isExplicitReuse)) {
     reuseWorktree = {
       worktreePath: ws.checkoutRoot,
-      expectedCheckoutRoot: sourceCheckoutRoot,
+      ...(ws.kind === 'worktree' ? { expectedCheckoutRoot: sourceCheckoutRoot } : {}),
       cwdRel,
       baselineCommit: ws.baseCommit,
       scope: plan.scope,
@@ -144,7 +156,7 @@ export function resolveStoredRunLaunchWorkspace(params: {
     expectedLockedCheckout = {
       checkoutRoot: ws.checkoutRoot,
       checkoutKey: ws.checkoutKey,
-      sourceCheckoutRoot,
+      ...(ws.kind === 'worktree' ? { sourceCheckoutRoot } : {}),
     };
   }
 
@@ -175,6 +187,8 @@ export function compileStoredRunTurnSpec(params: {
   const solicitPost = turnContext.solicitPostId
     ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
     : triggerPost;
+  const v6Worker = parseV6WorkerConfig(caseDetail.config['v6']);
+  const isV6WorkerPersistent = v6Worker !== null && (v6Worker.keep || runDetail.segment > 1);
   return compileRunTurnSpec({
     plan,
     member,
@@ -183,7 +197,7 @@ export function compileStoredRunTurnSpec(params: {
     turnContext,
     purpose: runDetail.purpose,
     isInlineChild,
-    resumeKind: typeof runDetail.input['resumeKind'] === 'string' ? runDetail.input['resumeKind'] : null,
+    resumeKind: resolveRunResumeKind(runDetail.input),
     solicitIndependentReview:
       solicitPost && typeof solicitPost.payload['independentReview'] === 'boolean'
         ? solicitPost.payload['independentReview'] === true
@@ -193,11 +207,174 @@ export function compileStoredRunTurnSpec(params: {
         ? (runDetail.input['independentBlind'] as boolean)
         : undefined,
     explicitReviewRetry: runDetail.input['explicitReviewRetry'] === true,
-    retention: caseDetail.config['retention'] === 'standby' ? 'standby' : 'close',
-    ...(runDetail.input['historyScope'] === 'self_only'
-      ? { historyScope: 'self_only' as const }
-      : {}),
+    ...(member.seatKind === 'borrowed' ? { isBorrowedPersistentWorker: true } : {}),
+    ...(isV6WorkerPersistent ? { v6Keep: true } : {}),
   });
+}
+
+/**
+ * 在不修改 peer-inline.ts 的前提下构造轮内 peer-mcp 专用浅拷贝 TurnSpec：
+ * 从 allowedAskTargets 过滤掉 seatKind === 'borrowed' 的借入持久顾问席；若过滤后为空则置 inlinePeer: false。
+ */
+export function buildInlinePeerFilteredTurnSpec(
+  plan: CompiledCasePlan,
+  turnSpec: CompiledTurnSpec,
+): CompiledTurnSpec {
+  const targets = turnSpec.allowedActions.allowedAskTargets;
+  if (targets.length === 0) return turnSpec;
+  const memberById = new Map(plan.members.map((m) => [m.id, m]));
+  const filtered = targets.filter((id) => memberById.get(id)?.seatKind !== 'borrowed');
+  if (filtered.length === targets.length) return turnSpec;
+  return {
+    ...turnSpec,
+    allowedActions: {
+      ...turnSpec.allowedActions,
+      allowedAskTargets: filtered,
+      inlinePeer: turnSpec.allowedActions.inlinePeer && filtered.length > 0,
+    },
+  };
+}
+
+/** 提取已预留 Run 的权威 V6 Worker 实例 ID 与内联槽位号。 */
+export function resolveStoredRunV6Identity(params: {
+  readonly caseDetail: CaseDetailView;
+  readonly runDetail: RunDetailView;
+  readonly member: CompiledCaseMember;
+  readonly rawMemberObj: Readonly<Record<string, unknown>>;
+}): { readonly workerInstanceId?: string; readonly memberSlot?: number; readonly isV6Worker: boolean } {
+  const v6Worker = parseV6WorkerConfig(params.caseDetail.config['v6']);
+  const execWid =
+    typeof params.runDetail.execution['workerInstanceId'] === 'string' &&
+    params.runDetail.execution['workerInstanceId'].trim().length > 0
+      ? (params.runDetail.execution['workerInstanceId'] as string).trim()
+      : undefined;
+  const rawWid =
+    typeof params.rawMemberObj['workerInstanceId'] === 'string' &&
+    params.rawMemberObj['workerInstanceId'].trim().length > 0
+      ? (params.rawMemberObj['workerInstanceId'] as string).trim()
+      : undefined;
+  const workerInstanceId =
+    execWid ?? params.member.workerInstanceId ?? rawWid ?? (v6Worker ? params.caseDetail.caseId : undefined);
+  const memberSlot =
+    params.member.slotIndex ??
+    (typeof params.rawMemberObj['slotIndex'] === 'number' &&
+    Number.isSafeInteger(params.rawMemberObj['slotIndex']) &&
+    (params.rawMemberObj['slotIndex'] as number) >= 1
+      ? (params.rawMemberObj['slotIndex'] as number)
+      : undefined);
+  return {
+    ...(workerInstanceId ? { workerInstanceId } : {}),
+    ...(memberSlot !== undefined ? { memberSlot } : {}),
+    isV6Worker: v6Worker !== null,
+  };
+}
+
+/** 汇总已预留 Run 的元信息覆盖与 V6 Worker 身份（单轮显式覆盖优先于冻结成员配置，防历史初始 threadId 回流）。 */
+export function resolveStoredRunLaunchOverrides(params: {
+  readonly caseDetail: CaseDetailView;
+  readonly runDetail: RunDetailView;
+  readonly member: CompiledCaseMember;
+  readonly rawMemberObj: Readonly<Record<string, unknown>>;
+  readonly firstRunInput: Readonly<Record<string, unknown>>;
+  readonly turnSpec: CompiledTurnSpec;
+  readonly isInlineChild: boolean;
+}): {
+  readonly v6Identity: { readonly workerInstanceId?: string; readonly memberSlot?: number; readonly isV6Worker: boolean };
+  readonly ephemeralTriState: LaunchRunRequest['ephemeralTriState'];
+  readonly keepSessionDir?: boolean;
+  readonly sourceRunId?: string;
+  readonly sourceMode?: 'default' | 'changes';
+  readonly threadId?: string;
+  readonly workerId?: string;
+  readonly memoryScope?: string | null;
+  readonly hermesHome?: string;
+  readonly model?: string;
+  readonly thoughtLevel?: string;
+  readonly mode?: string;
+  readonly resumeSessionId?: string;
+  readonly sessionId?: string;
+  readonly effectiveBrief: string;
+  readonly effectiveMemberSlot?: number;
+} {
+  const { caseDetail, runDetail, member, rawMemberObj, firstRunInput, turnSpec, isInlineChild } = params;
+  const firstInput = caseDetail.template === 'single' ? firstRunInput : {};
+  const runOwnStr = (key: string): string | undefined => {
+    const v = runDetail.input[key];
+    return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+  };
+  const optMetaStr = (key: string): string | undefined => {
+    const fromRun = runDetail.input[key];
+    if (typeof fromRun === 'string' && fromRun.length > 0) return fromRun;
+    const fromRaw = rawMemberObj[key];
+    if (typeof fromRaw === 'string' && fromRaw.length > 0) return fromRaw;
+    const fromFirst = firstInput[key];
+    if (typeof fromFirst === 'string' && fromFirst.length > 0) return fromFirst;
+    return undefined;
+  };
+  const v6Identity = resolveStoredRunV6Identity({ caseDetail, runDetail, member, rawMemberObj });
+  const forceIndependentSession = turnSpec.forceIndependentSession;
+  const isEphemeralTurn = turnSpec.sessionLifespan === 'ephemeral' || isInlineChild;
+
+  const cfgSourceRunId =
+    typeof caseDetail.config['sourceRunId'] === 'string' && caseDetail.config['sourceRunId'].length > 0
+      ? (caseDetail.config['sourceRunId'] as string)
+      : undefined;
+  const cfgSourceMode =
+    caseDetail.config['sourceMode'] === 'changes' || caseDetail.config['sourceMode'] === 'default'
+      ? (caseDetail.config['sourceMode'] as 'default' | 'changes')
+      : undefined;
+  const rawSrcMode = optMetaStr('sourceMode');
+
+  return {
+    v6Identity,
+    ephemeralTriState:
+      turnSpec.sessionLifespan === 'ephemeral'
+        ? 'ephemeral'
+        : ((optMetaStr('ephemeralTriState') as LaunchRunRequest['ephemeralTriState'] | undefined) ??
+            member.ephemeralTriState),
+    keepSessionDir: isEphemeralTurn
+      ? false
+      : typeof rawMemberObj['keepSessionDir'] === 'boolean'
+        ? (rawMemberObj['keepSessionDir'] as boolean)
+        : typeof firstInput['keepSessionDir'] === 'boolean'
+          ? (firstInput['keepSessionDir'] as boolean)
+          : undefined,
+    sourceRunId: cfgSourceRunId ?? optMetaStr('sourceRunId'),
+    sourceMode:
+      cfgSourceMode ?? (rawSrcMode === 'changes' || rawSrcMode === 'default' ? rawSrcMode : undefined),
+    // V6 Worker 严禁将历史初始 threadId 重新当作本轮显式覆盖
+    threadId:
+      runOwnStr('threadId') ??
+      (caseDetail.template === 'single' && !v6Identity.isV6Worker
+        ? optMetaStr('threadId')
+        : undefined),
+    workerId:
+      (typeof runDetail.execution['workerId'] === 'string' && runDetail.execution['workerId'].length > 0
+        ? (runDetail.execution['workerId'] as string)
+        : undefined) ??
+      (typeof rawMemberObj['workerId'] === 'string' && rawMemberObj['workerId'].length > 0
+        ? (rawMemberObj['workerId'] as string)
+        : undefined) ??
+      member.workerId,
+    memoryScope:
+      (typeof runDetail.input['memoryScope'] === 'string' ? (runDetail.input['memoryScope'] as string) : undefined) ??
+      (typeof runDetail.execution['memoryScope'] === 'string'
+        ? (runDetail.execution['memoryScope'] as string)
+        : undefined) ??
+      (typeof rawMemberObj['memoryScope'] === 'string' ? (rawMemberObj['memoryScope'] as string) : undefined) ??
+      member.memoryScope,
+    hermesHome: optMetaStr('hermesHome') ?? member.hermesHome,
+    model: runOwnStr('model') ?? member.model ?? optMetaStr('model'),
+    thoughtLevel: runOwnStr('thoughtLevel') ?? member.thoughtLevel ?? optMetaStr('thoughtLevel'),
+    mode: runOwnStr('mode') ?? member.mode ?? optMetaStr('mode'),
+    resumeSessionId: forceIndependentSession ? undefined : (member.resumeSessionId ?? optMetaStr('resumeSessionId')),
+    sessionId: forceIndependentSession ? undefined : (member.sessionId ?? optMetaStr('sessionId')),
+    effectiveBrief:
+      v6Identity.isV6Worker && typeof runDetail.input['brief'] === 'string' && runDetail.input['brief'].trim().length > 0
+        ? (runDetail.input['brief'] as string)
+        : caseDetail.brief,
+    effectiveMemberSlot: !isEphemeralTurn ? v6Identity.memberSlot : undefined,
+  };
 }
 
 /** 单源计算 Run 绝对执行截止时间：轮内子 Run 自动受父 Run deadlineAt 封顶（不受单次问询短 timeoutMs 截断）。 */

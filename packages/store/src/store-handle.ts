@@ -49,6 +49,11 @@ import type {
   queryRunDetailView,
   queryRunStatusView,
 } from './queries-views.ts';
+import type {
+  QueryWorkersViewOptions,
+  WorkerRunHistoryEntry,
+  WorkersViewResult,
+} from './queries-workers.ts';
 import type { FreezeCaseSourcesInput } from './source-freeze.ts';
 import type {
   BlindVisibilityContext,
@@ -56,7 +61,7 @@ import type {
   WorkerSourceEligibility,
 } from './visibility.ts';
 import type { SettleAndAdvanceInput, SettleAndAdvanceResult } from './writes-advance.ts';
-import type { CloseCaseInput, PauseCaseInput } from './writes-case-control.ts';
+import type { CloseCaseInput } from './writes-case-control.ts';
 import type {
   PublishBroadcastInput,
   PublishBroadcastResult,
@@ -77,9 +82,21 @@ import type {
   ReserveStopInput,
   ReserveStopResult,
 } from './writes-control.ts';
-import type { ResumeCaseInput, ResumeCaseResult } from './writes-resume.ts';
+import type {
+  OpenV6RoomInput,
+  OpenV6RoomResult,
+  StepV6RoomInput,
+  StepV6RoomResult,
+} from './writes-case-step.ts';
 import type { CommitSettlementInput } from './writes-settle.ts';
 import type { StartCaseInput } from './writes-start-run.ts';
+import type {
+  ContinueWorkerDispatchInput,
+  CreateWorkerDispatchInput,
+  RetireWorkerInput,
+  RetireWorkerResult,
+  WorkerDispatchResult,
+} from './writes-worker.ts';
 
 export interface StoreHandle extends StorePort {
   readonly dbPath: string;
@@ -94,6 +111,7 @@ export interface StoreHandle extends StorePort {
     readonly replaceSessionKey?: boolean;
     readonly memoryKey?: string | null;
     readonly pendingThreadId?: string | null;
+    readonly workerInstanceId?: string | null;
     readonly bindingPatch?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   }): void;
@@ -147,14 +165,15 @@ export interface StoreHandle extends StorePort {
   reserveStopControl(input: ReserveStopInput): ReserveStopResult;
   finalizeStopControl(input: FinalizeStopInput): Readonly<Record<string, unknown>>;
   releaseRun(input: ReleaseRunInput): ReleaseRunResult;
-  pauseCase(input: PauseCaseInput): StoreCaseControlPortResult;
   closeCase(input: CloseCaseInput): StoreCaseControlPortResult & {
-    readonly acceptedVersion?: number | string;
-    readonly reviewId?: number | string;
     readonly currentV?: number;
   };
   startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult;
-  resumeCase(input: ResumeCaseInput): ResumeCaseResult;
+  createWorkerDispatch(input: CreateWorkerDispatchInput): WorkerDispatchResult;
+  continueWorkerDispatch(input: ContinueWorkerDispatchInput): WorkerDispatchResult;
+  retireWorker(input: RetireWorkerInput): RetireWorkerResult;
+  openV6Room(input: OpenV6RoomInput): OpenV6RoomResult;
+  stepV6Room(input: StepV6RoomInput): StepV6RoomResult;
   reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult;
   reserveInlinePeerAsk(input: ReserveInlinePeerAskInput): ReserveInlinePeerAskResult;
   transitionIdleCaseToWaiting(
@@ -193,6 +212,11 @@ export interface StoreHandle extends StorePort {
   queryCaseStatusView(caseId: string): CaseStatusView | null;
   queryCaseDetailView(caseId: string, options?: CaseDetailReadOptions): CaseDetailView | null;
   queryProjectsView(options?: Parameters<typeof queryProjectsView>[1]): ReturnType<typeof queryProjectsView>;
+  queryWorkersView(options?: QueryWorkersViewOptions): WorkersViewResult;
+  queryWorkerRunHistory(
+    workerId: string,
+    options?: { readonly limit?: number },
+  ): readonly WorkerRunHistoryEntry[];
   queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult;
   queryRequestView(requestId: string, viewer?: VisibilityViewer): RequestQueryView | null;
   queryReconcileTarget(runId: string, viewer?: VisibilityViewer): ReturnType<typeof queryReconcileTargetRead>;
@@ -203,6 +227,7 @@ export interface StoreHandle extends StorePort {
     memberIndex: number,
     rosterLength: number,
     adapter?: string,
+    runId?: string,
   ): string | null;
   listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView>;
   listCases(options?: ListCasesOptions): KeysetPage<CaseStatusView>;

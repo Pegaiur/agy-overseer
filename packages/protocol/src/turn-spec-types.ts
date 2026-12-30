@@ -12,12 +12,11 @@ import type {
 } from './case-plan-types.ts';
 import type { ProtocolTurnContext, TurnStage, TurnVia } from './turn-context.ts';
 
-/** 4 态历史可见性：完全隔离 / 仅必需工件 / 公开历史时间线 / 仅本席历史。 */
+/** 3 态历史可见性：完全隔离 / 仅必需工件 / 公开历史时间线。 */
 export const TURN_HISTORY_VISIBILITIES = Object.freeze([
   'isolated',
   'required_only',
   'public_history',
-  'self_only',
 ] as const);
 export type TurnHistoryVisibility = (typeof TURN_HISTORY_VISIBILITIES)[number];
 
@@ -29,18 +28,12 @@ export const TURN_SESSION_LIFESPANS = Object.freeze([
 ] as const);
 export type TurnSessionLifespan = (typeof TURN_SESSION_LIFESPANS)[number];
 
-/** 正交留席策略（W2 默认恒为 'close'，W5 才对外开放 'standby' 受理）。 */
-export const CASE_RETENTIONS = Object.freeze(['close', 'standby'] as const);
-export type CaseRetention = (typeof CASE_RETENTIONS)[number];
-
 export interface CompiledTurnAllowedActions {
   readonly complete: boolean;
   readonly askHuman: boolean;
   readonly askPeer: boolean;
-  readonly handover: boolean;
   readonly inlinePeer: boolean;
   readonly allowedAskTargets: readonly string[];
-  readonly allowedHandoverTargets: readonly string[];
 }
 
 /** 单源回合执行规范：统一描述业务阶段、目标席、读写权、配对预算、可见性、会话寿命与动作边界。 */
@@ -76,7 +69,6 @@ export interface CompiledTurnSpec {
   /** 首轮强制覆盖的 purpose（当前仅 review_loop 首轮为 'implement'）。 */
   readonly stagePurposeOverride?: string;
   readonly allowedActions: CompiledTurnAllowedActions;
-  readonly retention: CaseRetention;
 }
 
 export interface CompileRunTurnSpecInput {
@@ -118,8 +110,8 @@ export interface CompileRunTurnSpecInput {
   readonly hasPriorPersistentHistory?: boolean;
   /** 触发帖快照（供 codex-policy 判定 forced_ask_trigger 等精确语义）。 */
   readonly triggerPost?: CodexEphemeralPolicyInput['triggerPost'];
-  /** W4 开放：同席隔离增量复核标记。 */
-  readonly historyScope?: 'self_only';
-  /** 正交留席策略（W2/W4 缺省恒为 'close'）。 */
-  readonly retention?: CaseRetention;
+  /** V6 借入持久 Worker 席位标志（非盲非轮内时免除 forced_ask_reply 与 implement 复用限制并冻结持久态）。 */
+  readonly isBorrowedPersistentWorker?: boolean;
+  /** V6 独立 Worker 持久标志（keep: true 时允许连续复用且默认 Codex 持久）。 */
+  readonly v6Keep?: boolean;
 }

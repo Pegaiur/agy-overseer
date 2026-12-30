@@ -123,8 +123,7 @@ export function commitEffectiveDeliveryInTx(
   const waitReason = planOutcome?.transitionToWaiting?.exitFact.reason;
   const isIntermediatePeerAction =
     planOutcome?.isIntermediatePeerAction === true ||
-    planOutcome?.reserve?.kind === 'ask_peer' ||
-    planOutcome?.reserve?.kind === 'handover';
+    planOutcome?.reserve?.kind === 'ask_peer';
   const invalidated =
     isIntermediatePeerAction ||
     (waitReason !== undefined && INVALID_DELIVERY_WAIT_REASONS.has(waitReason));

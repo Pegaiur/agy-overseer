@@ -5,12 +5,15 @@ import type { BoardRunProjection } from '@ovsr/protocol/ui';
 import {
   canStopCase,
   extractSuggestedActions,
-  formatCaseTemplateLabel,
+  formatCasePolicyBadge,
   formatRunStatusLabel,
+  formatWorkerRuntimeStateLabel,
   isActiveRun,
   isEphemeralBoardRun,
+  isPersistentWorkerCase,
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
+  resolveWorkerRuntimeTone,
 } from '../formatters.ts';
 import {
   formatCaseExitReasonLabel,
@@ -114,6 +117,15 @@ function NestedRunRow({
             {formatRunStatusLabel(run.status)}
           </span>
           {ephemeral ? <span className="ov-badge ov-tone-neutral">临时轮</span> : null}
+          {run.workerInstanceId && run.workerInstanceId !== parentCaseId ? (
+            <span
+              className="ov-chip"
+              data-run-worker-id={run.workerInstanceId}
+              title={`由持久 Worker ${run.workerInstanceId} 借入执行`}
+            >
+              借入 · {run.workerInstanceId}
+            </span>
+          ) : null}
           {typeof run.changedCount === 'number' && run.changedCount > 0 ? (
             <span className="ov-chip">
               {run.changedCount} 文件 (+{run.addedCount ?? 0}/-{run.deletedCount ?? 0})
@@ -166,6 +178,9 @@ export function CaseGroupCard({
   onToggleHistoricalRuns,
 }: CaseGroupCardProps) {
   const { caseItem, activeRuns, historicalRuns, historicalExpanded, totalRunCount } = entry;
+  const isPersistentWorker = isPersistentWorkerCase(caseItem);
+  const workerMeta = isPersistentWorker ? caseItem.workerMeta! : null;
+  const isLegacyV5 = caseItem.entityKind === 'legacy_v5';
   const exitDisplay = resolveCaseExitDisplay(caseItem);
   const exitSummary = formatCaseExitSummary(caseItem);
   const caseReasonLabel =
@@ -173,7 +188,13 @@ export function CaseGroupCard({
   const unresolved = resolveUnresolvedRunIds(caseItem);
   const suggested = extractSuggestedActions(caseItem);
   const timePrefix =
-    caseItem.state === 'closed' ? '结案' : exitDisplay ? exitDisplay.timePrefix : '更新';
+    caseItem.state === 'closed'
+      ? isPersistentWorker
+        ? '退役'
+        : '结案'
+      : exitDisplay
+        ? exitDisplay.timePrefix
+        : '更新';
   const timeIso = caseItem.closedAt ?? caseItem.updatedAt;
   const hasRoster = activeRuns.length > 0 || historicalRuns.length > 0;
   const summaryLine = exitSummary
@@ -191,6 +212,11 @@ export function CaseGroupCard({
       className={`ov-case-group ov-case-state-${caseItem.state}${caseSelected ? ' has-head-selected' : ''}${entry.hasSelectedChild ? ' has-child-selected' : ''}${isHistory ? ' is-history' : ''}`}
       data-case-group={caseItem.caseId}
       data-case-state={caseItem.state}
+      data-entity-kind={caseItem.entityKind}
+      data-room-policy={caseItem.policy ?? undefined}
+      data-worker-persistent={isPersistentWorker ? 'true' : undefined}
+      data-worker-runtime-state={workerMeta?.runtimeState}
+      data-worker-leased-case={workerMeta?.leasedCaseId ?? undefined}
       data-exit-class={exitDisplay?.exitClass}
     >
       <article
@@ -199,6 +225,9 @@ export function CaseGroupCard({
         data-anchor-key={caseAnchorKey}
         data-case-id={caseItem.caseId}
         data-case-state={caseItem.state}
+        data-entity-kind={caseItem.entityKind}
+        data-worker-persistent={isPersistentWorker ? 'true' : undefined}
+        data-worker-runtime-state={workerMeta?.runtimeState}
         data-revision={String(caseItem.revision)}
         data-exit-class={exitDisplay?.exitClass}
         tabIndex={0}
@@ -209,24 +238,48 @@ export function CaseGroupCard({
         <div className="ov-case-group-top">
           <div className="ov-card-title-wrap">
             <span className="ov-card-title">{caseItem.title || caseItem.caseId}</span>
-            <span className="ov-badge ov-badge-template">
-              {formatCaseTemplateLabel(caseItem.template)}
-            </span>
-            {caseItem.state === 'running' ? (
-              <span className="ov-badge ov-tone-info">
-                <span className="ov-pulse-dot" aria-hidden="true" />
-                运行中
-              </span>
-            ) : exitDisplay ? (
-              <span
-                className={`ov-badge ov-exit-badge ov-tone-${exitDisplay.meta.tone}`}
-                data-exit-class={exitDisplay.exitClass}
-              >
-                {exitDisplay.meta.badge}
-              </span>
-            ) : caseItem.state === 'closed' ? (
-              <span className="ov-badge ov-tone-neutral">已结案</span>
-            ) : null}
+            {workerMeta ? (
+              <>
+                <span className="ov-badge ov-tone-info" data-worker-badge="persistent">
+                  持久 Worker
+                </span>
+                <span
+                  className={`ov-badge ${resolveWorkerRuntimeTone(workerMeta.runtimeState)}`}
+                  data-worker-state-badge={workerMeta.runtimeState}
+                >
+                  {workerMeta.runtimeState === 'busy' ? (
+                    <span className="ov-pulse-dot" aria-hidden="true" />
+                  ) : null}
+                  {formatWorkerRuntimeStateLabel(workerMeta.runtimeState)}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="ov-badge ov-badge-template" data-policy-badge="true">
+                  {formatCasePolicyBadge(caseItem)}
+                </span>
+                {isLegacyV5 ? (
+                  <span className="ov-badge ov-tone-neutral" data-legacy-v5="true">
+                    V5 历史
+                  </span>
+                ) : null}
+                {caseItem.state === 'running' ? (
+                  <span className="ov-badge ov-tone-info">
+                    <span className="ov-pulse-dot" aria-hidden="true" />
+                    运行中
+                  </span>
+                ) : exitDisplay ? (
+                  <span
+                    className={`ov-badge ov-exit-badge ov-tone-${exitDisplay.meta.tone}`}
+                    data-exit-class={exitDisplay.exitClass}
+                  >
+                    {exitDisplay.meta.badge}
+                  </span>
+                ) : caseItem.state === 'closed' ? (
+                  <span className="ov-badge ov-tone-neutral">已结案</span>
+                ) : null}
+              </>
+            )}
           </div>
 
           <div className="ov-case-group-head-right">
@@ -261,9 +314,31 @@ export function CaseGroupCard({
         <div className="ov-case-group-meta">
           <div className="ov-chips">
             <span className="ov-chip">{caseItem.projectId}</span>
-            <span className="ov-chip">
-              rev={caseItem.revision} · 剩余 {caseItem.remainingRuns}
-            </span>
+            {workerMeta ? (
+              <>
+                <span className="ov-chip">
+                  {workerMeta.profile && workerMeta.profile !== workerMeta.adapter
+                    ? `${workerMeta.profile} · ${workerMeta.adapter}`
+                    : workerMeta.adapter}
+                </span>
+                <span className="ov-chip">
+                  rev={caseItem.revision} · s{caseItem.segment}
+                </span>
+                {workerMeta.leasedCaseId ? (
+                  <span
+                    className="ov-chip ov-tone-amber"
+                    data-worker-lease={workerMeta.leasedCaseId}
+                  >
+                    借入房间 {workerMeta.leasedCaseId}
+                    {workerMeta.leasedMemberId ? ` · ${workerMeta.leasedMemberId}` : ''}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <span className="ov-chip">
+                rev={caseItem.revision} · 剩余 {caseItem.remainingRuns}
+              </span>
+            )}
             {totalRunCount > 0 ? (
               <span className="ov-chip" data-case-run-count={String(totalRunCount)}>
                 {activeRuns.length > 0

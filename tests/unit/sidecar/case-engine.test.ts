@@ -368,12 +368,6 @@ test('CaseEngine 回归：启动窗口防漏停、未停稳 StopEvidence 持久�
     });
     await waitUntil(() => store.queryRunStatus(sMerge.runId)?.status === 'running');
 
-    // 2b. 活跃 Run 在途时 pauseCase 必须报 STALE_CONTROL(case_has_active_runs)
-    assert.throws(
-      () => engine.pauseCase({ requestId: 'pause-active-1', caseId: sMerge.caseId }),
-      (err: unknown) => (err as { reason?: string }).reason === 'case_has_active_runs',
-    );
-
     // 3. 并发同 requestId 调用 stop()：单飞复用，底层 handle.stop() 仅触发 1 次
     const [mStopA, mStopB] = await Promise.all([
       engine.stop({ requestId: 'stop-merge-1', runId: sMerge.runId }),
@@ -398,7 +392,7 @@ test('CaseEngine 回归：启动窗口防漏停、未停稳 StopEvidence 持久�
         }),
       (err: unknown) => (err as { code?: string }).code === 'BUSY',
     );
-    engine.releaseRun({ requestId: 'rel-merge-1', runId: sMerge.runId, confirmedStopped: true });
+    engine.releaseRun({ requestId: 'rel-merge-1', runId: sMerge.runId });
     engine.closeCase({ requestId: 'cls-merge-1', caseId: sMerge.caseId });
 
     // 4. 冻结产物落盘失败严禁静默以 completed/closed 成功收敛
@@ -568,7 +562,7 @@ test('CaseEngine 回归 2：停稳证据晚到不提前放锁 + 并发 stop 换�
         ),
       (err: unknown) => (err as { code?: string }).code === 'BUSY',
     );
-    engine.releaseRun({ requestId: 'rel-late-1', runId: sLate.runId, confirmedStopped: true });
+    engine.releaseRun({ requestId: 'rel-late-1', runId: sLate.runId });
     engine.closeCase({ requestId: 'cls-late-1', caseId: sLate.caseId });
 
     // 2. 并发 stop(S, runA) 与 stop(S, runB)：换目标必须立刻报 REQUEST_CONFLICT 且 runB 保持 running

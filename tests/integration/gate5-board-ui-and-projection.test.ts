@@ -200,8 +200,7 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     // 0. 启动一个真实在途活跃 Case（用于验证 UI -> MCP overseer_stop -> Sidecar 完整停止闭环）
     const activeStartedRes = await callMcpTool(mcp, 0, 'overseer_case', {
       requestId: 'req-g5-active-stop',
-      action: 'start',
-      template: 'consult',
+      action: 'open',
       projectPath: repoDir,
       title: '运行中可停协作',
       brief: '验证真实在途 Case 停止闭环',
@@ -451,11 +450,10 @@ test('Gate 5 端到端闭环：真实 Sidecar -> MCP -> React 19 mountReactBoard
     );
 
     const unresolvedErrRes = await callMcpTool(mcp, 52, 'overseer_case', {
-      action: 'resume',
-      requestId: 'req-g5-resume-blocked',
+      action: 'close',
+      requestId: 'req-g5-close-blocked',
       caseId: 'case-fault',
       expectedRevision: 3,
-      next: 'continue',
     });
     assert.equal(unresolvedErrRes.isError, true);
     const unresolvedErr = unresolvedErrRes.structuredContent?.['error'] as Record<string, unknown>;

@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   ContractError,
   ERROR_CODES,
+  buildProtocolExitFact,
   type DriverPort,
   type DriverRegistryPort,
   type DriverRunHandlePort,
@@ -89,48 +90,50 @@ function makeBindingWithDelivered(
   };
 }
 
-test('W3-I1：resumeCaseTx 预留失败原子回滚无孤立 control(resume) 帖，且同号重放严格比对 messageScope', async () => {
+test('W3-I1：stepV6RoomTx 预留失败原子回滚无孤立 control(step) 帖，且同号重放严格比对 message', async () => {
   const dir = makeTempDir('ovsr-w3-tx-');
   const projDir = path.join(dir, 'repo');
   fs.mkdirSync(projDir, { recursive: true });
   const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
   try {
-    const started = store.startMultiMemberCase({
+    const started = store.openV6Room({
       requestId: 'req-start-tx',
       instanceId: 'inst-1',
       projectId: 'proj-w3',
       projectRoot: projDir,
       frozenCwd: projDir,
       workspace: { cwd: projDir, checkoutRoot: projDir, checkoutKey: `dir:${projDir}`, repoKey: `dir:${projDir}`, cwdRel: '.', gitState: 'non_git' },
-      planInput: {
-        template: 'salon',
-        brief: '原始议题',
-        startMode: 'sequential',
-        maxRuns: 3,
-        members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
-          { id: 'p2', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
-        ],
-      },
+      policy: 'round_robin',
+      blind: false,
+      brief: '原始议题',
+      maxRuns: 4,
+      members: [
+        { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+        { id: 'p2', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
+      ],
     });
-    // 暂停以进入 waiting
-    const paused = store.pauseCase({
-      requestId: 'req-pause-1',
-      caseId: started.caseId,
-      expectedRevision: 1,
-      reason: 'manual_pause',
+    const settled1 = store.settleRunAndAdvanceWithSavepoint({
+      runId: started.runIds[0]!,
+      instanceId: 'inst-1',
+      status: 'completed',
+      planAdvance: () => ({
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'salon_turn', askerMemberIds: ['p1'] } }),
+        },
+      }),
     });
     const postsBefore = store.queryCaseDetailAllPosts(started.caseId, { viewer: 'internal_gather' })!.posts.length;
 
-    // 1. 预留构建器抛错 -> 整笔回滚，绝不残留孤立 control(resume) 帖，revision/segment 保持原值
+    // 1. 预留构建器抛错 -> 整笔回滚，绝不残留孤立 control(step) 帖，revision/segment 保持原值
     assert.throws(
       () =>
-        store.resumeCase({
-          requestId: 'req-resume-atomic',
+        store.stepV6Room({
+          requestId: 'req-step-atomic',
           caseId: started.caseId,
-          expectedRevision: paused.revision,
+          expectedRevision: settled1.revision,
+          instanceId: 'inst-1',
+          next: 'continue',
           message: '测试原子回滚',
-          messageScope: 'public',
           buildReserveInput: () => {
             throw new ContractError(ERROR_CODES.BUSY, '模拟锁冲突', { reason: 'workspace_busy' });
           },
@@ -138,29 +141,30 @@ test('W3-I1：resumeCaseTx 预留失败原子回滚无孤立 control(resume) 帖
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY,
     );
     const afterFail = store.queryCaseDetailAllPosts(started.caseId, { viewer: 'internal_gather' })!;
-    assert.equal(afterFail.posts.length, postsBefore, '回滚后不得残留孤立 control(resume) 帖');
-    assert.equal(afterFail.revision, paused.revision);
+    assert.equal(afterFail.posts.length, postsBefore, '回滚后不得残留孤立 control(step) 帖');
+    assert.equal(afterFail.revision, settled1.revision);
     assert.equal(afterFail.segment, 1);
-    assert.equal(store.queryRequest('req-resume-atomic', 'internal_gather'), null);
+    assert.equal(store.queryRequest('req-step-atomic', 'internal_gather'), null);
 
-    // 2. 用同一 requestId 正常恢复 -> 成功落唯一 control(resume) 帖并回填 receipt_json，Run 仅存 directivePostId
+    // 2. 用同一 requestId 正常推进 -> 成功落唯一 control(step) 帖并回填 receipt_json，Run 仅存 directivePostId
     let capturedDirectivePostId: number | undefined;
-    const ok = store.resumeCase({
-      requestId: 'req-resume-atomic',
+    const ok = store.stepV6Room({
+      requestId: 'req-step-atomic',
       caseId: started.caseId,
-      expectedRevision: paused.revision,
+      expectedRevision: settled1.revision,
+      instanceId: 'inst-1',
+      next: 'continue',
       message: '  规范化指令正文  ',
-      messageScope: 'public',
-      buildReserveInput: ({ caseId, segment, plan, directivePostId }) => {
+      buildReserveInput: ({ caseId, segment, stepPlan, directivePostId }) => {
         capturedDirectivePostId = directivePostId;
         return {
           caseId,
           segment,
           instanceId: 'inst-1',
-          kind: 'resume',
-          stage: plan.stage,
-          triggerPost: { kind: 'note', toMembers: [...plan.targetMembers], payload: { kind: 'resume_turn', stage: plan.stage } },
-          runs: plan.targetMembers.map((memberId) => ({
+          kind: 'turn',
+          stage: stepPlan.stage,
+          triggerPost: { kind: 'note', toMembers: [...stepPlan.targetMembers], payload: { kind: 'step_turn', stage: stepPlan.stage } },
+          runs: stepPlan.targetMembers.map((memberId) => ({
             memberId,
             adapter: 'agy-acp',
             purpose: 'consult',
@@ -173,48 +177,36 @@ test('W3-I1：resumeCaseTx 预留失败原子回滚无孤立 control(resume) 帖
     assert.equal(ok.replayed, false);
     assert.equal(typeof ok.directivePostId, 'number');
     assert.equal(ok.directivePostId, capturedDirectivePostId);
-    assert.equal(ok.messageScope, 'public');
 
-    const ctrl = store.queryRequest('req-resume-atomic', 'internal_gather')!;
+    const ctrl = store.queryRequest('req-step-atomic', 'internal_gather')!;
     assert.equal(ctrl.postId, ok.directivePostId);
     assert.equal(ctrl.payload['message'], '规范化指令正文');
-    assert.equal(ctrl.payload['messageScope'], 'public');
     assert.equal(ctrl.receipt['directivePostId'], ok.directivePostId);
-    assert.equal(ctrl.receipt['messageScope'], 'public');
     const reservedRun = store.queryRunDetail(ok.runIds![0]!, 'internal_gather')!;
     assert.equal(reservedRun.input['directivePostId'], ok.directivePostId);
     assert.equal('resumeMessage' in reservedRun.input, false, '新 Run 严禁再向 input.resumeMessage 拷贝正文');
 
-    // 3. 同号重放一致 -> replayed: true；messageScope 不同或省略 -> REQUEST_CONFLICT
-    const replayed = store.resumeCase({
-      requestId: 'req-resume-atomic',
+    // 3. 同号重放一致 -> replayed: true；message 不同 -> REQUEST_CONFLICT
+    const replayed = store.stepV6Room({
+      requestId: 'req-step-atomic',
       caseId: started.caseId,
-      expectedRevision: paused.revision,
+      expectedRevision: settled1.revision,
+      instanceId: 'inst-1',
+      next: 'continue',
       message: '规范化指令正文',
-      messageScope: 'public',
     });
     assert.equal(replayed.replayed, true);
     assert.equal(replayed.directivePostId, ok.directivePostId);
-    assert.equal(replayed.messageScope, 'public');
 
     assert.throws(
       () =>
-        store.resumeCase({
-          requestId: 'req-resume-atomic',
+        store.stepV6Room({
+          requestId: 'req-step-atomic',
           caseId: started.caseId,
-          expectedRevision: paused.revision,
-          message: '规范化指令正文',
-          messageScope: 'turn',
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
-    );
-    assert.throws(
-      () =>
-        store.resumeCase({
-          requestId: 'req-resume-atomic',
-          caseId: started.caseId,
-          expectedRevision: paused.revision,
-          message: '规范化指令正文',
+          expectedRevision: settled1.revision,
+          instanceId: 'inst-1',
+          next: 'continue',
+          message: '不同的指令正文',
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
     );
@@ -334,17 +326,17 @@ test('W3-I2：salon 第二棒直达 16,384 字零截断指令、跨轮 delta 零
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-salon-16k-start',
-        template: 'salon',
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
+        policy: 'round_robin',
+        blind: false,
+        end: 'unanimous',
         maxRuns: 10,
         projectPath: projDir,
         brief: '原始圆桌简报',
         members: [
-          { id: 'p1', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
-          { id: 'p2', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
+          { id: 'p1', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
+          { id: 'p2', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt', purpose: 'consult', access: 'read' },
         ],
       },
     })) as { caseId: string };
@@ -352,23 +344,23 @@ test('W3-I2：salon 第二棒直达 16,384 字零截断指令、跨轮 delta 零
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
     const st1 = store.queryCaseStatus(started.caseId)!;
 
-    // 宿主以显式 public 注入精确 16,384 汉字指令
+    // 宿主以显式 next='continue' 注入精确 16,384 汉字公共指令（公开链向后续席位投递）
     const msg16k = `【十六千头标】${'核'.repeat(16370)}【十六千尾标】`;
     assert.equal(msg16k.length, 16384);
 
     const r2 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-salon-16k-resume',
         caseId: started.caseId,
         expectedRevision: st1.revision,
+        next: 'continue',
+        targetMembers: ['p1'],
         message: msg16k,
-        messageScope: 'public',
       },
-    })) as { directivePostId: number; messageScope: string; runIds: string[] };
+    })) as { directivePostId: number; runIds: string[] };
 
-    assert.equal(r2.messageScope, 'public');
     // 等待 seg 2 p1 完成 -> p2 发前失败 -> case 落 waiting
     await waitUntil(() => {
       const s = store.queryCaseStatus(started.caseId);
@@ -391,7 +383,7 @@ test('W3-I2：salon 第二棒直达 16,384 字零截断指令、跨轮 delta 零
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-salon-16k-retry-p2',
         caseId: started.caseId,
         expectedRevision: st2.revision,
@@ -463,16 +455,15 @@ test('W3-I3：brief 进新盲 Q2 不污染原 Q1 且不覆写 cases.brief；历�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-blind-brief-start',
-        template: 'consult',
-        independentReview: true,
+        blind: true,
         maxRuns: 8,
         projectPath: projDir,
         brief: originalBrief,
         members: [
-          { id: 'c1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
-          { id: 'c2', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+          { id: 'c1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+          { id: 'c2', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
         ],
       },
     })) as { caseId: string; solicitPostId: number };
@@ -491,35 +482,32 @@ test('W3-I3：brief 进新盲 Q2 不污染原 Q1 且不覆写 cases.brief；历�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'resume',
+            action: 'step',
             requestId: 'req-q1-tamper',
             caseId: started.caseId,
             expectedRevision: stQ1Fail.revision,
             message: '企图篡改 Q1',
-            messageScope: 'brief',
           },
         }),
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.INVALID_INPUT &&
-        err.reason === 'reuse_solicit_forbids_message',
+        err.reason === 'incomplete_blind_refill_forbids_message',
     );
 
-    // 2. 显式 next='review' + messageScope='brief' 开启新盲 Q2
+    // 2. 显式 blind=true + message 开启新盲 Q2（自动落 brief 共同约束附加段）
     const q2Resumed = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-q2-brief',
         caseId: started.caseId,
         expectedRevision: stQ1Fail.revision,
-        next: 'review',
+        blind: true,
         message: '新增共同验收约束：必须核查并发幂等',
-        messageScope: 'brief',
       },
-    })) as { directivePostId: number; messageScope: string; runIds: string[] };
+    })) as { directivePostId: number; runIds: string[] };
 
-    assert.equal(q2Resumed.messageScope, 'brief');
     await waitUntil(() => {
       const s = store.queryCaseStatus(started.caseId);
       return s?.segment === 2 && s.state === 'waiting' && s.exit?.reason === 'consult_gathered';
@@ -599,9 +587,9 @@ test('W3-I3：brief 进新盲 Q2 不污染原 Q1 且不覆写 cases.brief；历�
   }
 });
 
-test('W3-I4：salon 端到端清票屏障 — 新 public/brief 裁决清旧票防假收敛，turn 与无正文恢复保留旧票正常收敛', async () => {
+test('W3-I4：salon 端到端清票屏障 — V6 step 非空 message 裁决清旧票防假收敛，无正文 step 保留旧票正常收敛', async () => {
   const runSalonBarrierScenario = async (
-    resumeExtra: { readonly message?: string; readonly messageScope?: 'turn' | 'public' | 'brief' },
+    stepExtra: { readonly message?: string; readonly p2FailFirst?: boolean },
   ): Promise<{ readonly exitReason: string | null; readonly p2Prompt: string }> => {
     const dir = makeTempDir('ovsr-w3-barrier-');
     const projDir = path.join(dir, 'repo');
@@ -633,6 +621,9 @@ test('W3-I4：salon 端到端清票屏障 — 新 public/brief 裁决清旧票�
             };
           }
           if (ctx.segment === 1 && ctx.memberId === 'p2') {
+            if (stepExtra.p2FailFirst) {
+              return { status: 'failed', reason: 'transient_err', summary: 'p2 临时中断' };
+            }
             return {
               status: 'completed',
               reportText: 'p2 提问暂停。\n```ovsr-action\n{"action":"ask_human","question":"需要人类确认细节"}\n```',
@@ -661,33 +652,33 @@ test('W3-I4：salon 端到端清票屏障 — 新 public/brief 裁决清旧票�
       const started = (await service.handleCall({
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'req-b-start',
-          template: 'salon',
-          startMode: 'sequential',
-          salonEnd: 'unanimous',
+          policy: 'round_robin',
+          blind: false,
+          end: 'unanimous',
           maxRuns: 8,
           projectPath: projDir,
           brief: '清票屏障测试议题',
           members: [
-            { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
-            { id: 'p2', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+            { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
+            { id: 'p2', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', purpose: 'consult', access: 'read' },
           ],
         },
       })) as { caseId: string };
 
       await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
       const st1 = store.queryCaseStatus(started.caseId)!;
-      assert.equal(st1.exit?.reason, 'ask_human');
+      assert.equal(st1.exit?.reason, stepExtra.p2FailFirst ? 'run_failed' : 'ask_human');
 
       await service.handleCall({
         op: 'case',
         input: {
-          action: 'resume',
-          requestId: 'req-b-resume',
+          action: 'step',
+          requestId: 'req-b-step',
           caseId: started.caseId,
           expectedRevision: st1.revision,
-          ...resumeExtra,
+          ...(stepExtra.message !== undefined ? { message: stepExtra.message } : {}),
         },
       });
 
@@ -704,21 +695,12 @@ test('W3-I4：salon 端到端清票屏障 — 新 public/brief 裁决清旧票�
     }
   };
 
-  // 1. 新 public 裁决 -> 清 p1 旧票 -> 不得假收敛（进入下一轮 p1 发言落 ask_human）
-  const publicRes = await runSalonBarrierScenario({ message: '新增公共裁决：改用双阶段校验', messageScope: 'public' });
-  assert.equal(publicRes.exitReason, 'ask_human', '新 public 裁决必须清掉 p1 旧票，禁止假收敛');
-  assert.ok(publicRes.p2Prompt.includes('新增公共裁决：改用双阶段校验'));
+  // 1. V6 step 携带非空 message -> 经共享 isMessageClearingControlPost 清 p1 旧票 -> 不得假收敛（进入下一轮 p1 发言落 ask_human）
+  const msgRes = await runSalonBarrierScenario({ message: '新增公共裁决：改用双阶段校验' });
+  assert.equal(msgRes.exitReason, 'ask_human', '新 step message 裁决必须清掉 p1 旧票，禁止假收敛');
+  assert.ok(msgRes.p2Prompt.includes('新增公共裁决：改用双阶段校验'));
 
-  // 2. 新 brief 裁决 -> 清 p1 旧票 -> 不得假收敛
-  const briefRes = await runSalonBarrierScenario({ message: '新增共同约束：补齐审计日志', messageScope: 'brief' });
-  assert.equal(briefRes.exitReason, 'ask_human', '新 brief 裁决必须清掉 p1 旧票，禁止假收敛');
-  assert.ok(briefRes.p2Prompt.includes('新增共同约束：补齐审计日志'));
-
-  // 3. turn 恢复（answer_human 默认 turn）-> 保留 p1 旧票 -> p2 显式 complete 直接收敛 salon_converged
-  const turnRes = await runSalonBarrierScenario({ message: '答复 p2：保持原方案' });
-  assert.equal(turnRes.exitReason, 'salon_converged', 'turn 恢复必须保留 p1 旧票并正常收敛');
-
-  // 4. 无正文恢复 -> 保留 p1 旧票 -> p2 显式 complete 直接收敛 salon_converged
-  const emptyRes = await runSalonBarrierScenario({});
+  // 2. 无正文恢复（p2 失败后无正文 step 原轮续跑 p2）-> 保留 p1 旧票 -> p2 显式 complete 直接收敛 salon_converged
+  const emptyRes = await runSalonBarrierScenario({ p2FailFirst: true });
   assert.equal(emptyRes.exitReason, 'salon_converged', '无正文恢复必须保留 p1 旧票并正常收敛');
 });

@@ -10,7 +10,6 @@ import {
   mergeRunLiveness,
   sanitizeRunLiveness,
   type CaseMemberSpec,
-  type CaseRetention,
   type RunAccess,
   type RunLiveness,
   type SendState,
@@ -152,10 +151,6 @@ export function startCaseTx(
       );
       if (intentMatches && storedCwd === foldedCwd && storedPayload['action'] === 'start') {
         const receipt = parseJsonObject(existingPost.receipt_json);
-        const replayedRetention: CaseRetention | undefined =
-          receipt['retention'] === 'standby' || storedPayload['retention'] === 'standby'
-            ? 'standby'
-            : undefined;
         return {
           accepted: true,
           requestId,
@@ -164,7 +159,6 @@ export function startCaseTx(
           segment: Number(receipt['segment'] ?? 1),
           revision: Number(receipt['revision'] ?? 1),
           waitId: String(receipt['waitId'] ?? `${existingPost.case_id}.s1`),
-          ...(replayedRetention ? { retention: replayedRetention } : {}),
           replayed: true,
         };
       }
@@ -198,9 +192,22 @@ export function startCaseTx(
       typeof input.threadId === 'string' && input.threadId.trim().length > 0
         ? input.threadId.trim()
         : null;
+    const snapWorkerInstanceId =
+      typeof input.executionSnapshot?.['workerInstanceId'] === 'string' &&
+      input.executionSnapshot['workerInstanceId'].trim().length > 0
+        ? input.executionSnapshot['workerInstanceId'].trim()
+        : null;
     checkSessionAndMemoryConflicts(
       db,
-      [{ adapter: input.adapter, sessionKey, pendingThreadId, memoryKey }],
+      [
+        {
+          adapter: input.adapter,
+          ...(snapWorkerInstanceId ? { workerInstanceId: snapWorkerInstanceId } : {}),
+          sessionKey,
+          pendingThreadId,
+          memoryKey,
+        },
+      ],
       { currentCaseId: caseId },
     );
 
@@ -269,9 +276,7 @@ export function startCaseTx(
       ...(typeof inp['keepSessionDir'] === 'boolean' ? { keepSessionDir: inp['keepSessionDir'] } : {}),
     };
 
-    const retention: CaseRetention = input.retention === 'standby' ? 'standby' : 'close';
     const config = {
-      ...(retention === 'standby' ? { retention } : {}),
       maxRuns,
       maxReworks: 0,
       pendingWakes: [],
@@ -332,13 +337,11 @@ export function startCaseTx(
       segment: 1,
       revision: 1,
       waitId,
-      ...(retention === 'standby' ? { retention } : {}),
     };
 
     const controlPayload = {
       action: 'start',
       template: 'single',
-      ...(retention === 'standby' ? { retention } : {}),
       ephemeralTriState: true,
       canonicalIntent: input.canonicalIntent,
       frozenCwd: foldedCwd,
@@ -440,6 +443,7 @@ export function reserveKeysTx(
     readonly replaceSessionKey?: boolean;
     readonly memoryKey?: string | null;
     readonly pendingThreadId?: string | null;
+    readonly workerInstanceId?: string | null;
     readonly bindingPatch?: Readonly<Record<string, unknown>>;
     readonly now?: string;
   },
@@ -453,9 +457,25 @@ export function reserveKeysTx(
       typeof input.pendingThreadId === 'string' && input.pendingThreadId.trim().length > 0
         ? input.pendingThreadId.trim()
         : null;
+    const rowExecWorkerId = parseJsonObject(row.execution_json)['workerInstanceId'];
+    const effectiveWorkerInstanceId =
+      typeof input.workerInstanceId === 'string' && input.workerInstanceId.trim().length > 0
+        ? input.workerInstanceId.trim()
+        : typeof rowExecWorkerId === 'string' && rowExecWorkerId.trim().length > 0
+          ? rowExecWorkerId.trim()
+          : null;
     checkSessionAndMemoryConflicts(
       db,
-      [{ adapter: row.adapter, memberId: row.member_id, sessionKey, pendingThreadId, memoryKey }],
+      [
+        {
+          adapter: row.adapter,
+          memberId: row.member_id,
+          workerInstanceId: effectiveWorkerInstanceId,
+          sessionKey,
+          pendingThreadId,
+          memoryKey,
+        },
+      ],
       { currentCaseId: row.case_id, excludeRunId: row.id },
     );
 

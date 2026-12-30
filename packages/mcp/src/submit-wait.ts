@@ -87,10 +87,9 @@ export function hasExplicitWorkspaceInPayload(input: Record<string, unknown>): b
 }
 
 /**
- * 封闭复用 dispatch 与 case(start|resume) 校验，并支持可选整数 timeoutSec(1..600，默认 300)：
+ * 封闭复用 V6 dispatch（新建与按 workerId 续问）与 case(open|step) 校验，并支持可选整数 timeoutSec(1..600，默认 300)：
  * - 按是否含 action 区分 case 与 dispatch；
- * - 顶层 mode 按是否存在 members 精确消歧：dispatch 与无 members 单发 case(start) 放行驱动 mode（显式拒收等待保留字 any/all），含 members 的 case(start) 与 resume 拒收顶层 mode；
- * - 严格拒绝 pause/close/release 或外层包装对象，固定等待 mode="any"；
+ * - 严格拒绝 retire / release / close 以及全部已废弃 V5 动作（start / pause / resume），固定等待 mode="any"；
  * - 校验失败零 IPC（直接抛 InvalidParamsError -> -32602）。
  */
 export function validateSubmitWaitInput(raw: unknown): ValidatedSubmitWaitInput {
@@ -108,14 +107,14 @@ export function validateSubmitWaitInput(raw: unknown): ValidatedSubmitWaitInput 
   const hasAction = Object.prototype.hasOwnProperty.call(rest, 'action') && rest['action'] !== undefined;
   if (hasAction) {
     const action = rest['action'];
-    if (action !== 'start' && action !== 'resume') {
+    if (action !== 'open' && action !== 'step') {
       throw new InvalidParamsError(
-        `overseer_submit_wait 的 case 分支仅支持 action="start" 或 "resume"，拒绝 "${String(action)}"。`,
+        `overseer_submit_wait 的 case 分支仅支持 action="open" 或 "step"，拒绝 "${String(action)}"。`,
       );
     }
     const validated = validateCaseInput(rest);
     const requestId = String(validated['requestId']).trim();
-    const needsWorkspaceRoot = action === 'start' && !hasExplicitWorkspaceInPayload(validated);
+    const needsWorkspaceRoot = action === 'open' && !hasExplicitWorkspaceInPayload(validated);
     return {
       op: 'case',
       payload: { ...validated, requestId },
@@ -130,7 +129,8 @@ export function validateSubmitWaitInput(raw: unknown): ValidatedSubmitWaitInput 
     typeof validated['requestId'] === 'string' && validated['requestId'].trim().length > 0
       ? validated['requestId'].trim()
       : `req-${crypto.randomUUID()}`;
-  const needsWorkspaceRoot = !hasExplicitWorkspaceInPayload(validated);
+  const isNewWorker = validated['workerId'] === undefined;
+  const needsWorkspaceRoot = isNewWorker && !hasExplicitWorkspaceInPayload(validated);
   return {
     op: 'dispatch',
     payload: { ...validated, requestId },
@@ -297,12 +297,59 @@ export async function runSubmitWaitOrchestrator(
 
   const submittedCaseId = asNonEmptyStr(submitData['caseId']);
   const submittedRunId = asNonEmptyStr(submitData['runId']);
+  const submittedWorkerId = asNonEmptyStr(submitData['workerId']);
   const submittedSegment = asPositiveInt(submitData['segment']) ?? 1;
   const submittedRevision = asPositiveInt(submitData['revision']);
+  const submittedKeep = typeof submitData['keep'] === 'boolean' ? submitData['keep'] : undefined;
+  const submittedExecuted =
+    typeof submitData['executed'] === 'boolean' ? submitData['executed'] : undefined;
   const submittedReplayed = typeof submitData['replayed'] === 'boolean' ? submitData['replayed'] : undefined;
   const submittedRunIds = Array.isArray(submitData['runIds'])
     ? (submitData['runIds'].filter((x): x is string => typeof x === 'string') as string[])
     : undefined;
+
+  // 纯变更 case(step)（executed === false）：直接同步返回已受理回执，绝不等待旧段
+  if (input.op === 'case' && submittedExecuted === false) {
+    const waitId =
+      asNonEmptyStr(submitData['waitId']) ??
+      (submittedCaseId ? `${submittedCaseId}.s${submittedSegment}` : undefined);
+    const state = asNonEmptyStr(submitData['state']);
+    const missingMembers = Array.isArray(submitData['missingMembers'])
+      ? (submitData['missingMembers'].filter((x): x is string => typeof x === 'string') as string[])
+      : undefined;
+    const syncReceipt: SubmitWaitReceipt = {
+      requestId: input.requestId,
+      ...(submittedCaseId ? { caseId: submittedCaseId } : {}),
+      segment: submittedSegment,
+      ...(waitId ? { waitId } : {}),
+      ...(state ? { state } : {}),
+      ...(submittedRevision !== undefined ? { revision: submittedRevision } : {}),
+      executed: false,
+      action: asNonEmptyStr(submitData['action']) ?? 'step',
+      ...(submittedReplayed !== undefined ? { replayed: submittedReplayed } : {}),
+      ...(typeof submitData['broadcastPostId'] === 'number'
+        ? { broadcastPostId: submitData['broadcastPostId'] }
+        : {}),
+      ...(typeof submitData['incomplete'] === 'boolean'
+        ? { incomplete: submitData['incomplete'] }
+        : {}),
+      ...(missingMembers && missingMembers.length > 0 ? { missingMembers } : {}),
+    };
+    return {
+      output: {
+        tool: 'overseer_submit_wait',
+        mode: 'any',
+        timedOut: false,
+        cancelled: false,
+        items: [],
+        aliases: [],
+        counts: computeWaitCounts([]),
+        nextWait: null,
+        receipt: syncReceipt,
+      },
+      submittedRequestId: input.requestId,
+    };
+  }
 
   const trackKind: 'run' | 'case' = resolveRequestWaitTrackingKind({
     op: input.op,
@@ -441,6 +488,17 @@ export async function runSubmitWaitOrchestrator(
       const authCaseId = reqSnap?.caseId ?? submittedCaseId;
       const authRunId =
         asNonEmptyStr(reqSnap?.receipt['runId']) ?? submittedRunId ?? latest.runSnap?.runId;
+      const authWorkerId =
+        asNonEmptyStr(reqSnap?.receipt['workerId']) ??
+        submittedWorkerId ??
+        verifiedTarget.runSnap?.workerId;
+      const authKeep =
+        typeof reqSnap?.receipt['keep'] === 'boolean' ? reqSnap.receipt['keep'] : submittedKeep;
+      const authExecuted =
+        typeof reqSnap?.receipt['executed'] === 'boolean'
+          ? reqSnap.receipt['executed']
+          : submittedExecuted ??
+            (input.op === 'case' && input.payload['action'] === 'open' ? true : undefined);
       const authRequestSegment =
         asPositiveInt(reqSnap?.receipt['segment']) ??
         asPositiveInt(reqSnap?.segment) ??
@@ -451,11 +509,16 @@ export async function runSubmitWaitOrchestrator(
       const currentSegment = liveCaseSnap?.segment;
       const currentWaitId =
         authCaseId && currentSegment !== undefined ? `${authCaseId}.s${currentSegment}` : undefined;
+      const authRevision =
+        trackKind === 'run'
+          ? (verifiedTarget.runSnap?.workerRevision ?? liveCaseSnap?.revision)
+          : liveCaseSnap?.revision;
 
-      // 仅当终核拿到实时 Case 快照时才填充当前 segment/waitId/state/revision，终核失败绝不拿历史请求段冒充当前段！
+      // 仅当终核拿到实时快照时才填充当前 segment/waitId/state/revision，终核失败绝不拿历史请求段冒充当前段！
       const receipt: SubmitWaitReceipt = {
         requestId: input.requestId,
         ...(authRunId ? { runId: authRunId } : {}),
+        ...(authWorkerId ? { workerId: authWorkerId } : {}),
         ...(authCaseId ? { caseId: authCaseId } : {}),
         ...(authCaseId ? { requestSegment: authRequestSegment, requestWaitId: authRequestWaitId } : {}),
         ...(currentSegment !== undefined && currentWaitId !== undefined
@@ -463,7 +526,9 @@ export async function runSubmitWaitOrchestrator(
           : {}),
         ...(liveCaseSnap?.state ? { state: liveCaseSnap.state } : {}),
         ...(verifiedTarget.runSnap?.status ? { status: verifiedTarget.runSnap.status } : {}),
-        ...(liveCaseSnap?.revision !== undefined ? { revision: liveCaseSnap.revision } : {}),
+        ...(authRevision !== undefined ? { revision: authRevision } : {}),
+        ...(authKeep !== undefined ? { keep: authKeep } : {}),
+        ...(authExecuted !== undefined ? { executed: authExecuted } : {}),
         ...(submittedReplayed !== undefined ? { replayed: submittedReplayed } : {}),
         ...(reqSnap?.action ? { action: reqSnap.action } : {}),
         ...(submittedRunIds && submittedRunIds.length > 0 ? { runIds: submittedRunIds } : {}),

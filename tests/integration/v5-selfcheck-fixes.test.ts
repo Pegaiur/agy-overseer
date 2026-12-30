@@ -6,21 +6,18 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { realpathSafe } from '@ovsr/platform';
 import {
   DriverRegistry,
   type DriverAdapter,
 } from '@ovsr/drivers';
-import {
-  BLIND_HIDDEN_ACTIVITY_TEXT,
-  openStore,
-} from '@ovsr/store';
+import { openStore } from '@ovsr/store';
+import { CaseEngine, SidecarService } from '@ovsr/sidecar';
 import {
   collectRepoProjectIdAliases,
   normalizeRepoIdentity,
   resolveProjectIdForRepo,
 } from '../../packages/sidecar/src/project-id.ts';
-import { handleMultiTemplateCaseStart } from '../../packages/sidecar/src/service-case-multi.ts';
-import { CaseEngine } from '../../packages/sidecar/src/case-engine.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -62,7 +59,12 @@ test('board.css 包含统一多列网格画布与全宽锚定 Popover 独立滚�
 });
 
 test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspace 去重与 queryProjectsView 聚合合并', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-selfcheck-proj-'));
+  const tmpDir = realpathSafe(fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-selfcheck-proj-')));
+  const sampleRepoDir = path.join(tmpDir, 'sample-repo');
+  fs.mkdirSync(sampleRepoDir, { recursive: true });
+  const sampleRepoPosix = realpathSafe(sampleRepoDir).replaceAll('\\', '/');
+  const sampleRepoWin = sampleRepoPosix.replaceAll('/', '\\');
+  const sampleRepoLower = sampleRepoPosix.toLowerCase();
   const dbPath = path.join(tmpDir, 'overseer-v4.sqlite');
   const store = await openStore(dbPath);
   const DatabaseSync = await loadSqliteCtor();
@@ -79,7 +81,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     ).run(
       'case-v43',
       'sample-repo',
-      'C:\\work\\sample-repo',
+      sampleRepoWin,
       'Legacy v4.3 case',
       'closed',
       '2026-01-01T00:00:00.000Z',
@@ -95,7 +97,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     ).run(
       'case-v50',
       'proj-fece7d0cdbbe',
-      'C:/work/sample-repo',
+      sampleRepoPosix,
       'Split v5.0 case',
       'waiting',
       '2026-01-03T00:00:00.000Z',
@@ -109,9 +111,9 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
        ) VALUES (?, ?, ?, ?, 'direct', NULL, NULL, NULL, '{}', ?, ?)`,
     ).run(
       'ws-v43-direct',
-      'git:C:\\work\\sample-repo',
-      'C:\\work\\sample-repo',
-      'git:C:\\work\\sample-repo\\.git',
+      `git:${sampleRepoWin}`,
+      sampleRepoWin,
+      `git:${sampleRepoWin}\\.git`,
       '2026-01-01T00:00:00.000Z',
       '2026-01-02T00:00:00.000Z',
     );
@@ -134,8 +136,8 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
     assert.equal(
       resolveProjectIdForRepo({
         store,
-        repoKey: 'git:c:/work/sample-repo/.git',
-        projectRoot: 'C:/work/sample-repo',
+        repoKey: `git:${sampleRepoLower}/.git`,
+        projectRoot: sampleRepoPosix,
       }),
       'sample-repo',
     );
@@ -182,14 +184,14 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       /^中文项目-[0-9a-f]{6}$/,
     );
     assert.equal(
-      normalizeRepoIdentity('git-common:C:\\work\\sample-repo\\.git'),
-      normalizeRepoIdentity('git:c:/work/sample-repo/.git'),
+      normalizeRepoIdentity(`git-common:${sampleRepoWin}\\.git`),
+      normalizeRepoIdentity(`git:${sampleRepoLower}/.git`),
     );
     assert.equal(
       collectRepoProjectIdAliases({
         store,
-        repoKey: 'git-common:C:\\work\\sample-repo\\.git',
-        projectRoot: 'C:/work/sample-repo',
+        repoKey: `git-common:${sampleRepoWin}\\.git`,
+        projectRoot: sampleRepoPosix,
       }).has('proj-fece7d0cdbbe'),
       true,
     );
@@ -199,8 +201,8 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       requestId: 'req-reuse-ws-single',
       instanceId: 'inst-1',
       projectId: 'sample-repo',
-      projectRoot: 'C:/work/sample-repo',
-      frozenCwd: 'c:/work/sample-repo',
+      projectRoot: sampleRepoPosix,
+      frozenCwd: sampleRepoLower,
       title: 'Reuse direct ws',
       brief: 'test',
       canonicalIntent: 'single:reuse-ws',
@@ -208,10 +210,10 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
       purpose: 'research',
       access: 'read',
       workspace: {
-        cwd: 'c:/work/sample-repo',
-        checkoutRoot: 'C:/work/sample-repo',
-        checkoutKey: 'git:c:/work/sample-repo',
-        repoKey: 'git:c:/work/sample-repo/.git',
+        cwd: sampleRepoLower,
+        checkoutRoot: sampleRepoPosix,
+        checkoutKey: `git:${sampleRepoLower}`,
+        repoKey: `git:${sampleRepoLower}/.git`,
         cwdRel: '.',
         gitState: 'git',
       },
@@ -225,7 +227,7 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
 
     // 4. 跨版本多成员 workspace reuse：旧 git-common: + 反斜杠 repoKey 与历史 hash projectId 均应正常重挂
     rawDb.prepare(`UPDATE workspaces SET repo_key = ? WHERE id = ?`).run(
-      'git-common:c:\\work\\sample-repo\\.git',
+      `git-common:${sampleRepoWin.toLowerCase()}\\.git`,
       'ws-v43-direct',
     );
     const stubReg = new DriverRegistry();
@@ -265,39 +267,37 @@ test('跨版本同仓库 projectId 复用、可读 slug 生成、direct workspac
         prune: () => 0,
       },
     });
-    const reused = await handleMultiTemplateCaseStart({
-      input: {
-        requestId: 'req-multi-reuse-legacy',
-        template: 'consult',
-        brief: 'reuse legacy direct workspace',
-        workspace: { mode: 'reuse', workspaceId: 'ws-v43-direct' },
-        members: [
-          { id: 'c1', role: 'advisor', workerId: 'agy-acp' },
-          { id: 'c2', role: 'advisor', workerId: 'codex-gpt' },
-        ],
-      },
-      resolvedWorkspace: {
-        cwd: tmpDir,
-        explicitProjectId: 'proj-fece7d0cdbbe',
-        hasCallerPath: true,
-      },
-      store,
+    const service = new SidecarService({
       engine,
+      store,
       drivers: stubReg,
       probeWorkspaceFn: async () => ({
-        cwd: 'C:/work/sample-repo',
-        checkoutRoot: 'C:/work/sample-repo',
-        checkoutKey: 'git:c:/work/sample-repo',
-        repoKey: 'git:c:/work/sample-repo/.git',
+        cwd: sampleRepoPosix,
+        checkoutRoot: sampleRepoPosix,
+        checkoutKey: `git:${sampleRepoLower}`,
+        repoKey: `git:${sampleRepoLower}/.git`,
         cwdRel: '.',
         gitState: 'git',
       }),
-      assertNotDraining: () => {},
     });
+    const reused = (await service.handleCall({
+      op: 'case',
+      input: {
+        action: 'open',
+        requestId: 'req-multi-reuse-legacy',
+        brief: 'reuse legacy direct workspace',
+        projectId: 'proj-fece7d0cdbbe',
+        workspace: { mode: 'reuse', workspaceId: 'ws-v43-direct' },
+        members: [
+          { id: 'c1', role: 'advisor', adapter: 'agy-acp' },
+          { id: 'c2', role: 'advisor', adapter: 'codex-gpt' },
+        ],
+      },
+    })) as { accepted: boolean; caseId: string; runIds: string[] };
     assert.equal(reused.accepted, true);
     assert.equal(store.queryCaseStatus(reused.caseId)!.projectId, 'sample-repo');
     for (let i = 0; i < 100; i += 1) {
-      const done = reused.runIds.every((id) => {
+      const done = reused.runIds.every((id: string) => {
         const st = store.queryRunStatus(id)?.status;
         return st === 'completed' || st === 'failed' || st === 'cancelled' || st === 'blocked' || st === 'unknown';
       });

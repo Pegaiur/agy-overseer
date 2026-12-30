@@ -71,6 +71,7 @@ export function mapBoardWorkspaceRow(row: Record<string, unknown>): BoardWorkspa
  * - 拷贝 binding 并删除 binding.threadId 与 codex-thread: 前缀 binding.sessionKey；
  * - 拷贝 input 并删除 input.threadId 与 codex-thread: 前缀 input.sessionKey；
  * - 顶层 codex-thread: 前缀 sessionKey 置 null；
+ * - 若对象含 result，则经 stripEphemeralResultForExternal 剥离 result.threadId 与 Codex 线程证据；
  * - 若对象含现场标志则置 hasScene=canOpenScene=false。
  */
 export function sanitizeEphemeralBoardRun<T extends Record<string, unknown>>(
@@ -107,6 +108,10 @@ export function sanitizeEphemeralBoardRun<T extends Record<string, unknown>>(
     copy['input'] = stripEphemeralInputForExternal(copy['input'] as Record<string, unknown>, {
       forceIsolated,
     });
+  }
+
+  if (copy['result'] && typeof copy['result'] === 'object' && !Array.isArray(copy['result'])) {
+    copy['result'] = stripEphemeralResultForExternal(copy['result'] as Record<string, unknown>);
   }
 
   if ('hasScene' in copy) copy['hasScene'] = false;
@@ -297,6 +302,11 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
   const status = String(row['status']) as RunStatus;
   const canStop = !isTerminalRunStatus(status);
   const rawExecution = parseJsonObject(row['execution_json'] as string);
+  const workerInstanceId =
+    typeof rawExecution['workerInstanceId'] === 'string' &&
+    rawExecution['workerInstanceId'].trim().length > 0
+      ? rawExecution['workerInstanceId'].trim()
+      : null;
   const rawCaseTemplate = options.caseTemplate ?? row['_case_template'];
   const caseTemplate: CaseTemplate | undefined =
     typeof rawCaseTemplate === 'string' && VALID_CASE_TEMPLATE_SET.has(rawCaseTemplate)
@@ -325,7 +335,7 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       ? { threadId: resolvedBinding['threadId'].trim() }
       : {}),
   };
-  const sanitized = sanitizeEphemeralBoardRun(baseForSanitize, isExternalHidden, {
+  const sanitized = sanitizeEphemeralBoardRun(baseForSanitize, viewer !== 'internal_gather' && isEphemeral, {
     forceIsolated: viewer !== 'internal_gather' && isIsolatedBlind,
   });
   const input = sanitized.input as Record<string, unknown>;
@@ -375,13 +385,16 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
       ? 'direct'
       : undefined;
 
-  const hasValidSceneTarget = Boolean(
-    cleanThreadId ||
-      candidateWorktreePath ||
-      (workspace?.checkoutRoot && workspace.checkoutRoot.trim().length > 0) ||
-      (projectRoot && projectRoot.trim().length > 0),
-  );
-  const hasScene = !isEphemeral && hasValidSceneTarget;
+  const isCodexAdapter = String(row['adapter']) === 'codex-gpt';
+  const hasValidSceneTarget = isCodexAdapter
+    ? Boolean(cleanThreadId)
+    : Boolean(
+        cleanThreadId ||
+          candidateWorktreePath ||
+          (workspace?.checkoutRoot && workspace.checkoutRoot.trim().length > 0) ||
+          (projectRoot && projectRoot.trim().length > 0),
+      );
+  const hasScene = !isEphemeral && !(isExternalHidden && isCodexAdapter) && hasValidSceneTarget;
   const canOpenScene = hasScene;
 
   const rawReportPath = result?.['reportPath'] ?? result?.['artifactPath'] ?? null;
@@ -477,6 +490,7 @@ export function projectBoardRun(options: ProjectBoardRunOptions): BoardRunProjec
     segment: Number(row['segment']),
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     memberId: String(row['member_id']),
+    ...(workerInstanceId ? { workerInstanceId } : {}),
     workspaceId: (row['workspace_id'] as string | null) ?? null,
     adapter: String(row['adapter']),
     purpose: String(row['purpose']),
@@ -537,6 +551,12 @@ export function projectEmbeddedCaseRun(
   const status = String(row['status']) as RunStatus;
   const canStop = !isTerminalRunStatus(status);
   const releasedAt = (row['released_at'] as string | null) ?? null;
+  const rawExecution = parseJsonObject(row['execution_json'] as string);
+  const workerInstanceId =
+    typeof rawExecution['workerInstanceId'] === 'string' &&
+    rawExecution['workerInstanceId'].trim().length > 0
+      ? rawExecution['workerInstanceId'].trim()
+      : null;
 
   const { binding: resolvedBinding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
     case_id: String(row['case_id']),
@@ -552,6 +572,7 @@ export function projectEmbeddedCaseRun(
     segment: Number(row['segment']),
     triggerPostId: row['trigger_post_id'] !== null ? Number(row['trigger_post_id']) : null,
     memberId: String(row['member_id']),
+    ...(workerInstanceId ? { workerInstanceId } : {}),
     adapter: String(row['adapter']),
     purpose: String(row['purpose']),
     access: String(row['access']),

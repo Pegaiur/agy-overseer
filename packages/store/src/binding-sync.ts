@@ -148,6 +148,7 @@ export function syncRunBindingColumns(
         const previousThreadId = nonEmptyTrimmed(parseJsonObject(run.binding_json)['threadId']);
         const needsDerivation = !effectiveSessionKey && Boolean(derivedKey);
         const isNewThreadBind = previousThreadId !== threadId;
+        const runWorkerInstanceId = nonEmptyTrimmed(mergedExec['workerInstanceId']);
         if (options.enforceConflictCheck !== false && (needsDerivation || isNewThreadBind)) {
           // 统一委托权威冲突检查：自定义 session_key 场景同样按 derivedKey + pendingThreadId 双键查重，但落库保留原显式键不覆写
           checkSessionAndMemoryConflicts(
@@ -156,6 +157,7 @@ export function syncRunBindingColumns(
               {
                 adapter: run.adapter,
                 memberId: run.member_id,
+                ...(runWorkerInstanceId ? { workerInstanceId: runWorkerInstanceId } : {}),
                 sessionKey: derivedKey,
                 pendingThreadId: threadId,
               },

@@ -223,7 +223,7 @@ test('4 类 data-exit-class 精确徽章/时间前缀/等待面板标题、保�
     null,
   );
 
-  // 6 项中文 suggestedActions 按顺序去重最多 3 项，忽略未知枚举
+  // 6 项中文 suggestedActions 按顺序去重最多 3 项，忽略未知枚举（并自动映射历史 resume:* -> step:*）
   const actions = extractSuggestedActions(
     makeCase({
       caseId: 'c-act',
@@ -236,7 +236,7 @@ test('4 类 data-exit-class 精确徽章/时间前缀/等待面板标题、保�
           'release',
           'resume:rework',
           'release',
-          'resume:review',
+          'step:review',
           'close',
         ],
       },
@@ -244,8 +244,8 @@ test('4 类 data-exit-class 精确徽章/时间前缀/等待面板标题、保�
   );
   assert.deepEqual(actions, [
     { action: 'release', label: SUGGESTED_ACTION_LABELS.release },
-    { action: 'resume:rework', label: SUGGESTED_ACTION_LABELS['resume:rework'] },
-    { action: 'resume:review', label: SUGGESTED_ACTION_LABELS['resume:review'] },
+    { action: 'step:rework', label: SUGGESTED_ACTION_LABELS['step:rework'] },
+    { action: 'step:review', label: SUGGESTED_ACTION_LABELS['step:review'] },
   ]);
 
   // unresolvedRunIds 空数组具有明确清除语义（绝不回退 exit.unresolvedRunIds）
@@ -301,7 +301,7 @@ test('ask_human 最新问题提取与未停稳占位解析', () => {
       exit: {
         class: 'needs_ruling',
         reason: 'ask_human',
-        suggestedActions: ['release', 'resume:publish', 'close'],
+        suggestedActions: ['release', 'step:publish', 'close'],
       },
     }),
     id: 'case-blind-ui',

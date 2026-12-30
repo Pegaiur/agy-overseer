@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   PROTOCOL_SUGGESTED_ACTIONS,
   isExitClass,
+  mapLegacySuggestedAction,
   mapToPublicErrorCode,
   parseProtocolExitFact,
   parseWaitId,
@@ -147,7 +148,7 @@ export function validateWaitInput(raw: unknown): ValidatedWaitInput {
 
 const PROTOCOL_WAIT_SUGGESTED_SET: ReadonlySet<string> = new Set(PROTOCOL_SUGGESTED_ACTIONS);
 
-/** 读边界动作归一化：主路径仅输出 PROTOCOL_SUGGESTED_ACTIONS，同 ipcMajor 旧 Sidecar 兼容转译 retry -> resume 并剔除 query_detail。 */
+/** 读边界动作归一化：主路径仅输出 PROTOCOL_SUGGESTED_ACTIONS，历史 V5 落库或旧协议 resume/* / retry 自动映射为 step/* 并剔除 query_detail。 */
 function normalizeWaitSuggestedActions(
   actions: readonly string[] | undefined,
 ): readonly ProtocolSuggestedAction[] {
@@ -157,7 +158,7 @@ function normalizeWaitSuggestedActions(
   for (const raw of actions) {
     if (out.length >= 3) break;
     if (typeof raw !== 'string') continue;
-    const mapped = raw === 'retry' ? 'resume' : raw;
+    const mapped = mapLegacySuggestedAction(raw);
     if (!PROTOCOL_WAIT_SUGGESTED_SET.has(mapped) || seen.has(mapped)) continue;
     seen.add(mapped);
     out.push(mapped as ProtocolSuggestedAction);

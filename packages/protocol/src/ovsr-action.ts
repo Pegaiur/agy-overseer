@@ -375,6 +375,19 @@ export function parseOvsrAction(
  * 保留非顶层示例围栏与未闭合文本；供摘要/预览提取与协议层保持单一真源。
  */
 export function stripTopLevelOvsrActionFences(text: string): string {
+  return stripTopLevelOvsrActionFencesFrom(text, 0);
+}
+
+/**
+ * 基于完整报告文本执行权威围栏扫描，仅返回 tailStartOffset 之后位于顶层 ovsr-action 围栏之外的正文。
+ * 防止工具调用分段落在开围栏与闭围栏之间时，末段把动作 JSON 或闭围栏误判为独立收尾正文。
+ */
+export function stripTopLevelOvsrActionTail(text: string, tailStartOffset: number): string {
+  return stripTopLevelOvsrActionFencesFrom(text, tailStartOffset);
+}
+
+function stripTopLevelOvsrActionFencesFrom(text: string, startOffset: number): string {
+  const clampedStart = Math.max(0, Math.min(text.length, startOffset));
   const state: FenceScannerState = {
     inFence: false,
     fenceChar: '',
@@ -389,28 +402,41 @@ export function stripTopLevelOvsrActionFences(text: string): string {
     sawNonWhitespaceAfterAction: false,
     pendingLine: '',
   };
-  const keptLines: string[] = [];
-  let pendingActionLines: string[] = [];
+  const keptSlices: string[] = [];
+  let pendingActionSlices: string[] = [];
   const isTopLevelActionFence = (): boolean =>
     state.inFence && !state.fenceNested && state.fenceLang === 'ovsr-action';
 
-  for (const rawLine of text.split('\n')) {
+  const sliceVisible = (rawLine: string, lineStart: number): string => {
+    const lineEnd = lineStart + rawLine.length;
+    if (lineEnd <= clampedStart) return '';
+    if (lineStart >= clampedStart) return rawLine;
+    return rawLine.slice(clampedStart - lineStart);
+  };
+
+  const lines = text.split('\n');
+  let offset = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const lineWithSep = i < lines.length - 1 ? `${rawLine}\n` : rawLine;
     const wasInTopAction = isTopLevelActionFence();
     processCompleteLine(state, rawLine);
     const nowInTopAction = isTopLevelActionFence();
+    const visible = sliceVisible(lineWithSep, offset);
+    offset += lineWithSep.length;
 
     if (!wasInTopAction && nowInTopAction) {
-      pendingActionLines = [rawLine];
+      pendingActionSlices = visible ? [visible] : [];
     } else if (wasInTopAction && nowInTopAction) {
-      pendingActionLines.push(rawLine);
+      if (visible) pendingActionSlices.push(visible);
     } else if (wasInTopAction && !nowInTopAction) {
-      pendingActionLines = [];
-    } else {
-      keptLines.push(rawLine);
+      pendingActionSlices = [];
+    } else if (visible) {
+      keptSlices.push(visible);
     }
   }
-  if (pendingActionLines.length > 0) {
-    keptLines.push(...pendingActionLines);
+  if (pendingActionSlices.length > 0) {
+    keptSlices.push(...pendingActionSlices);
   }
-  return keptLines.join('\n').trim();
+  return keptSlices.join('').trim();
 }

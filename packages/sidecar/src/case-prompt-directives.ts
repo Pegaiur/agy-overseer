@@ -1,21 +1,25 @@
 // packages/sidecar/src/case-prompt-directives.ts — 一等协调者指令解析、作用域过滤、独立 16K 字符预算与去重渲染（零环叶模块）
 
 import {
-  RESUME_MESSAGE_MAX_CHARS,
-  isResumeMessageScope,
-  type ResumeMessageScope,
+  STEP_MESSAGE_MAX_CHARS,
   type TurnHistoryVisibility,
   type TurnVia,
 } from '@ovsr/protocol';
 import type { PostView } from '@ovsr/store';
 
+type DirectiveDeliveryScope = 'turn' | 'public' | 'brief';
+
+function isDirectiveDeliveryScope(value: unknown): value is DirectiveDeliveryScope {
+  return value === 'turn' || value === 'public' || value === 'brief';
+}
+
 /** 协调者指令独立总字符预算（UTF-16 字符口径，保证单条合法 16,384 字指令完整零截断）。 */
-export const MAX_COORDINATOR_DIRECTIVES_TOTAL_CHARS = RESUME_MESSAGE_MAX_CHARS;
+export const MAX_COORDINATOR_DIRECTIVES_TOTAL_CHARS = STEP_MESSAGE_MAX_CHARS;
 
 export interface CoordinatorDirectiveEntry {
   readonly postId: number;
   readonly segment: number;
-  readonly scope: ResumeMessageScope;
+  readonly scope: DirectiveDeliveryScope;
   readonly message: string;
 }
 
@@ -55,30 +59,48 @@ function truncateUtf16SafeLocal(text: string, maxChars: number): string {
   return text.slice(0, cut);
 }
 
-/** 从完整帖子时间线提取全部携带有效正文的 control(resume) 协调者指令（历史缺 messageScope 帖默认按 turn 处理，绝不回潮广播）。 */
+/** 从完整帖子时间线提取全部携带有效正文的协调者指令（兼容 V6 control(step) 与历史 V5 control(resume)）。 */
 export function extractCoordinatorDirectives(
   posts: readonly PostView[],
 ): readonly CoordinatorDirectiveEntry[] {
   const out: CoordinatorDirectiveEntry[] = [];
   for (const post of posts) {
     if (post.kind !== 'control') continue;
-    if (post.payload['action'] !== 'resume') continue;
+    const action = post.payload['action'];
+    if (action !== 'resume' && action !== 'step') continue;
     const rawMsg = post.payload['message'];
     if (typeof rawMsg !== 'string') continue;
     const message = rawMsg.trim();
     if (message.length === 0) continue;
 
-    const rawScope = post.payload['messageScope'];
     const planObj =
       post.payload['plan'] && typeof post.payload['plan'] === 'object' && !Array.isArray(post.payload['plan'])
         ? (post.payload['plan'] as Record<string, unknown>)
         : undefined;
-    const planScope = planObj?.['messageScope'];
-    const scope: ResumeMessageScope = isResumeMessageScope(rawScope)
-      ? rawScope
-      : isResumeMessageScope(planScope)
-        ? planScope
-        : 'turn';
+
+    let scope: DirectiveDeliveryScope;
+    if (action === 'step') {
+      const launchKind = typeof planObj?.['launchKind'] === 'string' ? planObj['launchKind'] : '';
+      if (planObj?.['blind'] === true) {
+        scope = 'brief';
+      } else if (
+        launchKind === 'answer_human' ||
+        launchKind === 'rework' ||
+        launchKind === 'retry'
+      ) {
+        scope = 'turn';
+      } else {
+        scope = 'public';
+      }
+    } else {
+      const rawScope = post.payload['messageScope'];
+      const planScope = planObj?.['messageScope'];
+      scope = isDirectiveDeliveryScope(rawScope)
+        ? rawScope
+        : isDirectiveDeliveryScope(planScope)
+          ? planScope
+          : 'turn';
+    }
 
     out.push({
       postId: post.id,
@@ -125,7 +147,6 @@ export function resolveCoordinatorDirectivesForTurn(
   const solicitPostId = readPositiveInt(input.solicitPostId);
   const deliveredSet = input.deliveredDirectivePostIds;
   const isStrictIsolated = input.isBlindTurn || input.historyVisibility === 'isolated';
-  const isSelfOnly = input.historyVisibility === 'self_only';
   const isAskReplyTurn = input.isInlineChild === true || input.via === 'ask_reply';
 
   // 盲审状态下的 ask_reply 绝不注入任何指令；非盲 ask_reply 仅注入适用非盲宿主指令（public / brief，绝不注入 turn）
@@ -149,7 +170,7 @@ export function resolveCoordinatorDirectivesForTurn(
     }
 
     if (d.scope === 'public') {
-      if (isStrictIsolated || isSelfOnly) continue;
+      if (isStrictIsolated) continue;
       eligible.push(d);
       continue;
     }

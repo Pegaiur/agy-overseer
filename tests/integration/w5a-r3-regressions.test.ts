@@ -115,7 +115,7 @@ test('W5A-R3-2：JSON-RPC 取消通知严格保留 ID 原始类型，数字 1 �
         name: 'overseer_submit_wait',
         arguments: {
           requestId: 'r3-2-num',
-          workerId: 'worker',
+          profile: 'worker',
           brief: 'numeric id request',
           projectPath: dir,
           timeoutSec: 5,
@@ -130,7 +130,7 @@ test('W5A-R3-2：JSON-RPC 取消通知严格保留 ID 原始类型，数字 1 �
         name: 'overseer_submit_wait',
         arguments: {
           requestId: 'r3-2-str',
-          workerId: 'worker',
+          profile: 'worker',
           brief: 'string id request',
           projectPath: dir,
           timeoutSec: 5,

@@ -29,9 +29,9 @@ test('R2-1：整案 stop 遇评审已收 end_turn 自然完成时，保留 compl
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r2-stop-1',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'stop race guard',
         projectPath: repoDir,
         members: [mem('m1', 'author', 'write'), mem('r1', 'reviewer', 'read')],
@@ -74,9 +74,8 @@ test('R2-2 & R2-9：reuse 跨项目 projectId 拒收 source_checkout_mismatch；
     const cA = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r2-proj-a',
-        template: 'consult',
         brief: 'seed repo A',
         projectPath: repoDir,
         members: [mem('a1', 'advisor', 'read')],
@@ -89,9 +88,8 @@ test('R2-2 & R2-9：reuse 跨项目 projectId 拒收 source_checkout_mismatch；
     const cB = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r2-proj-b',
-        template: 'consult',
         brief: 'seed repo B',
         projectPath: repoB,
         members: [mem('b1', 'advisor', 'read')],
@@ -106,9 +104,8 @@ test('R2-2 & R2-9：reuse 跨项目 projectId 拒收 source_checkout_mismatch；
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-r2-reuse-bad',
-            template: 'consult',
             brief: 'cross project reuse must fail',
             projectId: projB,
             workspace: { mode: 'reuse', workspaceId: wsA.id },
@@ -124,9 +121,8 @@ test('R2-2 & R2-9：reuse 跨项目 projectId 拒收 source_checkout_mismatch；
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-r2-bad-src',
-            template: 'consult',
             brief: 'missing sourceRunId must fail',
             projectPath: repoDir,
             sourceRunId: 'run-does-not-exist',
@@ -140,19 +136,17 @@ test('R2-2 & R2-9：reuse 跨项目 projectId 拒收 source_checkout_mismatch；
   }
 });
 
-test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲审与 ask_reply 强制清空 resumeSessionId', async () => {
+test('R2-3 & R2-4：consult 恢复盲审绝不卡死或误判；独立盲审强制清空 resumeSessionId；单发 ask_human 落盘 question 帖', async () => {
   const { repoDir, store, startedList, enqueueForMember, service, cleanup } =
     await setupEnv('ovsr-r2-nonrl-rev-');
   try {
-    // 1. consult 齐卷后显式 resume(next='review') -> 派发隔离盲咨 stage='consult'，普通答卷正常落 waiting/consult_gathered
+    // 1. consult 齐卷后显式 step(blind=true) -> 派发隔离盲咨 stage='consult'，普通答卷正常落 waiting/consult_gathered
     enqueueForMember('c1', { autoSettle: true, outcome: { status: 'completed', summary: 'c1', reportText: 'c1', endTurnReceived: true } });
     const cc = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r2-cc-1',
-        template: 'consult',
-        maxReworks: 1,
         brief: 'consult then review',
         projectPath: repoDir,
         members: [mem('c1', 'advisor', 'read', { resumeSessionId: 'old-thread-secret' })],
@@ -173,11 +167,11 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
     const revCc = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r2-cc-rev',
         caseId: cc.caseId,
         expectedRevision: stCc1.revision,
-        next: 'review',
+        blind: true,
       },
     })) as { runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(cc.caseId)?.state === 'waiting');
@@ -186,8 +180,8 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
     assert.equal(revCap.ctx.resumeSessionId, undefined, '独立盲咨绝不可传递旧 resumeSessionId');
     assert.equal(revCap.ctx.sessionId, undefined, '独立盲咨绝不可传递旧 sessionId');
 
-    // 2. single 经 ask_human 暂停后 resume(next='review') 返回 approve -> 正常走盲审齐卷落 review_approved
-    enqueueForMember('solo', {
+    // 2. 独立 Worker 经 ask_human 暂停落盘 question 帖，随后可按 workerId 续问完成
+    enqueueForMember('m1', {
       autoSettle: true,
       outcome: {
         status: 'completed',
@@ -197,17 +191,15 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
       },
     });
     const sg = (await service.handleCall({
-      op: 'case',
+      op: 'dispatch',
       input: {
-        action: 'start',
         requestId: 'req-r2-sg-1',
-        template: 'single',
-        maxRuns: 4,
-        brief: 'single then review',
+        adapter: 'fake',
+        purpose: 'consult',
+        brief: 'single ask_human then continue',
         projectPath: repoDir,
-        members: [mem('solo', 'worker', 'read')],
       },
-    })) as { caseId: string };
+    })) as { workerId: string; caseId: string };
     await waitUntil(() => store.queryCaseStatus(sg.caseId)?.state === 'waiting');
     const sgDetail = store.queryCaseDetail(sg.caseId, { viewer: 'internal_gather', limit: 20 })!;
     const qPost = sgDetail.posts.find((p) => p.kind === 'question' && p.payload['kind'] === 'ask_human');
@@ -215,28 +207,25 @@ test('R2-3 & R2-4：consult/single 恢复评审绝不卡死或误判；独立盲
     assert.equal(qPost.payload['question'], '继续吗?');
     assert.deepEqual(qPost.payload['options'], ['是', '否']);
 
-    enqueueForMember('solo', {
+    enqueueForMember('m1', {
       autoSettle: true,
       outcome: {
         status: 'completed',
         summary: 'ok',
-        reportText: '批准\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
+        reportText: '批准\n```ovsr-action\n{"action":"complete"}\n```',
         endTurnReceived: true,
       },
     });
-    const stSg = store.queryCaseStatus(sg.caseId)!;
     await service.handleCall({
-      op: 'case',
+      op: 'dispatch',
       input: {
-        action: 'resume',
         requestId: 'req-r2-sg-rev',
-        caseId: sg.caseId,
-        expectedRevision: stSg.revision,
-        next: 'review',
+        workerId: sg.workerId,
+        brief: '继续执行',
       },
     });
     await waitUntil(() => store.queryCaseStatus(sg.caseId)?.state === 'waiting');
-    assert.equal(store.queryCaseStatus(sg.caseId)?.exit?.reason, 'review_approved');
+    assert.equal(store.queryCaseStatus(sg.caseId)?.exit?.reason, 'standby_ready');
   } finally {
     await cleanup();
   }
@@ -255,14 +244,13 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
     const cc = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r2-scope-1',
-        template: 'consult',
-        independentReview: false,
+        blind: false,
         maxRuns: 2, // 仅够启动 a1+a2，ask_peer 需 N+1=2 必然 budget_exhausted
         brief: 'scoped peerActionFailures',
         projectPath: repoDir,
-        members: [mem('a1', 'advisor', 'read', { canAsk: ['a2'] }), mem('a2', 'advisor', 'read')],
+        members: [mem('a1', 'advisor', 'read', { canAsk: ['a2'], inlinePeer: false }), mem('a2', 'advisor', 'read')],
       },
     })) as { caseId: string };
     await waitUntil(() => store.queryCaseStatus(cc.caseId)?.state === 'waiting');
@@ -275,10 +263,11 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
     const resCc = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r2-scope-2',
         caseId: cc.caseId,
         expectedRevision: stCc1.revision,
+        next: 'continue',
         extraRuns: 2,
         targetMembers: ['a1', 'a2'],
       },
@@ -296,7 +285,7 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
     await waitUntil(() => store.queryCaseStatus(cc.caseId)?.state === 'waiting');
     assert.equal(store.queryCaseStatus(cc.caseId)?.exit?.reason, 'ask_human');
 
-    // B. implement 作者问询顾问失败 -> peer_ask_incomplete 默认 resume 必须回溯给原写者 m1（writesWorkspace=true）
+    // B. implement 作者问询顾问失败 -> peer_ask_incomplete 经 next='retry' 必须回溯给原写者 m1（writesWorkspace=true）
     enqueueForMember('m1', {
       autoSettle: true,
       outcome: { status: 'completed', summary: 'ask adv', reportText: '```ovsr-action\n{"action":"ask_peer","to":"adv","question":"核对架构"}\n```', endTurnReceived: true },
@@ -308,15 +297,15 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
     const rl = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r2-ask-inc',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'peer_ask_incomplete resumes original writer',
         projectPath: repoDir,
         members: [
-          mem('m1', 'author', 'write', { canAsk: ['adv'] }),
+          mem('m1', 'author', 'write', { canAsk: ['adv'], inlinePeer: false }),
           mem('r1', 'reviewer', 'read'),
-          mem('adv', 'advisor', 'read', { canAsk: ['adv2'] }),
+          mem('adv', 'advisor', 'read', { canAsk: ['adv2'], inlinePeer: false }),
           mem('adv2', 'advisor', 'read'),
         ],
       },
@@ -330,17 +319,18 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
     const resRl = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r2-ask-inc-res',
         caseId: rl.caseId,
         expectedRevision: stRl1.revision,
+        next: 'retry',
       },
     })) as { plan: { targetMembers: string[]; writesWorkspace: boolean } };
-    assert.deepEqual(resRl.plan.targetMembers, ['m1'], 'peer_ask_incomplete 自动恢复必须回溯原提问者 m1');
+    assert.deepEqual(resRl.plan.targetMembers, ['m1'], 'peer_ask_incomplete 恢复必须回溯原提问者 m1');
     assert.equal(resRl.plan.writesWorkspace, true, '回溯原写者必须保留写权');
     await waitUntil(() => store.queryCaseStatus(rl.caseId)?.state === 'waiting');
 
-    // C. review_loop 评审 unverified 后，顾问 adv 在 stage='review' 走 continue -> 合法 ask_peer 给 adv2 -> ask_return 提示词必须包含 adv2 答复！
+    // C. verify_loop 评审 unverified 后，顾问 adv 在 stage='review' 走 continue -> 合法 ask_peer 给 adv2 -> ask_return 提示词必须包含 adv2 答复！
     const stRl2 = store.queryCaseStatus(rl.caseId)!;
     enqueueForMember('adv', {
       autoSettle: true,
@@ -357,7 +347,7 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-r2-adv-ask-ret',
         caseId: rl.caseId,
         expectedRevision: stRl2.revision,
@@ -373,12 +363,12 @@ test('R2-5, R2-6, R2-7 & R2-8：直连失败按段隔离、多人 continue 齐�
       '顾问在 review 阶段 continue 发起 ask_peer 后，返航提示词必须包含同伴答复',
     );
 
-    // D. MCP validateCaseInput 强制 requestId 与非 start 动作的 caseId + expectedRevision
-    assert.throws(() => validateCaseInput({ action: 'start', brief: 'no reqId' }), InvalidParamsError);
-    assert.throws(() => validateCaseInput({ action: 'pause', requestId: 'r1', caseId: 'c1' }), InvalidParamsError);
+    // D. MCP validateCaseInput 强制 requestId 与非 open 动作的 caseId + expectedRevision，并拒收旧动作
+    assert.throws(() => validateCaseInput({ action: 'open', brief: 'no reqId', members: [{ id: 'm1', adapter: 'fake' }] }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ action: 'step', requestId: 'r1', caseId: 'c1' }), InvalidParamsError);
     assert.throws(() => validateCaseInput({ action: 'close', requestId: 'r2', caseId: 'c1' }), InvalidParamsError);
-    assert.throws(() => validateCaseInput({ action: 'release', requestId: 'r3', runId: 'run1', expectedRevision: 1 }), InvalidParamsError);
-    assert.throws(() => validateCaseInput({ action: 'release', requestId: 'r4', caseId: 'c1', runId: 'run1' }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ action: 'pause', requestId: 'r3', caseId: 'c1', expectedRevision: 1 }), InvalidParamsError);
+    assert.throws(() => validateCaseInput({ action: 'release', requestId: 'r4', caseId: 'c1', runId: 'run1', expectedRevision: 1 }), InvalidParamsError);
   } finally {
     await cleanup();
   }

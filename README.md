@@ -46,7 +46,7 @@ Go to [Latest Release](https://github.com/Pegaiur/agy-overseer/releases/latest) 
 
 ### 2. Verify & Extract
 
-Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `5.7.0`):
+Run in PowerShell to verify the SHA-256 checksum first, then extract after confirming both hashes match (replace `<version>` with your downloaded version, e.g. `6.0.0`):
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"
@@ -97,7 +97,7 @@ Need upgrade/rollback steps or custom worker/model routing? See [INSTALL.md](./I
   - **Source development & CI**: Requires **Node.js `>= 22.18.0`** (native unflagged TypeScript Type Stripping + `node:test`).
 - **Optional Engines**: Works out of the box in AGY-only mode. **Codex** (`gpt-expert`) works once `codex` CLI is available (`CODEX_CLI_PATH` or `PATH` / Codex Desktop auto-discovery). **Hermes Agent** is supported as a verified Windows worker once `hermes` CLI is installed and configured in [workers-config.md](./plugin/skills/overseer/workers-config.md) (standalone Hermes coordinator mode is not live-verified).
 - **UI Language**: The built-in live board and bundled prompts are currently **Chinese-first** (`zh-CN`). Community i18n contributions are welcome.
-- **Self-Contained & In-Place Migration**: Rewritten in **v5.0.0** as a clean-room 7-package TypeScript workspace, shipping as an 11-file prebuilt static bundle with zero runtime `node_modules`, atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers, and zero modifications to your existing `~/.codex` or global Antigravity config.
+- **Self-Contained & In-Place Migration**: Rewritten in **v5.0.0** as a clean-room 7-package TypeScript workspace, shipping as a 13-file prebuilt static bundle with zero runtime `node_modules`, atomic in-place compatibility with existing `overseer-v4.sqlite` ledgers, and zero modifications to your existing `~/.codex` or global Antigravity config.
 
 ---
 

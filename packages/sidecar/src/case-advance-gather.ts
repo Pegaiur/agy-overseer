@@ -15,11 +15,9 @@ import {
   buildGatherBroadcastPayload,
   selectLatestRepliesForSolicit,
   type AdvancePlanOutcome,
-  type ReplyCandidateLike,
 } from '@ovsr/store';
 import {
   buildAskPeerReservation,
-  buildHandoverOutcome,
   buildPlannedAdvanceRunSpec,
   extractRunTurnContext,
   isInlinePeerChildRun,
@@ -54,16 +52,6 @@ export function planGatherStageAdvance(
         originSolicitPostId: solicitPostId ?? undefined,
       });
     }
-    if (act.action === 'handover') {
-      return buildHandoverOutcome({
-        ctx,
-        tc,
-        toMemberId: act.to,
-        nextStep: act.nextStep,
-        refs: act.refs,
-        originSolicitPostId: solicitPostId ?? undefined,
-      });
-    }
   }
 
   if (!solicitPostId) return null;
@@ -73,48 +61,11 @@ export function planGatherStageAdvance(
   const requiredMembers = solicitPost.toMembers ?? [];
 
   // B2 防提前齐卷竞态：在齐卷广播与仲裁之前，无条件核查同一 solicitPostId 是否仍存在直接在途尝试（不限 segment）
-  if (
-    ctx.store.hasActiveDirectRunForSolicit(txCtx.caseId, solicitPostId, ctx.runDetail.runId) ||
-    ctx.hasPendingHandover?.(txCtx.caseId, ctx.runDetail.runId)
-  ) {
+  if (ctx.store.hasActiveDirectRunForSolicit(txCtx.caseId, solicitPostId, ctx.runDetail.runId)) {
     return null;
   }
 
   const directReplyPosts = fresh.posts.filter((p) => p.kind === 'reply' && p.refPostId === solicitPostId);
-  const handoverReplyCandidates: ReplyCandidateLike[] = [];
-  if (tc.stage === 'consult') {
-    const handovers = fresh.posts.filter(
-      (p) =>
-        p.kind === 'question' &&
-        p.payload['kind'] === 'handover' &&
-        p.payload['originSolicitPostId'] === solicitPostId,
-    );
-    // 普通 consult 若交接子 Run 仍在途也需等待停稳后再结算
-    const handoverIds = new Set(handovers.map((h) => h.id));
-    if (handoverIds.size > 0) {
-      const hasActiveHandoverChild = fresh.runs.some((r) => {
-        if (r.runId === ctx.runDetail.runId || !isActiveRunStatus(r.status)) return false;
-        if (isInlinePeerChildRun(ctx.store, r.runId)) return false;
-        const rd = ctx.store.queryRunDetail(r.runId, 'internal_gather');
-        return rd?.triggerPostId !== null && rd?.triggerPostId !== undefined && handoverIds.has(rd.triggerPostId);
-      });
-      if (hasActiveHandoverChild) return null;
-    }
-    for (const ho of handovers) {
-      const hReply = [...fresh.posts]
-        .reverse()
-        .find((p) => p.kind === 'reply' && p.refPostId === ho.id);
-      if (hReply && ho.fromMember) {
-        handoverReplyCandidates.push({
-          id: hReply.id,
-          memberId: ho.fromMember,
-          sourceRunId: hReply.sourceRunId,
-          payload: hReply.payload,
-        });
-      }
-    }
-  }
-
   const selection = selectLatestRepliesForSolicit({
     requiredMembers,
     directReplies: directReplyPosts
@@ -125,7 +76,6 @@ export function planGatherStageAdvance(
         sourceRunId: r.sourceRunId,
         payload: r.payload,
       })),
-    handoverReplies: handoverReplyCandidates,
   });
   const allReplied = requiredMembers.length > 0 && !selection.incomplete;
 

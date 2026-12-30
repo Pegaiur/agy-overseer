@@ -3,8 +3,8 @@
 import type { CaseTemplate, RunAccess } from './domain.ts';
 import type { WorkspaceDispatchMode } from './intent.ts';
 import type { NormalizedCaseSourceInput, RawCaseSourceInput } from './sources.ts';
-import type { CaseRetention } from './turn-spec-types.ts';
 import type { EphemeralTriState } from './ui.ts';
+import type { CanAskSpec, V6SeatKind } from './v6-types.ts';
 
 export const PROTOCOL_VERSION = 1 as const;
 
@@ -45,7 +45,7 @@ export const TEMPLATE_DEFAULTS: Readonly<Record<CaseTemplate, TemplateDefaultSpe
 
 export const ALLOWED_CASE_START_KEYS: ReadonlySet<string> = new Set([
   'action', 'requestId', 'template', 'brief', 'title', 'purpose', 'projectId', 'projectPath', 'cwd',
-  'workspacePath', 'targetPath', 'members', 'config', 'protocolVersion', 'retention', 'maxRuns',
+  'workspacePath', 'targetPath', 'members', 'config', 'protocolVersion', 'maxRuns',
   'maxReworks', 'startMode', 'independentReview', 'peerMode', 'salonEnd', 'maxRounds', 'workspace',
   'isolation', 'scope', 'entryPaths', 'imagePaths', 'sourceRunId', 'sourceMode', 'sources',
   'ephemeral', 'ephemeralTriState', 'codexDefaultEphemeral', 'threadId', 'actorSubject',
@@ -53,14 +53,14 @@ export const ALLOWED_CASE_START_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export const ALLOWED_CONFIG_KEYS: ReadonlySet<string> = new Set([
-  'protocolVersion', 'retention', 'maxRuns', 'maxReworks', 'startMode', 'independentReview',
+  'protocolVersion', 'maxRuns', 'maxReworks', 'startMode', 'independentReview',
   'peerMode', 'salonEnd', 'maxRounds', 'codexDefaultEphemeral', 'scope', 'entryPaths', 'imagePaths',
   'sourceRunId', 'sourceMode', 'sources', 'workspace', 'isolation',
 ]);
 
 export const ALLOWED_MEMBER_KEYS: ReadonlySet<string> = new Set([
   'id', 'alias', 'role', 'profile', 'workerId', 'adapter', 'purpose', 'access', 'inlinePeer',
-  'canAsk', 'canHandover', 'model', 'thoughtLevel', 'mode', 'ephemeral', 'ephemeralTriState',
+  'canAsk', 'model', 'thoughtLevel', 'mode', 'ephemeral', 'ephemeralTriState',
   'threadId', 'resumeSessionId', 'sessionId', 'keepSessionDir', 'sessionKey', 'memoryKey', 'memoryScope', 'hermesHome',
 ]);
 
@@ -75,7 +75,6 @@ export interface RawCaseMemberInput {
   readonly access?: RunAccess;
   readonly inlinePeer?: boolean;
   readonly canAsk?: boolean | readonly string[];
-  readonly canHandover?: boolean | readonly string[];
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
@@ -102,8 +101,12 @@ export interface CompiledCaseMember {
   readonly access: RunAccess;
   readonly inlinePeer: boolean;
   readonly canAsk: readonly string[];
-  readonly canHandover: readonly string[];
   readonly ephemeralTriState: EphemeralTriState;
+  /** V6 持久化席位元数据（仅内部还原承载，不扩大公开 RawCaseMemberInput 白名单）。 */
+  readonly seatKind?: V6SeatKind;
+  readonly slotIndex?: number;
+  readonly workerInstanceId?: string;
+  readonly canAskSpec?: CanAskSpec;
   readonly model?: string;
   readonly thoughtLevel?: string;
   readonly mode?: string;
@@ -130,7 +133,6 @@ export interface RawCasePlanInput {
   readonly members: readonly RawCaseMemberInput[];
   readonly config?: Readonly<Record<string, unknown>>;
   readonly protocolVersion?: number | null;
-  readonly retention?: CaseRetention;
   readonly maxRuns?: number;
   readonly maxReworks?: number;
   readonly startMode?: StartMode;
@@ -165,7 +167,6 @@ export interface CompiledCasePlan {
   readonly title: string;
   readonly members: readonly CompiledCaseMember[];
   readonly memberIds: readonly string[];
-  readonly retention?: CaseRetention;
   readonly maxRuns: number;
   readonly maxReworks: number;
   readonly startMode: StartMode;

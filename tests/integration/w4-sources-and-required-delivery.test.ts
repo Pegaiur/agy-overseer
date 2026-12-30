@@ -184,15 +184,14 @@ test('W4-I1：受理期 sources[] 超限/盲审未公开/跨检出均在建树�
     const blindUp = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-up-blind',
-        template: 'consult',
         brief: '上游未公开盲审',
         projectPath: repoA,
-        independentReview: true,
+        blind: true,
         members: [
-          { id: 'b1', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'b2', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'b1', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'b2', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -236,16 +235,16 @@ test('W4-I1：受理期 sources[] 超限/盲审未公开/跨检出均在建树�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-down-too-large-multi',
-            template: 'review_loop',
+            policy: 'verify_loop',
             brief: '下游多代理写审',
             projectPath: repoA,
-            isolation: 'worktree',
+            workspace: { mode: 'worktree' },
             sources: [{ runId: hugeUp.runId }],
             members: [
-              { id: 'author', role: 'author', workerId: 'worker', adapter: 'agy-acp' },
-              { id: 'rev1', role: 'reviewer', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+              { id: 'author', role: 'author', profile: 'worker', adapter: 'agy-acp', access: 'write' },
+              { id: 'rev1', role: 'reviewer', profile: 'gpt-expert', adapter: 'codex-gpt', access: 'read' },
             ],
           },
         }),
@@ -445,16 +444,16 @@ test('W4-I2：sources[] 确定性展开（salon/盲审consult/single）、冻结
     const salonUp = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-src-salon',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
+        end: 'unanimous',
         brief: 'UPSTREAM_SALON',
         projectPath: repoDir,
-        startMode: 'sequential',
-        salonEnd: 'unanimous',
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p2', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -463,15 +462,14 @@ test('W4-I2：sources[] 确定性展开（salon/盲审consult/single）、冻结
     const consultUp = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-src-consult',
-        template: 'consult',
         brief: 'UPSTREAM_CONSULT',
         projectPath: repoDir,
-        independentReview: true,
+        blind: true,
         members: [
-          { id: 'c1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'c2', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'c1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'c2', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -491,9 +489,9 @@ test('W4-I2：sources[] 确定性展开（salon/盲审consult/single）、冻结
     await waitUntil(() => store.queryCaseStatus(singleUp.caseId)?.state === 'closed');
 
     const downStartInput = {
-      action: 'start',
+      action: 'open',
       requestId: 'req-down-rl-1',
-      template: 'review_loop',
+      policy: 'verify_loop',
       brief: 'DOWNSTREAM_RL',
       projectPath: repoDir,
       maxReworks: 1,
@@ -503,8 +501,8 @@ test('W4-I2：sources[] 确定性展开（salon/盲审consult/single）、冻结
         { caseId: singleUp.caseId, label: '上游单席结论' },
       ],
       members: [
-        { id: 'author', role: 'author', workerId: 'worker', adapter: 'agy-acp' },
-        { id: 'rev1', role: 'reviewer', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+        { id: 'author', role: 'author', profile: 'worker', adapter: 'agy-acp', access: 'write' },
+        { id: 'rev1', role: 'reviewer', profile: 'gpt-expert', adapter: 'codex-gpt', access: 'read' },
       ],
     };
     const down = (await service.handleCall({ op: 'case', input: downStartInput })) as { caseId: string };
@@ -553,7 +551,7 @@ test('W4-I2：sources[] 确定性展开（salon/盲审consult/single）、冻结
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-salon-mutate',
         caseId: salonUp.caseId,
         expectedRevision: salonRev,

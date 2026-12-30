@@ -5,10 +5,8 @@ import {
   ContractError,
   ERROR_CODES,
   buildFrozenSourceKey,
-  compileCasePlan,
   type FrozenSourceArtifact,
   type NormalizedCaseSourceInput,
-  type RawCaseMemberInput,
   type ResolvedCaseSourceEntry,
 } from '@ovsr/protocol';
 import { parseJsonArray, parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
@@ -39,6 +37,29 @@ import {
 } from './writes-resume-context.ts';
 
 export { FREEZE_MAX_SINGLE_SOURCE_BYTES, FREEZE_MAX_TOTAL_SOURCES_BYTES };
+
+/**
+ * 轻量只读提取圆桌参与席 ID（兼容含 canHandover 的历史 V5 存量名册与含 seatKind/slotIndex 的 V6 冻结名册，
+ * 绝不送回严格输入校验 compileCasePlan）。
+ */
+function extractSalonParticipantsFromMembersJson(membersJson: string): readonly string[] {
+  const rawMembers = parseJsonArray<Record<string, unknown>>(membersJson);
+  const allIds: string[] = [];
+  const nonAdvisors: string[] = [];
+  for (let i = 0; i < rawMembers.length; i += 1) {
+    const m = rawMembers[i];
+    if (!m || typeof m !== 'object') continue;
+    const id =
+      typeof m['id'] === 'string' && m['id'].trim().length > 0 ? m['id'].trim() : `m${i + 1}`;
+    allIds.push(id);
+    const role = typeof m['role'] === 'string' ? m['role'] : 'peer';
+    const access = typeof m['access'] === 'string' ? m['access'] : 'read';
+    if (!(role === 'advisor' && access === 'read')) {
+      nonAdvisors.push(id);
+    }
+  }
+  return nonAdvisors.length > 0 ? nonAdvisors : allIds;
+}
 
 export interface FreezeCaseSourcesInput {
   readonly sources: readonly NormalizedCaseSourceInput[];
@@ -359,20 +380,7 @@ export function freezeCaseSourcesRead(
           },
         );
       }
-      const rawMembers = parseJsonArray<RawCaseMemberInput>(caseRow.members_json);
-      const protocolVersion = typeof cfg['protocolVersion'] === 'number' ? cfg['protocolVersion'] : 0;
-      const compiled = compileCasePlan(
-        {
-          template: 'salon',
-          brief: caseRow.brief,
-          title: caseRow.title,
-          members: rawMembers,
-          protocolVersion,
-          maxRuns: typeof cfg['maxRuns'] === 'number' ? cfg['maxRuns'] : undefined,
-        },
-        { strict: false },
-      );
-      const participantSet = new Set(compiled.participants);
+      const participantSet = new Set(extractSalonParticipantsFromMembersJson(caseRow.members_json));
       const replyRows = db
         .prepare(
           `SELECT id, case_id, kind, from_member, ref_post_id, source_run_id, payload_json

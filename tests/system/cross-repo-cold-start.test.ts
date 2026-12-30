@@ -1,5 +1,5 @@
 // tests/system/cross-repo-cold-start.test.ts — Wave 3.2 仓外冷启动系统测试：
-// 在完全不含 AGENTS.md、docs/specs/、node_modules 的仓外环境中运行真实 11 文件静态打包产物，
+// 在完全不含 AGENTS.md、docs/specs/、node_modules 的仓外环境中运行真实 13 文件静态打包产物，
 // 结合空账本与真实同名冲突业务文件，系统验证跨仓路径、坐标复挂、混排图片与 Wave 1 轮内直连闭环。
 
 import assert from 'node:assert/strict';
@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ERROR_CODES } from '@ovsr/protocol';
 import { foldPathKey, readRuntimeState, realpathSafe } from '@ovsr/platform';
+import { RELEASE_BUNDLE_FILES } from '../../scripts/bundle-manifest.ts';
 import { createIsolatedOfflineEnv } from '../support/test-env.ts';
 import {
   COLD_START_BUILD_SCRIPT,
@@ -29,7 +30,7 @@ import {
   type McpRpcClient,
 } from '../support/cold-start-harness.ts';
 
-test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内文档 + 空账本 + 跨仓坐标/复挂 + 混排图片 + Wave 1 实证轮内直连', async () => {
+test(`Wave 3.2 仓外冷启动全链路：真实 ${RELEASE_BUNDLE_FILES.length} 文件静态包 + 零仓内文档 + 空账本 + 跨仓坐标/复挂 + 混排图片 + Wave 1 实证轮内直连`, async () => {
   const coldRoot = makeTempDir('ovsr-cold-start-');
   const buildOutDir = path.join(coldRoot, 'build-out');
   const pluginDataDir = path.join(coldRoot, 'plugin-data');
@@ -58,7 +59,7 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
   let nextRpcId = 1;
 
   try {
-    // 产出完整 11 文件单层静态包，并从静态包根目录直接拉起 runtime/run-mcp.mjs
+    // 产出完整 13 文件单层静态包，并从静态包根目录直接拉起 runtime/run-mcp.mjs
     execFileSync(
       process.execPath,
       [COLD_START_BUILD_SCRIPT, '--profile=next', `--out-dir=${buildOutDir}`],
@@ -66,7 +67,11 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
     );
     const bundleRoot = path.join(buildOutDir, 'dist', 'agy-overseer-next');
     const bundleFiles = collectFilesRecursive(bundleRoot);
-    assert.equal(bundleFiles.length, 11, `静态包必须精确为 11 文件，实得：${bundleFiles.join(', ')}`);
+    assert.equal(
+      bundleFiles.length,
+      RELEASE_BUNDLE_FILES.length,
+      `静态包必须精确为 ${RELEASE_BUNDLE_FILES.length} 文件，实得：${bundleFiles.join(', ')}`,
+    );
     assert.equal(fs.existsSync(path.join(bundleRoot, 'node_modules')), false);
 
     const runMcpPath = path.join(bundleRoot, 'runtime', 'run-mcp.mjs');
@@ -288,9 +293,8 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
       );
 
       const mixedImg = await rpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-        action: 'start',
+        action: 'open',
         requestId: 'req-cold-mixed-images',
-        template: 'consult',
         brief: '检查页面布局截图差异',
         projectPath: repoAlpha,
         imagePaths: ['assets/ui-shot.png'],
@@ -380,10 +384,10 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
         nextRpcId++,
         'overseer_submit_wait',
         {
-          action: 'start',
+          action: 'open',
           requestId: 'req-cold-salon-wave1',
-          template: 'salon',
-          startMode: 'blind_parallel',
+          policy: 'round_robin',
+          blind: true,
           peerMode: 'inline',
           maxRounds: 2,
           maxRuns: 6,
@@ -455,16 +459,14 @@ test('Wave 3.2 仓外冷启动全链路：真实 11 文件静态包 + 零仓内�
       try {
         await headlessRpc.waitResponse(nextRpcId - 1);
 
-        // 2A. 无根宿主省略路径 + config.workspace.reuse -> 自动回落 worktree 内 services/billing
+        // 2A. 无根宿主省略路径 + workspace.reuse -> 自动回落 worktree 内 services/billing
         clearDirFiles(shims.acpLogDir);
         const rOmit = await headlessRpc.callTool(nextRpcId++, 'overseer_submit_wait', {
-          action: 'start',
           requestId: 'req-cold-headless-reuse-omit',
-          template: 'single',
           adapter: 'agy-acp',
           purpose: 'review',
           brief: 'headless reuse omit path',
-          config: { workspace: { mode: 'reuse', workspaceId: wtId } },
+          workspace: { mode: 'reuse', workspaceId: wtId },
           timeoutSec: 20,
         });
         assert.equal(rOmit.structuredContent.ok, true);

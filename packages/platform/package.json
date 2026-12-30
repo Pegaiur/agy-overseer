@@ -1,6 +1,6 @@
 {
   "name": "@ovsr/platform",
-  "version": "5.7.0",
+  "version": "6.0.0",
   "private": true,
   "type": "module",
   "exports": {

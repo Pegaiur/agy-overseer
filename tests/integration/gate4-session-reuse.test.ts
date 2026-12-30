@@ -235,18 +235,17 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g4-sess-1',
-        template: 'consult',
         brief: 'UNIQUE_BRIEF_TOKEN_G4',
         projectPath: repoDir,
-        independentReview: false,
+        blind: false,
         ephemeral: false,
         maxRuns: 10,
         scope: ['src/core.ts'],
         members: [
-          { id: 'm1', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
-          { id: 'm2', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
+          { id: 'm1', role: 'advisor', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
+          { id: 'm2', role: 'advisor', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -293,7 +292,7 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const res2 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g4-res-2',
         caseId: started.caseId,
         expectedRevision: st1.revision,
@@ -345,7 +344,7 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const res3 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g4-res-3',
         caseId: started.caseId,
         expectedRevision: st2.revision,
@@ -373,7 +372,7 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const res4 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g4-res-4',
         caseId: started.caseId,
         expectedRevision: st3.revision,
@@ -401,7 +400,7 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const res5 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g4-res-5',
         caseId: started.caseId,
         expectedRevision: st4.revision,
@@ -414,7 +413,7 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     assert.deepEqual(st5.unresolvedRunIds, [res5.runIds[0]]);
 
     const rel5 = (await service.handleCall({
-      op: 'case',
+      op: 'dispatch',
       input: {
         action: 'release',
         requestId: 'req-g4-rel-5',
@@ -433,7 +432,7 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const res6 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g4-res-6',
         caseId: started.caseId,
         expectedRevision: rel5.revision,
@@ -485,15 +484,14 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const agyCase = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g4-agy-1',
-        template: 'consult',
         brief: 'AGY slot test',
         projectPath: repoDir,
-        independentReview: false,
+        blind: false,
         maxRuns: 4,
         members: [
-          { id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', model: 'gemini-helium', thoughtLevel: 'high' },
+          { id: 'm1', role: 'advisor', adapter: 'agy-acp', model: 'gemini-helium', thoughtLevel: 'high' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -572,16 +570,16 @@ test('Gate 4.1：共享会话规划器与跨轮 delta 去重（连续链、指�
     const rl = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g4-rl-delta',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'RL_BRIEF_UNIQUE_TOKEN',
         projectPath: repoDir,
         maxRuns: 8,
         maxReworks: 1,
         members: [
-          { id: 'author', role: 'author', workerId: 'codex-gpt', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
-          { id: 'r1', role: 'reviewer', workerId: 'codex-gpt', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
+          { id: 'author', role: 'author', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
+          { id: 'r1', role: 'reviewer', adapter: 'codex-gpt', model: 'gpt-5', thoughtLevel: 'high' },
         ],
       },
     })) as { caseId: string };

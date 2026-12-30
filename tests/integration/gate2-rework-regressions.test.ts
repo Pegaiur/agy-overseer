@@ -552,7 +552,8 @@ test('P2 #2/#3/#4/#5 回归：worktree 并发重放回收、只读禁建树、�
     assert.equal(dirFailRun.sendState, 'none');
     assert.equal(dirFailRun.isUnresolvedUnknown, false);
     assert.notEqual(dirFailRun.releasedAt, null, '启前阻断必须释放写锁占位');
-    assert.equal(store.queryCaseStatus(dirFailDisp.caseId)?.remainingRuns, 1, '启前阻断必须退还预算');
+    assert.equal(store.queryCaseStatus(dirFailDisp.caseId)?.state, 'waiting', '非干净终态保留 waiting 供排查续问');
+    assert.equal(store.queryCaseStatus(dirFailDisp.caseId)?.remainingRuns, 0, 'V6 独立 Worker 恒守 remainingRuns=0 哨兵');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

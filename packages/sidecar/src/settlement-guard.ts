@@ -19,14 +19,14 @@ import {
 } from '@ovsr/store';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
 import {
-  REPORT_PREVIEW_LIMIT,
-  SUMMARY_PREVIEW_LIMIT,
   buildEarlyExitSettlementInput,
   buildOutcomeSettlementInput,
   buildSettlementSignalTasks,
-  truncateText,
 } from './engine-helpers.ts';
-import { sanitizeDiagnosticMessage } from './settlement-diagnostics.ts';
+import {
+  resolveSettlementPreviews,
+  sanitizeDiagnosticMessage,
+} from './settlement-diagnostics.ts';
 
 export const DEFAULT_SETTLEMENT_RETRY_BACKOFF_MS = 40;
 export const DEFAULT_UNRESOLVED_SETTLEMENT_FAULTS_CAPACITY = 32;
@@ -364,11 +364,11 @@ export async function commitSingleOutcomeWithGuard(
     readonly fallbackLiveness?: RunLiveness;
   },
 ): Promise<void> {
-  const summary = truncateText(params.outcome.summary ?? params.rawReport, SUMMARY_PREVIEW_LIMIT);
-  const preview = truncateText(
-    params.outcome.preview ?? params.rawReport ?? params.outcome.summary,
-    REPORT_PREVIEW_LIMIT,
-  );
+  const { summary, preview } = resolveSettlementPreviews({
+    summary: params.outcome.summary,
+    preview: params.outcome.preview,
+    rawReport: params.rawReport,
+  });
   const res = await executeSettlementWithGuard({
     runId: params.runId,
     caseId: params.caseId,

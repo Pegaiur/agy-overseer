@@ -481,7 +481,7 @@ export function createRehearsalBackup(
   return manifest;
 }
 
-/** 步骤 4a：先校验隔离边界与 verifyReleaseArchive 验包，再解压 11 文件静态包并原子替换目标插件目录。 */
+/** 步骤 4a：先校验隔离边界与 verifyReleaseArchive 验包，再解压静态包（RELEASE_BUNDLE_FILES）并原子替换目标插件目录。 */
 export function switchPluginFromArchive(options: {
   readonly profile: PluginProfile;
   readonly archivePath: string;

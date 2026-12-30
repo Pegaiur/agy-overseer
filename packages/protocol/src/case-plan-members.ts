@@ -1,4 +1,4 @@
-// packages/protocol/src/case-plan-members.ts — 成员归一化、canAsk/canHandover 白名单与角色分区（零 node:*、零 DOM）
+// packages/protocol/src/case-plan-members.ts — 成员归一化、canAsk 白名单与角色分区（零 node:*、零 DOM）
 
 import { ContractError, ERROR_CODES } from './errors.ts';
 import type { CaseTemplate, RunAccess } from './domain.ts';
@@ -81,7 +81,7 @@ export function normalizePermissionList(
   selfId: string,
   allMemberIds: readonly string[],
   defaultAllOthers: boolean,
-  fieldName: 'canAsk' | 'canHandover',
+  fieldName: 'canAsk',
 ): readonly string[] {
   const idLookup = new Map<string, string>();
   for (const id of allMemberIds) idLookup.set(id.toLowerCase(), id);
@@ -265,7 +265,6 @@ export function compileCaseMembers(input: {
     access: p.access,
     inlinePeer: p.raw.inlinePeer ?? peerMode === 'inline',
     canAsk: normalizePermissionList(p.raw.canAsk, p.id, memberIds, defaultSalonCanAsk, 'canAsk'),
-    canHandover: normalizePermissionList(p.raw.canHandover, p.id, memberIds, false, 'canHandover'),
     ephemeralTriState: p.ephemeralTriState,
     ...(p.raw.model ? { model: p.raw.model } : {}),
     ...(p.raw.thoughtLevel ? { thoughtLevel: p.raw.thoughtLevel } : {}),

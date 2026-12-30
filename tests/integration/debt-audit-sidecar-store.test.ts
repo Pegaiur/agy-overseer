@@ -302,14 +302,13 @@ test('AGY 闭案会话目录回收：清理普通闭案槽位、保护未释放 
     assert.equal(fs.existsSync(earlyDir), true);
 
     // 显式 release + close 后清理并确认目录被回收
-    store.releaseRun({ requestId: 'req-rel-early', runId: 'run-early-clean', confirmedStopped: true });
+    store.releaseRun({ requestId: 'req-rel-early', runId: 'run-early-clean' });
     engine.closeCase({ requestId: 'req-close-early', caseId: earlyCaseId });
     assert.equal(fs.existsSync(earlyDir), false, '闭案后 AGY 持久会话目录应被安全回收');
 
     const counts = engine.getRuntimeCounts();
     assert.equal(counts.activeHandles, 0);
     assert.equal(counts.runTasks, 0);
-    assert.equal(counts.pendingHandovers, 0);
   } finally {
     await engine.disposeAll();
     store.close();
@@ -611,7 +610,7 @@ test('非盲 consult 活跃同侪期间 ask_reply 返 ask_human 延迟落账，�
   }
 });
 
-test('handover 目标驱动无图能力：Case 携带 imagePaths 交接至不支持图片驱动时按能力剥离并诚实披露', async () => {
+test('多成员顺序轮换目标驱动无图能力：Case 携带 imagePaths 推进至不支持图片驱动时按能力剥离并诚实披露', async () => {
   const dir = makeTempDir('ovsr-ho-cap-');
   const store = await openStore(path.join(dir, 'overseer-v4.sqlite'));
   const signals = createSignalsStore(path.join(dir, 'signals'));
@@ -640,7 +639,7 @@ test('handover 目标驱动无图能力：Case 携带 imagePaths 交接至不支
             status: 'completed',
             reportText:
               rd.memberId === 'm1'
-                ? '交接给目标\n```ovsr-action\n{"action":"handover","to":"m2","nextStep":"继续处理"}\n```'
+                ? '首席发言完毕\n```ovsr-action\n{"action":"complete"}\n```'
                 : '已基于文本继续处理\n```ovsr-action\n{"action":"complete"}\n```',
           }),
           stop: async () => CLEAN_STOP_EVIDENCE,
@@ -694,26 +693,25 @@ test('handover 目标驱动无图能力：Case 携带 imagePaths 交接至不支
       },
       planInput: {
         template: 'salon',
-        title: 'handover image cap precheck',
+        title: 'sequential image cap precheck',
         brief: 'brief',
         maxRuns: 6,
         startMode: 'sequential',
         peerMode: 'end_turn',
         imagePaths: [path.join(dir, 'img.png')],
         members: [
-          { id: 'm1', role: 'peer', access: 'read', workerId: 'agy-expert', adapter: 'agy-acp', canHandover: ['m2'] },
-          { id: 'm2', role: 'peer', access: 'read', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'm1', role: 'peer', access: 'read', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'm2', role: 'peer', access: 'read', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     });
 
     await waitUntil(() => startedMembers.includes('m2') && store.queryCaseStatus(started.caseId)?.state !== 'running');
-    assert.ok(startedMembers.includes('m1') && startedMembers.includes('m2'), '无图能力目标席 m2 应放行交接');
+    assert.ok(startedMembers.includes('m1') && startedMembers.includes('m2'), '无图能力目标席 m2 应放行轮换');
     assert.ok(Array.isArray(seenByMember.get('m1')?.images), 'm1 支持图片应正常透传');
     assert.equal(seenByMember.get('m2')?.images, undefined, 'm2 必须剥离 images');
     assert.equal(seenByMember.get('m2')?.imagePaths, undefined, 'm2 必须剥离 imagePaths');
     assert.ok(seenByMember.get('m2')?.rawPrompt?.includes('[未附图片附件说明]'), 'm2 必须诚实披露未附图片说明');
-    assert.equal(engine.getRuntimeCounts().pendingHandovers, 0);
   } finally {
     await engine.disposeAll();
     store.close();

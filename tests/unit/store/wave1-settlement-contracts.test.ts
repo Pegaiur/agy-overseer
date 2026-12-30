@@ -277,12 +277,17 @@ test('Wave 1：commitSettlementFallback 留全锁不退预算、异实例/终态
     assert.equal(store.queryRunStatus(inlineRes.childRunId)!.status, 'unknown');
     assert.equal(store.queryRunStatus(inlineRes.childRunId)!.releasedAt, null);
 
-    // 3. Case 已暂停后，在途 Run 落最小故障结算绝不覆写已暂停 Case
-    const pausedCase = store.pauseCase({
-      requestId: 'req-fb-pause',
-      caseId: multi.caseId,
-      reason: 'manual_pause',
-    });
+    // 3. Case 已切入 waiting 后，在途 Run 落最小故障结算绝不覆写已等待 Case
+    const beforeWaitRev = store.queryCaseStatus(multi.caseId)!.revision;
+    const { DatabaseSync } = await import('node:sqlite');
+    const rwWait = new DatabaseSync(path.join(dir, 'overseer-v4.sqlite'));
+    try {
+      rwWait
+        .prepare(`UPDATE cases SET state = 'waiting', reason = 'manual_stop', revision = ? WHERE id = ?`)
+        .run(beforeWaitRev + 1, multi.caseId);
+    } finally {
+      rwWait.close();
+    }
     const parentFb = store.commitSettlementFallback({
       runId: parentRunId,
       instanceId: 'sc-fb-1',
@@ -290,8 +295,8 @@ test('Wave 1：commitSettlementFallback 留全锁不退预算、异实例/终态
     assert.equal(parentFb.applied, true);
     assert.equal(parentFb.transitionedCase, false);
     assert.equal(store.queryCaseStatus(multi.caseId)!.state, 'waiting');
-    assert.equal(store.queryCaseStatus(multi.caseId)!.revision, pausedCase.revision);
-    assert.equal(store.queryCaseStatus(multi.caseId)!.reason, 'manual_pause');
+    assert.equal(store.queryCaseStatus(multi.caseId)!.revision, beforeWaitRev + 1);
+    assert.equal(store.queryCaseStatus(multi.caseId)!.reason, 'manual_stop');
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -543,7 +548,6 @@ test('Wave 1（B1/B2/B6 回归）：故障优先级高于结算期停止、已 r
       caseId: started.caseId,
       runId: askRunM2!,
       expectedRevision: store2.queryCaseStatus(started.caseId)!.revision,
-      confirmedStopped: true,
       note: 'confirmed stopped',
     });
 
@@ -658,4 +662,84 @@ test('Wave 1：workers.json v1/v2 非法内置槽禁用保活（worker_disabled�
     'codex-gpt': true,
   });
   assert.deepEqual(v1Alts, ['gpt-expert']);
+});
+
+test('queryArtifactView 与 queryReconcileTarget：未知 runId 抛 NOT_FOUND/run_not_found，合法 runId 正常返回', async () => {
+  const dir = makeTempDir('ovsr-run-not-found-');
+  const dbPath = path.join(dir, 'overseer-v4.sqlite');
+  const runsDir = path.join(dir, 'runs');
+  const store = await openStore(dbPath);
+  try {
+    // 1. 未知 runId：两路入口均须返回 NOT_FOUND 且 reason='run_not_found'
+    assert.throws(
+      () => store.queryArtifactView({ runId: 'run-does-not-exist', kind: 'report', runsDir }),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.NOT_FOUND &&
+        err.reason === 'run_not_found',
+    );
+    assert.throws(
+      () => store.queryReconcileTarget('run-does-not-exist'),
+      (err: unknown) =>
+        err instanceof ContractError &&
+        err.code === ERROR_CODES.NOT_FOUND &&
+        err.reason === 'run_not_found',
+    );
+
+    // 2. 合法 runId：确认 report 读取与 reconcile 目标核验均正常返回（防假绿）
+    const normRoot = dir.replaceAll('\\', '/');
+    const started = store.createWorkerDispatch({
+      requestId: 'req-valid-run-nf',
+      instanceId: 'sc-nf-1',
+      projectId: 'proj-nf-1',
+      projectRoot: dir,
+      frozenCwd: dir,
+      workspace: {
+        cwd: normRoot,
+        cwdRel: '.',
+        checkoutRoot: normRoot,
+        checkoutKey: `dir:${normRoot.toLowerCase()}`,
+        repoKey: `dir:${normRoot.toLowerCase()}`,
+        gitState: 'non_git',
+      },
+      title: '有效运行核验',
+      brief: '验证 queryArtifactView 与 queryReconcileTarget 正常路径',
+      profile: 'gpt-expert',
+      adapter: 'codex-gpt',
+      purpose: 'consult',
+      access: 'read',
+      keep: true,
+    });
+    store.markStarted({
+      runId: started.runId,
+      instanceId: 'sc-nf-1',
+      turnId: 'turn-nf-1',
+      binding: { threadId: 'thr-nf-1', turnId: 'turn-nf-1' },
+    });
+    const runArtifactDir = path.join(runsDir, started.runId);
+    fs.mkdirSync(runArtifactDir, { recursive: true });
+    const reportPath = path.join(runArtifactDir, 'report.md');
+    fs.writeFileSync(reportPath, '# valid report\n', 'utf8');
+    store.commitRunSettlementAndAdvance({
+      runId: started.runId,
+      instanceId: 'sc-nf-1',
+      status: 'completed',
+      result: { summary: 'ok', reportPath },
+    });
+
+    const artifact = store.queryArtifactView({ runId: started.runId, kind: 'report', runsDir });
+    assert.equal(artifact.runId, started.runId);
+    assert.equal(artifact.kind, 'report');
+    assert.equal(artifact.content, '# valid report\n');
+    assert.equal(artifact.reason, null);
+
+    const reconcileTarget = store.queryReconcileTarget(started.runId);
+    assert.equal(reconcileTarget.runId, started.runId);
+    assert.equal(reconcileTarget.threadId, 'thr-nf-1');
+    assert.equal(reconcileTarget.turnId, 'turn-nf-1');
+    assert.equal(reconcileTarget.status, 'completed');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

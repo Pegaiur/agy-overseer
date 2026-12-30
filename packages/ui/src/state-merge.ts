@@ -1,6 +1,7 @@
 // packages/ui/src/state-merge.ts — 看板双游标防截断快照合并、详情刷新判定与产物切片追加
 
 import type {
+  BoardActiveWorkerSummary,
   BoardArtifactSlice,
   BoardCompactCaseProjection,
   BoardListPayload,
@@ -9,6 +10,7 @@ import type {
 import { hasCaseBlindVisibilityChanged } from './blind-visibility.ts';
 import {
   compareCaseAuthority,
+  hasWorkerMetaChanged,
   isRunDetailStale,
   mergeCaseProjection,
   syncAuthoritativeCaseToDetail,
@@ -73,17 +75,34 @@ export function shouldRefreshSelectedDetail(
   if (buildActiveCaseRunsFingerprint(prevRuns, id) !== buildActiveCaseRunsFingerprint(state.runs, id)) {
     return true;
   }
+  // 跨筛选/尾页未命中 state.cases 时仍须优先响应已标脏的选中详情（如经借入芯片打开的非首屏持久 Worker）
+  if (state.staleCaseDetailIds.has(id) || state.incompleteCaseDetailIds.has(id)) return true;
   const prev = prevCases.find((c) => c.caseId === id);
   const next = state.cases.find((c) => c.caseId === id);
-  if (!next) return false;
-  if (state.staleCaseDetailIds.has(id) || state.incompleteCaseDetailIds.has(id)) return true;
+  if (!next) {
+    // 组合筛选（如 adapter=agy-acp + status=running）同时排除掉借入持久 Worker 的行、Run、计数与目录项时，
+    // 若该单对象仍被用户打开且处于已借入或在途/待核实态，定向单对象刷新详情，不扩大目录探查范围。
+    const cachedDetail = state.caseDetails.get(id);
+    if (
+      cachedDetail?.entityKind === 'worker' &&
+      cachedDetail.workerMeta?.keep === true &&
+      cachedDetail.workerMeta.runtimeState !== 'retired' &&
+      (cachedDetail.workerMeta.leasedCaseId !== null ||
+        cachedDetail.workerMeta.runtimeState === 'busy' ||
+        cachedDetail.workerMeta.runtimeState === 'unresolved')
+    ) {
+      return true;
+    }
+    return false;
+  }
   if (!prev) return true;
   return (
     prev.revision !== next.revision ||
     prev.segment !== next.segment ||
     prev.updatedAt !== next.updatedAt ||
     prev.state !== next.state ||
-    hasCaseBlindVisibilityChanged(prev, next)
+    hasCaseBlindVisibilityChanged(prev, next) ||
+    hasWorkerMetaChanged(prev, next)
   );
 }
 
@@ -134,6 +153,7 @@ function dedupeCasesWithAuthority(
   primary: readonly BoardCompactCaseProjection[],
   tail: readonly BoardCompactCaseProjection[],
   existingMap: ReadonlyMap<string, BoardCompactCaseProjection>,
+  prefer: 'primary' | 'tail' = 'primary',
 ): BoardCompactCaseProjection[] {
   const byId = new Map<string, BoardCompactCaseProjection>();
   const order: string[] = [];
@@ -145,8 +165,13 @@ function dedupeCasesWithAuthority(
     byId.set(c.caseId, merged);
   }
   for (const c of tail) {
-    const prev = byId.get(c.caseId) ?? existingMap.get(c.caseId);
-    if (!byId.has(c.caseId)) {
+    const inPrimary = byId.get(c.caseId);
+    if (inPrimary && prefer === 'primary' && compareCaseAuthority(c, inPrimary) <= 0) {
+      // refresh 轮询保留尾页时，同版本旧首屏/尾页严禁覆写本轮新鲜 incomingCases（含最新派生 workerMeta）
+      continue;
+    }
+    const prev = inPrimary ?? existingMap.get(c.caseId);
+    if (!inPrimary) {
       order.push(c.caseId);
     }
     byId.set(c.caseId, mergeCaseProjection(prev, c));
@@ -280,6 +305,9 @@ export function mergeBoardSnapshot(
     state.conversationId = incomingConversationId;
     state.conversationContextEstablished = true;
   }
+  const prevUnresolvedUnknownCount = state.unresolvedUnknownCount;
+  const incomingActiveWorkers =
+    !isPaginationTail && Array.isArray(payload.activeWorkers) ? payload.activeWorkers : null;
   // 分页尾页请求（more_runs / more_cases）仅用于追加对应泳道尾页与游标，严禁覆盖更新轮询已写入的全局 KPI、告警、目录与 asOf
   if (!isPaginationTail) {
     if (typeof payload.asOf === 'string') {
@@ -290,6 +318,9 @@ export function mergeBoardSnapshot(
     }
     if (Array.isArray(payload.workers)) {
       state.workers = [...payload.workers];
+    }
+    if (Array.isArray(payload.activeWorkers)) {
+      state.activeWorkers = [...payload.activeWorkers];
     }
     if (Array.isArray(payload.workerWarnings)) {
       state.workerWarnings = payload.workerWarnings.filter((w): w is string => typeof w === 'string');
@@ -327,7 +358,7 @@ export function mergeBoardSnapshot(
   }
 
   if (mode === 'more_cases') {
-    state.cases = dedupeCasesWithAuthority(state.cases, incomingCases, existingCaseMap);
+    state.cases = dedupeCasesWithAuthority(state.cases, incomingCases, existingCaseMap, 'tail');
     state.casesNextCursor =
       typeof payload.casesNextCursor === 'string' ? payload.casesNextCursor : null;
     state.hasLoadedCaseTail = true;
@@ -340,7 +371,7 @@ export function mergeBoardSnapshot(
     state.runs = dedupeRunsByOrder(state.runs, incomingRuns);
     state.nextCursor = typeof payload.nextCursor === 'string' ? payload.nextCursor : null;
     state.hasLoadedRunTail = true;
-    state.cases = dedupeCasesWithAuthority(state.cases, incomingCases, existingCaseMap);
+    state.cases = dedupeCasesWithAuthority(state.cases, incomingCases, existingCaseMap, 'tail');
     state.casesNextCursor =
       typeof payload.casesNextCursor === 'string' ? payload.casesNextCursor : null;
     state.hasLoadedCaseTail = true;
@@ -392,7 +423,14 @@ export function mergeBoardSnapshot(
     }
   }
 
-  syncCachedCaseDetailsFromList(state);
+  syncCachedCaseDetailsFromList(
+    state,
+    incomingCases,
+    incomingActiveWorkers,
+    prevUnresolvedUnknownCount !== null &&
+      state.unresolvedUnknownCount !== null &&
+      prevUnresolvedUnknownCount !== state.unresolvedUnknownCount,
+  );
 
   bumpBoardStateVersion(state);
   return { applied: true, contextChanged };
@@ -438,8 +476,64 @@ export function invalidateStalePendingContextDraft(state: BoardState): boolean {
   return true;
 }
 
-function syncCachedCaseDetailsFromList(state: BoardState): void {
-  // 普通同段非盲审版本推进仅记 staleCaseDetailIds（允许增量 afterPostId 续拉），
+function syncCachedCaseDetailsFromList(
+  state: BoardState,
+  incomingCases: readonly BoardCompactCaseProjection[] = state.cases,
+  incomingActiveWorkers: readonly BoardActiveWorkerSummary[] | null = null,
+  unresolvedCountChanged = false,
+): void {
+  const incomingCaseIds = new Set(incomingCases.map((c) => c.caseId));
+
+  // 1. 本轮返回 activeWorkers 时，对未覆盖于首屏（尾页或被筛选排除）的持久 Worker 同步最新跨房运行态与租约
+  if (incomingActiveWorkers && incomingActiveWorkers.length > 0) {
+    const activeById = new Map(incomingActiveWorkers.map((w) => [w.workerId, w]));
+    for (let i = 0; i < state.cases.length; i += 1) {
+      const c = state.cases[i]!;
+      if (incomingCaseIds.has(c.caseId) || c.entityKind !== 'worker' || !c.workerMeta?.keep) {
+        continue;
+      }
+      const fresh = activeById.get(c.caseId);
+      if (!fresh) continue;
+      const nextMeta = {
+        ...c.workerMeta,
+        runtimeState: fresh.runtimeState,
+        leasedCaseId: fresh.leasedCaseId,
+        leasedMemberId: fresh.leasedMemberId,
+      };
+      if (hasWorkerMetaChanged(c, { workerMeta: nextMeta })) {
+        state.cases[i] = { ...c, workerMeta: nextMeta };
+      }
+    }
+    for (const [cid, cachedDetail] of state.caseDetails.entries()) {
+      if (cachedDetail.entityKind !== 'worker' || !cachedDetail.workerMeta?.keep) continue;
+      const fresh = activeById.get(cid);
+      if (!fresh) continue;
+      const nextMeta = {
+        ...cachedDetail.workerMeta,
+        runtimeState: fresh.runtimeState,
+        leasedCaseId: fresh.leasedCaseId,
+        leasedMemberId: fresh.leasedMemberId,
+      };
+      if (hasWorkerMetaChanged(cachedDetail, { workerMeta: nextMeta })) {
+        state.caseDetails.set(cid, { ...cachedDetail, workerMeta: nextMeta });
+        state.staleCaseDetailIds.add(cid);
+      }
+    }
+  }
+
+  // 2. 全局未停稳计数变化时（含 includeCatalog: false 静默轮询），对未覆盖于首屏的待核实/运行中持久 Worker 标脏触发定向详情重拉
+  if (unresolvedCountChanged) {
+    for (const [cid, cachedDetail] of state.caseDetails.entries()) {
+      if (incomingCaseIds.has(cid)) continue;
+      if (cachedDetail.entityKind !== 'worker' || !cachedDetail.workerMeta?.keep) continue;
+      const rt = cachedDetail.workerMeta.runtimeState;
+      if (rt === 'unresolved' || rt === 'busy') {
+        state.staleCaseDetailIds.add(cid);
+      }
+    }
+  }
+
+  // 3. 普通同段非盲审版本推进仅记 staleCaseDetailIds（允许增量 afterPostId 续拉），
   // 盲审可见性变化或段跳则额外记入 forceFullCaseDetailIds 强制全量重拉。
   for (const c of state.cases) {
     const cachedDetail = state.caseDetails.get(c.caseId);
@@ -447,7 +541,9 @@ function syncCachedCaseDetailsFromList(state: BoardState): void {
     const blindChanged = hasCaseBlindVisibilityChanged(c, cachedDetail);
     const segmentChanged = c.segment !== cachedDetail.segment;
     const authorityAdvanced = compareCaseAuthority(c, cachedDetail) > 0;
-    if (authorityAdvanced || blindChanged) {
+    const workerMetaChanged =
+      compareCaseAuthority(c, cachedDetail) === 0 && hasWorkerMetaChanged(c, cachedDetail);
+    if (authorityAdvanced || blindChanged || workerMetaChanged) {
       state.caseDetails.set(c.caseId, syncAuthoritativeCaseToDetail(cachedDetail, c));
       state.staleCaseDetailIds.add(c.caseId);
       if (blindChanged || segmentChanged) {

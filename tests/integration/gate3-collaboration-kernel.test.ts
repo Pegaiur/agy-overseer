@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ContractError, ERROR_CODES } from '@ovsr/protocol';
+import { ContractError, ERROR_CODES, buildProtocolExitFact } from '@ovsr/protocol';
 import { createRuntimeLayout, createSignalsStore } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import {
@@ -119,9 +119,9 @@ test('Gate3-1：自主 review_loop 全闭环 I1->R1->I2->R2、rework_no_change�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-rl-1',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'implement feature and review',
         projectPath: repoDir,
         workspace: { mode: 'worktree' },
@@ -175,9 +175,9 @@ test('Gate3-1：自主 review_loop 全闭环 I1->R1->I2->R2、rework_no_change�
     const started2 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-rl-2',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'no change rework test',
         projectPath: repoDir,
         workspace: { mode: 'worktree' },
@@ -219,9 +219,9 @@ test('Gate3-1：自主 review_loop 全闭环 I1->R1->I2->R2、rework_no_change�
     const started3 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-rl-3',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'direct live rework missing outcome',
         projectPath: repoDir,
         maxRuns: 8,
@@ -266,9 +266,9 @@ test('Gate3-1：自主 review_loop 全闭环 I1->R1->I2->R2、rework_no_change�
     const started4 = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-rl-4',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'paired budget check',
         projectPath: repoDir,
         maxRuns: 5,
@@ -336,12 +336,11 @@ test('Gate3-2：盲审齐卷前全 10 个 query 视图与 overseer_wait 零泄�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-blind-1',
-        template: 'consult',
         brief: 'blind consult leak test',
         projectPath: repoDir,
-        independentReview: true,
+        blind: true,
         maxRuns: 8,
         members: [
           mem('adv1', 'advisor', 'fake', 'read'),
@@ -417,17 +416,17 @@ test('Gate3-2：盲审齐卷前全 10 个 query 视图与 overseer_wait 零泄�
       () =>
         service.handleCall({
           op: 'case',
-          input: { action: 'resume', requestId: 'req-g3-blind-resume-reject', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], message: 'follow up after failed blind consult' },
+          input: { action: 'step', requestId: 'req-g3-blind-resume-reject', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], message: 'follow up after failed blind consult' },
         }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'reuse_solicit_forbids_message',
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'incomplete_blind_refill_forbids_message',
     );
     const resumed = (await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'req-g3-blind-resume', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], reason: 'follow up after failed blind consult' },
-    })) as { state: string; runIds?: string[]; plan?: { reuseSolicitPostId?: number; kind?: string } };
+      input: { action: 'step', requestId: 'req-g3-blind-resume', caseId: started.caseId, expectedRevision: failedStatus.revision, next: 'continue', targetMembers: ['adv2'], reason: 'follow up after failed blind consult' },
+    })) as { state: string; runIds?: string[]; plan?: { reuseSolicitPostId?: number; launchKind?: string } };
     assert.equal(resumed.state, 'running');
     assert.equal(resumed.runIds?.length, 1);
-    assert.equal(resumed.plan?.kind, 'review');
+    assert.equal(resumed.plan?.launchKind, 'reuse_blind_solicit');
     assert.equal(resumed.plan?.reuseSolicitPostId, started.solicitPostId);
   } finally {
     store.close();
@@ -473,13 +472,13 @@ test('Gate3-3：salon unanimous 同公开轮全员显式 complete 收敛（顾�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-salon-1',
-        template: 'salon',
+        policy: 'round_robin',
         brief: 'unanimous salon convergence test',
         projectPath: repoDir,
-        startMode: 'blind_parallel',
-        salonEnd: 'unanimous',
+        blind: true,
+        end: 'unanimous',
         maxRuns: 12,
         members: [
           mem('p1', 'peer', 'fake', 'read'),
@@ -508,7 +507,7 @@ test('Gate3-3：salon unanimous 同公开轮全员显式 complete 收敛（顾�
   }
 });
 
-test('Gate3-4：ask_peer 深度 1 / N+1 预扣 / return_holds_json 返航与同树 handover（前任停稳后移交不建新树）', async () => {
+test('Gate3-4：ask_peer 深度 1 / N+1 预扣 / return_holds_json 返航与同树续写', async () => {
   let sawReturnHoldDuringAsk = false;
   let remainingDuringAsk = -1;
   let authorRunCount = 0;
@@ -531,9 +530,7 @@ test('Gate3-4：ask_peer 深度 1 / N+1 预扣 / return_holds_json 返航与同�
         remainingDuringAsk = cd.remainingRuns;
         ctrl.complete({ reportText: 'API contract verified by m2' });
       } else if (ctx.memberId === 'm1' && tc?.via === 'ask_return') {
-        ctrl.complete({ reportText: actionFence({ action: 'handover', to: 'm2', nextStep: 'finalize in same tree' }, 'm1 handover') });
-      } else if (ctx.memberId === 'm2' && tc?.via === 'handover') {
-        ctrl.complete({ reportText: actionFence({ action: 'complete' }, 'm2 finished') });
+        ctrl.complete({ reportText: actionFence({ action: 'complete' }, 'm1 finished after return') });
       } else if (ctx.memberId === 'rev') {
         ctrl.complete({ reportText: actionFence({ action: 'complete', outcome: 'approve' }, 'rev ok') });
       }
@@ -546,16 +543,15 @@ test('Gate3-4：ask_peer 深度 1 / N+1 预扣 / return_holds_json 返航与同�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-peer-1',
-        template: 'review_loop',
-        brief: 'ask_peer and same-tree handover test',
+        policy: 'verify_loop',
+        brief: 'ask_peer and return hold test',
         projectPath: repoDir,
-        peerMode: 'end_turn',
         maxRuns: 10,
         members: [
-          mem('m1', 'author', 'fake', 'write', { canAsk: ['m2'], canHandover: ['m2'] }),
-          mem('m2', 'author', 'fake', 'write'),
+          mem('m1', 'author', 'fake', 'write', { canAsk: ['m2'], inlinePeer: false }),
+          mem('m2', 'advisor', 'fake', 'read'),
           mem('rev', 'reviewer', 'fake', 'read'),
         ],
       },
@@ -569,25 +565,25 @@ test('Gate3-4：ask_peer 深度 1 / N+1 预扣 / return_holds_json 返航与同�
     assert.equal(sawReturnHoldDuringAsk, true, 'ask_peer 期间 return_holds_json 必须登记返航额度');
     // 初始 10 - m1(1) - ask_peer(N+1=2) = 7
     assert.equal(remainingDuringAsk, 7);
-    // 后续 ask_return 消耗 hold(0 扣款) + handover m2(1) + rev(1) => 剩余 5
-    assert.equal(st.remainingRuns, 5);
+    // 后续 ask_return 消耗 hold(0 扣款) + rev(1) => 剩余 6
+    assert.equal(st.remainingRuns, 6);
 
     const detail = store.queryCaseDetail(started.caseId, { viewer: 'internal_gather', limit: 500 })!;
     assert.deepEqual(detail.returnHolds, {}, 'ask_return 完成后 return_holds_json 必须清空');
-    assert.equal(detail.workspaces.length, 1, '同树 handover 严禁自动新建工作树');
+    assert.equal(detail.workspaces.length, 1, '同树 ask_return 严禁自动新建工作树');
     const m1Run = store.queryRunDetail(detail.runs[0]!.runId, 'internal_gather')!;
-    const handoverRun = detail.runs
+    const returnRun = detail.runs
       .map((r) => store.queryRunDetail(r.runId, 'internal_gather')!)
-      .find((r) => (r.input['turnContext'] as { via?: string })?.via === 'handover')!;
-    assert.equal(handoverRun.workspaceId, m1Run.workspaceId, '交接后继必须复用前任同一工作区');
-    assert.equal(handoverRun.access, 'write');
+      .find((r) => (r.input['turnContext'] as { via?: string })?.via === 'ask_return')!;
+    assert.equal(returnRun.workspaceId, m1Run.workspaceId, '返航后继必须复用同一工作区');
+    assert.equal(returnRun.access, 'write');
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveResumePlan 歧义 Fail-Closed + publish 原子解封', async () => {
+test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveStepPlan 歧义 Fail-Closed + publish 原子解封', async () => {
   let injectOnce = true;
   const driver = createFakeDriver({
     id: 'fake',
@@ -618,9 +614,9 @@ test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveResumePlan 歧义 Fail-
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-g3-sp-1',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'savepoint fault injection',
         projectPath: repoDir,
         maxRuns: 8,
@@ -639,11 +635,11 @@ test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveResumePlan 歧义 Fail-
     assert.equal(stSp.currentQ, 0, '回滚后不得遗留孤儿 currentQ');
     assert.equal(stSp.remainingRuns, 7, '回滚后不得错误扣减后继评审预算');
 
-    // 2. 恢复进入评审 -> 齐卷收敛 review_approved -> 省略 next 歧义必 Fail-Closed 报 ruling_direction_required
+    // 2. step 进入评审 -> 齐卷收敛 review_approved -> 省略 next 歧义必 Fail-Closed 报 ruling_direction_required
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g3-sp-res-rev',
         caseId: started.caseId,
         expectedRevision: stSp.revision,
@@ -662,7 +658,7 @@ test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveResumePlan 歧义 Fail-
         service.handleCall({
           op: 'case',
           input: {
-            action: 'resume',
+            action: 'step',
             requestId: 'req-g3-ambig',
             caseId: started.caseId,
             expectedRevision: stApproved.revision,
@@ -671,8 +667,8 @@ test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveResumePlan 歧义 Fail-
       (err: unknown) => err instanceof ContractError && err.reason === 'ruling_direction_required',
     );
 
-    // 3. publish 原子解封：盲审齐卷但暂未公开（模拟 ready_to_publish 后经 case(resume, next='publish') 解封零新 Run）
-    const cPub = store.startMultiMemberCase({
+    // 3. publish 原子解封：盲审齐卷但暂未公开（ready_to_publish 后经 case(step, publish=true) 解封零新 Run）
+    const cPub = store.openV6Room({
       requestId: 'req-g3-pub-start',
       instanceId: 'sc-g3-5',
       projectId: 'proj-pub',
@@ -686,42 +682,48 @@ test('Gate3-5：SAVEPOINT 端到端故障注入 + resolveResumePlan 歧义 Fail-
         cwdRel: '.',
         gitState: 'non_git',
       },
-      planInput: {
-        template: 'consult',
-        brief: 'publish unseal test',
-        independentReview: true,
-        members: [{ id: 'adv1', role: 'advisor', profile: 'fake', adapter: 'fake', access: 'read' }],
-      },
+      brief: 'publish unseal test',
+      policy: null,
+      blind: true,
+      members: [{ id: 'adv1', role: 'advisor', profile: 'fake', adapter: 'fake', access: 'read' }],
     });
-    // 仅记录回复但不写 gather 广播，且将 Case 暂停 -> 处于 ready_to_publish 状态
-    store.settleRunAndAdvanceWithSavepoint({
+    // 仅记录回复但不写 gather 广播，且将房间切回 waiting -> 处于 ready_to_publish 状态
+    const settledPub = store.settleRunAndAdvanceWithSavepoint({
       runId: cPub.runIds[0]!,
       instanceId: 'sc-g3-5',
       status: 'completed',
       result: { summary: 'blind summary', preview: 'SECRET_READY_TO_PUBLISH' },
       reply: { refPostId: cPub.solicitPostId!, payload: { preview: 'SECRET_READY_TO_PUBLISH' } },
-      planAdvance: () => null,
+      planAdvance: () => ({
+        transitionToWaiting: {
+          exitFact: buildProtocolExitFact({
+            class: 'needs_ruling',
+            reason: 'blind_review_pending',
+            anchor: { stage: 'consult', solicitPostId: cPub.solicitPostId! },
+          }),
+        },
+      }),
     });
-    const paused = store.pauseCase({ requestId: 'req-g3-pub-pause', caseId: cPub.caseId });
     const beforePub = store.queryCaseStatus(cPub.caseId)!;
     assert.equal(beforePub.blockingBlind.state, 'ready_to_publish');
-    assert.equal(JSON.stringify(service.handleCall({ op: 'query', input: { view: 'case_detail', caseId: cPub.caseId } })).includes('SECRET_READY_TO_PUBLISH'), false);
+    assert.equal(store.checkRunEligibleForWorkerSource(cPub.runIds[0]!).eligible, false);
 
     const pubRes = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-g3-pub-exec',
         caseId: cPub.caseId,
-        expectedRevision: paused.revision,
-        next: 'publish',
+        expectedRevision: settledPub.revision,
+        publish: true,
       },
-    })) as { state: string; next: string; runIds?: string[]; broadcastPostId?: number };
+    })) as { state: string; executed: boolean; runIds?: string[]; broadcastPostId?: number };
 
     assert.equal(pubRes.state, 'waiting');
-    assert.equal(pubRes.next, 'publish');
-    assert.deepEqual(pubRes.runIds, []);
+    assert.equal(pubRes.executed, false);
+    assert.equal(pubRes.runIds, undefined);
     assert.ok(typeof pubRes.broadcastPostId === 'number' && pubRes.broadcastPostId >= 1);
+    assert.equal(store.checkRunEligibleForWorkerSource(cPub.runIds[0]!).eligible, true, 'publish 必须原子解封答卷');
 
     const afterPubDetail = await service.handleCall({
       op: 'query',
@@ -753,9 +755,8 @@ test('Gate3-MCP：5 核心工具全量经 createMcpServer 验证 case 5 动作�
     await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
 
     const started = await callTool(2, 'overseer_case', {
-      action: 'start',
+      action: 'open',
       requestId: 'req-mcp-g3-1',
-      template: 'consult',
       brief: 'mcp consult test',
       projectPath: repoDir,
       members: [mem('adv1', 'advisor', 'fake', 'read'), mem('adv2', 'advisor', 'fake', 'read')],

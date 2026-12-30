@@ -299,8 +299,8 @@ export function collectVisibleRepliesForTurn(params: {
     isWorkerHidden,
   } = params;
 
-  // 硬隔离：正式盲审（historyVisibility='isolated'）或 self_only 绝不透出其他成员回复或临时问询！
-  if (isFormalBlind || historyVisibility === 'isolated' || historyVisibility === 'self_only') {
+  // 硬隔离：正式盲审（historyVisibility='isolated'）绝不透出其他成员回复或临时问询！
+  if (isFormalBlind || historyVisibility === 'isolated') {
     return [];
   }
 

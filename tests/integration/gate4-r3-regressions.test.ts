@@ -8,7 +8,6 @@ import test from 'node:test';
 import {
   ContractError,
   ERROR_CODES,
-  compileCasePlan,
   type DriverRunHandlePort,
   type DriverRunOutcomePort,
   type DriverStartContextPort,
@@ -107,13 +106,12 @@ test('R3-1：样本 D 处于 waiting 的旧持久 Codex single（误标 sessionM
       () => service.handleCall({
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'r3-1-hijack',
-          template: 'consult',
           brief: 'hijack attempt',
           projectPath: repoDir,
-          independentReview: false,
-          members: [{ id: 'p1', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'old-L' }],
+          blind: false,
+          members: [{ id: 'p1', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'advisor', purpose: 'research', access: 'read', threadId: 'old-L' }],
         },
       }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'session_busy',
@@ -189,17 +187,16 @@ test('R3-2：review_loop implement 阶段经 ask_peer 返航 ask_return 必须�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'r3-2-start',
-        template: 'review_loop',
+        policy: 'verify_loop',
         brief: 'implement ask_return resume test',
         projectPath: repoDir,
         maxRuns: 8,
-        peerMode: 'end_turn',
         members: [
-          { id: 'author', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'author', purpose: 'implement', access: 'write', canAsk: ['adv'] },
-          { id: 'rev', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'reviewer', purpose: 'review', access: 'read' },
-          { id: 'adv', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'advisor', purpose: 'research', access: 'read' },
+          { id: 'author', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'author', purpose: 'implement', access: 'write', inlinePeer: false, canAsk: ['adv'] },
+          { id: 'rev', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'reviewer', purpose: 'review', access: 'read' },
+          { id: 'adv', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'advisor', purpose: 'research', access: 'read' },
         ],
       },
     })) as { caseId: string };
@@ -220,7 +217,7 @@ test('R3-2：review_loop implement 阶段经 ask_peer 返航 ask_return 必须�
   }
 });
 
-test('R3-3：样本 C 缺 ephemeralTriState 的旧 case.start 控制帖（含省略/false/true 三态及缺成员 ephemeralTriState）幂等重放', async () => {
+test('R3-3：V6 case.open ephemeralTriState 严格幂等重放与冲突拦截，且复用历史 V5 start requestId 必 fail-closed', async () => {
   const dir = withTempDir('ovsr-g4-r3-3-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -231,7 +228,7 @@ test('R3-3：样本 C 缺 ephemeralTriState 的旧 case.start 控制帖（含省
 
   const registry = new DriverRegistry({ enableProbeCache: false }).registerAdapter(
     createScriptedAdapter('codex-gpt', async (ctx) => {
-      await ctx.hooks?.onStarted?.({ binding: { ephemeral: false } });
+      await ctx.hooks?.onStarted?.({ binding: { ephemeral: ctx.ephemeral === true } });
       return { status: 'completed', reportText: 'ok', endTurnReceived: true, stopEvidence: SETTLED_EV };
     }),
   );
@@ -240,70 +237,45 @@ test('R3-3：样本 C 缺 ephemeralTriState 的旧 case.start 控制帖（含省
 
   try {
     const baseInput = {
-      action: 'start' as const,
-      template: 'consult' as const,
-      brief: 'legacy consult sample C',
+      action: 'open' as const,
+      brief: 'v6 consult replay check',
       projectPath: repoDir,
-      independentReview: false,
-      members: [{ id: 'p1', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read' }],
+      blind: false,
+      members: [{ id: 'p1', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'advisor', purpose: 'research', access: 'read' }],
     };
 
-    const insertLegacyStart = (reqId: string, caseId: string, omitCodexDefEph: boolean, omitMemberTri: boolean) => {
-      const compiled = compileCasePlan(
-        {
-          template: 'consult',
-          brief: baseInput.brief,
-          independentReview: false,
-          codexDefaultEphemeral: false,
-          members: [{ id: 'p1', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read' }],
-        },
-        { defaultProtocolVersion: 1 },
+    // 1. V6 open 显式 ephemeral:false -> 同参重放幂等，省略或改为 true 报 REQUEST_CONFLICT
+    const opened = (await service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-v6-open-eph', ephemeral: false } })) as { replayed: boolean; caseId: string };
+    assert.equal(opened.replayed, false);
+    await waitUntil(() => store.queryCaseStatus(opened.caseId)?.state === 'waiting');
+
+    const replaySame = (await service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-v6-open-eph', ephemeral: false } })) as { replayed: boolean; caseId: string };
+    assert.equal(replaySame.replayed, true);
+    assert.equal(replaySame.caseId, opened.caseId);
+
+    for (const bad of [{}, { ephemeral: true }]) {
+      await assert.rejects(
+        () => service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-v6-open-eph', ...bad } }),
+        (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
       );
-      const parsed = JSON.parse(compiled.canonicalIntent) as Record<string, unknown>;
-      delete parsed['ephemeralTriState'];
-      if (omitCodexDefEph) delete parsed['codexDefaultEphemeral'];
-      if (omitMemberTri && Array.isArray(parsed['members'])) {
-        parsed['members'] = (parsed['members'] as Record<string, unknown>[]).map(({ ephemeralTriState: _, ...r }) => r);
-      }
-      const now = new Date().toISOString();
-      rawDb.prepare(
-        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
-         VALUES (?, 'consult', 'p1', ?, 'legacy-c', ?, '{}', '[]', 'waiting', 'consult_gathered', 1, 1, 7, '{}', 0, 0, ?, ?)`,
-      ).run(caseId, repoDir, baseInput.brief, now, now);
-      rawDb.prepare(
-        `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-         VALUES (?, 1, 'control', ?, ?, ?, ?)`,
-      ).run(
-        caseId,
-        reqId,
-        JSON.stringify({ action: 'start', canonicalIntent: JSON.stringify(parsed), frozenCwd: repoDir, intent: { members: [{ id: 'p1', adapter: 'codex-gpt' }] } }),
-        JSON.stringify({ accepted: true, requestId: reqId, caseId, template: 'consult', revision: 1, segment: 1, waitId: `${caseId}.s1`, runIds: ['run-old'], solicitPostId: 1 }),
-        now,
-      );
-    };
+    }
 
-    // 变体 A：codexDefaultEphemeral: false，缺顶层 ephemeralTriState
-    insertLegacyStart('req-legacy-c-1', 'case-legacy-c-1', false, false);
-    const replayOmit1 = (await service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-1' } })) as { replayed: boolean; caseId: string };
-    assert.equal(replayOmit1.replayed, true);
-    assert.equal(replayOmit1.caseId, 'case-legacy-c-1');
-
-    const replayFalse1 = (await service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-1', ephemeral: false } })) as { replayed: boolean };
-    assert.equal(replayFalse1.replayed, true);
-
-    await assert.rejects(
-      () => service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-1', ephemeral: true } }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
+    // 2. 历史 V5 action:'start' 控制帖 requestId 被 V6 open 复用时必须 fail-closed（REQUEST_CONFLICT）
+    const now = new Date().toISOString();
+    rawDb.prepare(
+      `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+       VALUES ('case-legacy-c-1', 'consult', 'p1', ?, 'legacy-c', ?, '{}', '[]', 'waiting', 'consult_gathered', 1, 1, 7, '{}', 0, 0, ?, ?)`,
+    ).run(repoDir, baseInput.brief, now, now);
+    rawDb.prepare(
+      `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
+       VALUES ('case-legacy-c-1', 1, 'control', 'req-legacy-c-1', ?, ?, ?)`,
+    ).run(
+      JSON.stringify({ action: 'start', canonicalIntent: '{}', frozenCwd: repoDir }),
+      JSON.stringify({ accepted: true, requestId: 'req-legacy-c-1', caseId: 'case-legacy-c-1' }),
+      now,
     );
-
-    // 变体 B：无 codexDefaultEphemeral 且成员缺 ephemeralTriState
-    insertLegacyStart('req-legacy-c-2', 'case-legacy-c-2', true, true);
-    const replayOmit2 = (await service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-2' } })) as { replayed: boolean };
-    assert.equal(replayOmit2.replayed, true);
-    const replayFalse2 = (await service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-2', ephemeral: false } })) as { replayed: boolean };
-    assert.equal(replayFalse2.replayed, true);
     await assert.rejects(
-      () => service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-2', ephemeral: true } }),
+      () => service.handleCall({ op: 'case', input: { ...baseInput, requestId: 'req-legacy-c-1' } }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
     );
   } finally {
@@ -313,7 +285,7 @@ test('R3-3：样本 C 缺 ephemeralTriState 的旧 case.start 控制帖（含省
   }
 });
 
-test('R3-4：service-case-multi 与 case-plan 统一 config > top 优先级（independentReview 与 config.imagePaths 能力预检）', async () => {
+test('R3-4：V6 case.open 顶层 blind:false 默认 Codex ephemeral:true，且 imagePaths 传给不支持图片驱动必拒收 UNSUPPORTED', async () => {
   const dir = withTempDir('ovsr-g4-r3-4-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
@@ -341,36 +313,33 @@ test('R3-4：service-case-multi 与 case-plan 统一 config > top 优先级（in
   const service = new SidecarService({ engine, store, drivers: registry });
 
   try {
-    // 1. 顶层 independentReview:true，但 config.independentReview:false -> 生效为非盲 consult，默认 ephemeral:true
+    // 1. V6 非盲 consult 默认 Codex ephemeral:true
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'r3-4-prec-1',
-        template: 'consult',
-        brief: 'config precedence check',
+        brief: 'v6 blind false default ephemeral',
         projectPath: repoDir,
-        independentReview: true,
-        config: { independentReview: false },
-        members: [{ id: 'g1', workerId: 'gpt-expert', role: 'peer', purpose: 'research', access: 'read' }],
+        blind: false,
+        members: [{ id: 'g1', profile: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read' }],
       },
     })) as { caseId: string };
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
     assert.equal(seenContexts.length, 1);
     assert.equal(seenContexts[0]!.ephemeral, true);
 
-    // 2. config.imagePaths 传给 gpt-expert（supportsImages:false）必须被能力预检拒收 UNSUPPORTED
+    // 2. imagePaths 传给 gpt-expert（supportsImages:false）必须被能力预检拒收 UNSUPPORTED
     await assert.rejects(
       () => service.handleCall({
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'r3-4-img-check',
-          template: 'consult',
-          brief: 'config imagePaths cap check',
+          brief: 'imagePaths cap check',
           projectPath: repoDir,
-          config: { imagePaths: [imgFile] },
-          members: [{ id: 'g1', workerId: 'gpt-expert', role: 'peer', purpose: 'research', access: 'read' }],
+          imagePaths: [imgFile],
+          members: [{ id: 'g1', profile: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read' }],
         },
       }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED,
@@ -418,15 +387,15 @@ test('R3-5：顺序 salon 后续成员首次发言落实 member.threadId、冷�
       () => service.handleCall({
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'r3-5-dup-start',
-          template: 'salon',
-          startMode: 'sequential',
+          policy: 'round_robin',
+          blind: false,
           brief: 'dup thread salon',
           projectPath: repoDir,
           members: [
-            { id: 's1', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'dup-thr' },
-            { id: 's2', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'dup-thr' },
+            { id: 's1', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'dup-thr' },
+            { id: 's2', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'dup-thr' },
           ],
         },
       }),
@@ -437,16 +406,16 @@ test('R3-5：顺序 salon 后续成员首次发言落实 member.threadId、冷�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'r3-5-seq-ok',
-        template: 'salon',
-        startMode: 'sequential',
+        policy: 'round_robin',
+        blind: false,
         brief: 'seq salon target-b',
         projectPath: repoDir,
         maxRuns: 8,
         members: [
-          { id: 's1', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read' },
-          { id: 's2', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'target-b' },
+          { id: 's1', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read' },
+          { id: 's2', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'peer', purpose: 'research', access: 'read', threadId: 'target-b' },
         ],
       },
     })) as { caseId: string };
@@ -459,7 +428,7 @@ test('R3-5：顺序 salon 后续成员首次发言落实 member.threadId、冷�
     const st1 = store.queryCaseStatus(started.caseId)!;
     await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'r3-5-resume-s2', caseId: started.caseId, expectedRevision: st1.revision, next: 'continue', targetMembers: ['s2'] },
+      input: { action: 'step', requestId: 'r3-5-step-s2', caseId: started.caseId, expectedRevision: st1.revision, next: 'continue', targetMembers: ['s2'] },
     });
     await waitUntil(() => (seenByMember['s2']?.length ?? 0) >= 2 && store.queryCaseStatus(started.caseId)?.activeRunCount === 0);
     assert.equal(seenByMember['s2']![1]!.threadId, undefined);
@@ -518,8 +487,8 @@ test('R3-6：强制隔离 Hermes 盲审/ask_reply 不回写 sessionKey，Codex �
       op: 'dispatch',
       input: {
         requestId: 'r3-6-hold',
-        workerId: 'worker',
-        prompt: 'HOLD_KEY',
+        profile: 'worker',
+        brief: 'HOLD_KEY',
         projectPath: repoDir,
         sessionKey: 'custom:hermes-lock',
       },
@@ -538,13 +507,12 @@ test('R3-6：强制隔离 Hermes 盲审/ask_reply 不回写 sessionKey，Codex �
     const blind = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'r3-6-blind-hermes',
-        template: 'consult',
-        independentReview: true,
+        blind: true,
         brief: 'blind hermes',
         projectPath: repoDir,
-        members: [{ id: 'h1', workerId: 'worker', role: 'peer', purpose: 'research', access: 'read', sessionKey: 'custom:hermes-lock' }],
+        members: [{ id: 'h1', profile: 'worker', role: 'advisor', purpose: 'research', access: 'read', sessionKey: 'custom:hermes-lock' }],
       },
     })) as { caseId: string; runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(blind.caseId)?.state === 'waiting');
@@ -552,18 +520,17 @@ test('R3-6：强制隔离 Hermes 盲审/ask_reply 不回写 sessionKey，Codex �
     assert.equal(blindRun.status, 'completed');
     assert.equal(blindRun.sessionKey, null);
 
-    // 3. Codex 裸 sessionKey 经 start 帖提取必须规范为 codex-thread:<id>
+    // 3. Codex 裸 sessionKey 经 open 帖提取必须规范为 codex-thread:<id>
     const bare = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'r3-6-codex-bare',
-        template: 'consult',
-        independentReview: false,
+        blind: false,
         ephemeral: false,
         brief: 'bare key norm',
         projectPath: repoDir,
-        members: [{ id: 'c1', workerId: 'gpt-expert', role: 'peer', purpose: 'research', access: 'read', sessionKey: 'bare_thr_99' }],
+        members: [{ id: 'c1', profile: 'gpt-expert', role: 'advisor', purpose: 'research', access: 'read', sessionKey: 'bare_thr_99' }],
       },
     })) as { caseId: string; runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(bare.caseId)?.state === 'waiting');
@@ -622,13 +589,27 @@ test('R3-7：样本 B 仅在 gather.payload.replies 内嵌公开答卷（无独�
     const now = new Date().toISOString();
     const foldedCwd = repoDir.replaceAll('\\', '/').toLowerCase();
     const members = [
-      { id: 'author', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'author', purpose: 'implement', access: 'write' },
-      { id: 'rev1', workerId: 'gpt-expert', adapter: 'codex-gpt', role: 'reviewer', purpose: 'review', access: 'read' },
+      { id: 'author', seatKind: 'inline', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'author', purpose: 'implement', access: 'write' },
+      { id: 'rev1', seatKind: 'inline', profile: 'gpt-expert', adapter: 'codex-gpt', role: 'reviewer', purpose: 'review', access: 'read' },
     ];
     rawDb.prepare(
       `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
        VALUES (?, 'review_loop', 'p1', ?, 'legacy-b', 'brief', ?, ?, 'waiting', 'review_unverified', 2, 1, 6, '{}', 10, 11, ?, ?)`,
-    ).run('case-legacy-b', repoDir, JSON.stringify({ protocolVersion: 1, independentReview: true, maxRuns: 12, maxReworks: 2, caseCwd: repoDir }), JSON.stringify(members), now, now);
+    ).run(
+      'case-legacy-b',
+      repoDir,
+      JSON.stringify({
+        protocolVersion: 1,
+        independentReview: true,
+        maxRuns: 12,
+        maxReworks: 2,
+        caseCwd: repoDir,
+        v6: { version: 6, kind: 'room', policy: 'verify_loop', blind: true, nextInlineSlot: 2, rosterRevision: 0, removedMemberIds: [] },
+      }),
+      JSON.stringify(members),
+      now,
+      now,
+    );
     rawDb.prepare(
       `INSERT INTO workspaces (id, checkout_key, checkout_root, repo_key, kind, base_commit, owner_case_id, writer_run_id, lifecycle_json, created_at, updated_at)
        VALUES ('ws-b', ?, ?, ?, 'direct', NULL, 'case-legacy-b', NULL, '{}', ?, ?)`,
@@ -671,7 +652,7 @@ test('R3-7：样本 B 仅在 gather.payload.replies 内嵌公开答卷（无独�
 
     await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'r3-7-rework', caseId: 'case-legacy-b', expectedRevision: 2, next: 'rework' },
+      input: { action: 'step', requestId: 'r3-7-rework', caseId: 'case-legacy-b', expectedRevision: 2, next: 'rework' },
     });
     await waitUntil(() => store.queryCaseStatus('case-legacy-b')?.state === 'waiting', 5_000);
     assert.equal(authorReworkThreadId, 'thr-b');
@@ -745,9 +726,9 @@ test('R3-8 & R3-9 & R3-10：workers 单 fd 超限/目录防护、Hermes 单发 m
       op: 'dispatch',
       input: {
         requestId: 'r3-9-hermes-scope',
-        workerId: 'worker',
+        profile: 'worker',
         memoryScope: 'project',
-        prompt: 'hermes scope snapshot check',
+        brief: 'hermes scope snapshot check',
         projectPath: repoDir,
       },
     })) as { runId: string };
@@ -761,9 +742,9 @@ test('R3-8 & R3-9 & R3-10：workers 单 fd 超限/目录防护、Hermes 单发 m
       op: 'dispatch',
       input: {
         requestId: 'r3-10-codex-list',
-        workerId: 'gpt-expert',
+        profile: 'gpt-expert',
         ephemeral: false,
-        prompt: 'list full threadId check',
+        brief: 'list full threadId check',
         projectPath: repoDir,
       },
     })) as { runId: string };

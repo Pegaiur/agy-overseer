@@ -1,0 +1,408 @@
+// packages/sidecar/src/worker-context.ts — V6 Worker 上下文装配（持久续问 delta / 冷回退护栏 / 现检出核实 / 跨案 sources[]）
+
+import {
+  parseV6WorkerConfig,
+  type CompiledCaseMember,
+  type CompiledCasePlan,
+  type DeliveredContextMetadata,
+  type ImageAttachmentSpec,
+  type RunAccess,
+  type V6WorkerConfig,
+} from '@ovsr/protocol';
+import {
+  prepareCaseContext,
+  wrapSourceContextSections,
+  type WorkspaceCoordAnchor,
+} from '@ovsr/drivers';
+import type { CaseDetailView, StoreHandle } from '@ovsr/store';
+import {
+  injectBriefDirectivesIntoSections,
+  resolveCoordinatorDirectivesForTurn,
+} from './case-prompt-directives.ts';
+import {
+  injectRequiredSectionsIntoContext,
+  prepareSingleCaseRequiredSources,
+} from './case-prompt-required.ts';
+import type { PreparedPromptBundle } from './driver-start-context.ts';
+import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
+
+/** 还原持久化 V6 Worker 单席的冻结 CompiledCasePlan（绝不回送严格 V5 compileCasePlan）。 */
+export function reconstructPlanFromV6Worker(
+  caseDetail: CaseDetailView,
+  v6Worker: V6WorkerConfig,
+): CompiledCasePlan {
+  const cfg = caseDetail.config;
+  const sole = (caseDetail.members[0] ?? {}) as Record<string, unknown>;
+  const memberId = typeof sole['id'] === 'string' && sole['id'].length > 0 ? sole['id'] : 'm1';
+  const access: RunAccess = sole['access'] === 'write' ? 'write' : 'read';
+  const purpose =
+    typeof sole['purpose'] === 'string' && sole['purpose'].length > 0 ? sole['purpose'] : 'consult';
+  const adapter =
+    typeof sole['adapter'] === 'string' && sole['adapter'].length > 0
+      ? sole['adapter']
+      : v6Worker.adapter;
+  const profile =
+    typeof sole['profile'] === 'string' && sole['profile'].length > 0
+      ? sole['profile']
+      : v6Worker.profile;
+  const epTri =
+    sole['ephemeralTriState'] === 'ephemeral' ||
+    sole['ephemeralTriState'] === 'persistent' ||
+    sole['ephemeralTriState'] === 'unspecified'
+      ? sole['ephemeralTriState']
+      : v6Worker.keep
+        ? 'persistent'
+        : 'unspecified';
+  const member: CompiledCaseMember = {
+    id: memberId,
+    role: 'worker',
+    profile,
+    workerId: profile,
+    adapter,
+    purpose,
+    access,
+    inlinePeer: false,
+    canAsk: Object.freeze([]),
+    ephemeralTriState: epTri,
+    seatKind: 'standalone',
+    workerInstanceId: caseDetail.caseId,
+    canAskSpec: false,
+    ...(typeof sole['model'] === 'string' ? { model: sole['model'] } : {}),
+    ...(typeof sole['thoughtLevel'] === 'string' ? { thoughtLevel: sole['thoughtLevel'] } : {}),
+    ...(typeof sole['mode'] === 'string' ? { mode: sole['mode'] } : {}),
+    ...(typeof sole['threadId'] === 'string' ? { threadId: sole['threadId'] } : {}),
+    ...(typeof sole['sessionKey'] === 'string' ? { sessionKey: sole['sessionKey'] } : {}),
+    ...(typeof sole['memoryKey'] === 'string' ? { memoryKey: sole['memoryKey'] } : {}),
+    ...(sole['memoryScope'] === null || typeof sole['memoryScope'] === 'string'
+      ? { memoryScope: sole['memoryScope'] as string | null }
+      : {}),
+    ...(typeof sole['hermesHome'] === 'string' ? { hermesHome: sole['hermesHome'] } : {}),
+  };
+  const rawWsMode = cfg['workspaceMode'];
+  return {
+    protocolVersion: 1,
+    template: 'single',
+    brief: caseDetail.brief,
+    title: caseDetail.title,
+    members: Object.freeze([member]),
+    memberIds: Object.freeze([memberId]),
+    maxRuns: 1,
+    maxReworks: 0,
+    startMode: 'sequential',
+    independentReview: false,
+    peerMode: 'end_turn',
+    codexDefaultEphemeral: cfg['codexDefaultEphemeral'] === true,
+    ephemeralTriState: epTri,
+    workspaceMode: rawWsMode === 'worktree' || rawWsMode === 'reuse' ? rawWsMode : 'direct',
+    producers: access === 'write' ? Object.freeze([memberId]) : Object.freeze([]),
+    reviewers: Object.freeze([]),
+    advisors: Object.freeze([]),
+    participants: Object.freeze([memberId]),
+    legacyPauseAfterRework: false,
+    diagnostics: Object.freeze([]),
+    canonicalIntent: JSON.stringify({ action: 'v6_worker_reconstructed', workerId: caseDetail.caseId }),
+    ...(Array.isArray(cfg['scope']) ? { scope: cfg['scope'] as string[] } : {}),
+    ...(Array.isArray(cfg['entryPaths']) ? { entryPaths: cfg['entryPaths'] as string[] } : {}),
+    ...(Array.isArray(cfg['imagePaths']) ? { imagePaths: cfg['imagePaths'] as string[] } : {}),
+  };
+}
+
+/** 持久探索 Worker 每轮固定附带的 1 行现检出核实提示（提醒基于当前工作树实态核实事实）。 */
+export const WORKER_CHECKOUT_VERIFY_HINT =
+  '请始终依据当前工作树的实际文件状态核实事实后再作答，切勿仅凭历史对话记忆推断已变更代码。';
+
+function readStringArray(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  return out.length > 0 ? out : undefined;
+}
+
+/** 筛选 V6 Worker 连续会话链内尚未投递的图片路径（供发前能力门禁与提示装配共享）。 */
+export function resolvePendingV6WorkerImagePaths(params: {
+  readonly store: StoreHandle;
+  readonly workerId: string;
+  readonly memberId?: string;
+  readonly candidateImagePaths?: readonly string[];
+  readonly contextMode?: 'full' | 'delta';
+  readonly resumedFromRunId?: string;
+  readonly deltaChain?: ResumeDeltaChain | null;
+}): readonly string[] | undefined {
+  const candidates = params.candidateImagePaths;
+  if (!candidates || candidates.length === 0) return undefined;
+  const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
+  if (!isDelta || !params.resumedFromRunId) return candidates;
+  const chain =
+    params.deltaChain ??
+    collectResumeDeltaChain({
+      store: params.store,
+      caseId: params.workerId,
+      memberId: params.memberId ?? 'm1',
+      resumedFromRunId: params.resumedFromRunId,
+      allReplies: [],
+      workerInstanceId: params.workerId,
+    });
+  const undelivered = candidates.filter((p) => !chain.deliveredImagePaths.has(p.trim()));
+  return undelivered.length > 0 ? undelivered : undefined;
+}
+
+export interface PrepareV6WorkerPromptInput {
+  readonly store: StoreHandle;
+  readonly caseDetail: CaseDetailView;
+  readonly runId: string;
+  readonly memberId: string;
+  readonly segment: number;
+  readonly brief: string;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly runsDir?: string;
+  readonly access?: RunAccess;
+  readonly supportsImages?: boolean;
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
+  readonly contextMode?: 'full' | 'delta';
+  readonly resumedFromRunId?: string;
+  readonly sessionResetReason?: string;
+}
+
+/**
+ * V6 Worker 专用提示词上下文装配：
+ * - 首轮（segment === 1）：完整委托简报、跨案 sources[] 与工作区锚点；持久 Worker 附现检出核实提示；
+ * - 房外续问 delta（含离房归还后跨房接续原链）：省略旧简报与已投递图片/入口，聚焦本轮新 brief + 新增 sources[] + 现检出核实提示；
+ * - 房外续问冷回退（segment > 1 且 full）：如实披露冷启原因，严禁重放旧已完成题，仅提供本轮新 brief + 稳定范围与现检出核实提示。
+ */
+export function prepareV6WorkerPromptContext(
+  params: PrepareV6WorkerPromptInput,
+): PreparedPromptBundle {
+  const { store, caseDetail } = params;
+  const config = caseDetail.config;
+  const v6Worker = parseV6WorkerConfig(config['v6']);
+  const runDetail = store.queryRunDetail(params.runId, 'internal_gather');
+  const runBrief =
+    typeof runDetail?.input['brief'] === 'string' && runDetail.input['brief'].trim().length > 0
+      ? runDetail.input['brief'].trim()
+      : params.brief;
+
+  const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
+  let deltaChain: ResumeDeltaChain | null = null;
+  if (isDelta && params.resumedFromRunId) {
+    deltaChain = collectResumeDeltaChain({
+      store,
+      caseId: caseDetail.caseId,
+      memberId: params.memberId,
+      resumedFromRunId: params.resumedFromRunId,
+      allReplies: [],
+      caseDetail,
+      workerInstanceId: caseDetail.caseId,
+    });
+  }
+
+  const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
+  const rawCandidateImagePaths = readStringArray(config['imagePaths']) ?? params.imagePaths;
+  const pendingImagePaths = resolvePendingV6WorkerImagePaths({
+    store,
+    workerId: caseDetail.caseId,
+    memberId: params.memberId,
+    candidateImagePaths: rawCandidateImagePaths,
+    contextMode: params.contextMode,
+    resumedFromRunId: params.resumedFromRunId,
+    deltaChain,
+  });
+  const attachImages = params.supportsImages !== false;
+  const effectiveImagePaths = attachImages ? pendingImagePaths : undefined;
+  const omittedImagePaths =
+    !attachImages && pendingImagePaths && pendingImagePaths.length > 0
+      ? pendingImagePaths
+      : undefined;
+  const effectiveScope = readStringArray(config['scope']) ?? params.scope;
+  const effectiveAccess = params.access ?? runDetail?.access ?? 'read';
+
+  const isColdContinuation = !isDelta && params.segment > 1;
+  const prepared = prepareCaseContext({
+    caseRecord: {
+      caseId: caseDetail.caseId,
+      template: caseDetail.template,
+      segment: params.segment,
+      // 冷回退绝不重放旧已完成题，直接使用本轮新 brief
+      brief: isColdContinuation ? runBrief : caseDetail.brief || runBrief,
+      title: caseDetail.title,
+      config,
+    },
+    access: effectiveAccess,
+    scope: effectiveScope,
+    entryPaths: effectiveEntryPaths,
+    ...(omittedImagePaths ? { omittedImagePaths } : {}),
+    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
+    runsDir: params.runsDir,
+    ...(isDelta
+      ? {
+          isDelta: true,
+          deltaHeader: '[同一会话增量续聊] 以下仅补充本轮新任务与稳定工作范围。',
+          omitBrief: true,
+          omitScope: false,
+          omitStaticGuides: true,
+          ...(deltaChain?.previouslyDeliveredEntryPaths
+            ? { previouslyDeliveredEntryPaths: deltaChain.previouslyDeliveredEntryPaths }
+            : {}),
+          ...(deltaChain?.previouslyDeliveredOmittedImagePaths
+            ? { previouslyDeliveredOmittedImagePaths: deltaChain.previouslyDeliveredOmittedImagePaths }
+            : {}),
+        }
+      : {}),
+  });
+
+  const requiredBundle = prepareSingleCaseRequiredSources({
+    store,
+    config,
+    runsDir: params.runsDir,
+    deliveredSourceKeys: deltaChain?.deliveredSourceKeys,
+  });
+
+  let sections: readonly string[] = injectRequiredSectionsIntoContext(
+    prepared.sections,
+    requiredBundle.sections,
+  );
+  if (isColdContinuation) {
+    const resetReason =
+      params.sessionResetReason && params.sessionResetReason.trim().length > 0
+        ? params.sessionResetReason.trim()
+        : 'session_reset';
+    const coldSection =
+      `[会话冷启动说明]\n前序持久会话未能续接（原因：${resetReason}），本轮已以全新会话启动；以下仅提供当前新任务与稳定工作范围，未重放先前已完成的旧追问。`;
+    const out = [...sections];
+    const metaIdx = out.findIndex((s) => s.startsWith('[协作上下文]'));
+    out.splice(metaIdx >= 0 ? metaIdx + 1 : 0, 0, coldSection);
+    sections = out;
+  }
+
+  const wrappedCase = wrapSourceContextSections(sections, prepared.mode);
+  const needsVerifyHint = Boolean(v6Worker?.keep || params.segment > 1);
+  const tailBody = isDelta
+    ? `[本轮续问指令]\n${runBrief}`
+    : wrappedCase.length > 0
+      ? '请按以上委托简报与协作上下文完成本轮任务。'
+      : runBrief;
+  const tailInstruction = needsVerifyHint
+    ? `${tailBody}\n\n${WORKER_CHECKOUT_VERIFY_HINT}`
+    : tailBody;
+  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
+
+  const images: readonly ImageAttachmentSpec[] | undefined =
+    effectiveImagePaths && effectiveImagePaths.length > 0
+      ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
+      : undefined;
+
+  const pendingDeliveryMeta: DeliveredContextMetadata = {
+    ...prepared.pendingDeliveryMeta,
+    ...(requiredBundle.deliveredSourceKeys.length > 0
+      ? { deliveredSourceKeys: requiredBundle.deliveredSourceKeys }
+      : {}),
+    ...(effectiveImagePaths && effectiveImagePaths.length > 0
+      ? { deliveredImagePaths: effectiveImagePaths }
+      : {}),
+  };
+
+  return {
+    rawPrompt,
+    caseContextEmbeddedInRawPrompt: true,
+    pendingDeliveryMeta,
+    ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
+    ...(effectiveScope ? { scope: effectiveScope } : {}),
+    ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
+    ...(images ? { images } : {}),
+  };
+}
+
+export type PreparedSinglePromptContext = PreparedPromptBundle;
+
+/** 标准单席上下文装配入口（供内部单发与集成测试共用，无 V5 standby 逻辑）。 */
+export function prepareSingleDispatchPromptContext(params: {
+  readonly store: StoreHandle;
+  readonly caseId: string;
+  readonly runId?: string;
+  readonly memberId?: string;
+  readonly segment: number;
+  readonly brief: string;
+  readonly directivePostId?: number;
+  readonly resumeMessage?: string;
+  readonly entryPaths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly scope?: readonly string[];
+  readonly runsDir?: string;
+  readonly access?: RunAccess;
+  readonly supportsImages?: boolean;
+  readonly workspaceAnchor?: WorkspaceCoordAnchor;
+  readonly contextMode?: 'full' | 'delta';
+  readonly resumedFromRunId?: string;
+  readonly sessionResetReason?: string;
+}): PreparedSinglePromptContext {
+  const caseDetail = params.store.queryCaseDetailAllPosts(params.caseId, { viewer: 'external' });
+  const config = caseDetail?.config ?? {};
+  const effectiveEntryPaths = readStringArray(config['entryPaths']) ?? params.entryPaths;
+  const effectiveImagePaths = readStringArray(config['imagePaths']) ?? params.imagePaths;
+  const effectiveScope = readStringArray(config['scope']) ?? params.scope;
+
+  const prepared = prepareCaseContext({
+    caseRecord: {
+      caseId: params.caseId,
+      template: caseDetail?.template ?? 'single',
+      segment: params.segment,
+      brief: caseDetail?.brief ?? params.brief,
+      title: caseDetail?.title,
+      config,
+    },
+    scope: effectiveScope,
+    entryPaths: effectiveEntryPaths,
+    ...(params.workspaceAnchor ? { workspaceAnchor: params.workspaceAnchor } : {}),
+    runsDir: params.runsDir,
+    ...(params.access ? { access: params.access } : {}),
+  });
+
+  const requiredBundle = prepareSingleCaseRequiredSources({
+    store: params.store,
+    config,
+    runsDir: params.runsDir,
+  });
+
+  const directiveRes = resolveCoordinatorDirectivesForTurn({
+    posts: caseDetail?.posts ?? [],
+    runDirectivePostId: params.directivePostId,
+    legacyResumeMessage: params.resumeMessage,
+    isBlindTurn: false,
+    historyVisibility: 'required_only',
+  });
+  const sectionsWithBrief = injectBriefDirectivesIntoSections(
+    prepared.sections,
+    directiveRes.briefSection,
+  );
+  const sectionsWithRequired = injectRequiredSectionsIntoContext(
+    sectionsWithBrief,
+    requiredBundle.sections,
+  );
+  const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
+  const tailInstruction =
+    directiveRes.instructionSection ||
+    (wrappedCase.length > 0 ? '请按以上委托简报与协作上下文完成本轮任务。' : params.brief);
+  const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
+  const images: readonly ImageAttachmentSpec[] | undefined =
+    effectiveImagePaths && effectiveImagePaths.length > 0
+      ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
+      : undefined;
+
+  return {
+    rawPrompt,
+    caseContextEmbeddedInRawPrompt: true,
+    pendingDeliveryMeta: {
+      ...prepared.pendingDeliveryMeta,
+      ...(directiveRes.deliveredDirectivePostIds.length > 0
+        ? { deliveredDirectivePostIds: directiveRes.deliveredDirectivePostIds }
+        : {}),
+      ...(requiredBundle.deliveredSourceKeys.length > 0
+        ? { deliveredSourceKeys: requiredBundle.deliveredSourceKeys }
+        : {}),
+    },
+    ...(effectiveEntryPaths ? { entryPaths: effectiveEntryPaths } : {}),
+    ...(effectiveScope ? { scope: effectiveScope } : {}),
+    ...(effectiveImagePaths ? { imagePaths: effectiveImagePaths } : {}),
+    ...(images ? { images } : {}),
+  };
+}

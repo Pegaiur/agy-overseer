@@ -146,14 +146,16 @@ export function shouldMarkRunDetailStaleAfterMerge(
   return isTerminalRunStatus(listItem.status) && prev.status !== listItem.status;
 }
 
-/** 构造选中 Case 下属活跃 Run 的确定性活动指纹，用于感知任一子 Run 进度推进。 */
+/** 构造选中 Case / 持久 Worker 关联在途及未停稳 Run 的确定性活动指纹（含跨房借入 workerInstanceId）。 */
 export function buildActiveCaseRunsFingerprint(
   runs: readonly BoardRunProjection[],
   caseId: string,
 ): string {
   const activeEntries: Array<readonly [string, string, string, string]> = [];
   for (const r of runs) {
-    if (r.caseId !== caseId || isTerminalRunStatus(r.status)) continue;
+    if (r.caseId !== caseId && r.workerInstanceId !== caseId) continue;
+    const isUnresolvedUnknown = r.status === 'unknown' && !r.releasedAt;
+    if (isTerminalRunStatus(r.status) && !isUnresolvedUnknown) continue;
     activeEntries.push([r.runId, r.status, r.updatedAt, r.activityText ?? '']);
   }
   if (activeEntries.length === 0) return '';

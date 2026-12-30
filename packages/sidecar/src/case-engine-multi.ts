@@ -1,13 +1,9 @@
-// packages/sidecar/src/case-engine-multi.ts — CaseEngine 多代理启动、恢复预留、结算推进与停稳后交接编排
+// packages/sidecar/src/case-engine-multi.ts — CaseEngine 多代理启动、结算推进与轮内子 Run 回调编排
 
 import {
-  ContractError,
-  ERROR_CODES,
-  buildProtocolExitFact,
   isActiveRunStatus,
   type DriverRegistryPort,
   type DriverRunOutcomePort,
-  type ProtocolTurnContext,
   type ReviewBasis,
   type RunLiveness,
   type SignalsPort,
@@ -26,11 +22,12 @@ import {
   compilePlanFromCaseDetail,
   extractRunTurnContext,
   parseFullReportOvsrAction,
-  type PendingHandoverPlan,
 } from './case-advance.ts';
 import {
+  buildInlinePeerFilteredTurnSpec,
   compileStoredRunTurnSpec,
   resolveRunDeadlineAt,
+  resolveStoredRunLaunchOverrides,
   resolveStoredRunLaunchWorkspace,
 } from './case-launch-context.ts';
 import {
@@ -38,25 +35,19 @@ import {
   resolveRunThreadTitle,
   type LaunchRunRequest,
 } from './dispatch-parse.ts';
-import {
-  REPORT_PREVIEW_LIMIT,
-  SUMMARY_PREVIEW_LIMIT,
-  buildSettlementSignalTasks,
-  truncateText,
-  writeDoneSignalSafe,
-} from './engine-helpers.ts';
+import { buildSettlementSignalTasks } from './engine-helpers.ts';
 import type { SidecarDiagnosticRecorder } from './diagnostics-ring.ts';
-import { assertHandoverTargetCapabilities } from './image-delivery-policy.ts';
-import { resolveOutcomeSettlement } from './settlement-diagnostics.ts';
+import {
+  resolveOutcomeSettlement,
+  resolveSettlementPreviews,
+} from './settlement-diagnostics.ts';
 import {
   executeSettlementWithGuard,
   type UnresolvedSettlementFaultTracker,
 } from './settlement-guard.ts';
 import type { PeerInlineHub } from './peer-inline.ts';
-import { prepareReservationSessionAndKeys } from './session-wiring.ts';
 
 export {
-  buildReserveInputForResumePlan,
   findPreviousEffectiveFrozenDelivery,
   isStoredRunInReworkStage,
 } from './case-engine-resume.ts';
@@ -127,6 +118,7 @@ export function buildLaunchRequestForStoredRun(params: {
     overrideDeadlineMs: params.runDeadlineMs,
   });
 
+  const inlineTurnSpec = buildInlinePeerFilteredTurnSpec(plan, turnSpec);
   const peerPrep = isInlineChild
     ? { inlinePeerActive: false, allowedTargets: [] as readonly string[] }
     : peerInline.prepareForParentRun({
@@ -136,71 +128,20 @@ export function buildLaunchRequestForStoredRun(params: {
         plan,
         member,
         turnContext: tc,
-        turnSpec,
+        turnSpec: inlineTurnSpec,
         workspaceId: runDetail.workspaceId,
         deadlineAt,
       });
 
-  const cfgSourceRunId =
-    typeof caseDetail.config['sourceRunId'] === 'string' && caseDetail.config['sourceRunId'].length > 0
-      ? (caseDetail.config['sourceRunId'] as string)
-      : undefined;
-  const cfgSourceMode =
-    caseDetail.config['sourceMode'] === 'changes' || caseDetail.config['sourceMode'] === 'default'
-      ? (caseDetail.config['sourceMode'] as 'default' | 'changes')
-      : undefined;
-
-  const firstInput = caseDetail.template === 'single' ? firstRunInputRaw : {};
-  const optMetaStr = (key: string): string | undefined => {
-    const fromRun = runDetail.input[key];
-    if (typeof fromRun === 'string' && fromRun.length > 0) return fromRun;
-    const fromRaw = rawMemberObj[key];
-    if (typeof fromRaw === 'string' && fromRaw.length > 0) return fromRaw;
-    const fromFirst = firstInput[key];
-    if (typeof fromFirst === 'string' && fromFirst.length > 0) return fromFirst;
-    return undefined;
-  };
-  const resolvedEphemeral =
-    turnSpec.sessionLifespan === 'ephemeral'
-      ? ('ephemeral' as const)
-      : ((optMetaStr('ephemeralTriState') as LaunchRunRequest['ephemeralTriState'] | undefined) ??
-          member.ephemeralTriState);
-  const resolvedKeepSessionDir =
-    typeof rawMemberObj['keepSessionDir'] === 'boolean'
-      ? (rawMemberObj['keepSessionDir'] as boolean)
-      : typeof firstInput['keepSessionDir'] === 'boolean'
-        ? (firstInput['keepSessionDir'] as boolean)
-        : undefined;
-  const resolvedSourceRunId = cfgSourceRunId ?? optMetaStr('sourceRunId');
-  const resolvedSourceMode =
-    cfgSourceMode ??
-    (optMetaStr('sourceMode') === 'changes' || optMetaStr('sourceMode') === 'default'
-      ? (optMetaStr('sourceMode') as 'default' | 'changes')
-      : undefined);
-
-  const isStandbySingle =
-    caseDetail.template === 'single' && caseDetail.config['retention'] === 'standby';
-  const runOwnThreadId =
-    typeof runDetail.input['threadId'] === 'string' && runDetail.input['threadId'].trim().length > 0
-      ? runDetail.input['threadId'].trim()
-      : caseDetail.template === 'single' && !isStandbySingle
-        ? optMetaStr('threadId')
-        : undefined;
-  const resolvedWorkerId =
-    (typeof runDetail.execution['workerId'] === 'string' && runDetail.execution['workerId'].length > 0
-      ? (runDetail.execution['workerId'] as string)
-      : undefined) ??
-    (typeof rawMemberObj['workerId'] === 'string' && rawMemberObj['workerId'].length > 0
-      ? (rawMemberObj['workerId'] as string)
-      : undefined) ??
-    member.workerId;
-  const resolvedMemoryScope =
-    (typeof runDetail.input['memoryScope'] === 'string' ? (runDetail.input['memoryScope'] as string) : undefined) ??
-    (typeof runDetail.execution['memoryScope'] === 'string' ? (runDetail.execution['memoryScope'] as string) : undefined) ??
-    (typeof rawMemberObj['memoryScope'] === 'string' ? (rawMemberObj['memoryScope'] as string) : undefined) ??
-    member.memoryScope;
-  const resolvedHermesHome =
-    optMetaStr('hermesHome') ?? member.hermesHome;
+  const ov = resolveStoredRunLaunchOverrides({
+    caseDetail,
+    runDetail,
+    member,
+    rawMemberObj,
+    firstRunInput: firstRunInputRaw,
+    turnSpec,
+    isInlineChild,
+  });
   const isBlindTurn = turnSpec.blindIsolated || runDetail.input['independentBlind'] === true;
   const threadTitle = resolveRunThreadTitle({
     caseTitle: caseDetail.title,
@@ -222,20 +163,22 @@ export function buildLaunchRequestForStoredRun(params: {
     adapter: runDetail.adapter,
     purpose: runDetail.purpose,
     access: runDetail.access,
-    brief: caseDetail.brief,
-    ephemeralTriState: resolvedEphemeral,
+    brief: ov.effectiveBrief,
+    ephemeralTriState: ov.ephemeralTriState,
     cwd,
     cwdRel,
     sessionKey: runDetail.sessionKey ?? undefined,
     memoryKey: runDetail.memoryKey ?? undefined,
-    ...(resolvedWorkerId ? { workerId: resolvedWorkerId } : {}),
-    ...(resolvedMemoryScope !== undefined ? { memoryScope: resolvedMemoryScope } : {}),
-    ...(resolvedHermesHome ? { hermesHome: resolvedHermesHome } : {}),
+    ...(ov.workerId ? { workerId: ov.workerId } : {}),
+    ...(ov.v6Identity.workerInstanceId ? { workerInstanceId: ov.v6Identity.workerInstanceId } : {}),
+    ...(ov.effectiveMemberSlot !== undefined ? { memberSlot: ov.effectiveMemberSlot } : {}),
+    ...(ov.memoryScope !== undefined ? { memoryScope: ov.memoryScope } : {}),
+    ...(ov.hermesHome ? { hermesHome: ov.hermesHome } : {}),
     ...(runDetail.input['independentBlind'] === true || forceIndependentSession
       ? { independentBlind: true }
       : {}),
     ...(launchWs.checkoutKey ? { checkoutKey: launchWs.checkoutKey } : {}),
-    ...(runOwnThreadId ? { threadId: runOwnThreadId } : {}),
+    ...(ov.threadId ? { threadId: ov.threadId } : {}),
     ...(fallbackProjectName ? { fallbackProjectName } : {}),
     ...(threadTitle ? { threadTitle } : {}),
     ...(isBlindTurn ? { threadTitleKind: 'blind_placeholder' as const } : {}),
@@ -245,17 +188,17 @@ export function buildLaunchRequestForStoredRun(params: {
     entryPaths: plan.entryPaths,
     imagePaths: plan.imagePaths,
     scope: plan.scope,
-    ...(resolvedSourceRunId ? { sourceRunId: resolvedSourceRunId } : {}),
-    ...(resolvedSourceMode ? { sourceMode: resolvedSourceMode } : {}),
+    ...(ov.sourceRunId ? { sourceRunId: ov.sourceRunId } : {}),
+    ...(ov.sourceMode ? { sourceMode: ov.sourceMode } : {}),
     worktree,
     reuseWorktree,
     expectedLockedCheckout,
-    resumeSessionId: forceIndependentSession ? undefined : (member.resumeSessionId ?? optMetaStr('resumeSessionId')),
-    sessionId: forceIndependentSession ? undefined : (member.sessionId ?? optMetaStr('sessionId')),
-    ...(resolvedKeepSessionDir !== undefined ? { keepSessionDir: resolvedKeepSessionDir } : {}),
-    model: member.model ?? optMetaStr('model'),
-    thoughtLevel: member.thoughtLevel ?? optMetaStr('thoughtLevel'),
-    mode: member.mode ?? optMetaStr('mode'),
+    resumeSessionId: ov.resumeSessionId,
+    sessionId: ov.sessionId,
+    ...(ov.keepSessionDir !== undefined ? { keepSessionDir: ov.keepSessionDir } : {}),
+    model: ov.model,
+    thoughtLevel: ov.thoughtLevel,
+    mode: ov.mode,
     ...(typeof runDetail.input['directivePostId'] === 'number' &&
     Number.isSafeInteger(runDetail.input['directivePostId']) &&
     runDetail.input['directivePostId'] >= 1
@@ -293,7 +236,7 @@ export async function emitMultiSettlementSignals(
 }
 
 /**
- * 多代理 Run 终态结算与推进编排（单外层事务 + SAVEPOINT + 停稳后 handover 复核 + 轮内子 Run 回调）。
+ * 多代理 Run 终态结算与推进编排（单外层事务 + SAVEPOINT + 轮内子 Run 回调）。
  */
 export async function settleMultiMemberRun(params: {
   readonly req: LaunchRunRequest;
@@ -317,7 +260,6 @@ export async function settleMultiMemberRun(params: {
   readonly worktreesDir?: string;
   readonly isStoppedDuringSettlement: () => boolean;
   readonly isCaseStoppedOrFrozen: (runId: string) => boolean;
-  readonly pendingHandoverByCase?: Map<string, Set<string>>;
   readonly onCaseClosed?: (caseId: string) => void;
   readonly enqueueRunOp: <T>(runId: string, op: () => Promise<T> | T) => Promise<T>;
   readonly trackSignal: (p: Promise<unknown>) => void;
@@ -330,7 +272,6 @@ export async function settleMultiMemberRun(params: {
     req,
     instanceId,
     store,
-    drivers,
     signals,
     peerInline,
     outcome,
@@ -348,7 +289,6 @@ export async function settleMultiMemberRun(params: {
     worktreesDir,
     isStoppedDuringSettlement,
     isCaseStoppedOrFrozen,
-    pendingHandoverByCase,
     onCaseClosed,
     enqueueRunOp,
     trackSignal,
@@ -358,13 +298,15 @@ export async function settleMultiMemberRun(params: {
     settlementRetryBackoffMs,
   } = params;
 
-  const summary = truncateText(outcome.summary ?? rawReport, SUMMARY_PREVIEW_LIMIT);
-  const preview = truncateText(outcome.preview ?? rawReport ?? outcome.summary, REPORT_PREVIEW_LIMIT);
+  const { summary, preview } = resolveSettlementPreviews({
+    summary: outcome.summary,
+    preview: outcome.preview,
+    rawReport,
+  });
 
   let knownInlineParentRunId: string | null = null;
   const guardRes = await executeSettlementWithGuard<{
     readonly settled: SettleAndAdvanceResult;
-    readonly pendingHandover: PendingHandoverPlan | null;
     readonly inlineParentRunId: string | null;
   } | null>({
     runId: req.runId,
@@ -399,7 +341,6 @@ export async function settleMultiMemberRun(params: {
       });
       if (!caseDetail) return null;
 
-      const handoverSlot: { plan: PendingHandoverPlan | null } = { plan: null };
       let attemptInlineParentRunId: string | null = null;
       const isInlineChildRun = runDetail.input['inlinePeerAsk'] === true;
       if (isInlineChildRun && typeof runDetail.input['parentRunId'] === 'string') {
@@ -487,20 +428,6 @@ export async function settleMultiMemberRun(params: {
         preview,
         artifactPath,
         worktreesDir,
-        hasPendingHandover: pendingHandoverByCase
-          ? (cid, excludeRunId) => {
-              const set = pendingHandoverByCase.get(cid);
-              if (!set || set.size === 0) return false;
-              for (const id of set) {
-                if (id !== excludeRunId) return true;
-              }
-              return false;
-            }
-          : undefined,
-        // 仅记录本次尝试局部候选，严禁在事务提交前污染共享内存 pendingHandoverByCase
-        onPendingHandover: (ho) => {
-          handoverSlot.plan = ho;
-        },
       });
 
       const res = store.settleRunAndAdvanceWithSavepoint({
@@ -521,29 +448,8 @@ export async function settleMultiMemberRun(params: {
         injectSavepointError: req.injectSavepointError,
       });
 
-      // 仅在 Store 提交成功返回后的同一同步调用栈内登记 pendingHandoverByCase（早于 enqueueRunOp 让出执行权）
-      let committedHandover: PendingHandoverPlan | null = null;
-      const candidateHandover = handoverSlot.plan;
-      if (
-        candidateHandover !== null &&
-        !res.idempotentReplay &&
-        res.runStatus === 'completed' &&
-        res.caseState === 'running'
-      ) {
-        committedHandover = candidateHandover;
-        if (pendingHandoverByCase) {
-          let set = pendingHandoverByCase.get(committedHandover.caseId);
-          if (!set) {
-            set = new Set<string>();
-            pendingHandoverByCase.set(committedHandover.caseId, set);
-          }
-          set.add(committedHandover.fromRunId);
-        }
-      }
-
       return {
         settled: res,
-        pendingHandover: committedHandover,
         inlineParentRunId: attemptInlineParentRunId,
       };
     },
@@ -560,7 +466,7 @@ export async function settleMultiMemberRun(params: {
     return;
   }
 
-  const { settled, pendingHandover, inlineParentRunId } = guardRes.value;
+  const { settled, inlineParentRunId } = guardRes.value;
 
   // 若为轮内 peer-ask 子 Run，立即通知等待者（绝不推进 Case；统一使用最终有效结算状态与原因）
   if (inlineParentRunId) {
@@ -576,210 +482,14 @@ export async function settleMultiMemberRun(params: {
     peerInline.cleanupParent(req.runId);
   }
 
-  // handover 停稳后复核与原子移交（紧接前任释放同步执行、含目标驱动 capability 预检；finally 清理 pendingHandover 占位防同侪假判 partial_failure）
-  let handoverReservedRunIds: readonly string[] = [];
-  let handoverWaited = false;
-  if (pendingHandover) {
-    const ho: PendingHandoverPlan = pendingHandover;
-    try {
-      if (settled.runStatus === 'completed' && settled.caseState === 'running') {
-        const transitionBlockedHandover = (
-          exitClass: 'interrupted' | 'needs_ruling' | 'fault',
-          reason: string,
-        ): void => {
-          const tr = store.transitionIdleCaseToWaiting({
-            caseId: ho.caseId,
-            segment: ho.segment,
-            sourceTag: 'handover_blocked',
-            exitFact: buildProtocolExitFact({
-              class: exitClass,
-              reason,
-              anchor: {
-                stage: ho.stage,
-                ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
-                sourceRunId: ho.fromRunId,
-              },
-            }),
-          });
-          if (tr.transitioned) handoverWaited = true;
-        };
-
-        if (isCaseStoppedOrFrozen(ho.fromRunId)) {
-          transitionBlockedHandover('interrupted', 'case_stopped');
-        } else {
-          const latestCase = store.queryCaseStatus(ho.caseId);
-          if (!latestCase || latestCase.state !== 'running' || latestCase.segment !== ho.segment) {
-            // Case 已非当前 running 段，不再交接
-          } else if (latestCase.unresolvedRunIds.length > 0) {
-            transitionBlockedHandover('fault', 'unresolved_runs');
-          } else {
-            try {
-              const hoCaseDetail = store.queryCaseDetailAllPosts(ho.caseId, { viewer: 'internal_gather' })!;
-              // handover 目标驱动能力复核（保留可用性与 worktree 写能力强检；图片按目标实探能力剥离披露，不再整单拒收）
-              const wsCfg = hoCaseDetail.config['workspace'] as Record<string, unknown> | undefined;
-              const wsMode = typeof wsCfg?.['mode'] === 'string' ? wsCfg['mode'] : undefined;
-              const wsRow = ho.workspaceId ? store.queryWorkspace(ho.workspaceId) : null;
-              const needsWorktree =
-                ho.access === 'write' &&
-                (wsMode === 'worktree' || (wsMode === 'reuse' && wsRow?.kind === 'worktree') || wsRow?.kind === 'worktree');
-              await assertHandoverTargetCapabilities({
-                adapter: ho.toMember.adapter,
-                memberId: ho.toMember.id,
-                needsWorktree,
-                drivers,
-              });
-
-              const hoTc: ProtocolTurnContext = {
-                stage: ho.stage,
-                via: 'handover',
-                originRunId: ho.fromRunId,
-                ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
-                ...(ho.round !== undefined ? { round: ho.round } : {}),
-                ...(ho.originSolicitPostId ? { solicitPostId: ho.originSolicitPostId } : {}),
-              };
-              const hoOriginSolicit = ho.originSolicitPostId
-                ? hoCaseDetail.posts.find((p) => p.id === ho.originSolicitPostId)
-                : undefined;
-              const hoOriginBlind =
-                hoOriginSolicit && typeof hoOriginSolicit.payload['independentReview'] === 'boolean'
-                  ? hoOriginSolicit.payload['independentReview'] === true
-                  : false;
-              const hoTriggerPayload = {
-                kind: 'handover',
-                nextStep: ho.nextStep,
-                ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
-                stage: ho.stage,
-                independentReview: hoOriginBlind,
-                ...(ho.cycle !== undefined ? { cycle: ho.cycle } : {}),
-                ...(ho.round !== undefined ? { round: ho.round } : {}),
-                ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
-              };
-              const hoPrep = prepareReservationSessionAndKeys({
-                store,
-                caseDetail: hoCaseDetail,
-                member: ho.toMember,
-                access: ho.access,
-                purpose: ho.purpose,
-                turnContext: hoTc,
-                independentBlind: hoOriginBlind,
-                triggerPostPayload: hoTriggerPayload,
-                worktreesDir,
-                baseInputPayload: {
-                  nextStep: ho.nextStep,
-                  ...(ho.refs && ho.refs.length > 0 ? { refs: [...ho.refs] } : {}),
-                  originMemberId: ho.fromMemberId,
-                  ...(ho.originSolicitPostId ? { originSolicitPostId: ho.originSolicitPostId } : {}),
-                },
-              });
-              const reserved = store.reserveCaseRuns({
-                caseId: ho.caseId,
-                segment: ho.segment,
-                instanceId,
-                kind: 'handover',
-                stage: ho.stage,
-                cycle: ho.cycle,
-                requirePredecessorSettledRunId: ho.fromRunId,
-                triggerPost: {
-                  kind: 'question',
-                  fromMember: ho.fromMemberId,
-                  toMembers: [ho.toMember.id],
-                  refPostId: ho.originSolicitPostId ?? null,
-                  sourceRunId: ho.fromRunId,
-                  payload: hoTriggerPayload,
-                },
-                runs: [
-                  {
-                    runId: hoPrep.runId,
-                    memberId: ho.toMember.id,
-                    adapter: ho.toMember.adapter,
-                    purpose: ho.purpose,
-                    access: ho.access,
-                    workspaceId: ho.workspaceId,
-                    sessionKey: hoPrep.sessionKey,
-                    pendingThreadId: hoPrep.pendingThreadId,
-                    memoryKey: hoPrep.memoryKey,
-                    inputPayload: hoPrep.inputPayload,
-                    initialBinding: hoPrep.initialBinding,
-                    turnContext: hoTc,
-                  },
-                ],
-              });
-              if (reserved.ok) {
-                handoverReservedRunIds = reserved.reservedRunIds;
-              } else if (reserved.caseState === 'waiting') {
-                handoverWaited = true;
-              }
-            } catch (err) {
-              const reason = err instanceof ContractError && err.reason ? err.reason : 'handover_rejected';
-              const exitClass =
-                reason === 'blind_review_pending' || reason === 'budget_exhausted'
-                  ? 'needs_ruling'
-                  : 'fault';
-              const curDetail = store.queryCaseDetailAllPosts(ho.caseId, {
-                viewer: 'internal_gather',
-              });
-              const curSolicit = curDetail?.posts.find(
-                (p) => p.id === (ho.originSolicitPostId ?? curDetail.currentQ),
-              );
-              const isCurConsultBlind =
-                curSolicit && typeof curSolicit.payload['independentReview'] === 'boolean'
-                  ? curSolicit.payload['independentReview'] === true
-                  : curDetail?.config['independentReview'] === true;
-              const hasActiveSiblings =
-                curDetail?.template === 'consult' &&
-                !isCurConsultBlind &&
-                curDetail.runs.some(
-                  (r) =>
-                    r.runId !== ho.fromRunId &&
-                    r.segment === ho.segment &&
-                    isActiveRunStatus(r.status),
-                );
-              if (hasActiveSiblings) {
-                store.recordDeferredPeerFailure({
-                  caseId: ho.caseId,
-                  segment: ho.segment,
-                  solicitPostId: ho.originSolicitPostId,
-                  reason,
-                  sourceRunId: ho.fromRunId,
-                });
-              } else {
-                transitionBlockedHandover(exitClass, reason);
-              }
-            }
-          }
-        }
-      }
-    } finally {
-      if (pendingHandoverByCase) {
-        const set = pendingHandoverByCase.get(ho.caseId);
-        set?.delete(ho.fromRunId);
-        if (set && set.size === 0) pendingHandoverByCase.delete(ho.caseId);
-      }
-    }
-  }
-
   if (settled.caseState === 'closed') {
     onCaseClosed?.(settled.caseId);
   }
 
   await emitMultiSettlementSignals(signals, settled, req.segment, trackSignal, onDiagnostic);
-  if (handoverWaited) {
-    const sig = writeDoneSignalSafe(
-      signals,
-      `${req.caseId}.s${req.segment}`,
-      {
-        v: 1,
-        runId: req.runId,
-        status: 'standby',
-        endedAt: new Date().toISOString(),
-      },
-      onDiagnostic,
-    );
-    trackSignal(sig);
-  }
 
-  // 拉起 SAVEPOINT 内或 handover 原子预留的后继 Run
-  for (const nextRunId of [...settled.reservedRunIds, ...handoverReservedRunIds]) {
+  // 拉起 SAVEPOINT 内原子预留的后继 Run
+  for (const nextRunId of settled.reservedRunIds) {
     launchStoredRun(nextRunId);
   }
 }

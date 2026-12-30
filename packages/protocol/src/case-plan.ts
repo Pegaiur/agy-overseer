@@ -16,12 +16,6 @@ import {
   normalizeValidatedSources,
   serializeSourcesForCanonicalIntent,
 } from './sources.ts';
-import {
-  STANDBY_DEFAULT_MAX_RUNS,
-  assertOptionalCaseRetention,
-  validateStandbyEligibility,
-} from './standby-policy.ts';
-import type { CaseRetention } from './turn-spec-types.ts';
 import { assertClosedKeys, compileCaseMembers } from './case-plan-members.ts';
 import {
   ALLOWED_CASE_START_KEYS,
@@ -149,25 +143,7 @@ export function compileCasePlan(
     );
   }
 
-  const rawRetention = readConfigOrTop<unknown>(configObj, inputObj, 'retention');
-  const retention: CaseRetention = assertOptionalCaseRetention(rawRetention) ?? 'close';
-  if (
-    rawInput.retention !== undefined &&
-    configObj &&
-    Object.prototype.hasOwnProperty.call(configObj, 'retention') &&
-    configObj['retention'] !== undefined &&
-    rawInput.retention !== configObj['retention']
-  ) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      '顶层 retention 与 config.retention 冲突，请仅传一处或保持一致。',
-      { reason: 'conflicting_retention' },
-    );
-  }
-
-  const defaultMaxRuns =
-    template === 'single' && retention === 'standby' ? STANDBY_DEFAULT_MAX_RUNS : defaults.maxRuns;
-  const maxRuns = readConfigOrTop<number>(configObj, inputObj, 'maxRuns') ?? defaultMaxRuns;
+  const maxRuns = readConfigOrTop<number>(configObj, inputObj, 'maxRuns') ?? defaults.maxRuns;
   // 历史库读取（strict=false）与同号幂等重放（allowLegacyMaxRuns=true）保留历史 65..100 原预算，禁静默截断；新建严格限制 1..64
   const maxAllowedRuns =
     !strict || options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
@@ -303,24 +279,6 @@ export function compileCasePlan(
   }
 
   const compiledMembers = compileCaseMembers({ template, rawMembers: rawInput.members, peerMode, independentReview, strict });
-  if (strict && retention === 'standby') {
-    const sole = compiledMembers.members[0];
-    const topPurpose =
-      typeof rawInput.purpose === 'string' && rawInput.purpose.trim().length > 0
-        ? rawInput.purpose.trim()
-        : undefined;
-    validateStandbyEligibility({
-      retention,
-      template,
-      memberCount: compiledMembers.members.length,
-      purpose: topPurpose === 'implement' ? 'implement' : (sole?.purpose ?? topPurpose),
-      access: sole?.access,
-      workspaceMode,
-      adapter: sole?.adapter,
-      ephemeral:
-        topEphemeral === 'ephemeral' || sole?.ephemeralTriState === 'ephemeral',
-    });
-  }
   const codexDefaultEphemeral = readConfigOrTop<boolean>(configObj, inputObj, 'codexDefaultEphemeral') === true;
   const legacyPauseAfterRework = template === 'review_loop' && protocolVersion < 1;
 
@@ -328,7 +286,6 @@ export function compileCasePlan(
     action: 'start',
     protocolVersion,
     template,
-    ...(retention !== 'close' ? { retention } : {}),
     brief,
     maxRuns,
     maxReworks,
@@ -350,7 +307,7 @@ export function compileCasePlan(
     ephemeralTriState: topEphemeral,
     members: compiledMembers.members.map((m) => ({
       id: m.id, role: m.role, workerId: m.workerId, adapter: m.adapter, purpose: m.purpose, access: m.access,
-      inlinePeer: m.inlinePeer, canAsk: m.canAsk, canHandover: m.canHandover, ephemeralTriState: m.ephemeralTriState,
+      inlinePeer: m.inlinePeer, canAsk: m.canAsk, ephemeralTriState: m.ephemeralTriState,
       ...(m.model ? { model: m.model } : {}),
       ...(m.thoughtLevel ? { thoughtLevel: m.thoughtLevel } : {}),
       ...(m.mode ? { mode: m.mode } : {}),
@@ -374,7 +331,6 @@ export function compileCasePlan(
     brief,
     title,
     ...compiledMembers,
-    retention,
     maxRuns,
     maxReworks,
     startMode,

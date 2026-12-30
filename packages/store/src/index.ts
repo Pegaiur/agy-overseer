@@ -49,7 +49,6 @@ import {
   type FreezeCaseSourcesInput,
 } from './source-freeze.ts';
 import type { StoreHandle } from './store-handle.ts';
-import { loadSelfOnlyResumeContext } from './writes-resume-self-only.ts';
 import {
   EXPECTED_INDEXES,
   EXPECTED_TABLES,
@@ -89,10 +88,48 @@ import {
 } from './writes-control.ts';
 import {
   closeCaseTx,
-  pauseCaseTx,
   type CloseCaseInput,
-  type PauseCaseInput,
 } from './writes-case-control.ts';
+import {
+  acquireWorkerLeaseInTx,
+  assertWorkerPhysicallyFreeInTx,
+  buildWorkerCandidateCaseIds,
+  buildWorkerExecutionJson,
+  continueWorkerDispatchTx,
+  createWorkerDispatchTx,
+  loadV6WorkerRowInTx,
+  queryWorkerUnreleasedRunsInTx,
+  releaseAllRoomWorkerLeasesInTx,
+  releaseWorkerLeaseInTx,
+  retireWorkerTx,
+  type AcquiredWorkerLeaseInfo,
+  type ContinueWorkerDispatchInput,
+  type CreateWorkerDispatchInput,
+  type RetireWorkerInput,
+  type RetireWorkerResult,
+  type SlotCallerOverrides,
+  type V6WorkerRow,
+  type WorkerDispatchResult,
+  type WorkerUnreleasedScan,
+} from './writes-worker.ts';
+import {
+  openV6RoomTx,
+  stepV6RoomTx,
+  type OpenV6RoomInput,
+  type OpenV6RoomResult,
+  type StepV6RoomInput,
+  type StepV6RoomResult,
+  type V6RoomMemberInput,
+} from './writes-case-step.ts';
+import {
+  WORKERS_VIEW_DEFAULT_LIMIT,
+  WORKERS_VIEW_MAX_LIMIT,
+  queryWorkerRunHistoryRead,
+  queryWorkersViewRead,
+  type QueryWorkersViewOptions,
+  type WorkerRunHistoryEntry,
+  type WorkersViewResult,
+} from './queries-workers.ts';
 import {
   publishBroadcastAndReserveTx,
   startMultiMemberCaseTx,
@@ -110,11 +147,6 @@ import {
   type SettleAndAdvanceInput,
   type SettleAndAdvanceResult,
 } from './writes-advance.ts';
-import {
-  resumeCaseTx,
-  type ResumeCaseInput,
-  type ResumeCaseResult,
-} from './writes-resume.ts';
 import {
   reserveCaseRunsTx,
   reserveInlinePeerAskTx,
@@ -183,11 +215,6 @@ import {
   type QueryCaseListOptions,
   type QueryListRunsOptions,
 } from './queries-views.ts';
-import {
-  MAX_STANDBY_SEATS,
-  queryStandbySeatsRead,
-  type StandbySeatSummary,
-} from './queries-standby.ts';
 import {
   BOARD_ARTIFACT_DEFAULT_LIMIT,
   BOARD_ARTIFACT_MAX_LIMIT,
@@ -290,23 +317,39 @@ export {
   FULL_DEFAULT_LIMIT,
   LIST_MAX_LIMIT,
   STORE_SCHEMA_VERSION,
+  WORKERS_VIEW_DEFAULT_LIMIT,
+  WORKERS_VIEW_MAX_LIMIT,
   acquireLegacySidecarLockGuard,
+  acquireWorkerLeaseInTx,
   acquireWorkspaceWriteLock,
   assertNoActiveLegacySidecarLock,
+  assertWorkerPhysicallyFreeInTx,
   assertWriteLockAvailable,
   buildBlindVisibilityContext,
   buildGatherBroadcastPayload,
+  buildWorkerCandidateCaseIds,
+  buildWorkerExecutionJson,
   checkRunEligibleForWorkerSource,
   checkSessionAndMemoryConflicts,
+  continueWorkerDispatchTx,
+  createWorkerDispatchTx,
   freezeCaseSourcesRead,
   hasActiveDirectRunForSolicit,
   isDirectSolicitAttemptRunRow,
   isIsolatedBlindSeedBinding,
   isPostVisibleToWorker,
   loadAndBuildGatherBroadcastForSolicit,
-  loadSelfOnlyResumeContext,
+  loadV6WorkerRowInTx,
+  openV6RoomTx,
   publishBlindSolicitInTx,
+  queryWorkerRunHistoryRead,
+  queryWorkerUnreleasedRunsInTx,
+  queryWorkersViewRead,
+  releaseAllRoomWorkerLeasesInTx,
+  releaseWorkerLeaseInTx,
+  retireWorkerTx,
   selectLatestRepliesForSolicit,
+  stepV6RoomTx,
   computeBoardFilterHash,
   consumeReturnHold,
   decodeAndVerifyBoardCursor,
@@ -320,7 +363,6 @@ export {
   isTransientSqliteBusyError,
   listBoardRead,
   listBoardWorkspacesRead,
-  MAX_STANDBY_SEATS,
   mapBoardWorkspaceRow,
   normalizeDeliveryPayloadOnRead,
   normalizeMemoryResourceKey,
@@ -335,7 +377,6 @@ export {
   queryBoardArtifactSliceRead,
   queryBoardCaseDetailRead,
   queryBoardRunDetailRead,
-  queryStandbySeatsRead,
   refundReturnHold,
   reserveReturnHold,
   resolveAuthorizedArtifactPath,
@@ -352,6 +393,7 @@ export {
 
 export type {
   AcquireWorkspaceWriteLockInput,
+  AcquiredWorkerLeaseInfo,
   AdvanceBroadcastSpec,
   AdvancePlanOutcome,
   AdvanceReservationPlan,
@@ -368,6 +410,8 @@ export type {
   CommitSettlementInput,
   CompactCaseListItem,
   CompactRunListItem,
+  ContinueWorkerDispatchInput,
+  CreateWorkerDispatchInput,
   FinalizeStopInput,
   FreezeCaseSourcesInput,
   FullRunListItem,
@@ -380,7 +424,8 @@ export type {
   ListBoardResult,
   ListCasesOptions,
   ListRunsOptions,
-  PauseCaseInput,
+  OpenV6RoomInput,
+  OpenV6RoomResult,
   PostView,
   ProjectBoardRunOptions,
   ProjectSummaryView,
@@ -390,6 +435,7 @@ export type {
   QueryArtifactViewResult,
   QueryCaseListOptions,
   QueryListRunsOptions,
+  QueryWorkersViewOptions,
   ReleaseRunInput,
   ReleaseRunResult,
   ReplyCandidateLike,
@@ -401,22 +447,30 @@ export type {
   ReserveRunSpec,
   ReserveStopInput,
   ReserveStopResult,
-  ResumeCaseInput,
-  ResumeCaseResult,
+  RetireWorkerInput,
+  RetireWorkerResult,
   ReturnHoldsMap,
   RunDetailView,
   RunStatusView,
   SelectedGatherBroadcast,
   SettleAndAdvanceInput,
   SettleAndAdvanceResult,
-  StandbySeatSummary,
+  SlotCallerOverrides,
   StartCaseInput,
   StartMultiCaseInput,
   StartMultiCaseResult,
+  StepV6RoomInput,
+  StepV6RoomResult,
   StoreHandle,
   TransitionIdleCaseToWaitingInput,
+  V6RoomMemberInput,
+  V6WorkerRow,
   VisibilityViewer,
+  WorkerDispatchResult,
+  WorkerRunHistoryEntry,
   WorkerSourceEligibility,
+  WorkerUnreleasedScan,
+  WorkersViewResult,
   WorkspaceView,
   WorkspaceWriteLockTarget,
   WorktreeRetentionVerifier,
@@ -516,17 +570,26 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     releaseRun(input: ReleaseRunInput): ReleaseRunResult {
       return releaseRunTx(db, input);
     },
-    pauseCase(input: PauseCaseInput): StoreCaseControlPortResult {
-      return pauseCaseTx(db, input);
-    },
     closeCase(input: CloseCaseInput) {
       return closeCaseTx(db, input);
     },
     startMultiMemberCase(input: StartMultiCaseInput): StartMultiCaseResult {
       return startMultiMemberCaseTx(db, input);
     },
-    resumeCase(input: ResumeCaseInput): ResumeCaseResult {
-      return resumeCaseTx(db, input);
+    createWorkerDispatch(input: CreateWorkerDispatchInput): WorkerDispatchResult {
+      return createWorkerDispatchTx(db, input);
+    },
+    continueWorkerDispatch(input: ContinueWorkerDispatchInput): WorkerDispatchResult {
+      return continueWorkerDispatchTx(db, input);
+    },
+    retireWorker(input: RetireWorkerInput): RetireWorkerResult {
+      return retireWorkerTx(db, input);
+    },
+    openV6Room(input: OpenV6RoomInput): OpenV6RoomResult {
+      return openV6RoomTx(db, input);
+    },
+    stepV6Room(input: StepV6RoomInput): StepV6RoomResult {
+      return stepV6RoomTx(db, input);
     },
     reserveCaseRuns(input: ReserveCaseRunsInput): ReserveCaseRunsResult {
       return reserveCaseRunsTx(db, input);
@@ -609,6 +672,15 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
     queryProjectsView(options?: Parameters<typeof queryProjectsView>[1]) {
       return queryProjectsView(db, options);
     },
+    queryWorkersView(options?: QueryWorkersViewOptions): WorkersViewResult {
+      return queryWorkersViewRead(db, options);
+    },
+    queryWorkerRunHistory(
+      workerId: string,
+      options?: { readonly limit?: number },
+    ): readonly WorkerRunHistoryEntry[] {
+      return queryWorkerRunHistoryRead(db, workerId, options);
+    },
     queryArtifactView(input: QueryArtifactInput): QueryArtifactViewResult {
       return queryArtifactView(db, input);
     },
@@ -627,8 +699,17 @@ export async function openStore(dbPath: string): Promise<StoreHandle> {
       memberIndex: number,
       rosterLength: number,
       adapter?: string,
+      runId?: string,
     ) {
-      return extractExplicitSessionKeyFromStartPost(db, caseId, memberId, memberIndex, rosterLength, adapter);
+      return extractExplicitSessionKeyFromStartPost(
+        db,
+        caseId,
+        memberId,
+        memberIndex,
+        rosterLength,
+        adapter,
+        runId,
+      );
     },
     listRuns(options?: ListRunsOptions): KeysetPage<RunStatusView> {
       return listRunsRead(db, options);

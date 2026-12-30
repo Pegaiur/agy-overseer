@@ -1,4 +1,4 @@
-// scripts/release.ts — 11 文件纯静态插件包发行归档打包与严格 verifyReleaseArchive 校验流水线
+// scripts/release.ts — 13 文件纯静态插件包发行归档打包与严格 verifyReleaseArchive 校验流水线
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -314,7 +314,7 @@ function validateMcpConfigContent(rawText: string, expectedServerName: string): 
 
 /**
  * 单次读盘并严格校验发行 ZIP 与同名 .zip.sha256（完整落实 10 项发行归档与安全门禁），
- * 校验通过后直接返回内存中的精确 11 文件 Buffer 映射（零二次读盘）。
+ * 校验通过后直接返回内存中的精确 ${RELEASE_BUNDLE_FILES.length} 文件 Buffer 映射（零二次读盘）。
  */
 export function verifyAndLoadReleaseArchive(
   options: VerifyReleaseArchiveOptions,
@@ -375,7 +375,7 @@ export function verifyAndLoadReleaseArchive(
     maxTotalBytes: DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES,
   });
 
-  // 3 & 4. 显式拒绝禁止项 + 唯一顶层目录 <pluginName>/ + 精确 11 文件白名单
+  // 3 & 4. 显式拒绝禁止项 + 唯一顶层目录 <pluginName>/ + 精确白名单（RELEASE_BUNDLE_FILES）
   const rootPrefix = `${identity.pluginName}/`;
   const entryMap = new Map<string, ZipExtractedEntry>();
   let totalUncompressedBytes = 0;
@@ -405,7 +405,7 @@ export function verifyAndLoadReleaseArchive(
     const missing = expectedFiles.filter((f) => !entryMap.has(f));
     const extra = actualFiles.filter((f) => !expectedFiles.includes(f as (typeof RELEASE_BUNDLE_FILES)[number]));
     throw new Error(
-      `[release:verify] 归档文件集合与 11 文件白名单不精确相等。缺失：[${missing.join(', ')}]；多余：[${extra.join(', ')}]`,
+      `[release:verify] 归档文件集合与 ${RELEASE_BUNDLE_FILES.length} 文件白名单不精确相等。缺失：[${missing.join(', ')}]；多余：[${extra.join(', ')}]`,
     );
   }
 
@@ -498,7 +498,7 @@ export function verifyReleaseArchive(
 }
 
 /**
- * 构建 11 文件静态包、确定性打包为单卷 ZIP32 与 .zip.sha256，并立即执行 verifyReleaseArchive；
+ * 构建完整纯静态包（RELEASE_BUNDLE_FILES）、确定性打包为单卷 ZIP32 与 .zip.sha256，并立即执行 verifyReleaseArchive；
  * 验包失败立即删除本次生成的 .zip 与 .zip.sha256，finally 始终清理临时暂存目录。
  */
 export async function createReleaseArchive(

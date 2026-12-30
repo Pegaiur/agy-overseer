@@ -1,7 +1,8 @@
 // packages/store/src/board-counts.ts — 看板全局范围计数与同筛选口径分页总数（共享路径/临时轮过滤谓词）
 
 import { collectCaseCandidatePaths, rowMatchesWorkspacePaths } from './board-cursor.ts';
-import type { SqliteDatabaseLike } from './db-types.ts';
+import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
+import { isIsolatedBlindSessionRun } from './legacy-payloads.ts';
 import { resolveRunBindingAndEphemeralOnRead } from './queries-legacy-helpers.ts';
 
 const COUNT_SCAN_BATCH_SIZE = 200 as const;
@@ -29,13 +30,15 @@ export function matchesBoardRunPostFilter(
     if (!okPath) return false;
   }
   if (ctx.threadId) {
-    const { isEphemeral } = resolveRunBindingAndEphemeralOnRead(ctx.db, {
+    const { binding, isEphemeral } = resolveRunBindingAndEphemeralOnRead(ctx.db, {
       case_id: String(row['case_id']),
       adapter: String(row['adapter']),
       input_json: row['input_json'] as string,
       binding_json: row['binding_json'] as string,
     });
-    if (isEphemeral) return false;
+    if (isEphemeral || isIsolatedBlindSessionRun(binding, parseJsonObject(row['input_json'] as string))) {
+      return false;
+    }
   }
   return true;
 }

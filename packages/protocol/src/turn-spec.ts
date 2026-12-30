@@ -21,10 +21,8 @@ import {
 } from './turn-context.ts';
 import type { EphemeralTriState } from './ui.ts';
 import {
-  CASE_RETENTIONS,
   TURN_HISTORY_VISIBILITIES,
   TURN_SESSION_LIFESPANS,
-  type CaseRetention,
   type CompileRunTurnSpecInput,
   type CompiledTurnAllowedActions,
   type CompiledTurnSpec,
@@ -33,10 +31,8 @@ import {
 } from './turn-spec-types.ts';
 
 export {
-  CASE_RETENTIONS,
   TURN_HISTORY_VISIBILITIES,
   TURN_SESSION_LIFESPANS,
-  type CaseRetention,
   type CompileRunTurnSpecInput,
   type CompiledTurnAllowedActions,
   type CompiledTurnSpec,
@@ -82,91 +78,45 @@ function computeReviewReserve(params: {
   return 0;
 }
 
-/** 统一过滤写席合法交接目标：review_loop 写轮仅允许移交给 producers（与结算门禁完全一致）。 */
-function filterHandoverTargetsForTurn(params: {
-  readonly rawTargets: readonly string[];
-  readonly template: CaseTemplate;
-  readonly writesWorkspace: boolean;
-  readonly producers?: readonly string[];
-}): readonly string[] {
-  const { rawTargets, template, writesWorkspace, producers } = params;
-  if (rawTargets.length === 0) return EMPTY_STRINGS;
-  if (writesWorkspace && template === 'review_loop' && producers) {
-    const filtered = rawTargets.filter((id) => producers.includes(id));
-    return filtered.length > 0 ? Object.freeze(filtered) : EMPTY_STRINGS;
-  }
-  return Object.freeze([...rawTargets]);
-}
-
 function resolveAllowedActionsForMember(params: {
-  readonly template: CaseTemplate;
   readonly member?: CompiledCaseMember;
   readonly peerMode: PeerMode;
-  readonly writesWorkspace: boolean;
-  readonly producers?: readonly string[];
   readonly blindIsolated: boolean;
-  readonly isSelfOnly?: boolean;
   readonly isInlineChild: boolean;
   readonly via?: TurnVia;
 }): CompiledTurnAllowedActions {
-  const {
-    template,
-    member,
-    peerMode,
-    writesWorkspace,
-    producers,
-    blindIsolated,
-    isSelfOnly = false,
-    isInlineChild,
-    via,
-  } = params;
+  const { member, peerMode, blindIsolated, isInlineChild, via } = params;
   const isAskReply = isInlineChild || via === 'ask_reply';
-  const isDepth0 = !isAskReply && via !== 'handover';
-  const canCommunicatePeers = isDepth0 && !blindIsolated && !isSelfOnly;
+  const canCommunicatePeers = !isAskReply && !blindIsolated;
   const allowedAskTargets =
     canCommunicatePeers && member && member.canAsk.length > 0
       ? Object.freeze([...member.canAsk])
-      : EMPTY_STRINGS;
-  const allowedHandoverTargets =
-    canCommunicatePeers && member
-      ? filterHandoverTargetsForTurn({
-          rawTargets: member.canHandover,
-          template,
-          writesWorkspace,
-          producers,
-        })
       : EMPTY_STRINGS;
 
   return Object.freeze({
     complete: !isAskReply,
     askHuman: !isInlineChild,
     askPeer: allowedAskTargets.length > 0,
-    handover: allowedHandoverTargets.length > 0,
     inlinePeer:
       canCommunicatePeers &&
       peerMode === 'inline' &&
       Boolean(member?.inlinePeer) &&
       allowedAskTargets.length > 0,
     allowedAskTargets,
-    allowedHandoverTargets,
   });
 }
 
 function resolveInitialAggregateAllowedActions(params: {
   readonly plan: CompiledCasePlan;
   readonly targetMembers: readonly string[];
-  readonly writesWorkspace: boolean;
   readonly blindIsolated: boolean;
 }): CompiledTurnAllowedActions {
-  const { plan, targetMembers, writesWorkspace, blindIsolated } = params;
+  const { plan, targetMembers, blindIsolated } = params;
   if (targetMembers.length === 1) {
     const sole = plan.members.find((m) => m.id === targetMembers[0]);
     return resolveAllowedActionsForMember({
-      template: plan.template,
       member: sole,
       peerMode: plan.peerMode,
-      writesWorkspace,
-      producers: plan.producers,
       blindIsolated,
       isInlineChild: false,
     });
@@ -176,43 +126,28 @@ function resolveInitialAggregateAllowedActions(params: {
       complete: true,
       askHuman: true,
       askPeer: false,
-      handover: false,
       inlinePeer: false,
       allowedAskTargets: EMPTY_STRINGS,
-      allowedHandoverTargets: EMPTY_STRINGS,
     });
   }
   const memberById = new Map(plan.members.map((m) => [m.id, m]));
   const askUnion = new Set<string>();
-  const handoverUnion = new Set<string>();
   let anyInlinePeer = false;
   for (const id of targetMembers) {
     const m = memberById.get(id);
     if (!m) continue;
     for (const t of m.canAsk) askUnion.add(t);
-    for (const t of filterHandoverTargetsForTurn({
-      rawTargets: m.canHandover,
-      template: plan.template,
-      writesWorkspace,
-      producers: plan.producers,
-    })) {
-      handoverUnion.add(t);
-    }
     if (plan.peerMode === 'inline' && m.inlinePeer && m.canAsk.length > 0) {
       anyInlinePeer = true;
     }
   }
   const allowedAskTargets = askUnion.size > 0 ? Object.freeze([...askUnion]) : EMPTY_STRINGS;
-  const allowedHandoverTargets =
-    handoverUnion.size > 0 ? Object.freeze([...handoverUnion]) : EMPTY_STRINGS;
   return Object.freeze({
     complete: true,
     askHuman: true,
     askPeer: allowedAskTargets.length > 0,
-    handover: allowedHandoverTargets.length > 0,
     inlinePeer: anyInlinePeer,
     allowedAskTargets,
-    allowedHandoverTargets,
   });
 }
 
@@ -224,9 +159,9 @@ function resolveTurnSessionLifespan(params: {
   readonly via?: TurnVia;
   readonly isInlineChild: boolean;
   readonly blindIsolated: boolean;
-  readonly isSelfOnly?: boolean;
   readonly explicitReviewRetry: boolean;
-  readonly retention: CaseRetention;
+  readonly isBorrowedPersistentWorker?: boolean;
+  readonly v6Keep?: boolean;
   readonly codexIndependentReview?: boolean;
   readonly planIndependentReview: boolean;
   readonly runEphemeral?: boolean | null;
@@ -247,45 +182,26 @@ function resolveTurnSessionLifespan(params: {
     via,
     isInlineChild,
     blindIsolated,
-    isSelfOnly = false,
     explicitReviewRetry,
-    retention,
+    isBorrowedPersistentWorker = false,
+    v6Keep = false,
   } = params;
   const isAskReply = isInlineChild || via === 'ask_reply';
-
-  // self_only 同席增量复核仅在支持自动复用的驱动（agy-acp / codex-gpt）上走 persistent_reuse，不按盲审隔离重开新轮
-  if (isSelfOnly) {
-    const supportsReuse = adapter === CODEX_ADAPTER_ID || adapter === 'agy-acp' || adapter === undefined;
-    if (adapter === CODEX_ADAPTER_ID) {
-      return {
-        sessionLifespan: 'persistent_reuse',
-        codexPolicy: {
-          isCodex: true,
-          ephemeral: false,
-          forcedIsolated: false,
-          isBlindSeed: false,
-          suppressCaseThread: true,
-          suppressRunThread: false,
-          defaultEphemeral: false,
-          reason: 'persistent_default',
-        },
-      };
-    }
-    return { sessionLifespan: supportsReuse ? 'persistent_reuse' : 'ephemeral' };
-  }
+  const isBorrowedNonInline = isBorrowedPersistentWorker && !isInlineChild && !blindIsolated;
 
   if (adapter === CODEX_ADAPTER_ID) {
-    const codexRetryFlag = explicitReviewRetry || (stage === 'review' && !blindIsolated);
+    const codexRetryFlag =
+      explicitReviewRetry || (stage === 'review' && !blindIsolated && !isBorrowedNonInline);
     const codexPolicy = resolveCodexEphemeralPolicy({
       adapter: CODEX_ADAPTER_ID,
       template,
       stage,
       via: via ?? (isInlineChild ? 'ask_reply' : undefined),
-      independentReview: params.codexIndependentReview,
+      independentReview: isBorrowedNonInline ? false : params.codexIndependentReview,
       explicitReviewRetry: codexRetryFlag,
       triggerPost: params.triggerPost ?? null,
       runInput: {
-        ephemeral: params.runEphemeral,
+        ephemeral: isBorrowedNonInline ? false : params.runEphemeral,
         threadId: params.runThreadId,
         explicitReviewRetry: codexRetryFlag,
       },
@@ -294,9 +210,10 @@ function resolveTurnSessionLifespan(params: {
         threadId: params.caseThreadId,
         codexDefaultEphemeral: params.codexDefaultEphemeral,
         independentReview: params.planIndependentReview,
-        retention,
+        ...(v6Keep ? { v6Keep: true } : {}),
       },
       hasPriorPersistentHistory: params.hasPriorPersistentHistory,
+      ...(isBorrowedNonInline ? { isBorrowedPersistentWorker: true } : {}),
     });
     const sessionLifespan: TurnSessionLifespan = codexPolicy.ephemeral
       ? 'ephemeral'
@@ -306,6 +223,9 @@ function resolveTurnSessionLifespan(params: {
     return { sessionLifespan, codexPolicy };
   }
 
+  if (isBorrowedNonInline) {
+    return { sessionLifespan: 'persistent_reuse' };
+  }
   if (isAskReply) {
     return { sessionLifespan: 'ephemeral' };
   }
@@ -336,7 +256,9 @@ function resolveTurnSessionLifespan(params: {
     };
   }
   if (template === 'single') {
-    return { sessionLifespan: retention === 'standby' ? 'persistent_reuse' : 'ephemeral' };
+    return {
+      sessionLifespan: v6Keep ? 'persistent_reuse' : 'ephemeral',
+    };
   }
   return { sessionLifespan: 'persistent_reuse' };
 }
@@ -375,9 +297,9 @@ export function computeTurnBudgetRequirement(params: {
  */
 export function compileInitialTurnSpec(
   plan: CompiledCasePlan,
-  options?: { readonly retention?: CaseRetention },
+  options?: { readonly v6Keep?: boolean },
 ): CompiledTurnSpec {
-  const retention: CaseRetention = options?.retention ?? 'close';
+  const v6Keep = options?.v6Keep === true;
   let stage: TurnStage;
   let targetMembers: readonly string[];
   let access: RunAccess;
@@ -437,10 +359,12 @@ export function compileInitialTurnSpec(
       isInlineChild: false,
       blindIsolated,
       explicitReviewRetry: false,
-      retention,
+      v6Keep,
+      isBorrowedPersistentWorker: m?.seatKind === 'borrowed',
       codexIndependentReview: stage === 'consult' ? blindIsolated : undefined,
       planIndependentReview: plan.independentReview,
-      runEphemeral: triStateToOptionalBool(m?.ephemeralTriState),
+      runEphemeral:
+        m?.seatKind === 'borrowed' ? false : triStateToOptionalBool(m?.ephemeralTriState),
       runThreadId: m?.threadId ?? null,
       caseEphemeral,
       caseThreadId: plan.threadId ?? null,
@@ -473,7 +397,7 @@ export function compileInitialTurnSpec(
   const caseThreadEligibleMembers = blindIsolated ? EMPTY_STRINGS : targetMembers;
   const allowSessionResume =
     sessionLifespan === 'persistent_reuse' &&
-    (plan.template !== 'single' || retention === 'standby') &&
+    (plan.template !== 'single' || v6Keep) &&
     stage !== 'implement';
 
   return Object.freeze({
@@ -499,10 +423,8 @@ export function compileInitialTurnSpec(
     allowedActions: resolveInitialAggregateAllowedActions({
       plan,
       targetMembers,
-      writesWorkspace,
       blindIsolated,
     }),
-    retention,
   });
 }
 
@@ -512,7 +434,6 @@ export function compileInitialTurnSpec(
 export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurnSpec {
   const template: CaseTemplate = input.plan?.template ?? input.template ?? 'single';
   const member = input.member ?? input.plan?.members.find((m) => m.id === input.memberId);
-  const retention: CaseRetention = input.retention ?? 'close';
 
   // 兼容旧式 rawStage === 'ask_reply' 编码：归一为 via = 'ask_reply' 并按模板/目的回退业务 stage
   const legacyStageIsAskReply = input.rawStage === 'ask_reply';
@@ -537,23 +458,24 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
     (stage === 'implement' || stage === 'rework' ? 'write' : 'read');
   const writesWorkspace = access === 'write';
 
-  const producers = input.producers ?? input.plan?.producers;
   const reviewers = input.reviewers ?? input.plan?.reviewers;
   const planIndependentReview =
     input.independentReview ?? input.plan?.independentReview ?? false;
 
-  const isSelfOnly = input.historyScope === 'self_only';
   // 合法的深度 0 正式盲审轮严禁发起 ask_peer，因此 via='ask_reply' / inline 子轮绝不是正式盲审轮；
   // 其独立会话要求（ephemeral / 不继父线程 / 不继承跨案 sources[]）由 forceIndependentSession 单独守卫，
   // 未公开盲卷隔离由 Worker 侧 visibility.ts 逐帖守卫。
   const isFormalReview =
-    !isSelfOnly &&
     !isAskReply &&
     stage === 'review' &&
     input.resumeKind !== 'continue' &&
+    !(
+      input.resumeKind === 'answer_human' &&
+      input.runIndependentBlind !== true &&
+      input.solicitIndependentReview !== true
+    ) &&
     (template !== 'review_loop' || !reviewers || reviewers.includes(input.memberId));
   const isConsultBlind =
-    !isSelfOnly &&
     !isAskReply &&
     stage === 'consult' &&
     input.resumeKind !== 'continue' &&
@@ -565,13 +487,17 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
         : planIndependentReview);
 
   const blindIsolated =
-    !isSelfOnly && !isAskReply && (isFormalReview || stage === 'salon_blind' || isConsultBlind);
-  const forceIndependentSession = isAskReply || blindIsolated;
+    !isAskReply && (isFormalReview || stage === 'salon_blind' || isConsultBlind);
+  const isBorrowedPersistentWorker =
+    input.isBorrowedPersistentWorker === true || member?.seatKind === 'borrowed';
+  const isBorrowedNonInline = isBorrowedPersistentWorker && !isInlineChild && !blindIsolated;
+  const forceIndependentSession = blindIsolated || (isAskReply && !isBorrowedNonInline);
 
   const effectiveAdapter = input.adapter ?? member?.adapter;
   const hasPriorHistory = input.hasPriorPersistentHistory === true;
-  const resolvedRunEphemeral =
-    input.runEphemeral !== undefined
+  const resolvedRunEphemeral = isBorrowedNonInline
+    ? false
+    : input.runEphemeral !== undefined
       ? input.runEphemeral
       : triStateToOptionalBool(member?.ephemeralTriState);
   const resolvedRunThreadId =
@@ -605,9 +531,9 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
     via,
     isInlineChild,
     blindIsolated,
-    isSelfOnly,
     explicitReviewRetry: input.explicitReviewRetry === true,
-    retention,
+    isBorrowedPersistentWorker: isBorrowedNonInline,
+    v6Keep: input.v6Keep === true,
     codexIndependentReview,
     planIndependentReview,
     runEphemeral: resolvedRunEphemeral,
@@ -621,13 +547,11 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
 
   const allowSessionResume =
     sessionLifespan === 'persistent_reuse' &&
-    (template !== 'single' || retention === 'standby') &&
-    (isSelfOnly || via === 'ask_return' || via === 'handover' || stage !== 'implement');
+    (template !== 'single' || input.v6Keep === true) &&
+    (isBorrowedNonInline || via === 'ask_return' || stage !== 'implement');
 
   let historyVisibility: TurnHistoryVisibility;
-  if (input.historyScope === 'self_only') {
-    historyVisibility = 'self_only';
-  } else if (blindIsolated) {
+  if (blindIsolated) {
     historyVisibility = 'isolated';
   } else if (via === 'ask_return' || isAskReply) {
     historyVisibility = 'required_only';
@@ -648,21 +572,16 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
 
   const peerMode: PeerMode = input.peerMode ?? input.plan?.peerMode ?? 'end_turn';
   const allowedActions = resolveAllowedActionsForMember({
-    template,
     member,
     peerMode,
-    writesWorkspace,
-    producers,
     blindIsolated,
-    isSelfOnly,
     isInlineChild,
     via,
   });
   const needsSolicit =
-    !isSelfOnly &&
-    (isFormalReview ||
-      stage === 'salon_blind' ||
-      (stage === 'consult' && !isAskReply && via === undefined));
+    isFormalReview ||
+    stage === 'salon_blind' ||
+    (stage === 'consult' && !isAskReply && via === undefined);
 
   return Object.freeze({
     template,
@@ -683,7 +602,6 @@ export function compileRunTurnSpec(input: CompileRunTurnSpecInput): CompiledTurn
     needsSolicit,
     caseThreadEligibleMembers: EMPTY_STRINGS,
     allowedActions,
-    retention,
   });
 }
 

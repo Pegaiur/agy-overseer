@@ -190,6 +190,7 @@ export async function handleOpenBoard(params: {
     hasConversationContext,
     runs: board.runs,
     cases: board.cases,
+    activeWorkers: board.activeWorkers,
     bootstrapOnly: true,
     nextCursor: null,
     blockedBy: board.blockedBy,
@@ -269,6 +270,7 @@ export async function handleBoardList(params: {
     casesCursor,
     limit,
     runsDir,
+    includeActiveWorkers: includeCatalog,
   });
 
   return {
@@ -286,7 +288,7 @@ export async function handleBoardList(params: {
     totalCaseCount: board.totalCaseCount,
     hasConversationContext,
     blockedBy: board.blockedBy,
-    ...(catalogFields ?? {}),
+    ...(catalogFields ? { ...catalogFields, activeWorkers: board.activeWorkers } : {}),
   };
 }
 

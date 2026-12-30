@@ -43,7 +43,7 @@ const ALL_INTERNAL_TOOLS = [...HOST_ONLY_TOOL_NAMES, ...EXTRA_FORBIDDEN_TOOLS] a
 function makeCase(overrides: Partial<BoardCompactCaseProjection> = {}): BoardCompactCaseProjection {
   return baseMakeCase({
     caseId: 'case-ctx-1', title: '协作标题测试', revision: 4, segment: 2, waitId: 'case-ctx-1.s2',
-    exit: { class: 'needs_ruling', reason: 'ask_human', suggestedActions: ['resume', 'close'] },
+    exit: { class: 'needs_ruling', reason: 'ask_human', suggestedActions: ['step', 'close'] },
     createdAt: '2026-12-25T00:00:00.000Z', updatedAt: '2026-12-25T00:05:00.000Z', ...overrides,
   });
 }
@@ -106,10 +106,10 @@ test('buildCaseActionContextDraft 覆盖全部 6 种动作，零内部工具名�
 
   const allActions: readonly BoardSuggestedAction[] = [
     'close',
-    'resume',
-    'resume:rework',
-    'resume:review',
-    'resume:publish',
+    'step',
+    'step:rework',
+    'step:review',
+    'step:publish',
     'release',
   ];
 
@@ -326,7 +326,7 @@ test('host-context 回归：拦截带 MCP 命名空间前缀的内部工具名�
     title: '通过 mcp__overseer__overseer_case 协作',
     reason: 'mcp__agy_overseer__overseer_dispatch 阻塞',
   });
-  const nsCaseDraft = buildCaseActionContextDraft({ caseItem: nsCase, action: 'resume' });
+  const nsCaseDraft = buildCaseActionContextDraft({ caseItem: nsCase, action: 'step' });
   assert.equal(nsCaseDraft.ok, true);
   if (nsCaseDraft.ok) {
     assert.equal(containsInternalToolToken(nsCaseDraft.draft.text), false);

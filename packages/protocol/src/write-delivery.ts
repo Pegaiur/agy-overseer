@@ -44,7 +44,7 @@ function resolveHighPriorityStopReason(input: EvaluateWriteDeliveryInput): strin
       return 'invalid_action';
     }
     const act = p.action?.action;
-    if (act === 'ask_human' || act === 'ask_peer' || act === 'handover') {
+    if (act === 'ask_human' || act === 'ask_peer') {
       return act;
     }
     return null;
@@ -59,7 +59,7 @@ function resolveHighPriorityStopReason(input: EvaluateWriteDeliveryInput): strin
     if (!validStructure) {
       return 'invalid_action';
     }
-    if (act.action === 'ask_human' || act.action === 'ask_peer' || act.action === 'handover') {
+    if (act.action === 'ask_human' || act.action === 'ask_peer') {
       return act.action;
     }
     if (act.action !== undefined && act.action !== 'complete') {
@@ -74,7 +74,7 @@ function resolveHighPriorityStopReason(input: EvaluateWriteDeliveryInput): strin
  * 统一纯写交付评估（零副作用、无 I/O）：
  * - 仅对 access === 'write' 且 runStatus === 'completed' 的写回合触发写交付核验；
  * - 严禁破坏 failed/empty_output 优先级：非 completed Run 原样返回非 write_delivery_unverified 评估；
- * - 严禁覆盖合法 ask_human / ask_peer / handover 或动作解析错；
+ * - 严禁覆盖合法 ask_human / ask_peer 或动作解析错；
  * - stoppedDuringSettlement 由调用方按模板语义裁决：single 合法有效交付遇停仍可闭案，多成员路径由 assessMultiRunDelivery 收敛为 effective: false / stopped_during_settlement；
  * - 两类明确触发 effective: false, reason: 'write_delivery_unverified'：
  *   1. 非 rework 写轮冻结评审依据 reviewBasis.kind === 'frozen' && reviewBasis.hasChanges === false；

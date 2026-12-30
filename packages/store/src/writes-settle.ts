@@ -7,7 +7,8 @@ import {
   buildProtocolExitFact,
   decideSingleSettlement,
   isActiveRunStatus,
-  type CaseRetention,
+  isV6RoomCaseConfig,
+  parseV6WorkerConfig,
   type CaseTemplate,
   type DeliveryAssessment,
   type PendingWake,
@@ -156,20 +157,23 @@ export function commitRunSettlementAndAdvanceTx(
       now,
     });
 
-    const shouldRefund =
-      !isUnknown && (input.refundBudget === true || isPreStartBlocked || isCancelledBeforeSend);
-    const nextRemainingRuns = shouldRefund ? caseRow.remaining_runs + 1 : caseRow.remaining_runs;
-
     const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, run.case_id);
     const stoppedDuringSettlement = input.stoppedDuringSettlement === true;
     const caseConfig = parseJsonObject(caseRow.config_json);
-    const retention: CaseRetention = caseConfig['retention'] === 'standby' ? 'standby' : 'close';
+    const v6Worker = parseV6WorkerConfig(caseConfig['v6']);
+    // V6 Worker 免除预算池上限与退预算，remaining_runs 恒守 0 哨兵；干净终态按 turnRetireOnClean 决定自动退役或落 waiting/idle
+    const shouldRefund =
+      v6Worker === null &&
+      !isUnknown &&
+      (input.refundBudget === true || isPreStartBlocked || isCancelledBeforeSend);
+    const nextRemainingRuns = shouldRefund ? caseRow.remaining_runs + 1 : caseRow.remaining_runs;
+    const keepWaitingOnClean = v6Worker !== null && !v6Worker.turnRetireOnClean;
     const preDecision = decideSingleSettlement({
       runId: run.id,
       memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
-      retention,
+      keepWaitingOnClean,
       ovsrAction: input.ovsrAction,
       deliveryAssessment,
       stoppedDuringSettlement,
@@ -253,7 +257,7 @@ export function commitRunSettlementAndAdvanceTx(
       memberId: run.member_id,
       runStatus: effectiveStatus,
       runReason: effectiveReason,
-      retention,
+      keepWaitingOnClean,
       ovsrAction: input.ovsrAction,
       deliveryAssessment,
       stoppedDuringSettlement,
@@ -263,6 +267,19 @@ export function commitRunSettlementAndAdvanceTx(
 
     const nextRevision = caseRow.revision + 1;
     const closedAt = decision.nextCaseState === 'closed' ? now : null;
+    const nextConfigJson =
+      v6Worker !== null
+        ? JSON.stringify({
+            ...caseConfig,
+            v6: {
+              ...v6Worker,
+              turnRetireOnClean: false,
+              ...(decision.nextCaseState === 'closed'
+                ? { retiredAt: now, retireReason: decision.reason }
+                : {}),
+            },
+          })
+        : caseRow.config_json;
 
     db.prepare(
       `UPDATE cases
@@ -271,6 +288,7 @@ export function commitRunSettlementAndAdvanceTx(
            revision = ?,
            remaining_runs = ?,
            current_v = ?,
+           config_json = ?,
            updated_at = ?,
            closed_at = ?
        WHERE id = ?`,
@@ -280,6 +298,7 @@ export function commitRunSettlementAndAdvanceTx(
       nextRevision,
       nextRemainingRuns,
       nextCurrentV,
+      nextConfigJson,
       now,
       closedAt,
       run.case_id,
@@ -332,6 +351,7 @@ export function commitRunSettlementAndAdvanceTx(
       )
       .get(run.case_id) as { cnt?: number } | undefined;
     const activeRunCount = Number(activeCountRow?.cnt ?? 0);
+    const entityKind = v6Worker !== null ? 'worker' : isV6RoomCaseConfig(caseConfig) ? 'room' : 'legacy_v5';
     const exitEnv = buildProtocolExitEnvelope({
       fact: decision.exit,
       caseState: decision.nextCaseState,
@@ -339,6 +359,7 @@ export function commitRunSettlementAndAdvanceTx(
       revision: nextRevision,
       activeRunCount,
       unresolvedRunIds,
+      entityKind,
     });
 
     return {

@@ -24,10 +24,15 @@ import {
   normalizeTurnContext,
   parseOvsrAction,
   projectWaitCompactExit,
-  resolveResumePlan,
+  resolveStepPlan,
   utf8ByteLength,
   type CompiledCasePlan,
+  type V6RoomConfig,
 } from '@ovsr/protocol';
+
+const VERIFY_LOOP_V6: V6RoomConfig = {
+  version: 6, kind: 'room', policy: 'verify_loop', blind: true, nextInlineSlot: 5, rosterRevision: 1, removedMemberIds: [],
+};
 
 function makeReviewLoopPlan(overrides?: { maxRuns?: number; maxReworks?: number }): CompiledCasePlan {
   return compileCasePlan({
@@ -66,7 +71,7 @@ function makeSalonPlan(overrides?: {
   });
 }
 
-test('CasePlan 4 模板编译：默认席位、忽略大小写判重、严分区、salon 顾问剔除与 canAsk/canHandover 校验', () => {
+test('CasePlan 4 模板编译：默认席位、忽略大小写判重、严分区、salon 顾问剔除与 canAsk 校验', () => {
   assert.equal(PROTOCOL_VERSION, 1);
 
   // 1. single / consult / review_loop / salon 默认值与角色分区
@@ -190,19 +195,6 @@ test('CasePlan 4 模板编译：默认席位、忽略大小写判重、严分区
       compileCasePlan({
         template: 'consult',
         protocolVersion: 1,
-        brief: 'unknown handover',
-        members: [
-          { id: 'm1', workerId: 'agy-acp', canHandover: ['ghost'] },
-          { id: 'm2', workerId: 'codex-gpt' },
-        ],
-      }),
-    (e: unknown) => e instanceof ContractError && e.reason === 'canHandover_unknown_member',
-  );
-  assert.throws(
-    () =>
-      compileCasePlan({
-        template: 'consult',
-        protocolVersion: 1,
         brief: 'bad salonEnd',
         salonEnd: 'unanimous',
         members: [{ workerId: 'agy-acp' }],
@@ -211,7 +203,7 @@ test('CasePlan 4 模板编译：默认席位、忽略大小写判重、严分区
   );
 });
 
-test('TurnContext 封闭键、ask_return/handover 严格继承父 (stage, cycle) 与逻辑返工周期不重复计费', () => {
+test('TurnContext 封闭键、ask_return 严格继承父 (stage, cycle) 与逻辑返工周期不重复计费', () => {
   // 禁止未知键与 0 占位哨兵
   assert.throws(
     () => normalizeTurnContext({ stage: 'review', deliveryPostId: 0 }),
@@ -222,7 +214,7 @@ test('TurnContext 封闭键、ask_return/handover 严格继承父 (stage, cycle)
     (e: unknown) => e instanceof ContractError && e.code === ERROR_CODES.INVALID_INPUT,
   );
 
-  // ask_return / handover 严格继承父 (stage, cycle)，冲突报 INVALID_INPUT
+  // ask_return 严格继承父 (stage, cycle)，冲突报 INVALID_INPUT
   const parent = normalizeTurnContext({ stage: 'rework', cycle: 2, deliveryPostId: 10 });
   const returned = inheritTurnContext(parent, { via: 'ask_return', originRunId: 'r-1' });
   assert.equal(returned.stage, 'rework');
@@ -234,14 +226,14 @@ test('TurnContext 封闭键、ask_return/handover 严格继承父 (stage, cycle)
     (e: unknown) => e instanceof ContractError && e.reason === 'turn_context_inheritance_conflict',
   );
   assert.throws(
-    () => inheritTurnContext(parent, { via: 'handover', cycle: 3 }),
+    () => inheritTurnContext(parent, { via: 'ask_return', cycle: 3 }),
     (e: unknown) => e instanceof ContractError && e.reason === 'turn_context_inheritance_conflict',
   );
 
-  // 父无 cycle 时，ask_return / handover 不允许强塞 cycle
+  // 父无 cycle 时，ask_return 不允许强塞 cycle
   const noCycleParent = normalizeTurnContext({ stage: 'consult' });
   assert.throws(
-    () => inheritTurnContext(noCycleParent, { via: 'handover', cycle: 1 }),
+    () => inheritTurnContext(noCycleParent, { via: 'ask_return', cycle: 1 }),
     (e: unknown) => e instanceof ContractError && e.reason === 'turn_context_inheritance_conflict',
   );
   // ask_reply 豁免继承约束
@@ -249,11 +241,10 @@ test('TurnContext 封闭键、ask_return/handover 严格继承父 (stage, cycle)
   assert.equal(replyCtx.stage, 'consult');
   assert.equal(replyCtx.via, 'ask_reply');
 
-  // 逻辑返工周期：同 cycle 的返航/交接/重试绝不重复消耗 maxReworks，ask_reply 不计入，历史缺 cycle 单独累加
+  // 逻辑返工周期：同 cycle 的返航/重试绝不重复消耗 maxReworks，ask_reply 不计入，历史缺 cycle 单独累加
   const stats = computeReworkCycleStats([
     { turnContext: { stage: 'rework', cycle: 1 } },
     { turnContext: { stage: 'rework', via: 'ask_return', cycle: 1 } },
-    { turnContext: { stage: 'rework', via: 'handover', cycle: 1 } },
     { turnContext: { stage: 'rework', via: 'ask_reply', cycle: 99 } },
     { turnContext: { stage: 'rework', cycle: 2 } },
     { phase: 'rework', purpose: 'rework' }, // 历史无 cycle
@@ -592,7 +583,7 @@ test('ExitFact 严格白名单剥离、suggestedActions 精确表与 legacy-comp
   assert.equal('via' in fact.anchor, false);
 
   const envNoUnknown = buildProtocolExitEnvelope({ fact, segment: 2, revision: 5, activeRunCount: 0 });
-  assert.deepEqual(envNoUnknown.suggestedActions, ['resume:rework', 'resume:review', 'close']);
+  assert.deepEqual(envNoUnknown.suggestedActions, ['step:rework', 'step:review', 'close']);
 
   const envWithUnknown = buildProtocolExitEnvelope({
     fact,
@@ -601,7 +592,7 @@ test('ExitFact 严格白名单剥离、suggestedActions 精确表与 legacy-comp
     activeRunCount: 0,
     unresolvedRunIds: ['run-u1'],
   });
-  assert.deepEqual(envWithUnknown.suggestedActions, ['release', 'resume:rework', 'resume:review']);
+  assert.deepEqual(envWithUnknown.suggestedActions, ['release', 'step:rework', 'step:review']);
   assert.deepEqual(Object.keys(projectWaitCompactExit(envWithUnknown)).sort(), [
     'anchor', 'class', 'reason', 'suggestedActions',
   ]);
@@ -614,11 +605,11 @@ test('ExitFact 严格白名单剥离、suggestedActions 精确表与 legacy-comp
   });
   assert.deepEqual(
     computeProtocolSuggestedActions({ exit: blindFact, blindReadyToPublish: true }),
-    ['resume:publish', 'close'],
+    ['step:publish', 'close'],
   );
   assert.deepEqual(
     computeProtocolSuggestedActions({ exit: blindFact, blindReadyToPublish: false }),
-    ['resume', 'close'],
+    ['step', 'close'],
   );
 
   // legacy-compat 保守追认
@@ -644,7 +635,7 @@ test('ExitFact 严格白名单剥离、suggestedActions 精确表与 legacy-comp
   assert.equal(legacyRework.reason, 'rework_outcome_missing');
 });
 
-test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、rework 广播绑定与 publish 三态', () => {
+test('唯一 resolveStepPlan：全表 Fail-Closed、continue 禁升写权、rework 广播绑定与 publish 三态', () => {
   const plan = makeReviewLoopPlan({ maxRuns: 12, maxReworks: 1 });
 
   // 1. 全部歧义出点省略 next 必报 INVALID_INPUT/ruling_direction_required + suggestedActions
@@ -658,8 +649,9 @@ test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、re
   ]) {
     assert.throws(
       () =>
-        resolveResumePlan({
+        resolveStepPlan({
           plan,
+          v6Room: VERIFY_LOOP_V6,
           caseState: 'waiting',
           currentV: 1,
           currentQ: 10,
@@ -679,16 +671,18 @@ test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、re
     );
   }
 
-  // 2. 盲审或多人 ask_human 省略 next 同样 Fail-Closed
+  // 2. 盲审或多人 ask_human（即使带 message）省略 next 同样 Fail-Closed
   assert.throws(
     () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan,
+        v6Room: VERIFY_LOOP_V6,
         caseState: 'waiting',
         currentV: 1,
         currentQ: 10,
         remainingRuns: 6,
         unresolvedRunIds: [],
+        message: '回答盲审问题',
         exitFact: buildProtocolExitFact({
           class: 'needs_ruling',
           reason: 'ask_human',
@@ -699,8 +693,9 @@ test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、re
   );
 
   // 3. 显式 continue 在歧义出点绝不绕过裁决升写权
-  const contOnDisputed = resolveResumePlan({
+  const contOnDisputed = resolveStepPlan({
     plan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 1,
     currentQ: 10,
@@ -711,13 +706,17 @@ test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、re
     exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'rework_disputed', anchor: { stage: 'rework' } }),
     lastRun: { runId: 'r1', memberId: 'author', access: 'write', stage: 'rework' },
   });
-  assert.equal(contOnDisputed.writesWorkspace, false);
+  assert.equal(contOnDisputed.kind, 'launch');
+  if (contOnDisputed.kind === 'launch') {
+    assert.equal(contOnDisputed.writesWorkspace, false);
+  }
 
   // 4. rework 缺有效同 V gather 广播或仅存在 ask_gather -> STALE_CONTROL/no_gather_broadcast
   assert.throws(
     () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan,
+        v6Room: VERIFY_LOOP_V6,
         caseState: 'waiting',
         currentV: 2,
         currentQ: 10,
@@ -732,8 +731,9 @@ test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、re
   );
 
   // 合法同 V gather 广播 + 足够配对预算 -> rework 成立
-  const validRework = resolveResumePlan({
+  const validRework = resolveStepPlan({
     plan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 2,
     currentQ: 10,
@@ -745,40 +745,44 @@ test('唯一 resolveResumePlan：全表 Fail-Closed、continue 禁升写权、re
     validGatherForCurrentV: { solicitPostId: 10, broadcastPostId: 15, deliveryPostId: 20, kind: 'gather' },
     exitFact: buildProtocolExitFact({ class: 'needs_ruling', reason: 'rework_disputed', anchor: { stage: 'rework', cycle: 1 } }),
   });
-  assert.equal(validRework.kind, 'rework');
-  assert.equal(validRework.writesWorkspace, true);
-  assert.deepEqual(validRework.targetMembers, ['author']);
-  assert.equal(validRework.broadcastPostId, 15);
+  assert.equal(validRework.kind, 'launch');
+  if (validRework.kind === 'launch') {
+    assert.equal(validRework.launchKind, 'rework');
+    assert.equal(validRework.writesWorkspace, true);
+    assert.deepEqual(validRework.targetMembers, ['author']);
+    assert.equal(validRework.broadcastPostId, 15);
+  }
 
-  // 5. publish 仅 ready_to_publish 可用
+  // 5. publish:true 仅 ready_to_publish 可用
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6, unresolvedRunIds: [],
-        next: 'publish', blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 10 }, exitFact: null,
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6, unresolvedRunIds: [],
+        publish: true, blockingBlind: { blocked: true, state: 'in_flight', solicitPostId: 10 }, exitFact: null,
       }),
     (e: unknown) => e instanceof ContractError && e.reason === 'blind_review_pending',
   );
-  const pub = resolveResumePlan({
-    plan, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6, unresolvedRunIds: [],
-    next: 'publish', blockingBlind: { blocked: true, state: 'ready_to_publish', solicitPostId: 10 }, exitFact: null,
+  const pub = resolveStepPlan({
+    plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6, unresolvedRunIds: [],
+    publish: true, blockingBlind: { blocked: true, state: 'ready_to_publish', solicitPostId: 10 }, exitFact: null,
   });
-  assert.equal(pub.kind, 'publish');
-  assert.equal(pub.solicitPostId, 10);
+  assert.equal(pub.kind, 'mutate_only');
+  assert.equal(pub.publish, true);
+  assert.equal(pub.publishSolicitPostId, 10);
 
-  // 6. 未释放 unknown 阻断恢复；未知 targetMembers 整批拒绝
+  // 6. 未释放 unknown 阻断推进；未知 targetMembers 整批拒绝
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6,
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6,
         unresolvedRunIds: ['run-u1'], next: 'continue', exitFact: null,
       }),
     (e: unknown) => e instanceof ContractError && e.reason === 'unresolved_runs',
   );
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6,
+      resolveStepPlan({
+        plan, v6Room: VERIFY_LOOP_V6, caseState: 'waiting', currentV: 1, currentQ: 10, remainingRuns: 6,
         unresolvedRunIds: [], next: 'continue', targetMembers: ['author', 'ghost'], exitFact: null,
       }),
     (e: unknown) => e instanceof ContractError && e.reason === 'unknown_target_member',

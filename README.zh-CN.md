@@ -46,7 +46,7 @@
 
 ### 第 2 步：校验并解压安装
 
-先在 PowerShell 中校验 SHA-256（将 `<version>` 替换为实际下载版本号，例如 `5.7.0`）：
+先在 PowerShell 中校验 SHA-256（将 `<version>` 替换为实际下载版本号，例如 `6.0.0`）：
 
 ```powershell
 $zip = "agy-overseer-v<version>-win-local.zip"
@@ -97,7 +97,7 @@ Expand-Archive -Path $zip -DestinationPath $pluginsDir -Force
   - **源码开发与 CI 基线**：要求 **Node.js `>= 22.18.0`**（原生 Type Stripping 免构建运行 `.ts` 与 `node:test`）。
 - **驱动兼容**：未安装 Codex 或 Hermes 时可开箱以纯 AGY 模式运行；安装 `codex` CLI 后内置 `gpt-expert` 即可使用（支持 `CODEX_CLI_PATH`、`PATH` 与 Codex Desktop 自动发现）；安装 `hermes` CLI 后，按 [Worker 配置手册](./plugin/skills/overseer/workers-config.md) 为槽位改绑或新增自定义预设即可启用 Hermes Worker（Hermes 作为独立主持端尚未实机验证）。
 - **界面语言**：实况看板与随包引导目前以**简体中文为主**，欢迎社区贡献多语言 PR。
-- **轻量无侵入与原地迁移**：自 **v5.0.0** 起采用 7 包 TypeScript workspace 净室重写，保持 11 文件纯静态即装即用（服务端运行期零 `node_modules`），支持从现役 `overseer-v4.sqlite` 账本原子原地迁移，且不修改你现有的 `~/.codex` 或宿主全局配置。
+- **轻量无侵入与原地迁移**：自 **v5.0.0** 起采用 7 包 TypeScript workspace 净室重写，保持 13 文件纯静态即装即用（服务端运行期零 `node_modules`），支持从现役 `overseer-v4.sqlite` 账本原子原地迁移，且不修改你现有的 `~/.codex` 或宿主全局配置。
 
 ---
 

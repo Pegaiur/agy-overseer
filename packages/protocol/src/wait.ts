@@ -10,6 +10,7 @@ import type { ExitClass } from './domain.ts';
 import type { ExecutionSummary } from './execution-summary.ts';
 import type { ProtocolExitAnchor, ProtocolSuggestedAction } from './exit-boundary.ts';
 import type { ReviewOutcome, ReworkOutcome } from './ovsr-action.ts';
+import type { V6RoomPolicy } from './v6-types.ts';
 
 export const WAIT_STATES = Object.freeze([
   'pending',
@@ -57,6 +58,7 @@ export interface WaitItem {
   readonly kind: 'run' | 'case' | 'request';
   readonly state: WaitState;
   readonly runId?: string;
+  readonly workerId?: string;
   readonly caseId?: string;
   readonly segment?: number;
   readonly currentSegment?: number;
@@ -102,6 +104,7 @@ export interface WaitNextContinuation {
 export interface SubmitWaitReceipt {
   readonly requestId: string;
   readonly runId?: string;
+  readonly workerId?: string;
   readonly caseId?: string;
   readonly requestSegment?: number;
   readonly requestWaitId?: string;
@@ -110,10 +113,16 @@ export interface SubmitWaitReceipt {
   readonly state?: string;
   readonly status?: string;
   readonly revision?: number;
+  readonly keep?: boolean;
+  readonly executed?: boolean;
   readonly replayed?: boolean;
   readonly action?: string;
   readonly template?: string;
+  readonly policy?: V6RoomPolicy | null;
   readonly runIds?: readonly string[];
+  readonly broadcastPostId?: number;
+  readonly incomplete?: boolean;
+  readonly missingMembers?: readonly string[];
 }
 
 export interface WaitOutput {
@@ -166,4 +175,31 @@ export function assertValidWaitId(raw: string): ParsedWaitId {
     );
   }
   return parsed;
+}
+
+/**
+ * V6 单轨请求追踪归属规则（submit-wait.ts 与 wait-orchestrator.ts 共享）：
+ * - overseer_case（open / step）始终按 Case 段追踪；
+ * - overseer_dispatch（无论 keep:false/true 或按 workerId 续问）有 runId 时一律按 Run 终态追踪。
+ */
+export function resolveRequestWaitTrackingKind(input: {
+  readonly op?: 'dispatch' | 'case';
+  readonly receipt?: Readonly<Record<string, unknown>> | null;
+  readonly payload?: Readonly<Record<string, unknown>> | null;
+  readonly submittedRunId?: string;
+  readonly submittedCaseId?: string;
+}): 'run' | 'case' {
+  if (input.op === 'case') {
+    return 'case';
+  }
+  const action =
+    typeof input.receipt?.['action'] === 'string'
+      ? input.receipt['action']
+      : typeof input.payload?.['action'] === 'string'
+        ? input.payload['action']
+        : undefined;
+  if (action === 'open' || action === 'step') {
+    return 'case';
+  }
+  return input.submittedRunId ? 'run' : 'case';
 }

@@ -303,52 +303,22 @@ test('Wave 1：DB 持续不可写经 SidecarDiagnosticsRing + 有界未结故障
   }
 });
 
-test('Wave 1：pendingHandoverByCase 回滚无脏内存且提交后同步登记，准备失败早退绝不二次结算为 adapter_start_error', async () => {
-  const dir = makeTempDir('ovsr-w1-handover-prep-');
+test('Wave 1：退避期间停止重读 isStoppedDuringSettlement，准备失败早退绝不二次结算为 adapter_start_error', async () => {
+  const dir = makeTempDir('ovsr-w1-resilience-prep-');
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir, { recursive: true });
   const rawStore = await openStore(path.join(dir, 'overseer-v4.sqlite'));
   const signals = createSignalsStore(path.join(dir, 'sig'));
 
-  // 1. pendingHandoverByCase：合法 sequential 移交在生成移交候选后于事务体内触发可证明回滚，绝不留脏内存；重试成功后提交后同步登记并派发 via='handover'
-  let multiSettleCalls = 0;
-  let observedPendingHandoversOnFail = -1;
-  let candidateGeneratedBeforeFail = false;
-  const wrappedStore: StoreHandle = {
-    ...rawStore,
-    settleRunAndAdvanceWithSavepoint(input) {
-      multiSettleCalls += 1;
-      if (multiSettleCalls === 1 && input.planAdvance) {
-        // 先调用真实 planAdvance 让 onPendingHandover 产生局部候选，再模拟事务体回滚 SQLITE_BUSY
-        const wrappedInput = {
-          ...input,
-          planAdvance: (ctx: Parameters<NonNullable<typeof input.planAdvance>>[0]) => {
-            const plan = input.planAdvance!(ctx);
-            candidateGeneratedBeforeFail = true;
-            const err = new Error('database is locked') as Error & { errcode: number; code: string };
-            err.errcode = 5;
-            err.code = 'ERR_SQLITE_ERROR';
-            throw err;
-            return plan;
-          },
-        };
-        return rawStore.settleRunAndAdvanceWithSavepoint(wrappedInput);
-      }
-      return rawStore.settleRunAndAdvanceWithSavepoint(input);
-    },
-  };
-
-  let callIndex = 0;
+  const wrappedStore: StoreHandle = { ...rawStore };
   const registry = new DriverRegistry({ enableProbeCache: false });
   registry.registerAdapter({
     id: 'agy-acp',
-    label: 'Handover AGY',
+    label: 'Prep AGY',
     transport: 'fake',
     implemented: true,
     capabilities: { stop: 'process', inlinePeer: true, resumeSession: true, supportsImages: true, supportsWorktree: true },
     async start(ctx: DriverStartContextPort): Promise<DriverRunHandlePort> {
-      callIndex += 1;
-      const isFirst = callIndex === 1;
       return {
         runId: ctx.runId,
         capabilities: { stop: 'process' },
@@ -359,10 +329,8 @@ test('Wave 1：pendingHandoverByCase 回滚无脏内存且提交后同步登记�
         async wait(): Promise<DriverRunOutcomePort> {
           return {
             status: 'completed',
-            summary: isFirst ? 'handover to m2' : 'm2 done',
-            reportText: isFirst
-              ? '移交 m2\n```ovsr-action\n{"action":"handover","to":"m2","nextStep":"继续处理"}\n```'
-              : '已完成\n```ovsr-action\n{"action":"complete"}\n```',
+            summary: 'ok',
+            reportText: 'ok',
             endTurnReceived: true,
             stopEvidence: SETTLED_EV,
           };
@@ -379,49 +347,8 @@ test('Wave 1：pendingHandoverByCase 回滚无脏内存且提交后同步登记�
     settlementRetryBackoffMs: 10,
   });
 
-  // 在第一次事务失败后立即观测 pendingHandovers
-  const origSettle = wrappedStore.settleRunAndAdvanceWithSavepoint.bind(wrappedStore);
-  wrappedStore.settleRunAndAdvanceWithSavepoint = (input) => {
-    try {
-      return origSettle(input);
-    } catch (err) {
-      observedPendingHandoversOnFail = engine.getRuntimeCounts().pendingHandovers;
-      throw err;
-    }
-  };
-
   try {
-    const multi = engine.startMultiMemberCase({
-      requestId: 'req-ho-1',
-      instanceId: 'sc-w1-ho',
-      projectId: 'proj-ho',
-      projectRoot: repoDir,
-      frozenCwd: repoDir,
-      workspace: makeNonGitWorkspace(repoDir),
-      planInput: {
-        template: 'salon',
-        startMode: 'sequential',
-        title: 'handover rollback test',
-        brief: 'handover rollback test',
-        members: [
-          { id: 'm1', role: 'expert', access: 'read', workerId: 'worker', adapter: 'agy-acp', canHandover: ['m2'] },
-          { id: 'm2', role: 'expert', access: 'read', workerId: 'heavy-worker', adapter: 'agy-acp' },
-        ],
-      },
-    });
-
-    await waitUntil(() => rawStore.queryCaseDetail(multi.caseId)!.runs.length >= 2);
-    await waitUntil(() => rawStore.queryCaseStatus(multi.caseId)?.state === 'waiting');
-    assert.equal(candidateGeneratedBeforeFail, true, '必须在注入回滚前真实生成移交候选');
-    assert.equal(observedPendingHandoversOnFail, 0, '事务回滚时 pendingHandoverByCase 绝不得留脏内存');
-    assert.equal(engine.getRuntimeCounts().pendingHandovers, 0);
-    const secondRun = rawStore.queryCaseDetail(multi.caseId)!.runs.find((r) => r.memberId === 'm2');
-    assert.ok(secondRun, '重试提交后必须实际派发移交后继 m2');
-    const secondDetail = rawStore.queryRunDetail(secondRun.runId, 'internal_gather')!;
-    assert.equal((secondDetail.input['turnContext'] as Record<string, unknown> | undefined)?.['via'], 'handover');
-    assert.ok(multiSettleCalls >= 3, '首次尝试回滚 + 第 2 次提交 + m2 结算');
-
-  // 2. B5：重试退避期间收到停止 -> 第二次重试必须重新读取 isStoppedDuringSettlement 并落 stopped_during_settlement
+  // 1. B5：重试退避期间收到停止 -> 第二次重试必须重新读取 isStoppedDuringSettlement 并落 stopped_during_settlement
   let busyAttempts = 0;
   let stopTriggeredDuringBackoff = false;
   const b5Store: StoreHandle = {
@@ -753,7 +680,7 @@ test('Wave 1：Sidecar workers.json 目录区分驱动可用与槽位可派发�
       () =>
         service.handleCall({
           op: 'dispatch',
-          input: { requestId: 'req-d-1', workerId: 'worker', brief: 'x', projectPath: repoDir },
+          input: { requestId: 'req-d-1', profile: 'worker', brief: 'x', projectPath: repoDir },
         }),
       (err: unknown) =>
         err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'worker_disabled',
@@ -762,7 +689,7 @@ test('Wave 1：Sidecar workers.json 目录区分驱动可用与槽位可派发�
       () =>
         service.handleCall({
           op: 'dispatch',
-          input: { requestId: 'req-d-2', workerId: 'heavy-worker', brief: 'x', projectPath: repoDir },
+          input: { requestId: 'req-d-2', profile: 'heavy-worker', brief: 'x', projectPath: repoDir },
         }),
       (err: unknown) =>
         err instanceof ContractError &&
@@ -775,7 +702,7 @@ test('Wave 1：Sidecar workers.json 目录区分驱动可用与槽位可派发�
       () =>
         service.handleCall({
           op: 'dispatch',
-          input: { requestId: 'req-d-3', workerId: 'custom-hermes', brief: 'x', projectPath: repoDir },
+          input: { requestId: 'req-d-3', profile: 'custom-hermes', brief: 'x', projectPath: repoDir },
         }),
       (err: unknown) => {
         if (!(err instanceof ContractError) || err.code !== ERROR_CODES.UNSUPPORTED) return false;

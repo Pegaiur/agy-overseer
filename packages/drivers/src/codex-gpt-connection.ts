@@ -30,6 +30,7 @@ import {
   extractThreadIdFromPayload,
   isCodexThreadBusy,
   matchDesktopProject,
+  nonEmptyReportString,
   nonEmptyString,
   parseAgentItemRecord,
   type CodexAgentItemRecord,
@@ -509,7 +510,8 @@ export function parseCodexTurnCompletedNotification(params: Readonly<Record<stri
       if (parsed) items.push(parsed);
     });
   }
-  const outputText = nonEmptyString(turnRec['outputText']) ?? nonEmptyString(params['outputText']);
+  const outputText =
+    nonEmptyReportString(turnRec['outputText']) ?? nonEmptyReportString(params['outputText']);
   // turn/completed 通知缺失远端状态不得默认推断 completed，保留 unknown 由终态边界保守占位
   const status = nonEmptyString(turnRec['status']) ?? nonEmptyString(params['status']) ?? 'unknown';
   const errRec = asRecord(turnRec['error']) ?? asRecord(params['error']);

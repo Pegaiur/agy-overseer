@@ -43,6 +43,7 @@ export interface AdvanceRunReservationSpec {
   readonly purpose: string;
   readonly access: RunAccess;
   readonly workspaceId?: string | null;
+  readonly workerInstanceId?: string | null;
   readonly sessionKey?: string | null;
   readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;
@@ -53,7 +54,7 @@ export interface AdvanceRunReservationSpec {
 }
 
 export interface AdvanceReservationPlan {
-  readonly kind: 'solicit' | 'ask_peer' | 'ask_return' | 'handover' | 'rework' | 'turn';
+  readonly kind: 'solicit' | 'ask_peer' | 'ask_return' | 'rework' | 'turn';
   readonly existingTriggerPostId?: number;
   readonly triggerPost?: {
     readonly kind: 'question' | 'note';
@@ -286,7 +287,7 @@ export function settleRunAndAdvanceWithSavepointTx(
     let currentV = caseRow.current_v;
     const deliveryRequestedEffective = input.delivery?.effective !== false;
     if (input.delivery) {
-      // 初始落库 effective: false；仅在 commitEffectiveDeliveryV 确认推进 current_v 后再标记 effective: true，防止 stoppedDuringSettlement 留下未核验交付被 close(acceptVersion) 误采纳
+      // 初始落库 effective: false；仅在 commitEffectiveDeliveryV 确认推进 current_v 后再标记 effective: true，防止 stoppedDuringSettlement 留下未核验交付
       const dIns = db
         .prepare(`INSERT INTO posts (case_id, segment, kind, from_member, source_run_id, payload_json, created_at) VALUES (?, ?, 'delivery', ?, ?, ?, ?)`)
         .run(run.case_id, run.segment, run.member_id, run.id, JSON.stringify({ ...input.delivery.payload, effective: false }), now);

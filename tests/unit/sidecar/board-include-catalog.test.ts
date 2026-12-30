@@ -42,6 +42,7 @@ function createFakeStoreAndLoader() {
         asOf: '2026-12-25T00:00:00.000Z',
         runs: [],
         cases: [],
+        activeWorkers: [],
         nextCursor: null,
         casesNextCursor: null,
         activeRunCount: 0,
@@ -113,6 +114,7 @@ test('handleBoardList 在 includeCatalog=false 时真正跳过目录/驱动探�
   for (const omittedKey of [
     'workspaces',
     'workers',
+    'activeWorkers',
     'workersSource',
     'workersStatus',
     'workersRevision',

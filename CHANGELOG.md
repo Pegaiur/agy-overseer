@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-30
+
+### Added
+- **Persistent Workers & Cross-Room Session Continuity (Worker-First)**: Create persistent Workers with `overseer_dispatch(keep: true)` (`wrk-<uuid>`) to explore across turns outside rooms, follow up continuously by `workerId`, and retire cleanly with `action: "retire"` (removing only the Worker's own AGY session directory while preserving archived reports). Persistent Workers can also be borrowed into collaboration rooms as public read-only seats or end-of-turn `ask_peer` advisors; closing a room or removing the seat preserves their session chain for continued use.
+- **Targeted Single-Worker Stop**: `overseer_stop` now accepts `workerId` to interrupt a single Worker—even while borrowed inside a room—without stopping sibling room members.
+- **`workers` Query View & V6 Live Board Adaptation**: Added the `workers` view to `overseer_query` (11 views total). Updated the live board with active persistent Worker cards, direct links to borrowed seats, room policy badges, a two-section Workers drawer, and a read-only occupancy banner (`.ov-case-occupancy`) for unreleased `unknown` holds.
+- **Modular Skill Reference Guides (13-File Bundle)**: Split on-demand collaboration guidance into bundled `multi-window.md` and `ops-and-params.md` reference docs alongside `SKILL.md` and `workers-config.md`, expanding the pure-static plugin bundle from 11 to 13 files.
+
+### Changed
+- **Breaking — Single-Track V6 Tool Contract**: Converged room lifecycle controls onto `overseer_case(open / step / close)` and unified `unknown`-hold release onto `overseer_dispatch(action: "release", runId)` (for both standalone Workers and rooms). Removed deprecated V5 write actions and fields (`pause`, `resume`, `handover`, `retention`, `messageScope`, `self_only`, `acceptVersion`, `reviewId`, `confirmedStopped`), and strictly separated `profile` (configured slot), `workerId` (runtime `wrk-<uuid>` instance), and `memberId` (in-room seat). Legacy `resume` / `resume:*` / `retry` suggested actions are read-mapped to `step` / `step:*`.
+- **Streamlined `overseer_submit_wait` & Lighter Coordinator Guidance**: Consolidated `overseer_submit_wait` into 4 actions (new dispatch, follow up persistent Worker, `case(open)`, and `case(step)`) while keeping the same accepted workspace selector options; pure seat/publish `step` calls return immediately without waiting. Slimmed always-on plugin rules and tool descriptions to keep the coordinator chat lightweight and route heavy exploration and research to persistent read-only Workers.
+
+### Fixed
+- **Prevent Action Fence Leaks in Summaries & Previews**: Stripped top-level `ovsr-action` fences from Codex terminal summaries and previews and prevented segmented ACP action fences from leaking into summaries or previews, while keeping full archived `report.md` content intact.
+- **Clearer `NOT_FOUND` Error Guidance**: Stopped recommending blind retries for `NOT_FOUND` errors (now consistently returning `next: "query_status"`), and added the explicit `reason: "run_not_found"` for missing runs in both `artifact` and `reconcile` queries.
+- **Blind-Review & Ephemeral Thread Isolation**: Stripped Codex thread evidence objects on isolated blind-review and ephemeral turns and closed board filter side channels.
+
+### Upgrade & Compatibility Notes
+- **No Database Migration Required**: Keeps the existing `overseer-v4.sqlite` schema (`user_version = 5`, 4 tables) unchanged. Historical V5 cases remain readable, releasable via `overseer_dispatch(action: "release", runId)`, closeable, and referenceable through cross-case `sources[]`. Calling `overseer_case(step)` on legacy V5 cases is rejected as read-only (`UNSUPPORTED` / `legacy_v5_case_readonly`).
+- **13-File Static Package**: Official release archives now ship 13 files (adding `skills/overseer/multi-window.md` and `skills/overseer/ops-and-params.md`).
+
 ## [5.7.0]
 
 ### Added
@@ -254,7 +275,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Standardized the top-level MCP `timeoutSeconds: 660` contract, synchronous cancellation registration, and `superseded` segment detection across single runs and multi-round sessions.
 
-[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v5.6.0...HEAD
+[Unreleased]: https://github.com/Pegaiur/agy-overseer/compare/v6.0.0...HEAD
+[6.0.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.7.0...v6.0.0
+[5.7.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.6.0...v5.7.0
 [5.6.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.5.0...v5.6.0
 [5.5.0]: https://github.com/Pegaiur/agy-overseer/compare/v5.4.1...v5.5.0
 [5.4.1]: https://github.com/Pegaiur/agy-overseer/compare/v5.4.0...v5.4.1

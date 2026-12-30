@@ -19,9 +19,14 @@ import {
   decideSingleSettlement,
   evaluateWriteDelivery,
   normalizeSuggestedActions,
-  resolveResumePlan,
+  resolveStepPlan,
   type ReviewBasis,
+  type V6RoomConfig,
 } from '@ovsr/protocol';
+
+const VERIFY_LOOP_V6: V6RoomConfig = {
+  version: 6, kind: 'room', policy: 'verify_loop', blind: true, nextInlineSlot: 3, rosterRevision: 1, removedMemberIds: [],
+};
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import { normalizeBoardSuggestedActions } from '@ovsr/protocol/ui';
 
@@ -165,7 +170,6 @@ test('evaluateWriteDelivery：隔离零变更与 direct 写类拒收触发 write
     ['ask_human(single)', { ovsrAction: { action: 'ask_human', question: '需确认方案？', valid: true } }],
     ['invalid_action(single)', { ovsrAction: { valid: false } }],
     ['ask_peer(parsed)', { parsedAction: { ok: true, implicit: false, action: { action: 'ask_peer', to: ['rev1'], question: '问询' } } }],
-    ['handover(parsed)', { parsedAction: { ok: true, implicit: false, action: { action: 'handover', to: 'author2', nextStep: '继续' } } }],
     ['action_parse_incomplete', { parsedAction: { ok: false, implicit: false, errorCode: 'action_parse_incomplete' } }],
   ] as const) {
     const res = evaluateWriteDelivery({
@@ -267,114 +271,74 @@ test('decideSingleSettlement：write_delivery_unverified 落 waiting/needs_rulin
   assert.equal(verified.exit.anchor.deliveryPostId, 43);
 });
 
-test('resolveResumePlan：next="retry" 严格限定 write_delivery_unverified、绑定原写成员/原阶段/原 cycle、禁普通 continue 获写权', () => {
-  const singlePlan = makeSingleWritePlan();
+test('resolveStepPlan：next="retry" 严格限定 verify_loop 的 write_delivery_unverified、绑定原写成员/原阶段/原 cycle、禁普通 continue 获写权', () => {
   const rlPlan = makeReviewLoopPlan();
   const validGather = { solicitPostId: 10, broadcastPostId: 15, deliveryPostId: 5, kind: 'gather' };
 
-  const singleExit = buildProtocolExitFact({
+  const rlImplExit = buildProtocolExitFact({
     class: 'needs_ruling',
     reason: 'write_delivery_unverified',
-    anchor: { stage: 'single', sourceRunId: 'run-s1' },
+    anchor: { stage: 'implement', cycle: 0, sourceRunId: 'run-impl-1' },
   });
 
-  // 1. write_delivery_unverified 下省略 next 或传 continue 必须拒收并引导 resume:retry / close
+  // 1. write_delivery_unverified 下省略 next 或传 continue 必须拒收并引导 step:retry / close
   for (const badNext of [undefined, 'continue' as const]) {
     assert.throws(
       () =>
-        resolveResumePlan({
-          plan: singlePlan,
+        resolveStepPlan({
+          plan: rlPlan,
+          v6Room: VERIFY_LOOP_V6,
           caseState: 'waiting',
           currentV: 0,
           currentQ: 0,
-          remainingRuns: 1,
+          remainingRuns: 4,
           unresolvedRunIds: [],
-          exitFact: singleExit,
+          exitFact: rlImplExit,
           next: badNext,
-          lastRun: { runId: 'run-s1', memberId: 'm1', access: 'write', stage: 'single' },
+          lastRun: { runId: 'run-impl-1', memberId: 'author', access: 'write', stage: 'implement', cycle: 0 },
         }),
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.INVALID_INPUT &&
         err.reason === 'ruling_direction_required' &&
         Array.isArray(err.details?.['suggestedActions']) &&
-        (err.details?.['suggestedActions'] as readonly string[]).includes('resume:retry'),
+        (err.details?.['suggestedActions'] as readonly string[]).includes('step:retry'),
     );
   }
 
-  // 2. 其他退出原因传 next='retry' 必须 Fail-Closed 抛 INVALID_INPUT
+  // 2. 非故障/非写未核实退出原因传 next='retry' 必须 Fail-Closed 抛 INVALID_INPUT
   for (const otherExit of [
-    buildProtocolExitFact({ class: 'fault', reason: 'run_failed', anchor: { stage: 'single', sourceRunId: 'r1' } }),
-    buildProtocolExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'single', sourceRunId: 'r1', askerMemberIds: ['m1'] } }),
+    buildProtocolExitFact({ class: 'needs_ruling', reason: 'ask_human', anchor: { stage: 'implement', sourceRunId: 'r1', askerMemberIds: ['author'] } }),
     buildProtocolExitFact({ class: 'needs_ruling', reason: 'rework_no_change', anchor: { stage: 'rework', cycle: 1, sourceRunId: 'r1' } }),
-    buildProtocolExitFact({ class: 'interrupted', reason: 'manual_pause', anchor: { stage: 'single' } }),
     null,
   ]) {
     assert.throws(
       () =>
-        resolveResumePlan({
-          plan: singlePlan,
+        resolveStepPlan({
+          plan: rlPlan,
+          v6Room: VERIFY_LOOP_V6,
           caseState: 'waiting',
           currentV: 0,
           currentQ: 0,
-          remainingRuns: 2,
+          remainingRuns: 4,
           unresolvedRunIds: [],
           exitFact: otherExit,
           next: 'retry',
-          lastRun: { runId: 'r1', memberId: 'm1', access: 'write', stage: 'single' },
+          lastRun: { runId: 'r1', memberId: 'author', access: 'write', stage: 'implement' },
         }),
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.INVALID_INPUT &&
-        err.reason === 'retry_requires_write_delivery_unverified',
+        err.reason === 'retry_requires_write_failure',
     );
   }
 
-  // 3. single 支持凭 extraRuns 补足预算执行 next='retry'
+  // 3. review_loop 首轮 implement 无 currentV 保持 stage='implement', cycle=0，且强校验 1+reviewers 预算与原写成员（支持 extraRuns 补足）
   assert.throws(
     () =>
-      resolveResumePlan({
-        plan: singlePlan,
-        caseState: 'waiting',
-        currentV: 0,
-        currentQ: 0,
-        remainingRuns: 0,
-        unresolvedRunIds: [],
-        exitFact: singleExit,
-        next: 'retry',
-        lastRun: { runId: 'run-s1', memberId: 'm1', access: 'write', stage: 'single' },
-      }),
-    (err: unknown) => err instanceof ContractError && err.reason === 'budget_exhausted',
-  );
-  const singleRetry = resolveResumePlan({
-    plan: singlePlan,
-    caseState: 'waiting',
-    currentV: 0,
-    currentQ: 0,
-    remainingRuns: 0,
-    extraRuns: 1,
-    unresolvedRunIds: [],
-    exitFact: singleExit,
-    next: 'retry',
-    lastRun: { runId: 'run-s1', memberId: 'm1', access: 'write', stage: 'single' },
-  });
-  assert.equal(singleRetry.kind, 'retry');
-  assert.equal(singleRetry.next, 'retry');
-  assert.equal(singleRetry.stage, 'single');
-  assert.equal(singleRetry.writesWorkspace, true);
-  assert.deepEqual(singleRetry.targetMembers, ['m1']);
-  assert.equal(singleRetry.extraRuns, 1);
-
-  // 4. review_loop 首轮 implement 无 currentV 保持 stage='implement', cycle=0，且强校验 1+reviewers 预算与原写成员
-  const rlImplExit = buildProtocolExitFact({
-    class: 'needs_ruling',
-    reason: 'write_delivery_unverified',
-    anchor: { stage: 'implement', cycle: 0, sourceRunId: 'run-impl-1' },
-  });
-  assert.throws(
-    () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan: rlPlan,
+        v6Room: VERIFY_LOOP_V6,
         caseState: 'waiting',
         currentV: 0,
         currentQ: 0,
@@ -389,8 +353,9 @@ test('resolveResumePlan：next="retry" 严格限定 write_delivery_unverified、
   );
   assert.throws(
     () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan: rlPlan,
+        v6Room: VERIFY_LOOP_V6,
         caseState: 'waiting',
         currentV: 0,
         currentQ: 0,
@@ -402,32 +367,38 @@ test('resolveResumePlan：next="retry" 严格限定 write_delivery_unverified、
       }),
     (err: unknown) => err instanceof ContractError && err.reason === 'budget_exhausted',
   );
-  const rlImplRetry = resolveResumePlan({
+  const rlImplRetry = resolveStepPlan({
     plan: rlPlan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 0,
     currentQ: 0,
-    remainingRuns: 2,
+    remainingRuns: 1,
+    extraRuns: 1,
     unresolvedRunIds: [],
     exitFact: rlImplExit,
     next: 'retry',
     lastRun: { runId: 'run-impl-1', memberId: 'author', access: 'write', stage: 'implement', cycle: 0 },
   });
-  assert.equal(rlImplRetry.kind, 'retry');
-  assert.equal(rlImplRetry.next, 'retry');
-  assert.equal(rlImplRetry.stage, 'implement');
-  assert.equal(rlImplRetry.cycle, 0);
-  assert.equal(rlImplRetry.writesWorkspace, true);
-  assert.deepEqual(rlImplRetry.targetMembers, ['author']);
+  assert.equal(rlImplRetry.kind, 'launch');
+  if (rlImplRetry.kind === 'launch') {
+    assert.equal(rlImplRetry.launchKind, 'retry');
+    assert.equal(rlImplRetry.stage, 'implement');
+    assert.equal(rlImplRetry.cycle, 0);
+    assert.equal(rlImplRetry.writesWorkspace, true);
+    assert.deepEqual(rlImplRetry.targetMembers, ['author']);
+    assert.equal(rlImplRetry.extraRuns, 1);
+  }
 
-  // 5. review_loop rework 保持原 cycle=1 并保留 gather 广播与 1+reviewers 预算检查
+  // 4. review_loop rework 保持原 cycle=1 并保留 gather 广播与 1+reviewers 预算检查
   const rlReworkExit = buildProtocolExitFact({
     class: 'needs_ruling',
     reason: 'write_delivery_unverified',
     anchor: { stage: 'rework', cycle: 1, sourceRunId: 'run-rw-1' },
   });
-  const rlReworkRetry = resolveResumePlan({
+  const rlReworkRetry = resolveStepPlan({
     plan: rlPlan,
+    v6Room: VERIFY_LOOP_V6,
     caseState: 'waiting',
     currentV: 5,
     currentQ: 10,
@@ -439,40 +410,46 @@ test('resolveResumePlan：next="retry" 严格限定 write_delivery_unverified、
     next: 'retry',
     lastRun: { runId: 'run-rw-1', memberId: 'author', access: 'write', stage: 'rework', cycle: 1 },
   });
-  assert.equal(rlReworkRetry.kind, 'retry');
-  assert.equal(rlReworkRetry.next, 'retry');
-  assert.equal(rlReworkRetry.stage, 'rework');
-  assert.equal(rlReworkRetry.cycle, 1);
-  assert.equal(rlReworkRetry.writesWorkspace, true);
-  assert.deepEqual(rlReworkRetry.targetMembers, ['author']);
+  assert.equal(rlReworkRetry.kind, 'launch');
+  if (rlReworkRetry.kind === 'launch') {
+    assert.equal(rlReworkRetry.launchKind, 'retry');
+    assert.equal(rlReworkRetry.stage, 'rework');
+    assert.equal(rlReworkRetry.cycle, 1);
+    assert.equal(rlReworkRetry.writesWorkspace, true);
+    assert.deepEqual(rlReworkRetry.targetMembers, ['author']);
+  }
 });
 
-test('建议动作、原因中文标签与 MCP Tool Schema 对 resume:retry 与新原因全量对齐', () => {
-  assert.equal(PROTOCOL_SUGGESTED_ACTIONS.includes('resume:retry'), true);
-  assert.equal(SUGGESTED_ACTIONS.includes('resume:retry'), true);
+test('建议动作、原因中文标签与 MCP Tool Schema 对 step:retry 与新原因全量对齐', () => {
+  assert.equal(PROTOCOL_SUGGESTED_ACTIONS.includes('step:retry'), true);
+  assert.equal(SUGGESTED_ACTIONS.includes('step:retry'), true);
   assert.equal(SUGGESTED_ACTIONS.includes('retry'), true);
-  assert.deepEqual(normalizeSuggestedActions(['resume:retry', 'retry', 'close']), [
-    'resume:retry',
+  assert.deepEqual(normalizeSuggestedActions(['step:retry', 'retry', 'close']), [
+    'step:retry',
     'retry',
     'close',
   ]);
-  assert.equal(SUGGESTED_ACTION_LABELS['resume:retry'], '重试当前写阶段');
-  // 看板归一化保持裸 retry -> resume 历史语义独立，同时完整放行 resume:retry
-  assert.deepEqual([...normalizeBoardSuggestedActions(['resume:retry', 'close'])], [
-    'resume:retry',
+  assert.deepEqual(normalizeSuggestedActions(['resume:retry', 'close']), [
+    'step:retry',
     'close',
   ]);
-  assert.deepEqual([...normalizeBoardSuggestedActions(['retry', 'close'])], ['resume', 'close']);
+  assert.equal(SUGGESTED_ACTION_LABELS['step:retry'], '重试当前写阶段');
+  // 看板归一化兼容历史 resume:retry -> step:retry 及裸 retry -> step
+  assert.deepEqual([...normalizeBoardSuggestedActions(['resume:retry', 'close'])], [
+    'step:retry',
+    'close',
+  ]);
+  assert.deepEqual([...normalizeBoardSuggestedActions(['retry', 'close'])], ['step', 'close']);
 
   const exit = buildProtocolExitFact({
     class: 'needs_ruling',
     reason: 'write_delivery_unverified',
     anchor: { stage: 'implement', cycle: 0, sourceRunId: 'r-1' },
   });
-  assert.deepEqual([...computeProtocolSuggestedActions({ exit })], ['resume:retry', 'close']);
+  assert.deepEqual([...computeProtocolSuggestedActions({ exit })], ['step:retry', 'close']);
   assert.deepEqual(
     [...computeProtocolSuggestedActions({ exit, unresolvedRunIds: ['run-u1'] })],
-    ['release', 'resume:retry', 'close'],
+    ['release', 'step:retry', 'close'],
   );
 
   // 原因字典全量覆盖
@@ -490,29 +467,29 @@ test('建议动作、原因中文标签与 MCP Tool Schema 对 resume:retry 与�
     assert.ok(RUN_REASON_LABELS[key], `RUN_REASON_LABELS 缺少 ${key}`);
   }
 
-  // overseer_case(resume) 与 overseer_submit_wait(resume) 的 next 枚举包含 retry
+  // overseer_case(step) 与 overseer_submit_wait(step) 的 next 枚举包含 retry（publish 已转为独立布尔键）
   const defs = buildCanonicalToolDefinitions('next');
   const caseDef = defs.find((d) => d.name === 'overseer_case')!;
-  const caseResume = (caseDef.inputSchema.oneOf ?? []).find(
-    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'resume'),
+  const caseStep = (caseDef.inputSchema.oneOf ?? []).find(
+    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'step'),
   ) as { readonly properties: Record<string, Record<string, unknown>> };
-  assert.deepEqual(caseResume.properties['next']?.['enum'], [
+  assert.deepEqual(caseStep.properties['next']?.['enum'], [
     'continue',
     'retry',
     'review',
     'rework',
-    'publish',
   ]);
+  assert.equal(caseStep.properties['publish']?.['type'], 'boolean');
 
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
-  const swResume = (swDef.inputSchema.oneOf ?? []).find(
-    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'resume'),
+  const swStep = (swDef.inputSchema.oneOf ?? []).find(
+    (b) => ((b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'step'),
   ) as { readonly properties: Record<string, Record<string, unknown>> };
-  assert.deepEqual(swResume.properties['next']?.['enum'], [
+  assert.deepEqual(swStep.properties['next']?.['enum'], [
     'continue',
     'retry',
     'review',
     'rework',
-    'publish',
   ]);
+  assert.equal(swStep.properties['publish']?.['type'], 'boolean');
 });

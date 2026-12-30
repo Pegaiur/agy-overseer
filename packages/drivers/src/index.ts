@@ -170,8 +170,11 @@ export {
   computePersistentGeminiDir,
   computePersistentSessionKey,
   computeTempGeminiDir,
+  computeWorkerGeminiDir,
+  computeWorkerSessionKey,
   createAgyAcpDriver,
   spawnAgyProcess,
+  verifyPersistentDirOwnership,
   type AgyAcpDriverOptions,
   type AgySpawnSpec,
 } from './agy-acp.ts';

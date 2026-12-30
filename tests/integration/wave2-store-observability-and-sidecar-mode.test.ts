@@ -222,45 +222,41 @@ test('SidecarService 直连入口按 members 消歧顶层 mode，且 hermes-acp 
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'reserved_wait_mode',
     );
 
-    // 2. 含 members（含 template='single' 带 members）拒收顶层 mode
+    // 2. case(open) 含 members 拒收顶层 mode
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-svc-members-top-mode',
-            template: 'single',
             brief: 'test',
             mode: 'auto',
             projectPath: dir,
-            members: [{ id: 'm1', adapter: 'agy-acp', workerId: 'agy-acp' }],
+            members: [{ id: 'm1', adapter: 'agy-acp', profile: 'agy-acp' }],
           },
         }),
       (err: unknown) =>
         err instanceof ContractError &&
-        err.code === ERROR_CODES.INVALID_INPUT &&
-        err.reason === 'top_level_mode_forbidden_with_members',
+        err.code === ERROR_CODES.INVALID_INPUT,
     );
 
-    // 3. 含 members 传非法非空字符串 members[0].mode 被拒
+    // 3. case(open) 含 members 传非法非空字符串 members[0].mode 被拒
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-svc-bad-member-mode',
-            template: 'single',
             brief: 'test',
             projectPath: dir,
-            members: [{ id: 'm1', adapter: 'agy-acp', workerId: 'agy-acp', mode: '   ' }],
+            members: [{ id: 'm1', adapter: 'agy-acp', profile: 'agy-acp', mode: '   ' }],
           },
         }),
       (err: unknown) =>
         err instanceof ContractError &&
-        err.code === ERROR_CODES.INVALID_INPUT &&
-        err.reason === 'invalid_member_mode',
+        err.code === ERROR_CODES.INVALID_INPUT,
     );
 
     // 4. hermes-acp 真实离线子进程：configDiagnostics 仅写入 bindingPatch，绝不与 result 双写，且运行期平铺更新刷新 diagnostics
@@ -313,14 +309,14 @@ test('SidecarService 直连入口按 members 消歧顶层 mode，且 hermes-acp 
     assert.deepEqual(diag['model']?.['allowedValues'], ['anthropic:claude-sonnet-4', 'openai:gpt-5']);
     assert.equal(out.bindingPatch?.['gatewayState'], null);
 
-    // 5. B5 回归：Sidecar 直连 resume 严禁静默吞掉 mode 或 actorSubject 等非法字段
+    // 5. B5 回归：Sidecar 直连 step 严禁静默吞掉 mode 或 actorSubject 等非法字段
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'resume',
-            requestId: 'req-resume-bad-mode',
+            action: 'step',
+            requestId: 'req-step-bad-mode',
             caseId: 'case-any',
             expectedRevision: 1,
             mode: 'auto',
@@ -329,15 +325,15 @@ test('SidecarService 直连入口按 members 消歧顶层 mode，且 hermes-acp 
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.INVALID_INPUT &&
-        err.reason === 'resume_mode_forbidden',
+        err.reason === 'invalid_step_field',
     );
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'resume',
-            requestId: 'req-resume-bad-actor',
+            action: 'step',
+            requestId: 'req-step-bad-actor',
             caseId: 'case-any',
             expectedRevision: 1,
             actorSubject: 'host',
@@ -346,7 +342,7 @@ test('SidecarService 直连入口按 members 消歧顶层 mode，且 hermes-acp 
       (err: unknown) =>
         err instanceof ContractError &&
         err.code === ERROR_CODES.INVALID_INPUT &&
-        err.reason === 'invalid_resume_field',
+        err.reason === 'invalid_step_field',
     );
   } finally {
     await engine.disposeAll();

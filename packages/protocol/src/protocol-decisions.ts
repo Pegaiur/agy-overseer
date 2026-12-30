@@ -8,7 +8,9 @@ import type { OvsrActionParseResult } from './ovsr-action-validate.ts';
 
 export {
   decideSalonTurn,
+  isMessageClearingControlPost,
   reconstructSalonRoundVotes,
+  type ControlPostMessageCheckLike,
   type SalonRoundReplyRecord,
   type SalonTurnDecision,
 } from './salon-decisions.ts';
@@ -269,7 +271,7 @@ export interface ReworkSettlementDecisionInput {
 
 export type ReworkSettlementDecision =
   | { readonly kind: 'trigger_review'; readonly implicitOutcome: boolean }
-  | { readonly kind: 'peer_action'; readonly action: 'ask_peer' | 'handover' }
+  | { readonly kind: 'peer_action'; readonly action: 'ask_peer' }
   | { readonly kind: 'wait'; readonly exitFact: ProtocolExitFact };
 
 /** 返工证据结算纯决策（live 须显式 changed、frozen 有变更容忍隐式且零变更/同前版落 rework_no_change、unavailable 落 review_unverified）。 */
@@ -301,7 +303,7 @@ export function decideReworkSettlement(input: ReworkSettlementDecisionInput): Re
   }
 
   const act = p.action;
-  if (act?.action === 'ask_peer' || act?.action === 'handover') return { kind: 'peer_action', action: act.action };
+  if (act?.action === 'ask_peer') return { kind: 'peer_action', action: act.action };
   if (act?.action === 'ask_human') {
     return {
       kind: 'wait',

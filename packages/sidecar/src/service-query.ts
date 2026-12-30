@@ -7,11 +7,13 @@ import {
   extractActorConversationId,
   findDisallowedQueryKeys,
   isQueryViewName,
+  isWorkerRuntimeState,
   type CaseState,
   type CaseTemplate,
   type DriverRegistryPort,
   type QueryViewName,
   type RunStatus,
+  type WorkerRuntimeState,
 } from '@ovsr/protocol';
 import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import { reconcileCodexRun, type ReconcileCodexOptions } from '@ovsr/drivers';
@@ -82,7 +84,7 @@ function validateSidecarQueryLimit(view: QueryViewName, rawLimit: unknown): void
   }
 }
 
-/** 统一处理全部 10 个 overseer_query 视图（共用声明式视图参数白名单、生效临时轮脱敏、热读 workers.json 与离线 reconcile）。 */
+/** 统一处理全部 11 个 overseer_query 视图（含 workers 视图）。 */
 export async function handleFullQueryView(params: {
   readonly input: Record<string, unknown>;
   readonly actor?: Readonly<Record<string, unknown>>;
@@ -94,6 +96,7 @@ export async function handleFullQueryView(params: {
 }): Promise<unknown> {
   const { input, actor, store, drivers, workersLoader, reconcileOptions, runsDir } = params;
   const rawView = asOptStr(input['view']) ?? 'projects';
+
   if (!isQueryViewName(rawView)) {
     throw new ContractError(ERROR_CODES.INVALID_INPUT, `不支持的 query view=${rawView}。`, {
       reason: 'unsupported_query_view',
@@ -117,6 +120,26 @@ export async function handleFullQueryView(params: {
   const projectPath = resolveQueryProjectPath(input);
 
   switch (view) {
+    case 'workers': {
+      const rawState = asOptStr(input['state']);
+      if (rawState !== undefined && !isWorkerRuntimeState(rawState)) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          `无效的 query(workers).state：${rawState}`,
+        );
+      }
+      return store.queryWorkersView({
+        projectId: asOptStr(input['projectId']),
+        projectPath,
+        state: rawState as WorkerRuntimeState | undefined,
+        keep: asOptBool(input['keep']),
+        leased: asOptBool(input['leased']),
+        adapter: asOptStr(input['adapter']),
+        conversationId: asOptStr(input['conversationId']),
+        limit: asOptNum(input['limit']),
+        cursor: asOptStr(input['cursor']),
+      });
+    }
     case 'request': {
       const requestId = asOptStr(input['requestId']);
       if (!requestId) {

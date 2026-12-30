@@ -4,6 +4,7 @@ import {
   buildProtocolExitFact,
   decideReworkSettlement,
   evaluateWriteDelivery,
+  parseV6WorkerConfig,
   sanitizeInteractionSummary,
   type ProtocolTurnContext,
   type TerminalRunStatus,
@@ -200,7 +201,7 @@ export function buildSingleTemplateSettlementPlan(
         };
       }
 
-      if (p.action?.action === 'ask_peer' || p.action?.action === 'handover') {
+      if (p.action?.action === 'ask_peer') {
         return {
           transitionToWaiting: {
             exitFact: buildProtocolExitFact({
@@ -244,9 +245,9 @@ export function buildSingleTemplateSettlementPlan(
         };
       }
 
-      const isStandbyRetention =
-        ctx.plan.retention === 'standby' || ctx.caseDetail.config['retention'] === 'standby';
-      if (isStandbyRetention) {
+      const v6Worker = parseV6WorkerConfig(ctx.caseDetail.config['v6']);
+      const keepWaitingOnClean = v6Worker !== null && !v6Worker.turnRetireOnClean;
+      if (keepWaitingOnClean) {
         return {
           transitionToWaiting: {
             exitFact: buildProtocolExitFact({

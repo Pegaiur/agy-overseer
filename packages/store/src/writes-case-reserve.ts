@@ -1,8 +1,10 @@
-// packages/store/src/writes-case-reserve.ts — 恢复预留、交接后继预留与轮内 peer-ask 单事务写路径
+// packages/store/src/writes-case-reserve.ts — 推进预留与轮内 peer-ask 单事务写路径
 
 import crypto from 'node:crypto';
 import {
-  ContractError, ERROR_CODES, buildProtocolExitFact, isActiveRunStatus,
+  ContractError, ERROR_CODES, assertNoBorrowedPersistentInBlindBatch,
+  buildProtocolExitFact, isActiveRunStatus,
+  parseV6RoomConfig, parseV6WorkerConfig,
   type CaseTemplate, type ProtocolExitFact, type ProtocolTurnContext,
   type RunAccess, type TurnStage,
 } from '@ovsr/protocol';
@@ -15,9 +17,9 @@ import {
   assertTargetMembersNotBusy,
   insertRunRow,
   queryUnresolvedUnknownRunIds,
-  recordDeferredPeerFailure,
   resolveFrozenMemberSnapshotJson,
 } from './writes-primitives.ts';
+import { assertWorkerInstancePhysicallyFreeInTx } from './writes-worker-lease.ts';
 
 export {
   reserveInlinePeerAskTx,
@@ -32,6 +34,7 @@ export interface ReserveRunSpec {
   readonly purpose: string;
   readonly access: RunAccess;
   readonly workspaceId?: string | null;
+  readonly workerInstanceId?: string | null;
   readonly sessionKey?: string | null;
   readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;
@@ -45,7 +48,7 @@ export interface ReserveCaseRunsInput {
   readonly caseId: string;
   readonly segment: number;
   readonly instanceId: string;
-  readonly kind: 'resume' | 'handover';
+  readonly kind: 'resume';
   readonly stage: TurnStage;
   readonly cycle?: number;
   readonly triggerPost?: {
@@ -78,7 +81,6 @@ export interface ReserveCaseRunsResult {
 
 export type ReserveCaseRunsCoreKind =
   | 'resume'
-  | 'handover'
   | 'solicit'
   | 'ask_peer'
   | 'ask_return'
@@ -190,7 +192,7 @@ export interface CaseRowForReserve {
   readonly current_q: number;
 }
 
-/** 在调用方既有事务内执行后继 Runs 预留（不吞错，供 resumeCaseTx、reserveCaseRunsTx 与结算 SAVEPOINT 复用）。 */
+/** 在调用方既有事务内执行后继 Runs 预留（不吞错，供 stepV6RoomTx、reserveCaseRunsTx 与结算 SAVEPOINT 复用）。 */
 export function reserveCaseRunsInCurrentTx(
   db: SqliteDatabaseLike,
   caseRow: CaseRowForReserve,
@@ -204,10 +206,34 @@ export function reserveCaseRunsInCurrentTx(
 } {
   const visBefore = buildBlindVisibilityContext(db, caseRow.id, caseRow.state);
   const bbBefore = visBefore.blockingBlind;
-  if (input.kind === 'handover' && bbBefore.blocked) {
-    throw new ContractError(ERROR_CODES.STALE_CONTROL, '存在阻断盲审，禁止执行 handover。', {
-      reason: 'blind_review_pending',
-    });
+
+  const rosterMembers = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
+  // 共享预留路径盲审门禁：建房、调席、手动盲审与自动盲审同源拦截借入持久 Worker
+  const isBlindReservationBatch = (() => {
+    if (input.kind === 'ask_peer' || input.kind === 'ask_return') return false;
+    if (input.independentReview === true) return true;
+    if (input.triggerPost?.payload?.['independentReview'] === true) return true;
+    if (input.stage === 'salon_blind') return true;
+    if (input.stage === 'review' && input.kind === 'solicit' && input.independentReview !== false) {
+      return true;
+    }
+    if (input.runs.some((r) => r.inputPayload?.['independentBlind'] === true)) return true;
+    if (input.existingTriggerPostId !== undefined) {
+      const existingRow = db
+        .prepare(`SELECT payload_json FROM posts WHERE id = ? AND case_id = ?`)
+        .get(input.existingTriggerPostId, caseRow.id) as { payload_json: string } | undefined;
+      if (existingRow) {
+        const ep = parseJsonObject(existingRow.payload_json);
+        if (ep['independentReview'] === true || ep['stage'] === 'salon_blind') return true;
+      }
+    }
+    return false;
+  })();
+  if (isBlindReservationBatch) {
+    assertNoBorrowedPersistentInBlindBatch(
+      { members: rosterMembers },
+      input.runs.map((spec) => spec.memberId),
+    );
   }
 
   let triggerPostId: number | null = input.existingTriggerPostId ?? null;
@@ -285,7 +311,7 @@ export function reserveCaseRunsInCurrentTx(
   } else {
     const directNeed = input.runs.length;
     const extraReserve =
-      input.kind === 'handover' || input.kind === 'rework' || input.kind === 'resume'
+      input.kind === 'rework' || input.kind === 'resume'
         ? reservedForFutureReview
         : 0;
     const totalNeed = directNeed + extraReserve;
@@ -307,13 +333,51 @@ export function reserveCaseRunsInCurrentTx(
     }
   }
 
+  const caseConfigObj = parseJsonObject(caseRow.config_json);
+  const v6RoomCfg = parseV6RoomConfig(caseConfigObj['v6']);
+  const v6WorkerCfg = parseV6WorkerConfig(caseConfigObj['v6']);
+  const workerIdByMember = new Map<string, string>();
+  for (const m of rosterMembers) {
+    if (typeof m['id'] === 'string' && typeof m['workerInstanceId'] === 'string' && m['workerInstanceId'].trim().length > 0) {
+      workerIdByMember.set(m['id'], m['workerInstanceId'].trim());
+    }
+  }
+  const resolveSpecWorkerInstanceId = (spec: ReserveRunSpec): string | null => {
+    if (typeof spec.workerInstanceId === 'string' && spec.workerInstanceId.trim().length > 0) {
+      return spec.workerInstanceId.trim();
+    }
+    const fromRoster = workerIdByMember.get(spec.memberId);
+    if (fromRoster) return fromRoster;
+    return v6WorkerCfg ? caseRow.id : null;
+  };
+
   const normalizedBatch = input.runs.map((spec) => ({
     adapter: spec.adapter,
     memberId: spec.memberId,
+    workerInstanceId: resolveSpecWorkerInstanceId(spec),
     sessionKey: normalizeSessionResourceKey(spec.sessionKey, spec.adapter),
     pendingThreadId: spec.pendingThreadId ?? null,
     memoryKey: normalizeMemoryResourceKey(spec.memoryKey),
   }));
+
+  // 凡预留批次成员/项具备 workerInstanceId，强制校验跨房外+已参与房零未释放占位（防 session/memory 为 NULL 时并发重入）
+  const seenBatchWorkerIds = new Set<string>();
+  for (const item of normalizedBatch) {
+    if (!item.workerInstanceId) continue;
+    if (seenBatchWorkerIds.has(item.workerInstanceId)) {
+      throw new ContractError(
+        ERROR_CODES.BUSY,
+        `同一预留批次重复调度持久 Worker ${item.workerInstanceId}，拒绝并发重入。`,
+        {
+          reason: 'worker_busy',
+          details: { reason: 'worker_busy', workerId: item.workerInstanceId, next: 'wait' },
+        },
+      );
+    }
+    seenBatchWorkerIds.add(item.workerInstanceId);
+    assertWorkerInstancePhysicallyFreeInTx(db, item.workerInstanceId, [caseRow.id]);
+  }
+
   checkSessionAndMemoryConflicts(db, normalizedBatch, { currentCaseId: caseRow.id });
   assertTargetMembersNotBusy(
     db,
@@ -367,6 +431,9 @@ export function reserveCaseRunsInCurrentTx(
       : undefined;
     const runInput = {
       ...(spec.inputPayload ?? {}),
+      ...(v6RoomCfg !== null && spec.inputPayload?.['rosterRevision'] === undefined
+        ? { rosterRevision: v6RoomCfg.rosterRevision }
+        : {}),
       ...(resolvedTurnContext ? { turnContext: resolvedTurnContext } : {}),
       ...(input.kind === 'ask_peer' && triggerPostId ? { askPostId: triggerPostId } : {}),
       ...(input.runBroadcastPostId ? { broadcastPostId: input.runBroadcastPostId } : {}),
@@ -375,7 +442,16 @@ export function reserveCaseRunsInCurrentTx(
       ...(spec.initialBinding ?? {}),
       ...(spec.pendingThreadId ? { pendingThreadId: spec.pendingThreadId } : {}),
     };
-    const execJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, spec.memberId, spec.executionSnapshot);
+    const execJson = resolveFrozenMemberSnapshotJson(
+      caseRow.config_json,
+      spec.memberId,
+      spec.executionSnapshot,
+      {
+        membersJson: caseRow.members_json,
+        workerInstanceId: normalizedBatch[i]!.workerInstanceId,
+        caseId: caseRow.id,
+      },
+    );
     insertRunRow(db, {
       id: newRunId,
       caseId: caseRow.id,
@@ -407,9 +483,8 @@ export function reserveCaseRunsInCurrentTx(
 }
 
 /**
- * 单事务原子预留 resume 或 handover 后继 Runs（带 SAVEPOINT 局部回滚至 waiting）：
+ * 单事务原子预留后继 Runs（带 SAVEPOINT 局部回滚至 waiting）：
  * - 强校验 Case running / segment / 无未释放 unknown；
- * - handover 额外核验前任 Run 已终态且已释放，且同树复用既有工作区；
  * - review_loop 生产期保留完整评审名册配对预算。
  */
 export function reserveCaseRunsTx(
@@ -479,27 +554,6 @@ export function reserveCaseRunsTx(
       db.exec('RELEASE SAVEPOINT ovsr_reserve_sp;');
       reservedRunIds = [];
 
-      // 非盲 consult 仍有活跃兄弟 Run 时延迟退出，保留直连失败原因待齐卷汇总
-      if (
-        input.kind === 'handover' &&
-        hasActiveSiblingsInNonBlindConsult(db, caseRow, input.requirePredecessorSettledRunId ?? '')
-      ) {
-        recordDeferredPeerFailure(db, caseRow.id, caseRow.config_json, check.reason, now, {
-          segment: caseRow.segment,
-          solicitPostId: caseRow.current_q,
-        });
-        return {
-          ok: false,
-          caseState: 'running',
-          revision: caseRow.revision,
-          remainingRuns: caseRow.remaining_runs,
-          currentQ: caseRow.current_q,
-          triggerPostId: null,
-          reservedRunIds: [],
-          exitFact: null,
-        };
-      }
-
       const waitFact = buildProtocolExitFact({
         class: check.isBudget ? 'needs_ruling' : 'fault',
         reason: check.reason,
@@ -558,7 +612,7 @@ export interface TransitionIdleCaseToWaitingInput {
   readonly now?: string;
 }
 
-/** 当 Case 仍处 running 但无在途非轮内 Run 时（如 handover 复核被阻断），原子切回 waiting 防滞留。 */
+/** 当 Case 仍处 running 但无在途非轮内 Run 时，原子切回 waiting 防滞留。 */
 export function transitionIdleCaseToWaitingTx(
   db: SqliteDatabaseLike,
   input: TransitionIdleCaseToWaitingInput,

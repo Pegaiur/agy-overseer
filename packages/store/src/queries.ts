@@ -4,6 +4,8 @@ import {
   ContractError,
   ERROR_CODES,
   buildProtocolExitEnvelope,
+  isV6RoomCaseConfig,
+  isV6WorkerCaseConfig,
   type BlockingBlindProjection,
   type CaseState,
   type CaseTemplate,
@@ -28,6 +30,7 @@ import {
 import { parseReturnHolds } from './return-holds.ts';
 import {
   buildBlindVisibilityContext,
+  sanitizeCaseConfigForExternal,
   sanitizeControlPayloadForExternal,
   sanitizeMemberForExternal,
   type BlindVisibilityContext,
@@ -140,6 +143,11 @@ export function resolveCaseExitEnvelope(
     effectiveFact.class !== 'fault' &&
     template === 'consult' &&
     (solicitFlags.currentSolicitBlind ?? config['independentReview'] === true);
+  const entityKind = isV6WorkerCaseConfig(config)
+    ? 'worker'
+    : isV6RoomCaseConfig(config)
+      ? 'room'
+      : 'legacy_v5';
   const env = buildProtocolExitEnvelope({
     fact: effectiveFact,
     caseState: state,
@@ -149,6 +157,7 @@ export function resolveCaseExitEnvelope(
     unresolvedRunIds,
     blindReadyToPublish: blockingBlind.state === 'ready_to_publish',
     isBlindOrMultiAskHuman: isBlindConsultAsk,
+    entityKind,
   });
   return {
     ...env,
@@ -456,15 +465,20 @@ function readCaseDetailInternal(
       ? rawMembers
       : rawMembers.map((m) => sanitizeMemberForExternal(m));
 
+  const normalizedConfig = normalizeCaseConfigOnRead(
+    parseJsonObject(row['config_json'] as string),
+    caseId,
+    String(row['updated_at']),
+  );
+
   return {
     ...statusView,
     brief: String(row['brief']),
     actorSubject: (row['actor_subject'] as string | null) ?? null,
-    config: normalizeCaseConfigOnRead(
-      parseJsonObject(row['config_json'] as string),
-      caseId,
-      String(row['updated_at']),
-    ),
+    config:
+      viewer === 'internal_gather'
+        ? normalizedConfig
+        : sanitizeCaseConfigForExternal(normalizedConfig),
     members: filteredMembers,
     returnHolds: parseReturnHolds(row['return_holds_json'] as string),
     runs: runRows.map((r) => mapRunRowToStatus(r)),

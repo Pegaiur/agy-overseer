@@ -9,7 +9,6 @@ import http from 'node:http';
 import {
   ContractError,
   ERROR_CODES,
-  normalizeSingleDispatch,
 } from '@ovsr/protocol';
 import { buildCanonicalToolDefinitions } from '@ovsr/protocol/tools';
 import {
@@ -17,8 +16,6 @@ import {
   assertNoActiveLegacySidecar,
   createRuntimeLayout,
   drainLegacySidecar,
-  foldPathKey,
-  realpathSafe,
 } from '@ovsr/platform';
 import {
   DriverRegistry,
@@ -217,13 +214,13 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
   // P1-3 静态 Schema 与相对路径校验
   const defs = buildCanonicalToolDefinitions('release');
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
-  const caseStartBranch = (swDef.inputSchema.oneOf ?? []).find(
-    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'start',
+  const caseOpenBranch = (swDef.inputSchema.oneOf ?? []).find(
+    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'open',
   ) as Record<string, any>;
-  assert.ok(caseStartBranch, 'overseer_submit_wait 必须包含 case start 分支');
-  assert.equal('prompt' in caseStartBranch.properties, false, 'case start 分支不得暴露 prompt');
-  assert.ok(caseStartBranch.properties.members?.items, 'case start 分支 members 必须绑定 items');
-  assert.equal(caseStartBranch.properties.members.items.additionalProperties, false);
+  assert.ok(caseOpenBranch, 'overseer_submit_wait 必须包含 case open 分支');
+  assert.equal('prompt' in caseOpenBranch.properties, false, 'case open 分支不得暴露 prompt');
+  assert.ok(caseOpenBranch.properties.members?.items, 'case open 分支 members 必须绑定 items');
+  assert.equal(caseOpenBranch.properties.members.items.additionalProperties, false);
 
   for (const relPath of ['.', './repo', 'sub/dir']) {
     assert.throws(() => assertAbsoluteLocalPathOrFileUri(relPath), ContractError);
@@ -232,7 +229,14 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
       InvalidParamsError,
     );
     assert.throws(
-      () => validateCaseInput({ action: 'start', requestId: 'req-rel-c', brief: 'hi', projectPath: relPath }),
+      () =>
+        validateCaseInput({
+          action: 'open',
+          requestId: 'req-rel-c',
+          brief: 'hi',
+          members: [{ id: 'm1', adapter: 'agy-acp' }],
+          projectPath: relPath,
+        }),
       InvalidParamsError,
     );
     assert.throws(
@@ -276,11 +280,11 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
       return (resp.result as { structuredContent: { ok: boolean; data?: any; error?: any } }).structuredContent;
     };
 
-    // P1-2a: { profile: 'worker', prompt } 省略 purpose -> implement/write，同检出并发写返 BUSY
+    // P1-2a: { profile: 'worker', brief } 省略 purpose -> implement/write，同检出并发写返 BUSY
     const w1 = await call('overseer_dispatch', {
       requestId: 'req-p12-w1',
       profile: 'worker',
-      prompt: 'worker-write-1',
+      brief: 'worker-write-1',
       projectPath: repoDir,
     });
     assert.equal(w1.ok, true, JSON.stringify(w1));
@@ -289,7 +293,7 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
     const w2 = await call('overseer_dispatch', {
       requestId: 'req-p12-w2',
       profile: 'worker',
-      prompt: 'worker-write-2',
+      brief: 'worker-write-2',
       projectPath: repoDir,
     });
     assert.equal(w2.ok, false, '同检出并发写必须返 BUSY');
@@ -301,11 +305,11 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
     assert.equal(w1Status.data.purpose, 'implement');
     assert.equal(w1Status.data.access, 'write');
 
-    // P1-2b: { profile: 'gpt-expert', prompt } 省略 purpose -> research/read
+    // P1-2b: { profile: 'gpt-expert', brief } 省略 purpose -> research/read
     const exp = await call('overseer_dispatch', {
       requestId: 'req-p12-exp',
       profile: 'gpt-expert',
-      prompt: 'gpt-expert-read',
+      brief: 'gpt-expert-read',
       projectPath: repoDir,
     });
     assert.equal(exp.ok, true, JSON.stringify(exp));
@@ -314,11 +318,11 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
     assert.equal(expStatus.data.purpose, 'research');
     assert.equal(expStatus.data.access, 'read');
 
-    // P1-2c: { purpose: 'review', prompt } 默认路由 gpt-expert / codex-gpt / read
+    // P1-2c: { purpose: 'review', brief } 默认路由 gpt-expert / codex-gpt / read
     const rev = await call('overseer_dispatch', {
       requestId: 'req-p12-rev',
       purpose: 'review',
-      prompt: 'default-review-route',
+      brief: 'default-review-route',
       projectPath: repoDir,
     });
     assert.equal(rev.ok, true, JSON.stringify(rev));
@@ -328,11 +332,10 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
     assert.equal(revStatus.data.purpose, 'review');
     assert.equal(revStatus.data.access, 'read');
 
-    // P1-3: overseer_case(start) 接受 members 含 alias、role='expert' 及省略 mode 的 workspace: { scope }
+    // P1-3: overseer_case(open) 接受 members 含 alias、role='expert' 及省略 mode 的 workspace: { scope }
     const expertCase = await call('overseer_case', {
-      action: 'start',
+      action: 'open',
       requestId: 'req-p13-case',
-      template: 'consult',
       brief: 'expert case with scope only',
       projectPath: repoDir,
       workspace: { scope: ['packages/protocol'] },
@@ -429,8 +432,7 @@ test('P1-2 & P1-3 & P1-4：路由与写锁、Case 成员/Schema/相对路径拦�
   }
 });
 
-test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、drain 拒绝空 409 与瞬态 503 误判、旧 worker/review 幂等重放', async () => {
-  const DatabaseSync = await loadSqliteCtor();
+test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、drain 拒绝空 409 与瞬态 503 误判、V6 dispatch 路由与热重绑幂等重放', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-r2-regress-'));
   const dataDir = path.join(tmpRoot, 'data');
   const repoDir = path.join(tmpRoot, 'repo');
@@ -475,13 +477,13 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
     };
 
     const r1 = await call('overseer_dispatch', {
-      requestId: 'req-rebound-1', profile: 'worker', prompt: 'rebound-write-1', projectPath: repoDir,
+      requestId: 'req-rebound-1', profile: 'worker', brief: 'rebound-write-1', projectPath: repoDir,
     });
     assert.equal(r1.ok, true, JSON.stringify(r1));
     await reboundStarted;
 
     const r2 = await call('overseer_dispatch', {
-      requestId: 'req-rebound-2', profile: 'worker', prompt: 'rebound-write-2', projectPath: repoDir,
+      requestId: 'req-rebound-2', profile: 'worker', brief: 'rebound-write-2', projectPath: repoDir,
     });
     assert.equal(r2.ok, false, '改绑 Codex 的 worker 同检出并发写必须返回 BUSY');
     assert.equal(r2.error.code, 'BUSY');
@@ -493,77 +495,22 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
     assert.equal(st1.data.purpose, 'implement');
     assert.equal(st1.data.access, 'write');
 
-    // 2. 预置基线历史 control(start) 帖：profile:'worker'、仅 purpose:'review' 与仅 purpose:'implement'（无 workerId）均幂等重放
-    const rawDb = new DatabaseSync(layout.dbPath);
-    try {
-      const frozenCwd = foldPathKey(realpathSafe(repoDir));
-      const now = '2026-01-01T00:00:00.000Z';
-      const wNorm = normalizeSingleDispatch({ brief: 'legacy worker', adapter: 'agy-acp', profile: 'worker' });
-      const rvNorm = normalizeSingleDispatch({ brief: 'legacy review', adapter: 'agy-acp', purpose: 'review' });
-      const imNorm = normalizeSingleDispatch({ brief: 'legacy impl', adapter: 'agy-acp', purpose: 'implement' });
-      const insCase = rawDb.prepare(
-        `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
-         VALUES (?, 'single', 'proj-leg', ?, 'Legacy', ?, '{}', '[]', 'closed', 'single_completed', 1, 1, 0, '{}', 1, 0, ?, ?)`,
-      );
-      const insPost = rawDb.prepare(
-        `INSERT INTO posts (case_id, segment, kind, request_id, payload_json, receipt_json, created_at)
-         VALUES (?, 1, 'control', ?, ?, ?, ?)`,
-      );
-      insCase.run('case-leg-worker', realpathSafe(repoDir), 'legacy worker', now, now);
-      insPost.run(
-        'case-leg-worker', 'req-leg-worker',
-        JSON.stringify({ action: 'start', template: 'single', intent: { adapter: 'agy-acp', workerId: 'worker' }, canonicalIntent: wNorm.canonicalIntent, frozenCwd }),
-        JSON.stringify({ accepted: true, requestId: 'req-leg-worker', caseId: 'case-leg-worker', runId: 'run-leg-w', segment: 1, revision: 1, waitId: 'case-leg-worker.s1' }),
-        now,
-      );
-      insCase.run('case-leg-review', realpathSafe(repoDir), 'legacy review', now, now);
-      insPost.run(
-        'case-leg-review', 'req-leg-review',
-        JSON.stringify({ action: 'start', template: 'single', intent: { adapter: 'agy-acp' }, canonicalIntent: rvNorm.canonicalIntent, frozenCwd }),
-        JSON.stringify({ accepted: true, requestId: 'req-leg-review', caseId: 'case-leg-review', runId: 'run-leg-r', segment: 1, revision: 1, waitId: 'case-leg-review.s1' }),
-        now,
-      );
-      insCase.run('case-leg-impl', realpathSafe(repoDir), 'legacy impl', now, now);
-      insPost.run(
-        'case-leg-impl', 'req-leg-impl',
-        JSON.stringify({
-          action: 'start', template: 'single',
-          intent: { adapter: 'agy-acp', explicitAdapter: null, explicitPurpose: 'implement', members: [{ id: 'm1', adapter: 'agy-acp', explicitAdapter: null, explicitPurpose: 'implement' }] },
-          canonicalIntent: imNorm.canonicalIntent, frozenCwd,
-        }),
-        JSON.stringify({ accepted: true, requestId: 'req-leg-impl', caseId: 'case-leg-impl', runId: 'run-leg-i', segment: 1, revision: 1, waitId: 'case-leg-impl.s1' }),
-        now,
-      );
-    } finally {
-      rawDb.close();
-    }
+    // 2. V6 dispatch 严禁继续接受已废除的 prompt 别名
+    const callSidecarHttp = async (op: string, input: Record<string, unknown>) => {
+      const resp = await fetch(`http://${sidecar.runtime.host}:${sidecar.runtime.port}/v1/call`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ op, input }),
+      });
+      return (await resp.json()) as { ok: boolean; data?: any; error?: { code?: string; reason?: string } };
+    };
 
-    const repW = await call('overseer_dispatch', {
-      requestId: 'req-leg-worker', profile: 'worker', prompt: 'legacy worker', projectPath: repoDir,
+    const deprecatedPrompt = await callSidecarHttp('dispatch', {
+      requestId: 'req-deprecated-prompt', profile: 'worker', prompt: 'legacy worker', projectPath: repoDir,
     });
-    assert.equal(repW.ok, true, JSON.stringify(repW));
-    assert.equal(repW.data.replayed, true);
-    assert.equal(repW.data.caseId, 'case-leg-worker');
-
-    const repR = await call('overseer_dispatch', {
-      requestId: 'req-leg-review', purpose: 'review', prompt: 'legacy review', projectPath: repoDir,
-    });
-    assert.equal(repR.ok, true, JSON.stringify(repR));
-    assert.equal(repR.data.replayed, true);
-    assert.equal(repR.data.caseId, 'case-leg-review');
-
-    // B4-1：历史无 workerId 的 implement 旧帖重放兼容，意图变更仍报 REQUEST_CONFLICT
-    const repI = await call('overseer_dispatch', {
-      requestId: 'req-leg-impl', purpose: 'implement', brief: 'legacy impl', projectPath: repoDir,
-    });
-    assert.equal(repI.ok, true, JSON.stringify(repI));
-    assert.equal(repI.data.replayed, true);
-    assert.equal(repI.data.caseId, 'case-leg-impl');
-    const repIConflict = await call('overseer_dispatch', {
-      requestId: 'req-leg-impl', purpose: 'implement', brief: 'legacy impl modified', projectPath: repoDir,
-    });
-    assert.equal(repIConflict.ok, false);
-    assert.equal(repIConflict.error.code, 'REQUEST_CONFLICT');
+    assert.equal(deprecatedPrompt.ok, false);
+    assert.equal(deprecatedPrompt.error?.code, 'INVALID_INPUT');
+    assert.equal(deprecatedPrompt.error?.reason, 'deprecated_field');
 
     // B4-1：省 profile/workerId/adapter 传 purpose: 'implement' 默认走 worker 槽并冻结重绑配置
     const b41Impl = await call('overseer_dispatch', {
@@ -695,15 +642,15 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
   // 4. 未识别 profile 拼写错误（gpt-expetr）必须被拒绝；maxRuns Schema 与运行时上限严格对齐 64
   const defs = buildCanonicalToolDefinitions('release');
   const caseDef = defs.find((d) => d.name === 'overseer_case')!;
-  const caseStartOneOf = (caseDef.inputSchema.oneOf ?? []).find(
-    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'start',
+  const caseOpenOneOf = (caseDef.inputSchema.oneOf ?? []).find(
+    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'open',
   ) as Record<string, any>;
-  assert.equal(caseStartOneOf.properties.maxRuns.maximum, 64);
+  assert.equal(caseOpenOneOf.properties.maxRuns.maximum, 64);
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
-  const swStartOneOf = (swDef.inputSchema.oneOf ?? []).find(
-    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'start',
+  const swOpenOneOf = (swDef.inputSchema.oneOf ?? []).find(
+    (b) => (b['properties'] as Record<string, any> | undefined)?.['action']?.['const'] === 'open',
   ) as Record<string, any>;
-  assert.equal(swStartOneOf.properties.maxRuns.maximum, 64);
+  assert.equal(swOpenOneOf.properties.maxRuns.maximum, 64);
 
   const typoSidecar = await startSidecar({ layout, env: iso.env, driverRegistry: makeStubRegistry() });
   try {
@@ -712,7 +659,7 @@ test('R2 回归：worker 改绑 codex-gpt 仍保持 implement/write 写锁、dra
       jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: {
         name: 'overseer_dispatch',
-        arguments: { requestId: 'req-typo-slot', profile: 'gpt-expetr', prompt: 'oops typo', projectPath: repoDir },
+        arguments: { requestId: 'req-typo-slot', profile: 'gpt-expetr', brief: 'oops typo', projectPath: repoDir },
       },
     });
     const sc = (resp!.result as { structuredContent: { ok: boolean; error?: any } }).structuredContent;

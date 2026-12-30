@@ -320,20 +320,19 @@ test('P0-A2：v4.4.1 旧 worktree（缺失 sourceCheckoutRoot + 反斜杠 checko
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-reuse-v441-ok',
-        template: 'consult',
         brief: 'reattach migrated v4.4.1 worktree',
         projectPath: repoA,
         workspace: { mode: 'reuse', workspaceId: 'ws-v441-wt' },
-        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
       },
     })) as { accepted: boolean; caseId: string; runIds: string[] };
     assert.equal(started.accepted, true);
     await waitUntil(() => store.queryRunStatus(started.runIds[0]!)?.status === 'completed');
     assert.equal(executedCwds.length, 1);
 
-    // 4. 即使已迁移库中 lifecycle 仍缺失 sourceCheckoutRoot，service-case-multi 也能从关联项目根/repoKey 恢复，同时严格拒绝跨仓 repoB
+    // 4. 即使已迁移库中 lifecycle 仍缺失 sourceCheckoutRoot，Sidecar 也能从关联项目根/repoKey 恢复，同时严格拒绝跨仓 repoB
     const rawDb = new DatabaseSync(dbPath);
     try {
       rawDb
@@ -348,13 +347,12 @@ test('P0-A2：v4.4.1 旧 worktree（缺失 sourceCheckoutRoot + 反斜杠 checko
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-reuse-cross-repo-reject',
-            template: 'consult',
             brief: 'cross repo reuse must fail',
             projectPath: repoB,
             workspace: { mode: 'reuse', workspaceId: 'ws-v441-wt' },
-            members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+            members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
           },
         }),
       (err: unknown) =>
@@ -366,13 +364,12 @@ test('P0-A2：v4.4.1 旧 worktree（缺失 sourceCheckoutRoot + 反斜杠 checko
     const startedFallback = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-reuse-v441-fallback-ok',
-        template: 'consult',
         brief: 'reattach when lifecycle lacks sourceCheckoutRoot',
         projectPath: repoA,
         workspace: { mode: 'reuse', workspaceId: 'ws-v441-wt' },
-        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
       },
     })) as { accepted: boolean; runIds: string[] };
     assert.equal(startedFallback.accepted, true);
@@ -561,13 +558,12 @@ test('P0-A2b：v4.4.1 从仓库子目录发起的旧 worktree 迁移后从 confi
     const startedRoot = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-reuse-v441-subdir-root-ok',
-        template: 'consult',
         brief: 'reattach migrated subdirectory v4.4.1 worktree at repo root',
         projectPath: repoA,
         workspace: { mode: 'reuse', workspaceId: 'ws-v441-subdir-wt' },
-        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
       },
     })) as { accepted: boolean; runIds: string[] };
     assert.equal(startedRoot.accepted, true);
@@ -581,12 +577,11 @@ test('P0-A2b：v4.4.1 从仓库子目录发起的旧 worktree 迁移后从 confi
     const startedOmitted = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-reuse-v441-subdir-omitted-ok',
-        template: 'consult',
         brief: 'reattach migrated subdirectory v4.4.1 worktree omitting path',
         workspace: { mode: 'reuse', workspaceId: 'ws-v441-subdir-wt' },
-        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
       },
     })) as { accepted: boolean; runIds: string[] };
     assert.equal(startedOmitted.accepted, true);
@@ -612,13 +607,12 @@ test('P0-A2b：v4.4.1 从仓库子目录发起的旧 worktree 迁移后从 confi
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-reuse-subdir-cross-repo-reject',
-            template: 'consult',
             brief: 'cross repo reuse must fail',
             projectPath: repoB,
             workspace: { mode: 'reuse', workspaceId: 'ws-v441-subdir-wt' },
-            members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+            members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
           },
         }),
       (err: unknown) =>
@@ -630,13 +624,12 @@ test('P0-A2b：v4.4.1 从仓库子目录发起的旧 worktree 迁移后从 confi
     const startedFallback = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-reuse-subdir-fallback-ok',
-        template: 'consult',
         brief: 'reattach subdirectory worktree without persisted sourceCheckoutRoot',
         projectPath: repoA,
         workspace: { mode: 'reuse', workspaceId: 'ws-v441-subdir-wt' },
-        members: [{ id: 'm1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp', access: 'read' }],
+        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', access: 'read' }],
       },
     })) as { accepted: boolean; runIds: string[] };
     assert.equal(startedFallback.accepted, true);

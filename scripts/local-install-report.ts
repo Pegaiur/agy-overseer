@@ -65,7 +65,7 @@ export function buildActionHints(params: {
     hints.push('【高优告警】释放 Sidecar 内核锁后观察到并发占锁或运行态重现；磁盘文件已替换，但当前运行进程身份未核实，请关闭看板并在 Antigravity Desktop 中停用后重新启用插件。');
   }
   if (params.changeClass === 'no_change') {
-    hints.push('磁盘 11 文件与源包字节完全一致（仅代表磁盘一致，不证明内存运行中进程已更新）。');
+    hints.push('磁盘静态包文件与源包字节完全一致（仅代表磁盘一致，不证明内存运行中进程已更新）。');
     return withDryRunNote(hints);
   }
   if (params.changeClass === 'first_install') {

@@ -15,11 +15,13 @@ import {
   type SqliteDatabaseLike,
 } from './db-types.ts';
 import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
+import { buildWorkerCandidateCaseIds, loadV6WorkerRowInTx } from './writes-worker.ts';
 
 export interface ReserveStopInput {
   readonly requestId: string;
   readonly runId?: string;
   readonly caseId?: string;
+  readonly workerId?: string;
   readonly expectedRevision?: number;
   readonly reason?: string;
   readonly now?: string;
@@ -30,7 +32,9 @@ export interface ReserveStopResult {
   readonly pending: boolean;
   readonly postId: number;
   readonly caseId: string;
+  readonly workerId?: string;
   readonly targetRunIds: readonly string[];
+  readonly targetCaseIdsByRunId?: Readonly<Record<string, string>>;
   readonly revision: number;
   readonly receipt: Readonly<Record<string, unknown>>;
 }
@@ -47,7 +51,6 @@ export interface ReleaseRunInput {
   readonly caseId?: string;
   readonly workspaceId?: string;
   readonly expectedRevision?: number;
-  readonly confirmedStopped?: boolean;
   readonly note?: string;
   readonly reason?: string;
   readonly now?: string;
@@ -77,14 +80,22 @@ export function reserveStopControlTx(
 ): ReserveStopResult {
   const requestId = requireNonEmptyString(input.requestId, 'requestId');
   const now = input.now ?? new Date().toISOString();
-  if (!input.runId && !input.caseId) {
-    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'stop 必须指定 runId 或 caseId。');
+  if (!input.runId && !input.caseId && !input.workerId) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, 'stop 必须指定 runId、workerId 或 caseId。');
+  }
+  if (input.workerId && (input.runId || input.caseId)) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      'stop 的 workerId 与 runId/caseId 互斥，请仅指定一个停机目标。',
+      { reason: 'conflicting_stop_targets' },
+    );
   }
 
   const intentStr = canonicalIntent({
     action: 'stop',
     ...(input.runId ? { runId: input.runId } : {}),
     ...(input.caseId ? { caseId: input.caseId } : {}),
+    ...(input.workerId ? { workerId: input.workerId } : {}),
   });
 
   return runImmediateTransaction(db, () => {
@@ -103,14 +114,21 @@ export function reserveStopControlTx(
         );
       }
       const receipt = parseJsonObject(existing.receipt_json);
+      const rawMap = receipt['targetCaseIdsByRunId'];
+      const targetCaseIdsByRunId =
+        rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)
+          ? (rawMap as Readonly<Record<string, string>>)
+          : undefined;
       return {
         replayed: true,
         pending: receipt['pending'] === true,
         postId: existing.id,
         caseId: existing.case_id,
+        ...(typeof receipt['workerId'] === 'string' ? { workerId: receipt['workerId'] } : {}),
         targetRunIds: Array.isArray(receipt['targetRunIds'])
           ? (receipt['targetRunIds'] as string[])
           : [],
+        ...(targetCaseIdsByRunId ? { targetCaseIdsByRunId } : {}),
         revision: Number(receipt['revision'] ?? 1),
         receipt,
       };
@@ -118,8 +136,31 @@ export function reserveStopControlTx(
 
     let caseId: string;
     let targetRunIds: string[];
+    let targetCaseIdsByRunId: Record<string, string> | undefined;
 
-    if (input.runId) {
+    if (input.workerId) {
+      const workerRow = loadV6WorkerRowInTx(db, input.workerId);
+      const candidateCaseIds = buildWorkerCandidateCaseIds(input.workerId, workerRow.v6);
+      const placeholders = candidateCaseIds.map(() => '?').join(', ');
+      const activeRuns = db
+        .prepare(
+          `SELECT id, case_id FROM runs
+           WHERE case_id IN (${placeholders})
+             AND status IN ('starting', 'running', 'stopping')
+             AND (case_id = ? OR json_extract(execution_json, '$.workerInstanceId') = ?)
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(...candidateCaseIds, input.workerId, input.workerId) as Array<{
+        id: string;
+        case_id: string;
+      }>;
+      caseId = input.workerId;
+      targetRunIds = activeRuns.map((r) => r.id);
+      targetCaseIdsByRunId = {};
+      for (const r of activeRuns) {
+        targetCaseIdsByRunId[r.id] = r.case_id;
+      }
+    } else if (input.runId) {
       const runRow = db
         .prepare(`SELECT id, case_id FROM runs WHERE id = ?`)
         .get(input.runId) as { id: string; case_id: string } | undefined;
@@ -168,7 +209,9 @@ export function reserveStopControlTx(
     const payload = {
       action: 'stop',
       canonicalIntent: intentStr,
+      ...(input.workerId ? { workerId: input.workerId } : {}),
       targetRunIds,
+      ...(targetCaseIdsByRunId ? { targetCaseIdsByRunId } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
     };
     const pendingReceipt = {
@@ -176,7 +219,9 @@ export function reserveStopControlTx(
       accepted: true,
       requestId,
       caseId,
+      ...(input.workerId ? { workerId: input.workerId } : {}),
       targetRunIds,
+      ...(targetCaseIdsByRunId ? { targetCaseIdsByRunId } : {}),
       revision: caseRow.revision,
     };
 
@@ -201,7 +246,9 @@ export function reserveStopControlTx(
       pending: true,
       postId: Number(insertRes.lastInsertRowid),
       caseId,
+      ...(input.workerId ? { workerId: input.workerId } : {}),
       targetRunIds,
+      ...(targetCaseIdsByRunId ? { targetCaseIdsByRunId } : {}),
       revision: caseRow.revision,
       receipt: pendingReceipt,
     };
@@ -261,7 +308,6 @@ export function finalizeStopControlTx(
 /**
  * 显式释放（action='release'）：
  * - 先重放 requestId（不符抛 REQUEST_CONFLICT）；
- * - confirmedStopped 可省略，仅显式 false 报 INVALID_INPUT；
  * - 核对 expectedRevision 与 Run 归属；仍在途报 STALE_CONTROL；
  * - 清理匹配 writer_run_id（闭案补清空闲 owner_case_id）、设 released_at、记 binding.explicitRelease、revision+1、写 control(release)。
  */
@@ -322,14 +368,6 @@ export function releaseRunTx(
           : [],
         replayed: true,
       };
-    }
-
-    if (input.confirmedStopped === false) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        'confirmedStopped 显式为 false，拒绝释放未知运行占位。',
-        { reason: 'confirmed_stopped_false' },
-      );
     }
 
     const run = db

@@ -115,7 +115,7 @@ test('Wave 2 盲审回归（P1-2 / P1-3 / P1-4）：探测失败禁向上回溯�
       op: 'dispatch',
       input: {
         requestId: 'req-p13-seed-wt',
-        workerId: 'agy-expert',
+        profile: 'agy-expert',
         purpose: 'implement',
         brief: 'seed wt',
         projectPath: subDir,
@@ -130,23 +130,21 @@ test('Wave 2 盲审回归（P1-2 / P1-3 / P1-4）：探测失败禁向上回溯�
     const omitRes = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p13-reuse-conflict',
-        template: 'consult',
         brief: 'reuse consult',
         workspace: { mode: 'reuse', workspaceId: wsId },
-        members: [{ id: 'a1', role: 'advisor', workerId: 'agy-expert' }],
+        members: [{ id: 'a1', role: 'advisor', profile: 'agy-expert' }],
       },
     })) as { caseId: string };
     const replayRes = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-p13-reuse-conflict',
-        template: 'consult',
         brief: 'reuse consult',
         workspace: { mode: 'reuse', workspaceId: wsId },
-        members: [{ id: 'a1', role: 'advisor', workerId: 'agy-expert' }],
+        members: [{ id: 'a1', role: 'advisor', profile: 'agy-expert' }],
       },
     })) as { caseId: string; replayed: boolean };
     assert.equal(replayRes.replayed, true);
@@ -157,13 +155,12 @@ test('Wave 2 盲审回归（P1-2 / P1-3 / P1-4）：探测失败禁向上回溯�
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-p13-reuse-conflict',
-            template: 'consult',
             brief: 'reuse consult',
             projectPath: ws.checkoutRoot,
             workspace: { mode: 'reuse', workspaceId: wsId },
-            members: [{ id: 'a1', role: 'advisor', workerId: 'agy-expert' }],
+            members: [{ id: 'a1', role: 'advisor', profile: 'agy-expert' }],
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.REQUEST_CONFLICT,
@@ -171,23 +168,36 @@ test('Wave 2 盲审回归（P1-2 / P1-3 / P1-4）：探测失败禁向上回溯�
     );
     await waitUntil(() => store.queryCaseStatus(omitRes.caseId)?.state === 'waiting');
 
-    // 3. P1-4：首尾带空格的 workspaceId 仍须命中 worktree 强检并拒绝 supportsWorktree=false 槽位
+    // 3. P1-4：首尾带空格的 workspaceId 仍须命中 worktree 强检并拒绝 supportsWorktree=false 槽位（dispatch 与 case 写席均强检）
     agySupportsWt = false;
+    await assert.rejects(
+      () =>
+        service.handleCall({
+          op: 'dispatch',
+          input: {
+            requestId: 'req-p14-padded-wsid-dispatch',
+            brief: 'padded wsid dispatch',
+            profile: 'agy-expert',
+            workspace: { mode: 'reuse', workspaceId: `  ${wsId}  ` },
+          },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED,
+      'dispatch 带首尾空格的 workspaceId 绝不可绕过槽位 supportsWorktree 强检',
+    );
     await assert.rejects(
       () =>
         service.handleCall({
           op: 'case',
           input: {
-            action: 'start',
+            action: 'open',
             requestId: 'req-p14-padded-wsid',
-            template: 'consult',
             brief: 'padded wsid',
             workspace: { mode: 'reuse', workspaceId: `  ${wsId}  ` },
-            members: [{ id: 'a1', role: 'advisor', workerId: 'agy-expert' }],
+            members: [{ id: 'a1', role: 'advisor', access: 'write', profile: 'agy-expert' }],
           },
         }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED,
-      '带首尾空格的 workspaceId 绝不可绕过槽位 supportsWorktree 强检',
+      'case 带首尾空格的 workspaceId 绝不可绕过写席 supportsWorktree 强检',
     );
   } finally {
     await engine.disposeAll();

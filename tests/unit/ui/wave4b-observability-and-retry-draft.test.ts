@@ -35,7 +35,7 @@ function makeCase(overrides: Partial<BoardCompactCaseProjection> = {}): BoardCom
       class: 'needs_ruling',
       reason: 'write_delivery_unverified',
       anchor: { stage: 'implement', cycle: 0, sourceRunId: 'run-w4b-1' },
-      suggestedActions: ['resume:retry', 'close'],
+      suggestedActions: ['step:retry', 'close'],
     },
     activeRunCount: 0,
     conversationId: null,
@@ -95,15 +95,15 @@ function makeRun(overrides: Partial<BoardRunProjection> = {}): BoardRunProjectio
   };
 }
 
-test('buildCaseActionContextDraft：resume:retry 生成纯自然语言草稿且零内部工具名', () => {
+test('buildCaseActionContextDraft：step:retry 生成纯自然语言草稿且零内部工具名', () => {
   const built = buildCaseActionContextDraft({
     caseItem: makeCase(),
-    action: 'resume:retry',
+    action: 'step:retry',
   });
   assert.equal(built.ok, true);
   if (!built.ok) return;
 
-  assert.equal(built.draft.key, 'case:case-w4b-ui:resume:retry:r3');
+  assert.equal(built.draft.key, 'case:case-w4b-ui:step:retry:r3');
   assert.ok(built.draft.label.includes('重试当前写阶段'));
   assert.ok(built.draft.text.includes('写阶段'));
   assert.equal(validateHostContextDraft(built.draft).ok, true);

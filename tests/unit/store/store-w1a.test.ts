@@ -440,18 +440,7 @@ test('单事务结算推进、生命周期迁移、未停稳强降 unknown 占�
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY,
     );
 
-    // releaseRun confirmedStopped: false -> INVALID_INPUT
-    assert.throws(
-      () =>
-        store.releaseRun({
-          requestId: 'rel-false',
-          runId: started.runId,
-          confirmedStopped: false,
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
-    );
-
-    // 省略 confirmedStopped 执行显式 release -> 清除占位、revision+1、unresolvedRunIds 清空
+    // 执行显式 release -> 清除占位、revision+1、unresolvedRunIds 清空
     const released = store.releaseRun({
       requestId: 'rel-1',
       runId: started.runId,

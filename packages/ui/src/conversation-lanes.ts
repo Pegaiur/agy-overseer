@@ -15,6 +15,8 @@ import {
 } from './conversation-lane-labels.ts';
 import {
   isActiveRun,
+  isPersistentWorkerActive,
+  isPersistentWorkerCase,
   parseTimestampMs,
   resolveCaseExitDisplay,
   resolveUnresolvedRunIds,
@@ -162,15 +164,48 @@ function waitingCasePriorityRank(caseItem: BoardCompactCaseProjection): 0 | 2 {
   return 0;
 }
 
+function persistentWorkerPriorityRank(
+  caseItem: BoardCompactCaseProjection,
+  hasActiveRuns: boolean,
+): number {
+  const runtimeState = caseItem.workerMeta?.runtimeState;
+  if (runtimeState === 'unresolved' || resolveUnresolvedRunIds(caseItem).length > 0) return 0;
+  if (runtimeState === 'busy' || caseItem.state === 'running' || hasActiveRuns) return 1;
+  // 物理空闲但存在明确待裁决/故障出点（ask_human / needs_ruling / fault）时保持最高处置优先级，避免被排在运行中任务之后
+  if (caseItem.state === 'waiting') {
+    const exitDisplay = resolveCaseExitDisplay(caseItem);
+    const hasExplicitAttentionExit =
+      exitDisplay !== null &&
+      !exitDisplay.isFallback &&
+      (exitDisplay.exitClass === 'needs_ruling' || exitDisplay.exitClass === 'fault');
+    const hasFallbackAttentionReason =
+      exitDisplay !== null &&
+      exitDisplay.isFallback &&
+      typeof caseItem.reason === 'string' &&
+      caseItem.reason.trim().length > 0 &&
+      caseItem.reason !== 'standby_ready' &&
+      caseItem.reason !== 'single_completed';
+    if (hasExplicitAttentionExit || hasFallbackAttentionReason) {
+      return 0;
+    }
+  }
+  if (runtimeState === 'idle') return 2;
+  if (runtimeState === 'retired' || caseItem.state === 'closed') return 3;
+  return 2;
+}
+
 /**
  * 泳道内 4 档优先级排序：
- * 0 = waiting 需处置（fault / needs_ruling 或存在未释放 unresolvedRunIds）
- * 1 = 在途 running（含仍有活跃子运行的 Case）
- * 2 = 静默 waiting（converged / interrupted 且无未释放占位、无活跃运行）
- * 3 = 历史终态（closed Case / 终态 Run）
+ * 0 = waiting 需处置（fault / needs_ruling 或存在未释放 unresolvedRunIds，含 unresolved 持久 Worker）
+ * 1 = 在途 running（含仍有活跃子运行的 Case 与 busy 持久 Worker）
+ * 2 = 静默 waiting（converged / interrupted 且无未释放占位、无活跃运行，含 idle 持久 Worker）
+ * 3 = 历史终态（closed Case / retired 持久 Worker / 终态 Run）
  */
 function entryPriorityRank(entry: ConversationLaneEntry): number {
   if (entry.kind === 'case_group') {
+    if (isPersistentWorkerCase(entry.caseItem)) {
+      return persistentWorkerPriorityRank(entry.caseItem, entry.activeRuns.length > 0);
+    }
     if (entry.caseItem.state === 'waiting') {
       const waitRank = waitingCasePriorityRank(entry.caseItem);
       if (waitRank === 0) return 0;
@@ -181,6 +216,9 @@ function entryPriorityRank(entry: ConversationLaneEntry): number {
     return 3;
   }
   if (entry.kind === 'case') {
+    if (isPersistentWorkerCase(entry.caseItem)) {
+      return persistentWorkerPriorityRank(entry.caseItem, entry.caseItem.activeRunCount > 0);
+    }
     if (entry.caseItem.state === 'waiting') {
       const waitRank = waitingCasePriorityRank(entry.caseItem);
       if (waitRank === 0) return 0;
@@ -321,11 +359,14 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
 
     for (const c of state.cases) {
       const hasUnresolved = resolveUnresolvedRunIds(c).length > 0;
-      if (unknownOnly && !hasUnresolved) {
+      const isPersistentWorker = isPersistentWorkerCase(c);
+      if (unknownOnly && !hasUnresolved && c.workerMeta?.runtimeState !== 'unresolved') {
         continue;
       }
+      // keep: false 单发继续沿用独立 Run 卡不双层嵌套；keep: true 持久 Worker 独立成卡
       if (
         !unknownOnly &&
+        !isPersistentWorker &&
         c.template === 'single' &&
         runCaseIds.has(c.caseId) &&
         c.state !== 'waiting' &&
@@ -334,8 +375,9 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
         continue;
       }
 
-      const caseIsActive =
-        c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved);
+      const caseIsActive = isPersistentWorker
+        ? isPersistentWorkerActive(c) || (unknownOnly && hasUnresolved)
+        : c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved);
       const caseConv = normalizeConversationId(c.conversationId);
       const sameConvRuns = (filteredRunsByCaseId.get(c.caseId) ?? []).filter(
         (r) => normalizeConversationId(r.conversationId) === caseConv,
@@ -409,11 +451,15 @@ export function deriveBoardLanes(state: LaneDerivationInput): DerivedBoardLanes 
   } else {
     for (const c of state.cases) {
       const hasUnresolved = resolveUnresolvedRunIds(c).length > 0;
-      if (unknownOnly && !hasUnresolved) {
+      const isPersistentWorker = isPersistentWorkerCase(c);
+      if (unknownOnly && !hasUnresolved && c.workerMeta?.runtimeState !== 'unresolved') {
         continue;
       }
       const entry: ConversationLaneEntry = Object.freeze({ kind: 'case', id: c.caseId, caseItem: c });
-      if (c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved)) {
+      const caseIsActive = isPersistentWorker
+        ? isPersistentWorkerActive(c) || (unknownOnly && hasUnresolved)
+        : c.state === 'running' || c.state === 'waiting' || (unknownOnly && hasUnresolved);
+      if (caseIsActive) {
         activeEntries.push(entry);
       } else {
         allHistoryEntries.push(entry);

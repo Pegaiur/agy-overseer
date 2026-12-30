@@ -161,6 +161,19 @@ export function TopBar({ snapshot, controller }: TopBarProps) {
               <span>
                 Workers{totalWorkers > 0 ? ` ${availableWorkers}/${totalWorkers}` : ''}
               </span>
+              {snapshot.activeWorkers.length > 0 ? (
+                <span
+                  className="ov-badge ov-tone-info"
+                  data-active-workers-count={String(snapshot.activeWorkers.length)}
+                  title={
+                    snapshot.activeWorkers.length >= 50
+                      ? '运行期持久 Worker 实例已达单次展示上限（最近 50 项）'
+                      : undefined
+                  }
+                >
+                  持久 {snapshot.activeWorkers.length >= 50 ? '50+' : snapshot.activeWorkers.length}
+                </span>
+              ) : null}
             </button>
 
             <button

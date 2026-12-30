@@ -1,6 +1,7 @@
 // packages/ui/src/salon-visuals.ts — Salon 席位共识矩阵纯逻辑（对齐 protocol/salon-decisions 与 case-plan-members；零 DOM、零 React、闭案不回潮盲写提示）
 
 import {
+  isMessageClearingControlPost,
   reconstructSalonRoundVotes,
   type BoardCaseDetailProjection,
   type BoardCompactCaseProjection,
@@ -262,11 +263,13 @@ export function deriveSalonConsensusMatrix(
   const publicSpeechCountBySeat = new Map<string, number>();
 
   for (const post of full.posts) {
-    if (post.kind === 'control' && post.payload['action'] === 'resume') {
-      const msg = post.payload['message'];
+    if (post.kind === 'control') {
       const planObj = asRecordObj(post.payload['plan']);
-      const scope = post.payload['messageScope'] ?? planObj?.['messageScope'];
-      if (typeof msg === 'string' && msg.trim().length > 0 && (scope === 'public' || scope === 'brief')) {
+      const normalizedPayload =
+        post.payload['messageScope'] === undefined && planObj?.['messageScope'] !== undefined
+          ? { ...post.payload, messageScope: planObj['messageScope'] }
+          : post.payload;
+      if (isMessageClearingControlPost({ kind: post.kind, payload: normalizedPayload })) {
         history.push({
           postId: post.id,
           segment: post.segment,

@@ -1,22 +1,16 @@
 // packages/mcp/src/validation-primitives.ts — MCP 外部边界基础断言、错误包装与工作区互斥校验
 
 import {
+  BUILTIN_SLOT_IDS,
   CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
-  assertOptionalCaseRetention,
   buildMcpErrorResultBranch,
-  inferDispatchDefaultPurpose,
   normalizeValidatedEntryPaths,
   normalizeValidatedImagePaths,
   normalizeValidatedScope,
-  normalizeValidatedSourceSelection,
-  normalizeValidatedSources,
-  resolveEffectiveWorkspaceOption,
-  validateStandbyEligibility,
   type ErrorCode,
   type McpErrorResultBranch,
-  type RunAccess,
 } from '@ovsr/protocol';
 
 /** 本地参数校验异常：映射到 JSON-RPC -32602（Invalid params）。 */
@@ -82,6 +76,7 @@ export function defaultNextActionForError(code: ErrorCode, requestId?: string): 
     case ERROR_CODES.INSTANCE_MISMATCH:
     case ERROR_CODES.DEADLINE_EXCEEDED:
     case ERROR_CODES.CANCELLED:
+    case ERROR_CODES.NOT_FOUND:
       return 'query_status';
     case ERROR_CODES.SIDECAR_OFFLINE:
     case ERROR_CODES.SIDECAR_UNAVAILABLE:
@@ -319,7 +314,6 @@ export function assertOptionalStringArray(
     if (typeof item !== 'string') {
       throw new InvalidParamsError(`字段 ${fieldName} 的元素必须为非空字符串。`);
     }
-    // 先于 trim 校验原始控制字符，避免提前 trim 吞掉首尾 \n/\r/\t，同时保留合法含空格路径
     if (/[\x00-\x1f\x7f]/.test(item)) {
       throw new InvalidParamsError(`字段 ${fieldName} 的元素禁止包含控制字符。`, {
         code: ERROR_CODES.INVALID_INPUT,
@@ -351,72 +345,9 @@ export function assertExclusiveWorkspaceSelectors(
   }
 }
 
-/** 校验顶层与 config 跨层来源字段（sources / sourceRunId / sourceMode）互斥与一致性，防止跨层绕过或静默丢弃。 */
-export function assertCrossLayerSourceSelection(
-  top: Record<string, unknown>,
-  config: Record<string, unknown> | undefined,
-): void {
-  if (!config) return;
-  const topHasSources = top['sources'] !== undefined;
-  const cfgHasSources = config['sources'] !== undefined;
-  const topRunId = assertOptionalString(top['sourceRunId'], 'sourceRunId');
-  const cfgRunId = assertOptionalString(config['sourceRunId'], 'config.sourceRunId');
-  const topMode = assertOptionalString(top['sourceMode'], 'sourceMode');
-  const cfgMode = assertOptionalString(config['sourceMode'], 'config.sourceMode');
-
-  if (topHasSources && cfgHasSources) {
-    throw new InvalidParamsError('顶层 sources 与 config.sources 不可同时传入，请仅传一处。', {
-      code: ERROR_CODES.INVALID_INPUT,
-      reason: 'conflicting_source_inputs',
-    });
-  }
-  if (topRunId !== undefined && cfgRunId !== undefined && topRunId !== cfgRunId) {
-    throw new InvalidParamsError('顶层 sourceRunId 与 config.sourceRunId 冲突，请仅传一处或保持一致。', {
-      code: ERROR_CODES.INVALID_INPUT,
-      reason: 'conflicting_source_inputs',
-    });
-  }
-  if (topMode !== undefined && cfgMode !== undefined && topMode !== cfgMode) {
-    throw new InvalidParamsError('顶层 sourceMode 与 config.sourceMode 冲突，请仅传一处或保持一致。', {
-      code: ERROR_CODES.INVALID_INPUT,
-      reason: 'conflicting_source_inputs',
-    });
-  }
-  const hasAnySources = topHasSources || cfgHasSources;
-  const mergedRunId = topRunId ?? cfgRunId;
-  const mergedMode = topMode ?? cfgMode;
-  if (hasAnySources && (mergedRunId !== undefined || mergedMode !== undefined)) {
-    throw new InvalidParamsError('sources[] 与 sourceRunId / sourceMode 互斥，禁止跨顶层与 config 同时传入。', {
-      code: ERROR_CODES.INVALID_INPUT,
-      reason: 'conflicting_source_inputs',
-    });
-  }
-  if (mergedMode !== undefined && mergedRunId === undefined) {
-    throw new InvalidParamsError('指定 sourceMode 时必须同时提供 sourceRunId。', {
-      code: ERROR_CODES.INVALID_INPUT,
-      reason: 'invalid_source_selection',
-    });
-  }
-  const mergedSources = topHasSources ? top['sources'] : cfgHasSources ? config['sources'] : undefined;
-  try {
-    normalizeValidatedSourceSelection(mergedRunId, mergedMode);
-    if (mergedSources !== undefined) {
-      normalizeValidatedSources(mergedSources, { sourceRunId: mergedRunId, sourceMode: mergedMode });
-    }
-  } catch (err) {
-    if (err instanceof ContractError) {
-      throw new InvalidParamsError(err.message, {
-        code: err.code,
-        ...(err.reason ? { reason: err.reason } : {}),
-      });
-    }
-    throw err;
-  }
-}
-
 const RESERVED_WAIT_MODE_WORDS = new Set(['any', 'all']);
 
-/** 校验顶层驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
+/** 校验驱动 mode（非空字符串，显式拒收等待模式保留字 any/all，严禁与 workspace.mode 混淆）。 */
 export function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): string | undefined {
   const mode = assertOptionalString(value, fieldName);
   if (mode !== undefined && RESERVED_WAIT_MODE_WORDS.has(mode.toLowerCase())) {
@@ -426,6 +357,63 @@ export function assertOptionalDriverMode(value: unknown, fieldName = 'mode'): st
     );
   }
   return mode;
+}
+
+const BUILTIN_SLOT_SET: ReadonlySet<string> = new Set(BUILTIN_SLOT_IDS);
+const CANONICAL_DRIVER_SET: ReadonlySet<string> = new Set(CANONICAL_DRIVER_IDS);
+
+/** 判断字符串是否为配置槽位名（内置槽位 / custom-*）或规范驱动 ID，用于严格隔离 profile 与运行期 workerId。 */
+export function isConfigSlotOrDriverName(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return BUILTIN_SLOT_SET.has(lower) || lower.startsWith('custom-') || CANONICAL_DRIVER_SET.has(lower);
+}
+
+/** 校验运行期 workerId 实例参数：严禁传入配置槽位名或驱动名。 */
+export function assertWorkerInstanceIdNotSlot(value: string, fieldName: string): void {
+  if (isConfigSlotOrDriverName(value)) {
+    throw new InvalidParamsError(
+      `字段 ${fieldName} 仅用于指定运行期 Worker 实例（wrk-<uuid>），禁止传入配置槽位或驱动名 "${value}"（请改用 profile 或 adapter）。`,
+      { code: ERROR_CODES.INVALID_INPUT, reason: 'worker_id_must_be_instance' },
+    );
+  }
+}
+
+/** 校验单成员对象中借入持久 Worker 选择器与内联席选择器（profile / adapter）互斥。 */
+export function assertExclusiveMemberWorkerAndInlineSelectors(params: {
+  readonly prefix: string;
+  readonly workerId?: string;
+  readonly borrowWorkerId?: string;
+  readonly profile?: string;
+  readonly adapter?: string;
+}): void {
+  const { prefix, workerId, borrowWorkerId, profile, adapter } = params;
+  if (workerId !== undefined) assertWorkerInstanceIdNotSlot(workerId, `${prefix}.workerId`);
+  if (borrowWorkerId !== undefined) assertWorkerInstanceIdNotSlot(borrowWorkerId, `${prefix}.borrowWorkerId`);
+  if (workerId !== undefined && borrowWorkerId !== undefined && workerId !== borrowWorkerId) {
+    throw new InvalidParamsError(`${prefix}.workerId 与 borrowWorkerId 冲突，请仅传其一或保持一致。`, {
+      code: ERROR_CODES.INVALID_INPUT,
+      reason: 'conflicting_borrow_worker_id',
+    });
+  }
+  if ((workerId !== undefined || borrowWorkerId !== undefined) && (profile !== undefined || adapter !== undefined)) {
+    throw new InvalidParamsError(
+      `${prefix} 借入持久 Worker（workerId / borrowWorkerId）禁止同时传入 profile 或 adapter。`,
+      {
+        code: ERROR_CODES.INVALID_INPUT,
+        reason: 'worker_id_conflicts_with_inline_selector',
+      },
+    );
+  }
+}
+
+/** 校验配置槽位 profile 参数：严禁传入运行期 wrk-* 实例 ID。 */
+export function assertProfileNotWorkerInstance(value: string | undefined, fieldName: string): void {
+  if (value !== undefined && value.startsWith('wrk-')) {
+    throw new InvalidParamsError(
+      `字段 ${fieldName} 仅用于指定配置槽位，禁止传入运行期 Worker 实例 "${value}"（请改用 workerId）。`,
+      { code: ERROR_CODES.INVALID_INPUT, reason: 'profile_must_be_slot' },
+    );
+  }
 }
 
 export function wrapProtocolValidation<T>(fn: () => T): T {
@@ -461,115 +449,4 @@ export function assertValidatedScope(
   const arr = assertOptionalStringArray(value, fieldName);
   if (arr === undefined) return undefined;
   return wrapProtocolValidation(() => normalizeValidatedScope(arr, fieldName));
-}
-
-/** MCP 入口静态校验 retention（close / standby）及越权组合 Fail-Closed 拦截（未知槽位交 Sidecar 热读后复检）。 */
-export function assertValidatedRetentionEligibility(
-  obj: Record<string, unknown>,
-  options: {
-    readonly config?: Record<string, unknown>;
-    readonly template?: string;
-    readonly isSingleDispatch?: boolean;
-    readonly members?: readonly Record<string, unknown>[];
-  } = {},
-): void {
-  wrapProtocolValidation(() => {
-    const topRetention = assertOptionalCaseRetention(obj['retention']);
-    const cfgRetention = options.config
-      ? assertOptionalCaseRetention(options.config['retention'])
-      : undefined;
-    if (topRetention !== undefined && cfgRetention !== undefined && topRetention !== cfgRetention) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        '顶层 retention 与 config.retention 冲突，请仅传一处或保持一致。',
-        { reason: 'conflicting_retention' },
-      );
-    }
-    const retention = topRetention ?? cfgRetention ?? 'close';
-    if (retention !== 'standby') return;
-
-    const template = options.isSingleDispatch ? 'single' : (options.template ?? 'single');
-    const members = options.members;
-    const memberCount = members ? members.length : 1;
-    const wsOpt = resolveEffectiveWorkspaceOption(obj);
-    const wsMode = typeof wsOpt?.['mode'] === 'string' ? wsOpt['mode'] : undefined;
-    const iso =
-      (options.config && typeof options.config['isolation'] === 'string'
-        ? options.config['isolation']
-        : undefined) ??
-      (typeof obj['isolation'] === 'string' ? obj['isolation'] : undefined);
-    const workspaceMode = wsMode ?? iso ?? 'direct';
-
-    const firstMember = members?.[0];
-    const ephemeral = obj['ephemeral'] === true || firstMember?.['ephemeral'] === true;
-
-    let access: RunAccess | undefined;
-    let purpose: string | undefined;
-    let explicitAdapter: string | undefined;
-    if (options.isSingleDispatch || !members) {
-      const explicitPurpose = assertOptionalString(obj['purpose'], 'purpose');
-      const slotId =
-        assertOptionalString(obj['workerId'], 'workerId') ??
-        assertOptionalString(obj['profile'], 'profile');
-      const rawAdapter = assertOptionalString(obj['adapter'], 'adapter');
-      purpose =
-        inferDispatchDefaultPurpose({
-          explicitPurpose,
-          slotId,
-          explicitAdapter: rawAdapter,
-        }) ?? 'consult';
-      access = purpose === 'implement' ? 'write' : 'read';
-      if (rawAdapter) {
-        explicitAdapter = rawAdapter;
-      } else if (slotId && (CANONICAL_DRIVER_IDS as readonly string[]).includes(slotId)) {
-        explicitAdapter = slotId;
-      }
-    } else if (firstMember) {
-      const topPurpose = assertOptionalString(obj['purpose'], 'purpose');
-      const mAccess = firstMember['access'];
-      const mRole =
-        typeof firstMember['role'] === 'string' && firstMember['role'].trim().length > 0
-          ? firstMember['role'].trim()
-          : undefined;
-      const mPurposeRaw =
-        typeof firstMember['purpose'] === 'string' && firstMember['purpose'].trim().length > 0
-          ? firstMember['purpose'].trim()
-          : undefined;
-      purpose =
-        topPurpose === 'implement' || mPurposeRaw === 'implement'
-          ? 'implement'
-          : (mPurposeRaw ?? (mRole === 'author' ? 'implement' : topPurpose));
-      if (mAccess === 'write' || purpose === 'implement') {
-        access = 'write';
-      } else if (mAccess === 'read' || typeof purpose === 'string') {
-        access = 'read';
-      }
-      const mAdapter =
-        typeof firstMember['adapter'] === 'string' && firstMember['adapter'].trim().length > 0
-          ? firstMember['adapter'].trim()
-          : undefined;
-      const mSlot =
-        typeof firstMember['workerId'] === 'string' && firstMember['workerId'].trim().length > 0
-          ? firstMember['workerId'].trim()
-          : typeof firstMember['profile'] === 'string' && firstMember['profile'].trim().length > 0
-            ? firstMember['profile'].trim()
-            : undefined;
-      if (mAdapter) {
-        explicitAdapter = mAdapter;
-      } else if (mSlot && (CANONICAL_DRIVER_IDS as readonly string[]).includes(mSlot)) {
-        explicitAdapter = mSlot;
-      }
-    }
-
-    validateStandbyEligibility({
-      retention,
-      template,
-      memberCount,
-      purpose,
-      access,
-      workspaceMode,
-      adapter: explicitAdapter,
-      ephemeral,
-    });
-  });
 }

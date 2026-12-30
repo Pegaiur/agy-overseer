@@ -100,11 +100,12 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
   try {
     const mcp = createMcpServer({ layout, env, waitPollFallbackMs: 30 });
 
-    // 1. 首次写派发（implement -> write）
+    // 1. 首次写派发（implement -> write，keep:true 验证 stop 后显式 close/retire）
     const d1 = await callMcpTool(mcp, 1, 'overseer_dispatch', {
       requestId: 'req-write-1',
       adapter: 'fake',
       purpose: 'implement',
+      keep: true,
       brief: 'edit file A',
       projectPath: workspaceDir,
     });
@@ -123,6 +124,7 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
       requestId: 'req-write-1',
       adapter: 'fake',
       purpose: 'implement',
+      keep: true,
       brief: 'edit file A',
       projectPath: workspaceDir,
       title: 'different display title ignored',
@@ -133,27 +135,28 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
     assert.equal(replayData.replayed, true);
     assert.equal(fakeDriver.startedRuns.length, 1, '幂等重放严禁二次启动驱动');
 
-    // 3. 相同 requestId 换意图或换 maxRuns -> REQUEST_CONFLICT（14 字段错误包装）
+    // 3. 相同 requestId 换意图或换 keep -> REQUEST_CONFLICT（14 字段错误包装）
     const d1Conflict = await callMcpTool(mcp, 3, 'overseer_dispatch', {
       requestId: 'req-write-1',
       adapter: 'fake',
       purpose: 'implement',
+      keep: true,
       brief: 'changed brief intent',
       projectPath: workspaceDir,
     });
     assert.equal(d1Conflict.isError, true);
     assert.equal(d1Conflict.structuredContent.error?.['code'], ERROR_CODES.REQUEST_CONFLICT);
 
-    const d1MaxRunsConflict = await callMcpTool(mcp, 301, 'overseer_dispatch', {
+    const d1KeepConflict = await callMcpTool(mcp, 301, 'overseer_dispatch', {
       requestId: 'req-write-1',
       adapter: 'fake',
       purpose: 'implement',
       brief: 'edit file A',
-      maxRuns: 4,
+      keep: false,
       projectPath: workspaceDir,
     });
-    assert.equal(d1MaxRunsConflict.isError, true);
-    assert.equal(d1MaxRunsConflict.structuredContent.error?.['code'], ERROR_CODES.REQUEST_CONFLICT);
+    assert.equal(d1KeepConflict.isError, true);
+    assert.equal(d1KeepConflict.structuredContent.error?.['code'], ERROR_CODES.REQUEST_CONFLICT);
 
     // 4. 同检出第二路并发写 -> BUSY（绝不静默建 worktree）
     const d2Busy = await callMcpTool(mcp, 4, 'overseer_dispatch', {
@@ -216,7 +219,7 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
     });
     assert.deepEqual(stop1Replay.structuredContent.data, stop1.structuredContent.data);
 
-    // 8. 覆盖全部 8 个 query 视图 + case(close)
+    // 8. 覆盖 9 个 query 视图（含 workers）+ case(close)
     for (const [idx, args] of [
       { view: 'request', requestId: 'req-write-1' },
       { view: 'status', runId: data1.runId },
@@ -226,20 +229,20 @@ test('Gate 1 接缝 1/2/3：同检出双写 BUSY、跨端 requestId 幂等重放
       { view: 'list', limit: 10 },
       { view: 'case_list', limit: 10 },
       { view: 'projects' },
+      { view: 'workers' },
     ].entries()) {
       const q = await callMcpTool(mcp, 20 + idx, 'overseer_query', args);
       assert.equal(q.structuredContent.ok, true, `query(${String(args.view)}) 应成功`);
     }
 
-    const closeRes = await callMcpTool(mcp, 40, 'overseer_case', {
-      action: 'close',
-      requestId: 'req-close-1',
-      caseId: data1.caseId,
-      expectedRevision: stop1Data.revision,
+    const retireRes = await callMcpTool(mcp, 40, 'overseer_dispatch', {
+      action: 'retire',
+      requestId: 'req-retire-1',
+      workerId: data1.caseId,
       reason: 'done_by_human',
     });
-    assert.equal(closeRes.structuredContent.ok, true);
-    assert.equal((closeRes.structuredContent.data as { state: string }).state, 'closed');
+    assert.equal(retireRes.structuredContent.ok, true);
+    assert.equal((retireRes.structuredContent.data as { state: string }).state, 'closed');
   } finally {
     await sidecar.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

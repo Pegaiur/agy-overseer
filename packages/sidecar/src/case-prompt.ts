@@ -4,6 +4,8 @@ import {
   REVIEW_OUTCOMES,
   REWORK_OUTCOMES,
   compileRunTurnSpec,
+  parseV6RoomConfig,
+  resolveRunResumeKind,
   type CompiledCasePlan,
   type CompiledTurnSpec,
   type DeliveredContextMetadata,
@@ -39,6 +41,7 @@ import {
 } from './case-prompt-required.ts';
 import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
+import { WORKER_CHECKOUT_VERIFY_HINT } from './worker-context.ts';
 
 const ASK_HUMAN_ACTION_HINT =
   '如遇阻塞需人工拍板，可替代 complete 在末尾输出唯一顶层 ```ovsr-action``` JSON：`{"action":"ask_human","question":"...","options":["..."]}`（question 1–2000 字，options 可选 ≤5 项 × ≤200 字）。';
@@ -102,7 +105,7 @@ function buildStageActionLines(params: {
     if (effectiveAccess === 'read') {
       const readOutcomes = REWORK_OUTCOMES.filter((outcome) => outcome !== 'changed');
       return [
-        `当前为返工阶段只读续谈（不得修改代码或声称已提交补丁），报告末尾仍须附带唯一顶层 \`\`\`ovsr-action\`\`\` JSON 围栏以通过阶段校验（合法枚举：${REWORK_OUTCOMES.join(' / ')}；只读续谈推荐 \`disputed\` 或 \`no_change\`）：`,
+        `当前为返工阶段只读续谈（不得修改代码或声称已提交补丁），报告末尾仍须附带唯一顶层 \`\`\`ovsr-action\`\`\` JSON 围栏以通过阶段校验（可选：${readOutcomes.map((o) => `\`${o}\``).join(' / ')}）：`,
         ...readOutcomes.map(
           (outcome) => `- ${REWORK_OUTCOME_LABELS[outcome]}：\`{"action":"complete","outcome":"${outcome}"}\``,
         ),
@@ -153,11 +156,11 @@ function buildActionGuide(params: {
   } = params;
   const { stage, via, blindIsolated: isBlindTurn, allowedActions } = turnSpec;
 
-  // 严格优先分流 1：轮内子 Run 仅保留只读答疑与深度 1 限制，绝不注入 ask_human、交接或任何阶段完成动作
+  // 严格优先分流 1：轮内子 Run 仅保留只读答疑与深度 1 限制，绝不注入 ask_human 或任何阶段完成动作
   if (isInlineChild) {
     return {
       label: '协作动作规范',
-      text: '当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer、handover 或 ask_human。',
+      text: '当前为深度 1 轮内只读答疑回合，禁止继续发起 ask_peer 或 ask_human。',
       deliveredPeerGuide: false,
     };
   }
@@ -167,7 +170,7 @@ function buildActionGuide(params: {
     return {
       label: '协作动作规范',
       text: [
-        '当前为深度 1 只读答疑回合，禁止继续发起 ask_peer 或 handover。',
+        '当前为深度 1 只读答疑回合，禁止继续发起 ask_peer。',
         ASK_HUMAN_ACTION_HINT,
       ].join('\n'),
       deliveredPeerGuide: false,
@@ -178,26 +181,25 @@ function buildActionGuide(params: {
   const lines: string[] = [...buildStageActionLines({ stage, isBlindTurn, effectiveAccess })];
   let deliveredPeerGuide = false;
 
-  if (via === 'handover') {
-    lines.push('当前为深度 1 接手回合，禁止继续发起 ask_peer 或 handover。');
-  } else if (!isBlindTurn && (mode === 'full' || !hasDeliveredPeerGuide)) {
+  if (!isBlindTurn && (mode === 'full' || !hasDeliveredPeerGuide)) {
     // 盲审回合严格隔离协作者名册与直连指引；
-    // full 或首次进入非盲 depth-0 delta（如 salon_blind -> salon_turn#1）补注一次白名单，已交付则省略防重复膨胀
+    // full 或首次进入非盲 depth-0 delta（或调席递增 rosterRevision 失效后）补注最新白名单，已交付则省略防重复膨胀
+    const endTurnAllTargets = allowedActions.allowedAskTargets;
     if (inlinePeerActive && allowedAskTargets.length > 0) {
       lines.push(
         `轮内直连已启用：可直接调用 MCP 工具 \`ovsr-peer/ask_peer\` 向白名单成员 [${allowedAskTargets.join(', ')}] 只读问询（问题应尽量自足，必要时通过 refs 附文件路径或 #postId）。`,
       );
+      const inlineSet = new Set(allowedAskTargets);
+      const endTurnOnlyTargets = endTurnAllTargets.filter((t) => !inlineSet.has(t));
+      if (endTurnOnlyTargets.length > 0) {
+        lines.push(
+          `回合末可经 \`ovsr-action\` 向持久顾问席 [${endTurnOnlyTargets.join(', ')}] 发起只读问询（不走轮内直连，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
+        );
+      }
       deliveredPeerGuide = true;
-    } else if (allowedActions.askPeer) {
+    } else if (allowedActions.askPeer && endTurnAllTargets.length > 0) {
       lines.push(
-        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${allowedActions.allowedAskTargets.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
-      );
-      deliveredPeerGuide = true;
-    }
-    // handover 仅支持回合末 ovsr-action，即使启用轮内直连也必须向具备 canHandover 的成员暴露交接指引
-    if (allowedActions.handover) {
-      lines.push(
-        `回合末可经 \`ovsr-action\` 发起单目标交接（目标白名单：[${allowedActions.allowedHandoverTargets.join(', ')}]）：\`{"action":"handover","to":"<memberId>","nextStep":"..."}\``,
+        `回合末可经 \`ovsr-action\` 发起只读问询（目标白名单：[${endTurnAllTargets.join(', ')}]；问题应尽量自足，必要时在 refs 附文件路径或 #postId）：\`{"action":"ask_peer","to":"<memberId>","question":"..."}\``,
       );
       deliveredPeerGuide = true;
     }
@@ -246,6 +248,23 @@ export function buildMultiMemberPromptBundle(params: {
   // 定向查询全部 reply 帖（绕过默认 100 帖分页）
   const allVisibleReplies: readonly PostView[] = store.queryAllCaseReplies(params.caseId, 'external');
 
+  const runInput = asObj(runDetail?.input);
+  const turnContext = runInput['turnContext'] as ProtocolTurnContext | undefined;
+  const isInlineChild = runInput['inlinePeerAsk'] === true;
+  const config = caseDetail?.config ?? {};
+  const v6Room = parseV6RoomConfig(config['v6']);
+  const member = params.plan?.members.find((m) => m.id === params.memberId);
+  const memberWorkerInstanceId =
+    member?.workerInstanceId ??
+    (typeof runDetail?.execution['workerInstanceId'] === 'string' &&
+    runDetail.execution['workerInstanceId'].trim().length > 0
+      ? (runDetail.execution['workerInstanceId'] as string).trim()
+      : null);
+
+  const isBorrowedPersistentSeat =
+    member?.seatKind === 'borrowed' ||
+    (memberWorkerInstanceId !== null && memberWorkerInstanceId !== params.caseId);
+
   const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
   let deltaChain: ResumeDeltaChain | null = null;
   if (isDelta && params.resumedFromRunId) {
@@ -256,14 +275,10 @@ export function buildMultiMemberPromptBundle(params: {
       resumedFromRunId: params.resumedFromRunId,
       allReplies: allVisibleReplies,
       caseDetail,
+      workerInstanceId: memberWorkerInstanceId,
+      ...(v6Room ? { currentRosterRevision: v6Room.rosterRevision } : {}),
     });
   }
-
-  const runInput = asObj(runDetail?.input);
-  const turnContext = runInput['turnContext'] as ProtocolTurnContext | undefined;
-  const isInlineChild = runInput['inlinePeerAsk'] === true;
-  const config = caseDetail?.config ?? {};
-  const member = params.plan?.members.find((m) => m.id === params.memberId);
   const effectiveAccess =
     params.access ??
     (runDetail?.access === 'read' || runDetail?.access === 'write' ? runDetail.access : undefined);
@@ -272,8 +287,6 @@ export function buildMultiMemberPromptBundle(params: {
     turnContext?.solicitPostId && caseDetail
       ? caseDetail.posts.find((p) => p.id === turnContext.solicitPostId)
       : undefined;
-  const runHistoryScope =
-    runInput['historyScope'] === 'self_only' ? ('self_only' as const) : undefined;
   // 统一消费 @ovsr/protocol 单源 CompiledTurnSpec（盲审隔离、历史可见性与动作边界）
   const turnSpec = compileRunTurnSpec({
     plan: params.plan,
@@ -285,7 +298,7 @@ export function buildMultiMemberPromptBundle(params: {
     turnContext,
     purpose: runDetail?.purpose,
     isInlineChild,
-    resumeKind: typeof runInput['resumeKind'] === 'string' ? runInput['resumeKind'] : null,
+    resumeKind: resolveRunResumeKind(runInput),
     solicitIndependentReview:
       consultSolicitPost ? consultSolicitPost.payload['independentReview'] === true : undefined,
     runIndependentBlind:
@@ -293,7 +306,7 @@ export function buildMultiMemberPromptBundle(params: {
         ? (runInput['independentBlind'] as boolean)
         : undefined,
     explicitReviewRetry: runInput['explicitReviewRetry'] === true,
-    ...(runHistoryScope ? { historyScope: runHistoryScope } : {}),
+    ...(member?.seatKind === 'borrowed' ? { isBorrowedPersistentWorker: true } : {}),
   });
   const { stage, via, blindIsolated: isFormalBlind, historyVisibility } = turnSpec;
   const isAskReply = via === 'ask_reply';
@@ -423,6 +436,9 @@ export function buildMultiMemberPromptBundle(params: {
     ? clipAskReplyBrief(caseDetail?.brief ?? params.brief)
     : undefined;
 
+  const isCrossRoomFirstEntry =
+    isDelta && deltaChain !== null && !deltaChain.hasDeliveredBriefForCurrentCase;
+
   const prepared = prepareCaseContext({
     caseRecord: {
       caseId: params.caseId,
@@ -446,9 +462,11 @@ export function buildMultiMemberPromptBundle(params: {
     ...(isDelta
       ? {
           isDelta: true,
-          deltaHeader: '[同一会话增量续聊] 以下仅补充上次发言后的新增材料与本轮指令。',
-          omitBrief: true,
-          omitScope: true,
+          deltaHeader: isCrossRoomFirstEntry
+            ? '[跨房持久会话接续] 你已保留此前探索记忆；以下补充本协作房间的委托简报与公开背景。'
+            : '[同一会话增量续聊] 以下仅补充上次发言后的新增材料与本轮指令。',
+          omitBrief: !isCrossRoomFirstEntry,
+          omitScope: !isCrossRoomFirstEntry,
           omitStaticGuides: true,
           omitDeliveryPatchBody,
           ...(deltaChain?.previouslyDeliveredEntryPaths
@@ -491,7 +509,7 @@ export function buildMultiMemberPromptBundle(params: {
   );
   const wrappedCase = wrapSourceContextSections(sectionsWithRequired, prepared.mode);
 
-  // 构造本回合具体任务指令（ask_reply / handover / 一等协调者指令 / 历史 resumeMessage 兜底 / 首轮简短导语）
+  // 构造本回合具体任务指令（ask_reply / 一等协调者指令 / 历史 resumeMessage 兜底 / 首轮简短导语）
   const singleLineTitle =
     isAskReply && !isFormalBlind ? sanitizeSingleLineTitle(caseDetail?.title) : null;
   const instructionParts: string[] = [
@@ -504,21 +522,13 @@ export function buildMultiMemberPromptBundle(params: {
     instructionParts.push(`[同伴问询]\n${runInput['question']}`);
     const refs = readStringArray(runInput['refs']);
     if (refs) instructionParts.push(`[相关引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
-  } else if (via === 'handover' && typeof runInput['nextStep'] === 'string') {
-    // 独立追加本轮合资格协调者指令（如 public 裁决），保证送达记账与实际渲染严格一致
-    if (directiveRes.instructionSection) {
-      instructionParts.push(directiveRes.instructionSection);
-    }
-    instructionParts.push(`[交接指令]\n${runInput['nextStep']}`);
-    const refs = readStringArray(runInput['refs']);
-    if (refs) instructionParts.push(`[交接引用]\n${refs.map((r) => `- ${r}`).join('\n')}`);
   } else if (directiveRes.instructionSection) {
     instructionParts.push(directiveRes.instructionSection);
   } else if (isDelta) {
     if (effectiveAccess === 'read') {
       instructionParts.push(
         stage === 'rework' || stage === 'implement'
-          ? '当前为只读续谈，不得修改代码或声称已提交补丁；请基于以上新增材料继续讨论或回应。'
+          ? '请基于以上新增材料继续本轮只读讨论或回应。'
           : '请基于以上新增材料继续本轮只读协作。',
       );
     } else {
@@ -532,6 +542,11 @@ export function buildMultiMemberPromptBundle(params: {
     instructionParts.push('请按以上委托简报与协作上下文完成本轮任务。');
   } else {
     instructionParts.push(params.brief);
+  }
+
+  // 借入持久 Worker 在协作房间内同样附带现检出核实提示，与房外 worker-context.ts 保持一致
+  if (isBorrowedPersistentSeat) {
+    instructionParts.push(WORKER_CHECKOUT_VERIFY_HINT);
   }
 
   // delta 模式保持 omitStaticGuides: true，经单源 buildActionGuide 追加本阶段动作指引（含首次非盲白名单补注与 ask_human）

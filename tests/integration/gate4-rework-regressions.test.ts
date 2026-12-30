@@ -82,13 +82,13 @@ test('R1-1：Codex 经 onBeforeSend 进入 bound（未启动）后 preStartBlock
     mode = 'bound_prestart_single';
     const sg = (await service.handleCall({
       op: 'dispatch',
-      input: { requestId: 'req-r1-bound-sg', adapter: 'codex-gpt', brief: 'single bound prestart', projectPath: repoDir, ephemeral: false, maxRuns: 3 },
+      input: { requestId: 'req-r1-bound-sg', adapter: 'codex-gpt', brief: 'single bound prestart', projectPath: repoDir, ephemeral: false },
     })) as { caseId: string; runId: string };
     await waitUntil(() => store.queryCaseStatus(sg.caseId)?.state !== 'running');
     const sgDetail = store.queryCaseDetail(sg.caseId, { viewer: 'internal_gather' })!;
     const sgRun = store.queryRunDetail(sg.runId, 'internal_gather')!;
     assert.equal(sgRun.sendState, 'bound');
-    assert.equal(sgDetail.remainingRuns, 3, 'single bound 后 preStartBlocked 必须退还预算');
+    assert.equal(sgDetail.remainingRuns, 0, 'V6 Worker 免预算池守 0 哨兵');
     assert.equal(sgDetail.posts.filter((p) => p.kind === 'delivery').length, 0, 'single preStartBlocked 严禁写 delivery 帖');
     assert.equal(sgRun.binding['deliveredSourceRunId'], undefined, 'bound 后 preStartBlocked 必须剥离 delivered*');
 
@@ -96,9 +96,9 @@ test('R1-1：Codex 经 onBeforeSend 进入 bound（未启动）后 preStartBlock
     const mc = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-bound-mc', template: 'consult', brief: 'multi bound prestart',
-        projectPath: repoDir, independentReview: false, ephemeral: false, maxRuns: 5,
-        members: [{ id: 'c1', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' }],
+        action: 'open', requestId: 'req-r1-bound-mc', brief: 'multi bound prestart',
+        projectPath: repoDir, blind: false, ephemeral: false, maxRuns: 5,
+        members: [{ id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' }],
       },
     })) as { caseId: string; runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(mc.caseId)?.state === 'waiting');
@@ -110,13 +110,17 @@ test('R1-1：Codex 经 onBeforeSend 进入 bound（未启动）后 preStartBlock
 
     mode = 'unknown_prestart';
     const uk = (await service.handleCall({
-      op: 'dispatch',
-      input: { requestId: 'req-r1-bound-uk', adapter: 'codex-gpt', brief: 'unknown no refund', projectPath: repoDir, ephemeral: false, maxRuns: 3 },
-    })) as { caseId: string; runId: string };
+      op: 'case',
+      input: {
+        action: 'open', requestId: 'req-r1-bound-uk', brief: 'unknown no refund',
+        projectPath: repoDir, blind: false, ephemeral: false, maxRuns: 3,
+        members: [{ id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' }],
+      },
+    })) as { caseId: string; runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(uk.caseId)?.state === 'waiting');
     const ukStatus = store.queryCaseStatus(uk.caseId)!;
     assert.equal(ukStatus.remainingRuns, 2, 'unknown 永不退款');
-    assert.deepEqual(ukStatus.unresolvedRunIds, [uk.runId]);
+    assert.deepEqual(ukStatus.unresolvedRunIds, [uk.runIds[0]]);
   } finally {
     await engine.disposeAll();
     store.close();
@@ -160,8 +164,8 @@ test('R1-2：多成员 workers.json 同号重放幂等、显式 adapter 不绕�
       () => service.handleCall({
         op: 'case',
         input: {
-          action: 'start', requestId: 'req-r1-dis-bypass', template: 'consult', brief: 'disabled bypass', projectPath: repoDir,
-          members: [{ id: 'c1', role: 'advisor', workerId: 'heavy-worker', adapter: 'agy-acp' }],
+          action: 'open', requestId: 'req-r1-dis-bypass', brief: 'disabled bypass', projectPath: repoDir,
+          members: [{ id: 'c1', role: 'advisor', profile: 'heavy-worker', adapter: 'agy-acp' }],
         },
       }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'worker_disabled',
@@ -170,7 +174,7 @@ test('R1-2：多成员 workers.json 同号重放幂等、显式 adapter 不绕�
       () => service.handleCall({
         op: 'case',
         input: {
-          action: 'start', requestId: 'req-r1-miss-bypass', template: 'consult', brief: 'missing preset bypass', projectPath: repoDir,
+          action: 'open', requestId: 'req-r1-miss-bypass', brief: 'missing preset bypass', projectPath: repoDir,
           members: [{ id: 'c1', role: 'advisor', profile: 'custom-missing', adapter: 'agy-acp' }],
         },
       }),
@@ -178,8 +182,8 @@ test('R1-2：多成员 workers.json 同号重放幂等、显式 adapter 不绕�
     );
 
     const rlInput = {
-      action: 'start', requestId: 'req-r1-rl-replay', template: 'review_loop', brief: 'review loop snapshot & replay', projectPath: repoDir, maxRuns: 6,
-      members: [{ id: 'auth', role: 'author', workerId: 'worker' }, { id: 'rev1', role: 'reviewer', workerId: 'worker' }],
+      action: 'open', requestId: 'req-r1-rl-replay', policy: 'verify_loop', brief: 'review loop snapshot & replay', projectPath: repoDir, maxRuns: 6,
+      members: [{ id: 'auth', role: 'author', access: 'write', profile: 'worker' }, { id: 'rev1', role: 'reviewer', access: 'read', profile: 'worker' }],
     };
     const started = (await service.handleCall({ op: 'case', input: rlInput })) as { caseId: string; runIds: string[]; replayed: boolean };
     assert.equal(started.replayed, false);
@@ -273,11 +277,11 @@ test('R1-3：Hermes 单发预设 memoryScope 互斥、多成员真实 runId 对�
   try {
     const d1 = (await service.handleCall({
       op: 'dispatch',
-      input: { requestId: 'req-h-preset-1', workerId: 'heavy-worker', brief: 'first', projectPath: repoDir },
+      input: { requestId: 'req-h-preset-1', profile: 'heavy-worker', brief: 'first', projectPath: repoDir },
     })) as { caseId: string; runId: string };
     assert.ok(store.queryRunDetail(d1.runId, 'internal_gather')!.memoryKey?.startsWith('hermes:project:'));
     await assert.rejects(
-      () => service.handleCall({ op: 'dispatch', input: { requestId: 'req-h-preset-2', workerId: 'heavy-worker', brief: 'second', projectPath: repoDir } }),
+      () => service.handleCall({ op: 'dispatch', input: { requestId: 'req-h-preset-2', profile: 'heavy-worker', brief: 'second', projectPath: repoDir } }),
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.BUSY && err.reason === 'memory_busy',
     );
     await waitUntil(() => hermesCtrl.has(d1.runId));
@@ -287,9 +291,9 @@ test('R1-3：Hermes 单发预设 memoryScope 互斥、多成员真实 runId 对�
     const blindC = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-h-real-runid', template: 'consult', brief: 'blind hermes real runId',
-        projectPath: repoDir, independentReview: true,
-        members: [{ id: 'h1', role: 'advisor', workerId: 'hermes-acp', adapter: 'hermes-acp', memoryScope: 'project' }],
+        action: 'open', requestId: 'req-h-real-runid', brief: 'blind hermes real runId',
+        projectPath: repoDir, blind: true,
+        members: [{ id: 'h1', role: 'advisor', profile: 'hermes-acp', adapter: 'hermes-acp', memoryScope: 'project' }],
       },
     })) as { caseId: string; runIds: string[] };
     const blindRunId = blindC.runIds[0]!;
@@ -301,11 +305,11 @@ test('R1-3：Hermes 单发预设 memoryScope 互斥、多成员真实 runId 对�
     const askCase = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-h-ask-ret', template: 'salon', brief: 'hermes ask_peer -> ask_return',
-        projectPath: repoDir, startMode: 'sequential', maxRuns: 8,
+        action: 'open', requestId: 'req-h-ask-ret', policy: 'round_robin', blind: false, brief: 'hermes ask_peer -> ask_return',
+        projectPath: repoDir, maxRuns: 8,
         members: [
-          { id: 'h1', role: 'peer', workerId: 'hermes-acp', adapter: 'hermes-acp', canAsk: ['c2'] },
-          { id: 'c2', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 'h1', role: 'peer', profile: 'hermes-acp', adapter: 'hermes-acp', inlinePeer: false, canAsk: ['c2'] },
+          { id: 'c2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -403,11 +407,11 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
       () => service.handleCall({
         op: 'case',
         input: {
-          action: 'start', requestId: 'req-r1-dual-thr', template: 'consult', brief: 'dual codex shared thread',
-          projectPath: repoDir, independentReview: false, threadId: 'thr-shared-case',
+          action: 'open', requestId: 'req-r1-dual-thr', brief: 'dual codex shared thread',
+          projectPath: repoDir, blind: false, threadId: 'thr-shared-case',
           members: [
-            { id: 'c1', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
-            { id: 'c2', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+            { id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' },
+            { id: 'c2', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt' },
           ],
         },
       }),
@@ -418,11 +422,11 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     const seqSalon = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-seq-salon', template: 'salon', brief: 'seq salon no bleed',
-        projectPath: repoDir, startMode: 'sequential', maxRuns: 4, threadId: 'thr-seq-1',
+        action: 'open', requestId: 'req-r1-seq-salon', policy: 'round_robin', blind: false, brief: 'seq salon no bleed',
+        projectPath: repoDir, maxRuns: 4, threadId: 'thr-seq-1',
         members: [
-          { id: 's1', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
-          { id: 's2', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 's1', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 's2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -435,15 +439,15 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     const extCase = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-ext-drop', template: 'consult', brief: 'ext activity drop stale thread',
-        projectPath: repoDir, independentReview: false, maxRuns: 4,
-        members: [{ id: 'c1', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt', threadId: 'thr-dirty-ext' }],
+        action: 'open', requestId: 'req-r1-ext-drop', brief: 'ext activity drop stale thread',
+        projectPath: repoDir, blind: false, maxRuns: 4,
+        members: [{ id: 'c1', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', threadId: 'thr-dirty-ext' }],
       },
     })) as { caseId: string };
     await waitUntil(() => store.queryCaseStatus(extCase.caseId)?.state === 'waiting');
     await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'req-r1-ext-drop-2', caseId: extCase.caseId, expectedRevision: store.queryCaseStatus(extCase.caseId)!.revision, message: 'retry' },
+      input: { action: 'step', requestId: 'req-r1-ext-drop-2', caseId: extCase.caseId, expectedRevision: store.queryCaseStatus(extCase.caseId)!.revision, next: 'continue', targetMembers: ['c1'], message: 'retry' },
     });
     await waitUntil(() => codexContexts.filter((c) => c.caseId === extCase.caseId).length >= 2);
     await waitUntil(() => store.queryCaseStatus(extCase.caseId)?.state === 'waiting');
@@ -455,11 +459,11 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     const mixedC = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-mixed-eph', template: 'consult', brief: 'member ephemeral persistence + agy unpolluted',
-        projectPath: repoDir, independentReview: false, ephemeral: true, maxRuns: 8,
+        action: 'open', requestId: 'req-r1-mixed-eph', brief: 'member ephemeral persistence + agy unpolluted',
+        projectPath: repoDir, blind: false, ephemeral: true, maxRuns: 8,
         members: [
-          { id: 'c_pers', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt', ephemeral: false },
-          { id: 'a1', role: 'advisor', workerId: 'agy-acp', adapter: 'agy-acp' },
+          { id: 'c_pers', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', ephemeral: false },
+          { id: 'a1', role: 'advisor', profile: 'agy-acp', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string };
@@ -467,7 +471,7 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume', requestId: 'req-r1-mixed-eph-2', caseId: mixedC.caseId,
+        action: 'step', requestId: 'req-r1-mixed-eph-2', caseId: mixedC.caseId,
         expectedRevision: store.queryCaseStatus(mixedC.caseId)!.revision,
         next: 'continue', targetMembers: ['c_pers', 'a1'], message: 'round 2',
       },
@@ -484,16 +488,16 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     const memEphCase = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-mem-eph-true', template: 'consult', brief: 'case false + member true stays ephemeral',
-        projectPath: repoDir, independentReview: false, ephemeral: false, maxRuns: 6,
-        members: [{ id: 'c_eph', role: 'advisor', workerId: 'codex-gpt', adapter: 'codex-gpt', ephemeral: true }],
+        action: 'open', requestId: 'req-r1-mem-eph-true', brief: 'case false + member true stays ephemeral',
+        projectPath: repoDir, blind: false, ephemeral: false, maxRuns: 6,
+        members: [{ id: 'c_eph', role: 'advisor', profile: 'codex-gpt', adapter: 'codex-gpt', ephemeral: true }],
       },
     })) as { caseId: string };
     await waitUntil(() => store.queryCaseStatus(memEphCase.caseId)?.state === 'waiting');
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume', requestId: 'req-r1-mem-eph-true-2', caseId: memEphCase.caseId,
+        action: 'step', requestId: 'req-r1-mem-eph-true-2', caseId: memEphCase.caseId,
         expectedRevision: store.queryCaseStatus(memEphCase.caseId)!.revision,
         next: 'continue', targetMembers: ['c_eph'], message: 'round 2',
       },
@@ -507,11 +511,11 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     const agyAskSalon = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-agy-ask', template: 'salon', brief: 'agy ask_reply isolated',
-        projectPath: repoDir, startMode: 'sequential', maxRuns: 8,
+        action: 'open', requestId: 'req-r1-agy-ask', policy: 'round_robin', blind: false, brief: 'agy ask_reply isolated',
+        projectPath: repoDir, maxRuns: 8,
         members: [
-          { id: 'a1', role: 'peer', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'a2', role: 'peer', workerId: 'agy-acp', adapter: 'agy-acp', canAsk: ['a1'] },
+          { id: 'a1', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp', inlinePeer: false },
+          { id: 'a2', role: 'peer', profile: 'agy-acp', adapter: 'agy-acp', inlinePeer: false, canAsk: ['a1'] },
         ],
       },
     })) as { caseId: string };
@@ -528,11 +532,11 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
     const blindToTurn = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start', requestId: 'req-r1-blind-unlock', template: 'salon', brief: 'blind unlock clean',
-        projectPath: repoDir, startMode: 'blind_parallel', maxRuns: 6,
+        action: 'open', requestId: 'req-r1-blind-unlock', policy: 'round_robin', blind: true, brief: 'blind unlock clean',
+        projectPath: repoDir, maxRuns: 6,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
-          { id: 'p2', role: 'peer', workerId: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 'p1', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
+          { id: 'p2', role: 'peer', profile: 'codex-gpt', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -548,7 +552,7 @@ test('R1-4：Codex 双席争抢 Case 线程 BUSY、顺序 Salon 防串席、exte
   }
 });
 
-test('R1-5：历史样本 A/B 恢复控制（resumeCase）与读视图严格一致，且广播缺失 replies 绝不回查散落回复误判通过', async () => {
+test('R1-5：历史 V5 样本 A/B 读视图严格一致（广播缺失 replies 不误判通过、step 只读拒收），且 V6 房间 step 推进一致', async () => {
   const dir = withTempDir('ovsr-g4-r1-leg-res-');
   const repoDir = path.join(dir, 'repo');
   const dbPath = path.join(dir, 'overseer-v4.sqlite');
@@ -558,26 +562,45 @@ test('R1-5：历史样本 A/B 恢复控制（resumeCase）与读视图严格一�
   const { DatabaseSync } = (await import('node:sqlite')) as { DatabaseSync: new (p: string) => { prepare(sql: string): { run(...args: unknown[]): { lastInsertRowid: number | bigint } }; close(): void } };
   const rawDb = new DatabaseSync(dbPath);
   const now = new Date().toISOString();
+  const v6Cfg = JSON.stringify({
+    v6: { version: 6, kind: 'room', policy: 'verify_loop', blind: true, nextInlineSlot: 3, rosterRevision: 0, removedMemberIds: [] },
+  });
+  const bMembers = JSON.stringify([
+    { id: 'author', seatKind: 'inline', role: 'author', profile: 'agy-acp', adapter: 'agy-acp', access: 'write', purpose: 'implement' },
+    { id: 'r1', seatKind: 'inline', role: 'reviewer', profile: 'agy-acp', adapter: 'agy-acp', access: 'read', purpose: 'review' },
+    { id: 'r2', seatKind: 'inline', role: 'reviewer', profile: 'agy-acp', adapter: 'agy-acp', access: 'read', purpose: 'review' },
+  ]);
+  const aMembers = JSON.stringify([
+    { id: 'author', seatKind: 'inline', role: 'author', profile: 'agy-acp', adapter: 'agy-acp', access: 'write', purpose: 'implement' },
+    { id: 'r1', seatKind: 'inline', role: 'reviewer', profile: 'agy-acp', adapter: 'agy-acp', access: 'read', purpose: 'review' },
+  ]);
 
-  rawDb.prepare(
-    `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
-     VALUES ('case-leg-b-miss', 'review_loop', 'proj-leg', ?, '遗留缺失 replies', 'b-miss', '{}', ?, 'waiting', 'review_completed', 3, 1, 6, '{}', 0, 0, ?, ?)`,
-  ).run(repoDir, JSON.stringify([{ id: 'author', role: 'author', adapter: 'agy-acp', access: 'write', purpose: 'implement' }, { id: 'r1', role: 'reviewer', adapter: 'agy-acp', access: 'read', purpose: 'review' }, { id: 'r2', role: 'reviewer', adapter: 'agy-acp', access: 'read', purpose: 'review' }]), now, now);
-  const bDel = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, from_member, payload_json, created_at) VALUES ('case-leg-b-miss', 1, 'delivery', 'author', '{"effective":true}', ?)`).run(now).lastInsertRowid);
-  const bSol = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, to_members_json, payload_json, created_at) VALUES ('case-leg-b-miss', 1, 'question', '["r1","r2"]', '{"kind":"solicit","stage":"review","independentReview":true}', ?)`).run(now).lastInsertRowid);
-  rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, from_member, ref_post_id, payload_json, created_at) VALUES ('case-leg-b-miss', 1, 'reply', 'r1', ?, '{"action":{"action":"complete","outcome":"approve"}}', ?)`).run(bSol, now);
-  rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, ref_post_id, payload_json, created_at) VALUES ('case-leg-b-miss', 1, 'gather', ?, '{"kind":"gather","independentReview":true}', ?)`).run(bSol, now);
-  rawDb.prepare(`UPDATE cases SET current_v = ?, current_q = ? WHERE id = 'case-leg-b-miss'`).run(bDel, bSol);
-
-  rawDb.prepare(
-    `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
-     VALUES ('case-leg-a-res', 'review_loop', 'proj-leg', ?, '遗留 rework_unknown', 'a-res', '{}', ?, 'waiting', 'rework_unknown', 4, 2, 6, '{}', 0, 0, ?, ?)`,
-  ).run(repoDir, JSON.stringify([{ id: 'author', role: 'author', adapter: 'agy-acp', access: 'write', purpose: 'implement' }, { id: 'r1', role: 'reviewer', adapter: 'agy-acp', access: 'read', purpose: 'review' }]), now, now);
-  const aDel = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, from_member, payload_json, created_at) VALUES ('case-leg-a-res', 1, 'delivery', 'author', '{"effective":true}', ?)`).run(now).lastInsertRowid);
-  const aSol = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, to_members_json, payload_json, created_at) VALUES ('case-leg-a-res', 1, 'question', '["r1"]', ?, ?)`).run(JSON.stringify({ kind: 'solicit', stage: 'review', independentReview: true, deliveryPostId: aDel }), now).lastInsertRowid);
-  rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, ref_post_id, payload_json, created_at) VALUES ('case-leg-a-res', 1, 'gather', ?, ?, ?)`).run(aSol, JSON.stringify({ kind: 'gather', solicitPostId: aSol, deliveryPostId: aDel, independentReview: true, replies: [{ fromMember: 'r1', payload: { action: { action: 'complete', outcome: 'changes_requested' } } }] }), now);
-  rawDb.prepare(`UPDATE cases SET current_v = ?, current_q = ? WHERE id = 'case-leg-a-res'`).run(aDel, aSol);
-  rawDb.prepare(`INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, status, reason, send_state, created_at, updated_at, ended_at, released_at) VALUES ('run-leg-a-uk', 'case-leg-a-res', 2, 'author', 'agy-acp', 'rework', 'write', 'old-sc', '{"turnContext":{"stage":"rework","cycle":1}}', '{}', '{}', 'unknown', 'stop_failed', 'bound', ?, ?, ?, ?)`).run(now, now, now, now);
+  const seedB = (id: string, cfgJson: string) => {
+    rawDb.prepare(
+      `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+       VALUES (?, 'review_loop', 'proj-leg', ?, '缺失 replies', 'b-miss', ?, ?, 'waiting', 'review_completed', 3, 1, 6, '{}', 0, 0, ?, ?)`,
+    ).run(id, repoDir, cfgJson, bMembers, now, now);
+    const del = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, from_member, payload_json, created_at) VALUES (?, 1, 'delivery', 'author', '{"effective":true}', ?)`).run(id, now).lastInsertRowid);
+    const sol = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, to_members_json, payload_json, created_at) VALUES (?, 1, 'question', '["r1","r2"]', '{"kind":"solicit","stage":"review","independentReview":true}', ?)`).run(id, now).lastInsertRowid);
+    rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, from_member, ref_post_id, payload_json, created_at) VALUES (?, 1, 'reply', 'r1', ?, '{"action":{"action":"complete","outcome":"approve"}}', ?)`).run(id, sol, now);
+    rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, ref_post_id, payload_json, created_at) VALUES (?, 1, 'gather', ?, '{"kind":"gather","independentReview":true}', ?)`).run(id, sol, now);
+    rawDb.prepare(`UPDATE cases SET current_v = ?, current_q = ? WHERE id = ?`).run(del, sol, id);
+  };
+  const seedA = (id: string, runId: string, cfgJson: string) => {
+    rawDb.prepare(
+      `INSERT INTO cases (id, template, project_id, project_root, title, brief, config_json, members_json, state, reason, revision, segment, remaining_runs, return_holds_json, current_v, current_q, created_at, updated_at)
+       VALUES (?, 'review_loop', 'proj-leg', ?, 'rework_unknown', 'a-res', ?, ?, 'waiting', 'rework_unknown', 4, 2, 6, '{}', 0, 0, ?, ?)`,
+    ).run(id, repoDir, cfgJson, aMembers, now, now);
+    const del = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, from_member, payload_json, created_at) VALUES (?, 1, 'delivery', 'author', '{"effective":true}', ?)`).run(id, now).lastInsertRowid);
+    const sol = Number(rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, to_members_json, payload_json, created_at) VALUES (?, 1, 'question', '["r1"]', ?, ?)`).run(id, JSON.stringify({ kind: 'solicit', stage: 'review', independentReview: true, deliveryPostId: del }), now).lastInsertRowid);
+    rawDb.prepare(`INSERT INTO posts (case_id, segment, kind, ref_post_id, payload_json, created_at) VALUES (?, 1, 'gather', ?, ?, ?)`).run(id, sol, JSON.stringify({ kind: 'gather', solicitPostId: sol, deliveryPostId: del, independentReview: true, replies: [{ fromMember: 'r1', payload: { action: { action: 'complete', outcome: 'changes_requested' } } }] }), now);
+    rawDb.prepare(`UPDATE cases SET current_v = ?, current_q = ? WHERE id = ?`).run(del, sol, id);
+    rawDb.prepare(`INSERT INTO runs (id, case_id, segment, member_id, adapter, purpose, access, instance_id, input_json, execution_json, binding_json, status, reason, send_state, created_at, updated_at, ended_at, released_at) VALUES (?, ?, 2, 'author', 'agy-acp', 'rework', 'write', 'old-sc', '{"turnContext":{"stage":"rework","cycle":1}}', '{}', '{}', 'unknown', 'stop_failed', 'bound', ?, ?, ?, ?)`).run(runId, id, now, now, now, now);
+  };
+  seedB('case-leg-b-miss', '{}');
+  seedA('case-leg-a-res', 'run-leg-a-uk', '{}');
+  seedB('case-v6-b-miss', v6Cfg);
+  seedA('case-v6-a-res', 'run-v6-a-uk', v6Cfg);
   rawDb.close();
 
   const store = await openStore(dbPath);
@@ -589,24 +612,37 @@ test('R1-5：历史样本 A/B 恢复控制（resumeCase）与读视图严格一�
   const service = new SidecarService({ engine, store, drivers: registry });
 
   try {
+    // 1. 历史 V5 样本 A/B 读视图一致，且 step 严格只读拒收
     const bSt = store.queryCaseStatus('case-leg-b-miss')!;
     assert.equal(bSt.exit?.class, 'needs_ruling');
     assert.equal(bSt.exit?.reason, 'review_unverified', 'broadcast 缺失 replies 严禁回查散落 reply 误判 review_approved');
-    const bResumed = (await service.handleCall({
-      op: 'case',
-      input: { action: 'resume', requestId: 'req-r1-leg-b-res', caseId: 'case-leg-b-miss', expectedRevision: bSt.revision, next: 'continue', message: '请重新核实评审' },
-    })) as { runIds: string[] };
-    assert.deepEqual(bResumed.runIds.map((id) => store.queryRunDetail(id, 'internal_gather')!.memberId).sort(), ['r1', 'r2']);
-
+    await assert.rejects(
+      () => service.handleCall({ op: 'case', input: { action: 'step', requestId: 'req-r1-leg-b-ro', caseId: 'case-leg-b-miss', expectedRevision: bSt.revision, next: 'review' } }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED && err.reason === 'legacy_v5_case_readonly',
+    );
     const aSt = store.queryCaseStatus('case-leg-a-res')!;
     assert.equal(aSt.exit?.class, 'fault');
     assert.equal(aSt.exit?.reason, 'rework_unknown');
-    const aResumed = (await service.handleCall({
+    await assert.rejects(
+      () => service.handleCall({ op: 'case', input: { action: 'step', requestId: 'req-r1-leg-a-ro', caseId: 'case-leg-a-res', expectedRevision: aSt.revision, next: 'retry' } }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.UNSUPPORTED && err.reason === 'legacy_v5_case_readonly',
+    );
+
+    // 2. V6 房间 step 推进与读视图一致
+    const v6bSt = store.queryCaseStatus('case-v6-b-miss')!;
+    const v6bResumed = (await service.handleCall({
       op: 'case',
-      input: { action: 'resume', requestId: 'req-r1-leg-a-res', caseId: 'case-leg-a-res', expectedRevision: aSt.revision, message: '重试返工' },
+      input: { action: 'step', requestId: 'req-r1-v6-b-step', caseId: 'case-v6-b-miss', expectedRevision: v6bSt.revision, next: 'review', message: '请重新核实评审' },
     })) as { runIds: string[] };
-    assert.equal(aResumed.runIds.length, 1);
-    assert.equal(store.queryRunDetail(aResumed.runIds[0]!, 'internal_gather')?.memberId, 'author');
+    assert.deepEqual(v6bResumed.runIds.map((id) => store.queryRunDetail(id, 'internal_gather')!.memberId).sort(), ['r1', 'r2']);
+
+    const v6aSt = store.queryCaseStatus('case-v6-a-res')!;
+    const v6aResumed = (await service.handleCall({
+      op: 'case',
+      input: { action: 'step', requestId: 'req-r1-v6-a-step', caseId: 'case-v6-a-res', expectedRevision: v6aSt.revision, next: 'retry', message: '重试返工' },
+    })) as { runIds: string[] };
+    assert.equal(v6aResumed.runIds.length, 1);
+    assert.equal(store.queryRunDetail(v6aResumed.runIds[0]!, 'internal_gather')?.memberId, 'author');
   } finally {
     await engine.disposeAll();
     store.close();

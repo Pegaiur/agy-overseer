@@ -1,4 +1,4 @@
-// scripts/build.ts — 零正则 Hack 静态构建与 11 文件纯静态单层插件包原子装配
+// scripts/build.ts — 零正则 Hack 静态构建与 13 文件纯静态单层插件包原子装配
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -34,6 +34,7 @@ import {
   PLUGIN_JSON_ALLOWED_KEYS,
   PLUGIN_METADATA,
   RELEASE_BUNDLE_FILES,
+  SKILL_BUNDLE_FILES,
 } from './bundle-manifest.ts';
 import { checkVersionSync, readCanonicalSuggestedPrompts } from './version.ts';
 
@@ -189,7 +190,7 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
     `- **数据目录**：\`%USERPROFILE%\\.gemini\\antigravity\\plugin_data\\${identity.pluginName}\`（保存任务账本 \`overseer-v4.sqlite\`、产物 \`runs-v4/\` 与自定义 \`workers.json\`）。`,
     `- **临时工作树目录**：\`%TEMP%\\${identity.worktreeDirName}\`（与数据目录物理分离，**不包含**在数据目录备份内；有未合入改动的工作现场请单独留存）。`,
     `- **运行标识**：MCP Server \`${identity.mcpServerName}\` · 看板资源 \`${identity.boardResourceUri}\`。`,
-    '- **11 文件单层静态包**：`plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/overseer/SKILL.md`、`skills/overseer/workers-config.md`、`runtime/run-mcp.mjs`、`runtime/run-sidecar.mjs`、`dist/board.html`、`README.md`、`LICENSE`、`NOTICE`。',
+    `- **${RELEASE_BUNDLE_FILES.length} 文件单层静态包**：${RELEASE_BUNDLE_FILES.map((f) => `\`${f}\``).join('、')}。`,
     '',
     '## 常见问题排查',
     '',
@@ -201,7 +202,7 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
     '| 写后断线或超时（`reason:"write_uncertain"`） | 写后断线/超时通常返回 `INTERNAL_ERROR`（个别协议异常可返回 `SIDECAR_OFFLINE`）并附 `reason:"write_uncertain"`；请按返回的 `next` 核实，切勿盲目重投（例如说：*“帮我查下刚才那次操作有没有生效，不要重复派。”*）。 |',
     '| Codex / Hermes 显示不可用 | 未装 Codex 时可纯 AGY 运行；安装 `hermes` CLI 后在 `workers.json` 添加预设或改绑槽位方可使用，缺 CLI 时诚实提示不可用。 |',
     '| 看板无法一键跳转 Codex 会话 | 普通单任务与非盲会诊默认使用临时会话，不落入 Codex 列表；仅显式 `ephemeral: false` 或持久会话支持跳转与续聊。 |',
-    '| 出现 `unknown` 遗留占用 | 进程停稳状态未核实时保留占位防误写；人工确认进程已停稳后，按原 `runId` 与最新 `expectedRevision` 执行显式 `release` 清除占位（例如说：*“确认进程已停稳，帮我释放这个遗留占用。”*）。 |',
+    '| 出现 `unknown` 遗留占用 | 进程停稳状态未核实时保留占位防误写；人工确认底层进程已物理停稳后，直接调用 `overseer_dispatch({ action:"release", requestId, runId })` 清除占位（无需 `expectedRevision`；例如说：*“确认进程已停稳，帮我释放这个遗留占用。”*）。 |',
     '',
     '## 自定义 Worker 与升级说明',
     '',
@@ -403,7 +404,7 @@ function copyStagedSourceFile(stagingDir: string, relPath: string, sourcePath: s
   fs.copyFileSync(sourcePath, full);
 }
 
-/** 在同卷暂存目录构建完整 11 文件静态包、核验无符号链接且文件集合精确相等后原子 rename 切换（失败回滚旧目录）。 */
+/** 在同卷暂存目录构建完整 ${RELEASE_BUNDLE_FILES.length} 文件静态包、核验无符号链接且文件集合精确相等后原子 rename 切换（失败回滚旧目录）。 */
 function assembleBundleAtomically(
   profile: PluginProfile,
   targetDir: string,
@@ -424,16 +425,13 @@ function assembleBundleAtomically(
     writeStagedFile(stagingDir, 'plugin.json', `${JSON.stringify(buildPluginJson(profile, repoRoot), null, 2)}\n`);
     writeStagedFile(stagingDir, 'mcp_config.json', `${JSON.stringify(buildMcpConfigJson(profile), null, 2)}\n`);
     writeStagedFile(stagingDir, 'rules/AGENTS.md', buildBundledRulesAgents(profile, repoRoot));
-    copyStagedSourceFile(
-      stagingDir,
-      'skills/overseer/SKILL.md',
-      path.join(repoRoot, 'plugin', 'skills', 'overseer', 'SKILL.md'),
-    );
-    copyStagedSourceFile(
-      stagingDir,
-      'skills/overseer/workers-config.md',
-      path.join(repoRoot, 'plugin', 'skills', 'overseer', 'workers-config.md'),
-    );
+    for (const relPath of SKILL_BUNDLE_FILES) {
+      copyStagedSourceFile(
+        stagingDir,
+        relPath,
+        path.join(repoRoot, 'plugin', ...relPath.split('/')),
+      );
+    }
     writeStagedFile(stagingDir, 'dist/board.html', outputs.boardHtml);
     writeStagedFile(stagingDir, 'runtime/run-mcp.mjs', outputs.mcpCode);
     writeStagedFile(stagingDir, 'runtime/run-sidecar.mjs', outputs.sidecarCode);
@@ -453,7 +451,7 @@ function assembleBundleAtomically(
       actualFiles.some((f, idx) => f !== expectedFiles[idx])
     ) {
       throw new Error(
-        `[build:staging] 静态包文件集合与 11 文件白名单不相等。\n实际：${actualFiles.join(', ')}\n期望：${expectedFiles.join(', ')}`,
+        `[build:staging] 静态包文件集合与 ${RELEASE_BUNDLE_FILES.length} 文件白名单不相等。\n实际：${actualFiles.join(', ')}\n期望：${expectedFiles.join(', ')}`,
       );
     }
 
@@ -462,7 +460,7 @@ function assembleBundleAtomically(
   });
 }
 
-/** 独立装配 11 文件纯静态单层插件包（入口先执行 checkVersionSync，发行默认开启压缩）。 */
+/** 独立装配完整纯静态单层插件包（入口先执行 checkVersionSync，发行默认开启压缩）。 */
 export async function assembleRelease(
   options: AssembleReleaseOptions = {},
 ): Promise<AssembleReleaseResult> {
@@ -491,7 +489,7 @@ export async function assembleRelease(
   };
 }
 
-/** 构建运行入口与看板单文件，并同步在 dist/<pluginName>/ 原子装配完整 11 文件单层静态包。 */
+/** 构建运行入口与看板单文件，并同步在 dist/<pluginName>/ 原子装配完整纯静态单层包。 */
 export async function buildAll(options: BuildOptions = {}): Promise<BuildArtifacts> {
   checkVersionSync(REPO_ROOT);
 

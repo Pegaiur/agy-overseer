@@ -4,6 +4,7 @@ import {
   mergeRunLiveness,
   resolveUnsettledStopReason,
   sanitizeRunLiveness,
+  stripTopLevelOvsrActionFences,
   type DriverRunOutcomePort,
   type ReviewBasis,
   type RunLiveness,
@@ -26,6 +27,34 @@ export function truncateSettlementText(text: string | undefined, maxChars: numbe
   if (trimmed.length === 0) return undefined;
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+/**
+ * 单源计算结算摘要（<= 180 字）与预览（<= 400 字）：
+ * 回落 rawReport 时复用权威剥离函数剔除顶层 ovsr-action 围栏（纯动作围栏回落为空），
+ * 避免驱动省略 summary/preview 或纯围栏报告经 Sidecar 透出到账本与看板投影。
+ */
+export function resolveSettlementPreviews(input: {
+  readonly summary?: string;
+  readonly preview?: string;
+  readonly rawReport?: string;
+}): { readonly summary: string | undefined; readonly preview: string | undefined } {
+  const needRawFallback = input.summary === undefined || input.preview === undefined;
+  const strippedRaw =
+    needRawFallback && typeof input.rawReport === 'string'
+      ? stripTopLevelOvsrActionFences(input.rawReport)
+      : undefined;
+  const fallbackRaw =
+    strippedRaw !== undefined && strippedRaw.length > 0 ? strippedRaw : undefined;
+  const summary = truncateSettlementText(
+    input.summary ?? fallbackRaw,
+    SETTLEMENT_SUMMARY_PREVIEW_LIMIT,
+  );
+  const preview = truncateSettlementText(
+    input.preview ?? fallbackRaw ?? input.summary,
+    SETTLEMENT_REPORT_PREVIEW_LIMIT,
+  );
+  return { summary, preview };
 }
 
 /** 合并来自 handle.stop() 与 handle.wait() 的停稳证据：任何未停稳证据绝对优先，绝不丢弃。 */

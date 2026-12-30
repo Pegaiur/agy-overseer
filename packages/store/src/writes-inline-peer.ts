@@ -15,6 +15,7 @@ import {
   queryUnresolvedUnknownRunIds,
   resolveFrozenMemberSnapshotJson,
 } from './writes-primitives.ts';
+import { assertWorkerInstancePhysicallyFreeInTx } from './writes-worker-lease.ts';
 
 export interface ReserveInlinePeerAskInput {
   readonly childRunId?: string;
@@ -121,6 +122,16 @@ export function reserveInlinePeerAskTx(
     }
 
     assertTargetMembersNotBusy(db, caseRow.id, [input.toMemberId], vis);
+    const rosterMembers = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
+    const targetMemberRow = rosterMembers.find((m) => m['id'] === input.toMemberId);
+    const targetWorkerInstanceId =
+      typeof targetMemberRow?.['workerInstanceId'] === 'string' &&
+      targetMemberRow['workerInstanceId'].trim().length > 0
+        ? targetMemberRow['workerInstanceId'].trim()
+        : null;
+    if (targetWorkerInstanceId) {
+      assertWorkerInstancePhysicallyFreeInTx(db, targetWorkerInstanceId, [caseRow.id]);
+    }
 
     let reservedForReview = 0;
     if (
@@ -199,7 +210,11 @@ export function reserveInlinePeerAskTx(
       ...(isCodexInline ? { ephemeral: true } : {}),
       turnContext,
     };
-    const inlineExecJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, input.toMemberId);
+    const inlineExecJson = resolveFrozenMemberSnapshotJson(caseRow.config_json, input.toMemberId, undefined, {
+      membersJson: caseRow.members_json,
+      workerInstanceId: targetWorkerInstanceId,
+      caseId: caseRow.id,
+    });
     const inlineBindingJson = isCodexInline ? JSON.stringify({ sessionMode: 'ephemeral' }) : '{}';
     insertRunRow(db, {
       id: childRunId,

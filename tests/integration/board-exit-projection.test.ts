@@ -145,8 +145,8 @@ test('single 首段 blocked/failed/unknown 看板出口归因与动作归一化�
         exitReason: 'run_blocked',
         runStatus: 'blocked',
         runReason: 'permission_denied',
-        boardActions: ['resume', 'close'],
-        mcpActions: ['resume', 'close'],
+        boardActions: ['close'],
+        mcpActions: ['close'],
       },
       {
         caseId: sFailed.caseId,
@@ -154,8 +154,8 @@ test('single 首段 blocked/failed/unknown 看板出口归因与动作归一化�
         exitReason: 'run_failed',
         runStatus: 'failed',
         runReason: 'driver_exit_nonzero',
-        boardActions: ['resume', 'close'],
-        mcpActions: ['resume', 'close'],
+        boardActions: ['close'],
+        mcpActions: ['close'],
       },
       {
         caseId: sUnknown.caseId,
@@ -163,8 +163,8 @@ test('single 首段 blocked/failed/unknown 看板出口归因与动作归一化�
         exitReason: 'run_unknown',
         runStatus: 'unknown',
         runReason: 'kill_timeout',
-        boardActions: ['release', 'resume', 'close'],
-        mcpActions: ['release', 'resume', 'close'],
+        boardActions: ['release', 'close'],
+        mcpActions: ['release', 'close'],
       },
     ] as const;
 
@@ -221,8 +221,8 @@ test('single 首段 blocked/failed/unknown 看板出口归因与动作归一化�
     const waitUnknown = waitOut.items.find((i) => i.caseId === sUnknown.caseId)!;
     assert.deepEqual(waitFailed.exit?.anchor, { stage: 'single', sourceRunId: sFailed.runId });
     assert.deepEqual(waitUnknown.exit?.anchor, { stage: 'single', sourceRunId: sUnknown.runId });
-    assert.deepEqual([...(waitFailed.exit?.suggestedActions ?? [])], ['resume', 'close']);
-    assert.deepEqual([...(waitUnknown.exit?.suggestedActions ?? [])], ['release', 'resume', 'close']);
+    assert.deepEqual([...(waitFailed.exit?.suggestedActions ?? [])], ['close']);
+    assert.deepEqual([...(waitUnknown.exit?.suggestedActions ?? [])], ['release', 'close']);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -10,11 +10,15 @@ import type { BoardController } from '../controller.ts';
 import {
   canStopCase,
   extractSuggestedActions,
-  formatCaseTemplateLabel,
+  formatCasePolicyBadge,
   formatRunStatusLabel,
+  formatWorkerRuntimeStateLabel,
+  formatWorkerUnleasedLabel,
+  isPersistentWorkerCase,
   resolveCaseExitDisplay,
   resolveCaseOccupancySummary,
   resolveUnresolvedRunIds,
+  resolveWorkerRuntimeTone,
 } from '../formatters.ts';
 import {
   formatCaseExitSummary,
@@ -70,6 +74,9 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
     );
   }
 
+  const isPersistentWorker = isPersistentWorkerCase(compact);
+  const workerMeta = isPersistentWorker ? compact.workerMeta! : null;
+  const isLegacyV5 = compact.entityKind === 'legacy_v5';
   const exitDisplay = resolveCaseExitDisplay(compact);
   const exitSummary = formatCaseExitSummary(compact);
   const unresolvedIds = resolveUnresolvedRunIds(compact);
@@ -173,7 +180,32 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
           <div className="ov-detail-title-group">
             <div className="ov-detail-title-line">
               <h3>{compact.title || compact.caseId}</h3>
-              <span className="ov-badge">{formatCaseTemplateLabel(compact.template)}</span>
+              <span className="ov-badge">{formatCasePolicyBadge(compact)}</span>
+              {isLegacyV5 ? (
+                <span className="ov-badge ov-tone-neutral" data-legacy-v5="true">
+                  V5 历史
+                </span>
+              ) : null}
+              {workerMeta ? (
+                <span
+                  className={`ov-badge ${resolveWorkerRuntimeTone(workerMeta.runtimeState)}`}
+                  data-worker-state-badge={workerMeta.runtimeState}
+                >
+                  {formatWorkerRuntimeStateLabel(workerMeta.runtimeState)}
+                </span>
+              ) : null}
+              {workerMeta?.leasedCaseId ? (
+                <button
+                  type="button"
+                  className="ov-chip ov-tone-amber ov-link-btn"
+                  data-action="jump-leased-room"
+                  data-case-id={workerMeta.leasedCaseId}
+                  onClick={() => void controller.selectCase(workerMeta.leasedCaseId!)}
+                >
+                  借入房间 {workerMeta.leasedCaseId}
+                  {workerMeta.leasedMemberId ? ` · ${workerMeta.leasedMemberId}` : ''}
+                </button>
+              ) : null}
               {exitDisplay ? (
                 <span
                   className={`ov-badge ov-exit-badge ov-tone-${exitDisplay.meta.tone}`}
@@ -347,17 +379,48 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
         {snapshot.activeCaseTab === 'overview' ? (
           <>
             <section className="ov-section">
-              <h4>协作概要</h4>
+              <h4>{isPersistentWorker ? '持久 Worker 概要' : '协作概要'}</h4>
               <dl className="ov-kv">
-                <dt>模板 / 状态</dt>
+                <dt>{isPersistentWorker ? '类型 / 运行态' : '策略 / 状态'}</dt>
                 <dd title={compact.state}>
-                  {formatCaseTemplateLabel(compact.template)} / {formatCaseStateLabel(compact.state)}
+                  {formatCasePolicyBadge(compact)} /{' '}
+                  {workerMeta
+                    ? formatWorkerRuntimeStateLabel(workerMeta.runtimeState)
+                    : formatCaseStateLabel(compact.state)}
                 </dd>
+                {workerMeta ? (
+                  <>
+                    <dt>槽位 / 驱动</dt>
+                    <dd className="ov-mono">
+                      {workerMeta.profile ? `${workerMeta.profile} · ` : ''}
+                      {workerMeta.adapter}
+                    </dd>
+                    <dt>房间租约</dt>
+                    <dd className="ov-mono">
+                      {workerMeta.leasedCaseId ? (
+                        <button
+                          type="button"
+                          className="ov-link-btn"
+                          data-action="jump-leased-room-kv"
+                          onClick={() => void controller.selectCase(workerMeta.leasedCaseId!)}
+                        >
+                          借入房间 {workerMeta.leasedCaseId}
+                          {workerMeta.leasedMemberId ? `（席位 ${workerMeta.leasedMemberId}）` : ''}
+                        </button>
+                      ) : (
+                        `未借入房间（${formatWorkerUnleasedLabel(workerMeta.runtimeState)}）`
+                      )}
+                    </dd>
+                  </>
+                ) : null}
                 <dt>版本 / 段号</dt>
-                <dd className="ov-mono">rev={compact.revision} · segment={compact.segment} · 剩余预算={compact.remainingRuns}</dd>
+                <dd className="ov-mono">
+                  rev={compact.revision} · segment={compact.segment} ·{' '}
+                  {isPersistentWorker ? '持久（无预算池上限）' : `剩余预算=${compact.remainingRuns}`}
+                </dd>
                 <dt>项目根目录</dt>
                 <dd className="ov-mono">{compact.projectRoot}</dd>
-                <dt>{compact.state === 'closed' ? '结案时间' : '更新时间'}</dt>
+                <dt>{compact.state === 'closed' ? (isPersistentWorker ? '退役时间' : '结案时间') : '更新时间'}</dt>
                 <dd><LiveTime iso={compact.closedAt ?? compact.updatedAt} /></dd>
               </dl>
             </section>
@@ -378,7 +441,12 @@ export function CaseDetailView({ caseId, snapshot, controller }: CaseDetailViewP
               </section>
             ) : null}
 
-            {full ? <CaseSeatCards full={full} /> : null}
+            {full ? (
+              <CaseSeatCards
+                full={full}
+                onSelectWorker={(workerId) => void controller.selectCase(workerId)}
+              />
+            ) : null}
           </>
         ) : null}
 

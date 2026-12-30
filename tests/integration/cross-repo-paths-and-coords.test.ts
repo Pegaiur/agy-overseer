@@ -105,14 +105,15 @@ test('Wave 2.2 MCP 封闭键路径校验、远程 file://host/ 拒绝、WORKSPAC
     (err: unknown) => err instanceof InvalidParamsError && err.code === -32602,
   );
 
-  // 2. case 校验全部 4 个路径选择器键（projectPath / cwd / workspacePath / targetPath）
+  // 2. case(open) 校验全部 4 个路径选择器键（projectPath / cwd / workspacePath / targetPath）
   for (const key of ['projectPath', 'cwd', 'workspacePath', 'targetPath'] as const) {
     assert.throws(
       () =>
         validateCaseInput({
-          action: 'start',
+          action: 'open',
           requestId: `req-rel-${key}`,
           brief: 'rel case path',
+          members: [{ id: 'm1', adapter: 'agy-acp' }],
           [key]: 'relative/subdir',
         }),
       (err: unknown) => err instanceof InvalidParamsError && err.code === -32602,
@@ -120,19 +121,20 @@ test('Wave 2.2 MCP 封闭键路径校验、远程 file://host/ 拒绝、WORKSPAC
     );
   }
 
-  // 3. config.workspace.reuse 优先级共享识别（MCP + submit_wait + protocol）
+  // 3. workspace.reuse 优先级共享识别（MCP + submit_wait + protocol）
   const cfgReusePayload = {
-    action: 'start',
+    action: 'open',
     requestId: 'req-cfg-reuse-1',
-    template: 'single',
-    brief: 'reuse via config',
-    config: { workspace: { mode: 'reuse', workspaceId: 'ws-123' } },
+    brief: 'reuse via workspace',
+    members: [{ id: 'm1', adapter: 'agy-acp' }],
+    workspace: { mode: 'reuse', workspaceId: 'ws-123' },
   };
+  assert.equal(extractReuseWorkspaceId({ config: { workspace: { mode: 'reuse', workspaceId: 'ws-123' } } }), 'ws-123');
   assert.equal(extractReuseWorkspaceId(cfgReusePayload), 'ws-123');
   assert.equal(hasExplicitWorkspaceSelectorOrReuse(cfgReusePayload), true);
   assert.equal(hasExplicitWorkspaceInPayload(cfgReusePayload), true);
   const swValidated = validateSubmitWaitInput(cfgReusePayload);
-  assert.equal(swValidated.needsWorkspaceRoot, false, '无根宿主 config.workspace.reuse 必须跳过 roots/list');
+  assert.equal(swValidated.needsWorkspaceRoot, false, '无根宿主 workspace.reuse 必须跳过 roots/list');
 
   // 4. roots.ts 拒绝远程 file://host/ URI，并在多根时给出明确传参指引
   const rootsRemoteOnly = new RootsManager({
@@ -291,13 +293,11 @@ test('Wave 2.2 无根宿主 config.workspace.reuse（单发与多席）、worktr
     assert.ok(firstRec.rawPrompt.includes('相对检出偏移=packages/sub-a'));
     assert.ok(firstRec.rawPrompt.includes('路径基准='));
 
-    // 1. 无根宿主 + 无 members 单发 case(start) 走 config.workspace.reuse（规则 ③：省略路径回落 lifecycle.cwdRel = packages/sub-a）
+    // 1. 无根宿主 + 单发 dispatch 走 config.workspace.reuse（规则 ③：省略路径回落 lifecycle.cwdRel = packages/sub-a）
     const singleCfgReuse = (await service.handleCall({
-      op: 'case',
+      op: 'dispatch',
       input: {
-        action: 'start',
         requestId: 'req-w22-single-cfg-reuse',
-        template: 'single',
         adapter: 'agy-acp',
         purpose: 'consult',
         brief: 'headless single config.workspace reuse',
@@ -313,13 +313,12 @@ test('Wave 2.2 无根宿主 config.workspace.reuse（单发与多席）、worktr
     const multiSubB = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w22-multi-sub-b',
-        template: 'consult',
         brief: 'reuse at sub-b',
         projectPath: subB,
         config: { workspace: { mode: 'reuse', workspaceId: wtRow.id } },
-        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp', workerId: 'agy-acp' }],
+        members: [{ id: 'm1', role: 'advisor', adapter: 'agy-acp' }],
       },
     })) as { caseId: string; runIds: string[] };
     await waitUntil(() => store.queryCaseStatus(multiSubB.caseId)?.state === 'waiting');
@@ -327,12 +326,12 @@ test('Wave 2.2 无根宿主 config.workspace.reuse（单发与多席）、worktr
     assert.equal(subBRec.cwdRel, 'packages/sub-b');
     assert.equal(foldPathKey(subBRec.cwd), foldPathKey(path.join(wtRoot, 'packages', 'sub-b')));
 
-    // 2b. 同案 resume 仍消费 Case 冻结坐标 packages/sub-b（绝不回退 workspace.lifecycle.cwdRel='packages/sub-a'）且 delta 省略坐标锚点
+    // 2b. 同案 step 仍消费 Case 冻结坐标 packages/sub-b（绝不回退 workspace.lifecycle.cwdRel='packages/sub-a'）且 delta 省略坐标锚点
     const stSubB = store.queryCaseStatus(multiSubB.caseId)!;
     const resumed = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-w22-multi-sub-b-resume',
         caseId: multiSubB.caseId,
         expectedRevision: stSubB.revision,
@@ -594,7 +593,6 @@ test('Wave 2.2 目录（workers.ts）与轮内直连（peer-inline.ts）有效�
           access: 'read' as const,
           inlinePeer: true,
           canAsk: ['p2'],
-          canHandover: [],
           ephemeralTriState: 'unspecified' as const,
         },
         {
@@ -607,7 +605,6 @@ test('Wave 2.2 目录（workers.ts）与轮内直连（peer-inline.ts）有效�
           access: 'read' as const,
           inlinePeer: true,
           canAsk: ['p1'],
-          canHandover: [],
           ephemeralTriState: 'unspecified' as const,
         },
       ],
@@ -663,16 +660,16 @@ test('Wave 2.2 目录（workers.ts）与轮内直连（peer-inline.ts）有效�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w22-peer-narrowed',
-        template: 'salon',
-        startMode: 'sequential',
+        policy: 'round_robin',
+        blind: false,
         peerMode: 'inline',
         brief: 'inline peer narrowed by probe',
         projectPath: repoDir,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert' },
-          { id: 'p2', role: 'peer', workerId: 'agy-expert' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert' },
+          { id: 'p2', role: 'peer', profile: 'agy-expert' },
         ],
       },
     })) as { caseId: string; runIds: string[] };

@@ -2,11 +2,11 @@
 
 ## 项目定位
 
-**AGY Overseer（OVSR）v5** 是面向 **Antigravity Desktop App** 的多代理异构协作插件的 7 包 TypeScript workspace 净室实现（`Pegaiur/agy-overseer`）。
+**AGY Overseer（OVSR）v6（Worker-First）** 是面向 **Antigravity Desktop App** 的多代理异构协作插件的 7 包 TypeScript workspace 净室实现（`Pegaiur/agy-overseer`）。
 
 - **技术栈基线**：
   - 开发 / CI：Node.js `>=22.18.0`（原生 Type Stripping 免构建直跑 `.ts` + `node:test`）、pnpm workspace、`typescript >=5.8`（`tsc --noEmit`）
-  - 终端用户发行包：11 文件纯静态单层插件包、服务端运行期零 `node_modules`（仅依赖 `node:*`）、终端用户运行基线 Node.js `>=22.13.0`
+  - 终端用户发行包：13 文件纯静态单层插件包、服务端运行期零 `node_modules`（仅依赖 `node:*`）、终端用户运行基线 Node.js `>=22.13.0`
 
 ## 核心红线
 
@@ -30,7 +30,7 @@
 | [runtime-packaging.md](docs/specs/runtime-packaging.md) | `PLUGIN_IDENTITY`、7 包 DAG、TS 三分层、`RuntimeLayout`、双入口零自启与静态包 `metafile`/AST 断言 | 修改包拆分、`tsconfig`、路径布局、IPC 身份隔离、构建打包或架构守卫前必读 |
 | [kernel-store.md](docs/specs/kernel-store.md) | 协议核心、`overseer-v4.sqlite` 4 表 `STRICT` Schema、单事务写路径、`unknown`/`release`、`recover()`、8s 停稳与环境清洗 | 修改错误码/意图/结算决策、SQLite Schema/事务/锁、崩溃恢复、进程树停稳或 `.done` 信号前必读 |
 | [drivers.md](docs/specs/drivers.md) | 驱动注册表、公共 ACP、`agy-acp`、图片/Wire 用量、`worktrees`/`ReviewBasis` 三态、统一 `source-context` 与投递记账 | 修改驱动能力/ACP 协议、`agy-acp`、`worktrees`、`source-context` 或 Sidecar 派发装配前必读 |
-| [case-protocol.md](docs/specs/case-protocol.md) | 4 模板状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、Salon 收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveResumePlan` 与 5 动作/10 视图 | 修改多代理协作状态机、盲审隔离、`ovsr-action`、轮内 `peer-mcp`、`overseer_case` 或 `overseer_query` 前必读 |
+| [case-protocol.md](docs/specs/case-protocol.md) | V6 Worker-First 与协作房间状态机、`TurnContext`、`ReviewBasis` 三态、Review 5 级仲裁、轮转收敛、`ovsr-action`/`ask_peer`/`peer-mcp`、`resolveStepPlan`、单轨 10 工具/11 视图与看板投影 | 修改 Worker/房间协作状态机、盲审隔离、`ovsr-action`、轮内 `peer-mcp`、`overseer_dispatch`/`overseer_case`/`overseer_query` 或看板 UI 前必读 |
 
 > **防腐铁律**：契约变更须原位更新对应 Spec 正文并淘汰被取代旧句，文末 `## 变更决策与待偿债务` 仅保留取舍理由/防回退坑与未偿债务，不堆砌施工流水账。
 
@@ -79,6 +79,13 @@
 - **UI 改动（布局 / 信息架构 / 新交互决策）**：强制先看样确认。常态 UI 迭代运行 `pnpm run ui:preview`（`scripts/ui-preview.ts`）生成 `dev-temp/board-preview.html`，基于正式 `mountReactBoard` 离线 Mock 看样验证；颠覆性新布局或 A-B 方向探索允许在 `dev-temp/ui-prototypes/<topic>.html` 写一次性单文件 HTML 样板，拍板转正式代码后即废弃，不建常驻 `docs/ui-prototypes/`。
 - **非 UI 协议 / 状态机改动**：先写「输入 / 预期转移 / 禁止行为」契约表（内联进 Plan 或 `dev-temp/contracts/`）并配合 `node:test` 单测预审。
 
+## 发版流程
+
+1. **梳理用户可感知变更**：发版前须派发只读 Worker，基于上一版本以来的提交梳理并撰写 `CHANGELOG.md`；内容**仅包含用户可感知变更**，排除内部重构、测试与代码细节。
+2. **同步版本号源**：统一更新根 `package.json`、7 个子包 `package.json`、`packages/protocol/src/version.ts` 与 `plugin/plugin.json`（含 `description` 版本前缀），并按需同步文档与测试中的版本引用，确保 `pnpm run version:check` 通过。
+3. **执行发版门禁**：依次跑通 `pnpm run verify`、`pnpm run test:all` 与 `pnpm run release`（生成并校验发行 ZIP 与 `.sha256`）。
+4. **合并与打 Tag 推送**：按需合并至主干并打 `v<version>` Tag 推送（推送 `v*.*.*` Tag 将触发 `.github/workflows/release.yml` 自动发布 GitHub Release）；本机正式通道刷新（`node scripts/install-release.ts --apply`）继续与升版、CHANGELOG、Tag 和 GitHub Release **严格解耦**，仅在用户明确指令时单独执行。
+
 ## 目录结构
 
 ```text
@@ -114,7 +121,7 @@ pnpm run test:spec      # 活体 Spec 索引、活动 Plan/Notes 与路径/链�
 pnpm run test:portable  # 跨平台纯逻辑单测（protocol + ui）
 pnpm test               # 架构守卫 + 全部单元测试（离线）
 pnpm run test:all       # 全量离线测试（architecture + unit + integration + system）
-pnpm run build          # 静态打包双运行入口、board.html 与 11 文件单层包（默认 next）
+pnpm run build          # 静态打包双运行入口、board.html 与 13 文件单层包（默认 next）
 pnpm run ui:preview     # 基于正式 mountReactBoard 生成离线看板原型预览页（dev-temp/board-preview.html）
 pnpm run release        # 组装并严格校验 release 发行 ZIP 与 .sha256（dist/release/）
 pnpm run verify         # 串联 typecheck → version:check → test → build（仅含架构/单测，不含 integration/system；完整校验跑 pnpm run test:all）

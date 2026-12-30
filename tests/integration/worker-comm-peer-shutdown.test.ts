@@ -293,19 +293,19 @@ test('Wave 2：预留扣时与过线迟到拒绝、cleanupParent 中断挂起预
     const st = (await svc2.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-shut',
-        template: 'review_loop',
+        policy: 'verify_loop',
         title: 'shut',
         brief: 'shut',
         projectPath: dir2,
         maxRuns: 10,
         peerMode: 'inline',
         members: [
-          { id: 'm1', role: 'author', access: 'write', workerId: 'agy-acp', adapter: 'agy-acp', canAsk: ['a1', 'a2'] },
-          { id: 'a1', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'a2', role: 'advisor', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
-          { id: 'rev', role: 'reviewer', access: 'read', workerId: 'agy-acp', adapter: 'agy-acp' },
+          { id: 'm1', role: 'author', access: 'write', adapter: 'agy-acp', canAsk: ['a1', 'a2'] },
+          { id: 'a1', role: 'advisor', access: 'read', adapter: 'agy-acp' },
+          { id: 'a2', role: 'advisor', access: 'read', adapter: 'agy-acp' },
+          { id: 'rev', role: 'reviewer', access: 'read', adapter: 'agy-acp' },
         ],
       },
     })) as { readonly runIds: readonly string[] };

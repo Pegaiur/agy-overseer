@@ -247,16 +247,16 @@ test('W4-I3：运行期必需工件超限保留 required_artifact_too_large（�
     const scA = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-rt-salon',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
         brief: 'SCENARIO_SALON_OVERSIZE',
         projectPath: repoDir,
-        startMode: 'sequential',
         maxRuns: 4,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p2', role: 'peer', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p2', role: 'peer', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -275,17 +275,16 @@ test('W4-I3：运行期必需工件超限保留 required_artifact_too_large（�
     const scB = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-rt-ask-hold',
-        template: 'salon',
+        policy: 'round_robin',
+        blind: false,
         brief: 'SCENARIO_ASK_RETURN_OVERSIZE 中性核心议题',
         projectPath: repoDir,
-        startMode: 'sequential',
-        peerMode: 'end_turn',
         maxRuns: 6,
         members: [
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', canAsk: ['adv'] },
-          { id: 'adv', role: 'advisor', workerId: 'gpt-expert', adapter: 'codex-gpt' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', canAsk: ['adv'], inlinePeer: false },
+          { id: 'adv', role: 'advisor', profile: 'gpt-expert', adapter: 'codex-gpt' },
         ],
       },
     })) as { caseId: string };
@@ -305,18 +304,16 @@ test('W4-I3：运行期必需工件超限保留 required_artifact_too_large（�
     const scC = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-rt-inline',
-        template: 'consult',
+        blind: false,
         brief: 'SCENARIO_INLINE_SEED_HUGE',
         projectPath: repoDir,
-        independentReview: false,
-        peerMode: 'inline',
         maxRuns: 8,
         members: [
-          { id: 'seed_huge', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp' },
-          { id: 'p1', role: 'peer', workerId: 'agy-expert', adapter: 'agy-acp', canAsk: ['adv'] },
-          { id: 'adv', role: 'advisor', workerId: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'seed_huge', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp' },
+          { id: 'p1', role: 'peer', profile: 'agy-expert', adapter: 'agy-acp', canAsk: ['adv'], inlinePeer: true },
+          { id: 'adv', role: 'advisor', profile: 'agy-expert', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string };
@@ -329,7 +326,7 @@ test('W4-I3：运行期必需工件超限保留 required_artifact_too_large（�
     await service.handleCall({
       op: 'case',
       input: {
-        action: 'resume',
+        action: 'step',
         requestId: 'req-rt-inline-trigger',
         caseId: scC.caseId,
         expectedRevision: revC1,

@@ -46,6 +46,8 @@ export function normalizeMemoryResourceKey(value: string | null | undefined): st
 export interface KeyConflictCheckItem {
   readonly adapter?: string;
   readonly memberId?: string;
+  /** V6 运行期 Worker 实例 ID（wrk-<uuid>）：仅用于步骤 3 豁免同一 Worker 跨房已释放历史行，步骤 2 全局 released_at IS NULL 零豁免。 */
+  readonly workerInstanceId?: string | null;
   readonly sessionKey?: string | null;
   readonly pendingThreadId?: string | null;
   readonly memoryKey?: string | null;
@@ -356,7 +358,11 @@ export function checkSessionAndMemoryConflicts(
       }
     }
 
-    // 3. 跨案及同案异成员保护：Codex 线程/会话键禁止跨案抢占或同案其他成员抢占
+    // 3. 跨案及同案异成员保护：Codex 线程/会话键禁止跨案抢占或同案其他成员抢占（同一 V6 workerInstanceId 跨房已释放行显式放行）
+    const itemWorkerInstanceId =
+      typeof item.workerInstanceId === 'string' && item.workerInstanceId.trim().length > 0
+        ? item.workerInstanceId.trim()
+        : null;
     if (requiresCrossCaseCheck && (normSessionKey || threadIds.length > 0)) {
       const otherCases = db
         .prepare(
@@ -382,11 +388,22 @@ export function checkSessionAndMemoryConflicts(
       }
 
       for (const oc of casesToInspect) {
-        // 3a. 成员名册声明保护（同案仅检查异成员）
+        // 3a. 成员名册声明保护（同案仅检查异成员；跨房同一 workerInstanceId 豁免）
         const members = parseJsonArray<Record<string, unknown>>(oc.members_json);
         for (const m of members) {
           const mId = typeof m['id'] === 'string' ? m['id'] : undefined;
           if (oc.sameCase && mId === item.memberId) continue;
+          const mWorkerInstanceId =
+            typeof m['workerInstanceId'] === 'string' && m['workerInstanceId'].trim().length > 0
+              ? m['workerInstanceId'].trim()
+              : null;
+          if (
+            !oc.sameCase &&
+            itemWorkerInstanceId !== null &&
+            (oc.id === itemWorkerInstanceId || mWorkerInstanceId === itemWorkerInstanceId)
+          ) {
+            continue;
+          }
           const mAdapter = typeof m['adapter'] === 'string' ? m['adapter'] : undefined;
           const mKey = normalizeSessionResourceKey(
             typeof m['sessionKey'] === 'string' ? m['sessionKey'] : null,
@@ -417,10 +434,10 @@ export function checkSessionAndMemoryConflicts(
           }
         }
 
-        // 3b. 历史持久 Run（与查询共用历史持久语义，含旧持久 single 误标归一化）
+        // 3b. 历史持久 Run（与查询共用历史持久语义；已释放行若归属同一 workerInstanceId 跨房放行，未释放行零豁免）
         const otherRuns = db
           .prepare(
-            `SELECT id, member_id, adapter, session_key, status, released_at, input_json, binding_json FROM runs
+            `SELECT id, member_id, adapter, session_key, status, released_at, input_json, execution_json, binding_json FROM runs
              WHERE case_id = ? ${excludeRunId ? 'AND id != ?' : ''}
              ORDER BY id ASC`,
           )
@@ -432,11 +449,22 @@ export function checkSessionAndMemoryConflicts(
           status: string;
           released_at: string | null;
           input_json: string;
+          execution_json: string;
           binding_json: string;
         }>;
 
         for (const r of otherRuns) {
           if (oc.sameCase && r.member_id === item.memberId) continue;
+          if (!oc.sameCase && r.released_at !== null && itemWorkerInstanceId !== null) {
+            const runExec = parseJsonObject(r.execution_json);
+            const runWorkerInstanceId =
+              typeof runExec['workerInstanceId'] === 'string' && runExec['workerInstanceId'].trim().length > 0
+                ? runExec['workerInstanceId'].trim()
+                : null;
+            if (oc.id === itemWorkerInstanceId || runWorkerInstanceId === itemWorkerInstanceId) {
+              continue;
+            }
+          }
           const { binding: bind, isEphemeral } = resolveRunBindingAndEphemeralOnRead(db, {
             case_id: oc.id,
             adapter: r.adapter,
@@ -502,7 +530,10 @@ export function checkSessionAndMemoryConflicts(
   }
 }
 
-/** 从 Case 原始 start 控制帖 payload.intent.members 提取成员显式 sessionKey（按 ID 或等长序号匹配，Codex 裸键规范为 codex-thread:<id>）。 */
+/**
+ * 提取成员显式 sessionKey（优先级：当前 Run 显式冻结键 > 原始 start 控制帖 > V6 cases.members_json；
+ * Codex 裸键规范为 codex-thread:<id>）。
+ */
 export function extractExplicitSessionKeyFromStartPost(
   db: SqliteDatabaseLike,
   caseId: string,
@@ -510,7 +541,38 @@ export function extractExplicitSessionKeyFromStartPost(
   memberIndex: number,
   rosterLength: number,
   adapter?: string,
+  runId?: string,
 ): string | null {
+  if (typeof runId === 'string' && runId.trim().length > 0) {
+    const runRow = db
+      .prepare(`SELECT adapter, input_json, trigger_post_id FROM runs WHERE id = ? AND case_id = ?`)
+      .get(runId.trim(), caseId) as
+      | { adapter: string; input_json: string; trigger_post_id: number | null }
+      | undefined;
+    if (runRow) {
+      const effAdapter = adapter ?? runRow.adapter;
+      const runInput = parseJsonObject(runRow.input_json);
+      if (typeof runInput['sessionKey'] === 'string' && runInput['sessionKey'].trim().length > 0) {
+        return normalizeSessionResourceKey(runInput['sessionKey'], effAdapter);
+      }
+      if (runRow.trigger_post_id !== null) {
+        const trigRow = db
+          .prepare(`SELECT kind, payload_json FROM posts WHERE id = ? AND case_id = ?`)
+          .get(runRow.trigger_post_id, caseId) as { kind: string; payload_json: string } | undefined;
+        if (trigRow && trigRow.kind === 'control') {
+          const trigPayload = parseJsonObject(trigRow.payload_json);
+          if (
+            trigPayload['action'] === 'dispatch' &&
+            typeof trigPayload['sessionKey'] === 'string' &&
+            trigPayload['sessionKey'].trim().length > 0
+          ) {
+            return normalizeSessionResourceKey(trigPayload['sessionKey'], effAdapter);
+          }
+        }
+      }
+    }
+  }
+
   const row = db
     .prepare(
       `SELECT payload_json FROM posts
@@ -519,28 +581,46 @@ export function extractExplicitSessionKeyFromStartPost(
        ORDER BY id ASC LIMIT 1`,
     )
     .get(caseId) as { payload_json: string } | undefined;
-  if (!row) return null;
-  const payload = parseJsonObject(row.payload_json);
-  const intent = payload['intent'];
-  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) return null;
-  const intentObj = intent as Record<string, unknown>;
-
-  if (Array.isArray(intentObj['members'])) {
-    const members = intentObj['members'] as Array<Record<string, unknown>>;
-    const byId = members.find((m) => m && typeof m === 'object' && m['id'] === memberId);
-    const chosen =
-      byId ??
-      (members.length === rosterLength && memberIndex >= 0 && memberIndex < members.length
-        ? members[memberIndex]
-        : undefined);
-    if (chosen && typeof chosen['sessionKey'] === 'string') {
-      const effAdapter = adapter ?? (typeof chosen['adapter'] === 'string' ? chosen['adapter'] : undefined);
-      return normalizeSessionResourceKey(chosen['sessionKey'], effAdapter);
+  if (row) {
+    const payload = parseJsonObject(row.payload_json);
+    const intent = payload['intent'];
+    if (intent && typeof intent === 'object' && !Array.isArray(intent)) {
+      const intentObj = intent as Record<string, unknown>;
+      if (Array.isArray(intentObj['members'])) {
+        const members = intentObj['members'] as Array<Record<string, unknown>>;
+        const byId = members.find((m) => m && typeof m === 'object' && m['id'] === memberId);
+        const chosen =
+          byId ??
+          (members.length === rosterLength && memberIndex >= 0 && memberIndex < members.length
+            ? members[memberIndex]
+            : undefined);
+        if (chosen && typeof chosen['sessionKey'] === 'string') {
+          const effAdapter = adapter ?? (typeof chosen['adapter'] === 'string' ? chosen['adapter'] : undefined);
+          return normalizeSessionResourceKey(chosen['sessionKey'], effAdapter);
+        }
+      }
+      if (typeof intentObj['sessionKey'] === 'string') {
+        const effAdapter = adapter ?? (typeof intentObj['adapter'] === 'string' ? intentObj['adapter'] : undefined);
+        return normalizeSessionResourceKey(intentObj['sessionKey'], effAdapter);
+      }
     }
   }
-  if (typeof intentObj['sessionKey'] === 'string') {
-    const effAdapter = adapter ?? (typeof intentObj['adapter'] === 'string' ? intentObj['adapter'] : undefined);
-    return normalizeSessionResourceKey(intentObj['sessionKey'], effAdapter);
+
+  // V6 Worker（action='dispatch'）与 V6 Case（action='open'/step addMembers）将显式 sessionKey 持久化于 cases.members_json
+  const caseRow = db
+    .prepare(`SELECT members_json FROM cases WHERE id = ?`)
+    .get(caseId) as { members_json: string } | undefined;
+  if (!caseRow) return null;
+  const roster = parseJsonArray<Record<string, unknown>>(caseRow.members_json);
+  const byId = roster.find((m) => m && typeof m === 'object' && m['id'] === memberId);
+  const chosen =
+    byId ??
+    (roster.length === rosterLength && memberIndex >= 0 && memberIndex < roster.length
+      ? roster[memberIndex]
+      : undefined);
+  if (chosen && typeof chosen['sessionKey'] === 'string') {
+    const effAdapter = adapter ?? (typeof chosen['adapter'] === 'string' ? chosen['adapter'] : undefined);
+    return normalizeSessionResourceKey(chosen['sessionKey'], effAdapter);
   }
   return null;
 }

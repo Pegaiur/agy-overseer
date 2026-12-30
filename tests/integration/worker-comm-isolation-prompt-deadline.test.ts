@@ -311,44 +311,32 @@ test('Wave 3：worktree 本案只读隔离（含单发恢复评审与 caseCwdRel
       projectRoot: sourceRoot,
       frozenCwd: wtSingleWs.cwd,
       workspace: wtSingleWs,
+      maxRuns: 4,
       workspaceKind: 'worktree',
       workspaceLifecycleExtra: wtSingleLifecycle,
       baseCommit: 'abc1234',
       inputPayload: { workspaceMode: 'worktree' },
     });
-    store.commitRunSettlementAndAdvance({
-      runId: 'run-w3-single-1',
-      instanceId: 'sc-w3',
-      status: 'blocked',
-      reason: 'need_review',
-    });
     const singleWsId = store.queryRunDetail('run-w3-single-1', 'internal_gather')!.workspaceId;
-    const resSingle = store.resumeCase({
+    const resSingle = store.reserveCaseRuns({
       caseId: 'case-w3-single',
-      requestId: 'req-w3-single-rev',
-      expectedRevision: 2,
-      next: 'review',
-      extraRuns: 1,
-      buildReserveInput: ({ caseId, segment }) => ({
-        caseId,
-        segment,
-        instanceId: 'sc-w3',
-        kind: 'resume',
-        stage: 'review',
-        runs: [
-          {
-            runId: 'run-w3-single-rev',
-            memberId: 'worker',
-            adapter: 'agy-acp',
-            purpose: 'review',
-            access: 'read',
-            workspaceId: singleWsId,
-            turnContext: { stage: 'review' },
-          },
-        ],
-      }),
+      segment: 1,
+      instanceId: 'sc-w3',
+      kind: 'resume',
+      stage: 'review',
+      runs: [
+        {
+          runId: 'run-w3-single-rev',
+          memberId: 'worker',
+          adapter: 'agy-acp',
+          purpose: 'review',
+          access: 'read',
+          workspaceId: singleWsId,
+          turnContext: { stage: 'review' },
+        },
+      ],
     });
-    assert.equal(resSingle.runIds?.[0], 'run-w3-single-rev');
+    assert.equal(resSingle.reservedRunIds[0], 'run-w3-single-rev');
     const singleRevReq = buildLaunchRequestForStoredRun({ store, runId: 'run-w3-single-rev', peerInline: hub })!;
     assert.equal(normalizeWinPath(singleRevReq.cwd), normalizeWinPath(path.join(sourceRoot, 'packages', 'sub')));
     assert.equal(singleRevReq.reuseWorktree, undefined, '单发 worktree 恢复的只读评审必须隔离回源仓');
@@ -379,6 +367,7 @@ test('Wave 3：worktree 本案只读隔离（含单发恢复评审与 caseCwdRel
       projectRoot: sourceRoot,
       frozenCwd: wtLegacyWs.cwd,
       workspace: wtLegacyWs,
+      maxRuns: 4,
       workspaceKind: 'worktree',
       workspaceLifecycleExtra: {
         worktreePath: wtLegacyRoot,
@@ -389,37 +378,24 @@ test('Wave 3：worktree 本案只读隔离（含单发恢复评审与 caseCwdRel
       baseCommit: 'abc1234',
       inputPayload: {},
     });
-    store.commitRunSettlementAndAdvance({
-      runId: 'run-w3-legacy-1',
-      instanceId: 'sc-w3',
-      status: 'blocked',
-      reason: 'need_review',
-    });
     const legacyWsId = store.queryRunDetail('run-w3-legacy-1', 'internal_gather')!.workspaceId;
-    store.resumeCase({
+    store.reserveCaseRuns({
       caseId: 'case-w3-legacy-single',
-      requestId: 'req-w3-legacy-rev',
-      expectedRevision: 2,
-      next: 'review',
-      extraRuns: 1,
-      buildReserveInput: ({ caseId, segment }) => ({
-        caseId,
-        segment,
-        instanceId: 'sc-w3',
-        kind: 'resume',
-        stage: 'review',
-        runs: [
-          {
-            runId: 'run-w3-legacy-rev',
-            memberId: 'worker',
-            adapter: 'agy-acp',
-            purpose: 'review',
-            access: 'read',
-            workspaceId: legacyWsId,
-            turnContext: { stage: 'review' },
-          },
-        ],
-      }),
+      segment: 1,
+      instanceId: 'sc-w3',
+      kind: 'resume',
+      stage: 'review',
+      runs: [
+        {
+          runId: 'run-w3-legacy-rev',
+          memberId: 'worker',
+          adapter: 'agy-acp',
+          purpose: 'review',
+          access: 'read',
+          workspaceId: legacyWsId,
+          turnContext: { stage: 'review' },
+        },
+      ],
     });
     const legacyRevReq = buildLaunchRequestForStoredRun({ store, runId: 'run-w3-legacy-rev', peerInline: hub })!;
     assert.equal(normalizeWinPath(legacyRevReq.cwd), normalizeWinPath(path.join(sourceRoot, 'packages', 'sub')));

@@ -198,7 +198,7 @@ export function scanTargetBundleStrict(targetDir: string): TargetScanResult {
     return {
       ok: false,
       reason: 'target_unknown_entries',
-      message: `目标插件目录存在 11 文件白名单之外的未知文件或目录（严禁自动删除）：${unknowns.join(', ')}`,
+      message: `目标插件目录存在 ${RELEASE_BUNDLE_FILES.length} 文件白名单之外的未知文件或目录（严禁自动删除）：${unknowns.join(', ')}`,
       anomalies: unknowns,
     };
   }
@@ -212,7 +212,7 @@ export function scanTargetBundleStrict(targetDir: string): TargetScanResult {
   };
 }
 
-/** 使用 Buffer.equals 逐文件比对目标目录与源 11 文件内存字节，并分类变更类型。 */
+/** 使用 Buffer.equals 逐文件比对目标目录与源包内存字节（RELEASE_BUNDLE_FILES），并分类变更类型。 */
 export function diffBundleBuffers(
   targetScan: Extract<TargetScanResult, { readonly ok: true }>,
   sourceFiles: ReadonlyMap<ReleaseBundleFile, Buffer>,

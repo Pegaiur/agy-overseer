@@ -89,19 +89,16 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
     const inst = 'inst-w4-p1-1';
 
     // 1. 独立盲审 consult 首轮失败（留下 failed_incomplete 旧卷），绑定旧线程 thr-blind-failed
-    const started = store.startMultiMemberCase({
+    const started = store.openV6Room({
       requestId: 'req-w4-p1-1-start',
       instanceId: inst,
       projectId: 'proj-a',
       projectRoot: wsA.checkoutRoot,
       frozenCwd: wsA.checkoutRoot,
       workspace: wsA,
-      planInput: {
-        template: 'consult',
-        brief: '盲审首轮失败后公开续谈',
-        independentReview: true,
-        members: [{ id: 'adv', profile: 'codex-adv', adapter: 'codex-gpt', ephemeral: false }],
-      },
+      brief: '盲审首轮失败后公开续谈',
+      blind: true,
+      members: [{ id: 'adv', profile: 'codex-gpt', adapter: 'codex-gpt', ephemeral: false }],
     });
     const failedBlindRunId = started.runIds[0]!;
     store.updateRunBinding({
@@ -126,38 +123,41 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
     });
 
     // 2. 重开新盲审征询（seg 2）并成功齐卷广播，随后公开 continue（seg 3）建立新公开线程 thr-public-live
-    const resBlind2 = store.resumeCase({
+    const resBlind2 = store.stepV6Room({
       requestId: 'req-w4-p1-1-r2',
       caseId: started.caseId,
       expectedRevision: 2,
+      instanceId: inst,
       next: 'review',
+      buildReserveInput: ({ caseId, segment }) => ({
+        caseId,
+        segment,
+        instanceId: inst,
+        kind: 'resume',
+        stage: 'consult',
+        independentReview: true,
+        triggerPost: {
+          kind: 'question',
+          toMembers: ['adv'],
+          payload: { kind: 'solicit', stage: 'consult', independentReview: true },
+        },
+        setCurrentQ: true,
+        runs: [{ memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } }],
+      }),
     });
     assert.equal(resBlind2.replayed, false);
-    const rev2 = store.reserveCaseRuns({
-      caseId: started.caseId,
-      segment: resBlind2.segment,
-      instanceId: inst,
-      kind: 'resume',
-      stage: 'consult',
-      triggerPost: {
-        kind: 'question',
-        toMembers: ['adv'],
-        payload: { kind: 'solicit', stage: 'consult', independentReview: true },
-      },
-      setCurrentQ: true,
-      runs: [{ memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } }],
-    });
-    const blindRun2 = rev2.reservedRunIds[0]!;
+    const blindRun2 = resBlind2.runIds![0]!;
+    const solicit2Id = store.queryCaseStatus(started.caseId)!.currentQ;
     store.settleRunAndAdvanceWithSavepoint({
       runId: blindRun2,
       instanceId: inst,
       status: 'completed',
       reason: 'completed',
-      reply: { refPostId: rev2.triggerPostId!, payload: { text: '盲审二轮完成' } },
+      reply: { refPostId: solicit2Id, payload: { text: '盲审二轮完成' } },
       planAdvance: () => ({
         broadcast: {
           kind: 'gather',
-          refPostId: rev2.triggerPostId!,
+          refPostId: solicit2Id,
           payload: { kind: 'gather', replies: [{ memberId: 'adv' }] },
         },
         transitionToWaiting: {
@@ -171,27 +171,30 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
     });
 
     const stBeforePub = store.queryCaseStatus(started.caseId)!;
-    const resPub = store.resumeCase({
+    const resPub = store.stepV6Room({
       requestId: 'req-w4-p1-1-r3',
       caseId: started.caseId,
       expectedRevision: stBeforePub.revision,
-      next: 'continue',
-    });
-    const revPub = store.reserveCaseRuns({
-      caseId: started.caseId,
-      segment: resPub.segment,
       instanceId: inst,
-      kind: 'resume',
-      stage: 'consult',
-      triggerPost: {
-        kind: 'question',
-        toMembers: ['adv'],
-        payload: { kind: 'solicit', stage: 'consult', independentReview: false },
-      },
-      setCurrentQ: true,
-      runs: [{ memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } }],
+      next: 'continue',
+      buildReserveInput: ({ caseId, segment }) => ({
+        caseId,
+        segment,
+        instanceId: inst,
+        kind: 'resume',
+        stage: 'consult',
+        independentReview: true,
+        triggerPost: {
+          kind: 'question',
+          toMembers: ['adv'],
+          payload: { kind: 'solicit', stage: 'consult', independentReview: false },
+        },
+        setCurrentQ: true,
+        runs: [{ memberId: 'adv', adapter: 'codex-gpt', purpose: 'consult', access: 'read', inputPayload: { ephemeral: false } }],
+      }),
     });
-    const publicRunId = revPub.reservedRunIds[0]!;
+    const publicRunId = resPub.runIds![0]!;
+    const solicitPubId = store.queryCaseStatus(started.caseId)!.currentQ;
     store.updateRunBinding({
       runId: publicRunId,
       instanceId: inst,
@@ -202,7 +205,7 @@ test('P1-1 回归：历史失败盲审持续封存旧盲审线程，但不误遮
       instanceId: inst,
       status: 'completed',
       reason: 'completed',
-      reply: { refPostId: revPub.triggerPostId!, payload: { text: '公开回复' } },
+      reply: { refPostId: solicitPubId, payload: { text: '公开回复' } },
       planAdvance: () => ({
         transitionToWaiting: {
           exitFact: buildProtocolExitFact({
@@ -378,16 +381,15 @@ test('P1-6 + P2-1 + P2-2 回归：非法空白 member.id 首次与重放一致�
   });
 
   try {
-    // P1-6a：含首尾空白的 member.id 首次即拒绝（绝不悄悄 trim 成 advisor 后导致重放失败）
+    // P1-6a：含空白的 member.id 首次与重放一致拒绝（Store openV6Room 同步拒收首尾/全空白）
     const spacedCall = {
       op: 'case' as const,
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w4-p1-6-spaced',
         projectPath: repoDir,
-        template: 'consult',
         brief: 'spaced member id',
-        members: [{ id: ' advisor ', workerId: 'agy-expert' }],
+        members: [{ id: 'bad advisor', profile: 'agy-expert' }],
       },
     };
     await assert.rejects(
@@ -399,33 +401,34 @@ test('P1-6 + P2-1 + P2-2 回归：非法空白 member.id 首次与重放一致�
       (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_member_id',
     );
 
-    // P1-6b：全空白 member.id 首次即拒绝
-    await assert.rejects(
-      () =>
-        service.handleCall({
-          op: 'case',
-          input: {
-            action: 'start',
-            requestId: 'req-w4-p1-6-blank',
-            projectPath: repoDir,
-            template: 'consult',
+    // P1-6b：Store 层直接拒收首尾空白与全空白 member.id
+    const wsRepo = makeWorkspace(repoDir);
+    for (const badId of [' advisor ', '   ']) {
+      assert.throws(
+        () =>
+          store.openV6Room({
+            requestId: `req-w4-p1-6-store-${badId.length}`,
+            instanceId: 'inst-w4-p1-6',
+            projectId: 'proj-p1-6',
+            projectRoot: wsRepo.checkoutRoot,
+            frozenCwd: wsRepo.checkoutRoot,
+            workspace: wsRepo,
             brief: 'blank member id',
-            members: [{ id: '   ', workerId: 'agy-expert' }],
-          },
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_member_id',
-    );
+            members: [{ id: badId, profile: 'agy-expert', adapter: 'agy-acp' }],
+          }),
+        (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT && err.reason === 'invalid_member_id',
+      );
+    }
 
     // P1-6c：省略 member.id 首次成功并生成 m1，同号重放稳定幂等命中
     const omittedCall = {
       op: 'case' as const,
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-w4-p1-6-omitted',
         projectPath: repoDir,
-        template: 'consult',
         brief: 'omitted member id',
-        members: [{ workerId: 'agy-expert' }],
+        members: [{ profile: 'agy-expert' }],
       },
     };
     const firstOk = (await service.handleCall(omittedCall)) as Record<string, unknown>;
@@ -440,13 +443,16 @@ test('P1-6 + P2-1 + P2-2 回归：非法空白 member.id 首次与重放一致�
       await service.handleCall({
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'req-w4-p2-1-priority',
           projectPath: repoDir,
-          template: 'consult',
+          policy: 'verify_loop',
           brief: 'candidates priority',
           isolation: 'worktree',
-          members: [{ id: 'rev', profile: 'direct-codex', adapter: 'codex-gpt' }],
+          members: [
+            { id: 'author', role: 'author', adapter: 'codex-gpt' },
+            { id: 'rev', role: 'reviewer', adapter: 'agy-acp' },
+          ],
         },
       });
     } catch (err) {

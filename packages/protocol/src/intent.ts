@@ -9,12 +9,6 @@ import {
   type NormalizedCaseSourceInput,
   type RawCaseSourceInput,
 } from './sources.ts';
-import {
-  STANDBY_DEFAULT_MAX_RUNS,
-  assertOptionalCaseRetention,
-  validateStandbyEligibility,
-} from './standby-policy.ts';
-import type { CaseRetention } from './turn-spec-types.ts';
 import type { EphemeralTriState } from './ui.ts';
 
 /** 顶层在跨端幂等意图比较中必须剥离的展示/会话/路径/等待字段。 */
@@ -151,7 +145,6 @@ export interface SingleDispatchRawInput {
   readonly profile?: string;
   readonly purpose?: string;
   readonly title?: string;
-  readonly retention?: CaseRetention;
   readonly maxRuns?: number;
   readonly ephemeral?: boolean;
   readonly ephemeralTriState?: EphemeralTriState;
@@ -181,7 +174,6 @@ export interface SingleDispatchRawInput {
 export interface NormalizedSingleDispatch {
   readonly action: 'start';
   readonly template: 'single';
-  readonly retention: CaseRetention;
   readonly maxRuns: number;
   readonly maxReworks: 0;
   readonly member: CaseMemberSpec;
@@ -435,6 +427,92 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+/** 单源校验并归一化 isolation 与 workspace / workspace.mode / workspaceId（非法形态、冲突或非 reuse 携带 workspaceId 一律 Fail-Closed 拒收）。 */
+export function resolveValidatedWorkspaceMode(input: {
+  readonly isolation?: unknown;
+  readonly workspace?: unknown;
+}): {
+  readonly workspaceMode: WorkspaceDispatchMode;
+  readonly workspaceId?: string;
+} {
+  if (
+    input.isolation !== undefined &&
+    input.isolation !== 'direct' &&
+    input.isolation !== 'worktree'
+  ) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `无效的 isolation：${String(input.isolation)}（仅支持 direct / worktree）。`,
+      { reason: 'invalid_isolation' },
+    );
+  }
+  let wsMode: WorkspaceDispatchMode | undefined;
+  let workspaceId: string | undefined;
+  if (input.workspace !== undefined) {
+    if (
+      input.workspace === null ||
+      typeof input.workspace !== 'object' ||
+      Array.isArray(input.workspace)
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        'workspace 必须为对象（支持 mode / workspaceId / scope）。',
+        { reason: 'invalid_workspace' },
+      );
+    }
+    const ws = input.workspace as Readonly<Record<string, unknown>>;
+    if (
+      ws['mode'] !== undefined &&
+      ws['mode'] !== 'direct' &&
+      ws['mode'] !== 'worktree' &&
+      ws['mode'] !== 'reuse'
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `无效的 workspace.mode：${String(ws['mode'])}（仅支持 direct / worktree / reuse）。`,
+        { reason: 'invalid_workspace_mode' },
+      );
+    }
+    wsMode = ws['mode'];
+    if (wsMode !== undefined && input.isolation !== undefined && input.isolation !== wsMode) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `isolation=${input.isolation} 与 workspace.mode=${wsMode} 冲突。`,
+        { reason: 'conflicting_workspace_mode' },
+      );
+    }
+    if (ws['workspaceId'] !== undefined) {
+      if (typeof ws['workspaceId'] !== 'string' || ws['workspaceId'].trim().length === 0) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          'workspace.workspaceId 必须为非空字符串。',
+          { reason: 'invalid_workspace_id' },
+        );
+      }
+      workspaceId = ws['workspaceId'].trim();
+    }
+  }
+  const workspaceMode: WorkspaceDispatchMode = wsMode ?? input.isolation ?? 'direct';
+  if (workspaceMode === 'reuse' && !workspaceId) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      "workspace.mode='reuse' 必须提供非空 workspace.workspaceId。",
+      { reason: 'workspace_id_required' },
+    );
+  }
+  if (workspaceId !== undefined && workspaceMode !== 'reuse') {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      "workspace.workspaceId 仅允许在 workspace.mode='reuse' 时传入。",
+      { reason: 'workspace_id_requires_reuse' },
+    );
+  }
+  return {
+    workspaceMode,
+    ...(workspaceId ? { workspaceId } : {}),
+  };
+}
+
 /**
  * 将 single dispatch 入参归一化为规范 CasePlan：
  * action='start', template='single', maxRuns=1, maxReworks=0,
@@ -509,54 +587,15 @@ export function normalizeSingleDispatch(
   );
   const sources = normalizeValidatedSources(input.sources, { sourceRunId, sourceMode });
 
-  if (
-    input.isolation !== undefined &&
-    input.isolation !== 'direct' &&
-    input.isolation !== 'worktree'
-  ) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `无效的 isolation：${String(input.isolation)}（仅支持 direct / worktree）。`,
-      { reason: 'invalid_isolation' },
-    );
-  }
-  if (input.workspace !== undefined) {
-    const wsMode = input.workspace.mode;
-    if (
-      wsMode !== undefined &&
-      wsMode !== 'direct' &&
-      wsMode !== 'worktree' &&
-      wsMode !== 'reuse'
-    ) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `无效的 workspace.mode：${String(wsMode)}（仅支持 direct / worktree / reuse）。`,
-        { reason: 'invalid_workspace_mode' },
-      );
-    }
-    if (wsMode !== undefined && input.isolation !== undefined && input.isolation !== wsMode) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `isolation=${input.isolation} 与 workspace.mode=${wsMode} 冲突。`,
-        { reason: 'conflicting_workspace_mode' },
-      );
-    }
-  }
-
-  const workspaceMode: WorkspaceDispatchMode = input.workspace?.mode ?? input.isolation ?? 'direct';
+  const { workspaceMode, workspaceId } = resolveValidatedWorkspaceMode({
+    isolation: input.isolation,
+    workspace: input.workspace,
+  });
   if (workspaceMode === 'worktree' && access !== 'write') {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
       "仅显式 worktree 写成员（purpose='implement'）允许新建独立工作树，只读成员请使用 direct 或 reuse。",
       { reason: 'worktree_requires_write_access' },
-    );
-  }
-  const workspaceId = normalizeTrimmedOptional(input.workspace?.workspaceId);
-  if (workspaceMode === 'reuse' && !workspaceId) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      "workspace.mode='reuse' 必须提供非空 workspace.workspaceId。",
-      { reason: 'workspace_id_required' },
     );
   }
 
@@ -597,21 +636,7 @@ export function normalizeSingleDispatch(
     ...(workerId ? { workerId } : {}),
   };
 
-  const retention: CaseRetention = assertOptionalCaseRetention(input.retention) ?? 'close';
-  if (retention === 'standby') {
-    validateStandbyEligibility({
-      retention,
-      template: 'single',
-      purpose,
-      access,
-      workspaceMode,
-      memberCount: 1,
-      adapter,
-      ephemeral: ephemeralTriState === 'ephemeral',
-    });
-  }
-
-  const maxRuns = input.maxRuns ?? (retention === 'standby' ? STANDBY_DEFAULT_MAX_RUNS : 1);
+  const maxRuns = input.maxRuns ?? 1;
   const maxAllowedRuns = options?.allowLegacyMaxRuns === true ? LEGACY_MAX_CASE_RUNS : MAX_CASE_RUNS;
   if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > maxAllowedRuns) {
     throw new ContractError(
@@ -624,7 +649,6 @@ export function normalizeSingleDispatch(
   const intent = canonicalIntent({
     action: 'start',
     template: 'single',
-    ...(retention !== 'close' ? { retention } : {}),
     maxRuns,
     maxReworks: 0,
     member,
@@ -658,7 +682,6 @@ export function normalizeSingleDispatch(
   return {
     action: 'start',
     template: 'single',
-    retention,
     maxRuns,
     maxReworks: 0,
     member,

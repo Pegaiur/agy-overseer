@@ -1,31 +1,15 @@
-// packages/sidecar/src/service.ts — Sidecar 业务路由服务（dispatch / case / stop / query）
+// packages/sidecar/src/service.ts — Sidecar 业务路由服务（V6 单轨 dispatch / case(open|step|close) / stop / query）
 
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import {
-  CANONICAL_DRIVER_IDS,
   ContractError,
   ERROR_CODES,
-  MAX_CASE_RUNS,
-  WORKSPACE_PATH_SELECTOR_KEYS,
-  extractReuseWorkspaceId,
-  isReuseWorkspaceMode,
-  resolveEffectiveWorkspaceOption,
-  shouldPersistCodexDefaultEphemeral,
-  validateExternalCodexEphemeralInput,
-  type DriverCapabilitiesRequirement,
-  type DriverProbeResult,
+  readRawWorkspaceOption,
+  resolveValidatedWorkspaceMode,
   type DriverRegistryPort,
-  type WorkerExecutionSnapshot,
-  type WorkerSlotSpec,
   type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import {
-  assertAbsoluteLocalPathOrFileUri,
-  foldFrozenCwdKey,
-  probeWorkspace,
-  realpathSafe,
-} from '@ovsr/platform';
+import { probeWorkspace } from '@ovsr/platform';
 import type { ReconcileCodexOptions } from '@ovsr/drivers';
 import type { StoreHandle, WorktreeRetentionVerifier } from '@ovsr/store';
 import {
@@ -34,29 +18,17 @@ import {
   handleOpenBoard,
 } from './board-service.ts';
 import type { CaseEngine } from './case-engine.ts';
-import {
-  dispatchSingleByWorkspaceMode,
-  parseSingleDispatchPlan,
-  type WorktreeManager,
-} from './dispatch-context.ts';
-import {
-  matchesSingleDispatchReplayIntent,
-  mergeSingleCaseStartConfigInput,
-  resolveDispatchReplayOverrides,
-} from './dispatch-parse.ts';
+import type { WorktreeManager } from './dispatch-context.ts';
 import { handleOpenScene, type OpenTargetExecutor } from './scene.ts';
+import { handleV6CaseOpen, handleV6CaseStep } from './service-case-v6.ts';
+import { handleFullQueryView } from './service-query.ts';
+import { handleV6WorkerDispatch } from './service-worker.ts';
 import {
-  handleFullQueryView,
-  handleMultiTemplateCaseStart,
-  parseResumeCaseInput,
-} from './service-case-multi.ts';
-import { evaluateInitialCodexEphemeral } from './session-wiring.ts';
-import {
-  WorkersConfigLoader,
-  assertDirectAdapterCapabilitiesAndThrow,
-  isWorkerSlotSelector,
-  resolveWorkerAndBuildSnapshot,
-} from './workers.ts';
+  resolveCaseWorkspaceCoords,
+  resolveSidecarWorkspacePath,
+  validateWorkspaceSelectors,
+} from './service-workspace.ts';
+import { WorkersConfigLoader } from './workers.ts';
 
 export interface SidecarCallRequest {
   readonly actor?: Readonly<Record<string, unknown>>;
@@ -88,49 +60,6 @@ function asOptionalString(value: unknown): string | undefined {
 function asOptionalNumber(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   return value;
-}
-
-function readStrictOptionalSelector(
-  input: Record<string, unknown>,
-  key: string,
-): { readonly provided: boolean; readonly value?: string } {
-  if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) {
-    return { provided: false };
-  }
-  if (typeof input[key] !== 'string' || input[key].trim().length === 0) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `字段 ${key} 必须为非空字符串。`,
-      { reason: 'invalid_workspace_selector', details: { field: key } },
-    );
-  }
-  return { provided: true, value: input[key].trim() };
-}
-
-function validateWorkspaceSelectors(input: Record<string, unknown>): {
-  readonly explicitPath?: string;
-  readonly explicitProjectId?: string;
-} {
-  let explicitPath: string | undefined;
-  let anyPathProvided = false;
-  for (const key of WORKSPACE_PATH_SELECTOR_KEYS) {
-    const parsed = readStrictOptionalSelector(input, key);
-    if (parsed.provided) {
-      anyPathProvided = true;
-      if (explicitPath === undefined) {
-        explicitPath = parsed.value;
-      }
-    }
-  }
-  const projectIdParsed = readStrictOptionalSelector(input, 'projectId');
-  if (anyPathProvided && projectIdParsed.provided) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      'projectPath（或 cwd/workspacePath/targetPath）与 projectId 互斥，禁止同时传入。',
-      { reason: 'conflicting_workspace_selectors' },
-    );
-  }
-  return { explicitPath, explicitProjectId: projectIdParsed.value };
 }
 
 export class SidecarService {
@@ -238,346 +167,31 @@ export class SidecarService {
     input: Record<string, unknown>,
     sessionRoot?: string,
   ): Promise<{ readonly cwd: string; readonly explicitProjectId?: string }> {
-    const { explicitPath, explicitProjectId } = validateWorkspaceSelectors(input);
-
-    if (explicitPath) {
-      return { cwd: realpathSafe(assertAbsoluteLocalPathOrFileUri(explicitPath, 'projectPath')) };
-    }
-    if (explicitProjectId) {
-      const projects = this.#store.listProjects();
-      const matched = projects.find((p) => p.projectId === explicitProjectId);
-      if (!matched) {
-        throw new ContractError(
-          ERROR_CODES.NOT_FOUND,
-          `找不到已登记的 projectId：${explicitProjectId}`,
-          { reason: 'project_not_found', details: { projectId: explicitProjectId } },
-        );
-      }
-      return { cwd: realpathSafe(matched.projectRoot), explicitProjectId };
-    }
-    if (asOptionalString(sessionRoot)) {
-      return { cwd: realpathSafe(sessionRoot!) };
-    }
-    throw new ContractError(
-      ERROR_CODES.WORKSPACE_REQUIRED,
-      '必须提供 projectPath / projectId 或唯一会话工作区根路径。',
-      { reason: 'workspace_required' },
-    );
+    return resolveSidecarWorkspacePath(this.#store, input, sessionRoot);
   }
 
   async #handleDispatch(
     input: Record<string, unknown>,
     sessionRoot?: string,
     actor?: Readonly<Record<string, unknown>>,
-    replayCompat?: {
-      readonly hasLiftedConfigMaxRuns: boolean;
-      readonly legacyUnliftedMaxRuns: unknown;
-    },
   ): Promise<unknown> {
-    if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
-      if (typeof input['mode'] !== 'string' || input['mode'].trim().length === 0) {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, '字段 mode 必须为非空字符串。', {
-          reason: 'invalid_field_value',
-          details: { field: 'mode' },
-        });
-      }
-      const modeLower = input['mode'].trim().toLowerCase();
-      if (modeLower === 'any' || modeLower === 'all') {
-        throw new ContractError(
-          ERROR_CODES.INVALID_INPUT,
-          `字段 mode 仅用于驱动运行模式覆盖，禁止传入等待模式保留字 "${input['mode'].trim()}"。`,
-          { reason: 'reserved_wait_mode', details: { field: 'mode' } },
-        );
-      }
-    }
-    const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
-    const rawWsObj = resolveEffectiveWorkspaceOption(input);
-    const rawReuseWsId = extractReuseWorkspaceId(input);
-    const existingReuseWs = rawReuseWsId ? this.#store.queryWorkspace(rawReuseWsId) : null;
-
-    let cwd: string;
-    let explicitProjectId: string | undefined;
-    let hasCallerPath = false;
-    const selectors = validateWorkspaceSelectors(input);
-    const hasExplicitPath = Boolean(selectors.explicitPath || asOptionalString(sessionRoot));
-    if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
-      hasCallerPath = true;
-      const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
-      cwd = resolved.cwd;
-      explicitProjectId = resolved.explicitProjectId;
-    } else if (existingReuseWs) {
-      const wsCwd =
-        typeof existingReuseWs.lifecycle['worktreeCwd'] === 'string' &&
-        existingReuseWs.lifecycle['worktreeCwd'].length > 0
-          ? existingReuseWs.lifecycle['worktreeCwd']
-          : existingReuseWs.checkoutRoot;
-      cwd = realpathSafe(wsCwd);
-    } else if (isReuseWorkspaceMode(input)) {
-      throw new ContractError(
-        ERROR_CODES.NOT_FOUND,
-        `找不到待重挂的工作区：${String(rawReuseWsId)}`,
-        { reason: 'workspace_not_found', details: { workspaceId: rawReuseWsId } },
-      );
-    } else {
-      const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
-      cwd = resolved.cwd;
-      explicitProjectId = resolved.explicitProjectId;
-    }
-
-    const rawWorkerId = asOptionalString(input['workerId']);
-    const rawProfile = asOptionalString(input['profile']);
-    const rawExplicitAdapter = asOptionalString(input['adapter']);
-    const rawExplicitPurpose = asOptionalString(input['purpose']);
-    const inferredDefaultSlotId =
-      !rawWorkerId && !rawProfile && !rawExplicitAdapter
-        ? rawExplicitPurpose === 'review' || rawExplicitPurpose === 'research'
-          ? 'gpt-expert'
-          : rawExplicitPurpose === 'implement'
-            ? 'worker'
-            : undefined
-        : undefined;
-
-    // 先于最新 workers.json 校验、驱动探测与建树检查既有 requestId 控制帖：
-    // 先从原控制帖恢复生效 adapter 再比对原规范意图（含缺失 ephemeralTriState 的旧帖兼容）
-    const existingReq = this.#store.queryRequest(requestId, 'internal_gather');
-    if (existingReq) {
-      const storedIntent =
-        typeof existingReq.payload['canonicalIntent'] === 'string'
-          ? existingReq.payload['canonicalIntent']
-          : '';
-      const storedCwd =
-        typeof existingReq.payload['frozenCwd'] === 'string' && existingReq.payload['frozenCwd']
-          ? foldFrozenCwdKey(existingReq.payload['frozenCwd'])
-          : '';
-      const foldedCwd = foldFrozenCwdKey(cwd);
-      const replayOverrides = resolveDispatchReplayOverrides({
-        payload: existingReq.payload,
-        storedIntent,
-        rawExplicitAdapter,
-        rawExplicitPurpose,
-        rawProfile,
-        rawWorkerId,
-        inferredDefaultSlotId,
-      });
-      const intentMatches = matchesSingleDispatchReplayIntent({
-        input,
-        actor,
-        storedIntent,
-        storedPayload: existingReq.payload,
-        replayOverrides,
-        legacyConfigMaxRunsCompat: replayCompat,
-      });
-
-      if (existingReq.action === 'start' && intentMatches && storedCwd === foldedCwd) {
-        const receipt = existingReq.receipt;
-        const replayRetention =
-          receipt['retention'] === 'standby' || existingReq.payload['retention'] === 'standby'
-            ? ('standby' as const)
-            : undefined;
-        return {
-          accepted: true,
-          requestId,
-          caseId: String(receipt['caseId'] ?? existingReq.caseId),
-          runId: String(receipt['runId'] ?? ''),
-          segment: Number(receipt['segment'] ?? 1),
-          revision: Number(receipt['revision'] ?? 1),
-          waitId: String(receipt['waitId'] ?? `${existingReq.caseId}.s1`),
-          ...(replayRetention ? { retention: replayRetention } : {}),
-          replayed: true,
-        };
-      }
-
-      throw new ContractError(
-        ERROR_CODES.REQUEST_CONFLICT,
-        `request_id=${requestId} 已存在但意图或工作目录不一致。`,
-        {
-          reason: 'idempotency_mismatch',
-          details: { requestId, existingCaseId: existingReq.caseId },
-        },
-      );
-    }
-
-    // 非重放新建请求在触发热读/探测/建树前即刻强制守住 maxRuns 1..64 上限
-    if (
-      input['maxRuns'] !== undefined &&
-      (typeof input['maxRuns'] !== 'number' ||
-        !Number.isInteger(input['maxRuns']) ||
-        input['maxRuns'] < 1 ||
-        input['maxRuns'] > MAX_CASE_RUNS)
-    ) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `maxRuns 必须为 1–${MAX_CASE_RUNS} 之间的正整数。`,
-        { reason: 'invalid_max_runs' },
-      );
-    }
-
-    // 单次 start 按需异步热读并固定同一不可变 workers.json 快照
-    const loadedWorkers = await this.#workersLoader.loadHot();
-    if (rawWorkerId && rawProfile && rawWorkerId !== rawProfile) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `workerId(${rawWorkerId}) 与 profile(${rawProfile}) 不一致。`,
-        { reason: 'profile_worker_mismatch' },
-      );
-    }
-    const requestedSlotId = rawWorkerId ?? rawProfile ?? inferredDefaultSlotId;
-    const probeCache = new Map<string, DriverProbeResult | undefined>();
-    let resolvedSlot: WorkerSlotSpec | undefined;
-    let executionSnapshot: WorkerExecutionSnapshot | undefined;
-
-    if (requestedSlotId && isWorkerSlotSelector(requestedSlotId)) {
-      const hasImgs = Array.isArray(input['imagePaths']) && (input['imagePaths'] as unknown[]).length > 0;
-      const needsWt =
-        rawWsObj?.['mode'] === 'worktree' ||
-        input['isolation'] === 'worktree' ||
-        (rawWsObj?.['mode'] === 'reuse' && existingReuseWs?.kind === 'worktree');
-      const needsRes = Boolean(asOptionalString(input['resumeSessionId']) || asOptionalString(input['sessionId']));
-      const rawMemScope = asOptionalString(input['memoryScope']);
-      const resolved = await resolveWorkerAndBuildSnapshot({
-        loaded: loadedWorkers,
-        workerId: requestedSlotId,
-        drivers: this.#drivers,
-        probeCache,
-        overrides: {
-          ...(asOptionalString(input['model']) ? { model: asOptionalString(input['model']) } : {}),
-          ...(asOptionalString(input['thoughtLevel'])
-            ? { thoughtLevel: asOptionalString(input['thoughtLevel']) }
-            : {}),
-          ...(asOptionalString(input['mode']) ? { mode: asOptionalString(input['mode']) } : {}),
-          ...(rawMemScope === 'run' ||
-          rawMemScope === 'case' ||
-          rawMemScope === 'project' ||
-          rawMemScope === 'worker'
-            ? { memoryScope: rawMemScope }
-            : {}),
-        },
-        requiredCapabilities: {
-          ...(hasImgs ? { supportsImages: true } : {}),
-          ...(needsWt ? { supportsWorktree: true } : {}),
-          ...(needsRes ? { resumeSession: true } : {}),
-        },
-      });
-      resolvedSlot = resolved.slot;
-      executionSnapshot = resolved.executionSnapshot;
-    } else if (
-      requestedSlotId &&
-      !(CANONICAL_DRIVER_IDS as readonly string[]).includes(requestedSlotId)
-    ) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `未知的 worker/profile 槽位：${requestedSlotId}`,
-        { reason: 'unknown_worker_slot', details: { requestedSlotId } },
-      );
-    }
-
-    const { plan, inputPayload, commonLaunchMeta } = parseSingleDispatchPlan(input, actor, {
-      resolvedSlot,
-      ...(inferredDefaultSlotId ? { inferredSlotId: inferredDefaultSlotId } : {}),
-    });
-
-    const rawEphemeral = typeof input['ephemeral'] === 'boolean' ? input['ephemeral'] : undefined;
-    validateExternalCodexEphemeralInput({
-      adapter: plan.adapter,
-      template: 'single',
-      ephemeral: rawEphemeral,
-      threadId: plan.threadId,
-    });
-
-    if (plan.workspaceMode === 'reuse' && !existingReuseWs) {
-      throw new ContractError(
-        ERROR_CODES.NOT_FOUND,
-        `找不到待重挂的工作区：${String(plan.workspaceId)}`,
-        { reason: 'workspace_not_found', details: { workspaceId: plan.workspaceId } },
-      );
-    }
-
-    if (!fs.existsSync(cwd)) {
-      throw new ContractError(
-        ERROR_CODES.INVALID_INPUT,
-        `目标工作区目录不存在：${cwd}`,
-        { reason: 'workspace_not_found' },
-      );
-    }
-
-    if (!resolvedSlot) {
-      const hasImages = Boolean(plan.imagePaths && plan.imagePaths.length > 0);
-      const needsWorktreeCap =
-        plan.workspaceMode === 'worktree' ||
-        (plan.workspaceMode === 'reuse' && existingReuseWs?.kind === 'worktree');
-      const needsResumeCap = Boolean(plan.resumeSessionId || plan.sessionId);
-      const requiredCapabilities: DriverCapabilitiesRequirement = {
-        ...(hasImages ? { supportsImages: true } : {}),
-        ...(needsWorktreeCap ? { supportsWorktree: true } : {}),
-        ...(needsResumeCap ? { resumeSession: true } : {}),
-      };
-      await assertDirectAdapterCapabilitiesAndThrow({
-        config: loadedWorkers.config,
-        drivers: this.#drivers,
-        adapter: plan.adapter,
-        excludeWorkerId: plan.workerId ?? '',
-        requiredCapabilities,
-        probeCache,
-      });
-    }
-
-    const codexDefaultEphemeral = shouldPersistCodexDefaultEphemeral({
-      template: 'single',
-      retention: plan.retention,
-      ephemeral: rawEphemeral,
-      threadId: plan.threadId,
-    });
-    const effectiveEphemeral = evaluateInitialCodexEphemeral({
-      adapter: plan.adapter,
-      template: 'single',
-      retention: plan.retention,
-      stage: 'single',
-      independentReview: false,
-      memberEphemeral: rawEphemeral,
-      memberThreadId: plan.threadId,
-      caseEphemeral: rawEphemeral,
-      caseThreadId: plan.threadId,
-      codexDefaultEphemeral,
-    });
-
-    return await dispatchSingleByWorkspaceMode({
-      requestId,
-      cwd,
-      hasCallerPath,
-      hasExplicitPath,
-      explicitProjectId,
-      plan,
-      inputPayload,
-      executionSnapshot: executionSnapshot as unknown as Readonly<Record<string, unknown>> | undefined,
-      codexDefaultEphemeral,
-      effectiveEphemeral,
-      controlIntentMeta: {
-        adapter: plan.adapter,
-        explicitAdapter: asOptionalString(input['adapter']) ?? null,
-        explicitPurpose: asOptionalString(input['purpose']) ?? null,
-        strictMaxRunsIntent: true,
-        ...(plan.workerId ? { workerId: plan.workerId } : {}),
-        ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
-        members: [
-          {
-            id: 'm1',
-            adapter: plan.adapter,
-            explicitAdapter: asOptionalString(input['adapter']) ?? null,
-            explicitPurpose: asOptionalString(input['purpose']) ?? null,
-            ...(plan.workerId ? { workerId: plan.workerId } : {}),
-            ...(plan.sessionKey ? { sessionKey: plan.sessionKey } : {}),
-          },
-        ],
-      },
-      commonLaunchMeta,
-      runsDir: this.#runsDir,
-      instanceId: this.#engine.instanceId,
+    return await handleV6WorkerDispatch({
+      input,
+      sessionRoot,
+      actor,
+      engine: this.#engine,
       store: this.#store,
+      drivers: this.#drivers,
+      workersLoader: this.#workersLoader,
       worktreeManager: this.#worktreeManager,
+      runsDir: this.#runsDir,
       probeWorkspaceFn: this.#probeWorkspaceFn,
+      resolveWorkspacePath: (inp, sr) => this.#resolveWorkspacePath(inp, sr),
+      hasExplicitWorkspaceSelector: (inp) => {
+        const sel = validateWorkspaceSelectors(inp);
+        return Boolean(sel.explicitPath || sel.explicitProjectId);
+      },
       assertNotDraining: () => this.#assertNotDraining(),
-      startSingleCase: (storeInput, launchMeta) =>
-        this.#engine.startSingleCase(storeInput, launchMeta),
     });
   }
 
@@ -595,71 +209,17 @@ export class SidecarService {
     }
 
     switch (action) {
-      case 'start': {
-        const template = asOptionalString(input['template']) ?? 'single';
-        const hasMembers =
-          Object.prototype.hasOwnProperty.call(input, 'members') && input['members'] !== undefined;
-        if (template === 'single' && !hasMembers) {
-          const { singleInput, hasConfigMaxRuns } = mergeSingleCaseStartConfigInput(input);
-          return await this.#handleDispatch(
-            singleInput,
-            sessionRoot,
-            actor,
-            hasConfigMaxRuns
-              ? { hasLiftedConfigMaxRuns: true, legacyUnliftedMaxRuns: input['maxRuns'] }
-              : undefined,
-          );
-        }
-        if (Object.prototype.hasOwnProperty.call(input, 'mode') && input['mode'] !== undefined) {
-          throw new ContractError(
-            ERROR_CODES.INVALID_INPUT,
-            '含 members 的 case(start) 禁止传入顶层 mode，请在对应成员的 members[i].mode 中指定驱动运行模式。',
-            { reason: 'top_level_mode_forbidden_with_members' },
-          );
-        }
-        if (
-          template !== 'single' &&
-          template !== 'consult' &&
-          template !== 'review_loop' &&
-          template !== 'salon'
-        ) {
-          throw new ContractError(
-            ERROR_CODES.INVALID_INPUT,
-            `不支持的模板：${template}`,
-            { reason: 'unsupported_template', details: { template } },
-          );
-        }
-        const selectors = validateWorkspaceSelectors(input);
-        const reuseWsId = extractReuseWorkspaceId(input);
-        const isReuse = reuseWsId !== undefined;
-        let cwd: string;
-        let explicitProjectId: string | undefined;
-        let hasCallerPath = false;
-        const hasExplicitPath = Boolean(selectors.explicitPath || asOptionalString(sessionRoot));
-        if (selectors.explicitPath || selectors.explicitProjectId || asOptionalString(sessionRoot)) {
-          hasCallerPath = true;
-          const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
-          cwd = resolved.cwd;
-          explicitProjectId = resolved.explicitProjectId;
-        } else if (isReuse) {
-          const existingWs = this.#store.queryWorkspace(reuseWsId);
-          if (!existingWs) {
-            throw new ContractError(
-              ERROR_CODES.NOT_FOUND,
-              `找不到待重挂的工作区：${reuseWsId}`,
-              { reason: 'workspace_not_found' },
-            );
-          }
-          cwd = realpathSafe(existingWs.checkoutRoot);
-        } else {
-          const resolved = await this.#resolveWorkspacePath(input, sessionRoot);
-          cwd = resolved.cwd;
-          explicitProjectId = resolved.explicitProjectId;
-        }
-        return await handleMultiTemplateCaseStart({
+      case 'open': {
+        const { workspaceMode } = resolveValidatedWorkspaceMode({
+          isolation: input['isolation'],
+          workspace: readRawWorkspaceOption(input),
+        });
+        const resolvedWorkspace = resolveCaseWorkspaceCoords(this.#store, input, sessionRoot);
+        return await handleV6CaseOpen({
           input,
           actor,
-          resolvedWorkspace: { cwd, explicitProjectId, hasCallerPath, hasExplicitPath },
+          resolvedWorkspace,
+          validatedWorkspaceMode: workspaceMode,
           store: this.#store,
           engine: this.#engine,
           drivers: this.#drivers,
@@ -670,70 +230,40 @@ export class SidecarService {
           assertNotDraining: () => this.#assertNotDraining(),
         });
       }
-      case 'pause': {
-        const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
-        const caseId = asOptionalString(input['caseId']);
-        if (!caseId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case pause 必须指定 caseId。');
-        }
-        return this.#engine.pauseCase({
-          requestId,
-          caseId,
-          expectedRevision: asOptionalNumber(input['expectedRevision']),
-          reason: asOptionalString(input['reason']),
+      case 'step':
+        return await handleV6CaseStep({
+          input,
+          store: this.#store,
+          engine: this.#engine,
+          drivers: this.#drivers,
+          workersLoader: this.#workersLoader,
+          assertNotDraining: () => this.#assertNotDraining(),
         });
-      }
-      case 'resume': {
-        this.#assertNotDraining();
-        const resumeInput = parseResumeCaseInput(input);
-        return this.#engine.resumeCase(resumeInput);
-      }
       case 'close': {
+        if (input['acceptVersion'] !== undefined || input['reviewId'] !== undefined) {
+          throw new ContractError(
+            ERROR_CODES.INVALID_INPUT,
+            'case(close) 已废除 acceptVersion / reviewId 字段，请改用 reason / summary。',
+            { reason: 'deprecated_field' },
+          );
+        }
         const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
         const caseId = asOptionalString(input['caseId']);
         if (!caseId) {
           throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case close 必须指定 caseId。');
         }
-        const acceptVersion =
-          typeof input['acceptVersion'] === 'number' || typeof input['acceptVersion'] === 'string'
-            ? input['acceptVersion']
-            : undefined;
-        const reviewId =
-          typeof input['reviewId'] === 'number' || typeof input['reviewId'] === 'string'
-            ? input['reviewId']
-            : undefined;
         return this.#engine.closeCase({
           requestId,
           caseId,
           expectedRevision: asOptionalNumber(input['expectedRevision']),
           reason: asOptionalString(input['reason']),
           summary: asOptionalString(input['summary']),
-          acceptVersion,
-          reviewId,
-        });
-      }
-      case 'release': {
-        const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
-        const runId = asOptionalString(input['runId']);
-        if (!runId) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'case release 必须指定 runId。');
-        }
-        return this.#engine.releaseRun({
-          requestId,
-          runId,
-          caseId: asOptionalString(input['caseId']),
-          workspaceId: asOptionalString(input['workspaceId']),
-          expectedRevision: asOptionalNumber(input['expectedRevision']),
-          confirmedStopped:
-            typeof input['confirmedStopped'] === 'boolean' ? input['confirmedStopped'] : undefined,
-          reason: asOptionalString(input['reason']),
-          note: asOptionalString(input['note']),
         });
       }
       default:
         throw new ContractError(
           ERROR_CODES.INVALID_INPUT,
-          `不支持的 case action=${action}。`,
+          `不支持的 case action=${action}（仅允许 open / step / close）。`,
           { reason: 'unsupported_case_action', details: { action } },
         );
     }
@@ -744,13 +274,15 @@ export class SidecarService {
     const requestId = asOptionalString(input['requestId']) ?? `req-${crypto.randomUUID()}`;
     const runId = asOptionalString(input['runId']);
     const caseId = asOptionalString(input['caseId']);
-    if (!runId && !caseId) {
-      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'stop 必须指定 runId 或 caseId。');
+    const workerId = asOptionalString(input['workerId']);
+    if (!runId && !caseId && !workerId) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, 'stop 必须指定 runId、workerId 或 caseId。');
     }
     return await this.#engine.stop({
       requestId,
       runId,
       caseId,
+      workerId,
       expectedRevision: asOptionalNumber(input['expectedRevision']),
       reason: asOptionalString(input['reason']),
     });

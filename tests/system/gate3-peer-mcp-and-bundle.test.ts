@@ -298,10 +298,10 @@ test('Gate3-System-1：仓外零 node_modules 静态包 run-mcp.mjs --mode=peer 
       body: {
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'req-bundle-inline-live-1',
-          template: 'salon',
-          startMode: 'sequential',
+          policy: 'round_robin',
+          blind: false,
           peerMode: 'inline',
           brief: 'bundle dual live inline peer test',
           projectPath: repoDir,
@@ -428,7 +428,7 @@ test('Gate3-System-2：真实 --mode=peer 子进程无死锁问答（含 64KiB �
       timeoutMs: 10_000,
     });
 
-    // 启动 review_loop（peerMode='inline'），m1 挂起执行中，通过注入给 m1 的真实 --mode=peer 参数拉起子进程
+    // 启动 verify_loop（peerMode='inline'），m1 挂起执行中，通过注入给 m1 的真实 --mode=peer 参数拉起子进程
     const startRes = await ipc.request<{ ok: boolean; data: { caseId: string; runIds: string[] } }>({
       method: 'POST',
       path: '/v1/call',
@@ -436,17 +436,17 @@ test('Gate3-System-2：真实 --mode=peer 子进程无死锁问答（含 64KiB �
       body: {
         op: 'case',
         input: {
-          action: 'start',
+          action: 'open',
           requestId: 'req-inline-sys-1',
-          template: 'review_loop',
+          policy: 'verify_loop',
           brief: 'inline peer live & cascade stop',
           projectPath: repoDir,
           peerMode: 'inline',
           maxRuns: 10,
           members: [
-            { id: 'm1', role: 'author', profile: 'fake', adapter: 'fake', access: 'write', inlinePeer: true, canAsk: ['m2'] },
-            { id: 'm2', role: 'advisor', profile: 'fake', adapter: 'fake', access: 'read' },
-            { id: 'rev', role: 'reviewer', profile: 'fake', adapter: 'fake', access: 'read' },
+            { id: 'm1', role: 'author', adapter: 'fake', access: 'write', inlinePeer: true, canAsk: ['m2'] },
+            { id: 'm2', role: 'advisor', adapter: 'fake', access: 'read' },
+            { id: 'rev', role: 'reviewer', adapter: 'fake', access: 'read' },
           ],
         },
       },

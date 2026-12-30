@@ -290,7 +290,7 @@ test('K-05：reason-labels 单源中文映射、同态子因拼接、盲审零�
   );
 });
 
-test('K-05：extractSuggestedActions 兼容旧 retry -> resume 与 review-basis-delivery 优先读 sourceRunId 且盲审不回填', () => {
+test('K-05：extractSuggestedActions 兼容旧 retry -> step 与 review-basis-delivery 优先读 sourceRunId 且盲审不回填', () => {
   const normalized = extractSuggestedActions(
     makeCase({
       caseId: 'c-legacy-retry',
@@ -303,7 +303,7 @@ test('K-05：extractSuggestedActions 兼容旧 retry -> resume 与 review-basis-
     }),
   );
   assert.deepEqual(normalized, [
-    { action: 'resume', label: SUGGESTED_ACTION_LABELS.resume },
+    { action: 'step', label: SUGGESTED_ACTION_LABELS.step },
     { action: 'close', label: SUGGESTED_ACTION_LABELS.close },
   ]);
 
@@ -525,8 +525,8 @@ test('A-05 / C-03 / B-05(UI)：LiveTime「前缀于」与 title、静态芯片�
   assert.match(caseHtml, />阻断于 \d{2}:\d{2}:\d{2}</, 'LiveTime 有前缀时必须渲染为「阻断于 HH:MM:SS」');
   assert.ok(caseHtml.includes('子运行被阻断 · 需人工交互或权限未放行'));
   assert.ok(caseHtml.includes('title="run_blocked (interaction_unavailable)"'));
-  assert.ok(caseHtml.includes('class="ov-badge ov-suggested-chip" data-suggested-action="resume"'));
-  assert.ok(caseHtml.includes('class="ov-badge ov-suggested-btn" data-suggested-action="resume"'));
+  assert.ok(caseHtml.includes('class="ov-badge ov-suggested-chip" data-suggested-action="step"'));
+  assert.ok(caseHtml.includes('class="ov-badge ov-suggested-btn" data-suggested-action="step"'));
   assert.equal(caseHtml.includes('ov-suggested-badge'), false, '不再使用旧虚线混合类名 ov-suggested-badge');
   assert.equal(caseHtml.includes('data-action="stop-case"'), false, '零活跃 waiting 列表卡严禁渲染 stop-case');
   assert.equal(caseHtml.includes('data-action="detail-stop-case"'), false, '零活跃 waiting 详情严禁渲染 detail-stop-case');
@@ -535,7 +535,7 @@ test('A-05 / C-03 / B-05(UI)：LiveTime「前缀于」与 title、静态芯片�
   state.filters = { ...state.filters, viewMode: 'cases' };
   state.stateVersion += 1;
   const casesOnlyHtml = ui.renderBoardApp(controller, liveClock);
-  assert.ok(casesOnlyHtml.includes('class="ov-badge ov-suggested-chip" data-suggested-action="resume"'));
+  assert.ok(casesOnlyHtml.includes('class="ov-badge ov-suggested-chip" data-suggested-action="step"'));
   assert.equal(casesOnlyHtml.includes('data-action="stop-case"'), false);
 
   // 3. 选中盲审 Run 详情：已拆除遮罩墙，直接展示状态与原因

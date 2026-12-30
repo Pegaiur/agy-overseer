@@ -4,6 +4,7 @@ import {
   ContractError,
   ERROR_CODES,
   QUERY_VIEW_LIMIT_BOUNDS,
+  isV6WorkerCaseConfig,
   resolveExecutionSummary,
   type ActiveRunSummary,
   type CaseState,
@@ -558,11 +559,27 @@ function loadRunStatusProjection(
   | (RunStatusView & { readonly threadId?: string; readonly executionSummary?: ExecutionSummary })
   | null {
   const row = db
-    .prepare(`SELECT * FROM runs WHERE id = ?`)
+    .prepare(
+      `SELECT r.*, c.revision AS _case_revision, c.config_json AS _case_config_json
+       FROM runs r
+       LEFT JOIN cases c ON c.id = r.case_id
+       WHERE r.id = ?`,
+    )
     .get(runId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
   const status = mapRunRowToStatus(row);
+  let workerId: string | undefined;
+  let workerRevision: number | undefined;
+  if (includeExecutionSummary && typeof row['_case_config_json'] === 'string') {
+    const caseCfg = parseJsonObject(row['_case_config_json']);
+    if (isV6WorkerCaseConfig(caseCfg)) {
+      workerId = status.caseId;
+      if (typeof row['_case_revision'] === 'number') {
+        workerRevision = row['_case_revision'];
+      }
+    }
+  }
   const needBinding = includeExecutionSummary || status.adapter === 'codex-gpt';
   let threadId: string | undefined;
   let executionSummary: ExecutionSummary | undefined;
@@ -599,6 +616,8 @@ function loadRunStatusProjection(
 
   return {
     ...status,
+    ...(workerId ? { workerId } : {}),
+    ...(workerRevision !== undefined ? { workerRevision } : {}),
     ...(threadId ? { threadId } : {}),
     ...(executionSummary ? { executionSummary } : {}),
     ...(observability ?? {}),

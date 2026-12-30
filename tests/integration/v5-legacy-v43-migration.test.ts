@@ -452,9 +452,8 @@ test('P0-1 & P0-2：v4.3.0 SQLite DDL 原子迁移、冷备、盲审防泄密、
     assert.equal(d.ok, true, JSON.stringify(d));
 
     const c = await call('overseer_case', {
-      action: 'start',
+      action: 'open',
       requestId: 'req-post-mig-case',
-      template: 'consult',
       brief: 'post migration case',
       projectPath: repoDir,
       members: [{ id: 'adv', profile: 'worker', role: 'advisor' }],

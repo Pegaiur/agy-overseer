@@ -286,18 +286,17 @@ test('缺陷 3 与缺陷 7 回归：projectPath+projectId 双传互斥拒收不�
       ERROR_CODES.INVALID_INPUT,
     );
 
-    const mcpDualCaseStart = await callMcpToolRaw(mcp, 4, 'overseer_case', {
-      action: 'start',
+    const mcpDualCaseOpen = await callMcpToolRaw(mcp, 4, 'overseer_case', {
+      action: 'open',
       requestId: 'req-dual-mcp-2',
-      adapter: 'fake',
-      purpose: 'consult',
-      brief: 'must fail case start',
+      brief: 'must fail case open',
+      members: [{ id: 'm1', adapter: 'fake', purpose: 'consult' }],
       cwd: dirB,
       projectId: projAId,
     });
-    assert.equal(mcpDualCaseStart?.error?.code, -32602);
+    assert.equal(mcpDualCaseOpen?.error?.code, -32602);
     assert.equal(
-      (mcpDualCaseStart?.error?.data as { code?: string })?.code,
+      (mcpDualCaseOpen?.error?.data as { code?: string })?.code,
       ERROR_CODES.INVALID_INPUT,
     );
 
@@ -305,13 +304,13 @@ test('缺陷 3 与缺陷 7 回归：projectPath+projectId 双传互斥拒收不�
       action: 'close',
       requestId: 'req-dual-mcp-close',
       caseId: d1Result.structuredContent.data.caseId,
+      expectedRevision: 1,
       projectPath: dirB,
       projectId: projAId,
     });
     assert.equal(mcpDualCaseClose?.error?.code, -32602);
-    assert.equal(
-      (mcpDualCaseClose?.error?.data as { code?: string })?.code,
-      ERROR_CODES.INVALID_INPUT,
+    assert.ok(
+      Array.isArray((mcpDualCaseClose?.error?.data as { unknownKeys?: string[] })?.unknownKeys),
     );
 
     const httpDual = await rawHttpRequest({

@@ -3,6 +3,7 @@
 import {
   resolveUnsettledStopReason,
   stripTopLevelOvsrActionFences,
+  stripTopLevelOvsrActionTail,
   type DriverRunOutcomePort,
   type PeerToolApprovalRule,
   type StopEvidence,
@@ -145,14 +146,20 @@ export function applyMissingIsolatedBaselineOutcome(
 
 /**
  * 优先取末次工具调用后的收尾正文作为 summary/preview 来源（共享协议层围栏识别并剥离顶层 ovsr-action 围栏）；
- * 若末段为空或仅含顶层 ovsr-action 围栏，则回落至完整报告文本（reportText 本身始终无损保留）。
+ * 全文剥离为空时立即返回空串；末段为原文后缀时基于完整报告偏移剥离，防止在围栏内部发生 tool_call 分段时把 JSON/闭围栏误选为摘要。
  */
 export function selectAcpSummarySource(reportText: string, finalSegmentText?: string): string {
   const fullStripped = stripTopLevelOvsrActionFences(reportText);
-  const fullFallback = fullStripped.length > 0 ? fullStripped : reportText.trim();
-  if (typeof finalSegmentText !== 'string') return fullFallback;
+  if (fullStripped.length === 0 || typeof finalSegmentText !== 'string') return fullStripped;
+  if (finalSegmentText.length > 0 && reportText.endsWith(finalSegmentText)) {
+    const tailFromFull = stripTopLevelOvsrActionTail(
+      reportText,
+      reportText.length - finalSegmentText.length,
+    );
+    return tailFromFull.length > 0 ? tailFromFull : fullStripped;
+  }
   const tailStripped = stripTopLevelOvsrActionFences(finalSegmentText);
-  return tailStripped.length > 0 ? tailStripped : fullFallback;
+  return tailStripped.length > 0 ? tailStripped : fullStripped;
 }
 
 function isUserCancelCause(cause: string | null): boolean {

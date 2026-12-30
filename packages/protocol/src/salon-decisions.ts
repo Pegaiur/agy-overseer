@@ -5,6 +5,33 @@ import { buildProtocolExitFact, type ProtocolExitFact } from './exit-boundary.ts
 import type { OvsrActionParseResult } from './ovsr-action-validate.ts';
 import type { TurnStage, TurnVia } from './turn-context.ts';
 
+export interface ControlPostMessageCheckLike {
+  readonly kind?: string | null;
+  readonly payload?: Readonly<Record<string, unknown>> | null;
+}
+
+/**
+ * 共享清票屏障判断（供 Sidecar 与 @ovsr/ui 共同消费）：
+ * - V6 `control(step)` 携带非空 `message` 一律清本轮旧 `complete` 票；
+ * - 历史 V5 `control(resume)` 仅在 `messageScope` 为 `'public'` 或 `'brief'` 且携带非空 `message` 时清票（`'turn'` 单席私信不清票）。
+ */
+export function isMessageClearingControlPost(
+  post: ControlPostMessageCheckLike | null | undefined,
+): boolean {
+  if (!post || post.kind !== 'control') return false;
+  const payload = post.payload;
+  if (!payload || typeof payload !== 'object') return false;
+  const msg = payload['message'];
+  if (typeof msg !== 'string' || msg.trim().length === 0) return false;
+  const action = payload['action'];
+  if (action === 'step') return true;
+  if (action === 'resume') {
+    const scope = payload['messageScope'];
+    return scope === 'public' || scope === 'brief';
+  }
+  return false;
+}
+
 export interface SalonRoundReplyRecord {
   readonly postId?: number;
   readonly segment?: number;
@@ -27,7 +54,7 @@ export type SalonTurnDecision =
     }
   | {
       readonly kind: 'peer_action';
-      readonly action: 'ask_peer' | 'handover';
+      readonly action: 'ask_peer';
     }
   | {
       readonly kind: 'wait';
@@ -179,7 +206,7 @@ export function decideSalonTurn(input: {
       }),
     };
   }
-  if (p.action?.action === 'ask_peer' || p.action?.action === 'handover') {
+  if (p.action?.action === 'ask_peer') {
     return { kind: 'peer_action', action: p.action.action };
   }
   if (p.action?.action === 'ask_human') {

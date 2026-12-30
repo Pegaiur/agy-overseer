@@ -14,7 +14,7 @@ export const TURN_STAGES = Object.freeze([
 ] as const);
 export type TurnStage = (typeof TURN_STAGES)[number];
 
-export const TURN_VIAS = Object.freeze(['ask_reply', 'ask_return', 'handover'] as const);
+export const TURN_VIAS = Object.freeze(['ask_reply', 'ask_return'] as const);
 export type TurnVia = (typeof TURN_VIAS)[number];
 
 export const TURN_CONTEXT_ALLOWED_KEYS = Object.freeze([
@@ -153,7 +153,7 @@ export function normalizeTurnContext(raw: unknown): ProtocolTurnContext {
 
 /**
  * 传输途径上下文继承校验：
- * - ask_return / handover 必须严格继承父 (stage, cycle)（含父无 cycle 情况）；任何显式冲突覆盖报 INVALID_INPUT；
+ * - ask_return 必须严格继承父 (stage, cycle)（含父无 cycle 情况）；任何显式冲突覆盖报 INVALID_INPUT；
  * - ask_reply 不强制继承父 stage/cycle。
  */
 export function inheritTurnContext(
@@ -162,7 +162,7 @@ export function inheritTurnContext(
 ): ProtocolTurnContext {
   const normalizedParent = normalizeTurnContext(parent);
 
-  if (next.via === 'ask_return' || next.via === 'handover') {
+  if (next.via === 'ask_return') {
     if (next.stage !== undefined && next.stage !== normalizedParent.stage) {
       throw new ContractError(
         ERROR_CODES.INVALID_INPUT,
@@ -220,7 +220,7 @@ export function inferLegacyTurnContext(input: {
   if (isTurnStage(phase)) {
     return { stage: phase };
   }
-  if (phase === 'ask_reply' || phase === 'ask_return' || phase === 'handover') {
+  if (phase === 'ask_reply' || phase === 'ask_return') {
     const baseStage: TurnStage =
       input.template === 'consult'
         ? 'consult'
@@ -266,7 +266,7 @@ export interface ReworkCycleStats {
  * 跨 segment 逻辑返工周期统计：
  * - reworksUsed = 去重后的正整数 rework cycle 数 + 无有效 cycle 的历史 rework Run 数；
  * - nextCycle = Math.max(maxValidCycle, legacyMissingCycleCount) + 1；
- * - 同周期的 ask_return / handover / 重试共用同一 cycle，绝不重复消耗 maxReworks；
+ * - 同周期的 ask_return / 重试共用同一 cycle，绝不重复消耗 maxReworks；
  * - ask_reply 不计入返工次数。
  */
 export function computeReworkCycleStats(

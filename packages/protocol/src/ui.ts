@@ -27,7 +27,9 @@ export {
 } from './reasons.ts';
 
 export {
+  isMessageClearingControlPost,
   reconstructSalonRoundVotes,
+  type ControlPostMessageCheckLike,
   type SalonRoundReplyRecord,
 } from './salon-decisions.ts';
 
@@ -173,11 +175,11 @@ export const BOARD_EXIT_CLASS_META: Readonly<Record<BoardCaseExitClass, BoardExi
 /** 7 项中文建议动作展示映射（仅由主对话执行，UI 只读渲染）。 */
 export const SUGGESTED_ACTION_LABELS = Object.freeze({
   close: '结案（close）',
-  resume: '继续恢复（resume）',
-  'resume:retry': '重试当前写阶段',
-  'resume:rework': '原树返工（rework）',
-  'resume:review': '重新盲审（review）',
-  'resume:publish': '公开答卷（publish）',
+  step: '继续推进（step）',
+  'step:retry': '重试当前写阶段',
+  'step:rework': '原树返工（rework）',
+  'step:review': '重新盲审（review）',
+  'step:publish': '公开答卷（publish）',
   release: '释放占用（release）',
 } as const);
 
@@ -187,9 +189,19 @@ const BOARD_SUGGESTED_ACTION_SET: ReadonlySet<string> = new Set(
   Object.keys(SUGGESTED_ACTION_LABELS),
 );
 
+const LEGACY_BOARD_SUGGESTED_ACTION_MAP: Readonly<Record<string, BoardSuggestedAction>> =
+  Object.freeze({
+    resume: 'step',
+    'resume:retry': 'step:retry',
+    'resume:rework': 'step:rework',
+    'resume:review': 'step:review',
+    'resume:publish': 'step:publish',
+    retry: 'step',
+  });
+
 /**
  * 唯一看板建议动作归一化纯函数（由 Store 看板投影与 UI 渲染层共享）：
- * - 将旧 single 出口的 'retry' 映射为 'resume'；
+ * - 将历史 V5 出口的 'resume' / 'resume:*' / 'retry' 自动映射为对应 'step' / 'step:*'；
  * - 过滤 MCP 专用 'query_detail' 及其他不在 SUGGESTED_ACTION_LABELS 内的动作；
  * - 若 unresolvedRunIds 非空，确保 'release' 位于队首；
  * - 保序去重并截断为最多 3 项，返回冻结数组。
@@ -208,7 +220,7 @@ export function normalizeBoardSuggestedActions(
   for (const raw of combined) {
     if (out.length >= 3) break;
     if (typeof raw !== 'string') continue;
-    const mapped = raw === 'retry' ? 'resume' : raw;
+    const mapped = LEGACY_BOARD_SUGGESTED_ACTION_MAP[raw] ?? raw;
     if (!BOARD_SUGGESTED_ACTION_SET.has(mapped) || seen.has(mapped)) continue;
     seen.add(mapped);
     out.push(mapped as BoardSuggestedAction);
@@ -246,9 +258,45 @@ export interface BoardCaseExitProjection {
   readonly triggerRunReason?: string | null;
 }
 
+export type BoardEntityKind = 'worker' | 'room' | 'legacy_v5';
+export type BoardRoomPolicy = 'gather' | 'round_robin' | 'verify_loop';
+export type BoardWorkerRuntimeState = 'idle' | 'busy' | 'unresolved' | 'retired';
+
+export interface BoardWorkerMetaProjection {
+  readonly keep: boolean;
+  readonly runtimeState: BoardWorkerRuntimeState;
+  readonly profile?: string;
+  readonly adapter: string;
+  readonly leasedCaseId: string | null;
+  readonly leasedMemberId: string | null;
+}
+
+export interface BoardActiveWorkerSummary {
+  readonly workerId: string;
+  readonly title: string;
+  readonly profile?: string;
+  readonly adapter: string;
+  readonly purpose?: string;
+  readonly access?: 'read' | 'write';
+  readonly keep: boolean;
+  readonly runtimeState: BoardWorkerRuntimeState;
+  readonly leasedCaseId: string | null;
+  readonly leasedMemberId: string | null;
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly conversationId: string | null;
+  readonly updatedAt: string;
+  readonly latestRunId: string | null;
+  readonly latestRunStatus?: string | null;
+}
+
 export interface BoardCompactCaseProjection {
   readonly caseId: string;
   readonly template: 'single' | 'consult' | 'review_loop' | 'salon';
+  readonly entityKind?: BoardEntityKind;
+  readonly policy?: BoardRoomPolicy | null;
+  readonly blind?: boolean;
+  readonly workerMeta?: BoardWorkerMetaProjection;
   readonly projectId: string;
   readonly projectRoot: string;
   readonly title: string;
@@ -278,6 +326,7 @@ export interface BoardRunProjection {
   readonly segment: number;
   readonly triggerPostId: number | null;
   readonly memberId: string;
+  readonly workerInstanceId?: string | null;
   readonly workspaceId: string | null;
   readonly adapter: string;
   readonly purpose: string;
@@ -373,6 +422,7 @@ export interface BoardEmbeddedCaseRun {
   readonly segment?: number;
   readonly triggerPostId?: number | null;
   readonly memberId: string;
+  readonly workerInstanceId?: string | null;
   readonly adapter: string;
   readonly purpose?: string;
   readonly access?: string;
@@ -439,6 +489,7 @@ export interface BoardListPayload {
   readonly casesNextCursor?: string | null;
   readonly workspaces?: readonly BoardWorkspaceProjection[];
   readonly workers?: readonly Readonly<Record<string, unknown>>[];
+  readonly activeWorkers?: readonly BoardActiveWorkerSummary[];
   readonly workerWarnings?: readonly string[];
   readonly workersStatus?: string;
   readonly driverPriority?: readonly string[];

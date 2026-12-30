@@ -295,7 +295,7 @@ export function loadAndBuildGatherBroadcastForSolicit(
 }
 
 /**
- * 事务内唯一公开广播执行器（由 resumeCaseTx(next:'publish') 与 publishBroadcastAndReserveTx 共同复用）：
+ * 事务内唯一公开广播执行器（由 stepV6RoomTx(publish:true) 与 publishBroadcastAndReserveTx 共同复用）：
  * - 显式复核该 solicitPostId 零活跃直接 Run（不限 segment），防提前公开；
  * - 按原名册每席取最新有效回复；0 份有效回复拒收 STALE_CONTROL/blind_review_empty；
  * - 原子写入 gather 广播帖（缺卷时含 incomplete:true, missingMembers）并将 Case 推至 waiting/needs_ruling/published。

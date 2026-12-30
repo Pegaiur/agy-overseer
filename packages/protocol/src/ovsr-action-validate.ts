@@ -1,4 +1,4 @@
-// packages/protocol/src/ovsr-action-validate.ts — 4 封闭动作与阶段 outcome 校验（零 node:*、零 DOM）
+// packages/protocol/src/ovsr-action-validate.ts — 3 封闭动作与阶段 outcome 校验（零 node:*、零 DOM）
 
 import type { ProtocolTurnContext } from './turn-context.ts';
 
@@ -22,7 +22,6 @@ const REWORK_OUTCOME_SET: ReadonlySet<string> = new Set(REWORK_OUTCOMES);
 
 export type OvsrAction =
   | { readonly action: 'ask_peer'; readonly to: readonly string[]; readonly question: string; readonly refs?: readonly string[] }
-  | { readonly action: 'handover'; readonly to: string; readonly nextStep: string; readonly refs?: readonly string[] }
   | { readonly action: 'ask_human'; readonly question: string; readonly options?: readonly string[] }
   | { readonly action: 'complete'; readonly message?: string; readonly outcome?: string };
 
@@ -84,7 +83,7 @@ function findExtraKey(obj: Record<string, unknown>, allowed: readonly string[]):
   return null;
 }
 
-/** 校验解析出的 JSON 对象是否符合 4 封闭动作契约。 */
+/** 校验解析出的 JSON 对象是否符合 3 封闭动作契约。 */
 export function validateOvsrActionObject(raw: unknown): OvsrActionParseResult {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return failInvalid('ovsr-action JSON 顶层必须为对象。');
@@ -122,26 +121,6 @@ export function validateOvsrActionObject(raw: unknown): OvsrActionParseResult {
       ok: true,
       implicit: false,
       action: { action: 'ask_peer', to: Object.freeze(toOut), question: question.trim(), ...(refsRes.refs ? { refs: refsRes.refs } : {}) },
-    };
-  }
-
-  if (action === 'handover') {
-    const extra = findExtraKey(obj, ['action', 'to', 'nextStep', 'refs']);
-    if (extra) return failInvalid(`handover 含未知字段：${extra}`);
-    const to = obj['to'];
-    if (typeof to !== 'string' || to.trim().length === 0 || to.length > 64) {
-      return failInvalid('handover.to 必须为 1–64 字符的单个目标成员 ID。');
-    }
-    const nextStep = obj['nextStep'];
-    if (typeof nextStep !== 'string' || nextStep.trim().length === 0 || nextStep.length > OVSR_ACTION_MAX_TEXT_CHARS) {
-      return failInvalid(`handover.nextStep 必须为 1–${OVSR_ACTION_MAX_TEXT_CHARS} 字符。`);
-    }
-    const refsRes = validateRefs(obj['refs']);
-    if (!refsRes.ok) return failInvalid(refsRes.msg);
-    return {
-      ok: true,
-      implicit: false,
-      action: { action: 'handover', to: to.trim(), nextStep: nextStep.trim(), ...(refsRes.refs ? { refs: refsRes.refs } : {}) },
     };
   }
 
@@ -211,9 +190,9 @@ export function validateActionForStage(
 ): OvsrActionParseResult {
   if (!parsed.ok || !parsed.action) return parsed;
   if (turnContext.via === 'ask_reply') {
-    if (parsed.action.action === 'ask_peer' || parsed.action.action === 'handover') {
+    if (parsed.action.action === 'ask_peer') {
       return failInvalid(
-        `深度 1 答疑回合禁止继续发起 ${parsed.action.action}（PEER_MAX_DEPTH=1）。`,
+        '深度 1 答疑回合禁止继续发起 ask_peer（PEER_MAX_DEPTH=1）。',
         'invalid_action',
         { implicit: parsed.implicit, action: parsed.action },
       );

@@ -35,8 +35,8 @@ test('React 19 视图回归 1：4 类 data-exit-class 徽章/等待面板标题�
 
   const classes: readonly BoardCaseExitClass[] = ['converged', 'needs_ruling', 'fault', 'interrupted'];
   const allActions = [
-    ['release', 'resume:rework', 'resume:review'],
-    ['resume:publish', 'resume', 'close'],
+    ['release', 'step:rework', 'step:review'],
+    ['step:publish', 'step', 'close'],
   ] as const;
 
   for (let i = 0; i < classes.length; i += 1) {

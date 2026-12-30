@@ -20,7 +20,7 @@ import {
 import { createRuntimeLayout, createSignalsStore, probeWorkspace } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
 import { buildFrozenReviewBasis, createWorktreeManager } from '@ovsr/drivers';
-import { CaseEngine } from '@ovsr/sidecar';
+import { CaseEngine, SidecarService } from '@ovsr/sidecar';
 import {
   InvalidParamsError,
   createMcpServer,
@@ -118,7 +118,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 8_000): Promise<v
   throw new Error('waitUntil 超时未满足预期状态');
 }
 
-test('E2E #1：single worktree 零变更落 write_delivery_unverified → 拒收普通 continue → resume(next="retry", extraRuns:1) 复挂原树并闭案', async () => {
+test('E2E #1：single worktree 零变更落 write_delivery_unverified → 持久 Worker 续派复挂原树并产出有效交付', async () => {
   const env = initTempEnv('ovsr-w4b-single-wt-');
   const store = await openStore(env.dbPath);
   try {
@@ -140,7 +140,7 @@ test('E2E #1：single worktree 零变更落 write_delivery_unverified → 拒收
           reportText: '已完成检查，但暂未改动代码。',
         };
       }
-      // 第 2 次（next='retry'）在原工作树写入实质变更
+      // 第 2 次续派在原工作树写入实质变更
       fs.writeFileSync(path.join(ctx.worktree.worktreePath, 'app.ts'), 'export const version = 2;\n', 'utf8');
       return {
         status: 'completed',
@@ -159,47 +159,28 @@ test('E2E #1：single worktree 零变更落 write_delivery_unverified → 拒收
       worktreesDir: env.worktreesDir,
       worktreeManager,
     });
+    const service = new SidecarService({
+      engine,
+      store,
+      drivers,
+      runsDir: env.runsDir,
+      worktreeManager,
+    });
 
-    const createdWt = await worktreeManager.createWorktree({ repoCwd: env.repo, nameHint: 'w4b-s1' });
-    const started = engine.startSingleCase(
-      {
+    const started = (await service.handleCall({
+      op: 'dispatch',
+      input: {
         requestId: 'req-w4b-single-1',
-        instanceId: 'inst-w4b-1',
-        projectId: 'proj-w4b',
-        projectRoot: env.repo,
-        frozenCwd: createdWt.worktreeCwd,
-        workspace: {
-          cwd: createdWt.worktreeCwd,
-          checkoutRoot: createdWt.checkoutRoot,
-          checkoutKey: createdWt.checkoutKey,
-          repoKey: createdWt.repoKey,
-          cwdRel: createdWt.cwdRel,
-          gitState: 'git',
-        },
-        workspaceKind: 'worktree',
-        baseCommit: createdWt.baseline.commitRef,
-        workspaceLifecycleExtra: {
-          worktreePath: createdWt.worktreePath,
-          worktreeCwd: createdWt.worktreeCwd,
-          cwdRel: createdWt.cwdRel,
-          sourceCheckoutRoot: env.repo,
-        },
+        projectPath: env.repo,
+        workspace: { mode: 'worktree' },
         title: '单发写交付诚实性',
         brief: '将 app.ts 的 version 升为 2',
         adapter: 'agy-acp',
         purpose: 'implement',
         access: 'write',
-        canonicalIntent: '{"op":"single-w4b-1"}',
-        maxRuns: 1,
+        keep: true,
       },
-      {
-        cwd: createdWt.worktreeCwd,
-        cwdRel: createdWt.cwdRel,
-        checkoutKey: createdWt.checkoutKey,
-        ephemeralTriState: 'unspecified',
-        worktree: { ...createdWt, sourceCheckoutRoot: env.repo },
-      },
-    );
+    })) as { workerId: string; caseId: string; runId: string };
 
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
     const cWait = store.queryCaseStatus(started.caseId)!;
@@ -209,7 +190,7 @@ test('E2E #1：single worktree 零变更落 write_delivery_unverified → 拒收
     assert.equal(cWait.exit?.class, 'needs_ruling');
     assert.equal(cWait.exit?.reason, 'write_delivery_unverified');
     assert.equal(cWait.exit?.anchor.deliveryPostId, undefined);
-    assert.deepEqual([...(cWait.exit?.suggestedActions ?? [])], ['resume:retry', 'close']);
+    assert.deepEqual([...(cWait.exit?.suggestedActions ?? [])], []);
 
     const r1 = store.queryRunDetail(started.runId, 'internal_gather')!;
     assert.equal(r1.status, 'completed');
@@ -221,39 +202,34 @@ test('E2E #1：single worktree 零变更落 write_delivery_unverified → 拒收
       hasReport: true,
     });
 
-    // 省略 next 或传 next='continue' 必须被拒收，绝不获写权
-    assert.throws(
+    // 通过持久 Worker 续派复挂原树并产出实质修改
+    const continued = (await service.handleCall({
+      op: 'dispatch',
+      input: {
+        requestId: 'req-w4b-retry-1',
+        workerId: started.workerId,
+        brief: '请实际落盘修改 app.ts',
+      },
+    })) as { workerId: string; caseId: string; runId: string };
+    assert.equal(continued.workerId, started.workerId);
+
+    await waitUntil(
       () =>
-        engine.resumeCase({
-          requestId: 'req-w4b-bad-cont',
-          caseId: started.caseId,
-          expectedRevision: cWait.revision,
-          next: 'continue',
-          extraRuns: 1,
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+        store.queryCaseStatus(started.caseId)?.state === 'waiting' &&
+        (store.queryCaseStatus(started.caseId)?.currentV ?? 0) > 0,
     );
-
-    // 显式 next='retry' + extraRuns:1 复挂原树并成功闭案
-    const resumed = engine.resumeCase({
-      requestId: 'req-w4b-retry-1',
-      caseId: started.caseId,
-      expectedRevision: cWait.revision,
-      next: 'retry',
-      extraRuns: 1,
-      message: '请实际落盘修改 app.ts',
-    });
-    assert.equal(resumed.next, 'retry');
-    assert.equal(resumed.plan.kind, 'retry');
-    assert.equal(resumed.plan.writesWorkspace, true);
-
-    await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'closed');
-    const cClosed = store.queryCaseStatus(started.caseId)!;
-    assert.equal(cClosed.state, 'closed');
-    assert.equal(cClosed.reason, 'single_completed');
-    assert.ok(cClosed.currentV > 0, '实质修改后应推进 currentV');
+    const cDone = store.queryCaseStatus(started.caseId)!;
+    assert.equal(cDone.reason, 'standby_ready');
+    assert.ok(cDone.currentV > 0, '实质修改后应推进 currentV');
     assert.equal(observedWorktreePaths.length, 2);
-    assert.equal(observedWorktreePaths[1], observedWorktreePaths[0], 'retry 必须复挂原写工作树');
+    assert.equal(observedWorktreePaths[1], observedWorktreePaths[0], '续派必须复挂原写工作树');
+
+    // retire 退役闭案
+    await service.handleCall({
+      op: 'dispatch',
+      input: { action: 'retire', requestId: 'req-w4b-retire-1', workerId: started.workerId },
+    });
+    assert.equal(store.queryCaseStatus(started.caseId)?.state, 'closed');
   } finally {
     store.close();
     fs.rmSync(env.root, { recursive: true, force: true });
@@ -353,7 +329,7 @@ test('E2E #2：single direct 写类拒收落 write_delivery_unverified，普通�
   }
 });
 
-test('E2E #3：review_loop 首轮 implement 零变更阻断盲审 → resume(next="retry") 无 currentV 恢复并进入盲审', async () => {
+test('E2E #3：verify_loop 首轮 implement 零变更阻断盲审 → 拒收普通 continue → case(step, next="retry") 复挂原树并进入盲审', async () => {
   const env = initTempEnv('ovsr-w4b-rl-');
   const store = await openStore(env.dbPath);
   try {
@@ -364,8 +340,11 @@ test('E2E #3：review_loop 首轮 implement 零变更阻断盲审 → resume(nex
     });
     let authorCalls = 0;
     let reviewerCalls = 0;
+    const observedWorktreePaths: string[] = [];
     const agyDriver = createScriptedDriver('agy-acp', async (ctx) => {
       authorCalls += 1;
+      assert.ok(ctx.worktree?.worktreePath);
+      observedWorktreePaths.push(ctx.worktree.worktreePath);
       if (authorCalls === 1) {
         return {
           status: 'completed',
@@ -374,7 +353,6 @@ test('E2E #3：review_loop 首轮 implement 零变更阻断盲审 → resume(nex
           reportText: '首轮未落盘改动。',
         };
       }
-      assert.ok(ctx.worktree?.worktreePath);
       fs.writeFileSync(path.join(ctx.worktree.worktreePath, 'app.ts'), 'export const version = 3;\n', 'utf8');
       return {
         status: 'completed',
@@ -392,54 +370,41 @@ test('E2E #3：review_loop 首轮 implement 零变更阻断盲审 → resume(nex
         reportText: '评审通过。\n```ovsr-action\n{"action":"complete","outcome":"approve"}\n```',
       };
     });
+    const drivers = makeRegistry([agyDriver, codexDriver]);
     const engine = new CaseEngine({
       instanceId: 'inst-w4b-3',
       store,
-      drivers: makeRegistry([agyDriver, codexDriver]),
+      drivers,
       signals,
       runsDir: env.runsDir,
       worktreesDir: env.worktreesDir,
       worktreeManager,
     });
+    const service = new SidecarService({
+      engine,
+      store,
+      drivers,
+      runsDir: env.runsDir,
+      worktreeManager,
+    });
 
-    const createdWt = await worktreeManager.createWorktree({ repoCwd: env.repo, nameHint: 'w4b-rl' });
-    const started = engine.startMultiMemberCase(
-      {
+    const started = (await service.handleCall({
+      op: 'case',
+      input: {
+        action: 'open',
         requestId: 'req-w4b-rl-start',
-        instanceId: 'inst-w4b-3',
-        projectId: 'proj-rl',
-        projectRoot: env.repo,
-        frozenCwd: createdWt.worktreeCwd,
-        workspace: {
-          cwd: createdWt.worktreeCwd,
-          checkoutRoot: createdWt.checkoutRoot,
-          checkoutKey: createdWt.checkoutKey,
-          repoKey: createdWt.repoKey,
-          cwdRel: createdWt.cwdRel,
-          gitState: 'git',
-        },
-        workspaceKind: 'worktree',
-        baseCommit: createdWt.baseline.commitRef,
-        workspaceLifecycleExtra: {
-          worktreePath: createdWt.worktreePath,
-          worktreeCwd: createdWt.worktreeCwd,
-          cwdRel: createdWt.cwdRel,
-          sourceCheckoutRoot: env.repo,
-        },
-        planInput: {
-          template: 'review_loop',
-          protocolVersion: PROTOCOL_VERSION,
-          brief: '更新 version 为 3 并评审',
-          maxRuns: 6,
-          maxReworks: 1,
-          members: [
-            { id: 'author', role: 'author', workerId: 'agy-acp' },
-            { id: 'rev1', role: 'reviewer', workerId: 'codex-gpt' },
-          ],
-        },
+        policy: 'verify_loop',
+        projectPath: env.repo,
+        workspace: { mode: 'worktree' },
+        brief: '更新 version 为 3 并评审',
+        maxRuns: 6,
+        maxReworks: 1,
+        members: [
+          { id: 'author', role: 'author', adapter: 'agy-acp' },
+          { id: 'rev1', role: 'reviewer', adapter: 'codex-gpt' },
+        ],
       },
-      { ...createdWt, sourceCheckoutRoot: env.repo },
-    );
+    })) as { caseId: string; runIds: string[] };
 
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state === 'waiting');
     const cWait = store.queryCaseStatus(started.caseId)!;
@@ -449,19 +414,37 @@ test('E2E #3：review_loop 首轮 implement 零变更阻断盲审 → resume(nex
     assert.equal(cWait.exit?.anchor.stage, 'implement');
     assert.equal(cWait.exit?.anchor.cycle, 0);
     assert.equal(cWait.exit?.anchor.deliveryPostId, undefined);
-    assert.deepEqual([...(cWait.exit?.suggestedActions ?? [])], ['resume:retry', 'close']);
+    assert.deepEqual([...(cWait.exit?.suggestedActions ?? [])], ['step:retry', 'close']);
 
-    // 显式 next='retry' 在无 currentV 下恢复首轮 implement 并最终通过盲审
-    const resumed = engine.resumeCase({
-      requestId: 'req-w4b-rl-retry',
-      caseId: started.caseId,
-      expectedRevision: cWait.revision,
-      next: 'retry',
-      message: '请实际修改 app.ts 后重新交付',
-    });
-    assert.equal(resumed.plan.stage, 'implement');
-    assert.equal(resumed.plan.cycle, 0);
-    assert.equal(resumed.plan.writesWorkspace, true);
+    // 普通 next='continue' 必须被拒收
+    await assert.rejects(
+      () =>
+        service.handleCall({
+          op: 'case',
+          input: {
+            action: 'step',
+            requestId: 'req-w4b-rl-bad-cont',
+            caseId: started.caseId,
+            expectedRevision: cWait.revision,
+            next: 'continue',
+          },
+        }),
+      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_INPUT,
+    );
+
+    // 显式 next='retry' 在无 currentV 下复挂原树恢复首轮 implement 并最终通过盲审
+    const stepped = (await service.handleCall({
+      op: 'case',
+      input: {
+        action: 'step',
+        requestId: 'req-w4b-rl-retry',
+        caseId: started.caseId,
+        expectedRevision: cWait.revision,
+        next: 'retry',
+        message: '请实际修改 app.ts 后重新交付',
+      },
+    })) as { caseId: string; runIds: string[]; stage: string; cycle?: number };
+    assert.equal(stepped.runIds.length, 1);
 
     await waitUntil(
       () =>
@@ -472,6 +455,8 @@ test('E2E #3：review_loop 首轮 implement 零变更阻断盲审 → resume(nex
     assert.equal(reviewerCalls, 1, '重试产出实质变更后应正常进入盲审');
     assert.ok(cApproved.currentV > 0);
     assert.equal(cApproved.reason, 'review_approved');
+    assert.equal(observedWorktreePaths.length, 2);
+    assert.equal(observedWorktreePaths[1], observedWorktreePaths[0], 'retry 必须复挂原写工作树');
   } finally {
     store.close();
     fs.rmSync(env.root, { recursive: true, force: true });
@@ -535,9 +520,9 @@ test('E2E #4：返工前版交付缺失 → buildFrozenReviewBasis 返回 unavai
 });
 
 test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 next="retry" 与 resume:retry 并拒绝非法 next', async () => {
-  // 1. overseer_case(resume) 与 overseer_submit_wait(resume) 放行 next='retry'
+  // 1. overseer_case(step) 与 overseer_submit_wait(step) 放行 next='retry'
   const validCase = validateCaseInput({
-    action: 'resume',
+    action: 'step',
     requestId: 'req-mcp-retry-1',
     caseId: 'case-1',
     expectedRevision: 2,
@@ -547,7 +532,7 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
   assert.equal(validCase['next'], 'retry');
 
   const validSw = validateSubmitWaitInput({
-    action: 'resume',
+    action: 'step',
     requestId: 'req-mcp-retry-2',
     caseId: 'case-1',
     expectedRevision: 2,
@@ -560,7 +545,7 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
   assert.throws(
     () =>
       validateCaseInput({
-        action: 'resume',
+        action: 'step',
         requestId: 'req-mcp-bad',
         caseId: 'case-1',
         expectedRevision: 2,
@@ -569,7 +554,7 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
     InvalidParamsError,
   );
 
-  // 3. buildCompactExit 保留 resume:retry 且保持裸 retry -> resume 独立语义
+  // 3. buildCompactExit 保留 step:retry 并自动映射历史 resume:retry -> step:retry
   const compactRetry = buildCompactExit(
     {
       caseId: 'case-1',
@@ -602,7 +587,7 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
     } as CaseStatusSnapshotPort,
     'case-1.s1',
   );
-  assert.deepEqual(compactRetry?.suggestedActions, ['resume:retry', 'close']);
+  assert.deepEqual(compactRetry?.suggestedActions, ['step:retry', 'close']);
 
   // 4. 真实 MCP tools/list 包含 retry 枚举
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ovsr-w4b-mcp-'));
@@ -612,10 +597,10 @@ test('E2E #5：MCP validation / submit_wait / wait-validate / tools/list 放行 
     const res = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     const tools = ((res?.result as { tools?: Array<{ name: string; inputSchema: { oneOf?: Array<Record<string, unknown>> } }> })?.tools ?? []);
     const caseTool = tools.find((t) => t.name === 'overseer_case')!;
-    const resumeBranch = (caseTool.inputSchema.oneOf ?? []).find(
-      (b) => (b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'resume',
+    const stepBranch = (caseTool.inputSchema.oneOf ?? []).find(
+      (b) => (b['properties'] as Record<string, Record<string, unknown>>)?.['action']?.['const'] === 'step',
     ) as { properties: Record<string, Record<string, unknown>> };
-    assert.ok((resumeBranch.properties['next']?.['enum'] as string[]).includes('retry'));
+    assert.ok((stepBranch.properties['next']?.['enum'] as string[]).includes('retry'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

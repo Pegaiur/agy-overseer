@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   ContractError,
   ERROR_CODES,
+  type WorkspaceKind,
   type WorkspaceProbeResult,
   type WorkspaceSnapshotPort,
 } from '@ovsr/protocol';
@@ -234,4 +235,135 @@ export function resolveStoredRunWorkspaceCoords(params: {
   const cwdRel = normalizeCwdRel(caseCwdRel ?? '.');
   const cwd = caseCwd ?? joinCheckoutRel(checkoutRoot, cwdRel);
   return { cwd: normalizeWinPath(cwd), cwdRel, sourceCheckoutRoot };
+}
+
+export interface ResolvedFrozenWorkerContinueWorkspace {
+  readonly cwd: string;
+  readonly workspace: WorkspaceProbeResult;
+  readonly workspaceKind: WorkspaceKind;
+  readonly workspaceId?: string;
+  readonly baseCommit?: string | null;
+  readonly sourceTargetRoot: string;
+  readonly sourceTargetKey?: string;
+}
+
+/**
+ * 恢复 V6 Worker 房外续问的冻结工作区身份（严禁拿调用方隐式 sessionRoot 重探或写死 direct）：
+ * - 优先读取 Worker 原独立运行的冻结 workspaceId、物理 kind、冻结 cwd/cwdRel/checkoutRoot/baseCommit；
+ * - 若调用方显式指定了 projectPath/projectId，仅核验其与原冻结工作区属于同一仓库检出；
+ * - worktree 保留物理 kind='worktree' 与原 baseCommit，direct 保留原检出并刷新实时 gitProbeAnchor。
+ */
+export async function resolveFrozenWorkerContinueWorkspace(params: {
+  readonly store: StoreHandle;
+  readonly workerId: string;
+  readonly existingDetail: CaseDetailView;
+  readonly hasExplicitSelector: boolean;
+  readonly resolveExplicitPath: () => Promise<{ readonly cwd: string; readonly explicitProjectId?: string }>;
+  readonly probeWorkspaceFn: (cwd: string) => Promise<WorkspaceProbeResult>;
+}): Promise<ResolvedFrozenWorkerContinueWorkspace> {
+  const { store, workerId, existingDetail, hasExplicitSelector, resolveExplicitPath, probeWorkspaceFn } =
+    params;
+
+  let frozenWsId: string | undefined;
+  for (let i = existingDetail.runs.length - 1; i >= 0; i -= 1) {
+    const r = store.queryRunDetail(existingDetail.runs[i]!.runId, 'internal_gather');
+    if (r?.workspaceId) {
+      frozenWsId = r.workspaceId;
+      break;
+    }
+  }
+  const frozenWs =
+    (frozenWsId ? store.queryWorkspace(frozenWsId) : null) ??
+    existingDetail.workspaces[0] ??
+    null;
+
+  if (!frozenWs) {
+    const fallbackCwd =
+      typeof existingDetail.config['caseCwd'] === 'string' &&
+      existingDetail.config['caseCwd'].trim().length > 0
+        ? (existingDetail.config['caseCwd'] as string).trim()
+        : existingDetail.projectRoot;
+    const cwd = normalizeWinPath(fallbackCwd);
+    if (!fs.existsSync(cwd)) {
+      throw new ContractError(ERROR_CODES.INVALID_INPUT, `目标工作区目录不存在：${cwd}`, {
+        reason: 'workspace_not_found',
+      });
+    }
+    const workspace = await probeWorkspaceFn(cwd);
+    return {
+      cwd,
+      workspace,
+      workspaceKind: 'direct',
+      sourceTargetRoot: workspace.checkoutRoot,
+      sourceTargetKey: workspace.checkoutKey,
+    };
+  }
+
+  const coords = resolveStoredRunWorkspaceCoords({
+    caseDetail: existingDetail,
+    workspace: frozenWs,
+    isolateReadOnly: false,
+  });
+  const cwd = coords.cwd;
+  if (!fs.existsSync(cwd)) {
+    throw new ContractError(ERROR_CODES.INVALID_INPUT, `目标工作区目录不存在：${cwd}`, {
+      reason: 'workspace_not_found',
+    });
+  }
+
+  if (hasExplicitSelector) {
+    const callerResolved = await resolveExplicitPath();
+    const callerProbed = await probeWorkspaceFn(callerResolved.cwd);
+    const allowedRoots = new Set([
+      foldPathKey(frozenWs.checkoutRoot),
+      foldPathKey(coords.sourceCheckoutRoot),
+    ]);
+    if (
+      normalizeRepoIdentity(callerProbed.repoKey) !== normalizeRepoIdentity(frozenWs.repoKey) ||
+      !allowedRoots.has(foldPathKey(callerProbed.checkoutRoot))
+    ) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `续问 Worker ${workerId} 绑定冻结工作区 ${frozenWs.id}，与显式路径 ${callerResolved.cwd} 不属于同一仓库检出。`,
+        { reason: 'source_checkout_mismatch' },
+      );
+    }
+  }
+
+  if (frozenWs.kind === 'worktree') {
+    return {
+      cwd,
+      workspaceId: frozenWs.id,
+      workspaceKind: 'worktree',
+      baseCommit: frozenWs.baseCommit,
+      workspace: {
+        cwd,
+        checkoutRoot: frozenWs.checkoutRoot,
+        checkoutKey: frozenWs.checkoutKey,
+        repoKey: frozenWs.repoKey,
+        cwdRel: coords.cwdRel,
+        gitState: 'git',
+      },
+      sourceTargetRoot: coords.sourceCheckoutRoot,
+    };
+  }
+
+  const probedDirect = await probeWorkspaceFn(cwd);
+  return {
+    cwd,
+    workspaceId: frozenWs.id,
+    workspaceKind: 'direct',
+    baseCommit: frozenWs.baseCommit,
+    workspace: {
+      cwd,
+      checkoutRoot: frozenWs.checkoutRoot,
+      checkoutKey: frozenWs.checkoutKey,
+      repoKey: frozenWs.repoKey,
+      cwdRel: coords.cwdRel,
+      gitState: probedDirect.gitState,
+      ...(probedDirect.gitProbeAnchor ? { gitProbeAnchor: probedDirect.gitProbeAnchor } : {}),
+    },
+    sourceTargetRoot: frozenWs.checkoutRoot,
+    sourceTargetKey: frozenWs.checkoutKey,
+  };
 }

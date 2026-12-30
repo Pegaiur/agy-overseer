@@ -10,8 +10,9 @@ import {
   ContractError,
   ERROR_CODES,
   compileCasePlan,
-  resolveResumePlan,
+  resolveStepPlan,
   type DriverStartContextPort,
+  type V6RoomConfig,
 } from '@ovsr/protocol';
 import { createSignalsStore } from '@ovsr/platform';
 import { openStore } from '@ovsr/store';
@@ -87,28 +88,55 @@ test('Wave 4B B2：成员式 single 带 purpose=rework 的首轮隔离写零变�
   });
 
   try {
-    const started = (await service.handleCall({
-      op: 'case',
-      input: {
-        action: 'start',
+    const createdWt = await worktreeManager.createWorktree({ repoCwd: repoDir, nameHint: 'w4b-b2' });
+    const started = engine.startSingleCase(
+      {
         requestId: 'req-b2-member-single-rework-purpose',
-        template: 'single',
-        projectPath: repoDir,
-        brief: '首轮 single 写任务（成员 purpose=rework 反例）',
-        workspace: { mode: 'worktree' },
-        members: [{ id: 'w1', role: 'worker', access: 'write', workerId: 'worker', adapter: 'agy-acp', purpose: 'rework' }],
+        instanceId: 'inst-w4b-b2',
+        projectId: 'proj-w4b-b2',
+        projectRoot: repoDir,
+        frozenCwd: createdWt.worktreeCwd,
+        workspace: {
+          cwd: createdWt.worktreeCwd,
+          checkoutRoot: createdWt.checkoutRoot,
+          checkoutKey: createdWt.checkoutKey,
+          repoKey: createdWt.repoKey,
+          cwdRel: createdWt.cwdRel,
+          gitState: 'git',
+        },
+        workspaceKind: 'worktree',
+        baseCommit: createdWt.baseline.commitRef,
+        workspaceLifecycleExtra: {
+          worktreePath: createdWt.worktreePath,
+          worktreeCwd: createdWt.worktreeCwd,
+          cwdRel: createdWt.cwdRel,
+          sourceCheckoutRoot: repoDir,
+        },
+        title: '首轮 single 写任务（purpose=rework 反例）',
+        brief: '首轮 single 写任务（purpose=rework 反例）',
+        adapter: 'agy-acp',
+        purpose: 'rework',
+        access: 'write',
+        canonicalIntent: '{"op":"b2-rework-purpose"}',
       },
-    })) as { caseId: string; runIds: string[] };
+      {
+        cwd: createdWt.worktreeCwd,
+        cwdRel: createdWt.cwdRel,
+        checkoutKey: createdWt.checkoutKey,
+        ephemeralTriState: 'unspecified',
+        worktree: { ...createdWt, sourceCheckoutRoot: repoDir },
+      },
+    );
 
     await waitUntil(() => store.queryCaseStatus(started.caseId)?.state !== 'running');
     const cs = store.queryCaseStatus(started.caseId)!;
-    const rd = store.queryRunDetail(started.runIds[0]!, 'internal_gather')!;
+    const rd = store.queryRunDetail(started.runId, 'internal_gather')!;
     assert.equal(rd.status, 'completed');
     assert.equal(cs.state, 'waiting', '首轮 single 零变更绝不可绕过拦截自动闭案');
     assert.equal(cs.exit?.class, 'needs_ruling');
     assert.equal(cs.exit?.reason, 'write_delivery_unverified');
     assert.equal(cs.currentV, 0);
-    assert.deepEqual(cs.exit?.suggestedActions, ['resume:retry', 'close']);
+    assert.deepEqual(cs.exit?.suggestedActions, ['close']);
     assert.equal((rd.result?.['reviewBasis'] as Record<string, unknown>)?.['kind'], 'frozen');
   } finally {
     await engine.disposeAll();
@@ -183,16 +211,16 @@ test('Wave 4B B3 & 非阻塞 #2：review_loop 无效返工（rework_no_change）
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-b3-rework-no-change',
-        template: 'review_loop',
+        policy: 'verify_loop',
         maxReworks: 1,
         projectPath: repoDir,
         brief: '验证 rework_no_change 观测一致性',
         workspace: { mode: 'worktree' },
         members: [
-          { id: 'author', role: 'author', access: 'write', workerId: 'worker', adapter: 'agy-acp' },
-          { id: 'rev', role: 'reviewer', access: 'read', workerId: 'worker', adapter: 'agy-acp' },
+          { id: 'author', role: 'author', access: 'write', profile: 'worker', adapter: 'agy-acp' },
+          { id: 'rev', role: 'reviewer', access: 'read', profile: 'worker', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string; runIds: string[] };
@@ -263,10 +291,20 @@ test('Wave 4B 协议补充边界：retry 绑定第二位 producer 原写者，�
       { id: 'rev1', role: 'reviewer', access: 'read', workerId: 'gpt-expert', adapter: 'codex-gpt' },
     ],
   });
+  const v6Room: V6RoomConfig = {
+    version: 6,
+    kind: 'room',
+    policy: 'verify_loop',
+    blind: true,
+    nextInlineSlot: 4,
+    rosterRevision: 1,
+    removedMemberIds: [],
+  };
 
   // 原写者为第二位 producer（author2）时，retry 精确绑定 author2
-  const retryAuthor2 = resolveResumePlan({
+  const retryAuthor2 = resolveStepPlan({
     plan,
+    v6Room,
     caseState: 'waiting',
     currentV: 0,
     currentQ: 0,
@@ -280,15 +318,17 @@ test('Wave 4B 协议补充边界：retry 绑定第二位 producer 原写者，�
     lastRun: { runId: 'run-a2', memberId: 'author2', access: 'write', stage: 'implement', cycle: 0 },
     next: 'retry',
   });
-  assert.equal(retryAuthor2.kind, 'retry');
+  assert.equal(retryAuthor2.kind, 'launch');
+  assert.equal(retryAuthor2.launchKind, 'retry');
   assert.deepEqual(retryAuthor2.targetMembers, ['author2']);
   assert.equal(retryAuthor2.writesWorkspace, true);
 
   // 存在未释放 unknown 占位 -> retry 必须拒收 STALE_CONTROL/unresolved_runs
   assert.throws(
     () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan,
+        v6Room,
         caseState: 'waiting',
         currentV: 0,
         currentQ: 0,
@@ -308,8 +348,9 @@ test('Wave 4B 协议补充边界：retry 绑定第二位 producer 原写者，�
   // 存在阻塞盲审 -> retry 必须拒收
   assert.throws(
     () =>
-      resolveResumePlan({
+      resolveStepPlan({
         plan,
+        v6Room,
         caseState: 'waiting',
         currentV: 10,
         currentQ: 20,
@@ -388,15 +429,15 @@ test('Wave 4B R1：多成员写轮结算期遇停时 deliveryAssessment 与交�
     const started = (await service.handleCall({
       op: 'case',
       input: {
-        action: 'start',
+        action: 'open',
         requestId: 'req-r1-multi-stop-during-settlement',
-        template: 'review_loop',
+        policy: 'verify_loop',
         projectPath: repoDir,
         brief: '验证多成员写轮结算期遇停交付评估一致性',
         workspace: { mode: 'worktree' },
         members: [
-          { id: 'author', role: 'author', access: 'write', workerId: 'worker', adapter: 'agy-acp' },
-          { id: 'rev', role: 'reviewer', access: 'read', workerId: 'worker', adapter: 'agy-acp' },
+          { id: 'author', role: 'author', access: 'write', profile: 'worker', adapter: 'agy-acp' },
+          { id: 'rev', role: 'reviewer', access: 'read', profile: 'worker', adapter: 'agy-acp' },
         ],
       },
     })) as { caseId: string; runIds: string[] };

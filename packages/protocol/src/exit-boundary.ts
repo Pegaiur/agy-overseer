@@ -25,15 +25,24 @@ export const PROTOCOL_EXIT_ANCHOR_KEYS = Object.freeze([
 export const PROTOCOL_SUGGESTED_ACTIONS = Object.freeze([
   'release',
   'close',
-  'resume',
-  'resume:retry',
-  'resume:rework',
-  'resume:review',
-  'resume:publish',
+  'step',
+  'step:retry',
+  'step:rework',
+  'step:review',
+  'step:publish',
 ] as const);
 export type ProtocolSuggestedAction = (typeof PROTOCOL_SUGGESTED_ACTIONS)[number];
 
 const PROTOCOL_SUGGESTED_SET: ReadonlySet<string> = new Set(PROTOCOL_SUGGESTED_ACTIONS);
+
+const LEGACY_PROTOCOL_ACTION_MAP: Readonly<Record<string, ProtocolSuggestedAction>> = Object.freeze({
+  resume: 'step',
+  'resume:retry': 'step:retry',
+  'resume:rework': 'step:rework',
+  'resume:review': 'step:review',
+  'resume:publish': 'step:publish',
+  retry: 'step',
+});
 
 /** 规范 ExitFact 锚点（仅允许 8 个结构化键，仅 stage 必填，绝不含 round/via/正文/路径）。 */
 export interface ProtocolExitAnchor {
@@ -238,9 +247,10 @@ export function normalizeProtocolSuggestedActions(
   const seen = new Set<string>();
   for (const item of combined) {
     if (out.length >= 3) break;
-    if (!PROTOCOL_SUGGESTED_SET.has(item) || seen.has(item)) continue;
-    seen.add(item);
-    out.push(item as ProtocolSuggestedAction);
+    const mapped = LEGACY_PROTOCOL_ACTION_MAP[item] ?? item;
+    if (!PROTOCOL_SUGGESTED_SET.has(mapped) || seen.has(mapped)) continue;
+    seen.add(mapped);
+    out.push(mapped as ProtocolSuggestedAction);
   }
   return Object.freeze(out);
 }
@@ -248,17 +258,17 @@ export function normalizeProtocolSuggestedActions(
 /**
  * 精确建议动作表（按 caseState / class / reason，去重 <=3，有未释放 unknown 先插 release 再截断）：
  * - caseState === 'closed' -> 有未释放 unknown 时仅 release，否则 []
- * - converged / review_approved -> close, resume:rework
- * - 其他 converged -> close, resume
- * - fault / review_incomplete -> resume, resume:review, close
- * - 其他 fault / interrupted -> resume, close
- * - needs_ruling / write_delivery_unverified -> resume:retry, close
- * - needs_ruling / 返工争议、无变化、缺 outcome、返工完成、盲审或多人 ask_human -> resume:rework, resume:review, close
- * - needs_ruling / review_incomplete -> resume, resume:review, close
- * - needs_ruling / review_unverified -> resume:review, close
- * - needs_ruling / invalid_action, action_parse_incomplete -> rework 阶段同返工争议, review 阶段同 review_unverified, 其余 resume, close
- * - needs_ruling / blind_review_pending -> blindReadyToPublish 为 true 时 resume:publish, close，否则 resume, close
- * - 其余 -> resume, close
+ * - converged / review_approved -> close, step:rework
+ * - 其他 converged -> close, step
+ * - fault / review_incomplete -> step, step:review, close
+ * - 其他 fault / interrupted -> step, close
+ * - needs_ruling / write_delivery_unverified -> step:retry, close
+ * - needs_ruling / 返工争议、无变化、缺 outcome、返工完成、盲审或多人 ask_human -> step:rework, step:review, close
+ * - needs_ruling / review_incomplete -> step, step:review, close
+ * - needs_ruling / review_unverified -> step:review, close
+ * - needs_ruling / invalid_action, action_parse_incomplete -> rework 阶段同返工争议, review 阶段同 review_unverified, 其余 step, close
+ * - needs_ruling / blind_review_pending -> blindReadyToPublish 为 true 时 step:publish, close，否则 step, close
+ * - 其余 -> step, close
  */
 export function computeProtocolSuggestedActions(input: {
   readonly exit: ProtocolExitFact;
@@ -266,29 +276,38 @@ export function computeProtocolSuggestedActions(input: {
   readonly unresolvedRunIds?: readonly string[];
   readonly blindReadyToPublish?: boolean;
   readonly isBlindOrMultiAskHuman?: boolean;
+  readonly entityKind?: 'room' | 'worker' | 'legacy_v5';
 }): readonly ProtocolSuggestedAction[] {
   const { exit } = input;
   const hasUnresolved = Boolean(
     input.unresolvedRunIds &&
       input.unresolvedRunIds.some((id) => typeof id === 'string' && id.trim().length > 0),
   );
+  // V6 Worker 实例不支持房间专属 step / close 动作，仅在存在未释放 Run 时建议 release
+  if (input.entityKind === 'worker') {
+    return hasUnresolved ? Object.freeze(['release'] as const) : Object.freeze([] as const);
+  }
   if (input.caseState === 'closed') {
     return hasUnresolved ? Object.freeze(['release'] as const) : Object.freeze([] as const);
+  }
+  // 历史 V5 Case 仅支持只读、release 与 close（禁止 step），直接过滤掉房间 step 建议
+  if (input.entityKind === 'legacy_v5') {
+    return normalizeProtocolSuggestedActions(['close'], hasUnresolved);
   }
   let base: ProtocolSuggestedAction[];
 
   if (exit.class === 'converged') {
     base =
       exit.reason === 'review_approved'
-        ? ['close', 'resume:rework']
+        ? ['close', 'step:rework']
         : exit.reason === 'standby_ready'
-          ? ['resume', 'close']
-          : ['close', 'resume'];
+          ? ['step', 'close']
+          : ['close', 'step'];
   } else if (exit.class === 'fault' || exit.class === 'interrupted') {
     base =
       exit.class === 'fault' && exit.reason === 'review_incomplete'
-        ? ['resume', 'resume:review', 'close']
-        : ['resume', 'close'];
+        ? ['step', 'step:review', 'close']
+        : ['step', 'close'];
   } else {
     // needs_ruling
     const r = exit.reason;
@@ -306,25 +325,25 @@ export function computeProtocolSuggestedActions(input: {
         (exit.anchor.askerMemberIds !== undefined && exit.anchor.askerMemberIds.length > 1));
 
     if (r === 'write_delivery_unverified') {
-      base = ['resume:retry', 'close'];
+      base = ['step:retry', 'close'];
     } else if (isReworkAmbiguity || isMultiOrBlindAsk) {
-      base = ['resume:rework', 'resume:review', 'close'];
+      base = ['step:rework', 'step:review', 'close'];
     } else if (r === 'review_incomplete') {
-      base = ['resume', 'resume:review', 'close'];
+      base = ['step', 'step:review', 'close'];
     } else if (r === 'review_unverified') {
-      base = ['resume:review', 'close'];
+      base = ['step:review', 'close'];
     } else if (r === 'invalid_action' || r === 'action_parse_incomplete') {
       if (exit.anchor.stage === 'rework') {
-        base = ['resume:rework', 'resume:review', 'close'];
+        base = ['step:rework', 'step:review', 'close'];
       } else if (exit.anchor.stage === 'review') {
-        base = ['resume:review', 'close'];
+        base = ['step:review', 'close'];
       } else {
-        base = ['resume', 'close'];
+        base = ['step', 'close'];
       }
     } else if (r === 'blind_review_pending') {
-      base = input.blindReadyToPublish === true ? ['resume:publish', 'close'] : ['resume', 'close'];
+      base = input.blindReadyToPublish === true ? ['step:publish', 'close'] : ['step', 'close'];
     } else {
-      base = ['resume', 'close'];
+      base = ['step', 'close'];
     }
   }
 
@@ -341,6 +360,7 @@ export function buildProtocolExitEnvelope(input: {
   readonly unresolvedRunIds?: readonly string[];
   readonly blindReadyToPublish?: boolean;
   readonly isBlindOrMultiAskHuman?: boolean;
+  readonly entityKind?: 'room' | 'worker' | 'legacy_v5';
 }): ProtocolExitEnvelope {
   const unresolvedRunIds = dedupeStrings(input.unresolvedRunIds) ?? Object.freeze([]);
   const suggestedActions = computeProtocolSuggestedActions({
@@ -349,6 +369,7 @@ export function buildProtocolExitEnvelope(input: {
     unresolvedRunIds,
     blindReadyToPublish: input.blindReadyToPublish,
     isBlindOrMultiAskHuman: input.isBlindOrMultiAskHuman,
+    entityKind: input.entityKind,
   });
 
   return {

@@ -300,6 +300,7 @@ export function createBoardActionHandlers(
         } else if (state.selected?.kind === 'case') {
           void detailLoader.loadCaseDetail(state.selected.id, {
             preserveErrorBanner: detailPreserveBanner,
+            silent: Boolean(opts.silent),
           });
         }
       }

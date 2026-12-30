@@ -8,13 +8,13 @@ import {
   type StoreStartCasePortInput, type StoreStartCasePortResult, type WorktreeAttachment,
 } from '@ovsr/protocol';
 import type {
-  CloseCaseInput, ReleaseRunInput, ResumeCaseInput, ResumeCaseResult,
+  CloseCaseInput, ReleaseRunInput,
   StartMultiCaseInput, StartMultiCaseResult, StoreHandle,
 } from '@ovsr/store';
 import { RunActivityTracker } from './activity-throttle.ts';
-import { cleanupClosedCaseAgySessionDirs, sanitizeEngineLogText } from './agy-session-cleanup.ts';
+import { cleanupClosedEntityAgySessionDirs, sanitizeEngineLogText } from './agy-session-cleanup.ts';
 import {
-  buildLaunchRequestForStoredRun, buildReserveInputForResumePlan,
+  buildLaunchRequestForStoredRun,
   findPreviousEffectiveFrozenDelivery, isStoredRunInReworkStage, settleMultiMemberRun,
 } from './case-engine-multi.ts';
 import {
@@ -103,7 +103,6 @@ export class CaseEngine {
   readonly #pendingWakeFlushPromises = new Set<Promise<unknown>>();
   readonly #shutdownCancelledRunIds = new Set<string>();
   readonly #lateDisposePromises = new Set<Promise<unknown>>();
-  readonly #pendingHandoverByCase = new Map<string, Set<string>>();
   #disposed = false;
 
   constructor(options: CaseEngineOptions) {
@@ -138,7 +137,7 @@ export class CaseEngine {
       drivers: this.#drivers,
       defaultWaitMs: options.peerInlineWaitMs,
       now: this.#now,
-      launchChildRun: ({ childRunId }) => this.#launchStoredRun(childRunId),
+      launchChildRun: ({ childRunId }) => this.launchStoredRun(childRunId),
       cancelChildRun: (childRunId, cause) => {
         this.#cancelRunDirectly(childRunId, cause);
       },
@@ -147,6 +146,10 @@ export class CaseEngine {
 
   get instanceId(): string {
     return this.#instanceId;
+  }
+
+  get worktreesDir(): string | undefined {
+    return this.#worktreesDir;
   }
 
   setPeerServerEndpoint(endpoint: PeerServerEndpoint): void {
@@ -268,7 +271,7 @@ export class CaseEngine {
     });
   }
 
-  #emitSegmentSignalAsync(waitId: string, caseId: string, status: 'standby' | 'completed'): void {
+  emitSegmentSignalAsync(waitId: string, caseId: string, status: 'standby' | 'completed'): void {
     const p = writeDoneSignalSafe(
       this.#signals,
       waitId,
@@ -284,7 +287,7 @@ export class CaseEngine {
     await all;
   }
 
-  #launchStoredRun(runId: string, worktreeOverride?: WorktreeAttachment): boolean {
+  launchStoredRun(runId: string, worktreeOverride?: WorktreeAttachment): boolean {
     const req = buildLaunchRequestForStoredRun({
       store: this.#store,
       runId,
@@ -301,10 +304,10 @@ export class CaseEngine {
     return true;
   }
 
-  #cleanupClosedCaseDirs(caseId: string): void {
+  cleanupClosedEntityDirs(caseId: string): void {
     if (!this.#worktreesDir) return;
     try {
-      cleanupClosedCaseAgySessionDirs({
+      cleanupClosedEntityAgySessionDirs({
         store: this.#store,
         caseId,
         worktreesDir: this.#worktreesDir,
@@ -353,39 +356,10 @@ export class CaseEngine {
     const started = this.#store.startMultiMemberCase(input);
     if (!started.replayed) {
       for (const runId of started.runIds) {
-        this.#launchStoredRun(runId, initialWorktree);
+        this.launchStoredRun(runId, initialWorktree);
       }
     }
     return started;
-  }
-
-  /** 恢复 Case：单事务原子执行控制帖、计划确认与后继 Run 预留（publish 零新 Run，其余按确认计划拉起）。 */
-  resumeCase(input: ResumeCaseInput): ResumeCaseResult & { readonly runIds?: readonly string[] } {
-    const resumed = this.#store.resumeCase({
-      ...input,
-      buildReserveInput: ({ caseId, segment, plan, directivePostId }) =>
-        buildReserveInputForResumePlan({
-          store: this.#store,
-          instanceId: this.#instanceId,
-          caseId,
-          segment,
-          plan,
-          directivePostId,
-          worktreesDir: this.#worktreesDir,
-        }),
-    });
-    if (resumed.replayed) {
-      return resumed;
-    }
-    if (resumed.plan.kind === 'publish') {
-      this.#emitSegmentSignalAsync(resumed.waitId, resumed.caseId, 'standby');
-      return { ...resumed, runIds: [] };
-    }
-    const runIds = resumed.runIds ?? [];
-    for (const runId of runIds) {
-      this.#launchStoredRun(runId);
-    }
-    return resumed;
   }
 
   launchRun(req: LaunchRunRequest): Promise<void> {
@@ -560,11 +534,10 @@ export class CaseEngine {
       worktreesDir: this.#worktreesDir,
       isStoppedDuringSettlement: () => this.#runtime.stoppedDuringSettlement.has(req.runId),
       isCaseStoppedOrFrozen: (id) => this.#runtime.frozenRuns.has(id),
-      pendingHandoverByCase: this.#pendingHandoverByCase,
-      onCaseClosed: (cid) => this.#cleanupClosedCaseDirs(cid),
+      onCaseClosed: (cid) => this.cleanupClosedEntityDirs(cid),
       enqueueRunOp: (id, op) => this.#enqueueRunOp(id, op),
       trackSignal: (p) => this.#trackSignalEmission(p),
-      launchStoredRun: (id) => this.#launchStoredRun(id),
+      launchStoredRun: (id) => this.launchStoredRun(id),
       onDiagnostic: this.#recordDiagnostic,
       faultTracker: this.#unresolvedFaults,
       settlementRetryBackoffMs: this.#settlementRetryBackoffMs,
@@ -584,7 +557,7 @@ export class CaseEngine {
       onDiagnostic: this.#recordDiagnostic,
       faultTracker: this.#unresolvedFaults,
       trackSignal: (p: Promise<unknown>) => this.#trackSignalEmission(p),
-      onCaseClosed: (cid: string) => this.#cleanupClosedCaseDirs(cid),
+      onCaseClosed: (cid: string) => this.cleanupClosedEntityDirs(cid),
       emitCommittedSignals: (settled: StoreSettlementPortResult, seg: number) =>
         this.#emitSettlementSignals(settled, seg),
     };
@@ -713,21 +686,13 @@ export class CaseEngine {
     );
   }
 
-  pauseCase(input: { readonly requestId: string; readonly caseId: string; readonly expectedRevision?: number; readonly reason?: string }): StoreCaseControlPortResult {
-    const res = this.#store.pauseCase(input);
-    if (!res.replayed) this.#emitSegmentSignalAsync(res.waitId, res.caseId, 'standby');
-    return res;
-  }
-
   closeCase(input: CloseCaseInput): StoreCaseControlPortResult & {
-    readonly acceptedVersion?: number | string;
-    readonly reviewId?: number | string;
     readonly currentV?: number;
   } {
     const res = this.#store.closeCase(input);
     if (!res.replayed) {
-      this.#cleanupClosedCaseDirs(res.caseId);
-      this.#emitSegmentSignalAsync(res.waitId, res.caseId, 'completed');
+      this.cleanupClosedEntityDirs(res.caseId);
+      this.emitSegmentSignalAsync(res.waitId, res.caseId, 'completed');
     }
     return res;
   }
@@ -746,7 +711,6 @@ export class CaseEngine {
       activeHandles: this.#runtime.activeHandles.size,
       runTasks: this.#runtime.runTasks.size,
       runQueues: this.#runQueues.size,
-      pendingHandovers: this.#pendingHandoverByCase.size,
       peerGrants: pc.grants,
       peerChildWaiters: pc.childWaiters,
       peerChildToParent: pc.childToParent,

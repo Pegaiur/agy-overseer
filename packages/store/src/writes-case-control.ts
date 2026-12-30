@@ -1,4 +1,4 @@
-// packages/store/src/writes-case-control.ts — Case 级 pause / close 控制写路径（单事务 BEGIN IMMEDIATE）
+// packages/store/src/writes-case-control.ts — Case 级 close 控制写路径（单事务 BEGIN IMMEDIATE）
 
 import {
   ContractError,
@@ -6,6 +6,8 @@ import {
   buildProtocolExitFact,
   canonicalIntent,
   classifyExitReason,
+  isActiveRunStatus,
+  isV6WorkerCaseConfig,
   normalizeExitReasonToken,
   type CaseState,
   type CaseTemplate,
@@ -17,17 +19,8 @@ import {
   runImmediateTransaction,
   type SqliteDatabaseLike,
 } from './db-types.ts';
-import { isEffectiveDeliveryPayload } from './legacy-payloads.ts';
 import { resolveLatestCaseTurnStage } from './writes-resume-context.ts';
-import { queryUnresolvedUnknownRunIds } from './writes-primitives.ts';
-
-export interface PauseCaseInput {
-  readonly requestId: string;
-  readonly caseId: string;
-  readonly expectedRevision?: number;
-  readonly reason?: string;
-  readonly now?: string;
-}
+import { releaseAllRoomWorkerLeasesInTx } from './writes-worker.ts';
 
 export interface CloseCaseInput {
   readonly requestId: string;
@@ -35,21 +28,14 @@ export interface CloseCaseInput {
   readonly expectedRevision?: number;
   readonly reason?: string;
   readonly summary?: string;
-  readonly acceptVersion?: number | string;
-  readonly reviewId?: number | string;
   readonly now?: string;
 }
 
-function replayCaseControlIfExists(
+function replayCaseCloseIfExists(
   db: SqliteDatabaseLike,
   requestId: string,
-  expectedAction: 'pause' | 'close',
   expectedIntent: string,
-): (StoreCaseControlPortResult & {
-  readonly acceptedVersion?: number | string;
-  readonly reviewId?: number | string;
-  readonly currentV?: number;
-}) | null {
+): (StoreCaseControlPortResult & { readonly currentV?: number }) | null {
   const existing = db
     .prepare(`SELECT id, case_id, segment, payload_json, receipt_json FROM posts WHERE request_id = ?`)
     .get(requestId) as
@@ -58,170 +44,35 @@ function replayCaseControlIfExists(
   if (!existing) return null;
 
   const payload = parseJsonObject(existing.payload_json);
-  if (payload['action'] !== expectedAction || payload['canonicalIntent'] !== expectedIntent) {
+  if (payload['action'] !== 'close' || payload['canonicalIntent'] !== expectedIntent) {
     throw new ContractError(
       ERROR_CODES.REQUEST_CONFLICT,
-      `request_id=${requestId} 已存在但 ${expectedAction} 意图不一致。`,
+      `request_id=${requestId} 已存在但 close 意图不一致。`,
       { reason: 'idempotency_mismatch', details: { requestId, existingCaseId: existing.case_id } },
     );
   }
   const receipt = parseJsonObject(existing.receipt_json);
   const seg = Number(receipt['segment'] ?? existing.segment);
-  const acceptedVersion =
-    typeof receipt['acceptedVersion'] === 'number' || typeof receipt['acceptedVersion'] === 'string'
-      ? receipt['acceptedVersion']
-      : undefined;
-  const reviewId =
-    typeof receipt['reviewId'] === 'number' || typeof receipt['reviewId'] === 'string'
-      ? receipt['reviewId']
-      : undefined;
   const currentV = typeof receipt['currentV'] === 'number' ? receipt['currentV'] : undefined;
   return {
     accepted: true,
     requestId,
     caseId: String(receipt['caseId'] ?? existing.case_id),
-    action: expectedAction,
-    state: (receipt['state'] as CaseState | undefined) ?? (expectedAction === 'close' ? 'closed' : 'waiting'),
+    action: 'close',
+    state: (receipt['state'] as CaseState | undefined) ?? 'closed',
     revision: Number(receipt['revision'] ?? 1),
     segment: seg,
     waitId: String(receipt['waitId'] ?? `${existing.case_id}.s${seg}`),
-    ...(acceptedVersion !== undefined ? { acceptedVersion } : {}),
-    ...(reviewId !== undefined ? { reviewId } : {}),
     ...(currentV !== undefined ? { currentV } : {}),
     replayed: true,
   };
 }
 
-/** 单事务将 Case 暂停至 waiting（支持幂等重放与 expectedRevision 校验）。 */
-export function pauseCaseTx(
-  db: SqliteDatabaseLike,
-  input: PauseCaseInput,
-): StoreCaseControlPortResult {
-  const requestId = requireNonEmptyString(input.requestId, 'requestId');
-  const caseId = requireNonEmptyString(input.caseId, 'caseId');
-  const now = input.now ?? new Date().toISOString();
-  const intentStr = canonicalIntent({ action: 'pause', caseId });
-
-  return runImmediateTransaction(db, () => {
-    const replayed = replayCaseControlIfExists(db, requestId, 'pause', intentStr);
-    if (replayed) return replayed;
-
-    const caseRow = db
-      .prepare(`SELECT id, template, config_json, state, segment, revision FROM cases WHERE id = ?`)
-      .get(caseId) as
-      | { id: string; template: CaseTemplate; config_json: string; state: CaseState; segment: number; revision: number }
-      | undefined;
-    if (!caseRow) {
-      throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`);
-    }
-    if (input.expectedRevision !== undefined && caseRow.revision !== input.expectedRevision) {
-      throw new ContractError(
-        ERROR_CODES.STALE_CONTROL,
-        `expectedRevision 不匹配：期望 ${input.expectedRevision}，当前 ${caseRow.revision}。`,
-        {
-          reason: 'revision_mismatch',
-          details: { expectedRevision: input.expectedRevision, actualRevision: caseRow.revision },
-        },
-      );
-    }
-    if (caseRow.state === 'closed') {
-      throw new ContractError(ERROR_CODES.STALE_CONTROL, `Case ${caseId} 已关闭，无法暂停。`, {
-        reason: 'case_already_closed',
-      });
-    }
-
-    // 保留 Wave 1 single 模板的在途 Run 护栏；多成员模板遵循 §4.1（非 closed 允许直接暂停，不主动杀进程）
-    if (caseRow.template === 'single') {
-      const activeRuns = db
-        .prepare(
-          `SELECT id FROM runs WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')`,
-        )
-        .all(caseId) as Array<{ id: string }>;
-      if (activeRuns.length > 0) {
-        throw new ContractError(
-          ERROR_CODES.STALE_CONTROL,
-          `Case ${caseId} 仍有活跃运行未结束，禁止直接暂停；请先执行 stop。`,
-          {
-            reason: 'case_has_active_runs',
-            details: { conflictingRunIds: activeRuns.map((r) => r.id) },
-          },
-        );
-      }
-    }
-
-    const reason =
-      input.reason === undefined
-        ? 'manual_pause'
-        : normalizeExitReasonToken(input.reason, 'paused');
-    const nextRevision = caseRow.revision + 1;
-    const realTurn = resolveLatestCaseTurnStage(
-      db,
-      caseId,
-      caseRow.segment,
-      caseRow.template,
-      parseJsonObject(caseRow.config_json),
-    );
-    const protocolExit = buildProtocolExitFact({
-      class: 'interrupted',
-      reason,
-      anchor: {
-        stage: realTurn.stage,
-        ...(realTurn.cycle !== undefined ? { cycle: realTurn.cycle } : {}),
-      },
-    });
-
-    db.prepare(
-      `UPDATE cases SET state = 'waiting', reason = ?, revision = ?, updated_at = ? WHERE id = ?`,
-    ).run(reason, nextRevision, now, caseId);
-
-    const waitId = `${caseId}.s${caseRow.segment}`;
-    const receipt = {
-      accepted: true as const,
-      requestId,
-      caseId,
-      action: 'pause' as const,
-      state: 'waiting' as const,
-      revision: nextRevision,
-      segment: caseRow.segment,
-      waitId,
-      reason,
-      exit: protocolExit,
-    };
-    const payload = {
-      action: 'pause',
-      canonicalIntent: intentStr,
-      reason,
-      exit: protocolExit,
-    };
-
-    db.prepare(
-      `INSERT INTO posts (
-         case_id, segment, kind, from_member, to_members_json,
-         ref_post_id, source_run_id, request_id, payload_json, receipt_json, created_at
-       ) VALUES (?, ?, 'control', NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
-    ).run(caseId, caseRow.segment, requestId, JSON.stringify(payload), JSON.stringify(receipt), now);
-
-    return {
-      accepted: true,
-      requestId,
-      caseId,
-      action: 'pause',
-      state: 'waiting',
-      revision: nextRevision,
-      segment: caseRow.segment,
-      waitId,
-      replayed: false,
-    };
-  });
-}
-
-/** 单事务关闭 Case（single 有在途 Run 时拒绝闭案；全模板均须无未释放 unknown 占位；关闭时释放空闲 owner_case_id）。 */
+/** 单事务关闭 Case（全房统一零 released_at IS NULL 核查、归还借入持久 Worker 租约、清空闲 owner_case_id，兼容 V6 Room 与历史 V5 Case）。 */
 export function closeCaseTx(
   db: SqliteDatabaseLike,
   input: CloseCaseInput,
 ): StoreCaseControlPortResult & {
-  readonly acceptedVersion?: number | string;
-  readonly reviewId?: number | string;
   readonly currentV?: number;
 } {
   const requestId = requireNonEmptyString(input.requestId, 'requestId');
@@ -231,12 +82,10 @@ export function closeCaseTx(
     action: 'close',
     caseId,
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
-    ...(input.acceptVersion !== undefined ? { acceptVersion: input.acceptVersion } : {}),
-    ...(input.reviewId !== undefined ? { reviewId: input.reviewId } : {}),
   });
 
   return runImmediateTransaction(db, () => {
-    const replayed = replayCaseControlIfExists(db, requestId, 'close', intentStr);
+    const replayed = replayCaseCloseIfExists(db, requestId, intentStr);
     if (replayed) return replayed;
 
     const caseRow = db
@@ -244,6 +93,21 @@ export function closeCaseTx(
       .get(caseId) as { id: string; template: CaseTemplate; config_json: string; state: CaseState; segment: number; revision: number; current_v: number } | undefined;
     if (!caseRow) {
       throw new ContractError(ERROR_CODES.NOT_FOUND, `找不到 Case：${caseId}`);
+    }
+    const caseConfig = parseJsonObject(caseRow.config_json);
+    const rawV6 = caseConfig['v6'];
+    const isV6Worker =
+      isV6WorkerCaseConfig(caseConfig) ||
+      (rawV6 !== null &&
+        typeof rawV6 === 'object' &&
+        !Array.isArray(rawV6) &&
+        (rawV6 as Record<string, unknown>)['kind'] === 'worker');
+    if (isV6Worker) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        `目标 ${caseId} 为 V6 Worker 实例，请改用 retire（retireWorkerTx）执行退役，禁止调用 closeCase。`,
+        { reason: 'use_retire_for_worker', details: { workerId: caseId } },
+      );
     }
     if (input.expectedRevision !== undefined && caseRow.revision !== input.expectedRevision) {
       throw new ContractError(
@@ -261,110 +125,53 @@ export function closeCaseTx(
       });
     }
 
-    // 保留 Wave 1 single 模板的在途 Run 护栏；多成员模板遵循 §4.1（非 closed 允许直接关闭，不主动杀进程）
-    if (caseRow.template === 'single') {
-      const activeRuns = db
-        .prepare(
-          `SELECT id FROM runs WHERE case_id = ? AND status IN ('starting', 'running', 'stopping')`,
-        )
-        .all(caseId) as Array<{ id: string }>;
-      if (activeRuns.length > 0) {
+    // 全房统一物理占用核查（彻底封堵 case-78df606f：覆盖在途与未释放 unknown 及历史异常未释放孤儿）
+    const unreleasedRuns = db
+      .prepare(
+        `SELECT id, status, member_id
+         FROM runs
+         WHERE case_id = ? AND released_at IS NULL
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(caseId) as Array<{ id: string; status: string; member_id: string }>;
+
+    if (unreleasedRuns.length > 0) {
+      const activeRunIds = unreleasedRuns
+        .filter((r) => isActiveRunStatus(r.status))
+        .map((r) => r.id);
+      const unresolvedRunIds = unreleasedRuns
+        .filter((r) => !isActiveRunStatus(r.status))
+        .map((r) => r.id);
+      if (activeRunIds.length > 0) {
         throw new ContractError(
-          ERROR_CODES.STALE_CONTROL,
-          `Case ${caseId} 仍有活跃运行未结束，禁止直接关闭；请先停止。`,
+          ERROR_CODES.BUSY,
+          `Case ${caseId} 仍有活跃运行未结束，禁止直接关闭；请先停止并等待停稳。`,
           {
             reason: 'case_has_active_runs',
-            details: { conflictingRunIds: activeRuns.map((r) => r.id) },
+            details: {
+              reason: 'case_has_active_runs',
+              conflictingRunIds: activeRunIds,
+              next: 'wait',
+              ...(unresolvedRunIds.length > 0 ? { unresolvedRunIds } : {}),
+            },
           },
         );
       }
-    }
-
-    const unresolvedRunIds = queryUnresolvedUnknownRunIds(db, caseId);
-    if (unresolvedRunIds.length > 0) {
       throw new ContractError(
         ERROR_CODES.STALE_CONTROL,
-        `Case ${caseId} 存在未释放的 unknown 运行占位，必须先显式 release。`,
+        `Case ${caseId} 存在未释放的运行占位（unknown 或遗留未释放行），必须先显式 release。`,
         {
           reason: 'unresolved_runs',
-          details: { unresolvedRunIds },
+          details: {
+            reason: 'unresolved_runs',
+            unresolvedRunIds,
+            next: 'release',
+          },
         },
       );
     }
 
-    // 校验 acceptVersion 与 reviewId（外部已去敌手硬锁，不再因盲审阻断闭案；仅同案有效 delivery Post 更新 currentV，Run 引用不改 V）
-    let nextCurrentV = caseRow.current_v;
-    let acceptedVersion: number | string | undefined;
-    if (input.acceptVersion !== undefined) {
-      if (typeof input.acceptVersion === 'number') {
-        if (!Number.isSafeInteger(input.acceptVersion) || input.acceptVersion < 1) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'acceptVersion 若为数字必须为正安全整数。');
-        }
-        const postRow = db
-          .prepare(
-            `SELECT p.id, p.kind, p.payload_json, r.status AS run_status
-             FROM posts p
-             LEFT JOIN runs r ON r.id = p.source_run_id
-             WHERE p.id = ? AND p.case_id = ?`,
-          )
-          .get(input.acceptVersion, caseId) as
-          | { id: number; kind: string; payload_json: string; run_status: string | null }
-          | undefined;
-        const postPayload = postRow ? parseJsonObject(postRow.payload_json) : {};
-        const isEffectiveDelivery =
-          postRow != null &&
-          postRow.kind === 'delivery' &&
-          isEffectiveDeliveryPayload(postPayload) &&
-          (postRow.run_status === null || postRow.run_status === 'completed');
-        if (!isEffectiveDelivery) {
-          throw new ContractError(
-            ERROR_CODES.INVALID_INPUT,
-            `acceptVersion=${input.acceptVersion} 不是同案有效 completed delivery 帖（拒绝采纳无效或失败归档交付）。`,
-            { reason: 'invalid_accept_version' },
-          );
-        }
-        nextCurrentV = postRow.id;
-        acceptedVersion = postRow.id;
-      } else if (typeof input.acceptVersion === 'string' && input.acceptVersion.trim().length > 0) {
-        const refRunId = input.acceptVersion.trim();
-        const runRow = db
-          .prepare(`SELECT id FROM runs WHERE id = ? AND case_id = ?`)
-          .get(refRunId, caseId) as { id: string } | undefined;
-        if (!runRow) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, `acceptVersion=${refRunId} 不属于当前 Case。`, {
-            reason: 'invalid_accept_version',
-          });
-        }
-        // Run 引用不改 currentV
-        acceptedVersion = refRunId;
-      } else {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'acceptVersion 必须为正整数 Post ID 或非空 Run ID。');
-      }
-    }
-
-    let reviewId: number | string | undefined;
-    if (input.reviewId !== undefined) {
-      if (typeof input.reviewId === 'number') {
-        if (!Number.isSafeInteger(input.reviewId) || input.reviewId < 1) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reviewId 若为数字必须为正安全整数。');
-        }
-        const revPost = db.prepare(`SELECT id FROM posts WHERE id = ? AND case_id = ?`).get(input.reviewId, caseId);
-        if (!revPost) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, `reviewId=${input.reviewId} 不属于当前 Case。`);
-        }
-        reviewId = input.reviewId;
-      } else if (typeof input.reviewId === 'string' && input.reviewId.trim().length > 0) {
-        const revRunId = input.reviewId.trim();
-        const revRun = db.prepare(`SELECT id FROM runs WHERE id = ? AND case_id = ?`).get(revRunId, caseId);
-        if (!revRun) {
-          throw new ContractError(ERROR_CODES.INVALID_INPUT, `reviewId=${revRunId} 不属于当前 Case。`);
-        }
-        reviewId = revRunId;
-      } else {
-        throw new ContractError(ERROR_CODES.INVALID_INPUT, 'reviewId 必须为正整数 Post ID 或非空 Run ID。');
-      }
-    }
-
+    const nextCurrentV = caseRow.current_v;
     const reason = normalizeExitReasonToken(input.reason ?? 'manual_close', 'manual_close');
     const nextRevision = caseRow.revision + 1;
     const exitClass = classifyExitReason(reason, true);
@@ -381,7 +188,6 @@ export function closeCaseTx(
       anchor: {
         stage: realTurn.stage,
         ...(realTurn.cycle !== undefined ? { cycle: realTurn.cycle } : {}),
-        ...(typeof acceptedVersion === 'number' ? { deliveryPostId: acceptedVersion } : {}),
       },
     });
 
@@ -390,6 +196,9 @@ export function closeCaseTx(
        SET state = 'closed', reason = ?, revision = ?, current_v = ?, updated_at = ?, closed_at = ?
        WHERE id = ?`,
     ).run(reason, nextRevision, nextCurrentV, now, now, caseId);
+
+    // 原子归还本房全部借入持久 Worker 的 0..1 租约（不删除其 AGY 目录，保留 participatedCaseIds）
+    releaseAllRoomWorkerLeasesInTx(db, caseId, now);
 
     db.prepare(
       `UPDATE workspaces
@@ -411,8 +220,6 @@ export function closeCaseTx(
       exit: protocolExit,
       currentV: nextCurrentV,
       ...(input.summary ? { summary: input.summary } : {}),
-      ...(acceptedVersion !== undefined ? { acceptedVersion } : {}),
-      ...(reviewId !== undefined ? { reviewId } : {}),
     };
     const payload = {
       action: 'close',
@@ -420,8 +227,6 @@ export function closeCaseTx(
       reason,
       exit: protocolExit,
       ...(input.summary ? { summary: input.summary } : {}),
-      ...(acceptedVersion !== undefined ? { acceptedVersion } : {}),
-      ...(reviewId !== undefined ? { reviewId } : {}),
     };
 
     db.prepare(
@@ -440,8 +245,6 @@ export function closeCaseTx(
       revision: nextRevision,
       segment: caseRow.segment,
       waitId,
-      ...(acceptedVersion !== undefined ? { acceptedVersion } : {}),
-      ...(reviewId !== undefined ? { reviewId } : {}),
       currentV: nextCurrentV,
       replayed: false,
     };
