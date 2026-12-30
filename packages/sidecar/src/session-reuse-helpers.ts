@@ -5,6 +5,7 @@ import {
   CODEX_ADAPTER_ID,
   compileRunTurnSpec,
   decodeCodexSandboxValue,
+  isConfigModeDecision,
   isEphemeralRun,
   isMemberEligibleForInitialCaseThread,
   normalizeCodexSandboxMode,
@@ -228,7 +229,32 @@ export function checkPriorObservedPolicyDrift(params: {
       nonEmpty(configObservedObj?.['mode']) ??
       nonEmpty(modeDiag?.['observed']);
     const modeDiagStatus = nonEmpty(modeDiag?.['status']);
+    const rawDecision = modeDiag?.['decision'];
+    const modeDecision = isConfigModeDecision(rawDecision) ? rawDecision : null;
+    const runtimeDrifted = modeDiag?.['runtimeDrifted'] === true;
     const effectiveMode = nonEmpty(params.effectiveMode) ?? 'auto';
+
+    // 1. 协商落定后运行期出现真实模式漂移，无论原决策为何均强制冷启
+    if (runtimeDrifted) {
+      return 'observed_policy_drift';
+    }
+
+    // 2. 存在新结构化决策字段时严格按三事实裁决（不以最终 observed === requested 掩盖 rpc_failed，
+    //    亦不以运行期刷新/清空后的最终展示列表否定协商期已确证的 readonly_option_unsupported）
+    if (modeDecision !== null) {
+      if (modeDecision === 'rpc_failed' || modeDecision === 'observed_mismatch') {
+        return 'observed_policy_drift';
+      }
+      if (modeDecision === 'readonly_skipped' || modeDecision === 'readonly_option_unsupported') {
+        return params.prior.access === 'read' && params.access === 'read'
+          ? null
+          : 'observed_policy_drift';
+      }
+    }
+
+    // 3. 历史旧行（缺 decision）双向兼容与 applied/option_missing 常规比对：
+    //    - 无失配证据旧行绝不因缺新字段而被单独判为漂移；
+    //    - 存在实际失配证据旧行绝不获只读豁免，继续冷启落 observed_policy_drift。
     if (priorObservedMode !== null && priorObservedMode !== effectiveMode) {
       return 'observed_policy_drift';
     }

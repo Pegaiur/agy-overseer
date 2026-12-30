@@ -6,12 +6,15 @@ import {
   CONFIG_DIAGNOSTICS_MAX_ALLOWED_VALUES,
   CONFIG_DIAGNOSTICS_MAX_VALUE_CHARS,
   clipAllowedValuesForDisplay,
+  isConfigModeDecision,
   isConfigVerificationStatus,
   isHermesGatewayState,
   sanitizeRunLiveness,
 } from '@ovsr/protocol';
 import {
+  applyAcpSessionConfig,
   applyObservedConfigUpdate,
+  assertAcpWriteModeReady,
   buildAcpConfigDiagnosticsSnapshot,
   buildAcpSessionBinding,
   buildCodexCurrentBinding,
@@ -21,8 +24,11 @@ import {
   detectHermesGatewayEvidence,
   mergeCodexObservedFromPayload,
   mergeHermesGatewayState,
+  type AcpTransport,
   type CodexObservedState,
 } from '@ovsr/drivers';
+import { projectRunWaitItem } from '@ovsr/mcp';
+import { extractRunObservabilitySummary } from '../../../packages/store/src/queries-row-mappers.ts';
 
 test('protocol/driver-policy：allowedValues 展示裁剪 32×64、RunLiveness 白名单过滤与枚举守卫', () => {
   // 1. 超过 32 项且含超 64 字符、控制字符与重复项
@@ -79,6 +85,15 @@ test('protocol/driver-policy：allowedValues 展示裁剪 32×64、RunLiveness �
   assert.equal(isHermesGatewayState('confirmedActive'), true);
   assert.equal(isHermesGatewayState('activityUnknown'), true);
   assert.equal(isHermesGatewayState('active'), false);
+
+  assert.equal(isConfigModeDecision('applied'), true);
+  assert.equal(isConfigModeDecision('readonly_skipped'), true);
+  assert.equal(isConfigModeDecision('readonly_option_unsupported'), true);
+  assert.equal(isConfigModeDecision('option_missing'), true);
+  assert.equal(isConfigModeDecision('rpc_failed'), true);
+  assert.equal(isConfigModeDecision('observed_mismatch'), true);
+  assert.equal(isConfigModeDecision('host_default_preserved'), false);
+  assert.equal(isConfigModeDecision('unknown'), false);
 });
 
 test('Codex 对象态 sandbox 解码兼容字符串/null 且严禁落盘 writableRoots 绝对路径', () => {
@@ -301,4 +316,458 @@ test('Wave 2（B2 回归）：ACP 平铺更新后紧接 configOptions 数组更�
   const diag = buildAcpConfigDiagnosticsSnapshot({ sessionState: state });
   assert.equal(diag?.effort?.observed, 'low');
   assert.equal(diag?.effort?.status, 'mismatch');
+});
+
+test('Wave 2：acp-session/acp-policy 三事实解耦、32 项裁剪隔离与对外投影白名单零泄漏', async () => {
+  const makeMockTransport = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      opts?: { readonly onResponse?: (raw: unknown) => void },
+    ) => Promise<unknown>,
+  ): AcpTransport =>
+    ({
+      request: async <T>(
+        method: string,
+        params: Record<string, unknown>,
+        opts?: { readonly onResponse?: (raw: unknown) => void },
+      ): Promise<T> => (await handler(method, params, opts)) as T,
+    }) as unknown as AcpTransport;
+
+  // 1. readonly_skipped：精确匹配选项值时诚实报 status='mismatch'，混合大小写仍忽略大小写跳过且不发 RPC，运行期改离后再回退仍永久锁存 runtimeDrifted=true
+  const skipState = createAcpSessionState();
+  skipState.sessionId = 's-skip';
+  skipState.configOptions = [
+    {
+      id: 'mode',
+      currentValue: 'default',
+      options: [{ value: 'default' }, { value: 'plan' }, { value: 'accept-edits' }],
+    },
+  ];
+  skipState.configObserved['mode'] = 'default';
+  let skipRpcCount = 0;
+  await applyAcpSessionConfig(
+    makeMockTransport(async () => {
+      skipRpcCount += 1;
+      return {};
+    }),
+    skipState,
+    { mode: 'accept-edits', skipModeConfig: true, readonlyModePolicy: true },
+  );
+  assert.equal(skipRpcCount, 0);
+  assert.deepEqual(buildAcpConfigDiagnosticsSnapshot({ sessionState: skipState })?.mode, {
+    requested: 'accept-edits',
+    observed: 'default',
+    status: 'mismatch',
+    allowedValues: ['default', 'plan', 'accept-edits'],
+    decision: 'readonly_skipped',
+    runtimeDrifted: false,
+  });
+  applyObservedConfigUpdate(skipState, { configId: 'mode', value: 'default' });
+  assert.equal(skipState.modeRuntimeDrifted, false);
+  applyObservedConfigUpdate(skipState, { configId: 'mode', value: 'auto' });
+  applyObservedConfigUpdate(skipState, { configId: 'mode', value: 'default' });
+  assert.equal(buildAcpConfigDiagnosticsSnapshot({ sessionState: skipState })?.mode?.runtimeDrifted, true);
+  assert.equal(buildAcpConfigDiagnosticsSnapshot({ sessionState: skipState })?.mode?.decision, 'readonly_skipped');
+
+  const mixedCaseSkipState = createAcpSessionState();
+  mixedCaseSkipState.sessionId = 's-skip-mixed';
+  mixedCaseSkipState.configOptions = [
+    {
+      id: 'mode',
+      currentValue: 'default',
+      options: [{ value: 'default' }, { value: 'plan' }, { value: 'accept-edits' }],
+    },
+  ];
+  mixedCaseSkipState.configObserved['mode'] = 'default';
+  await applyAcpSessionConfig(
+    makeMockTransport(async () => {
+      skipRpcCount += 1;
+      return {};
+    }),
+    mixedCaseSkipState,
+    { mode: 'Accept-Edits', skipModeConfig: true, readonlyModePolicy: true },
+  );
+  assert.equal(skipRpcCount, 0);
+  assert.deepEqual(buildAcpConfigDiagnosticsSnapshot({ sessionState: mixedCaseSkipState })?.mode, {
+    requested: 'Accept-Edits',
+    observed: 'default',
+    status: 'unsupported',
+    allowedValues: ['default', 'plan', 'accept-edits'],
+    decision: 'readonly_skipped',
+    runtimeDrifted: false,
+  });
+
+  // 2. 完整未截断 36 项列表判定：第 35 项命中并实际下发（applied），不存在的 auto 判定 readonly_option_unsupported 且展示裁剪 32 项
+  const modes36 = Array.from({ length: 36 }, (_, i) => ({ value: `mode-${i + 1}` }));
+  const hit35State = createAcpSessionState();
+  hit35State.sessionId = 's-35';
+  hit35State.configOptions = [{ id: 'mode', currentValue: 'mode-1', options: modes36 }];
+  hit35State.configObserved['mode'] = 'mode-1';
+  let hit35Rpc = 0;
+  await applyAcpSessionConfig(
+    makeMockTransport(async (_m, p, opts) => {
+      hit35Rpc += 1;
+      const res = { configId: 'mode', value: p['value'] };
+      opts?.onResponse?.(res);
+      return res;
+    }),
+    hit35State,
+    { mode: 'mode-35', readonlyModePolicy: true },
+  );
+  assert.equal(hit35Rpc, 1);
+  const hit35Diag = buildAcpConfigDiagnosticsSnapshot({ sessionState: hit35State })?.mode;
+  assert.equal(hit35Diag?.decision, 'applied');
+  assert.equal(hit35Diag?.runtimeDrifted, false);
+  assert.equal(hit35Diag?.allowedValues?.length, 32);
+  assert.equal(hit35Diag?.allowedValuesTruncated, true);
+  assert.equal(hit35Diag?.allowedValuesTotal, 36);
+
+  const unsupState = createAcpSessionState();
+  unsupState.sessionId = 's-unsup';
+  unsupState.configOptions = [{ id: 'mode', currentValue: 'mode-1', options: modes36 }];
+  unsupState.configObserved['mode'] = 'mode-1';
+  let unsupRpc = 0;
+  await applyAcpSessionConfig(
+    makeMockTransport(async () => {
+      unsupRpc += 1;
+      return {};
+    }),
+    unsupState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  assert.equal(unsupRpc, 0);
+  const unsupDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: unsupState })?.mode;
+  assert.equal(unsupDiag?.decision, 'readonly_option_unsupported');
+  assert.equal(unsupDiag?.runtimeDrifted, false);
+  assert.equal(unsupDiag?.status, 'unsupported');
+  assert.equal(unsupDiag?.allowedValues?.length, 32);
+  assert.equal(unsupDiag?.allowedValuesTruncated, true);
+  assert.equal(unsupDiag?.allowedValuesTotal, 36);
+
+  // 3. option_missing / rpc_failed（终值巧合匹配绝不掩盖）/ observed_mismatch
+  const missingState = createAcpSessionState();
+  missingState.sessionId = 's-missing';
+  await applyAcpSessionConfig(makeMockTransport(async () => ({})), missingState, {
+    mode: 'auto',
+    readonlyModePolicy: true,
+  });
+  assert.equal(buildAcpConfigDiagnosticsSnapshot({ sessionState: missingState })?.mode?.decision, 'option_missing');
+
+  const rpcFailState = createAcpSessionState();
+  rpcFailState.sessionId = 's-rpc-fail';
+  rpcFailState.configOptions = [
+    { id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }, { value: 'default' }] },
+  ];
+  rpcFailState.configObserved['mode'] = 'auto';
+  await applyAcpSessionConfig(
+    makeMockTransport(async () => {
+      throw new Error('rpc boom');
+    }),
+    rpcFailState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  const rpcFailDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: rpcFailState })?.mode;
+  assert.equal(rpcFailDiag?.status, 'confirmed');
+  assert.equal(rpcFailDiag?.decision, 'rpc_failed');
+  assert.equal(rpcFailDiag?.runtimeDrifted, false);
+  applyObservedConfigUpdate(rpcFailState, { configId: 'mode', value: 'default' });
+  applyObservedConfigUpdate(rpcFailState, { configId: 'mode', value: 'auto' });
+  assert.equal(buildAcpConfigDiagnosticsSnapshot({ sessionState: rpcFailState })?.mode?.decision, 'rpc_failed');
+  assert.equal(buildAcpConfigDiagnosticsSnapshot({ sessionState: rpcFailState })?.mode?.runtimeDrifted, true);
+
+  const mismatchState = createAcpSessionState();
+  mismatchState.sessionId = 's-mismatch';
+  mismatchState.configOptions = [
+    { id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }, { value: 'default' }] },
+  ];
+  await applyAcpSessionConfig(
+    makeMockTransport(async (_m, _p, opts) => {
+      const res = { configId: 'mode', value: 'default' };
+      opts?.onResponse?.(res);
+      return res;
+    }),
+    mismatchState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  const mismatchDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: mismatchState })?.mode;
+  assert.equal(mismatchDiag?.status, 'mismatch');
+  assert.equal(mismatchDiag?.decision, 'observed_mismatch');
+  assert.equal(mismatchDiag?.runtimeDrifted, false);
+
+  // 4. applied 且基线为 null（回包空对象 {}）：运行期确认请求值不漂移，偏离请求值才漂移
+  const emptyAckState = createAcpSessionState();
+  emptyAckState.sessionId = 's-empty-ack';
+  emptyAckState.configOptions = [{ id: 'mode', options: [{ value: 'auto' }, { value: 'default' }] }];
+  await applyAcpSessionConfig(makeMockTransport(async () => ({})), emptyAckState, {
+    mode: 'auto',
+    readonlyModePolicy: true,
+  });
+  assert.equal(emptyAckState.modeDecision, 'applied');
+  applyObservedConfigUpdate(emptyAckState, { configOptions: [{ id: 'mode', currentValue: 'auto' }] });
+  assert.equal(emptyAckState.modeRuntimeDrifted, false);
+  applyObservedConfigUpdate(emptyAckState, { configOptions: [{ id: 'mode', currentValue: 'default' }] });
+  assert.equal(emptyAckState.modeRuntimeDrifted, true);
+
+  // 5. 对外紧凑投影白名单零泄漏：queries-row-mappers 与 wait-projection 严禁透出 decision / runtimeDrifted
+  const internalBinding = {
+    configDiagnostics: {
+      mode: {
+        requested: 'accept-edits',
+        observed: 'default',
+        status: 'mismatch' as const,
+        allowedValues: ['default', 'plan', 'accept-edits'],
+        decision: 'readonly_skipped' as const,
+        runtimeDrifted: true,
+      },
+    },
+  };
+  const storeObs = extractRunObservabilitySummary({ binding_json: JSON.stringify(internalBinding) });
+  assert.ok(storeObs.configDiagnostics?.mode);
+  assert.equal('decision' in storeObs.configDiagnostics.mode, false);
+  assert.equal('runtimeDrifted' in storeObs.configDiagnostics.mode, false);
+
+  const waitItem = projectRunWaitItem({
+    ref: 'run-proj-1',
+    runId: 'run-proj-1',
+    isFinalVerify: false,
+    outcome: {
+      ok: true,
+      data: {
+        runId: 'run-proj-1',
+        caseId: 'case-proj-1',
+        segment: 1,
+        memberId: 'm1',
+        adapter: 'agy-acp',
+        purpose: 'review',
+        access: 'read',
+        status: 'completed',
+        reason: 'end_turn',
+        isUnresolvedUnknown: false,
+        configDiagnostics: internalBinding.configDiagnostics,
+      } as Parameters<typeof projectRunWaitItem>[0]['outcome'] extends { ok: true; data: infer T } ? T : never,
+    },
+  });
+  assert.equal(waitItem.state, 'settled');
+  if (waitItem.state === 'settled') {
+    assert.ok(waitItem.configDiagnostics?.mode);
+    assert.equal('decision' in waitItem.configDiagnostics.mode, false);
+    assert.equal('runtimeDrifted' in waitItem.configDiagnostics.mode, false);
+  }
+});
+
+test('Wave 2（返工 #738）：同步 onResponse 防同批通知掩盖失配/漂移，且列表刷新未切模式保留 readonly_option_unsupported', async () => {
+  const makeChunkTransport = (
+    state: ReturnType<typeof createAcpSessionState>,
+    echoValue: string,
+    sameChunkUpdates: readonly Record<string, unknown>[],
+  ): AcpTransport =>
+    ({
+      request: async <T>(
+        _method: string,
+        _params: Record<string, unknown>,
+        opts?: { readonly onResponse?: (raw: unknown) => void },
+      ): Promise<T> => {
+        const res = { configId: 'mode', value: echoValue };
+        // 严格模拟 JsonRpcTransport：先同步调用 onResponse，再同步派发同 stdout 数据块后续通知，最后才恢复 await
+        opts?.onResponse?.(res);
+        for (const update of sameChunkUpdates) {
+          applyObservedConfigUpdate(state, update);
+        }
+        return res as T;
+      },
+    }) as unknown as AcpTransport;
+
+  // 1. 回包 default + 同批通知 auto：保留 observed_mismatch 与 runtimeDrifted=true，且写轮启前阻断 mode_unsupported
+  const roMaskState = createAcpSessionState();
+  roMaskState.sessionId = 's-ro-mask';
+  roMaskState.configOptions = [{ id: 'mode', currentValue: 'default', options: [{ value: 'auto' }, { value: 'default' }] }];
+  await applyAcpSessionConfig(
+    makeChunkTransport(roMaskState, 'default', [{ configId: 'mode', currentValue: 'auto' }]),
+    roMaskState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  const roMaskDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: roMaskState })?.mode;
+  assert.equal(roMaskDiag?.decision, 'observed_mismatch');
+  assert.equal(roMaskDiag?.runtimeDrifted, true);
+  assert.equal(roMaskDiag?.status, 'confirmed');
+
+  const wrMaskState = createAcpSessionState();
+  wrMaskState.sessionId = 's-wr-mask';
+  wrMaskState.configOptions = [{ id: 'mode', currentValue: 'default', options: [{ value: 'auto' }, { value: 'default' }] }];
+  await assert.rejects(
+    () =>
+      applyAcpSessionConfig(
+        makeChunkTransport(wrMaskState, 'default', [{ configId: 'mode', currentValue: 'auto' }]),
+        wrMaskState,
+        { mode: 'auto', requireWriteModeReady: true, readonlyModePolicy: false },
+      ),
+    (err: unknown) => (err as { reason?: string }).reason === 'mode_unsupported',
+  );
+  assert.throws(
+    () => assertAcpWriteModeReady(wrMaskState, undefined, 'auto'),
+    (err: unknown) => (err as { reason?: string }).reason === 'mode_unsupported',
+  );
+
+  // 2. 相邻场景：回包 auto + 同批通知 auto -> 正常 applied、runtimeDrifted=false 且通过写校验
+  const wrOkState = createAcpSessionState();
+  wrOkState.sessionId = 's-wr-ok';
+  wrOkState.configOptions = [{ id: 'mode', currentValue: 'default', options: [{ value: 'auto' }, { value: 'default' }] }];
+  await applyAcpSessionConfig(
+    makeChunkTransport(wrOkState, 'auto', [{ configId: 'mode', currentValue: 'auto' }]),
+    wrOkState,
+    { mode: 'auto', requireWriteModeReady: true, readonlyModePolicy: false },
+  );
+  const wrOkDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: wrOkState })?.mode;
+  assert.equal(wrOkDiag?.decision, 'applied');
+  assert.equal(wrOkDiag?.runtimeDrifted, false);
+  assert.doesNotThrow(() => assertAcpWriteModeReady(wrOkState, undefined, 'auto'));
+
+  // 3. 同批 auto -> default -> auto 漂移不得遗失
+  const flapState = createAcpSessionState();
+  flapState.sessionId = 's-flap';
+  flapState.configOptions = [{ id: 'mode', currentValue: 'default', options: [{ value: 'auto' }, { value: 'default' }] }];
+  await applyAcpSessionConfig(
+    makeChunkTransport(flapState, 'auto', [
+      { configId: 'mode', currentValue: 'default' },
+      { configId: 'mode', currentValue: 'auto' },
+    ]),
+    flapState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  const flapDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: flapState })?.mode;
+  assert.equal(flapDiag?.decision, 'applied');
+  assert.equal(flapDiag?.runtimeDrifted, true);
+
+  // 4. readonly_option_unsupported 协商后运行期刷新可选列表纳入 auto 但实测仍保持 default -> status='mismatch'、decision 不变、runtimeDrifted=false
+  const refreshState = createAcpSessionState();
+  refreshState.sessionId = 's-refresh';
+  refreshState.configOptions = [
+    { id: 'mode', currentValue: 'default', options: [{ value: 'default' }, { value: 'plan' }, { value: 'accept-edits' }] },
+  ];
+  refreshState.configObserved['mode'] = 'default';
+  await applyAcpSessionConfig(
+    makeChunkTransport(refreshState, 'auto', []),
+    refreshState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  applyObservedConfigUpdate(refreshState, {
+    configId: 'mode',
+    currentValue: 'default',
+    options: [{ value: 'default' }, { value: 'plan' }, { value: 'accept-edits' }, { value: 'auto' }],
+  });
+  const refreshDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: refreshState })?.mode;
+  assert.equal(refreshDiag?.decision, 'readonly_option_unsupported');
+  assert.equal(refreshDiag?.runtimeDrifted, false);
+  assert.equal(refreshDiag?.status, 'mismatch');
+  applyObservedConfigUpdate(refreshState, { configId: 'mode', currentValue: 'auto' });
+  assert.equal(buildAcpConfigDiagnosticsSnapshot({ sessionState: refreshState })?.mode?.runtimeDrifted, true);
+});
+
+test('Wave 2（二轮返工 #743）：空成功回包 {} 不误判旧模式、RPC 错误后同批漂移保留与运行期清空 options 隔离', async () => {
+  // 1. 初始 default，写轮请求 auto，回包空对象 {}，同批随后通知确认 auto -> applied + runtimeDrifted=false 且通过写校验
+  const emptyAckWrState = createAcpSessionState();
+  emptyAckWrState.sessionId = 's-empty-wr';
+  emptyAckWrState.configOptions = [{ id: 'mode', currentValue: 'default', options: [{ value: 'auto' }, { value: 'default' }] }];
+  emptyAckWrState.configObserved['mode'] = 'default';
+  await applyAcpSessionConfig(
+    ({
+      request: async <T>(
+        _m: string,
+        _p: Record<string, unknown>,
+        opts?: { readonly onResponse?: (raw: unknown) => void },
+      ): Promise<T> => {
+        const res = {};
+        opts?.onResponse?.(res);
+        applyObservedConfigUpdate(emptyAckWrState, { configId: 'mode', currentValue: 'auto' });
+        return res as T;
+      },
+    }) as unknown as AcpTransport,
+    emptyAckWrState,
+    { mode: 'auto', requireWriteModeReady: true, readonlyModePolicy: false },
+  );
+  assert.deepEqual(buildAcpConfigDiagnosticsSnapshot({ sessionState: emptyAckWrState })?.mode, {
+    requested: 'auto',
+    observed: 'auto',
+    status: 'confirmed',
+    allowedValues: ['auto', 'default'],
+    decision: 'applied',
+    runtimeDrifted: false,
+  });
+  assert.doesNotThrow(() => assertAcpWriteModeReady(emptyAckWrState, undefined, 'auto'));
+
+  // 2. 初始 auto，设值 RPC 返回错误，同批随后通知 default -> auto -> 同步保留 rpc_failed + runtimeDrifted=true
+  const rpcErrFlapState = createAcpSessionState();
+  rpcErrFlapState.sessionId = 's-rpc-err-flap';
+  rpcErrFlapState.configOptions = [{ id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }, { value: 'default' }] }];
+  rpcErrFlapState.configObserved['mode'] = 'auto';
+  await applyAcpSessionConfig(
+    ({
+      request: async <T>(
+        _m: string,
+        _p: Record<string, unknown>,
+        opts?: { readonly onErrorResponse?: (err: Error) => void },
+      ): Promise<T> => {
+        const err = new Error('mode set rejected');
+        opts?.onErrorResponse?.(err);
+        applyObservedConfigUpdate(rpcErrFlapState, { configId: 'mode', currentValue: 'default' });
+        applyObservedConfigUpdate(rpcErrFlapState, { configId: 'mode', currentValue: 'auto' });
+        throw err;
+      },
+    }) as unknown as AcpTransport,
+    rpcErrFlapState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  const rpcErrFlapDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: rpcErrFlapState })?.mode;
+  assert.equal(rpcErrFlapDiag?.decision, 'rpc_failed');
+  assert.equal(rpcErrFlapDiag?.runtimeDrifted, true);
+  assert.equal(rpcErrFlapDiag?.status, 'confirmed');
+
+  // 2b. 相邻场景：仅收到 RPC 错误且模式未动 -> rpc_failed + runtimeDrifted=false
+  const rpcErrStableState = createAcpSessionState();
+  rpcErrStableState.sessionId = 's-rpc-err-stable';
+  rpcErrStableState.configOptions = [{ id: 'mode', currentValue: 'auto', options: [{ value: 'auto' }, { value: 'default' }] }];
+  rpcErrStableState.configObserved['mode'] = 'auto';
+  await applyAcpSessionConfig(
+    ({
+      request: async <T>(
+        _m: string,
+        _p: Record<string, unknown>,
+        opts?: { readonly onErrorResponse?: (err: Error) => void },
+      ): Promise<T> => {
+        const err = new Error('mode set rejected');
+        opts?.onErrorResponse?.(err);
+        throw err;
+      },
+    }) as unknown as AcpTransport,
+    rpcErrStableState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  const rpcErrStableDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: rpcErrStableState })?.mode;
+  assert.equal(rpcErrStableDiag?.decision, 'rpc_failed');
+  assert.equal(rpcErrStableDiag?.runtimeDrifted, false);
+
+  // 3. 协商时完整列表为 [default, plan]，运行期清空 options: [] -> allowedValues 省略但协商证据 decision 仍保持 readonly_option_unsupported 且 runtimeDrifted=false
+  const clearOptsState = createAcpSessionState();
+  clearOptsState.sessionId = 's-clear-opts';
+  clearOptsState.configOptions = [{ id: 'mode', currentValue: 'default', options: [{ value: 'default' }, { value: 'plan' }] }];
+  clearOptsState.configObserved['mode'] = 'default';
+  await applyAcpSessionConfig(
+    ({
+      request: async () => {
+        throw new Error('must not call set_config_option');
+      },
+    }) as unknown as AcpTransport,
+    clearOptsState,
+    { mode: 'auto', readonlyModePolicy: true },
+  );
+  applyObservedConfigUpdate(clearOptsState, { configId: 'mode', options: [] });
+  const clearOptsDiag = buildAcpConfigDiagnosticsSnapshot({ sessionState: clearOptsState })?.mode;
+  assert.deepEqual(clearOptsDiag, {
+    requested: 'auto',
+    observed: 'default',
+    status: 'mismatch',
+    decision: 'readonly_option_unsupported',
+    runtimeDrifted: false,
+  });
 });

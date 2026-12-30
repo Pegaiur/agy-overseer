@@ -638,9 +638,12 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           const normalizedReqMode =
             typeof context.mode === 'string' ? context.mode.trim().toLowerCase() : '';
           const skipReadonlyForbiddenMode =
-            !isWriteTask && (normalizedReqMode === 'plan' || normalizedReqMode === 'default');
+            !isWriteTask &&
+            (normalizedReqMode === 'plan' ||
+              normalizedReqMode === 'default' ||
+              normalizedReqMode === 'accept-edits');
           if (!isWriteTask && !state.configWarnings.includes('readonly_policy_unverified')) {
-            // 只读任务保持只读提示边界，绝不切为 plan/default，诚实标注 readonly_policy_unverified
+            // 只读任务保持只读提示边界，绝不主动切为 plan/default/accept-edits，诚实标注 readonly_policy_unverified
             state.configWarnings.push('readonly_policy_unverified');
           }
           if (skipReadonlyForbiddenMode) {
@@ -652,11 +655,12 @@ export function createAgyAcpDriver(options: AgyAcpDriverOptions = {}): DriverAda
           await applyAcpSessionConfig(transport, state, {
             model: context.model,
             thoughtLevel: context.thoughtLevel,
-            mode: skipReadonlyForbiddenMode ? undefined : context.mode,
+            mode: context.mode,
             timeoutMs: options.rpcTimeoutMs,
             requireModelReady: true,
             requireWriteModeReady: isWriteTask,
             skipModeConfig: skipReadonlyForbiddenMode,
+            readonlyModePolicy: !isWriteTask,
           });
         },
 

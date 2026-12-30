@@ -4,6 +4,7 @@ import {
   OVERSEER_VERSION,
   clipAllowedValuesForDisplay,
   type AcpConfigSnapshot,
+  type ConfigModeDecision,
 } from '@ovsr/protocol';
 import type { AcpTransport } from './acp-transport.ts';
 
@@ -31,6 +32,14 @@ export interface AcpSessionState {
   readonly configRequested: Record<string, string | null | undefined>;
   readonly configObserved: Record<string, string | null | undefined>;
   readonly configWarnings: string[];
+  /** 模式协商期结构化决策（独立于最终 observed 诊断）。 */
+  modeDecision?: ConfigModeDecision;
+  /** 模式协商落定时的基线 observed.mode（用于判定运行期是否改离基线）。 */
+  modeBaselineObserved?: string | null;
+  /** 是否已完成模式协商并锁存基线。 */
+  modeNegotiationSettled: boolean;
+  /** 协商落定后运行期 config_option_update 是否将 observed.mode 改离基线（一经置 true 永不复位）。 */
+  modeRuntimeDrifted: boolean;
 }
 
 export class AcpSessionError extends Error {
@@ -55,6 +64,10 @@ export function createAcpSessionState(): AcpSessionState {
     configRequested: {},
     configObserved: {},
     configWarnings: [],
+    modeDecision: undefined,
+    modeBaselineObserved: undefined,
+    modeNegotiationSettled: false,
+    modeRuntimeDrifted: false,
   };
 }
 
@@ -123,6 +136,22 @@ const CONFIG_KEY_ALIASES: Readonly<Record<'model' | 'thought_level' | 'mode', re
   mode: ['mode', 'approval_mode', 'edit_approval_policy'],
 };
 
+function extractEchoedModeFromSetResult(raw: unknown, targetOptionId: string): string | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  if (Array.isArray(rec['configOptions'])) {
+    const incoming = normalizeConfigOptions(rec['configOptions']);
+    const exact = incoming.find((opt) => opt.id === targetOptionId);
+    const matched = exact ?? findMatchingOption(incoming, 'mode');
+    return matched ? (nonEmptyString(matched.currentValue ?? matched.value) ?? null) : null;
+  }
+  const returnedId = nonEmptyString(rec['configId']) ?? nonEmptyString(rec['id']);
+  if (returnedId !== null && returnedId !== targetOptionId) {
+    return null;
+  }
+  return nonEmptyString(rec['currentValue']) ?? nonEmptyString(rec['value']);
+}
+
 function findMatchingOption(
   options: readonly AcpConfigOption[],
   key: 'model' | 'thought_level' | 'mode',
@@ -169,6 +198,28 @@ function mergeConfigOptionsById(
   return { merged, updated };
 }
 
+function recordRuntimeModeObservation(state: AcpSessionState, nextMode: string): void {
+  if (!state.modeNegotiationSettled || state.modeRuntimeDrifted) return;
+  const baseline = state.modeBaselineObserved ?? null;
+  if (state.modeDecision === 'applied' && baseline === null) {
+    const reqMode = nonEmptyString(state.configRequested['mode']);
+    if (reqMode !== null && nextMode !== reqMode) {
+      state.modeRuntimeDrifted = true;
+    }
+    return;
+  }
+  if (nextMode !== baseline) {
+    state.modeRuntimeDrifted = true;
+    return;
+  }
+  if (state.modeDecision === 'applied') {
+    const reqMode = nonEmptyString(state.configRequested['mode']);
+    if (reqMode !== null && nextMode !== reqMode) {
+      state.modeRuntimeDrifted = true;
+    }
+  }
+}
+
 function applyObservedValuesFromOptions(
   state: AcpSessionState,
   options: readonly AcpConfigOption[],
@@ -181,6 +232,9 @@ function applyObservedValuesFromOptions(
       state.configObserved[key] = val;
       if (key === 'thought_level') {
         state.configObserved['effort'] = val;
+      }
+      if (key === 'mode') {
+        recordRuntimeModeObservation(state, val);
       }
     }
   }
@@ -246,6 +300,9 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
       if (key === 'thought_level') {
         state.configObserved['effort'] = value;
       }
+      if (key === 'mode') {
+        recordRuntimeModeObservation(state, value);
+      }
       return;
     }
   }
@@ -257,6 +314,9 @@ export function applyObservedConfigUpdate(state: AcpSessionState, update: unknow
         state.configObserved[key] = value;
         if (key === 'thought_level') {
           state.configObserved['effort'] = value;
+        }
+        if (key === 'mode') {
+          recordRuntimeModeObservation(state, value);
         }
         return;
       }
@@ -444,8 +504,10 @@ export interface ApplyConfigOptionsInput {
    * - 严禁自动切换为其他未请求模式。
    */
   readonly requireWriteModeReady?: boolean;
-  /** 当为 true 时跳过 mode 项的 session/set_config_option 下发（如 AGY 只读路径禁止主动切 plan/default）。 */
+  /** 当为 true 时跳过 mode 项的 session/set_config_option 下发（如 AGY 只读路径禁止主动切 plan/default/accept-edits）。 */
   readonly skipModeConfig?: boolean;
+  /** 明确当前为只读模式策略（缺省按 !requireWriteModeReady 推断），仅在只读策略且完整列表确证不支持时记 readonly_option_unsupported。 */
+  readonly readonlyModePolicy?: boolean;
 }
 
 function formatAllowedValuesDisplay(fullAllowed: readonly string[]): string {
@@ -539,6 +601,14 @@ export function assertAcpWriteModeReady(
       modeSetError,
     );
   }
+  if (state.modeDecision === 'observed_mismatch') {
+    const mismatchObserved = nonEmptyString(state.modeBaselineObserved) ?? observedMode ?? 'unknown';
+    pushUniqueConfigWarning(state, `config_drift:mode=${mismatchObserved}`);
+    throw new AcpSessionError(
+      'mode_unsupported',
+      `写任务请求的 mode="${reqMode}" 未生效（设值回包实测 mode="${mismatchObserved}"）。${configGuide}${allowedHint}`,
+    );
+  }
   if (fullAllowed.length > 0 && !fullAllowed.includes(reqMode)) {
     pushUniqueConfigWarning(state, `config_value_unsupported:mode=${reqMode}`);
     throw new AcpSessionError(
@@ -577,6 +647,7 @@ export async function applyAcpSessionConfig(
   if (input.skipModeConfig !== true) {
     desired.push({ key: 'mode', value: nonEmptyString(input.mode) ?? 'auto' });
   }
+  const isReadonlyModePolicy = input.readonlyModePolicy ?? input.requireWriteModeReady !== true;
 
   for (const item of desired) {
     let modelSetError: unknown;
@@ -587,18 +658,34 @@ export async function applyAcpSessionConfig(
       const option = findMatchingOption(state.configOptions, item.key);
       if (!option) {
         pushUniqueConfigWarning(state, `config_option_missing:${item.key}`);
+        if (item.key === 'mode') {
+          state.modeDecision = 'option_missing';
+          state.modeBaselineObserved = nonEmptyString(state.configObserved['mode']);
+          state.modeNegotiationSettled = true;
+          state.modeRuntimeDrifted = false;
+        }
       } else {
         const allowedValues = flattenConfigOptionValues(option.options);
         if (allowedValues.length > 0 && !allowedValues.includes(item.value)) {
           pushUniqueConfigWarning(state, `config_value_unsupported:${item.key}=${item.value}`);
+          if (item.key === 'mode') {
+            state.modeDecision = isReadonlyModePolicy ? 'readonly_option_unsupported' : undefined;
+            state.modeBaselineObserved = nonEmptyString(state.configObserved['mode']);
+            state.modeNegotiationSettled = true;
+            state.modeRuntimeDrifted = false;
+          }
         } else {
           try {
-            // 同步应用 RPC 回包配置，防止同 chunk 随后到达的 session/update 通知被微任务恢复的旧回包覆盖
+            // 同步应用 RPC 回包/报错并立刻落定 mode 协商决策与基线：
+            // - 仅当回包显式回显了不同于请求值的 mode 才判 observed_mismatch（空回包 {} 不得把旧模式误认作失配）；
+            // - 错误响应经 onErrorResponse 同步锁存 rpc_failed 与基线，防同 stdout 块后续 default -> auto 通知遗失漂移。
             let appliedSet = false;
             const applySetResult = (raw: unknown): void => {
               if (appliedSet) return;
               appliedSet = true;
               const rec = asRecord(raw);
+              const echoedMode =
+                item.key === 'mode' ? extractEchoedModeFromSetResult(raw, option.id) : null;
               if (rec && Array.isArray(rec['configOptions'])) {
                 applyObservedConfigUpdate(state, rec);
               } else if (rec) {
@@ -606,6 +693,25 @@ export async function applyAcpSessionConfig(
                   ...rec,
                   configId: option.id,
                 });
+              }
+              if (item.key === 'mode') {
+                state.modeDecision =
+                  echoedMode !== null && echoedMode !== item.value
+                    ? 'observed_mismatch'
+                    : 'applied';
+                state.modeBaselineObserved = echoedMode;
+                state.modeNegotiationSettled = true;
+                state.modeRuntimeDrifted = false;
+              }
+            };
+            const settleModeFromRpcError = (): void => {
+              if (item.key !== 'mode') return;
+              // 实际设值 RPC 失败永久锁存 rpc_failed，绝不被后续巧合匹配的 observed.mode 掩盖
+              state.modeDecision = 'rpc_failed';
+              if (!state.modeNegotiationSettled) {
+                state.modeBaselineObserved = nonEmptyString(state.configObserved['mode']);
+                state.modeNegotiationSettled = true;
+                state.modeRuntimeDrifted = false;
               }
             };
             const res = await transport.request<unknown>(
@@ -615,7 +721,11 @@ export async function applyAcpSessionConfig(
                 configId: option.id,
                 value: item.value,
               },
-              { timeoutMs: input.timeoutMs, onResponse: applySetResult },
+              {
+                timeoutMs: input.timeoutMs,
+                onResponse: applySetResult,
+                onErrorResponse: settleModeFromRpcError,
+              },
             );
             applySetResult(res);
           } catch (err) {
@@ -627,6 +737,14 @@ export async function applyAcpSessionConfig(
               modelSetError = err;
             } else if (item.key === 'mode') {
               modeSetError = err;
+              if (state.modeDecision !== 'rpc_failed' || !state.modeNegotiationSettled) {
+                state.modeDecision = 'rpc_failed';
+                if (!state.modeNegotiationSettled) {
+                  state.modeBaselineObserved = nonEmptyString(state.configObserved['mode']);
+                  state.modeNegotiationSettled = true;
+                  state.modeRuntimeDrifted = false;
+                }
+              }
             }
           }
         }
@@ -639,6 +757,17 @@ export async function applyAcpSessionConfig(
     if (item.key === 'mode' && input.requireWriteModeReady === true) {
       assertAcpWriteModeReady(state, modeSetError, item.value);
     }
+  }
+
+  if (input.skipModeConfig === true) {
+    const requestedMode = nonEmptyString(input.mode);
+    if (requestedMode !== null) {
+      state.configRequested['mode'] = requestedMode;
+    }
+    state.modeDecision = 'readonly_skipped';
+    state.modeBaselineObserved = nonEmptyString(state.configObserved['mode']);
+    state.modeNegotiationSettled = true;
+    state.modeRuntimeDrifted = false;
   }
 
   return getAcpConfigSnapshot(state);

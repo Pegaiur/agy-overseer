@@ -65,6 +65,8 @@ export interface StartRpcOptions {
   readonly isPrompt?: boolean;
   /** 匹配到该请求成功 JSON-RPC 响应时同步触发（早于 Promise 微任务及同块后续行解析）。 */
   readonly onResponse?: (result: unknown) => void;
+  /** 匹配到该请求错误 JSON-RPC 响应时同步触发（早于 Promise 微任务及同块后续行解析）。 */
+  readonly onErrorResponse?: (error: JsonRpcError) => void;
 }
 
 export interface StartedRpcHandle<T = unknown> {
@@ -105,6 +107,7 @@ interface PendingRpcEntry {
   readonly retainOnStdoutEof: boolean;
   readonly timer: ReturnType<typeof setTimeout> | null;
   readonly onResponse?: (result: unknown) => void;
+  readonly onErrorResponse?: (error: JsonRpcError) => void;
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
 }
@@ -288,6 +291,7 @@ export class JsonRpcTransport {
       retainOnStdoutEof,
       timer,
       onResponse: options.onResponse,
+      onErrorResponse: options.onErrorResponse,
       resolve: (val) => resolveResp(val as T),
       reject: (err) => rejectResp(err),
     };
@@ -501,7 +505,16 @@ export class JsonRpcTransport {
         const code = typeof errObj['code'] === 'number' ? errObj['code'] : -32000;
         const msg =
           typeof errObj['message'] === 'string' ? errObj['message'] : 'JSON-RPC 错误';
-        entry.reject(new JsonRpcError(code, msg, errObj['data']));
+        const rpcErr = new JsonRpcError(code, msg, errObj['data']);
+        if (entry.onErrorResponse) {
+          try {
+            entry.onErrorResponse(rpcErr);
+          } catch {
+            // 同步错误响应钩子异常绝不中断后续 reject 或同一 stdout chunk 的行处理循环
+            this.#emitDiagnostic('on_response_error', entry.method);
+          }
+        }
+        entry.reject(rpcErr);
       } else {
         if (entry.onResponse) {
           try {

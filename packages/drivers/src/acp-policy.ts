@@ -4,6 +4,7 @@ import {
   clipAllowedValuesForDisplay,
   type ConfigDiagnosticEntry,
   type ConfigDiagnosticsSnapshot,
+  type ConfigModeDecision,
   type ConfigVerificationStatus,
   type DeliveredContextMetadata,
 } from '@ovsr/protocol';
@@ -64,6 +65,10 @@ export interface BuildConfigDiagnosticEntryInput {
   /** 若存在唯一后缀解析后的目标值（如 Hermes model 后缀匹配），以之作为核验比对目标，但保留原始 requested。 */
   readonly effectiveRequested?: string | null;
   readonly forceUnsupported?: boolean;
+  /** 模式协商期结构化决策（仅挂于 mode 条目）。 */
+  readonly decision?: ConfigModeDecision;
+  /** 协商落定后运行期是否改离基线（仅挂于 mode 条目）。 */
+  readonly runtimeDrifted?: boolean;
 }
 
 /**
@@ -105,6 +110,8 @@ export function buildConfigDiagnosticEntry(
     ...(clipped.truncated
       ? { allowedValuesTruncated: true, allowedValuesTotal: clipped.total }
       : {}),
+    ...(input.decision !== undefined ? { decision: input.decision } : {}),
+    ...(input.runtimeDrifted !== undefined ? { runtimeDrifted: input.runtimeDrifted } : {}),
   };
 }
 
@@ -169,9 +176,20 @@ export function buildAcpConfigDiagnosticsSnapshot(
   const effortAllowed = effortOpt ? flattenConfigOptionValues(effortOpt.options) : [];
   const modeAllowed = modeOpt ? flattenConfigOptionValues(modeOpt.options) : [];
 
+  const modeDecision = sessionState.modeDecision;
+  const modeRuntimeDrifted =
+    sessionState.modeNegotiationSettled || sessionState.modeRuntimeDrifted
+      ? sessionState.modeRuntimeDrifted
+      : undefined;
+
   const hasModel = reqModel !== null || obsModel !== null || modelOpt !== undefined;
   const hasEffort = reqEffort !== null || obsEffort !== null || effortOpt !== undefined;
-  const hasMode = reqMode !== null || obsMode !== null || modeOpt !== undefined;
+  const hasMode =
+    reqMode !== null ||
+    obsMode !== null ||
+    modeOpt !== undefined ||
+    modeDecision !== undefined ||
+    modeRuntimeDrifted === true;
 
   if (!hasModel && !hasEffort && !hasMode) {
     return undefined;
@@ -215,6 +233,8 @@ export function buildAcpConfigDiagnosticsSnapshot(
             observed: obsMode,
             fullAllowedValues: modeAllowed,
             forceUnsupported: inferredModeUnsupported,
+            decision: modeDecision,
+            runtimeDrifted: modeRuntimeDrifted,
           }),
         }
       : {}),

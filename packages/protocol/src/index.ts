@@ -447,6 +447,7 @@ export {
 export {
   CONFIG_DIAGNOSTICS_MAX_ALLOWED_VALUES,
   CONFIG_DIAGNOSTICS_MAX_VALUE_CHARS,
+  CONFIG_MODE_DECISIONS,
   CONFIG_VERIFICATION_STATUSES,
   HERMES_GATEWAY_STATES,
   MAX_STATUS_OBSERVABILITY_WARNINGS,
@@ -454,6 +455,7 @@ export {
   clipDisplayConfigValue,
   INTERACTION_DIAGNOSTIC_REASONS,
   decodeCodexSandboxValue,
+  isConfigModeDecision,
   isConfigVerificationStatus,
   isHermesGatewayState,
   mergeRunLiveness,
@@ -465,6 +467,7 @@ export {
   type CodexSandboxDetail,
   type ConfigDiagnosticEntry,
   type ConfigDiagnosticsSnapshot,
+  type ConfigModeDecision,
   type ConfigVerificationStatus,
   type DecodedCodexSandbox,
   type DeliveryAssessment,

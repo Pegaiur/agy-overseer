@@ -551,6 +551,7 @@ export function planMemberSessionReuse(
   }
   const keepIsolatedBlindMarker = prior.binding['isolatedBlindSeed'] === true;
 
+  // reserve 仅做预留期策略检查（绝不向事务内扩张 cwd 文件系统访问）；launch 补做最终 cwd 指纹比对并复用同一漂移口径
   const checkPriorLaunchOrReserveDrift = (): 'observed_policy_drift' | 'fingerprint_changed' | null => {
     if (input.phase === 'launch' && fingerprint) {
       const priorFp = extractPriorRunFingerprint(prior, caseDetail);
