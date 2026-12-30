@@ -265,9 +265,25 @@ export function stripEphemeralInputForExternal(
 
 const CODEX_THREAD_URI_PREFIX = 'codex://threads/' as const;
 
+function isCodexThreadEvidenceItem(item: unknown): boolean {
+  if (typeof item === 'string') {
+    return item.trim().toLowerCase().startsWith(CODEX_THREAD_URI_PREFIX);
+  }
+  if (item && typeof item === 'object' && !Array.isArray(item)) {
+    const obj = item as Record<string, unknown>;
+    if (obj['kind'] === 'codex_thread') return true;
+    const uri = obj['uri'];
+    if (typeof uri === 'string' && uri.trim().toLowerCase().startsWith(CODEX_THREAD_URI_PREFIX)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * 外部视角临时轮/隔离盲审链 result 脱敏（单源复用：`queries.ts#queryRunDetailRead` 与 `board-projection.ts`）：
- * 剥离 `result.threadId` 与 `result.evidence[]` 中 `codex://threads/<threadId>` 内部线程 URI，保留原始库值供内部复用。
+ * 外部视角临时轮/隔离盲审链 result 脱敏（单源复用：`queries.ts#queryRunDetailRead`、`board-projection.ts` 与 `sanitizeEphemeralBoardRun`）：
+ * 剥离 `result.threadId` 与 `result.evidence[]` 中对象态（`kind === 'codex_thread'` 或 `uri` 以 `codex://threads/` 开头）
+ * 及字符串态（`codex://threads/<threadId>`）内部线程证据，保留非 Codex 证据与原始库值供内部复用。
  */
 export function stripEphemeralResultForExternal(
   result: Readonly<Record<string, unknown>> | null,
@@ -280,10 +296,9 @@ export function stripEphemeralResultForExternal(
     mutated = true;
   }
   if (Array.isArray(clean['evidence'])) {
-    const filtered = (clean['evidence'] as unknown[]).filter(
-      (item) => !(typeof item === 'string' && item.startsWith(CODEX_THREAD_URI_PREFIX)),
-    );
-    if (filtered.length !== (clean['evidence'] as unknown[]).length) {
+    const rawEvidence = clean['evidence'] as unknown[];
+    const filtered = rawEvidence.filter((item) => !isCodexThreadEvidenceItem(item));
+    if (filtered.length !== rawEvidence.length) {
       clean['evidence'] = filtered;
       mutated = true;
     }
