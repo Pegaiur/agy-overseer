@@ -1,14 +1,14 @@
 # AGY Overseer 安装、升级与回退指南
 
-本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v5.7.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
+本文面向 **最终用户**，覆盖 **AGY Overseer（OVSR）v6.0.0** 的环境要求、首次安装、**`v4.4.x → v5.0.0` 升级与回退红线**、卸载与常见问题排查。
 
 > - 官方仓库：[github.com/Pegaiur/agy-overseer](https://github.com/Pegaiur/agy-overseer)
 > - 发行页面：[GitHub Releases](https://github.com/Pegaiur/agy-overseer/releases/latest)
-> - 下方 `<version>` 代表你下载的发行包版本号（如 `5.7.0`）。
+> - 下方 `<version>` 代表你下载的发行包版本号（如 `6.0.0`）。
 
 ## 1. 环境要求与目录位置
 
-- **终端用户必需环境**：Windows + **Antigravity Desktop App** + **Node.js `>= 22.13.0`**（纯静态 11 文件发行包，无需执行 `npm install` 或任何额外安装脚本；已在 Node.js `22.22.x` 完成实测）。
+- **终端用户必需环境**：Windows + **Antigravity Desktop App** + **Node.js `>= 22.13.0`**（纯静态 13 文件发行包，无需执行 `npm install` 或任何额外安装脚本；已在 Node.js `22.22.x` 完成实测）。
   - *注：源码开发与 CI 需 Node.js `>= 22.18.0`，详见 [CONTRIBUTING.md](./CONTRIBUTING.md)。*
 - **可选能力**：
   - **Codex**：安装并登录 `codex` CLI 后即可启用内置 `gpt-expert`；未安装时可纯 AGY 运行。
@@ -32,10 +32,10 @@
 
    > **注意**：请不要下载 GitHub 自动生成的 `Source code (zip)` 或 `Source code (tar.gz)`，源码包未预构建，无法直接作为插件加载。
 
-2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `5.7.0` 替换为你实际下载的版本号）：
+2. 打开 PowerShell，自动校验 SHA-256 并解压到插件父目录 `%USERPROFILE%\.gemini\config\plugins\`（将下方 `6.0.0` 替换为你实际下载的版本号）：
 
 ```powershell
-$version = '5.7.0'
+$version = '6.0.0'
 $zip = Join-Path $HOME "Downloads\agy-overseer-v$version-win-local.zip"
 $sum = "$zip.sha256"
 
