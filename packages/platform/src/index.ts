@@ -68,14 +68,28 @@ export {
 } from './doctor.ts';
 
 export {
-  foldFrozenCwdKey,
+  assertSafeLocalPath,
+  classifyUnsafeLocalPath,
   foldPathKey,
+  hasNtfsAdsSyntax,
+  isDevicePath,
+  isExtendedLocalDrivePath,
+  isNativeAbsoluteLocalPath,
+  isUncOrNetworkPath,
   isWithinRootWin,
   normalizeWinPath,
+  type UnsafeLocalPathReason,
+} from './path-lexical.ts';
+
+export {
+  foldFrozenCwdKey,
+  foldPhysicalCheckoutKey,
+  isSamePhysicalCheckout,
   probeWorkspace,
   resolveGitExecutable,
   type GitExecResult,
   type GitProbeExecutor,
+  type PhysicalCheckoutComparisonInput,
   type ProbeWorkspaceOptions,
   type ResolveGitExecutableOptions,
 } from './workspace.ts';

@@ -12,6 +12,12 @@ import {
   type PluginIdentity,
   type PluginProfile,
 } from '@ovsr/protocol';
+import {
+  assertSafeLocalPath,
+  foldPathKey,
+  isExtendedLocalDrivePath,
+  isNativeAbsoluteLocalPath,
+} from './path-lexical.ts';
 
 export type RuntimeMode = 'dev' | 'bundle';
 
@@ -51,11 +57,14 @@ function nonEmptyPath(value: string | undefined): string | undefined {
 
 export type RealpathResolver = (filePath: string) => string;
 
-/** 解码本地路径或 file:// URI；遇到非法/非本地 file:// URI 立即 Fail-Closed 抛 INVALID_INPUT。 */
-export function decodeLocalPathOrFileUri(rawPath: string): string {
+/** 解码本地路径或 file:// URI；解码后强制过共享 UNC / 设备路径 / NTFS ADS 守卫，违规 Fail-Closed 抛 INVALID_INPUT。 */
+export function decodeLocalPathOrFileUri(
+  rawPath: string,
+  fieldName: string = 'path',
+): string {
   const trimmed = rawPath.trim();
   if (!/^file:\/\//i.test(trimmed)) {
-    return trimmed;
+    return assertSafeLocalPath(trimmed, { fieldName });
   }
   let parsed: URL;
   try {
@@ -75,8 +84,16 @@ export function decodeLocalPathOrFileUri(rawPath: string): string {
       { reason: 'remote_file_uri_host' },
     );
   }
+  if (parsed.pathname.startsWith('//')) {
+    throw new ContractError(
+      ERROR_CODES.INVALID_INPUT,
+      `字段 ${fieldName} 禁止使用 UNC 或网络路径：${trimmed}`,
+      { reason: 'unc_or_network_path' },
+    );
+  }
+  let decoded: string;
   try {
-    return fileURLToPath(parsed);
+    decoded = fileURLToPath(parsed);
   } catch (cause) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
@@ -84,15 +101,24 @@ export function decodeLocalPathOrFileUri(rawPath: string): string {
       { cause, reason: 'invalid_file_uri' },
     );
   }
+  assertSafeLocalPath(decoded, { fieldName });
+  // 非 win32 下 file:///C:/repo%3Aads 会被解码为 /C:/repo:ads，补检 Windows 盘符语义的 ADS
+  if (process.platform !== 'win32' && /^\/[A-Za-z]:[\\/]/.test(decoded)) {
+    assertSafeLocalPath(decoded.slice(1), { fieldName, platform: 'win32' });
+  }
+  return decoded;
 }
 
-/** 校验并解码外部 projectPath：必须为本地绝对路径或合法 file:// URI，拒绝 "." 等相对路径避免误选工作区。 */
+/** 校验并解码外部 projectPath：必须为安全本地绝对路径或合法 file:// URI，拒绝相对路径、C:foo、Windows 当前盘根路径（\repo、/repo）、UNC、设备路径与 ADS。 */
 export function assertAbsoluteLocalPathOrFileUri(
   rawPath: string,
   fieldName: string = 'projectPath',
 ): string {
-  const decoded = decodeLocalPathOrFileUri(rawPath);
-  const isAbs = path.isAbsolute(decoded) || /^[A-Za-z]:[\\/]/.test(decoded) || decoded.startsWith('/');
+  const decoded = decodeLocalPathOrFileUri(rawPath, fieldName);
+  const isAbs =
+    isNativeAbsoluteLocalPath(decoded, process.platform) ||
+    (process.platform !== 'win32' &&
+      (/^[A-Za-z]:[\\/]/.test(decoded) || isExtendedLocalDrivePath(decoded)));
   if (!isAbs) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
@@ -136,14 +162,14 @@ export function realpathSafe(
 }
 
 function normalizeForComparison(filePath: string): string {
-  const normalized = path.resolve(filePath).replaceAll('\\', '/').replace(/\/+$/, '');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return foldPathKey(path.resolve(filePath));
 }
 
 function isPathInsideOrEqual(candidate: string, base: string): boolean {
   const c = normalizeForComparison(candidate);
   const b = normalizeForComparison(base);
-  return c === b || c.startsWith(`${b}/`);
+  if (c === b) return true;
+  return b.endsWith('/') ? c.startsWith(b) : c.startsWith(`${b}/`);
 }
 
 /**

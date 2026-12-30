@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ContractError, ERROR_CODES } from '@ovsr/protocol';
-import { foldPathKey, realpathSafe } from '@ovsr/platform';
+import { assertAbsoluteLocalPathOrFileUri, foldFrozenCwdKey } from '@ovsr/platform';
 import { parseJsonObject, type SqliteDatabaseLike } from './db-types.ts';
 
 export const BOARD_MAX_CURSOR_LENGTH = 512 as const;
@@ -84,8 +84,11 @@ export function decodeAndVerifyBoardCursor(
   };
 }
 
-/** 统一解码（含 file:/// URI）并折叠路径，供看板 projectPath / projectId 过滤复用。 */
-export function decodeAndFoldBoardPath(rawPath: string): string {
+/**
+ * 容错解码并折叠历史库内记录路径（绝不因旧库遗留脏串抛错中断看板，且对 UNC/设备/ADS/跨平台串零磁盘 I/O）。
+ * 注意：外部入参 `projectPath` 严禁直接调用本函数，须先过 `assertAbsoluteLocalPathOrFileUri`。
+ */
+export function foldStoredBoardPath(rawPath: string): string {
   const trimmed = rawPath.trim();
   let localPath = trimmed;
   if (/^file:\/\//i.test(trimmed)) {
@@ -95,7 +98,12 @@ export function decodeAndFoldBoardPath(rawPath: string): string {
       localPath = trimmed;
     }
   }
-  return foldPathKey(realpathSafe(localPath));
+  return foldFrozenCwdKey(localPath);
+}
+
+/** 兼容旧导出名：仅用于历史库内记录的容错折叠（与外部参数校验严格解耦）。 */
+export function decodeAndFoldBoardPath(rawPath: string): string {
+  return foldStoredBoardPath(rawPath);
 }
 
 export function collectCaseCandidatePaths(
@@ -104,12 +112,12 @@ export function collectCaseCandidatePaths(
 ): string[] {
   const out: string[] = [];
   if (typeof projectRoot === 'string' && projectRoot.trim().length > 0) {
-    out.push(decodeAndFoldBoardPath(projectRoot));
+    out.push(foldStoredBoardPath(projectRoot));
   }
   if (configJson) {
     const cfg = parseJsonObject(configJson);
     if (typeof cfg['caseCwd'] === 'string' && cfg['caseCwd'].trim().length > 0) {
-      out.push(decodeAndFoldBoardPath(cfg['caseCwd']));
+      out.push(foldStoredBoardPath(cfg['caseCwd']));
     }
     if (
       typeof cfg['caseCwdRel'] === 'string' &&
@@ -117,13 +125,13 @@ export function collectCaseCandidatePaths(
       cfg['caseCwdRel'].trim() !== '.' &&
       projectRoot.trim().length > 0
     ) {
-      out.push(decodeAndFoldBoardPath(path.join(projectRoot, cfg['caseCwdRel'].trim())));
+      out.push(foldStoredBoardPath(path.join(projectRoot, cfg['caseCwdRel'].trim())));
     }
   }
   return out;
 }
 
-/** 根据 projectPath / projectId 展开解码折叠后的工作区及 Case 冻结路径集合（排序去重）。 */
+/** 根据外部 projectPath（强校验）或 projectId 展开解码折叠后的工作区及 Case 冻结路径集合（排序去重）。 */
 export function resolveBoardWorkspaceMatchPaths(
   db: SqliteDatabaseLike,
   input: {
@@ -138,15 +146,16 @@ export function resolveBoardWorkspaceMatchPaths(
   if (input.explicitMatchPaths && input.explicitMatchPaths.length > 0) {
     for (const p of input.explicitMatchPaths) {
       if (typeof p === 'string' && p.trim().length > 0) {
-        const f = decodeAndFoldBoardPath(p);
+        const f = foldStoredBoardPath(p);
         pathSet.add(f);
         seedTargets.add(f);
       }
     }
   }
 
-  if (input.projectPath) {
-    const foldedTarget = decodeAndFoldBoardPath(input.projectPath);
+  if (input.projectPath !== undefined) {
+    const decodedTarget = assertAbsoluteLocalPathOrFileUri(input.projectPath, 'projectPath');
+    const foldedTarget = foldFrozenCwdKey(decodedTarget);
     pathSet.add(foldedTarget);
     seedTargets.add(foldedTarget);
   }
@@ -157,7 +166,7 @@ export function resolveBoardWorkspaceMatchPaths(
       .all(input.projectId) as Array<{ project_root: string }>;
     for (const cr of caseRows) {
       if (typeof cr.project_root === 'string' && cr.project_root.trim().length > 0) {
-        const f = decodeAndFoldBoardPath(cr.project_root);
+        const f = foldStoredBoardPath(cr.project_root);
         pathSet.add(f);
         seedTargets.add(f);
       }
@@ -180,7 +189,7 @@ export function resolveBoardWorkspaceMatchPaths(
       if (typeof lc['sourceCheckoutRoot'] === 'string' && lc['sourceCheckoutRoot'].length > 0) {
         list.push(lc['sourceCheckoutRoot']);
       }
-      return list.map((c) => decodeAndFoldBoardPath(c));
+      return list.map((c) => foldStoredBoardPath(c));
     });
     let changed = true;
     while (changed) {
@@ -212,7 +221,7 @@ export function rowMatchesWorkspacePaths(
   for (const f of collectCaseCandidatePaths(projectRoot, caseConfigJson)) {
     if (matchSet.has(f)) return true;
   }
-  if (workspaceCheckoutRoot && matchSet.has(decodeAndFoldBoardPath(workspaceCheckoutRoot))) {
+  if (workspaceCheckoutRoot && matchSet.has(foldStoredBoardPath(workspaceCheckoutRoot))) {
     return true;
   }
   if (workspaceLifecycleJson) {
@@ -220,14 +229,14 @@ export function rowMatchesWorkspacePaths(
     if (
       typeof lc['sourceCheckoutRoot'] === 'string' &&
       lc['sourceCheckoutRoot'].length > 0 &&
-      matchSet.has(decodeAndFoldBoardPath(lc['sourceCheckoutRoot']))
+      matchSet.has(foldStoredBoardPath(lc['sourceCheckoutRoot']))
     ) {
       return true;
     }
     if (
       typeof lc['worktreeCwd'] === 'string' &&
       lc['worktreeCwd'].length > 0 &&
-      matchSet.has(decodeAndFoldBoardPath(lc['worktreeCwd']))
+      matchSet.has(foldStoredBoardPath(lc['worktreeCwd']))
     ) {
       return true;
     }

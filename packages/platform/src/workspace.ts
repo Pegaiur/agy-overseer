@@ -1,7 +1,6 @@
 // packages/platform/src/workspace.ts — Windows 路径词法折叠与 Git 工作区只读探测
 
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import type { StopEvidence, WorkspaceProbeResult } from '@ovsr/protocol';
 import {
@@ -9,72 +8,15 @@ import {
   type ExecutableFsLike,
   type ProbeStopInfo,
 } from './executable.ts';
-import { realpathSafe } from './layout.ts';
+import { realpathSafe, type RealpathResolver } from './layout.ts';
+import {
+  foldPathKey,
+  isNativeAbsoluteLocalPath,
+  isWithinRootWin,
+  normalizeWinPath,
+} from './path-lexical.ts';
 
-/**
- * 规范化 Windows / POSIX 路径词法折叠：
- * - 去除 \\?\UNC\ 与 \\?\ / \\.\ 扩展前缀；
- * - 统一斜杠为 `/` 并折叠 `.` / `..`（保留 UNC 前导 `//`）；
- * - 盘符统一大写（如 `c:/repo` -> `C:/repo`）；
- * - 去除非根目录尾部斜杠（保留 `C:/` 与 `/`）。
- */
-export function normalizeWinPath(rawPath: string): string {
-  let text = rawPath.trim();
-  let isUnc = false;
-
-  if (/^\\\\\?\\UNC\\/i.test(text)) {
-    text = `//${text.slice(8)}`;
-    isUnc = true;
-  } else if (/^\\\\[?.]\\/.test(text)) {
-    text = text.slice(4);
-  }
-
-  text = text.replaceAll('\\', '/');
-  if (text.startsWith('//')) {
-    isUnc = true;
-  }
-
-  if (isUnc) {
-    const rest = text.replace(/^\/+/, '');
-    const normalizedRest = path.posix.normalize(rest).replace(/\/+$/, '');
-    return `//${normalizedRest}`;
-  }
-
-  let normalized = path.posix.normalize(text);
-  const driveMatch = /^([a-zA-Z]):(\/.*)?$/.exec(normalized);
-  if (driveMatch) {
-    const drive = driveMatch[1]!.toUpperCase();
-    const rest = driveMatch[2] ?? '/';
-    const trimmedRest = rest.length > 1 ? rest.replace(/\/+$/, '') : rest;
-    return `${drive}:${trimmedRest}`;
-  }
-
-  if (normalized.length > 1) {
-    normalized = normalized.replace(/\/+$/, '');
-  }
-  return normalized;
-}
-
-/** 用于主键与幂等比对的折叠路径键：Windows 盘符/UNC 路径或 win32 平台下小写折叠，POSIX 保持大小写。 */
-export function foldPathKey(
-  rawPath: string,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  const norm = normalizeWinPath(rawPath);
-  const isWinLike = platform === 'win32' || /^[A-Z]:\//.test(norm) || norm.startsWith('//');
-  return isWinLike ? norm.toLowerCase() : norm;
-}
-
-/** Windows 大小写不敏感词法包含判定（严格守住目录边界，绝不把 C:/repo2 误判在 C:/repo 内）。 */
-export function isWithinRootWin(candidatePath: string, rootPath: string): boolean {
-  const cand = normalizeWinPath(candidatePath).toLowerCase();
-  const root = normalizeWinPath(rootPath).toLowerCase();
-  if (cand === root) return true;
-  if (root.endsWith('/')) {
-    return cand.startsWith(root);
-  }
-  return cand.startsWith(`${root}/`);
-}
+export { foldPathKey, isWithinRootWin, normalizeWinPath };
 
 export interface ResolveGitExecutableOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -224,15 +166,76 @@ function computeRelativePosix(rootNorm: string, cwdNorm: string): string {
 
 /**
  * 规范化历史 frozenCwd / checkoutRoot 比较键：
- * 仅在目标平台与本机一致且路径实际存在时解析 realpath，避免跨平台单测或已删除目录误抛错。
+ * 去除 fs.existsSync 短路以保留已删子目录的祖先 8.3/Junction 解析；
+ * 仅当目标平台与本机一致且输入符合安全本机绝对本地路径语法时调 realpathSafe，跨平台合成路径绝不误调本机 realpath/path.resolve。
  */
 export function foldFrozenCwdKey(
   rawPath: string,
   platform: NodeJS.Platform = process.platform,
+  resolveReal?: RealpathResolver,
 ): string {
-  const candidate =
-    platform === process.platform && fs.existsSync(rawPath) ? realpathSafe(rawPath) : rawPath;
+  const trimmed = rawPath.trim();
+  const shouldResolveReal =
+    platform === process.platform && isNativeAbsoluteLocalPath(trimmed, platform);
+  const candidate = shouldResolveReal ? realpathSafe(trimmed, resolveReal) : trimmed;
   return foldPathKey(normalizeWinPath(candidate), platform);
+}
+
+/** 保留 `git:` / `dir:` 前缀的物理检出键折叠助手（仅用于事务外或读路径，无前缀时等价 foldFrozenCwdKey）。 */
+export function foldPhysicalCheckoutKey(
+  rawKey: string,
+  platform: NodeJS.Platform = process.platform,
+  resolveReal?: RealpathResolver,
+): string {
+  const trimmed = rawKey.trim();
+  const match = /^(git|dir):(.*)$/i.exec(trimmed);
+  if (!match) {
+    return foldFrozenCwdKey(trimmed, platform, resolveReal);
+  }
+  const prefix = match[1]!.toLowerCase();
+  const rest = match[2]!.trim();
+  return rest.length > 0 ? `${prefix}:${foldFrozenCwdKey(rest, platform, resolveReal)}` : `${prefix}:`;
+}
+
+export interface PhysicalCheckoutComparisonInput {
+  readonly sourceCheckoutRoot?: string | null;
+  readonly sourceCheckoutKey?: string | null;
+  readonly targetCheckoutRoot?: string | null;
+  readonly targetCheckoutKey?: string | null;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveReal?: RealpathResolver;
+}
+
+/** 单源物理检出一致性判定（供 @ovsr/store 与 @ovsr/drivers 共享，严禁放宽至 repoKey/commonDir）。 */
+export function isSamePhysicalCheckout(params: PhysicalCheckoutComparisonInput): boolean {
+  const platform = params.platform ?? process.platform;
+  const { resolveReal } = params;
+  const srcKey =
+    typeof params.sourceCheckoutKey === 'string' && params.sourceCheckoutKey.trim().length > 0
+      ? foldPhysicalCheckoutKey(params.sourceCheckoutKey, platform, resolveReal)
+      : undefined;
+  const tgtKey =
+    typeof params.targetCheckoutKey === 'string' && params.targetCheckoutKey.trim().length > 0
+      ? foldPhysicalCheckoutKey(params.targetCheckoutKey, platform, resolveReal)
+      : undefined;
+  if (srcKey && tgtKey && srcKey.startsWith('git:') && srcKey === tgtKey) {
+    return true;
+  }
+  const srcRoot =
+    typeof params.sourceCheckoutRoot === 'string' && params.sourceCheckoutRoot.trim().length > 0
+      ? params.sourceCheckoutRoot.trim()
+      : undefined;
+  const tgtRoot =
+    typeof params.targetCheckoutRoot === 'string' && params.targetCheckoutRoot.trim().length > 0
+      ? params.targetCheckoutRoot.trim()
+      : undefined;
+  if (srcRoot && tgtRoot) {
+    return (
+      foldFrozenCwdKey(srcRoot, platform, resolveReal) ===
+      foldFrozenCwdKey(tgtRoot, platform, resolveReal)
+    );
+  }
+  return false;
 }
 
 /**

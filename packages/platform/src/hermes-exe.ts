@@ -13,6 +13,8 @@ import {
   type ExecutableFsLike,
   type ProbeStopInfo,
 } from './executable.ts';
+import { decodeLocalPathOrFileUri, realpathSafe } from './layout.ts';
+import { assertSafeLocalPath, foldPathKey } from './path-lexical.ts';
 import {
   DEFAULT_DRIVER_PROBE_TIMEOUT_MS,
   resolveDriverProbeTimeoutMs,
@@ -464,6 +466,27 @@ function nonEmpty(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function normalizeLexicalProjectTarget(
+  input: ResolveHermesMemoryKeyInput,
+  fallbackRunId: string,
+): string {
+  const checkoutKey = nonEmpty(input.checkoutKey);
+  if (checkoutKey) {
+    const match = /^(git|dir):(.*)$/i.exec(checkoutKey);
+    if (match) {
+      const prefix = match[1]!.toLowerCase();
+      const rest = match[2]!.trim();
+      return rest.length > 0 ? `${prefix}:${foldPathKey(rest)}` : `${prefix}:`;
+    }
+    return foldPathKey(checkoutKey);
+  }
+  const projectId = nonEmpty(input.projectId);
+  if (projectId) return projectId;
+  const cwd = nonEmpty(input.cwd);
+  if (cwd) return foldPathKey(cwd);
+  return fallbackRunId;
+}
+
 /**
  * 零磁盘 I/O 计算 Hermes 逻辑记忆域与互斥键：
  * - 独立盲审强制 run 域；
@@ -508,8 +531,7 @@ export function resolveHermesMemoryKey(
       };
     }
     case 'project': {
-      const target =
-        nonEmpty(input.checkoutKey) ?? nonEmpty(input.projectId) ?? nonEmpty(input.cwd) ?? runId;
+      const target = normalizeLexicalProjectTarget(input, runId);
       return {
         memoryScope: 'project',
         memoryKey: `hermes:project:${makeSafeMemorySegment(target)}`,
@@ -525,16 +547,8 @@ export function resolveHermesMemoryKey(
   }
 }
 
-function isNetworkOrUncPath(raw: string): boolean {
-  const normalizedSlash = raw.replaceAll('\\', '/');
-  if (raw.startsWith('\\\\') || normalizedSlash.startsWith('//')) return true;
-  if (/^\\\\[?.]\\UNC\\/i.test(raw) || /^\/\/[?.]\/UNC\//i.test(normalizedSlash)) return true;
-  if (/^file:\/\/[^/]/i.test(normalizedSlash)) return true;
-  return false;
-}
-
 /**
- * 规范化显式传入的 hermesHome 路径并严格拒绝网络/UNC 路径（含 percent 编码绕过）。
+ * 规范化显式传入的 hermesHome 路径并严格拒绝网络/UNC、设备路径与 NTFS ADS（含 percent 编码绕过）。
  * 空/空白返回 null（表示沿用用户默认 HOME/HERMES_HOME）。
  */
 export function normalizeExplicitHermesHome(
@@ -560,24 +574,50 @@ export function normalizeExplicitHermesHome(
     // 非 percent 编码原样保留
   }
 
-  if (isNetworkOrUncPath(trimmed) || isNetworkOrUncPath(decoded)) {
+  if (/[\x00-\x1f\x7f]/.test(decoded)) {
     throw new ContractError(
       ERROR_CODES.INVALID_INPUT,
-      `hermesHome 禁止使用网络或 UNC 路径：${rawPath}`,
+      'hermesHome 包含非法控制字符。',
       { reason: 'invalid_hermes_home' },
     );
   }
 
-  const resolved = path.resolve(cwd, decoded);
-  if (isNetworkOrUncPath(resolved)) {
-    throw new ContractError(
-      ERROR_CODES.INVALID_INPUT,
-      `hermesHome 解析结果指向网络/UNC 路径：${resolved}`,
-      { reason: 'invalid_hermes_home' },
-    );
+  let localTarget = decoded;
+  if (/^file:\/\//i.test(trimmed) || /^file:\/\//i.test(decoded)) {
+    const uriInput = /^file:\/\//i.test(trimmed) ? trimmed : decoded;
+    try {
+      localTarget = decodeLocalPathOrFileUri(uriInput, 'hermesHome');
+    } catch (err) {
+      if (err instanceof ContractError) {
+        throw new ContractError(ERROR_CODES.INVALID_INPUT, err.message, {
+          reason: 'invalid_hermes_home',
+        });
+      }
+      throw err;
+    }
+    if (/[\x00-\x1f\x7f]/.test(localTarget)) {
+      throw new ContractError(
+        ERROR_CODES.INVALID_INPUT,
+        'hermesHome 包含非法控制字符。',
+        { reason: 'invalid_hermes_home' },
+      );
+    }
+    assertSafeLocalPath(localTarget, {
+      fieldName: 'hermesHome',
+      reasonOverride: 'invalid_hermes_home',
+    });
+  } else {
+    assertSafeLocalPath(trimmed, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
+    assertSafeLocalPath(decoded, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
   }
 
-  return resolved;
+  const resolved = path.resolve(cwd, localTarget);
+  assertSafeLocalPath(resolved, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
+
+  const realResolved = realpathSafe(resolved);
+  assertSafeLocalPath(realResolved, { fieldName: 'hermesHome', reasonOverride: 'invalid_hermes_home' });
+
+  return realResolved;
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   type PostKind,
   type RunStatus,
 } from '@ovsr/protocol';
+import { assertAbsoluteLocalPathOrFileUri } from '@ovsr/platform';
 import {
   computeBoardCounts,
   matchesBoardCasePathFilter,
@@ -40,6 +41,7 @@ export {
   decodeAndFoldBoardPath,
   decodeAndVerifyBoardCursor,
   encodeBoardCursor,
+  foldStoredBoardPath,
   resolveBoardWorkspaceMatchPaths,
   type BoardCursorPayload,
 } from './board-cursor.ts';
@@ -150,6 +152,10 @@ export function listBoardRead(
       { reason: 'conflicting_workspace_selectors' },
     );
   }
+  const validatedProjectPath =
+    options.projectPath !== undefined
+      ? assertAbsoluteLocalPathOrFileUri(options.projectPath, 'projectPath')
+      : undefined;
   const limit = options.limit ?? BOARD_DEFAULT_LIMIT;
   if (!Number.isInteger(limit) || limit < BOARD_MIN_LIMIT || limit > BOARD_MAX_LIMIT) {
     throw new ContractError(
@@ -192,7 +198,7 @@ export function listBoardRead(
 
   const workspaceMatchPaths = resolveBoardWorkspaceMatchPaths(db, {
     projectId: options.projectId,
-    projectPath: options.projectPath,
+    projectPath: validatedProjectPath,
     explicitMatchPaths: options.workspaceMatchPaths,
   });
   const hasPathFilter = workspaceMatchPaths.length > 0;
