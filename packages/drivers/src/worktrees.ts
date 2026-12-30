@@ -16,6 +16,7 @@ import {
   type WorktreeScopeGap,
 } from '@ovsr/protocol';
 import {
+  assertSafeLocalPath,
   classifyProbeStopError,
   foldPathKey,
   inspectLinkedWorktreePointersSync,
@@ -197,7 +198,21 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
   const maxDiffBytes = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
 
   const getGitExe = (override?: string): string => {
-    if (override) return override;
+    if (override !== undefined) {
+      const trimmed = override.trim();
+      if (trimmed.length === 0) {
+        throw new ContractError(
+          ERROR_CODES.INVALID_INPUT,
+          '显式指定的 git 可执行文件路径不能为空。',
+          { reason: 'invalid_git_executable' },
+        );
+      }
+      assertSafeLocalPath(trimmed, {
+        platform,
+        fieldName: 'gitExe',
+      });
+      return trimmed;
+    }
     let stopInfo: ProbeStopInfo | null = null;
     try {
       const found = resolveExe('git', {
@@ -223,7 +238,11 @@ export function createWorktreeManager(options: WorktreeManagerOptions = {}) {
         { reason: code, details: { errorCode: code } },
       );
     }
-    return 'git';
+    throw new ContractError(
+      ERROR_CODES.UNSUPPORTED,
+      '未找到可用的本地 git 可执行文件，已拒绝回退裸 git 命令。',
+      { reason: 'git_not_found' },
+    );
   };
 
   const gitTopAndCommon = async (

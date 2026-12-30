@@ -2,7 +2,8 @@
 
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import type { StopEvidence, WorkspaceProbeResult } from '@ovsr/protocol';
+import { ContractError, type StopEvidence, type WorkspaceProbeResult } from '@ovsr/protocol';
+import { setEnvCaseInsensitive } from './env.ts';
 import {
   resolveExecutable,
   type ExecutableFsLike,
@@ -15,6 +16,7 @@ import {
   isWithinRootWin,
   normalizeWinPath,
 } from './path-lexical.ts';
+import { buildWinCmdSpawnSpec, type WinCmdSpawnSpec } from './spawn-process.ts';
 
 export { foldPathKey, isWithinRootWin, normalizeWinPath };
 
@@ -87,9 +89,9 @@ function defaultExecGit(
   args: readonly string[],
   timeoutMs: number,
 ): Promise<GitExecResult> {
-  let gitExe: string;
+  let gitExe: string | null;
   try {
-    gitExe = resolveGitExecutable() ?? 'git';
+    gitExe = resolveGitExecutable();
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;
     const errorCode = code === 'ABORTED' ? 'ABORTED' : 'ETIMEDOUT';
@@ -102,19 +104,43 @@ function defaultExecGit(
       timedOut: errorCode === 'ETIMEDOUT',
     });
   }
+  if (!gitExe) {
+    return Promise.resolve({
+      ok: false,
+      stdout: '',
+      stderr: '未找到可用的本地 git 可执行文件。',
+      exitCode: null,
+      errorCode: 'ENOENT',
+    });
+  }
+
+  const childEnv: Record<string, string | undefined> = { ...process.env };
+  setEnvCaseInsensitive(childEnv, 'GIT_OPTIONAL_LOCKS', '0');
+  setEnvCaseInsensitive(childEnv, 'GIT_TERMINAL_PROMPT', '0');
+
+  let spec: WinCmdSpawnSpec;
+  try {
+    spec = buildWinCmdSpawnSpec(gitExe, ['-C', cwd, ...args], childEnv, process.platform);
+  } catch (err) {
+    return Promise.resolve({
+      ok: false,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+      exitCode: null,
+      errorCode: err instanceof ContractError ? err.code : 'INVALID_INPUT',
+    });
+  }
+
   return new Promise((resolve) => {
     execFile(
-      gitExe,
-      ['-C', cwd, ...args],
+      spec.command,
+      [...spec.args],
       {
         windowsHide: true,
         timeout: timeoutMs,
         encoding: 'utf8',
-        env: {
-          ...process.env,
-          GIT_OPTIONAL_LOCKS: '0',
-          GIT_TERMINAL_PROMPT: '0',
-        },
+        env: childEnv,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       },
       (err, stdout, stderr) => {
         if (!err) {

@@ -191,22 +191,22 @@ flowchart TB
 
 ### Wave 2 · Windows 可执行发现、Git Fail-Closed、共享 `.cmd` 封装与大小写无关 Env / `layout.ts` `options.env`
 
-- [ ] **2.1 扩展既有 `packages/platform/src/env.ts`（纯函数大小写无关读写，零类封装）**
+- [x] **2.1 扩展既有 `packages/platform/src/env.ts`（纯函数大小写无关读写，零类封装）**
   - 在 `packages/platform/src/env.ts` 原位新增并自 `packages/platform/src/index.ts` 导出：`readEnvCaseInsensitive`、`setEnvCaseInsensitive`、`deleteEnvCaseInsensitive`。
   - 消除重复局部实现并切换消费：`packages/platform/src/executable.ts`、`packages/platform/src/codex-exe.ts`、`packages/platform/src/hermes-exe.ts`、`packages/platform/src/spawn-process.ts`、`scripts/live.ts`。
   - 修复 `packages/platform/src/layout.ts#createRuntimeLayout`（L220–244）：`OVSR_PLUGIN_DATA`/`PLUGIN_DATA` 改大小写无关读取；`homeDir`/`tempDir` 优先消费注入 `options.env`（`USERPROFILE`/`HOME`、`TEMP`/`TMP`/`TMPDIR`）再回退 `os.homedir()`/`os.tmpdir()`；`profile === 'next'` 且未显式覆盖 `options.homeDir`/`options.tempDir` 时双检 `options.env` 与真实宿主 `os.homedir()`/`os.tmpdir()`，杜绝凭 `options.env` 绕过现役隔离防线。
   - 修复 `scripts/takeover-helpers.ts#prepareIsolatedChildEnv`（L297–299）改用 `setEnvCaseInsensitive` 清理 `TEMP`/`TMP`/`TMPDIR` 大小写变体，且 `resolveValidatedExplicitChildTemp`（L241）改用 `readEnvCaseInsensitive`。
-- [ ] **2.2 加固 `executable.ts`、`codex-exe.ts` 与彻底封堵 Git 裸名回退**
+- [x] **2.2 加固 `executable.ts`、`codex-exe.ts` 与彻底封堵 Git 裸名回退**
   - `packages/platform/src/executable.ts#isExecutableFile`（L124–161）：先拒 UNC/设备路径/NTFS ADS（返回 `false`）；L147 补齐 `EPERM` 与 `EACCES` 齐平识别 `win32` `WindowsApps` App Execution Alias 非目录重解析点，严格保持目录 Junction、悬空链接（`ENOENT`）、非重解析点受限文件、非白名单扩展名与 POSIX 无执行权全部拒收。
   - `packages/platform/src/codex-exe.ts`：显式 `CODEX_CLI_PATH`（L247–258）与 Windows MSIX 注册表 `pkgRoot`（L325–329）先过共享 UNC/设备路径/NTFS ADS 拒收（Fail-Closed 返回 `null` 或跳过不安全 `pkgRoot`）。
   - **封堵 Git 两路裸 `'git'` 回退（遵守可执行发现拒收结论）**：
     - `packages/platform/src/workspace.ts#defaultExecGit`（L143–198）：移除 L150 `?? 'git'` 回退；当 `resolveGitExecutable` 返回 `null`（缺失或 `PATH` 仅含被 UNC/ADS 拒收候选）时，零子进程拉起，直接返回 `{ ok: false, stdout: '', stderr: '未找到可用的本地 git 可执行文件。', exitCode: null, errorCode: 'ENOENT' }`（令 `probeWorkspace` 诚实落 `gitState: 'unknown'`）；同时对 `GIT_OPTIONAL_LOCKS`/`GIT_TERMINAL_PROMPT` 改用 `setEnvCaseInsensitive`。
     - `packages/drivers/src/worktrees.ts#getGitExe`（L199–226）：移除 L225 `return 'git'` 回退；显式 `override` 先校验不含 UNC/设备路径/NTFS ADS（违规抛 `ContractError(INVALID_INPUT)`）；`resolveExe('git', ...)` 返回 `null` 时立即 Fail-Closed 抛 `ContractError(ERROR_CODES.UNSUPPORTED, ..., { reason: 'git_not_found' })`，严禁交由子进程重扫 `PATH` 拉起被拒候选。
-- [ ] **2.3 统一 `spawn-process.ts` `.cmd`/`.bat` 构造并由 `hermes-exe.ts` 与 `workspace.ts#defaultExecGit` 共享复用**
+- [x] **2.3 统一 `spawn-process.ts` `.cmd`/`.bat` 构造并由 `hermes-exe.ts` 与 `workspace.ts#defaultExecGit` 共享复用**
   - 在 `packages/platform/src/spawn-process.ts` 抽离并导出 `buildWinCmdSpawnSpec(command, args, env)`：仅针对 `platform === 'win32' && /\.(?:cmd|bat)$/i.test(command)` 生效，采用大小写无关 `ComSpec`、参数 `['/v:off', '/d', '/s', '/c', cmdLine]` 与 `windowsVerbatimArguments: true`；对 `command` 或 `args` 中 `cmd.exe` 不可无损表达的 `[\x00\r\n%"]` Fail-Closed 抛 `ContractError(INVALID_INPUT)`，同时确保含空格/中文/`()`/`&`/`^`/`!` 路径与参数安全透传；**严禁将任何限制扩散到原生 `.exe` 或 POSIX 二进制**。
   - 将 `packages/platform/src/hermes-exe.ts#defaultExecHermesProbe`（L224–240）切换复用 `buildWinCmdSpawnSpec`（补齐 `windowsVerbatimArguments: true`、安全引号与大小写无关 `ComSpec`），并修复 `buildDefaultCommonHermesPaths`（L100–114）`win32` 分支改用 `path.win32.join`。
   - 将 `packages/platform/src/workspace.ts#defaultExecGit`（L164–175）对本地 `git.cmd`/`.bat` 切换复用 `buildWinCmdSpawnSpec`（含 `windowsVerbatimArguments: true`），与 `worktree-git-exec.ts#execGitManaged` 保持一致；原生 `git.exe` 与 POSIX `git` 保持直连 `execFile`。
-- [ ] **2.4 Wave 2 独立验证与提交点**
+- [x] **2.4 Wave 2 独立验证与提交点**
   - 扩充 `tests/unit/platform/executable-alias.test.ts`、`tests/unit/platform/platform.test.ts` 与端到端进程回归：
     - `EPERM` WindowsApps 重解析点正反例 + `codex-exe.ts` UNC/ADS 拒收；
     - 实测 `probeWorkspace` 与 `createWorktreeManager` 在 `PATH` 仅含 UNC `git.exe` 时严格 Fail-Closed 且零子进程拉起（不止测 `isExecutableFile` 返回值）；

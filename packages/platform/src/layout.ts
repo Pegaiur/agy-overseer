@@ -12,6 +12,7 @@ import {
   type PluginIdentity,
   type PluginProfile,
 } from '@ovsr/protocol';
+import { readEnvCaseInsensitive } from './env.ts';
 import {
   assertSafeLocalPath,
   foldPathKey,
@@ -248,8 +249,19 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
   const identity = resolvePluginIdentity(profile);
   const rootDir = realpathSafe(nonEmptyPath(options.rootDir) ?? process.cwd());
   const mode = options.mode ?? detectRuntimeMode(rootDir);
-  const homeDir = nonEmptyPath(options.homeDir) ?? os.homedir();
-  const tempDir = realpathSafe(nonEmptyPath(options.tempDir) ?? os.tmpdir());
+  const explicitHomeDir = nonEmptyPath(options.homeDir);
+  const explicitTempDir = nonEmptyPath(options.tempDir);
+  const envHomeDir =
+    nonEmptyPath(readEnvCaseInsensitive(env, 'USERPROFILE')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'HOME'));
+  const envTempDir =
+    nonEmptyPath(readEnvCaseInsensitive(env, 'TEMP')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'TMP')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'TMPDIR'));
+  const hostHomeDir = os.homedir();
+  const hostTempDir = os.tmpdir();
+  const homeDir = explicitHomeDir ?? envHomeDir ?? hostHomeDir;
+  const tempDir = realpathSafe(explicitTempDir ?? envTempDir ?? hostTempDir);
 
   const defaultDataDir =
     mode === 'dev'
@@ -258,14 +270,37 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
 
   const rawPluginDataDir =
     nonEmptyPath(options.pluginDataDir) ??
-    nonEmptyPath(env['OVSR_PLUGIN_DATA']) ??
-    nonEmptyPath(env['PLUGIN_DATA']) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'OVSR_PLUGIN_DATA')) ??
+    nonEmptyPath(readEnvCaseInsensitive(env, 'PLUGIN_DATA')) ??
     defaultDataDir;
 
   const pluginDataDir = realpathSafe(rawPluginDataDir);
+  const worktreesDir = path.join(tempDir, identity.worktreeDirName);
+  const signalsDir = path.join(tempDir, `${identity.pluginName}-signals`);
 
   if (profile === 'next') {
-    assertIsolatedNextDataDir(pluginDataDir, homeDir, fs.realpathSync.native, tempDir);
+    const dirsToIsolate = [pluginDataDir, worktreesDir, signalsDir];
+    for (const dir of dirsToIsolate) {
+      assertIsolatedNextDataDir(dir, homeDir, fs.realpathSync.native, tempDir);
+    }
+    // 未显式覆盖 options.homeDir/options.tempDir 时双检宿主真实目录，杜绝凭 options.env 绕过隔离防线
+    if (!explicitHomeDir || !explicitTempDir) {
+      const hostFallbackHome = explicitHomeDir ?? hostHomeDir;
+      const hostFallbackTemp = realpathSafe(explicitTempDir ?? hostTempDir);
+      if (
+        foldPathKey(realpathSafe(hostFallbackHome)) !== foldPathKey(realpathSafe(homeDir)) ||
+        foldPathKey(hostFallbackTemp) !== foldPathKey(tempDir)
+      ) {
+        for (const dir of dirsToIsolate) {
+          assertIsolatedNextDataDir(
+            dir,
+            hostFallbackHome,
+            fs.realpathSync.native,
+            hostFallbackTemp,
+          );
+        }
+      }
+    }
   }
 
   const mcpEntryPath =
@@ -289,8 +324,8 @@ export function createRuntimeLayout(options: RuntimeLayoutOptions = {}): Runtime
     runtimeStatePath: path.join(pluginDataDir, 'sidecar-runtime.json'),
     lockPath: path.join(pluginDataDir, 'sidecar.lock'),
     workersConfigPath: path.join(pluginDataDir, 'workers.json'),
-    worktreesDir: path.join(tempDir, identity.worktreeDirName),
-    signalsDir: path.join(tempDir, `${identity.pluginName}-signals`),
+    worktreesDir,
+    signalsDir,
     mcpEntryPath,
     sidecarEntryPath,
     boardHtmlPath: path.join(rootDir, 'dist', 'board.html'),

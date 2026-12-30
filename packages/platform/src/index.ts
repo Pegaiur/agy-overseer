@@ -54,8 +54,10 @@ export {
 export type { SidecarUnresolvedSettlementFault } from '@ovsr/protocol';
 
 export {
+  buildWinCmdSpawnSpec,
   spawnManagedProcess,
   type ManagedSpawnOptions,
+  type WinCmdSpawnSpec,
 } from './spawn-process.ts';
 
 export {
@@ -105,7 +107,10 @@ export {
   WORKER_ROLE_ENV_KEY,
   buildSidecarEnv,
   buildWorkerEnv,
+  deleteEnvCaseInsensitive,
   hasWorkerRoleEnv,
+  readEnvCaseInsensitive,
+  setEnvCaseInsensitive,
 } from './env.ts';
 
 export {

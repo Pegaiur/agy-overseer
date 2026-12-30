@@ -16,6 +16,7 @@ import {
   WORKER_ROLE_ENV_KEY,
   assertIsolatedNextDataDir,
   realpathSafe,
+  setEnvCaseInsensitive,
   type RealpathResolver,
 } from '@ovsr/platform';
 
@@ -442,22 +443,6 @@ export function selectLiveTestFiles(liveDir: string, suite: LiveSuite): readonly
       base.endsWith('-runtime.test.ts')
     );
   });
-}
-
-function setEnvCaseInsensitive(
-  env: Record<string, string | undefined>,
-  key: string,
-  value: string | undefined,
-): void {
-  const upper = key.toUpperCase();
-  for (const existing of Object.keys(env)) {
-    if (existing.toUpperCase() === upper) {
-      delete env[existing];
-    }
-  }
-  if (value !== undefined) {
-    env[key] = value;
-  }
 }
 
 /**
