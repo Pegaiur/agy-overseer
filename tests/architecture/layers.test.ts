@@ -1,4 +1,4 @@
-// tests/architecture/layers.test.ts — 基于 TypeScript AST 的 7 包单向 DAG、跨包相对路径、ImportTypeNode、单文件行数与隔离守卫（含负向自检）
+// tests/architecture/layers.test.ts — 基于 TypeScript AST 的 7 包单向 DAG、跨包相对路径、ImportTypeNode 与隔离守卫（含负向自检）
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,15 +14,12 @@ import {
   inspectFileCapacity,
   inspectTsFileAst,
   resolveRelativePosix,
-  validateMaxFileLines,
   validateRelativeExtensions,
   type SourceViolation,
 } from '../support/ts-ast.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-
-const MAX_FILE_LINES = 800;
 
 const FORBIDDEN_DOM_HTML_APIS = [
   'innerHTML',
@@ -72,17 +69,12 @@ function inspectLayerAst(filePath: string, content: string) {
   return inspectTsFileAst(filePath, content, LAYER_AST_OPTIONS);
 }
 
-function validateLineLimit(relFile: string, content: string): SourceViolation[] {
-  return validateMaxFileLines(relFile, content, MAX_FILE_LINES);
-}
-
 function validatePackageSource(
   pkgDir: PackageDir,
   relFile: string,
   content: string,
 ): SourceViolation[] {
   const violations: SourceViolation[] = [];
-  violations.push(...validateLineLimit(relFile, content));
 
   if (relFile.endsWith('.tsx') && pkgDir !== 'ui') {
     violations.push({
@@ -326,7 +318,7 @@ test('精确 7 个扁平私有 workspace 包与 package.json 单向 DAG 声明�
   }
 });
 
-test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportTypeNode 校验、相对 .ts 后缀与 <=800 行硬上限', () => {
+test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportTypeNode 校验与相对 .ts 后缀', () => {
   const violations: SourceViolation[] = [];
   const protocolFiles = new Map<string, string>();
   const uiFiles = new Map<string, string>();
@@ -391,7 +383,6 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
           detail: `${extraDir}/ 目录严禁存放 .tsx 文件。`,
         });
       }
-      violations.push(...validateLineLimit(relFile, content));
       const ast = inspectLayerAst(relFile, content);
       violations.push(...validateRelativeExtensions(relFile, ast.specifiers));
     }
@@ -404,7 +395,7 @@ test('全仓 7 包源码满足单向 DAG、跨包相对路径阻断、ImportType
   );
 });
 
-test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接工具泄露、缺失 .ts 后缀与超 800 行均被拦截', () => {
+test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接工具泄露与缺失 .ts 后缀均被拦截', () => {
   // 1. 裸包越界导入（mcp -> store, platform -> drivers）
   assert.ok(
     validatePackageSource(
@@ -638,7 +629,7 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
     ).some((v) => v.rule === 'relative-ts-extension'),
   );
 
-  // 7. 相对导入缺失 .ts 后缀与超 800 行
+  // 7. 相对导入缺失 .ts 后缀
   assert.ok(
     validatePackageSource(
       'protocol',
@@ -646,15 +637,8 @@ test('负向自检：越界导入、跨包相对导入、ImportTypeNode、间接
       "export * from './version';\n",
     ).some((v) => v.rule === 'relative-ts-extension'),
   );
-  const ok800 = Array.from({ length: 800 }, () => '// ok').join('\n');
-  const over801 = Array.from({ length: 801 }, () => '// over').join('\n');
-  assert.deepEqual(validateLineLimit('packages/protocol/src/ok800.ts', ok800), []);
-  assert.ok(
-    validateLineLimit('packages/protocol/src/over801.ts', over801).some(
-      (v) => v.rule === 'max-file-lines',
-    ),
-  );
   // 8. 非阻塞单文件容量提示分级（ok / near_limit / over_limit）
+  const over801 = Array.from({ length: 801 }, () => '// over').join('\n');
   assert.equal(inspectFileCapacity('a.ts', 'const a = 1;\n').level, 'ok');
   assert.equal(
     inspectFileCapacity('b.ts', Array.from({ length: 700 }, () => '// x').join('\n')).level,

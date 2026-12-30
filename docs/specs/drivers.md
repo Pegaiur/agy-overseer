@@ -159,7 +159,7 @@
 ## 变更决策与待偿债务
 
 ### 已定架构决策
-- **三平级驱动零后门默认装配与上下文拆分**：`packages/sidecar/src/entry.ts#startSidecar` 与 `createDefaultDriverRegistry({ includeAdapters: true })` 直接装配生产态三驱动（离线测试仅经临时 `PATH` 或构造注入假子进程，生产零后门）；`packages/sidecar/src/dispatch-context.ts` 独立承载上下文与 worktree 编排，严守 800 行单文件上限。
+- **三平级驱动零后门默认装配与上下文拆分**：`packages/sidecar/src/entry.ts#startSidecar` 与 `createDefaultDriverRegistry({ includeAdapters: true })` 直接装配生产态三驱动（离线测试仅经临时 `PATH` 或构造注入假子进程，生产零后门）；`packages/sidecar/src/dispatch-context.ts` 独立承载上下文与 worktree 编排。
 - **Worktree 回滚、`reuse` 复核与共享指针核验**：显式 `worktree` 建树后入账失败或排空立即回滚清理；`reuse` 异步只读 `attachExistingWorktree` 后必复核 Case `running` 与 `segment`；`worktrees.ts` 与 `board-projection.ts` 共享 `packages/platform/src/linked-worktree.ts#inspectLinkedWorktreePointersSync` 纯同步五步核验。
 - **单飞热读、冻结快照与能力单一真相源**：`WorkersConfigLoader` 按需异步单飞热读并将生效快照以 `snapshotVersion: 1` 冻结入 `runs.execution_json`；`STATIC_DRIVER_CAPABILITIES`/`narrowDriverCapabilitiesWithWarnings`/`checkDriverCapabilityRequirements` 下沉 `@ovsr/protocol/drivers.ts` 单源维护，消除 `candidates`/`alternatives` 口径漂移与冗余探活。
   - `parseWorkersConfig` 对显式 `enabled: false` 且含非法字段的内置槽保禁用并优先报 `worker_disabled`，对未显式禁用但含非法字段的内置槽局部隔离报 `worker_config_invalid`（不回落 `enabled: true`、不入候选、不写回磁盘）；开放槽位/预设级可选 `mode` 并保 `agy-acp` 默认 `mode="auto"`。

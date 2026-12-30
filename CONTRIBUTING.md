@@ -61,7 +61,7 @@ pnpm run live
 
 - **Version Isolation**: `packages/protocol/src/version.ts`, root `package.json`, `plugin/plugin.json`, and all 7 `packages/*/package.json` files must stay synchronized (verified by `pnpm run version:check`). Routine feature, bug-fix, and doc PRs **must not bump version numbers**.
 - **TypeScript Native Type Stripping Discipline**: Keep `strict`, `noEmit`, `erasableSyntaxOnly`, `verbatimModuleSyntax`, and `allowImportingTsExtensions` green — no `enum`, no parameter properties, no runtime `namespace`, no custom path aliases; keep all 6 non-UI packages pure `.ts` with explicit `.ts` relative extensions (while `@ovsr/ui` additionally enables `jsx: "react-jsx"` with `types: []` and explicit `.tsx` relative imports).
-- **Single-File Size Limit**: Keep every production and test source file `<= 800` lines (enforced by architecture tests).
+- **Single-File Cohesion Guideline**: No hard single-file line cap is enforced; split source and test files by cohesive responsibility (`pnpm run check:capacity` provides a non-blocking ~800-line reference hint). Do not minify formatting, strip comments, or mechanically split files just to chase line counts.
 - **Commit Messages**: Use Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `perf:`). Clear Chinese or English descriptions are welcome.
 - **Verification**: Before opening a PR, run `pnpm run typecheck`, `pnpm run version:check`, `pnpm run test:all`, and `pnpm run build`.
 
