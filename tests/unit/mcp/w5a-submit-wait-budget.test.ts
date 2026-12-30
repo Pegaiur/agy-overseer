@@ -665,7 +665,7 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
   });
   assert.deepEqual(tightData.items, []);
 
-  // 5. step 携带 brief/members 必须被封闭校验拒绝；submit_wait 7 分支 oneOf Schema 与 mcp_config.json 660s/background 配置就位
+  // 5. step 携带 brief/members 必须被封闭校验拒绝；submit_wait 4 路动作 oneOf Schema 与 mcp_config.json 660s/background 配置就位
   assert.throws(
     () =>
       validateSubmitWaitInput({
@@ -679,7 +679,12 @@ test('Rework 回归：写期取消遇抛错抑制回包、写超硬截止线返 
     InvalidParamsError,
   );
   const swDef = buildCanonicalToolDefinitions('next').find((d) => d.name === 'overseer_submit_wait')!;
-  assert.equal(swDef.inputSchema.oneOf?.length, 7, 'overseer_submit_wait 须暴露 7 个封闭 V6 Schema 分支');
+  const swBranches = (swDef.inputSchema.oneOf ?? []) as readonly Record<string, unknown>[];
+  assert.equal(swBranches.length, 4, 'overseer_submit_wait 须暴露 4 个封闭 V6 动作分支');
+  assert.ok(swBranches.some((b) => !(b['properties'] as Record<string, unknown> | undefined)?.['action'] && !((b['required'] as readonly string[] | undefined) ?? []).includes('workerId')));
+  assert.ok(swBranches.some((b) => !(b['properties'] as Record<string, unknown> | undefined)?.['action'] && ((b['required'] as readonly string[] | undefined) ?? []).includes('workerId')));
+  assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'open'));
+  assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'step'));
 
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const mcpConfig = JSON.parse(

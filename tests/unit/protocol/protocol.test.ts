@@ -142,7 +142,7 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(isTerminalRunStatus('unknown'), true);
   assert.equal(isTerminalRunStatus('running'), false);
 
-  // V6 W3A：QUERY_TOOL_SCHEMA 与 QUERY_ALL_KEYS/11 视图（含 workers）及边界严格同步；submit_wait 7 分支对齐
+  // V6 W3A + P1b：QUERY_TOOL_SCHEMA 与 QUERY_ALL_KEYS/11 视图同步；submit_wait 精确 4 路动作分支且选择器接受集合与原 7 路等价
   const queryDef = byName.get('overseer_query')!;
   const queryProps = queryDef.inputSchema.properties ?? {};
   assert.deepEqual(Object.keys(queryProps).sort(), [...QUERY_ALL_KEYS].sort());
@@ -153,31 +153,106 @@ test('规范工具清单精确包含 10 个工具、精确 _meta 与 5 个主持
   assert.equal(queryProps['limit']?.['minimum'], 1);
   assert.equal(queryProps['limit']?.['maximum'], 65536);
 
+  // 全部 10 工具 Schema 严禁出现 $defs / $ref
+  for (const def of releaseDefs) {
+    const serialized = JSON.stringify(def.inputSchema);
+    assert.equal(serialized.includes('"$defs"'), false, `${def.name} 严禁使用 $defs`);
+    assert.equal(serialized.includes('"$ref"'), false, `${def.name} 严禁使用 $ref`);
+  }
+
   const submitWaitDef = byName.get('overseer_submit_wait')!;
-  const submitWaitBranches = submitWaitDef.inputSchema.oneOf ?? [];
-  assert.equal(submitWaitBranches.length, 7);
-  const dispatchBranch0 = submitWaitBranches[0] as {
-    readonly properties?: Record<string, Record<string, unknown>>;
+  const submitWaitBranches = (submitWaitDef.inputSchema.oneOf ?? []) as readonly Record<string, unknown>[];
+  assert.equal(submitWaitBranches.length, 4);
+  const findSwBranch = (
+    predicate: (branch: Record<string, unknown>, props: Record<string, Record<string, unknown>>, req: readonly string[]) => boolean,
+  ): Record<string, unknown> => {
+    const found = submitWaitBranches.find((b) =>
+      predicate(
+        b,
+        (b['properties'] ?? {}) as Record<string, Record<string, unknown>>,
+        (b['required'] ?? []) as readonly string[],
+      ),
+    );
+    assert.ok(found, '缺少预期 overseer_submit_wait 分支');
+    return found;
   };
-  const dispatchContinueBranch = submitWaitBranches[4] as {
-    readonly properties?: Record<string, Record<string, unknown>>;
+  const dispatchCreateBranch = findSwBranch((_b, props, req) => !props['action'] && !req.includes('workerId'));
+  const dispatchContinueBranch = findSwBranch((_b, props, req) => !props['action'] && req.includes('workerId'));
+  const caseOpenBranch = findSwBranch((_b, props) => props['action']?.['const'] === 'open');
+  const caseStepBranch = findSwBranch((_b, props) => props['action']?.['const'] === 'step');
+
+  const propsOf = (b: Record<string, unknown>) =>
+    (b['properties'] ?? {}) as Record<string, Record<string, unknown>>;
+  assert.deepEqual(propsOf(caseOpenBranch)['policy']?.['enum'], ['round_robin', 'verify_loop']);
+  assert.deepEqual(propsOf(caseOpenBranch)['peerMode']?.['enum'], ['inline', 'end_turn']);
+  assert.deepEqual(propsOf(caseOpenBranch)['end']?.['enum'], ['unanimous', 'explicit']);
+  assert.equal(propsOf(caseOpenBranch)['maxRounds']?.['minimum'], 1);
+  assert.equal(propsOf(caseOpenBranch)['maxRounds']?.['maximum'], 32);
+  assert.equal(propsOf(dispatchCreateBranch)['mode']?.['type'], 'string');
+  assert.equal(typeof propsOf(dispatchCreateBranch)['mode']?.['description'], 'string');
+  assert.equal(propsOf(dispatchContinueBranch)['mode']?.['type'], 'string');
+  assert.equal(propsOf(caseOpenBranch)['mode'], undefined, 'V6 case(open) 禁止顶层 mode');
+  assert.equal(propsOf(caseStepBranch)['mode'], undefined, 'submit_wait step 分支维持封闭键集禁止 mode');
+
+  // 最小 JSON Schema 分支匹配器：校验 4 路 dispatch_create 三选择器 8 种组合与原 7 路完全等价，且 dispatch_continue 拒收路径/profile/purpose
+  const matchesBranch = (schema: Record<string, unknown>, payload: Record<string, unknown>): boolean => {
+    const req = (schema['required'] ?? []) as readonly string[];
+    for (const r of req) {
+      if (!(r in payload)) return false;
+    }
+    const props = propsOf(schema);
+    if (schema['additionalProperties'] === false) {
+      for (const k of Object.keys(payload)) {
+        if (!(k in props)) return false;
+      }
+    }
+    for (const [k, v] of Object.entries(payload)) {
+      const p = props[k];
+      if (!p) continue;
+      if (p['type'] === 'string') {
+        if (typeof v !== 'string') return false;
+        if (typeof p['minLength'] === 'number' && v.length < p['minLength']) return false;
+      }
+    }
+    const notNode = schema['not'] as Record<string, unknown> | undefined;
+    if (notNode && Array.isArray(notNode['anyOf'])) {
+      const hitExcluded = (notNode['anyOf'] as readonly Record<string, unknown>[]).some((sub) => {
+        const subReq = (sub['required'] ?? []) as readonly string[];
+        return subReq.every((r) => r in payload);
+      });
+      if (hitExcluded) return false;
+    }
+    return true;
   };
-  const caseOpenBranch = submitWaitBranches[5] as {
-    readonly properties?: Record<string, Record<string, unknown>>;
-  };
-  const caseStepBranch = submitWaitBranches[6] as {
-    readonly properties?: Record<string, Record<string, unknown>>;
-  };
-  assert.deepEqual(caseOpenBranch.properties?.['policy']?.['enum'], ['round_robin', 'verify_loop']);
-  assert.deepEqual(caseOpenBranch.properties?.['peerMode']?.['enum'], ['inline', 'end_turn']);
-  assert.deepEqual(caseOpenBranch.properties?.['end']?.['enum'], ['unanimous', 'explicit']);
-  assert.equal(caseOpenBranch.properties?.['maxRounds']?.['minimum'], 1);
-  assert.equal(caseOpenBranch.properties?.['maxRounds']?.['maximum'], 32);
-  assert.equal(dispatchBranch0.properties?.['mode']?.['type'], 'string');
-  assert.equal(typeof dispatchBranch0.properties?.['mode']?.['description'], 'string');
-  assert.equal(dispatchContinueBranch.properties?.['mode']?.['type'], 'string');
-  assert.equal(caseOpenBranch.properties?.['mode'], undefined, 'V6 case(open) 禁止顶层 mode');
-  assert.equal(caseStepBranch.properties?.['mode'], undefined, 'submit_wait step 分支维持封闭键集禁止 mode');
+
+  const selectorMatrix: readonly { readonly payload: Record<string, unknown>; readonly expected: boolean }[] = [
+    { payload: { brief: 'ok' }, expected: true },
+    { payload: { brief: 'ok', projectPath: '/repo' }, expected: true },
+    { payload: { brief: 'ok', cwd: '/repo/sub' }, expected: true },
+    { payload: { brief: 'ok', projectId: 'proj-1' }, expected: true },
+    { payload: { brief: 'ok', projectPath: '/repo', cwd: '/repo/sub' }, expected: false },
+    { payload: { brief: 'ok', projectPath: '/repo', projectId: 'proj-1' }, expected: false },
+    { payload: { brief: 'ok', cwd: '/repo/sub', projectId: 'proj-1' }, expected: false },
+    { payload: { brief: 'ok', projectPath: '/repo', cwd: '/repo/sub', projectId: 'proj-1' }, expected: false },
+    { payload: { brief: 'ok', projectPath: '' }, expected: false },
+    { payload: { brief: 'ok', cwd: '' }, expected: false },
+    { payload: { brief: 'ok', projectId: '' }, expected: false },
+  ];
+  for (const { payload, expected } of selectorMatrix) {
+    assert.equal(
+      matchesBranch(dispatchCreateBranch, payload),
+      expected,
+      `dispatch_create 选择器接受集合漂移：${JSON.stringify(payload)}`,
+    );
+  }
+  assert.equal(matchesBranch(dispatchContinueBranch, { workerId: 'wrk-1', brief: 'hi' }), true);
+  for (const forbidden of ['projectPath', 'cwd', 'projectId', 'profile', 'purpose'] as const) {
+    assert.equal(
+      matchesBranch(dispatchContinueBranch, { workerId: 'wrk-1', brief: 'hi', [forbidden]: 'x' }),
+      false,
+      `dispatch_continue 必须拒收 ${forbidden}`,
+    );
+  }
 });
 
 test('normalizeBoardSuggestedActions 归一化旧 retry/resume* -> step*、过滤 query_detail、保序去重 <= 3 与 unresolvedRunIds 置首 release', () => {

@@ -414,25 +414,29 @@ test('conversation-id.ts 单源归一化/写边界校验与写工具 Schema patt
   const emoji129 = '🚀'.repeat(129);
   const emoji256 = '🚀'.repeat(256);
 
-  // 工具 Schema 同步：dispatch(create/continue) / case(open) / submit_wait 共享单源 pattern 且无冲突的原始串 minLength/maxLength
+  // 工具 Schema 同步：dispatch(create/continue) / case(open) / submit_wait(create/continue/open) 共享单源 pattern 且无冲突的原始串 minLength/maxLength
   const defs = new Map(buildCanonicalToolDefinitions('next').map((t) => [t.name, t.inputSchema]));
-  const dispatchBranches = defs.get('overseer_dispatch')?.oneOf as Array<Record<string, unknown>>;
+  const propsOf = (b: Record<string, unknown>) =>
+    (b['properties'] ?? {}) as Record<string, Record<string, unknown>>;
+  const reqOf = (b: Record<string, unknown>) => (b['required'] ?? []) as readonly string[];
+  const dispatchBranches = (defs.get('overseer_dispatch')?.oneOf ?? []) as Array<Record<string, unknown>>;
+  const dispatchCreate = dispatchBranches.find((b) => !propsOf(b)['action'] && !reqOf(b).includes('workerId'));
+  const dispatchContinue = dispatchBranches.find((b) => !propsOf(b)['action'] && reqOf(b).includes('workerId'));
+  const caseOpen = ((defs.get('overseer_case')?.oneOf ?? []) as Array<Record<string, unknown>>).find(
+    (b) => propsOf(b)['action']?.['const'] === 'open',
+  );
+  const submitWaitBranches = (defs.get('overseer_submit_wait')?.oneOf ?? []) as Array<Record<string, unknown>>;
+  assert.equal(submitWaitBranches.length, 4, 'overseer_submit_wait 应为 4 个动作分支');
   const writeSchemas: Array<Record<string, unknown> | undefined> = [
-    (dispatchBranches[0]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
-    (dispatchBranches[1]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
-    (
-      (defs.get('overseer_case')?.oneOf as Array<Record<string, unknown>>)[0]?.['properties'] as Record<
-        string,
-        Record<string, unknown>
-      >
-    )?.['conversationId'],
+    dispatchCreate ? propsOf(dispatchCreate)['conversationId'] : undefined,
+    dispatchContinue ? propsOf(dispatchContinue)['conversationId'] : undefined,
+    caseOpen ? propsOf(caseOpen)['conversationId'] : undefined,
   ];
-  const submitWaitBranches = defs.get('overseer_submit_wait')?.oneOf as Array<Record<string, unknown>>;
-  for (let i = 0; i < 6; i += 1) {
-    writeSchemas.push(
-      (submitWaitBranches[i]?.['properties'] as Record<string, Record<string, unknown>>)?.['conversationId'],
-    );
+  for (const branch of submitWaitBranches) {
+    if (propsOf(branch)['action']?.['const'] === 'step') continue;
+    writeSchemas.push(propsOf(branch)['conversationId']);
   }
+  assert.equal(writeSchemas.length, 6, '应覆盖 dispatch(create/continue)、case(open) 及 submit_wait 对应 3 分支');
   for (const [idx, schema] of writeSchemas.entries()) {
     assert.equal(schema?.['type'], 'string', `写入口 #${idx} conversationId.type 须为 string`);
     assert.equal(schema?.['pattern'], CONVERSATION_ID_PATTERN, `写入口 #${idx} 须共享单源 CONVERSATION_ID_PATTERN`);

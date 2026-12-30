@@ -334,7 +334,9 @@ test('边界 3a/3b：file:// 拒绝远程 UNC host；overseer_submit_wait 各分
   const swDef = defs.find((d) => d.name === 'overseer_submit_wait')!;
   const branches = (swDef.inputSchema.oneOf ?? []) as Array<Record<string, any>>;
   const dispatchBranches = branches.filter((b) => !b['properties']?.['action']);
-  assert.equal(dispatchBranches.length, 5);
+  assert.equal(dispatchBranches.length, 2);
+  assert.ok(dispatchBranches.some((b) => !(b['required'] ?? []).includes('workerId')));
+  assert.ok(dispatchBranches.some((b) => (b['required'] ?? []).includes('workerId')));
   for (const b of dispatchBranches) {
     assert.equal(b['properties']['maxRuns'], undefined);
   }

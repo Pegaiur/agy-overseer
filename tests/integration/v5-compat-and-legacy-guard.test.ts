@@ -160,13 +160,16 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   const byName = new Map(defs.map((d) => [d.name, d]));
   const dispatchDef = byName.get('overseer_dispatch')!;
   assert.equal(dispatchDef.inputSchema.oneOf?.length, 4);
-  const dispatchCreateProps = (dispatchDef.inputSchema.oneOf?.[0]?.['properties'] ?? {}) as Record<
-    string,
-    unknown
-  >;
+  const dispatchCreateBranch = (dispatchDef.inputSchema.oneOf ?? []).find((b) => {
+    const props = (b['properties'] ?? {}) as Record<string, unknown>;
+    const req = (b['required'] ?? []) as readonly string[];
+    return !('action' in props) && !req.includes('workerId');
+  });
+  assert.ok(dispatchCreateBranch, 'overseer_dispatch 必须包含新建分支');
+  const dispatchCreateProps = (dispatchCreateBranch['properties'] ?? {}) as Record<string, unknown>;
   assert.ok(dispatchCreateProps['brief']);
   assert.equal(dispatchCreateProps['prompt'], undefined);
-  assert.equal(dispatchDef.inputSchema.oneOf?.[0]?.['additionalProperties'], false);
+  assert.equal(dispatchCreateBranch['additionalProperties'], false);
 
   const queryDef = byName.get('overseer_query')!;
   assert.ok(queryDef.inputSchema.properties?.['projectPath']);
@@ -209,7 +212,12 @@ test('V6 规范 10 工具 Schema 完整非空，拒收废弃 prompt 别名且保
   assert.ok(waitDef.inputSchema.properties?.['requestIds']);
 
   const swDef = byName.get('overseer_submit_wait')!;
-  assert.equal(swDef.inputSchema.oneOf?.length, 7);
+  const swBranches = (swDef.inputSchema.oneOf ?? []) as readonly Record<string, unknown>[];
+  assert.equal(swBranches.length, 4);
+  assert.ok(swBranches.some((b) => !(b['properties'] as Record<string, unknown> | undefined)?.['action'] && !((b['required'] as readonly string[] | undefined) ?? []).includes('workerId')));
+  assert.ok(swBranches.some((b) => !(b['properties'] as Record<string, unknown> | undefined)?.['action'] && ((b['required'] as readonly string[] | undefined) ?? []).includes('workerId')));
+  assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'open'));
+  assert.ok(swBranches.some((b) => ((b['properties'] as Record<string, Record<string, unknown>> | undefined)?.['action']?.['const']) === 'step'));
 
   // V6 单轨显式拒收废弃 prompt 别名，仅接受 brief
   assert.throws(
