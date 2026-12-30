@@ -22,6 +22,7 @@ import {
   clipReconcileExcerptUtf8,
   collectCodexFinalReport,
   extractTurnOutcomeFromThread,
+  matchDesktopProject,
   trimCodexReportEdges,
 } from '../../../packages/drivers/src/codex-gpt-protocol.ts';
 import { resolveSettlementPreviews } from '../../../packages/sidecar/src/settlement-diagnostics.ts';
@@ -737,5 +738,277 @@ test('Codex 终态摘要与预览剥离顶层 ovsr-action 围栏：短报告/嵌
     }
   } finally {
     fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test('matchDesktopProject 与异盘根证据：兼容 8.3/Junction/\\\\?\\、盘根 / 与 C:/ 边界及跨平台合成路径零 realpath', () => {
+  const isWin = process.platform === 'win32';
+  const aliasMap = new Map<string, string>(
+    isWin
+      ? [
+          ['C:\\SHORTN~1\\repo', 'C:\\ShortNameLong\\repo'],
+          ['C:\\SHORTN~1\\repo\\sub', 'C:\\ShortNameLong\\repo\\sub'],
+          ['D:\\junc-to-c', 'C:\\ShortNameLong\\repo'],
+          ['\\\\?\\C:\\ShortNameLong\\repo', 'C:\\ShortNameLong\\repo'],
+          ['C:\\ShortNameLong\\repo', 'C:\\ShortNameLong\\repo'],
+          ['C:\\ShortNameLong\\repo\\sub', 'C:\\ShortNameLong\\repo\\sub'],
+          ['C:\\ShortNameLong\\repo2', 'C:\\ShortNameLong\\repo2'],
+        ]
+      : [
+          ['/short-alias/repo', '/real/long/repo'],
+          ['/short-alias/repo/sub', '/real/long/repo/sub'],
+          ['/junc-to-repo', '/real/long/repo'],
+          ['/real/long/repo', '/real/long/repo'],
+          ['/real/long/repo/sub', '/real/long/repo/sub'],
+          ['/real/long/repo2', '/real/long/repo2'],
+        ],
+  );
+  const fakeRealpath = (p: string): string => {
+    for (const [k, v] of aliasMap.entries()) {
+      const match = isWin ? p.toLowerCase() === k.toLowerCase() : p === k;
+      if (match) return v;
+    }
+    const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+    err.code = 'ENOENT';
+    throw err;
+  };
+
+  // 1. 本机平台下经 resolveReal 兼容 8.3 / Junction / \\?\ 扩展路径与未创建子目录
+  if (isWin) {
+    assert.equal(
+      matchDesktopProject([{ id: 'p-repo', rootPath: 'C:\\SHORTN~1\\repo' }], {
+        cwd: '\\\\?\\C:\\ShortNameLong\\repo\\sub\\missing',
+        resolveReal: fakeRealpath,
+      })?.id,
+      'p-repo',
+    );
+    assert.equal(
+      matchDesktopProject([{ id: 'p-repo', rootPath: 'D:\\junc-to-c' }], {
+        cwd: 'C:\\SHORTN~1\\repo',
+        resolveReal: fakeRealpath,
+      })?.id,
+      'p-repo',
+    );
+    // 跨盘 Junction 指向同卷目标时，fallback 同名匹配不得误报异盘冲突
+    assert.equal(
+      matchDesktopProject([{ id: 'repo', name: 'repo', rootPath: 'D:\\junc-to-c' }], {
+        cwd: 'C:\\ShortNameLong\\other\\repo',
+        fallbackProjectName: 'repo',
+        resolveReal: fakeRealpath,
+      })?.id,
+      'repo',
+    );
+  } else {
+    assert.equal(
+      matchDesktopProject([{ id: 'p-repo', rootPath: '/short-alias/repo' }], {
+        cwd: '/real/long/repo/sub/missing',
+        resolveReal: fakeRealpath,
+      })?.id,
+      'p-repo',
+    );
+    assert.equal(
+      matchDesktopProject([{ id: 'p-repo', rootPath: '/junc-to-repo' }], {
+        cwd: '/short-alias/repo',
+        resolveReal: fakeRealpath,
+      })?.id,
+      'p-repo',
+    );
+  }
+
+  // 2. 跨平台合成路径绝不误调本机 realpath（resolveRealCalls === 0）
+  let syntheticRealpathCalls = 0;
+  const spyRealpath = (p: string): string => {
+    syntheticRealpathCalls += 1;
+    return p;
+  };
+  if (isWin) {
+    assert.equal(
+      matchDesktopProject(
+        [
+          { id: 'posix-root', rootPath: '/' },
+          { id: 'posix-repo', rootPath: '/work/repo' },
+        ],
+        { cwd: '/work/repo/src', platform: 'linux', resolveReal: spyRealpath },
+      )?.id,
+      'posix-repo',
+    );
+    // Windows 宿主省略 platform 时传入 POSIX 路径同样不调本机 realpath
+    assert.equal(
+      matchDesktopProject([{ id: 'posix-root', rootPath: '/' }], {
+        cwd: '/work/repo',
+        resolveReal: spyRealpath,
+      })?.id,
+      'posix-root',
+    );
+    assert.equal(syntheticRealpathCalls, 0, 'Windows 宿主对 POSIX 合成路径严禁调用本机 realpath');
+  } else {
+    assert.equal(
+      matchDesktopProject(
+        [
+          { id: 'win-drive-root', rootPath: 'C:\\' },
+          { id: 'win-repo', rootPath: 'C:\\Dev\\Repo' },
+        ],
+        { cwd: '\\\\?\\C:\\dev\\repo\\packages\\app', platform: 'win32', resolveReal: spyRealpath },
+      )?.id,
+      'win-repo',
+    );
+    // POSIX 宿主省略 platform 时传入 Windows 路径同样不调本机 realpath
+    assert.equal(
+      matchDesktopProject([{ id: 'win-root', rootPath: 'C:\\' }], {
+        cwd: 'C:\\dev\\repo',
+        resolveReal: spyRealpath,
+      })?.id,
+      'win-root',
+    );
+    assert.equal(syntheticRealpathCalls, 0, 'POSIX 宿主对 Windows 合成路径严禁调用本机 realpath');
+  }
+
+  // 3. 盘根 '/' 与 'C:/' 精确与祖先边界、部分前缀防误配与跨盘/UNC 隔离
+  assert.equal(
+    matchDesktopProject([{ id: 'posix-root', rootPath: '/' }], {
+      cwd: '/',
+      platform: 'linux',
+    })?.id,
+    'posix-root',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'posix-root', rootPath: '/' }], {
+      cwd: '/repo/sub',
+      platform: 'linux',
+    })?.id,
+    'posix-root',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'posix-root', rootPath: '/' }], {
+      cwd: '//server/share/repo',
+      platform: 'linux',
+    }),
+    null,
+    'POSIX 盘根 / 严禁误匹配 UNC //server/share',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'posix-root', rootPath: '/' }], {
+      cwd: 'C:/repo',
+      platform: 'linux',
+    }),
+    null,
+    'POSIX 盘根 / 严禁误匹配 Windows 盘符路径',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'win-c-root', rootPath: '\\\\?\\C:\\' }], {
+      cwd: 'c:/',
+      platform: 'win32',
+    })?.id,
+    'win-c-root',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'win-c-root', rootPath: 'C:\\' }], {
+      cwd: 'C:\\Users\\demo',
+      platform: 'win32',
+    })?.id,
+    'win-c-root',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'win-c-root', rootPath: 'C:\\' }], {
+      cwd: 'D:\\Users\\demo',
+      platform: 'win32',
+    }),
+    null,
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'win-repo', rootPath: 'C:\\repo' }], {
+      cwd: 'C:\\repo2\\sub',
+      platform: 'win32',
+    }),
+    null,
+    '部分前缀 C:/repo 严禁误匹配 C:/repo2',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'unc-share', rootPath: '\\\\srv\\share' }], {
+      cwd: '\\\\srv\\share2\\sub',
+      platform: 'win32',
+    }),
+    null,
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'empty-unc', rootPath: '//' }], {
+      cwd: '//srv/share/repo',
+      platform: 'win32',
+    }),
+    null,
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'empty-root', rootPath: '/' }], {
+      cwd: '   ',
+      platform: 'linux',
+    }),
+    null,
+  );
+
+  // 4. hasExplicitCrossDriveRootEvidence 经 fallbackProjectName 验证异盘/盘根/UNC 隔离与多根放行
+  assert.equal(
+    matchDesktopProject([{ id: 'same', name: 'same', rootPath: '/' }], {
+      cwd: 'C:\\work\\same',
+      fallbackProjectName: 'same',
+      platform: 'win32',
+    }),
+    null,
+    'POSIX 盘根 / 与 Windows C: 存在明确异盘证据，禁止同名兜底',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'same', name: 'same', rootPath: 'C:\\' }], {
+      cwd: 'D:\\work\\same',
+      fallbackProjectName: 'same',
+      platform: 'win32',
+    }),
+    null,
+    'C:/ 与 D:/ 存在明确异盘证据，禁止同名兜底',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'same', name: 'same', rootPath: '\\\\srv\\share\\same' }], {
+      cwd: 'C:\\work\\same',
+      fallbackProjectName: 'same',
+      platform: 'win32',
+    }),
+    null,
+    'UNC 根与本地盘符存在明确异盘证据，禁止同名兜底',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'same', name: 'same', roots: ['C:\\other', 'D:\\alt'] }], {
+      cwd: 'D:\\work\\same',
+      fallbackProjectName: 'same',
+      platform: 'win32',
+    })?.id,
+    'same',
+    '候选多根包含同卷 D: 时允许同名兜底',
+  );
+
+  // 5. 跨平台合成路径越过 Windows 盘根 `..` 必须钳位盘根保盘符（严禁丢盘符致异盘误配）且零本机 realpath
+  let clampRealpathCalls = 0;
+  const clampSpy = (p: string): string => {
+    clampRealpathCalls += 1;
+    return p;
+  };
+  assert.equal(
+    matchDesktopProject([{ id: 'c-same', name: 'same', rootPath: 'C:/../same' }], {
+      cwd: 'D:/../same/sub',
+      fallbackProjectName: 'same',
+      platform: 'win32',
+      resolveReal: clampSpy,
+    }),
+    null,
+    'C:/../same 与 D:/../same/sub 必须保留各自盘符并拒绝异盘祖先匹配与同名兜底',
+  );
+  assert.equal(
+    matchDesktopProject([{ id: 'c-same', name: 'same', rootPath: 'C:/../same' }], {
+      cwd: 'C:/../same/sub',
+      platform: 'win32',
+      resolveReal: clampSpy,
+    })?.id,
+    'c-same',
+    '同盘 C:/../same/sub 钳位盘根后必须正确命中 C:/same',
+  );
+  if (!isWin) {
+    assert.equal(clampRealpathCalls, 0, 'POSIX 宿主对 Windows 合成盘根越界路径严禁调用本机 realpath');
   }
 });

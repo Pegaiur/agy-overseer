@@ -39,15 +39,16 @@ export function normalizeWinPath(rawPath: string): string {
     return `//${normalizedRest}`;
   }
 
-  let normalized = path.posix.normalize(text);
-  const driveMatch = /^([a-zA-Z]):(\/.*)?$/.exec(normalized);
-  if (driveMatch) {
-    const drive = driveMatch[1]!.toUpperCase();
-    const rest = driveMatch[2] ?? '/';
-    const trimmedRest = rest.length > 1 ? rest.replace(/\/+$/, '') : rest;
+  const rawDriveMatch = /^([a-zA-Z]):(\/.*)?$/.exec(text);
+  if (rawDriveMatch) {
+    const drive = rawDriveMatch[1]!.toUpperCase();
+    const rawRest = rawDriveMatch[2] ?? '/';
+    const normRest = path.posix.normalize(rawRest);
+    const trimmedRest = normRest.length > 1 ? normRest.replace(/\/+$/, '') : normRest;
     return `${drive}:${trimmedRest}`;
   }
 
+  let normalized = path.posix.normalize(text);
   if (normalized.length > 1) {
     normalized = normalized.replace(/\/+$/, '');
   }

@@ -50,6 +50,7 @@ export const DELIVERED_BINDING_KEYS: ReadonlySet<string> = new Set([
   'deliveredEntryPaths',
   'deliveredPeerGuide',
   'deliveredImagePaths',
+  'deliveredImageKeys',
   'deliveredOmittedImagePaths',
 ]);
 

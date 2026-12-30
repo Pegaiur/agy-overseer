@@ -370,6 +370,7 @@ export async function prepareRunBeforeDriverStart(params: {
           candidateImagePaths: rawCandidateImages,
           contextMode: effectiveReq.contextMode,
           resumedFromRunId: effectiveReq.resumedFromRunId,
+          workspaceDir: finalCwd,
         })
       : rawCandidateImages;
     if (isV6WorkerDelta && (!pendingCandidateImages || pendingCandidateImages.length === 0)) {

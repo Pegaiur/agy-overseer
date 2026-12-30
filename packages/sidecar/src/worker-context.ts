@@ -14,6 +14,7 @@ import {
   wrapSourceContextSections,
   type WorkspaceCoordAnchor,
 } from '@ovsr/drivers';
+import type { RealpathResolver } from '@ovsr/platform';
 import type { CaseDetailView, StoreHandle } from '@ovsr/store';
 import {
   injectBriefDirectivesIntoSections,
@@ -25,6 +26,11 @@ import {
 } from './case-prompt-required.ts';
 import type { PreparedPromptBundle } from './driver-start-context.ts';
 import { collectResumeDeltaChain, type ResumeDeltaChain } from './session-reuse.ts';
+import {
+  nonEmpty,
+  normalizeDeliveredImageDedupKey,
+  resolveDeliveredImageIdentity,
+} from './session-reuse-helpers.ts';
 
 /** 还原持久化 V6 Worker 单席的冻结 CompiledCasePlan（绝不回送严格 V5 compileCasePlan）。 */
 export function reconstructPlanFromV6Worker(
@@ -126,22 +132,59 @@ export function resolvePendingV6WorkerImagePaths(params: {
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
   readonly deltaChain?: ResumeDeltaChain | null;
+  readonly workspaceDir?: string | null;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveReal?: RealpathResolver;
 }): readonly string[] | undefined {
   const candidates = params.candidateImagePaths;
   if (!candidates || candidates.length === 0) return undefined;
   const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
-  if (!isDelta || !params.resumedFromRunId) return candidates;
-  const chain =
-    params.deltaChain ??
-    collectResumeDeltaChain({
-      store: params.store,
-      caseId: params.workerId,
-      memberId: params.memberId ?? 'm1',
-      resumedFromRunId: params.resumedFromRunId,
-      allReplies: [],
-      workerInstanceId: params.workerId,
+  let effectiveWorkspaceDir = nonEmpty(params.workspaceDir);
+  let loadedCaseDetail: CaseDetailView | null = null;
+  if (!effectiveWorkspaceDir && params.workerId) {
+    loadedCaseDetail = params.store.queryCaseDetailView(params.workerId, {
+      viewer: 'internal_gather',
+      limit: 1,
     });
-  const undelivered = candidates.filter((p) => !chain.deliveredImagePaths.has(p.trim()));
+    effectiveWorkspaceDir =
+      nonEmpty(loadedCaseDetail?.config['caseCwd']) ??
+      nonEmpty(loadedCaseDetail?.projectRoot);
+  }
+  const deliveredKeys =
+    isDelta && params.resumedFromRunId
+      ? (
+          params.deltaChain ??
+          collectResumeDeltaChain({
+            store: params.store,
+            caseId: params.workerId,
+            memberId: params.memberId ?? 'm1',
+            resumedFromRunId: params.resumedFromRunId,
+            allReplies: [],
+            ...(loadedCaseDetail ? { caseDetail: loadedCaseDetail } : {}),
+            workerInstanceId: params.workerId,
+            workspaceDir: effectiveWorkspaceDir,
+            platform: params.platform,
+            resolveReal: params.resolveReal,
+          })
+        ).deliveredImagePaths
+      : undefined;
+  const seenThisTurn = new Set<string>();
+  const undelivered = candidates.filter((p) => {
+    const trimmed = p.trim();
+    if (trimmed.length === 0) return false;
+    const key = normalizeDeliveredImageDedupKey(trimmed, {
+      workspaceDir: effectiveWorkspaceDir,
+      platform: params.platform,
+      resolveReal: params.resolveReal,
+    });
+    // 设备路径 / UNC / NTFS ADS / 驱动器相对路径严禁在去重预滤阶段静默吞掉，必须原样保留给加载器报 invalid_image
+    if (key === null) return true;
+    if (deliveredKeys?.has(key) || seenThisTurn.has(key)) {
+      return false;
+    }
+    seenThisTurn.add(key);
+    return true;
+  });
   return undelivered.length > 0 ? undelivered : undefined;
 }
 
@@ -162,6 +205,8 @@ export interface PrepareV6WorkerPromptInput {
   readonly contextMode?: 'full' | 'delta';
   readonly resumedFromRunId?: string;
   readonly sessionResetReason?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly resolveReal?: RealpathResolver;
 }
 
 /**
@@ -181,6 +226,10 @@ export function prepareV6WorkerPromptContext(
     typeof runDetail?.input['brief'] === 'string' && runDetail.input['brief'].trim().length > 0
       ? runDetail.input['brief'].trim()
       : params.brief;
+  const effectiveWorkspaceDir =
+    nonEmpty(params.workspaceAnchor?.cwd) ??
+    nonEmpty(config['caseCwd']) ??
+    nonEmpty(caseDetail.projectRoot);
 
   const isDelta = params.contextMode === 'delta' && Boolean(params.resumedFromRunId);
   let deltaChain: ResumeDeltaChain | null = null;
@@ -193,6 +242,9 @@ export function prepareV6WorkerPromptContext(
       allReplies: [],
       caseDetail,
       workerInstanceId: caseDetail.caseId,
+      workspaceDir: effectiveWorkspaceDir,
+      platform: params.platform,
+      resolveReal: params.resolveReal,
     });
   }
 
@@ -206,6 +258,9 @@ export function prepareV6WorkerPromptContext(
     contextMode: params.contextMode,
     resumedFromRunId: params.resumedFromRunId,
     deltaChain,
+    workspaceDir: effectiveWorkspaceDir,
+    platform: params.platform,
+    resolveReal: params.resolveReal,
   });
   const attachImages = params.supportsImages !== false;
   const effectiveImagePaths = attachImages ? pendingImagePaths : undefined;
@@ -286,10 +341,32 @@ export function prepareV6WorkerPromptContext(
     : tailBody;
   const rawPrompt = [wrappedCase, tailInstruction].filter((s) => s.length > 0).join('\n\n');
 
-  const images: readonly ImageAttachmentSpec[] | undefined =
+  // 冻结投递期（t0）物理图片身份键并同步透传 physicalAbsPath 至 ImageAttachmentSpec.absPath：
+  // 确保 ACP 实际读图发送与记入 deliveredImageKeys 的身份恒一致，关闭握手期 Junction 改指窗口（零改动冻结的 acp-lifecycle.ts）；
+  // 不安全路径（identity === null）不设 absPath，保留原始 path 由 agy-acp-images.ts 正常拒收。
+  const resolvedImages =
     effectiveImagePaths && effectiveImagePaths.length > 0
-      ? effectiveImagePaths.map((imgPath) => ({ path: imgPath }))
+      ? effectiveImagePaths.map((imgPath) => ({
+          imgPath,
+          identity: resolveDeliveredImageIdentity(imgPath, {
+            workspaceDir: effectiveWorkspaceDir,
+            platform: params.platform,
+            resolveReal: params.resolveReal,
+          }),
+        }))
+      : [];
+
+  const images: readonly ImageAttachmentSpec[] | undefined =
+    resolvedImages.length > 0
+      ? resolvedImages.map(({ imgPath, identity }) => ({
+          path: imgPath,
+          ...(identity?.physicalAbsPath ? { absPath: identity.physicalAbsPath } : {}),
+        }))
       : undefined;
+
+  const deliveredImageKeys = resolvedImages
+    .map(({ identity }) => identity?.dedupKey)
+    .filter((key): key is string => typeof key === 'string' && key.length > 0);
 
   const pendingDeliveryMeta: DeliveredContextMetadata = {
     ...prepared.pendingDeliveryMeta,
@@ -299,6 +376,7 @@ export function prepareV6WorkerPromptContext(
     ...(effectiveImagePaths && effectiveImagePaths.length > 0
       ? { deliveredImagePaths: effectiveImagePaths }
       : {}),
+    ...(deliveredImageKeys.length > 0 ? { deliveredImageKeys } : {}),
   };
 
   return {
