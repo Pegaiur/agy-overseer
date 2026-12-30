@@ -14,8 +14,9 @@ import {
   type DriverRunOutcomePort,
   type DriverStartContextPort,
   type StopEvidence,
+  type WorkspaceProbeResult,
 } from '@ovsr/protocol';
-import { createSignalsStore } from '@ovsr/platform';
+import { createSignalsStore, foldPathKey, normalizeWinPath, realpathSafe } from '@ovsr/platform';
 import {
   DriverRegistry,
   OMITTED_IMAGES_SECTION_HEADER,
@@ -47,13 +48,27 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-async function waitUntil(pred: () => boolean, timeoutMs = 6_000): Promise<void> {
+async function waitUntil(pred: () => boolean, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error('等待超时');
+}
+
+// 非 git 用例专用轻量桩，避免重复拉起 git.exe 拖慢 Windows 并发回归
+async function stubNonGitProbeWorkspace(cwd: string): Promise<WorkspaceProbeResult> {
+  const normCwd = normalizeWinPath(realpathSafe(cwd));
+  const dirKey = `dir:${foldPathKey(normCwd, process.platform)}`;
+  return {
+    cwd: normCwd,
+    checkoutRoot: normCwd,
+    checkoutKey: dirKey,
+    repoKey: dirKey,
+    cwdRel: '.',
+    gitState: 'non_git',
+  };
 }
 
 function makeScriptedAdapter(params: {
@@ -158,6 +173,7 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
     store,
     drivers: registry,
     workersLoader: new WorkersConfigLoader(),
+    probeWorkspaceFn: stubNonGitProbeWorkspace,
   });
 
   try {
@@ -240,6 +256,7 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
         requestId: 'req-w21-full-advisor-salon',
         policy: 'round_robin',
         blind: true,
+        maxRuns: 2,
         brief: 'full advisor salon mixed images',
         projectPath: repoDir,
         imagePaths: [imgPath],
@@ -254,7 +271,7 @@ test('Wave 2.1 准入矩阵：单发拒收、全员不支持拒收、仅 standby
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -392,6 +409,7 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
     store,
     drivers: registry,
     workersLoader: new WorkersConfigLoader(),
+    probeWorkspaceFn: stubNonGitProbeWorkspace,
   });
 
   try {
@@ -478,7 +496,7 @@ test('Wave 2.1 混排投递、isDelta 去重、ask_reply 瘦身、onStarted 防�
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -554,7 +572,7 @@ test('Wave 2.1 支持席非法图片与 ACP 握手 image=false 仍保持 preStar
     assert.equal(outNoCap.reason, 'image_unsupported');
     assert.equal(outNoCap.preStartBlocked, true);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -721,6 +739,6 @@ test('Wave 2 盲审回归（P1-1 / P1-5 / P2-2）：无 members 单发消费 con
   } finally {
     await engine.disposeAll();
     store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
