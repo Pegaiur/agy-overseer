@@ -560,23 +560,34 @@ test('返工回归 5：重复 --profile 立即拦截、工作树根 Junction 逃
     } catch {
       // 受限沙盒不允许建 Junction 时改用 resolveReal 精确模拟同一路径重定向
     }
-    const normKey = (p: string) => path.resolve(p).toLowerCase();
-    const fakeResolveReal = (p: string): string => {
-      if (normKey(p) === normKey(wtRootLink)) return fs.realpathSync.native(hermesDir);
-      return fs.realpathSync.native(p);
-    };
-    assert.throws(
-      () =>
-        assertLiveIsolation({
-          profile: 'next',
-          pluginDataDir: path.join(fakeTemp, 'safe-data'),
-          worktreesDir: path.join(wtRootLink, 'live-run-test'),
-          homeDir: fakeHome,
-          tempDir: fakeTemp,
-          ...(createdRealJunction ? {} : { resolveReal: fakeResolveReal }),
-        }),
-      (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_ARGUMENT,
-    );
+    try {
+      const normKey = (p: string) => path.resolve(p).toLowerCase();
+      const fakeResolveReal = (p: string): string => {
+        if (normKey(p) === normKey(wtRootLink)) return fs.realpathSync.native(hermesDir);
+        return fs.realpathSync.native(p);
+      };
+      assert.throws(
+        () =>
+          assertLiveIsolation({
+            profile: 'next',
+            pluginDataDir: path.join(fakeTemp, 'safe-data'),
+            worktreesDir: path.join(wtRootLink, 'live-run-test'),
+            homeDir: fakeHome,
+            tempDir: fakeTemp,
+            ...(createdRealJunction ? {} : { resolveReal: fakeResolveReal }),
+          }),
+        (err: unknown) => err instanceof ContractError && err.code === ERROR_CODES.INVALID_ARGUMENT,
+      );
+    } finally {
+      // 断言完成后立即移除真实 Junction/符号链接，避免残留到后续子用例的 createRuntimeLayout 校验
+      if (createdRealJunction) {
+        if (process.platform === 'win32') {
+          fs.rmdirSync(wtRootLink);
+        } else {
+          fs.unlinkSync(wtRootLink);
+        }
+      }
+    }
 
     // 3. runDoctor 遇跨 profile 运行态文件直接 Fail-Closed，零 HTTP 请求触达 release 实例
     const nextDataDir = path.join(fakeTemp, 'next-data-with-release-state');
