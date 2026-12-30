@@ -342,7 +342,12 @@ export const CASE_MEMBER_SCHEMA = Object.freeze({
         '成员角色：verify_loop 使用 author(写)/reviewer(盲审)；round_robin 中 peer/expert 为正席参与轮转与收敛计票，存在非顾问正席时 advisor/read 为待命顾问（仅答回合末或轮内 ask_peer；全顾问则全员参与）。',
     }),
     access: Object.freeze({ type: 'string', enum: ['read', 'write'], description: '成员读写权限（read 只读 / write 仅限 verify_loop 写席；借入持久 Worker 首波限只读）。' }),
-    purpose: Object.freeze({ type: 'string', minLength: 1, description: '成员任务目的（research/review/consult/implement）。' }),
+    purpose: Object.freeze({
+      type: 'string',
+      minLength: 1,
+      description:
+        '成员任务目的（research/review/consult/implement）；省略 access 时内联席 role="author" 或 purpose="implement" 为 write，其余为 read（verify_loop 首轮生产席恒为 write/implement，不因 purpose="research" 变只读）；省略 purpose 时内联席按 role 默认（author→implement、reviewer→review、expert→research、其余→consult）；借入席首波恒只读，省略 purpose 时 advisor 默认 consult、其余角色沿用原 Worker purpose。',
+    }),
     profile: Object.freeze({ type: 'string', minLength: 1, description: '内联席 Worker 配置槽位（worker/heavy-worker/agy-expert/gpt-expert/custom-*）。' }),
     adapter: Object.freeze({ type: 'string', enum: DRIVER_ADAPTER_ENUM, description: '内联席显式驱动适配器（缺省随 profile 槽位解析）。' }),
     workerId: Object.freeze({
@@ -356,7 +361,8 @@ export const CASE_MEMBER_SCHEMA = Object.freeze({
       description: '显式借入既有空闲持久 Worker 实例 ID（与 workerId 等价，仅指 wrk-<uuid> 实例）。',
     }),
     canAsk: Object.freeze({
-      description: '允许该成员经 ask_peer 发起只读问询的目标范围（true 允许全部可问成员、false 禁止、或显式目标 memberId 白名单数组；调席时按最终名册动态重解析）。',
+      description:
+        '允许该成员经 ask_peer 发起只读问询的目标范围（true 允许全部可问成员、false 禁止、或显式目标 memberId 白名单数组；省略时仅 round_robin 默认可问其余席位，非 round_robin 房间提问席须在 open.members 或 step.addMembers 显式配置 canAsk；调席时按最终名册动态重解析）。',
       anyOf: Object.freeze([
         Object.freeze({ type: 'boolean' }),
         Object.freeze({ type: 'array', items: Object.freeze({ type: 'string', minLength: 1 }) }),
@@ -446,7 +452,7 @@ export const CASE_STEP_PROPERTIES = Object.freeze({
     minItems: 1,
     maxItems: 8,
     items: CASE_MEMBER_SCHEMA,
-    description: '可选新增成员列表（支持内联席或借入空闲常驻 workerId 当公开只读席/advisor 免带话；非 round_robin 房提问席建房须显式配 canAsk；禁止复用本房已移除 memberId）。',
+    description: '可选新增成员列表（支持内联席或借入空闲常驻 workerId 当公开只读席/advisor 免带话；禁止复用本房已移除 memberId）。',
   }),
   removeMembers: Object.freeze({
     type: 'array',

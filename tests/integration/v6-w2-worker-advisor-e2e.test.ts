@@ -693,6 +693,11 @@ test('W2-E3：借入公开正席在 full 冷启回退下仍注入 WORKER_CHECKOU
     const inlineCtx = roomCtxs.find((c) => c.memberId === 'p_inline');
     const borrowedCtx = roomCtxs.find((c) => c.memberId === 'p_borrowed');
     assert.ok(inlineCtx && borrowedCtx, '内联席与借入公开席均应完成启动');
+    assert.equal(
+      env.store.queryRunDetail(borrowedCtx.runId, 'internal_gather')?.purpose,
+      'research',
+      '借入非 advisor 席位（peer）省略 purpose 时必须继承原 Worker 的 research',
+    );
     assert.equal(borrowedCtx.resumeSessionId, undefined, '档位指纹变化时借入公开席应走 full 冷启');
     assert.equal(
       borrowedCtx.rawPrompt?.includes('[跨房持久会话接续]'),

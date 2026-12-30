@@ -393,13 +393,18 @@ test('契约 1 全场景矩阵：isInlineChild / ask_reply / salon_turn / rework
     const reworkReadPrompt = buildDelta('run-rework-read', 'read');
     assert.ok(reworkReadPrompt.includes('只读续谈'), 'rework(read) 默认导语与指引须标明只读续谈');
     assert.ok(reworkReadPrompt.includes('不得修改代码或声称已提交补丁'));
+    assert.equal(
+      reworkReadPrompt.match(/不得修改代码或声称已提交补丁/g)?.length,
+      1,
+      '只读续谈禁止修改提示不得在同条 prompt 内重复出现',
+    );
     assert.equal(reworkReadPrompt.includes('继续修订并交付更新'), false, '只读续谈不得要求修改代码或交付补丁');
     assert.ok(reworkReadPrompt.includes('"outcome":"disputed"'));
     assert.ok(reworkReadPrompt.includes('"outcome":"no_change"'));
     assert.equal(
-      reworkReadPrompt.includes('"outcome":"changed"'),
+      reworkReadPrompt.includes('changed'),
       false,
-      '只读续谈不应诱导输出 changed 示例',
+      'rework(read) 提示不应再列举禁用的 changed',
     );
     assert.ok(reworkReadPrompt.includes('"action":"ask_human"'));
     // 验证按该指引输出的 disputed / no_change 均可通过协议阶段校验

@@ -105,7 +105,7 @@ function buildStageActionLines(params: {
     if (effectiveAccess === 'read') {
       const readOutcomes = REWORK_OUTCOMES.filter((outcome) => outcome !== 'changed');
       return [
-        `当前为返工阶段只读续谈（不得修改代码或声称已提交补丁），报告末尾仍须附带唯一顶层 \`\`\`ovsr-action\`\`\` JSON 围栏以通过阶段校验（合法枚举：${REWORK_OUTCOMES.join(' / ')}；只读续谈推荐 \`disputed\` 或 \`no_change\`）：`,
+        `当前为返工阶段只读续谈（不得修改代码或声称已提交补丁），报告末尾仍须附带唯一顶层 \`\`\`ovsr-action\`\`\` JSON 围栏以通过阶段校验（可选：${readOutcomes.map((o) => `\`${o}\``).join(' / ')}）：`,
         ...readOutcomes.map(
           (outcome) => `- ${REWORK_OUTCOME_LABELS[outcome]}：\`{"action":"complete","outcome":"${outcome}"}\``,
         ),
@@ -528,7 +528,7 @@ export function buildMultiMemberPromptBundle(params: {
     if (effectiveAccess === 'read') {
       instructionParts.push(
         stage === 'rework' || stage === 'implement'
-          ? '当前为只读续谈，不得修改代码或声称已提交补丁；请基于以上新增材料继续讨论或回应。'
+          ? '请基于以上新增材料继续本轮只读讨论或回应。'
           : '请基于以上新增材料继续本轮只读协作。',
       );
     } else {

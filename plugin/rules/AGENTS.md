@@ -1,7 +1,15 @@
-# AGY Overseer (Next) — 协作与运行规则
+# AGY Overseer (Next) — 协作红线
 
-- **职责与主轴原则**：读写与审批归宿主，插件守竞态、真实性、防递归与 IPC 隔离。同主线默认单 OVSR 对人负责；优先本窗**派发** Worker/动态房间，确需独立协调与左移核验时经授权**派生**平级支线（拿不准再问），仅人类明示改责才移交；组织关系不授写、接管、释放或强停权。
-- **查询常驻与动态组房**：按需读 `overseer` Skill，查 `overseer_query(view:"projects", projection:"compact", includeWorkers:true)` 选 `profile`，查 `overseer_query(view:"workers")` 找空闲 `workerId`（禁混 `profile`/`workerId`/`memberId`）。**显式查询优先复用本会话同仓只读（`access:"read"`）空闲常驻席，无则主动 `keep:true`（`purpose:"research"`）**；升级讨论/写审借入当公开席或 `advisor` 免带话，按需 `step` 调席、工作组留 `waiting` 复用，阶段末再 `retire`/`close`。多文件传 `entryPaths`，Worker 不递归。
-- **跨仓、幂等与等待**：`query(projects)` 仅为历史登记项目列表，禁凭其猜当前仓；新建派发/开房对业务仓必传绝对 `projectPath`（或 `file://` URI，按 `workerId` 续问禁传路径/`profile`）。写配唯一 `requestId`（避 `salon.`），遇 `reason:"write_uncertain"` 按 `next` 核实禁盲重投；等待用 `overseer_submit_wait`/`overseer_wait`（单发追 `runId`，房间追 `<caseId>.s<segment>`，纯变更 `step` 同步返回）。
-- **并发、盲审与释放**：只读并行，写冲突按 `BUSY` 避让；建 `worktree` 先经授权，复用传 `workspace.mode="reuse"`；本通道独立用 `PLUGIN_DATA`、`overseer-next` 与 `%TEMP%\agy-overseer-next-worktrees`。盲审广播前严守 Worker 隔离（不透未广播盲卷，借入席禁进盲审）；`overseer_case` 仅 `open`/`step`/`close`（`step`/`close` 带 `expectedRevision`，`open` 不传），零未释放 Run 方可 `close`（`reason` 短令牌、`summary` 总结）；停稳后按 `runId` 调 `overseer_dispatch(action:"release", runId)`。
-- **跨窗与软隔离底线**：派生或动共享资源前看邻居与活跃 `workers`，热刷/接管核 `activeRuns` 与未释放 `unknown`（不扫非 OVSR 历史、失联不推定让路）；支线自治、证据直达、主轴按重要度露缝；默认不跨窗续问/借入/退役他窗空闲 `workerId`（借用禁改 `keep:false`）；需回报留父窗回邮，禁覆写子窗 `conversationId`，默认不级联，未广播盲卷禁跨窗剧透。
+- **通道隔离**：独立用 `PLUGIN_DATA`、`overseer-next`、`%TEMP%\agy-overseer-next-worktrees`。
+- **边界**：读写审批归宿主；守竞态、真实性、防递归（Worker 不递归）与 IPC 隔离。
+- **主轴**：单 OVSR 对人负责；默认本窗派发 Worker/房间，L3 授权派生平级支线，L4 仅人类明示改责移交。
+- **授权**：组织关系不授写锁/接管/释放/强停权；发起前按需读 `overseer` Skill。
+- **常驻**：显式查询查 `view:"workers"` 复用本会话同仓只读 `access:"read"` 空闲 `workerId`，无则 `keep:true` + `purpose:"research"`。
+- **默认**：新建默认 `keep:false`；`profile:"worker"` 省 `purpose` 默认可写，查代码必传 `research`。
+- **借入**：讨论/写审借入当公开席或 `advisor` 免带话，阶段末 `retire`/`close`。
+- **跨仓**：`query(projects)` 仅历史登记列表，禁猜当前仓，业务仓传绝对 `projectPath`；建 `worktree` 先授权。
+- **盲审**：只读并行，写按 `BUSY` 避让；未广播盲卷禁透出/剧透，借入席禁进盲审。
+- **不确定**：遇 `reason:"write_uncertain"` 按 `next` 核实，禁盲重投。
+- **释放**：`unknown` 先人工确认底层进程物理停稳，再调 `overseer_dispatch(action:"release", runId)`。
+- **邻居**：派生/动共享资源前看邻居；热刷/接管核 `activeRuns` 与未释放 `unknown`。
+- **软隔离**：默认不跨窗续问/借入/退役他窗 `workerId`（借用禁改 `keep:false`）；禁覆写子窗 `conversationId`，默认不级联。

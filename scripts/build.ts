@@ -201,7 +201,7 @@ export function buildBundledReadme(profile: PluginProfile = 'release'): string {
     '| 写后断线或超时（`reason:"write_uncertain"`） | 写后断线/超时通常返回 `INTERNAL_ERROR`（个别协议异常可返回 `SIDECAR_OFFLINE`）并附 `reason:"write_uncertain"`；请按返回的 `next` 核实，切勿盲目重投（例如说：*“帮我查下刚才那次操作有没有生效，不要重复派。”*）。 |',
     '| Codex / Hermes 显示不可用 | 未装 Codex 时可纯 AGY 运行；安装 `hermes` CLI 后在 `workers.json` 添加预设或改绑槽位方可使用，缺 CLI 时诚实提示不可用。 |',
     '| 看板无法一键跳转 Codex 会话 | 普通单任务与非盲会诊默认使用临时会话，不落入 Codex 列表；仅显式 `ephemeral: false` 或持久会话支持跳转与续聊。 |',
-    '| 出现 `unknown` 遗留占用 | 进程停稳状态未核实时保留占位防误写；人工确认进程已停稳后，按原 `runId` 与最新 `expectedRevision` 执行显式 `release` 清除占位（例如说：*“确认进程已停稳，帮我释放这个遗留占用。”*）。 |',
+    '| 出现 `unknown` 遗留占用 | 进程停稳状态未核实时保留占位防误写；人工确认底层进程已物理停稳后，直接调用 `overseer_dispatch({ action:"release", requestId, runId })` 清除占位（无需 `expectedRevision`；例如说：*“确认进程已停稳，帮我释放这个遗留占用。”*）。 |',
     '',
     '## 自定义 Worker 与升级说明',
     '',

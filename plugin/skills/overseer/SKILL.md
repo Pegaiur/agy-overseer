@@ -10,22 +10,22 @@ description: OVSR V6 单主轴协作、常驻探索、动态房间、盲审返�
 
 | 协作意图 | 推荐最短调用 | 核心要点 |
 | :--- | :--- | :--- |
-| 常驻探索 / 显式查询（查询默认首推） | `overseer_submit_wait({ requestId, brief, profile, purpose:"research", keep:true, projectPath })` | **显式查询优先 `view:"workers"` 复用本会话同仓只读空闲席（核 `access:"read"`），无则主动 `keep:true`**（无预算池）；`profile:"worker"` 查代码必传 `purpose:"research"`（否则默认可写）；按 `workerId` 续问**禁传 `projectPath`/`profile`**（省 `keep` 不退役，`keep:false` 干净终态后退役），阶段末 `overseer_dispatch({ action:"retire", requestId, workerId })` |
-| 单发一次性任务 | `overseer_submit_wait({ requestId, brief, profile, purpose, projectPath })` | 默认 `keep:false`（干净完成自动退役保工件），仅用于一次性写改、独立复核或用完即弃杂活；`purpose` 填 `research`/`review`/`implement` |
-| 动态调席 / 借入顾问 | `overseer_submit_wait({ action:"step", requestId, caseId, expectedRevision, addMembers:[{ id, role:"advisor", access:"read", workerId:"wrk-..." }] })` | 借入常驻席当公开席或 `advisor` 免带话（非 `round_robin` 房提问席建房须显式配 `canAsk`）；按需 `addMembers`/`removeMembers` 扩缩，工作组留 `waiting` 复用 |
+| 常驻探索 / 显式查询（查询默认首推） | `overseer_submit_wait({ requestId, brief, profile, purpose:"research", keep:true, projectPath })` | 优先 `view:"workers"` 复用本会话同仓只读空闲席（核 `access:"read"`），无则主动 `keep:true`（无预算池）；`profile:"worker"` 查代码必传 `purpose:"research"`（否则默认可写）；按 `workerId` 续问**禁传 `projectPath`/`profile`**（省 `keep` 不退役，`keep:false` 干净终态后退役），阶段末 `overseer_dispatch({ action:"retire", requestId, workerId })` |
+| 单发一次性任务 | `overseer_submit_wait({ requestId, brief, profile, purpose, projectPath })` | 默认 `keep:false`（干净完成自动退役保工件），仅用于一次性写改、独立复核或用完即弃杂活 |
+| 动态调席 / 借入顾问 | `overseer_submit_wait({ action:"step", requestId, caseId, expectedRevision, addMembers:[{ id, role:"advisor", access:"read", workerId:"wrk-..." }] })` | 借入常驻席当公开席或 `advisor` 免带话（非 `round_robin` 房提问席须显式配 `canAsk`）；按需 `addMembers`/`removeMembers` 扩缩，长任务留 `waiting` 复用（仅含有效评审广播的 `verify_loop` 可走 `step(next:"rework")`） |
 | 多席收集 / 独立盲审 | `overseer_submit_wait({ action:"open", requestId, brief, blind:true, projectPath, members })` | 省略 `policy` 为一次收集（`blind:true` 广播前隔离）；缺卷可同房 `step` 补跑、局部 `publish:true` 或 `blind:true` 开 Q2 |
 | 异构轮转讨论 | `overseer_submit_wait({ action:"open", requestId, policy:"round_robin", brief, projectPath, members })` | 默认首轮盲写转公开轮转，`end:"unanimous"` 全员显式 `complete` 收敛（可选 `end:"explicit"` 与 `maxRounds`） |
 | 写审闭环 / 返工 | `overseer_submit_wait({ action:"open", requestId, policy:"verify_loop", brief, projectPath, members })` | `author/write` + 盲审 `reviewer/read`，默认 `maxReworks=0`；自动返工设 `maxReworks>0` 并留足 `maxRuns` |
 
 **10 工具**：5 无头（`dispatch`/`case`/`query`/`stop`/`wait`）+ 2 增配（`open_board`/`submit_wait`）+ 3 看板（`board_list`/`board_detail`/`open_scene`），前缀 `overseer_`。
 
-## 2. 常驻探索与动态房间节奏、审查选型与交接纪律
-- **推荐节奏**：显式查询先复用只读空闲 `workerId` 或开 `keep:true` + `purpose:"research"` → 升级讨论/写审借入当公开席或待命 `advisor` 免带话（首波限只读非盲，走回合末 `ask_peer` 不走轮内；`round_robin` 正席默认可问，`verify_loop` 等提问席建房须显式配 `canAsk`（`true`/白名单）；借入期房外直派/`retire` 拒 `BUSY/worker_leased`）→ 按需 `step(addMembers/removeMembers)` 扩缩，长任务留 `waiting` 供 `step(next:"rework")` 复用 → 移出或 `close` 自动归还且保持久目录可续问 → 阶段末 `close`/`retire`；**持久席跨轮/跨房须核实工作树实态，禁凭记忆**。
+## 2. 借入态约束、审查选型与交接纪律
+- **借入态与工作树核实**：借入常驻席首波限只读非盲，走回合末 `ask_peer`（不走轮内）；借入期房外直派/`retire` 拒 `BUSY/worker_leased`；移出或 `close` 自动归还且保持久目录可续问；**持久席跨轮/跨房须核实工作树实态，禁凭记忆**。
 - **审查与预算**：逐轮盲审用 `open(blind:true)` + `step(blind:true, message?)`；`verify_loop` 首轮及每次自动返工各需 `1 + reviewers.length`，写后预算耗尽 `step({ extraRuns })` 直评 `current_v` 不重写。
 - **首审反馈要求**（独立首审附 `brief` 末，`verify_loop` 放共享 `brief` 末，R2+ 免重附）：
   > **【仅评审席首次评审适用】** 每条阻塞给出 `文件:行号`、可达反例与违反的行为契约。涉及判定边界时，点明一个应得相反结果的相邻可达场景。涉及跨层消费或对称入口时，指出关键消费点及验收盲区（如有）。只述应达结果，不代写实现。测试仅在有失真、未命中或假绿证据时简述并附位置。非阻塞每条至多一句，免列测试评分表及逐项通过记录，简述核验边界。
-- **“3 不写”与交接**：`brief`/`step.message` 禁写 `ovsr-action` JSON、禁代写实现、禁塞全文（多文件传 `entryPaths`，仅定位不保冻结或中立）；直改送审前须自检并验对侧合法行为。多源按来源资格传 `sources[]`（1–8 项 `{caseId}`/`{runId,mode?}`/`{postId}`，与 `sourceRunId`/`sourceMode` 互斥，受理冻结，`verify_loop` 仅生产席消费，64/128 KiB；符合原检出坐标的独立 worktree 可用 `mode:"changes"`）；单源兼容 `sourceRunId` + `sourceMode:"default"|"changes"`；盲审勿传作者结论。
-- **`imagePaths`**：参与席全不支持图片时拒收；混排至少 1 席支持则建房，支持席收图，不支持席剥离并首轮收 `[未附图片附件说明]`。
+- **“3 不写”与交接**：`brief`/`step.message` 禁写 `ovsr-action` JSON、禁代写实现、禁塞全文（多文件传 `entryPaths`，仅定位不保冻结或中立）；直改送审前须自检并验对侧合法行为。多源传 `sources[]`（与 `sourceRunId`/`sourceMode` 互斥，受理冻结，`verify_loop` 仅生产席消费，64/128 KiB；符合原检出坐标的独立 worktree 可用 `mode:"changes"`）；单源兼容 `sourceRunId` + `sourceMode`；盲审勿传作者结论。
+- **`imagePaths`**：参与席全不支持时拒收；混排至少 1 席支持则支持席收图，不支持席剥离并首轮收 `[未附图片附件说明]`。
 
 ## 3. 跨仓路径、目录选型、Worker 发现与邻居预查
 - **跨仓防误派**：`overseer_query(view:"projects")` 仅为**历史登记项目列表**，非当前工作区，勿把首项当当前仓。仅单根可省路径；多仓根仅用于跨仓会议，业务仓必传绝对 `projectPath`（或 `file://` URI，遇 `WORKSPACE_REQUIRED`/`WORKSPACE_AMBIGUOUS` 原号重试）。
@@ -55,5 +55,6 @@ description: OVSR V6 单主轴协作、常驻探索、动态房间、盲审返�
 - **`mode` 区分**：`workspace.mode` 控工作树；`overseer_dispatch` 顶层 `mode` 控驱动模式（禁 `any`/`all`），房间配 `members[i].mode`。
 
 ## 6. 幂等、5 态等待、`step` 与显式收尾
-- **幂等与等待**：写配唯一 `requestId`（避 `salon.`）；遇 `reason:"write_uncertain"` 按 `next` 核实（`query_request` 查 `query(view:"request")`，`query_status` 查状态，禁盲重投）。用 `overseer_submit_wait`/`overseer_wait`（5 态 `pending`/`standby`/`settled`/`superseded`/`error`）：`overseer_dispatch` 追 `runId`（`settled` 附 `workerId`/`revision`）；`open`/执行 `step` 追 `<caseId>.s<segment>`；纯变更 `step`（`executed:false`）同步返回不待旧段。
-- **控制与收尾**：`step`/`close` 带 `expectedRevision`（`maxRuns` 1..64）。`step` 支持 `addMembers`/`removeMembers`（禁复用旧 `memberId`，移出归还）、`extraRuns`、`publish:true`（零在途且 `>=1` 回复局部公开封口旧 Q）、`blind:true`（开 Q2，旧 Q 永不解封）、`next`（`continue`/`retry`/`review`/`rework`）与 `message`（缺卷补跑禁注新 `message`，`round_robin` 非空 `message` 清旧票）。`overseer_stop` 支持 `runId`/`workerId`（单席）/`caseId`。`close` 核零未释放 Run 后归还借入席（`reason` 短令牌、`summary` 总结）；`unknown` 先 `overseer_stop` 并**人工确认停稳**再调 `overseer_dispatch({ action:"release", requestId, runId, reason?, note? })`。
+- **幂等与等待**：写配唯一 `requestId`（避 `salon.`）；遇 `reason:"write_uncertain"` 按 `next` 核实（禁盲重投）。用 `overseer_submit_wait`/`overseer_wait`（5 态 `pending`/`standby`/`settled`/`superseded`/`error`）：`overseer_dispatch` 追 `runId`，`open`/执行 `step` 追 `<caseId>.s<segment>`，纯变更 `step`（`executed:false`）同步返回不待旧段。
+- **控制与收尾**：`step`/`close` 带 `expectedRevision`。`step` 关键陷阱：禁复用旧 `memberId`；`extraRuns` 在 `verify_loop` 写后预算耗尽时直评 `current_v` 不重写；`publish:true` 需零在途且 `>=1` 回复局部公开封口旧 Q；`blind:true` 开 Q2 且旧 Q 永不解封；缺卷补跑禁注新 `message`；`round_robin` 非空 `message` 清旧票。`close` 核零未释放 Run 后归还借入席（`reason` 短令牌、`summary` 总结）。
+- **停机与释放**：**在途 Run** 先调 `overseer_stop`（支持 `runId`/`workerId` 单席/`caseId`）并核验停稳；**已成 `unknown` 占位**时 `overseer_stop` 会跳过未解决 `unknown`，须人工确认底层进程物理停稳后直接调用 `overseer_dispatch({ action:"release", requestId, runId, reason?, note? })`（无需 `caseId`/`expectedRevision`/`confirmedStopped`）。

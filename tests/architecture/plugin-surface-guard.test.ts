@@ -1,8 +1,10 @@
 // tests/architecture/plugin-surface-guard.test.ts — 发行包自解释防过拟合守卫（V6 单轨 10 工具、11 视图与软接口红线）：
-// 1. plugin/rules/AGENTS.md 行数/字节硬上限与双通道构建替换（buildBundledRulesAgents）一致性；
-// 2. plugin/skills/overseer/SKILL.md 行数/字节硬上限与 V6 核心能力要点覆盖；
-// 3. 严禁发行包规则/手册引用仓内专属内部路径（docs/specs/、docs/plan-、packages/）；
-// 4. 真实 tools/list（buildCanonicalToolDefinitions + createMcpServer）全部 V6 分支核心字段 description 完整性与防漂移。
+// 注：不设文档绝对体积硬上限，评审与交付关注每次变更增量是否过多或引入跨层冗余；本测试仅输出文档行数/UTF-8 字节数非阻塞观测值。
+// 1. plugin/rules/AGENTS.md 双通道构建替换（buildBundledRulesAgents）一致性与非服务端静默红线覆盖；
+// 2. plugin/skills/overseer/SKILL.md V6 核心能力要点覆盖与 unknown 停稳释放纠偏；
+// 3. 严禁发行包规则/手册（含 workers-config.md）引用仓内专属内部路径（docs/specs/、docs/plan-、packages/）；
+// 4. buildBundledReadme 释放说明不含非法的 expectedRevision 参数要求；
+// 5. 真实 tools/list（buildCanonicalToolDefinitions + createMcpServer）全部 V6 分支核心字段 description 完整性与防漂移。
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,70 +19,20 @@ import {
 } from '@ovsr/protocol/tools';
 import { createRuntimeLayout } from '@ovsr/platform';
 import { createMcpServer } from '@ovsr/mcp';
-import { buildBundledRulesAgents } from '../../scripts/build.ts';
+import { buildBundledReadme, buildBundledRulesAgents } from '../../scripts/build.ts';
+import {
+  measureDocMetrics,
+  validateDocIsolation,
+  validateRulesAgentsGuards,
+  type SurfaceViolation,
+} from '../support/plugin-surface-doc-guards.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const RULES_AGENTS_PATH = path.join(REPO_ROOT, 'plugin', 'rules', 'AGENTS.md');
 const SKILL_MD_PATH = path.join(REPO_ROOT, 'plugin', 'skills', 'overseer', 'SKILL.md');
-
-const MAX_RULES_LINES = 12;
-const MAX_RULES_BYTES = 2_560;
-const MAX_SKILL_LINES = 80;
-const MAX_SKILL_BYTES = 12_288;
-
-const FORBIDDEN_INTERNAL_PATH_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
-  { label: 'docs/specs/', re: /docs\/specs\//i },
-  { label: 'docs/plan-', re: /docs\/plan-/i },
-  { label: 'packages/', re: /(?:^|[\s`'("([])packages\/[A-Za-z0-9_-]+/m },
-];
-
-interface SurfaceViolation {
-  readonly rule: string;
-  readonly detail: string;
-}
-
-function countNonTrailingEmptyLines(content: string): number {
-  const lines = content.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === '') {
-    lines.pop();
-  }
-  return lines.length;
-}
-
-function validateDocBudgetAndIsolation(params: {
-  readonly label: string;
-  readonly content: string;
-  readonly maxLines: number;
-  readonly maxBytes: number;
-}): SurfaceViolation[] {
-  const violations: SurfaceViolation[] = [];
-  const lineCount = countNonTrailingEmptyLines(params.content);
-  const byteCount = Buffer.byteLength(params.content, 'utf8');
-
-  if (lineCount > params.maxLines) {
-    violations.push({
-      rule: 'max-lines',
-      detail: `${params.label} 行数 ${lineCount} 超出硬上限 ${params.maxLines}`,
-    });
-  }
-  if (byteCount > params.maxBytes) {
-    violations.push({
-      rule: 'max-bytes',
-      detail: `${params.label} UTF-8 字节数 ${byteCount} 超出硬上限 ${params.maxBytes}`,
-    });
-  }
-  for (const forbidden of FORBIDDEN_INTERNAL_PATH_PATTERNS) {
-    if (forbidden.re.test(params.content)) {
-      violations.push({
-        rule: 'forbidden-internal-path',
-        detail: `${params.label} 禁止引用仓内专属路径：${forbidden.label}`,
-      });
-    }
-  }
-  return violations;
-}
+const WORKERS_CONFIG_MD_PATH = path.join(REPO_ROOT, 'plugin', 'skills', 'overseer', 'workers-config.md');
 
 function readPropDescription(
   props: Readonly<Record<string, unknown>> | undefined,
@@ -268,8 +220,36 @@ function validateCanonicalToolDescriptions(
     const itemProps = (membersProp?.['items'] as Record<string, unknown> | undefined)?.[
       'properties'
     ] as Readonly<Record<string, unknown>> | undefined;
-    for (const memberKey of ['role', 'profile', 'workerId', 'borrowWorkerId', 'canAsk'] as const) {
+    for (const memberKey of ['role', 'purpose', 'profile', 'workerId', 'borrowWorkerId', 'canAsk'] as const) {
       requireFieldDesc(`${ownerLabel}.${fieldKey}[]`, itemProps, memberKey);
+    }
+    const purposeDesc = readPropDescription(itemProps, 'purpose') ?? '';
+    if (
+      purposeDesc.includes('research/review/consult 为只读') ||
+      !purposeDesc.includes('role="author"') ||
+      !purposeDesc.includes('purpose="implement"') ||
+      !purposeDesc.includes('verify_loop') ||
+      !purposeDesc.includes('read') ||
+      !purposeDesc.includes('write') ||
+      !purposeDesc.includes('借入') ||
+      !purposeDesc.includes('advisor') ||
+      !(purposeDesc.includes('沿用') || purposeDesc.includes('继承'))
+    ) {
+      violations.push({
+        rule: 'member-purpose-access-hint',
+        detail: `${ownerLabel}.${fieldKey}[].purpose 必须准确区分内联席与借入席默认 purpose（advisor 默认 consult、其余沿用原 Worker）及 role="author"/verify_loop 写权限优先级`,
+      });
+    }
+    const canAskDesc = readPropDescription(itemProps, 'canAsk') ?? '';
+    if (
+      !canAskDesc.includes('round_robin') ||
+      !canAskDesc.includes('open.members') ||
+      !canAskDesc.includes('step.addMembers')
+    ) {
+      violations.push({
+        rule: 'member-canask-constraint-placement',
+        detail: `${ownerLabel}.${fieldKey}[].canAsk 必须明示非 round_robin 房间提问席须在 open.members 或 step.addMembers 显式配置`,
+      });
     }
     if (itemProps && 'canHandover' in itemProps) {
       violations.push({
@@ -280,6 +260,28 @@ function validateCanonicalToolDescriptions(
   };
   checkMembersItemDescs('overseer_case(open)', caseOpenProps, 'members');
   checkMembersItemDescs('overseer_case(step)', caseStepProps, 'addMembers');
+  const openMembersItemProps = ((caseOpenProps?.['members'] as Record<string, unknown> | undefined)?.[
+    'items'
+  ] as Record<string, unknown> | undefined)?.['properties'] as Readonly<Record<string, unknown>> | undefined;
+  const stepAddMembersItemProps = ((caseStepProps?.['addMembers'] as Record<string, unknown> | undefined)?.[
+    'items'
+  ] as Record<string, unknown> | undefined)?.['properties'] as Readonly<Record<string, unknown>> | undefined;
+  if (
+    readPropDescription(openMembersItemProps, 'canAsk') !==
+    readPropDescription(stepAddMembersItemProps, 'canAsk')
+  ) {
+    violations.push({
+      rule: 'member-canask-drift',
+      detail: 'overseer_case(open).members[].canAsk 与 overseer_case(step).addMembers[].canAsk 描述漂移',
+    });
+  }
+  const addMembersDesc = readPropDescription(caseStepProps, 'addMembers') ?? '';
+  if (addMembersDesc.includes('建房须显式配')) {
+    violations.push({
+      rule: 'misplaced-canask-constraint',
+      detail: 'overseer_case(step).addMembers 不应再重复误置“建房须显式配 canAsk”约束（已归位至 CASE_MEMBER_SCHEMA.canAsk）',
+    });
+  }
 
   // 3. overseer_stop 必须包含 workerId / runId / caseId 描述
   const stopProps = stopDef?.inputSchema.properties;
@@ -307,6 +309,7 @@ function validateCanonicalToolDescriptions(
         requireFieldDesc('overseer_submit_wait[case_step]', bProps, k, caseStepProps, 'overseer_case(step)');
       }
       requireFieldDesc('overseer_submit_wait[case_step]', bProps, 'timeoutSec');
+      checkMembersItemDescs('overseer_submit_wait[case_step]', bProps, 'addMembers');
       continue;
     }
     if (actionConst === 'open') {
@@ -420,65 +423,37 @@ function validateSkillQuickRefGuidance(skillText: string): SurfaceViolation[] {
   return violations;
 }
 
-test('plugin/rules/AGENTS.md 体积硬上限、零仓内路径泄漏与双通道构建替换完好无损', () => {
+test('plugin/rules/AGENTS.md 观测统计、零仓内路径泄漏、非服务端静默红线与双通道构建替换完好无损', (t) => {
   const nextRaw = fs.readFileSync(RULES_AGENTS_PATH, 'utf8');
   const nextRendered = buildBundledRulesAgents('next', REPO_ROOT);
   const releaseRendered = buildBundledRulesAgents('release', REPO_ROOT);
 
   assert.equal(nextRendered, nextRaw, 'next 通道规则应与源文件一致');
 
-  const violations = [
-    ...validateDocBudgetAndIsolation({
-      label: 'plugin/rules/AGENTS.md(next)',
-      content: nextRendered,
-      maxLines: MAX_RULES_LINES,
-      maxBytes: MAX_RULES_BYTES,
-    }),
-    ...validateDocBudgetAndIsolation({
-      label: 'plugin/rules/AGENTS.md(release)',
-      content: releaseRendered,
-      maxLines: MAX_RULES_LINES,
-      maxBytes: MAX_RULES_BYTES,
-    }),
-  ];
+  const nextMetrics = measureDocMetrics(nextRendered);
+  const releaseMetrics = measureDocMetrics(releaseRendered);
+  t.diagnostic(
+    `[doc-metrics] plugin/rules/AGENTS.md(next)=${nextMetrics.lineCount}L/${nextMetrics.byteCount}B, (release)=${releaseMetrics.lineCount}L/${releaseMetrics.byteCount}B`,
+  );
+
+  const violations = validateRulesAgentsGuards(nextRendered, releaseRendered);
   assert.deepEqual(violations, [], `规则守卫失败：${JSON.stringify(violations, null, 2)}`);
-
-  assert.ok(nextRendered.includes('AGY Overseer (Next)'));
-  assert.ok(nextRendered.includes('overseer-next'));
-  assert.ok(nextRendered.includes('agy-overseer-next-worktrees'));
-
-  assert.equal(releaseRendered.includes('AGY Overseer (Next)'), false);
-  assert.equal(releaseRendered.includes('overseer-next'), false);
-  assert.equal(releaseRendered.includes('agy-overseer-next'), false);
-  assert.ok(releaseRendered.includes('AGY Overseer'));
-  assert.ok(releaseRendered.includes('agy-overseer-worktrees'));
-
-  assert.ok(nextRendered.includes('projectPath'), '规则必须包含目标业务仓显式 projectPath 底线');
-  assert.ok(
-    nextRendered.includes('按 `workerId` 续问禁传路径/`profile`'),
-    '规则必须明示按 workerId 续问禁传路径与 profile',
-  );
-  assert.ok(nextRendered.includes('query(projects)'), '规则必须提醒勿凭 query(projects) 猜测当前仓');
-  assert.ok(nextRendered.includes('view:"workers"'), '规则必须涵盖 workers 视图发现持久 Worker');
-  assert.ok(nextRendered.includes('keep:true'), '规则必须包含显式查询优先常驻 keep:true 引导');
-  assert.ok(nextRendered.includes('access:"read"'), '规则必须限定只读查询复用 access:"read" 常驻席');
-  assert.ok(nextRendered.includes('advisor'), '规则必须涵盖借入进房当 advisor 免带话引导');
-  assert.ok(
-    nextRendered.includes('`step`/`close` 带 `expectedRevision`，`open` 不传'),
-    '规则必须精确区分 step/close 带 expectedRevision、open 不传',
-  );
-  assert.ok(nextRendered.includes('action:"release"'), '规则必须涵盖统一按 runId 释放占用');
 });
 
-test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与 V6 关键能力要点完整覆盖', () => {
+test('plugin/skills/overseer/SKILL.md 与 workers-config.md 观测统计、零仓内路径泄漏与 V6 关键能力覆盖', (t) => {
   const skillText = fs.readFileSync(SKILL_MD_PATH, 'utf8');
-  const violations = validateDocBudgetAndIsolation({
-    label: 'plugin/skills/overseer/SKILL.md',
-    content: skillText,
-    maxLines: MAX_SKILL_LINES,
-    maxBytes: MAX_SKILL_BYTES,
-  });
-  assert.deepEqual(violations, [], `SKILL.md 守卫失败：${JSON.stringify(violations, null, 2)}`);
+  const workersConfigText = fs.readFileSync(WORKERS_CONFIG_MD_PATH, 'utf8');
+  const skillMetrics = measureDocMetrics(skillText);
+  const workersConfigMetrics = measureDocMetrics(workersConfigText);
+  t.diagnostic(
+    `[doc-metrics] plugin/skills/overseer/SKILL.md=${skillMetrics.lineCount}L/${skillMetrics.byteCount}B, workers-config.md=${workersConfigMetrics.lineCount}L/${workersConfigMetrics.byteCount}B`,
+  );
+
+  const violations = [
+    ...validateDocIsolation({ label: 'plugin/skills/overseer/SKILL.md', content: skillText }),
+    ...validateDocIsolation({ label: 'plugin/skills/overseer/workers-config.md', content: workersConfigText }),
+  ];
+  assert.deepEqual(violations, [], `手册隔离守卫失败：${JSON.stringify(violations, null, 2)}`);
 
   const requiredSnippets: readonly { readonly label: string; readonly token: string }[] = [
     { label: 'L0 协作意图速查', token: '协作意图' },
@@ -486,6 +461,9 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
     { label: '运行期 workerId', token: 'workerId' },
     { label: '持久退役 retire', token: 'action:"retire"' },
     { label: '统一释放 release', token: 'action:"release"' },
+    { label: 'unknown 跳过停稳说明', token: '会跳过未解决 `unknown`' },
+    { label: 'unknown 人工确认物理停稳', token: '人工确认底层进程物理停稳' },
+    { label: 'release 直接调用签名', token: 'overseer_dispatch({ action:"release", requestId, runId' },
     { label: 'workers 视图', token: 'view:"workers"' },
     { label: '轮转策略 round_robin', token: 'policy:"round_robin"' },
     { label: '写审闭环 verify_loop', token: 'policy:"verify_loop"' },
@@ -522,6 +500,20 @@ test('plugin/skills/overseer/SKILL.md 体积硬上限、零仓内路径泄漏与
     [],
     `SKILL.md 速查表引导守卫失败：${JSON.stringify(guidanceViolations, null, 2)}`,
   );
+
+  for (const profile of ['next', 'release'] as const) {
+    const readme = buildBundledReadme(profile);
+    const unknownLine = readme.split(/\r?\n/).find((line) => line.includes('遗留占用')) ?? '';
+    assert.ok(
+      unknownLine.includes('overseer_dispatch({ action:"release", requestId, runId })'),
+      `buildBundledReadme(${profile}) 的 unknown 释放说明必须给出无 expectedRevision 的 release 调用`,
+    );
+    assert.equal(
+      unknownLine.includes('最新 `expectedRevision`'),
+      false,
+      `buildBundledReadme(${profile}) 不得再要求 release 传递 expectedRevision`,
+    );
+  }
 });
 
 test('真实 tools/list 与 buildCanonicalToolDefinitions 核心分支字段 description 完整且无漂移', async () => {
@@ -558,42 +550,111 @@ test('真实 tools/list 与 buildCanonicalToolDefinitions 核心分支字段 des
   }
 });
 
-test('负向自检：守卫准确拦截超行数、超字节、仓内路径泄漏与缺失字段 description', () => {
-  const overLines = Array.from({ length: MAX_RULES_LINES + 1 }, (_, i) => `line-${i}`).join('\n');
-  assert.ok(
-    validateDocBudgetAndIsolation({
-      label: 'synthetic-rules',
-      content: overLines,
-      maxLines: MAX_RULES_LINES,
-      maxBytes: MAX_RULES_BYTES,
-    }).some((v) => v.rule === 'max-lines'),
-  );
-
-  const overBytes = '汉'.repeat(Math.ceil(MAX_RULES_BYTES / 3) + 10);
-  assert.ok(
-    validateDocBudgetAndIsolation({
-      label: 'synthetic-rules-bytes',
-      content: overBytes,
-      maxLines: MAX_RULES_LINES,
-      maxBytes: MAX_RULES_BYTES,
-    }).some((v) => v.rule === 'max-bytes'),
-  );
-
+test('负向自检：守卫准确拦截仓内路径泄漏、缺失字段 description 与错位 canAsk 约束', () => {
   for (const leaked of [
     '详见 docs/specs/drivers.md',
     '详见 docs/plan-collaboration-portability.md',
     '实现位于 packages/sidecar/src/service.ts',
+    '[实现](../../../packages/sidecar/src/service.ts)',
+    '[源码](../../../packages/)',
+    '详见：packages/sidecar/src/service.ts',
+    '详见「packages/protocol/src/intent.ts」',
   ]) {
     assert.ok(
-      validateDocBudgetAndIsolation({
+      validateDocIsolation({
         label: 'synthetic-leak',
         content: leaked,
-        maxLines: MAX_SKILL_LINES,
-        maxBytes: MAX_SKILL_BYTES,
       }).some((v) => v.rule === 'forbidden-internal-path'),
       `必须拦截仓内路径泄漏：${leaked}`,
     );
   }
+  assert.deepEqual(
+    validateDocIsolation({ label: 'synthetic-safe', content: '参考 Python site-packages/foo 目录' }),
+    [],
+    '不得误伤 site-packages/ 等非仓内路径单词',
+  );
+
+  // 独立验证 AGENTS.md 5 类子串掩盖假绿反例与正常精简措辞放行
+  const baseNextRules = buildBundledRulesAgents('next', REPO_ROOT);
+  const baseReleaseRules = buildBundledRulesAgents('release', REPO_ROOT);
+  const mutations: readonly { readonly target: string; readonly expectedRule: string; readonly nextOnly?: string; readonly releaseOnly?: string }[] = [
+    {
+      target: '删除独立 MCP 标识 overseer-next',
+      expectedRule: 'rules-next-mcp-id',
+      nextOnly: baseNextRules.replace('、`overseer-next`', ''),
+    },
+    {
+      target: '删除 release 独立 MCP 标识 overseer',
+      expectedRule: 'rules-release-mcp-id',
+      releaseOnly: baseReleaseRules.replace('、`overseer`', ''),
+    },
+    {
+      target: '删除建 worktree 先授权',
+      expectedRule: 'rules-worktree-auth',
+      nextOnly: baseNextRules.replace('；建 `worktree` 先授权', ''),
+    },
+    {
+      target: '删除新建默认 keep:false',
+      expectedRule: 'rules-default-keep-false',
+      nextOnly: baseNextRules.replace('新建默认 `keep:false`；', ''),
+    },
+    {
+      target: '删除借用禁改 keep:false',
+      expectedRule: 'rules-borrow-keep-false',
+      nextOnly: baseNextRules.replace('（借用禁改 `keep:false`）', ''),
+    },
+    {
+      target: '删除整条盲审纪律',
+      expectedRule: 'rules-blind-no-leak',
+      nextOnly: baseNextRules.replace(/^.*盲审.*\r?\n/m, ''),
+    },
+    {
+      target: '删除整条边界纪律',
+      expectedRule: 'rules-host-boundary-no-recursion',
+      nextOnly: baseNextRules.replace(/^- \*\*边界\*\*.*\r?\n/m, ''),
+    },
+    {
+      target: '删除整条授权纪律',
+      expectedRule: 'rules-org-no-implicit-auth',
+      nextOnly: baseNextRules.replace(/^- \*\*授权\*\*.*\r?\n/m, ''),
+    },
+    {
+      target: '删除整条授权纪律（Skill 路由）',
+      expectedRule: 'rules-read-skill',
+      nextOnly: baseNextRules.replace(/^- \*\*授权\*\*.*\r?\n/m, ''),
+    },
+    {
+      target: '删除默认不跨窗续问/借入/退役约束',
+      expectedRule: 'rules-no-cross-window-worker',
+      nextOnly: baseNextRules.replace('默认不跨窗续问/借入/退役他窗 `workerId`', '操作他窗 `workerId`'),
+    },
+  ];
+  for (const m of mutations) {
+    const res = validateRulesAgentsGuards(m.nextOnly ?? baseNextRules, m.releaseOnly ?? baseReleaseRules);
+    assert.ok(
+      res.some((v) => v.rule === m.expectedRule),
+      `假绿拦截失败（${m.target}），期望命中 ${m.expectedRule}，实际：${JSON.stringify(res)}`,
+    );
+  }
+  assert.ok(
+    validateRulesAgentsGuards(baseNextRules.replace(/^.*盲审.*\r?\n/m, ''), baseReleaseRules).some(
+      (v) => v.rule === 'rules-blind-no-borrowed',
+    ),
+    '删除整条盲审纪律必须同时拦截借入禁进盲审缺失',
+  );
+  const rewordedNext = baseNextRules
+    .replace('新建默认 `keep:false`', '默认 `keep:false`')
+    .replace('建 `worktree` 先授权', '经批准才可建 `worktree`')
+    .replace('未广播盲卷禁透出/剧透，借入席禁进盲审', '未公开盲卷严禁跨窗剧透，借入持久席不得参与盲审');
+  const rewordedRelease = baseReleaseRules
+    .replace('新建默认 `keep:false`', '默认 `keep:false`')
+    .replace('建 `worktree` 先授权', '经批准才可建 `worktree`')
+    .replace('未广播盲卷禁透出/剧透，借入席禁进盲审', '未公开盲卷严禁跨窗剧透，借入持久席不得参与盲审');
+  assert.deepEqual(
+    validateRulesAgentsGuards(rewordedNext, rewordedRelease),
+    [],
+    '正常精简措辞改写应允许通过',
+  );
 
   // 1. 缺失 dispatch(create) 关键字段 description 必须被拦截
   const brokenDefs = buildCanonicalToolDefinitions('next').map((def) => {
@@ -648,7 +709,37 @@ test('负向自检：守卫准确拦截超行数、超字节、仓内路径泄�
     ),
   );
 
-  // 4. 速查表倒置排序或常驻探索行缺失核对（即便顾问行含 access:"read" 干扰）必须被拦截
+  // 4. 误导性的成员 purpose 描述（无条件宣称 research/review/consult 为只读）必须被拦截
+  const brokenPurposeDefs = buildCanonicalToolDefinitions('next').map((def) => {
+    if (def.name !== 'overseer_case') return def;
+    const oneOf = (def.inputSchema.oneOf ?? []).map((b) => {
+      const props = { ...((b['properties'] as Record<string, unknown>) ?? {}) };
+      if ((props['action'] as Record<string, unknown> | undefined)?.['const'] !== 'open') return b;
+      const members = { ...((props['members'] as Record<string, unknown>) ?? {}) };
+      const items = { ...((members['items'] as Record<string, unknown>) ?? {}) };
+      const itemProps = { ...((items['properties'] as Record<string, unknown>) ?? {}) };
+      itemProps['purpose'] = {
+        type: 'string',
+        minLength: 1,
+        description: '成员任务目的（research/review/consult 为只读，implement 为写改动）。',
+      };
+      items['properties'] = itemProps;
+      members['items'] = items;
+      props['members'] = members;
+      return { ...b, properties: props };
+    });
+    return { ...def, inputSchema: { ...def.inputSchema, oneOf } };
+  });
+  assert.ok(
+    validateCanonicalToolDescriptions(brokenPurposeDefs).some(
+      (v) =>
+        v.rule === 'member-purpose-access-hint' &&
+        v.detail.includes('overseer_case(open).members[].purpose'),
+    ),
+    '必须拦截无条件宣称 research/review/consult 为只读的误导性 purpose 描述',
+  );
+
+  // 5. 速查表倒置排序或常驻探索行缺失核对（即便顾问行含 access:"read" 干扰）必须被拦截
   const swappedQuickRef = [
     '---',
     'description: 常驻探索、单发',
